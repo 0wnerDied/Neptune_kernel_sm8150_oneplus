@@ -422,25 +422,14 @@ static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
 		}
 		vmfile->f_op = &vmfile_fops;
 	}
-	get_file(asma->file);
 
-	/*
-	 * XXX - Reworked to use shmem_zero_setup() instead of
-	 * shmem_set_file while we're in staging. -jstultz
-	 */
+	/* The backing file already accounts for the shared mapping. */
 	if (vma->vm_flags & VM_SHARED) {
-		ret = shmem_zero_setup(vma);
-		if (ret) {
-			fput(asma->file);
-			goto out;
-		}
+		shmem_set_file(vma, asma->file);
 	} else {
 		vma_set_anonymous(vma);
+		vma_set_file(vma, asma->file);
 	}
-
-	vma_set_file(vma, asma->file);
-	/* XXX: merge this with the get_file() above if possible */
-	fput(asma->file);
 
 out:
 	mutex_unlock(&ashmem_mutex);
