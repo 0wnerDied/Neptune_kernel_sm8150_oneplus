@@ -6051,6 +6051,17 @@ int shmem_zero_setup_desc(struct vm_area_desc *desc)
 }
 
 /**
+ * shmem_set_file - map an existing anonymous shmem file
+ * @vma: file-backed VMA being initialized
+ * @file: the shmem file to back @vma
+ */
+void shmem_set_file(struct vm_area_struct *vma, struct file *file)
+{
+	vma_set_file(vma, file);
+	vma->vm_ops = &shmem_anon_vm_ops;
+}
+
+/**
  * shmem_read_folio_gfp - read into page cache, using specified page allocation flags.
  * @mapping:	the folio's address_space
  * @index:	the folio index
