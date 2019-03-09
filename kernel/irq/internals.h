@@ -23,7 +23,6 @@
 
 #define istate core_internal_state__do_not_mess_with_it
 
-extern bool noirqdebug;
 extern int irq_poll_cpu;
 extern unsigned int total_nr_irqs;
 
