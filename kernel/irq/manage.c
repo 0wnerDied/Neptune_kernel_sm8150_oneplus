@@ -295,6 +295,12 @@ int irq_do_set_affinity(struct irq_data *data, const struct cpumask *mask, bool 
 		else
 			prog_mask = tmp_mask;
 	} else {
+		/* IRQs only run on the first CPU in the affinity mask */
+		unsigned int cpu = cpumask_first_and(mask, cpu_online_mask);
+
+		if (cpu >= nr_cpu_ids)
+			cpu = cpumask_first(mask);
+		mask = cpumask_of(cpu);
 		prog_mask = mask;
 	}
 
