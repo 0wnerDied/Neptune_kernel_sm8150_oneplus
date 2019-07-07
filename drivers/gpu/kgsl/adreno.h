@@ -1319,13 +1319,12 @@ int adreno_populate_ctxt_record_size(struct adreno_device *adreno_dev);
 #define ADRENO_TARGET(_name, _id) \
 static inline int adreno_is_##_name(struct adreno_device *adreno_dev) \
 { \
-	return (ADRENO_GPUREV(adreno_dev) == (_id)); \
+	return (_id) == ADRENO_REV_A640; \
 }
 
 static inline int adreno_is_a5xx(struct adreno_device *adreno_dev)
 {
-	return ADRENO_GPUREV(adreno_dev) >= 500 &&
-			ADRENO_GPUREV(adreno_dev) < 600;
+	return 0;
 }
 
 ADRENO_TARGET(a505, ADRENO_REV_A505)
@@ -1338,42 +1337,32 @@ ADRENO_TARGET(a540, ADRENO_REV_A540)
 
 static inline int adreno_is_a530v2(struct adreno_device *adreno_dev)
 {
-	return (ADRENO_GPUREV(adreno_dev) == ADRENO_REV_A530) &&
-		(ADRENO_CHIPID_PATCH(adreno_dev->chipid) == 1);
+	return 0;
 }
 
 static inline int adreno_is_a530v3(struct adreno_device *adreno_dev)
 {
-	return (ADRENO_GPUREV(adreno_dev) == ADRENO_REV_A530) &&
-		(ADRENO_CHIPID_PATCH(adreno_dev->chipid) == 2);
+	return 0;
 }
 
 static inline int adreno_is_a505_or_a506(struct adreno_device *adreno_dev)
 {
-	return ADRENO_GPUREV(adreno_dev) >= 505 &&
-			ADRENO_GPUREV(adreno_dev) <= 506;
+	return 0;
 }
 
 static inline int adreno_is_a6xx(struct adreno_device *adreno_dev)
 {
-	return (ADRENO_GPUREV(adreno_dev) >= 600 &&
-			ADRENO_GPUREV(adreno_dev) <= 702) ||
-			ADRENO_GPUREV(adreno_dev) == ADRENO_REV_GEN6_3_26_0;
+	return 1;
 }
 
 static inline int adreno_is_a642l(struct adreno_device *adreno_dev)
 {
-	return (adreno_dev->gpucore->compatible &&
-		!strcmp(adreno_dev->gpucore->compatible,
-		"qcom,adreno-gpu-a642l"));
+	return 0;
 }
 
 static inline int adreno_is_a660_shima(struct adreno_device *adreno_dev)
 {
-	return (ADRENO_GPUREV(adreno_dev) == ADRENO_REV_A660) &&
-		(adreno_dev->gpucore->compatible &&
-		!strcmp(adreno_dev->gpucore->compatible,
-		"qcom,adreno-gpu-a660-shima"));
+	return 0;
 }
 
 ADRENO_TARGET(a610, ADRENO_REV_A610)
@@ -1398,10 +1387,7 @@ ADRENO_TARGET(a704, ADRENO_REV_A704)
 /* A642L and A643 is derived from A660 and shares same logic */
 static inline int adreno_is_a660(struct adreno_device *adreno_dev)
 {
-	unsigned int rev = ADRENO_GPUREV(adreno_dev);
-
-	return (rev == ADRENO_REV_A660 || adreno_is_a642l(adreno_dev) ||
-		rev == ADRENO_REV_A643 || rev == ADRENO_REV_A662);
+	return 0;
 }
 
 /*
@@ -1410,10 +1396,7 @@ static inline int adreno_is_a660(struct adreno_device *adreno_dev)
  */
 static inline int adreno_is_a615_family(struct adreno_device *adreno_dev)
 {
-	unsigned int rev = ADRENO_GPUREV(adreno_dev);
-
-	return (rev == ADRENO_REV_A615 || rev == ADRENO_REV_A616 ||
-			rev == ADRENO_REV_A618 || rev == ADRENO_REV_A619);
+	return 0;
 }
 
 /*
@@ -1422,9 +1405,7 @@ static inline int adreno_is_a615_family(struct adreno_device *adreno_dev)
  */
 static inline int adreno_is_a640_family(struct adreno_device *adreno_dev)
 {
-	unsigned int rev = ADRENO_GPUREV(adreno_dev);
-
-	return (rev == ADRENO_REV_A640 || rev == ADRENO_REV_A680);
+	return 1;
 }
 
 /*
@@ -1437,41 +1418,27 @@ static inline int adreno_is_a640_family(struct adreno_device *adreno_dev)
  */
 static inline int adreno_is_a650_family(struct adreno_device *adreno_dev)
 {
-	unsigned int rev = ADRENO_GPUREV(adreno_dev);
-
-	return (rev == ADRENO_REV_A650 || rev == ADRENO_REV_A620 ||
-		rev == ADRENO_REV_A660 || adreno_is_a642l(adreno_dev) ||
-		rev == ADRENO_REV_A643 || rev == ADRENO_REV_A662 ||
-		rev == ADRENO_REV_A621 || rev == ADRENO_REV_A622 ||
-		rev == ADRENO_REV_A663 || rev == ADRENO_REV_A623);
+	return 0;
 }
 
 static inline int adreno_is_a619_holi(struct adreno_device *adreno_dev)
 {
-	return of_device_is_compatible(adreno_dev->dev.pdev->dev.of_node,
-		"qcom,adreno-gpu-a619-holi");
+	return 0;
 }
 
 static inline int adreno_is_a620(struct adreno_device *adreno_dev)
 {
-	unsigned int rev = ADRENO_GPUREV(adreno_dev);
-
-	return (rev == ADRENO_REV_A620 || rev == ADRENO_REV_A621 ||
-		rev == ADRENO_REV_A622 || rev == ADRENO_REV_A623);
+	return 0;
 }
 
 static inline int adreno_is_a610_family(struct adreno_device *adreno_dev)
 {
-	u32 rev = ADRENO_GPUREV(adreno_dev);
-
-	return (rev == ADRENO_REV_A610 || rev == ADRENO_REV_A611);
+	return 0;
 }
 
 static inline int adreno_is_a612_family(struct adreno_device *adreno_dev)
 {
-	unsigned int rev = ADRENO_GPUREV(adreno_dev);
-
-	return (rev == ADRENO_REV_A612 || rev == ADRENO_REV_GEN6_3_26_0);
+	return 0;
 }
 
 /*
@@ -1480,27 +1447,22 @@ static inline int adreno_is_a612_family(struct adreno_device *adreno_dev)
  */
 static inline int adreno_is_a702_family(struct adreno_device *adreno_dev)
 {
-	u32 rev = ADRENO_GPUREV(adreno_dev);
-
-	return (rev == ADRENO_REV_A702 || rev == ADRENO_REV_A704);
+	return 0;
 }
 
 static inline int adreno_is_a640v2(struct adreno_device *adreno_dev)
 {
-	return (ADRENO_GPUREV(adreno_dev) == ADRENO_REV_A640) &&
-		(ADRENO_CHIPID_PATCH(adreno_dev->chipid) == 1);
+	return ADRENO_CHIPID_PATCH(adreno_dev->chipid) == 1;
 }
 
 static inline int adreno_is_gen7(struct adreno_device *adreno_dev)
 {
-	return ADRENO_GPUREV(adreno_dev) >= 0x070000 &&
-			ADRENO_GPUREV(adreno_dev) < 0x080000;
+	return 0;
 }
 
 static inline int adreno_is_gen8(struct adreno_device *adreno_dev)
 {
-	return ADRENO_GPUREV(adreno_dev) >= 0x080000 &&
-			ADRENO_GPUREV(adreno_dev) < 0x090000;
+	return 0;
 }
 
 ADRENO_TARGET(gen7_0_0, ADRENO_REV_GEN7_0_0)
