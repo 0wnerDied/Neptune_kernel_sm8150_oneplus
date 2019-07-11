@@ -9,6 +9,7 @@
 #include <linux/export.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/poll.h>
 #include <linux/sched.h>
@@ -19,12 +20,17 @@
 #include <uapi/linux/sync_file.h>
 
 static const struct file_operations sync_file_fops;
+static struct kmem_cache *sync_file_cache __ro_after_init;
 
 static struct sync_file *sync_file_alloc(void)
 {
 	struct sync_file *sync_file;
 
-	sync_file = kzalloc_obj(*sync_file);
+	/* Fence producers can run before the optional cache is ready. */
+	if (likely(sync_file_cache))
+		sync_file = kmem_cache_zalloc(sync_file_cache, GFP_KERNEL);
+	else
+		sync_file = kzalloc_obj(*sync_file);
 	if (!sync_file)
 		return NULL;
 
@@ -405,3 +411,10 @@ static const struct file_operations sync_file_fops = {
 	.unlocked_ioctl = sync_file_ioctl,
 	.compat_ioctl = compat_ptr_ioctl,
 };
+
+static int __init sync_file_init(void)
+{
+	sync_file_cache = KMEM_CACHE(sync_file, 0);
+	return 0;
+}
+subsys_initcall(sync_file_init);
