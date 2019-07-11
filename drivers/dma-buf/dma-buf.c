@@ -61,6 +61,7 @@ struct dma_buf_sg_table_wrapper {
 
 static DEFINE_MUTEX(dmabuf_list_mutex);
 static LIST_HEAD(dmabuf_list);
+static struct kmem_cache *dma_buf_attach_cache __ro_after_init;
 
 static void __dma_buf_list_add(struct dma_buf *dmabuf)
 {
@@ -1044,7 +1045,7 @@ dma_buf_dynamic_attach(struct dma_buf *dmabuf, struct device *dev,
 	if (WARN_ON(!dmabuf || !dev))
 		return ERR_PTR(-EINVAL);
 
-	attach = kzalloc_obj(*attach);
+	attach = kmem_cache_zalloc(dma_buf_attach_cache, GFP_KERNEL);
 	if (!attach)
 		return ERR_PTR(-ENOMEM);
 
@@ -1070,7 +1071,7 @@ dma_buf_dynamic_attach(struct dma_buf *dmabuf, struct device *dev,
 	return attach;
 
 err_attach:
-	kfree(attach);
+	kmem_cache_free(dma_buf_attach_cache, attach);
 	return ERR_PTR(ret);
 }
 EXPORT_SYMBOL_NS_GPL(dma_buf_dynamic_attach, "DMA_BUF");
@@ -1114,7 +1115,7 @@ void dma_buf_detach(struct dma_buf *dmabuf, struct dma_buf_attachment *attach)
 	DMA_BUF_TRACE(trace_dma_buf_detach, dmabuf, attach,
 		dma_buf_attachment_is_dynamic(attach), attach->dev);
 
-	kfree(attach);
+	kmem_cache_free(dma_buf_attach_cache, attach);
 }
 EXPORT_SYMBOL_NS_GPL(dma_buf_detach, "DMA_BUF");
 
@@ -1913,9 +1914,15 @@ static inline void dma_buf_uninit_debugfs(void)
 
 static int __init dma_buf_init(void)
 {
+	dma_buf_attach_cache = KMEM_CACHE(dma_buf_attachment, 0);
+	if (!dma_buf_attach_cache)
+		return -ENOMEM;
+
 	dma_buf_mnt = kern_mount(&dma_buf_fs_type);
-	if (IS_ERR(dma_buf_mnt))
+	if (IS_ERR(dma_buf_mnt)) {
+		kmem_cache_destroy(dma_buf_attach_cache);
 		return PTR_ERR(dma_buf_mnt);
+	}
 
 	dma_buf_init_debugfs();
 	return 0;
@@ -1926,5 +1933,6 @@ static void __exit dma_buf_deinit(void)
 {
 	dma_buf_uninit_debugfs();
 	kern_unmount(dma_buf_mnt);
+	kmem_cache_destroy(dma_buf_attach_cache);
 }
 __exitcall(dma_buf_deinit);
