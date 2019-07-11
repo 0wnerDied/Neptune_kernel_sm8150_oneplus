@@ -14,6 +14,7 @@
 #include <linux/pagemap.h>
 #include <linux/sched/mm.h>
 #include <linux/fsnotify.h>
+#include <linux/init.h>
 #include <linux/sizes.h>
 #include <linux/uio.h>
 
@@ -27,6 +28,25 @@ struct kernfs_open_node {
 	unsigned int		nr_mmapped;
 	unsigned int		nr_to_release;
 };
+
+static struct kmem_cache *kernfs_open_node_cache __ro_after_init;
+static struct kmem_cache *kernfs_open_file_cache __ro_after_init;
+
+static void kernfs_open_node_free_rcu(struct rcu_head *rcu)
+{
+	struct kernfs_open_node *on = container_of(rcu, struct kernfs_open_node,
+						   rcu_head);
+
+	kmem_cache_free(kernfs_open_node_cache, on);
+}
+
+static int __init kernfs_file_init(void)
+{
+	kernfs_open_node_cache = KMEM_CACHE(kernfs_open_node, SLAB_PANIC);
+	kernfs_open_file_cache = KMEM_CACHE(kernfs_open_file, SLAB_PANIC);
+	return 0;
+}
+early_initcall(kernfs_file_init);
 
 /*
  * kernfs_notify() may be called from any context and bounces notifications
@@ -235,7 +255,6 @@ static ssize_t kernfs_file_read_iter(struct kiocb *iocb, struct iov_iter *iter)
 	struct kernfs_open_file *of = kernfs_of(iocb->ki_filp);
 	ssize_t len = min_t(size_t, iov_iter_count(iter), PAGE_SIZE);
 	const struct kernfs_ops *ops;
-	char buf_onstack[SZ_64];
 	char *buf;
 
 	buf = of->prealloc_buf;
@@ -281,7 +300,7 @@ static ssize_t kernfs_file_read_iter(struct kiocb *iocb, struct iov_iter *iter)
  out_free:
 	if (buf == of->prealloc_buf)
 		mutex_unlock(&of->prealloc_mutex);
-	else if (buf != buf_onstack)
+	else
 		kfree(buf);
 	return len;
 }
@@ -308,6 +327,7 @@ static ssize_t kernfs_fop_write_iter(struct kiocb *iocb, struct iov_iter *iter)
 	struct kernfs_open_file *of = kernfs_of(iocb->ki_filp);
 	ssize_t len = iov_iter_count(iter);
 	const struct kernfs_ops *ops;
+	char buf_onstack[SZ_64];
 	char *buf;
 
 	if (of->atomic_write_len) {
@@ -359,7 +379,7 @@ static ssize_t kernfs_fop_write_iter(struct kiocb *iocb, struct iov_iter *iter)
 out_free:
 	if (buf == of->prealloc_buf)
 		mutex_unlock(&of->prealloc_mutex);
-	else
+	else if (buf != buf_onstack)
 		kfree(buf);
 	return len;
 }
@@ -537,7 +557,7 @@ static int kernfs_get_open_node(struct kernfs_node *kn,
 
 	if (!on) {
 		/* not there, initialize a new one */
-		on = kzalloc_obj(*on);
+		on = kmem_cache_zalloc(kernfs_open_node_cache, GFP_KERNEL);
 		if (!on) {
 			mutex_unlock(mutex);
 			return -ENOMEM;
@@ -598,7 +618,7 @@ static void kernfs_unlink_open_file(struct kernfs_node *kn,
 
 	if (list_empty(&on->files)) {
 		rcu_assign_pointer(kn->attr.open, NULL);
-		kfree_rcu(on, rcu_head);
+		call_rcu(&on->rcu_head, kernfs_open_node_free_rcu);
 	}
 
 	mutex_unlock(mutex);
@@ -635,7 +655,7 @@ static int kernfs_fop_open(struct inode *inode, struct file *file)
 
 	/* allocate a kernfs_open_file for the file */
 	error = -ENOMEM;
-	of = kzalloc_obj(struct kernfs_open_file);
+	of = kmem_cache_zalloc(kernfs_open_file_cache, GFP_KERNEL);
 	if (!of)
 		goto err_out;
 
@@ -733,7 +753,7 @@ err_seq_release:
 	seq_release(inode, file);
 err_free:
 	kfree(of->prealloc_buf);
-	kfree(of);
+	kmem_cache_free(kernfs_open_file_cache, of);
 err_out:
 	kernfs_put_active(kn);
 	return error;
@@ -780,7 +800,7 @@ static int kernfs_fop_release(struct inode *inode, struct file *filp)
 	kernfs_unlink_open_file(kn, of, false);
 	seq_release(inode, filp);
 	kfree(of->prealloc_buf);
-	kfree(of);
+	kmem_cache_free(kernfs_open_file_cache, of);
 
 	return 0;
 }
