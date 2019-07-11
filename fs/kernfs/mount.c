@@ -478,5 +478,6 @@ void __init kernfs_init(void)
 					      sizeof(struct kernfs_iattrs),
 					      0, SLAB_PANIC, NULL);
 
+	kernfs_file_init();
 	kernfs_lock_init();
 }
