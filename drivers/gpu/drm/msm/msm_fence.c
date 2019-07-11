@@ -5,6 +5,7 @@
  */
 
 #include <linux/dma-fence.h>
+#include <linux/slab.h>
 
 #include "msm_drv.h"
 #include "msm_fence.h"
@@ -107,6 +108,23 @@ struct msm_fence {
 	struct msm_fence_context *fctx;
 };
 
+static struct kmem_cache *msm_fence_cache __ro_after_init;
+
+static void msm_fence_free_rcu(struct rcu_head *rcu)
+{
+	struct dma_fence *fence = container_of(rcu, struct dma_fence, rcu);
+
+	kmem_cache_free(msm_fence_cache, container_of(fence, struct msm_fence, base));
+}
+
+static void msm_fence_release(struct dma_fence *fence)
+{
+	if (msm_fence_cache)
+		call_rcu(&fence->rcu, msm_fence_free_rcu);
+	else
+		dma_fence_free(fence);
+}
+
 static inline struct msm_fence *to_msm_fence(struct dma_fence *fence)
 {
 	return container_of(fence, struct msm_fence, base);
@@ -168,6 +186,7 @@ static const struct dma_fence_ops msm_fence_ops = {
 	.get_driver_name = msm_fence_get_driver_name,
 	.get_timeline_name = msm_fence_get_timeline_name,
 	.signaled = msm_fence_signaled,
+	.release = msm_fence_release,
 	.set_deadline = msm_fence_set_deadline,
 };
 
@@ -176,12 +195,22 @@ msm_fence_alloc(void)
 {
 	struct msm_fence *f;
 
-	f = kzalloc_obj(*f);
+	if (likely(msm_fence_cache))
+		f = kmem_cache_zalloc(msm_fence_cache, GFP_KERNEL);
+	else
+		f = kzalloc_obj(*f);
 	if (!f)
 		return ERR_PTR(-ENOMEM);
 
 	return &f->base;
 }
+
+static int __init msm_fence_cache_init(void)
+{
+	msm_fence_cache = KMEM_CACHE(msm_fence, SLAB_HWCACHE_ALIGN);
+	return 0;
+}
+subsys_initcall(msm_fence_cache_init);
 
 void
 msm_fence_init(struct dma_fence *fence, struct msm_fence_context *fctx)
