@@ -61,6 +61,7 @@ struct dma_buf_sg_table_wrapper {
 
 static DEFINE_MUTEX(dmabuf_list_mutex);
 static LIST_HEAD(dmabuf_list);
+static struct kmem_cache *dma_buf_attach_cache __ro_after_init;
 
 static void __dma_buf_list_add(struct dma_buf *dmabuf)
 {
@@ -1044,7 +1045,11 @@ dma_buf_dynamic_attach(struct dma_buf *dmabuf, struct device *dev,
 	if (WARN_ON(!dmabuf || !dev))
 		return ERR_PTR(-EINVAL);
 
-	attach = kzalloc_obj(*attach);
+	/* Keep attachments available if cache creation failed at boot. */
+	if (likely(dma_buf_attach_cache))
+		attach = kmem_cache_zalloc(dma_buf_attach_cache, GFP_KERNEL);
+	else
+		attach = kzalloc_obj(*attach);
 	if (!attach)
 		return ERR_PTR(-ENOMEM);
 
@@ -1917,6 +1922,7 @@ static int __init dma_buf_init(void)
 	if (IS_ERR(dma_buf_mnt))
 		return PTR_ERR(dma_buf_mnt);
 
+	dma_buf_attach_cache = KMEM_CACHE(dma_buf_attachment, 0);
 	dma_buf_init_debugfs();
 	return 0;
 }
@@ -1926,5 +1932,6 @@ static void __exit dma_buf_deinit(void)
 {
 	dma_buf_uninit_debugfs();
 	kern_unmount(dma_buf_mnt);
+	kmem_cache_destroy(dma_buf_attach_cache);
 }
 __exitcall(dma_buf_deinit);
