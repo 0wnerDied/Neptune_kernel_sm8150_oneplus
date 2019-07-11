@@ -191,7 +191,7 @@ static void vblank_ctrl_worker(struct work_struct *work)
 	else
 		kms->funcs->disable_vblank(kms,	vbl_work->crtc);
 
-	kfree(vbl_work);
+	kmem_cache_free(kms->vblank_work_cache, vbl_work);
 }
 
 static int vblank_ctrl_queue_work(struct msm_drm_private *priv,
@@ -199,7 +199,7 @@ static int vblank_ctrl_queue_work(struct msm_drm_private *priv,
 {
 	struct msm_vblank_work *vbl_work;
 
-	vbl_work = kzalloc_obj(*vbl_work, GFP_ATOMIC);
+	vbl_work = kmem_cache_zalloc(priv->kms->vblank_work_cache, GFP_ATOMIC);
 	if (!vbl_work)
 		return -ENOMEM;
 
@@ -339,6 +339,8 @@ void msm_drm_kms_uninit(struct device *dev)
 				kfree(recycled);
 			}
 		}
+		kmem_cache_destroy(kms->vblank_work_cache);
+		kms->vblank_work_cache = NULL;
 	}
 
 	if (kms && kms->funcs)
@@ -402,6 +404,12 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 		sched_set_fifo(ev_thread->worker->task);
 	}
 
+	kms->vblank_work_cache = KMEM_CACHE(msm_vblank_work, 0);
+	if (!kms->vblank_work_cache) {
+		ret = -ENOMEM;
+		goto err_msm_uninit;
+	}
+
 	ret = drm_vblank_init(ddev, ddev->mode_config.num_crtc);
 	if (ret < 0) {
 		DRM_DEV_ERROR(dev, "failed to initialize vblank\n");
@@ -421,6 +429,10 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 	return 0;
 
 err_msm_uninit:
+	if (kms) {
+		kmem_cache_destroy(kms->vblank_work_cache);
+		kms->vblank_work_cache = NULL;
+	}
 	return ret;
 }
 
