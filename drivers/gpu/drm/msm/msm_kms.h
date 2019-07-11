@@ -173,6 +173,7 @@ struct msm_kms {
 	struct msm_drm_thread event_thread[MAX_CRTCS];
 
 	struct drm_atomic_commit *recycled_state[2];
+	struct kmem_cache *vblank_work_cache;
 };
 
 static inline int msm_kms_init(struct msm_kms *kms,
