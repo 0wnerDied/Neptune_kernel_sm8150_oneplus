@@ -36,8 +36,10 @@ static void __init cmdline_patch_flag(char *cmd, size_t max_len,
 static void __init cmdline_patch_verifiedboot(char *cmd, size_t max_len)
 {
 	cmdline_patch_flag(cmd, max_len, "androidboot.flash.locked=", "1");
-	cmdline_patch_flag(cmd, max_len,
-			   "androidboot.verifiedbootstate=", "green");
+	if (strstr(saved_command_line, "project_name=18857") ||
+	    strstr(saved_command_line, "project_name=18821"))
+		cmdline_patch_flag(cmd, max_len,
+				   "androidboot.verifiedbootstate=", "green");
 	cmdline_patch_flag(cmd, max_len, "androidboot.veritymode=", "enforcing");
 	cmdline_patch_flag(cmd, max_len,
 			   "androidboot.vbmeta.device_state=", "locked");
