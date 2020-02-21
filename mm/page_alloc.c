@@ -4945,6 +4945,7 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
 	int reserve_flags;
 	bool compact_first = false;
 	bool can_retry_reserves;
+	bool woke_kswapd = false;
 	unsigned long alloc_start_time = jiffies;
 
 	/*
@@ -5032,8 +5033,13 @@ restart:
 
 retry:
 	/* Ensure kswapd doesn't accidentally go to sleep as long as we loop */
-	if (alloc_flags & ALLOC_KSWAPD)
+	if (alloc_flags & ALLOC_KSWAPD) {
+		if (!woke_kswapd) {
+			atomic_long_inc(&kswapd_waiters);
+			woke_kswapd = true;
+		}
 		wake_all_kswapds(order, gfp_mask, ac);
+	}
 
 	/*
 	 * The adjusted alloc_flags might result in immediate success, so try
@@ -5273,6 +5279,8 @@ got_pg:
 		page = NULL;
 		goto restart;
 	}
+	if (woke_kswapd)
+		atomic_long_dec(&kswapd_waiters);
 	return page;
 }
 

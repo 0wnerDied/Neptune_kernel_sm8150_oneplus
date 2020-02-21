@@ -6666,6 +6666,8 @@ retry:
 	return 0;
 }
 
+atomic_long_t kswapd_waiters = ATOMIC_LONG_INIT(0);
+
 static bool allow_direct_reclaim(pg_data_t *pgdat)
 {
 	struct zone *zone;
@@ -7052,6 +7054,27 @@ static bool pgdat_balanced(pg_data_t *pgdat, int order, int highest_zoneidx)
 	return false;
 }
 
+static bool pgdat_wmark_low_ok(pg_data_t *pgdat, int highest_zoneidx)
+{
+	struct zone *zone;
+	bool has_managed = false;
+	int i;
+
+	for_each_managed_zone_pgdat(zone, pgdat, i, highest_zoneidx) {
+		unsigned long free_pages;
+
+		has_managed = true;
+		free_pages = zone_page_state(zone, NR_FREE_PAGES);
+		if (zone->percpu_drift_mark && free_pages < zone->percpu_drift_mark)
+			free_pages = zone_page_state_snapshot(zone, NR_FREE_PAGES);
+		if (__zone_watermark_ok(zone, 0, low_wmark_pages(zone),
+					highest_zoneidx, 0, free_pages))
+			return true;
+	}
+
+	return !has_managed;
+}
+
 /* Clear pgdat state for congested, dirty or under writeback. */
 static void clear_pgdat_congested(pg_data_t *pgdat)
 {
@@ -7091,7 +7114,9 @@ static bool prepare_kswapd_sleep(pg_data_t *pgdat, int order,
 	if (kswapd_test_hopeless(pgdat))
 		return true;
 
-	if (pgdat_balanced(pgdat, order, highest_zoneidx)) {
+	if (pgdat_balanced(pgdat, order, highest_zoneidx) ||
+	    (!atomic_long_read(&kswapd_waiters) &&
+	     pgdat_wmark_low_ok(pgdat, highest_zoneidx))) {
 		clear_pgdat_congested(pgdat);
 		return true;
 	}
@@ -7320,6 +7345,11 @@ restart:
 		__fs_reclaim_acquire(_THIS_IP_);
 		if (was_frozen || ret)
 			break;
+
+		/* Stop reclaiming if nothing is waiting on kswapd anymore */
+		if (!atomic_long_read(&kswapd_waiters) &&
+		    pgdat_wmark_low_ok(pgdat, highest_zoneidx))
+			goto out;
 
 		/*
 		 * Raise priority if scanning rate is too low or there was no
