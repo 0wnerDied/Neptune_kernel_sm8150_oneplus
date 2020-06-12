@@ -39,6 +39,8 @@ static void __init cmdline_patch_verifiedboot(char *cmd, size_t max_len)
 	cmdline_patch_flag(cmd, max_len,
 			   "androidboot.verifiedbootstate=", "green");
 	cmdline_patch_flag(cmd, max_len, "androidboot.veritymode=", "enforcing");
+	cmdline_patch_flag(cmd, max_len,
+			   "androidboot.vbmeta.device_state=", "locked");
 }
 
 static int cmdline_proc_show(struct seq_file *m, void *v)
