@@ -1068,8 +1068,6 @@ static void qcom_geni_serial_start_rx_dma(struct uart_port *uport)
 	if (qcom_geni_serial_secondary_active(uport))
 		qcom_geni_serial_stop_rx_dma(uport);
 
-	geni_se_setup_s_cmd(&port->se, UART_START_READ, UART_PARAM_RFR_OPEN);
-
 	if (!port->rx_dma_addr) {
 		dev_err(uport->dev, "RX DMA buffer not mapped\n");
 		return;
@@ -1078,6 +1076,7 @@ static void qcom_geni_serial_start_rx_dma(struct uart_port *uport)
 	dma_sync_single_for_device(uport->dev->parent, port->rx_dma_addr,
 				   DMA_RX_BUF_SIZE, DMA_FROM_DEVICE);
 	geni_se_rx_init_dma(&port->se, port->rx_dma_addr, DMA_RX_BUF_SIZE);
+	geni_se_setup_s_cmd(&port->se, UART_START_READ, UART_PARAM_RFR_OPEN);
 }
 
 static void qcom_geni_serial_handle_rx_dma(struct uart_port *uport, bool drop)
