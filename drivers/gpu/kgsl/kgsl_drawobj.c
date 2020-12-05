@@ -626,8 +626,7 @@ static int drawobj_add_sync_fence(struct kgsl_device *device,
 	struct kgsl_cmd_syncpoint_fence sync;
 	struct kgsl_drawobj *drawobj = DRAWOBJ(syncobj);
 	struct kgsl_drawobj_sync_event *event;
-	struct event_fence_info *priv;
-	unsigned int id, i;
+	unsigned int id;
 
 	if (copy_struct_from_user(&sync, sizeof(sync), data, datasize))
 		return -EFAULT;
@@ -643,14 +642,11 @@ static int drawobj_add_sync_fence(struct kgsl_device *device,
 	event->syncobj = syncobj;
 	event->device = device;
 	event->context = NULL;
-
-	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
+	event->priv = NULL;
 
 	set_bit(event->id, &syncobj->pending);
 
 	event->handle = kgsl_sync_fence_async_wait(sync.fd, drawobj_sync_fence_func, event);
-
-	event->priv = priv;
 
 	if (IS_ERR_OR_NULL(event->handle)) {
 		int ret = PTR_ERR(event->handle);
@@ -674,12 +670,6 @@ static int drawobj_add_sync_fence(struct kgsl_device *device,
 	}
 
 	kgsl_get_fence_info(event);
-
-	for (i = 0; priv && i < priv->num_fences; i++) {
-		trace_syncpoint_fence(syncobj, priv->fences[i].name);
-		log_kgsl_syncpoint_fence_event(syncobj->base.context->id,
-			priv->fences[i].name);
-	}
 
 	return 0;
 }
