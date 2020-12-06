@@ -965,6 +965,12 @@ struct kgsl_sync_fence_cb *kgsl_sync_fence_async_wait(int fd,
 	if (fence == NULL)
 		return ERR_PTR(-EINVAL);
 
+	/* Match dma_fence_add_callback() without polling the driver. */
+	if (dma_fence_test_signaled_flag(fence)) {
+		dma_fence_put(fence);
+		return NULL;
+	}
+
 	/* create the callback */
 	kcb = kzalloc(sizeof(*kcb), GFP_KERNEL);
 	if (kcb == NULL) {
