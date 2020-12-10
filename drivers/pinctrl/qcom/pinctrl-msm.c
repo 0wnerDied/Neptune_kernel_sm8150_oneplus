@@ -86,12 +86,12 @@ struct msm_pinctrl {
 static u32 msm_readl_##name(struct msm_pinctrl *pctrl, \
 			    const struct msm_pingroup *g) \
 { \
-	return readl(pctrl->regs[g->tile] + g->name##_reg); \
+	return readl_relaxed(pctrl->regs[g->tile] + g->name##_reg); \
 } \
 static void msm_writel_##name(u32 val, struct msm_pinctrl *pctrl, \
 			      const struct msm_pingroup *g) \
 { \
-	writel(val, pctrl->regs[g->tile] + g->name##_reg); \
+	writel_relaxed(val, pctrl->regs[g->tile] + g->name##_reg); \
 }
 
 MSM_ACCESSOR(ctl)
@@ -104,7 +104,7 @@ static u32 msm_readl_intr_target(struct msm_pinctrl *pctrl,
 {
 	u32 reg = g->intr_target_reg ? g->intr_target_reg : g->intr_cfg_reg;
 
-	return readl(pctrl->regs[g->tile] + reg);
+	return readl_relaxed(pctrl->regs[g->tile] + reg);
 }
 
 static void msm_writel_intr_target(u32 val, struct msm_pinctrl *pctrl,
@@ -112,7 +112,7 @@ static void msm_writel_intr_target(u32 val, struct msm_pinctrl *pctrl,
 {
 	u32 reg = g->intr_target_reg ? g->intr_target_reg : g->intr_cfg_reg;
 
-	writel(val, pctrl->regs[g->tile] + reg);
+	writel_relaxed(val, pctrl->regs[g->tile] + reg);
 }
 
 static void msm_ack_intr_status(struct msm_pinctrl *pctrl,
