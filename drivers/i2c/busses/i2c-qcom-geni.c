@@ -1123,8 +1123,18 @@ static int geni_i2c_probe(struct platform_device *pdev)
 		return ret;
 
 	/* The first runtime resume precedes transfer mode detection. */
-	ret = devm_request_irq(dev, gi2c->irq, geni_i2c_irq, IRQF_NO_AUTOEN,
-			       dev_name(dev), gi2c);
+	{
+		struct device_node *ts_node;
+		unsigned long irq_flags = IRQF_NO_AUTOEN;
+
+		ts_node = of_get_compatible_child(dev->of_node, "samsung,s6sy761");
+		if (ts_node) {
+			irq_flags |= IRQF_PRIME_AFFINE;
+			of_node_put(ts_node);
+		}
+		ret = devm_request_irq(dev, gi2c->irq, geni_i2c_irq, irq_flags,
+				       dev_name(dev), gi2c);
+	}
 	if (ret)
 		return ret;
 
