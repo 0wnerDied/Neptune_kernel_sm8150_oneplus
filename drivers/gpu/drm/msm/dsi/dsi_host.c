@@ -2475,7 +2475,7 @@ int msm_dsi_host_init(struct msm_dsi *msm_dsi)
 
 	/* do not autoenable, will be enabled later */
 	ret = devm_request_irq(&pdev->dev, msm_host->irq, dsi_host_irq,
-			IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN,
+			IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN | IRQF_PRIME_AFFINE,
 			"dsi_isr", msm_host);
 	if (ret < 0)
 		return dev_err_probe(&pdev->dev, ret, "failed to request IRQ%u\n",
