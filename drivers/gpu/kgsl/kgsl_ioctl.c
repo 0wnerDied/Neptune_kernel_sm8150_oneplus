@@ -7,6 +7,8 @@
 #include "kgsl_device.h"
 #include "kgsl_sync.h"
 
+extern void adreno_touch_wake(struct kgsl_device *device);
+
 static const struct kgsl_ioctl kgsl_ioctl_funcs[] = {
 	KGSL_IOCTL_FUNC(IOCTL_KGSL_DEVICE_GETPROPERTY,
 			kgsl_ioctl_device_getproperty),
@@ -174,6 +176,9 @@ long kgsl_ioctl(struct file *filep, unsigned int cmd, unsigned long arg)
 	struct kgsl_device_private *dev_priv = filep->private_data;
 	struct kgsl_device *device = dev_priv->device;
 	long ret;
+
+	if (cmd == IOCTL_KGSL_GPU_COMMAND)
+		adreno_touch_wake(device);
 
 	ret = kgsl_ioctl_helper(filep, cmd, arg, kgsl_ioctl_funcs,
 		ARRAY_SIZE(kgsl_ioctl_funcs));
