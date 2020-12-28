@@ -6,10 +6,16 @@
 #include <linux/notifier.h>
 
 #if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+unsigned int oneplus_panel_get_refresh_rate(void);
 enum msm_dpu_panel_power_state samsung_oneplus_panel_get_power_state(void);
 int samsung_oneplus_panel_register_notifier(struct notifier_block *nb);
 int samsung_oneplus_panel_unregister_notifier(struct notifier_block *nb);
 #else
+static inline unsigned int oneplus_panel_get_refresh_rate(void)
+{
+	return 60;
+}
+
 static inline enum msm_dpu_panel_power_state
 samsung_oneplus_panel_get_power_state(void)
 {

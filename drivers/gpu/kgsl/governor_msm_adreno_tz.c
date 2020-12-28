@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/spinlock.h>
 
+#include <drm/panel-samsung-oneplus.h>
 #include "msm_adreno_devfreq.h"
 
 static DEFINE_SPINLOCK(sample_lock);
@@ -196,9 +197,9 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	*freq = stats->current_frequency;
 	priv->bin.total_time += stats->total_time;
 
-	/* Update gpu busy time as per mod_percent */
-	busy_time = stats->busy_time * priv->mod_percent;
-	do_div(busy_time, 100);
+	/* Update gpu busy time as per mod_percent and panel refresh rate */
+	busy_time = mult_frac((u64)stats->busy_time * priv->mod_percent,
+			      oneplus_panel_get_refresh_rate(), 6000);
 
 	/* busy_time should not go over total_time */
 	stats->busy_time = min_t(u64, busy_time, stats->total_time);
