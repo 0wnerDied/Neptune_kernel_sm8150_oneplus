@@ -183,6 +183,13 @@ static const struct regulator_bulk_data samsung_oneplus_dsc_supplies[] = {
 
 static BLOCKING_NOTIFIER_HEAD(samsung_oneplus_panel_notifier);
 static atomic_t samsung_oneplus_power_state = ATOMIC_INIT(MSM_DPU_PANEL_ON);
+static atomic_t samsung_oneplus_vrefresh = ATOMIC_INIT(90);
+
+unsigned int oneplus_panel_get_refresh_rate(void)
+{
+	return atomic_read(&samsung_oneplus_vrefresh);
+}
+EXPORT_SYMBOL_GPL(oneplus_panel_get_refresh_rate);
 
 enum msm_dpu_panel_power_state samsung_oneplus_panel_get_power_state(void)
 {
@@ -1677,9 +1684,11 @@ static int samsung_oneplus_seamless_switch(void *data,
 	guard(mutex)(&ctx->io_lock);
 	if (!ctx->prepared) {
 		if (ctx->control_display != new_ctrl) {
+			unsigned int vrefresh = new_ctrl == 0x30 ? 90 : 60;
+
 			WRITE_ONCE(ctx->control_display, new_ctrl);
-			samsung_oneplus_sensor_report(&ctx->fps_sensor,
-						      new_ctrl == 0x30 ? 90 : 60);
+			atomic_set(&samsung_oneplus_vrefresh, vrefresh);
+			samsung_oneplus_sensor_report(&ctx->fps_sensor, vrefresh);
 		}
 		return 0;
 	}
@@ -1710,6 +1719,7 @@ static int samsung_oneplus_seamless_switch(void *data,
 		return ret;
 
 	WRITE_ONCE(ctx->control_display, new_ctrl);
+	atomic_set(&samsung_oneplus_vrefresh, new_ctrl == 0x30 ? 90 : 60);
 	samsung_oneplus_sensor_report(&ctx->fps_sensor,
 				      new_ctrl == 0x30 ? 90 : 60);
 	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_GAMMA) &&
@@ -2232,6 +2242,7 @@ static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
 	u8 new_ctrl = samsung_oneplus_dsc_control_display(ctx);
 
 	WRITE_ONCE(ctx->control_display, new_ctrl);
+	atomic_set(&samsung_oneplus_vrefresh, new_ctrl == 0x30 ? 90 : 60);
 	if (prev_ctrl != new_ctrl)
 		samsung_oneplus_sensor_report(&ctx->fps_sensor,
 					      new_ctrl == 0x30 ? 90 : 60);
