@@ -100,6 +100,30 @@ kthread_run_on_cpu(int (*threadfn)(void *data), void *data,
 	return p;
 }
 
+/**
+ * kthread_run_perf_critical - create and wake a performance-critical thread.
+ * @perfmask: target performance CPU cluster mask (cpu_perf_mask or cpu_prime_mask)
+ * @threadfn: the function to run in the thread
+ * @data: data pointer for @threadfn()
+ * @namefmt: printf-style format string for the thread name
+ *
+ * Same as kthread_run(), but marks the kthread PF_PERF_CRITICAL and binds it
+ * to the given performance cluster mask.
+ */
+#define kthread_run_perf_critical(perfmask, threadfn, data, namefmt, ...)  \
+({									   \
+	struct task_struct *__k						   \
+		= kthread_create(threadfn, data, namefmt, ## __VA_ARGS__); \
+	if (!IS_ERR(__k)) {						   \
+		WARN_ON_ONCE((perfmask) != cpu_perf_mask &&		   \
+			     (perfmask) != cpu_prime_mask);		   \
+		__k->flags |= PF_PERF_CRITICAL;				   \
+		kthread_bind_mask(__k, perfmask);			   \
+		wake_up_process(__k);					   \
+	}								   \
+	__k;								   \
+})
+
 void free_kthread_struct(struct task_struct *k);
 void kthread_bind(struct task_struct *k, unsigned int cpu);
 void kthread_bind_mask(struct task_struct *k, const struct cpumask *mask);

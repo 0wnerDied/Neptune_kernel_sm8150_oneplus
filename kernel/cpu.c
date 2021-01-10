@@ -1485,9 +1485,21 @@ static int cpu_down_maps_locked(unsigned int cpu, enum cpuhp_state target)
 
 static int cpu_down(unsigned int cpu, enum cpuhp_state target)
 {
+	struct cpumask newmask;
 	int err;
 
 	cpu_maps_update_begin();
+	cpumask_andnot(&newmask, cpu_online_mask, cpumask_of(cpu));
+	/* One big, LITTLE, and prime CPU must remain online */
+	if ((cpumask_intersects(cpu_online_mask, cpu_lp_mask) &&
+	     !cpumask_intersects(&newmask, cpu_lp_mask)) ||
+	    (cpumask_intersects(cpu_online_mask, cpu_perf_mask) &&
+	     !cpumask_intersects(&newmask, cpu_perf_mask)) ||
+	    (cpumask_intersects(cpu_online_mask, cpu_prime_mask) &&
+	     !cpumask_intersects(&newmask, cpu_prime_mask))) {
+		cpu_maps_update_done();
+		return -EINVAL;
+	}
 	err = cpu_down_maps_locked(cpu, target);
 	cpu_maps_update_done();
 	return err;
@@ -1888,6 +1900,7 @@ int freeze_secondary_cpus(int primary)
 	int cpu, error = 0;
 
 	cpu_maps_update_begin();
+	unaffine_perf_irqs();
 	if (primary == -1) {
 		primary = cpumask_first(cpu_online_mask);
 		if (!housekeeping_cpu(primary, HK_TYPE_TIMER))
@@ -1978,6 +1991,7 @@ void thaw_secondary_cpus(void)
 
 	cpumask_clear(frozen_cpus);
 out:
+	reaffine_perf_irqs(false);
 	cpu_maps_update_done();
 }
 
