@@ -24,23 +24,40 @@ static inline u##sz __xchg_case_##name##sz(u##sz x, volatile void *ptr)		\
 	u##sz ret;								\
 	unsigned long tmp;							\
 										\
+	__XCHG_BODY(w, sfx, sz, mb, nop_lse, acq, acq_lse, rel, cl);		\
+										\
+	return ret;								\
+}
+
+#ifdef CONFIG_ARM64_LSE_ATOMICS
+#define __XCHG_BODY(w, sfx, sz, mb, nop_lse, acq, acq_lse, rel, cl)		\
+({										\
+	(void)tmp;								\
+	asm volatile(								\
+	".if 0\n" #mb #nop_lse #acq "\n.endif\n"				\
+	__LSE_PREAMBLE								\
+	"	swp" #acq_lse #rel #sfx "\t%" #w "2, %" #w "0, %1\n"		\
+	: "=&r" (ret), "+Q" (*(u##sz *)ptr)					\
+	: "r" (x)								\
+	: cl);									\
+})
+#else
+#define __XCHG_BODY(w, sfx, sz, mb, nop_lse, acq, acq_lse, rel, cl)		\
+({										\
 	asm volatile(ARM64_LSE_ATOMIC_INSN(					\
-	/* LL/SC */								\
 	"	prfm	pstl1strm, %2\n"					\
 	"1:	ld" #acq "xr" #sfx "\t%" #w "0, %2\n"				\
 	"	st" #rel "xr" #sfx "\t%w1, %" #w "3, %2\n"			\
 	"	cbnz	%w1, 1b\n"						\
 	"	" #mb,								\
-	/* LSE atomics */							\
 	"	swp" #acq_lse #rel #sfx "\t%" #w "3, %" #w "0, %2\n"		\
 		__nops(3)							\
 	"	" #nop_lse)							\
 	: "=&r" (ret), "=&r" (tmp), "+Q" (*(u##sz *)ptr)			\
 	: "r" (x)								\
 	: cl);									\
-										\
-	return ret;								\
-}
+})
+#endif
 
 __XCHG_CASE(w, b,     ,  8,        ,    ,  ,  ,  ,         )
 __XCHG_CASE(w, h,     , 16,        ,    ,  ,  ,  ,         )

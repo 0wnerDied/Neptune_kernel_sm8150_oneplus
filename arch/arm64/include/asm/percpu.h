@@ -74,6 +74,59 @@ static inline void __percpu_write_##sz(void *ptr, unsigned long val)	\
 	WRITE_ONCE(*(u##sz *)ptr, (u##sz)val);				\
 }
 
+#ifdef CONFIG_ARM64_LSE_ATOMICS
+#define __PERCPU_OP_BODY(w, sfx, sz, op_llsc, op_lse)			\
+({									\
+	(void)loop;							\
+	asm volatile(							\
+	".if 0\n" #op_llsc "\n.endif\n"				\
+	__LSE_PREAMBLE							\
+	#op_lse #sfx "\t%" #w "[val], %" #w "[tmp], %[ptr]\n"		\
+	: [tmp] "=&r" (tmp), [ptr] "+Q" (*(u##sz *)ptr)			\
+	: [val] "r" ((u##sz)(val)));					\
+})
+
+#define __PERCPU_RET_OP_BODY(w, sfx, sz, op_llsc, op_lse)		\
+({									\
+	(void)loop;							\
+	asm volatile(							\
+	__LSE_PREAMBLE							\
+	#op_lse #sfx "\t%" #w "[val], %" #w "[ret], %[ptr]\n"		\
+	#op_llsc "\t%" #w "[ret], %" #w "[ret], %" #w "[val]\n"	\
+	: [ret] "=&r" (ret), [ptr] "+Q" (*(u##sz *)ptr)			\
+	: [val] "r" ((u##sz)(val)));					\
+})
+#else
+#define __PERCPU_OP_BODY(w, sfx, sz, op_llsc, op_lse)			\
+({									\
+	asm volatile(ARM64_LSE_ATOMIC_INSN(				\
+	"1:	ldxr" #sfx "\t%" #w "[tmp], %[ptr]\n"			\
+		#op_llsc "\t%" #w "[tmp], %" #w "[tmp], %" #w "[val]\n" \
+	"	stxr" #sfx "\t%w[loop], %" #w "[tmp], %[ptr]\n"	\
+	"	cbnz	%w[loop], 1b",					\
+		#op_lse #sfx "\t%" #w "[val], %" #w "[tmp], %[ptr]\n"	\
+		__nops(3))						\
+	: [loop] "=&r" (loop), [tmp] "=&r" (tmp),			\
+	  [ptr] "+Q" (*(u##sz *)ptr)					\
+	: [val] "r" ((u##sz)(val)));					\
+})
+
+#define __PERCPU_RET_OP_BODY(w, sfx, sz, op_llsc, op_lse)		\
+({									\
+	asm volatile(ARM64_LSE_ATOMIC_INSN(				\
+	"1:	ldxr" #sfx "\t%" #w "[ret], %[ptr]\n"			\
+		#op_llsc "\t%" #w "[ret], %" #w "[ret], %" #w "[val]\n" \
+	"	stxr" #sfx "\t%w[loop], %" #w "[ret], %[ptr]\n"	\
+	"	cbnz	%w[loop], 1b",					\
+		#op_lse #sfx "\t%" #w "[val], %" #w "[ret], %[ptr]\n"	\
+		#op_llsc "\t%" #w "[ret], %" #w "[ret], %" #w "[val]\n" \
+		__nops(2))						\
+	: [loop] "=&r" (loop), [ret] "=&r" (ret),			\
+	  [ptr] "+Q" (*(u##sz *)ptr)					\
+	: [val] "r" ((u##sz)(val)));					\
+})
+#endif
+
 #define __PERCPU_OP_CASE(w, sfx, name, sz, op_llsc, op_lse)		\
 static inline void							\
 __percpu_##name##_case_##sz(void *ptr, unsigned long val)		\
@@ -81,18 +134,7 @@ __percpu_##name##_case_##sz(void *ptr, unsigned long val)		\
 	unsigned int loop;						\
 	u##sz tmp;							\
 									\
-	asm volatile (ARM64_LSE_ATOMIC_INSN(				\
-	/* LL/SC */							\
-	"1:	ldxr" #sfx "\t%" #w "[tmp], %[ptr]\n"			\
-		#op_llsc "\t%" #w "[tmp], %" #w "[tmp], %" #w "[val]\n"	\
-	"	stxr" #sfx "\t%w[loop], %" #w "[tmp], %[ptr]\n"		\
-	"	cbnz	%w[loop], 1b",					\
-	/* LSE atomics */						\
-		#op_lse #sfx "\t%" #w "[val], %" #w "[tmp], %[ptr]\n"	\
-		__nops(3))						\
-	: [loop] "=&r" (loop), [tmp] "=&r" (tmp),			\
-	  [ptr] "+Q"(*(u##sz *)ptr)					\
-	: [val] "r" ((u##sz)(val)));					\
+	__PERCPU_OP_BODY(w, sfx, sz, op_llsc, op_lse);			\
 }
 
 #define __PERCPU_RET_OP_CASE(w, sfx, name, sz, op_llsc, op_lse)		\
@@ -102,19 +144,7 @@ __percpu_##name##_return_case_##sz(void *ptr, unsigned long val)	\
 	unsigned int loop;						\
 	u##sz ret;							\
 									\
-	asm volatile (ARM64_LSE_ATOMIC_INSN(				\
-	/* LL/SC */							\
-	"1:	ldxr" #sfx "\t%" #w "[ret], %[ptr]\n"			\
-		#op_llsc "\t%" #w "[ret], %" #w "[ret], %" #w "[val]\n"	\
-	"	stxr" #sfx "\t%w[loop], %" #w "[ret], %[ptr]\n"		\
-	"	cbnz	%w[loop], 1b",					\
-	/* LSE atomics */						\
-		#op_lse #sfx "\t%" #w "[val], %" #w "[ret], %[ptr]\n"	\
-		#op_llsc "\t%" #w "[ret], %" #w "[ret], %" #w "[val]\n"	\
-		__nops(2))						\
-	: [loop] "=&r" (loop), [ret] "=&r" (ret),			\
-	  [ptr] "+Q"(*(u##sz *)ptr)					\
-	: [val] "r" ((u##sz)(val)));					\
+	__PERCPU_RET_OP_BODY(w, sfx, sz, op_llsc, op_lse);		\
 									\
 	return ret;							\
 }
