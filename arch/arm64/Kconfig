@@ -2063,6 +2063,16 @@ config ARM64_HW_AFDBM
 	  to work on pre-ARMv8.1 hardware and the performance impact is
 	  minimal. If unsure, say Y.
 
+config ARM64_LSE_ATOMICS
+	bool "Use LSE atomic instructions unconditionally"
+	default n
+	help
+	  Emit ARMv8.1 Large System Extension (LSE) atomic instructions
+	  directly without runtime alternatives patching or LL/SC fallbacks.
+
+	  Only enable this when targeting ARMv8.1+ CPUs that unconditionally
+	  implement LSE atomics.
+
 endmenu # "ARMv8.1 architectural features"
 
 menu "ARMv8.2 architectural features"

@@ -74,6 +74,36 @@ static inline void __percpu_write_##sz(void *ptr, unsigned long val)	\
 	WRITE_ONCE(*(u##sz *)ptr, (u##sz)val);				\
 }
 
+#ifdef CONFIG_ARM64_LSE_ATOMICS
+#define __PERCPU_OP_CASE(w, sfx, name, sz, op_llsc, op_lse)		\
+static inline void							\
+__percpu_##name##_case_##sz(void *ptr, unsigned long val)		\
+{									\
+	u##sz tmp;							\
+									\
+	asm volatile (							\
+	__LSE_PREAMBLE							\
+	#op_lse #sfx "\t%" #w "[val], %" #w "[tmp], %[ptr]\n"		\
+	: [tmp] "=&r" (tmp), [ptr] "+Q" (*(u##sz *)ptr)			\
+	: [val] "r" ((u##sz)(val)));					\
+}
+
+#define __PERCPU_RET_OP_CASE(w, sfx, name, sz, op_llsc, op_lse)		\
+static inline u##sz							\
+__percpu_##name##_return_case_##sz(void *ptr, unsigned long val)	\
+{									\
+	u##sz ret;							\
+									\
+	asm volatile (							\
+	__LSE_PREAMBLE							\
+	#op_lse #sfx "\t%" #w "[val], %" #w "[ret], %[ptr]\n"		\
+	#op_llsc "\t%" #w "[ret], %" #w "[ret], %" #w "[val]\n"		\
+	: [ret] "=&r" (ret), [ptr] "+Q" (*(u##sz *)ptr)			\
+	: [val] "r" ((u##sz)(val)));					\
+									\
+	return ret;							\
+}
+#else
 #define __PERCPU_OP_CASE(w, sfx, name, sz, op_llsc, op_lse)		\
 static inline void							\
 __percpu_##name##_case_##sz(void *ptr, unsigned long val)		\
@@ -118,6 +148,7 @@ __percpu_##name##_return_case_##sz(void *ptr, unsigned long val)	\
 									\
 	return ret;							\
 }
+#endif
 
 #define PERCPU_OP(name, op_llsc, op_lse)				\
 	__PERCPU_OP_CASE(w, b, name,  8, op_llsc, op_lse)		\

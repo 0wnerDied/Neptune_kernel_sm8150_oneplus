@@ -18,6 +18,22 @@
  * barrier case is generated as release+dmb for the former and
  * acquire+release for the latter.
  */
+#ifdef CONFIG_ARM64_LSE_ATOMICS
+#define __XCHG_CASE(w, sfx, name, sz, mb, nop_lse, acq, acq_lse, rel, cl)	\
+static inline u##sz __xchg_case_##name##sz(u##sz x, volatile void *ptr)		\
+{										\
+	u##sz ret;								\
+										\
+	asm volatile(								\
+	__LSE_PREAMBLE								\
+	"	swp" #acq_lse #rel #sfx "\t%" #w "2, %" #w "0, %1\n"		\
+	: "=&r" (ret), "+Q" (*(u##sz *)ptr)					\
+	: "r" (x)								\
+	: cl);									\
+										\
+	return ret;								\
+}
+#else
 #define __XCHG_CASE(w, sfx, name, sz, mb, nop_lse, acq, acq_lse, rel, cl)	\
 static inline u##sz __xchg_case_##name##sz(u##sz x, volatile void *ptr)		\
 {										\
@@ -41,6 +57,7 @@ static inline u##sz __xchg_case_##name##sz(u##sz x, volatile void *ptr)		\
 										\
 	return ret;								\
 }
+#endif
 
 __XCHG_CASE(w, b,     ,  8,        ,    ,  ,  ,  ,         )
 __XCHG_CASE(w, h,     , 16,        ,    ,  ,  ,  ,         )
