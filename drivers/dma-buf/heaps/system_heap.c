@@ -101,21 +101,38 @@ static int system_heap_set_page_encrypted(struct page *page)
 	return ret;
 }
 
-static int dup_sg_table(struct sg_table *from, struct sg_table *to)
+static int dup_sg_table(struct system_heap_buffer *buffer, struct sg_table *to)
 {
-	struct scatterlist *sg, *new_sg;
+	struct sg_table *from = &buffer->sg_table;
+	unsigned int nents = from->orig_nents;
+	struct scatterlist *src, *dst;
 	int ret, i;
 
-	ret = sg_alloc_table(to, from->orig_nents, GFP_KERNEL);
+	ret = sg_alloc_table(to, nents, GFP_KERNEL);
 	if (ret)
 		return ret;
 
-	new_sg = to->sgl;
-	for_each_sgtable_sg(from, sg, i) {
-		sg_set_page(new_sg, sg_page(sg), sg->length, sg->offset);
-		new_sg = sg_next(new_sg);
+	dst = to->sgl;
+	/* The initial flush can leave device DMA state in uncached tables. */
+	if (buffer->uncached) {
+		for_each_sgtable_sg(from, src, i) {
+			sg_set_page(dst, sg_page(src), src->length, src->offset);
+			dst = sg_next(dst);
+		}
+		return 0;
 	}
 
+	/* Both tables use sg_alloc_table(). Preserve each destination link. */
+	src = from->sgl;
+	while (nents > SG_MAX_SINGLE_ALLOC) {
+		unsigned int chain = SG_MAX_SINGLE_ALLOC - 1;
+
+		memcpy(dst, src, chain * sizeof(*dst));
+		dst = sg_chain_ptr(&dst[chain]);
+		src = sg_chain_ptr(&src[chain]);
+		nents -= chain;
+	}
+	memcpy(dst, src, nents * sizeof(*dst));
 	return 0;
 }
 
@@ -126,11 +143,11 @@ static int system_heap_attach(struct dma_buf *dmabuf,
 	struct dma_heap_attachment *a;
 	int ret;
 
-	a = kzalloc_obj(*a);
+	a = kmalloc_obj(*a);
 	if (!a)
 		return -ENOMEM;
 
-	ret = dup_sg_table(&buffer->sg_table, &a->table);
+	ret = dup_sg_table(buffer, &a->table);
 	if (ret) {
 		kfree(a);
 		return ret;
