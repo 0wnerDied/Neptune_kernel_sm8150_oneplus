@@ -266,6 +266,10 @@ static int system_heap_dma_buf_begin_cpu_access(struct dma_buf *dmabuf,
 	struct system_heap_buffer *buffer = dmabuf->priv;
 	struct dma_heap_attachment *a;
 
+#ifndef ARCH_IMPLEMENTS_FLUSH_KERNEL_VMAP_RANGE
+	if (buffer->uncached)
+		return 0;
+#endif
 	mutex_lock(&buffer->lock);
 
 	if (buffer->vmap_cnt)
@@ -289,6 +293,10 @@ static int system_heap_dma_buf_end_cpu_access(struct dma_buf *dmabuf,
 	struct system_heap_buffer *buffer = dmabuf->priv;
 	struct dma_heap_attachment *a;
 
+#ifndef ARCH_IMPLEMENTS_FLUSH_KERNEL_VMAP_RANGE
+	if (buffer->uncached)
+		return 0;
+#endif
 	mutex_lock(&buffer->lock);
 
 	if (buffer->vmap_cnt)
