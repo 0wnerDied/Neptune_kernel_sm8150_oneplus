@@ -465,7 +465,9 @@ int a6xx_ringbuffer_submitcmd(struct adreno_device *adreno_dev,
 	struct adreno_context *drawctxt = ADRENO_CONTEXT(drawobj->context);
 	struct adreno_ringbuffer *rb = drawctxt->rb;
 	int ret = 0, numibs = 0, index = 0;
+	u32 cmds_onstack[128];
 	u32 *cmds;
+	size_t cmd_dwords;
 
 	/* Count the number of IBs (if we are not skipping) */
 	if (!IS_SKIP(flags)) {
@@ -475,10 +477,15 @@ int a6xx_ringbuffer_submitcmd(struct adreno_device *adreno_dev,
 			numibs++;
 	}
 
-	cmds = kvmalloc((A6XX_COMMAND_DWORDS + (numibs * 5)) << 2, GFP_KERNEL);
-	if (!cmds) {
-		ret = -ENOMEM;
-		goto done;
+	cmd_dwords = A6XX_COMMAND_DWORDS + (numibs * 5);
+	if (cmd_dwords <= ARRAY_SIZE(cmds_onstack)) {
+		cmds = cmds_onstack;
+	} else {
+		cmds = kvmalloc(cmd_dwords << 2, GFP_KERNEL);
+		if (!cmds) {
+			ret = -ENOMEM;
+			goto done;
+		}
 	}
 
 	cmds[index++] = cp_type7_packet(CP_NOP, 1);
@@ -572,6 +579,7 @@ done:
 	trace_kgsl_issueibcmds(device, drawctxt->base.id, numibs,
 		drawobj->timestamp, drawobj->flags, ret, drawctxt->type);
 
-	kvfree(cmds);
+	if (cmds != cmds_onstack)
+		kvfree(cmds);
 	return ret;
 }
