@@ -80,54 +80,50 @@ static int snd_ctl_elem_info_compat(struct snd_ctl_file *ctl,
 				    struct snd_ctl_elem_info32 __user *data32)
 {
 	struct snd_card *card = ctl->card;
+	struct snd_ctl_elem_info data = {};
 	int err;
-	struct snd_ctl_elem_info *data __free(kfree) =
-		kzalloc_obj(*data);
-
-	if (! data)
-		return -ENOMEM;
 
 	/* copy id */
-	if (copy_from_user(&data->id, &data32->id, sizeof(data->id)))
+	if (copy_from_user(&data.id, &data32->id, sizeof(data.id)))
 		return -EFAULT;
 	/* we need to copy the item index.
 	 * hope this doesn't break anything..
 	 */
-	if (get_user(data->value.enumerated.item, &data32->value.enumerated.item))
+	if (get_user(data.value.enumerated.item, &data32->value.enumerated.item))
 		return -EFAULT;
 
 	err = snd_power_ref_and_wait(card);
 	if (err < 0)
 		return err;
-	err = snd_ctl_elem_info(ctl, data);
+	err = snd_ctl_elem_info(ctl, &data);
 	snd_power_unref(card);
 	if (err < 0)
 		return err;
 	/* restore info to 32bit */
 	/* id, type, access, count */
-	if (copy_to_user(&data32->id, &data->id, sizeof(data->id)) ||
-	    copy_to_user(&data32->type, &data->type, 3 * sizeof(u32)))
+	if (copy_to_user(&data32->id, &data.id, sizeof(data.id)) ||
+	    copy_to_user(&data32->type, &data.type, 3 * sizeof(u32)))
 		return -EFAULT;
-	if (put_user(data->owner, &data32->owner))
+	if (put_user(data.owner, &data32->owner))
 		return -EFAULT;
-	switch (data->type) {
+	switch (data.type) {
 	case SNDRV_CTL_ELEM_TYPE_BOOLEAN:
 	case SNDRV_CTL_ELEM_TYPE_INTEGER:
-		if (put_user(data->value.integer.min, &data32->value.integer.min) ||
-		    put_user(data->value.integer.max, &data32->value.integer.max) ||
-		    put_user(data->value.integer.step, &data32->value.integer.step))
+		if (put_user(data.value.integer.min, &data32->value.integer.min) ||
+		    put_user(data.value.integer.max, &data32->value.integer.max) ||
+		    put_user(data.value.integer.step, &data32->value.integer.step))
 			return -EFAULT;
 		break;
 	case SNDRV_CTL_ELEM_TYPE_INTEGER64:
 		if (copy_to_user(&data32->value.integer64,
-				 &data->value.integer64,
-				 sizeof(data->value.integer64)))
+				 &data.value.integer64,
+				 sizeof(data.value.integer64)))
 			return -EFAULT;
 		break;
 	case SNDRV_CTL_ELEM_TYPE_ENUMERATED:
 		if (copy_to_user(&data32->value.enumerated,
-				 &data->value.enumerated,
-				 sizeof(data->value.enumerated)))
+				 &data.value.enumerated,
+				 sizeof(data.value.enumerated)))
 			return -EFAULT;
 		break;
 	default:
@@ -168,6 +164,7 @@ struct snd_ctl_elem_value_x32 {
 static int get_ctl_type(struct snd_card *card, struct snd_ctl_elem_id *id,
 			int *countp)
 {
+	struct snd_ctl_elem_info info = {};
 	struct snd_kcontrol *kctl;
 	int err;
 
@@ -176,15 +173,11 @@ static int get_ctl_type(struct snd_card *card, struct snd_ctl_elem_id *id,
 	if (!kctl)
 		return -ENOENT;
 
-	struct snd_ctl_elem_info *info __free(kfree) =
-		kzalloc_obj(*info);
-	if (info == NULL)
-		return -ENOMEM;
-	info->id = *id;
-	err = kctl->info(kctl, info);
+	info.id = *id;
+	err = kctl->info(kctl, &info);
 	if (err >= 0) {
-		err = info->type;
-		*countp = info->count;
+		err = info.type;
+		*countp = info.count;
 	}
 	return err;
 }
@@ -379,44 +372,40 @@ static int snd_ctl_elem_add_compat(struct snd_ctl_file *file,
 				   struct snd_ctl_elem_info32 __user *data32,
 				   int replace)
 {
-	struct snd_ctl_elem_info *data __free(kfree) =
-		kzalloc_obj(*data);
+	struct snd_ctl_elem_info data = {};
 
-	if (! data)
-		return -ENOMEM;
-
-	/* id, type, access, count */ \
-	if (copy_from_user(&data->id, &data32->id, sizeof(data->id)) ||
-	    copy_from_user(&data->type, &data32->type, 3 * sizeof(u32)))
+	/* id, type, access, count */
+	if (copy_from_user(&data.id, &data32->id, sizeof(data.id)) ||
+	    copy_from_user(&data.type, &data32->type, 3 * sizeof(u32)))
 		return -EFAULT;
-	if (get_user(data->owner, &data32->owner))
+	if (get_user(data.owner, &data32->owner))
 		return -EFAULT;
-	switch (data->type) {
+	switch (data.type) {
 	case SNDRV_CTL_ELEM_TYPE_BOOLEAN:
 	case SNDRV_CTL_ELEM_TYPE_INTEGER:
-		if (get_user(data->value.integer.min, &data32->value.integer.min) ||
-		    get_user(data->value.integer.max, &data32->value.integer.max) ||
-		    get_user(data->value.integer.step, &data32->value.integer.step))
+		if (get_user(data.value.integer.min, &data32->value.integer.min) ||
+		    get_user(data.value.integer.max, &data32->value.integer.max) ||
+		    get_user(data.value.integer.step, &data32->value.integer.step))
 			return -EFAULT;
 		break;
 	case SNDRV_CTL_ELEM_TYPE_INTEGER64:
-		if (copy_from_user(&data->value.integer64,
+		if (copy_from_user(&data.value.integer64,
 				   &data32->value.integer64,
-				   sizeof(data->value.integer64)))
+				   sizeof(data.value.integer64)))
 			return -EFAULT;
 		break;
 	case SNDRV_CTL_ELEM_TYPE_ENUMERATED:
-		if (copy_from_user(&data->value.enumerated,
+		if (copy_from_user(&data.value.enumerated,
 				   &data32->value.enumerated,
-				   sizeof(data->value.enumerated)))
+				   sizeof(data.value.enumerated)))
 			return -EFAULT;
-		data->value.enumerated.names_ptr =
-			(uintptr_t)compat_ptr(data->value.enumerated.names_ptr);
+		data.value.enumerated.names_ptr =
+			(uintptr_t)compat_ptr(data.value.enumerated.names_ptr);
 		break;
 	default:
 		break;
 	}
-	return snd_ctl_elem_add(file, data, replace);
+	return snd_ctl_elem_add(file, &data, replace);
 }
 
 enum {
