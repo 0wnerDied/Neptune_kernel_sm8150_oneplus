@@ -1038,15 +1038,6 @@ EXPORT_SYMBOL_GPL(ufshcd_is_hba_active);
  */
 void ufshcd_pm_qos_init(struct ufs_hba *hba)
 {
-	guard(mutex)(&hba->pm_qos_mutex);
-
-	if (hba->pm_qos_enabled)
-		return;
-
-	cpu_latency_qos_add_request(&hba->pm_qos_req, PM_QOS_DEFAULT_VALUE);
-
-	if (cpu_latency_qos_request_active(&hba->pm_qos_req))
-		hba->pm_qos_enabled = true;
 }
 
 /**
@@ -1055,13 +1046,6 @@ void ufshcd_pm_qos_init(struct ufs_hba *hba)
  */
 void ufshcd_pm_qos_exit(struct ufs_hba *hba)
 {
-	guard(mutex)(&hba->pm_qos_mutex);
-
-	if (!hba->pm_qos_enabled)
-		return;
-
-	cpu_latency_qos_remove_request(&hba->pm_qos_req);
-	hba->pm_qos_enabled = false;
 }
 
 /**
@@ -1071,12 +1055,6 @@ void ufshcd_pm_qos_exit(struct ufs_hba *hba)
  */
 void ufshcd_pm_qos_update(struct ufs_hba *hba, bool on)
 {
-	guard(mutex)(&hba->pm_qos_mutex);
-
-	if (!hba->pm_qos_enabled)
-		return;
-
-	cpu_latency_qos_update_request(&hba->pm_qos_req, on ? 0 : PM_QOS_DEFAULT_VALUE);
 }
 EXPORT_SYMBOL_GPL(ufshcd_pm_qos_update);
 
