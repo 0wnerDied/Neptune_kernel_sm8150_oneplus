@@ -65,22 +65,24 @@ struct kgsl_page_pool {
 	u32 max_pages;
 };
 #else
+#include <linux/llist.h>
+
 /**
  * struct kgsl_page_pool - Structure to hold information for the pool
  * @pool_order: Page order describing the size of the page
  * @page_count: Number of pages currently present in the pool
  * @reserved_pages: Number of pages reserved at init for the pool
- * @list_lock: Spinlock for page list in the pool
- * @page_list: List of pages held/reserved in this pool
+ * @list_lock: Spinlock serializing page removal from @page_list
+ * @page_list: Lockless list of pages held/reserved in this pool
  * @debug_root: Pointer to the debugfs root for this pool
  * @max_pages: Limit on number of pages this pool can hold
  */
 struct kgsl_page_pool {
 	u32 pool_order;
-	u32 page_count;
+	atomic_t page_count;
 	u32 reserved_pages;
 	spinlock_t list_lock;
-	struct list_head page_list;
+	struct llist_head page_list;
 	struct dentry *debug_root;
 	u32 max_pages;
 };
