@@ -123,6 +123,11 @@ static void kgsl_pool_cache_destroy(void)
 	kmem_cache_destroy(addr_page_cache);
 }
 
+static inline u32 kgsl_pool_page_count(struct kgsl_page_pool *pool)
+{
+	return READ_ONCE(pool->page_count);
+}
+
 static void kgsl_destroy_page_pool(struct kgsl_page_pool *pool)
 {
 	mempool_destroy(pool->mempool);
@@ -130,19 +135,16 @@ static void kgsl_destroy_page_pool(struct kgsl_page_pool *pool)
 
 #else
 
+static inline u32 kgsl_pool_page_count(struct kgsl_page_pool *pool)
+{
+	return atomic_read(&pool->page_count);
+}
+
 static int
 __kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
 {
-	spin_lock(&pool->list_lock);
-	list_add_tail(&p->lru, &pool->page_list);
-
-	/*
-	 * page_count may be read without the list_lock held. Use WRITE_ONCE
-	 * to avoid compiler optimizations that may break consistency.
-	 */
-	ASSERT_EXCLUSIVE_WRITER(pool->page_count);
-	WRITE_ONCE(pool->page_count, pool->page_count + 1);
-	spin_unlock(&pool->list_lock);
+	atomic_inc(&pool->page_count);
+	llist_add((struct llist_node *)&p->lru, &pool->page_list);
 
 	return 0;
 }
@@ -150,26 +152,19 @@ __kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
 static struct page *
 __kgsl_pool_get_page(struct kgsl_page_pool *pool)
 {
-	struct page *p;
+	struct llist_node *node = llist_del_first(&pool->page_list);
 
-	p = list_first_entry_or_null(&pool->page_list, struct page, lru);
-	if (p) {
-		/*
-		 * page_count may be read without the list_lock held. Use
-		 * WRITE_ONCE to avoid compiler optimizations that may break
-		 * consistency.
-		 */
-		ASSERT_EXCLUSIVE_WRITER(pool->page_count);
-		WRITE_ONCE(pool->page_count, pool->page_count - 1);
-		list_del(&p->lru);
-	}
+	if (!node)
+		return NULL;
 
-	return p;
+	atomic_dec(&pool->page_count);
+	return container_of((struct list_head *)node, struct page, lru);
 }
 
 static void kgsl_pool_list_init(struct kgsl_page_pool *pool)
 {
-	INIT_LIST_HEAD(&pool->page_list);
+	atomic_set(&pool->page_count, 0);
+	init_llist_head(&pool->page_list);
 }
 
 static void kgsl_pool_cache_init(void)
@@ -233,8 +228,7 @@ _kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
 		return;
 	}
 
-	/* Use READ_ONCE to read page_count without holding list_lock */
-	trace_kgsl_pool_add_page(pool->pool_order, READ_ONCE(pool->page_count));
+	trace_kgsl_pool_add_page(pool->pool_order, kgsl_pool_page_count(pool));
 	mod_node_page_state(page_pgdat(p),  NR_KERNEL_MISC_RECLAIMABLE,
 				(1 << pool->pool_order));
 }
@@ -245,13 +239,17 @@ _kgsl_pool_get_page(struct kgsl_page_pool *pool)
 {
 	struct page *p = NULL;
 
+#ifndef CONFIG_QCOM_KGSL_SORT_POOL
+	if (llist_empty(&pool->page_list))
+		return NULL;
+#endif
+
 	spin_lock(&pool->list_lock);
 	p = __kgsl_pool_get_page(pool);
 	spin_unlock(&pool->list_lock);
 	if (p != NULL) {
-		/* Use READ_ONCE to read page_count without holding list_lock */
 		trace_kgsl_pool_get_page(pool->pool_order,
-				READ_ONCE(pool->page_count));
+				kgsl_pool_page_count(pool));
 		mod_node_page_state(page_pgdat(p), NR_KERNEL_MISC_RECLAIMABLE,
 				-(1 << pool->pool_order));
 	}
@@ -266,9 +264,7 @@ int kgsl_pool_size_total(void)
 	for (i = 0; i < kgsl_num_pools; i++) {
 		struct kgsl_page_pool *kgsl_pool = &kgsl_pools[i];
 
-		spin_lock(&kgsl_pool->list_lock);
-		total += kgsl_pool->page_count * (1 << kgsl_pool->pool_order);
-		spin_unlock(&kgsl_pool->list_lock);
+		total += kgsl_pool_page_count(kgsl_pool) << kgsl_pool->pool_order;
 	}
 
 	return total;
@@ -282,12 +278,11 @@ static unsigned long kgsl_pool_size_nonreserved(void)
 
 	for (i = 0; i < kgsl_num_pools; i++) {
 		struct kgsl_page_pool *pool = &kgsl_pools[i];
+		u32 count = kgsl_pool_page_count(pool);
 
-		spin_lock(&pool->list_lock);
-		if (pool->page_count > pool->reserved_pages)
-			total += (pool->page_count - pool->reserved_pages) *
-					(1 << pool->pool_order);
-		spin_unlock(&pool->list_lock);
+		if (count > pool->reserved_pages)
+			total += (unsigned long)(count - pool->reserved_pages) <<
+					pool->pool_order;
 	}
 
 	return total;
@@ -303,8 +298,11 @@ _kgsl_pool_get_nonreserved_page(struct kgsl_page_pool *pool)
 {
 	struct page *p = NULL;
 
+	if (kgsl_pool_page_count(pool) <= pool->reserved_pages)
+		return NULL;
+
 	spin_lock(&pool->list_lock);
-	if (pool->page_count <= pool->reserved_pages) {
+	if (kgsl_pool_page_count(pool) <= pool->reserved_pages) {
 		spin_unlock(&pool->list_lock);
 		return NULL;
 	}
@@ -312,9 +310,8 @@ _kgsl_pool_get_nonreserved_page(struct kgsl_page_pool *pool)
 	p = __kgsl_pool_get_page(pool);
 	spin_unlock(&pool->list_lock);
 	if (p != NULL) {
-		/* Use READ_ONCE to read page_count without holding list_lock */
 		trace_kgsl_pool_get_page(pool->pool_order,
-					READ_ONCE(pool->page_count));
+					kgsl_pool_page_count(pool));
 		mod_node_page_state(page_pgdat(p), NR_KERNEL_MISC_RECLAIMABLE,
 				-(1 << pool->pool_order));
 	}
@@ -548,8 +545,7 @@ void kgsl_pool_free_page(struct page *page)
 	if (!kgsl_pool_max_pages ||
 			(kgsl_pool_size_total() < kgsl_pool_max_pages)) {
 		pool = _kgsl_get_pool_from_order(page_order);
-		/* Use READ_ONCE to read page_count without holding list_lock */
-		if (pool && (READ_ONCE(pool->page_count) < pool->max_pages)) {
+		if (pool && (kgsl_pool_page_count(pool) < pool->max_pages)) {
 			_kgsl_pool_add_page(pool, page);
 			return;
 		}
@@ -596,8 +592,7 @@ int kgsl_pool_page_count_get(void *data, u64 *val)
 {
 	struct kgsl_page_pool *pool = data;
 
-	/* Use READ_ONCE to read page_count without holding list_lock */
-	*val = (u64) READ_ONCE(pool->page_count);
+	*val = (u64)kgsl_pool_page_count(pool);
 	return 0;
 }
 
