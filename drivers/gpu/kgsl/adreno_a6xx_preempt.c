@@ -22,6 +22,8 @@ static void _update_wptr(struct adreno_device *adreno_dev, bool reset_timer,
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct adreno_ringbuffer *rb = adreno_dev->cur_rb;
 	unsigned long flags;
+	bool do_fenced_write = false;
+	u32 wptr = 0;
 	int ret = 0;
 
 	spin_lock_irqsave(&rb->preempt_lock, flags);
@@ -29,22 +31,19 @@ static void _update_wptr(struct adreno_device *adreno_dev, bool reset_timer,
 	if (!atomic) {
 		/*
 		 * We might have skipped updating the wptr in case we are in
-		 * dispatcher context. Do it now.
+		 * dispatcher context. Do it now outside preempt_lock.
 		 */
 		if (rb->skip_inline_wptr) {
-
-			ret = kgsl_a6xx_fenced_write(adreno_dev,
-				A6XX_CP_RB_WPTR, rb->wptr,
-				FENCE_STATUS_WRITEDROPPED0_MASK);
-
+			wptr = rb->wptr;
+			do_fenced_write = true;
 			reset_timer = true;
 			rb->skip_inline_wptr = false;
 		}
 	} else {
-		unsigned int wptr;
+		unsigned int hw_wptr;
 
-		kgsl_regread(device, A6XX_CP_RB_WPTR, &wptr);
-		if (wptr != rb->wptr) {
+		kgsl_regread(device, A6XX_CP_RB_WPTR, &hw_wptr);
+		if (hw_wptr != rb->wptr) {
 			kgsl_regwrite(device, A6XX_CP_RB_WPTR, rb->wptr);
 			reset_timer = true;
 		}
@@ -56,7 +55,9 @@ static void _update_wptr(struct adreno_device *adreno_dev, bool reset_timer,
 
 	spin_unlock_irqrestore(&rb->preempt_lock, flags);
 
-	if (!atomic) {
+	if (do_fenced_write) {
+		ret = kgsl_a6xx_fenced_write(adreno_dev, A6XX_CP_RB_WPTR, wptr,
+					     FENCE_STATUS_WRITEDROPPED0_MASK);
 		/* If WPTR update fails, set the fault and trigger recovery */
 		if (ret) {
 			gmu_core_fault_snapshot(device, GMU_FAULT_PANIC_NONE);
