@@ -242,21 +242,6 @@ static int __init setup_proxy_exec(char *str)
 __setup("sched_proxy_exec", setup_proxy_exec);
 
 /*
- * Debugging: various feature bits
- *
- * If SCHED_DEBUG is disabled, each compilation unit has its own copy of
- * sysctl_sched_features, defined in sched.h, to allow constants propagation
- * at compile time and compiler optimization based on features default.
- */
-#define SCHED_FEAT(name, enabled)	\
-	(1UL << __SCHED_FEAT_##name) * enabled |
-__read_mostly unsigned int sysctl_sched_features =
-#include "features.h"
-	0;
-EXPORT_SYMBOL_GPL(sysctl_sched_features);
-#undef SCHED_FEAT
-
-/*
  * Print a warning if need_resched is set for the given duration (if
  * LATENCY_WARN is enabled).
  *
