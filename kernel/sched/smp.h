@@ -9,7 +9,13 @@
  */
 #include <linux/types.h>
 
+#include "features.h"
+
+#if SCHED_FEAT_TTWU_QUEUE || IS_ENABLED(CONFIG_ANDROID_VENDOR_HOOKS)
 extern void sched_ttwu_pending(void *arg);
+#else
+static inline void sched_ttwu_pending(void *arg) { }
+#endif
 
 extern bool call_function_single_prep_ipi(int cpu);
 
