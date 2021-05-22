@@ -1402,6 +1402,8 @@ struct rq {
 #endif
 
 	atomic_t		nr_iowait;
+
+	ANDROID_OEM_DATA_ARRAY(1, 16);
 } __no_randomize_layout;
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
