@@ -105,6 +105,15 @@ unsigned int hyp_gicv3_nr_lr;
 
 void __kvm_hyp_host_forward_smc(struct kvm_cpu_context *host_ctxt);
 
+static int pkvm_refill_memcache(struct pkvm_hyp_vcpu *hyp_vcpu)
+{
+	struct kvm_vcpu *host_vcpu = hyp_vcpu->host_vcpu;
+
+	return refill_memcache(&hyp_vcpu->vcpu.arch.stage2_mc,
+			       host_vcpu->arch.stage2_mc.nr_pages,
+			       &host_vcpu->arch.stage2_mc);
+}
+
 typedef void (*hyp_entry_exit_handler_fn)(struct pkvm_hyp_vcpu *);
 
 static bool pvm_sys64_is_write(u64 esr)
@@ -270,6 +279,12 @@ static void handle_pvm_entry_hvc64(struct pkvm_hyp_vcpu *hyp_vcpu)
 	struct kvm_vcpu *vcpu = &hyp_vcpu->vcpu;
 	u64 ret = READ_ONCE(vcpu_gp_regs(host_vcpu)[0]);
 	u32 psci_fn = smccc_get_function(vcpu);
+
+	/* The guest retries the MAP once the host has topped up the memcache. */
+	if (psci_fn == ARM_SMCCC_VENDOR_HYP_KVM_MMIO_GUARD_MAP_FUNC_ID) {
+		pkvm_refill_memcache(hyp_vcpu);
+		return;
+	}
 
 	switch (psci_fn) {
 	case PSCI_0_2_FN_CPU_ON:
@@ -441,6 +456,7 @@ static void handle_pvm_exit_hvc64(struct pkvm_hyp_vcpu *hyp_vcpu)
 
 	case PSCI_0_2_FN_AFFINITY_INFO:
 	case PSCI_0_2_FN64_AFFINITY_INFO:
+	case ARM_SMCCC_VENDOR_HYP_KVM_MMIO_GUARD_MAP_FUNC_ID:
 	case PSCI_1_1_FN_SYSTEM_RESET2:
 	case PSCI_1_1_FN64_SYSTEM_RESET2:
 		n = 3;
@@ -978,15 +994,6 @@ DEFINE_KVM_HOST_HCALL(int, __kvm_vcpu_run, struct kvm_vcpu __kern *, vcpu)
 	}
 
 	return ret;
-}
-
-static int pkvm_refill_memcache(struct pkvm_hyp_vcpu *hyp_vcpu)
-{
-	struct kvm_vcpu *host_vcpu = hyp_vcpu->host_vcpu;
-
-	return refill_memcache(&hyp_vcpu->vcpu.arch.stage2_mc,
-			       host_vcpu->arch.stage2_mc.nr_pages,
-			       &host_vcpu->arch.stage2_mc);
 }
 
 DEFINE_KVM_HOST_HCALL(int, __pkvm_host_donate_guest,
