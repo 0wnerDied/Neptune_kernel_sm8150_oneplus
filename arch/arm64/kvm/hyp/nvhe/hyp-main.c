@@ -477,11 +477,14 @@ static void handle_pvm_exit_dabt(struct pkvm_hyp_vcpu *hyp_vcpu)
 
 	/*
 	 * EL2 has no memslot view: a decodable data abort is prepared as MMIO
-	 * for the host to resolve. On unbacked memory the host injects an SEA
-	 * for one with ISV clear (LDP/STP, atomics), which EL2 does not
-	 * decode, and skips a cache maintenance operation, as for any guest.
+	 * for the host to resolve, unless the VM enrolled in the MMIO guard and
+	 * the access touches an unguarded page; the host then sees ISV clear.
+	 * On unbacked memory the host injects an SEA for an abort with ISV
+	 * clear and skips a cache maintenance operation, as for any guest.
 	 */
-	vcpu->mmio_needed = kvm_vcpu_dabt_isvalid(vcpu);
+	vcpu->mmio_needed = __pkvm_check_ioguard_page(hyp_vcpu);
+	if (!vcpu->mmio_needed)
+		host_vcpu->arch.fault.esr_el2 &= ~ESR_ELx_ISV;
 
 	/* r0 as transfer register between the guest and the host. */
 	if (vcpu->mmio_needed && kvm_vcpu_dabt_iswrite(vcpu)) {
