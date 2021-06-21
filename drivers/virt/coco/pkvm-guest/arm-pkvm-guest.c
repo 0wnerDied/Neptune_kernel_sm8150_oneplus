@@ -90,7 +90,7 @@ static int mmio_guard_ioremap_hook(phys_addr_t phys, size_t size,
 	end = ALIGN(phys + size, max(pkvm_granule, PAGE_SIZE));
 	phys = ALIGN_DOWN(phys, max(pkvm_granule, PAGE_SIZE));
 
-	WARN_ON_ONCE(arm_smccc_do_range(ARM_SMCCC_VENDOR_HYP_KVM_MMIO_GUARD_FUNC_ID,
+	WARN_ON_ONCE(arm_smccc_do_range(ARM_SMCCC_VENDOR_HYP_KVM_MMIO_GUARD_MAP_FUNC_ID,
 					phys, end - phys));
 	return 0;
 }
@@ -104,7 +104,7 @@ static bool __init mmio_guard_available(void)
 	struct memblock_region *region;
 	phys_addr_t prev_end = 0;
 
-	if (!kvm_arm_hyp_service_available(ARM_SMCCC_KVM_FUNC_MMIO_GUARD))
+	if (!kvm_arm_hyp_service_available(ARM_SMCCC_KVM_FUNC_MMIO_GUARD_MAP))
 		return false;
 
 	if (pkvm_granule <= PAGE_SIZE)
