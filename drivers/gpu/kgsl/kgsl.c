@@ -5291,6 +5291,7 @@ int kgsl_request_irq(struct platform_device *pdev, const char *name,
 {
 	int ret, num = -EINVAL;
 	const char *irq_name = name;
+	unsigned long irqflags = IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN;
 
 	/*
 	 * Get IRQ by name if available, else try alt_name if previous failed,
@@ -5320,8 +5321,11 @@ int kgsl_request_irq(struct platform_device *pdev, const char *name,
 		return num;
 	}
 
+	if (name && !strcmp(name, "kgsl_3d0_irq"))
+		irqflags |= IRQF_PERF_AFFINE;
+
 	ret = devm_request_irq(&pdev->dev, num, handler,
-			       IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN, irq_name, data);
+			       irqflags, irq_name, data);
 
 	if (ret) {
 		dev_err(&pdev->dev, "Unable to get interrupt %s: %d\n",
@@ -5410,6 +5414,8 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 	}
 
 	sched_set_fifo(device->events_worker->task);
+	device->events_worker->task->flags |= PF_PERF_CRITICAL;
+	set_cpus_allowed_ptr(device->events_worker->task, cpu_perf_mask);
 
 	status = kgsl_reclaim_init();
 	if (status)
