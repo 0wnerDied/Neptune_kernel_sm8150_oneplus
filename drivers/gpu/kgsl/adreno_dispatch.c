@@ -2746,6 +2746,9 @@ int adreno_dispatcher_init(struct adreno_device *adreno_dev)
 		kobject_put(&dispatcher->kobj);
 		return PTR_ERR(adreno_dev->scheduler_worker);
 	}
+	adreno_dev->scheduler_worker->task->flags |= PF_PERF_CRITICAL;
+	set_cpus_allowed_ptr(adreno_dev->scheduler_worker->task,
+			     cpu_perf_mask);
 
 	WARN_ON(sysfs_create_files(&device->dev->kobj, _dispatch_attr_list));
 
