@@ -144,9 +144,10 @@ static int dma_heap_open(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static struct dma_buf *dma_heap_ioctl_allocate(struct file *file, void *data)
+static struct dma_buf *
+dma_heap_ioctl_allocate(struct file *file,
+			struct dma_heap_allocation_data *heap_allocation)
 {
-	struct dma_heap_allocation_data *heap_allocation = data;
 	struct dma_heap *heap = file->private_data;
 	struct dma_buf *dmabuf;
 	int fd;
@@ -175,8 +176,31 @@ static unsigned int dma_heap_ioctl_cmds[] = {
 	DMA_HEAP_IOCTL_ALLOC,
 };
 
-static long dma_heap_ioctl(struct file *file, unsigned int ucmd,
-			   unsigned long arg)
+static long dma_heap_ioctl_alloc_fast(struct file *file, void __user *uarg)
+{
+	struct dma_heap_allocation_data data;
+	struct dma_buf *dmabuf;
+
+	if (copy_from_user(&data, uarg, sizeof(data)))
+		return -EFAULT;
+
+	dmabuf = dma_heap_ioctl_allocate(file, &data);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
+
+	if (copy_to_user(uarg, &data, sizeof(data))) {
+		put_unused_fd(data.fd);
+		dma_buf_put(dmabuf);
+		return -EFAULT;
+	}
+
+	dma_buf_fd_install(dmabuf, data.fd);
+	return 0;
+}
+
+static noinline long dma_heap_ioctl_compat_size(struct file *file,
+						unsigned int ucmd,
+						unsigned long arg)
 {
 	char stack_kdata[128];
 	char *kdata = stack_kdata;
@@ -222,7 +246,8 @@ static long dma_heap_ioctl(struct file *file, unsigned int ucmd,
 
 	switch (kcmd) {
 	case DMA_HEAP_IOCTL_ALLOC:
-		dmabuf = dma_heap_ioctl_allocate(file, kdata);
+		dmabuf = dma_heap_ioctl_allocate(
+			file, (struct dma_heap_allocation_data *)kdata);
 
 		if (IS_ERR(dmabuf)) {
 			ret = PTR_ERR(dmabuf);
@@ -248,6 +273,15 @@ err:
 	if (kdata != stack_kdata)
 		kfree(kdata);
 	return ret;
+}
+
+static long dma_heap_ioctl(struct file *file, unsigned int ucmd,
+			   unsigned long arg)
+{
+	if (likely(ucmd == DMA_HEAP_IOCTL_ALLOC))
+		return dma_heap_ioctl_alloc_fast(file, (void __user *)arg);
+
+	return dma_heap_ioctl_compat_size(file, ucmd, arg);
 }
 
 static const struct file_operations dma_heap_fops = {
