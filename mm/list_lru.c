@@ -309,18 +309,25 @@ EXPORT_SYMBOL_GPL(list_lru_isolate_move);
 unsigned long list_lru_count_one(struct list_lru *lru,
 				 int nid, struct mem_cgroup *memcg)
 {
-	struct list_lru_one *l;
-	long count;
+#ifdef CONFIG_MEMCG
+	int idx = memcg_kmem_id(memcg);
 
-	rcu_read_lock();
-	l = list_lru_from_memcg_idx(lru, nid, memcg_kmem_id(memcg));
-	count = l ? READ_ONCE(l->nr_items) : 0;
-	rcu_read_unlock();
+	if (list_lru_memcg_aware(lru) && idx >= 0) {
+		struct list_lru_one *l;
+		long count;
 
-	if (unlikely(count < 0))
-		count = 0;
+		rcu_read_lock();
+		l = list_lru_from_memcg_idx(lru, nid, idx);
+		count = l ? READ_ONCE(l->nr_items) : 0;
+		rcu_read_unlock();
 
-	return count;
+		if (unlikely(count < 0))
+			count = 0;
+
+		return count;
+	}
+#endif
+	return READ_ONCE(lru->node[nid].lru.nr_items);
 }
 EXPORT_SYMBOL_GPL(list_lru_count_one);
 
