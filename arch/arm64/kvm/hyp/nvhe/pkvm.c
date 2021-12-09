@@ -488,9 +488,9 @@ static int pkvm_vcpu_init_psci(struct pkvm_hyp_vcpu *hyp_vcpu, u32 mp_state)
 	}
 
 	hyp_assert_write_lock_held(&vm_table_lock);
-	if (hyp_vm->primary_vcpu)
+	if (READ_ONCE(hyp_vm->primary_vcpu))
 		return -EINVAL;
-	hyp_vm->primary_vcpu = hyp_vcpu;
+	WRITE_ONCE(hyp_vm->primary_vcpu, hyp_vcpu);
 
 	host_vcpu = hyp_vcpu->host_vcpu;
 	reset_state->pc = READ_ONCE(*vcpu_pc(host_vcpu));
@@ -1097,8 +1097,8 @@ unclaim:
 	 * Under vm_table_lock, so no other claim can have landed: undo
 	 * this one.
 	 */
-	if (hyp_vm->primary_vcpu == hyp_vcpu)
-		hyp_vm->primary_vcpu = NULL;
+	if (READ_ONCE(hyp_vm->primary_vcpu) == hyp_vcpu)
+		WRITE_ONCE(hyp_vm->primary_vcpu, NULL);
 unlock:
 	hyp_write_unlock(&vm_table_lock);
 	if (ret)
@@ -1365,6 +1365,7 @@ void pkvm_poison_pvmfw_pages(void)
 int pkvm_reset_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu)
 {
 	struct vcpu_reset_state *reset_state = &hyp_vcpu->vcpu.arch.reset_state;
+	struct pkvm_hyp_vm *hyp_vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
 
 	/*
 	 * Pairs with smp_store_release(&reset_state->reset, true) in
@@ -1388,6 +1389,34 @@ int pkvm_reset_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu)
 
 	/* Must be done after resetting sys registers. */
 	kvm_reset_vcpu_psci(&hyp_vcpu->vcpu, reset_state);
+
+	/*
+	 * pvmfw boot: the primary vCPU enters the firmware (PC = pvmfw entry,
+	 * X0-X14 from the host). PKVM_PVMFW_ENTERED fires this at most once --
+	 * the primary slot is sticky, so a plain '== hyp_vcpu' would re-enter on
+	 * every reset.
+	 */
+	if (pkvm_hyp_vm_has_pvmfw(hyp_vm) &&
+	    READ_ONCE(hyp_vm->primary_vcpu) == hyp_vcpu) {
+		struct kvm_vcpu *host_vcpu = hyp_vcpu->host_vcpu;
+		u64 entry = hyp_vm->kvm.arch.pkvm.pvmfw_load_addr;
+		int i;
+
+		/* X0 - X14 provided by the VMM (preserved) */
+		for (i = 0; i <= 14; ++i) {
+			u64 val = vcpu_get_reg(host_vcpu, i);
+
+			vcpu_set_reg(&hyp_vcpu->vcpu, i, val);
+		}
+
+		/* X15: Boot protocol version */
+		vcpu_set_reg(&hyp_vcpu->vcpu, 15, 0);
+
+		/* PC: IPA of pvmfw base */
+		*vcpu_pc(&hyp_vcpu->vcpu) = entry;
+
+		WRITE_ONCE(hyp_vm->primary_vcpu, PKVM_PVMFW_ENTERED);
+	}
 
 	hyp_vcpu->exit_code = 0;
 	return 0;

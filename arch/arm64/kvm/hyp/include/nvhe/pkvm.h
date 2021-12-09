@@ -25,6 +25,12 @@
 				 HCR_EL2_TTLBOS)
 
 /*
+ * Sentinel for 'struct pkvm_hyp_vm::primary_vcpu': the primary vCPU has been
+ * claimed and has entered the pVM firmware. Sticky; never matches a real vCPU.
+ */
+#define PKVM_PVMFW_ENTERED	((struct pkvm_hyp_vcpu *)-1L)
+
+/*
  * Holds the relevant data for maintaining the vcpu state completely at hyp.
  */
 struct pkvm_hyp_vcpu {
@@ -66,8 +72,9 @@ struct pkvm_hyp_vm {
 	hyp_spinlock_t pgtable_lock;
 
 	/*
-	 * The vCPU initialised RUNNABLE: claimed under vm_table_lock,
-	 * released only if its own init fails.
+	 * The vCPU initialised RUNNABLE: claimed under vm_table_lock (write),
+	 * released only if its own init fails. Once it has entered the pVM
+	 * firmware the slot holds PKVM_PVMFW_ENTERED (pvmfw VMs only).
 	 */
 	struct pkvm_hyp_vcpu *primary_vcpu;
 
