@@ -130,6 +130,11 @@ enum kvm_invalid_pte_type {
 	 * host.
 	 */
 	KVM_GUEST_INVALID_PTE_TYPE_POISONED,
+
+	/*
+	 * A guest MMIO mapping registered via the MMIO guard.
+	 */
+	KVM_GUEST_INVALID_PTE_TYPE_MMIO,
 };
 
 static inline bool kvm_pte_valid(kvm_pte_t pte)
