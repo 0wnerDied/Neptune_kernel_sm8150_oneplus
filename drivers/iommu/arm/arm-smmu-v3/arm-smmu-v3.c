@@ -4794,7 +4794,7 @@ static int arm_smmu_device_hw_probe(struct arm_smmu_device *smmu)
 	int ret;
 
 	/* IDR0 */
-	ret = arm_smmu_device_idr0_probe(smmu, disable_msipolling, &reg);
+	ret = arm_smmu_device_idr0_probe(smmu, false, &reg);
 	if (ret)
 		return ret;
 
@@ -4861,9 +4861,6 @@ static int arm_smmu_device_hw_probe(struct arm_smmu_device *smmu)
 			 "failed to set DMA mask for table walker\n");
 
 	arm_smmu_device_iidr_probe(smmu);
-
-	if (arm_smmu_sva_supported(smmu))
-		smmu->features |= ARM_SMMU_FEAT_SVA;
 
 	dev_info(smmu->dev, "oas %lu-bit (features 0x%08x)\n",
 		 smmu->oas, smmu->features);
@@ -5185,6 +5182,12 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	ret = arm_smmu_device_hw_probe(smmu);
 	if (ret)
 		return ret;
+
+	if (arm_smmu_sva_supported(smmu))
+		smmu->features |= ARM_SMMU_FEAT_SVA;
+
+	if (disable_msipolling)
+		smmu->options &= ~ARM_SMMU_OPT_MSIPOLL;
 
 	/* Initialise in-memory data structures */
 	ret = arm_smmu_init_structures(smmu);
