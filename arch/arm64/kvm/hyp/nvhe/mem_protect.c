@@ -382,6 +382,7 @@ int __pkvm_guest_relinquish_to_host(struct pkvm_hyp_vcpu *vcpu,
 	phys = kvm_pte_to_phys(pte);
 	phys += ipa - addr;
 	hyp_poison_range(phys, PAGE_SIZE);
+	psci_mem_protect_dec(1);
 
 	/* Zap the guest stage2 pte and return ownership to the host */
 	WARN_ON(host_stage2_set_owner_locked(phys, PAGE_SIZE, PKVM_ID_HOST));
@@ -1195,6 +1196,7 @@ int __pkvm_guest_share_host(struct pkvm_hyp_vcpu *vcpu, u64 gfn, u64 nr_pages)
 				       &vcpu->vcpu.arch.stage2_mc, 0));
 	WARN_ON(__host_set_page_state_range(phys, size, PKVM_PAGE_SHARED_BORROWED));
 	WARN_ON(pkvm_iommu_host_stage2_idmap(phys, phys + size, PKVM_HOST_MEM_PROT));
+	psci_mem_protect_dec(size >> PAGE_SHIFT);
 unlock:
 	guest_unlock_component(vm);
 	host_unlock_component();
@@ -1230,6 +1232,7 @@ int __pkvm_guest_unshare_host(struct pkvm_hyp_vcpu *vcpu, u64 gfn, u64 nr_pages)
 	meta = host_stage2_encode_gfn_meta(vm, gfn);
 	WARN_ON(host_stage2_set_owner_metadata_locked(phys, size,
 						      PKVM_ID_GUEST, meta));
+	psci_mem_protect_inc(size >> PAGE_SHIFT);
 	WARN_ON(kvm_pgtable_stage2_map(&vm->pgt, ipa, size, phys,
 				       pkvm_mkstate(KVM_PGTABLE_PROT_RWX, PKVM_PAGE_OWNED),
 				       &vcpu->vcpu.arch.stage2_mc, 0));
@@ -1657,6 +1660,7 @@ int __pkvm_host_force_reclaim_page_guest(phys_addr_t phys)
 		goto unlock_guest;
 
 	hyp_poison_range(phys, size);
+	psci_mem_protect_dec(size >> PAGE_SHIFT);
 	WARN_ON(host_stage2_set_owner_locked(phys, size, PKVM_ID_HOST));
 unlock_guest:
 	guest_unlock_component(vm);
@@ -1690,6 +1694,7 @@ int __pkvm_host_reclaim_guest(u64 gfn, u64 nr_pages, struct pkvm_hyp_vm *vm)
 	case PKVM_PAGE_OWNED:
 		WARN_ON(__host_check_page_state_range(phys, size, PKVM_NOPAGE));
 		hyp_poison_range(phys, size);
+		psci_mem_protect_dec(size >> PAGE_SHIFT);
 		break;
 	case PKVM_PAGE_SHARED_OWNED:
 		WARN_ON(__host_check_page_state_range(phys, size, PKVM_PAGE_SHARED_BORROWED));
@@ -1764,10 +1769,13 @@ int __pkvm_host_donate_guest(u64 pfn, u64 gfn, u64 nr_pages, struct pkvm_hyp_vcp
 	WARN_ON(host_stage2_set_owner_metadata_locked(phys, size,
 						      PKVM_ID_GUEST, meta));
 
+	psci_mem_protect_inc(size >> PAGE_SHIFT);
 	if (pkvm_ipa_range_has_pvmfw(vm, ipa, ipa + size)) {
 		ret = pkvm_load_pvmfw_pages(vm, ipa, phys, size);
-		if (WARN_ON(ret))
+		if (WARN_ON(ret)) {
+			psci_mem_protect_dec(size >> PAGE_SHIFT);
 			goto unlock;
+		}
 	}
 
 	WARN_ON(kvm_pgtable_stage2_map(&vm->pgt, ipa, size, phys,
