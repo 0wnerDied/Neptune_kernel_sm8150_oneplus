@@ -4997,20 +4997,21 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 		 * to ensure we observe the correct CPU on which the task is currently
 		 * scheduling.
 		 */
-		if (smp_load_acquire(&p->on_cpu) &&
-		    ttwu_queue_wakelist(p, task_cpu(p), wake_flags))
-			break;
+		if (smp_load_acquire(&p->on_cpu)) {
+			if (ttwu_queue_wakelist(p, task_cpu(p), wake_flags))
+				break;
 
-		/*
-		 * If the owning (remote) CPU is still in the middle of schedule() with
-		 * this task as prev, wait until it's done referencing the task.
-		 *
-		 * Pairs with the smp_store_release() in finish_task().
-		 *
-		 * This ensures that tasks getting woken will be fully ordered against
-		 * their previous state and preserve Program Order.
-		 */
-		smp_cond_load_acquire(&p->on_cpu, !VAL);
+			/*
+			 * If the owning (remote) CPU is still in the middle of schedule() with
+			 * this task as prev, wait until it's done referencing the task.
+			 *
+			 * Pairs with the smp_store_release() in finish_task().
+			 *
+			 * This ensures that tasks getting woken will be fully ordered against
+			 * their previous state and preserve Program Order.
+			 */
+			smp_cond_load_acquire(&p->on_cpu, !VAL);
+		}
 
 		trace_android_rvh_try_to_wake_up(p);
 
