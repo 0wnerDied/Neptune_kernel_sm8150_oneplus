@@ -8,8 +8,10 @@
 #include <linux/aperture.h>
 #include <linux/kthread.h>
 #include <linux/sched/mm.h>
+#include <linux/slab.h>
 #include <uapi/linux/sched/types.h>
 
+#include <drm/drm_atomic.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_mode_config.h>
 #include <drm/drm_vblank.h>
@@ -21,10 +23,79 @@
 #include "msm_kms.h"
 #include "msm_mmu.h"
 
+static struct drm_atomic_commit *
+msm_kms_atomic_state_alloc(struct drm_device *dev)
+{
+	struct msm_drm_private *priv = dev->dev_private;
+	struct msm_kms *kms = priv->kms;
+	struct drm_atomic_commit *state;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(kms->recycled_state); i++) {
+		state = xchg(&kms->recycled_state[i], NULL);
+		if (!state)
+			continue;
+		if (unlikely(work_busy(&state->commit_work))) {
+			if (cmpxchg(&kms->recycled_state[i], NULL, state) != NULL) {
+				drm_atomic_commit_default_release(state);
+				kfree(state);
+			}
+			continue;
+		}
+		kref_init(&state->ref);
+		state->allow_modeset = true;
+		state->legacy_cursor_update = false;
+		state->async_update = false;
+		state->duplicated = false;
+		state->checked = false;
+		state->plane_color_pipeline = false;
+		state->acquire_ctx = NULL;
+		memset(state->crtcs, 0,
+		       sizeof(*state->crtcs) * dev->mode_config.num_crtc);
+		if (state->connectors && state->num_connector)
+			memset(state->connectors, 0,
+			       sizeof(*state->connectors) * state->num_connector);
+		drm_dev_get(dev);
+		return state;
+	}
+
+	state = kzalloc_obj(*state);
+	if (!state)
+		return NULL;
+
+	if (drm_atomic_commit_init(dev, state) < 0) {
+		kfree(state);
+		return NULL;
+	}
+
+	return state;
+}
+
+static void msm_kms_atomic_state_free(struct drm_atomic_commit *state)
+{
+	struct drm_device *dev = state->dev;
+	struct msm_drm_private *priv = dev->dev_private;
+	struct msm_kms *kms = priv->kms;
+	unsigned int i;
+
+	if (dev->registered) {
+		for (i = 0; i < ARRAY_SIZE(kms->recycled_state); i++) {
+			if (!READ_ONCE(kms->recycled_state[i]) &&
+			    cmpxchg(&kms->recycled_state[i], NULL, state) == NULL)
+				return;
+		}
+	}
+
+	drm_atomic_commit_default_release(state);
+	kfree(state);
+}
+
 static const struct drm_mode_config_funcs mode_config_funcs = {
 	.fb_create = msm_framebuffer_create,
 	.atomic_check = msm_atomic_check,
 	.atomic_commit = drm_atomic_helper_commit,
+	.atomic_state_alloc = msm_kms_atomic_state_alloc,
+	.atomic_state_free = msm_kms_atomic_state_free,
 };
 
 static const struct drm_mode_config_helper_funcs mode_config_helper_funcs = {
@@ -255,6 +326,20 @@ void msm_drm_kms_uninit(struct device *dev)
 	pm_runtime_get_sync(dev);
 	msm_irq_uninstall(ddev);
 	pm_runtime_put_sync(dev);
+
+	if (kms) {
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(kms->recycled_state); i++) {
+			struct drm_atomic_commit *recycled =
+				xchg(&kms->recycled_state[i], NULL);
+
+			if (recycled) {
+				drm_atomic_commit_default_release(recycled);
+				kfree(recycled);
+			}
+		}
+	}
 
 	if (kms && kms->funcs)
 		kms->funcs->destroy(kms);
