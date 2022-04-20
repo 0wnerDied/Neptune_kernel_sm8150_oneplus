@@ -171,6 +171,8 @@ struct msm_kms {
 
 	struct workqueue_struct *wq;
 	struct msm_drm_thread event_thread[MAX_CRTCS];
+
+	struct drm_atomic_commit *recycled_state[2];
 };
 
 static inline int msm_kms_init(struct msm_kms *kms,
