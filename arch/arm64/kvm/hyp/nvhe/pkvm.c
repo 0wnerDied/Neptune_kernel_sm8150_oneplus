@@ -1416,6 +1416,9 @@ int pkvm_reset_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu)
 		*vcpu_pc(&hyp_vcpu->vcpu) = entry;
 
 		WRITE_ONCE(hyp_vm->primary_vcpu, PKVM_PVMFW_ENTERED);
+
+		/* Auto enroll MMIO guard */
+		set_bit(KVM_ARCH_FLAG_MMIO_GUARD, &hyp_vm->kvm.arch.flags);
 	}
 
 	hyp_vcpu->exit_code = 0;
