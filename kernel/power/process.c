@@ -16,6 +16,7 @@
 #include <linux/freezer.h>
 #include <linux/delay.h>
 #include <linux/workqueue.h>
+#include <linux/wakeup_reason.h>
 #include <linux/kmod.h>
 #include <trace/events/power.h>
 #include <linux/cpuset.h>
@@ -37,7 +38,7 @@ static int try_to_freeze_tasks(bool user_only)
 	bool wq_busy = false;
 	ktime_t start, end, elapsed;
 	unsigned int elapsed_msecs;
-	bool wakeup = false;
+	bool wakeup;
 	int sleep_usecs = USEC_PER_MSEC;
 
 	pr_info("Freezing %s\n", what);
@@ -65,13 +66,10 @@ static int try_to_freeze_tasks(bool user_only)
 			todo += wq_busy;
 		}
 
-		if (!todo || time_after(jiffies, end_time))
+		/* The last task to freeze may have triggered a wakeup. */
+		wakeup = pm_wakeup_pending();
+		if (wakeup || !todo || time_after(jiffies, end_time))
 			break;
-
-		if (pm_wakeup_pending()) {
-			wakeup = true;
-			break;
-		}
 
 		/*
 		 * We need to retry, but first give the freezing tasks some
@@ -87,7 +85,10 @@ static int try_to_freeze_tasks(bool user_only)
 	elapsed = ktime_sub(end, start);
 	elapsed_msecs = ktime_to_ms(elapsed);
 
-	if (todo) {
+	if (wakeup)
+		log_suspend_abort_reason("Wakeup while freezing %s", what);
+
+	if (todo || wakeup) {
 		pr_err("Freezing %s %s after %d.%03d seconds "
 		       "(%d tasks refusing to freeze, wq_busy=%d):\n", what,
 		       wakeup ? "aborted" : "failed",
@@ -111,12 +112,12 @@ static int try_to_freeze_tasks(bool user_only)
 
 		if (!wakeup)
 			trace_android_vh_try_to_freeze_todo(todo, elapsed_msecs, wq_busy);
-	} else {
-		pr_info("Freezing %s completed (elapsed %d.%03d seconds)\n",
-			what, elapsed_msecs / 1000, elapsed_msecs % 1000);
+		return -EBUSY;
 	}
 
-	return todo ? -EBUSY : 0;
+	pr_info("Freezing %s completed (elapsed %d.%03d seconds)\n",
+		what, elapsed_msecs / 1000, elapsed_msecs % 1000);
+	return 0;
 }
 
 /**
