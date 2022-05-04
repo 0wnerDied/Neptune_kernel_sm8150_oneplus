@@ -53,12 +53,22 @@ static int try_to_freeze_tasks(bool user_only)
 		todo = 0;
 		read_lock(&tasklist_lock);
 		for_each_process_thread(g, p) {
+			if (pm_wakeup_pending()) {
+				wakeup = true;
+				todo++;
+				goto out_unlock;
+			}
+
 			if (p == current || !freeze_task(p))
 				continue;
 
 			todo++;
 		}
+out_unlock:
 		read_unlock(&tasklist_lock);
+
+		if (wakeup)
+			break;
 
 		if (!user_only) {
 			wq_busy = freeze_workqueues_busy();
