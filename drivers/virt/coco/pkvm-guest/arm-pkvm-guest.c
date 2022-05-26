@@ -15,6 +15,7 @@
 #include <linux/mem_encrypt.h>
 #include <linux/memblock.h>
 #include <linux/memory.h>
+#include <linux/mem_relinquish.h>
 #include <linux/mm.h>
 #include <linux/pgtable.h>
 #include <linux/string.h>
@@ -128,20 +129,40 @@ contiguous:
 	return IS_ALIGNED(prev_end, pkvm_granule);
 }
 
+#ifdef CONFIG_MEMORY_RELINQUISH
+
+static bool mem_relinquish_available;
+
+void page_relinquish(struct page *page)
+{
+	phys_addr_t phys, end;
+	u32 func_id = ARM_SMCCC_VENDOR_HYP_KVM_MEM_RELINQUISH_FUNC_ID;
+
+	if (!mem_relinquish_available)
+		return;
+
+	phys = page_to_phys(page);
+	end = phys + PAGE_SIZE;
+
+	while (phys < end) {
+		struct arm_smccc_res res;
+
+		arm_smccc_1_1_invoke(func_id, phys, 0, 0, &res);
+		BUG_ON(res.a0 != SMCCC_RET_SUCCESS);
+
+		phys += pkvm_granule;
+	}
+}
+EXPORT_SYMBOL_GPL(page_relinquish);
+
+#endif
+
 void __init pkvm_init_hyp_services(void)
 {
-	int i;
 	struct arm_smccc_res res;
-	const u32 funcs[] = {
-		ARM_SMCCC_KVM_FUNC_HYP_MEMINFO,
-		ARM_SMCCC_KVM_FUNC_MEM_SHARE,
-		ARM_SMCCC_KVM_FUNC_MEM_UNSHARE,
-	};
 
-	for (i = 0; i < ARRAY_SIZE(funcs); ++i) {
-		if (!kvm_arm_hyp_service_available(funcs[i]))
-			return;
-	}
+	if (!kvm_arm_hyp_service_available(ARM_SMCCC_KVM_FUNC_HYP_MEMINFO))
+		return;
 
 	arm_smccc_1_1_invoke(ARM_SMCCC_VENDOR_HYP_KVM_HYP_MEMINFO_FUNC_ID,
 			     0, 0, 0, &res);
@@ -151,10 +172,18 @@ void __init pkvm_init_hyp_services(void)
 	pkvm_granule = res.a0;
 	if (pkvm_granule > PAGE_SIZE)
 		pr_info("pKVM: sharing memory in %zu-byte granules\n", pkvm_granule);
-	arm64_mem_crypt_ops_register(&pkvm_crypt_ops);
+
+	if (kvm_arm_hyp_service_available(ARM_SMCCC_KVM_FUNC_MEM_SHARE) &&
+	    kvm_arm_hyp_service_available(ARM_SMCCC_KVM_FUNC_MEM_UNSHARE)) {
+		arm64_mem_crypt_ops_register(&pkvm_crypt_ops);
+		static_branch_enable(&pkvm_guest);
+	}
 
 	if (mmio_guard_available())
 		arm64_ioremap_prot_hook_register(&mmio_guard_ioremap_hook);
 
-	static_branch_enable(&pkvm_guest);
+#ifdef CONFIG_MEMORY_RELINQUISH
+	if (kvm_arm_hyp_service_available(ARM_SMCCC_KVM_FUNC_MEM_RELINQUISH))
+		mem_relinquish_available = true;
+#endif
 }

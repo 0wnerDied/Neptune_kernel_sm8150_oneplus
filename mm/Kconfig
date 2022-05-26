@@ -626,6 +626,13 @@ config BALLOON
 	bool
 
 #
+# support for memory relinquish
+config MEMORY_RELINQUISH
+	def_bool y
+	depends on ARCH_HAS_MEM_RELINQUISH
+	depends on BALLOON || PAGE_REPORTING
+
+#
 # support for memory balloon page migration
 config BALLOON_MIGRATION
 	bool "Allow for balloon memory migration"
