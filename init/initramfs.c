@@ -764,7 +764,7 @@ static void __init unpack_initramfs(async_cookie_t cookie)
 	if (err)
 		panic_show_mem("%s", err); /* Failed to decompress INTERNAL initramfs */
 
-	if (do_skip_initramfs) {
+	if (do_skip_initramfs && !IS_ENABLED(CONFIG_INITRAMFS_IGNORE_SKIP_FLAG)) {
 		if (initrd_start && !IS_ENABLED(CONFIG_INITRAMFS_FORCE)) {
 			probe_2si = true;
 			found_2si = false;
