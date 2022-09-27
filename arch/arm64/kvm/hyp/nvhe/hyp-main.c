@@ -1624,6 +1624,11 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_init_module, void *, module_init)
 	return __pkvm_init_module(module_init);
 }
 
+DEFINE_KVM_HOST_HCALL(int, __pkvm_register_hcall, ulong, hfn_hyp_va)
+{
+	return __pkvm_register_hcall(hfn_hyp_va);
+}
+
 typedef void (*hcall_t)(struct kvm_cpu_context *);
 
 #define HANDLE_FUNC(x)	[__KVM_HOST_SMCCC_FUNC_##x] = (hcall_t)handle_##x
@@ -1696,6 +1701,7 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_vcpu_put),
 	HANDLE_FUNC(__pkvm_vcpu_sync_state),
 	HANDLE_FUNC(__pkvm_tlb_flush_vmid),
+	HANDLE_FUNC(__pkvm_register_hcall),
 };
 
 static void handle_host_hcall(struct kvm_cpu_context *host_ctxt)
@@ -1705,6 +1711,9 @@ static void handle_host_hcall(struct kvm_cpu_context *host_ctxt)
 	hcall_t hfn;
 
 	BUILD_BUG_ON(ARRAY_SIZE(host_hcall) != __KVM_HOST_SMCCC_FUNC_MAX);
+
+	if (handle_host_dynamic_hcall(host_ctxt) == HCALL_HANDLED)
+		return;
 
 	/*
 	 * If pKVM has been initialised then reject any calls to the
