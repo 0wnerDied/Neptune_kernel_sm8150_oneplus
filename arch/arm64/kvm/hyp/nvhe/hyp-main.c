@@ -24,6 +24,7 @@
 #include <nvhe/alloc.h>
 #include <nvhe/ffa.h>
 #include <nvhe/mem_protect.h>
+#include <nvhe/modules.h>
 #include <nvhe/mm.h>
 #include <nvhe/pkvm.h>
 #include <nvhe/trace.h>
@@ -1602,6 +1603,27 @@ DEFINE_KVM_HOST_HCALL(void, __vgic_v5_vdpend,
 	__vgic_v5_vdpend(intid, pending, vm);
 }
 
+DEFINE_KVM_HOST_HCALL(ulong, __pkvm_alloc_module_va, u64, nr_pages)
+{
+	return (ulong)__pkvm_alloc_module_va(nr_pages);
+}
+
+DEFINE_KVM_HOST_HCALL(int, __pkvm_map_module_page,
+	u64, pfn, void *, va, u64, prot)
+{
+	return __pkvm_map_module_page(pfn, va, prot);
+}
+
+DEFINE_KVM_HOST_HCALL(void, __pkvm_unmap_module_page, u64, pfn, void *, va)
+{
+	__pkvm_unmap_module_page(pfn, va);
+}
+
+DEFINE_KVM_HOST_HCALL(int, __pkvm_init_module, void *, module_init)
+{
+	return __pkvm_init_module(module_init);
+}
+
 typedef void (*hcall_t)(struct kvm_cpu_context *);
 
 #define HANDLE_FUNC(x)	[__KVM_HOST_SMCCC_FUNC_##x] = (hcall_t)handle_##x
@@ -1625,6 +1647,10 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__kvm_tlb_flush_vmid),
 	HANDLE_FUNC(__kvm_tlb_flush_vmid_range),
 	HANDLE_FUNC(__kvm_flush_cpu_context),
+	HANDLE_FUNC(__pkvm_alloc_module_va),
+	HANDLE_FUNC(__pkvm_map_module_page),
+	HANDLE_FUNC(__pkvm_unmap_module_page),
+	HANDLE_FUNC(__pkvm_init_module),
 	HANDLE_FUNC(__kvm_timer_set_cntvoff),
 	HANDLE_FUNC(__tracing_load),
 	HANDLE_FUNC(__tracing_unload),
