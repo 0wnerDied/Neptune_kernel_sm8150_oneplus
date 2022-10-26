@@ -1434,6 +1434,8 @@ static bool pkvm_memshare_call(u64 *ret, struct kvm_vcpu *vcpu, u64 *exit_code)
 	hyp_vcpu = container_of(vcpu, struct pkvm_hyp_vcpu, vcpu);
 	switch (__pkvm_guest_share_host(hyp_vcpu, gfn, nr_pages, &nr_shared)) {
 	case 0:
+		atomic64_add(nr_shared * PAGE_SIZE,
+			     &pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu)->host_kvm->stat.protected_shared_mem);
 		ret[0] = SMCCC_RET_SUCCESS;
 		ret[1] = nr_shared;
 		goto out_guest;
@@ -1471,6 +1473,8 @@ static bool pkvm_memunshare_call(u64 *ret, struct kvm_vcpu *vcpu, u64 *exit_code
 	hyp_vcpu = container_of(vcpu, struct pkvm_hyp_vcpu, vcpu);
 	switch (__pkvm_guest_unshare_host(hyp_vcpu, gfn, nr_pages, &nr_unshared)) {
 	case 0:
+		atomic64_sub(nr_unshared * PAGE_SIZE,
+			     &pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu)->host_kvm->stat.protected_shared_mem);
 		ret[0] = SMCCC_RET_SUCCESS;
 		ret[1] = nr_unshared;
 		goto out_guest;
