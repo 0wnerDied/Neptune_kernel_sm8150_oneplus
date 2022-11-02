@@ -1818,9 +1818,11 @@ static void handle_host_hcall(struct kvm_cpu_context *host_ctxt)
 	hfn(host_ctxt);
 
 	trace_host_hvc(KVM_HOST_SMCCC_ID(id), cpu_reg(host_ctxt, 1));
+	trace_host_hcall(id, 0);
 
 	return;
 inval:
+	trace_host_hcall(id, 1);
 	cpu_reg(host_ctxt, 0) = SMCCC_RET_NOT_SUPPORTED;
 }
 
@@ -1872,6 +1874,8 @@ static void handle_host_smc(struct kvm_cpu_context *host_ctxt)
 		handled = default_host_smc_handler(&host_ctxt->regs);
 	if (!handled)
 		forward_host_smc(host_ctxt, func_id);
+
+	trace_host_smc(func_id, !handled);
 
 exit_skip_instr:
 	/* SMC was trapped, move ELR past the current PC. */

@@ -8,6 +8,7 @@
 
 #include <asm/kvm_emulate.h>
 #include <asm/kvm_hyp.h>
+#include <asm/kvm_hypevents.h>
 #include <asm/kvm_mmu.h>
 #include <asm/kvm_pgtable.h>
 #include <asm/kvm_pkvm.h>
@@ -1039,6 +1040,8 @@ void handle_host_mem_abort(struct kvm_cpu_context *host_ctxt)
 	default:
 		BUG();
 	}
+
+	trace_host_mem_abort(esr, addr);
 }
 
 struct check_walk_data {
