@@ -1650,7 +1650,7 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_register_hcall, ulong, hfn_hyp_va)
 static void
 handle___pkvm_close_module_registration(struct kvm_cpu_context *host_ctxt)
 {
-	cpu_reg(host_ctxt, 1) = __pkvm_close_module_registration();
+	cpu_reg(host_ctxt, 1) = __pkvm_close_late_module_registration();
 }
 
 typedef void (*hcall_t)(struct kvm_cpu_context *);
