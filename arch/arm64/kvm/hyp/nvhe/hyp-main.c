@@ -1629,6 +1629,12 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_register_hcall, ulong, hfn_hyp_va)
 	return __pkvm_register_hcall(hfn_hyp_va);
 }
 
+static void
+handle___pkvm_close_module_registration(struct kvm_cpu_context *host_ctxt)
+{
+	cpu_reg(host_ctxt, 1) = __pkvm_close_module_registration();
+}
+
 typedef void (*hcall_t)(struct kvm_cpu_context *);
 
 #define HANDLE_FUNC(x)	[__KVM_HOST_SMCCC_FUNC_##x] = (hcall_t)handle_##x
@@ -1702,6 +1708,7 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_vcpu_sync_state),
 	HANDLE_FUNC(__pkvm_tlb_flush_vmid),
 	HANDLE_FUNC(__pkvm_register_hcall),
+	HANDLE_FUNC(__pkvm_close_module_registration),
 };
 
 static void handle_host_hcall(struct kvm_cpu_context *host_ctxt)
