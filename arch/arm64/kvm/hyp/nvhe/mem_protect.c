@@ -22,6 +22,7 @@
 #include <nvhe/memory.h>
 #include <nvhe/mem_protect.h>
 #include <nvhe/mm.h>
+#include <nvhe/modules.h>
 #include <nvhe/trap_handler.h>
 
 #define KVM_HOST_S2_FLAGS (KVM_PGTABLE_S2_AS_S1 | KVM_PGTABLE_S2_IDMAP)
@@ -849,12 +850,22 @@ unlock:
 	return ret;
 }
 
+static void (*illegal_abt_notifier)(struct user_pt_regs *regs);
+
+int __pkvm_register_illegal_abt_notifier(void (*cb)(struct user_pt_regs *))
+{
+	return cmpxchg(&illegal_abt_notifier, NULL, cb) ? -EBUSY : 0;
+}
+
 static void host_inject_mem_abort(struct kvm_cpu_context *host_ctxt)
 {
 	u64 ec, esr, spsr;
 
 	esr = read_sysreg_el2(SYS_ESR);
 	spsr = read_sysreg_el2(SYS_SPSR);
+
+	if (READ_ONCE(illegal_abt_notifier))
+		illegal_abt_notifier(&host_ctxt->regs);
 
 	/* Repaint the ESR to report a same-level fault if taken from EL1 */
 	if ((spsr & PSR_MODE_MASK) != PSR_MODE_EL0t) {
