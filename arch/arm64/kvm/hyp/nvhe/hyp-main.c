@@ -107,6 +107,7 @@ unsigned int hyp_gicv3_nr_lr;
 void __kvm_hyp_host_forward_smc(struct kvm_cpu_context *host_ctxt);
 
 static bool (*default_host_smc_handler)(struct user_pt_regs *regs);
+static bool (*default_trap_handler)(struct user_pt_regs *regs);
 
 int __pkvm_register_host_smc_handler(bool (*cb)(struct user_pt_regs *))
 {
@@ -116,6 +117,11 @@ int __pkvm_register_host_smc_handler(bool (*cb)(struct user_pt_regs *))
 	 * init are observed before executing the callback.
 	 */
 	return cmpxchg_release(&default_host_smc_handler, NULL, cb) ? -EBUSY : 0;
+}
+
+int __pkvm_register_default_trap_handler(bool (*cb)(struct user_pt_regs *))
+{
+	return cmpxchg(&default_trap_handler, NULL, cb) ? -EBUSY : 0;
 }
 
 static int pkvm_refill_memcache(struct pkvm_hyp_vcpu *hyp_vcpu)
@@ -1916,7 +1922,7 @@ void handle_trap(struct kvm_cpu_context *host_ctxt)
 			break;
 		fallthrough;
 	default:
-		BUG();
+		BUG_ON(!READ_ONCE(default_trap_handler) || !default_trap_handler(&host_ctxt->regs));
 	}
 
 	trace_hyp_exit(host_ctxt, HYP_REASON_ERET);
