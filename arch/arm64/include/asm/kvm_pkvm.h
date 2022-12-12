@@ -115,6 +115,7 @@ static inline bool kvm_pkvm_ioctl_allowed(struct kvm *kvm, unsigned int ioctl)
 
 enum pkvm_moveable_reg_type {
 	PKVM_MREG_MEMORY,
+	PKVM_MREG_PROTECTED_RANGE,
 };
 
 struct pkvm_moveable_reg {
