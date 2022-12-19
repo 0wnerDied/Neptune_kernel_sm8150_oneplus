@@ -28,6 +28,7 @@
 
 #undef CREATE_TRACE_POINTS
 #include <trace/hooks/sched.h>
+#include <trace/hooks/topology.h>
 
 static DEFINE_PER_CPU(struct scale_freq_data __rcu *, sft_data);
 static struct cpumask scale_freq_counters_mask;
@@ -38,6 +39,11 @@ EXPORT_PER_CPU_SYMBOL_GPL(capacity_freq_ref);
 static bool supports_scale_freq_counters(const struct cpumask *cpus)
 {
 	int i;
+	bool use_amu_fie = true;
+
+	trace_android_vh_use_amu_fie(&use_amu_fie);
+	if (!use_amu_fie)
+		return false;
 
 	for_each_cpu(i, cpus) {
 		if (cpumask_test_cpu(i, &scale_freq_counters_mask))
