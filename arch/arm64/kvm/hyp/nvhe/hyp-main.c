@@ -1629,7 +1629,7 @@ DEFINE_KVM_HOST_HCALL(ulong, __pkvm_alloc_module_va, u64, nr_pages)
 DEFINE_KVM_HOST_HCALL(int, __pkvm_map_module_page,
 	u64, pfn, void *, va, u64, prot)
 {
-	return __pkvm_map_module_page(pfn, va, prot);
+	return __pkvm_map_module_page(pfn, va, prot, false);
 }
 
 DEFINE_KVM_HOST_HCALL(void, __pkvm_unmap_module_page, u64, pfn, void *, va)

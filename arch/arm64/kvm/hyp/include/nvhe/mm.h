@@ -36,7 +36,7 @@ int pkvm_alloc_private_va_range(size_t size, unsigned long *haddr);
 int pkvm_map_private_va_range(void *haddr, phys_addr_t phys, size_t size);
 phys_addr_t pkvm_private_va_range_pa(void *va);
 
-int __pkvm_map_module_page(u64 pfn, void *va, enum kvm_pgtable_prot prot);
+int __pkvm_map_module_page(u64 pfn, void *va, enum kvm_pgtable_prot prot, bool is_protected);
 void __pkvm_unmap_module_page(u64 pfn, void *va);
 void *__pkvm_alloc_module_va(u64 nr_pages);
 #ifdef CONFIG_NVHE_EL2_DEBUG
