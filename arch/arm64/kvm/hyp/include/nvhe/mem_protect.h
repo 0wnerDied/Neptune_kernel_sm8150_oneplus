@@ -82,6 +82,7 @@ int hyp_register_host_perm_fault_handler(int (*cb)(struct user_pt_regs *regs, u6
 int hyp_pin_shared_mem(void *from, void *to);
 void hyp_unpin_shared_mem(void *from, void *to);
 void reclaim_pgtable_pages(struct pkvm_hyp_vm *vm, struct kvm_hyp_memcache *mc);
+int host_stage2_get_leaf(phys_addr_t phys, kvm_pte_t *ptep, s8 *level);
 int refill_memcache(struct kvm_hyp_memcache *mc, unsigned long min_pages,
 		    struct kvm_hyp_memcache *host_mc);
 
