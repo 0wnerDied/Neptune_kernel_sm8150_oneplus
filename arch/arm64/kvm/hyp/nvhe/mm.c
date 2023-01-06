@@ -169,42 +169,38 @@ void *__pkvm_alloc_module_va(u64 nr_pages)
 {
 	unsigned long addr = 0;
 
-	pkvm_modules_lock();
 	if (pkvm_modules_enabled())
 		pkvm_alloc_private_va_range(nr_pages << PAGE_SHIFT, &addr);
-	pkvm_modules_unlock();
 
 	return (void *)addr;
 }
 
 int __pkvm_map_module_page(u64 pfn, void *va, enum kvm_pgtable_prot prot)
 {
-	int ret = -EACCES;
-
-	pkvm_modules_lock();
+	int ret;
 
 	if (!pkvm_modules_enabled())
-		goto err;
+		return -EACCES;
 
 	ret = __pkvm_host_donate_hyp(pfn, 1);
 	if (ret)
-		goto err;
+		return ret;
 
 	ret = __pkvm_create_mappings((unsigned long)va, PAGE_SIZE, hyp_pfn_to_phys(pfn), prot);
-err:
-	pkvm_modules_unlock();
+	if (ret) {
+		WARN_ON(__pkvm_hyp_donate_host(pfn, 1));
+		return ret;
+	}
 
-	return ret;
+	return 0;
 }
 
 void __pkvm_unmap_module_page(u64 pfn, void *va)
 {
-	pkvm_modules_lock();
 	if (pkvm_modules_enabled()) {
 		WARN_ON(__pkvm_hyp_donate_host(pfn, 1));
 		pkvm_remove_mappings(va, va + PAGE_SIZE);
 	}
-	pkvm_modules_unlock();
 }
 
 int pkvm_create_mappings_locked(void *from, void *to, enum kvm_pgtable_prot prot)
