@@ -33,6 +33,15 @@ enum pkvm_page_state {
 	PKVM_NOPAGE			= BIT(0) | BIT(1),
 
 	/*
+	 * Host-only meta-state, stored in struct hyp_page::__host_state. Shares
+	 * BIT(2) with PKVM_POISON below: that is safe because PKVM_POISON is
+	 * only ever a guest page state (inferred from the stage-2 PTE) and is
+	 * never stored in or compared against __host_state, so the two never
+	 * collide.
+	 */
+	PKVM_MODULE_OWNED_PAGE		= BIT(2),
+
+	/*
 	 * 'Meta-states' which aren't encoded directly in the PTE's SW bits (or
 	 * the hyp_vmemmap entry for the host)
 	 */
