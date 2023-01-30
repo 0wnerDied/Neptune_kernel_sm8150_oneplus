@@ -661,7 +661,9 @@ static kvm_pte_t host_stage2_encode_annotation(u8 owner_id, u64 meta)
 }
 
 static int host_stage2_set_owner_metadata_locked(phys_addr_t addr, u64 size,
-						 u8 owner_id, u64 meta)
+						 u8 owner_id, u64 meta,
+						 bool is_memory,
+						 enum pkvm_page_state nopage_state)
 {
 	kvm_pte_t annotation;
 	int ret;
@@ -669,7 +671,7 @@ static int host_stage2_set_owner_metadata_locked(phys_addr_t addr, u64 size,
 	if (owner_id == PKVM_ID_HOST)
 		return -EINVAL;
 
-	if (!range_is_memory(addr, addr + size))
+	if (is_memory && !range_is_memory(addr, addr + size))
 		return -EPERM;
 
 	if (!FIELD_FIT(KVM_HOST_DONATION_PTE_OWNER_MASK, owner_id))
@@ -689,7 +691,12 @@ static int host_stage2_set_owner_metadata_locked(phys_addr_t addr, u64 size,
 	 * owner has changed.
 	 */
 	pkvm_sme_dvmsync_fw_call();
-	__host_update_page_state(addr, size, PKVM_NOPAGE);
+	/*
+	 * MMIO ranges have no hyp_vmemmap, so there is no host page
+	 * state to track for them.
+	 */
+	if (is_memory)
+		__host_update_page_state(addr, size, PKVM_NOPAGE | nopage_state);
 	return WARN_ON(pkvm_iommu_host_stage2_idmap(addr, addr + size, 0));
 }
 
@@ -710,7 +717,8 @@ int host_stage2_set_owner_locked(phys_addr_t addr, u64 size, u8 owner_id)
 		break;
 	case PKVM_ID_HYP:
 		ret = host_stage2_set_owner_metadata_locked(addr, size,
-							    owner_id, 0);
+							    owner_id, 0,
+							    true, 0);
 		break;
 	}
 
@@ -1320,7 +1328,8 @@ int __pkvm_guest_unshare_host(struct pkvm_hyp_vcpu *vcpu, u64 gfn, u64 nr_pages)
 	ret = 0;
 	meta = host_stage2_encode_gfn_meta(vm, gfn);
 	WARN_ON(host_stage2_set_owner_metadata_locked(phys, size,
-						      PKVM_ID_GUEST, meta));
+						      PKVM_ID_GUEST, meta,
+						      true, 0));
 	psci_mem_protect_inc(size >> PAGE_SHIFT);
 	WARN_ON(kvm_pgtable_stage2_map(&vm->pgt, ipa, size, phys,
 				       pkvm_mkstate(KVM_PGTABLE_PROT_RWX, PKVM_PAGE_OWNED),
@@ -1520,6 +1529,87 @@ unlock:
 	hyp_unlock_component();
 	host_unlock_component();
 
+	return ret;
+}
+
+#define MODULE_PROT_ALLOWLIST (KVM_PGTABLE_PROT_RWX |		\
+			       KVM_PGTABLE_PROT_DEVICE |	\
+			       KVM_PGTABLE_PROT_NORMAL_NC)
+
+int module_change_host_page_prot(u64 pfn, enum kvm_pgtable_prot prot, u64 nr_pages)
+{
+	u64 i, end, addr = hyp_pfn_to_phys(pfn);
+	struct hyp_page *page = NULL;
+	struct kvm_mem_range range;
+	struct memblock_region *reg;
+	int ret;
+
+	if ((prot & MODULE_PROT_ALLOWLIST) != prot)
+		return -EINVAL;
+
+	if (check_shl_overflow(nr_pages, PAGE_SHIFT, &end) ||
+			check_add_overflow(addr, end, &end))
+		return -EINVAL;
+
+	reg = find_mem_range(addr, &range);
+	if (end > range.end) {
+		/* Specified range not in a single mmio or memory block. */
+		return -EPERM;
+	}
+
+	host_lock_component();
+	/*
+	 * There is no hyp_vmemmap covering MMIO regions, which makes tracking
+	 * of module-owned MMIO regions hard, so we trust the modules not to
+	 * mess things up.
+	 */
+	if (!reg)
+		goto update;
+
+	/* Range is memory: we can track module ownership. */
+	page = hyp_phys_to_page(addr);
+
+	/*
+	 * Modules can only modify pages they already own, and pristine host
+	 * pages. The entire range must be consistently one or the other.
+	 */
+	if (get_host_state(page) & PKVM_MODULE_OWNED_PAGE) {
+		/* The entire range must be module-owned. */
+		ret = -EPERM;
+		for (i = 1; i < nr_pages; i++) {
+			if (!(get_host_state(&page[i]) & PKVM_MODULE_OWNED_PAGE))
+				goto unlock;
+		}
+	} else {
+		/* The entire range must be pristine. */
+		ret = ___host_check_page_state_range(
+				addr, nr_pages << PAGE_SHIFT, PKVM_PAGE_OWNED, reg, true);
+		if (ret)
+			goto unlock;
+	}
+
+update:
+	if (!prot) {
+		ret = host_stage2_set_owner_metadata_locked(addr,
+				nr_pages << PAGE_SHIFT, PKVM_ID_PROTECTED, 0,
+				!!reg, PKVM_MODULE_OWNED_PAGE);
+	} else {
+		ret = host_stage2_idmap_locked(
+				addr, nr_pages << PAGE_SHIFT, prot);
+	}
+
+	if (WARN_ON(ret) || !page || !prot)
+		goto unlock;
+
+	for (i = 0; i < nr_pages; i++) {
+		if (prot != KVM_PGTABLE_PROT_RWX)
+			set_host_state(&page[i], PKVM_MODULE_OWNED_PAGE);
+		else
+			set_host_state(&page[i], PKVM_PAGE_OWNED);
+	}
+
+unlock:
+	host_unlock_component();
 	return ret;
 }
 
@@ -1856,7 +1946,8 @@ int __pkvm_host_donate_guest(u64 pfn, u64 gfn, u64 nr_pages, struct pkvm_hyp_vcp
 
 	meta = host_stage2_encode_gfn_meta(vm, gfn);
 	WARN_ON(host_stage2_set_owner_metadata_locked(phys, size,
-						      PKVM_ID_GUEST, meta));
+						      PKVM_ID_GUEST, meta,
+						      true, 0));
 
 	psci_mem_protect_inc(size >> PAGE_SHIFT);
 	if (pkvm_ipa_range_has_pvmfw(vm, ipa, ipa + size)) {
