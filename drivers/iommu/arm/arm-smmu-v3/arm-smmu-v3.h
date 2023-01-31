@@ -13,6 +13,7 @@
 #include <linux/iommufd.h>
 #include <linux/kernel.h>
 #include <linux/mmzone.h>
+#include <linux/platform_device.h>
 #include <linux/sizes.h>
 
 struct arm_smmu_device;
@@ -1366,6 +1367,9 @@ int arm_smmu_init_strtab(struct arm_smmu_device *smmu);
 void arm_smmu_write_strtab(struct arm_smmu_device *smmu);
 void arm_smmu_init_initial_stes(struct arm_smmu_ste *strtab,
 				unsigned int nent);
+int arm_smmu_fw_probe(struct platform_device *pdev,
+		      struct arm_smmu_device *smmu);
+DECLARE_STATIC_KEY_FALSE(arm_smmu_erratum_repeat_tlbi_cfgi_key);
 
 #ifdef CONFIG_ARM_SMMU_V3_SVA
 bool arm_smmu_sva_supported(struct arm_smmu_device *smmu);
