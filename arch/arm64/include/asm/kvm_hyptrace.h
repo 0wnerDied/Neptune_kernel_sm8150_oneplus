@@ -3,6 +3,7 @@
 #define __ARM64_KVM_HYPTRACE_H_
 
 #include <linux/ring_buffer.h>
+#include <linux/trace_remote_event.h>
 
 struct hyp_trace_desc {
 	unsigned long			bpages_backing_start;
