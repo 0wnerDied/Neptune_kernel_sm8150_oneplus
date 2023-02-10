@@ -11,6 +11,7 @@
 #include <nvhe/mm.h>
 #include <nvhe/serial.h>
 #include <nvhe/spinlock.h>
+#include <nvhe/trace/trace.h>
 #include <nvhe/trap_handler.h>
 
 static void *__pkvm_module_memcpy(void *to, const void *from, size_t count)
@@ -281,6 +282,9 @@ const struct pkvm_module_ops module_ops = {
 	.hyp_smp_processor_id = __hyp_smp_processor_id,
 	.register_guest_trng_ops = __register_guest_trng_ops,
 	.arm_smccc_1_2_smc = nvhe_arm_smccc_1_2_smc,
+	.register_hyp_event_ids = register_hyp_event_ids,
+	.tracing_reserve_entry = tracing_reserve_entry,
+	.tracing_commit_entry = tracing_commit_entry,
 };
 
 int __pkvm_init_module(void *module_init)

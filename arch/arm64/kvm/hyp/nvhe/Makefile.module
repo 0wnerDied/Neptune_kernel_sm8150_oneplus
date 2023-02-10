@@ -6,3 +6,4 @@ $(obj)/hyp.lds: $(srctree)/arch/arm64/kvm/hyp/nvhe/module.lds.S FORCE
 include $(srctree)/arch/arm64/kvm/hyp/nvhe/Makefile.nvhe
 
 ccflags-y += -DMODULE
+ccflags-y += -I$(srctree)/arch/arm64/kvm/hyp/include

@@ -29,6 +29,7 @@
 #include <linux/init_syscalls.h>
 
 #include "hyp_constants.h"
+#include "hyp_trace.h"
 
 #define CREATE_TRACE_POINTS
 #include "trace_pkvm.h"
@@ -1668,6 +1669,7 @@ int __pkvm_load_el2_module(struct module *this, unsigned long *token)
 		{ &mod->text, KVM_PGTABLE_PROT_R | KVM_PGTABLE_PROT_X },
 		{ &mod->bss, KVM_PGTABLE_PROT_R | KVM_PGTABLE_PROT_W },
 		{ &mod->rodata, KVM_PGTABLE_PROT_R },
+		{ &mod->event_ids, KVM_PGTABLE_PROT_R },
 		{ &mod->data, KVM_PGTABLE_PROT_R | KVM_PGTABLE_PROT_W },
 	};
 	void *start, *end, *hyp_va;
@@ -1735,6 +1737,12 @@ int __pkvm_load_el2_module(struct module *this, unsigned long *token)
 		kmemleak_no_scan(this->mem[MOD_DATA].base);
 		kmemleak_no_scan(this->mem[MOD_RODATA].base);
 	}
+
+	ret = hyp_trace_init_mod_events((struct remote_event *)mod->hyp_events,
+					mod->event_ids.start,
+					mod->nr_hyp_events);
+	if (ret)
+		kvm_err("Failed to init module events: %d\n", ret);
 
 	ret = pkvm_map_module_sections(secs_map, hyp_va, ARRAY_SIZE(secs_map));
 	if (ret) {

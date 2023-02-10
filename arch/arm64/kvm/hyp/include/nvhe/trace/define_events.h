@@ -8,5 +8,8 @@
 	}
 
 #define HYP_EVENT_MULTI_READ
-#include <asm/kvm_hypevents.h>
+#ifndef HYP_EVENT_FILE
+#define HYP_EVENT_FILE <asm/kvm_hypevents.h>
+#endif
+#include HYP_EVENT_FILE
 #undef HYP_EVENT_MULTI_READ
