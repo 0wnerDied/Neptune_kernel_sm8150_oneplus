@@ -55,6 +55,12 @@ struct pkvm_hyp_vcpu {
 	int power_state;
 };
 
+/* Holds the hyp address of the mapped RX/TX buffers inside the hypervisor */
+struct kvm_ffa_buffers {
+	void *tx;
+	void *rx;
+};
+
 /*
  * Holds the relevant data for running a vm in protected mode.
  */
@@ -77,6 +83,8 @@ struct pkvm_hyp_vm {
 	 * firmware the slot holds PKVM_PVMFW_ENTERED (pvmfw VMs only).
 	 */
 	struct pkvm_hyp_vcpu *primary_vcpu;
+
+	struct kvm_ffa_buffers ffa_buf;
 
 	/* Array of the hyp vCPU structures for this VM. */
 	struct pkvm_hyp_vcpu *vcpus[];

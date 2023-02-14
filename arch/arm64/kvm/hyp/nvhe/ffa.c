@@ -33,6 +33,7 @@
 #include <nvhe/ffa.h>
 #include <nvhe/mem_protect.h>
 #include <nvhe/memory.h>
+#include <nvhe/pkvm.h>
 #include <nvhe/trap_handler.h>
 #include <nvhe/spinlock.h>
 
@@ -56,11 +57,6 @@ struct kvm_ffa_descriptor_buffer {
 };
 
 static struct kvm_ffa_descriptor_buffer ffa_desc_buf;
-
-struct kvm_ffa_buffers {
-	void *tx;
-	void *rx;
-};
 
 /*
  * Note that we don't currently lock these buffers explicitly, instead
@@ -87,6 +83,14 @@ static bool ffa_check_unused_args_sbz(struct kvm_cpu_context *ctxt, int first_re
 	}
 
 	return false;
+}
+
+static struct kvm_ffa_buffers *ffa_get_buffers(struct pkvm_hyp_vcpu *hyp_vcpu)
+{
+	if (!hyp_vcpu)
+		return &host_buffers;
+
+	return &pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu)->ffa_buf;
 }
 
 static void ffa_to_smccc_error(struct arm_smccc_1_2_regs *res, u64 ffa_errno)
@@ -257,6 +261,7 @@ static void do_ffa_rxtx_map(struct arm_smccc_1_2_regs *res,
 	DECLARE_REG(u32, npages, ctxt, 3);
 	int ret = 0;
 	void *rx_virt, *tx_virt;
+	struct kvm_ffa_buffers *ffa_buf;
 
 	if (ffa_check_unused_args_sbz(ctxt, 4)) {
 		ret = FFA_RET_INVALID_PARAMETERS;
@@ -274,7 +279,8 @@ static void do_ffa_rxtx_map(struct arm_smccc_1_2_regs *res,
 	}
 
 	hyp_spin_lock(&kvm_ffa_hyp_lock);
-	if (host_buffers.tx) {
+	ffa_buf = ffa_get_buffers(hyp_vcpu);
+	if (ffa_buf->tx) {
 		ret = FFA_RET_DENIED;
 		goto out_unlock;
 	}
@@ -313,8 +319,8 @@ static void do_ffa_rxtx_map(struct arm_smccc_1_2_regs *res,
 		goto err_unpin_tx;
 	}
 
-	host_buffers.tx = tx_virt;
-	host_buffers.rx = rx_virt;
+	ffa_buf->tx = tx_virt;
+	ffa_buf->rx = rx_virt;
 
 out_unlock:
 	hyp_spin_unlock(&kvm_ffa_hyp_lock);
@@ -339,6 +345,7 @@ static void do_ffa_rxtx_unmap(struct arm_smccc_1_2_regs *res,
 {
 	DECLARE_REG(u32, id, ctxt, 1);
 	int ret = 0;
+	struct kvm_ffa_buffers *ffa_buf;
 
 	if (ffa_check_unused_args_sbz(ctxt, 2)) {
 		ret = FFA_RET_INVALID_PARAMETERS;
@@ -351,18 +358,19 @@ static void do_ffa_rxtx_unmap(struct arm_smccc_1_2_regs *res,
 	}
 
 	hyp_spin_lock(&kvm_ffa_hyp_lock);
-	if (!host_buffers.tx) {
+	ffa_buf = ffa_get_buffers(hyp_vcpu);
+	if (!ffa_buf->tx) {
 		ret = FFA_RET_INVALID_PARAMETERS;
 		goto out_unlock;
 	}
 
-	hyp_unpin_shared_mem(host_buffers.tx, host_buffers.tx + 1);
-	WARN_ON(__pkvm_host_unshare_hyp(hyp_virt_to_pfn(host_buffers.tx), 1));
-	host_buffers.tx = NULL;
+	hyp_unpin_shared_mem(ffa_buf->tx, ffa_buf->tx + 1);
+	WARN_ON(__pkvm_host_unshare_hyp(hyp_virt_to_pfn(ffa_buf->tx), 1));
+	ffa_buf->tx = NULL;
 
-	hyp_unpin_shared_mem(host_buffers.rx, host_buffers.rx + 1);
-	WARN_ON(__pkvm_host_unshare_hyp(hyp_virt_to_pfn(host_buffers.rx), 1));
-	host_buffers.rx = NULL;
+	hyp_unpin_shared_mem(ffa_buf->rx, ffa_buf->rx + 1);
+	WARN_ON(__pkvm_host_unshare_hyp(hyp_virt_to_pfn(ffa_buf->rx), 1));
+	ffa_buf->rx = NULL;
 
 	ffa_unmap_hyp_buffers();
 
@@ -451,6 +459,7 @@ static void do_ffa_mem_frag_tx(struct arm_smccc_1_2_regs *res,
 	struct ffa_mem_region_addr_range *buf;
 	int ret = FFA_RET_INVALID_PARAMETERS;
 	u32 nr_ranges;
+	struct kvm_ffa_buffers *ffa_buf;
 
 	if (ffa_check_unused_args_sbz(ctxt, 5)) {
 		ffa_to_smccc_res(res, FFA_RET_INVALID_PARAMETERS);
@@ -464,11 +473,12 @@ static void do_ffa_mem_frag_tx(struct arm_smccc_1_2_regs *res,
 		goto out;
 
 	hyp_spin_lock(&kvm_ffa_hyp_lock);
-	if (!host_buffers.tx)
+	ffa_buf = ffa_get_buffers(hyp_vcpu);
+	if (!ffa_buf->tx)
 		goto out_unlock;
 
 	buf = hyp_buffers.tx;
-	memcpy(buf, host_buffers.tx, fraglen);
+	memcpy(buf, ffa_buf->tx, fraglen);
 	nr_ranges = fraglen / sizeof(*buf);
 
 	ret = ffa_host_share_ranges(buf, nr_ranges);
@@ -517,6 +527,7 @@ static void __do_ffa_mem_xfer(const u64 func_id,
 	struct ffa_mem_region_attributes *ep_mem_access;
 	struct ffa_composite_mem_region *reg;
 	struct ffa_mem_region *buf;
+	struct kvm_ffa_buffers *ffa_buf;
 	int ret = 0;
 	size_t mem_region_len = FFA_MEM_REGION_SZ(hyp_ffa_version);
 
@@ -537,7 +548,8 @@ static void __do_ffa_mem_xfer(const u64 func_id,
 	}
 
 	hyp_spin_lock(&kvm_ffa_hyp_lock);
-	if (!host_buffers.tx) {
+	ffa_buf = ffa_get_buffers(hyp_vcpu);
+	if (!ffa_buf->tx) {
 		ret = FFA_RET_INVALID_PARAMETERS;
 		goto out_unlock;
 	}
@@ -548,7 +560,7 @@ static void __do_ffa_mem_xfer(const u64 func_id,
 	}
 
 	buf = hyp_buffers.tx;
-	memcpy(buf, host_buffers.tx, fraglen);
+	memcpy(buf, ffa_buf->tx, fraglen);
 
 	em_mem_access_off = ffa_mem_desc_offset(buf, 0, hyp_ffa_version);
 	if ((u64)em_mem_access_off + ffa_emad_size_get(hyp_ffa_version) > fraglen) {
@@ -879,6 +891,7 @@ static void do_ffa_part_get(struct arm_smccc_1_2_regs *res,
 	DECLARE_REG(u32, uuid3, ctxt, 4);
 	DECLARE_REG(u32, flags, ctxt, 5);
 	u32 count, partition_sz, copy_sz;
+	struct kvm_ffa_buffers *ffa_buf;
 
 	if (ffa_check_unused_args_sbz(ctxt, 6)) {
 		ffa_to_smccc_res(res, FFA_RET_INVALID_PARAMETERS);
@@ -886,7 +899,8 @@ static void do_ffa_part_get(struct arm_smccc_1_2_regs *res,
 	}
 
 	hyp_spin_lock(&kvm_ffa_hyp_lock);
-	if (!host_buffers.rx) {
+	ffa_buf = ffa_get_buffers(hyp_vcpu);
+	if (!ffa_buf->rx) {
 		ffa_to_smccc_res(res, FFA_RET_BUSY);
 		goto out_unlock;
 	}
@@ -924,7 +938,7 @@ static void do_ffa_part_get(struct arm_smccc_1_2_regs *res,
 		goto out_unlock;
 	}
 
-	memcpy(host_buffers.rx, hyp_buffers.rx, copy_sz);
+	memcpy(ffa_buf->rx, hyp_buffers.rx, copy_sz);
 out_unlock:
 	hyp_spin_unlock(&kvm_ffa_hyp_lock);
 }
