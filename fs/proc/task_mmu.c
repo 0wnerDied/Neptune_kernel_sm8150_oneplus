@@ -523,11 +523,61 @@ static inline size_t print_vma_hex10(char *out, u64 val)
 	return len;
 }
 
-static inline size_t print_vma_hex2(char *out, u8 val)
+static inline size_t print_vma_hex5(char *out, u32 val)
 {
-	out[1] = hex_asc[(val >> 0) & 0xf];
-	out[0] = hex_asc[(val >> 4) & 0xf];
-	return 2;
+	size_t len;
+
+	if (val) {
+		len = (sizeof(val) * 8 - __builtin_clz(val) + 3) / 4;
+		switch (len) {
+		case 5:
+			out[4] = hex_asc[(val >>  0) & 0xf];
+			out[3] = hex_asc[(val >>  4) & 0xf];
+			out[2] = hex_asc[(val >>  8) & 0xf];
+			out[1] = hex_asc[(val >> 12) & 0xf];
+			out[0] = hex_asc[(val >> 16) & 0xf];
+			break;
+		case 4:
+			out[3] = hex_asc[(val >>  0) & 0xf];
+			out[2] = hex_asc[(val >>  4) & 0xf];
+			out[1] = hex_asc[(val >>  8) & 0xf];
+			out[0] = hex_asc[(val >> 12) & 0xf];
+			break;
+		case 3:
+			out[2] = hex_asc[(val >>  0) & 0xf];
+			out[1] = hex_asc[(val >>  4) & 0xf];
+			out[0] = hex_asc[(val >>  8) & 0xf];
+			break;
+		default:
+			out[1] = hex_asc[(val >>  0) & 0xf];
+			out[0] = hex_asc[(val >>  4) & 0xf];
+			len = 2;
+			break;
+		}
+	} else {
+		*(u16 *)out = U16_C(0x3030);
+		len = 2;
+	}
+
+	return len;
+}
+
+static inline size_t print_vma_hex3(char *out, u32 val)
+{
+	size_t len;
+
+	if (val & 0xf00) {
+		out[2] = hex_asc[(val >> 0) & 0xf];
+		out[1] = hex_asc[(val >> 4) & 0xf];
+		out[0] = hex_asc[(val >> 8) & 0xf];
+		len = 3;
+	} else {
+		out[1] = hex_asc[(val >> 0) & 0xf];
+		out[0] = hex_asc[(val >> 4) & 0xf];
+		len = 2;
+	}
+
+	return len;
 }
 
 static int show_vma_header_prefix(struct seq_file *m, unsigned long start,
@@ -538,7 +588,7 @@ static int show_vma_header_prefix(struct seq_file *m, unsigned long start,
 	char *out;
 
 	/* Set the overflow status to get more memory if there's no space */
-	if (seq_get_buf(m, &out) < 65) {
+	if (seq_get_buf(m, &out) < 69) {
 		seq_commit(m, -1);
 		return -ENOMEM;
 	}
@@ -563,11 +613,11 @@ static int show_vma_header_prefix(struct seq_file *m, unsigned long start,
 
 	out[len++] = ' ';
 
-	len += print_vma_hex2(out + len, MAJOR(dev));
+	len += print_vma_hex3(out + len, MAJOR(dev));
 
 	out[len++] = ':';
 
-	len += print_vma_hex2(out + len, MINOR(dev));
+	len += print_vma_hex5(out + len, MINOR(dev));
 
 	out[len++] = ' ';
 
