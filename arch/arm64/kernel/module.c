@@ -502,33 +502,6 @@ static int module_init_hyp(const Elf_Ehdr *hdr, const Elf_Shdr *sechdrs,
 		.end	= (void *)s->sh_addr + s->sh_size,
 	};
 
-	s = find_section(hdr, sechdrs, ".hyp.bss");
-	if (!s)
-		return -ENOEXEC;
-
-	mod->arch.hyp.bss = (struct pkvm_module_section) {
-		.start	= (void *)s->sh_addr,
-		.end	= (void *)s->sh_addr + s->sh_size,
-	};
-
-	s = find_section(hdr, sechdrs, ".hyp.rodata");
-	if (!s)
-		return -ENOEXEC;
-
-	mod->arch.hyp.rodata = (struct pkvm_module_section) {
-		.start	= (void *)s->sh_addr,
-		.end	= (void *)s->sh_addr + s->sh_size,
-	};
-
-	s = find_section(hdr, sechdrs, ".hyp.data");
-	if (!s)
-		return -ENOEXEC;
-
-	mod->arch.hyp.data = (struct pkvm_module_section) {
-		.start	= (void *)s->sh_addr,
-		.end	= (void *)s->sh_addr + s->sh_size,
-	};
-
 	s = find_section(hdr, sechdrs, ".hyp.reloc");
 	if (!s)
 		return -ENOEXEC;
@@ -561,6 +534,30 @@ static int module_init_hyp(const Elf_Ehdr *hdr, const Elf_Shdr *sechdrs,
 		hyp_mod->hyp_string_fmts = (void *)s->sh_addr;
 		hyp_mod->nr_hyp_string_fmts = s->sh_size /
 			sizeof(*hyp_mod->hyp_string_fmts);
+	}
+
+	s = find_section(hdr, sechdrs, ".hyp.bss");
+	if (s && s->sh_size) {
+		mod->arch.hyp.bss = (struct pkvm_module_section) {
+			.start	= (void *)s->sh_addr,
+			.end	= (void *)s->sh_addr + s->sh_size,
+		};
+	}
+
+	s = find_section(hdr, sechdrs, ".hyp.rodata");
+	if (s && s->sh_size) {
+		mod->arch.hyp.rodata = (struct pkvm_module_section) {
+			.start	= (void *)s->sh_addr,
+			.end	= (void *)s->sh_addr + s->sh_size,
+		};
+	}
+
+	s = find_section(hdr, sechdrs, ".hyp.data");
+	if (s && s->sh_size) {
+		mod->arch.hyp.data = (struct pkvm_module_section) {
+			.start	= (void *)s->sh_addr,
+			.end	= (void *)s->sh_addr + s->sh_size,
+		};
 	}
 #endif
 	return 0;
