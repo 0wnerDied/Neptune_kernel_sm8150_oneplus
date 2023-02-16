@@ -795,6 +795,7 @@ static void check_section(struct module *mod, struct elf_info *elf,
 	const char *sec = sech_name(elf, sechdr);
 
 	if (sechdr->sh_type == SHT_PROGBITS &&
+	    sechdr->sh_size > 0 &&
 	    !(sechdr->sh_flags & SHF_ALLOC) &&
 	    !match(sec, section_white_list)) {
 		mod_warn(mod, "unexpected non-allocatable section '%s'.\n"
