@@ -38,12 +38,6 @@
 #include <nvhe/trap_handler.h>
 #include <nvhe/spinlock.h>
 
-/*
- * "ID value 0 must be returned at the Non-secure physical FF-A instance"
- * We share this ID with the host.
- */
-#define HOST_FFA_ID	0
-
 #define FFA_NOTIF_RECEIVER_ENDP_MASK	GENMASK(15, 0)
 #define FFA_NOTIF_SENDER_ENDP_MASK	GENMASK(31, 16)
 
@@ -377,6 +371,8 @@ static int do_ffa_rxtx_guest_map(struct kvm_cpu_context *ctxt,
 
 	ffa_buf->tx = (void *)tx_va;
 	ffa_buf->rx = (void *)rx_va;
+	ffa_buf->tx_ipa = tx;
+	ffa_buf->rx_ipa = rx;
 	hyp_spin_unlock(&kvm_ffa_hyp_lock);
 	return 0;
 out_err_with_rx:
@@ -414,7 +410,7 @@ static void do_ffa_rxtx_unmap(struct arm_smccc_1_2_regs *res,
 		goto out;
 	}
 
-	if (id != HOST_FFA_ID) {
+	if (hyp_vcpu_to_ffa_handle(hyp_vcpu) != id) {
 		ret = FFA_RET_INVALID_PARAMETERS;
 		goto out;
 	}
@@ -426,15 +422,21 @@ static void do_ffa_rxtx_unmap(struct arm_smccc_1_2_regs *res,
 		goto out_unlock;
 	}
 
-	hyp_unpin_shared_mem(ffa_buf->tx, ffa_buf->tx + 1);
-	WARN_ON(__pkvm_host_unshare_hyp(hyp_virt_to_pfn(ffa_buf->tx), 1));
-	ffa_buf->tx = NULL;
+	if (!hyp_vcpu) {
+		hyp_unpin_shared_mem(ffa_buf->tx, ffa_buf->tx + 1);
+		WARN_ON(__pkvm_host_unshare_hyp(hyp_virt_to_pfn(ffa_buf->tx), 1));
 
-	hyp_unpin_shared_mem(ffa_buf->rx, ffa_buf->rx + 1);
-	WARN_ON(__pkvm_host_unshare_hyp(hyp_virt_to_pfn(ffa_buf->rx), 1));
+		hyp_unpin_shared_mem(ffa_buf->rx, ffa_buf->rx + 1);
+		WARN_ON(__pkvm_host_unshare_hyp(hyp_virt_to_pfn(ffa_buf->rx), 1));
+
+		ffa_unmap_hyp_buffers();
+	} else {
+		WARN_ON(__pkvm_guest_unshare_hyp_page(hyp_vcpu, ffa_buf->tx_ipa));
+		WARN_ON(__pkvm_guest_unshare_hyp_page(hyp_vcpu, ffa_buf->rx_ipa));
+	}
+
 	ffa_buf->rx = NULL;
-
-	ffa_unmap_hyp_buffers();
+	ffa_buf->tx = NULL;
 
 out_unlock:
 	hyp_spin_unlock(&kvm_ffa_hyp_lock);
@@ -1314,6 +1316,9 @@ bool kvm_guest_ffa_handler(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_code)
 		if (ret == -ENOENT || ret == -E2BIG)
 			return false;
 		break;
+	case FFA_RXTX_UNMAP:
+		do_ffa_rxtx_unmap(&res, ctxt, hyp_vcpu);
+		goto out_guest;
 	default:
 		ret = -EOPNOTSUPP;
 		break;

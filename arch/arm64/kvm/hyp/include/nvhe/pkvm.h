@@ -58,7 +58,9 @@ struct pkvm_hyp_vcpu {
 /* Holds the hyp address of the mapped RX/TX buffers inside the hypervisor */
 struct kvm_ffa_buffers {
 	void *tx;
+	u64 tx_ipa;
 	void *rx;
+	u64 rx_ipa;
 };
 
 /*
@@ -187,4 +189,5 @@ void pkvm_poison_pvmfw_pages(void);
 
 int pkvm_timer_init(void);
 u64 pkvm_time_get(void);
+u32 hyp_vcpu_to_ffa_handle(struct pkvm_hyp_vcpu *hyp_vcpu);
 #endif /* __ARM64_KVM_NVHE_PKVM_H__ */
