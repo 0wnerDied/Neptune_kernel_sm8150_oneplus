@@ -77,14 +77,6 @@ void __pkvm_close_module_registration(void)
 	 */
 }
 
-int __pkvm_close_late_module_registration(void)
-{
-	__pkvm_close_module_registration();
-
-	/* The fuse is blown! No way back until reset */
-	return reset_pkvm_priv_hcall_limit();
-}
-
 static int __pkvm_module_host_share_hyp(u64 pfn)
 {
 	return __pkvm_host_share_hyp(pfn, 1);
