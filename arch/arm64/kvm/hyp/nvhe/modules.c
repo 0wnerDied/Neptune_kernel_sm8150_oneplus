@@ -90,6 +90,16 @@ int __pkvm_close_module_registration(void)
 	return ret;
 }
 
+static int __pkvm_module_host_share_hyp(u64 pfn)
+{
+	return __pkvm_host_share_hyp(pfn, 1);
+}
+
+static int __pkvm_module_host_unshare_hyp(u64 pfn)
+{
+	return __pkvm_host_unshare_hyp(pfn, 1);
+}
+
 const struct pkvm_module_ops module_ops = {
 	.create_private_mapping = __pkvm_create_private_mapping,
 	.register_serial_driver = __pkvm_register_serial_driver,
@@ -109,6 +119,10 @@ const struct pkvm_module_ops module_ops = {
 	.register_hyp_panic_notifier = __pkvm_register_hyp_panic_notifier,
 	.host_donate_hyp = __pkvm_host_donate_hyp,
 	.hyp_donate_host = __pkvm_hyp_donate_host,
+	.host_share_hyp = __pkvm_module_host_share_hyp,
+	.host_unshare_hyp = __pkvm_module_host_unshare_hyp,
+	.pin_shared_mem = hyp_pin_shared_mem,
+	.unpin_shared_mem = hyp_unpin_shared_mem,
 	.memcpy = memcpy,
 	.memset = memset,
 	.hyp_pa = hyp_virt_to_phys,
