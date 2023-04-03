@@ -14,7 +14,16 @@
 #include <asm/kvm_mmu.h>
 #include <asm/local.h>
 
+/*
+ * simple_ring_buffer.c is shared with the EL1 host build, where its
+ * EXPORT_SYMBOL_GPL()s are real; in the nVHE hyp they are inert. Suspend
+ * the kvm_asm.h ban on hyp GPL exports across the include, then restore it.
+ */
+#undef EXPORT_SYMBOL_GPL
+#define EXPORT_SYMBOL_GPL(sym)
 #include "simple_ring_buffer.c"
+#undef EXPORT_SYMBOL_GPL
+#define EXPORT_SYMBOL_GPL(sym) BUILD_BUG()
 
 static DEFINE_PER_CPU(struct simple_rb_per_cpu, __simple_rbs);
 
