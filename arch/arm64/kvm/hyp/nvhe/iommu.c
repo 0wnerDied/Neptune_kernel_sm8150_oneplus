@@ -43,7 +43,7 @@ static bool iommu_pools_ready;
  * We support multiple drivers for the host kernel, but only one for the guest,
  * this can be registered from the driver.
  */
-static pkvm_handle_t pviommu_drv_id = KVM_IOMMU_MAX_DRV;
+pkvm_handle_t pviommu_drv_id = KVM_IOMMU_MAX_DRV;
 
 int pkvm_iommu_topup(struct kvm_hyp_memcache *host_mc)
 {
@@ -558,12 +558,12 @@ int pkvm_iommu_attach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
 	int ret;
 	struct kvm_hyp_iommu_domain *domain;
 	struct pkvm_iommu_ops *pkvm_iommu_ops;
+	struct pkvm_hyp_vm *vm = __get_vm();
 
 	/*
-	 * At the moment the IOMMU in EL2 is not aware of guests and pvIOMMU
-	 * doesn't exist yet, so all attaches come from host, this should change soon.
+	 * Make sure device can't transition to/from VMs while in the middle of attach.
 	 */
-	ret = pkvm_devices_get_context(iommu_id, endpoint_id);
+	ret = pkvm_devices_get_context(iommu_id, endpoint_id, vm);
 	if (ret)
 		return ret;
 
@@ -598,9 +598,10 @@ int pkvm_iommu_detach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
 	int ret;
 	struct kvm_hyp_iommu_domain *domain;
 	struct pkvm_iommu_ops *pkvm_iommu_ops;
+	struct pkvm_hyp_vm *vm = __get_vm();
 
 	/* See pkvm_iommu_attach_dev(). */
-	ret = pkvm_devices_get_context(iommu_id, endpoint_id);
+	ret = pkvm_devices_get_context(iommu_id, endpoint_id, vm);
 	if (ret)
 		return ret;
 
@@ -608,6 +609,11 @@ int pkvm_iommu_detach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
 	domain = handle_to_domain(domain_id);
 	if (!domain || atomic_read(&domain->refs) <= 1) {
 		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	if (domain->owner != vm) {
+		ret = -EPERM;
 		goto out_unlock;
 	}
 
@@ -770,7 +776,9 @@ int pkvm_iommu_set_identity(pkvm_handle_t drv_id, pkvm_handle_t iommu, u32 dev,
 
 	if (!pkvm_iommu_ops || !pkvm_iommu_ops->set_identity)
 		return -ENODEV;
-	ret = pkvm_devices_get_context(iommu, dev);
+
+	/* set_identity not exposed to guests. */
+	ret = pkvm_devices_get_context(iommu, dev, NULL);
 	if (ret)
 		return ret;
 	ret = pkvm_iommu_ops->set_identity(iommu, dev, on, flags);

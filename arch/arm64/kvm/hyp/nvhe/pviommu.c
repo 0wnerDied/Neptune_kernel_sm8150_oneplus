@@ -11,10 +11,12 @@
 #include <nvhe/mem_protect.h>
 #include <nvhe/pkvm.h>
 #include <nvhe/pviommu.h>
+#include <nvhe/pviommu-host.h>
 
 struct pviommu_guest_domain {
 	pkvm_handle_t		id;
 	struct list_head	list;
+	bool			allocated;
 };
 
 static DEFINE_HYP_SPINLOCK(pviommu_guest_domain_lock);
@@ -107,15 +109,95 @@ static bool pkvm_pviommu_hyp_req(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_code)
 	return true;
 }
 
-static bool pkvm_guest_iommu_attach_dev(struct pkvm_hyp_vcpu *hyp_vcpu)
+static bool pkvm_guest_iommu_attach_dev(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_code)
 {
-	smccc_set_retval(&hyp_vcpu->vcpu, SMCCC_RET_NOT_SUPPORTED, 0, 0, 0);
+	int ret;
+	struct kvm_vcpu *vcpu = &hyp_vcpu->vcpu;
+	u64 iommu_id = smccc_get_arg2(vcpu);
+	u64 sid = smccc_get_arg3(vcpu);
+	u64 pasid = smccc_get_arg4(vcpu);
+	u64 domain_id = smccc_get_arg5(vcpu);
+	u64 pasid_bits = smccc_get_arg6(vcpu);
+	struct pviommu_guest_domain *guest_domain;
+	struct pviommu_route route;
+	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
+
+	if (!pkvm_guest_iommu_domain_id_valid(domain_id)) {
+		ret = -EINVAL;
+		goto out_ret;
+	}
+
+	ret = pkvm_pviommu_get_route(vm, iommu_id, sid, &route);
+	if (ret)
+		goto out_ret;
+	iommu_id = route.iommu;
+	sid = route.sid;
+
+	hyp_spin_lock(&pviommu_guest_domain_lock);
+	guest_domain = pkvm_guest_iommu_find_domain(vm, domain_id);
+	if (!guest_domain) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	/*
+	 * The domain is allocated on the first attach as alloc_domain() has no
+	 * IOMMU to allocate it from.
+	 */
+	if (!guest_domain->allocated) {
+		ret = pkvm_iommu_alloc_domain(pviommu_drv_id, iommu_id, domain_id,
+					      KVM_IOMMU_DOMAIN_ANY_TYPE);
+		if (ret)
+			goto out_unlock;
+	}
+
+	ret = pkvm_iommu_attach_dev(iommu_id, domain_id, sid, pasid, pasid_bits, 0);
+	if (ret) {
+		/* The free fails when another vCPU uses the domain, which then stays. */
+		if (!guest_domain->allocated && pkvm_iommu_free_domain(domain_id))
+			guest_domain->allocated = true;
+		goto out_unlock;
+	}
+	guest_domain->allocated = true;
+
+out_unlock:
+	hyp_spin_unlock(&pviommu_guest_domain_lock);
+	if (ret == -ENOMEM && pkvm_pviommu_hyp_req(hyp_vcpu, exit_code))
+		return false;
+out_ret:
+	smccc_set_retval(vcpu, ret ?  SMCCC_RET_INVALID_PARAMETER : SMCCC_RET_SUCCESS,
+			 0, 0, 0);
 	return true;
 }
 
 static bool pkvm_guest_iommu_detach_dev(struct pkvm_hyp_vcpu *hyp_vcpu)
 {
-	smccc_set_retval(&hyp_vcpu->vcpu, SMCCC_RET_NOT_SUPPORTED, 0, 0, 0);
+	int ret;
+	struct kvm_vcpu *vcpu = &hyp_vcpu->vcpu;
+	u64 iommu_id = smccc_get_arg2(vcpu);
+	u64 sid = smccc_get_arg3(vcpu);
+	u64 pasid = smccc_get_arg4(vcpu);
+	u64 domain_id = smccc_get_arg5(vcpu);
+	struct pviommu_route route;
+	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
+
+	/* MBZ */
+	if (smccc_get_arg6(vcpu) || !pkvm_guest_iommu_domain_id_valid(domain_id)) {
+		ret = -EINVAL;
+		goto out_ret;
+	}
+
+	ret = pkvm_pviommu_get_route(vm, iommu_id, sid, &route);
+	if (ret)
+		goto out_ret;
+	iommu_id = route.iommu;
+	sid = route.sid;
+
+	ret = pkvm_iommu_detach_dev(iommu_id, domain_id, sid, pasid);
+
+out_ret:
+	smccc_set_retval(vcpu, ret ?  SMCCC_RET_INVALID_PARAMETER : SMCCC_RET_SUCCESS,
+			 0, 0, 0);
 	return true;
 }
 
@@ -173,7 +255,7 @@ out_ret:
 
 static bool pkvm_guest_iommu_free_domain(struct pkvm_hyp_vcpu *hyp_vcpu)
 {
-	int ret;
+	int ret = 0;
 	struct kvm_vcpu *vcpu = &hyp_vcpu->vcpu;
 	u64 domain_id = smccc_get_arg2(vcpu);
 	struct pviommu_guest_domain *guest_domain;
@@ -192,9 +274,11 @@ static bool pkvm_guest_iommu_free_domain(struct pkvm_hyp_vcpu *hyp_vcpu)
 		goto out_unlock;
 	}
 
-	ret = pkvm_iommu_free_domain(domain_id);
-	if (ret)
-		goto out_unlock;
+	if (guest_domain->allocated) {
+		ret = pkvm_iommu_free_domain(domain_id);
+		if (ret)
+			goto out_unlock;
+	}
 
 	pkvm_guest_iommu_free_id(domain_id);
 	list_del(&guest_domain->list);
@@ -228,7 +312,7 @@ bool kvm_handle_pviommu_hvc(struct kvm_vcpu *vcpu, u64 *exit_code)
 	case KVM_PVIOMMU_OP_FREE_DOMAIN:
 		return pkvm_guest_iommu_free_domain(hyp_vcpu);
 	case KVM_PVIOMMU_OP_ATTACH_DEV:
-		return pkvm_guest_iommu_attach_dev(hyp_vcpu);
+		return pkvm_guest_iommu_attach_dev(hyp_vcpu, exit_code);
 	case KVM_PVIOMMU_OP_DETACH_DEV:
 		return pkvm_guest_iommu_detach_dev(hyp_vcpu);
 	case KVM_PVIOMMU_OP_MAP_PAGES:

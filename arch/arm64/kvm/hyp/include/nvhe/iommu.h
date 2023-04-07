@@ -153,4 +153,5 @@ int pkvm_iommu_request_hyp_alloc(void);
 
 int pkvm_iommu_register_pviommu_drv(pkvm_handle_t iommu_id);
 
+extern pkvm_handle_t pviommu_drv_id;
 #endif /* __ARM64_KVM_NVHE_IOMMU_H__ */
