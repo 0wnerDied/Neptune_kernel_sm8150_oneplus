@@ -83,16 +83,12 @@ static bool pkvm_guest_iommu_domain_id_valid(u64 domain_id)
 	       domain_id < KVM_IOMMU_MAX_DOMAINS;
 }
 
-static bool pkvm_guest_iommu_map(struct pkvm_hyp_vcpu *hyp_vcpu)
+/*
+ * check if vcpu has requested memory before
+ */
+static bool __need_req(struct pkvm_hyp_vcpu *hyp_vcpu)
 {
-	smccc_set_retval(&hyp_vcpu->vcpu, SMCCC_RET_NOT_SUPPORTED, 0, 0, 0);
-	return true;
-}
-
-static bool pkvm_guest_iommu_unmap(struct pkvm_hyp_vcpu *hyp_vcpu)
-{
-	smccc_set_retval(&hyp_vcpu->vcpu, SMCCC_RET_NOT_SUPPORTED, 0, 0, 0);
-	return true;
+	return hyp_vcpu->host_vcpu->arch.pkvm_hyp_req.type != PKVM_HYP_NO_REQ;
 }
 
 /*
@@ -101,7 +97,7 @@ static bool pkvm_guest_iommu_unmap(struct pkvm_hyp_vcpu *hyp_vcpu)
  */
 static bool pkvm_pviommu_hyp_req(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_code)
 {
-	if (hyp_vcpu->host_vcpu->arch.pkvm_hyp_req.type == PKVM_HYP_NO_REQ)
+	if (!__need_req(hyp_vcpu))
 		return false;
 
 	write_sysreg_el2(read_sysreg_el2(SYS_ELR) - 4, SYS_ELR);
@@ -293,6 +289,158 @@ out_ret:
 	return true;
 }
 
+#define PVIOMMU_PROT_ALLOW (ARM_SMCCC_KVM_PVIOMMU_READ | \
+			    ARM_SMCCC_KVM_PVIOMMU_WRITE | \
+			    ARM_SMCCC_KVM_PVIOMMU_CACHE | \
+			    ARM_SMCCC_KVM_PVIOMMU_NOEXEC | \
+			    ARM_SMCCC_KVM_PVIOMMU_MMIO | \
+			    ARM_SMCCC_KVM_PVIOMMU_PRIV)
+
+/* Return positive prot or negative error code*/
+static int __smccc_prot_linux(u64 prot)
+{
+	int iommu_prot = 0;
+
+	if (prot & ~PVIOMMU_PROT_ALLOW)
+		return -EINVAL;
+
+	if (prot & ARM_SMCCC_KVM_PVIOMMU_READ)
+		iommu_prot |= IOMMU_READ;
+	if (prot & ARM_SMCCC_KVM_PVIOMMU_WRITE)
+		iommu_prot |= IOMMU_WRITE;
+	if (prot & ARM_SMCCC_KVM_PVIOMMU_CACHE)
+		iommu_prot |= IOMMU_CACHE;
+	if (prot & ARM_SMCCC_KVM_PVIOMMU_NOEXEC)
+		iommu_prot |= IOMMU_NOEXEC;
+	if (prot & ARM_SMCCC_KVM_PVIOMMU_MMIO)
+		iommu_prot |= IOMMU_MMIO;
+	if (prot & ARM_SMCCC_KVM_PVIOMMU_PRIV)
+		iommu_prot |= IOMMU_PRIV;
+
+	return iommu_prot;
+}
+
+static bool pkvm_guest_iommu_map(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_code)
+{
+	size_t total_mapped = 0;
+	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
+	struct kvm_vcpu *vcpu = &hyp_vcpu->vcpu;
+	u64 domain = smccc_get_arg2(vcpu);
+	u64 iova = smccc_get_arg3(vcpu);
+	u64 ipa = smccc_get_arg4(vcpu);
+	u64 size = smccc_get_arg5(vcpu);
+	u64 prot = smccc_get_arg6(vcpu);
+	u64 paddr;
+	int ret, iommu_prot;
+	s8 level;
+	u64 smccc_ret = SMCCC_RET_SUCCESS;
+
+	iommu_prot = __smccc_prot_linux(prot);
+
+	if (!IS_ALIGNED(size, PAGE_SIZE) ||
+	    !IS_ALIGNED(ipa, PAGE_SIZE) ||
+	    !IS_ALIGNED(iova, PAGE_SIZE) ||
+	    iommu_prot < 0 ||
+	    !pkvm_guest_iommu_domain_id_valid(domain)) {
+		smccc_set_retval(vcpu, SMCCC_RET_INVALID_PARAMETER, 0, 0, 0);
+		return true;
+	}
+
+	while (size) {
+		size_t mapped = 0;
+		size_t off;
+		size_t pinned_size;
+
+		/*
+		 * We need to get the PA and atomically use the page temporarily to avoid
+		 * racing with relinquish.
+		 */
+		ret = pkvm_get_guest_pa_request_use_dma(hyp_vcpu, ipa, size,
+							&paddr, &level);
+		if (ret == -ENOENT) {
+			/*
+			 * Pages are not mapped and a request was created, updated the guest
+			 * state and go back to host
+			 */
+			goto out_host_request;
+		} else if (ret) {
+			smccc_ret = SMCCC_RET_INVALID_PARAMETER;
+			break;
+		}
+
+		off = paddr - ALIGN_DOWN(paddr, kvm_granule_size(level));
+		pinned_size = min(size, kvm_granule_size(level) - off);
+		pkvm_iommu_map_pages(domain, iova, paddr,
+				     PAGE_SIZE, pinned_size / PAGE_SIZE,
+				     iommu_prot, &mapped);
+		WARN_ON(__pkvm_unuse_dma(paddr, pinned_size, vm));
+
+		ipa += mapped;
+		iova += mapped;
+		total_mapped += mapped;
+		size -= mapped;
+
+		if (mapped < pinned_size) {
+			if (!__need_req(hyp_vcpu)) {
+				smccc_ret = SMCCC_RET_INVALID_PARAMETER;
+				break;
+			}
+			/*
+			 * Return back to the host with a request to fill the memcache,
+			 * and also update the guest state with what was mapped, so the
+			 * next time the vcpu runs it can check that not all requested
+			 * memory was mapped, and it would repeat the HVC with the rest
+			 * of the range.
+			 */
+			goto out_host_request;
+		}
+	}
+
+	pkvm_iommu_iotlb_sync_map(domain, iova - total_mapped, total_mapped);
+	smccc_set_retval(vcpu, smccc_ret, total_mapped, 0, 0);
+	return true;
+out_host_request:
+	*exit_code = ARM_EXCEPTION_PKVM_HYP_REQ;
+	if (total_mapped)
+		pkvm_iommu_iotlb_sync_map(domain, iova - total_mapped, total_mapped);
+	smccc_set_retval(vcpu, SMCCC_RET_SUCCESS, total_mapped, 0, 0);
+	return false;
+}
+
+static bool pkvm_guest_iommu_unmap(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_code)
+{
+	struct kvm_vcpu *vcpu = &hyp_vcpu->vcpu;
+	u64 domain = smccc_get_arg2(vcpu);
+	u64 iova = smccc_get_arg3(vcpu);
+	u64 size = smccc_get_arg4(vcpu);
+	size_t unmapped;
+	unsigned long ret = SMCCC_RET_SUCCESS;
+
+	if (!IS_ALIGNED(size, PAGE_SIZE) ||
+	    !IS_ALIGNED(iova, PAGE_SIZE) ||
+	    smccc_get_arg5(vcpu) ||
+	    smccc_get_arg6(vcpu) ||
+	    !pkvm_guest_iommu_domain_id_valid(domain)) {
+		smccc_set_retval(vcpu, SMCCC_RET_INVALID_PARAMETER, 0, 0, 0);
+		return true;
+	}
+
+	unmapped = pkvm_iommu_unmap_pages(domain, iova, PAGE_SIZE, size / PAGE_SIZE);
+	if (unmapped < size) {
+		if (!__need_req(hyp_vcpu)) {
+			ret = SMCCC_RET_INVALID_PARAMETER;
+		} else {
+			/* See comment in pkvm_guest_iommu_map(). */
+			*exit_code = ARM_EXCEPTION_PKVM_HYP_REQ;
+			smccc_set_retval(vcpu, SMCCC_RET_SUCCESS, unmapped, 0, 0);
+			return false;
+		}
+	}
+
+	smccc_set_retval(vcpu, ret, unmapped, 0, 0);
+	return true;
+}
+
 bool kvm_handle_pviommu_hvc(struct kvm_vcpu *vcpu, u64 *exit_code)
 {
 	u64 iommu_op = smccc_get_arg1(vcpu);
@@ -316,9 +464,9 @@ bool kvm_handle_pviommu_hvc(struct kvm_vcpu *vcpu, u64 *exit_code)
 	case KVM_PVIOMMU_OP_DETACH_DEV:
 		return pkvm_guest_iommu_detach_dev(hyp_vcpu);
 	case KVM_PVIOMMU_OP_MAP_PAGES:
-		return pkvm_guest_iommu_map(hyp_vcpu);
+		return pkvm_guest_iommu_map(hyp_vcpu, exit_code);
 	case KVM_PVIOMMU_OP_UNMAP_PAGES:
-		return pkvm_guest_iommu_unmap(hyp_vcpu);
+		return pkvm_guest_iommu_unmap(hyp_vcpu, exit_code);
 	}
 
 	smccc_set_retval(vcpu, SMCCC_RET_NOT_SUPPORTED, 0, 0, 0);

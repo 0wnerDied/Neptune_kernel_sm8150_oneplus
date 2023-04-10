@@ -1427,9 +1427,9 @@ static int get_valid_guest_pte(struct pkvm_hyp_vm *vm, u64 ipa, u64 size,
  * Unlike get_valid_guest_pte(), the page does not have to be memory.
  */
 int pkvm_get_guest_pa_request(struct pkvm_hyp_vcpu *hyp_vcpu, u64 ipa,
-			      size_t ipa_size_request, u64 *out_pa, s8 *out_level,
-			      u64 *exit_code)
+			      size_t ipa_size_request, u64 *out_pa, s8 *out_level)
 {
+	struct pkvm_hyp_req *req;
 	kvm_pte_t pte;
 	enum pkvm_page_state state;
 	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
@@ -1446,7 +1446,10 @@ int pkvm_get_guest_pa_request(struct pkvm_hyp_vcpu *hyp_vcpu, u64 ipa,
 		return -EHWPOISON;
 	if (!kvm_pte_valid(pte)) {
 		/* Page not mapped, create a request*/
-		*exit_code = pkvm_request_map(hyp_vcpu, ipa, ipa_size_request >> PAGE_SHIFT);
+		req = &hyp_vcpu->host_vcpu->arch.pkvm_hyp_req;
+		req->type = PKVM_HYP_REQ_MAP;
+		req->map.guest_ipa = ipa;
+		req->map.size = ipa_size_request;
 		return -ENOENT;
 	}
 
@@ -3917,4 +3920,28 @@ int __pkvm_unuse_dma(phys_addr_t phys, size_t size, struct pkvm_hyp_vm *vm)
 
 	host_unlock_component();
 	return 0;
+}
+
+/*
+ * Get a PA of an IPA and pin the memory starting from this PA till
+ *  the requested ipa_size or the end of the page boundary returned in level.
+ */
+int pkvm_get_guest_pa_request_use_dma(struct pkvm_hyp_vcpu *hyp_vcpu, u64 ipa,
+				      size_t ipa_size, u64 *out_pa, s8 *level)
+{
+	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
+	size_t off;
+	int ret;
+
+	host_lock_component();
+	ret = pkvm_get_guest_pa_request(hyp_vcpu, ipa, ipa_size,
+					out_pa, level);
+	if (ret)
+		goto out_ret;
+	off = *out_pa - ALIGN_DOWN(*out_pa, kvm_granule_size(*level));
+	ret = __pkvm_use_dma_locked(*out_pa,
+				    min(kvm_granule_size(*level) - off, ipa_size), vm);
+out_ret:
+	host_unlock_component();
+	return ret;
 }
