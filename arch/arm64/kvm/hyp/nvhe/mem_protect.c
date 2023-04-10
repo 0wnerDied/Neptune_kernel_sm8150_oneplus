@@ -35,6 +35,14 @@ unsigned int pkvm_moveable_regs_nr;
 
 static struct hyp_pool host_s2_pool;
 
+/* Returns TRUE if a VM-owned page has a reference held for Hyp or DMA use. */
+static bool hyp_page_referenced(void *addr)
+{
+	struct hyp_page *p = hyp_virt_to_page(addr);
+
+	return hyp_refcount_get(p->refcount);
+}
+
 static DEFINE_PER_CPU(struct pkvm_hyp_vm *, __current_vm);
 #define current_vm (*this_cpu_ptr(&__current_vm))
 
@@ -428,7 +436,15 @@ int __pkvm_guest_relinquish_to_host(struct pkvm_hyp_vcpu *vcpu,
 	addr = ALIGN_DOWN(ipa, kvm_granule_size(level));
 	phys = kvm_pte_to_phys(pte);
 	phys += ipa - addr;
-
+	if (!addr_is_memory(phys)) {
+		ret = -EPERM;
+		goto end;
+	}
+	/* page might be used for DMA! */
+	if (hyp_page_referenced(hyp_phys_to_virt(phys))) {
+		ret = -EBUSY;
+		goto end;
+	}
 	state = guest_get_page_state(pte, addr);
 	if (state != PKVM_PAGE_OWNED) {
 		ret = -EPERM;
@@ -2581,6 +2597,11 @@ int __pkvm_host_force_reclaim_page_guest(phys_addr_t phys)
 		goto unlock_guest;
 	}
 
+	/* pages might be used for DMA! */
+	ret = __hyp_check_page_count_range(phys, size);
+	if (ret)
+		goto unlock_guest;
+
 	/* We really shouldn't be allocating, so don't pass a memcache */
 	ret = kvm_pgtable_stage2_annotate(&vm->pgt, ipa, size, NULL,
 					  KVM_GUEST_INVALID_PTE_TYPE_POISONED,
@@ -3273,14 +3294,6 @@ struct pkvm_expected_state {
 static struct pkvm_expected_state selftest_state;
 static struct hyp_page *selftest_page;
 
-/* Returns TRUE if a VM-owned page has a reference held for Hyp or DMA use. */
-static bool hyp_page_referenced(void *addr)
-{
-	struct hyp_page *p = hyp_virt_to_page(addr);
-
-	return hyp_refcount_get(p->refcount);
-}
-
 static struct pkvm_hyp_vcpu *selftest_vcpu;
 
 static u64 selftest_ipa(void)
@@ -3778,21 +3791,21 @@ teardown:
 	return ret;
 }
 
-static void __pkvm_host_use_dma_page(phys_addr_t phys)
+static void __pkvm_use_dma_page(phys_addr_t phys)
 {
 	struct hyp_page *p = hyp_phys_to_page(phys);
 
 	hyp_page_ref_inc(p);
 }
 
-static void __pkvm_host_unuse_dma_page(phys_addr_t phys)
+static void __pkvm_unuse_dma_page(phys_addr_t phys)
 {
 	struct hyp_page *p = hyp_phys_to_page(phys);
 
 	hyp_page_ref_dec(p);
 }
 
-static int __pkvm_use_dma_locked(phys_addr_t phys, size_t size)
+static int __pkvm_use_dma_locked(phys_addr_t phys, size_t size, struct pkvm_hyp_vm *vm)
 {
 	size_t i;
 	int ret = 0;
@@ -3815,6 +3828,8 @@ static int __pkvm_use_dma_locked(phys_addr_t phys, size_t size)
 	if (!reg) {
 		enum kvm_pgtable_prot prot;
 
+		if (vm)
+			return -EINVAL;
 		for (i = 0; i < nr_pages; i++) {
 			u64 addr = phys + i * PAGE_SIZE;
 
@@ -3832,12 +3847,16 @@ static int __pkvm_use_dma_locked(phys_addr_t phys, size_t size)
 		WARN_ON(host_stage2_idmap_locked(phys, size, prot));
 	} else {
 		for_each_hyp_page(page, phys, size) {
-			if (get_host_state(page) != PKVM_PAGE_OWNED)
+			/* For VMs, we know if we reach this point the VM has access to the page. */
+			if (!vm && get_host_state(page) != PKVM_PAGE_OWNED)
 				return -EPERM;
+			/* hyp_page_ref_inc() does not return when the count overflows. */
+			if (hyp_refcount_get(page->refcount) == S16_MAX)
+				return -EBUSY;
 		}
 
 		for (i = 0; i < nr_pages; i++)
-			__pkvm_host_use_dma_page(phys + i * PAGE_SIZE);
+			__pkvm_use_dma_page(phys + i * PAGE_SIZE);
 	}
 
 	return ret;
@@ -3857,21 +3876,21 @@ static int __pkvm_use_dma_locked(phys_addr_t phys, size_t size)
  * host keeps its access to a SHARED_OWNED page, so DMA adds nothing, the
  * page just cannot be mapped again until it is unshared.
  */
-int __pkvm_host_use_dma(phys_addr_t phys, size_t size)
+int __pkvm_use_dma(phys_addr_t phys, size_t size, struct pkvm_hyp_vm *vm)
 {
 	int ret;
 
 	host_lock_component();
-	ret = __pkvm_use_dma_locked(phys, size);
+	ret = __pkvm_use_dma_locked(phys, size, vm);
 	host_unlock_component();
 	return ret;
 }
 
 /*
- * Must be called after a __pkvm_host_use_dma() for the same
+ * Must be called after a __pkvm_use_dma() for the same
  * range, typically after a page was unmapped from an IOMMU.
  */
-int __pkvm_host_unuse_dma(phys_addr_t phys, size_t size)
+int __pkvm_unuse_dma(phys_addr_t phys, size_t size, struct pkvm_hyp_vm *vm)
 {
 	size_t i;
 	size_t nr_pages = size >> PAGE_SHIFT;
@@ -3880,12 +3899,14 @@ int __pkvm_host_unuse_dma(phys_addr_t phys, size_t size)
 	    !pfn_range_is_valid(hyp_phys_to_pfn(phys), nr_pages))
 		return -EINVAL;
 
-	if (!range_is_memory(phys, phys + size))
+	if (!range_is_memory(phys, phys + size)) {
+		WARN_ON(vm);
 		return 0;
+	}
 	host_lock_component();
 
 	for (i = 0; i < nr_pages; i++)
-		__pkvm_host_unuse_dma_page(phys + i * PAGE_SIZE);
+		__pkvm_unuse_dma_page(phys + i * PAGE_SIZE);
 
 	host_unlock_component();
 	return 0;

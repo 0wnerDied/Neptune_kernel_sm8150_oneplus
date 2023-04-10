@@ -209,9 +209,10 @@ enum pkvm_smc_handler_ret {
  * @hyp_free:			Free memory allocated from hyp_alloc().
  * @iommu_iotlb_gather_add_page:
  *				Add an IOVA range to an iommu_iotlb_gather.
- * @host_use_dma:		Check that host memory may be mapped for DMA and
- *				take a reference on it, which blocks donation and
- *				sharing until @host_unuse_dma drops it.
+ * @host_use_dma:		Check that memory may be mapped for DMA and take a
+ *				reference on it, which blocks donation and sharing
+ *				until @host_unuse_dma drops it. The memory is the
+ *				host's, or the guest's when called for a guest.
  * @host_unuse_dma:		Drop the @host_use_dma reference, after the pages
  *				are unmapped and the IOMMU TLBs invalidated.
  * @init_hvc_pd:		Register the ops of a host HVC power domain.

@@ -435,8 +435,8 @@ static void smmu_flush_deferred_unuse(struct kvm_smmu_unmapped *unmapped)
 {
 	while (unmapped->ptr) {
 		unmapped->ptr--;
-		WARN_ON(__pkvm_host_unuse_dma(unmapped->phys[unmapped->ptr],
-					      unmapped->size[unmapped->ptr]));
+		WARN_ON(pkvm_iommu_unuse_dma(unmapped->phys[unmapped->ptr],
+					     unmapped->size[unmapped->ptr]));
 	}
 }
 
@@ -982,7 +982,7 @@ static int smmu_map_pages(struct kvm_hyp_iommu_domain *domain, unsigned long iov
 		size_t count = min(pgcount, granule / sizeof(u64));
 		size_t size = count * pgsize, done = 0;
 
-		ret = __pkvm_host_use_dma(paddr, size);
+		ret = pkvm_iommu_use_dma(paddr, size);
 		if (ret)
 			break;
 
@@ -1000,7 +1000,7 @@ static int smmu_map_pages(struct kvm_hyp_iommu_domain *domain, unsigned long iov
 		hyp_spin_unlock(&smmu_domain->pgt_lock);
 
 		if (done != size)
-			WARN_ON(__pkvm_host_unuse_dma(paddr + done, size - done));
+			WARN_ON(pkvm_iommu_unuse_dma(paddr + done, size - done));
 
 		pgcount -= done / pgsize;
 		*total_mapped += done;

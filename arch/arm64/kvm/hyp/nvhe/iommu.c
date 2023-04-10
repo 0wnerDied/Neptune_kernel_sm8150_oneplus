@@ -851,3 +851,13 @@ int pkvm_iommu_dev_block_dma(pkvm_handle_t iommu_id, u32 endpoint_id, bool host_
 
 	return pkvm_iommu_ops->dev_block_dma(iommu_id, endpoint_id, host_to_guest);
 }
+
+int pkvm_iommu_use_dma(u64 phys_addr, size_t size)
+{
+	return __pkvm_use_dma(phys_addr, size, __get_vm());
+}
+
+int pkvm_iommu_unuse_dma(u64 phys_addr, size_t size)
+{
+	return __pkvm_unuse_dma(phys_addr, size, __get_vm());
+}

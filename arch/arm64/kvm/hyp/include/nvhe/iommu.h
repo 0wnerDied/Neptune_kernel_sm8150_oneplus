@@ -65,7 +65,7 @@ struct pkvm_iommu_ops {
 	 * domain lock, arguments validated. map_pages() sets @mapped to the bytes
 	 * mapped before a failure and returns -ENOMEM with a pending request when
 	 * the host must top up the IOMMU pool. The driver calls
-	 * __pkvm_host_use_dma() before mapping and __pkvm_host_unuse_dma() after
+	 * pkvm_iommu_use_dma() before mapping and pkvm_iommu_unuse_dma() after
 	 * unmapping and invalidating the TLBs. unmap_pages() batches the
 	 * invalidations in @gather with pkvm_iommu_iotlb_gather_add_page(),
 	 * iotlb_sync() issues them.
@@ -114,6 +114,10 @@ void pkvm_iommu_free_pages_atomic(void *ptr);
 /* Same from the pool topped up by the host, see refill_hyp_pool(). */
 void *pkvm_iommu_alloc_pages(u8 order);
 void pkvm_iommu_free_pages(void *ptr);
+
+/* IOMMU variants for drivers which are clueless about VCPUs. */
+int pkvm_iommu_use_dma(u64 phys_addr, size_t size);
+int pkvm_iommu_unuse_dma(u64 phys_addr, size_t size);
 
 bool pkvm_iommu_host_dabt_handler(struct user_pt_regs *regs, u64 esr, u64 addr);
 
