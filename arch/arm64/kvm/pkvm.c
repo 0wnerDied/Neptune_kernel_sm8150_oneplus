@@ -1512,7 +1512,8 @@ static int __init init_modprobe(struct subprocess_info *info, struct cred *new)
  * security is enforced by making sure this can be called only when pKVM is
  * enabled, not yet completely initialized.
  */
-static int __init pkvm_request_early_module(char *module_name, char *module_path)
+static int __init __pkvm_request_early_module(char *module_name,
+					      char *module_path)
 {
 	char *modprobe_path = CONFIG_MODPROBE_PATH;
 	struct subprocess_info *info;
@@ -1558,6 +1559,23 @@ err:
 	kfree(argv);
 
 	return -ENOMEM;
+}
+
+static int __init pkvm_request_early_module(char *module_name, char *module_path)
+{
+	int err = __pkvm_request_early_module(module_name, module_path);
+
+	if (!err)
+		return 0;
+
+	/* Already tried the default path */
+	if (*module_path == '\0')
+		return err;
+
+	pr_info("loading %s from %s failed, fallback to the default path\n",
+		module_name, module_path);
+
+	return __pkvm_request_early_module(module_name, "");
 }
 
 int __init pkvm_load_early_modules(void)
