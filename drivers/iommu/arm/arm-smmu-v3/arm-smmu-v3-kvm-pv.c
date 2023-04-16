@@ -308,7 +308,7 @@ static int kvm_arm_smmu_domain_finalize(struct kvm_arm_smmu_domain *kvm_smmu_dom
 
 	/* The domain ID is the ASID of its stage-1 translation. */
 	ret = ida_alloc_range(&kvm_arm_smmu_domain_ida, 0,
-			      min(KVM_IOMMU_MAX_DOMAINS, 1 << smmu->asid_bits) - 1,
+			      min(KVM_IOMMU_MAX_HOST_DOMAINS, 1 << smmu->asid_bits) - 1,
 			      GFP_KERNEL);
 	if (ret < 0)
 		return ret;

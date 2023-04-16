@@ -2022,6 +2022,10 @@ int pkvm_iommu_device_id(struct device *dev, u32 idx,
  * than enough.
  */
 #define KVM_IOMMU_MAX_DOMAINS		512
+#define KVM_IOMMU_MAX_HOST_DOMAINS (KVM_IOMMU_MAX_DOMAINS >> 1)
+
+/* Reserve type for IOMMU core, which means that is a guest. */
+#define KVM_IOMMU_DOMAIN_ANY_TYPE				0
 
 struct pkvm_iommu_sg {
 	phys_addr_t phys;
