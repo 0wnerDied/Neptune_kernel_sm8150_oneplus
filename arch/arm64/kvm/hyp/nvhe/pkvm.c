@@ -25,6 +25,7 @@
 #include <nvhe/modules.h>
 #include <nvhe/mm.h>
 #include <nvhe/pkvm.h>
+#include <nvhe/pviommu-host.h>
 #include <nvhe/trap_handler.h>
 
 /* The host's Spectre mitigation state, for SMCCC_ARCH_FEATURES. */
@@ -1144,13 +1145,19 @@ int __pkvm_init_vm(struct kvm *host_kvm, void __kern *pgd_hva)
 	if (ret)
 		goto err_remove_mappings;
 
-	/* Must be called last since this publishes the VM. */
-	ret = insert_vm_table_entry(handle, hyp_vm);
+	ret = pkvm_pviommu_finalise(hyp_vm);
 	if (ret)
 		goto err_destroy_stage2;
 
+	/* Must be called last since this publishes the VM. */
+	ret = insert_vm_table_entry(handle, hyp_vm);
+	if (ret)
+		goto err_teardown_pviommu;
+
 	return 0;
 
+err_teardown_pviommu:
+	pkvm_pviommu_teardown(hyp_vm);
 err_destroy_stage2:
 	kvm_guest_destroy_stage2(hyp_vm);
 err_remove_mappings:
@@ -1330,6 +1337,8 @@ int __pkvm_finalize_teardown_vm(pkvm_handle_t handle)
 	WARN_ON(err);
 
 	pkvm_devices_teardown(hyp_vm);
+
+	pkvm_pviommu_teardown(hyp_vm);
 
 	/*
 	 * At this point, the VM has been detached from the VM table and

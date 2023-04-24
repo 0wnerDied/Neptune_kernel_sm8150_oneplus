@@ -338,6 +338,11 @@ DECLARE_KVM_HOST_HCALL(int, __pkvm_device_reclaim_mmio,
 	u64, pfn, u64, nr_pages)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_host_map_guest_mmio,
 	u64, pfn, u64, gfn)
+DECLARE_KVM_HOST_HCALL(int, __pkvm_pviommu_attach,
+	struct kvm __kern *, host_kvm, int, pviommu)
+DECLARE_KVM_HOST_HCALL(int, __pkvm_pviommu_add_vsid,
+	struct kvm __kern *, host_kvm, int, pviommu, pkvm_handle_t, iommu,
+	u32, sid, u32, vsid)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_sync_ftrace,
 	unsigned long, host_func_pg)
 DECLARE_KVM_HOST_HCALL0(int, __pkvm_disable_ftrace)

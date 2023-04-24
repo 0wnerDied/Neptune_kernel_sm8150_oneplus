@@ -158,6 +158,8 @@ enum __kvm_host_smccc_func {
 	__KVM_HOST_SMCCC_FUNC___pkvm_device_hyp_assign_mmio,
 	__KVM_HOST_SMCCC_FUNC___pkvm_device_reclaim_mmio,
 	__KVM_HOST_SMCCC_FUNC___pkvm_host_map_guest_mmio,
+	__KVM_HOST_SMCCC_FUNC___pkvm_pviommu_attach,
+	__KVM_HOST_SMCCC_FUNC___pkvm_pviommu_add_vsid,
 
 	MARKER(__KVM_HOST_SMCCC_FUNC_MAX),
 

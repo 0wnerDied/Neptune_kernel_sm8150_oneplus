@@ -29,6 +29,7 @@
 #include <nvhe/mm.h>
 #include <nvhe/pkvm.h>
 #include <nvhe/trace/trace.h>
+#include <nvhe/pviommu-host.h>
 #include <nvhe/trap_handler.h>
 
 DEFINE_PER_CPU(struct kvm_nvhe_init_params, kvm_init_params);
@@ -1946,6 +1947,20 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_host_map_guest_mmio,
 	return pkvm_host_map_guest_mmio(hyp_vcpu, pfn, gfn);
 }
 
+DEFINE_KVM_HOST_HCALL(int, __pkvm_pviommu_attach,
+	struct kvm __kern *, host_kvm, int, pviommu)
+{
+	return pkvm_pviommu_attach(kern_hyp_va_host(host_kvm), pviommu);
+}
+
+DEFINE_KVM_HOST_HCALL(int, __pkvm_pviommu_add_vsid,
+	struct kvm __kern *, host_kvm, int, pviommu, pkvm_handle_t, iommu,
+	u32, sid, u32, vsid)
+{
+	return pkvm_pviommu_add_vsid(kern_hyp_va_host(host_kvm), pviommu, iommu,
+				     sid, vsid);
+}
+
 typedef void (*hcall_t)(struct kvm_cpu_context *);
 
 #define HANDLE_FUNC(x)	[__KVM_HOST_SMCCC_FUNC_##x] = (hcall_t)handle_##x
@@ -2044,6 +2059,8 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_device_hyp_assign_mmio),
 	HANDLE_FUNC(__pkvm_device_reclaim_mmio),
 	HANDLE_FUNC(__pkvm_host_map_guest_mmio),
+	HANDLE_FUNC(__pkvm_pviommu_attach),
+	HANDLE_FUNC(__pkvm_pviommu_add_vsid),
 };
 
 static void handle_host_hcall(struct kvm_cpu_context *host_ctxt)
