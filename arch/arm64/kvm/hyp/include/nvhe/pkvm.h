@@ -84,6 +84,9 @@ struct pkvm_hyp_vm {
 	unsigned short refcount;
 	hyp_spinlock_t pgtable_lock;
 
+	/* pvIOMMUs attached. */
+	struct list_head pviommus;
+
 	/*
 	 * The vCPU initialised RUNNABLE: claimed under vm_table_lock (write),
 	 * released only if its own init fails. Once it has entered the pVM
