@@ -44,7 +44,7 @@ struct kvm_vfio {
 
 #ifdef CONFIG_VFIO_PKVM_IOMMU
 struct kvm_pviommu {
-	struct kvm_device *dev;
+	struct kvm *kvm;
 	int fd;
 };
 #endif
@@ -346,16 +346,69 @@ static int kvm_vfio_set_file(struct kvm_device *dev, long attr,
 }
 
 #ifdef CONFIG_VFIO_PKVM_IOMMU
+static int kvm_vfio_pviommu_set_config(struct file *fiommu, struct kvm_vfio_iommu_config *config)
+{
+	int vfio_dev_fd = config->device_fd;
+	struct file *filp;
+	int ret;
+	u32 phys_sid;
+	pkvm_handle_t iommu;
+	struct kvm_pviommu *pviommu = fiommu->private_data;
+	struct device *dev;
+
+	filp = fget(vfio_dev_fd);
+	if (!filp)
+		return -EBADF;
+
+	dev = kvm_vfio_file_get_device(filp);
+	if (!dev) {
+		ret = -ENODEV;
+		goto err_fput;
+	}
+
+	ret = pkvm_iommu_device_id(dev, config->sid_idx, &iommu, &phys_sid);
+	if (ret)
+		goto err_fput;
+
+	ret = kvm_call_hyp_nvhe(__pkvm_pviommu_add_vsid, pviommu->kvm, pviommu->fd,
+				iommu, phys_sid, config->vsid);
+
+err_fput:
+	fput(filp);
+	return ret;
+}
+
 static long pviommufd_ioctl(struct file *filp, unsigned int ioctl,
 			    unsigned long arg)
 {
-	return -ENXIO;
+	void __user *argp = (void __user *)arg;
+	struct kvm_vfio_iommu_config config;
+	__u32 usize;
+	int ret;
+
+	switch (ioctl) {
+	case KVM_PVIOMMU_SET_CONFIG:
+		if (copy_from_user(&usize, argp, sizeof(usize)))
+			return -EFAULT;
+		if (usize < offsetofend(struct kvm_vfio_iommu_config, __reserved))
+			return -EINVAL;
+		ret = copy_struct_from_user(&config, sizeof(config), argp, usize);
+		if (ret)
+			return ret;
+		if (config.__reserved)
+			return -EINVAL;
+
+		return kvm_vfio_pviommu_set_config(filp, &config);
+	default:
+		return -ENXIO;
+	}
 }
 
 static int pviommufd_release(struct inode *i, struct file *filp)
 {
 	struct kvm_pviommu *pviommu = filp->private_data;
 
+	kvm_put_kvm(pviommu->kvm);
 	kfree(pviommu);
 	return 0;
 }
@@ -379,10 +432,12 @@ static int kvm_vfio_pviommu_attach(struct kvm_device *dev)
 	if (!pviommu)
 		return -ENOMEM;
 
-	pviommu->dev = dev;
+	pviommu->kvm = dev->kvm;
 
+	kvm_get_kvm(dev->kvm);
 	filep = anon_inode_getfile("kvm-pviommu", &pviommu_fops, pviommu, O_CLOEXEC);
 	if (IS_ERR(filep)) {
+		kvm_put_kvm(dev->kvm);
 		kfree(pviommu);
 		return PTR_ERR(filep);
 	}
