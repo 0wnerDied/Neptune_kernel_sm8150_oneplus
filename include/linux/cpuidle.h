@@ -354,4 +354,14 @@ extern s64 cpuidle_governor_latency_req(unsigned int cpu);
 #define CPU_PM_CPU_IDLE_ENTER_RETENTION_PARAM_RCU(low_level_idle_enter, idx, state)	\
 	__CPU_PM_CPU_IDLE_ENTER(low_level_idle_enter, idx, state, 1, 1)
 
+#if defined(CONFIG_SMP) && defined(CONFIG_CPU_IDLE)
+void cpuidle_set_idle_cpu(unsigned int cpu);
+void __cpuidle cpuidle_clear_idle_cpu(unsigned int cpu);
+void wake_idle_cpus_in_mask(const struct cpumask *mask);
+#else
+static inline void cpuidle_set_idle_cpu(unsigned int cpu) {}
+static inline void cpuidle_clear_idle_cpu(unsigned int cpu) {}
+static inline void wake_idle_cpus_in_mask(const struct cpumask *mask) {}
+#endif
+
 #endif /* _LINUX_CPUIDLE_H */

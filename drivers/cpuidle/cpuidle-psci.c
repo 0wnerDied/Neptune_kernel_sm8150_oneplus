@@ -101,6 +101,7 @@ static __cpuidle int psci_enter_wfi_fallback(void)
 	/* The selected DT state leaves RCU idle tracking to the driver. */
 	ct_cpuidle_enter();
 	cpu_do_idle();
+	cpuidle_clear_idle_cpu(raw_smp_processor_id());
 	ct_cpuidle_exit();
 	return 0;
 }
@@ -120,8 +121,10 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
 		return psci_enter_wfi_fallback();
 
 	ret = cpu_pm_enter();
-	if (ret)
+	if (ret) {
+		cpuidle_clear_idle_cpu(dev->cpu);
 		return -1;
+	}
 
 	/* Do runtime PM to manage a hierarchical CPU toplogy. */
 	trace_android_vh_cpuidle_psci_enter(dev, s2idle);
@@ -137,6 +140,7 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
 
 	trace_psci_domain_idle_enter(dev->cpu, state, s2idle);
 	ret = psci_cpu_suspend_enter(state) ? -1 : idx;
+	cpuidle_clear_idle_cpu(dev->cpu);
 	trace_psci_domain_idle_exit(dev->cpu, state, s2idle);
 
 	if (s2idle)
@@ -274,7 +278,12 @@ static __cpuidle int psci_enter_idle_state(struct cpuidle_device *dev,
 	if (idx > 0 && READ_ONCE(psci_sleep_disabled))
 		return psci_enter_wfi_fallback();
 
-	return CPU_PM_CPU_IDLE_ENTER_PARAM_RCU(psci_cpu_suspend_enter, idx, state[idx]);
+	int ret;
+
+	ret = CPU_PM_CPU_IDLE_ENTER_PARAM_RCU(psci_cpu_suspend_enter, idx,
+					      state[idx]);
+	cpuidle_clear_idle_cpu(dev->cpu);
+	return ret;
 }
 
 static const struct of_device_id psci_idle_state_match[] = {

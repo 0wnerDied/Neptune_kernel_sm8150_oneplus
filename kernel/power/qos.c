@@ -20,6 +20,7 @@
 
 /*#define DEBUG*/
 
+#include <linux/cpuidle.h>
 #include <linux/pm_qos.h>
 #include <linux/sched.h>
 #include <linux/spinlock.h>
@@ -251,8 +252,9 @@ static void cpu_latency_qos_apply(struct pm_qos_request *req,
 				  enum pm_qos_req_action action, s32 value)
 {
 	int ret = pm_qos_update_target(req->qos, &req->node, action, value);
+
 	if (ret > 0)
-		wake_up_all_idle_cpus();
+		wake_idle_cpus_in_mask(cpu_online_mask);
 }
 
 /**
