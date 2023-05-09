@@ -41,6 +41,33 @@ static int enabled_devices;
 static int off __read_mostly;
 static int initialized __read_mostly;
 
+#ifdef CONFIG_SMP
+static atomic_t idled = ATOMIC_INIT(0);
+
+#if NR_CPUS > 32
+#error idled CPU mask not big enough for NR_CPUS
+#endif
+
+void cpuidle_set_idle_cpu(unsigned int cpu)
+{
+	raw_atomic_or(BIT(cpu), &idled);
+}
+
+void __cpuidle cpuidle_clear_idle_cpu(unsigned int cpu)
+{
+	raw_atomic_andnot(BIT(cpu), &idled);
+}
+
+void wake_idle_cpus_in_mask(const struct cpumask *mask)
+{
+	unsigned long cpus;
+
+	cpus = (u32)atomic_read(&idled) & *cpumask_bits(mask);
+	if (cpus)
+		arch_send_wakeup_ipi_mask(to_cpumask(&cpus));
+}
+#endif
+
 int cpuidle_disabled(void)
 {
 	return off;

@@ -340,6 +340,7 @@ static void do_idle(void)
 		 *   again to reprogram the tick.
 		 */
 		local_irq_disable();
+		cpuidle_set_idle_cpu(cpu);
 
 		arch_cpu_idle_enter();
 		rcu_nocb_flush_deferred_wakeup();
@@ -356,6 +357,7 @@ static void do_idle(void)
 		} else {
 			cpuidle_idle_call(got_tick);
 		}
+		cpuidle_clear_idle_cpu(cpu);
 		got_tick = tick_nohz_idle_got_tick();
 		arch_cpu_idle_exit();
 	}
