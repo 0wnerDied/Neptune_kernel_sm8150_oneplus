@@ -19,6 +19,7 @@
 
 #include <linux/build_bug.h>
 #include <linux/hash.h>
+#include <linux/kvm_host.h>
 
 /*
  * A minimum of 16 bytes allows us to comply with the alignment requirement for
@@ -984,6 +985,30 @@ void *hyp_alloc(size_t size)
 	return hyp_allocator_alloc(&hyp_allocator, size);
 }
 
+static size_t hyp_alloc_size(void *addr)
+{
+	struct hyp_allocator *allocator = &hyp_allocator;
+	struct chunk_hdr *chunk;
+	size_t size;
+
+	hyp_spin_lock(&allocator->lock);
+	chunk = chunk_get(container_of(addr, struct chunk_hdr, data));
+	size = chunk->alloc_size;
+	hyp_spin_unlock(&allocator->lock);
+
+	return size;
+}
+
+void *hyp_alloc_account(size_t size, struct kvm *host_kvm)
+{
+	void *addr = hyp_alloc(size);
+
+	if (addr)
+		atomic64_add(hyp_alloc_size(addr),
+			     &host_kvm->stat.protected_hyp_mem);
+	return addr;
+}
+
 /**
  * hyp_free() - Free memory allocated with hyp_alloc()
  *
@@ -995,6 +1020,15 @@ void *hyp_alloc(size_t size)
 void hyp_free(void *data)
 {
 	hyp_allocator_free(&hyp_allocator, data);
+}
+
+void hyp_free_account(void *addr, struct kvm *host_kvm)
+{
+	size_t size = hyp_alloc_size(addr);
+
+	hyp_free(addr);
+
+	atomic64_sub(size, &host_kvm->stat.protected_hyp_mem);
 }
 
 /**

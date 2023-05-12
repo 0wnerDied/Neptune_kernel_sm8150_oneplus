@@ -6,9 +6,11 @@
 #include <asm/kvm_host.h>
 
 void *hyp_alloc(size_t size);
+void *hyp_alloc_account(size_t size, struct kvm *host_kvm);
 int hyp_alloc_errno(void);
 u32 hyp_alloc_topup_needed(void);
 void hyp_free(void *addr);
+void hyp_free_account(void *addr, struct kvm *host_kvm);
 
 int hyp_alloc_init(size_t size);
 int hyp_alloc_topup(struct kvm_hyp_memcache *host_mc);
