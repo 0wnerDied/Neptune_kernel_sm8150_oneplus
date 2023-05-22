@@ -1259,26 +1259,26 @@ void kvm_free_stage2_pgd(struct kvm_s2_mmu *mmu)
 		guest_s2_tracking_destroy(&mappings_tree);
 }
 
-static void hyp_mc_free_fn(void *addr, void *mc)
+static void hyp_mc_free_fn(void *addr, void *mc, unsigned long order)
 {
 	struct kvm_hyp_memcache *memcache = mc;
 
 	if (memcache->flags & HYP_MEMCACHE_ACCOUNT_STAGE2)
-		kvm_account_pgtable_pages(addr, -1);
+		kvm_account_pgtable_pages(addr, -(1 << order));
 
-	free_page((unsigned long)addr);
+	free_pages((unsigned long)addr, order);
 }
 
-static void *hyp_mc_alloc_fn(void *mc)
+static void *hyp_mc_alloc_fn(void *mc, unsigned long order)
 {
 	struct kvm_hyp_memcache *memcache = mc;
 	void *addr;
 	gfp_t gfp;
 
 	gfp = memcache->flags & HYP_MEMCACHE_ACCOUNT_KMEMCG ? GFP_KERNEL_ACCOUNT : GFP_KERNEL;
-	addr = (void *)__get_free_page(gfp);
+	addr = (void *)__get_free_pages(gfp, order);
 	if (addr && memcache->flags & HYP_MEMCACHE_ACCOUNT_STAGE2)
-		kvm_account_pgtable_pages(addr, 1);
+		kvm_account_pgtable_pages(addr, 1 << order);
 
 	return addr;
 }
@@ -1292,10 +1292,14 @@ void free_hyp_memcache(struct kvm_hyp_memcache *mc)
 	__free_hyp_memcache(mc, hyp_mc_free_fn, kvm_host_va, mc);
 }
 
-int topup_hyp_memcache(struct kvm_hyp_memcache *mc, unsigned long min_pages)
+int topup_hyp_memcache(struct kvm_hyp_memcache *mc, unsigned long min_pages,
+		       unsigned long order)
 {
 	if (!is_protected_kvm_enabled())
 		return 0;
+
+	if (order > MAX_PAGE_ORDER)
+		return -E2BIG;
 
 	if (!mc->mapping) {
 		mc->mapping = kzalloc_obj(struct pkvm_mapping,
@@ -1305,7 +1309,7 @@ int topup_hyp_memcache(struct kvm_hyp_memcache *mc, unsigned long min_pages)
 	}
 
 	return __topup_hyp_memcache(mc, min_pages, hyp_mc_alloc_fn,
-				    kvm_host_pa, mc);
+				    kvm_host_pa, mc, order);
 }
 
 /**
@@ -1689,7 +1693,7 @@ static int topup_mmu_memcache(struct kvm_s2_mmu *mmu, void *memcache)
 		return kvm_mmu_topup_memory_cache(memcache, min_pages);
 
 	nr_pages = hyp_memcache->nr_pages;
-	ret = topup_hyp_memcache(hyp_memcache, min_pages);
+	ret = topup_hyp_memcache(hyp_memcache, min_pages, 0);
 	if (ret)
 		return ret;
 
@@ -2199,7 +2203,7 @@ static int __pkvm_topup_stage2_memcache(struct kvm_vcpu *vcpu, struct list_head 
 	 * pre-allocated pkvm_mappings from the ppages list in __pkvm_host_donate_guest.
 	 */
 	ret = __topup_hyp_memcache(hyp_memcache, nr_stage2_pages,
-				   hyp_mc_alloc_fn, kvm_host_pa, hyp_memcache);
+				   hyp_mc_alloc_fn, kvm_host_pa, hyp_memcache, 0);
 	if (ret)
 		return ret;
 

@@ -241,6 +241,7 @@ static void guest_s2_free_pages_exact(void *addr, unsigned long size)
 
 static void *guest_s2_zalloc_page(void *mc)
 {
+	unsigned long order;
 	struct hyp_page *p;
 	void *addr;
 
@@ -248,10 +249,12 @@ static void *guest_s2_zalloc_page(void *mc)
 	if (addr)
 		return addr;
 
-	addr = pop_hyp_memcache(mc, hyp_phys_to_virt);
+	addr = pop_hyp_memcache(mc, hyp_phys_to_virt, &order);
 	if (!addr)
 		return addr;
 
+	/* Stage-2 memcaches only carry order-0 pages. */
+	WARN_ON(order);
 	memset(addr, 0, PAGE_SIZE);
 	p = hyp_virt_to_page(addr);
 	hyp_set_page_refcounted(p);
@@ -396,7 +399,7 @@ void reclaim_pgtable_pages(struct pkvm_hyp_vm *vm, struct kvm_hyp_memcache *mc)
 	while (addr) {
 		page = hyp_virt_to_page(addr);
 		page->refcount = 0;
-		push_hyp_memcache(mc, addr, hyp_virt_to_phys);
+		push_hyp_memcache(mc, addr, hyp_virt_to_phys, 0);
 		WARN_ON(__pkvm_hyp_donate_host(hyp_virt_to_pfn(addr), 1));
 		addr = hyp_alloc_pages(&vm->pool, 0);
 	}

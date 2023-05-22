@@ -303,7 +303,7 @@ static int pkvm_hyp_topup(enum pkvm_topup_id id, unsigned long nr_pages)
 	int ret;
 
 	init_hyp_memcache(&mc);
-	ret = topup_hyp_memcache(&mc, nr_pages);
+	ret = topup_hyp_memcache(&mc, nr_pages, 0);
 	if (ret)
 		goto err;
 
@@ -1365,7 +1365,7 @@ static int __pkvm_pgtable_stage2_split(struct kvm_vcpu *vcpu, phys_addr_t ipa, u
 		return -EINVAL;
 
 	nr_pages = mc->nr_pages;
-	ret = topup_hyp_memcache(mc, 1);
+	ret = topup_hyp_memcache(mc, 1, 0);
 	if (ret)
 		return ret;
 	nr_pages = mc->nr_pages - nr_pages;
@@ -1466,7 +1466,7 @@ static int pkvm_handle_hyp_req(struct pkvm_hyp_req *req, struct kvm_vcpu *vcpu)
 		break;
 	case PKVM_HYP_REQ_VCPU_MEMCACHE:
 		nr_pages = vcpu->arch.stage2_mc.nr_pages;
-		ret = topup_hyp_memcache(&vcpu->arch.stage2_mc, req->mem.nr_pages);
+		ret = topup_hyp_memcache(&vcpu->arch.stage2_mc, req->mem.nr_pages, 0);
 		nr_pages = vcpu->arch.stage2_mc.nr_pages - nr_pages;
 		atomic64_add(nr_pages << PAGE_SHIFT, &vcpu->kvm->stat.protected_hyp_mem);
 		break;

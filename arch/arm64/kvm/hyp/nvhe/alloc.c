@@ -352,7 +352,8 @@ static int hyp_allocator_map(struct hyp_allocator *allocator, struct chunk_hdr *
 		return 0;
 
 	while (unmapped < end) {
-		void *page = pop_hyp_memcache(&allocator->mc, hyp_phys_to_virt);
+		unsigned long order;
+		void *page = pop_hyp_memcache(&allocator->mc, hyp_phys_to_virt, &order);
 		int ret;
 
 		if (!page) {
@@ -362,9 +363,13 @@ static int hyp_allocator_map(struct hyp_allocator *allocator, struct chunk_hdr *
 			return -ENOMEM;
 		}
 
+		/* The allocator memcache only carries order-0 pages. */
+		if (WARN_ON(order))
+			return -EINVAL;
+
 		ret = pkvm_map_private_va_range(unmapped, hyp_virt_to_phys(page), PAGE_SIZE);
 		if (ret) {
-			push_hyp_memcache(&allocator->mc, page, hyp_virt_to_phys);
+			push_hyp_memcache(&allocator->mc, page, hyp_virt_to_phys, 0);
 			return ret;
 		}
 
@@ -409,7 +414,7 @@ static void hyp_allocator_unmap(struct hyp_allocator *allocator, struct chunk_hd
 		phys_addr_t pa = pkvm_private_va_range_pa((void *)unmap);
 		void *page = hyp_phys_to_virt(pa);
 
-		push_hyp_memcache(&allocator->mc, page, hyp_virt_to_phys);
+		push_hyp_memcache(&allocator->mc, page, hyp_virt_to_phys, 0);
 		unmap += PAGE_SIZE;
 	}
 
@@ -858,11 +863,13 @@ static void hyp_allocator_drain_memcache(struct hyp_allocator *allocator,
 	struct kvm_hyp_memcache *mc = &allocator->mc;
 
 	while (target && mc->nr_pages) {
-		void *page = pop_hyp_memcache(mc, hyp_phys_to_virt);
+		unsigned long order;
+		void *page = pop_hyp_memcache(mc, hyp_phys_to_virt, &order);
 
+		WARN_ON(order);
 		memset(page, 0, PAGE_SIZE);
 		kvm_flush_dcache_to_poc(page, PAGE_SIZE);
-		push_hyp_memcache(host_mc, page, hyp_virt_to_phys);
+		push_hyp_memcache(host_mc, page, hyp_virt_to_phys, 0);
 		WARN_ON(__pkvm_hyp_donate_host(hyp_virt_to_pfn(page), 1));
 
 		target--;

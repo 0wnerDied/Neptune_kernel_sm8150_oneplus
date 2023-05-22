@@ -718,11 +718,13 @@ int pkvm_check_host_ownership(void)
 				BIT(pkvm_pgtable.ia_bits - 2), &walker);
 }
 
-static void *admit_host_page(void *arg)
+static void *admit_host_page(void *arg, unsigned long order)
 {
 	struct kvm_hyp_memcache *host_mc = arg;
+	unsigned long host_order;
 
-	if (!host_mc->nr_pages)
+	/* Only single pages are admitted from the host. */
+	if (!host_mc->nr_pages || order)
 		return NULL;
 
 	/*
@@ -734,7 +736,7 @@ static void *admit_host_page(void *arg)
 	if (__pkvm_host_donate_hyp(hyp_phys_to_pfn(host_mc->head), 1))
 		return NULL;
 
-	return pop_hyp_memcache(host_mc, hyp_phys_to_virt);
+	return pop_hyp_memcache(host_mc, hyp_phys_to_virt, &host_order);
 }
 
 /* Refill our local memcache by popping pages from the one provided by the host. */
@@ -745,7 +747,7 @@ int refill_memcache(struct kvm_hyp_memcache *mc, unsigned long min_pages,
 	int ret;
 
 	ret =  __topup_hyp_memcache(mc, min_pages, admit_host_page,
-				    hyp_virt_to_phys, &tmp);
+				    hyp_virt_to_phys, &tmp, 0);
 	*host_mc = tmp;
 
 	return ret;
