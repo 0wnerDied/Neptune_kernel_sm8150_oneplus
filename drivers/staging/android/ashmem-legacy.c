@@ -28,7 +28,7 @@
 
 /**
  * struct ashmem_area - The anonymous shared memory area
- * @lock:		Protects name, file, size and prot_mask
+ * @lock:		Serializes changes to name, file, size and prot_mask
  * @name:		The optional name in /proc/pid/maps
  * @unpinned_list:	Unpinned ranges protected by ashmem_mutex
  * @file:		The shmem-based backing file
@@ -296,60 +296,35 @@ static int ashmem_release(struct inode *ignored, struct file *file)
 static ssize_t ashmem_read_iter(struct kiocb *iocb, struct iov_iter *iter)
 {
 	struct ashmem_area *asma = iocb->ki_filp->private_data;
-	int ret = 0;
+	struct file *vmfile = smp_load_acquire(&asma->file);
+	ssize_t ret;
 
-	mutex_lock(&asma->lock);
+	if (!vmfile)
+		return READ_ONCE(asma->size) ? -EBADF : 0;
 
-	/* If size is not set, or set to 0, always return EOF. */
-	if (asma->size == 0)
-		goto out_unlock;
-
-	if (!asma->file) {
-		ret = -EBADF;
-		goto out_unlock;
+	ret = vfs_iter_read(vmfile, iter, &iocb->ki_pos, 0);
+	if (ret > 0) {
+		mutex_lock(&asma->lock);
+		vmfile->f_pos = iocb->ki_pos;
+		mutex_unlock(&asma->lock);
 	}
-
-	/*
-	 * asma and asma->file are used outside the lock here.  We assume
-	 * once asma->file is set it will never be changed, and will not
-	 * be destroyed until all references to the file are dropped and
-	 * ashmem_release is called.
-	 */
-	mutex_unlock(&asma->lock);
-	ret = vfs_iter_read(asma->file, iter, &iocb->ki_pos, 0);
-	mutex_lock(&asma->lock);
-	if (ret > 0)
-		asma->file->f_pos = iocb->ki_pos;
-out_unlock:
-	mutex_unlock(&asma->lock);
 	return ret;
 }
 
 static loff_t ashmem_llseek(struct file *file, loff_t offset, int origin)
 {
 	struct ashmem_area *asma = file->private_data;
+	struct file *vmfile = smp_load_acquire(&asma->file);
 	loff_t ret;
 
-	mutex_lock(&asma->lock);
+	if (!vmfile)
+		return READ_ONCE(asma->size) ? -EBADF : -EINVAL;
 
-	if (asma->size == 0) {
-		mutex_unlock(&asma->lock);
-		return -EINVAL;
-	}
-
-	if (!asma->file) {
-		mutex_unlock(&asma->lock);
-		return -EBADF;
-	}
-
-	mutex_unlock(&asma->lock);
-
-	ret = vfs_llseek(asma->file, offset, origin);
+	ret = vfs_llseek(vmfile, offset, origin);
 	if (ret < 0)
 		return ret;
 
-	/** Copy f_pos from backing file, since f_ops->llseek() sets it */
-	file->f_pos = asma->file->f_pos;
+	file->f_pos = vmfile->f_pos;
 	return ret;
 }
 
@@ -425,8 +400,8 @@ static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
 			vmfile_fops.get_unmapped_area = mm_get_unmapped_area;
 		}
 		vmfile->f_op = &vmfile_fops;
-		/* Pin operations can now read the immutable size and file. */
-		asma->file = vmfile;
+		/* The backing file and size stay fixed until ashmem_release(). */
+		smp_store_release(&asma->file, vmfile);
 		mutex_unlock(&ashmem_mutex);
 	}
 
@@ -808,14 +783,12 @@ out_unlock:
 
 static int get_file_id(struct ashmem_area *asma, unsigned long *ino_ptr)
 {
-	/* Lock around our check to avoid racing with ashmem_mmap(). */
-	mutex_lock(&asma->lock);
-	if (!asma->file) {
-		mutex_unlock(&asma->lock);
+	struct file *vmfile = smp_load_acquire(&asma->file);
+
+	if (!vmfile)
 		return -EINVAL;
-	}
-	*ino_ptr = file_inode(asma->file)->i_ino;
-	mutex_unlock(&asma->lock);
+
+	*ino_ptr = file_inode(vmfile)->i_ino;
 	return 0;
 }
 
@@ -1021,17 +994,14 @@ EXPORT_SYMBOL_GPL(ashmem_area_size);
 struct file *ashmem_area_vmfile(struct file *file)
 {
 	struct ashmem_area *asma;
-	struct file *vmfile = NULL;
+	struct file *vmfile;
 
 	if (!is_ashmem_file(file))
 		return NULL;
 
 	asma = file->private_data;
-	mutex_lock(&asma->lock);
-	if (asma->file)
-		vmfile = get_file(asma->file);
-	mutex_unlock(&asma->lock);
-	return vmfile;
+	vmfile = smp_load_acquire(&asma->file);
+	return vmfile ? get_file(vmfile) : NULL;
 }
 EXPORT_SYMBOL_GPL(ashmem_area_vmfile);
 
