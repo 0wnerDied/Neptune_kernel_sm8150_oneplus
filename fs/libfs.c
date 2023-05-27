@@ -21,6 +21,7 @@
 #include <linux/fs_context.h>
 #include <linux/pseudo_fs.h>
 #include <linux/fsnotify.h>
+#include <linux/sizes.h>
 #include <linux/unicode.h>
 #include <linux/fscrypt.h>
 #include <linux/pidfs.h>
@@ -1873,6 +1874,7 @@ int generic_ci_match(const struct inode *parent,
 	const struct unicode_map *um = sb->s_encoding;
 	struct fscrypt_str decrypted_name = FSTR_INIT(NULL, de_name_len);
 	struct qstr dirent = QSTR_INIT(de_name, de_name_len);
+	unsigned char decname_onstack[SZ_128] __aligned(sizeof(long));
 	int res = 0;
 
 	if (IS_ENCRYPTED(parent)) {
@@ -1882,13 +1884,18 @@ int generic_ci_match(const struct inode *parent,
 		if (WARN_ON_ONCE(!fscrypt_has_encryption_key(parent)))
 			return -EINVAL;
 
-		decrypted_name.name = kmalloc(de_name_len, GFP_KERNEL);
-		if (!decrypted_name.name)
-			return -ENOMEM;
+		if (de_name_len <= sizeof(decname_onstack)) {
+			decrypted_name.name = decname_onstack;
+		} else {
+			decrypted_name.name = kmalloc(de_name_len, GFP_KERNEL);
+			if (!decrypted_name.name)
+				return -ENOMEM;
+		}
 		res = fscrypt_fname_disk_to_usr(parent, 0, 0, &encrypted_name,
 						&decrypted_name);
 		if (res < 0) {
-			kfree(decrypted_name.name);
+			if (decrypted_name.name != decname_onstack)
+				kfree(decrypted_name.name);
 			return res;
 		}
 		dirent.name = decrypted_name.name;
@@ -1911,7 +1918,8 @@ int generic_ci_match(const struct inode *parent,
 		res = utf8_strncasecmp(um, name, &dirent);
 
 out:
-	kfree(decrypted_name.name);
+	if (decrypted_name.name != decname_onstack)
+		kfree(decrypted_name.name);
 	if (res < 0 && sb_has_strict_encoding(sb)) {
 		pr_err_ratelimited("Directory contains filename that is invalid UTF-8");
 		return 0;
