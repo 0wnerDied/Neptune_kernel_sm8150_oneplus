@@ -38,6 +38,8 @@ int __pkvm_guest_share_host(struct pkvm_hyp_vcpu *vcpu, u64 gfn, u64 nr_pages);
 int __pkvm_guest_unshare_host(struct pkvm_hyp_vcpu *vcpu, u64 gfn, u64 nr_pages);
 int __pkvm_host_unshare_hyp(u64 pfn, u64 nr_pages);
 int __pkvm_host_donate_hyp(u64 pfn, u64 nr_pages);
+int ___pkvm_host_donate_hyp(u64 pfn, u64 nr_pages, bool accept_mmio);
+int __pkvm_host_donate_hyp_locked(u64 pfn, u64 nr_pages);
 /*
  * Donate MMIO range to the hypervisor, it will be mapped in the hypervisor's
  * private range and unmapped from the host stage-2.
