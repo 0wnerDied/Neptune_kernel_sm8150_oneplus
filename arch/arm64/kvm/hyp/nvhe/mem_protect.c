@@ -51,6 +51,15 @@ static void pkvm_sme_dvmsync_fw_call(void)
 	}
 }
 
+static struct kvm_pgtable_pte_ops host_s2_pte_ops;
+static bool host_stage2_force_pte(u64 addr, u64 end, enum kvm_pgtable_prot prot);
+static bool host_stage2_pte_is_counted(kvm_pte_t pte, u32 level);
+static bool guest_stage2_pte_is_counted(kvm_pte_t pte, u32 level);
+
+static struct kvm_pgtable_pte_ops guest_s2_pte_ops = {
+	.pte_is_counted_cb = guest_stage2_pte_is_counted
+};
+
 static void guest_lock_component(struct pkvm_hyp_vm *vm)
 {
 	hyp_spin_lock(&vm->pgtable_lock);
@@ -116,7 +125,8 @@ static void host_s2_put_page(void *addr)
 
 static void host_s2_free_unlinked_table(void *addr, s8 level)
 {
-	kvm_pgtable_stage2_free_unlinked(&host_mmu.mm_ops, addr, level);
+	kvm_pgtable_stage2_free_unlinked(&host_mmu.mm_ops, host_mmu.pgt.pte_ops,
+					 addr, level);
 }
 
 static int prepare_s2_pool(void *pgt_pool_base)
@@ -171,8 +181,6 @@ static int prepopulate_host_stage2(void)
 	return ret;
 }
 
-static bool host_stage2_force_pte_cb(u64 addr, u64 end, enum kvm_pgtable_prot prot);
-
 int kvm_host_prepare_stage2(void *pgt_pool_base)
 {
 	struct kvm_s2_mmu *mmu = &host_mmu.arch.mmu;
@@ -186,9 +194,12 @@ int kvm_host_prepare_stage2(void *pgt_pool_base)
 	if (ret)
 		return ret;
 
+	host_s2_pte_ops.force_pte_cb = host_stage2_force_pte;
+	host_s2_pte_ops.pte_is_counted_cb = host_stage2_pte_is_counted;
+
 	ret = __kvm_pgtable_stage2_init(&host_mmu.pgt, mmu,
 					&host_mmu.mm_ops, KVM_HOST_S2_FLAGS,
-					host_stage2_force_pte_cb);
+					&host_s2_pte_ops);
 	if (ret)
 		return ret;
 
@@ -197,6 +208,11 @@ int kvm_host_prepare_stage2(void *pgt_pool_base)
 	atomic64_set(&mmu->vmid.id, 0);
 
 	return prepopulate_host_stage2();
+}
+
+static bool guest_stage2_pte_is_counted(kvm_pte_t pte, u32 level)
+{
+	return host_stage2_pte_is_counted(pte, level);
 }
 
 static void *guest_s2_zalloc_pages_exact(size_t size)
@@ -326,7 +342,7 @@ int kvm_guest_prepare_stage2(struct pkvm_hyp_vm *vm, void *pgd)
 	};
 
 	guest_lock_component(vm);
-	ret = __kvm_pgtable_stage2_init(mmu->pgt, mmu, &vm->mm_ops, 0, NULL);
+	ret = __kvm_pgtable_stage2_init(mmu->pgt, mmu, &vm->mm_ops, 0, &guest_s2_pte_ops);
 	guest_unlock_component(vm);
 	if (ret)
 		return ret;
@@ -851,12 +867,12 @@ static int host_stage2_split_gfn_meta(phys_addr_t phys, u64 ipa, u64 size, struc
 
 	ret = kvm_pgtable_stage2_table_install(pgt, table, phys, level);
 	if (ret)
-		kvm_pgtable_stage2_free_unlinked(mm_ops, table, level);
+		kvm_pgtable_stage2_free_unlinked(mm_ops, pgt->pte_ops, table, level);
 
 	return ret;
 }
 
-static bool host_stage2_force_pte_cb(u64 addr, u64 end, enum kvm_pgtable_prot prot)
+static bool host_stage2_force_pte(u64 addr, u64 end, enum kvm_pgtable_prot prot)
 {
 	/*
 	 * Block mappings must be used with care in the host stage-2 as a
@@ -873,6 +889,16 @@ static bool host_stage2_force_pte_cb(u64 addr, u64 end, enum kvm_pgtable_prot pr
 	 * kvm_pgtable_stage2_map().
 	 */
 	return prot != default_host_prot(range_is_memory(addr, end));
+}
+
+static bool host_stage2_pte_is_counted(kvm_pte_t pte, u32 level)
+{
+	/*
+	 * The refcount tracks valid entries as well as invalid entries if they
+	 * encode ownership of a page to another entity than the page-table
+	 * owner, whose id is 0.
+	 */
+	return !!pte;
 }
 
 static int host_stage2_idmap(u64 addr)
@@ -2333,7 +2359,7 @@ int __pkvm_host_split_guest(u64 gfn, u64 nr_pages, struct pkvm_hyp_vcpu *vcpu)
 
 	ret = host_stage2_try(host_stage2_split_gfn_meta, phys, ipa, size, vm);
 	if (ret) {
-		kvm_pgtable_stage2_free_unlinked(&vm->mm_ops, table, level);
+		kvm_pgtable_stage2_free_unlinked(&vm->mm_ops, vm->pgt.pte_ops, table, level);
 		goto unlock;
 	}
 
