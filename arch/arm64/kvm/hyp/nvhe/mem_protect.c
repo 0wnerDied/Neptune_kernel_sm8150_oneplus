@@ -1572,7 +1572,7 @@ int __pkvm_host_force_reclaim_page_guest(phys_addr_t phys)
 	kvm_pte_t pte;
 	int ret;
 
-	hyp_spin_lock(&vm_table_lock);
+	hyp_read_lock(&vm_table_lock);
 	host_lock_component();
 
 	ret = host_stage2_get_guest_info(phys, &size, &vm, &gfn);
@@ -1608,7 +1608,7 @@ unlock_guest:
 	guest_unlock_component(vm);
 unlock_host:
 	host_unlock_component();
-	hyp_spin_unlock(&vm_table_lock);
+	hyp_read_unlock(&vm_table_lock);
 
 	return ret;
 }

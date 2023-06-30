@@ -11,7 +11,8 @@
 #include <asm/kvm_pkvm.h>
 
 #include <nvhe/gfp.h>
-#include <nvhe/spinlock.h>
+#include <nvhe/refcount.h>
+#include <nvhe/rwlock.h>
 
 /*
  * HCR_EL2 bits EL2 takes from the host on each entry, per VM type. The rest
@@ -74,7 +75,7 @@ struct pkvm_hyp_vm {
 	struct pkvm_hyp_vcpu *vcpus[];
 };
 
-extern hyp_spinlock_t vm_table_lock;
+extern hyp_rwlock_t vm_table_lock;
 
 static inline struct pkvm_hyp_vm *
 pkvm_hyp_vcpu_to_hyp_vm(struct pkvm_hyp_vcpu *hyp_vcpu)
@@ -94,14 +95,12 @@ static inline bool pkvm_hyp_vm_is_protected(struct pkvm_hyp_vm *hyp_vm)
 
 static inline void pkvm_hyp_vm_ref_inc(struct pkvm_hyp_vm *hyp_vm)
 {
-	BUG_ON(hyp_vm->refcount == USHRT_MAX);
-	hyp_vm->refcount++;
+	hyp_refcount_inc(hyp_vm->refcount);
 }
 
 static inline void pkvm_hyp_vm_ref_dec(struct pkvm_hyp_vm *hyp_vm)
 {
-	BUG_ON(!hyp_vm->refcount);
-	hyp_vm->refcount--;
+	hyp_refcount_dec(hyp_vm->refcount);
 }
 
 void pkvm_hyp_vm_table_init(void *tbl);
