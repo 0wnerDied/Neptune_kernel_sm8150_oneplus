@@ -269,6 +269,8 @@ static void __pkvm_destroy_hyp_vm(struct kvm *kvm)
 
 	kvm->arch.pkvm.handle = 0;
 	kvm->arch.pkvm.is_created = false;
+	atomic64_sub(kvm->arch.pkvm.stage2_teardown_mc.nr_pages << PAGE_SHIFT,
+		     &kvm->stat.protected_hyp_mem);
 	free_hyp_memcache(&kvm->arch.pkvm.stage2_teardown_mc);
 }
 
@@ -328,6 +330,7 @@ static int __pkvm_create_hyp_vm(struct kvm *kvm)
 	pgd = alloc_pages_exact(pgd_sz, GFP_KERNEL_ACCOUNT);
 	if (!pgd)
 		return -ENOMEM;
+	atomic64_add(pgd_sz, &kvm->stat.protected_hyp_mem);
 
 	ret = pkvm_call_hyp_req(__pkvm_init_vm, kvm, pgd);
 	if (ret)
@@ -340,6 +343,7 @@ static int __pkvm_create_hyp_vm(struct kvm *kvm)
 	return 0;
 free_pgd:
 	free_pages_exact(pgd, pgd_sz);
+	atomic64_sub(pgd_sz, &kvm->stat.protected_hyp_mem);
 	return ret;
 }
 
@@ -1095,9 +1099,12 @@ static int __pkvm_pgtable_stage2_split(struct kvm_vcpu *vcpu, phys_addr_t ipa, u
 	if (!IS_ALIGNED(ipa, PMD_SIZE) || size != PMD_SIZE)
 		return -EINVAL;
 
+	nr_pages = mc->nr_pages;
 	ret = topup_hyp_memcache(mc, 1);
 	if (ret)
 		return ret;
+	nr_pages = mc->nr_pages - nr_pages;
+	atomic64_add(nr_pages << PAGE_SHIFT, &kvm->stat.protected_hyp_mem);
 
 	/* We already have 1 pin on the huge-page */
 	nr_pages = (size / PAGE_SIZE) - 1;

@@ -1645,11 +1645,22 @@ static void *get_mmu_memcache(struct kvm_vcpu *vcpu)
 static int topup_mmu_memcache(struct kvm_s2_mmu *mmu, void *memcache)
 {
 	int min_pages = kvm_mmu_cache_min_pages(mmu);
+	struct kvm_hyp_memcache *hyp_memcache = memcache;
+	struct kvm *kvm = kvm_s2_mmu_to_kvm(mmu);
+	int nr_pages, ret;
 
 	if (!is_protected_kvm_enabled())
 		return kvm_mmu_topup_memory_cache(memcache, min_pages);
 
-	return topup_hyp_memcache(memcache, min_pages);
+	nr_pages = hyp_memcache->nr_pages;
+	ret = topup_hyp_memcache(hyp_memcache, min_pages);
+	if (ret)
+		return ret;
+
+	nr_pages = hyp_memcache->nr_pages - nr_pages;
+	atomic64_add(nr_pages << PAGE_SHIFT, &kvm->stat.protected_hyp_mem);
+
+	return 0;
 }
 
 /*

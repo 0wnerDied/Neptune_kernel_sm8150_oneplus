@@ -515,7 +515,7 @@ static void teardown_sve_state(struct pkvm_hyp_vcpu *hyp_vcpu)
 		return;
 
 	if (pkvm_hyp_vcpu_is_protected(hyp_vcpu))
-		hyp_free(sve_state);
+		hyp_free_account(sve_state, pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu)->host_kvm);
 	else
 		hyp_unpin_shared_mem(sve_state, sve_state + vcpu_sve_state_size(&hyp_vcpu->vcpu));
 }
@@ -587,7 +587,9 @@ static int pkvm_vcpu_init_sve(struct pkvm_hyp_vcpu *hyp_vcpu, struct kvm_vcpu *h
 	sve_state_size = sve_state_size_from_vl(sve_max_vl);
 
 	if (pkvm_hyp_vcpu_is_protected(hyp_vcpu)) {
-		sve_state = hyp_alloc(sve_state_size);
+		struct pkvm_hyp_vm *hyp_vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
+
+		sve_state = hyp_alloc_account(sve_state_size, hyp_vm->host_kvm);
 		if (!sve_state)
 			return hyp_alloc_errno();
 	} else {
@@ -998,7 +1000,7 @@ int __pkvm_init_vm(struct kvm *host_kvm, void __kern *pgd_hva)
 		goto err_unpin_kvm;
 	}
 
-	hyp_vm = hyp_alloc(vm_size);
+	hyp_vm = hyp_alloc_account(vm_size, host_kvm);
 	if (!hyp_vm) {
 		ret = hyp_alloc_errno();
 		goto err_unpin_kvm;
@@ -1028,7 +1030,7 @@ err_destroy_stage2:
 err_remove_mappings:
 	unmap_donated_memory(pgd, pgd_size);
 err_free_hyp_vm:
-	hyp_free(hyp_vm);
+	hyp_free_account(hyp_vm, host_kvm);
 err_unpin_kvm:
 	hyp_unpin_shared_mem(host_kvm, host_kvm + 1);
 	return ret;
@@ -1077,7 +1079,7 @@ int __pkvm_init_vcpu(pkvm_handle_t handle, struct kvm_vcpu *host_vcpu)
 		goto unlock;
 	}
 
-	hyp_vcpu = hyp_alloc(sizeof(*hyp_vcpu));
+	hyp_vcpu = hyp_alloc_account(sizeof(*hyp_vcpu), hyp_vm->host_kvm);
 	if (!hyp_vcpu) {
 		ret = hyp_alloc_errno();
 		goto unlock;
@@ -1102,9 +1104,9 @@ unclaim:
 	if (READ_ONCE(hyp_vm->primary_vcpu) == hyp_vcpu)
 		WRITE_ONCE(hyp_vm->primary_vcpu, NULL);
 unlock:
+	if (ret && hyp_vcpu)
+		hyp_free_account(hyp_vcpu, hyp_vm->host_kvm);
 	hyp_write_unlock(&vm_table_lock);
-	if (ret)
-		hyp_free(hyp_vcpu);
 
 	return ret;
 }
@@ -1206,10 +1208,10 @@ int __pkvm_finalize_teardown_vm(pkvm_handle_t handle)
 			unmap_donated_memory_noclear(addr, PAGE_SIZE);
 		}
 
-		hyp_free(hyp_vcpu);
+		hyp_free_account(hyp_vcpu, host_kvm);
 	}
 
-	hyp_free(hyp_vm);
+	hyp_free_account(hyp_vm, host_kvm);
 	hyp_unpin_shared_mem(host_kvm, host_kvm + 1);
 	return 0;
 
