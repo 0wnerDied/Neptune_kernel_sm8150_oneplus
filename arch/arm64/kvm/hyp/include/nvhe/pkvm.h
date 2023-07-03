@@ -63,7 +63,7 @@ struct pkvm_hyp_vm {
 	struct kvm_pgtable_mm_ops mm_ops;
 	struct hyp_pool pool;
 	unsigned short refcount;
-	hyp_spinlock_t lock;
+	hyp_spinlock_t pgtable_lock;
 
 	/*
 	 * The vCPU initialised RUNNABLE: claimed under vm_table_lock,
