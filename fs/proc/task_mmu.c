@@ -23,6 +23,8 @@
 #include <linux/minmax.h>
 #include <linux/overflow.h>
 #include <linux/buildid.h>
+#include <linux/hex.h>
+#include <linux/sprintf.h>
 
 #include <asm/elf.h>
 #include <asm/tlb.h>
@@ -472,11 +474,67 @@ static void get_vma_name(struct vm_area_struct *vma,
 	}
 }
 
+#if defined(CONFIG_ARM64) && CONFIG_ARM64_VA_BITS <= 48
+static __always_inline char *put_vma_hex(char *buf, u64 val,
+					 unsigned int min_width)
+{
+	unsigned int digits;
+	int i;
+
+	if (val <= (1ULL << (min_width * 4)) - 1)
+		digits = min_width;
+	else
+		digits = (64 - __builtin_clzll(val) + 3) >> 2;
+
+	for (i = digits - 1; i >= 0; i--) {
+		buf[i] = hex_asc[val & 0xf];
+		val >>= 4;
+	}
+
+	return buf + digits;
+}
+#endif
+
 static void show_vma_header_prefix(struct seq_file *m,
 				   unsigned long start, unsigned long end,
 				   vm_flags_t flags, unsigned long long pgoff,
 				   dev_t dev, u64 ino)
 {
+#if defined(CONFIG_ARM64) && CONFIG_ARM64_VA_BITS <= 48
+	char *buf, *p;
+	size_t size;
+
+	seq_setwidth(m, 25 + sizeof(void *) * 6 - 1);
+	size = seq_get_buf(m, &buf);
+	/*
+	 * Max length: 16 (start) + 1 ('-') + 16 (end) + 6 (" rwxp ") +
+	 * 16 (pgoff) + 1 (' ') + 3 (major) + 1 (':') + 5 (minor) +
+	 * 1 (' ') + 20 (ino) + 1 (' ') = 87 bytes.
+	 */
+	if (unlikely(size < 87)) {
+		seq_commit(m, -1);
+		return;
+	}
+
+	p = put_vma_hex(buf, start, 8);
+	*p++ = '-';
+	p = put_vma_hex(p, end, 8);
+	*p++ = ' ';
+	*p++ = flags & VM_READ ? 'r' : '-';
+	*p++ = flags & VM_WRITE ? 'w' : '-';
+	*p++ = flags & VM_EXEC ? 'x' : '-';
+	*p++ = flags & VM_MAYSHARE ? 's' : 'p';
+	*p++ = ' ';
+	p = put_vma_hex(p, pgoff, 8);
+	*p++ = ' ';
+	p = put_vma_hex(p, MAJOR(dev), 2);
+	*p++ = ':';
+	p = put_vma_hex(p, MINOR(dev), 2);
+	*p++ = ' ';
+	p += num_to_str(p, 20, ino, 0);
+	*p++ = ' ';
+	seq_commit(m, p - buf);
+#else
 	seq_setwidth(m, 25 + sizeof(void *) * 6 - 1);
 	seq_put_hex_ll(m, NULL, start, 8);
 	seq_put_hex_ll(m, "-", end, 8);
@@ -490,6 +548,7 @@ static void show_vma_header_prefix(struct seq_file *m,
 	seq_put_hex_ll(m, ":", MINOR(dev), 2);
 	seq_put_decimal_ull(m, " ", ino);
 	seq_putc(m, ' ');
+#endif
 }
 
 static void
