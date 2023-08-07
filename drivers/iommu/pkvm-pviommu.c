@@ -220,12 +220,13 @@ static void pviommu_domain_free(struct iommu_domain *domain)
 	kfree(pv_domain);
 }
 
-static void pviommu_detach_dev(struct pviommu_master *master)
+static void pviommu_remove_dev_pasid(struct device *dev, ioasid_t pasid,
+				     struct iommu_domain *domain)
 {
-	struct device *dev = master->dev;
+	struct pviommu_master *master = dev_iommu_priv_get(dev);
 	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
 	struct pviommu *pv = master->iommu;
-	struct pviommu_domain *pv_domain = master->domain;
+	struct pviommu_domain *pv_domain = container_of(domain, struct pviommu_domain, domain);
 	struct arm_smccc_res res;
 	u32 sid;
 	int i;
@@ -237,16 +238,22 @@ static void pviommu_detach_dev(struct pviommu_master *master)
 		sid = fwspec->ids[i];
 		arm_smccc_1_1_hvc(ARM_SMCCC_VENDOR_HYP_KVM_PVIOMMU_OP_FUNC_ID,
 				  KVM_PVIOMMU_OP_DETACH_DEV,
-				  pv->id, sid, 0, pv_domain->id, 0, &res);
+				  pv->id, sid, pasid, pv_domain->id, 0, &res);
 		if (res.a0 != SMCCC_RET_SUCCESS)
 			dev_err(dev, "Failed to detach_dev sid %d, err %ld\n", sid, res.a0);
 	}
 
-	master->domain = NULL;
+	if (pasid == IOMMU_NO_PASID)
+		master->domain = NULL;
 }
 
-static int pviommu_attach_dev(struct iommu_domain *domain, struct device *dev,
-			      struct iommu_domain *old)
+static void pviommu_detach_dev(struct pviommu_master *master, struct iommu_domain *domain)
+{
+	pviommu_remove_dev_pasid(master->dev, 0, domain);
+}
+
+static int pviommu_set_dev_pasid(struct iommu_domain *domain,
+				 struct device *dev, ioasid_t pasid, struct iommu_domain *old)
 {
 	int ret = 0, i;
 	struct arm_smccc_res res;
@@ -254,20 +261,19 @@ static int pviommu_attach_dev(struct iommu_domain *domain, struct device *dev,
 	struct pviommu_master *master = dev_iommu_priv_get(dev);
 	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
 	struct pviommu_domain *pv_domain = container_of(domain, struct pviommu_domain, domain);
-	struct pviommu_domain *prev = master->domain;
 	struct pviommu *pv = master->iommu;
 
 	if (!fwspec)
 		return -ENOENT;
 
-	if (prev)
-		pviommu_detach_dev(master);
+	if (old)
+		pviommu_remove_dev_pasid(dev, pasid, old);
 
 	for (i = 0; i < fwspec->num_ids; i++) {
 		sid = fwspec->ids[i];
 		arm_smccc_1_1_hvc(ARM_SMCCC_VENDOR_HYP_KVM_PVIOMMU_OP_FUNC_ID,
 				  KVM_PVIOMMU_OP_ATTACH_DEV,
-				  pv->id, sid, 0 /* PASID */,
+				  pv->id, sid, pasid,
 				  pv_domain->id, master->ssid_bits, &res);
 		if (res.a0) {
 			ret = smccc_to_linux_ret(res.a0);
@@ -280,17 +286,24 @@ static int pviommu_attach_dev(struct iommu_domain *domain, struct device *dev,
 			sid = fwspec->ids[i];
 			arm_smccc_1_1_hvc(ARM_SMCCC_VENDOR_HYP_KVM_PVIOMMU_OP_FUNC_ID,
 					  KVM_PVIOMMU_OP_DETACH_DEV,
-					  pv->id, sid, 0 /* PASID */,
+					  pv->id, sid, pasid,
 					  pv_domain->id, 0, &res);
 		}
 		/* The core expects the previous domain to stay attached on failure. */
-		if (prev && pviommu_attach_dev(&prev->domain, dev, NULL))
+		if (old && pviommu_set_dev_pasid(old, dev, pasid, NULL))
 			dev_err(dev, "Failed to re-attach the previous domain\n");
-	} else {
+	} else if (pasid == IOMMU_NO_PASID) {
+		/* release_device() cannot get the attached domain from the core. */
 		master->domain = pv_domain;
 	}
 
 	return ret;
+}
+
+static int pviommu_attach_dev(struct iommu_domain *domain, struct device *dev,
+			      struct iommu_domain *old)
+{
+	return pviommu_set_dev_pasid(domain, dev, 0, old);
 }
 
 static struct iommu_domain *pviommu_domain_alloc_paging(struct device *dev)
@@ -357,7 +370,8 @@ static void pviommu_release_device(struct device *dev)
 {
 	struct pviommu_master *master = dev_iommu_priv_get(dev);
 
-	pviommu_detach_dev(master);
+	if (master->domain)
+		pviommu_detach_dev(master, &master->domain->domain);
 	kfree(master);
 }
 
@@ -386,6 +400,7 @@ static struct iommu_ops pviommu_ops = {
 		.map_pages	= pviommu_map_pages,
 		.unmap_pages	= pviommu_unmap_pages,
 		.iova_to_phys	= pviommu_iova_to_phys,
+		.set_dev_pasid	= pviommu_set_dev_pasid,
 		.free		= pviommu_domain_free,
 	}
 };
