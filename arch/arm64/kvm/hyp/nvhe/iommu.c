@@ -13,8 +13,11 @@
 #include <nvhe/mem_protect.h>
 #include <nvhe/spinlock.h>
 
-/* Only one set of ops supported */
-struct pkvm_iommu_ops *pkvm_iommu_ops __ro_after_init;
+/*
+ * Only one set of ops supported. Set by __pkvm_iommu_register_ops before
+ * de-privilege, so it cannot be __ro_after_init.
+ */
+static struct pkvm_iommu_ops *pkvm_iommu_ops;
 
 static struct hyp_pool iommu_pages_pool;
 
@@ -112,23 +115,36 @@ out_unlock:
 
 int pkvm_iommu_init(void *pool_base, unsigned int nr_pages)
 {
-	int ret;
-
-	/* Keep DMA isolation optional. */
-	if (!pkvm_iommu_ops || !pkvm_iommu_ops->init ||
-	    !pkvm_iommu_ops->host_stage2_idmap)
+	if (!nr_pages)
 		return 0;
 
-	ret = hyp_pool_init(&iommu_pages_pool, hyp_virt_to_pfn(pool_base),
-			    nr_pages, 0);
+	return hyp_pool_init(&iommu_pages_pool, hyp_virt_to_pfn(pool_base),
+			     nr_pages, 0);
+}
+
+int pkvm_iommu_register_ops(struct pkvm_iommu_ops *ops)
+{
+	int ret;
+
+	if (!ops || !ops->init || !ops->host_stage2_idmap)
+		return -ENODEV;
+
+	if (pkvm_iommu_ops)
+		return -EBUSY;
+
+	ret = ops->init();
 	if (ret)
 		return ret;
 
-	ret = pkvm_iommu_ops->init();
-	if (ret)
-		return ret;
+	pkvm_iommu_ops = ops;
 
-	return WARN_ON(pkvm_iommu_snapshot_host_stage2());
+	ret = pkvm_iommu_snapshot_host_stage2();
+	if (ret) {
+		pkvm_iommu_ops = NULL;
+		return ret;
+	}
+
+	return 0;
 }
 
 int pkvm_iommu_host_stage2_idmap(phys_addr_t start, phys_addr_t end,

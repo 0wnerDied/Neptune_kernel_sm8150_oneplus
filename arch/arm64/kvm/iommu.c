@@ -14,20 +14,19 @@ static DEFINE_MUTEX(pkvm_iommu_reg_lock);
 static struct pkvm_iommu_driver *iommu_driver;
 
 /**
- * pkvm_iommu_register_driver() - Register the hypervisor IOMMU driver
- * @hyp_ops: Kernel address of the ops, which live in the hypervisor image,
- *           i.e. &kvm_nvhe_sym(ops).
+ * pkvm_iommu_register_driver() - Register the kernel side of the IOMMU driver
  * @kern_ops: Kernel side of the driver, called from pkvm_iommu_init_driver().
  * @nr_pages: Number of pages the driver needs from the IOMMU pool, see
  *            kvm-arm.iommu_pgt_mem.
  *
  * Only one driver can be registered. Call before pKVM is finalised, from an
- * initcall or from a module loaded by pkvm_load_early_modules().
+ * initcall or from a module loaded by pkvm_load_early_modules(). The
+ * hypervisor ops are registered from init_driver() with
+ * pkvm_iommu_register_hyp_ops().
  *
  * Return: 0 on success.
  */
-int __init pkvm_iommu_register_driver(struct pkvm_iommu_ops *hyp_ops,
-				      struct pkvm_iommu_driver *kern_ops,
+int __init pkvm_iommu_register_driver(struct pkvm_iommu_driver *kern_ops,
 				      unsigned int nr_pages)
 {
 	guard(mutex)(&pkvm_iommu_reg_lock);
@@ -36,10 +35,10 @@ int __init pkvm_iommu_register_driver(struct pkvm_iommu_ops *hyp_ops,
 	    static_branch_likely(&kvm_protected_mode_initialized))
 		return -EPERM;
 
-	if (!kern_ops || !hyp_ops)
+	if (!kern_ops)
 		return -ENODEV;
 
-	if (kvm_nvhe_sym(pkvm_iommu_ops))
+	if (iommu_driver)
 		return -EBUSY;
 
 	if (!nr_pages)
@@ -51,9 +50,25 @@ int __init pkvm_iommu_register_driver(struct pkvm_iommu_ops *hyp_ops,
 		return -ENOMEM;
 	}
 
-	kvm_nvhe_sym(pkvm_iommu_ops) = kern_hyp_va(kvm_ksym_ref(hyp_ops));
 	iommu_driver = kern_ops;
 	return 0;
+}
+
+/**
+ * pkvm_iommu_register_hyp_ops() - Register the hypervisor IOMMU driver
+ * @hyp_ops: Hypervisor address of the ops.
+ *
+ * The hypervisor runs the driver init and mirrors the host stage-2. Only
+ * available before de-privilege, call from init_driver().
+ *
+ * Return: 0 on success.
+ */
+int pkvm_iommu_register_hyp_ops(struct pkvm_iommu_ops *hyp_ops)
+{
+	if (!hyp_ops)
+		return -ENODEV;
+
+	return kvm_call_hyp_nvhe(__pkvm_iommu_register_ops, hyp_ops);
 }
 
 /*

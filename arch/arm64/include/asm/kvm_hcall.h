@@ -37,6 +37,7 @@ enum pkvm_ptdump_ops {
 struct kvm;
 struct kvm_s2_mmu;
 struct kvm_vcpu;
+struct pkvm_iommu_ops;
 struct pkvm_ptdump_log_hdr;
 struct vgic_v3_cpu_if;
 struct vgic_v5_cpu_if;
@@ -172,6 +173,8 @@ DECLARE_KVM_HOST_HCALL(int, __pkvm_map_module_page,
 DECLARE_KVM_HOST_HCALL(int, __pkvm_unmap_module_page, u64, pfn, void *, va)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_init_module, void *, host_mod)
 DECLARE_KVM_HOST_HCALL0(void, __pkvm_late_cpus_finalize)
+/* @ops is a hyp VA, the host resolves module addresses with pkvm_el2_mod_va(). */
+DECLARE_KVM_HOST_HCALL(int, __pkvm_iommu_register_ops, struct pkvm_iommu_ops *, ops)
 
 DECLARE_KVM_HOST_HCALL0(int, __pkvm_prot_finalize)
 

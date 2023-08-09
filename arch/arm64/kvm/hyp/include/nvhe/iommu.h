@@ -28,6 +28,7 @@ struct pkvm_iommu_ops {
 };
 
 int pkvm_iommu_init(void *pool_base, unsigned int nr_pages);
+int pkvm_iommu_register_ops(struct pkvm_iommu_ops *ops);
 
 int pkvm_iommu_host_stage2_idmap(phys_addr_t start, phys_addr_t end,
 				 enum kvm_pgtable_prot prot);
