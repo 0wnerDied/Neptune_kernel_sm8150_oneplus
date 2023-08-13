@@ -127,6 +127,13 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 		return true;
 	}
 
+	if (!sg_policy->policy->fast_switch_enabled) {
+		lockdep_assert_held(&sg_policy->update_lock);
+		/* Amend a target that the worker has yet to consume. */
+		if (sg_policy->work_in_progress)
+			return true;
+	}
+
 	delta_ns = time - sg_policy->last_freq_update_time;
 
 	return delta_ns >= sg_policy->freq_update_delay_ns;
@@ -446,14 +453,24 @@ static void sugov_update_single_freq(struct update_util_data *hook, u64 time,
 {
 	struct sugov_cpu *sg_cpu = container_of(hook, struct sugov_cpu, update_util);
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
-	unsigned int cached_freq = sg_policy->cached_raw_freq;
+	bool fast_switch = sg_policy->policy->fast_switch_enabled;
+	unsigned int cached_freq;
 	unsigned long max_cap;
 	unsigned int next_f;
 
+	/*
+	 * The runqueue lock serializes fast switching. Slow switching also
+	 * needs update_lock so the worker cannot consume a pending target
+	 * between checking the rate limit and selecting its replacement.
+	 */
+	if (!fast_switch)
+		raw_spin_lock(&sg_policy->update_lock);
+
+	cached_freq = sg_policy->cached_raw_freq;
 	max_cap = arch_scale_cpu_capacity(sg_cpu->cpu);
 
 	if (!sugov_update_single_common(sg_cpu, time, max_cap, flags))
-		return;
+		goto unlock;
 
 	next_f = get_next_freq(sg_policy, sg_cpu->util, max_cap);
 
@@ -466,20 +483,15 @@ static void sugov_update_single_freq(struct update_util_data *hook, u64 time,
 	}
 
 	if (!sugov_update_next_freq(sg_policy, time, next_f))
-		return;
+		goto unlock;
 
-	/*
-	 * This code runs under rq->lock for the target CPU, so it won't run
-	 * concurrently on two different CPUs for the same target and it is not
-	 * necessary to acquire the lock in the fast switch case.
-	 */
-	if (sg_policy->policy->fast_switch_enabled) {
+	if (fast_switch)
 		cpufreq_driver_fast_switch(sg_policy->policy, next_f);
-	} else {
-		raw_spin_lock(&sg_policy->update_lock);
+	else
 		sugov_deferred_update(sg_policy);
+unlock:
+	if (!fast_switch)
 		raw_spin_unlock(&sg_policy->update_lock);
-	}
 }
 
 static void sugov_update_single_perf(struct update_util_data *hook, u64 time,
