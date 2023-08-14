@@ -1803,6 +1803,15 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_iommu_init_atomic_pool,
 	return pkvm_iommu_init_atomic_pool(&host_mc);
 }
 
+DEFINE_KVM_HOST_HCALL0(int, __pkvm_devices_init)
+{
+	/*
+	 * Devices must be initialised after the IOMMUs driver is initialised.
+	 * We do this in a separate HVC to avoid complexity.
+	 */
+	return pkvm_init_devices();
+}
+
 DEFINE_KVM_HOST_HCALL(int, __pkvm_host_iommu_alloc_domain,
 	pkvm_handle_t, drv_id, pkvm_handle_t, iommu_id, pkvm_handle_t, domain_id,
 	unsigned int, type)
@@ -1938,6 +1947,7 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_late_cpus_finalize),
 	HANDLE_FUNC(__pkvm_iommu_register_ops),
 	HANDLE_FUNC(__pkvm_iommu_init_atomic_pool),
+	HANDLE_FUNC(__pkvm_devices_init),
 	HANDLE_FUNC(__kvm_timer_set_cntvoff),
 	HANDLE_FUNC(__tracing_load),
 	HANDLE_FUNC(__tracing_unload),

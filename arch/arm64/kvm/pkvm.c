@@ -716,7 +716,8 @@ static int pkvm_init_devices(void)
 
 	kvm_nvhe_sym(registered_devices_nr) = dev_cnt;
 	kvm_nvhe_sym(registered_devices) = dev_base;
-	return ret;
+
+	return kvm_call_hyp_nvhe(__pkvm_devices_init);
 
 out_free:
 	free_pages_exact(dev_base, dev_sz);
