@@ -1188,6 +1188,15 @@ static bool guest_pte_is_poisoned(kvm_pte_t pte)
 	       KVM_GUEST_INVALID_PTE_TYPE_POISONED;
 }
 
+static bool guest_pte_is_mmio(kvm_pte_t pte)
+{
+	if (kvm_pte_valid(pte))
+		return false;
+
+	return FIELD_GET(KVM_INVALID_PTE_TYPE_MASK, pte) ==
+	       KVM_GUEST_INVALID_PTE_TYPE_MMIO;
+}
+
 static enum pkvm_page_state guest_get_page_state(kvm_pte_t pte, u64 addr)
 {
 	enum pkvm_page_state state = 0;
@@ -1196,8 +1205,14 @@ static enum pkvm_page_state guest_get_page_state(kvm_pte_t pte, u64 addr)
 	if (guest_pte_is_poisoned(pte))
 		return PKVM_POISON;
 
-	if (!kvm_pte_valid(pte))
-		return PKVM_NOPAGE;
+	if (!kvm_pte_valid(pte)) {
+		state = PKVM_NOPAGE;
+
+		if (guest_pte_is_mmio(pte))
+			state |= PKVM_MMIO;
+
+		return state;
+	}
 
 	prot = kvm_pgtable_stage2_pte_prot(pte);
 	if (kvm_pte_valid(pte) && ((prot & KVM_PGTABLE_PROT_RWX) != KVM_PGTABLE_PROT_RWX))
@@ -2452,15 +2467,6 @@ unlock:
 	host_unlock_component();
 
 	return ret;
-}
-
-static bool guest_pte_is_mmio(kvm_pte_t pte)
-{
-	if (kvm_pte_valid(pte))
-		return false;
-
-	return FIELD_GET(KVM_INVALID_PTE_TYPE_MASK, pte) ==
-	       KVM_GUEST_INVALID_PTE_TYPE_MMIO;
 }
 
 static bool __check_ioguard_page(struct pkvm_hyp_vcpu *hyp_vcpu, u64 ipa)
