@@ -141,6 +141,7 @@ enum pkvm_hyp_req_type {
 	PKVM_HYP_REQ_HYP_ALLOC_SELFTEST,
 	PKVM_HYP_REQ_SPLIT,
 	PKVM_HYP_REQ_VCPU_MEMCACHE,
+	PKVM_HYP_REQ_MAP,
 	__PKVM_HYP_REQ_TYPE_MAX,
 };
 
@@ -153,6 +154,10 @@ struct pkvm_hyp_req {
 		struct {
 			u32	nr_pages;
 		} mem;
+		struct {
+			u64	guest_ipa;
+			u64	size;
+		} map;
 		struct {
 			u32	nr_pages;
 			u64	gfn;
