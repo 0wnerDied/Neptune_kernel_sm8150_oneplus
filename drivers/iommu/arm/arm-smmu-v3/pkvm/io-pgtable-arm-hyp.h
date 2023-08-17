@@ -5,6 +5,8 @@
 #include <nvhe/memory.h>
 #include <nvhe/iommu.h>
 
+#include "arm-smmu-v3-module.h"
+
 #undef WARN_ONCE
 #define WARN_ONCE(condition, format...) WARN_ON(condition)
 

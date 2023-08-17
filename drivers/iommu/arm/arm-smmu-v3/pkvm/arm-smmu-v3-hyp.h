@@ -111,11 +111,6 @@ static inline void kvm_smmu_hw_unlock(struct hyp_arm_smmu_v3_device *smmu)
 {
 	hyp_spin_unlock(kvm_smmu_get_hw_lock(smmu));
 }
-
-static inline void kvm_smmu_hw_assert_lock_held(struct hyp_arm_smmu_v3_device *smmu)
-{
-	hyp_assert_lock_held(kvm_smmu_get_hw_lock(smmu));
-}
 #endif
 
 extern size_t kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_count);
@@ -126,5 +121,10 @@ extern struct hyp_arm_smmu_v3_device *kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_smmus);
 
 struct pkvm_iommu_ops;
 extern struct pkvm_iommu_ops kvm_nvhe_sym(smmu_ops);
+
+#ifdef MODULE
+struct pkvm_module_ops;
+int smmu_init_hyp_module(const struct pkvm_module_ops *ops);
+#endif
 
 #endif /* __KVM_ARM_SMMU_V3_HYP_H */

@@ -23,9 +23,12 @@ KBUILD_CFLAGS += -D __NO_FORTIFY
 
 HYP_SMMU_V3_DRV_PATH := ../../../../../drivers/iommu/arm/arm-smmu-v3
 
-hyp-obj-$(CONFIG_ARM_SMMU_V3_PKVM) += $(HYP_SMMU_V3_DRV_PATH)/pkvm/arm-smmu-v3-hyp.o \
+# Built-in only, the module builds the hypervisor part from pkvm/nested/Kbuild.
+ifeq ($(CONFIG_ARM_SMMU_V3_PKVM),y)
+hyp-obj-y += $(HYP_SMMU_V3_DRV_PATH)/pkvm/nested/arm-smmu-v3-hyp.o \
 	$(HYP_SMMU_V3_DRV_PATH)/arm-smmu-v3-common-lib.o ../../../../../lib/hweight.o \
 	$(HYP_SMMU_V3_DRV_PATH)/../../io-pgtable-arm.o
+endif
 
 # Path to simple_ring_buffer.c
 CFLAGS_trace.nvhe.o += -I$(srctree)/kernel/trace/

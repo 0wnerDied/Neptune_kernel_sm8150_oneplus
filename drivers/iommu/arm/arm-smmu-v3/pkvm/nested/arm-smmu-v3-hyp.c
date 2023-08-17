@@ -10,13 +10,41 @@
 #include <nvhe/iommu.h>
 #include <nvhe/mem_protect.h>
 #include <nvhe/trap_handler.h>
+#include <nvhe/trace/trace.h>
 
-#include "arm-smmu-v3-hyp.h"
-#include "../arm-smmu-v3.h"
-#include "../arm-smmu-v3-common-lib.h"
+#include "../arm-smmu-v3-hyp.h"
+#include "../../arm-smmu-v3.h"
+#include "../../arm-smmu-v3-common-lib.h"
 
 #include <linux/io-pgtable.h>
-#include "../../../io-pgtable-arm.h"
+#include "../../../../io-pgtable-arm.h"
+#include "../arm-smmu-v3-module.h"
+
+#ifdef MODULE
+const struct pkvm_module_ops *mod_ops;
+
+void *memset(void *dst, int c, size_t count)
+{
+	return CALL_FROM_OPS(memset, dst, c, count);
+}
+
+void *__memset(void *dst, int c, size_t count)
+{
+	return memset(dst, c, count);
+}
+
+void *memcpy(void *dst, const void *src, size_t count)
+{
+	return CALL_FROM_OPS(memcpy, dst, src, count);
+}
+
+#ifdef CONFIG_NVHE_EL2_TRACING
+void trace___hyp_printk(u16 fmt_id, int nr_args, u64 *args)
+{
+	CALL_FROM_OPS(tracing_mod_hyp_printk, fmt_id, nr_args, args);
+}
+#endif
+#endif /* MODULE */
 
 size_t __ro_after_init kvm_hyp_arm_smmu_v3_count;
 struct hyp_arm_smmu_v3_device *kvm_hyp_arm_smmu_v3_smmus;
@@ -170,7 +198,6 @@ static int smmu_add_cmd(struct hyp_arm_smmu_v3_device *smmu,
 {
 	int ret;
 
-	kvm_smmu_hw_assert_lock_held(smmu);
 	ret = smmu_wait(smmu->features & ARM_SMMU_FEAT_SEV,
 			!smmu_cmdq_full(&smmu->cmdq));
 	if (ret)
@@ -186,7 +213,6 @@ static int smmu_sync_cmd(struct hyp_arm_smmu_v3_device *smmu)
 	int ret;
 	struct arm_smmu_cmd cmd;
 
-	kvm_smmu_hw_assert_lock_held(smmu);
 	cmd = arm_smmu_make_cmd_sync(CMDQ_SYNC_0_CS_SEV, 0);
 	ret = smmu_add_cmd(smmu, &cmd);
 	if (ret)
@@ -200,7 +226,6 @@ static int smmu_send_cmd(struct hyp_arm_smmu_v3_device *smmu,
 {
 	int ret;
 
-	kvm_smmu_hw_assert_lock_held(smmu);
 	ret = smmu_add_cmd(smmu, cmd);
 	if (ret)
 		return ret;
@@ -1402,6 +1427,17 @@ static int smmu_host_stage2_idmap(phys_addr_t start, phys_addr_t end, int prot)
 
 	return 0;
 }
+
+#ifdef MODULE
+int smmu_init_hyp_module(const struct pkvm_module_ops *ops)
+{
+	if (!ops)
+		return -EINVAL;
+
+	mod_ops = ops;
+	return 0;
+}
+#endif
 
 /* Shared with the kernel driver in EL1 */
 struct pkvm_iommu_ops smmu_ops = {
