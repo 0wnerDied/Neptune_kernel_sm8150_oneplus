@@ -26,8 +26,8 @@ static struct pkvm_iommu_driver *iommu_driver;
  *
  * Return: 0 on success.
  */
-int __init pkvm_iommu_register_driver(struct pkvm_iommu_driver *kern_ops,
-				      unsigned int nr_pages)
+int pkvm_iommu_register_driver(struct pkvm_iommu_driver *kern_ops,
+			       unsigned int nr_pages)
 {
 	guard(mutex)(&pkvm_iommu_reg_lock);
 
@@ -53,6 +53,7 @@ int __init pkvm_iommu_register_driver(struct pkvm_iommu_driver *kern_ops,
 	iommu_driver = kern_ops;
 	return 0;
 }
+EXPORT_SYMBOL(pkvm_iommu_register_driver);
 
 /**
  * pkvm_iommu_register_hyp_ops() - Register the hypervisor IOMMU driver
@@ -70,6 +71,7 @@ int pkvm_iommu_register_hyp_ops(struct pkvm_iommu_ops *hyp_ops)
 
 	return kvm_call_hyp_nvhe(__pkvm_iommu_register_ops, hyp_ops);
 }
+EXPORT_SYMBOL(pkvm_iommu_register_hyp_ops);
 
 /*
  * Called from finalize_pkvm() after the early modules are loaded and before

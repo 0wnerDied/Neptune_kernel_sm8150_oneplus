@@ -7,8 +7,10 @@
  */
 #include <asm/kvm_mmu.h>
 #include <asm/kvm_pkvm.h>
+#include <asm/kvm_pkvm_module.h>
 
 #include <linux/auxiliary_bus.h>
+#include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -28,6 +30,17 @@
 static size_t kvm_arm_smmu_count;
 static struct hyp_arm_smmu_v3_device *kvm_arm_smmu_array;
 static size_t kvm_arm_smmu_cur;
+
+/* Hypervisor address of a symbol of the EL2 driver. */
+#ifdef MODULE
+int kvm_nvhe_sym(smmu_init_hyp_module)(const struct pkvm_module_ops *ops);
+
+#define ksym_ref_addr_nvhe(x) \
+	((typeof(kvm_nvhe_sym(x)) *)pkvm_el2_mod_va(&kvm_nvhe_sym(x)))
+#else
+#define ksym_ref_addr_nvhe(x) \
+	((typeof(kvm_nvhe_sym(x)) *)kern_hyp_va(kvm_ksym_ref(&kvm_nvhe_sym(x))))
+#endif
 
 static void __init kvm_arm_smmu_array_free(void)
 {
@@ -78,7 +91,13 @@ static unsigned int __init smmu_hyp_pgt_pages(void)
 	 * Minimum for mirroring the host stage-2 at page granularity. The pool
 	 * itself is sized by kvm-arm.iommu_pgt_mem, which must also cover the
 	 * stream tables.
+	 * A module cannot use host_s2_pgtable_pages(), so it only checks that
+	 * a pool exists and relies on kvm-arm.iommu_pgt_mem being sized by the
+	 * platform.
 	 */
+	if (IS_MODULE(CONFIG_ARM_SMMU_V3_PKVM))
+		return 1;
+
 	return host_s2_pgtable_pages();
 }
 
@@ -145,9 +164,29 @@ static int __init smmuv3_nesting_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int kvm_arm_smmu_v3_post_init(void);
+
 static int kvm_arm_smmu_v3_init(void)
 {
-	return pkvm_iommu_register_hyp_ops(kern_hyp_va(kvm_ksym_ref(&kvm_nvhe_sym(smmu_ops))));
+	int ret;
+
+#ifdef MODULE
+	ret = pkvm_load_el2_module(kvm_nvhe_sym(smmu_init_hyp_module));
+	if (ret) {
+		pr_err("Failed to load SMMUv3 IOMMU EL2 module: %d\n", ret);
+		return ret;
+	}
+#endif
+
+	ret = pkvm_iommu_register_hyp_ops(ksym_ref_addr_nvhe(smmu_ops));
+	if (ret)
+		return ret;
+
+	/* For built-in, this runs from late_initcall() as the stage-2 must be enabled. */
+	if (IS_MODULE(CONFIG_ARM_SMMU_V3_PKVM))
+		return kvm_arm_smmu_v3_post_init();
+
+	return 0;
 }
 
 static struct pkvm_iommu_driver kvm_smmu_v3_ops = {
@@ -193,7 +232,11 @@ out_err:
 	return ret;
 }
 
-static int __init smmu_create_aux_device(struct device *dev, void *data)
+/*
+ * Not __init: as a module this runs from the init_driver() callback, after
+ * module init.
+ */
+static int smmu_create_aux_device(struct device *dev, void *data)
 {
 	static int dev_id;
 	struct auxiliary_device *auxdev;
@@ -205,7 +248,7 @@ static int __init smmu_create_aux_device(struct device *dev, void *data)
 	return 0;
 }
 
-static int __init kvm_arm_smmu_v3_post_init(void)
+static int kvm_arm_smmu_v3_post_init(void)
 {
 	if (!kvm_arm_smmu_count)
 		return 0;
@@ -232,5 +275,10 @@ static struct platform_driver smmuv3_nesting_driver = {
 		.suppress_bind_attrs = true,
 	},
 };
-late_initcall(kvm_arm_smmu_v3_post_init);
 subsys_initcall(kvm_arm_smmu_v3_register);
+#ifndef MODULE
+late_initcall(kvm_arm_smmu_v3_post_init);
+#endif
+
+MODULE_DESCRIPTION("pKVM SMMUv3 nested trap and emulate IOMMU driver");
+MODULE_LICENSE("GPL");

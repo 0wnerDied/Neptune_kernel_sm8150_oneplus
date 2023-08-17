@@ -5262,10 +5262,8 @@ static struct platform_driver arm_smmu_driver = {
 	.remove = arm_smmu_device_remove,
 	.shutdown = arm_smmu_device_shutdown,
 };
-module_driver(arm_smmu_driver, platform_driver_register,
-	      arm_smmu_driver_unregister);
 
-#ifdef CONFIG_ARM_SMMU_V3_PKVM
+#if IS_ENABLED(CONFIG_ARM_SMMU_V3_PKVM)
 /*
  * Two devices are involved: the aux device bound to this driver, and the
  * physical platform device bound to the pKVM init driver, which only uses it
@@ -5326,8 +5324,33 @@ static struct auxiliary_driver arm_smmu_driver_emu = {
 	.shutdown = arm_smmu_device_shutdown_emu,
 };
 
-module_auxiliary_driver(arm_smmu_driver_emu);
 #endif
+
+static int __init arm_smmu_driver_init(void)
+{
+	int ret;
+
+	ret = platform_driver_register(&arm_smmu_driver);
+	if (ret)
+		return ret;
+
+#if IS_ENABLED(CONFIG_ARM_SMMU_V3_PKVM)
+	ret = auxiliary_driver_register(&arm_smmu_driver_emu);
+	if (ret)
+		arm_smmu_driver_unregister(&arm_smmu_driver);
+#endif
+	return ret;
+}
+module_init(arm_smmu_driver_init);
+
+static void __exit arm_smmu_driver_exit(void)
+{
+#if IS_ENABLED(CONFIG_ARM_SMMU_V3_PKVM)
+	auxiliary_driver_unregister(&arm_smmu_driver_emu);
+#endif
+	arm_smmu_driver_unregister(&arm_smmu_driver);
+}
+module_exit(arm_smmu_driver_exit);
 
 MODULE_DESCRIPTION("IOMMU API for ARM architected SMMUv3 implementations");
 MODULE_AUTHOR("Will Deacon <will@kernel.org>");
