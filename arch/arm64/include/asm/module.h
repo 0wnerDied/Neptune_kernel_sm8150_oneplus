@@ -23,6 +23,8 @@ struct pkvm_el2_module {
 	struct pkvm_module_section data;
 	struct pkvm_module_section event_ids;
 	struct pkvm_module_section sections;
+	struct list_head node;
+	struct list_head ext_symbols;
 	void *hyp_va;
 	struct remote_event *hyp_events;
 	struct hyp_string_fmt *hyp_string_fmts;
