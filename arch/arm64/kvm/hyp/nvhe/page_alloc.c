@@ -160,6 +160,8 @@ static struct hyp_page *__hyp_extract_page(struct hyp_pool *pool,
 
 static void __hyp_put_page(struct hyp_pool *pool, struct hyp_page *p)
 {
+	u64 free_pages;
+
 	if (hyp_refcount_dec(p->refcount) == 1) {
 		/*
 		 * The page is now "pending free". The elevated reference count
@@ -168,7 +170,9 @@ static void __hyp_put_page(struct hyp_pool *pool, struct hyp_page *p)
 		 */
 		hyp_spin_lock(&pool->lock);
 		WRITE_ONCE(p->refcount, 0);
+		free_pages = pool->free_pages + (1ULL << p->order);
 		__hyp_attach_page(pool, p);
+		WRITE_ONCE(pool->free_pages, free_pages);
 		hyp_spin_unlock(&pool->lock);
 	}
 }
@@ -206,6 +210,7 @@ void *hyp_alloc_pages(struct hyp_pool *pool, u8 order)
 {
 	struct hyp_page *p;
 	u8 i = order;
+	u64 free_pages;
 
 	hyp_spin_lock(&pool->lock);
 
@@ -222,9 +227,22 @@ void *hyp_alloc_pages(struct hyp_pool *pool, u8 order)
 	p = __hyp_extract_page(pool, p, order);
 
 	hyp_set_page_refcounted(p);
+
+	free_pages = pool->free_pages - (1ULL << p->order);
+	WRITE_ONCE(pool->free_pages, free_pages);
 	hyp_spin_unlock(&pool->lock);
 
 	return hyp_page_to_virt(p);
+}
+
+/*
+ * Number of free pages, tracked on allocation and free instead of walking the
+ * free areas. Updates are under pool->lock, this read is not, so the value is
+ * a hint.
+ */
+u64 hyp_pool_free_pages(struct hyp_pool *pool)
+{
+	return READ_ONCE(pool->free_pages);
 }
 
 /*
@@ -243,6 +261,7 @@ static int __hyp_pool_init(struct hyp_pool *pool, u64 pfn, unsigned int nr_pages
 			      get_order(nr_pages << PAGE_SHIFT));
 	for (i = 0; i <= pool->max_order; i++)
 		INIT_LIST_HEAD(&pool->free_area[i]);
+	pool->free_pages = 0;
 
 	if (empty_alloc) {
 		/* All pages are attached from outside. */
