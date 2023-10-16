@@ -173,6 +173,8 @@ struct pkvm_hyp_vcpu *pkvm_mpidr_to_hyp_vcpu(struct pkvm_hyp_vm *vm, unsigned lo
 
 u64 pkvm_request_map(struct pkvm_hyp_vcpu *hyp_vcpu, u64 ipa, u64 nr_pages);
 u64 pkvm_request_split(struct pkvm_hyp_vcpu *hyp_vcpu, u64 gfn, u64 nr_pages);
+u64 pkvm_request_vcpu_memcache(struct pkvm_hyp_vcpu *hyp_vcpu);
+int pkvm_refill_memcache(struct pkvm_hyp_vcpu *hyp_vcpu);
 
 static inline bool pkvm_hyp_vm_has_pvmfw(struct pkvm_hyp_vm *vm)
 {

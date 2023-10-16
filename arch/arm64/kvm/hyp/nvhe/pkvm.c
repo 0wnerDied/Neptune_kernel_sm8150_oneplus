@@ -1398,6 +1398,23 @@ u64 pkvm_request_split(struct pkvm_hyp_vcpu *hyp_vcpu, u64 gfn, u64 nr_pages)
 	return ARM_EXCEPTION_PKVM_HYP_REQ;
 }
 
+u64 pkvm_request_vcpu_memcache(struct pkvm_hyp_vcpu *hyp_vcpu)
+{
+	struct pkvm_hyp_req *req = &hyp_vcpu->host_vcpu->arch.pkvm_hyp_req;
+	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
+	u64 elr;
+
+	req->type = PKVM_HYP_REQ_VCPU_MEMCACHE;
+	req->mem.nr_pages = kvm_mmu_cache_min_pages(vm->pgt.mmu);
+
+	/* Rewind the ELR so we return to the HVC once the memcache is topped up */
+	elr = read_sysreg(elr_el2);
+	elr -= 4;
+	write_sysreg(elr, elr_el2);
+
+	return ARM_EXCEPTION_PKVM_HYP_REQ;
+}
+
 static bool pkvm_memshare_call(u64 *ret, struct kvm_vcpu *vcpu, u64 *exit_code)
 {
 	struct pkvm_hyp_vcpu *hyp_vcpu;
@@ -1794,15 +1811,13 @@ static bool pkvm_install_ioguard_page(struct pkvm_hyp_vcpu *hyp_vcpu,
 	else if (smccc_get_arg3(&hyp_vcpu->vcpu))
 		goto out_guest_err;
 
+	ret = pkvm_refill_memcache(hyp_vcpu);
+	if (ret)
+		goto out_guest_err;
+
 	ret = __pkvm_install_ioguard_page(hyp_vcpu, ipa, nr_pages, &nr_guarded);
 	if (ret == -ENOMEM) {
-		/*
-		 * We ran out of memcache, let's ask for more. Cancel
-		 * the effects of the HVC that took us here, and
-		 * forward the hypercall to the host for page donation
-		 * purposes.
-		 */
-		write_sysreg_el2(read_sysreg_el2(SYS_ELR) - 4, SYS_ELR);
+		*exit_code = pkvm_request_vcpu_memcache(hyp_vcpu);
 		return false;
 	}
 
