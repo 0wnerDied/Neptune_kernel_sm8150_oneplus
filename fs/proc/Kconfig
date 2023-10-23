@@ -126,3 +126,14 @@ config PROC_PID_ARCH_STATUS
 config PROC_CPU_RESCTRL
 	def_bool n
 	depends on PROC_FS
+
+config PROC_CMDLINE_APPEND_ANDROID_FORCE_NORMAL_BOOT
+	bool "Append androidboot.force_normal_boot=1 to cmdline if skip_initramfs is present"
+	default n
+	help
+	  If `skip_initramfs` is present in the kernel cmdline, then append
+	  `androidboot.force_normal_boot=1` to the cmdline string that we present
+	  in /proc/cmdline.
+
+	  This is a workaround to allow recovery-as-boot A/B devices that
+	  launched with Android 9 to use two-stage init.
