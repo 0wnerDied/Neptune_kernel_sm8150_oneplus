@@ -5273,33 +5273,33 @@ static struct platform_driver arm_smmu_driver = {
  *
  * So arm_smmu_device_probe() allocates its devm resources on the platform
  * device, where an aux unbind would not free them. The devres group releases
- * them if the probe fails, so a deferred probe can retry. The platform device
- * is never unbound: both drivers set suppress_bind_attrs and
- * ARM_SMMU_V3_PKVM requires ARM_SMMU_V3=y.
+ * them if the probe fails, so a deferred probe can retry, and the aux remove
+ * releases it so that unloading this module unwinds like a platform unbind.
+ * The platform device itself stays bound to the pKVM init driver: both drivers
+ * set suppress_bind_attrs and the init driver has no module exit.
  */
 static int arm_smmu_device_probe_emu(struct auxiliary_device *auxdev,
 				     const struct auxiliary_device_id *id)
 {
 	struct device *parent = auxdev->dev.parent;
-	void *group;
 	int ret;
 
 	dev_info(&auxdev->dev, "Probing from %s\n", dev_name(parent));
-	group = devres_open_group(parent, NULL, GFP_KERNEL);
-	if (!group)
+	if (!devres_open_group(parent, auxdev, GFP_KERNEL))
 		return -ENOMEM;
 
 	ret = arm_smmu_device_probe(to_platform_device(parent));
 	if (ret)
-		devres_release_group(parent, group);
-	else
-		devres_close_group(parent, group);
+		devres_release_group(parent, auxdev);
 	return ret;
 }
 
 static void arm_smmu_device_remove_emu(struct auxiliary_device *auxdev)
 {
-	arm_smmu_device_remove(to_platform_device(auxdev->dev.parent));
+	struct device *parent = auxdev->dev.parent;
+
+	arm_smmu_device_remove(to_platform_device(parent));
+	devres_release_group(parent, auxdev);
 }
 
 static void arm_smmu_device_shutdown_emu(struct auxiliary_device *auxdev)
