@@ -361,3 +361,22 @@ size_t pkvm_iommu_map_sg(pkvm_handle_t domain_id, struct pkvm_iommu_sg *sg,
 	return total_mapped;
 }
 EXPORT_SYMBOL(pkvm_iommu_map_sg);
+
+int pkvm_get_iommu_id_by_of(struct device_node *np, pkvm_handle_t *out_id)
+{
+	int ret = -ENODEV;
+	struct pkvm_iommu_driver *driver;
+
+	/* Find a driver that handles this device */
+	mutex_lock(&pkvm_iommu_reg_lock);
+	list_for_each_entry(driver, &pkvm_iommu_drivers, node) {
+		if (driver->get_iommu_id_by_of) {
+			ret = driver->get_iommu_id_by_of(np, out_id);
+			if (ret == 0)
+				break;
+		}
+	}
+
+	mutex_unlock(&pkvm_iommu_reg_lock);
+	return ret;
+}
