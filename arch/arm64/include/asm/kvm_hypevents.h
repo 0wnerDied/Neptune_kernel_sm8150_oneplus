@@ -20,6 +20,9 @@ enum hyp_enter_exit_reason {
 	HYP_REASON_ERET,
 	HYP_REASON_USE_ESR, /* trace_hyp_enter() only, resolved to ESR_EL2.EC */
 };
+
+void __pkvm_unmask_serror(void);
+void __pkvm_mask_serror(void);
 #endif
 
 HYP_EVENT(hyp_enter,

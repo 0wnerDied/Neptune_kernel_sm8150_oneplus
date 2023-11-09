@@ -8,16 +8,20 @@
 
 #define hyp_smccc_1_1_smc(...)					\
 	do {							\
+		__pkvm_mask_serror();				\
 		trace_hyp_exit(NULL, HYP_REASON_SMC);		\
 		arm_smccc_1_1_smc(__VA_ARGS__);			\
 		trace_hyp_enter(NULL, HYP_REASON_SMC);		\
+		__pkvm_unmask_serror();				\
 	} while (0)
 
 #define hyp_smccc_1_2_smc(...)					\
 	do {							\
+		__pkvm_mask_serror();				\
 		trace_hyp_exit(NULL, HYP_REASON_SMC);		\
 		arm_smccc_1_2_smc(__VA_ARGS__);			\
 		trace_hyp_enter(NULL, HYP_REASON_SMC);		\
+		__pkvm_unmask_serror();				\
 	} while (0)
 
 #endif /* __ARM64_KVM_HYP_NVHE_ARM_SMCCC_H__ */

@@ -231,6 +231,7 @@ static void __noreturn __kvm_host_psci_cpu_entry(unsigned long pc, unsigned long
 	struct kvm_cpu_context *host_ctxt = host_data_ptr(host_ctxt);
 
 	trace_hyp_enter(host_ctxt, HYP_REASON_PSCI);
+	__pkvm_unmask_serror();
 
 	cpu_reg(host_ctxt, 0) = r0;
 	write_sysreg_el2(pc, SYS_ELR);
@@ -243,6 +244,7 @@ static void __noreturn __kvm_host_psci_cpu_entry(unsigned long pc, unsigned long
 		__vgic_v3_init_lrs();
 
 	pkvm_psci_notify(PKVM_PSCI_CPU_ENTRY, host_ctxt);
+	__pkvm_mask_serror();
 	trace_hyp_exit(host_ctxt, HYP_REASON_ERET);
 	__host_enter(host_ctxt);
 }

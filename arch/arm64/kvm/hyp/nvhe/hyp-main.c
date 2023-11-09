@@ -108,6 +108,8 @@ void __kvm_hyp_host_forward_smc(struct kvm_cpu_context *host_ctxt);
 
 static bool (*default_host_smc_handler)(struct user_pt_regs *regs);
 static bool (*default_trap_handler)(struct user_pt_regs *regs);
+static bool (*unmask_serror)(void);
+static void (*mask_serror)(void);
 
 int __pkvm_register_host_smc_handler(bool (*cb)(struct user_pt_regs *))
 {
@@ -122,6 +124,54 @@ int __pkvm_register_host_smc_handler(bool (*cb)(struct user_pt_regs *))
 int __pkvm_register_default_trap_handler(bool (*cb)(struct user_pt_regs *))
 {
 	return cmpxchg(&default_trap_handler, NULL, cb) ? -EBUSY : 0;
+}
+
+void __pkvm_unmask_serror(void)
+{
+	u64 hcr = read_sysreg(HCR_EL2);
+
+	if (!unmask_serror || !unmask_serror())
+		return;
+
+	write_sysreg(hcr | HCR_AMO, HCR_EL2);
+	asm volatile("msr daifclr, #4");
+	isb();
+}
+
+void __pkvm_mask_serror(void)
+{
+	u64 hcr = read_sysreg(HCR_EL2);
+
+	if (!mask_serror)
+		return;
+
+	mask_serror();
+
+	write_sysreg(hcr & ~HCR_AMO, HCR_EL2);
+	asm volatile("msr daifset, #4");
+	isb();
+}
+
+int __pkvm_register_unmask_serror(bool (*unmask)(void),
+				  void (*mask)(void))
+{
+	static bool registered;
+
+	if (!unmask || !mask)
+		return -EINVAL;
+
+	if (cmpxchg(&registered, false, true))
+		return -EBUSY;
+
+	mask_serror = mask;
+	/*
+	 * Paired with the CB + isb() in __pkvm_unmask_serror(). Makes sure a
+	 * reader can't unmask serrors before being able to mask them.
+	 */
+	smp_wmb();
+	unmask_serror = unmask;
+
+	return 0;
 }
 
 static int pkvm_refill_memcache(struct pkvm_hyp_vcpu *hyp_vcpu)
@@ -1781,9 +1831,11 @@ static void forward_host_smc(struct kvm_cpu_context *host_ctxt, u64 func_id)
 			host_data_set_flag(SSBD_DISABLED);
 	}
 
+	__pkvm_mask_serror();
 	trace_hyp_exit(host_ctxt, HYP_REASON_SMC);
 	__kvm_hyp_host_forward_smc(host_ctxt);
 	trace_hyp_enter(host_ctxt, HYP_REASON_SMC);
+	__pkvm_unmask_serror();
 }
 
 static void handle_host_smc(struct kvm_cpu_context *host_ctxt)
@@ -1898,6 +1950,7 @@ void handle_trap(struct kvm_cpu_context *host_ctxt)
 	u64 esr = read_sysreg_el2(SYS_ESR);
 
 	trace_hyp_enter(host_ctxt, ESR_ELx_EC(esr));
+	__pkvm_unmask_serror();
 
 	switch (ESR_ELx_EC(esr)) {
 	case ESR_ELx_EC_HVC64:
@@ -1918,5 +1971,6 @@ void handle_trap(struct kvm_cpu_context *host_ctxt)
 		BUG_ON(!READ_ONCE(default_trap_handler) || !default_trap_handler(&host_ctxt->regs));
 	}
 
+	__pkvm_mask_serror();
 	trace_hyp_exit(host_ctxt, HYP_REASON_ERET);
 }
