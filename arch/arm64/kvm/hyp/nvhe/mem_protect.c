@@ -1406,6 +1406,36 @@ static int get_valid_guest_pte(struct pkvm_hyp_vm *vm, u64 ipa, u64 size,
 	return kvm_granule_size(level) == size ? 0 : -E2BIG;
 }
 
+/* Unlike get_valid_guest_pte(), the page does not have to be memory. */
+int __pkvm_guest_get_valid_phys_page(struct pkvm_hyp_vm *vm, u64 *phys, u64 ipa)
+{
+	kvm_pte_t pte;
+	s8 level;
+	int ret;
+
+	if (!PAGE_ALIGNED(ipa))
+		return -EINVAL;
+
+	guest_lock_component(vm);
+	ret = kvm_pgtable_get_leaf(&vm->pgt, ipa, &pte, &level, 0);
+	if (ret)
+		goto unlock;
+
+	if (guest_pte_is_poisoned(pte))
+		ret = -EHWPOISON;
+	else if (!kvm_pte_valid(pte))
+		ret = -ENOENT;
+	else if (kvm_granule_size(level) != PAGE_SIZE)
+		ret = -E2BIG;
+	else
+		*phys = kvm_pte_to_phys(pte);
+
+unlock:
+	guest_unlock_component(vm);
+
+	return ret;
+}
+
 int __pkvm_vcpu_in_poison_fault(struct pkvm_hyp_vcpu *hyp_vcpu)
 {
 	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);

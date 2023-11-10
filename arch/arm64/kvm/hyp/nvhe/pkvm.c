@@ -6,6 +6,7 @@
 
 #include <kvm/arm_hypercalls.h>
 #include <kvm/arm_psci.h>
+#include <kvm/device.h>
 
 #include <linux/kvm_host.h>
 #include <linux/mm.h>
@@ -2201,6 +2202,8 @@ bool kvm_handle_pvm_hvc64(struct kvm_vcpu *vcpu, u64 *exit_code)
 			return pkvm_forward_trng(vcpu);
 		val[0] = SMCCC_RET_NOT_SUPPORTED;
 		break;
+	case ARM_SMCCC_VENDOR_HYP_KVM_DEV_REQ_MMIO_FUNC_ID:
+		return pkvm_device_request_mmio(hyp_vcpu, exit_code);
 	default:
 		if (is_ffa_call(fn))
 			handled = kvm_guest_ffa_handler(hyp_vcpu, exit_code);

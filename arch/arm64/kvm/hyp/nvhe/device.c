@@ -7,6 +7,7 @@
 #include <nvhe/mm.h>
 #include <nvhe/pkvm.h>
 
+#include <kvm/arm_hypercalls.h>
 #include <kvm/device.h>
 
 struct pkvm_device *registered_devices;
@@ -233,4 +234,63 @@ int pkvm_host_map_guest_mmio(struct pkvm_hyp_vcpu *hyp_vcpu, u64 pfn, u64 gfn)
 out_ret:
 	hyp_spin_unlock(&device_spinlock);
 	return ret;
+}
+
+static int pkvm_get_device_pa(struct pkvm_hyp_vcpu *hyp_vcpu, u64 ipa, u64 *pa, u64 *exit_code)
+{
+	int ret;
+	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
+
+	ret = __pkvm_guest_get_valid_phys_page(vm, pa, ipa);
+	if (ret == -ENOENT) {
+		/* Page not mapped, create a request*/
+		*exit_code = pkvm_request_map(hyp_vcpu, ipa, 1);
+	}
+
+	return ret;
+}
+
+bool pkvm_device_request_mmio(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_code)
+{
+	int i, j, ret;
+	struct kvm_vcpu *vcpu = &hyp_vcpu->vcpu;
+	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
+	u64 ipa = smccc_get_arg1(vcpu);
+	u64 token;
+
+	/* args 2..6 reserved for future use. */
+	if (smccc_get_arg2(vcpu) || smccc_get_arg3(vcpu) || smccc_get_arg4(vcpu) ||
+	    smccc_get_arg5(vcpu) || smccc_get_arg6(vcpu) || !PAGE_ALIGNED(ipa))
+		goto out_inval;
+
+	ret = pkvm_get_device_pa(hyp_vcpu, ipa, &token, exit_code);
+	if (ret == -ENOENT)
+		return false;
+	else if (ret)
+		goto out_inval;
+
+	hyp_spin_lock(&device_spinlock);
+	for (i = 0 ; i < registered_devices_nr ; ++i) {
+		struct pkvm_device *dev = &registered_devices[i];
+
+		if (dev->ctxt != vm)
+			continue;
+
+		for (j = 0 ; j < dev->nr_resources; ++j) {
+			struct pkvm_dev_resource *res = &dev->resources[j];
+
+			if ((token >= res->base) && (token + PAGE_SIZE <= res->base + res->size)) {
+				smccc_set_retval(vcpu, SMCCC_RET_SUCCESS, token, 0, 0);
+				goto out_ret;
+			}
+		}
+	}
+
+	smccc_set_retval(vcpu, SMCCC_RET_INVALID_PARAMETER, 0, 0, 0);
+out_ret:
+	hyp_spin_unlock(&device_spinlock);
+	return true;
+out_inval:
+	smccc_set_retval(vcpu, SMCCC_RET_INVALID_PARAMETER, 0, 0, 0);
+	return true;
 }
