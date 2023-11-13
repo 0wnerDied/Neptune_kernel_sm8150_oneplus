@@ -80,6 +80,8 @@ struct vfio_device {
 	 * which must be set prior to registering the vfio_device.
 	 */
 	struct dentry *debug_root;
+	/* protected by more privileged entity(hypervisor). */
+	bool				protected;
 };
 
 /**
