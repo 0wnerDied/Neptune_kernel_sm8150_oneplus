@@ -1341,6 +1341,15 @@ int __pkvm_finalize_teardown_vm(pkvm_handle_t handle)
 	pkvm_pviommu_teardown(hyp_vm);
 
 	/*
+	 * At this point all page tables are destroyed and should be pushed to the pool
+	 * the only place that might still have memory is the mc, which would be drained
+	 * from host as it hasn't been donated yet.
+	 */
+	WARN_ON(reclaim_hyp_pool(&hyp_vm->iommu_pool,
+				 &host_kvm->arch.pkvm.teardown_iommu_mc,
+				 INT_MAX) != -ENOMEM);
+
+	/*
 	 * At this point, the VM has been detached from the VM table and
 	 * has a refcount of 0 so we're free to tear it down without
 	 * worrying about anybody else.
