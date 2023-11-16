@@ -1621,6 +1621,12 @@ int pkvm_handle_hyp_req(struct pkvm_hyp_req *req, struct kvm_vcpu *vcpu, void *a
 		ret = pkvm_hyp_topup(PKVM_TOPUP_HYP_ALLOC_SELFTEST, req->mem.nr_pages);
 		break;
 	case PKVM_HYP_REQ_IOMMU_ALLOC:
+		/* A vCPU asks for the pvIOMMU of its VM, not for the host pool. */
+		if (vcpu) {
+			ret = pkvm_iommu_guest_alloc_mc(&vcpu->arch.iommu_mc,
+							req->mem.nr_pages << PAGE_SHIFT, 1);
+			break;
+		}
 		gfp = arg ? *(gfp_t *)arg : GFP_KERNEL;
 		ret = pkvm_hyp_topup_gfp(PKVM_TOPUP_HYP_IOMMU, 1,
 					 req->mem.nr_pages << PAGE_SHIFT, gfp);

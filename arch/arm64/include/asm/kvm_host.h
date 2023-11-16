@@ -1100,6 +1100,9 @@ struct kvm_vcpu_arch {
 	/* Pages to top-up the pKVM/EL2 guest stage-2 pool */
 	struct kvm_hyp_memcache stage2_mc;
 
+	/* mem cache for pvIOMMU usage in guests. */
+	struct kvm_hyp_memcache iommu_mc;
+
 	/* To be read on ARM_EXCEPTION_PKVM_HYP_REQ */
 	struct pkvm_hyp_req pkvm_hyp_req;
 
@@ -2003,6 +2006,9 @@ size_t pkvm_iommu_map_sg(pkvm_handle_t domain_id, struct pkvm_iommu_sg *sg,
 			 unsigned long iova, unsigned int nent,
 			 unsigned int prot, gfp_t gfp);
 
+int pkvm_iommu_guest_alloc_mc(struct kvm_hyp_memcache *mc, u32 pgsize, u32 nr_pages);
+void pkvm_iommu_guest_free_mc(struct kvm_hyp_memcache *mc);
+
 int pkvm_iommu_device_num_ids(struct device *dev);
 int pkvm_iommu_device_id(struct device *dev, u32 idx,
 			 pkvm_handle_t *out_iommu, u32 *out_sid);
@@ -2041,4 +2047,13 @@ static inline void pkvm_iommu_sg_free(struct pkvm_iommu_sg *sg, unsigned int nen
 
 #define __KVM_HAVE_ARCH_ASSIGNED_DEVICE_GROUP
 
+static inline phys_addr_t kvm_host_pa(void *addr)
+{
+	return __pa(addr);
+}
+
+static inline void *kvm_host_va(phys_addr_t phys)
+{
+	return __va(phys);
+}
 #endif /* __ARM64_KVM_HOST_H__ */

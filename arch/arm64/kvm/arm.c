@@ -667,6 +667,7 @@ void kvm_arch_vcpu_destroy(struct kvm_vcpu *vcpu)
 		atomic64_sub(vcpu->arch.stage2_mc.nr_pages << PAGE_SHIFT,
 			     &vcpu->kvm->stat.protected_hyp_mem);
 		free_hyp_memcache(&vcpu->arch.stage2_mc);
+		pkvm_iommu_guest_free_mc(&vcpu->arch.iommu_mc);
 		if (vcpu->arch.kvm_hyp_sglist) {
 			kvm_unshare_hyp(vcpu->arch.kvm_hyp_sglist,
 					(void *)vcpu->arch.kvm_hyp_sglist + PAGE_SIZE);
