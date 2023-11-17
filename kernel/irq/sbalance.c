@@ -337,6 +337,36 @@ unlock:
 	}
 }
 
+struct process_timer {
+	struct timer_list timer;
+	struct task_struct *task;
+};
+
+static void process_timeout(struct timer_list *t)
+{
+	struct process_timer *timeout = timer_container_of(timeout, t, timer);
+
+	wake_up_process(timeout->task);
+}
+
+static void sbalance_wait(long poll_jiffies)
+{
+	struct process_timer timer;
+
+	/*
+	 * Open code a freezable wait in order to make the timer deferrable,
+	 * so that it does not kick CPUs out of idle.
+	 */
+	__set_current_state(TASK_IDLE | TASK_FREEZABLE);
+	timer.task = current;
+	timer_setup_on_stack(&timer.timer, process_timeout, TIMER_DEFERRABLE);
+	timer.timer.expires = jiffies + poll_jiffies;
+	add_timer(&timer.timer);
+	schedule();
+	timer_delete_sync(&timer.timer);
+	timer_destroy_on_stack(&timer.timer);
+}
+
 static int __noreturn sbalance_thread(void *data)
 {
 	long poll_jiffies = msecs_to_jiffies(POLL_MS);
@@ -356,8 +386,7 @@ static int __noreturn sbalance_thread(void *data)
 
 	set_freezable();
 	while (1) {
-		set_current_state(TASK_IDLE | TASK_FREEZABLE);
-		schedule_timeout(poll_jiffies);
+		sbalance_wait(poll_jiffies);
 		balance_irqs();
 	}
 }
