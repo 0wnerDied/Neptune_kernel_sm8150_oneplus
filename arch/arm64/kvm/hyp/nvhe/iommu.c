@@ -30,6 +30,11 @@ static size_t nr_drivers;
 static struct pkvm_iommu_ops *pkvm_iommu_drivers[KVM_IOMMU_MAX_DRV];
 
 static struct hyp_pool iommu_pages_pool_atomic;
+
+/* Hypervisor is non-preemptable, so cur_context can be per cpu. */
+DEFINE_PER_CPU(struct pkvm_hyp_vm *, __cur_context);
+#define cur_context (*this_cpu_ptr(&__cur_context))
+
 /*
  * Filled by the host on request, see refill_hyp_pool(). The size only bounds
  * the order: 6.
@@ -334,7 +339,12 @@ static struct pkvm_hyp_vcpu *__get_vcpu(void)
 	return vcpu ? container_of(vcpu, struct pkvm_hyp_vcpu, vcpu) : NULL;
 }
 
-/* Returns the VM of the current running vcpu, or NULL for the host. */
+/*
+ * Returns current context, that also include teardown of a VM, this is needed
+ * as the core hypervisor can free guest domains after a guest dies.
+ * However the teardown has to be done from the VM context so the memory go
+ * back to the correct pool.
+ */
 static struct pkvm_hyp_vm *__get_vm(void)
 {
 	struct pkvm_hyp_vcpu *hyp_vcpu = __get_vcpu();
@@ -342,17 +352,21 @@ static struct pkvm_hyp_vm *__get_vm(void)
 	if (hyp_vcpu)
 		return pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
 
-	return NULL;
+	/* Maybe guest is not loaded but we are in teardown context. */
+	return cur_context;
 }
 
 /*
  * The request the host reads back: the one of the running vCPU, or the one of
- * this CPU for a host hypercall.
+ * this CPU for a host hypercall. NULL in a teardown context: no vCPU exit
+ * follows that could serve a request.
  */
 static struct pkvm_hyp_req *__get_hyp_req(struct pkvm_hyp_vcpu *hyp_vcpu)
 {
 	if (hyp_vcpu)
 		return &hyp_vcpu->host_vcpu->arch.pkvm_hyp_req;
+	if (cur_context)
+		return NULL;
 	return this_cpu_ptr(&host_hyp_reqs);
 }
 
@@ -365,8 +379,10 @@ static void *__pkvm_iommu_alloc_pages(struct hyp_pool *pool, u8 order)
 	if (p)
 		return p;
 
-	req->type = PKVM_HYP_REQ_IOMMU_ALLOC;
-	req->mem.nr_pages = 1 << order;
+	if (req) {
+		req->type = PKVM_HYP_REQ_IOMMU_ALLOC;
+		req->mem.nr_pages = 1 << order;
+	}
 	return NULL;
 }
 
@@ -759,6 +775,9 @@ int pkvm_iommu_request_hyp_alloc(void)
 
 	if (!nr_pages)
 		return -ENOENT;
+
+	if (!req)
+		return -EINVAL;
 
 	if (req->type != PKVM_HYP_NO_REQ)
 		return -EBUSY;
