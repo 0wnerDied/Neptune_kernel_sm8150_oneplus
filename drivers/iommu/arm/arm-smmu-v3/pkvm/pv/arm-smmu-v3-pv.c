@@ -1706,6 +1706,17 @@ out_reclaim_smmu:
 	return ret;
 }
 
+static int smmu_id_to_token(pkvm_handle_t smmu_id, u64 *out_token)
+{
+	struct hyp_arm_smmu_v3_device_pv *smmu = smmu_id_to_ptr(smmu_id);
+
+	if (!smmu)
+		return -EINVAL;
+
+	*out_token = smmu->common.mmio_addr;
+	return 0;
+}
+
 #ifdef MODULE
 int smmu_init_hyp_module(const struct pkvm_module_ops *ops)
 {
@@ -1732,4 +1743,5 @@ struct pkvm_iommu_ops smmu_pv_ops = {
 	.dabt_handler			= smmu_dabt_handler,
 	.set_identity			= smmu_set_identity,
 	.dev_block_dma			= smmu_dev_block_dma,
+	.get_iommu_token_by_id		= smmu_id_to_token,
 };

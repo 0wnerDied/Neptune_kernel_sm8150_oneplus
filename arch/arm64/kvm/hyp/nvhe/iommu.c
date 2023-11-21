@@ -952,3 +952,12 @@ int pkvm_iommu_unuse_dma(u64 phys_addr, size_t size)
 {
 	return __pkvm_unuse_dma(phys_addr, size, __get_vm());
 }
+
+int pkvm_iommu_id_to_token(pkvm_handle_t id, u64 *out_token)
+{
+	struct pkvm_iommu_ops *pkvm_iommu_ops = get_drv(pviommu_drv_id);
+
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->get_iommu_token_by_id)
+		return -ENODEV;
+	return pkvm_iommu_ops->get_iommu_token_by_id(id, out_token);
+}
