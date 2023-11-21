@@ -463,6 +463,13 @@ static int domain_get(struct kvm_hyp_iommu_domain *domain)
 	int refs = atomic_read_acquire(&domain->refs);
 	struct pkvm_hyp_vm *vm = __get_vm();
 
+	/*
+	 * The host has the lower half of the IDs. A reference it takes on a
+	 * guest domain races with pkvm_iommu_force_free_domain().
+	 */
+	if (!vm && domain - pkvm_iommu_domains >= KVM_IOMMU_MAX_HOST_DOMAINS)
+		return -EPERM;
+
 	do {
 		if (refs <= 0 || refs == INT_MAX)
 			return -EINVAL;
@@ -564,6 +571,33 @@ int pkvm_iommu_free_domain(pkvm_handle_t domain_id)
 	memset(domain, 0, sizeof(*domain));
 out_unlock:
 	hyp_spin_unlock(&pkvm_iommu_domain_lock);
+
+	return ret;
+}
+
+int pkvm_iommu_force_free_domain(pkvm_handle_t domain_id, struct pkvm_hyp_vm *vm)
+{
+	struct kvm_hyp_iommu_domain *domain = handle_to_domain(domain_id);
+	struct pkvm_iommu_ops *pkvm_iommu_ops;
+	int ret = 0;
+
+	BUG_ON(!domain);
+	cur_context = vm;
+
+	hyp_spin_lock(&pkvm_iommu_domain_lock);
+	pkvm_iommu_ops = domain->driver;
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->free_domain) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+
+	atomic_set(&domain->refs, 0);
+	pkvm_iommu_ops->free_domain(domain);
+	memset(domain, 0, sizeof(*domain));
+
+out_unlock:
+	hyp_spin_unlock(&pkvm_iommu_domain_lock);
+	cur_context = NULL;
 
 	return ret;
 }

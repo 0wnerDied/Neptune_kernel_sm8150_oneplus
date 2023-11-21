@@ -441,6 +441,21 @@ static bool pkvm_guest_iommu_unmap(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_cod
 	return true;
 }
 
+void pkvm_iommu_teardown_guest_domains(struct pkvm_hyp_vm *hyp_vm)
+{
+	struct pviommu_guest_domain *guest_domain, *temp;
+
+	hyp_spin_lock(&pviommu_guest_domain_lock);
+	list_for_each_entry_safe(guest_domain, temp, &hyp_vm->domains, list) {
+		if (guest_domain->allocated)
+			pkvm_iommu_force_free_domain(guest_domain->id, hyp_vm);
+		pkvm_guest_iommu_free_id(guest_domain->id);
+		list_del(&guest_domain->list);
+		hyp_free(guest_domain);
+	}
+	hyp_spin_unlock(&pviommu_guest_domain_lock);
+}
+
 bool kvm_handle_pviommu_hvc(struct kvm_vcpu *vcpu, u64 *exit_code)
 {
 	u64 iommu_op = smccc_get_arg1(vcpu);

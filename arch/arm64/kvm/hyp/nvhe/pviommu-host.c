@@ -3,6 +3,7 @@
  * Copyright (C) 2023 Google LLC
  * Author: Mostafa Saleh <smostafa@google.com>
  */
+#include <nvhe/pviommu.h>
 #include <nvhe/pviommu-host.h>
 
 struct pviommu_host pviommus[MAX_NR_PVIOMMU];
@@ -145,6 +146,8 @@ void pkvm_pviommu_teardown(struct pkvm_hyp_vm *hyp_vm)
 			ph->nr_entries = 0;
 		}
 	}
+
+	pkvm_iommu_teardown_guest_domains(hyp_vm);
 	hyp_spin_unlock(&host_pviommu_lock);
 }
 

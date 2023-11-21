@@ -12,6 +12,7 @@
  * @refs is 0 when free, 1 once allocated, plus one per attached device.
  */
 struct pkvm_iommu_ops;
+struct pkvm_hyp_vm;
 
 struct kvm_hyp_iommu_domain {
 	atomic_t		refs;
@@ -23,6 +24,8 @@ struct kvm_hyp_iommu_domain {
 };
 
 int pkvm_iommu_dev_block_dma(pkvm_handle_t iommu_id, u32 endpoint_id, bool host_to_guest);
+
+int pkvm_iommu_force_free_domain(pkvm_handle_t domain_id, struct pkvm_hyp_vm *vm);
 
 struct pkvm_iommu_ops {
 	int (*init)(pkvm_handle_t drv_id);
