@@ -6,6 +6,7 @@
 #include <linux/of_platform.h>
 #include <linux/arm-smccc.h>
 #include <linux/iommu.h>
+#include <linux/maple_tree.h>
 #include <linux/pci.h>
 #include <linux/platform_device.h>
 
@@ -14,6 +15,7 @@ static unsigned long pgsize_bitmap;
 struct pviommu_domain {
 	struct iommu_domain		domain;
 	unsigned long			id; /* pKVM domain ID. */
+	struct maple_tree		mappings; /* IOVA -> IPA */
 };
 
 struct pviommu {
@@ -64,6 +66,81 @@ static u64 __linux_prot_smccc(int iommu_prot)
 	return prot;
 }
 
+/*
+ * Ranges are inclusive for all functions.
+ * Map, unmap and iova_to_phys run in any context: the tree lock is taken with
+ * interrupts off and the allocations under it do not sleep.
+ */
+static int pviommu_domain_insert_map(struct pviommu_domain *pv_domain,
+				     u64 start, u64 end, u64 val, gfp_t gfp)
+{
+	MA_STATE(mas, &pv_domain->mappings, start, end);
+	unsigned long flags;
+	int ret;
+
+	if (end < start)
+		return 0;
+
+	mas_lock_irqsave(&mas, flags);
+	ret = mas_store_gfp(&mas, xa_mk_value(val), gfp & ~__GFP_DIRECT_RECLAIM);
+	mas_unlock_irqrestore(&mas, flags);
+
+	return ret;
+}
+
+static void pviommu_domain_remove_map(struct pviommu_domain *pv_domain,
+				      u64 start, u64 end)
+{
+	MA_STATE(mas, &pv_domain->mappings, end, end);
+	unsigned long flags;
+	void *entry;
+
+	mas_lock_irqsave(&mas, flags);
+	/*
+	 * An entry holds the address of its first IOVA: the part of the last
+	 * entry that stays above the range needs a new value.
+	 */
+	entry = mas_walk(&mas);
+	if (xa_is_value(entry) && mas.last > end) {
+		u64 val = xa_to_value(entry) + end + 1 - mas.index;
+
+		mas_set_range(&mas, end + 1, mas.last);
+		if (mas_store_gfp(&mas, xa_mk_value(val), GFP_ATOMIC))
+			goto out_unlock;
+	}
+
+	/* Range can cover multiple entries. */
+	mas_set_range(&mas, start, end);
+	mas_store_gfp(&mas, NULL, GFP_ATOMIC);
+out_unlock:
+	mas_unlock_irqrestore(&mas, flags);
+}
+
+static u64 pviommu_domain_find(struct pviommu_domain *pv_domain, u64 key)
+{
+	MA_STATE(mas, &pv_domain->mappings, key, key);
+	unsigned long flags;
+	void *entry;
+	u64 val = 0;
+
+	mas_lock_irqsave(&mas, flags);
+	entry = mas_find(&mas, key);
+	if (xa_is_value(entry))
+		val = (key - mas.index) + (u64)xa_to_value(entry);
+	mas_unlock_irqrestore(&mas, flags);
+
+	return val;
+}
+
+static void pviommu_domain_destroy_maps(struct pviommu_domain *pv_domain)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&pv_domain->mappings.ma_lock, flags);
+	__mt_destroy(&pv_domain->mappings);
+	spin_unlock_irqrestore(&pv_domain->mappings.ma_lock, flags);
+}
+
 static int pviommu_map_pages(struct iommu_domain *domain, unsigned long iova,
 			     phys_addr_t paddr, size_t pgsize, size_t pgcount,
 			     int prot, gfp_t gfp, size_t *mapped)
@@ -71,6 +148,7 @@ static int pviommu_map_pages(struct iommu_domain *domain, unsigned long iova,
 	struct pviommu_domain *pv_domain = container_of(domain, struct pviommu_domain, domain);
 	struct arm_smccc_res res;
 	size_t requested_size = pgsize * pgcount, cur_mapped;
+	int ret;
 
 	*mapped = 0;
 	while (*mapped < requested_size) {
@@ -79,11 +157,20 @@ static int pviommu_map_pages(struct iommu_domain *domain, unsigned long iova,
 				  paddr, requested_size - *mapped, __linux_prot_smccc(prot), &res);
 		cur_mapped = res.a1;
 		*mapped += cur_mapped;
-		if (res.a0 != SMCCC_RET_SUCCESS)
-			break;
 		iova += cur_mapped;
 		paddr += cur_mapped;
+		if (res.a0 != SMCCC_RET_SUCCESS)
+			break;
 	}
+
+	if (*mapped) {
+		ret = pviommu_domain_insert_map(pv_domain, iova - *mapped, iova - 1,
+						paddr - *mapped, gfp);
+		/* The core unmaps what was mapped. */
+		if (ret)
+			return ret;
+	}
+
 	return smccc_to_linux_ret(res.a0);
 }
 
@@ -101,16 +188,22 @@ static size_t pviommu_unmap_pages(struct iommu_domain *domain, unsigned long iov
 				  requested_size - total_unmapped, 0, 0, &res);
 		unmapped = res.a1;
 		total_unmapped += unmapped;
+		iova += unmapped;
 		if (res.a0 != SMCCC_RET_SUCCESS)
 			break;
-		iova += unmapped;
 	}
+
+	if (total_unmapped)
+		pviommu_domain_remove_map(pv_domain, iova - total_unmapped, iova - 1);
+
 	return total_unmapped;
 }
 
 static phys_addr_t pviommu_iova_to_phys(struct iommu_domain *domain, dma_addr_t iova)
 {
-	return 0;
+	struct pviommu_domain *pv_domain = container_of(domain, struct pviommu_domain, domain);
+
+	return pviommu_domain_find(pv_domain, iova);
 }
 
 static void pviommu_domain_free(struct iommu_domain *domain)
@@ -122,6 +215,8 @@ static void pviommu_domain_free(struct iommu_domain *domain)
 			  KVM_PVIOMMU_OP_FREE_DOMAIN, pv_domain->id, 0, 0, 0, 0, &res);
 	if (res.a0 != SMCCC_RET_SUCCESS)
 		pr_err("Failed to free domain %ld\n", res.a0);
+
+	pviommu_domain_destroy_maps(pv_domain);
 	kfree(pv_domain);
 }
 
@@ -206,6 +301,8 @@ static struct iommu_domain *pviommu_domain_alloc_paging(struct device *dev)
 	pv_domain = kzalloc(sizeof(*pv_domain), GFP_KERNEL);
 	if (!pv_domain)
 		return ERR_PTR(-ENOMEM);
+
+	mt_init(&pv_domain->mappings);
 
 	arm_smccc_1_1_hvc(ARM_SMCCC_VENDOR_HYP_KVM_PVIOMMU_OP_FUNC_ID,
 			  KVM_PVIOMMU_OP_ALLOC_DOMAIN, 0, 0, 0, 0, 0, &res);
