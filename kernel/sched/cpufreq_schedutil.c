@@ -225,7 +225,9 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 				  unsigned long util, unsigned long max)
 {
 	struct cpufreq_policy *policy = sg_policy->policy;
-	unsigned int freq;
+	unsigned int freq, l_freq, h_freq;
+	unsigned int min_freq, max_freq;
+	int idx;
 
 	freq = get_capacity_ref_freq(policy);
 	freq = map_util_freq(util, freq, max);
@@ -234,7 +236,29 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 		return sg_policy->next_freq;
 
 	sg_policy->cached_raw_freq = freq;
-	return cpufreq_driver_resolve_freq(policy, freq);
+	l_freq = cpufreq_driver_resolve_freq(policy, freq);
+	if (!policy->freq_table)
+		return l_freq;
+
+	min_freq = READ_ONCE(policy->min);
+	max_freq = READ_ONCE(policy->max);
+	if (unlikely(min_freq > max_freq))
+		min_freq = max_freq;
+
+	idx = cpufreq_frequency_table_target(policy, freq, min_freq, max_freq,
+					     CPUFREQ_RELATION_H);
+	if (!cpufreq_is_in_limits(policy, min_freq, max_freq, idx))
+		return l_freq;
+
+	h_freq = policy->freq_table[idx].frequency;
+	if (l_freq > h_freq && l_freq != min_freq && freq >= h_freq &&
+	    mult_frac(100, freq - h_freq, l_freq - h_freq) < 20) {
+		policy->cached_target_freq = h_freq;
+		policy->cached_resolved_idx = idx;
+		return h_freq;
+	}
+
+	return l_freq;
 }
 
 unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
