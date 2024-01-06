@@ -190,7 +190,14 @@ void __drm_puts_coredump(struct drm_printer *p, const char *str);
 void __drm_printfn_seq_file(struct drm_printer *p, struct va_format *vaf);
 void __drm_puts_seq_file(struct drm_printer *p, const char *str);
 void __drm_printfn_info(struct drm_printer *p, struct va_format *vaf);
+#ifdef CONFIG_DRM_DEBUG_PRINT
 void __drm_printfn_dbg(struct drm_printer *p, struct va_format *vaf);
+#else
+static inline
+void __drm_printfn_dbg(struct drm_printer *p, struct va_format *vaf)
+{
+}
+#endif
 void __drm_printfn_err(struct drm_printer *p, struct va_format *vaf);
 void __drm_printfn_line(struct drm_printer *p, struct va_format *vaf);
 
@@ -508,9 +515,17 @@ __printf(3, 4)
 void drm_dev_printk(const struct device *dev, const char *level,
 		    const char *format, ...);
 struct _ddebug;
+#ifdef CONFIG_DRM_DEBUG_PRINT
 __printf(4, 5)
 void __drm_dev_dbg(struct _ddebug *desc, const struct device *dev,
 		   enum drm_debug_category category, const char *format, ...);
+#else
+static inline __printf(4, 5)
+void __drm_dev_dbg(struct _ddebug *desc, const struct device *dev,
+		   enum drm_debug_category category, const char *format, ...)
+{
+}
+#endif
 
 /**
  * DRM_DEV_ERROR() - Error output.
