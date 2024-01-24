@@ -1,16 +1,15 @@
-// SPDX-License-Identifier: GPL-2.0-only
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (C) 2025 Google LLC
- * Author: Vincent Donnefort <vdonnefort@google.com>
+ * Copyright (C) 2022 Google LLC.
+ * Author: Quentin Perret <qperret@google.com>
  */
 
 #include <nvhe/mm.h>
-#include <nvhe/trace.h>
+#include <nvhe/trace/trace.h>
 
 #include <asm/kvm_hypevents.h>
 
-#include <nvhe/define_events.h>
-#include <nvhe/mm.h>
+#include <nvhe/trace/define_events.h>
 
 #include <nvhe/spinlock.h>
 

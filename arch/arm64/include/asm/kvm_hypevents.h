@@ -8,7 +8,7 @@
 #ifdef __KVM_NVHE_HYPERVISOR__
 #include <asm/kvm_hyp.h>
 
-#include <nvhe/trace.h>
+#include <nvhe/trace/trace.h>
 #endif
 
 #ifndef __HYP_ENTER_EXIT_REASON
