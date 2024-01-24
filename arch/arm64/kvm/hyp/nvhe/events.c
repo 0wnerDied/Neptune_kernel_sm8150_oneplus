@@ -10,6 +10,9 @@
 #include <asm/kvm_hypevents.h>
 
 #include <nvhe/define_events.h>
+#include <nvhe/mm.h>
+
+#include <nvhe/spinlock.h>
 
 /*
  * The hyp_printk event is not declared with HYP_EVENT in kvm_hypevents.h,
@@ -17,17 +20,98 @@
  */
 HYP_EVENT(hyp_printk, 0, 0, 0, 0);
 
-int __tracing_enable_event(unsigned short id, bool enable)
+#define MAX_EVENT_ID_MOD 128
+
+static atomic_t num_event_id_mod = ATOMIC_INIT(0);
+static DEFINE_HYP_SPINLOCK(event_id_mod_lock);
+static struct {
+	struct hyp_event_id	*start;
+	struct hyp_event_id	*end;
+} event_id_mod[MAX_EVENT_ID_MOD];
+
+static void hyp_set_key(atomic_t *key, int val)
+{
+	atomic_t *__key = hyp_fixmap_map(pkvm_private_va_range_pa(key));
+
+	atomic_set(__key, val);
+	hyp_fixmap_unmap();
+}
+
+static bool __try_set_event(unsigned short id, bool enable,
+			    struct hyp_event_id *event_id,
+			    struct hyp_event_id *end)
+{
+	for (; event_id < end; event_id++) {
+		if (event_id->id == id) {
+			hyp_set_key(&event_id->enabled, enable);
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static bool try_set_event(unsigned short id, bool enable)
 {
 	struct hyp_event_id *event_id = &__hyp_event_ids_start[id];
-	atomic_t *enabled;
 
-	if (event_id >= __hyp_event_ids_end)
-		return -EINVAL;
+	if (event_id < __hyp_event_ids_end) {
+		hyp_set_key(&event_id->enabled, enable);
+		return true;
+	}
 
-	enabled = hyp_fixmap_map(__hyp_pa(&event_id->enabled));
-	atomic_set(enabled, enable);
-	hyp_fixmap_unmap();
+	return false;
+}
 
-	return 0;
+static bool try_set_mod_event(unsigned short id, bool enable)
+{
+	int i, nr_mod;
+
+	/*
+	 * Order access between num_event_id_mod and event_id_mod.
+	 * Paired with register_hyp_event_ids()
+	 */
+	nr_mod = atomic_read_acquire(&num_event_id_mod);
+
+	for (i = 0; i < nr_mod; i++) {
+		if (__try_set_event(id, enable, event_id_mod[i].start,
+				    event_id_mod[i].end))
+			return true;
+	}
+
+	return false;
+}
+
+int register_hyp_event_ids(unsigned long start, unsigned long end)
+{
+	int mod, ret = -ENOMEM;
+
+	hyp_spin_lock(&event_id_mod_lock);
+
+	mod = atomic_read(&num_event_id_mod);
+	if (mod < MAX_EVENT_ID_MOD) {
+		event_id_mod[mod].start = (struct hyp_event_id *)start;
+		event_id_mod[mod].end = (struct hyp_event_id *)end;
+		/*
+		 * Order access between num_event_id_mod and event_id_mod.
+		 * Paired with try_set_mod_event()
+		 */
+		atomic_set_release(&num_event_id_mod, mod + 1);
+		ret = 0;
+	}
+
+	hyp_spin_unlock(&event_id_mod_lock);
+
+	return ret;
+}
+
+int __tracing_enable_event(unsigned short id, bool enable)
+{
+	if (try_set_event(id, enable))
+		return 0;
+
+	if (try_set_mod_event(id, enable))
+		return 0;
+
+	return -EINVAL;
 }

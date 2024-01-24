@@ -514,18 +514,33 @@ static void __hyp_trace_printk(struct remote_event_format_hyp_printk *entry, str
 		trace_seq_putc(seq, '\n');
 }
 
-static void __init hyp_trace_init_events(void)
+static struct trace_remote *hyp_trace_remote;
+
+static int hyp_event_table_init(struct remote_event *event,
+				struct hyp_event_id *hyp_event_id, int nr_events)
 {
-	struct hyp_event_id *hyp_event_id = __hyp_event_ids_start;
-	struct remote_event *event = __hyp_events_start;
-	int id = 0;
+	struct remote_event *end = event + nr_events;
+	static unsigned int last_event_id;
 
-	/* Events on both sides hypervisor are sorted */
-	for (; event < __hyp_events_end; event++, hyp_event_id++, id++)
-		event->id = hyp_event_id->id = id;
+	for (; event < end; event++, hyp_event_id++, last_event_id++)
+		event->id = hyp_event_id->id = last_event_id;
 
-	WARN(__hyp_string_fmts_end - __hyp_string_fmts_start > U16_MAX + 1,
-	     "Too many trace_hyp_printk() callsites\n");
+	return 0;
+}
+
+int hyp_trace_init_mod_events(struct remote_event *event,
+			      struct hyp_event_id *hyp_event_id, int nr_events)
+{
+	int ret;
+
+	ret = hyp_event_table_init(event, hyp_event_id, nr_events);
+	if (ret)
+		return ret;
+
+	if (!hyp_trace_remote)
+		return -ENODEV;
+
+	return trace_remote_register_events(hyp_trace_remote, event, nr_events);
 }
 
 int __init kvm_hyp_trace_init(void)
@@ -546,10 +561,15 @@ int __init kvm_hyp_trace_init(void)
 		}
 	}
 
-	hyp_trace_init_events();
+	WARN(__hyp_string_fmts_end - __hyp_string_fmts_start > U16_MAX + 1,
+	     "Too many trace_hyp_printk() callsites\n");
 
-	return PTR_ERR_OR_ZERO(trace_remote_register("hypervisor",
-						     &trace_remote_callbacks,
-						     &trace_buffer, __hyp_events_start,
-						     __hyp_events_end - __hyp_events_start));
+	hyp_event_table_init(__hyp_events_start, __hyp_event_ids_start,
+			     __hyp_events_end - __hyp_events_start);
+
+	hyp_trace_remote = trace_remote_register("hypervisor",
+						 &trace_remote_callbacks,
+						 &trace_buffer, __hyp_events_start,
+						 __hyp_events_end - __hyp_events_start);
+	return PTR_ERR_OR_ZERO(hyp_trace_remote);
 }

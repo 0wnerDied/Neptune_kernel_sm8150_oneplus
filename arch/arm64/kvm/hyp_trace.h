@@ -3,9 +3,20 @@
 #ifndef __ARM64_KVM_HYP_TRACE_H__
 #define __ARM64_KVM_HYP_TRACE_H__
 
+struct remote_event;
+struct hyp_event_id;
+
 #ifdef CONFIG_NVHE_EL2_TRACING
 int kvm_hyp_trace_init(void);
+int hyp_trace_init_mod_events(struct remote_event *event,
+			      struct hyp_event_id *event_id, int nr_events);
 #else
 static inline int kvm_hyp_trace_init(void) { return 0; }
+static inline int
+hyp_trace_init_mod_events(struct remote_event *event,
+			  struct hyp_event_id *event_id, int nr_events)
+{
+	return 0;
+}
 #endif
 #endif

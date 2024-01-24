@@ -46,6 +46,7 @@ static inline pid_t __tracing_get_vcpu_pid(struct kvm_cpu_context *host_ctxt)
 
 void *tracing_reserve_entry(unsigned long length);
 void tracing_commit_entry(void);
+int register_hyp_event_ids(unsigned long start, unsigned long end);
 
 /*
  * The trace_hyp_printk boilerplate is too fiddly to be declared with
@@ -121,6 +122,10 @@ int __tracing_enable_event(unsigned short id, bool enable);
 #else
 static inline void *tracing_reserve_entry(unsigned long length) { return NULL; }
 static inline void tracing_commit_entry(void) { }
+static inline int register_hyp_event_ids(unsigned long start, unsigned long end)
+{
+	return -ENODEV;
+}
 #define HYP_EVENT(__name, __proto, __struct, __assign, __printk)      \
 	static inline void trace_##__name(__proto) {}
 #define REMOTE_EVENT_CUSTOM_PRINTK(...)
