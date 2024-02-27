@@ -721,22 +721,26 @@ int pkvm_check_host_ownership(void)
 static void *admit_host_page(void *arg, unsigned long order)
 {
 	struct kvm_hyp_memcache *host_mc = arg;
-	unsigned long host_order;
+	unsigned long mc_order;
+	phys_addr_t p;
 
-	/* Only single pages are admitted from the host. */
-	if (!host_mc->nr_pages || order)
+	if (!host_mc->nr_pages)
 		return NULL;
 
+	if (FIELD_GET(~PAGE_MASK, host_mc->head) != order)
+		return NULL;
+
+	p = host_mc->head & PAGE_MASK;
 	/*
 	 * The host still owns the pages in its memcache, so we need to go
 	 * through a full host-to-hyp donation cycle to change it. Fortunately,
 	 * __pkvm_host_donate_hyp() takes care of races for us, so if it
 	 * succeeds we're good to go.
 	 */
-	if (__pkvm_host_donate_hyp(hyp_phys_to_pfn(host_mc->head), 1))
+	if (__pkvm_host_donate_hyp(hyp_phys_to_pfn(p), 1 << order))
 		return NULL;
 
-	return pop_hyp_memcache(host_mc, hyp_phys_to_virt, &host_order);
+	return pop_hyp_memcache(host_mc, hyp_phys_to_virt, &mc_order);
 }
 
 /* Refill our local memcache by popping pages from the one provided by the host. */
@@ -751,4 +755,69 @@ int refill_memcache(struct kvm_hyp_memcache *mc, unsigned long min_pages,
 	*host_mc = tmp;
 
 	return ret;
+}
+
+/* The host passed a mc, fill a pool with the pages in it. */
+int refill_hyp_pool(struct hyp_pool *pool, struct kvm_hyp_memcache *host_mc)
+{
+	struct kvm_hyp_memcache tmp = *host_mc;
+	unsigned long order;
+	void *p;
+
+	while (tmp.nr_pages) {
+		order = FIELD_GET(~PAGE_MASK, tmp.head);
+		if (order > pool->max_order ||
+		    !IS_ALIGNED(tmp.head & PAGE_MASK, PAGE_SIZE << order))
+			return -EINVAL;
+
+		p = admit_host_page(&tmp, order);
+		if (!p)
+			return -EINVAL;
+		*host_mc = tmp;
+
+		hyp_virt_to_page(p)->order = order;
+		hyp_set_page_refcounted(hyp_virt_to_page(p));
+		hyp_put_page(pool, p);
+	}
+
+	return 0;
+}
+
+/*
+ * Remove target pages from the pool and put them in a memcache,
+ * so the host can reclaim them.
+ */
+int reclaim_hyp_pool(struct hyp_pool *pool, struct kvm_hyp_memcache *host_mc,
+		     int nr_pages)
+{
+	struct hyp_page *page;
+	u8 order;
+	void *p;
+
+	while (nr_pages > 0) {
+		p = hyp_alloc_pages(pool, 0);
+		if (!p)
+			return -ENOMEM;
+
+		page = hyp_virt_to_page(p);
+
+		order = page->order;
+		nr_pages -= (1 << order);
+
+		/*
+		 * For a compound page all the tail pages should normally
+		 * have page->order == HYP_NO_ORDER which would need to be
+		 * cleared one by one. But in this instance, the order 0
+		 * allocation above can only return an _external_ compound
+		 * page which is in fact ignored by the buddy logic, and the
+		 * tail pages are never touched.
+		 */
+		page->refcount = 0;
+		page->order = 0;
+
+		push_hyp_memcache(host_mc, p, hyp_virt_to_phys, order);
+		WARN_ON(__pkvm_hyp_donate_host(hyp_virt_to_pfn(p), 1 << order));
+	}
+
+	return 0;
 }

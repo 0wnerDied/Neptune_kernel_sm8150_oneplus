@@ -388,21 +388,11 @@ void kvm_guest_destroy_stage2(struct pkvm_hyp_vm *vm)
 
 void reclaim_pgtable_pages(struct pkvm_hyp_vm *vm, struct kvm_hyp_memcache *mc)
 {
-	struct hyp_page *page;
-	void *addr;
-
 	/* Dump all pgtable pages in the hyp_pool */
 	kvm_guest_destroy_stage2(vm);
 
 	/* Drain the hyp_pool into the memcache */
-	addr = hyp_alloc_pages(&vm->pool, 0);
-	while (addr) {
-		page = hyp_virt_to_page(addr);
-		page->refcount = 0;
-		push_hyp_memcache(mc, addr, hyp_virt_to_phys, 0);
-		WARN_ON(__pkvm_hyp_donate_host(hyp_virt_to_pfn(addr), 1));
-		addr = hyp_alloc_pages(&vm->pool, 0);
-	}
+	WARN_ON(reclaim_hyp_pool(&vm->pool, mc, INT_MAX) != -ENOMEM);
 }
 
 static enum pkvm_page_state guest_get_page_state(kvm_pte_t pte, u64 addr);
