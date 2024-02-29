@@ -1302,6 +1302,118 @@ unlock:
 	return ret;
 }
 
+struct guest_request_walker_data {
+	kvm_pte_t		pte_start;
+	u64			size;
+	u64			granule;
+	enum pkvm_page_state	desired_state;
+	int			max_ptes;
+};
+
+/*
+ * A run is one block, or physically contiguous last-level pages of one prot.
+ * Cap the pages at half a table: a PMD-aligned, PMD-sized run of pages would
+ * make the stage-2 map collapse the table into a block, which the host's
+ * pkvm_mappings tree does not see (guest_s2_free_unlinked_table()).
+ */
+#define GUEST_WALKER_DATA_INIT(__state)			\
+{							\
+	.size		= 0,				\
+	.desired_state	= __state,			\
+	.max_ptes	= 256,				\
+}
+
+static int guest_request_walker(const struct kvm_pgtable_visit_ctx *ctx,
+				enum kvm_pgtable_walk_flags visit)
+{
+	struct guest_request_walker_data *data = ctx->arg;
+	u64 granule = kvm_granule_size(ctx->level);
+	kvm_pte_t pte = *ctx->ptep;
+	enum pkvm_page_state state;
+
+	state = guest_get_page_state(pte, 0);
+	if (state != data->desired_state) {
+		/*
+		 * Commit the prefix instead: the -ENOENT re-fault in
+		 * pkvm_memshare_call() can only target the first page.
+		 */
+		if (data->size)
+			return -ERANGE;
+		if (state == PKVM_POISON)
+			return -EHWPOISON;
+		return (state == PKVM_NOPAGE) ? -ENOENT : -EPERM;
+	}
+
+	if (!data->size) {
+		/* The request starts or ends inside a block: split it first. */
+		if (!IS_ALIGNED(ctx->start, granule) || ctx->start + granule > ctx->end)
+			return -E2BIG;
+
+		data->pte_start = pte;
+		data->granule = granule;
+		data->size = granule;
+	} else {
+		if (ctx->level != KVM_PGTABLE_LAST_LEVEL ||
+		    kvm_pgtable_stage2_pte_prot(pte) != kvm_pgtable_stage2_pte_prot(data->pte_start) ||
+		    kvm_pte_to_phys(pte) != kvm_pte_to_phys(data->pte_start) + data->size)
+			return -ERANGE;
+
+		data->size += granule;
+	}
+
+	if (ctx->level != KVM_PGTABLE_LAST_LEVEL)
+		return -ERANGE;
+
+	return --data->max_ptes > 0 ? 0 : -ERANGE;
+}
+
+/*
+ * Clamp [ipa, ipa + *nr_pages) to the run the walker accepts, returning its
+ * first PTE and granule. -E2BIG: the first leaf is a block the request does
+ * not cover whole. -ENOENT / -EPERM / -EHWPOISON: the first page's state.
+ * -EINVAL / -EPERM: the run is not all memory of one region.
+ */
+static int __guest_request_page_transition(struct pkvm_hyp_vm *vm, u64 ipa, u64 *nr_pages,
+					   enum pkvm_page_state desired, kvm_pte_t *ptep,
+					   u64 *granule)
+{
+	struct guest_request_walker_data data = GUEST_WALKER_DATA_INIT(desired);
+	struct kvm_pgtable_walker walker = {
+		.cb	= guest_request_walker,
+		.flags	= KVM_PGTABLE_WALK_LEAF,
+		.arg	= &data,
+	};
+	u64 phys, size;
+	int ret;
+
+	if (check_shl_overflow(*nr_pages, PAGE_SHIFT, &size) || ipa + size < ipa)
+		return -EINVAL;
+
+	ret = kvm_pgtable_walk(&vm->pgt, ipa, size, &walker);
+	/*
+	 * -ERANGE with a run is the walker's clamp; the guest re-issues the
+	 * call for the rest. Without one it is the page-table walk's own
+	 * -ERANGE for an IPA outside the guest's IPA space.
+	 */
+	if (ret == -ERANGE && data.size)
+		ret = 0;
+	if (ret)
+		return ret;
+	if (!data.size)
+		return -EINVAL;
+
+	phys = kvm_pte_to_phys(data.pte_start);
+	ret = check_range_allowed_memory(phys, phys + data.size);
+	if (ret)
+		return ret;
+
+	*ptep = data.pte_start;
+	*granule = data.granule;
+	*nr_pages = data.size >> PAGE_SHIFT;
+
+	return 0;
+}
+
 int __pkvm_host_share_hyp(u64 pfn, u64 nr_pages)
 {
 	u64 phys = hyp_pfn_to_phys(pfn);
@@ -1331,39 +1443,33 @@ unlock:
 	return ret;
 }
 
-static int __guest_check_transition_size(u64 phys, u64 ipa, u64 nr_pages, u64 *size);
-
-int __pkvm_guest_share_host(struct pkvm_hyp_vcpu *vcpu, u64 gfn, u64 nr_pages)
+int __pkvm_guest_share_host(struct pkvm_hyp_vcpu *vcpu, u64 gfn, u64 nr_pages, u64 *nr_shared)
 {
 	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(vcpu);
-	u64 size, phys, ipa = hyp_pfn_to_phys(gfn);
+	u64 size, granule, phys, ipa = hyp_pfn_to_phys(gfn);
 	kvm_pte_t pte;
 	int ret;
-
-	ret = __guest_check_transition_size(0, ipa, nr_pages, &size);
-	if (ret)
-		return ret;
 
 	host_lock_component();
 	guest_lock_component(vm);
 
-	ret = get_valid_guest_pte(vm, ipa, size, &pte, &phys);
+	ret = __guest_request_page_transition(vm, ipa, &nr_pages, PKVM_PAGE_OWNED, &pte, &granule);
 	if (ret)
 		goto unlock;
 
-	ret = -EPERM;
-	if (pkvm_getstate(kvm_pgtable_stage2_pte_prot(pte)) != PKVM_PAGE_OWNED)
-		goto unlock;
-	if (__host_check_page_state_range(phys, size, PKVM_NOPAGE))
+	phys = kvm_pte_to_phys(pte);
+	size = nr_pages << PAGE_SHIFT;
+	ret = __host_check_page_state_range(phys, size, PKVM_NOPAGE);
+	if (ret)
 		goto unlock;
 
-	ret = 0;
 	WARN_ON(kvm_pgtable_stage2_map(&vm->pgt, ipa, size, phys,
 				       pkvm_mkstate(KVM_PGTABLE_PROT_RWX, PKVM_PAGE_SHARED_OWNED),
 				       &vcpu->vcpu.arch.stage2_mc, 0));
 	WARN_ON(__host_set_page_state_range(phys, size, PKVM_PAGE_SHARED_BORROWED));
 	WARN_ON(pkvm_iommu_host_stage2_idmap(phys, phys + size, PKVM_HOST_MEM_PROT));
-	psci_mem_protect_dec(size >> PAGE_SHIFT);
+	psci_mem_protect_dec(nr_pages);
+	*nr_shared = nr_pages;
 unlock:
 	guest_unlock_component(vm);
 	host_unlock_component();
@@ -1371,39 +1477,39 @@ unlock:
 	return ret;
 }
 
-int __pkvm_guest_unshare_host(struct pkvm_hyp_vcpu *vcpu, u64 gfn, u64 nr_pages)
+int __pkvm_guest_unshare_host(struct pkvm_hyp_vcpu *vcpu, u64 gfn, u64 nr_pages, u64 *nr_unshared)
 {
 	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(vcpu);
-	u64 size, meta, phys, ipa = hyp_pfn_to_phys(gfn);
+	u64 size, granule, phys, ipa = hyp_pfn_to_phys(gfn);
 	kvm_pte_t pte;
 	int ret;
-
-	ret = __guest_check_transition_size(0, ipa, nr_pages, &size);
-	if (ret)
-		return ret;
 
 	host_lock_component();
 	guest_lock_component(vm);
 
-	ret = get_valid_guest_pte(vm, ipa, size, &pte, &phys);
+	ret = __guest_request_page_transition(vm, ipa, &nr_pages, PKVM_PAGE_SHARED_OWNED, &pte,
+					      &granule);
 	if (ret)
 		goto unlock;
 
-	ret = -EPERM;
-	if (pkvm_getstate(kvm_pgtable_stage2_pte_prot(pte)) != PKVM_PAGE_SHARED_OWNED)
-		goto unlock;
-	if (__host_check_page_state_range(phys, size, PKVM_PAGE_SHARED_BORROWED))
+	phys = kvm_pte_to_phys(pte);
+	size = nr_pages << PAGE_SHIFT;
+	ret = __host_check_page_state_range(phys, size, PKVM_PAGE_SHARED_BORROWED);
+	if (ret)
 		goto unlock;
 
-	ret = 0;
-	meta = host_stage2_encode_gfn_meta(vm, gfn);
-	WARN_ON(host_stage2_set_owner_metadata_locked(phys, size,
-						      PKVM_ID_GUEST, meta,
-						      true, 0));
-	psci_mem_protect_inc(size >> PAGE_SHIFT);
+	/* The host owner PTE records (handle, gfn) per leaf for force-reclaim. */
+	for (u64 off = 0; off < size; off += granule) {
+		u64 meta = host_stage2_encode_gfn_meta(vm, gfn + (off >> PAGE_SHIFT));
+
+		WARN_ON(host_stage2_set_owner_metadata_locked(phys + off, granule, PKVM_ID_GUEST,
+							      meta, true, 0));
+	}
+	psci_mem_protect_inc(nr_pages);
 	WARN_ON(kvm_pgtable_stage2_map(&vm->pgt, ipa, size, phys,
 				       pkvm_mkstate(KVM_PGTABLE_PROT_RWX, PKVM_PAGE_OWNED),
 				       &vcpu->vcpu.arch.stage2_mc, 0));
+	*nr_unshared = nr_pages;
 unlock:
 	guest_unlock_component(vm);
 	host_unlock_component();
@@ -2331,7 +2437,9 @@ int __pkvm_host_split_guest(u64 gfn, u64 nr_pages, struct pkvm_hyp_vcpu *vcpu)
 		goto unlock;
 	}
 
-	ret = host_stage2_try(host_stage2_split_gfn_meta, phys, ipa, size, vm);
+	/* The host stage-2 has a (handle, gfn) annotation to split only for an owned block. */
+	if ((guest_get_page_state(pte, ipa) & ~PKVM_PAGE_RESTRICTED_PROT) == PKVM_PAGE_OWNED)
+		ret = host_stage2_try(host_stage2_split_gfn_meta, phys, ipa, size, vm);
 	if (ret) {
 		kvm_pgtable_stage2_free_unlinked(&vm->mm_ops, vm->pgt.pte_ops, table, level);
 		goto unlock;
@@ -2538,7 +2646,7 @@ int __pkvm_ownership_selftest(u64 pfn, u64 nr_pages, u64 pgtable_pfn,
 	enum kvm_pgtable_prot prot = KVM_PGTABLE_PROT_RWX;
 	struct pkvm_hyp_vcpu *vcpu;
 	struct pkvm_hyp_vm *vm;
-	u64 phys, size, gfn;
+	u64 phys, size, gfn, nr_shared;
 	void *virt;
 	int ret;
 
@@ -2679,8 +2787,8 @@ int __pkvm_ownership_selftest(u64 pfn, u64 nr_pages, u64 pgtable_pfn,
 
 	selftest_state.host = PKVM_PAGE_SHARED_BORROWED;
 	selftest_state.guest[0] = PKVM_PAGE_SHARED_OWNED;
-	assert_transition_res(0,	__pkvm_guest_share_host, vcpu, gfn, nr_pages);
-	assert_transition_res(-EPERM,	__pkvm_guest_share_host, vcpu, gfn, nr_pages);
+	assert_transition_res(0,	__pkvm_guest_share_host, vcpu, gfn, nr_pages, &nr_shared);
+	assert_transition_res(-EPERM,	__pkvm_guest_share_host, vcpu, gfn, nr_pages, &nr_shared);
 	assert_transition_res(-EPERM,	__pkvm_host_donate_guest, pfn, gfn, nr_pages, vcpu);
 	assert_transition_res(-EPERM,	__pkvm_host_donate_guest, pfn, gfn + nr_pages, nr_pages,
 								  vcpu);
@@ -2695,8 +2803,8 @@ int __pkvm_ownership_selftest(u64 pfn, u64 nr_pages, u64 pgtable_pfn,
 
 	selftest_state.host = PKVM_NOPAGE;
 	selftest_state.guest[0] = PKVM_PAGE_OWNED;
-	assert_transition_res(0,	__pkvm_guest_unshare_host, vcpu, gfn, nr_pages);
-	assert_transition_res(-EPERM,	__pkvm_guest_unshare_host, vcpu, gfn, nr_pages);
+	assert_transition_res(0,	__pkvm_guest_unshare_host, vcpu, gfn, nr_pages, &nr_shared);
+	assert_transition_res(-EPERM,	__pkvm_guest_unshare_host, vcpu, gfn, nr_pages, &nr_shared);
 	assert_transition_res(-EPERM,	__pkvm_host_donate_guest, pfn, gfn, nr_pages, vcpu);
 	assert_transition_res(-EPERM,	__pkvm_host_donate_guest, pfn, gfn + nr_pages, nr_pages,
 								  vcpu);
@@ -2714,8 +2822,8 @@ int __pkvm_ownership_selftest(u64 pfn, u64 nr_pages, u64 pgtable_pfn,
 	assert_transition_res(0,	__pkvm_host_force_reclaim_page_guest, phys);
 	assert_transition_res(-EPERM,	__pkvm_host_donate_guest, pfn, gfn, nr_pages, vcpu);
 	assert_transition_res(-EPERM,	__pkvm_host_share_guest, pfn, gfn, nr_pages, vcpu, prot);
-	assert_transition_res(-EHWPOISON, __pkvm_guest_share_host, vcpu, gfn, nr_pages);
-	assert_transition_res(-EHWPOISON, __pkvm_guest_unshare_host, vcpu, gfn, nr_pages);
+	assert_transition_res(-EHWPOISON, __pkvm_guest_share_host, vcpu, gfn, nr_pages, &nr_shared);
+	assert_transition_res(-EHWPOISON, __pkvm_guest_unshare_host, vcpu, gfn, nr_pages, &nr_shared);
 
 	selftest_state.host = PKVM_NOPAGE;
 	selftest_state.guest[1] = PKVM_PAGE_OWNED;
@@ -2737,16 +2845,55 @@ int __pkvm_ownership_selftest(u64 pfn, u64 nr_pages, u64 pgtable_pfn,
 		selftest_state.guest[1] = PKVM_PAGE_OWNED;
 		assert_transition_res(0,	__pkvm_host_donate_guest, pfn, gfn, nr_pages, vcpu);
 		assert_transition_res(-E2BIG,	__pkvm_host_reclaim_guest, gfn, 1, vm);
-		assert_transition_res(-E2BIG,	__pkvm_guest_share_host, vcpu, gfn, 1);
+		assert_transition_res(-E2BIG,	__pkvm_guest_share_host, vcpu, gfn, 1, &nr_shared);
 		assert_transition_res(0,	__pkvm_host_split_guest, gfn, nr_pages, vcpu);
 
 		assert_transition_res(-E2BIG,	__pkvm_host_split_guest, gfn, nr_pages, vcpu);
 		assert_transition_res(-E2BIG,	__pkvm_host_reclaim_guest, gfn, nr_pages, vm);
-		assert_transition_res(-E2BIG,	__pkvm_guest_share_host, vcpu, gfn, nr_pages);
+		selftest_state.host = PKVM_PAGE_SHARED_BORROWED;
+		selftest_state.guest[1] = PKVM_PAGE_SHARED_OWNED;
+		for (u64 i = 0; i < nr_pages; i += nr_shared) {
+			if (WARN_ON(__pkvm_guest_share_host(vcpu, gfn + i, nr_pages - i, &nr_shared)))
+				break;
+		}
+		assert_page_state();
+
+		selftest_state.host = PKVM_NOPAGE;
+		selftest_state.guest[1] = PKVM_PAGE_OWNED;
+		for (u64 i = 0; i < nr_pages; i += nr_shared) {
+			if (WARN_ON(__pkvm_guest_unshare_host(vcpu, gfn + i, nr_pages - i, &nr_shared)))
+				break;
+		}
+		assert_page_state();
 
 		for (int i = 0; i < nr_pages; i++) {
-			WARN_ON(__pkvm_guest_share_host(vcpu, gfn + i, 1));
-			WARN_ON(__pkvm_guest_unshare_host(vcpu, gfn + i, 1));
+			WARN_ON(__pkvm_guest_share_host(vcpu, gfn + i, 1, &nr_shared));
+			WARN_ON(__pkvm_guest_unshare_host(vcpu, gfn + i, 1, &nr_shared));
+		}
+		assert_page_state();
+
+		for (int i = 0; i < nr_pages; i++)
+			WARN_ON(__pkvm_host_reclaim_guest(gfn + i, 1, vm));
+
+		selftest_state.host = PKVM_PAGE_OWNED;
+		selftest_state.guest[1] = PKVM_NOPAGE;
+		assert_page_state();
+
+		selftest_state.host = PKVM_NOPAGE;
+		selftest_state.guest[1] = PKVM_PAGE_OWNED;
+		assert_transition_res(0,	__pkvm_host_donate_guest, pfn, gfn, nr_pages, vcpu);
+
+		selftest_state.host = PKVM_PAGE_SHARED_BORROWED;
+		selftest_state.guest[1] = PKVM_PAGE_SHARED_OWNED;
+		assert_transition_res(0,	__pkvm_guest_share_host, vcpu, gfn, nr_pages, &nr_shared);
+		assert_transition_res(-E2BIG,	__pkvm_guest_unshare_host, vcpu, gfn, 1, &nr_shared);
+		assert_transition_res(0,	__pkvm_host_split_guest, gfn, nr_pages, vcpu);
+
+		selftest_state.host = PKVM_NOPAGE;
+		selftest_state.guest[1] = PKVM_PAGE_OWNED;
+		for (u64 i = 0; i < nr_pages; i += nr_shared) {
+			if (WARN_ON(__pkvm_guest_unshare_host(vcpu, gfn + i, nr_pages - i, &nr_shared)))
+				break;
 		}
 		assert_page_state();
 

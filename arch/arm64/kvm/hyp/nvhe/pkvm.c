@@ -1265,15 +1265,23 @@ static bool pkvm_memshare_call(u64 *ret, struct kvm_vcpu *vcpu, u64 *exit_code)
 {
 	struct pkvm_hyp_vcpu *hyp_vcpu;
 	u64 ipa = smccc_get_arg1(vcpu);
+	u64 nr_pages = smccc_get_arg2(vcpu);
+	u64 arg3 = smccc_get_arg3(vcpu);
 	u64 gfn = hyp_phys_to_pfn(ipa);
+	u64 nr_shared;
 
-	if (!PAGE_ALIGNED(ipa))
+	/* Legacy guests pass 0 to mean a single page. */
+	if (!nr_pages)
+		nr_pages = 1;
+
+	if (arg3 || !PAGE_ALIGNED(ipa))
 		goto out_guest;
 
 	hyp_vcpu = container_of(vcpu, struct pkvm_hyp_vcpu, vcpu);
-	switch (__pkvm_guest_share_host(hyp_vcpu, gfn, 1)) {
+	switch (__pkvm_guest_share_host(hyp_vcpu, gfn, nr_pages, &nr_shared)) {
 	case 0:
 		ret[0] = SMCCC_RET_SUCCESS;
+		ret[1] = nr_shared;
 		goto out_guest;
 	case -ENOENT:
 		/*
@@ -1293,17 +1301,37 @@ out_host:
 	return false;
 }
 
-static void pkvm_memunshare_call(u64 *ret, struct kvm_vcpu *vcpu)
+static bool pkvm_memunshare_call(u64 *ret, struct kvm_vcpu *vcpu, u64 *exit_code)
 {
 	struct pkvm_hyp_vcpu *hyp_vcpu;
 	u64 ipa = smccc_get_arg1(vcpu);
+	u64 nr_pages = smccc_get_arg2(vcpu);
+	u64 arg3 = smccc_get_arg3(vcpu);
+	u64 gfn = hyp_phys_to_pfn(ipa);
+	u64 nr_unshared;
 
-	if (!PAGE_ALIGNED(ipa))
-		return;
+	/* Legacy guests pass 0 to mean a single page. */
+	if (!nr_pages)
+		nr_pages = 1;
+
+	if (arg3 || !PAGE_ALIGNED(ipa))
+		goto out_guest;
 
 	hyp_vcpu = container_of(vcpu, struct pkvm_hyp_vcpu, vcpu);
-	if (!__pkvm_guest_unshare_host(hyp_vcpu, hyp_phys_to_pfn(ipa), 1))
+	switch (__pkvm_guest_unshare_host(hyp_vcpu, gfn, nr_pages, &nr_unshared)) {
+	case 0:
 		ret[0] = SMCCC_RET_SUCCESS;
+		ret[1] = nr_unshared;
+		goto out_guest;
+	case -E2BIG:
+		*exit_code = pkvm_request_split(hyp_vcpu, gfn, 1);
+		goto out_host;
+	}
+
+out_guest:
+	return true;
+out_host:
+	return false;
 }
 
 int pkvm_load_pvmfw_pages(struct pkvm_hyp_vm *vm, u64 ipa, phys_addr_t phys,
@@ -1793,20 +1821,10 @@ bool kvm_handle_pvm_hvc64(struct kvm_vcpu *vcpu, u64 *exit_code)
 	case ARM_SMCCC_VENDOR_HYP_KVM_HYP_MEMINFO_FUNC_ID:
 		return pkvm_meminfo_call(hyp_vcpu);
 	case ARM_SMCCC_VENDOR_HYP_KVM_MEM_SHARE_FUNC_ID:
-		if (smccc_get_arg2(vcpu) ||
-		    smccc_get_arg3(vcpu)) {
-			break;
-		}
-
 		handled = pkvm_memshare_call(val, vcpu, exit_code);
 		break;
 	case ARM_SMCCC_VENDOR_HYP_KVM_MEM_UNSHARE_FUNC_ID:
-		if (smccc_get_arg2(vcpu) ||
-		    smccc_get_arg3(vcpu)) {
-			break;
-		}
-
-		pkvm_memunshare_call(val, vcpu);
+		handled = pkvm_memunshare_call(val, vcpu, exit_code);
 		break;
 	case ARM_SMCCC_VENDOR_HYP_KVM_MEM_RELINQUISH_FUNC_ID:
 		return pkvm_memrelinquish_call(hyp_vcpu, exit_code);
