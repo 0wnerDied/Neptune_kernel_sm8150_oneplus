@@ -1730,9 +1730,6 @@ static void handle_host_hcall(struct kvm_cpu_context *host_ctxt)
 
 	BUILD_BUG_ON(ARRAY_SIZE(host_hcall) != __KVM_HOST_SMCCC_FUNC_MAX);
 
-	if (handle_host_dynamic_hcall(host_ctxt) == HCALL_HANDLED)
-		return;
-
 	/*
 	 * If pKVM has been initialised then reject any calls to the
 	 * early "privileged" hypercalls, and to the ones the host has no
@@ -1751,6 +1748,9 @@ static void handle_host_hcall(struct kvm_cpu_context *host_ctxt)
 
 	id &= ~ARM_SMCCC_CALL_HINTS;
 	id -= KVM_HOST_SMCCC_ID(0);
+
+	if (handle_host_dynamic_hcall(&host_ctxt->regs, id) == HCALL_HANDLED)
+		return;
 
 	if (unlikely(id < hcall_min || id >= hcall_max))
 		goto inval;
