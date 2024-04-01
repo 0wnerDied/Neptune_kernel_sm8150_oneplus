@@ -8624,10 +8624,22 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
 			if (oldprio < prio)
 				scope->flags |= ENQUEUE_HEAD;
 		} else {
-			if (dl_prio(oldprio))
+			if (dl_prio(oldprio)) {
 				p->dl.pi_se = &p->dl;
-			if (rt_prio(oldprio))
+			} else if (rt_prio(oldprio)) {
 				p->rt.timeout = 0;
+			} else if (!task_has_idle_policy(p)) {
+				int fair_prio = prio - MAX_RT_PRIO;
+				struct load_weight lw = {
+					.weight = scale_load(sched_prio_to_weight[fair_prio]),
+					.inv_weight = sched_prio_to_wmult[fair_prio],
+				};
+
+				if (p->sched_class->reweight_task)
+					p->sched_class->reweight_task(rq, p, &lw);
+				else
+					p->se.load = lw;
+			}
 		}
 
 		p->sched_class = next_class;
