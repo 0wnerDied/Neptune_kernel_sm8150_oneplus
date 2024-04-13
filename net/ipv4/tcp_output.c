@@ -3878,6 +3878,7 @@ void tcp_send_active_reset(struct sock *sk, enum sk_rst_reason reason)
 	 */
 	trace_tcp_send_reset(sk, NULL, reason);
 }
+EXPORT_SYMBOL_GPL(tcp_send_active_reset);
 
 /* Send a crossed SYN-ACK during socket establishment.
  * WARNING: This routine must only be called when we have already sent
