@@ -772,7 +772,8 @@ static kvm_pte_t host_stage2_encode_annotation(u8 owner_id, u64 meta)
 static int host_stage2_set_owner_metadata_locked(phys_addr_t addr, u64 size,
 						 u8 owner_id, u64 meta,
 						 bool is_memory,
-						 enum pkvm_page_state nopage_state)
+						 enum pkvm_page_state nopage_state,
+						 bool update_iommu)
 {
 	kvm_pte_t annotation;
 	int ret;
@@ -806,10 +807,13 @@ static int host_stage2_set_owner_metadata_locked(phys_addr_t addr, u64 size,
 	 */
 	if (is_memory)
 		__host_update_page_state(addr, size, PKVM_NOPAGE | nopage_state);
-	return WARN_ON(pkvm_iommu_host_stage2_idmap(addr, addr + size, 0));
+	if (update_iommu)
+		ret = WARN_ON(pkvm_iommu_host_stage2_idmap(addr, addr + size, 0));
+	return ret;
 }
 
-int host_stage2_set_owner_locked(phys_addr_t addr, u64 size, u8 owner_id)
+static int __host_stage2_set_owner_locked(phys_addr_t addr, u64 size, u8 owner_id,
+					  bool update_iommu)
 {
 	bool is_memory = range_is_memory(addr, addr + size);
 	int ret = -EINVAL;
@@ -822,16 +826,23 @@ int host_stage2_set_owner_locked(phys_addr_t addr, u64 size, u8 owner_id)
 		/* MMIO has no hyp_vmemmap, so no host page state to track. */
 		if (is_memory)
 			__host_update_page_state(addr, size, PKVM_PAGE_OWNED);
-		ret = WARN_ON(pkvm_iommu_host_stage2_idmap(addr, addr + size, PKVM_HOST_MEM_PROT));
+		if (update_iommu)
+			ret = WARN_ON(pkvm_iommu_host_stage2_idmap(addr, addr + size, PKVM_HOST_MEM_PROT));
 		break;
 	case PKVM_ID_HYP:
 	case PKVM_ID_FFA:
 	case PKVM_ID_PROTECTED:
-		ret = host_stage2_set_owner_metadata_locked(addr, size, owner_id, 0, is_memory, 0);
+		ret = host_stage2_set_owner_metadata_locked(addr, size, owner_id, 0, is_memory, 0,
+							    update_iommu);
 		break;
 	}
 
 	return ret;
+}
+
+int host_stage2_set_owner_locked(phys_addr_t addr, u64 size, u8 owner_id)
+{
+	return __host_stage2_set_owner_locked(addr, size, owner_id, true);
 }
 
 bool host_stage2_pte_is_hyp_owned(kvm_pte_t pte)
@@ -1620,7 +1631,7 @@ int __pkvm_guest_unshare_host(struct pkvm_hyp_vcpu *vcpu, u64 gfn, u64 nr_pages,
 		u64 meta = host_stage2_encode_gfn_meta(vm, gfn + (off >> PAGE_SHIFT));
 
 		WARN_ON(host_stage2_set_owner_metadata_locked(phys + off, granule, PKVM_ID_GUEST,
-							      meta, true, 0));
+							      meta, true, 0, true));
 	}
 	psci_mem_protect_inc(nr_pages);
 	WARN_ON(kvm_pgtable_stage2_map(&vm->pgt, ipa, size, phys,
@@ -2046,6 +2057,9 @@ unlock:
 	return ret;
 }
 
+/*
+ * Rejects MMIO regions and does not update the IOMMU. Use with care!
+ */
 int __pkvm_host_donate_ffa(u64 pfn, u64 nr_pages)
 {
 	u64 size, phys = hyp_pfn_to_phys(pfn), end;
@@ -2070,12 +2084,15 @@ int __pkvm_host_donate_ffa(u64 pfn, u64 nr_pages)
 	if (ret)
 		goto unlock;
 
-	WARN_ON(host_stage2_set_owner_locked(phys, size, PKVM_ID_FFA));
+	WARN_ON(__host_stage2_set_owner_locked(phys, size, PKVM_ID_FFA, false));
 unlock:
 	host_unlock_component();
 	return ret;
 }
 
+/*
+ * Just like __pkvm_host_donate_ffa, rejects MMIO regions and does not update the IOMMU.
+ */
 int __pkvm_host_reclaim_ffa(u64 pfn, u64 nr_pages)
 {
 	u64 size, phys = hyp_pfn_to_phys(pfn), end;
@@ -2099,7 +2116,7 @@ int __pkvm_host_reclaim_ffa(u64 pfn, u64 nr_pages)
 	if (ret)
 		goto unlock;
 
-	WARN_ON(host_stage2_set_owner_locked(phys, size, PKVM_ID_HOST));
+	WARN_ON(__host_stage2_set_owner_locked(phys, size, PKVM_ID_HOST, false));
 unlock:
 	host_unlock_component();
 	return ret;
@@ -2109,7 +2126,8 @@ unlock:
 			       KVM_PGTABLE_PROT_DEVICE |	\
 			       KVM_PGTABLE_PROT_NORMAL_NC)
 
-int module_change_host_page_prot(u64 pfn, enum kvm_pgtable_prot prot, u64 nr_pages)
+int module_change_host_page_prot(u64 pfn, enum kvm_pgtable_prot prot, u64 nr_pages,
+				 bool update_iommu)
 {
 	u64 i, end, addr = hyp_pfn_to_phys(pfn);
 	struct hyp_page *page = NULL;
@@ -2165,11 +2183,11 @@ update:
 	if (!prot) {
 		ret = host_stage2_set_owner_metadata_locked(addr,
 				nr_pages << PAGE_SHIFT, PKVM_ID_PROTECTED, 0,
-				!!reg, PKVM_MODULE_OWNED_PAGE);
+				!!reg, PKVM_MODULE_OWNED_PAGE, update_iommu);
 	} else {
 		ret = host_stage2_idmap_locked(
 				addr, nr_pages << PAGE_SHIFT, prot);
-		if (!ret)
+		if (!ret && update_iommu)
 			ret = WARN_ON(pkvm_iommu_host_stage2_idmap(addr, end,
 								   prot & KVM_PGTABLE_PROT_RWX));
 	}
@@ -2542,7 +2560,7 @@ int __pkvm_host_donate_guest(u64 pfn, u64 gfn, u64 nr_pages, struct pkvm_hyp_vcp
 	meta = host_stage2_encode_gfn_meta(vm, gfn);
 	WARN_ON(host_stage2_set_owner_metadata_locked(phys, size,
 						      PKVM_ID_GUEST, meta,
-						      true, 0));
+						      true, 0, true));
 
 	psci_mem_protect_inc(size >> PAGE_SHIFT);
 	if (pkvm_ipa_range_has_pvmfw(vm, ipa, ipa + size)) {
@@ -2614,7 +2632,7 @@ int __pkvm_host_donate_sglist_guest(struct pkvm_hyp_vcpu *vcpu)
 			goto rollback;
 
 		meta = host_stage2_encode_gfn_meta(vm, ppage->gfn);
-		ret = host_stage2_set_owner_metadata_locked(phys, size, PKVM_ID_GUEST, meta, true, 0);
+		ret = host_stage2_set_owner_metadata_locked(phys, size, PKVM_ID_GUEST, meta, true, 0, true);
 		if (WARN_ON(ret))
 			goto rollback;
 
