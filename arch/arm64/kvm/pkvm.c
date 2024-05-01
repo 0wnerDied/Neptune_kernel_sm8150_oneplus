@@ -1442,6 +1442,7 @@ static int pkvm_hyp_req_handle_split(struct kvm_vcpu *vcpu, u64 gfn, u64 nr_page
 
 static int pkvm_handle_hyp_req(struct pkvm_hyp_req *req, struct kvm_vcpu *vcpu)
 {
+	unsigned long nr_pages;
 	int ret = -EINVAL;
 
 	switch (req->type) {
@@ -1461,7 +1462,10 @@ static int pkvm_handle_hyp_req(struct pkvm_hyp_req *req, struct kvm_vcpu *vcpu)
 		ret = pkvm_mem_abort_range(vcpu, req->map.guest_ipa, req->map.size);
 		break;
 	case PKVM_HYP_REQ_VCPU_MEMCACHE:
+		nr_pages = vcpu->arch.stage2_mc.nr_pages;
 		ret = topup_hyp_memcache(&vcpu->arch.stage2_mc, req->mem.nr_pages);
+		nr_pages = vcpu->arch.stage2_mc.nr_pages - nr_pages;
+		atomic64_add(nr_pages << PAGE_SHIFT, &vcpu->kvm->stat.protected_hyp_mem);
 		break;
 	}
 
