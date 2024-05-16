@@ -741,8 +741,7 @@ static int __init finalize_pkvm(void)
 	ret = pkvm_drop_host_privileges();
 	if (ret) {
 		pr_err("Failed to finalize Hyp protection: %d\n", ret);
-		pkvm_firmware_rmem_clear();
-		return ret;
+		BUG();
 	}
 
 	pkvm_shrinker = shrinker_alloc(0, "pkvm");
