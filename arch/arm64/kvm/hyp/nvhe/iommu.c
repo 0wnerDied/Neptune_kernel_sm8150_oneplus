@@ -139,6 +139,7 @@ int pkvm_iommu_host_stage2_idmap(phys_addr_t start, phys_addr_t end,
 	if (!pkvm_idmap_initialized)
 		return 0;
 
+	trace_iommu_idmap(start, end, prot);
 	return pkvm_iommu_ops->host_stage2_idmap(start, end, pkvm_to_iommu_prot(prot));
 }
 

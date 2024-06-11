@@ -190,6 +190,21 @@ REMOTE_EVENT_CUSTOM_PRINTK(hyp_printk,
 	__hyp_trace_printk(evt, seq)
 );
 
+HYP_EVENT(iommu_idmap,
+	HE_PROTO(u64 from, u64 to, int prot),
+	HE_STRUCT(
+		he_field(u64, from)
+		he_field(u64, to)
+		he_field(int, prot)
+	),
+	HE_ASSIGN(
+		__entry->from = from;
+		__entry->to = to;
+		__entry->prot = prot;
+	),
+	HE_PRINTK("from=0x%llx to=0x%llx prot=0x%x", __entry->from, __entry->to, __entry->prot)
+);
+
 HYP_EVENT(iommu_idmap_complete,
 	HE_PROTO(bool map),
 	HE_STRUCT(
