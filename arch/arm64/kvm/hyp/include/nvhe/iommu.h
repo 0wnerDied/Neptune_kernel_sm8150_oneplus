@@ -21,6 +21,8 @@ struct kvm_hyp_iommu_domain {
 	struct pkvm_iommu_ops	*driver;
 };
 
+int pkvm_iommu_dev_block_dma(pkvm_handle_t iommu_id, u32 endpoint_id, bool host_to_guest);
+
 struct pkvm_iommu_ops {
 	int (*init)(pkvm_handle_t drv_id);
 	/*
@@ -85,6 +87,8 @@ struct pkvm_iommu_ops {
 	/* Optional, as iommu_domain_ops iotlb_sync_map() on an allocated @domain */
 	int (*iotlb_sync_map)(struct kvm_hyp_iommu_domain *domain,
 			      unsigned long iova, size_t size);
+	int (*dev_block_dma)(pkvm_handle_t iommu, u32 endpoint_id,
+			     bool is_host_to_guest);
 };
 
 int pkvm_iommu_init(void *pool_base, unsigned int nr_pages);
