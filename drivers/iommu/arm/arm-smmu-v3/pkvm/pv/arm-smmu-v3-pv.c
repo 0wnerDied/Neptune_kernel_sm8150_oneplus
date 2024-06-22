@@ -906,6 +906,56 @@ out_unlock:
 	return ret;
 }
 
+static int smmu_dev_block_dma(pkvm_handle_t iommu, u32 sid, bool is_host2guest)
+{
+	struct hyp_arm_smmu_v3_device_pv *smmu = smmu_id_to_ptr(iommu);
+	struct arm_smmu_ste *dst;
+	int ret = 0;
+
+	if (!smmu)
+		return -ENODEV;
+
+	kvm_smmu_lock(&smmu->common);
+	dst = smmu_get_ste_ptr(&smmu->common, sid);
+	/* If no STE allocated, device is blocked. */
+	if (!dst)
+		goto out_unlock;
+
+	/*
+	 * VFIO will attach the device to a blocking domain, this will make the
+	 * kernel driver detach the device which should be have zeroed STE.
+	 * So, if this is not the current state of the device, something
+	 * went wrong.
+	 * For guests, we need to do more as guests might not exit cleanly
+	 * and the device might be translating, so we have to actually block
+	 * the device and clean the STE/CD.
+	 */
+	if (dst->data[0]) {
+		if (is_host2guest) {
+			ret = -EINVAL;
+		} else {
+			int i = 0;
+			__le64 *cd_table = NULL;
+			u32 cfg = FIELD_GET(STRTAB_STE_0_CFG, le64_to_cpu(dst->data[0]));
+
+			if (cfg == STRTAB_STE_0_CFG_S1_TRANS)
+				cd_table = hyp_phys_to_virt(le64_to_cpu(dst->data[0]) & STRTAB_STE_0_S1CTXPTR_MASK);
+
+			WRITE_ONCE(dst->data[0], 0);
+			WARN_ON(smmu_sync_ste(smmu, dst->data, sid));
+			for (i = 1; i < STRTAB_STE_DWORDS; i++)
+				WRITE_ONCE(dst->data[i], 0);
+			WARN_ON(smmu_sync_ste(smmu, dst->data, sid));
+			if (cd_table)
+				smmu_free_cd(cd_table);
+		}
+	}
+
+out_unlock:
+	kvm_smmu_unlock(&smmu->common);
+	return ret;
+}
+
 static int smmu_map_pages(struct kvm_hyp_iommu_domain *domain, unsigned long iova,
 			  phys_addr_t paddr, size_t pgsize,
 			  size_t pgcount, int prot, size_t *total_mapped)
@@ -1681,4 +1731,5 @@ struct pkvm_iommu_ops smmu_pv_ops = {
 	.iova_to_phys			= smmu_iova_to_phys,
 	.dabt_handler			= smmu_dabt_handler,
 	.set_identity			= smmu_set_identity,
+	.dev_block_dma			= smmu_dev_block_dma,
 };
