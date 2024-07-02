@@ -444,27 +444,42 @@ static struct kvm_hyp_iommu_domain *handle_to_domain(pkvm_handle_t domain_id)
  */
 static int domain_get(struct kvm_hyp_iommu_domain *domain)
 {
-	int refs = atomic_read(&domain->refs);
+	int refs = atomic_read_acquire(&domain->refs);
+	struct pkvm_hyp_vm *vm = __get_vm();
 
 	do {
 		if (refs <= 0 || refs == INT_MAX)
 			return -EINVAL;
+		/* A non-owner must not change the count, the owner's free tests it. */
+		if (READ_ONCE(domain->owner) != vm)
+			return -EPERM;
 	} while (!atomic_try_cmpxchg_acquire(&domain->refs, &refs, refs + 1));
+
+	/* check done after refcount is elevated to avoid race with alloc_domain */
+	if (domain->owner != vm) {
+		atomic_dec_return_release(&domain->refs);
+		return -EPERM;
+	}
 
 	return 0;
 }
 
 static void domain_put(struct kvm_hyp_iommu_domain *domain)
 {
+	struct pkvm_hyp_vm *vm = __get_vm();
+
+	/* The domain can be freed once the reference is dropped. */
+	WARN_ON(domain->owner != vm);
 	BUG_ON(atomic_dec_return_release(&domain->refs) <= 0);
 }
 
 int pkvm_iommu_alloc_domain(pkvm_handle_t drv_id, pkvm_handle_t iommu_id,
 			    pkvm_handle_t domain_id, unsigned int type)
 {
-	int ret = -EINVAL;
+	struct pkvm_hyp_vm *vm = __get_vm();
 	struct kvm_hyp_iommu_domain *domain;
 	struct pkvm_iommu_ops *pkvm_iommu_ops = get_drv(drv_id);
+	int ret = -EINVAL;
 
 	if (!pkvm_iommu_ops || !pkvm_iommu_ops->alloc_domain)
 		return -ENODEV;
@@ -483,6 +498,8 @@ int pkvm_iommu_alloc_domain(pkvm_handle_t drv_id, pkvm_handle_t iommu_id,
 		goto out_unlock;
 
 	domain->driver = pkvm_iommu_ops;
+	domain->owner = vm;
+
 	atomic_set_release(&domain->refs, 1);
 out_unlock:
 	hyp_spin_unlock(&pkvm_iommu_domain_lock);
@@ -493,6 +510,7 @@ int pkvm_iommu_free_domain(pkvm_handle_t domain_id)
 {
 	struct kvm_hyp_iommu_domain *domain;
 	struct pkvm_iommu_ops *pkvm_iommu_ops;
+	struct pkvm_hyp_vm *vm = __get_vm();
 	int ret = 0, refs;
 
 	domain = handle_to_domain(domain_id);
@@ -500,6 +518,11 @@ int pkvm_iommu_free_domain(pkvm_handle_t domain_id)
 		return -EINVAL;
 
 	hyp_spin_lock(&pkvm_iommu_domain_lock);
+	if (domain->owner != vm) {
+		ret = -EPERM;
+		goto out_unlock;
+	}
+
 	refs = atomic_cmpxchg_acquire(&domain->refs, 1, 0);
 	if (refs != 1) {
 		/* Not allocated, or devices still attached */

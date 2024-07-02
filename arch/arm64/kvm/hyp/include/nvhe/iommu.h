@@ -19,6 +19,7 @@ struct kvm_hyp_iommu_domain {
 	void			*priv;
 	/* The driver that allocated the domain, set while it is allocated. */
 	struct pkvm_iommu_ops	*driver;
+	void			*owner;
 };
 
 int pkvm_iommu_dev_block_dma(pkvm_handle_t iommu_id, u32 endpoint_id, bool host_to_guest);
