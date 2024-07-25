@@ -51,6 +51,8 @@ static DEFINE_PER_CPU(struct pkvm_hyp_vcpu *, loaded_hyp_vcpu);
 /* Per VM table entry, the vcpu_idx of the last vCPU of that VM loaded on this CPU. */
 static DEFINE_PER_CPU(unsigned int, last_vcpu_ran[KVM_MAX_PVMS]);
 
+static LIST_HEAD(running_vms);
+
 /*
  * The PKVM_HCR_EL2_HOST_{PVM,NPVM} bits of this value come from the host on
  * each entry, and a protected vCPU's TWI and TWE at vCPU load.
@@ -572,6 +574,7 @@ static void init_pkvm_hyp_vm(struct kvm *host_kvm, struct pkvm_hyp_vm *hyp_vm,
 	mmu->vtcr = vtcr;
 	mmu->arch = &hyp_vm->kvm.arch;
 	mmu->pgt = &hyp_vm->pgt;
+	INIT_LIST_HEAD(&hyp_vm->ffa_buf.xfer_list);
 }
 
 static int pkvm_vcpu_init_sve(struct pkvm_hyp_vcpu *hyp_vcpu, struct kvm_vcpu *host_vcpu)
@@ -770,6 +773,7 @@ static int __insert_vm_table_entry(pkvm_handle_t handle,
 
 	vm_table[idx] = hyp_vm;
 
+	list_add(&hyp_vm->vm_list, &running_vms);
 	return 0;
 }
 
@@ -795,8 +799,16 @@ static int insert_vm_table_entry(pkvm_handle_t handle,
  */
 static void remove_vm_table_entry(pkvm_handle_t handle)
 {
+	struct pkvm_hyp_vm *hyp_vm;
+
 	hyp_assert_write_lock_held(&vm_table_lock);
+	hyp_vm = vm_table[vm_handle_to_idx(handle)];
 	vm_table[vm_handle_to_idx(handle)] = NULL;
+
+	if (hyp_vm == RESERVED_ENTRY)
+		return;
+
+	list_del(&hyp_vm->vm_list);
 }
 
 static size_t pkvm_get_hyp_vm_size(unsigned int nr_vcpus)
@@ -889,6 +901,7 @@ static struct pkvm_hyp_vm selftest_vm = {
 			},
 		},
 	},
+	.ffa_buf.xfer_list = LIST_HEAD_INIT(selftest_vm.ffa_buf.xfer_list),
 };
 
 static struct pkvm_hyp_vcpu selftest_vcpu = {
@@ -1048,6 +1061,22 @@ err_free_hyp_vm:
 err_unpin_kvm:
 	hyp_unpin_shared_mem(host_kvm, host_kvm + 1);
 	return ret;
+}
+
+struct ffa_mem_transfer *__pkvm_get_vm_ffa_transfer(u16 handle)
+{
+	struct pkvm_hyp_vm *vm;
+	struct ffa_mem_transfer *transfer = NULL;
+
+	hyp_read_lock(&vm_table_lock);
+	list_for_each_entry(vm, &running_vms, vm_list) {
+		transfer = find_transfer_by_handle(handle, &vm->ffa_buf);
+		if (transfer)
+			goto unlock;
+	}
+unlock:
+	hyp_read_unlock(&vm_table_lock);
+	return transfer;
 }
 
 /*
