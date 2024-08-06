@@ -896,6 +896,8 @@ static void do_ffa_mem_reclaim(struct arm_smccc_1_2_regs *res,
 			ret = FFA_RET_INVALID_PARAMETERS;
 			goto out_unlock;
 		}
+
+		goto out_reclaim;
 	} else {
 		transfer = __pkvm_get_vm_ffa_transfer(handle);
 
@@ -965,13 +967,18 @@ static void do_ffa_mem_reclaim(struct arm_smccc_1_2_regs *res,
 		goto out_unlock;
 	}
 
+out_reclaim:
 	ffa_mem_reclaim(res, handle_lo, handle_hi, flags);
 	if (res->a0 != FFA_SUCCESS)
 		goto out_unlock;
 
 	/* If the SPMD was happy, then we should be too. */
-	WARN_ON(ffa_host_unshare_ranges(reg->constituents,
-					reg->addr_range_cnt));
+	if (hyp_vcpu)
+		ffa_guest_unshare_ranges(hyp_vcpu, transfer);
+	else {
+		WARN_ON(ffa_host_unshare_ranges(reg->constituents,
+						reg->addr_range_cnt));
+	}
 
 	if (transfer) {
 		list_del(&transfer->node);
