@@ -37,6 +37,7 @@ SECTIONS {
 		 */
 		*(.hyp.event_ids)
 		*(SORT(.hyp.event_ids.*))
+		*(.hyp.string_fmt_offset)
 		. = ALIGN(PAGE_SIZE);
 	}
 

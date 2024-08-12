@@ -76,6 +76,25 @@ int register_hyp_event_ids(void *event_ids, size_t nr_events);
 REMOTE_EVENT_FORMAT(hyp_printk, HE_STRUCT(he_field(u16, fmt_id) he_field(u64, args[])));
 extern struct hyp_event_id hyp_event_id_hyp_printk;
 
+#ifdef MODULE
+extern void trace___hyp_printk(u16 fmt_id, int nr_args, u64 *args);
+
+static __always_inline void __trace_hyp_printk(const struct hyp_string_fmt *fmt, int nr_args, ...)
+{
+	static u16 fmt_id_offset __section(".hyp.string_fmt_offset") __used;
+	u16 fmt_id = fmt - __hyp_string_fmts_start + fmt_id_offset;
+	u64 args[8];
+	va_list va;
+	int i;
+
+	va_start(va, nr_args);
+	for (i = 0; i < nr_args; i++)
+		args[i] = va_arg(va, u64);
+	va_end(va);
+
+	trace___hyp_printk(fmt_id, nr_args, args);
+}
+#else
 static __always_inline void __trace_hyp_printk(const struct hyp_string_fmt *fmt, int nr_args, ...)
 {
 	struct remote_event_format_hyp_printk *entry;
@@ -99,6 +118,7 @@ static __always_inline void __trace_hyp_printk(const struct hyp_string_fmt *fmt,
 
 	tracing_commit_entry();
 }
+#endif
 
 #define trace_hyp_printk(__fmt, __args...)						\
 do {											\

@@ -203,6 +203,7 @@ struct pkvm_module_ops {
 				  struct arm_smccc_1_2_regs *regs);
 	void* (*tracing_reserve_entry)(unsigned long length);
 	void (*tracing_commit_entry)(void);
+	void (*tracing_mod_hyp_printk)(u16 fmt_id, int nr_args, u64 *args);
 	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);

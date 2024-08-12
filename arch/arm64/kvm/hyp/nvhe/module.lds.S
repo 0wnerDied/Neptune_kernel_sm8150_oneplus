@@ -22,10 +22,17 @@ SECTIONS {
 	.hyp.event_ids : {
 		HYP_SECTION_SYMBOL_NAME(.event_ids) = .;
 		*(SORT(HYP_SECTION_NAME(.event_ids.*)))
+		*(HYP_SECTION_NAME(.string_fmt_offset))
 	}
 
 	.hyp.data : {
 		HYP_SECTION_SYMBOL_NAME(.data) = .;
 		*(.data .data.*)
+	}
+
+	_hyp_string_fmts : {
+		__hyp_string_fmts_start = .;
+		*(_hyp_string_fmts)
+		__hyp_string_fmts_end = .;
 	}
 }

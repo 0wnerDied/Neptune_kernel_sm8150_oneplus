@@ -246,6 +246,29 @@ u64 module_get_guest_trng_rng(u64 *entropy, int nbits)
 	return ops->trng_rnd64(entropy, nbits);
 }
 
+static void tracing_mod_hyp_printk(u16 fmt_id, int nr_args, u64 *args)
+{
+#ifdef CONFIG_NVHE_EL2_TRACING
+	struct remote_event_format_hyp_printk *entry;
+	int i;
+
+	if (!atomic_read(&hyp_event_id_hyp_printk.enabled))
+		return;
+
+	entry = tracing_reserve_entry(struct_size(entry, args, nr_args));
+	if (!entry)
+		return;
+
+	entry->hdr.id = hyp_event_id_hyp_printk.id;
+	entry->fmt_id = fmt_id;
+
+	for (i = 0; i < nr_args; i++)
+		entry->args[i] = args[i];
+
+	tracing_commit_entry();
+#endif
+}
+
 const struct pkvm_module_ops module_ops = {
 	.create_private_mapping = __pkvm_create_private_mapping,
 	.alloc_module_va = __pkvm_alloc_module_va,
@@ -285,6 +308,7 @@ const struct pkvm_module_ops module_ops = {
 	.arm_smccc_1_2_smc = nvhe_arm_smccc_1_2_smc,
 	.tracing_reserve_entry = tracing_reserve_entry,
 	.tracing_commit_entry = tracing_commit_entry,
+	.tracing_mod_hyp_printk = tracing_mod_hyp_printk,
 };
 
 static void *pkvm_module_hyp_va(struct pkvm_el2_module *mod, void *kern_va)

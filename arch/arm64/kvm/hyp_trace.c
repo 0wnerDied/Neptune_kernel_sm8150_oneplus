@@ -8,6 +8,8 @@
 #include <linux/trace_remote.h>
 #include <linux/tracefs.h>
 #include <linux/simple_ring_buffer.h>
+#include <linux/rcupdate.h>
+#include <linux/slab.h>
 
 #include <asm/arch_timer.h>
 #include <asm/kvm_host.h>
@@ -406,6 +408,84 @@ static struct trace_remote_callbacks trace_remote_callbacks = {
 };
 
 static const char *__hyp_enter_exit_str(u8 reason, pid_t vcpu);
+
+struct hyp_table {
+	void		*start;
+	unsigned long	nr_entries;
+};
+
+struct hyp_mod_tables {
+	struct hyp_table	*tables;
+	unsigned long		nr_tables;
+};
+
+#define nr_entries(__start, __stop) \
+	(((unsigned long)__stop - (unsigned long)__start) / sizeof(*__start))
+
+static int hyp_table_add(struct hyp_mod_tables *mod_tables, void *start,
+			 unsigned long nr_entries)
+{
+	struct hyp_table *new, *old;
+	int i;
+
+	new = kmalloc_array(mod_tables->nr_tables + 1, sizeof(*new), GFP_KERNEL);
+	if (!new)
+		return -ENOMEM;
+
+	for (i = 0; i < mod_tables->nr_tables; i++) {
+		new[i].start = mod_tables->tables[i].start;
+		new[i].nr_entries = mod_tables->tables[i].nr_entries;
+	}
+	new[i].start = start;
+	new[i].nr_entries = nr_entries;
+
+	old = rcu_replace_pointer(mod_tables->tables, new, true);
+	synchronize_rcu();
+	mod_tables->nr_tables++;
+	kfree(old);
+
+	return 0;
+}
+
+static void *hyp_table_entry(struct hyp_mod_tables *mod_tables,
+			     size_t entry_size, unsigned long id)
+{
+	struct hyp_table *table;
+	void *entry = NULL;
+
+	rcu_read_lock();
+	table = rcu_dereference(mod_tables->tables);
+
+	for (int i = 0; i < mod_tables->nr_tables; i++) {
+		if (table->nr_entries <= id) {
+			id -= table->nr_entries;
+			table++;
+			continue;
+		}
+
+		entry = (void *)((char *)table->start + (id * entry_size));
+		break;
+	}
+	rcu_read_unlock();
+
+	return entry;
+}
+
+static struct hyp_mod_tables hyp_string_fmts_tables;
+static u16 total_printk_fmts;
+
+static const struct hyp_string_fmt *hyp_string_fmt_from_id(u16 fmt_id)
+{
+	u16 nr_fmts = ((struct hyp_string_fmt *)__hyp_string_fmts_end -
+		       (struct hyp_string_fmt *)__hyp_string_fmts_start);
+
+	if (fmt_id < nr_fmts)
+		return __hyp_string_fmts_start + fmt_id;
+
+	return hyp_table_entry(&hyp_string_fmts_tables, sizeof(struct hyp_string_fmt),
+			       fmt_id - nr_fmts);
+}
+
 static const char *__hyp_enter_exit_reason_str(u8 reason);
 
 struct remote_event_format_hyp_printk;
@@ -461,17 +541,16 @@ static const char *__hyp_enter_exit_reason_str(u8 reason)
 
 static void __hyp_trace_printk(struct remote_event_format_hyp_printk *entry, struct trace_seq *seq)
 {
-	const struct hyp_string_fmt *hyp_str_fmt;
+	const struct hyp_string_fmt *hyp_str_fmt = hyp_string_fmt_from_id(entry->fmt_id);
 	const char *fmt;
 
 	trace_seq_putc(seq, ' ');
 
-	if (entry->fmt_id >= (__hyp_string_fmts_end - __hyp_string_fmts_start)) {
+	if (!hyp_str_fmt) {
 		trace_seq_printf(seq, "Unknown hyp_string_fmt ID %u\n", entry->fmt_id);
 		return;
 	}
 
-	hyp_str_fmt = &__hyp_string_fmts_start[entry->fmt_id];
 	fmt = hyp_str_fmt->fmt;
 
 	switch (hyp_str_fmt->nr_args) {
@@ -529,9 +608,34 @@ static int hyp_event_table_init(struct remote_event *event,
 }
 
 int hyp_trace_init_mod_events(struct remote_event *event,
-			      struct hyp_event_id *hyp_event_id, int nr_events)
+			      struct hyp_event_id *hyp_event_id, int nr_events,
+			      struct hyp_string_fmt *fmt, int nr_fmts)
 {
 	int ret;
+
+	if ((nr_events || nr_fmts) && WARN_ON(!hyp_event_id))
+		return -EINVAL;
+
+	if (nr_fmts) {
+		u16 *hyp_printk_fmt_offsets;
+		int i;
+
+		if (total_printk_fmts + nr_fmts > U16_MAX) {
+			pr_warn("Too many trace_hyp_printk()!\n");
+			return -ENOSPC;
+		}
+
+		ret = hyp_table_add(&hyp_string_fmts_tables, fmt, nr_fmts);
+		if (ret)
+			return ret;
+
+		/* format offsets stored after event_ids (see module.lds.S) */
+		hyp_printk_fmt_offsets = (u16 *)(hyp_event_id + nr_events);
+		for (i = 0; i < nr_fmts; i++, hyp_printk_fmt_offsets++)
+			*hyp_printk_fmt_offsets = total_printk_fmts;
+
+		total_printk_fmts += nr_fmts;
+	}
 
 	ret = hyp_event_table_init(event, hyp_event_id, nr_events);
 	if (ret)
@@ -563,6 +667,9 @@ int __init kvm_hyp_trace_init(void)
 
 	WARN(__hyp_string_fmts_end - __hyp_string_fmts_start > U16_MAX + 1,
 	     "Too many trace_hyp_printk() callsites\n");
+
+	total_printk_fmts = ((struct hyp_string_fmt *)__hyp_string_fmts_end -
+			     (struct hyp_string_fmt *)__hyp_string_fmts_start);
 
 	hyp_event_table_init(__hyp_events_start, __hyp_event_ids_start,
 			     __hyp_events_end - __hyp_events_start);

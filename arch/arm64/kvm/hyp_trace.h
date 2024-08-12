@@ -9,12 +9,14 @@ struct hyp_event_id;
 #ifdef CONFIG_NVHE_EL2_TRACING
 int kvm_hyp_trace_init(void);
 int hyp_trace_init_mod_events(struct remote_event *event,
-			      struct hyp_event_id *event_id, int nr_events);
+			      struct hyp_event_id *event_id, int nr_events,
+			      struct hyp_string_fmt *fmt, int nr_fmts);
 #else
 static inline int kvm_hyp_trace_init(void) { return 0; }
 static inline int
 hyp_trace_init_mod_events(struct remote_event *event,
-			  struct hyp_event_id *event_id, int nr_events)
+			  struct hyp_event_id *event_id, int nr_events,
+			  struct hyp_string_fmt *fmt, int nr_fmts)
 {
 	return 0;
 }
