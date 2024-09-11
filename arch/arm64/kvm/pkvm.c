@@ -1696,12 +1696,16 @@ int __pkvm_load_el2_module(struct module *this, unsigned long *token)
 	end = secs_map[ARRAY_SIZE(secs_map) - 1].sec->end;
 	size = end - start;
 
+	mod->sections.start = start;
+	mod->sections.end = end;
+
 	hyp_va = (void *)kvm_call_hyp_nvhe(__pkvm_alloc_module_va, size >> PAGE_SHIFT);
 	if (!hyp_va) {
 		kvm_err("Failed to allocate hypervisor VA space for EL2 module\n");
 		module_put(this);
 		return -ENOMEM;
 	}
+	mod->hyp_va = hyp_va;
 
 	/*
 	 * The token can be used for other calls related to this module.
@@ -1712,7 +1716,7 @@ int __pkvm_load_el2_module(struct module *this, unsigned long *token)
 		*token = (unsigned long)hyp_va;
 
 	endrel = (void *)mod->relocs + mod->nr_relocs * sizeof(*endrel);
-	kvm_apply_hyp_module_relocations(start, hyp_va, mod->relocs, endrel);
+	kvm_apply_hyp_module_relocations(mod, mod->relocs, endrel);
 
 	/*
 	 * The relocations were written through the EL1 mapping; make them

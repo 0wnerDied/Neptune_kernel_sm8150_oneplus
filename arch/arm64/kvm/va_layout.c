@@ -134,7 +134,7 @@ __init void kvm_apply_hyp_relocations(void)
 	}
 }
 
-void kvm_apply_hyp_module_relocations(void *mod_start, void *hyp_va,
+void kvm_apply_hyp_module_relocations(struct pkvm_el2_module *mod,
 				      kvm_nvhe_reloc_t *begin,
 				      kvm_nvhe_reloc_t *end)
 {
@@ -154,7 +154,7 @@ void kvm_apply_hyp_module_relocations(void *mod_start, void *hyp_va,
 
 		/* Convert the module VA of the reloc to a hyp VA */
 		WARN_ON(aarch64_insn_write_literal_u64(ptr,
-					(u64)(((void *)va - mod_start) + hyp_va)));
+					(u64)(((void *)va - mod->sections.start) + mod->hyp_va)));
 	}
 }
 
