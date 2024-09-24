@@ -201,7 +201,6 @@ struct pkvm_module_ops {
 	int (*register_guest_trng_ops)(const struct pkvm_module_trng_ops *ops);
 	void (*arm_smccc_1_2_smc)(struct arm_smccc_1_2_regs *args,
 				  struct arm_smccc_1_2_regs *regs);
-	int (*register_hyp_event_ids)(unsigned long start, unsigned long end);
 	void* (*tracing_reserve_entry)(unsigned long length);
 	void (*tracing_commit_entry)(void);
 	ANDROID_KABI_RESERVE(1);

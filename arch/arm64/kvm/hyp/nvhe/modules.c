@@ -283,7 +283,6 @@ const struct pkvm_module_ops module_ops = {
 	.hyp_smp_processor_id = __hyp_smp_processor_id,
 	.register_guest_trng_ops = __register_guest_trng_ops,
 	.arm_smccc_1_2_smc = nvhe_arm_smccc_1_2_smc,
-	.register_hyp_event_ids = register_hyp_event_ids,
 	.tracing_reserve_entry = tracing_reserve_entry,
 	.tracing_commit_entry = tracing_commit_entry,
 };
@@ -297,11 +296,17 @@ int __pkvm_init_module(void *host_mod)
 {
 	int (*do_module_init)(const struct pkvm_module_ops *ops);
 	struct pkvm_el2_module *mod = kern_hyp_va(host_mod);
+	void *event_ids;
 	int ret;
 
 	ret = hyp_pin_shared_mem(mod, mod + 1);
 	if (ret)
 		return ret;
+
+	event_ids = pkvm_module_hyp_va(mod, mod->event_ids.start);
+
+	if (mod->nr_hyp_events)
+		register_hyp_event_ids(event_ids, mod->nr_hyp_events);
 
 	do_module_init = pkvm_module_hyp_va(mod, (void *)mod->init);
 	ret = do_module_init(&module_ops);
