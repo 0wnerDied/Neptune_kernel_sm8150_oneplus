@@ -1725,9 +1725,9 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_unmap_module_page, u64, pfn, void *, va)
 	return ret;
 }
 
-DEFINE_KVM_HOST_HCALL(int, __pkvm_init_module, void *, module_init)
+DEFINE_KVM_HOST_HCALL(int, __pkvm_init_module, void *, host_mod)
 {
-	return __pkvm_init_module(module_init);
+	return __pkvm_init_module(host_mod);
 }
 
 DEFINE_KVM_HOST_HCALL(int, __pkvm_register_hcall, ulong, hfn_hyp_va)
