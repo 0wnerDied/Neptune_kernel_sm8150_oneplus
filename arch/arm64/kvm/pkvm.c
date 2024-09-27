@@ -920,14 +920,21 @@ static int __pkvm_pgtable_stage2_reclaim(struct kvm_pgtable *pgt, u64 start, u64
 	struct kvm *kvm = kvm_s2_mmu_to_kvm(pgt->mmu);
 	pkvm_handle_t handle = kvm->arch.pkvm.handle;
 	struct pkvm_mapping *mapping;
+	u64 nr_busy;
 	int ret;
 
+retry:
+	nr_busy = 0;
 	for_each_mapping_in_range_safe(pgt, start, end, mapping) {
 		struct page *page;
 
 		ret = kvm_call_hyp_nvhe(__pkvm_reclaim_dying_guest,
 					handle, mapping->gfn,
 					(u64)mapping->nr_pages);
+		if (ret == -EBUSY) {
+			nr_busy++;
+			continue;
+		}
 		if (WARN_ON(ret))
 			continue;
 
@@ -936,6 +943,15 @@ static int __pkvm_pgtable_stage2_reclaim(struct kvm_pgtable *pgt, u64 start, u64
 		account_locked_vm(kvm->mm, mapping->nr_pages, false);
 		pkvm_mapping_remove(mapping, &pgt->pkvm_mappings);
 		kfree(mapping);
+	}
+
+	if (nr_busy) {
+		do {
+			ret = kvm_call_hyp_nvhe(__pkvm_reclaim_dying_guest_ffa_resources, handle);
+			WARN_ON(ret && ret != -EAGAIN);
+			cond_resched();
+		} while (ret == -EAGAIN);
+		goto retry;
 	}
 
 	return 0;
