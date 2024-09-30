@@ -268,6 +268,8 @@ DECLARE_KVM_HOST_HCALL(int, __pkvm_finalize_teardown_vm,
 	pkvm_handle_t, handle)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_reclaim_dying_guest_ffa_resources,
 	pkvm_handle_t, handle)
+DECLARE_KVM_HOST_HCALL(int, __pkvm_notify_guest_vm_avail,
+	pkvm_handle_t, handle)
 DECLARE_KVM_HOST_HCALL(void, __pkvm_vcpu_load,
 	pkvm_handle_t, handle, unsigned int, vcpu_idx, u64, hcr_el2)
 DECLARE_KVM_HOST_HCALL0(void, __pkvm_vcpu_put)

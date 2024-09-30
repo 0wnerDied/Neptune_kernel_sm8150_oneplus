@@ -1528,6 +1528,12 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_reclaim_dying_guest_ffa_resources,
 	return __pkvm_reclaim_dying_guest_ffa_resources(handle);
 }
 
+DEFINE_KVM_HOST_HCALL(int, __pkvm_notify_guest_vm_avail,
+	pkvm_handle_t, handle)
+{
+	return __pkvm_notify_guest_vm_avail(handle);
+}
+
 DEFINE_KVM_HOST_HCALL0(u64, __pkvm_host_get_ffa_version)
 {
 	return ffa_get_hypervisor_version();
@@ -1800,6 +1806,7 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_start_teardown_vm),
 	HANDLE_FUNC(__pkvm_finalize_teardown_vm),
 	HANDLE_FUNC(__pkvm_reclaim_dying_guest_ffa_resources),
+	HANDLE_FUNC(__pkvm_notify_guest_vm_avail),
 	HANDLE_FUNC(__pkvm_vcpu_load),
 	HANDLE_FUNC(__pkvm_vcpu_put),
 	HANDLE_FUNC(__pkvm_vcpu_sync_state),
