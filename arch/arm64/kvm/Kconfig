@@ -113,6 +113,18 @@ config PKVM_STACKTRACE
 endif # NVHE_EL2_DEBUG
 endif # KVM
 
+config PROTECTED_NVHE_FTRACE
+	bool "Protected KVM hypervisor function tracing"
+	depends on KVM
+	depends on NVHE_EL2_TRACING
+	default n
+	help
+	  Say Y here to enable func and func_ret hypervisor tracing events.
+	  Those events are raised whenever the hypervisor branch to a
+	  function.
+
+	  If unsure, Say N.
+
 config PKVM_MODULE_PATH
 	string "Path to pKVM modules"
 	default ""

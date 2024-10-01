@@ -103,6 +103,8 @@ unsigned long __hyp_ftrace_trace(unsigned long ip, unsigned long parent)
 {
 	unsigned long func = __kern_addr(ip);
 
+	trace_func(func, __kern_addr(parent));
+
 	/* Only install the trampoline if we can revert to the original parent */
 	if (hyp_ftrace_func_push(func, parent))
 		return (unsigned long)__hyp_ftrace_ret_tramp;
@@ -115,6 +117,7 @@ unsigned long __hyp_ftrace_ret_trace(void)
 	struct hyp_ftrace_stack_frame *frame = hyp_ftrace_func_pop();
 
 	BUG_ON(!frame);
+	trace_func_ret(frame->func);
 
 	return frame->ret;
 }
@@ -123,8 +126,10 @@ void hyp_ftrace_ret_flush(void)
 {
 	struct hyp_ftrace_stack_frame *frame = hyp_ftrace_func_pop();
 
-	while (frame)
+	while (frame) {
+		trace_func_ret(frame->func);
 		frame = hyp_ftrace_func_pop();
+	}
 }
 
 static int __get_enable_ins(unsigned long ip, u32 *insn, void *tramp)
