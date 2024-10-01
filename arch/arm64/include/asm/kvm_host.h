@@ -2031,4 +2031,6 @@ static inline void pkvm_iommu_sg_free(struct pkvm_iommu_sg *sg, unsigned int nen
 	free_pages_exact(sg, pkvm_iommu_sg_nents_size(nents));
 }
 
+#define __KVM_HAVE_ARCH_ASSIGNED_DEVICE_GROUP
+
 #endif /* __ARM64_KVM_HOST_H__ */
