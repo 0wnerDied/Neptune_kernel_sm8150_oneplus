@@ -109,6 +109,8 @@ enum __kvm_host_smccc_func {
 	__KVM_HOST_SMCCC_FUNC___pkvm_hyp_reclaimable,
 	__KVM_HOST_SMCCC_FUNC___pkvm_host_share_hyp,
 	__KVM_HOST_SMCCC_FUNC___pkvm_host_unshare_hyp,
+	__KVM_HOST_SMCCC_FUNC___pkvm_sync_ftrace,
+	__KVM_HOST_SMCCC_FUNC___pkvm_disable_ftrace,
 
 	MARKER(__KVM_HOST_SMCCC_FUNC_PKVM_ONLY),
 

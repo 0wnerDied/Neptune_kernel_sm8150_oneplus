@@ -281,6 +281,9 @@ DECLARE_KVM_HOST_HCALL(int, __pkvm_ptdump,
 	pkvm_handle_t, handle, enum pkvm_ptdump_ops, op,
 	struct pkvm_ptdump_log_hdr __kern *, log)
 DECLARE_KVM_HOST_HCALL0(u64, __pkvm_host_get_ffa_version)
+DECLARE_KVM_HOST_HCALL(int, __pkvm_sync_ftrace,
+	unsigned long, host_func_pg)
+DECLARE_KVM_HOST_HCALL0(int, __pkvm_disable_ftrace)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_register_hcall, ulong, hfn_hyp_va)
 
 #endif /* __ARM64_KVM_HCALL_H__ */

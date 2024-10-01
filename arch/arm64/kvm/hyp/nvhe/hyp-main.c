@@ -1678,6 +1678,17 @@ DEFINE_KVM_HOST_HCALL(void, __tracing_write_event,
 	trace_selftest(id);
 }
 
+DEFINE_KVM_HOST_HCALL(int, __pkvm_sync_ftrace,
+	unsigned long, host_func_pg)
+{
+	return __pkvm_sync_ftrace(host_func_pg);
+}
+
+DEFINE_KVM_HOST_HCALL0(int, __pkvm_disable_ftrace)
+{
+	return __pkvm_disable_ftrace();
+}
+
 DEFINE_KVM_HOST_HCALL(void, __vgic_v5_make_resident,
 		      struct vgic_v5_cpu_if __kern *, cpu_if)
 {
@@ -1800,6 +1811,8 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_hyp_reclaimable),
 	HANDLE_FUNC(__pkvm_host_share_hyp),
 	HANDLE_FUNC(__pkvm_host_unshare_hyp),
+	HANDLE_FUNC(__pkvm_sync_ftrace),
+	HANDLE_FUNC(__pkvm_disable_ftrace),
 
 	HANDLE_FUNC(__pkvm_host_donate_guest),
 	HANDLE_FUNC(__pkvm_host_share_guest),
