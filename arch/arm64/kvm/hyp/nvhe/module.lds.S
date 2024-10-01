@@ -35,4 +35,11 @@ SECTIONS {
 		*(_hyp_string_fmts)
 		__hyp_string_fmts_end = .;
 	}
+
+	.hyp.patchable_function_entries : {
+		__hyp_section_.hyp.patchable_function_entries = .;
+		*(__patchable_function_entries __patchable_function_entries.*)
+	}
+
+	}
 }
