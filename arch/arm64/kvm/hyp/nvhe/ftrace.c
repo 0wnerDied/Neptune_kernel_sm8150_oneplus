@@ -320,6 +320,33 @@ void hyp_ftrace_setup_core(void)
 			 __get_enable_disable_ins_early, __hyp_ftrace_tramp);
 }
 
+unsigned long *hyp_ftrace_find_host_func(unsigned long host_func,
+					 unsigned long *funcs,
+					 unsigned long *funcs_end)
+{
+	if (!funcs) {
+		funcs = __hyp_patchable_function_entries_start;
+		funcs_end = __hyp_patchable_function_entries_end;
+	}
+
+	while (funcs < funcs_end) {
+		if (!*funcs)
+			break;
+
+		if (*funcs == HYP_FTRACE_SKIP_FUNC) {
+			funcs++;
+			continue;
+		}
+
+		if (__kern_addr(get_func(*funcs)) == funcs_pg_func(host_func))
+			return funcs;
+
+		funcs++;
+	}
+
+	return NULL;
+}
+
 /*
  * funcs_pg is the host donated page containing the list of functions to
  * enable/disable.

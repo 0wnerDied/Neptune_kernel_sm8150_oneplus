@@ -17,6 +17,7 @@
 #include <asm/kvm_hyptrace.h>
 #include <asm/kvm_mmu.h>
 #include <asm/kvm_pkvm.h>
+#include <asm/kvm_pkvm_module.h>
 #include <asm/setup.h>
 #include <asm/text-patching.h>
 
@@ -826,6 +827,75 @@ void hyp_ftrace_init(void)
 	kvm_nvhe_sym(hyp_text_start_kern_va) = (unsigned long)__hyp_text_start;
 }
 
+extern void kvm_nvhe_sym(__hyp_ftrace_tramp)(void);
+
+static int hyp_ftrace_init_mod_tramp(struct pkvm_el2_module *mod)
+{
+	u64 tramp_dst = (u64)kern_hyp_va(lm_alias((unsigned long)kvm_nvhe_sym(__hyp_ftrace_tramp)));
+	enum aarch64_insn_register reg = AARCH64_INSN_REG_16;
+	void *tramp = mod->text.end - 20; /* see module.lds.h */
+	static __le32 insns[5];
+	__le32 *insn = insns;
+	int shift = 0;
+
+	/*
+	 * adrp is not enough for that massive jump between the private and
+	 * linear, it's not a trampoline we need, it's a space shuttle!
+	 *
+	 * XXX: Relocate .hyp.text into the private range
+	 */
+
+	if (*insn)
+		goto write;
+
+	while (shift < 64) {
+		u64 mask = GENMASK(shift + 15, shift);
+
+		*insn = cpu_to_le32(
+			aarch64_insn_gen_movewide(
+				AARCH64_INSN_REG_16,
+				(tramp_dst & mask) >> shift,
+				shift,
+				AARCH64_INSN_VARIANT_64BIT,
+				shift ? AARCH64_INSN_MOVEWIDE_KEEP : AARCH64_INSN_MOVEWIDE_ZERO));
+		shift += 16;
+		insn++;
+	}
+
+	*insn = cpu_to_le32(aarch64_insn_gen_branch_reg(reg, AARCH64_INSN_BRANCH_NOLINK));
+
+write:
+	return aarch64_insn_copy((void *)tramp, insns, sizeof(insns))
+		? 0 : -EINVAL;
+}
+
+static void hyp_ftrace_init_mod(struct pkvm_el2_module *mod)
+{
+	int ret = -ERANGE;
+
+	if (!pkvm_el2_mod_in_mod_direct(mod)) {
+		pr_warn("Module outside direct range, disabling hyp ftrace\n");
+	} else {
+		/* Install a trampoline to reach __hyp_ftrace_tramp */
+		ret = hyp_ftrace_init_mod_tramp(mod);
+		if (ret)
+			pr_warn("Failed to install trampoline for hyp ftrace\n");
+	}
+
+	mutex_lock(&hyp_ftrace_funcs_lock);
+
+	hyp_ftrace_funcs_init(mod->patchable_function_entries.start,
+			      mod->patchable_function_entries.end,
+			      mod->sections.start - mod->hyp_va,
+			      ret);
+
+	mutex_unlock(&hyp_ftrace_funcs_lock);
+
+	if (!ret)
+		sync_icache_aliases((unsigned long)mod->text.start,
+				    (unsigned long)mod->text.end);
+}
+
 static int enable_func_hyp_event(unsigned short id, bool enable)
 {
 	struct remote_event *event;
@@ -870,6 +940,7 @@ handled:
 	return ret;
 }
 #else
+static void hyp_ftrace_init_mod(struct pkvm_el2_module *mod) { }
 static int enable_func_hyp_event(unsigned short id, bool enable)
 {
 	return 0;
@@ -973,11 +1044,16 @@ static int hyp_event_table_init(struct remote_event *event,
 	return 0;
 }
 
-int hyp_trace_init_mod_events(struct remote_event *event,
-			      struct hyp_event_id *hyp_event_id, int nr_events,
-			      struct hyp_string_fmt *fmt, int nr_fmts)
+int hyp_trace_init_mod_events(struct pkvm_el2_module *mod)
 {
+	struct hyp_event_id *hyp_event_id = mod->event_ids.start;
+	struct hyp_string_fmt *fmt = mod->hyp_string_fmts;
+	struct remote_event *event = (struct remote_event *)mod->hyp_events;
+	size_t nr_events = mod->nr_hyp_events;
+	size_t nr_fmts = mod->nr_hyp_string_fmts;
 	int ret;
+
+	hyp_ftrace_init_mod(mod);
 
 	if ((nr_events || nr_fmts) && WARN_ON(!hyp_event_id))
 		return -EINVAL;

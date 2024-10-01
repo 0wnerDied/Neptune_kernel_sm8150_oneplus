@@ -46,7 +46,9 @@ static inline pid_t __tracing_get_vcpu_pid(struct kvm_cpu_context *host_ctxt)
 
 void *tracing_reserve_entry(unsigned long length);
 void tracing_commit_entry(void);
-int register_hyp_event_ids(void *event_ids, size_t nr_events);
+int register_hyp_mod_events(void *event_ids, size_t nr_events,
+			    void *funcs, void *funcs_end,
+			    void *tramp, unsigned long hyp_kern_offset);
 
 /*
  * The trace_hyp_printk boilerplate is too fiddly to be declared with
@@ -142,6 +144,9 @@ int __tracing_enable_event(unsigned short id, bool enable);
 
 #ifdef CONFIG_PROTECTED_NVHE_FTRACE
 void hyp_ftrace_setup_core(void);
+unsigned long *hyp_ftrace_find_host_func(unsigned long host_func,
+					 unsigned long *funcs,
+					 unsigned long *funcs_end);
 void *hyp_ftrace_sync(unsigned long *func_pg, unsigned long *funcs,
 		      unsigned long *funcs_end, void *tramp);
 void hyp_ftrace_setup(unsigned long *funcs, unsigned long *funcs_end,
@@ -159,12 +164,12 @@ static inline int __pkvm_sync_ftrace(unsigned long host_func_pg) { return -EOPNO
 static inline int __pkvm_disable_ftrace(void) { return -EOPNOTSUPP; }
 #endif /* CONFIG_PROTECTED_NVHE_FTRACE */
 #else /* CONFIG_NVHE_EL2_TRACING */
+static inline int
+register_hyp_mod_events(void *event_ids, size_t nr_events,
+			void *funcs, void *funcs_end,
+			void *tramp, unsigned long hyp_kern_offset) { return 0; }
 static inline void *tracing_reserve_entry(unsigned long length) { return NULL; }
 static inline void tracing_commit_entry(void) { }
-static inline int register_hyp_event_ids(void *event_ids, size_t nr_events)
-{
-	return -ENODEV;
-}
 #define HYP_EVENT(__name, __proto, __struct, __assign, __printk)      \
 	static inline void trace_##__name(__proto) {}
 #define REMOTE_EVENT_CUSTOM_PRINTK(...)
