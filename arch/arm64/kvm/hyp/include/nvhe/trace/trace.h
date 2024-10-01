@@ -139,7 +139,19 @@ int __tracing_swap_reader(unsigned int cpu);
 void __tracing_update_clock(u32 mult, u32 shift, u64 epoch_ns, u64 epoch_cyc);
 int __tracing_reset(unsigned int cpu);
 int __tracing_enable_event(unsigned short id, bool enable);
+
+#ifdef CONFIG_PROTECTED_NVHE_FTRACE
+void hyp_ftrace_setup_core(void);
+void hyp_ftrace_setup(unsigned long *funcs, unsigned long *funcs_end,
+		      unsigned long hyp_kern_offset, void *tramp);
+void hyp_ftrace_ret_flush(void);
 #else
+static inline void hyp_ftrace_setup_core(void) { }
+static inline void hyp_ftrace_ret_flush(void) { }
+static inline void hyp_ftrace_setup(unsigned long *funcs, unsigned long *funcs_end,
+				    unsigned long hyp_kern_offset, void *tramp) { }
+#endif /* CONFIG_PROTECTED_NVHE_FTRACE */
+#else /* CONFIG_NVHE_EL2_TRACING */
 static inline void *tracing_reserve_entry(unsigned long length) { return NULL; }
 static inline void tracing_commit_entry(void) { }
 static inline int register_hyp_event_ids(void *event_ids, size_t nr_events)
@@ -158,5 +170,8 @@ static inline int __tracing_swap_reader(unsigned int cpu) { return -ENODEV; }
 static inline void __tracing_update_clock(u32 mult, u32 shift, u64 epoch_ns, u64 epoch_cyc) { }
 static inline int __tracing_reset(unsigned int cpu) { return -ENODEV; }
 static inline int __tracing_enable_event(unsigned short id, bool enable)  { return -ENODEV; }
+
+static inline void hyp_ftrace_setup_core(void) { }
+static inline void hyp_ftrace_ret_flush(void) { }
 #endif
 #endif

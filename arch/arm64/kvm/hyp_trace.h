@@ -21,4 +21,10 @@ hyp_trace_init_mod_events(struct remote_event *event,
 	return 0;
 }
 #endif
+
+#ifdef CONFIG_PROTECTED_NVHE_FTRACE
+void hyp_ftrace_init(void);
+#else
+static inline void hyp_ftrace_init(void) { }
+#endif
 #endif

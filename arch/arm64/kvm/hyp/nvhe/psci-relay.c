@@ -292,6 +292,7 @@ static void __noreturn __kvm_host_psci_cpu_entry(unsigned long pc, unsigned long
 	pkvm_psci_notify(PKVM_PSCI_CPU_ENTRY, host_ctxt);
 	__pkvm_mask_serror();
 	trace_hyp_exit(host_ctxt, HYP_REASON_ERET);
+	hyp_ftrace_ret_flush();
 	__host_enter(host_ctxt);
 }
 

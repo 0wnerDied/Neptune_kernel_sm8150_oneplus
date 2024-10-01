@@ -5,6 +5,8 @@
 #include <linux/ring_buffer.h>
 #include <linux/trace_remote_event.h>
 
+#include <asm/hyp_image.h>
+
 struct hyp_trace_desc {
 	unsigned long			bpages_backing_start;
 	size_t				bpages_backing_size;
@@ -33,4 +35,6 @@ struct hyp_string_fmt {
 
 extern const struct hyp_string_fmt __hyp_string_fmts_start[];
 extern const struct hyp_string_fmt __hyp_string_fmts_end[];
+
+extern unsigned long kvm_nvhe_sym(hyp_text_start_kern_va);
 #endif

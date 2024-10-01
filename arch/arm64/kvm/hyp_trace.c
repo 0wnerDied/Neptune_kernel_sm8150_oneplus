@@ -5,6 +5,7 @@
  */
 
 #include <linux/cpumask.h>
+#include <linux/glob.h>
 #include <linux/trace_remote.h>
 #include <linux/tracefs.h>
 #include <linux/simple_ring_buffer.h>
@@ -16,6 +17,8 @@
 #include <asm/kvm_hyptrace.h>
 #include <asm/kvm_mmu.h>
 #include <asm/kvm_pkvm.h>
+#include <asm/setup.h>
+#include <asm/text-patching.h>
 
 #include "hyp_trace.h"
 
@@ -593,6 +596,91 @@ static void __hyp_trace_printk(struct remote_event_format_hyp_printk *entry, str
 		trace_seq_putc(seq, '\n');
 }
 
+#ifdef CONFIG_PROTECTED_NVHE_FTRACE
+extern unsigned long __hyp_patchable_function_entries_start[];
+extern unsigned long __hyp_patchable_function_entries_end[];
+
+static int hyp_ftrace_init_lr_ins(unsigned long addr)
+{
+	u32 old, new;
+
+	if (aarch64_insn_read((void *)addr, &old))
+		return -EFAULT;
+
+	if (old != aarch64_insn_gen_nop())
+		return -EINVAL;
+
+	new = aarch64_insn_gen_move_reg(AARCH64_INSN_REG_9,
+					AARCH64_INSN_REG_LR,
+					AARCH64_INSN_VARIANT_64BIT);
+	if (aarch64_insn_patch_text_nosync((void *)addr, new))
+		return -EPERM;
+
+	return 0;
+}
+
+/* Instructions are word-aligned, let's repurpose the LSB */
+#define func_enable(func)      ((func) | 0x1)
+
+#define HYP_FTRACE_SKIP_FUNC (-1ULL)
+
+static void hyp_ftrace_funcs_init(unsigned long *funcs, unsigned long *funcs_end,
+				  unsigned long hyp_kern_offset, bool clear)
+{
+	unsigned long *func = funcs;
+	int ret;
+
+	if (clear) {
+		if (funcs < funcs_end)
+			*funcs = 0;
+		return;
+	}
+
+	while (func < funcs_end) {
+		unsigned long kern_addr = *func + hyp_kern_offset;
+		char sym[KSYM_SYMBOL_LEN];
+
+		if (!*func)
+			break;
+
+		sprint_symbol_no_offset(sym, kern_addr);
+		if (!strncmp(sym, "__kvm_nvhe_$", 12))
+			goto skip;
+
+		ret = hyp_ftrace_init_lr_ins(kern_addr);
+		if (ret) {
+			pr_warn("Failed to patch %ps (%d)\n", (void *)kern_addr, ret);
+			goto skip;
+		}
+
+		*func = func_enable(*func);
+		goto next;
+
+skip:
+		*func = HYP_FTRACE_SKIP_FUNC;
+next:
+		func++;
+	}
+}
+
+void hyp_ftrace_init(void)
+{
+	unsigned long hyp_base;
+
+	if (!is_protected_kvm_enabled())
+		return;
+
+	hyp_base = (unsigned long)kern_hyp_va(lm_alias((unsigned long)__hyp_text_start));
+
+	hyp_ftrace_funcs_init(__hyp_patchable_function_entries_start,
+			      __hyp_patchable_function_entries_end,
+			      (unsigned long)__hyp_text_start - hyp_base, false);
+
+	/* For the hypervisor to compute its hyp_kern_offset */
+	kvm_nvhe_sym(hyp_text_start_kern_va) = (unsigned long)__hyp_text_start;
+}
+#endif
+
 static struct trace_remote *hyp_trace_remote;
 
 static int hyp_event_table_init(struct remote_event *event,
@@ -649,7 +737,7 @@ int hyp_trace_init_mod_events(struct remote_event *event,
 
 int __init kvm_hyp_trace_init(void)
 {
-	int cpu;
+	int cpu, ret;
 
 	if (is_kernel_in_hyp_mode())
 		return 0;
@@ -671,8 +759,10 @@ int __init kvm_hyp_trace_init(void)
 	total_printk_fmts = ((struct hyp_string_fmt *)__hyp_string_fmts_end -
 			     (struct hyp_string_fmt *)__hyp_string_fmts_start);
 
-	hyp_event_table_init(__hyp_events_start, __hyp_event_ids_start,
-			     __hyp_events_end - __hyp_events_start);
+	ret = hyp_event_table_init(__hyp_events_start, __hyp_event_ids_start,
+				   __hyp_events_end - __hyp_events_start);
+	if (ret)
+		return ret;
 
 	hyp_trace_remote = trace_remote_register("hypervisor",
 						 &trace_remote_callbacks,
