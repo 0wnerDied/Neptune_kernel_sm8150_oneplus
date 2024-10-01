@@ -340,76 +340,6 @@ static int hyp_trace_reset(unsigned int cpu, void *priv)
 	return kvm_call_hyp_nvhe(__tracing_reset, cpu);
 }
 
-static int hyp_trace_enable_event(unsigned short id, bool enable, void *priv)
-{
-	struct hyp_event_id *event_id = lm_alias(&__hyp_event_ids_start[id]);
-	struct page *page;
-	atomic_t *enabled;
-	void *map;
-
-	if (is_protected_kvm_enabled())
-		return kvm_call_hyp_nvhe(__tracing_enable_event, id, enable);
-
-	enabled = &event_id->enabled;
-	page = virt_to_page(enabled);
-	map = vmap(&page, 1, VM_MAP, PAGE_KERNEL);
-	if (!map)
-		return -ENOMEM;
-
-	enabled = map + offset_in_page(enabled);
-	atomic_set(enabled, enable);
-
-	vunmap(map);
-
-	return 0;
-}
-
-static int hyp_trace_clock_show(struct seq_file *m, void *v)
-{
-	seq_puts(m, "[boot]\n");
-
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(hyp_trace_clock);
-
-static ssize_t hyp_trace_write_event_write(struct file *f, const char __user *ubuf,
-					   size_t cnt, loff_t *pos)
-{
-	unsigned long val;
-	int ret;
-
-	ret = kstrtoul_from_user(ubuf, cnt, 10, &val);
-	if (ret)
-		return ret;
-
-	kvm_call_hyp_nvhe(__tracing_write_event, val);
-
-	return cnt;
-}
-
-static const struct file_operations hyp_trace_write_event_fops = {
-	.write	= hyp_trace_write_event_write,
-};
-
-static int hyp_trace_init_tracefs(struct dentry *d, void *priv)
-{
-	if (!tracefs_create_file("write_event", 0200, d, NULL, &hyp_trace_write_event_fops))
-		return -ENOMEM;
-
-	return tracefs_create_file("trace_clock", 0440, d, NULL, &hyp_trace_clock_fops) ?
-		0 : -ENOMEM;
-}
-
-static struct trace_remote_callbacks trace_remote_callbacks = {
-	.init			= hyp_trace_init_tracefs,
-	.load_trace_buffer	= hyp_trace_load,
-	.unload_trace_buffer	= hyp_trace_unload,
-	.enable_tracing		= hyp_trace_enable_tracing,
-	.swap_reader_page	= hyp_trace_swap_reader_page,
-	.reset			= hyp_trace_reset,
-	.enable_event		= hyp_trace_enable_event,
-};
-
 static const char *__hyp_enter_exit_str(u8 reason, pid_t vcpu);
 
 struct hyp_table {
@@ -619,8 +549,207 @@ static int hyp_ftrace_init_lr_ins(unsigned long addr)
 	return 0;
 }
 
+static unsigned long *hyp_ftrace_funcs_pg;
+static char hyp_ftrace_filter_early[128];
+
+static __init int setup_hyp_ftrace_filter_early_early(char *str)
+{
+	strscpy(hyp_ftrace_filter_early, str, sizeof(hyp_ftrace_filter_early));
+
+	return 1;
+}
+__setup("hyp_ftrace_filter=", setup_hyp_ftrace_filter_early_early);
+
+static DEFINE_MUTEX(hyp_ftrace_funcs_lock);
+
 /* Instructions are word-aligned, let's repurpose the LSB */
-#define func_enable(func)      ((func) | 0x1)
+#define func_enable(func)	((func) | 0x1)
+#define func_disable(func)	((func) & (~BIT(0)))
+#define func_is_enabled(func)	((func) & BIT(0))
+
+/* The last 8-bytes store are a pointer to the next page */
+#define funcs_pg_end(pg) ((typeof(pg))((void *)(pg) + PAGE_SIZE - 8))
+
+#define for_each_funcs_pg(pg) \
+	for (pg = hyp_ftrace_funcs_pg; pg; pg = (typeof(pg))*((unsigned long *)funcs_pg_end(pg)))
+
+#define for_each_func(pg, func) \
+	for (func = pg; (void *)func < funcs_pg_end(pg) && *func; func++)
+
+static int hyp_ftrace_func_add(unsigned long entry, bool enable)
+{
+	static void *funcs_pg_end;
+	static void *entry_addr;
+
+	if (!entry_addr) {
+		entry_addr = hyp_ftrace_funcs_pg;
+		funcs_pg_end = funcs_pg_end(entry_addr);
+	}
+
+	if (entry_addr >= funcs_pg_end) {
+		unsigned long new_func_pg;
+
+		new_func_pg = __get_free_page(GFP_KERNEL);
+		if (!new_func_pg)
+			return -ENOMEM;
+
+		memset((char *)new_func_pg, 0, PAGE_SIZE);
+
+		*(unsigned long *)entry_addr = new_func_pg;
+		entry_addr = (unsigned long *)new_func_pg;
+		funcs_pg_end = funcs_pg_end(entry_addr);
+	}
+
+	*(unsigned long *)entry_addr = enable ? func_enable(entry) : entry;
+	entry_addr += sizeof(entry);
+
+	return 0;
+}
+
+static bool hyp_ftrace_func_match(unsigned long kern_addr, const char *regex)
+{
+	char sym[KSYM_SYMBOL_LEN];
+	char *modname;
+
+	if (!strlen(regex))
+		return true;
+
+	kallsyms_lookup(kern_addr, NULL, NULL, &modname, sym);
+
+	return glob_match(regex, sym);
+}
+
+static int hyp_ftrace_funcs_apply_filter(const char *filter, bool enable)
+{
+	bool match = false;
+	void *func_pg;
+
+	for_each_funcs_pg(func_pg) {
+		unsigned long *func;
+
+		for_each_func(func_pg, func) {
+			if (hyp_ftrace_func_match(func_disable(*func), filter)) {
+				*func = enable ? func_enable(*func) : func_disable(*func);
+				match = true;
+			}
+		}
+	}
+
+	return match ? 0 : -EINVAL;
+}
+
+static int hyp_ftrace_filter_show(struct seq_file *m, void *v)
+{
+	void *func_pg;
+
+	guard(mutex)(&hyp_ftrace_funcs_lock);
+
+	for_each_funcs_pg(func_pg) {
+		char sym[KSYM_SYMBOL_LEN];
+		unsigned long *func;
+		char *modname;
+
+		for_each_func(func_pg, func) {
+			if (!func_is_enabled(*func))
+				continue;
+
+			kallsyms_lookup(func_disable(*func), NULL, NULL,
+					&modname, sym);
+			seq_printf(m, "%s\n", sym);
+		}
+	}
+
+	return 0;
+}
+
+static int hyp_ftrace_sync(bool force_enable, bool force_sync)
+{
+	static bool enabled;
+	void *func_pg;
+	bool enable;
+	int ret;
+
+	lockdep_assert_held(&hyp_ftrace_funcs_lock);
+
+	enable = remote_event_func.enabled || remote_event_func_ret.enabled || force_enable;
+	force_sync = force_sync && enable;
+
+	if (!force_sync && enable == enabled)
+		return 0;
+
+	if (!enable) {
+		kvm_call_hyp_nvhe(__pkvm_disable_ftrace);
+		enabled = false;
+		return 0;
+	}
+
+	for_each_funcs_pg(func_pg) {
+		ret = kvm_call_hyp_nvhe(__pkvm_sync_ftrace, (unsigned long)func_pg);
+		if (ret) {
+			if (!enabled)
+				kvm_call_hyp_nvhe(__pkvm_disable_ftrace);
+			return ret;
+		}
+	}
+
+	enabled = true;
+
+	return 0;
+}
+
+static ssize_t
+hyp_ftrace_filter_write(struct file *filp, const char __user *ubuf, size_t cnt,
+			loff_t *ppos)
+{
+	struct seq_file *m = filp->private_data;
+	bool enable = (bool)m->private;
+	char regex[128];
+	int ret;
+
+	if (!cnt)
+		return 0;
+
+	if (cnt >= sizeof(regex))
+		return -E2BIG;
+
+	if (copy_from_user(regex, ubuf, cnt))
+		return -EFAULT;
+
+	regex[cnt] = '\0';
+	if (regex[cnt - 1] == '\n')
+		regex[cnt - 1] = '\0';
+
+	guard(mutex)(&hyp_ftrace_funcs_lock);
+
+	ret = hyp_ftrace_funcs_apply_filter(regex, enable);
+	if (ret)
+		return ret;
+
+	ret = hyp_ftrace_sync(false, true);
+	if (ret)
+		return ret;
+
+	return cnt;
+}
+
+static int hyp_ftrace_filter_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, hyp_ftrace_filter_show, inode->i_private);
+}
+
+static const struct file_operations hyp_ftrace_filter_fops = {
+	.open		= hyp_ftrace_filter_open,
+	.read		= seq_read,
+	.write		= hyp_ftrace_filter_write,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static const struct file_operations hyp_ftrace_notrace_fops = {
+	.open		= hyp_ftrace_filter_open,
+	.write		= hyp_ftrace_filter_write,
+	.release	= single_release,
+};
 
 #define HYP_FTRACE_SKIP_FUNC (-1ULL)
 
@@ -639,6 +768,7 @@ static void hyp_ftrace_funcs_init(unsigned long *funcs, unsigned long *funcs_end
 	while (func < funcs_end) {
 		unsigned long kern_addr = *func + hyp_kern_offset;
 		char sym[KSYM_SYMBOL_LEN];
+		bool enable;
 
 		if (!*func)
 			break;
@@ -653,7 +783,17 @@ static void hyp_ftrace_funcs_init(unsigned long *funcs, unsigned long *funcs_end
 			goto skip;
 		}
 
-		*func = func_enable(*func);
+		enable = hyp_ftrace_func_match(kern_addr, hyp_ftrace_filter_early);
+		if (hyp_ftrace_func_add(kern_addr, enable))
+			goto skip;
+
+		/*
+		 * Tell the hypervisor to enable the function as early as
+		 * possible
+		 */
+		if (enable)
+			*func = func_enable(*func);
+
 		goto next;
 
 skip:
@@ -670,6 +810,12 @@ void hyp_ftrace_init(void)
 	if (!is_protected_kvm_enabled())
 		return;
 
+	hyp_ftrace_funcs_pg = (unsigned long *)__get_free_page(GFP_KERNEL);
+	if (!hyp_ftrace_funcs_pg)
+		return;
+
+	memset(hyp_ftrace_funcs_pg, 0, PAGE_SIZE);
+
 	hyp_base = (unsigned long)kern_hyp_va(lm_alias((unsigned long)__hyp_text_start));
 
 	hyp_ftrace_funcs_init(__hyp_patchable_function_entries_start,
@@ -679,7 +825,139 @@ void hyp_ftrace_init(void)
 	/* For the hypervisor to compute its hyp_kern_offset */
 	kvm_nvhe_sym(hyp_text_start_kern_va) = (unsigned long)__hyp_text_start;
 }
+
+static int enable_func_hyp_event(unsigned short id, bool enable)
+{
+	struct remote_event *event;
+	int ret = 1;
+
+	if (id == remote_event_func.id)
+		event = &remote_event_func;
+	else if (id == remote_event_func_ret.id)
+		event = &remote_event_func_ret;
+	else
+		return 0;
+
+	if (!is_protected_kvm_enabled())
+		return -EOPNOTSUPP;
+
+	mutex_lock(&hyp_ftrace_funcs_lock);
+
+	if (enable == event->enabled)
+		goto handled;
+
+	if (enable) {
+		ret = hyp_ftrace_sync(true, false);
+		if (ret)
+			goto handled;
+	}
+
+	ret = kvm_call_hyp_nvhe(__tracing_enable_event, id, enable);
+	if (ret) {
+		hyp_ftrace_sync(false, false);
+		goto handled;
+	}
+
+	WRITE_ONCE(event->enabled, enable);
+
+	if (!enable)
+		hyp_ftrace_sync(false, false);
+
+	ret = 1;
+handled:
+	mutex_unlock(&hyp_ftrace_funcs_lock);
+
+	return ret;
+}
+#else
+static int enable_func_hyp_event(unsigned short id, bool enable)
+{
+	return 0;
+}
 #endif
+
+static int hyp_trace_enable_event(unsigned short id, bool enable, void *priv)
+{
+	struct hyp_event_id *event_id = lm_alias(&__hyp_event_ids_start[id]);
+	struct page *page;
+	atomic_t *enabled;
+	void *map;
+	int ret;
+
+	ret = enable_func_hyp_event(id, enable);
+	if (ret)
+		return ret > 0 ? 0 : ret;
+
+	if (is_protected_kvm_enabled())
+		return kvm_call_hyp_nvhe(__tracing_enable_event, id, enable);
+
+	enabled = &event_id->enabled;
+	page = virt_to_page(enabled);
+	map = vmap(&page, 1, VM_MAP, PAGE_KERNEL);
+	if (!map)
+		return -ENOMEM;
+
+	enabled = map + offset_in_page(enabled);
+	atomic_set(enabled, enable);
+
+	vunmap(map);
+
+	return 0;
+}
+
+static int hyp_trace_clock_show(struct seq_file *m, void *v)
+{
+	seq_puts(m, "[boot]\n");
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(hyp_trace_clock);
+
+static ssize_t hyp_trace_write_event_write(struct file *f, const char __user *ubuf,
+					   size_t cnt, loff_t *pos)
+{
+	unsigned long val;
+	int ret;
+
+	ret = kstrtoul_from_user(ubuf, cnt, 10, &val);
+	if (ret)
+		return ret;
+
+	kvm_call_hyp_nvhe(__tracing_write_event, val);
+
+	return cnt;
+}
+
+static const struct file_operations hyp_trace_write_event_fops = {
+	.write	= hyp_trace_write_event_write,
+};
+
+static int hyp_trace_init_tracefs(struct dentry *d, void *priv)
+{
+#ifdef CONFIG_PROTECTED_NVHE_FTRACE
+	if (is_protected_kvm_enabled()) {
+		tracefs_create_file("set_ftrace_filter", 0600, d, (void *)true,
+				    &hyp_ftrace_filter_fops);
+		tracefs_create_file("set_ftrace_notrace", 0200, d, (void *)false,
+				    &hyp_ftrace_notrace_fops);
+	}
+#endif
+	if (!tracefs_create_file("write_event", 0200, d, NULL, &hyp_trace_write_event_fops))
+		return -ENOMEM;
+
+	return tracefs_create_file("trace_clock", 0440, d, NULL, &hyp_trace_clock_fops) ?
+		0 : -ENOMEM;
+}
+
+static struct trace_remote_callbacks trace_remote_callbacks = {
+	.init			= hyp_trace_init_tracefs,
+	.load_trace_buffer	= hyp_trace_load,
+	.unload_trace_buffer	= hyp_trace_unload,
+	.enable_tracing		= hyp_trace_enable_tracing,
+	.swap_reader_page	= hyp_trace_swap_reader_page,
+	.reset			= hyp_trace_reset,
+	.enable_event		= hyp_trace_enable_event,
+};
 
 static struct trace_remote *hyp_trace_remote;
 
