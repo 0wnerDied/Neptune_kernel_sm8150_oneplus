@@ -1916,6 +1916,12 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_host_iommu_iotlb_sync_map,
 	return pkvm_iommu_iotlb_sync_map(domain_id, iova, size);
 }
 
+DEFINE_KVM_HOST_HCALL(int, __pkvm_device_hyp_assign_mmio,
+	u64, pfn, u64, nr_pages)
+{
+	return pkvm_device_hyp_assign_mmio(pfn, nr_pages);
+}
+
 typedef void (*hcall_t)(struct kvm_cpu_context *);
 
 #define HANDLE_FUNC(x)	[__KVM_HOST_SMCCC_FUNC_##x] = (hcall_t)handle_##x
@@ -2011,6 +2017,7 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_tlb_flush_vmid),
 	HANDLE_FUNC(__pkvm_ptdump),
 	HANDLE_FUNC(__pkvm_host_get_ffa_version),
+	HANDLE_FUNC(__pkvm_device_hyp_assign_mmio),
 };
 
 static void handle_host_hcall(struct kvm_cpu_context *host_ctxt)
