@@ -273,6 +273,8 @@ static inline unsigned long __pkvm_el2_mod_va(struct pkvm_el2_module *mod, void 
 
 	return (unsigned long)mod->hyp_va + offset;
 }
+
+void pkvm_el2_mod_frob_sections(Elf_Ehdr *ehdr, Elf_Shdr *sechdrs, char *secstrings);
 #else
 static inline int __pkvm_load_el2_module(struct module *this)
 {
