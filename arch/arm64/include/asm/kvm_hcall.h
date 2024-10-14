@@ -334,6 +334,8 @@ DECLARE_KVM_HOST_HCALL(int, __pkvm_ptdump,
 DECLARE_KVM_HOST_HCALL0(u64, __pkvm_host_get_ffa_version)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_device_hyp_assign_mmio,
 	u64, pfn, u64, nr_pages)
+DECLARE_KVM_HOST_HCALL(int, __pkvm_device_reclaim_mmio,
+	u64, pfn, u64, nr_pages)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_sync_ftrace,
 	unsigned long, host_func_pg)
 DECLARE_KVM_HOST_HCALL0(int, __pkvm_disable_ftrace)
