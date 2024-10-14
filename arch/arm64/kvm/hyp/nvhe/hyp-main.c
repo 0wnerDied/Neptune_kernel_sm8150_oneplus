@@ -1928,6 +1928,24 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_device_reclaim_mmio,
 	return pkvm_device_reclaim_mmio(pfn, nr_pages);
 }
 
+DEFINE_KVM_HOST_HCALL(int, __pkvm_host_map_guest_mmio,
+	u64, pfn, u64, gfn)
+{
+	struct pkvm_hyp_vcpu *hyp_vcpu;
+	int ret;
+
+	hyp_vcpu = pkvm_get_loaded_hyp_vcpu();
+	if (!hyp_vcpu || !pkvm_hyp_vcpu_is_protected(hyp_vcpu))
+		return -EINVAL;
+
+	/* Top-up our per-vcpu memcache from the host's */
+	ret = pkvm_refill_memcache(hyp_vcpu);
+	if (ret)
+		return ret;
+
+	return pkvm_host_map_guest_mmio(hyp_vcpu, pfn, gfn);
+}
+
 typedef void (*hcall_t)(struct kvm_cpu_context *);
 
 #define HANDLE_FUNC(x)	[__KVM_HOST_SMCCC_FUNC_##x] = (hcall_t)handle_##x
@@ -2025,6 +2043,7 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_host_get_ffa_version),
 	HANDLE_FUNC(__pkvm_device_hyp_assign_mmio),
 	HANDLE_FUNC(__pkvm_device_reclaim_mmio),
+	HANDLE_FUNC(__pkvm_host_map_guest_mmio),
 };
 
 static void handle_host_hcall(struct kvm_cpu_context *host_ctxt)

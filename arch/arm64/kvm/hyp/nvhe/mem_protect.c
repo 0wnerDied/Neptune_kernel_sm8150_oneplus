@@ -1285,6 +1285,17 @@ static int __hyp_check_page_state_range(phys_addr_t phys, u64 size,
 	return 0;
 }
 
+int hyp_check_range_owned(u64 phys_addr, u64 size)
+{
+	int ret;
+
+	hyp_lock_component();
+	ret = __hyp_check_page_state_range(phys_addr, size, PKVM_PAGE_OWNED);
+	hyp_unlock_component();
+
+	return ret;
+}
+
 static int __hyp_check_page_count_range(phys_addr_t phys, u64 size)
 {
 	for_each_hyp_page(page, phys, size) {
@@ -1370,8 +1381,9 @@ static int __get_valid_guest_pte(struct pkvm_hyp_vm *vm, u64 ipa,
 		return -ENOENT;
 
 	phys = kvm_pte_to_phys(pte);
+	/* Fails for the MMIO of an assigned device, which is a valid leaf. */
 	ret = check_range_allowed_memory(phys, phys + kvm_granule_size(level));
-	if (WARN_ON(ret))
+	if (ret)
 		return ret;
 
 	*ptep = pte;
