@@ -1233,7 +1233,7 @@ err_unlock:
 	return err;
 }
 
-static u64 __pkvm_memshare_page_req(struct kvm_vcpu *vcpu, u64 ipa)
+u64 __pkvm_memshare_page_req(struct kvm_vcpu *vcpu, u64 ipa)
 {
 	u64 elr;
 
@@ -1257,7 +1257,7 @@ static u64 __pkvm_memshare_page_req(struct kvm_vcpu *vcpu, u64 ipa)
 	return ARM_EXCEPTION_TRAP;
 }
 
-static u64 pkvm_request_split(struct pkvm_hyp_vcpu *hyp_vcpu, u64 gfn, u64 nr_pages)
+u64 pkvm_request_split(struct pkvm_hyp_vcpu *hyp_vcpu, u64 gfn, u64 nr_pages)
 {
 	struct pkvm_hyp_req *req = &hyp_vcpu->host_vcpu->arch.pkvm_hyp_req;
 	u64 elr;
