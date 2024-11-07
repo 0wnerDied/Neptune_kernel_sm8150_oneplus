@@ -1528,6 +1528,11 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_reclaim_dying_guest_ffa_resources,
 	return __pkvm_reclaim_dying_guest_ffa_resources(handle);
 }
 
+DEFINE_KVM_HOST_HCALL0(u64, __pkvm_host_get_ffa_version)
+{
+	return ffa_get_hypervisor_version();
+}
+
 DEFINE_KVM_HOST_HCALL0(int, __pkvm_hyp_alloc_selftest)
 {
 	struct pkvm_hyp_req req = { .type = PKVM_HYP_NO_REQ };
@@ -1800,6 +1805,7 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_vcpu_sync_state),
 	HANDLE_FUNC(__pkvm_tlb_flush_vmid),
 	HANDLE_FUNC(__pkvm_ptdump),
+	HANDLE_FUNC(__pkvm_host_get_ffa_version),
 };
 
 static void handle_host_hcall(struct kvm_cpu_context *host_ctxt)
