@@ -50,6 +50,9 @@
 
 #include "tick-internal.h"
 
+EXPORT_TRACEPOINT_SYMBOL_GPL(hrtimer_expire_entry);
+EXPORT_TRACEPOINT_SYMBOL_GPL(hrtimer_expire_exit);
+
 /*
  * Constants to set the queued state of the timer (INACTIVE, ENQUEUED)
  *
