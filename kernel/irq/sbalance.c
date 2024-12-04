@@ -260,6 +260,8 @@ static void balance_irqs(void)
 			continue;
 		}
 
+		/* Add this IRQ to its CPU's list of movable IRQs */
+		bd = per_cpu_ptr(&balance_data, cpu);
 		list_add_tail(&bi->move_node, &bd->movable_irqs);
 	}
 
@@ -405,7 +407,10 @@ static int __noreturn sbalance_thread(void *data)
 
 static int __init sbalance_init(void)
 {
-	BUG_ON(IS_ERR(kthread_run(sbalance_thread, NULL, "sbalanced")));
+	struct task_struct *t = kthread_run(sbalance_thread, NULL, "sbalanced");
+
+	if (WARN_ON_ONCE(IS_ERR(t)))
+		return PTR_ERR(t);
 	return 0;
 }
 late_initcall(sbalance_init);
