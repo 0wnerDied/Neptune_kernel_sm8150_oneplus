@@ -2121,7 +2121,10 @@ bool kvm_handle_pvm_hvc64(struct kvm_vcpu *vcpu, u64 *exit_code)
 		val[0] = SMCCC_RET_NOT_SUPPORTED;
 		break;
 	default:
-		handled = pkvm_handle_psci(hyp_vcpu);
+		if (is_ffa_call(fn))
+			handled = kvm_guest_ffa_handler(hyp_vcpu, exit_code);
+		else
+			handled = pkvm_handle_psci(hyp_vcpu);
 		goto out;
 	}
 
