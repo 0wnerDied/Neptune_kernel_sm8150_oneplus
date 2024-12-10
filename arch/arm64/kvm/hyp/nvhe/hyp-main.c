@@ -1292,6 +1292,21 @@ DEFINE_KVM_HOST_HCALL(void, __pkvm_tlb_flush_vmid,
 	put_pkvm_hyp_vm(hyp_vm);
 }
 
+DEFINE_KVM_HOST_HCALL(int, __pkvm_ptdump,
+	pkvm_handle_t, handle, enum pkvm_ptdump_ops, op,
+	struct pkvm_ptdump_log_hdr __kern *, log)
+{
+	switch (op) {
+	case PKVM_PTDUMP_GET_LEVEL:
+	case PKVM_PTDUMP_GET_RANGE:
+		return __pkvm_ptdump_get_config(handle, op);
+	case PKVM_PTDUMP_WALK_RANGE:
+		return __pkvm_ptdump_walk_range(handle, kern_hyp_va_host(log));
+	default:
+		return -EINVAL;
+	}
+}
+
 DEFINE_KVM_HOST_HCALL(void, __kvm_flush_cpu_context,
 	struct kvm_s2_mmu __kern *, mmu)
 {
@@ -1766,6 +1781,7 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_vcpu_put),
 	HANDLE_FUNC(__pkvm_vcpu_sync_state),
 	HANDLE_FUNC(__pkvm_tlb_flush_vmid),
+	HANDLE_FUNC(__pkvm_ptdump),
 };
 
 static void handle_host_hcall(struct kvm_cpu_context *host_ctxt)

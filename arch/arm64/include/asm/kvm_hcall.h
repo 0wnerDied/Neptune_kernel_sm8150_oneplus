@@ -28,9 +28,16 @@ enum pkvm_topup_id {
 	PKVM_TOPUP_HYP_ALLOC_SELFTEST,
 };
 
+enum pkvm_ptdump_ops {
+	PKVM_PTDUMP_GET_LEVEL,
+	PKVM_PTDUMP_GET_RANGE,
+	PKVM_PTDUMP_WALK_RANGE,
+};
+
 struct kvm;
 struct kvm_s2_mmu;
 struct kvm_vcpu;
+struct pkvm_ptdump_log_hdr;
 struct vgic_v3_cpu_if;
 struct vgic_v5_cpu_if;
 
@@ -264,6 +271,9 @@ DECLARE_KVM_HOST_HCALL0(void, __pkvm_vcpu_put)
 DECLARE_KVM_HOST_HCALL0(void, __pkvm_vcpu_sync_state)
 DECLARE_KVM_HOST_HCALL(void, __pkvm_tlb_flush_vmid,
 	pkvm_handle_t, handle)
+DECLARE_KVM_HOST_HCALL(int, __pkvm_ptdump,
+	pkvm_handle_t, handle, enum pkvm_ptdump_ops, op,
+	struct pkvm_ptdump_log_hdr __kern *, log)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_register_hcall, ulong, hfn_hyp_va)
 
 #endif /* __ARM64_KVM_HCALL_H__ */
