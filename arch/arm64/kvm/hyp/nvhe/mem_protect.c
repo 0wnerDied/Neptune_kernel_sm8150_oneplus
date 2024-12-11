@@ -2972,7 +2972,21 @@ int __pkvm_ownership_selftest(u64 pfn, u64 nr_pages, u64 pgtable_pfn,
 }
 #endif
 
-int __pkvm_ptdump_get_config(pkvm_handle_t handle, enum pkvm_ptdump_ops op)
+static int __pkvm_ptdump_get_host_config(enum pkvm_ptdump_ops op)
+{
+	int ret;
+
+	host_lock_component();
+	if (op == PKVM_PTDUMP_GET_LEVEL)
+		ret = host_mmu.pgt.start_level;
+	else
+		ret = host_mmu.pgt.ia_bits;
+	host_unlock_component();
+
+	return ret;
+}
+
+static int __pkvm_ptdump_get_guest_config(pkvm_handle_t handle, enum pkvm_ptdump_ops op)
 {
 	struct pkvm_hyp_vm *vm;
 	int ret;
@@ -2988,6 +3002,14 @@ int __pkvm_ptdump_get_config(pkvm_handle_t handle, enum pkvm_ptdump_ops op)
 
 	put_pkvm_hyp_vm(vm);
 	return ret;
+}
+
+int __pkvm_ptdump_get_config(pkvm_handle_t handle, enum pkvm_ptdump_ops op)
+{
+	if (!handle)
+		return __pkvm_ptdump_get_host_config(op);
+
+	return __pkvm_ptdump_get_guest_config(handle, op);
 }
 
 static int pkvm_ptdump_walker(const struct kvm_pgtable_visit_ctx *ctx,
@@ -3059,6 +3081,28 @@ static int pkvm_ptdump_setup_log(struct pkvm_ptdump_log_hdr *head)
 	return 0;
 }
 
+static int pkvm_ptdump_walk_host(struct kvm_pgtable_walker *walker)
+{
+	int ret;
+
+	host_lock_component();
+	ret = kvm_pgtable_walk(&host_mmu.pgt, 0, BIT(host_mmu.pgt.ia_bits), walker);
+	host_unlock_component();
+
+	return ret;
+}
+
+static int pkvm_ptdump_walk_guest(struct pkvm_hyp_vm *vm, struct kvm_pgtable_walker *walker)
+{
+	int ret;
+
+	guest_lock_component(vm);
+	ret = kvm_pgtable_walk(&vm->pgt, 0, BIT(vm->pgt.ia_bits), walker);
+	guest_unlock_component(vm);
+
+	return ret;
+}
+
 int __pkvm_ptdump_walk_range(pkvm_handle_t handle, struct pkvm_ptdump_log_hdr *log)
 {
 	struct pkvm_ptdump_log_hdr *cur = log;
@@ -3070,21 +3114,23 @@ int __pkvm_ptdump_walk_range(pkvm_handle_t handle, struct pkvm_ptdump_log_hdr *l
 	struct pkvm_hyp_vm *vm;
 	int ret;
 
-	vm = get_pkvm_hyp_vm(handle);
-	if (!vm)
-		return -EINVAL;
-
 	ret = pkvm_ptdump_setup_log(log);
-	if (ret) {
-		put_pkvm_hyp_vm(vm);
+	if (ret)
 		return ret;
+
+	if (!handle)
+		ret = pkvm_ptdump_walk_host(&walker);
+	else {
+		vm = get_pkvm_hyp_vm(handle);
+		if (!vm) {
+			ret = -EINVAL;
+			goto teardown;
+		}
+
+		ret = pkvm_ptdump_walk_guest(vm, &walker);
+		put_pkvm_hyp_vm(vm);
 	}
-
-	guest_lock_component(vm);
-	ret = kvm_pgtable_walk(&vm->pgt, 0, BIT(vm->pgt.ia_bits), &walker);
-	guest_unlock_component(vm);
-
+teardown:
 	pkvm_ptdump_teardown_log(log, NULL);
-	put_pkvm_hyp_vm(vm);
 	return ret;
 }
