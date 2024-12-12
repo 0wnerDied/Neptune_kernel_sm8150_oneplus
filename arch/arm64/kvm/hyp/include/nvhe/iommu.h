@@ -41,4 +41,20 @@ void pkvm_iommu_free_pages(void *ptr);
 
 bool pkvm_iommu_host_dabt_handler(struct user_pt_regs *regs, u64 esr, u64 addr);
 
+/* Hypercall handlers */
+int pkvm_iommu_alloc_domain(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
+			    unsigned int type);
+int pkvm_iommu_free_domain(pkvm_handle_t domain_id);
+int pkvm_iommu_attach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
+			  u32 endpoint_id, u32 pasid, u32 pasid_bits,
+			  unsigned long flags);
+int pkvm_iommu_detach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
+			  u32 endpoint_id, u32 pasid);
+int pkvm_iommu_map_pages(pkvm_handle_t domain_id,
+			 unsigned long iova, phys_addr_t paddr, size_t pgsize,
+			 size_t pgcount, int prot, unsigned long *mapped);
+size_t pkvm_iommu_unmap_pages(pkvm_handle_t domain_id, unsigned long iova,
+			      size_t pgsize, size_t pgcount);
+phys_addr_t pkvm_iommu_iova_to_phys(pkvm_handle_t domain_id, unsigned long iova);
+
 #endif /* __ARM64_KVM_NVHE_IOMMU_H__ */

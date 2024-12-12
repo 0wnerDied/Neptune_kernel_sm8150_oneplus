@@ -187,3 +187,44 @@ bool pkvm_iommu_host_dabt_handler(struct user_pt_regs *regs, u64 esr, u64 addr)
 	return pkvm_iommu_ops && pkvm_iommu_ops->dabt_handler &&
 	       pkvm_iommu_ops->dabt_handler(regs, esr, addr);
 }
+
+int pkvm_iommu_alloc_domain(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
+			    unsigned int type)
+{
+	return -ENODEV;
+}
+
+int pkvm_iommu_free_domain(pkvm_handle_t domain_id)
+{
+	return -ENODEV;
+}
+
+int pkvm_iommu_attach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
+			  u32 endpoint_id, u32 pasid, u32 pasid_bits, unsigned long flags)
+{
+	return -ENODEV;
+}
+
+int pkvm_iommu_detach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
+			  u32 endpoint_id, u32 pasid)
+{
+	return -ENODEV;
+}
+
+int pkvm_iommu_map_pages(pkvm_handle_t domain_id,
+			 unsigned long iova, phys_addr_t paddr, size_t pgsize,
+			 size_t pgcount, int prot, unsigned long *mapped)
+{
+	return -ENODEV;
+}
+
+size_t pkvm_iommu_unmap_pages(pkvm_handle_t domain_id, unsigned long iova,
+			      size_t pgsize, size_t pgcount)
+{
+	return 0;
+}
+
+phys_addr_t pkvm_iommu_iova_to_phys(pkvm_handle_t domain_id, unsigned long iova)
+{
+	return 0;
+}

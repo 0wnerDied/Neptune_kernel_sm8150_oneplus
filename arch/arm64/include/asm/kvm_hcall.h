@@ -231,6 +231,29 @@ DECLARE_KVM_HOST_HCALL(int, __pkvm_hyp_reclaim,
 	enum pkvm_topup_id, id, unsigned long, target)
 DECLARE_KVM_HOST_HCALL(ulong, __pkvm_hyp_reclaimable,
 	enum pkvm_topup_id, id)
+/*
+ * IOMMU hypercalls, not a stable ABI. They may return a hypervisor request
+ * in x2 and x3, see pkvm_hyp_req_to_smccc(); map_pages returns the number
+ * of bytes mapped so far with it.
+ */
+DECLARE_KVM_HOST_HCALL(int, __pkvm_host_iommu_alloc_domain,
+	pkvm_handle_t, iommu_id, pkvm_handle_t, domain_id, unsigned int, type)
+DECLARE_KVM_HOST_HCALL(int, __pkvm_host_iommu_free_domain,
+	pkvm_handle_t, domain_id)
+DECLARE_KVM_HOST_HCALL(int, __pkvm_host_iommu_attach_dev,
+	pkvm_handle_t, iommu_id, pkvm_handle_t, domain_id, u32, endpoint_id,
+	u32, pasid, u32, pasid_bits, unsigned long, flags)
+DECLARE_KVM_HOST_HCALL(int, __pkvm_host_iommu_detach_dev,
+	pkvm_handle_t, iommu_id, pkvm_handle_t, domain_id, u32, endpoint_id,
+	u32, pasid)
+DECLARE_KVM_HOST_HCALL(ulong, __pkvm_host_iommu_map_pages,
+	pkvm_handle_t, domain_id, unsigned long, iova, phys_addr_t, paddr,
+	size_t, pgsize, size_t, pgcount, int, prot)
+DECLARE_KVM_HOST_HCALL(ulong, __pkvm_host_iommu_unmap_pages,
+	pkvm_handle_t, domain_id, unsigned long, iova, size_t, pgsize,
+	size_t, pgcount)
+DECLARE_KVM_HOST_HCALL(u64, __pkvm_host_iommu_iova_to_phys,
+	pkvm_handle_t, domain_id, unsigned long, iova)
 
 /* Hypercalls that are available only when pKVM has finalised. */
 DECLARE_KVM_HOST_HCALL(int, __pkvm_host_share_hyp,

@@ -102,6 +102,22 @@ static int errno_to_smccc(int ret)
 	return ret;
 }
 
+/*
+ * Request recorded by hypervisor code failing deep in an HVC, e.g. an IOMMU
+ * page table allocation, and returned to the host by the HVC handler. One
+ * request per CPU, an HVC returns on the first failure.
+ */
+DEFINE_PER_CPU(struct pkvm_hyp_req, host_hyp_reqs);
+
+/* Encode the pending request of this CPU in the SMCCC return and clear it. */
+static void this_cpu_hyp_req_to_smccc(void)
+{
+	struct pkvm_hyp_req *req = this_cpu_ptr(&host_hyp_reqs);
+
+	pkvm_hyp_req_to_smccc(host_data_ptr(host_ctxt), req);
+	req->type = PKVM_HYP_NO_REQ;
+}
+
 /* Number of implemented GICv3 LRs. Used by flush_hyp_vcpu(). */
 unsigned int hyp_gicv3_nr_lr;
 
@@ -1765,6 +1781,76 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_iommu_register_ops, struct pkvm_iommu_ops *, o
 	return pkvm_iommu_register_ops(ops);
 }
 
+DEFINE_KVM_HOST_HCALL(int, __pkvm_host_iommu_alloc_domain,
+	pkvm_handle_t, iommu_id, pkvm_handle_t, domain_id, unsigned int, type)
+{
+	int ret = pkvm_iommu_alloc_domain(iommu_id, domain_id, type);
+
+	this_cpu_hyp_req_to_smccc();
+	return ret;
+}
+
+DEFINE_KVM_HOST_HCALL(int, __pkvm_host_iommu_free_domain,
+	pkvm_handle_t, domain_id)
+{
+	int ret = pkvm_iommu_free_domain(domain_id);
+
+	this_cpu_hyp_req_to_smccc();
+	return ret;
+}
+
+DEFINE_KVM_HOST_HCALL(int, __pkvm_host_iommu_attach_dev,
+	pkvm_handle_t, iommu_id, pkvm_handle_t, domain_id, u32, endpoint_id,
+	u32, pasid, u32, pasid_bits, unsigned long, flags)
+{
+	int ret = pkvm_iommu_attach_dev(iommu_id, domain_id, endpoint_id, pasid,
+					pasid_bits, flags);
+
+	this_cpu_hyp_req_to_smccc();
+	return ret;
+}
+
+DEFINE_KVM_HOST_HCALL(int, __pkvm_host_iommu_detach_dev,
+	pkvm_handle_t, iommu_id, pkvm_handle_t, domain_id, u32, endpoint_id,
+	u32, pasid)
+{
+	int ret = pkvm_iommu_detach_dev(iommu_id, domain_id, endpoint_id, pasid);
+
+	this_cpu_hyp_req_to_smccc();
+	return ret;
+}
+
+/*
+ * Returns the bytes mapped before the first failure, which is reported with a
+ * request if the host can resolve it. The host retries the remainder.
+ */
+DEFINE_KVM_HOST_HCALL(ulong, __pkvm_host_iommu_map_pages,
+	pkvm_handle_t, domain_id, unsigned long, iova, phys_addr_t, paddr,
+	size_t, pgsize, size_t, pgcount, int, prot)
+{
+	unsigned long mapped = 0;
+
+	pkvm_iommu_map_pages(domain_id, iova, paddr, pgsize, pgcount, prot, &mapped);
+	this_cpu_hyp_req_to_smccc();
+	return mapped;
+}
+
+DEFINE_KVM_HOST_HCALL(ulong, __pkvm_host_iommu_unmap_pages,
+	pkvm_handle_t, domain_id, unsigned long, iova, size_t, pgsize,
+	size_t, pgcount)
+{
+	unsigned long unmapped = pkvm_iommu_unmap_pages(domain_id, iova, pgsize, pgcount);
+
+	this_cpu_hyp_req_to_smccc();
+	return unmapped;
+}
+
+DEFINE_KVM_HOST_HCALL(u64, __pkvm_host_iommu_iova_to_phys,
+	pkvm_handle_t, domain_id, unsigned long, iova)
+{
+	return pkvm_iommu_iova_to_phys(domain_id, iova);
+}
+
 typedef void (*hcall_t)(struct kvm_cpu_context *);
 
 #define HANDLE_FUNC(x)	[__KVM_HOST_SMCCC_FUNC_##x] = (hcall_t)handle_##x
@@ -1820,6 +1906,13 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_host_unshare_hyp),
 	HANDLE_FUNC(__pkvm_sync_ftrace),
 	HANDLE_FUNC(__pkvm_disable_ftrace),
+	HANDLE_FUNC(__pkvm_host_iommu_alloc_domain),
+	HANDLE_FUNC(__pkvm_host_iommu_free_domain),
+	HANDLE_FUNC(__pkvm_host_iommu_attach_dev),
+	HANDLE_FUNC(__pkvm_host_iommu_detach_dev),
+	HANDLE_FUNC(__pkvm_host_iommu_map_pages),
+	HANDLE_FUNC(__pkvm_host_iommu_unmap_pages),
+	HANDLE_FUNC(__pkvm_host_iommu_iova_to_phys),
 
 	HANDLE_FUNC(__pkvm_host_donate_guest),
 	HANDLE_FUNC(__pkvm_host_share_guest),
