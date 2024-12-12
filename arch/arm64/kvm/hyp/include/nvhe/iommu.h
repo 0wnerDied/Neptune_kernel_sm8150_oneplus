@@ -2,6 +2,8 @@
 #ifndef __ARM64_KVM_NVHE_IOMMU_H__
 #define __ARM64_KVM_NVHE_IOMMU_H__
 
+#include <linux/iommu.h>
+
 #include <asm/kvm_host.h>
 #include <asm/kvm_pgtable.h>
 
@@ -58,13 +60,18 @@ struct pkvm_iommu_ops {
 	 * mapped before a failure and returns -ENOMEM with a pending request when
 	 * the host must top up the IOMMU pool. The driver calls
 	 * __pkvm_host_use_dma() before mapping and __pkvm_host_unuse_dma() after
-	 * unmapping and invalidating the TLBs.
+	 * unmapping and invalidating the TLBs. unmap_pages() batches the
+	 * invalidations in @gather with pkvm_iommu_iotlb_gather_add_page(),
+	 * iotlb_sync() issues them.
 	 */
 	int (*map_pages)(struct kvm_hyp_iommu_domain *domain,
 			 unsigned long iova, phys_addr_t paddr, size_t pgsize,
 			 size_t pgcount, int prot, unsigned long *mapped);
 	size_t (*unmap_pages)(struct kvm_hyp_iommu_domain *domain, unsigned long iova,
-			      size_t pgsize, size_t pgcount);
+			      size_t pgsize, size_t pgcount,
+			      struct iommu_iotlb_gather *gather);
+	void (*iotlb_sync)(struct kvm_hyp_iommu_domain *domain,
+			   struct iommu_iotlb_gather *gather);
 	phys_addr_t (*iova_to_phys)(struct kvm_hyp_iommu_domain *domain, unsigned long iova);
 };
 
@@ -108,5 +115,10 @@ int pkvm_iommu_map_pages(pkvm_handle_t domain_id,
 size_t pkvm_iommu_unmap_pages(pkvm_handle_t domain_id, unsigned long iova,
 			      size_t pgsize, size_t pgcount);
 phys_addr_t pkvm_iommu_iova_to_phys(pkvm_handle_t domain_id, unsigned long iova);
+
+/* For drivers, same as iommu_iotlb_gather_add_page() with iotlb_sync() */
+void pkvm_iommu_iotlb_gather_add_page(struct kvm_hyp_iommu_domain *domain,
+				      struct iommu_iotlb_gather *gather,
+				      unsigned long iova, size_t size);
 
 #endif /* __ARM64_KVM_NVHE_IOMMU_H__ */

@@ -422,12 +422,38 @@ int pkvm_iommu_map_pages(pkvm_handle_t domain_id,
 	return ret;
 }
 
+static void pkvm_iommu_iotlb_sync(struct kvm_hyp_iommu_domain *domain,
+				  struct iommu_iotlb_gather *gather)
+{
+	if (pkvm_iommu_ops->iotlb_sync)
+		pkvm_iommu_ops->iotlb_sync(domain, gather);
+
+	iommu_iotlb_gather_init(gather);
+}
+
+void pkvm_iommu_iotlb_gather_add_page(struct kvm_hyp_iommu_domain *domain,
+				      struct iommu_iotlb_gather *gather,
+				      unsigned long iova, size_t size)
+{
+	/*
+	 * As iommu_iotlb_gather_add_page(): a page disjoint from the gathered
+	 * range, or of another size, flushes it first.
+	 */
+	if ((gather->pgsize && gather->pgsize != size) ||
+	    iommu_iotlb_gather_is_disjoint(gather, iova, size))
+		pkvm_iommu_iotlb_sync(domain, gather);
+
+	gather->pgsize = size;
+	iommu_iotlb_gather_add_range(gather, iova, size);
+}
+
 size_t pkvm_iommu_unmap_pages(pkvm_handle_t domain_id, unsigned long iova,
 			      size_t pgsize, size_t pgcount)
 {
+	struct kvm_hyp_iommu_domain *domain;
+	struct iommu_iotlb_gather gather;
 	size_t size;
 	size_t unmapped;
-	struct kvm_hyp_iommu_domain *domain;
 
 	if (!pkvm_iommu_ops || !pkvm_iommu_ops->unmap_pages)
 		return 0;
@@ -443,7 +469,9 @@ size_t pkvm_iommu_unmap_pages(pkvm_handle_t domain_id, unsigned long iova,
 	if (!domain || domain_get(domain))
 		return 0;
 
-	unmapped = pkvm_iommu_ops->unmap_pages(domain, iova, pgsize, pgcount);
+	iommu_iotlb_gather_init(&gather);
+	unmapped = pkvm_iommu_ops->unmap_pages(domain, iova, pgsize, pgcount, &gather);
+	pkvm_iommu_iotlb_sync(domain, &gather);
 	domain_put(domain);
 	return unmapped;
 }
