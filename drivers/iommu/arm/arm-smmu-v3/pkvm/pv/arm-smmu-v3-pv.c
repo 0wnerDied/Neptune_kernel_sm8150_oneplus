@@ -121,6 +121,40 @@ static int smmu_send_cmd(struct hyp_arm_smmu_v3_device_pv *smmu,
 	return smmu_sync_cmd(&smmu->common);
 }
 
+/* Submit @cmds followed by a sync, waiting once for the queue space. */
+static int smmu_submit_batch_sync(struct hyp_arm_smmu_v3_device *smmu,
+				  struct arm_smmu_cmdq_batch *cmds)
+{
+	int i;
+	int ret;
+
+	ret = smmu_wait(false, smmu_cmdq_has_space(&smmu->cmdq, cmds->num));
+	if (ret)
+		return ret;
+
+	for (i = 0; i < cmds->num; i++)
+		smmu_add_cmd_raw(smmu, cmds->cmds[i].data);
+	cmds->num = 0;
+
+	return smmu_sync_cmd(smmu);
+}
+
+/* Add @cmd to @cmds, submitting the batch when it is full. */
+static int smmu_batch_add_cmd(struct hyp_arm_smmu_v3_device *smmu,
+			      struct arm_smmu_cmdq_batch *cmds,
+			      struct arm_smmu_cmd *cmd)
+{
+	if (cmds->num == CMDQ_BATCH_ENTRIES) {
+		int ret = smmu_submit_batch_sync(smmu, cmds);
+
+		if (ret)
+			return ret;
+	}
+
+	cmds->cmds[cmds->num++] = *cmd;
+	return 0;
+}
+
 static void smmu_inv_domain(struct hyp_arm_smmu_v3_device_pv *smmu,
 			    struct hyp_arm_smmu_v3_domain *smmu_domain)
 {
@@ -147,18 +181,22 @@ static void smmu_tlb_flush_all(void *cookie)
 }
 
 /*
- * Queue the invalidation of [@iova, @iova + @size) with @cmd carrying the
- * opcode and ASID or VMID. Returns -E2BIG for a range too large to invalidate
- * by pages or with range commands, the caller invalidates the whole domain.
+ * Invalidate [@iova, @iova + @size) with @cmd carrying the opcode and ASID or
+ * VMID, in batches ending with a sync. Returns -E2BIG, before issuing any
+ * command, for a range too large to invalidate by pages or with range
+ * commands, the caller invalidates the whole domain.
  */
 static int smmu_tlb_inv_range_cmds(struct hyp_arm_smmu_v3_device *smmu,
 				   unsigned long pgsize_bitmap,
 				   struct arm_smmu_cmd *cmd, unsigned long iova,
 				   size_t size, size_t granule, bool leaf)
 {
+	struct arm_smmu_cmdq_batch cmds;
 	unsigned long end = iova + size;
 	unsigned int i;
 	int ret;
+
+	cmds.num = 0;
 
 	if (smmu->features & ARM_SMMU_FEAT_RANGE_INV) {
 		struct arm_smmu_tlbi tlbi = {
@@ -177,11 +215,11 @@ static int smmu_tlb_inv_range_cmds(struct hyp_arm_smmu_v3_device *smmu,
 			struct arm_smmu_cmd range_cmd = tlbi.range.cmds[i];
 
 			range_cmd.data[0] |= cmd->data[0];
-			ret = smmu_add_cmd(smmu, &range_cmd);
+			ret = smmu_batch_add_cmd(smmu, &cmds, &range_cmd);
 			if (ret)
 				return ret;
 		}
-		return 0;
+		return smmu_submit_batch_sync(smmu, &cmds);
 	}
 
 	/* Same threshold as arm_smmu_tlbi_calc_single(). */
@@ -191,11 +229,11 @@ static int smmu_tlb_inv_range_cmds(struct hyp_arm_smmu_v3_device *smmu,
 	for (; iova < end; iova += granule) {
 		cmd->data[1] = FIELD_PREP(CMDQ_TLBI_1_LEAF, leaf) |
 			       (iova & ~GENMASK_U64(11, 0));
-		ret = smmu_add_cmd(smmu, cmd);
+		ret = smmu_batch_add_cmd(smmu, &cmds, cmd);
 		if (ret)
 			return ret;
 	}
-	return 0;
+	return smmu_submit_batch_sync(smmu, &cmds);
 }
 
 static void smmu_tlb_inv_range(struct kvm_hyp_iommu_domain *domain,
@@ -227,9 +265,8 @@ static void smmu_tlb_inv_range(struct kvm_hyp_iommu_domain *domain,
 				      &cmd, iova, size, granule, leaf);
 	if (ret == -E2BIG)
 		smmu_inv_domain(smmu, smmu_domain);
-	else if (!ret)
-		ret = smmu_sync_cmd(&smmu->common);
-	WARN_ON(ret && ret != -E2BIG);
+	else
+		WARN_ON(ret);
 	kvm_smmu_unlock(&smmu->common);
 }
 
@@ -1491,10 +1528,8 @@ static void smmu_tlb_inv_range_idmap(unsigned long iova, size_t size, size_t gra
 					      &cmd, iova, size, granule, leaf);
 		if (ret == -E2BIG) {
 			cmd = arm_smmu_make_cmd_tlbi(CMDQ_OP_TLBI_S12_VMALL, 0, 0);
-			ret = smmu_add_cmd(&smmu->common, &cmd);
+			ret = smmu_send_cmd(smmu, &cmd);
 		}
-		if (!ret)
-			ret = smmu_sync_cmd(&smmu->common);
 		WARN_ON(ret);
 		kvm_smmu_unlock(&smmu->common);
 	}
