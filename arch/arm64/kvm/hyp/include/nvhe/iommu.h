@@ -5,6 +5,16 @@
 #include <asm/kvm_host.h>
 #include <asm/kvm_pgtable.h>
 
+/*
+ * One of the KVM_IOMMU_MAX_DOMAINS static domains, shared by all IOMMUs.
+ * @refs is 0 when free, 1 once allocated, plus one per attached device.
+ */
+struct kvm_hyp_iommu_domain {
+	atomic_t		refs;
+	pkvm_handle_t		domain_id;
+	void			*priv;
+};
+
 struct pkvm_iommu_ops {
 	int (*init)(void);
 	/*
@@ -25,6 +35,13 @@ struct pkvm_iommu_ops {
 	 * host_stage2_idmap() calls; @map says whether the batch mapped or unmapped.
 	 */
 	void (*host_stage2_idmap_complete)(bool map);
+	/*
+	 * Set up @domain of @type on @iommu_id, @domain->priv is the driver's.
+	 * Both called with the domain lock held.
+	 */
+	int (*alloc_domain)(pkvm_handle_t iommu_id, struct kvm_hyp_iommu_domain *domain,
+			    unsigned int type);
+	void (*free_domain)(struct kvm_hyp_iommu_domain *domain);
 };
 
 int pkvm_iommu_init(void *pool_base, unsigned int nr_pages);

@@ -55,6 +55,11 @@ unsigned long pkvm_iommu_reclaimable(void)
 	return hyp_pool_free_pages(&iommu_host_pool);
 }
 
+static struct kvm_hyp_iommu_domain pkvm_iommu_domains[KVM_IOMMU_MAX_DOMAINS];
+
+/* Protects domains in pkvm_iommu_domains */
+static DEFINE_HYP_SPINLOCK(pkvm_iommu_domain_lock);
+
 static inline int pkvm_to_iommu_prot(enum kvm_pgtable_prot prot)
 {
 	int iommu_prot = 0;
@@ -243,15 +248,70 @@ bool pkvm_iommu_host_dabt_handler(struct user_pt_regs *regs, u64 esr, u64 addr)
 	       pkvm_iommu_ops->dabt_handler(regs, esr, addr);
 }
 
+static struct kvm_hyp_iommu_domain *handle_to_domain(pkvm_handle_t domain_id)
+{
+	if (domain_id >= KVM_IOMMU_MAX_DOMAINS)
+		return NULL;
+
+	domain_id = array_index_nospec(domain_id, KVM_IOMMU_MAX_DOMAINS);
+
+	return &pkvm_iommu_domains[domain_id];
+}
+
 int pkvm_iommu_alloc_domain(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
 			    unsigned int type)
 {
-	return -ENODEV;
+	int ret = -EINVAL;
+	struct kvm_hyp_iommu_domain *domain;
+
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->alloc_domain)
+		return -ENODEV;
+
+	domain = handle_to_domain(domain_id);
+	if (!domain)
+		return -ENOMEM;
+
+	hyp_spin_lock(&pkvm_iommu_domain_lock);
+	if (atomic_read(&domain->refs))
+		goto out_unlock;
+
+	domain->domain_id = domain_id;
+	ret = pkvm_iommu_ops->alloc_domain(iommu_id, domain, type);
+	if (ret)
+		goto out_unlock;
+
+	atomic_set_release(&domain->refs, 1);
+out_unlock:
+	hyp_spin_unlock(&pkvm_iommu_domain_lock);
+	return ret;
 }
 
 int pkvm_iommu_free_domain(pkvm_handle_t domain_id)
 {
-	return -ENODEV;
+	struct kvm_hyp_iommu_domain *domain;
+	int ret = 0, refs;
+
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->free_domain)
+		return -ENODEV;
+
+	domain = handle_to_domain(domain_id);
+	if (!domain)
+		return -EINVAL;
+
+	hyp_spin_lock(&pkvm_iommu_domain_lock);
+	refs = atomic_cmpxchg_acquire(&domain->refs, 1, 0);
+	if (refs != 1) {
+		/* Not allocated, or devices still attached */
+		ret = refs ? -EBUSY : -EINVAL;
+		goto out_unlock;
+	}
+
+	pkvm_iommu_ops->free_domain(domain);
+	memset(domain, 0, sizeof(*domain));
+out_unlock:
+	hyp_spin_unlock(&pkvm_iommu_domain_lock);
+
+	return ret;
 }
 
 int pkvm_iommu_attach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
