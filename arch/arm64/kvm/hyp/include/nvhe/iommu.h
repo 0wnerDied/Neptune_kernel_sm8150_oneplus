@@ -52,6 +52,20 @@ struct pkvm_iommu_ops {
 			  unsigned int dev, u32 pasid, u32 pasid_bits, unsigned long flags);
 	int (*detach_dev)(pkvm_handle_t iommu, struct kvm_hyp_iommu_domain *domain,
 			  unsigned int dev, u32 pasid);
+	/*
+	 * Page table operations on an allocated @domain, called without the
+	 * domain lock, arguments validated. map_pages() sets @mapped to the bytes
+	 * mapped before a failure and returns -ENOMEM with a pending request when
+	 * the host must top up the IOMMU pool. The driver calls
+	 * __pkvm_host_use_dma() before mapping and __pkvm_host_unuse_dma() after
+	 * unmapping and invalidating the TLBs.
+	 */
+	int (*map_pages)(struct kvm_hyp_iommu_domain *domain,
+			 unsigned long iova, phys_addr_t paddr, size_t pgsize,
+			 size_t pgcount, int prot, unsigned long *mapped);
+	size_t (*unmap_pages)(struct kvm_hyp_iommu_domain *domain, unsigned long iova,
+			      size_t pgsize, size_t pgcount);
+	phys_addr_t (*iova_to_phys)(struct kvm_hyp_iommu_domain *domain, unsigned long iova);
 };
 
 int pkvm_iommu_init(void *pool_base, unsigned int nr_pages);
