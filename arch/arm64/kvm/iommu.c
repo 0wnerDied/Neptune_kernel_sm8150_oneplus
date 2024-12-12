@@ -249,3 +249,74 @@ int pkvm_iommu_set_identity(pkvm_handle_t iommu, u32 dev, bool on,
 	return pkvm_call_hyp_req(__pkvm_host_iommu_set_identity, iommu, dev, on, flags);
 }
 EXPORT_SYMBOL(pkvm_iommu_set_identity);
+
+int pkvm_iommu_share_hyp_sg(struct pkvm_iommu_sg *sg, unsigned int nents)
+{
+	size_t nr_pages = PAGE_ALIGN(sizeof(*sg) * nents) >> PAGE_SHIFT;
+	phys_addr_t sg_pfn = virt_to_phys(sg) >> PAGE_SHIFT;
+	int i;
+	int ret = 0;
+
+	for (i = 0 ; i < nr_pages ; ++i) {
+		ret = kvm_call_hyp_nvhe(__pkvm_host_share_hyp, sg_pfn + i);
+		if (ret)
+			break;
+	}
+
+	if (ret) {
+		while (i--)
+			kvm_call_hyp_nvhe(__pkvm_host_unshare_hyp, sg_pfn + i);
+	}
+	return ret;
+}
+EXPORT_SYMBOL(pkvm_iommu_share_hyp_sg);
+
+int pkvm_iommu_unshare_hyp_sg(struct pkvm_iommu_sg *sg, unsigned int nents)
+{
+	size_t nr_pages = PAGE_ALIGN(sizeof(*sg) * nents) >> PAGE_SHIFT;
+	phys_addr_t sg_pfn = virt_to_phys(sg) >> PAGE_SHIFT;
+	int i;
+	int ret;
+
+	for (i = 0 ; i < nr_pages ; ++i) {
+		ret = kvm_call_hyp_nvhe(__pkvm_host_unshare_hyp, sg_pfn + i);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL(pkvm_iommu_unshare_hyp_sg);
+
+size_t pkvm_iommu_map_sg(pkvm_handle_t domain_id, struct pkvm_iommu_sg *sg,
+			 unsigned long iova, unsigned int nent,
+			 unsigned int prot, gfp_t gfp)
+{
+	size_t mapped, total_mapped = 0;
+	struct arm_smccc_res res;
+	int ret;
+
+	do {
+		arm_smccc_1_1_hvc(KVM_HOST_SMCCC_FUNC(__pkvm_host_iommu_map_sg),
+				  domain_id, iova, sg, nent, prot, &res);
+		ret = pkvm_iommu_hvc_count(&res, gfp);
+		mapped = res.a1;
+		iova += mapped;
+		total_mapped += mapped;
+		/* Skip mapped */
+		while (mapped) {
+			if (mapped < (sg->pgsize * sg->pgcount)) {
+				sg->phys += mapped;
+				sg->pgcount -= mapped / sg->pgsize;
+				mapped = 0;
+			} else {
+				mapped -= sg->pgsize * sg->pgcount;
+				sg++;
+				nent--;
+			}
+		}
+	} while (nent && ret > 0);
+
+	return total_mapped;
+}
+EXPORT_SYMBOL(pkvm_iommu_map_sg);

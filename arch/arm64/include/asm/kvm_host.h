@@ -1954,6 +1954,7 @@ long kvm_get_cap_for_kvm_ioctl(unsigned int ioctl, long *ext);
 
 #ifndef __KVM_NVHE_HYPERVISOR__
 struct pkvm_iommu_ops;
+struct pkvm_iommu_sg;
 
 struct pkvm_iommu_driver {
 	int (*init_driver)(void);
@@ -1987,6 +1988,11 @@ int pkvm_iommu_suspend(int device_id);
 int pkvm_iommu_resume(int device_id);
 int pkvm_iommu_set_identity(pkvm_handle_t iommu, u32 dev, bool on,
 			    unsigned long flags);
+int pkvm_iommu_share_hyp_sg(struct pkvm_iommu_sg *sg, unsigned int nents);
+int pkvm_iommu_unshare_hyp_sg(struct pkvm_iommu_sg *sg, unsigned int nents);
+size_t pkvm_iommu_map_sg(pkvm_handle_t domain_id, struct pkvm_iommu_sg *sg,
+			 unsigned long iova, unsigned int nent,
+			 unsigned int prot, gfp_t gfp);
 #endif
 /*
  * Unlike previous android versions, where we supported 1 << 16 domains,
@@ -1996,5 +2002,28 @@ int pkvm_iommu_set_identity(pkvm_handle_t iommu, u32 dev, bool on,
  * than enough.
  */
 #define KVM_IOMMU_MAX_DOMAINS		512
+
+struct pkvm_iommu_sg {
+	phys_addr_t phys;
+	size_t pgsize;
+	unsigned int pgcount;
+};
+
+#define pkvm_iommu_sg_nents_size(n) (PAGE_ALIGN((n) * sizeof(struct pkvm_iommu_sg)))
+
+static inline unsigned int pkvm_iommu_sg_nents_round(unsigned int nents)
+{
+	return pkvm_iommu_sg_nents_size(nents) / sizeof(struct pkvm_iommu_sg);
+}
+
+static inline struct pkvm_iommu_sg *pkvm_iommu_sg_alloc(unsigned int nents, gfp_t gfp)
+{
+	return alloc_pages_exact(pkvm_iommu_sg_nents_size(nents), gfp);
+}
+
+static inline void pkvm_iommu_sg_free(struct pkvm_iommu_sg *sg, unsigned int nents)
+{
+	free_pages_exact(sg, pkvm_iommu_sg_nents_size(nents));
+}
 
 #endif /* __ARM64_KVM_HOST_H__ */

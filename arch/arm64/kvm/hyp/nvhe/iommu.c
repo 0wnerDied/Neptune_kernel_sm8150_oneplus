@@ -528,3 +528,57 @@ int pkvm_iommu_set_identity(pkvm_handle_t iommu, u32 dev, bool on, unsigned long
 
 	return pkvm_iommu_ops->set_identity(iommu, dev, on, flags);
 }
+
+size_t pkvm_iommu_map_sg(pkvm_handle_t domain_id, unsigned long iova, struct pkvm_iommu_sg *sg,
+			 unsigned int nent, unsigned int prot)
+{
+	int ret;
+	size_t total_mapped = 0, mapped;
+	struct kvm_hyp_iommu_domain *domain;
+	phys_addr_t phys;
+	size_t size, pgsize, pgcount;
+	unsigned int orig_nent = nent;
+	struct pkvm_iommu_sg *orig_sg = sg;
+
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->map_pages)
+		return 0;
+
+	if (prot & ~IOMMU_PROT_MASK)
+		return 0;
+
+	domain = handle_to_domain(domain_id);
+	if (!domain || domain_get(domain))
+		return 0;
+
+	ret = hyp_pin_shared_mem(sg, sg + nent);
+	if (ret)
+		goto out_put_domain;
+
+	while (nent--) {
+		phys = READ_ONCE(sg->phys);
+		pgsize = READ_ONCE(sg->pgsize);
+		pgcount = READ_ONCE(sg->pgcount);
+
+		if (__builtin_mul_overflow(pgsize, pgcount, &size) ||
+		    iova + size < iova || phys + size < phys)
+			goto out_unpin_sg;
+
+		if (!is_power_of_2(pgsize) || !pgcount || !IS_ALIGNED(iova | phys, pgsize))
+			goto out_unpin_sg;
+
+		mapped = 0;
+		pkvm_iommu_ops->map_pages(domain, iova, phys, pgsize, pgcount, prot, &mapped);
+		total_mapped += mapped;
+		iova += mapped;
+		/* Might need memory */
+		if (mapped != size)
+			break;
+		sg++;
+	}
+
+out_unpin_sg:
+	hyp_unpin_shared_mem(orig_sg, orig_sg + orig_nent);
+out_put_domain:
+	domain_put(domain);
+	return total_mapped;
+}

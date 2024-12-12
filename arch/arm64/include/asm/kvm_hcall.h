@@ -39,6 +39,7 @@ struct kvm;
 struct kvm_s2_mmu;
 struct kvm_vcpu;
 struct pkvm_iommu_ops;
+struct pkvm_iommu_sg;
 struct pkvm_ptdump_log_hdr;
 struct vgic_v3_cpu_if;
 struct vgic_v5_cpu_if;
@@ -261,6 +262,10 @@ DECLARE_KVM_HOST_HCALL(int, __pkvm_host_hvc_pd,
 /* Put endpoint @dev of @iommu in (@on) or out of the identity mapping */
 DECLARE_KVM_HOST_HCALL(int, __pkvm_host_iommu_set_identity,
 	pkvm_handle_t, iommu, u32, dev, bool, on, unsigned long, flags)
+/* Map the @nent entries of the host-shared @sg at @iova, returns the bytes mapped */
+DECLARE_KVM_HOST_HCALL(ulong, __pkvm_host_iommu_map_sg,
+	pkvm_handle_t, domain_id, unsigned long, iova, struct pkvm_iommu_sg *, sg,
+	unsigned int, nent, unsigned int, prot)
 
 /* Hypercalls that are available only when pKVM has finalised. */
 DECLARE_KVM_HOST_HCALL(int, __pkvm_host_share_hyp,

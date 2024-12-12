@@ -1874,6 +1874,17 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_host_iommu_set_identity,
 	return ret;
 }
 
+/* As __pkvm_host_iommu_map_pages(): bytes mapped before the first failure */
+DEFINE_KVM_HOST_HCALL(ulong, __pkvm_host_iommu_map_sg,
+	pkvm_handle_t, domain_id, unsigned long, iova, struct pkvm_iommu_sg *, sg,
+	unsigned int, nent, unsigned int, prot)
+{
+	unsigned long mapped = pkvm_iommu_map_sg(domain_id, iova, kern_hyp_va(sg), nent, prot);
+
+	this_cpu_hyp_req_to_smccc();
+	return mapped;
+}
+
 typedef void (*hcall_t)(struct kvm_cpu_context *);
 
 #define HANDLE_FUNC(x)	[__KVM_HOST_SMCCC_FUNC_##x] = (hcall_t)handle_##x
@@ -1938,6 +1949,7 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_host_iommu_iova_to_phys),
 	HANDLE_FUNC(__pkvm_host_hvc_pd),
 	HANDLE_FUNC(__pkvm_host_iommu_set_identity),
+	HANDLE_FUNC(__pkvm_host_iommu_map_sg),
 
 	HANDLE_FUNC(__pkvm_host_donate_guest),
 	HANDLE_FUNC(__pkvm_host_share_guest),
