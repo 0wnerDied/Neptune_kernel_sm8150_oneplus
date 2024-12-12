@@ -255,6 +255,10 @@ static inline void __free_hyp_memcache(struct kvm_hyp_memcache *mc,
 void free_hyp_memcache(struct kvm_hyp_memcache *mc);
 int topup_hyp_memcache(struct kvm_hyp_memcache *mc, unsigned long min_pages,
 		       unsigned long order);
+int topup_hyp_memcache_gfp(struct kvm_hyp_memcache *mc, unsigned long min_pages,
+			   unsigned long order, gfp_t gfp);
+int pkvm_hyp_topup_gfp(enum pkvm_topup_id id, unsigned long nr_pages,
+		       unsigned long sz_alloc, gfp_t gfp);
 
 struct kvm_vmid {
 	atomic64_t id;

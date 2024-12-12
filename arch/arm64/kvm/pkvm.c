@@ -296,14 +296,15 @@ again:
 #endif
 }
 
-static int pkvm_hyp_topup(enum pkvm_topup_id id, unsigned long nr_pages)
+int pkvm_hyp_topup_gfp(enum pkvm_topup_id id, unsigned long nr_pages,
+		       unsigned long sz_alloc, gfp_t gfp)
 {
 	struct kvm_hyp_memcache mc;
 	struct arm_smccc_res res;
 	int ret;
 
 	init_hyp_memcache(&mc);
-	ret = topup_hyp_memcache(&mc, nr_pages, 0);
+	ret = topup_hyp_memcache_gfp(&mc, nr_pages, get_order(sz_alloc), gfp);
 	if (ret)
 		goto err;
 
@@ -321,6 +322,11 @@ static int pkvm_hyp_topup(enum pkvm_topup_id id, unsigned long nr_pages)
 err:
 	free_hyp_memcache(&mc);
 	return ret;
+}
+
+static int pkvm_hyp_topup(enum pkvm_topup_id id, unsigned long nr_pages)
+{
+	return pkvm_hyp_topup_gfp(id, nr_pages, PAGE_SIZE, GFP_KERNEL);
 }
 
 static unsigned long __pkvm_hyp_reclaim(enum pkvm_topup_id id, unsigned long target)
