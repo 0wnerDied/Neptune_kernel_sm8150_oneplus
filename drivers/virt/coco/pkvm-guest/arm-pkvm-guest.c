@@ -23,21 +23,28 @@
 #include <asm/hypervisor.h>
 
 static size_t __ro_after_init pkvm_granule;
+static bool __ro_after_init pkvm_func_range;
 DEFINE_STATIC_KEY_FALSE_RO(pkvm_guest);
 
 static int arm_smccc_do_range(u32 func_id, phys_addr_t phys, size_t size)
 {
-	phys_addr_t end = phys + size;
+	size_t nr_granules;
 
 	if (!IS_ALIGNED(phys | size, pkvm_granule))
 		return -EINVAL;
 
-	for (; phys < end; phys += pkvm_granule) {
+	for (nr_granules = size / pkvm_granule; nr_granules; ) {
 		struct arm_smccc_res res;
+		size_t done = 1;
 
-		arm_smccc_1_1_invoke(func_id, phys, 0, 0, &res);
+		arm_smccc_1_1_invoke(func_id, phys, pkvm_func_range ? nr_granules : 0, 0, &res);
 		if (res.a0 != SMCCC_RET_SUCCESS)
 			return -EPERM;
+		if (pkvm_func_range)
+			done = res.a1;
+
+		phys += done * pkvm_granule;
+		nr_granules -= done;
 	}
 
 	return 0;
@@ -73,6 +80,8 @@ static const struct arm64_mem_crypt_ops pkvm_crypt_ops = {
 static int mmio_guard_ioremap_hook(phys_addr_t phys, size_t size,
 				   pgprot_t *prot)
 {
+	u32 func_id = pkvm_func_range ? ARM_SMCCC_VENDOR_HYP_KVM_MMIO_RGUARD_MAP_FUNC_ID :
+					ARM_SMCCC_VENDOR_HYP_KVM_MMIO_GUARD_MAP_FUNC_ID;
 	phys_addr_t end;
 	pteval_t protval = pgprot_val(*prot);
 
@@ -91,8 +100,7 @@ static int mmio_guard_ioremap_hook(phys_addr_t phys, size_t size,
 	end = ALIGN(phys + size, max(pkvm_granule, PAGE_SIZE));
 	phys = ALIGN_DOWN(phys, max(pkvm_granule, PAGE_SIZE));
 
-	WARN_ON_ONCE(arm_smccc_do_range(ARM_SMCCC_VENDOR_HYP_KVM_MMIO_GUARD_MAP_FUNC_ID,
-					phys, end - phys));
+	WARN_ON_ONCE(arm_smccc_do_range(func_id, phys, end - phys));
 	return 0;
 }
 
@@ -179,6 +187,7 @@ void __init pkvm_init_hyp_services(void)
 		return;
 
 	pkvm_granule = res.a0;
+	pkvm_func_range = !!res.a1;
 	if (pkvm_granule > PAGE_SIZE)
 		pr_info("pKVM: sharing memory in %zu-byte granules\n", pkvm_granule);
 
