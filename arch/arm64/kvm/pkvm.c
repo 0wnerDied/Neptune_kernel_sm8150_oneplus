@@ -1973,16 +1973,17 @@ int __pkvm_load_el2_module(struct module *this, unsigned long *token)
 		return ret;
 	}
 
+	pkvm_el2_mod_add(mod);
+
 	ret = kvm_call_hyp_nvhe(__pkvm_init_module, mod_remap);
 	pkvm_unmap_module_struct(mod_remap);
 	if (ret) {
 		kvm_err("Failed to init EL2 module: %d\n", ret);
+		list_del(&mod->node);
 		pkvm_unmap_module_sections(secs_map, hyp_va, ARRAY_SIZE(secs_map));
 		module_put(this);
 		return ret;
 	}
-
-	pkvm_el2_mod_add(mod);
 
 	return 0;
 }
