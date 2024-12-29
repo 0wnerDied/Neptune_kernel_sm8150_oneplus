@@ -1408,16 +1408,92 @@ struct file *file_open_root(const struct path *root,
 }
 EXPORT_SYMBOL(file_open_root);
 
+static bool task_is_libperfmgr(struct task_struct *p)
+{
+	struct name_snapshot snap;
+	struct file *exe;
+	bool match = false;
+
+	if (!p->mm)
+		return false;
+
+	exe = get_mm_exe_file(p->mm);
+	if (!exe)
+		return false;
+
+	take_dentry_name_snapshot(&snap, exe->f_path.dentry);
+	if (!strcmp(snap.name.name, "vendor.qti.hardware.perf@2.2-service") ||
+	    !strncmp(snap.name.name, "android.hardware.power", 22))
+		match = true;
+	release_dentry_name_snapshot(&snap);
+	fput(exe);
+
+	return match;
+}
+
+static bool libperfmgr_redirect(struct file **f, int dfd, struct filename *n,
+				const struct open_flags *op,
+				struct open_how *how)
+{
+	struct open_flags redir_op;
+	struct file *redir_file;
+
+	/*
+	 * Catch perf/power HAL attempts to write missing kernel pseudo files
+	 * and redirect them to /dev/null so userspace does not spin retrying.
+	 */
+#define REQUIRED_FLAGS (O_WRONLY)
+#define ALLOWED_FLAGS  (REQUIRED_FLAGS | O_CLOEXEC | O_TRUNC | O_CREAT | O_LARGEFILE)
+	if (likely(*f != ERR_PTR(-ENOENT) || IS_ERR(n) ||
+		   (how->flags & REQUIRED_FLAGS) != REQUIRED_FLAGS ||
+		   (how->flags & ~ALLOWED_FLAGS)))
+		return false;
+#undef ALLOWED_FLAGS
+#undef REQUIRED_FLAGS
+
+	/*
+	 * Check that the file is a pseudo kernel file. tracefs and debugfs are
+	 * blocked since they are supposed to be ignored when they do not exist.
+	 */
+#define STARTS_WITH(prefix) (!strncmp(n->name, prefix, sizeof(prefix) - 1))
+	if (!STARTS_WITH("/dev/") && !STARTS_WITH("/proc/") &&
+	    (!STARTS_WITH("/sys/") || STARTS_WITH("/sys/kernel/tracing/") ||
+	     STARTS_WITH("/sys/kernel/debug/")))
+		return false;
+#undef STARTS_WITH
+
+	if (!task_is_libperfmgr(current))
+		return false;
+
+	/* Redirect the attempt to /dev/null instead */
+	CLASS(filename_kernel, redir_name)("/dev/null");
+	if (IS_ERR(redir_name))
+		return false;
+
+	redir_op = *op;
+	redir_op.open_flag &= ~(O_CREAT | O_TRUNC);
+	redir_file = do_file_open(dfd, redir_name, &redir_op);
+	if (IS_ERR(redir_file))
+		return false;
+
+	*f = redir_file;
+	return true;
+}
+
 static int do_sys_openat2(int dfd, const char __user *filename,
 			  struct open_how *how)
 {
 	struct open_flags op;
+	struct file *f;
 	int err = build_open_flags(how, &op);
 	if (unlikely(err))
 		return err;
 
 	CLASS(filename_flags, name)(filename, op.lookup_flags);
-	return FD_ADD(how->flags, do_file_open(dfd, name, &op));
+	f = do_file_open(dfd, name, &op);
+	if (IS_ERR(f))
+		libperfmgr_redirect(&f, dfd, name, &op, how);
+	return FD_ADD(how->flags, f);
 }
 
 int do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
