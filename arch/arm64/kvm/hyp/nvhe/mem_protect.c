@@ -1318,7 +1318,10 @@ unlock:
 }
 
 struct guest_request_walker_data {
-	kvm_pte_t		pte_start;
+	union {
+		kvm_pte_t		pte_start;	/* guest_request_walker() */
+		u64			ipa_start;	/* guest_request_ioguard_walker() */
+	};
 	u64			size;
 	u64			granule;
 	enum pkvm_page_state	desired_state;
@@ -2474,75 +2477,77 @@ static bool __check_ioguard_page(struct pkvm_hyp_vcpu *hyp_vcpu, u64 ipa)
 	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
 	kvm_pte_t pte;
 	s8 level;
-	int ret;
 
-	ret = kvm_pgtable_get_leaf(&vm->pgt, ipa, &pte, &level, 0);
-	if (ret)
+	if (kvm_pgtable_get_leaf(&vm->pgt, ipa, &pte, &level, 0))
 		return false;
 
-	/* Must be a PAGE_SIZE mapping with our annotation */
-	return (BIT(ARM64_HW_PGTABLE_LEVEL_SHIFT(level)) == PAGE_SIZE &&
-		guest_pte_is_mmio(pte));
+	return guest_pte_is_mmio(pte);
 }
 
-int __pkvm_install_ioguard_page(struct pkvm_hyp_vcpu *hyp_vcpu, u64 ipa)
+static int guest_request_ioguard_walker(const struct kvm_pgtable_visit_ctx *ctx,
+					enum kvm_pgtable_walk_flags visit)
 {
+	struct guest_request_walker_data *data = ctx->arg;
+	u64 granule = kvm_granule_size(ctx->level);
+
+	if ((guest_get_page_state(*ctx->ptep, 0) & ~PKVM_MMIO) != PKVM_NOPAGE)
+		return -EPERM;
+
+	if (!data->size)
+		data->ipa_start = ALIGN_DOWN(ctx->addr, granule);
+	data->size += granule;
+
+	return --data->max_ptes > 0 ? 0 : -ERANGE;
+}
+
+int __pkvm_install_ioguard_page(struct pkvm_hyp_vcpu *hyp_vcpu, u64 ipa, u64 nr_pages,
+				u64 *nr_guarded)
+{
+	struct guest_request_walker_data data = GUEST_WALKER_DATA_INIT(PKVM_NOPAGE);
 	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
-	kvm_pte_t pte;
-	s8 level;
+	struct kvm_pgtable_walker walker = {
+		.cb	= guest_request_ioguard_walker,
+		.flags	= KVM_PGTABLE_WALK_LEAF,
+		.arg	= &data,
+	};
+	u64 size, end;
 	int ret;
 
 	if (!test_bit(KVM_ARCH_FLAG_MMIO_GUARD, &vm->kvm.arch.flags))
 		return -EINVAL;
 
-	if (ipa & ~PAGE_MASK)
+	if (!PAGE_ALIGNED(ipa))
+		return -EINVAL;
+
+	if (check_shl_overflow(nr_pages, PAGE_SHIFT, &size) || ipa + size < ipa)
 		return -EINVAL;
 
 	guest_lock_component(vm);
 
-	ret = kvm_pgtable_get_leaf(&vm->pgt, ipa, &pte, &level, 0);
+	ret = kvm_pgtable_walk(&vm->pgt, ipa, size, &walker);
+	/*
+	 * -ERANGE with a run is the walker's clamp; the guest re-issues the
+	 * call for the rest. Without one it is the page-table walk's own
+	 * -ERANGE for an IPA outside the guest's IPA space.
+	 */
+	if (ret == -ERANGE && data.size)
+		ret = 0;
 	if (ret)
 		goto unlock;
-
-	if (pte && BIT(ARM64_HW_PGTABLE_LEVEL_SHIFT(level)) == PAGE_SIZE) {
-		/*
-		 * Already flagged as MMIO, let's accept it, and fail
-		 * otherwise
-		 */
-		if (!guest_pte_is_mmio(pte))
-			ret = -EBUSY;
-
+	if (!data.size) {
+		ret = -EINVAL;
 		goto unlock;
 	}
 
-	ret = kvm_pgtable_stage2_annotate(&vm->pgt, ipa, PAGE_SIZE,
-					  &hyp_vcpu->vcpu.arch.stage2_mc,
+	/* The run is granule-aligned at both ends: clamp it to the request. */
+	end = min(ipa + size, data.ipa_start + data.size);
+	*nr_guarded = (end - ipa) >> PAGE_SHIFT;
+	ret = kvm_pgtable_stage2_annotate(&vm->pgt, ipa, end - ipa, &hyp_vcpu->vcpu.arch.stage2_mc,
 					  KVM_GUEST_INVALID_PTE_TYPE_MMIO, 0);
 
 unlock:
 	guest_unlock_component(vm);
 	return ret;
-}
-
-int __pkvm_remove_ioguard_page(struct pkvm_hyp_vcpu *hyp_vcpu, u64 ipa)
-{
-	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
-
-	if (!test_bit(KVM_ARCH_FLAG_MMIO_GUARD, &vm->kvm.arch.flags))
-		return -EINVAL;
-
-	/*
-	 * Before 6.12 guests, unmap HVCs could be issued. However this operation
-	 * is not necessary:
-	 *   - ioguard is only there to let the hypervisor know where are the
-	 *   MMIO regions.
-	 *   - MMIO_GUARD_MAP will not fail on multiple calls for the same
-	 *   region.
-	 *
-	 * Keep the HVCs for compatibility reason, but do not do anything.
-	 */
-
-	return 0;
 }
 
 bool __pkvm_check_ioguard_page(struct pkvm_hyp_vcpu *hyp_vcpu)
