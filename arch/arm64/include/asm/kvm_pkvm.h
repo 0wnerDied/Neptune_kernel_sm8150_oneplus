@@ -307,6 +307,11 @@ struct pkvm_mapping {
 	};
 	u64 __subtree_last;	/* Internal member for interval tree */
 };
+void pkvm_mapping_insert(struct pkvm_mapping *node, struct rb_root_cached *root);
+void pkvm_mapping_remove(struct pkvm_mapping *node, struct rb_root_cached *root);
+struct pkvm_mapping *pkvm_mapping_iter_first(struct rb_root_cached *root, u64 start, u64 last);
+struct pkvm_mapping *pkvm_mapping_iter_next(struct pkvm_mapping *node, u64 start, u64 last);
+struct pkvm_mapping *pkvm_mapping_subtree_search(struct pkvm_mapping *node, u64 start, u64 last);
 
 static inline size_t pkvm_hyp_req_arg_size(u8 type)
 {

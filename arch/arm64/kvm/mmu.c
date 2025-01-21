@@ -2057,6 +2057,7 @@ static int __pkvm_pages_to_ppages(const struct kvm_s2_fault_desc *s2fd, u64 gfn,
 				  struct list_head *ppages)
 {
 	struct kvm_memory_slot *memslot = s2fd->memslot;
+	struct kvm_pgtable *pgt = s2fd->vcpu->arch.hw_mmu->pgt;
 	long p, nr_pages = *__nr_pages, nr_ppages = 0;
 	struct kvm *kvm = s2fd->vcpu->kvm;
 	struct pkvm_mapping *ppage, *tmp;
@@ -2084,11 +2085,26 @@ static int __pkvm_pages_to_ppages(const struct kvm_s2_fault_desc *s2fd, u64 gfn,
 		};
 		struct page *page = pages[p];
 		u64 pfn = page_to_pfn(page);
+		u64 ipa = gfn << PAGE_SHIFT;
+		long page_size = PAGE_SIZE;
 		u64 map_gfn = gfn;
-		long page_size;
 		long skip;
 
-		page_size = transparent_hugepage_adjust(&page_s2fd, &pfn, &map_gfn);
+		/*
+		 * The sglist donate is all-or-nothing: an entry that is already
+		 * mapped fails the whole batch, so leave it out here.
+		 */
+		if (pkvm_mapping_iter_first(&pgt->pkvm_mappings, ipa, ipa + PAGE_SIZE - 1)) {
+			unpin_user_page(page);
+			p++;
+			gfn++;
+			continue;
+		}
+
+		/* A block over a page already mapped inside it fails the same way */
+		if (!pkvm_mapping_iter_first(&pgt->pkvm_mappings, ALIGN_DOWN(ipa, PMD_SIZE),
+					     ALIGN(ipa + 1, PMD_SIZE) - 1))
+			page_size = transparent_hugepage_adjust(&page_s2fd, &pfn, &map_gfn);
 
 		/* Stage-1 mapping missing. Skip the page and retry the fault later */
 		if (page_size < 0) {
@@ -2169,6 +2185,68 @@ static int __pkvm_topup_stage2_memcache(struct kvm_vcpu *vcpu, struct list_head 
 	return 0;
 }
 
+
+static int __pkvm_host_donate_guest_sglist(struct kvm_vcpu *vcpu, struct list_head *ppages)
+{
+	struct kvm_pgtable *pgt = vcpu->arch.hw_mmu->pgt;
+	struct kvm *kvm = vcpu->kvm;
+	int ret;
+
+	lockdep_assert_held_write(&kvm->mmu_lock);
+
+	do {
+		struct kvm_hyp_sglist_page *hyp_ppage = NULL;
+		struct pkvm_mapping *tmp, *ppage;
+		int p, nr_ppages = 0;
+
+		list_for_each_entry(ppage, ppages, list) {
+			u64 pfn = ppage->pfn;
+			gfn_t gfn = ppage->gfn;
+
+			hyp_ppage = next_kvm_hyp_sglist_page(vcpu->arch.kvm_hyp_sglist, hyp_ppage,
+							     false);
+			if (!hyp_ppage)
+				break;
+
+			hyp_ppage->pfn = pfn;
+			hyp_ppage->gfn = gfn;
+			hyp_ppage->order = get_order(ppage->nr_pages << PAGE_SHIFT);
+			nr_ppages++;
+
+			/* Limit the time spent at EL2 */
+			if (nr_ppages >= 32)
+				break;
+		}
+
+		if (hyp_ppage) {
+			hyp_ppage = next_kvm_hyp_sglist_page(vcpu->arch.kvm_hyp_sglist, hyp_ppage,
+							     false);
+			if (hyp_ppage)
+				hyp_ppage->order = ~((u8)0);
+		}
+
+		ret = kvm_call_hyp_nvhe(__pkvm_host_donate_guest_sglist);
+		/* See __pkvm_host_donate_guest() -EPERM comment */
+		if (ret == -EPERM) {
+			ret = 0;
+			break;
+		} else if (ret) {
+			break;
+		}
+
+		p = 0;
+		list_for_each_entry_safe(ppage, tmp, ppages, list) {
+			if (p++ >= nr_ppages)
+				break;
+
+			list_del(&ppage->list);
+			pkvm_mapping_insert(ppage, &pgt->pkvm_mappings);
+		}
+	} while (!list_empty(ppages));
+
+	return ret;
+}
+
 static int __pkvm_host_donate_guest(struct kvm_vcpu *vcpu, struct list_head *ppages)
 {
 	struct kvm_pgtable *pgt = vcpu->arch.hw_mmu->pgt;
@@ -2178,6 +2256,11 @@ static int __pkvm_host_donate_guest(struct kvm_vcpu *vcpu, struct list_head *ppa
 	int ret = -EINVAL; /* Empty list */
 
 	write_lock(&kvm->mmu_lock);
+
+	if (ppages->next != ppages->prev) {
+		ret = __pkvm_host_donate_guest_sglist(vcpu, ppages);
+		goto unlock;
+	}
 
 	list_for_each_entry_safe(ppage, tmp, ppages, list) {
 		phys_addr_t gpa = ppage->gfn << PAGE_SHIFT;
@@ -2215,6 +2298,7 @@ static int __pkvm_host_donate_guest(struct kvm_vcpu *vcpu, struct list_head *ppa
 		}
 	}
 
+unlock:
 	write_unlock(&kvm->mmu_lock);
 
 	return ret;

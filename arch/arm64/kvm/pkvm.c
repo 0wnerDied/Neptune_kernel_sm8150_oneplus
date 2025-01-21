@@ -925,7 +925,7 @@ static u64 __pkvm_mapping_end(struct pkvm_mapping *m)
 }
 
 INTERVAL_TREE_DEFINE(struct pkvm_mapping, node, u64, __subtree_last,
-		     __pkvm_mapping_start, __pkvm_mapping_end, static,
+		     __pkvm_mapping_start, __pkvm_mapping_end, /* empty */,
 		     pkvm_mapping);
 
 /*
