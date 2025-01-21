@@ -959,6 +959,44 @@ extern u64 kvm_nvhe_sym(hyp_cpu_logical_map)[NR_CPUS];
 
 struct vncr_tlb;
 
+/*
+ * Hypervisor version of pkvm_mapping, stored in the per-vCPU shared sglist page.
+ * Packed to allow the biggest possible sglist. 40-bits PFN being the
+ * biggest PA_BITS value (52) - minimum PAGE_SHIFT (12).
+ */
+struct kvm_hyp_sglist_page {
+	u64	pfn : 40;
+	u64	gfn : 40;
+	u8	order;
+} __packed;
+
+/*
+ * Get the kvm_hyp_sglist_page after @ppage for the array found in the shared page.
+ * Also check the entry when @valid is set (useful to read the array).
+ */
+static inline struct kvm_hyp_sglist_page *
+next_kvm_hyp_sglist_page(void *page, struct kvm_hyp_sglist_page *ppage, bool valid)
+{
+	void *start = page;
+	void *end = page + PAGE_SIZE;
+
+	if (WARN_ON(!PAGE_ALIGNED(page)))
+		return NULL;
+
+	if (!ppage)
+		ppage = (struct kvm_hyp_sglist_page *)start;
+	else
+		ppage++;
+
+	if (((void *)ppage + sizeof(*ppage)) >= end)
+		return NULL;
+
+	if (valid && (ppage->order == 0xFF))
+		return NULL;
+
+	return ppage;
+}
+
 struct kvm_vcpu_arch {
 	struct kvm_cpu_context ctxt;
 	const struct kvm_vcpu_ops *vcpu_ops;
@@ -1046,6 +1084,9 @@ struct kvm_vcpu_arch {
 
 	/* To be read on ARM_EXCEPTION_PKVM_HYP_REQ */
 	struct pkvm_hyp_req pkvm_hyp_req;
+
+	/* Shared page for large pKVM sglist requests */
+	struct kvm_hyp_sglist_page *kvm_hyp_sglist;
 
 	/* Virtual SError ESR to restore when HCR_EL2.VSE is set */
 	u64 vsesr_el2;

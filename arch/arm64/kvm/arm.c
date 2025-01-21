@@ -626,9 +626,34 @@ int kvm_arch_vcpu_create(struct kvm_vcpu *vcpu)
 	}
 
 	err = kvm_share_hyp(vcpu, vcpu + 1);
-	if (err)
+	if (err) {
 		kvm_vgic_vcpu_destroy(vcpu);
+		return err;
+	}
 
+	if (is_protected_kvm_enabled()) {
+		struct kvm_hyp_sglist_page *sglist;
+
+		sglist = (struct kvm_hyp_sglist_page *)__get_free_page(GFP_KERNEL);
+		if (!sglist) {
+			err = -ENOMEM;
+			goto out_unshare_vcpu;
+		}
+
+		err = kvm_share_hyp(sglist, (void *)sglist + PAGE_SIZE);
+		if (err) {
+			free_page((unsigned long)sglist);
+			goto out_unshare_vcpu;
+		}
+
+		vcpu->arch.kvm_hyp_sglist = sglist;
+	}
+
+	return 0;
+
+out_unshare_vcpu:
+	kvm_unshare_hyp(vcpu, vcpu + 1);
+	kvm_vgic_vcpu_destroy(vcpu);
 	return err;
 }
 
@@ -642,6 +667,12 @@ void kvm_arch_vcpu_destroy(struct kvm_vcpu *vcpu)
 		atomic64_sub(vcpu->arch.stage2_mc.nr_pages << PAGE_SHIFT,
 			     &vcpu->kvm->stat.protected_hyp_mem);
 		free_hyp_memcache(&vcpu->arch.stage2_mc);
+		if (vcpu->arch.kvm_hyp_sglist) {
+			kvm_unshare_hyp(vcpu->arch.kvm_hyp_sglist,
+					(void *)vcpu->arch.kvm_hyp_sglist + PAGE_SIZE);
+			free_page((unsigned long)vcpu->arch.kvm_hyp_sglist);
+			vcpu->arch.kvm_hyp_sglist = NULL;
+		}
 	} else {
 		kvm_mmu_free_memory_cache(&vcpu->arch.mmu_page_cache);
 	}

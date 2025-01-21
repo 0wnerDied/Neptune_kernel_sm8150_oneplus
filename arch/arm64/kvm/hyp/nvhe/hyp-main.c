@@ -1104,6 +1104,22 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_host_share_guest,
 	return __pkvm_host_share_guest(pfn, gfn, nr_pages, hyp_vcpu, prot);
 }
 
+DEFINE_KVM_HOST_HCALL0(int, __pkvm_host_donate_guest_sglist)
+{
+	struct pkvm_hyp_vcpu *hyp_vcpu;
+	int ret;
+
+	hyp_vcpu = pkvm_get_loaded_hyp_vcpu();
+	if (!hyp_vcpu || !pkvm_hyp_vcpu_is_protected(hyp_vcpu))
+		return -EINVAL;
+
+	ret = pkvm_refill_memcache(hyp_vcpu);
+	if (ret)
+		return ret;
+
+	return __pkvm_host_donate_sglist_guest(hyp_vcpu);
+}
+
 DEFINE_KVM_HOST_HCALL(int, __pkvm_host_unshare_guest,
 	pkvm_handle_t, handle, u64, gfn, u64, nr_pages)
 {
@@ -1790,6 +1806,7 @@ static const hcall_t host_hcall[] = {
 
 	HANDLE_FUNC(__pkvm_host_donate_guest),
 	HANDLE_FUNC(__pkvm_host_share_guest),
+	HANDLE_FUNC(__pkvm_host_donate_guest_sglist),
 	HANDLE_FUNC(__pkvm_host_unshare_guest),
 	HANDLE_FUNC(__pkvm_host_relax_perms_guest),
 	HANDLE_FUNC(__pkvm_host_wrprotect_guest),

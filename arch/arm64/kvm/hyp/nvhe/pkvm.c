@@ -557,6 +557,14 @@ static void unpin_host_vcpu(struct kvm_vcpu *host_vcpu)
 		hyp_unpin_shared_mem(host_vcpu, host_vcpu + 1);
 }
 
+static void unpin_host_sglist(struct pkvm_hyp_vcpu *hyp_vcpu)
+{
+	void *sglist = hyp_vcpu->vcpu.arch.kvm_hyp_sglist;
+
+	if (sglist)
+		hyp_unpin_shared_mem(sglist, sglist + PAGE_SIZE);
+}
+
 static void teardown_sve_state(struct pkvm_hyp_vcpu *hyp_vcpu)
 {
 	void *sve_state;
@@ -583,6 +591,7 @@ static void unpin_host_vcpus(struct pkvm_hyp_vcpu *hyp_vcpus[],
 			continue;
 
 		unpin_host_vcpu(hyp_vcpu->host_vcpu);
+		unpin_host_sglist(hyp_vcpu);
 		teardown_sve_state(hyp_vcpu);
 	}
 }
@@ -663,6 +672,26 @@ static int pkvm_vcpu_init_sve(struct pkvm_hyp_vcpu *hyp_vcpu, struct kvm_vcpu *h
 	return 0;
 }
 
+static int pkvm_vcpu_init_sglist(struct pkvm_hyp_vcpu *hyp_vcpu, struct kvm_vcpu *host_vcpu)
+{
+	void *sglist = READ_ONCE(host_vcpu->arch.kvm_hyp_sglist);
+	int ret;
+
+	if (!sglist)
+		return 0;
+
+	if (!PAGE_ALIGNED(sglist))
+		return -EINVAL;
+
+	sglist = kern_hyp_va(sglist);
+	ret = hyp_pin_shared_mem(sglist, sglist + PAGE_SIZE);
+	if (ret)
+		return ret;
+
+	hyp_vcpu->vcpu.arch.kvm_hyp_sglist = sglist;
+	return 0;
+}
+
 static int vm_copy_id_regs(struct pkvm_hyp_vcpu *hyp_vcpu)
 {
 	struct pkvm_hyp_vm *hyp_vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
@@ -738,12 +767,17 @@ static int init_pkvm_hyp_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu,
 	if (ret)
 		goto done;
 
+	ret = pkvm_vcpu_init_sglist(hyp_vcpu, host_vcpu);
+	if (ret)
+		goto done;
+
 	if (pkvm_hyp_vcpu_is_protected(hyp_vcpu))
 		kvm_reset_pvm_sys_regs(&hyp_vcpu->vcpu);
 	ret = pkvm_vcpu_init_psci(hyp_vcpu, mp_state);
 done:
 	if (ret) {
 		unpin_host_vcpu(host_vcpu);
+		unpin_host_sglist(hyp_vcpu);
 		teardown_sve_state(hyp_vcpu);
 	}
 	return ret;
@@ -1188,6 +1222,7 @@ int __pkvm_init_vcpu(pkvm_handle_t handle, struct kvm_vcpu *host_vcpu)
 	ret = register_hyp_vcpu(hyp_vm, hyp_vcpu);
 	if (ret) {
 		unpin_host_vcpu(host_vcpu);
+		unpin_host_sglist(hyp_vcpu);
 		teardown_sve_state(hyp_vcpu);
 		goto unclaim;
 	}

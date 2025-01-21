@@ -2564,6 +2564,94 @@ unlock:
 	return ret;
 }
 
+struct kvm_hyp_sglist_page *hyp_ppages;
+
+#define for_each_hyp_ppage(hyp_ppage)						\
+	for (hyp_ppage = next_kvm_hyp_sglist_page(hyp_ppages, NULL, true);	\
+	     hyp_ppage;								\
+	     hyp_ppage = next_kvm_hyp_sglist_page(hyp_ppages, hyp_ppage, true))
+
+int __pkvm_host_donate_sglist_guest(struct pkvm_hyp_vcpu *vcpu)
+{
+	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(vcpu);
+	struct kvm_hyp_sglist_page *ppage, *undo;
+	u64 phys, ipa, size, nr_pages, meta;
+	int ret = 0;
+
+	if (!vcpu->vcpu.arch.kvm_hyp_sglist)
+		return -EINVAL;
+
+	host_lock_component();
+	guest_lock_component(vm);
+
+	/* Snapshot the host-writable list; every check below reads the copy. */
+	memcpy(hyp_ppages, vcpu->vcpu.arch.kvm_hyp_sglist, PAGE_SIZE);
+
+	/*
+	 * Transition each entry as soon as it passes its checks, so that a pfn
+	 * listed twice fails the host state check on its second occurrence.
+	 */
+	for_each_hyp_ppage(ppage) {
+		if (check_shl_overflow(1ULL, ppage->order, &nr_pages) ||
+		    !pfn_range_is_valid(ppage->pfn, nr_pages)) {
+			ret = -EINVAL;
+			goto rollback;
+		}
+
+		phys = hyp_pfn_to_phys(ppage->pfn);
+		ipa = hyp_pfn_to_phys(ppage->gfn);
+
+		ret = __guest_check_transition_size(phys, ipa, nr_pages, &size);
+		if (ret)
+			goto rollback;
+
+		ret = __host_check_page_state_range(phys, size, PKVM_PAGE_OWNED);
+		if (ret)
+			goto rollback;
+
+		ret = __guest_check_page_state_range(vm, ipa, size, PKVM_NOPAGE);
+		if (ret)
+			goto rollback;
+
+		meta = host_stage2_encode_gfn_meta(vm, ppage->gfn);
+		ret = host_stage2_set_owner_metadata_locked(phys, size, PKVM_ID_GUEST, meta, true, 0);
+		if (WARN_ON(ret))
+			goto rollback;
+
+		psci_mem_protect_inc(nr_pages);
+	}
+
+	for_each_hyp_ppage(ppage) {
+		size = PAGE_SIZE << ppage->order;
+		phys = hyp_pfn_to_phys(ppage->pfn);
+		ipa = hyp_pfn_to_phys(ppage->gfn);
+
+		if (pkvm_ipa_range_has_pvmfw(vm, ipa, ipa + size))
+			WARN_ON(pkvm_load_pvmfw_pages(vm, ipa, phys, size));
+
+		WARN_ON(kvm_pgtable_stage2_map(&vm->pgt, ipa, size, phys,
+					       pkvm_mkstate(KVM_PGTABLE_PROT_RWX, PKVM_PAGE_OWNED),
+					       &vcpu->vcpu.arch.stage2_mc, 0));
+	}
+
+unlock:
+	guest_unlock_component(vm);
+	host_unlock_component();
+
+	return ret;
+
+rollback:
+	for (undo = next_kvm_hyp_sglist_page(hyp_ppages, NULL, true); undo != ppage;
+	     undo = next_kvm_hyp_sglist_page(hyp_ppages, undo, true)) {
+		size = PAGE_SIZE << undo->order;
+		phys = hyp_pfn_to_phys(undo->pfn);
+
+		WARN_ON(host_stage2_set_owner_locked(phys, size, PKVM_ID_HOST));
+		psci_mem_protect_dec(size >> PAGE_SHIFT);
+	}
+	goto unlock;
+}
+
 int __pkvm_host_share_guest(u64 pfn, u64 gfn, u64 nr_pages, struct pkvm_hyp_vcpu *vcpu,
 			    enum kvm_pgtable_prot prot)
 {

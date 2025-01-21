@@ -238,6 +238,7 @@ DECLARE_KVM_HOST_HCALL(int, __pkvm_host_donate_guest,
 	u64, pfn, u64, gfn, u64, nr_pages)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_host_share_guest,
 	u64, pfn, u64, gfn, u64, nr_pages, u64, prot)
+DECLARE_KVM_HOST_HCALL0(int, __pkvm_host_donate_guest_sglist)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_host_unshare_guest,
 	pkvm_handle_t, handle, u64, gfn, u64, nr_pages)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_host_relax_perms_guest,
