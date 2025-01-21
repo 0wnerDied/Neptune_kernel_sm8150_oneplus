@@ -1663,6 +1663,21 @@ static void *get_mmu_memcache(struct kvm_vcpu *vcpu)
 		return &vcpu->arch.stage2_mc;
 }
 
+static u16 pkvm_prefault __read_mostly;
+
+static int __init early_pkvm_prefault_cfg(char *buf)
+{
+	int ret = kstrtou16(buf, 10, &pkvm_prefault);
+
+	if (ret)
+		return ret;
+
+	pkvm_prefault = min(pkvm_prefault, 9);
+
+	return 0;
+}
+early_param("kvm-arm.protected_prefault", early_pkvm_prefault_cfg);
+
 static int topup_mmu_memcache(struct kvm_s2_mmu *mmu, void *memcache)
 {
 	int min_pages = kvm_mmu_cache_min_pages(mmu);
@@ -2224,7 +2239,7 @@ static int __pkvm_host_donate_guest_sglist(struct kvm_vcpu *vcpu, struct list_he
 			nr_ppages++;
 
 			/* Limit the time spent at EL2 */
-			if (nr_ppages >= 32)
+			if (nr_ppages >= (1 << max(pkvm_prefault, 5)))
 				break;
 		}
 
@@ -2411,6 +2426,24 @@ int pkvm_mem_abort_range(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa, size_t si
 	srcu_read_unlock(&vcpu->kvm->srcu, idx);
 
 	return err;
+}
+
+static int pkvm_mem_abort_prefault(const struct kvm_s2_fault_desc *s2fd)
+{
+	struct kvm_s2_fault_desc s2fd_prefault = *s2fd;
+	phys_addr_t memslot_start = s2fd->memslot->base_gfn << PAGE_SHIFT;
+	size_t size = (1 << pkvm_prefault) << PAGE_SHIFT;
+
+	if (!pkvm_prefault)
+		return protected_pkvm_mem_abort(s2fd);
+
+	s2fd_prefault.fault_ipa = ALIGN_DOWN(s2fd->fault_ipa, size);
+	if (s2fd_prefault.fault_ipa < memslot_start) {
+		size -= memslot_start - s2fd_prefault.fault_ipa;
+		s2fd_prefault.fault_ipa = memslot_start;
+	}
+
+	return pkvm_mem_abort(&s2fd_prefault, size);
 }
 
 
@@ -3634,7 +3667,7 @@ static const struct kvm_vm_s2_ops protected_pkvm_vm_s2_ops = {
 	.vm_age_gfn			= no_age_gfn,
 	.vm_test_age_gfn		= no_age_gfn,
 	.vm_stage2_unmap_range		= no_stage2_unmap_range,
-	.vm_mem_abort			= protected_pkvm_mem_abort,
+	.vm_mem_abort			= pkvm_mem_abort_prefault,
 };
 
 static const struct kvm_vm_s2_ops pkvm_vm_s2_ops = {
