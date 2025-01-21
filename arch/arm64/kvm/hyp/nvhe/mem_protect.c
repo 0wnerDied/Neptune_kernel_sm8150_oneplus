@@ -807,8 +807,10 @@ static int host_stage2_set_owner_metadata_locked(phys_addr_t addr, u64 size,
 	 */
 	if (is_memory)
 		__host_update_page_state(addr, size, PKVM_NOPAGE | nopage_state);
-	if (update_iommu)
+	if (update_iommu) {
 		ret = WARN_ON(pkvm_iommu_host_stage2_idmap(addr, addr + size, 0));
+		pkvm_iommu_host_stage2_idmap_complete(false);
+	}
 	return ret;
 }
 
@@ -826,8 +828,10 @@ static int __host_stage2_set_owner_locked(phys_addr_t addr, u64 size, u8 owner_i
 		/* MMIO has no hyp_vmemmap, so no host page state to track. */
 		if (is_memory)
 			__host_update_page_state(addr, size, PKVM_PAGE_OWNED);
-		if (update_iommu)
+		if (update_iommu) {
 			ret = WARN_ON(pkvm_iommu_host_stage2_idmap(addr, addr + size, PKVM_HOST_MEM_PROT));
+			pkvm_iommu_host_stage2_idmap_complete(true);
+		}
 		break;
 	case PKVM_ID_HYP:
 	case PKVM_ID_FFA:
@@ -1596,6 +1600,7 @@ int __pkvm_guest_share_host(struct pkvm_hyp_vcpu *vcpu, u64 gfn, u64 nr_pages, u
 				       &vcpu->vcpu.arch.stage2_mc, 0));
 	WARN_ON(__host_set_page_state_range(phys, size, PKVM_PAGE_SHARED_BORROWED));
 	WARN_ON(pkvm_iommu_host_stage2_idmap(phys, phys + size, PKVM_HOST_MEM_PROT));
+	pkvm_iommu_host_stage2_idmap_complete(true);
 	psci_mem_protect_dec(nr_pages);
 	*nr_shared = nr_pages;
 unlock:
@@ -2187,9 +2192,11 @@ update:
 	} else {
 		ret = host_stage2_idmap_locked(
 				addr, nr_pages << PAGE_SHIFT, prot);
-		if (!ret && update_iommu)
+		if (!ret && update_iommu) {
 			ret = WARN_ON(pkvm_iommu_host_stage2_idmap(addr, end,
 								   prot & KVM_PGTABLE_PROT_RWX));
+			pkvm_iommu_host_stage2_idmap_complete(true);
+		}
 	}
 
 	if (WARN_ON(ret) || !page || !prot)

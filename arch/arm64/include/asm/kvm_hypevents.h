@@ -163,4 +163,15 @@ REMOTE_EVENT_CUSTOM_PRINTK(hyp_printk,
 	),
 	__hyp_trace_printk(evt, seq)
 );
+
+HYP_EVENT(iommu_idmap_complete,
+	HE_PROTO(bool map),
+	HE_STRUCT(
+		he_field(bool, map)
+	),
+	HE_ASSIGN(
+		__entry->map = map;
+	),
+	HE_PRINTK("map=%d", __entry->map)
+);
 #endif

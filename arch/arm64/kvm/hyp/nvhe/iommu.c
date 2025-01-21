@@ -5,6 +5,8 @@
  * Copyright (C) 2022 Linaro Ltd.
  */
 #include <linux/iommu.h>
+#include <asm/kvm_hyp.h>
+#include <asm/kvm_hypevents.h>
 #include <asm/kvm_pkvm.h>
 
 #include <nvhe/iommu.h>
@@ -138,6 +140,17 @@ int pkvm_iommu_host_stage2_idmap(phys_addr_t start, phys_addr_t end,
 		return 0;
 
 	return pkvm_iommu_ops->host_stage2_idmap(start, end, pkvm_to_iommu_prot(prot));
+}
+
+void pkvm_iommu_host_stage2_idmap_complete(bool map)
+{
+	hyp_assert_lock_held(&host_mmu.lock);
+
+	if (!pkvm_idmap_initialized || !pkvm_iommu_ops->host_stage2_idmap_complete)
+		return;
+
+	trace_iommu_idmap_complete(map);
+	pkvm_iommu_ops->host_stage2_idmap_complete(map);
 }
 
 void *pkvm_iommu_alloc_pages(u8 order)

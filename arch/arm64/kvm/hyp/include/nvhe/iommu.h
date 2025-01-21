@@ -20,12 +20,18 @@ struct pkvm_iommu_ops {
 	 * which would skip the instruction.
 	 */
 	bool (*dabt_handler)(struct user_pt_regs *regs, u64 esr, u64 addr);
+	/*
+	 * Optional. Called with host_mmu.lock held after a batch of
+	 * host_stage2_idmap() calls; @map says whether the batch mapped or unmapped.
+	 */
+	void (*host_stage2_idmap_complete)(bool map);
 };
 
 int pkvm_iommu_init(void *pool_base, unsigned int nr_pages);
 
 int pkvm_iommu_host_stage2_idmap(phys_addr_t start, phys_addr_t end,
 				 enum kvm_pgtable_prot prot);
+void pkvm_iommu_host_stage2_idmap_complete(bool map);
 
 /* Allocate pages from the IOMMU carveout, returns zeroed memory. */
 void *pkvm_iommu_alloc_pages(u8 order);
