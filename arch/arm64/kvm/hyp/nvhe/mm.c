@@ -266,6 +266,15 @@ int pkvm_create_mappings(void *from, void *to, enum kvm_pgtable_prot prot)
 	return ret;
 }
 
+unsigned long pkvm_remove_mappings_locked(void *from, void *to)
+{
+	unsigned long size = (unsigned long)to - (unsigned long)from;
+
+	hyp_assert_lock_held(&pkvm_pgd_lock);
+
+	return kvm_pgtable_hyp_unmap(&pkvm_pgtable, (u64)from, size);
+}
+
 /**
  * pkvm_remove_mappings - Remove mappings from the hypervisor page-table
  * @from:	The starting virtual address of the range to remove
@@ -287,7 +296,7 @@ void pkvm_remove_mappings(void *from, void *to)
 	size = (u64)to - (u64)from;
 
 	guard(hyp_spinlock)(&pkvm_pgd_lock);
-	WARN_ON(kvm_pgtable_hyp_unmap(&pkvm_pgtable, (u64)from, size) != size);
+	WARN_ON(pkvm_remove_mappings_locked(from, to) != size);
 }
 
 int hyp_back_vmemmap(phys_addr_t back)
