@@ -323,12 +323,45 @@ void pkvm_iommu_host_stage2_idmap_complete(bool map)
 	pkvm_iommu_drv_unlock();
 }
 
-void *pkvm_iommu_alloc_pages(u8 order)
+/*
+ * Returns current running vcpu, this is only called if the CPU is running
+ * and needed when the vcpu context is required, as for the per-cpu requests.
+ */
+static struct pkvm_hyp_vcpu *__get_vcpu(void)
 {
-	struct pkvm_hyp_req *req = this_cpu_ptr(&host_hyp_reqs);
+	struct kvm_vcpu *vcpu = host_data_ptr(host_ctxt)->__hyp_running_vcpu;
+
+	return vcpu ? container_of(vcpu, struct pkvm_hyp_vcpu, vcpu) : NULL;
+}
+
+/* Returns the VM of the current running vcpu, or NULL for the host. */
+static struct pkvm_hyp_vm *__get_vm(void)
+{
+	struct pkvm_hyp_vcpu *hyp_vcpu = __get_vcpu();
+
+	if (hyp_vcpu)
+		return pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
+
+	return NULL;
+}
+
+/*
+ * The request the host reads back: the one of the running vCPU, or the one of
+ * this CPU for a host hypercall.
+ */
+static struct pkvm_hyp_req *__get_hyp_req(struct pkvm_hyp_vcpu *hyp_vcpu)
+{
+	if (hyp_vcpu)
+		return &hyp_vcpu->host_vcpu->arch.pkvm_hyp_req;
+	return this_cpu_ptr(&host_hyp_reqs);
+}
+
+static void *__pkvm_iommu_alloc_pages(struct hyp_pool *pool, u8 order)
+{
+	struct pkvm_hyp_req *req = __get_hyp_req(__get_vcpu());
 	void *p;
 
-	p = hyp_alloc_pages(&iommu_host_pool, order);
+	p = hyp_alloc_pages(pool, order);
 	if (p)
 		return p;
 
@@ -337,9 +370,35 @@ void *pkvm_iommu_alloc_pages(u8 order)
 	return NULL;
 }
 
+static void __pkvm_iommu_free_pages(struct hyp_pool *pool, void *ptr)
+{
+	hyp_put_page(pool, ptr);
+}
+
+void *pkvm_iommu_alloc_pages(u8 order)
+{
+	struct pkvm_hyp_vm *vm = __get_vm();
+	struct hyp_pool *pool;
+
+	if (vm)
+		pool = &vm->iommu_pool;
+	else
+		pool = &iommu_host_pool;
+
+	return __pkvm_iommu_alloc_pages(pool, order);
+}
+
 void pkvm_iommu_free_pages(void *ptr)
 {
-	hyp_put_page(&iommu_host_pool, ptr);
+	struct pkvm_hyp_vm *vm = __get_vm();
+	struct hyp_pool *pool;
+
+	if (vm)
+		pool = &vm->iommu_pool;
+	else
+		pool = &iommu_host_pool;
+
+	__pkvm_iommu_free_pages(pool, ptr);
 }
 
 void *pkvm_iommu_alloc_pages_atomic(u8 order)
@@ -659,7 +718,7 @@ phys_addr_t pkvm_iommu_iova_to_phys(pkvm_handle_t domain_id, unsigned long iova)
 
 int pkvm_iommu_request_hyp_alloc(void)
 {
-	struct pkvm_hyp_req *req = this_cpu_ptr(&host_hyp_reqs);
+	struct pkvm_hyp_req *req = __get_hyp_req(__get_vcpu());
 	u32 nr_pages = hyp_alloc_topup_needed();
 
 	if (!nr_pages)
