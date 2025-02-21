@@ -73,6 +73,13 @@ config NVHE_EL2_DEBUG
 
 if NVHE_EL2_DEBUG
 
+config PKVM_STRICT_CHECKS
+	bool "Additional checks in the Protected KVM hypervisor"
+	help
+	  Say Y here to add more checks into the Protected KVM hypervisor.
+	  Those checks have a slight performance cost and will BUG() on a
+	  failure. This is intended for EL2 hypervisor development.
+
 config NVHE_EL2_TRACING
 	bool
 	depends on FTRACE
