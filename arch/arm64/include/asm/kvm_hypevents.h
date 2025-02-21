@@ -25,7 +25,7 @@ void __pkvm_unmask_serror(void);
 void __pkvm_mask_serror(void);
 #endif
 
-#ifdef CONFIG_PROTECTED_NVHE_FTRACE
+#ifdef CONFIG_PKVM_FTRACE
 HYP_EVENT(func,
 	HE_PROTO(unsigned long ip, unsigned long parent),
 	HE_STRUCT(

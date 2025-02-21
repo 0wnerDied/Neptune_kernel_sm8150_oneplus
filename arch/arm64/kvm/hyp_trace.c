@@ -527,7 +527,7 @@ static void __hyp_trace_printk(struct remote_event_format_hyp_printk *entry, str
 		trace_seq_putc(seq, '\n');
 }
 
-#ifdef CONFIG_PROTECTED_NVHE_FTRACE
+#ifdef CONFIG_PKVM_FTRACE
 extern unsigned long __hyp_patchable_function_entries_start[];
 extern unsigned long __hyp_patchable_function_entries_end[];
 
@@ -1005,7 +1005,7 @@ static const struct file_operations hyp_trace_write_event_fops = {
 
 static int hyp_trace_init_tracefs(struct dentry *d, void *priv)
 {
-#ifdef CONFIG_PROTECTED_NVHE_FTRACE
+#ifdef CONFIG_PKVM_FTRACE
 	if (is_protected_kvm_enabled()) {
 		tracefs_create_file("set_ftrace_filter", 0600, d, (void *)true,
 				    &hyp_ftrace_filter_fops);

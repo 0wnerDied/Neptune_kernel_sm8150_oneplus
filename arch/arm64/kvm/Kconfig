@@ -113,7 +113,7 @@ config PKVM_STACKTRACE
 endif # NVHE_EL2_DEBUG
 endif # KVM
 
-config PROTECTED_NVHE_FTRACE
+config PKVM_FTRACE
 	bool "Protected KVM hypervisor function tracing"
 	depends on KVM
 	depends on NVHE_EL2_TRACING

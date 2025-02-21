@@ -17,7 +17,7 @@ static inline int hyp_trace_init_mod_events(struct pkvm_el2_module *mod)
 }
 #endif
 
-#ifdef CONFIG_PROTECTED_NVHE_FTRACE
+#ifdef CONFIG_PKVM_FTRACE
 void hyp_ftrace_init(void);
 #else
 static inline void hyp_ftrace_init(void) { }

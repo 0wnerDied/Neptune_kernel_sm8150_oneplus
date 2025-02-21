@@ -142,7 +142,7 @@ void __tracing_update_clock(u32 mult, u32 shift, u64 epoch_ns, u64 epoch_cyc);
 int __tracing_reset(unsigned int cpu);
 int __tracing_enable_event(unsigned short id, bool enable);
 
-#ifdef CONFIG_PROTECTED_NVHE_FTRACE
+#ifdef CONFIG_PKVM_FTRACE
 void hyp_ftrace_setup_core(void);
 unsigned long *hyp_ftrace_find_host_func(unsigned long host_func,
 					 unsigned long *funcs,
@@ -162,7 +162,7 @@ static inline void hyp_ftrace_setup(unsigned long *funcs, unsigned long *funcs_e
 				    unsigned long hyp_kern_offset, void *tramp) { }
 static inline int __pkvm_sync_ftrace(unsigned long host_func_pg) { return -EOPNOTSUPP; }
 static inline int __pkvm_disable_ftrace(void) { return -EOPNOTSUPP; }
-#endif /* CONFIG_PROTECTED_NVHE_FTRACE */
+#endif /* CONFIG_PKVM_FTRACE */
 #else /* CONFIG_NVHE_EL2_TRACING */
 static inline int
 register_hyp_mod_events(void *event_ids, size_t nr_events,
