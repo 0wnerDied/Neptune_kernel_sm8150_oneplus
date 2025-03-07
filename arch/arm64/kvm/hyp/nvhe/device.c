@@ -274,20 +274,6 @@ out_ret:
 	return ret;
 }
 
-static int pkvm_get_device_pa(struct pkvm_hyp_vcpu *hyp_vcpu, u64 ipa, u64 *pa, u64 *exit_code)
-{
-	int ret;
-	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
-
-	ret = __pkvm_guest_get_valid_phys_page(vm, pa, ipa);
-	if (ret == -ENOENT) {
-		/* Page not mapped, create a request*/
-		*exit_code = pkvm_request_map(hyp_vcpu, ipa, 1);
-	}
-
-	return ret;
-}
-
 bool pkvm_device_request_mmio(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_code)
 {
 	int i, j, ret;
@@ -295,16 +281,22 @@ bool pkvm_device_request_mmio(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_code)
 	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
 	u64 ipa = smccc_get_arg1(vcpu);
 	u64 token;
+	s8 level;
 
 	/* args 2..6 reserved for future use. */
 	if (smccc_get_arg2(vcpu) || smccc_get_arg3(vcpu) || smccc_get_arg4(vcpu) ||
 	    smccc_get_arg5(vcpu) || smccc_get_arg6(vcpu) || !PAGE_ALIGNED(ipa))
 		goto out_inval;
 
-	ret = pkvm_get_device_pa(hyp_vcpu, ipa, &token, exit_code);
+	ret = pkvm_get_guest_pa_request(hyp_vcpu, ipa, PAGE_SIZE,
+					&token, &level, exit_code);
 	if (ret == -ENOENT)
 		return false;
 	else if (ret)
+		goto out_inval;
+
+	/* It's expected the address is mapped as page for MMIO */
+	if (level != KVM_PGTABLE_LAST_LEVEL)
 		goto out_inval;
 
 	hyp_spin_lock(&device_spinlock);

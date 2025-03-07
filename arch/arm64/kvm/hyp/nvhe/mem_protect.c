@@ -1422,34 +1422,41 @@ static int get_valid_guest_pte(struct pkvm_hyp_vm *vm, u64 ipa, u64 size,
 	return kvm_granule_size(level) == size ? 0 : -E2BIG;
 }
 
-/* Unlike get_valid_guest_pte(), the page does not have to be memory. */
-int __pkvm_guest_get_valid_phys_page(struct pkvm_hyp_vm *vm, u64 *phys, u64 ipa)
+/*
+ * Return PA for an owned guest IPA or request it, and repeat the guest HVC.
+ * Unlike get_valid_guest_pte(), the page does not have to be memory.
+ */
+int pkvm_get_guest_pa_request(struct pkvm_hyp_vcpu *hyp_vcpu, u64 ipa,
+			      size_t ipa_size_request, u64 *out_pa, s8 *out_level,
+			      u64 *exit_code)
 {
 	kvm_pte_t pte;
-	s8 level;
+	enum pkvm_page_state state;
+	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
 	int ret;
 
-	if (!PAGE_ALIGNED(ipa))
-		return -EINVAL;
-
 	guest_lock_component(vm);
-	ret = kvm_pgtable_get_leaf(&vm->pgt, ipa, &pte, &level, 0);
-	if (ret)
-		goto unlock;
-
-	if (guest_pte_is_poisoned(pte))
-		ret = -EHWPOISON;
-	else if (!kvm_pte_valid(pte))
-		ret = -ENOENT;
-	else if (kvm_granule_size(level) != PAGE_SIZE)
-		ret = -E2BIG;
-	else
-		*phys = kvm_pte_to_phys(pte);
-
-unlock:
+	ret = kvm_pgtable_get_leaf(&vm->pgt, ipa, &pte, out_level, 0);
 	guest_unlock_component(vm);
 
-	return ret;
+	if (ret)
+		return ret;
+
+	if (guest_pte_is_poisoned(pte))
+		return -EHWPOISON;
+	if (!kvm_pte_valid(pte)) {
+		/* Page not mapped, create a request*/
+		*exit_code = pkvm_request_map(hyp_vcpu, ipa, ipa_size_request >> PAGE_SHIFT);
+		return -ENOENT;
+	}
+
+	state = pkvm_getstate(kvm_pgtable_stage2_pte_prot(pte));
+	if (state != PKVM_PAGE_OWNED)
+		return -EPERM;
+
+	*out_pa = kvm_pte_to_phys(pte);
+	*out_pa |= (ipa & (kvm_granule_size(*out_level) - 1)) & PAGE_MASK;
+	return 0;
 }
 
 int __pkvm_vcpu_in_poison_fault(struct pkvm_hyp_vcpu *hyp_vcpu)
