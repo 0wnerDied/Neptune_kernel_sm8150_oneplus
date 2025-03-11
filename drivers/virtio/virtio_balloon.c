@@ -17,7 +17,6 @@
 #include <linux/balloon.h>
 #include <linux/oom.h>
 #include <linux/wait.h>
-#include <linux/mem_relinquish.h>
 #include <linux/mm.h>
 #include <linux/page_reporting.h>
 
@@ -201,15 +200,19 @@ static void tell_host(struct virtio_balloon *vb, struct virtqueue *vq)
 }
 
 static int virtballoon_free_page_report(struct page_reporting_dev_info *pr_dev_info,
-				   struct scatterlist *sg, unsigned int nents)
+				   struct scatterlist *sgl, unsigned int nents)
 {
 	struct virtio_balloon *vb =
 		container_of(pr_dev_info, struct virtio_balloon, pr_dev_info);
 	struct virtqueue *vq = vb->reporting_vq;
 	unsigned int unused, err;
+	struct scatterlist *sg;
+
+	for (sg = sgl; sg != NULL; sg = sg_next(sg))
+		page_relinquish(sg_page(sg), sg->length >> PAGE_SHIFT);
 
 	/* We should always be able to add these buffers to an empty queue. */
-	err = virtqueue_add_inbuf(vq, sg, nents, vb, GFP_NOWAIT);
+	err = virtqueue_add_inbuf(vq, sgl, nents, vb, GFP_NOWAIT);
 
 	/*
 	 * In the extremely unlikely case that something has occurred and we
@@ -267,6 +270,7 @@ static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 		}
 
 		list_add(&page->lru, &pages);
+		page_relinquish(page, 1);
 	}
 
 	mutex_lock(&vb->balloon_lock);
