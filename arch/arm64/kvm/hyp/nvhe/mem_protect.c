@@ -1897,6 +1897,92 @@ int __pkvm_host_donate_hyp(u64 pfn, u64 nr_pages)
 	return ___pkvm_host_donate_hyp(pfn, nr_pages, false);
 }
 
+int __pkvm_host_donate_sglist_hyp(struct pkvm_sglist_page *sglist, size_t nr_pages)
+{
+	u8 max_order = get_order(PMD_SIZE);
+	enum kvm_pgtable_prot prot;
+	size_t p, size;
+	int ret = 0;
+	u64 phys;
+
+	if (!nr_pages)
+		return 0;
+
+	host_lock_component();
+	hyp_lock_component();
+
+	/* Checking we are reading hyp private memory */
+	WARN_ON(__hyp_check_page_state_range(hyp_virt_to_phys(sglist),
+					     PAGE_ALIGN(nr_pages * sizeof(*sglist)),
+					     PKVM_PAGE_OWNED));
+
+	for (p = 0; p < nr_pages; p++) {
+		if (sglist[p].order > max_order) {
+			ret = -EINVAL;
+			goto rollback;
+		}
+		size = PAGE_SIZE << sglist[p].order;
+
+		if (!pfn_range_is_valid(sglist[p].pfn, size >> PAGE_SHIFT)) {
+			ret = -EINVAL;
+			goto rollback;
+		}
+		phys = hyp_pfn_to_phys(sglist[p].pfn);
+
+		ret = __host_check_page_state_range(phys, size, PKVM_PAGE_OWNED);
+		if (ret)
+			goto rollback;
+
+		ret = __hyp_check_page_state_range(phys, size, PKVM_NOPAGE);
+		if (ret)
+			goto rollback;
+
+		prot = pkvm_mkstate(PAGE_HYP, PKVM_PAGE_OWNED);
+		ret = pkvm_create_mappings_locked(__hyp_va(phys), __hyp_va(phys) + size, prot);
+		if (ret) {
+			WARN_ON(ret != -ENOMEM);
+			pkvm_remove_mappings_locked(__hyp_va(phys), __hyp_va(phys) + size);
+			goto rollback;
+		}
+
+		ret = __host_stage2_set_owner_locked(phys, size, PKVM_ID_HYP, false);
+		if (ret) {
+			pkvm_remove_mappings_locked(__hyp_va(phys), __hyp_va(phys) + size);
+			goto rollback;
+		}
+
+		WARN_ON(pkvm_iommu_host_stage2_idmap(phys, phys + size, 0));
+		__hyp_set_page_state_range(phys, size, PKVM_PAGE_OWNED);
+	}
+
+	pkvm_iommu_host_stage2_idmap_complete(false);
+
+unlock:
+	hyp_unlock_component();
+	host_unlock_component();
+
+	return ret;
+
+rollback:
+	/*
+	 * Roll back if hyp stage-1 or host stage-2 fails, or if the page state
+	 * doesn't match the expected state.
+	 */
+	if (p == 0)
+		goto unlock;
+
+	pkvm_iommu_host_stage2_idmap_complete(false);
+	while (p-- > 0) {
+		phys = hyp_pfn_to_phys(sglist[p].pfn);
+		size = PAGE_SIZE << sglist[p].order;
+
+		__hyp_set_page_state_range(phys, size, PKVM_NOPAGE);
+		pkvm_remove_mappings_locked(__hyp_va(phys), __hyp_va(phys) + size);
+		WARN_ON(host_stage2_set_owner_locked(phys, size, PKVM_ID_HOST));
+	}
+	goto unlock;
+}
+
 int __pkvm_host_donate_hyp_mmio(u64 pfn, u64 nr_pages, unsigned long *haddr)
 {
 	u64 phys = hyp_pfn_to_phys(pfn);
