@@ -386,6 +386,7 @@ struct kvm_protected_vm {
 	 * reclaimed by the host.
 	 */
 	bool is_dying;
+	bool smc_forwarded;
 };
 
 struct kvm_mpidr_data {
