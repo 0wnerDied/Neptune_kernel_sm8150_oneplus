@@ -4966,11 +4966,11 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	if (!folio) {
 		/* Swapin bypasses readahead for SWP_SYNCHRONOUS_IO devices */
 		if (data_race(si->flags & SWP_SYNCHRONOUS_IO))
-			folio = swapin_sync(entry, GFP_HIGHUSER_MOVABLE,
+			folio = swapin_sync(entry, GFP_HIGHUSER_MOVABLE | __GFP_CMA,
 					    thp_swapin_suitable_orders(vmf) | BIT(0),
 					    vmf, NULL, 0);
 		else
-			folio = swapin_readahead(entry, GFP_HIGHUSER_MOVABLE, vmf);
+			folio = swapin_readahead(entry, GFP_HIGHUSER_MOVABLE | __GFP_CMA, vmf);
 
 		if (IS_ERR_OR_NULL(folio)) {
 			/*
