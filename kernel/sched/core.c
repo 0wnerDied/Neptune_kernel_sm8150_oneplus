@@ -2990,6 +2990,7 @@ out_unlock:
 	put_task_struct(p);
 	return 0;
 }
+EXPORT_SYMBOL_GPL(push_cpu_stop);
 
 static inline void mm_update_cpus_allowed(struct mm_struct *mm, const cpumask_t *affmask);
 
