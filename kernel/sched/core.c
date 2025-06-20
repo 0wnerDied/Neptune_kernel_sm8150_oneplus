@@ -8552,6 +8552,7 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
 
 		p->sched_class = next_class;
 		p->prio = prio;
+		trace_android_rvh_setscheduler_prio(p);
 	}
 out_unlock:
 	/* Caller holds task_struct::pi_lock, IRQs are still disabled */
