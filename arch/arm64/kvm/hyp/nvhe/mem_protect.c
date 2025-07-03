@@ -1514,7 +1514,7 @@ static void __hyp_poison_page(void *addr, size_t size)
 	kvm_flush_dcache_to_poc(addr, size);
 }
 
-static void hyp_poison_range(phys_addr_t phys, u64 size)
+void hyp_poison_range(phys_addr_t phys, u64 size)
 {
 	__apply_guest_page(__hyp_va(phys), size, __hyp_poison_page);
 }
