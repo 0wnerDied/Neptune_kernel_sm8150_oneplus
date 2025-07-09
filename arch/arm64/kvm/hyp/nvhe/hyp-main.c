@@ -286,6 +286,11 @@ static void handle_pvm_entry_hvc64(struct pkvm_hyp_vcpu *hyp_vcpu)
 		return;
 	}
 
+	if (psci_fn == ARM_SMCCC_VENDOR_HYP_KVM_MEM_RELINQUISH_FUNC_ID) {
+		vcpu_set_reg(vcpu, 0, SMCCC_RET_SUCCESS);
+		return;
+	}
+
 	switch (psci_fn) {
 	case PSCI_0_2_FN_CPU_ON:
 	case PSCI_0_2_FN64_CPU_ON:
@@ -460,6 +465,10 @@ static void handle_pvm_exit_hvc64(struct pkvm_hyp_vcpu *hyp_vcpu)
 	case PSCI_1_1_FN_SYSTEM_RESET2:
 	case PSCI_1_1_FN64_SYSTEM_RESET2:
 		n = 3;
+		break;
+
+	case ARM_SMCCC_VENDOR_HYP_KVM_MEM_RELINQUISH_FUNC_ID:
+		n = 2;
 		break;
 
 	/* Unreachable: kvm_handle_pvm_hvc64() forwards only the calls above. */

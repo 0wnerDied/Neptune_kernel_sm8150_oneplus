@@ -25,6 +25,7 @@ bool pkvm_hyp_vm_is_created(struct kvm *kvm);
 void pkvm_destroy_hyp_vm(struct kvm *kvm);
 int pkvm_create_hyp_vcpu(struct kvm_vcpu *vcpu);
 int __pkvm_handle_vcpu_req(struct kvm_vcpu *vcpu);
+void pkvm_host_reclaim_page(struct kvm *host_kvm, phys_addr_t ipa);
 
 /*
  * Check whether the specific capability is allowed in pKVM.
