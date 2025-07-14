@@ -266,6 +266,9 @@ DECLARE_KVM_HOST_HCALL(int, __pkvm_host_iommu_set_identity,
 DECLARE_KVM_HOST_HCALL(ulong, __pkvm_host_iommu_map_sg,
 	pkvm_handle_t, domain_id, unsigned long, iova, struct pkvm_iommu_sg *, sg,
 	unsigned int, nent, unsigned int, prot)
+/* iommu_domain_ops iotlb_sync_map() for drivers that implement it in the hypervisor */
+DECLARE_KVM_HOST_HCALL(int, __pkvm_host_iommu_iotlb_sync_map,
+	pkvm_handle_t, domain_id, unsigned long, iova, size_t, size)
 
 /* Hypercalls that are available only when pKVM has finalised. */
 DECLARE_KVM_HOST_HCALL(int, __pkvm_host_share_hyp,

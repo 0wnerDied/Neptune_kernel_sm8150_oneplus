@@ -582,3 +582,31 @@ out_put_domain:
 	domain_put(domain);
 	return total_mapped;
 }
+
+int pkvm_iommu_iotlb_sync_map(pkvm_handle_t domain_id,
+			      unsigned long iova, size_t size)
+{
+	struct kvm_hyp_iommu_domain *domain;
+	int ret;
+
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->iotlb_sync_map)
+		return -ENODEV;
+
+	if (!size || (iova + size < iova))
+		return -EINVAL;
+
+	domain = handle_to_domain(domain_id);
+	if (!domain || domain_get(domain))
+		return -ENOENT;
+
+	/*
+	 * Currently map does not build gather, only sync everything.
+	 *
+	 * When the gather stops being discarded, we will need to change
+	 * this API to pass a domain to iotlb_sync and handle correctly the
+	 * tracking of IOVAs.
+	 */
+	ret = pkvm_iommu_ops->iotlb_sync_map(domain, iova, size);
+	domain_put(domain);
+	return ret;
+}

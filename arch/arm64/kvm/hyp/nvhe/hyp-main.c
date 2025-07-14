@@ -1885,6 +1885,12 @@ DEFINE_KVM_HOST_HCALL(ulong, __pkvm_host_iommu_map_sg,
 	return mapped;
 }
 
+DEFINE_KVM_HOST_HCALL(int, __pkvm_host_iommu_iotlb_sync_map,
+	pkvm_handle_t, domain_id, unsigned long, iova, size_t, size)
+{
+	return pkvm_iommu_iotlb_sync_map(domain_id, iova, size);
+}
+
 typedef void (*hcall_t)(struct kvm_cpu_context *);
 
 #define HANDLE_FUNC(x)	[__KVM_HOST_SMCCC_FUNC_##x] = (hcall_t)handle_##x
@@ -1950,6 +1956,7 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_host_hvc_pd),
 	HANDLE_FUNC(__pkvm_host_iommu_set_identity),
 	HANDLE_FUNC(__pkvm_host_iommu_map_sg),
+	HANDLE_FUNC(__pkvm_host_iommu_iotlb_sync_map),
 
 	HANDLE_FUNC(__pkvm_host_donate_guest),
 	HANDLE_FUNC(__pkvm_host_share_guest),

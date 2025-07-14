@@ -78,6 +78,9 @@ struct pkvm_iommu_ops {
 	 * the domain tracking: the host keeps attach/detach for domains only.
 	 */
 	int (*set_identity)(pkvm_handle_t iommu, u32 dev, bool on, unsigned long flags);
+	/* Optional, as iommu_domain_ops iotlb_sync_map() on an allocated @domain */
+	int (*iotlb_sync_map)(struct kvm_hyp_iommu_domain *domain,
+			      unsigned long iova, size_t size);
 };
 
 int pkvm_iommu_init(void *pool_base, unsigned int nr_pages);
@@ -123,6 +126,8 @@ phys_addr_t pkvm_iommu_iova_to_phys(pkvm_handle_t domain_id, unsigned long iova)
 int pkvm_iommu_set_identity(pkvm_handle_t iommu, u32 dev, bool on, unsigned long flags);
 size_t pkvm_iommu_map_sg(pkvm_handle_t domain_id, unsigned long iova, struct pkvm_iommu_sg *sg,
 			 unsigned int nent, unsigned int prot);
+int pkvm_iommu_iotlb_sync_map(pkvm_handle_t domain_id,
+			      unsigned long iova, size_t size);
 
 /* For drivers, same as iommu_iotlb_gather_add_page() with iotlb_sync() */
 void pkvm_iommu_iotlb_gather_add_page(struct kvm_hyp_iommu_domain *domain,
