@@ -19,7 +19,7 @@
  */
 static struct pkvm_iommu_ops *pkvm_iommu_ops;
 
-static struct hyp_pool iommu_pages_pool;
+static struct hyp_pool iommu_pages_pool_atomic;
 
 /* Protected by host_mmu.lock */
 static bool pkvm_idmap_initialized;
@@ -120,7 +120,7 @@ int pkvm_iommu_init(void *pool_base, unsigned int nr_pages)
 	if (!nr_pages)
 		return 0;
 
-	return hyp_pool_init(&iommu_pages_pool, hyp_virt_to_pfn(pool_base),
+	return hyp_pool_init(&iommu_pages_pool_atomic, hyp_virt_to_pfn(pool_base),
 			     nr_pages, 0);
 }
 
@@ -172,14 +172,14 @@ void pkvm_iommu_host_stage2_idmap_complete(bool map)
 	pkvm_iommu_ops->host_stage2_idmap_complete(map);
 }
 
-void *pkvm_iommu_alloc_pages(u8 order)
+void *pkvm_iommu_alloc_pages_atomic(u8 order)
 {
-	return hyp_alloc_pages(&iommu_pages_pool, order);
+	return hyp_alloc_pages(&iommu_pages_pool_atomic, order);
 }
 
-void pkvm_iommu_free_pages(void *ptr)
+void pkvm_iommu_free_pages_atomic(void *ptr)
 {
-	hyp_put_page(&iommu_pages_pool, ptr);
+	hyp_put_page(&iommu_pages_pool_atomic, ptr);
 }
 
 bool pkvm_iommu_host_dabt_handler(struct user_pt_regs *regs, u64 esr, u64 addr)

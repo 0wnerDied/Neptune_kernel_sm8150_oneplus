@@ -34,10 +34,13 @@ int pkvm_iommu_host_stage2_idmap(phys_addr_t start, phys_addr_t end,
 				 enum kvm_pgtable_prot prot);
 void pkvm_iommu_host_stage2_idmap_complete(bool map);
 
-/* Allocate pages from the IOMMU carveout, returns zeroed memory. */
-void *pkvm_iommu_alloc_pages(u8 order);
-/* Free pages from pkvm_iommu_alloc_pages(). */
-void pkvm_iommu_free_pages(void *ptr);
+/*
+ * Allocate pages from the IOMMU carveout, returns zeroed memory. The carveout
+ * is sized at boot, so this cannot be topped up from the host.
+ */
+void *pkvm_iommu_alloc_pages_atomic(u8 order);
+/* Free pages from pkvm_iommu_alloc_pages_atomic(). */
+void pkvm_iommu_free_pages_atomic(void *ptr);
 
 bool pkvm_iommu_host_dabt_handler(struct user_pt_regs *regs, u64 esr, u64 addr);
 

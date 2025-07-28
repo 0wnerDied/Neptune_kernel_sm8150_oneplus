@@ -603,7 +603,7 @@ static int smmu_reshadow_ste(struct hyp_arm_smmu_v3_device *smmu, u32 sid, bool 
 		if (!l1tab[l1_idx].l2ptr) {
 			struct arm_smmu_strtab_l2 *l2table;
 
-			l2table = pkvm_iommu_alloc_pages(get_order(sizeof(*l2table)));
+			l2table = pkvm_iommu_alloc_pages_atomic(get_order(sizeof(*l2table)));
 			if (!l2table)
 				return -ENOMEM;
 			/* Ensure L2 is observed before writing the ptr. */

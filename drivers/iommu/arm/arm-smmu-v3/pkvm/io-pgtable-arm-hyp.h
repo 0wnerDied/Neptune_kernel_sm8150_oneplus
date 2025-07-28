@@ -12,16 +12,16 @@
 
 static inline void *iommu_alloc_pages_node_sz(int nid, gfp_t gfp, size_t size)
 {
-	return pkvm_iommu_alloc_pages(get_order(size));
+	return pkvm_iommu_alloc_pages_atomic(get_order(size));
 }
 
 static inline void iommu_free_pages(void *virt)
 {
-	pkvm_iommu_free_pages(virt);
+	pkvm_iommu_free_pages_atomic(virt);
 }
 
-#define arm_lpae_alloc_data(obj)	pkvm_iommu_alloc_pages(get_order(sizeof(obj)))
-#define arm_lpae_free_data(p)		pkvm_iommu_free_pages(p)
+#define arm_lpae_alloc_data(obj)	pkvm_iommu_alloc_pages_atomic(get_order(sizeof(obj)))
+#define arm_lpae_free_data(p)		pkvm_iommu_free_pages_atomic(p)
 
 #undef phys_to_virt
 #define phys_to_virt(x)		hyp_phys_to_virt(x)

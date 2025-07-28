@@ -175,8 +175,9 @@ enum pkvm_smc_handler_ret {
  *				to generate entropy bits to guest.
  * @arm_smccc_1_2_smc:		Make an SMCCC v1.2 call to EL3, including processing
  *				hypervisor exit and entry actions.
- * @iommu_alloc_pages:		Allocate 2^@order zeroed pages from the IOMMU pool.
- * @iommu_free_pages:		Free pages from @iommu_alloc_pages.
+ * @iommu_alloc_pages_atomic:	Allocate 2^@order zeroed pages from the atomic
+ *				IOMMU pool, which is carved out at boot.
+ * @iommu_free_pages_atomic:	Free pages from @iommu_alloc_pages_atomic.
  * @host_donate_hyp_prot:	Same as @host_donate_hyp for @nr_pages, with the
  *				hypervisor stage-1 attributes @prot, e.g.
  *				non-cacheable for non-coherent devices.
@@ -235,8 +236,8 @@ struct pkvm_module_ops {
 	void* (*tracing_reserve_entry)(unsigned long length);
 	void (*tracing_commit_entry)(void);
 	void (*tracing_mod_hyp_printk)(u16 fmt_id, int nr_args, u64 *args);
-	void *(*iommu_alloc_pages)(u8 order);
-	void (*iommu_free_pages)(void *ptr);
+	void *(*iommu_alloc_pages_atomic)(u8 order);
+	void (*iommu_free_pages_atomic)(void *ptr);
 	int (*host_donate_hyp_prot)(u64 pfn, u64 nr_pages, bool accept_mmio,
 				    enum kvm_pgtable_prot prot);
 	int (*host_donate_hyp_mmio)(u64 pfn, u64 nr_pages, unsigned long *haddr);
