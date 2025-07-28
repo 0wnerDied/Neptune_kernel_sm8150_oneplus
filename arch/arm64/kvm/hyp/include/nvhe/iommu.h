@@ -42,6 +42,16 @@ struct pkvm_iommu_ops {
 	int (*alloc_domain)(pkvm_handle_t iommu_id, struct kvm_hyp_iommu_domain *domain,
 			    unsigned int type);
 	void (*free_domain)(struct kvm_hyp_iommu_domain *domain);
+	/*
+	 * Attach endpoint @dev of @iommu to @domain, or detach it. Called with
+	 * the domain lock held, @domain is allocated. detach_dev() must fail if
+	 * the endpoint is not attached to @domain, the domain reference is
+	 * dropped on success.
+	 */
+	int (*attach_dev)(pkvm_handle_t iommu, struct kvm_hyp_iommu_domain *domain,
+			  unsigned int dev, u32 pasid, u32 pasid_bits, unsigned long flags);
+	int (*detach_dev)(pkvm_handle_t iommu, struct kvm_hyp_iommu_domain *domain,
+			  unsigned int dev, u32 pasid);
 };
 
 int pkvm_iommu_init(void *pool_base, unsigned int nr_pages);

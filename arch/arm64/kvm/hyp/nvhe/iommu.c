@@ -258,6 +258,27 @@ static struct kvm_hyp_iommu_domain *handle_to_domain(pkvm_handle_t domain_id)
 	return &pkvm_iommu_domains[domain_id];
 }
 
+/*
+ * Take a reference on an allocated domain.
+ * Pairs with the release in alloc_domain().
+ */
+static int domain_get(struct kvm_hyp_iommu_domain *domain)
+{
+	int refs = atomic_read(&domain->refs);
+
+	do {
+		if (refs <= 0 || refs == INT_MAX)
+			return -EINVAL;
+	} while (!atomic_try_cmpxchg_acquire(&domain->refs, &refs, refs + 1));
+
+	return 0;
+}
+
+static void domain_put(struct kvm_hyp_iommu_domain *domain)
+{
+	BUG_ON(atomic_dec_return_release(&domain->refs) <= 0);
+}
+
 int pkvm_iommu_alloc_domain(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
 			    unsigned int type)
 {
@@ -317,13 +338,51 @@ out_unlock:
 int pkvm_iommu_attach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
 			  u32 endpoint_id, u32 pasid, u32 pasid_bits, unsigned long flags)
 {
-	return -ENODEV;
+	int ret;
+	struct kvm_hyp_iommu_domain *domain;
+
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->attach_dev)
+		return -ENODEV;
+
+	hyp_spin_lock(&pkvm_iommu_domain_lock);
+	domain = handle_to_domain(domain_id);
+	if (!domain || domain_get(domain)) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	ret = pkvm_iommu_ops->attach_dev(iommu_id, domain,
+					 endpoint_id, pasid, pasid_bits, flags);
+	if (ret)
+		domain_put(domain);
+out_unlock:
+	hyp_spin_unlock(&pkvm_iommu_domain_lock);
+	return ret;
 }
 
 int pkvm_iommu_detach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
 			  u32 endpoint_id, u32 pasid)
 {
-	return -ENODEV;
+	int ret;
+	struct kvm_hyp_iommu_domain *domain;
+
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->detach_dev)
+		return -ENODEV;
+
+	hyp_spin_lock(&pkvm_iommu_domain_lock);
+	domain = handle_to_domain(domain_id);
+	if (!domain || atomic_read(&domain->refs) <= 1) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	ret = pkvm_iommu_ops->detach_dev(iommu_id, domain, endpoint_id, pasid);
+	if (ret)
+		goto out_unlock;
+	domain_put(domain);
+out_unlock:
+	hyp_spin_unlock(&pkvm_iommu_domain_lock);
+	return ret;
 }
 
 int pkvm_iommu_map_pages(pkvm_handle_t domain_id,
