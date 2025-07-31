@@ -114,3 +114,131 @@ static int __init early_iommu_pgt_mem(char *arg)
 	return 0;
 }
 early_param("kvm-arm.iommu_pgt_mem", early_iommu_pgt_mem);
+
+/*
+ * The map and unmap hypercalls return a byte count in x1 and, when the count
+ * is short, a hypervisor request in x2 and x3 (see pkvm_hyp_req_to_smccc()).
+ * Resolve the request with @gfp. Returns 1 when a request was resolved and
+ * the caller retries the remainder, 0 when there was none (a short count is
+ * then final) or a negative error.
+ */
+static int pkvm_iommu_hvc_count(struct arm_smccc_res *res, gfp_t gfp)
+{
+	struct pkvm_hyp_req req;
+	int ret;
+
+	if (WARN_ON(res->a0 != SMCCC_RET_SUCCESS))
+		return -EINVAL;
+
+	if (!smccc_to_pkvm_hyp_req(&req, res))
+		return 0;
+
+	ret = pkvm_handle_hyp_req(&req, NULL, &gfp);
+	return ret ?: 1;
+}
+
+/* Hypercall wrappers for the kernel IOMMU driver */
+int pkvm_iommu_attach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
+			  unsigned int endpoint, unsigned int pasid,
+			  unsigned int ssid_bits, unsigned long flags)
+{
+	return pkvm_call_hyp_req(__pkvm_host_iommu_attach_dev, iommu_id, domain_id,
+				 endpoint, pasid, ssid_bits, flags);
+}
+EXPORT_SYMBOL(pkvm_iommu_attach_dev);
+
+int pkvm_iommu_detach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
+			  unsigned int endpoint, unsigned int pasid)
+{
+	return kvm_call_hyp_nvhe(__pkvm_host_iommu_detach_dev, iommu_id, domain_id,
+				 endpoint, pasid);
+}
+EXPORT_SYMBOL(pkvm_iommu_detach_dev);
+
+int pkvm_iommu_alloc_domain(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
+			    unsigned int type)
+{
+	return pkvm_call_hyp_req(__pkvm_host_iommu_alloc_domain, iommu_id,
+				 domain_id, type);
+}
+EXPORT_SYMBOL(pkvm_iommu_alloc_domain);
+
+int pkvm_iommu_free_domain(pkvm_handle_t domain_id)
+{
+	return kvm_call_hyp_nvhe(__pkvm_host_iommu_free_domain, domain_id);
+}
+EXPORT_SYMBOL(pkvm_iommu_free_domain);
+
+int pkvm_iommu_map_pages(pkvm_handle_t domain_id, unsigned long iova,
+			 phys_addr_t paddr, size_t pgsize, size_t pgcount,
+			 int prot, gfp_t gfp, size_t *total_mapped)
+{
+	struct arm_smccc_res res;
+	size_t mapped;
+	int ret;
+
+	do {
+		arm_smccc_1_1_hvc(KVM_HOST_SMCCC_FUNC(__pkvm_host_iommu_map_pages),
+				  domain_id, iova, paddr, pgsize, pgcount, prot,
+				  &res);
+		ret = pkvm_iommu_hvc_count(&res, gfp);
+		mapped = res.a1;
+		if (WARN_ON(mapped % pgsize || mapped > pgcount * pgsize))
+			return -EINVAL;
+
+		iova += mapped;
+		paddr += mapped;
+		pgcount -= mapped / pgsize;
+		*total_mapped += mapped;
+	} while (pgcount && ret > 0);
+
+	if (ret < 0)
+		return ret;
+
+	/* The hypervisor does not report why it refused the rest. */
+	return pgcount ? -EINVAL : 0;
+}
+EXPORT_SYMBOL(pkvm_iommu_map_pages);
+
+size_t pkvm_iommu_unmap_pages(pkvm_handle_t domain_id, unsigned long iova,
+			      size_t pgsize, size_t pgcount)
+{
+	size_t unmapped, total_unmapped = 0;
+	struct arm_smccc_res res;
+	int ret;
+
+	do {
+		arm_smccc_1_1_hvc(KVM_HOST_SMCCC_FUNC(__pkvm_host_iommu_unmap_pages),
+				  domain_id, iova, pgsize, pgcount, &res);
+		ret = pkvm_iommu_hvc_count(&res, GFP_ATOMIC);
+		unmapped = res.a1;
+		if (WARN_ON(unmapped % pgsize || unmapped > pgcount * pgsize))
+			break;
+
+		iova += unmapped;
+		pgcount -= unmapped / pgsize;
+		total_unmapped += unmapped;
+		/* A short count without a request is final unless it made progress */
+	} while (pgcount && ret >= 0 && (unmapped || ret));
+
+	return total_unmapped;
+}
+EXPORT_SYMBOL(pkvm_iommu_unmap_pages);
+
+phys_addr_t pkvm_iommu_iova_to_phys(pkvm_handle_t domain_id, unsigned long iova)
+{
+	return kvm_call_hyp_nvhe(__pkvm_host_iommu_iova_to_phys, domain_id, iova);
+}
+EXPORT_SYMBOL(pkvm_iommu_iova_to_phys);
+
+int pkvm_iommu_suspend(int device_id)
+{
+	return kvm_call_hyp_nvhe(__pkvm_host_hvc_pd, device_id, 0);
+}
+EXPORT_SYMBOL(pkvm_iommu_suspend);
+
+int pkvm_iommu_resume(int device_id)
+{
+	return kvm_call_hyp_nvhe(__pkvm_host_hvc_pd, device_id, 1);
+}
+EXPORT_SYMBOL(pkvm_iommu_resume);
