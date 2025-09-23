@@ -950,6 +950,12 @@ static void do_ffa_mem_frag_tx(struct arm_smccc_1_2_regs *res,
 
 	ret = ffa_host_share_ranges(buf, nr_ranges, is_lend);
 	if (ret) {
+		if (__pkvm_get_vm_ffa_transfer(host_handle)) {
+			/* The handle is a guest's; the host may not reclaim it */
+			ret = FFA_RET_DENIED;
+			goto out_unlock;
+		}
+
 		ret = linux_errno_to_ffa(ret);
 		/*
 		 * We're effectively aborting the transaction, so we need
