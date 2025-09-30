@@ -175,6 +175,16 @@ enum pkvm_smc_handler_ret {
  *				to generate entropy bits to guest.
  * @arm_smccc_1_2_smc:		Make an SMCCC v1.2 call to EL3, including processing
  *				hypervisor exit and entry actions.
+ * @iommu_alloc_pages:		Allocate 2^@order zeroed pages from the IOMMU pool.
+ * @iommu_free_pages:		Free pages from @iommu_alloc_pages.
+ * @host_donate_hyp_prot:	Same as @host_donate_hyp for @nr_pages, with the
+ *				hypervisor stage-1 attributes @prot, e.g.
+ *				non-cacheable for non-coherent devices.
+ * @host_donate_hyp_mmio:	Donate an MMIO range to the hypervisor. It is
+ *				unmapped from the host stage-2 and mapped in the
+ *				hypervisor private range at @haddr.
+ * @hyp_donate_host_mmio:	Undo @host_donate_hyp_mmio, @haddr is the address
+ *				it returned.
  */
 struct pkvm_module_ops {
 	int (*create_private_mapping)(phys_addr_t phys, size_t size,
@@ -225,6 +235,12 @@ struct pkvm_module_ops {
 	void* (*tracing_reserve_entry)(unsigned long length);
 	void (*tracing_commit_entry)(void);
 	void (*tracing_mod_hyp_printk)(u16 fmt_id, int nr_args, u64 *args);
+	void *(*iommu_alloc_pages)(u8 order);
+	void (*iommu_free_pages)(void *ptr);
+	int (*host_donate_hyp_prot)(u64 pfn, u64 nr_pages, bool accept_mmio,
+				    enum kvm_pgtable_prot prot);
+	int (*host_donate_hyp_mmio)(u64 pfn, u64 nr_pages, unsigned long *haddr);
+	int (*hyp_donate_host_mmio)(u64 pfn, u64 nr_pages, unsigned long haddr);
 	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
