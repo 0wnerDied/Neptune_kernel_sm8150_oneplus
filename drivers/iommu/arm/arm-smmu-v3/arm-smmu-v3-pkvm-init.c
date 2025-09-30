@@ -145,6 +145,15 @@ static int __init smmuv3_nesting_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int kvm_arm_smmu_v3_init(void)
+{
+	return 0;
+}
+
+static struct pkvm_iommu_driver kvm_smmu_v3_ops = {
+	.init_driver = kvm_arm_smmu_v3_init,
+};
+
 static int __init kvm_arm_smmu_v3_register(void)
 {
 	size_t nr_pages = smmu_hyp_pgt_pages();
@@ -161,7 +170,8 @@ static int __init kvm_arm_smmu_v3_register(void)
 	if (ret)
 		goto out_free;
 
-	ret = pkvm_iommu_register_driver(&kvm_nvhe_sym(smmu_ops), nr_pages);
+	ret = pkvm_iommu_register_driver(&kvm_nvhe_sym(smmu_ops),
+					 &kvm_smmu_v3_ops, nr_pages);
 	if (ret)
 		goto out_unregister;
 

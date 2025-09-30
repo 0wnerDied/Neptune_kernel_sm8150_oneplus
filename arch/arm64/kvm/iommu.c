@@ -10,26 +10,34 @@
 #include <asm/kvm_pkvm.h>
 
 static DEFINE_MUTEX(pkvm_iommu_reg_lock);
+/* Protected by pkvm_iommu_reg_lock until pkvm_iommu_init_driver(). */
+static struct pkvm_iommu_driver *iommu_driver;
 
 /**
  * pkvm_iommu_register_driver() - Register the hypervisor IOMMU driver
  * @hyp_ops: Kernel address of the ops, which live in the hypervisor image,
  *           i.e. &kvm_nvhe_sym(ops).
+ * @kern_ops: Kernel side of the driver, called from pkvm_iommu_init_driver().
  * @nr_pages: Number of pages the driver needs from the IOMMU pool, see
  *            kvm-arm.iommu_pgt_mem.
  *
- * Only one driver can be registered. Call from an initcall between
- * core_initcall() and fs_initcall().
+ * Only one driver can be registered. Call before pKVM is finalised, from an
+ * initcall or from a module loaded by pkvm_load_early_modules().
  *
  * Return: 0 on success.
  */
 int __init pkvm_iommu_register_driver(struct pkvm_iommu_ops *hyp_ops,
+				      struct pkvm_iommu_driver *kern_ops,
 				      unsigned int nr_pages)
 {
 	guard(mutex)(&pkvm_iommu_reg_lock);
 
-	if (!is_protected_kvm_enabled() || is_kvm_arm_initialised())
+	if (!is_protected_kvm_enabled() ||
+	    static_branch_likely(&kvm_protected_mode_initialized))
 		return -EPERM;
+
+	if (!kern_ops || !hyp_ops)
+		return -ENODEV;
 
 	if (kvm_nvhe_sym(pkvm_iommu_ops))
 		return -EBUSY;
@@ -44,6 +52,29 @@ int __init pkvm_iommu_register_driver(struct pkvm_iommu_ops *hyp_ops,
 	}
 
 	kvm_nvhe_sym(pkvm_iommu_ops) = kern_hyp_va(kvm_ksym_ref(hyp_ops));
+	iommu_driver = kern_ops;
+	return 0;
+}
+
+/*
+ * Called from finalize_pkvm() after the early modules are loaded and before
+ * de-privilege.
+ */
+int __init pkvm_iommu_init_driver(void)
+{
+	struct pkvm_iommu_driver *driver;
+
+	guard(mutex)(&pkvm_iommu_reg_lock);
+
+	driver = iommu_driver;
+	if (!driver) {
+		kvm_err("pKVM enabled without an IOMMU driver, do not run confidential workloads in virtual machines\n");
+		return -ENODEV;
+	}
+
+	if (driver->init_driver)
+		return driver->init_driver();
+
 	return 0;
 }
 

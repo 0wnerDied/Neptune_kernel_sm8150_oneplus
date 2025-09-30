@@ -1938,8 +1938,14 @@ struct pkvm_iommu_ops;
 extern struct pkvm_iommu_ops *kvm_nvhe_sym(pkvm_iommu_ops);
 
 #ifndef __KVM_NVHE_HYPERVISOR__
+struct pkvm_iommu_driver {
+	int (*init_driver)(void);
+};
+
 int __init pkvm_iommu_register_driver(struct pkvm_iommu_ops *hyp_ops,
+				      struct pkvm_iommu_driver *kern_ops,
 				      unsigned int nr_pages);
+int __init pkvm_iommu_init_driver(void);
 #endif
 
 #endif /* __ARM64_KVM_HOST_H__ */
