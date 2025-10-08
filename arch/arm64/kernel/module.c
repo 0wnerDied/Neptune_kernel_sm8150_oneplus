@@ -520,8 +520,6 @@ module_init_hyp_imported_sym(const Elf_Ehdr *hdr, const Elf_Shdr *sechdrs,
 
 		for (rela = (Elf_Rela *)((void *)hdr + s->sh_offset);
 		     rela < (Elf_Rela *)((void *)hdr + s->sh_offset + s->sh_size); rela++) {
-			size_t len;
-
 			symtab = symtab ? symtab : find_symbol_table(hdr, sechdrs);
 			if (!symtab)
 				return -ENOEXEC;
@@ -544,9 +542,7 @@ module_init_hyp_imported_sym(const Elf_Ehdr *hdr, const Elf_Shdr *sechdrs,
 			if (!pkvm_sym)
 				return -ENOMEM;
 
-			len = strlen(strtab + sym->st_name) + 1;
-			pkvm_sym->name = kzalloc(len, GFP_KERNEL);
-			strcpy(pkvm_sym->name, strtab + sym->st_name);
+			pkvm_sym->name = kstrdup(strtab + sym->st_name, GFP_KERNEL);
 			pkvm_sym->rela_pos = (void *)orig->sh_addr + rela->r_offset;
 
 			list_add(&pkvm_sym->node, &hyp_mod->ext_symbols);
