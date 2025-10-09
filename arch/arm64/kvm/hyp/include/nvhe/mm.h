@@ -37,12 +37,13 @@ int pkvm_alloc_private_va_range(size_t size, unsigned long *haddr);
 int pkvm_map_private_va_range(void *haddr, phys_addr_t phys, size_t size);
 phys_addr_t pkvm_private_va_range_pa(void *va);
 
-int __pkvm_map_module_page(u64 pfn, void *va, enum kvm_pgtable_prot prot, bool is_protected);
-void __pkvm_unmap_module_page(u64 pfn, void *va);
+int __pkvm_map_module_pages(u64 pfn, void *va, u64 nr_pages, enum kvm_pgtable_prot prot,
+			    bool is_protected);
+int __pkvm_unmap_module_pages(u64 pfn, void *va, u64 nr_pages);
 void *__pkvm_alloc_module_va(u64 nr_pages);
 #ifdef CONFIG_PKVM_STRICT_CHECKS
-void assert_in_mod_range(unsigned long addr);
+void assert_in_mod_range(unsigned long addr, size_t size);
 #else
-static inline void assert_in_mod_range(unsigned long addr) { }
+static inline void assert_in_mod_range(unsigned long addr, size_t size) { }
 #endif /* CONFIG_PKVM_STRICT_CHECKS */
 #endif /* __KVM_HYP_MM_H */

@@ -1690,12 +1690,17 @@ DEFINE_KVM_HOST_HCALL(ulong, __pkvm_alloc_module_va, u64, nr_pages)
 DEFINE_KVM_HOST_HCALL(int, __pkvm_map_module_page,
 	u64, pfn, void *, va, u64, prot)
 {
-	return __pkvm_map_module_page(pfn, va, prot, false);
+	return __pkvm_map_module_pages(pfn, va, 1, prot, false);
 }
 
-DEFINE_KVM_HOST_HCALL(void, __pkvm_unmap_module_page, u64, pfn, void *, va)
+DEFINE_KVM_HOST_HCALL(int, __pkvm_unmap_module_page, u64, pfn, void *, va)
 {
-	__pkvm_unmap_module_page(pfn, va);
+	int ret = __pkvm_unmap_module_pages(pfn, va, 1);
+
+	if (!ret)
+		WARN_ON(__pkvm_hyp_donate_host(pfn, 1));
+
+	return ret;
 }
 
 DEFINE_KVM_HOST_HCALL(int, __pkvm_init_module, void *, module_init)

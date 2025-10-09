@@ -169,7 +169,7 @@ DECLARE_KVM_HOST_HCALL(int, __pkvm_ownership_selftest,
 DECLARE_KVM_HOST_HCALL(ulong, __pkvm_alloc_module_va, u64, nr_pages)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_map_module_page,
 	u64, pfn, void *, va, u64, prot)
-DECLARE_KVM_HOST_HCALL(void, __pkvm_unmap_module_page, u64, pfn, void *, va)
+DECLARE_KVM_HOST_HCALL(int, __pkvm_unmap_module_page, u64, pfn, void *, va)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_init_module, void *, module_init)
 
 DECLARE_KVM_HOST_HCALL0(int, __pkvm_prot_finalize)
