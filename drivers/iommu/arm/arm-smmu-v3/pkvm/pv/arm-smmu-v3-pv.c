@@ -41,6 +41,8 @@ void trace___hyp_printk(u16 fmt_id, int nr_args, u64 *args)
 size_t __ro_after_init kvm_hyp_arm_smmu_v3_pv_count;
 struct hyp_arm_smmu_v3_device_pv *kvm_hyp_arm_smmu_v3_pv_smmus;
 
+#define cmdq_size(cmdq)	((1UL << ((cmdq)->llq.max_n_shift)) * CMDQ_ENT_DWORDS * 8)
+
 #define for_each_smmu(smmu) \
 	for ((smmu) = kvm_hyp_arm_smmu_v3_pv_smmus; \
 	     (smmu) != &kvm_hyp_arm_smmu_v3_pv_smmus[kvm_hyp_arm_smmu_v3_pv_count]; \
@@ -50,6 +52,18 @@ static int smmu_write_cr0(struct hyp_arm_smmu_v3_device *smmu, u32 val)
 {
 	writel_relaxed(val, smmu->base + ARM_SMMU_CR0);
 	return smmu_wait(false, readl_relaxed(smmu->base + ARM_SMMU_CR0ACK) == val);
+}
+
+__maybe_unused
+static int smmu_send_cmd(struct hyp_arm_smmu_v3_device_pv *smmu,
+			 struct arm_smmu_cmd *cmd)
+{
+	int ret = smmu_add_cmd(&smmu->common, cmd);
+
+	if (ret)
+		return ret;
+
+	return smmu_sync_cmd(&smmu->common);
 }
 
 static int smmu_init_registers(struct hyp_arm_smmu_v3_device *smmu)
@@ -85,11 +99,41 @@ static int smmu_init_registers(struct hyp_arm_smmu_v3_device *smmu)
 	return 0;
 }
 
+static int smmu_init_cmdq(struct hyp_arm_smmu_v3_device *smmu)
+{
+	size_t size = cmdq_size(&smmu->cmdq);
+	enum kvm_pgtable_prot prot = PAGE_HYP;
+	int ret;
+
+	if (!(smmu->features & ARM_SMMU_FEAT_COHERENCY))
+		prot |= KVM_PGTABLE_PROT_NORMAL_NC;
+
+	ret = ___pkvm_host_donate_hyp_prot(smmu->cmdq.base_dma >> PAGE_SHIFT,
+					   PAGE_ALIGN(size) >> PAGE_SHIFT, false, prot);
+	if (ret)
+		return ret;
+
+	smmu->cmdq.base = hyp_phys_to_virt(smmu->cmdq.base_dma);
+	smmu->cmdq.prod_reg = smmu->base + ARM_SMMU_CMDQ_PROD;
+	smmu->cmdq.cons_reg = smmu->base + ARM_SMMU_CMDQ_CONS;
+	writel_relaxed(0, smmu->cmdq.prod_reg);
+	writel_relaxed(0, smmu->cmdq.cons_reg);
+
+	return 0;
+}
+
 static void smmu_deinit_device(struct hyp_arm_smmu_v3_device_pv *smmu)
 {
+	struct arm_smmu_queue *cmdq = &smmu->common.cmdq;
+
 	WARN_ON(__pkvm_hyp_donate_host_mmio(hyp_phys_to_pfn(smmu->common.mmio_addr),
 					    smmu->common.mmio_size >> PAGE_SHIFT,
 					    (unsigned long)smmu->common.base));
+	if (cmdq->base) {
+		WARN_ON(__pkvm_hyp_donate_host(cmdq->base_dma >> PAGE_SHIFT,
+					       PAGE_ALIGN(cmdq_size(cmdq)) >> PAGE_SHIFT));
+		cmdq->base = NULL;
+	}
 	smmu->common.base = NULL;
 }
 
@@ -101,6 +145,12 @@ static int smmu_init_device(struct hyp_arm_smmu_v3_device_pv *smmu)
 	if (!PAGE_ALIGNED(smmu->common.mmio_addr | smmu->common.mmio_size))
 		return -EINVAL;
 
+	/*
+	 * Clear the host addresses: smmu_deinit_device() takes a non-NULL
+	 * pointer to mean the hypervisor owns the memory.
+	 */
+	smmu->common.cmdq.base = NULL;
+
 	kvm_smmu_lock_init(&smmu->common);
 
 	ret = __pkvm_host_donate_hyp_mmio(hyp_phys_to_pfn(smmu->common.mmio_addr),
@@ -110,6 +160,10 @@ static int smmu_init_device(struct hyp_arm_smmu_v3_device_pv *smmu)
 
 	smmu->common.base = (void __iomem *)haddr;
 	ret = smmu_init_registers(&smmu->common);
+	if (ret)
+		goto out_deinit;
+
+	ret = smmu_init_cmdq(&smmu->common);
 	if (ret)
 		goto out_deinit;
 
