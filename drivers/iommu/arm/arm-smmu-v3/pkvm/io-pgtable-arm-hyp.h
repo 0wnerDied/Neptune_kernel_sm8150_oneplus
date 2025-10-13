@@ -77,16 +77,30 @@ static inline void iommu_pages_flush_incoherent(struct device *dma_dev,
 	kvm_flush_dcache_to_poc(virt + offset, len);
 }
 
+static inline const struct io_pgtable_init_fns *
+pkvm_io_pgtable_init_fns(enum io_pgtable_fmt fmt)
+{
+	switch (fmt) {
+	case ARM_64_LPAE_S1:
+		return &io_pgtable_arm_64_lpae_s1_init_fns;
+	case ARM_64_LPAE_S2:
+		return &io_pgtable_arm_64_lpae_s2_init_fns;
+	default:
+		return NULL;
+	}
+}
+
 static inline struct io_pgtable_ops *pkvm_alloc_io_pgtable_ops(enum io_pgtable_fmt fmt,
 							       struct io_pgtable_cfg *cfg,
 							       void *cookie)
 {
+	const struct io_pgtable_init_fns *fns = pkvm_io_pgtable_init_fns(fmt);
 	struct io_pgtable *iop;
 
-	if (fmt != ARM_64_LPAE_S2)
+	if (!fns)
 		return NULL;
 
-	iop = io_pgtable_arm_64_lpae_s2_init_fns.alloc(cfg, cookie);
+	iop = fns->alloc(cfg, cookie);
 	if (!iop)
 		return NULL;
 
@@ -95,5 +109,13 @@ static inline struct io_pgtable_ops *pkvm_alloc_io_pgtable_ops(enum io_pgtable_f
 	iop->cfg	= *cfg;
 
 	return &iop->ops;
+}
+
+static inline void pkvm_free_io_pgtable_ops(struct io_pgtable_ops *ops)
+{
+	struct io_pgtable *iop = io_pgtable_ops_to_pgtable(ops);
+
+	io_pgtable_tlb_flush_all(iop);
+	pkvm_io_pgtable_init_fns(iop->fmt)->free(iop);
 }
 #endif /* IO_PGTABLE_ARM_HYP_H_ */
