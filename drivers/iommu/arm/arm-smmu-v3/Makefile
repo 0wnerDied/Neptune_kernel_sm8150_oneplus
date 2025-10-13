@@ -16,4 +16,12 @@ $(obj)/pkvm/nested/kvm_nvhe.o: FORCE
 clean-files += pkvm/nested/hyp.lds pkvm/nested/hyp-reloc.S
 endif
 
+# Same for the PV driver, which links its own copy of the common code.
+ifeq ($(CONFIG_ARM_SMMU_V3_PKVM_PV),m)
+arm_smmu_v3_kvm_pv-y += pkvm/pv/kvm_nvhe.o
+$(obj)/pkvm/pv/kvm_nvhe.o: FORCE
+	$(Q)$(MAKE) $(build)=$(obj)/pkvm/pv $(obj)/pkvm/pv/kvm_nvhe.o
+clean-files += pkvm/pv/hyp.lds pkvm/pv/hyp-reloc.S
+endif
+
 obj-$(CONFIG_ARM_SMMU_V3_KUNIT_TEST) += arm-smmu-v3-test.o

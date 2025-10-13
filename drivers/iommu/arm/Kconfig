@@ -146,6 +146,20 @@ config ARM_SMMU_V3_PKVM
 	  Say Y here if you intend to enable KVM in protected mode.
 endif
 
+config ARM_SMMU_V3_PKVM_PV
+	tristate "ARM SMMUv3 PV support for protected Virtual Machines"
+	depends on KVM && ARM64
+	help
+	  Enable a SMMUv3 driver in the KVM hypervisor, to protect VMs against
+	  memory accesses from devices owned by the host.
+
+	  This driver uses a paravirtual interface to expose a single stage PV
+	  IOMMU to the kernel, as opposed to ARM_SMMU_V3_PKVM which requires
+	  nested translation support and relies on trap and emulate.
+	  Each driver has pros and cons, choose wisely!
+
+	  Say Y here if you intend to enable KVM in protected mode.
+
 config QCOM_IOMMU
 	# Note: iommu drivers cannot (yet?) be built as modules
 	bool "Qualcomm IOMMU Support"

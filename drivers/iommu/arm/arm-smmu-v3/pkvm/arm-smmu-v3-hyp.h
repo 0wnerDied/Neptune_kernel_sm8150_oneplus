@@ -77,6 +77,16 @@ struct hyp_arm_smmu_v3_nested_device {
 	bool			priq_shared;
 };
 
+#if IS_ENABLED(CONFIG_ARM_SMMU_V3_PKVM_PV)
+/**
+ * struct hyp_arm_smmu_v3_device_pv - SMMUv3 instance of the PV driver
+ * @common:		Part shared with the other hypervisor drivers
+ */
+struct hyp_arm_smmu_v3_device_pv {
+	struct hyp_arm_smmu_v3_device common;
+};
+#endif
+
 #ifdef __KVM_NVHE_HYPERVISOR__
 /* @lock and @hw_lock are opaque u32 so the kernel sees the same struct layout. */
 static_assert(sizeof(hyp_spinlock_t) == sizeof(u32));
@@ -101,6 +111,7 @@ static inline void kvm_smmu_unlock(struct hyp_arm_smmu_v3_device *smmu)
 	hyp_spin_unlock(kvm_smmu_get_lock(smmu));
 }
 
+#if IS_ENABLED(CONFIG_ARM_SMMU_V3_PKVM)
 static inline hyp_spinlock_t *kvm_smmu_get_hw_lock(struct hyp_arm_smmu_v3_nested_device *smmu)
 {
 	return (hyp_spinlock_t *)&smmu->hw_lock;
@@ -120,16 +131,30 @@ static inline void kvm_smmu_hw_unlock(struct hyp_arm_smmu_v3_nested_device *smmu
 {
 	hyp_spin_unlock(kvm_smmu_get_hw_lock(smmu));
 }
-#endif
+#endif /* CONFIG_ARM_SMMU_V3_PKVM */
+#endif /* __KVM_NVHE_HYPERVISOR__ */
 
+struct pkvm_iommu_ops;
+
+#if IS_ENABLED(CONFIG_ARM_SMMU_V3_PKVM)
 extern size_t kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_count);
 #define kvm_hyp_arm_smmu_v3_count kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_count)
 
 extern struct hyp_arm_smmu_v3_nested_device *kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_smmus);
 #define kvm_hyp_arm_smmu_v3_smmus kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_smmus)
 
-struct pkvm_iommu_ops;
 extern struct pkvm_iommu_ops kvm_nvhe_sym(smmu_ops);
+#endif
+
+#if IS_ENABLED(CONFIG_ARM_SMMU_V3_PKVM_PV)
+extern size_t kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_pv_count);
+#define kvm_hyp_arm_smmu_v3_pv_count kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_pv_count)
+
+extern struct hyp_arm_smmu_v3_device_pv *kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_pv_smmus);
+#define kvm_hyp_arm_smmu_v3_pv_smmus kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_pv_smmus)
+
+extern struct pkvm_iommu_ops kvm_nvhe_sym(smmu_pv_ops);
+#endif
 
 #ifdef MODULE
 struct pkvm_module_ops;
