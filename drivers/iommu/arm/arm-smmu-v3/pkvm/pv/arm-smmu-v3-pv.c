@@ -54,7 +54,6 @@ static int smmu_write_cr0(struct hyp_arm_smmu_v3_device *smmu, u32 val)
 	return smmu_wait(false, readl_relaxed(smmu->base + ARM_SMMU_CR0ACK) == val);
 }
 
-__maybe_unused
 static int smmu_send_cmd(struct hyp_arm_smmu_v3_device_pv *smmu,
 			 struct arm_smmu_cmd *cmd)
 {
@@ -64,6 +63,122 @@ static int smmu_send_cmd(struct hyp_arm_smmu_v3_device_pv *smmu,
 		return ret;
 
 	return smmu_sync_cmd(&smmu->common);
+}
+
+__maybe_unused
+static int smmu_sync_ste(struct hyp_arm_smmu_v3_device_pv *smmu, __le64 *step, u32 sid)
+{
+	struct arm_smmu_cmd cfgi_cmd = arm_smmu_make_cmd_cfgi_ste(sid, true);
+
+	if (!(smmu->common.features & ARM_SMMU_FEAT_COHERENCY))
+		kvm_flush_dcache_to_poc(step, STRTAB_STE_DWORDS << 3);
+
+	return smmu_send_cmd(smmu, &cfgi_cmd);
+}
+
+static int smmu_alloc_l2_strtab(struct hyp_arm_smmu_v3_device *smmu, u32 sid)
+{
+	struct arm_smmu_strtab_cfg *cfg = &smmu->strtab_cfg;
+	struct arm_smmu_strtab_l1 *l1_desc;
+	struct arm_smmu_strtab_l2 *l2table;
+	u32 l1_idx = arm_smmu_strtab_l1_idx(sid);
+
+	if (l1_idx >= cfg->l2.num_l1_ents)
+		return -EINVAL;
+
+	l1_desc = &cfg->l2.l1tab[l1_idx];
+	if (l1_desc->l2ptr)
+		return 0;
+
+	l2table = pkvm_iommu_alloc_pages(get_order(sizeof(*l2table)));
+	if (!l2table)
+		return -ENOMEM;
+
+	if (!(smmu->features & ARM_SMMU_FEAT_COHERENCY))
+		kvm_flush_dcache_to_poc(l2table, sizeof(*l2table));
+	/* Ensure the empty stream table is visible before the descriptor write */
+	wmb();
+	arm_smmu_write_strtab_l1_desc(l1_desc, hyp_virt_to_phys(l2table));
+	return 0;
+}
+
+static struct arm_smmu_ste *
+smmu_get_ste_ptr(struct hyp_arm_smmu_v3_device *smmu, u32 sid)
+{
+	struct arm_smmu_strtab_cfg *cfg = &smmu->strtab_cfg;
+
+	if (smmu->features & ARM_SMMU_FEAT_2_LVL_STRTAB) {
+		u32 l1_idx = arm_smmu_strtab_l1_idx(sid);
+		struct arm_smmu_strtab_l2 *l2ptr;
+
+		if (l1_idx >= cfg->l2.num_l1_ents)
+			return NULL;
+		l2ptr = hyp_phys_to_virt(le64_to_cpu(cfg->l2.l1tab[l1_idx].l2ptr) &
+					 STRTAB_L1_DESC_L2PTR_MASK);
+		/* Two-level walk */
+		return &l2ptr->stes[arm_smmu_strtab_l2_idx(sid)];
+	}
+
+	if (sid >= cfg->linear.num_ents)
+		return NULL;
+	/* Simple linear lookup */
+	return &cfg->linear.table[sid];
+}
+
+__maybe_unused
+static struct arm_smmu_ste *
+smmu_get_alloc_ste_ptr(struct hyp_arm_smmu_v3_device *smmu, u32 sid)
+{
+	if (smmu->features & ARM_SMMU_FEAT_2_LVL_STRTAB) {
+		int ret = smmu_alloc_l2_strtab(smmu, sid);
+
+		if (ret)
+			return NULL;
+	}
+	return smmu_get_ste_ptr(smmu, sid);
+}
+
+/* The host allocates the table, sized from its config. */
+static void smmu_strtab_range(struct hyp_arm_smmu_v3_device *smmu,
+			      u64 *base, size_t *size)
+{
+	struct arm_smmu_strtab_cfg *cfg = &smmu->strtab_cfg;
+
+	if (smmu->features & ARM_SMMU_FEAT_2_LVL_STRTAB) {
+		*base = cfg->l2.l1_dma;
+		*size = PAGE_ALIGN(cfg->l2.num_l1_ents * sizeof(struct arm_smmu_strtab_l1));
+	} else {
+		*base = cfg->linear.ste_dma;
+		*size = PAGE_ALIGN(cfg->linear.num_ents * sizeof(struct arm_smmu_ste));
+	}
+}
+
+static int smmu_init_strtab(struct hyp_arm_smmu_v3_device *smmu)
+{
+	struct arm_smmu_strtab_cfg *cfg = &smmu->strtab_cfg;
+	enum kvm_pgtable_prot prot = PAGE_HYP;
+	size_t strtab_size;
+	u64 strtab_base;
+	int ret;
+
+	if (!(smmu->features & ARM_SMMU_FEAT_COHERENCY))
+		prot |= KVM_PGTABLE_PROT_NORMAL_NC;
+
+	smmu_strtab_range(smmu, &strtab_base, &strtab_size);
+	ret = ___pkvm_host_donate_hyp_prot(hyp_phys_to_pfn(strtab_base),
+					   strtab_size >> PAGE_SHIFT, false, prot);
+	if (ret)
+		return ret;
+
+	if (smmu->features & ARM_SMMU_FEAT_2_LVL_STRTAB) {
+		cfg->l2.l1tab = hyp_phys_to_virt(strtab_base);
+	} else {
+		cfg->linear.table = hyp_phys_to_virt(strtab_base);
+		/* The host filled it with abort STEs, a free STE is zero here. */
+		memset(cfg->linear.table, 0, strtab_size);
+	}
+
+	return 0;
 }
 
 static int smmu_init_registers(struct hyp_arm_smmu_v3_device *smmu)
@@ -134,6 +249,17 @@ static void smmu_deinit_device(struct hyp_arm_smmu_v3_device_pv *smmu)
 					       PAGE_ALIGN(cmdq_size(cmdq)) >> PAGE_SHIFT));
 		cmdq->base = NULL;
 	}
+	if (smmu->common.strtab_cfg.linear.table ||
+	    smmu->common.strtab_cfg.l2.l1tab) {
+		size_t strtab_size;
+		u64 strtab_base;
+
+		smmu_strtab_range(&smmu->common, &strtab_base, &strtab_size);
+		WARN_ON(__pkvm_hyp_donate_host(hyp_phys_to_pfn(strtab_base),
+					       strtab_size >> PAGE_SHIFT));
+		smmu->common.strtab_cfg.linear.table = NULL;
+		smmu->common.strtab_cfg.l2.l1tab = NULL;
+	}
 	smmu->common.base = NULL;
 }
 
@@ -150,6 +276,8 @@ static int smmu_init_device(struct hyp_arm_smmu_v3_device_pv *smmu)
 	 * pointer to mean the hypervisor owns the memory.
 	 */
 	smmu->common.cmdq.base = NULL;
+	smmu->common.strtab_cfg.linear.table = NULL;
+	smmu->common.strtab_cfg.l2.l1tab = NULL;
 
 	kvm_smmu_lock_init(&smmu->common);
 
@@ -164,6 +292,10 @@ static int smmu_init_device(struct hyp_arm_smmu_v3_device_pv *smmu)
 		goto out_deinit;
 
 	ret = smmu_init_cmdq(&smmu->common);
+	if (ret)
+		goto out_deinit;
+
+	ret = smmu_init_strtab(&smmu->common);
 	if (ret)
 		goto out_deinit;
 
