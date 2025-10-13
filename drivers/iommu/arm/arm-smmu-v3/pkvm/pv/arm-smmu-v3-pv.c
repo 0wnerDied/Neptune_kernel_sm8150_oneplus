@@ -282,6 +282,8 @@ static void smmu_deinit_device(struct hyp_arm_smmu_v3_device_pv *smmu)
 {
 	struct arm_smmu_queue *cmdq = &smmu->common.cmdq;
 
+	/* Stop the SMMU before its memory goes back to the host. */
+	smmu_write_cr0(&smmu->common, 0);
 	WARN_ON(__pkvm_hyp_donate_host_mmio(hyp_phys_to_pfn(smmu->common.mmio_addr),
 					    smmu->common.mmio_size >> PAGE_SHIFT,
 					    (unsigned long)smmu->common.base));
@@ -303,6 +305,37 @@ static void smmu_deinit_device(struct hyp_arm_smmu_v3_device_pv *smmu)
 		smmu->common.strtab_cfg.l2.l1tab = NULL;
 	}
 	smmu->common.base = NULL;
+}
+
+static int smmu_reset_device(struct hyp_arm_smmu_v3_device_pv *smmu)
+{
+	int ret;
+	struct arm_smmu_cmd cfgi_cmd = arm_smmu_make_cmd_cfgi_all();
+	struct arm_smmu_cmd tlbi_cmd = arm_smmu_make_cmd_op(CMDQ_OP_TLBI_NSNH_ALL);
+
+	/* Invalidate all cached configs and TLBs */
+	ret = smmu_write_cr0(&smmu->common, CR0_CMDQEN);
+	if (ret)
+		return ret;
+
+	ret = smmu_add_cmd(&smmu->common, &cfgi_cmd);
+	if (ret)
+		goto err_disable_cmdq;
+
+	ret = smmu_add_cmd(&smmu->common, &tlbi_cmd);
+	if (ret)
+		goto err_disable_cmdq;
+
+	ret = smmu_sync_cmd(&smmu->common);
+	if (ret)
+		goto err_disable_cmdq;
+
+	/* Enable translation */
+	return smmu_write_cr0(&smmu->common, CR0_SMMUEN | CR0_CMDQEN | CR0_ATSCHK | CR0_EVTQEN);
+
+err_disable_cmdq:
+	smmu_write_cr0(&smmu->common, 0);
+	return ret;
 }
 
 static int smmu_init_device(struct hyp_arm_smmu_v3_device_pv *smmu)
@@ -343,6 +376,10 @@ static int smmu_init_device(struct hyp_arm_smmu_v3_device_pv *smmu)
 		goto out_deinit;
 
 	ret = smmu_init_strtab(&smmu->common);
+	if (ret)
+		goto out_deinit;
+
+	ret = smmu_reset_device(smmu);
 	if (ret)
 		goto out_deinit;
 
