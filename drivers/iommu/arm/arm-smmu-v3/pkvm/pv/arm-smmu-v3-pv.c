@@ -181,6 +181,47 @@ static int smmu_init_strtab(struct hyp_arm_smmu_v3_device *smmu)
 	return 0;
 }
 
+#define evtq_size(evtq)	((1UL << ((evtq)->llq.max_n_shift)) * EVTQ_ENT_DWORDS * 8)
+
+/*
+ * The host owns and reads the event queue, the SMMU writes it: share and pin
+ * it so the host cannot hand it to a guest, @base marks it shared.
+ */
+static int smmu_init_evtq(struct hyp_arm_smmu_v3_device_pv *smmu)
+{
+	struct arm_smmu_queue *evtq = &smmu->evtq;
+	size_t nr_pages = PAGE_ALIGN(evtq_size(evtq)) >> PAGE_SHIFT;
+	void *base = hyp_phys_to_virt(evtq->base_dma);
+	int ret;
+
+	ret = __pkvm_host_share_hyp(hyp_phys_to_pfn(evtq->base_dma), nr_pages);
+	if (ret)
+		return ret;
+
+	ret = hyp_pin_shared_mem(base, base + nr_pages * PAGE_SIZE);
+	if (ret) {
+		WARN_ON(__pkvm_host_unshare_hyp(hyp_phys_to_pfn(evtq->base_dma), nr_pages));
+		return ret;
+	}
+
+	evtq->base = base;
+	return 0;
+}
+
+static void smmu_deinit_evtq(struct hyp_arm_smmu_v3_device_pv *smmu)
+{
+	struct arm_smmu_queue *evtq = &smmu->evtq;
+	size_t nr_pages = PAGE_ALIGN(evtq_size(evtq)) >> PAGE_SHIFT;
+	void *base = evtq->base;
+
+	if (!base)
+		return;
+
+	hyp_unpin_shared_mem(base, base + nr_pages * PAGE_SIZE);
+	WARN_ON(__pkvm_host_unshare_hyp(hyp_phys_to_pfn(evtq->base_dma), nr_pages));
+	evtq->base = NULL;
+}
+
 static int smmu_init_registers(struct hyp_arm_smmu_v3_device *smmu)
 {
 	u64 val, old;
@@ -249,6 +290,7 @@ static void smmu_deinit_device(struct hyp_arm_smmu_v3_device_pv *smmu)
 					       PAGE_ALIGN(cmdq_size(cmdq)) >> PAGE_SHIFT));
 		cmdq->base = NULL;
 	}
+	smmu_deinit_evtq(smmu);
 	if (smmu->common.strtab_cfg.linear.table ||
 	    smmu->common.strtab_cfg.l2.l1tab) {
 		size_t strtab_size;
@@ -278,6 +320,7 @@ static int smmu_init_device(struct hyp_arm_smmu_v3_device_pv *smmu)
 	smmu->common.cmdq.base = NULL;
 	smmu->common.strtab_cfg.linear.table = NULL;
 	smmu->common.strtab_cfg.l2.l1tab = NULL;
+	smmu->evtq.base = NULL;
 
 	kvm_smmu_lock_init(&smmu->common);
 
@@ -292,6 +335,10 @@ static int smmu_init_device(struct hyp_arm_smmu_v3_device_pv *smmu)
 		goto out_deinit;
 
 	ret = smmu_init_cmdq(&smmu->common);
+	if (ret)
+		goto out_deinit;
+
+	ret = smmu_init_evtq(smmu);
 	if (ret)
 		goto out_deinit;
 
