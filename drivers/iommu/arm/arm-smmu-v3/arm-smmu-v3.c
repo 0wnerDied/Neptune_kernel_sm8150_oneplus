@@ -49,6 +49,14 @@ static struct iommu_dirty_ops arm_smmu_dirty_ops;
 static_assert(sizeof(struct arm_smmu_ste) == NUM_ENTRY_QWORDS * sizeof(u64));
 static_assert(sizeof(struct arm_smmu_cd) == NUM_ENTRY_QWORDS * sizeof(u64));
 
+/*
+ * From arm-smmu-v3-common-lib.c, exported by this module only: the pKVM PV
+ * driver links its own copy of the library.
+ */
+EXPORT_SYMBOL_IF_KUNIT(arm_smmu_get_ste_used);
+EXPORT_SYMBOL_IF_KUNIT(arm_smmu_get_ste_update_safe);
+EXPORT_SYMBOL_IF_KUNIT(arm_smmu_write_entry);
+
 DEFINE_XARRAY_ALLOC1(arm_smmu_asid_xa);
 DEFINE_MUTEX(arm_smmu_asid_lock);
 

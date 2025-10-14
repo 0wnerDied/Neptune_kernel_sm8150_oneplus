@@ -294,7 +294,6 @@ void arm_smmu_get_ste_used(const __le64 *ent, __le64 *used_bits)
 	if (cfg == STRTAB_STE_0_CFG_BYPASS)
 		used_bits[1] |= cpu_to_le64(STRTAB_STE_1_SHCFG);
 }
-EXPORT_SYMBOL_IF_KUNIT(arm_smmu_get_ste_used);
 
 void arm_smmu_get_ste_update_safe(const __le64 *cur, const __le64 *target,
 				  __le64 *safe_bits)
@@ -336,7 +335,6 @@ void arm_smmu_get_ste_update_safe(const __le64 *cur, const __le64 *target,
 	 */
 	safe_bits[1] |= cpu_to_le64(STRTAB_STE_1_MEV);
 }
-EXPORT_SYMBOL_IF_KUNIT(arm_smmu_get_ste_update_safe);
 
 /*
  * Figure out if we can do a hitless update of entry to become target. Returns a
@@ -483,7 +481,6 @@ void arm_smmu_write_entry(struct arm_smmu_entry_writer *writer, __le64 *entry,
 		entry_set(writer, entry, target, 0, NUM_ENTRY_QWORDS);
 	}
 }
-EXPORT_SYMBOL_IF_KUNIT(arm_smmu_write_entry);
 
 /*
  * Check address alignment for TTL hint per SMMUv3 H.a Section 4.4.1. Address
