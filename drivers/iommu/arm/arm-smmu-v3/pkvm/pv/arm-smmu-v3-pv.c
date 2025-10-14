@@ -14,6 +14,7 @@
 
 #include "../arm-smmu-v3-hyp.h"
 #include "../arm-smmu-v3-lib-hyp.h"
+#include "../../arm-smmu-v3-common-lib.h"
 #include "../io-pgtable-arm-hyp.h"
 #include "../arm-smmu-v3-module.h"
 
@@ -93,6 +94,145 @@ static int smmu_send_cmd(struct hyp_arm_smmu_v3_device_pv *smmu,
 		return ret;
 
 	return smmu_sync_cmd(&smmu->common);
+}
+
+static void smmu_inv_domain(struct hyp_arm_smmu_v3_device_pv *smmu,
+			    struct hyp_arm_smmu_v3_domain *smmu_domain)
+{
+	struct kvm_hyp_iommu_domain *domain = smmu_domain->domain;
+	struct arm_smmu_cmd cmd = {};
+
+	if (smmu_domain->type == KVM_ARM_SMMU_DOMAIN_S1)
+		cmd = arm_smmu_make_cmd_tlbi(CMDQ_OP_TLBI_NH_ASID, domain->domain_id, 0);
+	else
+		cmd = arm_smmu_make_cmd_tlbi(CMDQ_OP_TLBI_S12_VMALL, 0, domain->domain_id);
+
+	WARN_ON(smmu_send_cmd(smmu, &cmd));
+}
+
+static void smmu_tlb_flush_all(void *cookie)
+{
+	struct kvm_hyp_iommu_domain *domain = cookie;
+	struct hyp_arm_smmu_v3_domain *smmu_domain = domain->priv;
+	struct hyp_arm_smmu_v3_device_pv *smmu = smmu_domain->smmu;
+
+	kvm_smmu_lock(&smmu->common);
+	smmu_inv_domain(smmu, smmu_domain);
+	kvm_smmu_unlock(&smmu->common);
+}
+
+/*
+ * Queue the invalidation of [@iova, @iova + @size) with @cmd carrying the
+ * opcode and ASID or VMID. Returns -E2BIG for a range too large to invalidate
+ * by pages or with range commands, the caller invalidates the whole domain.
+ */
+static int smmu_tlb_inv_range_cmds(struct hyp_arm_smmu_v3_domain *smmu_domain,
+				   struct arm_smmu_cmd *cmd, unsigned long iova,
+				   size_t size, size_t granule, bool leaf)
+{
+	struct hyp_arm_smmu_v3_device *smmu = &smmu_domain->smmu->common;
+	unsigned long end = iova + size;
+	unsigned int i;
+	int ret;
+
+	if (smmu->features & ARM_SMMU_FEAT_RANGE_INV) {
+		struct arm_smmu_tlbi tlbi = {
+			.iova = iova,
+			.size = size,
+			.iopte_size = granule,
+			.tgsz_lg2 = __ffs(smmu_domain->pgtable->cfg.pgsize_bitmap),
+			.leaf_only = leaf,
+		};
+
+		arm_smmu_tlbi_calc_range(&tlbi, false);
+		if (tlbi.range.use_full_inv)
+			return -E2BIG;
+
+		for (i = 0; i < tlbi.range.num_cmds; i++) {
+			struct arm_smmu_cmd range_cmd = tlbi.range.cmds[i];
+
+			range_cmd.data[0] |= cmd->data[0];
+			ret = smmu_add_cmd(smmu, &range_cmd);
+			if (ret)
+				return ret;
+		}
+		return 0;
+	}
+
+	/* Same threshold as arm_smmu_tlbi_calc_single(). */
+	if (size / granule > 512)
+		return -E2BIG;
+
+	for (; iova < end; iova += granule) {
+		cmd->data[1] = FIELD_PREP(CMDQ_TLBI_1_LEAF, leaf) |
+			       (iova & ~GENMASK_U64(11, 0));
+		ret = smmu_add_cmd(smmu, cmd);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static void smmu_tlb_inv_range(struct kvm_hyp_iommu_domain *domain,
+			       unsigned long iova, size_t size, size_t granule,
+			       bool leaf)
+{
+	struct hyp_arm_smmu_v3_domain *smmu_domain = domain->priv;
+	struct hyp_arm_smmu_v3_device_pv *smmu = smmu_domain->smmu;
+	unsigned long end = iova + size;
+	struct arm_smmu_cmd cmd;
+	int ret;
+
+	if (smmu_domain->type == KVM_ARM_SMMU_DOMAIN_S1)
+		cmd = arm_smmu_make_cmd_tlbi(CMDQ_OP_TLBI_NH_VA, domain->domain_id, 0);
+	else
+		cmd = arm_smmu_make_cmd_tlbi(CMDQ_OP_TLBI_S2_IPA, 0, domain->domain_id);
+	/*
+	 * There are no mappings at high addresses since we don't use TTB1, so
+	 * no overflow possible.
+	 */
+	BUG_ON(end < iova);
+	kvm_smmu_lock(&smmu->common);
+	ret = smmu_tlb_inv_range_cmds(smmu_domain, &cmd, iova, size, granule, leaf);
+	if (ret == -E2BIG)
+		smmu_inv_domain(smmu, smmu_domain);
+	else if (!ret)
+		ret = smmu_sync_cmd(&smmu->common);
+	WARN_ON(ret && ret != -E2BIG);
+	kvm_smmu_unlock(&smmu->common);
+}
+
+static void smmu_tlb_flush_walk(unsigned long iova, size_t size,
+				size_t granule, void *cookie)
+{
+	smmu_tlb_inv_range(cookie, iova, size, granule, false);
+}
+
+static void smmu_tlb_add_page(struct iommu_iotlb_gather *gather,
+			      unsigned long iova, size_t granule,
+			      void *cookie)
+{
+	if (gather)
+		pkvm_iommu_iotlb_gather_add_page(cookie, gather, iova, granule);
+	else
+		smmu_tlb_inv_range(cookie, iova, granule, granule, true);
+}
+
+static const struct iommu_flush_ops smmu_tlb_ops = {
+	.tlb_flush_all  = smmu_tlb_flush_all,
+	.tlb_flush_walk = smmu_tlb_flush_walk,
+	.tlb_add_page	= smmu_tlb_add_page,
+};
+
+static void smmu_iotlb_sync(struct kvm_hyp_iommu_domain *domain,
+			    struct iommu_iotlb_gather *gather)
+{
+	size_t size;
+
+	if (!gather->pgsize)
+		return;
+	size = gather->end - gather->start + 1;
+	smmu_tlb_inv_range(domain, gather->start, size,  gather->pgsize, true);
 }
 
 __maybe_unused
@@ -185,6 +325,7 @@ static int smmu_domain_finalise(struct hyp_arm_smmu_v3_device_pv *smmu,
 			.ias = min_t(unsigned long, ias, VA_BITS),
 			.oas = smmu->common.oas,
 			.coherent_walk = smmu->common.features & ARM_SMMU_FEAT_COHERENCY,
+			.tlb = &smmu_tlb_ops,
 		};
 	} else {
 		fmt = ARM_64_LPAE_S2;
@@ -193,6 +334,7 @@ static int smmu_domain_finalise(struct hyp_arm_smmu_v3_device_pv *smmu,
 			.ias = smmu->common.oas,
 			.oas = smmu->common.oas,
 			.coherent_walk = smmu->common.features & ARM_SMMU_FEAT_COHERENCY,
+			.tlb = &smmu_tlb_ops,
 		};
 	}
 
@@ -566,4 +708,5 @@ struct pkvm_iommu_ops smmu_pv_ops = {
 	.host_stage2_idmap		= smmu_host_stage2_idmap,
 	.alloc_domain			= smmu_alloc_domain,
 	.free_domain			= smmu_free_domain,
+	.iotlb_sync			= smmu_iotlb_sync,
 };

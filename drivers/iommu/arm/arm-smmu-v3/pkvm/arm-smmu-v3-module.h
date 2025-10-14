@@ -35,6 +35,8 @@ extern const struct pkvm_module_ops *mod_ops;
 #define hyp_alloc(x)				CALL_FROM_OPS(hyp_alloc, x)
 #define hyp_free(x)				CALL_FROM_OPS(hyp_free, x)
 #define pkvm_iommu_request_hyp_alloc()		CALL_FROM_OPS(request_hyp_alloc)
+#define pkvm_iommu_iotlb_gather_add_page(x, y, z, w) \
+	CALL_FROM_OPS(iommu_iotlb_gather_add_page, x, y, z, w)
 
 #endif
 

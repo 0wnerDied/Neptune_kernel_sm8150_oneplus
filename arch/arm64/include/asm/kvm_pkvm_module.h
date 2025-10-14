@@ -18,6 +18,9 @@ enum pkvm_psci_notification {
 	PKVM_PSCI_CPU_ENTRY,
 };
 
+struct kvm_hyp_iommu_domain;
+struct iommu_iotlb_gather;
+
 /**
  * struct pkvm_module_trng_ops - pKVM TRNG implementation modules callbacks
  * @trng_uuid:	  Implementation's UUID advertised on TRNG_GET_UUID call
@@ -194,6 +197,8 @@ enum pkvm_smc_handler_ret {
  *				hypervisor allocator and retry the call.
  * @hyp_alloc:			Allocate memory in hyp VA space.
  * @hyp_free:			Free memory allocated from hyp_alloc().
+ * @iommu_iotlb_gather_add_page:
+ *				Add an IOVA range to an iommu_iotlb_gather.
  */
 struct pkvm_module_ops {
 	int (*create_private_mapping)(phys_addr_t phys, size_t size,
@@ -255,6 +260,10 @@ struct pkvm_module_ops {
 	int (*request_hyp_alloc)(void);
 	void *(*hyp_alloc)(size_t size);
 	void (*hyp_free)(void *addr);
+	void (*iommu_iotlb_gather_add_page)(struct kvm_hyp_iommu_domain *domain,
+					    struct iommu_iotlb_gather *gather,
+					    unsigned long iova,
+					    size_t size);
 	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
