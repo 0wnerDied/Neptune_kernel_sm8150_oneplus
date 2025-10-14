@@ -6,6 +6,7 @@
 #include <asm/kvm_pkvm_module.h>
 #include <asm/module.h>
 
+#include <nvhe/alloc.h>
 #include <nvhe/arm-smccc.h>
 #include <nvhe/iommu.h>
 #include <nvhe/mem_protect.h>
@@ -313,6 +314,8 @@ const struct pkvm_module_ops module_ops = {
 	.host_donate_hyp_mmio = __pkvm_host_donate_hyp_mmio,
 	.hyp_donate_host_mmio = __pkvm_hyp_donate_host_mmio,
 	.request_hyp_alloc = pkvm_iommu_request_hyp_alloc,
+	.hyp_alloc = hyp_alloc,
+	.hyp_free = hyp_free,
 };
 
 static void *pkvm_module_hyp_va(struct pkvm_el2_module *mod, void *kern_va)

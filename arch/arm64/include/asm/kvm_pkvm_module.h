@@ -192,6 +192,8 @@ enum pkvm_smc_handler_ret {
  * @request_hyp_alloc:		After a failed hyp_alloc() in an IOMMU hypercall,
  *				record a request for the host to top up the
  *				hypervisor allocator and retry the call.
+ * @hyp_alloc:			Allocate memory in hyp VA space.
+ * @hyp_free:			Free memory allocated from hyp_alloc().
  */
 struct pkvm_module_ops {
 	int (*create_private_mapping)(phys_addr_t phys, size_t size,
@@ -251,6 +253,8 @@ struct pkvm_module_ops {
 	int (*host_donate_hyp_mmio)(u64 pfn, u64 nr_pages, unsigned long *haddr);
 	int (*hyp_donate_host_mmio)(u64 pfn, u64 nr_pages, unsigned long haddr);
 	int (*request_hyp_alloc)(void);
+	void *(*hyp_alloc)(size_t size);
+	void (*hyp_free)(void *addr);
 	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);

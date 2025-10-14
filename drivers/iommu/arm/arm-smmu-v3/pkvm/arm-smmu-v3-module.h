@@ -32,6 +32,9 @@ extern const struct pkvm_module_ops *mod_ops;
 #define __pkvm_host_unshare_hyp(x, y)		CALL_FROM_OPS(host_unshare_hyp, x, y)
 #define hyp_pin_shared_mem(x, y)		CALL_FROM_OPS(pin_shared_mem, x, y)
 #define hyp_unpin_shared_mem(x, y)		CALL_FROM_OPS(unpin_shared_mem, x, y)
+#define hyp_alloc(x)				CALL_FROM_OPS(hyp_alloc, x)
+#define hyp_free(x)				CALL_FROM_OPS(hyp_free, x)
+#define pkvm_iommu_request_hyp_alloc()		CALL_FROM_OPS(request_hyp_alloc)
 
 #endif
 

@@ -158,6 +158,12 @@ extern struct hyp_arm_smmu_v3_device_pv *kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_pv_smm
 extern struct pkvm_iommu_ops kvm_nvhe_sym(smmu_pv_ops);
 #endif
 
+enum kvm_arm_smmu_domain_type {
+	KVM_ARM_SMMU_DOMAIN_S1,
+	KVM_ARM_SMMU_DOMAIN_S2,
+	KVM_ARM_SMMU_DOMAIN_MAX,
+};
+
 #ifdef MODULE
 struct pkvm_module_ops;
 int smmu_init_hyp_module(const struct pkvm_module_ops *ops);
