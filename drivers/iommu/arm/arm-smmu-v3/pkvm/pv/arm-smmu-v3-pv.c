@@ -246,6 +246,17 @@ static int smmu_sync_ste(struct hyp_arm_smmu_v3_device_pv *smmu, __le64 *step, u
 	return smmu_send_cmd(smmu, &cfgi_cmd);
 }
 
+__maybe_unused
+static int smmu_sync_cd(struct hyp_arm_smmu_v3_device_pv *smmu, __le64 *cd, u32 sid, u32 ssid)
+{
+	struct arm_smmu_cmd cmd = arm_smmu_make_cmd_cfgi_cd(sid, ssid, true);
+
+	if (!(smmu->common.features & ARM_SMMU_FEAT_COHERENCY))
+		kvm_flush_dcache_to_poc(cd, CTXDESC_CD_DWORDS << 3);
+
+	return smmu_send_cmd(smmu, &cmd);
+}
+
 static int smmu_alloc_l2_strtab(struct hyp_arm_smmu_v3_device *smmu, u32 sid)
 {
 	struct arm_smmu_strtab_cfg *cfg = &smmu->strtab_cfg;
@@ -306,6 +317,40 @@ smmu_get_alloc_ste_ptr(struct hyp_arm_smmu_v3_device *smmu, u32 sid)
 			return NULL;
 	}
 	return smmu_get_ste_ptr(smmu, sid);
+}
+
+__maybe_unused
+static __le64 *smmu_get_cd_ptr(__le64 *cdtab, u32 ssid)
+{
+	/* Only linear supported for now. */
+	return cdtab + ssid * CTXDESC_CD_DWORDS;
+}
+
+__maybe_unused
+static __le64 *smmu_alloc_cd(struct hyp_arm_smmu_v3_device *smmu, u32 pasid_bits)
+{
+	u64 *cd_table;
+	u32 requested_order;
+
+	/* Only linear tables are supported, up to 64K for 1024 PASIDs. */
+	if (pasid_bits > CTXDESC_LINEAR_CDMAX)
+		return NULL;
+
+	requested_order = get_order((1UL << pasid_bits) * (CTXDESC_CD_DWORDS << 3));
+	cd_table = pkvm_iommu_alloc_pages(requested_order);
+	if (!cd_table)
+		return NULL;
+
+	if (!(smmu->features & ARM_SMMU_FEAT_COHERENCY))
+		kvm_flush_dcache_to_poc(cd_table, PAGE_SIZE << requested_order);
+
+	return (__le64 *)hyp_virt_to_phys(cd_table);
+}
+
+__maybe_unused
+static void smmu_free_cd(__le64 *cd_table)
+{
+	pkvm_iommu_free_pages(cd_table);
 }
 
 static int smmu_domain_finalise(struct hyp_arm_smmu_v3_device_pv *smmu,
