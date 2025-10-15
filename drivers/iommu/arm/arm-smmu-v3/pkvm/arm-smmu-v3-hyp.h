@@ -50,13 +50,8 @@ struct hyp_arm_smmu_v3_device {
 	unsigned long		oas;
 	unsigned long		pgsize_bitmap;
 	unsigned int		sid_bits;
-#ifdef __KVM_NVHE_HYPERVISOR__
-	hyp_spinlock_t		lock;
-	hyp_spinlock_t		hw_lock;
-#else
 	u32			lock;
 	u32			hw_lock;
-#endif
 	struct arm_smmu_queue	cmdq;
 	struct arm_smmu_queue	cmdq_host;
 	u32			cmdq_max_shift;
@@ -74,7 +69,53 @@ struct hyp_arm_smmu_v3_device {
 };
 
 #ifdef __KVM_NVHE_HYPERVISOR__
+/* @lock and @hw_lock are opaque u32 so the kernel sees the same struct layout. */
 static_assert(sizeof(hyp_spinlock_t) == sizeof(u32));
+
+static inline hyp_spinlock_t *kvm_smmu_get_lock(struct hyp_arm_smmu_v3_device *smmu)
+{
+	return (hyp_spinlock_t *)&smmu->lock;
+}
+
+static inline void kvm_smmu_lock_init(struct hyp_arm_smmu_v3_device *smmu)
+{
+	hyp_spin_lock_init(kvm_smmu_get_lock(smmu));
+}
+
+static inline void kvm_smmu_lock(struct hyp_arm_smmu_v3_device *smmu)
+{
+	hyp_spin_lock(kvm_smmu_get_lock(smmu));
+}
+
+static inline void kvm_smmu_unlock(struct hyp_arm_smmu_v3_device *smmu)
+{
+	hyp_spin_unlock(kvm_smmu_get_lock(smmu));
+}
+
+static inline hyp_spinlock_t *kvm_smmu_get_hw_lock(struct hyp_arm_smmu_v3_device *smmu)
+{
+	return (hyp_spinlock_t *)&smmu->hw_lock;
+}
+
+static inline void kvm_smmu_hw_lock_init(struct hyp_arm_smmu_v3_device *smmu)
+{
+	hyp_spin_lock_init(kvm_smmu_get_hw_lock(smmu));
+}
+
+static inline void kvm_smmu_hw_lock(struct hyp_arm_smmu_v3_device *smmu)
+{
+	hyp_spin_lock(kvm_smmu_get_hw_lock(smmu));
+}
+
+static inline void kvm_smmu_hw_unlock(struct hyp_arm_smmu_v3_device *smmu)
+{
+	hyp_spin_unlock(kvm_smmu_get_hw_lock(smmu));
+}
+
+static inline void kvm_smmu_hw_assert_lock_held(struct hyp_arm_smmu_v3_device *smmu)
+{
+	hyp_assert_lock_held(kvm_smmu_get_hw_lock(smmu));
+}
 #endif
 
 extern size_t kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_count);

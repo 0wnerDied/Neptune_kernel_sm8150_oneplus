@@ -170,7 +170,7 @@ static int smmu_add_cmd(struct hyp_arm_smmu_v3_device *smmu,
 {
 	int ret;
 
-	hyp_assert_lock_held(&smmu->hw_lock);
+	kvm_smmu_hw_assert_lock_held(smmu);
 	ret = smmu_wait(smmu->features & ARM_SMMU_FEAT_SEV,
 			!smmu_cmdq_full(&smmu->cmdq));
 	if (ret)
@@ -186,7 +186,7 @@ static int smmu_sync_cmd(struct hyp_arm_smmu_v3_device *smmu)
 	int ret;
 	struct arm_smmu_cmd cmd;
 
-	hyp_assert_lock_held(&smmu->hw_lock);
+	kvm_smmu_hw_assert_lock_held(smmu);
 	cmd = arm_smmu_make_cmd_sync(CMDQ_SYNC_0_CS_SEV, 0);
 	ret = smmu_add_cmd(smmu, &cmd);
 	if (ret)
@@ -200,7 +200,7 @@ static int smmu_send_cmd(struct hyp_arm_smmu_v3_device *smmu,
 {
 	int ret;
 
-	hyp_assert_lock_held(&smmu->hw_lock);
+	kvm_smmu_hw_assert_lock_held(smmu);
 	ret = smmu_add_cmd(smmu, cmd);
 	if (ret)
 		return ret;
@@ -293,7 +293,7 @@ static void smmu_tlb_inv_range(unsigned long iova, size_t size, size_t granule,
 	struct hyp_arm_smmu_v3_device *smmu;
 
 	for_each_smmu(smmu) {
-		hyp_spin_lock(&smmu->hw_lock);
+		kvm_smmu_hw_lock(smmu);
 		/*
 		 * Don't bother if CMDQ is disabled, this would be useful for the case
 		 * when RPM is supported to avoid touching the SMMU MMIO when disabled.
@@ -305,7 +305,7 @@ static void smmu_tlb_inv_range(unsigned long iova, size_t size, size_t granule,
 		if (smmu->cmdq_active)
 			WARN_ON(smmu_tlb_inv_range_smmu(smmu, iova, size,
 							granule, leaf));
-		hyp_spin_unlock(&smmu->hw_lock);
+		kvm_smmu_hw_unlock(smmu);
 	}
 }
 
@@ -608,9 +608,9 @@ static int smmu_reshadow_ste(struct hyp_arm_smmu_v3_device *smmu, u32 sid, bool 
 	for (i = 0; i < STRTAB_STE_DWORDS; i++)
 		target.data[i] &= used[i];
 
-	hyp_spin_lock(&smmu->hw_lock);
+	kvm_smmu_hw_lock(smmu);
 	arm_smmu_write_entry(&ste_writer.writer, hyp_ste_ptr->data, target.data);
-	hyp_spin_unlock(&smmu->hw_lock);
+	kvm_smmu_hw_unlock(smmu);
 	return 0;
 }
 
@@ -661,8 +661,8 @@ static int smmu_init_device(struct hyp_arm_smmu_v3_device *smmu)
 	if (!PAGE_ALIGNED(smmu->mmio_addr | smmu->mmio_size))
 		return -EINVAL;
 
-	hyp_spin_lock_init(&smmu->lock);
-	hyp_spin_lock_init(&smmu->hw_lock);
+	kvm_smmu_lock_init(smmu);
+	kvm_smmu_hw_lock_init(smmu);
 
 	ret = __pkvm_host_donate_hyp_mmio(hyp_phys_to_pfn(smmu->mmio_addr),
 					  smmu->mmio_size >> PAGE_SHIFT, &haddr);
@@ -783,9 +783,9 @@ static bool smmu_filter_command(struct hyp_arm_smmu_v3_device *smmu, u64 *comman
 		 * might require to update the host page table and acquire its lock.
 		 */
 		writel(smmu->cmdq.llq.prod, smmu->cmdq.prod_reg);
-		hyp_spin_unlock(&smmu->hw_lock);
+		kvm_smmu_hw_unlock(smmu);
 		ret = smmu_reshadow_ste(smmu, sid, leaf);
-		hyp_spin_lock(&smmu->hw_lock);
+		kvm_smmu_hw_lock(smmu);
 		if (ret)
 			return true;
 
@@ -850,11 +850,11 @@ static int smmu_emulate_cmdq_insert(struct hyp_arm_smmu_v3_device *smmu)
 
 	pending = (1 << (smmu->cmdq_host.llq.max_n_shift)) - queue_space(&smmu->cmdq_host.llq);
 
-	hyp_spin_lock(&smmu->hw_lock);
+	kvm_smmu_hw_lock(smmu);
 	/* Wait for the command queue to have some space. */
 	ret = smmu_wait(false, smmu_cmdq_has_space(&smmu->cmdq, pending));
 	if (ret) {
-		hyp_spin_unlock(&smmu->hw_lock);
+		kvm_smmu_hw_unlock(smmu);
 		return ret;
 	}
 
@@ -877,7 +877,7 @@ static int smmu_emulate_cmdq_insert(struct hyp_arm_smmu_v3_device *smmu)
 	writel(smmu->cmdq.llq.prod, smmu->cmdq.prod_reg);
 
 	ret = smmu_wait(false, smmu_cmdq_empty(&smmu->cmdq));
-	hyp_spin_unlock(&smmu->hw_lock);
+	kvm_smmu_hw_unlock(smmu);
 	return ret;
 }
 
@@ -913,7 +913,7 @@ static int smmu_flush_all_tlb(struct hyp_arm_smmu_v3_device *smmu)
 	u32 cr0;
 	struct arm_smmu_cmd cmd = arm_smmu_make_cmd_op(CMDQ_OP_TLBI_NSNH_ALL);
 
-	hyp_spin_lock(&smmu->hw_lock);
+	kvm_smmu_hw_lock(smmu);
 	/*
 	 * This must be called when the SMMU is getting enabled.
 	 * First enable the cmdq and then invalidate the TLB.
@@ -924,13 +924,13 @@ static int smmu_flush_all_tlb(struct hyp_arm_smmu_v3_device *smmu)
 		writel_relaxed(cr0, smmu->base + ARM_SMMU_CR0);
 		ret = smmu_wait(false, readl_relaxed(smmu->base + ARM_SMMU_CR0ACK) == cr0);
 		if (ret) {
-			hyp_spin_unlock(&smmu->hw_lock);
+			kvm_smmu_hw_unlock(smmu);
 			return ret;
 		}
 	}
 
 	ret = smmu_send_cmd(smmu, &cmd);
-	hyp_spin_unlock(&smmu->hw_lock);
+	kvm_smmu_hw_unlock(smmu);
 	return ret;
 }
 
@@ -1248,7 +1248,7 @@ static bool smmu_dabt_device(struct hyp_arm_smmu_v3_device *smmu,
 	if (WARN_ON(!mask))
 		goto out_ret;
 
-	hyp_spin_lock(&smmu->hw_lock);
+	kvm_smmu_hw_lock(smmu);
 	if (is_write) {
 		if (len == sizeof(u64))
 			writeq_relaxed(val & mask, smmu->base + off);
@@ -1269,7 +1269,7 @@ static bool smmu_dabt_device(struct hyp_arm_smmu_v3_device *smmu,
 			smmu->cmdq_active = !!(cr0 & CR0_CMDQEN);
 		}
 
-		hyp_spin_unlock(&smmu->hw_lock);
+		kvm_smmu_hw_unlock(smmu);
 		return true;
 	}
 
@@ -1277,7 +1277,7 @@ static bool smmu_dabt_device(struct hyp_arm_smmu_v3_device *smmu,
 		val = readq_relaxed(smmu->base + off) & mask;
 	else
 		val = readl_relaxed(smmu->base + off) & mask;
-	hyp_spin_unlock(&smmu->hw_lock);
+	kvm_smmu_hw_unlock(smmu);
 out_update_regs:
 	/*
 	 * Device might be read sensitive, so do it but ignore writing
@@ -1298,9 +1298,9 @@ static bool smmu_dabt_handler(struct user_pt_regs *regs, u64 esr, u64 addr)
 	for_each_smmu(smmu) {
 		if (addr < smmu->mmio_addr || addr >= smmu->mmio_addr + smmu->mmio_size)
 			continue;
-		hyp_spin_lock(&smmu->lock);
+		kvm_smmu_lock(smmu);
 		ret = smmu_dabt_device(smmu, regs, esr, addr - smmu->mmio_addr);
-		hyp_spin_unlock(&smmu->lock);
+		kvm_smmu_unlock(smmu);
 		return ret;
 	}
 	return false;
