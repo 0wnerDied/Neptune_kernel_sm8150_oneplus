@@ -319,6 +319,7 @@ const struct pkvm_module_ops module_ops = {
 	.iommu_iotlb_gather_add_page = pkvm_iommu_iotlb_gather_add_page,
 	.host_use_dma = __pkvm_host_use_dma,
 	.host_unuse_dma = __pkvm_host_unuse_dma,
+	.init_hvc_pd = pkvm_init_hvc_pd,
 };
 
 static void *pkvm_module_hyp_va(struct pkvm_el2_module *mod, void *kern_va)

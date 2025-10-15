@@ -18,6 +18,8 @@ enum pkvm_psci_notification {
 	PKVM_PSCI_CPU_ENTRY,
 };
 
+struct kvm_power_domain;
+struct kvm_power_domain_ops;
 struct kvm_hyp_iommu_domain;
 struct iommu_iotlb_gather;
 
@@ -204,6 +206,7 @@ enum pkvm_smc_handler_ret {
  *				sharing until @host_unuse_dma drops it.
  * @host_unuse_dma:		Drop the @host_use_dma reference, after the pages
  *				are unmapped and the IOMMU TLBs invalidated.
+ * @init_hvc_pd:		Register the ops of a host HVC power domain.
  */
 struct pkvm_module_ops {
 	int (*create_private_mapping)(phys_addr_t phys, size_t size,
@@ -271,6 +274,8 @@ struct pkvm_module_ops {
 					    size_t size);
 	int (*host_use_dma)(phys_addr_t phys, size_t size);
 	int (*host_unuse_dma)(phys_addr_t phys, size_t size);
+	int (*init_hvc_pd)(struct kvm_power_domain *pd,
+			   const struct kvm_power_domain_ops *ops);
 	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);

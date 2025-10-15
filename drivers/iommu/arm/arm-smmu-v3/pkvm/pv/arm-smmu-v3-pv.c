@@ -54,6 +54,12 @@ void trace___hyp_printk(u16 fmt_id, int nr_args, u64 *args)
 	CALL_FROM_OPS(tracing_mod_hyp_printk, fmt_id, nr_args, args);
 }
 #endif
+
+/* Called by the pkvm_init_power_domain() inline, so not a macro. */
+int pkvm_init_hvc_pd(struct kvm_power_domain *pd, const struct kvm_power_domain_ops *ops)
+{
+	return CALL_FROM_OPS(init_hvc_pd, pd, ops);
+}
 #endif /* MODULE */
 
 size_t __ro_after_init kvm_hyp_arm_smmu_v3_pv_count;
@@ -100,8 +106,12 @@ static int smmu_write_cr0(struct hyp_arm_smmu_v3_device *smmu, u32 val)
 static int smmu_send_cmd(struct hyp_arm_smmu_v3_device_pv *smmu,
 			 struct arm_smmu_cmd *cmd)
 {
-	int ret = smmu_add_cmd(&smmu->common, cmd);
+	int ret;
 
+	if (smmu->power_is_off)
+		return 0;
+
+	ret = smmu_add_cmd(&smmu->common, cmd);
 	if (ret)
 		return ret;
 
@@ -205,6 +215,10 @@ static void smmu_tlb_inv_range(struct kvm_hyp_iommu_domain *domain,
 	 */
 	BUG_ON(end < iova);
 	kvm_smmu_lock(&smmu->common);
+	if (smmu->power_is_off) {
+		kvm_smmu_unlock(&smmu->common);
+		return;
+	}
 	ret = smmu_tlb_inv_range_cmds(smmu_domain, &cmd, iova, size, granule, leaf);
 	if (ret == -E2BIG)
 		smmu_inv_domain(smmu, smmu_domain);
@@ -1198,6 +1212,47 @@ err_disable_cmdq:
 	return ret;
 }
 
+static int smmu_power_on(struct kvm_power_domain *pd)
+{
+	int ret;
+	struct hyp_arm_smmu_v3_device_pv *smmu = container_of(pd,
+							      struct hyp_arm_smmu_v3_device_pv,
+							      power_domain);
+
+	kvm_smmu_lock(&smmu->common);
+	smmu->power_is_off = false;
+	ret = smmu_reset_device(smmu);
+	if (ret)
+		smmu->power_is_off = true;
+	kvm_smmu_unlock(&smmu->common);
+	return ret;
+}
+
+static int smmu_power_off(struct kvm_power_domain *pd)
+{
+	int ret;
+	struct hyp_arm_smmu_v3_device_pv *smmu = container_of(pd,
+							      struct hyp_arm_smmu_v3_device_pv,
+							      power_domain);
+
+	kvm_smmu_lock(&smmu->common);
+	smmu->power_is_off = true;
+	/*
+	 * Disable translation, GBPA is validated at probe to be set, so all translation
+	 * would be aborted when SMMU is disabled.
+	 */
+	ret = smmu_write_cr0(&smmu->common, 0);
+	if (ret)
+		smmu->power_is_off = false;
+	kvm_smmu_unlock(&smmu->common);
+	return ret;
+}
+
+static const struct kvm_power_domain_ops smmu_power_ops = {
+	.power_on       = smmu_power_on,
+	.power_off      = smmu_power_off,
+};
+
 static int smmu_init_device(struct hyp_arm_smmu_v3_device_pv *smmu)
 {
 	unsigned long haddr;
@@ -1240,6 +1295,11 @@ static int smmu_init_device(struct hyp_arm_smmu_v3_device_pv *smmu)
 		goto out_deinit;
 
 	ret = smmu_reset_device(smmu);
+	if (ret)
+		goto out_deinit;
+
+	/* Last, power domains cannot be unregistered. */
+	ret = pkvm_init_power_domain(&smmu->power_domain, &smmu_power_ops);
 	if (ret)
 		goto out_deinit;
 

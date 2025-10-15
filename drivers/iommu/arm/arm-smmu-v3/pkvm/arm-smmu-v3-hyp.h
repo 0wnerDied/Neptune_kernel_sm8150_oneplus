@@ -8,6 +8,8 @@
 #include <nvhe/spinlock.h>
 #endif
 
+#include <kvm/power_domain.h>
+
 #include "../arm-smmu-v3.h"
 
 /**
@@ -85,6 +87,9 @@ struct hyp_arm_smmu_v3_nested_device {
  * @asid_bits:		Number of ASID bits supported by the hardware
  * @vmid_bits:		Number of VMID bits supported by the hardware
  * @ssid_bits:		Number of SubstreamID bits supported by the hardware
+ * @power_is_off:	The host turned the power domain off, the registers
+ *			must not be touched
+ * @power_domain:	Power domain of the SMMU, set by the host
  */
 struct hyp_arm_smmu_v3_device_pv {
 	struct hyp_arm_smmu_v3_device common;
@@ -92,6 +97,8 @@ struct hyp_arm_smmu_v3_device_pv {
 	u32			asid_bits;
 	u32			vmid_bits;
 	u32			ssid_bits;
+	bool			power_is_off;
+	struct kvm_power_domain	power_domain;
 };
 #endif
 
