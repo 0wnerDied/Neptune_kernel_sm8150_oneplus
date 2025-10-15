@@ -133,6 +133,126 @@ static bool kvm_arm_smmu_capable(struct device *dev, enum iommu_cap cap)
 	}
 }
 
+/* Detach all the streams of @dev from @domain, or none of them. */
+static int kvm_arm_smmu_detach_dev_pasid(struct device *dev,
+					 struct iommu_domain *domain,
+					 ioasid_t pasid)
+{
+	int i, ret;
+	struct arm_smmu_master *master = dev_iommu_priv_get(dev);
+	struct host_arm_smmu_device *host_smmu = smmu_to_host(master->smmu);
+	struct kvm_arm_smmu_domain *kvm_smmu_domain = to_kvm_smmu_domain(domain);
+
+	for (i = 0; i < master->num_streams; i++) {
+		ret = pkvm_iommu_detach_dev(host_smmu->id, kvm_smmu_domain->id,
+					    master->streams[i].id, pasid);
+		if (ret) {
+			dev_err(dev, "Failed to detach device from SMMUv3: %d\n", ret);
+			goto out_err;
+		}
+	}
+	return 0;
+out_err:
+	while (i--) {
+		if (pkvm_iommu_attach_dev(host_smmu->id, kvm_smmu_domain->id,
+					  master->streams[i].id, pasid,
+					  master->ssid_bits, 0))
+			dev_err(dev, "Failed to reattach the previous domain\n");
+	}
+	return ret;
+}
+
+static void kvm_arm_smmu_release_device(struct device *dev)
+{
+	struct arm_smmu_master *master = dev_iommu_priv_get(dev);
+
+	arm_smmu_remove_master(master);
+	kfree(master);
+}
+
+/* The core keeps a device on @old when attaching another domain fails. */
+static void kvm_arm_smmu_reattach_dev_pasid(struct device *dev,
+					    struct iommu_domain *old,
+					    ioasid_t pasid)
+{
+	int ret;
+
+	if (!old || old->type == IOMMU_DOMAIN_BLOCKED)
+		return;
+
+	if (pasid)
+		ret = old->ops->set_dev_pasid(old, dev, pasid, NULL);
+	else
+		ret = old->ops->attach_dev(old, dev, NULL);
+	if (ret)
+		dev_err(dev, "Failed to reattach the previous domain: %d\n", ret);
+}
+
+static int kvm_arm_smmu_attach_dev_pasid(struct iommu_domain *domain,
+					 struct device *dev, ioasid_t pasid,
+					 struct iommu_domain *old)
+{
+	int i, ret = 0;
+	struct arm_smmu_master *master = dev_iommu_priv_get(dev);
+	struct host_arm_smmu_device *host_smmu = smmu_to_host(master->smmu);
+	struct kvm_arm_smmu_domain *kvm_smmu_domain = to_kvm_smmu_domain(domain);
+
+	/* IOMMU_DOMAIN_BLOCKED are not backed by kvm_arm_smmu_domain. */
+	if (domain->type != IOMMU_DOMAIN_BLOCKED &&
+	    master->smmu != kvm_smmu_domain->smmu)
+		return -EINVAL;
+
+	/* Blocked devices have invalid STEs as they are detached. */
+	if (old && old->type != IOMMU_DOMAIN_BLOCKED) {
+		ret = kvm_arm_smmu_detach_dev_pasid(dev, old, pasid);
+		if (ret)
+			return ret;
+	}
+
+	if (domain->type == IOMMU_DOMAIN_BLOCKED)
+		return 0;
+
+	for (i = 0; i < master->num_streams; i++) {
+		ret = pkvm_iommu_attach_dev(host_smmu->id, kvm_smmu_domain->id,
+					    master->streams[i].id, pasid,
+					    master->ssid_bits, 0);
+		if (ret) {
+			dev_err(dev, "Failed to attach device to SMMUv3: %d\n", ret);
+			goto out_err;
+		}
+	}
+	return ret;
+out_err:
+	while (i--)
+		pkvm_iommu_detach_dev(host_smmu->id, kvm_smmu_domain->id,
+				      master->streams[i].id, pasid);
+	kvm_arm_smmu_reattach_dev_pasid(dev, old, pasid);
+	return ret;
+}
+
+static int kvm_arm_smmu_attach_dev(struct iommu_domain *domain,
+				   struct device *dev,
+				   struct iommu_domain *old)
+{
+	return kvm_arm_smmu_attach_dev_pasid(domain, dev, 0, old);
+}
+
+/*
+ * The main kvm_arm_smmu_attach_dev() handles also the blocked domain.
+ *
+ * The hypervisor keeps the CD table of a stream with its PASID 0: a PASID can
+ * only be attached while the RID has a paging domain, and that domain can only
+ * be detached after the other PASIDs. Any other order fails with an error.
+ * In-tree callers only use another order for PCI devices (iommufd through
+ * vfio-pci, PCI reset), and PCI devices have no PASID with this driver. With
+ * PCI PASID support it would be a limitation for PCI reset, which blocks the
+ * RID before the PASIDs.
+ */
+static const struct iommu_domain_ops kvm_arm_smmu_blocked_ops = {
+	.attach_dev = kvm_arm_smmu_attach_dev,
+	.set_dev_pasid = kvm_arm_smmu_attach_dev_pasid,
+};
+
 static int kvm_arm_smmu_domain_finalize(struct kvm_arm_smmu_domain *kvm_smmu_domain,
 					struct arm_smmu_master *master)
 {
@@ -214,15 +334,25 @@ static void kvm_arm_smmu_free_domain(struct iommu_domain *domain)
 	kfree(kvm_smmu_domain);
 }
 
+static struct iommu_domain kvm_arm_smmu_blocked_domain = {
+	.type = IOMMU_DOMAIN_BLOCKED,
+	.ops = &kvm_arm_smmu_blocked_ops,
+};
+
 static struct iommu_ops kvm_arm_smmu_ops = {
 	.capable		= kvm_arm_smmu_capable,
 	.device_group		= arm_smmu_device_group,
 	.of_xlate		= arm_smmu_of_xlate,
 	.get_resv_regions	= arm_smmu_get_resv_regions,
 	.probe_device		= kvm_arm_smmu_probe_device,
+	.release_device		= kvm_arm_smmu_release_device,
+	.release_domain		= &kvm_arm_smmu_blocked_domain,
 	.owner			= THIS_MODULE,
 	.domain_alloc_paging	= kvm_arm_smmu_domain_alloc_paging,
+	.blocked_domain		= &kvm_arm_smmu_blocked_domain,
 	.default_domain_ops	= &(const struct iommu_domain_ops) {
+		.attach_dev	= kvm_arm_smmu_attach_dev,
+		.set_dev_pasid	= kvm_arm_smmu_attach_dev_pasid,
 		.free		= kvm_arm_smmu_free_domain,
 	}
 };
