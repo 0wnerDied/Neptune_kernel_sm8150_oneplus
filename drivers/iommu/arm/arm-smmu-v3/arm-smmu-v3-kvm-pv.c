@@ -6,11 +6,13 @@
 #include <asm/kvm_mmu.h>
 #include <asm/kvm_pkvm.h>
 
+#include <linux/io-pgtable.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 
 #include "arm-smmu-v3.h"
 #include "pkvm/arm-smmu-v3-hyp.h"
+#include "../../io-pgtable-arm.h"
 
 struct kvm_arm_smmu_domain {
 	struct iommu_domain		domain;
@@ -65,6 +67,7 @@ struct host_arm_smmu_device {
 static size_t				kvm_arm_smmu_cur;
 static size_t				kvm_arm_smmu_count;
 static struct hyp_arm_smmu_v3_device_pv	*kvm_arm_smmu_array;
+static DEFINE_IDA(kvm_arm_smmu_domain_ida);
 
 static struct platform_driver kvm_arm_smmu_driver;
 
@@ -130,6 +133,87 @@ static bool kvm_arm_smmu_capable(struct device *dev, enum iommu_cap cap)
 	}
 }
 
+static int kvm_arm_smmu_domain_finalize(struct kvm_arm_smmu_domain *kvm_smmu_domain,
+					struct arm_smmu_master *master)
+{
+	int ret = 0;
+	struct arm_smmu_device *smmu = master->smmu;
+	struct host_arm_smmu_device *host_smmu = smmu_to_host(smmu);
+	struct io_pgtable_cfg cfg;
+	unsigned long ias = (smmu->features &
+			     ARM_SMMU_FEAT_VAX) ? 52 : 48;
+
+	cfg.ias = min_t(unsigned long, ias, VA_BITS);
+	cfg.oas = smmu->oas;
+	cfg.pgsize_bitmap = smmu->pgsize_bitmap;
+
+	arm_lpae_restrict_pgsizes(&cfg);
+	kvm_smmu_domain->domain.pgsize_bitmap = cfg.pgsize_bitmap;
+	kvm_smmu_domain->domain.geometry.aperture_end = (1UL << cfg.ias) - 1;
+	kvm_smmu_domain->domain.geometry.force_aperture = true;
+
+	/* The domain ID is the ASID of its stage-1 translation. */
+	ret = ida_alloc_range(&kvm_arm_smmu_domain_ida, 0,
+			      min(KVM_IOMMU_MAX_DOMAINS, 1 << smmu->asid_bits) - 1,
+			      GFP_KERNEL);
+	if (ret < 0)
+		return ret;
+
+	kvm_smmu_domain->id = ret;
+	ret = pkvm_iommu_alloc_domain(hyp_drv_id, host_smmu->id, kvm_smmu_domain->id,
+				      KVM_ARM_SMMU_DOMAIN_S1);
+	if (ret) {
+		ida_free(&kvm_arm_smmu_domain_ida, kvm_smmu_domain->id);
+		return ret;
+	}
+
+	kvm_smmu_domain->smmu = smmu;
+	return ret;
+}
+
+static struct kvm_arm_smmu_domain *kvm_arm_smmu_domain_alloc(void)
+{
+	struct kvm_arm_smmu_domain *smmu_domain;
+
+	smmu_domain = kzalloc_obj(*smmu_domain);
+	if (!smmu_domain)
+		return ERR_PTR(-ENOMEM);
+	return smmu_domain;
+}
+
+static struct iommu_domain *kvm_arm_smmu_domain_alloc_paging(struct device *dev)
+{
+	struct kvm_arm_smmu_domain *smmu_domain = kvm_arm_smmu_domain_alloc();
+	struct arm_smmu_master *master = dev_iommu_priv_get(dev);
+	int ret;
+
+	if (IS_ERR(smmu_domain))
+		return ERR_PTR(PTR_ERR(smmu_domain));
+
+	ret = kvm_arm_smmu_domain_finalize(smmu_domain, master);
+	if (ret) {
+		kfree(smmu_domain);
+		return ERR_PTR(ret);
+	}
+	return &smmu_domain->domain;
+}
+
+static void kvm_arm_smmu_free_domain(struct iommu_domain *domain)
+{
+	int ret;
+	struct kvm_arm_smmu_domain *kvm_smmu_domain = to_kvm_smmu_domain(domain);
+	struct arm_smmu_device *smmu = kvm_smmu_domain->smmu;
+
+	if (smmu) {
+		ret = pkvm_iommu_free_domain(kvm_smmu_domain->id);
+		if (ret)
+			dev_err(smmu->dev, "Failed to free domain %d\n", ret);
+		else
+			ida_free(&kvm_arm_smmu_domain_ida, kvm_smmu_domain->id);
+	}
+	kfree(kvm_smmu_domain);
+}
+
 static struct iommu_ops kvm_arm_smmu_ops = {
 	.capable		= kvm_arm_smmu_capable,
 	.device_group		= arm_smmu_device_group,
@@ -137,6 +221,10 @@ static struct iommu_ops kvm_arm_smmu_ops = {
 	.get_resv_regions	= arm_smmu_get_resv_regions,
 	.probe_device		= kvm_arm_smmu_probe_device,
 	.owner			= THIS_MODULE,
+	.domain_alloc_paging	= kvm_arm_smmu_domain_alloc_paging,
+	.default_domain_ops	= &(const struct iommu_domain_ops) {
+		.free		= kvm_arm_smmu_free_domain,
+	}
 };
 
 static bool kvm_arm_smmu_validate_features(struct arm_smmu_device *smmu)
@@ -288,6 +376,8 @@ static int kvm_arm_smmu_probe(struct platform_device *pdev)
 	hyp_smmu->common.mmio_addr = host_smmu->ioaddr;
 	hyp_smmu->common.mmio_size = size;
 	hyp_smmu->common.features = smmu->features;
+	hyp_smmu->asid_bits = smmu->asid_bits;
+	hyp_smmu->vmid_bits = smmu->vmid_bits;
 	hyp_smmu->ssid_bits = smmu->ssid_bits;
 	kvm_arm_smmu_cur++;
 

@@ -29,6 +29,8 @@
 #define ARM_LPAE_TCR_PS_48_BIT		0x5ULL
 #define ARM_LPAE_TCR_PS_52_BIT		0x6ULL
 
+void arm_lpae_restrict_pgsizes(struct io_pgtable_cfg *cfg);
+
 #ifndef __KVM_NVHE_HYPERVISOR__
 #include "iommu-pages.h"
 #define arm_lpae_alloc_data(cfg, obj)	({ (void)(cfg); kmalloc_obj(obj); })
