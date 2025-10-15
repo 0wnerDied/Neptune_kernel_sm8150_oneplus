@@ -291,6 +291,49 @@ static int kvm_arm_smmu_domain_finalize(struct kvm_arm_smmu_domain *kvm_smmu_dom
 	return ret;
 }
 
+static int kvm_arm_smmu_map_pages(struct iommu_domain *domain,
+				  unsigned long iova, phys_addr_t paddr,
+				  size_t pgsize, size_t pgcount, int prot,
+				  gfp_t gfp, size_t *total_mapped)
+{
+	struct kvm_arm_smmu_domain *kvm_smmu_domain = to_kvm_smmu_domain(domain);
+
+	if (!kvm_smmu_domain->smmu)
+		return -ENODEV;
+
+	return pkvm_iommu_map_pages(kvm_smmu_domain->id, iova, paddr,
+				    pgsize, pgcount, prot, gfp, total_mapped);
+}
+
+static size_t kvm_arm_smmu_unmap_pages(struct iommu_domain *domain,
+				       unsigned long iova, size_t pgsize,
+				       size_t pgcount,
+				       struct iommu_iotlb_gather *iotlb_gather)
+{
+	struct kvm_arm_smmu_domain *kvm_smmu_domain = to_kvm_smmu_domain(domain);
+
+	if (!kvm_smmu_domain->smmu)
+		return 0;
+
+	return pkvm_iommu_unmap_pages(kvm_smmu_domain->id, iova, pgsize, pgcount);
+}
+
+/* An unmap is invalidated before its hypercall returns: nothing is left to flush. */
+static void kvm_arm_smmu_flush_iotlb_all(struct iommu_domain *domain)
+{
+}
+
+static phys_addr_t kvm_arm_smmu_iova_to_phys(struct iommu_domain *domain,
+					     dma_addr_t iova)
+{
+	struct kvm_arm_smmu_domain *kvm_smmu_domain = to_kvm_smmu_domain(domain);
+
+	if (!kvm_smmu_domain->smmu)
+		return 0;
+
+	return pkvm_iommu_iova_to_phys(kvm_smmu_domain->id, iova);
+}
+
 static struct kvm_arm_smmu_domain *kvm_arm_smmu_domain_alloc(void)
 {
 	struct kvm_arm_smmu_domain *smmu_domain;
@@ -353,6 +396,10 @@ static struct iommu_ops kvm_arm_smmu_ops = {
 	.default_domain_ops	= &(const struct iommu_domain_ops) {
 		.attach_dev	= kvm_arm_smmu_attach_dev,
 		.set_dev_pasid	= kvm_arm_smmu_attach_dev_pasid,
+		.iova_to_phys	= kvm_arm_smmu_iova_to_phys,
+		.map_pages	= kvm_arm_smmu_map_pages,
+		.unmap_pages	= kvm_arm_smmu_unmap_pages,
+		.flush_iotlb_all = kvm_arm_smmu_flush_iotlb_all,
 		.free		= kvm_arm_smmu_free_domain,
 	}
 };
