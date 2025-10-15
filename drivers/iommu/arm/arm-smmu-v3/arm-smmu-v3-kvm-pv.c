@@ -8,6 +8,7 @@
 
 #include <linux/io-pgtable.h>
 #include <linux/of_platform.h>
+#include <linux/pm_runtime.h>
 #include <linux/platform_device.h>
 
 #include "arm-smmu-v3.h"
@@ -112,6 +113,10 @@ static struct iommu_device *kvm_arm_smmu_probe_device(struct device *dev)
 	ret = arm_smmu_insert_master(smmu, master, false);
 	if (ret)
 		goto err_free_master;
+
+	device_link_add(dev, smmu->dev,
+			DL_FLAG_PM_RUNTIME |
+			DL_FLAG_AUTOREMOVE_SUPPLIER);
 
 	return &smmu->iommu;
 
@@ -454,7 +459,27 @@ static bool kvm_arm_smmu_validate_features(struct arm_smmu_device *smmu)
 
 static irqreturn_t kvm_arm_smmu_evt_handler(int irq, void *dev)
 {
-	return arm_smmu_evtq_common(irq, dev, arm_smmu_handle_event, NULL);
+	int ret;
+	irqreturn_t irq_ret;
+	struct arm_smmu_device *smmu = dev;
+	struct host_arm_smmu_device *host_smmu = smmu_to_host(smmu);
+	bool has_pd = host_smmu->power_domain.type != KVM_POWER_DOMAIN_NONE;
+
+	/* Threaded, so the SMMU can be resumed to drain the queue. */
+	if (has_pd) {
+		ret = pm_runtime_resume_and_get(smmu->dev);
+		if (ret < 0) {
+			dev_err(smmu->dev, "Failed to resume device: %d\n", ret);
+			return IRQ_NONE;
+		}
+	}
+
+	irq_ret = arm_smmu_evtq_common(irq, dev, arm_smmu_handle_event, NULL);
+
+	if (has_pd)
+		pm_runtime_put(smmu->dev);
+
+	return irq_ret;
 }
 
 static void kvm_arm_smmu_cmdq_err(struct arm_smmu_device *smmu)
@@ -465,7 +490,27 @@ static void kvm_arm_smmu_cmdq_err(struct arm_smmu_device *smmu)
 
 static irqreturn_t kvm_arm_smmu_gerror_handler(int irq, void *dev)
 {
-	return arm_smmu_gerror_common(irq, dev, kvm_arm_smmu_cmdq_err);
+	int ret;
+	irqreturn_t irq_ret;
+	struct arm_smmu_device *smmu = dev;
+	struct host_arm_smmu_device *host_smmu = smmu_to_host(smmu);
+	bool has_pd = host_smmu->power_domain.type != KVM_POWER_DOMAIN_NONE;
+
+	/* Hard IRQ context, the SMMU cannot be resumed from here. */
+	if (has_pd) {
+		ret = pm_runtime_get_if_active(smmu->dev);
+		if (ret <= 0) {
+			dev_err(smmu->dev, "Unable to handle global error interrupt because device not runtime active\n");
+			return IRQ_NONE;
+		}
+	}
+
+	irq_ret = arm_smmu_gerror_common(irq, dev, kvm_arm_smmu_cmdq_err);
+
+	if (has_pd)
+		pm_runtime_put(smmu->dev);
+
+	return irq_ret;
 }
 
 static irqreturn_t kvm_arm_smmu_combined_handler(int irq, void *dev)
@@ -622,6 +667,16 @@ static int kvm_arm_smmu_probe(struct platform_device *pdev)
 	mutex_init(&smmu->streams_mutex);
 	platform_set_drvdata(pdev, smmu);
 
+	if (host_smmu->power_domain.type != KVM_POWER_DOMAIN_NONE) {
+		pm_runtime_set_active(dev);
+		pm_runtime_enable(dev);
+		/*
+		 * Take a reference to keep the SMMU powered on while the hypervisor
+		 * initializes it.
+		 */
+		pm_runtime_resume_and_get(dev);
+	}
+
 	/* Hypervisor parameters */
 	hyp_smmu->common.cmdq = smmu->cmdq.q;
 	hyp_smmu->common.strtab_cfg = smmu->strtab_cfg;
@@ -651,8 +706,36 @@ static void kvm_arm_smmu_remove(struct platform_device *pdev)
 	 */
 	arm_smmu_device_disable(smmu);
 	arm_smmu_update_gbpa(smmu, host_smmu->boot_gbpa, GBPA_ABORT);
+	if (host_smmu->power_domain.type != KVM_POWER_DOMAIN_NONE) {
+		pm_runtime_set_suspended(&pdev->dev);
+		pm_runtime_disable(&pdev->dev);
+	}
 	arm_smmu_unregister_iommu(smmu);
 }
+
+static int kvm_arm_smmu_suspend(struct device *dev)
+{
+	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
+	struct host_arm_smmu_device *host_smmu = smmu_to_host(smmu);
+
+	if (host_smmu->power_domain.type == KVM_POWER_DOMAIN_HOST_HVC)
+		return pkvm_iommu_suspend(host_smmu->id);
+	return 0;
+}
+
+static int kvm_arm_smmu_resume(struct device *dev)
+{
+	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
+	struct host_arm_smmu_device *host_smmu = smmu_to_host(smmu);
+
+	if (host_smmu->power_domain.type == KVM_POWER_DOMAIN_HOST_HVC)
+		return pkvm_iommu_resume(host_smmu->id);
+	return 0;
+}
+
+static const struct dev_pm_ops kvm_arm_smmu_pm_ops = {
+	SET_RUNTIME_PM_OPS(kvm_arm_smmu_suspend, kvm_arm_smmu_resume, NULL)
+};
 
 static const struct of_device_id arm_smmu_of_match[] = {
 	{ .compatible = "arm,smmu-v3", },
@@ -664,6 +747,7 @@ static struct platform_driver kvm_arm_smmu_driver = {
 		.name = "kvm-arm-smmu-v3",
 		.of_match_table = arm_smmu_of_match,
 		.suppress_bind_attrs	= true,
+		.pm = &kvm_arm_smmu_pm_ops,
 	},
 	.remove = kvm_arm_smmu_remove,
 };
@@ -702,6 +786,9 @@ static int smmu_fin_device(struct device *dev, void *data)
 {
 	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
 	struct host_arm_smmu_device *host_smmu = smmu_to_host(smmu);
+
+	if (host_smmu->power_domain.type != KVM_POWER_DOMAIN_NONE)
+		pm_runtime_put(dev);
 
 	return arm_smmu_register_iommu(smmu, &kvm_arm_smmu_ops, host_smmu->ioaddr);
 }
