@@ -1398,7 +1398,7 @@ u64 pkvm_request_split(struct pkvm_hyp_vcpu *hyp_vcpu, u64 gfn, u64 nr_pages)
 	return ARM_EXCEPTION_PKVM_HYP_REQ;
 }
 
-u64 pkvm_request_vcpu_memcache(struct pkvm_hyp_vcpu *hyp_vcpu)
+u64 pkvm_request_vcpu_memcache(struct pkvm_hyp_vcpu *hyp_vcpu, bool rewind)
 {
 	struct pkvm_hyp_req *req = &hyp_vcpu->host_vcpu->arch.pkvm_hyp_req;
 	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
@@ -1408,9 +1408,11 @@ u64 pkvm_request_vcpu_memcache(struct pkvm_hyp_vcpu *hyp_vcpu)
 	req->mem.nr_pages = kvm_mmu_cache_min_pages(vm->pgt.mmu);
 
 	/* Rewind the ELR so we return to the HVC once the memcache is topped up */
-	elr = read_sysreg(elr_el2);
-	elr -= 4;
-	write_sysreg(elr, elr_el2);
+	if (rewind) {
+		elr = read_sysreg(elr_el2);
+		elr -= 4;
+		write_sysreg(elr, elr_el2);
+	}
 
 	return ARM_EXCEPTION_PKVM_HYP_REQ;
 }
@@ -1821,7 +1823,7 @@ static bool pkvm_install_ioguard_page(struct pkvm_hyp_vcpu *hyp_vcpu,
 
 	ret = __pkvm_install_ioguard_page(hyp_vcpu, ipa, nr_pages, &nr_guarded);
 	if (ret == -ENOMEM) {
-		*exit_code = pkvm_request_vcpu_memcache(hyp_vcpu);
+		*exit_code = pkvm_request_vcpu_memcache(hyp_vcpu, true);
 		return false;
 	}
 
@@ -2035,6 +2037,7 @@ bool kvm_handle_pvm_smc64(struct kvm_vcpu *vcpu, u64 *exit_code)
 	struct arm_smccc_1_2_regs regs;
 	struct arm_smccc_1_2_regs res;
 	DECLARE_REG(u64, func_id, ctxt, 0);
+	int ret;
 
 	hyp_vcpu = container_of(vcpu, struct pkvm_hyp_vcpu, vcpu);
 	vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
@@ -2045,14 +2048,30 @@ bool kvm_handle_pvm_smc64(struct kvm_vcpu *vcpu, u64 *exit_code)
 	if (!vm->kvm.arch.pkvm.smc_forwarded)
 		return kvm_handle_pvm_restricted(vcpu, exit_code);
 
+	/* SMC handlers might use the vCPU memcache (GUEST_SMC_NEED_TOPUP) */
+	ret = pkvm_refill_memcache(hyp_vcpu);
+	if (ret)
+		goto out_guest_err;
+
 	memcpy(&regs, &ctxt->regs, sizeof(regs));
-	if (module_handle_guest_smc(&regs, &res, vm->kvm.arch.pkvm.handle))
+	switch (module_handle_guest_smc(&regs, &res, vm->kvm.arch.pkvm.handle)) {
+	case GUEST_SMC_HANDLED:
 		memcpy(&ctxt->regs.regs[0], &res, sizeof(res));
-	else
+		break;
+	case GUEST_SMC_NOT_HANDLED:
 		ctxt->regs.regs[0] = SMCCC_RET_NOT_SUPPORTED;
+		break;
+	case GUEST_SMC_NEED_TOPUP:
+		*exit_code = pkvm_request_vcpu_memcache(hyp_vcpu, false);
+		return false;
+	}
 
 	__kvm_skip_instr(vcpu);
+	return true;
 
+out_guest_err:
+	ctxt->regs.regs[0] = SMCCC_RET_INVALID_PARAMETER;
+	__kvm_skip_instr(vcpu);
 	return true;
 }
 
