@@ -277,9 +277,6 @@ const struct pkvm_module_ops module_ops = {
 	.unpin_shared_mem = hyp_unpin_shared_mem,
 	.memcpy = __pkvm_module_memcpy,
 	.memset = __pkvm_module_memset,
-	.hyp_pa = hyp_virt_to_phys,
-	.hyp_va = hyp_phys_to_virt,
-	.kern_hyp_va = __kern_hyp_va,
 	.hyp_smp_processor_id = __hyp_smp_processor_id,
 	.register_guest_trng_ops = __register_guest_trng_ops,
 };

@@ -149,11 +149,6 @@ struct pkvm_module_trng_ops {
  *				(@host_unshare_hyp).
  * @memcpy:			Same as kernel memcpy, but use hypervisor VAs.
  * @memset:			Same as kernel memset, but use a hypervisor VA.
- * @hyp_pa:			Return the physical address for a hypervisor
- *				virtual address in the linear range.
- * @hyp_va:			Convert a physical address into a virtual one.
- * @kern_hyp_va:		Convert a kernel virtual address into an
- *				hypervisor virtual one.
  * @hyp_smp_processor_id:	Current CPU id
  * @register_guest_trng_ops:    Register a ARM SMCCC TRNG alternative implementation
  *				for pVMs. The @ops.trng_uuid is used to advertise the
@@ -197,9 +192,6 @@ struct pkvm_module_ops {
 	void (*unpin_shared_mem)(void *from, void *to);
 	void* (*memcpy)(void *to, const void *from, size_t count);
 	void* (*memset)(void *dst, int c, size_t count);
-	phys_addr_t (*hyp_pa)(void *x);
-	void* (*hyp_va)(phys_addr_t phys);
-	unsigned long (*kern_hyp_va)(unsigned long x);
 	int (*map_module_pages)(u64 pfn, void *va, u64 nr_pages,
 				    enum kvm_pgtable_prot prot, bool is_protected);
 	int (*unmap_module_pages)(u64 pfn, void *va, u64 nr_pages);
