@@ -65,6 +65,9 @@ int pkvm_init_hvc_pd(struct kvm_power_domain *pd, const struct kvm_power_domain_
 size_t __ro_after_init kvm_hyp_arm_smmu_v3_pv_count;
 struct hyp_arm_smmu_v3_device_pv *kvm_hyp_arm_smmu_v3_pv_smmus;
 
+/* Protected by host_mmu.lock from core code. */
+static struct io_pgtable *idmap_pgtable;
+
 #define cmdq_size(cmdq)	((1UL << ((cmdq)->llq.max_n_shift)) * CMDQ_ENT_DWORDS * 8)
 
 #define for_each_smmu(smmu) \
@@ -1310,6 +1313,121 @@ out_deinit:
 	return ret;
 }
 
+static size_t smmu_pgsize_idmap(size_t size, u64 paddr, size_t pgsize_bitmap)
+{
+	size_t pgsizes;
+
+	/* Remove page sizes that are larger than the current size */
+	pgsizes = pgsize_bitmap & GENMASK_ULL(__fls(size), 0);
+
+	/* Remove page sizes that the address is not aligned to. */
+	if (likely(paddr))
+		pgsizes &= GENMASK_ULL(__ffs(paddr), 0);
+
+	WARN_ON(!pgsizes);
+
+	/* Return the larget page size that fits. */
+	return BIT(__fls(pgsizes));
+}
+
+static int smmu_host_stage2_idmap(phys_addr_t start, phys_addr_t end, int prot)
+{
+	size_t size;
+	size_t pgsize = PAGE_SIZE, pgcount;
+	size_t mapped, unmapped;
+	int ret;
+	struct io_pgtable *pgtable = idmap_pgtable;
+	struct iommu_iotlb_gather gather;
+
+	end = min(end, BIT(pgtable->cfg.oas));
+	if (start >= end)
+		return 0;
+
+	size = end - start;
+
+	if (prot) {
+		if (!(prot & IOMMU_MMIO))
+			prot |= IOMMU_CACHE;
+
+		while (size) {
+			mapped = 0;
+			if (prot & IOMMU_MMIO)
+				pgsize = smmu_pgsize_idmap(size, start, pgtable->cfg.pgsize_bitmap);
+
+			pgcount = size / pgsize;
+			ret = pgtable->ops.map_pages(&pgtable->ops, start, start,
+						     pgsize, pgcount, prot, 0, &mapped);
+			size -= mapped;
+			start += mapped;
+			/*
+			 * A VM dying with pages in a shared state leaves them
+			 * mapped, skip those.
+			 */
+			if (ret == -EEXIST) {
+				size -= pgsize;
+				start += pgsize;
+				continue;
+			}
+			/*
+			 * Failing to map isn't compromising security. Make sure we don't crash for
+			 * that.
+			 */
+			if (ret || !mapped)
+				return 0;
+		}
+	} else {
+		while (size) {
+			iommu_iotlb_gather_init(&gather);
+
+			pgsize = smmu_pgsize_idmap(size, start, pgtable->cfg.pgsize_bitmap);
+			pgcount = size / pgsize;
+			unmapped = pgtable->ops.unmap_pages(&pgtable->ops, start,
+							    pgsize, pgcount, &gather);
+			if (!unmapped)
+				break;
+
+			size -= unmapped;
+			start += unmapped;
+		}
+		/* Some memory were not unmapped. */
+		if (WARN_ON(size))
+			return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int smmu_init_idmap(void)
+{
+	/* Default values overridden based on SMMUs common features. */
+	struct io_pgtable_cfg cfg = (struct io_pgtable_cfg) {
+		.pgsize_bitmap = -1,
+		.ias = 48,
+		.oas = 48,
+		.coherent_walk = true,
+		.quirks = IO_PGTABLE_QUIRK_NO_WARN | IO_PGTABLE_QUIRK_IDMAP,
+	};
+	struct hyp_arm_smmu_v3_device_pv *smmu;
+	struct io_pgtable_ops *ops;
+
+	for_each_smmu(smmu) {
+		cfg.ias = min(cfg.ias, smmu->common.oas);
+		cfg.oas = min(cfg.oas, smmu->common.oas);
+		cfg.pgsize_bitmap &= smmu->common.pgsize_bitmap;
+		cfg.coherent_walk &= !!(smmu->common.features & ARM_SMMU_FEAT_COHERENCY);
+	}
+
+	/* At least PAGE_SIZE must be supported by all SMMUs*/
+	if ((cfg.pgsize_bitmap & PAGE_SIZE) == 0)
+		return -EINVAL;
+
+	ops = pkvm_alloc_io_pgtable_ops(ARM_64_LPAE_S2, &cfg, NULL);
+	if (!ops)
+		return -ENOMEM;
+	idmap_pgtable = io_pgtable_ops_to_pgtable(ops);
+	return 0;
+}
+
 static int smmu_init(void)
 {
 	size_t smmu_arr_size = PAGE_ALIGN(sizeof(*kvm_hyp_arm_smmu_v3_pv_smmus) *
@@ -1338,6 +1456,11 @@ static int smmu_init(void)
 		if (ret)
 			goto out_reclaim_smmu;
 	}
+
+	ret = smmu_init_idmap();
+	if (ret)
+		goto out_reclaim_smmu;
+
 	return 0;
 
 out_reclaim_smmu:
@@ -1345,11 +1468,6 @@ out_reclaim_smmu:
 		smmu_deinit_device(--smmu);
 	WARN_ON(__pkvm_hyp_donate_host(pfn, nr_pages));
 	return ret;
-}
-
-static int smmu_host_stage2_idmap(phys_addr_t start, phys_addr_t end, int prot)
-{
-	return 0;
 }
 
 #ifdef MODULE
