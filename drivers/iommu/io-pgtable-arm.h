@@ -2,6 +2,8 @@
 #ifndef IO_PGTABLE_ARM_H_
 #define IO_PGTABLE_ARM_H_
 
+#include <linux/io-pgtable.h>
+
 #define ARM_LPAE_TCR_TG0_4K		0
 #define ARM_LPAE_TCR_TG0_64K		1
 #define ARM_LPAE_TCR_TG0_16K		2
@@ -29,8 +31,20 @@
 
 #ifndef __KVM_NVHE_HYPERVISOR__
 #include "iommu-pages.h"
-#define arm_lpae_alloc_data(obj)	kmalloc_obj(obj)
-#define arm_lpae_free_data(p)		kfree(p)
+#define arm_lpae_alloc_data(cfg, obj)	({ (void)(cfg); kmalloc_obj(obj); })
+#define arm_lpae_free_data(cfg, p)	({ (void)(cfg); kfree(p); })
+
+static inline void *__arm_lpae_alloc_dma(struct io_pgtable_cfg *cfg, int nid,
+					 gfp_t gfp, size_t size)
+{
+	return iommu_alloc_pages_node_sz(nid, gfp, size);
+}
+
+static inline void __arm_lpae_free_dma(struct io_pgtable_cfg *cfg, void *virt,
+				       size_t size)
+{
+	iommu_free_pages(virt);
+}
 
 #else
 #include "arm/arm-smmu-v3/pkvm/io-pgtable-arm-hyp.h"

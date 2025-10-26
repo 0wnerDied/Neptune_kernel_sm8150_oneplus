@@ -3,6 +3,7 @@
 #define IO_PGTABLE_ARM_HYP_H_
 
 #include <asm/kvm_mmu.h>
+#include <nvhe/alloc.h>
 #include <nvhe/memory.h>
 #include <nvhe/iommu.h>
 
@@ -11,18 +12,50 @@
 #undef WARN_ONCE
 #define WARN_ONCE(condition, format...) WARN_ON(condition)
 
-static inline void *iommu_alloc_pages_node_sz(int nid, gfp_t gfp, size_t size)
+/*
+ * The identity map allocates from the pool reserved for it, the other domains
+ * from the pool topped up by the host on request.
+ */
+static inline void *__arm_lpae_alloc_dma(struct io_pgtable_cfg *cfg, int nid,
+					 gfp_t gfp, size_t size)
 {
-	return pkvm_iommu_alloc_pages_atomic(get_order(size));
+	if (cfg->quirks & IO_PGTABLE_QUIRK_IDMAP)
+		return pkvm_iommu_alloc_pages_atomic(get_order(size));
+
+	return pkvm_iommu_alloc_pages(get_order(size));
 }
 
-static inline void iommu_free_pages(void *virt)
+static inline void __arm_lpae_free_dma(struct io_pgtable_cfg *cfg, void *virt,
+				       size_t size)
 {
-	pkvm_iommu_free_pages_atomic(virt);
+	if (cfg->quirks & IO_PGTABLE_QUIRK_IDMAP)
+		pkvm_iommu_free_pages_atomic(virt);
+	else
+		pkvm_iommu_free_pages(virt);
 }
 
-#define arm_lpae_alloc_data(obj)	pkvm_iommu_alloc_pages_atomic(get_order(sizeof(obj)))
-#define arm_lpae_free_data(p)		pkvm_iommu_free_pages_atomic(p)
+static inline void *__arm_lpae_alloc_data(struct io_pgtable_cfg *cfg, size_t size)
+{
+	void *p;
+
+	if (cfg->quirks & IO_PGTABLE_QUIRK_IDMAP)
+		return pkvm_iommu_alloc_pages_atomic(get_order(size));
+
+	p = hyp_alloc(size);
+	if (!p)
+		pkvm_iommu_request_hyp_alloc();
+	return p;
+}
+
+static inline void arm_lpae_free_data(struct io_pgtable_cfg *cfg, void *p)
+{
+	if (cfg->quirks & IO_PGTABLE_QUIRK_IDMAP)
+		pkvm_iommu_free_pages_atomic(p);
+	else
+		hyp_free(p);
+}
+
+#define arm_lpae_alloc_data(cfg, obj)	__arm_lpae_alloc_data(cfg, sizeof(obj))
 
 #undef phys_to_virt
 #define phys_to_virt(x)		hyp_phys_to_virt(x)
