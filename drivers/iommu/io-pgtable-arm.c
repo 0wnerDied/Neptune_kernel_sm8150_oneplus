@@ -628,7 +628,8 @@ static int arm_lpae_map_pages(struct io_pgtable_ops *ops, unsigned long iova,
 }
 
 static void __arm_lpae_free_pgtable(struct arm_lpae_io_pgtable *data, int lvl,
-				    arm_lpae_iopte *ptep)
+				    arm_lpae_iopte *ptep,
+				    struct iommu_iotlb_gather *gather)
 {
 	arm_lpae_iopte *start, *end;
 	unsigned long table_size;
@@ -639,20 +640,19 @@ static void __arm_lpae_free_pgtable(struct arm_lpae_io_pgtable *data, int lvl,
 		table_size = ARM_LPAE_GRANULE(data);
 
 	start = ptep;
-
-	/* Only leaf entries at the last level */
-	if (lvl == ARM_LPAE_MAX_LEVELS - 1)
-		end = ptep;
-	else
-		end = (void *)ptep + table_size;
+	end = (void *)ptep + table_size;
 
 	while (ptep != end) {
 		arm_lpae_iopte pte = *ptep++;
 
-		if (!pte || iopte_leaf(pte, lvl, data->iop.fmt))
+		if (iopte_leaf(pte, lvl, data->iop.fmt)) {
+			io_pgtable_put_pages(&data->iop, iopte_to_paddr(pte, data),
+					     ARM_LPAE_BLOCK_SIZE(lvl, data), gather);
 			continue;
+		}
 
-		__arm_lpae_free_pgtable(data, lvl + 1, iopte_deref(pte, data));
+		if ((lvl != ARM_LPAE_MAX_LEVELS - 1) && pte)
+			__arm_lpae_free_pgtable(data, lvl + 1, iopte_deref(pte, data), gather);
 	}
 
 	__arm_lpae_free_pages(start, table_size, &data->iop.cfg, data->iop.cookie);
@@ -663,7 +663,7 @@ static void arm_lpae_free_pgtable(struct io_pgtable *iop)
 	struct arm_lpae_io_pgtable *data = io_pgtable_to_data(iop);
 	struct io_pgtable_cfg *cfg = &iop->cfg;
 
-	__arm_lpae_free_pgtable(data, data->start_level, data->pgd);
+	__arm_lpae_free_pgtable(data, data->start_level, data->pgd, NULL);
 	arm_lpae_free_data(cfg, data);
 }
 
@@ -707,16 +707,31 @@ static size_t __arm_lpae_unmap(struct arm_lpae_io_pgtable *data,
 				/* Also flush any partial walks */
 				io_pgtable_tlb_flush_walk(iop, iova + i * size, size,
 							  ARM_LPAE_GRANULE(data));
-				__arm_lpae_free_pgtable(data, lvl + 1, iopte_deref(pte, data));
+				__arm_lpae_free_pgtable(data, lvl + 1,
+							iopte_deref(pte, data), gather);
+			} else if (iop->cfg.put_pages) {
+				/*
+				 * put_pages() may release the page before it returns,
+				 * so the PTE is cleared and its invalidation queued
+				 * first.
+				 */
+				__arm_lpae_clear_pte(&ptep[i], &iop->cfg, 1);
+				if (gather && !iommu_iotlb_gather_queued(gather))
+					io_pgtable_tlb_add_page(iop, gather,
+								iova + i * size, size);
+				io_pgtable_put_pages(iop, iopte_to_paddr(pte, data),
+						     size, gather);
 			}
 		}
 
-		/* Clear the remaining entries */
-		__arm_lpae_clear_pte(ptep, &iop->cfg, i);
+		/* Clear the remaining entries, the loop above did it with put_pages() */
+		if (!iop->cfg.put_pages) {
+			__arm_lpae_clear_pte(ptep, &iop->cfg, i);
 
-		if (gather && !iommu_iotlb_gather_queued(gather))
-			for (int j = 0; j < i; j++)
-				io_pgtable_tlb_add_page(iop, gather, iova + j * size, size);
+			if (gather && !iommu_iotlb_gather_queued(gather))
+				for (int j = 0; j < i; j++)
+					io_pgtable_tlb_add_page(iop, gather, iova + j * size, size);
+		}
 
 		return i * size;
 	} else if (iopte_leaf(pte, lvl, iop->fmt)) {
