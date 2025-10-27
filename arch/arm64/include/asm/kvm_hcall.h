@@ -258,6 +258,9 @@ DECLARE_KVM_HOST_HCALL(u64, __pkvm_host_iommu_iova_to_phys,
 /* Host-driven power domains: @on is the new state of @device_id */
 DECLARE_KVM_HOST_HCALL(int, __pkvm_host_hvc_pd,
 	u64, device_id, u64, on)
+/* Put endpoint @dev of @iommu in (@on) or out of the identity mapping */
+DECLARE_KVM_HOST_HCALL(int, __pkvm_host_iommu_set_identity,
+	pkvm_handle_t, iommu, u32, dev, bool, on, unsigned long, flags)
 
 /* Hypercalls that are available only when pKVM has finalised. */
 DECLARE_KVM_HOST_HCALL(int, __pkvm_host_share_hyp,

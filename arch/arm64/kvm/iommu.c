@@ -242,3 +242,10 @@ int pkvm_iommu_resume(int device_id)
 	return kvm_call_hyp_nvhe(__pkvm_host_hvc_pd, device_id, 1);
 }
 EXPORT_SYMBOL(pkvm_iommu_resume);
+
+int pkvm_iommu_set_identity(pkvm_handle_t iommu, u32 dev, bool on,
+			    unsigned long flags)
+{
+	return pkvm_call_hyp_req(__pkvm_host_iommu_set_identity, iommu, dev, on, flags);
+}
+EXPORT_SYMBOL(pkvm_iommu_set_identity);

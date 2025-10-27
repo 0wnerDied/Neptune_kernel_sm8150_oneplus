@@ -520,3 +520,11 @@ int pkvm_iommu_request_hyp_alloc(void)
 	req->mem.nr_pages = nr_pages;
 	return 0;
 }
+
+int pkvm_iommu_set_identity(pkvm_handle_t iommu, u32 dev, bool on, unsigned long flags)
+{
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->set_identity)
+		return -ENODEV;
+
+	return pkvm_iommu_ops->set_identity(iommu, dev, on, flags);
+}

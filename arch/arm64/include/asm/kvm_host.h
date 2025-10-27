@@ -1985,6 +1985,8 @@ size_t pkvm_iommu_unmap_pages(pkvm_handle_t domain_id, unsigned long iova,
 phys_addr_t pkvm_iommu_iova_to_phys(pkvm_handle_t domain_id, unsigned long iova);
 int pkvm_iommu_suspend(int device_id);
 int pkvm_iommu_resume(int device_id);
+int pkvm_iommu_set_identity(pkvm_handle_t iommu, u32 dev, bool on,
+			    unsigned long flags);
 #endif
 /*
  * Unlike previous android versions, where we supported 1 << 16 domains,

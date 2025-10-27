@@ -1865,6 +1865,15 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_host_hvc_pd,
 	return pkvm_host_hvc_pd(device_id, on);
 }
 
+DEFINE_KVM_HOST_HCALL(int, __pkvm_host_iommu_set_identity,
+	pkvm_handle_t, iommu, u32, dev, bool, on, unsigned long, flags)
+{
+	int ret = pkvm_iommu_set_identity(iommu, dev, on, flags);
+
+	this_cpu_hyp_req_to_smccc();
+	return ret;
+}
+
 typedef void (*hcall_t)(struct kvm_cpu_context *);
 
 #define HANDLE_FUNC(x)	[__KVM_HOST_SMCCC_FUNC_##x] = (hcall_t)handle_##x
@@ -1928,6 +1937,7 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_host_iommu_unmap_pages),
 	HANDLE_FUNC(__pkvm_host_iommu_iova_to_phys),
 	HANDLE_FUNC(__pkvm_host_hvc_pd),
+	HANDLE_FUNC(__pkvm_host_iommu_set_identity),
 
 	HANDLE_FUNC(__pkvm_host_donate_guest),
 	HANDLE_FUNC(__pkvm_host_share_guest),
