@@ -90,6 +90,8 @@ struct hyp_arm_smmu_v3_nested_device {
  * @power_is_off:	The host turned the power domain off, the registers
  *			must not be touched
  * @power_domain:	Power domain of the SMMU, set by the host
+ * @idmap_ref:		Number of endpoints in the identity mapping, its TLB
+ *			invalidations are skipped at zero
  */
 struct hyp_arm_smmu_v3_device_pv {
 	struct hyp_arm_smmu_v3_device common;
@@ -99,6 +101,7 @@ struct hyp_arm_smmu_v3_device_pv {
 	u32			ssid_bits;
 	bool			power_is_off;
 	struct kvm_power_domain	power_domain;
+	unsigned long		idmap_ref;
 };
 #endif
 

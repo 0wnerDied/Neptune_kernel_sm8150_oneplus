@@ -151,11 +151,11 @@ static void smmu_tlb_flush_all(void *cookie)
  * opcode and ASID or VMID. Returns -E2BIG for a range too large to invalidate
  * by pages or with range commands, the caller invalidates the whole domain.
  */
-static int smmu_tlb_inv_range_cmds(struct hyp_arm_smmu_v3_domain *smmu_domain,
+static int smmu_tlb_inv_range_cmds(struct hyp_arm_smmu_v3_device *smmu,
+				   unsigned long pgsize_bitmap,
 				   struct arm_smmu_cmd *cmd, unsigned long iova,
 				   size_t size, size_t granule, bool leaf)
 {
-	struct hyp_arm_smmu_v3_device *smmu = &smmu_domain->smmu->common;
 	unsigned long end = iova + size;
 	unsigned int i;
 	int ret;
@@ -165,7 +165,7 @@ static int smmu_tlb_inv_range_cmds(struct hyp_arm_smmu_v3_domain *smmu_domain,
 			.iova = iova,
 			.size = size,
 			.iopte_size = granule,
-			.tgsz_lg2 = __ffs(smmu_domain->pgtable->cfg.pgsize_bitmap),
+			.tgsz_lg2 = __ffs(pgsize_bitmap),
 			.leaf_only = leaf,
 		};
 
@@ -222,7 +222,9 @@ static void smmu_tlb_inv_range(struct kvm_hyp_iommu_domain *domain,
 		kvm_smmu_unlock(&smmu->common);
 		return;
 	}
-	ret = smmu_tlb_inv_range_cmds(smmu_domain, &cmd, iova, size, granule, leaf);
+	ret = smmu_tlb_inv_range_cmds(&smmu->common,
+				      smmu_domain->pgtable->cfg.pgsize_bitmap,
+				      &cmd, iova, size, granule, leaf);
 	if (ret == -E2BIG)
 		smmu_inv_domain(smmu, smmu_domain);
 	else if (!ret)
@@ -794,6 +796,7 @@ static int smmu_set_identity(pkvm_handle_t iommu, u32 sid, bool on, unsigned lon
 	struct hyp_arm_smmu_v3_device_pv *smmu = smmu_id_to_ptr(iommu);
 	struct arm_smmu_ste *dst;
 	struct arm_smmu_ste ste = {};
+	struct arm_smmu_cmd cmd = arm_smmu_make_cmd_tlbi(CMDQ_OP_TLBI_S12_VMALL, 0, 0);
 	int ret, i;
 
 	if (!smmu)
@@ -824,6 +827,8 @@ static int smmu_set_identity(pkvm_handle_t iommu, u32 sid, bool on, unsigned lon
 			goto out_unlock;
 
 		WRITE_ONCE(dst->data[0], ste.data[0]);
+		/* Max number of SIDs is 32 bits, so no overflow. */
+		smmu->idmap_ref++;
 	} else {
 		if (le64_to_cpu(dst->data[0]) != (STRTAB_STE_0_V |
 			FIELD_PREP(STRTAB_STE_0_CFG, STRTAB_STE_0_CFG_S2_TRANS))) {
@@ -841,10 +846,15 @@ static int smmu_set_identity(pkvm_handle_t iommu, u32 sid, bool on, unsigned lon
 			goto out_unlock;
 		for (i = 1; i < STRTAB_STE_DWORDS; i++)
 			WRITE_ONCE(dst->data[i], 0);
+		smmu->idmap_ref--;
 	}
 
 	/* The STE changed, report success to keep the host in sync. */
 	WARN_ON(smmu_sync_ste(smmu, dst->data, sid));
+	/* If last SMMU make sure TLBs are empty. */
+	if (!smmu->idmap_ref)
+		WARN_ON(smmu_send_cmd(smmu, &cmd));
+
 out_unlock:
 	kvm_smmu_unlock(&smmu->common);
 	return ret;
@@ -1461,10 +1471,57 @@ static int smmu_host_stage2_idmap(phys_addr_t start, phys_addr_t end, int prot)
 	return 0;
 }
 
+static void smmu_tlb_inv_range_idmap(unsigned long iova, size_t size, size_t granule,
+				     bool leaf)
+{
+	struct hyp_arm_smmu_v3_device_pv *smmu;
+
+	for_each_smmu(smmu) {
+		struct arm_smmu_cmd cmd = arm_smmu_make_cmd_op(CMDQ_OP_TLBI_S2_IPA);
+		int ret;
+
+		kvm_smmu_lock(&smmu->common);
+		if (!smmu->idmap_ref || smmu->power_is_off) {
+			kvm_smmu_unlock(&smmu->common);
+			continue;
+		}
+		ret = smmu_tlb_inv_range_cmds(&smmu->common,
+					      idmap_pgtable->cfg.pgsize_bitmap,
+					      &cmd, iova, size, granule, leaf);
+		if (ret == -E2BIG) {
+			cmd = arm_smmu_make_cmd_tlbi(CMDQ_OP_TLBI_S12_VMALL, 0, 0);
+			ret = smmu_add_cmd(&smmu->common, &cmd);
+		}
+		if (!ret)
+			ret = smmu_sync_cmd(&smmu->common);
+		WARN_ON(ret);
+		kvm_smmu_unlock(&smmu->common);
+	}
+}
+
+static void smmu_idmap_tlb_flush_walk(unsigned long iova, size_t size,
+				      size_t granule, void *cookie)
+{
+	smmu_tlb_inv_range_idmap(iova, size, granule, false);
+}
+
+static void smmu_idmap_tlb_add_page(struct iommu_iotlb_gather *gather,
+				    unsigned long iova, size_t granule,
+				    void *cookie)
+{
+	smmu_tlb_inv_range_idmap(iova, granule, granule, true);
+}
+
+static const struct iommu_flush_ops smmu_idmap_tlb_ops = {
+	.tlb_flush_walk = smmu_idmap_tlb_flush_walk,
+	.tlb_add_page	= smmu_idmap_tlb_add_page,
+};
+
 static int smmu_init_idmap(void)
 {
 	/* Default values overridden based on SMMUs common features. */
 	struct io_pgtable_cfg cfg = (struct io_pgtable_cfg) {
+		.tlb = &smmu_idmap_tlb_ops,
 		.pgsize_bitmap = -1,
 		.ias = 48,
 		.oas = 48,
