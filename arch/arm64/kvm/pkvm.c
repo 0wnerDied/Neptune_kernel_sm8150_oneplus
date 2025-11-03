@@ -1969,7 +1969,7 @@ static void *pkvm_el2_mod_alloc_va(unsigned long start, unsigned long end)
 	return hyp_va ?: pkvm_el2_mod_alloc_hyp_va(end - start);
 }
 
-int __pkvm_load_el2_module(struct module *this, unsigned long *token)
+int __pkvm_load_el2_module(struct module *this)
 {
 	struct pkvm_el2_module *mod = &this->arch.hyp;
 	struct pkvm_mod_sec_mapping secs_map[] = {
@@ -2020,14 +2020,6 @@ int __pkvm_load_el2_module(struct module *this, unsigned long *token)
 		return -ENOMEM;
 	}
 	mod->hyp_va = hyp_va;
-
-	/*
-	 * The token can be used for other calls related to this module.
-	 * Conveniently the only information needed is this addr so let's use it
-	 * as an identifier.
-	 */
-	if (token)
-		*token = (unsigned long)hyp_va;
 
 	mod->sections.start = start;
 	mod->sections.end = end;
