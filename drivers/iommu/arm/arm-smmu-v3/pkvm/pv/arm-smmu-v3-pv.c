@@ -1407,7 +1407,7 @@ static size_t smmu_pgsize_idmap(size_t size, u64 paddr, size_t pgsize_bitmap)
 static int smmu_host_stage2_idmap(phys_addr_t start, phys_addr_t end, int prot)
 {
 	size_t size;
-	size_t pgsize = PAGE_SIZE, pgcount;
+	size_t pgsize, pgcount;
 	size_t mapped, unmapped;
 	int ret;
 	struct io_pgtable *pgtable = idmap_pgtable;
@@ -1425,9 +1425,7 @@ static int smmu_host_stage2_idmap(phys_addr_t start, phys_addr_t end, int prot)
 
 		while (size) {
 			mapped = 0;
-			if (prot & IOMMU_MMIO)
-				pgsize = smmu_pgsize_idmap(size, start, pgtable->cfg.pgsize_bitmap);
-
+			pgsize = smmu_pgsize_idmap(size, start, pgtable->cfg.pgsize_bitmap);
 			pgcount = size / pgsize;
 			ret = pgtable->ops.map_pages(&pgtable->ops, start, start,
 						     pgsize, pgcount, prot, 0, &mapped);
