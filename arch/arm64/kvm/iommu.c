@@ -10,19 +10,20 @@
 #include <asm/kvm_pkvm.h>
 
 static DEFINE_MUTEX(pkvm_iommu_reg_lock);
-/* Protected by pkvm_iommu_reg_lock until pkvm_iommu_init_driver(). */
-static struct pkvm_iommu_driver *iommu_driver;
+/* Both protected by pkvm_iommu_reg_lock until pkvm_iommu_init_driver(). */
+static LIST_HEAD(pkvm_iommu_drivers);
+static unsigned int requested_pool_pages;
 
 /**
- * pkvm_iommu_register_driver() - Register the kernel side of the IOMMU driver
+ * pkvm_iommu_register_driver() - Register the kernel side of an IOMMU driver
  * @kern_ops: Kernel side of the driver, called from pkvm_iommu_init_driver().
  * @nr_pages: Number of pages the driver needs from the IOMMU pool, see
- *            kvm-arm.iommu_pgt_mem.
+ *            kvm-arm.iommu_pgt_mem. The pool must hold the pages of all the
+ *            registered drivers.
  *
- * Only one driver can be registered. Call before pKVM is finalised, from an
- * initcall or from a module loaded by pkvm_load_early_modules(). The
- * hypervisor ops are registered from init_driver() with
- * pkvm_iommu_register_hyp_ops().
+ * Call before pKVM is finalised, from an initcall or from a module loaded by
+ * pkvm_load_early_modules(). The hypervisor ops are registered from
+ * init_driver() with pkvm_iommu_register_hyp_ops().
  *
  * Return: 0 on success.
  */
@@ -38,19 +39,17 @@ int pkvm_iommu_register_driver(struct pkvm_iommu_driver *kern_ops,
 	if (!kern_ops)
 		return -ENODEV;
 
-	if (iommu_driver)
-		return -EBUSY;
-
 	if (!nr_pages)
 		return -EINVAL;
 
-	if (nr_pages > pkvm_iommu_pages()) {
+	if (nr_pages + requested_pool_pages > pkvm_iommu_pages()) {
 		kvm_err("IOMMU pool needs kvm-arm.iommu_pgt_mem=%luK or more\n",
-			nr_pages * PAGE_SIZE / SZ_1K);
+			(nr_pages + requested_pool_pages) * PAGE_SIZE / SZ_1K);
 		return -ENOMEM;
 	}
 
-	iommu_driver = kern_ops;
+	list_add(&kern_ops->node, &pkvm_iommu_drivers);
+	requested_pool_pages += nr_pages;
 	return 0;
 }
 EXPORT_SYMBOL(pkvm_iommu_register_driver);
@@ -80,19 +79,26 @@ EXPORT_SYMBOL(pkvm_iommu_register_hyp_ops);
 int __init pkvm_iommu_init_driver(void)
 {
 	struct pkvm_iommu_driver *driver;
+	int ret = 0;
 
 	guard(mutex)(&pkvm_iommu_reg_lock);
 
-	driver = iommu_driver;
-	if (!driver) {
+	if (list_empty(&pkvm_iommu_drivers)) {
 		kvm_err("pKVM enabled without an IOMMU driver, do not run confidential workloads in virtual machines\n");
 		return -ENODEV;
 	}
 
-	if (driver->init_driver)
-		return driver->init_driver();
+	list_for_each_entry(driver, &pkvm_iommu_drivers, node) {
+		if (driver->init_driver) {
+			ret = driver->init_driver();
+			if (ret)
+				break;
+		}
+	}
 
-	return 0;
+	if (ret)
+		kvm_err("Failed to init iommu driver: %d\n", ret);
+	return ret;
 }
 
 static int __init early_iommu_pgt_mem(char *arg)

@@ -1958,6 +1958,8 @@ struct pkvm_iommu_sg;
 
 struct pkvm_iommu_driver {
 	int (*init_driver)(void);
+	/* Private to core. */
+	struct list_head node;
 };
 
 int pkvm_iommu_register_driver(struct pkvm_iommu_driver *kern_ops,
