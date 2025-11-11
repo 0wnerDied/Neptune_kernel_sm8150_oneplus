@@ -29,13 +29,15 @@ static struct hyp_pool iommu_pages_pool_atomic;
  */
 static struct hyp_pool iommu_host_pool;
 #define IOMMU_HOST_POOL_ORDER_PAGES	64
+/* Set by pkvm_iommu_init() once both pools are initialised. */
+static bool iommu_pools_ready;
 
 /* Protected by host_mmu.lock */
 static bool pkvm_idmap_initialized;
 
 int pkvm_iommu_topup(struct kvm_hyp_memcache *host_mc)
 {
-	if (!pkvm_iommu_ops)
+	if (!iommu_pools_ready)
 		return -EINVAL;
 
 	return refill_hyp_pool(&iommu_host_pool, host_mc);
@@ -43,7 +45,7 @@ int pkvm_iommu_topup(struct kvm_hyp_memcache *host_mc)
 
 void pkvm_iommu_reclaim(struct kvm_hyp_memcache *host_mc, unsigned long target)
 {
-	if (!pkvm_iommu_ops)
+	if (!iommu_pools_ready)
 		return;
 
 	reclaim_hyp_pool(&iommu_host_pool, host_mc, target);
@@ -51,7 +53,7 @@ void pkvm_iommu_reclaim(struct kvm_hyp_memcache *host_mc, unsigned long target)
 
 unsigned long pkvm_iommu_reclaimable(void)
 {
-	if (!pkvm_iommu_ops)
+	if (!iommu_pools_ready)
 		return 0;
 
 	return hyp_pool_free_pages(&iommu_host_pool);
@@ -174,7 +176,12 @@ int pkvm_iommu_init(void *pool_base, unsigned int nr_pages)
 			return ret;
 	}
 
-	return hyp_pool_init_empty(&iommu_host_pool, IOMMU_HOST_POOL_ORDER_PAGES);
+	ret = hyp_pool_init_empty(&iommu_host_pool, IOMMU_HOST_POOL_ORDER_PAGES);
+	if (ret)
+		return ret;
+
+	iommu_pools_ready = true;
+	return 0;
 }
 
 int pkvm_iommu_register_ops(struct pkvm_iommu_ops *ops, pkvm_handle_t *drv_id)
