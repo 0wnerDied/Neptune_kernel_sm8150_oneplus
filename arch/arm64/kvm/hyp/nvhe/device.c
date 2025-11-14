@@ -160,10 +160,10 @@ static int pkvm_device_reset(struct pkvm_device *dev, bool host_to_guest)
 	hyp_assert_lock_held(&device_spinlock);
 
 	/* Reset is mandatory. */
-	if (!dev->reset_handler)
+	if (!dev->ops || !dev->ops->reset)
 		return -ENODEV;
 
-	ret = dev->reset_handler(dev->cookie, host_to_guest);
+	ret = dev->ops->reset(dev->cookie, host_to_guest);
 	if (ret)
 		return ret;
 
@@ -173,7 +173,7 @@ static int pkvm_device_reset(struct pkvm_device *dev, bool host_to_guest)
 		if (ret) {
 			/* Reset for a guest, but stays with the host. */
 			if (host_to_guest)
-				dev->reset_handler(dev->cookie, false);
+				dev->ops->reset(dev->cookie, false);
 			return ret;
 		}
 	}
@@ -195,9 +195,18 @@ static int __pkvm_device_assign(struct pkvm_device *dev, struct pkvm_hyp_vm *vm)
 			return ret;
 	}
 
+	if (dev->ops && dev->ops->power_lock) {
+		ret = dev->ops->power_lock(dev->cookie, true);
+		if (ret)
+			return ret;
+	}
+
 	ret = pkvm_device_reset(dev, true);
-	if (ret)
+	if (ret) {
+		if (dev->ops && dev->ops->power_lock)
+			dev->ops->power_lock(dev->cookie, false);
 		return ret;
+	}
 
 	dev->ctxt = vm;
 	return 0;
@@ -236,6 +245,8 @@ static int __pkvm_group_assign(u32 group_id, struct pkvm_hyp_vm *vm)
 			if (dev->group_id == group_id) {
 				/* Not fatal, the guest did not access the device. */
 				pkvm_device_reset(dev, false);
+				if (dev->ops && dev->ops->power_lock)
+					dev->ops->power_lock(dev->cookie, false);
 				dev->ctxt = NULL;
 			}
 		}
@@ -361,6 +372,7 @@ void pkvm_devices_teardown(struct pkvm_hyp_vm *vm)
 		if (dev->ctxt != vm)
 			continue;
 		WARN_ON(pkvm_device_reset(dev, false));
+		WARN_ON(dev->ops->power_lock && dev->ops->power_lock(dev->cookie, false));
 		dev->ctxt = NULL;
 		pkvm_devices_reclaim_device(dev);
 	}
@@ -414,8 +426,7 @@ void pkvm_devices_put_context(u64 iommu_id, u32 endpoint_id)
 	hyp_spin_unlock(&device_spinlock);
 }
 
-int pkvm_device_register_reset(u64 phys, void *cookie,
-			       int (*cb)(void *cookie, bool host_to_guest))
+int pkvm_device_register_ops(u64 phys, struct pkvm_device_ops *ops, void *cookie)
 {
 	struct pkvm_device *dev;
 	int ret = 0;
@@ -425,11 +436,11 @@ int pkvm_device_register_reset(u64 phys, void *cookie,
 		return -ENODEV;
 
 	hyp_spin_lock(&device_spinlock);
-	if (!dev->reset_handler) {
-		dev->reset_handler = cb;
-		dev->cookie = cookie;
-	} else {
+	if (dev->ops) {
 		ret = -EBUSY;
+	} else {
+		dev->ops = ops;
+		dev->cookie = cookie;
 	}
 	hyp_spin_unlock(&device_spinlock);
 
