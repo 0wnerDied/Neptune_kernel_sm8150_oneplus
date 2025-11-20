@@ -226,9 +226,15 @@ void vfio_platform_close_device(struct vfio_device *core_vdev)
 	struct vfio_platform_device *vdev =
 		container_of(core_vdev, struct vfio_platform_device, vdev);
 	const char *extra_dbg = NULL;
-	int ret;
+	int ret = 0;
 
-	ret = vfio_platform_call_reset(vdev, &extra_dbg);
+	/* The reset runs with the reference that LOW_POWER_ENTRY dropped */
+	if (vdev->low_power)
+		ret = pm_runtime_get_sync(vdev->device);
+
+	/* A device that failed to resume is not reset, its registers may be off. */
+	if (ret >= 0)
+		ret = vfio_platform_call_reset(vdev, &extra_dbg);
 	if (WARN_ON(ret && vdev->reset_required)) {
 		dev_warn(
 			vdev->device,
@@ -259,6 +265,8 @@ int vfio_platform_open_device(struct vfio_device *core_vdev)
 	ret = pm_runtime_get_sync(vdev->device);
 	if (ret < 0)
 		goto err_rst;
+
+	vdev->low_power = false;
 
 	ret = vfio_platform_call_reset(vdev, &extra_dbg);
 	if (ret && vdev->reset_required) {
@@ -378,12 +386,64 @@ long vfio_platform_ioctl(struct vfio_device *core_vdev,
 		return ret;
 
 	} else if (cmd == VFIO_DEVICE_RESET) {
-		return vfio_platform_call_reset(vdev, NULL);
+		int ret;
+
+		/* The device may be in low power. */
+		ret = pm_runtime_resume_and_get(vdev->device);
+		if (ret)
+			return ret;
+
+		ret = vfio_platform_call_reset(vdev, NULL);
+		pm_runtime_put(vdev->device);
+
+		return ret;
 	}
 
 	return -ENOTTY;
 }
 EXPORT_SYMBOL_GPL(vfio_platform_ioctl);
+
+static int vfio_platform_pm(struct vfio_device *core_vdev, u32 flags, bool enter)
+{
+	int ret = vfio_check_feature(flags, 0, VFIO_DEVICE_FEATURE_SET, 0);
+	struct vfio_platform_device *vdev =
+		container_of(core_vdev, struct vfio_platform_device, vdev);
+
+	if (ret != 1)
+		return ret;
+
+	guard(mutex)(&vdev->igate);
+
+	if (vdev->low_power == enter)
+		return 0;
+
+	if (enter) {
+		pm_runtime_put(vdev->device);
+	} else {
+		/* On failure the device stays in low power, without the reference. */
+		ret = pm_runtime_resume_and_get(vdev->device);
+		if (ret)
+			return ret;
+	}
+
+	vdev->low_power = enter;
+
+	return 0;
+}
+
+int vfio_platform_ioctl_feature(struct vfio_device *core_vdev, u32 flags, void __user *arg,
+				size_t argsz)
+{
+	switch (flags & VFIO_DEVICE_FEATURE_MASK) {
+	case VFIO_DEVICE_FEATURE_LOW_POWER_ENTRY:
+		return vfio_platform_pm(core_vdev, flags, true);
+	case VFIO_DEVICE_FEATURE_LOW_POWER_EXIT:
+		return vfio_platform_pm(core_vdev, flags, false);
+	}
+
+	return -ENOTTY;
+}
+EXPORT_SYMBOL_GPL(vfio_platform_ioctl_feature);
 
 static ssize_t vfio_platform_read_mmio(struct vfio_platform_region *reg,
 				       char __user *buf, size_t count,
