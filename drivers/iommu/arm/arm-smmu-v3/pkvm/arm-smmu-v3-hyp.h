@@ -82,10 +82,16 @@ struct hyp_arm_smmu_v3_nested_device {
  * struct hyp_arm_smmu_v3_device_pv - SMMUv3 instance of the PV driver
  * @common:		Part shared with the other hypervisor drivers
  * @evtq:		Event queue, owned by the host and shared with the hypervisor
+ * @asid_bits:		Number of ASID bits supported by the hardware
+ * @vmid_bits:		Number of VMID bits supported by the hardware
+ * @ssid_bits:		Number of SubstreamID bits supported by the hardware
  */
 struct hyp_arm_smmu_v3_device_pv {
 	struct hyp_arm_smmu_v3_device common;
 	struct arm_smmu_queue	evtq;
+	u32			asid_bits;
+	u32			vmid_bits;
+	u32			ssid_bits;
 };
 #endif
 
