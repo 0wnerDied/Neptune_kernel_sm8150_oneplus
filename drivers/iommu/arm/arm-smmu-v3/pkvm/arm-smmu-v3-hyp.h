@@ -11,7 +11,8 @@
 #include "../arm-smmu-v3.h"
 
 /**
- * struct hyp_arm_smmu_v3_device - SMMUv3 instance owned by the hypervisor
+ * struct hyp_arm_smmu_v3_device - SMMUv3 instance owned by the hypervisor,
+ *				   the part common to the hypervisor drivers
  * @mmio_addr:		Physical address of the SMMU registers
  * @mmio_size:		Size of the register region
  * @base:		Hypervisor virtual address of the registers
@@ -21,22 +22,9 @@
  * @pgsize_bitmap:	Supported page sizes
  * @sid_bits:		Number of StreamID bits
  * @lock:		Lock to protect SMMU emulation
- * @hw_lock:		Lock to protect SMMU HW (e.g. CMDQ)
  *			Order smmu.lock => host_mmu.lock => smmu.hw_lock
  * @cmdq:		CMDQ as observed by HW
- * @cmdq_host:		Host view of the CMDQ, only q_base, base_dma and llq used
- * @cmdq_max_shift:	Max shift for the CMDQ probed from HW
- * @cr0:		Last value of CR0
- * @cmdq_active:	CMDQEN as acknowledged by the hardware, under hw_lock
- * @host_ste_cfg:	Host stream table config
- * @host_ste_base:	Host stream table base
  * @strtab_cfg:		Stream table config as seen by HW
- * @strtab_dma:		Physical address of the shadow stream table
- * @strtab_size:	Size of the shadow stream table
- * @evtq_base:		Host EVTQ_BASE value
- * @priq_base:		Host PRIQ_BASE value
- * @evtq_shared:	Whether the EVTQ was shared
- * @priq_shared:	Whether the PRIQ was shared
  *
  * @mmio_addr, @mmio_size and ARM_SMMU_FEAT_COHERENCY are filled by the host
  * before de-privilege, the rest by the hypervisor driver.
@@ -51,8 +39,30 @@ struct hyp_arm_smmu_v3_device {
 	unsigned long		pgsize_bitmap;
 	unsigned int		sid_bits;
 	u32			lock;
-	u32			hw_lock;
 	struct arm_smmu_queue	cmdq;
+	struct arm_smmu_strtab_cfg strtab_cfg;
+};
+
+/**
+ * struct hyp_arm_smmu_v3_nested_device - SMMUv3 instance of the nested driver
+ * @common:		Part shared with the other hypervisor drivers
+ * @hw_lock:		Lock to protect SMMU HW (e.g. CMDQ)
+ * @cmdq_host:		Host view of the CMDQ, only q_base, base_dma and llq used
+ * @cmdq_max_shift:	Max shift for the CMDQ probed from HW
+ * @cr0:		Last value of CR0
+ * @cmdq_active:	CMDQEN as acknowledged by the hardware, under hw_lock
+ * @host_ste_cfg:	Host stream table config
+ * @host_ste_base:	Host stream table base
+ * @strtab_dma:		Physical address of the shadow stream table
+ * @strtab_size:	Size of the shadow stream table
+ * @evtq_base:		Host EVTQ_BASE value
+ * @priq_base:		Host PRIQ_BASE value
+ * @evtq_shared:	Whether the EVTQ was shared
+ * @priq_shared:	Whether the PRIQ was shared
+ */
+struct hyp_arm_smmu_v3_nested_device {
+	struct hyp_arm_smmu_v3_device common;
+	u32			hw_lock;
 	struct arm_smmu_queue	cmdq_host;
 	u32			cmdq_max_shift;
 	u32			cr0;
@@ -61,7 +71,6 @@ struct hyp_arm_smmu_v3_device {
 	size_t			strtab_size;
 	u64			host_ste_cfg;
 	u64			host_ste_base;
-	struct arm_smmu_strtab_cfg strtab_cfg;
 	u64			evtq_base;
 	u64			priq_base;
 	bool			evtq_shared;
@@ -92,22 +101,22 @@ static inline void kvm_smmu_unlock(struct hyp_arm_smmu_v3_device *smmu)
 	hyp_spin_unlock(kvm_smmu_get_lock(smmu));
 }
 
-static inline hyp_spinlock_t *kvm_smmu_get_hw_lock(struct hyp_arm_smmu_v3_device *smmu)
+static inline hyp_spinlock_t *kvm_smmu_get_hw_lock(struct hyp_arm_smmu_v3_nested_device *smmu)
 {
 	return (hyp_spinlock_t *)&smmu->hw_lock;
 }
 
-static inline void kvm_smmu_hw_lock_init(struct hyp_arm_smmu_v3_device *smmu)
+static inline void kvm_smmu_hw_lock_init(struct hyp_arm_smmu_v3_nested_device *smmu)
 {
 	hyp_spin_lock_init(kvm_smmu_get_hw_lock(smmu));
 }
 
-static inline void kvm_smmu_hw_lock(struct hyp_arm_smmu_v3_device *smmu)
+static inline void kvm_smmu_hw_lock(struct hyp_arm_smmu_v3_nested_device *smmu)
 {
 	hyp_spin_lock(kvm_smmu_get_hw_lock(smmu));
 }
 
-static inline void kvm_smmu_hw_unlock(struct hyp_arm_smmu_v3_device *smmu)
+static inline void kvm_smmu_hw_unlock(struct hyp_arm_smmu_v3_nested_device *smmu)
 {
 	hyp_spin_unlock(kvm_smmu_get_hw_lock(smmu));
 }
@@ -116,7 +125,7 @@ static inline void kvm_smmu_hw_unlock(struct hyp_arm_smmu_v3_device *smmu)
 extern size_t kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_count);
 #define kvm_hyp_arm_smmu_v3_count kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_count)
 
-extern struct hyp_arm_smmu_v3_device *kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_smmus);
+extern struct hyp_arm_smmu_v3_nested_device *kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_smmus);
 #define kvm_hyp_arm_smmu_v3_smmus kvm_nvhe_sym(kvm_hyp_arm_smmu_v3_smmus)
 
 struct pkvm_iommu_ops;
