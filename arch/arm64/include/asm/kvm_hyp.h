@@ -172,4 +172,9 @@ extern unsigned long kvm_nvhe_sym(hyp_nr_cpus);
 extern unsigned int kvm_nvhe_sym(hyp_gicv3_nr_lr);
 extern bool kvm_nvhe_sym(smccc_trng_available);
 
+#ifdef __KVM_NVHE_HYPERVISOR__
+#undef __init
+#define __init __section(".init.text") __attribute__((patchable_function_entry(0, 0)))
+#endif
+
 #endif /* __ARM64_KVM_HYP_H__ */
