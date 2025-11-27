@@ -39,6 +39,12 @@ static struct hyp_pool iommu_host_pool;
 /* Set by pkvm_iommu_init() once both pools are initialised. */
 static bool iommu_pools_ready;
 
+/*
+ * We support multiple drivers for the host kernel, but only one for the guest,
+ * this can be registered from the driver.
+ */
+static pkvm_handle_t pviommu_drv_id = KVM_IOMMU_MAX_DRV;
+
 int pkvm_iommu_topup(struct kvm_hyp_memcache *host_mc)
 {
 	if (!iommu_pools_ready)
@@ -272,7 +278,7 @@ int pkvm_iommu_register_ops(struct pkvm_iommu_ops *ops, pkvm_handle_t *drv_id)
 	 * Init may require donation which has to be done outside the reg lock.
 	 * The driver spot is already reserved so no race can happen on it.
 	 */
-	ret = ops->init();
+	ret = ops->init(*drv_id);
 	if (ret)
 		return ret;
 
@@ -769,4 +775,10 @@ int pkvm_iommu_iotlb_sync_map(pkvm_handle_t domain_id,
 	ret = pkvm_iommu_ops->iotlb_sync_map(domain, iova, size);
 	domain_put(domain);
 	return ret;
+}
+
+int pkvm_iommu_register_pviommu_drv(pkvm_handle_t drv_id)
+{
+	return cmpxchg_release(&pviommu_drv_id, KVM_IOMMU_MAX_DRV, drv_id) ==
+		KVM_IOMMU_MAX_DRV ? 0 : -EBUSY;
 }

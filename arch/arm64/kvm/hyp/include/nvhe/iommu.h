@@ -22,7 +22,7 @@ struct kvm_hyp_iommu_domain {
 };
 
 struct pkvm_iommu_ops {
-	int (*init)(void);
+	int (*init)(pkvm_handle_t drv_id);
 	/*
 	 * Mirror [start, end) of the host stage-2 with IOMMU_* @prot, where 0
 	 * unmaps. Called with host_mmu.lock held. A range may already be mapped
@@ -141,5 +141,7 @@ void pkvm_iommu_iotlb_gather_add_page(struct kvm_hyp_iommu_domain *domain,
 				      unsigned long iova, size_t size);
 /* For drivers, see the request_hyp_alloc module op */
 int pkvm_iommu_request_hyp_alloc(void);
+
+int pkvm_iommu_register_pviommu_drv(pkvm_handle_t iommu_id);
 
 #endif /* __ARM64_KVM_NVHE_IOMMU_H__ */

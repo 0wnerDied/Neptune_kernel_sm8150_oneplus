@@ -1613,7 +1613,7 @@ static int smmu_init_idmap(void)
 	return 0;
 }
 
-static int smmu_init(void)
+static int smmu_init(pkvm_handle_t drv_id)
 {
 	size_t smmu_arr_size = PAGE_ALIGN(sizeof(*kvm_hyp_arm_smmu_v3_pv_smmus) *
 					  kvm_hyp_arm_smmu_v3_pv_count);
@@ -1646,6 +1646,7 @@ static int smmu_init(void)
 	if (ret)
 		goto out_reclaim_smmu;
 
+	pkvm_iommu_register_pviommu_drv(drv_id);
 	return 0;
 
 out_reclaim_smmu:

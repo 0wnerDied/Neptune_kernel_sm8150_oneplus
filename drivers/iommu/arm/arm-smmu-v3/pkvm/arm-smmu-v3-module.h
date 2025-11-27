@@ -41,6 +41,7 @@ extern const struct pkvm_module_ops *mod_ops;
 #define __pkvm_host_use_dma(x, y)		CALL_FROM_OPS(host_use_dma, x, y)
 #define __pkvm_host_unuse_dma(x, y)		CALL_FROM_OPS(host_unuse_dma, x, y)
 #define hyp_smp_processor_id()			CALL_FROM_OPS(hyp_smp_processor_id)
+#define pkvm_iommu_register_pviommu_drv(x)	CALL_FROM_OPS(iommu_register_pviommu_drv, x)
 
 #endif
 
