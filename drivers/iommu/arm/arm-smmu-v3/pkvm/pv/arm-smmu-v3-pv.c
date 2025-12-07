@@ -19,6 +19,17 @@
 #include "../io-pgtable-arm-hyp.h"
 #include "../arm-smmu-v3-module.h"
 
+#define KVM_SMMU_UNMAPPED_MAX		511
+
+struct kvm_smmu_unmapped {
+	unsigned short ptr;
+	u64 phys[KVM_SMMU_UNMAPPED_MAX];
+	size_t size[KVM_SMMU_UNMAPPED_MAX];
+};
+
+static struct kvm_smmu_unmapped kvm_smmu_deferred_unuse[NR_CPUS];
+#define smmu_this_cpu_ptr(arr)		(&((arr)[hyp_smp_processor_id()]))
+
 #ifdef MODULE
 const struct pkvm_module_ops *mod_ops;
 
@@ -225,15 +236,23 @@ static const struct iommu_flush_ops smmu_tlb_ops = {
 	.tlb_add_page	= smmu_tlb_add_page,
 };
 
+static void smmu_flush_deferred_unuse(struct kvm_smmu_unmapped *unmapped);
 static void smmu_iotlb_sync(struct kvm_hyp_iommu_domain *domain,
 			    struct iommu_iotlb_gather *gather)
 {
-	size_t size;
+	if (gather->pgsize) {
+		size_t size = gather->end - gather->start + 1;
 
-	if (!gather->pgsize)
-		return;
-	size = gather->end - gather->start + 1;
-	smmu_tlb_inv_range(domain, gather->start, size,  gather->pgsize, true);
+		smmu_tlb_inv_range(domain, gather->start, size, gather->pgsize, true);
+	}
+
+	/*
+	 * Drain even with an empty gather: the pages of a freed table are
+	 * queued after tlb_flush_walk() without a gather entry, and a sync
+	 * from smmu_put_pages() resets the gather while pages queued after
+	 * it stay on the list. Both are already invalidated.
+	 */
+	smmu_flush_deferred_unuse(smmu_this_cpu_ptr(kvm_smmu_deferred_unuse));
 }
 
 static int smmu_sync_ste(struct hyp_arm_smmu_v3_device_pv *smmu, __le64 *step, u32 sid)
@@ -356,6 +375,51 @@ static void smmu_free_cd(__le64 *cd_table)
 	pkvm_iommu_free_pages(cd_table);
 }
 
+static void smmu_flush_deferred_unuse(struct kvm_smmu_unmapped *unmapped)
+{
+	while (unmapped->ptr) {
+		unmapped->ptr--;
+		WARN_ON(__pkvm_host_unuse_dma(unmapped->phys[unmapped->ptr],
+					      unmapped->size[unmapped->ptr]));
+	}
+}
+
+/*
+ * Called once the PTE is cleared and its invalidation queued in @gather, not
+ * issued: the page can still be reached through the TLB, so it cannot be
+ * unused from here.
+ * Issuing the invalidation here defeats the point of iotlb_gather and issues
+ * extra commands, hurting performance.
+ * Instead, we keep track of those pages, and unuse them once TLBs are invalidated.
+ */
+static void smmu_put_pages(void *cookie, u64 phys, size_t size, struct iommu_iotlb_gather *gather)
+{
+	struct kvm_smmu_unmapped *unmapped = smmu_this_cpu_ptr(kvm_smmu_deferred_unuse);
+	struct kvm_hyp_iommu_domain *domain = cookie;
+
+	if (unmapped->ptr == KVM_SMMU_UNMAPPED_MAX) {
+		/*
+		 * Invalidate TLBs then flush requests.
+		 * If gather is NULL that means page table is destroyed, and no devices are
+		 * attached so we ignore TLB invalidation.
+		 */
+		if (gather) {
+			smmu_iotlb_sync(domain, gather);
+			iommu_iotlb_gather_init(gather);
+		}
+		smmu_flush_deferred_unuse(unmapped);
+	}
+
+	if (unmapped->ptr &&
+	    (unmapped->phys[unmapped->ptr - 1] + unmapped->size[unmapped->ptr - 1]) == phys) {
+		unmapped->size[unmapped->ptr - 1] += size;
+	} else {
+		unmapped->phys[unmapped->ptr] = phys;
+		unmapped->size[unmapped->ptr] = size;
+		unmapped->ptr++;
+	}
+}
+
 static int smmu_domain_finalise(struct hyp_arm_smmu_v3_device_pv *smmu,
 				struct kvm_hyp_iommu_domain *domain)
 {
@@ -374,6 +438,7 @@ static int smmu_domain_finalise(struct hyp_arm_smmu_v3_device_pv *smmu,
 			.oas = smmu->common.oas,
 			.coherent_walk = smmu->common.features & ARM_SMMU_FEAT_COHERENCY,
 			.tlb = &smmu_tlb_ops,
+			.put_pages = smmu_put_pages,
 		};
 	} else {
 		fmt = ARM_64_LPAE_S2;
@@ -383,6 +448,7 @@ static int smmu_domain_finalise(struct hyp_arm_smmu_v3_device_pv *smmu,
 			.oas = smmu->common.oas,
 			.coherent_walk = smmu->common.features & ARM_SMMU_FEAT_COHERENCY,
 			.tlb = &smmu_tlb_ops,
+			.put_pages = smmu_put_pages,
 		};
 	}
 
@@ -724,19 +790,42 @@ static int smmu_map_pages(struct kvm_hyp_iommu_domain *domain, unsigned long iov
 	if (!IS_ALIGNED(iova | paddr | pgsize, granule))
 		return -EINVAL;
 
-	hyp_spin_lock(&smmu_domain->pgt_lock);
+	/*
+	 * Take the DMA references for one page table of entries at a time.
+	 * The host retries the rest of a map that stopped for a page-table
+	 * page, and the references of that rest are not taken twice.
+	 */
 	while (pgcount) {
-		mapped = 0;
-		ret = pgtable->ops.map_pages(&pgtable->ops, iova, paddr,
-					     pgsize, pgcount, prot, 0, &mapped);
-		pgcount -= mapped / pgsize;
-		*total_mapped += mapped;
-		iova += mapped;
-		paddr += mapped;
+		size_t count = min(pgcount, granule / sizeof(u64));
+		size_t size = count * pgsize, done = 0;
+
+		ret = __pkvm_host_use_dma(paddr, size);
+		if (ret)
+			break;
+
+		hyp_spin_lock(&smmu_domain->pgt_lock);
+		while (done < size) {
+			mapped = 0;
+			ret = pgtable->ops.map_pages(&pgtable->ops, iova + done,
+						     paddr + done, pgsize,
+						     (size - done) / pgsize,
+						     prot, 0, &mapped);
+			done += mapped;
+			if (ret)
+				break;
+		}
+		hyp_spin_unlock(&smmu_domain->pgt_lock);
+
+		if (done != size)
+			WARN_ON(__pkvm_host_unuse_dma(paddr + done, size - done));
+
+		pgcount -= done / pgsize;
+		*total_mapped += done;
+		iova += done;
+		paddr += done;
 		if (ret)
 			break;
 	}
-	hyp_spin_unlock(&smmu_domain->pgt_lock);
 
 	return ret;
 }
@@ -794,6 +883,7 @@ static void smmu_free_domain(struct kvm_hyp_iommu_domain *domain)
 	if (smmu_domain->pgtable)
 		pkvm_free_io_pgtable_ops(&smmu_domain->pgtable->ops);
 
+	smmu_flush_deferred_unuse(smmu_this_cpu_ptr(kvm_smmu_deferred_unuse));
 	hyp_free(smmu_domain);
 }
 

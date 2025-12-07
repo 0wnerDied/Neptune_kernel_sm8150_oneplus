@@ -199,6 +199,11 @@ enum pkvm_smc_handler_ret {
  * @hyp_free:			Free memory allocated from hyp_alloc().
  * @iommu_iotlb_gather_add_page:
  *				Add an IOVA range to an iommu_iotlb_gather.
+ * @host_use_dma:		Check that host memory may be mapped for DMA and
+ *				take a reference on it, which blocks donation and
+ *				sharing until @host_unuse_dma drops it.
+ * @host_unuse_dma:		Drop the @host_use_dma reference, after the pages
+ *				are unmapped and the IOMMU TLBs invalidated.
  */
 struct pkvm_module_ops {
 	int (*create_private_mapping)(phys_addr_t phys, size_t size,
@@ -264,6 +269,8 @@ struct pkvm_module_ops {
 					    struct iommu_iotlb_gather *gather,
 					    unsigned long iova,
 					    size_t size);
+	int (*host_use_dma)(phys_addr_t phys, size_t size);
+	int (*host_unuse_dma)(phys_addr_t phys, size_t size);
 	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);

@@ -17,6 +17,7 @@ extern const struct pkvm_module_ops *mod_ops;
 #undef kvm_flush_dcache_to_poc
 #undef memset
 #undef memcpy
+#undef hyp_smp_processor_id
 
 #define pkvm_iommu_alloc_pages_atomic(x)	CALL_FROM_OPS(iommu_alloc_pages_atomic, x)
 #define pkvm_iommu_free_pages_atomic(x)		CALL_FROM_OPS(iommu_free_pages_atomic, x)
@@ -37,6 +38,9 @@ extern const struct pkvm_module_ops *mod_ops;
 #define pkvm_iommu_request_hyp_alloc()		CALL_FROM_OPS(request_hyp_alloc)
 #define pkvm_iommu_iotlb_gather_add_page(x, y, z, w) \
 	CALL_FROM_OPS(iommu_iotlb_gather_add_page, x, y, z, w)
+#define __pkvm_host_use_dma(x, y)		CALL_FROM_OPS(host_use_dma, x, y)
+#define __pkvm_host_unuse_dma(x, y)		CALL_FROM_OPS(host_unuse_dma, x, y)
+#define hyp_smp_processor_id()			CALL_FROM_OPS(hyp_smp_processor_id)
 
 #endif
 
