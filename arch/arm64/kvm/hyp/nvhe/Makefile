@@ -39,6 +39,7 @@ CFLAGS_REMOVE_trace.nvhe.o := -fpatchable-function-entry=2
 CFLAGS_REMOVE_events.nvhe.o := -fpatchable-function-entry=2
 CFLAGS_REMOVE_ftrace.nvhe.o := -fpatchable-function-entry=2
 CFLAGS_REMOVE_setup.nvhe.o := -fpatchable-function-entry=2
+CFLAGS_REMOVE_stacktrace.nvhe.o := -fpatchable-function-entry=2
 
 obj-y := kvm_nvhe.o
 
