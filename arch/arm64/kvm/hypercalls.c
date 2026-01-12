@@ -281,6 +281,11 @@ int kvm_smccc_call_handler(struct kvm_vcpu *vcpu)
 	gpa_t gpa;
 	uuid_t uuid;
 
+	/* EL2 has taken the page from the guest whatever the filter says */
+	if (func_id == ARM_SMCCC_VENDOR_HYP_KVM_MEM_RELINQUISH_FUNC_ID &&
+	    vcpu_is_protected(vcpu))
+		pkvm_host_reclaim_page(vcpu->kvm, smccc_get_arg1(vcpu));
+
 	action = kvm_smccc_get_action(vcpu, func_id);
 	switch (action) {
 	case KVM_SMCCC_FILTER_HANDLE:
@@ -384,8 +389,6 @@ int kvm_smccc_call_handler(struct kvm_vcpu *vcpu)
 		kvm_ptp_get_time(vcpu, val);
 		break;
 	case ARM_SMCCC_VENDOR_HYP_KVM_MEM_RELINQUISH_FUNC_ID:
-		pkvm_host_reclaim_page(vcpu->kvm, smccc_get_arg1(vcpu));
-		val[0] = SMCCC_RET_SUCCESS;
 		break;
 	case ARM_SMCCC_TRNG_VERSION:
 	case ARM_SMCCC_TRNG_FEATURES:
