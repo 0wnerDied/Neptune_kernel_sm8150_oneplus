@@ -10,6 +10,7 @@
 #include <asm/kvm_hypevents.h>
 #include <asm/kvm_pkvm.h>
 
+#include <nvhe/alloc.h>
 #include <nvhe/iommu.h>
 #include <nvhe/mem_protect.h>
 #include <nvhe/pkvm.h>
@@ -502,4 +503,20 @@ phys_addr_t pkvm_iommu_iova_to_phys(pkvm_handle_t domain_id, unsigned long iova)
 	phys = pkvm_iommu_ops->iova_to_phys(domain, iova);
 	domain_put(domain);
 	return phys;
+}
+
+int pkvm_iommu_request_hyp_alloc(void)
+{
+	struct pkvm_hyp_req *req = this_cpu_ptr(&host_hyp_reqs);
+	u32 nr_pages = hyp_alloc_topup_needed();
+
+	if (!nr_pages)
+		return -ENOENT;
+
+	if (req->type != PKVM_HYP_NO_REQ)
+		return -EBUSY;
+
+	req->type = PKVM_HYP_REQ_HYP_ALLOC;
+	req->mem.nr_pages = nr_pages;
+	return 0;
 }

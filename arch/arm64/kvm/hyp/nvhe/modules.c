@@ -312,6 +312,7 @@ const struct pkvm_module_ops module_ops = {
 	.host_donate_hyp_prot = ___pkvm_host_donate_hyp_prot,
 	.host_donate_hyp_mmio = __pkvm_host_donate_hyp_mmio,
 	.hyp_donate_host_mmio = __pkvm_hyp_donate_host_mmio,
+	.request_hyp_alloc = pkvm_iommu_request_hyp_alloc,
 };
 
 static void *pkvm_module_hyp_va(struct pkvm_el2_module *mod, void *kern_va)

@@ -120,5 +120,7 @@ phys_addr_t pkvm_iommu_iova_to_phys(pkvm_handle_t domain_id, unsigned long iova)
 void pkvm_iommu_iotlb_gather_add_page(struct kvm_hyp_iommu_domain *domain,
 				      struct iommu_iotlb_gather *gather,
 				      unsigned long iova, size_t size);
+/* For drivers, see the request_hyp_alloc module op */
+int pkvm_iommu_request_hyp_alloc(void);
 
 #endif /* __ARM64_KVM_NVHE_IOMMU_H__ */
