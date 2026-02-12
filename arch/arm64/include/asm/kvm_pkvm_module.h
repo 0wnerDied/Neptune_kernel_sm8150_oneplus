@@ -154,6 +154,8 @@ struct pkvm_module_trng_ops {
  *				for pVMs. The @ops.trng_uuid is used to advertise the
  *				identity of TRNG implementation. @ops.trng_rnd64 is used
  *				to generate entropy bits to guest.
+ * @arm_smccc_1_2_smc:		Make an SMCCC v1.2 call to EL3, including processing
+ *				hypervisor exit and entry actions.
  */
 struct pkvm_module_ops {
 	int (*create_private_mapping)(phys_addr_t phys, size_t size,
@@ -197,7 +199,8 @@ struct pkvm_module_ops {
 	int (*unmap_module_pages)(u64 pfn, void *va, u64 nr_pages);
 	int (*hyp_smp_processor_id)(void);
 	int (*register_guest_trng_ops)(const struct pkvm_module_trng_ops *ops);
-
+	void (*arm_smccc_1_2_smc)(struct arm_smccc_1_2_regs *args,
+				  struct arm_smccc_1_2_regs *regs);
 	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);

@@ -5,6 +5,7 @@
 #include <asm/kvm_host.h>
 #include <asm/kvm_pkvm_module.h>
 
+#include <nvhe/arm-smccc.h>
 #include <nvhe/mem_protect.h>
 #include <nvhe/modules.h>
 #include <nvhe/mm.h>
@@ -279,6 +280,7 @@ const struct pkvm_module_ops module_ops = {
 	.memset = __pkvm_module_memset,
 	.hyp_smp_processor_id = __hyp_smp_processor_id,
 	.register_guest_trng_ops = __register_guest_trng_ops,
+	.arm_smccc_1_2_smc = nvhe_arm_smccc_1_2_smc,
 };
 
 int __pkvm_init_module(void *module_init)
