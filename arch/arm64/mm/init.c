@@ -447,8 +447,8 @@ bool cc_platform_has(enum cc_attr attr)
 EXPORT_SYMBOL_GPL(cc_platform_has);
 
 #ifdef CONFIG_EXECMEM
-static u64 module_direct_base __ro_after_init = 0;
-static u64 module_plt_base __ro_after_init = 0;
+u64 module_direct_base __ro_after_init;
+u64 module_plt_base __ro_after_init;
 
 /*
  * Choose a random page-aligned base address for a window of 'size' bytes which
