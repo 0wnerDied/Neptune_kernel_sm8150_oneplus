@@ -742,10 +742,23 @@ static int host_stage2_adjust_range(u64 addr, struct kvm_mem_range *range)
 	return -EINVAL;
 }
 
-int host_stage2_idmap_locked(phys_addr_t addr, u64 size,
-			     enum kvm_pgtable_prot prot)
+static int __host_stage2_idmap_locked(phys_addr_t addr, u64 size, enum kvm_pgtable_prot prot)
 {
 	return host_stage2_try(__host_stage2_idmap, addr, addr + size, prot);
+}
+
+int host_stage2_idmap_locked(phys_addr_t addr, u64 size, enum kvm_pgtable_prot prot)
+{
+	int ret = __host_stage2_idmap_locked(addr, size, prot);
+
+	if (ret)
+		return ret;
+
+	/* The host lost write access: same erratum as an ownership change. */
+	if ((prot & KVM_PGTABLE_PROT_RW) != KVM_PGTABLE_PROT_RW)
+		pkvm_sme_dvmsync_fw_call();
+
+	return 0;
 }
 
 static void __host_update_page_state(phys_addr_t addr, u64 size, enum pkvm_page_state state)
@@ -2177,10 +2190,12 @@ update:
 		ret = host_stage2_set_owner_metadata_locked(addr,
 				nr_pages << PAGE_SHIFT, PKVM_ID_PROTECTED, 0,
 				!!reg, PKVM_MODULE_OWNED_PAGE, update_iommu);
+	} else if (!update_iommu) {
+		/* Fast but not safe, so this path also skips the dvmsync. */
+		ret = __host_stage2_idmap_locked(addr, nr_pages << PAGE_SHIFT, prot);
 	} else {
-		ret = host_stage2_idmap_locked(
-				addr, nr_pages << PAGE_SHIFT, prot);
-		if (!ret && update_iommu) {
+		ret = host_stage2_idmap_locked(addr, nr_pages << PAGE_SHIFT, prot);
+		if (!ret) {
 			ret = WARN_ON(pkvm_iommu_host_stage2_idmap(addr, end,
 								   prot & KVM_PGTABLE_PROT_RWX));
 			pkvm_iommu_host_stage2_idmap_complete(true);
