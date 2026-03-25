@@ -61,17 +61,27 @@ static struct kvm_hyp_iommu_domain pkvm_iommu_domains[KVM_IOMMU_MAX_DOMAINS];
 /* Protects domains in pkvm_iommu_domains */
 static DEFINE_HYP_SPINLOCK(pkvm_iommu_domain_lock);
 
+#define IOMMU_PROT_ALLOWLIST KVM_PGTABLE_PROT_RWX
+
 static inline int pkvm_to_iommu_prot(enum kvm_pgtable_prot prot)
 {
 	int iommu_prot = 0;
+
+	/* We don't understand that, might be dangerous. */
+	WARN_ON((prot & IOMMU_PROT_ALLOWLIST) != prot);
+
+	if (!prot)
+		return 0;
 
 	if (prot & KVM_PGTABLE_PROT_R)
 		iommu_prot |= IOMMU_READ;
 	if (prot & KVM_PGTABLE_PROT_W)
 		iommu_prot |= IOMMU_WRITE;
 
-	/* We don't understand that, might be dangerous. */
-	WARN_ON(prot & ~PKVM_HOST_MEM_PROT);
+	/* KVM_PGTABLE_PROT_UX is irrelevant for DMA operations, ignore it. */
+	if (!(prot & KVM_PGTABLE_PROT_PX))
+		iommu_prot |= IOMMU_NOEXEC;
+
 	return iommu_prot;
 }
 
@@ -100,7 +110,7 @@ static int pkvm_iommu_snapshot_walker(const struct kvm_pgtable_visit_ctx *ctx,
 		prot = IOMMU_READ | IOMMU_WRITE;
 
 	if (!is_memory)
-		prot |= IOMMU_MMIO;
+		prot |= IOMMU_MMIO | IOMMU_NOEXEC;
 
 	return pkvm_iommu_ops->host_stage2_idmap(start, end, prot);
 }
