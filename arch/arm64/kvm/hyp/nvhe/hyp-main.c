@@ -1458,6 +1458,11 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_ownership_selftest,
 	return __pkvm_ownership_selftest(pfn, nr_pages, pgtable_pfn, pgtable_nr_pages);
 }
 
+DEFINE_KVM_HOST_HCALL0(void, __pkvm_late_cpus_finalize)
+{
+	__pkvm_late_cpus_finalize();
+}
+
 DEFINE_KVM_HOST_HCALL0(int, __pkvm_prot_finalize)
 {
 	return __pkvm_prot_finalize();
@@ -1741,6 +1746,7 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_unmap_module_page),
 	HANDLE_FUNC(__pkvm_init_module),
 	HANDLE_FUNC(__pkvm_register_hcall),
+	HANDLE_FUNC(__pkvm_late_cpus_finalize),
 	HANDLE_FUNC(__kvm_timer_set_cntvoff),
 	HANDLE_FUNC(__tracing_load),
 	HANDLE_FUNC(__tracing_unload),

@@ -171,6 +171,7 @@ DECLARE_KVM_HOST_HCALL(int, __pkvm_map_module_page,
 	u64, pfn, void *, va, u64, prot)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_unmap_module_page, u64, pfn, void *, va)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_init_module, void *, module_init)
+DECLARE_KVM_HOST_HCALL0(void, __pkvm_late_cpus_finalize)
 
 DECLARE_KVM_HOST_HCALL0(int, __pkvm_prot_finalize)
 
