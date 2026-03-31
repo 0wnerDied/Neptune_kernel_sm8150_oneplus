@@ -91,6 +91,11 @@ static const struct ptdump_prot_bits stage2_pte_bits[] = {
 		.val	= KVM_PGTABLE_PROT_SW1,
 		.set	= "SW1",
 		.clear	= "   ",
+	}, {
+		.mask	= KVM_INVALID_PTE_TYPE_MASK | PTE_VALID,
+		.val	= (u64)KVM_GUEST_INVALID_PTE_TYPE_MMIO << __bf_shf(KVM_INVALID_PTE_TYPE_MASK),
+		.set	= "MMIO-GUARD",
+		.clear	= "          ",
 	},
 };
 
@@ -321,7 +326,9 @@ static u64 pkvm_ptdump_unpack_pte(struct pkvm_ptdump_log *log)
 		FIELD_PREP(KVM_PTE_LEAF_ATTR_LO_S2_S2AP_W, log->w) |
 		FIELD_PREP(KVM_PTE_LEAF_ATTR_HI_S2_XN, log->xn) |
 		FIELD_PREP(KVM_PTE_TYPE, log->table) |
-		FIELD_PREP(KVM_PGTABLE_PROT_SW0 | KVM_PGTABLE_PROT_SW1, log->page_state);
+		FIELD_PREP(KVM_PGTABLE_PROT_SW0 | KVM_PGTABLE_PROT_SW1, log->page_state) |
+		FIELD_PREP(KVM_INVALID_PTE_TYPE_MASK,
+			   log->mmio_guard ? KVM_GUEST_INVALID_PTE_TYPE_MMIO : 0);
 }
 
 static int pkvm_ptdump_show(struct seq_file *m, void *unused)
