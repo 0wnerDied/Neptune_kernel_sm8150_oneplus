@@ -2474,6 +2474,7 @@ unlock_host:
 int __pkvm_host_reclaim_guest(u64 gfn, u64 nr_pages, struct pkvm_hyp_vm *vm)
 {
 	u64 ipa = hyp_pfn_to_phys(gfn);
+	enum pkvm_page_state state;
 	kvm_pte_t pte;
 	u64 phys;
 	u64 size;
@@ -2490,7 +2491,8 @@ int __pkvm_host_reclaim_guest(u64 gfn, u64 nr_pages, struct pkvm_hyp_vm *vm)
 	if (ret)
 		goto unlock;
 
-	switch ((int)guest_get_page_state(pte, ipa)) {
+	state = guest_get_page_state(pte, ipa);
+	switch ((int)state) {
 	case PKVM_PAGE_OWNED:
 		WARN_ON(__host_check_page_state_range(phys, size, PKVM_NOPAGE));
 		hyp_poison_range(phys, size);
@@ -2502,6 +2504,8 @@ int __pkvm_host_reclaim_guest(u64 gfn, u64 nr_pages, struct pkvm_hyp_vm *vm)
 			ret = -EBUSY;
 			goto unlock;
 		}
+		/* The host is already mapped (guest share): only its page state changes. */
+		__host_update_page_state(phys, size, PKVM_PAGE_OWNED);
 		break;
 	default:
 		ret = -EPERM;
@@ -2510,7 +2514,8 @@ int __pkvm_host_reclaim_guest(u64 gfn, u64 nr_pages, struct pkvm_hyp_vm *vm)
 
 	/* We could avoid TLB inval, it is done per VMID on the finalize path */
 	WARN_ON(kvm_pgtable_stage2_unmap(&vm->pgt, ipa, size));
-	WARN_ON(host_stage2_set_owner_locked(phys, size, PKVM_ID_HOST));
+	if (state == PKVM_PAGE_OWNED)
+		WARN_ON(host_stage2_set_owner_locked(phys, size, PKVM_ID_HOST));
 
 unlock:
 	guest_unlock_component(vm);
