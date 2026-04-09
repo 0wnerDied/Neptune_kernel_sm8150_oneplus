@@ -2090,6 +2090,14 @@ static int __pkvm_pages_to_ppages(const struct kvm_s2_fault_desc *s2fd, u64 gfn,
 
 		page_size = transparent_hugepage_adjust(&page_s2fd, &pfn, &map_gfn);
 
+		/* Stage-1 mapping missing. Skip the page and retry the fault later */
+		if (page_size < 0) {
+			unpin_user_page(page);
+			p++;
+			gfn++;
+			continue;
+		}
+
 		ppage = list_first_entry(&ppage_prealloc, struct pkvm_mapping, list);
 		list_del_init(&ppage->list);
 
