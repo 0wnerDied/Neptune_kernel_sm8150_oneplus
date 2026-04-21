@@ -25,6 +25,23 @@ int ucall_nr_pages_required(u64 page_size)
  */
 static struct ucall_header *ucall_pool;
 
+gpa_t get_ucall_pool_gpa(struct kvm_vm *vm)
+{
+	return addr_gva2gpa(vm, (gva_t)read_guest_global(vm, ucall_pool));
+}
+
+size_t get_ucall_pool_size(struct kvm_vm *vm)
+{
+	return align_up(sizeof(struct ucall_header), max_t(size_t, vm->page_size, getpagesize()));
+}
+
+gpa_t get_ucall_mmio_gpa(struct kvm_vm *vm)
+{
+	struct userspace_mem_region *slot0 = memslot2region(vm, 0);
+
+	return slot0->region.guest_phys_addr + slot0->region.memory_size;
+}
+
 void ucall_init(struct kvm_vm *vm, gpa_t mmio_gpa)
 {
 	struct ucall_header *hdr;
@@ -32,7 +49,7 @@ void ucall_init(struct kvm_vm *vm, gpa_t mmio_gpa)
 	gva_t gva;
 	int i;
 
-	gva = vm_alloc_shared(vm, sizeof(*hdr), KVM_UTIL_MIN_VADDR,
+	gva = vm_alloc_shared(vm, get_ucall_pool_size(vm), KVM_UTIL_MIN_VADDR,
 				MEM_REGION_DATA);
 	hdr = (struct ucall_header *)addr_gva2hva(vm, gva);
 	memset(hdr, 0, sizeof(*hdr));
