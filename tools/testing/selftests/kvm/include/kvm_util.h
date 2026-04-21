@@ -222,6 +222,7 @@ struct vm_shape {
 kvm_static_assert(sizeof(struct vm_shape) == sizeof(u64));
 
 #define VM_TYPE_DEFAULT			0
+#define VM_TYPE_PROTECTED		1
 
 #define VM_SHAPE(__mode)			\
 ({						\
@@ -1170,6 +1171,14 @@ vm_adjust_num_guest_pages(enum vm_guest_mode mode, unsigned int num_guest_pages)
 	typeof(g) _val = val;					\
 								\
 	memcpy(_p, &(_val), sizeof(g));				\
+})
+
+#define read_guest_global(vm, g) ({				\
+	typeof(g) *_p = addr_gva2hva(vm, (gva_t)&(g));		\
+	typeof(g) _val;						\
+								\
+	memcpy(&(_val), _p, sizeof(g));				\
+	_val;							\
 })
 
 void assert_on_unhandled_exception(struct kvm_vcpu *vcpu);
