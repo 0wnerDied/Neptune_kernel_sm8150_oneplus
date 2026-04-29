@@ -164,8 +164,14 @@ static struct hyp_page *__hyp_extract_page(struct hyp_pool *pool,
 
 static void __hyp_put_page(struct hyp_pool *pool, struct hyp_page *p)
 {
-	if (hyp_page_ref_dec_and_test(p)) {
+	if (hyp_refcount_dec(p->refcount) == 1) {
+		/*
+		 * The page is now "pending free". The elevated reference count
+		 * prevents anyone from trying to buddy-merge before we have
+		 * initialised the in-page list_head under the pool lock.
+		 */
 		hyp_spin_lock(&pool->lock);
+		WRITE_ONCE(p->refcount, 0);
 		__hyp_attach_page(pool, p);
 		hyp_spin_unlock(&pool->lock);
 	}

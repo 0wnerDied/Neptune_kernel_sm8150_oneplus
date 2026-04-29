@@ -922,12 +922,14 @@ struct pkvm_hyp_vcpu *init_selftest_vm(void *virt, u64 nr_pages)
 	for (i = 0; i < nr_pages; i++) {
 		if (p[i].refcount)
 			continue;
-		p[i].refcount = 1;
 		if (seeded < min_pages) {
+			/* Popped via hyp_set_page_refcounted(), which needs refcount 0. */
 			push_hyp_memcache(&selftest_vcpu.vcpu.arch.stage2_mc,
 					  hyp_page_to_virt(&p[i]), hyp_virt_to_phys);
 			seeded++;
 		} else {
+			/* hyp_put_page() only frees a page from HYP_PAGE_INIT_REFCOUNT. */
+			p[i].refcount = HYP_PAGE_INIT_REFCOUNT;
 			hyp_put_page(&selftest_vm.pool, hyp_page_to_virt(&p[i]));
 		}
 	}
@@ -942,8 +944,13 @@ void teardown_selftest_vm(void)
 	struct kvm_hyp_memcache *vcpu_mc = &selftest_vcpu.vcpu.arch.stage2_mc;
 	struct kvm_hyp_memcache mc = { 0 };
 
-	while (vcpu_mc->nr_pages)
-		hyp_put_page(&selftest_vm.pool, pop_hyp_memcache(vcpu_mc, hyp_phys_to_virt));
+	while (vcpu_mc->nr_pages) {
+		void *addr = pop_hyp_memcache(vcpu_mc, hyp_phys_to_virt);
+
+		/* Memcache pages sit at refcount 0, as guest_s2_zalloc_page() expects. */
+		hyp_set_page_refcounted(hyp_virt_to_page(addr));
+		hyp_put_page(&selftest_vm.pool, addr);
+	}
 
 	hyp_write_lock(&vm_table_lock);
 	remove_vm_table_entry(selftest_vm.kvm.arch.pkvm.handle);
