@@ -226,12 +226,36 @@ static int psci_system_suspend(u64 func_id, struct kvm_cpu_context *host_ctxt)
 			 __hyp_pa(init_params), 0);
 }
 
+static void pkvm_cpu_context_init(struct kvm_cpu_context *host_ctxt)
+{
+	if (!host_data_test_flag(PKVM_LATE_CPU))
+		return;
+
+	kvm_init_host_cpu_context(host_ctxt);
+	kvm_init_host_debug_data();
+
+	/*
+	 * Sanitised, not local: the condition the EL2 copy of
+	 * finalise_el2_state() cleared this CPU's MPAM traps under.
+	 */
+	if (id_aa64pfr0_mpam(id_aa64pfr0_el1_sys_val) ||
+	    id_aa64pfr1_mpamfrac(id_aa64pfr1_el1_sys_val)) {
+		host_data_set_flag(HAS_MPAM);
+		if (read_sysreg_s(SYS_MPAMIDR_EL1) & MPAMIDR_EL1_HAS_HCR)
+			host_data_set_flag(HAS_MPAM_HCR);
+	}
+
+	host_data_clear_flag(PKVM_LATE_CPU);
+}
+
 static void __noreturn __kvm_host_psci_cpu_entry(unsigned long pc, unsigned long r0)
 {
 	struct kvm_cpu_context *host_ctxt = host_data_ptr(host_ctxt);
 
 	trace_hyp_enter(host_ctxt, HYP_REASON_PSCI);
 	__pkvm_unmask_serror();
+
+	pkvm_cpu_context_init(host_ctxt);
 
 	cpu_reg(host_ctxt, 0) = r0;
 	write_sysreg_el2(pc, SYS_ELR);
