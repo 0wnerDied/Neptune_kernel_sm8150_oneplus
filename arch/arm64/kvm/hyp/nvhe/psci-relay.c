@@ -257,6 +257,9 @@ static void __noreturn __kvm_host_psci_cpu_entry(unsigned long pc, unsigned long
 
 	pkvm_cpu_context_init(host_ctxt);
 
+	if (static_branch_unlikely(&kvm_vgic_global_state.gicv3_cpuif))
+		__vgic_v3_init_lrs();
+
 	cpu_reg(host_ctxt, 0) = r0;
 	write_sysreg_el2(pc, SYS_ELR);
 
