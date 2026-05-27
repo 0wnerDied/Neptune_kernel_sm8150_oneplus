@@ -1270,7 +1270,7 @@ int __pkvm_reclaim_dying_guest(pkvm_handle_t handle, u64 gfn, u64 nr_pages)
 	if (!hyp_vm)
 		return ret;
 
-	if (hyp_vm->kvm.arch.pkvm.is_dying)
+	if (hyp_vm->kvm.arch.pkvm.is_dying == PROTECTED_VM_DEAD)
 		ret = __pkvm_host_reclaim_guest(gfn, nr_pages, hyp_vm);
 
 	put_pkvm_hyp_vm(hyp_vm);
@@ -1302,7 +1302,22 @@ int __pkvm_start_teardown_vm(pkvm_handle_t handle)
 		goto unlock;
 	}
 
-	hyp_vm->kvm.arch.pkvm.is_dying = true;
+	hyp_vm->kvm.arch.pkvm.is_dying = PROTECTED_VM_DYING;
+	hyp_write_unlock(&vm_table_lock);
+
+	/*
+	 * vCPUs are quiescent, but assigned devices may still be issuing DMA
+	 * via the guest's SMMU domains. Block DMA and tear down guest IOMMU
+	 * translations *before* allowing __pkvm_host_reclaim_guest() to hand
+	 * OWNED pages (which may still carry a DMA hyp_page->refcount) back
+	 * to the host.
+	 */
+	pkvm_devices_teardown(hyp_vm);
+	pkvm_pviommu_teardown(hyp_vm);
+
+	hyp_write_lock(&vm_table_lock);
+	hyp_vm->kvm.arch.pkvm.is_dying = PROTECTED_VM_DEAD;
+
 unlock:
 	hyp_write_unlock(&vm_table_lock);
 
@@ -1319,7 +1334,7 @@ int __pkvm_finalize_teardown_vm(pkvm_handle_t handle)
 
 	hyp_write_lock(&vm_table_lock);
 	hyp_vm = get_pkvm_unref_hyp_vm_locked(handle);
-	if (!hyp_vm || !hyp_vm->kvm.arch.pkvm.is_dying) {
+	if (!hyp_vm || (hyp_vm->kvm.arch.pkvm.is_dying != PROTECTED_VM_DEAD)) {
 		err = -EINVAL;
 		goto err_unlock;
 	}
@@ -1336,10 +1351,6 @@ int __pkvm_finalize_teardown_vm(pkvm_handle_t handle)
 		err = kvm_dying_guest_reclaim_ffa_resources(hyp_vm);
 	} while (err == -EAGAIN);
 	WARN_ON(err);
-
-	pkvm_devices_teardown(hyp_vm);
-
-	pkvm_pviommu_teardown(hyp_vm);
 
 	/*
 	 * At this point all page tables are destroyed and should be pushed to the pool
