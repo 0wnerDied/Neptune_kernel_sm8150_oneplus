@@ -596,9 +596,9 @@ static void unpin_host_vcpus(struct pkvm_hyp_vcpu *hyp_vcpus[],
 	}
 }
 
-static void init_pkvm_hyp_vm(struct kvm *host_kvm, struct pkvm_hyp_vm *hyp_vm,
-			     unsigned int nr_vcpus, pkvm_handle_t handle,
-			     u64 vtcr)
+static int init_pkvm_hyp_vm(struct kvm *host_kvm, struct pkvm_hyp_vm *hyp_vm,
+			    unsigned int nr_vcpus, pkvm_handle_t handle,
+			    u64 vtcr)
 {
 	struct kvm_s2_mmu *mmu = &hyp_vm->kvm.arch.mmu;
 	u64 pvmfw_load_addr = PVMFW_INVALID_LOAD_ADDR;
@@ -613,8 +613,11 @@ static void init_pkvm_hyp_vm(struct kvm *host_kvm, struct pkvm_hyp_vm *hyp_vm,
 	else
 		hyp_vm->kvm.arch.vm_flavor = VM_PKVM;
 
-	if (kvm_vm_is_protected(&hyp_vm->kvm))
+	if (kvm_vm_is_protected(&hyp_vm->kvm)) {
 		pvmfw_load_addr = READ_ONCE(host_kvm->arch.pkvm.pvmfw_load_addr);
+		if ((pvmfw_load_addr != PVMFW_INVALID_LOAD_ADDR) && !PAGE_ALIGNED(pvmfw_load_addr))
+			return -EINVAL;
+	}
 	hyp_vm->kvm.arch.pkvm.pvmfw_load_addr = pvmfw_load_addr;
 
 	hyp_vm->kvm.arch.pkvm.smc_forwarded = READ_ONCE(host_kvm->arch.pkvm.smc_forwarded);
@@ -629,6 +632,8 @@ static void init_pkvm_hyp_vm(struct kvm *host_kvm, struct pkvm_hyp_vm *hyp_vm,
 	mmu->arch = &hyp_vm->kvm.arch;
 	mmu->pgt = &hyp_vm->pgt;
 	INIT_LIST_HEAD(&hyp_vm->ffa_buf.xfer_list);
+
+	return 0;
 }
 
 static int pkvm_vcpu_init_sve(struct pkvm_hyp_vcpu *hyp_vcpu, struct kvm_vcpu *host_vcpu)
@@ -1126,7 +1131,9 @@ int __pkvm_init_vm(struct kvm *host_kvm, void __kern *pgd_hva)
 	if (!pgd)
 		goto err_free_hyp_vm;
 
-	init_pkvm_hyp_vm(host_kvm, hyp_vm, nr_vcpus, handle, vtcr);
+	ret = init_pkvm_hyp_vm(host_kvm, hyp_vm, nr_vcpus, handle, vtcr);
+	if (ret)
+		goto err_remove_mappings;
 
 	ret = kvm_guest_prepare_stage2(hyp_vm, pgd);
 	if (ret)
