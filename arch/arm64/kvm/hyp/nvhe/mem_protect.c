@@ -1010,7 +1010,12 @@ static void (*illegal_abt_notifier)(struct user_pt_regs *regs);
 
 int __pkvm_register_illegal_abt_notifier(void (*cb)(struct user_pt_regs *))
 {
-	return cmpxchg(&illegal_abt_notifier, NULL, cb) ? -EBUSY : 0;
+	/*
+	 * Paired with smp_load_acquire(&illegal_abt_notifier) in
+	 * host_inject_mem_abort(). Ensure the module's stores before
+	 * registration are observed before the callback runs.
+	 */
+	return cmpxchg_release(&illegal_abt_notifier, NULL, cb) ? -EBUSY : 0;
 }
 
 static void host_inject_mem_abort(struct kvm_cpu_context *host_ctxt)
@@ -1020,7 +1025,8 @@ static void host_inject_mem_abort(struct kvm_cpu_context *host_ctxt)
 	esr = read_sysreg_el2(SYS_ESR);
 	spsr = read_sysreg_el2(SYS_SPSR);
 
-	if (READ_ONCE(illegal_abt_notifier))
+	/* Acquire the callback published by __pkvm_register_illegal_abt_notifier(). */
+	if (smp_load_acquire(&illegal_abt_notifier))
 		illegal_abt_notifier(&host_ctxt->regs);
 
 	/* Repaint the ESR to report a same-level fault if taken from EL1 */
