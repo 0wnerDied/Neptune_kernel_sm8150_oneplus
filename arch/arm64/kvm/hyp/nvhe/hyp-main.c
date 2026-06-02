@@ -123,7 +123,12 @@ int __pkvm_register_host_smc_handler(bool (*cb)(struct user_pt_regs *))
 
 int __pkvm_register_default_trap_handler(bool (*cb)(struct user_pt_regs *))
 {
-	return cmpxchg(&default_trap_handler, NULL, cb) ? -EBUSY : 0;
+	/*
+	 * Paired with smp_load_acquire(&default_trap_handler) in
+	 * handle_trap(). Ensure the module's stores before registration are
+	 * observed before the handler runs.
+	 */
+	return cmpxchg_release(&default_trap_handler, NULL, cb) ? -EBUSY : 0;
 }
 
 void __pkvm_unmask_serror(void)
@@ -1968,7 +1973,9 @@ void handle_trap(struct kvm_cpu_context *host_ctxt)
 			break;
 		fallthrough;
 	default:
-		BUG_ON(!READ_ONCE(default_trap_handler) || !default_trap_handler(&host_ctxt->regs));
+		/* Acquire the handler published by __pkvm_register_default_trap_handler(). */
+		BUG_ON(!smp_load_acquire(&default_trap_handler) ||
+		       !default_trap_handler(&host_ctxt->regs));
 	}
 
 	__pkvm_mask_serror();
