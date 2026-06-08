@@ -15,6 +15,7 @@
 #include <nvhe/arm-smccc.h>
 #include <nvhe/mem_protect.h>
 #include <nvhe/memory.h>
+#include <nvhe/mm.h>
 #include <nvhe/modules.h>
 #include <nvhe/pkvm.h>
 #include <nvhe/trap_handler.h>
@@ -226,7 +227,24 @@ static int psci_system_suspend(u64 func_id, struct kvm_cpu_context *host_ctxt)
 			 __hyp_pa(init_params), 0);
 }
 
-static void pkvm_cpu_context_init(struct kvm_cpu_context *host_ctxt)
+static void psci_relax_late_cpu_vector(void)
+{
+	u64 pfr0;
+	u8 csv2;
+
+	pfr0 = read_sysreg_s(SYS_ID_AA64PFR0_EL1);
+	csv2 = cpuid_feature_extract_unsigned_field(pfr0, ID_AA64PFR0_EL1_CSV2_SHIFT);
+	if (csv2 >= ID_AA64PFR0_EL1_CSV2_CSV2_3) {
+		pkvm_cpu_set_vector(HYP_VECTOR_DIRECT);
+	} else if (csv2) {
+		u64 mmfr1 = read_sysreg_s(SYS_ID_AA64MMFR1_EL1);
+
+		if (cpuid_feature_extract_unsigned_field(mmfr1, ID_AA64MMFR1_EL1_ECBHB_SHIFT))
+			pkvm_cpu_set_vector(HYP_VECTOR_DIRECT);
+	}
+}
+
+static void psci_handle_late_cpu(struct kvm_cpu_context *host_ctxt)
 {
 	if (!host_data_test_flag(PKVM_LATE_CPU))
 		return;
@@ -244,6 +262,7 @@ static void pkvm_cpu_context_init(struct kvm_cpu_context *host_ctxt)
 		if (read_sysreg_s(SYS_MPAMIDR_EL1) & MPAMIDR_EL1_HAS_HCR)
 			host_data_set_flag(HAS_MPAM_HCR);
 	}
+	psci_relax_late_cpu_vector();
 
 	host_data_clear_flag(PKVM_LATE_CPU);
 }
@@ -255,7 +274,7 @@ static void __noreturn __kvm_host_psci_cpu_entry(unsigned long pc, unsigned long
 	trace_hyp_enter(host_ctxt, HYP_REASON_PSCI);
 	__pkvm_unmask_serror();
 
-	pkvm_cpu_context_init(host_ctxt);
+	psci_handle_late_cpu(host_ctxt);
 
 	if (static_branch_unlikely(&kvm_vgic_global_state.gicv3_cpuif))
 		__vgic_v3_init_lrs();
