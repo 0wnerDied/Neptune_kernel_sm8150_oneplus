@@ -227,9 +227,6 @@ void __init kvm_hyp_reserve(void)
 	hyp_mem_pages += hyp_ffa_proxy_pages();
 	hyp_mem_pages += pkvm_iommu_pages();
 
-	if (static_branch_unlikely(&kvm_ffa_unmap_on_lend))
-		hyp_mem_pages += KVM_FFA_SPM_HANDLE_NR_PAGES;
-
 	hyp_mem_size = hyp_mem_pages * PAGE_SIZE;
 
 	/*
