@@ -1015,7 +1015,7 @@ void pkvm_host_reclaim_page(struct kvm *kvm, phys_addr_t ipa)
 {
 	struct kvm_pgtable *pgt = kvm->arch.mmu.pgt;
 	struct pkvm_mapping *mapping = NULL;
-	struct mm_struct *mm = current->mm;
+	struct mm_struct *mm = kvm->mm;
 	struct page *page;
 
 	write_lock(&kvm->mmu_lock);
