@@ -1455,6 +1455,13 @@ int __pkvm_load_el2_module(struct module *this, unsigned long *token)
 	kvm_apply_hyp_module_relocations(start, hyp_va, mod->relocs, endrel);
 
 	/*
+	 * The relocations were written through the EL1 mapping; make them
+	 * visible to instruction fetch at EL2 before the module init runs.
+	 */
+	sync_icache_aliases((unsigned long)mod->text.start,
+			    (unsigned long)mod->text.end);
+
+	/*
 	 * Sadly we have also to disable kmemleak for EL1 sections: we can't
 	 * reset created scan area and therefore we can't create a finer grain
 	 * scan excluding only EL2 sections.
