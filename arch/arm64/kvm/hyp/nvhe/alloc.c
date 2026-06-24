@@ -34,6 +34,9 @@
  * @prev:       offset from this chunk header to the previous one.
  * @__unmapped: Internal field containing the offset to the unmapped page
  *              boundary, multiplexed with the allocation state flag.
+ * @alloc_size: Size in bytes of a used chunk's data, recorded at allocation so
+ *              it can be recovered from a data pointer alone (for accounting),
+ *              independent of the chunk's position in the list.
  * @hash:       Hash computed over the chunk header.
  * @data:       Chunk payload.
  */
@@ -42,8 +45,9 @@ struct chunk_hdr {
 	u32			prev;
 #define USED_BIT_MASK		1U
 	u32			__unmapped;
+	u32			alloc_size;
 	u32			hash;
-	char			data[];
+	char			data[] __aligned(MIN_ALLOC_SIZE);
 } __aligned(MIN_ALLOC_SIZE);
 
 /*
@@ -80,10 +84,11 @@ static u32 chunk_hash_compute(const struct chunk_hdr *chunk)
 {
 	u32 hash = 0;
 
-	BUILD_BUG_ON(sizeof(*chunk) != 16);
+	BUILD_BUG_ON(sizeof(*chunk) != 32);
 
 	hash ^= hash_64(*(const u64 *)chunk, 32);
 	hash ^= hash_32(chunk->__unmapped, 32);
+	hash ^= hash_32(chunk->alloc_size, 32);
 	return hash;
 }
 
@@ -484,10 +489,12 @@ static struct chunk_hdr *hyp_allocator_create_chunk(struct hyp_allocator *alloca
 		return ERR_PTR(ret);
 
 	memset(chunk, 0, sizeof(*chunk));
-	if (used)
+	if (used) {
 		chunk_set_used(chunk);
-	else
+		chunk->alloc_size = end - chunk_data(chunk);
+	} else {
 		chunk_set_unused(chunk);
+	}
 
 	/* First chunk, first allocation */
 	if (!prev) {
@@ -631,6 +638,7 @@ static struct chunk_hdr *hyp_allocator_reuse_chunk(struct hyp_allocator *allocat
 			hyp_allocator_create_chunk(allocator, chunk, split, split_end, false)));
 
 	chunk_set_used(chunk);
+	chunk->alloc_size = size;
 	chunk_set_hash(chunk);
 
 	return chunk;
