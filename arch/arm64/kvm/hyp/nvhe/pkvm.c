@@ -1065,19 +1065,21 @@ static int register_hyp_vcpu(struct pkvm_hyp_vm *hyp_vm,
 
 int __pkvm_init_vcpu(pkvm_handle_t handle, struct kvm_vcpu *host_vcpu)
 {
-	struct pkvm_hyp_vcpu *hyp_vcpu;
+	struct pkvm_hyp_vcpu *hyp_vcpu = NULL;
 	struct pkvm_hyp_vm *hyp_vm;
 	int ret;
-
-	hyp_vcpu = hyp_alloc(sizeof(*hyp_vcpu));
-	if (!hyp_vcpu)
-		return hyp_alloc_errno();
 
 	hyp_write_lock(&vm_table_lock);
 
 	hyp_vm = get_vm_by_handle(handle);
 	if (!hyp_vm) {
 		ret = -ENOENT;
+		goto unlock;
+	}
+
+	hyp_vcpu = hyp_alloc(sizeof(*hyp_vcpu));
+	if (!hyp_vcpu) {
+		ret = hyp_alloc_errno();
 		goto unlock;
 	}
 
