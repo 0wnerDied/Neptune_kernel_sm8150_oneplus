@@ -1205,7 +1205,13 @@ int __pkvm_handle_vcpu_req(struct kvm_vcpu *vcpu)
 #ifdef CONFIG_MODULES
 static int __init early_pkvm_enable_modules(char *arg)
 {
-	kvm_nvhe_sym(__pkvm_modules_enabled) = true;
+	extern unsigned long kvm_nvhe_sym(pkvm_priv_hcall_limit);
+
+	/*
+	 * Lower the privileged-hcall limit to admit the module-loading HVCs. It
+	 * is moved back to MIN_PKVM in __pkvm_close_module_registration().
+	 */
+	kvm_nvhe_sym(pkvm_priv_hcall_limit) = __KVM_HOST_SMCCC_FUNC___pkvm_alloc_module_va;
 
 	return 0;
 }

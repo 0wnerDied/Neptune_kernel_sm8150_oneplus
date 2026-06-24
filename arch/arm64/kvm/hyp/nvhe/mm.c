@@ -169,8 +169,7 @@ void *__pkvm_alloc_module_va(u64 nr_pages)
 {
 	unsigned long addr = 0;
 
-	if (pkvm_modules_enabled())
-		pkvm_alloc_private_va_range(nr_pages << PAGE_SHIFT, &addr);
+	pkvm_alloc_private_va_range(nr_pages << PAGE_SHIFT, &addr);
 
 	return (void *)addr;
 }
@@ -178,9 +177,6 @@ void *__pkvm_alloc_module_va(u64 nr_pages)
 int __pkvm_map_module_page(u64 pfn, void *va, enum kvm_pgtable_prot prot)
 {
 	int ret;
-
-	if (!pkvm_modules_enabled())
-		return -EACCES;
 
 	ret = __pkvm_host_donate_hyp(pfn, 1);
 	if (ret)
@@ -197,10 +193,8 @@ int __pkvm_map_module_page(u64 pfn, void *va, enum kvm_pgtable_prot prot)
 
 void __pkvm_unmap_module_page(u64 pfn, void *va)
 {
-	if (pkvm_modules_enabled()) {
-		WARN_ON(__pkvm_hyp_donate_host(pfn, 1));
-		pkvm_remove_mappings(va, va + PAGE_SIZE);
-	}
+	WARN_ON(__pkvm_hyp_donate_host(pfn, 1));
+	pkvm_remove_mappings(va, va + PAGE_SIZE);
 }
 
 int pkvm_create_mappings_locked(void *from, void *to, enum kvm_pgtable_prot prot)

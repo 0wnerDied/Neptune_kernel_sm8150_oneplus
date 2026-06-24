@@ -17,13 +17,6 @@ static void __kvm_flush_dcache_to_poc(void *addr, size_t size)
 	kvm_flush_dcache_to_poc((unsigned long)addr, (unsigned long)size);
 }
 
-bool __pkvm_modules_enabled __ro_after_init;
-
-bool pkvm_modules_enabled(void)
-{
-	return __pkvm_modules_enabled;
-}
-
 static void __update_hcr_el2(unsigned long set_mask, unsigned long clear_mask)
 {
 	struct kvm_nvhe_init_params *params = this_cpu_ptr(&kvm_init_params);
@@ -53,9 +46,6 @@ static void *__pkvm_linear_map_early(phys_addr_t phys, size_t size, enum kvm_pgt
 	if (!PAGE_ALIGNED(phys) || !PAGE_ALIGNED(size))
 		return NULL;
 
-	if (!__pkvm_modules_enabled)
-		return NULL;
-
 	addr = __hyp_va(phys);
 	ret = pkvm_create_mappings(addr, addr + size, prot);
 	if (ret)
@@ -74,8 +64,6 @@ static void __pkvm_linear_unmap_early(void *addr, size_t size)
 
 int __pkvm_close_module_registration(void)
 {
-	int ret;
-
 	/*
 	 * Page ownership tracking might go out of sync if there are stale
 	 * entries in pKVM's linear map range, so they must really be gone by
@@ -83,15 +71,8 @@ int __pkvm_close_module_registration(void)
 	 */
 	WARN_ON(atomic_read(&early_lm_pages));
 
-	ret = __pkvm_modules_enabled ? 0 : -EACCES;
-	if (!ret) {
-		void *addr = hyp_fixmap_map(__hyp_pa(&__pkvm_modules_enabled));
-		*(bool *)addr = false;
-		hyp_fixmap_unmap();
-	}
-
 	/* The fuse is blown! No way back until reset */
-	return ret;
+	return reset_pkvm_priv_hcall_limit();
 }
 
 static int __pkvm_module_host_share_hyp(u64 pfn)
@@ -149,9 +130,6 @@ int __pkvm_init_module(void *module_init)
 {
 	int (*do_module_init)(const struct pkvm_module_ops *ops) = module_init;
 
-	if (!pkvm_modules_enabled())
-		return -EACCES;
-
 	return do_module_init(&module_ops);
 }
 
@@ -200,9 +178,6 @@ int __pkvm_register_hcall(unsigned long hvn_hyp_va)
 {
 	dyn_hcall_t hfn = (void *)hvn_hyp_va;
 	int reserved_id, ret;
-
-	if (!pkvm_modules_enabled())
-		return -EACCES;
 
 	hyp_spin_lock(&dyn_hcall_lock);
 

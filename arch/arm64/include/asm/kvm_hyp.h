@@ -171,6 +171,4 @@ extern unsigned int kvm_nvhe_sym(kvm_host_sve_max_vl);
 extern unsigned long kvm_nvhe_sym(hyp_nr_cpus);
 extern unsigned int kvm_nvhe_sym(hyp_gicv3_nr_lr);
 
-extern bool kvm_nvhe_sym(__pkvm_modules_enabled);
-
 #endif /* __ARM64_KVM_HYP_H__ */

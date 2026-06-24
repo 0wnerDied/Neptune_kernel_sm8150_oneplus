@@ -1680,6 +1680,8 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_map_module_page),
 	HANDLE_FUNC(__pkvm_unmap_module_page),
 	HANDLE_FUNC(__pkvm_init_module),
+	HANDLE_FUNC(__pkvm_register_hcall),
+	HANDLE_FUNC(__pkvm_close_module_registration),
 	HANDLE_FUNC(__kvm_timer_set_cntvoff),
 	HANDLE_FUNC(__tracing_load),
 	HANDLE_FUNC(__tracing_unload),
@@ -1725,9 +1727,31 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_vcpu_put),
 	HANDLE_FUNC(__pkvm_vcpu_sync_state),
 	HANDLE_FUNC(__pkvm_tlb_flush_vmid),
-	HANDLE_FUNC(__pkvm_register_hcall),
-	HANDLE_FUNC(__pkvm_close_module_registration),
 };
+
+/*
+ * Lower bound of the hcall band a finalised (de-privileged) host may call:
+ * id < pkvm_priv_hcall_limit is rejected once pKVM has finalised. Defaults to
+ * MIN_PKVM, so the early privileged band is locked at finalisation (the base's
+ * three-band model). early_pkvm_enable_modules() lowers it to
+ * __pkvm_alloc_module_va to keep the module-loading hcalls callable across
+ * finalisation, until __pkvm_close_module_registration() resets it.
+ */
+unsigned long pkvm_priv_hcall_limit __ro_after_init = __KVM_HOST_SMCCC_FUNC_MIN_PKVM;
+
+int reset_pkvm_priv_hcall_limit(void)
+{
+	unsigned long *addr;
+
+	if (pkvm_priv_hcall_limit == __KVM_HOST_SMCCC_FUNC_MIN_PKVM)
+		return -EACCES;
+
+	addr = hyp_fixmap_map(__hyp_pa(&pkvm_priv_hcall_limit));
+	*addr = __KVM_HOST_SMCCC_FUNC_MIN_PKVM;
+	hyp_fixmap_unmap();
+
+	return 0;
+}
 
 static void handle_host_hcall(struct kvm_cpu_context *host_ctxt)
 {
@@ -1751,7 +1775,7 @@ static void handle_host_hcall(struct kvm_cpu_context *host_ctxt)
 	 * returns -EPERM after the first call for a given CPU.
 	 */
 	if (static_branch_unlikely(&kvm_protected_mode_initialized)) {
-		hcall_min = __KVM_HOST_SMCCC_FUNC_MIN_PKVM;
+		hcall_min = pkvm_priv_hcall_limit;
 	} else {
 		hcall_max = __KVM_HOST_SMCCC_FUNC_PKVM_ONLY;
 	}
