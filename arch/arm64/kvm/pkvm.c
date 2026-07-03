@@ -1304,6 +1304,9 @@ static int pkvm_handle_hyp_req(struct pkvm_hyp_req *req, struct kvm_vcpu *vcpu)
 
 		ret = pkvm_hyp_req_handle_split(vcpu, req->split.gfn, req->split.nr_pages);
 		break;
+	case PKVM_HYP_REQ_VCPU_MEMCACHE:
+		ret = topup_hyp_memcache(&vcpu->arch.stage2_mc, req->mem.nr_pages);
+		break;
 	}
 
 	trace_kvm_handle_pkvm_hyp_req(req, ret);
