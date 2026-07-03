@@ -837,9 +837,19 @@ static int ffa_guest_share_ranges(struct ffa_mem_region_addr_range *ranges,
 			}
 
 			ret = __pkvm_guest_share_ffa_page(vcpu, ipa, &pa);
-			/* The guest replays the HVC once the host has split the block holding ipa. */
-			if (ret == -E2BIG)
+			/*
+			 * The guest replays the HVC once the host has mapped ipa
+			 * (-ENOENT, faked as a data abort) or split the block
+			 * holding it (-E2BIG).
+			 */
+			switch (ret) {
+			case -ENOENT:
+				*exit_code = __pkvm_memshare_page_req(&vcpu->vcpu, ipa);
+				break;
+			case -E2BIG:
 				*exit_code = pkvm_request_split(vcpu, hyp_phys_to_pfn(ipa), 1);
+				break;
+			}
 			if (ret)
 				goto unshare;
 
@@ -1971,8 +1981,8 @@ bool kvm_guest_ffa_handler(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_code)
 		ret = do_ffa_mem_xfer(FFA_FN64_MEM_SHARE, &res, ctxt, hyp_vcpu, exit_code);
 		if (!ret)
 			goto out_guest;
-		/* Split armed and ELR rewound: the host acts, the guest retries. */
-		if (ret == -E2BIG)
+		/* Request armed and ELR rewound: the host acts, the guest retries. */
+		if (ret == -ENOENT || ret == -E2BIG)
 			return false;
 		break;
 	case FFA_MEM_LEND:
@@ -1980,8 +1990,8 @@ bool kvm_guest_ffa_handler(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_code)
 		ret = do_ffa_mem_xfer(FFA_FN64_MEM_LEND, &res, ctxt, hyp_vcpu, exit_code);
 		if (!ret)
 			goto out_guest;
-		/* Split armed and ELR rewound: the host acts, the guest retries. */
-		if (ret == -E2BIG)
+		/* Request armed and ELR rewound: the host acts, the guest retries. */
+		if (ret == -ENOENT || ret == -E2BIG)
 			return false;
 		break;
 	case FFA_ID_GET:
