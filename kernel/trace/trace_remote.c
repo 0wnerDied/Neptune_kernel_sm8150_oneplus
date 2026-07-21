@@ -43,6 +43,24 @@ struct trace_remote_iterator {
 	enum tri_type			type;
 };
 
+struct remote_event_array {
+	struct remote_event	*events;
+	unsigned long		nr_events;
+};
+
+#define for_each_remote_event_array(_remote, _arr)				\
+	for ((_arr) = (_remote)->event_arrays;					\
+	     (_arr) < (_remote)->event_arrays + (_remote)->nr_event_arrays;	\
+	     (_arr)++)
+
+#define for_each_remote_event(_remote, _evt)					\
+	for (struct remote_event_array *__arr = (_remote)->event_arrays;	\
+	     __arr < (_remote)->event_arrays + (_remote)->nr_event_arrays;	\
+	     __arr++)								\
+		for ((_evt) = __arr->events;					\
+		     (_evt) < __arr->events + __arr->nr_events;			\
+		     (_evt)++)
+
 struct trace_remote {
 	struct list_head		node;
 	struct trace_remote_callbacks	*cbs;
@@ -53,8 +71,8 @@ struct trace_remote {
 	struct dentry			*dentry;
 	struct eventfs_inode		*eventfs_root;
 	struct eventfs_inode		*eventfs_subdir;
-	struct remote_event		*events;
-	unsigned long			nr_events;
+	struct remote_event_array	*event_arrays;
+	unsigned int			nr_event_arrays;
 	unsigned long			trace_buffer_size;
 	struct ring_buffer_remote	rb_remote;
 	struct mutex			lock;
@@ -215,13 +233,16 @@ static int trace_remote_tracefs_open(struct inode *inode, struct file *filp)
 
 	/* i_private is either a struct trace_remote or a struct remote_event */
 	list_for_each_entry(r, &trace_remotes, node) {
+		struct remote_event_array *arr;
+
 		if (r == i_private)
 			return 0;
-		if (!r->events)
-			continue;
-		if (i_private >= (void *)r->events &&
-		    i_private < (void *)(r->events + r->nr_events))
-			return 0;
+
+		for_each_remote_event_array(r, arr) {
+			if (i_private >= (void *)arr->events &&
+			    i_private < (void *)(arr->events + arr->nr_events))
+				return 0;
+		}
 	}
 
 	return -ENODEV;
@@ -1695,8 +1716,9 @@ static ssize_t remote_events_dir_enable_write(struct file *filp, const char __us
 					      size_t count, loff_t *ppos)
 {
 	struct trace_remote *remote = file_inode(filp)->i_private;
+	struct remote_event *evt;
 	bool enable;
-	int i, ret;
+	int ret;
 
 	ret = kstrtobool_from_user(ubuf, count, &enable);
 	if (ret)
@@ -1704,11 +1726,9 @@ static ssize_t remote_events_dir_enable_write(struct file *filp, const char __us
 
 	guard(mutex)(&remote->lock);
 
-	for (i = 0; i < remote->nr_events; i++) {
-		struct remote_event *evt = &remote->events[i];
-		int eret;
+	for_each_remote_event(remote, evt) {
+		int eret = trace_remote_enable_event(remote, evt, enable);
 
-		eret = trace_remote_enable_event(remote, evt, enable);
 		/*
 		 * Save the first error and return that. Some events
 		 * may still have been enabled, but let the user
@@ -1730,21 +1750,20 @@ static ssize_t remote_events_dir_enable_read(struct file *filp, char __user *ubu
 	struct trace_remote *remote = file_inode(filp)->i_private;
 	const char enabled_char[] = {'0', '1', 'X'};
 	char enabled_str[] = " \n";
-	int i, enabled = -1;
+	struct remote_event *evt;
+	int enabled = -1;
 
 	guard(mutex)(&remote->lock);
 
-	for (i = 0; i < remote->nr_events; i++) {
-		struct remote_event *evt = &remote->events[i];
-
+	for_each_remote_event(remote, evt) {
 		if (enabled == -1) {
 			enabled = evt->enabled;
 		} else if (enabled != evt->enabled) {
 			enabled = 2;
-			break;
+			goto done;
 		}
 	}
-
+done:
 	enabled_str[0] = enabled_char[enabled == -1 ? 0 : enabled];
 
 	return simple_read_from_buffer(ubuf, cnt, ppos, enabled_str, 2);
@@ -1889,9 +1908,12 @@ static int trace_remote_init_eventfs(const char *remote_name, struct trace_remot
 	return 0;
 }
 
-static int trace_remote_attach_events(struct trace_remote *remote, struct remote_event *events,
+static int trace_remote_attach_events(struct trace_remote *remote,
+				      struct remote_event *events,
 				      size_t nr_events)
 {
+	struct remote_event_array *event_arrays;
+	struct remote_event_array *arr;
 	int i;
 
 	for (i = 0; i < nr_events; i++) {
@@ -1903,12 +1925,21 @@ static int trace_remote_attach_events(struct trace_remote *remote, struct remote
 		/* We need events to be sorted for efficient lookup */
 		if (i && evt->id <= events[i - 1].id)
 			return -EINVAL;
-
-		evt->remote = remote;
 	}
 
-	remote->events = events;
-	remote->nr_events = nr_events;
+	event_arrays = krealloc_array(remote->event_arrays,
+				      remote->nr_event_arrays + 1,
+				      sizeof(*event_arrays), GFP_KERNEL);
+	if (!event_arrays)
+		return -ENOMEM;
+
+	remote->event_arrays = event_arrays;
+	arr = &remote->event_arrays[remote->nr_event_arrays++];
+	arr->events = events;
+	arr->nr_events = nr_events;
+
+	for (i = 0; i < nr_events; i++)
+		events[i].remote = remote;
 
 	return 0;
 }
@@ -1918,15 +1949,16 @@ static void trace_remote_detach_events(struct trace_remote *remote, struct remot
 {
 	int i;
 
+	/*
+	 * This is only used in the error path, therefore, we do not
+	 * update event_arrays.
+	 */
 	for (i = 0; i < nr_events; i++) {
 		struct remote_event *evt = &events[i];
 
 		if (evt->remote == remote)
 			evt->remote = NULL;
 	}
-
-	remote->events = NULL;
-	remote->nr_events = 0;
 }
 
 static int trace_remote_register_events(const char *remote_name, struct trace_remote *remote,
@@ -1955,7 +1987,15 @@ static int trace_remote_register_events(const char *remote_name, struct trace_re
 
 static void trace_remote_unregister_events(struct trace_remote *remote)
 {
-	trace_remote_detach_events(remote, remote->events, remote->nr_events);
+	struct remote_event_array *arr;
+
+	for_each_remote_event_array(remote, arr)
+		trace_remote_detach_events(remote, arr->events, arr->nr_events);
+
+	kfree(remote->event_arrays);
+	remote->event_arrays = NULL;
+	remote->nr_event_arrays = 0;
+
 	if (remote->eventfs_root)
 		eventfs_remove_events_dir(remote->eventfs_root);
 }
@@ -1970,18 +2010,28 @@ static int __cmp_events(const void *key, const void *data)
 
 static struct remote_event *trace_remote_find_event(struct trace_remote *remote, unsigned short id)
 {
-	return bsearch((const void *)(unsigned long)id, remote->events, remote->nr_events,
-		       sizeof(*remote->events), __cmp_events);
+	struct remote_event_array *arr;
+
+	for_each_remote_event_array(remote, arr) {
+		struct remote_event *evt;
+
+		evt = bsearch((const void *)(unsigned long)id, arr->events, arr->nr_events,
+			      sizeof(*arr->events), __cmp_events);
+		if (evt)
+			return evt;
+	}
+
+	return NULL;
 }
 
 static struct remote_event *
 trace_remote_find_event_by_name(struct trace_remote *remote, const char *name)
 {
-	int i;
+	struct remote_event *evt;
 
-	for (i = 0; i < remote->nr_events; i++) {
-		if (!strcmp(remote->events[i].name, name))
-			return &remote->events[i];
+	for_each_remote_event(remote, evt) {
+		if (!strcmp(evt->name, name))
+			return evt;
 	}
 	return NULL;
 }
