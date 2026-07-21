@@ -1442,16 +1442,18 @@ static void trace_remote_unregister_events(struct trace_remote *remote);
  * The registered remote will be found under the Tracefs directory
  * remotes/<name>.
  *
- * Return: 0 on success, negative error code on failure.
+ * Return: pointer to struct trace_remote on success, ERR_PTR on failure.
  */
-int trace_remote_register(const char *name, struct trace_remote_callbacks *cbs, void *priv,
-			  struct remote_event *events, size_t nr_events)
+struct trace_remote *trace_remote_register(const char *name,
+					   struct trace_remote_callbacks *cbs,
+					   void *priv, struct remote_event *events,
+					   size_t nr_events)
 {
 	struct trace_remote *remote __free(kfree) = kzalloc_obj(*remote);
 	int ret;
 
 	if (!remote)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 
 	remote->cbs = cbs;
 	remote->priv = priv;
@@ -1465,14 +1467,14 @@ int trace_remote_register(const char *name, struct trace_remote_callbacks *cbs, 
 
 	ret = trace_remote_init_tracefs(name, remote);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 
 	ret = trace_remote_register_events(name, remote, events, nr_events);
 	if (ret) {
 		trace_remote_remove_tracefs(remote);
 		pr_err("Failed to register events for trace remote '%s' (%d)\n",
 		       name, ret);
-		return ret;
+		return ERR_PTR(ret);
 	}
 
 	ret = cbs->init ? cbs->init(remote->dentry, priv) : 0;
@@ -1480,14 +1482,13 @@ int trace_remote_register(const char *name, struct trace_remote_callbacks *cbs, 
 		trace_remote_unregister_events(remote);
 		trace_remote_remove_tracefs(remote);
 		pr_err("Init failed for trace remote '%s' (%d)\n", name, ret);
-		return ret;
+		return ERR_PTR(ret);
 	}
 
 	list_add(&remote->node, &trace_remotes);
 	trace_remote_apply_cmdline(name, remote);
-	retain_and_null_ptr(remote);
 
-	return 0;
+	return_ptr(remote);
 }
 EXPORT_SYMBOL_GPL(trace_remote_register);
 

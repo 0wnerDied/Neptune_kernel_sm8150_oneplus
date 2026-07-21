@@ -37,8 +37,10 @@ struct trace_remote_callbacks {
 	int	(*enable_event)(unsigned short id, bool enable, void *priv);
 };
 
-int trace_remote_register(const char *name, struct trace_remote_callbacks *cbs, void *priv,
-			  struct remote_event *events, size_t nr_events);
+struct trace_remote *trace_remote_register(const char *name,
+					   struct trace_remote_callbacks *cbs,
+					   void *priv, struct remote_event *events,
+					   size_t nr_events);
 
 int trace_remote_alloc_buffer(struct trace_buffer_desc *desc, size_t desc_size, size_t buffer_size,
 			      const struct cpumask *cpumask);

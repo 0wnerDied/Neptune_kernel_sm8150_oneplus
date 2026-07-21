@@ -250,8 +250,8 @@ static struct trace_remote_callbacks trace_remote_callbacks = {
 
 static int __init remote_test_init(void)
 {
-	return trace_remote_register("test", &trace_remote_callbacks, NULL,
-				     &remote_event_selftest, 1);
+	return PTR_ERR_OR_ZERO(trace_remote_register("test", &trace_remote_callbacks, NULL,
+				     &remote_event_selftest, 1));
 }
 
 module_init(remote_test_init);

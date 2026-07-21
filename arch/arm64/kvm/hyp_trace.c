@@ -548,6 +548,8 @@ int __init kvm_hyp_trace_init(void)
 
 	hyp_trace_init_events();
 
-	return trace_remote_register("hypervisor", &trace_remote_callbacks, &trace_buffer,
-				     __hyp_events_start, __hyp_events_end - __hyp_events_start);
+	return PTR_ERR_OR_ZERO(trace_remote_register("hypervisor",
+						     &trace_remote_callbacks,
+						     &trace_buffer, __hyp_events_start,
+						     __hyp_events_end - __hyp_events_start));
 }
