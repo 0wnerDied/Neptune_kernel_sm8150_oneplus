@@ -42,6 +42,9 @@ struct trace_remote *trace_remote_register(const char *name,
 					   void *priv, struct remote_event *events,
 					   size_t nr_events);
 
+int trace_remote_register_events(struct trace_remote *remote,
+				 struct remote_event *events, size_t nr_events);
+
 int trace_remote_alloc_buffer(struct trace_buffer_desc *desc, size_t desc_size, size_t buffer_size,
 			      const struct cpumask *cpumask);
 

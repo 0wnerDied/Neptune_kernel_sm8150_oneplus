@@ -1443,8 +1443,8 @@ static void trace_remote_remove_tracefs(struct trace_remote *remote)
 	trace_remotes_root = NULL;
 }
 
-static int trace_remote_register_events(const char *remote_name, struct trace_remote *remote,
-					struct remote_event *events, size_t nr_events);
+static int __trace_remote_register_events(struct trace_remote *remote,
+					  struct remote_event *events, size_t nr_events);
 static void trace_remote_unregister_events(struct trace_remote *remote);
 
 /**
@@ -1490,7 +1490,7 @@ struct trace_remote *trace_remote_register(const char *name,
 	if (ret)
 		return ERR_PTR(ret);
 
-	ret = trace_remote_register_events(name, remote, events, nr_events);
+	ret = __trace_remote_register_events(remote, events, nr_events);
 	if (ret) {
 		trace_remote_remove_tracefs(remote);
 		pr_err("Failed to register events for trace remote '%s' (%d)\n",
@@ -1847,7 +1847,7 @@ static int remote_events_dir_callback(const char *name, umode_t *mode, void **da
 	return 0;
 }
 
-static int trace_remote_init_eventfs(const char *remote_name, struct trace_remote *remote,
+static int trace_remote_init_eventfs(struct trace_remote *remote,
 				     struct remote_event *evt)
 {
 	static struct eventfs_entry dir_entries[] = {
@@ -1888,7 +1888,7 @@ static int trace_remote_init_eventfs(const char *remote_name, struct trace_remot
 		 * Create similar hierarchy as local events even if a single system is supported at
 		 * the moment
 		 */
-		eventfs_subdir = eventfs_create_dir(remote_name, eventfs_root, NULL, 0, NULL);
+		eventfs_subdir = eventfs_create_dir(remote->dentry->d_name.name, eventfs_root, NULL, 0, NULL);
 		if (IS_ERR(eventfs_subdir)) {
 			eventfs_remove_events_dir(eventfs_root);
 			return PTR_ERR(eventfs_subdir);
@@ -1961,10 +1961,18 @@ static void trace_remote_detach_events(struct trace_remote *remote, struct remot
 	}
 }
 
-static int trace_remote_register_events(const char *remote_name, struct trace_remote *remote,
-					struct remote_event *events, size_t nr_events)
+static int __trace_remote_register_events(struct trace_remote *remote,
+					  struct remote_event *events, size_t nr_events)
 {
 	int i, ret;
+
+	guard(mutex)(&remote->lock);
+
+	/*
+	 * trace_remote_attach_events() reallocates the event arrays. Ensure no
+	 * iterator is concurrently traversing those arrays.
+	 */
+	guard(rwsem_write)(&remote->reader_lock);
 
 	ret = trace_remote_attach_events(remote, events, nr_events);
 	if (ret) {
@@ -1976,7 +1984,7 @@ static int trace_remote_register_events(const char *remote_name, struct trace_re
 	for (i = 0; i < nr_events; i++) {
 		struct remote_event *evt = &events[i];
 
-		ret = trace_remote_init_eventfs(remote_name, remote, evt);
+		ret = trace_remote_init_eventfs(remote, evt);
 		if (ret)
 			pr_warn("Failed to init eventfs for event '%s' (%d)",
 				evt->name, ret);
@@ -1984,6 +1992,23 @@ static int trace_remote_register_events(const char *remote_name, struct trace_re
 
 	return 0;
 }
+
+/**
+ * trace_remote_register_events() - Append a new array of remote events to a remote
+ * @remote:	The trace remote to register events against
+ * @events:	Array of trace events to append
+ * @nr_events:	Number of events in the array
+ *
+ * Return: 0 on success, or a negative error code on failure.
+ */
+int trace_remote_register_events(struct trace_remote *remote,
+				 struct remote_event *events, size_t nr_events)
+{
+	guard(mutex)(&trace_remotes_lock);
+
+	return __trace_remote_register_events(remote, events, nr_events);
+}
+EXPORT_SYMBOL_GPL(trace_remote_register_events);
 
 static void trace_remote_unregister_events(struct trace_remote *remote)
 {
