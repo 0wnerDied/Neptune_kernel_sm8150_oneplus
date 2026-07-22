@@ -411,7 +411,7 @@ static const char *__hyp_enter_exit_reason_str(u8 reason);
 struct remote_event_format_hyp_printk;
 static void __hyp_trace_printk(struct remote_event_format_hyp_printk *entry, struct trace_seq *seq);
 
-#include "define_hypevents.h"
+#include <asm/kvm_define_hypevents.h>
 
 static const char *__hyp_enter_exit_str(u8 reason, pid_t vcpu)
 {

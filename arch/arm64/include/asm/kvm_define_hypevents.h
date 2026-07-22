@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 
+#ifndef REMOTE_EVENT_INCLUDE_FILE
 #define REMOTE_EVENT_INCLUDE_FILE arch/arm64/include/asm/kvm_hypevents.h
+#endif
 
+#ifndef REMOTE_EVENT_SECTION
 #define REMOTE_EVENT_SECTION "_hyp_events"
+#endif
 
 #define HE_STRUCT(__args)		__args
 #define HE_PRINTK(__args...)		__args
