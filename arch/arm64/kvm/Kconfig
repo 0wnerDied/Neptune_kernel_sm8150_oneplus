@@ -61,6 +61,12 @@ config PTDUMP_STAGE2_DEBUGFS
 
 	  If in doubt, say N.
 
+config NVHE_EL2_TRACING
+	bool
+	depends on FTRACE
+	select TRACE_REMOTE
+	default y
+
 config NVHE_EL2_DEBUG
 	bool "Debug mode for non-VHE EL2 object"
 	default n
@@ -79,12 +85,6 @@ config PKVM_STRICT_CHECKS
 	  Say Y here to add more checks into the Protected KVM hypervisor.
 	  Those checks have a slight performance cost and will BUG() on a
 	  failure. This is intended for EL2 hypervisor development.
-
-config NVHE_EL2_TRACING
-	bool
-	depends on FTRACE
-	select TRACE_REMOTE
-	default y
 
 config PKVM_DISABLE_STAGE2_ON_PANIC
 	bool "Disable the host stage-2 on panic"
