@@ -1265,10 +1265,8 @@ static bool trace_remote_apply_cmdline_events(struct trace_remote *remote, char 
 			continue;
 
 		evt = trace_remote_find_event_by_name(remote, token);
-		if (!evt) {
-			pr_warn("trace remote event '%s' not found\n", token);
+		if (!evt)
 			continue;
-		}
 
 		ret = trace_remote_enable_event(remote, evt, true);
 		if (ret)
@@ -1280,7 +1278,8 @@ static bool trace_remote_apply_cmdline_events(struct trace_remote *remote, char 
 	return tracing_on;
 }
 
-static void trace_remote_apply_cmdline(const char *name, struct trace_remote *remote)
+static void __trace_remote_apply_cmdline(const char *name, struct trace_remote *remote,
+					   bool opts, bool events)
 {
 	char *cmdline __free(kfree) = NULL;
 	char *events_cmdline = NULL;
@@ -1310,9 +1309,9 @@ static void trace_remote_apply_cmdline(const char *name, struct trace_remote *re
 		opts_cmdline = token;
 		events_cmdline = curr;
 
-		if (opts_cmdline)
+		if (opts && opts_cmdline)
 			dmesg_on |= trace_remote_apply_cmdline_opts(remote, opts_cmdline);
-		if (events_cmdline)
+		if (events && events_cmdline)
 			tracing_on |= trace_remote_apply_cmdline_events(remote, events_cmdline);
 	}
 
@@ -1327,6 +1326,11 @@ static void trace_remote_apply_cmdline(const char *name, struct trace_remote *re
 		if (ret)
 			pr_warn("Failed to enable trace remote tracing (%d)\n", ret);
 	}
+}
+
+static void trace_remote_apply_cmdline(const char *name, struct trace_remote *remote)
+{
+	__trace_remote_apply_cmdline(name, remote, true, true);
 }
 
 static int trace_remote_init_tracefs(const char *name, struct trace_remote *remote)
@@ -2004,9 +2008,18 @@ static int __trace_remote_register_events(struct trace_remote *remote,
 int trace_remote_register_events(struct trace_remote *remote,
 				 struct remote_event *events, size_t nr_events)
 {
+	int ret;
+
 	guard(mutex)(&trace_remotes_lock);
 
-	return __trace_remote_register_events(remote, events, nr_events);
+	ret = __trace_remote_register_events(remote, events, nr_events);
+	if (ret)
+		return ret;
+
+	__trace_remote_apply_cmdline(remote->dentry->d_name.name, remote,
+				     false, true);
+
+	return 0;
 }
 EXPORT_SYMBOL_GPL(trace_remote_register_events);
 
