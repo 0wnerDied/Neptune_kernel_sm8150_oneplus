@@ -1322,28 +1322,21 @@ err_unlock:
 	return err;
 }
 
-u64 __pkvm_memshare_page_req(struct kvm_vcpu *vcpu, u64 ipa)
+u64 pkvm_request_map(struct pkvm_hyp_vcpu *hyp_vcpu, u64 ipa, u64 nr_pages)
 {
+	struct pkvm_hyp_req *req = &hyp_vcpu->host_vcpu->arch.pkvm_hyp_req;
 	u64 elr;
 
-	/* Fake up a data abort (level 3 translation fault on write) */
-	vcpu->arch.fault.esr_el2 = (ESR_ELx_EC_DABT_LOW << ESR_ELx_EC_SHIFT) |
-				   ESR_ELx_IL | ESR_ELx_WNR |
-				   ESR_ELx_FSC_FAULT |
-				   FIELD_PREP(ESR_ELx_FSC_LEVEL, 3);
-
-	/* Shuffle the IPA around into the HPFAR */
-	vcpu->arch.fault.hpfar_el2 = (HPFAR_EL2_NS | (ipa >> 8)) & HPFAR_MASK;
-
-	/* This is a virtual address. 0's good. Let's go with 0. */
-	vcpu->arch.fault.far_el2 = 0;
+	req->type = PKVM_HYP_REQ_MAP;
+	req->map.guest_ipa = ipa;
+	req->map.size = nr_pages << PAGE_SHIFT;
 
 	/* Rewind the ELR so we return to the HVC once the IPA is mapped */
 	elr = read_sysreg(elr_el2);
 	elr -= 4;
 	write_sysreg(elr, elr_el2);
 
-	return ARM_EXCEPTION_TRAP;
+	return ARM_EXCEPTION_PKVM_HYP_REQ;
 }
 
 u64 pkvm_request_split(struct pkvm_hyp_vcpu *hyp_vcpu, u64 gfn, u64 nr_pages)
@@ -1386,11 +1379,8 @@ static bool pkvm_memshare_call(u64 *ret, struct kvm_vcpu *vcpu, u64 *exit_code)
 		ret[1] = nr_shared;
 		goto out_guest;
 	case -ENOENT:
-		/*
-		 * Convert the exception into a data abort so that the page
-		 * being shared is mapped into the guest next time.
-		 */
-		*exit_code = __pkvm_memshare_page_req(vcpu, ipa);
+		/* Ask the host to map the range, then retry the HVC. */
+		*exit_code = pkvm_request_map(hyp_vcpu, ipa, nr_pages);
 		goto out_host;
 	case -E2BIG:
 		*exit_code = pkvm_request_split(hyp_vcpu, gfn, 1);

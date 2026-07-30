@@ -656,12 +656,11 @@ out_err_with_tx:
 out_err:
 	/*
 	 * The guest replays the HVC once the host has mapped the missing
-	 * buffer page (-ENOENT, faked as a data abort) or split the block
-	 * holding it (-E2BIG).
+	 * buffer page (-ENOENT) or split the block holding it (-E2BIG).
 	 */
 	switch (ret) {
 	case -ENOENT:
-		*exit_code = __pkvm_memshare_page_req(&hyp_vcpu->vcpu, fault_ipa);
+		*exit_code = pkvm_request_map(hyp_vcpu, fault_ipa, 1);
 		break;
 	case -E2BIG:
 		*exit_code = pkvm_request_split(hyp_vcpu, hyp_phys_to_pfn(fault_ipa), 1);
@@ -836,12 +835,11 @@ static int ffa_guest_share_ranges(struct ffa_mem_region_addr_range *ranges,
 			ret = __pkvm_guest_share_ffa_page(vcpu, ipa, &pa);
 			/*
 			 * The guest replays the HVC once the host has mapped ipa
-			 * (-ENOENT, faked as a data abort) or split the block
-			 * holding it (-E2BIG).
+			 * (-ENOENT) or split the block holding it (-E2BIG).
 			 */
 			switch (ret) {
 			case -ENOENT:
-				*exit_code = __pkvm_memshare_page_req(&vcpu->vcpu, ipa);
+				*exit_code = pkvm_request_map(vcpu, ipa, 1);
 				break;
 			case -E2BIG:
 				*exit_code = pkvm_request_split(vcpu, hyp_phys_to_pfn(ipa), 1);
