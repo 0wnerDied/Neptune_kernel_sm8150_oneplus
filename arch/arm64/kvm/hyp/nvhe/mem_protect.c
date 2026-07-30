@@ -1379,6 +1379,9 @@ int __pkvm_vcpu_in_poison_fault(struct pkvm_hyp_vcpu *hyp_vcpu)
 	int ret;
 
 	switch (kvm_vcpu_trap_get_class(&hyp_vcpu->vcpu)) {
+	/* pkvm_hyp_req HYP_REQ_MAP */
+	case ESR_ELx_EC_HVC64:
+		break;
 	case ESR_ELx_EC_DABT_LOW:
 	case ESR_ELx_EC_IABT_LOW:
 		if (kvm_vcpu_trap_is_translation_fault(&hyp_vcpu->vcpu))
