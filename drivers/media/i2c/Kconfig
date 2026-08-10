@@ -299,6 +299,17 @@ config VIDEO_IMX471
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx471.
 
+config VIDEO_IMX481
+	tristate "Sony IMX481 sensor support"
+	depends on OF && GPIOLIB && PM && REGULATOR
+	select V4L2_CCI_I2C
+	help
+	  Support the Sony IMX481 image sensor. The driver provides
+	  raw Bayer capture over a four-lane CSI-2 D-PHY link.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx481.
+
 config VIDEO_IMX586
 	tristate "Sony IMX586 sensor support"
 	depends on GPIOLIB && PM && REGULATOR
