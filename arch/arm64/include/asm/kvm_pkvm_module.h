@@ -154,12 +154,12 @@ enum pkvm_smc_handler_ret {
  * @hyp_donate_host:		The page @pfn whom control has previously been
  *				given to the hypervisor (@host_donate_hyp) is
  *				given back to the host.
- * @host_share_hyp:		The page @pfn will be shared between the host
- *				and the hypervisor. Must be followed by
- *				@pin_shared_mem.
- * @host_unshare_hyp:		The page @pfn will be unshared and unmapped from
- *				the hypervisor. Must be called after
- *				@unpin_shared_mem.
+ * @host_share_hyp:		The @nr_pages pages from @pfn will be shared
+ *				between the host and the hypervisor. Must be
+ *				followed by @pin_shared_mem.
+ * @host_unshare_hyp:		The @nr_pages pages from @pfn will be unshared
+ *				and unmapped from the hypervisor. Must be called
+ *				after @unpin_shared_mem.
  * @pin_shared_mem:		After @host_share_hyp, the newly shared page is
  *				still owned by the host. @pin_shared_mem will
  *				prevent the host from reclaiming that page until
@@ -219,8 +219,8 @@ struct pkvm_module_ops {
 	int (*register_unmask_serror)(bool (*unmask)(void), void (*mask)(void));
 	int (*host_donate_hyp)(u64 pfn, u64 nr_pages);
 	int (*hyp_donate_host)(u64 pfn, u64 nr_pages);
-	int (*host_share_hyp)(u64 pfn);
-	int (*host_unshare_hyp)(u64 pfn);
+	int (*host_share_hyp)(u64 pfn, u64 nr_pages);
+	int (*host_unshare_hyp)(u64 pfn, u64 nr_pages);
 	int (*pin_shared_mem)(void *from, void *to);
 	void (*unpin_shared_mem)(void *from, void *to);
 	void* (*memcpy)(void *to, const void *from, size_t count);

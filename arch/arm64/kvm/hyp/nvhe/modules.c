@@ -91,16 +91,6 @@ void __pkvm_close_module_registration(void)
 	 */
 }
 
-static int __pkvm_module_host_share_hyp(u64 pfn)
-{
-	return __pkvm_host_share_hyp(pfn, 1);
-}
-
-static int __pkvm_module_host_unshare_hyp(u64 pfn)
-{
-	return __pkvm_host_unshare_hyp(pfn, 1);
-}
-
 static int __pkvm_module_host_donate_hyp(u64 pfn, u64 nr_pages)
 {
 	return ___pkvm_host_donate_hyp(pfn, nr_pages, true);
@@ -303,8 +293,8 @@ const struct pkvm_module_ops module_ops = {
 	.register_unmask_serror = __pkvm_register_unmask_serror,
 	.host_donate_hyp = __pkvm_module_host_donate_hyp,
 	.hyp_donate_host = __pkvm_hyp_donate_host,
-	.host_share_hyp = __pkvm_module_host_share_hyp,
-	.host_unshare_hyp = __pkvm_module_host_unshare_hyp,
+	.host_share_hyp = __pkvm_host_share_hyp,
+	.host_unshare_hyp = __pkvm_host_unshare_hyp,
 	.pin_shared_mem = hyp_pin_shared_mem,
 	.unpin_shared_mem = hyp_unpin_shared_mem,
 	.memcpy = __pkvm_module_memcpy,
