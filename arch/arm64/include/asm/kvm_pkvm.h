@@ -371,7 +371,8 @@ static inline bool smccc_to_pkvm_hyp_req(struct pkvm_hyp_req *req, struct arm_sm
 	return true;
 }
 
-int __pkvm_handle_smccc_req(struct arm_smccc_res *res);
+int pkvm_handle_hyp_req(struct pkvm_hyp_req *req, struct kvm_vcpu *vcpu, void *arg);
+int __pkvm_handle_smccc_req(struct arm_smccc_res *res, void *arg);
 
 /**
  * pkvm_call_hyp_req() - Issue an HVC that can return hypervisor requests
@@ -399,7 +400,7 @@ int __pkvm_handle_smccc_req(struct arm_smccc_res *res);
 		__ret = __res.a1;								\
 		if (!__ret)									\
 			break;									\
-		__ret = __pkvm_handle_smccc_req(&__res);					\
+		__ret = __pkvm_handle_smccc_req(&__res, NULL);					\
 	} while (!__ret);									\
 	__ret;											\
 })

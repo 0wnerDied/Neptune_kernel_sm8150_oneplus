@@ -1449,7 +1449,7 @@ static int pkvm_hyp_req_handle_split(struct kvm_vcpu *vcpu, u64 gfn, u64 nr_page
 	return 0;
 }
 
-static int pkvm_handle_hyp_req(struct pkvm_hyp_req *req, struct kvm_vcpu *vcpu)
+int pkvm_handle_hyp_req(struct pkvm_hyp_req *req, struct kvm_vcpu *vcpu, void *arg)
 {
 	unsigned long nr_pages;
 	int ret = -EINVAL;
@@ -1483,19 +1483,19 @@ static int pkvm_handle_hyp_req(struct pkvm_hyp_req *req, struct kvm_vcpu *vcpu)
 	return ret;
 }
 
-int __pkvm_handle_smccc_req(struct arm_smccc_res *res)
+int __pkvm_handle_smccc_req(struct arm_smccc_res *res, void *arg)
 {
 	struct pkvm_hyp_req req;
 
 	if (smccc_to_pkvm_hyp_req(&req, res))
-		return pkvm_handle_hyp_req(&req, NULL);
+		return pkvm_handle_hyp_req(&req, NULL, arg);
 
 	return res->a1;
 }
 
 int __pkvm_handle_vcpu_req(struct kvm_vcpu *vcpu)
 {
-	return pkvm_handle_hyp_req(&vcpu->arch.pkvm_hyp_req, vcpu) ?: 1;
+	return pkvm_handle_hyp_req(&vcpu->arch.pkvm_hyp_req, vcpu, NULL) ?: 1;
 }
 
 #ifdef CONFIG_MODULES
