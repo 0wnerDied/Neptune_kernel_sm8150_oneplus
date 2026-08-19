@@ -18,8 +18,10 @@ extern const struct pkvm_module_ops *mod_ops;
 #undef memset
 #undef memcpy
 
-#define pkvm_iommu_alloc_pages_atomic(x)		CALL_FROM_OPS(iommu_alloc_pages_atomic, x)
+#define pkvm_iommu_alloc_pages_atomic(x)	CALL_FROM_OPS(iommu_alloc_pages_atomic, x)
 #define pkvm_iommu_free_pages_atomic(x)		CALL_FROM_OPS(iommu_free_pages_atomic, x)
+#define pkvm_iommu_alloc_pages(x)		CALL_FROM_OPS(iommu_alloc_pages, x)
+#define pkvm_iommu_free_pages(x)		CALL_FROM_OPS(iommu_free_pages, x)
 #define kvm_flush_dcache_to_poc(x, y)		CALL_FROM_OPS(flush_dcache_to_poc, x, y)
 #define ___pkvm_host_donate_hyp_prot(x, y, z, w) CALL_FROM_OPS(host_donate_hyp_prot, x, y, z, w)
 #define __pkvm_host_donate_hyp(x, y)		CALL_FROM_OPS(host_donate_hyp, x, y)

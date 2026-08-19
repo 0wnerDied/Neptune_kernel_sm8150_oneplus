@@ -20,6 +20,12 @@
 static struct pkvm_iommu_ops *pkvm_iommu_ops;
 
 static struct hyp_pool iommu_pages_pool_atomic;
+/*
+ * Filled by the host on request, see refill_hyp_pool(). The size only bounds
+ * the order: 6.
+ */
+static struct hyp_pool iommu_host_pool;
+#define IOMMU_HOST_POOL_ORDER_PAGES	64
 
 /* Protected by host_mmu.lock */
 static bool pkvm_idmap_initialized;
@@ -117,11 +123,16 @@ out_unlock:
 
 int pkvm_iommu_init(void *pool_base, unsigned int nr_pages)
 {
-	if (!nr_pages)
-		return 0;
+	int ret;
 
-	return hyp_pool_init(&iommu_pages_pool_atomic, hyp_virt_to_pfn(pool_base),
-			     nr_pages, 0);
+	if (nr_pages) {
+		ret = hyp_pool_init(&iommu_pages_pool_atomic, hyp_virt_to_pfn(pool_base),
+				    nr_pages, 0);
+		if (ret)
+			return ret;
+	}
+
+	return hyp_pool_init_empty(&iommu_host_pool, IOMMU_HOST_POOL_ORDER_PAGES);
 }
 
 int pkvm_iommu_register_ops(struct pkvm_iommu_ops *ops)
@@ -170,6 +181,16 @@ void pkvm_iommu_host_stage2_idmap_complete(bool map)
 
 	trace_iommu_idmap_complete(map);
 	pkvm_iommu_ops->host_stage2_idmap_complete(map);
+}
+
+void *pkvm_iommu_alloc_pages(u8 order)
+{
+	return hyp_alloc_pages(&iommu_host_pool, order);
+}
+
+void pkvm_iommu_free_pages(void *ptr)
+{
+	hyp_put_page(&iommu_host_pool, ptr);
 }
 
 void *pkvm_iommu_alloc_pages_atomic(u8 order)
