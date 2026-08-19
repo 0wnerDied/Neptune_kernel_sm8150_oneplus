@@ -326,6 +326,7 @@ static inline size_t pkvm_hyp_req_arg_size(u8 type)
 		return 0;
 	case PKVM_HYP_REQ_HYP_ALLOC:
 	case PKVM_HYP_REQ_HYP_ALLOC_SELFTEST:
+	case PKVM_HYP_REQ_IOMMU_ALLOC:
 		return sizeof(req->mem);
 	default:
 		WARN_ON(1);

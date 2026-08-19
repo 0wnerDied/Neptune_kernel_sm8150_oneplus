@@ -11,6 +11,7 @@
 
 #include <nvhe/iommu.h>
 #include <nvhe/mem_protect.h>
+#include <nvhe/pkvm.h>
 #include <nvhe/spinlock.h>
 
 /*
@@ -29,6 +30,30 @@ static struct hyp_pool iommu_host_pool;
 
 /* Protected by host_mmu.lock */
 static bool pkvm_idmap_initialized;
+
+int pkvm_iommu_topup(struct kvm_hyp_memcache *host_mc)
+{
+	if (!pkvm_iommu_ops)
+		return -EINVAL;
+
+	return refill_hyp_pool(&iommu_host_pool, host_mc);
+}
+
+void pkvm_iommu_reclaim(struct kvm_hyp_memcache *host_mc, unsigned long target)
+{
+	if (!pkvm_iommu_ops)
+		return;
+
+	reclaim_hyp_pool(&iommu_host_pool, host_mc, target);
+}
+
+unsigned long pkvm_iommu_reclaimable(void)
+{
+	if (!pkvm_iommu_ops)
+		return 0;
+
+	return hyp_pool_free_pages(&iommu_host_pool);
+}
 
 static inline int pkvm_to_iommu_prot(enum kvm_pgtable_prot prot)
 {
@@ -185,7 +210,16 @@ void pkvm_iommu_host_stage2_idmap_complete(bool map)
 
 void *pkvm_iommu_alloc_pages(u8 order)
 {
-	return hyp_alloc_pages(&iommu_host_pool, order);
+	struct pkvm_hyp_req *req = this_cpu_ptr(&host_hyp_reqs);
+	void *p;
+
+	p = hyp_alloc_pages(&iommu_host_pool, order);
+	if (p)
+		return p;
+
+	req->type = PKVM_HYP_REQ_IOMMU_ALLOC;
+	req->mem.nr_pages = 1 << order;
+	return NULL;
 }
 
 void pkvm_iommu_free_pages(void *ptr)

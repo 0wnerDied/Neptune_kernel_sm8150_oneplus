@@ -1600,6 +1600,9 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_hyp_topup,
 	case PKVM_TOPUP_HYP_ALLOC:
 		ret = hyp_alloc_topup(&host_mc);
 		break;
+	case PKVM_TOPUP_HYP_IOMMU:
+		ret = pkvm_iommu_topup(&host_mc);
+		break;
 	case PKVM_TOPUP_HYP_ALLOC_SELFTEST:
 		ret = hyp_alloc_selftest_topup(&host_mc);
 		break;
@@ -1624,6 +1627,9 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_hyp_reclaim,
 	case PKVM_TOPUP_HYP_ALLOC:
 		hyp_alloc_reclaim(&host_mc, target);
 		break;
+	case PKVM_TOPUP_HYP_IOMMU:
+		pkvm_iommu_reclaim(&host_mc, target);
+		break;
 	case PKVM_TOPUP_HYP_ALLOC_SELFTEST:
 		hyp_alloc_selftest_reclaim(&host_mc, target);
 		break;
@@ -1643,6 +1649,8 @@ DEFINE_KVM_HOST_HCALL(ulong, __pkvm_hyp_reclaimable,
 	switch (id) {
 	case PKVM_TOPUP_HYP_ALLOC:
 		return hyp_alloc_reclaimable();
+	case PKVM_TOPUP_HYP_IOMMU:
+		return pkvm_iommu_reclaimable();
 	default:
 		return 0;
 	}

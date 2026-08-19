@@ -106,6 +106,12 @@ struct ffa_mem_transfer *__pkvm_get_vm_ffa_transfer(u64 handle);
 
 extern hyp_rwlock_t vm_table_lock;
 
+/*
+ * Request to the host recorded by hypervisor code that fails deep in an HVC,
+ * returned by the HVC handler, see this_cpu_hyp_req_to_smccc().
+ */
+DECLARE_PER_CPU(struct pkvm_hyp_req, host_hyp_reqs);
+
 static inline struct pkvm_hyp_vm *
 pkvm_hyp_vcpu_to_hyp_vm(struct pkvm_hyp_vcpu *hyp_vcpu)
 {
