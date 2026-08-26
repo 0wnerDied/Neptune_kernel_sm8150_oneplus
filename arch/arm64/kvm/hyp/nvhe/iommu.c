@@ -14,13 +14,19 @@
 #include <nvhe/iommu.h>
 #include <nvhe/mem_protect.h>
 #include <nvhe/pkvm.h>
+#include <nvhe/rwlock.h>
 #include <nvhe/spinlock.h>
 
 /*
- * Only one set of ops supported. Set by __pkvm_iommu_register_ops before
- * de-privilege, so it cannot be __ro_after_init.
+ * Registered by __pkvm_iommu_register_ops before de-privilege, so none of
+ * this can be __ro_after_init. Both protected by pkvm_iommu_reg_lock, a slot
+ * is reserved before the driver init and filled once its idmap is complete,
+ * for_each_drv() skips empty slots.
  */
-static struct pkvm_iommu_ops *pkvm_iommu_ops;
+#define KVM_IOMMU_MAX_DRV	5
+static DEFINE_HYP_RWLOCK(pkvm_iommu_reg_lock);
+static size_t nr_drivers;
+static struct pkvm_iommu_ops *pkvm_iommu_drivers[KVM_IOMMU_MAX_DRV];
 
 static struct hyp_pool iommu_pages_pool_atomic;
 /*
@@ -31,9 +37,6 @@ static struct hyp_pool iommu_host_pool;
 #define IOMMU_HOST_POOL_ORDER_PAGES	64
 /* Set by pkvm_iommu_init() once both pools are initialised. */
 static bool iommu_pools_ready;
-
-/* Protected by host_mmu.lock */
-static bool pkvm_idmap_initialized;
 
 int pkvm_iommu_topup(struct kvm_hyp_memcache *host_mc)
 {
@@ -66,6 +69,35 @@ static DEFINE_HYP_SPINLOCK(pkvm_iommu_domain_lock);
 
 #define IOMMU_PROT_ALLOWLIST KVM_PGTABLE_PROT_RWX
 
+#define for_each_drv(drv) \
+	for (typeof(pkvm_iommu_drivers[0]) *_pp = (pkvm_iommu_drivers); \
+	     _pp < &pkvm_iommu_drivers[nr_drivers] && ((drv) = *_pp, true); \
+	     _pp++) \
+		if (drv)
+
+static void pkvm_iommu_drv_lock(void)
+{
+	hyp_read_lock(&pkvm_iommu_reg_lock);
+}
+
+static void pkvm_iommu_drv_unlock(void)
+{
+	hyp_read_unlock(&pkvm_iommu_reg_lock);
+}
+
+static struct pkvm_iommu_ops *get_drv(pkvm_handle_t drv_id)
+{
+	struct pkvm_iommu_ops *drv = NULL;
+
+	pkvm_iommu_drv_lock();
+	if (drv_id < nr_drivers) {
+		drv_id = array_index_nospec(drv_id, nr_drivers);
+		drv = pkvm_iommu_drivers[drv_id];
+	}
+	pkvm_iommu_drv_unlock();
+	return drv;
+}
+
 static inline int pkvm_to_iommu_prot(enum kvm_pgtable_prot prot)
 {
 	int iommu_prot = 0;
@@ -88,10 +120,16 @@ static inline int pkvm_to_iommu_prot(enum kvm_pgtable_prot prot)
 	return iommu_prot;
 }
 
+struct pkvm_iommu_snapshot_arg {
+	struct pkvm_iommu_ops *ops;
+	bool is_memory;
+};
+
 static int pkvm_iommu_snapshot_walker(const struct kvm_pgtable_visit_ctx *ctx,
 				      enum kvm_pgtable_walk_flags visit)
 {
-	bool is_memory = *(bool *)ctx->arg;
+	struct pkvm_iommu_snapshot_arg *arg = ctx->arg;
+	bool is_memory = arg->is_memory;
 	kvm_pte_t pte = ctx->old;
 	u64 start = ctx->addr;
 	u64 block_end, end;
@@ -115,17 +153,20 @@ static int pkvm_iommu_snapshot_walker(const struct kvm_pgtable_visit_ctx *ctx,
 	if (!is_memory)
 		prot |= IOMMU_MMIO | IOMMU_NOEXEC;
 
-	return pkvm_iommu_ops->host_stage2_idmap(start, end, prot);
+	return arg->ops->host_stage2_idmap(start, end, prot);
 }
 
-static int pkvm_iommu_snapshot_host_stage2(void)
+static int pkvm_iommu_snapshot_host_stage2(struct pkvm_iommu_ops *ops,
+					   pkvm_handle_t drv_id)
 {
 	struct kvm_pgtable *pgt = &host_mmu.pgt;
-	bool is_memory;
+	struct pkvm_iommu_snapshot_arg arg = {
+		.ops = ops,
+	};
 	struct kvm_pgtable_walker walker = {
 		.cb	= pkvm_iommu_snapshot_walker,
 		.flags	= KVM_PGTABLE_WALK_LEAF,
-		.arg	= &is_memory,
+		.arg	= &arg,
 	};
 	int ret = 0, i;
 	u64 start = 0;
@@ -135,13 +176,13 @@ static int pkvm_iommu_snapshot_host_stage2(void)
 		struct memblock_region *reg = &hyp_memory[i];
 
 		if (start < reg->base) {
-			is_memory = false;
+			arg.is_memory = false;
 			ret = kvm_pgtable_walk(pgt, start, reg->base - start, &walker);
 			if (ret)
 				goto out_unlock;
 		}
 
-		is_memory = true;
+		arg.is_memory = true;
 		ret = kvm_pgtable_walk(pgt, reg->base, reg->size, &walker);
 		if (ret)
 			goto out_unlock;
@@ -150,15 +191,23 @@ static int pkvm_iommu_snapshot_host_stage2(void)
 	}
 
 	if (start < BIT(pgt->ia_bits)) {
-		is_memory = false;
+		arg.is_memory = false;
 		ret = kvm_pgtable_walk(pgt, start, BIT(pgt->ia_bits) - start, &walker);
 		if (ret)
 			goto out_unlock;
 	}
 
-	if (pkvm_iommu_ops->host_stage2_idmap_complete)
-		pkvm_iommu_ops->host_stage2_idmap_complete(true);
-	pkvm_idmap_initialized = true;
+	if (ops->host_stage2_idmap_complete)
+		ops->host_stage2_idmap_complete(true);
+
+	/*
+	 * Publish under host_mmu.lock so no stage-2 update is missed after the
+	 * snapshot, and nest pkvm_iommu_reg_lock inside host_mmu.lock to match
+	 * pkvm_iommu_host_stage2_idmap().
+	 */
+	hyp_write_lock(&pkvm_iommu_reg_lock);
+	pkvm_iommu_drivers[drv_id] = ops;
+	hyp_write_unlock(&pkvm_iommu_reg_lock);
 
 out_unlock:
 	hyp_spin_unlock(&host_mmu.lock);
@@ -193,45 +242,61 @@ int pkvm_iommu_register_ops(struct pkvm_iommu_ops *ops, pkvm_handle_t *drv_id)
 	if (!ops || !ops->init || !ops->host_stage2_idmap)
 		return -ENODEV;
 
-	if (pkvm_iommu_ops)
+	hyp_write_lock(&pkvm_iommu_reg_lock);
+	if (nr_drivers == KVM_IOMMU_MAX_DRV) {
+		hyp_write_unlock(&pkvm_iommu_reg_lock);
 		return -EBUSY;
+	}
+	*drv_id = nr_drivers++;
+	hyp_write_unlock(&pkvm_iommu_reg_lock);
 
+	/*
+	 * Init may require donation which has to be done outside the reg lock.
+	 * The driver spot is already reserved so no race can happen on it.
+	 */
 	ret = ops->init();
 	if (ret)
 		return ret;
 
-	pkvm_iommu_ops = ops;
-
-	ret = pkvm_iommu_snapshot_host_stage2();
-	if (ret) {
-		pkvm_iommu_ops = NULL;
-		return ret;
-	}
-
-	return 0;
+	return pkvm_iommu_snapshot_host_stage2(ops, *drv_id);
 }
 
 int pkvm_iommu_host_stage2_idmap(phys_addr_t start, phys_addr_t end,
 				 enum kvm_pgtable_prot prot)
 {
+	struct pkvm_iommu_ops *pkvm_iommu_ops;
+	int ret = 0;
+
 	hyp_assert_lock_held(&host_mmu.lock);
 
-	if (!pkvm_idmap_initialized)
-		return 0;
-
 	trace_iommu_idmap(start, end, prot);
-	return pkvm_iommu_ops->host_stage2_idmap(start, end, pkvm_to_iommu_prot(prot));
+	pkvm_iommu_drv_lock();
+	for_each_drv(pkvm_iommu_ops) {
+		/*
+		 * A failure after the first driver cannot be rolled back, the
+		 * previous prot is unknown. The caller treats it as fatal.
+		 */
+		ret = pkvm_iommu_ops->host_stage2_idmap(start, end, pkvm_to_iommu_prot(prot));
+		if (ret)
+			break;
+	}
+	pkvm_iommu_drv_unlock();
+	return ret;
 }
 
 void pkvm_iommu_host_stage2_idmap_complete(bool map)
 {
+	struct pkvm_iommu_ops *pkvm_iommu_ops;
+
 	hyp_assert_lock_held(&host_mmu.lock);
 
-	if (!pkvm_idmap_initialized || !pkvm_iommu_ops->host_stage2_idmap_complete)
-		return;
-
 	trace_iommu_idmap_complete(map);
-	pkvm_iommu_ops->host_stage2_idmap_complete(map);
+	pkvm_iommu_drv_lock();
+	for_each_drv(pkvm_iommu_ops) {
+		if (pkvm_iommu_ops->host_stage2_idmap_complete)
+			pkvm_iommu_ops->host_stage2_idmap_complete(map);
+	}
+	pkvm_iommu_drv_unlock();
 }
 
 void *pkvm_iommu_alloc_pages(u8 order)
@@ -265,8 +330,19 @@ void pkvm_iommu_free_pages_atomic(void *ptr)
 
 bool pkvm_iommu_host_dabt_handler(struct user_pt_regs *regs, u64 esr, u64 addr)
 {
-	return pkvm_iommu_ops && pkvm_iommu_ops->dabt_handler &&
-	       pkvm_iommu_ops->dabt_handler(regs, esr, addr);
+	struct pkvm_iommu_ops *pkvm_iommu_ops;
+	bool handled = false;
+
+	pkvm_iommu_drv_lock();
+	for_each_drv(pkvm_iommu_ops) {
+		if (pkvm_iommu_ops->dabt_handler &&
+		    pkvm_iommu_ops->dabt_handler(regs, esr, addr)) {
+			handled = true;
+			break;
+		}
+	}
+	pkvm_iommu_drv_unlock();
+	return handled;
 }
 
 static struct kvm_hyp_iommu_domain *handle_to_domain(pkvm_handle_t domain_id)
@@ -305,6 +381,7 @@ int pkvm_iommu_alloc_domain(pkvm_handle_t drv_id, pkvm_handle_t iommu_id,
 {
 	int ret = -EINVAL;
 	struct kvm_hyp_iommu_domain *domain;
+	struct pkvm_iommu_ops *pkvm_iommu_ops = get_drv(drv_id);
 
 	if (!pkvm_iommu_ops || !pkvm_iommu_ops->alloc_domain)
 		return -ENODEV;
@@ -322,6 +399,7 @@ int pkvm_iommu_alloc_domain(pkvm_handle_t drv_id, pkvm_handle_t iommu_id,
 	if (ret)
 		goto out_unlock;
 
+	domain->driver = pkvm_iommu_ops;
 	atomic_set_release(&domain->refs, 1);
 out_unlock:
 	hyp_spin_unlock(&pkvm_iommu_domain_lock);
@@ -331,10 +409,8 @@ out_unlock:
 int pkvm_iommu_free_domain(pkvm_handle_t domain_id)
 {
 	struct kvm_hyp_iommu_domain *domain;
+	struct pkvm_iommu_ops *pkvm_iommu_ops;
 	int ret = 0, refs;
-
-	if (!pkvm_iommu_ops || !pkvm_iommu_ops->free_domain)
-		return -ENODEV;
 
 	domain = handle_to_domain(domain_id);
 	if (!domain)
@@ -345,6 +421,13 @@ int pkvm_iommu_free_domain(pkvm_handle_t domain_id)
 	if (refs != 1) {
 		/* Not allocated, or devices still attached */
 		ret = refs ? -EBUSY : -EINVAL;
+		goto out_unlock;
+	}
+
+	pkvm_iommu_ops = domain->driver;
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->free_domain) {
+		atomic_set_release(&domain->refs, 1);
+		ret = -ENODEV;
 		goto out_unlock;
 	}
 
@@ -361,14 +444,19 @@ int pkvm_iommu_attach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
 {
 	int ret;
 	struct kvm_hyp_iommu_domain *domain;
-
-	if (!pkvm_iommu_ops || !pkvm_iommu_ops->attach_dev)
-		return -ENODEV;
+	struct pkvm_iommu_ops *pkvm_iommu_ops;
 
 	hyp_spin_lock(&pkvm_iommu_domain_lock);
 	domain = handle_to_domain(domain_id);
 	if (!domain || domain_get(domain)) {
 		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	pkvm_iommu_ops = domain->driver;
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->attach_dev) {
+		ret = -ENODEV;
+		domain_put(domain);
 		goto out_unlock;
 	}
 
@@ -386,14 +474,18 @@ int pkvm_iommu_detach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
 {
 	int ret;
 	struct kvm_hyp_iommu_domain *domain;
-
-	if (!pkvm_iommu_ops || !pkvm_iommu_ops->detach_dev)
-		return -ENODEV;
+	struct pkvm_iommu_ops *pkvm_iommu_ops;
 
 	hyp_spin_lock(&pkvm_iommu_domain_lock);
 	domain = handle_to_domain(domain_id);
 	if (!domain || atomic_read(&domain->refs) <= 1) {
 		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	pkvm_iommu_ops = domain->driver;
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->detach_dev) {
+		ret = -ENODEV;
 		goto out_unlock;
 	}
 
@@ -416,9 +508,7 @@ int pkvm_iommu_map_pages(pkvm_handle_t domain_id,
 	size_t size;
 	int ret;
 	struct kvm_hyp_iommu_domain *domain;
-
-	if (!pkvm_iommu_ops || !pkvm_iommu_ops->map_pages)
-		return -ENODEV;
+	struct pkvm_iommu_ops *pkvm_iommu_ops;
 
 	*mapped = 0;
 
@@ -436,6 +526,12 @@ int pkvm_iommu_map_pages(pkvm_handle_t domain_id,
 	if (!domain || domain_get(domain))
 		return -ENOENT;
 
+	pkvm_iommu_ops = domain->driver;
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->map_pages) {
+		domain_put(domain);
+		return -ENODEV;
+	}
+
 	ret = pkvm_iommu_ops->map_pages(domain, iova, paddr, pgsize, pgcount,
 				       prot, mapped);
 	domain_put(domain);
@@ -445,8 +541,8 @@ int pkvm_iommu_map_pages(pkvm_handle_t domain_id,
 static void pkvm_iommu_iotlb_sync(struct kvm_hyp_iommu_domain *domain,
 				  struct iommu_iotlb_gather *gather)
 {
-	if (pkvm_iommu_ops->iotlb_sync)
-		pkvm_iommu_ops->iotlb_sync(domain, gather);
+	if (domain->driver->iotlb_sync)
+		domain->driver->iotlb_sync(domain, gather);
 
 	iommu_iotlb_gather_init(gather);
 }
@@ -471,12 +567,10 @@ size_t pkvm_iommu_unmap_pages(pkvm_handle_t domain_id, unsigned long iova,
 			      size_t pgsize, size_t pgcount)
 {
 	struct kvm_hyp_iommu_domain *domain;
+	struct pkvm_iommu_ops *pkvm_iommu_ops;
 	struct iommu_iotlb_gather gather;
 	size_t size;
 	size_t unmapped;
-
-	if (!pkvm_iommu_ops || !pkvm_iommu_ops->unmap_pages)
-		return 0;
 
 	if (!is_power_of_2(pgsize) || !pgcount || !IS_ALIGNED(iova, pgsize))
 		return 0;
@@ -489,6 +583,12 @@ size_t pkvm_iommu_unmap_pages(pkvm_handle_t domain_id, unsigned long iova,
 	if (!domain || domain_get(domain))
 		return 0;
 
+	pkvm_iommu_ops = domain->driver;
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->unmap_pages) {
+		domain_put(domain);
+		return 0;
+	}
+
 	iommu_iotlb_gather_init(&gather);
 	unmapped = pkvm_iommu_ops->unmap_pages(domain, iova, pgsize, pgcount, &gather);
 	pkvm_iommu_iotlb_sync(domain, &gather);
@@ -500,14 +600,17 @@ phys_addr_t pkvm_iommu_iova_to_phys(pkvm_handle_t domain_id, unsigned long iova)
 {
 	phys_addr_t phys = 0;
 	struct kvm_hyp_iommu_domain *domain;
-
-	if (!pkvm_iommu_ops || !pkvm_iommu_ops->iova_to_phys)
-		return 0;
+	struct pkvm_iommu_ops *pkvm_iommu_ops;
 
 	domain = handle_to_domain(domain_id);
-
 	if (!domain || domain_get(domain))
 		return 0;
+
+	pkvm_iommu_ops = domain->driver;
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->iova_to_phys) {
+		domain_put(domain);
+		return 0;
+	}
 
 	phys = pkvm_iommu_ops->iova_to_phys(domain, iova);
 	domain_put(domain);
@@ -533,6 +636,8 @@ int pkvm_iommu_request_hyp_alloc(void)
 int pkvm_iommu_set_identity(pkvm_handle_t drv_id, pkvm_handle_t iommu, u32 dev,
 			    bool on, unsigned long flags)
 {
+	struct pkvm_iommu_ops *pkvm_iommu_ops = get_drv(drv_id);
+
 	if (!pkvm_iommu_ops || !pkvm_iommu_ops->set_identity)
 		return -ENODEV;
 
@@ -549,9 +654,7 @@ size_t pkvm_iommu_map_sg(pkvm_handle_t domain_id, unsigned long iova, struct pkv
 	size_t size, pgsize, pgcount;
 	unsigned int orig_nent = nent;
 	struct pkvm_iommu_sg *orig_sg = sg;
-
-	if (!pkvm_iommu_ops || !pkvm_iommu_ops->map_pages)
-		return 0;
+	struct pkvm_iommu_ops *pkvm_iommu_ops;
 
 	if (prot & ~IOMMU_PROT_MASK)
 		return 0;
@@ -559,6 +662,10 @@ size_t pkvm_iommu_map_sg(pkvm_handle_t domain_id, unsigned long iova, struct pkv
 	domain = handle_to_domain(domain_id);
 	if (!domain || domain_get(domain))
 		return 0;
+
+	pkvm_iommu_ops = domain->driver;
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->map_pages)
+		goto out_put_domain;
 
 	ret = hyp_pin_shared_mem(sg, sg + nent);
 	if (ret)
@@ -597,10 +704,8 @@ int pkvm_iommu_iotlb_sync_map(pkvm_handle_t domain_id,
 			      unsigned long iova, size_t size)
 {
 	struct kvm_hyp_iommu_domain *domain;
+	struct pkvm_iommu_ops *pkvm_iommu_ops;
 	int ret;
-
-	if (!pkvm_iommu_ops || !pkvm_iommu_ops->iotlb_sync_map)
-		return -ENODEV;
 
 	if (!size || (iova + size < iova))
 		return -EINVAL;
@@ -608,6 +713,12 @@ int pkvm_iommu_iotlb_sync_map(pkvm_handle_t domain_id,
 	domain = handle_to_domain(domain_id);
 	if (!domain || domain_get(domain))
 		return -ENOENT;
+
+	pkvm_iommu_ops = domain->driver;
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->iotlb_sync_map) {
+		domain_put(domain);
+		return -ENODEV;
+	}
 
 	/*
 	 * Currently map does not build gather, only sync everything.

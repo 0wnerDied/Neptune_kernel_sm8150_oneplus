@@ -11,10 +11,14 @@
  * One of the KVM_IOMMU_MAX_DOMAINS static domains, shared by all IOMMUs.
  * @refs is 0 when free, 1 once allocated, plus one per attached device.
  */
+struct pkvm_iommu_ops;
+
 struct kvm_hyp_iommu_domain {
 	atomic_t		refs;
 	pkvm_handle_t		domain_id;
 	void			*priv;
+	/* The driver that allocated the domain, set while it is allocated. */
+	struct pkvm_iommu_ops	*driver;
 };
 
 struct pkvm_iommu_ops {
