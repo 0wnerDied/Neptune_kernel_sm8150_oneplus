@@ -106,6 +106,8 @@ static int pkvm_iommu_snapshot_host_stage2(void)
 			goto out_unlock;
 	}
 
+	if (pkvm_iommu_ops->host_stage2_idmap_complete)
+		pkvm_iommu_ops->host_stage2_idmap_complete(true);
 	pkvm_idmap_initialized = true;
 
 out_unlock:
