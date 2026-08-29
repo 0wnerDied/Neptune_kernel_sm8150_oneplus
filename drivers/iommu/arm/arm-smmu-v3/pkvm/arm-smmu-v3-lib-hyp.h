@@ -44,9 +44,16 @@ int smmu_init_clock(void);
 	__ret;								\
 })
 
+/*
+ * The cached cons only lags behind the hardware, so a condition it satisfies
+ * holds for the hardware too: read the MMIO register only when it does not.
+ */
 static inline bool smmu_cmdq_has_space(struct arm_smmu_queue *cmdq, u32 n)
 {
 	struct arm_smmu_ll_queue *llq = &cmdq->llq;
+
+	if (queue_has_space(llq, n))
+		return true;
 
 	WRITE_ONCE(llq->cons, readl_relaxed(cmdq->cons_reg));
 	return queue_has_space(llq, n);
@@ -56,6 +63,9 @@ static inline bool smmu_cmdq_full(struct arm_smmu_queue *cmdq)
 {
 	struct arm_smmu_ll_queue *llq = &cmdq->llq;
 
+	if (!queue_full(llq))
+		return false;
+
 	WRITE_ONCE(llq->cons, readl_relaxed(cmdq->cons_reg));
 	return queue_full(llq);
 }
@@ -63,6 +73,9 @@ static inline bool smmu_cmdq_full(struct arm_smmu_queue *cmdq)
 static inline bool smmu_cmdq_empty(struct arm_smmu_queue *cmdq)
 {
 	struct arm_smmu_ll_queue *llq = &cmdq->llq;
+
+	if (queue_empty(llq))
+		return true;
 
 	WRITE_ONCE(llq->cons, readl_relaxed(cmdq->cons_reg));
 	return queue_empty(llq);
