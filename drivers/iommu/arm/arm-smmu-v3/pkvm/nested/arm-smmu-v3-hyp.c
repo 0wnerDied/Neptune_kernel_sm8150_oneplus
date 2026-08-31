@@ -358,11 +358,30 @@ static void smmu_tlb_flush_walk(unsigned long iova, size_t size,
 	smmu_tlb_inv_range(iova, size, granule, false);
 }
 
+static void smmu_iotlb_sync(struct iommu_iotlb_gather *gather)
+{
+	if (gather->start < gather->end)
+		smmu_tlb_inv_range(gather->start, gather->end - gather->start + 1,
+				   gather->pgsize, true);
+	iommu_iotlb_gather_init(gather);
+}
+
+/* As iommu_iotlb_gather_add_page(): a disjoint page or another size syncs first */
 static void smmu_tlb_add_page(struct iommu_iotlb_gather *gather,
 			      unsigned long iova, size_t granule,
 			      void *cookie)
 {
-	smmu_tlb_inv_range(iova, granule, granule, true);
+	if (!gather) {
+		smmu_tlb_inv_range(iova, granule, granule, true);
+		return;
+	}
+
+	if ((gather->pgsize && gather->pgsize != granule) ||
+	    iommu_iotlb_gather_is_disjoint(gather, iova, granule))
+		smmu_iotlb_sync(gather);
+
+	gather->pgsize = granule;
+	iommu_iotlb_gather_add_range(gather, iova, granule);
 }
 
 static const struct iommu_flush_ops smmu_tlb_ops = {
@@ -1455,9 +1474,9 @@ static int smmu_host_stage2_idmap(phys_addr_t start, phys_addr_t end, int prot)
 		struct iommu_iotlb_gather gather;
 		size_t unmapped;
 
+		iommu_iotlb_gather_init(&gather);
 		while (size) {
 			pgcount = size / pgsize;
-			iommu_iotlb_gather_init(&gather);
 			unmapped = pgtable->ops.unmap_pages(&pgtable->ops, start,
 							    pgsize, pgcount, &gather);
 			size -= unmapped;
@@ -1465,6 +1484,7 @@ static int smmu_host_stage2_idmap(phys_addr_t start, phys_addr_t end, int prot)
 			if (!unmapped)
 				break;
 		}
+		smmu_iotlb_sync(&gather);
 	}
 
 	if (ret)
