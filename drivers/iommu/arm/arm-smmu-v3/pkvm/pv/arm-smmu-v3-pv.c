@@ -1404,6 +1404,8 @@ static size_t smmu_pgsize_idmap(size_t size, u64 paddr, size_t pgsize_bitmap)
 	return BIT(__fls(pgsizes));
 }
 
+static void smmu_idmap_iotlb_sync(struct iommu_iotlb_gather *gather);
+
 static int smmu_host_stage2_idmap(phys_addr_t start, phys_addr_t end, int prot)
 {
 	size_t size;
@@ -1448,9 +1450,8 @@ static int smmu_host_stage2_idmap(phys_addr_t start, phys_addr_t end, int prot)
 				return 0;
 		}
 	} else {
+		iommu_iotlb_gather_init(&gather);
 		while (size) {
-			iommu_iotlb_gather_init(&gather);
-
 			pgsize = smmu_pgsize_idmap(size, start, pgtable->cfg.pgsize_bitmap);
 			pgcount = size / pgsize;
 			unmapped = pgtable->ops.unmap_pages(&pgtable->ops, start,
@@ -1461,6 +1462,8 @@ static int smmu_host_stage2_idmap(phys_addr_t start, phys_addr_t end, int prot)
 			size -= unmapped;
 			start += unmapped;
 		}
+		smmu_idmap_iotlb_sync(&gather);
+
 		/* Some memory were not unmapped. */
 		if (WARN_ON(size))
 			return -EINVAL;
@@ -1503,11 +1506,30 @@ static void smmu_idmap_tlb_flush_walk(unsigned long iova, size_t size,
 	smmu_tlb_inv_range_idmap(iova, size, granule, false);
 }
 
+static void smmu_idmap_iotlb_sync(struct iommu_iotlb_gather *gather)
+{
+	if (gather->start < gather->end)
+		smmu_tlb_inv_range_idmap(gather->start, gather->end - gather->start + 1,
+					 gather->pgsize, true);
+	iommu_iotlb_gather_init(gather);
+}
+
+/* As iommu_iotlb_gather_add_page(): a disjoint page or another size syncs first */
 static void smmu_idmap_tlb_add_page(struct iommu_iotlb_gather *gather,
 				    unsigned long iova, size_t granule,
 				    void *cookie)
 {
-	smmu_tlb_inv_range_idmap(iova, granule, granule, true);
+	if (!gather) {
+		smmu_tlb_inv_range_idmap(iova, granule, granule, true);
+		return;
+	}
+
+	if ((gather->pgsize && gather->pgsize != granule) ||
+	    iommu_iotlb_gather_is_disjoint(gather, iova, granule))
+		smmu_idmap_iotlb_sync(gather);
+
+	gather->pgsize = granule;
+	iommu_iotlb_gather_add_range(gather, iova, granule);
 }
 
 static const struct iommu_flush_ops smmu_idmap_tlb_ops = {
