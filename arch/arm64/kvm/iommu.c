@@ -19,7 +19,8 @@ static unsigned int requested_pool_pages;
  * @kern_ops: Kernel side of the driver, called from pkvm_iommu_init_driver().
  * @nr_pages: Number of pages the driver needs from the IOMMU pool, see
  *            kvm-arm.iommu_pgt_mem. The pool must hold the pages of all the
- *            registered drivers.
+ *            registered drivers. Zero when kvm-arm.iommu_pgt_mem is zero and
+ *            the driver fills the pool with pkvm_iommu_init_atomic_pool().
  *
  * Call before pKVM is finalised, from an initcall or from a module loaded by
  * pkvm_load_early_modules(). The hypervisor ops are registered from
@@ -39,7 +40,11 @@ int pkvm_iommu_register_driver(struct pkvm_iommu_driver *kern_ops,
 	if (!kern_ops)
 		return -ENODEV;
 
-	if (!nr_pages)
+	/*
+	 * A driver that asks for no pages uses pkvm_iommu_init_atomic_pool(),
+	 * which needs an empty boot pool.
+	 */
+	if (!nr_pages && pkvm_iommu_pages())
 		return -EINVAL;
 
 	if (nr_pages + requested_pool_pages > pkvm_iommu_pages()) {
@@ -80,6 +85,25 @@ int pkvm_iommu_register_hyp_ops(struct pkvm_iommu_ops *hyp_ops, pkvm_handle_t *d
 	return 0;
 }
 EXPORT_SYMBOL(pkvm_iommu_register_hyp_ops);
+
+/**
+ * pkvm_iommu_init_atomic_pool() - Initialise the IOMMU atomic pool from a memcache
+ * @atomic_mc: Pages for the pool. Each one is allocated as a whole, the pool
+ *             does not split or merge them.
+ *
+ * Alternative to kvm-arm.iommu_pgt_mem, which must be zero, for a driver
+ * registered with no pages. Only available before de-privilege, call from
+ * init_driver(). The hypervisor owns the pages it has taken, including on
+ * failure, so do not free @atomic_mc afterwards.
+ *
+ * Return: 0 on success.
+ */
+int pkvm_iommu_init_atomic_pool(struct kvm_hyp_memcache *atomic_mc)
+{
+	return kvm_call_hyp_nvhe(__pkvm_iommu_init_atomic_pool,
+				 atomic_mc->head, atomic_mc->nr_pages);
+}
+EXPORT_SYMBOL(pkvm_iommu_init_atomic_pool);
 
 /*
  * Called from finalize_pkvm() after the early modules are loaded and before

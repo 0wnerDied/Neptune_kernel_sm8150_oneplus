@@ -181,6 +181,9 @@ DECLARE_KVM_HOST_HCALL0(void, __pkvm_late_cpus_finalize)
  * set_identity, a domain belongs to the driver that allocated it.
  */
 DECLARE_KVM_HOST_HCALL(int, __pkvm_iommu_register_ops, struct pkvm_iommu_ops *, ops)
+/* @head and @nr_pages are those of a struct kvm_hyp_memcache */
+DECLARE_KVM_HOST_HCALL(int, __pkvm_iommu_init_atomic_pool,
+	phys_addr_t, head, unsigned long, nr_pages)
 
 DECLARE_KVM_HOST_HCALL0(int, __pkvm_prot_finalize)
 

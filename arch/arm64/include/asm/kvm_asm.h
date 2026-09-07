@@ -82,6 +82,7 @@ enum __kvm_host_smccc_func {
 	__KVM_HOST_SMCCC_FUNC___pkvm_register_hcall,
 	__KVM_HOST_SMCCC_FUNC___pkvm_late_cpus_finalize,
 	__KVM_HOST_SMCCC_FUNC___pkvm_iommu_register_ops,
+	__KVM_HOST_SMCCC_FUNC___pkvm_iommu_init_atomic_pool,
 
 	MARKER(__KVM_HOST_SMCCC_FUNC_MIN_PKVM),
 

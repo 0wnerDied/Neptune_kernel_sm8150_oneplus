@@ -216,6 +216,21 @@ out_unlock:
 	return ret;
 }
 
+int pkvm_iommu_init_atomic_pool(struct kvm_hyp_memcache *atomic_mc)
+{
+	int ret;
+
+	/* Can not use this HVC with kvm-arm.iommu_pgt_mem != 0 */
+	if (iommu_pages_pool_atomic.max_order)
+		return -EINVAL;
+
+	ret = hyp_pool_init_empty(&iommu_pages_pool_atomic, 1024 /* order = 10 */);
+	if (ret)
+		return ret;
+
+	return refill_hyp_pool(&iommu_pages_pool_atomic, atomic_mc);
+}
+
 int pkvm_iommu_init(void *pool_base, unsigned int nr_pages)
 {
 	int ret;

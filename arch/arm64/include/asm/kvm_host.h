@@ -1965,6 +1965,7 @@ struct pkvm_iommu_driver {
 int pkvm_iommu_register_driver(struct pkvm_iommu_driver *kern_ops,
 			       unsigned int nr_pages);
 int pkvm_iommu_register_hyp_ops(struct pkvm_iommu_ops *hyp_ops, pkvm_handle_t *drv_id);
+int pkvm_iommu_init_atomic_pool(struct kvm_hyp_memcache *atomic_mc);
 int __init pkvm_iommu_init_driver(void);
 
 /*
