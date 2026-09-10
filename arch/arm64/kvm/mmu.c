@@ -2032,9 +2032,8 @@ static int __pkvm_pin_user_pages(struct kvm *kvm, struct kvm_memory_slot *memslo
 	if (!pages)
 		return -ENOMEM;
 
-	mmap_read_lock(current->mm);
+	mmap_assert_locked(current->mm);
 	ret = pin_user_pages(hva, nr_pages, flags, pages);
-	mmap_read_unlock(current->mm);
 
 	if (ret == -EHWPOISON) {
 		kvm_send_hwpoison_signal(hva, PAGE_SHIFT);
@@ -2364,13 +2363,15 @@ static int pkvm_mem_abort(const struct kvm_s2_fault_desc *s2fd, size_t size)
 	/* Pairs with the smp_wmb() in kvm_mmu_invalidate_end(). */
 	smp_rmb();
 
+	mmap_read_lock(mm);
 	ret = __pkvm_pin_user_pages(kvm, memslot, gfn, nr_pages, &pages);
-	if (ret == -EHWPOISON)
-		return 0;
-	else if (ret)
-		return ret;
+	if (ret) {
+		mmap_read_unlock(mm);
+		return ret == -EHWPOISON ? 0 : ret;
+	}
 
 	ret = __pkvm_pages_to_ppages(s2fd, gfn, &nr_pages, pages, &ppages);
+	mmap_read_unlock(mm);
 	if (ret) {
 		unpin_user_pages(pages, nr_pages);
 		goto free_pages;
