@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -26,20 +27,18 @@
 #include <linux/capability.h>
 #include <linux/elf.h>
 #include <linux/filter.h>
+#include <linux/pidfd.h>
 #include <linux/android/bpf_fd_loader.h>
 
+#ifndef PIDFD_THREAD
+#define PIDFD_THREAD O_EXCL
+#endif
+
 #include "kselftest_harness.h"
+#include "test_loader_lskel.h"
 
 #define BPF_LD_MAP_IDX_VALUE(DST, MAP_IDX, VALUE_OFF) \
 	BPF_LD_IMM64_RAW_FULL(DST, BPF_PSEUDO_MAP_IDX_VALUE, 0, 0, MAP_IDX, VALUE_OFF)
-
-struct bpf_loader_ctx {
-	__u32 sz;
-	__u32 flags;
-	__u32 log_level;
-	__u32 log_size;
-	__u64 log_buf;
-};
 
 struct test_ctx {
 	struct bpf_loader_ctx hdr;
@@ -1175,6 +1174,350 @@ TEST_F(loader, shared_files_ebusy)
 
 	close(pipefd[0]);
 	close(pipefd[1]);
+	close(elf_fd);
+}
+
+TEST_F(loader, real_light_skeleton)
+{
+	size_t ctx_size = offsetof(struct test_loader_lskel, links);
+	int elf_fd = create_valid_loader_elf(test_loader_opts_insn, test_loader_opts_insn_sz,
+					     test_loader_opts_data, test_loader_opts_data_sz,
+					     "GPL", 4);
+	ASSERT_GE(elf_fd, 0);
+
+	/* Default mode (flags == 0): uninitialized skel buffer is zeroed by the kernel */
+	struct test_loader_lskel skel;
+
+	memset(&skel, 0xaa, sizeof(skel));
+	struct android_bpf_fd_loader_arg arg = {
+		.loader_fd = elf_fd,
+		.flags = 0,
+		.ctx_size = ctx_size,
+		.ctx = (uintptr_t)&skel.ctx,
+	};
+
+	ASSERT_EQ(ioctl(self->dev_fd, ANDROID_BPF_FD_LOADER_IOCTL_RECEIVE_FD, &arg), 0);
+	EXPECT_EQ(arg.prog_retval, 0);
+	EXPECT_EQ(skel.ctx.sz, 0U);
+	EXPECT_EQ(skel.ctx.flags, 0U);
+	EXPECT_TRUE(skel.maps.test_map.map_fd > 0);
+	EXPECT_TRUE(skel.progs.probe.prog_fd > 0);
+
+	/* Verify map metadata */
+	struct bpf_map_info minfo = { 0 };
+	union bpf_attr attr = { 0 };
+
+	attr.info.bpf_fd = skel.maps.test_map.map_fd;
+	attr.info.info_len = sizeof(minfo);
+	attr.info.info = (uintptr_t)&minfo;
+	EXPECT_EQ(syscall(__NR_bpf, BPF_OBJ_GET_INFO_BY_FD, &attr, sizeof(attr)), 0);
+	EXPECT_EQ(minfo.type, BPF_MAP_TYPE_ARRAY);
+	EXPECT_EQ(minfo.key_size, 4U);
+	EXPECT_EQ(minfo.value_size, 8U);
+	EXPECT_EQ(minfo.max_entries, 4U);
+	EXPECT_STREQ("test_map", minfo.name);
+
+	/* Verify map operations (update and lookup) */
+	uint32_t key = 0;
+	uint64_t val = 0xdeadbeefcafebabeULL;
+	uint64_t lookup_val = 0;
+
+	memset(&attr, 0, sizeof(attr));
+	attr.map_fd = skel.maps.test_map.map_fd;
+	attr.key = (uintptr_t)&key;
+	attr.value = (uintptr_t)&val;
+	EXPECT_EQ(syscall(__NR_bpf, BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr)), 0);
+
+	memset(&attr, 0, sizeof(attr));
+	attr.map_fd = skel.maps.test_map.map_fd;
+	attr.key = (uintptr_t)&key;
+	attr.value = (uintptr_t)&lookup_val;
+	EXPECT_EQ(syscall(__NR_bpf, BPF_MAP_LOOKUP_ELEM, &attr, sizeof(attr)), 0);
+	EXPECT_EQ(lookup_val, val);
+
+	/* Verify prog metadata */
+	struct bpf_prog_info pinfo = { 0 };
+
+	memset(&attr, 0, sizeof(attr));
+	attr.info.bpf_fd = skel.progs.probe.prog_fd;
+	attr.info.info_len = sizeof(pinfo);
+	attr.info.info = (uintptr_t)&pinfo;
+	EXPECT_EQ(syscall(__NR_bpf, BPF_OBJ_GET_INFO_BY_FD, &attr, sizeof(attr)), 0);
+	EXPECT_EQ(pinfo.type, BPF_PROG_TYPE_SOCKET_FILTER);
+	EXPECT_STREQ("probe", pinfo.name);
+
+	/* Execute probe via BPF_PROG_TEST_RUN to verify map relocation end-to-end */
+	unsigned char pkt[64] = { 0 };
+
+	memset(&attr, 0, sizeof(attr));
+	attr.test.prog_fd = skel.progs.probe.prog_fd;
+	attr.test.data_in = (uintptr_t)pkt;
+	attr.test.data_size_in = sizeof(pkt);
+	EXPECT_EQ(syscall(__NR_bpf, BPF_PROG_TEST_RUN, &attr, sizeof(attr)), 0);
+	EXPECT_EQ(attr.test.retval, (uint32_t)val);
+
+	if (skel.progs.probe.prog_fd > 0)
+		close(skel.progs.probe.prog_fd);
+	if (skel.maps.test_map.map_fd > 0)
+		close(skel.maps.test_map.map_fd);
+
+	/* Opt-in mode (F_LOADER_CTX): captures verifier logs */
+	struct test_loader_lskel log_skel = { 0 };
+	char log_buf[16384] = { 0 };
+
+	log_skel.ctx.sz = ctx_size;
+	log_skel.ctx.log_level = 1;
+	log_skel.ctx.log_size = sizeof(log_buf);
+	log_skel.ctx.log_buf = (uintptr_t)log_buf;
+
+	struct android_bpf_fd_loader_arg log_arg = {
+		.loader_fd = elf_fd,
+		.flags = ANDROID_BPF_FD_LOADER_F_LOADER_CTX,
+		.ctx_size = ctx_size,
+		.ctx = (uintptr_t)&log_skel.ctx,
+	};
+
+	ASSERT_EQ(ioctl(self->dev_fd, ANDROID_BPF_FD_LOADER_IOCTL_RECEIVE_FD, &log_arg), 0);
+	EXPECT_EQ(log_arg.prog_retval, 0);
+	EXPECT_GT(strlen(log_buf), 0U);
+	EXPECT_TRUE(log_skel.maps.test_map.map_fd > 0);
+	EXPECT_TRUE(log_skel.progs.probe.prog_fd > 0);
+
+	if (log_skel.progs.probe.prog_fd > 0)
+		close(log_skel.progs.probe.prog_fd);
+	if (log_skel.maps.test_map.map_fd > 0)
+		close(log_skel.maps.test_map.map_fd);
+	close(elf_fd);
+}
+
+struct steal_race_state {
+	int dev_fd;
+	int elf_fd;
+	atomic_int worker_tid;
+	atomic_int stop;
+	int unexpected_err;
+	int succeeded;
+	int ebusy_cnt;
+};
+
+static void *steal_race_worker(void *arg)
+{
+	struct steal_race_state *st = arg;
+
+	if (unshare(CLONE_FILES) != 0) {
+		st->unexpected_err = errno ?: -1;
+		atomic_store(&st->worker_tid, -1);
+		return NULL;
+	}
+
+	atomic_store(&st->worker_tid, (int)syscall(__NR_gettid));
+
+	for (int i = 0; i < 30; i++) {
+		struct test_loader_lskel skel = { 0 };
+		struct android_bpf_fd_loader_arg ioctl_arg = {
+			.loader_fd = st->elf_fd,
+			.ctx_size = offsetof(struct test_loader_lskel, links),
+			.ctx = (uintptr_t)&skel.ctx,
+		};
+
+		errno = 0;
+		int ret = ioctl(st->dev_fd, ANDROID_BPF_FD_LOADER_IOCTL_RECEIVE_FD, &ioctl_arg);
+
+		if (ret == 0) {
+			st->succeeded++;
+			if (skel.progs.probe.prog_fd > 0)
+				close(skel.progs.probe.prog_fd);
+			if (skel.maps.test_map.map_fd > 0)
+				close(skel.maps.test_map.map_fd);
+		} else if (errno == EBUSY) {
+			st->ebusy_cnt++;
+		} else {
+			st->unexpected_err = errno;
+			break;
+		}
+	}
+
+	atomic_store(&st->stop, 1);
+	return NULL;
+}
+
+static bool stolen_loader_prog_is_runnable(int fd)
+{
+	struct bpf_prog_info pinfo = { 0 };
+	union bpf_attr attr = { 0 };
+
+	attr.info.bpf_fd = fd;
+	attr.info.info_len = sizeof(pinfo);
+	attr.info.info = (uintptr_t)&pinfo;
+	if (syscall(__NR_bpf, BPF_OBJ_GET_INFO_BY_FD, &attr, sizeof(attr)) != 0)
+		return false;
+
+	if (pinfo.type != BPF_PROG_TYPE_SYSCALL ||
+	    strncmp(pinfo.name, "__loader.prog", sizeof(pinfo.name)) != 0)
+		return false;
+
+	struct test_loader_lskel skel = { 0 };
+
+	skel.ctx.sz = offsetof(struct test_loader_lskel, links);
+	memset(&attr, 0, sizeof(attr));
+	attr.test.prog_fd = fd;
+	attr.test.ctx_in = (uintptr_t)&skel.ctx;
+	attr.test.ctx_size_in = skel.ctx.sz;
+
+	int ret = syscall(__NR_bpf, BPF_PROG_TEST_RUN, &attr, sizeof(attr));
+
+	if (skel.progs.probe.prog_fd > 0)
+		close(skel.progs.probe.prog_fd);
+	if (skel.maps.test_map.map_fd > 0)
+		close(skel.maps.test_map.map_fd);
+
+	return ret == 0 && (int)attr.test.retval >= 0;
+}
+
+static bool stolen_loader_map_has_data(int fd)
+{
+	struct bpf_map_info minfo = { 0 };
+	union bpf_attr attr = { 0 };
+
+	attr.info.bpf_fd = fd;
+	attr.info.info_len = sizeof(minfo);
+	attr.info.info = (uintptr_t)&minfo;
+	if (syscall(__NR_bpf, BPF_OBJ_GET_INFO_BY_FD, &attr, sizeof(attr)) != 0)
+		return false;
+
+	if (minfo.type != BPF_MAP_TYPE_ARRAY ||
+	    strncmp(minfo.name, "__loader.map", sizeof(minfo.name)) != 0 ||
+	    minfo.value_size != test_loader_opts_data_sz)
+		return false;
+
+	unsigned char *buf = calloc(1, minfo.value_size);
+
+	if (!buf)
+		return false;
+
+	uint32_t key = 0;
+
+	memset(&attr, 0, sizeof(attr));
+	attr.map_fd = fd;
+	attr.key = (uintptr_t)&key;
+	attr.value = (uintptr_t)buf;
+
+	/*
+	 * Check whether any non-zero payload byte from `test_loader_opts_data` was populated into
+	 * `__loader.map`. (Ignore zeroed relocation slots such as `btf_load_attr.btf`, which a
+	 * concurrent `BPF_PROG_TEST_RUN` from `stolen_loader_prog_is_runnable()` may write via
+	 * `emit_rel_store` before failing its first `bpf_sys_bpf()` call with `-EINVAL`.)
+	 */
+	bool has_payload = false;
+
+	if (syscall(__NR_bpf, BPF_MAP_LOOKUP_ELEM, &attr, sizeof(attr)) == 0) {
+		for (uint32_t i = 0; i < minfo.value_size; i++) {
+			if ((unsigned char)test_loader_opts_data[i] != 0 && buf[i] != 0) {
+				has_payload = true;
+				break;
+			}
+		}
+	}
+
+	free(buf);
+	return has_payload;
+}
+
+TEST_F(loader, loader_objects_not_stealable)
+{
+	int elf_fd = create_valid_loader_elf(test_loader_opts_insn, test_loader_opts_insn_sz,
+					     test_loader_opts_data, test_loader_opts_data_sz,
+					     "GPL", 4);
+	ASSERT_GE(elf_fd, 0);
+
+	struct steal_race_state st = {
+		.dev_fd = self->dev_fd,
+		.elf_fd = elf_fd,
+		.worker_tid = 0,
+		.stop = 0,
+	};
+
+	pthread_t tid;
+
+	ASSERT_EQ(pthread_create(&tid, NULL, steal_race_worker, &st), 0);
+
+	int wtid = 0;
+
+	while ((wtid = atomic_load(&st.worker_tid)) == 0)
+		sched_yield();
+
+	int pidfd = -1;
+
+	if (wtid > 0)
+		pidfd = (int)syscall(__NR_pidfd_open, wtid, PIDFD_THREAD);
+
+	bool stolen_prog_runnable = false;
+	bool stolen_map_populated = false;
+
+	while (!atomic_load(&st.stop)) {
+		if (pidfd >= 0) {
+			for (int slot = elf_fd + 1; slot <= elf_fd + 6; slot++) {
+				int got = (int)syscall(__NR_pidfd_getfd, pidfd, slot, 0);
+
+				if (got >= 0) {
+					if (stolen_loader_prog_is_runnable(got))
+						stolen_prog_runnable = true;
+					if (stolen_loader_map_has_data(got))
+						stolen_map_populated = true;
+					close(got);
+				}
+			}
+		}
+
+		uint32_t id = 0;
+
+		for (;;) {
+			union bpf_attr next_attr = { .start_id = id };
+
+			if (syscall(__NR_bpf, BPF_PROG_GET_NEXT_ID, &next_attr,
+				    sizeof(next_attr)) != 0)
+				break;
+			id = next_attr.next_id;
+
+			union bpf_attr fd_attr = { .prog_id = id };
+			int pfd = (int)syscall(__NR_bpf, BPF_PROG_GET_FD_BY_ID, &fd_attr,
+					       sizeof(fd_attr));
+			if (pfd >= 0) {
+				if (stolen_loader_prog_is_runnable(pfd))
+					stolen_prog_runnable = true;
+				close(pfd);
+			}
+		}
+
+		id = 0;
+		for (;;) {
+			union bpf_attr next_attr = { .start_id = id };
+
+			if (syscall(__NR_bpf, BPF_MAP_GET_NEXT_ID, &next_attr,
+				    sizeof(next_attr)) != 0)
+				break;
+			id = next_attr.next_id;
+
+			union bpf_attr fd_attr = { .map_id = id };
+			int mfd = (int)syscall(__NR_bpf, BPF_MAP_GET_FD_BY_ID, &fd_attr,
+					       sizeof(fd_attr));
+			if (mfd >= 0) {
+				if (stolen_loader_map_has_data(mfd))
+					stolen_map_populated = true;
+				close(mfd);
+			}
+		}
+	}
+
+	EXPECT_EQ(pthread_join(tid, NULL), 0);
+	if (pidfd >= 0)
+		close(pidfd);
+
+	EXPECT_EQ(st.unexpected_err, 0);
+	EXPECT_FALSE(stolen_prog_runnable);
+	EXPECT_FALSE(stolen_map_populated);
+	EXPECT_GT(st.succeeded + st.ebusy_cnt, 0);
+
 	close(elf_fd);
 }
 
