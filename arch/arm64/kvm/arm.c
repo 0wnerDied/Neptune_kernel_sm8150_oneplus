@@ -1704,9 +1704,12 @@ int kvm_vm_ioctl_irq_line(struct kvm *kvm, struct kvm_irq_level *irq_level,
 	return -EINVAL;
 }
 
-static unsigned long system_supported_vcpu_features(void)
+static unsigned long system_supported_vcpu_features(struct kvm_vcpu *vcpu)
 {
 	unsigned long features = KVM_VCPU_VALID_FEATURES;
+
+	if (vcpu->kvm->arch.vm_flavor == VM_PROTECTED_PKVM)
+		kvm_pkvm_vcpu_allowed_features(vcpu->kvm, &features);
 
 	if (!cpus_have_final_cap(ARM64_HAS_32BIT_EL1))
 		clear_bit(KVM_ARM_VCPU_EL1_32BIT, &features);
@@ -1745,21 +1748,13 @@ static int kvm_vcpu_init_check_features(struct kvm_vcpu *vcpu,
 			return -ENOENT;
 	}
 
-	if (features & ~system_supported_vcpu_features())
+	if (features & ~system_supported_vcpu_features(vcpu))
 		return -EINVAL;
 
-	/* Reject features EL2 would drop when it creates the hyp VM. */
-	if (vcpu_is_protected(vcpu)) {
-		DECLARE_BITMAP(allowed, KVM_VCPU_MAX_FEATURES);
-
-		kvm_pkvm_vcpu_allowed_features(vcpu->kvm, allowed);
-		if (!bitmap_subset(&features, allowed, KVM_VCPU_MAX_FEATURES))
-			return -EINVAL;
-
-		/* EL2 implements PSCI 1.1; the host must not dispatch as 0.1. */
-		if (!test_bit(KVM_ARM_VCPU_PSCI_0_2, &features))
-			return -EINVAL;
-	}
+	/* EL2 implements PSCI 1.1; the host must not dispatch as 0.1. */
+	if (vcpu_is_protected(vcpu) &&
+	    !test_bit(KVM_ARM_VCPU_PSCI_0_2, &features))
+		return -EINVAL;
 
 	/*
 	 * For now make sure that both address/generic pointer authentication
