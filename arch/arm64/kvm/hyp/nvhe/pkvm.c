@@ -17,6 +17,7 @@
 #include <hyp/adjust_pc.h>
 
 #include <nvhe/alloc.h>
+#include <nvhe/arm-smccc.h>
 #include <nvhe/mem_protect.h>
 #include <nvhe/memory.h>
 #include <nvhe/modules.h>
@@ -1787,7 +1788,7 @@ static bool pkvm_forward_trng(struct kvm_vcpu *vcpu)
 		fallthrough;
 	case ARM_SMCCC_TRNG_VERSION:
 	case ARM_SMCCC_TRNG_GET_UUID:
-		arm_smccc_1_1_smc(fn, arg1, &res);
+		hyp_smccc_1_1_smc(fn, arg1, &res);
 		smccc_set_retval(vcpu, res.a0, res.a1, res.a2, res.a3);
 		memzero_explicit(&res, sizeof(res));
 		break;
