@@ -189,6 +189,7 @@ TEST_GEN_PROGS_arm64 += arm64/pkvm_boot
 TEST_GEN_PROGS_arm64 += arm64/pkvm_mem_share
 TEST_GEN_PROGS_arm64 += arm64/pkvm_mmio_guard
 TEST_GEN_PROGS_arm64 += arm64/pkvm_pvmfw
+TEST_GEN_PROGS_arm64 += arm64/pkvm_vcpu_regs
 TEST_GEN_PROGS_arm64 += arm64/psci_test
 TEST_GEN_PROGS_arm64 += arm64/sea_to_user
 TEST_GEN_PROGS_arm64 += arm64/set_id_regs
