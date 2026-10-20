@@ -7,6 +7,7 @@
  * Author: Will Deacon <will@kernel.org>
  */
 
+#include <errno.h>
 #include <linux/arm-smccc.h>
 #include <linux/kernel.h>
 
@@ -148,7 +149,7 @@ static gpa_t pkvm_boot_args_gpa(struct kvm_vcpu *vcpu)
 	return pkvm_idmap_gpa_val + vm->page_size - (vcpu->id + 1) * sizeof(struct pvm_boot_args);
 }
 
-void pkvm_vcpu_setup_boot(struct kvm_vcpu *vcpu, void *guest_code)
+static void pkvm_snapshot_boot_args(struct kvm_vcpu *vcpu, void *guest_code)
 {
 	struct pvm_boot_args *args = addr_gpa2hva(vcpu->vm, pkvm_boot_args_gpa(vcpu));
 	int i;
@@ -165,8 +166,37 @@ void pkvm_vcpu_setup_boot(struct kvm_vcpu *vcpu, void *guest_code)
 	args->vbar_el1  = vcpu_get_reg(vcpu, KVM_ARM64_SYS_REG(SYS_VBAR_EL1));
 	args->tpidr_el1 = vcpu_get_reg(vcpu, KVM_ARM64_SYS_REG(SYS_TPIDR_EL1));
 	args->sp_el1    = vcpu_get_reg(vcpu, ARM64_CORE_REG(sp_el1));
+}
 
+void pkvm_vcpu_setup_boot(struct kvm_vcpu *vcpu, void *guest_code)
+{
+	pkvm_snapshot_boot_args(vcpu, guest_code);
 	vcpu_set_reg(vcpu, ARM64_CORE_REG(regs.regs[0]), pkvm_boot_args_gpa(vcpu));
+}
+
+gpa_t pkvm_vcpu_setup_boot_secondary(struct kvm_vcpu *vcpu, void *guest_code)
+{
+	int ret;
+
+	pkvm_snapshot_boot_args(vcpu, guest_code);
+
+	/*
+	 * Create the hyp vCPU so a guest CPU_ON can resolve its MPIDR. KVM_RUN on a
+	 * powered-off vCPU blocks, but with immediate_exit set it returns once the
+	 * hyp vCPU exists.
+	 */
+	vcpu->run->immediate_exit = 1;
+	ret = __vcpu_run(vcpu);
+	vcpu->run->immediate_exit = 0;
+	TEST_ASSERT(ret == -1 && errno == EINTR,
+		    "secondary hyp-vCPU registration: rc %d errno %d", ret, errno);
+
+	return pkvm_boot_args_gpa(vcpu);
+}
+
+gpa_t pkvm_idmap_gpa(void)
+{
+	return pkvm_idmap_gpa_val;
 }
 
 struct kvm_vm *pkvm_vm_create_with_one_vcpu(struct kvm_vcpu **vcpu, void *guest_code)

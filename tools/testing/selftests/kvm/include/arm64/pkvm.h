@@ -46,6 +46,10 @@ struct kvm_vm *pkvm_vm_create_with_one_vcpu(struct kvm_vcpu **vcpu, void *guest_
 /* Call after all register setup: later register writes don't reach the guest. */
 void pkvm_vcpu_setup_boot(struct kvm_vcpu *vcpu, void *guest_code);
 
+/* Call before the primary's first run. */
+gpa_t pkvm_vcpu_setup_boot_secondary(struct kvm_vcpu *vcpu, void *guest_code);
+gpa_t pkvm_idmap_gpa(void);
+
 void pkvm_run_loop(struct kvm_vcpu *vcpu, void (*on_sync)(struct kvm_vm *vm, struct ucall *uc));
 size_t pkvm_host_locked_vm(void);
 
