@@ -188,6 +188,7 @@ TEST_GEN_PROGS_arm64 += arm64/page_fault_test
 TEST_GEN_PROGS_arm64 += arm64/pkvm_boot
 TEST_GEN_PROGS_arm64 += arm64/pkvm_mem_share
 TEST_GEN_PROGS_arm64 += arm64/pkvm_mmio_guard
+TEST_GEN_PROGS_arm64 += arm64/pkvm_pvmfw
 TEST_GEN_PROGS_arm64 += arm64/psci_test
 TEST_GEN_PROGS_arm64 += arm64/sea_to_user
 TEST_GEN_PROGS_arm64 += arm64/set_id_regs
@@ -268,6 +269,11 @@ TEST_PROGS += $(TEST_PROGS_$(ARCH))
 TEST_GEN_PROGS += $(TEST_GEN_PROGS_$(ARCH))
 TEST_GEN_PROGS_EXTENDED += $(TEST_GEN_PROGS_EXTENDED_$(ARCH))
 LIBKVM += $(LIBKVM_$(ARCH))
+
+# Raw pvmfw stub blob, the host's pvmfw= image for pkvm_pvmfw's tier 2.
+ifeq ($(ARCH),arm64)
+TEST_GEN_FILES += arm64/pvmfw_stub.bin
+endif
 
 OVERRIDE_TARGETS = 1
 
@@ -367,6 +373,7 @@ EXTRA_CLEAN += $(GEN_HDRS) \
 	       $(SPLIT_TEST_GEN_OBJ) \
 	       $(TEST_DEP_FILES) \
 	       $(TEST_GEN_OBJ) \
+	       $(OUTPUT)/arm64/pvmfw_stub.o $(OUTPUT)/arm64/pvmfw_stub.d \
 	       cscope.*
 
 $(LIBKVM_C_OBJ): $(OUTPUT)/%.o: %.c $(GEN_HDRS)
@@ -374,6 +381,12 @@ $(LIBKVM_C_OBJ): $(OUTPUT)/%.o: %.c $(GEN_HDRS)
 
 $(LIBKVM_S_OBJ): $(OUTPUT)/%.o: %.S $(GEN_HDRS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c $< -o $@
+
+# The stub is position-independent with no relocations, so its .text is the image.
+$(OUTPUT)/arm64/pvmfw_stub.bin: arm64/pvmfw_stub.S include/arm64/pkvm.h \
+				include/arm64/pkvm_pvmfw.h $(GEN_HDRS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c $< -o $(OUTPUT)/arm64/pvmfw_stub.o
+	$(CROSS_COMPILE)objcopy -j .text -O binary $(OUTPUT)/arm64/pvmfw_stub.o $@
 
 # Compile the string overrides as freestanding to prevent the compiler from
 # generating self-referential code, e.g. without "freestanding" the compiler may
