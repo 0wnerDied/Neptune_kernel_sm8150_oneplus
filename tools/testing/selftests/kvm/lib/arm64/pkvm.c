@@ -113,7 +113,7 @@ struct kvm_vm *pkvm_vm_create(unsigned int nr_vcpus, u32 features, struct kvm_vc
 		struct kvm_vcpu_init init;
 
 		kvm_get_default_vcpu_target(vm, &init);
-		init.features[0] |= features;
+		init.features[0] |= features | BIT(KVM_ARM_VCPU_PSCI_0_2);
 		if (i > 0)
 			init.features[0] |= BIT(KVM_ARM_VCPU_POWER_OFF);
 
