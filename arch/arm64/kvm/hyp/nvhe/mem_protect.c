@@ -764,23 +764,21 @@ static int host_stage2_set_owner_metadata_locked(phys_addr_t addr, u64 size,
 
 int host_stage2_set_owner_locked(phys_addr_t addr, u64 size, u8 owner_id)
 {
+	bool is_memory = range_is_memory(addr, addr + size);
 	int ret = -EINVAL;
 
 	switch (owner_id) {
 	case PKVM_ID_HOST:
-		if (!range_is_memory(addr, addr + size))
-			return -EPERM;
-
-		ret = host_stage2_idmap_locked(addr, size, PKVM_HOST_MEM_PROT);
+		ret = host_stage2_idmap_locked(addr, size, default_host_prot(is_memory));
 		if (ret)
 			break;
-		__host_update_page_state(addr, size, PKVM_PAGE_OWNED);
+		/* MMIO has no hyp_vmemmap, so no host page state to track. */
+		if (is_memory)
+			__host_update_page_state(addr, size, PKVM_PAGE_OWNED);
 		ret = WARN_ON(pkvm_iommu_host_stage2_idmap(addr, addr + size, PKVM_HOST_MEM_PROT));
 		break;
 	case PKVM_ID_HYP:
-		ret = host_stage2_set_owner_metadata_locked(addr, size,
-							    owner_id, 0,
-							    true, 0);
+		ret = host_stage2_set_owner_metadata_locked(addr, size, owner_id, 0, is_memory, 0);
 		break;
 	}
 
