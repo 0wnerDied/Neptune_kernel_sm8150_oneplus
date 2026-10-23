@@ -1683,6 +1683,9 @@ update:
 	} else {
 		ret = host_stage2_idmap_locked(
 				addr, nr_pages << PAGE_SHIFT, prot);
+		if (!ret)
+			ret = WARN_ON(pkvm_iommu_host_stage2_idmap(addr, end,
+								   prot & KVM_PGTABLE_PROT_RWX));
 	}
 
 	if (WARN_ON(ret) || !page || !prot)
