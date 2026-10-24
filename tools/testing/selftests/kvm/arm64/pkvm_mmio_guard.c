@@ -32,11 +32,8 @@
 #define IPA_NISV	(MMIO_BASE + 9 * PAGE_SIZE)	/* mapped, guarded */
 #define IPA_STRADDLE	(MMIO_BASE + 10 * PAGE_SIZE)	/* mapped, guarded, next page not */
 
-/*
- * Enable once handle_pvm_exit_dabt() calls __pkvm_check_ioguard_page(), as it
- * does in android17-6.18. Until then EL2 forwards every ISV-valid data abort.
- */
-#define MMIO_GUARD_ENFORCED	false
+/* handle_pvm_exit_dabt() checks the MMIO guard (__pkvm_check_ioguard_page()). */
+#define MMIO_GUARD_ENFORCED	true
 
 static volatile bool dabt_seen;
 static volatile u64 dabt_far;
