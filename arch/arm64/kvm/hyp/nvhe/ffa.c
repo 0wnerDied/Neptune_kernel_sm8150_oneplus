@@ -370,15 +370,17 @@ static int do_ffa_rxtx_guest_map(struct kvm_cpu_context *ctxt,
 	hyp_spin_lock(&kvm_ffa_hyp_lock);
 	ffa_buf = ffa_get_buffers(hyp_vcpu);
 	if (ffa_buf->tx) {
+		hyp_spin_unlock(&kvm_ffa_hyp_lock);
 		ret = -EACCES;
-		goto out_unlock;
+		goto out_err_with_rx;
 	}
 
 	ffa_buf->tx = (void *)tx_va;
 	ffa_buf->rx = (void *)rx_va;
-out_unlock:
 	hyp_spin_unlock(&kvm_ffa_hyp_lock);
-	return ret;
+	return 0;
+out_err_with_rx:
+	WARN_ON(__pkvm_guest_unshare_hyp_page(hyp_vcpu, rx));
 out_err_with_tx:
 	WARN_ON(__pkvm_guest_unshare_hyp_page(hyp_vcpu, tx));
 out_err:
