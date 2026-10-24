@@ -30,11 +30,8 @@
 #define PVMFW_ARG(i)	(0xf00dbeef00000000UL | (u64)(i))
 #define X15_SENTINEL	0xdeaddeaddeaddeadUL
 
-/*
- * Enable once init_pkvm_hyp_vm() rejects an unaligned pvmfw load address, as it
- * does in android17-6.18. Until then EL2 creates the VM and the vCPU runs.
- */
-#define PVMFW_CHECKS_ALIGNMENT	false
+/* init_pkvm_hyp_vm() rejects an unaligned pvmfw load address. */
+#define PVMFW_CHECKS_ALIGNMENT	true
 
 /*
  * Enable once EL2 stops copying pvmfw into the range after the guest relinquishes
