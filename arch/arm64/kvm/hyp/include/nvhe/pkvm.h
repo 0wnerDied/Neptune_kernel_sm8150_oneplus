@@ -96,7 +96,7 @@ struct pkvm_hyp_vm {
 	struct pkvm_hyp_vcpu *vcpus[];
 };
 
-struct ffa_mem_transfer *__pkvm_get_vm_ffa_transfer(u16 handle);
+struct ffa_mem_transfer *__pkvm_get_vm_ffa_transfer(u64 handle);
 
 extern hyp_rwlock_t vm_table_lock;
 

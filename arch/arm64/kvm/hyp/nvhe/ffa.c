@@ -1120,11 +1120,10 @@ static void do_ffa_mem_reclaim(struct arm_smccc_1_2_regs *res,
 		}
 
 		goto out_reclaim;
-	} else {
-		transfer = __pkvm_get_vm_ffa_transfer(handle);
-
-		/* Prevent the host from replicating a transfer handle used by the guest */
-		WARN_ON(transfer);
+	} else if (__pkvm_get_vm_ffa_transfer(handle)) {
+		/* The handle is a guest's; the host may not reclaim it */
+		ret = FFA_RET_DENIED;
+		goto out_unlock;
 	}
 
 	buf = hyp_buffers.tx;
