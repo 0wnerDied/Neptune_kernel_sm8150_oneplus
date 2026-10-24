@@ -3,9 +3,11 @@
 #ifndef __ARM64_KVM_PKVM_MODULE_H__
 #define __ARM64_KVM_PKVM_MODULE_H__
 
+#include <asm/kvm_hcall.h>
 #include <asm/kvm_pgtable.h>
 #include <linux/android_kabi.h>
 #include <linux/export.h>
+#include <linux/module.h>
 
 typedef void (*dyn_hcall_t)(struct user_pt_regs *);
 
