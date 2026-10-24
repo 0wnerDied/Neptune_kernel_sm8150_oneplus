@@ -826,6 +826,7 @@ int host_stage2_set_owner_locked(phys_addr_t addr, u64 size, u8 owner_id)
 		break;
 	case PKVM_ID_HYP:
 	case PKVM_ID_FFA:
+	case PKVM_ID_PROTECTED:
 		ret = host_stage2_set_owner_metadata_locked(addr, size, owner_id, 0, is_memory, 0);
 		break;
 	}
