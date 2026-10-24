@@ -9,7 +9,7 @@
 #include <linux/kernel.h>
 #include <asm/kvm_pkvm_module.h>
 
-#define HYP_EVENT_FILE ../../../../drivers/misc/pkvm-smc/pkvm/events.h
+#define REMOTE_EVENT_INCLUDE_FILE drivers/misc/pkvm-smc/pkvm/events.h
 #include <asm/kvm_define_hypevents.h>
 
 int kvm_nvhe_sym(pkvm_smc_filter_hyp_init)(const struct pkvm_module_ops *ops);
