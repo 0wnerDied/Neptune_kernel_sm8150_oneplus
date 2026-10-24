@@ -2011,6 +2011,7 @@ static int __pkvm_pin_user_pages(struct kvm *kvm, struct kvm_memory_slot *memslo
 	unsigned int flags = FOLL_HWPOISON | FOLL_LONGTERM | FOLL_WRITE;
 	struct page **pages;
 	long ret;
+	u64 p;
 
 	pages = kvcalloc(nr_pages, sizeof(struct page *), GFP_KERNEL_ACCOUNT);
 	if (!pages)
@@ -2035,6 +2036,15 @@ static int __pkvm_pin_user_pages(struct kvm *kvm, struct kvm_memory_slot *memslo
 		unpin_user_pages(pages, ret);
 		ret = -EFAULT;
 		goto err;
+	}
+
+	/* No page-cache pages: see pkvm_pin_user_pages() */
+	for (p = 0; p < nr_pages; p++) {
+		if (!folio_test_swapbacked(page_folio(pages[p]))) {
+			unpin_user_pages(pages, nr_pages);
+			ret = -EIO;
+			goto err;
+		}
 	}
 
 	*__pages = pages;
