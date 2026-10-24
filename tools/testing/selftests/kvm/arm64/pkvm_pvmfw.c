@@ -33,11 +33,8 @@
 /* init_pkvm_hyp_vm() rejects an unaligned pvmfw load address. */
 #define PVMFW_CHECKS_ALIGNMENT	true
 
-/*
- * Enable once EL2 stops copying pvmfw into the range after the guest relinquishes
- * a page of it, as it does in android17-6.18. Until then the refault gets the blob.
- */
-#define PVMFW_COPIED_ONCE	false
+/* EL2 stops copying pvmfw into the range once the guest relinquishes a page of it. */
+#define PVMFW_COPIED_ONCE	true
 
 static_assert(offsetof(struct pvmfw_capture, regs) == CAPTURE_OFF_REGS, "CAPTURE_OFF_REGS");
 static_assert(offsetof(struct pvmfw_capture, entry_pc) == CAPTURE_OFF_ENTRY_PC,
