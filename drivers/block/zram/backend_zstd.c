@@ -127,9 +127,8 @@ static void zstd_destroy(struct zcomp_ctx *ctx)
 
 static int zstd_create(struct zcomp_params *params, struct zcomp_ctx *ctx)
 {
+	struct zstd_params *zp = params->drv_data;
 	struct zstd_ctx *zctx;
-	zstd_parameters prm;
-	size_t sz;
 
 	zctx = kzalloc_obj(*zctx);
 	if (!zctx)
@@ -137,8 +136,8 @@ static int zstd_create(struct zcomp_params *params, struct zcomp_ctx *ctx)
 
 	ctx->context = zctx;
 	if (params->dict_sz == 0) {
-		prm = zstd_get_params(params->level, PAGE_SIZE);
-		sz = zstd_cctx_workspace_bound(&prm.cParams);
+		size_t sz = zstd_cctx_workspace_bound(&zp->cprm.cParams);
+
 		zctx->cctx_mem = vzalloc(sz);
 		if (!zctx->cctx_mem)
 			goto error;
@@ -156,8 +155,6 @@ static int zstd_create(struct zcomp_params *params, struct zcomp_ctx *ctx)
 		if (!zctx->dctx)
 			goto error;
 	} else {
-		struct zstd_params *zp = params->drv_data;
-
 		zctx->cctx = zstd_create_cctx_advanced(zp->custom_mem);
 		if (!zctx->cctx)
 			goto error;
