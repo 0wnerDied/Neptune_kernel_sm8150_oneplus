@@ -410,7 +410,8 @@ static void do_ffa_rxtx_unmap(struct arm_smccc_1_2_regs *res,
 		goto out;
 	}
 
-	if (hyp_vcpu_to_ffa_handle(hyp_vcpu) != id) {
+	/* A VM calls at the virtual instance, where w1 is SBZ */
+	if (id && hyp_vcpu_to_ffa_handle(hyp_vcpu) != id) {
 		ret = FFA_RET_INVALID_PARAMETERS;
 		goto out;
 	}
