@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * pkvm_exceptions - debug exceptions in a protected VM: a hardware breakpoint, a
+ * pkvm_exceptions - exceptions in a protected VM: a hardware breakpoint, a
  * watchpoint and a single step, each programmed through the debug registers EL2
- * emulates and caught by the guest's own handler.
+ * emulates and caught by the guest's own handler, and a virtual SError the host
+ * pends, which the guest takes only once it unmasks it.
  *
  * Copyright (C) 2026 Google LLC
  * Author: Fuad Tabba <tabba@google.com>
@@ -35,12 +36,17 @@
 
 #define NR_STEPS	3
 
+enum { CMD_PEND_SERROR, CMD_CHECK_SERROR };
+
 extern unsigned char hw_bp, ss_start;
 
 static volatile u64 ex_pc, ex_addr;
 static volatile u64 ss_addr[NR_STEPS + 1];
 static volatile int ss_idx;
 static volatile char write_data;
+static volatile bool serror_taken;
+
+static struct kvm_vcpu *serror_vcpu;
 
 /* Masks debug on return so the breakpointed instruction runs. */
 static void hw_bp_handler(struct ex_regs *regs)
@@ -147,6 +153,63 @@ static void guest_single_step(void)
 	GUEST_DONE();
 }
 
+static void serror_handler(struct ex_regs *regs)
+{
+	GUEST_ASSERT_EQ(ESR_ELx_EC(read_sysreg(esr_el1)), ESR_ELx_EC_SERROR);
+	serror_taken = true;
+}
+
+/*
+ * The guest sees the pended SError in ISR_EL1.A while PSTATE.A masks it and
+ * takes it on unmasking: EL2 must deliver it through HCR_EL2.VSE, since the host
+ * can't see a protected guest's PSTATE.A to decide the masking for it.
+ */
+static void guest_serror(void)
+{
+	pkvm_guest_init();
+
+	GUEST_SYNC(CMD_PEND_SERROR);
+	GUEST_ASSERT(read_sysreg(isr_el1) & ISR_EL1_A);
+	GUEST_ASSERT(!serror_taken);
+
+	local_serror_enable();
+	isb();
+	local_serror_disable();
+
+	GUEST_ASSERT(serror_taken);
+	GUEST_SYNC(CMD_CHECK_SERROR);
+	GUEST_DONE();
+}
+
+static void serror_sync(struct kvm_vm *vm, struct ucall *uc)
+{
+	struct kvm_vcpu_events events = {};
+
+	switch (uc->args[1]) {
+	case CMD_PEND_SERROR:
+		events.exception.serror_pending = true;
+		vcpu_events_set(serror_vcpu, &events);
+		memset(&events, 0, sizeof(events));
+		vcpu_events_get(serror_vcpu, &events);
+		TEST_ASSERT(events.exception.serror_pending, "vSError not pending after injection");
+		break;
+	case CMD_CHECK_SERROR:
+		vcpu_events_get(serror_vcpu, &events);
+		TEST_ASSERT(!events.exception.serror_pending, "vSError still pending once taken");
+		break;
+	}
+}
+
+static void test_serror(void)
+{
+	struct kvm_vm *vm;
+
+	vm = pkvm_vm_create_with_one_vcpu(&serror_vcpu, guest_serror);
+	vm_install_exception_handler(vm, VECTOR_ERROR_CURRENT, serror_handler);
+	pkvm_run_loop(serror_vcpu, serror_sync);
+	kvm_vm_free(vm);
+}
+
 static void run_guest(void *guest_code, int ec, handler_fn handler)
 {
 	struct kvm_vcpu *vcpu;
@@ -163,7 +226,7 @@ int main(void)
 	TEST_REQUIRE(kvm_check_cap(KVM_CAP_ARM_PROTECTED_VM));
 
 	ksft_print_header();
-	ksft_set_plan(3);
+	ksft_set_plan(4);
 
 	run_guest(guest_hw_breakpoint, ESR_ELx_EC_BREAKPT_CUR, hw_bp_handler);
 	ksft_test_result_pass("hardware breakpoint\n");
@@ -173,6 +236,9 @@ int main(void)
 
 	run_guest(guest_single_step, ESR_ELx_EC_SOFTSTP_CUR, ss_handler);
 	ksft_test_result_pass("single step\n");
+
+	test_serror();
+	ksft_test_result_pass("virtual SError taken on unmasking\n");
 
 	ksft_finished();
 }
