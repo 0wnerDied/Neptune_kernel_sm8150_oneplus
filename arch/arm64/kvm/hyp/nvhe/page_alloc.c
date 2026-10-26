@@ -98,21 +98,15 @@ static void __hyp_attach_page(struct hyp_pool *pool,
 {
 	phys_addr_t phys = hyp_page_to_phys(p);
 	struct hyp_page *buddy;
-	bool coalesce = true;
 	u8 order = p->order;
-
-	/*
-	 * 'external' pages are never coalesced and their ->order field
-	 * untrusted as they bypass hyp_pool_init(). Enforce order-0.
-	 */
-	if (phys < pool->range_start || phys >= pool->range_end) {
-		order = 0;
-		coalesce = false;
-	}
 
 	memset(hyp_page_to_virt(p), 0, PAGE_SIZE << order);
 
-	if (!coalesce)
+	/*
+	 * 'external' pages are never coalesced. They bypass hyp_pool_init(), so
+	 * their order is set by the code admitting them to the pool.
+	 */
+	if (phys < pool->range_start || phys >= pool->range_end)
 		goto insert;
 
 	/*
@@ -153,8 +147,10 @@ static struct hyp_page *__hyp_extract_page(struct hyp_pool *pool,
 		 * __find_buddy_nocheck() to find it and inject it in the
 		 * free_list[n - 1], effectively splitting @p in half.
 		 */
+		buddy = __find_buddy_nocheck(pool, p, p->order - 1);
+		if (!buddy)
+			return p;
 		p->order--;
-		buddy = __find_buddy_nocheck(pool, p, p->order);
 		buddy->order = p->order;
 		page_add_to_list(buddy, &pool->free_area[buddy->order]);
 	}
@@ -181,6 +177,7 @@ void hyp_put_page(struct hyp_pool *pool, void *addr)
 {
 	struct hyp_page *p = hyp_virt_to_page(addr);
 
+	BUG_ON(p->order > pool->max_order);
 	__hyp_put_page(pool, p);
 }
 
