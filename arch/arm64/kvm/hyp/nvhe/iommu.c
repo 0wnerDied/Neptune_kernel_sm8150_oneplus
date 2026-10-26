@@ -145,8 +145,10 @@ static int pkvm_iommu_snapshot_walker(const struct kvm_pgtable_visit_ctx *ctx,
 	if (pte && !kvm_pte_valid(pte))
 		return 0;
 
+	/* The software bits of a valid PTE carry page state, not permissions. */
 	if (kvm_pte_valid(pte))
-		prot = pkvm_to_iommu_prot(kvm_pgtable_stage2_pte_prot(pte));
+		prot = pkvm_to_iommu_prot(kvm_pgtable_stage2_pte_prot(pte) &
+					  KVM_PGTABLE_PROT_RWX);
 	else
 		prot = IOMMU_READ | IOMMU_WRITE;
 
