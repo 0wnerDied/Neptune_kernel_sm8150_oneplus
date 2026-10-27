@@ -37,6 +37,8 @@ struct trace_remote_iterator {
 	struct ring_buffer_iter		*rb_iter;
 	struct ring_buffer_iter		**rb_iters;
 	struct remote_event_hdr		*evt;
+	struct buffer_data_read_page	*spare;
+	size_t				copy_leftover;
 	int				cpu;
 	int				evt_cpu;
 	loff_t				pos;
@@ -831,6 +833,93 @@ static const struct file_operations trace_pipe_fops = {
 	.release	= trace_pipe_release,
 };
 
+static int trace_pipe_raw_open(struct inode *inode, struct file *filp)
+{
+	struct trace_remote_iterator *iter;
+	struct trace_buffer *trace_buffer;
+	int ret;
+
+	ret = trace_pipe_open(inode, filp);
+	if (ret)
+		return ret;
+
+	iter = filp->private_data;
+	trace_buffer = iter->remote->trace_buffer;
+
+	ret = ring_buffer_alloc_read_page(trace_buffer, iter->cpu, &iter->spare);
+	if (ret) {
+		trace_pipe_release(inode, filp);
+		return ret;
+	}
+
+	return 0;
+}
+
+static int trace_pipe_raw_release(struct inode *inode, struct file *filp)
+{
+	struct trace_remote_iterator *iter = filp->private_data;
+	struct trace_buffer *trace_buffer = iter->remote->trace_buffer;
+
+	ring_buffer_free_read_page(trace_buffer, iter->cpu, iter->spare);
+
+	return trace_pipe_release(inode, filp);
+}
+
+static ssize_t trace_pipe_raw_read(struct file *filp, char __user *ubuf, size_t cnt, loff_t *ppos)
+{
+	struct trace_remote_iterator *iter = filp->private_data;
+	struct trace_buffer *trace_buffer = iter->remote->trace_buffer;
+	void *page_data;
+	size_t size;
+	int ret;
+
+	if (!cnt)
+		return 0;
+
+	if (iter->copy_leftover)
+		goto read;
+
+again:
+	trace_remote_iter_read_start(iter);
+	ret = ring_buffer_read_page(trace_buffer, iter->spare, cnt, iter->cpu, 0);
+	trace_remote_iter_read_finished(iter);
+	if (ret < 0) {
+		if (!ring_buffer_empty_cpu(trace_buffer, iter->cpu))
+			return 0;
+
+		if (filp->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+
+		ret = ring_buffer_wait(trace_buffer, iter->cpu, 0, NULL, NULL);
+		if (ret < 0)
+			return ret;
+
+		goto again;
+	}
+
+	iter->copy_leftover = PAGE_SIZE;
+
+read:
+	size = min(cnt, iter->copy_leftover);
+	page_data = ring_buffer_read_page_data(iter->spare);
+
+	ret = copy_to_user(ubuf, page_data + PAGE_SIZE - iter->copy_leftover, size);
+	if (ret == size)
+		return -EFAULT;
+
+	size -= ret;
+	*ppos += size;
+	iter->copy_leftover -= size;
+
+	return size;
+}
+
+static const struct file_operations trace_pipe_raw_fops = {
+	.open		= trace_pipe_raw_open,
+	.read		= trace_pipe_raw_read,
+	.release	= trace_pipe_raw_release,
+};
+
 static void *trace_next(struct seq_file *m, void *v, loff_t *pos)
 {
 	struct trace_remote_iterator *iter = m->private;
@@ -1406,6 +1495,11 @@ static int trace_remote_init_tracefs(const char *name, struct trace_remote *remo
 
 		d = trace_create_cpu_file("trace_pipe", TRACEFS_MODE_READ, cpu_d, remote, cpu,
 					  &trace_pipe_fops);
+		if (!d)
+			goto err;
+
+		d = trace_create_cpu_file("trace_pipe_raw", TRACEFS_MODE_READ, cpu_d, remote, cpu,
+					  &trace_pipe_raw_fops);
 		if (!d)
 			goto err;
 
