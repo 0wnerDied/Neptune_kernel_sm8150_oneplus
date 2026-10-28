@@ -175,7 +175,11 @@ DECLARE_KVM_HOST_HCALL(int, __pkvm_map_module_page,
 DECLARE_KVM_HOST_HCALL(int, __pkvm_unmap_module_page, u64, pfn, void *, va)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_init_module, void *, host_mod)
 DECLARE_KVM_HOST_HCALL0(void, __pkvm_late_cpus_finalize)
-/* @ops is a hyp VA, the host resolves module addresses with pkvm_el2_mod_va(). */
+/*
+ * @ops is a hyp VA, the host resolves module addresses with pkvm_el2_mod_va().
+ * Returns the driver id, which selects the driver for alloc_domain and
+ * set_identity, a domain belongs to the driver that allocated it.
+ */
 DECLARE_KVM_HOST_HCALL(int, __pkvm_iommu_register_ops, struct pkvm_iommu_ops *, ops)
 
 DECLARE_KVM_HOST_HCALL0(int, __pkvm_prot_finalize)
@@ -239,7 +243,8 @@ DECLARE_KVM_HOST_HCALL(ulong, __pkvm_hyp_reclaimable,
  * of bytes mapped so far with it.
  */
 DECLARE_KVM_HOST_HCALL(int, __pkvm_host_iommu_alloc_domain,
-	pkvm_handle_t, iommu_id, pkvm_handle_t, domain_id, unsigned int, type)
+	pkvm_handle_t, drv_id, pkvm_handle_t, iommu_id, pkvm_handle_t, domain_id,
+	unsigned int, type)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_host_iommu_free_domain,
 	pkvm_handle_t, domain_id)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_host_iommu_attach_dev,
@@ -261,7 +266,8 @@ DECLARE_KVM_HOST_HCALL(int, __pkvm_host_hvc_pd,
 	u64, device_id, u64, on)
 /* Put endpoint @dev of @iommu in (@on) or out of the identity mapping */
 DECLARE_KVM_HOST_HCALL(int, __pkvm_host_iommu_set_identity,
-	pkvm_handle_t, iommu, u32, dev, bool, on, unsigned long, flags)
+	pkvm_handle_t, drv_id, pkvm_handle_t, iommu, u32, dev, bool, on,
+	unsigned long, flags)
 /* Map the @nent entries of the host-shared @sg at @iova, returns the bytes mapped */
 DECLARE_KVM_HOST_HCALL(ulong, __pkvm_host_iommu_map_sg,
 	pkvm_handle_t, domain_id, unsigned long, iova, struct pkvm_iommu_sg *, sg,

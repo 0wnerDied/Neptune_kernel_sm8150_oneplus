@@ -57,18 +57,27 @@ EXPORT_SYMBOL(pkvm_iommu_register_driver);
 /**
  * pkvm_iommu_register_hyp_ops() - Register the hypervisor IOMMU driver
  * @hyp_ops: Hypervisor address of the ops.
+ * @drv_id: Set to the driver id on success, for pkvm_iommu_alloc_domain()
+ *          and pkvm_iommu_set_identity().
  *
  * The hypervisor runs the driver init and mirrors the host stage-2. Only
  * available before de-privilege, call from init_driver().
  *
  * Return: 0 on success.
  */
-int pkvm_iommu_register_hyp_ops(struct pkvm_iommu_ops *hyp_ops)
+int pkvm_iommu_register_hyp_ops(struct pkvm_iommu_ops *hyp_ops, pkvm_handle_t *drv_id)
 {
+	int ret;
+
 	if (!hyp_ops)
 		return -ENODEV;
 
-	return kvm_call_hyp_nvhe(__pkvm_iommu_register_ops, hyp_ops);
+	ret = kvm_call_hyp_nvhe(__pkvm_iommu_register_ops, hyp_ops);
+	if (ret < 0)
+		return ret;
+
+	*drv_id = ret;
+	return 0;
 }
 EXPORT_SYMBOL(pkvm_iommu_register_hyp_ops);
 
@@ -161,10 +170,10 @@ int pkvm_iommu_detach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
 }
 EXPORT_SYMBOL(pkvm_iommu_detach_dev);
 
-int pkvm_iommu_alloc_domain(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
-			    unsigned int type)
+int pkvm_iommu_alloc_domain(pkvm_handle_t drv_id, pkvm_handle_t iommu_id,
+			    pkvm_handle_t domain_id, unsigned int type)
 {
-	return pkvm_call_hyp_req(__pkvm_host_iommu_alloc_domain, iommu_id,
+	return pkvm_call_hyp_req(__pkvm_host_iommu_alloc_domain, drv_id, iommu_id,
 				 domain_id, type);
 }
 EXPORT_SYMBOL(pkvm_iommu_alloc_domain);
@@ -249,10 +258,11 @@ int pkvm_iommu_resume(int device_id)
 }
 EXPORT_SYMBOL(pkvm_iommu_resume);
 
-int pkvm_iommu_set_identity(pkvm_handle_t iommu, u32 dev, bool on,
-			    unsigned long flags)
+int pkvm_iommu_set_identity(pkvm_handle_t drv_id, pkvm_handle_t iommu, u32 dev,
+			    bool on, unsigned long flags)
 {
-	return pkvm_call_hyp_req(__pkvm_host_iommu_set_identity, iommu, dev, on, flags);
+	return pkvm_call_hyp_req(__pkvm_host_iommu_set_identity, drv_id, iommu, dev, on,
+				 flags);
 }
 EXPORT_SYMBOL(pkvm_iommu_set_identity);
 

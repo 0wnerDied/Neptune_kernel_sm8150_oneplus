@@ -84,7 +84,7 @@ struct pkvm_iommu_ops {
 };
 
 int pkvm_iommu_init(void *pool_base, unsigned int nr_pages);
-int pkvm_iommu_register_ops(struct pkvm_iommu_ops *ops);
+int pkvm_iommu_register_ops(struct pkvm_iommu_ops *ops, pkvm_handle_t *drv_id);
 
 /* PKVM_TOPUP_HYP_IOMMU handlers for the pool filled by the host */
 int pkvm_iommu_topup(struct kvm_hyp_memcache *host_mc);
@@ -109,8 +109,8 @@ void pkvm_iommu_free_pages(void *ptr);
 bool pkvm_iommu_host_dabt_handler(struct user_pt_regs *regs, u64 esr, u64 addr);
 
 /* Hypercall handlers */
-int pkvm_iommu_alloc_domain(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
-			    unsigned int type);
+int pkvm_iommu_alloc_domain(pkvm_handle_t drv_id, pkvm_handle_t iommu_id,
+			    pkvm_handle_t domain_id, unsigned int type);
 int pkvm_iommu_free_domain(pkvm_handle_t domain_id);
 int pkvm_iommu_attach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
 			  u32 endpoint_id, u32 pasid, u32 pasid_bits,
@@ -123,7 +123,8 @@ int pkvm_iommu_map_pages(pkvm_handle_t domain_id,
 size_t pkvm_iommu_unmap_pages(pkvm_handle_t domain_id, unsigned long iova,
 			      size_t pgsize, size_t pgcount);
 phys_addr_t pkvm_iommu_iova_to_phys(pkvm_handle_t domain_id, unsigned long iova);
-int pkvm_iommu_set_identity(pkvm_handle_t iommu, u32 dev, bool on, unsigned long flags);
+int pkvm_iommu_set_identity(pkvm_handle_t drv_id, pkvm_handle_t iommu, u32 dev,
+			    bool on, unsigned long flags);
 size_t pkvm_iommu_map_sg(pkvm_handle_t domain_id, unsigned long iova, struct pkvm_iommu_sg *sg,
 			 unsigned int nent, unsigned int prot);
 int pkvm_iommu_iotlb_sync_map(pkvm_handle_t domain_id,

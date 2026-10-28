@@ -1964,7 +1964,7 @@ struct pkvm_iommu_driver {
 
 int pkvm_iommu_register_driver(struct pkvm_iommu_driver *kern_ops,
 			       unsigned int nr_pages);
-int pkvm_iommu_register_hyp_ops(struct pkvm_iommu_ops *hyp_ops);
+int pkvm_iommu_register_hyp_ops(struct pkvm_iommu_ops *hyp_ops, pkvm_handle_t *drv_id);
 int __init pkvm_iommu_init_driver(void);
 
 /*
@@ -1972,8 +1972,8 @@ int __init pkvm_iommu_init_driver(void);
  * requests (memory top-ups) and retry. map_pages() adds to @total_mapped as it
  * goes, so a failure can be unwound.
  */
-int pkvm_iommu_alloc_domain(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
-			    unsigned int type);
+int pkvm_iommu_alloc_domain(pkvm_handle_t drv_id, pkvm_handle_t iommu_id,
+			    pkvm_handle_t domain_id, unsigned int type);
 int pkvm_iommu_free_domain(pkvm_handle_t domain_id);
 int pkvm_iommu_attach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
 			  unsigned int endpoint, unsigned int pasid,
@@ -1988,8 +1988,8 @@ size_t pkvm_iommu_unmap_pages(pkvm_handle_t domain_id, unsigned long iova,
 phys_addr_t pkvm_iommu_iova_to_phys(pkvm_handle_t domain_id, unsigned long iova);
 int pkvm_iommu_suspend(int device_id);
 int pkvm_iommu_resume(int device_id);
-int pkvm_iommu_set_identity(pkvm_handle_t iommu, u32 dev, bool on,
-			    unsigned long flags);
+int pkvm_iommu_set_identity(pkvm_handle_t drv_id, pkvm_handle_t iommu, u32 dev,
+			    bool on, unsigned long flags);
 int pkvm_iommu_share_hyp_sg(struct pkvm_iommu_sg *sg, unsigned int nents);
 int pkvm_iommu_unshare_hyp_sg(struct pkvm_iommu_sg *sg, unsigned int nents);
 size_t pkvm_iommu_map_sg(pkvm_handle_t domain_id, struct pkvm_iommu_sg *sg,

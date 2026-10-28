@@ -1786,13 +1786,17 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_register_hcall, ulong, hfn_hyp_va)
 
 DEFINE_KVM_HOST_HCALL(int, __pkvm_iommu_register_ops, struct pkvm_iommu_ops *, ops)
 {
-	return pkvm_iommu_register_ops(ops);
+	pkvm_handle_t drv_id;
+	int ret = pkvm_iommu_register_ops(ops, &drv_id);
+
+	return ret ?: drv_id;
 }
 
 DEFINE_KVM_HOST_HCALL(int, __pkvm_host_iommu_alloc_domain,
-	pkvm_handle_t, iommu_id, pkvm_handle_t, domain_id, unsigned int, type)
+	pkvm_handle_t, drv_id, pkvm_handle_t, iommu_id, pkvm_handle_t, domain_id,
+	unsigned int, type)
 {
-	int ret = pkvm_iommu_alloc_domain(iommu_id, domain_id, type);
+	int ret = pkvm_iommu_alloc_domain(drv_id, iommu_id, domain_id, type);
 
 	this_cpu_hyp_req_to_smccc();
 	return ret;
@@ -1866,9 +1870,10 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_host_hvc_pd,
 }
 
 DEFINE_KVM_HOST_HCALL(int, __pkvm_host_iommu_set_identity,
-	pkvm_handle_t, iommu, u32, dev, bool, on, unsigned long, flags)
+	pkvm_handle_t, drv_id, pkvm_handle_t, iommu, u32, dev, bool, on,
+	unsigned long, flags)
 {
-	int ret = pkvm_iommu_set_identity(iommu, dev, on, flags);
+	int ret = pkvm_iommu_set_identity(drv_id, iommu, dev, on, flags);
 
 	this_cpu_hyp_req_to_smccc();
 	return ret;

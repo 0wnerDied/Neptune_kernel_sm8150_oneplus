@@ -177,9 +177,11 @@ int pkvm_iommu_init(void *pool_base, unsigned int nr_pages)
 	return hyp_pool_init_empty(&iommu_host_pool, IOMMU_HOST_POOL_ORDER_PAGES);
 }
 
-int pkvm_iommu_register_ops(struct pkvm_iommu_ops *ops)
+int pkvm_iommu_register_ops(struct pkvm_iommu_ops *ops, pkvm_handle_t *drv_id)
 {
 	int ret;
+
+	*drv_id = 0;
 
 	if (!ops || !ops->init || !ops->host_stage2_idmap)
 		return -ENODEV;
@@ -291,8 +293,8 @@ static void domain_put(struct kvm_hyp_iommu_domain *domain)
 	BUG_ON(atomic_dec_return_release(&domain->refs) <= 0);
 }
 
-int pkvm_iommu_alloc_domain(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
-			    unsigned int type)
+int pkvm_iommu_alloc_domain(pkvm_handle_t drv_id, pkvm_handle_t iommu_id,
+			    pkvm_handle_t domain_id, unsigned int type)
 {
 	int ret = -EINVAL;
 	struct kvm_hyp_iommu_domain *domain;
@@ -521,7 +523,8 @@ int pkvm_iommu_request_hyp_alloc(void)
 	return 0;
 }
 
-int pkvm_iommu_set_identity(pkvm_handle_t iommu, u32 dev, bool on, unsigned long flags)
+int pkvm_iommu_set_identity(pkvm_handle_t drv_id, pkvm_handle_t iommu, u32 dev,
+			    bool on, unsigned long flags)
 {
 	if (!pkvm_iommu_ops || !pkvm_iommu_ops->set_identity)
 		return -ENODEV;

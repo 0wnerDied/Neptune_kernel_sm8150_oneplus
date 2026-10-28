@@ -168,6 +168,7 @@ static int kvm_arm_smmu_v3_post_init(void);
 
 static int kvm_arm_smmu_v3_init(void)
 {
+	pkvm_handle_t hyp_drv_id;
 	int ret;
 
 #ifdef MODULE
@@ -178,7 +179,7 @@ static int kvm_arm_smmu_v3_init(void)
 	}
 #endif
 
-	ret = pkvm_iommu_register_hyp_ops(ksym_ref_addr_nvhe(smmu_ops));
+	ret = pkvm_iommu_register_hyp_ops(ksym_ref_addr_nvhe(smmu_ops), &hyp_drv_id);
 	if (ret)
 		return ret;
 
