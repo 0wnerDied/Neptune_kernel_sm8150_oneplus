@@ -315,6 +315,11 @@ static void *__arm_lpae_alloc_pages(size_t size, gfp_t gfp,
 	if (!pages)
 		return NULL;
 
+#ifdef __KVM_NVHE_HYPERVISOR__
+	/* Hypervisor pools zero pages through the cache. */
+	if (!cfg->coherent_walk)
+		iommu_pages_flush_incoherent(dev, pages, 0, size);
+#else
 	if (!cfg->coherent_walk) {
 		int ret = iommu_pages_start_incoherent(pages, dev);
 
@@ -325,6 +330,7 @@ static void *__arm_lpae_alloc_pages(size_t size, gfp_t gfp,
 			return NULL;
 		}
 	}
+#endif
 
 	return pages;
 }
@@ -341,10 +347,14 @@ static void __arm_lpae_free_pages(void *pages, size_t size,
 		return;
 	}
 
+#ifdef __KVM_NVHE_HYPERVISOR__
+	iommu_free_pages(pages);
+#else
 	if (!cfg->coherent_walk)
 		iommu_pages_free_incoherent(pages, cfg->iommu_dev);
 	else
 		iommu_free_pages(pages);
+#endif
 }
 
 static void __arm_lpae_sync_pte(arm_lpae_iopte *ptep, int num_entries,

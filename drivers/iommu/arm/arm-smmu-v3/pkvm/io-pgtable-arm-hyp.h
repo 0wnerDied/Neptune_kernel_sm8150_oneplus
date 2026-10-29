@@ -2,6 +2,7 @@
 #ifndef IO_PGTABLE_ARM_HYP_H_
 #define IO_PGTABLE_ARM_HYP_H_
 
+#include <asm/kvm_mmu.h>
 #include <nvhe/memory.h>
 #include <nvhe/iommu.h>
 
@@ -38,8 +39,9 @@ static inline void iommu_free_pages(void *virt)
 #define dma_unmap_single(d, a, s, r) \
 	do { (void)(d); (void)(a); (void)(s); (void)(r); } while (0)
 
+/* Only called for a non-coherent walk, @a is the physical address of the PTEs. */
 #define dma_sync_single_for_device(d, a, s, r) \
-	do { (void)(d); (void)(a); (void)(s); (void)(r); } while (0)
+	({ (void)(d); (void)(r); kvm_flush_dcache_to_poc(phys_to_virt(a), s); })
 
 #undef dma_mapping_error
 #define dma_mapping_error(...) (0)
@@ -52,20 +54,27 @@ static inline void iommu_free_pages(void *virt)
 #define iommu_dirty_bitmap_record(d, i, l) \
 	do { (void)(d); (void)(i); (void)(l); } while (0)
 
+/*
+ * __arm_lpae_alloc_pages() and __arm_lpae_free_pages() bypass the DMA API
+ * in the hypervisor.
+ */
 static inline int iommu_pages_start_incoherent(void *virt, struct device *dma_dev)
 {
-	return 0;
+	WARN_ON(1);
+	return -EINVAL;
 }
 
 static inline void iommu_pages_free_incoherent(void *virt,
 					       struct device *dma_dev)
 {
+	WARN_ON(1);
 }
 
 static inline void iommu_pages_flush_incoherent(struct device *dma_dev,
 						void *virt, size_t offset,
 						size_t len)
 {
+	kvm_flush_dcache_to_poc(virt + offset, len);
 }
 
 static inline struct io_pgtable_ops *pkvm_alloc_io_pgtable_ops(enum io_pgtable_fmt fmt,

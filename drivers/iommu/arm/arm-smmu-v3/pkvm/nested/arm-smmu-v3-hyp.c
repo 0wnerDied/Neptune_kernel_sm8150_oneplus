@@ -159,6 +159,24 @@ static int smmu_unshare_pages(phys_addr_t addr, size_t size)
 	return __pkvm_host_unshare_hyp(base >> PAGE_SHIFT, nr_pages);
 }
 
+/*
+ * On non-coherent SMMUs the host maps its queues and stream tables as
+ * Normal-NC, while the hypervisor maps shared pages as cacheable.
+ */
+static void smmu_copy_from_host(struct hyp_arm_smmu_v3_device *smmu,
+				void *dst, void *src, size_t size)
+{
+	u64 *d = dst;
+	const u64 *s = src;
+	size_t i;
+
+	if (!(smmu->features & ARM_SMMU_FEAT_COHERENCY))
+		kvm_flush_dcache_to_poc(src, size);
+
+	for (i = 0; i < size / sizeof(*d); i++)
+		d[i] = READ_ONCE(s[i]);
+}
+
 static bool smmu_cmdq_has_space(struct arm_smmu_queue *cmdq, u32 n)
 {
 	struct arm_smmu_ll_queue *llq = &cmdq->llq;
@@ -393,10 +411,6 @@ static int smmu_probe(struct hyp_arm_smmu_v3_device *smmu)
 	u32 reg;
 	int ret;
 
-	/* Not supported yet. */
-	if (!(smmu->features & ARM_SMMU_FEAT_COHERENCY))
-		return -ENXIO;
-
 	ret = arm_smmu_device_idr0_probe(smmu, true, &reg);
 	if (ret)
 		return ret;
@@ -409,7 +423,7 @@ static int smmu_probe(struct hyp_arm_smmu_v3_device *smmu)
 		smmu->features |= ARM_SMMU_FEAT_ATS;
 
 	/* Firmware says coherent, the hardware must agree. */
-	if (!(reg & IDR0_COHACC))
+	if ((smmu->features & ARM_SMMU_FEAT_COHERENCY) && !(reg & IDR0_COHACC))
 		return -ENXIO;
 
 	ret = arm_smmu_device_idr1_probe(smmu, &reg);
@@ -433,16 +447,24 @@ static int smmu_probe(struct hyp_arm_smmu_v3_device *smmu)
  */
 static int smmu_init_cmdq(struct hyp_arm_smmu_v3_device *smmu)
 {
+	enum kvm_pgtable_prot prot = PAGE_HYP;
 	size_t cmdq_nr_pages;
 	int ret;
 
+	if (!(smmu->features & ARM_SMMU_FEAT_COHERENCY))
+		prot |= KVM_PGTABLE_PROT_NORMAL_NC;
+
 	smmu->cmdq.llq.max_n_shift = min(smmu->cmdq.llq.max_n_shift, smmu->cmdq_max_shift);
 	cmdq_nr_pages = PAGE_ALIGN(cmdq_size(&smmu->cmdq)) >> PAGE_SHIFT;
-	ret = __pkvm_host_donate_hyp(smmu->cmdq.base_dma >> PAGE_SHIFT, cmdq_nr_pages);
+	ret = ___pkvm_host_donate_hyp_prot(smmu->cmdq.base_dma >> PAGE_SHIFT,
+					   cmdq_nr_pages, false, prot);
 	if (ret)
 		return ret;
 
 	smmu->cmdq.base = hyp_phys_to_virt(smmu->cmdq.base_dma);
+	/* The host zeroed the queue through its cacheable linear map. */
+	if (!(smmu->features & ARM_SMMU_FEAT_COHERENCY))
+		kvm_flush_dcache_to_poc(smmu->cmdq.base, cmdq_nr_pages << PAGE_SHIFT);
 	smmu->cmdq.prod_reg = smmu->base + ARM_SMMU_CMDQ_PROD;
 	smmu->cmdq.cons_reg = smmu->base + ARM_SMMU_CMDQ_CONS;
 	smmu->cmdq.q_base = smmu->cmdq.base_dma |
@@ -515,9 +537,11 @@ static int smmu_get_host_l2_ste(struct hyp_arm_smmu_v3_device *smmu, u32 sid,
 	struct arm_smmu_strtab_l1 host_l1_desc;
 	struct arm_smmu_strtab_l2 *l2ptr;
 	phys_addr_t host_l2_tab;
-	int ret, i;
+	int ret;
 
-	host_l1_desc.l2ptr = READ_ONCE(host_ste_base[arm_smmu_strtab_l1_idx(sid)]);
+	smmu_copy_from_host(smmu, &host_l1_desc,
+			    &host_ste_base[arm_smmu_strtab_l1_idx(sid)],
+			    sizeof(host_l1_desc));
 	if (!(le64_to_cpu(host_l1_desc.l2ptr) & STRTAB_L1_DESC_SPAN))
 		return -EINVAL;
 
@@ -528,10 +552,9 @@ static int smmu_get_host_l2_ste(struct hyp_arm_smmu_v3_device *smmu, u32 sid,
 		return ret;
 
 	l2ptr = hyp_phys_to_virt(host_l2_tab);
-
-	for (i = 0; i < STRTAB_STE_DWORDS; ++i)
-		host_ste_out->data[i] =
-			READ_ONCE(l2ptr->stes[arm_smmu_strtab_l2_idx(sid)].data[i]);
+	smmu_copy_from_host(smmu, host_ste_out,
+			    &l2ptr->stes[arm_smmu_strtab_l2_idx(sid)],
+			    sizeof(*host_ste_out));
 
 	WARN_ON(smmu_unshare_pages(host_l2_tab, sizeof(struct arm_smmu_strtab_l2)));
 	return 0;
@@ -540,6 +563,7 @@ static int smmu_get_host_l2_ste(struct hyp_arm_smmu_v3_device *smmu, u32 sid,
 struct smmu_ste_writer {
 	struct arm_smmu_entry_writer writer;
 	struct hyp_arm_smmu_v3_device *smmu;
+	struct arm_smmu_ste *ste;
 	u32 sid;
 };
 
@@ -548,6 +572,9 @@ static void smmu_ste_writer_sync_entry(struct arm_smmu_entry_writer *writer)
 	struct smmu_ste_writer *ste_writer =
 		container_of(writer, struct smmu_ste_writer, writer);
 	struct arm_smmu_cmd cfgi_cmd = arm_smmu_make_cmd_cfgi_ste(ste_writer->sid, true);
+
+	if (!(ste_writer->smmu->features & ARM_SMMU_FEAT_COHERENCY))
+		kvm_flush_dcache_to_poc(ste_writer->ste, sizeof(*ste_writer->ste));
 
 	WARN_ON(smmu_send_cmd(ste_writer->smmu, &cfgi_cmd));
 }
@@ -558,6 +585,22 @@ static const struct arm_smmu_entry_writer_ops smmu_ste_writer_ops = {
 	.sync = smmu_ste_writer_sync_entry,
 };
 
+static void smmu_write_ste(struct hyp_arm_smmu_v3_device *smmu, u32 sid,
+			   struct arm_smmu_ste *ste,
+			   const struct arm_smmu_ste *target)
+{
+	struct smmu_ste_writer ste_writer = {
+		.writer.ops = &smmu_ste_writer_ops,
+		.smmu = smmu,
+		.ste = ste,
+		.sid = sid,
+	};
+
+	kvm_smmu_hw_lock(smmu);
+	arm_smmu_write_entry(&ste_writer.writer, ste->data, target->data);
+	kvm_smmu_hw_unlock(smmu);
+}
+
 static int smmu_reshadow_ste(struct hyp_arm_smmu_v3_device *smmu, u32 sid, bool leaf)
 {
 	struct arm_smmu_strtab_cfg *cfg = &smmu->strtab_cfg;
@@ -566,11 +609,6 @@ static int smmu_reshadow_ste(struct hyp_arm_smmu_v3_device *smmu, u32 sid, bool 
 	__le64 used[STRTAB_STE_DWORDS] = {};
 	struct arm_smmu_ste target = {};
 	int ret, i;
-	struct smmu_ste_writer ste_writer = {
-		.writer.ops = &smmu_ste_writer_ops,
-		.smmu = smmu,
-		.sid = sid,
-	};
 
 	/* Leaf = 0 is not supported, as the kernel driver. */
 	if (!leaf || !is_smmu_enabled(smmu) ||
@@ -586,7 +624,7 @@ static int smmu_reshadow_ste(struct hyp_arm_smmu_v3_device *smmu, u32 sid, bool 
 			return -E2BIG;
 
 		hyp_ste_ptr = &hyp_table[sid];
-		memcpy(target.data, host_table[sid].data, STRTAB_STE_DWORDS << 3);
+		smmu_copy_from_host(smmu, &target, &host_table[sid], sizeof(target));
 	} else {
 		struct arm_smmu_strtab_l1 *l1tab = (struct arm_smmu_strtab_l1 *)hyp_ste_base;
 		u32 l1_idx = arm_smmu_strtab_l1_idx(sid);
@@ -606,6 +644,9 @@ static int smmu_reshadow_ste(struct hyp_arm_smmu_v3_device *smmu, u32 sid, bool 
 			l2table = pkvm_iommu_alloc_pages_atomic(get_order(sizeof(*l2table)));
 			if (!l2table)
 				return -ENOMEM;
+
+			if (!(smmu->features & ARM_SMMU_FEAT_COHERENCY))
+				kvm_flush_dcache_to_poc(l2table, sizeof(*l2table));
 			/* Ensure L2 is observed before writing the ptr. */
 			dma_wmb();
 			arm_smmu_write_strtab_l1_desc(&l1tab[l1_idx], hyp_virt_to_phys(l2table));
@@ -633,28 +674,37 @@ static int smmu_reshadow_ste(struct hyp_arm_smmu_v3_device *smmu, u32 sid, bool 
 	for (i = 0; i < STRTAB_STE_DWORDS; i++)
 		target.data[i] &= used[i];
 
-	kvm_smmu_hw_lock(smmu);
-	arm_smmu_write_entry(&ste_writer.writer, hyp_ste_ptr->data, target.data);
-	kvm_smmu_hw_unlock(smmu);
+	smmu_write_ste(smmu, sid, hyp_ste_ptr, &target);
 	return 0;
 }
 
 static int smmu_init_strtab(struct hyp_arm_smmu_v3_device *smmu)
 {
 	struct arm_smmu_strtab_cfg *cfg = &smmu->strtab_cfg;
+	enum kvm_pgtable_prot prot = PAGE_HYP;
+	void *strtab;
 	int ret;
 	u32 reg;
 
-	ret = __pkvm_host_donate_hyp(hyp_phys_to_pfn(smmu->strtab_dma),
-				     smmu->strtab_size >> PAGE_SHIFT);
+	if (!(smmu->features & ARM_SMMU_FEAT_COHERENCY))
+		prot |= KVM_PGTABLE_PROT_NORMAL_NC;
+
+	ret = ___pkvm_host_donate_hyp_prot(hyp_phys_to_pfn(smmu->strtab_dma),
+					   smmu->strtab_size >> PAGE_SHIFT,
+					   false, prot);
 	if (ret)
 		return ret;
+
+	strtab = hyp_phys_to_virt(smmu->strtab_dma);
+	/* The host zeroed the table through its cacheable linear map. */
+	if (!(smmu->features & ARM_SMMU_FEAT_COHERENCY))
+		kvm_flush_dcache_to_poc(strtab, smmu->strtab_size);
 
 	if (smmu->features & ARM_SMMU_FEAT_2_LVL_STRTAB) {
 		unsigned int last_sid_idx =
 			arm_smmu_strtab_l1_idx((1ULL << smmu->sid_bits) - 1);
 
-		cfg->l2.l1tab = hyp_phys_to_virt(smmu->strtab_dma);
+		cfg->l2.l1tab = strtab;
 		cfg->l2.l1_dma = smmu->strtab_dma;
 		cfg->l2.num_l1_ents = min(last_sid_idx + 1, STRTAB_MAX_L1_ENTRIES);
 
@@ -664,7 +714,7 @@ static int smmu_init_strtab(struct hyp_arm_smmu_v3_device *smmu)
 				 ilog2(cfg->l2.num_l1_ents) + STRTAB_SPLIT) |
 		      FIELD_PREP(STRTAB_BASE_CFG_SPLIT, STRTAB_SPLIT);
 	} else {
-		cfg->linear.table = hyp_phys_to_virt(smmu->strtab_dma);
+		cfg->linear.table = strtab;
 		cfg->linear.ste_dma = smmu->strtab_dma;
 		cfg->linear.num_ents = 1UL << smmu->sid_bits;
 		reg = FIELD_PREP(STRTAB_BASE_CFG_FMT,
@@ -884,14 +934,12 @@ static int smmu_emulate_cmdq_insert(struct hyp_arm_smmu_v3_device *smmu)
 	}
 
 	while (pending--) {
-		int i;
-
 		idx = Q_IDX(&smmu->cmdq_host.llq, smmu->cmdq_host.llq.cons);
 		queue_inc_cons(&smmu->cmdq_host.llq);
 
 		/* Copy the command to local buffer avoiding TOCTOU */
-		for (i = 0; i < CMDQ_ENT_DWORDS; ++i)
-			cmd[i] = le64_to_cpu(READ_ONCE(host_cmdq[idx * CMDQ_ENT_DWORDS + i]));
+		smmu_copy_from_host(smmu, cmd, &host_cmdq[idx * CMDQ_ENT_DWORDS],
+				    sizeof(cmd));
 
 		skip = smmu_filter_command(smmu, cmd);
 		if (WARN_ON(skip))
