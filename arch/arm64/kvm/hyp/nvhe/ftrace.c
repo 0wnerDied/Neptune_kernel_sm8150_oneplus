@@ -305,9 +305,13 @@ void hyp_ftrace_setup(unsigned long *funcs, unsigned long *funcs_end,
 	if (funcs >= funcs_end || !*funcs)
 		return;
 
+	/*
+	 * Only modules sharing the first one's offset (the direct window) can
+	 * be traced; leave the others' entries as NOPs.
+	 */
 	if (!mod_hyp_kern_offset)
 		WRITE_ONCE(mod_hyp_kern_offset, hyp_kern_offset);
-	else if (WARN_ON(mod_hyp_kern_offset != hyp_kern_offset))
+	else if (mod_hyp_kern_offset != hyp_kern_offset)
 		return;
 
 	hyp_ftrace_patch(funcs, funcs_end, __get_enable_disable_ins_early, tramp);
