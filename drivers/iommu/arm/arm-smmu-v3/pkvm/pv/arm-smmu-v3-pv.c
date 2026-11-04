@@ -515,6 +515,13 @@ static int smmu_domain_finalise(struct hyp_arm_smmu_v3_device_pv *smmu,
 	return 0;
 }
 
+static u64 smmu_ste_instcfg(struct hyp_arm_smmu_v3_device_pv *smmu)
+{
+	return FIELD_PREP(STRTAB_STE_1_INSTCFG,
+			  smmu->common.options & ARM_SMMU_OPT_OVR_INSTCFG_DATA ?
+			  STRTAB_STE_1_INSTCFG_DATA : STRTAB_STE_1_INSTCFG_INCOMING);
+}
+
 static int smmu_domain_config_s2(struct hyp_arm_smmu_v3_device_pv *smmu,
 				 struct io_pgtable_cfg *cfg,
 				 struct arm_smmu_ste *ste, u32 vmid)
@@ -531,10 +538,11 @@ static int smmu_domain_config_s2(struct hyp_arm_smmu_v3_device_pv *smmu,
 
 	ste->data[0] = cpu_to_le64(STRTAB_STE_0_V |
 		FIELD_PREP(STRTAB_STE_0_CFG, STRTAB_STE_0_CFG_S2_TRANS));
+	ste->data[1] = cpu_to_le64(smmu_ste_instcfg(smmu));
 	/* SHCFG is RES0 without ATTR_TYPES_OVR. */
 	if (smmu->common.features & ARM_SMMU_FEAT_ATTR_TYPES_OVR)
-		ste->data[1] = cpu_to_le64(FIELD_PREP(STRTAB_STE_1_SHCFG,
-						      STRTAB_STE_1_SHCFG_INCOMING));
+		ste->data[1] |= cpu_to_le64(FIELD_PREP(STRTAB_STE_1_SHCFG,
+						       STRTAB_STE_1_SHCFG_INCOMING));
 	ste->data[2] = cpu_to_le64(FIELD_PREP(STRTAB_STE_2_VTCR,
 			FIELD_PREP(STRTAB_STE_2_VTCR_S2PS, ps) |
 			FIELD_PREP(STRTAB_STE_2_VTCR_S2TG, tg) |
@@ -562,7 +570,8 @@ static __le64 *smmu_domain_config_s1_ste(struct hyp_arm_smmu_v3_device_pv *smmu,
 	ste->data[1] = cpu_to_le64(FIELD_PREP(STRTAB_STE_1_S1DSS, STRTAB_STE_1_S1DSS_SSID0) |
 		FIELD_PREP(STRTAB_STE_1_S1CIR, STRTAB_STE_1_S1C_CACHE_WBRA) |
 		FIELD_PREP(STRTAB_STE_1_S1COR, STRTAB_STE_1_S1C_CACHE_WBRA) |
-		FIELD_PREP(STRTAB_STE_1_S1CSH, ARM_SMMU_SH_ISH));
+		FIELD_PREP(STRTAB_STE_1_S1CSH, ARM_SMMU_SH_ISH) |
+		smmu_ste_instcfg(smmu));
 	ste->data[0] = cpu_to_le64(((u64)cd_table & STRTAB_STE_0_S1CTXPTR_MASK) |
 		FIELD_PREP(STRTAB_STE_0_CFG, STRTAB_STE_0_CFG_S1_TRANS) |
 		FIELD_PREP(STRTAB_STE_0_S1CDMAX, pasid_bits) |

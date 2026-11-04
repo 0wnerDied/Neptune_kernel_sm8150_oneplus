@@ -867,6 +867,7 @@ static int kvm_arm_smmu_probe(struct platform_device *pdev)
 	hyp_smmu->common.mmio_addr = host_smmu->ioaddr;
 	hyp_smmu->common.mmio_size = size;
 	hyp_smmu->common.features = smmu->features;
+	hyp_smmu->common.options = smmu->options;
 	hyp_smmu->asid_bits = smmu->asid_bits;
 	hyp_smmu->vmid_bits = smmu->vmid_bits;
 	hyp_smmu->ssid_bits = smmu->ssid_bits;
