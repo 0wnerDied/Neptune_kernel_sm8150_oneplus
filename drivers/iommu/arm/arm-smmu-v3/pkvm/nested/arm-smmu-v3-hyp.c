@@ -53,7 +53,8 @@ struct hyp_arm_smmu_v3_nested_device *kvm_hyp_arm_smmu_v3_smmus;
 /* strtab accessors */
 #define strtab_log2size(smmu)	(FIELD_GET(STRTAB_BASE_CFG_LOG2SIZE, (smmu)->host_ste_cfg))
 #define strtab_size(smmu)	((1UL << strtab_log2size(smmu)) * STRTAB_STE_DWORDS * 8)
-#define strtab_host_base(smmu)	((smmu)->host_ste_base & STRTAB_BASE_ADDR_MASK)
+#define strtab_host_base(smmu)	((smmu)->host_ste_base & STRTAB_BASE_ADDR_MASK & \
+				 ((1ULL << (smmu)->common.oas) - 1))
 #define strtab_split(smmu)	(FIELD_GET(STRTAB_BASE_CFG_SPLIT, (smmu)->host_ste_cfg))
 #define strtab_l1_size(smmu)	((1UL << (strtab_log2size(smmu) - strtab_split(smmu))) * \
 				 (sizeof(struct arm_smmu_strtab_l1)))
@@ -954,7 +955,8 @@ static void smmu_emulate_cmdq_enable(struct hyp_arm_smmu_v3_nested_device *smmu)
 	u32 shift = smmu->cmdq_host.q_base & Q_BASE_LOG2SIZE;
 
 	smmu->cmdq_host.llq.max_n_shift = min(shift, smmu->cmdq_max_shift);
-	smmu->cmdq_host.base_dma = smmu->cmdq_host.q_base & Q_BASE_ADDR_MASK;
+	smmu->cmdq_host.base_dma = smmu->cmdq_host.q_base & Q_BASE_ADDR_MASK &
+				   ((1ULL << smmu->common.oas) - 1);
 	smmu->cmdq_host.base_dma &= ~(cmdq_size(&smmu->cmdq_host) - 1);
 	WARN_ON(smmu_share_pages(smmu->cmdq_host.base_dma,
 				 cmdq_size(&smmu->cmdq_host)));
