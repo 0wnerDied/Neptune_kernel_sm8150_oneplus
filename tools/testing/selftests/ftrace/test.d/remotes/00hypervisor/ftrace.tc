@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# description: Test hypervisor function tracing
+# requires: remotes/hypervisor/set_ftrace_filter
+
+. $TEST_DIR/remotes/functions
+
+set -e
+setup_remote "hypervisor"
+echo 0 > tracing_on
+echo 0 > events/enable
+
+func=__kvm_nvhe_handle___tracing_write_event
+
+echo '*' > set_ftrace_notrace
+test -z "$(cat set_ftrace_filter)"
+
+echo "$func" > set_ftrace_filter
+test "$(cat set_ftrace_filter)" = "$func"
+! echo nosuchfunc > set_ftrace_filter
+
+echo 1 > events/hypervisor/func/enable
+echo 1 > events/hypervisor/func_ret/enable
+clear_trace
+echo 1 > tracing_on
+echo 1 > write_event
+echo 0 > tracing_on
+
+output=$(dump_trace_pipe)
+grep -qE "func +$func" $output
+grep -qE "func_ret +$func" $output
+! grep -E ' func(_ret)? ' $output | grep -qv "$func"
+rm $output
+
+echo 0 > events/enable
+echo '*' > set_ftrace_filter
