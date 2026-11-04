@@ -1946,6 +1946,9 @@ int __pkvm_host_donate_hyp_mmio(u64 pfn, u64 nr_pages, unsigned long *haddr)
 		WARN_ON(kvm_pgtable_hyp_unmap(&pkvm_pgtable, addr, size) != size);
 		hyp_unlock_component();
 	} else {
+		/* IOMMUs registered earlier mirror the host stage-2 and still map it. */
+		WARN_ON(pkvm_iommu_host_stage2_idmap(phys, phys + size, 0));
+		pkvm_iommu_host_stage2_idmap_complete(false);
 		*haddr = addr;
 	}
 unlock:
