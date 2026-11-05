@@ -15,6 +15,11 @@
 #include "pkvm/arm-smmu-v3-hyp.h"
 #include "../../io-pgtable-arm.h"
 
+static unsigned int cmdq_max_n_shift = CMDQ_MAX_SZ_SHIFT;
+module_param(cmdq_max_n_shift, uint, 0444);
+MODULE_PARM_DESC(cmdq_max_n_shift,
+	"Cap on the command queue depth, as log2 of the number of entries. Defaults to the hardware maximum; the queue never shrinks below one page.");
+
 struct kvm_arm_smmu_domain {
 	struct iommu_domain		domain;
 	struct arm_smmu_device		*smmu;
@@ -825,6 +830,12 @@ static int kvm_arm_smmu_probe(struct platform_device *pdev)
 
 	if (!kvm_arm_smmu_validate_features(smmu))
 		return -ENODEV;
+
+	/* The common code capped the command queue at the hardware maximum */
+	smmu->cmdq.q.llq.max_n_shift =
+		arm_smmu_queue_max_n_shift(smmu->cmdq.q.llq.max_n_shift,
+					   CMDQ_ENT_SZ_SHIFT,
+					   min(CMDQ_MAX_SZ_SHIFT, cmdq_max_n_shift));
 
 	ret = arm_smmu_init_one_queue(smmu, &smmu->cmdq.q, smmu->base,
 				      ARM_SMMU_CMDQ_PROD, ARM_SMMU_CMDQ_CONS,
