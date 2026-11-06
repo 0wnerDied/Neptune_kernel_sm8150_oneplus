@@ -156,6 +156,10 @@ static int csiphy_set_clock_rates(struct csiphy_device *csiphy)
 			u64 min_rate = link_freq / 4;
 			long round_rate;
 
+			/* SM8150 uses a fixed 300 MHz CSIPHY timer. */
+			if (csiphy->camss->res->version == CAMSS_8150)
+				min_rate = 0;
+
 			camss_add_clock_margin(&min_rate);
 
 			for (j = 0; j < clock->nfreqs; j++)
