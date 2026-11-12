@@ -133,6 +133,7 @@ bool kvm_handle_pvm_restricted(struct kvm_vcpu *vcpu, u64 *exit_code);
 void kvm_init_pvm_id_regs(struct kvm_vcpu *vcpu);
 void kvm_reset_pvm_sys_regs(struct kvm_vcpu *vcpu);
 int kvm_check_pvm_sysreg_table(void);
+void pkvm_sync_vcpu_ctrl_state(struct kvm_vcpu *vcpu);
 #ifdef CONFIG_NVHE_EL2_DEBUG
 struct pkvm_hyp_vcpu *init_selftest_vm(void *virt, u64 nr_pages);
 void teardown_selftest_vm(void);
