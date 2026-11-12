@@ -2247,7 +2247,8 @@ static int __pkvm_host_donate_guest_sglist(struct kvm_vcpu *vcpu, struct list_he
 	return ret;
 }
 
-static int __pkvm_host_donate_guest(struct kvm_vcpu *vcpu, struct list_head *ppages)
+static int __pkvm_host_donate_guest(struct kvm_vcpu *vcpu, struct list_head *ppages,
+				    unsigned long mmu_seq)
 {
 	struct kvm_pgtable *pgt = vcpu->arch.hw_mmu->pgt;
 	struct kvm_hyp_memcache *hyp_memcache = &vcpu->arch.stage2_mc;
@@ -2256,6 +2257,11 @@ static int __pkvm_host_donate_guest(struct kvm_vcpu *vcpu, struct list_head *ppa
 	int ret = -EINVAL; /* Empty list */
 
 	write_lock(&kvm->mmu_lock);
+
+	if (mmu_invalidate_retry(kvm, mmu_seq)) {
+		ret = -EAGAIN;
+		goto unlock;
+	}
 
 	if (ppages->next != ppages->prev) {
 		ret = __pkvm_host_donate_guest_sglist(vcpu, ppages);
@@ -2311,6 +2317,7 @@ static int pkvm_mem_abort(const struct kvm_s2_fault_desc *s2fd, size_t size)
 	struct mm_struct *mm = current->mm;
 	struct kvm *kvm = s2fd->vcpu->kvm;
 	bool account_dec = false;
+	unsigned long mmu_seq;
 	struct page **pages;
 	LIST_HEAD(ppages);
 	long ret, nr_pages;
@@ -2327,6 +2334,10 @@ static int pkvm_mem_abort(const struct kvm_s2_fault_desc *s2fd, size_t size)
 		ret = nr_pages;
 		goto out;
 	}
+
+	mmu_seq = kvm->mmu_invalidate_seq;
+	/* Pairs with the smp_wmb() in kvm_mmu_invalidate_end(). */
+	smp_rmb();
 
 	ret = __pkvm_pin_user_pages(kvm, memslot, gfn, nr_pages, &pages);
 	if (ret == -EHWPOISON)
@@ -2352,7 +2363,7 @@ static int pkvm_mem_abort(const struct kvm_s2_fault_desc *s2fd, size_t size)
 		goto free_ppages;
 	account_dec = true;
 
-	ret = __pkvm_host_donate_guest(s2fd->vcpu, &ppages);
+	ret = __pkvm_host_donate_guest(s2fd->vcpu, &ppages, mmu_seq);
 
 free_ppages:
 	/* Pages left in the list haven't been mapped */
