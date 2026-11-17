@@ -864,6 +864,7 @@ struct kvm_host_data {
 #define KVM_HOST_DATA_FLAG_HAS_BRBE			6
 #define KVM_HOST_DATA_FLAG_HAS_MPAM			7
 #define KVM_HOST_DATA_FLAG_HAS_MPAM_HCR			8
+#define KVM_HOST_DATA_FLAG_SSBD_DISABLED		9
 	unsigned long flags;
 
 	struct kvm_cpu_context host_ctxt;

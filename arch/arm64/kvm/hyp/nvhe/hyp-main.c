@@ -939,6 +939,15 @@ DEFINE_KVM_HOST_HCALL(int, __kvm_vcpu_run, struct kvm_vcpu __kern *, vcpu)
 			return ret;
 
 		/*
+		 * Firmware Spectre-v4 mitigation can be advertised to a
+		 * protected guest as permanent. The host kernel runs with it
+		 * enabled, so if it's disabled the host is misbehaving.
+		 */
+		if (pkvm_hyp_vcpu_is_protected(hyp_vcpu) && spectre_v4_state == SPECTRE_MITIGATED &&
+		    host_data_test_flag(SSBD_DISABLED))
+			return ret;
+
+		/*
 		 * ON has a single writer, pkvm_reset_vcpu() on this CPU, so
 		 * READ_ONCE suffices. ON_PENDING takes the reset; -ECANCELED
 		 * is a rollback that raced it.
@@ -1695,6 +1704,16 @@ static void default_host_smc_handler(struct kvm_cpu_context *host_ctxt, u64 func
 	if ((func_id & SDEI_1_0_MASK) == SDEI_1_0_FN_BASE) {
 		cpu_reg(host_ctxt, 0) = SMCCC_RET_NOT_SUPPORTED;
 		return;
+	}
+
+	if (func_id == ARM_SMCCC_ARCH_WORKAROUND_2) {
+		/* Drop the hints, so that firmware decodes the ID as EL2 did. */
+		cpu_reg(host_ctxt, 0) = func_id;
+
+		if (lower_32_bits(cpu_reg(host_ctxt, 1)))
+			host_data_clear_flag(SSBD_DISABLED);
+		else
+			host_data_set_flag(SSBD_DISABLED);
 	}
 
 	trace_hyp_exit(host_ctxt, HYP_REASON_SMC);
