@@ -90,6 +90,7 @@ endif
 #
 # Sorted alphabetically.
 uses-libc += linux/a.out.h
+uses-libc += linux/android_fuse.h
 uses-libc += linux/atmbr2684.h
 uses-libc += linux/auto_dev-ioctl.h
 uses-libc += linux/auto_fs.h
