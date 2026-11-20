@@ -7305,7 +7305,7 @@ static int selinux_bpf(int cmd, union bpf_attr *attr,
 	u32 sid = current_sid();
 	int ret;
 
-	if (selinux_policycap_bpf_token_perms())
+	if (selinux_policycap_bpf_token_perms() || kernel)
 		return 0;
 
 	switch (cmd) {
@@ -7399,7 +7399,7 @@ static int selinux_bpf_map_create(struct bpf_map *map, union bpf_attr *attr,
 	bpfsec->sid = current_sid();
 
 	if (!token)
-		ssid = bpfsec->sid;
+		ssid = kernel ? SECINITSID_KERNEL : bpfsec->sid;
 	else
 		ssid = selinux_bpf_token_security(token)->grantor_sid;
 
@@ -7417,7 +7417,7 @@ static int selinux_bpf_prog_load(struct bpf_prog *prog, union bpf_attr *attr,
 	bpfsec->sid = current_sid();
 
 	if (!token)
-		ssid = bpfsec->sid;
+		ssid = kernel ? SECINITSID_KERNEL : bpfsec->sid;
 	else
 		ssid = selinux_bpf_token_security(token)->grantor_sid;
 
