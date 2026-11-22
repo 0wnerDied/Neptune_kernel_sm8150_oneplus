@@ -2210,7 +2210,8 @@ static int __pkvm_topup_stage2_memcache(struct kvm_vcpu *vcpu, struct list_head 
 }
 
 
-static int __pkvm_host_donate_guest_sglist(struct kvm_vcpu *vcpu, struct list_head *ppages)
+static int __pkvm_host_donate_guest_sglist(struct kvm_vcpu *vcpu, struct list_head *ppages,
+					   unsigned long mmu_seq)
 {
 	struct kvm_pgtable *pgt = vcpu->arch.hw_mmu->pgt;
 	struct kvm *kvm = vcpu->kvm;
@@ -2265,6 +2266,8 @@ static int __pkvm_host_donate_guest_sglist(struct kvm_vcpu *vcpu, struct list_he
 				write_unlock(&kvm->mmu_lock);
 				cond_resched();
 				write_lock(&kvm->mmu_lock);
+				if (mmu_invalidate_retry(kvm, mmu_seq))
+					return -EAGAIN;
 				break;
 			}
 
@@ -2293,7 +2296,7 @@ static int __pkvm_host_donate_guest(struct kvm_vcpu *vcpu, struct list_head *ppa
 	}
 
 	if (ppages->next != ppages->prev) {
-		ret = __pkvm_host_donate_guest_sglist(vcpu, ppages);
+		ret = __pkvm_host_donate_guest_sglist(vcpu, ppages, mmu_seq);
 		goto unlock;
 	}
 
