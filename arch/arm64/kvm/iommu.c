@@ -93,8 +93,9 @@ int __init pkvm_iommu_init_driver(void)
 	guard(mutex)(&pkvm_iommu_reg_lock);
 
 	if (list_empty(&pkvm_iommu_drivers)) {
+		/* Not an error, so that pVMs can run during bring-up. */
 		kvm_err("pKVM enabled without an IOMMU driver, do not run confidential workloads in virtual machines\n");
-		return -ENODEV;
+		return 0;
 	}
 
 	list_for_each_entry(driver, &pkvm_iommu_drivers, node) {
