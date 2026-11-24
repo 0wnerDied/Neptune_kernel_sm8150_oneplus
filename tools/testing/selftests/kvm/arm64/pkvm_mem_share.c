@@ -38,6 +38,8 @@
 #define P_RELINQ_TWICE		7
 #define P_SHARE_AFTER_RELINQ	8
 #define P_SHARED_AT_TEARDOWN	9
+#define P_RANGE_UNFAULTED	10	/* never touched before the share */
+#define RANGE_UNFAULTED_N	4
 
 /* Recognisable value the host must still see in a page that isn't poisoned. */
 #define NOPOISON_VAL		0x0badf00ddeadbeefUL
@@ -73,6 +75,16 @@
 #define P_SPLIT_SHARE		7
 #define P_SPLIT_RELINQ		(BLOCK_PAGES + 9)
 
+/*
+ * Three THP-backed blocks: a range from inside the first into the second,
+ * and the third shared whole.
+ */
+#define RBLK_PAGES		(3 * BLOCK_PAGES)
+#define P_RBLK_CROSS		(BLOCK_PAGES - 12)
+#define RBLK_CROSS_N		24
+#define P_RBLK_WHOLE		(2 * BLOCK_PAGES)
+#define P_RBLK_HOLE		(P_RBLK_WHOLE + 100)
+
 /* Commands that act on a page take its index. */
 enum guest_cmd {
 	CMD_HOST_INC_SHARED = 1,
@@ -81,6 +93,7 @@ enum guest_cmd {
 	CMD_HOST_CHECK_NO_POISON,
 	CMD_HOST_RECORD_LOCKED,
 	CMD_HOST_CHECK_BLOCKS,
+	CMD_HOST_RECORD_NR,
 };
 
 #define HOST_CMD(cmd, idx)	GUEST_SYNC_ARGS(cmd, idx, 0, 0, 0)
@@ -133,6 +146,10 @@ static void test_arg_validation(void)
 	GUEST_ASSERT_EQ(hvc_unshare(ipa, 1, 1, NULL), PVM_INVAL);
 	GUEST_ASSERT_EQ(hvc_unshare(ipa + 0x80, 1, 0, NULL), PVM_INVAL);
 
+	/* An IPA past the guest's IPA space is rejected, not faulted in. */
+	GUEST_ASSERT_EQ(hvc_share(BIT_ULL(48), 1, 0, NULL), PVM_INVAL);
+	GUEST_ASSERT_EQ(hvc_unshare(BIT_ULL(48), 1, 0, NULL), PVM_INVAL);
+
 	GUEST_ASSERT_EQ(hvc_relinquish(ipa, 1, 0), PVM_INVAL);
 	GUEST_ASSERT_EQ(hvc_relinquish(ipa, 0, 2), PVM_INVAL);
 }
@@ -176,33 +193,46 @@ static void test_share_unshare_legacy(void)
 	GUEST_ASSERT_EQ(hvc_unshare(ipa, 0, 0, NULL), PVM_INVAL);
 }
 
+/* Hyp may share or unshare fewer pages than asked: re-issue for the rest. */
+static void range_call(u32 func_id, u64 ipa, u64 nr_pages)
+{
+	unsigned long nr;
+
+	while (nr_pages) {
+		GUEST_ASSERT_EQ(pkvm_hvc(func_id, ipa, nr_pages, 0, &nr), PVM_SUCCESS);
+		GUEST_ASSERT(nr >= 1 && nr <= nr_pages);
+		ipa += nr * PAGE_SIZE;
+		nr_pages -= nr;
+	}
+}
+
+#define share_range(ipa, n)	range_call(ARM_SMCCC_VENDOR_HYP_KVM_MEM_SHARE_FUNC_ID, ipa, n)
+#define unshare_range(ipa, n)	range_call(ARM_SMCCC_VENDOR_HYP_KVM_MEM_UNSHARE_FUNC_ID, ipa, n)
+
 static void test_share_range(void)
 {
-	u64 ipa = page_ipa(P_RANGE);
-	u64 remaining;
-	unsigned long nr;
 	int i;
 
 	for (i = 0; i < RANGE_N; i++)
 		*page_va(P_RANGE + i) = i + 1;
 
-	/* Hyp stops at the first physical discontinuity: re-issue for the rest. */
-	remaining = RANGE_N;
-	while (remaining) {
-		GUEST_ASSERT_EQ(hvc_share(ipa, remaining, 0, &nr), PVM_SUCCESS);
-		GUEST_ASSERT(nr >= 1 && nr <= remaining);
-		ipa += nr * PAGE_SIZE;
-		remaining -= nr;
-	}
+	share_range(page_ipa(P_RANGE), RANGE_N);
+	unshare_range(page_ipa(P_RANGE), RANGE_N);
+}
 
-	ipa = page_ipa(P_RANGE);
-	remaining = RANGE_N;
-	while (remaining) {
-		GUEST_ASSERT_EQ(hvc_unshare(ipa, remaining, 0, &nr), PVM_SUCCESS);
-		GUEST_ASSERT(nr >= 1 && nr <= remaining);
-		ipa += nr * PAGE_SIZE;
-		remaining -= nr;
-	}
+/* Pages the guest never touched are faulted in by the share itself. */
+static void test_share_range_unfaulted(void)
+{
+	int i;
+
+	share_range(page_ipa(P_RANGE_UNFAULTED), RANGE_UNFAULTED_N);
+	for (i = 0; i < RANGE_UNFAULTED_N; i++)
+		HOST_CMD(CMD_HOST_INC_SHARED, P_RANGE_UNFAULTED + i);
+	unshare_range(page_ipa(P_RANGE_UNFAULTED), RANGE_UNFAULTED_N);
+
+	HOST_CMD(CMD_HOST_ACCESS_PRIVATE, P_RANGE_UNFAULTED);
+	for (i = 0; i < RANGE_UNFAULTED_N; i++)
+		GUEST_ASSERT_EQ(*page_va(P_RANGE_UNFAULTED + i), 1);
 }
 
 static void test_relinquish(void)
@@ -254,6 +284,7 @@ static void guest_code(void)
 	test_share_unshare();
 	test_share_unshare_legacy();
 	test_share_range();
+	test_share_range_unfaulted();
 	test_relinquish();
 
 	guest_dirty_region();
@@ -303,7 +334,7 @@ static void guest_split(void)
 	HOST_CMD(CMD_HOST_RECORD_LOCKED, 0);
 	*page_va(0) = 0;
 	*page_va(BLOCK_PAGES) = BLOCK_PAGES;
-	HOST_CMD(CMD_HOST_CHECK_BLOCKS, 0);
+	HOST_CMD(CMD_HOST_CHECK_BLOCKS, 2);
 
 	for (i = 0; i < SPLIT_PAGES; i++)
 		*page_va(i) = i;
@@ -323,6 +354,53 @@ static void guest_split(void)
 
 		if (i != P_SPLIT_RELINQ || split_refault)
 			GUEST_ASSERT_EQ(*page_va(i), want);
+	}
+
+	GUEST_DONE();
+}
+
+static void guest_range_blocks(void)
+{
+	unsigned long nr;
+	int i;
+
+	pkvm_guest_init();
+
+	HOST_CMD(CMD_HOST_RECORD_LOCKED, 0);
+	for (i = 0; i < RBLK_PAGES; i += BLOCK_PAGES)
+		*page_va(i) = i;
+	HOST_CMD(CMD_HOST_CHECK_BLOCKS, 3);
+
+	for (i = 0; i < RBLK_PAGES; i++)
+		*page_va(i) = i;
+
+	share_range(page_ipa(P_RBLK_CROSS), RBLK_CROSS_N);
+	for (i = 0; i < RBLK_CROSS_N; i++)
+		HOST_CMD(CMD_HOST_INC_SHARED, P_RBLK_CROSS + i);
+	HOST_CMD(CMD_HOST_ACCESS_PRIVATE, P_RBLK_CROSS - 1);
+	HOST_CMD(CMD_HOST_ACCESS_PRIVATE, P_RBLK_CROSS + RBLK_CROSS_N);
+	unshare_range(page_ipa(P_RBLK_CROSS), RBLK_CROSS_N);
+	HOST_CMD(CMD_HOST_ACCESS_PRIVATE, P_RBLK_CROSS);
+
+	/* Unsharing one page of a block shared whole splits a guest-shared block. */
+	GUEST_ASSERT_EQ(hvc_share(page_ipa(P_RBLK_WHOLE), BLOCK_PAGES, 0, &nr), PVM_SUCCESS);
+	HOST_CMD(CMD_HOST_RECORD_NR, nr);
+	share_range(page_ipa(P_RBLK_WHOLE) + nr * PAGE_SIZE, BLOCK_PAGES - nr);
+	HOST_CMD(CMD_HOST_INC_SHARED, P_RBLK_HOLE);
+	GUEST_ASSERT_EQ(hvc_unshare(page_ipa(P_RBLK_HOLE), 1, 0, &nr), PVM_SUCCESS);
+	GUEST_ASSERT_EQ(nr, 1);
+	HOST_CMD(CMD_HOST_ACCESS_PRIVATE, P_RBLK_HOLE);
+	HOST_CMD(CMD_HOST_INC_SHARED, P_RBLK_WHOLE);
+	HOST_CMD(CMD_HOST_INC_SHARED, P_RBLK_HOLE + 1);
+	unshare_range(page_ipa(P_RBLK_WHOLE), P_RBLK_HOLE - P_RBLK_WHOLE);
+	unshare_range(page_ipa(P_RBLK_HOLE + 1), RBLK_PAGES - P_RBLK_HOLE - 1);
+	HOST_CMD(CMD_HOST_ACCESS_PRIVATE, P_RBLK_WHOLE);
+
+	for (i = 0; i < RBLK_PAGES; i++) {
+		bool crossed = i >= P_RBLK_CROSS && i < P_RBLK_CROSS + RBLK_CROSS_N;
+		bool incd = i == P_RBLK_WHOLE || i == P_RBLK_HOLE || i == P_RBLK_HOLE + 1;
+
+		GUEST_ASSERT_EQ(*page_va(i), i + crossed + incd);
 	}
 
 	GUEST_DONE();
@@ -385,6 +463,7 @@ static void host_access_private(struct kvm_vm *vm, int idx)
 
 static size_t locked_before;
 static bool blocks_mapped;
+static u64 whole_share_nr;
 
 static void on_sync(struct kvm_vm *vm, struct ucall *uc)
 {
@@ -409,7 +488,10 @@ static void on_sync(struct kvm_vm *vm, struct ucall *uc)
 		break;
 	case CMD_HOST_CHECK_BLOCKS:
 		/* The host accounts a block mapping in full when it maps it. */
-		blocks_mapped = pkvm_host_locked_vm() - locked_before >= 2 * BLOCK_SIZE;
+		blocks_mapped = pkvm_host_locked_vm() - locked_before >= uc->args[2] * BLOCK_SIZE;
+		break;
+	case CMD_HOST_RECORD_NR:
+		whole_share_nr = uc->args[2];
 		break;
 	default:
 		TEST_FAIL("Unexpected guest command %lu", uc->args[1]);
@@ -528,6 +610,37 @@ static void test_split(bool refault, const char *name)
 		ksft_test_result_skip("%s: no 2M THP behind the memslot\n", name);
 }
 
+static void test_range_blocks(const char *name)
+{
+	struct kvm_vcpu *vcpu;
+	struct kvm_vm *vm;
+
+	if (vm_guest_mode_params[VM_MODE_DEFAULT].page_size != PAGE_SIZE) {
+		ksft_test_result_skip("%s: guest page size is not %u\n", name, PAGE_SIZE);
+		return;
+	}
+	if (!thp_configured()) {
+		ksft_test_result_skip("%s: THP not configured\n", name);
+		return;
+	}
+
+	vm = pkvm_vm_create_with_one_vcpu(&vcpu, guest_range_blocks);
+	vm_userspace_mem_region_add(vm, VM_MEM_SRC_ANONYMOUS_THP, GPA_BASE, GUEST_MEMSLOT,
+				    RBLK_PAGES, 0);
+	virt_map(vm, GVA_BASE, GPA_BASE, RBLK_PAGES);
+
+	pkvm_run_loop(vcpu, on_sync);
+	kvm_vm_free(vm);
+
+	if (!blocks_mapped) {
+		ksft_test_result_skip("%s: no 2M THP behind the memslot\n", name);
+		return;
+	}
+	/* Mapped as a block, a range covering it shares it whole. */
+	TEST_ASSERT_EQ(whole_share_nr, BLOCK_PAGES);
+	ksft_test_result_pass("%s\n", name);
+}
+
 /* Free pages in the default hugetlb pool. */
 static unsigned long hugetlb_free_pages(void)
 {
@@ -590,7 +703,7 @@ int main(void)
 	TEST_REQUIRE(kvm_check_cap(KVM_CAP_ARM_PROTECTED_VM));
 
 	ksft_print_header();
-	ksft_set_plan(8);
+	ksft_set_plan(9);
 
 	test_run(VM_MEM_SRC_ANONYMOUS, "share/unshare/relinquish, anonymous memory");
 
@@ -620,6 +733,8 @@ int main(void)
 	else
 		ksft_test_result_skip("%s: the host doesn't map one page into a split block\n",
 				      refault);
+
+	test_range_blocks("ranged share across 2M blocks, and a block shared whole then split");
 
 	ksft_finished();
 }
