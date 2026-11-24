@@ -796,7 +796,7 @@ static int host_stage2_set_owner_metadata_locked(phys_addr_t addr, u64 size,
 	annotation = host_stage2_encode_annotation(owner_id, meta);
 	ret = host_stage2_try(kvm_pgtable_stage2_annotate, &host_mmu.pgt,
 			      addr, size, &host_s2_pool,
-			      KVM_HOST_INVALID_PTE_TYPE_DONATION, annotation);
+			      KVM_HOST_INVALID_PTE_TYPE_DONATION, annotation, false);
 	if (ret)
 		return ret;
 	/*
@@ -2038,7 +2038,8 @@ int __pkvm_host_donate_hyp_mmio(u64 pfn, u64 nr_pages, unsigned long *haddr)
 	ret = host_stage2_try(kvm_pgtable_stage2_annotate, &host_mmu.pgt,
 			      phys, size, &host_s2_pool,
 			      KVM_HOST_INVALID_PTE_TYPE_DONATION,
-			      FIELD_PREP(KVM_HOST_DONATION_PTE_OWNER_MASK, PKVM_ID_HYP));
+			      FIELD_PREP(KVM_HOST_DONATION_PTE_OWNER_MASK, PKVM_ID_HYP),
+			      false);
 	if (ret) {
 		hyp_lock_component();
 		WARN_ON(kvm_pgtable_hyp_unmap(&pkvm_pgtable, addr, size) != size);
@@ -2553,7 +2554,7 @@ int __pkvm_host_force_reclaim_page_guest(phys_addr_t phys)
 	/* We really shouldn't be allocating, so don't pass a memcache */
 	ret = kvm_pgtable_stage2_annotate(&vm->pgt, ipa, size, NULL,
 					  KVM_GUEST_INVALID_PTE_TYPE_POISONED,
-					  0);
+					  0, false);
 	if (ret)
 		goto unlock_guest;
 
@@ -3145,8 +3146,9 @@ int __pkvm_install_ioguard_page(struct pkvm_hyp_vcpu *hyp_vcpu, u64 ipa, u64 nr_
 	/* The run is granule-aligned at both ends: clamp it to the request. */
 	end = min(ipa + size, data.ipa_start + data.size);
 	*nr_guarded = (end - ipa) >> PAGE_SHIFT;
+	/* Assigned MMIO is mapped over the annotation one page at a time. */
 	ret = kvm_pgtable_stage2_annotate(&vm->pgt, ipa, end - ipa, &hyp_vcpu->vcpu.arch.stage2_mc,
-					  KVM_GUEST_INVALID_PTE_TYPE_MMIO, 0);
+					  KVM_GUEST_INVALID_PTE_TYPE_MMIO, 0, true);
 
 unlock:
 	guest_unlock_component(vm);

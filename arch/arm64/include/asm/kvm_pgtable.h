@@ -755,6 +755,7 @@ int kvm_pgtable_stage2_map(struct kvm_pgtable *pgt, u64 addr, u64 size,
  *		@annotation[0] and @annotation[63:60] must be 0.
  * 		@annotation[59:1] is stored in the page tables, along
  *		with @type.
+ * @force_pte:	Force annotations to PAGE_SIZE granularity.
  *
  * By default, all page-tables are owned by identifier 0. This function can be
  * used to mark portions of the IPA space as owned by other entities. When a
@@ -765,7 +766,7 @@ int kvm_pgtable_stage2_map(struct kvm_pgtable *pgt, u64 addr, u64 size,
  */
 int kvm_pgtable_stage2_annotate(struct kvm_pgtable *pgt, u64 addr, u64 size,
 				void *mc, enum kvm_invalid_pte_type type,
-				kvm_pte_t annotation);
+				kvm_pte_t annotation, bool force_pte);
 
 /**
  * kvm_pgtable_stage2_unmap() - Remove a mapping from a guest stage-2 page-table.
