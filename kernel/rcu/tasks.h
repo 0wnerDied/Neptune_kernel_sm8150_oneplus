@@ -920,8 +920,9 @@ static void rcu_tasks_wait_gp(struct rcu_tasks *rtp)
 //
 // rcu_tasks_pregp_step():
 //	Invokes synchronize_rcu() in order to wait for all in-flight
-//	t->on_rq and t->nvcsw transitions to complete.	This works because
-//	all such transitions are carried out with interrupts disabled.
+//	t->on_rq, t->is_blocked, and t->nvcsw transitions to complete.
+//	This works because all such transitions are carried out with
+//	interrupts disabled.
 // rcu_tasks_pertask(), invoked on every non-idle task:
 //	For every runnable non-idle task other than the current one, use
 //	get_task_struct() to pin down that task, snapshot that task's
@@ -940,10 +941,10 @@ static void rcu_tasks_wait_gp(struct rcu_tasks *rtp)
 //	corresponding task is removed from the holdout list.
 // rcu_tasks_postgp():
 //	Invokes synchronize_rcu() in order to ensure that all prior
-//	t->on_rq and t->nvcsw transitions are seen by all CPUs and tasks
-//	to have happened before the end of this RCU Tasks grace period.
-//	Again, this works because all such transitions are carried out
-//	with interrupts disabled.
+//	t->on_rq, t->is_blocked, and t->nvcsw transitions are seen by all
+//	CPUs and tasks to have happened before the end of this RCU Tasks
+//	grace period.  Again, this works because all such transitions are
+//	carried out with interrupts disabled.
 //
 // For each exiting task, the exit_tasks_rcu_start() and
 // exit_tasks_rcu_finish() functions add and remove, respectively, the
@@ -961,9 +962,9 @@ static void rcu_tasks_wait_gp(struct rcu_tasks *rtp)
 static void rcu_tasks_pregp_step(struct list_head *hop)
 {
 	/*
-	 * Wait for all pre-existing t->on_rq and t->nvcsw transitions
-	 * to complete.  Invoking synchronize_rcu() suffices because all
-	 * these transitions occur with interrupts disabled.  Without this
+	 * Wait for all pre-existing t->on_rq, t->is_blocked, and t->nvcsw
+	 * transitions to complete.  Invoking synchronize_rcu() suffices because
+	 * all these transitions occur with interrupts disabled.  Without this
 	 * synchronize_rcu(), a read-side critical section that started
 	 * before the grace period might be incorrectly seen as having
 	 * started after the grace period.
@@ -991,8 +992,22 @@ static bool rcu_tasks_is_holdout(struct task_struct *t)
 	 * traditional blocked state or get woken up without outside
 	 * dependencies), not considering it such should only affect timing.
 	 *
-	 * Be conservative for now and not include it.
+	 * So if proxy execution is not enabled, be conservative for now
+	 * and not include it.
+	 *
+	 * If proxy execution is enabled, lock blocked tasks may remain on
+	 * the runqueue, which could confuse this logic, making it seem to
+	 * be a holdout. So use is_blocked to detect this case.
+	 *
+	 * However, is_blocked also is set for DELAY_DEQUEUE, so with proxy
+	 * execution we *do* consider sched_delayed tasks to be quiescent
+	 *
+	 * In both cases, the is_blocked task voluntarily slept and has not
+	 * run since, so it cannot be within an RCU-tasks read-side critical
+	 * section.
 	 */
+	if (sched_proxy_exec() && READ_ONCE(t->is_blocked))
+		return false;
 
 	/*
 	 * Idle tasks (or idle injection) within the idle loop are RCU-tasks
@@ -1137,13 +1152,13 @@ static void check_all_holdout_tasks(struct list_head *hop,
 static void rcu_tasks_postgp(struct rcu_tasks *rtp)
 {
 	/*
-	 * Because ->on_rq and ->nvcsw are not guaranteed to have a full
-	 * memory barriers prior to them in the schedule() path, memory
+	 * Because ->on_rq, ->is_blocked, and ->nvcsw are not guaranteed to have
+	 * full memory barriers prior to them in the schedule() path, memory
 	 * reordering on other CPUs could cause their RCU-tasks read-side
 	 * critical sections to extend past the end of the grace period.
-	 * However, because these ->nvcsw updates are carried out with
-	 * interrupts disabled, we can use synchronize_rcu() to force the
-	 * needed ordering on all such CPUs.
+	 * However, because these ->on_rq, ->is_blocked, and ->nvcsw updates
+	 * are carried out with interrupts disabled, we can use
+	 * synchronize_rcu() to force the needed ordering on all such CPUs.
 	 *
 	 * This synchronize_rcu() also confines all ->rcu_tasks_holdout
 	 * accesses to be within the grace period, avoiding the need for
