@@ -6,10 +6,16 @@
 
 #include <kvm/arm_hypercalls.h>
 
+#include <nvhe/alloc.h>
 #include <nvhe/iommu.h>
 #include <nvhe/mem_protect.h>
 #include <nvhe/pkvm.h>
 #include <nvhe/pviommu.h>
+
+struct pviommu_guest_domain {
+	pkvm_handle_t		id;
+	struct list_head	list;
+};
 
 static DEFINE_HYP_SPINLOCK(pviommu_guest_domain_lock);
 
@@ -49,6 +55,22 @@ static void pkvm_guest_iommu_free_id(int domain_id)
 	guest_domains[domain_id / BITS_PER_LONG] &= ~(1UL << (domain_id % BITS_PER_LONG));
 }
 
+/* Find a domain ID that was handed out to this VM by alloc_domain(). */
+static struct pviommu_guest_domain *pkvm_guest_iommu_find_domain(struct pkvm_hyp_vm *vm,
+								 u64 domain_id)
+{
+	struct pviommu_guest_domain *guest_domain;
+
+	hyp_assert_lock_held(&pviommu_guest_domain_lock);
+
+	list_for_each_entry(guest_domain, &vm->domains, list) {
+		if (guest_domain->id == domain_id)
+			return guest_domain;
+	}
+
+	return NULL;
+}
+
 /*
  * A domain ID from a guest is in the half of the ID space that guests use.
  * To be checked before the ID is narrowed to pkvm_handle_t.
@@ -71,6 +93,20 @@ static bool pkvm_guest_iommu_unmap(struct pkvm_hyp_vcpu *hyp_vcpu)
 	return true;
 }
 
+/*
+ * Go back to the host to serve the memory request that the IOMMU code recorded
+ * for this vCPU and repeat the HVC. Returns false if there is no request.
+ */
+static bool pkvm_pviommu_hyp_req(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_code)
+{
+	if (hyp_vcpu->host_vcpu->arch.pkvm_hyp_req.type == PKVM_HYP_NO_REQ)
+		return false;
+
+	write_sysreg_el2(read_sysreg_el2(SYS_ELR) - 4, SYS_ELR);
+	*exit_code = ARM_EXCEPTION_PKVM_HYP_REQ;
+	return true;
+}
+
 static bool pkvm_guest_iommu_attach_dev(struct pkvm_hyp_vcpu *hyp_vcpu)
 {
 	smccc_set_retval(&hyp_vcpu->vcpu, SMCCC_RET_NOT_SUPPORTED, 0, 0, 0);
@@ -87,11 +123,28 @@ static bool pkvm_guest_iommu_alloc_domain(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *e
 {
 	int domain_id = 0;
 	struct kvm_vcpu *vcpu = &hyp_vcpu->vcpu;
+	struct pviommu_guest_domain *guest_domain;
+	struct pkvm_hyp_req *req;
+	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
 
 	/* MBZ */
 	if (smccc_get_arg2(vcpu) || smccc_get_arg3(vcpu) || smccc_get_arg4(vcpu) ||
 	    smccc_get_arg5(vcpu) || smccc_get_arg6(vcpu))
 		goto out_ret;
+
+	guest_domain = hyp_alloc(sizeof(*guest_domain));
+	if (!guest_domain) {
+		/* The host can only fix -ENOMEM, with a top-up. */
+		if (hyp_alloc_errno() != -ENOMEM)
+			goto out_ret;
+		req = &hyp_vcpu->host_vcpu->arch.pkvm_hyp_req;
+		req->type = PKVM_HYP_REQ_HYP_ALLOC;
+		req->mem.nr_pages = hyp_alloc_topup_needed();
+		if (pkvm_pviommu_hyp_req(hyp_vcpu, exit_code))
+			return false;
+		smccc_set_retval(vcpu, SMCCC_RET_INVALID_PARAMETER, 0, 0, 0);
+		return true;
+	}
 
 	hyp_spin_lock(&pviommu_guest_domain_lock);
 	domain_id = pkvm_guest_iommu_alloc_id();
@@ -103,12 +156,16 @@ static bool pkvm_guest_iommu_alloc_domain(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *e
 	 * which is different from the HVC interface for pvIOMMU, so we defer domain alloction
 	 * till the attach call.
 	 */
+
+	guest_domain->id = domain_id;
+	list_add_tail(&guest_domain->list, &vm->domains);
 	hyp_spin_unlock(&pviommu_guest_domain_lock);
 	smccc_set_retval(vcpu, SMCCC_RET_SUCCESS, domain_id, 0, 0);
 	return true;
 
 out_unlock:
 	hyp_spin_unlock(&pviommu_guest_domain_lock);
+	hyp_free(guest_domain);
 out_ret:
 	smccc_set_retval(vcpu, SMCCC_RET_INVALID_PARAMETER, 0, 0, 0);
 	return true;
@@ -119,6 +176,8 @@ static bool pkvm_guest_iommu_free_domain(struct pkvm_hyp_vcpu *hyp_vcpu)
 	int ret;
 	struct kvm_vcpu *vcpu = &hyp_vcpu->vcpu;
 	u64 domain_id = smccc_get_arg2(vcpu);
+	struct pviommu_guest_domain *guest_domain;
+	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
 
 	if (smccc_get_arg3(vcpu) || smccc_get_arg4(vcpu) || smccc_get_arg5(vcpu) ||
 	    smccc_get_arg6(vcpu) || !pkvm_guest_iommu_domain_id_valid(domain_id)) {
@@ -127,9 +186,21 @@ static bool pkvm_guest_iommu_free_domain(struct pkvm_hyp_vcpu *hyp_vcpu)
 	}
 
 	hyp_spin_lock(&pviommu_guest_domain_lock);
+	guest_domain = pkvm_guest_iommu_find_domain(vm, domain_id);
+	if (!guest_domain) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
 	ret = pkvm_iommu_free_domain(domain_id);
-	if (!ret)
-		pkvm_guest_iommu_free_id(domain_id);
+	if (ret)
+		goto out_unlock;
+
+	pkvm_guest_iommu_free_id(domain_id);
+	list_del(&guest_domain->list);
+	hyp_free(guest_domain);
+
+out_unlock:
 	hyp_spin_unlock(&pviommu_guest_domain_lock);
 
 out_ret:
@@ -149,6 +220,8 @@ bool kvm_handle_pviommu_hvc(struct kvm_vcpu *vcpu, u64 *exit_code)
 	 * doing IOMMU operations.
 	 */
 	refill_hyp_pool(&vm->iommu_pool, &hyp_vcpu->host_vcpu->arch.iommu_mc);
+	/* Set again by the IOMMU code when it needs memory from the host. */
+	hyp_vcpu->host_vcpu->arch.pkvm_hyp_req.type = PKVM_HYP_NO_REQ;
 	switch (iommu_op) {
 	case KVM_PVIOMMU_OP_ALLOC_DOMAIN:
 		return pkvm_guest_iommu_alloc_domain(hyp_vcpu, exit_code);

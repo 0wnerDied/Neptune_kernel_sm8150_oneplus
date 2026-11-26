@@ -106,6 +106,7 @@ int pkvm_pviommu_finalise(struct pkvm_hyp_vm *hyp_vm)
 
 	hyp_spin_lock(&host_pviommu_lock);
 	INIT_LIST_HEAD(&hyp_vm->pviommus);
+	INIT_LIST_HEAD(&hyp_vm->domains);
 	for (i = 0; i < MAX_NR_PVIOMMU ; ++i) {
 		struct pviommu_host *ph = &pviommus[i];
 

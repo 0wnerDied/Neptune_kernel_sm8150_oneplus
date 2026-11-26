@@ -87,6 +87,7 @@ struct pkvm_hyp_vm {
 	/* pvIOMMUs attached. */
 	struct list_head pviommus;
 	struct hyp_pool iommu_pool;
+	struct list_head domains;
 
 	/*
 	 * The vCPU initialised RUNNABLE: claimed under vm_table_lock (write),
