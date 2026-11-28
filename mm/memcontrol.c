@@ -1019,6 +1019,22 @@ void mod_lruvec_state(struct lruvec *lruvec, enum node_stat_item idx,
 		mod_memcg_lruvec_state(lruvec, idx, val);
 }
 
+/**
+ * mod_lruvec_state_memcg_only - update only memcg lruvec memory statistics
+ * @lruvec: the lruvec
+ * @idx: the stat item
+ * @val: delta to add to the counter, can be negative
+ *
+ * Unlike mod_lruvec_state(), this updates the per-cgroup and per-lruvec
+ * counters but leaves the per-node counter untouched.
+ */
+void mod_lruvec_state_memcg_only(struct lruvec *lruvec,
+				 enum node_stat_item idx, int val)
+{
+	if (!mem_cgroup_disabled())
+		mod_memcg_lruvec_state(lruvec, idx, val);
+}
+
 void lruvec_stat_mod_folio(struct folio *folio, enum node_stat_item idx,
 			     int val)
 {

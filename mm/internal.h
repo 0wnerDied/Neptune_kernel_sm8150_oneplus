@@ -1648,4 +1648,15 @@ static inline bool can_spin_trylock(void)
 	return true;
 }
 
+/* memcontrol.c */
+#ifdef CONFIG_MEMCG
+void mod_lruvec_state_memcg_only(struct lruvec *lruvec,
+				 enum node_stat_item idx, int val);
+#else
+static inline void mod_lruvec_state_memcg_only(struct lruvec *lruvec,
+					       enum node_stat_item idx, int val)
+{
+}
+#endif /* CONFIG_MEMCG */
+
 #endif	/* __MM_INTERNAL_H */
