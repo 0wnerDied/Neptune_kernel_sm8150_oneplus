@@ -184,7 +184,11 @@ DEFINE_STATIC_KEY_TRUE(vm_numa_stat_key);
  * not restricted from CMA region), when there is sufficient space there.
  * (see __rmqueue()).
  */
+#ifdef CONFIG_CMA
 static DEFINE_STATIC_KEY_TRUE(restrict_cma_redirect);
+#else
+static DEFINE_STATIC_KEY_FALSE(restrict_cma_redirect);
+#endif
 
 static int __init restrict_cma_redirect_setup(char *str)
 {
