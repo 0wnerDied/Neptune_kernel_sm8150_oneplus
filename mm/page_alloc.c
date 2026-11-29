@@ -184,7 +184,7 @@ DEFINE_STATIC_KEY_TRUE(vm_numa_stat_key);
  * not restricted from CMA region), when there is sufficient space there.
  * (see __rmqueue()).
  */
-DEFINE_STATIC_KEY_TRUE(restrict_cma_redirect);
+static DEFINE_STATIC_KEY_TRUE(restrict_cma_redirect);
 
 static int __init restrict_cma_redirect_setup(char *str)
 {
@@ -3488,14 +3488,15 @@ struct page *__rmqueue_pcplist(struct zone *zone, unsigned int order,
 {
 
 	if (cma_redirect_restricted() && alloc_flags & ALLOC_CMA) {
+		struct list_head *cma_list;
 		struct page *page;
 		int cma_migratetype;
 
 		/* Use CMA pcp list */
 		cma_migratetype = get_cma_migrate_type();
-		list = &pcp->lists[order_to_pindex(cma_migratetype, order)];
+		cma_list = &pcp->lists[order_to_pindex(cma_migratetype, order)];
 		page = ___rmqueue_pcplist(zone, order, cma_migratetype,
-					  alloc_flags, pcp, list);
+					  alloc_flags, pcp, cma_list);
 		if (page)
 			return page;
 	}
