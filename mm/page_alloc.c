@@ -595,7 +595,7 @@ void __meminit init_pageblock_migratetype(struct page *page,
 	unsigned long flags;
 
 	if (unlikely(page_group_by_mobility_disabled &&
-		     migratetype < MIGRATE_PCPTYPES))
+		     migratetype < MIGRATE_FALLBACKS))
 		migratetype = MIGRATE_UNMOVABLE;
 
 	flags = migratetype;
