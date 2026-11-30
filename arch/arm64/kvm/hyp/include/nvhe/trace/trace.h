@@ -7,6 +7,7 @@
 #include <asm/kvm_hcall.h>
 #include <asm/kvm_hyptrace.h>
 
+#ifndef MODULE
 static inline pid_t __tracing_get_vcpu_pid(struct kvm_cpu_context *host_ctxt)
 {
 	struct kvm_vcpu *vcpu;
@@ -18,6 +19,7 @@ static inline pid_t __tracing_get_vcpu_pid(struct kvm_cpu_context *host_ctxt)
 
 	return vcpu ? vcpu->arch.pid : 0;
 }
+#endif
 
 #define HE_PROTO(__args...)	__args
 #define HE_ASSIGN(__args...)	__args
