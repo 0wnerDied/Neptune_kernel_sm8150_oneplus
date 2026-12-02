@@ -1499,16 +1499,25 @@ void *__symbol_get(const char *symbol)
 EXPORT_SYMBOL_GPL(__symbol_get);
 
 #ifdef CONFIG_MODULE_SIG_PROTECT
-static int cmp_string(const void *a, const void *b)
+static const char *protected_export_name(const struct protected_export *exp)
 {
-	return strcmp(*(const char **)a, *(const char **)b);
+#ifdef CONFIG_HAVE_ARCH_PREL32_RELOCATIONS
+	return offset_to_ptr(&exp->name_offset);
+#else
+	return exp->name;
+#endif
+}
+
+static int cmp_export_name(const void *name, const void *exp)
+{
+	return strcmp(name, protected_export_name(exp));
 }
 
 static bool is_protected_export(const struct kernel_symbol *sym)
 {
 	return bsearch(kernel_symbol_name(sym), __start___kexporttab,
 		       __stop___kexporttab - __start___kexporttab,
-		       sizeof(const char *), cmp_string) != NULL;
+		       sizeof(*__start___kexporttab), cmp_export_name) != NULL;
 }
 #endif
 
