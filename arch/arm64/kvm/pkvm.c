@@ -569,10 +569,6 @@ int pkvm_init_host_vm(struct kvm *kvm)
 
 	kvm->arch.pkvm.handle = ret;
 	kvm->arch.pkvm.pvmfw_load_addr = PVMFW_INVALID_LOAD_ADDR;
-	if (kvm_vm_is_protected(kvm)) {
-		pr_warn_once("kvm: protected VMs are experimental and for development only, tainting kernel\n");
-		add_taint(TAINT_USER, LOCKDEP_STILL_OK);
-	}
 
 	return 0;
 }
