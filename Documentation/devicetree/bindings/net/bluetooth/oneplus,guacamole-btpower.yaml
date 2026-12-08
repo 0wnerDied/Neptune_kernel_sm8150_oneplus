@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/net/bluetooth/oneplus,guacamole-btpower.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: OnePlus 7 Pro WCN3990 Bluetooth power control
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  The retail OnePlus 7 Pro switches the WCN3990 Bluetooth regulators
+  while a userspace Bluetooth stack drives the controller over raw UART.
+  The controller's SW_CTRL line reports the hardware state as an input.
+
+properties:
+  compatible:
+    const: oneplus,guacamole-btpower
+
+  oneplus,uart:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      UART connected to the controller. The UART must have no enabled
+      serdev child when this power control device is enabled.
+
+  sw-ctrl-gpios:
+    maxItems: 1
+    description: WCN3990 SW_CTRL status line.
+
+  vdd-core-supply:
+    description: 1.8 V core supply on PM8150 L7.
+
+  vdd-ldo-supply:
+    description: 3.312 V supply on PM8150L L11.
+
+  vdd-pa-supply:
+    description: 1.304 V supply on PM8150L L2.
+
+required:
+  - compatible
+  - oneplus,uart
+  - sw-ctrl-gpios
+  - vdd-core-supply
+  - vdd-ldo-supply
+  - vdd-pa-supply
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    bluetooth-power {
+        compatible = "oneplus,guacamole-btpower";
+        oneplus,uart = <&uart13>;
+        sw-ctrl-gpios = <&tlmm 50 GPIO_ACTIVE_HIGH>;
+        vdd-core-supply = <&vreg_l7a_1p8>;
+        vdd-ldo-supply = <&vreg_l11c_3p3>;
+        vdd-pa-supply = <&vreg_l2c_1p3>;
+    };

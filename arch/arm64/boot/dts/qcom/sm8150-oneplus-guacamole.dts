@@ -32,6 +32,16 @@
 		wakeup-source;
 	};
 
+	bluetooth-power {
+		compatible = "oneplus,guacamole-btpower";
+		oneplus,uart = <&uart13>;
+		sw-ctrl-gpios = <&tlmm 50 GPIO_ACTIVE_HIGH>;
+		vdd-core-supply = <&vreg_l7a_1p8>;
+		vdd-ldo-supply = <&vreg_l11c_3p3>;
+		vdd-pa-supply = <&vreg_l2c_1p3>;
+		status = "disabled";
+	};
+
 	touch_vdd: regulator-touch-vdd {
 		compatible = "regulator-fixed";
 		regulator-name = "touch-vdd-1p8";
