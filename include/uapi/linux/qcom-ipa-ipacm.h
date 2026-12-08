@@ -33,6 +33,8 @@
 #define IPA_IPACM_QUERY_ENDPOINT	_IOR(IPA_IPACM_IOCTL_MAGIC, 33, __u32)
 #define IPA_IPACM_QUERY_ROUTE_INDEX	34
 #define IPA_IPACM_MODIFY_FILTER		36
+#define IPA_IPACM_ADD_PROC_CTX		40
+#define IPA_IPACM_DEL_PROC_CTX		41
 #define IPA_IPACM_MODIFY_ROUTE		42
 #define IPA_IPACM_ADD_FILTER_AFTER	44
 #define IPA_IPACM_GET_HW_VERSION	45
@@ -335,6 +337,19 @@ struct ipa_ipacm_header_batch {
 struct ipa_ipacm_header_handle {
 	char name[IPA_IPACM_NAME_MAX];
 	__u32 handle;
+};
+
+enum ipa_ipacm_proc_type {
+	IPA_IPACM_PROC_NONE,
+	IPA_IPACM_PROC_ETHII_TO_ETHII,
+};
+
+struct ipa_ipacm_proc_add {
+	__u32 type;
+	__u32 header;
+	__u32 handle;
+	__s32 status;
+	__u32 params[5];
 };
 
 #endif /* __UAPI_QCOM_IPA_IPACM_H__ */

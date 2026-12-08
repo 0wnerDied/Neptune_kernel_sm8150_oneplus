@@ -19,6 +19,7 @@
 #include "ipa_ipacm.h"
 #include "ipa_ipacm_header.h"
 #include "ipa_ipacm_nat.h"
+#include "ipa_ipacm_proc.h"
 #include "ipa_ipacm_rule.h"
 #include "ipa_ipacm_table.h"
 #include "ipa_qmi.h"
@@ -39,6 +40,7 @@
 #define IPA_IPACM_ROUTE_DST		GENMASK_ULL(20, 16)
 #define IPA_IPACM_ROUTE_SYSTEM		BIT_ULL(21)
 #define IPA_IPACM_ROUTE_HEADER		GENMASK_ULL(30, 22)
+#define IPA_IPACM_ROUTE_PROC_CTX		BIT_ULL(31)
 #define IPA_IPACM_ROUTE_RETAIN		BIT_ULL(47)
 #define IPA_IPACM_FILTER_ACTION		GENMASK_ULL(20, 16)
 #define IPA_IPACM_FILTER_INDEX		GENMASK_ULL(25, 21)
@@ -62,6 +64,7 @@ static_assert(sizeof(struct ipa_ipacm_add_filters_after) == 20);
 struct ipa_ipacm_program {
 	u8 data[IPA_IPACM_RULE_SIZE];
 	u32 header_handle;
+	u32 proc_handle;
 	u16 size;
 	bool max_priority;
 	bool nat;
@@ -186,6 +189,7 @@ static void ipa_ipacm_program_free(struct ipa *ipa, struct ipa_ipacm_program *pr
 {
 	if (program) {
 		ipa_ipacm_header_unpin(ipa, program->header_handle);
+		ipa_ipacm_proc_unpin(ipa, program->proc_handle);
 		kfree(program);
 	}
 }
@@ -272,8 +276,13 @@ static struct ipa_ipacm_program *ipa_ipacm_route_compile(struct ipa *ipa, u32 ip
 	if (IS_ERR_OR_NULL(endpoint) || endpoint->toward_ipa ||
 	    !FIELD_FIT(IPA_IPACM_ROUTE_DST, endpoint->endpoint_id))
 		return ERR_PTR(-EINVAL);
-	if (rule->proc_ctx || rule->coalesce)
+	if (rule->coalesce)
 		return ERR_PTR(-EOPNOTSUPP);
+	if (rule->header && rule->proc_ctx)
+		return ERR_PTR(-EINVAL);
+	if (endpoint == ipa->name_map[IPA_ENDPOINT_UC_WLAN_RX] &&
+	    !rule->header && !rule->proc_ctx && !rule->retain_header)
+		return ERR_PTR(-EINVAL);
 	if (rule->retain_header > 1 || rule->max_priority > 1 || rule->hashable > 1)
 		return ERR_PTR(-EINVAL);
 
@@ -289,13 +298,17 @@ static struct ipa_ipacm_program *ipa_ipacm_route_compile(struct ipa *ipa, u32 ip
 		return ERR_PTR(ret);
 	program->size = sizeof(__le64) + ret;
 
-	ret = ipa_ipacm_header_pin(ipa, rule->header, &offset);
+	if (rule->proc_ctx)
+		ret = ipa_ipacm_proc_pin(ipa, rule->proc_ctx, &offset);
+	else
+		ret = ipa_ipacm_header_pin(ipa, rule->header, &offset);
 	if (ret)
 		return ERR_PTR(ret);
 	program->header_handle = rule->header;
+	program->proc_handle = rule->proc_ctx;
 	program->max_priority = rule->max_priority;
 
-	header = eq.bitmap | IPA_IPACM_ROUTE_SYSTEM |
+	header = eq.bitmap | (rule->proc_ctx ? IPA_IPACM_ROUTE_PROC_CTX : IPA_IPACM_ROUTE_SYSTEM) |
 		 FIELD_PREP(IPA_IPACM_ROUTE_DST, endpoint->endpoint_id) |
 		 FIELD_PREP(IPA_IPACM_ROUTE_HEADER, offset);
 	if (rule->retain_header)
