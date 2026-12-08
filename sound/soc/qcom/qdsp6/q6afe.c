@@ -27,6 +27,7 @@
 #include "q6dsp-errno.h"
 #include "q6core.h"
 #include "q6afe.h"
+#include "q6afe-a2dp.h"
 #include "q6dsp-dma.h"
 #include "q6elliptic.h"
 
@@ -45,6 +46,26 @@
 #define AFE_MODULE_AUDIO_DEV_INTERFACE	0x0001020C
 #define AFE_MODULE_TDM			0x0001028A
 #define AFE_TOPOLOGY_DEFAULT_RX		0x000112fc
+#define AFE_MODULE_PORT			0x000102a6
+#define AFE_PARAM_ID_PORT_MEDIA_TYPE	0x000102a7
+#define AFE_SB_FORMAT_COMPRESSED	3
+
+#define AFE_MODULE_ID_ENCODER		0x00013229
+#define AFE_MODULE_ID_PACKETIZER_COP	0x0001322a
+#define AFE_ENCODER_PARAM_FORMAT	0x0001322b
+#define AFE_ENCODER_PARAM_CONFIG	0x0001322c
+#define AFE_ENCODER_PARAM_PACKETIZER	0x0001322e
+#define AFE_MODULE_ID_DECODER		0x00013231
+#define AFE_MODULE_ID_DEPACKETIZER_COP	0x00013233
+#define AFE_DECODER_PARAM_DEPACKETIZER	0x00013235
+#define AFE_ENCODER_PARAM_SCRAMBLING	0x0001323c
+#define AFE_ENCDEC_PARAM_IMC		0x0001323d
+#define AFE_ENCODER_PARAM_BITRATE_MAP	0x000132e1
+#define AFE_MODULE_ID_DEPACKETIZER_V1	0x000132e9
+#define AFE_ENCODER_PARAM_AAC_FRAME_SIZE	0x000132ea
+#define AFE_ENCODER_PARAM_APTX_SYNC	0x00013205
+#define AFE_ENCODER_PARAM_APTX_INIT	0x00013324
+#define AFE_ENCODER_PARAM_APTX_MONO	0x0001332a
 
 #define AFE_PARAM_ID_CDC_SLIMBUS_SLAVE_CFG 0x00010235
 #define AFE_PARAM_ID_USB_AUDIO_DEV_PARAMS    0x000102A5
@@ -1890,7 +1911,7 @@ static int q6afe_port_set_param(struct q6afe_port *port, void *data,
 			       psize, port->token);
 }
 
-static int q6afe_port_set_param_v2(struct q6afe_port *port, void *data,
+static int q6afe_port_set_param_v2(struct q6afe_port *port, const void *data,
 				   int param_id, int module_id, int psize)
 {
 	struct afe_port_cmd_set_param_v2 *param;
@@ -2442,29 +2463,176 @@ void q6afe_cdc_dma_port_prepare(struct q6afe_port *port,
 		dma_cfg->active_channels_mask = (1 << cfg->num_channels) - 1;
 }
 EXPORT_SYMBOL_GPL(q6afe_cdc_dma_port_prepare);
+
+static int q6afe_a2dp_set_u32(struct q6afe_port *port, u32 module, u32 param, u32 value)
+{
+	__le32 data = cpu_to_le32(value);
+
+	return q6afe_port_set_param_v2(port, &data, param, module, sizeof(data));
+}
+
+int q6afe_a2dp_set_tws_mode(struct q6afe_port *port, u32 mode)
+{
+	return q6afe_a2dp_set_u32(port, AFE_MODULE_ID_ENCODER, AFE_ENCODER_PARAM_APTX_MONO, mode);
+}
+EXPORT_SYMBOL_GPL(q6afe_a2dp_set_tws_mode);
+
+static int q6afe_a2dp_encoder_config(struct q6afe_port *port,
+				     const struct q6afe_a2dp_config *config)
+{
+	const union q6afe_a2dp_encoder *encoder = &config->encoder;
+	const struct q6afe_a2dp_abr *abr = NULL;
+	const u32 module = AFE_MODULE_ID_ENCODER;
+	struct {
+		__le32 size;
+		union q6afe_a2dp_encoder data;
+	} block = {};
+	size_t size = sizeof(block.data);
+	int ret;
+
+	static_assert(sizeof(block.data) == 124);
+	static_assert(sizeof(encoder->ldac.abr) == 61);
+	static_assert(sizeof(encoder->aptx_adaptive) == 121);
+	ret = q6afe_a2dp_set_u32(port, module, AFE_ENCODER_PARAM_FORMAT, config->format);
+	if (ret)
+		return ret;
+
+	if (config->format == Q6AFE_A2DP_LDAC) {
+		size -= sizeof(encoder->ldac.abr);
+		if (encoder->ldac.abr.enabled)
+			abr = &encoder->ldac.abr;
+	} else if (config->format == Q6AFE_A2DP_AAC) {
+		size -= sizeof(encoder->aac.frame);
+	}
+
+	block.size = cpu_to_le32(size);
+	memcpy(&block.data, encoder, size);
+	ret = q6afe_port_set_param_v2(port, &block, AFE_ENCODER_PARAM_CONFIG, module,
+				      sizeof(block.size) + size);
+	if (ret)
+		return ret;
+
+	switch (config->format) {
+	case Q6AFE_A2DP_AAC:
+		if (le32_to_cpu(encoder->aac.frame.value))
+			ret = q6afe_port_set_param_v2(port, &encoder->aac.frame,
+						      AFE_ENCODER_PARAM_AAC_FRAME_SIZE, module,
+						      sizeof(encoder->aac.frame));
+		break;
+	case Q6AFE_A2DP_APTX:
+		ret = q6afe_a2dp_set_u32(port, module, AFE_ENCODER_PARAM_APTX_SYNC,
+					le32_to_cpu(encoder->aptx.sync_mode));
+		break;
+	case Q6AFE_A2DP_APTX_ADAPTIVE:
+		ret = q6afe_port_set_param_v2(port, &encoder->aptx_adaptive.init,
+					      AFE_ENCODER_PARAM_APTX_INIT, module,
+					      sizeof(encoder->aptx_adaptive.init));
+		abr = &encoder->aptx_adaptive.abr;
+		break;
+	default:
+		break;
+	}
+
+	if (ret)
+		return ret;
+	ret = q6afe_a2dp_set_u32(port, module, AFE_ENCODER_PARAM_PACKETIZER,
+				AFE_MODULE_ID_PACKETIZER_COP);
+	if (ret)
+		return ret;
+	ret = q6afe_a2dp_set_u32(port, module, AFE_ENCODER_PARAM_SCRAMBLING, config->scrambler);
+	if (ret)
+		return ret;
+
+	if (config->format == Q6AFE_A2DP_APTX) {
+		ret = q6afe_a2dp_set_tws_mode(port, config->channel_mode);
+		if (ret)
+			return ret;
+	}
+	if (!abr)
+		return 0;
+	ret = q6afe_port_set_param_v2(port, abr, AFE_ENCODER_PARAM_BITRATE_MAP, module,
+				      offsetof(struct q6afe_a2dp_abr, imc));
+	if (ret)
+		return ret;
+
+	return q6afe_port_set_param_v2(port, &abr->imc, AFE_ENCDEC_PARAM_IMC, module,
+				       sizeof(abr->imc));
+}
+
+static int q6afe_a2dp_configure(struct q6afe_port *port, const struct q6afe_a2dp_config *config)
+{
+	const struct afe_param_id_slimbus_cfg *slim = &port->port_cfg.slim_cfg;
+	struct {
+		__le32 version;
+		__le32 rate;
+		__le16 width;
+		__le16 channels;
+		__le16 format;
+		__le16 reserved;
+	} media = {
+		.version = cpu_to_le32(1),
+		.rate = cpu_to_le32(slim->sample_rate),
+		.width = cpu_to_le16(config->bit_width ?: slim->bit_width),
+		.channels = cpu_to_le16(config->channels ?: slim->num_channels),
+	};
+	int ret;
+
+	if (port->id == AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX) {
+		ret = q6afe_a2dp_encoder_config(port, config);
+		if (config->format == Q6AFE_A2DP_LDAC)
+			media.rate = config->encoder.ldac.custom.rate;
+		else if (config->format == Q6AFE_A2DP_APTX_ADAPTIVE)
+			media.rate = config->encoder.aptx_adaptive.custom.rate;
+	} else {
+		u32 depacketizer = config->format == Q6AFE_A2DP_LDAC_FEEDBACK ?
+			AFE_MODULE_ID_DEPACKETIZER_COP : AFE_MODULE_ID_DEPACKETIZER_V1;
+
+		ret = q6afe_a2dp_set_u32(port, AFE_MODULE_ID_DECODER,
+					AFE_DECODER_PARAM_DEPACKETIZER, depacketizer);
+		if (ret)
+			return ret;
+		ret = q6afe_port_set_param_v2(port, &config->feedback, AFE_ENCDEC_PARAM_IMC,
+					      AFE_MODULE_ID_DECODER, sizeof(config->feedback));
+	}
+	if (ret)
+		return ret;
+
+	return q6afe_port_set_param_v2(port, &media, AFE_PARAM_ID_PORT_MEDIA_TYPE,
+				       AFE_MODULE_PORT, sizeof(media));
+}
+
 /**
- * q6afe_port_start() - Start a afe port
+ * q6afe_port_start() - Start an AFE port
  *
  * @port: Instance of port to start
+ * @a2dp: Optional SLIM7 encoder or feedback configuration
  *
- * Return: Will be an negative on packet size on success.
+ * Return: Zero on success or a negative errno.
  */
-int q6afe_port_start(struct q6afe_port *port)
+int q6afe_port_start(struct q6afe_port *port, const struct q6afe_a2dp_config *a2dp)
 {
 	struct afe_port_cmd_device_start *start;
 	struct q6afe *afe = port->afe;
+	union afe_port_config config = port->port_cfg;
 	int port_id = port->id;
 	int ret, param_id = port->cfg_type;
 	struct apr_pkt *pkt;
 	int pkt_size;
 
-	ret  = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
-				       AFE_MODULE_AUDIO_DEV_INTERFACE,
-				       sizeof(port->port_cfg));
+	if (a2dp)
+		config.slim_cfg.data_format = AFE_SB_FORMAT_COMPRESSED;
+	ret = q6afe_port_set_param_v2(port, &config, param_id, AFE_MODULE_AUDIO_DEV_INTERFACE,
+				      sizeof(config));
 	if (ret) {
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
 		return ret;
+	}
+
+	if (a2dp) {
+		ret = q6afe_a2dp_configure(port, a2dp);
+		if (ret)
+			return ret;
 	}
 
 	if (port->scfg) {
