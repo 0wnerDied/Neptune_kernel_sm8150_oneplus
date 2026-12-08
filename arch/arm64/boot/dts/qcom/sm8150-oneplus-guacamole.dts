@@ -634,7 +634,7 @@
 };
 
 &soc {
-	goodix_fp {
+	goodix_fp: goodix_fp {
 		compatible = "goodix,gf9508";
 
 		interrupt-parent = <&tlmm>;
