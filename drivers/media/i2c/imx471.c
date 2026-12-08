@@ -8,6 +8,7 @@
 
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -117,10 +118,16 @@
 
 #define to_imx471(_sd) container_of_const(_sd, struct imx471, sd)
 
+enum imx471_supply {
+	IMX471_SUPPLY_VANA,
+	IMX471_SUPPLY_VDIG,
+	IMX471_SUPPLY_VIF,
+};
+
 static const char * const imx471_supply_name[] = {
-	"vana", /* 2p8V */
-	"vdig", /* 1p05V */
-	"vif",  /* 1p8V */
+	[IMX471_SUPPLY_VANA] = "vana",
+	[IMX471_SUPPLY_VDIG] = "vdig",
+	[IMX471_SUPPLY_VIF] = "vif",
 };
 
 struct imx471_mode {
@@ -150,6 +157,7 @@ struct imx471 {
 	struct v4l2_ctrl *exposure;
 
 	struct gpio_desc *reset_gpio;
+	struct gpio_desc *vana_enable_gpio;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(imx471_supply_name)];
 	unsigned int num_supplies;
 	struct clk *img_clk;
@@ -520,10 +528,87 @@ static int imx471_identify_module(struct imx471 *sensor)
 	return 0;
 }
 
+static void imx471_guacamole_disable_supplies(struct imx471 *sensor,
+					      unsigned int enabled)
+{
+	int ret;
+
+	while (enabled) {
+		enabled--;
+		ret = regulator_disable(sensor->supplies[enabled].consumer);
+		if (ret)
+			dev_err(sensor->dev, "failed to disable %s: %d\n",
+				imx471_supply_name[enabled], ret);
+		if (enabled == IMX471_SUPPLY_VANA) {
+			ret = gpiod_set_value_cansleep(sensor->vana_enable_gpio, 0);
+			if (ret)
+				dev_err(sensor->dev, "failed to close analogue gate: %d\n",
+					ret);
+		}
+		fsleep(USEC_PER_MSEC);
+	}
+}
+
+static void imx471_guacamole_power_off(struct imx471 *sensor)
+{
+	int ret;
+
+	ret = gpiod_set_value_cansleep(sensor->reset_gpio, 1);
+	if (ret)
+		dev_err(sensor->dev, "failed to assert reset: %d\n", ret);
+	fsleep(USEC_PER_MSEC);
+	clk_disable_unprepare(sensor->img_clk);
+	fsleep(USEC_PER_MSEC);
+	imx471_guacamole_disable_supplies(sensor, sensor->num_supplies);
+}
+
+static int imx471_guacamole_power_on(struct imx471 *sensor)
+{
+	unsigned int enabled;
+	int ret;
+
+	/* The analogue gate and rail must be on before VDIG and VIF. */
+	for (enabled = 0; enabled < sensor->num_supplies; enabled++) {
+		ret = regulator_enable(sensor->supplies[enabled].consumer);
+		if (ret)
+			goto disable_supplies;
+		if (enabled == IMX471_SUPPLY_VANA) {
+			ret = gpiod_set_value_cansleep(sensor->vana_enable_gpio, 1);
+			if (ret) {
+				enabled++;
+				goto disable_supplies;
+			}
+		}
+		fsleep(USEC_PER_MSEC);
+	}
+
+	ret = clk_prepare_enable(sensor->img_clk);
+	if (ret)
+		goto disable_supplies;
+	fsleep(USEC_PER_MSEC);
+
+	ret = gpiod_set_value_cansleep(sensor->reset_gpio, 0);
+	if (ret) {
+		imx471_guacamole_power_off(sensor);
+		return ret;
+	}
+	fsleep(USEC_PER_MSEC);
+	return 0;
+
+disable_supplies:
+	imx471_guacamole_disable_supplies(sensor, enabled);
+	return ret;
+}
+
 static int imx471_power_off(struct device *dev)
 {
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct imx471 *sensor = to_imx471(sd);
+
+	if (sensor->vana_enable_gpio) {
+		imx471_guacamole_power_off(sensor);
+		return 0;
+	}
 
 	clk_disable_unprepare(sensor->img_clk);
 	gpiod_set_value_cansleep(sensor->reset_gpio, 1);
@@ -538,6 +623,9 @@ static int imx471_power_on(struct device *dev)
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct imx471 *sensor = to_imx471(sd);
 	int ret;
+
+	if (sensor->vana_enable_gpio)
+		return imx471_guacamole_power_on(sensor);
 
 	ret = regulator_bulk_enable(sensor->num_supplies, sensor->supplies);
 	if (ret < 0) {
@@ -835,6 +923,20 @@ static int imx471_probe(struct i2c_client *client)
 		return dev_err_probe(sensor->dev, PTR_ERR(sensor->reset_gpio),
 				     "failed to get reset gpio\n");
 
+	if (of_device_is_compatible(dev_of_node(sensor->dev),
+				    "oneplus,guacamole-imx471")) {
+		if (!sensor->reset_gpio)
+			return dev_err_probe(sensor->dev, -EINVAL,
+					     "reset GPIO is required\n");
+
+		sensor->vana_enable_gpio = devm_gpiod_get(sensor->dev,
+							 "vana-enable", GPIOD_OUT_LOW);
+		if (IS_ERR(sensor->vana_enable_gpio))
+			return dev_err_probe(sensor->dev,
+					     PTR_ERR(sensor->vana_enable_gpio),
+					     "failed to get analogue enable GPIO\n");
+	}
+
 	sensor->img_clk = devm_v4l2_sensor_clk_get(sensor->dev, NULL);
 	if (IS_ERR(sensor->img_clk))
 		return dev_err_probe(sensor->dev, PTR_ERR(sensor->img_clk),
@@ -942,6 +1044,7 @@ static const struct acpi_device_id imx471_acpi_ids[] __maybe_unused = {
 MODULE_DEVICE_TABLE(acpi, imx471_acpi_ids);
 
 static const struct of_device_id imx471_of_match[] = {
+	{ .compatible = "oneplus,guacamole-imx471" },
 	{ .compatible = "sony,imx471" },
 	{ .compatible = "" }
 };
