@@ -43,7 +43,7 @@
 #define		CFG_PIXEL_PATTERN_YCRYCB	(0x5)
 #define		CFG_PIXEL_PATTERN_CBYCRY	(0x6)
 #define		CFG_PIXEL_PATTERN_CRYCBY	(0x7)
-#define		CFG_COMPOSITE_REG_UPDATE_EN	BIT(4)
+#define		CFG_EXTERNAL_REG_UPDATE_EN	BIT(4)
 
 #define VFE_IRQ_CMD				(0x058)
 #define		CMD_GLOBAL_CLEAR		BIT(0)
@@ -138,11 +138,15 @@
 #define		DEBUG_STATUS_CFG_STATUS0(n)	BIT(n)
 #define		DEBUG_STATUS_CFG_STATUS1(n)	BIT(8 + (n))
 
-#define VFE_BUS_WM_ADDR_SYNC_FRAME_HEADER	(0x2080)
+#define VFE_BUS_WM_ADDR_SYNC_CFG		(0x207c)
+#define		WM_ADDR_SYNC_GROUP0_SLAVE	BIT(0)
+#define		WM_ADDR_SYNC_GROUP0_PEER	BIT(8)
 
+#define VFE_BUS_WM_ADDR_SYNC_FRAME_HEADER	(0x2080)
 #define VFE_BUS_WM_ADDR_SYNC_NO_SYNC		(0x2084)
 #define		WM_ADDR_NO_SYNC_DEFAULT_VAL \
 				GENMASK(VFE_175_BUS_WM_COUNT - 1, 0)
+#define VFE_BUS_WM_ADDR_SYNC_MASK_0		(0x2088)
 
 #define VFE_BUS_WM_CGC_OVERRIDE			(0x200c)
 #define		WM_CGC_OVERRIDE_ALL		(0xFFFFF)
@@ -227,6 +231,7 @@ static void vfe_global_reset(struct vfe_device *vfe)
 static void vfe_camif_start(struct vfe_device *vfe, struct vfe_line *line)
 {
 	const struct v4l2_mbus_framefmt *sink = &line->fmt[MSM_VFE_PAD_SINK];
+	const struct csid_ipp_split *split = &vfe->camss->csid[vfe->id].ipp_split;
 	u32 cfg = VFE_CAMIF_CFG_VFE_OUTPUT_EN | VFE_CAMIF_CFG_BUS_OUTPUT_EN;
 	u32 last_line = sink->height - 1;
 	u32 pattern;
@@ -246,11 +251,17 @@ static void vfe_camif_start(struct vfe_device *vfe, struct vfe_line *line)
 		break;
 	}
 
+	if (split->sync == CSID_IPP_SYNC_SLAVE)
+		pattern |= CFG_EXTERNAL_REG_UPDATE_EN;
 	writel_relaxed(pattern, vfe->base + VFE_CORE_CFG);
 	if (!vfe_175_camif_has_chroma(line)) {
+		u32 last_pixel = sink->width - 1;
+
+		if (split->sync != CSID_IPP_SYNC_NONE)
+			last_pixel = split->last_pixel - split->first_pixel;
 		writel_relaxed(VFE_RAW_DUMP_CAMIF, vfe->base + VFE_RAW_DUMP_CFG);
 		vfe_reg_set(vfe, VFE_MODULE_ZOOM_EN, VFE_ZOOM_PIXEL_RAW_DUMP_EN);
-		writel_relaxed(sink->width - 1, vfe->base + VFE_CAMIF_RAW_CROP_WIDTH);
+		writel_relaxed(last_pixel, vfe->base + VFE_CAMIF_RAW_CROP_WIDTH);
 		writel_relaxed(last_line, vfe->base + VFE_CAMIF_RAW_CROP_HEIGHT);
 		cfg |= VFE_CAMIF_CFG_RAW_CROP_EN;
 	}
@@ -296,6 +307,32 @@ static const struct vfe_175_aux_output *vfe_175_aux_wm(const struct vfe_line *li
 	return NULL;
 }
 
+static u32 vfe_camif_wm_width(const struct vfe_line *line,
+			     const struct vfe_175_aux_output *aux)
+{
+	u32 width = line->video_out.active_fmt.fmt.pix_mp.width;
+
+	if (aux) {
+		switch (aux->type) {
+		case VFE_175_AUX_DOWNSCALE:
+			return ALIGN(aux->width * 4, 16);
+		case VFE_175_AUX_FD_YUV:
+		case VFE_175_AUX_FD_VU:
+			return aux->width;
+		default:
+			return 0;
+		}
+	}
+
+	if (!vfe_175_camif_has_chroma(line))
+		return width * 2;
+	if (line->camif_ubwc.format == VFE_175_UBWC_TP10)
+		return DIV_ROUND_UP(width, 48) * 64;
+	if (line->camif_ubwc.format == VFE_175_UBWC_NV12_4R)
+		return ALIGN(width, 64);
+	return width;
+}
+
 static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 {
 	const struct v4l2_pix_format_mplane *pix = &line->video_out.active_fmt.fmt.pix_mp;
@@ -316,18 +353,17 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 
 	writel_relaxed(0x0, vfe->base + VFE_BUS_WM_TEST_BUS_CTRL);
 
-	/* if addr_no_sync has default value then config the addr no sync reg */
-	val = WM_ADDR_NO_SYNC_DEFAULT_VAL;
-	writel_relaxed(val, vfe->base + VFE_BUS_WM_ADDR_SYNC_NO_SYNC);
+	if (!vfe->res->camif_wm)
+		writel_relaxed(WM_ADDR_NO_SYNC_DEFAULT_VAL,
+			       vfe->base + VFE_BUS_WM_ADDR_SYNC_NO_SYNC);
 
 	writel_relaxed(0xf, vfe->base + VFE_BUS_WM_BURST_LIMIT(wm));
 
 	if (aux) {
-		u32 width = 0, height = 0, packer = 0;
+		u32 height = 0, packer = 0;
 
 		switch (aux->type) {
 		case VFE_175_AUX_DOWNSCALE:
-			width = ALIGN(aux->width * 4, 16);
 			height = aux->height / 2;
 			break;
 		case VFE_175_AUX_STATS16:
@@ -340,16 +376,15 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 		case VFE_175_AUX_FD_VU:
 			packer = aux->type == VFE_175_AUX_FD_VU ?
 				 WM_PACKER_YUV420_SWAP : WM_PACKER_YUV420;
-			width = aux->width;
 			height = aux->height;
 			break;
 		}
-		writel_relaxed(width, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+		writel_relaxed(vfe_camif_wm_width(line, aux),
+			       vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
 		writel_relaxed(height, vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
 		writel_relaxed(packer, vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
 	} else if (vfe_175_camif_has_chroma(line)) {
 		bool chroma = wm == line->output.wm_idx[1];
-		u32 width = pix->width;
 		u32 packer = WM_PACKER_YUV420;
 
 		if (!chroma) {
@@ -358,20 +393,18 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 		} else if (pix->pixelformat == V4L2_PIX_FMT_NV21M) {
 			packer = WM_PACKER_YUV420_SWAP;
 		}
-		if (line->camif_ubwc.format == VFE_175_UBWC_TP10) {
-			width = DIV_ROUND_UP(width, 48) * 64;
+		if (line->camif_ubwc.format == VFE_175_UBWC_TP10)
 			packer = WM_PACKER_TP10;
-		} else if (line->camif_ubwc.format == VFE_175_UBWC_NV12_4R) {
-			width = ALIGN(width, 64);
-		}
-		writel_relaxed(width, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+		writel_relaxed(vfe_camif_wm_width(line, NULL),
+			       vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
 		writel_relaxed(chroma ? pix->height / 2 : pix->height,
 			       vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
 		writel_relaxed(packer, vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_UBWC_MODE(wm));
 	} else if (vfe_line_is_camif_raw(line)) {
 		vfe_camif_start(vfe, line);
-		writel_relaxed(pix->width * 2, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+		writel_relaxed(vfe_camif_wm_width(line, NULL),
+			       vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
 		writel_relaxed(pix->height, vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
 		writel_relaxed(WM_PACKER_PLAIN16_10 | WM_PACKER_LSB,
 			       vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
@@ -396,16 +429,43 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 	writel_relaxed(1, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(wm));
 }
 
+static void vfe_175_sync_addresses(struct vfe_device *vfe, u32 mask)
+{
+	const struct csid_ipp_split *split = &vfe->camss->csid[vfe->id].ipp_split;
+	u32 cfg = 0;
+
+	if (mask) {
+		cfg = WM_ADDR_SYNC_GROUP0_PEER;
+		if (split->sync == CSID_IPP_SYNC_SLAVE)
+			cfg |= WM_ADDR_SYNC_GROUP0_SLAVE;
+	}
+
+	writel_relaxed(mask, vfe->base + VFE_BUS_WM_ADDR_SYNC_MASK_0);
+	writel_relaxed(cfg, vfe->base + VFE_BUS_WM_ADDR_SYNC_CFG);
+	writel_relaxed(WM_ADDR_NO_SYNC_DEFAULT_VAL & ~mask,
+		       vfe->base + VFE_BUS_WM_ADDR_SYNC_NO_SYNC);
+}
+
 static void vfe_175_select_wms(struct vfe_device *vfe, struct vfe_line *line,
 			       unsigned long mask, u16 stats_mask)
 {
-	u32 hardware_mask = 0;
+	u32 hardware_mask = 0, sync_mask = 0;
 	unsigned int i;
 
+	if (!vfe_line_is_camif_raw(line))
+		return;
+	for_each_set_bit(i, &mask, line->output.wm_num) {
+		u32 wm_bit = BIT(line->output.wm_idx[i]);
+
+		hardware_mask |= wm_bit;
+		if (line->camx_sync_mask & BIT(i))
+			sync_mask |= wm_bit;
+	}
+	/* Pair address consumption while retaining local DMA completion IRQs. */
+	if (vfe->camss->csid[vfe->id].ipp_split.sync != CSID_IPP_SYNC_NONE)
+		vfe_175_sync_addresses(vfe, sync_mask);
 	if (!vfe_175_camif_has_chroma(line))
 		return;
-	for_each_set_bit(i, &mask, line->output.wm_num)
-		hardware_mask |= BIT(line->output.wm_idx[i]);
 	writel_relaxed(hardware_mask, vfe->base + VFE_BUS_FULL_COMPOSITE_MASK);
 	writel_relaxed(stats_mask, vfe->base + VFE_MODULE_STATS_EN);
 }
@@ -418,7 +478,8 @@ static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
 
 static void vfe_wm_write_ubwc(struct vfe_device *vfe, u8 wm, u32 addr,
 			      enum vfe_175_ubwc_format format,
-			      const struct vfe_175_ubwc_plane *plane)
+			      const struct vfe_175_ubwc_plane *plane,
+			      const struct vfe_175_stripe *stripe)
 {
 	u32 bw_limit = 0;
 
@@ -426,8 +487,9 @@ static void vfe_wm_write_ubwc(struct vfe_device *vfe, u8 wm, u32 addr,
 		bw_limit = 0x11;
 	else if (format == VFE_175_UBWC_NV12_4R)
 		bw_limit = 0x17;
-	writel_relaxed(0, vfe->base + VFE_BUS_WM_UBWC_TILE(wm));
-	writel_relaxed(0, vfe->base + VFE_BUS_WM_UBWC_H_INIT(wm));
+	writel_relaxed(stripe->width ? stripe->tile : 0, vfe->base + VFE_BUS_WM_UBWC_TILE(wm));
+	writel_relaxed(stripe->width ? stripe->offset : 0,
+		       vfe->base + VFE_BUS_WM_UBWC_H_INIT(wm));
 	writel_relaxed(0, vfe->base + VFE_BUS_WM_UBWC_V_INIT(wm));
 	writel_relaxed(0, vfe->base + VFE_BUS_WM_UBWC_META_OFF(wm));
 	writel_relaxed(plane->metadata_stride, vfe->base + VFE_BUS_WM_UBWC_META_STRIDE(wm));
@@ -441,6 +503,7 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 			  struct vfe_line *line)
 {
 	const struct vfe_175_aux_output *aux = vfe_175_aux_wm(line, wm);
+	const struct vfe_175_stripe *stripe = NULL;
 	struct v4l2_pix_format_mplane *pix =
 		&line->video_out.active_fmt.fmt.pix_mp;
 	u32 stride = pix->plane_fmt[0].bytesperline;
@@ -448,6 +511,7 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 	u32 cfg = BIT(WM_CFG_EN);
 
 	if (aux) {
+		stripe = &line->camx_stripes[2 + (aux - line->aux)];
 		if (aux->type == VFE_175_AUX_STATS16 || aux->type == VFE_175_AUX_STATS64)
 			cfg |= MODE_MIPI_RAW << WM_CFG_MODE;
 		writel_relaxed(aux->plane.stride, vfe->base + VFE_BUS_WM_STRIDE(wm));
@@ -456,21 +520,30 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 		unsigned int i = wm == line->output.wm_idx[1];
 		const struct vfe_175_plane_layout *plane = &line->camif_planes[i];
 
+		stripe = &line->camx_stripes[i];
 		if (line->camif_ubwc.format) {
 			const struct vfe_175_ubwc_plane *ubwc = &line->camif_ubwc.plane[i];
 
-			vfe_wm_write_ubwc(vfe, wm, addr, line->camif_ubwc.format, ubwc);
+			vfe_wm_write_ubwc(vfe, wm, addr, line->camif_ubwc.format, ubwc, stripe);
 			addr += ubwc->metadata_size;
 		}
 		writel_relaxed(plane->stride, vfe->base + VFE_BUS_WM_STRIDE(wm));
 		frame_size = plane->size;
-	} else if (!vfe_line_is_camif_raw(line)) {
+	} else if (vfe_line_is_camif_raw(line)) {
+		stripe = &line->camx_stripes[0];
+	} else {
 		if (!line->camx_rdi_unpack)
 			cfg |= MODE_MIPI_RAW << WM_CFG_MODE;
 		if (line->camx_rdi_payload)
 			frame_size = line->camx_rdi_payload;
 	}
 
+	if (stripe && vfe->camss->csid[vfe->id].ipp_split.sync != CSID_IPP_SYNC_NONE) {
+		writel_relaxed(stripe->width ?: vfe_camif_wm_width(line, aux),
+			       vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+		if (stripe->width && (aux || !line->camif_ubwc.format))
+			addr += stripe->offset;
+	}
 	writel_relaxed(addr, vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
 	writel_relaxed(frame_size, vfe->base + VFE_BUS_WM_FRAME_INC(wm));
 	/* Load the first buffer before enabling DMA. */
@@ -515,6 +588,7 @@ static inline void vfe_reg_update_clear(struct vfe_device *vfe,
 static void vfe_enable_irq_common(struct vfe_device *vfe)
 {
 	if (vfe->res->camif_wm) {
+		vfe_175_sync_addresses(vfe, 0);
 		writel_relaxed(MASK_0_RESET_ACK | MASK_0_BUS_IRQ | MASK_0_CAMIF_REG_UPDATE |
 			       MASK_0_RDI_REG_UPDATE(0) | MASK_0_RDI_REG_UPDATE(1) |
 			       MASK_0_RDI_REG_UPDATE(2), vfe->base + VFE_IRQ_MASK_0);
@@ -669,6 +743,7 @@ static int vfe_disable_17x(struct vfe_line *line)
 
 		writel_relaxed(zoom & ~VFE_ZOOM_PIXEL_RAW_DUMP_EN,
 			       vfe->base + VFE_MODULE_ZOOM_EN);
+		vfe_175_sync_addresses(vfe, 0);
 		if (vfe_175_camif_has_chroma(line)) {
 			u32 mask = readl_relaxed(vfe->base + VFE_BUS_IRQ_MASK(0));
 
