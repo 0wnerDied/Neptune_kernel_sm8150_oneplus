@@ -449,8 +449,6 @@ static int ipa_ipacm_group_prepare(struct ipa *ipa, struct ipa_ipacm_table_group
 		for (i = 0; i < modem->count; i++) {
 			const struct ipa_ipacm_program *program = modem->rules[i].program;
 
-			if (modem != group->modem_active && program->nat && !ipa_ipacm_nat_ready(ipa))
-				return -EAGAIN;
 			size += program->size;
 		}
 	if (!size)
@@ -788,7 +786,8 @@ static int ipa_ipacm_filter_route(struct ipa *ipa, u32 ip,
 }
 
 static struct ipa_ipacm_program *ipa_ipacm_filter_compile(struct ipa *ipa, u32 ip,
-							 const struct ipa_ipacm_filter_rule *rule)
+							 const struct ipa_ipacm_filter_rule *rule,
+							 bool modem)
 {
 	struct ipa_ipacm_program *program __free(kfree) = NULL;
 	struct ipa_ipacm_rule_eq match;
@@ -800,14 +799,21 @@ static struct ipa_ipacm_program *ipa_ipacm_filter_compile(struct ipa *ipa, u32 i
 
 	if (rule->action > IPA_IPACM_FILTER_EXCEPTION || rule->retain_header > 1 ||
 	    rule->max_priority > 1 || rule->hashable > 1 || rule->use_eq > 1 ||
-	    rule->set_metadata > 1 || !FIELD_FIT(IPA_IPACM_FILTER_PDN, rule->pdn_index))
+	    rule->set_metadata > 1 || rule->pdn_index >= IPA_IPACM_NAT_PDN_COUNT)
 		return ERR_PTR(-EINVAL);
 	if (rule->to_uc)
 		return ERR_PTR(-EOPNOTSUPP);
 
 	nat = rule->action == IPA_IPACM_FILTER_SRC_NAT || rule->action == IPA_IPACM_FILTER_DST_NAT;
-	if (nat && (ip != IPA_IPACM_IPV4 || !ipa_ipacm_nat_ready(ipa)))
+	if (nat && ip != IPA_IPACM_IPV4)
+		return ERR_PTR(-EOPNOTSUPP);
+	if (nat && modem) {
+		ret = ipa_ipacm_nat_prepare(ipa);
+		if (ret)
+			return ERR_PTR(ret);
+	} else if (nat && !ipa_ipacm_nat_ready(ipa)) {
 		return ERR_PTR(-EAGAIN);
+	}
 	if (!nat && (rule->pdn_index || rule->set_metadata))
 		return ERR_PTR(-EINVAL);
 
@@ -864,7 +870,7 @@ static int ipa_ipacm_modem_rule_compile(struct ipa *ipa, struct ipa_ipacm_table_
 	if (id > IPA_IPACM_RULE_ID_EXPLICIT_MAX || test_bit(id, group->ids) || test_bit(id, bank->ids))
 		return -EINVAL;
 
-	program = ipa_ipacm_filter_compile(ipa, prop->ip, &rule);
+	program = ipa_ipacm_filter_compile(ipa, prop->ip, &rule, true);
 	if (IS_ERR(program))
 		return PTR_ERR(program);
 	bank->rules[bank->count++] = (struct ipa_ipacm_modem_rule) {
@@ -1049,7 +1055,7 @@ static int ipa_ipacm_filter_add(struct ipa *ipa, u32 ip, struct ipa_ipacm_table_
 
 	if (!*position && request->at_rear > 1)
 		return -EINVAL;
-	program = ipa_ipacm_filter_compile(ipa, ip, &request->rule);
+	program = ipa_ipacm_filter_compile(ipa, ip, &request->rule, false);
 	if (IS_ERR(program))
 		return PTR_ERR(program);
 
@@ -1085,7 +1091,7 @@ static int ipa_ipacm_filter_modify(struct ipa *ipa, u32 ip,
 		return -ENOENT;
 	if (request->rule.rule_id && request->rule.rule_id != entry->id)
 		return -EINVAL;
-	program = ipa_ipacm_filter_compile(ipa, ip, &request->rule);
+	program = ipa_ipacm_filter_compile(ipa, ip, &request->rule, false);
 	if (IS_ERR(program))
 		return PTR_ERR(program);
 
