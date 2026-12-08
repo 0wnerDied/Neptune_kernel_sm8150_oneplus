@@ -135,6 +135,9 @@ struct hdmi_codec_pdata {
 struct snd_soc_component;
 struct snd_soc_jack;
 
+int snd_soc_hdmi_codec_get_eld(struct snd_soc_component *component,
+			       u8 *eld, size_t len);
+
 #define HDMI_CODEC_DRV_NAME "hdmi-audio-codec"
 
 #endif /* __HDMI_CODEC_H__ */

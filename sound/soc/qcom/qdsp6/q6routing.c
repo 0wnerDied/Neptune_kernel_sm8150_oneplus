@@ -1564,6 +1564,12 @@ static int q6routing_fixup_controls(struct snd_soc_component *component)
 		ret = snd_ctl_rename_id(card, &native, &legacy);
 		if (ret && ret != -ENOENT)
 			return ret;
+
+		snprintf(native.name, sizeof(native.name), "DISPLAY_PORT_RX Audio Mixer MultiMedia%d", i);
+		snprintf(legacy.name, sizeof(legacy.name), "DISPLAY_PORT Mixer MultiMedia%d", i);
+		ret = snd_ctl_rename_id(card, &native, &legacy);
+		if (ret && ret != -ENOENT)
+			return ret;
 	}
 
 	return 0;

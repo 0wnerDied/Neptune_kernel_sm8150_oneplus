@@ -302,6 +302,8 @@ int q6afe_usb_port_prepare(struct q6afe_port *port,
 			   const struct q6afe_usb_cfg *cfg);
 void q6afe_hdmi_port_prepare(struct q6afe_port *port,
 			    struct q6afe_hdmi_cfg *cfg);
+void q6afe_dai_set_dp_audio_config(struct snd_soc_dai *dai, bool encoded,
+				  int allocation);
 void q6afe_slim_port_prepare(struct q6afe_port *port,
 			  struct q6afe_slim_cfg *cfg);
 int q6afe_i2s_port_prepare(struct q6afe_port *port, struct q6afe_i2s_cfg *cfg);
