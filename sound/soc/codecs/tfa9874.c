@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <crypto/sha2.h>
 #include <linux/cleanup.h>
+#include <linux/firmware.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/nvmem-provider.h>
 #include <linux/of.h>
+#include <linux/overflow.h>
 #include <linux/unaligned.h>
+#include <sound/pcm_params.h>
+#include <sound/soc.h>
 
 #define TFA9874_REVISION_REG	0x03
 #define TFA9874_PART_MASK	0x00ff
@@ -16,7 +21,301 @@
 #define TFA9874_MTP_CALIBRATED	BIT(1)
 #define TFA9874_MTP_RE25_REG	0xf5
 
+#define TFA9874_GUAC_FIRMWARE		"tfa98xx.cnt"
+#define TFA9874_GUAC_FW_SIZE		3575
+#define TFA9874_GUAC_RECEIVER_ADDR	0x34
+#define TFA9874_GUAC_SPEAKER_ADDR	0x35
+#define TFA9874_PM3_INDEX_OFFSET	46
+#define TFA9874_PM3_PROFILE_ID		0x1234
+
+enum tfa9874_pm3_type {
+	TFA9874_PM3_DEVICE = 0,
+	TFA9874_PM3_PROFILE = 1,
+	TFA9874_PM3_STRING = 3,
+};
+
+struct tfa9874_pm3_ref {
+	u8 offset[3];
+	u8 type;
+};
+
+struct tfa9874_pm3_device {
+	u8 count;
+	u8 bus;
+	u8 address;
+	u8 function;
+	u8 id[4];
+	struct tfa9874_pm3_ref name;
+	struct tfa9874_pm3_ref items[];
+};
+
+struct tfa9874_pm3_profile {
+	u8 count;
+	u8 group;
+	u8 id[2];
+	struct tfa9874_pm3_ref name;
+};
+
+enum tfa9874_profile {
+	TFA9874_PROFILE_SPEAKER,
+	TFA9874_PROFILE_RECEIVER,
+};
+
+struct tfa9874 {
+	const struct firmware *firmware;
+	const struct tfa9874_pm3_device *part;
+	enum tfa9874_profile profile;
+};
+
+/* Project ICE Umaru's Guacamole PM3_01 container. */
+static const u8 tfa9874_guac_fw_digest[SHA256_DIGEST_SIZE] = {
+	0x4e, 0x2a, 0x59, 0xf7, 0xeb, 0x23, 0x01, 0x4d,
+	0x81, 0x71, 0x4d, 0xd7, 0x01, 0xc1, 0x4f, 0x8d,
+	0x4f, 0x80, 0x88, 0xd2, 0xf2, 0x9b, 0xad, 0x93,
+	0x8d, 0xf6, 0x67, 0x1d, 0xa3, 0x04, 0xa1, 0x5e,
+};
+
 static struct i2c_driver tfa9874_driver;
+static const struct snd_soc_component_driver tfa9874_component;
+
+static const void *tfa9874_pm3_item(const struct firmware *fw,
+				  const struct tfa9874_pm3_ref *ref,
+				  enum tfa9874_pm3_type type, size_t size)
+{
+	u32 offset = get_unaligned_le24(ref->offset);
+
+	if (ref->type != type || offset > fw->size || size > fw->size - offset)
+		return NULL;
+
+	return fw->data + offset;
+}
+
+static const struct tfa9874_pm3_device *
+tfa9874_guac_match_device(const struct firmware *fw, unsigned int address)
+{
+	const struct tfa9874_pm3_ref *index;
+	const struct tfa9874_pm3_device *part;
+	u8 digest[SHA256_DIGEST_SIZE];
+	const char *name;
+
+	if (address != TFA9874_GUAC_RECEIVER_ADDR &&
+	    address != TFA9874_GUAC_SPEAKER_ADDR)
+		return ERR_PTR(-ENODEV);
+
+	if (fw->size != TFA9874_GUAC_FW_SIZE)
+		return ERR_PTR(-EINVAL);
+
+	sha256(fw->data, fw->size, digest);
+	if (memcmp(digest, tfa9874_guac_fw_digest, sizeof(digest)))
+		return ERR_PTR(-EBADMSG);
+
+	index = (const void *)(fw->data + TFA9874_PM3_INDEX_OFFSET);
+	index += address - TFA9874_GUAC_RECEIVER_ADDR;
+	part = tfa9874_pm3_item(fw, index, TFA9874_PM3_DEVICE, sizeof(*part));
+	if (!part || part->address != address ||
+	    !tfa9874_pm3_item(fw, index, TFA9874_PM3_DEVICE,
+			      struct_size(part, items, part->count)))
+		return ERR_PTR(-EINVAL);
+
+	name = tfa9874_pm3_item(fw, &part->name, TFA9874_PM3_STRING, 2);
+	if (!name || memcmp(name, address == TFA9874_GUAC_RECEIVER_ADDR ? "P" : "Q", 2))
+		return ERR_PTR(-EINVAL);
+
+	return part;
+}
+
+static int tfa9874_dai_startup(struct snd_pcm_substream *substream,
+			       struct snd_soc_dai *dai)
+{
+	struct tfa9874 *tfa = snd_soc_dai_get_drvdata(dai);
+	struct i2c_client *client = to_i2c_client(dai->dev);
+	const struct tfa9874_pm3_device *part;
+	const struct firmware *fw;
+	int ret;
+
+	if (tfa->firmware)
+		return 0;
+
+	ret = request_firmware(&fw, TFA9874_GUAC_FIRMWARE, dai->dev);
+	if (ret)
+		return ret;
+
+	part = tfa9874_guac_match_device(fw, client->addr);
+	if (IS_ERR(part)) {
+		release_firmware(fw);
+		dev_err_ratelimited(dai->dev, "Invalid TFA9874 container: %ld\n", PTR_ERR(part));
+		return PTR_ERR(part);
+	}
+
+	tfa->firmware = fw;
+	tfa->part = part;
+	return 0;
+}
+
+static void tfa9874_dai_shutdown(struct snd_pcm_substream *substream,
+				 struct snd_soc_dai *dai)
+{
+	struct tfa9874 *tfa = snd_soc_dai_get_drvdata(dai);
+
+	if (snd_soc_dai_active(dai))
+		return;
+
+	release_firmware(tfa->firmware);
+	tfa->firmware = NULL;
+	tfa->part = NULL;
+}
+
+static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
+				struct snd_pcm_hw_params *params,
+				struct snd_soc_dai *dai)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct tfa9874 *tfa = snd_soc_dai_get_drvdata(dai);
+	const struct tfa9874_pm3_profile *profile;
+	struct snd_soc_dai *receiver;
+	struct tfa9874 *primary;
+	const char *expected, *name;
+	unsigned int i, slot;
+	size_t length;
+
+	if (params_rate(params) != 48000 || params_channels(params) != 2 ||
+	    params_format(params) != SNDRV_PCM_FORMAT_S24_LE)
+		return -EINVAL;
+
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+		return 0;
+
+	if (rtd->dai_link->num_codecs != 2)
+		return -EINVAL;
+
+	receiver = snd_soc_rtd_to_codec(rtd, 0);
+	if (receiver->component->driver != &tfa9874_component ||
+	    to_i2c_client(receiver->dev)->addr != TFA9874_GUAC_RECEIVER_ADDR)
+		return -EINVAL;
+
+	primary = snd_soc_dai_get_drvdata(receiver);
+	if (primary->profile == TFA9874_PROFILE_RECEIVER && dai != receiver)
+		return 0;
+
+	slot = primary->profile == TFA9874_PROFILE_RECEIVER ? 0 : 1;
+	expected = slot ? "speaker" : "receiver";
+	length = strlen(expected) + 1;
+	for (i = 0; i < tfa->part->count; i++) {
+		const struct tfa9874_pm3_ref *ref = &tfa->part->items[i];
+
+		if (ref->type != TFA9874_PM3_PROFILE || slot--)
+			continue;
+
+		profile = tfa9874_pm3_item(tfa->firmware, ref, TFA9874_PM3_PROFILE,
+					   sizeof(*profile));
+		if (!profile || get_unaligned_le16(profile->id) != TFA9874_PM3_PROFILE_ID)
+			return -EINVAL;
+
+		name = tfa9874_pm3_item(tfa->firmware, &profile->name, TFA9874_PM3_STRING,
+					length);
+		if (!name || memcmp(name, expected, length))
+			return -EINVAL;
+
+		dev_dbg(dai->dev, "Selected TFA9874 %s profile\n", name);
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
+static const char * const tfa9874_profiles[] = {
+	[TFA9874_PROFILE_SPEAKER] = "speaker",
+	[TFA9874_PROFILE_RECEIVER] = "receive",
+};
+
+static SOC_ENUM_SINGLE_EXT_DECL(tfa9874_profile_enum, tfa9874_profiles);
+
+static int tfa9874_profile_get(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tfa9874 *tfa = snd_soc_component_get_drvdata(component);
+
+	snd_soc_dpcm_mutex_lock(component->card);
+	value->value.enumerated.item[0] = tfa->profile;
+	snd_soc_dpcm_mutex_unlock(component->card);
+	return 0;
+}
+
+static int tfa9874_profile_put(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tfa9874 *tfa = snd_soc_component_get_drvdata(component);
+	unsigned int profile = value->value.enumerated.item[0];
+	bool changed;
+
+	if (profile >= ARRAY_SIZE(tfa9874_profiles))
+		return -EINVAL;
+
+	snd_soc_dpcm_mutex_lock(component->card);
+	changed = tfa->profile != profile;
+	tfa->profile = profile;
+	snd_soc_dpcm_mutex_unlock(component->card);
+	return changed;
+}
+
+static const struct snd_kcontrol_new tfa9874_controls[] = {
+	SOC_ENUM_EXT("stereo Profile", tfa9874_profile_enum,
+		     tfa9874_profile_get, tfa9874_profile_put),
+};
+
+static int tfa9874_component_probe(struct snd_soc_component *component)
+{
+	if (to_i2c_client(component->dev)->addr != TFA9874_GUAC_RECEIVER_ADDR)
+		return 0;
+
+	return snd_soc_add_component_controls(component, tfa9874_controls,
+					      ARRAY_SIZE(tfa9874_controls));
+}
+
+static const struct snd_soc_dapm_widget tfa9874_widgets[] = {
+	SND_SOC_DAPM_OUTPUT("OUT"),
+	SND_SOC_DAPM_INPUT("VI Feedback"),
+};
+
+static const struct snd_soc_dapm_route tfa9874_routes[] = {
+	{ "OUT", NULL, "TFA9874 Playback" },
+	{ "TFA9874 Capture", NULL, "VI Feedback" },
+};
+
+static const struct snd_soc_component_driver tfa9874_component = {
+	.probe = tfa9874_component_probe,
+	.dapm_widgets = tfa9874_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(tfa9874_widgets),
+	.dapm_routes = tfa9874_routes,
+	.num_dapm_routes = ARRAY_SIZE(tfa9874_routes),
+};
+
+static const struct snd_soc_dai_ops tfa9874_dai_ops = {
+	.startup = tfa9874_dai_startup,
+	.shutdown = tfa9874_dai_shutdown,
+	.hw_params = tfa9874_dai_hw_params,
+};
+
+static struct snd_soc_dai_driver tfa9874_dai = {
+	.name = "tfa9874-aif",
+	.playback = {
+		.stream_name = "TFA9874 Playback",
+		.channels_min = 2,
+		.channels_max = 2,
+		.rates = SNDRV_PCM_RATE_48000,
+		.formats = SNDRV_PCM_FMTBIT_S24_LE,
+	},
+	.capture = {
+		.stream_name = "TFA9874 Capture",
+		.channels_min = 2,
+		.channels_max = 2,
+		.rates = SNDRV_PCM_RATE_48000,
+		.formats = SNDRV_PCM_FMTBIT_S24_LE,
+	},
+	.ops = &tfa9874_dai_ops,
+};
 
 static int tfa9874_read_re25(void *priv, unsigned int offset, void *value, size_t count)
 {
@@ -60,6 +359,7 @@ static int tfa9874_read_re25(void *priv, unsigned int offset, void *value, size_
 static int tfa9874_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
+	struct tfa9874 *tfa;
 	const struct nvmem_config config = {
 		.dev = dev,
 		.name = dev_name(dev),
@@ -72,7 +372,7 @@ static int tfa9874_probe(struct i2c_client *client)
 		.reg_read = tfa9874_read_re25,
 		.priv = client,
 	};
-	int revision;
+	int revision, ret;
 
 	revision = i2c_smbus_read_word_swapped(client, TFA9874_REVISION_REG);
 	if (revision < 0)
@@ -82,10 +382,25 @@ static int tfa9874_probe(struct i2c_client *client)
 				     revision);
 
 	dev_info(dev, "TFA9874 revision 0x%04x\n", revision);
-	if (IS_ENABLED(CONFIG_NVMEM))
-		return PTR_ERR_OR_ZERO(devm_nvmem_register(dev, &config));
+	if (IS_ENABLED(CONFIG_NVMEM)) {
+		ret = PTR_ERR_OR_ZERO(devm_nvmem_register(dev, &config));
+		if (ret)
+			return ret;
+	}
 
-	return 0;
+	if (!of_device_is_compatible(dev->of_node, "oneplus,guacamole-tfa9874"))
+		return 0;
+
+	if (client->addr != TFA9874_GUAC_RECEIVER_ADDR &&
+	    client->addr != TFA9874_GUAC_SPEAKER_ADDR)
+		return dev_err_probe(dev, -ENODEV, "Unexpected Guacamole amplifier address\n");
+
+	tfa = devm_kzalloc(dev, sizeof(*tfa), GFP_KERNEL);
+	if (!tfa)
+		return -ENOMEM;
+
+	i2c_set_clientdata(client, tfa);
+	return devm_snd_soc_register_component(dev, &tfa9874_component, &tfa9874_dai, 1);
 }
 
 static const struct of_device_id tfa9874_of_match[2] = {
@@ -102,5 +417,6 @@ static struct i2c_driver tfa9874_driver = {
 };
 module_i2c_driver(tfa9874_driver);
 
-MODULE_DESCRIPTION("NXP TFA9874 amplifier identification and calibration");
+MODULE_DESCRIPTION("NXP TFA9874 amplifier");
+MODULE_FIRMWARE(TFA9874_GUAC_FIRMWARE);
 MODULE_LICENSE("GPL");

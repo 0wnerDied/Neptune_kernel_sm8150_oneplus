@@ -80,6 +80,8 @@
 	status = "disabled";
 };
 	dash@26 {
+	tfa_receiver: amplifier@34 {
+	tfa_speaker: amplifier@35 {
 		compatible = "oneplus,guacamole-dash";
 		reg = <0x26>;
 

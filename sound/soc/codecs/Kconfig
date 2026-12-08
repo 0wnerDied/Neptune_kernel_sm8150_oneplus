@@ -2295,15 +2295,15 @@ config SND_SOC_TDA7419
 	select REGMAP_I2C
 
 config SND_SOC_TFA9874
-	tristate "NXP TFA9874 amplifier identification"
+	tristate "NXP TFA9874 amplifier"
 	depends on I2C
+	select CRYPTO_LIB_SHA256
+	select FW_LOADER
 	help
-	  Read the silicon revision from NXP TFA9874 speaker amplifiers.
+	  Identify NXP TFA9874 speaker amplifiers and validate the Guacamole
+	  amplifier profiles on the native I2S interface.
 	  With NVMEM enabled, provide the calibrated coil resistance stored
 	  in each amplifier's MTP.
-	  The revision identifies the part on boards that share an I2C bus
-	  with other peripherals. This driver performs no output or reset
-	  configuration and leaves playback to a speaker protection driver.
 
 config SND_SOC_TFA9879
 	tristate "NXP Semiconductors TFA9879 amplifier"
