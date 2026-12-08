@@ -31,6 +31,7 @@
 #include "ipa_sysfs.h"
 #include "ipa_ipacm.h"
 #include "ipa_ipacm_header.h"
+#include "ipa_ipacm_table.h"
 #include "ipa_table.h"
 #include "ipa_uc.h"
 #include "ipa_wdi.h"
@@ -1010,6 +1011,7 @@ out_power_put:
 	ipa_table_exit(ipa);
 	ipa_endpoint_exit(ipa);
 	gsi_exit(&ipa->gsi);
+	ipa_ipacm_table_exit(ipa);
 	ipa_ipacm_header_exit(ipa);
 	ipa_mem_exit(ipa);
 	ipa_reg_exit(ipa);
