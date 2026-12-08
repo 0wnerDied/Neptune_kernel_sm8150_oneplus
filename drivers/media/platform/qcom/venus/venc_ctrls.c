@@ -48,6 +48,11 @@ static const char * const msm_hevc_profile_menu[] = {
 	"Main", "Main10", "Main Still Pic", NULL,
 };
 
+static const char * const msm_h264_level_menu[] = {
+	"1", "1b", "1.1", "1.2", "1.3", "2", "2.1", "2.2", "3", "3.1",
+	"3.2", "4", "4.1", "4.2", "5", "5.1", "5.2", "6.0", "Unknown", NULL,
+};
+
 static const char * const msm_hevc_level_menu[] = {
 	"Main Tier Level 1", "Main Tier Level 2",
 	"Main Tier Level 2.1", "Main Tier Level 3",
@@ -238,7 +243,7 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case VIDC_MSM_CID_HEVC_TIER_LEVEL:
 		ctr->msm_hevc_tier_level = ctrl->val;
-		ctr->level.hevc = min(ctrl->val / 2, V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2);
+		ctr->level.hevc = min_t(u32, ctrl->val / 2, V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2);
 		break;
 	case V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP:
 		ctr->h264_i_qp = ctrl->val;
@@ -486,8 +491,10 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD:
 		ctr->intra_refresh_period = ctrl->val;
 		break;
+	case VIDC_MSM_CID_H264_TRANSFORM_8X8:
 	case V4L2_CID_MPEG_VIDEO_H264_8X8_TRANSFORM:
-		if (ctr->profile.h264 != V4L2_MPEG_VIDEO_H264_PROFILE_HIGH &&
+		if (!inst->core->msm_vidc &&
+		    ctr->profile.h264 != V4L2_MPEG_VIDEO_H264_PROFILE_HIGH &&
 		    ctr->profile.h264 != V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH)
 			return -EINVAL;
 
@@ -624,6 +631,9 @@ static const struct v4l2_ctrl_ops venc_ctrl_ops = {
 static void venc_msm_ctrl_init(struct venus_inst *inst)
 {
 	static const struct v4l2_ctrl_config controls[] = {
+		{ .id = V4L2_CID_MPEG_VIDEO_H264_LEVEL, .name = "H264 Level",
+		  .type = V4L2_CTRL_TYPE_MENU, .max = VIDC_MSM_H264_LEVEL_UNKNOWN,
+		  .def = VIDC_MSM_H264_LEVEL_UNKNOWN, .qmenu = msm_h264_level_menu },
 		{ .id = V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
 		  .name = "Video Framerate and Bitrate Control", .type = V4L2_CTRL_TYPE_MENU,
 		  .max = 6, .def = 3, .qmenu = msm_rate_control_menu },
@@ -654,6 +664,8 @@ static void venc_msm_ctrl_init(struct venus_inst *inst)
 			      V4L2_CTRL_TYPE_INTEGER, 0, INT_MAX, 0),
 		VIDC_MSM_CTRL(VIDC_MSM_CID_LOW_LATENCY, "Low Latency Mode",
 			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 0),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_H264_TRANSFORM_8X8, "Transform 8x8",
+			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 1),
 		VIDC_MSM_CTRL(VIDC_MSM_CID_COLOR_SPACE, "Set Color space",
 			      V4L2_CTRL_TYPE_INTEGER, 1, 9, 5),
 		VIDC_MSM_CTRL(VIDC_MSM_CID_FULL_RANGE, "Set Color space range",
@@ -746,12 +758,13 @@ int venc_ctrl_init(struct venus_inst *inst)
 		  (1 << V4L2_MPEG_VIDEO_H264_PROFILE_HIGH) |
 		  (1 << V4L2_MPEG_VIDEO_H264_PROFILE_STEREO_HIGH) |
 		  (1 << V4L2_MPEG_VIDEO_H264_PROFILE_MULTIVIEW_HIGH)),
+		inst->core->msm_vidc ? V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE :
 		V4L2_MPEG_VIDEO_H264_PROFILE_HIGH);
 
-	v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &venc_ctrl_ops,
-		V4L2_CID_MPEG_VIDEO_H264_LEVEL,
-		V4L2_MPEG_VIDEO_H264_LEVEL_5_1,
-		0, V4L2_MPEG_VIDEO_H264_LEVEL_1_0);
+	if (!inst->core->msm_vidc)
+		v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &venc_ctrl_ops,
+			V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_MPEG_VIDEO_H264_LEVEL_5_1,
+			0, V4L2_MPEG_VIDEO_H264_LEVEL_1_0);
 
 	v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &venc_ctrl_ops,
 		V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_MODE,
