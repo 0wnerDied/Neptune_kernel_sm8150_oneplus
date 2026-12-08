@@ -239,6 +239,22 @@
 	};
 };
 
+&spmi_bus {
+	pmic@2 {
+		charger@1000 {
+			compatible = "qcom,pm8150b-charger";
+			reg = <0x1000>;
+			interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "usb-plugin", "usbin-icl-change";
+			io-channels = <&pm8150b_adc ADC5_USB_IN_I>,
+				      <&pm8150b_adc ADC5_USB_IN_V_16>,
+				      <&pm8150b_adc ADC5_MID_CHG_DIV6>;
+			io-channel-names = "usbin_i", "usbin_v", "mid_voltage";
+		};
+	};
+};
+
 &pm8150b_adc {
 	channel@7 {
 		reg = <ADC5_USB_IN_I>;
@@ -250,6 +266,12 @@
 		reg = <ADC5_USB_IN_V_16>;
 		qcom,pre-scaling = <1 16>;
 		label = "usb_in_v_div_16";
+	};
+
+	channel@1e {
+		reg = <ADC5_MID_CHG_DIV6>;
+		qcom,pre-scaling = <1 6>;
+		label = "chg_mid";
 	};
 };
 
