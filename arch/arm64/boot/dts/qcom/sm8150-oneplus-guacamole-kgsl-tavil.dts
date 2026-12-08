@@ -14,5 +14,136 @@
 };
 
 &tavil_sound {
+	nvmem-cells = <&receiver_re25>, <&speaker_re25>;
+	nvmem-cell-names = "receiver-re25", "speaker-re25";
 	status = "okay";
+
+	quat-rx-dai-link {
+		link-name = "QUAT_MI2S_RX";
+
+		cpu {
+			sound-dai = <&q6afedai QUATERNARY_MI2S_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&tfa_receiver>, <&tfa_speaker>;
+		};
+	};
+
+	quat-tx-dai-link {
+		link-name = "QUAT_MI2S_TX";
+
+		cpu {
+			sound-dai = <&q6afedai QUATERNARY_MI2S_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&tfa_receiver>, <&tfa_speaker>;
+		};
+	};
+};
+
+&tfa_receiver {
+	compatible = "oneplus,guacamole-tfa9874", "nxp,tfa9874";
+	#sound-dai-cells = <0>;
+
+	nvmem-layout {
+		compatible = "fixed-layout";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		receiver_re25: speaker-resistance@0 {
+			reg = <0x0 0x2>;
+		};
+	};
+};
+
+&tfa_speaker {
+	compatible = "oneplus,guacamole-tfa9874", "nxp,tfa9874";
+	#sound-dai-cells = <0>;
+
+	nvmem-layout {
+		compatible = "fixed-layout";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		speaker_re25: speaker-resistance@0 {
+			reg = <0x0 0x2>;
+		};
+	};
+};
+
+&q6asmdai {
+	dai@0 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+	};
+
+	dai@4 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA5>;
+	};
+};
+
+&slim {
+	slim@1 {
+		reg = <1>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		tavil_ifd: ifd@0,0 {
+			compatible = "slim217,250";
+			reg = <0 0>;
+		};
+
+		tavil: codec@1,0 {
+			compatible = "slim217,250";
+			reg = <1 0>;
+			slim-ifc-dev = <&tavil_ifd>;
+			reset-gpios = <&tlmm 143 GPIO_ACTIVE_HIGH>;
+			interrupts-extended = <&tlmm 123 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+
+			clocks = <&rpmhcc RPMH_LN_BB_CLK2>;
+			clock-names = "extclk";
+			#clock-cells = <0>;
+			clock-frequency = <9600000>;
+			clock-output-names = "mclk";
+
+			vdd-buck-supply = <&vreg_s4a_1p8>;
+			vdd-buck-sido-supply = <&vreg_s4a_1p8>;
+			vdd-rx-supply = <&vreg_s4a_1p8>;
+			vdd-tx-supply = <&vreg_s4a_1p8>;
+			vdd-io-supply = <&vreg_s4a_1p8>;
+			vdd-3v3-supply = <&vreg_bob>;
+
+			qcom,micbias1-microvolt = <2700000>;
+			qcom,micbias2-microvolt = <2700000>;
+			qcom,micbias3-microvolt = <1800000>;
+			qcom,micbias4-microvolt = <2700000>;
+
+			pinctrl-names = "default";
+			pinctrl-0 = <&tavil_irq>;
+			#sound-dai-cells = <1>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+		};
+	};
+};
+
+&tlmm {
+	tavil_irq: tavil-irq-state {
+		pins = "gpio123";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		output-disable;
+	};
 };
