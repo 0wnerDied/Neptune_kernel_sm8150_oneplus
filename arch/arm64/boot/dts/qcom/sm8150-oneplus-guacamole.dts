@@ -112,7 +112,7 @@
 
 		nvmem = <&imx471_eeprom>;
 		nvmem-names = "module";
-				link-frequencies = /bits/ 64 <250000000>;
+				link-frequencies = /bits/ 64 <250000000 400000000 748800000>;
 	imx481_eeprom: eeprom@50 {
 		compatible = "catalyst,24c64", "atmel,24c64";
 		reg = <0x50>;
