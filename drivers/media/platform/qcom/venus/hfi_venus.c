@@ -11,6 +11,7 @@
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
+#include <linux/soc/qcom/llcc-qcom.h>
 
 #include "core.h"
 #include "hfi_cmds.h"
@@ -1177,6 +1178,26 @@ static irqreturn_t venus_isr(struct venus_core *core)
 	return IRQ_WAKE_THREAD;
 }
 
+static int venus_set_cache(struct venus_hfi_device *hdev)
+{
+	struct venus_core *core = hdev->core;
+	struct hfi_resource_subcache slices[VIDC_IRIS1_LLCC_SLICES];
+	u8 packet[IFACEQ_VAR_SMALL_PKT_SIZE];
+	unsigned int i;
+
+	if (!core->iris1_llcc_active)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(slices); i++) {
+		slices[i].size = llcc_get_slice_size(core->iris1_llcc[i]);
+		slices[i].id = llcc_get_slice_id(core->iris1_llcc[i]);
+	}
+
+	pkt_sys_set_cache((struct hfi_sys_set_resource_pkt *)packet,
+			  slices, ARRAY_SIZE(slices), hdev);
+	return venus_iface_cmdq_write(hdev, packet, false);
+}
+
 static int venus_core_init(struct venus_core *core)
 {
 	struct venus_hfi_device *hdev = to_hfi_priv(core);
@@ -1203,7 +1224,7 @@ static int venus_core_init(struct venus_core *core)
 	if (ret)
 		return ret;
 
-	return 0;
+	return venus_set_cache(hdev);
 }
 
 static int venus_core_deinit(struct venus_core *core)

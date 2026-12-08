@@ -1076,10 +1076,21 @@ struct hfi_operations {
 };
 
 #define HFI_RESOURCE_OCMEM	0x1
+#define HFI_RESOURCE_SYSCACHE	0x2
 
 struct hfi_resource_ocmem {
 	u32 size;
 	u32 mem;
+};
+
+struct hfi_resource_subcache {
+	u32 size;
+	u32 id;
+};
+
+struct hfi_resource_syscache {
+	u32 num_slices;
+	struct hfi_resource_subcache slices[] __counted_by(num_slices);
 };
 
 struct hfi_resource_ocmem_requirement {
