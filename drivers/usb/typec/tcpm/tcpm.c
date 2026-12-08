@@ -1734,7 +1734,7 @@ send_cap:
 	 * requestor, then set the VID field to 0xffff. If the VID field is
 	 * 0xffff, set the PID field to 0.
 	 */
-	bcdb.vid = BATTERY_PROPERTY_UNKNOWN;
+	bcdb.vid = cpu_to_le16(BATTERY_PROPERTY_UNKNOWN);
 	bcdb.pid = 0;
 	bcdb.batt_design_cap = cpu_to_le16(design_cap);
 	bcdb.batt_last_chg_cap = cpu_to_le16(charge_cap);
