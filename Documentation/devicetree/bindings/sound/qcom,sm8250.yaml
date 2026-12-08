@@ -177,6 +177,12 @@ allOf:
       properties:
         nvmem-cells: false
         nvmem-cell-names: false
+    else:
+      properties:
+        pinctrl-names:
+          items:
+            - const: default
+            - const: quat-mi2s
 
 additionalProperties: false
 
