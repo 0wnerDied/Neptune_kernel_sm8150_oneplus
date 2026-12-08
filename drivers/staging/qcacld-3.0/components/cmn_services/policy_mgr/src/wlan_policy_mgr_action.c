@@ -1522,9 +1522,9 @@ bool policy_mgr_nan_sap_scc_on_unsafe_ch_chk(struct wlan_objmgr_psoc *psoc,
 	}
 	policy_mgr_info("NAN+SAP unsafe ch SCC not allowed. Disabling NAN");
 	/* change context to worker since this is executed in sched thread ctx*/
-	qdf_create_work(0, &pm_ctx->nan_sap_conc_work,
+	qdf_create_work(NULL, &pm_ctx->nan_sap_conc_work,
 			policy_mgr_nan_disable_work, psoc);
-	qdf_sched_work(0, &pm_ctx->nan_sap_conc_work);
+	qdf_sched_work(NULL, &pm_ctx->nan_sap_conc_work);
 
 	return false;
 }
@@ -1734,7 +1734,7 @@ static void __policy_mgr_check_sta_ap_concurrent_ch_intf(void *data)
 	struct wlan_objmgr_psoc *psoc;
 	struct policy_mgr_psoc_priv_obj *pm_ctx = NULL;
 	struct sta_ap_intf_check_work_ctx *work_info = NULL;
-	uint32_t mcc_to_scc_switch, cc_count = 0, i;
+	u32 cc_count = 0, i;
 	QDF_STATUS status;
 	uint32_t ch_freq;
 	uint32_t op_ch_freq_list[MAX_NUMBER_OF_CONC_CONNECTIONS];
@@ -1757,9 +1757,6 @@ static void __policy_mgr_check_sta_ap_concurrent_ch_intf(void *data)
 		policy_mgr_err("Invalid context");
 		return;
 	}
-
-	mcc_to_scc_switch =
-		policy_mgr_get_mcc_to_scc_switch_mode(psoc);
 
 	policy_mgr_debug("Concurrent open sessions running: %d",
 			 policy_mgr_concurrent_open_sessions_running(psoc));
@@ -2145,7 +2142,7 @@ sap_restart:
 	    ((mcc_to_scc_switch != QDF_MCC_TO_SCC_SWITCH_DISABLE) &&
 	    (sta_check || gc_check))) {
 		if (pm_ctx->sta_ap_intf_check_work_info) {
-			qdf_sched_work(0, &pm_ctx->sta_ap_intf_check_work);
+			qdf_sched_work(NULL, &pm_ctx->sta_ap_intf_check_work);
 			policy_mgr_debug(
 				"Checking for Concurrent Change interference");
 		}
