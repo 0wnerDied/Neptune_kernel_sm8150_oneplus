@@ -18,6 +18,8 @@ u32 dpu_core_irq_read(
 		struct dpu_kms *dpu_kms,
 		unsigned int irq_idx);
 
+u32 dpu_core_irq_read_locked(struct dpu_hw_intr *intr, unsigned int irq_idx);
+
 int dpu_core_irq_register_callback(
 		struct dpu_kms *dpu_kms,
 		unsigned int irq_idx,

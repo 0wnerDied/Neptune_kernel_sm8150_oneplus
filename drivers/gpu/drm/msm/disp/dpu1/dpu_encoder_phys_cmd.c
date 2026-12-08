@@ -85,6 +85,93 @@ static void dpu_encoder_phys_cmd_complete_retire(struct dpu_encoder_phys *phys_e
 	dpu_encoder_phys_cmd_signal_retire(fence, error);
 }
 
+int dpu_encoder_phys_cmd_arm_transfer(struct dpu_encoder_phys *phys_enc,
+				      struct dpu_cmd_transfer *transfer)
+{
+	struct dpu_encoder_phys_cmd *cmd_enc = to_dpu_encoder_phys_cmd(phys_enc);
+	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
+
+	lockdep_assert_held(phys_enc->enc_spinlock);
+	if (!dpu_encoder_phys_cmd_is_master(phys_enc) || !phys_enc->hw_pp ||
+	    !phys_enc->irq[INTR_IDX_PINGPONG] || !ctl || !ctl->ops.trigger_start ||
+	    phys_enc->enable_state != DPU_ENC_ENABLED)
+		return -EOPNOTSUPP;
+
+	if (cmd_enc->transfer_discontinuous)
+		return -EIO;
+	if (cmd_enc->transfer || atomic_read(&phys_enc->pending_kickoff_cnt))
+		return -EBUSY;
+
+	/* IRQ dispatch is excluded until the new transfer has been triggered. */
+	if (dpu_core_irq_read_locked(phys_enc->dpu_kms->hw_intr,
+				     phys_enc->irq[INTR_IDX_PINGPONG]))
+		return -EAGAIN;
+
+	cmd_enc->transfer = transfer;
+	cmd_enc->transfer_started = false;
+	return 0;
+}
+
+static void dpu_encoder_phys_cmd_finish_transfer(struct dpu_encoder_phys_cmd *cmd_enc,
+						 int result)
+{
+	struct dpu_cmd_transfer *transfer = cmd_enc->transfer;
+
+	lockdep_assert_held(cmd_enc->base.enc_spinlock);
+	if (!transfer)
+		return;
+
+	cmd_enc->transfer = NULL;
+	cmd_enc->transfer_started = false;
+	transfer->result = result;
+	complete(&transfer->done);
+}
+
+static void dpu_encoder_phys_cmd_cancel_transfer(struct dpu_encoder_phys *phys_enc,
+						 int error)
+{
+	struct dpu_encoder_phys_cmd *cmd_enc = to_dpu_encoder_phys_cmd(phys_enc);
+	unsigned long flags;
+
+	spin_lock_irqsave(phys_enc->enc_spinlock, flags);
+	cmd_enc->transfer_discontinuous = true;
+	dpu_encoder_phys_cmd_finish_transfer(cmd_enc, error);
+	spin_unlock_irqrestore(phys_enc->enc_spinlock, flags);
+}
+
+int dpu_encoder_phys_cmd_wait_transfer(struct dpu_encoder_phys *phys_enc,
+				       struct dpu_cmd_transfer *transfer)
+{
+	struct dpu_encoder_phys_cmd *cmd_enc = to_dpu_encoder_phys_cmd(phys_enc);
+	unsigned long flags;
+
+	if (!wait_for_completion_timeout(&transfer->done, KICKOFF_TIMEOUT_JIFFIES)) {
+		spin_lock_irqsave(phys_enc->enc_spinlock, flags);
+		if (cmd_enc->transfer == transfer) {
+			cmd_enc->transfer_discontinuous = true;
+			dpu_encoder_phys_cmd_finish_transfer(cmd_enc, -ETIMEDOUT);
+		}
+		spin_unlock_irqrestore(phys_enc->enc_spinlock, flags);
+	}
+
+	return transfer->result;
+}
+
+static bool dpu_encoder_phys_cmd_finish_pending(struct dpu_encoder_phys *phys_enc)
+{
+	struct dpu_encoder_phys_cmd *cmd_enc = to_dpu_encoder_phys_cmd(phys_enc);
+	unsigned long flags;
+	bool submitted;
+
+	spin_lock_irqsave(phys_enc->enc_spinlock, flags);
+	submitted = atomic_add_unless(&phys_enc->pending_kickoff_cnt, -1, 0);
+	if (submitted && cmd_enc->transfer_started)
+		dpu_encoder_phys_cmd_finish_transfer(cmd_enc, 0);
+	spin_unlock_irqrestore(phys_enc->enc_spinlock, flags);
+
+	return submitted;
+}
+
 static void _dpu_encoder_phys_cmd_update_intf_cfg(
 		struct dpu_encoder_phys *phys_enc)
 {
@@ -127,8 +214,7 @@ static void dpu_encoder_phys_cmd_pp_tx_done_irq(void *arg)
 {
 	struct dpu_encoder_phys *phys_enc = arg;
 	struct dpu_encoder_phys_cmd *cmd_enc = to_dpu_encoder_phys_cmd(phys_enc);
-	unsigned long lock_flags;
-	int new_cnt;
+	bool submitted;
 	u32 event = DPU_ENCODER_FRAME_EVENT_DONE;
 
 	if (!phys_enc->hw_pp)
@@ -142,13 +228,11 @@ static void dpu_encoder_phys_cmd_pp_tx_done_irq(void *arg)
 	/* notify all synchronous clients first, then asynchronous clients */
 	dpu_encoder_frame_done_callback(phys_enc->parent, phys_enc, event);
 
-	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
-	new_cnt = atomic_add_unless(&phys_enc->pending_kickoff_cnt, -1, 0);
-	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+	submitted = dpu_encoder_phys_cmd_finish_pending(phys_enc);
 
 	trace_dpu_enc_phys_cmd_pp_tx_done(DRMID(phys_enc->parent),
 					  phys_enc->hw_pp->idx - PINGPONG_0,
-					  new_cnt, event);
+					  submitted, event);
 
 	/* Signal any waiting atomic commit thread */
 	wake_up_all(&phys_enc->pending_kickoff_wq);
@@ -285,6 +369,7 @@ static int _dpu_encoder_phys_cmd_handle_ppdone_timeout(
 	/* request a ctl reset before the next kickoff */
 	phys_enc->enable_state = DPU_ENC_ERR_NEEDS_HW_RESET;
 
+	dpu_encoder_phys_cmd_cancel_transfer(phys_enc, -ETIMEDOUT);
 	dpu_encoder_phys_cmd_complete_retire(phys_enc, -ETIMEDOUT);
 	dpu_encoder_frame_done_callback(phys_enc->parent, phys_enc, frame_event);
 
@@ -550,6 +635,7 @@ static void dpu_encoder_phys_cmd_enable(struct dpu_encoder_phys *phys_enc)
 {
 	struct dpu_encoder_phys_cmd *cmd_enc =
 		to_dpu_encoder_phys_cmd(phys_enc);
+	unsigned long flags;
 
 	if (!phys_enc->hw_pp) {
 		DPU_ERROR("invalid phys encoder\n");
@@ -564,7 +650,10 @@ static void dpu_encoder_phys_cmd_enable(struct dpu_encoder_phys *phys_enc)
 	}
 
 	dpu_encoder_phys_cmd_enable_helper(phys_enc);
+	spin_lock_irqsave(phys_enc->enc_spinlock, flags);
+	cmd_enc->transfer_discontinuous = false;
 	phys_enc->enable_state = DPU_ENC_ENABLED;
+	spin_unlock_irqrestore(phys_enc->enc_spinlock, flags);
 }
 
 static void _dpu_encoder_phys_cmd_connect_te(
@@ -619,6 +708,7 @@ static void dpu_encoder_phys_cmd_disable(struct dpu_encoder_phys *phys_enc)
 		to_dpu_encoder_phys_cmd(phys_enc);
 	struct dpu_hw_ctl *ctl;
 
+	dpu_encoder_phys_cmd_cancel_transfer(phys_enc, -ECANCELED);
 	dpu_encoder_phys_cmd_complete_retire(phys_enc, -ECANCELED);
 	if (phys_enc->enable_state == DPU_ENC_DISABLED) {
 		DPU_ERROR_CMDENC(cmd_enc, "already disabled\n");
@@ -803,6 +893,9 @@ static void dpu_encoder_phys_cmd_trigger_start(
 	    dpu_encoder_phys_cmd_is_master(phys_enc) &&
 	    !cmd_enc->retire_fence)
 		WRITE_ONCE(cmd_enc->retire_fence, xchg(&crtc->state->retire_fence, NULL));
+
+	if (cmd_enc->transfer && atomic_read(&phys_enc->pending_kickoff_cnt) == 1)
+		cmd_enc->transfer_started = true;
 
 	dpu_encoder_helper_trigger_start(phys_enc);
 }

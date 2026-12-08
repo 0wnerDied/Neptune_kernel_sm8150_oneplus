@@ -1779,10 +1779,16 @@ static void dpu_encoder_helper_hw_reset(struct dpu_encoder_phys *phys_enc)
  *	use cases that require visibility into multiple physical encoders at
  *	a time.
  * @dpu_enc: Pointer to virtual encoder structure
+ * @transfer: Optional completion for the command master, with IRQ dispatch locked
+ *
+ * Return: Zero for an ordinary kickoff or a tracked transfer, or an error
+ * if the command master cannot confirm this frame.
  */
-static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
+static int _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc,
+				     struct dpu_cmd_transfer *transfer)
 {
 	struct dpu_hw_ctl *ctl;
+	int ret = 0;
 	uint32_t i, pending_flush;
 	unsigned long lock_flags;
 
@@ -1790,6 +1796,9 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 
 	/* update pending counts and trigger kickoff ctl flush atomically */
 	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
+
+	if (transfer)
+		ret = dpu_encoder_phys_cmd_arm_transfer(dpu_enc->cur_master, transfer);
 
 	/* don't perform flush/start operations for slave encoders */
 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
@@ -1826,6 +1835,7 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 	_dpu_encoder_trigger_start(dpu_enc->cur_master);
 
 	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
+	return ret;
 }
 
 /**
@@ -2144,17 +2154,14 @@ void dpu_encoder_start_frame_done_timer(struct drm_encoder *drm_enc)
 
 }
 
-/**
- * dpu_encoder_kickoff - trigger a double buffer flip of the ctl path
- *	(i.e. ctl flush and start) immediately.
- * @drm_enc:	encoder pointer
- */
-void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
+static int dpu_encoder_kickoff_frame(struct drm_encoder *drm_enc,
+				     struct dpu_cmd_transfer *transfer)
 {
 	struct dpu_encoder_virt *dpu_enc;
 	struct dpu_encoder_phys *phys;
 	struct drm_connector *connector;
 	unsigned int i;
+	int ret;
 
 	DPU_ATRACE_BEGIN("encoder_kickoff");
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
@@ -2171,8 +2178,17 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
 			   IDLE_SHORT_TIMEOUT : IDLE_TIMEOUT);
 	}
 
-	/* All phys encs are ready to go, trigger the kickoff */
-	_dpu_encoder_kickoff_phys(dpu_enc);
+	/* Exclude stale interrupt dispatch until a tracked transfer starts. */
+	if (transfer) {
+		struct dpu_hw_intr *intr = dpu_enc->cur_master->dpu_kms->hw_intr;
+		unsigned long flags;
+
+		spin_lock_irqsave(&intr->irq_lock, flags);
+		ret = _dpu_encoder_kickoff_phys(dpu_enc, transfer);
+		spin_unlock_irqrestore(&intr->irq_lock, flags);
+	} else {
+		ret = _dpu_encoder_kickoff_phys(dpu_enc, NULL);
+	}
 
 	/* allow phys encs to handle any post-kickoff business */
 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
@@ -2182,6 +2198,48 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
 	}
 
 	DPU_ATRACE_END("encoder_kickoff");
+	return ret;
+}
+
+/**
+ * dpu_encoder_kickoff - trigger a double buffer flip of the CTL path
+ * @drm_enc: encoder pointer
+ */
+void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
+{
+	dpu_encoder_kickoff_frame(drm_enc, NULL);
+}
+
+/**
+ * dpu_encoder_kickoff_and_wait_for_transfer - confirm one command-mode frame
+ * @encoder: encoder pointer
+ *
+ * The caller serializes commits and has prepared the encoder for kickoff.
+ *
+ * Return: Zero only when the submitted frame reaches the master pingpong
+ * completion. Ordinary scanout still proceeds on tracking failure.
+ */
+int dpu_encoder_kickoff_and_wait_for_transfer(struct drm_encoder *encoder)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(encoder);
+	struct dpu_cmd_transfer transfer;
+	int ret;
+
+	dpu_encoder_start_frame_done_timer(encoder);
+	if (encoder->encoder_type != DRM_MODE_ENCODER_DSI ||
+	    !dpu_enc->disp_info.is_cmd_mode || dpu_enc->num_phys_encs != 1 ||
+	    !dpu_enc->cur_master || !dpu_enc->cur_master->dpu_kms->hw_intr) {
+		dpu_encoder_kickoff(encoder);
+		return -EOPNOTSUPP;
+	}
+
+	init_completion(&transfer.done);
+	transfer.result = -EINPROGRESS;
+	ret = dpu_encoder_kickoff_frame(encoder, &transfer);
+	if (ret)
+		return ret;
+
+	return dpu_encoder_phys_cmd_wait_transfer(dpu_enc->cur_master, &transfer);
 }
 
 static void dpu_encoder_helper_reset_mixers(struct dpu_encoder_phys *phys_enc)
