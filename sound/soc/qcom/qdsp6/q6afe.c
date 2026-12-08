@@ -1074,6 +1074,12 @@ int q6afe_get_port_id(int index)
 }
 EXPORT_SYMBOL_GPL(q6afe_get_port_id);
 
+bool q6afe_port_is_playback(unsigned int id)
+{
+	return id < AFE_PORT_MAX && port_maps[id].is_rx;
+}
+EXPORT_SYMBOL_GPL(q6afe_port_is_playback);
+
 static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 			    struct q6afe_port *port, uint32_t rsp_opcode)
 {
