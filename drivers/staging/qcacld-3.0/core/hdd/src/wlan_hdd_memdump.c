@@ -55,7 +55,7 @@ static void *memdump_get_file_data(struct file *file)
 {
 	void *hdd_ctx;
 
-	hdd_ctx = PDE_DATA(file_inode(file));
+	hdd_ctx = pde_data(file_inode(file));
 	return hdd_ctx;
 }
 
@@ -96,7 +96,7 @@ static ssize_t __hdd_driver_memdump_read(struct file *file, char __user *buf,
 	int status;
 	QDF_STATUS qdf_status;
 	struct hdd_context *hdd_ctx;
-	size_t no_of_bytes_read = 0;
+	ssize_t no_of_bytes_read;
 
 	hdd_ctx = memdump_get_file_data(file);
 
@@ -145,20 +145,9 @@ static ssize_t __hdd_driver_memdump_read(struct file *file, char __user *buf,
 		hdd_debug("driver_dump_size: %d", hdd_ctx->driver_dump_size);
 	}
 
-	if (count > hdd_ctx->driver_dump_size - *pos)
-		no_of_bytes_read = hdd_ctx->driver_dump_size - *pos;
-	else
-		no_of_bytes_read = count;
-
-	if (copy_to_user(buf, hdd_ctx->driver_dump_mem + *pos,
-					no_of_bytes_read)) {
-		hdd_err("copy to user space failed");
-		mutex_unlock(&hdd_ctx->memdump_lock);
-		return -EFAULT;
-	}
-
-	/* offset(pos) should be updated here based on the copy done */
-	*pos += no_of_bytes_read;
+	no_of_bytes_read = simple_read_from_buffer(buf, count, pos,
+						   hdd_ctx->driver_dump_mem,
+						   hdd_ctx->driver_dump_size);
 
 	/* Entire driver memory dump copy completed */
 	if (*pos >= hdd_ctx->driver_dump_size)
@@ -207,8 +196,8 @@ static ssize_t hdd_driver_memdump_read(struct file *file, char __user *buf,
  * This structure initialize the file operation handle for memory
  * dump feature
  */
-static const struct file_operations driver_dump_fops = {
-	.read = hdd_driver_memdump_read,
+static const struct proc_ops driver_dump_fops = {
+	.proc_read = hdd_driver_memdump_read,
 };
 
 /**
@@ -233,7 +222,8 @@ static int hdd_driver_memdump_procfs_init(struct hdd_context *hdd_ctx)
 				     PROCFS_DRIVER_DUMP_PERM, proc_dir_driver,
 				     &driver_dump_fops, hdd_ctx);
 	if (!proc_file_driver) {
-		remove_proc_entry(PROCFS_DRIVER_DUMP_NAME, proc_dir_driver);
+		proc_remove(proc_dir_driver);
+		proc_dir_driver = NULL;
 		pr_debug("Could not initialize /proc/%s\n",
 			  PROCFS_DRIVER_DUMP_NAME);
 		return -ENOMEM;
@@ -255,10 +245,8 @@ static int hdd_driver_memdump_procfs_init(struct hdd_context *hdd_ctx)
  */
 static void hdd_driver_memdump_procfs_remove(void)
 {
-	remove_proc_entry(PROCFS_DRIVER_DUMP_NAME, proc_dir_driver);
-	pr_debug("/proc/%s/%s removed\n", PROCFS_DRIVER_DUMP_DIR,
-					  PROCFS_DRIVER_DUMP_NAME);
-	remove_proc_entry(PROCFS_DRIVER_DUMP_DIR, NULL);
+	proc_remove(proc_dir_driver);
+	proc_dir_driver = NULL;
 	pr_debug("/proc/%s removed\n", PROCFS_DRIVER_DUMP_DIR);
 }
 
