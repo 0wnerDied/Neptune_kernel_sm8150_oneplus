@@ -97,6 +97,7 @@ struct camss_camx_ife {
 	struct csiphy_device *phy;
 	struct v4l2_subdev *sensor;
 	struct cam_isp_out_port_info out;
+	struct vfe_175_ubwc_config ubwc;
 	struct media_link *added_links[2];
 	struct v4l2_mbus_framefmt old_phy_fmt[MSM_CSIPHY_PADS_NUM];
 	struct v4l2_mbus_framefmt old_csid_fmt[MSM_CSID_PADS_NUM];
@@ -309,11 +310,26 @@ enum camx_ife_packet_type {
 struct camx_ife_config {
 	struct camx_ife_votes votes;
 	struct camx_ife_output output;
+	struct vfe_175_ubwc_config ubwc;
 	struct camx_ife_iq *iq;
 	u64 request_id;
 	enum camx_ife_packet_type type;
 	bool flush_halt;
 };
+
+static inline enum vfe_175_ubwc_format camss_camx_ubwc_format(u32 format)
+{
+	switch (format) {
+	case CAM_FORMAT_UBWC_NV12:
+		return VFE_175_UBWC_NV12;
+	case CAM_FORMAT_UBWC_NV12_4R:
+		return VFE_175_UBWC_NV12_4R;
+	case CAM_FORMAT_UBWC_TP10:
+		return VFE_175_UBWC_TP10;
+	default:
+		return VFE_175_UBWC_DISABLED;
+	}
+}
 
 int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 				const struct cam_config_dev_cmd *cmd,
