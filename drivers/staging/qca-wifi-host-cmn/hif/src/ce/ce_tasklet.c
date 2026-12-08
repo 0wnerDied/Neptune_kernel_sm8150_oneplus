@@ -77,7 +77,6 @@ static void reschedule_ce_tasklet_work_handler(struct work_struct *work)
 }
 
 static struct tasklet_work tasklet_workers[CE_ID_MAX];
-static bool work_initialized;
 
 /**
  * init_tasklet_work() - init_tasklet_work
@@ -108,7 +107,6 @@ void init_tasklet_workers(struct hif_opaque_softc *scn)
 		init_tasklet_work(&tasklet_workers[id].work,
 				  reschedule_ce_tasklet_work_handler);
 	}
-	work_initialized = true;
 }
 
 /**
@@ -123,8 +121,6 @@ void deinit_tasklet_workers(struct hif_opaque_softc *scn)
 
 	for (id = 0; id < CE_ID_MAX; id++)
 		cancel_work_sync(&tasklet_workers[id].work);
-
-	work_initialized = false;
 }
 
 /**
@@ -418,8 +414,6 @@ void ce_tasklet_kill(struct hif_softc *scn)
 {
 	int i;
 	struct HIF_CE_state *hif_ce_state = HIF_GET_CE_STATE(scn);
-
-	work_initialized = false;
 
 	for (i = 0; i < CE_COUNT_MAX; i++) {
 		if (hif_ce_state->tasklets[i].inited) {

@@ -883,14 +883,12 @@ ce_revoke_recv_next_legacy(struct CE_handle *copyeng,
 	unsigned int sw_index;
 	unsigned int write_index;
 	QDF_STATUS status;
-	struct hif_softc *scn;
 
 	CE_state = (struct CE_state *)copyeng;
 	dest_ring = CE_state->dest_ring;
 	if (!dest_ring)
 		return QDF_STATUS_E_FAILURE;
 
-	scn = CE_state->scn;
 	qdf_spin_lock(&CE_state->ce_index_lock);
 	nentries_mask = dest_ring->nentries_mask;
 	sw_index = dest_ring->sw_index;
@@ -1031,14 +1029,12 @@ ce_cancel_send_next_legacy(struct CE_handle *copyeng,
 	unsigned int sw_index;
 	unsigned int write_index;
 	QDF_STATUS status;
-	struct hif_softc *scn;
 
 	CE_state = (struct CE_state *)copyeng;
 	src_ring = CE_state->src_ring;
 	if (!src_ring)
 		return QDF_STATUS_E_FAILURE;
 
-	scn = CE_state->scn;
 	qdf_spin_lock(&CE_state->ce_index_lock);
 	nentries_mask = src_ring->nentries_mask;
 	sw_index = src_ring->sw_index;
@@ -1317,7 +1313,7 @@ struct ce_ops ce_service_legacy = {
 #endif
 };
 
-struct ce_ops *ce_services_legacy()
+struct ce_ops *ce_services_legacy(void)
 {
 	return &ce_service_legacy;
 }
