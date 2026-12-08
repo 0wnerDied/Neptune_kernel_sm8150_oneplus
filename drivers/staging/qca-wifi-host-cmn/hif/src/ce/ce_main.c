@@ -2072,6 +2072,11 @@ hif_send_head(struct hif_opaque_softc *hif_ctx,
 	int status, i = 0;
 	unsigned int mux_id = 0;
 
+	if (unlikely(!ce_hdl)) {
+		HIF_ERROR("%s: error CE handle is null", __func__);
+		return QDF_STATUS_E_FAILURE;
+	}
+
 	if (nbytes > qdf_nbuf_len(nbuf)) {
 		HIF_ERROR("%s: nbytes:%d nbuf_len:%d", __func__, nbytes,
 			  (uint32_t)qdf_nbuf_len(nbuf));
@@ -2130,11 +2135,6 @@ hif_send_head(struct hif_opaque_softc *hif_ctx,
 	pipe_info->num_sends_allowed -= nfrags;
 	qdf_spin_unlock_bh(&pipe_info->completion_freeq_lock);
 
-	if (qdf_unlikely(!ce_hdl)) {
-		HIF_ERROR("%s: error CE handle is null", __func__);
-		return A_ERROR;
-	}
-
 	QDF_NBUF_UPDATE_TX_PKT_COUNT(nbuf, QDF_NBUF_TX_PKT_HIF);
 	DPTRACE(qdf_dp_trace(nbuf, QDF_DP_TRACE_HIF_PACKET_PTR_RECORD,
 		QDF_TRACE_DEFAULT_PDEV_ID, qdf_nbuf_data_addr(nbuf),
@@ -2169,7 +2169,7 @@ void hif_send_complete_check(struct hif_opaque_softc *hif_ctx, uint8_t pipe,
 									 1))
 			return;
 	}
-#if ATH_11AC_TXCOMPACT
+#ifdef ATH_11AC_TXCOMPACT
 	ce_per_engine_servicereap(scn, pipe);
 #else
 	ce_per_engine_service(scn, pipe);
