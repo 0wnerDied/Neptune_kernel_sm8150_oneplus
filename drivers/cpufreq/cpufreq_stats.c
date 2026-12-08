@@ -272,6 +272,7 @@ void cpufreq_stats_record_transition(struct cpufreq_policy *policy,
 	struct cpufreq_stats *stats = policy->stats;
 	int old_index, new_index;
 
+	cpufreq_uid_times_transition(policy, new_freq);
 	if (unlikely(!stats))
 		return;
 

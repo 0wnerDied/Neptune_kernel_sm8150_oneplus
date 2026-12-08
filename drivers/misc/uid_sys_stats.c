@@ -14,6 +14,7 @@
  */
 
 #include <linux/atomic.h>
+#include <linux/cpufreq.h>
 #include <linux/err.h>
 #include <linux/hashtable.h>
 #include <linux/init.h>
@@ -282,6 +283,10 @@ static ssize_t uid_remove_write(struct file *file,
 		kstrtol(end_uid, 10, &uid_end) != 0) {
 		return -EINVAL;
 	}
+
+	if (uid_start >= 0 && uid_start <= uid_end &&
+	    uid_end == (uid_t)uid_end)
+		cpufreq_remove_uid_times(uid_start, uid_end);
 
 	for (; uid_start <= uid_end; uid_start++) {
 		struct uid_entry *uid_entry;

@@ -2,6 +2,7 @@
 /*
  * Simple CPU accounting cgroup controller
  */
+#include <linux/cpufreq.h>
 #include <linux/sched/clock.h>
 #include <linux/sched/cputime.h>
 #include <linux/tsacct_kern.h>
@@ -150,6 +151,7 @@ void account_user_time(struct task_struct *p, u64 cputime)
 
 	/* Account power usage for user time */
 	cpufreq_acct_update_power(p, cputime);
+	cpufreq_account_uid_time(p, cputime);
 }
 
 /*
@@ -197,6 +199,7 @@ void account_system_index_time(struct task_struct *p,
 
 	/* Account power usage for system time */
 	cpufreq_acct_update_power(p, cputime);
+	cpufreq_account_uid_time(p, cputime);
 }
 
 /*
