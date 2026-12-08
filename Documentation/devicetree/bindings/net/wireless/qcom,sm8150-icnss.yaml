@@ -59,6 +59,10 @@ properties:
     description: Phandle to the fixed WLAN modem shared area.
     $ref: /schemas/types.yaml#/definitions/phandle
 
+  qcom,ipa:
+    description: IPA provider for the WLAN WDI2 data pipes.
+    $ref: /schemas/types.yaml#/definitions/phandle
+
   qcom,wlan-iova-ranges:
     description: WLAN DMA and IPA doorbell windows in the translated domain.
     $ref: /schemas/types.yaml#/definitions/uint32-matrix
