@@ -367,6 +367,7 @@
 /* pmi8998 registers represent current in increments of 1/40th of an amp */
 #define CURRENT_SCALE_FACTOR				25000
 #define SMB5_ICL_STEP_UA				50000
+#define SMB5_ICL_MAX_UA					5000000
 /* The voltage on the SMB5 USBIN current-sense channel is 0.2 V/A. */
 #define SMB5_USBIN_UV_TO_UA				5
 #define SMB5_MID_VALID_MIN_UV				1000000
@@ -1096,10 +1097,35 @@ static enum power_supply_property smb5_usb_properties[] = {
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_USB_TYPE,
 };
+
+static int smb5_read_icl_config(struct smb_chip *chip, unsigned int *raw)
+{
+	int ret;
+
+	ret = regmap_read(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG, raw);
+	if (ret)
+		return ret;
+	if (*raw > SMB5_ICL_MAX_UA / SMB5_ICL_STEP_UA)
+		return -ERANGE;
+	return 0;
+}
+
+static int smb5_get_input_current_limit(struct smb_chip *chip, int *ua)
+{
+	unsigned int raw;
+	int ret;
+
+	ret = smb5_read_icl_config(chip, &raw);
+	if (ret)
+		return ret;
+	*ua = raw * SMB5_ICL_STEP_UA;
+	return 0;
+}
 
 static int smb5_get_usb_type(struct smb_chip *chip, int *val)
 {
@@ -1152,6 +1178,8 @@ static int smb5_get_usb_property(struct power_supply *psy,
 		return smb_get_prop_usb_online(chip, &val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		return smb_get_current_limit(chip, &val->intval);
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		return smb5_get_input_current_limit(chip, &val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		return smb5_get_usb_current(chip, &val->intval);
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
