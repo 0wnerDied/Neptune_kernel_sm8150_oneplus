@@ -18,7 +18,6 @@
 
 #include "adreno.h"
 #include "adreno_a6xx.h"
-#include "adreno_a6xx_hwsched.h"
 #include "adreno_pm4types.h"
 #include "adreno_trace.h"
 #include "kgsl_gmu_core.h"
@@ -1910,34 +1909,6 @@ static int a6xx_irq_poll_fence(struct adreno_device *adreno_dev)
 	return 0;
 }
 
-static irqreturn_t a6xx_hwsched_irq_handler(struct adreno_device *adreno_dev)
-{
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	irqreturn_t ret = IRQ_NONE;
-	u32 status;
-
-	/*
-	 * On A6xx, the GPU can power down once the INT_0_STATUS is read
-	 * below. But there still might be some register reads required
-	 * so force the GMU/GPU into KEEPALIVE mode until done with the ISR.
-	 */
-	a6xx_gpu_keepalive(adreno_dev, true);
-
-	kgsl_regread(device, A6XX_RBBM_INT_0_STATUS, &status);
-
-	kgsl_regwrite(device, A6XX_RBBM_INT_CLEAR_CMD, status);
-
-	ret = adreno_irq_callbacks(adreno_dev, a6xx_irq_funcs, status);
-
-	trace_kgsl_a5xx_irq_status(adreno_dev, status);
-
-	/* If hard fault, then let snapshot turn off the keepalive */
-	if (!(adreno_gpu_fault(adreno_dev) & ADRENO_HARD_FAULT))
-		a6xx_gpu_keepalive(adreno_dev, false);
-
-	return ret;
-}
-
 static irqreturn_t a6xx_irq_handler(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
@@ -1985,7 +1956,7 @@ int a6xx_probe_common(struct platform_device *pdev,
 
 	adreno_reg_offset_init(gpudev->reg_offsets);
 
-	if (gmu_core_isenabled(device) && (gpudev != &adreno_a6xx_rgmu_gpudev)) {
+	if (gmu_core_isenabled(device)) {
 		device->pwrctrl.cx_cfg_gdsc_offset = (adreno_is_a662(adreno_dev) ||
 			adreno_is_a621(adreno_dev) || adreno_is_a663(adreno_dev) ||
 			adreno_is_a623(adreno_dev)) ?
@@ -2406,29 +2377,6 @@ const struct adreno_gpudev adreno_a6xx_gpudev = {
 	.gx_is_on = a6xx_gx_is_on,
 };
 
-const struct a6xx_gpudev adreno_a6xx_hwsched_gpudev = {
-	.base = {
-		.reg_offsets = a6xx_register_offsets,
-		.probe = a6xx_hwsched_probe,
-		.snapshot = a6xx_hwsched_snapshot,
-		.irq_handler = a6xx_hwsched_irq_handler,
-		.iommu_fault_block = a6xx_iommu_fault_block,
-		.context_detach = a6xx_hwsched_context_detach,
-		.read_alwayson = a6xx_read_alwayson,
-		.reset = a6xx_hwsched_reset_replay,
-		.power_ops = &a6xx_hwsched_power_ops,
-		.power_stats = a6xx_power_stats,
-		.hw_isidle = a6xx_hw_isidle,
-		.add_to_va_minidump = a6xx_hwsched_add_to_minidump,
-		.gx_is_on = kgsl_a6xx_gmu_gx_is_on,
-		.send_recurring_cmdobj = a6xx_hwsched_send_recurring_cmdobj,
-		.set_isdb_breakpoint_registers = a6xx_set_isdb_breakpoint_registers,
-	},
-	.hfi_probe = a6xx_hwsched_hfi_probe,
-	.hfi_remove = a6xx_hwsched_hfi_remove,
-	.handle_watchdog = a6xx_hwsched_handle_watchdog,
-};
-
 const struct a6xx_gpudev adreno_a6xx_gmu_gpudev = {
 	.base = {
 		.reg_offsets = a6xx_register_offsets,
@@ -2454,28 +2402,6 @@ const struct a6xx_gpudev adreno_a6xx_gmu_gpudev = {
 	},
 	.hfi_probe = a6xx_gmu_hfi_probe,
 	.handle_watchdog = a6xx_gmu_handle_watchdog,
-};
-
-const struct adreno_gpudev adreno_a6xx_rgmu_gpudev = {
-	.reg_offsets = a6xx_register_offsets,
-	.probe = a6xx_rgmu_device_probe,
-	.snapshot = a6xx_rgmu_snapshot,
-	.irq_handler = a6xx_irq_handler,
-	.rb_start = a6xx_rb_start,
-	.regulator_enable = a6xx_sptprac_enable,
-	.regulator_disable = a6xx_sptprac_disable,
-	.gpu_keepalive = a6xx_gpu_keepalive,
-	.hw_isidle = a6xx_hw_isidle,
-	.iommu_fault_block = a6xx_iommu_fault_block,
-	.reset = a6xx_rgmu_reset,
-	.preemption_schedule = a6xx_preemption_schedule,
-	.read_alwayson = a6xx_read_alwayson,
-	.power_ops = &a6xx_rgmu_power_ops,
-	.remove = a6xx_remove,
-	.ringbuffer_submitcmd = a6xx_ringbuffer_submitcmd,
-	.power_stats = a6xx_power_stats,
-	.add_to_va_minidump = a6xx_rgmu_add_to_minidump,
-	.gx_is_on = a6xx_rgmu_gx_is_on,
 };
 
 /* This is a non GMU/RGMU part */
