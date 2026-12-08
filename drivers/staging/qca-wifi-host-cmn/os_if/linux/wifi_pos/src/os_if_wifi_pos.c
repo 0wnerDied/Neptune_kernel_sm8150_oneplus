@@ -728,8 +728,7 @@ static int  wifi_pos_parse_ani_req(const void *data, int len, int pid,
 		return 0;
 	}
 
-	expected_field_info_size = sizeof(*field_info) +
-		(field_info->count - 1) * sizeof(struct wifi_pos_field);
+	expected_field_info_size = struct_size(field_info, fields, field_info->count);
 
 	if (nl_field_info_size < expected_field_info_size) {
 		osif_err("Insufficient len for total no.of %u fields",
