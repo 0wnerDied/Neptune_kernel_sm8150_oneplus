@@ -911,7 +911,7 @@ static struct page *__cma_alloc_frozen(struct cma *cma,
 	const char *name = cma ? cma->name : NULL;
 
 	if (WARN_ON_ONCE((gfp & GFP_KERNEL) == 0 ||
-		(gfp & ~(GFP_KERNEL|__GFP_NOWARN|__GFP_NORETRY)) != 0))
+		(gfp & ~(GFP_KERNEL|__GFP_COMP|__GFP_NOWARN|__GFP_NORETRY)) != 0))
 		return page;
 
 	if (!cma || !cma->count)
