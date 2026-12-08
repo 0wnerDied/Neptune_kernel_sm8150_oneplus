@@ -82,6 +82,19 @@ struct csid_rdi_filter {
 	u8 dt_id;
 };
 
+enum csid_ipp_sync {
+	CSID_IPP_SYNC_NONE,
+	CSID_IPP_SYNC_MASTER,
+	CSID_IPP_SYNC_SLAVE,
+};
+
+struct csid_ipp_split {
+	u16 first_pixel;
+	u16 last_pixel;
+	enum csid_ipp_sync sync;
+	u8 master;
+};
+
 struct csid_device;
 
 struct csid_hw_ops {
@@ -175,6 +188,7 @@ struct csid_device {
 	bool tpg_linked;
 	struct csid_phy_config phy;
 	struct csid_rdi_filter rdi_filter[MSM_CSID_IPP];
+	struct csid_ipp_split ipp_split;
 	unsigned long camx_paths;
 	struct v4l2_mbus_framefmt fmt[MSM_CSID_PADS_NUM];
 	struct v4l2_ctrl_handler ctrls;
