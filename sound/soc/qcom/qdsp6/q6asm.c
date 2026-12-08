@@ -309,7 +309,7 @@ static inline void q6asm_add_hdr(struct audio_client *ac, struct apr_hdr *hdr,
 static atomic_t q6asm_memory_sequence = ATOMIC_INIT(0);
 
 static int q6asm_send_memory_command(struct audio_client *ac, struct apr_pkt *pkt,
-				     unsigned int dir)
+				     unsigned int dir, enum q6asm_memory_map_state *state)
 {
 	struct q6asm_memory_reply *reply = &ac->memory_reply;
 	struct apr_hdr *hdr = &pkt->hdr;
@@ -335,8 +335,11 @@ static int q6asm_send_memory_command(struct audio_client *ac, struct apr_pkt *pk
 		wait_for_completion_timeout(&reply->done, 5 * HZ);
 
 	spin_lock_irqsave(&ac->lock, flags);
-	if (ret >= 0)
+	if (ret >= 0) {
 		ret = completion_done(&reply->done) ? reply->status : -ETIMEDOUT;
+		if (state && ret != -EINVAL)
+			*state = ret ? Q6ASM_MEMORY_UNCONFIRMED : Q6ASM_MEMORY_MAPPED;
+	}
 	reply->token = 0;
 	spin_unlock_irqrestore(&ac->lock, flags);
 
@@ -373,7 +376,7 @@ static int __q6asm_memory_unmap(struct audio_client *ac, unsigned int dir)
 	pkt->hdr.opcode = ASM_CMD_SHARED_MEM_UNMAP_REGIONS;
 	mem_unmap->mem_map_handle = ac->port[dir].mem_map_handle;
 
-	return q6asm_send_memory_command(ac, pkt, dir);
+	return q6asm_send_memory_command(ac, pkt, dir, NULL);
 }
 
 
@@ -428,32 +431,18 @@ err:
 }
 EXPORT_SYMBOL_GPL(q6asm_unmap_memory_regions);
 
-static int __q6asm_memory_map_regions(struct audio_client *ac, int dir,
+static int __q6asm_memory_map_regions(struct audio_client *ac, unsigned int dir,
 				      size_t period_sz, unsigned int periods,
-				      bool is_contiguous)
+				      enum q6asm_memory_map_state *state)
 {
-	struct avs_cmd_shared_mem_map_regions *cmd = NULL;
-	struct avs_shared_map_region_payload *mregions = NULL;
-	struct audio_port_data *port = NULL;
-	struct audio_buffer *ab = NULL;
+	struct avs_cmd_shared_mem_map_regions *cmd;
+	struct avs_shared_map_region_payload *region;
 	struct apr_pkt *pkt;
 	unsigned long flags;
-	uint32_t num_regions, buf_sz;
-	int i, pkt_size;
+	phys_addr_t addr;
+	int pkt_size;
 
-	if (is_contiguous) {
-		num_regions = 1;
-		buf_sz = period_sz * periods;
-	} else {
-		buf_sz = period_sz;
-		num_regions = periods;
-	}
-
-	/* DSP expects size should be aligned to 4K */
-	buf_sz = ALIGN(buf_sz, 4096);
-
-	pkt_size = APR_HDR_SIZE + sizeof(*cmd) +
-		   (sizeof(*mregions) * num_regions);
+	pkt_size = APR_HDR_SIZE + sizeof(*cmd) + sizeof(*region);
 
 	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
 	if (!p)
@@ -461,59 +450,58 @@ static int __q6asm_memory_map_regions(struct audio_client *ac, int dir,
 
 	pkt = p;
 	cmd = p + APR_HDR_SIZE;
-	mregions = p + APR_HDR_SIZE +  sizeof(*cmd);
+	region = p + APR_HDR_SIZE + sizeof(*cmd);
 
 	pkt->hdr.hdr_field = APR_SEQ_CMD_HDR_FIELD;
-	pkt->hdr.src_port = 0;
-	pkt->hdr.dest_port = 0;
 	pkt->hdr.pkt_size = pkt_size;
 	pkt->hdr.opcode = ASM_CMD_SHARED_MEM_MAP_REGIONS;
 
 	cmd->mem_pool_id = ADSP_MEMORY_MAP_SHMEM8_4K_POOL;
-	cmd->num_regions = num_regions;
-	cmd->property_flag = 0x00;
+	cmd->num_regions = 1;
 
 	spin_lock_irqsave(&ac->lock, flags);
-	port = &ac->port[dir];
-
-	for (i = 0; i < num_regions; i++) {
-		ab = &port->buf[i];
-		mregions->shm_addr_lsw = lower_32_bits(ab->phys);
-		mregions->shm_addr_msw = upper_32_bits(ab->phys);
-		mregions->mem_size_bytes = buf_sz;
-		++mregions;
-	}
+	addr = ac->port[dir].buf[0].phys;
 	spin_unlock_irqrestore(&ac->lock, flags);
 
-	return q6asm_send_memory_command(ac, pkt, dir);
+	region->shm_addr_lsw = lower_32_bits(addr);
+	region->shm_addr_msw = upper_32_bits(addr);
+	/* DSP expects size should be aligned to 4K */
+	region->mem_size_bytes = ALIGN(period_sz * periods, 4096);
+
+	return q6asm_send_memory_command(ac, pkt, dir, state);
 }
 
 /**
- * q6asm_map_memory_regions() - map memory regions in the dsp.
+ * q6asm_map_memory_regions_state() - map memory regions in the dsp.
  *
  * @dir: direction of audio stream
  * @ac: audio client instanace
  * @phys: physical address that needs mapping.
  * @period_sz: audio period size
  * @periods: number of periods
+ * @state: optional output describing DSP ownership of the requested range
  *
  * Return: Will be an negative value on failure or zero on success
  */
-int q6asm_map_memory_regions(unsigned int dir, struct audio_client *ac,
-			     phys_addr_t phys,
-			     size_t period_sz, unsigned int periods)
+int q6asm_map_memory_regions_state(unsigned int dir, struct audio_client *ac,
+				   phys_addr_t phys, size_t period_sz,
+				   unsigned int periods, enum q6asm_memory_map_state *state)
 {
 	struct audio_buffer *buf;
 	unsigned long flags;
 	int cnt;
 	int rc;
 
+	if (state)
+		*state = Q6ASM_MEMORY_UNMAPPED;
 	if (dir >= ARRAY_SIZE(ac->port) || !periods || !period_sz)
 		return -EINVAL;
 
 	spin_lock_irqsave(&ac->lock, flags);
 	if (ac->port[dir].buf) {
 		rc = ac->port[dir].mem_map_handle ? 0 : -EBUSY;
+		if (state)
+			*state = rc ? Q6ASM_MEMORY_UNCONFIRMED : Q6ASM_MEMORY_MAPPED;
 		spin_unlock_irqrestore(&ac->lock, flags);
 		return rc;
 	}
@@ -542,13 +530,20 @@ int q6asm_map_memory_regions(unsigned int dir, struct audio_client *ac,
 
 	spin_unlock_irqrestore(&ac->lock, flags);
 
-	rc = __q6asm_memory_map_regions(ac, dir, period_sz, periods, 1);
+	rc = __q6asm_memory_map_regions(ac, dir, period_sz, periods, state);
 	if (rc < 0) {
 		dev_err(ac->dev, "Memory_map_regions failed\n");
 		q6asm_audio_client_free_buf(ac, &ac->port[dir]);
 	}
 
 	return rc;
+}
+EXPORT_SYMBOL_GPL(q6asm_map_memory_regions_state);
+
+int q6asm_map_memory_regions(unsigned int dir, struct audio_client *ac,
+			     phys_addr_t phys, size_t period_sz, unsigned int periods)
+{
+	return q6asm_map_memory_regions_state(dir, ac, phys, period_sz, periods, NULL);
 }
 EXPORT_SYMBOL_GPL(q6asm_map_memory_regions);
 
@@ -557,6 +552,7 @@ static void q6asm_audio_client_release(struct kref *ref)
 	struct audio_client *ac;
 	struct q6asm *a;
 	unsigned long flags;
+	int i;
 
 	ac = container_of(ref, struct audio_client, refcount);
 	a = ac->q6asm;
@@ -565,6 +561,8 @@ static void q6asm_audio_client_release(struct kref *ref)
 	a->session[ac->session] = NULL;
 	spin_unlock_irqrestore(&a->slock, flags);
 
+	for (i = 0; i < ARRAY_SIZE(ac->port); i++)
+		kfree(ac->port[i].buf);
 	kfree(ac);
 }
 
@@ -781,7 +779,10 @@ static bool q6asm_memory_response(struct audio_client *ac,
 		if (status == ADSP_EPENDING ||
 		    (!status && reply->opcode == ASM_CMD_SHARED_MEM_MAP_REGIONS))
 			return false;
-		reply->status = status ? -EINVAL : 0;
+		if (status == ADSP_EALREADY && reply->opcode == ASM_CMD_SHARED_MEM_MAP_REGIONS)
+			reply->status = -EALREADY;
+		else
+			reply->status = status ? -EINVAL : 0;
 		if (!status)
 			port->mem_map_handle = 0;
 		break;
