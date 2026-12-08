@@ -7,10 +7,16 @@
 #include <linux/bits.h>
 #include <linux/leds.h>
 #include <linux/led-class-flash.h>
+#include <linux/leds-qcom-flash.h>
+#include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/power/qcom_smb5.h>
+#include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/units.h>
 #include <media/v4l2-flash-led-class.h>
 
 /* registers definitions */
@@ -78,13 +84,38 @@
 
 /* thermal threshold constants */
 #define OTST_3CH_MIN_VAL		3
-#define OTST1_4CH_MIN_VAL		0
 #define OTST1_4CH_V0P1_MIN_VAL		3
-#define OTST2_4CH_MIN_VAL		0
 
-#define OTST1_MAX_CURRENT_MA		1000
-#define OTST2_MAX_CURRENT_MA		500
-#define OTST3_MAX_CURRENT_MA		200
+#define OTST1_MAX_CURRENT_UA		1000000
+#define OTST2_MAX_CURRENT_UA		500000
+#define OTST3_MAX_CURRENT_UA		200000
+
+/* PM8150L battery and boost limits from the OnePlus SM8150 flash data. */
+#define PM8150L_VPH_DROOP_CODE		5
+#define PM8150L_VPH_MARGIN_UV		50000
+#define PM8150L_VPH_MIN_UV		((25 + PM8150L_VPH_DROOP_CODE) * 100000 + \
+					 PM8150L_VPH_MARGIN_UV)
+#define PM8150L_BATTERY_OCP_UA		4500000
+#define PM8150L_BATTERY_MAX_OCV_UV	4500000
+#define PM8150L_FALLBACK_ESR_UOHM	200000
+#define PM8150L_FLASH_MAX_VIN_UV		3850000
+#define PM8150L_BOB_EFFICIENCY		900
+
+#define PM8150L_HDRM_REG			0x4d
+#define PM8150L_HDRM_325MV_100MV		0x84
+#define PM8150L_AUTO_HDRM_REG		0x50
+#define PM8150L_WARMUP_REG		0x51
+#define PM8150L_ISC_DELAY_REG		0x52
+#define PM8150L_THERM_RAMP_REG		0x55
+#define PM8150L_THERM_RAMP_BACK_UP	BIT(7)
+#define PM8150L_VPH_DROOP_REG		0x61
+#define PM8150L_VPH_DROOP_HYST		GENMASK(5, 4)
+#define PM8150L_VPH_DROOP_THRESH		GENMASK(2, 0)
+#define PM8150L_VPH_DEBOUNCE_REG		0x62
+#define PM8150L_FAULT_DETECT_REG		0x76
+#define PM8150L_VPH_DROOP_DETECT		BIT(2)
+#define PM8150L_OPEN_CIRCUIT_DETECT	BIT(1)
+#define PM8150L_SHORT_CIRCUIT_DETECT	BIT(0)
 
 enum hw_type {
 	QCOM_MVFLASH_3CH,
@@ -166,14 +197,20 @@ static const struct reg_field mvflash_4ch_regs[REG_MAX_COUNT] = {
 };
 
 struct qcom_flash_data {
+	struct regmap		*regmap;
 	struct v4l2_flash	**v4l2_flash;
+	struct power_supply	*battery;
+	const struct qcom_flash_pair *pair;
 	struct regmap_field     *r_fields[REG_MAX_COUNT];
 	struct mutex		lock;
 	enum hw_type		hw_type;
-	u32			total_ma;
+	u32			total_ua;
+	u32			therm_thrsh_reg;
+	u8			therm_thrsh[3];
 	u8			leds_count;
 	u8			max_channels;
 	u8			chan_en_bits;
+	u8			assigned_channels;
 	u8			revision;
 	u8			torch_clamp;
 };
@@ -181,13 +218,14 @@ struct qcom_flash_data {
 struct qcom_flash_led {
 	struct qcom_flash_data		*flash_data;
 	struct led_classdev_flash	flash;
-	u32				max_flash_current_ma;
+	u32				max_flash_current_ua;
 	u32				max_torch_current_ma;
 	u32				max_timeout_ms;
-	u32				flash_current_ma;
+	u32				flash_current_ua;
 	u32				flash_timeout_ms;
-	u32				current_in_use_ma;
-	u8				*chan_id;
+	u32				current_in_use_ua;
+	u8				chan_id[4];
+	u8				chan_mask;
 	u8				chan_count;
 	bool				enabled;
 };
@@ -195,168 +233,109 @@ struct qcom_flash_led {
 static int set_flash_module_en(struct qcom_flash_led *led, bool en)
 {
 	struct qcom_flash_data *flash_data = led->flash_data;
-	u8 led_mask = 0, enable;
-	int i, rc;
+	u8 chan_en_bits;
+	int rc;
 
-	for (i = 0; i < led->chan_count; i++)
-		led_mask |= BIT(led->chan_id[i]);
-
-	mutex_lock(&flash_data->lock);
+	chan_en_bits = flash_data->chan_en_bits;
 	if (en)
-		flash_data->chan_en_bits |= led_mask;
+		chan_en_bits |= led->chan_mask;
 	else
-		flash_data->chan_en_bits &= ~led_mask;
+		chan_en_bits &= ~led->chan_mask;
 
-	enable = !!flash_data->chan_en_bits;
-	rc = regmap_field_write(flash_data->r_fields[REG_MODULE_EN], enable);
-	if (rc)
-		dev_err(led->flash.led_cdev.dev, "write module_en failed, rc=%d\n", rc);
-	mutex_unlock(&flash_data->lock);
+	rc = regmap_field_write(flash_data->r_fields[REG_MODULE_EN], !!chan_en_bits);
+	if (!rc)
+		flash_data->chan_en_bits = chan_en_bits;
 
 	return rc;
 }
 
-static int update_allowed_flash_current(struct qcom_flash_led *led, u32 *current_ma, bool strobe)
+static int qcom_flash_thermal_limit(struct qcom_flash_data *flash_data, u32 *limit_ua)
 {
-	struct qcom_flash_data *flash_data = led->flash_data;
-	u32 therm_ma, avail_ma, thrsh[3], min_thrsh, sts;
-	int rc = 0;
+	bool three_chan = flash_data->hw_type == QCOM_MVFLASH_3CH;
+	u32 sts;
+	int i, rc, restore;
 
-	mutex_lock(&flash_data->lock);
-	/*
-	 * Put previously allocated current into allowed budget in either of these two cases:
-	 * 1) LED is disabled;
-	 * 2) LED is enabled repeatedly
-	 */
-	if (!strobe || led->current_in_use_ma != 0) {
-		if (flash_data->total_ma >= led->current_in_use_ma)
-			flash_data->total_ma -= led->current_in_use_ma;
-		else
-			flash_data->total_ma = 0;
+	/* Sample the thermal status at the lowest supported thresholds. */
+	if (three_chan) {
+		u8 min_thrsh[3];
 
-		led->current_in_use_ma = 0;
-		if (!strobe)
-			goto unlock;
+		for (i = 0; i < ARRAY_SIZE(min_thrsh); i++)
+			min_thrsh[i] = (flash_data->therm_thrsh[i] & ~GENMASK(2, 0)) |
+				       OTST_3CH_MIN_VAL;
+
+		rc = regmap_bulk_write(flash_data->regmap, flash_data->therm_thrsh_reg,
+				       min_thrsh, sizeof(min_thrsh));
+		if (!rc)
+			rc = regmap_field_read(flash_data->r_fields[REG_STATUS2], &sts);
+
+		restore = regmap_bulk_write(flash_data->regmap, flash_data->therm_thrsh_reg,
+					    flash_data->therm_thrsh,
+					    sizeof(flash_data->therm_thrsh));
+		if (!rc)
+			rc = restore;
+	} else {
+		for (i = 0; i < 2; i++) {
+			u32 min_thrsh = (i == 0 && flash_data->revision == FLASH_4CH_REVISION_V0P1) ?
+					OTST1_4CH_V0P1_MIN_VAL : 0;
+
+			rc = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH1 + i],
+						min_thrsh);
+			if (rc)
+				break;
+		}
+
+		if (!rc)
+			rc = regmap_field_read(flash_data->r_fields[REG_STATUS2], &sts);
+
+		for (i = 0; i < 2; i++) {
+			restore = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH1 + i],
+						     flash_data->therm_thrsh[i]);
+			if (!rc)
+				rc = restore;
+		}
 	}
-
-	/*
-	 * Cache the default thermal threshold settings, and set them to the lowest levels before
-	 * reading over-temp real time status. If over-temp has been triggered at the lowest
-	 * threshold, it's very likely that it would be triggered at a higher (default) threshold
-	 * when more flash current is requested. Prevent device from triggering over-temp condition
-	 * by limiting the flash current for the new request.
-	 */
-	rc = regmap_field_read(flash_data->r_fields[REG_THERM_THRSH1], &thrsh[0]);
-	if (rc < 0)
-		goto unlock;
-
-	rc = regmap_field_read(flash_data->r_fields[REG_THERM_THRSH2], &thrsh[1]);
-	if (rc < 0)
-		goto unlock;
-
-	if (flash_data->hw_type == QCOM_MVFLASH_3CH) {
-		rc = regmap_field_read(flash_data->r_fields[REG_THERM_THRSH3], &thrsh[2]);
-		if (rc < 0)
-			goto unlock;
-	}
-
-	min_thrsh = OTST_3CH_MIN_VAL;
-	if (flash_data->hw_type == QCOM_MVFLASH_4CH)
-		min_thrsh = (flash_data->revision == FLASH_4CH_REVISION_V0P1) ?
-			OTST1_4CH_V0P1_MIN_VAL : OTST1_4CH_MIN_VAL;
-
-	rc = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH1], min_thrsh);
-	if (rc < 0)
-		goto unlock;
-
-	if (flash_data->hw_type == QCOM_MVFLASH_4CH)
-		min_thrsh = OTST2_4CH_MIN_VAL;
-
-	/*
-	 * The default thermal threshold settings have been updated hence
-	 * restore them if any fault happens starting from here.
-	 */
-	rc = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH2], min_thrsh);
-	if (rc < 0)
-		goto restore;
-
-	if (flash_data->hw_type == QCOM_MVFLASH_3CH) {
-		rc = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH3], min_thrsh);
-		if (rc < 0)
-			goto restore;
-	}
-
-	/* Read thermal level status to get corresponding derating flash current */
-	rc = regmap_field_read(flash_data->r_fields[REG_STATUS2], &sts);
 	if (rc)
-		goto restore;
+		return rc;
 
-	therm_ma = FLASH_TOTAL_CURRENT_MAX_UA / 1000;
-	if (flash_data->hw_type == QCOM_MVFLASH_3CH) {
+	if (flash_data->battery &&
+	    (sts & (FLASH_STS_3CH_VPH_DROOP | FLASH_STS_3CH_BCL_IBAT |
+		    FLASH_STS_3CH_BOB_ILIM_S1 | FLASH_STS_3CH_BOB_ILIM_S2 |
+		    FLASH_STS_3CH_BOB_THM_OVERLOAD)))
+		return -EAGAIN;
+
+	*limit_ua = FLASH_TOTAL_CURRENT_MAX_UA;
+	if (three_chan) {
 		if (sts & FLASH_STS_3CH_OTST3)
-			therm_ma = OTST3_MAX_CURRENT_MA;
+			*limit_ua = OTST3_MAX_CURRENT_UA;
 		else if (sts & FLASH_STS_3CH_OTST2)
-			therm_ma = OTST2_MAX_CURRENT_MA;
+			*limit_ua = OTST2_MAX_CURRENT_UA;
 		else if (sts & FLASH_STS_3CH_OTST1)
-			therm_ma = OTST1_MAX_CURRENT_MA;
+			*limit_ua = OTST1_MAX_CURRENT_UA;
 	} else {
 		if (sts & FLASH_STS_4CH_OTST2)
-			therm_ma = OTST2_MAX_CURRENT_MA;
+			*limit_ua = OTST2_MAX_CURRENT_UA;
 		else if (sts & FLASH_STS_4CH_OTST1)
-			therm_ma = OTST1_MAX_CURRENT_MA;
+			*limit_ua = OTST1_MAX_CURRENT_UA;
 	}
 
-	/* Calculate the allowed flash current for the request */
-	if (therm_ma <= flash_data->total_ma)
-		avail_ma = 0;
-	else
-		avail_ma = therm_ma - flash_data->total_ma;
-
-	*current_ma = min_t(u32, *current_ma, avail_ma);
-	led->current_in_use_ma = *current_ma;
-	flash_data->total_ma += led->current_in_use_ma;
-
-	dev_dbg(led->flash.led_cdev.dev, "allowed flash current: %dmA, total current: %dmA\n",
-					led->current_in_use_ma, flash_data->total_ma);
-
-restore:
-	/* Restore to default thermal threshold settings */
-	rc = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH1], thrsh[0]);
-	if (rc < 0)
-		goto unlock;
-
-	rc = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH2], thrsh[1]);
-	if (rc < 0)
-		goto unlock;
-
-	if (flash_data->hw_type == QCOM_MVFLASH_3CH)
-		rc = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH3], thrsh[2]);
-
-unlock:
-	mutex_unlock(&flash_data->lock);
-	return rc;
+	return 0;
 }
 
-static int set_flash_current(struct qcom_flash_led *led, u32 current_ma, enum led_mode mode)
+static int set_flash_current(struct qcom_flash_led *led, u32 current_ua, enum led_mode mode)
 {
 	struct qcom_flash_data *flash_data = led->flash_data;
-	u32 itarg_ua, ires_ua;
-	u8 shift, ires_mask = 0, ires_val = 0, chan_id;
+	u32 ires_ua;
+	u8 shift, ires_mask = 0, ires_val = 0, chan_id, itarget;
 	int i, rc;
 
 	/*
 	 * Split the current across the channels and set the
 	 * IRESOLUTION and ITARGET registers accordingly.
 	 */
-	itarg_ua = (current_ma * UA_PER_MA) / led->chan_count + 1;
-	ires_ua = (mode == FLASH_MODE) ? FLASH_IRES_UA : TORCH_IRES_UA;
+	ires_ua = mode == FLASH_MODE ? FLASH_IRES_UA : TORCH_IRES_UA;
+	itarget = current_ua / (led->chan_count * ires_ua) - 1;
 
 	for (i = 0; i < led->chan_count; i++) {
-		u8 itarget = 0;
-
-		if (itarg_ua > ires_ua)
-			itarget = itarg_ua / ires_ua - 1;
-
 		chan_id = led->chan_id[i];
 
 		rc = regmap_fields_write(flash_data->r_fields[REG_ITARGET], chan_id, itarget);
@@ -388,22 +367,18 @@ static int set_flash_current(struct qcom_flash_led *led, u32 current_ma, enum le
 static int set_flash_timeout(struct qcom_flash_led *led, u32 timeout_ms)
 {
 	struct qcom_flash_data *flash_data = led->flash_data;
-	u8 timer, chan_id;
+	u8 timer = 0;
 	int rc, i;
 
-	/* set SAFETY_TIMER for all the channels connected to the same LED */
-	timeout_ms = min_t(u32, timeout_ms, led->max_timeout_ms);
+	timeout_ms = min(timeout_ms, led->max_timeout_ms);
+	/* Code zero selects the first 10 ms interval. */
+	if (timeout_ms)
+		timer = FLASH_TIMER_EN_BIT |
+			FIELD_PREP(FLASH_TIMER_VAL_MASK, timeout_ms / FLASH_TIMER_STEP_MS - 1);
 
 	for (i = 0; i < led->chan_count; i++) {
-		chan_id = led->chan_id[i];
-
-		timer = timeout_ms / FLASH_TIMER_STEP_MS;
-		timer = clamp_t(u8, timer, 0, FLASH_TIMER_VAL_MASK);
-
-		if (timeout_ms)
-			timer |= FLASH_TIMER_EN_BIT;
-
-		rc = regmap_fields_write(flash_data->r_fields[REG_CHAN_TIMER], chan_id, timer);
+		rc = regmap_fields_write(flash_data->r_fields[REG_CHAN_TIMER],
+					 led->chan_id[i], timer);
 		if (rc)
 			return rc;
 	}
@@ -411,41 +386,191 @@ static int set_flash_timeout(struct qcom_flash_led *led, u32 timeout_ms)
 	return 0;
 }
 
-static int set_flash_strobe(struct qcom_flash_led *led, enum led_strobe strobe, bool state)
+static int qcom_flash_disable(struct qcom_flash_led *led)
 {
 	struct qcom_flash_data *flash_data = led->flash_data;
-	u8 strobe_sel, chan_en, chan_id, chan_mask = 0;
-	int rc, i;
+	int rc;
 
-	/* Set SW strobe config for all channels connected to the LED */
-	for (i = 0; i < led->chan_count; i++) {
-		chan_id = led->chan_id[i];
+	if (!led->enabled && !led->current_in_use_ua &&
+	    !(flash_data->chan_en_bits & led->chan_mask))
+		return 0;
 
-		if (strobe == SW_STROBE)
-			strobe_sel = FIELD_PREP(FLASH_STROBE_HW_SW_SEL_BIT, SW_STROBE_VAL);
-		else
-			strobe_sel = FIELD_PREP(FLASH_STROBE_HW_SW_SEL_BIT, HW_STROBE_VAL);
-
-		strobe_sel |=
-			FIELD_PREP(FLASH_HW_STROBE_TRIGGER_SEL_BIT, STROBE_LEVEL_TRIGGER_VAL) |
-			FIELD_PREP(FLASH_STROBE_POLARITY_BIT, STROBE_ACTIVE_HIGH_VAL);
-
-		rc = regmap_fields_write(
-				flash_data->r_fields[REG_CHAN_STROBE], chan_id, strobe_sel);
-		if (rc)
-			return rc;
-
-		chan_mask |= BIT(chan_id);
-	}
-
-	/* Enable/disable flash channels */
-	chan_en = state ? chan_mask : 0;
-	rc = regmap_field_update_bits(flash_data->r_fields[REG_CHAN_EN], chan_mask, chan_en);
+	rc = regmap_field_update_bits(flash_data->r_fields[REG_CHAN_EN], led->chan_mask, 0);
 	if (rc)
 		return rc;
 
-	led->enabled = state;
+	led->enabled = false;
+	flash_data->total_ua -= led->current_in_use_ua;
+	led->current_in_use_ua = 0;
+	return set_flash_module_en(led, false);
+}
+
+static int qcom_flash_enable(struct qcom_flash_led *led, enum led_strobe strobe)
+{
+	struct qcom_flash_data *flash_data = led->flash_data;
+	u8 strobe_sel;
+	int rc, i;
+
+	strobe_sel = FIELD_PREP(FLASH_STROBE_HW_SW_SEL_BIT,
+				strobe == SW_STROBE ? SW_STROBE_VAL : HW_STROBE_VAL) |
+		     FIELD_PREP(FLASH_HW_STROBE_TRIGGER_SEL_BIT, STROBE_LEVEL_TRIGGER_VAL) |
+		     FIELD_PREP(FLASH_STROBE_POLARITY_BIT, STROBE_ACTIVE_HIGH_VAL);
+
+	for (i = 0; i < led->chan_count; i++) {
+		rc = regmap_fields_write(flash_data->r_fields[REG_CHAN_STROBE],
+					 led->chan_id[i], strobe_sel);
+		if (rc)
+			return rc;
+	}
+
+	led->enabled = true;
+	return regmap_field_update_bits(flash_data->r_fields[REG_CHAN_EN],
+					led->chan_mask, led->chan_mask);
+}
+
+static u32 pm8150l_flash_battery_limit(int ocv_uv, int resistance_uohm, int current_ua)
+{
+	s64 discharge_limit_ua, spare_ua;
+	u32 vph_uv;
+	u64 power;
+
+	if (ocv_uv <= PM8150L_VPH_MIN_UV || ocv_uv > PM8150L_BATTERY_MAX_OCV_UV ||
+	    resistance_uohm <= 0)
+		return 0;
+
+	discharge_limit_ua = div_s64((s64)(ocv_uv - PM8150L_VPH_MIN_UV) * MICRO, resistance_uohm);
+	if (discharge_limit_ua <= PM8150L_BATTERY_OCP_UA) {
+		vph_uv = PM8150L_VPH_MIN_UV;
+	} else {
+		discharge_limit_ua = PM8150L_BATTERY_OCP_UA;
+		vph_uv = ocv_uv - div_s64(discharge_limit_ua * resistance_uohm, MICRO);
+	}
+
+	/* Negative power_supply current is discharge. Ignore charge headroom. */
+	spare_ua = discharge_limit_ua + min(current_ua, 0);
+	if (spare_ua <= 0)
+		return 0;
+
+	power = (u64)spare_ua * vph_uv * PM8150L_BOB_EFFICIENCY;
+	return min_t(u64, div64_u64(power, (u64)PM8150L_FLASH_MAX_VIN_UV * PERMILLE),
+		     FLASH_TOTAL_CURRENT_MAX_UA);
+}
+
+static bool qcom_flash_telemetry_missing(int rc)
+{
+	return rc == -ENODATA || rc == -EOPNOTSUPP || rc == -EINVAL;
+}
+
+static int qcom_flash_limit_by_battery(struct power_supply *battery, u32 *limit_ua)
+{
+	union power_supply_propval present, ocv, resistance, current_ua;
+	u32 battery_limit_ua;
+	int rc;
+
+	rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_PRESENT, &present);
+	if (rc || present.intval != 1)
+		return rc ?: -ENODATA;
+
+	rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_INTERNAL_RESISTANCE, &resistance);
+	if (!rc)
+		rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_VOLTAGE_OCV, &ocv);
+	if (rc) {
+		if (!qcom_flash_telemetry_missing(rc))
+			return rc;
+		rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_VOLTAGE_NOW, &ocv);
+		if (rc)
+			return qcom_flash_telemetry_missing(rc) ? 0 : rc;
+		ocv.intval = min(ocv.intval, PM8150L_BATTERY_MAX_OCV_UV);
+		resistance.intval = PM8150L_FALLBACK_ESR_UOHM;
+	}
+
+	rc = qcom_smb5_read_live_battery_current(battery, &current_ua);
+	if (rc) {
+		if (!qcom_flash_telemetry_missing(rc))
+			return rc;
+		rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_CURRENT_NOW, &current_ua);
+		if (rc) {
+			if (!qcom_flash_telemetry_missing(rc))
+				return rc;
+			current_ua.intval = 0;
+		}
+	}
+
+	battery_limit_ua = pm8150l_flash_battery_limit(ocv.intval, resistance.intval,
+						       current_ua.intval);
+	*limit_ua = min(*limit_ua, battery_limit_ua);
 	return 0;
+}
+
+static int qcom_flash_output_limit(struct qcom_flash_data *flash_data, u32 *limit_ua)
+{
+	int rc;
+
+	rc = qcom_flash_thermal_limit(flash_data, limit_ua);
+	if (rc)
+		return rc;
+
+	if (IS_REACHABLE(CONFIG_CHARGER_QCOM_SMB2) && flash_data->battery)
+		return qcom_flash_limit_by_battery(flash_data->battery, limit_ua);
+
+	return 0;
+}
+
+static int qcom_flash_set_output_locked(struct qcom_flash_led *led, enum led_mode mode,
+					enum led_strobe strobe, u32 current_ua, u32 timeout_ms)
+{
+	struct qcom_flash_data *flash_data = led->flash_data;
+	u32 step = (mode == FLASH_MODE ? FLASH_IRES_UA : TORCH_IRES_UA) * led->chan_count;
+	u32 limit_ua;
+	int rc;
+
+	lockdep_assert_held(&flash_data->lock);
+	rc = qcom_flash_disable(led);
+	if (rc || !current_ua)
+		return rc;
+	if (flash_data->battery && strobe == HW_STROBE)
+		return -EOPNOTSUPP;
+
+	rc = qcom_flash_output_limit(flash_data, &limit_ua);
+	if (rc)
+		return rc;
+
+	if (limit_ua <= flash_data->total_ua)
+		return -EAGAIN;
+	current_ua = min(max(current_ua, step), limit_ua - flash_data->total_ua);
+	current_ua = rounddown(current_ua, step);
+	if (!current_ua)
+		return -EAGAIN;
+
+	rc = set_flash_current(led, current_ua, mode);
+	if (rc)
+		return rc;
+	rc = set_flash_timeout(led, timeout_ms);
+	if (rc)
+		return rc;
+
+	rc = set_flash_module_en(led, true);
+	if (!rc) {
+		led->current_in_use_ua = current_ua;
+		flash_data->total_ua += current_ua;
+		rc = qcom_flash_enable(led, strobe);
+	}
+	if (rc)
+		qcom_flash_disable(led);
+
+	return rc;
+}
+
+static int qcom_flash_set_output(struct qcom_flash_led *led, enum led_mode mode,
+				 enum led_strobe strobe, u32 current_ua, u32 timeout_ms)
+{
+	struct qcom_flash_data *flash_data = led->flash_data;
+
+	guard(mutex)(&flash_data->lock);
+	if (flash_data->pair)
+		return -EBUSY;
+
+	return qcom_flash_set_output_locked(led, mode, strobe, current_ua, timeout_ms);
 }
 
 static inline struct qcom_flash_led *flcdev_to_qcom_fled(struct led_classdev_flash *flcdev)
@@ -457,7 +582,7 @@ static int qcom_flash_brightness_set(struct led_classdev_flash *fled_cdev, u32 b
 {
 	struct qcom_flash_led *led = flcdev_to_qcom_fled(fled_cdev);
 
-	led->flash_current_ma = min_t(u32, led->max_flash_current_ma, brightness / UA_PER_MA);
+	WRITE_ONCE(led->flash_current_ua, min(led->max_flash_current_ua, brightness));
 	return 0;
 }
 
@@ -465,42 +590,24 @@ static int qcom_flash_timeout_set(struct led_classdev_flash *fled_cdev, u32 time
 {
 	struct qcom_flash_led *led = flcdev_to_qcom_fled(fled_cdev);
 
-	led->flash_timeout_ms = timeout / USEC_PER_MSEC;
+	WRITE_ONCE(led->flash_timeout_ms, timeout / USEC_PER_MSEC);
 	return 0;
 }
 
 static int qcom_flash_strobe_set(struct led_classdev_flash *fled_cdev, bool state)
 {
 	struct qcom_flash_led *led = flcdev_to_qcom_fled(fled_cdev);
-	int rc;
+	u32 current_ua = state ? READ_ONCE(led->flash_current_ua) : 0;
 
-	rc = set_flash_strobe(led, SW_STROBE, false);
-	if (rc)
-		return rc;
-
-	rc = update_allowed_flash_current(led, &led->flash_current_ma, state);
-	if (rc < 0)
-		return rc;
-
-	rc = set_flash_current(led, led->flash_current_ma, FLASH_MODE);
-	if (rc)
-		return rc;
-
-	rc = set_flash_timeout(led, led->flash_timeout_ms);
-	if (rc)
-		return rc;
-
-	rc = set_flash_module_en(led, state);
-	if (rc)
-		return rc;
-
-	return set_flash_strobe(led, SW_STROBE, state);
+	return qcom_flash_set_output(led, FLASH_MODE, SW_STROBE, current_ua,
+				     READ_ONCE(led->flash_timeout_ms));
 }
 
 static int qcom_flash_strobe_get(struct led_classdev_flash *fled_cdev, bool *state)
 {
 	struct qcom_flash_led *led = flcdev_to_qcom_fled(fled_cdev);
 
+	guard(mutex)(&led->flash_data->lock);
 	*state = led->enabled;
 	return 0;
 }
@@ -586,36 +693,9 @@ static int qcom_flash_led_brightness_set(struct led_classdev *led_cdev,
 {
 	struct led_classdev_flash *fled_cdev = lcdev_to_flcdev(led_cdev);
 	struct qcom_flash_led *led = flcdev_to_qcom_fled(fled_cdev);
-	u32 current_ma = brightness * led->max_torch_current_ma / LED_FULL;
-	bool enable = !!brightness;
-	int rc;
+	u32 current_ua = brightness * led->max_torch_current_ma * UA_PER_MA / LED_FULL;
 
-	rc = set_flash_strobe(led, SW_STROBE, false);
-	if (rc)
-		return rc;
-
-	rc = set_flash_module_en(led, false);
-	if (rc)
-		return rc;
-
-	rc = update_allowed_flash_current(led, &current_ma, enable);
-	if (rc < 0)
-		return rc;
-
-	rc = set_flash_current(led, current_ma, TORCH_MODE);
-	if (rc)
-		return rc;
-
-	/* Disable flash timeout for torch LED */
-	rc = set_flash_timeout(led, 0);
-	if (rc)
-		return rc;
-
-	rc = set_flash_module_en(led, enable);
-	if (rc)
-		return rc;
-
-	return set_flash_strobe(led, SW_STROBE, enable);
+	return qcom_flash_set_output(led, TORCH_MODE, SW_STROBE, current_ua, 0);
 }
 
 static const struct led_flash_ops qcom_flash_ops = {
@@ -626,21 +706,126 @@ static const struct led_flash_ops qcom_flash_ops = {
 	.fault_get = qcom_flash_fault_get,
 };
 
-#if IS_ENABLED(CONFIG_V4L2_FLASH_LED_CLASS)
-static int qcom_flash_external_strobe_set(struct v4l2_flash *v4l2_flash, bool enable)
+/* A validated pair contains both flash LED devices of a guarded controller. */
+int qcom_flash_pair_get_limits(const struct qcom_flash_pair *pair, u32 torch_ma[2])
 {
-	struct led_classdev_flash *fled_cdev = v4l2_flash->fled_cdev;
-	struct qcom_flash_led *led = flcdev_to_qcom_fled(fled_cdev);
+	struct qcom_flash_led *first, *second;
+
+	if (!pair->leds[0] || !pair->leds[1] || pair->leds[0] == pair->leds[1] ||
+	    pair->leds[0]->ops != &qcom_flash_ops || pair->leds[1]->ops != &qcom_flash_ops)
+		return -EINVAL;
+
+	first = flcdev_to_qcom_fled(pair->leds[0]);
+	second = flcdev_to_qcom_fled(pair->leds[1]);
+	if (first->flash_data != second->flash_data || first->flash_data->leds_count != 2 ||
+	    !first->flash_data->battery)
+		return -EINVAL;
+
+	torch_ma[0] = first->max_torch_current_ma;
+	torch_ma[1] = second->max_torch_current_ma;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_flash_pair_get_limits);
+
+int qcom_flash_pair_acquire(const struct qcom_flash_pair *pair)
+{
+	struct qcom_flash_data *flash_data = flcdev_to_qcom_fled(pair->leds[0])->flash_data;
+
+	guard(mutex)(&flash_data->lock);
+	if (flash_data->pair || flash_data->total_ua)
+		return -EBUSY;
+
+	flash_data->pair = pair;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_flash_pair_acquire);
+
+static int qcom_flash_pair_disable(const struct qcom_flash_pair *pair)
+{
+	int rc, second;
+
+	rc = qcom_flash_disable(flcdev_to_qcom_fled(pair->leds[0]));
+	second = qcom_flash_disable(flcdev_to_qcom_fled(pair->leds[1]));
+
+	return rc ?: second;
+}
+
+int qcom_flash_pair_release(const struct qcom_flash_pair *pair)
+{
+	struct qcom_flash_data *flash_data = flcdev_to_qcom_fled(pair->leds[0])->flash_data;
 	int rc;
 
-	rc = set_flash_module_en(led, enable);
+	guard(mutex)(&flash_data->lock);
+	if (flash_data->pair != pair)
+		return -EACCES;
+
+	rc = qcom_flash_pair_disable(pair);
+	flash_data->pair = NULL;
+
+	return rc;
+}
+EXPORT_SYMBOL_GPL(qcom_flash_pair_release);
+
+int qcom_flash_pair_available(const struct qcom_flash_pair *pair, u32 *current_ua)
+{
+	struct qcom_flash_data *flash_data = flcdev_to_qcom_fled(pair->leds[0])->flash_data;
+	int rc;
+
+	guard(mutex)(&flash_data->lock);
+	if (flash_data->pair != pair)
+		return -EACCES;
+
+	rc = qcom_flash_output_limit(flash_data, current_ua);
+	if (!rc)
+		*current_ua -= min(*current_ua, flash_data->total_ua);
+
+	return rc;
+}
+EXPORT_SYMBOL_GPL(qcom_flash_pair_available);
+
+int qcom_flash_pair_set(const struct qcom_flash_pair *pair, bool flash, const u32 current_ma[2])
+{
+	struct qcom_flash_data *flash_data = flcdev_to_qcom_fled(pair->leds[0])->flash_data;
+	unsigned int i;
+	int rc;
+
+	guard(mutex)(&flash_data->lock);
+	if (flash_data->pair != pair)
+		return -EACCES;
+
+	rc = qcom_flash_pair_disable(pair);
 	if (rc)
 		return rc;
 
-	if (enable)
-		return set_flash_strobe(led, HW_STROBE, true);
-	else
-		return set_flash_strobe(led, SW_STROBE, false);
+	for (i = 0; i < ARRAY_SIZE(pair->leds); i++) {
+		struct qcom_flash_led *led = flcdev_to_qcom_fled(pair->leds[i]);
+		u32 limit_ua = flash ? led->max_flash_current_ua :
+				       led->max_torch_current_ma * UA_PER_MA;
+		u32 current_ua = min(current_ma[i], limit_ua / UA_PER_MA) * UA_PER_MA;
+
+		if (!current_ua)
+			continue;
+		rc = qcom_flash_set_output_locked(led, flash ? FLASH_MODE : TORCH_MODE, SW_STROBE,
+						  current_ua, flash ? led->max_timeout_ms : 0);
+		if (rc) {
+			qcom_flash_pair_disable(pair);
+			return rc;
+		}
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_flash_pair_set);
+
+#if IS_ENABLED(CONFIG_V4L2_FLASH_LED_CLASS)
+static int qcom_flash_external_strobe_set(struct v4l2_flash *v4l2_flash, bool enable)
+{
+	struct qcom_flash_led *led = flcdev_to_qcom_fled(v4l2_flash->fled_cdev);
+	u32 current_ua = enable ? READ_ONCE(led->flash_current_ua) : 0;
+
+	return qcom_flash_set_output(led, FLASH_MODE, HW_STROBE, current_ua,
+				     READ_ONCE(led->flash_timeout_ms));
 }
 
 static enum led_brightness
@@ -690,7 +875,7 @@ qcom_flash_v4l2_init(struct device *dev, struct qcom_flash_led *led, struct fwno
 	strscpy(v4l2_cfg.dev_name, led->flash.led_cdev.dev->kobj.name,
 					sizeof(v4l2_cfg.dev_name));
 
-	v4l2_cfg.has_external_strobe = true;
+	v4l2_cfg.has_external_strobe = !flash_data->battery;
 	v4l2_cfg.flash_faults = LED_FAULT_INPUT_VOLTAGE |
 				LED_FAULT_OVER_CURRENT |
 				LED_FAULT_SHORT_CIRCUIT |
@@ -720,7 +905,7 @@ static int qcom_flash_register_led_device(struct device *dev,
 	struct led_classdev_flash *flash = &led->flash;
 	struct led_flash_setting *brightness, *timeout;
 	u32 current_ua, timeout_us;
-	u32 channels[4];
+	u32 channels[ARRAY_SIZE(led->chan_id)];
 	int i, rc, count;
 	u8 torch_clamp;
 
@@ -743,9 +928,6 @@ static int qcom_flash_register_led_device(struct device *dev,
 	}
 
 	led->chan_count = count;
-	led->chan_id = devm_kcalloc(dev, count, sizeof(u8), GFP_KERNEL);
-	if (!led->chan_id)
-		return -ENOMEM;
 
 	for (i = 0; i < count; i++) {
 		if ((channels[i] == 0) || (channels[i] > flash_data->max_channels)) {
@@ -754,8 +936,12 @@ static int qcom_flash_register_led_device(struct device *dev,
 			return -EINVAL;
 		}
 
-		/* Make chan_id indexing from 0 */
 		led->chan_id[i] = channels[i] - 1;
+		if (flash_data->assigned_channels & BIT(led->chan_id[i]))
+			return dev_err_probe(dev, -EINVAL, "Duplicate flash LED channel\n");
+
+		led->chan_mask |= BIT(led->chan_id[i]);
+		flash_data->assigned_channels |= BIT(led->chan_id[i]);
 	}
 
 	rc = fwnode_property_read_u32(node, "led-max-microamp", &current_ua);
@@ -764,10 +950,8 @@ static int qcom_flash_register_led_device(struct device *dev,
 		return rc;
 	}
 
-	if (current_ua == 0) {
-		dev_err(dev, "led-max-microamp shouldn't be 0\n");
-		return -EINVAL;
-	}
+	if (current_ua < TORCH_IRES_UA * led->chan_count)
+		return dev_err_probe(dev, -EINVAL, "Torch current below hardware minimum\n");
 
 	current_ua = min_t(u32, current_ua, TORCH_CURRENT_MAX_UA * led->chan_count);
 	led->max_torch_current_ma = current_ua / UA_PER_MA;
@@ -788,6 +972,10 @@ static int qcom_flash_register_led_device(struct device *dev,
 			return rc;
 		}
 
+		if (current_ua < FLASH_IRES_UA * led->chan_count)
+			return dev_err_probe(dev, -EINVAL,
+					     "Flash current below hardware minimum\n");
+
 		current_ua = min_t(u32, current_ua, FLASH_CURRENT_MAX_UA * led->chan_count);
 		current_ua = min_t(u32, current_ua, FLASH_TOTAL_CURRENT_MAX_UA);
 
@@ -797,8 +985,8 @@ static int qcom_flash_register_led_device(struct device *dev,
 		brightness->max = current_ua;
 		brightness->val = min_t(u32, current_ua, FLASH_CURRENT_DEFAULT_UA);
 
-		led->max_flash_current_ma = current_ua / UA_PER_MA;
-		led->flash_current_ma = brightness->val / UA_PER_MA;
+		led->max_flash_current_ua = current_ua;
+		led->flash_current_ua = brightness->val;
 
 		rc = fwnode_property_read_u32(node, "flash-max-timeout-us", &timeout_us);
 		if (rc < 0) {
@@ -806,6 +994,9 @@ static int qcom_flash_register_led_device(struct device *dev,
 					rc);
 			return rc;
 		}
+		if (timeout_us < FLASH_TIMEOUT_STEP_US)
+			return dev_err_probe(dev, -EINVAL,
+					     "Flash timeout below hardware minimum\n");
 
 		timeout_us = min_t(u32, timeout_us, FLASH_TIMEOUT_MAX_US);
 
@@ -835,13 +1026,111 @@ static int qcom_flash_register_led_device(struct device *dev,
 	return qcom_flash_v4l2_init(dev, led, node);
 }
 
+static void qcom_flash_put_battery(void *data)
+{
+	power_supply_put(data);
+}
+
+struct qcom_flash_battery_match {
+	struct fwnode_handle *node;
+	struct power_supply *battery;
+};
+
+static int qcom_flash_match_battery(struct power_supply *psy, void *data)
+{
+	struct qcom_flash_battery_match *match = data;
+	struct power_supply *battery;
+
+	if (psy->desc->type != POWER_SUPPLY_TYPE_BATTERY || !psy->dev.parent ||
+	    dev_fwnode(psy->dev.parent) != match->node)
+		return 0;
+	if (match->battery)
+		return -EINVAL;
+
+	battery = power_supply_get_by_name(psy->desc->name);
+	if (battery != psy) {
+		if (battery)
+			power_supply_put(battery);
+		return -EPROBE_DEFER;
+	}
+
+	match->battery = battery;
+	return 0;
+}
+
+static int qcom_flash_find_battery(struct device *dev, struct qcom_flash_data *flash_data)
+{
+	struct qcom_flash_battery_match match = {};
+	struct power_supply *battery;
+	int ret;
+
+	match.node = fwnode_find_reference(dev_fwnode(dev), "power-supplies", 0);
+	if (IS_ERR(match.node))
+		return -ENODEV;
+
+	ret = power_supply_for_each_psy(&match, qcom_flash_match_battery);
+	fwnode_handle_put(match.node);
+	battery = match.battery;
+	if (ret) {
+		if (battery)
+			power_supply_put(battery);
+		return ret;
+	}
+	if (!battery)
+		return -EPROBE_DEFER;
+
+	if (!device_link_add(dev, battery->dev.parent, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+		power_supply_put(battery);
+		return -EINVAL;
+	}
+
+	ret = devm_add_action_or_reset(dev, qcom_flash_put_battery, battery);
+	if (!ret)
+		flash_data->battery = battery;
+	return ret;
+}
+
+static int pm8150l_flash_init(struct regmap *regmap, u32 base)
+{
+	static const struct {
+		u8 reg;
+		u8 mask;
+		u8 value;
+	} settings[] = {
+		{ PM8150L_HDRM_REG, U8_MAX, PM8150L_HDRM_325MV_100MV },
+		{ PM8150L_HDRM_REG + 1, U8_MAX, PM8150L_HDRM_325MV_100MV },
+		{ PM8150L_HDRM_REG + 2, U8_MAX, PM8150L_HDRM_325MV_100MV },
+		{ PM8150L_AUTO_HDRM_REG, GENMASK(2, 0), GENMASK(2, 0) },
+		{ PM8150L_WARMUP_REG, GENMASK(1, 0), 2 },
+		{ PM8150L_ISC_DELAY_REG, GENMASK(1, 0), 3 },
+		{ PM8150L_THERM_RAMP_REG, PM8150L_THERM_RAMP_BACK_UP, PM8150L_THERM_RAMP_BACK_UP },
+		{ PM8150L_VPH_DROOP_REG, PM8150L_VPH_DROOP_HYST | PM8150L_VPH_DROOP_THRESH,
+		  FIELD_PREP_CONST(PM8150L_VPH_DROOP_HYST, 2) |
+		  FIELD_PREP_CONST(PM8150L_VPH_DROOP_THRESH, PM8150L_VPH_DROOP_CODE) },
+		{ PM8150L_VPH_DEBOUNCE_REG, GENMASK(1, 0), 2 },
+		{ PM8150L_FAULT_DETECT_REG, GENMASK(2, 0), PM8150L_VPH_DROOP_DETECT |
+		  PM8150L_OPEN_CIRCUIT_DETECT | PM8150L_SHORT_CIRCUIT_DETECT },
+	};
+	int i, rc;
+
+	for (i = 0; i < ARRAY_SIZE(settings); i++) {
+		rc = regmap_update_bits(regmap, base + settings[i].reg,
+					settings[i].mask, settings[i].value);
+		if (rc)
+			return rc;
+	}
+
+	return 0;
+}
+
 static int qcom_flash_led_probe(struct platform_device *pdev)
 {
 	struct qcom_flash_data *flash_data;
 	struct qcom_flash_led *led;
 	struct device *dev = &pdev->dev;
 	struct regmap *regmap;
-	struct reg_field *regs;
+	struct reg_field regs[REG_MAX_COUNT];
+	const struct reg_field *reg_template;
 	int count, i, rc;
 	u32 val, reg_base;
 
@@ -854,6 +1143,7 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 		dev_err(dev, "Failed to get parent regmap\n");
 		return -EINVAL;
 	}
+	flash_data->regmap = regmap;
 
 	rc = fwnode_property_read_u32(dev->fwnode, "reg", &reg_base);
 	if (rc < 0) {
@@ -878,27 +1168,29 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 		return rc;
 	}
 
+	if (device_property_present(dev, "power-supplies")) {
+		if (!IS_REACHABLE(CONFIG_CHARGER_QCOM_SMB2) ||
+		    val != FLASH_SUBTYPE_3CH_PM8150_VAL ||
+		    !device_is_compatible(dev, "qcom,pm8150l-flash-led"))
+			return -EOPNOTSUPP;
+
+		rc = qcom_flash_find_battery(dev, flash_data);
+		if (rc)
+			return dev_err_probe(dev, rc, "Cannot acquire flash battery supply\n");
+	}
+
 	if (val == FLASH_SUBTYPE_3CH_PM8150_VAL) {
 		flash_data->hw_type = QCOM_MVFLASH_3CH;
 		flash_data->max_channels = 3;
-		regs = devm_kmemdup(dev, mvflash_3ch_regs, sizeof(mvflash_3ch_regs),
-				    GFP_KERNEL);
-		if (!regs)
-			return -ENOMEM;
+		reg_template = mvflash_3ch_regs;
 	} else if (val == FLASH_SUBTYPE_3CH_PMI8998_VAL) {
 		flash_data->hw_type = QCOM_MVFLASH_3CH;
 		flash_data->max_channels = 3;
-		regs = devm_kmemdup(dev, mvflash_3ch_pmi8998_regs,
-				    sizeof(mvflash_3ch_pmi8998_regs), GFP_KERNEL);
-		if (!regs)
-			return -ENOMEM;
+		reg_template = mvflash_3ch_pmi8998_regs;
 	} else if (val == FLASH_SUBTYPE_4CH_VAL) {
 		flash_data->hw_type = QCOM_MVFLASH_4CH;
 		flash_data->max_channels = 4;
-		regs = devm_kmemdup(dev, mvflash_4ch_regs, sizeof(mvflash_4ch_regs),
-				    GFP_KERNEL);
-		if (!regs)
-			return -ENOMEM;
+		reg_template = mvflash_4ch_regs;
 
 		rc = regmap_read(regmap, reg_base + FLASH_REVISION_REG, &val);
 		if (rc < 0) {
@@ -912,6 +1204,7 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
+	memcpy(regs, reg_template, sizeof(regs));
 	for (i = 0; i < REG_MAX_COUNT; i++)
 		regs[i].reg += reg_base;
 
@@ -920,10 +1213,38 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 		dev_err(dev, "Failed to allocate regmap field, rc=%d\n", rc);
 		return rc;
 	}
-	devm_kfree(dev, regs); /* devm_regmap_field_bulk_alloc() makes copies */
+
+	if (flash_data->battery) {
+		rc = regmap_field_write(flash_data->r_fields[REG_CHAN_EN], 0);
+		if (rc)
+			return rc;
+		rc = regmap_field_write(flash_data->r_fields[REG_MODULE_EN], 0);
+		if (rc)
+			return rc;
+		rc = pm8150l_flash_init(regmap, reg_base);
+		if (rc)
+			return dev_err_probe(dev, rc, "Cannot set PM8150L flash protections\n");
+	}
+
+	if (flash_data->hw_type == QCOM_MVFLASH_3CH) {
+		flash_data->therm_thrsh_reg = regs[REG_THERM_THRSH1].reg;
+		rc = regmap_bulk_read(regmap, flash_data->therm_thrsh_reg,
+				      flash_data->therm_thrsh, sizeof(flash_data->therm_thrsh));
+		if (rc < 0)
+			return dev_err_probe(dev, rc, "Failed to read thermal thresholds\n");
+	} else {
+		for (i = 0; i < 2; i++) {
+			rc = regmap_field_read(flash_data->r_fields[REG_THERM_THRSH1 + i], &val);
+			if (rc < 0)
+				return dev_err_probe(dev, rc, "Failed to read thermal threshold\n");
+			flash_data->therm_thrsh[i] = val;
+		}
+	}
 
 	platform_set_drvdata(pdev, flash_data);
-	mutex_init(&flash_data->lock);
+	rc = devm_mutex_init(dev, &flash_data->lock);
+	if (rc)
+		return rc;
 
 	count = device_get_child_node_count(dev);
 	if (count == 0 || count > flash_data->max_channels) {
@@ -951,10 +1272,13 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 		flash_data->leds_count++;
 	}
 
-	return regmap_field_write(flash_data->r_fields[REG_TORCH_CLAMP], flash_data->torch_clamp);
+	rc = regmap_field_write(flash_data->r_fields[REG_TORCH_CLAMP], flash_data->torch_clamp);
+	if (!rc)
+		return 0;
+
 release:
-	while (flash_data->v4l2_flash[flash_data->leds_count] && flash_data->leds_count)
-		v4l2_flash_release(flash_data->v4l2_flash[flash_data->leds_count--]);
+	while (flash_data->leds_count)
+		v4l2_flash_release(flash_data->v4l2_flash[--flash_data->leds_count]);
 	return rc;
 }
 
@@ -962,15 +1286,13 @@ static void qcom_flash_led_remove(struct platform_device *pdev)
 {
 	struct qcom_flash_data *flash_data = platform_get_drvdata(pdev);
 
-	while (flash_data->v4l2_flash[flash_data->leds_count] && flash_data->leds_count)
-		v4l2_flash_release(flash_data->v4l2_flash[flash_data->leds_count--]);
-
-	mutex_destroy(&flash_data->lock);
+	while (flash_data->leds_count)
+		v4l2_flash_release(flash_data->v4l2_flash[--flash_data->leds_count]);
 }
 
 static const struct of_device_id qcom_flash_led_match_table[] = {
 	{ .compatible = "qcom,spmi-flash-led" },
-	{ }
+	{ .compatible = "" }
 };
 
 MODULE_DEVICE_TABLE(of, qcom_flash_led_match_table);
@@ -978,6 +1300,7 @@ static struct platform_driver qcom_flash_led_driver = {
 	.driver = {
 		.name = "leds-qcom-flash",
 		.of_match_table = qcom_flash_led_match_table,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = qcom_flash_led_probe,
 	.remove = qcom_flash_led_remove,
