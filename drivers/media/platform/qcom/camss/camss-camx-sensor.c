@@ -30,9 +30,7 @@
 #define GUAC_ULTRA_VENDOR_REG	0x0000
 #define GUAC_MAIN_EEPROM_ADDR	0x51
 #define GUAC_MAIN_VENDOR_REG	0x0000
-#define GUAC_MAIN_LENS_REG	0x0008
 #define GUAC_TELE_VENDOR_REG	0x1000
-#define GUAC_SEMCO_LENS_ID	0x00e2
 
 struct camx_vendor_match {
 	u16 reg;
@@ -164,10 +162,10 @@ static int camx_main_vendor(struct v4l2_subdev *sd,
 
 	/* The generic Semco entry excludes the second lens revision. */
 	if (probe->vendor_id == 3) {
-		ret = imx586_camx_read_otp(sd, GUAC_MAIN_LENS_REG, vendor, sizeof(vendor));
+		ret = imx586_camx_read_otp(sd, IMX586_OTP_LENS_ID, vendor, sizeof(vendor));
 		if (ret)
 			return ret;
-		if (get_unaligned_le16(vendor) == GUAC_SEMCO_LENS_ID)
+		if (get_unaligned_le16(vendor) == IMX586_OTP_SEMCO_SECOND_LENS)
 			return -ENODEV;
 	}
 
@@ -188,7 +186,7 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.vendors = {
 			{ GUAC_MAIN_VENDOR_REG, 3 },
 			{ GUAC_MAIN_VENDOR_REG, 6 },
-			{ GUAC_MAIN_LENS_REG, GUAC_SEMCO_LENS_ID },
+			{ IMX586_OTP_LENS_ID, IMX586_OTP_SEMCO_SECOND_LENS },
 		},
 		.yaw = 180,
 		.phy = 1,
@@ -315,7 +313,8 @@ static int camx_sensor_query(struct camss_camx_sensor *sensor, void __user *arg,
 		.pos_yaw = sensor->type->yaw,
 		.actuator_slot_id = U32_MAX,
 		.eeprom_slot_id = U32_MAX,
-		.ois_slot_id = U32_MAX,
+		.ois_slot_id = sensor->slot == CAMX_MAIN_SLOT ?
+			       camss_camx_ois_slot(sensor->camx) : U32_MAX,
 		.csiphy_slot_id = sensor->type->phy,
 		.ir_led_slot_id = U32_MAX,
 	};
@@ -687,6 +686,8 @@ void camss_camx_unbind_sensor(struct camss *camss, struct v4l2_subdev *sd)
 		scoped_guard(mutex, &camx->lock) {
 			sensor = camx->sensors[i];
 			if (sensor && (!sd || sensor->sd == sd)) {
+				if (i == CAMX_MAIN_SLOT)
+					camss_camx_ois_release(camx);
 				camx_sensor_drop_lease(sensor);
 				camx->sensors[i] = NULL;
 			} else {

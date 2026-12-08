@@ -52,4 +52,9 @@ struct cam_csiphy_info {
 	__u64 data_rate;
 };
 
+struct cam_ois_query_cap {
+	__u32 slot_info;
+	__u16 reserved;
+} __attribute__((packed));
+
 #endif
