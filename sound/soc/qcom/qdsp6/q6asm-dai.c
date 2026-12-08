@@ -29,6 +29,7 @@
 #include "q6routing.h"
 #include "q6dsp-dma.h"
 #include "q6dsp-errno.h"
+#include "q6dsp-lpass-ports.h"
 
 #define DRV_NAME	"q6asm-fe-dai"
 
@@ -1959,6 +1960,7 @@ static const struct snd_soc_component_driver q6asm_fe_dai_component = {
 	.compress_ops		= &q6asm_dai_compress_ops,
 	.dapm_widgets		= q6asm_dapm_widgets,
 	.num_dapm_widgets	= ARRAY_SIZE(q6asm_dapm_widgets),
+	.of_xlate_dai_name	= q6dsp_audio_ports_of_xlate_dai_name,
 	.legacy_dai_naming	= 1,
 };
 
