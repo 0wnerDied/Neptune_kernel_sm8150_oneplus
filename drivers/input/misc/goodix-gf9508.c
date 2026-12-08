@@ -9,6 +9,7 @@
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/gpio/consumer.h>
+#include <linux/input/goodix-gf9508.h>
 #include <linux/interrupt.h>
 #include <linux/kref.h>
 #include <linux/miscdevice.h>
@@ -39,6 +40,8 @@
 #define GF_NETLINK_IRQ		1
 #define GF_NETLINK_FB_BLACK	2
 #define GF_NETLINK_FB_UNBLACK	3
+#define GF_NETLINK_TOUCH_DOWN	4
+#define GF_NETLINK_TOUCH_UP	5
 #define GF_NETLINK_PAYLOAD_LEN	32
 #define GF_WAKEUP_MS		500
 
@@ -54,6 +57,8 @@ struct gf9508 {
 	bool irq_enabled;
 	bool removed;
 	bool screen_on;
+	bool touch_down;
+	bool reported_down;
 	struct drm_panel_follower panel_follower;
 
 	struct sock *sock;
@@ -166,6 +171,42 @@ static irqreturn_t gf9508_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static ssize_t fp_state_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct gf9508 *sensor = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(sensor->reported_down));
+}
+static DEVICE_ATTR_ADMIN_RO(fp_state);
+
+static struct attribute *gf9508_attrs[] = {
+	&dev_attr_fp_state.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(gf9508);
+
+static void gf9508_publish_touch(struct gf9508 *sensor)
+{
+	bool down = sensor->touch_down;
+
+	gf9508_notify(sensor, down ? GF_NETLINK_TOUCH_DOWN : GF_NETLINK_TOUCH_UP);
+	WRITE_ONCE(sensor->reported_down, down);
+	sysfs_notify(&sensor->dev->kobj, NULL, "fp_state");
+}
+
+void gf9508_report_touch(struct gf9508 *sensor, bool down)
+{
+	guard(mutex)(&sensor->lock);
+	if (sensor->removed || sensor->touch_down == down)
+		return;
+
+	sensor->touch_down = down;
+	if (sensor->screen_on)
+		gf9508_publish_touch(sensor);
+}
+EXPORT_SYMBOL_GPL(gf9508_report_touch);
+
 static void gf9508_irq_enable(struct gf9508 *sensor, bool enable)
 {
 	if (sensor->irq_enabled == enable)
@@ -193,6 +234,8 @@ static int gf9508_panel_screen(struct drm_panel_follower *follower, bool on)
 	if (sensor->powered)
 		gf9508_notify(sensor, on ? GF_NETLINK_FB_UNBLACK :
 					  GF_NETLINK_FB_BLACK);
+	if (on && (sensor->touch_down || sensor->reported_down))
+		gf9508_publish_touch(sensor);
 	return 0;
 }
 
@@ -418,10 +461,55 @@ static struct platform_driver gf9508_driver = {
 	.driver = {
 		.name = "goodix-gf9508",
 		.of_match_table = gf9508_of_match,
+		.dev_groups = gf9508_groups,
 	},
 	.probe = gf9508_probe,
 	.remove = gf9508_remove,
 };
+
+struct gf9508 *devm_gf9508_get(struct device *dev)
+{
+	struct fwnode_handle *fwnode;
+	struct gf9508 *sensor;
+
+	fwnode = fwnode_find_reference(dev_fwnode(dev), "oneplus,fingerprint", 0);
+	if (IS_ERR(fwnode))
+		return ERR_CAST(fwnode);
+
+	struct device *supplier __free(put_device) =
+		bus_find_device_by_fwnode(&platform_bus_type, fwnode);
+	fwnode_handle_put(fwnode);
+	if (!supplier)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	struct fwnode_handle *touch_panel __free(fwnode_handle) =
+		fwnode_find_reference(dev_fwnode(dev), "panel", 0);
+	struct fwnode_handle *sensor_panel __free(fwnode_handle) =
+		fwnode_find_reference(dev_fwnode(supplier), "panel", 0);
+
+	if (IS_ERR(touch_panel) || touch_panel != sensor_panel)
+		return ERR_PTR(-EINVAL);
+
+	scoped_guard(device, supplier) {
+		if (!device_is_bound(supplier))
+			return ERR_PTR(-EPROBE_DEFER);
+		if (supplier->driver != &gf9508_driver.driver)
+			return ERR_PTR(-ENODEV);
+		sensor = dev_get_drvdata(supplier);
+		kref_get(&sensor->ref);
+	}
+
+	int ret = devm_add_action_or_reset(dev, gf9508_put, sensor);
+
+	if (ret)
+		return ERR_PTR(ret);
+	if (!device_link_add(dev, supplier, DL_FLAG_AUTOREMOVE_CONSUMER))
+		return ERR_PTR(-EPROBE_DEFER);
+
+	return sensor;
+}
+EXPORT_SYMBOL_GPL(devm_gf9508_get);
+
 builtin_platform_driver(gf9508_driver);
 
 MODULE_AUTHOR("Jiangtao Yi <yijiangtao@goodix.com>");
