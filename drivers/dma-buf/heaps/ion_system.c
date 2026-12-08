@@ -17,22 +17,26 @@
 #include <uapi/linux/ion.h>
 
 #include "ion_qseecom.h"
+#include "ion_secure_video.h"
 
 #define ION_QSECOM_TA_HEAP_ID	19
 #define ION_SYSTEM_HEAP_ID	25
 #define ION_QSECOM_HEAP_ID	27
-#define ION_FLAG_POOL_FORCE_ALLOC	BIT(16)
 
 static struct device *ion_qseecom_dev __ro_after_init;
 static struct dma_heap *ion_qsecom_ta_heap __ro_after_init;
 static struct dma_heap *ion_system_heap __ro_after_init;
 static struct dma_heap *ion_system_uncached_heap __ro_after_init;
 
-static struct file *ion_system_alloc_file(struct dma_heap *heap, unsigned long len)
+static struct file *ion_system_alloc_file(struct dma_heap *heap,
+					 unsigned int secure_heap_id,
+					 unsigned long len, u32 flags)
 {
 	struct dma_buf *dmabuf;
 
-	if (heap)
+	if (secure_heap_id)
+		dmabuf = ion_secure_video_alloc(len, secure_heap_id, flags);
+	else if (heap)
 		dmabuf = dma_heap_buffer_alloc(heap, len, O_RDWR, 0);
 	else
 		dmabuf = ion_qseecom_alloc(ion_qseecom_dev, len);
@@ -46,13 +50,17 @@ static long ion_system_alloc(struct ion_allocation_data __user *arg)
 {
 	struct ion_allocation_data data;
 	struct dma_heap *heap = NULL;
+	unsigned int secure_heap_id = 0;
 	unsigned long len;
 
 	if (copy_from_user(&data, arg, sizeof(data)))
 		return -EFAULT;
 	if (data.len > ULONG_MAX - (PAGE_SIZE - 1) || !data.len)
 		return -EINVAL;
-	if (data.heap_id_mask & BIT(ION_SYSTEM_HEAP_ID)) {
+	if (data.heap_id_mask == BIT(ION_SECURE_HEAP_ID) ||
+	    data.heap_id_mask == BIT(ION_SECURE_DISPLAY_HEAP_ID)) {
+		secure_heap_id = __ffs(data.heap_id_mask);
+	} else if (data.heap_id_mask & BIT(ION_SYSTEM_HEAP_ID)) {
 		/* The system heap allocates directly from the buddy allocator. */
 		if (data.flags & ~(ION_FLAG_CACHED | ION_FLAG_POOL_FORCE_ALLOC))
 			return -EINVAL;
@@ -77,7 +85,8 @@ static long ion_system_alloc(struct ion_allocation_data __user *arg)
 	if (len / PAGE_SIZE > totalram_pages() / 2)
 		return -ENOMEM;
 
-	FD_PREPARE(fdf, O_CLOEXEC, ion_system_alloc_file(heap, len));
+	FD_PREPARE(fdf, O_CLOEXEC, ion_system_alloc_file(heap, secure_heap_id,
+						      len, data.flags));
 	if (fdf.err)
 		return fdf.err;
 	if (put_user(fd_prepare_fd(fdf), &arg->fd))
@@ -89,7 +98,7 @@ static long ion_system_alloc(struct ion_allocation_data __user *arg)
 
 static long ion_system_query(struct ion_heap_query __user *arg)
 {
-	struct ion_heap_data heaps[3] = {
+	struct ion_heap_data heaps[5] = {
 		{
 			.name = "system",
 			.type = ION_HEAP_TYPE_SYSTEM,
@@ -110,6 +119,18 @@ static long ion_system_query(struct ion_heap_query __user *arg)
 			.name = "qsecom",
 			.type = ION_HEAP_TYPE_DMA,
 			.heap_id = ION_QSECOM_HEAP_ID,
+		};
+	if (ion_secure_video_available(ION_SECURE_HEAP_ID))
+		heaps[count++] = (struct ion_heap_data) {
+			.name = ION_SECURE_HEAP_NAME,
+			.type = ION_HEAP_TYPE_SYSTEM_SECURE,
+			.heap_id = ION_SECURE_HEAP_ID,
+		};
+	if (ion_secure_video_available(ION_SECURE_DISPLAY_HEAP_ID))
+		heaps[count++] = (struct ion_heap_data) {
+			.name = ION_SECURE_DISPLAY_HEAP_NAME,
+			.type = ION_HEAP_TYPE_HYP_CMA,
+			.heap_id = ION_SECURE_DISPLAY_HEAP_ID,
 		};
 
 	if (copy_from_user(&query, arg, offsetofend(struct ion_heap_query, heaps)))
@@ -173,6 +194,7 @@ static int __init ion_system_init(void)
 			ion_qseecom_dev);
 		ion_qseecom_dev = NULL;
 	}
+	ion_secure_video_init();
 
 	ret = misc_register(&ion_system_dev);
 	if (!ret)

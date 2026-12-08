@@ -23,6 +23,11 @@ config DMABUF_HEAPS_QCOM_ION
 	  legacy allocator, including the QSEECOM carveout on supported
 	  devices.
 
+config DMABUF_HEAPS_QCOM_SECURE_VIDEO
+	def_bool y
+	depends on DMABUF_HEAPS_QCOM_ION && ARM64 && DMA_CMA
+	depends on ARM_SMMU_QCOM=y && QCOM_SCM=y && IOMMU_DMA
+
 config DMABUF_HEAPS_CMA
 	tristate "DMA-BUF CMA Heap"
 	depends on DMABUF_HEAPS && DMA_CMA

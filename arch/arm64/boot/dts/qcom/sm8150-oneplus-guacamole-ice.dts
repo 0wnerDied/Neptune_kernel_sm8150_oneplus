@@ -19,6 +19,15 @@
 			no-map;
 		};
 
+		secure-video-pool {
+			compatible = "qcom,sm8150-secure-video-pool",
+				     "shared-dma-pool";
+			alloc-ranges = <0x0 0x0 0x0 0xffffffff>;
+			reusable;
+			alignment = <0x0 0x400000>;
+			size = <0x0 0x0a000000>;
+		};
+
 		ipa_wlan_iova: ipa-wlan-iova {
 			iommu-addresses = <&ipa 0 0xa0000000 0 0x10000000>;
 		};

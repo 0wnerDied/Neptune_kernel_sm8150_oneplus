@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/reserved-memory/qcom,sm8150-secure-video-pool.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SM8150 protected video memory pool
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  This CMA pool backs physically contiguous protected video buffers. The
+  secure monitor changes ownership of allocated pages for content protection.
+  The pool is within the 32-bit physical address range used by TrustZone
+  command descriptors.
+
+allOf:
+  - $ref: reserved-memory.yaml
+
+properties:
+  compatible:
+    items:
+      - const: qcom,sm8150-secure-video-pool
+      - const: shared-dma-pool
+
+  no-map: false
+  reusable: true
+
+required:
+  - compatible
+  - reusable
+
+unevaluatedProperties: false
