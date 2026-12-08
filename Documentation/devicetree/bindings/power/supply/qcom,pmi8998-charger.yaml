@@ -54,6 +54,10 @@ properties:
 
   monitored-battery: true
 
+  power-supplies:
+    maxItems: 1
+    description: USB Type-C power supply reporting PD status for SMB5.
+
 required:
   - compatible
   - reg
