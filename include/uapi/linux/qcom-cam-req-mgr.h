@@ -6,6 +6,8 @@
 #include <linux/types.h>
 #include <linux/videodev2.h>
 
+#define CAM_REQ_MGR_VNODE_NAME		"cam-req-mgr-devnode"
+
 #define CAM_HANDLE_USER_POINTER		1
 
 struct cam_control {
@@ -19,10 +21,17 @@ struct cam_control {
 #define VIDIOC_CAM_CONTROL \
 	_IOWR('V', BASE_VIDIOC_PRIVATE, struct cam_control)
 
+#define CAM_REQ_MGR_CREATE_SESSION	0x10b
+#define CAM_REQ_MGR_DESTROY_SESSION	0x10c
 #define CAM_REQ_MGR_ALLOC_BUF		0x112
 #define CAM_REQ_MGR_MAP_BUF		0x113
 #define CAM_REQ_MGR_RELEASE_BUF		0x114
 #define CAM_REQ_MGR_CACHE_OPS		0x115
+
+#define V4L_EVENT_CAM_REQ_MGR_EVENT	(V4L2_EVENT_PRIVATE_START + 0)
+#define V4L_EVENT_CAM_REQ_MGR_SOF	0
+#define V4L_EVENT_CAM_REQ_MGR_ERROR	1
+#define V4L_EVENT_CAM_REQ_MGR_SOF_BOOT_TS	2
 
 #define CAM_MEM_CLEAN_CACHE		1
 #define CAM_MEM_INV_CACHE		2
@@ -43,6 +52,11 @@ struct cam_control {
 #define CAM_MEM_FLAG_CDSP_OUTPUT	(1U << 12)
 
 #define CAM_MEM_MMU_MAX_HANDLE		16
+
+struct cam_req_mgr_session_info {
+	__s32 session_hdl;
+	__s32 reserved;
+};
 
 struct cam_mem_alloc_out_params {
 	__u32 buf_handle;

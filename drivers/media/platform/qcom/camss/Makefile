@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Makefile for Qualcomm CAMSS driver
 
-qcom-camss-objs += \
+qcom-camss-y += \
 		camss.o \
 		camss-csid.o \
 		camss-csid-4-1.o \
@@ -29,5 +29,7 @@ qcom-camss-objs += \
 		camss-vfe-gen3.o \
 		camss-vfe-vbif.o \
 		camss-video.o
+
+qcom-camss-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX) += camss-camx.o
 
 obj-$(CONFIG_VIDEO_QCOM_CAMSS) += qcom-camss.o
