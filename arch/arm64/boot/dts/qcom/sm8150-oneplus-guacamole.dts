@@ -267,6 +267,7 @@
 };
 
 &camss {
+	leds = <&rear_flash0>, <&rear_flash1>;
 	vdda-0p9-supply = <&vdda_csi_0_0p9>;
 	vdda-1p2-supply = <&vreg_l3c_1p2>;
 	status = "okay";
@@ -729,7 +730,7 @@
 	power-supplies = <&guacamole_charger>;
 	status = "okay";
 
-	led-0 {
+	rear_flash0: led-0 {
 		color = <LED_COLOR_ID_WHITE>;
 		function = LED_FUNCTION_FLASH;
 		function-enumerator = <0>;
@@ -739,7 +740,7 @@
 		flash-max-timeout-us = <1280000>;
 	};
 
-	led-1 {
+	rear_flash1: led-1 {
 		color = <LED_COLOR_ID_WHITE>;
 		function = LED_FUNCTION_FLASH;
 		function-enumerator = <1>;
