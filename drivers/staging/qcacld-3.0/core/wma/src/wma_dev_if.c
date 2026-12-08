@@ -3343,7 +3343,7 @@ void wma_remove_req(tp_wma_handle wma, uint8_t vdev_id,
  * @dtimPeriod: DTIM period
  * @shortSlotTimeSupported: short slot time
  * @llbCoexist: llbCoexist
- * @maxTxPower: max tx power
+ * @max_tx_power: max tx power
  *
  * Return: none
  */
@@ -3351,7 +3351,7 @@ static void
 wma_vdev_set_bss_params(tp_wma_handle wma, int vdev_id,
 			tSirMacBeaconInterval beaconInterval,
 			uint8_t dtimPeriod, uint8_t shortSlotTimeSupported,
-			uint8_t llbCoexist, int8_t maxTxPower)
+			uint8_t llbCoexist, int8_t max_tx_power)
 {
 	QDF_STATUS ret;
 	uint32_t slot_time;
@@ -3375,17 +3375,17 @@ wma_vdev_set_bss_params(tp_wma_handle wma, int vdev_id,
 	if (QDF_IS_STATUS_ERROR(ret))
 		WMA_LOGE("failed to set WMI_VDEV_PARAM_DTIM_PERIOD");
 
-	if (!maxTxPower)
+	if (!max_tx_power)
 		WMA_LOGW("Setting Tx power limit to 0");
-	wma_debug("Set max Tx power to %d", maxTxPower);
-	if (maxTxPower != INVALID_TXPOWER) {
+	wma_debug("Set max Tx power to %d", max_tx_power);
+	if ((u8)max_tx_power != INVALID_TXPOWER) {
 		ret = wma_vdev_set_param(wma->wmi_handle, vdev_id,
 					 WMI_VDEV_PARAM_TX_PWRLIMIT,
-					 maxTxPower);
+					 max_tx_power);
 		if (QDF_IS_STATUS_ERROR(ret))
 			WMA_LOGE("failed to set WMI_VDEV_PARAM_TX_PWRLIMIT");
 		else
-			mlme_set_max_reg_power(intr[vdev_id].vdev, maxTxPower);
+			mlme_set_max_reg_power(intr[vdev_id].vdev, max_tx_power);
 	} else {
 		wma_err("Invalid max Tx power");
 	}
