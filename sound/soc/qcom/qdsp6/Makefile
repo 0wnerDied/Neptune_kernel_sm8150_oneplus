@@ -11,6 +11,8 @@ obj-$(CONFIG_SND_SOC_QDSP6_ADM) += q6adm.o
 obj-$(CONFIG_SND_SOC_QDSP6_ROUTING) += q6routing.o
 obj-$(CONFIG_SND_SOC_QDSP6_ASM) += q6asm.o
 obj-$(CONFIG_SND_SOC_QDSP6_ASM_DAI) += q6dsp-dma.o q6asm-dai.o
+obj-$(CONFIG_SND_SOC_QDSP6_ANDROID_CAL) += q6android-cal.o
+CFLAGS_q6android-cal.o += -I$(srctree)/techpack/audio/include/uapi
 
 obj-$(CONFIG_SND_SOC_QDSP6_APM) += snd-q6apm.o
 obj-$(CONFIG_SND_SOC_QDSP6_APM_DAI) += q6apm-dai.o

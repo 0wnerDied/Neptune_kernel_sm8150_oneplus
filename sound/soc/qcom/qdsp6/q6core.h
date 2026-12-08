@@ -6,6 +6,7 @@
 #include <linux/types.h>
 
 struct dma_buf;
+struct device;
 
 enum q6core_topology_op {
 	Q6CORE_TOPOLOGY_ALLOC,
@@ -21,7 +22,7 @@ struct q6core_svc_api_info {
 
 bool q6core_is_adsp_ready(void);
 int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo);
-int q6core_legacy_topology(enum q6core_topology_op op, const void *record, size_t size,
-			   struct dma_buf *buffer);
+int q6core_legacy_topology(struct device *dev, enum q6core_topology_op op,
+			   const void *record, size_t size, struct dma_buf *buffer);
 
 #endif /* __Q6CORE_H__ */

@@ -157,6 +157,15 @@ config SND_SOC_QDSP6
 	 audio drivers. This includes q6asm, q6adm,
 	 q6afe interfaces to DSP using apr.
 
+config SND_SOC_QDSP6_ANDROID_CAL
+	bool "Legacy Android audio calibration loader on SM8150"
+	depends on SND_SOC_QDSP6=y
+	help
+	  Support the Qualcomm Android audio calibration loader on OnePlus 7 Pro.
+	  The device accepts legacy allocation and topology records and routes
+	  them to the native QDSP6 services and persistent audio DMA supplier.
+	  Enable this when the board runs the stock Qualcomm audio loader.
+
 config SND_SOC_MSM8996
 	tristate "SoC Machine driver for MSM8996 and APQ8096 boards"
 	depends on QCOM_APR

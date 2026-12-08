@@ -24,6 +24,7 @@
 
 struct q6dsp_dma_owner {
 	struct mutex lock; /* Protects the shutdown generation and retired buffers. */
+	struct platform_device *calibration;
 	struct list_head retired;
 	struct notifier_block ssr_notifier;
 	void *ssr;
@@ -340,6 +341,18 @@ static int q6dsp_dma_probe(struct platform_device *pdev)
 	}
 	dev_set_drvdata(dev, owner);
 	q6dsp_dma_owner = owner;
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ANDROID_CAL) &&
+	    of_machine_is_compatible("oneplus,guacamole")) {
+		owner->calibration = platform_device_register_data(dev, "q6android-cal",
+							 PLATFORM_DEVID_NONE, NULL, 0);
+		if (IS_ERR(owner->calibration)) {
+			q6dsp_dma_owner = NULL;
+			if (IS_REACHABLE(CONFIG_QCOM_RPROC_COMMON) && owner->ssr)
+				qcom_unregister_ssr_notifier(owner->ssr, &owner->ssr_notifier);
+			return dev_err_probe(dev, PTR_ERR(owner->calibration),
+					     "failed to register Android calibration device\n");
+		}
+	}
 
 	return 0;
 }
@@ -348,6 +361,8 @@ static void q6dsp_dma_remove(struct platform_device *pdev)
 {
 	struct q6dsp_dma_owner *owner = platform_get_drvdata(pdev);
 
+	if (owner->calibration)
+		platform_device_unregister(owner->calibration);
 	if (IS_REACHABLE(CONFIG_QCOM_RPROC_COMMON) && owner->ssr)
 		qcom_unregister_ssr_notifier(owner->ssr, &owner->ssr_notifier);
 
