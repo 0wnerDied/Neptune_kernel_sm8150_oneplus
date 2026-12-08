@@ -3,36 +3,16 @@
  * Copyright (c) 2010-2021, The Linux Foundation. All rights reserved.
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
-#include <linux/errno.h>
 #include <linux/devfreq.h>
-#include <linux/dma-mapping.h>
+#include <linux/devfreq-governor.h>
+#include <linux/errno.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/math64.h>
 #include <linux/of.h>
-#include <linux/of_platform.h>
 #include <linux/spinlock.h>
-#include <linux/slab.h>
-#include <linux/io.h>
-#include <linux/ftrace.h>
-#include <linux/mm.h>
-#include <linux/version.h>
-#if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
-#include <linux/firmware/qcom/qcom_scm.h>
-#else
-#include <linux/qcom_scm.h>
-#endif
-#if IS_ENABLED(CONFIG_QCOM_SCM_ADDON)
-#include <linux/firmware/qcom/qcom_scm_addon.h>
-#endif
-
-#if (KERNEL_VERSION(6, 19, 0) <= LINUX_VERSION_CODE)
-#include <linux/devfreq-governor.h>
-#else
-#include "governor.h"
-#endif
 
 #include "msm_adreno_devfreq.h"
 
-static DEFINE_SPINLOCK(tz_lock);
 static DEFINE_SPINLOCK(sample_lock);
 static DEFINE_SPINLOCK(suspend_lock);
 /*
@@ -51,20 +31,8 @@ static DEFINE_SPINLOCK(suspend_lock);
  * frame length, but less than the idle timer.
  */
 #define CEILING			50000
-#define TZ_RESET_ID		0x3
-#define TZ_UPDATE_ID		0x4
-#define TZ_INIT_ID		0x6
-
-#define TZ_RESET_ID_64          0x7
-#define TZ_UPDATE_ID_64         0x8
-#define TZ_INIT_ID_64           0x9
-
-#define TZ_V2_UPDATE_ID_64         0xA
-#define TZ_V2_INIT_ID_64           0xB
-#define TZ_V2_INIT_CA_ID_64        0xC
-#define TZ_V2_UPDATE_WITH_CA_ID_64 0xD
-
-#define TZ_DCVS_TUNING_ID          0xE
+/* SM8150 firmware takes a count followed by ten frequency slots. */
+#define TZ_PWRLEVELS		10
 
 #define TAG "msm_adreno_tz: "
 
@@ -75,7 +43,7 @@ static unsigned long acc_total, acc_relative_busy;
 /*
  * Returns GPU suspend time in millisecond.
  */
-u64 suspend_time_ms(void)
+static u64 suspend_time_ms(void)
 {
 	u64 suspend_sampling_time;
 	u64 time_diff = 0;
@@ -175,9 +143,8 @@ static const struct device_attribute *adreno_tz_attr_list[] = {
 		NULL
 };
 
-void compute_work_load(struct devfreq_dev_status *stats,
-		struct devfreq_msm_adreno_tz_data *priv,
-		struct devfreq *devfreq)
+static void compute_work_load(struct devfreq_dev_status *stats,
+			      struct devfreq *devfreq)
 {
 	u64 busy;
 
@@ -194,237 +161,6 @@ void compute_work_load(struct devfreq_dev_status *stats,
 
 	spin_unlock(&sample_lock);
 }
-
-/* Trap into the TrustZone, and call funcs there. */
-static int __secure_tz_reset_entry2(unsigned int *scm_data, u32 size_scm_data,
-					bool is_64)
-{
-	int ret;
-	/* sync memory before sending the commands to tz */
-	__iowmb();
-
-	if (!is_64) {
-		spin_lock(&tz_lock);
-		ret = qcom_scm_io_reset();
-		spin_unlock(&tz_lock);
-	} else {
-		ret = qcom_scm_dcvs_reset();
-	}
-
-	return ret;
-}
-
-static int __secure_tz_update_entry3(int level, s64 total_time, s64 busy_time,
-		int context_count, struct devfreq_msm_adreno_tz_data *priv)
-{
-	int ret;
-	/* sync memory before sending the commands to tz */
-	__iowmb();
-
-	if (!priv->is_64) {
-		spin_lock(&tz_lock);
-		ret = qcom_scm_dcvs_update(level, total_time, busy_time);
-		spin_unlock(&tz_lock);
-	} else if (!priv->ctxt_aware_enable) {
-		ret = qcom_scm_dcvs_update_v2(level, total_time, busy_time);
-	} else {
-		ret = qcom_scm_dcvs_update_ca_v2(level, total_time, busy_time,
-			context_count);
-	}
-
-	return ret;
-}
-
-#if IS_ENABLED(CONFIG_QCOM_TZMEM)
-#include <linux/firmware/qcom/qcom_tzmem.h>
-
-static int tz_init(struct device *dev, struct devfreq_msm_adreno_tz_data *priv,
-			unsigned int *tz_pwrlevels, u32 size_pwrlevels,
-			unsigned int *version, u32 size_version)
-{
-	int ret;
-	phys_addr_t paddr;
-	struct qcom_tzmem_pool_config pool_config;
-	static struct qcom_tzmem_pool *tzmem_pool;
-
-	if (!qcom_scm_dcvs_core_available())
-		return -EINVAL;
-
-	memset(&pool_config, 0, sizeof(pool_config));
-	pool_config.initial_size = PAGE_ALIGN(size_pwrlevels);
-	pool_config.policy = QCOM_TZMEM_POLICY_STATIC;
-	pool_config.max_size = PAGE_ALIGN(size_pwrlevels);
-
-	tzmem_pool = qcom_tzmem_pool_new(&pool_config);
-	if (IS_ERR(tzmem_pool)) {
-		pr_err(TAG "tz: Failed to create qcom_tzmem_pool %pe\n", tzmem_pool);
-		return PTR_ERR(tzmem_pool);
-	}
-
-	void *tzmem = qcom_tzmem_alloc(tzmem_pool,
-				PAGE_ALIGN(size_pwrlevels), GFP_KERNEL);
-	if (!tzmem) {
-		ret = -ENOMEM;
-		goto free_tzmem;
-	}
-
-	paddr = qcom_tzmem_to_phys(tzmem);
-
-	memcpy(tzmem, tz_pwrlevels, size_pwrlevels);
-	/* Ensure memcpy completes execution */
-	mb();
-
-	ret = qcom_scm_dcvs_init_v2(paddr, size_pwrlevels, version);
-
-	if (ret)
-		goto free_tzmem;
-
-	priv->is_64 = true;
-
-	 /*
-	  * Initialize context aware feature, if enabled. If context
-	  * aware initialization fails, just print an error message
-	  * and return success as normal DCVS will still work.
-	  */
-	if (!priv->ctxt_aware_enable)
-		goto free_tzmem;
-
-	if (!qcom_scm_dcvs_ca_available()) {
-		pr_warn(TAG "tz: context aware DCVS not supported\n");
-		priv->ctxt_aware_enable = false;
-		goto free_tzmem;
-	}
-
-	((unsigned int*)tzmem)[0] = priv->bin.ctxt_aware_target_pwrlevel;
-	((unsigned int*)tzmem)[1] = priv->bin.ctxt_aware_busy_penalty;
-	/* Ensure writes are completed */
-	mb();
-
-	ret = qcom_scm_dcvs_init_ca_v2(paddr, 2 * sizeof(unsigned int));
-
-	if (ret) {
-		pr_err(TAG "tz: context aware DCVS init failed %d\n", ret);
-		priv->ctxt_aware_enable = false;
-		ret = 0;
-	}
-
-free_tzmem:
-	if (tzmem)
-		qcom_tzmem_free(tzmem);
-	qcom_tzmem_pool_free(tzmem_pool);
-
-	return ret;
-}
-
-#else
-static int tz_init_ca(struct device *dev,
-	struct devfreq_msm_adreno_tz_data *priv)
-{
-	unsigned int tz_ca_data[2];
-	phys_addr_t paddr;
-	u8 *tz_buf;
-	int ret;
-	struct qtee_shm shm;
-
-	/* Set data for TZ */
-	tz_ca_data[0] = priv->bin.ctxt_aware_target_pwrlevel;
-	tz_ca_data[1] = priv->bin.ctxt_aware_busy_penalty;
-
-	if (!qtee_shmbridge_is_enabled()) {
-		tz_buf = kzalloc(PAGE_ALIGN(sizeof(tz_ca_data)), GFP_KERNEL);
-		if (!tz_buf)
-			return -ENOMEM;
-		paddr = virt_to_phys(tz_buf);
-	} else {
-		ret = qtee_shmbridge_allocate_shm(
-				PAGE_ALIGN(sizeof(tz_ca_data)), &shm);
-		if (ret)
-			return -ENOMEM;
-		tz_buf = shm.vaddr;
-		paddr = shm.paddr;
-	}
-
-	memcpy(tz_buf, tz_ca_data, sizeof(tz_ca_data));
-	/* Ensure memcpy completes execution */
-	mb();
-	dma_sync_single_for_device(dev, paddr,
-		PAGE_ALIGN(sizeof(tz_ca_data)), DMA_BIDIRECTIONAL);
-
-	ret = qcom_scm_dcvs_init_ca_v2(paddr, sizeof(tz_ca_data));
-
-	if (!qtee_shmbridge_is_enabled())
-		kfree_sensitive(tz_buf);
-	else
-		qtee_shmbridge_free_shm(&shm);
-
-	return ret;
-}
-
-static int tz_init(struct device *dev, struct devfreq_msm_adreno_tz_data *priv,
-			unsigned int *tz_pwrlevels, u32 size_pwrlevels,
-			unsigned int *version, u32 size_version)
-{
-	int ret;
-	phys_addr_t paddr;
-
-	if (qcom_scm_dcvs_core_available()) {
-		u8 *tz_buf;
-		struct qtee_shm shm;
-
-		if (!qtee_shmbridge_is_enabled()) {
-			tz_buf = kzalloc(PAGE_ALIGN(size_pwrlevels),
-						GFP_KERNEL);
-			if (!tz_buf)
-				return -ENOMEM;
-			paddr = virt_to_phys(tz_buf);
-		} else {
-			ret = qtee_shmbridge_allocate_shm(
-					PAGE_ALIGN(size_pwrlevels), &shm);
-			if (ret)
-				return -ENOMEM;
-			tz_buf = shm.vaddr;
-			paddr = shm.paddr;
-		}
-
-		memcpy(tz_buf, tz_pwrlevels, size_pwrlevels);
-		/* Ensure memcpy completes execution */
-		mb();
-		dma_sync_single_for_device(dev, paddr,
-			PAGE_ALIGN(size_pwrlevels), DMA_BIDIRECTIONAL);
-
-		ret = qcom_scm_dcvs_init_v2(paddr, size_pwrlevels, version);
-		if (!ret)
-			priv->is_64 = true;
-		if (!qtee_shmbridge_is_enabled())
-			kfree_sensitive(tz_buf);
-		else
-			qtee_shmbridge_free_shm(&shm);
-	} else
-		ret = -EINVAL;
-
-	 /* Initialize context aware feature, if enabled. */
-	if (!ret && priv->ctxt_aware_enable) {
-		if (priv->is_64 && qcom_scm_dcvs_ca_available()) {
-			ret = tz_init_ca(dev, priv);
-			/*
-			 * If context aware feature initialization fails,
-			 * just print an error message and return
-			 * success as normal DCVS will still work.
-			 */
-			if (ret) {
-				pr_err(TAG "tz: context aware DCVS init failed\n");
-				priv->ctxt_aware_enable = false;
-				return 0;
-			}
-		} else {
-			pr_warn(TAG "tz: context aware DCVS not supported\n");
-			priv->ctxt_aware_enable = false;
-		}
-	}
-
-	return ret;
-}
-#endif
 
 static inline int devfreq_get_freq_level(struct devfreq *devfreq,
 	unsigned long freq)
@@ -473,7 +209,7 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		context_count =  *((int *)stats->private_data);
 
 	/* Update the GPU load statistics */
-	compute_work_load(stats, priv, devfreq);
+	compute_work_load(stats, devfreq);
 	/*
 	 * Do not waste CPU cycles running this algorithm if
 	 * the GPU just started, or if less than FLOOR time
@@ -493,30 +229,25 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		return level;
 	}
 
-	/*
-	 * If there is an extended block of busy processing,
-	 * increase frequency.  Otherwise run the normal algorithm.
-	 */
 	if (!priv->disable_busy_time_burst &&
-			priv->bin.busy_time > CEILING) {
-		val = -1 * level;
+	    priv->bin.busy_time > CEILING) {
+		val = -level;
+	} else if (priv->ctxt_aware_enable) {
+		result = qcom_scm_dcvs_update_ca_v2(level,
+						    priv->bin.total_time, priv->bin.busy_time,
+						    context_count, &val);
 	} else {
-		val = __secure_tz_update_entry3(level, priv->bin.total_time,
-			priv->bin.busy_time, context_count, priv);
+		result = qcom_scm_dcvs_update_v2(level, priv->bin.total_time,
+						 priv->bin.busy_time, &val);
 	}
-
 	priv->bin.total_time = 0;
 	priv->bin.busy_time = 0;
+	if (result)
+		return result;
 
-	/*
-	 * If the decision is to move to a different level, make sure the GPU
-	 * frequency changes.
-	 */
-	if (val) {
-		level += val;
-		level = max(level, 0);
-		level = min_t(int, level, devfreq->profile->max_state - 1);
-	}
+	/* The firmware returns a signed power-level delta. */
+	level = clamp_t(s64, (s64)level + val, 0,
+			devfreq->profile->max_state - 1);
 
 	*freq = devfreq->profile->freq_table[level];
 	return 0;
@@ -524,43 +255,42 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 
 static int __tz_init(struct devfreq *devfreq)
 {
-	struct devfreq_msm_adreno_tz_data *priv;
-	unsigned int tz_pwrlevels[MSM_ADRENO_MAX_PWRLEVELS + 1];
-	int i, out, ret;
-	unsigned int version;
+	struct msm_adreno_extended_profile *gpu_profile =
+		container_of(devfreq->profile, struct msm_adreno_extended_profile,
+			     profile);
+	struct devfreq_msm_adreno_tz_data *priv = gpu_profile->private_data;
+	const struct devfreq_dev_profile *profile = devfreq->profile;
+	u32 levels[TZ_PWRLEVELS + 1] = { profile->max_state };
+	u32 version;
+	int i, ret;
 
-	struct msm_adreno_extended_profile *gpu_profile = container_of(
-					(devfreq->profile),
-					struct msm_adreno_extended_profile,
-					profile);
-
-	/*
-	 * Assuming that we have only one instance of the adreno device
-	 * connected to this governor,
-	 * can safely restore the pointer to the governor private data
-	 * from the container of the device profile
-	 */
-	devfreq->data = gpu_profile->private_data;
-
-	priv = devfreq->data;
-
-	out = 1;
-	if (devfreq->profile->max_state < ARRAY_SIZE(tz_pwrlevels)) {
-		for (i = 0; i < devfreq->profile->max_state; i++)
-			tz_pwrlevels[out++] = devfreq->profile->freq_table[i];
-		tz_pwrlevels[0] = i;
-	} else {
-		pr_err(TAG "tz_pwrlevels[] is too short\n");
+	if (!profile->max_state || profile->max_state > TZ_PWRLEVELS)
 		return -EINVAL;
-	}
 
-	ret = tz_init(&devfreq->dev, priv, tz_pwrlevels, sizeof(tz_pwrlevels),
-			&version, sizeof(version));
-	if (ret != 0 || version > MAX_TZ_VERSION) {
-		pr_err(TAG "tz_init failed\n");
+	for (i = 0; i < profile->max_state; i++)
+		levels[i + 1] = profile->freq_table[i];
+
+	ret = qcom_scm_dcvs_init_v2(levels, sizeof(levels), &version);
+	if (ret)
 		return ret;
+	if (version > MAX_TZ_VERSION)
+		return -EPROTONOSUPPORT;
+
+	if (priv->ctxt_aware_enable) {
+		const u32 params[] = { priv->bin.ctxt_aware_target_pwrlevel,
+				       priv->bin.ctxt_aware_busy_penalty };
+
+		ret = -EOPNOTSUPP;
+		if (qcom_scm_dcvs_ca_available())
+			ret = qcom_scm_dcvs_init_ca_v2(params, sizeof(params));
+		if (ret) {
+			dev_warn(&devfreq->dev, "context-aware DCVS failed: %d\n",
+				 ret);
+			priv->ctxt_aware_enable = false;
+		}
 	}
 
+	devfreq->data = priv;
 	return 0;
 }
 
@@ -572,20 +302,28 @@ static int tz_start(struct devfreq *devfreq)
 	if (ret)
 		return ret;
 
-	for (i = 0; adreno_tz_attr_list[i] != NULL; i++)
-		device_create_file(&devfreq->dev, adreno_tz_attr_list[i]);
+	for (i = 0; adreno_tz_attr_list[i]; i++) {
+		ret = device_create_file(&devfreq->dev, adreno_tz_attr_list[i]);
+		if (ret)
+			goto remove_files;
+	}
 
 	return 0;
+
+remove_files:
+	while (i--)
+		device_remove_file(&devfreq->dev, adreno_tz_attr_list[i]);
+	devfreq->data = NULL;
+	return ret;
 }
 
 static int tz_stop(struct devfreq *devfreq)
 {
 	int i;
 
-	for (i = 0; adreno_tz_attr_list[i] != NULL; i++)
+	for (i = 0; adreno_tz_attr_list[i]; i++)
 		device_remove_file(&devfreq->dev, adreno_tz_attr_list[i]);
 
-	/* leaving the governor and cleaning the pointer to private data */
 	devfreq->data = NULL;
 	return 0;
 }
@@ -593,15 +331,20 @@ static int tz_stop(struct devfreq *devfreq)
 static int tz_suspend(struct devfreq *devfreq)
 {
 	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
-	unsigned int scm_data[2] = {0, 0};
+	int ret;
 
 	if (!priv)
 		return 0;
 
-	__secure_tz_reset_entry2(scm_data, sizeof(scm_data), priv->is_64);
+	mutex_lock(&devfreq->lock);
+	ret = qcom_scm_dcvs_reset();
+	if (ret)
+		dev_warn_ratelimited(&devfreq->dev, "DCVS reset failed: %d\n",
+				     ret);
 
 	priv->bin.total_time = 0;
 	priv->bin.busy_time = 0;
+	mutex_unlock(&devfreq->lock);
 	return 0;
 }
 

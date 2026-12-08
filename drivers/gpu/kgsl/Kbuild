@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 ccflags-y += -I$(src) \
-	     -I$(src)/downstream_dependencies -I$(srctree)/drivers/devfreq \
-	     -DQCOM_KGSL_SKIP_MSM_GOVERNORS
+	     -I$(src)/downstream_dependencies -I$(srctree)/drivers/devfreq
 
 obj-$(CONFIG_QCOM_KGSL) += msm_kgsl.o
 
@@ -26,6 +25,7 @@ msm_kgsl-y = \
 	kgsl_vbo.o
 
 msm_kgsl-y += kgsl_iommu.o kgsl_pool.o kgsl_sync.o
+msm_kgsl-y += governor_msm_adreno_tz.o governor_gpubw_mon.o
 
 msm_kgsl-y += \
 	adreno.o \

@@ -76,7 +76,7 @@ struct gpu_ctxt_record {
 	u32 hw_version;
 	/** @ctxt_record_size: Size of preemption record in KB */
 	u32 ctxt_record_size;
-	/** aqe_size: Size of AQE in preemption record in KB */
+	/** @aqe_size: Size of AQE in preemption record in KB */
 	u32 aqe_size;
 } __packed;
 
@@ -3835,10 +3835,10 @@ void adreno_profile_submit_time(struct adreno_submit_time *time)
 
 /**
  * adreno_waittimestamp - sleep while waiting for the specified timestamp
- * @device - pointer to a KGSL device structure
- * @context - pointer to the active kgsl context
- * @timestamp - GPU timestamp to wait for
- * @msecs - amount of time to wait (in milliseconds)
+ * @device: pointer to a KGSL device structure
+ * @context: pointer to the active KGSL context
+ * @timestamp: GPU timestamp to wait for
+ * @msecs: amount of time to wait in milliseconds
  *
  * Wait up to 'msecs' milliseconds for the specified timestamp to expire.
  */
@@ -3920,7 +3920,7 @@ static int __adreno_readtimestamp(struct adreno_device *adreno_dev, int index,
  * CONSUMED and RETIRED type timestamps are sorted by id and are constantly
  * updated by the GPU through shared memstore memory. QUEUED type timestamps
  * are read directly from context struct.
-
+ *
  * The function returns 0 on success and timestamp value at the *timestamp
  * address and returns -EINVAL on any read error/invalid type and timestamp = 0.
  */
@@ -3951,7 +3951,7 @@ int adreno_rb_readtimestamp(struct adreno_device *adreno_dev,
  * CONSUMED and RETIRED type timestamps are sorted by id and are constantly
  * updated by the GPU through shared memstore memory. QUEUED type timestamps
  * are read directly from context struct.
-
+ *
  * The function returns 0 on success and timestamp value at the *timestamp
  * address and returns -EINVAL on any read error/invalid type and timestamp = 0.
  */
@@ -4900,14 +4900,6 @@ err:
 	return status;
 }
 
-static int governor_reinit(struct devfreq *devfreq, const char *governor)
-{
-	if (governor && !strcmp(governor, "msm-adreno-tz"))
-		return msm_adreno_tz_reinit(devfreq);
-
-	return 0;
-}
-
 static int adreno_hibernation_resume(struct device *dev)
 {
 	struct kgsl_device *device = dev_get_drvdata(dev);
@@ -4935,7 +4927,11 @@ static int adreno_hibernation_resume(struct device *dev)
 
 	gmu_core_dev_force_first_boot(device);
 
-	governor_reinit(pwrscale->devfreqptr, CONFIG_QCOM_ADRENO_DEFAULT_GOVERNOR);
+	if (kgsl_is_msm_adreno_tz_governor(device)) {
+		ret = msm_adreno_tz_reinit(pwrscale->devfreqptr);
+		if (ret)
+			goto err;
+	}
 
 	ops->pm_resume(adreno_dev);
 
@@ -4979,15 +4975,25 @@ static int __init kgsl_3d_init(void)
 	if (ret)
 		return ret;
 
-	ret = gmu_core_register();
+	ret = msm_adreno_tz_init();
 	if (ret)
 		goto exit_core;
+	ret = devfreq_gpubw_init();
+	if (ret)
+		goto exit_tz;
+	ret = gmu_core_register();
+	if (ret)
+		goto exit_gpubw;
 
 	ret = platform_driver_register(&adreno_platform_driver);
 	if (!ret)
 		return 0;
 
 	gmu_core_unregister();
+exit_gpubw:
+	devfreq_gpubw_exit();
+exit_tz:
+	msm_adreno_tz_exit();
 exit_core:
 	kgsl_core_exit();
 	return ret;
@@ -4997,6 +5003,8 @@ static void __exit kgsl_3d_exit(void)
 {
 	platform_driver_unregister(&adreno_platform_driver);
 	gmu_core_unregister();
+	devfreq_gpubw_exit();
+	msm_adreno_tz_exit();
 	kgsl_core_exit();
 }
 

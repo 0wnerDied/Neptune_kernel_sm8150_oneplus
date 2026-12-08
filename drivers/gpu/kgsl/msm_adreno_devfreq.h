@@ -17,9 +17,6 @@
 
 struct device;
 
-/* same as KGSL_MAX_PWRLEVELS */
-#define MSM_ADRENO_MAX_PWRLEVELS 32
-
 struct xstats {
 	u64 ram_time;
 	u64 ram_wait;
@@ -51,7 +48,6 @@ struct devfreq_msm_adreno_tz_data {
 		bool floating;
 	} bus;
 	unsigned int device_id;
-	bool is_64;
 	bool disable_busy_time_burst;
 	bool ctxt_aware_enable;
 	/* Multiplier to change gpu busy status */
@@ -79,81 +75,10 @@ typedef void(*getbw_func)(unsigned long *, unsigned long *, void *);
 int devfreq_vbif_update_bw(void);
 void devfreq_vbif_register_callback(getbw_func func, void *data);
 
-#if defined(QCOM_KGSL_SKIP_MSM_GOVERNORS)
-static inline int msm_adreno_tz_reinit(struct devfreq *devfreq)
-{
-	return 0;
-}
-#else
+int msm_adreno_tz_init(void);
+void msm_adreno_tz_exit(void);
 int msm_adreno_tz_reinit(struct devfreq *devfreq);
-#endif
-
-#if defined(CONFIG_QTEE_SHM_BRIDGE)
-#include <linux/qtee_shmbridge.h>
-#else
-struct qtee_shm {
-	phys_addr_t paddr;
-	void *vaddr;
-	size_t size;
-};
-
-static inline bool qtee_shmbridge_is_enabled(void)
-{
-	return false;
-}
-static inline int32_t qtee_shmbridge_allocate_shm(size_t size, struct qtee_shm *shm)
-{
-	return -EINVAL;
-}
-static inline void qtee_shmbridge_free_shm(struct qtee_shm *shm) { }
-#endif
-
-#if IS_ENABLED(CONFIG_QCOM_KGSL_UPSTREAM) && !IS_ENABLED(CONFIG_QCOM_SCM_ADDON)
-static inline int qcom_scm_io_reset(void)
-{
-	return -EINVAL;
-}
-
-static inline int qcom_scm_dcvs_reset(void)
-{
-	return -EINVAL;
-}
-
-static inline int qcom_scm_dcvs_update(int level, s64 total_time, s64 busy_time)
-{
-	return -EINVAL;
-}
-
-static inline int qcom_scm_dcvs_update_v2(int level, s64 total_time, s64 busy_time)
-{
-	return -EINVAL;
-}
-
-static inline int qcom_scm_dcvs_update_ca_v2(int level, s64 total_time, s64 busy_time,
-				      int context_count)
-{
-	return -EINVAL;
-}
-
-static inline bool qcom_scm_dcvs_core_available(void)
-{
-	return false;
-}
-
-static inline int qcom_scm_dcvs_init_v2(phys_addr_t addr, size_t size, int *version)
-{
-	return -EINVAL;
-}
-
-static inline bool qcom_scm_dcvs_ca_available(void)
-{
-	return false;
-}
-
-static inline int qcom_scm_dcvs_init_ca_v2(phys_addr_t addr, size_t size)
-{
-	return -EINVAL;
-}
-#endif
+int devfreq_gpubw_init(void);
+void devfreq_gpubw_exit(void);
 
 #endif

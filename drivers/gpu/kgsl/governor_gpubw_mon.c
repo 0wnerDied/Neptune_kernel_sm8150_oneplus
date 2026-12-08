@@ -5,14 +5,9 @@
  */
 
 #include <linux/devfreq.h>
-#include <linux/slab.h>
-#include <linux/version.h>
-
-#if (KERNEL_VERSION(6, 19, 0) <= LINUX_VERSION_CODE)
 #include <linux/devfreq-governor.h>
-#else
-#include "governor.h"
-#endif
+#include <linux/math64.h>
+#include <linux/slab.h>
 
 #include "msm_adreno_devfreq.h"
 
@@ -78,7 +73,10 @@ static ssize_t sampling_interval_store(struct device *dev,
 	if (ret)
 		return ret;
 
-	bus_profile->sampling_ms = value;
+	if (!value)
+		return -EINVAL;
+
+	WRITE_ONCE(bus_profile->sampling_ms, value);
 
 	return count;
 }
@@ -101,14 +99,12 @@ static u32 generate_hint(struct devfreq_msm_adreno_tz_data *priv, int buslevel,
 	int wait_active_percent;
 	int gpu_percent;
 
-	norm_max_cycles = (unsigned int)(priv->bus.ram_time) /
-			(unsigned int) priv->bus.total_time;
-	norm_cycles = (unsigned int)(priv->bus.ram_time + priv->bus.ram_wait) /
-			(unsigned int) priv->bus.total_time;
-	wait_active_percent = (100 * (unsigned int)priv->bus.ram_wait) /
-			(unsigned int) priv->bus.ram_time;
-	gpu_percent = (100 * (unsigned int)priv->bus.gpu_time) /
-			(unsigned int) priv->bus.total_time;
+	norm_max_cycles = div64_u64(priv->bus.ram_time, priv->bus.total_time);
+	norm_cycles = div64_u64(priv->bus.ram_time + priv->bus.ram_wait,
+				priv->bus.total_time);
+	wait_active_percent = priv->bus.ram_time ?
+		div64_u64(100 * priv->bus.ram_wait, priv->bus.ram_time) : 0;
+	gpu_percent = div64_u64(100 * priv->bus.gpu_time, priv->bus.total_time);
 
 	/*
 	 * If there's a new high watermark, update the cutoffs and send the
@@ -172,6 +168,7 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 	stats->private_data = &b;
 
 	result = devfreq_update_stats(df);
+	stats->private_data = NULL;
 	/* Return if devfreq is not enabled */
 	if (result)
 		return result;
@@ -183,7 +180,7 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 	priv->bus.ram_time += b.ram_time;
 	priv->bus.ram_wait += b.ram_wait;
 
-	if (priv->bus.total_time < bus_profile->sampling_ms)
+	if (priv->bus.total_time < READ_ONCE(bus_profile->sampling_ms))
 		return result;
 
 	bus_profile->flag = generate_hint(priv, b.buslevel, *freq,
@@ -191,15 +188,13 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 
 	/* Calculate the AB vote based on bus width if defined */
 	if (priv->bus.width) {
-		norm_ab =  (unsigned int)priv->bus.ram_time /
-			(unsigned int) priv->bus.total_time;
+		norm_ab = div64_u64(priv->bus.ram_time, priv->bus.total_time);
 		/* Calculate AB in Mega Bytes and roundup in BW_STEP */
 		ab_mbytes = (norm_ab * priv->bus.width * 1000000ULL) >> 20;
 		bus_profile->ab_mbytes = roundup(ab_mbytes, BW_STEP);
 	} else if (bus_profile->flag) {
 		/* Re-calculate the AB percentage for a new IB vote */
-		norm_ab =  (unsigned int)priv->bus.ram_time /
-			(unsigned int) priv->bus.total_time;
+		norm_ab = div64_u64(priv->bus.ram_time, priv->bus.total_time);
 		if (norm_ab > norm_ab_max)
 			norm_ab_max = norm_ab;
 		bus_profile->percent_ab = (100 * norm_ab) / norm_ab_max;
@@ -213,6 +208,14 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 	return result;
 }
 
+static void gpubw_free_cutoffs(struct devfreq_msm_adreno_tz_data *priv)
+{
+	kfree(priv->bus.up);
+	kfree(priv->bus.down);
+	kfree(priv->bus.p_up);
+	kfree(priv->bus.p_down);
+}
+
 static int gpubw_start(struct devfreq *devfreq)
 {
 	struct devfreq_msm_adreno_tz_data *priv;
@@ -222,26 +225,27 @@ static int gpubw_start(struct devfreq *devfreq)
 					struct msm_busmon_extended_profile,
 					profile);
 	unsigned int t1, t2 = 2 * HIST;
-	int i, bus_size;
+	int i, bus_size, ret;
 
-
-	devfreq->data = bus_profile->private_data;
-	priv = devfreq->data;
-
+	priv = bus_profile->private_data;
+	if (!priv->bus.num || !priv->bus.ib_kbps[priv->bus.num - 1])
+		return -EINVAL;
 	bus_size = sizeof(u32) * priv->bus.num;
 	priv->bus.up = kzalloc(bus_size, GFP_KERNEL);
 	priv->bus.down = kzalloc(bus_size, GFP_KERNEL);
 	priv->bus.p_up = kzalloc(bus_size, GFP_KERNEL);
 	priv->bus.p_down = kzalloc(bus_size, GFP_KERNEL);
-	if (priv->bus.up == NULL || priv->bus.down == NULL ||
-		priv->bus.p_up == NULL || priv->bus.p_down == NULL)
-		return -ENOMEM;
+	if (!priv->bus.up || !priv->bus.down ||
+	    !priv->bus.p_up || !priv->bus.p_down) {
+		ret = -ENOMEM;
+		goto free_cutoffs;
+	}
 
 	/* Set up the cut-over percentages for the bus calculation. */
 	for (i = 0; i < priv->bus.num; i++) {
-		t1 = (u32)(100 * priv->bus.ib_kbps[i]) /
-				(u32)priv->bus.ib_kbps[priv->bus.num - 1];
-		priv->bus.p_up[i] = t1 - HIST;
+		t1 = div_u64(100ULL * priv->bus.ib_kbps[i],
+			     priv->bus.ib_kbps[priv->bus.num - 1]);
+		priv->bus.p_up[i] = max_t(int, (int)t1 - HIST, 0);
 		priv->bus.p_down[i] = t2 - 2 * HIST;
 		t2 = t1;
 	}
@@ -253,16 +257,26 @@ static int gpubw_start(struct devfreq *devfreq)
 			priv->bus.p_down[i] = 2 * HIST;
 	}
 
-	if (priv->bus.num >= 1)
-		priv->bus.p_up[priv->bus.num - 1] = 100;
+	priv->bus.p_up[priv->bus.num - 1] = 100;
 	_update_cutoff(priv, priv->bus.max);
 
 	bus_profile->sampling_ms = LONG_FLOOR;
 
-	for (i = 0; gpubw_attr_list[i] != NULL; i++)
-		device_create_file(&devfreq->dev, gpubw_attr_list[i]);
+	for (i = 0; gpubw_attr_list[i]; i++) {
+		ret = device_create_file(&devfreq->dev, gpubw_attr_list[i]);
+		if (ret)
+			goto remove_files;
+	}
 
+	devfreq->data = priv;
 	return 0;
+
+remove_files:
+	while (i--)
+		device_remove_file(&devfreq->dev, gpubw_attr_list[i]);
+free_cutoffs:
+	gpubw_free_cutoffs(priv);
+	return ret;
 }
 
 static int gpubw_stop(struct devfreq *devfreq)
@@ -273,12 +287,8 @@ static int gpubw_stop(struct devfreq *devfreq)
 	for (i = 0; gpubw_attr_list[i] != NULL; i++)
 		device_remove_file(&devfreq->dev, gpubw_attr_list[i]);
 
-	if (priv) {
-		kfree(priv->bus.up);
-		kfree(priv->bus.down);
-		kfree(priv->bus.p_up);
-		kfree(priv->bus.p_down);
-	}
+	if (priv)
+		gpubw_free_cutoffs(priv);
 	devfreq->data = NULL;
 	return 0;
 }
@@ -287,13 +297,11 @@ static int devfreq_gpubw_event_handler(struct devfreq *devfreq,
 				unsigned int event, void *data)
 {
 	int result = 0;
-	unsigned long freq;
 
 	if (strcmp(dev_name(devfreq->dev.parent), "kgsl-busmon"))
 		return -EINVAL;
 
 	mutex_lock(&devfreq->lock);
-	freq = devfreq->previous_freq;
 	switch (event) {
 	case DEVFREQ_GOV_START:
 		result = gpubw_start(devfreq);
