@@ -7,6 +7,7 @@
 #include <linux/bits.h>
 #include <linux/leds.h>
 #include <linux/led-class-flash.h>
+#include <linux/leds-qcom-flash.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -197,6 +198,7 @@ static const struct reg_field mvflash_4ch_regs[REG_MAX_COUNT] = {
 struct qcom_flash_data {
 	struct v4l2_flash	**v4l2_flash;
 	struct power_supply	*battery;
+	const struct qcom_flash_pair *pair;
 	struct regmap_field     *r_fields[REG_MAX_COUNT];
 	struct mutex		lock;
 	enum hw_type		hw_type;
@@ -461,29 +463,38 @@ static int qcom_flash_limit_by_battery(struct power_supply *battery, u32 *limit_
 	return 0;
 }
 
-static int qcom_flash_set_output(struct qcom_flash_led *led, enum led_mode mode,
-				 enum led_strobe strobe, u32 current_ua, u32 timeout_ms)
+static int qcom_flash_output_limit(struct qcom_flash_data *flash_data, u32 *limit_ua)
+{
+	int rc;
+
+	rc = qcom_flash_thermal_limit(flash_data, limit_ua);
+	if (rc)
+		return rc;
+
+	if (IS_REACHABLE(CONFIG_CHARGER_QCOM_SMB2) && flash_data->battery)
+		return qcom_flash_limit_by_battery(flash_data->battery, limit_ua);
+
+	return 0;
+}
+
+static int qcom_flash_set_output_locked(struct qcom_flash_led *led, enum led_mode mode,
+					enum led_strobe strobe, u32 current_ua, u32 timeout_ms)
 {
 	struct qcom_flash_data *flash_data = led->flash_data;
 	u32 step = (mode == FLASH_MODE ? FLASH_IRES_UA : TORCH_IRES_UA) * led->chan_count;
 	u32 limit_ua;
 	int rc;
 
-	guard(mutex)(&flash_data->lock);
+	lockdep_assert_held(&flash_data->lock);
 	rc = qcom_flash_disable(led);
 	if (rc || !current_ua)
 		return rc;
 	if (flash_data->battery && strobe == HW_STROBE)
 		return -EOPNOTSUPP;
 
-	rc = qcom_flash_thermal_limit(flash_data, &limit_ua);
+	rc = qcom_flash_output_limit(flash_data, &limit_ua);
 	if (rc)
 		return rc;
-	if (IS_REACHABLE(CONFIG_CHARGER_QCOM_SMB2) && flash_data->battery) {
-		rc = qcom_flash_limit_by_battery(flash_data->battery, &limit_ua);
-		if (rc)
-			return rc;
-	}
 
 	if (limit_ua <= flash_data->total_ua)
 		return -EAGAIN;
@@ -509,6 +520,18 @@ static int qcom_flash_set_output(struct qcom_flash_led *led, enum led_mode mode,
 		qcom_flash_disable(led);
 
 	return rc;
+}
+
+static int qcom_flash_set_output(struct qcom_flash_led *led, enum led_mode mode,
+				 enum led_strobe strobe, u32 current_ua, u32 timeout_ms)
+{
+	struct qcom_flash_data *flash_data = led->flash_data;
+
+	guard(mutex)(&flash_data->lock);
+	if (flash_data->pair)
+		return -EBUSY;
+
+	return qcom_flash_set_output_locked(led, mode, strobe, current_ua, timeout_ms);
 }
 
 static inline struct qcom_flash_led *flcdev_to_qcom_fled(struct led_classdev_flash *flcdev)
@@ -643,6 +666,118 @@ static const struct led_flash_ops qcom_flash_ops = {
 	.timeout_set = qcom_flash_timeout_set,
 	.fault_get = qcom_flash_fault_get,
 };
+
+/* A validated pair contains both flash LED devices of a guarded controller. */
+int qcom_flash_pair_get_limits(const struct qcom_flash_pair *pair, u32 torch_ma[2])
+{
+	struct qcom_flash_led *first, *second;
+
+	if (!pair->leds[0] || !pair->leds[1] || pair->leds[0] == pair->leds[1] ||
+	    pair->leds[0]->ops != &qcom_flash_ops || pair->leds[1]->ops != &qcom_flash_ops)
+		return -EINVAL;
+
+	first = flcdev_to_qcom_fled(pair->leds[0]);
+	second = flcdev_to_qcom_fled(pair->leds[1]);
+	if (first->flash_data != second->flash_data || first->flash_data->leds_count != 2 ||
+	    !first->flash_data->battery)
+		return -EINVAL;
+
+	torch_ma[0] = first->max_torch_current_ma;
+	torch_ma[1] = second->max_torch_current_ma;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_flash_pair_get_limits);
+
+int qcom_flash_pair_acquire(const struct qcom_flash_pair *pair)
+{
+	struct qcom_flash_data *flash_data = flcdev_to_qcom_fled(pair->leds[0])->flash_data;
+
+	guard(mutex)(&flash_data->lock);
+	if (flash_data->pair || flash_data->total_ua)
+		return -EBUSY;
+
+	flash_data->pair = pair;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_flash_pair_acquire);
+
+static int qcom_flash_pair_disable(const struct qcom_flash_pair *pair)
+{
+	int rc, second;
+
+	rc = qcom_flash_disable(flcdev_to_qcom_fled(pair->leds[0]));
+	second = qcom_flash_disable(flcdev_to_qcom_fled(pair->leds[1]));
+
+	return rc ?: second;
+}
+
+int qcom_flash_pair_release(const struct qcom_flash_pair *pair)
+{
+	struct qcom_flash_data *flash_data = flcdev_to_qcom_fled(pair->leds[0])->flash_data;
+	int rc;
+
+	guard(mutex)(&flash_data->lock);
+	if (flash_data->pair != pair)
+		return -EACCES;
+
+	rc = qcom_flash_pair_disable(pair);
+	flash_data->pair = NULL;
+
+	return rc;
+}
+EXPORT_SYMBOL_GPL(qcom_flash_pair_release);
+
+int qcom_flash_pair_available(const struct qcom_flash_pair *pair, u32 *current_ua)
+{
+	struct qcom_flash_data *flash_data = flcdev_to_qcom_fled(pair->leds[0])->flash_data;
+	int rc;
+
+	guard(mutex)(&flash_data->lock);
+	if (flash_data->pair != pair)
+		return -EACCES;
+
+	rc = qcom_flash_output_limit(flash_data, current_ua);
+	if (!rc)
+		*current_ua -= min(*current_ua, flash_data->total_ua);
+
+	return rc;
+}
+EXPORT_SYMBOL_GPL(qcom_flash_pair_available);
+
+int qcom_flash_pair_set(const struct qcom_flash_pair *pair, bool flash, const u32 current_ma[2])
+{
+	struct qcom_flash_data *flash_data = flcdev_to_qcom_fled(pair->leds[0])->flash_data;
+	unsigned int i;
+	int rc;
+
+	guard(mutex)(&flash_data->lock);
+	if (flash_data->pair != pair)
+		return -EACCES;
+
+	rc = qcom_flash_pair_disable(pair);
+	if (rc)
+		return rc;
+
+	for (i = 0; i < ARRAY_SIZE(pair->leds); i++) {
+		struct qcom_flash_led *led = flcdev_to_qcom_fled(pair->leds[i]);
+		u32 limit_ua = flash ? led->max_flash_current_ua :
+				       led->max_torch_current_ma * UA_PER_MA;
+		u32 current_ua = min(current_ma[i], limit_ua / UA_PER_MA) * UA_PER_MA;
+
+		if (!current_ua)
+			continue;
+		rc = qcom_flash_set_output_locked(led, flash ? FLASH_MODE : TORCH_MODE, SW_STROBE,
+						  current_ua, flash ? led->max_timeout_ms : 0);
+		if (rc) {
+			qcom_flash_pair_disable(pair);
+			return rc;
+		}
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_flash_pair_set);
 
 #if IS_ENABLED(CONFIG_V4L2_FLASH_LED_CLASS)
 static int qcom_flash_external_strobe_set(struct v4l2_flash *v4l2_flash, bool enable)
