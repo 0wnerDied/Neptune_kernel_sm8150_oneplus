@@ -60,7 +60,6 @@ static struct i2c_adapter *camx_eeprom_adapter(struct i2c_client *sensor)
 static int camx_read_vendor(struct i2c_client *sensor, u32 expected)
 {
 	struct i2c_adapter *adapter = camx_eeprom_adapter(sensor);
-	struct i2c_client *eeprom;
 	u8 address[2], vendor[2];
 	struct i2c_msg msgs[] = {
 		{ .addr = CAMX_TELEPHOTO_EEPROM_ADDR, .len = sizeof(address), .buf = address },
@@ -72,21 +71,13 @@ static int camx_read_vendor(struct i2c_client *sensor, u32 expected)
 	if (!adapter)
 		return -ENODEV;
 
-	eeprom = i2c_new_dummy_device(adapter, CAMX_TELEPHOTO_EEPROM_ADDR);
-	if (IS_ERR(eeprom)) {
-		ret = PTR_ERR(eeprom);
-		goto put_adapter;
-	}
-
+	/* This record shares the IMX586 module EEPROM on the same adapter. */
 	put_unaligned_be16(CAMX_TELEPHOTO_VENDOR_REG, address);
 	ret = i2c_transfer(adapter, msgs, ARRAY_SIZE(msgs));
 	if (ret == ARRAY_SIZE(msgs))
 		ret = get_unaligned_le16(vendor) == expected ? 0 : -ENODEV;
 	else if (ret >= 0)
 		ret = -EIO;
-	i2c_unregister_device(eeprom);
-
-put_adapter:
 	i2c_put_adapter(adapter);
 
 	return ret;
