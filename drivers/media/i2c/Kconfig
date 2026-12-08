@@ -989,6 +989,18 @@ config VIDEO_LC898217XC
 	  subdevice and communicates with the controller over I2C.
 	  Build it as a module by selecting M. The module is named lc898217xc.
 
+config VIDEO_LC898124EP3
+	tristate "OnePlus 7 Pro LC898124EP3 OIS firmware support"
+	depends on NVMEM && OF && PM
+	select CRYPTO_LIB_SHA256
+	select FW_LOADER
+	select V4L2_CCI_I2C
+	help
+	  Prepare the onsemi LC898124EP3 optical image stabilization
+	  controller on the OnePlus 7 Pro main camera. Select the factory
+	  firmware using the camera module EEPROM and verify its download
+	  whenever the controller is powered up.
+
 endif
 
 menu "Flash devices"
