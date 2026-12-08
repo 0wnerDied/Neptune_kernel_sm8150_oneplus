@@ -965,17 +965,46 @@ config DRM_PANEL_SAMSUNG_LTL106HL02
 	  will be called panel-samsung-ltl106hl02.
 
 config DRM_PANEL_SAMSUNG_ONEPLUS_DSC
-	tristate "Samsung S6E3HC2 panel for the OnePlus 7 Pro"
+	tristate "Samsung panels for the OnePlus 7 and 7 Pro"
 	depends on GPIOLIB && OF && REGULATOR
 	depends on DRM_MIPI_DSI
 	depends on BACKLIGHT_CLASS_DEVICE
 	select DRM_DISPLAY_HELPER
 	select DRM_DISPLAY_DSC_HELPER
 	help
-	  Enable the Samsung 1440x3120 AMOLED command-mode panel found in the
-	  OnePlus 7 Pro. The panel uses Display Stream Compression over DSI.
-	  The driver supports the native resolution at 60 and 90 Hz and
-	  controls brightness through DSI commands.
+	  Enable the Samsung command-mode AMOLED panels on the OnePlus 7
+	  and 7 Pro. The S6E3FC2X01 uses uncompressed 1080x2340 at 60 Hz.
+	  The S6E3HC2 uses Display Stream Compression at 1440x3120 and
+	  supports 60 and 90 Hz. Both use DSI brightness commands.
+
+config DRM_PANEL_SAMSUNG_ONEPLUS_DC_DIMMING
+	bool "OnePlus 7 Pro low-brightness DC dimming"
+	depends on DRM_PANEL_SAMSUNG_ONEPLUS_DSC=y && DRM_MSM=y && DRM_MSM_DPU
+	help
+	  Restore the OnePlus 7 Pro Android DC dimming switch. At low brightness
+	  clamp the S6E3HC2 panel DBV at the flicker-free hardware floor and
+	  scale linear exposure through 15-bit MSM DPU DSPP PCC coefficients
+	  with PingPong spatial dithering. The panel returns to its standard
+	  brightness controls for always-on and fingerprint modes.
+
+config DRM_PANEL_SAMSUNG_ONEPLUS_FOD
+	bool "OnePlus 7 Pro optical fingerprint display control"
+	depends on DRM_PANEL_SAMSUNG_ONEPLUS_DSC=y && DRM_MSM=y && DRM_MSM_DPU
+	depends on INPUT_GOODIX_GF9508
+	help
+	  Enable the normal-screen optical fingerprint display sequence and the
+	  vendor connector attributes that request it on the OnePlus 7 Pro.
+	  A matching OnePlus SM8150 MSM DPU connector supplies the dim layer and
+	  confirms a normal-screen pressed overlay with its frame interrupt.
+
+config DRM_PANEL_SAMSUNG_ONEPLUS_GAMMA
+	bool "OnePlus 7 Pro panel refresh gamma calibration"
+	depends on DRM_PANEL_SAMSUNG_ONEPLUS_DSC=y && ONEPLUS_BOOT_MODE
+	help
+	  Capture the OnePlus 7 Pro Samsung panel's factory 60 and 90 Hz gamma
+	  calibration and restore the table for the selected mode after reset.
+	  A panel production revision check limits capture to supported units.
+	  The driver uses the panel startup settings if calibration fails.
 
 config DRM_PANEL_SAMSUNG_S6E3FA7
 	tristate "Samsung S6E3FA7 panel driver"
