@@ -3,7 +3,14 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  */
 
-#include "drm/drm_bridge_connector.h"
+#include <linux/of.h>
+#include <linux/slab.h>
+
+#include <drm/drm_atomic_uapi.h>
+#include <drm/drm_bridge_connector.h>
+#include <drm/drm_managed.h>
+#include <drm/drm_print.h>
+#include <drm/drm_property.h>
 
 #include "msm_kms.h"
 #include "dsi.h"
@@ -126,8 +133,11 @@ static int enable_phy(struct msm_dsi *msm_dsi,
 {
 	struct msm_dsi_phy_clk_request clk_req;
 	bool is_bonded_dsi = IS_BONDED_DSI();
+	int ret;
 
-	msm_dsi_host_get_phy_clk_req(msm_dsi->host, &clk_req, is_bonded_dsi);
+	ret = msm_dsi_host_get_phy_clk_req(msm_dsi->host, &clk_req, is_bonded_dsi);
+	if (ret)
+		return ret;
 
 	return msm_dsi_phy_enable(msm_dsi->phy, &clk_req, shared_timings);
 }
@@ -148,8 +158,12 @@ dsi_mgr_phy_enable(int id,
 	 */
 	if (IS_BONDED_DSI() && mdsi && sdsi) {
 		if (!mdsi->phy_enabled && !sdsi->phy_enabled) {
-			msm_dsi_host_reset_phy(mdsi->host);
-			msm_dsi_host_reset_phy(sdsi->host);
+			ret = msm_dsi_host_reset_phy(mdsi->host);
+			if (ret)
+				return ret;
+			ret = msm_dsi_host_reset_phy(sdsi->host);
+			if (ret)
+				return ret;
 
 			ret = enable_phy(mdsi,
 					 &shared_timings[DSI_CLOCK_MASTER]);
@@ -163,7 +177,9 @@ dsi_mgr_phy_enable(int id,
 			}
 		}
 	} else {
-		msm_dsi_host_reset_phy(msm_dsi->host);
+		ret = msm_dsi_host_reset_phy(msm_dsi->host);
+		if (ret)
+			return ret;
 		ret = enable_phy(msm_dsi, &shared_timings[id]);
 		if (ret)
 			return ret;
@@ -212,13 +228,24 @@ static int dsi_mgr_bridge_power_on(struct drm_bridge *bridge)
 {
 	int id = dsi_mgr_bridge_get_id(bridge);
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
-	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
 	struct mipi_dsi_host *host = msm_dsi->host;
 	struct msm_dsi_phy_shared_timings phy_shared_timings[DSI_MAX];
 	bool is_bonded_dsi = IS_BONDED_DSI();
+	struct msm_dsi *other_dsi = is_bonded_dsi ? dsi_mgr_get_other_dsi(id) : NULL;
 	int ret;
 
 	DBG("id=%d", id);
+
+	/* The PHY polls REFGEN_READY during bring-up. */
+	ret = msm_dsi_host_enable_supplies(host);
+	if (ret)
+		return ret;
+
+	if (other_dsi) {
+		ret = msm_dsi_host_enable_supplies(other_dsi->host);
+		if (ret)
+			goto disable_supplies;
+	}
 
 	ret = dsi_mgr_phy_enable(id, phy_shared_timings);
 	if (ret)
@@ -230,23 +257,16 @@ static int dsi_mgr_bridge_power_on(struct drm_bridge *bridge)
 		goto host_on_fail;
 	}
 
-	if (is_bonded_dsi && msm_dsi1) {
-		ret = msm_dsi_host_power_on(msm_dsi1->host,
-				&phy_shared_timings[DSI_1], is_bonded_dsi, msm_dsi1->phy);
+	if (other_dsi) {
+		ret = msm_dsi_host_power_on(other_dsi->host,
+					   &phy_shared_timings[other_dsi->id],
+					   is_bonded_dsi, other_dsi->phy);
 		if (ret) {
-			pr_err("%s: power on host1 failed, %d\n",
-							__func__, ret);
+			pr_err("%s: power on host %d failed, %d\n",
+			       __func__, other_dsi->id, ret);
 			goto host1_on_fail;
 		}
 	}
-
-	/*
-	 * Enable before preparing the panel, disable after unpreparing, so
-	 * that the panel can communicate over the DSI link.
-	 */
-	msm_dsi_host_enable_irq(host);
-	if (is_bonded_dsi && msm_dsi1)
-		msm_dsi_host_enable_irq(msm_dsi1->host);
 
 	return 0;
 
@@ -255,6 +275,10 @@ host1_on_fail:
 host_on_fail:
 	dsi_mgr_phy_disable(id);
 phy_en_fail:
+	if (other_dsi)
+		msm_dsi_host_disable_supplies(other_dsi->host);
+disable_supplies:
+	msm_dsi_host_disable_supplies(host);
 	return ret;
 }
 
@@ -262,17 +286,16 @@ static void dsi_mgr_bridge_power_off(struct drm_bridge *bridge)
 {
 	int id = dsi_mgr_bridge_get_id(bridge);
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
-	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
+	struct msm_dsi *other_dsi = IS_BONDED_DSI() ? dsi_mgr_get_other_dsi(id) : NULL;
 	struct mipi_dsi_host *host = msm_dsi->host;
-	bool is_bonded_dsi = IS_BONDED_DSI();
 
-	msm_dsi_host_disable_irq(host);
-	if (is_bonded_dsi && msm_dsi1) {
-		msm_dsi_host_disable_irq(msm_dsi1->host);
-		msm_dsi_host_power_off(msm_dsi1->host);
-	}
+	if (other_dsi)
+		msm_dsi_host_power_off(other_dsi->host);
 	msm_dsi_host_power_off(host);
 	dsi_mgr_phy_disable(id);
+	if (other_dsi)
+		msm_dsi_host_disable_supplies(other_dsi->host);
+	msm_dsi_host_disable_supplies(host);
 }
 
 static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
@@ -280,9 +303,9 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
 {
 	int id = dsi_mgr_bridge_get_id(bridge);
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
-	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
 	struct mipi_dsi_host *host = msm_dsi->host;
 	bool is_bonded_dsi = IS_BONDED_DSI();
+	struct msm_dsi *other_dsi = is_bonded_dsi ? dsi_mgr_get_other_dsi(id) : NULL;
 	int ret;
 
 	DBG("id=%d", id);
@@ -303,13 +326,22 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
 		goto host_en_fail;
 	}
 
-	if (is_bonded_dsi && msm_dsi1) {
-		ret = msm_dsi_host_enable(msm_dsi1->host);
+	if (other_dsi) {
+		ret = msm_dsi_host_enable(other_dsi->host);
 		if (ret) {
-			pr_err("%s: enable host1 failed, %d\n", __func__, ret);
+			pr_err("%s: enable host %d failed, %d\n",
+			       __func__, other_dsi->id, ret);
 			goto host1_en_fail;
 		}
 	}
+
+	/*
+	 * Enable before preparing the panel, disable after unpreparing, so
+	 * that the panel can communicate over the DSI link.
+	 */
+	msm_dsi_host_enable_irq(host);
+	if (other_dsi)
+		msm_dsi_host_enable_irq(other_dsi->host);
 
 	return;
 
@@ -337,34 +369,33 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
 {
 	int id = dsi_mgr_bridge_get_id(bridge);
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
-	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
+	struct msm_dsi *other_dsi = IS_BONDED_DSI() ? dsi_mgr_get_other_dsi(id) : NULL;
 	struct mipi_dsi_host *host = msm_dsi->host;
-	bool is_bonded_dsi = IS_BONDED_DSI();
 	int ret;
 
 	DBG("id=%d", id);
 
 	/*
-	 * Do nothing with the host if it is slave-DSI in case of bonded DSI.
-	 * It is safe to call dsi_mgr_phy_disable() here because a single PHY
-	 * won't be diabled until both PHYs request disable.
+	 * Atomic disable can follow a failed pre-enable. Only the bridge
+	 * that still owns the PHY can touch the host, PLL and IRQ.
 	 */
-	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
-		goto disable_phy;
+	if (!msm_dsi->phy_enabled)
+		return;
+
+	msm_dsi_host_disable_irq(host);
+	if (other_dsi)
+		msm_dsi_host_disable_irq(other_dsi->host);
 
 	ret = msm_dsi_host_disable(host);
 	if (ret)
 		pr_err("%s: host %d disable failed, %d\n", __func__, id, ret);
 
-	if (is_bonded_dsi && msm_dsi1) {
-		ret = msm_dsi_host_disable(msm_dsi1->host);
+	if (other_dsi) {
+		ret = msm_dsi_host_disable(other_dsi->host);
 		if (ret)
-			pr_err("%s: host1 disable failed, %d\n", __func__, ret);
+			pr_err("%s: host %d disable failed, %d\n",
+			       __func__, other_dsi->id, ret);
 	}
-
-	msm_dsi_host_disable_irq(host);
-	if (is_bonded_dsi && msm_dsi1)
-		msm_dsi_host_disable_irq(msm_dsi1->host);
 
 	/* Save PHY status if it is a clock source */
 	msm_dsi_phy_pll_save_state(msm_dsi->phy);
@@ -373,15 +404,17 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
 	if (ret)
 		pr_err("%s: host %d power off failed,%d\n", __func__, id, ret);
 
-	if (is_bonded_dsi && msm_dsi1) {
-		ret = msm_dsi_host_power_off(msm_dsi1->host);
+	if (other_dsi) {
+		ret = msm_dsi_host_power_off(other_dsi->host);
 		if (ret)
-			pr_err("%s: host1 power off failed, %d\n",
-								__func__, ret);
+			pr_err("%s: host %d power off failed, %d\n",
+			       __func__, other_dsi->id, ret);
 	}
 
-disable_phy:
 	dsi_mgr_phy_disable(id);
+	if (other_dsi)
+		msm_dsi_host_disable_supplies(other_dsi->host);
+	msm_dsi_host_disable_supplies(host);
 }
 
 static void dsi_mgr_bridge_mode_set(struct drm_bridge *bridge,
@@ -416,6 +449,8 @@ static enum drm_mode_status dsi_mgr_bridge_mode_valid(struct drm_bridge *bridge,
 	unsigned long byte_clk_rate;
 
 	byte_clk_rate = dsi_byte_clk_get_rate(host, IS_BONDED_DSI(), mode);
+	if (!byte_clk_rate)
+		return MODE_CLOCK_RANGE;
 
 	opp = dev_pm_opp_find_freq_ceil(&pdev->dev, &byte_clk_rate);
 	if (!IS_ERR(opp)) {
@@ -457,14 +492,165 @@ static const struct drm_bridge_funcs dsi_mgr_bridge_funcs = {
 	.mode_valid = dsi_mgr_bridge_mode_valid,
 };
 
+const char *msm_dsi_oneplus_panel_name(const struct device_node *np)
+{
+	if (of_device_is_compatible(np, "samsung,oneplus-dsc"))
+		return "samsung dsc cmd mode oneplus dsi panel";
+	if (of_device_is_compatible(np, "samsung,s6e3fc2x01-oneplus-7"))
+		return "samsung s6e3fc2x01 cmd mode dsi panel";
+
+	return NULL;
+}
+
+static void dsi_mgr_put_connector_capabilities(struct drm_device *dev, void *data)
+{
+	drm_property_blob_put(data);
+}
+
+static int dsi_mgr_attach_panel_capabilities(struct msm_dsi *msm_dsi,
+					     struct drm_connector *connector,
+					     const char *name)
+{
+	struct drm_device *dev = connector->dev;
+	struct drm_property_blob *blob;
+	struct drm_property *property;
+	char info[128];
+	const char *mode;
+	int len, ret;
+
+	/* The Android composer reads the primary display role from this blob. */
+	mode = msm_dsi_host_get_mode_flags(msm_dsi->host) & MIPI_DSI_MODE_VIDEO ?
+		"video" : "command";
+	len = scnprintf(info, sizeof(info), "display type=primary\n"
+			"panel name=%s\npanel mode=%s\n", name, mode);
+
+	property = drm_property_create(dev, DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE,
+				       "capabilities", 0);
+	if (!property)
+		return -ENOMEM;
+
+	blob = drm_property_create_blob(dev, len, info);
+	if (IS_ERR(blob))
+		return PTR_ERR(blob);
+
+	ret = drmm_add_action_or_reset(dev, dsi_mgr_put_connector_capabilities, blob);
+	if (ret)
+		return ret;
+
+	drm_object_attach_property(&connector->base, property, blob->base.id);
+
+	return 0;
+}
+
+struct dsi_panel_topology {
+	struct drm_property *property;
+	struct drm_property_blob *blob;
+	const char *timing;
+	unsigned long bit_clk_rate;
+};
+
+static void dsi_mgr_put_panel_topology(struct drm_device *dev, void *data)
+{
+	struct dsi_panel_topology *topology = data;
+
+	drm_property_blob_put(topology->blob);
+}
+
+static void dsi_mgr_update_panel_topology(struct drm_connector *connector,
+					  void *data)
+{
+	static const char format[] = "mode_name=%s\n%s%s";
+	struct dsi_panel_topology *topology = data;
+	struct drm_device *dev = connector->dev;
+	struct list_head *modes = &connector->modes;
+	const struct drm_display_mode *mode;
+	char link_rate[sizeof("bit_clk_rate=18446744073709551615\n")] = {};
+	char stack_info[320];
+	size_t size, len = 0;
+	char *info = NULL;
+	int ret = 0;
+
+	/* The composer expects one topology record per probed mode. */
+	if (!list_empty(modes)) {
+		if (topology->bit_clk_rate)
+			scnprintf(link_rate, sizeof(link_rate), "bit_clk_rate=%lu\n",
+				  topology->bit_clk_rate);
+
+		size = array_size(list_count_nodes(modes),
+				  sizeof(format) + DRM_DISPLAY_MODE_LEN +
+				  strlen(link_rate) + strlen(topology->timing));
+		if (size <= sizeof(stack_info)) {
+			info = stack_info;
+			size = sizeof(stack_info);
+		} else {
+			info = kmalloc(size, GFP_KERNEL);
+		}
+		if (info)
+			list_for_each_entry(mode, modes, head)
+				len += scnprintf(info + len, size - len, format,
+						 mode->name, link_rate, topology->timing);
+	}
+
+	drm_modeset_lock(&dev->mode_config.connection_mutex, NULL);
+	if (!topology->blob || topology->blob->length != len ||
+	    memcmp(topology->blob->data, info, len))
+		ret = drm_property_replace_global_blob(dev, &topology->blob, len,
+						       info, &connector->base,
+						       topology->property);
+	if (ret) {
+		drm_dbg_kms(dev, "could not publish panel topology: %d\n", ret);
+		drm_property_replace_global_blob(dev, &topology->blob, 0, NULL,
+						 &connector->base, topology->property);
+	}
+	drm_modeset_unlock(&dev->mode_config.connection_mutex);
+	if (info != stack_info)
+		kfree(info);
+}
+
+static int dsi_mgr_attach_panel_topology(struct msm_dsi *msm_dsi,
+					 struct drm_connector *connector)
+{
+	struct drm_device *dev = connector->dev;
+	struct dsi_panel_topology *topology;
+	int ret;
+
+	topology = drmm_kzalloc(dev, sizeof(*topology), GFP_KERNEL);
+	if (!topology)
+		return -ENOMEM;
+
+	/* The uncompressed OnePlus 7 uses a single mixer and the 14 ms default. */
+	topology->timing = msm_dsi_get_dsc_config(msm_dsi) ?
+		"topology=sde_dualpipe_dscmerge\nmdp_transfer_time_us=8000\n" :
+		"topology=sde_singlepipe\nmdp_transfer_time_us=14000\n";
+	topology->bit_clk_rate = msm_dsi_host_get_fixed_bit_clk_rate(msm_dsi->host);
+	topology->property = drm_property_create(dev,
+						 DRM_MODE_PROP_BLOB |
+						 DRM_MODE_PROP_IMMUTABLE,
+						 "mode_properties", 0);
+	if (!topology->property)
+		return -ENOMEM;
+
+	ret = drmm_add_action_or_reset(dev, dsi_mgr_put_panel_topology, topology);
+	if (ret)
+		return ret;
+
+	drm_object_attach_property(&connector->base, topology->property, 0);
+	drm_bridge_connector_set_mode_probe(connector, dsi_mgr_update_panel_topology,
+					    topology);
+
+	return 0;
+}
+
 /* initialize bridge */
 int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 				   struct drm_encoder *encoder)
 {
 	struct drm_device *dev = msm_dsi->dev;
+	struct drm_bridge *panel_bridge = msm_dsi->next_bridge;
 	struct drm_bridge *bridge;
 	struct dsi_bridge *dsi_bridge;
 	struct drm_connector *connector;
+	const char *name;
 	int ret;
 
 	dsi_bridge = devm_drm_bridge_alloc(msm_dsi->dev->dev, struct dsi_bridge, base,
@@ -490,7 +676,26 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 		return PTR_ERR(connector);
 	}
 
-	return 0;
+	if (msm_dsi->id != DSI_0 || !panel_bridge || !drm_bridge_is_panel(panel_bridge))
+		return 0;
+
+	name = msm_dsi_oneplus_panel_name(panel_bridge->of_node);
+	if (!name)
+		return 0;
+
+	ret = dsi_mgr_attach_panel_capabilities(msm_dsi, connector, name);
+	if (ret || msm_dsi_is_bonded_dsi(msm_dsi))
+		return ret;
+
+	ret = dsi_mgr_attach_panel_topology(msm_dsi, connector);
+	if (ret || !msm_dsi_is_cmd_mode(msm_dsi))
+		return ret;
+
+	ret = drm_connector_attach_legacy_lp_property(connector);
+	if (ret)
+		return ret;
+
+	return drm_connector_attach_legacy_retire_fence(connector);
 }
 
 int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)

@@ -3,9 +3,11 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/of.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/platform_device.h>
-#include <linux/pm_clock.h>
 #include <linux/pm_runtime.h>
 #include <dt-bindings/phy/phy.h>
 
@@ -582,7 +584,7 @@ static const struct of_device_id dsi_phy_dt_match[] = {
 	{ .compatible = "qcom,kaanapali-dsi-phy-3nm",
 	  .data = &dsi_phy_3nm_kaanapali_cfgs },
 #endif
-	{}
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, dsi_phy_dt_match);
 
@@ -608,6 +610,46 @@ static int dsi_phy_get_id(struct msm_dsi_phy *phy)
 	}
 
 	return -EINVAL;
+}
+
+static void dsi_phy_disable_boot_pll(void *data)
+{
+	clk_disable_unprepare(data);
+}
+
+void msm_dsi_phy_release_boot_pll(struct msm_dsi_phy *phy)
+{
+	if (!phy->boot_pll)
+		return;
+
+	devm_release_action(&phy->pdev->dev, dsi_phy_disable_boot_pll, phy->boot_pll);
+	phy->boot_pll = NULL;
+}
+
+static int dsi_phy_hold_boot_pll(struct msm_dsi_phy *phy)
+{
+	struct device *dev = &phy->pdev->dev;
+	struct clk *pll;
+	int ret;
+
+	if (!phy->pll_on || phy->id || !oneplus_sm8150_machine())
+		return 0;
+
+	/* DISPCC reparents its byte and pixel clocks as soon as we publish the PLL. */
+	pll = devm_clk_hw_get_clk(dev, phy->vco_hw, "boot-pll");
+	if (IS_ERR(pll))
+		return PTR_ERR(pll);
+
+	ret = clk_prepare_enable(pll);
+	if (ret)
+		return ret;
+
+	ret = devm_add_action_or_reset(dev, dsi_phy_disable_boot_pll, pll);
+	if (ret)
+		return ret;
+
+	phy->boot_pll = pll;
+	return 0;
 }
 
 static int dsi_phy_driver_probe(struct platform_device *pdev)
@@ -683,27 +725,37 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, phy);
 
+	phy->iface_clk = devm_clk_get(dev, "iface");
+	if (IS_ERR(phy->iface_clk))
+		return dev_err_probe(dev, PTR_ERR(phy->iface_clk),
+				     "Unable to get iface clk\n");
+
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		return ret;
 
-	ret = devm_pm_clk_create(dev);
+	ret = pm_runtime_resume_and_get(dev);
 	if (ret)
 		return ret;
 
-	ret = pm_clk_add(dev, "iface");
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "Unable to get iface clk\n");
-
 	if (phy->cfg->ops.pll_init) {
 		ret = phy->cfg->ops.pll_init(phy);
-		if (ret)
+		if (ret) {
+			pm_runtime_put(dev);
 			return dev_err_probe(dev, ret,
 					     "PLL init failed; need separate clk driver\n");
+		}
+	}
+
+	ret = dsi_phy_hold_boot_pll(phy);
+	if (ret) {
+		pm_runtime_put(dev);
+		return dev_err_probe(dev, ret, "Failed to hold the boot PLL\n");
 	}
 
 	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get,
 				     phy->provided_clocks);
+	pm_runtime_put(dev);
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "Failed to register clk provider\n");
@@ -711,8 +763,25 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int dsi_phy_runtime_suspend(struct device *dev)
+{
+	struct msm_dsi_phy *phy = dev_get_drvdata(dev);
+
+	clk_disable_unprepare(phy->iface_clk);
+	return 0;
+}
+
+static int dsi_phy_runtime_resume(struct device *dev)
+{
+	struct msm_dsi_phy *phy = dev_get_drvdata(dev);
+
+	return clk_prepare_enable(phy->iface_clk);
+}
+
 static const struct dev_pm_ops dsi_phy_pm_ops = {
-	SET_RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+	LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				 pm_runtime_force_resume)
+	RUNTIME_PM_OPS(dsi_phy_runtime_suspend, dsi_phy_runtime_resume, NULL)
 };
 
 static struct platform_driver dsi_phy_platform_driver = {
@@ -720,7 +789,7 @@ static struct platform_driver dsi_phy_platform_driver = {
 	.driver     = {
 		.name   = "msm_dsi_phy",
 		.of_match_table = dsi_phy_dt_match,
-		.pm = &dsi_phy_pm_ops,
+		.pm = pm_ptr(&dsi_phy_pm_ops),
 	},
 };
 
@@ -849,6 +918,12 @@ int msm_dsi_phy_pll_restore_state(struct msm_dsi_phy *phy)
 
 void msm_dsi_phy_snapshot(struct msm_disp_state *disp_state, struct msm_dsi_phy *phy)
 {
+	if (!phy)
+		return;
+
+	if (pm_runtime_get_if_active(&phy->pdev->dev) <= 0)
+		return;
+
 	msm_disp_snapshot_add_block(disp_state,
 			phy->base_size, phy->base,
 			"dsi%d_phy", phy->id);
@@ -868,4 +943,6 @@ void msm_dsi_phy_snapshot(struct msm_disp_state *disp_state, struct msm_dsi_phy 
 		msm_disp_snapshot_add_block(disp_state,
 			phy->reg_size, phy->reg_base,
 			"dsi%d_reg", phy->id);
+
+	pm_runtime_put(&phy->pdev->dev);
 }

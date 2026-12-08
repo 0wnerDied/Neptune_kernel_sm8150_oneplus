@@ -35,22 +35,20 @@ static int dsi_get_phy(struct msm_dsi *msm_dsi)
 	}
 
 	phy_pdev = of_find_device_by_node(phy_node);
-	if (phy_pdev) {
-		msm_dsi->phy = platform_get_drvdata(phy_pdev);
-		msm_dsi->phy_dev = &phy_pdev->dev;
-	}
-
 	of_node_put(phy_node);
 
 	if (!phy_pdev) {
 		DRM_DEV_ERROR(&pdev->dev, "%s: phy driver is not ready\n", __func__);
 		return -EPROBE_DEFER;
 	}
+	msm_dsi->phy = platform_get_drvdata(phy_pdev);
 	if (!msm_dsi->phy) {
 		put_device(&phy_pdev->dev);
 		DRM_DEV_ERROR(&pdev->dev, "%s: phy driver is not ready\n", __func__);
 		return -EPROBE_DEFER;
 	}
+
+	msm_dsi->phy_dev = &phy_pdev->dev;
 
 	return 0;
 }
@@ -147,6 +145,7 @@ static void dsi_unbind(struct device *dev, struct device *master,
 	struct msm_drm_private *priv = dev_get_drvdata(master);
 	struct msm_dsi *msm_dsi = dev_get_drvdata(dev);
 
+	msm_dsi_set_cmd_sync(msm_dsi, NULL);
 	msm_dsi_tx_buf_free(msm_dsi->host);
 	priv->kms->dsi[msm_dsi->id] = NULL;
 }
@@ -196,7 +195,7 @@ static const struct of_device_id dt_match[] = {
 
 	/* Deprecated, don't use */
 	{ .compatible = "qcom,dsi-ctrl-6g-qcm2290" },
-	{}
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, dt_match);
 
