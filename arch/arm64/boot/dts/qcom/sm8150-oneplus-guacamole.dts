@@ -123,6 +123,10 @@
 	qcom,dma-device = <&audio_dma>;
 };
 
+&q6afe {
+	qcom,dma-device = <&audio_dma>;
+};
+
 &q6core {
 	pinctrl-0 = <&stm6620_ship_mode_default>;
 

@@ -245,6 +245,19 @@ struct q6afe_port_config {
 };
 
 struct q6afe_port;
+struct dma_buf;
+
+enum q6afe_calibration_type {
+	Q6AFE_CAL_COMMON_RX,
+	Q6AFE_CAL_COMMON_TX,
+	Q6AFE_CAL_AANC,
+	Q6AFE_CAL_TOPOLOGY,
+	Q6AFE_CAL_LSM_TX,
+};
+
+int q6afe_map_calibration(struct device *dev, enum q6afe_calibration_type type, u32 slot,
+			 struct dma_buf *dmabuf);
+int q6afe_unmap_calibration(struct device *dev, enum q6afe_calibration_type type, u32 slot);
 
 struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id);
 int q6afe_port_start(struct q6afe_port *port);

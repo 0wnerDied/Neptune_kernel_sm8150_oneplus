@@ -3,6 +3,8 @@
 // Copyright (c) 2018, Linaro Limited
 
 #include <dt-bindings/sound/qcom,q6afe.h>
+#include <linux/completion.h>
+#include <linux/dma-buf.h>
 #include <linux/slab.h>
 #include <linux/kernel.h>
 #include <linux/uaccess.h>
@@ -15,7 +17,9 @@
 #include <linux/of_platform.h>
 #include <linux/spinlock.h>
 #include <linux/delay.h>
+#include <linux/sizes.h>
 #include <linux/soc/qcom/apr.h>
+#include <linux/unaligned.h>
 #include <sound/soc.h>
 #include <sound/soc-dai.h>
 #include <sound/pcm.h>
@@ -23,6 +27,7 @@
 #include "q6dsp-errno.h"
 #include "q6core.h"
 #include "q6afe.h"
+#include "q6dsp-dma.h"
 
 /* AFE CMDs */
 #define AFE_PORT_CMD_DEVICE_START	0x000100E5
@@ -391,6 +396,42 @@
 #define AFE_CMD_RESP_AVAIL	0
 #define AFE_CMD_RESP_NONE	1
 #define AFE_CLK_TOKEN		1024
+#define AFE_CAL_TOKEN		BIT(31)
+#define AFE_CMD_MAP		0x000100ea
+#define AFE_RSP_MAP		0x000100eb
+#define AFE_CMD_UNMAP		0x000100ec
+#define AFE_SHMEM8_4K_POOL	3
+
+struct q6afe_calibration_slot {
+	struct list_head node;
+	struct q6dsp_dma_lease *lease;
+	enum q6afe_calibration_type type;
+	u32 slot;
+	u32 handle;
+};
+
+struct q6afe_calibration_reply {
+	struct completion done;
+	u32 token;
+	u32 opcode;
+	u32 handle;
+	int status;
+};
+
+struct q6afe_map_packet {
+	struct apr_hdr hdr;
+	__le16 pool;
+	__le16 regions;
+	__le32 property;
+	__le32 addr_lo;
+	__le32 addr_hi;
+	__le32 size;
+} __packed;
+
+struct q6afe_unmap_packet {
+	struct apr_hdr hdr;
+	__le32 handle;
+} __packed;
 
 struct q6afe {
 	struct apr_device *apr;
@@ -402,7 +443,14 @@ struct q6afe {
 	wait_queue_head_t wait;
 	struct list_head port_list;
 	spinlock_t port_list_lock;
+	struct device *dma_dev;
+	struct list_head cal_slots;
+	struct q6afe_calibration_reply cal_reply;
+	spinlock_t cal_lock; /* Protects the active calibration reply. */
 };
+
+static struct apr_driver qcom_q6afe_driver;
+static atomic_t q6afe_cal_sequence = ATOMIC_INIT(0);
 
 struct afe_port_cmd_device_start {
 	u16 port_id;
@@ -1014,6 +1062,204 @@ static struct q6afe_port *q6afe_find_port(struct q6afe *afe, int token)
 	return ret;
 }
 
+static void q6afe_calibration_response(struct q6afe *afe, const struct apr_resp_pkt *data)
+{
+	struct q6afe_calibration_reply *reply = &afe->cal_reply;
+	const u8 *payload;
+	u32 status;
+
+	guard(spinlock_irqsave)(&afe->cal_lock);
+	if (reply->token != data->hdr.token || completion_done(&reply->done))
+		return;
+
+	switch (data->hdr.opcode) {
+	case AFE_RSP_MAP:
+		if (reply->opcode != AFE_CMD_MAP)
+			return;
+		if (data->payload_size >= (int)sizeof(u32))
+			reply->handle = get_unaligned_le32(data->payload);
+		if (reply->handle)
+			reply->status = 0;
+		break;
+	case APR_BASIC_RSP_RESULT:
+		if (data->payload_size < 2 * (int)sizeof(u32))
+			break;
+		payload = data->payload;
+		if (get_unaligned_le32(payload) != reply->opcode)
+			return;
+		status = get_unaligned_le32(payload + sizeof(u32));
+		if (status == ADSP_EPENDING || (!status && reply->opcode == AFE_CMD_MAP))
+			return;
+		switch (status) {
+		case ADSP_EOK:
+			reply->status = 0;
+			break;
+		case ADSP_EBADPARAM:
+		case ADSP_EUNSUPPORTED:
+		case ADSP_EVERSION:
+		case ADSP_ENORESOURCE:
+		case ADSP_ENOMEMORY:
+			reply->status = -EINVAL;
+			break;
+		default:
+			reply->status = -EREMOTEIO;
+			break;
+		}
+		break;
+	default:
+		return;
+	}
+	complete_all(&reply->done);
+}
+
+static int q6afe_send_calibration(struct q6afe *afe, struct q6dsp_dma_lease *lease,
+				struct apr_pkt *pkt, u32 *handle, bool *uncertain)
+{
+	struct q6afe_calibration_reply *reply = &afe->cal_reply;
+	int ret;
+
+	lockdep_assert_held(&afe->lock);
+	pkt->hdr.token = AFE_CAL_TOKEN | atomic_inc_return(&q6afe_cal_sequence);
+	scoped_guard(spinlock_irqsave, &afe->cal_lock) {
+		reinit_completion(&reply->done);
+		reply->token = pkt->hdr.token;
+		reply->opcode = pkt->hdr.opcode;
+		reply->handle = 0;
+		reply->status = -EPROTO;
+	}
+	ret = q6dsp_dma_send_packet(lease, afe->apr, pkt);
+	if (ret >= 0)
+		wait_for_completion_timeout(&reply->done, msecs_to_jiffies(TIMEOUT_MS));
+
+	guard(spinlock_irqsave)(&afe->cal_lock);
+	if (ret >= 0) {
+		ret = completion_done(&reply->done) ? reply->status : -ETIMEDOUT;
+		if (handle) {
+			*handle = reply->handle;
+			*uncertain = ret && ret != -EINVAL;
+		}
+	}
+	reply->token = 0;
+	return ret;
+}
+
+static struct q6afe_calibration_slot *q6afe_calibration_slot(struct q6afe *afe,
+					   enum q6afe_calibration_type type, u32 slot)
+{
+	struct q6afe_calibration_slot *cal;
+
+	lockdep_assert_held(&afe->lock);
+	list_for_each_entry(cal, &afe->cal_slots, node)
+		if (cal->type == type && cal->slot == slot)
+			return cal;
+	return NULL;
+}
+
+/**
+ * q6afe_map_calibration() - Map a calibration allocation in the AFE service
+ * @dev: bound native AFE service device held by the caller
+ * @type: AFE calibration type
+ * @slot: calibration buffer number from the loader
+ * @dmabuf: borrowed DMA-BUF, retained by the mapped slot
+ *
+ * Return: zero on success or a negative errno.
+ */
+int q6afe_map_calibration(struct device *dev, enum q6afe_calibration_type type, u32 slot,
+			 struct dma_buf *dmabuf)
+{
+	struct q6afe_map_packet pkt = {
+		.hdr = {
+			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
+			.pkt_size = sizeof(pkt),
+			.opcode = AFE_CMD_MAP,
+		},
+		.pool = cpu_to_le16(AFE_SHMEM8_4K_POOL),
+		.regions = cpu_to_le16(1),
+	};
+	struct q6afe_calibration_slot *cal __free(kfree) = NULL;
+	bool uncertain = false;
+	struct q6afe *afe;
+	phys_addr_t addr;
+	int ret;
+
+	if (type > Q6AFE_CAL_LSM_TX || !dmabuf || !dmabuf->size || dmabuf->size > U32_MAX ||
+	    !IS_ALIGNED(dmabuf->size, SZ_4K))
+		return -EINVAL;
+	guard(device)(dev);
+	if (dev->driver != &qcom_q6afe_driver.driver || !device_is_bound(dev))
+		return -ENODEV;
+	afe = dev_get_drvdata(dev);
+	if (!afe->dma_dev)
+		return -EOPNOTSUPP;
+	guard(mutex)(&afe->lock);
+	if (q6afe_calibration_slot(afe, type, slot))
+		return -EBUSY;
+	cal = kzalloc_obj(*cal);
+	if (!cal)
+		return -ENOMEM;
+	cal->lease = q6dsp_dma_import_buffer(afe->dma_dev, dmabuf, &addr);
+	if (IS_ERR(cal->lease))
+		return PTR_ERR(cal->lease);
+	if (!IS_ALIGNED(addr, SZ_4K)) {
+		q6dsp_dma_release_buffer(cal->lease, false);
+		return -ERANGE;
+	}
+	pkt.addr_lo = cpu_to_le32(lower_32_bits(addr));
+	pkt.addr_hi = cpu_to_le32(upper_32_bits(addr));
+	pkt.size = cpu_to_le32(dmabuf->size);
+	ret = q6afe_send_calibration(afe, cal->lease, (struct apr_pkt *)&pkt,
+				   &cal->handle, &uncertain);
+	if (ret) {
+		q6dsp_dma_release_buffer(cal->lease, uncertain);
+		return ret;
+	}
+	cal->type = type;
+	cal->slot = slot;
+	list_add_tail(&cal->node, &afe->cal_slots);
+	retain_and_null_ptr(cal);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6afe_map_calibration);
+
+/**
+ * q6afe_unmap_calibration() - Release one AFE calibration allocation
+ * @dev: bound native AFE service device held by the caller
+ * @type: AFE calibration type
+ * @slot: calibration buffer number from the loader
+ *
+ * Return: zero after acknowledged unmap, or a negative errno. A mapping
+ * with unconfirmed DSP ownership is retained until LPASS shuts down.
+ */
+int q6afe_unmap_calibration(struct device *dev, enum q6afe_calibration_type type, u32 slot)
+{
+	struct q6afe_unmap_packet pkt = {
+		.hdr = {
+			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
+			.pkt_size = sizeof(pkt),
+			.opcode = AFE_CMD_UNMAP,
+		},
+	};
+	struct q6afe_calibration_slot *cal;
+	struct q6afe *afe;
+	int ret;
+
+	guard(device)(dev);
+	if (dev->driver != &qcom_q6afe_driver.driver || !device_is_bound(dev))
+		return -ENODEV;
+	afe = dev_get_drvdata(dev);
+	guard(mutex)(&afe->lock);
+	cal = q6afe_calibration_slot(afe, type, slot);
+	if (!cal)
+		return -ENOENT;
+	pkt.handle = cpu_to_le32(cal->handle);
+	ret = q6afe_send_calibration(afe, cal->lease, (struct apr_pkt *)&pkt, NULL, NULL);
+	q6dsp_dma_release_buffer(cal->lease, ret != 0);
+	list_del(&cal->node);
+	kfree(cal);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6afe_unmap_calibration);
+
 static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *data)
 {
 	struct q6afe *afe = dev_get_drvdata(&adev->dev);
@@ -1022,6 +1268,10 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 	struct q6afe_port *port;
 	uint32_t *vote_res;
 
+	if (hdr->token & AFE_CAL_TOKEN) {
+		q6afe_calibration_response(afe, data);
+		return 0;
+	}
 	if (!data->payload_size)
 		return 0;
 
@@ -2003,6 +2253,15 @@ static int q6afe_probe(struct apr_device *adev)
 	mutex_init(&afe->lock);
 	init_waitqueue_head(&afe->wait);
 	afe->dev = dev;
+	INIT_LIST_HEAD(&afe->cal_slots);
+	init_completion(&afe->cal_reply.done);
+	spin_lock_init(&afe->cal_lock);
+	if (of_property_present(dev->of_node, "qcom,dma-device")) {
+		afe->dma_dev = q6dsp_dma_get_device(dev);
+		if (IS_ERR(afe->dma_dev))
+			return dev_err_probe(dev, PTR_ERR(afe->dma_dev),
+					     "failed to get audio DMA device\n");
+	}
 	INIT_LIST_HEAD(&afe->port_list);
 	spin_lock_init(&afe->port_list_lock);
 
@@ -2011,16 +2270,29 @@ static int q6afe_probe(struct apr_device *adev)
 	return devm_of_platform_populate(dev);
 }
 
+static void q6afe_remove(struct apr_device *adev)
+{
+	struct q6afe *afe = dev_get_drvdata(&adev->dev);
+	struct q6afe_calibration_slot *cal, *next;
+
+	guard(mutex)(&afe->lock);
+	list_for_each_entry_safe(cal, next, &afe->cal_slots, node) {
+		q6dsp_dma_release_buffer(cal->lease, true);
+		list_del(&cal->node);
+		kfree(cal);
+	}
+}
+
 #ifdef CONFIG_OF
-static const struct of_device_id q6afe_device_id[]  = {
+static const struct of_device_id q6afe_device_id[2] = {
 	{ .compatible = "qcom,q6afe" },
-	{},
 };
 MODULE_DEVICE_TABLE(of, q6afe_device_id);
 #endif
 
 static struct apr_driver qcom_q6afe_driver = {
 	.probe = q6afe_probe,
+	.remove = q6afe_remove,
 	.callback = q6afe_callback,
 	.driver = {
 		.name = "qcom-q6afe",
