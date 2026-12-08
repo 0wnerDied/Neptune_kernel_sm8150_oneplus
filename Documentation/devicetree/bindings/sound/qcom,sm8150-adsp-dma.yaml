@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/qcom,sm8150-adsp-dma.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SM8150 ADSP audio DMA device
+
+maintainers:
+  - Srinivas Kandagatla <srinivas.kandagatla@linaro.org>
+
+description:
+  The SM8150 audio stream IOMMU context serves buffers shared with the ADSP.
+  Its mappings can outlive the APR services using them. Reserve IOVAs
+  below 0x10000000 and above 0x1fffefff using iommu-addresses on the
+  referenced reserved-memory node.
+
+properties:
+  compatible:
+    const: qcom,sm8150-adsp-dma
+
+  iommus:
+    maxItems: 1
+
+  memory-region:
+    maxItems: 1
+    description: IOVA reservations for the audio stream aperture.
+
+required:
+  - compatible
+  - iommus
+  - memory-region
+
+additionalProperties: false
