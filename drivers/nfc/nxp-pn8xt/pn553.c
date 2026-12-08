@@ -18,6 +18,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/oneplus/boot_mode.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/poll.h>
 #include <linux/regulator/consumer.h>
@@ -29,7 +30,7 @@
 #include "pn8xt.h"
 
 #define PN553_MAX_TRANSFER 512
-#define PN553_WAKEUP_MS 2000
+#define PN553_WAKEUP_MS 5000
 
 struct pn8xt_nfc {
 	struct kref ref;
@@ -387,13 +388,33 @@ static void pn553_remove(struct i2c_client *client)
 static int pn553_suspend(struct device *dev)
 {
 	struct pn8xt_nfc *nfc = dev_get_drvdata(dev);
+	bool powered = pn8xt_nfc_powered(nfc->power);
+	int ret;
 
-	if (device_may_wakeup(dev) && pn8xt_nfc_powered(nfc->power))
+	if (powered) {
+		ret = gpiod_get_value_cansleep(nfc->irq_gpio);
+		if (ret < 0)
+			return ret;
+		if (ret) {
+			pm_wakeup_event(dev, PN553_WAKEUP_MS);
+			return -EBUSY;
+		}
+	}
+
+	ret = pinctrl_pm_select_sleep_state(dev);
+	if (ret)
+		return ret;
+	if (powered && device_may_wakeup(dev))
 		pn553_set_irq(nfc, true);
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(pn553_pm_ops, pn553_suspend, NULL);
+static int pn553_resume(struct device *dev)
+{
+	return pinctrl_pm_select_default_state(dev);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(pn553_pm_ops, pn553_suspend, pn553_resume);
 
 static const struct of_device_id pn553_of_match[] = {
 	{ .compatible = "nxp,pn80t" },
