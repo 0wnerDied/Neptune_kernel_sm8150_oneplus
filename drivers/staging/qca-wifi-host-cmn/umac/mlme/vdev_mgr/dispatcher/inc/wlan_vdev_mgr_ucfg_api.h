@@ -173,17 +173,6 @@ void ucfg_wlan_vdev_mgr_get_param_bssid(
 				uint8_t *bssid);
 
 /**
- * ucfg_wlan_vdev_mgr_get_beacon_buffer() – ucfg MLME API to
- * get beacon buffer from mlme vdev mgr component
- * @vdev: pointer to vdev object
- * @buf: pointer to store the beacon buffer
- *
- * Return: void
- */
-void ucfg_wlan_vdev_mgr_get_beacon_buffer(struct wlan_objmgr_vdev *vdev,
-					  qdf_nbuf_t buf);
-
-/**
  * ucfg_wlan_vdev_mgr_get_trans_bssid() – ucfg MLME API to
  * get transmission bssid from mlme vdev mgr component
  * @vdev: pointer to vdev object
