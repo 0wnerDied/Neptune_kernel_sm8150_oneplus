@@ -580,7 +580,8 @@ int venus_helper_unregister_bufs(struct venus_inst *inst)
 	list_for_each_entry_safe(buf, n, &inst->registeredbufs, reg_list) {
 		fill_buffer_desc(buf, &bd, true);
 		ret = hfi_session_unset_buffers(inst, &bd);
-		list_del_init(&buf->reg_list);
+		scoped_guard(spinlock, &inst->registeredbufs_lock)
+			list_del_init(&buf->reg_list);
 	}
 
 	return ret;
@@ -1449,9 +1450,11 @@ static void delayed_process_buf_func(struct work_struct *work)
 
 	if (!(inst->streamon_out & inst->streamon_cap))
 		goto unlock;
+	if (inst->core->msm_vidc && inst->codec_state == VENUS_DEC_STATE_DRC)
+		goto unlock;
 
 	list_for_each_entry_safe(buf, n, &inst->delayed_process, ref_list) {
-		if (buf->flags & HFI_BUFFERFLAG_READONLY)
+		if (READ_ONCE(buf->flags) & HFI_BUFFERFLAG_READONLY)
 			continue;
 
 		ret = session_process_buf(inst, &buf->vb);
@@ -1464,17 +1467,33 @@ unlock:
 	mutex_unlock(&inst->lock);
 }
 
-void venus_helper_release_buf_ref(struct venus_inst *inst, unsigned int idx)
+void venus_helper_release_buf_ref(struct venus_inst *inst, unsigned int idx, u32 addr)
 {
 	struct venus_buffer *buf;
+	u32 payload[3];
+	bool notify = false;
 
+	spin_lock(&inst->registeredbufs_lock);
 	list_for_each_entry(buf, &inst->registeredbufs, reg_list) {
-		if (buf->vb.vb2_buf.index == idx) {
-			buf->flags &= ~HFI_BUFFERFLAG_READONLY;
-			schedule_work(&inst->delayed_process_work);
-			break;
+		const struct vb2_buffer *vb = &buf->vb.vb2_buf;
+
+		if (inst->core->msm_vidc ? buf->dma_addr != addr : vb->index != idx)
+			continue;
+
+		if (inst->core->msm_vidc && vb->memory == VB2_MEMORY_DMABUF) {
+			payload[0] = vb->planes[0].m.fd;
+			payload[1] = vb->planes[0].data_offset;
+			payload[2] = vb->index;
+			notify = true;
 		}
+		WRITE_ONCE(buf->flags, 0);
+		schedule_work(&inst->delayed_process_work);
+		break;
 	}
+	spin_unlock(&inst->registeredbufs_lock);
+
+	if (notify)
+		venus_msm_event(inst, VIDC_MSM_EVENT_RELEASE_BUFFER, payload, sizeof(payload));
 }
 EXPORT_SYMBOL_GPL(venus_helper_release_buf_ref);
 
@@ -1482,7 +1501,7 @@ void venus_helper_acquire_buf_ref(struct vb2_v4l2_buffer *vbuf)
 {
 	struct venus_buffer *buf = to_venus_buffer(vbuf);
 
-	buf->flags |= HFI_BUFFERFLAG_READONLY;
+	WRITE_ONCE(buf->flags, HFI_BUFFERFLAG_READONLY);
 }
 EXPORT_SYMBOL_GPL(venus_helper_acquire_buf_ref);
 
@@ -1490,8 +1509,9 @@ static int is_buf_refed(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 {
 	struct venus_buffer *buf = to_venus_buffer(vbuf);
 
-	if (buf->flags & HFI_BUFFERFLAG_READONLY) {
-		list_add_tail(&buf->ref_list, &inst->delayed_process);
+	if (READ_ONCE(buf->flags) & HFI_BUFFERFLAG_READONLY) {
+		if (list_empty(&buf->ref_list))
+			list_add_tail(&buf->ref_list, &inst->delayed_process);
 		schedule_work(&inst->delayed_process_work);
 		return 1;
 	}
@@ -1537,9 +1557,14 @@ int venus_helper_vb2_buf_init(struct vb2_buffer *vb)
 
 	buf->size = vb2_plane_size(vb, 0);
 	buf->dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
+	INIT_LIST_HEAD(&buf->reg_list);
+	INIT_LIST_HEAD(&buf->ref_list);
+	WRITE_ONCE(buf->flags, 0);
 
-	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		guard(spinlock)(&inst->registeredbufs_lock);
 		list_add_tail(&buf->reg_list, &inst->registeredbufs);
+	}
 
 	return 0;
 }
@@ -1694,6 +1719,13 @@ int venus_helper_process_initial_cap_bufs(struct venus_inst *inst)
 	int ret;
 
 	v4l2_m2m_for_each_dst_buf_safe(m2m_ctx, buf, n) {
+		if (inst->core->msm_vidc) {
+			struct venus_buffer *buffer = to_venus_buffer(&buf->vb);
+
+			if (is_buf_refed(inst, &buf->vb))
+				continue;
+			list_del_init(&buffer->ref_list);
+		}
 		ret = session_process_buf(inst, &buf->vb);
 		if (ret) {
 			return_buf_error(inst, &buf->vb);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/dma-buf.h>
 #include <linux/math.h>
 #include <linux/overflow.h>
 #include <linux/pm_runtime.h>
@@ -111,6 +112,35 @@ int venus_msm_prepare_format(struct file *file, struct vb2_queue *q)
 }
 EXPORT_SYMBOL_GPL(venus_msm_prepare_format);
 
+static int venus_msm_capture_ref(struct venus_inst *inst, unsigned int index,
+				 const struct v4l2_plane *plane)
+{
+	struct vb2_queue *q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+	struct vb2_buffer *vb = vb2_get_buffer(q, index);
+	struct venus_buffer *buffer;
+	struct dma_buf *dmabuf;
+	size_t length;
+	int ret = 0;
+
+	if (!vb || !vb->planes[0].dbuf)
+		return 0;
+
+	buffer = to_venus_buffer(to_vb2_v4l2_buffer(vb));
+	if (!(READ_ONCE(buffer->flags) & HFI_BUFFERFLAG_READONLY))
+		return 0;
+
+	dmabuf = dma_buf_get(plane->m.fd);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
+
+	length = plane->length ?: dmabuf->size;
+	if (dmabuf != vb->planes[0].dbuf || length != vb->planes[0].length)
+		ret = -EBUSY;
+	dma_buf_put(dmabuf);
+
+	return ret;
+}
+
 int venus_msm_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 {
 	struct venus_inst *inst = to_inst(file);
@@ -137,6 +167,12 @@ int venus_msm_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 		if (check_add_overflow(plane->bytesused, plane->data_offset,
 				       &plane->bytesused) || plane->bytesused > plane->length)
 			return -EINVAL;
+	}
+
+	if (inst->session_type == VIDC_SESSION_TYPE_DEC && V4L2_TYPE_IS_CAPTURE(buf->type)) {
+		ret = venus_msm_capture_ref(inst, buf->index, planes);
+		if (ret)
+			return ret;
 	}
 
 	buf->memory = V4L2_MEMORY_DMABUF;
