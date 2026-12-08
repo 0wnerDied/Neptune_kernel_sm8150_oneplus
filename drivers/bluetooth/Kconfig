@@ -19,6 +19,15 @@ config BT_QCA
 	tristate
 	select FW_LOADER
 
+config BT_QCA_WCN3990_POWER
+	bool "Qualcomm WCN3990 Guacamole Android power control"
+	depends on OF && GPIOLIB && REGULATOR
+	help
+	  Provide /dev/btpower for the OnePlus 7 Pro Bluetooth controller.
+	  This switches the WCN3990 supplies and reports the hardware power
+	  sources to Android. The Android HAL drives the controller through
+	  the raw GENI UART and performs its own firmware download.
+
 config BT_MTK
 	tristate
 	select FW_LOADER
