@@ -370,6 +370,7 @@
 		orientation = <1>;
 		rotation = <90>;
 		focus-actuator = <&s5k3m5_vcm>;
+		ois-controller = <&s5k3m5_ois>;
 
 		status = "okay";
 
@@ -382,6 +383,16 @@
 				remote-endpoint = <&csiphy0_ep>;
 			};
 		};
+	};
+
+	s5k3m5_ois: ois@3a {
+		compatible = "oneplus,guacamole-lc898124ep3-telephoto";
+		reg = <0x3a>;
+
+		vddio-supply = <&vreg_l1c_1p8>;
+		vdda-supply = <&vreg_l6f_2p85>;
+		vddd-supply = <&vreg_l5f_2p85>;
+		oneplus,gyro-master = <&imx586_ois>;
 	};
 
 	s5k3m5_vcm: camera-lens@74 {
