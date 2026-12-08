@@ -801,18 +801,16 @@ static void lim_generate_rmsk_data(struct pe_session *pe_session)
  * @wrapped_data: wrapped data pointer
  * @data_len: wrapped data len
  *
- * Return: None
+ * Return: QDF_STATUS_SUCCESS after authenticating wrapped data, error otherwise
  */
 static QDF_STATUS lim_process_auth_wrapped_data(struct pe_session *pe_session,
 			uint8_t *wrapped_data, uint32_t data_len)
 {
-	uint8_t code;
-	uint8_t identifier;
-	uint16_t length;
-	uint8_t type;
+	/* EAP code, identifier, length and type precede the ERP header. */
+	const size_t eap_header_len = 3 * sizeof(u8) + sizeof(u16);
 	unsigned long flags;
 	struct pe_fils_session *fils_info;
-	uint8_t hash[32] = {0}, crypto;
+	u8 hash[SHA256_DIGEST_SIZE], crypto;
 	uint32_t remaining_len = data_len, new_len;
 	uint8_t *input_data[1];
 	uint32_t input_len[1];
@@ -822,25 +820,15 @@ static QDF_STATUS lim_process_auth_wrapped_data(struct pe_session *pe_session,
 	input_data[0] = wrapped_data;
 	input_len[0] = data_len;
 
-	if (!fils_info)
+	/* The ERP header contains flags and sequence, followed by a suite ID. */
+	if (!fils_info || !wrapped_data ||
+	    data_len < eap_header_len + 2 * sizeof(u8) + sizeof(u16))
 		return QDF_STATUS_E_FAILURE;
 
 	pe_debug("trying to process the wrappped data");
 
-	code = *wrapped_data;
-	wrapped_data++;
-	remaining_len--;
-	identifier = *wrapped_data;
-	wrapped_data++;
-	remaining_len--;
-
-	length = lim_get_u16(wrapped_data);
-	wrapped_data += sizeof(uint16_t);
-	remaining_len -= sizeof(uint16_t);
-
-	type = *wrapped_data; /* val should be 2 here */
-	wrapped_data++;
-	remaining_len--;
+	wrapped_data += eap_header_len;
+	remaining_len -= eap_header_len;
 
 	flags = *wrapped_data;
 	if (test_bit(7, &flags)) {
@@ -864,6 +852,8 @@ static QDF_STATUS lim_process_auth_wrapped_data(struct pe_session *pe_session,
 	/* Parse attached TLVs */
 	new_len = lim_process_fils_eap_tlv(pe_session,
 				wrapped_data, remaining_len);
+	if (!new_len)
+		return QDF_STATUS_E_FAILURE;
 
 	wrapped_data += remaining_len - new_len;
 	remaining_len = new_len;
@@ -873,18 +863,17 @@ static QDF_STATUS lim_process_auth_wrapped_data(struct pe_session *pe_session,
 	remaining_len--;
 
 	auth_tag_len = lim_get_auth_tag_len(crypto);
-	input_len[0] -= auth_tag_len;
-	/* if we have auth tag remaining */
-	if (remaining_len == auth_tag_len) {
-		qdf_get_hmac_hash(HMAC_SHA256_CRYPTO_TYPE,
-				fils_info->fils_rik,
-				fils_info->fils_rik_len,
-				SINGLE_ELEMENT_HASH_CNT,
-				input_data, input_len, hash);
-	} else {
+	if (auth_tag_len > sizeof(hash) || remaining_len != auth_tag_len) {
 		pe_err("invalid remaining len %d",
 			remaining_len);
+		return QDF_STATUS_E_FAILURE;
 	}
+	input_len[0] -= auth_tag_len;
+	if (qdf_get_hmac_hash(HMAC_SHA256_CRYPTO_TYPE, fils_info->fils_rik,
+			      fils_info->fils_rik_len, SINGLE_ELEMENT_HASH_CNT,
+			      input_data, input_len, hash))
+		return QDF_STATUS_E_FAILURE;
+
 	if (qdf_mem_cmp(wrapped_data, hash, auth_tag_len)) {
 		pe_err("integratity check failed for auth, crypto %d",
 			crypto);
