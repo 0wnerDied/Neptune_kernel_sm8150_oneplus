@@ -112,6 +112,7 @@ static void imx586_release_firmware(void *data)
 	struct imx586 *sensor = data;
 
 	release_firmware(sensor->firmware);
+	sensor->firmware = NULL;
 }
 
 static int imx586_load_firmware(struct imx586 *sensor)
@@ -349,6 +350,12 @@ static int imx586_enable_streams(struct v4l2_subdev *sd,
 	struct imx586 *sensor = to_imx586(sd);
 	int ret;
 
+	if (!sensor->firmware) {
+		ret = imx586_load_firmware(sensor);
+		if (ret)
+			return ret;
+	}
+
 	ret = pm_runtime_resume_and_get(sensor->dev);
 	if (ret)
 		return ret;
@@ -545,9 +552,6 @@ static int imx586_probe(struct i2c_client *client)
 	ret = imx586_parse_endpoint(sensor);
 	if (ret)
 		return dev_err_probe(dev, ret, "invalid C-PHY endpoint\n");
-	ret = imx586_load_firmware(sensor);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to load Guacamole sensor settings\n");
 	ret = imx586_get_resources(sensor);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to get camera power resources\n");
