@@ -674,6 +674,9 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 		case MSM_FRONTEND_DAI_MULTIMEDIA5:
 			rtd->id = 13;
 			break;
+		case MSM_FRONTEND_DAI_MULTIMEDIA7:
+			rtd->id = 15;
+			break;
 		case MSM_FRONTEND_DAI_MULTIMEDIA8:
 			rtd->id = 17;
 			break;
