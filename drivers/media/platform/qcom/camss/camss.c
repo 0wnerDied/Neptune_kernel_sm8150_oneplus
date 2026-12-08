@@ -5645,6 +5645,10 @@ static int camss_probe(struct platform_device *pdev)
 	camss->dev = dev;
 	platform_set_drvdata(pdev, camss);
 
+	ret = camss_camx_icp_prepare(camss);
+	if (ret)
+		return dev_err_probe(dev, ret, "Cannot prepare camera image processor\n");
+
 	ret = camss_camx_flash_prepare(camss);
 	if (ret)
 		return dev_err_probe(dev, ret, "Cannot prepare rear camera LEDs\n");

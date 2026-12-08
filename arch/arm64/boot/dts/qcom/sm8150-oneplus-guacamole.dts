@@ -293,6 +293,7 @@
 };
 
 &camss {
+	qcom,icp = <&cam_icp>;
 	leds = <&rear_flash0>, <&rear_flash1>;
 	vdda-0p9-supply = <&vdda_csi_0_0p9>;
 	vdda-1p2-supply = <&vreg_l3c_1p2>;

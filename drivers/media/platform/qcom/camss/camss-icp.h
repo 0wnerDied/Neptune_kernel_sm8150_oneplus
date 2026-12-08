@@ -139,6 +139,8 @@ union camss_icp_frame {
 	struct camss_icp_ipe_frame ipe;
 };
 
+struct camss_icp *camss_icp_get(struct device *consumer);
+struct device *camss_icp_dma_device(struct camss_icp *icp);
 int camss_icp_open(struct camss_icp *icp, struct camss_icp_caps *caps);
 void camss_icp_close(struct camss_icp *icp);
 int camss_icp_session_create(struct camss_icp *icp, enum camss_icp_engine engine,

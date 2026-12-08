@@ -518,9 +518,9 @@ static int camss_camx_open(struct file *file)
 {
 	struct video_device *video = video_devdata(file);
 	struct camss_camx *camx = video_get_drvdata(video);
-	const struct cam_crm_context context = {
-		.dev = video->dev_parent,
-		.token = CAM_CRM_DMA_TOKEN,
+	const struct cam_crm_context contexts[] = {
+		{ .dev = video->dev_parent, .token = CAM_CRM_DMA_TOKEN },
+		{ .dev = camss_camx_icp_dma_dev(camx), .token = CAM_CRM_ICP_DMA_TOKEN },
 	};
 	struct camss_camx_file *ctx;
 	int ret;
@@ -541,7 +541,7 @@ static int camss_camx_open(struct file *file)
 		goto unlock;
 	}
 
-	ctx->mem = cam_crm_mem_open(&context, 1);
+	ctx->mem = cam_crm_mem_open(contexts, contexts[1].dev ? 2 : 1);
 	if (IS_ERR(ctx->mem)) {
 		ret = PTR_ERR(ctx->mem);
 		if (ret == -EPROBE_DEFER)
@@ -573,6 +573,7 @@ static int camss_camx_release(struct file *file)
 
 	mutex_lock(&camx->lock);
 	camss_camx_ife_release(camx);
+	camss_camx_icp_release(camx);
 	camss_camx_flash_release(camx);
 	camss_camx_ois_release(camx);
 	camss_camx_sensors_release(camx);
@@ -812,9 +813,13 @@ static int camss_camx_init(struct camss *camss)
 	if (ret)
 		goto unregister_ife;
 
-	ret = camss_camx_flash_register(camss, camx);
+	ret = camss_camx_icp_register(camss, camx);
 	if (ret)
 		goto unregister_csiphy;
+
+	ret = camss_camx_flash_register(camss, camx);
+	if (ret)
+		goto unregister_icp;
 
 	camx->video = video;
 	mutex_lock(&camx->lock);
@@ -830,6 +835,8 @@ static int camss_camx_init(struct camss *camss)
 	}
 
 	camss_camx_flash_unregister(camx);
+unregister_icp:
+	camss_camx_icp_unregister(camx);
 unregister_csiphy:
 	camss_camx_csiphy_unregister(camx);
 unregister_ife:
@@ -870,6 +877,7 @@ void camss_camx_unregister(struct camss *camss)
 	camx->online = false;
 	camss_camx_ife_release(camx);
 	camss_camx_csiphy_release_all(camx);
+	camss_camx_icp_release(camx);
 	if (camx->owner) {
 		cam_crm_mem_close(camx->owner->mem);
 		camx->owner->mem = NULL;
@@ -878,6 +886,7 @@ void camss_camx_unregister(struct camss *camss)
 
 	camss_camx_ife_flush_work(camx);
 	camss_camx_flash_unregister(camx);
+	camss_camx_icp_unregister(camx);
 	camss_camx_csiphy_unregister(camx);
 	media_device_unregister(&camx->media);
 	video_unregister_device(camx->ife.node);
