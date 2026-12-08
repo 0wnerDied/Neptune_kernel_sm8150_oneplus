@@ -16,6 +16,7 @@
 #include <linux/bitfield.h>
 #include <linux/uuid.h>
 
+#include <linux/usb/android_accessory.h>
 #include <linux/usb/composite.h>
 #include <linux/usb/otg.h>
 #include <linux/usb/webusb.h>
@@ -2220,6 +2221,12 @@ unknown:
 		}
 		f = NULL;
 
+		/* The AOA handshake precedes linking the accessory function. */
+		if (android_acc_req_match_composite(cdev, ctrl)) {
+			value = android_acc_setup_composite(cdev, ctrl);
+			goto done;
+		}
+
 		switch (ctrl->bRequestType & USB_RECIP_MASK) {
 		case USB_RECIP_INTERFACE:
 			if (!cdev->config || intf >= MAX_CONFIG_INTERFACES)
@@ -2312,6 +2319,7 @@ static void __composite_disconnect(struct usb_gadget *gadget)
 void composite_disconnect(struct usb_gadget *gadget)
 {
 	usb_gadget_vbus_draw(gadget, 0);
+	android_acc_disconnect(get_gadget_data(gadget));
 	__composite_disconnect(gadget);
 }
 
@@ -2323,6 +2331,7 @@ void composite_reset(struct usb_gadget *gadget)
 	 * draw at max 100mA while in a connected, but unconfigured state.
 	 */
 	usb_gadget_vbus_draw(gadget, 100);
+	android_acc_reset(get_gadget_data(gadget));
 	__composite_disconnect(gadget);
 }
 
