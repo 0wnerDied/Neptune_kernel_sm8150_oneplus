@@ -57,6 +57,9 @@ struct q6asm_dai_rtd {
 	struct snd_dma_buffer dma_buffer;
 	struct q6dsp_dma_lease *dma_lease;
 	enum q6asm_memory_map_state dma_state;
+	struct device *pcm_dma_dev;
+	bool pcm_stopping;
+	bool pcm_needs_reopen;
 	spinlock_t lock;
 	phys_addr_t phys;
 	unsigned int pcm_size;
@@ -186,6 +189,9 @@ static void event_handler(uint32_t opcode, uint32_t token,
 	struct q6asm_dai_rtd *prtd = priv;
 	struct snd_pcm_substream *substream = prtd->substream;
 
+	if (READ_ONCE(prtd->pcm_stopping))
+		return;
+
 	switch (opcode) {
 	case ASM_CLIENT_EVENT_CMD_RUN_DONE:
 		break;
@@ -203,6 +209,71 @@ static void event_handler(uint32_t opcode, uint32_t token,
 	default:
 		break;
 	}
+}
+
+static int q6asm_dai_pcm_unmap(struct q6asm_dai_rtd *prtd, unsigned int dir)
+{
+	int ret;
+
+	if (prtd->dma_state != Q6ASM_MEMORY_MAPPED)
+		return 0;
+
+	ret = q6asm_unmap_memory_regions(dir, prtd->audio_client);
+	if (ret)
+		return ret;
+
+	q6dsp_dma_release_lease(prtd->dma_lease, NULL);
+	prtd->dma_lease = NULL;
+	prtd->dma_state = Q6ASM_MEMORY_UNMAPPED;
+
+	return 0;
+}
+
+static int q6asm_dai_pcm_stop(struct q6asm_dai_rtd *prtd, unsigned int dir)
+{
+	int ret = 0, err;
+
+	WRITE_ONCE(prtd->pcm_stopping, true);
+	q6asm_audio_client_sync(prtd->audio_client);
+	if (prtd->state == Q6ASM_STREAM_RUNNING) {
+		prtd->state = Q6ASM_STREAM_STOPPED;
+		ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_CLOSE);
+		q6routing_stream_close(prtd->fe_id, prtd->session_id, dir);
+	}
+
+	err = q6asm_dai_pcm_unmap(prtd, dir);
+	return ret ?: err;
+}
+
+static int q6asm_dai_pcm_hw_free(struct snd_soc_component *component,
+				 struct snd_pcm_substream *substream)
+{
+	struct q6asm_dai_rtd *prtd = substream->runtime->private_data;
+	struct snd_dma_buffer backing;
+	int ret, err;
+
+	if (!prtd || !prtd->pcm_dma_dev)
+		return 0;
+
+	ret = q6asm_dai_pcm_stop(prtd, substream->stream);
+	if (!prtd->dma_lease) {
+		snd_pcm_lib_free_pages(substream);
+		return ret;
+	}
+
+	err = snd_pcm_lib_detach_pages(substream, &backing);
+	if (err)
+		return err;
+	q6dsp_dma_release_lease(prtd->dma_lease, &backing);
+	prtd->dma_lease = NULL;
+	prtd->dma_state = Q6ASM_MEMORY_UNMAPPED;
+	/*
+	 * The unresolved map still belongs to this ASM client. A fresh
+	 * client must be opened before the substream can use another buffer.
+	 */
+	prtd->pcm_needs_reopen = true;
+
+	return ret;
 }
 
 static int q6asm_dai_prepare(struct snd_soc_component *component,
@@ -227,7 +298,16 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 
 	prtd->pcm_count = snd_pcm_lib_period_bytes(substream);
 	/* rate and channels are sent to audio driver */
-	if (prtd->state == Q6ASM_STREAM_RUNNING) {
+	if (prtd->pcm_dma_dev) {
+		if (prtd->pcm_needs_reopen || !runtime->dma_area)
+			return -EPIPE;
+		if (prtd->dma_state == Q6ASM_MEMORY_UNCONFIRMED)
+			return -EBUSY;
+
+		ret = q6asm_dai_pcm_stop(prtd, substream->stream);
+		if (ret)
+			return ret;
+	} else if (prtd->state == Q6ASM_STREAM_RUNNING) {
 		/* clear the previous setup if any  */
 		ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_CLOSE);
 		if (ret < 0) {
@@ -250,10 +330,23 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 	/* ALSA resets appl_ptr for every prepare, including xrun recovery. */
 	prtd->queue_ptr = 0;
 
-	ret = q6asm_map_memory_regions(substream->stream, prtd->audio_client,
-				       prtd->phys,
-				       (prtd->pcm_size / prtd->periods),
-				       prtd->periods);
+	if (prtd->pcm_dma_dev) {
+		struct q6dsp_dma_lease *lease = q6dsp_dma_begin_lease(prtd->pcm_dma_dev);
+
+		if (IS_ERR(lease))
+			return PTR_ERR(lease);
+		prtd->dma_lease = lease;
+		ret = q6asm_map_memory_regions_state(substream->stream, prtd->audio_client,
+						     prtd->phys, prtd->pcm_count, prtd->periods,
+						     &prtd->dma_state);
+		if (prtd->dma_state == Q6ASM_MEMORY_UNMAPPED) {
+			q6dsp_dma_release_lease(lease, NULL);
+			prtd->dma_lease = NULL;
+		}
+	} else {
+		ret = q6asm_map_memory_regions(substream->stream, prtd->audio_client,
+					       prtd->phys, prtd->pcm_count, prtd->periods);
+	}
 
 	if (ret < 0) {
 		dev_err(dev, "Audio Start: Buffer Mapping failed rc = %d\n", ret);
@@ -299,6 +392,7 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 		goto format_err;
 	}
 
+	WRITE_ONCE(prtd->pcm_stopping, false);
 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
 		for (i = 0; i < runtime->periods; i++) {
 			ret = q6asm_read(prtd->audio_client, prtd->stream_id);
@@ -314,7 +408,13 @@ format_err:
 routing_err:
 	q6asm_cmd(prtd->audio_client, prtd->stream_id,  CMD_CLOSE);
 open_err:
-	q6asm_unmap_memory_regions(substream->stream, prtd->audio_client);
+	if (prtd->pcm_dma_dev) {
+		WRITE_ONCE(prtd->pcm_stopping, true);
+		q6asm_audio_client_sync(prtd->audio_client);
+		q6asm_dai_pcm_unmap(prtd, substream->stream);
+	} else {
+		q6asm_unmap_memory_regions(substream->stream, prtd->audio_client);
+	}
 
 	return ret;
 }
@@ -412,11 +512,15 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 	if (prtd == NULL)
 		return -ENOMEM;
 
-	ret = q6asm_dai_dma_address(component, pdata, &substream->dma_buffer,
-				    &prtd->phys);
-	if (ret) {
-		kfree(prtd);
-		return ret;
+	if (pdata->dma_dev != dev) {
+		prtd->pcm_dma_dev = pdata->dma_dev;
+	} else {
+		ret = q6asm_dai_dma_address(component, pdata, &substream->dma_buffer,
+					    &prtd->phys);
+		if (ret) {
+			kfree(prtd);
+			return ret;
+		}
 	}
 
 	prtd->substream = substream;
@@ -490,14 +594,17 @@ static int q6asm_dai_close(struct snd_soc_component *component,
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 
 	if (prtd->audio_client) {
-		if (prtd->state == Q6ASM_STREAM_RUNNING) {
+		if (prtd->pcm_dma_dev) {
+			q6asm_dai_pcm_hw_free(component, substream);
+		} else if (prtd->state == Q6ASM_STREAM_RUNNING) {
 			q6asm_cmd(prtd->audio_client, prtd->stream_id,
 				  CMD_CLOSE);
 			q6asm_unmap_memory_regions(substream->stream,
 					   prtd->audio_client);
 		}
-		q6routing_stream_close(prtd->fe_id, prtd->session_id,
-				       substream->stream);
+		if (!prtd->pcm_dma_dev)
+			q6routing_stream_close(prtd->fe_id, prtd->session_id,
+					       substream->stream);
 		q6asm_audio_client_free(prtd->audio_client);
 		prtd->audio_client = NULL;
 	}
@@ -525,6 +632,32 @@ static int q6asm_dai_hw_params(struct snd_soc_component *component,
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
+	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(component);
+	int ret;
+
+	if (prtd->pcm_dma_dev) {
+		if (prtd->dma_lease) {
+			ret = q6asm_dai_pcm_hw_free(component, substream);
+			if (ret)
+				return ret;
+		}
+		if (prtd->pcm_needs_reopen)
+			return -EPIPE;
+
+		ret = snd_pcm_lib_malloc_pages(substream,
+					       q6asm_dai_hardware_playback.buffer_bytes_max);
+		if (ret < 0)
+			return ret;
+
+		runtime->buffer_changed = ret > 0;
+		runtime->dma_bytes = params_buffer_bytes(params);
+		ret = q6asm_dai_dma_address(component, pdata, snd_pcm_get_dma_buf(substream),
+					    &prtd->phys);
+		if (ret) {
+			snd_pcm_lib_free_pages(substream);
+			return ret;
+		}
+	}
 
 	prtd->pcm_size = params_buffer_bytes(params);
 	prtd->periods = params_periods(params);
@@ -1251,6 +1384,12 @@ static int q6asm_dai_pcm_new(struct snd_soc_component *component,
 	struct snd_pcm *pcm = rtd->pcm;
 	size_t size = q6asm_dai_hardware_playback.buffer_bytes_max;
 
+	if (pdata->dma_dev != component->dev) {
+		snd_pcm_lib_preallocate_pages_for_all(pcm, SNDRV_DMA_TYPE_DEV, pdata->dma_dev,
+						      0, 0);
+		return 0;
+	}
+
 	return snd_pcm_set_fixed_buffer_all(pcm, SNDRV_DMA_TYPE_DEV,
 					    pdata->dma_dev, size);
 }
@@ -1278,6 +1417,7 @@ static const struct snd_soc_component_driver q6asm_fe_dai_component = {
 	.name			= DRV_NAME,
 	.open			= q6asm_dai_open,
 	.hw_params		= q6asm_dai_hw_params,
+	.hw_free		= q6asm_dai_pcm_hw_free,
 	.close			= q6asm_dai_close,
 	.prepare		= q6asm_dai_prepare,
 	.trigger		= q6asm_dai_trigger,
