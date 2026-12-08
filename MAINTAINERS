@@ -20457,6 +20457,7 @@ S:	Maintained
 F:	Documentation/devicetree/bindings/power/supply/oneplus,guacamole-dash.yaml
 F:	drivers/power/supply/oneplus_dash.c
 
+F:	drivers/misc/oneplus-ir-proximity.c
 
 ONEPLUS GUACAMOLE NPU
 M:	0wnerDied <l7z@0b1t.tech>
