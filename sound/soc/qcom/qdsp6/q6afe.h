@@ -9,6 +9,8 @@
 #define MSM_AFE_PORT_TYPE_RX 0
 #define MSM_AFE_PORT_TYPE_TX 1
 #define AFE_MAX_PORTS AFE_PORT_MAX
+#define Q6AFE_ONEPLUS_RECEIVER_ACDB_ID	7
+#define Q6AFE_ONEPLUS_ULTRASOUND_TX_ACDB_ID	4
 
 #define Q6AFE_MAX_MI2S_LINES	4
 
@@ -245,16 +247,85 @@ struct q6afe_port_config {
 };
 
 struct q6afe_port;
+struct dma_buf;
+
+#define Q6AFE_TOPOLOGY_NXP_SPEAKER	0x1000b910
+#define Q6AFE_TOPOLOGY_NXP_FEEDBACK	0x1000b909
+
+struct q6afe_calibration_result {
+	u32 topology;
+	bool instance_id_supported;
+};
+
+enum q6afe_calibration_type {
+	Q6AFE_CAL_COMMON_RX,
+	Q6AFE_CAL_COMMON_TX,
+	Q6AFE_CAL_AANC,
+	Q6AFE_CAL_TOPOLOGY,
+	Q6AFE_CAL_LSM_TX,
+};
+
+int q6afe_map_calibration(struct device *dev, enum q6afe_calibration_type type, u32 slot,
+			 struct dma_buf *dmabuf);
+int q6afe_unmap_calibration(struct device *dev, enum q6afe_calibration_type type, u32 slot);
+int q6afe_set_common_calibration(struct device *dev, enum q6afe_calibration_type type, u32 slot,
+				u32 acdb_id, u32 rate, bool instance_id_supported, u32 size);
+int q6afe_set_device_topology(struct device *dev, u32 slot, bool capture, u32 acdb_id,
+			      u32 topology, bool listen);
+struct q6afe_hw_delay_entry {
+	u32 sample_rate;
+	u32 delay_usec;
+};
+
+int q6afe_set_device_hw_delay(struct device *dev, u32 slot, bool capture, u32 acdb_id,
+			      const struct q6afe_hw_delay_entry *entries, size_t count);
+int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
+				 u32 expected_topology, struct q6afe_calibration_result *result);
+
+struct q6afe_mad_config {
+	u64 enumeration_address;
+	u16 pgd;
+	u16 interface;
+	u16 mode;
+};
+
+int q6afe_prepare_listen(struct q6afe_port *port, u32 acdb_id, u32 rate, bool instance_id,
+			 const struct q6afe_mad_config *mad);
+int q6afe_set_nxp_speaker_re25(struct q6afe_port *port, bool instance_id_supported,
+			       u32 receiver_mohms, u32 speaker_mohms);
+int q6afe_set_quat_vi_feedback(struct device *dev, bool enable, bool instance_id_supported);
+int q6afe_loopback(struct device *dev, int rx_port_id, int tx_port_id,
+		   bool enable, bool instance_id_supported);
+
+#if IS_REACHABLE(CONFIG_SND_SOC_QDSP6_AFE)
+int q6afe_check_quat_rx(struct device *dev, bool receiver);
+int q6afe_nxp_speaker_mute(struct device *dev);
+#else
+static inline int q6afe_check_quat_rx(struct device *dev, bool receiver)
+{
+	return -ENODEV;
+}
+static inline int q6afe_nxp_speaker_mute(struct device *dev)
+{
+	return -ENODEV;
+}
+#endif
 
 struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id);
-int q6afe_port_start(struct q6afe_port *port);
+struct q6afe_a2dp_config;
+void q6afe_record_port_prepare(struct q6afe_port *port, unsigned int rate,
+			       unsigned int channels);
+int q6afe_port_start(struct q6afe_port *port, const struct q6afe_a2dp_config *a2dp);
 int q6afe_port_stop(struct q6afe_port *port);
 void q6afe_port_put(struct q6afe_port *port);
 int q6afe_get_port_id(int index);
-void q6afe_usb_port_prepare(struct q6afe_port *port,
-			    struct q6afe_usb_cfg *cfg);
+bool q6afe_port_is_playback(unsigned int id);
+int q6afe_usb_port_prepare(struct q6afe_port *port,
+			   const struct q6afe_usb_cfg *cfg);
 void q6afe_hdmi_port_prepare(struct q6afe_port *port,
 			    struct q6afe_hdmi_cfg *cfg);
+void q6afe_dai_set_dp_audio_config(struct snd_soc_dai *dai, bool encoded,
+				  int allocation);
 void q6afe_slim_port_prepare(struct q6afe_port *port,
 			  struct q6afe_slim_cfg *cfg);
 int q6afe_i2s_port_prepare(struct q6afe_port *port, struct q6afe_i2s_cfg *cfg);
@@ -262,7 +333,19 @@ void q6afe_tdm_port_prepare(struct q6afe_port *port, struct q6afe_tdm_cfg *cfg);
 void q6afe_cdc_dma_port_prepare(struct q6afe_port *port,
 				struct q6afe_cdc_dma_cfg *cfg);
 
-int afe_port_send_usb_dev_param(struct q6afe_port *port, int cardidx, int pcmidx);
+int afe_port_send_usb_dev_param(struct q6afe_port *port, u32 token,
+			       u32 endian, u32 service_interval);
+#if IS_REACHABLE(CONFIG_SND_SOC_QDSP6_USB)
+int q6usb_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+			     struct snd_pcm_hw_params *params);
+#else
+static inline int q6usb_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+					  struct snd_pcm_hw_params *params)
+{
+	return -ENODEV;
+}
+#endif
+
 int q6afe_port_set_sysclk(struct q6afe_port *port, int clk_id,
 			  int clk_src, int clk_root,
 			  unsigned int freq, int dir);
