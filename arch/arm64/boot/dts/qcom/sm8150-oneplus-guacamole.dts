@@ -72,12 +72,12 @@
 			reg = <0 0x9c000000 0 0x02400000>;
 			no-map;
 		};
+	};
 &apps_smmu {
 	interconnects = <&system_noc MASTER_GEM_NOC_SNOC QCOM_ICC_TAG_ACTIVE_ONLY
 			 &config_noc SLAVE_IMEM_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
 };
 
-	};
 };
 
 &dispcc {
@@ -120,6 +120,10 @@
 };
 
 &q6adm {
+	qcom,dma-device = <&audio_dma>;
+};
+
+&q6core {
 	pinctrl-0 = <&stm6620_ship_mode_default>;
 
 	debug_uart_active: debug-uart-active-state {
@@ -163,8 +167,6 @@
 			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
 			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
 	interconnect-names = "gfx-mem", "cpu-cfg";
-};
-
 &gpucc {
 	qcom,qmp = <&aoss_qmp>;
 &usb_1_hsphy {
@@ -206,6 +208,8 @@
 		#address-cells = <0>;
 		#interrupt-cells = <2>;
 	};
+};
+
 };
 
 };

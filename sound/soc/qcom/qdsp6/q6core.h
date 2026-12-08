@@ -3,6 +3,16 @@
 #ifndef __Q6CORE_H__
 #define __Q6CORE_H__
 
+#include <linux/types.h>
+
+struct dma_buf;
+
+enum q6core_topology_op {
+	Q6CORE_TOPOLOGY_ALLOC,
+	Q6CORE_TOPOLOGY_SET,
+	Q6CORE_TOPOLOGY_DEALLOC,
+};
+
 struct q6core_svc_api_info {
 	uint32_t service_id;
 	uint32_t api_version;
@@ -11,5 +21,7 @@ struct q6core_svc_api_info {
 
 bool q6core_is_adsp_ready(void);
 int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo);
+int q6core_legacy_topology(enum q6core_topology_op op, const void *record, size_t size,
+			   struct dma_buf *buffer);
 
 #endif /* __Q6CORE_H__ */

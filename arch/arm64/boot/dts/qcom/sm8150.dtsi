@@ -4362,6 +4362,7 @@
 				qcom,remote-pid = <2>;
 				mboxes = <&apss_shared 8>;
 
+					q6core: service@3 {
 				fastrpc {
 					compatible = "qcom,fastrpc";
 					qcom,glink-channels = "fastrpcglink-apps-dsp";
