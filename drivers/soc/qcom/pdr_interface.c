@@ -51,6 +51,7 @@ struct pdr_handle {
 	struct mutex lock;
 
 	bool locator_init_complete;
+	bool stopping;
 
 	struct work_struct locator_work;
 	struct work_struct notifier_work;
@@ -163,6 +164,9 @@ static void pdr_notifier_work(struct work_struct *work)
 	struct pdr_service *pds;
 	int ret;
 
+	if (READ_ONCE(pdr->stopping))
+		return;
+
 	mutex_lock(&pdr->list_lock);
 	list_for_each_entry(pds, &pdr->lookups, node) {
 		if (pds->service_connected) {
@@ -271,6 +275,9 @@ static void pdr_indack_work(struct work_struct *work)
 					      indack_work);
 	struct pdr_list_node *ind, *tmp;
 	struct pdr_service *pds;
+
+	if (READ_ONCE(pdr->stopping))
+		return;
 
 	list_for_each_entry_safe(ind, tmp, &pdr->indack_list, node) {
 		pds = ind->pds;
@@ -462,6 +469,9 @@ static void pdr_locator_work(struct work_struct *work)
 					      locator_work);
 	struct pdr_service *pds, *tmp;
 	int ret = 0;
+
+	if (READ_ONCE(pdr->stopping))
+		return;
 
 	/* Bail out early if the SERVREG LOCATOR QMI service is not up */
 	mutex_lock(&pdr->lock);
@@ -711,26 +721,31 @@ EXPORT_SYMBOL_GPL(pdr_handle_alloc);
 void pdr_handle_release(struct pdr_handle *pdr)
 {
 	struct pdr_service *pds, *tmp;
+	struct pdr_list_node *ind, *next;
 
 	if (IS_ERR_OR_NULL(pdr))
 		return;
 
-	mutex_lock(&pdr->list_lock);
-	list_for_each_entry_safe(pds, tmp, &pdr->lookups, node) {
-		list_del(&pds->node);
-		kfree(pds);
-	}
-	mutex_unlock(&pdr->list_lock);
-
+	/* Drain in-flight transactions while both QMI handles remain live. */
+	WRITE_ONCE(pdr->stopping, true);
 	cancel_work_sync(&pdr->locator_work);
 	cancel_work_sync(&pdr->notifier_work);
 	cancel_work_sync(&pdr->indack_work);
 
+	qmi_handle_release(&pdr->locator_hdl);
+	qmi_handle_release(&pdr->notifier_hdl);
+
 	destroy_workqueue(pdr->notifier_wq);
 	destroy_workqueue(pdr->indack_wq);
 
-	qmi_handle_release(&pdr->locator_hdl);
-	qmi_handle_release(&pdr->notifier_hdl);
+	list_for_each_entry_safe(ind, next, &pdr->indack_list, node) {
+		list_del(&ind->node);
+		kfree(ind);
+	}
+	list_for_each_entry_safe(pds, tmp, &pdr->lookups, node) {
+		list_del(&pds->node);
+		kfree(pds);
+	}
 
 	kfree(pdr);
 }
