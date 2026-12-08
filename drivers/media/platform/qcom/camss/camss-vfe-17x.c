@@ -485,6 +485,17 @@ static int vfe_halt(struct vfe_device *vfe)
 	return 0;
 }
 
+static int vfe_disable_17x(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	int ret = vfe_disable(line);
+
+	/* A completion may have dropped output_lock before returning its buffer. */
+	synchronize_irq(vfe->irq);
+
+	return ret;
+}
+
 /*
  * vfe_enable - Enable streaming on VFE line
  * @line: VFE line
@@ -603,7 +614,7 @@ const struct vfe_hw_ops vfe_ops_170 = {
 	.reg_update_clear = vfe_reg_update_clear,
 	.reg_update = vfe_reg_update,
 	.subdev_init = vfe_subdev_init,
-	.vfe_disable = vfe_disable,
+	.vfe_disable = vfe_disable_17x,
 	.vfe_enable = vfe_enable,
 	.vfe_halt = vfe_halt,
 	.violation_read = vfe_violation_read,
