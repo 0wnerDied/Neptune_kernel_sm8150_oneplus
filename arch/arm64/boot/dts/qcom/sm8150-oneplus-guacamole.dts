@@ -5,6 +5,8 @@
 
 /dts-v1/;
 
+#include <dt-bindings/iio/qcom,spmi-vadc.h>
+
 #include "sm8150-oneplus-common.dtsi"
 #include "sm8150-oneplus-guacamole-usb-therm.dtsi"
 #include "sm8150-oneplus-guacamole-bcl-soc.dtsi"
@@ -280,14 +282,51 @@
 				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
 				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
 			interrupt-names = "usb-plugin", "usbin-icl-change",
-&qseecom_mem {
-	compatible = "shared-dma-pool";
 					  "chg-state-change", "usbin-src-change";
 };
 
 &pon {
 	qcom,disable-key-s2-reset;
 	qcom,s3-src = "kpdpwr-and-resin";
+	aboard_id0: aboard-id0-state {
+		pins = "gpio1";
+		function = "normal";
+		power-source = <0>;
+		bias-disable;
+		input-enable;
+	};
+
+	usb_vbus_cutoff: usb-vbus-cutoff-state {
+		pins = "gpio9";
+		function = "normal";
+		power-source = <1>;
+		output-low;
+	};
+
+&pm8150b_adc {
+	channel@7 {
+		reg = <ADC5_USB_IN_I>;
+		qcom,pre-scaling = <1 1>;
+		label = "usb_in_i_uv";
+	};
+
+	channel@8 {
+		reg = <ADC5_USB_IN_V_16>;
+		qcom,pre-scaling = <1 16>;
+		label = "usb_in_v_div_16";
+	};
+};
+	aboard_id1: aboard-id1-state {
+		pins = "gpio2";
+		function = "normal";
+		power-source = <0>;
+		bias-disable;
+		input-enable;
+	};
+
+
+&qseecom_mem {
+	compatible = "shared-dma-pool";
 };
 
 &qupv3_id_0 {
@@ -319,33 +358,10 @@
 &q6adm {
 	qcom,dma-device = <&audio_dma>;
 };
-	aboard_id0: aboard-id0-state {
-		pins = "gpio1";
-		function = "normal";
-		power-source = <0>;
-		bias-disable;
-		input-enable;
-	};
-
-	usb_vbus_cutoff: usb-vbus-cutoff-state {
-		pins = "gpio9";
-		function = "normal";
-		power-source = <1>;
-		output-low;
-	};
-
 
 &q6afe {
 	qcom,dma-device = <&audio_dma>;
 };
-	aboard_id1: aboard-id1-state {
-		pins = "gpio2";
-		function = "normal";
-		power-source = <0>;
-		bias-disable;
-		input-enable;
-	};
-
 
 &q6core {
 	qcom,dma-device = <&audio_dma>;
@@ -456,30 +472,6 @@
 		function = "gpio";
 		drive-strength = <8>;
 		bias-pull-up;
-	};
-};
-
-&vreg_l17a_3p0 {
-	regulator-min-microvolt = <3008000>;
-};
-	dai@8 {
-		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
-	};
-
-};
-
-&q6routing {
-	#sound-dai-cells = <1>;
-			sound-dai = <&q6routing 0>;
-			sound-dai = <&q6routing 0>;
-	multimedia9-dai-link {
-		link-name = "MultiMedia9";
-
-		cpu {
-			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA9>;
-		};
-	};
-
 &uart2 {
 	pinctrl-0 = <&debug_uart_active>;
 	pinctrl-1 = <&debug_uart_idle>;
@@ -488,10 +480,6 @@
 	status = "okay";
 };
 
-			sound-dai = <&q6routing 0>;
-			sound-dai = <&q6routing 0>;
-			sound-dai = <&q6routing 1>;
-		};
 	};
 };
 
@@ -504,16 +492,17 @@
 	qcom,hs-rise-fall-time-bp = <5430>;
 	qcom,hs-crossover-voltage-microvolt = <28000>;
 	qcom,hs-output-impedance-micro-ohms = <0>;
+};
+
 	compatible = "oneplus,guacamole-qmp-usb3-dp-phy",
 		     "qcom,sm8150-qmp-usb3-dp-phy";
-
-	slim0-hostless-dai-link {
-		link-name = "SLIMBUS_0 Hostless";
+&vreg_l17a_3p0 {
+	regulator-min-microvolt = <3008000>;
+};
 			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
 			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
 			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
 	interconnect-names = "gfx-mem", "cpu-cfg";
-
 };
 
 &gpucc {
@@ -533,6 +522,33 @@
 		#interrupt-cells = <2>;
 	};
 };
+
+	dai@8 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
+	};
+
+};
+
+&q6routing {
+	#sound-dai-cells = <1>;
+			sound-dai = <&q6routing 0>;
+			sound-dai = <&q6routing 0>;
+	multimedia9-dai-link {
+		link-name = "MultiMedia9";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA9>;
+		};
+	};
+
+			sound-dai = <&q6routing 0>;
+			sound-dai = <&q6routing 0>;
+			sound-dai = <&q6routing 1>;
+		};
+	};
+
+	slim0-hostless-dai-link {
+		link-name = "SLIMBUS_0 Hostless";
 
 		cpu {
 			sound-dai = <&q6routing 2>;
