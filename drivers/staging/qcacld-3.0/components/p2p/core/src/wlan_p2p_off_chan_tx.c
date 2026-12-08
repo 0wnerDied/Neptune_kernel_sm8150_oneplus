@@ -3183,6 +3183,7 @@ QDF_STATUS p2p_process_rx_mgmt(
 	struct p2p_start_param *start_param;
 	struct p2p_frame_info frame_info;
 	uint8_t *mac_from;
+	QDF_STATUS status;
 
 	p2p_soc_obj = rx_mgmt_event->p2p_soc_obj;
 	rx_mgmt = rx_mgmt_event->rx_mgmt;
@@ -3198,9 +3199,17 @@ QDF_STATUS p2p_process_rx_mgmt(
 		  rx_mgmt->rx_freq, rx_mgmt->vdev_id, rx_mgmt->frm_type,
 		  rx_mgmt->rx_rssi, rx_mgmt->buf);
 
+	if (rx_mgmt->frm_type == MGMT_ACTION_VENDOR_SPECIFIC ||
+	    rx_mgmt->frm_type == MGMT_ACTION_CATEGORY_VENDOR_SPECIFIC) {
+		status = p2p_get_frame_info(rx_mgmt->buf, rx_mgmt->frame_len,
+					    &frame_info);
+		if (QDF_IS_STATUS_ERROR(status)) {
+			qdf_mem_free(rx_mgmt);
+			return status;
+		}
+	}
+
 	if (rx_mgmt->frm_type == MGMT_ACTION_VENDOR_SPECIFIC) {
-		p2p_get_frame_info(rx_mgmt->buf, rx_mgmt->frame_len,
-				&frame_info);
 
 		/* update P2P connection status with rx frame info */
 		mac_from = &(rx_mgmt->buf[SRC_MAC_ADDR_OFFSET]);
@@ -3223,10 +3232,6 @@ QDF_STATUS p2p_process_rx_mgmt(
 			p2p_extend_roc_timer(p2p_soc_obj, &frame_info);
 		}
 	}
-
-	if (rx_mgmt->frm_type == MGMT_ACTION_CATEGORY_VENDOR_SPECIFIC)
-		p2p_get_frame_info(rx_mgmt->buf, rx_mgmt->frame_len,
-				&frame_info);
 
 	start_param = p2p_soc_obj->start_param;
 	if (start_param->rx_cb)
