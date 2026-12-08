@@ -1264,6 +1264,10 @@ static const struct adreno_a6xx_core adreno_gpu_core_a640 = {
 		.bus_width = 32,
 		.snapshot_size = 2 * SZ_1M,
 		.highest_bank_bit = 15,
+		.speedbins = KGSL_SPEEDBINS(
+			{ 0, 0 },
+			{ 1, 1 },
+		),
 	},
 	.prim_fifo_threshold = 0x00200000,
 	.gmu_major = 2,
