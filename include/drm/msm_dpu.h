@@ -1,0 +1,48 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef __DRM_MSM_DPU_H__
+#define __DRM_MSM_DPU_H__
+
+#include <linux/errno.h>
+#include <linux/kconfig.h>
+#include <linux/types.h>
+
+struct drm_connector;
+
+enum msm_dpu_fingerprint_request {
+	MSM_DPU_FINGERPRINT_DIM,
+	MSM_DPU_FINGERPRINT_PRESS,
+};
+
+struct msm_dpu_fingerprint_panel_ops {
+	int (*read_dim_alpha)(void *data);
+	int (*set_hbm)(void *data, bool enable);
+};
+
+#if IS_REACHABLE(CONFIG_DRM_MSM) && IS_ENABLED(CONFIG_DRM_MSM_DPU)
+int msm_dpu_register_fingerprint_panel(struct drm_connector *connector,
+				       const struct msm_dpu_fingerprint_panel_ops *ops,
+				       void *data);
+void msm_dpu_unregister_fingerprint_panel(struct drm_connector *connector);
+int msm_dpu_set_fingerprint_request(struct drm_connector *connector,
+				    enum msm_dpu_fingerprint_request request, bool enable);
+#else
+static inline int
+msm_dpu_register_fingerprint_panel(struct drm_connector *connector,
+				   const struct msm_dpu_fingerprint_panel_ops *ops,
+				   void *data)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void
+msm_dpu_unregister_fingerprint_panel(struct drm_connector *connector) {}
+
+static inline int
+msm_dpu_set_fingerprint_request(struct drm_connector *connector,
+				enum msm_dpu_fingerprint_request request, bool enable)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
+#endif

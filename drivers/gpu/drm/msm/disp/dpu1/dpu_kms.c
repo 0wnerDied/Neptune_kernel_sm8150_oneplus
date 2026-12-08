@@ -34,6 +34,8 @@
 #include "dpu_encoder.h"
 #include "dpu_formats.h"
 #include "dpu_hw_vbif.h"
+#include <drm/msm_dpu.h>
+
 #include "dpu_kms.h"
 #include "dpu_plane.h"
 #include "dpu_vbif.h"
@@ -924,6 +926,12 @@ static void dpu_kms_destroy(struct msm_kms *kms)
 
 	dpu_kms = to_dpu_kms(kms);
 
+	scoped_guard(mutex, &dpu_kms->fingerprint_lock) {
+		dpu_kms->fingerprint_connector = NULL;
+		dpu_kms->fingerprint_owner = NULL;
+		dpu_kms->fingerprint_ops = NULL;
+		dpu_kms->fingerprint_data = NULL;
+	}
 	_dpu_kms_hw_destroy(dpu_kms);
 
 	msm_kms_destroy(&dpu_kms->base);
@@ -1302,6 +1310,66 @@ error:
 	return rc;
 }
 
+static struct dpu_kms *dpu_kms_fingerprint_connector(struct drm_connector *connector)
+{
+	struct drm_device *dev = connector->dev;
+	struct msm_drm_private *priv;
+	struct dpu_kms *kms;
+
+	if (connector->connector_type != DRM_MODE_CONNECTOR_DSI ||
+	    !connector->legacy_lp_property ||
+	    dev->mode_config.funcs->atomic_check != msm_atomic_check)
+		return NULL;
+
+	priv = dev->dev_private;
+	if (!priv || !priv->kms || priv->kms->funcs != &kms_funcs)
+		return NULL;
+
+	kms = to_dpu_kms(priv->kms);
+	return kms->plane_cust && kms->catalog ? kms : NULL;
+}
+
+int msm_dpu_register_fingerprint_panel(struct drm_connector *connector,
+				       const struct msm_dpu_fingerprint_panel_ops *ops,
+				       void *data)
+{
+	struct dpu_kms *kms = dpu_kms_fingerprint_connector(connector);
+
+	if (!kms)
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	if (kms->fingerprint_connector)
+		return -EBUSY;
+
+	kms->fingerprint_connector = connector;
+	kms->fingerprint_ops = ops;
+	kms->fingerprint_data = data;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_register_fingerprint_panel);
+
+void msm_dpu_unregister_fingerprint_panel(struct drm_connector *connector)
+{
+	struct dpu_kms *kms = dpu_kms_fingerprint_connector(connector);
+
+	if (!kms)
+		return;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	if (kms->fingerprint_connector != connector)
+		return;
+
+	if (kms->fingerprint_owner)
+		kms->fingerprint_ops->set_hbm(kms->fingerprint_data, false);
+	kms->fingerprint_connector = NULL;
+	kms->fingerprint_owner = NULL;
+	kms->fingerprint_ops = NULL;
+	kms->fingerprint_data = NULL;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_unregister_fingerprint_panel);
+
 static int dpu_kms_init(struct drm_device *ddev)
 {
 	struct msm_drm_private *priv = ddev->dev_private;
@@ -1318,6 +1386,7 @@ static int dpu_kms_init(struct drm_device *ddev)
 
 	dev_pm_opp_set_rate(dev, max_freq);
 
+	mutex_init(&dpu_kms->fingerprint_lock);
 	ret = msm_kms_init(&dpu_kms->base, &kms_funcs);
 	if (ret) {
 		DPU_ERROR("failed to init kms, ret=%d\n", ret);
