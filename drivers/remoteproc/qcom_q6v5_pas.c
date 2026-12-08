@@ -32,6 +32,7 @@
 #include "qcom_common.h"
 #include "qcom_pil_info.h"
 #include "qcom_q6v5.h"
+#include "qcom_subsys_modem.h"
 #include "remoteproc_internal.h"
 
 #define QCOM_PAS_DECRYPT_SHUTDOWN_DELAY_MS	100
@@ -69,6 +70,7 @@ struct qcom_pas_data {
 struct qcom_pas {
 	struct device *dev;
 	struct rproc *rproc;
+	struct qcom_subsys_modem *subsys_modem;
 
 	struct qcom_q6v5 q6v5;
 
@@ -935,12 +937,20 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	if (ret)
 		goto remove_ssr_sysmon;
 
+	pas->subsys_modem = qcom_subsys_modem_register(rproc);
+	if (IS_ERR(pas->subsys_modem)) {
+		ret = PTR_ERR(pas->subsys_modem);
+		goto del_rproc;
+	}
+
 	node = of_get_compatible_child(pdev->dev.of_node, "qcom,bam-dmux");
 	pas->bam_dmux = of_platform_device_create(node, NULL, &pdev->dev);
 	of_node_put(node);
 
 	return 0;
 
+del_rproc:
+	rproc_del(rproc);
 remove_ssr_sysmon:
 	qcom_remove_ssr_subdev(rproc, &pas->ssr_subdev);
 	qcom_remove_sysmon_subdev(pas->sysmon);
@@ -966,6 +976,7 @@ static void qcom_pas_remove(struct platform_device *pdev)
 	if (pas->bam_dmux)
 		of_platform_device_destroy(&pas->bam_dmux->dev, NULL);
 
+	qcom_subsys_modem_unregister(pas->subsys_modem);
 	rproc_del(pas->rproc);
 
 	qcom_q6v5_deinit(&pas->q6v5);
@@ -1908,7 +1919,7 @@ static const struct of_device_id qcom_pas_of_match[] = {
 	{ .compatible = "qcom,sm8750-mpss-pas", .data = &sm8750_mpss_resource },
 	{ .compatible = "qcom,x1e80100-adsp-pas", .data = &x1e80100_adsp_resource },
 	{ .compatible = "qcom,x1e80100-cdsp-pas", .data = &x1e80100_cdsp_resource },
-	{ },
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, qcom_pas_of_match);
 

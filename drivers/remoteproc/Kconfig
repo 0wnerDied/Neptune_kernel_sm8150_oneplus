@@ -247,6 +247,15 @@ config QCOM_Q6V5_PAS
 	  subsystems such as ADSP (Audio DSP), CDSP (Compute DSP), MPSS (Modem
 	  Peripheral SubSystem), and SLPI (Sensor Low Power Island).
 
+config QCOM_Q6V5_PAS_SUBSYS_MODEM
+	bool "Legacy Android modem control for the OnePlus 7 Pro"
+	depends on QCOM_Q6V5_PAS=y
+	help
+	  Expose the Guacamole modem as /dev/subsys_modem and report its
+	  name and state on the msm_subsys bus for legacy Android services.
+	  The first open boots the modem through remoteproc and the last
+	  close releases the power reference.
+
 config QCOM_Q6V5_WCSS
 	tristate "Qualcomm Hexagon based WCSS Peripheral Image Loader"
 	depends on OF && ARCH_QCOM
