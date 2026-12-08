@@ -597,6 +597,13 @@ config PKVM_IOMMU_TEMPLATE
 
 	  Say N here unless you know what you are doing.
 
+config ONEPLUS_BOOT_MODE
+	bool "OnePlus boot mode arguments"
+	depends on ARCH_QCOM || COMPILE_TEST
+	help
+	  Parse the bootloader's Android boot mode and board identifiers
+	  for OnePlus device drivers.
+
 config ONEPLUS_ALERT_SLIDER
 	tristate "OnePlus 7 Pro alert slider"
 	depends on OF && GPIOLIB

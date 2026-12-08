@@ -20435,6 +20435,11 @@ M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
 F:	drivers/input/rmi4/rmi_s3706.c
 
+ONEPLUS BOOT MODE
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	drivers/misc/oneplus-boot-mode.c
+F:	include/linux/oneplus/boot_mode.h
 
 ONEPLUS GUACAMOLE BOARD SUPPORT
 M:	0wnerDied <l7z@0b1t.tech>
@@ -20451,6 +20456,7 @@ M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
 F:	Documentation/devicetree/bindings/power/supply/oneplus,guacamole-dash.yaml
 F:	drivers/power/supply/oneplus_dash.c
+
 
 ONEPLUS GUACAMOLE NPU
 M:	0wnerDied <l7z@0b1t.tech>
