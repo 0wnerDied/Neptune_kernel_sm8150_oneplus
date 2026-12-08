@@ -130,6 +130,7 @@ struct msm_dsi_host {
 	struct clk *dsi_pll_pixel_clk;
 
 	unsigned long byte_clk_rate;
+	unsigned long fixed_byte_clk_rate;
 	bool byte_intf_clk_div_2;
 	unsigned long pixel_clk_rate;
 	unsigned long esc_clk_rate;
@@ -656,9 +657,17 @@ unsigned long dsi_byte_clk_get_rate(struct mipi_dsi_host *host, bool is_bonded_d
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	u8 lanes = msm_host->lanes;
-	u32 bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
+	int bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
 	unsigned long pclk_rate = dsi_get_pclk_rate(mode, msm_host->dsc, is_bonded_dsi);
-	unsigned long pclk_bpp;
+	unsigned long byte_clk_rate;
+
+	if (bpp <= 0 || !pclk_rate)
+		return 0;
+
+	if (msm_host->fixed_byte_clk_rate &&
+	    (!lanes || is_bonded_dsi || msm_host->cphy_mode ||
+	     (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO)))
+		return 0;
 
 	if (lanes == 0) {
 		pr_err("%s: forcing mdss_dsi lanes to 1\n", __func__);
@@ -667,31 +676,54 @@ unsigned long dsi_byte_clk_get_rate(struct mipi_dsi_host *host, bool is_bonded_d
 
 	/* CPHY "byte_clk" is in units of 16 bits */
 	if (msm_host->cphy_mode)
-		pclk_bpp = mult_frac(pclk_rate, bpp, 16 * lanes);
+		byte_clk_rate = mult_frac(pclk_rate, bpp, 16 * lanes);
 	else
-		pclk_bpp = mult_frac(pclk_rate, bpp, 8 * lanes);
+		byte_clk_rate = mult_frac(pclk_rate, bpp, 8 * lanes);
 
-	return pclk_bpp;
+	if (!msm_host->fixed_byte_clk_rate)
+		return byte_clk_rate;
+
+	if (msm_host->fixed_byte_clk_rate < byte_clk_rate)
+		return 0;
+
+	return msm_host->fixed_byte_clk_rate;
 }
 
-static void dsi_calc_pclk(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
+static int dsi_calc_pclk(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 {
-	msm_host->pixel_clk_rate = dsi_get_pclk_rate(msm_host->mode, msm_host->dsc, is_bonded_dsi);
+	unsigned int bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
+
 	msm_host->byte_clk_rate = dsi_byte_clk_get_rate(&msm_host->base, is_bonded_dsi,
 							msm_host->mode);
+	if (!msm_host->byte_clk_rate)
+		return -EINVAL;
+
+	if (msm_host->fixed_byte_clk_rate)
+		msm_host->pixel_clk_rate = mult_frac(msm_host->byte_clk_rate,
+						     8 * msm_host->lanes, bpp);
+	else
+		msm_host->pixel_clk_rate = dsi_get_pclk_rate(msm_host->mode, msm_host->dsc,
+							     is_bonded_dsi);
 
 	DBG("pclk=%lu, bclk=%lu", msm_host->pixel_clk_rate,
 				msm_host->byte_clk_rate);
+
+	return 0;
 }
 
 int dsi_calc_clk_rate_6g(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 {
+	int ret;
+
 	if (!msm_host->mode) {
 		pr_err("%s: mode not set\n", __func__);
 		return -EINVAL;
 	}
 
-	dsi_calc_pclk(msm_host, is_bonded_dsi);
+	ret = dsi_calc_pclk(msm_host, is_bonded_dsi);
+	if (ret)
+		return ret;
+
 	msm_host->esc_clk_rate = clk_get_rate(msm_host->esc_clk);
 	return 0;
 }
@@ -701,8 +733,11 @@ int dsi_calc_clk_rate_v2(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 	u32 bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
 	unsigned int esc_mhz, esc_div;
 	unsigned long byte_mhz;
+	int ret;
 
-	dsi_calc_pclk(msm_host, is_bonded_dsi);
+	ret = dsi_calc_pclk(msm_host, is_bonded_dsi);
+	if (ret)
+		return ret;
 
 	msm_host->src_clk_rate = mult_frac(msm_host->pixel_clk_rate, bpp, 8);
 
@@ -1932,6 +1967,7 @@ static int dsi_host_parse_dt(struct msm_dsi_host *msm_host)
 	struct device_node *np = dev->of_node;
 	struct device_node *endpoint;
 	const char *te_source;
+	u64 link_freq;
 	int ret = 0;
 
 	/*
@@ -1952,6 +1988,18 @@ static int dsi_host_parse_dt(struct msm_dsi_host *msm_host)
 			__func__, ret);
 		ret = -EINVAL;
 		goto err;
+	}
+
+	if (of_property_present(endpoint, "link-frequencies")) {
+		ret = of_property_read_variable_u64_array(endpoint, "link-frequencies",
+							  &link_freq, 1, 1);
+		if (ret < 0 || !link_freq || link_freq % 4 || link_freq > ULONG_MAX / 2) {
+			ret = -EINVAL;
+			goto err;
+		}
+
+		/* Two bits per lane clock and eight bits per byte clock. */
+		msm_host->fixed_byte_clk_rate = link_freq / 4;
 	}
 
 	ret = of_property_read_string(endpoint, "qcom,te-source", &te_source);
@@ -2399,19 +2447,17 @@ void msm_dsi_host_reset_phy(struct mipi_dsi_host *host)
 	udelay(100);
 }
 
-void msm_dsi_host_get_phy_clk_req(struct mipi_dsi_host *host,
-			struct msm_dsi_phy_clk_request *clk_req,
-			bool is_bonded_dsi)
+int msm_dsi_host_get_phy_clk_req(struct mipi_dsi_host *host,
+				 struct msm_dsi_phy_clk_request *clk_req,
+				 bool is_bonded_dsi)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	int ret;
 
 	ret = cfg_hnd->ops->calc_clk_rate(msm_host, is_bonded_dsi);
-	if (ret) {
-		pr_err("%s: unable to calc clk rate, %d\n", __func__, ret);
-		return;
-	}
+	if (ret)
+		return ret;
 
 	/* CPHY transmits 16 bits over 7 clock cycles
 	 * "byte_clk" is in units of 16-bits (see dsi_calc_pclk),
@@ -2422,6 +2468,8 @@ void msm_dsi_host_get_phy_clk_req(struct mipi_dsi_host *host,
 	else
 		clk_req->bitclk_rate = msm_host->byte_clk_rate * 8;
 	clk_req->escclk_rate = msm_host->esc_clk_rate;
+
+	return 0;
 }
 
 void msm_dsi_host_enable_irq(struct mipi_dsi_host *host)

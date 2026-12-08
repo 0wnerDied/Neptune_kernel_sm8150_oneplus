@@ -133,8 +133,11 @@ static int enable_phy(struct msm_dsi *msm_dsi,
 {
 	struct msm_dsi_phy_clk_request clk_req;
 	bool is_bonded_dsi = IS_BONDED_DSI();
+	int ret;
 
-	msm_dsi_host_get_phy_clk_req(msm_dsi->host, &clk_req, is_bonded_dsi);
+	ret = msm_dsi_host_get_phy_clk_req(msm_dsi->host, &clk_req, is_bonded_dsi);
+	if (ret)
+		return ret;
 
 	return msm_dsi_phy_enable(msm_dsi->phy, &clk_req, shared_timings);
 }
@@ -423,6 +426,8 @@ static enum drm_mode_status dsi_mgr_bridge_mode_valid(struct drm_bridge *bridge,
 	unsigned long byte_clk_rate;
 
 	byte_clk_rate = dsi_byte_clk_get_rate(host, IS_BONDED_DSI(), mode);
+	if (!byte_clk_rate)
+		return MODE_CLOCK_RANGE;
 
 	opp = dev_pm_opp_find_freq_ceil(&pdev->dev, &byte_clk_rate);
 	if (!IS_ERR(opp)) {
