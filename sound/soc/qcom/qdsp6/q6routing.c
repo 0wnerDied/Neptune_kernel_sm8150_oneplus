@@ -1157,6 +1157,7 @@ static int routing_hw_params(struct snd_soc_component *component,
 			session->bits_per_sample = 16;
 		break;
 	case SNDRV_PCM_FORMAT_S24_LE:
+	case SNDRV_PCM_FORMAT_S24_3LE:
 			session->bits_per_sample = 24;
 		break;
 	default:
