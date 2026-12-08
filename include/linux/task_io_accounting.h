@@ -19,6 +19,10 @@ struct task_io_accounting {
 	u64 syscr;
 	/* # of write syscalls */
 	u64 syscw;
+#ifdef CONFIG_UID_SYS_STATS
+	/* fsync and fdatasync calls on valid file descriptors */
+	u64 syscfs;
+#endif
 #endif /* CONFIG_TASK_XACCT */
 
 #ifdef CONFIG_TASK_IO_ACCOUNTING
