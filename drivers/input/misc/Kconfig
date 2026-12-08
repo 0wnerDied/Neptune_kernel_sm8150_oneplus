@@ -337,6 +337,13 @@ config INPUT_APANEL
 	 To compile this driver as a module, choose M here: the module will
 	 be called apanel.
 
+config INPUT_GOODIX_GF9508
+	bool "Goodix GF9508 secure fingerprint sensor controls"
+	depends on GPIOLIB && NET && OF && ONEPLUS_BOOT_MODE
+	help
+	  Control the Goodix GF9508 sensor's reset, power and interrupt on
+	  OnePlus devices using a secure-world fingerprint HAL.
+
 config INPUT_GPIO_BEEPER
 	tristate "Generic GPIO Beeper support"
 	depends on GPIOLIB || COMPILE_TEST

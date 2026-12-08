@@ -11130,6 +11130,7 @@ M:	0wnerDied <l7z@0b1t.tech>
 L:	linux-input@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/input/goodix,gf9508.yaml
+F:	drivers/input/misc/goodix-gf9508.c
 
 GOODIX TOUCHSCREEN
 M:	Hans de Goede <hansg@kernel.org>
