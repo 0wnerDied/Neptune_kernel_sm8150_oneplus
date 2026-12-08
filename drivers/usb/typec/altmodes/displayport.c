@@ -203,6 +203,12 @@ static int dp_altmode_status_update(struct dp_altmode *dp)
 
 static int dp_altmode_configured(struct dp_altmode *dp)
 {
+	int ret;
+
+	ret = dp_altmode_notify(dp);
+	if (ret)
+		return ret;
+
 	sysfs_notify(&dp->alt->dev.kobj, "displayport", "configuration");
 	sysfs_notify(&dp->alt->dev.kobj, "displayport", "pin_assignment");
 	/*
@@ -222,7 +228,7 @@ static int dp_altmode_configured(struct dp_altmode *dp)
 		}
 	}
 
-	return dp_altmode_notify(dp);
+	return 0;
 }
 
 static int dp_altmode_configure_vdm(struct dp_altmode *dp, u32 conf)
@@ -761,7 +767,7 @@ static const struct attribute_group *displayport_groups[] = {
 int dp_altmode_probe(struct typec_altmode *alt)
 {
 	const struct typec_altmode *port = typec_altmode_get_partner(alt);
-	struct typec_altmode *plug = typec_altmode_get_plug(alt, TYPEC_PLUG_SOP_P);
+	struct typec_altmode *plug;
 	struct fwnode_handle *fwnode;
 	struct dp_altmode *dp;
 	u32 cap = DP_CAP_CAPABILITY(alt->vdo);
@@ -774,10 +780,8 @@ int dp_altmode_probe(struct typec_altmode *alt)
 	if (!(DP_CAP_PIN_ASSIGN_DFP_D(port->vdo) &
 	      DP_CAP_PIN_ASSIGN_UFP_D(alt->vdo)) &&
 	    !(DP_CAP_PIN_ASSIGN_UFP_D(port->vdo) &
-	      DP_CAP_PIN_ASSIGN_DFP_D(alt->vdo))) {
-		typec_altmode_put_plug(plug);
+	      DP_CAP_PIN_ASSIGN_DFP_D(alt->vdo)))
 		return -ENODEV;
-	}
 
 	/*
 	 * Make sure the DisplayPort VDO is valid (VESA DPAM v2.1a, Section
@@ -786,16 +790,12 @@ int dp_altmode_probe(struct typec_altmode *alt)
 	 * capability it claims, otherwise Alt Mode can never be configured.
 	 */
 	if ((cap == DP_CAP_DFP_D && !DP_CAP_PIN_ASSIGN_DFP_D(alt->vdo)) ||
-	    (cap == DP_CAP_UFP_D && !DP_CAP_PIN_ASSIGN_UFP_D(alt->vdo))) {
-		typec_altmode_put_plug(plug);
+	    (cap == DP_CAP_UFP_D && !DP_CAP_PIN_ASSIGN_UFP_D(alt->vdo)))
 		return -ENODEV;
-	}
 
 	dp = devm_kzalloc(&alt->dev, sizeof(*dp), GFP_KERNEL);
-	if (!dp) {
-		typec_altmode_put_plug(plug);
+	if (!dp)
 		return -ENOMEM;
-	}
 
 	INIT_WORK(&dp->work, dp_altmode_work);
 	mutex_init(&dp->lock);
@@ -804,6 +804,7 @@ int dp_altmode_probe(struct typec_altmode *alt)
 
 	alt->desc = "DisplayPort";
 
+	plug = typec_altmode_get_plug(alt, TYPEC_PLUG_SOP_P);
 	if (plug) {
 		plug->desc = "Displayport";
 		plug->cable_ops = &dp_cable_ops;
