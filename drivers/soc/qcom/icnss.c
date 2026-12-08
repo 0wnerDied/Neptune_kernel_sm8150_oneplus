@@ -165,31 +165,14 @@ rollback:
 
 static void icnss_pm_stay_awake(struct icnss_priv *priv)
 {
-	if (atomic_inc_return(&priv->pm_count) != 1)
-		return;
-
-	icnss_pr_vdbg("PM stay awake, state: 0x%lx, count: %d\n", priv->state,
-		     atomic_read(&priv->pm_count));
-
-	pm_stay_awake(&priv->pdev->dev);
-
-	priv->stats.pm_stay_awake++;
+	if (icnss_wake_get(&priv->wake, &priv->pdev->dev))
+		priv->stats.pm_stay_awake++;
 }
 
 static void icnss_pm_relax(struct icnss_priv *priv)
 {
-	int r = atomic_dec_return(&priv->pm_count);
-
-	WARN_ON(r < 0);
-
-	if (r != 0)
-		return;
-
-	icnss_pr_vdbg("PM relax, state: 0x%lx, count: %d\n", priv->state,
-		     atomic_read(&priv->pm_count));
-
-	pm_relax(&priv->pdev->dev);
-	priv->stats.pm_relax++;
+	if (icnss_wake_put(&priv->wake, &priv->pdev->dev))
+		priv->stats.pm_relax++;
 }
 
 static char *icnss_driver_event_to_str(enum icnss_driver_event_type type)
@@ -235,7 +218,7 @@ int icnss_driver_event_post(enum icnss_driver_event_type type,
 		     icnss_driver_event_to_str(type), type, current->comm,
 		     flags, penv->state);
 
-	if (type >= ICNSS_DRIVER_EVENT_MAX) {
+	if ((unsigned int)type >= ICNSS_DRIVER_EVENT_MAX) {
 		icnss_pr_err("Invalid Event type: %d, can't post", type);
 		return -EINVAL;
 	}
@@ -263,7 +246,7 @@ int icnss_driver_event_post(enum icnss_driver_event_type type,
 	queue_work(penv->event_wq, &penv->event_work);
 
 	if (!(flags & ICNSS_EVENT_SYNC))
-		goto out;
+		return 0;
 
 	if (flags & ICNSS_EVENT_UNINTERRUPTIBLE)
 		wait_for_completion(&event->complete);
@@ -278,16 +261,13 @@ int icnss_driver_event_post(enum icnss_driver_event_type type,
 	if (ret == -ERESTARTSYS && event->ret == ICNSS_EVENT_PENDING) {
 		event->sync = false;
 		spin_unlock_irqrestore(&penv->event_lock, irq_flags);
-		ret = -EINTR;
-		goto out;
+		return -EINTR;
 	}
 	spin_unlock_irqrestore(&penv->event_lock, irq_flags);
 
 	ret = event->ret;
 	kfree(event);
 
-out:
-	icnss_pm_relax(penv);
 	return ret;
 }
 
@@ -1104,10 +1084,9 @@ static int icnss_fw_crashed(struct icnss_priv *priv,
 {
 	icnss_pr_dbg("FW crashed, state: 0x%lx\n", priv->state);
 
-	set_bit(ICNSS_PD_RESTART, &priv->state);
+	if (!test_and_set_bit(ICNSS_PD_RESTART, &priv->state))
+		icnss_pm_stay_awake(priv);
 	clear_bit(ICNSS_FW_READY, &priv->state);
-
-	icnss_pm_stay_awake(priv);
 
 	if (test_bit(ICNSS_DRIVER_PROBED, &priv->state))
 		icnss_call_driver_uevent(priv, ICNSS_UEVENT_FW_CRASHED, NULL);
@@ -1226,8 +1205,6 @@ static void icnss_driver_event_work(struct work_struct *work)
 	unsigned long flags;
 	int ret;
 
-	icnss_pm_stay_awake(penv);
-
 	spin_lock_irqsave(&penv->event_lock, flags);
 
 	while (!list_empty(&penv->event_list)) {
@@ -1273,17 +1250,19 @@ static void icnss_driver_event_work(struct work_struct *work)
 			break;
 		default:
 			icnss_pr_err("Invalid Event type: %d", event->type);
-			kfree(event);
-			continue;
+			ret = -EINVAL;
+			break;
 		}
 
-		penv->stats.events[event->type].processed++;
+		if ((unsigned int)event->type < ICNSS_DRIVER_EVENT_MAX)
+			penv->stats.events[event->type].processed++;
 
 		icnss_pr_dbg("Event Processed: %s%s(%d), ret: %d, state: 0x%lx\n",
 			     icnss_driver_event_to_str(event->type),
 			     event->sync ? "-sync" : "", event->type, ret,
 			     penv->state);
 
+		icnss_pm_relax(penv);
 		spin_lock_irqsave(&penv->event_lock, flags);
 		if (event->sync) {
 			event->ret = ret;
@@ -1297,8 +1276,6 @@ static void icnss_driver_event_work(struct work_struct *work)
 		spin_lock_irqsave(&penv->event_lock, flags);
 	}
 	spin_unlock_irqrestore(&penv->event_lock, flags);
-
-	icnss_pm_relax(penv);
 }
 
 static int icnss_msa0_ramdump(struct icnss_priv *priv)
@@ -3198,6 +3175,7 @@ static int icnss_probe(struct platform_device *pdev)
 		     &priv->msa_pa, (void *)priv->msa_va, priv->msa_mem_size);
 
 	spin_lock_init(&priv->event_lock);
+	spin_lock_init(&priv->wake.lock);
 	spin_lock_init(&priv->on_off_lock);
 	mutex_init(&priv->dev_lock);
 
@@ -3211,10 +3189,16 @@ static int icnss_probe(struct platform_device *pdev)
 	INIT_WORK(&priv->event_work, icnss_driver_event_work);
 	INIT_LIST_HEAD(&priv->event_list);
 
+	ret = device_init_wakeup(dev, true);
+	if (ret) {
+		dev_err(dev, "failed to initialize wakeup source: %d\n", ret);
+		goto out_destroy_wq;
+	}
+
 	ret = icnss_register_fw_service(priv);
 	if (ret < 0) {
 		icnss_pr_err("fw service registration failed: %d\n", ret);
-		goto out_destroy_wq;
+		goto out_disable_wakeup;
 	}
 
 	icnss_enable_recovery(priv);
@@ -3222,11 +3206,6 @@ static int icnss_probe(struct platform_device *pdev)
 	icnss_debugfs_create(priv);
 
 	icnss_sysfs_create(priv);
-
-	ret = device_init_wakeup(&priv->pdev->dev, true);
-	if (ret)
-		icnss_pr_err("Failed to init platform device wakeup source, err = %d\n",
-			     ret);
 
 	penv = priv;
 
@@ -3236,6 +3215,8 @@ static int icnss_probe(struct platform_device *pdev)
 
 	return 0;
 
+out_disable_wakeup:
+	device_init_wakeup(dev, false);
 out_destroy_wq:
 	destroy_workqueue(priv->event_wq);
 out:
@@ -3247,8 +3228,6 @@ out:
 static int icnss_remove(struct platform_device *pdev)
 {
 	icnss_pr_info("Removing driver: state: 0x%lx\n", penv->state);
-
-	device_init_wakeup(&penv->pdev->dev, false);
 
 	icnss_debugfs_destroy(penv);
 
@@ -3265,6 +3244,9 @@ static int icnss_remove(struct platform_device *pdev)
 	icnss_unregister_fw_service(penv);
 	if (penv->event_wq)
 		destroy_workqueue(penv->event_wq);
+	if (test_and_clear_bit(ICNSS_PD_RESTART, &penv->state))
+		icnss_pm_relax(penv);
+	device_init_wakeup(&pdev->dev, false);
 
 	icnss_hw_power_off(penv);
 

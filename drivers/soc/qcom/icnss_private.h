@@ -16,6 +16,7 @@
 #include <linux/kobject.h>
 #include "icnss_msa.h"
 #include "icnss_smmu.h"
+#include "icnss_wake.h"
 
 #define icnss_pr_err	pr_err
 #define icnss_pr_warn	pr_warn
@@ -262,7 +263,7 @@ struct icnss_priv {
 	uint32_t diag_reg_read_mem_type;
 	uint32_t diag_reg_read_len;
 	uint8_t *diag_reg_read_buf;
-	atomic_t pm_count;
+	struct icnss_wake wake;
 	struct ramdump_device *msa0_dump_dev;
 	bool force_err_fatal;
 	bool allow_recursive_recovery;
