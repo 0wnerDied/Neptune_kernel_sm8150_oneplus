@@ -123,6 +123,29 @@ enum usb_role usb_role_switch_get_role(struct usb_role_switch *sw)
 }
 EXPORT_SYMBOL_GPL(usb_role_switch_get_role);
 
+/**
+ * usb_role_switch_role_claimed - Check a requested or active connector role
+ * @sw: USB role switch
+ * @role: connector role to check
+ *
+ * Return: 1 if either the new role requested by the consumer or the active
+ * role reported by the controller matches, 0 otherwise, or an error if the
+ * switch is unavailable.
+ */
+int usb_role_switch_role_claimed(struct usb_role_switch *sw, enum usb_role role)
+{
+	int ret = -ENODEV;
+
+	if (IS_ERR_OR_NULL(sw))
+		return -ENODEV;
+	mutex_lock(&sw->lock);
+	if (sw->registered)
+		ret = sw->role == role || (sw->get && sw->get(sw) == role);
+	mutex_unlock(&sw->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(usb_role_switch_role_claimed);
+
 static void *usb_role_switch_match(const struct fwnode_handle *fwnode, const char *id,
 				   void *data)
 {
@@ -423,7 +446,9 @@ void usb_role_switch_unregister(struct usb_role_switch *sw)
 {
 	if (IS_ERR_OR_NULL(sw))
 		return;
+	mutex_lock(&sw->lock);
 	sw->registered = false;
+	mutex_unlock(&sw->lock);
 	if (dev_fwnode(&sw->dev))
 		component_del(&sw->dev, &connector_ops);
 	device_unregister(&sw->dev);
