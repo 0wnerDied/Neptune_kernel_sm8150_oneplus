@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/overflow.h>
+#include <linux/sizes.h>
+#include <linux/soc/qcom/ubwc.h>
 #include <linux/unaligned.h>
 #include <uapi/linux/qcom-cam-isp.h>
 
@@ -18,6 +20,7 @@ enum camx_ife_blob_type {
 	CAMX_IFE_BLOB_HFR = 0,
 	CAMX_IFE_BLOB_CLOCK = 1,
 	CAMX_IFE_BLOB_BANDWIDTH = 2,
+	CAMX_IFE_BLOB_UBWC = 3,
 	CAMX_IFE_BLOB_CSID_CLOCK = 4,
 	CAMX_IFE_BLOB_FPS = 6,
 };
@@ -56,8 +59,87 @@ struct camx_ife_bandwidth {
 	struct camx_ife_bw_path rdi[CAMX_IFE_MAX_RDI];
 };
 
+struct camx_ife_ubwc_plane {
+	u32 resource;
+	u32 meta_stride;
+	u32 meta_size;
+	u32 meta_offset;
+	u32 packer;
+	u32 mode;
+	u32 loss_config;
+	u32 tile;
+	u32 h_init;
+	u32 v_init;
+};
+
+struct camx_ife_ubwc_blob {
+	u32 version;
+	u32 ports;
+	struct camx_ife_ubwc_plane plane[2];
+};
+
+static int camx_ife_parse_ubwc(const void *data, size_t size, const struct camss_camx_ife *ife,
+			     struct vfe_175_ubwc_config *ubwc)
+{
+	enum vfe_175_ubwc_format format = camss_camx_ubwc_format(ife->out.format);
+	const struct qcom_ubwc_cfg_data *platform;
+	struct camx_ife_ubwc_blob blob;
+	u32 packer = 0xe, tile_width, tile_height, mode, stride;
+	unsigned int i;
+
+	if (!format || size != sizeof(blob))
+		return -EINVAL;
+	memcpy(&blob, data, sizeof(blob));
+	if (blob.version != 1 || blob.ports != 1)
+		return -EOPNOTSUPP;
+	platform = qcom_ubwc_config_get_data();
+	if (IS_ERR(platform))
+		return PTR_ERR(platform);
+	if (platform->ubwc_enc_version != UBWC_3_0 || platform->highest_bank_bit > 31 ||
+	    platform->highest_bank_bit < 0)
+		return -EOPNOTSUPP;
+	/* UBWC 3.0 with bank spreading and the platform DDR bank selection. */
+	mode = (platform->highest_bank_bit << 5) | BIT(3) | BIT(2) | 3;
+	if (format == VFE_175_UBWC_TP10) {
+		packer = 0xb;
+		tile_width = 48;
+		tile_height = 4;
+		mode |= BIT(11);
+	} else if (format == VFE_175_UBWC_NV12_4R) {
+		tile_width = 64;
+		tile_height = 4;
+		mode |= BIT(12);
+	} else {
+		tile_width = 32;
+		tile_height = 8;
+	}
+	stride = ALIGN(DIV_ROUND_UP(ife->out.width, tile_width), 64);
+	for (i = 0; i < ARRAY_SIZE(blob.plane); i++) {
+		const struct camx_ife_ubwc_plane *plane = &blob.plane[i];
+		u32 height = i ? ife->out.height / 2 : ife->out.height;
+		u32 rows = ALIGN(DIV_ROUND_UP(height, tile_height), 16);
+
+		if (plane->resource != ife->out.res_type || plane->meta_stride != stride ||
+		    plane->meta_size != ALIGN(stride * rows, SZ_4K) ||
+		    plane->meta_offset || plane->packer != packer || plane->tile ||
+		    plane->h_init || plane->v_init || plane->mode != (mode | (i << 10)) ||
+		    (plane->loss_config && plane->loss_config != 1 && plane->loss_config != 17))
+			return -EINVAL;
+		ubwc->plane[i] = (struct vfe_175_ubwc_plane) {
+			.metadata_stride = plane->meta_stride,
+			.metadata_size = plane->meta_size,
+			.mode = plane->mode,
+			.loss_config = plane->loss_config,
+		};
+	}
+	ubwc->format = format;
+
+	return 0;
+}
+
 static int camx_ife_parse_io(const struct camx_io_config *io,
 			     const struct camss_camx_ife *ife,
+			     const struct vfe_175_ubwc_config *ubwc,
 			     struct camx_ife_output *out)
 {
 	const struct v4l2_pix_format_mplane *pix = &ife->video->active_fmt.fmt.pix_mp;
@@ -77,11 +159,31 @@ static int camx_ife_parse_io(const struct camx_io_config *io,
 		struct camx_ife_buffer_plane *buf = &out->planes[i];
 		u32 width = pix->width;
 		u32 height = i ? pix->height / 2 : pix->height;
+		u32 bytes;
 
 		if (!io->handles[i] || plane->height != height || plane->slice_height < height ||
-		    plane->meta_size || plane->h_init || plane->v_init)
+		    plane->h_init || plane->v_init)
 			return -EINVAL;
-		if (pix->num_planes == 1) {
+		if (ubwc->format) {
+			const struct vfe_175_ubwc_plane *layout = &ubwc->plane[i];
+			bool tp10 = ubwc->format == VFE_175_UBWC_TP10;
+			u32 stride_align = ubwc->format == VFE_175_UBWC_NV12 ? 128 : 256;
+			u32 slice_align = ubwc->format == VFE_175_UBWC_NV12 ? 32 : 16;
+
+			width = tp10 ? DIV_ROUND_UP(width, 48) * 64 :
+				ALIGN(width, ubwc->format == VFE_175_UBWC_NV12 ? 32 : 64);
+			if (plane->width != width || plane->stride < width ||
+			    plane->stride > U16_MAX ||
+			    !IS_ALIGNED(plane->stride, stride_align) ||
+			    !IS_ALIGNED(plane->slice_height, slice_align) ||
+			    plane->meta_stride != layout->metadata_stride ||
+			    plane->meta_size != layout->metadata_size || plane->meta_offset ||
+			    plane->packer_config != (tp10 ? 0xb : 0xe) ||
+			    plane->mode_config != layout->mode || plane->tile_config)
+				return -EINVAL;
+		} else if (plane->meta_size) {
+			return -EINVAL;
+		} else if (pix->num_planes == 1) {
 			/* CamX encodes the CSI bit width in RAW I/O dimensions. */
 			if (io->bpp == 10 || io->bpp == 16)
 				width = DIV_ROUND_UP(io->bpp * width, 8);
@@ -94,11 +196,17 @@ static int camx_ife_parse_io(const struct camx_io_config *io,
 			   plane->meta_offset) {
 			return -EINVAL;
 		}
-		if (check_mul_overflow(plane->stride, plane->slice_height, &buf->length))
+		if (check_mul_overflow(plane->stride, plane->slice_height, &bytes))
 			return -EINVAL;
+		if (ubwc->format) {
+			if (bytes > U32_MAX - (SZ_4K - 1) ||
+			    check_add_overflow(ALIGN(bytes, SZ_4K), plane->meta_size, &bytes))
+				return -EINVAL;
+		}
 		buf->handle = io->handles[i];
 		buf->offset = io->offsets[i];
 		buf->stride = plane->stride;
+		buf->length = bytes;
 	}
 
 	out->num_planes = pix->num_planes;
@@ -170,15 +278,19 @@ static int camx_ife_parse_bandwidth(const void *data, size_t size,
 }
 
 static int camx_ife_handle_blob(u32 type, const u8 *data, size_t size,
-				struct camx_ife_votes *votes, u32 resource)
+				const struct camss_camx_ife *ife, struct camx_ife_config *config)
 {
+	struct camx_ife_votes *votes = &config->votes;
+
 	switch (type) {
 	case CAMX_IFE_BLOB_HFR:
-		return camx_ife_parse_hfr(data, size, resource);
+		return camx_ife_parse_hfr(data, size, ife->out.res_type);
 	case CAMX_IFE_BLOB_CLOCK:
 		return camx_ife_parse_clock(data, size, &votes->vfe_hz);
 	case CAMX_IFE_BLOB_BANDWIDTH:
 		return camx_ife_parse_bandwidth(data, size, votes);
+	case CAMX_IFE_BLOB_UBWC:
+		return camx_ife_parse_ubwc(data, size, ife, &config->ubwc);
 	case CAMX_IFE_BLOB_CSID_CLOCK:
 		if (size != sizeof(u64))
 			return -EINVAL;
@@ -195,7 +307,7 @@ static int camx_ife_handle_blob(u32 type, const u8 *data, size_t size,
 }
 
 static int camx_ife_parse_generic(struct cam_crm_memory *mem, const struct camx_cmd_buf *desc,
-				  struct camx_ife_votes *votes, u32 resource)
+				  const struct camss_camx_ife *ife, struct camx_ife_config *config)
 {
 	u8 data[CAMX_IFE_MAX_BLOB_BYTES];
 	size_t len = desc->length;
@@ -224,7 +336,7 @@ static int camx_ife_parse_generic(struct cam_crm_memory *mem, const struct camx_
 			return -EOPNOTSUPP;
 		if (seen & BIT(type))
 			return -EINVAL;
-		ret = camx_ife_handle_blob(type, ptr, size, votes, resource);
+		ret = camx_ife_handle_blob(type, ptr, size, ife, config);
 		if (ret)
 			return ret;
 		seen |= BIT(type);
@@ -240,6 +352,7 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 				const struct camss_camx_ife *ife,
 				struct camx_ife_config *config)
 {
+	const struct vfe_175_ubwc_config *ubwc = &ife->ubwc;
 	struct camx_packet pkt;
 	struct camx_cmd_buf buffers[2];
 	struct camx_packet_patch patches[CAMX_IFE_MAX_PATCHES];
@@ -300,12 +413,16 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 	if (pkt.kmd_cmd_buf_index || pkt.kmd_cmd_buf_offset != buffers[0].length)
 		return -EINVAL;
 	if (pkt.num_cmd_buf == ARRAY_SIZE(buffers)) {
-		ret = camx_ife_parse_generic(mem, &buffers[1], &config->votes, ife->out.res_type);
+		ret = camx_ife_parse_generic(mem, &buffers[1], ife, config);
 		if (ret)
 			return ret;
 	}
+	if (config->type == CAMX_IFE_INIT || config->ubwc.format)
+		ubwc = &config->ubwc;
+	if (camss_camx_ubwc_format(ife->out.format) != ubwc->format)
+		return -EINVAL;
 	if (pkt.num_io_configs) {
-		ret = camx_ife_parse_io(&io, ife, &config->output);
+		ret = camx_ife_parse_io(&io, ife, ubwc, &config->output);
 		if (ret)
 			return ret;
 	}

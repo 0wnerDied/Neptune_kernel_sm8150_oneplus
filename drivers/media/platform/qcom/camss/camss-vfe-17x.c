@@ -168,12 +168,22 @@
 #define VFE_BUS_WM_BUFFER_HEIGHT_CFG(n)		(0x2220 + (n) * 0x100)
 #define VFE_BUS_WM_PACKER_CFG(n)		(0x2224 + (n) * 0x100)
 #define		WM_PACKER_PLAIN16_10		(0x2)
+#define		WM_PACKER_TP10			(0xb)
 #define		WM_PACKER_YUV420		(0xe)
 #define		WM_PACKER_YUV420_SWAP		(0xf)
 #define		WM_PACKER_LSB			BIT(4)
 
 #define VFE_BUS_WM_STRIDE(n)			(0x2228 + (n) * 0x100)
 #define		WM_STRIDE_DEFAULT_STRIDE	(0xFF01)
+#define VFE_BUS_WM_UBWC_TILE(n)			(0x222c + (n) * 0x100)
+#define VFE_BUS_WM_UBWC_H_INIT(n)		(0x2230 + (n) * 0x100)
+#define VFE_BUS_WM_UBWC_V_INIT(n)		(0x2234 + (n) * 0x100)
+#define VFE_BUS_WM_UBWC_META_ADDR(n)		(0x2238 + (n) * 0x100)
+#define VFE_BUS_WM_UBWC_META_OFF(n)		(0x223c + (n) * 0x100)
+#define VFE_BUS_WM_UBWC_META_STRIDE(n)		(0x2240 + (n) * 0x100)
+#define VFE_BUS_WM_UBWC_MODE(n)			(0x2244 + (n) * 0x100)
+#define VFE_BUS_WM_UBWC_BW_LIMIT(n)		(0x22a0 + (n) * 0x100)
+#define VFE_BUS_WM_UBWC_LOSS_CFG(n)		(0x22a4 + (n) * 0x100)
 
 #define VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(n)	(0x2248 + (n) * 0x100)
 #define VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(n)	(0x224c + (n) * 0x100)
@@ -296,6 +306,7 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 
 	if (vfe_175_camif_has_chroma(line)) {
 		bool chroma = wm == line->output.wm_idx[1];
+		u32 width = pix->width;
 		u32 packer = WM_PACKER_YUV420;
 
 		if (!chroma) {
@@ -307,10 +318,17 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 		} else if (pix->pixelformat == V4L2_PIX_FMT_NV21M) {
 			packer = WM_PACKER_YUV420_SWAP;
 		}
-		writel_relaxed(pix->width, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+		if (line->camif_ubwc.format == VFE_175_UBWC_TP10) {
+			width = DIV_ROUND_UP(width, 48) * 64;
+			packer = WM_PACKER_TP10;
+		} else if (line->camif_ubwc.format == VFE_175_UBWC_NV12_4R) {
+			width = ALIGN(width, 64);
+		}
+		writel_relaxed(width, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
 		writel_relaxed(chroma ? pix->height / 2 : pix->height,
 			       vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
 		writel_relaxed(packer, vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
+		writel_relaxed(0, vfe->base + VFE_BUS_WM_UBWC_MODE(wm));
 	} else if (vfe_line_is_camif_raw(line)) {
 		vfe_camif_start(vfe, line);
 		writel_relaxed(pix->width * 2, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
@@ -339,6 +357,27 @@ static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
 	writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(wm));
 }
 
+static void vfe_wm_write_ubwc(struct vfe_device *vfe, u8 wm, u32 addr,
+			      enum vfe_175_ubwc_format format,
+			      const struct vfe_175_ubwc_plane *plane)
+{
+	u32 bw_limit = 0;
+
+	if (format == VFE_175_UBWC_TP10)
+		bw_limit = 0x11;
+	else if (format == VFE_175_UBWC_NV12_4R)
+		bw_limit = 0x17;
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_UBWC_TILE(wm));
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_UBWC_H_INIT(wm));
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_UBWC_V_INIT(wm));
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_UBWC_META_OFF(wm));
+	writel_relaxed(plane->metadata_stride, vfe->base + VFE_BUS_WM_UBWC_META_STRIDE(wm));
+	writel_relaxed(plane->loss_config, vfe->base + VFE_BUS_WM_UBWC_LOSS_CFG(wm));
+	writel_relaxed(bw_limit, vfe->base + VFE_BUS_WM_UBWC_BW_LIMIT(wm));
+	writel_relaxed(addr, vfe->base + VFE_BUS_WM_UBWC_META_ADDR(wm));
+	writel_relaxed(plane->mode, vfe->base + VFE_BUS_WM_UBWC_MODE(wm));
+}
+
 static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 			  struct vfe_line *line)
 {
@@ -349,9 +388,15 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 	u32 cfg = BIT(WM_CFG_EN);
 
 	if (vfe_175_camif_has_chroma(line)) {
-		const struct vfe_175_plane_layout *plane;
+		unsigned int i = wm == line->output.wm_idx[1];
+		const struct vfe_175_plane_layout *plane = &line->camif_planes[i];
 
-		plane = &line->camif_planes[wm == line->output.wm_idx[1]];
+		if (line->camif_ubwc.format) {
+			const struct vfe_175_ubwc_plane *ubwc = &line->camif_ubwc.plane[i];
+
+			vfe_wm_write_ubwc(vfe, wm, addr, line->camif_ubwc.format, ubwc);
+			addr += ubwc->metadata_size;
+		}
 		writel_relaxed(plane->stride, vfe->base + VFE_BUS_WM_STRIDE(wm));
 		frame_size = plane->size;
 	} else if (!vfe_line_is_camif_raw(line)) {

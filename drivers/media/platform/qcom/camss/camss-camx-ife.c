@@ -6,6 +6,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/overflow.h>
 #include <linux/sched/signal.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
@@ -178,7 +179,7 @@ int camss_camx_ife_arm_request(struct camss_camx *camx, struct camx_ife_frame *f
 }
 
 static struct camx_ife_frame *camx_ife_get_frame(struct cam_crm_memory *mem,
-						 const struct camx_ife_config *config)
+						 const struct camx_ife_config *config, bool ubwc)
 {
 	const struct camx_ife_output *output = &config->output;
 	struct camx_ife_frame *frame;
@@ -203,7 +204,7 @@ static struct camx_ife_frame *camx_ife_get_frame(struct cam_crm_memory *mem,
 					   plane->offset, plane->length, dma);
 		if (ret)
 			goto put_frame;
-		if (!IS_ALIGNED(dma->iova, 16) || dma->iova > U32_MAX ||
+		if (!IS_ALIGNED(dma->iova, ubwc ? SZ_4K : 16) || dma->iova > U32_MAX ||
 		    plane->length - 1 > U32_MAX - dma->iova) {
 			ret = -ERANGE;
 			goto put_frame;
@@ -302,7 +303,8 @@ static int camx_ife_parse_port(const struct cam_acquire_hw_cmd_v1 *cmd,
 		break;
 	case CAM_ISP_IFE_OUT_RES_FULL:
 	case CAM_ISP_IFE_OUT_RES_FULL_DISP:
-		if ((out->format != CAM_FORMAT_NV12 && out->format != CAM_FORMAT_NV21) ||
+		if ((out->format != CAM_FORMAT_NV12 && out->format != CAM_FORMAT_NV21 &&
+		     !camss_camx_ubwc_format(out->format)) ||
 		    !out->width || !out->height || (out->width | out->height) & 1 ||
 		    out->width > min(port->left_width, 4096U) ||
 		    out->height > min(port->height, 4096U))
@@ -385,11 +387,25 @@ static int camx_ife_set_formats(struct csiphy_device *phy, struct csid_device *c
 	if (ret)
 		return ret;
 	if (out->res_type != CAM_ISP_IFE_OUT_RES_RAW_DUMP) {
+		enum vfe_175_ubwc_format ubwc = camss_camx_ubwc_format(out->format);
 		u32 stride = ALIGN(out->width, 16);
 
 		video_fmt.type = vfe->video_out.type;
-		pix->pixelformat = out->format == CAM_FORMAT_NV21 ? V4L2_PIX_FMT_NV21M :
-								  V4L2_PIX_FMT_NV12M;
+		switch (ubwc) {
+		case VFE_175_UBWC_NV12:
+		case VFE_175_UBWC_NV12_4R:
+			pix->pixelformat = V4L2_PIX_FMT_QC08C;
+			stride = ALIGN(out->width, ubwc == VFE_175_UBWC_NV12 ? 128 : 256);
+			break;
+		case VFE_175_UBWC_TP10:
+			pix->pixelformat = V4L2_PIX_FMT_QC10C;
+			stride = ALIGN(DIV_ROUND_UP(out->width, 48) * 64, 256);
+			break;
+		case VFE_175_UBWC_DISABLED:
+			pix->pixelformat = out->format == CAM_FORMAT_NV21 ? V4L2_PIX_FMT_NV21M :
+									  V4L2_PIX_FMT_NV12M;
+			break;
+		}
 		pix->width = out->width;
 		pix->height = out->height;
 		pix->field = V4L2_FIELD_NONE;
@@ -420,6 +436,7 @@ static void camx_ife_restore_formats(struct camss_camx_ife *ife, struct csiphy_d
 	memcpy(ife->camss->csid[0].fmt, ife->old_csid_fmt, sizeof(ife->old_csid_fmt));
 	memcpy(line->fmt, ife->old_vfe_fmt, sizeof(ife->old_vfe_fmt));
 	line->camif_output = VFE_175_CAMIF_RAW;
+	memset(&line->camif_ubwc, 0, sizeof(line->camif_ubwc));
 	line->video_out.active_fmt = ife->old_video_fmt;
 }
 
@@ -653,6 +670,7 @@ static int camx_ife_start(struct camss_camx *camx)
 		ret = -ENOMEM;
 		goto put_votes;
 	}
+	line->camif_ubwc = ife->ubwc;
 	camss_camx_apply_ife_iq(line, ife->init_iq);
 	kvfree(ife->init_iq);
 	ife->init_iq = NULL;
@@ -732,6 +750,7 @@ void camss_camx_ife_release_route(struct camss_camx *camx)
 	ife->video = NULL;
 	ife->phy = NULL;
 	ife->sensor = NULL;
+	memset(&ife->ubwc, 0, sizeof(ife->ubwc));
 }
 
 void camss_camx_ife_flush_work(struct camss_camx *camx)
@@ -821,6 +840,7 @@ static int camx_ife_config(struct camss_camx *camx, void __user *arg, u32 size)
 			return -EPIPE;
 		if (config.votes.vfe_hz > ife->votes.vfe_hz ||
 		    config.votes.csid_hz > ife->votes.csid_hz ||
+		    (config.ubwc.format && memcmp(&config.ubwc, &ife->ubwc, sizeof(ife->ubwc))) ||
 		    (config.flush_halt && !ife->flush_halt))
 			return -EOPNOTSUPP;
 	}
@@ -828,7 +848,9 @@ static int camx_ife_config(struct camss_camx *camx, void __user *arg, u32 size)
 	if (ret)
 		return ret;
 	if (config.output.num_planes) {
-		frame = camx_ife_get_frame(camx->owner->mem, &config);
+		bool ubwc = camss_camx_ubwc_format(ife->out.format);
+
+		frame = camx_ife_get_frame(camx->owner->mem, &config, ubwc);
 		if (IS_ERR(frame))
 			return PTR_ERR(frame);
 	}
@@ -842,6 +864,7 @@ static int camx_ife_config(struct camss_camx *camx, void __user *arg, u32 size)
 	}
 	ife->init_frame = frame;
 	ife->init_iq = no_free_ptr(iq);
+	ife->ubwc = config.ubwc;
 	ife->votes = config.votes;
 	ife->flush_halt = config.flush_halt;
 	ife->state = CAMX_IFE_CONFIGURED;

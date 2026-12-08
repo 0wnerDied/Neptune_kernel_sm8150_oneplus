@@ -73,6 +73,25 @@ struct vfe_175_plane_layout {
 	u32 size;
 };
 
+enum vfe_175_ubwc_format {
+	VFE_175_UBWC_DISABLED,
+	VFE_175_UBWC_NV12,
+	VFE_175_UBWC_NV12_4R,
+	VFE_175_UBWC_TP10,
+};
+
+struct vfe_175_ubwc_plane {
+	u32 metadata_stride;
+	u32 metadata_size;
+	u32 mode;
+	u32 loss_config;
+};
+
+struct vfe_175_ubwc_config {
+	enum vfe_175_ubwc_format format;
+	struct vfe_175_ubwc_plane plane[2];
+};
+
 struct vfe_output {
 	u8 wm_num;
 	u8 wm_idx[3];
@@ -113,6 +132,7 @@ struct vfe_line {
 	struct camss_camx_ife *camx_ife;
 	enum vfe_175_camif_output camif_output;
 	struct vfe_175_plane_layout camif_planes[2];
+	struct vfe_175_ubwc_config camif_ubwc;
 	struct vfe_output output;
 	const struct camss_format_info *formats;
 	unsigned int nformats;
