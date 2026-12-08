@@ -6,6 +6,7 @@
 /dts-v1/;
 
 #include <dt-bindings/iio/qcom,spmi-vadc.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
 
 /* Keep the Android boot device under /devices/platform/soc. */
@@ -92,6 +93,34 @@
 		infrared_pl {
 			compatible = "oneplus,guacamole-ir-proximity";
 			vdd-supply = <&vreg_l9c_2p9>;
+		};
+
+		motor_pl {
+			compatible = "oneplus,guacamole-camera-popup";
+
+			boost-gpios = <&pm8150b_gpios 12 GPIO_ACTIVE_HIGH>;
+			direction-gpios = <&pm8150l_gpios 11 GPIO_ACTIVE_LOW>;
+			mode1-gpios = <&pm8150l_gpios 8 GPIO_ACTIVE_HIGH>;
+			sleep-gpios = <&pm8150_gpios 10 GPIO_ACTIVE_LOW>;
+
+			pwms = <&pm8150l_lpg 4 20000000>;
+			pwm-names = "step";
+
+			io-channels = <&hall_up>, <&hall_down>;
+			io-channel-names = "hall-up", "hall-down";
+
+			interrupt-parent = <&tlmm>;
+			interrupts = <163 IRQ_TYPE_EDGE_RISING>;
+
+			pinctrl-names = "default", "step";
+			pinctrl-0 = <&popup_sleep>, <&popup_boost>, <&popup_mode0>,
+				    <&popup_control>, <&popup_step_idle>,
+				    <&popup_free_fall>;
+			pinctrl-1 = <&popup_sleep>, <&popup_boost>, <&popup_mode0>,
+				    <&popup_control>, <&popup_step_pwm>,
+				    <&popup_free_fall>;
+
+			status = "disabled";
 		};
 	};
 
@@ -446,12 +475,30 @@
 	qcom,s3-src = "kpdpwr-and-resin";
 };
 
+&pm8150_gpios {
+	aboard_id0: aboard-id0-state {
+		pins = "gpio1";
+		function = "normal";
+		power-source = <0>;
+		bias-disable;
+		input-enable;
+	};
+
 	usb_vbus_cutoff: usb-vbus-cutoff-state {
 		pins = "gpio9";
 		function = "normal";
 		power-source = <1>;
 		output-low;
 	};
+
+	popup_sleep: popup-sleep-state {
+		pins = "gpio10";
+		function = "normal";
+		power-source = <0>;
+		bias-disable;
+		output-low;
+	};
+};
 
 &pm8150b_adc {
 	channel@7 {
@@ -464,14 +511,6 @@
 		reg = <ADC5_USB_IN_V_16>;
 		qcom,pre-scaling = <1 16>;
 		label = "usb_in_v_div_16";
-	aboard_id0: aboard-id0-state {
-		pins = "gpio1";
-		function = "normal";
-		power-source = <0>;
-		bias-disable;
-		input-enable;
-	};
-
 	};
 
 	channel@1e {
@@ -479,6 +518,9 @@
 		qcom,pre-scaling = <1 6>;
 		label = "chg_mid";
 	};
+};
+
+&pm8150b_gpios {
 	aboard_id1: aboard-id1-state {
 		pins = "gpio2";
 		function = "normal";
@@ -487,6 +529,49 @@
 		input-enable;
 	};
 
+	popup_boost: popup-boost-state {
+		pins = "gpio12";
+		function = "normal";
+		bias-disable;
+		output-low;
+	};
+
+	popup_mode0: popup-mode0-state {
+		pins = "gpio5";
+		function = "normal";
+		bias-high-impedance;
+	};
+};
+
+&pm8150l_gpios {
+	popup_control: popup-control-state {
+		pins = "gpio8", "gpio11";
+		function = "normal";
+		power-source = <0>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+		bias-disable;
+		output-low;
+	};
+
+	popup_step_idle: popup-step-idle-state {
+		pins = "gpio10";
+		function = "normal";
+		power-source = <0>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+		bias-disable;
+		drive-push-pull;
+		output-low;
+	};
+
+	popup_step_pwm: popup-step-pwm-state {
+		pins = "gpio10";
+		function = "func1";
+		power-source = <0>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+		bias-disable;
+		drive-push-pull;
+		output-low;
+	};
 };
 
 &q6afedai {
@@ -646,6 +731,14 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
+	};
+
+	popup_free_fall: popup-free-fall-state {
+		pins = "gpio163";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-disable;
 	};
 
 	quat_mi2s_active: quat-mi2s-active-state {
@@ -848,22 +941,6 @@
 
 &gpucc {
 	qcom,qmp = <&aoss_qmp>;
-&slpi_smp2p {
-	wakeup-source;
-
-	slpi_sleepstate_out: sleepstate-out {
-		qcom,entry-name = "sleepstate";
-		#qcom,smem-state-cells = <1>;
-	};
-
-	slpi_sleepstate_in: sleepstate-in {
-		qcom,entry-name = "sleepstate_see";
-		interrupt-controller;
-		#address-cells = <0>;
-		#interrupt-cells = <2>;
-	};
-};
-
 	dai@8 {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
 	};
@@ -902,6 +979,22 @@
 			sound-dai = <&q6routing 0>;
 			sound-dai = <&q6routing 0>;
 		};
+};
+
+&slpi_smp2p {
+	wakeup-source;
+
+	slpi_sleepstate_out: sleepstate-out {
+		qcom,entry-name = "sleepstate";
+		#qcom,smem-state-cells = <1>;
+	};
+
+	slpi_sleepstate_in: sleepstate-in {
+		qcom,entry-name = "sleepstate_see";
+		interrupt-controller;
+		#address-cells = <0>;
+		#interrupt-cells = <2>;
+	};
 	};
 
 	incall-record-rx-dai-link {
