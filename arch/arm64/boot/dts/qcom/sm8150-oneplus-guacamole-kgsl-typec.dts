@@ -2,6 +2,10 @@
 #include <dt-bindings/usb/pd.h>
 #include "sm8150-oneplus-guacamole-kgsl.dts"
 
+&guacamole_charger {
+	power-supplies = <&pm8150b_typec>;
+};
+
 &dash_mcu {
 	oneplus,smb5-input = <&guacamole_charger>;
 	io-channels = <&usb_connector_therm>;

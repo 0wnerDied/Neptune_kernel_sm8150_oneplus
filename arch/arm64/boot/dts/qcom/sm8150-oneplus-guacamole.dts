@@ -388,7 +388,7 @@
 		aw8697: vibrator@5a {
 &spmi_bus {
 	pmic@2 {
-		charger@1000 {
+		guacamole_charger: charger@1000 {
 			compatible = "qcom,pm8150b-charger";
 			reg = <0x1000>;
 			monitored-battery = <&guacamole_battery>;
