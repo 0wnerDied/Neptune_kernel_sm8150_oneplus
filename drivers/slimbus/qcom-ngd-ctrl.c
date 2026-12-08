@@ -674,7 +674,7 @@ static int qcom_slim_ngd_post_rx_msgq(struct qcom_slim_ngd_ctrl *ctrl)
 static int qcom_slim_ngd_init_rx_msgq(struct qcom_slim_ngd_ctrl *ctrl)
 {
 	struct device *dev = ctrl->dev;
-	int ret, size;
+	int ret;
 
 	ctrl->dma_rx_channel = dma_request_chan(dev, "rx");
 	if (IS_ERR(ctrl->dma_rx_channel)) {
@@ -684,26 +684,14 @@ static int qcom_slim_ngd_init_rx_msgq(struct qcom_slim_ngd_ctrl *ctrl)
 		return ret;
 	}
 
-	size = QCOM_SLIM_NGD_DESC_NUM * SLIM_MSGQ_BUF_LEN;
-	ctrl->rx_base = dma_alloc_coherent(dev, size, &ctrl->rx_phys_base,
-					   GFP_KERNEL);
-	if (!ctrl->rx_base) {
-		ret = -ENOMEM;
-		goto rel_rx;
-	}
-
 	ret = qcom_slim_ngd_post_rx_msgq(ctrl);
 	if (ret) {
 		dev_err(dev, "post_rx_msgq() failed 0x%x\n", ret);
-		goto rx_post_err;
+		dmaengine_terminate_sync(ctrl->dma_rx_channel);
+		dma_release_channel(ctrl->dma_rx_channel);
+		ctrl->dma_rx_channel = NULL;
 	}
 
-	return 0;
-
-rx_post_err:
-	dma_free_coherent(dev, size, ctrl->rx_base, ctrl->rx_phys_base);
-rel_rx:
-	dma_release_channel(ctrl->dma_rx_channel);
 	return ret;
 }
 
@@ -711,8 +699,7 @@ static int qcom_slim_ngd_init_tx_msgq(struct qcom_slim_ngd_ctrl *ctrl)
 {
 	struct device *dev = ctrl->dev;
 	unsigned long flags;
-	int ret = 0;
-	int size;
+	int ret;
 
 	ctrl->dma_tx_channel = dma_request_chan(dev, "tx");
 	if (IS_ERR(ctrl->dma_tx_channel)) {
@@ -722,23 +709,12 @@ static int qcom_slim_ngd_init_tx_msgq(struct qcom_slim_ngd_ctrl *ctrl)
 		return ret;
 	}
 
-	size = ((QCOM_SLIM_NGD_DESC_NUM + 1) * SLIM_MSGQ_BUF_LEN);
-	ctrl->tx_base = dma_alloc_coherent(dev, size, &ctrl->tx_phys_base,
-					   GFP_KERNEL);
-	if (!ctrl->tx_base) {
-		ret = -EINVAL;
-		goto rel_tx;
-	}
-
 	spin_lock_irqsave(&ctrl->tx_buf_lock, flags);
 	ctrl->tx_tail = 0;
 	ctrl->tx_head = 0;
 	spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
 
 	return 0;
-rel_tx:
-	dma_release_channel(ctrl->dma_tx_channel);
-	return ret;
 }
 
 static int qcom_slim_ngd_init_dma(struct qcom_slim_ngd_ctrl *ctrl)
@@ -1598,6 +1574,18 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 
 	ctrl = devm_kzalloc(dev, sizeof(*ctrl), GFP_KERNEL);
 	if (!ctrl)
+		return -ENOMEM;
+
+	ctrl->rx_base = dmam_alloc_coherent(dev,
+					    QCOM_SLIM_NGD_DESC_NUM * SLIM_MSGQ_BUF_LEN,
+					    &ctrl->rx_phys_base, GFP_KERNEL);
+	if (!ctrl->rx_base)
+		return -ENOMEM;
+
+	ctrl->tx_base = dmam_alloc_coherent(dev,
+					    (QCOM_SLIM_NGD_DESC_NUM + 1) * SLIM_MSGQ_BUF_LEN,
+					    &ctrl->tx_phys_base, GFP_KERNEL);
+	if (!ctrl->tx_base)
 		return -ENOMEM;
 
 	dev_set_drvdata(dev, ctrl);
