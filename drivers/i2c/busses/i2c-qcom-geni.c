@@ -5,6 +5,7 @@
 #include <trace/events/qcom_geni_i2c.h>
 
 #include <linux/acpi.h>
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/dmaengine.h>
 #include <linux/dma-mapping.h>
@@ -15,6 +16,8 @@
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/soc/qcom/geni-se.h>
@@ -27,7 +30,6 @@
 
 #define SE_I2C_ERR  (M_CMD_OVERRUN_EN | M_ILLEGAL_CMD_EN | M_CMD_FAILURE_EN |\
 			M_GP_IRQ_1_EN | M_GP_IRQ_3_EN | M_GP_IRQ_4_EN)
-#define SE_I2C_ABORT		BIT(1)
 
 /* M_CMD OP codes for I2C */
 #define I2C_WRITE		0x1
@@ -71,10 +73,7 @@ enum geni_i2c_err_code {
 	GENI_TIMEOUT,
 };
 
-#define DM_I2C_CB_ERR		((BIT(ADDR_NACK) | BIT(BUS_PROTO) | BIT(ARB_LOST)) \
-									<< 5)
-
-#define I2C_AUTO_SUSPEND_DELAY	250
+#define I2C_AUTO_SUSPEND_DELAY	25
 #define PACKING_BYTES_PW	4
 
 #define ABORT_TIMEOUT		HZ
@@ -94,27 +93,15 @@ struct geni_i2c_desc {
 	int (*power_off)(struct geni_se *se);
 };
 
-#define QCOM_I2C_MIN_NUM_OF_MSGS_MULTI_DESC	2
-
-/**
- * struct geni_i2c_gpi_multi_desc_xfer - Structure for multi transfer support
- *
- * @msg_idx_cnt: Current message index being processed in the transfer
- * @unmap_msg_cnt: Number of messages that have been unmapped
- * @irq_cnt: Number of transfer completion interrupts received
- * @dma_buf: Array of virtual addresses for DMA-safe buffers
- * @dma_addr: Array of DMA addresses corresponding to the buffers
- */
-struct geni_i2c_gpi_multi_desc_xfer {
-	u32 msg_idx_cnt;
-	u32 unmap_msg_cnt;
-	u32 irq_cnt;
-	void **dma_buf;
-	dma_addr_t *dma_addr;
+struct geni_i2c_gpi_buf {
+	void *buf;
+	dma_addr_t addr;
+	enum dma_data_direction dir;
 };
 
 struct geni_i2c_dev {
 	struct geni_se se;
+	struct device *wrapper_dev;
 	u32 tx_wm;
 	int irq;
 	int err;
@@ -137,10 +124,9 @@ struct geni_i2c_dev {
 	struct dma_chan *tx_c;
 	struct dma_chan *rx_c;
 	bool no_dma;
-	bool gpi_mode;
-	bool is_tx_multi_desc_xfer;
-	u32 num_msgs;
-	struct geni_i2c_gpi_multi_desc_xfer i2c_multi_desc_config;
+	enum geni_se_xfer_mode mode;
+	bool gpi_needs_reset;
+	struct geni_i2c_gpi_buf window[2];
 	const struct geni_i2c_desc *dev_data;
 };
 
@@ -325,7 +311,7 @@ static irqreturn_t geni_i2c_irq(int irq, void *dev)
 	struct geni_i2c_dev *gi2c = dev;
 	void __iomem *base = gi2c->se.base;
 	int j, p;
-	u32 m_stat;
+	u32 m_stat, status;
 	u32 rx_st;
 	u32 dm_tx_st;
 	u32 dm_rx_st;
@@ -343,22 +329,25 @@ static irqreturn_t geni_i2c_irq(int irq, void *dev)
 
 	trace_geni_i2c_irq(gi2c->se.dev, m_stat, rx_st, dm_tx_st, dm_rx_st);
 
-	if (!cur ||
-	    m_stat & (M_CMD_FAILURE_EN | M_CMD_ABORT_EN) ||
-	    dm_rx_st & (DM_I2C_CB_ERR)) {
-		if (m_stat & M_GP_IRQ_1_EN)
+	/* The same GP lines occupy different fields in the two status registers. */
+	status = m_stat;
+	if (dma)
+		status |= FIELD_PREP(M_GENI_GP_IRQ, FIELD_GET(RX_GENI_GP_IRQ, dm_rx_st));
+
+	if (!cur || (status & (SE_I2C_ERR | M_CMD_ABORT_EN))) {
+		if (cur && (status & M_GP_IRQ_1_EN))
 			geni_i2c_check_addr_data_nack(gi2c);
-		if (m_stat & M_GP_IRQ_3_EN)
+		if (status & M_GP_IRQ_3_EN)
 			geni_i2c_err(gi2c, BUS_PROTO);
-		if (m_stat & M_GP_IRQ_4_EN)
+		if (status & M_GP_IRQ_4_EN)
 			geni_i2c_err(gi2c, ARB_LOST);
-		if (m_stat & M_CMD_OVERRUN_EN)
+		if (status & M_CMD_OVERRUN_EN)
 			geni_i2c_err(gi2c, GENI_OVERRUN);
-		if (m_stat & M_ILLEGAL_CMD_EN)
+		if (status & M_ILLEGAL_CMD_EN)
 			geni_i2c_err(gi2c, GENI_ILLEGAL_CMD);
-		if (m_stat & M_CMD_ABORT_EN)
+		if (status & M_CMD_ABORT_EN)
 			geni_i2c_err(gi2c, GENI_ABORT_DONE);
-		if (m_stat & M_GP_IRQ_0_EN)
+		if (status & M_GP_IRQ_0_EN)
 			geni_i2c_err(gi2c, GP_IRQ0);
 
 		/* Disable the TX Watermark interrupt to stop TX */
@@ -448,7 +437,7 @@ static void geni_i2c_abort_xfer(struct geni_i2c_dev *gi2c)
 
 static void geni_i2c_cancel_xfer(struct geni_i2c_dev *gi2c)
 {
-	unsigned long time_left = msecs_to_jiffies(CANCEL_TIMEOUT);
+	unsigned long time_left = CANCEL_TIMEOUT;
 	unsigned long flags;
 
 	reinit_completion(&gi2c->cancel_done);
@@ -500,6 +489,7 @@ static void geni_i2c_rx_msg_cleanup(struct geni_i2c_dev *gi2c,
 			geni_i2c_rx_fsm_rst(gi2c);
 		geni_se_rx_dma_unprep(&gi2c->se, gi2c->dma_addr, gi2c->xfer_len);
 		i2c_put_dma_safe_msg_buf(gi2c->dma_buf, cur, !gi2c->err);
+		gi2c->dma_buf = NULL;
 	}
 }
 
@@ -512,6 +502,7 @@ static void geni_i2c_tx_msg_cleanup(struct geni_i2c_dev *gi2c,
 			geni_i2c_tx_fsm_rst(gi2c);
 		geni_se_tx_dma_unprep(&gi2c->se, gi2c->dma_addr, gi2c->xfer_len);
 		i2c_put_dma_safe_msg_buf(gi2c->dma_buf, cur, !gi2c->err);
+		gi2c->dma_buf = NULL;
 	}
 }
 
@@ -599,257 +590,98 @@ static int geni_i2c_tx_one_msg(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
 static void i2c_gpi_cb_result(void *cb, const struct dmaengine_result *result)
 {
 	struct geni_i2c_dev *gi2c = cb;
-	struct geni_i2c_gpi_multi_desc_xfer *tx_multi_xfer;
 
 	if (result->result != DMA_TRANS_NOERROR) {
 		dev_err(gi2c->se.dev, "DMA txn failed:%d\n", result->result);
 		gi2c->err = -EIO;
 	} else if (result->residue) {
 		dev_dbg(gi2c->se.dev, "DMA xfer has pending: %d\n", result->residue);
-	}
-
-	if (gi2c->is_tx_multi_desc_xfer) {
-		tx_multi_xfer = &gi2c->i2c_multi_desc_config;
-		tx_multi_xfer->irq_cnt++;
+		/* A partial read cannot satisfy the I2C message. */
+		if (gi2c->cur && (gi2c->cur->flags & I2C_M_RD))
+			gi2c->err = -EIO;
 	}
 
 	complete(&gi2c->done);
 }
 
-static void geni_i2c_gpi_unmap(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
-			       void *tx_buf, dma_addr_t tx_addr,
-			       void *rx_buf, dma_addr_t rx_addr)
+static void geni_i2c_read_go_done(void *cb, const struct dmaengine_result *result)
 {
-	if (tx_buf) {
-		dma_unmap_single(gi2c->se.dev->parent, tx_addr, msg->len, DMA_TO_DEVICE);
-		i2c_put_dma_safe_msg_buf(tx_buf, msg, !gi2c->err);
-	}
-
-	if (rx_buf) {
-		dma_unmap_single(gi2c->se.dev->parent, rx_addr, msg->len, DMA_FROM_DEVICE);
-		i2c_put_dma_safe_msg_buf(rx_buf, msg, !gi2c->err);
-	}
+	/* A successful GO only retires the command. RX still owns the data. */
+	if (result->result != DMA_TRANS_NOERROR)
+		i2c_gpi_cb_result(cb, result);
 }
 
-/**
- * geni_i2c_gpi_multi_desc_unmap() - Unmaps DMA buffers post multi message TX transfers
- * @gi2c: I2C dev handle
- * @msgs: Array of I2C  messages
- * @peripheral: Pointer to gpi_i2c_config
- */
-static void geni_i2c_gpi_multi_desc_unmap(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[],
-					  struct gpi_i2c_config *peripheral)
+static int geni_i2c_gpi_submit(struct geni_i2c_dev *gi2c, struct dma_slave_config *config,
+			       enum i2c_op op, dma_addr_t addr, unsigned long *flags)
 {
-	u32 msg_xfer_cnt, wr_idx = 0;
-	struct geni_i2c_gpi_multi_desc_xfer *tx_multi_xfer = &gi2c->i2c_multi_desc_config;
-
-	msg_xfer_cnt = gi2c->err ? tx_multi_xfer->msg_idx_cnt : tx_multi_xfer->irq_cnt;
-
-	/* Unmap the processed DMA buffers based on the received interrupt count */
-	for (; tx_multi_xfer->unmap_msg_cnt < msg_xfer_cnt; tx_multi_xfer->unmap_msg_cnt++) {
-		wr_idx = tx_multi_xfer->unmap_msg_cnt;
-		geni_i2c_gpi_unmap(gi2c, &msgs[wr_idx],
-				   tx_multi_xfer->dma_buf[wr_idx],
-				   tx_multi_xfer->dma_addr[wr_idx],
-				   NULL, 0);
-
-		if (tx_multi_xfer->unmap_msg_cnt == gi2c->num_msgs - 1) {
-			kfree(tx_multi_xfer->dma_buf);
-			kfree(tx_multi_xfer->dma_addr);
-			break;
-		}
-	}
-}
-
-/**
- * geni_i2c_gpi_multi_xfer_timeout_handler() - Handles multi message transfer timeout
- * @dev: Pointer to the corresponding dev node
- * @multi_xfer: Pointer to the geni_i2c_gpi_multi_desc_xfer
- * @transfer_timeout_msecs: Timeout value in milliseconds
- * @transfer_comp: Completion object of the transfer
- *
- * This function waits for the completion of each processed transfer messages
- * based on the interrupts generated upon transfer completion.
- *
- * Return: On success returns 0, -ETIMEDOUT on timeout.
- */
-static int geni_i2c_gpi_multi_xfer_timeout_handler(struct device *dev,
-						   struct geni_i2c_gpi_multi_desc_xfer *multi_xfer,
-						   u32 transfer_timeout_msecs,
-						   struct completion *transfer_comp)
-{
-	int i;
-	u32 time_left;
-
-	for (i = 0; i < multi_xfer->msg_idx_cnt - 1; i++) {
-		reinit_completion(transfer_comp);
-
-		if (multi_xfer->msg_idx_cnt != multi_xfer->irq_cnt) {
-			time_left = wait_for_completion_timeout(transfer_comp,
-								transfer_timeout_msecs);
-			if (!time_left) {
-				dev_err(dev, "%s: Transfer timeout\n", __func__);
-				return -ETIMEDOUT;
-			}
-		}
-	}
-	return 0;
-}
-
-static int geni_i2c_gpi(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[],
-			struct dma_slave_config *config, dma_addr_t *dma_addr_p,
-			void **buf, unsigned int op, struct dma_chan *dma_chan)
-{
-	struct gpi_i2c_config *peripheral;
-	unsigned int flags;
-	void *dma_buf = NULL;
-	dma_addr_t addr = 0;
-	enum dma_data_direction map_dirn;
-	enum dma_transfer_direction dma_dirn;
+	struct gpi_i2c_config *peripheral = config->peripheral_config;
+	struct i2c_msg *msg = gi2c->cur;
+	bool read_go = op == I2C_WRITE && (msg->flags & I2C_M_RD);
 	struct dma_async_tx_descriptor *desc;
+	enum dma_transfer_direction dir;
+	struct dma_chan *chan;
 	int ret;
-	struct geni_i2c_gpi_multi_desc_xfer *gi2c_gpi_xfer;
-	dma_cookie_t cookie;
-	u32 msg_idx;
 
-	peripheral = config->peripheral_config;
-	gi2c_gpi_xfer = &gi2c->i2c_multi_desc_config;
-	msg_idx = gi2c_gpi_xfer->msg_idx_cnt;
-
-	/*
-	 * Skip TX DMA mapping for a read message (I2C_M_RD) to avoid
-	 * programming an extra TX DMA TRE that would cause an unintended
-	 * write cycle on the I2C bus before the actual read operation.
-	 */
-	if (op == I2C_WRITE && msgs[msg_idx].flags & I2C_M_RD) {
-		peripheral->multi_msg = true;
-		goto skip_tx_dma_map;
-	}
-
-	dma_buf = i2c_get_dma_safe_msg_buf(&msgs[msg_idx], 1);
-	if (!dma_buf) {
-		ret = -ENOMEM;
-		goto out;
-	}
-
-	if (op == I2C_WRITE)
-		map_dirn = DMA_TO_DEVICE;
-	else
-		map_dirn = DMA_FROM_DEVICE;
-
-	addr = dma_map_single(gi2c->se.dev->parent, dma_buf,
-			      msgs[msg_idx].len, map_dirn);
-	if (dma_mapping_error(gi2c->se.dev->parent, addr)) {
-		i2c_put_dma_safe_msg_buf(dma_buf, &msgs[msg_idx], false);
-		ret = -ENOMEM;
-		goto out;
-	}
-
-skip_tx_dma_map:
-	if (gi2c->is_tx_multi_desc_xfer) {
-		flags = DMA_CTRL_ACK;
-
-		/* BEI bit to be cleared for last TRE */
-		if (msg_idx == gi2c->num_msgs - 1)
-			flags |= DMA_PREP_INTERRUPT;
+	if (op == I2C_WRITE) {
+		chan = gi2c->tx_c;
+		dir = DMA_MEM_TO_DEV;
 	} else {
-		flags = DMA_PREP_INTERRUPT | DMA_CTRL_ACK;
+		chan = gi2c->rx_c;
+		dir = DMA_DEV_TO_MEM;
 	}
 
-	/* set the length as message for rx txn */
-	peripheral->rx_len = msgs[msg_idx].len;
+	peripheral->multi_msg = read_go;
+	peripheral->rx_len = msg->len;
 	peripheral->op = op;
-
-	ret = dmaengine_slave_config(dma_chan, config);
-	if (ret) {
-		dev_err(gi2c->se.dev, "dma config error: %d for op:%d\n", ret, op);
-		goto err_config;
-	}
+	ret = dmaengine_slave_config(chan, config);
+	if (ret)
+		return ret;
 
 	peripheral->set_config = 0;
-	peripheral->multi_msg = true;
-
-	if (op == I2C_WRITE)
-		dma_dirn = DMA_MEM_TO_DEV;
-	else
-		dma_dirn = DMA_DEV_TO_MEM;
-
-	desc = dmaengine_prep_slave_single(dma_chan, addr, msgs[msg_idx].len,
-					   dma_dirn, flags);
-	if (!desc && !(flags & DMA_PREP_INTERRUPT)) {
-		/* Retry with interrupt if not enough TREs */
-		flags |= DMA_PREP_INTERRUPT;
-		desc = dmaengine_prep_slave_single(dma_chan, addr, msgs[msg_idx].len,
-						   dma_dirn, flags);
+	desc = dmaengine_prep_slave_single(chan, addr, msg->len, dir, *flags);
+	if (!desc && !(*flags & DMA_PREP_INTERRUPT)) {
+		/* Drain the batch when the transfer ring is almost full. */
+		*flags |= DMA_PREP_INTERRUPT;
+		desc = dmaengine_prep_slave_single(chan, addr, msg->len, dir, *flags);
 	}
+	if (!desc)
+		return -EIO;
 
-	if (!desc) {
-		dev_err(gi2c->se.dev, "prep_slave_sg failed\n");
-		ret = -EIO;
-		goto err_config;
-	}
-
-	desc->callback_result = i2c_gpi_cb_result;
+	desc->callback_result = read_go ? geni_i2c_read_go_done : i2c_gpi_cb_result;
 	desc->callback_param = gi2c;
+	return dma_submit_error(dmaengine_submit(desc));
+}
 
-	if (!((msgs[msg_idx].flags & I2C_M_RD) && op == I2C_WRITE))
-		gi2c_gpi_xfer->msg_idx_cnt++;
+static bool geni_i2c_use_windows(struct geni_i2c_dev *gi2c, struct i2c_msg *msgs, int num)
+{
+	if (!gi2c->window[0].buf || num < 1 || num > ARRAY_SIZE(gi2c->window))
+		return false;
 
-	cookie = dmaengine_submit(desc);
-	if (dma_submit_error(cookie)) {
-		dev_err(gi2c->se.dev,
-			"%s: dmaengine_submit failed (%d)\n", __func__, cookie);
-		ret = -EINVAL;
-		goto err_config;
-	}
+	for (int i = 0; i < num; i++)
+		if (!msgs[i].len || msgs[i].len > PAGE_SIZE)
+			return false;
 
-	if (gi2c->is_tx_multi_desc_xfer) {
-		gi2c_gpi_xfer->dma_buf[msg_idx] = dma_buf;
-		gi2c_gpi_xfer->dma_addr[msg_idx] = addr;
-
-		dma_async_issue_pending(gi2c->tx_c);
-
-		if ((msg_idx == (gi2c->num_msgs - 1)) || flags & DMA_PREP_INTERRUPT) {
-			ret = geni_i2c_gpi_multi_xfer_timeout_handler(gi2c->se.dev, gi2c_gpi_xfer,
-								      XFER_TIMEOUT, &gi2c->done);
-			if (ret) {
-				dev_err(gi2c->se.dev,
-					"I2C multi write msg transfer timeout: %d\n",
-					ret);
-				gi2c->err = ret;
-				return ret;
-			}
-		}
-	} else {
-		/* Non multi descriptor message transfer */
-		*buf = dma_buf;
-		*dma_addr_p = addr;
-	}
-	return 0;
-
-err_config:
-	/* Avoid DMA unmap as the write operation skipped DMA mapping */
-	if (dma_buf) {
-		dma_unmap_single(gi2c->se.dev->parent, addr,
-				 msgs[msg_idx].len, map_dirn);
-		i2c_put_dma_safe_msg_buf(dma_buf, &msgs[msg_idx], false);
-	}
-
-out:
-	gi2c->err = ret;
-	return ret;
+	/* The adapter lock serializes transfers, but messages share a batch. */
+	return num == 1 || ((msgs[0].flags ^ msgs[1].flags) & I2C_M_RD);
 }
 
 static int geni_i2c_gpi_xfer(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[], int num)
 {
 	struct dma_slave_config config = {};
 	struct gpi_i2c_config peripheral = {};
-	int i, ret = 0;
-	unsigned long time_left;
-	dma_addr_t tx_addr, rx_addr;
-	void *tx_buf = NULL, *rx_buf = NULL;
-	struct geni_i2c_gpi_multi_desc_xfer *tx_multi_xfer;
+	struct geni_i2c_gpi_buf local[2], *buf = local;
+	bool windows = geni_i2c_use_windows(gi2c, msgs, num);
+	bool batch = true;
+	int i, ret, mapped = 0, completed = 0;
 	const struct geni_i2c_clk_fld *itr = gi2c->clk_fld;
+
+	/* Do not submit into a ring that still holds aborted descriptors. */
+	if (gi2c->gpi_needs_reset) {
+		ret = dmaengine_terminate_sync(gi2c->tx_c);
+		if (ret)
+			return ret;
+		gi2c->gpi_needs_reset = false;
+	}
 
 	config.peripheral_config = &peripheral;
 	config.peripheral_size = sizeof(peripheral);
@@ -860,105 +692,133 @@ static int geni_i2c_gpi_xfer(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[], i
 	peripheral.low_count = itr->t_low_cnt;
 	peripheral.clk_div = itr->clk_div;
 	peripheral.set_config = 1;
-	peripheral.multi_msg = false;
 
 	trace_geni_i2c_bus_setup(gi2c->se.dev, gi2c->clk_freq_out,
 				 itr->clk_div, itr->t_high_cnt,
 				 itr->t_low_cnt, itr->t_cycle_cnt);
 
-	gi2c->num_msgs = num;
-	gi2c->is_tx_multi_desc_xfer = false;
+	if (num > ARRAY_SIZE(local)) {
+		buf = kmalloc_objs(*buf, num);
+		if (!buf)
+			return -ENOMEM;
+	}
 
-	tx_multi_xfer = &gi2c->i2c_multi_desc_config;
-	memset(tx_multi_xfer, 0, sizeof(struct geni_i2c_gpi_multi_desc_xfer));
+	/* Only consecutive writes can share a block event interrupt. */
+	for (i = 0; i < num; i++) {
+		if (msgs[i].flags & I2C_M_RD) {
+			batch = false;
+			break;
+		}
+	}
 
 	/*
-	 * If number of write messages are two and higher then
-	 * configure hardware for multi descriptor transfers with BEI.
+	 * Keep each mapping until STOP. A repeated START must not recycle
+	 * the register write's read-only IOVA for the incoming data.
 	 */
-	if (num >= QCOM_I2C_MIN_NUM_OF_MSGS_MULTI_DESC) {
-		gi2c->is_tx_multi_desc_xfer = true;
-		for (i = 0; i < num; i++) {
-			if (msgs[i].flags & I2C_M_RD) {
-				/*
-				 * Multi descriptor transfer with BEI
-				 * support is enabled for write transfers.
-				 * TODO: Add BEI optimization support for
-				 * read transfers later.
-				 */
-				gi2c->is_tx_multi_desc_xfer = false;
-				break;
-			}
-		}
-	}
-
-	if (gi2c->is_tx_multi_desc_xfer) {
-		tx_multi_xfer->dma_buf = kcalloc(num, sizeof(void *), GFP_KERNEL);
-		tx_multi_xfer->dma_addr = kzalloc_objs(dma_addr_t, num);
-		if (!tx_multi_xfer->dma_buf || !tx_multi_xfer->dma_addr) {
-			ret = -ENOMEM;
-			goto err;
-		}
-	}
-
 	for (i = 0; i < num; i++) {
+		struct i2c_msg *msg = &msgs[i];
+
+		if (windows) {
+			bool read = msg->flags & I2C_M_RD;
+
+			buf[i] = gi2c->window[read];
+			if (!read) {
+				dma_sync_single_for_cpu(gi2c->wrapper_dev, buf[i].addr,
+							msg->len, buf[i].dir);
+				memcpy(buf[i].buf, msg->buf, msg->len);
+			}
+			dma_sync_single_for_device(gi2c->wrapper_dev, buf[i].addr,
+						   msg->len, buf[i].dir);
+			continue;
+		}
+
+		buf[i].buf = i2c_get_dma_safe_msg_buf(msg, 1);
+		if (!buf[i].buf) {
+			ret = -ENOMEM;
+			goto unmap;
+		}
+
+		buf[i].dir = msg->flags & I2C_M_RD ? DMA_FROM_DEVICE : DMA_TO_DEVICE;
+		buf[i].addr = dma_map_single(gi2c->wrapper_dev, buf[i].buf,
+					     msg->len, buf[i].dir);
+		if (dma_mapping_error(gi2c->wrapper_dev, buf[i].addr)) {
+			i2c_put_dma_safe_msg_buf(buf[i].buf, msg, false);
+			ret = -ENOMEM;
+			goto unmap;
+		}
+		mapped++;
+	}
+
+	gi2c->err = 0;
+	reinit_completion(&gi2c->done);
+	for (i = 0; i < num; i++) {
+		bool read = msgs[i].flags & I2C_M_RD;
+		unsigned long flags = DMA_CTRL_ACK;
+
 		gi2c->cur = &msgs[i];
-		gi2c->err = 0;
-		reinit_completion(&gi2c->done);
-		dev_dbg(gi2c->se.dev, "msg[%d].len:%d\n", i, gi2c->cur->len);
-
-		peripheral.stretch = 0;
-		if (i < num - 1)
-			peripheral.stretch = 1;
-
+		peripheral.stretch = i < num - 1;
 		peripheral.addr = msgs[i].addr;
-		if (i > 0 && (!(msgs[i].flags & I2C_M_RD)))
-			peripheral.multi_msg = false;
+		if (!batch || i == num - 1)
+			flags |= DMA_PREP_INTERRUPT;
 
-		ret =  geni_i2c_gpi(gi2c, msgs, &config,
-				    &tx_addr, &tx_buf, I2C_WRITE, gi2c->tx_c);
+		/* A read uses TX for the GO command only. */
+		ret = geni_i2c_gpi_submit(gi2c, &config, I2C_WRITE,
+					   read ? 0 : buf[i].addr, &flags);
 		if (ret)
-			goto err;
+			goto terminate;
 
-		if (msgs[i].flags & I2C_M_RD) {
-			ret =  geni_i2c_gpi(gi2c, msgs, &config,
-					    &rx_addr, &rx_buf, I2C_READ, gi2c->rx_c);
+		if (read) {
+			ret = geni_i2c_gpi_submit(gi2c, &config, I2C_READ, buf[i].addr, &flags);
 			if (ret)
-				goto err;
-
+				goto terminate;
 			dma_async_issue_pending(gi2c->rx_c);
 		}
+		dma_async_issue_pending(gi2c->tx_c);
+		if (!(flags & DMA_PREP_INTERRUPT))
+			continue;
 
-		if (!gi2c->is_tx_multi_desc_xfer) {
-			dma_async_issue_pending(gi2c->tx_c);
-			time_left = wait_for_completion_timeout(&gi2c->done, XFER_TIMEOUT);
-			if (!time_left) {
-				dev_err(gi2c->se.dev, "%s:I2C timeout\n", __func__);
-				gi2c->err = -ETIMEDOUT;
+		/* Each data descriptor posts one completion, including batched writes. */
+		while (completed <= i) {
+			if (!wait_for_completion_timeout(&gi2c->done, XFER_TIMEOUT)) {
+				ret = -ETIMEDOUT;
+				goto terminate;
 			}
+			if (gi2c->err) {
+				ret = gi2c->err;
+				goto terminate;
+			}
+			completed++;
 		}
+	}
+	ret = num;
+	goto unmap;
 
-		if (gi2c->err) {
-			ret = gi2c->err;
-			goto err;
+terminate:
+	dev_err(gi2c->se.dev, "GPI message %d at %#x failed: %d\n", i, msgs[i].addr, ret);
+	/* The GPI driver stops and resets both I2C channels as a pair. */
+	if (dmaengine_terminate_sync(gi2c->tx_c) &&
+	    dmaengine_terminate_sync(gi2c->rx_c))
+		gi2c->gpi_needs_reset = true;
+unmap:
+	if (windows) {
+		for (i = 0; i < completed; i++) {
+			if (buf[i].dir != DMA_FROM_DEVICE)
+				continue;
+			dma_sync_single_for_cpu(gi2c->wrapper_dev, buf[i].addr,
+						msgs[i].len, buf[i].dir);
+			memcpy(msgs[i].buf, buf[i].buf, msgs[i].len);
 		}
-
-		if (!gi2c->is_tx_multi_desc_xfer)
-			geni_i2c_gpi_unmap(gi2c, &msgs[i], tx_buf, tx_addr, rx_buf, rx_addr);
-		else if (tx_multi_xfer->unmap_msg_cnt != tx_multi_xfer->irq_cnt)
-			geni_i2c_gpi_multi_desc_unmap(gi2c, msgs, &peripheral);
+		return ret;
 	}
 
-	return num;
+	for (i = mapped - 1; i >= 0; i--)
+		dma_unmap_single(gi2c->wrapper_dev, buf[i].addr, msgs[i].len, buf[i].dir);
 
-err:
-	dev_err(gi2c->se.dev, "GPI transfer failed: %d\n", ret);
-	dmaengine_terminate_sync(gi2c->rx_c);
-	dmaengine_terminate_sync(gi2c->tx_c);
-	if (gi2c->is_tx_multi_desc_xfer)
-		geni_i2c_gpi_multi_desc_unmap(gi2c, msgs, &peripheral);
-	else
-		geni_i2c_gpi_unmap(gi2c, &msgs[i], tx_buf, tx_addr, rx_buf, rx_addr);
+	/* Read messages may share a destination. Copy them back in bus order. */
+	for (i = 0; i < mapped; i++)
+		i2c_put_dma_safe_msg_buf(buf[i].buf, &msgs[i], i < completed);
+	if (buf != local)
+		kfree(buf);
 
 	return ret;
 }
@@ -1008,7 +868,7 @@ static int geni_i2c_xfer(struct i2c_adapter *adap,
 	if (ret)
 		goto out_pm;
 
-	if (gi2c->gpi_mode)
+	if (gi2c->mode == GENI_GPI_DMA)
 		ret = geni_i2c_gpi_xfer(gi2c, msgs, num);
 	else
 		ret = geni_i2c_fifo_xfer(gi2c, msgs, num);
@@ -1030,6 +890,35 @@ static const struct i2c_algorithm geni_i2c_algo = {
 	.functionality = geni_i2c_func,
 };
 
+static void geni_i2c_free_windows(struct geni_i2c_dev *gi2c)
+{
+	for (int i = 0; i < ARRAY_SIZE(gi2c->window); i++) {
+		struct geni_i2c_gpi_buf *win = &gi2c->window[i];
+
+		if (win->buf)
+			dma_free_noncoherent(gi2c->wrapper_dev, PAGE_SIZE, win->buf,
+					     win->addr, win->dir);
+		win->buf = NULL;
+	}
+}
+
+static void geni_i2c_alloc_windows(struct geni_i2c_dev *gi2c)
+{
+	/* Keep independent QUP2 mappings across register reads and repeated STARTs. */
+	for (int i = 0; i < ARRAY_SIZE(gi2c->window); i++) {
+		struct geni_i2c_gpi_buf *win = &gi2c->window[i];
+
+		win->dir = i ? DMA_FROM_DEVICE : DMA_TO_DEVICE;
+		win->buf = dma_alloc_noncoherent(gi2c->wrapper_dev, PAGE_SIZE, &win->addr,
+						 win->dir, GFP_KERNEL);
+		if (!win->buf) {
+			geni_i2c_free_windows(gi2c);
+			dev_warn(gi2c->se.dev, "using per-message GPI mappings\n");
+			return;
+		}
+	}
+}
+
 static void release_gpi_dma(struct geni_i2c_dev *gi2c)
 {
 	if (gi2c->rx_c)
@@ -1037,6 +926,8 @@ static void release_gpi_dma(struct geni_i2c_dev *gi2c)
 
 	if (gi2c->tx_c)
 		dma_release_channel(gi2c->tx_c);
+
+	geni_i2c_free_windows(gi2c);
 }
 
 static int setup_gpi_dma(struct geni_i2c_dev *gi2c)
@@ -1100,14 +991,13 @@ static int geni_i2c_init(struct geni_i2c_dev *gi2c)
 
 	if (fifo_disable) {
 		/* FIFO is disabled, so we can only use GPI DMA */
-		gi2c->gpi_mode = true;
 		ret = setup_gpi_dma(gi2c);
 		if (ret)
 			goto err;
 
+		gi2c->mode = GENI_GPI_DMA;
 		dev_dbg(gi2c->se.dev, "Using GPI DMA mode for I2C\n");
 	} else {
-		gi2c->gpi_mode = false;
 		tx_depth = geni_se_get_tx_fifo_depth(&gi2c->se);
 
 		/* I2C Master Hub Serial Elements doesn't have the HW_PARAM_0 register */
@@ -1125,6 +1015,9 @@ static int geni_i2c_init(struct geni_i2c_dev *gi2c)
 		geni_se_config_packing(&gi2c->se, BITS_PER_BYTE,
 				       PACKING_BYTES_PW, true, true, true);
 
+		/* FIFO and SE DMA share this IRQ. GPI completes on its own ring. */
+		gi2c->mode = GENI_SE_FIFO;
+		enable_irq(gi2c->irq);
 		dev_dbg(gi2c->se.dev, "i2c fifo/se-dma mode. fifo depth:%d\n", tx_depth);
 	}
 
@@ -1150,6 +1043,33 @@ static int geni_i2c_resources_init(struct geni_se *se)
 				  Bps_to_icc(gi2c->clk_freq_out));
 }
 
+static struct device *geni_i2c_get_wrapper(struct device *dev)
+{
+	struct device_node *node __free(device_node) = NULL;
+	struct platform_device *pdev;
+	struct device *wrapper;
+
+	if (!device_property_present(dev, "qcom,wrapper-core"))
+		return dev->parent;
+
+	node = of_parse_phandle(dev->of_node, "qcom,wrapper-core", 0);
+	if (!of_device_is_compatible(node, "qcom,geni-se-qup"))
+		return ERR_PTR(-EINVAL);
+
+	pdev = of_find_device_by_node(node);
+	if (!pdev)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	wrapper = &pdev->dev;
+	if (!device_link_add(dev, wrapper, DL_FLAG_AUTOREMOVE_CONSUMER))
+		wrapper = ERR_PTR(-EINVAL);
+	else if (!device_is_bound(wrapper))
+		wrapper = ERR_PTR(-EPROBE_DEFER);
+
+	platform_device_put(pdev);
+	return wrapper;
+}
+
 static int geni_i2c_probe(struct platform_device *pdev)
 {
 	struct geni_i2c_dev *gi2c;
@@ -1160,8 +1080,13 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	if (!gi2c)
 		return -ENOMEM;
 
+	gi2c->wrapper_dev = geni_i2c_get_wrapper(dev);
+	if (IS_ERR(gi2c->wrapper_dev))
+		return dev_err_probe(dev, PTR_ERR(gi2c->wrapper_dev),
+				     "failed to get QUP wrapper\n");
+
 	gi2c->se.dev = dev;
-	gi2c->se.wrapper = dev_get_drvdata(dev->parent);
+	gi2c->se.wrapper = dev_get_drvdata(gi2c->wrapper_dev);
 	gi2c->se.base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(gi2c->se.base))
 		return PTR_ERR(gi2c->se.base);
@@ -1197,7 +1122,7 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	/* Keep interrupts disabled initially to allow for low-power modes */
+	/* The first runtime resume precedes transfer mode detection. */
 	ret = devm_request_irq(dev, gi2c->irq, geni_i2c_irq, IRQF_NO_AUTOEN,
 			       dev_name(dev), gi2c);
 	if (ret)
@@ -1219,6 +1144,14 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	ret = geni_i2c_init(gi2c);
 	if (ret < 0)
 		return ret;
+
+	if (gi2c->mode == GENI_GPI_DMA && oneplus_sm8150_machine()) {
+		struct device_node *touch __free(device_node) =
+			of_get_child_by_name(dev->of_node, "touchscreen");
+
+		if (of_device_is_available(touch))
+			geni_i2c_alloc_windows(gi2c);
+	}
 
 	ret = i2c_add_adapter(&gi2c->adap);
 	if (ret) {
@@ -1252,12 +1185,14 @@ static int __maybe_unused geni_i2c_runtime_suspend(struct device *dev)
 	int ret = 0;
 	struct geni_i2c_dev *gi2c = dev_get_drvdata(dev);
 
-	disable_irq(gi2c->irq);
+	if (gi2c->mode == GENI_SE_FIFO)
+		disable_irq(gi2c->irq);
 
 	if (gi2c->dev_data->power_off) {
 		ret = gi2c->dev_data->power_off(&gi2c->se);
 		if (ret) {
-			enable_irq(gi2c->irq);
+			if (gi2c->mode == GENI_SE_FIFO)
+				enable_irq(gi2c->irq);
 			return ret;
 		}
 	}
@@ -1276,7 +1211,8 @@ static int __maybe_unused geni_i2c_runtime_resume(struct device *dev)
 			return ret;
 	}
 
-	enable_irq(gi2c->irq);
+	if (gi2c->mode == GENI_SE_FIFO)
+		enable_irq(gi2c->irq);
 
 	return 0;
 }
@@ -1348,7 +1284,7 @@ static const struct of_device_id geni_i2c_dt_match[] = {
 	{ .compatible = "qcom,geni-i2c", .data = &geni_i2c },
 	{ .compatible = "qcom,geni-i2c-master-hub", .data = &i2c_master_hub },
 	{ .compatible = "qcom,sa8255p-geni-i2c", .data = &sa8255p_geni_i2c },
-	{}
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, geni_i2c_dt_match);
 
