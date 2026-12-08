@@ -457,16 +457,20 @@ static int samsung_oneplus_dsc_hbm_off(struct samsung_oneplus_dsc *ctx)
 
 	lockdep_assert_held(&ctx->io_lock);
 	ret = samsung_oneplus_dsc_program_hbm(ctx, false);
+	if (ret)
+		samsung_oneplus_dsc_write(ctx->dsi, MIPI_DSI_GENERIC_LONG_WRITE,
+					  0, lock, sizeof(lock));
+	else
+		ret = samsung_oneplus_dsc_write_brightness(ctx, ctx->brightness);
+
 	if (ret) {
 		ctx->hbm_state = brightness_hbm ? SAMSUNG_ONEPLUS_HBM_BRIGHTNESS_UNKNOWN :
 						 SAMSUNG_ONEPLUS_HBM_UNKNOWN;
-		samsung_oneplus_dsc_write(ctx->dsi, MIPI_DSI_GENERIC_LONG_WRITE,
-					  0, lock, sizeof(lock));
 		return ret;
 	}
 
 	ctx->hbm_state = SAMSUNG_ONEPLUS_HBM_OFF;
-	return samsung_oneplus_dsc_write_brightness(ctx, ctx->brightness);
+	return 0;
 }
 
 static ssize_t hbm_show(struct device *dev, struct device_attribute *attr,
