@@ -9,9 +9,10 @@
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/ipa-wdi.h>
+#include <uapi/linux/qcom-ipa-ipacm.h>
 #include <qdf_types.h>
 
-#define IPA_RESOURCE_NAME_MAX 32
+#define IPA_RESOURCE_NAME_MAX IPA_IPACM_NAME_MAX
 #define IPA_MAC_ADDR_SIZE ETH_ALEN
 
 enum {
@@ -21,11 +22,11 @@ enum {
 };
 
 enum {
-	IPA_CLIENT_WLAN1_PROD = 10,
-	IPA_CLIENT_WLAN1_CONS = 11,
-	IPA_CLIENT_WLAN2_CONS = 13,
-	IPA_CLIENT_WLAN3_CONS = 15,
-	IPA_CLIENT_WLAN4_CONS = 17,
+	IPA_CLIENT_WLAN1_PROD = IPA_IPACM_WLAN_PRODUCER,
+	IPA_CLIENT_WLAN1_CONS = IPA_IPACM_WLAN_CONSUMER,
+	IPA_CLIENT_WLAN2_CONS = IPA_IPACM_WLAN2_CONSUMER,
+	IPA_CLIENT_WLAN3_CONS = IPA_IPACM_WLAN3_CONSUMER,
+	IPA_CLIENT_WLAN4_CONS = IPA_IPACM_WLAN4_CONSUMER,
 };
 
 enum {
@@ -74,11 +75,7 @@ static inline void qdf_ipa_free_skb(qdf_ipa_rx_data_t *desc)
 	kfree(desc);
 }
 
-typedef struct {
-	u8 msg_type;
-	u8 reserved;
-	u16 msg_len;
-} qdf_ipa_msg_meta_t;
+typedef struct ipa_ipacm_event qdf_ipa_msg_meta_t;
 
 typedef struct {
 	char name[IPA_RESOURCE_NAME_MAX];

@@ -24,19 +24,6 @@
 #define IPA_IPACM_HW_V4_1	15
 #define IPA_IPACM_EVENT_LIMIT	128
 
-enum ipa_ipacm_client {
-	IPA_IPACM_WLAN_PRODUCER = 10,
-	IPA_IPACM_WLAN_CONSUMER = 11,
-	IPA_IPACM_AP_LAN_CONSUMER = 33,
-	IPA_IPACM_AP_WAN_PRODUCER = 34,
-	IPA_IPACM_AP_WAN_CONSUMER = 35,
-	IPA_IPACM_AP_COMMAND_PRODUCER = 36,
-	IPA_IPACM_MODEM_LAN_CONSUMER = 51,
-	IPA_IPACM_MODEM_WAN_PRODUCER = 52,
-	IPA_IPACM_MODEM_WAN_CONSUMER = 53,
-	IPA_IPACM_MODEM_COMMAND_PRODUCER = 54,
-};
-
 static_assert(sizeof(struct ipa_ipacm_event) == 4);
 static_assert(sizeof(struct ipa_ipacm_query_interface) == 48);
 static_assert(sizeof(struct ipa_ipacm_query_props) == 36);
@@ -109,7 +96,7 @@ static struct ipa_ipacm_interface *ipa_ipacm_find(struct ipa_ipacm *ctx, const c
 
 int ipa_legacy_wlan_event(struct device *ipa_dev, u8 type, const void *data, u16 len)
 {
-	const struct ipa_ipacm_event event = { .type = type, .length = len };
+	const struct ipa_ipacm_event event = { .msg_type = type, .msg_len = len };
 	struct ipa_ipacm *ctx;
 	struct sk_buff *skb;
 	int ret = 0;
