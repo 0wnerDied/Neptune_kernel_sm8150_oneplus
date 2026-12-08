@@ -678,6 +678,15 @@ Description:
 			      "PD_DRP", "PD_PPS", "BrickID", "PD_SPR_AVS",
 			      "PD_PPS_SPR_AVS"
 
+What:		/sys/class/power_supply/<supply_name>/pd_active
+Date:		December 2026
+Contact:	linux-pm@vger.kernel.org
+Description:
+		Read-only USB Power Delivery state. A value of 0 indicates
+		that the partner has not participated in PD, 1 indicates a
+		PD connection and 2 indicates a sink attached to a source
+		with Programmable Power Supply capabilities.
+
 **Device Specific Properties**
 
 What:		/sys/class/power/ds2760-battery.*/charge_now
