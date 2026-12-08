@@ -118,6 +118,7 @@ int ipa_setup(struct ipa *ipa)
 	struct ipa_endpoint *exception_endpoint;
 	struct ipa_endpoint *command_endpoint;
 	struct device *dev = ipa->dev;
+	int err;
 	int ret;
 
 	ret = gsi_setup(&ipa->gsi);
@@ -152,22 +153,30 @@ int ipa_setup(struct ipa *ipa)
 
 	ipa_endpoint_default_route_set(ipa, exception_endpoint->endpoint_id);
 
-	/* We're all set.  Now prepare for communication with the modem */
-	ret = ipa_qmi_setup(ipa);
-	if (ret)
-		goto err_default_route_clear;
-
 	WRITE_ONCE(ipa->setup_complete, true);
 	ret = ipa_ipacm_start(ipa);
 	if (ret)
 		dev_warn(dev, "Unable to publish the IPA control device: %pe\n", ERR_PTR(ret));
+
+	/* The modem's first request can install application uplink filters. */
+	ret = ipa_qmi_setup(ipa);
+	if (ret)
+		goto err_ipacm_stop;
 	ipa_wdi2_notify_ready(ipa);
 
 	dev_info(dev, "IPA driver setup completed successfully\n");
 
 	return 0;
 
-err_default_route_clear:
+err_ipacm_stop:
+	ipa_ipacm_stop(ipa);
+	err = ipa_ipacm_table_quiesce(ipa);
+	if (err)
+		dev_err(dev, "Unable to detach IPA forwarding tables: %pe\n", ERR_PTR(err));
+	if (ipa_ipacm_table_exit(ipa))
+		ipa_ipacm_header_exit(ipa);
+	ipa_ipacm_nat_exit(ipa);
+	WRITE_ONCE(ipa->setup_complete, false);
 	ipa_endpoint_default_route_clear(ipa);
 	ipa_endpoint_disable_one(exception_endpoint);
 err_command_disable:
@@ -980,6 +989,7 @@ static void ipa_remove(struct platform_device *pdev)
 	 */
 	ipa_smp2p_irq_disable_setup(ipa);
 	ipa_ipacm_stop(ipa);
+	ipa_qmi_ipacm_stop(ipa);
 
 	ret = pm_runtime_get_sync(dev);
 	if (WARN_ON(ret < 0))

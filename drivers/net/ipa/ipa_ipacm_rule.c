@@ -357,7 +357,7 @@ int ipa_ipacm_rule_write(const struct ipa_ipacm_rule_eq *eq, u8 *body)
 	    eq->mask32_count > ARRAY_SIZE(eq->mask32) ||
 	    eq->ihl_mask32_count > ARRAY_SIZE(eq->ihl_mask32) ||
 	    eq->range_count > ARRAY_SIZE(eq->range) ||
-	    !eq->bitmap || eq->bitmap != ipa_ipacm_rule_bitmap(eq))
+	    eq->bitmap != ipa_ipacm_rule_bitmap(eq))
 		return -EINVAL;
 
 	extras = !!eq->tos_present + !!eq->protocol_present + !!eq->tc_present +

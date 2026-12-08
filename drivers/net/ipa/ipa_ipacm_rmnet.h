@@ -9,6 +9,7 @@ struct ipa_ipacm_header;
 struct ipa_ipacm_query_interface;
 struct ipa_ipacm_query_props;
 
+bool ipa_ipacm_rmnet_mux(struct ipa *ipa, const char *name, u8 *mux_id);
 int ipa_ipacm_rmnet_query(struct ipa *ipa, struct ipa_ipacm_query_interface *query);
 int ipa_ipacm_rmnet_props(struct ipa *ipa, const struct ipa_ipacm_query_props *query,
 			 void __user *arg, bool tx);
