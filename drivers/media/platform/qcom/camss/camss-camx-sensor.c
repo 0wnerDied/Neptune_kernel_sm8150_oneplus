@@ -45,6 +45,9 @@ struct camx_sensor_type {
 	void (*release)(struct v4l2_subdev *sd);
 	int (*identify)(struct v4l2_subdev *sd, u32 reg, u32 expected);
 	int (*verify_vendor)(struct v4l2_subdev *sd, const struct camx_probe_info *probe);
+	int (*configure)(struct v4l2_subdev *sd, struct cam_crm_memory *mem,
+			 const struct cam_config_dev_cmd *config);
+	int (*set_stream)(struct v4l2_subdev *sd, bool enable);
 	struct camx_vendor_match vendors[3];
 	u16 yaw;
 	u8 phy;
@@ -198,6 +201,8 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.release = s5k3m5_camx_release,
 		.identify = s5k3m5_camx_identify,
 		.verify_vendor = camx_telephoto_vendor,
+		.configure = camss_camx_configure_s5k3m5,
+		.set_stream = s5k3m5_camx_set_stream,
 		.vendors = {
 			{ GUAC_TELE_VENDOR_REG, 3 },
 			{ GUAC_TELE_VENDOR_REG, 6 },
@@ -424,6 +429,13 @@ struct v4l2_subdev *camss_camx_sensor_for_session(struct camss_camx *camx,
 	return NULL;
 }
 
+static bool camx_sensor_owns_lease(const struct camss_camx_sensor *sensor,
+				   const struct camss_camx_sensor_file *ctx,
+				   s32 session, s32 device)
+{
+	return sensor->lease == ctx && ctx->session == session && ctx->device == device;
+}
+
 static int camx_sensor_release(struct camss_camx_sensor *sensor,
 			       struct camss_camx_sensor_file *ctx,
 			       void __user *arg, u32 size)
@@ -434,13 +446,48 @@ static int camx_sensor_release(struct camss_camx_sensor *sensor,
 		return -EINVAL;
 	if (copy_from_user(&release, arg, sizeof(release)))
 		return -EFAULT;
-	if (sensor->lease != ctx || release.dev_handle != ctx->device ||
-	    release.session_handle != ctx->session)
+	if (!camx_sensor_owns_lease(sensor, ctx, release.session_handle, release.dev_handle))
 		return -ENOENT;
 
 	camx_sensor_drop_lease(sensor);
 
 	return 0;
+}
+
+static int camx_sensor_configure(struct camss_camx_sensor *sensor,
+				 struct camss_camx_sensor_file *ctx,
+				 struct cam_crm_memory *mem, void __user *arg, u32 size)
+{
+	struct cam_config_dev_cmd config;
+
+	if (size != sizeof(config))
+		return -EINVAL;
+	if (copy_from_user(&config, arg, sizeof(config)))
+		return -EFAULT;
+	if (!camx_sensor_owns_lease(sensor, ctx, config.session_handle, config.dev_handle))
+		return -ENOENT;
+	if (!sensor->type->configure)
+		return -EOPNOTSUPP;
+
+	return sensor->type->configure(sensor->sd, mem, &config);
+}
+
+static int camx_sensor_set_stream(struct camss_camx_sensor *sensor,
+				  struct camss_camx_sensor_file *ctx,
+				  void __user *arg, u32 size, bool enable)
+{
+	struct cam_start_stop_dev_cmd stream;
+
+	if (size != sizeof(stream))
+		return -EINVAL;
+	if (copy_from_user(&stream, arg, sizeof(stream)))
+		return -EFAULT;
+	if (!camx_sensor_owns_lease(sensor, ctx, stream.session_handle, stream.dev_handle))
+		return -ENOENT;
+	if (!sensor->type->set_stream)
+		return -EOPNOTSUPP;
+
+	return sensor->type->set_stream(sensor->sd, enable);
 }
 
 static int camx_sensor_open(struct file *file)
@@ -519,6 +566,12 @@ static long camx_sensor_ioctl(struct file *file, unsigned int cmd, unsigned long
 		return camx_sensor_acquire(sensor, ctx, owner, data, ctl.size);
 	case CAM_RELEASE_DEV:
 		return camx_sensor_release(sensor, ctx, data, ctl.size);
+	case CAM_CONFIG_DEV:
+		return camx_sensor_configure(sensor, ctx, owner->mem, data, ctl.size);
+	case CAM_START_DEV:
+	case CAM_STOP_DEV:
+		return camx_sensor_set_stream(sensor, ctx, data, ctl.size,
+					      ctl.op_code == CAM_START_DEV);
 	default:
 		return -ENOTTY;
 	}

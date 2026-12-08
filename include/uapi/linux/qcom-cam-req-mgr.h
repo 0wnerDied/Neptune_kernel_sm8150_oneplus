@@ -112,6 +112,11 @@ struct cam_release_dev_cmd {
 	__s32 dev_handle;
 };
 
+struct cam_start_stop_dev_cmd {
+	__s32 session_handle;
+	__s32 dev_handle;
+};
+
 struct cam_config_dev_cmd {
 	__s32 session_handle;
 	__s32 dev_handle;
