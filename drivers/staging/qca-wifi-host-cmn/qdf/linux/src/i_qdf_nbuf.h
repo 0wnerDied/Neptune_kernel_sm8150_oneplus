@@ -1235,7 +1235,7 @@ static inline uint8_t *__qdf_nbuf_data_addr(struct sk_buff *skb)
  *
  * Return: skb protocol
  */
-static inline uint16_t __qdf_nbuf_get_protocol(struct sk_buff *skb)
+static inline __be16 __qdf_nbuf_get_protocol(struct sk_buff *skb)
 {
 	return skb->protocol;
 }
@@ -1454,7 +1454,7 @@ static inline void __qdf_nbuf_set_pktlen(struct sk_buff *skb, uint32_t len)
  * Return: none
  */
 static inline void
-__qdf_nbuf_set_protocol(struct sk_buff *skb, uint16_t protocol)
+__qdf_nbuf_set_protocol(struct sk_buff *skb, __be16 protocol)
 {
 	skb->protocol = protocol;
 }

@@ -3659,7 +3659,7 @@ static int wma_mgmt_rx_process(void *handle, uint8_t *data,
 	}
 
 	qdf_nbuf_put_tail(wbuf, mgmt_rx_params->buf_len);
-	qdf_nbuf_set_protocol(wbuf, ETH_P_CONTROL);
+	qdf_nbuf_set_protocol(wbuf, htons(ETH_P_CONTROL));
 
 	qdf_mem_zero(((uint8_t *)qdf_nbuf_data(wbuf) + mgmt_rx_params->buf_len),
 		     (roundup(mgmt_rx_params->buf_len + RESERVE_BYTES, 4) -

@@ -916,7 +916,7 @@ static QDF_STATUS p2p_packet_alloc(uint16_t size, void **data,
 
 	if (nbuf) {
 		qdf_nbuf_put_tail(nbuf, size);
-		qdf_nbuf_set_protocol(nbuf, ETH_P_CONTROL);
+		qdf_nbuf_set_protocol(nbuf, htons(ETH_P_CONTROL));
 		*ppPacket = nbuf;
 		*data = qdf_nbuf_data(nbuf);
 		qdf_mem_zero(*data, size);
