@@ -55,6 +55,7 @@
 };
 
 &wifi {
+	qcom,ipa = <&ipa>;
 	status = "okay";
 };
 
