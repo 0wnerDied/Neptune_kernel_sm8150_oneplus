@@ -6,6 +6,7 @@
 /dts-v1/;
 
 #include <dt-bindings/iio/qcom,spmi-vadc.h>
+#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
 
 #include "sm8150-oneplus-common.dtsi"
 
@@ -223,6 +224,18 @@
 	};
 };
 
+&q6afedai {
+	dai@16 {
+		reg = <QUATERNARY_MI2S_RX>;
+		qcom,sd-lines = <1>;
+	};
+
+	dai@17 {
+		reg = <QUATERNARY_MI2S_TX>;
+		qcom,sd-lines = <0>;
+	};
+};
+
 &qupv3_id_0 {
 	status = "okay";
 };
@@ -301,6 +314,31 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
+	};
+
+	quat_mi2s_active: quat-mi2s-active-state {
+		clock-pins {
+			pins = "gpio137", "gpio138";
+			function = "qua_mi2s";
+			drive-strength = <8>;
+			bias-disable;
+			output-high;
+		};
+
+		data-pins {
+			pins = "gpio139", "gpio140";
+			function = "qua_mi2s";
+			drive-strength = <8>;
+			bias-disable;
+		};
+	};
+
+	quat_mi2s_sleep: quat-mi2s-sleep-state {
+		pins = "gpio137", "gpio138", "gpio139", "gpio140";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		output-disable;
 	};
 
 	touch_irq_state: touch-irq-state {
