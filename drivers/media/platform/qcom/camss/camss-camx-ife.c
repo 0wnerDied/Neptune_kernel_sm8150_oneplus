@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/clk.h>
 #include <linux/compat.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-mapping.h>
@@ -331,6 +332,97 @@ restore_links:
 	return ret;
 }
 
+static int camx_ife_check_bandwidth(const struct camss_camx_ife *ife,
+				    const struct camx_ife_votes *votes)
+{
+	const struct camss_resources *res = ife->camss->res;
+	const struct v4l2_pix_format_mplane *pix = &ife->video->active_fmt.fmt.pix_mp;
+	u64 required = max3(votes->camnoc_bps, votes->memory_bps,
+			    (u64)pix->plane_fmt[0].sizeimage * votes->fps);
+	unsigned int i;
+
+	if (!required)
+		return 0;
+	for (i = 0; i < res->icc_path_num; i++) {
+		const struct resources_icc *path = &res->icc_res[i];
+
+		if (!strcmp(path->name, "hf_0_mnoc"))
+			return required <= (u64)path->icc_bw_tbl.avg * 1000 ? 0 : -ERANGE;
+	}
+
+	return -ENODEV;
+}
+
+static struct clk *camx_ife_clock_vote(struct device *dev, const struct camss_clock *clocks,
+				       unsigned int count, const char *name, u64 min_hz)
+{
+	struct clk *vote;
+	unsigned int i;
+	u32 max_hz = 0;
+	int ret;
+
+	if (!min_hz)
+		return NULL;
+	for (i = 0; i < count; i++) {
+		const struct camss_clock *clock = &clocks[i];
+		unsigned int j;
+
+		if (strcmp(clock->name, name))
+			continue;
+		for (j = 0; j < clock->nfreqs; j++)
+			max_hz = max(max_hz, clock->freq[j]);
+		break;
+	}
+	if (i == count)
+		return ERR_PTR(-ENODEV);
+	if (min_hz > max_hz)
+		return ERR_PTR(-ERANGE);
+
+	vote = clk_get(dev, name);
+	if (IS_ERR(vote))
+		return vote;
+	ret = clk_set_min_rate(vote, min_hz);
+	if (!ret && clk_get_rate(vote) < min_hz)
+		ret = -ERANGE;
+	if (ret) {
+		clk_put(vote);
+		return ERR_PTR(ret);
+	}
+
+	return vote;
+}
+
+static void camx_ife_put_clock_votes(struct camss_camx_ife *ife)
+{
+	clk_put(ife->csid_vote);
+	clk_put(ife->vfe_vote);
+	ife->csid_vote = NULL;
+	ife->vfe_vote = NULL;
+}
+
+static int camx_ife_take_clock_votes(struct camss_camx_ife *ife)
+{
+	struct camss *camss = ife->camss;
+	struct vfe_device *vfe = &camss->vfe[0];
+	struct csid_device *csid = &camss->csid[0];
+	struct clk *vote;
+
+	vote = camx_ife_clock_vote(camss->dev, vfe->clock, vfe->nclocks, "vfe0",
+				   ife->votes.vfe_hz);
+	if (IS_ERR(vote))
+		return PTR_ERR(vote);
+	ife->vfe_vote = vote;
+	vote = camx_ife_clock_vote(camss->dev, csid->clock, csid->nclocks, "vfe0_csid",
+				   ife->votes.csid_hz);
+	if (IS_ERR(vote)) {
+		camx_ife_put_clock_votes(ife);
+		return PTR_ERR(vote);
+	}
+	ife->csid_vote = vote;
+
+	return 0;
+}
+
 static int camx_ife_stop(struct camss_camx_ife *ife)
 {
 	struct camss_video *video = ife->video;
@@ -342,6 +434,7 @@ static int camx_ife_stop(struct camss_camx_ife *ife)
 	vfe_ret = v4l2_subdev_call(&line->subdev, video, s_stream, 0);
 	vfe_flush_buffers(video, VB2_BUF_STATE_ERROR);
 	camx_ife_drop_frame(ife);
+	camx_ife_put_clock_votes(ife);
 	v4l2_pipeline_pm_put(&video->vdev.entity);
 	ife->state = CAMX_IFE_RESERVED;
 
@@ -359,6 +452,9 @@ static int camx_ife_start(struct camss_camx_ife *ife)
 	ret = v4l2_pipeline_pm_get(&video->vdev.entity);
 	if (ret)
 		return ret;
+	ret = camx_ife_take_clock_votes(ife);
+	if (ret)
+		goto power_put;
 
 	if (frame) {
 		dma_sync_sgtable_for_device(frame->dma.dev, frame->dma.sgt,
@@ -381,8 +477,10 @@ static int camx_ife_start(struct camss_camx_ife *ife)
 flush:
 	vfe_flush_buffers(video, VB2_BUF_STATE_ERROR);
 	camx_ife_drop_frame(ife);
-	v4l2_pipeline_pm_put(&video->vdev.entity);
+	camx_ife_put_clock_votes(ife);
 	ife->state = CAMX_IFE_RESERVED;
+power_put:
+	v4l2_pipeline_pm_put(&video->vdev.entity);
 	return ret;
 }
 
@@ -483,6 +581,7 @@ static int camx_ife_config(struct camss_camx *camx, void __user *arg, u32 size)
 {
 	struct camss_camx_ife *ife = &camx->ife;
 	struct cam_config_dev_cmd cmd;
+	struct camx_ife_votes votes = {};
 	struct camx_ife_output output = {};
 	int ret;
 
@@ -496,7 +595,10 @@ static int camx_ife_config(struct camss_camx *camx, void __user *arg, u32 size)
 		return -EBUSY;
 
 	ret = camss_camx_parse_ife_init(camx->owner->mem, &cmd,
-					&ife->video->active_fmt.fmt.pix_mp, &output);
+					&ife->video->active_fmt.fmt.pix_mp, &votes, &output);
+	if (ret)
+		return ret;
+	ret = camx_ife_check_bandwidth(ife, &votes);
 	if (ret)
 		return ret;
 	if (output.handle) {
@@ -504,6 +606,7 @@ static int camx_ife_config(struct camss_camx *camx, void __user *arg, u32 size)
 		if (ret)
 			return ret;
 	}
+	ife->votes = votes;
 	ife->state = CAMX_IFE_CONFIGURED;
 
 	return 0;

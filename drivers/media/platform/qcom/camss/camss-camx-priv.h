@@ -14,6 +14,7 @@
 struct cam_config_dev_cmd;
 struct cam_crm_memory;
 struct camss_camx_flash;
+struct clk;
 struct camx_ife_frame;
 struct camss_camx_sensor;
 struct pid;
@@ -46,6 +47,14 @@ enum camx_ife_state {
 	CAMX_IFE_STREAMING,
 };
 
+struct camx_ife_votes {
+	u64 vfe_hz;
+	u64 csid_hz;
+	u64 camnoc_bps;
+	u64 memory_bps;
+	u32 fps;
+};
+
 struct camss_camx_ife {
 	struct cam_isp_query_cap_cmd caps;
 	struct video_device *node;
@@ -59,6 +68,9 @@ struct camss_camx_ife {
 	struct v4l2_format old_video_fmt;
 	struct file *lease;
 	struct camx_ife_frame *frame;
+	struct camx_ife_votes votes;
+	struct clk *vfe_vote;
+	struct clk *csid_vote;
 	enum camx_ife_state state;
 	s32 session;
 	s32 device;
@@ -148,6 +160,7 @@ struct camx_ife_output {
 int camss_camx_parse_ife_init(struct cam_crm_memory *mem,
 			      const struct cam_config_dev_cmd *cmd,
 			      const struct v4l2_pix_format_mplane *pix,
+			      struct camx_ife_votes *votes,
 			      struct camx_ife_output *output);
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS)
