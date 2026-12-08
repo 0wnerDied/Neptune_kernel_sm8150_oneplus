@@ -2,7 +2,9 @@
 
 #include <crypto/sha2.h>
 #include <linux/cleanup.h>
+#include <linux/delay.h>
 #include <linux/firmware.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/nvmem-provider.h>
@@ -12,6 +14,12 @@
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 
+#define TFA9874_SYS_CTRL0_REG	0x00
+#define TFA9874_PWDN		BIT(0)
+#define TFA9874_I2CR		BIT(1)
+#define TFA9874_AMPE		BIT(3)
+#define TFA9874_DCA		BIT(4)
+#define TFA9874_POWER_MASK	(TFA9874_PWDN | TFA9874_AMPE | TFA9874_DCA)
 #define TFA9874_REVISION_REG	0x03
 #define TFA9874_PART_MASK	0x00ff
 #define TFA9874_PART_ID		0x74
@@ -65,6 +73,7 @@ struct tfa9874 {
 	const struct firmware *firmware;
 	const struct tfa9874_pm3_device *part;
 	enum tfa9874_profile profile;
+	int probe_error;
 };
 
 /* Project ICE Umaru's Guacamole PM3_01 container. */
@@ -132,6 +141,9 @@ static int tfa9874_dai_startup(struct snd_pcm_substream *substream,
 	const struct tfa9874_pm3_device *part;
 	const struct firmware *fw;
 	int ret;
+
+	if (tfa->probe_error)
+		return tfa->probe_error;
 
 	if (tfa->firmware)
 		return 0;
@@ -356,10 +368,71 @@ static int tfa9874_read_re25(void *priv, unsigned int offset, void *value, size_
 	return 0;
 }
 
+static int tfa9874_reset(struct device *dev)
+{
+	struct gpio_desc *reset;
+	int ret;
+
+	reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR_OR_NULL(reset))
+		return PTR_ERR_OR_ZERO(reset);
+
+	ret = gpiod_set_value_cansleep(reset, 1);
+	if (ret)
+		return ret;
+	fsleep(1000);
+
+	ret = gpiod_set_value_cansleep(reset, 0);
+	if (ret)
+		return ret;
+	fsleep(1000);
+	return 0;
+}
+
+static int tfa9874_powerdown(struct i2c_client *client)
+{
+	int control, ret;
+
+	control = i2c_smbus_read_word_swapped(client, TFA9874_SYS_CTRL0_REG);
+	if (control < 0)
+		return control;
+	if (control & TFA9874_I2CR)
+		return -EBUSY;
+	if ((control & TFA9874_POWER_MASK) == TFA9874_PWDN)
+		return 0;
+
+	control = (control & ~TFA9874_POWER_MASK) | TFA9874_PWDN;
+	ret = i2c_smbus_write_word_swapped(client, TFA9874_SYS_CTRL0_REG, control);
+	if (ret)
+		return ret;
+
+	control = i2c_smbus_read_word_swapped(client, TFA9874_SYS_CTRL0_REG);
+	if (control < 0)
+		return control;
+
+	return (control & TFA9874_POWER_MASK) == TFA9874_PWDN ? 0 : -EIO;
+}
+
+static int tfa9874_identify(struct i2c_client *client)
+{
+	struct device *dev = &client->dev;
+	int revision;
+
+	revision = i2c_smbus_read_word_swapped(client, TFA9874_REVISION_REG);
+	if (revision < 0)
+		return dev_err_probe(dev, revision, "Failed to read silicon revision\n");
+	if ((revision & TFA9874_PART_MASK) != TFA9874_PART_ID)
+		return dev_err_probe(dev, -ENODEV, "Unexpected part revision 0x%04x\n",
+				     revision);
+
+	dev_info(dev, "TFA9874 revision 0x%04x\n", revision);
+	return 0;
+}
+
 static int tfa9874_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
-	struct tfa9874 *tfa;
+	bool guacamole = of_device_is_compatible(dev->of_node, "oneplus,guacamole-tfa9874");
 	const struct nvmem_config config = {
 		.dev = dev,
 		.name = dev_name(dev),
@@ -372,33 +445,32 @@ static int tfa9874_probe(struct i2c_client *client)
 		.reg_read = tfa9874_read_re25,
 		.priv = client,
 	};
-	int revision, ret;
+	struct tfa9874 *tfa;
+	int ret;
 
-	revision = i2c_smbus_read_word_swapped(client, TFA9874_REVISION_REG);
-	if (revision < 0)
-		return dev_err_probe(dev, revision, "Failed to read silicon revision\n");
-	if ((revision & TFA9874_PART_MASK) != TFA9874_PART_ID)
-		return dev_err_probe(dev, -ENODEV, "Unexpected part revision 0x%04x\n",
-				     revision);
-
-	dev_info(dev, "TFA9874 revision 0x%04x\n", revision);
-	if (IS_ENABLED(CONFIG_NVMEM)) {
-		ret = PTR_ERR_OR_ZERO(devm_nvmem_register(dev, &config));
-		if (ret)
-			return ret;
-	}
-
-	if (!of_device_is_compatible(dev->of_node, "oneplus,guacamole-tfa9874"))
-		return 0;
-
-	if (client->addr != TFA9874_GUAC_RECEIVER_ADDR &&
+	if (guacamole && client->addr != TFA9874_GUAC_RECEIVER_ADDR &&
 	    client->addr != TFA9874_GUAC_SPEAKER_ADDR)
 		return dev_err_probe(dev, -ENODEV, "Unexpected Guacamole amplifier address\n");
+
+	ret = tfa9874_reset(dev);
+	if (!ret)
+		ret = tfa9874_identify(client);
+	if (!ret && IS_ENABLED(CONFIG_NVMEM))
+		ret = PTR_ERR_OR_ZERO(devm_nvmem_register(dev, &config));
+	if (!guacamole || ret == -EPROBE_DEFER)
+		return ret;
+
+	if (!ret)
+		ret = tfa9874_powerdown(client);
+	if (ret)
+		dev_warn(dev, "Amplifier unavailable: %pe\n", ERR_PTR(ret));
 
 	tfa = devm_kzalloc(dev, sizeof(*tfa), GFP_KERNEL);
 	if (!tfa)
 		return -ENOMEM;
 
+	/* Keep the other links on the Tavil card available on amplifier faults. */
+	tfa->probe_error = ret;
 	i2c_set_clientdata(client, tfa);
 	return devm_snd_soc_register_component(dev, &tfa9874_component, &tfa9874_dai, 1);
 }

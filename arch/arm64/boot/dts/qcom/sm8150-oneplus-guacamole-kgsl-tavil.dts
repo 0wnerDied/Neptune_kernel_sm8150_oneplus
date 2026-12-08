@@ -53,6 +53,7 @@
 
 &tfa_receiver {
 	compatible = "oneplus,guacamole-tfa9874", "nxp,tfa9874";
+	reset-gpios = <&tlmm 37 GPIO_ACTIVE_HIGH>;
 	#sound-dai-cells = <0>;
 
 	nvmem-layout {
@@ -68,6 +69,7 @@
 
 &tfa_speaker {
 	compatible = "oneplus,guacamole-tfa9874", "nxp,tfa9874";
+	reset-gpios = <&tlmm 100 GPIO_ACTIVE_HIGH>;
 	#sound-dai-cells = <0>;
 
 	nvmem-layout {
