@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "sm8150-oneplus-guacamole-kgsl.dts"
+
+&ipa {
+	firmware-name = "ipa_fws.elf";
+	status = "okay";
+};
+
+&remoteproc_mpss {
+	status = "okay";
+};
