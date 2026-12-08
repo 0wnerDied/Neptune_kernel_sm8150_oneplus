@@ -78,6 +78,8 @@ struct bq27xxx_device_info {
 void bq27xxx_battery_update(struct bq27xxx_device_info *di);
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di);
 void bq27xxx_battery_teardown(struct bq27xxx_device_info *di);
+int bq27541_read_remaining_charge(struct power_supply *psy,
+				  union power_supply_propval *val);
 int bq27541_hold_bus(struct power_supply *psy, struct device *owner);
 void bq27541_release_bus(struct power_supply *psy, struct device *owner);
 extern const struct dev_pm_ops bq27xxx_battery_battery_pm_ops;
