@@ -496,10 +496,14 @@ static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
 	size_t length;
 	int ret;
 
-	if (params_rate(params) != 48000 || params_channels(params) != 2 ||
-	    params_format(params) != SNDRV_PCM_FORMAT_S24_LE)
+	if (params_rate(params) != 48000 || params_channels(params) != 2)
 		return -EINVAL;
 
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE &&
+	    params_format(params) == SNDRV_PCM_FORMAT_S16_LE && !rtd->dai_link->no_pcm)
+		return 0;
+	if (params_format(params) != SNDRV_PCM_FORMAT_S24_LE)
+		return -EINVAL;
 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
 		return 0;
 
@@ -768,7 +772,7 @@ static struct snd_soc_dai_driver tfa9874_dai = {
 		.channels_min = 2,
 		.channels_max = 2,
 		.rates = SNDRV_PCM_RATE_48000,
-		.formats = SNDRV_PCM_FMTBIT_S24_LE,
+		.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE,
 	},
 	.ops = &tfa9874_dai_ops,
 };

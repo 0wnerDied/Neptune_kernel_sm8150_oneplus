@@ -138,11 +138,16 @@ static int q6i2s_hw_params(struct snd_pcm_substream *substream,
 {
 	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
 	struct q6afe_i2s_cfg *i2s = &dai_data->port_config[dai->id].i2s_cfg;
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 
 	i2s->sample_rate = params_rate(params);
 	i2s->bit_width = params_width(params);
 	i2s->num_channels = params_channels(params);
 	i2s->sd_line_mask = dai_data->priv[dai->id].sd_line_mask;
+	/* The Guacamole hostless PCM has a 16-bit userspace interface. */
+	if (dai->id == QUATERNARY_MI2S_TX && !rtd->dai_link->no_pcm &&
+	    of_machine_is_compatible("oneplus,guacamole"))
+		i2s->bit_width = 24;
 
 	return 0;
 }

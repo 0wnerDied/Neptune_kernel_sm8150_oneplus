@@ -37,6 +37,7 @@
 #define GUACAMOLE_BT_RX_CHANNEL		157
 #define GUACAMOLE_BT_TX_CHANNEL		161
 #define GUACAMOLE_QUAT_MI2S_BCLK	(DEFAULT_SAMPLE_RATE_48K * 2 * 32)
+#define GUACAMOLE_VI_PCM_DEVICE		35
 #define GUACAMOLE_RECEIVER_BOB_UA	2000000
 #define GUACAMOLE_RECEIVER_LDO_UV	3312000
 
@@ -290,6 +291,12 @@ static bool sdm845_is_guacamole_card(struct snd_soc_card *card)
 	return of_device_is_compatible(card->dev->of_node, "oneplus,guacamole-sndcard");
 }
 
+static bool guacamole_is_vi_pcm(struct snd_soc_card *card, struct snd_soc_dai_link *link)
+{
+	return sdm845_is_guacamole_card(card) && link->id == QUATERNARY_MI2S_TX &&
+	       !link->dynamic && !link->no_pcm;
+}
+
 static bool sdm845_is_guacamole_bt_link(struct snd_soc_pcm_runtime *rtd)
 {
 	int id = snd_soc_rtd_to_cpu(rtd, 0)->id;
@@ -507,6 +514,7 @@ static int sdm845_snd_hw_params(struct snd_pcm_substream *substream,
 		ret = sdm845_slim_snd_hw_params(substream, params);
 		break;
 	case QUATERNARY_MI2S_RX:
+	case QUATERNARY_MI2S_TX:
 	case SECONDARY_MI2S_RX:
 	case SLIMBUS_7_RX:
 	case SLIMBUS_7_TX:
@@ -549,6 +557,9 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 
 	if (sdm845_is_guacamole_bt_link(rtd))
 		return guacamole_bt_init(rtd);
+
+	if (guacamole_is_vi_pcm(card, link))
+		rtd->id = GUACAMOLE_VI_PCM_DEVICE;
 
 	if (link->dynamic && sdm845_is_guacamole_card(card)) {
 		switch (link->id) {
@@ -667,6 +678,9 @@ static int guacamole_quat_mi2s_startup(struct snd_soc_pcm_runtime *rtd)
 	int ret;
 
 	snd_soc_dpcm_mutex_assert_held(rtd);
+	if (cpu->id == QUATERNARY_MI2S_TX && snd_soc_dai_stream_active(cpu, SNDRV_PCM_STREAM_CAPTURE))
+		return -EBUSY;
+
 	if (!data->quat_mi2s_clk_count) {
 		ret = snd_soc_dai_set_sysclk(cpu, Q6AFE_LPASS_CLK_ID_QUAD_MI2S_IBIT,
 					     GUACAMOLE_QUAT_MI2S_BCLK, SND_SOC_CLOCK_OUT);
@@ -686,6 +700,16 @@ static int guacamole_quat_mi2s_startup(struct snd_soc_pcm_runtime *rtd)
 	return 0;
 }
 
+static const struct snd_pcm_hardware guacamole_vi_pcm_hardware = {
+	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.buffer_bytes_max = 4096,
+	.period_bytes_min = 1024,
+	.period_bytes_max = 1024,
+	.periods_min = 4,
+	.periods_max = 4,
+};
+
 static int sdm845_snd_startup(struct snd_pcm_substream *substream)
 {
 	unsigned int fmt = SND_SOC_DAIFMT_BP_FP;
@@ -698,8 +722,11 @@ static int sdm845_snd_startup(struct snd_pcm_substream *substream)
 	int j;
 	int ret;
 
-	if (guacamole_is_quat_mi2s(card, cpu_dai->id))
+	if (guacamole_is_quat_mi2s(card, cpu_dai->id)) {
+		if (guacamole_is_vi_pcm(card, rtd->dai_link))
+			snd_soc_set_runtime_hwparams(substream, &guacamole_vi_pcm_hardware);
 		return guacamole_quat_mi2s_startup(rtd);
+	}
 
 	switch (cpu_dai->id) {
 	case PRIMARY_MI2S_RX:
@@ -947,13 +974,21 @@ static void sdm845_add_ops(struct snd_soc_card *card)
 	int i;
 
 	for_each_card_prelinks(card, i, link) {
+		bool vi_pcm = guacamole_is_vi_pcm(card, link);
+
 		if (link->no_pcm == 1) {
 			link->ops = &sdm845_be_ops;
 			link->be_hw_params_fixup = sdm845_be_hw_params_fixup;
-			if (guacamole_is_quat_mi2s(card, link->id))
-				link->dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
-						SND_SOC_DAIFMT_BC_FC;
 		}
+		if (vi_pcm) {
+			link->ops = &sdm845_be_ops;
+			link->capture_only = 1;
+			link->ignore_suspend = 1;
+			link->nonatomic = 1;
+		}
+		if ((link->no_pcm || vi_pcm) && guacamole_is_quat_mi2s(card, link->id))
+			link->dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
+					SND_SOC_DAIFMT_BC_FC;
 		link->init = sdm845_dai_init;
 	}
 }
