@@ -20498,7 +20498,12 @@ F:	drivers/misc/qcom_npu/
 F:	include/dt-bindings/clock/qcom,sm8150-npucc.h
 F:	include/uapi/linux/msm_npu.h
 
+ONEPLUS GUACAMOLE OIS CONTROLLER
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/i2c/oneplus,guacamole-lc898124ep3.yaml
 F:	drivers/media/i2c/lc898124ep3.c
+
 ONEPLUS GUACAMOLE POP-UP CAMERA
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
