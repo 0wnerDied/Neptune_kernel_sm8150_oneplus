@@ -1,4 +1,5 @@
 #include <asm/kvm_pgtable.h>
+#include <asm/kvm_pkvm_module.h>
 #include <linux/kvm_host.h>
 #include <linux/arm-smccc.h>
 
@@ -30,18 +31,36 @@ u64 module_get_guest_trng_rng(u64 *entropy, int nbits);
 static inline int __pkvm_init_module(void *module_init) { return -EOPNOTSUPP; }
 static inline int
 __pkvm_register_hcall(unsigned long hfn_hyp_va) { return -EOPNOTSUPP; }
-static inline int
-handle_host_dynamic_hcall(struct kvm_cpu_context *host_ctxt, int id)
+static inline int handle_host_dynamic_hcall(struct user_pt_regs *regs, int id)
 {
 	return HCALL_UNHANDLED;
 }
 static inline void __pkvm_close_module_registration(void) { }
-bool module_handle_host_perm_fault(struct user_pt_regs *regs, u64 esr, u64 addr) { return false; }
-bool module_handle_host_smc(struct user_pt_regs *regs) { return false; }
-enum pkvm_smc_handler_ret
+static inline bool module_handle_host_perm_fault(struct user_pt_regs *regs,
+						 u64 esr, u64 addr)
+{
+	return false;
+}
+
+static inline bool module_handle_host_smc(struct user_pt_regs *regs)
+{
+	return false;
+}
+
+static inline enum pkvm_smc_handler_ret
 module_handle_guest_smc(struct arm_smccc_1_2_regs *regs, struct arm_smccc_1_2_regs *res,
 			pkvm_handle_t handle)
 {
 	return GUEST_SMC_NOT_HANDLED;
+}
+
+static inline const uuid_t *module_get_guest_trng_uuid(void)
+{
+	return NULL;
+}
+
+static inline u64 module_get_guest_trng_rng(u64 *entropy, int nbits)
+{
+	return SMCCC_RET_NOT_SUPPORTED;
 }
 #endif
