@@ -137,6 +137,9 @@ static void mlme_vdev_state_init_exit(void *ctx)
 /**
  * mlme_vdev_state_init_event() - Init State event handler
  * @ctx: VDEV MLME object
+ * @event: Event identifier
+ * @event_data_len: Event data size in bytes
+ * @event_data: Event payload
  *
  * API to handle events in INIT state
  *
@@ -223,6 +226,9 @@ static void mlme_vdev_state_start_exit(void *ctx)
 /**
  * mlme_vdev_state_start_event() - Start State event handler
  * @ctx: VDEV MLME object
+ * @event: Event identifier
+ * @event_data_len: Event data size in bytes
+ * @event_data: Event payload
  *
  * API to handle events in START state
  *
@@ -302,6 +308,9 @@ static void mlme_vdev_state_dfs_cac_wait_exit(void *ctx)
 /**
  * mlme_vdev_state_dfs_cac_wait_event() - DFS CAC WAIT State event handler
  * @ctx: VDEV MLME object
+ * @event: Event identifier
+ * @event_data_len: Event data size in bytes
+ * @event_data: Event payload
  *
  * API to handle events in DFS CAC WAIT state
  *
@@ -406,6 +415,9 @@ static void mlme_vdev_state_up_exit(void *ctx)
 /**
  * mlme_vdev_state_up_event() - UP State event handler
  * @ctx: VDEV MLME object
+ * @event: Event identifier
+ * @event_data_len: Event data size in bytes
+ * @event_data: Event payload
  *
  * API to handle events in UP state
  *
@@ -445,7 +457,7 @@ static bool mlme_vdev_state_up_event(void *ctx, uint16_t event,
 		/* These events are not supported in STA mode */
 		if (mode == QDF_STA_MODE)
 			QDF_BUG(0);
-
+		fallthrough;
 	case WLAN_VDEV_SM_EV_DOWN:
 		mlme_vdev_sm_transition_to(vdev_mlme, WLAN_VDEV_S_SUSPEND);
 		mlme_vdev_sm_deliver_event(vdev_mlme, event,
@@ -468,6 +480,7 @@ static bool mlme_vdev_state_up_event(void *ctx, uint16_t event,
 		/* Reinit beacon, send template to FW(use ping-pong buffer) */
 		mlme_vdev_update_beacon(vdev_mlme, BEACON_UPDATE,
 					event_data_len, event_data);
+		fallthrough;
 	case WLAN_VDEV_SM_EV_START:
 		/* notify that UP command is completed */
 		mlme_vdev_notify_up_complete(vdev_mlme,
@@ -536,6 +549,9 @@ static void mlme_vdev_state_suspend_exit(void *ctx)
 /**
  * mlme_vdev_state_suspend_event() - Suspend State event handler
  * @ctx: VDEV MLME object
+ * @event: Event identifier
+ * @event_data_len: Event data size in bytes
+ * @event_data: Event payload
  *
  * API to handle events in SUSPEND state
  *
@@ -631,6 +647,9 @@ static void mlme_vdev_state_stop_exit(void *ctx)
 /**
  * mlme_vdev_state_stop_event() - Stop State event handler
  * @ctx: VDEV MLME object
+ * @event: Event identifier
+ * @event_data_len: Event data size in bytes
+ * @event_data: Event payload
  *
  * API to handle events in STOP state
  *
@@ -685,6 +704,9 @@ static void mlme_vdev_subst_start_start_progress_exit(void *ctx)
  * mlme_vdev_subst_start_start_progress_event() - Event handler API for Start
  *                                                Progress substate
  * @ctx: VDEV MLME object
+ * @event: Event identifier
+ * @event_data_len: Event data size in bytes
+ * @event_data: Event payload
  *
  * API to handle events in START-PROGRESS substate
  *
@@ -695,10 +717,7 @@ static bool mlme_vdev_subst_start_start_progress_event(void *ctx,
 		uint16_t event, uint16_t event_data_len, void *event_data)
 {
 	struct vdev_mlme_obj *vdev_mlme = (struct vdev_mlme_obj *)ctx;
-	struct wlan_objmgr_vdev *vdev;
 	bool status;
-
-	vdev = vdev_mlme->vdev;
 
 	switch (event) {
 	case WLAN_VDEV_SM_EV_START_REQ:
@@ -789,6 +808,9 @@ static void mlme_vdev_subst_start_restart_progress_exit(void *ctx)
  * mlme_vdev_subst_start_restart_progress_event() - Event handler API for
  *                                                  Restart Progress substate
  * @ctx: VDEV MLME object
+ * @event: Event identifier
+ * @event_data_len: Event data size in bytes
+ * @event_data: Event payload
  *
  * API to handle events in RESTART-PROGRESS substate
  *
@@ -799,10 +821,7 @@ static bool mlme_vdev_subst_start_restart_progress_event(void *ctx,
 		uint16_t event, uint16_t event_data_len, void *event_data)
 {
 	struct vdev_mlme_obj *vdev_mlme = (struct vdev_mlme_obj *)ctx;
-	struct wlan_objmgr_vdev *vdev;
 	bool status;
-
-	vdev = vdev_mlme->vdev;
 
 	switch (event) {
 	case WLAN_VDEV_SM_EV_RESTART_REQ:
@@ -896,6 +915,9 @@ static void mlme_vdev_subst_start_conn_progress_exit(void *ctx)
  * mlme_vdev_subst_start_conn_progress_event() - Event handler API for Conn.
  *                                                Progress substate
  * @ctx: VDEV MLME object
+ * @event: Event identifier
+ * @event_data_len: Event data size in bytes
+ * @event_data: Event payload
  *
  * API to handle events in CONN-PROGRESS substate
  *
@@ -1019,6 +1041,9 @@ static void mlme_vdev_subst_start_disconn_progress_exit(void *ctx)
  * mlme_vdev_subst_start_disconn_progress_event() - Event handler API for Discon
  *                                                Progress substate
  * @ctx: VDEV MLME object
+ * @event: Event identifier
+ * @event_data_len: Event data size in bytes
+ * @event_data: Event payload
  *
  * API to handle events in DISCONN-PROGRESS substate
  *
@@ -1104,6 +1129,9 @@ static void mlme_vdev_subst_suspend_suspend_down_exit(void *ctx)
  * mlme_vdev_subst_suspend_suspend_down_event() - Event handler API for Suspend
  *                                                down substate
  * @ctx: VDEV MLME object
+ * @event: Event identifier
+ * @event_data_len: Event data size in bytes
+ * @event_data: Event payload
  *
  * API to handle events in SUSPEND-DOWN substate
  *
@@ -1180,6 +1208,9 @@ static void mlme_vdev_subst_suspend_suspend_restart_exit(void *ctx)
  * mlme_vdev_subst_suspend_suspend_restart_event() - Event handler API for
  *                                                   Suspend restart substate
  * @ctx: VDEV MLME object
+ * @event: Event identifier
+ * @event_data_len: Event data size in bytes
+ * @event_data: Event payload
  *
  * API to handle events in SUSPEND-RESTART substate
  *
@@ -1268,9 +1299,12 @@ static void mlme_vdev_subst_suspend_host_restart_exit(void *ctx)
 }
 
 /**
- * mlme_vdev_subst_suspend_host_restart_entry() - Event handler API for Host
+ * mlme_vdev_subst_suspend_host_restart_event() - Event handler API for Host
  *                                                restart substate
  * @ctx: VDEV MLME object
+ * @event: Event identifier
+ * @event_data_len: Event data size in bytes
+ * @event_data: Event payload
  *
  * API to handle events in HOST-RESTART substate
  *
@@ -1361,6 +1395,9 @@ static void mlme_vdev_subst_suspend_csa_restart_exit(void *ctx)
  * mlme_vdev_subst_suspend_csa_restart_event() - Event handler API for CSA
  *                                               restart substate
  * @ctx: VDEV MLME object
+ * @event: Event identifier
+ * @event_data_len: Event data size in bytes
+ * @event_data: Event payload
  *
  * API to handle events in CSA-RESTART substate
  *
@@ -1474,6 +1511,9 @@ static void mlme_vdev_subst_stop_stop_progress_exit(void *ctx)
  * mlme_vdev_subst_stop_stop_progress_event() - Event handler API for Stop
  *                                                Progress substate
  * @ctx: VDEV MLME object
+ * @event: Event identifier
+ * @event_data_len: Event data size in bytes
+ * @event_data: Event payload
  *
  * API to handle events in STOP-PROGRESS substate
  *
@@ -1572,6 +1612,9 @@ static void mlme_vdev_subst_stop_down_progress_exit(void *ctx)
  * mlme_vdev_subst_stop_down_progress_event() - Event handler API for Down
  *                                                Progress substate
  * @ctx: VDEV MLME object
+ * @event: Event identifier
+ * @event_data_len: Event data size in bytes
+ * @event_data: Event payload
  *
  * API to handle events in DOWN-PROGRESS substate
  *
@@ -1656,7 +1699,7 @@ static const char *vdev_sm_event_names[] = {
 	"EV_CHAN_SWITCH_DISABLED",
 };
 
-struct wlan_sm_state_info sm_info[] = {
+static struct wlan_sm_state_info sm_info[] = {
 	{
 		(uint8_t)WLAN_VDEV_S_INIT,
 		(uint8_t)WLAN_SM_ENGINE_STATE_NONE,
