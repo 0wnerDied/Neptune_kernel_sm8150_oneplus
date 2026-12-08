@@ -187,7 +187,6 @@ static void ipa_teardown(struct ipa *ipa)
 
 	/* We're going to tear everything down, as if setup never completed */
 	WRITE_ONCE(ipa->setup_complete, false);
-	ipa_ipacm_stop(ipa);
 
 	ipa_qmi_teardown(ipa);
 	ipa_endpoint_default_route_clear(ipa);
@@ -975,6 +974,7 @@ static void ipa_remove(struct platform_device *pdev)
 	 * also ensures a modem-initiated setup that's underway completes.
 	 */
 	ipa_smp2p_irq_disable_setup(ipa);
+	ipa_ipacm_stop(ipa);
 
 	ret = pm_runtime_get_sync(dev);
 	if (WARN_ON(ret < 0))
