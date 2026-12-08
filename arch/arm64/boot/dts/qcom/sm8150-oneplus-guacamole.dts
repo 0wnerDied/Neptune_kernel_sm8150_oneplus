@@ -8,7 +8,10 @@
 #include <dt-bindings/iio/qcom,spmi-vadc.h>
 #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
 
+/* Keep the Android boot device under /devices/platform/soc. */
+#define SM8150_ANDROID_SOC_PATH
 #include "sm8150-oneplus-common.dtsi"
+#undef SM8150_ANDROID_SOC_PATH
 
 / {
 	model = "OnePlus 7 Pro";
