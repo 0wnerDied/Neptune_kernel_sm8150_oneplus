@@ -18,6 +18,7 @@
 #define IPA_IPACM_QUERY_RX		18
 #define IPA_IPACM_GET_HEADER		19
 #define IPA_IPACM_PUT_HEADER		_IOW(IPA_IPACM_IOCTL_MAGIC, 20, __u32)
+#define IPA_IPACM_GENERATE_FILTER_EQ	31
 #define IPA_IPACM_QUERY_ENDPOINT	_IOR(IPA_IPACM_IOCTL_MAGIC, 33, __u32)
 #define IPA_IPACM_GET_HW_VERSION	45
 #define IPA_IPACM_NAME_MAX		32
@@ -38,6 +39,12 @@ enum ipa_ipacm_client {
 	IPA_IPACM_MODEM_WAN_PRODUCER = 52,
 	IPA_IPACM_MODEM_WAN_CONSUMER = 53,
 	IPA_IPACM_MODEM_COMMAND_PRODUCER = 54,
+};
+
+enum ipa_ipacm_family {
+	IPA_IPACM_IPV4,
+	IPA_IPACM_IPV6,
+	IPA_IPACM_FAMILY_COUNT,
 };
 
 struct ipa_ipacm_event {
@@ -89,6 +96,63 @@ struct ipa_ipacm_rule_attrib {
 	__u16 payload_length;
 	__u32 ext_attrib_mask;
 	__u8 l2tp_udp_next_hdr;
+};
+
+struct ipa_ipacm_range16 {
+	__s8 offset;
+	__u16 low;
+	__u16 high;
+};
+
+struct ipa_ipacm_mask32 {
+	__s8 offset;
+	__u32 mask;
+	__u32 value;
+};
+
+struct ipa_ipacm_mask128 {
+	__s8 offset;
+	__u8 mask[16];
+	__u8 value[16];
+};
+
+struct ipa_ipacm_rule_eq {
+	__u16 bitmap;
+	__u8 tos_present;
+	__u8 tos;
+	__u8 protocol_present;
+	__u8 protocol;
+	__u8 range_count;
+	struct ipa_ipacm_range16 range[2];
+	__u8 mask32_count;
+	struct ipa_ipacm_mask32 mask32[2];
+	__u8 tc_present;
+	__u8 tc;
+	__u8 flow_present;
+	__u32 flow;
+	__u8 ihl_eq16_present;
+	struct {
+		__s8 offset;
+		__u16 value;
+	} ihl_eq16;
+	__u8 ihl_eq32_present;
+	struct {
+		__s8 offset;
+		__u32 value;
+	} ihl_eq32;
+	__u8 ihl_mask32_count;
+	struct ipa_ipacm_mask32 ihl_mask32[2];
+	__u8 mask128_count;
+	struct ipa_ipacm_mask128 mask128[2];
+	__u8 metadata_present;
+	struct ipa_ipacm_mask32 metadata;
+	__u8 frag_present;
+};
+
+struct ipa_ipacm_generate_filter_eq {
+	__u32 ip;
+	struct ipa_ipacm_rule_attrib attrib;
+	struct ipa_ipacm_rule_eq eq;
 };
 
 struct ipa_ipacm_query_interface {
