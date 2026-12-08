@@ -26,6 +26,7 @@
 #include <linux/unaligned.h>
 
 #include <media/i2c/imx586.h>
+#include <media/mipi-csi2.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-fwnode.h>
@@ -40,14 +41,8 @@
 #define IMX586_REG_FRAME_LENGTH	CCI_REG16(0x0340)
 
 #define IMX586_RATE_XCLK	19200000
-#define IMX586_RATE_VT		875520000
-#define IMX586_RATE_LINK	842400000
 #define IMX586_TRIOS		3
 #define IMX586_RAW_CODE		MEDIA_BUS_FMT_SBGGR10_1X10
-#define IMX586_WIDTH		4000
-#define IMX586_HEIGHT		3000
-#define IMX586_HTS		7872
-#define IMX586_VTS		3695
 #define IMX586_VTS_MAX		65535
 #define IMX586_EXPOSURE_MARGIN	48
 #define IMX586_GAIN_MIN		112
@@ -62,6 +57,7 @@
 #define IMX586_EEPROM_SIZE	(SZ_4K + SZ_8K)
 
 #define IMX586_FIRMWARE		"sony/imx586-guacamole.bin"
+#define IMX586_MODE_FIRMWARE	"sony/imx586-guacamole-modes.bin"
 #define IMX586_INIT_WRITES	1710
 #define IMX586_MODE_WRITES	100
 #define IMX586_INIT_BYTES	(IMX586_INIT_WRITES * CAMX_SENSOR_FW_BYTE_WRITE_SIZE)
@@ -75,7 +71,191 @@ static const u8 imx586_firmware_sha256[SHA256_DIGEST_SIZE] = {
 	0x73, 0xe5, 0x53, 0xfd, 0x64, 0x94, 0x6d, 0xdb,
 };
 
-static const s64 imx586_link_freq_menu[] = { IMX586_RATE_LINK };
+enum imx586_mode_id {
+	IMX586_MODE_BINNED,
+	IMX586_MODE_BINNED_HFR,
+	IMX586_MODE_2000X1128,
+	IMX586_MODE_1296X736,
+	IMX586_MODE_2000X1500,
+	IMX586_MODE_QHDR,
+	IMX586_MODE_CROP,
+	IMX586_MODE_QUAD,
+	IMX586_MODE_BINNED_840MHZ,
+};
+
+static const s64 imx586_link_freq_menu[] = {
+	842400000,
+	1422400000,
+	1056000000,
+	1024000000,
+	680000000,
+	1312000000,
+	2332800000,
+	840000000,
+};
+
+static const struct camx_sensor_mode imx586_modes[] = {
+	[IMX586_MODE_BINNED] = {
+		.width = 4000,
+		.height = 3000,
+		.hts = 7872,
+		.vts = 3695,
+		.vts_min = 3695,
+		.pixel_rate = 875520000,
+		.crop = { 0, 0, 8000, 6000 },
+		.link_freq_index = 0,
+		.digest = {
+			0x20, 0x35, 0x95, 0xdc, 0xfb, 0x73, 0x2f, 0x8e,
+			0x6a, 0x96, 0x1e, 0x72, 0x61, 0x9b, 0xef, 0x98,
+			0x08, 0xdd, 0x79, 0x61, 0x4e, 0x26, 0x08, 0x34,
+			0xd6, 0xf3, 0xd0, 0xa7, 0xce, 0xda, 0xd9, 0x09,
+		},
+	},
+	[IMX586_MODE_BINNED_HFR] = {
+		.width = 4000,
+		.height = 3000,
+		.hts = 7872,
+		.vts = 3072,
+		.vts_min = 3072,
+		.pixel_rate = 1451520000,
+		.crop = { 0, 0, 8000, 6000 },
+		.link_freq_index = 1,
+		.offset = 0,
+		.size = 294,
+		.digest = {
+			0xc4, 0x3b, 0x82, 0xce, 0x17, 0x53, 0xcd, 0xdc,
+			0x2a, 0xf5, 0xb3, 0x8b, 0x27, 0x8a, 0x0f, 0xc1,
+			0x20, 0x97, 0x8b, 0x70, 0x38, 0x25, 0x52, 0x6e,
+			0xdc, 0x5b, 0xf6, 0x9f, 0xc6, 0x0b, 0x2b, 0x47,
+		},
+	},
+	[IMX586_MODE_2000X1128] = {
+		.width = 2000,
+		.height = 1128,
+		.hts = 5376,
+		.vts = 1190,
+		.vts_min = 1190,
+		.pixel_rate = 1536000000,
+		.crop = { 0, 744, 8000, 4512 },
+		.link_freq_index = 2,
+		.offset = 294,
+		.size = 297,
+		.digest = {
+			0xa9, 0x40, 0x9b, 0x40, 0xfa, 0xe0, 0x58, 0xdc,
+			0xff, 0x76, 0x4b, 0xcc, 0x18, 0xe8, 0x43, 0x2b,
+			0x6c, 0x8b, 0x15, 0x14, 0xe4, 0xb2, 0xa6, 0x96,
+			0x68, 0x36, 0x14, 0xa7, 0x06, 0x11, 0xaf, 0xf2,
+		},
+	},
+	[IMX586_MODE_1296X736] = {
+		.width = 1296,
+		.height = 736,
+		.hts = 4496,
+		.vts = 796,
+		.vts_min = 796,
+		.pixel_rate = 1720320000,
+		.crop = { 1408, 1528, 5184, 2944 },
+		.link_freq_index = 3,
+		.offset = 591,
+		.size = 297,
+		.digest = {
+			0xeb, 0x98, 0xc3, 0x39, 0x35, 0xa5, 0x48, 0x1c,
+			0x23, 0x1e, 0xff, 0xc1, 0xe3, 0x27, 0x26, 0x12,
+			0x7c, 0xaa, 0xf1, 0x9c, 0xe1, 0xde, 0xed, 0xc7,
+			0x4a, 0xfe, 0x5d, 0x8b, 0x54, 0xee, 0x93, 0x55,
+		},
+	},
+	[IMX586_MODE_2000X1500] = {
+		.width = 2000,
+		.height = 1500,
+		.hts = 5376,
+		.vts = 1570,
+		.vts_min = 1570,
+		.pixel_rate = 1013760000,
+		.crop = { 0, 0, 8000, 6000 },
+		.link_freq_index = 4,
+		.offset = 888,
+		.size = 297,
+		.digest = {
+			0x7b, 0x32, 0x52, 0x02, 0x38, 0xcb, 0x37, 0x6f,
+			0x14, 0x26, 0x60, 0x9a, 0x96, 0x2f, 0x0f, 0x33,
+			0xb1, 0xff, 0x64, 0xa5, 0x39, 0xcd, 0xbd, 0x78,
+			0xdc, 0x56, 0x64, 0x1a, 0x21, 0x0b, 0x2d, 0x89,
+		},
+	},
+	[IMX586_MODE_QHDR] = {
+		.width = 4000,
+		.height = 3000,
+		.hts = 9440,
+		.vts = 6062,
+		.vts_min = 6062,
+		.pixel_rate = 1336320000,
+		.crop = { 0, 0, 8000, 6000 },
+		.link_freq_index = 5,
+		.offset = 1185,
+		.size = 663,
+		.digest = {
+			0xbb, 0x38, 0xb6, 0x2e, 0x7b, 0xd7, 0xb9, 0x11,
+			0x76, 0x2f, 0x56, 0x78, 0x4e, 0x0c, 0xd5, 0x55,
+			0xd9, 0x75, 0xd2, 0x1c, 0x9e, 0xb2, 0x0a, 0x43,
+			0x2e, 0x29, 0xfa, 0x9e, 0x71, 0x8b, 0x99, 0x72,
+		},
+	},
+	[IMX586_MODE_CROP] = {
+		.width = 4000,
+		.height = 3000,
+		.hts = 9440,
+		.vts = 3081,
+		.vts_min = 3081,
+		.pixel_rate = 875520000,
+		.crop = { 2000, 1500, 4000, 3000 },
+		.link_freq_index = 0,
+		.offset = 1848,
+		.size = 282,
+		.digest = {
+			0x25, 0x98, 0xcf, 0x92, 0x55, 0x1d, 0x1b, 0xbe,
+			0x08, 0x14, 0x8a, 0x7e, 0xdc, 0xe0, 0xb6, 0xe1,
+			0xe6, 0xd7, 0x1d, 0x40, 0xa3, 0xfd, 0x6a, 0x23,
+			0xcf, 0xbd, 0x2e, 0x0a, 0xbc, 0x25, 0x96, 0xaf,
+		},
+	},
+	[IMX586_MODE_QUAD] = {
+		.width = 8000,
+		.height = 6000,
+		.hts = 9440,
+		.vts = 6060,
+		.vts_min = 6060,
+		.pixel_rate = 1620480000,
+		.crop = { 0, 0, 8000, 6000 },
+		.link_freq_index = 6,
+		.offset = 2130,
+		.size = 282,
+		.digest = {
+			0x62, 0x90, 0xb2, 0xb4, 0x8f, 0xe0, 0xd0, 0x06,
+			0x43, 0x96, 0x16, 0xea, 0xa8, 0xa3, 0x9c, 0xca,
+			0xa3, 0x18, 0xa8, 0x08, 0x11, 0xed, 0x29, 0xfa,
+			0x67, 0xe5, 0x59, 0x5b, 0x6c, 0x19, 0x46, 0x25,
+		},
+	},
+	[IMX586_MODE_BINNED_840MHZ] = {
+		.width = 4000,
+		.height = 3000,
+		.hts = 7872,
+		.vts = 3576,
+		.vts_min = 3576,
+		.pixel_rate = 844800000,
+		.crop = { 0, 0, 8000, 6000 },
+		.link_freq_index = 7,
+		.offset = 2412,
+		.size = 300,
+		.digest = {
+			0xc1, 0x96, 0xe0, 0xda, 0xf1, 0xc3, 0xbe, 0xbe,
+			0x6c, 0x30, 0xf2, 0x8d, 0x81, 0xc7, 0x3a, 0x40,
+			0x60, 0xa5, 0x96, 0x17, 0xe0, 0xe4, 0x95, 0x99,
+			0x84, 0x20, 0x38, 0x0e, 0x08, 0xc8, 0xff, 0x00,
+		},
+	},
+};
 
 struct imx586 {
 	struct device *dev;
@@ -91,15 +271,20 @@ struct imx586 {
 	struct gpio_desc *vana2_enable;
 	struct gpio_desc *power_enable;
 	const struct firmware *firmware;
+	const struct camx_sensor_mode *mode;
 	struct v4l2_mbus_config_mipi_csi2 bus;
 	struct v4l2_subdev sd;
 	struct media_pad pad;
 	struct v4l2_ctrl_handler ctrls;
+	struct v4l2_ctrl *link_freq;
+	struct v4l2_ctrl *pixel_rate;
+	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *gain;
 	bool streaming;
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	const struct camx_sensor_mode *camx_mode;
 	enum camx_sensor_state camx_state;
 	u8 camx_stream_commands;
 #endif
@@ -150,6 +335,18 @@ static int imx586_load_firmware(struct imx586 *sensor)
 					sensor);
 }
 
+static const struct camx_sensor_mode *imx586_active_mode(struct imx586 *sensor)
+{
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	const struct camx_sensor_mode *mode = READ_ONCE(sensor->camx_mode);
+
+	if (mode)
+		return mode;
+#endif
+
+	return READ_ONCE(sensor->mode);
+}
+
 static int imx586_identify_module(struct imx586 *sensor)
 {
 	u64 id;
@@ -174,10 +371,15 @@ int imx586_camx_acquire(struct v4l2_subdev *sd)
 		return -EBUSY;
 
 	ret = pm_runtime_resume_and_get(sd->dev);
-	if (!ret)
-		sensor->camx_state = CAMX_SENSOR_LEASED;
+	if (ret)
+		return ret;
 
-	return ret;
+	WRITE_ONCE(sensor->camx_mode, &imx586_modes[0]);
+	camx_sensor_set_pad_mode(v4l2_subdev_get_locked_active_state(sd), sensor->camx_mode,
+				 IMX586_RAW_CODE);
+	sensor->camx_state = CAMX_SENSOR_LEASED;
+
+	return 0;
 }
 
 void imx586_camx_release(struct v4l2_subdev *sd)
@@ -193,6 +395,9 @@ void imx586_camx_release(struct v4l2_subdev *sd)
 	}
 	sensor->camx_state = CAMX_SENSOR_IDLE;
 	sensor->camx_stream_commands = 0;
+	WRITE_ONCE(sensor->camx_mode, NULL);
+	camx_sensor_set_pad_mode(v4l2_subdev_get_locked_active_state(sd), sensor->mode,
+				 IMX586_RAW_CODE);
 	pm_runtime_put_sync_suspend(sd->dev);
 }
 
@@ -208,6 +413,10 @@ int imx586_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 			  const u8 digest[SHA256_DIGEST_SIZE])
 {
 	struct imx586 *sensor = to_imx586(sd);
+	const struct firmware *fw __free(firmware) = NULL;
+	const struct camx_sensor_mode *mode;
+	const u8 *data;
+	size_t size;
 	int ret;
 
 	guard(mutex)(sd->state_lock);
@@ -229,9 +438,34 @@ int imx586_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 		if (ret)
 			return ret;
 	}
+	if (config == CAMX_SENSOR_CONFIG_INIT)
+		return camx_sensor_configure_bytes(sensor->regmap, sensor->firmware, IMX586_INIT_BYTES,
+						  config, digest, &sensor->camx_state);
 
-	return camx_sensor_configure_bytes(sensor->regmap, sensor->firmware, IMX586_INIT_BYTES,
-					  config, digest, &sensor->camx_state);
+	mode = camx_sensor_match_mode(imx586_modes, ARRAY_SIZE(imx586_modes), digest);
+	if (!mode)
+		return -EOPNOTSUPP;
+
+	if (mode->size) {
+		ret = camx_sensor_request_mode(sensor->dev, IMX586_MODE_FIRMWARE, mode, &fw);
+		if (ret)
+			return ret;
+		data = fw->data + mode->offset;
+		size = mode->size;
+	} else {
+		data = sensor->firmware->data + IMX586_INIT_BYTES;
+		size = IMX586_MODE_BYTES;
+	}
+
+	sensor->camx_state = CAMX_SENSOR_INITIALIZED;
+	ret = camx_sensor_write_byte_settings(sensor->regmap, data, size);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(sensor->camx_mode, mode);
+	camx_sensor_set_pad_mode(v4l2_subdev_get_locked_active_state(sd), mode, IMX586_RAW_CODE);
+	sensor->camx_state = CAMX_SENSOR_CONFIGURED;
+	return 0;
 }
 
 int imx586_camx_apply(struct v4l2_subdev *sd, const struct camx_sensor_update *update)
@@ -388,7 +622,7 @@ static int imx586_update_timing(struct imx586 *sensor, unsigned int frame_length
 static int imx586_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct imx586 *sensor = container_of(ctrl->handler, struct imx586, ctrls);
-	unsigned int frame_length = IMX586_HEIGHT + sensor->vblank->val;
+	unsigned int frame_length = sensor->mode->height + sensor->vblank->val;
 	unsigned int exposure_max = frame_length - IMX586_EXPOSURE_MARGIN;
 	int ret;
 
@@ -399,7 +633,7 @@ static int imx586_set_ctrl(struct v4l2_ctrl *ctrl)
 
 	if (ctrl->id == V4L2_CID_VBLANK) {
 		ret = __v4l2_ctrl_modify_range(sensor->exposure, 1, exposure_max, 1,
-					       IMX586_VTS - IMX586_EXPOSURE_MARGIN);
+					       sensor->mode->vts - IMX586_EXPOSURE_MARGIN);
 		if (ret)
 			return ret;
 	}
@@ -420,7 +654,10 @@ static int imx586_init_ctrls(struct imx586 *sensor)
 {
 	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *ctrls = &sensor->ctrls;
-	struct v4l2_ctrl *ctrl;
+	const struct camx_sensor_mode *mode = sensor->mode;
+	s64 hblank = mode->hts - mode->width;
+	s64 vblank = mode->vts - mode->height;
+	s64 exposure = mode->vts - IMX586_EXPOSURE_MARGIN;
 	int ret;
 
 	ret = v4l2_fwnode_device_parse(sensor->dev, &props);
@@ -432,24 +669,22 @@ static int imx586_init_ctrls(struct imx586 *sensor)
 		return ret;
 
 	v4l2_ctrl_new_fwnode_properties(ctrls, NULL, &props);
-	ctrl = v4l2_ctrl_new_int_menu(ctrls, NULL, V4L2_CID_LINK_FREQ, 0, 0,
-				     imx586_link_freq_menu);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	v4l2_ctrl_new_std(ctrls, NULL, V4L2_CID_PIXEL_RATE, IMX586_RATE_VT,
-			  IMX586_RATE_VT, 1, IMX586_RATE_VT);
-	ctrl = v4l2_ctrl_new_std(ctrls, NULL, V4L2_CID_HBLANK,
-				IMX586_HTS - IMX586_WIDTH, IMX586_HTS - IMX586_WIDTH,
-				1, IMX586_HTS - IMX586_WIDTH);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	sensor->link_freq = v4l2_ctrl_new_int_menu(ctrls, NULL, V4L2_CID_LINK_FREQ,
+						 ARRAY_SIZE(imx586_link_freq_menu) - 1,
+						 mode->link_freq_index, imx586_link_freq_menu);
+	if (sensor->link_freq)
+		sensor->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	sensor->pixel_rate = v4l2_ctrl_new_std(ctrls, NULL, V4L2_CID_PIXEL_RATE,
+					      mode->pixel_rate, mode->pixel_rate, 1,
+					      mode->pixel_rate);
+	sensor->hblank = v4l2_ctrl_new_std(ctrls, NULL, V4L2_CID_HBLANK,
+					   hblank, hblank, 1, hblank);
+	if (sensor->hblank)
+		sensor->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 	sensor->vblank = v4l2_ctrl_new_std(ctrls, &imx586_ctrl_ops, V4L2_CID_VBLANK,
-					   IMX586_VTS - IMX586_HEIGHT,
-					   IMX586_VTS_MAX - IMX586_HEIGHT, 1,
-					   IMX586_VTS - IMX586_HEIGHT);
+					   vblank, IMX586_VTS_MAX - mode->height, 1, vblank);
 	sensor->exposure = v4l2_ctrl_new_std(ctrls, &imx586_ctrl_ops, V4L2_CID_EXPOSURE,
-					     1, IMX586_VTS - IMX586_EXPOSURE_MARGIN,
-					     1, IMX586_VTS - IMX586_EXPOSURE_MARGIN);
+					     1, exposure, 1, exposure);
 	sensor->gain = v4l2_ctrl_new_std(ctrls, &imx586_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
 					 IMX586_GAIN_MIN, IMX586_GAIN_MAX, 1,
 					 IMX586_GAIN_MIN);
@@ -560,6 +795,8 @@ static int imx586_enable_streams(struct v4l2_subdev *sd,
 				 u32 pad, u64 streams_mask)
 {
 	struct imx586 *sensor = to_imx586(sd);
+	const struct camx_sensor_mode *mode = sensor->mode;
+	const struct firmware *fw __free(firmware) = NULL;
 	int ret;
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
@@ -573,14 +810,23 @@ static int imx586_enable_streams(struct v4l2_subdev *sd,
 			return ret;
 	}
 
+	if (mode->size) {
+		ret = camx_sensor_request_mode(sensor->dev, IMX586_MODE_FIRMWARE, mode, &fw);
+		if (ret)
+			return ret;
+	}
+
 	ret = pm_runtime_resume_and_get(sensor->dev);
 	if (ret)
 		return ret;
 
 	ret = camx_sensor_write_byte_settings(sensor->regmap, sensor->firmware->data,
-					      sensor->firmware->size);
+					     fw ? IMX586_INIT_BYTES : sensor->firmware->size);
+	if (!ret && fw)
+		ret = camx_sensor_write_byte_settings(sensor->regmap, fw->data + mode->offset,
+						     mode->size);
 	if (!ret)
-		ret = imx586_update_timing(sensor, IMX586_HEIGHT + sensor->vblank->val);
+		ret = imx586_update_timing(sensor, mode->height + sensor->vblank->val);
 	if (!ret)
 		ret = cci_write(sensor->regmap, IMX586_REG_STREAM, 1, NULL);
 	if (ret) {
@@ -621,11 +867,121 @@ static int imx586_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_frame_size_enum *size)
 {
-	if (size->index || size->code != IMX586_RAW_CODE)
+	static const enum imx586_mode_id sizes[] = {
+		IMX586_MODE_BINNED, IMX586_MODE_2000X1128, IMX586_MODE_1296X736,
+		IMX586_MODE_2000X1500, IMX586_MODE_QUAD,
+	};
+	const struct camx_sensor_mode *mode;
+
+	if (size->index >= ARRAY_SIZE(sizes) || size->code != IMX586_RAW_CODE)
 		return -EINVAL;
-	size->min_width = size->max_width = IMX586_WIDTH;
-	size->min_height = size->max_height = IMX586_HEIGHT;
+
+	mode = &imx586_modes[sizes[size->index]];
+	size->min_width = size->max_width = mode->width;
+	size->min_height = size->max_height = mode->height;
 	return 0;
+}
+
+static int imx586_enum_frame_interval(struct v4l2_subdev *sd,
+				      struct v4l2_subdev_state *state,
+				      struct v4l2_subdev_frame_interval_enum *fie)
+{
+	if (fie->code != IMX586_RAW_CODE)
+		return -EINVAL;
+
+	return camx_sensor_enum_intervals(imx586_modes, ARRAY_SIZE(imx586_modes), fie);
+}
+
+static bool imx586_mode_busy(struct imx586 *sensor)
+{
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (sensor->camx_state != CAMX_SENSOR_IDLE)
+		return true;
+#endif
+
+	return sensor->streaming;
+}
+
+static void imx586_set_mode(struct imx586 *sensor, const struct camx_sensor_mode *mode)
+{
+	s64 hblank = mode->hts - mode->width;
+	s64 vblank = mode->vts - mode->height;
+	s64 exposure = mode->vts - IMX586_EXPOSURE_MARGIN;
+
+	if (sensor->mode == mode)
+		return;
+
+	WRITE_ONCE(sensor->mode, mode);
+	__v4l2_ctrl_s_ctrl(sensor->link_freq, mode->link_freq_index);
+	__v4l2_ctrl_modify_range(sensor->pixel_rate, mode->pixel_rate, mode->pixel_rate, 1,
+				 mode->pixel_rate);
+	__v4l2_ctrl_modify_range(sensor->hblank, hblank, hblank, 1, hblank);
+	__v4l2_ctrl_modify_range(sensor->vblank, vblank, IMX586_VTS_MAX - mode->height, 1,
+				 vblank);
+	__v4l2_ctrl_s_ctrl(sensor->vblank, vblank);
+	__v4l2_ctrl_modify_range(sensor->exposure, 1, exposure, 1, exposure);
+}
+
+static int imx586_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
+			      struct v4l2_subdev_format *fmt)
+{
+	struct imx586 *sensor = to_imx586(sd);
+	const struct camx_sensor_mode *mode;
+
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && imx586_mode_busy(sensor))
+		return -EBUSY;
+
+	mode = v4l2_find_nearest_size(imx586_modes, ARRAY_SIZE(imx586_modes), width, height,
+				     fmt->format.width, fmt->format.height);
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
+		if (mode->width == sensor->mode->width && mode->height == sensor->mode->height)
+			mode = sensor->mode;
+		imx586_set_mode(sensor, mode);
+	}
+
+	camx_sensor_set_pad_mode(state, mode, IMX586_RAW_CODE);
+	fmt->format = *v4l2_subdev_state_get_format(state, fmt->pad);
+	return 0;
+}
+
+static int imx586_get_frame_interval(struct v4l2_subdev *sd,
+				     struct v4l2_subdev_state *state,
+				     struct v4l2_subdev_frame_interval *fi)
+{
+	struct imx586 *sensor = to_imx586(sd);
+
+	if (fi->which == V4L2_SUBDEV_FORMAT_TRY)
+		return v4l2_subdev_get_frame_interval(sd, state, fi);
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (sensor->camx_mode)
+		return v4l2_subdev_get_frame_interval(sd, state, fi);
+#endif
+
+	fi->interval = camx_sensor_mode_interval(sensor->mode,
+						sensor->mode->height + sensor->vblank->val);
+	return 0;
+}
+
+static int imx586_set_frame_interval(struct v4l2_subdev *sd,
+				     struct v4l2_subdev_state *state,
+				     struct v4l2_subdev_frame_interval *fi)
+{
+	struct imx586 *sensor = to_imx586(sd);
+	const struct camx_sensor_mode *mode;
+
+	if (fi->which == V4L2_SUBDEV_FORMAT_ACTIVE && imx586_mode_busy(sensor))
+		return -EBUSY;
+
+	mode = camx_sensor_interval_mode(imx586_modes, ARRAY_SIZE(imx586_modes),
+					v4l2_subdev_state_get_format(state, fi->pad), &fi->interval);
+	if (!mode)
+		return -EINVAL;
+
+	if (fi->which == V4L2_SUBDEV_FORMAT_ACTIVE)
+		imx586_set_mode(sensor, mode);
+	camx_sensor_set_pad_mode(state, mode, IMX586_RAW_CODE);
+	return imx586_get_frame_interval(sd, state, fi);
 }
 
 static int imx586_get_selection(struct v4l2_subdev *sd,
@@ -633,24 +989,71 @@ static int imx586_get_selection(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_selection *sel)
 {
 	switch (sel->target) {
-	case V4L2_SEL_TGT_NATIVE_SIZE:
 	case V4L2_SEL_TGT_CROP:
+		sel->r = *v4l2_subdev_state_get_crop(state, sel->pad);
+		return 0;
+	case V4L2_SEL_TGT_NATIVE_SIZE:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
 	case V4L2_SEL_TGT_CROP_DEFAULT:
-		sel->r = (struct v4l2_rect) { .width = 8000, .height = 6000 };
+		sel->r = imx586_modes[0].crop;
 		return 0;
 	default:
 		return -EINVAL;
 	}
 }
 
+static int imx586_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				 struct v4l2_mbus_frame_desc *fd)
+{
+	struct imx586 *sensor = to_imx586(sd);
+	const struct camx_sensor_mode *mode;
+	enum imx586_mode_id id;
+
+	if (pad)
+		return -EINVAL;
+
+	guard(mutex)(sd->state_lock);
+	mode = imx586_active_mode(sensor);
+	id = mode - imx586_modes;
+	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	fd->num_entries = 1;
+	fd->entry[0] = (struct v4l2_mbus_frame_desc_entry) {
+		.pixelcode = IMX586_RAW_CODE,
+		.bus.csi2.dt = MIPI_CSI2_DT_RAW10,
+	};
+
+	if (id == IMX586_MODE_QHDR) {
+		fd->entry[fd->num_entries++] = (struct v4l2_mbus_frame_desc_entry) {
+			.flags = V4L2_MBUS_FRAME_DESC_FL_BLOB | V4L2_MBUS_FRAME_DESC_FL_LEN_MAX,
+			.stream = 1,
+			.length = 4000 * 10 / 8,
+			.bus.csi2.dt = 0x39,
+		};
+	}
+	if (id == IMX586_MODE_BINNED || id == IMX586_MODE_BINNED_HFR ||
+	    id == IMX586_MODE_QHDR || id == IMX586_MODE_QUAD || id == IMX586_MODE_BINNED_840MHZ) {
+		fd->entry[fd->num_entries++] = (struct v4l2_mbus_frame_desc_entry) {
+			.flags = V4L2_MBUS_FRAME_DESC_FL_BLOB | V4L2_MBUS_FRAME_DESC_FL_LEN_MAX,
+			.stream = 2,
+			.length = 992 * 1488 * 10 / 8,
+			.bus.csi2.dt = 0x34,
+		};
+	}
+
+	return 0;
+}
+
 static int imx586_get_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
 				  struct v4l2_mbus_config *config)
 {
 	struct imx586 *sensor = to_imx586(sd);
+	const struct camx_sensor_mode *mode = imx586_active_mode(sensor);
+
+	if (pad)
+		return -EINVAL;
 
 	config->type = V4L2_MBUS_CSI2_CPHY;
-	config->link_freq = IMX586_RATE_LINK;
+	config->link_freq = imx586_link_freq_menu[mode->link_freq_index];
 	config->bus.mipi_csi2 = sensor->bus;
 	return 0;
 }
@@ -658,15 +1061,7 @@ static int imx586_get_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
 static int imx586_init_state(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_state *state)
 {
-	struct v4l2_mbus_framefmt *format = v4l2_subdev_state_get_format(state, 0);
-
-	*format = (struct v4l2_mbus_framefmt) {
-		.width = IMX586_WIDTH,
-		.height = IMX586_HEIGHT,
-		.code = IMX586_RAW_CODE,
-		.field = V4L2_FIELD_NONE,
-		.colorspace = V4L2_COLORSPACE_RAW,
-	};
+	camx_sensor_set_pad_mode(state, &imx586_modes[0], IMX586_RAW_CODE);
 	return 0;
 }
 
@@ -677,8 +1072,12 @@ static const struct v4l2_subdev_video_ops imx586_video_ops = {
 static const struct v4l2_subdev_pad_ops imx586_pad_ops = {
 	.enum_mbus_code = imx586_enum_mbus_code,
 	.enum_frame_size = imx586_enum_frame_size,
+	.enum_frame_interval = imx586_enum_frame_interval,
+	.get_frame_interval = imx586_get_frame_interval,
+	.set_frame_interval = imx586_set_frame_interval,
 	.get_fmt = v4l2_subdev_get_fmt,
-	.set_fmt = v4l2_subdev_get_fmt,
+	.set_fmt = imx586_set_format,
+	.get_frame_desc = imx586_get_frame_desc,
 	.get_selection = imx586_get_selection,
 	.get_mbus_config = imx586_get_mbus_config,
 	.enable_streams = imx586_enable_streams,
@@ -699,6 +1098,7 @@ static int imx586_parse_endpoint(struct imx586 *sensor)
 	struct v4l2_fwnode_endpoint ep = { .bus_type = V4L2_MBUS_CSI2_CPHY };
 	struct fwnode_handle *fwnode;
 	static const u8 trios[] = { 0, 1, 2 };
+	unsigned long link_freqs;
 	int ret;
 
 	fwnode = fwnode_graph_get_next_endpoint(dev_fwnode(sensor->dev), NULL);
@@ -710,12 +1110,18 @@ static int imx586_parse_endpoint(struct imx586 *sensor)
 		return ret;
 
 	if (ep.bus.mipi_csi2.num_data_lanes != IMX586_TRIOS ||
-	    memcmp(ep.bus.mipi_csi2.data_lanes, trios, sizeof(trios)) ||
-	    ep.nr_of_link_frequencies != 1 || ep.link_frequencies[0] != IMX586_RATE_LINK) {
+	    memcmp(ep.bus.mipi_csi2.data_lanes, trios, sizeof(trios))) {
 		ret = -EINVAL;
-	} else {
-		sensor->bus = ep.bus.mipi_csi2;
+		goto free_endpoint;
 	}
+
+	ret = v4l2_link_freq_to_bitmap(sensor->dev, ep.link_frequencies,
+				       ep.nr_of_link_frequencies, imx586_link_freq_menu,
+				       ARRAY_SIZE(imx586_link_freq_menu), &link_freqs);
+	if (!ret)
+		sensor->bus = ep.bus.mipi_csi2;
+
+free_endpoint:
 	v4l2_fwnode_endpoint_free(&ep);
 	return ret;
 }
@@ -766,6 +1172,7 @@ static int imx586_probe(struct i2c_client *client)
 	if (!sensor)
 		return -ENOMEM;
 	sensor->dev = dev;
+	sensor->mode = &imx586_modes[0];
 
 	ret = imx586_parse_endpoint(sensor);
 	if (ret)
@@ -861,4 +1268,5 @@ module_i2c_driver(imx586_driver);
 
 MODULE_DESCRIPTION("Sony IMX586 camera sensor on the OnePlus 7 Pro");
 MODULE_FIRMWARE(IMX586_FIRMWARE);
+MODULE_FIRMWARE(IMX586_MODE_FIRMWARE);
 MODULE_LICENSE("GPL");

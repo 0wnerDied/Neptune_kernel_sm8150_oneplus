@@ -6,10 +6,14 @@
 #include <linux/bits.h>
 #include <linux/errno.h>
 #include <linux/firmware.h>
+#include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/string.h>
+#include <linux/time64.h>
 #include <linux/unaligned.h>
 
 #include <media/v4l2-cci.h>
+#include <media/v4l2-subdev.h>
 
 enum camx_sensor_config {
 	CAMX_SENSOR_CONFIG_INIT,
@@ -137,6 +141,91 @@ camx_sensor_write_update(struct regmap *regmap, enum camx_sensor_state state,
 	return ret ?: release;
 }
 
+struct camx_sensor_mode {
+	u32 width;
+	u32 height;
+	u32 hts;
+	u32 vts;
+	u32 vts_min;
+	u32 pixel_rate;
+	struct v4l2_rect crop;
+	u16 offset;
+	u16 size;
+	u8 link_freq_index;
+	u8 digest[SHA256_DIGEST_SIZE];
+};
+
+static inline struct v4l2_fract camx_sensor_mode_interval(const struct camx_sensor_mode *mode,
+							   u32 vts)
+{
+	return (struct v4l2_fract) {
+		.numerator = mode->hts * vts,
+		.denominator = mode->pixel_rate,
+	};
+}
+
+static inline const struct camx_sensor_mode *
+camx_sensor_interval_mode(const struct camx_sensor_mode *modes, unsigned int count,
+			  const struct v4l2_mbus_framefmt *format,
+			  const struct v4l2_fract *interval)
+{
+	const struct camx_sensor_mode *closest = NULL;
+	u64 wanted, best = U64_MAX;
+	unsigned int i;
+
+	if (!interval->numerator || !interval->denominator)
+		return NULL;
+
+	wanted = div_u64((u64)interval->numerator * NSEC_PER_SEC, interval->denominator);
+	for (i = 0; i < count; i++) {
+		const struct camx_sensor_mode *mode = &modes[i];
+		u64 actual, difference;
+
+		if (mode->width != format->width || mode->height != format->height)
+			continue;
+
+		actual = div_u64((u64)mode->hts * mode->vts * NSEC_PER_SEC, mode->pixel_rate);
+		difference = abs_diff(actual, wanted);
+		if (difference < best) {
+			closest = mode;
+			best = difference;
+		}
+	}
+	return closest;
+}
+
+static inline int camx_sensor_enum_intervals(const struct camx_sensor_mode *modes,
+					      unsigned int count,
+					      struct v4l2_subdev_frame_interval_enum *fie)
+{
+	unsigned int i, index = 0;
+
+	for (i = 0; i < count; i++) {
+		const struct camx_sensor_mode *mode = &modes[i];
+
+		if (mode->width == fie->width && mode->height == fie->height &&
+		    index++ == fie->index) {
+			fie->interval = camx_sensor_mode_interval(mode, mode->vts);
+			return 0;
+		}
+	}
+	return -EINVAL;
+}
+
+static inline void camx_sensor_set_pad_mode(struct v4l2_subdev_state *state,
+					     const struct camx_sensor_mode *mode, u32 code)
+{
+	*v4l2_subdev_state_get_format(state, 0) = (struct v4l2_mbus_framefmt) {
+		.width = mode->width,
+		.height = mode->height,
+		.code = code,
+		.field = V4L2_FIELD_NONE,
+		.colorspace = V4L2_COLORSPACE_RAW,
+	};
+	*v4l2_subdev_state_get_crop(state, 0) = mode->crop;
+	*v4l2_subdev_state_get_interval(state, 0) = camx_sensor_mode_interval(mode, mode->vts);
+}
+
 static inline int camx_sensor_write_byte_settings(struct regmap *regmap, const u8 *data,
 						  size_t size)
 {
@@ -151,13 +240,64 @@ static inline int camx_sensor_write_byte_settings(struct regmap *regmap, const u
 	return ret;
 }
 
+static inline bool camx_sensor_byte_settings_match(const u8 *data, size_t size,
+						    const u8 digest[SHA256_DIGEST_SIZE])
+{
+	u8 expected[SHA256_DIGEST_SIZE];
+	struct sha256_ctx hash;
+
+	if (size % CAMX_SENSOR_FW_BYTE_WRITE_SIZE)
+		return false;
+
+	sha256_init(&hash);
+	for (size_t i = 0; i < size; i += CAMX_SENSOR_FW_BYTE_WRITE_SIZE) {
+		const struct camx_sensor_write write = {
+			.addr = cpu_to_be16(get_unaligned_be16(data + i)),
+			.value = cpu_to_be16(data[i + 2]),
+			.value_size = 1,
+		};
+
+		sha256_update(&hash, (const u8 *)&write, sizeof(write));
+	}
+	sha256_final(&hash, expected);
+	return !memcmp(digest, expected, sizeof(expected));
+}
+
+static inline int camx_sensor_request_mode(struct device *dev, const char *name,
+					   const struct camx_sensor_mode *mode,
+					   const struct firmware **fw)
+{
+	int ret;
+
+	ret = request_firmware_direct(fw, name, dev);
+	if (ret)
+		return ret;
+
+	if ((*fw)->size < mode->offset + mode->size ||
+	    !camx_sensor_byte_settings_match((*fw)->data + mode->offset, mode->size, mode->digest))
+		return -EBADMSG;
+
+	return 0;
+}
+
+static inline const struct camx_sensor_mode *
+camx_sensor_match_mode(const struct camx_sensor_mode *modes, unsigned int count,
+		       const u8 digest[SHA256_DIGEST_SIZE])
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++)
+		if (!memcmp(digest, modes[i].digest, SHA256_DIGEST_SIZE))
+			return &modes[i];
+
+	return NULL;
+}
+
 static inline int camx_sensor_configure_bytes(struct regmap *regmap, const struct firmware *fw,
 					      size_t init_bytes, enum camx_sensor_config config,
 					      const u8 digest[SHA256_DIGEST_SIZE],
 					      enum camx_sensor_state *state)
 {
-	u8 expected[SHA256_DIGEST_SIZE];
-	struct sha256_ctx hash;
 	const u8 *data;
 	size_t size;
 	bool init;
@@ -172,18 +312,7 @@ static inline int camx_sensor_configure_bytes(struct regmap *regmap, const struc
 
 	data = fw->data + (init ? 0 : init_bytes);
 	size = init ? init_bytes : fw->size - init_bytes;
-	sha256_init(&hash);
-	for (size_t i = 0; i < size; i += CAMX_SENSOR_FW_BYTE_WRITE_SIZE) {
-		const struct camx_sensor_write write = {
-			.addr = cpu_to_be16(get_unaligned_be16(data + i)),
-			.value = cpu_to_be16(data[i + 2]),
-			.value_size = 1,
-		};
-
-		sha256_update(&hash, (const u8 *)&write, sizeof(write));
-	}
-	sha256_final(&hash, expected);
-	if (memcmp(digest, expected, sizeof(expected)))
+	if (!camx_sensor_byte_settings_match(data, size, digest))
 		return -EOPNOTSUPP;
 
 	*state = init ? CAMX_SENSOR_LEASED : CAMX_SENSOR_INITIALIZED;
