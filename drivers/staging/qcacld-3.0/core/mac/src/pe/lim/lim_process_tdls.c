@@ -3051,6 +3051,8 @@ static void lim_check_aid_and_delete_peer(struct mac_context *p_mac,
 
 			status = lim_tdls_del_sta(p_mac, mac_addr,
 						  session_entry, false);
+			if (QDF_IS_STATUS_ERROR(status))
+				pe_debug("TDLS peer delete failed: %d", status);
 
 			dph_delete_hash_entry(p_mac,
 				stads->staAddr, stads->assocId,
