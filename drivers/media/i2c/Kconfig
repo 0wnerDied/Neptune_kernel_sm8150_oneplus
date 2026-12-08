@@ -110,6 +110,17 @@ config VIDEO_GC2145
 	  To compile this driver as a module, choose M here: the
 	  module will be called gc2145.
 
+config VIDEO_GC5035
+	bool "GalaxyCore GC5035 sensor support"
+	depends on VIDEO_QCOM_CAMSS_CAMX && GPIOLIB && PM && REGULATOR
+	select CRYPTO_LIB_SHA256
+	select V4L2_CCI_I2C
+	help
+	  Support the GalaxyCore GC5035 rear depth sensor on the OnePlus 7.
+	  Enable the two-lane V4L2 sensor and its CamX controls when using
+	  the Qualcomm Android camera HAL. The HAL supplies the sensor
+	  settings at runtime.
+
 config VIDEO_HI556
 	tristate "Hynix Hi-556 sensor support"
 	help
@@ -291,6 +302,8 @@ config VIDEO_IMX415
 
 config VIDEO_IMX471
 	tristate "Sony IMX471 sensor support"
+	select CRYPTO_LIB_SHA256
+	select FW_LOADER
 	select V4L2_CCI_I2C
 	help
 	  This is a Video4Linux2 sensor driver for the Sony
@@ -298,6 +311,33 @@ config VIDEO_IMX471
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx471.
+
+config VIDEO_IMX481
+	tristate "Sony IMX481 sensor support"
+	depends on OF && GPIOLIB && PM && REGULATOR
+	select CRYPTO_LIB_SHA256
+	select FW_LOADER
+	select V4L2_CCI_I2C
+	help
+	  Support the Sony IMX481 image sensor. The driver provides
+	  raw Bayer capture over a four-lane CSI-2 D-PHY link.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx481.
+
+config VIDEO_IMX586
+	tristate "Sony IMX586 sensor support"
+	depends on GPIOLIB && PM && REGULATOR
+	select CRYPTO_LIB_SHA256
+	select FW_LOADER
+	select V4L2_CCI_I2C
+	help
+	  Support the Sony IMX586 image sensor module in the OnePlus 7 Pro.
+	  The module uses three C-PHY trios and requires firmware containing
+	  the register settings from the device ROM.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx586.
 
 config VIDEO_IMX678
 	tristate "Sony IMX678 sensor support"
@@ -796,6 +836,8 @@ config VIDEO_S5C73M3
 
 config VIDEO_S5K3M5
 	tristate "Samsung S5K3M5 sensor support"
+	select CRYPTO_LIB_SHA256
+	select FW_LOADER
 	select V4L2_CCI_I2C
 	help
 	  This is a V4L2 sensor driver for Samsung S5K3M5 13MP raw
@@ -948,6 +990,36 @@ config VIDEO_DW9807_VCM
 	  DW9807 is a 10 bit DAC with 100mA output current sink
 	  capability. This is designed for linear control of
 	  voice coil motors, controlled via I2C serial interface.
+
+config VIDEO_ONEPLUS_VCM
+	tristate "OnePlus SM8150 camera lens voice-coil actuators"
+	depends on GPIOLIB && OF && REGULATOR
+	select V4L2_ASYNC
+	select V4L2_CCI_I2C
+	help
+	  Control the AK7374 and LC898217XC rear camera focus motors on
+	  the OnePlus 7 Pro using the factory module variant.
+
+config VIDEO_LC898217XC
+	tristate "LC898217XC lens voice coil support"
+	select V4L2_CCI_I2C
+	help
+	  This is a driver for the LC898217XC camera lens voice coil motor
+	  controller. It exposes an absolute focus control through a V4L2
+	  subdevice and communicates with the controller over I2C.
+	  Build it as a module by selecting M. The module is named lc898217xc.
+
+config VIDEO_LC898124EP3
+	tristate "OnePlus 7 Pro LC898124EP3 OIS controller"
+	depends on NVMEM && OF && PM
+	select CRYPTO_LIB_SHA256
+	select FW_LOADER
+	select V4L2_ASYNC
+	select V4L2_CCI_I2C
+	help
+	  Control the onsemi LC898124EP3 optical image stabilization
+	  controllers for the OnePlus 7 Pro main and telephoto cameras.
+	  Match and verify factory firmware and calibration using the module EEPROM.
 
 endif
 
