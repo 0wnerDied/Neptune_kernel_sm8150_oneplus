@@ -1936,6 +1936,21 @@ static const struct power_supply_desc smb5_battery_desc = {
 	.get_property = smb5_get_battery_property,
 };
 
+int qcom_smb5_read_live_battery_current(struct power_supply *psy,
+					union power_supply_propval *val)
+{
+	struct smb_chip *chip;
+
+	if (!IS_REACHABLE(CONFIG_BATTERY_BQ27XXX))
+		return -EOPNOTSUPP;
+	if (!psy || psy->desc != &smb5_battery_desc)
+		return -EINVAL;
+
+	chip = power_supply_get_drvdata(psy);
+	return bq27541_read_live_current(chip->fuel_gauge, val);
+}
+EXPORT_SYMBOL_GPL(qcom_smb5_read_live_battery_current);
+
 #define PM8150B_FG_SOC_RT_STS		0x4010
 #define PM8150B_FG_SOC_READY		BIT(1)
 #define PM8150B_FG_SOC_EN_CTL		0x4046

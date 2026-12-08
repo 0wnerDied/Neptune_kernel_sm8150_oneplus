@@ -7,11 +7,15 @@
 #include <linux/bits.h>
 #include <linux/leds.h>
 #include <linux/led-class-flash.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/power/qcom_smb5.h>
+#include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/units.h>
 #include <media/v4l2-flash-led-class.h>
 
 /* registers definitions */
@@ -84,6 +88,32 @@
 #define OTST1_MAX_CURRENT_UA		1000000
 #define OTST2_MAX_CURRENT_UA		500000
 #define OTST3_MAX_CURRENT_UA		200000
+
+/* PM8150L battery and boost limits from the Guacamole flash data. */
+#define PM8150L_VPH_DROOP_CODE		5
+#define PM8150L_VPH_MARGIN_UV		50000
+#define PM8150L_VPH_MIN_UV		((25 + PM8150L_VPH_DROOP_CODE) * 100000 + \
+					 PM8150L_VPH_MARGIN_UV)
+#define PM8150L_BATTERY_OCP_UA		4500000
+#define PM8150L_BATTERY_MAX_OCV_UV	4370000
+#define PM8150L_FLASH_MAX_VIN_UV		3850000
+#define PM8150L_BOB_EFFICIENCY		900
+
+#define PM8150L_HDRM_REG			0x4d
+#define PM8150L_HDRM_325MV_100MV		0x84
+#define PM8150L_AUTO_HDRM_REG		0x50
+#define PM8150L_WARMUP_REG		0x51
+#define PM8150L_ISC_DELAY_REG		0x52
+#define PM8150L_THERM_RAMP_REG		0x55
+#define PM8150L_THERM_RAMP_BACK_UP	BIT(7)
+#define PM8150L_VPH_DROOP_REG		0x61
+#define PM8150L_VPH_DROOP_HYST		GENMASK(5, 4)
+#define PM8150L_VPH_DROOP_THRESH		GENMASK(2, 0)
+#define PM8150L_VPH_DEBOUNCE_REG		0x62
+#define PM8150L_FAULT_DETECT_REG		0x76
+#define PM8150L_VPH_DROOP_DETECT		BIT(2)
+#define PM8150L_OPEN_CIRCUIT_DETECT	BIT(1)
+#define PM8150L_SHORT_CIRCUIT_DETECT	BIT(0)
 
 enum hw_type {
 	QCOM_MVFLASH_3CH,
@@ -166,6 +196,7 @@ static const struct reg_field mvflash_4ch_regs[REG_MAX_COUNT] = {
 
 struct qcom_flash_data {
 	struct v4l2_flash	**v4l2_flash;
+	struct power_supply	*battery;
 	struct regmap_field     *r_fields[REG_MAX_COUNT];
 	struct mutex		lock;
 	enum hw_type		hw_type;
@@ -249,6 +280,12 @@ static int qcom_flash_thermal_limit(struct qcom_flash_data *flash_data, u32 *lim
 	}
 	if (rc)
 		return rc;
+
+	if (flash_data->battery &&
+	    (sts & (FLASH_STS_3CH_VPH_DROOP | FLASH_STS_3CH_BCL_IBAT |
+		    FLASH_STS_3CH_BOB_ILIM_S1 | FLASH_STS_3CH_BOB_ILIM_S2 |
+		    FLASH_STS_3CH_BOB_THM_OVERLOAD)))
+		return -EAGAIN;
 
 	*limit_ua = FLASH_TOTAL_CURRENT_MAX_UA;
 	if (three_chan) {
@@ -371,6 +408,59 @@ static int qcom_flash_enable(struct qcom_flash_led *led, enum led_strobe strobe)
 					led->chan_mask, led->chan_mask);
 }
 
+static u32 pm8150l_flash_battery_limit(int ocv_uv, int resistance_uohm, int current_ua)
+{
+	s64 discharge_limit_ua, spare_ua;
+	u32 vph_uv;
+	u64 power;
+
+	if (ocv_uv <= PM8150L_VPH_MIN_UV || ocv_uv > PM8150L_BATTERY_MAX_OCV_UV ||
+	    resistance_uohm <= 0)
+		return 0;
+
+	discharge_limit_ua = div_s64((s64)(ocv_uv - PM8150L_VPH_MIN_UV) * MICRO, resistance_uohm);
+	if (discharge_limit_ua <= PM8150L_BATTERY_OCP_UA) {
+		vph_uv = PM8150L_VPH_MIN_UV;
+	} else {
+		discharge_limit_ua = PM8150L_BATTERY_OCP_UA;
+		vph_uv = ocv_uv - div_s64(discharge_limit_ua * resistance_uohm, MICRO);
+	}
+
+	/* Negative power_supply current is discharge. Ignore charge headroom. */
+	spare_ua = discharge_limit_ua + min(current_ua, 0);
+	if (spare_ua <= 0)
+		return 0;
+
+	power = (u64)spare_ua * vph_uv * PM8150L_BOB_EFFICIENCY;
+	return min_t(u64, div64_u64(power, (u64)PM8150L_FLASH_MAX_VIN_UV * PERMILLE),
+		     FLASH_TOTAL_CURRENT_MAX_UA);
+}
+
+static int qcom_flash_limit_by_battery(struct power_supply *battery, u32 *limit_ua)
+{
+	union power_supply_propval present, ocv, resistance, current_ua;
+	u32 battery_limit_ua;
+	int rc;
+
+	rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_PRESENT, &present);
+	if (rc || present.intval != 1)
+		return rc ?: -ENODATA;
+	rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_INTERNAL_RESISTANCE, &resistance);
+	if (rc)
+		return rc;
+	rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_VOLTAGE_OCV, &ocv);
+	if (rc)
+		return rc;
+	rc = qcom_smb5_read_live_battery_current(battery, &current_ua);
+	if (rc)
+		return rc;
+
+	battery_limit_ua = pm8150l_flash_battery_limit(ocv.intval, resistance.intval,
+						       current_ua.intval);
+	*limit_ua = min(*limit_ua, battery_limit_ua);
+	return 0;
+}
+
 static int qcom_flash_set_output(struct qcom_flash_led *led, enum led_mode mode,
 				 enum led_strobe strobe, u32 current_ua, u32 timeout_ms)
 {
@@ -383,10 +473,17 @@ static int qcom_flash_set_output(struct qcom_flash_led *led, enum led_mode mode,
 	rc = qcom_flash_disable(led);
 	if (rc || !current_ua)
 		return rc;
+	if (flash_data->battery && strobe == HW_STROBE)
+		return -EOPNOTSUPP;
 
 	rc = qcom_flash_thermal_limit(flash_data, &limit_ua);
 	if (rc)
 		return rc;
+	if (IS_REACHABLE(CONFIG_CHARGER_QCOM_SMB2) && flash_data->battery) {
+		rc = qcom_flash_limit_by_battery(flash_data->battery, &limit_ua);
+		if (rc)
+			return rc;
+	}
 
 	if (limit_ua <= flash_data->total_ua)
 		return -EAGAIN;
@@ -604,7 +701,7 @@ qcom_flash_v4l2_init(struct device *dev, struct qcom_flash_led *led, struct fwno
 	strscpy(v4l2_cfg.dev_name, led->flash.led_cdev.dev->kobj.name,
 					sizeof(v4l2_cfg.dev_name));
 
-	v4l2_cfg.has_external_strobe = true;
+	v4l2_cfg.has_external_strobe = !flash_data->battery;
 	v4l2_cfg.flash_faults = LED_FAULT_INPUT_VOLTAGE |
 				LED_FAULT_OVER_CURRENT |
 				LED_FAULT_SHORT_CIRCUIT |
@@ -755,6 +852,77 @@ static int qcom_flash_register_led_device(struct device *dev,
 	return qcom_flash_v4l2_init(dev, led, node);
 }
 
+static void qcom_flash_put_battery(void *data)
+{
+	power_supply_put(data);
+}
+
+static int qcom_flash_find_battery(struct device *dev, struct qcom_flash_data *flash_data)
+{
+	struct power_supply *supplies[2];
+	struct power_supply *battery = NULL;
+	bool duplicate = false;
+	int count, i;
+
+	count = power_supply_get_by_reference_array(dev_fwnode(dev), "power-supplies",
+						    supplies, ARRAY_SIZE(supplies));
+	if (count < 0)
+		return count;
+	for (i = 0; i < count; i++) {
+		if (supplies[i]->desc->type == POWER_SUPPLY_TYPE_BATTERY) {
+			if (!battery) {
+				battery = supplies[i];
+				continue;
+			}
+			duplicate = true;
+		}
+		power_supply_put(supplies[i]);
+	}
+	if (!battery)
+		return -EPROBE_DEFER;
+
+	if (duplicate || !device_link_add(dev, battery->dev.parent, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+		power_supply_put(battery);
+		return -EINVAL;
+	}
+
+	flash_data->battery = battery;
+	return devm_add_action_or_reset(dev, qcom_flash_put_battery, battery);
+}
+
+static int pm8150l_flash_init(struct regmap *regmap, u32 base)
+{
+	static const struct {
+		u8 reg;
+		u8 mask;
+		u8 value;
+	} settings[] = {
+		{ PM8150L_HDRM_REG, U8_MAX, PM8150L_HDRM_325MV_100MV },
+		{ PM8150L_HDRM_REG + 1, U8_MAX, PM8150L_HDRM_325MV_100MV },
+		{ PM8150L_HDRM_REG + 2, U8_MAX, PM8150L_HDRM_325MV_100MV },
+		{ PM8150L_AUTO_HDRM_REG, GENMASK(2, 0), GENMASK(2, 0) },
+		{ PM8150L_WARMUP_REG, GENMASK(1, 0), 2 },
+		{ PM8150L_ISC_DELAY_REG, GENMASK(1, 0), 3 },
+		{ PM8150L_THERM_RAMP_REG, PM8150L_THERM_RAMP_BACK_UP, PM8150L_THERM_RAMP_BACK_UP },
+		{ PM8150L_VPH_DROOP_REG, PM8150L_VPH_DROOP_HYST | PM8150L_VPH_DROOP_THRESH,
+		  FIELD_PREP_CONST(PM8150L_VPH_DROOP_HYST, 2) |
+		  FIELD_PREP_CONST(PM8150L_VPH_DROOP_THRESH, PM8150L_VPH_DROOP_CODE) },
+		{ PM8150L_VPH_DEBOUNCE_REG, GENMASK(1, 0), 2 },
+		{ PM8150L_FAULT_DETECT_REG, GENMASK(2, 0), PM8150L_VPH_DROOP_DETECT |
+		  PM8150L_OPEN_CIRCUIT_DETECT | PM8150L_SHORT_CIRCUIT_DETECT },
+	};
+	int i, rc;
+
+	for (i = 0; i < ARRAY_SIZE(settings); i++) {
+		rc = regmap_update_bits(regmap, base + settings[i].reg,
+					settings[i].mask, settings[i].value);
+		if (rc)
+			return rc;
+	}
+
+	return 0;
+}
+
 static int qcom_flash_led_probe(struct platform_device *pdev)
 {
 	struct qcom_flash_data *flash_data;
@@ -796,6 +964,17 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 	if (rc < 0) {
 		dev_err(dev, "Read flash LED module subtype failed, rc=%d\n", rc);
 		return rc;
+	}
+
+	if (device_property_present(dev, "power-supplies")) {
+		if (!IS_REACHABLE(CONFIG_CHARGER_QCOM_SMB2) ||
+		    val != FLASH_SUBTYPE_3CH_PM8150_VAL ||
+		    !device_is_compatible(dev, "qcom,pm8150l-flash-led"))
+			return -EOPNOTSUPP;
+
+		rc = qcom_flash_find_battery(dev, flash_data);
+		if (rc)
+			return dev_err_probe(dev, rc, "Cannot acquire flash battery supply\n");
 	}
 
 	if (val == FLASH_SUBTYPE_3CH_PM8150_VAL) {
@@ -841,6 +1020,18 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 		return rc;
 	}
 	devm_kfree(dev, regs); /* devm_regmap_field_bulk_alloc() makes copies */
+
+	if (flash_data->battery) {
+		rc = regmap_field_write(flash_data->r_fields[REG_CHAN_EN], 0);
+		if (rc)
+			return rc;
+		rc = regmap_field_write(flash_data->r_fields[REG_MODULE_EN], 0);
+		if (rc)
+			return rc;
+		rc = pm8150l_flash_init(regmap, reg_base);
+		if (rc)
+			return dev_err_probe(dev, rc, "Cannot set PM8150L flash protections\n");
+	}
 
 	platform_set_drvdata(pdev, flash_data);
 	rc = devm_mutex_init(dev, &flash_data->lock);

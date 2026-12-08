@@ -2291,6 +2291,34 @@ int bq27541_read_remaining_charge(struct power_supply *psy,
 }
 EXPORT_SYMBOL_GPL(bq27541_read_remaining_charge);
 
+/**
+ * bq27541_read_live_current() - read current while the AP owns the gauge bus
+ * @psy: BQ27541 power supply
+ * @val: current in µA, positive for charging
+ *
+ * Return: 0 on success, or a negative error.
+ */
+int bq27541_read_live_current(struct power_supply *psy,
+			      union power_supply_propval *val)
+{
+	struct bq27xxx_device_info *di;
+
+	if (!psy || psy->desc->get_property != bq27xxx_battery_get_property)
+		return -EINVAL;
+	di = power_supply_get_drvdata(psy);
+	if (di->chip != BQ27541)
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&di->lock);
+	if (di->removed)
+		return -ENODEV;
+	if (di->bus_lease)
+		return -EBUSY;
+
+	return bq27xxx_battery_current_and_status(di, val, NULL, NULL);
+}
+EXPORT_SYMBOL_GPL(bq27541_read_live_current);
+
 static void bq27541_sample_bus(struct bq27xxx_device_info *di,
 			       struct bq27541_bus_lease *lease,
 			       const struct power_supply_desc *desc)

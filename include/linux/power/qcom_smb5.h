@@ -4,6 +4,10 @@
 
 struct device;
 struct power_supply;
+union power_supply_propval;
+
+int qcom_smb5_read_live_battery_current(struct power_supply *psy,
+					union power_supply_propval *val);
 
 enum qcom_smb5_dash_input_release {
 	QCOM_SMB5_DASH_RESTORE_LIMIT,
