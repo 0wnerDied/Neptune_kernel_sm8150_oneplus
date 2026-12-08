@@ -8,6 +8,7 @@
 #include <linux/io.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -72,9 +73,14 @@
 #define NUM_QUEUES	2
 
 #define CCI_I2C_SET_PARAM	1
+#define CCI_I2C_LOCK		6
+#define CCI_I2C_UNLOCK		7
 #define CCI_I2C_REPORT		8
 #define CCI_I2C_WRITE		9
 #define CCI_I2C_READ		10
+#define CCI_I2C_WRITE_NO_STOP	11
+
+#define CCI_COMBINED_MAX_PREFIX	3
 
 #define CCI_I2C_REPORT_IRQ_EN	BIT(8)
 
@@ -109,6 +115,7 @@ struct cci_master {
 	u16 master;
 	u8 mode;
 	int status;
+	bool wait_for_report;
 	struct completion irq_complete;
 	struct cci *cci;
 };
@@ -128,6 +135,10 @@ struct cci {
 	struct clk_bulk_data *clocks;
 	int nclocks;
 	struct cci_master master[NUM_MASTERS];
+	struct completion reset_complete;
+	struct mutex xfer_lock;
+	struct i2c_adapter_quirks quirks;
+	bool combined_reads;
 };
 
 static irqreturn_t cci_isr(int irq, void *dev)
@@ -144,20 +155,28 @@ static irqreturn_t cci_isr(int irq, void *dev)
 		complete(&cci->master[0].irq_complete);
 		if (cci->master[1].master)
 			complete(&cci->master[1].irq_complete);
+		complete(&cci->reset_complete);
 		ret = IRQ_HANDLED;
 	}
 
-	if (val & CCI_IRQ_STATUS_0_I2C_M0_RD_DONE ||
-			val & CCI_IRQ_STATUS_0_I2C_M0_Q0_REPORT ||
-			val & CCI_IRQ_STATUS_0_I2C_M0_Q1_REPORT) {
+	if (val & (CCI_IRQ_STATUS_0_I2C_M0_RD_DONE | CCI_IRQ_STATUS_0_I2C_M1_RD_DONE))
+		ret = IRQ_HANDLED;
+
+	if (!(val & CCI_IRQ_STATUS_0_I2C_M0_ERROR) &&
+	    ((val & (CCI_IRQ_STATUS_0_I2C_M0_Q0_REPORT |
+		     CCI_IRQ_STATUS_0_I2C_M0_Q1_REPORT)) ||
+	     ((val & CCI_IRQ_STATUS_0_I2C_M0_RD_DONE) &&
+	      !READ_ONCE(cci->master[0].wait_for_report)))) {
 		cci->master[0].status = 0;
 		complete(&cci->master[0].irq_complete);
 		ret = IRQ_HANDLED;
 	}
 
-	if (val & CCI_IRQ_STATUS_0_I2C_M1_RD_DONE ||
-			val & CCI_IRQ_STATUS_0_I2C_M1_Q0_REPORT ||
-			val & CCI_IRQ_STATUS_0_I2C_M1_Q1_REPORT) {
+	if (!(val & CCI_IRQ_STATUS_0_I2C_M1_ERROR) &&
+	    ((val & (CCI_IRQ_STATUS_0_I2C_M1_Q0_REPORT |
+		     CCI_IRQ_STATUS_0_I2C_M1_Q1_REPORT)) ||
+	     ((val & CCI_IRQ_STATUS_0_I2C_M1_RD_DONE) &&
+	      !READ_ONCE(cci->master[1].wait_for_report)))) {
 		cci->master[1].status = 0;
 		complete(&cci->master[1].irq_complete);
 		ret = IRQ_HANDLED;
@@ -270,15 +289,10 @@ static void cci_init(struct cci *cci)
 
 static int cci_reset(struct cci *cci)
 {
-	/*
-	 * we reset the whole controller, here and for implicity use
-	 * master[0].xxx for waiting on it.
-	 */
-	reinit_completion(&cci->master[0].irq_complete);
+	reinit_completion(&cci->reset_complete);
 	writel(CCI_RESET_CMD_MASK, cci->base + CCI_RESET_CMD);
 
-	if (!wait_for_completion_timeout(&cci->master[0].irq_complete,
-					 CCI_TIMEOUT)) {
+	if (!wait_for_completion_timeout(&cci->reset_complete, CCI_TIMEOUT)) {
 		dev_err(cci->dev, "CCI reset timeout\n");
 		return -ETIMEDOUT;
 	}
@@ -288,7 +302,7 @@ static int cci_reset(struct cci *cci)
 	return 0;
 }
 
-static int cci_run_queue(struct cci *cci, u8 master, u8 queue)
+static int cci_run_queue(struct cci *cci, u8 master, u8 queue, bool wait_for_report)
 {
 	u32 val;
 
@@ -296,6 +310,7 @@ static int cci_run_queue(struct cci *cci, u8 master, u8 queue)
 	writel(val, cci->base + CCI_I2C_Mm_Qn_EXEC_WORD_CNT(master, queue));
 
 	reinit_completion(&cci->master[master].irq_complete);
+	WRITE_ONCE(cci->master[master].wait_for_report, wait_for_report);
 	val = BIT(master * 2 + queue);
 	writel(val, cci->base + CCI_QUEUE_START);
 
@@ -324,14 +339,16 @@ static int cci_validate_queue(struct cci *cci, u8 master, u8 queue)
 	val = CCI_I2C_REPORT | CCI_I2C_REPORT_IRQ_EN;
 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
 
-	return cci_run_queue(cci, master, queue);
+	return cci_run_queue(cci, master, queue, true);
 }
 
 static int cci_i2c_read(struct cci *cci, u16 master,
-			u16 addr, u8 *buf, u16 len)
+			const struct i2c_msg *read, const struct i2c_msg *prefix)
 {
+	void __iomem *load = cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, QUEUE_1);
+	u8 *buf = read->buf;
+	u16 len = read->len;
 	u32 val, words_read, words_exp;
-	u8 queue = QUEUE_1;
 	int i, index = 0, ret;
 	bool first = true;
 
@@ -339,17 +356,29 @@ static int cci_i2c_read(struct cci *cci, u16 master,
 	 * Call validate queue to make sure queue is empty before starting.
 	 * This is to avoid overflow / underflow of queue.
 	 */
-	ret = cci_validate_queue(cci, master, queue);
+	ret = cci_validate_queue(cci, master, QUEUE_1);
 	if (ret < 0)
 		return ret;
 
-	val = CCI_I2C_SET_PARAM | (addr & 0x7f) << 4;
-	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
+	val = CCI_I2C_SET_PARAM | (read->addr & 0x7f) << 4;
+	writel(val, load);
+	if (prefix) {
+		writel(CCI_I2C_LOCK, load);
+		val = CCI_I2C_WRITE_NO_STOP | prefix->len << 4;
+		for (i = 0; i < prefix->len; i++)
+			val |= (u32)prefix->buf[i] << (8 * (i + 1));
+		writel(val, load);
+	}
 
 	val = CCI_I2C_READ | len << 4;
-	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
+	writel(val, load);
+	if (prefix) {
+		/* READ_DONE can arrive before the final UNLOCK executes. */
+		writel(CCI_I2C_UNLOCK, load);
+		writel(CCI_I2C_REPORT | CCI_I2C_REPORT_IRQ_EN, load);
+	}
 
-	ret = cci_run_queue(cci, master, queue);
+	ret = cci_run_queue(cci, master, QUEUE_1, !!prefix);
 	if (ret < 0)
 		return ret;
 
@@ -358,6 +387,8 @@ static int cci_i2c_read(struct cci *cci, u16 master,
 	if (words_read != words_exp) {
 		dev_err(cci->dev, "words read = %d, words expected = %d\n",
 			words_read, words_exp);
+		if (cci->combined_reads)
+			cci_reset(cci);
 		return -EIO;
 	}
 
@@ -415,7 +446,7 @@ static int cci_i2c_write(struct cci *cci, u16 master,
 	val = CCI_I2C_REPORT | CCI_I2C_REPORT_IRQ_EN;
 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
 
-	return cci_run_queue(cci, master, queue);
+	return cci_run_queue(cci, master, queue, true);
 }
 
 static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
@@ -424,15 +455,29 @@ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 	struct cci *cci = cci_master->cci;
 	int i, ret;
 
+	if (cci->combined_reads) {
+		for (i = 0; i < num; i++) {
+			if (msgs[i].addr > 0x7f ||
+			    msgs[i].flags & ~(I2C_M_RD | I2C_M_DMA_SAFE))
+				return -EOPNOTSUPP;
+		}
+
+		/* Error recovery can reset both masters in this controller. */
+		mutex_lock(&cci->xfer_lock);
+	}
+
 	ret = pm_runtime_get_sync(cci->dev);
 	if (ret < 0)
 		goto err;
 
+	if (cci->combined_reads && num == 2) {
+		ret = cci_i2c_read(cci, cci_master->master, &msgs[1], &msgs[0]);
+		goto out;
+	}
+
 	for (i = 0; i < num; i++) {
 		if (msgs[i].flags & I2C_M_RD)
-			ret = cci_i2c_read(cci, cci_master->master,
-					   msgs[i].addr, msgs[i].buf,
-					   msgs[i].len);
+			ret = cci_i2c_read(cci, cci_master->master, &msgs[i], NULL);
 		else
 			ret = cci_i2c_write(cci, cci_master->master,
 					    msgs[i].addr, msgs[i].buf,
@@ -442,18 +487,26 @@ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 			break;
 	}
 
+out:
 	if (!ret)
 		ret = num;
 
 err:
 	pm_runtime_put_autosuspend(cci->dev);
+	if (cci->combined_reads)
+		mutex_unlock(&cci->xfer_lock);
 
 	return ret;
 }
 
 static u32 cci_func(struct i2c_adapter *adap)
 {
-	return I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL;
+	struct cci_master *master = i2c_get_adapdata(adap);
+	u32 funcs = I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL;
+
+	if (master->cci->combined_reads)
+		funcs &= ~I2C_FUNC_SMBUS_QUICK;
+	return funcs;
 }
 
 static const struct i2c_algorithm cci_algo = {
@@ -519,7 +572,16 @@ static int cci_probe(struct platform_device *pdev)
 	cci->data = device_get_match_data(dev);
 	if (!cci->data)
 		return -ENOENT;
+	cci->quirks = cci->data->quirks;
+	cci->combined_reads = of_device_is_compatible(dev->of_node, "qcom,sm8150-cci");
+	if (cci->combined_reads) {
+		mutex_init(&cci->xfer_lock);
+		cci->quirks.flags |= I2C_AQ_COMB_WRITE_THEN_READ | I2C_AQ_NO_ZERO_LEN;
+		cci->quirks.max_comb_1st_msg_len = CCI_COMBINED_MAX_PREFIX;
+		cci->quirks.max_comb_2nd_msg_len = cci->quirks.max_read_len;
+	}
 
+	init_completion(&cci->reset_complete);
 	for (i = 0; i < cci->data->num_masters; i++)
 		init_completion(&cci->master[i].irq_complete);
 
@@ -540,7 +602,7 @@ static int cci_probe(struct platform_device *pdev)
 		}
 
 		master = &cci->master[idx];
-		master->adap.quirks = &cci->data->quirks;
+		master->adap.quirks = &cci->quirks;
 		master->adap.algo = &cci_algo;
 		master->adap.dev.parent = dev;
 		master->adap.dev.of_node = of_node_get(child);
