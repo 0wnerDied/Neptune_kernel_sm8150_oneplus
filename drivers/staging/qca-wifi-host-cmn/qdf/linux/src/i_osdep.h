@@ -157,7 +157,7 @@ struct _NIC_DEV {
 	qdf_device_t qdf_dev;
 	void *bdev;
 	struct net_device *netdev;
-	qdf_bh_t intr_tq;
+	struct tasklet_struct intr_tq;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 36)
 	struct rtnl_link_stats64 devstats;
 #else

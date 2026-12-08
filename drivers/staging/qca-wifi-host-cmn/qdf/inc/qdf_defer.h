@@ -47,7 +47,7 @@ typedef __qdf_workqueue_t     qdf_workqueue_t;
 /*
  * Representation of a bottom half.
  */
-typedef __qdf_bh_t       qdf_bh_t;
+typedef struct qdf_bh qdf_bh_t;
 
 /**
  * qdf_create_bh - creates the bottom half deferred handler
