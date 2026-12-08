@@ -21,6 +21,8 @@ allOf:
           contains:
             const: oneplus,guacamole-imx481
     then:
+                  maxItems: 2
+                    enum: [360960000, 659200000]
       required:
         - power-domains
         nvmem: false
@@ -91,6 +93,7 @@ properties:
           link-frequencies:
             items:
               - const: 654075000
+            maxItems: 2
 
         required:
           - data-lanes

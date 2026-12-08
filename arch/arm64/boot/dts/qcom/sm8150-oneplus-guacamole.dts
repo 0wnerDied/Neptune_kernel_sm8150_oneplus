@@ -122,6 +122,7 @@
 
 		nvmem = <&imx481_eeprom>;
 		nvmem-names = "module";
+				link-frequencies = /bits/ 64 <360960000 659200000>;
 	};
 };
 
