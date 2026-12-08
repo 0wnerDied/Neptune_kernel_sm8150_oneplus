@@ -31,7 +31,16 @@
 		pinctrl-0 = <&aboard_id0 &aboard_id1>;
 	};
 
+	alert-slider {
+		compatible = "oneplus,guacamole-alert-slider";
+		slider-gpios = <&tlmm 125 GPIO_ACTIVE_LOW>,
+			       <&tlmm 134 GPIO_ACTIVE_LOW>,
+			       <&tlmm 27 GPIO_ACTIVE_LOW>;
 		oneplus,haptics = <&aw8697>;
+		pinctrl-0 = <&alert_slider_state>;
+		pinctrl-names = "default";
+		wakeup-source;
+	};
 
 	guacamole_battery: battery {
 		compatible = "simple-battery";
@@ -276,9 +285,6 @@
 		drive-strength = <2>;
 		bias-disable;
 	};
-		};
-	};
-
 	dash_mcu_default: dash-mcu-default-state {
 		control-pins {
 			pins = "gpio10", "gpio92", "gpio93";
@@ -292,6 +298,7 @@
 			function = "gpio";
 			drive-strength = <16>;
 			bias-pull-down;
+		};
 	};
 
 	dash_mcu_tx: dash-mcu-tx-state {
@@ -299,6 +306,15 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
+	};
+
+	alert_slider_state: alert-slider-state {
+		pins = "gpio125", "gpio134", "gpio27";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 	touch_irq_state: touch-irq-state {
 		pins = "gpio122";
 		function = "gpio";
@@ -330,6 +346,7 @@
 	};
 
 };
+};
 
 &uart2 {
 	pinctrl-0 = <&debug_uart_active>;
@@ -337,8 +354,6 @@
 	pinctrl-2 = <&debug_uart_idle>;
 	pinctrl-names = "default", "sleep", "init";
 	status = "okay";
-};
-
 };
 
 &usb_1_hsphy {
@@ -350,10 +365,13 @@
 	qcom,hs-rise-fall-time-bp = <5430>;
 	qcom,hs-crossover-voltage-microvolt = <28000>;
 	qcom,hs-output-impedance-micro-ohms = <0>;
+	compatible = "oneplus,guacamole-qmp-usb3-dp-phy",
+		     "qcom,sm8150-qmp-usb3-dp-phy";
 			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
 			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
 			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
 	interconnect-names = "gfx-mem", "cpu-cfg";
+
 };
 
 &gpucc {
@@ -394,8 +412,6 @@
 
 	slim0-hostless-dai-link {
 		link-name = "SLIMBUS_0 Hostless";
-	compatible = "oneplus,guacamole-qmp-usb3-dp-phy",
-		     "qcom,sm8150-qmp-usb3-dp-phy";
 
 		cpu {
 			sound-dai = <&q6routing 2>;
