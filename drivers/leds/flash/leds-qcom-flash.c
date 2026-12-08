@@ -388,22 +388,18 @@ static int set_flash_current(struct qcom_flash_led *led, u32 current_ma, enum le
 static int set_flash_timeout(struct qcom_flash_led *led, u32 timeout_ms)
 {
 	struct qcom_flash_data *flash_data = led->flash_data;
-	u8 timer, chan_id;
+	u8 timer = 0;
 	int rc, i;
 
-	/* set SAFETY_TIMER for all the channels connected to the same LED */
-	timeout_ms = min_t(u32, timeout_ms, led->max_timeout_ms);
+	timeout_ms = min(timeout_ms, led->max_timeout_ms);
+	/* Code zero selects the first 10 ms interval. */
+	if (timeout_ms)
+		timer = FLASH_TIMER_EN_BIT |
+			FIELD_PREP(FLASH_TIMER_VAL_MASK, timeout_ms / FLASH_TIMER_STEP_MS - 1);
 
 	for (i = 0; i < led->chan_count; i++) {
-		chan_id = led->chan_id[i];
-
-		timer = timeout_ms / FLASH_TIMER_STEP_MS;
-		timer = clamp_t(u8, timer, 0, FLASH_TIMER_VAL_MASK);
-
-		if (timeout_ms)
-			timer |= FLASH_TIMER_EN_BIT;
-
-		rc = regmap_fields_write(flash_data->r_fields[REG_CHAN_TIMER], chan_id, timer);
+		rc = regmap_fields_write(flash_data->r_fields[REG_CHAN_TIMER],
+					 led->chan_id[i], timer);
 		if (rc)
 			return rc;
 	}
@@ -806,6 +802,9 @@ static int qcom_flash_register_led_device(struct device *dev,
 					rc);
 			return rc;
 		}
+		if (timeout_us < FLASH_TIMEOUT_STEP_US)
+			return dev_err_probe(dev, -EINVAL,
+					     "Flash timeout below hardware minimum\n");
 
 		timeout_us = min_t(u32, timeout_us, FLASH_TIMEOUT_MAX_US);
 
