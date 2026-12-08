@@ -4148,6 +4148,7 @@ static int qmp_combo_dp_init(struct phy *phy)
 		goto out_unlock;
 
 	cfg->dp_aux_init(qmp);
+	phy_set_bus_width(phy, qmp->qmpphy_mode == QMPPHY_MODE_DP_ONLY ? 4 : 2);
 
 	qmp->dp_init_count++;
 
