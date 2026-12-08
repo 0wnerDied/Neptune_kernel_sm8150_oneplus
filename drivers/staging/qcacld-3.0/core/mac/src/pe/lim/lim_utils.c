@@ -2233,6 +2233,8 @@ static void lim_switch_channel_vdev_started(struct pe_session *pe_session)
 				pe_session->vdev,
 				WLAN_VDEV_SM_EV_START_SUCCESS,
 				sizeof(*pe_session), pe_session);
+	if (QDF_IS_STATUS_ERROR(status))
+		pe_err("Failed to deliver channel switch: %d", status);
 }
 
 /**
@@ -8469,6 +8471,8 @@ static inline void lim_send_csa_restart_resp(struct mac_context *mac_ctx,
 
 	status = scheduler_post_message(QDF_MODULE_ID_PE, QDF_MODULE_ID_SME,
 					QDF_MODULE_ID_SME, &msg);
+	if (QDF_IS_STATUS_ERROR(status))
+		pe_err("Failed to post CSA restart response: %d", status);
 }
 
 QDF_STATUS lim_ap_mlme_vdev_update_beacon(struct vdev_mlme_obj *vdev_mlme,
