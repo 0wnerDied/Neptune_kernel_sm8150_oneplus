@@ -2155,6 +2155,25 @@ static int __maybe_unused qcom_geni_serial_runtime_resume(struct device *dev)
 	return 0;
 }
 
+static int qcom_geni_serial_resume_port(struct qcom_geni_serial_port *port)
+{
+	struct uart_port *uport = &port->uport;
+	struct uart_driver *drv = port->private_data.drv;
+	int ret;
+
+	if (uart_console(uport) || !tty_port_suspended(&uport->state->port))
+		return uart_resume_port(drv, uport);
+
+	/* Serial core sets modem control before the port startup callback. */
+	ret = pm_runtime_resume_and_get(uport->dev);
+	if (ret < 0)
+		return ret;
+
+	ret = uart_resume_port(drv, uport);
+	pm_runtime_put(uport->dev);
+	return ret;
+}
+
 static int qcom_geni_serial_suspend(struct device *dev)
 {
 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
@@ -2188,7 +2207,11 @@ static int qcom_geni_serial_suspend(struct device *dev)
 	if (!console_suspend_enabled && uart_console(uport))
 		return 0;
 
-	return pm_runtime_force_suspend(dev);
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		qcom_geni_serial_resume_port(port);
+
+	return ret;
 }
 
 static int qcom_geni_serial_resume(struct device *dev)
@@ -2196,7 +2219,6 @@ static int qcom_geni_serial_resume(struct device *dev)
 	int ret;
 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
 	struct uart_port *uport = &port->uport;
-	struct qcom_geni_private_data *private_data = uport->private_data;
 
 	if (console_suspend_enabled || !uart_console(uport)) {
 		ret = pm_runtime_force_resume(dev);
@@ -2210,7 +2232,7 @@ static int qcom_geni_serial_resume(struct device *dev)
 			return ret;
 	}
 
-	ret = uart_resume_port(private_data->drv, uport);
+	ret = qcom_geni_serial_resume_port(port);
 	if (uart_console(uport)) {
 		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ALWAYS);
 		geni_icc_set_bw(&port->se);
