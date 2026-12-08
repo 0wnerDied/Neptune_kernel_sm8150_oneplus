@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/spmi.h>
 #include <linux/types.h>
 #include <linux/regmap.h>
@@ -68,7 +69,7 @@ static const struct of_device_id pmic_spmi_id_table[] = {
 	{ .compatible = "qcom,pmp8074", .data = N_USIDS(2) },
 	{ .compatible = "qcom,smb2351", .data = N_USIDS(2) },
 	{ .compatible = "qcom,spmi-pmic", .data = N_USIDS(1) },
-	{ }
+	{ .compatible = "" },
 };
 
 /*
@@ -250,6 +251,55 @@ static const struct regmap_config spmi_regmap_config = {
 	.fast_io	= true,
 };
 
+static const struct of_dev_auxdata oneplus_sm8150_rtc_auxdata[] = {
+	OF_DEV_AUXDATA("qcom,pm8941-rtc", 0x6000,
+		       "c440000.qcom,spmi:qcom,pm8150@0:qcom,pm8150_rtc", NULL),
+	{},
+};
+
+static const struct of_dev_auxdata oneplus_sm8150_smb5_auxdata[] = {
+	OF_DEV_AUXDATA("qcom,pm8150b-charger", 0x1000,
+		       "c440000.qcom,spmi:qcom,pm8150b@2:qcom,qpnp-smb5", NULL),
+	{},
+};
+
+static void pmic_spmi_depopulate(void *data)
+{
+	of_platform_depopulate(data);
+}
+
+static int pmic_spmi_populate(struct spmi_device *sdev)
+{
+	struct device *dev = &sdev->dev;
+	struct device_node *child __free(device_node) = NULL;
+	const struct of_dev_auxdata *auxdata;
+	u32 reg;
+	int ret;
+
+	if (!oneplus_sm8150_machine())
+		return devm_of_platform_populate(dev);
+
+	if (!strcmp(dev_name(dev), "spmi0-00") &&
+	    of_device_is_compatible(dev->of_node, "qcom,pm8150"))
+		auxdata = oneplus_sm8150_rtc_auxdata;
+	else if (!strcmp(dev_name(dev), "spmi0-02") &&
+		 of_device_is_compatible(dev->of_node, "qcom,pm8150b"))
+		auxdata = oneplus_sm8150_smb5_auxdata;
+	else
+		return devm_of_platform_populate(dev);
+
+	child = of_get_compatible_child(dev->of_node, auxdata->compatible);
+	if (!child || of_property_read_u32(child, "reg", &reg) ||
+	    reg != auxdata->phys_addr)
+		return devm_of_platform_populate(dev);
+
+	ret = devm_add_action(dev, pmic_spmi_depopulate, dev);
+	if (ret)
+		return ret;
+
+	return of_platform_populate(dev->of_node, NULL, auxdata, dev);
+}
+
 static int pmic_spmi_probe(struct spmi_device *sdev)
 {
 	struct regmap *regmap;
@@ -281,7 +331,7 @@ static int pmic_spmi_probe(struct spmi_device *sdev)
 	spmi_device_set_drvdata(sdev, ctx);
 	mutex_unlock(&pmic_spmi_revid_lock);
 
-	return devm_of_platform_populate(&sdev->dev);
+	return pmic_spmi_populate(sdev);
 }
 
 static void pmic_spmi_remove(struct spmi_device *sdev)
