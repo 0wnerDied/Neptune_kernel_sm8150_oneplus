@@ -2365,9 +2365,8 @@ QDF_STATUS hdd_hostapd_sap_event_cb(struct sap_event *sap_event,
 			 */
 			sta_info->filled |= STATION_INFO_ASSOC_REQ_IES;
 #endif
-			cfg80211_new_sta(dev,
-				(const u8 *)&event->staMac.bytes[0],
-				sta_info, GFP_KERNEL);
+			cfg80211_new_sta(&adapter->wdev,
+					 event->staMac.bytes, sta_info, GFP_KERNEL);
 			qdf_mem_free(sta_info);
 		}
 		/* Lets abort scan to ensure smooth authentication for client */
@@ -2502,7 +2501,7 @@ QDF_STATUS hdd_hostapd_sap_event_cb(struct sap_event *sap_event,
 		 */
 		if ((adapter->device_mode != QDF_P2P_GO_MODE) ||
 		     (!cds_is_driver_recovering())) {
-			cfg80211_del_sta(dev,
+			cfg80211_del_sta(&adapter->wdev,
 					 (const u8 *)&sap_event->sapevt.
 					 sapStationDisassocCompleteEvent.staMac.
 					 bytes[0], GFP_KERNEL);
