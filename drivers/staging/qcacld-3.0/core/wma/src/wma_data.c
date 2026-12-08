@@ -2396,8 +2396,8 @@ QDF_STATUS wma_tx_packet(void *wma_context, void *tx_frame, uint16_t frmLen,
 	uint16_t newFrmLen = 0;
 	uint8_t *igtk;
 	uint16_t key_len;
-#endif /* WLAN_FEATURE_11W */
 	struct wma_txrx_node *iface;
+#endif /* WLAN_FEATURE_11W */
 	struct mac_context *mac;
 	tpSirMacMgmtHdr mHdr;
 	struct wmi_mgmt_params mgmt_param = {0};
@@ -2415,7 +2415,6 @@ QDF_STATUS wma_tx_packet(void *wma_context, void *tx_frame, uint16_t frmLen,
 		cds_packet_free((void *)tx_frame);
 		return QDF_STATUS_E_FAILURE;
 	}
-	iface = &wma_handle->interfaces[vdev_id];
 
 	if (!soc) {
 		WMA_LOGE("%s:SOC context is NULL", __func__);
@@ -2448,6 +2447,7 @@ QDF_STATUS wma_tx_packet(void *wma_context, void *tx_frame, uint16_t frmLen,
 	}
 
 #ifdef WLAN_FEATURE_11W
+	iface = &wma_handle->interfaces[vdev_id];
 	if ((iface && (iface->rmfEnabled || tx_flag & HAL_USE_PMF)) &&
 	    (frmType == TXRX_FRM_802_11_MGMT) &&
 	    (pFc->subType == SIR_MAC_MGMT_DISASSOC ||
