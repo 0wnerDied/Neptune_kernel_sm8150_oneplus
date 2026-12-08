@@ -151,7 +151,8 @@ void camss_camx_ife_capture_sof(struct vfe_line *line)
 	if (!ife || line->output.state != VFE_OUTPUT_ON)
 		return;
 
-	sof.sequence = ++ife->sof_sequence;
+	sof.sequence = ife->sof_sequence + 1;
+	WRITE_ONCE(ife->sof_sequence, sof.sequence);
 	sof.qtimer_ns = camss_csid_gen2_ipp_sof_ns(&ife->camss->csid[ife->hw_index]);
 	sof.boot_ns = ktime_get_boottime_ns();
 	if (!sof.qtimer_ns)
@@ -198,18 +199,19 @@ static void camx_ife_queue_frame(struct camss_camx_ife *ife, struct camx_ife_fra
 	vfe_queue_buffer_v2(ife->video, &frame->capture);
 }
 
-int camss_camx_ife_arm_request(struct camss_camx_ife *ife, struct camx_ife_frame *frame)
+bool camss_camx_ife_can_arm_request(const struct camss_camx_ife *ife)
 {
 	unsigned int limit = ife->out.res_type == CAM_ISP_IFE_OUT_RES_RAW_DUMP ?
 			     CAMSS_INIT_BUF_COUNT : 1;
 
 	lockdep_assert_held(&ife->camx->lock);
-	if (ife->state != CAMX_IFE_STREAMING ||
-	    atomic_read(&ife->queued_frames) >= limit)
-		return -EAGAIN;
-	camx_ife_queue_frame(ife, frame);
+	return ife->state == CAMX_IFE_STREAMING && atomic_read(&ife->queued_frames) < limit;
+}
 
-	return 0;
+void camss_camx_ife_arm_request(struct camss_camx_ife *ife, struct camx_ife_frame *frame)
+{
+	lockdep_assert_held(&ife->camx->lock);
+	camx_ife_queue_frame(ife, frame);
 }
 
 static int camx_ife_map_output(struct cam_crm_memory *mem, const struct camx_ife_output *out,

@@ -214,7 +214,8 @@ void camss_camx_arm_pending(struct camss_camx_ife *ife);
 void camss_camx_cancel_pending(struct camss_camx *camx, s32 device);
 void camss_camx_request_sof(struct camss_camx_ife *ife, const struct camx_ife_sof *sof);
 struct camss_camx_ife *camss_camx_ife_find(struct camss_camx *camx, s32 device);
-int camss_camx_ife_arm_request(struct camss_camx_ife *ife, struct camx_ife_frame *frame);
+bool camss_camx_ife_can_arm_request(const struct camss_camx_ife *ife);
+void camss_camx_ife_arm_request(struct camss_camx_ife *ife, struct camx_ife_frame *frame);
 void camss_camx_ife_discard_request(struct camx_ife_frame *frame);
 int camss_camx_register_devnode(struct camss_camx *camx, struct video_device *video,
 				u32 function);
