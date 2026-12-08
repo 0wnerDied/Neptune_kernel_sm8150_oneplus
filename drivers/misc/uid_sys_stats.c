@@ -14,6 +14,7 @@
  */
 
 #include <linux/atomic.h>
+#include <linux/cpufreq.h>
 #include <linux/err.h>
 #include <linux/hashtable.h>
 #include <linux/init.h>
@@ -28,15 +29,15 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
-#include <linux/spinlock_types.h>
+#include <linux/spinlock.h>
 #include <trace/events/sched.h>
 #include <trace/hooks/power.h>
 
 #define UID_HASH_BITS	10
 #define UID_HASH_NUMS	(1 << UID_HASH_BITS)
-DECLARE_HASHTABLE(hash_table, UID_HASH_BITS);
+static DECLARE_HASHTABLE(hash_table, UID_HASH_BITS);
 /* uid_lock[bkt] ensure consistency of hash_table[bkt] */
-spinlock_t uid_lock[UID_HASH_NUMS];
+static spinlock_t uid_lock[UID_HASH_NUMS];
 
 #define for_each_bkt(bkt) \
 	for (bkt = 0; bkt < HASH_SIZE(hash_table); bkt++)
@@ -126,16 +127,6 @@ static inline void lock_uid(uid_t uid)
 static inline void unlock_uid(uid_t uid)
 {
 	spin_unlock(&uid_lock[uid_to_bkt(uid)]);
-}
-
-static inline void lock_uid_by_bkt(u32 bkt)
-{
-	spin_lock(&uid_lock[bkt]);
-}
-
-static inline void unlock_uid_by_bkt(u32 bkt)
-{
-	spin_unlock(&uid_lock[bkt]);
 }
 
 static u64 compute_write_bytes(struct task_io_accounting *ioac)
@@ -237,13 +228,15 @@ static void calc_uid_cputime(struct uid_entry *uid_entry,
 	rcu_read_unlock();
 }
 
+/* single_open retries the whole task scan after growing the buffer. */
 static int uid_cputime_show(struct seq_file *m, void *v)
 {
 	struct uid_entry *uid_entry = NULL;
 	u32 bkt;
 
 	for_each_bkt(bkt) {
-		lock_uid_by_bkt(bkt);
+		guard(spinlock)(&uid_lock[bkt]);
+
 		for_each_uid_entry(uid_entry, bkt) {
 			u64 total_utime = uid_entry->utime;
 			u64 total_stime = uid_entry->stime;
@@ -255,8 +248,9 @@ static int uid_cputime_show(struct seq_file *m, void *v)
 				ktime_to_us(total_utime), ktime_to_us(total_stime));
 			trace_android_vh_append_total_power(m, uid_entry->uid,
 				total_utime, total_stime, android_oem_data);
+			if (seq_has_overflowed(m))
+				return 0;
 		}
-		unlock_uid_by_bkt(bkt);
 	}
 
 	return 0;
@@ -304,6 +298,10 @@ static ssize_t uid_remove_write(struct file *file,
 		return -EINVAL;
 	}
 
+	if (uid_start >= 0 && uid_start <= uid_end &&
+	    uid_end == (uid_t)uid_end)
+		cpufreq_remove_uid_times(uid_start, uid_end);
+
 	for (; uid_start <= uid_end; uid_start++) {
 		struct uid_entry *uid_entry;
 		struct hlist_node *tmp;
@@ -337,6 +335,7 @@ static void __add_uid_io_stats(struct uid_entry *uid_entry,
 	io_slot->write_bytes += compute_write_bytes(ioac);
 	io_slot->rchar += ioac->rchar;
 	io_slot->wchar += ioac->wchar;
+	io_slot->fsync += READ_ONCE(ioac->syscfs);
 }
 
 static void add_uid_io_stats(struct uid_entry *uid_entry,
@@ -373,6 +372,7 @@ static void update_io_stats_uid(struct uid_entry *uid_entry)
 				io.write_bytes += compute_write_bytes(&t->ioac);
 				io.rchar += t->ioac.rchar;
 				io.wchar += t->ioac.wchar;
+				io.fsync += READ_ONCE(t->ioac.syscfs);
 			}
 		}
 	}
@@ -385,14 +385,13 @@ static void update_io_stats_uid(struct uid_entry *uid_entry)
 
 static int uid_io_show(struct seq_file *m, void *v)
 {
-
 	struct uid_entry *uid_entry = NULL;
 	u32 bkt;
 
 	for_each_bkt(bkt) {
-		lock_uid_by_bkt(bkt);
-		for_each_uid_entry(uid_entry, bkt) {
+		guard(spinlock)(&uid_lock[bkt]);
 
+		for_each_uid_entry(uid_entry, bkt) {
 			update_io_stats_uid(uid_entry);
 
 			seq_printf(m, "%d %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
@@ -407,8 +406,9 @@ static int uid_io_show(struct seq_file *m, void *v)
 				uid_entry->io[UID_STATE_BACKGROUND].write_bytes,
 				uid_entry->io[UID_STATE_FOREGROUND].fsync,
 				uid_entry->io[UID_STATE_BACKGROUND].fsync);
+			if (seq_has_overflowed(m))
+				return 0;
 		}
-		unlock_uid_by_bkt(bkt);
 	}
 
 	return 0;
