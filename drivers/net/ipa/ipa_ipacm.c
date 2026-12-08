@@ -23,6 +23,7 @@
 #include "ipa_ipacm_header.h"
 #include "ipa_ipacm_rmnet.h"
 #include "ipa_ipacm_rule.h"
+#include "ipa_ipacm_table.h"
 
 #define IPA_IPACM_HW_V4_1	15
 #define IPA_IPACM_EVENT_LIMIT	128
@@ -381,9 +382,8 @@ static long ipa_ipacm_query_props(struct ipa_ipacm *ctx, void __user *arg, bool 
 	return copy_to_user(arg + sizeof(query), props, size) ? -EFAULT : 0;
 }
 
-static int ipa_ipacm_query_endpoint(struct ipa_ipacm *ctx, unsigned long client)
+const struct ipa_endpoint *ipa_ipacm_client_endpoint(struct ipa *ipa, unsigned long client)
 {
-	const struct ipa_endpoint *endpoint;
 	enum ipa_endpoint_name name;
 
 	switch (client) {
@@ -418,13 +418,22 @@ static int ipa_ipacm_query_endpoint(struct ipa_ipacm *ctx, unsigned long client)
 		name = IPA_ENDPOINT_MODEM_COMMAND_TX;
 		break;
 	default:
-		return -EOPNOTSUPP;
+		return ERR_PTR(-EOPNOTSUPP);
 	}
+
+	return ipa->name_map[name];
+}
+
+static int ipa_ipacm_query_endpoint(struct ipa_ipacm *ctx, unsigned long client)
+{
+	const struct ipa_endpoint *endpoint;
 
 	guard(mutex)(&ctx->lock);
 	if (!ctx->ipa)
 		return -ENODEV;
-	endpoint = ctx->ipa->name_map[name];
+	endpoint = ipa_ipacm_client_endpoint(ctx->ipa, client);
+	if (IS_ERR(endpoint))
+		return PTR_ERR(endpoint);
 	return endpoint ? endpoint->endpoint_id : -ENODEV;
 }
 
@@ -464,6 +473,8 @@ static long ipa_ipacm_ioctl_arg(struct file *file, unsigned int cmd, void __user
 	if (!ctx->ipa)
 		return -ENODEV;
 	ret = ipa_ipacm_header_ioctl(ctx->ipa, cmd, (unsigned long)arg, arg, ptr_size);
+	if (ret == -ENOIOCTLCMD)
+		ret = ipa_ipacm_table_ioctl(ctx->ipa, cmd, (unsigned long)arg, arg, ptr_size);
 	return ret == -ENOIOCTLCMD ? -EOPNOTSUPP : ret;
 }
 

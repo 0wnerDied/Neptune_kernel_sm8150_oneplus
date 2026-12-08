@@ -10,8 +10,14 @@
 #define IPA_IPACM_IOCTL_MAGIC		0xcf
 #define IPA_IPACM_ADD_HEADER		0
 #define IPA_IPACM_DEL_HEADER		1
+#define IPA_IPACM_ADD_ROUTE		2
+#define IPA_IPACM_DEL_ROUTE		3
 #define IPA_IPACM_COMMIT_HEADER		_IO(IPA_IPACM_IOCTL_MAGIC, 6)
 #define IPA_IPACM_RESET_HEADER		_IO(IPA_IPACM_IOCTL_MAGIC, 7)
+#define IPA_IPACM_COMMIT_ROUTE		_IOW(IPA_IPACM_IOCTL_MAGIC, 8, __u32)
+#define IPA_IPACM_RESET_ROUTE		_IOW(IPA_IPACM_IOCTL_MAGIC, 9, __u32)
+#define IPA_IPACM_GET_ROUTE_TABLE	13
+#define IPA_IPACM_PUT_ROUTE_TABLE	_IOW(IPA_IPACM_IOCTL_MAGIC, 14, __u32)
 #define IPA_IPACM_COPY_HEADER		15
 #define IPA_IPACM_QUERY_INTERFACE	16
 #define IPA_IPACM_QUERY_TX		17
@@ -20,6 +26,8 @@
 #define IPA_IPACM_PUT_HEADER		_IOW(IPA_IPACM_IOCTL_MAGIC, 20, __u32)
 #define IPA_IPACM_GENERATE_FILTER_EQ	31
 #define IPA_IPACM_QUERY_ENDPOINT	_IOR(IPA_IPACM_IOCTL_MAGIC, 33, __u32)
+#define IPA_IPACM_QUERY_ROUTE_INDEX	34
+#define IPA_IPACM_MODIFY_ROUTE		42
 #define IPA_IPACM_GET_HW_VERSION	45
 #define IPA_IPACM_NAME_MAX		32
 #define IPA_IPACM_HEADER_MAX		128
@@ -153,6 +161,54 @@ struct ipa_ipacm_generate_filter_eq {
 	__u32 ip;
 	struct ipa_ipacm_rule_attrib attrib;
 	struct ipa_ipacm_rule_eq eq;
+};
+
+struct ipa_ipacm_route_rule {
+	__u32 dst;
+	__u32 header;
+	__u32 proc_ctx;
+	struct ipa_ipacm_rule_attrib attrib;
+	__u8 max_priority;
+	__u8 hashable;
+	__u8 retain_header;
+	__u8 coalesce;
+};
+
+struct ipa_ipacm_route_add {
+	struct ipa_ipacm_route_rule rule;
+	__u8 at_rear;
+	__u32 handle;
+	__s32 status;
+};
+
+struct ipa_ipacm_route_modify {
+	struct ipa_ipacm_route_rule rule;
+	__u32 handle;
+	__s32 status;
+};
+
+struct ipa_ipacm_rule_delete {
+	__u32 handle;
+	__s32 status;
+};
+
+struct ipa_ipacm_add_routes {
+	__u8 commit;
+	__u32 ip;
+	char name[IPA_IPACM_NAME_MAX];
+	__u8 count;
+};
+
+struct ipa_ipacm_rule_batch {
+	__u8 commit;
+	__u32 ip;
+	__u8 count;
+};
+
+struct ipa_ipacm_route_table {
+	__u32 ip;
+	char name[IPA_IPACM_NAME_MAX];
+	__u32 id;
 };
 
 struct ipa_ipacm_query_interface {

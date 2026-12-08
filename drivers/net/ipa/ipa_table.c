@@ -226,6 +226,32 @@ static void ipa_table_reset_add(struct gsi_trans *trans, bool filter,
 	ipa_cmd_dma_shared_mem_add(trans, offset, size, addr, true);
 }
 
+static u32 ipa_filter_slot(const struct ipa *ipa, u32 endpoint_id)
+{
+	return hweight64(ipa->filtered & (BIT_ULL(endpoint_id) - 1));
+}
+
+int ipa_table_rule_offset(struct ipa *ipa, bool filter, bool ipv6, u32 id, u32 count)
+{
+	const struct ipa_mem *mem = ipa_table_mem(ipa, filter, false, ipv6);
+	unsigned int slots;
+
+	if (!mem || !mem->size)
+		return -ENODEV;
+	if (filter) {
+		if (id >= BITS_PER_TYPE(ipa->filtered) || !(ipa->filtered & BIT_ULL(id)))
+			return -EINVAL;
+		id = 1 + ipa_filter_slot(ipa, id);
+	} else if (id < ipa->modem_route_count || id >= ipa->route_count) {
+		return -EINVAL;
+	}
+	slots = mem->size / sizeof(__le64);
+	if (!count || id >= slots || count > slots - id)
+		return -EINVAL;
+
+	return mem->offset + id * sizeof(__le64);
+}
+
 /* Reset entries in a single filter table belonging to either the AP or
  * modem to refer to the zero entry.  The memory region supplied will be
  * for the IPv4 and IPv6 non-hashed and hashed filter tables.
@@ -255,7 +281,7 @@ ipa_filter_reset_table(struct ipa *ipa, bool hashed, bool ipv6, bool modem)
 		if (endpoint->ee_id != ee_id)
 			continue;
 
-		ipa_table_reset_add(trans, true, hashed, ipv6, endpoint_id, 1);
+		ipa_table_reset_add(trans, true, hashed, ipv6, ipa_filter_slot(ipa, endpoint_id), 1);
 	}
 
 	gsi_trans_commit_wait(trans);
