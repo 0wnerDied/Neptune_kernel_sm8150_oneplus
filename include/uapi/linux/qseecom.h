@@ -20,6 +20,30 @@ struct qseecom_set_mem {
 	__u32 sb_len;
 };
 
+struct qseecom_register_listener {
+	__u32 listener_id;
+	__s32 ifd_data_fd;
+	__kernel_ulong_t virt_sb_base;
+	__u32 sb_size;
+};
+
+struct qseecom_send_cmd {
+	__kernel_ulong_t cmd_req_buf;
+	__u32 cmd_req_len;
+	__kernel_ulong_t resp_buf;
+	__u32 resp_len;
+};
+
+#define QSEECOM_IOCTL_REGISTER_LISTENER_REQ \
+	_IOWR(QSEECOM_IOC_MAGIC, 1, struct qseecom_register_listener)
+#define QSEECOM_IOCTL_UNREGISTER_LISTENER_REQ \
+	_IO(QSEECOM_IOC_MAGIC, 2)
+#define QSEECOM_IOCTL_SEND_CMD_REQ \
+	_IOWR(QSEECOM_IOC_MAGIC, 3, struct qseecom_send_cmd)
+#define QSEECOM_IOCTL_RECEIVE_REQ \
+	_IO(QSEECOM_IOC_MAGIC, 5)
+#define QSEECOM_IOCTL_SEND_RESP_REQ \
+	_IO(QSEECOM_IOC_MAGIC, 6)
 #define QSEECOM_IOCTL_SET_MEM_PARAM_REQ \
 	_IOWR(QSEECOM_IOC_MAGIC, 8, struct qseecom_set_mem)
 #define QSEECOM_IOCTL_UNLOAD_APP_REQ \
