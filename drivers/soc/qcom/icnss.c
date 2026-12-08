@@ -30,7 +30,6 @@
 #include <linux/sched.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
-#include <linux/ipc_logging.h>
 #include <linux/thread_info.h>
 #include <linux/uaccess.h>
 #include <linux/adc-tm-clients.h>
@@ -53,8 +52,6 @@
 #include "icnss_qmi.h"
 
 #define MAX_PROP_SIZE			32
-#define NUM_LOG_PAGES			10
-#define NUM_LOG_LONG_PAGES		4
 #define ICNSS_MAGIC			0x5abc5abc
 
 #define ICNSS_SERVICE_LOCATION_CLIENT_NAME			"ICNSS-WLAN"
@@ -81,8 +78,6 @@ module_param(quirks, ulong, 0600);
 uint64_t dynamic_feature_mask = ICNSS_DEFAULT_FEATURE_MASK;
 module_param(dynamic_feature_mask, ullong, 0600);
 
-void *icnss_ipc_log_context;
-void *icnss_ipc_log_long_context;
 
 #define ICNSS_EVENT_PENDING			2989
 
@@ -3807,33 +3802,7 @@ static struct platform_driver icnss_driver = {
 	},
 };
 
-static int __init icnss_initialize(void)
-{
-	icnss_ipc_log_context = ipc_log_context_create(NUM_LOG_PAGES,
-						       "icnss", 0);
-	if (!icnss_ipc_log_context)
-		icnss_pr_err("Unable to create log context\n");
-
-	icnss_ipc_log_long_context = ipc_log_context_create(NUM_LOG_LONG_PAGES,
-						       "icnss_long", 0);
-	if (!icnss_ipc_log_long_context)
-		icnss_pr_err("Unable to create log long context\n");
-
-	return platform_driver_register(&icnss_driver);
-}
-
-static void __exit icnss_exit(void)
-{
-	platform_driver_unregister(&icnss_driver);
-	ipc_log_context_destroy(icnss_ipc_log_context);
-	icnss_ipc_log_context = NULL;
-	ipc_log_context_destroy(icnss_ipc_log_long_context);
-	icnss_ipc_log_long_context = NULL;
-}
-
-
-module_init(icnss_initialize);
-module_exit(icnss_exit);
+module_platform_driver(icnss_driver);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION(DEVICE "iCNSS CORE platform driver");

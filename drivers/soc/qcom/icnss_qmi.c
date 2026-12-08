@@ -23,7 +23,6 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/delay.h>
-#include <linux/ipc_logging.h>
 #include <linux/thread_info.h>
 #include <linux/soc/qcom/qmi.h>
 #include <soc/qcom/icnss.h>
