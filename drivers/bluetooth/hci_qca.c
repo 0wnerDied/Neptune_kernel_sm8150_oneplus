@@ -1428,13 +1428,14 @@ static int qca_send_power_pulse(struct hci_uart *hu, bool on)
 	serdev_device_write_flush(hu->serdev);
 	hci_uart_set_flow_control(hu, true);
 	ret = serdev_device_write_buf(hu->serdev, &cmd, sizeof(cmd));
-	if (ret < 0) {
-		bt_dev_err(hu->hdev, "failed to send power pulse %02x", cmd);
-		return ret;
-	}
-
-	serdev_device_wait_until_sent(hu->serdev, timeout);
+	if (ret == sizeof(cmd))
+		serdev_device_wait_until_sent(hu->serdev, timeout);
 	hci_uart_set_flow_control(hu, false);
+
+	if (ret != sizeof(cmd)) {
+		bt_dev_err(hu->hdev, "failed to send power pulse %02x", cmd);
+		return ret < 0 ? ret : -EIO;
+	}
 
 	/* Give to controller time to boot/shutdown */
 	if (on)
