@@ -17,6 +17,7 @@
 #include <linux/iopoll.h>
 #include <linux/irq.h>
 #include <linux/irq_work.h>
+#include <linux/limits.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/panic_notifier.h>
@@ -108,6 +109,13 @@
 
 #define DMA_RX_BUF_SIZE		2048
 
+/* Qualcomm Android UART clock ioctls. */
+#define TIOCPMGET			0x544d
+#define TIOCPMPUT			0x544e
+#define TIOCPMACT			0x544f
+
+#define SM8150_BT_UART_BASE		0xc8c000
+
 static DEFINE_IDA(port_ida);
 
 struct qcom_geni_device_data {
@@ -142,6 +150,7 @@ struct qcom_geni_serial_port {
 	bool setup;
 	unsigned long poll_timeout_us;
 	unsigned long clk_rate;
+	unsigned int clock_votes; /* Protected by the tty port mutex. */
 	void *rx_buf;
 	u32 loopback;
 	bool brk;
@@ -1319,6 +1328,52 @@ static int setup_fifos(struct qcom_geni_serial_port *port)
 }
 
 
+static bool qcom_geni_serial_has_clock_ioctls(struct qcom_geni_serial_port *port)
+{
+	return IS_ENABLED(CONFIG_PM) && !port->dev_data->console &&
+	       port->uport.line == 0 && port->uport.mapbase == SM8150_BT_UART_BASE &&
+	       of_machine_is_compatible("oneplus,guacamole");
+}
+
+static int qcom_geni_serial_ioctl(struct uart_port *uport, unsigned int cmd,
+				  unsigned long arg)
+{
+	struct qcom_geni_serial_port *port = to_dev_port(uport);
+	struct tty_port *tty_port = &uport->state->port;
+	struct device *dev = uport->dev;
+	int ret;
+
+	if (!qcom_geni_serial_has_clock_ioctls(port))
+		return -ENOIOCTLCMD;
+
+	lockdep_assert_held(&tty_port->mutex);
+	if (!tty_port_initialized(tty_port))
+		return -EIO;
+
+	switch (cmd) {
+	case TIOCPMGET:
+		if (port->clock_votes == UINT_MAX)
+			return -EOVERFLOW;
+		if (!port->clock_votes) {
+			ret = pm_runtime_resume_and_get(dev);
+			if (ret < 0)
+				return ret;
+		}
+		port->clock_votes++;
+		return 0;
+	case TIOCPMPUT:
+		if (!port->clock_votes)
+			return -EPERM;
+		if (!--port->clock_votes)
+			pm_runtime_put(dev);
+		return 0;
+	case TIOCPMACT:
+		return !pm_runtime_status_suspended(dev);
+	default:
+		return -ENOIOCTLCMD;
+	}
+}
+
 static void qcom_geni_serial_shutdown(struct uart_port *uport)
 {
 	struct qcom_geni_serial_port *port = to_dev_port(uport);
@@ -1335,6 +1390,10 @@ static void qcom_geni_serial_shutdown(struct uart_port *uport)
 	qcom_geni_serial_cancel_tx_cmd(uport);
 	uart_port_unlock_irq(uport);
 
+	if (port->clock_votes) {
+		port->clock_votes = 0;
+		pm_runtime_put_noidle(uport->dev);
+	}
 	pm_runtime_put_sync(uport->dev);
 }
 
@@ -1859,6 +1918,7 @@ static const struct uart_ops qcom_geni_uart_pops = {
 	.type = qcom_geni_serial_get_type,
 	.set_mctrl = qcom_geni_serial_set_mctrl,
 	.get_mctrl = qcom_geni_serial_get_mctrl,
+	.ioctl = qcom_geni_serial_ioctl,
 };
 
 static int qcom_geni_serial_panic_notifier(struct notifier_block *nb,
@@ -2091,6 +2151,12 @@ static int qcom_geni_serial_suspend(struct device *dev)
 	struct uart_port *uport = &port->uport;
 	struct qcom_geni_private_data *private_data = uport->private_data;
 	int ret;
+
+	if (qcom_geni_serial_has_clock_ioctls(port)) {
+		guard(mutex)(&uport->state->port.mutex);
+		if (port->clock_votes)
+			return -EBUSY;
+	}
 
 	/*
 	 * This is done so we can hit the lowest possible state in suspend
