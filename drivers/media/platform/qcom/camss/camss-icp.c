@@ -15,6 +15,7 @@
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -63,6 +64,44 @@ struct camss_icp {
 	refcount_t users;
 	bool running;
 };
+
+struct camss_icp *camss_icp_get(struct device *consumer)
+{
+	struct platform_device *pdev;
+	struct camss_icp *icp;
+	struct device_node *node;
+
+	node = of_parse_phandle(consumer->of_node, "qcom,icp", 0);
+	if (!node)
+		return NULL;
+
+	if (!of_device_is_compatible(node, "qcom,sm8150-cam-icp")) {
+		of_node_put(node);
+		return ERR_PTR(-EINVAL);
+	}
+
+	pdev = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!pdev)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	device_lock(&pdev->dev);
+	if (!device_is_bound(&pdev->dev))
+		icp = ERR_PTR(-EPROBE_DEFER);
+	else if (!device_link_add(consumer, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
+		icp = ERR_PTR(-ENODEV);
+	else
+		icp = platform_get_drvdata(pdev);
+	device_unlock(&pdev->dev);
+	platform_device_put(pdev);
+
+	return icp;
+}
+
+struct device *camss_icp_dma_device(struct camss_icp *icp)
+{
+	return icp ? icp->dev : NULL;
+}
 
 static int camss_icp_load_elf(const struct firmware *fw, void __iomem *image,
 			      size_t image_size)

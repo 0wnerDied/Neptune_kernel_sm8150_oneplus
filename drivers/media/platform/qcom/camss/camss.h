@@ -164,6 +164,7 @@ struct camss {
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
 	struct camss_camx *camx;
 	struct camss_camx_flash *flash;
+	struct camss_icp *icp;
 #endif
 };
 
@@ -208,9 +209,11 @@ void camss_reg_update(struct camss *camss, int hw_id,
 		      int port_id, bool is_clear);
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+int camss_camx_icp_prepare(struct camss *camss);
 void camss_camx_register(struct camss *camss);
 void camss_camx_unregister(struct camss *camss);
 #else
+static inline int camss_camx_icp_prepare(struct camss *camss) { return 0; }
 static inline void camss_camx_register(struct camss *camss) { }
 static inline void camss_camx_unregister(struct camss *camss) { }
 #endif
