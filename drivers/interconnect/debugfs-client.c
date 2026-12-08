@@ -5,6 +5,8 @@
 #include <linux/debugfs.h>
 #include <linux/interconnect.h>
 #include <linux/platform_device.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
 
 #include "internal.h"
 
@@ -29,6 +31,76 @@ static u32 avg_bw;
 static u32 peak_bw;
 static u32 tag;
 
+static ssize_t icc_debugfs_node_read(struct file *file, char __user *buf,
+				     size_t count, loff_t *ppos)
+{
+	char **node = file->private_data;
+	ssize_t ret;
+	char *snapshot;
+
+	mutex_lock(&debugfs_lock);
+	snapshot = kasprintf(GFP_KERNEL, "%s\n", *node ?: "");
+	mutex_unlock(&debugfs_lock);
+	if (!snapshot)
+		return -ENOMEM;
+
+	ret = simple_read_from_buffer(buf, count, ppos, snapshot, strlen(snapshot));
+	kfree(snapshot);
+	return ret;
+}
+
+static ssize_t icc_debugfs_node_write(struct file *file, const char __user *buf,
+				      size_t count, loff_t *ppos)
+{
+	char **node = file->private_data;
+	loff_t pos = *ppos;
+	char *new, *old;
+	ssize_t ret;
+
+	if (pos < 0 || pos >= PAGE_SIZE)
+		return -EINVAL;
+	if (count >= PAGE_SIZE - pos)
+		return -E2BIG;
+
+	new = kmalloc(pos + count + 1, GFP_KERNEL);
+	if (!new)
+		return -ENOMEM;
+	if (copy_from_user(new + pos, buf, count)) {
+		ret = -EFAULT;
+		goto free_new;
+	}
+	new[pos + count] = '\0';
+
+	mutex_lock(&debugfs_lock);
+	old = *node;
+	if (pos && (!old || pos != strlen(old))) {
+		mutex_unlock(&debugfs_lock);
+		ret = -EINVAL;
+		goto free_new;
+	}
+
+	if (pos)
+		memcpy(new, old, pos);
+	strim(new);
+	*node = new;
+	mutex_unlock(&debugfs_lock);
+
+	kfree(old);
+	return count;
+
+free_new:
+	kfree(new);
+	return ret;
+}
+
+static const struct file_operations icc_debugfs_node_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = icc_debugfs_node_read,
+	.write = icc_debugfs_node_write,
+	.llseek = default_llseek,
+};
+
 struct debugfs_path {
 	const char *src;
 	const char *dst;
@@ -51,29 +123,26 @@ static struct icc_path *get_path(const char *src, const char *dst)
 static int icc_get_set(void *data, u64 val)
 {
 	struct debugfs_path *debugfs_path;
+	const char *src_name, *dst_name;
 	char *src, *dst;
 	int ret = 0;
 
 	mutex_lock(&debugfs_lock);
 
-	rcu_read_lock();
-	src = rcu_dereference(src_node);
-	dst = rcu_dereference(dst_node);
+	src_name = src_node ?: "";
+	dst_name = dst_node ?: "";
 
 	/*
 	 * If we've already looked up a path, then use the existing one instead
 	 * of calling icc_get() again. This allows for updating previous BW
 	 * votes when "get" is written to multiple times for multiple paths.
 	 */
-	cur_path = get_path(src, dst);
-	if (cur_path) {
-		rcu_read_unlock();
+	cur_path = get_path(src_name, dst_name);
+	if (cur_path)
 		goto out;
-	}
 
-	src = kstrdup(src, GFP_ATOMIC);
-	dst = kstrdup(dst, GFP_ATOMIC);
-	rcu_read_unlock();
+	src = kstrdup(src_name, GFP_KERNEL);
+	dst = kstrdup(dst_name, GFP_KERNEL);
 
 	if (!src || !dst) {
 		ret = -ENOMEM;
@@ -102,6 +171,7 @@ static int icc_get_set(void *data, u64 val)
 err_put:
 	icc_put(cur_path);
 err_free:
+	cur_path = ERR_PTR(ret);
 	kfree(src);
 	kfree(dst);
 out:
@@ -152,18 +222,12 @@ int icc_debugfs_client_init(struct dentry *icc_dir)
 		return ret;
 	}
 
-	src_node = kstrdup("", GFP_KERNEL);
-	dst_node = kstrdup("", GFP_KERNEL);
-	if (!src_node || !dst_node) {
-		kfree(dst_node);
-		kfree(src_node);
-		return -ENOMEM;
-	}
-
 	client_dir = debugfs_create_dir("test_client", icc_dir);
 
-	debugfs_create_str("src_node", 0600, client_dir, &src_node);
-	debugfs_create_str("dst_node", 0600, client_dir, &dst_node);
+	debugfs_create_file("src_node", 0600, client_dir, &src_node,
+			    &icc_debugfs_node_fops);
+	debugfs_create_file("dst_node", 0600, client_dir, &dst_node,
+			    &icc_debugfs_node_fops);
 	debugfs_create_file("get", 0200, client_dir, NULL, &icc_get_fops);
 	debugfs_create_u32("avg_bw", 0600, client_dir, &avg_bw);
 	debugfs_create_u32("peak_bw", 0600, client_dir, &peak_bw);
