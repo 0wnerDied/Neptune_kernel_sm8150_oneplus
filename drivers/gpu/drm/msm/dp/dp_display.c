@@ -59,6 +59,7 @@ struct msm_dp_display_private {
 	struct drm_device *drm_dev;
 
 	struct drm_dp_aux *aux;
+	struct phy *phy;
 	struct msm_dp_link    *link;
 	struct msm_dp_panel   *panel;
 	struct msm_dp_ctrl    *ctrl;
@@ -266,6 +267,7 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 {
 	struct drm_connector *connector = dp->msm_dp_display.connector;
 	const struct drm_display_info *info = &connector->display_info;
+	int phy_lanes;
 	int rc = 0;
 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
 	const struct drm_edid *drm_edid = NULL;
@@ -279,6 +281,12 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 	rc = msm_dp_panel_read_link_caps(dp->panel, connector);
 	if (rc)
 		goto end;
+
+	phy_lanes = phy_get_bus_width(dp->phy);
+	if (phy_lanes > 0)
+		dp->panel->link_info.num_lanes = min_t(unsigned int,
+						    dp->panel->link_info.num_lanes,
+						    phy_lanes);
 
 	drm_edid = drm_edid_read_ddc(connector, &dp->aux->ddc);
 	drm_edid_connector_update(connector, drm_edid);
@@ -538,6 +546,7 @@ static int msm_dp_init_sub_modules(struct msm_dp_display_private *dp)
 	phy = devm_phy_get(dev, "dp");
 	if (IS_ERR(phy))
 		return PTR_ERR(phy);
+	dp->phy = phy;
 
 	rc = phy_set_mode_ext(phy, PHY_MODE_DP,
 			      dp->msm_dp_display.is_edp ? PHY_SUBMODE_EDP : PHY_SUBMODE_DP);
@@ -1561,7 +1570,7 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
 		if (hpd_link_status == ISR_HPD_REPLUG_COUNT) {
 			msm_dp_hpd_unplug_handle(dp);
 			msm_dp_hpd_plug_handle(dp);
-		} else if (hpd_link_status == ISR_IRQ_HPD_PULSE_COUNT) {
+		} else if (hpd_link_status == ISR_IRQ_HPD_PULSE_COUNT || READ_ONCE(dp->plugged)) {
 			msm_dp_irq_hpd_handle(dp);
 		} else {
 			msm_dp_hpd_plug_handle(dp);
