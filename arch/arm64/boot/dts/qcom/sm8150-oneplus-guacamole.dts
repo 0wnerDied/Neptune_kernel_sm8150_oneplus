@@ -5,7 +5,9 @@
 
 /dts-v1/;
 
+#include <dt-bindings/clock/qcom,sm8150-camcc.h>
 #include <dt-bindings/iio/qcom,spmi-vadc.h>
+#include <dt-bindings/media/video-interfaces.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
 
@@ -198,6 +200,68 @@
 			regulator-min-microvolt = <912000>;
 			regulator-max-microvolt = <912000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-2 {
+		vreg_l1f_1p104: ldo1 {
+			regulator-min-microvolt = <1000000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
+			/* Keep LDO1 off until its input supply is identified. */
+			status = "disabled";
+		};
+	};
+};
+
+&camss {
+	ports {
+		port@1 {
+			csiphy1_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				data-lanes = <0 1 2>;
+				remote-endpoint = <&imx586_ep>;
+			};
+		};
+	};
+};
+
+&cci0_i2c1 {
+	camera@1a {
+		compatible = "oneplus,guacamole-imx586";
+		reg = <0x1a>;
+
+		clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clock-rates = <19200000>;
+		power-domains = <&camcc TITAN_TOP_GDSC>;
+
+		vana-supply = <&vreg_bob>;
+		vdig-supply = <&vreg_l1f_1p104>;
+		vif-supply = <&vreg_l1c_1p8>;
+
+		reset-gpios = <&tlmm 30 GPIO_ACTIVE_LOW>;
+		vana-enable-gpios = <&tlmm 11 GPIO_ACTIVE_HIGH>;
+		vana2-enable-gpios = <&tlmm 29 GPIO_ACTIVE_HIGH>;
+		power-enable-gpios = <&pm8150l_gpios 1 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-0 = <&imx586_mclk>, <&imx586_control>, <&imx586_pvdd>;
+		pinctrl-names = "default";
+
+		orientation = <1>;
+		rotation = <90>;
+
+		status = "disabled";
+
+		port {
+			imx586_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				data-lanes = <0 1 2>;
+				link-frequencies = /bits/ 64 <842400000>;
+				remote-endpoint = <&csiphy1_ep>;
+			};
 		};
 	};
 };
@@ -434,6 +498,14 @@
 };
 
 &pm8150l_gpios {
+	imx586_pvdd: imx586-pvdd-state {
+		pins = "gpio1";
+		function = "normal";
+		power-source = <0>;
+		input-disable;
+		output-low;
+	};
+
 	popup_control: popup-control-state {
 		pins = "gpio8", "gpio11";
 		function = "normal";
@@ -588,6 +660,20 @@
 		drive-strength = <2>;
 		bias-disable;
 		output-disable;
+	};
+
+	imx586_control: imx586-control-state {
+		pins = "gpio11", "gpio29", "gpio30";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	imx586_mclk: imx586-mclk-state {
+		pins = "gpio14";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
 	};
 
 	nfc_default_state: nfc-default-state {
