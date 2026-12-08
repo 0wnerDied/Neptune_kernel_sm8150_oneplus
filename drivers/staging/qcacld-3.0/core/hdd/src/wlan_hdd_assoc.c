@@ -2402,7 +2402,9 @@ QDF_STATUS hdd_roam_register_sta(struct hdd_adapter *adapter,
 /**
  * hdd_send_roamed_ind() - send roamed indication to cfg80211
  * @dev: network device
- * @bss: cfg80211 roamed bss pointer
+ * @bss: cfg80211 roamed BSS reference
+ * @bssid: BSSID of the new AP
+ * @chan: channel of the new AP
  * @req_ie: IEs used in reassociation request
  * @req_ie_len: Length of the @req_ie
  * @resp_ie: IEs received in successful reassociation response
@@ -2410,33 +2412,24 @@ QDF_STATUS hdd_roam_register_sta(struct hdd_adapter *adapter,
  *
  * Return: none
  */
-#if defined CFG80211_ROAMED_API_UNIFIED || \
-	(LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0))
 static void hdd_send_roamed_ind(struct net_device *dev,
-				struct cfg80211_bss *bss, const uint8_t *req_ie,
-				size_t req_ie_len, const uint8_t *resp_ie,
-				size_t resp_ie_len)
+				struct cfg80211_bss *bss,
+				const u8 *bssid, struct ieee80211_channel *chan,
+				const u8 *req_ie, size_t req_ie_len,
+				const u8 *resp_ie, size_t resp_ie_len)
 {
-	struct cfg80211_roam_info info = {0};
+	struct cfg80211_roam_info info = {
+		.links[0].bss = bss,
+		.links[0].bssid = bssid,
+		.links[0].channel = chan,
+		.req_ie = req_ie,
+		.req_ie_len = req_ie_len,
+		.resp_ie = resp_ie,
+		.resp_ie_len = resp_ie_len,
+	};
 
-	info.bss = bss;
-	info.req_ie = req_ie;
-	info.req_ie_len = req_ie_len;
-	info.resp_ie = resp_ie;
-	info.resp_ie_len = resp_ie_len;
 	cfg80211_roamed(dev, &info, GFP_KERNEL);
 }
-#else
-static inline void hdd_send_roamed_ind(struct net_device *dev,
-				       struct cfg80211_bss *bss,
-				       const uint8_t *req_ie, size_t req_ie_len,
-				       const uint8_t *resp_ie,
-				       size_t resp_ie_len)
-{
-	cfg80211_roamed_bss(dev, bss, req_ie, req_ie_len, resp_ie, resp_ie_len,
-			    GFP_KERNEL);
-}
-#endif
 
 #if defined(WLAN_FEATURE_ROAM_OFFLOAD)
 #if defined(WLAN_FEATURE_FILS_SK)
@@ -2503,14 +2496,15 @@ static void hdd_roam_decr_conn_count(struct hdd_adapter *adapter,
  * @dev: pointer to net device
  * @adapter: pointer to adapter
  * @roam_info: pointer to roam info
- * @reqRsnIe: pointer to RSN Information element
- * @reqRsnLength: length of RSN IE
+ * @req_rsn_ie: pointer to RSN Information element
+ * @req_rsn_len: length of RSN IE
  *
  * Return: none
  */
 static void hdd_send_re_assoc_event(struct net_device *dev,
-	struct hdd_adapter *adapter, struct csr_roam_info *roam_info,
-	uint8_t *reqRsnIe, uint32_t reqRsnLength)
+				    struct hdd_adapter *adapter,
+				    struct csr_roam_info *roam_info,
+				    const u8 *req_rsn_ie, u32 req_rsn_len)
 {
 	unsigned int len = 0;
 	u8 *assoc_rsp = NULL;
@@ -2612,16 +2606,16 @@ static void hdd_send_re_assoc_event(struct net_device *dev,
 	buf_ptr = final_req_ie;
 	qdf_mem_copy(buf_ptr, buf_ssid_ie, ssid_ie_len);
 	buf_ptr += ssid_ie_len;
-	qdf_mem_copy(buf_ptr, reqRsnIe, reqRsnLength);
+	qdf_mem_copy(buf_ptr, req_rsn_ie, req_rsn_len);
 	qdf_mem_copy(rsp_rsn_ie, assoc_rsp, len);
-	qdf_mem_zero(final_req_ie + (ssid_ie_len + reqRsnLength),
-		IW_GENERIC_IE_MAX - (ssid_ie_len + reqRsnLength));
+	qdf_mem_zero(final_req_ie + ssid_ie_len + req_rsn_len,
+		     IW_GENERIC_IE_MAX - ssid_ie_len - req_rsn_len);
 	hdd_debug("Req RSN IE:");
 	QDF_TRACE_HEX_DUMP(QDF_MODULE_ID_HDD, QDF_TRACE_LEVEL_DEBUG,
-			   final_req_ie, (ssid_ie_len + reqRsnLength));
-	hdd_send_roamed_ind(dev, bss, final_req_ie,
-			    (ssid_ie_len + reqRsnLength), rsp_rsn_ie,
-			    rsp_rsn_lemgth);
+			   final_req_ie, (ssid_ie_len + req_rsn_len));
+	hdd_send_roamed_ind(dev, bss, roam_info->bssid.bytes, chan,
+			    final_req_ie, ssid_ie_len + req_rsn_len,
+			    rsp_rsn_ie, rsp_rsn_lemgth);
 
 	qdf_mem_copy(assoc_req_ies,
 		(u8 *)roam_info->pbFrames + roam_info->nBeaconLength,
@@ -3512,6 +3506,8 @@ hdd_association_completion_handler(struct hdd_adapter *adapter,
 						hdd_send_roamed_ind(
 								dev,
 								roam_bss,
+								roam_info->bssid.bytes,
+								chan,
 								assoc_req,
 								assoc_req_len,
 								assoc_rsp,
