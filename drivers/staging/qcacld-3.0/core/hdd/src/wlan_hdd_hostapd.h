@@ -222,7 +222,7 @@ QDF_STATUS hdd_set_sap_ht2040_mode(struct hdd_adapter *adapter,
 #endif
 
 int wlan_hdd_cfg80211_stop_ap(struct wiphy *wiphy,
-			      struct net_device *dev);
+			      struct net_device *dev, unsigned int link_id);
 
 int wlan_hdd_cfg80211_start_ap(struct wiphy *wiphy,
 			       struct net_device *dev,
@@ -230,7 +230,7 @@ int wlan_hdd_cfg80211_start_ap(struct wiphy *wiphy,
 
 int wlan_hdd_cfg80211_change_beacon(struct wiphy *wiphy,
 				    struct net_device *dev,
-				    struct cfg80211_beacon_data *params);
+				    struct cfg80211_ap_update *params);
 
 /**
  * hdd_is_peer_associated - is peer connected to softap
