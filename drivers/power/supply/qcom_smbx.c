@@ -307,6 +307,10 @@
 #define ICL_STATUS					0x607
 #define SMB5_AICL_ICL_STATUS				0x108
 #define SMB5_POWER_PATH_STATUS				0x10B
+#define SMB5_BATTERY_CHARGER_STATUS_5			0x0B
+#define SMB5_CHARGE_ENABLED_MASK			GENMASK(2, 0)
+#define SMB5_CHARGING_PAUSE_CMD				0x43
+#define SMB5_CHARGING_PAUSE_BIT				BIT(0)
 #define INPUT_CURRENT_LIMIT_MASK			GENMASK(7, 0)
 
 #define POWER_PATH_STATUS				0x60B
@@ -780,7 +784,7 @@ static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static irqreturn_t smb_handle_usb_icl_change(int irq, void *data)
+static irqreturn_t smb_handle_supply_change(int irq, void *data)
 {
 	struct smb_chip *chip = data;
 
@@ -1110,11 +1114,77 @@ static const enum power_supply_property smb5_battery_properties[] = {
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
 };
 
+/* SMB5 uses a different charge-state encoding from SMB2. */
+enum smb5_charge_state {
+	SMB5_INHIBIT_CHARGE = 0,
+	SMB5_TRICKLE_CHARGE,
+	SMB5_PRE_CHARGE,
+	SMB5_FULLON_CHARGE,
+	SMB5_TAPER_CHARGE,
+	SMB5_TERMINATE_CHARGE,
+	SMB5_PAUSE_CHARGE,
+	SMB5_DISABLE_CHARGE,
+};
+
+static int smb5_get_battery_status(struct smb_chip *chip, int *val)
+{
+	unsigned int state, reg;
+	int online, ret;
+
+	ret = smb_get_prop_usb_online(chip, &online);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_1,
+			  &state);
+	if (ret)
+		return ret;
+	state &= BATTERY_CHARGER_STATUS_MASK;
+
+	if (online) {
+		ret = regmap_read(chip->regmap, chip->base + SMB5_CHARGING_PAUSE_CMD,
+				  &reg);
+		if (ret)
+			return ret;
+		if (reg & SMB5_CHARGING_PAUSE_BIT) {
+			*val = POWER_SUPPLY_STATUS_CHARGING;
+			return 0;
+		}
+	}
+
+	if (state == SMB5_TERMINATE_CHARGE || state == SMB5_INHIBIT_CHARGE) {
+		*val = POWER_SUPPLY_STATUS_FULL;
+		return 0;
+	}
+
+	if (!online) {
+		*val = POWER_SUPPLY_STATUS_DISCHARGING;
+		return 0;
+	}
+
+	if (state == SMB5_PAUSE_CHARGE || state == SMB5_DISABLE_CHARGE) {
+		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		return 0;
+	}
+
+	ret = regmap_read(chip->regmap, chip->base + SMB5_BATTERY_CHARGER_STATUS_5,
+			  &reg);
+	if (ret)
+		return ret;
+
+	*val = reg & SMB5_CHARGE_ENABLED_MASK ? POWER_SUPPLY_STATUS_CHARGING :
+						       POWER_SUPPLY_STATUS_NOT_CHARGING;
+	return 0;
+}
+
 static int smb5_get_battery_property(struct power_supply *psy,
 				     enum power_supply_property prop,
 				     union power_supply_propval *val)
 {
 	struct smb_chip *chip = power_supply_get_drvdata(psy);
+
+	if (prop == POWER_SUPPLY_PROP_STATUS)
+		return smb5_get_battery_status(chip, &val->intval);
 
 	return power_supply_get_property(chip->fuel_gauge, prop, val);
 }
@@ -1226,12 +1296,21 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 			return ret;
 	}
 
-	ret = smb_init_irq(chip, &chip->cable_irq, "usb-plugin", smb_handle_usb_icl_change);
+	ret = smb_init_irq(chip, &chip->cable_irq, "usb-plugin", smb_handle_supply_change);
 	if (ret)
 		return ret;
-	ret = smb_init_irq(chip, NULL, "usbin-icl-change", smb_handle_usb_icl_change);
+	ret = smb_init_irq(chip, NULL, "usbin-icl-change", smb_handle_supply_change);
 	if (ret)
 		return ret;
+
+	if (device_property_match_string(chip->dev, "interrupt-names",
+					 "chg-state-change") >= 0) {
+		ret = smb_init_irq(chip, NULL, "chg-state-change",
+				   smb_handle_supply_change);
+		if (ret)
+			return ret;
+	}
+
 	ret = devm_device_init_wakeup(chip->dev);
 	if (ret)
 		return ret;
@@ -1372,7 +1451,7 @@ skip_float_voltage:
 		return rc;
 
 	rc = smb_init_irq(chip, &irq, "usbin-icl-change",
-			   smb_handle_usb_icl_change);
+			   smb_handle_supply_change);
 	if (rc < 0)
 		return rc;
 	rc = smb_init_irq(chip, &irq, "wdog-bark", smb_handle_wdog_bark);
