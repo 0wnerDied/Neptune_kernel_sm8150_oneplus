@@ -5,3 +5,33 @@ comment "Qualcomm media platform drivers"
 source "drivers/media/platform/qcom/camss/Kconfig"
 source "drivers/media/platform/qcom/iris/Kconfig"
 source "drivers/media/platform/qcom/venus/Kconfig"
+
+config VIDEO_QCOM_ONEPLUS_POPUP
+	tristate "OnePlus motorized pop-up camera driver"
+	depends on OF && GPIOLIB && IIO && INPUT && PINCTRL && PWM
+	help
+	  Control the front camera motor and use two Hall sensors to
+	  confirm endpoints after the factory calibration is loaded.
+
+	  To compile this driver as a module, choose M here. The module
+	  will be called oneplus-camera-popup.
+
+config VIDEO_QCOM_CAM_SYNC
+	bool "Qualcomm legacy camera fence synchronization"
+	depends on VIDEO_DEV && MEDIA_CONTROLLER
+	select DMA_SHARED_BUFFER
+	help
+	  Provide the Qualcomm CamX legacy camera synchronization device
+	  used by SM8150 Android userspace. The legacy media graph exposes
+	  a V4L2 node that creates per-open fence handles and reports
+	  completion through V4L2 events.
+
+config VIDEO_QCOM_CAM_REQ_MGR_MEM
+	bool "Qualcomm legacy camera request buffer management"
+	depends on IOMMU_API && DMABUF_HEAPS_SYSTEM=y
+	select GENERIC_ALLOCATOR
+	help
+	  Build the memory backend for the Qualcomm SM8150 camera request
+	  manager. This connects CamX buffer handles to DMA-BUFs mapped by
+	  the native camera producer's DMA devices. A producer must supply
+	  its live IOMMU contexts to open this interface.
