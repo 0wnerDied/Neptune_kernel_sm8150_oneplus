@@ -45,7 +45,6 @@
 #include <linux/sysfs.h>
 #include <soc/qcom/memory_dump.h>
 #include <soc/qcom/icnss.h>
-#include <soc/qcom/secure_buffer.h>
 #include <soc/qcom/subsystem_notif.h>
 #include <soc/qcom/subsystem_restart.h>
 #include <soc/qcom/service-locator.h>
@@ -94,39 +93,6 @@ void *icnss_ipc_log_long_context;
 #define ICNSS_EVENT_SYNC_UNINTERRUPTIBLE	(ICNSS_EVENT_UNINTERRUPTIBLE | \
 						 ICNSS_EVENT_SYNC)
 
-struct icnss_msa_perm_list_t msa_perm_secure_list[ICNSS_MSA_PERM_MAX] = {
-	[ICNSS_MSA_PERM_HLOS_ALL] = {
-		.vmids = {VMID_HLOS},
-		.perms = {PERM_READ | PERM_WRITE | PERM_EXEC},
-		.nelems = 1,
-	},
-
-	[ICNSS_MSA_PERM_WLAN_HW_RW] = {
-		.vmids = {VMID_MSS_MSA, VMID_WLAN},
-		.perms = {PERM_READ | PERM_WRITE,
-			PERM_READ | PERM_WRITE},
-		.nelems = 2,
-	},
-
-};
-
-struct icnss_msa_perm_list_t msa_perm_list[ICNSS_MSA_PERM_MAX] = {
-	[ICNSS_MSA_PERM_HLOS_ALL] = {
-		.vmids = {VMID_HLOS},
-		.perms = {PERM_READ | PERM_WRITE | PERM_EXEC},
-		.nelems = 1,
-	},
-
-	[ICNSS_MSA_PERM_WLAN_HW_RW] = {
-		.vmids = {VMID_MSS_MSA, VMID_WLAN, VMID_WLAN_CE},
-		.perms = {PERM_READ | PERM_WRITE,
-			PERM_READ | PERM_WRITE,
-			PERM_READ | PERM_WRITE},
-		.nelems = 3,
-	},
-
-};
-
 static struct icnss_vreg_info icnss_vreg_info[] = {
 	{NULL, "vdd-cx-mx", 752000, 752000, 0, 0, false},
 	{NULL, "vdd-1.8-xo", 1800000, 1800000, 0, 0, false},
@@ -169,90 +135,38 @@ static ssize_t icnss_sysfs_store(struct kobject *kobj,
 static struct kobj_attribute icnss_sysfs_attribute =
 __ATTR(shutdown, 0660, NULL, icnss_sysfs_store);
 
-static int icnss_assign_msa_perm(struct icnss_mem_region_info
-				 *mem_region, enum icnss_msa_perm new_perm)
-{
-	int ret = 0;
-	phys_addr_t addr;
-	u32 size;
-	u32 i = 0;
-	u32 source_vmids[ICNSS_MAX_VMIDS] = {0};
-	u32 source_nelems;
-	u32 dest_vmids[ICNSS_MAX_VMIDS] = {0};
-	u32 dest_perms[ICNSS_MAX_VMIDS] = {0};
-	u32 dest_nelems;
-	enum icnss_msa_perm cur_perm = mem_region->perm;
-	struct icnss_msa_perm_list_t *new_perm_list, *old_perm_list;
-
-	if (penv && penv->is_hyp_disabled) {
-		icnss_pr_err("hyperviser disabled");
-		return 0;
-	}
-
-	addr = mem_region->reg_addr;
-	size = mem_region->size;
-
-	if (mem_region->secure_flag) {
-		new_perm_list = &msa_perm_secure_list[new_perm];
-		old_perm_list = &msa_perm_secure_list[cur_perm];
-	} else {
-		new_perm_list = &msa_perm_list[new_perm];
-		old_perm_list = &msa_perm_list[cur_perm];
-	}
-
-	source_nelems = old_perm_list->nelems;
-	dest_nelems = new_perm_list->nelems;
-
-	for (i = 0; i < source_nelems; ++i)
-		source_vmids[i] = old_perm_list->vmids[i];
-
-	for (i = 0; i < dest_nelems; ++i) {
-		dest_vmids[i] = new_perm_list->vmids[i];
-		dest_perms[i] = new_perm_list->perms[i];
-	}
-
-	ret = hyp_assign_phys(addr, size, source_vmids, source_nelems,
-			      dest_vmids, dest_perms, dest_nelems);
-	if (ret) {
-		icnss_pr_err("Hyperviser map failed for PA=%pa size=%u err=%d\n",
-			     &addr, size, ret);
-		goto out;
-	}
-
-	icnss_pr_dbg("Hypervisor map for source_nelems=%d, source[0]=%x, source[1]=%x, source[2]=%x, source[3]=%x, dest_nelems=%d, dest[0]=%x, dest[1]=%x, dest[2]=%x, dest[3]=%x\n",
-		     source_nelems, source_vmids[0], source_vmids[1],
-		     source_vmids[2], source_vmids[3], dest_nelems,
-		     dest_vmids[0], dest_vmids[1], dest_vmids[2],
-		     dest_vmids[3]);
-out:
-	return ret;
-}
-
 static int icnss_assign_msa_perm_all(struct icnss_priv *priv,
 				     enum icnss_msa_perm new_perm)
 {
-	int ret;
-	int i;
-	enum icnss_msa_perm old_perm;
+	enum icnss_msa_perm old_perm[ARRAY_SIZE(priv->mem_region)];
+	int ret, i;
 
-	if (priv->nr_mem_region > WLFW_MAX_NUM_MEMORY_REGIONS) {
+	if (priv->nr_mem_region > ARRAY_SIZE(priv->mem_region)) {
 		icnss_pr_err("Invalid memory region len %d\n",
 			     priv->nr_mem_region);
 		return -EINVAL;
 	}
 
+	if (priv->is_hyp_disabled)
+		return 0;
+
 	for (i = 0; i < priv->nr_mem_region; i++) {
-		old_perm = priv->mem_region[i].perm;
-		ret = icnss_assign_msa_perm(&priv->mem_region[i], new_perm);
+		old_perm[i] = priv->mem_region[i].perm;
+		ret = icnss_msa_assign_region(&priv->mem_region[i], new_perm);
 		if (ret)
-			goto err_unmap;
-		priv->mem_region[i].perm = new_perm;
+			goto rollback;
 	}
+
 	return 0;
 
-err_unmap:
-	for (i--; i >= 0; i--)
-		icnss_assign_msa_perm(&priv->mem_region[i], old_perm);
+rollback:
+	icnss_pr_err("Failed to assign MSA region %d: %d\n", i, ret);
+	while (i--) {
+		int err = icnss_msa_assign_region(&priv->mem_region[i], old_perm[i]);
+
+		if (err)
+			icnss_pr_err("Failed to restore MSA region %d: %d\n", i, err);
+	}
 
 	return ret;
 }

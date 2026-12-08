@@ -17,6 +17,7 @@
 #include <linux/iio/consumer.h>
 #include <linux/kobject.h>
 #include <linux/esoc_client.h>
+#include "icnss_msa.h"
 
 #define icnss_ipc_log_string(_x...) do {				\
 	if (icnss_ipc_log_context)					\
@@ -284,27 +285,6 @@ struct wlfw_rf_board_info {
 struct wlfw_fw_version_info {
 	uint32_t fw_version;
 	char fw_build_timestamp[WLFW_MAX_TIMESTAMP_LEN + 1];
-};
-
-enum icnss_msa_perm {
-	ICNSS_MSA_PERM_HLOS_ALL = 0,
-	ICNSS_MSA_PERM_WLAN_HW_RW = 1,
-	ICNSS_MSA_PERM_MAX,
-};
-
-#define ICNSS_MAX_VMIDS     4
-
-struct icnss_mem_region_info {
-	uint64_t reg_addr;
-	uint32_t size;
-	uint8_t secure_flag;
-	enum icnss_msa_perm perm;
-};
-
-struct icnss_msa_perm_list_t {
-	int vmids[ICNSS_MAX_VMIDS];
-	int perms[ICNSS_MAX_VMIDS];
-	int nelems;
 };
 
 struct icnss_priv {
