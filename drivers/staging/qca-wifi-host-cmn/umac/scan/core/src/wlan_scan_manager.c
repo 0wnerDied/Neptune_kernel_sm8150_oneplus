@@ -146,7 +146,6 @@ static void scm_scan_post_event(struct wlan_objmgr_vdev *vdev,
 	uint32_t i = 0;
 	struct wlan_scan_obj *scan;
 	struct pdev_scan_ev_handler *pdev_ev_handler;
-	struct cb_handler *cb_handlers;
 	struct scan_requester_info *requesters;
 	struct scan_event_listeners *listeners;
 
@@ -162,7 +161,6 @@ static void scm_scan_post_event(struct wlan_objmgr_vdev *vdev,
 	pdev_ev_handler = wlan_vdev_get_pdev_scan_ev_handlers(vdev);
 	if (!pdev_ev_handler)
 		return;
-	cb_handlers = &(pdev_ev_handler->cb_handlers[0]);
 	requesters = scan->requesters;
 
 	listeners = qdf_mem_malloc_atomic(sizeof(*listeners));
@@ -283,7 +281,7 @@ scm_activate_scan_request(struct scan_start_request *req)
 static QDF_STATUS
 scm_cancel_scan_request(struct scan_start_request *req)
 {
-	struct scan_cancel_request cancel_req = {0, };
+	struct scan_cancel_request cancel_req = {};
 	QDF_STATUS status;
 
 	cancel_req.vdev = req->vdev;
@@ -1783,7 +1781,7 @@ scm_scan_event_handler(struct scheduler_msg *msg)
 	case SCAN_EVENT_TYPE_COMPLETED:
 		if (event->reason == SCAN_REASON_COMPLETED)
 			scm_11d_decide_country_code(vdev);
-		/* fall through to release the command */
+		fallthrough;
 	case SCAN_EVENT_TYPE_START_FAILED:
 	case SCAN_EVENT_TYPE_DEQUEUED:
 		scm_release_serialization_command(vdev, event->scan_id);
