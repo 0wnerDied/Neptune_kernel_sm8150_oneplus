@@ -502,7 +502,7 @@ QDF_STATUS qdf_mc_timer_destroy(qdf_mc_timer_t *timer)
 
 	case QDF_TIMER_STATE_RUNNING:
 		/* Stop the timer first */
-		del_timer(&(timer->platform_info.timer));
+		timer_delete(&timer->platform_info.timer);
 		v_status = QDF_STATUS_SUCCESS;
 		break;
 	case QDF_TIMER_STATE_STOPPED:
@@ -589,7 +589,7 @@ QDF_STATUS qdf_mc_timer_destroy(qdf_mc_timer_t *timer)
 
 	case QDF_TIMER_STATE_RUNNING:
 		/* Stop the timer first */
-		del_timer(&(timer->platform_info.timer));
+		timer_delete(&timer->platform_info.timer);
 		v_status = QDF_STATUS_SUCCESS;
 		break;
 
@@ -749,7 +749,7 @@ QDF_STATUS qdf_mc_timer_stop(qdf_mc_timer_t *timer)
 
 	qdf_spin_unlock_irqrestore(&timer->platform_info.spinlock);
 
-	del_timer(&(timer->platform_info.timer));
+	timer_delete(&timer->platform_info.timer);
 
 	qdf_spin_lock_irqsave(&timer->platform_info.spinlock);
 	timer->state = QDF_TIMER_STATE_STOPPED;
@@ -791,7 +791,7 @@ QDF_STATUS qdf_mc_timer_stop_sync(qdf_mc_timer_t *timer)
 	timer->state = QDF_TIMER_STATE_STOPPED;
 
 	qdf_spin_unlock_irqrestore(&timer->platform_info.spinlock);
-	del_timer_sync(&(timer->platform_info.timer));
+	timer_delete_sync(&timer->platform_info.timer);
 
 	qdf_try_allowing_sleep(timer->type);
 
@@ -856,12 +856,12 @@ qdf_export_symbol(qdf_get_monotonic_boottime_ns);
 qdf_time_t qdf_get_time_of_the_day_ms(void)
 {
 	struct timespec64 tv;
-	qdf_time_t local_time;
+	time64_t local_time;
 	struct rtc_time tm;
 
 	ktime_get_real_ts64(&tv);
-	local_time = (qdf_time_t)(tv.tv_sec - (sys_tz.tz_minuteswest * 60));
-	rtc_time_to_tm(local_time, &tm);
+	local_time = tv.tv_sec - (sys_tz.tz_minuteswest * 60);
+	rtc_time64_to_tm(local_time, &tm);
 
 	return (tm.tm_hour * 60 * 60 * 1000) +
 		(tm.tm_min * 60 * 1000) + (tm.tm_sec * 1000) +
@@ -906,13 +906,13 @@ void qdf_get_time_of_the_day_in_hr_min_sec_usec(char *tbuf, int len)
 {
 	struct timespec64 tv;
 	struct rtc_time tm;
-	unsigned long local_time;
+	time64_t local_time;
 
 	/* Format the Log time R#: [hr:min:sec.microsec] */
 	ktime_get_real_ts64(&tv);
 	/* Convert rtc to local time */
-	local_time = (u32)(tv.tv_sec - (sys_tz.tz_minuteswest * 60));
-	rtc_time_to_tm(local_time, &tm);
+	local_time = tv.tv_sec - (sys_tz.tz_minuteswest * 60);
+	rtc_time64_to_tm(local_time, &tm);
 	scnprintf(tbuf, len,
 		  "[%02d:%02d:%02d.%06lu]",
 		  tm.tm_hour, tm.tm_min, tm.tm_sec, tv.tv_nsec / 1000);
