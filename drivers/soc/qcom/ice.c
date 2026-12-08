@@ -324,10 +324,16 @@ int qcom_ice_resume(struct qcom_ice *ice)
 	err = clk_prepare_enable(ice->iface_clk);
 	if (err) {
 		dev_err(dev, "Failed to enable iface clock: %d\n", err);
+		clk_disable_unprepare(ice->core_clk);
 		return err;
 	}
+
 	qcom_ice_hwkm_init(ice);
-	return qcom_ice_wait_bist_status(ice);
+	err = qcom_ice_wait_bist_status(ice);
+	if (err)
+		qcom_ice_suspend(ice);
+
+	return err;
 }
 EXPORT_SYMBOL_GPL(qcom_ice_resume);
 
@@ -771,7 +777,7 @@ static void qcom_ice_remove(struct platform_device *pdev)
 
 static const struct of_device_id qcom_ice_of_match_table[] = {
 	{ .compatible = "qcom,inline-crypto-engine" },
-	{ },
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, qcom_ice_of_match_table);
 
