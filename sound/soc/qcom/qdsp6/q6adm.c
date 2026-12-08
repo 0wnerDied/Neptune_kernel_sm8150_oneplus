@@ -34,6 +34,7 @@
 #define ADM_CMDRSP_SHARED_MEM_MAP_REGIONS	0x00010323
 #define ADM_CMD_SHARED_MEM_UNMAP_REGIONS	0x00010324
 #define ADM_CMD_SET_PP_PARAMS_V5	0x00010328
+#define ADM_CMD_ADD_TOPOLOGIES		0x00010335
 #define ADM_CMD_SET_PP_PARAMS_V6	0x0001035d
 #define ADM_CAL_TOKEN			BIT(31)
 #define ADM_MEMORY_MAP_SHMEM8_4K_POOL	3
@@ -81,11 +82,12 @@ struct q6adm_mapped_buffer {
 	u32 size;
 };
 
-struct q6adm_audproc_calibration {
+struct q6adm_calibration_slot {
 	struct list_head node;
 	struct q6adm_mapped_buffer buffer;
 	struct q6adm_audproc_key key;
 	enum q6adm_cal_param_format format;
+	enum q6adm_calibration_type type;
 	u32 slot;
 	u32 size;
 	u64 generation;
@@ -128,8 +130,10 @@ struct q6adm {
 	wait_queue_head_t matrix_map_wait;
 	struct device *dma_dev;
 	struct q6adm_mapped_buffer topology;
+	u32 pending_topology_size;
 	struct list_head device_topologies;
-	struct list_head audproc;
+	struct list_head cal_slots;
+	bool instance_id_supported;
 	u64 audproc_generation;
 	struct q6adm_calibration_reply cal_reply;
 	spinlock_t cal_lock; /* Protects only the APR calibration reply. */
@@ -449,8 +453,6 @@ int q6adm_map_custom_topology(struct device *dev, struct dma_buf *dmabuf)
 {
 	struct q6adm *adm;
 
-	if (dmabuf->size != SZ_4K)
-		return -EINVAL;
 	guard(device)(dev);
 	if (dev->driver != &qcom_q6adm_driver.driver || !device_is_bound(dev))
 		return -ENODEV;
@@ -459,6 +461,34 @@ int q6adm_map_custom_topology(struct device *dev, struct dma_buf *dmabuf)
 	return q6adm_map_calibration_buffer(adm, dmabuf, &adm->topology);
 }
 EXPORT_SYMBOL_GPL(q6adm_map_custom_topology);
+
+/**
+ * q6adm_set_custom_topology() - Publish a populated legacy topology buffer
+ * @dev: native Q6ADM APR service device held by the caller
+ * @size: number of synchronized bytes available in the mapped buffer
+ *
+ * The next COPP open submits the topology before creating the device path.
+ * Return: zero on success or a negative errno.
+ */
+int q6adm_set_custom_topology(struct device *dev, u32 size)
+{
+	struct q6adm *adm;
+
+	if (!IS_ALIGNED(size, sizeof(u32)))
+		return -EINVAL;
+	guard(device)(dev);
+	if (dev->driver != &qcom_q6adm_driver.driver || !device_is_bound(dev))
+		return -ENODEV;
+	adm = dev_get_drvdata(dev);
+	guard(mutex)(&adm->lock);
+	if (!adm->topology.lease)
+		return -ENOENT;
+	if (size > adm->topology.size)
+		return -EMSGSIZE;
+	adm->pending_topology_size = size;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6adm_set_custom_topology);
 
 /**
  * q6adm_unmap_custom_topology() - Release the startup topology mapping
@@ -476,41 +506,47 @@ int q6adm_unmap_custom_topology(struct device *dev)
 		return -ENODEV;
 	adm = dev_get_drvdata(dev);
 	guard(mutex)(&adm->lock);
+	adm->pending_topology_size = 0;
 	return q6adm_unmap_calibration_buffer(adm, &adm->topology);
 }
 EXPORT_SYMBOL_GPL(q6adm_unmap_custom_topology);
 
-static struct q6adm_audproc_calibration *q6adm_audproc_by_slot(struct q6adm *adm, u32 slot)
+static struct q6adm_calibration_slot *q6adm_cal_slot(struct q6adm *adm,
+					      enum q6adm_calibration_type type, u32 slot)
 {
-	struct q6adm_audproc_calibration *cal;
+	struct q6adm_calibration_slot *cal;
 
 	lockdep_assert_held(&adm->lock);
-	list_for_each_entry(cal, &adm->audproc, node)
-		if (cal->slot == slot)
+	list_for_each_entry(cal, &adm->cal_slots, node)
+		if (cal->type == type && cal->slot == slot)
 			return cal;
 	return NULL;
 }
 
 /**
- * q6adm_map_audproc() - Map an ADM audproc allocation
+ * q6adm_map_cal_slot() - Map an ADM calibration allocation
  * @dev: native Q6ADM APR service device, held by the caller
+ * @type: ADM calibration type
  * @slot: calibration buffer number from the loader
  * @dmabuf: borrowed calibration buffer, before it is populated
  *
  * Return: zero on success or a negative errno.
  */
-int q6adm_map_audproc(struct device *dev, u32 slot, struct dma_buf *dmabuf)
+int q6adm_map_cal_slot(struct device *dev, enum q6adm_calibration_type type, u32 slot,
+		     struct dma_buf *dmabuf)
 {
-	struct q6adm_audproc_calibration *cal __free(kfree) = NULL;
+	struct q6adm_calibration_slot *cal __free(kfree) = NULL;
 	struct q6adm *adm;
 	int ret;
 
+	if (type > Q6ADM_CAL_LSM_PERSISTENT)
+		return -EINVAL;
 	guard(device)(dev);
 	if (dev->driver != &qcom_q6adm_driver.driver || !device_is_bound(dev))
 		return -ENODEV;
 	adm = dev_get_drvdata(dev);
 	guard(mutex)(&adm->lock);
-	if (q6adm_audproc_by_slot(adm, slot))
+	if (q6adm_cal_slot(adm, type, slot))
 		return -EBUSY;
 	cal = kzalloc_obj(*cal);
 	if (!cal)
@@ -518,12 +554,13 @@ int q6adm_map_audproc(struct device *dev, u32 slot, struct dma_buf *dmabuf)
 	ret = q6adm_map_calibration_buffer(adm, dmabuf, &cal->buffer);
 	if (ret)
 		return ret;
+	cal->type = type;
 	cal->slot = slot;
-	list_add_tail(&cal->node, &adm->audproc);
+	list_add_tail(&cal->node, &adm->cal_slots);
 	retain_and_null_ptr(cal);
 	return 0;
 }
-EXPORT_SYMBOL_GPL(q6adm_map_audproc);
+EXPORT_SYMBOL_GPL(q6adm_map_cal_slot);
 
 /**
  * q6adm_set_audproc() - Associate payload metadata with a mapped slot
@@ -539,7 +576,7 @@ EXPORT_SYMBOL_GPL(q6adm_map_audproc);
 int q6adm_set_audproc(struct device *dev, u32 slot, const struct q6adm_audproc_key *key,
 		    enum q6adm_cal_param_format format, u32 size)
 {
-	struct q6adm_audproc_calibration *cal;
+	struct q6adm_calibration_slot *cal;
 	struct q6adm *adm;
 
 	if (size && (!key || !key->acdb_id || !key->app_type || !key->sample_rate ||
@@ -553,7 +590,7 @@ int q6adm_set_audproc(struct device *dev, u32 slot, const struct q6adm_audproc_k
 		return -ENODEV;
 	adm = dev_get_drvdata(dev);
 	guard(mutex)(&adm->lock);
-	cal = q6adm_audproc_by_slot(adm, slot);
+	cal = q6adm_cal_slot(adm, Q6ADM_CAL_AUDPROC, slot);
 	if (!cal)
 		return -ENOENT;
 	if (size > cal->buffer.size)
@@ -569,16 +606,17 @@ int q6adm_set_audproc(struct device *dev, u32 slot, const struct q6adm_audproc_k
 EXPORT_SYMBOL_GPL(q6adm_set_audproc);
 
 /**
- * q6adm_unmap_audproc() - Release an ADM audproc allocation
+ * q6adm_unmap_cal_slot() - Release an ADM calibration allocation
  * @dev: native Q6ADM APR service device, held by the caller
+ * @type: ADM calibration type
  * @slot: calibration buffer number from the loader
  *
  * Return: zero on confirmed release or a negative errno. An unconfirmed
  * unmap leaves the buffer with the LPASS shutdown lease.
  */
-int q6adm_unmap_audproc(struct device *dev, u32 slot)
+int q6adm_unmap_cal_slot(struct device *dev, enum q6adm_calibration_type type, u32 slot)
 {
-	struct q6adm_audproc_calibration *cal;
+	struct q6adm_calibration_slot *cal;
 	struct q6adm *adm;
 	int ret;
 
@@ -587,7 +625,7 @@ int q6adm_unmap_audproc(struct device *dev, u32 slot)
 		return -ENODEV;
 	adm = dev_get_drvdata(dev);
 	guard(mutex)(&adm->lock);
-	cal = q6adm_audproc_by_slot(adm, slot);
+	cal = q6adm_cal_slot(adm, type, slot);
 	if (!cal)
 		return -ENOENT;
 	ret = q6adm_unmap_calibration_buffer(adm, &cal->buffer);
@@ -595,7 +633,7 @@ int q6adm_unmap_audproc(struct device *dev, u32 slot)
 	kfree(cal);
 	return ret;
 }
-EXPORT_SYMBOL_GPL(q6adm_unmap_audproc);
+EXPORT_SYMBOL_GPL(q6adm_unmap_cal_slot);
 
 /**
  * q6adm_set_legacy_topology() - Set one Android ADM topology record
@@ -659,6 +697,40 @@ int q6adm_set_legacy_topology(struct device *dev, const void *record, size_t siz
 }
 EXPORT_SYMBOL_GPL(q6adm_set_legacy_topology);
 
+int q6adm_get_instance_id_support(struct device *dev)
+{
+	struct q6adm *adm;
+	int ret = -ENODEV;
+
+	/* An ALSA control can run while removal is disconnecting the card. */
+	if (!device_trylock(dev))
+		return -EBUSY;
+	if (dev->driver == &qcom_q6adm_driver.driver && device_is_bound(dev)) {
+		adm = dev_get_drvdata(dev);
+		ret = READ_ONCE(adm->instance_id_supported);
+	}
+	device_unlock(dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6adm_get_instance_id_support);
+
+int q6adm_set_instance_id_support(struct device *dev, bool supported)
+{
+	struct q6adm *adm;
+	int ret = -ENODEV;
+
+	if (!device_trylock(dev))
+		return -EBUSY;
+	if (dev->driver == &qcom_q6adm_driver.driver && device_is_bound(dev)) {
+		adm = dev_get_drvdata(dev);
+		ret = adm->instance_id_supported != supported;
+		WRITE_ONCE(adm->instance_id_supported, supported);
+	}
+	device_unlock(dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6adm_set_instance_id_support);
+
 static int q6adm_get_topology(struct q6adm *adm, const struct q6adm_audproc_key *key,
 			     int *topology)
 {
@@ -673,6 +745,31 @@ static int q6adm_get_topology(struct q6adm *adm, const struct q6adm_audproc_key 
 		}
 	}
 	return -ENODATA;
+}
+
+static int q6adm_register_custom_topology(struct q6adm *adm)
+{
+	struct q6adm_calibration_params_packet pkt = {
+		.hdr = {
+			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
+			.pkt_size = sizeof(pkt),
+			.opcode = ADM_CMD_ADD_TOPOLOGIES,
+		},
+	};
+	int ret;
+
+	guard(mutex)(&adm->lock);
+	if (!adm->pending_topology_size)
+		return 0;
+	pkt.address_lo = cpu_to_le32(lower_32_bits(adm->topology.addr));
+	pkt.address_hi = cpu_to_le32(upper_32_bits(adm->topology.addr));
+	pkt.handle = cpu_to_le32(adm->topology.handle);
+	pkt.size = cpu_to_le32(adm->pending_topology_size);
+	ret = q6adm_send_calibration(adm, adm->topology.lease, (struct apr_pkt *)&pkt,
+				    NULL, NULL);
+	if (!ret)
+		adm->pending_topology_size = 0;
+	return ret;
 }
 
 static int q6adm_callback(struct apr_device *adev, const struct apr_resp_pkt *data)
@@ -889,6 +986,9 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 		dev_err(dev, "Invalid port_id %d\n", port_id);
 		return ERR_PTR(-EINVAL);
 	}
+	ret = q6adm_register_custom_topology(adm);
+	if (ret)
+		return ERR_PTR(ret);
 	if (key) {
 		if (!key->sample_rate ||
 		    (path == ADM_PATH_PLAYBACK ? key->path != Q6ADM_CAL_RX :
@@ -956,7 +1056,7 @@ static int q6adm_apply_audproc(struct q6adm *adm, struct q6copp *copp,
 			      enum q6adm_cal_path path)
 {
 	const struct q6adm_audproc_key *key = &copp->cal_key;
-	struct q6adm_audproc_calibration *cal;
+	struct q6adm_calibration_slot *cal;
 	struct q6adm_calibration_params_packet pkt = {
 		.hdr = {
 			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
@@ -971,8 +1071,9 @@ static int q6adm_apply_audproc(struct q6adm *adm, struct q6copp *copp,
 	if (!key->acdb_id || !key->app_type || copp->topology == NULL_COPP_TOPOLOGY)
 		return 0;
 
-	list_for_each_entry(cal, &adm->audproc, node) {
-		if (!cal->size || cal->key.path != path || cal->key.acdb_id != key->acdb_id ||
+	list_for_each_entry(cal, &adm->cal_slots, node) {
+		if (cal->type != Q6ADM_CAL_AUDPROC || !cal->size || cal->key.path != path ||
+		    cal->key.acdb_id != key->acdb_id ||
 		    cal->key.app_type != key->app_type || cal->key.sample_rate != key->sample_rate)
 			continue;
 		if (cal->generation == copp->audproc_generation)
@@ -1155,7 +1256,7 @@ static int q6adm_probe(struct apr_device *adev)
 
 	INIT_LIST_HEAD(&adm->copps_list);
 	INIT_LIST_HEAD(&adm->device_topologies);
-	INIT_LIST_HEAD(&adm->audproc);
+	INIT_LIST_HEAD(&adm->cal_slots);
 	spin_lock_init(&adm->copps_list_lock);
 
 	return devm_of_platform_populate(dev);
@@ -1164,13 +1265,13 @@ static int q6adm_probe(struct apr_device *adev)
 static void q6adm_remove(struct apr_device *adev)
 {
 	struct q6adm *adm = dev_get_drvdata(&adev->dev);
-	struct q6adm_audproc_calibration *cal, *tmp;
+	struct q6adm_calibration_slot *cal, *tmp;
 	struct q6adm_device_topology *topology, *next;
 
 	guard(mutex)(&adm->lock);
 	if (adm->topology.lease)
 		q6dsp_dma_release_buffer(adm->topology.lease, true);
-	list_for_each_entry_safe(cal, tmp, &adm->audproc, node) {
+	list_for_each_entry_safe(cal, tmp, &adm->cal_slots, node) {
 		q6dsp_dma_release_buffer(cal->buffer.lease, true);
 		list_del(&cal->node);
 		kfree(cal);
