@@ -40,6 +40,7 @@
 #include <wlan_hdd_p2p.h>
 #include <linux/wireless.h>
 #include <net/cfg80211.h>
+#include <net/gro.h>
 #include <net/ieee80211_radiotap.h>
 #include "sap_api.h"
 #include "wlan_hdd_wmm.h"
@@ -1438,19 +1439,7 @@ static QDF_STATUS hdd_mon_rx_packet_cbk(void *context, qdf_nbuf_t rxbuf)
 		 */
 		qdf_net_buf_debug_release_skb(skb);
 
-		/*
-		 * If this is not a last packet on the chain
-		 * Just put packet into backlog queue, not scheduling RX sirq
-		 */
-		if (skb->next) {
-			rxstat = netif_rx(skb);
-		} else {
-			/*
-			 * This is the last packet on the chain
-			 * Scheduling rx sirq
-			 */
-			rxstat = netif_rx_ni(skb);
-		}
+		rxstat = netif_rx(skb);
 
 		if (NET_RX_SUCCESS == rxstat)
 			++adapter->
@@ -1594,14 +1583,12 @@ static void hdd_resolve_rx_ol_mode(struct hdd_context *hdd_ctx)
  * napi_gro_flush. Local softirqs are disabled (and later enabled) while making
  * napi_gro__ calls.
  *
- * Return: QDF_STATUS_SUCCESS if not dropped by napi_gro_receive or
- *	   QDF error code.
+ * Return: QDF_STATUS_SUCCESS after GRO takes ownership of the skb.
  */
 static QDF_STATUS hdd_gro_rx_bh_disable(struct hdd_adapter *adapter,
 					struct napi_struct *napi_to_use,
 					struct sk_buff *skb)
 {
-	QDF_STATUS status = QDF_STATUS_SUCCESS;
 	struct hdd_context *hdd_ctx = adapter->hdd_ctx;
 	gro_result_t gro_res;
 	uint32_t rx_aggregation;
@@ -1618,7 +1605,8 @@ static QDF_STATUS hdd_gro_rx_bh_disable(struct hdd_adapter *adapter,
 
 	if (hdd_get_current_throughput_level(hdd_ctx) == PLD_BUS_WIDTH_IDLE ||
 	    !rx_aggregation || gro_disallowed) {
-		if (gro_res != GRO_DROP && gro_res != GRO_NORMAL) {
+		if (gro_res == GRO_HELD || gro_res == GRO_MERGED ||
+		    gro_res == GRO_MERGED_FREE) {
 			adapter->hdd_stats.tx_rx_stats.
 					rx_gro_low_tput_flush++;
 			napi_gro_flush(napi_to_use, false);
@@ -1630,10 +1618,7 @@ static QDF_STATUS hdd_gro_rx_bh_disable(struct hdd_adapter *adapter,
 	}
 	local_bh_enable();
 
-	if (gro_res == GRO_DROP)
-		status = QDF_STATUS_E_GRO_DROP;
-
-	return status;
+	return QDF_STATUS_SUCCESS;
 }
 
 #else /* WLAN_FEATURE_DYNAMIC_RX_AGGREGATION */
@@ -1648,14 +1633,12 @@ static QDF_STATUS hdd_gro_rx_bh_disable(struct hdd_adapter *adapter,
  * napi_gro_flush. Local softirqs are disabled (and later enabled) while making
  * napi_gro__ calls.
  *
- * Return: QDF_STATUS_SUCCESS if not dropped by napi_gro_receive or
- *	   QDF error code.
+ * Return: QDF_STATUS_SUCCESS after GRO takes ownership of the skb.
  */
 static QDF_STATUS hdd_gro_rx_bh_disable(struct hdd_adapter *adapter,
 					struct napi_struct *napi_to_use,
 					struct sk_buff *skb)
 {
-	QDF_STATUS status = QDF_STATUS_SUCCESS;
 	struct hdd_context *hdd_ctx = adapter->hdd_ctx;
 	gro_result_t gro_res;
 
@@ -1665,17 +1648,15 @@ static QDF_STATUS hdd_gro_rx_bh_disable(struct hdd_adapter *adapter,
 	gro_res = napi_gro_receive(napi_to_use, skb);
 
 	if (hdd_get_current_throughput_level(hdd_ctx) == PLD_BUS_WIDTH_IDLE) {
-		if (gro_res != GRO_DROP && gro_res != GRO_NORMAL) {
+		if (gro_res == GRO_HELD || gro_res == GRO_MERGED ||
+		    gro_res == GRO_MERGED_FREE) {
 			adapter->hdd_stats.tx_rx_stats.rx_gro_low_tput_flush++;
 			napi_gro_flush(napi_to_use, false);
 		}
 	}
 	local_bh_enable();
 
-	if (gro_res == GRO_DROP)
-		status = QDF_STATUS_E_GRO_DROP;
-
-	return status;
+	return QDF_STATUS_SUCCESS;
 }
 #endif /* WLAN_FEATURE_DYNAMIC_RX_AGGREGATION */
 
@@ -2065,7 +2046,7 @@ QDF_STATUS hdd_rx_deliver_to_stack(struct hdd_adapter *adapter,
 
 	adapter->hdd_stats.tx_rx_stats.rx_non_aggregated++;
 	hdd_ctx->no_rx_offload_pkt_cnt++;
-	netif_status = netif_rx_ni(skb);
+	netif_status = netif_rx(skb);
 
 	if (netif_status == NET_RX_SUCCESS)
 		status = QDF_STATUS_SUCCESS;
@@ -2173,11 +2154,8 @@ QDF_STATUS hdd_rx_deliver_to_stack(struct hdd_adapter *adapter,
 		/*
 		 * Frames before peer is registered to avoid contention with
 		 * NAPI softirq.
-		 * Refer fix:
-		 * qcacld-3.0: Do netif_rx_ni() for frames received before
-		 * peer assoc
 		 */
-		netif_status = netif_rx_ni(skb);
+		netif_status = netif_rx(skb);
 	} else { /* NAPI Context */
 		netif_status = netif_receive_skb(skb);
 	}
@@ -2230,11 +2208,8 @@ QDF_STATUS hdd_rx_deliver_to_stack(struct hdd_adapter *adapter,
 		/*
 		 * Frames before peer is registered to avoid contention with
 		 * NAPI softirq.
-		 * Refer fix:
-		 * qcacld-3.0: Do netif_rx_ni() for frames received before
-		 * peer assoc
 		 */
-		netif_status = netif_rx_ni(skb);
+		netif_status = netif_rx(skb);
 	} else { /* NAPI Context */
 		netif_status = netif_receive_skb(skb);
 	}
