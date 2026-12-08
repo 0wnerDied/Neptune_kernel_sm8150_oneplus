@@ -2,7 +2,6 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
-#include <linux/compat.h>
 #include <linux/io.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -39,31 +38,10 @@ static long camss_camx_cpas_ioctl(struct v4l2_subdev *sd,
 	return 0;
 }
 
-#ifdef CONFIG_COMPAT
-static long camss_camx_cpas_compat_ioctl(struct v4l2_subdev *sd,
-					 unsigned int cmd, unsigned long arg)
-{
-	void __user *ptr = compat_ptr(arg);
-	struct cam_control control;
-	int ret;
-
-	if (cmd != VIDIOC_CAM_CONTROL)
-		return -ENOIOCTLCMD;
-	if (copy_from_user(&control, ptr, sizeof(control)))
-		return -EFAULT;
-
-	ret = camss_camx_cpas_ioctl(sd, cmd, &control);
-	if (!ret && copy_to_user(ptr, &control, sizeof(control)))
-		return -EFAULT;
-
-	return ret;
-}
-#endif
-
 static const struct v4l2_subdev_core_ops camss_camx_cpas_core_ops = {
 	.ioctl = camss_camx_cpas_ioctl,
 #ifdef CONFIG_COMPAT
-	.compat_ioctl32 = camss_camx_cpas_compat_ioctl,
+	.compat_ioctl32 = camss_camx_subdev_compat_ioctl,
 #endif
 };
 
