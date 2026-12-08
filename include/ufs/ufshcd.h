@@ -1150,6 +1150,8 @@ struct ufs_hba {
 	 * the last disabler drops it back to zero. Guarded by ahit_mutex.
 	 */
 	int ahit_disable_depth;
+	/* Last enabled timer saved by sysfs, guarded by host_sem. */
+	u32 ahit_before_disable;
 
 	unsigned long outstanding_tasks;
 	spinlock_t outstanding_lock;
