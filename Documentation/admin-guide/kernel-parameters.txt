@@ -506,6 +506,22 @@ Kernel parameters
 			Format: <a>,<b>
 			See also Documentation/input/joydev/joystick.rst
 
+	androidboot.ftm_mode= [KNL,ARM64]
+			OnePlus factory mode from the bootloader. Values are
+			ftm_at, ftm_rf, ftm_wlan, ftm_mos, ftm_recovery, and
+			ftm_aging. Takes precedence over androidboot.mode.
+
+	androidboot.mode= [KNL,ARM64]
+			OnePlus normal boot mode. Recovery and charger select
+			the corresponding mode for OnePlus device drivers.
+
+	androidboot.project_name= [KNL,ARM64]
+			OnePlus project identifier from the bootloader.
+
+	androidboot.sec_bd_abs= [KNL,ARM64]
+			OnePlus secondary board absence flag from the
+			bootloader.
+
 	analog.map=	[HW,JOY] Analog joystick and gamepad support
 			Specifies type or capabilities of an analog joystick
 			connected to one of 16 gameports
@@ -3244,25 +3260,6 @@ Kernel parameters
 			max_snp_asid == min_sev_asid-1, will effectively make
 			SEV-ES unusable.
 
-	kvm-arm.host_s2=
-			[KVM,ARM,EARLY] Configure the host stage-2 memory pool.
-			Format: <mode>[,keep=<size>]
-
-			cma: (default) Use a CMA region for the host stage-2
-			     memory pool, allowing it to be reclaimed by the
-			     host when not in use.
-
-			carveout: Use a static carveout for the host stage-2
-			          memory pool.
-
-			keep=<size>:
-				  Specify an amount of memory (in bytes, with
-				  optional K/M/G suffix) to retain in the
-				  hypervisor's host stage-2 pool after init,
-				  preventing the host from completely draining
-				  it at boot. This only makes sense with the
-				  mode "cma".
-
 	kvm-arm.hyp_lm_size_mb=
 			[KVM,ARM,EARLY] Maximum amount of contiguous memory mappable in
 			the pKVM hypervisor linear map, in MB. Any attempt to map more
@@ -5640,13 +5637,6 @@ Kernel parameters
 	pty.legacy_count=
 			[KNL] Number of legacy pty's. Overwrites compiled-in
 			default number.
-
-	pvmfw=size[KMG][@offset[KMG]]
-			[KVM,X86-64] Physical memory region containing the Protected VM
-			Firmware (pvmfw) provided by the bootloader. If pKVM hypervisor
-			is enabled, it protects the pvmfw memory region from the host
-			and runs protected guests with pvmfw as their entry point
-			to ensure their secure boot.
 
 	quiet		[KNL,EARLY] Disable most log messages
 
