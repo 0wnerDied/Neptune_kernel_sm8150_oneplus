@@ -194,4 +194,14 @@ static inline void camss_camx_register(struct camss *camss) { }
 static inline void camss_camx_unregister(struct camss *camss) { }
 #endif
 
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX) && IS_BUILTIN(CONFIG_VIDEO_S5K3M5)
+void camss_camx_bind_sensor(struct camss *camss, struct v4l2_subdev *sd, u8 phy);
+void camss_camx_unbind_sensor(struct camss *camss, struct v4l2_subdev *sd);
+#else
+static inline void camss_camx_bind_sensor(struct camss *camss,
+					  struct v4l2_subdev *sd, u8 phy) { }
+static inline void camss_camx_unbind_sensor(struct camss *camss,
+					    struct v4l2_subdev *sd) { }
+#endif
+
 #endif /* QC_MSM_CAMSS_H */

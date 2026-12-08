@@ -9,6 +9,7 @@
 #define CAM_REQ_MGR_VNODE_NAME		"cam-req-mgr-devnode"
 
 #define CAM_HANDLE_USER_POINTER		1
+#define CAM_HANDLE_MEM_HANDLE		2
 
 struct cam_control {
 	__u32 op_code;
