@@ -597,6 +597,16 @@ config PKVM_IOMMU_TEMPLATE
 
 	  Say N here unless you know what you are doing.
 
+config ONEPLUS_ALERT_SLIDER
+	tristate "OnePlus 7 Pro alert slider"
+	depends on OF && GPIOLIB
+	help
+	  Report the position of the OnePlus 7 Pro mechanical alert slider
+	  using the uevents expected by the Android tri-state key daemon.
+
+	  To compile this driver as a module, choose M here. The module will
+	  be called oneplus-alert-slider.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"

@@ -20402,6 +20402,12 @@ S:	Maintained
 F:	drivers/mtd/nand/onenand/
 F:	include/linux/mtd/onenand*.h
 
+ONEPLUS 7 PRO ALERT SLIDER
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/misc/oneplus,guacamole-alert-slider.yaml
+F:	drivers/misc/oneplus-alert-slider.c
+
 ONEPLUS PN8XT NFC AND SECURE ELEMENT
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
