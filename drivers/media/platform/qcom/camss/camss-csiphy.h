@@ -120,6 +120,8 @@ struct csiphy_device {
 
 struct camss_subdev_resources;
 
+int camss_csiphy_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			    struct v4l2_subdev_format *fmt);
 int msm_csiphy_subdev_init(struct camss *camss,
 			   struct csiphy_device *csiphy,
 			   const struct camss_subdev_resources *res, u8 id);

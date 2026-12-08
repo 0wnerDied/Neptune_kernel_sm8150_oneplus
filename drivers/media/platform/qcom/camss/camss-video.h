@@ -50,6 +50,7 @@ struct camss_video {
 	unsigned int nformats;
 };
 
+int camss_video_get_subdev_format(struct camss_video *video, struct v4l2_format *format);
 int msm_video_register(struct camss_video *video, struct v4l2_device *v4l2_dev,
 		       const char *name);
 

@@ -180,6 +180,8 @@ static inline bool vfe_line_is_camif_raw(struct vfe_line *line)
 
 struct camss_subdev_resources;
 
+int camss_vfe_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			 struct v4l2_subdev_format *fmt);
 int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 			const struct camss_subdev_resources *res, u8 id);
 

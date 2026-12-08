@@ -503,16 +503,15 @@ static int csiphy_get_format(struct v4l2_subdev *sd,
 }
 
 /*
- * csiphy_set_format - Handle set format by pads subdev method
+ * camss_csiphy_set_format - Handle set format by pads subdev method
  * @sd: CSIPHY V4L2 subdevice
  * @sd_state: V4L2 subdev state
  * @fmt: pointer to v4l2 subdev format structure
  *
  * Return -EINVAL or zero on success
  */
-static int csiphy_set_format(struct v4l2_subdev *sd,
-			     struct v4l2_subdev_state *sd_state,
-			     struct v4l2_subdev_format *fmt)
+int camss_csiphy_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			    struct v4l2_subdev_format *fmt)
 {
 	struct csiphy_device *csiphy = v4l2_get_subdevdata(sd);
 	struct v4l2_mbus_framefmt *format;
@@ -540,6 +539,12 @@ static int csiphy_set_format(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static int csiphy_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			     struct v4l2_subdev_format *fmt)
+{
+	return camss_set_user_pad_format(sd, sd_state, fmt, camss_csiphy_set_format);
+}
+
 /*
  * csiphy_init_formats - Initialize formats on all pads
  * @sd: CSIPHY V4L2 subdevice
@@ -563,7 +568,7 @@ static int csiphy_init_formats(struct v4l2_subdev *sd,
 		}
 	};
 
-	return csiphy_set_format(sd, fh ? fh->state : NULL, &format);
+	return camss_csiphy_set_format(sd, fh ? fh->state : NULL, &format);
 }
 
 static bool __printf(2, 3)

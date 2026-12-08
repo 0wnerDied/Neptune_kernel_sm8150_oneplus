@@ -105,6 +105,25 @@ enum icc_count {
 	ICC_SM8250_COUNT = 4,
 };
 
+static inline int
+camss_set_user_pad_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
+			  struct v4l2_subdev_format *fmt,
+			  int (*set)(struct v4l2_subdev *, struct v4l2_subdev_state *,
+				     struct v4l2_subdev_format *))
+{
+	struct media_device *mdev = sd->entity.graph_obj.mdev;
+
+	if (IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX) && mdev &&
+	    fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
+		guard(mutex)(&mdev->graph_mutex);
+		if (media_entity_is_streaming(&sd->entity))
+			return -EBUSY;
+		return set(sd, state, fmt);
+	}
+
+	return set(sd, state, fmt);
+}
+
 struct camss_resources {
 	enum camss_version version;
 	const char *pd_name;

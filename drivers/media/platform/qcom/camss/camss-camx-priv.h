@@ -8,6 +8,7 @@
 #include <media/v4l2-fh.h>
 
 #include "camss-camx.h"
+#include "camss.h"
 
 struct cam_crm_memory;
 struct camss_camx_flash;
@@ -34,6 +35,22 @@ struct camss_camx_file {
 	struct pid *tgid;
 	u64 generation;
 	u32 next_slot;
+};
+
+struct camss_camx_ife {
+	struct cam_isp_query_cap_cmd caps;
+	struct video_device *node;
+	struct camss *camss;
+	struct camss_video *video;
+	struct v4l2_subdev *sensor;
+	struct media_link *added_links[2];
+	struct v4l2_mbus_framefmt old_phy_fmt[MSM_CSIPHY_PADS_NUM];
+	struct v4l2_mbus_framefmt old_csid_fmt[MSM_CSID_PADS_NUM];
+	struct v4l2_mbus_framefmt old_vfe_fmt[MSM_VFE_PADS_NUM];
+	struct v4l2_format old_video_fmt;
+	struct file *lease;
+	s32 session;
+	s32 device;
 };
 
 struct camss_camx {

@@ -1576,16 +1576,15 @@ static int vfe_set_selection(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_selection *sel);
 
 /*
- * vfe_set_format - Handle set format by pads subdev method
+ * camss_vfe_set_format - Handle set format by pads subdev method
  * @sd: VFE V4L2 subdevice
  * @sd_state: V4L2 subdev state
  * @fmt: pointer to v4l2 subdev format structure
  *
  * Return -EINVAL or zero on success
  */
-static int vfe_set_format(struct v4l2_subdev *sd,
-			  struct v4l2_subdev_state *sd_state,
-			  struct v4l2_subdev_format *fmt)
+int camss_vfe_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			 struct v4l2_subdev_format *fmt)
 {
 	struct vfe_line *line = v4l2_get_subdevdata(sd);
 	struct v4l2_mbus_framefmt *format;
@@ -1624,6 +1623,16 @@ static int vfe_set_format(struct v4l2_subdev *sd,
 	}
 
 	return 0;
+}
+
+static int vfe_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			  struct v4l2_subdev_format *fmt)
+{
+	struct vfe_line *line = v4l2_get_subdevdata(sd);
+
+	if (!vfe_line_is_camif_raw(line))
+		return camss_vfe_set_format(sd, sd_state, fmt);
+	return camss_set_user_pad_format(sd, sd_state, fmt, camss_vfe_set_format);
 }
 
 /*
@@ -1752,7 +1761,7 @@ static int vfe_set_selection(struct v4l2_subdev *sd,
 
 		fmt.format.width = rect->width;
 		fmt.format.height = rect->height;
-		ret = vfe_set_format(sd, sd_state, &fmt);
+		ret = camss_vfe_set_format(sd, sd_state, &fmt);
 	} else {
 		ret = -EINVAL;
 	}
@@ -1782,7 +1791,7 @@ static int vfe_init_formats(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 		}
 	};
 
-	return vfe_set_format(sd, fh ? fh->state : NULL, &format);
+	return camss_vfe_set_format(sd, fh ? fh->state : NULL, &format);
 }
 
 /*
