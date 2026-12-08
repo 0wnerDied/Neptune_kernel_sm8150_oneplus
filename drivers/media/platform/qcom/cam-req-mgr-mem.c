@@ -214,7 +214,9 @@ int cam_crm_mem_dma_view(const struct cam_crm_buffer *buffer, int token,
 		if (map->token == token) {
 			view->iova = map->iova + offset;
 			view->dmabuf = buffer->dmabuf;
+			view->dev = map->attach->dev;
 			view->sgt = map->sgt;
+			view->direction = buffer->direction;
 			return 0;
 		}
 	}

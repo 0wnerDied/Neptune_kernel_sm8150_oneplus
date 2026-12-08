@@ -10,7 +10,7 @@ config VIDEO_QCOM_CAMSS
 
 config VIDEO_QCOM_CAMSS_CAMX
 	bool "SM8150 legacy CamX request manager"
-	depends on VIDEO_QCOM_CAMSS=y && VIDEO_QCOM_CAM_REQ_MGR_MEM
+	depends on VIDEO_QCOM_CAMSS=y && VIDEO_QCOM_CAM_REQ_MGR_MEM && VIDEO_QCOM_CAM_SYNC
 	help
 	  Expose the CamX request manager's session and DMA-BUF ioctls
 	  using the native SM8150 camera capture device. The legacy node

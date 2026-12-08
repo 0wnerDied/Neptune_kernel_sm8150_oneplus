@@ -23,6 +23,7 @@ struct camss_buffer {
 	struct vb2_v4l2_buffer vb;
 	dma_addr_t addr[3];
 	struct list_head queue;
+	void (*done)(struct camss_buffer *buf, enum vb2_buffer_state state);
 };
 
 struct camss_video;

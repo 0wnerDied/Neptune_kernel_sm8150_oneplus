@@ -459,6 +459,14 @@ u32 vfe_hw_version(struct vfe_device *vfe)
 	return hw_version;
 }
 
+static void camss_buffer_done(struct camss_buffer *buf, enum vb2_buffer_state state)
+{
+	if (buf->done)
+		buf->done(buf, state);
+	else
+		vb2_buffer_done(&buf->vb.vb2_buf, state);
+}
+
 /*
  * vfe_buf_done - Process write master done interrupt
  * @vfe: VFE Device
@@ -511,11 +519,15 @@ void vfe_buf_done(struct vfe_device *vfe, int wm)
 		ops->reg_update(vfe, line->id);
 	} else {
 		output->gen2.active_num--;
+		if (!output->gen2.active_num && ready_buf->done) {
+			ops->vfe_wm_stop(vfe, output->wm_idx[0]);
+			ops->reg_update(vfe, line->id);
+		}
 	}
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
-	vb2_buffer_done(&ready_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+	camss_buffer_done(ready_buf, VB2_BUF_STATE_DONE);
 
 	return;
 
@@ -806,8 +818,8 @@ static void vfe_buf_flush_pending(struct vfe_output *output,
 	struct camss_buffer *t;
 
 	list_for_each_entry_safe(buf, t, &output->pending_bufs, queue) {
-		vb2_buffer_done(&buf->vb.vb2_buf, state);
 		list_del(&buf->queue);
+		camss_buffer_done(buf, state);
 	}
 }
 
@@ -1202,13 +1214,13 @@ int vfe_flush_buffers(struct camss_video *vid,
 
 	for (i = 0; i < ARRAY_SIZE(output->buf); i++) {
 		if (output->buf[i]) {
-			vb2_buffer_done(&output->buf[i]->vb.vb2_buf, state);
+			camss_buffer_done(output->buf[i], state);
 			output->buf[i] = NULL;
 		}
 	}
 
 	if (output->last_buffer) {
-		vb2_buffer_done(&output->last_buffer->vb.vb2_buf, state);
+		camss_buffer_done(output->last_buffer, state);
 		output->last_buffer = NULL;
 	}
 

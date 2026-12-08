@@ -22,7 +22,9 @@ struct cam_crm_context {
 struct cam_crm_dma_view {
 	dma_addr_t iova;
 	struct dma_buf *dmabuf;
-	const struct sg_table *sgt;
+	struct device *dev;
+	struct sg_table *sgt;
+	enum dma_data_direction direction;
 };
 
 struct cam_crm_memory *
