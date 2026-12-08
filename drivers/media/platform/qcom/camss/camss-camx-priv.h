@@ -5,6 +5,7 @@
 #include <linux/xarray.h>
 #include <media/i2c/camx-sensor.h>
 #include <media/media-device.h>
+#include <media/v4l2-async.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-fh.h>
 
@@ -16,9 +17,12 @@ struct cam_crm_memory;
 struct camss_camx_flash;
 struct clk;
 struct camx_ife_frame;
+struct camss_camx_ois;
 struct camss_camx_sensor;
 struct csiphy_device;
 struct pid;
+
+#define CAMX_CMD_BUF_I2C	7
 
 enum camx_sensor_slot {
 	CAMX_MAIN_SLOT,
@@ -99,6 +103,10 @@ struct camss_camx {
 	struct camss_camx_file *owner;
 	struct camss_camx_sensor *sensors[CAMX_SENSOR_SLOTS];
 	struct camss_camx_flash *flash;
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_OIS)
+	struct camss_camx_ois *ois;
+	struct v4l2_async_notifier ois_notifier;
+#endif
 	u64 generation;
 	bool online;
 	unsigned int num_csiphys;
@@ -181,6 +189,27 @@ int camss_camx_parse_ife_init(struct cam_crm_memory *mem,
 			      const struct v4l2_pix_format_mplane *pix,
 			      struct camx_ife_votes *votes,
 			      struct camx_ife_output *output);
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_OIS)
+void camss_camx_ois_register(struct camss *camss);
+void camss_camx_ois_unregister(struct camss_camx *camx);
+void camss_camx_ois_release(struct camss_camx *camx);
+bool camss_camx_ois_session_busy(struct camss_camx *camx, s32 session);
+u32 camss_camx_ois_slot(struct camss_camx *camx);
+#else
+static inline void camss_camx_ois_register(struct camss *camss) { }
+static inline void camss_camx_ois_unregister(struct camss_camx *camx) { }
+static inline void camss_camx_ois_release(struct camss_camx *camx) { }
+static inline bool camss_camx_ois_session_busy(struct camss_camx *camx, s32 session)
+{
+	return false;
+}
+
+static inline u32 camss_camx_ois_slot(struct camss_camx *camx)
+{
+	return U32_MAX;
+}
+#endif
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS)
 void camss_camx_sensors_release(struct camss_camx *camx);

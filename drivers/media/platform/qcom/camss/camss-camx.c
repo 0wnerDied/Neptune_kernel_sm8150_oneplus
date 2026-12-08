@@ -78,6 +78,7 @@ static int camss_camx_session(struct camss_camx *camx,
 		if (camx->ife.session == info.session_hdl ||
 		    camss_camx_flash_session_busy(camx, info.session_hdl) ||
 		    camss_camx_csiphy_session_busy(camx, info.session_hdl) ||
+		    camss_camx_ois_session_busy(camx, info.session_hdl) ||
 		    camss_camx_sensor_session_busy(camx, info.session_hdl))
 			return -EBUSY;
 		camss_camx_handle_drop(ctx, info.session_hdl);
@@ -156,6 +157,7 @@ static int camss_camx_release(struct file *file)
 	mutex_lock(&camx->lock);
 	camss_camx_ife_release(camx);
 	camss_camx_flash_release(camx);
+	camss_camx_ois_release(camx);
 	camss_camx_sensors_release(camx);
 	camss_camx_csiphy_release_all(camx);
 	if (ctx->mem)
@@ -393,8 +395,10 @@ static int camss_camx_init(struct camss *camss)
 		camx->online = true;
 	}
 	mutex_unlock(&camx->lock);
-	if (!ret)
+	if (!ret) {
+		camss_camx_ois_register(camss);
 		return 0;
+	}
 
 	camss_camx_flash_unregister(camx);
 unregister_csiphy:
@@ -430,6 +434,7 @@ void camss_camx_unregister(struct camss *camss)
 	if (!camx)
 		return;
 
+	camss_camx_ois_unregister(camx);
 	camss_camx_unbind_sensor(camss, NULL);
 	camss->camx = NULL;
 	mutex_lock(&camx->lock);

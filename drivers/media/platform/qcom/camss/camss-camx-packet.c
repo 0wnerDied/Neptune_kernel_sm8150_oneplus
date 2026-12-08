@@ -15,7 +15,6 @@
 #include "camss-camx-priv.h"
 
 #define CAMX_SENSOR_PROBE	0x01000003
-#define CAMX_CMD_BUF_I2C	7
 #define CAMX_CMD_BUF_LEGACY	10
 #define CAMX_I2C_INFO		4
 #define CAMX_I2C_BYTE		1
