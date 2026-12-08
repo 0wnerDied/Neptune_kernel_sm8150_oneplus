@@ -165,6 +165,13 @@ config USB_U_AUDIO
 config USB_F_SERIAL
 	tristate
 
+config USB_F_CDEV
+	tristate
+
+config USB_F_DIAG
+	bool
+	select CRC_CCITT
+
 config USB_F_OBEX
 	tristate
 
@@ -257,6 +264,28 @@ config USB_CONFIGFS_SERIAL
 	help
 	  The function talks to the Linux-USB generic serial driver.
 
+config USB_CONFIGFS_F_CDEV
+	bool "Qualcomm serial character device"
+	depends on USB_CONFIGFS && TTY
+	select USB_U_SERIAL
+	select USB_F_CDEV
+	help
+	  Expose Qualcomm DUN and NMEA serial ports as /dev/at_usbN.
+	  Creating a cser.dun.N or cser.nmea.N instance registers a port.
+	  Opening it waits for the host to select its USB configuration.
+	  Enable this for the serial port bridge on Qualcomm Android devices.
+
+config USB_CONFIGFS_F_DIAG
+	bool "Qualcomm application diagnostic logs on OnePlus 7 and 7 Pro"
+	depends on USB_CONFIGFS=y && QCOM_DIAG_MASKS=y
+	select DIAG_OVER_USB
+	select USB_F_DIAG
+	help
+	  Allow the diag.diag function to carry application log masks
+	  and records from /dev/diag. Logging starts only after the host
+	  selects a configuration containing this function and requests
+	  logs. No commands are routed to the modem or other peripherals.
+
 config USB_CONFIGFS_ACM
 	bool "Abstract Control Model (CDC ACM)"
 	depends on USB_CONFIGFS
@@ -327,6 +356,17 @@ config USB_CONFIGFS_RNDIS
 	   XP, you'll need to download drivers from Microsoft's website; a URL
 	   is given in comments found in that info file.
 
+config USB_CONFIGFS_RNDIS_GSI
+	bool "Android gsi.rndis compatibility"
+	depends on USB_CONFIGFS_RNDIS
+	help
+	  Register the gsi.rndis configfs instance used by Android vendor
+	  USB tethering configurations. The USB-IF RNDIS over Ethernet
+	  descriptors identify the control interface and its association.
+	  The generic Ethernet gadget layer creates the rndis%d netdev.
+	  On OnePlus SM8150 with IPA, also handle the vendor gsi.rmnet
+	  and gsi.dpl instances for QTI control and modem data transfers.
+
 config USB_CONFIGFS_EEM
 	bool "Ethernet Emulation Model (EEM)"
 	depends on USB_CONFIGFS
@@ -388,6 +428,35 @@ config USB_CONFIGFS_F_FS
 	  of composite gadgets such that some of the functions are
 	  implemented in kernel space (for instance Ethernet, serial or
 	  mass storage) and other are implemented in user space.
+
+config USB_CONFIGFS_F_MTP
+	bool "Android MTP and PTP"
+	depends on USB_CONFIGFS=y
+	help
+	  Provide the MTP and PTP configfs functions used by older
+	  Android USB configurations. Android's media transfer server
+	  exchanges protocol packets, file data and events through
+	  the /dev/mtp_usb device.
+
+config USB_CONFIGFS_F_ACC
+	bool "Android Open Accessory"
+	depends on USB_CONFIGFS=y && HID=y
+	help
+	  Support version 2 of the Android Open Accessory protocol. The
+	  accessory function appears in configfs and exchanges data with
+	  Android userspace through /dev/usb_accessory. It also handles
+	  the initial protocol requests before userspace selects the function.
+
+config USB_CONFIGFS_F_AUDIO_SRC
+	bool "Android Audio Source function"
+	depends on USB_CONFIGFS
+	depends on SND
+	select USB_LIBCOMPOSITE
+	select SND_PCM
+	help
+	  Provide the Android Open Accessory v2 audio_source configfs
+	  function. Audio played to the created ALSA PCM device is
+	  streamed to the USB host over an isochronous UAC 1.0 endpoint.
 
 config USB_CONFIGFS_F_UAC1
 	bool "Audio Class 1.0"
