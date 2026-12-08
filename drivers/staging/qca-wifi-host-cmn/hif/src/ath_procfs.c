@@ -16,14 +16,16 @@
  * PERFORMANCE OF THIS SOFTWARE.
  */
 
+#include "hif_main.h"
+
 #if defined(CONFIG_ATH_PROCFS_DIAG_SUPPORT)
 #include <linux/module.h>       /* Specifically, a module */
 #include <linux/kernel.h>       /* We're doing kernel work */
 #include <linux/version.h>      /* We're doing kernel work */
 #include <linux/proc_fs.h>      /* Necessary because we use the proc fs */
+#include <linux/mutex.h>
 #include <linux/uaccess.h>        /* for copy_from_user */
 #include "hif.h"
-#include "hif_main.h"
 #if defined(HIF_USB)
 #include "if_usb.h"
 #endif
@@ -41,19 +43,8 @@
 #define PROCFS_DIR              "cld"
 #endif
 
-/**
- * This structure hold information about the /proc file
- *
- */
-static struct proc_dir_entry *proc_file, *proc_dir;
-
-static void *get_hif_hdl_from_file(struct file *file)
-{
-	struct hif_opaque_softc *scn;
-
-	scn = (struct hif_opaque_softc *)PDE_DATA(file_inode(file));
-	return (void *)scn;
-}
+static struct proc_dir_entry *proc_dir;
+static DEFINE_MUTEX(athdiag_proc_lock);
 
 static ssize_t ath_procfs_diag_read(struct file *file, char __user *buf,
 				    size_t count, loff_t *pos)
@@ -65,7 +56,13 @@ static ssize_t ath_procfs_diag_read(struct file *file, char __user *buf,
 	uint32_t offset = 0, memtype = 0;
 	struct hif_target_info *tgt_info;
 
-	hif_hdl = get_hif_hdl_from_file(file);
+	if (!count)
+		return 0;
+
+	if (*pos < 0 || *pos > U32_MAX)
+		return -EINVAL;
+
+	hif_hdl = pde_data(file_inode(file));
 	scn = HIF_GET_SOFTC(hif_hdl);
 
 	if (scn->bus_ops.hif_addr_in_boundary(hif_hdl, (uint32_t)(*pos)))
@@ -136,7 +133,13 @@ static ssize_t ath_procfs_diag_write(struct file *file,
 	uint32_t offset = 0, memtype = 0;
 	struct hif_target_info *tgt_info;
 
-	hif_hdl = get_hif_hdl_from_file(file);
+	if (!count)
+		return 0;
+
+	if (*pos < 0 || *pos > U32_MAX)
+		return -EINVAL;
+
+	hif_hdl = pde_data(file_inode(file));
 	scn = HIF_GET_SOFTC(hif_hdl);
 
 	if (scn->bus_ops.hif_addr_in_boundary(hif_hdl, (uint32_t)(*pos)))
@@ -153,9 +156,8 @@ static ssize_t ath_procfs_diag_write(struct file *file,
 		return -EFAULT;
 	}
 
-	HIF_DBG("wr buff 0x%pK buf 0x%pK cnt %zu offset 0x%x value 0x%x",
-		 write_buffer, buf, count,
-		 (int)*pos, *((uint32_t *) write_buffer));
+	HIF_DBG("wr buff 0x%pK buf 0x%pK cnt %zu offset 0x%x",
+		write_buffer, buf, count, (u32)*pos);
 
 	tgt_info = hif_get_target_info_handle(GET_HIF_OPAQUE_HDL(hif_hdl));
 	if ((scn->bus_type == QDF_BUS_TYPE_SNOC) ||
@@ -198,51 +200,45 @@ out:
 		return -EIO;
 }
 
-static const struct file_operations athdiag_fops = {
-	.read = ath_procfs_diag_read,
-	.write = ath_procfs_diag_write,
+static const struct proc_ops athdiag_proc_ops = {
+	.proc_read = ath_procfs_diag_read,
+	.proc_write = ath_procfs_diag_write,
+	.proc_lseek = default_llseek,
 };
 
-/*
- * This function is called when the module is loaded
- *
- */
 int athdiag_procfs_init(void *scn)
 {
-	proc_dir = proc_mkdir(PROCFS_DIR, NULL);
-	if (!proc_dir) {
-		remove_proc_entry(PROCFS_DIR, NULL);
+	struct proc_dir_entry *dir;
+
+	guard(mutex)(&athdiag_proc_lock);
+	if (proc_dir)
+		return -EBUSY;
+
+	dir = proc_mkdir(PROCFS_DIR, NULL);
+	if (!dir) {
 		HIF_ERROR("%s: Error: Could not initialize /proc/%s",
-			__func__, PROCFS_DIR);
+			  __func__, PROCFS_DIR);
 		return -ENOMEM;
 	}
 
-	proc_file = proc_create_data(PROCFS_NAME, 0600, proc_dir,
-				     &athdiag_fops, (void *)scn);
-	if (!proc_file) {
-		remove_proc_entry(PROCFS_NAME, proc_dir);
+	if (!proc_create_data(PROCFS_NAME, 0600, dir, &athdiag_proc_ops,
+			      scn)) {
+		proc_remove(dir);
 		HIF_ERROR("%s: Could not initialize /proc/%s",
-			__func__, PROCFS_NAME);
+			  __func__, PROCFS_NAME);
 		return -ENOMEM;
 	}
 
+	proc_dir = dir;
 	HIF_DBG("/proc/%s/%s created", PROCFS_DIR, PROCFS_NAME);
-	return 0;               /* everything is ok */
+	return 0;
 }
 
-/*
- * This function is called when the module is unloaded
- *
- */
 void athdiag_procfs_remove(void)
 {
-	if (proc_dir) {
-		remove_proc_entry(PROCFS_NAME, proc_dir);
-		HIF_DBG("/proc/%s/%s removed", PROCFS_DIR, PROCFS_NAME);
-		remove_proc_entry(PROCFS_DIR, NULL);
-		HIF_DBG("/proc/%s removed", PROCFS_DIR);
-		proc_dir = NULL;
-	}
+	guard(mutex)(&athdiag_proc_lock);
+	proc_remove(proc_dir);
+	proc_dir = NULL;
 }
 #else
 int athdiag_procfs_init(void *scn)
