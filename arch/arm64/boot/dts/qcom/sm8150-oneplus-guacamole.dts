@@ -137,8 +137,6 @@
 			pinctrl-1 = <&popup_sleep>, <&popup_boost>, <&popup_mode0>,
 				    <&popup_control>, <&popup_step_pwm>,
 				    <&popup_free_fall>;
-
-			status = "disabled";
 		};
 	};
 
@@ -762,6 +760,10 @@
 		drive-push-pull;
 		output-low;
 	};
+};
+
+&pm8150l_lpg {
+	status = "okay";
 };
 
 &q6afedai {
