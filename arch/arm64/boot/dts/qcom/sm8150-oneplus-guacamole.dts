@@ -243,16 +243,53 @@
 			/* Keep LDO1 off until its input supply is identified. */
 			status = "disabled";
 		};
+
+		vreg_l3f_1p056: ldo3 {
+			regulator-min-microvolt = <1056000>;
+			regulator-max-microvolt = <1056000>;
+			/* Keep LDO3 off until its input supply is identified. */
+			status = "disabled";
+		};
 	};
 };
 
+&apps_smmu {
+	interconnects = <&system_noc MASTER_GEM_NOC_SNOC QCOM_ICC_TAG_ACTIVE_ONLY
+			 &config_noc SLAVE_IMEM_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
+};
+
+&camera_mem {
+	iommu-addresses = <&cam_icp 0 0 0 0x00500000>;
+};
+
+&cam_icp {
+	iommus = <&apps_smmu 0x2222 0>,
+		 <&apps_smmu 0x2080 0x20>,
+		 <&apps_smmu 0x2100 0x20>,
+		 <&apps_smmu 0x20c0 0>,
+		 <&apps_smmu 0x2140 0>;
+	memory-region = <&camera_mem>, <&camera_icp_iova>;
+	memory-region-names = "firmware", "iova";
+	status = "okay";
+};
+
 &camss {
+	qcom,icp = <&cam_icp>;
 	ports {
 		port@1 {
 			csiphy1_ep: endpoint {
 				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
 				data-lanes = <0 1 2>;
 				remote-endpoint = <&imx586_ep>;
+			};
+		};
+
+		port@2 {
+			csiphy2_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+				clock-lanes = <7>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&imx471_ep>;
 			};
 		};
 	};
@@ -289,47 +326,63 @@
 			imx586_ep: endpoint {
 				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
 				data-lanes = <0 1 2>;
-				link-frequencies = /bits/ 64 <842400000>;
+				link-frequencies = /bits/ 64 <680000000 698400000
+							      840000000 842400000
+							      1024000000 1056000000
+							      1312000000 1422400000
+							      2332800000>;
 				remote-endpoint = <&csiphy1_ep>;
 			};
 		};
 	};
 };
 
-&apps_smmu {
-	interconnects = <&system_noc MASTER_GEM_NOC_SNOC QCOM_ICC_TAG_ACTIVE_ONLY
-			 &config_noc SLAVE_IMEM_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
-};
+&cci1_i2c0 {
 
-&camera_mem {
-	iommu-addresses = <&cam_icp 0 0 0 0x00500000>;
-};
-
-&cam_icp {
-	iommus = <&apps_smmu 0x2222 0>,
-		 <&apps_smmu 0x2080 0x20>,
-		 <&apps_smmu 0x2100 0x20>,
-		 <&apps_smmu 0x20c0 0>,
-		 <&apps_smmu 0x2140 0>;
-	memory-region = <&camera_mem>, <&camera_icp_iova>;
-	memory-region-names = "firmware", "iova";
-	status = "okay";
-	qcom,icp = <&cam_icp>;
-				link-frequencies = /bits/ 64 <680000000 698400000
-							      840000000 842400000
-							      1024000000 1056000000
-							      1312000000 1422400000
-							      2332800000>;
 	imx471_eeprom: eeprom@54 {
 		compatible = "st,24c64", "atmel,24c64";
 		reg = <0x54>;
 		read-only;
 		vcc-supply = <&vreg_l1c_1p8>;
 	};
+	camera@10 {
+		compatible = "oneplus,guacamole-imx471", "sony,imx471";
+		reg = <0x10>;
 
+		clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clock-rates = <19200000>;
+		power-domains = <&camcc TITAN_TOP_GDSC>;
+
+		vana-supply = <&vreg_bob>;
+		vdig-supply = <&vreg_l3f_1p056>;
+		vif-supply = <&vreg_l1c_1p8>;
+
+		reset-gpios = <&tlmm 12 GPIO_ACTIVE_LOW>;
+		vana-enable-gpios = <&pm8150l_gpios 12 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-0 = <&imx471_mclk>, <&imx471_reset>, <&imx471_vana>;
+		pinctrl-names = "default";
+
+		orientation = <0>;
+		rotation = <90>;
 		nvmem = <&imx471_eeprom>;
 		nvmem-names = "module";
+
+		status = "disabled";
+
+		port {
+			imx471_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+				clock-lanes = <0>;
+				data-lanes = <1 2 3 4>;
 				link-frequencies = /bits/ 64 <250000000 400000000 748800000>;
+				remote-endpoint = <&csiphy2_ep>;
+			};
+		};
+	};
+};
+
 	imx481_eeprom: eeprom@50 {
 		compatible = "catalyst,24c64", "atmel,24c64";
 		reg = <0x50>;
@@ -340,8 +393,6 @@
 		nvmem = <&imx481_eeprom>;
 		nvmem-names = "module";
 				link-frequencies = /bits/ 64 <360960000 659200000>;
-};
-
 &dispcc {
 	status = "disabled";
 };
@@ -608,6 +659,14 @@
 };
 
 &pm8150l_gpios {
+	imx471_vana: imx471-vana-state {
+		pins = "gpio12";
+		function = "normal";
+		power-source = <0>;
+		input-disable;
+		output-low;
+	};
+
 	imx586_pvdd: imx586-pvdd-state {
 		pins = "gpio1";
 		function = "normal";
@@ -782,6 +841,20 @@
 		drive-strength = <2>;
 		bias-disable;
 		output-disable;
+	};
+
+	imx471_mclk: imx471-mclk-state {
+		pins = "gpio15";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	imx471_reset: imx471-reset-state {
+		pins = "gpio12";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
 	};
 
 	imx586_control: imx586-control-state {
@@ -1069,6 +1142,17 @@
 			sound-dai = <&q6routing 0>;
 			sound-dai = <&q6routing 0>;
 		};
+	};
+
+	incall-record-rx-dai-link {
+		link-name = "INCALL_RECORD_RX";
+
+		cpu {
+			sound-dai = <&q6afedai VOICE_RECORD_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing 0>;
 };
 
 &slpi_smp2p {
@@ -1085,17 +1169,6 @@
 		#address-cells = <0>;
 		#interrupt-cells = <2>;
 	};
-	};
-
-	incall-record-rx-dai-link {
-		link-name = "INCALL_RECORD_RX";
-
-		cpu {
-			sound-dai = <&q6afedai VOICE_RECORD_RX>;
-		};
-
-		platform {
-			sound-dai = <&q6routing 0>;
 		};
 	};
 
