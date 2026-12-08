@@ -86,6 +86,14 @@
 		};
 	};
 
+	compress-capture-dai-link {
+		link-name = "Compress9";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA17>;
+		};
+	};
+
 	ultrasound-rx-dai-link {
 		link-name = "Quaternary MI2S_RX Hostless Playback";
 
@@ -130,6 +138,12 @@
 
 	dai@f {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA16>;
+	};
+
+	dai@10 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA17>;
+		direction = <Q6ASM_DAI_TX>;
+		is-compress-dai;
 	};
 };
 

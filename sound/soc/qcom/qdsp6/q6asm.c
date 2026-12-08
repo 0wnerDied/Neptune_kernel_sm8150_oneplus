@@ -280,12 +280,6 @@ struct asm_data_cmd_read_v2 {
 	u32                  seq_id;
 } __packed;
 
-struct asm_data_cmd_read_v2_done {
-	u32	status;
-	u32	buf_addr_lsw;
-	u32	buf_addr_msw;
-};
-
 struct asm_stream_cmd_open_read_v3 {
 	u32                    mode_flags;
 	u32                    src_endpointype;
@@ -864,13 +858,17 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 	case ASM_DATA_EVENT_READ_DONE_V2:
 		client_event = ASM_CLIENT_EVENT_DATA_READ_DONE;
 		if (ac->io_mode & ASM_SYNC_IO_MODE) {
-			struct asm_data_cmd_read_v2_done *done = data->payload;
+			const struct q6asm_read_done *done = data->payload;
 			phys_addr_t phys;
 
 			guard(spinlock_irqsave)(&ac->lock);
 			port =  &ac->port[SNDRV_PCM_STREAM_CAPTURE];
 			if (!port->buf) {
 				ret = 0;
+				goto done;
+			}
+			if (data->payload_size < (int)sizeof(*done) || hdr->token >= port->num_periods) {
+				ret = -EPROTO;
 				goto done;
 			}
 
@@ -1788,20 +1786,20 @@ EXPORT_SYMBOL_GPL(q6asm_stream_remove_trailing_silence);
  * @rate: audio sample rate
  * @channels: number of audio channels.
  * @bits_per_sample: bits per sample
- * @pcm_v4: use the V4 format for packed 24-bit or 32-bit PCM
+ * @word_size: PCM v4 container width in bits, or zero for v2
  *
  * Return: Will be an negative value on error or zero on success
  */
 int q6asm_enc_cfg_blk_pcm_format_support(struct audio_client *ac,
 					 u32 stream_id, u32 rate,
 					 u32 channels,
-					 u16 bits_per_sample, bool pcm_v4)
+					 u16 bits_per_sample, u16 word_size)
 {
 	struct asm_multi_channel_pcm_enc_cfg *enc_cfg;
 	struct apr_pkt *pkt;
 	u8 *channel_mapping;
 	u32 frames_per_buf = 0;
-	size_t pcm_size = q6asm_pcm_format_size(pcm_v4);
+	size_t pcm_size = q6asm_pcm_format_size(word_size != 0);
 	int pkt_size = APR_HDR_SIZE + sizeof(enc_cfg->encdec) +
 		       sizeof(enc_cfg->encblk) + pcm_size;
 
@@ -1824,8 +1822,7 @@ int q6asm_enc_cfg_blk_pcm_format_support(struct audio_client *ac,
 	enc_cfg->pcm.bits_per_sample = bits_per_sample;
 	enc_cfg->pcm.sample_rate = rate;
 	enc_cfg->pcm.is_signed = 1;
-	if (pcm_v4)
-		enc_cfg->pcm.sample_word_size = bits_per_sample;
+	enc_cfg->pcm.sample_word_size = word_size;
 	channel_mapping = enc_cfg->pcm.channel_mapping;
 
 	if (q6dsp_map_channels(channel_mapping, channels))
