@@ -284,8 +284,6 @@
 		vreg_l3f_1p056: ldo3 {
 			regulator-min-microvolt = <1056000>;
 			regulator-max-microvolt = <1056000>;
-			/* Keep LDO3 off until its input supply is identified. */
-			status = "disabled";
 		};
 
 		vreg_l4f_1p056: ldo4 {
@@ -448,7 +446,12 @@
 	};
 };
 
+&cci1 {
+	status = "okay";
+};
+
 &cci1_i2c0 {
+	clock-frequency = <400000>;
 
 	imx471_eeprom: eeprom@54 {
 		compatible = "st,24c64", "atmel,24c64";
@@ -456,6 +459,7 @@
 		read-only;
 		vcc-supply = <&vreg_l1c_1p8>;
 	};
+
 	camera@10 {
 		compatible = "oneplus,guacamole-imx471", "sony,imx471";
 		reg = <0x10>;
@@ -479,8 +483,6 @@
 		rotation = <90>;
 		nvmem = <&imx471_eeprom>;
 		nvmem-names = "module";
-
-		status = "disabled";
 
 		port {
 			imx471_ep: endpoint {
@@ -1295,20 +1297,6 @@
 		#interrupt-cells = <2>;
 	};
 };
-	dai@8 {
-		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
-	};
-
-			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
-			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
-			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
-	interconnect-names = "gfx-mem", "cpu-cfg";
-};
-
-&gpucc {
-	qcom,qmp = <&aoss_qmp>;
-};
-
 &slpi_smp2p {
 	wakeup-source;
 
@@ -1325,17 +1313,31 @@
 	};
 };
 
+	dai@8 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
+	};
+
+};
+
 &q6routing {
 	#sound-dai-cells = <1>;
 			sound-dai = <&q6routing 0>;
 			sound-dai = <&q6routing 0>;
 	multimedia9-dai-link {
 		link-name = "MultiMedia9";
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
+			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
+			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
+	interconnect-names = "gfx-mem", "cpu-cfg";
 
 		cpu {
 			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA9>;
 		};
 	};
+
+&gpucc {
+	qcom,qmp = <&aoss_qmp>;
+};
 
 			sound-dai = <&q6routing 0>;
 			sound-dai = <&q6routing 0>;
