@@ -41,6 +41,15 @@ config CPU_FREQ_TIMES
 
          If in doubt, say N.
 
+config CPU_FREQ_UID_TIMES
+	bool "Android per-UID CPU frequency statistics"
+	depends on CPU_FREQ_STAT && UID_SYS_STATS && !PREEMPT_RT
+	help
+	  Report CPU time spent by each UID at every policy frequency.
+	  Android 14 uses /proc/uid_time_in_state when BPF CPU accounting
+	  is unavailable. The counters use USER_HZ units and persist when a
+	  CPU frequency policy is taken offline.
+
 choice
 	prompt "Default CPUFreq governor"
 	default CPU_FREQ_DEFAULT_GOV_USERSPACE if ARM_SA1110_CPUFREQ
