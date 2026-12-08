@@ -15,6 +15,8 @@
 #include <linux/uaccess.h>
 #include <linux/debugfs.h>
 #include <dsp/apr_audio-v2.h>
+#include "adsp_err.h"
+#include "q6_init.h"
 
 
 /* ERROR STRING */
@@ -154,20 +156,21 @@ char *adsp_err_get_err_str(u32 adsp_error)
 #if IS_ENABLED(CONFIG_SND_SOC_QDSP_DEBUG) && defined(CONFIG_DEBUG_FS)
 int __init adsp_err_init(void)
 {
-
-
 	debugfs_adsp_err = debugfs_create_file("msm_adsp_audio_debug",
 					       S_IFREG | 0444, NULL, NULL,
 					       &adsp_err_debug_ops);
 
 	return 0;
 }
-#else
-int __init adsp_err_init(void) { return 0; }
-
-#endif
 
 void adsp_err_exit(void)
 {
-	return;
+	debugfs_remove(debugfs_adsp_err);
 }
+#else
+int __init adsp_err_init(void) { return 0; }
+
+void adsp_err_exit(void)
+{
+}
+#endif
