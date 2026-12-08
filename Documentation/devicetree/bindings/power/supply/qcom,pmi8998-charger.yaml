@@ -60,6 +60,15 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: External battery fuel gauge providing SMB5 battery telemetry.
 
+  qcom,fg-profile-prefix:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 24
+    maxItems: 24
+    description:
+      First 24 bytes of the PM8150B Gen4 fuel gauge battery profile expected
+      in SRAM. The charger checks this signature before reporting resistance
+      and open-circuit voltage from the firmware-initialized gauge.
+
   qcom,usb-data-controller:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: USB gadget controller attached to the SMB5 USB input port.
@@ -67,6 +76,10 @@ properties:
   power-supplies:
     maxItems: 1
     description: USB Type-C power supply reporting PD status for SMB5.
+
+dependencies:
+  qcom,fg-profile-prefix:
+    - qcom,fuel-gauge
 
 required:
   - compatible
@@ -78,6 +91,17 @@ required:
 
 allOf:
   - $ref: power-supply.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - qcom,pmi8998-charger
+              - qcom,pm660-charger
+              - qcom,pm7250b-charger
+    then:
+      properties:
+        qcom,fg-profile-prefix: false
   - if:
       properties:
         compatible:
