@@ -964,6 +964,19 @@ config DRM_PANEL_SAMSUNG_LTL106HL02
 	  To compile this driver as a module, choose M here: the module
 	  will be called panel-samsung-ltl106hl02.
 
+config DRM_PANEL_SAMSUNG_ONEPLUS_DSC
+	tristate "Samsung S6E3HC2 panel for the OnePlus 7 Pro"
+	depends on GPIOLIB && OF && REGULATOR
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	select DRM_DISPLAY_HELPER
+	select DRM_DISPLAY_DSC_HELPER
+	help
+	  Enable the Samsung 1440x3120 AMOLED command-mode panel found in the
+	  OnePlus 7 Pro. The panel uses Display Stream Compression over DSI.
+	  The driver supports the native resolution at 60 and 90 Hz and
+	  controls brightness through DSI commands.
+
 config DRM_PANEL_SAMSUNG_S6E3FA7
 	tristate "Samsung S6E3FA7 panel driver"
 	depends on OF
