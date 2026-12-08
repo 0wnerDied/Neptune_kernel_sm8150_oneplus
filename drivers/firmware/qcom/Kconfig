@@ -79,13 +79,13 @@ config QCOM_QSEECOM
 	  Select Y here to enable the QSEECOM interface driver.
 
 config QCOM_QSEECOM_LEGACY
-	bool "OnePlus 7 Pro legacy QSEECOM session setup"
+	bool "OnePlus 7 Pro legacy QSEECOM transport"
 	depends on QCOM_QSEECOM && ARM64 && DMABUF_HEAPS_QCOM_ION
 	help
-	  Expose the legacy session setup ioctls for the Keymaster trusted
-	  app loaded by the OnePlus 7 Pro bootloader. This provides app lookup
-	  and shared-memory binding for firmware transport development.
-	  Complete command and listener handling requires further support.
+	  Expose the legacy QSEECOM session, command and listener ioctls
+	  for the Keymaster app loaded by the OnePlus 7 Pro bootloader.
+	  The transport exchanges data with the device's registered
+	  QSEECOM listeners using their dedicated shared memory pool.
 
 config QCOM_QSEECOM_UEFISECAPP
 	bool "Qualcomm SEE UEFI Secure App client driver"
