@@ -6685,8 +6685,7 @@ QDF_STATUS csr_roam_process_command(struct mac_context *mac, tSmeCmd *pCommand)
 			status = QDF_STATUS_E_FAILURE;
 			break;
 		}
-		/* Fall through for success case */
-
+		fallthrough;
 	default:
 		csr_roam_state_change(mac, eCSR_ROAMING_STATE_JOINING,
 				sessionId);
@@ -20449,6 +20448,7 @@ static void csr_free_cmd_memory(struct mac_context *mac, tSmeCmd *pCommand)
 		break;
 	case e_sme_command_set_hw_mode:
 		csr_release_command_set_hw_mode(mac, pCommand);
+		break;
 	default:
 		break;
 	}
