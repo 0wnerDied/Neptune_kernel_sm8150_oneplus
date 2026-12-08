@@ -1061,7 +1061,32 @@ static const struct power_supply_desc smb5_usb_desc = {
 	.properties = smb5_usb_properties,
 	.num_properties = ARRAY_SIZE(smb5_usb_properties),
 	.get_property = smb5_get_usb_property,
+	.external_power_changed = power_supply_changed,
 };
+
+static const enum power_supply_property smb5_pd_properties[] = {
+	POWER_SUPPLY_PROP_PD_ACTIVE,
+};
+
+static int smb5_get_pd_property(struct power_supply *psy,
+				const struct power_supply_ext *ext, void *data,
+				enum power_supply_property prop,
+				union power_supply_propval *val)
+{
+	return power_supply_get_property_direct(data, prop, val);
+}
+
+static const struct power_supply_ext smb5_pd_extension = {
+	.name = "smb5-usb-pd",
+	.properties = smb5_pd_properties,
+	.num_properties = ARRAY_SIZE(smb5_pd_properties),
+	.get_property = smb5_get_pd_property,
+};
+
+static void smb5_unregister_pd_extension(void *data)
+{
+	power_supply_unregister_extension(data, &smb5_pd_extension);
+}
 
 static int smb5_register_usb_supply(struct smb_chip *chip)
 {
@@ -1069,7 +1094,20 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 		.drv_data = chip,
 		.fwnode = dev_fwnode(chip->dev),
 	};
+	struct power_supply *pd_supply = NULL;
 	int ret;
+
+	if (device_property_present(chip->dev, "power-supplies")) {
+		pd_supply = devm_power_supply_get_by_reference(chip->dev,
+							       "power-supplies");
+		if (IS_ERR(pd_supply))
+			return PTR_ERR(pd_supply);
+		if (!pd_supply)
+			return -EPROBE_DEFER;
+		if (!device_link_add(chip->dev, pd_supply->dev.parent,
+				     DL_FLAG_AUTOREMOVE_CONSUMER))
+			return -EINVAL;
+	}
 
 	if (device_property_match_string(chip->dev, "io-channel-names", "mid_voltage") >= 0) {
 		chip->mid_v_chan = devm_iio_channel_get(chip->dev, "mid_voltage");
@@ -1082,6 +1120,19 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 	if (IS_ERR(chip->chg_psy))
 		return dev_err_probe(chip->dev, PTR_ERR(chip->chg_psy),
 				     "Failed to register USB power supply\n");
+
+	if (pd_supply) {
+		ret = power_supply_register_extension(chip->chg_psy,
+						      &smb5_pd_extension,
+						      pd_supply->dev.parent,
+						      pd_supply);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(chip->dev, smb5_unregister_pd_extension,
+					       chip->chg_psy);
+		if (ret)
+			return ret;
+	}
 
 	ret = smb_init_irq(chip, &chip->cable_irq, "usb-plugin", smb_handle_usb_icl_change);
 	if (ret)

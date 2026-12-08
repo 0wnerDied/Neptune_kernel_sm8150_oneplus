@@ -8542,6 +8542,7 @@ enum tcpm_psy_online_states {
 
 static enum power_supply_property tcpm_psy_props[] = {
 	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_PD_ACTIVE,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_VOLTAGE_MIN,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX,
@@ -8653,6 +8654,15 @@ static int tcpm_psy_get_prop(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_USB_TYPE:
 		val->intval = port->usb_type;
+		break;
+	case POWER_SUPPLY_PROP_PD_ACTIVE:
+		if (!READ_ONCE(port->pd_capable))
+			val->intval = POWER_SUPPLY_PD_INACTIVE;
+		else if (READ_ONCE(port->pwr_role) == TYPEC_SINK &&
+			 READ_ONCE(port->pps_data.supported))
+			val->intval = POWER_SUPPLY_PD_PPS_ACTIVE;
+		else
+			val->intval = POWER_SUPPLY_PD_ACTIVE;
 		break;
 	case POWER_SUPPLY_PROP_ONLINE:
 		ret = tcpm_psy_get_online(port, val);
