@@ -1,0 +1,77 @@
+/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
+#ifndef _UAPI_LINUX_QCOM_CAM_REQ_MGR_H
+#define _UAPI_LINUX_QCOM_CAM_REQ_MGR_H
+
+#include <linux/ioctl.h>
+#include <linux/types.h>
+#include <linux/videodev2.h>
+
+#define CAM_HANDLE_USER_POINTER		1
+
+struct cam_control {
+	__u32 op_code;
+	__u32 size;
+	__u32 handle_type;
+	__u32 reserved;
+	__u64 handle;
+};
+
+#define VIDIOC_CAM_CONTROL \
+	_IOWR('V', BASE_VIDIOC_PRIVATE, struct cam_control)
+
+#define CAM_REQ_MGR_ALLOC_BUF		0x112
+#define CAM_REQ_MGR_MAP_BUF		0x113
+#define CAM_REQ_MGR_RELEASE_BUF		0x114
+
+#define CAM_MEM_FLAG_HW_READ_WRITE	(1U << 0)
+#define CAM_MEM_FLAG_HW_READ_ONLY	(1U << 1)
+#define CAM_MEM_FLAG_HW_WRITE_ONLY	(1U << 2)
+#define CAM_MEM_FLAG_KMD_ACCESS		(1U << 3)
+#define CAM_MEM_FLAG_UMD_ACCESS		(1U << 4)
+#define CAM_MEM_FLAG_PROTECTED_MODE	(1U << 5)
+#define CAM_MEM_FLAG_CMD_BUF_TYPE	(1U << 6)
+#define CAM_MEM_FLAG_PIXEL_BUF_TYPE	(1U << 7)
+#define CAM_MEM_FLAG_STATS_BUF_TYPE	(1U << 8)
+#define CAM_MEM_FLAG_PACKET_BUF_TYPE	(1U << 9)
+#define CAM_MEM_FLAG_CACHE		(1U << 10)
+#define CAM_MEM_FLAG_HW_SHARED_ACCESS	(1U << 11)
+#define CAM_MEM_FLAG_CDSP_OUTPUT	(1U << 12)
+
+#define CAM_MEM_MMU_MAX_HANDLE		16
+
+struct cam_mem_alloc_out_params {
+	__u32 buf_handle;
+	__s32 fd;
+	__u64 vaddr;
+};
+
+struct cam_mem_map_out_params {
+	__u32 buf_handle;
+	__u32 reserved;
+	__u64 vaddr;
+};
+
+struct cam_mem_mgr_alloc_cmd {
+	__u64 len;
+	__u64 align;
+	__s32 mmu_hdls[CAM_MEM_MMU_MAX_HANDLE];
+	__u32 num_hdl;
+	__u32 flags;
+	struct cam_mem_alloc_out_params out;
+};
+
+struct cam_mem_mgr_map_cmd {
+	__s32 mmu_hdls[CAM_MEM_MMU_MAX_HANDLE];
+	__u32 num_hdl;
+	__u32 flags;
+	__s32 fd;
+	__u32 reserved;
+	struct cam_mem_map_out_params out;
+};
+
+struct cam_mem_mgr_release_cmd {
+	__s32 buf_handle;
+	__u32 reserved;
+};
+
+#endif

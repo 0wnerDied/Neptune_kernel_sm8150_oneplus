@@ -25,3 +25,12 @@ config VIDEO_QCOM_CAM_SYNC
 	  used by SM8150 Android userspace. The legacy media graph exposes
 	  a V4L2 node that creates per-open fence handles and reports
 	  completion through V4L2 events.
+
+config VIDEO_QCOM_CAM_REQ_MGR_MEM
+	bool "Qualcomm legacy camera request buffer management"
+	depends on IOMMU_API && DMABUF_HEAPS_SYSTEM=y
+	help
+	  Build the memory backend for the Qualcomm SM8150 camera request
+	  manager. This connects CamX buffer handles to DMA-BUFs mapped by
+	  the native camera producer's DMA devices. A producer must supply
+	  its live IOMMU contexts to open this interface.
