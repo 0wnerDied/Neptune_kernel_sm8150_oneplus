@@ -37,9 +37,10 @@ static void rmnet_set_skb_proto(struct sk_buff *skb)
 /* Generic handler */
 
 static void
-rmnet_deliver_skb(struct sk_buff *skb)
+rmnet_deliver_skb(struct sk_buff *skb, struct rmnet_port *port)
 {
 	struct rmnet_priv *priv = netdev_priv(skb->dev);
+	u32 batch = 0;
 
 	skb_reset_transport_header(skb);
 	skb_reset_network_header(skb);
@@ -47,7 +48,9 @@ rmnet_deliver_skb(struct sk_buff *skb)
 
 	skb->pkt_type = PACKET_HOST;
 	skb_set_mac_header(skb, 0);
-	gro_cells_receive(&priv->gro_cells, skb);
+	if (READ_ONCE(port->data_format) & RMNET_DL_MARKER_FLAGS)
+		batch = atomic_read(&port->dl_batch);
+	gro_cells_receive_batch(&priv->gro_cells, skb, batch);
 }
 
 /* MAP handler */
@@ -62,11 +65,10 @@ __rmnet_map_ingress_handler(struct sk_buff *skb,
 	u8 mux_id;
 
 	if (map_header->flags & MAP_CMD_FLAG) {
-		/* Packet contains a MAP command (not data) */
-		if (port->data_format & RMNET_FLAGS_INGRESS_MAP_COMMANDS)
-			return rmnet_map_command(skb, port);
-
-		goto free_skb;
+#if IS_ENABLED(CONFIG_RMNET_DFC)
+		WRITE_ONCE(port->wda_dl_msg, true);
+#endif
+		return rmnet_map_command(skb, port);
 	}
 
 	mux_id = map_header->mux_id;
@@ -98,7 +100,8 @@ __rmnet_map_ingress_handler(struct sk_buff *skb,
 	}
 
 	skb_trim(skb, len);
-	rmnet_deliver_skb(skb);
+	rmnet_wda_activity(port);
+	rmnet_deliver_skb(skb, port);
 	return;
 
 free_skb:
@@ -264,7 +267,9 @@ void rmnet_egress_handler(struct sk_buff *skb)
 	err = rmnet_map_egress_handler(skb, port, mux_id, orig_dev);
 	if (err == -ENOMEM)
 		goto drop;
-	else if (err == -EINPROGRESS)
+
+	rmnet_wda_activity(port);
+	if (err == -EINPROGRESS)
 		return;
 
 	rmnet_vnd_tx_fixup(skb, orig_dev);

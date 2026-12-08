@@ -2021,11 +2021,16 @@ enum {
 #define RMNET_FLAGS_EGRESS_MAP_CKSUMV4            (1U << 3)
 #define RMNET_FLAGS_INGRESS_MAP_CKSUMV5           (1U << 4)
 #define RMNET_FLAGS_EGRESS_MAP_CKSUMV5            (1U << 5)
+#define RMNET_FLAGS_INGRESS_DL_MARKER_V2          (1U << 29)
+#define RMNET_FLAGS_INGRESS_DL_MARKER_V1          (1U << 30)
 
 enum {
 	IFLA_RMNET_UNSPEC,
 	IFLA_RMNET_MUX_ID,
 	IFLA_RMNET_FLAGS,
+	IFLA_RMNET_DFC_QOS,
+	IFLA_RMNET_UL_AGG_PARAMS = 4,
+	IFLA_RMNET_UL_AGG_STATE_ID,
 	__IFLA_RMNET_MAX,
 };
 
@@ -2034,6 +2039,14 @@ enum {
 struct ifla_rmnet_flags {
 	__u32	flags;
 	__u32	mask;
+};
+
+/* CodeLinaro uplink aggregation RTNETLINK payload. */
+struct ifla_rmnet_ul_agg_params {
+	__u16	bytes;
+	__u8	packets;
+	__u8	features; /* use zero */
+	__u32	time_nsec;
 };
 
 /* MCTP section */

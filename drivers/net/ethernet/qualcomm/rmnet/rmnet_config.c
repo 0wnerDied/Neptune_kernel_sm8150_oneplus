@@ -5,9 +5,11 @@
  */
 
 #include <net/sock.h>
+#include <linux/if_rmnet.h>
 #include <linux/module.h>
 #include <linux/netlink.h>
 #include <linux/netdevice.h>
+#include <linux/rtnetlink.h>
 #include "rmnet_config.h"
 #include "rmnet_handlers.h"
 #include "rmnet_vnd.h"
@@ -18,8 +20,30 @@
 
 static const struct nla_policy rmnet_policy[IFLA_RMNET_MAX + 1] = {
 	[IFLA_RMNET_MUX_ID]	= { .type = NLA_U16 },
-	[IFLA_RMNET_FLAGS]	= { .len = sizeof(struct ifla_rmnet_flags) },
+	[IFLA_RMNET_FLAGS]	= {
+		.type = NLA_UNSPEC,
+		.len = sizeof(struct ifla_rmnet_flags),
+	},
+	[IFLA_RMNET_DFC_QOS]	= {
+		.type = NLA_UNSPEC,
+		.len = sizeof(struct tcmsg),
+	},
+	[IFLA_RMNET_UL_AGG_PARAMS] =
+		NLA_POLICY_EXACT_LEN(sizeof(struct ifla_rmnet_ul_agg_params)),
+	[IFLA_RMNET_UL_AGG_STATE_ID] = NLA_POLICY_MAX(NLA_U8, 0),
 };
+
+static void rmnet_update_ul_agg(struct rmnet_port *port, struct nlattr *attr)
+{
+	const struct ifla_rmnet_ul_agg_params *params;
+
+	if (!attr)
+		return;
+
+	params = nla_data(attr);
+	rmnet_map_update_ul_agg_config(port, params->bytes, params->packets,
+				       params->time_nsec);
+}
 
 static int rmnet_is_real_dev_registered(const struct net_device *real_dev)
 {
@@ -73,6 +97,7 @@ static int rmnet_register_real_device(struct net_device *real_dev,
 		return -ENOMEM;
 
 	port->dev = real_dev;
+	atomic_set(&port->dl_batch, 0);
 	rc = netdev_rx_handler_register(real_dev, rmnet_rx_handler, port);
 	if (rc) {
 		kfree(port);
@@ -143,6 +168,11 @@ static int rmnet_newlink(struct net_device *dev,
 		return -ENODEV;
 	}
 
+	if (!data || !data[IFLA_RMNET_MUX_ID]) {
+		NL_SET_ERR_MSG_MOD(extack, "MUX ID not specified");
+		return -EINVAL;
+	}
+
 	ep = kzalloc_obj(*ep);
 	if (!ep)
 		return -ENOMEM;
@@ -177,6 +207,7 @@ static int rmnet_newlink(struct net_device *dev,
 
 	netdev_dbg(dev, "data format [0x%08X]\n", data_format);
 	port->data_format = data_format;
+	rmnet_update_ul_agg(port, data[IFLA_RMNET_UL_AGG_PARAMS]);
 
 	return 0;
 
@@ -280,17 +311,39 @@ static struct notifier_block rmnet_dev_notifier __read_mostly = {
 static int rmnet_rtnl_validate(struct nlattr *tb[], struct nlattr *data[],
 			       struct netlink_ext_ack *extack)
 {
-	u16 mux_id;
+	const struct ifla_rmnet_ul_agg_params *params;
 
-	if (!data || !data[IFLA_RMNET_MUX_ID]) {
-		NL_SET_ERR_MSG_MOD(extack, "MUX ID not specified");
+	if (!data || (!data[IFLA_RMNET_MUX_ID] &&
+		      !data[IFLA_RMNET_FLAGS] &&
+		      !data[IFLA_RMNET_DFC_QOS] &&
+		      !data[IFLA_RMNET_UL_AGG_PARAMS])) {
+		NL_SET_ERR_MSG_MOD(extack, "no rmnet link attributes specified");
 		return -EINVAL;
 	}
 
-	mux_id = nla_get_u16(data[IFLA_RMNET_MUX_ID]);
-	if (mux_id > (RMNET_MAX_LOGICAL_EP - 1)) {
+	if (data[IFLA_RMNET_MUX_ID] &&
+	    nla_get_u16(data[IFLA_RMNET_MUX_ID]) >= RMNET_MAX_LOGICAL_EP) {
 		NL_SET_ERR_MSG_MOD(extack, "invalid MUX ID");
 		return -ERANGE;
+	}
+
+	if (!data[IFLA_RMNET_UL_AGG_PARAMS])
+		return 0;
+
+	params = nla_data(data[IFLA_RMNET_UL_AGG_PARAMS]);
+	if (params->features) {
+		NL_SET_ERR_MSG_ATTR(extack, data[IFLA_RMNET_UL_AGG_PARAMS],
+				    "uplink aggregation features are unsupported");
+		return -EOPNOTSUPP;
+	}
+
+	if (params->bytes > RMNET_AGG_MAX_BYTES ||
+	    params->packets > RMNET_AGG_MAX_PACKETS ||
+	    (params->packets > 1 && !params->bytes) ||
+	    params->time_nsec < NSEC_PER_MSEC) {
+		NL_SET_ERR_MSG_ATTR(extack, data[IFLA_RMNET_UL_AGG_PARAMS],
+				    "invalid uplink aggregation limits");
+		return -EINVAL;
 	}
 
 	return 0;
@@ -355,6 +408,10 @@ static int rmnet_changelink(struct net_device *dev, struct nlattr *tb[],
 		}
 	}
 
+	if (data[IFLA_RMNET_DFC_QOS])
+		netdev_dbg(dev, "ignoring vendor DFC QoS attribute\n");
+
+	rmnet_update_ul_agg(port, data[IFLA_RMNET_UL_AGG_PARAMS]);
 	return 0;
 }
 
@@ -364,15 +421,50 @@ static size_t rmnet_get_size(const struct net_device *dev)
 		/* IFLA_RMNET_MUX_ID */
 		nla_total_size(2) +
 		/* IFLA_RMNET_FLAGS */
-		nla_total_size(sizeof(struct ifla_rmnet_flags));
+		nla_total_size(sizeof(struct ifla_rmnet_flags)) +
+		/* IFLA_RMNET_UL_AGG_PARAMS */
+		nla_total_size(sizeof(struct ifla_rmnet_ul_agg_params));
 }
+
+static int rmnet_fill_ul_agg_info(struct sk_buff *skb, struct rmnet_port *port)
+{
+	struct ifla_rmnet_ul_agg_params params = {};
+	u64 time_nsec;
+
+	spin_lock_bh(&port->agg_lock);
+	params.bytes = port->egress_agg_params.bytes;
+	params.packets = port->egress_agg_params.count;
+	time_nsec = port->egress_agg_params.time_nsec;
+	spin_unlock_bh(&port->agg_lock);
+
+	if (time_nsec > U32_MAX)
+		return 0;
+
+	params.time_nsec = time_nsec;
+	return nla_put(skb, IFLA_RMNET_UL_AGG_PARAMS, sizeof(params), &params);
+}
+
+bool rmnet_vnd_get_mux_id(const struct net_device *dev,
+			 const struct net_device *real_dev, u8 *mux_id)
+{
+	struct rmnet_priv *priv;
+
+	if (!dev || dev->rtnl_link_ops != &rmnet_link_ops)
+		return false;
+	priv = netdev_priv(dev);
+	if (READ_ONCE(priv->real_dev) != real_dev)
+		return false;
+	*mux_id = READ_ONCE(priv->mux_id);
+	return true;
+}
+EXPORT_SYMBOL_GPL(rmnet_vnd_get_mux_id);
 
 static int rmnet_fill_info(struct sk_buff *skb, const struct net_device *dev)
 {
 	struct rmnet_priv *priv = netdev_priv(dev);
 	struct net_device *real_dev;
 	struct ifla_rmnet_flags f;
-	struct rmnet_port *port;
+	struct rmnet_port *port = NULL;
 
 	real_dev = priv->real_dev;
 
@@ -389,6 +481,9 @@ static int rmnet_fill_info(struct sk_buff *skb, const struct net_device *dev)
 	f.mask  = ~0;
 
 	if (nla_put(skb, IFLA_RMNET_FLAGS, sizeof(f), &f))
+		goto nla_put_failure;
+
+	if (port && rmnet_fill_ul_agg_info(skb, port))
 		goto nla_put_failure;
 
 	return 0;

@@ -71,4 +71,18 @@ struct rmnet_map_v5_csum_header {
 #define MAPV5_CSUMINFO_VALID_FLAG	BIT(7)
 
 #define RMNET_MAP_HEADER_TYPE_CSUM_OFFLOAD 2
+
+struct net_device;
+
+#if IS_REACHABLE(CONFIG_RMNET)
+bool rmnet_vnd_get_mux_id(const struct net_device *dev,
+			 const struct net_device *real_dev, u8 *mux_id);
+#else
+static inline bool rmnet_vnd_get_mux_id(const struct net_device *dev,
+				       const struct net_device *real_dev, u8 *mux_id)
+{
+	return false;
+}
+#endif
+
 #endif /* !(_LINUX_IF_RMNET_H_) */

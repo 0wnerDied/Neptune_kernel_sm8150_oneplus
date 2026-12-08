@@ -13,6 +13,8 @@
 #define _RMNET_CONFIG_H_
 
 #define RMNET_MAX_LOGICAL_EP 255
+#define RMNET_AGG_MAX_PACKETS 64
+#define RMNET_AGG_MAX_BYTES 32768
 
 struct rmnet_endpoint {
 	u8 mux_id;
@@ -33,6 +35,7 @@ struct rmnet_egress_agg_params {
 struct rmnet_port {
 	struct net_device *dev;
 	u32 data_format;
+	atomic_t dl_batch;
 	u8 nr_rmnet_devs;
 	u8 rmnet_mode;
 	struct hlist_head muxed_ep[RMNET_MAX_LOGICAL_EP];
