@@ -15,6 +15,7 @@
 #include <linux/kref.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/rcupdate.h>
 #include <linux/spinlock.h>
 #include <linux/delay.h>
 #include <linux/sizes.h>
@@ -28,6 +29,7 @@
 #include "q6core.h"
 #include "q6afe.h"
 #include "q6afe-a2dp.h"
+#include "q6afe-proxy.h"
 #include "q6dsp-dma.h"
 #include "q6elliptic.h"
 
@@ -431,6 +433,16 @@
 #define AFE_RSP_MAP		0x000100eb
 #define AFE_CMD_UNMAP		0x000100ec
 #define AFE_SHMEM8_4K_POOL	3
+#define AFE_PROXY_TOKEN		BIT(30)
+#define AFE_PROXY_REGISTER	0x000100e0
+#define AFE_PROXY_UNREGISTER	0x000100e1
+#define AFE_PROXY_WRITE		0x000100ed
+#define AFE_PROXY_READ		0x000100ee
+#define AFE_PROXY_STATUS	0x00010105
+#define AFE_PROXY_STATUS_STOP	1
+#define AFE_PARAM_ID_RT_PROXY_CONFIG	0x00010213
+#define AFE_PORT_ID_RT_PROXY_RX	0x2000
+#define AFE_PORT_ID_RT_PROXY_TX	0x2001
 #define AFE_MODULE_FEEDBACK	0x00010257
 #define AFE_PARAM_ID_FEEDBACK_PATH_CFG	0x0001022c
 #define AFE_MODULE_NXP_SPEAKER_RX	0x1000b911
@@ -480,6 +492,38 @@ struct q6afe_unmap_packet {
 	struct apr_hdr hdr;
 	__le32 handle;
 } __packed;
+
+struct q6afe_proxy_config {
+	__le32 version;
+	__le16 bit_width;
+	__le16 interleaved;
+	__le16 frame_size;
+	__le16 jitter_allowance;
+	__le16 low_water_mark;
+	__le16 high_water_mark;
+	__le32 sample_rate;
+	__le16 num_channels;
+	__le16 reserved;
+};
+
+struct q6afe_proxy_subscription {
+	struct apr_hdr hdr;
+	__le16 port;
+	__le16 reserved;
+} __packed;
+
+struct q6afe_proxy_packet {
+	struct apr_hdr hdr;
+	__le16 port;
+	__le16 reserved;
+	__le32 addr_lo;
+	__le32 addr_hi;
+	__le32 handle;
+	__le32 bytes;
+} __packed;
+
+static_assert(sizeof(struct q6afe_proxy_config) == 24);
+static_assert(sizeof(struct q6afe_proxy_packet) == APR_HDR_SIZE + 20);
 
 struct q6afe_calibration_packet {
 	struct apr_hdr hdr;
@@ -775,6 +819,7 @@ union afe_port_config {
 	struct afe_param_id_tdm_cfg	tdm_cfg;
 	struct afe_param_id_cdc_dma_cfg	dma_cfg;
 	struct afe_param_id_usb_cfg usb_cfg;
+	struct q6afe_proxy_config proxy_cfg;
 } __packed;
 
 
@@ -804,6 +849,7 @@ struct q6afe_port {
 	int id;
 	int cfg_type;
 	struct q6afe *afe;
+	struct q6afe_proxy_events __rcu *proxy_events;
 	struct kref refcount;
 	struct list_head node;
 };
@@ -1127,6 +1173,8 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 				LPI_MI2S_RX_6, 1, 1},
 	[LPI_MI2S_TX_6] = { AFE_PORT_ID_INT6_MI2S_TX,
 				LPI_MI2S_TX_6, 0, 1},
+	[AFE_PCM_RX] = { AFE_PORT_ID_RT_PROXY_RX, AFE_PCM_RX, 1, 1 },
+	[AFE_PCM_TX] = { AFE_PORT_ID_RT_PROXY_TX, AFE_PCM_TX, 0, 1 },
 };
 
 static void q6afe_port_free(struct kref *ref)
@@ -1239,6 +1287,187 @@ static int q6afe_send_sync(struct q6afe *afe, struct q6dsp_dma_lease *lease,
 	reply->token = 0;
 	return ret;
 }
+
+int q6afe_proxy_map(struct q6afe_port *port, struct q6afe_proxy_buffer *buffer,
+		    dma_addr_t iova, size_t bytes)
+{
+	struct q6afe_map_packet pkt = {
+		.hdr = {
+			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
+			.pkt_size = sizeof(pkt),
+			.opcode = AFE_CMD_MAP,
+		},
+		.pool = cpu_to_le16(AFE_SHMEM8_4K_POOL),
+		.regions = cpu_to_le16(1),
+	};
+	struct q6afe *afe = port->afe;
+	bool uncertain = false;
+	phys_addr_t address;
+	int ret;
+
+	if (!afe->dma_dev || !bytes || bytes > U32_MAX ||
+	    !IS_ALIGNED(bytes, SZ_4K) || !IS_ALIGNED(iova, SZ_4K))
+		return -EINVAL;
+	if (buffer->lease)
+		return -EBUSY;
+	ret = q6dsp_dma_encode_address(iova, bytes, &address);
+	if (ret)
+		return ret;
+	buffer->lease = q6dsp_dma_begin_lease(afe->dma_dev);
+	if (IS_ERR(buffer->lease)) {
+		ret = PTR_ERR(buffer->lease);
+		buffer->lease = NULL;
+		return ret;
+	}
+
+	pkt.addr_lo = cpu_to_le32(lower_32_bits(address));
+	pkt.addr_hi = cpu_to_le32(upper_32_bits(address));
+	pkt.size = cpu_to_le32(bytes);
+	guard(mutex)(&afe->lock);
+	ret = q6afe_send_sync(afe, buffer->lease, (struct apr_pkt *)&pkt,
+			     &buffer->handle, &uncertain);
+	if (ret && !uncertain) {
+		q6dsp_dma_release_lease(buffer->lease, NULL);
+		buffer->lease = NULL;
+		return ret;
+	}
+	buffer->address = address;
+	buffer->bytes = bytes;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6afe_proxy_map);
+
+int q6afe_proxy_unmap(struct q6afe_port *port, struct q6afe_proxy_buffer *buffer)
+{
+	struct q6afe_unmap_packet pkt = {
+		.hdr = {
+			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
+			.pkt_size = sizeof(pkt),
+			.opcode = AFE_CMD_UNMAP,
+		},
+		.handle = cpu_to_le32(buffer->handle),
+	};
+	struct q6afe *afe = port->afe;
+	int ret;
+
+	if (!buffer->lease)
+		return 0;
+	if (!buffer->handle)
+		return -ETIMEDOUT;
+	guard(mutex)(&afe->lock);
+	ret = q6afe_send_sync(afe, buffer->lease, (struct apr_pkt *)&pkt, NULL, NULL);
+	if (ret)
+		return ret;
+	q6dsp_dma_release_lease(buffer->lease, NULL);
+	*buffer = (struct q6afe_proxy_buffer) {};
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6afe_proxy_unmap);
+
+static int q6afe_proxy_subscription(struct q6afe_port *port, u32 opcode)
+{
+	struct q6afe_proxy_subscription pkt = {
+		.hdr = {
+			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
+			.pkt_size = sizeof(pkt),
+			.src_port = 1,
+			.dest_port = 1,
+			.opcode = opcode,
+		},
+		.port = cpu_to_le16(port->id),
+	};
+
+	return q6afe_send_sync(port->afe, NULL, (struct apr_pkt *)&pkt, NULL, NULL);
+}
+
+int q6afe_proxy_subscribe(struct q6afe_port *port, struct q6afe_proxy_events *events)
+{
+	struct q6afe *afe = port->afe;
+	int ret;
+
+	scoped_guard(mutex, &afe->lock) {
+		if (rcu_access_pointer(port->proxy_events))
+			return -EBUSY;
+		rcu_assign_pointer(port->proxy_events, events);
+		ret = q6afe_proxy_subscription(port, AFE_PROXY_REGISTER);
+		if (ret) {
+			rcu_assign_pointer(port->proxy_events, NULL);
+			q6afe_proxy_subscription(port, AFE_PROXY_UNREGISTER);
+		}
+	}
+	if (ret)
+		synchronize_rcu();
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6afe_proxy_subscribe);
+
+int q6afe_proxy_unsubscribe(struct q6afe_port *port)
+{
+	struct q6afe *afe = port->afe;
+	int ret;
+
+	scoped_guard(mutex, &afe->lock) {
+		rcu_assign_pointer(port->proxy_events, NULL);
+		ret = q6afe_proxy_subscription(port, AFE_PROXY_UNREGISTER);
+	}
+	synchronize_rcu();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6afe_proxy_unsubscribe);
+
+int q6afe_proxy_start(struct q6afe_port *port, unsigned int rate,
+		      unsigned int channels, unsigned int period_bytes)
+{
+	port->port_cfg.proxy_cfg = (struct q6afe_proxy_config) {
+		.version = cpu_to_le32(1),
+		.bit_width = cpu_to_le16(16),
+		.interleaved = cpu_to_le16(1),
+		.frame_size = cpu_to_le16(period_bytes),
+		.jitter_allowance = cpu_to_le16(period_bytes / 2),
+		.sample_rate = cpu_to_le32(rate),
+		.num_channels = cpu_to_le16(channels),
+	};
+
+	return q6afe_port_start(port, NULL);
+}
+EXPORT_SYMBOL_GPL(q6afe_proxy_start);
+
+u32 q6afe_proxy_next_token(void)
+{
+	return AFE_PROXY_TOKEN | (atomic_inc_return(&q6afe_cal_sequence) & (AFE_PROXY_TOKEN - 1));
+}
+EXPORT_SYMBOL_GPL(q6afe_proxy_next_token);
+
+int q6afe_proxy_transfer(struct q6afe_port *port, const struct q6afe_proxy_buffer *buffer,
+			 size_t offset, size_t bytes, u32 token)
+{
+	bool playback = port->id == AFE_PORT_ID_RT_PROXY_TX;
+	struct q6afe_proxy_packet pkt = {
+		.hdr = {
+			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
+			.pkt_size = sizeof(pkt),
+			.token = token,
+			.opcode = playback ? AFE_PROXY_WRITE : AFE_PROXY_READ,
+		},
+		.port = cpu_to_le16(port->id),
+		.handle = cpu_to_le32(buffer->handle),
+	};
+	phys_addr_t address;
+	int ret;
+
+	if (!buffer->handle || !bytes || offset > buffer->bytes ||
+	    bytes > buffer->bytes - offset)
+		return -EINVAL;
+	address = buffer->address + offset;
+	pkt.addr_lo = cpu_to_le32(lower_32_bits(address));
+	pkt.addr_hi = cpu_to_le32(upper_32_bits(address));
+	pkt.bytes = cpu_to_le32(bytes);
+
+	ret = q6dsp_dma_send_packet(buffer->lease, port->afe->apr, (struct apr_pkt *)&pkt);
+	return ret < 0 ? ret : 0;
+}
+EXPORT_SYMBOL_GPL(q6afe_proxy_transfer);
 
 static struct q6afe_calibration_slot *q6afe_calibration_slot(struct q6afe *afe,
 					   enum q6afe_calibration_type type, u32 slot)
@@ -1733,6 +1962,54 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 }
 EXPORT_SYMBOL_GPL(q6afe_apply_port_calibration);
 
+static void q6afe_proxy_response(struct q6afe *afe, const struct apr_resp_pkt *data)
+{
+	struct q6afe_proxy_events *events;
+	const u8 *payload = data->payload;
+	u32 token = data->hdr.token;
+	struct q6afe_port *port;
+	int port_index, status;
+	u32 opcode;
+
+	if (data->hdr.opcode == AFE_PROXY_STATUS) {
+		if (data->payload_size < 4 || get_unaligned_le16(payload + 2) != AFE_PROXY_STATUS_STOP)
+			return;
+		switch (get_unaligned_le16(payload)) {
+		case AFE_PORT_ID_RT_PROXY_RX:
+			port_index = AFE_PCM_RX;
+			break;
+		case AFE_PORT_ID_RT_PROXY_TX:
+			port_index = AFE_PCM_TX;
+			break;
+		default:
+			return;
+		}
+		token = 0;
+		status = -EPIPE;
+	} else {
+		if (data->hdr.opcode != APR_BASIC_RSP_RESULT || data->payload_size < 8)
+			return;
+		opcode = get_unaligned_le32(payload);
+		if (opcode != AFE_PROXY_READ && opcode != AFE_PROXY_WRITE)
+			return;
+		port_index = opcode == AFE_PROXY_READ ? AFE_PCM_RX : AFE_PCM_TX;
+		status = get_unaligned_le32(payload + 4);
+		if (status == ADSP_EPENDING)
+			return;
+		status = status ? -EREMOTEIO : 0;
+	}
+
+	port = q6afe_find_port(afe, port_index);
+	if (port) {
+		scoped_guard(rcu) {
+			events = rcu_dereference(port->proxy_events);
+			if (events)
+				events->notify(events, token, status);
+		}
+		kref_put(&port->refcount, q6afe_port_free);
+	}
+}
+
 static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *data)
 {
 	struct q6afe *afe = dev_get_drvdata(&adev->dev);
@@ -1747,6 +2024,10 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 	}
 	if (hdr->token & AFE_CAL_TOKEN) {
 		q6afe_sync_response(afe, data);
+		return 0;
+	}
+	if (hdr->opcode == AFE_PROXY_STATUS || (hdr->token & AFE_PROXY_TOKEN)) {
+		q6afe_proxy_response(afe, data);
 		return 0;
 	}
 	if (!data->payload_size)
@@ -2622,7 +2903,8 @@ int q6afe_port_start(struct q6afe_port *port, const struct q6afe_a2dp_config *a2
 	if (a2dp)
 		config.slim_cfg.data_format = AFE_SB_FORMAT_COMPRESSED;
 	ret = q6afe_port_set_param_v2(port, &config, param_id, AFE_MODULE_AUDIO_DEV_INTERFACE,
-				      sizeof(config));
+				     param_id == AFE_PARAM_ID_RT_PROXY_CONFIG ?
+				     sizeof(config.proxy_cfg) : sizeof(config));
 	if (ret) {
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
@@ -2773,6 +3055,10 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 	case AFE_PORT_ID_USB_RX:
 	case AFE_PORT_ID_USB_TX:
 		cfg_type = AFE_PARAM_ID_USB_AUDIO_CONFIG;
+		break;
+	case AFE_PORT_ID_RT_PROXY_RX:
+	case AFE_PORT_ID_RT_PROXY_TX:
+		cfg_type = AFE_PARAM_ID_RT_PROXY_CONFIG;
 		break;
 	default:
 		dev_err(dev, "Invalid port id 0x%x\n", port_id);
