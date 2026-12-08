@@ -21,6 +21,7 @@
 #include <linux/device.h>
 #include <linux/cdev.h>
 #include <linux/debugfs.h>
+#include <linux/rwsem.h>
 
 struct media_device;
 
@@ -62,6 +63,7 @@ struct media_file_operations {
 /**
  * struct media_devnode - Media device node
  * @media_dev:	pointer to struct &media_device
+ * @ioctl_lock: serializes ioctl dispatch against media device removal
  * @fops:	pointer to struct &media_file_operations with media device ops
  * @dev:	pointer to struct &device containing the media controller device
  * @cdev:	struct cdev pointer character device
@@ -78,6 +80,7 @@ struct media_file_operations {
  */
 struct media_devnode {
 	struct media_device *media_dev;
+	struct rw_semaphore ioctl_lock;
 
 	/* device ops */
 	const struct media_file_operations *fops;
