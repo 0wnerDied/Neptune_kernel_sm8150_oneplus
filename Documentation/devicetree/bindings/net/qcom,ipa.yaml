@@ -78,7 +78,7 @@ properties:
 
   iommus:
     minItems: 1
-    maxItems: 2
+    maxItems: 3
 
   clocks:
     maxItems: 1
@@ -169,11 +169,18 @@ properties:
       absent, the AP loads GSI firmware.
 
   memory-region:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: Firmware passed to Trust Zone for authentication
+      - description: IOVA window shared with the WLAN device for WDI2 transfers
+      - description: IPA microcontroller SRAM mapped for the WLAN stream
+
+  qcom,ipa-wdi2:
+    type: boolean
     description:
-      If present, a phandle for a reserved memory area that holds
-      the firmware passed to Trust Zone for authentication.  Required
-      when the AP (not the modem) performs early initialization.
+      Enable the IPA 4.1 microcontroller's WDI2 interface for integrated
+      WLAN. The IPA IOMMU domain also includes its WLAN stream and
+      reserves the WLAN device's DMA window.
 
   firmware-name:
     maxItems: 1
@@ -200,6 +207,26 @@ required:
   - qcom,smem-states
 
 allOf:
+  - if:
+      required:
+        - qcom,ipa-wdi2
+    then:
+      properties:
+        compatible:
+          const: qcom,sm8150-ipa
+        iommus:
+          minItems: 3
+        memory-region:
+          minItems: 3
+      required:
+        - memory-region
+    else:
+      properties:
+        iommus:
+          maxItems: 2
+        memory-region:
+          maxItems: 1
+
   - if:
       properties:
         compatible:
