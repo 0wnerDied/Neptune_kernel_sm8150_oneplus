@@ -16,8 +16,12 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/nvmem-provider.h>
+#include <linux/of.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sizes.h>
 #include <linux/unaligned.h>
 
 #include <media/v4l2-cci.h>
@@ -52,6 +56,9 @@
 #define IMX586_VDIG_LOAD_UA	1100000
 #define IMX586_SETTLE_US		1000
 
+#define IMX586_EEPROM_ADDR	0x51
+#define IMX586_EEPROM_SIZE	(SZ_4K + SZ_8K)
+
 #define IMX586_FIRMWARE		"sony/imx586-guacamole.bin"
 #define IMX586_INIT_WRITES	1710
 #define IMX586_MODE_WRITES	100
@@ -71,6 +78,8 @@ static const s64 imx586_link_freq_menu[] = { IMX586_RATE_LINK };
 struct imx586 {
 	struct device *dev;
 	struct regmap *regmap;
+	struct regmap *eeprom;
+	struct nvmem_device *otp;
 	struct clk *xclk;
 	struct regulator *vana;
 	struct regulator *vdig;
@@ -163,6 +172,94 @@ static int imx586_identify_module(struct imx586 *sensor)
 		return ret;
 	if (id != IMX586_CHIP_ID)
 		return dev_err_probe(sensor->dev, -ENODEV, "unexpected chip ID %#llx\n", id);
+	return 0;
+}
+
+static int imx586_read_otp(void *priv, unsigned int offset, void *val, size_t bytes)
+{
+	struct imx586 *sensor = priv;
+	u8 *data = val;
+	size_t count;
+	int ret;
+
+	if (offset >= IMX586_EEPROM_SIZE || bytes > IMX586_EEPROM_SIZE - offset)
+		return -EINVAL;
+	if (!bytes)
+		return 0;
+
+	ret = pm_runtime_resume_and_get(sensor->dev);
+	if (ret)
+		return ret;
+
+	/* The firmware concatenates EEPROM ranges 0x0000-0x0fff and 0x2000-0x3fff. */
+	if (offset < SZ_4K) {
+		count = min_t(size_t, bytes, SZ_4K - offset);
+		ret = regmap_bulk_read(sensor->eeprom, offset, data, count);
+		if (ret)
+			goto put_pm;
+		data += count;
+		offset += count;
+		bytes -= count;
+	}
+	if (bytes)
+		ret = regmap_bulk_read(sensor->eeprom, offset + SZ_4K, data, bytes);
+
+put_pm:
+	pm_runtime_put_sync_suspend(sensor->dev);
+	return ret;
+}
+
+static int imx586_register_otp(struct imx586 *sensor, struct i2c_client *client)
+{
+	static const struct regmap_config eeprom_config = {
+		.reg_bits = 16,
+		.val_bits = 8,
+		.reg_format_endian = REGMAP_ENDIAN_BIG,
+		.max_register = SZ_16K - 1,
+	};
+	struct device *dev = sensor->dev;
+	const struct nvmem_config config = {
+		.dev = dev,
+		.name = "guacamole-imx586-otp",
+		.id = NVMEM_DEVID_NONE,
+		.type = NVMEM_TYPE_EEPROM,
+		.read_only = true,
+		.root_only = true,
+		.reg_read = imx586_read_otp,
+		.size = IMX586_EEPROM_SIZE,
+		.word_size = 1,
+		.stride = 1,
+		.priv = sensor,
+	};
+	struct nvmem_device *otp;
+	struct i2c_client *eeprom;
+	int index, ret;
+	u32 addr;
+
+	if (!IS_REACHABLE(CONFIG_NVMEM))
+		return 0;
+
+	index = of_property_match_string(dev->of_node, "reg-names", "eeprom");
+	if (index < 0)
+		return 0;
+
+	ret = of_property_read_u32_index(dev->of_node, "reg", index, &addr);
+	if (ret || addr != IMX586_EEPROM_ADDR)
+		return -EINVAL;
+
+	eeprom = devm_i2c_new_dummy_device(dev, client->adapter, addr);
+	if (IS_ERR(eeprom))
+		return PTR_ERR(eeprom);
+
+	sensor->eeprom = devm_regmap_init_i2c(eeprom, &eeprom_config);
+	if (IS_ERR(sensor->eeprom))
+		return PTR_ERR(sensor->eeprom);
+
+	otp = nvmem_register(&config);
+	if (IS_ERR(otp))
+		return PTR_ERR(otp);
+
+	sensor->otp = otp;
 	return 0;
 }
 
@@ -585,8 +682,14 @@ static int imx586_probe(struct i2c_client *client)
 		goto disable_pm;
 
 	ret = v4l2_async_register_subdev_sensor(&sensor->sd);
-	if (!ret)
-		return 0;
+	if (ret)
+		goto disable_pm;
+
+	ret = imx586_register_otp(sensor, client);
+	if (ret)
+		dev_warn(dev, "module OTP unavailable: %pe\n", ERR_PTR(ret));
+
+	return 0;
 
 disable_pm:
 	pm_runtime_disable(dev);
@@ -603,6 +706,8 @@ static void imx586_remove(struct i2c_client *client)
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct imx586 *sensor = to_imx586(sd);
 
+	if (IS_REACHABLE(CONFIG_NVMEM))
+		nvmem_unregister(sensor->otp);
 	v4l2_async_unregister_subdev(sd);
 	if (sensor->streaming)
 		imx586_disable_streams(sd, NULL, 0, BIT_ULL(0));
