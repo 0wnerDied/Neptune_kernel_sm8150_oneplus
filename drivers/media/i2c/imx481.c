@@ -6,13 +6,16 @@
  * Copyright (C) 2026 OnePlus 7T Pro Linux contributors
  */
 
+#include <crypto/sha2.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/unaligned.h>
 
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
@@ -28,46 +31,66 @@
 #define IMX481_REG_FRAME_LENGTH	CCI_REG16(0x0340)
 
 #define IMX481_XCLK		19200000
-#define IMX481_LINK_FREQ	654075000
-#define IMX481_PIXEL_RATE	523260000
 #define IMX481_DATA_LANES	4
-#define IMX481_RAW_CODE		MEDIA_BUS_FMT_SRGGB10_1X10
 #define IMX481_WIDTH		4656
 #define IMX481_HEIGHT		3496
 #define IMX481_HTS		5120
-#define IMX481_VTS		3550
-#define IMX481_VTS_MIN		3535
 #define IMX481_VTS_MAX		65535
 #define IMX481_EXPOSURE_MARGIN	18
-#define IMX481_EXPOSURE_DEFAULT	(IMX481_VTS - IMX481_EXPOSURE_MARGIN)
 #define IMX481_GAIN_MAX		960
 
-struct imx481_power_config {
+#define IMX481_GUACAMOLE_FW	"sony/imx481-guacamole.bin"
+#define IMX481_WRITE_BYTES	3
+#define IMX481_GUACAMOLE_FW_SIZE	((205 + 147) * IMX481_WRITE_BYTES)
+
+static const u8 imx481_firmware_sha256[SHA256_DIGEST_SIZE] = {
+	0x26, 0xa3, 0xb5, 0xb3, 0x87, 0x3e, 0x06, 0xc5,
+	0xa2, 0xc9, 0x01, 0x6b, 0x0e, 0x70, 0x40, 0x03,
+	0x87, 0x51, 0xf7, 0x77, 0xd4, 0x04, 0x8c, 0x26,
+	0xa2, 0x8d, 0x78, 0x73, 0x94, 0x05, 0x9d, 0xbd,
+};
+
+struct imx481_config {
 	int vana_min_uv;
 	int vana_max_uv;
 	int vdig_uv;
 	int vdig_load_ua;
+	s64 link_freq;
+	unsigned int pixel_rate;
+	unsigned int vts;
+	unsigned int vts_min;
+	u32 raw_code;
+	const char *firmware_name;
 };
 
-static const struct imx481_power_config imx481_hotdog_power = {
+static const struct imx481_config imx481_hotdog_config = {
 	.vana_min_uv = 3300000,
 	.vana_max_uv = 3320000,
 	.vdig_load_ua = 1100000,
+	.link_freq = 654075000,
+	.pixel_rate = 523260000,
+	.vts = 3550,
+	.vts_min = 3535,
+	.raw_code = MEDIA_BUS_FMT_SRGGB10_1X10,
 };
 
-static const struct imx481_power_config imx481_guacamole_power = {
+static const struct imx481_config imx481_guacamole_config = {
 	.vana_min_uv = 3300000,
 	.vana_max_uv = 3300000,
 	.vdig_uv = 1056000,
 	.vdig_load_ua = 1050000,
+	.link_freq = 659200000,
+	.pixel_rate = 550400000,
+	.vts = 3566,
+	.vts_min = 3566,
+	.raw_code = MEDIA_BUS_FMT_SBGGR10_1X10,
+	.firmware_name = IMX481_GUACAMOLE_FW,
 };
-
-static const s64 imx481_link_freq_menu[] = { IMX481_LINK_FREQ };
 
 struct imx481 {
 	struct device *dev;
 	struct regmap *regmap;
-	const struct imx481_power_config *power;
+	const struct imx481_config *config;
 	struct clk *xclk;
 	struct regulator *vana;
 	struct regulator *vdig;
@@ -406,11 +429,12 @@ static int imx481_set_ctrl(struct v4l2_ctrl *ctrl)
 	struct imx481 *sensor = container_of(ctrl->handler, struct imx481, ctrls);
 	unsigned int exposure_max = IMX481_HEIGHT + sensor->vblank->val -
 				    IMX481_EXPOSURE_MARGIN;
+	unsigned int exposure_default = sensor->config->vts - IMX481_EXPOSURE_MARGIN;
 	int ret;
 
 	if (ctrl->id == V4L2_CID_VBLANK) {
 		ret = __v4l2_ctrl_modify_range(sensor->exposure, 1, exposure_max, 1,
-					       min(exposure_max, IMX481_EXPOSURE_DEFAULT));
+					       min(exposure_max, exposure_default));
 		if (ret)
 			return ret;
 	}
@@ -430,6 +454,8 @@ static const struct v4l2_ctrl_ops imx481_ctrl_ops = {
 
 static int imx481_init_ctrls(struct imx481 *sensor)
 {
+	const struct imx481_config *cfg = sensor->config;
+	unsigned int exposure_default = cfg->vts - IMX481_EXPOSURE_MARGIN;
 	struct v4l2_ctrl_handler *ctrls = &sensor->ctrls;
 	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl *ctrl;
@@ -445,23 +471,22 @@ static int imx481_init_ctrls(struct imx481 *sensor)
 
 	v4l2_ctrl_new_fwnode_properties(ctrls, NULL, &props);
 	ctrl = v4l2_ctrl_new_int_menu(ctrls, NULL, V4L2_CID_LINK_FREQ, 0, 0,
-				      imx481_link_freq_menu);
+				      &cfg->link_freq);
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	v4l2_ctrl_new_std(ctrls, NULL, V4L2_CID_PIXEL_RATE, IMX481_PIXEL_RATE,
-			  IMX481_PIXEL_RATE, 1, IMX481_PIXEL_RATE);
+	v4l2_ctrl_new_std(ctrls, NULL, V4L2_CID_PIXEL_RATE, cfg->pixel_rate,
+			  cfg->pixel_rate, 1, cfg->pixel_rate);
 	ctrl = v4l2_ctrl_new_std(ctrls, NULL, V4L2_CID_HBLANK,
 				 IMX481_HTS - IMX481_WIDTH, IMX481_HTS - IMX481_WIDTH,
 				 1, IMX481_HTS - IMX481_WIDTH);
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 	sensor->vblank = v4l2_ctrl_new_std(ctrls, &imx481_ctrl_ops, V4L2_CID_VBLANK,
-					   IMX481_VTS_MIN - IMX481_HEIGHT,
+					   cfg->vts_min - IMX481_HEIGHT,
 					   IMX481_VTS_MAX - IMX481_HEIGHT, 1,
-					   IMX481_VTS - IMX481_HEIGHT);
+					   cfg->vts - IMX481_HEIGHT);
 	sensor->exposure = v4l2_ctrl_new_std(ctrls, &imx481_ctrl_ops, V4L2_CID_EXPOSURE,
-					     1, IMX481_EXPOSURE_DEFAULT, 1,
-					     IMX481_EXPOSURE_DEFAULT);
+					     1, exposure_default, 1, exposure_default);
 	sensor->gain = v4l2_ctrl_new_std(ctrls, &imx481_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
 					 0, IMX481_GAIN_MAX, 1, 0);
 	if (ctrls->error) {
@@ -479,7 +504,7 @@ static int imx481_init_ctrls(struct imx481 *sensor)
 static int imx481_power_on(struct device *dev)
 {
 	struct imx481 *sensor = to_imx481(dev_get_drvdata(dev));
-	const struct imx481_power_config *power = sensor->power;
+	const struct imx481_config *power = sensor->config;
 	int ret;
 
 	ret = regulator_set_voltage(sensor->vana, power->vana_min_uv, power->vana_max_uv);
@@ -553,7 +578,7 @@ static int imx481_power_off(struct device *dev)
 	regulator_disable(sensor->vio);
 	regulator_disable(sensor->vdig);
 	regulator_set_load(sensor->vdig, 0);
-	if (sensor->power->vdig_uv)
+	if (sensor->config->vdig_uv)
 		regulator_set_voltage(sensor->vdig, 0, INT_MAX);
 	gpiod_set_value_cansleep(sensor->vana_enable, 0);
 	regulator_disable(sensor->vana);
@@ -562,21 +587,53 @@ static int imx481_power_off(struct device *dev)
 	return 0;
 }
 
+static int imx481_validate_firmware(const struct firmware *fw)
+{
+	u8 digest[SHA256_DIGEST_SIZE];
+
+	if (fw->size != IMX481_GUACAMOLE_FW_SIZE)
+		return -EINVAL;
+
+	sha256(fw->data, fw->size, digest);
+	return memcmp(digest, imx481_firmware_sha256, sizeof(digest)) ?
+		-EKEYREJECTED : 0;
+}
+
 static int imx481_enable_streams(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state,
 				 u32 pad, u64 streams_mask)
 {
 	struct imx481 *sensor = to_imx481(sd);
+	const struct firmware *fw __free(firmware) = NULL;
+	unsigned int i;
 	int ret;
+
+	if (sensor->config->firmware_name) {
+		ret = request_firmware_direct(&fw, sensor->config->firmware_name, sensor->dev);
+		if (ret)
+			return ret;
+		ret = imx481_validate_firmware(fw);
+		if (ret)
+			return ret;
+	}
 
 	ret = pm_runtime_resume_and_get(sensor->dev);
 	if (ret)
 		return ret;
 
-	cci_multi_reg_write(sensor->regmap, imx481_init_regs,
-			    ARRAY_SIZE(imx481_init_regs), &ret);
-	cci_multi_reg_write(sensor->regmap, mode_4656x3496_regs,
-			    ARRAY_SIZE(mode_4656x3496_regs), &ret);
+	if (fw) {
+		for (i = 0; i < fw->size && !ret; i += IMX481_WRITE_BYTES) {
+			const u8 *entry = fw->data + i;
+
+			cci_write(sensor->regmap, CCI_REG8(get_unaligned_be16(entry)),
+				  entry[2], &ret);
+		}
+	} else {
+		cci_multi_reg_write(sensor->regmap, imx481_init_regs,
+				    ARRAY_SIZE(imx481_init_regs), &ret);
+		cci_multi_reg_write(sensor->regmap, mode_4656x3496_regs,
+				    ARRAY_SIZE(mode_4656x3496_regs), &ret);
+	}
 	if (!ret)
 		ret = imx481_update_timing(sensor);
 	cci_write(sensor->regmap, IMX481_REG_STREAM, 1, &ret);
@@ -605,10 +662,12 @@ static int imx481_enum_mbus_code(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state,
 				 struct v4l2_subdev_mbus_code_enum *code)
 {
+	struct imx481 *sensor = to_imx481(sd);
+
 	if (code->index)
 		return -EINVAL;
 
-	code->code = IMX481_RAW_CODE;
+	code->code = sensor->config->raw_code;
 
 	return 0;
 }
@@ -617,7 +676,9 @@ static int imx481_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_frame_size_enum *size)
 {
-	if (size->index || size->code != IMX481_RAW_CODE)
+	struct imx481 *sensor = to_imx481(sd);
+
+	if (size->index || size->code != sensor->config->raw_code)
 		return -EINVAL;
 
 	size->min_width = IMX481_WIDTH;
@@ -650,7 +711,7 @@ static int imx481_get_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
 	struct imx481 *sensor = to_imx481(sd);
 
 	config->type = V4L2_MBUS_CSI2_DPHY;
-	config->link_freq = IMX481_LINK_FREQ;
+	config->link_freq = sensor->config->link_freq;
 	config->bus.mipi_csi2 = sensor->bus;
 
 	return 0;
@@ -659,12 +720,13 @@ static int imx481_get_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
 static int imx481_init_state(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_state *state)
 {
+	struct imx481 *sensor = to_imx481(sd);
 	struct v4l2_mbus_framefmt *format = v4l2_subdev_state_get_format(state, 0);
 
 	*format = (struct v4l2_mbus_framefmt) {
 		.width = IMX481_WIDTH,
 		.height = IMX481_HEIGHT,
-		.code = IMX481_RAW_CODE,
+		.code = sensor->config->raw_code,
 		.field = V4L2_FIELD_NONE,
 		.colorspace = V4L2_COLORSPACE_RAW,
 	};
@@ -711,7 +773,7 @@ static int imx481_parse_endpoint(struct imx481 *sensor)
 		return ret;
 
 	if (ep.bus.mipi_csi2.num_data_lanes != IMX481_DATA_LANES ||
-	    ep.nr_of_link_frequencies != 1 || ep.link_frequencies[0] != IMX481_LINK_FREQ)
+	    ep.nr_of_link_frequencies != 1 || ep.link_frequencies[0] != sensor->config->link_freq)
 		ret = -EINVAL;
 	else
 		sensor->bus = ep.bus.mipi_csi2;
@@ -761,8 +823,8 @@ static int imx481_probe(struct i2c_client *client)
 	if (!sensor)
 		return -ENOMEM;
 	sensor->dev = dev;
-	sensor->power = device_get_match_data(dev);
-	if (!sensor->power)
+	sensor->config = device_get_match_data(dev);
+	if (!sensor->config)
 		return -ENODEV;
 
 	ret = imx481_parse_endpoint(sensor);
@@ -840,8 +902,8 @@ static const struct dev_pm_ops imx481_pm_ops = {
 };
 
 static const struct of_device_id imx481_of_match[] = {
-	{ .compatible = "oneplus,guacamole-imx481", .data = &imx481_guacamole_power },
-	{ .compatible = "sony,imx481", .data = &imx481_hotdog_power },
+	{ .compatible = "oneplus,guacamole-imx481", .data = &imx481_guacamole_config },
+	{ .compatible = "sony,imx481", .data = &imx481_hotdog_config },
 	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, imx481_of_match);
@@ -859,4 +921,5 @@ module_i2c_driver(imx481_driver);
 
 MODULE_AUTHOR("Robin Snyders <robin@snyders.xyz>");
 MODULE_DESCRIPTION("Sony IMX481 sensor driver");
+MODULE_FIRMWARE(IMX481_GUACAMOLE_FW);
 MODULE_LICENSE("GPL");
