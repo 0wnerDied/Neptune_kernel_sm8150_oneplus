@@ -317,6 +317,7 @@
 
 &camss {
 	qcom,icp = <&cam_icp>;
+	leds = <&rear_flash0>, <&rear_flash1>;
 	vdda-0p9-supply = <&vdda_csi_0_0p9>;
 	vdda-1p2-supply = <&vreg_l3c_1p2>;
 	status = "okay";
@@ -835,7 +836,7 @@
 	power-supplies = <&guacamole_charger>;
 	status = "okay";
 
-	led-0 {
+	rear_flash0: led-0 {
 		color = <LED_COLOR_ID_WHITE>;
 		function = LED_FUNCTION_FLASH;
 		function-enumerator = <0>;
@@ -845,7 +846,7 @@
 		flash-max-timeout-us = <1280000>;
 	};
 
-	led-1 {
+	rear_flash1: led-1 {
 		color = <LED_COLOR_ID_WHITE>;
 		function = LED_FUNCTION_FLASH;
 		function-enumerator = <1>;
@@ -1343,8 +1344,6 @@
 };
 	dai@8 {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
-	};
-
 			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
 			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
 			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
@@ -1353,8 +1352,6 @@
 
 &gpucc {
 	qcom,qmp = <&aoss_qmp>;
-};
-
 &slpi_smp2p {
 	wakeup-source;
 
@@ -1369,6 +1366,10 @@
 		#address-cells = <0>;
 		#interrupt-cells = <2>;
 	};
+};
+
+	};
+
 };
 
 &q6routing {
