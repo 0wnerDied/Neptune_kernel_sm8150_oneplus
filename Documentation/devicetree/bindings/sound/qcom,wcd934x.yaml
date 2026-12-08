@@ -32,6 +32,10 @@ properties:
     description: IFC device interface
     $ref: /schemas/types.yaml#/definitions/phandle
 
+  qcom,wdsp-spi:
+    description: Phandle to the WCD9340 voice DSP SPI interface
+    $ref: /schemas/types.yaml#/definitions/phandle
+
   clocks:
     maxItems: 1
 
@@ -56,6 +60,9 @@ properties:
   vdd-io-supply:
     description: A reference to the 1.8V I/O supply
 
+  vdd-3v3-supply:
+    description: A reference to the board's 3.3 V codec supply, if present
+
   vdd-micbias-supply:
     description: A reference to the micbias supply
 
@@ -78,6 +85,15 @@ properties:
     description: micbias4 voltage
     minimum: 1800000
     maximum: 2850000
+
+  qcom,dmic-sample-rate:
+    description: Digital microphone clock rate in Hz for normal capture
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+
+  qcom,mad-dmic-rate-hz:
+    description: Digital microphone clock rate for microphone activity detection
+    minimum: 1
 
   qcom,hphl-jack-type-normally-closed:
     description: Indicates that HPHL jack switch type is normally closed
@@ -103,6 +119,11 @@ properties:
       button0 - button7
     minItems: 8
     maxItems: 8
+
+  qcom,typec-analog-mux:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Phandle to the USB Type-C analog audio switch such as FSA4480.
 
   clock-output-names:
     const: mclk
@@ -179,6 +200,7 @@ allOf:
             - interrupts
     else:
       properties:
+        qcom,wdsp-spi: false
         reset-gpios: false
         slim-ifc-dev: false
         interrupts: false
@@ -189,6 +211,8 @@ allOf:
         qcom,micbias2-microvolt: false
         qcom,micbias3-microvolt: false
         qcom,micbias4-microvolt: false
+        qcom,dmic-sample-rate: false
+        qcom,mad-dmic-rate-hz: false
         "#interrupt-cells": false
         "#clock-cells": false
         "#sound-dai-cells": false
