@@ -6,8 +6,10 @@
  * Copyright (c) 2016-2018, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/btqca_wcn3990_power.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/slimbus.h>
 #include <sound/control.h>
 #include <sound/pcm_params.h>
@@ -308,6 +310,13 @@ static int wcn3990_get_status(struct snd_kcontrol *control, struct snd_ctl_elem_
 {
 	struct snd_soc_component *comp = snd_kcontrol_chip(control);
 	struct wcn3990_slim *wcn = snd_soc_component_get_drvdata(comp);
+	struct device_node *power __free(device_node) =
+		of_parse_phandle(comp->dev->of_node, "qcom,bt-power", 0);
+
+	if (power) {
+		value->value.integer.value[0] = qca_wcn3990_is_powered(power);
+		return 0;
+	}
 
 	guard(mutex)(&wcn->lock);
 	value->value.integer.value[0] = wcn3990_prepared(wcn) &&
@@ -358,10 +367,24 @@ static struct snd_soc_dai_driver wcn3990_dais[] = {
 	},
 };
 
+static const struct snd_soc_dapm_widget wcn3990_widgets[] = {
+	SND_SOC_DAPM_OUTPUT("Bluetooth Playback"),
+	SND_SOC_DAPM_INPUT("Bluetooth Capture"),
+};
+
+static const struct snd_soc_dapm_route wcn3990_routes[] = {
+	{ "Bluetooth Playback", NULL, "SCO A2DP RX Playback" },
+	{ "SCO TX Capture", NULL, "Bluetooth Capture" },
+};
+
 static const struct snd_soc_component_driver wcn3990_component = {
 	.name = "wcn3990-slim",
 	.controls = wcn3990_controls,
 	.num_controls = ARRAY_SIZE(wcn3990_controls),
+	.dapm_widgets = wcn3990_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(wcn3990_widgets),
+	.dapm_routes = wcn3990_routes,
+	.num_dapm_routes = ARRAY_SIZE(wcn3990_routes),
 };
 
 static void wcn3990_put_ifd(void *data)
