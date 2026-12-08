@@ -68,6 +68,7 @@ struct dpu_kms {
 	struct mutex fingerprint_lock; /* Serialize operations on the attached panel. */
 	struct drm_connector *fingerprint_connector;
 	struct drm_crtc *fingerprint_owner;
+	bool fingerprint_ready;
 	const struct msm_dpu_fingerprint_panel_ops *fingerprint_ops;
 	void *fingerprint_data;
 

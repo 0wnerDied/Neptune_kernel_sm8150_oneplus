@@ -1124,6 +1124,8 @@ static int dpu_crtc_fingerprint_hbm_off(struct dpu_kms *kms, struct drm_crtc *cr
 		return 0;
 
 	ret = kms->fingerprint_ops->set_hbm(kms->fingerprint_data, false);
+	kms->fingerprint_ops->report_ready(kms->fingerprint_data, false);
+	kms->fingerprint_ready = false;
 	if (!ret)
 		kms->fingerprint_owner = NULL;
 	return ret;
@@ -1154,7 +1156,7 @@ static bool dpu_crtc_kickoff_fingerprint(struct drm_crtc *crtc,
 		return false;
 	}
 
-	if (!cstate->fingerprint_press_visible)
+	if (!cstate->fingerprint_press_visible && !kms->fingerprint_ready)
 		return false;
 
 	dpu_crtc_begin_frame(to_dpu_crtc(crtc));
@@ -1162,6 +1164,9 @@ static bool dpu_crtc_kickoff_fingerprint(struct drm_crtc *crtc,
 	if (ret) {
 		dpu_crtc_fingerprint_hbm_off(kms, crtc);
 		WRITE_ONCE(cstate->fingerprint_result, ret);
+	} else {
+		kms->fingerprint_ready = cstate->fingerprint_press_visible;
+		kms->fingerprint_ops->report_ready(kms->fingerprint_data, kms->fingerprint_ready);
 	}
 
 	return true;

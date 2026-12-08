@@ -980,6 +980,7 @@ config DRM_PANEL_SAMSUNG_ONEPLUS_DSC
 config DRM_PANEL_SAMSUNG_ONEPLUS_FOD
 	bool "OnePlus 7 Pro optical fingerprint display control"
 	depends on DRM_PANEL_SAMSUNG_ONEPLUS_DSC=y && DRM_MSM=y && DRM_MSM_DPU
+	depends on INPUT_GOODIX_GF9508
 	help
 	  Enable the normal-screen optical fingerprint display sequence and the
 	  vendor connector attributes that request it on the OnePlus 7 Pro.
