@@ -241,17 +241,26 @@ free_lease:
 }
 EXPORT_SYMBOL_GPL(q6dsp_dma_import_buffer);
 
-int q6dsp_dma_send_packet(struct q6dsp_dma_lease *lease, struct apr_device *adev,
-			 struct apr_pkt *pkt)
+int q6dsp_dma_send_shared_packet(struct q6dsp_dma_lease *ring,
+				 struct q6dsp_dma_lease *position,
+				 struct apr_device *adev, struct apr_pkt *pkt)
 {
-	struct q6dsp_dma_owner *owner = lease->owner;
+	struct q6dsp_dma_owner *owner = ring->owner;
 
 	/* Keep an old address or handle out of the next LPASS generation. */
 	guard(mutex)(&owner->lock);
-	if (lease->generation != owner->generation)
+	if (ring->generation != owner->generation ||
+	    (position && (position->owner != owner ||
+			  position->generation != owner->generation)))
 		return -ESHUTDOWN;
 
 	return apr_send_pkt(adev, pkt);
+}
+
+int q6dsp_dma_send_packet(struct q6dsp_dma_lease *lease, struct apr_device *adev,
+			  struct apr_pkt *pkt)
+{
+	return q6dsp_dma_send_shared_packet(lease, NULL, adev, pkt);
 }
 EXPORT_SYMBOL_GPL(q6dsp_dma_send_packet);
 

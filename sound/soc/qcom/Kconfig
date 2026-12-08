@@ -99,6 +99,17 @@ config SND_SOC_QDSP6_ASM_DAI
 	select SND_SOC_COMPRESS
 	tristate
 
+config SND_SOC_QDSP6_NOIRQ_PCM
+	bool "Qualcomm QDSP6 shared-buffer PCM support"
+	depends on SND_SOC_QDSP6_ASM=y && SND_SOC_QDSP6_ASM_DAI=y
+	depends on DMABUF_HEAPS_SYSTEM && SND_DYNAMIC_MINORS
+	select SND_HWDEP
+	help
+	  Support the Guacamole Android PCM interface where the DSP reads
+	  or writes a shared ring and publishes the position without period
+	  interrupts. It provides the legacy PCM ring file descriptor via
+	  the Android hardware-dependent audio device.
+
 config SND_SOC_QDSP6_APM_DAI
 	tristate
 	select SND_SOC_COMPRESS
