@@ -108,7 +108,7 @@ end:
 	return;
 }
 
-static void epping_tx_queue_timeout(struct net_device *dev)
+static void epping_tx_queue_timeout(struct net_device *dev, unsigned int txqueue)
 {
 	epping_adapter_t *adapter;
 
@@ -139,19 +139,16 @@ static netdev_tx_t epping_hard_start_xmit(struct sk_buff *skb,
 					  struct net_device *dev)
 {
 	epping_adapter_t *adapter;
-	int ret = 0;
 
 	adapter = netdev_priv(dev);
 	if (!adapter) {
 		EPPING_LOG(QDF_TRACE_LEVEL_FATAL,
 			   "%s: EPPING adapter context is Null", __func__);
 		kfree_skb(skb);
-		ret = -ENODEV;
-		goto end;
+		return NETDEV_TX_OK;
 	}
 	qdf_net_buf_debug_acquire_skb(skb, __FILE__, __LINE__);
-	ret = epping_tx_send(skb, adapter);
-end:
+	epping_tx_send(skb, adapter);
 	return NETDEV_TX_OK;
 }
 

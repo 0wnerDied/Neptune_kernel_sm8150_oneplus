@@ -105,11 +105,11 @@ void epping_rx(void *ctx, HTC_PACKET *pPacket)
 	struct net_device *dev = adapter->dev;
 	QDF_STATUS status = pPacket->Status;
 	HTC_ENDPOINT_ID eid = pPacket->Endpoint;
-	struct sk_buff *pktSkb = (struct sk_buff *)pPacket->pPktContext;
+	struct sk_buff *skb = (struct sk_buff *)pPacket->pPktContext;
 
 	EPPING_LOG(QDF_TRACE_LEVEL_INFO,
 		   "%s: adapter = 0x%pK eid=%d, skb=0x%pK, data=0x%pK, len=0x%x status:%d",
-		   __func__, adapter, eid, pktSkb, pPacket->pBuffer,
+		   __func__, adapter, eid, skb, pPacket->pBuffer,
 		   pPacket->ActualLength, status);
 
 	if (status != QDF_STATUS_SUCCESS) {
@@ -117,28 +117,28 @@ void epping_rx(void *ctx, HTC_PACKET *pPacket)
 			EPPING_LOG(QDF_TRACE_LEVEL_ERROR, "%s: RX ERR (%d)",
 				   __func__, status);
 		}
-		qdf_nbuf_free(pktSkb);
+		qdf_nbuf_free(skb);
 		return;
 	}
 
 	/* deliver to up layer */
-	if (pktSkb) {
+	if (skb) {
 		if (EPPING_ALIGNMENT_PAD > 0) {
-			A_NETBUF_PULL(pktSkb, EPPING_ALIGNMENT_PAD);
+			A_NETBUF_PULL(skb, EPPING_ALIGNMENT_PAD);
 		}
 		if (enb_rx_dump)
-			epping_hex_dump((void *)qdf_nbuf_data(pktSkb),
-					pktSkb->len, __func__);
-		pktSkb->dev = dev;
-		if ((pktSkb->dev->flags & IFF_UP) == IFF_UP) {
-			pktSkb->protocol = eth_type_trans(pktSkb, pktSkb->dev);
+			epping_hex_dump((void *)qdf_nbuf_data(skb),
+					skb->len, __func__);
+		skb->dev = dev;
+		if ((skb->dev->flags & IFF_UP) == IFF_UP) {
+			skb->protocol = eth_type_trans(skb, skb->dev);
 			++adapter->stats.rx_packets;
-			adapter->stats.rx_bytes += pktSkb->len;
-			qdf_net_buf_debug_release_skb(pktSkb);
+			adapter->stats.rx_bytes += skb->len;
+			qdf_net_buf_debug_release_skb(skb);
 			if (hdd_napi_enabled(HDD_NAPI_ANY))
-				netif_receive_skb(pktSkb);
+				netif_receive_skb(skb);
 			else
-				netif_rx_ni(pktSkb);
+				netif_rx(skb);
 			if ((adapter->stats.rx_packets %
 				 EPPING_STATS_LOG_COUNT) == 0) {
 				EPPING_LOG(QDF_TRACE_LEVEL_FATAL,
@@ -148,7 +148,7 @@ void epping_rx(void *ctx, HTC_PACKET *pPacket)
 			}
 		} else {
 			++adapter->stats.rx_dropped;
-			qdf_nbuf_free(pktSkb);
+			qdf_nbuf_free(skb);
 		}
 	}
 }
