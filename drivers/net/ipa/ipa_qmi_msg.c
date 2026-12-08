@@ -722,3 +722,227 @@ const struct qmi_elem_info ipa_init_modem_driver_rsp_ei[] = {
 		.data_type	= QMI_EOTI,
 	},
 };
+
+/* IPA filter messages from the Qualcomm IPA QMI service v01. */
+#define IPA_QMI_ELEM(_type, _array, _struct, _member, _tlv, _size, _len, _ei) \
+	{ .data_type = (_type), .array_type = (_array), .tlv_type = (_tlv), \
+	  .offset = offsetof(struct _struct, _member), .elem_size = (_size), \
+	  .elem_len = (_len), .ei_array = (_ei) }
+
+#define IPA_QMI_FIELD(_type, _struct, _member, _tlv, _ei) \
+	IPA_QMI_ELEM(_type, NO_ARRAY, _struct, _member, _tlv, \
+		     sizeof_field(struct _struct, _member), 1, _ei)
+
+#define IPA_QMI_U8(_struct, _member, _tlv) \
+	IPA_QMI_FIELD(QMI_UNSIGNED_1_BYTE, _struct, _member, _tlv, NULL)
+#define IPA_QMI_U16(_struct, _member, _tlv) \
+	IPA_QMI_FIELD(QMI_UNSIGNED_2_BYTE, _struct, _member, _tlv, NULL)
+#define IPA_QMI_U32(_struct, _member, _tlv) \
+	IPA_QMI_FIELD(QMI_UNSIGNED_4_BYTE, _struct, _member, _tlv, NULL)
+#define IPA_QMI_ENUM(_struct, _member) \
+	IPA_QMI_FIELD(QMI_SIGNED_4_BYTE_ENUM, _struct, _member, 0, NULL)
+#define IPA_QMI_STRUCT(_struct, _member, _tlv, _ei) \
+	IPA_QMI_FIELD(QMI_STRUCT, _struct, _member, _tlv, _ei)
+
+#define IPA_QMI_OPT(_struct, _member, _tlv) \
+	IPA_QMI_FIELD(QMI_OPT_FLAG, _struct, _member##_valid, _tlv, NULL)
+#define IPA_QMI_OPT_U32(_struct, _member, _tlv) \
+	IPA_QMI_OPT(_struct, _member, _tlv), \
+	IPA_QMI_U32(_struct, _member, _tlv)
+
+#define IPA_QMI_COUNT(_struct, _member, _tlv, _size) \
+	IPA_QMI_ELEM(QMI_DATA_LEN, NO_ARRAY, _struct, _member##_count, \
+		     _tlv, _size, 1, NULL)
+#define IPA_QMI_ARRAY(_type, _array, _struct, _member, _tlv, _ei) \
+	IPA_QMI_ELEM(_type, _array, _struct, _member, _tlv, \
+		     sizeof_field(struct _struct, _member[0]), \
+		     sizeof_field(struct _struct, _member) / \
+		     sizeof_field(struct _struct, _member[0]), _ei)
+#define IPA_QMI_OPT_ARRAY(_type, _struct, _member, _tlv, _size, _ei) \
+	IPA_QMI_OPT(_struct, _member, _tlv), \
+	IPA_QMI_COUNT(_struct, _member, _tlv, _size), \
+	IPA_QMI_ARRAY(_type, VAR_LEN_ARRAY, _struct, _member, _tlv, _ei)
+
+static const struct qmi_elem_info ipa_qmi_filter_range16_ei[] = {
+	IPA_QMI_U8(ipa_ipacm_range16, offset, 0),
+	IPA_QMI_U16(ipa_ipacm_range16, low, 0),
+	IPA_QMI_U16(ipa_ipacm_range16, high, 0),
+	{ .data_type = QMI_EOTI },
+};
+
+static const struct qmi_elem_info ipa_qmi_filter_mask32_ei[] = {
+	IPA_QMI_U8(ipa_ipacm_mask32, offset, 0),
+	IPA_QMI_U32(ipa_ipacm_mask32, mask, 0),
+	IPA_QMI_U32(ipa_ipacm_mask32, value, 0),
+	{ .data_type = QMI_EOTI },
+};
+
+/* Offsets are relative to the anonymous comparison structure. */
+#define IPA_QMI_IHL(_type, _member, _field) \
+	{ .data_type = (_type), .elem_len = 1, \
+	  .elem_size = sizeof_field(struct ipa_ipacm_rule_eq, _member._field), \
+	  .offset = offsetof(struct ipa_ipacm_rule_eq, _member._field) - \
+		    offsetof(struct ipa_ipacm_rule_eq, _member) }
+
+static const struct qmi_elem_info ipa_qmi_filter_eq16_ei[] = {
+	IPA_QMI_IHL(QMI_UNSIGNED_1_BYTE, ihl_eq16, offset),
+	IPA_QMI_IHL(QMI_UNSIGNED_2_BYTE, ihl_eq16, value),
+	{ .data_type = QMI_EOTI },
+};
+
+static const struct qmi_elem_info ipa_qmi_filter_eq32_ei[] = {
+	IPA_QMI_IHL(QMI_UNSIGNED_1_BYTE, ihl_eq32, offset),
+	IPA_QMI_IHL(QMI_UNSIGNED_4_BYTE, ihl_eq32, value),
+	{ .data_type = QMI_EOTI },
+};
+
+static const struct qmi_elem_info ipa_qmi_filter_mask128_ei[] = {
+	IPA_QMI_U8(ipa_ipacm_mask128, offset, 0),
+	IPA_QMI_ARRAY(QMI_UNSIGNED_1_BYTE, STATIC_ARRAY, ipa_ipacm_mask128,
+		      mask, 0, NULL),
+	IPA_QMI_ARRAY(QMI_UNSIGNED_1_BYTE, STATIC_ARRAY, ipa_ipacm_mask128,
+		      value, 0, NULL),
+	{ .data_type = QMI_EOTI },
+};
+
+static const struct qmi_elem_info ipa_qmi_filter_eq_ei[] = {
+	IPA_QMI_U16(ipa_ipacm_rule_eq, bitmap, 0),
+	IPA_QMI_U8(ipa_ipacm_rule_eq, tos_present, 0),
+	IPA_QMI_U8(ipa_ipacm_rule_eq, tos, 0),
+	IPA_QMI_U8(ipa_ipacm_rule_eq, protocol_present, 0),
+	IPA_QMI_U8(ipa_ipacm_rule_eq, protocol, 0),
+	IPA_QMI_U8(ipa_ipacm_rule_eq, range_count, 0),
+	IPA_QMI_ARRAY(QMI_STRUCT, STATIC_ARRAY, ipa_ipacm_rule_eq,
+		      range, 0, ipa_qmi_filter_range16_ei),
+	IPA_QMI_U8(ipa_ipacm_rule_eq, mask32_count, 0),
+	IPA_QMI_ARRAY(QMI_STRUCT, STATIC_ARRAY, ipa_ipacm_rule_eq,
+		      mask32, 0, ipa_qmi_filter_mask32_ei),
+	IPA_QMI_U8(ipa_ipacm_rule_eq, tc_present, 0),
+	IPA_QMI_U8(ipa_ipacm_rule_eq, tc, 0),
+	IPA_QMI_U8(ipa_ipacm_rule_eq, flow_present, 0),
+	IPA_QMI_U32(ipa_ipacm_rule_eq, flow, 0),
+	IPA_QMI_U8(ipa_ipacm_rule_eq, ihl_eq16_present, 0),
+	IPA_QMI_STRUCT(ipa_ipacm_rule_eq, ihl_eq16, 0, ipa_qmi_filter_eq16_ei),
+	IPA_QMI_U8(ipa_ipacm_rule_eq, ihl_eq32_present, 0),
+	IPA_QMI_STRUCT(ipa_ipacm_rule_eq, ihl_eq32, 0, ipa_qmi_filter_eq32_ei),
+	IPA_QMI_U8(ipa_ipacm_rule_eq, ihl_mask32_count, 0),
+	IPA_QMI_ARRAY(QMI_STRUCT, STATIC_ARRAY, ipa_ipacm_rule_eq,
+		      ihl_mask32, 0, ipa_qmi_filter_mask32_ei),
+	IPA_QMI_U8(ipa_ipacm_rule_eq, mask128_count, 0),
+	IPA_QMI_ARRAY(QMI_STRUCT, STATIC_ARRAY, ipa_ipacm_rule_eq,
+		      mask128, 0, ipa_qmi_filter_mask128_ei),
+	IPA_QMI_U8(ipa_ipacm_rule_eq, metadata_present, 0),
+	IPA_QMI_STRUCT(ipa_ipacm_rule_eq, metadata, 0, ipa_qmi_filter_mask32_ei),
+	IPA_QMI_U8(ipa_ipacm_rule_eq, frag_present, 0),
+	{ .data_type = QMI_EOTI },
+};
+
+static const struct qmi_elem_info ipa_qmi_filter_match_ei[] = {
+	IPA_QMI_ENUM(ipa_qmi_filter_match, ip),
+	IPA_QMI_STRUCT(ipa_qmi_filter_match, eq, 0, ipa_qmi_filter_eq_ei),
+	IPA_QMI_ENUM(ipa_qmi_filter_match, action),
+	IPA_QMI_U8(ipa_qmi_filter_match, route_index_valid, 0),
+	IPA_QMI_U32(ipa_qmi_filter_match, route_index, 0),
+	IPA_QMI_U8(ipa_qmi_filter_match, mux_id_valid, 0),
+	IPA_QMI_U32(ipa_qmi_filter_match, mux_id, 0),
+	{ .data_type = QMI_EOTI },
+};
+
+static const struct qmi_elem_info ipa_qmi_filter_spec_ei[] = {
+	IPA_QMI_U32(ipa_qmi_filter_spec, identifier, 0),
+	IPA_QMI_STRUCT(ipa_qmi_filter_spec, match, 0, ipa_qmi_filter_match_ei),
+	{ .data_type = QMI_EOTI },
+};
+
+static const struct qmi_elem_info ipa_qmi_filter_spec_ex_ei[] = {
+	IPA_QMI_STRUCT(ipa_qmi_filter_spec_ex, match, 0, ipa_qmi_filter_match_ei),
+	IPA_QMI_U32(ipa_qmi_filter_spec_ex, rule_id, 0),
+	IPA_QMI_U8(ipa_qmi_filter_spec_ex, hashable, 0),
+	{ .data_type = QMI_EOTI },
+};
+
+static const struct qmi_elem_info ipa_qmi_filter_mapping_ei[] = {
+	IPA_QMI_U32(ipa_qmi_filter_mapping, identifier, 0),
+	IPA_QMI_U32(ipa_qmi_filter_mapping, handle, 0),
+	{ .data_type = QMI_EOTI },
+};
+
+static const struct qmi_elem_info ipa_qmi_filter_index_ei[] = {
+	IPA_QMI_U32(ipa_qmi_filter_index, handle, 0),
+	IPA_QMI_U32(ipa_qmi_filter_index, index, 0),
+	{ .data_type = QMI_EOTI },
+};
+
+const struct qmi_elem_info ipa_qmi_install_filter_req_ei[] = {
+	IPA_QMI_OPT_ARRAY(QMI_STRUCT, ipa_qmi_install_filter_req, rule,
+			  0x10, 1, ipa_qmi_filter_spec_ei),
+	IPA_QMI_OPT_U32(ipa_qmi_install_filter_req, source_pipe, 0x11),
+	IPA_QMI_OPT_U32(ipa_qmi_install_filter_req, ipv4_count, 0x12),
+	IPA_QMI_OPT_U32(ipa_qmi_install_filter_req, ipv6_count, 0x13),
+	IPA_QMI_OPT_ARRAY(QMI_UNSIGNED_4_BYTE, ipa_qmi_install_filter_req, xlat,
+			  0x14, 1, NULL),
+	IPA_QMI_OPT_ARRAY(QMI_STRUCT, ipa_qmi_install_filter_req, rule_ex,
+			  0x15, 1, ipa_qmi_filter_spec_ex_ei),
+	IPA_QMI_OPT_ARRAY(QMI_STRUCT, ipa_qmi_install_filter_req, rule_ex2,
+			  0x16, 1, ipa_qmi_filter_spec_ex_ei),
+	IPA_QMI_OPT_ARRAY(QMI_UNSIGNED_4_BYTE, ipa_qmi_install_filter_req,
+			  firewall, 0x17, 1, NULL),
+	{ .data_type = QMI_EOTI },
+};
+
+const struct qmi_elem_info ipa_qmi_install_filter_rsp_ei[] = {
+	IPA_QMI_STRUCT(ipa_qmi_install_filter_rsp, rsp, 0x02,
+		       qmi_response_type_v01_ei),
+	IPA_QMI_OPT_ARRAY(QMI_STRUCT, ipa_qmi_install_filter_rsp, mapping,
+			  0x10, 1, ipa_qmi_filter_mapping_ei),
+	IPA_QMI_OPT_ARRAY(QMI_UNSIGNED_4_BYTE, ipa_qmi_install_filter_rsp,
+			  rule_id, 0x11, 1, NULL),
+	{ .data_type = QMI_EOTI },
+};
+
+const struct qmi_elem_info ipa_qmi_install_filter_ex_req_ei[] = {
+	IPA_QMI_OPT_ARRAY(QMI_STRUCT, ipa_qmi_install_filter_ex_req, rule_ex,
+			  0x10, 1, ipa_qmi_filter_spec_ex_ei),
+	IPA_QMI_OPT_U32(ipa_qmi_install_filter_ex_req, source_pipe, 0x11),
+	IPA_QMI_OPT_U32(ipa_qmi_install_filter_ex_req, ipv4_count, 0x12),
+	IPA_QMI_OPT_U32(ipa_qmi_install_filter_ex_req, ipv6_count, 0x13),
+	IPA_QMI_OPT_ARRAY(QMI_UNSIGNED_4_BYTE, ipa_qmi_install_filter_ex_req, xlat,
+			  0x14, 1, NULL),
+	IPA_QMI_OPT_ARRAY(QMI_STRUCT, ipa_qmi_install_filter_ex_req, rule_ex2,
+			  0x15, 1, ipa_qmi_filter_spec_ex_ei),
+	IPA_QMI_OPT_ARRAY(QMI_UNSIGNED_4_BYTE, ipa_qmi_install_filter_ex_req,
+			  firewall, 0x16, 1, NULL),
+	{ .data_type = QMI_EOTI },
+};
+
+const struct qmi_elem_info ipa_qmi_install_filter_ex_rsp_ei[] = {
+	IPA_QMI_STRUCT(ipa_qmi_install_filter_ex_rsp, rsp, 0x02,
+		       qmi_response_type_v01_ei),
+	IPA_QMI_OPT_ARRAY(QMI_UNSIGNED_4_BYTE, ipa_qmi_install_filter_ex_rsp,
+			  rule_id, 0x10, 1, NULL),
+	{ .data_type = QMI_EOTI },
+};
+
+const struct qmi_elem_info ipa_qmi_filter_installed_req_ei[] = {
+	IPA_QMI_U32(ipa_qmi_filter_installed_req, source_pipe, 0x01),
+	IPA_QMI_ELEM(QMI_UNSIGNED_2_BYTE, NO_ARRAY, ipa_qmi_filter_installed_req,
+		     status, 0x02, sizeof(u16), 1, NULL),
+	IPA_QMI_COUNT(ipa_qmi_filter_installed_req, filter_index, 0x03, 1),
+	IPA_QMI_ARRAY(QMI_STRUCT, VAR_LEN_ARRAY, ipa_qmi_filter_installed_req,
+		      filter_index, 0x03, ipa_qmi_filter_index_ei),
+	IPA_QMI_OPT_U32(ipa_qmi_filter_installed_req, embedded_pipe, 0x10),
+	IPA_QMI_OPT(ipa_qmi_filter_installed_req, retain_header, 0x11),
+	IPA_QMI_U8(ipa_qmi_filter_installed_req, retain_header, 0x11),
+	IPA_QMI_OPT_U32(ipa_qmi_filter_installed_req, embedded_mux, 0x12),
+	IPA_QMI_OPT_U32(ipa_qmi_filter_installed_req, ipv4_count, 0x13),
+	IPA_QMI_OPT_U32(ipa_qmi_filter_installed_req, ipv6_count, 0x14),
+	IPA_QMI_OPT_U32(ipa_qmi_filter_installed_req, ipv4_start, 0x15),
+	IPA_QMI_OPT_U32(ipa_qmi_filter_installed_req, ipv6_start, 0x16),
+	IPA_QMI_OPT_ARRAY(QMI_UNSIGNED_4_BYTE, ipa_qmi_filter_installed_req,
+			  rule_id, 0x17, 1, NULL),
+	IPA_QMI_OPT_ARRAY(QMI_UNSIGNED_4_BYTE, ipa_qmi_filter_installed_req,
+			  dst_pipe, 0x18, 1, NULL),
+	IPA_QMI_OPT_ARRAY(QMI_UNSIGNED_4_BYTE, ipa_qmi_filter_installed_req,
+			  rule_id_ex, 0x19, 4, NULL),
+	{ .data_type = QMI_EOTI },
+};
