@@ -130,16 +130,21 @@ static int slim_connect_port_channel(struct slim_stream_runtime *stream,
 	struct slim_val_inf msg = {0, 2, NULL, wbuf, NULL};
 	u8 mc = SLIM_MSG_MC_CONNECT_SOURCE;
 	DEFINE_SLIM_LDEST_TXN(txn, mc, 6, stream->dev->laddr, &msg);
+	int ret;
 
 	if (port->direction == SLIM_PORT_SINK)
 		txn.mc = SLIM_MSG_MC_CONNECT_SINK;
 
 	wbuf[0] = port->id;
 	wbuf[1] = port->ch.id;
+	ret = slim_do_transfer(sdev->ctrl, &txn);
+	if (ret)
+		return ret;
+
 	port->ch.state = SLIM_CH_STATE_ASSOCIATED;
 	port->state = SLIM_PORT_UNCONFIGURED;
 
-	return slim_do_transfer(sdev->ctrl, &txn);
+	return 0;
 }
 
 static int slim_disconnect_port(struct slim_stream_runtime *stream,
@@ -206,14 +211,28 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 {
 	struct slim_controller *ctrl = rt->dev->ctrl;
 	struct slim_port *port;
-	int num_ports, i, port_id, prrate;
+	unsigned int num_ports, i;
+	int port_id, prrate, ret;
 
 	if (rt->ports) {
 		dev_err(&rt->dev->dev, "Stream already Prepared\n");
 		return -EINVAL;
 	}
 
+	if (cfg->port_mask & ~GENMASK(SLIM_DEVICE_MAX_PORTS - 1, 0))
+		return -EINVAL;
+
 	num_ports = hweight32(cfg->port_mask);
+	if (!num_ports || !cfg->chs || num_ports != cfg->ch_count || !cfg->rate)
+		return -EINVAL;
+
+	prrate = slim_get_prate_code(cfg->rate);
+	if (prrate < 0) {
+		dev_err(&rt->dev->dev, "Cannot get presence rate for rate %d Hz\n",
+			cfg->rate);
+		return prrate;
+	}
+
 	rt->ports = kzalloc_objs(*port, num_ports);
 	if (!rt->ports)
 		return -ENOMEM;
@@ -222,13 +241,6 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 	rt->rate = cfg->rate;
 	rt->bps = cfg->bps;
 	rt->direction = cfg->direction;
-
-	prrate = slim_get_prate_code(cfg->rate);
-	if (prrate < 0) {
-		dev_err(&rt->dev->dev, "Cannot get presence rate for rate %d Hz\n",
-			cfg->rate);
-		return prrate;
-	}
 
 	if (cfg->rate % ctrl->a_framer->superfreq) {
 		/*
@@ -261,11 +273,23 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 		else
 			port->direction = SLIM_PORT_SOURCE;
 
-		slim_connect_port_channel(rt, port);
+		ret = slim_connect_port_channel(rt, port);
+		if (ret)
+			goto disconnect;
+
 		i++;
 	}
 
 	return 0;
+
+disconnect:
+	while (i)
+		slim_disconnect_port(rt, &rt->ports[--i]);
+
+	kfree(rt->ports);
+	rt->ports = NULL;
+	rt->num_ports = 0;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(slim_stream_prepare);
 
