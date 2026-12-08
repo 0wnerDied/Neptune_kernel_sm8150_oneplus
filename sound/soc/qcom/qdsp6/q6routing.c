@@ -384,6 +384,7 @@ static const struct {
 } q6routing_legacy_ports[] = {
 	{ 2, SLIMBUS_0_RX },
 	{ 3, SLIMBUS_0_TX },
+	{ 30, SLIMBUS_6_RX },
 	{ 32, SLIMBUS_7_RX },
 	{ 33, SLIMBUS_7_TX },
 	{ 39, QUATERNARY_MI2S_RX },
@@ -1229,6 +1230,34 @@ static const struct snd_kcontrol_new q6routing_guacamole_controls[] = {
 		     q6routing_slim7_channels_get, q6routing_slim7_channels_put),
 };
 
+static bool q6routing_is_guacamole(struct snd_soc_component *component)
+{
+	return of_device_is_compatible(component->card->dev->of_node,
+				       "oneplus,guacamole-sndcard");
+}
+
+static int q6routing_fixup_controls(struct snd_soc_component *component)
+{
+	struct snd_card *card = component->card->snd_card;
+	struct snd_ctl_elem_id native = { .iface = SNDRV_CTL_ELEM_IFACE_MIXER };
+	struct snd_ctl_elem_id legacy = { .iface = SNDRV_CTL_ELEM_IFACE_MIXER };
+	int i, ret;
+
+	if (!q6routing_is_guacamole(component))
+		return 0;
+
+	/* Keep a single DAPM connection while restoring the Android control name. */
+	for (i = 1; i <= MAX_SESSIONS; i++) {
+		snprintf(native.name, sizeof(native.name), "MultiMedia%d Mixer SLIMBUS_0_TX", i);
+		snprintf(legacy.name, sizeof(legacy.name), "MultiMedia%d Mixer SLIM_0_TX", i);
+		ret = snd_ctl_rename_id(card, &native, &legacy);
+		if (ret && ret != -ENOENT)
+			return ret;
+	}
+
+	return 0;
+}
+
 static int msm_routing_probe(struct snd_soc_component *c)
 {
 	struct msm_routing_data *data = dev_get_drvdata(c->dev);
@@ -1238,7 +1267,7 @@ static int msm_routing_probe(struct snd_soc_component *c)
 		for (i = 0; i < MAX_SESSIONS; i++)
 			data->sessions[stream_type][i].port_id = -1;
 
-	if (of_device_is_compatible(c->card->dev->of_node, "oneplus,guacamole-sndcard"))
+	if (q6routing_is_guacamole(c))
 		return snd_soc_add_component_controls(c, q6routing_guacamole_controls,
 						      ARRAY_SIZE(q6routing_guacamole_controls));
 
@@ -1261,6 +1290,8 @@ static int q6routing_reg_write(struct snd_soc_component *component,
 
 static const struct snd_soc_component_driver msm_soc_routing_component = {
 	.probe = msm_routing_probe,
+	.probe_order = SND_SOC_COMP_ORDER_LATE,
+	.fixup_controls = q6routing_fixup_controls,
 	.name = DRV_NAME,
 	.hw_params = routing_hw_params,
 	.dapm_widgets = msm_qdsp6_widgets,
