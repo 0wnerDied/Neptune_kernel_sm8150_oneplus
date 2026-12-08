@@ -587,6 +587,10 @@
 	qcom,dma-device = <&audio_dma>;
 };
 
+&q6afe {
+	qcom,dma-device = <&audio_dma>;
+};
+
 &q6core {
 	qcom,dma-device = <&audio_dma>;
 };
