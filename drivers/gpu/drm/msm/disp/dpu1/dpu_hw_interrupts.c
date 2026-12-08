@@ -532,44 +532,48 @@ static void dpu_disable_all_irqs(struct dpu_kms *dpu_kms)
 	wmb();
 }
 
-/**
- * dpu_core_irq_read - IRQ helper function for reading IRQ status
- * @dpu_kms:		DPU handle
- * @irq_idx:		irq index
- * @return:		non-zero if irq detected; otherwise no irq detected
- */
-u32 dpu_core_irq_read(struct dpu_kms *dpu_kms,
-		      unsigned int irq_idx)
+u32 dpu_core_irq_read_locked(struct dpu_hw_intr *intr, unsigned int irq_idx)
 {
-	struct dpu_hw_intr *intr = dpu_kms->hw_intr;
-	int reg_idx;
-	unsigned long irq_flags;
-	u32 intr_status;
+	int reg_idx = DPU_IRQ_REG(irq_idx);
+	u32 status;
 
-	if (!intr)
-		return 0;
-
+	lockdep_assert_held(&intr->irq_lock);
 	if (!dpu_core_irq_is_valid(irq_idx)) {
 		pr_err("invalid IRQ=[%d, %d]\n", DPU_IRQ_REG(irq_idx), DPU_IRQ_BIT(irq_idx));
 		return 0;
 	}
 
-	spin_lock_irqsave(&intr->irq_lock, irq_flags);
+	status = DPU_REG_READ(&intr->hw, intr->intr_set[reg_idx].status_off) &
+		 DPU_IRQ_MASK(irq_idx);
+	if (status)
+		DPU_REG_WRITE(&intr->hw, intr->intr_set[reg_idx].clr_off, status);
 
-	reg_idx = DPU_IRQ_REG(irq_idx);
-	intr_status = DPU_REG_READ(&intr->hw,
-			intr->intr_set[reg_idx].status_off) &
-		DPU_IRQ_MASK(irq_idx);
-	if (intr_status)
-		DPU_REG_WRITE(&intr->hw, intr->intr_set[reg_idx].clr_off,
-				intr_status);
-
-	/* ensure register writes go through */
+	/* Ensure the acknowledgment reaches hardware before the next trigger. */
 	wmb();
+	return status;
+}
 
-	spin_unlock_irqrestore(&intr->irq_lock, irq_flags);
+/**
+ * dpu_core_irq_read - IRQ helper function for reading IRQ status
+ * @dpu_kms: DPU handle
+ * @irq_idx: irq index
+ *
+ * Return: Nonzero if an IRQ was detected and acknowledged.
+ */
+u32 dpu_core_irq_read(struct dpu_kms *dpu_kms, unsigned int irq_idx)
+{
+	struct dpu_hw_intr *intr = dpu_kms->hw_intr;
+	unsigned long flags;
+	u32 status;
 
-	return intr_status;
+	if (!intr)
+		return 0;
+
+	spin_lock_irqsave(&intr->irq_lock, flags);
+	status = dpu_core_irq_read_locked(intr, irq_idx);
+	spin_unlock_irqrestore(&intr->irq_lock, flags);
+
+	return status;
 }
 
 /**

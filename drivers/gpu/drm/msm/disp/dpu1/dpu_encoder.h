@@ -49,6 +49,7 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *encoder);
 void dpu_encoder_trigger_kickoff_pending(struct drm_encoder *encoder);
 
 void dpu_encoder_kickoff(struct drm_encoder *encoder);
+int dpu_encoder_kickoff_and_wait_for_transfer(struct drm_encoder *encoder);
 
 int dpu_encoder_vsync_time(struct drm_encoder *drm_enc, ktime_t *wakeup_time);
 
