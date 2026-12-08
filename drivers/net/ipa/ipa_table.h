@@ -26,6 +26,7 @@ bool ipa_filtered_valid(struct ipa *ipa, u64 filtered);
 bool ipa_table_hash_support(struct ipa *ipa);
 
 int ipa_table_rule_offset(struct ipa *ipa, bool filter, bool ipv6, u32 id, u32 count);
+int ipa_table_clear_ipacm(struct ipa *ipa);
 
 /**
  * ipa_table_reset() - Reset filter and route tables entries to "none"

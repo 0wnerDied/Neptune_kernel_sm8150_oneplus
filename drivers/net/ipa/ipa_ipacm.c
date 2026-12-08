@@ -21,6 +21,7 @@
 #include "ipa.h"
 #include "ipa_ipacm.h"
 #include "ipa_ipacm_header.h"
+#include "ipa_ipacm_nat.h"
 #include "ipa_ipacm_rmnet.h"
 #include "ipa_ipacm_rule.h"
 #include "ipa_ipacm_table.h"
@@ -475,6 +476,8 @@ static long ipa_ipacm_ioctl_arg(struct file *file, unsigned int cmd, void __user
 	ret = ipa_ipacm_header_ioctl(ctx->ipa, cmd, (unsigned long)arg, arg, ptr_size);
 	if (ret == -ENOIOCTLCMD)
 		ret = ipa_ipacm_table_ioctl(ctx->ipa, cmd, (unsigned long)arg, arg, ptr_size);
+	if (ret == -ENOIOCTLCMD)
+		ret = ipa_ipacm_nat_ioctl(ctx->ipa, cmd, (unsigned long)arg, arg, ptr_size);
 	return ret == -ENOIOCTLCMD ? -EOPNOTSUPP : ret;
 }
 
@@ -532,6 +535,9 @@ int ipa_ipacm_start(struct ipa *ipa)
 	ret = misc_register(&ctx->misc);
 	if (ret)
 		return ret;
+	ret = ipa_ipacm_nat_start(ipa);
+	if (ret)
+		dev_warn(ipa->dev, "Unable to publish IPA IPv4 NAT control: %pe\n", ERR_PTR(ret));
 	rcu_assign_pointer(ipa_ipacm_device, no_free_ptr(ctx));
 	return 0;
 }
@@ -554,4 +560,5 @@ void ipa_ipacm_stop(struct ipa *ipa)
 	wake_up_interruptible(&ctx->wait);
 	misc_deregister(&ctx->misc);
 	synchronize_rcu();
+	ipa_ipacm_nat_stop(ipa);
 }

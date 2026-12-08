@@ -8,6 +8,7 @@ struct ipa;
 
 long ipa_ipacm_table_ioctl(struct ipa *ipa, unsigned int cmd, unsigned long arg,
 			   void __user *argp, unsigned int ptr_size);
-void ipa_ipacm_table_exit(struct ipa *ipa);
+int ipa_ipacm_table_quiesce(struct ipa *ipa);
+bool ipa_ipacm_table_exit(struct ipa *ipa);
 
 #endif /* _IPA_IPACM_TABLE_H_ */

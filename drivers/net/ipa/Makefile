@@ -17,7 +17,8 @@ ipa-y			:=	ipa_main.o ipa_power.o ipa_reg.o ipa_mem.o \
 				ipa_endpoint.o ipa_cmd.o ipa_modem.o \
 				ipa_resource.o ipa_qmi.o ipa_qmi_msg.o \
 				ipa_sysfs.o ipa_wdi.o ipa_ipacm.o ipa_ipacm_header.o \
-				ipa_ipacm_rmnet.o ipa_ipacm_rule.o ipa_ipacm_table.o
+				ipa_ipacm_rmnet.o ipa_ipacm_rule.o ipa_ipacm_table.o \
+				ipa_ipacm_nat.o
 
 ipa-y			+=	$(IPA_REG_VERSIONS:%=reg/ipa_reg-v%.o)
 

@@ -18,22 +18,30 @@
 #include "ipa_cmd.h"
 #include "ipa_ipacm.h"
 #include "ipa_ipacm_header.h"
+#include "ipa_ipacm_nat.h"
 #include "ipa_ipacm_rule.h"
 #include "ipa_ipacm_table.h"
 #include "ipa_table.h"
 
 #define IPA_IPACM_ROUTE_SLOTS		7
+#define IPA_IPACM_FILTER_SLOTS		2
 #define IPA_IPACM_ROUTE_TABLE_ID		0x40000000
 #define IPA_IPACM_DEFAULT_ROUTE		"ipa_dflt_rt"
 #define IPA_IPACM_RULE_HEADROOM		256
 #define IPA_IPACM_RULE_ALIGN		128
 #define IPA_IPACM_RULE_ID_MAX		511
+#define IPA_IPACM_RULE_ID_EXPLICIT_MAX	1022
 #define IPA_IPACM_RULE_PRIORITY		GENMASK_ULL(41, 32)
 #define IPA_IPACM_RULE_ID		GENMASK_ULL(57, 48)
 #define IPA_IPACM_ROUTE_DST		GENMASK_ULL(20, 16)
 #define IPA_IPACM_ROUTE_SYSTEM		BIT_ULL(21)
 #define IPA_IPACM_ROUTE_HEADER		GENMASK_ULL(30, 22)
 #define IPA_IPACM_ROUTE_RETAIN		BIT_ULL(47)
+#define IPA_IPACM_FILTER_ACTION		GENMASK_ULL(20, 16)
+#define IPA_IPACM_FILTER_INDEX		GENMASK_ULL(25, 21)
+#define IPA_IPACM_FILTER_RETAIN		BIT_ULL(26)
+#define IPA_IPACM_FILTER_PDN		GENMASK_ULL(30, 27)
+#define IPA_IPACM_FILTER_SET_METADATA	BIT_ULL(31)
 
 static_assert(sizeof(struct ipa_ipacm_route_rule) == 164);
 static_assert(sizeof(struct ipa_ipacm_route_add) == 176);
@@ -42,12 +50,18 @@ static_assert(sizeof(struct ipa_ipacm_rule_delete) == 8);
 static_assert(sizeof(struct ipa_ipacm_add_routes) == 44);
 static_assert(sizeof(struct ipa_ipacm_rule_batch) == 12);
 static_assert(sizeof(struct ipa_ipacm_route_table) == 40);
+static_assert(sizeof(struct ipa_ipacm_filter_rule) == 356);
+static_assert(sizeof(struct ipa_ipacm_filter_add) == 368);
+static_assert(sizeof(struct ipa_ipacm_filter_modify) == 364);
+static_assert(sizeof(struct ipa_ipacm_add_filters) == 16);
+static_assert(sizeof(struct ipa_ipacm_add_filters_after) == 20);
 
 struct ipa_ipacm_program {
 	u8 data[IPA_IPACM_RULE_SIZE];
 	u32 header_handle;
 	u16 size;
 	bool max_priority;
+	bool nat;
 };
 
 struct ipa_ipacm_table_dma {
@@ -63,7 +77,7 @@ struct ipa_ipacm_table_group {
 	struct ipa_ipacm_table_set *set;
 	struct ipa_ipacm_table_dma active;
 	struct ipa_ipacm_table_dma next;
-	DECLARE_BITMAP(ids, IPA_IPACM_RULE_ID_MAX + 1);
+	DECLARE_BITMAP(ids, IPA_IPACM_RULE_ID_EXPLICIT_MAX + 1);
 	char name[IPA_IPACM_NAME_MAX];
 	u32 references;
 	bool published;
@@ -76,9 +90,11 @@ struct ipa_ipacm_table_set {
 
 struct ipa_ipacm_tables {
 	struct ipa_ipacm_table_set route[IPA_IPACM_FAMILY_COUNT];
+	struct ipa_ipacm_table_set filter[IPA_IPACM_FAMILY_COUNT];
 	struct xarray rules;
 	u32 next_handle;
 	bool faulted;
+	bool hardware_owned;
 };
 
 struct ipa_ipacm_table_entry {
@@ -114,11 +130,16 @@ static int ipa_ipacm_table_init(struct ipa *ipa)
 
 	xa_init_flags(&tables->rules, XA_FLAGS_ALLOC1);
 	for (i = 0; i < IPA_IPACM_FAMILY_COUNT; i++) {
-		struct ipa_ipacm_table_set *set = &tables->route[i];
+		struct ipa_ipacm_table_set *route = &tables->route[i];
+		struct ipa_ipacm_table_set *filter = &tables->filter[i];
 
-		for (j = 0; j < ARRAY_SIZE(set->group); j++) {
-			INIT_LIST_HEAD(&set->group[j].rules);
-			set->group[j].set = set;
+		for (j = 0; j < ARRAY_SIZE(route->group); j++) {
+			INIT_LIST_HEAD(&route->group[j].rules);
+			route->group[j].set = route;
+		}
+		for (j = 0; j < ARRAY_SIZE(filter->group); j++) {
+			INIT_LIST_HEAD(&filter->group[j].rules);
+			filter->group[j].set = filter;
 		}
 	}
 	ipa->ipacm_tables = tables;
@@ -167,7 +188,7 @@ static void ipa_ipacm_entry_free(struct ipa *ipa, struct ipa_ipacm_table_entry *
 	kfree(entry);
 }
 
-void ipa_ipacm_table_exit(struct ipa *ipa)
+bool ipa_ipacm_table_exit(struct ipa *ipa)
 {
 	struct ipa_ipacm_tables *tables = ipa->ipacm_tables;
 	struct ipa_ipacm_table_entry *entry;
@@ -175,22 +196,33 @@ void ipa_ipacm_table_exit(struct ipa *ipa)
 	unsigned long handle;
 
 	if (!tables)
-		return;
+		return true;
+	if (tables->hardware_owned) {
+		dev_err(ipa->dev, "IPA rule tables still active, retaining DMA memory\n");
+		return false;
+	}
 
 	xa_for_each(&tables->rules, handle, entry)
 		ipa_ipacm_entry_free(ipa, entry);
 	xa_destroy(&tables->rules);
 	for (i = 0; i < IPA_IPACM_FAMILY_COUNT; i++) {
-		struct ipa_ipacm_table_set *set = &tables->route[i];
+		struct ipa_ipacm_table_set *route = &tables->route[i];
+		struct ipa_ipacm_table_set *filter = &tables->filter[i];
 
-		for (j = 0; j < ARRAY_SIZE(set->group); j++) {
-			ipa_ipacm_table_dma_free(ipa, &set->group[j].active);
-			ipa_ipacm_table_dma_free(ipa, &set->group[j].next);
+		for (j = 0; j < ARRAY_SIZE(route->group); j++) {
+			ipa_ipacm_table_dma_free(ipa, &route->group[j].active);
+			ipa_ipacm_table_dma_free(ipa, &route->group[j].next);
 		}
-		ipa_ipacm_table_dma_free(ipa, &set->pointers);
+		for (j = 0; j < IPA_IPACM_FILTER_SLOTS; j++) {
+			ipa_ipacm_table_dma_free(ipa, &filter->group[j].active);
+			ipa_ipacm_table_dma_free(ipa, &filter->group[j].next);
+		}
+		ipa_ipacm_table_dma_free(ipa, &route->pointers);
+		ipa_ipacm_table_dma_free(ipa, &filter->pointers);
 	}
 	kfree(tables);
 	ipa->ipacm_tables = NULL;
+	return true;
 }
 
 static struct ipa_ipacm_program *ipa_ipacm_route_compile(struct ipa *ipa, u32 ip,
@@ -242,15 +274,19 @@ static struct ipa_ipacm_program *ipa_ipacm_route_compile(struct ipa *ipa, u32 ip
 
 static struct ipa_ipacm_table_entry *
 ipa_ipacm_entry_add(struct ipa_ipacm_tables *tables, struct ipa_ipacm_table_group *group,
-		    struct ipa_ipacm_program *program, struct list_head *after)
+		    struct ipa_ipacm_program *program, struct list_head *after, unsigned int id)
 {
 	struct ipa_ipacm_table_entry *entry __free(kfree) = NULL;
-	unsigned int id;
 	int ret;
 
-	id = find_next_zero_bit(group->ids, IPA_IPACM_RULE_ID_MAX + 1, 1);
-	if (id > IPA_IPACM_RULE_ID_MAX)
-		return ERR_PTR(-ENOSPC);
+	if (id) {
+		if (id > IPA_IPACM_RULE_ID_EXPLICIT_MAX || test_bit(id, group->ids))
+			return ERR_PTR(-EINVAL);
+	} else {
+		id = find_next_zero_bit(group->ids, IPA_IPACM_RULE_ID_MAX + 1, 1);
+		if (id > IPA_IPACM_RULE_ID_MAX)
+			return ERR_PTR(-ENOSPC);
+	}
 
 	entry = kzalloc_obj(*entry);
 	if (!entry)
@@ -291,7 +327,7 @@ ipa_ipacm_route_group(struct ipa *ipa, u32 ip, const char *name, bool add)
 		program = ipa_ipacm_route_compile(ipa, ip, &rule);
 		if (IS_ERR(program))
 			return ERR_CAST(program);
-		entry = ipa_ipacm_entry_add(ipa->ipacm_tables, group, program, &group->rules);
+		entry = ipa_ipacm_entry_add(ipa->ipacm_tables, group, program, &group->rules, 0);
 		if (IS_ERR(entry)) {
 			ipa_ipacm_program_free(ipa, program);
 			return ERR_CAST(entry);
@@ -336,9 +372,13 @@ static int ipa_ipacm_group_prepare(struct ipa *ipa, struct ipa_ipacm_table_group
 	u8 *data;
 	int ret;
 
-	list_for_each_entry(entry, &group->rules, list)
+	list_for_each_entry(entry, &group->rules, list) {
+		if (entry->next && entry->next != entry->active && entry->next->nat &&
+		    !ipa_ipacm_nat_ready(ipa))
+			return -EAGAIN;
 		if (entry->next)
 			size += entry->next->size;
+	}
 	if (!size)
 		return 0;
 
@@ -389,52 +429,84 @@ static void ipa_ipacm_group_activate(struct ipa *ipa, struct ipa_ipacm_table_gro
 	}
 }
 
-static int ipa_ipacm_route_publish(struct ipa *ipa, u32 ip)
+static int ipa_ipacm_filter_offset(struct ipa *ipa, bool ipv6, unsigned int slot)
+{
+	const struct ipa_endpoint *endpoint;
+
+	endpoint = ipa->name_map[slot ? IPA_ENDPOINT_AP_MODEM_TX : IPA_ENDPOINT_UC_WLAN_TX];
+	if (!endpoint)
+		return -ENODEV;
+
+	return ipa_table_rule_offset(ipa, true, ipv6, endpoint->endpoint_id, 1);
+}
+
+static int ipa_ipacm_publish(struct ipa *ipa, bool filter, unsigned long families)
 {
 	struct ipa_ipacm_tables *tables = ipa->ipacm_tables;
-	struct ipa_ipacm_table_set *set = &tables->route[ip];
+	struct ipa_ipacm_table_set *sets = filter ? tables->filter : tables->route;
+	unsigned int slots = filter ? IPA_IPACM_FILTER_SLOTS : IPA_IPACM_ROUTE_SLOTS;
+	unsigned long dirty[IPA_IPACM_FAMILY_COUNT] = {};
+	int offsets[IPA_IPACM_FAMILY_COUNT][IPA_IPACM_ROUTE_SLOTS];
+	unsigned int commands = 0;
 	struct gsi_trans *trans;
-	unsigned long dirty = 0;
-	unsigned int i;
-	__le64 *pointers;
-	int offset;
+	unsigned int ip, i;
 	int ret;
 
-	for (i = 0; i < ARRAY_SIZE(set->group); i++)
-		if (ipa_ipacm_group_dirty(&set->group[i]))
-			__set_bit(i, &dirty);
-	if (!dirty)
-		return 0;
+	if (tables->faulted)
+		return -EIO;
+	for_each_set_bit(ip, &families, IPA_IPACM_FAMILY_COUNT) {
+		struct ipa_ipacm_table_set *set = &sets[ip];
+		__le64 *pointers;
 
-	offset = ipa_table_rule_offset(ipa, false, ip == IPA_IPACM_IPV6,
-				       ipa->modem_route_count, ARRAY_SIZE(set->group));
-	if (offset < 0)
-		return offset;
-	if (!set->pointers.addr) {
-		ret = ipa_ipacm_table_dma_alloc(ipa, &set->pointers,
-					       sizeof(__le64) * ARRAY_SIZE(set->group));
-		if (ret)
-			return ret;
-	}
+		for (i = 0; i < slots; i++)
+			if (ipa_ipacm_group_dirty(&set->group[i]))
+				__set_bit(i, &dirty[ip]);
+		if (!dirty[ip])
+			continue;
 
-	pointers = set->pointers.addr;
-	for (i = 0; i < ARRAY_SIZE(set->group); i++) {
-		struct ipa_ipacm_table_group *group = &set->group[i];
-		const struct ipa_ipacm_table_dma *bank = &group->active;
+		if (filter) {
+			for_each_set_bit(i, &dirty[ip], slots) {
+				ret = ipa_ipacm_filter_offset(ipa, ip == IPA_IPACM_IPV6, i);
+				if (ret < 0)
+					goto discard;
+				offsets[ip][i] = ret;
+				commands++;
+			}
+		} else {
+			ret = ipa_table_rule_offset(ipa, false, ip == IPA_IPACM_IPV6,
+						    ipa->modem_route_count, slots);
+			if (ret < 0)
+				goto discard;
+			offsets[ip][0] = ret;
+			commands++;
+		}
 
-		if (test_bit(i, &dirty)) {
-			ret = ipa_ipacm_group_prepare(ipa, group);
+		if (!set->pointers.addr) {
+			ret = ipa_ipacm_table_dma_alloc(ipa, &set->pointers, sizeof(__le64) * slots);
 			if (ret)
 				goto discard;
-			bank = &group->next;
 		}
-		pointers[i] = cpu_to_le64(bank->addr ? bank->dma : ipa->table_addr);
+		pointers = set->pointers.addr;
+		for (i = 0; i < slots; i++) {
+			struct ipa_ipacm_table_group *group = &set->group[i];
+			const struct ipa_ipacm_table_dma *bank = &group->active;
+
+			if (test_bit(i, &dirty[ip])) {
+				ret = ipa_ipacm_group_prepare(ipa, group);
+				if (ret)
+					goto discard;
+				bank = &group->next;
+			}
+			pointers[i] = cpu_to_le64(bank->addr ? bank->dma : ipa->table_addr);
+		}
 	}
+	if (!commands)
+		return 0;
 
 	ret = pm_runtime_resume_and_get(ipa->dev);
 	if (ret < 0)
 		goto discard;
-	trans = ipa_cmd_trans_alloc(ipa, 3);
+	trans = ipa_cmd_trans_alloc(ipa, commands + 2);
 	if (!trans) {
 		pm_runtime_put_autosuspend(ipa->dev);
 		ret = -EBUSY;
@@ -443,9 +515,22 @@ static int ipa_ipacm_route_publish(struct ipa *ipa, u32 ip)
 
 	dma_wmb();
 	ipa_cmd_register_write_add(trans, 0, 0, 0, true);
-	ipa_cmd_dma_shared_mem_add(trans, offset, set->pointers.size, set->pointers.dma, true);
+	for_each_set_bit(ip, &families, IPA_IPACM_FAMILY_COUNT) {
+		struct ipa_ipacm_table_dma *mem = &sets[ip].pointers;
+
+		if (!dirty[ip])
+			continue;
+		if (filter) {
+			for_each_set_bit(i, &dirty[ip], slots)
+				ipa_cmd_dma_shared_mem_add(trans, offsets[ip][i], sizeof(__le64),
+							   mem->dma + i * sizeof(__le64), true);
+		} else {
+			ipa_cmd_dma_shared_mem_add(trans, offsets[ip][0], mem->size, mem->dma, true);
+		}
+	}
 	ipa_cmd_register_write_add(trans, 0, 0, 0, true);
 	ret = gsi_trans_commit_wait(trans);
+	tables->hardware_owned = true;
 	pm_runtime_put_autosuspend(ipa->dev);
 	if (ret) {
 		/* Either generation can still be in use until hardware shutdown. */
@@ -453,15 +538,32 @@ static int ipa_ipacm_route_publish(struct ipa *ipa, u32 ip)
 		return ret;
 	}
 
-	for_each_set_bit(i, &dirty, ARRAY_SIZE(set->group))
-		ipa_ipacm_group_activate(ipa, &set->group[i]);
+	for_each_set_bit(ip, &families, IPA_IPACM_FAMILY_COUNT)
+		for_each_set_bit(i, &dirty[ip], slots)
+			ipa_ipacm_group_activate(ipa, &sets[ip].group[i]);
 
 	return 0;
 
 discard:
-	for_each_set_bit(i, &dirty, ARRAY_SIZE(set->group))
-		ipa_ipacm_table_dma_free(ipa, &set->group[i].next);
+	for_each_set_bit(ip, &families, IPA_IPACM_FAMILY_COUNT)
+		for_each_set_bit(i, &dirty[ip], slots)
+			ipa_ipacm_table_dma_free(ipa, &sets[ip].group[i].next);
 	return ret;
+}
+
+int ipa_ipacm_table_quiesce(struct ipa *ipa)
+{
+	struct ipa_ipacm_tables *tables = ipa->ipacm_tables;
+	int ret;
+
+	if (tables && tables->hardware_owned) {
+		ret = ipa_table_clear_ipacm(ipa);
+		if (ret)
+			return ret;
+		tables->hardware_owned = false;
+	}
+
+	return ipa_ipacm_nat_reset(ipa);
 }
 
 static void ipa_ipacm_edit_begin(struct ipa_ipacm_table_edit *edit,
@@ -526,7 +628,7 @@ static int ipa_ipacm_route_add(struct ipa *ipa, u32 ip, const char *name,
 		return PTR_ERR(group);
 	}
 	after = request->at_rear ? group->rules.prev : &group->rules;
-	entry = ipa_ipacm_entry_add(ipa->ipacm_tables, group, NULL, after);
+	entry = ipa_ipacm_entry_add(ipa->ipacm_tables, group, NULL, after, 0);
 	if (IS_ERR(entry)) {
 		ipa_ipacm_program_free(ipa, program);
 		if (list_empty(&group->rules) && !group->published)
@@ -570,6 +672,136 @@ static int ipa_ipacm_rule_delete(struct ipa_ipacm_tables *tables, struct ipa_ipa
 	ipa_ipacm_edit_begin(edit, entry, NULL);
 
 	return 0;
+}
+
+static int ipa_ipacm_filter_route(struct ipa *ipa, u32 ip,
+				  const struct ipa_ipacm_filter_rule *rule)
+{
+	unsigned int first = ipa->modem_route_count;
+	struct ipa_ipacm_table_group *group;
+	u32 index;
+
+	if (rule->action == IPA_IPACM_FILTER_EXCEPTION)
+		return 0;
+	if (rule->use_eq) {
+		index = rule->route_index;
+		if (index >= ipa->route_count)
+			return -EINVAL;
+		if (index < first)
+			return index;
+	} else {
+		u32 handle = rule->route_handle - IPA_IPACM_ROUTE_TABLE_ID;
+		u32 slot = handle - ip * IPA_IPACM_ROUTE_SLOTS;
+
+		if (slot >= IPA_IPACM_ROUTE_SLOTS)
+			return -EINVAL;
+		index = first + slot;
+	}
+	group = &ipa->ipacm_tables->route[ip].group[index - first];
+
+	return group->active.addr ? index : -ENOENT;
+}
+
+static struct ipa_ipacm_program *ipa_ipacm_filter_compile(struct ipa *ipa, u32 ip,
+							 const struct ipa_ipacm_filter_rule *rule)
+{
+	struct ipa_ipacm_program *program __free(kfree) = NULL;
+	struct ipa_ipacm_rule_eq match;
+	const struct ipa_ipacm_rule_eq *eq;
+	u32 index;
+	u64 header;
+	bool nat;
+	int ret;
+
+	if (rule->action > IPA_IPACM_FILTER_EXCEPTION || rule->retain_header > 1 ||
+	    rule->max_priority > 1 || rule->hashable > 1 || rule->use_eq > 1 ||
+	    rule->set_metadata > 1 || !FIELD_FIT(IPA_IPACM_FILTER_PDN, rule->pdn_index))
+		return ERR_PTR(-EINVAL);
+	if (rule->to_uc)
+		return ERR_PTR(-EOPNOTSUPP);
+
+	nat = rule->action == IPA_IPACM_FILTER_SRC_NAT || rule->action == IPA_IPACM_FILTER_DST_NAT;
+	if (nat && (ip != IPA_IPACM_IPV4 || !ipa_ipacm_nat_ready(ipa)))
+		return ERR_PTR(-EAGAIN);
+	if (!nat && (rule->pdn_index || rule->set_metadata))
+		return ERR_PTR(-EINVAL);
+
+	ret = ipa_ipacm_filter_route(ipa, ip, rule);
+	if (ret < 0)
+		return ERR_PTR(ret);
+	index = ret;
+	if (rule->use_eq) {
+		eq = &rule->eq;
+	} else {
+		ret = ipa_ipacm_rule_eq(ip, &rule->attrib, &match, false);
+		if (ret)
+			return ERR_PTR(ret);
+		eq = &match;
+	}
+
+	program = kzalloc_obj(*program);
+	if (!program)
+		return ERR_PTR(-ENOMEM);
+	ret = ipa_ipacm_rule_write(eq, program->data + sizeof(__le64));
+	if (ret < 0)
+		return ERR_PTR(ret);
+	program->size = sizeof(__le64) + ret;
+	program->max_priority = rule->max_priority;
+	program->nat = nat;
+
+	header = eq->bitmap | FIELD_PREP(IPA_IPACM_FILTER_ACTION, rule->action) |
+		 FIELD_PREP(IPA_IPACM_FILTER_INDEX, index) |
+		 FIELD_PREP(IPA_IPACM_FILTER_PDN, rule->pdn_index);
+	if (rule->retain_header)
+		header |= IPA_IPACM_FILTER_RETAIN;
+	if (rule->set_metadata)
+		header |= IPA_IPACM_FILTER_SET_METADATA;
+	put_unaligned_le64(header, program->data);
+
+	return no_free_ptr(program);
+}
+
+static struct ipa_ipacm_table_group *
+ipa_ipacm_filter_group(struct ipa_ipacm_tables *tables, u32 ip, u32 client)
+{
+	struct ipa_ipacm_table_set *set = &tables->filter[ip];
+
+	switch (client) {
+	case IPA_IPACM_WLAN_PRODUCER:
+		return &set->group[0];
+	case IPA_IPACM_AP_WAN_PRODUCER:
+		return &set->group[1];
+	default:
+		return ERR_PTR(-EOPNOTSUPP);
+	}
+}
+
+static int ipa_ipacm_edits_complete(struct ipa *ipa, bool filter, u32 ip,
+				    struct ipa_ipacm_table_edit *edits, unsigned int count,
+				    bool commit, int ret)
+{
+	struct ipa_ipacm_tables *tables = ipa->ipacm_tables;
+	unsigned int i;
+
+	/* Activation frees deleted entries, so clear the edit markers first. */
+	for (i = 0; i < count; i++)
+		if (edits[i].entry)
+			edits[i].entry->editing = false;
+
+	if (commit && !ret) {
+		ret = ipa_ipacm_publish(ipa, filter, BIT(ip));
+		if (!ret) {
+			for (i = 0; i < count; i++)
+				if (!edits[i].was_active)
+					ipa_ipacm_program_free(ipa, edits[i].previous);
+			return 0;
+		}
+	}
+
+	for (i = 0; i < count; i++)
+		if (edits[i].entry)
+			ipa_ipacm_edit_finish(ipa, &edits[i], ret && !tables->faulted);
+	return ret;
 }
 
 static int ipa_ipacm_route_batch(struct ipa *ipa, unsigned int op, void __user *arg)
@@ -636,26 +868,166 @@ static int ipa_ipacm_route_batch(struct ipa *ipa, unsigned int op, void __user *
 
 	ret = copy_to_user(arg, requests, count * size) ? -EFAULT : 0;
 
-	/* Activation frees deleted entries, so clear the edit markers first. */
-	for (i = 0; i < count; i++)
-		if (edits[i].entry)
-			edits[i].entry->editing = false;
+	return ipa_ipacm_edits_complete(ipa, false, batch.ip, edits, count, batch.commit, ret);
+}
 
-	if (batch.commit && !ret) {
-		ret = ipa_ipacm_route_publish(ipa, batch.ip);
-		if (!ret) {
-			for (i = 0; i < count; i++)
-				if (!edits[i].was_active)
-					ipa_ipacm_program_free(ipa, edits[i].previous);
-			return 0;
+static int ipa_ipacm_filter_add(struct ipa *ipa, u32 ip, struct ipa_ipacm_table_group *group,
+			       struct ipa_ipacm_filter_add *request, struct ipa_ipacm_table_edit *edit,
+			       struct list_head **position)
+{
+	struct ipa_ipacm_table_entry *entry;
+	struct ipa_ipacm_program *program;
+	struct list_head *after;
+
+	if (!*position && request->at_rear > 1)
+		return -EINVAL;
+	program = ipa_ipacm_filter_compile(ipa, ip, &request->rule);
+	if (IS_ERR(program))
+		return PTR_ERR(program);
+
+	after = *position;
+	if (!after)
+		after = request->at_rear ? group->rules.prev : &group->rules;
+	entry = ipa_ipacm_entry_add(ipa->ipacm_tables, group, NULL, after, request->rule.rule_id);
+	if (IS_ERR(entry)) {
+		ipa_ipacm_program_free(ipa, program);
+		return PTR_ERR(entry);
+	}
+	if (*position)
+		*position = &entry->list;
+
+	ipa_ipacm_edit_begin(edit, entry, program);
+	request->handle = entry->handle;
+
+	return 0;
+}
+
+static int ipa_ipacm_filter_modify(struct ipa *ipa, u32 ip,
+				  struct ipa_ipacm_filter_modify *request,
+				  struct ipa_ipacm_table_edit *edit)
+{
+	struct ipa_ipacm_tables *tables = ipa->ipacm_tables;
+	struct ipa_ipacm_table_entry *entry;
+	struct ipa_ipacm_program *program;
+
+	entry = ipa_ipacm_entry_find(tables, &tables->filter[ip], request->handle);
+	if (!entry)
+		return -ENOENT;
+	if (request->rule.rule_id && request->rule.rule_id != entry->id)
+		return -EINVAL;
+	program = ipa_ipacm_filter_compile(ipa, ip, &request->rule);
+	if (IS_ERR(program))
+		return PTR_ERR(program);
+
+	ipa_ipacm_edit_begin(edit, entry, program);
+
+	return 0;
+}
+
+static int ipa_ipacm_filter_batch(struct ipa *ipa, unsigned int op, void __user *arg)
+{
+	struct ipa_ipacm_table_edit *edits __free(kfree) = NULL;
+	struct ipa_ipacm_tables *tables = ipa->ipacm_tables;
+	struct ipa_ipacm_table_group *group = NULL;
+	struct list_head *position = NULL;
+	struct ipa_ipacm_rule_batch batch;
+	void *requests __free(kfree) = NULL;
+	u32 endpoint = 0;
+	u32 anchor = 0;
+	size_t size;
+	unsigned int i;
+	int ret;
+
+	switch (op) {
+	case IPA_IPACM_ADD_FILTER: {
+		struct ipa_ipacm_add_filters add;
+
+		if (copy_from_user(&add, arg, sizeof(add)))
+			return -EFAULT;
+		if (add.global)
+			return -EOPNOTSUPP;
+		batch.ip = add.ip;
+		batch.commit = add.commit;
+		batch.count = add.count;
+		endpoint = add.endpoint;
+		arg += sizeof(add);
+		size = sizeof(struct ipa_ipacm_filter_add);
+		break;
+	}
+	case IPA_IPACM_ADD_FILTER_AFTER: {
+		struct ipa_ipacm_add_filters_after add;
+
+		if (copy_from_user(&add, arg, sizeof(add)))
+			return -EFAULT;
+		if (!add.handle)
+			return -EINVAL;
+		batch.ip = add.ip;
+		batch.commit = add.commit;
+		batch.count = add.count;
+		endpoint = add.endpoint;
+		anchor = add.handle;
+		arg += sizeof(add);
+		size = sizeof(struct ipa_ipacm_filter_add);
+		break;
+	}
+	default:
+		if (copy_from_user(&batch, arg, sizeof(batch)))
+			return -EFAULT;
+		arg += sizeof(batch);
+		size = op == IPA_IPACM_MODIFY_FILTER ? sizeof(struct ipa_ipacm_filter_modify) :
+						     sizeof(struct ipa_ipacm_rule_delete);
+	}
+	if (!batch.count || batch.commit > 1 || batch.ip >= IPA_IPACM_FAMILY_COUNT)
+		return -EINVAL;
+
+	if (op == IPA_IPACM_ADD_FILTER || op == IPA_IPACM_ADD_FILTER_AFTER) {
+		struct ipa_ipacm_table_entry *entry;
+
+		group = ipa_ipacm_filter_group(tables, batch.ip, endpoint);
+		if (IS_ERR(group))
+			return PTR_ERR(group);
+		if (anchor) {
+			entry = ipa_ipacm_entry_find(tables, group->set, anchor);
+			if (!entry || entry->group != group)
+				return -ENOENT;
+			position = &entry->list;
 		}
 	}
 
-	for (i = 0; i < count; i++)
-		if (edits[i].entry)
-			ipa_ipacm_edit_finish(ipa, &edits[i], ret && !tables->faulted);
-	return ret;
+	requests = memdup_user(arg, batch.count * size);
+	if (IS_ERR(requests))
+		return PTR_ERR(no_free_ptr(requests));
+	edits = kcalloc(batch.count, sizeof(*edits), GFP_KERNEL);
+	if (!edits)
+		return -ENOMEM;
+
+	for (i = 0; i < batch.count; i++) {
+		void *request = requests + i * size;
+
+		if (group) {
+			struct ipa_ipacm_filter_add *rule = request;
+
+			rule->handle = 0;
+			ret = ipa_ipacm_filter_add(ipa, batch.ip, group, rule, &edits[i], &position);
+			rule->status = ret ? -1 : 0;
+		} else if (op == IPA_IPACM_MODIFY_FILTER) {
+			struct ipa_ipacm_filter_modify *rule = request;
+
+			ret = ipa_ipacm_filter_modify(ipa, batch.ip, rule, &edits[i]);
+			rule->status = ret ? -1 : 0;
+		} else {
+			struct ipa_ipacm_rule_delete *rule = request;
+
+			ret = ipa_ipacm_rule_delete(tables, &tables->filter[batch.ip], rule, &edits[i]);
+			rule->status = ret ? -1 : 0;
+		}
+	}
+
+	ret = copy_to_user(arg, requests, batch.count * size) ? -EFAULT : 0;
+
+	return ipa_ipacm_edits_complete(ipa, true, batch.ip, edits, batch.count, batch.commit, ret);
 }
+
 
 static int ipa_ipacm_route_lookup(struct ipa *ipa, u32 ip, const char *name)
 {
@@ -667,7 +1039,7 @@ static int ipa_ipacm_route_lookup(struct ipa *ipa, u32 ip, const char *name)
 	if (IS_ERR(group))
 		return PTR_ERR(group);
 	if (!group->active.addr && group == set->group) {
-		ret = ipa_ipacm_route_publish(ipa, ip);
+		ret = ipa_ipacm_publish(ipa, false, BIT(ip));
 		if (ret)
 			return ret;
 	}
@@ -754,6 +1126,8 @@ long ipa_ipacm_table_ioctl(struct ipa *ipa, unsigned int cmd, unsigned long arg,
 	switch (cmd) {
 	case IPA_IPACM_COMMIT_ROUTE:
 	case IPA_IPACM_RESET_ROUTE:
+	case IPA_IPACM_COMMIT_FILTER:
+	case IPA_IPACM_RESET_FILTER:
 		if (arg >= IPA_IPACM_FAMILY_COUNT)
 			return -EINVAL;
 		break;
@@ -768,6 +1142,10 @@ long ipa_ipacm_table_ioctl(struct ipa *ipa, unsigned int cmd, unsigned long arg,
 		case IPA_IPACM_MODIFY_ROUTE:
 		case IPA_IPACM_GET_ROUTE_TABLE:
 		case IPA_IPACM_QUERY_ROUTE_INDEX:
+		case IPA_IPACM_ADD_FILTER:
+		case IPA_IPACM_ADD_FILTER_AFTER:
+		case IPA_IPACM_MODIFY_FILTER:
+		case IPA_IPACM_DEL_FILTER:
 			break;
 		default:
 			return -ENOIOCTLCMD;
@@ -782,9 +1160,14 @@ long ipa_ipacm_table_ioctl(struct ipa *ipa, unsigned int cmd, unsigned long arg,
 
 	switch (cmd) {
 	case IPA_IPACM_COMMIT_ROUTE:
-		return ipa_ipacm_route_publish(ipa, arg);
+		return ipa_ipacm_publish(ipa, false, BIT(arg));
 	case IPA_IPACM_RESET_ROUTE:
 		ipa_ipacm_set_reset(ipa, &ipa->ipacm_tables->route[arg]);
+		return 0;
+	case IPA_IPACM_COMMIT_FILTER:
+		return ipa_ipacm_publish(ipa, true, BIT(arg));
+	case IPA_IPACM_RESET_FILTER:
+		ipa_ipacm_set_reset(ipa, &ipa->ipacm_tables->filter[arg]);
 		return 0;
 	case IPA_IPACM_PUT_ROUTE_TABLE:
 		return ipa_ipacm_route_put(ipa->ipacm_tables, arg);
@@ -795,6 +1178,11 @@ long ipa_ipacm_table_ioctl(struct ipa *ipa, unsigned int cmd, unsigned long arg,
 	case IPA_IPACM_DEL_ROUTE:
 	case IPA_IPACM_MODIFY_ROUTE:
 		return ipa_ipacm_route_batch(ipa, _IOC_NR(cmd), argp);
+	case IPA_IPACM_ADD_FILTER:
+	case IPA_IPACM_ADD_FILTER_AFTER:
+	case IPA_IPACM_MODIFY_FILTER:
+	case IPA_IPACM_DEL_FILTER:
+		return ipa_ipacm_filter_batch(ipa, _IOC_NR(cmd), argp);
 	case IPA_IPACM_GET_ROUTE_TABLE:
 	case IPA_IPACM_QUERY_ROUTE_INDEX:
 		return ipa_ipacm_route_get(ipa, argp, _IOC_NR(cmd) == IPA_IPACM_QUERY_ROUTE_INDEX);
