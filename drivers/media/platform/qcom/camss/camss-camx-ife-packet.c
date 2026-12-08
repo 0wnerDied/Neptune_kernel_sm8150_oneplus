@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/overflow.h>
+#include <linux/unaligned.h>
 #include <uapi/linux/qcom-cam-isp.h>
 
 #include "camss-camx-priv.h"
 
 #define CAMX_IFE_PACKET_INIT		0x0f000000
 #define CAMX_IFE_CMD_DIRECT		5
+#define CAMX_IFE_CMD_GENERIC		9
 #define CAMX_IFE_META_COMMON		3
+#define CAMX_IFE_META_GENERIC_COMMON	12
+#define CAMX_IFE_MAX_BLOB_BYTES		512
+#define CAMX_IFE_MAX_RDI		4
 #define CAMX_IO_OUTPUT			2
 #define CAMX_IO_MAX_PLANES		3
 
@@ -50,6 +55,48 @@ struct camx_ife_io {
 };
 
 static_assert(sizeof(struct camx_ife_io) == 256);
+
+enum camx_ife_blob_type {
+	CAMX_IFE_BLOB_HFR = 0,
+	CAMX_IFE_BLOB_CLOCK = 1,
+	CAMX_IFE_BLOB_BANDWIDTH = 2,
+	CAMX_IFE_BLOB_CSID_CLOCK = 4,
+	CAMX_IFE_BLOB_FPS = 6,
+};
+
+struct camx_ife_hfr {
+	u32 ports;
+	u32 reserved;
+	u32 resource;
+	u32 subsample_pattern;
+	u32 subsample_period;
+	u32 framedrop_pattern;
+	u32 framedrop_period;
+	u32 port_reserved;
+};
+
+struct camx_ife_blob_clock {
+	u32 usage;
+	u32 rdi_count;
+	u64 left_hz;
+	u64 right_hz;
+	u64 rdi_hz[CAMX_IFE_MAX_RDI];
+};
+
+struct camx_ife_bw_path {
+	u32 resource;
+	u32 reserved;
+	u64 camnoc_bps;
+	u64 memory_bps;
+};
+
+struct camx_ife_bandwidth {
+	u32 usage;
+	u32 rdi_count;
+	struct camx_ife_bw_path left;
+	struct camx_ife_bw_path right;
+	struct camx_ife_bw_path rdi[CAMX_IFE_MAX_RDI];
+};
 
 static int camx_ife_read_section(struct cam_crm_memory *mem,
 				 const struct cam_config_dev_cmd *cmd,
@@ -96,15 +143,146 @@ static int camx_ife_parse_io(const struct camx_ife_io *io,
 	return 0;
 }
 
+static int camx_ife_parse_hfr(const void *data, size_t size)
+{
+	struct camx_ife_hfr hfr;
+
+	if (size != sizeof(hfr))
+		return -EINVAL;
+	memcpy(&hfr, data, sizeof(hfr));
+	if (hfr.reserved || hfr.port_reserved)
+		return -EINVAL;
+	if (hfr.ports != 1 || hfr.resource != CAM_ISP_IFE_OUT_RES_RAW_DUMP ||
+	    hfr.subsample_pattern != 1 || hfr.framedrop_pattern != 1 ||
+	    hfr.subsample_period || hfr.framedrop_period)
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+static int camx_ife_parse_clock(const void *data, size_t size, u64 *hz)
+{
+	const size_t prefix = offsetof(struct camx_ife_blob_clock, rdi_hz);
+	struct camx_ife_blob_clock clock = {};
+	unsigned int i;
+
+	if (size < prefix || size > sizeof(clock))
+		return -EINVAL;
+	memcpy(&clock, data, size);
+	if (clock.rdi_count > CAMX_IFE_MAX_RDI ||
+	    size != prefix + clock.rdi_count * sizeof(clock.rdi_hz[0]))
+		return -EINVAL;
+	if (clock.usage != CAM_ISP_RES_USAGE_SINGLE || clock.right_hz)
+		return -EOPNOTSUPP;
+	for (i = 0; i < clock.rdi_count; i++)
+		if (clock.rdi_hz[i])
+			return -EOPNOTSUPP;
+
+	*hz = clock.left_hz;
+	return 0;
+}
+
+static int camx_ife_parse_bandwidth(const void *data, size_t size,
+				    struct camx_ife_votes *votes)
+{
+	const size_t prefix = offsetof(struct camx_ife_bandwidth, rdi);
+	struct camx_ife_bandwidth bw = {};
+	unsigned int i;
+
+	if (size < prefix || size > sizeof(bw))
+		return -EINVAL;
+	memcpy(&bw, data, size);
+	if (bw.rdi_count > CAMX_IFE_MAX_RDI || size != prefix + bw.rdi_count * sizeof(bw.rdi[0]))
+		return -EINVAL;
+	if (bw.usage != CAM_ISP_RES_USAGE_SINGLE || bw.right.camnoc_bps || bw.right.memory_bps)
+		return -EOPNOTSUPP;
+	for (i = 0; i < bw.rdi_count; i++)
+		if (bw.rdi[i].camnoc_bps || bw.rdi[i].memory_bps)
+			return -EOPNOTSUPP;
+
+	votes->camnoc_bps = bw.left.camnoc_bps;
+	votes->memory_bps = bw.left.memory_bps;
+	return 0;
+}
+
+static int camx_ife_handle_blob(u32 type, const u8 *data, size_t size,
+				struct camx_ife_votes *votes)
+{
+	switch (type) {
+	case CAMX_IFE_BLOB_HFR:
+		return camx_ife_parse_hfr(data, size);
+	case CAMX_IFE_BLOB_CLOCK:
+		return camx_ife_parse_clock(data, size, &votes->vfe_hz);
+	case CAMX_IFE_BLOB_BANDWIDTH:
+		return camx_ife_parse_bandwidth(data, size, votes);
+	case CAMX_IFE_BLOB_CSID_CLOCK:
+		if (size != sizeof(u64))
+			return -EINVAL;
+		votes->csid_hz = get_unaligned_le64(data);
+		return 0;
+	case CAMX_IFE_BLOB_FPS:
+		if (size != sizeof(u32))
+			return -EINVAL;
+		votes->fps = get_unaligned_le32(data);
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static int camx_ife_parse_generic(struct cam_crm_memory *mem, const struct camx_cmd_buf *desc,
+				  struct camx_ife_votes *votes)
+{
+	u8 data[CAMX_IFE_MAX_BLOB_BYTES];
+	size_t len = desc->length;
+	u32 seen = 0;
+	const u8 *ptr;
+	int ret;
+
+	if (desc->type != CAMX_IFE_CMD_GENERIC || desc->metadata != CAMX_IFE_META_GENERIC_COMMON)
+		return -EOPNOTSUPP;
+	if (!len || len > sizeof(data) || len > desc->size ||
+	    !IS_ALIGNED(desc->offset, sizeof(u32)))
+		return -EINVAL;
+	ret = camss_camx_read(mem, desc->handle, desc->offset, desc->size, len, data);
+	if (ret)
+		return ret;
+	for (ptr = data; len >= sizeof(u32);) {
+		u32 word = get_unaligned_le32(ptr);
+		u32 size = word >> 8;
+		u32 type = word & 0xff;
+
+		ptr += sizeof(u32);
+		len -= sizeof(u32);
+		if (!size || !IS_ALIGNED(size, sizeof(u32)) || size > len)
+			return -EINVAL;
+		if (type > CAMX_IFE_BLOB_FPS)
+			return -EOPNOTSUPP;
+		if (seen & BIT(type))
+			return -EINVAL;
+		ret = camx_ife_handle_blob(type, ptr, size, votes);
+		if (ret)
+			return ret;
+		seen |= BIT(type);
+		ptr += size;
+		len -= size;
+	}
+
+	return len ? -EINVAL : 0;
+}
+
 int camss_camx_parse_ife_init(struct cam_crm_memory *mem,
 			      const struct cam_config_dev_cmd *cmd,
 			      const struct v4l2_pix_format_mplane *pix,
+			      struct camx_ife_votes *votes,
 			      struct camx_ife_output *output)
 {
 	struct camx_packet pkt;
-	struct camx_cmd_buf direct;
+	struct camx_cmd_buf buffers[2];
+	struct camx_cmd_buf *direct = &buffers[0];
 	struct camx_ife_io io;
 	u32 reserve;
+	size_t cmds_size;
 	int ret;
 
 	if (cmd->packet_handle > U32_MAX || cmd->offset > SIZE_MAX ||
@@ -117,25 +295,33 @@ int camss_camx_parse_ife_init(struct cam_crm_memory *mem,
 		return ret;
 	/* shortcut: native RAW initialization until typed IQ support is available. */
 	if (pkt.op_code != CAMX_IFE_PACKET_INIT || pkt.flags || pkt.num_patches ||
-	    pkt.num_cmd_buf != 1 || pkt.num_io_configs > 1)
+	    !pkt.num_cmd_buf || pkt.num_cmd_buf > ARRAY_SIZE(buffers) || pkt.num_io_configs > 1)
 		return -EOPNOTSUPP;
 	if (pkt.padding)
 		return -EINVAL;
+	cmds_size = pkt.num_cmd_buf * sizeof(*direct);
 	ret = camx_ife_read_section(mem, cmd, &pkt, pkt.cmd_buf_offset,
-				    sizeof(direct), &direct);
+				    cmds_size, buffers);
 	if (ret)
 		return ret;
-	if (direct.type != CAMX_IFE_CMD_DIRECT || direct.metadata != CAMX_IFE_META_COMMON ||
-	    direct.length || pkt.kmd_cmd_buf_index || pkt.kmd_cmd_buf_offset)
+	if (direct->type != CAMX_IFE_CMD_DIRECT || direct->metadata != CAMX_IFE_META_COMMON ||
+	    direct->length || pkt.kmd_cmd_buf_index || pkt.kmd_cmd_buf_offset)
 		return -EOPNOTSUPP;
-	if (direct.size < sizeof(reserve) || !IS_ALIGNED(direct.offset, sizeof(u32)))
+	if (direct->size < sizeof(reserve) || !IS_ALIGNED(direct->offset, sizeof(u32)))
 		return -EINVAL;
-	ret = camss_camx_read(mem, direct.handle, direct.offset,
-			      direct.size, sizeof(reserve), &reserve);
-	if (ret || !pkt.num_io_configs)
+	ret = camss_camx_read(mem, direct->handle, direct->offset,
+			      direct->size, sizeof(reserve), &reserve);
+	if (ret)
 		return ret;
+	if (pkt.num_cmd_buf == ARRAY_SIZE(buffers)) {
+		ret = camx_ife_parse_generic(mem, &buffers[1], votes);
+		if (ret)
+			return ret;
+	}
+	if (!pkt.num_io_configs)
+		return 0;
 
-	if (pkt.io_configs_offset < pkt.cmd_buf_offset + sizeof(direct))
+	if (pkt.io_configs_offset < pkt.cmd_buf_offset + cmds_size)
 		return -EINVAL;
 	ret = camx_ife_read_section(mem, cmd, &pkt, pkt.io_configs_offset, sizeof(io), &io);
 	if (ret)
