@@ -1806,6 +1806,17 @@ static int rproc_attach_recovery(struct rproc *rproc)
 	return rproc_attach(rproc);
 }
 
+static void rproc_cleanup_stopped(struct rproc *rproc)
+{
+	rproc_resource_cleanup(rproc);
+	rproc_unprepare_device(rproc);
+	rproc_disable_iommu(rproc);
+
+	kfree(rproc->cached_table);
+	rproc->cached_table = NULL;
+	rproc->table_ptr = NULL;
+}
+
 static int rproc_boot_recovery(struct rproc *rproc)
 {
 	const struct firmware *firmware_p;
@@ -1823,14 +1834,19 @@ static int rproc_boot_recovery(struct rproc *rproc)
 	ret = request_firmware(&firmware_p, rproc->firmware, dev);
 	if (ret < 0) {
 		dev_err(dev, "request_firmware failed: %d\n", ret);
-		return ret;
+		goto failed;
 	}
 
 	/* boot the remote processor up again */
 	ret = rproc_start(rproc, firmware_p);
 
 	release_firmware(firmware_p);
+	if (!ret)
+		return 0;
 
+failed:
+	rproc_cleanup_stopped(rproc);
+	rproc->restart_failed = true;
 	return ret;
 }
 
@@ -1887,8 +1903,15 @@ static void rproc_crash_handler_work(struct work_struct *work)
 {
 	struct rproc *rproc = container_of(work, struct rproc, crash_handler);
 	struct device *dev = &rproc->dev;
+	enum rproc_crash_type type;
+	unsigned long flags;
 
 	dev_dbg(dev, "enter %s\n", __func__);
+
+	spin_lock_irqsave(&rproc->crash_handler_lock, flags);
+	type = rproc->pending_crash_type;
+	rproc->crash_pending = false;
+	spin_unlock_irqrestore(&rproc->crash_handler_lock, flags);
 
 	mutex_lock(&rproc->lock);
 
@@ -1909,6 +1932,7 @@ static void rproc_crash_handler_work(struct work_struct *work)
 		goto out;
 	}
 
+	rproc->crash_type = type;
 	rproc->state = RPROC_CRASHED;
 	dev_err(dev, "handling crash #%u in %s\n", ++rproc->crash_cnt,
 		rproc->name);
@@ -1961,7 +1985,7 @@ int rproc_boot(struct rproc *rproc)
 	}
 
 	/* skip the boot or attach process if rproc is already powered up */
-	if (atomic_inc_return(&rproc->power) > 1) {
+	if (atomic_inc_return(&rproc->power) > 1 && !rproc->restart_failed) {
 		ret = 0;
 		goto unlock_mutex;
 	}
@@ -1988,11 +2012,58 @@ int rproc_boot(struct rproc *rproc)
 downref_rproc:
 	if (ret)
 		atomic_dec(&rproc->power);
+	else
+		rproc->restart_failed = false;
 unlock_mutex:
 	mutex_unlock(&rproc->lock);
 	return ret;
 }
 EXPORT_SYMBOL(rproc_boot);
+
+/**
+ * rproc_restart() - restart a running remote processor cleanly
+ * @rproc: the remote processor
+ *
+ * Preserve power references across a restart. An offline processor without
+ * power users stays offline.
+ *
+ * Return: 0 on success or a negative error code.
+ */
+int rproc_restart(struct rproc *rproc)
+{
+	const struct firmware *fw;
+	int ret;
+
+	guard(mutex)(&rproc->lock);
+
+	if (READ_ONCE(rproc->deleting))
+		return -ENODEV;
+
+	if (!rproc->restart_failed) {
+		if (rproc->state == RPROC_OFFLINE)
+			return 0;
+		if (rproc->state != RPROC_RUNNING)
+			return -EBUSY;
+	}
+
+	ret = request_firmware(&fw, rproc->firmware, &rproc->dev);
+	if (ret)
+		return ret;
+
+	if (!rproc->restart_failed) {
+		ret = rproc_stop(rproc, false);
+		if (ret)
+			goto release;
+		rproc_cleanup_stopped(rproc);
+	}
+
+	ret = rproc_fw_boot(rproc, fw);
+	rproc->restart_failed = !!ret;
+release:
+	release_firmware(fw);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rproc_restart);
 
 static int __rproc_shutdown(struct rproc *rproc, bool force)
 {
@@ -2004,6 +2075,12 @@ static int __rproc_shutdown(struct rproc *rproc, bool force)
 	if (ret) {
 		dev_err(dev, "can't lock rproc %s: %d\n", rproc->name, ret);
 		return ret;
+	}
+
+	if (rproc->restart_failed) {
+		if (atomic_dec_and_test(&rproc->power) || force)
+			rproc->restart_failed = false;
+		goto out;
 	}
 
 	if (rproc->state != RPROC_RUNNING &&
@@ -2025,18 +2102,7 @@ static int __rproc_shutdown(struct rproc *rproc, bool force)
 		goto out;
 	}
 
-	/* clean up all acquired resources */
-	rproc_resource_cleanup(rproc);
-
-	/* release HW resources if needed */
-	rproc_unprepare_device(rproc);
-
-	rproc_disable_iommu(rproc);
-
-	/* Free the copy of the resource table */
-	kfree(rproc->cached_table);
-	rproc->cached_table = NULL;
-	rproc->table_ptr = NULL;
+	rproc_cleanup_stopped(rproc);
 out:
 	mutex_unlock(&rproc->lock);
 	return ret;
@@ -2761,7 +2827,11 @@ void rproc_report_crash(struct rproc *rproc, enum rproc_crash_type type)
 
 	/* Prevent suspend while the remoteproc is being recovered */
 	pm_stay_awake(rproc->dev.parent);
-	queue_work(rproc_recovery_wq, &rproc->crash_handler);
+	if (!rproc->crash_pending) {
+		rproc->pending_crash_type = type;
+		rproc->crash_pending = true;
+		queue_work(rproc_recovery_wq, &rproc->crash_handler);
+	}
 	spin_unlock_irqrestore(&rproc->crash_handler_lock, flags);
 
 	dev_err(&rproc->dev, "crash detected in %s: type %s\n",

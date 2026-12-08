@@ -1,6 +1,8 @@
 #ifndef __QCOM_RPROC_H__
 #define __QCOM_RPROC_H__
 
+#include <linux/remoteproc.h>
+
 struct notifier_block;
 
 /**
@@ -22,6 +24,8 @@ enum qcom_ssr_notify_type {
 struct qcom_ssr_notify_data {
 	const char *name;
 	bool crashed;
+	/* Valid for QCOM_SSR_BEFORE_SHUTDOWN when crashed is true. */
+	enum rproc_crash_type crash_type;
 };
 
 #if IS_ENABLED(CONFIG_QCOM_RPROC_COMMON)
