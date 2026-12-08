@@ -577,7 +577,10 @@ static void _dpu_plane_color_fill_pipe(struct dpu_plane_state *pstate,
 				       u32 fill_color,
 				       const struct msm_format *fmt)
 {
-	struct dpu_sw_pipe_cfg pipe_cfg;
+	struct dpu_sw_pipe_cfg pipe_cfg = {
+		.dst_rect = *dst_rect,
+		.rotation = DRM_MODE_ROTATE_0,
+	};
 
 	/* update sspp */
 	if (!pipe->sspp->ops.setup_solidfill)
@@ -586,10 +589,6 @@ static void _dpu_plane_color_fill_pipe(struct dpu_plane_state *pstate,
 	pipe->sspp->ops.setup_solidfill(pipe, fill_color);
 
 	/* override scaler/decimation if solid fill */
-	pipe_cfg.dst_rect = *dst_rect;
-
-	pipe_cfg.src_rect.x1 = 0;
-	pipe_cfg.src_rect.y1 = 0;
 	pipe_cfg.src_rect.x2 =
 		drm_rect_width(&pipe_cfg.dst_rect);
 	pipe_cfg.src_rect.y2 =
