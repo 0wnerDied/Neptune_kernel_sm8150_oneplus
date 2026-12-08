@@ -22,6 +22,7 @@
 #include "ipa_ipacm.h"
 #include "ipa_ipacm_header.h"
 #include "ipa_ipacm_rmnet.h"
+#include "ipa_ipacm_rule.h"
 
 #define IPA_IPACM_HW_V4_1	15
 #define IPA_IPACM_EVENT_LIMIT	128
@@ -446,6 +447,8 @@ static long ipa_ipacm_ioctl_arg(struct file *file, unsigned int cmd, void __user
 		switch (_IOC_NR(cmd)) {
 		case IPA_IPACM_GET_HW_VERSION:
 			return copy_to_user(arg, &version, sizeof(version)) ? -EFAULT : 0;
+		case IPA_IPACM_GENERATE_FILTER_EQ:
+			return ipa_ipacm_generate_filter_eq(arg);
 		case IPA_IPACM_COPY_HEADER:
 			return ipa_ipacm_copy_header(ctx, arg);
 		case IPA_IPACM_QUERY_INTERFACE:
