@@ -566,7 +566,7 @@ static int camx_ife_acquire_dev(struct camss_camx *camx, struct file *file,
 	if (camx->ife.device)
 		return -EBUSY;
 
-	handle = camss_camx_handle_alloc(camx->owner, CAMX_DEVICE_HANDLE);
+	handle = camss_camx_handle_alloc(camx->owner, CAMX_DEVICE_HANDLE, cmd.session_handle);
 	if (handle < 0)
 		return handle;
 	cmd.dev_handle = handle;

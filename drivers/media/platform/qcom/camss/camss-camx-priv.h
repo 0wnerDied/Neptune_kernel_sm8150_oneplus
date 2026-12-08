@@ -35,6 +35,7 @@ enum camx_sensor_slot {
 enum camss_camx_handle_type {
 	CAMX_DEVICE_HANDLE = 1,
 	CAMX_SESSION_HANDLE = 2,
+	CAMX_LINK_HANDLE,
 };
 
 struct camss_camx_file {
@@ -115,7 +116,7 @@ struct camss_camx {
 };
 
 s32 camss_camx_handle_alloc(struct camss_camx_file *ctx,
-			    enum camss_camx_handle_type type);
+			    enum camss_camx_handle_type type, s32 session);
 bool camss_camx_handle_is_live(struct camss_camx_file *ctx, s32 handle,
 			       enum camss_camx_handle_type type);
 void camss_camx_handle_drop(struct camss_camx_file *ctx, s32 handle);
@@ -125,7 +126,6 @@ int camss_camx_csiphy_register(struct camss *camss, struct camss_camx *camx);
 void camss_camx_csiphy_unregister(struct camss_camx *camx);
 void camss_camx_csiphy_release_route(struct camss_camx *camx);
 void camss_camx_csiphy_release_all(struct camss_camx *camx);
-bool camss_camx_csiphy_session_busy(struct camss_camx *camx, s32 session);
 struct camss_video *camss_camx_ife_phy_ready(struct camss_camx *camx, s32 session,
 					    const struct csiphy_device *phy);
 void camss_camx_ife_release_route(struct camss_camx *camx);
@@ -135,7 +135,6 @@ void camss_camx_ife_release(struct camss_camx *camx);
 int camss_camx_flash_register(struct camss *camss, struct camss_camx *camx);
 void camss_camx_flash_unregister(struct camss_camx *camx);
 void camss_camx_flash_release(struct camss_camx *camx);
-bool camss_camx_flash_session_busy(struct camss_camx *camx, s32 handle);
 #else
 static inline int camss_camx_flash_register(struct camss *camss, struct camss_camx *camx)
 {
@@ -144,10 +143,6 @@ static inline int camss_camx_flash_register(struct camss *camss, struct camss_ca
 
 static inline void camss_camx_flash_unregister(struct camss_camx *camx) { }
 static inline void camss_camx_flash_release(struct camss_camx *camx) { }
-static inline bool camss_camx_flash_session_busy(struct camss_camx *camx, s32 handle)
-{
-	return false;
-}
 #endif
 
 struct camx_packet {
@@ -200,17 +195,11 @@ int camss_camx_parse_ife_init(struct cam_crm_memory *mem,
 void camss_camx_ois_register(struct camss *camss);
 void camss_camx_ois_unregister(struct camss_camx *camx);
 void camss_camx_ois_release(struct camss_camx *camx);
-bool camss_camx_ois_session_busy(struct camss_camx *camx, s32 session);
 u32 camss_camx_ois_slot(struct camss_camx *camx);
 #else
 static inline void camss_camx_ois_register(struct camss *camss) { }
 static inline void camss_camx_ois_unregister(struct camss_camx *camx) { }
 static inline void camss_camx_ois_release(struct camss_camx *camx) { }
-static inline bool camss_camx_ois_session_busy(struct camss_camx *camx, s32 session)
-{
-	return false;
-}
-
 static inline u32 camss_camx_ois_slot(struct camss_camx *camx)
 {
 	return U32_MAX;
@@ -219,15 +208,10 @@ static inline u32 camss_camx_ois_slot(struct camss_camx *camx)
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS)
 void camss_camx_sensors_release(struct camss_camx *camx);
-bool camss_camx_sensor_session_busy(struct camss_camx *camx, s32 session_handle);
 struct v4l2_subdev *camss_camx_sensor_for_session(struct camss_camx *camx,
 						  s32 session_handle, u8 phy);
 #else
 static inline void camss_camx_sensors_release(struct camss_camx *camx) { }
-static inline bool camss_camx_sensor_session_busy(struct camss_camx *camx, s32 handle)
-{
-	return false;
-}
 
 static inline struct v4l2_subdev *camss_camx_sensor_for_session(struct camss_camx *camx,
 								s32 handle, u8 phy)
