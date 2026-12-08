@@ -498,7 +498,7 @@ static inline void dfs_set_chan_index(
 		event->re_chanindex = dfs->dfs_extchan_radindex;
 		dfs_debug(dfs, WLAN_DEBUG_DFS_PHYERR,
 				"%s New extension channel event is added to queue",
-				(event->re_chanindex == -1) ?
+				(dfs->dfs_extchan_radindex == -1) ?
 				"- phyerr on ext channel" : "");
 	}
 }

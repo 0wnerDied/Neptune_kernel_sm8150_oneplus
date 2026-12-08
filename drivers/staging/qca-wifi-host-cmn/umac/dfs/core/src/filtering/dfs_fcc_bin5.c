@@ -493,7 +493,6 @@ static int dfs_check_chirping_merlin(struct wlan_dfs *dfs,
 
 	/* Dynamic 20/40 mode FFT packet format related definition. */
 #define NUM_FFT_BYTES_HT40      70
-#define NUM_BIN_BYTES_HT40      64
 #define NUM_SUBCHAN_BINS_HT40   64
 #define LOWER_INDEX_BYTE_HT40   66
 #define UPPER_INDEX_BYTE_HT40   69
@@ -504,7 +503,6 @@ static int dfs_check_chirping_merlin(struct wlan_dfs *dfs,
 
 	/* Static 20 mode FFT packet format related definition. */
 #define NUM_FFT_BYTES_HT20      31
-#define NUM_BIN_BYTES_HT20      28
 #define NUM_SUBCHAN_BINS_HT20   56
 #define LOWER_INDEX_BYTE_HT20   30
 #define UPPER_INDEX_BYTE_HT20   30
@@ -515,7 +513,6 @@ static int dfs_check_chirping_merlin(struct wlan_dfs *dfs,
 
 	int num_fft_packets; /* number of FFT packets reported to software */
 	int num_fft_bytes;
-	int num_bin_bytes;
 	int num_subchan_bins;
 	int lower_index_byte;
 	int upper_index_byte;
@@ -548,7 +545,6 @@ static int dfs_check_chirping_merlin(struct wlan_dfs *dfs,
 
 	if (WLAN_IS_CHAN_11N_HT40(dfs->dfs_curchan)) {
 		num_fft_bytes = NUM_FFT_BYTES_HT40;
-		num_bin_bytes = NUM_BIN_BYTES_HT40;
 		num_subchan_bins = NUM_SUBCHAN_BINS_HT40;
 		lower_index_byte = LOWER_INDEX_BYTE_HT40;
 		upper_index_byte = UPPER_INDEX_BYTE_HT40;
@@ -565,7 +561,6 @@ static int dfs_check_chirping_merlin(struct wlan_dfs *dfs,
 		}
 	} else {
 		num_fft_bytes = NUM_FFT_BYTES_HT20;
-		num_bin_bytes = NUM_BIN_BYTES_HT20;
 		num_subchan_bins = NUM_SUBCHAN_BINS_HT20;
 		lower_index_byte = LOWER_INDEX_BYTE_HT20;
 		upper_index_byte = UPPER_INDEX_BYTE_HT20;
@@ -747,7 +742,6 @@ static int dfs_check_chirping_merlin(struct wlan_dfs *dfs,
 #undef BIN_COUNT_MAX
 
 #undef NUM_FFT_BYTES_HT40
-#undef NUM_BIN_BYTES_HT40
 #undef NUM_SUBCHAN_BINS_HT40
 #undef LOWER_INDEX_BYTE_HT40
 #undef UPPER_INDEX_BYTE_HT40
@@ -757,7 +751,6 @@ static int dfs_check_chirping_merlin(struct wlan_dfs *dfs,
 #undef UPPER_MAG_BYTE_HT40
 
 #undef NUM_FFT_BYTES_HT40
-#undef NUM_BIN_BYTES_HT40
 #undef NUM_SUBCHAN_BINS_HT40
 #undef LOWER_INDEX_BYTE_HT40
 #undef UPPER_INDEX_BYTE_HT40
