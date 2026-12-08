@@ -425,8 +425,6 @@ wlan_serialization_dequeue_cmd(struct wlan_serialization_command *cmd,
 {
 	enum wlan_serialization_cmd_status status =
 		WLAN_SER_CMD_NOT_FOUND;
-	enum wlan_serialization_status ser_status =
-		WLAN_SER_CMD_DENIED_UNSPECIFIED;
 
 	QDF_STATUS qdf_status;
 	struct wlan_objmgr_pdev *pdev;
@@ -504,9 +502,8 @@ wlan_serialization_dequeue_cmd(struct wlan_serialization_command *cmd,
 	qdf_mem_zero(&cmd_list->cmd,
 		     sizeof(struct wlan_serialization_command));
 	cmd_list->cmd_in_use = 0;
-	qdf_status = wlan_serialization_insert_back(
-			&pdev_queue->cmd_pool_list,
-			&cmd_list->pdev_node);
+	wlan_serialization_insert_back(&pdev_queue->cmd_pool_list,
+				       &cmd_list->pdev_node);
 
 	wlan_ser_update_cmd_history(pdev_queue, &cmd_bkup, ser_reason,
 				    false, active_cmd);
@@ -522,12 +519,11 @@ wlan_serialization_dequeue_cmd(struct wlan_serialization_command *cmd,
 				     WLAN_SER_CB_RELEASE_MEM_CMD);
 	}
 
-	if (active_cmd) {
-		ser_status = wlan_serialization_move_pending_to_active(
-			cmd_bkup.cmd_type, ser_pdev_obj,
-			cmd_bkup.vdev,
-			blocking_cmd_removed);
-	}
+	if (active_cmd)
+		wlan_serialization_move_pending_to_active(cmd_bkup.cmd_type,
+							  ser_pdev_obj,
+							  cmd_bkup.vdev,
+							  blocking_cmd_removed);
 
 	if (active_cmd)
 		status = WLAN_SER_CMD_IN_ACTIVE_LIST;
