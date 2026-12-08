@@ -659,6 +659,7 @@ static int camss_camx_open(struct file *file)
 		{ .token = CAM_CRM_ICP_DMA_TOKEN },
 		{ .token = CAM_CRM_JPEG_DMA_TOKEN },
 		{ .token = CAM_CRM_FD_DMA_TOKEN },
+		{ .token = CAM_CRM_LRME_DMA_TOKEN },
 	};
 	struct camss_camx_file *ctx;
 	unsigned int i, count = 1;
@@ -684,6 +685,7 @@ static int camss_camx_open(struct file *file)
 	contexts[1].shared = camss_icp_shared_pool(camx->icp.hw);
 	contexts[2].dev = camss_camx_jpeg_dma_dev(camx);
 	contexts[3].dev = camss_camx_fd_dma_dev(camx);
+	contexts[4].dev = camss_camx_lrme_dma_dev(camx);
 	for (i = 1; i < ARRAY_SIZE(contexts); i++)
 		if (contexts[i].dev)
 			contexts[count++] = contexts[i];
@@ -723,6 +725,7 @@ static int camss_camx_release(struct file *file)
 	camss_camx_icp_release(camx);
 	camss_camx_jpeg_release(camx);
 	camss_camx_fd_release(camx);
+	camss_camx_lrme_release(camx);
 	camss_camx_flash_release(camx);
 	camss_camx_ois_release(camx);
 	camss_camx_actuators_release(camx);
@@ -976,9 +979,13 @@ static int camss_camx_init(struct camss *camss)
 	if (ret)
 		goto unregister_jpeg;
 
-	ret = camss_camx_flash_register(camss, camx);
+	ret = camss_camx_lrme_register(camss, camx);
 	if (ret)
 		goto unregister_fd;
+
+	ret = camss_camx_flash_register(camss, camx);
+	if (ret)
+		goto unregister_lrme;
 
 	camx->video = video;
 	mutex_lock(&camx->lock);
@@ -995,6 +1002,8 @@ static int camss_camx_init(struct camss *camss)
 	}
 
 	camss_camx_flash_unregister(camx);
+unregister_lrme:
+	camss_camx_lrme_unregister(camx);
 unregister_fd:
 	camss_camx_fd_unregister(camx);
 unregister_jpeg:
@@ -1045,6 +1054,7 @@ void camss_camx_unregister(struct camss *camss)
 	camss_camx_icp_release(camx);
 	camss_camx_jpeg_release(camx);
 	camss_camx_fd_release(camx);
+	camss_camx_lrme_release(camx);
 	if (camx->owner) {
 		cam_crm_mem_close(camx->owner->mem);
 		camx->owner->mem = NULL;
@@ -1053,6 +1063,7 @@ void camss_camx_unregister(struct camss *camss)
 
 	camss_camx_ife_flush_work(camx);
 	camss_camx_flash_unregister(camx);
+	camss_camx_lrme_unregister(camx);
 	camss_camx_fd_unregister(camx);
 	camss_camx_jpeg_unregister(camx);
 	camss_camx_icp_unregister(camx);
