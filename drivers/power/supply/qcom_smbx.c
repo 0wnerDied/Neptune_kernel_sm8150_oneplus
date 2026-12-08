@@ -28,6 +28,7 @@
 #include <linux/regmap.h>
 #include <linux/types.h>
 #include <linux/usb/gadget.h>
+#include <linux/usb/role.h>
 #include <linux/workqueue.h>
 #include <soc/qcom/qcom-spmi-pmic.h>
 
@@ -1289,6 +1290,7 @@ static int smb5_dash_hc_mode(struct smb_chip *chip)
 static int smb5_dash_port_unowned(struct smb_chip *chip)
 {
 	union power_supply_propval pd;
+	struct usb_role_switch *role_switch;
 	enum usb_device_state data_state;
 	int ret;
 
@@ -1301,6 +1303,18 @@ static int smb5_dash_port_unowned(struct smb_chip *chip)
 		return ret;
 	if (pd.intval != POWER_SUPPLY_PD_INACTIVE)
 		return -EBUSY;
+
+	if (fwnode_property_present(chip->data_controller, "usb-role-switch")) {
+		if (!IS_REACHABLE(CONFIG_USB_ROLE_SWITCH))
+			return -EOPNOTSUPP;
+		role_switch = usb_role_switch_find_by_fwnode(chip->data_controller);
+		if (!role_switch)
+			return -ENODEV;
+		ret = usb_role_switch_role_claimed(role_switch, USB_ROLE_HOST);
+		usb_role_switch_put(role_switch);
+		if (ret)
+			return ret < 0 ? ret : -EBUSY;
+	}
 
 	ret = usb_gadget_get_state_by_fwnode(chip->data_controller, &data_state);
 	if (ret)
