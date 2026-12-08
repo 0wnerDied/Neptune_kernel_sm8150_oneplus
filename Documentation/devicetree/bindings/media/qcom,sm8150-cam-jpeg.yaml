@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/qcom,sm8150-cam-jpeg.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SM8150 camera JPEG engines
+
+maintainers:
+  - Andrew Gigena <mail@andrewgigena.dev>
+
+description:
+  The Titan JPEG encoder and JPEG DMA scaler share a clock, reset and
+  translated DMA address space.
+
+properties:
+  compatible:
+    const: qcom,sm8150-cam-jpeg
+
+  reg:
+    items:
+      - description: JPEG encoder register window
+      - description: JPEG DMA scaler register window
+
+  reg-names:
+    items:
+      - const: encoder
+      - const: dma
+
+  interrupts:
+    items:
+      - description: JPEG encoder interrupt
+      - description: JPEG DMA scaler interrupt
+
+  interrupt-names:
+    items:
+      - const: encoder
+      - const: dma
+
+  clocks:
+    items:
+      - description: JPEG engine clock
+      - description: Camera CPAS AHB clock
+
+  clock-names:
+    items:
+      - const: jpeg
+      - const: ahb
+
+  assigned-clocks:
+    maxItems: 1
+
+  assigned-clock-rates:
+    maxItems: 1
+
+  interconnects:
+    maxItems: 1
+
+  interconnect-names:
+    const: axi
+
+  iommus:
+    maxItems: 1
+
+  power-domains:
+    maxItems: 1
+
+  resets:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - clocks
+  - clock-names
+  - interconnects
+  - interconnect-names
+  - iommus
+  - power-domains
+  - resets
+
+additionalProperties: false
