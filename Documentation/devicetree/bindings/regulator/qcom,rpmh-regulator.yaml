@@ -66,6 +66,14 @@ description: |
       For PMX65, smps1 - smps8, ldo1 - ldo21
       For PMX75, smps1 - smps10, ldo1 - ldo21
 
+$defs:
+  always-wait-for-ack:
+    description: |
+      Boolean flag which indicates that the application processor must wait
+      for an ACK or a NACK from RPMh for every request sent for this regulator
+      including those which are for a strictly lower power state.
+    $ref: /schemas/types.yaml#/definitions/flag
+
 properties:
   compatible:
     enum:
@@ -117,12 +125,7 @@ properties:
     pattern: "^[a-n]|[A-N]_E[0-3]+$"
 
   qcom,always-wait-for-ack:
-    description: |
-        Boolean flag which indicates that the application processor
-        must wait for an ACK or a NACK from RPMh for every request
-        sent for this regulator including those which are for a
-        strictly lower power state.
-    $ref: /schemas/types.yaml#/definitions/flag
+    $ref: '#/$defs/always-wait-for-ack'
 
   vdd-flash-supply:
     description: Input supply phandle of flash.
@@ -136,6 +139,8 @@ properties:
     unevaluatedProperties: false
     description: BOB regulator node.
     properties:
+      qcom,always-wait-for-ack:
+        $ref: '#/$defs/always-wait-for-ack'
       qcom,extra-vrm-vote-microvolt:
         const: 3300000
         description:
@@ -157,6 +162,9 @@ patternProperties:
     $ref: regulator.yaml#
     unevaluatedProperties: false
     description: smps/ldo regulator nodes(s).
+    properties:
+      qcom,always-wait-for-ack:
+        $ref: '#/$defs/always-wait-for-ack'
     dependencies:
       regulator-allow-set-load: [ regulator-allowed-modes ]
 
