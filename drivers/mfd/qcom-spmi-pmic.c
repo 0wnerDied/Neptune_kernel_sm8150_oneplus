@@ -68,7 +68,7 @@ static const struct of_device_id pmic_spmi_id_table[] = {
 	{ .compatible = "qcom,pmp8074", .data = N_USIDS(2) },
 	{ .compatible = "qcom,smb2351", .data = N_USIDS(2) },
 	{ .compatible = "qcom,spmi-pmic", .data = N_USIDS(1) },
-	{ }
+	{ .compatible = "" },
 };
 
 /*
@@ -250,6 +250,42 @@ static const struct regmap_config spmi_regmap_config = {
 	.fast_io	= true,
 };
 
+static const struct of_dev_auxdata guacamole_smb5_auxdata[] = {
+	OF_DEV_AUXDATA("qcom,pm8150b-charger", 0x1000,
+		       "c440000.qcom,spmi:qcom,pm8150b@2:qcom,qpnp-smb5", NULL),
+	{},
+};
+
+static void pmic_spmi_depopulate(void *data)
+{
+	of_platform_depopulate(data);
+}
+
+static int pmic_spmi_populate(struct spmi_device *sdev)
+{
+	struct device *dev = &sdev->dev;
+	struct device_node *charger __free(device_node) = NULL;
+	u32 reg;
+	int ret;
+
+	if (!of_machine_is_compatible("oneplus,guacamole") ||
+	    !of_device_is_compatible(dev->of_node, "qcom,pm8150b") ||
+	    strcmp(dev_name(dev), "spmi0-02"))
+		return devm_of_platform_populate(dev);
+
+	charger = of_get_compatible_child(dev->of_node, "qcom,pm8150b-charger");
+	if (!charger || of_property_read_u32(charger, "reg", &reg) ||
+	    reg != guacamole_smb5_auxdata[0].phys_addr)
+		return devm_of_platform_populate(dev);
+
+	ret = devm_add_action(dev, pmic_spmi_depopulate, dev);
+	if (ret)
+		return ret;
+
+	return of_platform_populate(dev->of_node, NULL, guacamole_smb5_auxdata,
+				    dev);
+}
+
 static int pmic_spmi_probe(struct spmi_device *sdev)
 {
 	struct regmap *regmap;
@@ -281,7 +317,7 @@ static int pmic_spmi_probe(struct spmi_device *sdev)
 	spmi_device_set_drvdata(sdev, ctx);
 	mutex_unlock(&pmic_spmi_revid_lock);
 
-	return devm_of_platform_populate(&sdev->dev);
+	return pmic_spmi_populate(sdev);
 }
 
 static void pmic_spmi_remove(struct spmi_device *sdev)

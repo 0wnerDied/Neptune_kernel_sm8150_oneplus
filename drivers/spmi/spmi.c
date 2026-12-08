@@ -63,9 +63,18 @@ static int spmi_device_match(struct device *dev, const struct device_driver *drv
 int spmi_device_add(struct spmi_device *sdev)
 {
 	struct spmi_controller *ctrl = sdev->ctrl;
+	const char *format = "%d-%02x";
 	int err;
 
-	dev_set_name(&sdev->dev, "%d-%02x", ctrl->nr, sdev->usid);
+	if (ctrl->nr == 0 && sdev->usid == 2 &&
+	    of_machine_is_compatible("oneplus,guacamole") &&
+	    of_device_is_compatible(sdev->dev.of_node, "qcom,pm8150b") &&
+	    !strcmp(dev_name(ctrl->dev.parent), "c440000.qcom,spmi"))
+		format = "spmi%d-%02x";
+
+	err = dev_set_name(&sdev->dev, format, ctrl->nr, sdev->usid);
+	if (err)
+		return err;
 
 	err = device_add(&sdev->dev);
 	if (err < 0) {

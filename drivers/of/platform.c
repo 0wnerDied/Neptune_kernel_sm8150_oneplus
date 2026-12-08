@@ -77,7 +77,7 @@ EXPORT_SYMBOL(of_device_unregister);
 #ifdef CONFIG_OF_ADDRESS
 static const struct of_device_id of_skipped_node_table[] = {
 	{ .compatible = "operating-points-v2", },
-	{} /* Empty terminated list */
+	{ .compatible = "" },
 };
 
 /*
@@ -480,7 +480,7 @@ int of_platform_default_populate(struct device_node *root,
 #ifdef CONFIG_ARM_AMBA
 		{ .compatible = "arm,amba-bus", },
 #endif /* CONFIG_ARM_AMBA */
-		{} /* Empty terminated list */
+		{ .compatible = "" },
 	};
 
 	return of_platform_populate(root, match_table, lookup, parent);
@@ -495,8 +495,30 @@ static const struct of_device_id reserved_mem_matches[] = {
 	{ .compatible = "ramoops" },
 	{ .compatible = "nvmem-rmem" },
 	{ .compatible = "google,open-dice" },
-	{}
+	{ .compatible = "" },
 };
+
+static const struct of_dev_auxdata guacamole_spmi_auxdata[] __initconst = {
+	OF_DEV_AUXDATA("qcom,spmi-pmic-arb", 0xc440000, "c440000.qcom,spmi",
+		       NULL),
+	{},
+};
+
+static const struct of_dev_auxdata * __init of_guacamole_spmi_auxdata(void)
+{
+	struct device_node *spmi __free(device_node) = NULL;
+	struct resource res;
+
+	if (!of_machine_is_compatible("oneplus,guacamole"))
+		return NULL;
+
+	spmi = of_find_node_by_path("/soc/spmi@c440000");
+	if (!spmi || of_address_to_resource(spmi, 0, &res) ||
+	    res.start != guacamole_spmi_auxdata[0].phys_addr)
+		return NULL;
+
+	return guacamole_spmi_auxdata;
+}
 
 static int __init of_platform_default_populate_init(void)
 {
@@ -596,7 +618,8 @@ static int __init of_platform_default_populate_init(void)
 		}
 
 		/* Populate everything else. */
-		of_platform_default_populate(NULL, NULL, NULL);
+		of_platform_default_populate(NULL, of_guacamole_spmi_auxdata(),
+					     NULL);
 	}
 
 	return 0;
