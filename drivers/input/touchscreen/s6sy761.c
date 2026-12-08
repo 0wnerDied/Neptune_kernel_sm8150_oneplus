@@ -112,6 +112,8 @@ struct s6sy761_data {
 
 	u16 devid;
 	u8 tx_channel;
+	bool powered;
+	bool suspended;
 };
 
 /*
@@ -310,16 +312,47 @@ static struct attribute *s6sy761_sysfs_attrs[] = {
 };
 ATTRIBUTE_GROUPS(s6sy761_sysfs);
 
+static int s6sy761_disable_supplies(struct s6sy761_data *sdata)
+{
+	int ret;
+
+	if (!sdata->powered)
+		return 0;
+
+	ret = regulator_bulk_disable(ARRAY_SIZE(sdata->regulators),
+				     sdata->regulators);
+	if (!ret)
+		sdata->powered = false;
+
+	return ret;
+}
+
+static void s6sy761_power_off(void *data)
+{
+	struct s6sy761_data *sdata = data;
+	int ret;
+
+	ret = s6sy761_disable_supplies(sdata);
+	if (ret)
+		dev_err(&sdata->client->dev, "failed to disable supplies: %d\n",
+			ret);
+}
+
 static int s6sy761_power_on(struct s6sy761_data *sdata)
 {
 	u8 buffer[S6SY761_EVENT_SIZE];
 	u8 event;
 	int ret;
 
+	ret = s6sy761_disable_supplies(sdata);
+	if (ret)
+		return ret;
+
 	ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
 				    sdata->regulators);
 	if (ret)
 		return ret;
+	sdata->powered = true;
 
 	msleep(140);
 
@@ -330,6 +363,8 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
 					    buffer);
 	if (ret < 0)
 		return ret;
+	if (ret != sizeof(buffer))
+		return -EIO;
 
 	event = FIELD_GET(S6SY761_MASK_STATUS_TYPE, buffer[0]);
 
@@ -397,15 +432,6 @@ static int s6sy761_hw_init(struct s6sy761_data *sdata,
 		return -ENODEV;
 
 	return 0;
-}
-
-static void s6sy761_power_off(void *data)
-{
-	struct s6sy761_data *sdata = data;
-
-	disable_irq(sdata->client->irq);
-	regulator_bulk_disable(ARRAY_SIZE(sdata->regulators),
-						sdata->regulators);
 }
 
 static int s6sy761_probe(struct i2c_client *client)
@@ -513,9 +539,21 @@ static int s6sy761_runtime_resume(struct device *dev)
 static int s6sy761_suspend(struct device *dev)
 {
 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+	int ret;
 
-	s6sy761_power_off(sdata);
+	guard(mutex)(&sdata->input->mutex);
+
+	if (sdata->suspended)
+		return s6sy761_disable_supplies(sdata);
+
+	disable_irq(sdata->client->irq);
 	s6sy761_release_contacts(sdata);
+	ret = s6sy761_disable_supplies(sdata);
+	if (ret) {
+		enable_irq(sdata->client->irq);
+		return ret;
+	}
+	sdata->suspended = true;
 
 	return 0;
 }
@@ -523,22 +561,26 @@ static int s6sy761_suspend(struct device *dev)
 static int s6sy761_resume(struct device *dev)
 {
 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
-	int err;
-
-	err = s6sy761_power_on(sdata);
-	if (err)
-		return err;
-
-	enable_irq(sdata->client->irq);
+	int ret;
 
 	guard(mutex)(&sdata->input->mutex);
 
-	if (!input_device_enabled(sdata->input))
+	if (!sdata->suspended)
 		return 0;
 
-	err = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
+	ret = s6sy761_power_on(sdata);
+	if (!ret && input_device_enabled(sdata->input))
+		ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
 
-	return err;
+	if (ret) {
+		s6sy761_power_off(sdata);
+		return ret;
+	}
+
+	sdata->suspended = false;
+	enable_irq(sdata->client->irq);
+
+	return 0;
 }
 
 static const struct dev_pm_ops s6sy761_pm_ops = {
