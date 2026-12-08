@@ -21,11 +21,21 @@
 #include "ipa.h"
 #include "ipa_ipacm.h"
 
-#define IPA_IPACM_WLAN_PRODUCER	10
-#define IPA_IPACM_WLAN_CONSUMER	11
-#define IPA_IPACM_AP_LAN_CONSUMER	33
 #define IPA_IPACM_HW_V4_1	15
 #define IPA_IPACM_EVENT_LIMIT	128
+
+enum ipa_ipacm_client {
+	IPA_IPACM_WLAN_PRODUCER = 10,
+	IPA_IPACM_WLAN_CONSUMER = 11,
+	IPA_IPACM_AP_LAN_CONSUMER = 33,
+	IPA_IPACM_AP_WAN_PRODUCER = 34,
+	IPA_IPACM_AP_WAN_CONSUMER = 35,
+	IPA_IPACM_AP_COMMAND_PRODUCER = 36,
+	IPA_IPACM_MODEM_LAN_CONSUMER = 51,
+	IPA_IPACM_MODEM_WAN_PRODUCER = 52,
+	IPA_IPACM_MODEM_WAN_CONSUMER = 53,
+	IPA_IPACM_MODEM_COMMAND_PRODUCER = 54,
+};
 
 static_assert(sizeof(struct ipa_ipacm_event) == 4);
 static_assert(sizeof(struct ipa_ipacm_query_interface) == 48);
@@ -47,6 +57,7 @@ struct ipa_ipacm {
 	struct miscdevice misc;
 	struct kref ref;
 	struct mutex lock;
+	struct ipa *ipa;
 	struct mutex read_lock;
 	struct list_head interfaces;
 	struct sk_buff_head events;
@@ -359,6 +370,53 @@ static long ipa_ipacm_query_props(struct ipa_ipacm *ctx, void __user *arg, bool 
 	return copy_to_user(arg + sizeof(query), props, size) ? -EFAULT : 0;
 }
 
+static int ipa_ipacm_query_endpoint(struct ipa_ipacm *ctx, unsigned long client)
+{
+	const struct ipa_endpoint *endpoint;
+	enum ipa_endpoint_name name;
+
+	switch (client) {
+	case IPA_IPACM_WLAN_PRODUCER:
+		name = IPA_ENDPOINT_UC_WLAN_TX;
+		break;
+	case IPA_IPACM_WLAN_CONSUMER:
+		name = IPA_ENDPOINT_UC_WLAN_RX;
+		break;
+	case IPA_IPACM_AP_LAN_CONSUMER:
+		name = IPA_ENDPOINT_AP_LAN_RX;
+		break;
+	case IPA_IPACM_AP_WAN_PRODUCER:
+		name = IPA_ENDPOINT_AP_MODEM_TX;
+		break;
+	case IPA_IPACM_AP_WAN_CONSUMER:
+		name = IPA_ENDPOINT_AP_MODEM_RX;
+		break;
+	case IPA_IPACM_AP_COMMAND_PRODUCER:
+		name = IPA_ENDPOINT_AP_COMMAND_TX;
+		break;
+	case IPA_IPACM_MODEM_LAN_CONSUMER:
+		name = IPA_ENDPOINT_MODEM_LAN_RX;
+		break;
+	case IPA_IPACM_MODEM_WAN_PRODUCER:
+		name = IPA_ENDPOINT_MODEM_AP_TX;
+		break;
+	case IPA_IPACM_MODEM_WAN_CONSUMER:
+		name = IPA_ENDPOINT_MODEM_AP_RX;
+		break;
+	case IPA_IPACM_MODEM_COMMAND_PRODUCER:
+		name = IPA_ENDPOINT_MODEM_COMMAND_TX;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	guard(mutex)(&ctx->lock);
+	if (!ctx->ipa)
+		return -ENODEV;
+	endpoint = ctx->ipa->name_map[name];
+	return endpoint ? endpoint->endpoint_id : -ENODEV;
+}
+
 static long ipa_ipacm_ioctl_arg(struct file *file, unsigned int cmd, void __user *arg,
 			       unsigned int ptr_size)
 {
@@ -369,6 +427,9 @@ static long ipa_ipacm_ioctl_arg(struct file *file, unsigned int cmd, void __user
 		return -ENODEV;
 	if (_IOC_TYPE(cmd) != IPA_IPACM_IOCTL_MAGIC)
 		return -ENOTTY;
+	/* The endpoint query takes a client ID by value and returns its pipe. */
+	if (cmd == IPA_IPACM_QUERY_ENDPOINT)
+		return ipa_ipacm_query_endpoint(ctx, (unsigned long)arg);
 	if (_IOC_DIR(cmd) != (_IOC_READ | _IOC_WRITE) || _IOC_SIZE(cmd) != ptr_size)
 		return -EOPNOTSUPP;
 	/* The legacy commands encode pointer width, while their payloads are fixed. */
@@ -428,6 +489,7 @@ int ipa_ipacm_start(struct ipa *ipa)
 
 	kref_init(&ctx->ref);
 	mutex_init(&ctx->lock);
+	ctx->ipa = ipa;
 	mutex_init(&ctx->read_lock);
 	INIT_LIST_HEAD(&ctx->interfaces);
 	skb_queue_head_init(&ctx->events);
@@ -455,7 +517,10 @@ void ipa_ipacm_stop(struct ipa *ipa)
 		return;
 	ctx = active;
 	RCU_INIT_POINTER(ipa_ipacm_device, NULL);
-	WRITE_ONCE(ctx->closed, true);
+	scoped_guard(mutex, &ctx->lock) {
+		ctx->ipa = NULL;
+		WRITE_ONCE(ctx->closed, true);
+	}
 	wake_up_interruptible(&ctx->wait);
 	misc_deregister(&ctx->misc);
 	synchronize_rcu();

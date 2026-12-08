@@ -4,6 +4,7 @@
 #define __UAPI_QCOM_IPA_IPACM_H__
 
 #include <linux/if_ether.h>
+#include <linux/ioctl.h>
 #include <linux/types.h>
 
 #define IPA_IPACM_IOCTL_MAGIC		0xcf
@@ -11,6 +12,7 @@
 #define IPA_IPACM_QUERY_INTERFACE	16
 #define IPA_IPACM_QUERY_TX		17
 #define IPA_IPACM_QUERY_RX		18
+#define IPA_IPACM_QUERY_ENDPOINT	_IOR(IPA_IPACM_IOCTL_MAGIC, 33, __u32)
 #define IPA_IPACM_GET_HW_VERSION	45
 #define IPA_IPACM_NAME_MAX		32
 #define IPA_IPACM_HEADER_MAX		128
