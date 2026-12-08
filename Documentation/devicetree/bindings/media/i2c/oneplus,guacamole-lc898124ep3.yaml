@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/i2c/oneplus,guacamole-lc898124ep3.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: OnePlus 7 Pro main camera onsemi LC898124EP3 OIS controller
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  The main camera modules use an LC898124EP3 configured as an SPI master
+  with an LSM6DSM gyroscope. The module EEPROM identifies the actuator
+  fitted to the camera and selects the corresponding controller firmware.
+
+properties:
+  compatible:
+    const: oneplus,guacamole-lc898124ep3
+
+  reg:
+    maxItems: 1
+
+  vddio-supply:
+    description: 1.8 V digital interface supply
+
+  vdda-supply:
+    description: 2.8 V actuator supply
+
+  vddd-supply:
+    description: 2.856 V controller supply
+
+  nvmem:
+    description: Main camera module EEPROM
+    maxItems: 1
+
+  nvmem-names:
+    const: module
+
+required:
+  - compatible
+  - reg
+  - vddio-supply
+  - vdda-supply
+  - vddd-supply
+  - nvmem
+  - nvmem-names
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        ois@3e {
+            compatible = "oneplus,guacamole-lc898124ep3";
+            reg = <0x3e>;
+            vddio-supply = <&vreg_camera_vio>;
+            vdda-supply = <&vreg_camera_vaf>;
+            vddd-supply = <&vreg_camera_vdig>;
+            nvmem = <&camera>;
+            nvmem-names = "module";
+        };
+    };
