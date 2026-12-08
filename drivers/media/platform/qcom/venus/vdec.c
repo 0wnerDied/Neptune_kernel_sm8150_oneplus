@@ -136,7 +136,8 @@ find_format(struct venus_inst *inst, u32 pixfmt, u32 type)
 	    !venus_helper_check_format(inst, fmt[i].pixfmt))
 		return NULL;
 
-	if (V4L2_TYPE_IS_CAPTURE(type) && fmt[i].pixfmt == V4L2_PIX_FMT_QC10C &&
+	if (!inst->core->msm_vidc && V4L2_TYPE_IS_CAPTURE(type) &&
+	    fmt[i].pixfmt == V4L2_PIX_FMT_QC10C &&
 	    !(inst->bit_depth == VIDC_BITDEPTH_10))
 		return NULL;
 
@@ -164,7 +165,7 @@ find_format_by_index(struct venus_inst *inst, unsigned int index, u32 type)
 		} else {
 			valid = venus_helper_check_format(inst, fmt[i].pixfmt);
 
-			if (fmt[i].pixfmt == V4L2_PIX_FMT_QC10C &&
+			if (!inst->core->msm_vidc && fmt[i].pixfmt == V4L2_PIX_FMT_QC10C &&
 			    !(inst->bit_depth == VIDC_BITDEPTH_10))
 				valid = false;
 		}
@@ -198,7 +199,8 @@ vdec_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 	fmt = find_format(inst, pixmp->pixelformat, f->type);
 	if (!fmt) {
 		if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
-			pixmp->pixelformat = V4L2_PIX_FMT_NV12;
+			pixmp->pixelformat = inst->core->msm_vidc ?
+					     inst->fmt_cap->pixfmt : V4L2_PIX_FMT_NV12;
 		else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
 			pixmp->pixelformat = V4L2_PIX_FMT_H264;
 		else
@@ -213,7 +215,7 @@ vdec_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 	pixmp->height = clamp(pixmp->height, frame_height_min(inst),
 			      frame_height_max(inst));
 
-	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (!inst->core->msm_vidc && f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
 		pixmp->height = ALIGN(pixmp->height, 32);
 
 	if (pixmp->field == V4L2_FIELD_ANY)
@@ -299,7 +301,7 @@ static int vdec_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
 		fmt = inst->fmt_out;
 
-	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+	if (!inst->core->msm_vidc && f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		ret = vdec_check_src_change(inst);
 		if (ret)
 			return ret;
@@ -345,6 +347,8 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	orig_pixmp = *pixmp;
 
 	fmt = vdec_try_fmt_common(inst, f);
+	if (!fmt)
+		return -EINVAL;
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		pixfmt_out = pixmp->pixelformat;
@@ -392,7 +396,7 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		inst->fmt_cap = fmt;
 		inst->output2_buf_size =
-			venus_helper_get_framesz(pixfmt_cap, orig_pixmp.width, orig_pixmp.height);
+			venus_helper_get_framesz(fmt->pixfmt, orig_pixmp.width, orig_pixmp.height);
 	}
 
 	return 0;
@@ -817,12 +821,12 @@ static int vdec_output_conf(struct venus_inst *inst)
 	inst->output2_buf_size =
 			venus_helper_get_framesz_raw(out2_fmt, width, height);
 
-	if (is_ubwc_fmt(out_fmt)) {
+	if (core->msm_vidc ? out2_fmt != 0 : is_ubwc_fmt(out_fmt)) {
 		inst->opb_buftype = HFI_BUFFER_OUTPUT2;
 		inst->opb_fmt = out2_fmt;
 		inst->dpb_buftype = HFI_BUFFER_OUTPUT;
 		inst->dpb_fmt = out_fmt;
-	} else if (is_ubwc_fmt(out2_fmt) || is_10bit_ubwc_fmt(out_fmt)) {
+	} else if (!core->msm_vidc && (is_ubwc_fmt(out2_fmt) || is_10bit_ubwc_fmt(out_fmt))) {
 		inst->opb_buftype = HFI_BUFFER_OUTPUT;
 		inst->opb_fmt = out_fmt;
 		inst->dpb_buftype = HFI_BUFFER_OUTPUT2;
@@ -832,6 +836,16 @@ static int vdec_output_conf(struct venus_inst *inst)
 		inst->opb_fmt = out_fmt;
 		inst->dpb_buftype = 0;
 		inst->dpb_fmt = 0;
+	}
+
+	if (core->msm_vidc) {
+		ret = venus_helper_set_multistream(inst, !out2_fmt, !!out2_fmt);
+		if (ret)
+			return ret;
+
+		ret = venus_helper_set_output_resolution(inst, width, height, HFI_BUFFER_OUTPUT);
+		if (ret)
+			return ret;
 	}
 
 	ret = venus_helper_set_raw_format(inst, inst->opb_fmt,
@@ -844,9 +858,11 @@ static int vdec_output_conf(struct venus_inst *inst)
 		return ret;
 
 	if (inst->dpb_fmt) {
-		ret = venus_helper_set_multistream(inst, false, true);
-		if (ret)
-			return ret;
+		if (!core->msm_vidc) {
+			ret = venus_helper_set_multistream(inst, false, true);
+			if (ret)
+				return ret;
+		}
 
 		ret = venus_helper_set_raw_format(inst, inst->dpb_fmt,
 						  inst->dpb_buftype);
@@ -927,6 +943,7 @@ static int vdec_num_buffers(struct venus_inst *inst, unsigned int *in_num,
 {
 	enum hfi_version ver = inst->core->res->hfi_version;
 	struct hfi_buffer_requirements bufreq;
+	u32 opb_type = HFI_BUFFER_OUTPUT;
 	int ret;
 
 	*in_num = *out_num = 0;
@@ -936,12 +953,23 @@ static int vdec_num_buffers(struct venus_inst *inst, unsigned int *in_num,
 		return ret;
 
 	*in_num = hfi_bufreq_get_count_min(&bufreq, ver);
+	if (inst->core->msm_vidc) {
+		*in_num = max(*in_num, hfi_bufreq_get_count_min_host(&bufreq, ver));
+		if (inst->controls.dec.msm_split_output)
+			opb_type = HFI_BUFFER_OUTPUT2;
+	}
 
-	ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &bufreq);
+	ret = venus_helper_get_bufreq(inst, opb_type, &bufreq);
+	if (ret == -EINVAL && opb_type == HFI_BUFFER_OUTPUT2 && inst->opb_buftype != opb_type)
+		ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &bufreq);
 	if (ret)
 		return ret;
 
 	*out_num = hfi_bufreq_get_count_min(&bufreq, ver);
+	if (inst->core->msm_vidc) {
+		*out_num = max(*out_num, hfi_bufreq_get_count_min_host(&bufreq, ver));
+		*out_num = max(*out_num, inst->fw_min_cnt);
+	}
 
 	return 0;
 }
@@ -1013,14 +1041,18 @@ static int vdec_queue_setup(struct vb2_queue *q,
 		inst->input_buf_size = sizes[0];
 		*num_buffers = max(*num_buffers, in_num);
 		inst->num_input_bufs = *num_buffers;
-		inst->num_output_bufs = out_num;
+		if (!core->msm_vidc || !vb2_is_busy(v4l2_m2m_get_dst_vq(inst->m2m_ctx)))
+			inst->num_output_bufs = out_num;
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
 		*num_planes = inst->fmt_cap->num_planes;
 		sizes[0] = venus_helper_get_framesz(inst->fmt_cap->pixfmt,
 						    inst->width,
 						    inst->height);
-		inst->output_buf_size = sizes[0];
+		if (core->msm_vidc && inst->opb_buftype == HFI_BUFFER_OUTPUT2)
+			inst->output2_buf_size = sizes[0];
+		else
+			inst->output_buf_size = sizes[0];
 		*num_buffers = max(*num_buffers, out_num);
 		inst->num_output_bufs = *num_buffers;
 
@@ -1045,12 +1077,13 @@ static int vdec_verify_conf(struct venus_inst *inst)
 {
 	enum hfi_version ver = inst->core->res->hfi_version;
 	struct hfi_buffer_requirements bufreq;
+	u32 opb_type = inst->core->msm_vidc ? inst->opb_buftype : HFI_BUFFER_OUTPUT;
 	int ret;
 
 	if (!inst->num_input_bufs || !inst->num_output_bufs)
 		return -EINVAL;
 
-	ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &bufreq);
+	ret = venus_helper_get_bufreq(inst, opb_type, &bufreq);
 	if (ret)
 		return ret;
 
@@ -1066,6 +1099,29 @@ static int vdec_verify_conf(struct venus_inst *inst)
 		return -EINVAL;
 
 	return 0;
+}
+
+static int vdec_set_buffer_counts(struct venus_inst *inst)
+{
+	struct hfi_buffer_requirements req;
+	unsigned int output, output2 = 0;
+	int ret;
+
+	if (!inst->core->msm_vidc)
+		return venus_helper_set_num_bufs(inst, inst->num_input_bufs,
+						 VB2_MAX_FRAME, VB2_MAX_FRAME);
+
+	output = inst->num_output_bufs;
+	if (inst->dpb_fmt) {
+		ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &req);
+		if (ret)
+			return ret;
+
+		output = hfi_bufreq_get_count_min(&req, HFI_VERSION_4XX);
+		output2 = inst->num_output_bufs;
+	}
+
+	return venus_helper_set_num_bufs(inst, inst->num_input_bufs, output, output2);
 }
 
 static int vdec_start_capture(struct venus_inst *inst)
@@ -1093,8 +1149,7 @@ reconfigure:
 	if (ret)
 		return ret;
 
-	ret = venus_helper_set_num_bufs(inst, inst->num_input_bufs,
-					VB2_MAX_FRAME, VB2_MAX_FRAME);
+	ret = vdec_set_buffer_counts(inst);
 	if (ret)
 		return ret;
 
@@ -1193,8 +1248,7 @@ static int vdec_start_output(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
-	ret = venus_helper_set_num_bufs(inst, inst->num_input_bufs,
-					VB2_MAX_FRAME, VB2_MAX_FRAME);
+	ret = vdec_set_buffer_counts(inst);
 	if (ret)
 		return ret;
 
@@ -1509,25 +1563,29 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 	v4l2_m2m_buf_done(vbuf, state);
 }
 
+static bool vdec_msm_ten_bit(u32 depth)
+{
+	u32 luma = depth & U16_MAX;
+	u32 chroma = depth >> 16;
+
+	return luma == HFI_BITDEPTH_9 || luma == HFI_BITDEPTH_10 ||
+	       chroma == HFI_BITDEPTH_9 || chroma == HFI_BITDEPTH_10;
+}
+
 static void vdec_msm_event_change(struct venus_inst *inst, const struct hfi_event_data *data,
 				  bool sufficient)
 {
 	struct hfi_profile_level pl = { .profile = data->profile, .level = data->level };
 	u32 luma = data->bit_depth & U16_MAX;
-	u32 chroma = data->bit_depth >> 16;
-	u32 bit_depth = luma == HFI_BITDEPTH_8 ? 0 : U32_MAX;
+	u32 bit_depth = vdec_msm_ten_bit(data->bit_depth) ? 1 :
+			luma == HFI_BITDEPTH_8 ? 0 : U32_MAX;
 	u32 profile = 0, level = 0;
 	u32 settings[14] = {
-		data->height, data->width, 0, data->pic_struct, data->colour_space,
+		data->height, data->width, bit_depth, data->pic_struct, data->colour_space,
 		data->input_crop.top, data->input_crop.left, data->input_crop.height,
 		data->input_crop.width, 0, 0, data->max_dpb_count,
 		data->max_ref_frames, data->max_dec_buffering,
 	};
-
-	if (luma == HFI_BITDEPTH_9 || luma == HFI_BITDEPTH_10 ||
-	    chroma == HFI_BITDEPTH_9 || chroma == HFI_BITDEPTH_10)
-		bit_depth = 1;
-	settings[2] = bit_depth;
 
 	switch (inst->hfi_codec) {
 	case HFI_VIDEO_CODEC_H264:
@@ -1602,7 +1660,16 @@ static void vdec_event_change(struct venus_inst *inst,
 	inst->out_width = ev_data->width;
 	inst->out_height = ev_data->height;
 
-	if (inst->bit_depth != ev_data->bit_depth) {
+	if (inst->core->msm_vidc) {
+		bool ten_bit = vdec_msm_ten_bit(ev_data->bit_depth);
+		u32 pixfmt = inst->fmt_cap->pixfmt;
+
+		inst->bit_depth = ten_bit ? VIDC_BITDEPTH_10 : VIDC_BITDEPTH_8;
+		if (!inst->controls.dec.msm_split_output && pixfmt == V4L2_PIX_FMT_QC08C && ten_bit)
+			inst->fmt_cap = &vdec_formats[VENUS_FMT_QC10C];
+		if (pixfmt == V4L2_PIX_FMT_QC10C && !ten_bit)
+			inst->fmt_cap = &vdec_formats[VENUS_FMT_QC08C];
+	} else if (inst->bit_depth != ev_data->bit_depth) {
 		inst->bit_depth = ev_data->bit_depth;
 		if (inst->bit_depth == VIDC_BITDEPTH_10)
 			inst->fmt_cap = &vdec_formats[VENUS_FMT_P010];
@@ -1717,7 +1784,7 @@ static void vdec_inst_init(struct venus_inst *inst)
 {
 	inst->hfi_codec = HFI_VIDEO_CODEC_H264;
 	inst->fmt_out = &vdec_formats[VENUS_FMT_H264];
-	inst->fmt_cap = &vdec_formats[VENUS_FMT_NV12];
+	inst->fmt_cap = &vdec_formats[inst->core->msm_vidc ? VENUS_FMT_QC08C : VENUS_FMT_NV12];
 	inst->width = frame_width_min(inst);
 	inst->height = ALIGN(frame_height_min(inst), 32);
 	inst->crop.left = 0;

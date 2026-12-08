@@ -3,6 +3,7 @@
  * Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.
  * Copyright (C) 2017 Linaro Ltd.
  */
+#include <linux/pm_runtime.h>
 #include <linux/types.h>
 #include <media/v4l2-ctrls.h>
 
@@ -41,6 +42,13 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
 		ctr->display_delay_enable = ctrl->val;
 		ctr->display_delay = 0;
 		break;
+	case VIDC_MSM_CID_STREAM_OUTPUT_MODE: {
+		guard(mutex)(&inst->lock);
+		if (inst->streamon_cap && !inst->reconfig && ctr->msm_split_output != ctrl->val)
+			return -EBUSY;
+		ctr->msm_split_output = ctrl->val;
+		break;
+	}
 	case VIDC_MSM_CID_PRIORITY:
 	case VIDC_MSM_CID_OPERATING_RATE:
 	case VIDC_MSM_CID_LOW_LATENCY:
@@ -52,6 +60,39 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
 		return -EINVAL;
 	}
 
+	return 0;
+}
+
+static int vdec_msm_min_buffers(struct venus_inst *inst, u32 type, s32 *count)
+{
+	struct device *dev = inst->core->dev_dec;
+	struct hfi_buffer_requirements req;
+	int ret;
+
+	if (inst->state == INST_UNINIT) {
+		if (type == HFI_BUFFER_INPUT)
+			*count = 4;
+		else if (inst->fmt_out->pixfmt == V4L2_PIX_FMT_VP9)
+			*count = 9;
+		else if (inst->fmt_out->pixfmt == V4L2_PIX_FMT_VP8 ||
+			 inst->fmt_out->pixfmt == V4L2_PIX_FMT_MPEG2)
+			*count = 6;
+		else
+			*count = 8;
+		return 0;
+	}
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret)
+		return ret;
+
+	ret = venus_helper_get_bufreq(inst, type, &req);
+	pm_runtime_put_autosuspend(dev);
+	if (ret)
+		return ret;
+
+	*count = max(hfi_bufreq_get_count_min_host(&req, HFI_VERSION_4XX),
+		     hfi_bufreq_get_count_min(&req, HFI_VERSION_4XX));
 	return 0;
 }
 
@@ -86,11 +127,15 @@ static int vdec_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 		ctrl->val = ctr->post_loop_deb_mode;
 		break;
 	case V4L2_CID_MIN_BUFFERS_FOR_CAPTURE:
+		if (inst->core->msm_vidc)
+			return vdec_msm_min_buffers(inst, inst->opb_buftype, &ctrl->val);
 		ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &bufreq);
 		if (!ret)
 			ctrl->val = hfi_bufreq_get_count_min(&bufreq, ver);
 		break;
 	case V4L2_CID_MIN_BUFFERS_FOR_OUTPUT:
+		if (inst->core->msm_vidc)
+			return vdec_msm_min_buffers(inst, HFI_BUFFER_INPUT, &ctrl->val);
 		ret = venus_helper_get_bufreq(inst, HFI_BUFFER_INPUT, &bufreq);
 		if (!ret)
 			ctrl->val = hfi_bufreq_get_count_min(&bufreq, ver);
@@ -113,6 +158,8 @@ static void vdec_msm_ctrl_init(struct venus_inst *inst)
 	static const struct v4l2_ctrl_config controls[] = {
 		{ .id = VIDC_MSM_CID_OUTPUT_ORDER, .name = "Output Order",
 		  .type = V4L2_CTRL_TYPE_MENU, .max = 1, .qmenu = output_order },
+		VIDC_MSM_CTRL(VIDC_MSM_CID_STREAM_OUTPUT_MODE, "Video decoder multi stream",
+			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 0),
 		VIDC_MSM_CTRL(VIDC_MSM_CID_PRIORITY, "Session Priority",
 			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 0),
 		VIDC_MSM_CTRL(VIDC_MSM_CID_OPERATING_RATE, "Set Decoder Operating rate",

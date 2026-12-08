@@ -11,6 +11,7 @@
 
 #define VIDC_MSM_PIX_FMT_NV12_UBWC	v4l2_fourcc('Q', '1', '2', '8')
 #define VIDC_MSM_PIX_FMT_TP10_UBWC	v4l2_fourcc('Q', '1', '2', 'A')
+#define VIDC_MSM_PIX_FMT_P010		v4l2_fourcc('Q', 'P', '1', '0')
 
 static ssize_t link_name_show(struct device *dev, struct device_attribute *attr,
 			      char *buf)
@@ -248,11 +249,15 @@ u32 venus_msm_pixel_format(u32 pixfmt, bool to_native)
 			return V4L2_PIX_FMT_QC08C;
 		if (pixfmt == VIDC_MSM_PIX_FMT_TP10_UBWC)
 			return V4L2_PIX_FMT_QC10C;
+		if (pixfmt == VIDC_MSM_PIX_FMT_P010)
+			return V4L2_PIX_FMT_P010;
 	} else {
 		if (pixfmt == V4L2_PIX_FMT_QC08C)
 			return VIDC_MSM_PIX_FMT_NV12_UBWC;
 		if (pixfmt == V4L2_PIX_FMT_QC10C)
 			return VIDC_MSM_PIX_FMT_TP10_UBWC;
+		if (pixfmt == V4L2_PIX_FMT_P010)
+			return VIDC_MSM_PIX_FMT_P010;
 	}
 
 	return pixfmt;

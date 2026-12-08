@@ -1833,6 +1833,24 @@ int venus_helper_get_out_fmts(struct venus_inst *inst, u32 v4l2_fmt,
 	if (!caps)
 		return -EINVAL;
 
+	if (core->msm_vidc) {
+		if (!inst->controls.dec.msm_split_output) {
+			if (!find_fmt_from_caps(caps, HFI_BUFFER_OUTPUT, fmt))
+				return -EINVAL;
+			*out_fmt = fmt;
+			return 0;
+		}
+
+		ubwc_fmt = inst->bit_depth == VIDC_BITDEPTH_10 ?
+			    HFI_COLOR_FORMAT_YUV420_TP10_UBWC : HFI_COLOR_FORMAT_NV12_UBWC;
+		if (!find_fmt_from_caps(caps, HFI_BUFFER_OUTPUT, ubwc_fmt) ||
+		    !find_fmt_from_caps(caps, HFI_BUFFER_OUTPUT2, fmt))
+			return -EINVAL;
+		*out_fmt = ubwc_fmt;
+		*out2_fmt = fmt;
+		return 0;
+	}
+
 	if (inst->bit_depth == VIDC_BITDEPTH_10 && inst->session_type == VIDC_SESSION_TYPE_DEC) {
 		found_ubwc = find_fmt_from_caps(caps, HFI_BUFFER_OUTPUT,
 						HFI_COLOR_FORMAT_YUV420_TP10_UBWC);
