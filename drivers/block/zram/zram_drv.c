@@ -33,6 +33,8 @@
 #include <linux/cpuhotplug.h>
 #include <linux/part_stat.h>
 #include <linux/kernel_read_file.h>
+#include <linux/of.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/rcupdate.h>
 
 #include "zram_drv.h"
@@ -3093,7 +3095,13 @@ static int zram_add(void)
 	zram->disk->flags |= GENHD_FL_NO_PART;
 	zram->disk->fops = &zram_devops;
 	zram->disk->private_data = zram;
-	snprintf(zram->disk->disk_name, 16, "zram%d", device_id);
+	if (IS_ENABLED(CONFIG_ZRAM_ONEPLUS_VBSWAP) && device_id == 1 &&
+	    oneplus_sm8150_machine())
+		strscpy(zram->disk->disk_name, "vbswap0",
+			sizeof(zram->disk->disk_name));
+	else
+		snprintf(zram->disk->disk_name, sizeof(zram->disk->disk_name),
+			 "zram%d", device_id);
 	zram_comp_params_reset(zram);
 	comp_algorithm_set(zram, ZRAM_PRIMARY_COMP, default_compressor);
 
@@ -3276,6 +3284,11 @@ static int __init zram_init(void)
 		cpuhp_remove_multi_state(CPUHP_ZCOMP_PREPARE);
 		return -EBUSY;
 	}
+
+	if (IS_ENABLED(CONFIG_ZRAM_ONEPLUS_VBSWAP) &&
+	    oneplus_sm8150_machine() &&
+	    num_devices < 2)
+		num_devices = 2;
 
 	while (num_devices != 0) {
 		mutex_lock(&zram_index_mutex);
