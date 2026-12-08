@@ -10,6 +10,7 @@
 #include <linux/dma-resv.h>
 #include <linux/idr.h>
 #include <linux/iommu.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
@@ -31,6 +32,7 @@
 #include <linux/bitops.h>
 #include <linux/compiler.h>
 #include <linux/iopoll.h>
+#include <linux/xarray.h>
 
 #include "fastrpc-legacy.h"
 
@@ -47,6 +49,7 @@
 #define FASTRPC_CTX_MAX (256)
 #define FASTRPC_INIT_HANDLE	1
 #define FASTRPC_DSP_UTILITIES_HANDLE	2
+#define FASTRPC_DSP_LISTENER_HANDLE	3
 /*
  * Maximum handle value for static handles.
  * Static handles are pre-defined, fixed numeric values statically assigned
@@ -73,6 +76,7 @@
 #define INIT_LEGACY_MEMLEN_MAX (8 * 1024 * 1024)
 #define FASTRPC_LEGACY_MAX_MAP_SIZE 0x78000000
 #define FASTRPC_LEGACY_CPU_LATENCY_US 235
+#define FASTRPC_LEGACY_PERF_NUM_KEYS 12
 #define FASTRPC_DEVICE_NAME	"fastrpc"
 
 /* Add memory to static PD pool, protection thru XPU */
@@ -268,6 +272,23 @@ struct fastrpc_map {
 	struct kref refcount;
 };
 
+enum fastrpc_legacy_perf_key {
+	FASTRPC_PERF_COUNT,
+	FASTRPC_PERF_FLUSH,
+	FASTRPC_PERF_MAP,
+	FASTRPC_PERF_COPY,
+	FASTRPC_PERF_RPMSG,
+	FASTRPC_PERF_GET_ARGS,
+	FASTRPC_PERF_PUT_ARGS,
+	FASTRPC_PERF_INVALIDATE,
+	FASTRPC_PERF_INVOKE,
+	FASTRPC_PERF_TID,
+};
+
+struct fastrpc_legacy_perf {
+	u64 values[FASTRPC_PERF_TID + 1];
+};
+
 struct fastrpc_invoke_ctx {
 	int nscalars;
 	int nbufs;
@@ -290,6 +311,7 @@ struct fastrpc_invoke_ctx {
 	struct fastrpc_msg msg;
 	struct fastrpc_user *fl;
 	struct fastrpc_map **maps;
+	struct fastrpc_legacy_perf *perf;
 	struct fastrpc_buf *buf;
 	const struct fastrpc_invoke_args *args;
 	struct fastrpc_buf_overlap *olaps;
@@ -363,6 +385,7 @@ struct fastrpc_user {
 	struct pm_qos_request latency_req;
 	struct wakeup_source *wake_source;
 	unsigned int wake_users;
+	struct xarray perf;
 
 	int client_id;
 	int pd;
@@ -370,6 +393,7 @@ struct fastrpc_user {
 	bool legacy;
 	bool dsp_initialized;
 	bool wake_enabled;
+	bool profile;
 	/* Flags poll mode state */
 	bool poll_mode;
 	/* Lock for lists */
@@ -627,6 +651,8 @@ static void fastrpc_user_free(struct kref *ref)
 	struct fastrpc_channel_ctx *cctx = fl->cctx;
 	struct fastrpc_map *map, *m;
 	struct fastrpc_buf *buf, *b;
+	struct fastrpc_legacy_perf *perf;
+	unsigned long tid;
 	unsigned long flags;
 
 	fastrpc_buf_free(fl->init_mem);
@@ -649,6 +675,9 @@ static void fastrpc_user_free(struct kref *ref)
 		put_device(fl->sctx->dev);
 		fastrpc_channel_ctx_put(cctx);
 	}
+	xa_for_each(&fl->perf, tid, perf)
+		kfree(perf);
+	xa_destroy(&fl->perf);
 	mutex_destroy(&fl->mutex);
 	kfree(fl);
 }
@@ -661,6 +690,39 @@ static void fastrpc_user_get(struct fastrpc_user *fl)
 static void fastrpc_user_put(struct fastrpc_user *fl)
 {
 	kref_put(&fl->refcount, fastrpc_user_free);
+}
+
+static struct fastrpc_legacy_perf *fastrpc_legacy_perf_current(struct fastrpc_user *fl)
+{
+	unsigned long tid = task_pid_nr(current);
+	struct fastrpc_legacy_perf *perf;
+
+	if (!READ_ONCE(fl->profile))
+		return NULL;
+	perf = xa_load(&fl->perf, tid);
+	if (perf)
+		return perf;
+	perf = kzalloc_obj(*perf);
+	if (!perf)
+		return NULL;
+	perf->values[FASTRPC_PERF_TID] = tid;
+	if (xa_insert(&fl->perf, tid, perf, GFP_KERNEL)) {
+		kfree(perf);
+		return NULL;
+	}
+	return perf;
+}
+
+static u64 fastrpc_perf_start(struct fastrpc_invoke_ctx *ctx)
+{
+	return ctx->perf ? ktime_get_ns() : 0;
+}
+
+static void fastrpc_perf_add(struct fastrpc_invoke_ctx *ctx, enum fastrpc_legacy_perf_key key,
+			     u64 start)
+{
+	if (ctx->perf)
+		ctx->perf->values[key] += ktime_get_ns() - start;
 }
 
 static void fastrpc_context_free(struct kref *ref)
@@ -798,6 +860,7 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 		return ERR_PTR(-ENOMEM);
 
 	ctx->fl = user;
+	ctx->perf = fastrpc_legacy_perf_current(user);
 	ctx->nscalars = REMOTE_SCALARS_LENGTH(sc);
 	ctx->nbufs = REMOTE_SCALARS_INBUFS(sc) +
 		     REMOTE_SCALARS_OUTBUFS(sc);
@@ -1204,9 +1267,13 @@ static int fastrpc_get_mapped_page(struct fastrpc_invoke_ctx *ctx, int i,
 		return -EINVAL;
 	page->addr = map->dma_addr + offset;
 	if (legacy && (arg->attr & FASTRPC_LEGACY_ATTR_NON_COHERENT) &&
-	    !(arg->attr & FASTRPC_LEGACY_ATTR_COHERENT))
-		return dma_buf_end_cpu_access(map->buf, DMA_BIDIRECTIONAL);
-	return 0;
+	    !(arg->attr & FASTRPC_LEGACY_ATTR_COHERENT)) {
+		u64 start = fastrpc_perf_start(ctx);
+
+		err = dma_buf_end_cpu_access(map->buf, DMA_BIDIRECTIONAL);
+		fastrpc_perf_add(ctx, FASTRPC_PERF_FLUSH, start);
+	}
+	return err;
 }
 
 static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
@@ -1218,6 +1285,7 @@ static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
 	int inbufs, i, oix, err = 0;
 	u64 len, rlen, pkt_size;
 	u64 pg_start, pg_end;
+	u64 start;
 	uintptr_t args;
 	int metalen;
 
@@ -1227,7 +1295,9 @@ static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
 	inbufs = REMOTE_SCALARS_INBUFS(ctx->sc);
 	metalen = fastrpc_get_meta_size(ctx);
 
+	start = fastrpc_perf_start(ctx);
 	err = fastrpc_create_maps(ctx);
+	fastrpc_perf_add(ctx, FASTRPC_PERF_MAP, start);
 	if (err)
 		return err;
 	err = fastrpc_get_buff_overlaps(ctx, kernel);
@@ -1273,7 +1343,9 @@ static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
 
 		if (ctx->maps[i]) {
 			rpra[i].buf.pv = (u64) ctx->args[i].ptr;
+			start = fastrpc_perf_start(ctx);
 			err = fastrpc_get_mapped_page(ctx, i, &pages[i]);
+			fastrpc_perf_add(ctx, FASTRPC_PERF_MAP, start);
 			if (err)
 				goto bail;
 		} else {
@@ -1308,6 +1380,7 @@ static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
 			void *dst = (void *)(uintptr_t)rpra[i].buf.pv;
 			void *src = (void *)(uintptr_t)ctx->args[i].ptr;
 
+			start = fastrpc_perf_start(ctx);
 			if (!kernel) {
 				if (copy_from_user(dst, (void __user *)src,
 						   len)) {
@@ -1317,6 +1390,7 @@ static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
 			} else {
 				memcpy(dst, src, len);
 			}
+			fastrpc_perf_add(ctx, FASTRPC_PERF_COPY, start);
 		}
 	}
 
@@ -1368,8 +1442,12 @@ static int fastrpc_put_args(struct fastrpc_invoke_ctx *ctx, u32 kernel, u32 __us
 			continue;
 		if (map) {
 			if (fl->legacy && (arg->attr & FASTRPC_LEGACY_ATTR_NON_COHERENT) &&
-			    !(arg->attr & FASTRPC_LEGACY_ATTR_COHERENT))
+			    !(arg->attr & FASTRPC_LEGACY_ATTR_COHERENT)) {
+				u64 start = fastrpc_perf_start(ctx);
+
 				ret = dma_buf_begin_cpu_access(map->buf, DMA_FROM_DEVICE);
+				fastrpc_perf_add(ctx, FASTRPC_PERF_INVALIDATE, start);
+			}
 		} else if (kernel) {
 			memcpy(dst, src, arg->length);
 		} else if (copy_to_user((void __user *)dst, src, arg->length)) {
@@ -1571,6 +1649,7 @@ static int fastrpc_do_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle, u3
 {
 	struct fastrpc_invoke_ctx *ctx = NULL;
 	bool awake;
+	u64 started, stage;
 	int err = 0;
 
 	if (!fl->sctx)
@@ -1589,15 +1668,20 @@ static int fastrpc_do_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle, u3
 	if (IS_ERR(ctx))
 		return PTR_ERR(ctx);
 
+	started = fastrpc_perf_start(ctx);
 	awake = fastrpc_legacy_stay_awake(fl);
+	stage = fastrpc_perf_start(ctx);
 	err = fastrpc_get_args(kernel, ctx);
+	fastrpc_perf_add(ctx, FASTRPC_PERF_GET_ARGS, stage);
 	if (err)
 		goto bail;
 
 	/* make sure that all CPU memory writes are seen by DSP */
 	dma_wmb();
 	/* Send invoke buffer to remote dsp */
+	stage = fastrpc_perf_start(ctx);
 	err = fastrpc_invoke_send(ctx, kernel, handle, pd);
+	fastrpc_perf_add(ctx, FASTRPC_PERF_RPMSG, stage);
 	fastrpc_legacy_relax(fl, awake);
 	awake = false;
 	if (err)
@@ -1621,7 +1705,9 @@ static int fastrpc_do_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle, u3
 	/* make sure that all memory writes by DSP are seen by CPU */
 	dma_rmb();
 	/* populate all the output buffers with results */
+	stage = fastrpc_perf_start(ctx);
 	err = fastrpc_put_args(ctx, kernel, crc);
+	fastrpc_perf_add(ctx, FASTRPC_PERF_PUT_ARGS, stage);
 	if (err)
 		goto bail;
 
@@ -1632,6 +1718,12 @@ static int fastrpc_do_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle, u3
 
 bail:
 	fastrpc_legacy_relax(fl, awake);
+	if (ctx->perf && err != -ERESTARTSYS) {
+		if (handle != FASTRPC_DSP_LISTENER_HANDLE)
+			fastrpc_perf_add(ctx, FASTRPC_PERF_INVOKE, started);
+		if (handle > FASTRPC_MAX_STATIC_HANDLE)
+			ctx->perf->values[FASTRPC_PERF_COUNT]++;
+	}
 	fastrpc_context_put(ctx);
 
 	if (err)
@@ -1910,6 +2002,7 @@ static struct fastrpc_user *fastrpc_user_alloc(bool secure)
 
 	spin_lock_init(&fl->lock);
 	mutex_init(&fl->mutex);
+	xa_init(&fl->perf);
 	INIT_LIST_HEAD(&fl->maps);
 	INIT_LIST_HEAD(&fl->mmaps);
 	fl->is_secure_dev = secure;
@@ -2685,6 +2778,10 @@ static int fastrpc_legacy_setmode(struct fastrpc_user *fl, u32 mode)
 	/* Both scheduling modes used the same DSP transport in the old driver. */
 	if (mode == FASTRPC_LEGACY_MODE_PARALLEL || mode == FASTRPC_LEGACY_MODE_SERIAL)
 		return 0;
+	if (mode == FASTRPC_LEGACY_MODE_PROFILE) {
+		WRITE_ONCE(fl->profile, true);
+		return 0;
+	}
 	if (mode != FASTRPC_LEGACY_MODE_SESSION)
 		return -ENOTTY;
 
@@ -2899,6 +2996,46 @@ static int fastrpc_legacy_get_dsp_info(struct fastrpc_user *fl, void __user *arg
 		return err;
 	cap.attrs[0] = 1;
 	return copy_to_user(argp, &cap, sizeof(cap)) ? -EFAULT : 0;
+}
+
+static int fastrpc_legacy_getperf(struct fastrpc_user *fl, unsigned int cmd, void __user *argp)
+{
+	static const char keys[] =
+		"count:flush:map:copy:rpmsg:getargs:putargs:invalidate:invoke:tid:ptr";
+	struct fastrpc_legacy_getperf req;
+	struct fastrpc_legacy_perf *perf;
+	u32 __user *numkeys;
+
+	if (in_compat_syscall() && cmd == FASTRPC_LEGACY_COMPAT_IOCTL_GETPERF) {
+		struct fastrpc_compat_getperf __user *u = argp;
+		struct fastrpc_compat_getperf data;
+
+		if (copy_from_user(&data, u, sizeof(data)))
+			return -EFAULT;
+		req.data = data.data;
+		req.keys = data.keys;
+		numkeys = &u->numkeys;
+	} else if (!in_compat_syscall() && cmd == FASTRPC_LEGACY_IOCTL_GETPERF) {
+		struct fastrpc_legacy_getperf __user *u = argp;
+
+		if (copy_from_user(&req, u, sizeof(req)))
+			return -EFAULT;
+		numkeys = &u->numkeys;
+	} else {
+		return -ENOTTY;
+	}
+
+	if (req.keys && copy_to_user(u64_to_user_ptr(req.keys), keys, sizeof(keys)))
+		return -EFAULT;
+	if (req.data) {
+		perf = xa_load(&fl->perf, task_pid_nr(current));
+		if (perf && copy_to_user(u64_to_user_ptr(req.data), perf->values,
+					 sizeof(perf->values)))
+			return -EFAULT;
+	}
+
+	/* The legacy count includes two link pointers in addition to the counters. */
+	return put_user(FASTRPC_LEGACY_PERF_NUM_KEYS, numkeys);
 }
 
 static int fastrpc_legacy_map(struct fastrpc_user *fl, struct fastrpc_req_mmap *req)
@@ -3175,6 +3312,8 @@ static long fastrpc_legacy_ioctl(struct file *file, unsigned int cmd,
 		return fastrpc_legacy_munmap_ioctl(fl, cmd, (void __user *)arg);
 	case _IOC_NR(FASTRPC_LEGACY_IOCTL_MUNMAP_FD):
 		return fastrpc_legacy_munmap_fd(fl, cmd, (void __user *)arg);
+	case _IOC_NR(FASTRPC_LEGACY_IOCTL_GETPERF):
+		return fastrpc_legacy_getperf(fl, cmd, (void __user *)arg);
 	default:
 		return fastrpc_legacy_init_process(fl, cmd, (void __user *)arg);
 	}
