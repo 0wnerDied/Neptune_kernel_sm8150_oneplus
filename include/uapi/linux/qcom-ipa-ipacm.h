@@ -12,10 +12,14 @@
 #define IPA_IPACM_DEL_HEADER		1
 #define IPA_IPACM_ADD_ROUTE		2
 #define IPA_IPACM_DEL_ROUTE		3
+#define IPA_IPACM_ADD_FILTER		4
+#define IPA_IPACM_DEL_FILTER		5
 #define IPA_IPACM_COMMIT_HEADER		_IO(IPA_IPACM_IOCTL_MAGIC, 6)
 #define IPA_IPACM_RESET_HEADER		_IO(IPA_IPACM_IOCTL_MAGIC, 7)
 #define IPA_IPACM_COMMIT_ROUTE		_IOW(IPA_IPACM_IOCTL_MAGIC, 8, __u32)
 #define IPA_IPACM_RESET_ROUTE		_IOW(IPA_IPACM_IOCTL_MAGIC, 9, __u32)
+#define IPA_IPACM_COMMIT_FILTER		_IOW(IPA_IPACM_IOCTL_MAGIC, 10, __u32)
+#define IPA_IPACM_RESET_FILTER		_IOW(IPA_IPACM_IOCTL_MAGIC, 11, __u32)
 #define IPA_IPACM_GET_ROUTE_TABLE	13
 #define IPA_IPACM_PUT_ROUTE_TABLE	_IOW(IPA_IPACM_IOCTL_MAGIC, 14, __u32)
 #define IPA_IPACM_COPY_HEADER		15
@@ -27,7 +31,9 @@
 #define IPA_IPACM_GENERATE_FILTER_EQ	31
 #define IPA_IPACM_QUERY_ENDPOINT	_IOR(IPA_IPACM_IOCTL_MAGIC, 33, __u32)
 #define IPA_IPACM_QUERY_ROUTE_INDEX	34
+#define IPA_IPACM_MODIFY_FILTER		36
 #define IPA_IPACM_MODIFY_ROUTE		42
+#define IPA_IPACM_ADD_FILTER_AFTER	44
 #define IPA_IPACM_GET_HW_VERSION	45
 #define IPA_IPACM_NAME_MAX		32
 #define IPA_IPACM_HEADER_MAX		128
@@ -209,6 +215,58 @@ struct ipa_ipacm_route_table {
 	__u32 ip;
 	char name[IPA_IPACM_NAME_MAX];
 	__u32 id;
+};
+
+enum ipa_ipacm_filter_action {
+	IPA_IPACM_FILTER_ROUTE,
+	IPA_IPACM_FILTER_SRC_NAT,
+	IPA_IPACM_FILTER_DST_NAT,
+	IPA_IPACM_FILTER_EXCEPTION,
+};
+
+struct ipa_ipacm_filter_rule {
+	__u8 retain_header;
+	__u8 to_uc;
+	__u32 action;
+	__u32 route_handle;
+	struct ipa_ipacm_rule_attrib attrib;
+	struct ipa_ipacm_rule_eq eq;
+	__u32 route_index;
+	__u8 use_eq;
+	__u8 max_priority;
+	__u8 hashable;
+	__u16 rule_id;
+	__u8 set_metadata;
+	__u8 pdn_index;
+};
+
+struct ipa_ipacm_filter_add {
+	struct ipa_ipacm_filter_rule rule;
+	__u8 at_rear;
+	__u32 handle;
+	__s32 status;
+};
+
+struct ipa_ipacm_filter_modify {
+	struct ipa_ipacm_filter_rule rule;
+	__u32 handle;
+	__s32 status;
+};
+
+struct ipa_ipacm_add_filters {
+	__u8 commit;
+	__u32 ip;
+	__u32 endpoint;
+	__u8 global;
+	__u8 count;
+};
+
+struct ipa_ipacm_add_filters_after {
+	__u8 commit;
+	__u32 ip;
+	__u32 endpoint;
+	__u8 count;
+	__u32 handle;
 };
 
 struct ipa_ipacm_query_interface {

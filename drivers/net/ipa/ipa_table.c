@@ -231,6 +231,33 @@ static u32 ipa_filter_slot(const struct ipa *ipa, u32 endpoint_id)
 	return hweight64(ipa->filtered & (BIT_ULL(endpoint_id) - 1));
 }
 
+int ipa_table_clear_ipacm(struct ipa *ipa)
+{
+	const struct ipa_endpoint *wlan = ipa->name_map[IPA_ENDPOINT_UC_WLAN_TX];
+	const struct ipa_endpoint *wan = ipa->name_map[IPA_ENDPOINT_AP_MODEM_TX];
+	u16 routes = ipa->route_count - ipa->modem_route_count;
+	struct gsi_trans *trans;
+	unsigned int ipv6;
+
+	if (!wlan || !wan)
+		return -ENODEV;
+	trans = ipa_cmd_trans_alloc(ipa, 8);
+	if (!trans)
+		return -EBUSY;
+
+	ipa_cmd_register_write_add(trans, 0, 0, 0, true);
+	for (ipv6 = 0; ipv6 < 2; ipv6++) {
+		ipa_table_reset_add(trans, true, false, ipv6,
+				    ipa_filter_slot(ipa, wlan->endpoint_id), 1);
+		ipa_table_reset_add(trans, true, false, ipv6,
+				    ipa_filter_slot(ipa, wan->endpoint_id), 1);
+		ipa_table_reset_add(trans, false, false, ipv6, ipa->modem_route_count, routes);
+	}
+	ipa_cmd_register_write_add(trans, 0, 0, 0, true);
+
+	return gsi_trans_commit_wait(trans);
+}
+
 int ipa_table_rule_offset(struct ipa *ipa, bool filter, bool ipv6, u32 id, u32 count)
 {
 	const struct ipa_mem *mem = ipa_table_mem(ipa, filter, false, ipv6);

@@ -31,6 +31,7 @@
 #include "ipa_sysfs.h"
 #include "ipa_ipacm.h"
 #include "ipa_ipacm_header.h"
+#include "ipa_ipacm_nat.h"
 #include "ipa_ipacm_table.h"
 #include "ipa_table.h"
 #include "ipa_uc.h"
@@ -186,11 +187,13 @@ static void ipa_teardown(struct ipa *ipa)
 {
 	struct ipa_endpoint *exception_endpoint;
 	struct ipa_endpoint *command_endpoint;
-
-	/* We're going to tear everything down, as if setup never completed */
-	WRITE_ONCE(ipa->setup_complete, false);
+	int ret;
 
 	ipa_qmi_teardown(ipa);
+	ret = ipa_ipacm_table_quiesce(ipa);
+	if (ret)
+		dev_err(ipa->dev, "Unable to detach IPA forwarding tables: %pe\n", ERR_PTR(ret));
+	WRITE_ONCE(ipa->setup_complete, false);
 	ipa_endpoint_default_route_clear(ipa);
 	exception_endpoint = ipa->name_map[IPA_ENDPOINT_AP_LAN_RX];
 	ipa_endpoint_disable_one(exception_endpoint);
@@ -1011,8 +1014,9 @@ out_power_put:
 	ipa_table_exit(ipa);
 	ipa_endpoint_exit(ipa);
 	gsi_exit(&ipa->gsi);
-	ipa_ipacm_table_exit(ipa);
-	ipa_ipacm_header_exit(ipa);
+	if (ipa_ipacm_table_exit(ipa))
+		ipa_ipacm_header_exit(ipa);
+	ipa_ipacm_nat_exit(ipa);
 	ipa_mem_exit(ipa);
 	ipa_reg_exit(ipa);
 	kfree(ipa);
