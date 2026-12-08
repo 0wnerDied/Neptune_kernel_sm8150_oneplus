@@ -16,7 +16,6 @@
 #include <linux/adc-tm-clients.h>
 #include <linux/iio/consumer.h>
 #include <linux/kobject.h>
-#include <linux/esoc_client.h>
 #include "icnss_msa.h"
 #include "icnss_smmu.h"
 
@@ -107,8 +106,6 @@ enum icnss_driver_state {
 	ICNSS_MODE_ON,
 	ICNSS_BLOCK_SHUTDOWN,
 	ICNSS_PDR,
-	ICNSS_CLK_UP,
-	ICNSS_ESOC_OFF,
 	ICNSS_MODEM_CRASHED,
 	ICNSS_MODEM_SHUTDOWN,
 };
@@ -296,13 +293,6 @@ struct icnss_priv {
 	struct kobject *icnss_kobject;
 	atomic_t is_shutdown;
 	bool is_ssr;
-	bool clk_monitor_enable;
-	void *ext_modem_notify_handler;
-	struct notifier_block ext_modem_ssr_nb;
-	struct completion clk_complete;
-	struct esoc_desc *esoc_client;
-	struct esoc_client_hook esoc_ops;
-	struct completion notif_complete;
 };
 
 int icnss_call_driver_uevent(struct icnss_priv *priv,
