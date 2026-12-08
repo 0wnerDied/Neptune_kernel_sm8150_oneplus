@@ -34,9 +34,11 @@ properties:
           - const: bat-ov
           - const: wdog-bark
           - const: usbin-icl-change
-      - items:
+      - minItems: 2
+        items:
           - const: usb-plugin
           - const: usbin-icl-change
+          - const: chg-state-change
 
   io-channels:
     minItems: 2
