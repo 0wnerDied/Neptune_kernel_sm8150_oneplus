@@ -325,7 +325,7 @@ static void htt_tx_frag_desc_detach(struct htt_pdev_t *pdev) {}
  */
 int htt_tx_attach(struct htt_pdev_t *pdev, int desc_pool_elems)
 {
-	int i, i_int, pool_size;
+	int i, i_int;
 	uint32_t **p;
 	uint32_t num_link = 0;
 	uint16_t num_page, num_desc_per_page;
@@ -341,7 +341,6 @@ int htt_tx_attach(struct htt_pdev_t *pdev, int desc_pool_elems)
 
 	pdev->tx_descs.pool_elems = desc_pool_elems;
 	pdev->tx_descs.alloc_cnt = 0;
-	pool_size = pdev->tx_descs.pool_elems * pdev->tx_descs.size;
 	qdf_mem_multi_pages_alloc(pdev->osdev, &pdev->tx_descs.desc_pages,
 				  pdev->tx_descs.size,
 				  pdev->tx_descs.pool_elems,
@@ -495,7 +494,7 @@ qdf_dma_addr_t htt_tx_get_paddr(htt_pdev_handle pdev,
 
 int htt_tx_attach(struct htt_pdev_t *pdev, int desc_pool_elems)
 {
-	int i, i_int, pool_size;
+	int i, i_int;
 	uint32_t **p;
 	struct qdf_mem_dma_page_t *page_info;
 	uint32_t num_link = 0;
@@ -511,7 +510,6 @@ int htt_tx_attach(struct htt_pdev_t *pdev, int desc_pool_elems)
 
 	pdev->tx_descs.pool_elems = desc_pool_elems;
 	pdev->tx_descs.alloc_cnt = 0;
-	pool_size = pdev->tx_descs.pool_elems * pdev->tx_descs.size;
 	qdf_mem_multi_pages_alloc(pdev->osdev, &pdev->tx_descs.desc_pages,
 		pdev->tx_descs.size, pdev->tx_descs.pool_elems,
 		qdf_get_dma_mem_context((&pdev->tx_descs), memctx), false);
@@ -866,7 +864,9 @@ htt_tx_send_nonstd(htt_pdev_handle pdev,
 		+ HTT_TX_HDR_SIZE_802_1Q
 		+ HTT_TX_HDR_SIZE_LLC_SNAP
 		+ ol_cfg_tx_download_size(pdev->ctrl_pdev);
-	qdf_assert(download_len <= pdev->download_len);
+	if (download_len > pdev->download_len)
+		return -EINVAL;
+
 	return htt_tx_send_std(pdev, msdu, msdu_id);
 }
 
@@ -1797,6 +1797,8 @@ htt_tx_desc_init(htt_pdev_handle pdev,
 #endif /* HTT_PADDR64 */
 
 	pkt_type = msdu_info->info.l2_hdr_type;
+	if (pkt_type >= htt_pkt_num_types)
+		return QDF_STATUS_E_INVAL;
 
 	if (qdf_likely(pdev->cfg.ce_classify_enabled)) {
 		if (qdf_likely(pkt_type == htt_pkt_type_eth2 ||
@@ -1805,11 +1807,6 @@ htt_tx_desc_init(htt_pdev_handle pdev,
 				     hw_classify);
 
 		ce_pkt_type = htt_to_ce_pkt_type[pkt_type];
-		if (0xffffffff == ce_pkt_type) {
-			QDF_TRACE(QDF_MODULE_ID_TXRX, QDF_TRACE_LEVEL_INFO_HIGH,
-			"Invalid HTT pkt type %d\n", pkt_type);
-			return QDF_STATUS_E_INVAL;
-		}
 	}
 
 	/*
