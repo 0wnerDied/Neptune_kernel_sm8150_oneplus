@@ -1488,62 +1488,6 @@ static int adreno_of_get_power(struct adreno_device *adreno_dev,
 	return 0;
 }
 
-/* Read the fuse through the new and fancy nvmem method */
-static int adreno_read_fuse(struct platform_device *pdev, const char *fuse)
-{
-	struct nvmem_cell *cell = nvmem_cell_get(&pdev->dev, fuse);
-	int ret = PTR_ERR_OR_ZERO(cell);
-	void *buf;
-	int val = 0;
-	size_t len;
-
-	if (ret) {
-		if (ret == -ENOENT)
-			return 0;
-
-		return ret;
-	}
-
-	buf = nvmem_cell_read(cell, &len);
-	nvmem_cell_put(cell);
-
-	if (IS_ERR(buf))
-		return PTR_ERR(buf);
-
-	memcpy(&val, buf, min(len, sizeof(val)));
-	kfree(buf);
-
-	return val;
-}
-
-static void adreno_read_soc_code(struct kgsl_device *device)
-{
-	int feature_code, pcode;
-	bool internal_sku;
-
-	feature_code = max_t(int, socinfo_get_feature_code(), SOCINFO_FC_UNKNOWN);
-	internal_sku = (((feature_code >= SOCINFO_FC_W0) &&
-			(feature_code < SOCINFO_FC_SUBPART_RESERVE)) ||
-			((feature_code >= SOCINFO_FC_Y0) &&
-			(feature_code < SOCINFO_FC_INT_RESERVE)));
-
-	/* Pcode is significant only for internal SKUs */
-	pcode = internal_sku ? max_t(int, socinfo_get_pcode(), SOCINFO_PCODE_UNKNOWN) :
-			SOCINFO_PCODE_UNKNOWN;
-
-	device->soc_code = FIELD_PREP(GENMASK(31, 16), pcode) |
-				FIELD_PREP(GENMASK(15, 0), feature_code);
-
-	/* Override soc_code and speed_bin for internal feature codes only */
-	if (internal_sku) {
-		if (kgsl_gpu_sku_override != U32_MAX)
-			device->soc_code = kgsl_gpu_sku_override;
-
-		if (kgsl_gpu_speed_bin_override != U32_MAX)
-			device->speed_bin = kgsl_gpu_speed_bin_override;
-	}
-}
-
 static int adreno_read_gpu_model_fuse(struct platform_device *pdev)
 {
 	struct nvmem_cell *cell = nvmem_cell_get(&pdev->dev, "gpu_model");
@@ -2054,13 +1998,20 @@ static void adreno_init_mal(struct adreno_device *adreno_dev)
 #if (KERNEL_VERSION(6, 17, 0) <= LINUX_VERSION_CODE)
 static int adreno_init_ubwc(struct adreno_device *adreno_dev)
 {
-	struct qcom_ubwc_cfg_data *cfg = qcom_ubwc_config_get_data();
+	const struct qcom_ubwc_cfg_data *cfg = qcom_ubwc_config_get_data();
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	/* Extract the UBWC major version from ubwc_enc_version[31:28].
-	 * If cfg is NULL, default to KGSL_UBWC_NONE.
-	 */
-	u32 ubwc_mode = cfg ? cfg->ubwc_enc_version >> 28 : KGSL_UBWC_NONE;
+	u32 ubwc_mode = KGSL_UBWC_NONE;
 	int ret = 0;
+
+	if (IS_ERR(cfg)) {
+		ret = PTR_ERR(cfg);
+		if (ret != -EOPNOTSUPP && ret != -EINVAL)
+			return ret;
+		cfg = NULL;
+	}
+
+	if (cfg)
+		ubwc_mode = cfg->ubwc_enc_version >> 28;
 
 	if (ubwc_mode != KGSL_UBWC_NONE) {
 		adreno_dev->ubwc_cfg_data = cfg;

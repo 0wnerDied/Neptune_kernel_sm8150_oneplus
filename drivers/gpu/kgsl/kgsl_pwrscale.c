@@ -906,11 +906,7 @@ static inline void kgsl_bus_governor_cleanup(void)
  */
 static void kgsl_pwrscale_governor_close(struct kgsl_device *device)
 {
-	struct kgsl_pwrscale *pwrscale;
-	struct kgsl_pwrctrl *pwr;
-
-	pwr = &device->pwrctrl;
-	pwrscale = &device->pwrscale;
+	struct kgsl_pwrscale *pwrscale = &device->pwrscale;
 
 	if (pwrscale->bus_devfreq) {
 		devfreq_remove_device(pwrscale->bus_devfreq);

@@ -928,10 +928,10 @@ struct adreno_device {
 	bool dcvs_profile_enabled;
 	/** @aqe_ctxt_record_sz: Size of the AQE section in preemption record in bytes */
 	u64 aqe_ctxt_record_sz;
-	/** @ubwc_cfg: Pointer to hold struct qcom_ubwc_cfg_data fetched from
+	/** @ubwc_cfg_data: UBWC configuration fetched from
 	 * qcom_ubwc_config_get_data() API
 	 */
-	void *ubwc_cfg_data;
+	const struct qcom_ubwc_cfg_data *ubwc_cfg_data;
 	/** @adreno_ubwc_props: Container of all UBWC props required to program NC_MODE_CNTL
 	 * registers
 	 */

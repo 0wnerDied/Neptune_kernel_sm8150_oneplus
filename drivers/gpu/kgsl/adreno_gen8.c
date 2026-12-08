@@ -819,34 +819,6 @@ static const struct gen8_pwrup_extlist gen8_2_0_pwrup_extlist[] = {
 	{ GEN8_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE, BIT(PIPE_BR) },
 };
 
-static const struct gen8_pwrup_extlist gen8_3_0_pwrup_extlist[] = {
-	{ GEN8_CP_PROTECT_CNTL_PIPE, BIT(PIPE_BR) | BIT(PIPE_BV) },
-	{ GEN8_CP_PROTECT_REG_PIPE + 15, BIT(PIPE_BR) | BIT(PIPE_BV) },
-	{ GEN8_GRAS_TSEFE_DBG_ECO_CNTL, BIT(PIPE_BV) | BIT(PIPE_BR)},
-	{ GEN8_GRAS_NC_MODE_CNTL, BIT(PIPE_BV) | BIT(PIPE_BR)},
-	{ GEN8_GRAS_DBG_ECO_CNTL, BIT(PIPE_BV) | BIT(PIPE_BR)},
-	{ GEN8_RB_CCU_CNTL, BIT(PIPE_BR)},
-	{ GEN8_RB_CCU_NC_MODE_CNTL, BIT(PIPE_BR)},
-	{ GEN8_RB_CMP_NC_MODE_CNTL, BIT(PIPE_BR)},
-	{ GEN8_RB_RESOLVE_PREFETCH_CNTL, BIT(PIPE_BR)},
-	{ GEN8_RB_CMP_DBG_ECO_CNTL, BIT(PIPE_BR)},
-	{ GEN8_RB_GC_GMEM_PROTECT, BIT(PIPE_BR)},
-	{ GEN8_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE, BIT(PIPE_BR)},
-	{ GEN8_VPC_FLATSHADE_MODE_CNTL, BIT(PIPE_BV) | BIT(PIPE_BR)},
-	{ GEN8_PC_CHICKEN_BITS_1, BIT(PIPE_BV) | BIT(PIPE_BR)},
-	{ GEN8_PC_CHICKEN_BITS_2, BIT(PIPE_BV) | BIT(PIPE_BR)},
-	{ GEN8_PC_CHICKEN_BITS_3, BIT(PIPE_BV) | BIT(PIPE_BR)},
-	{ GEN8_PC_CHICKEN_BITS_4, BIT(PIPE_BV) | BIT(PIPE_BR)},
-	{ GEN8_PC_AUTO_VERTEX_STRIDE, BIT(PIPE_BR) | BIT(PIPE_BV)},
-	{ GEN8_PC_VIS_STREAM_CNTL, BIT(PIPE_BR) | BIT(PIPE_BV)},
-	{ GEN8_PC_CONTEXT_SWITCH_STABILIZE_CNTL_1, BIT(PIPE_BR) | BIT(PIPE_BV)},
-	{ GEN8_VFD_CB_BV_THRESHOLD, BIT(PIPE_BV) | BIT(PIPE_BR)},
-	{ GEN8_VFD_CB_BR_THRESHOLD, BIT(PIPE_BV) | BIT(PIPE_BR)},
-	{ GEN8_VFD_CB_BUSY_REQ_CNT, BIT(PIPE_BV) | BIT(PIPE_BR)},
-	{ GEN8_VFD_CB_LP_REQ_CNT, BIT(PIPE_BV) | BIT(PIPE_BR)},
-	{ GEN8_VFD_DBG_ECO_CNTL, BIT(PIPE_BR) | BIT(PIPE_BV)},
-};
-
 /* Static powerup external list for gen8_11_0 */
 static const struct gen8_pwrup_extlist gen8_11_0_pwrup_extlist[] = {
 	{ GEN8_CP_HW_FAULT_STATUS_MASK_PIPE, BIT(PIPE_BR) | BIT(PIPE_BV) | BIT(PIPE_LPAC)
@@ -1233,7 +1205,7 @@ static void gen8_calc_ubwc_config_legacy(struct adreno_device *adreno_dev)
 #if (KERNEL_VERSION(6, 19, 0) <= LINUX_VERSION_CODE)
 static void gen8_calc_ubwc_config(struct adreno_device *adreno_dev)
 {
-	struct qcom_ubwc_cfg_data *cfg = (struct qcom_ubwc_cfg_data *)adreno_dev->ubwc_cfg_data;
+	const struct qcom_ubwc_cfg_data *cfg = adreno_dev->ubwc_cfg_data;
 	struct adreno_ubwc_props *ubwc_props = &adreno_dev->ubwc_props;
 	u32 enc_ver;
 
@@ -2574,7 +2546,7 @@ static void gen8_gpu_keepalive(struct adreno_device *adreno_dev,
 			GEN8_GMUCX_PWR_COL_KEEPALIVE, state);
 }
 
-bool gen8_hw_isidle(struct adreno_device *adreno_dev)
+static bool gen8_hw_isidle(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	u32 reg;
@@ -3294,7 +3266,7 @@ static void gen8_release_cp_semaphore(struct adreno_device *adreno_dev)
 	kgsl_regwrite(KGSL_DEVICE(adreno_dev), GEN8_CP_SEMAPHORE_REG_0, 0);
 }
 
-int gen8_perfcounter_remove(struct adreno_device *adreno_dev,
+static int gen8_perfcounter_remove(struct adreno_device *adreno_dev,
 			    struct adreno_perfcount_register *reg, u32 groupid)
 {
 	const struct adreno_perfcounters *counters = ADRENO_PERFCOUNTERS(adreno_dev);

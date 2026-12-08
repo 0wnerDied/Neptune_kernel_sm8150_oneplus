@@ -866,7 +866,7 @@ void kgsl_del_event_group(struct kgsl_device *device,
 void kgsl_add_event_group(struct kgsl_device *device,
 		struct kgsl_event_group *group,
 		struct kgsl_context *context, readtimestamp_func readtimestamp,
-		void *priv, const char *fmt, ...);
+		void *priv, const char *fmt, ...) __printf(6, 7);
 
 void kgsl_cancel_events_timestamp(struct kgsl_device *device,
 		struct kgsl_event_group *group, unsigned int timestamp);
