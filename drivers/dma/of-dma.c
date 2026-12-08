@@ -308,6 +308,33 @@ struct dma_chan *of_dma_request_slave_channel(struct device_node *np,
 EXPORT_SYMBOL_GPL(of_dma_request_slave_channel);
 
 /**
+ * of_dma_request_slave_channel_by_spec - Request an explicit DMA specifier
+ * @dma_spec: DMA controller node and controller-specific arguments
+ *
+ * The caller holds the node reference. The controller validates the
+ * arguments and acquires the channel using its usual OF translation.
+ *
+ * Return: An exclusive DMA channel or an error pointer.
+ */
+struct dma_chan *of_dma_request_slave_channel_by_spec(struct of_phandle_args *dma_spec)
+{
+	struct of_dma *ofdma;
+	struct dma_chan *chan;
+
+	if (!dma_spec->np)
+		return ERR_PTR(-EINVAL);
+
+	guard(mutex)(&of_dma_lock);
+	ofdma = of_dma_find_controller(dma_spec);
+	if (!ofdma)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	chan = ofdma->of_dma_xlate(dma_spec, ofdma);
+	return chan ?: ERR_PTR(-ENODEV);
+}
+EXPORT_SYMBOL_GPL(of_dma_request_slave_channel_by_spec);
+
+/**
  * of_dma_simple_xlate - Simple DMA engine translation function
  * @dma_spec:	pointer to DMA specifier as found in the device tree
  * @ofdma:	pointer to DMA controller data
