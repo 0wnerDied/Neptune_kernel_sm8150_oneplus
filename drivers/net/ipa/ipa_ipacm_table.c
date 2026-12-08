@@ -21,6 +21,7 @@
 #include "ipa_ipacm_nat.h"
 #include "ipa_ipacm_rule.h"
 #include "ipa_ipacm_table.h"
+#include "ipa_qmi.h"
 #include "ipa_table.h"
 
 #define IPA_IPACM_ROUTE_SLOTS		7
@@ -72,6 +73,17 @@ struct ipa_ipacm_table_dma {
 	size_t size;
 };
 
+struct ipa_ipacm_modem_rule {
+	struct ipa_ipacm_program *program;
+	u16 id;
+};
+
+struct ipa_ipacm_modem_bank {
+	DECLARE_BITMAP(ids, IPA_IPACM_RULE_ID_EXPLICIT_MAX + 1);
+	unsigned int count;
+	struct ipa_ipacm_modem_rule rules[];
+};
+
 struct ipa_ipacm_table_set;
 
 struct ipa_ipacm_table_group {
@@ -79,6 +91,8 @@ struct ipa_ipacm_table_group {
 	struct ipa_ipacm_table_set *set;
 	struct ipa_ipacm_table_dma active;
 	struct ipa_ipacm_table_dma next;
+	struct ipa_ipacm_modem_bank *modem_active;
+	struct ipa_ipacm_modem_bank *modem_next;
 	DECLARE_BITMAP(ids, IPA_IPACM_RULE_ID_EXPLICIT_MAX + 1);
 	char name[IPA_IPACM_NAME_MAX];
 	u32 references;
@@ -108,6 +122,7 @@ struct ipa_ipacm_table_entry {
 	u16 id;
 	bool editing;
 	bool permanent;
+	bool after_modem;
 };
 
 struct ipa_ipacm_table_edit {
@@ -175,6 +190,17 @@ static void ipa_ipacm_program_free(struct ipa *ipa, struct ipa_ipacm_program *pr
 	}
 }
 
+static void ipa_ipacm_modem_free(struct ipa *ipa, struct ipa_ipacm_modem_bank *bank)
+{
+	unsigned int i;
+
+	if (!bank)
+		return;
+	for (i = 0; i < bank->count; i++)
+		ipa_ipacm_program_free(ipa, bank->rules[i].program);
+	kfree(bank);
+}
+
 static void ipa_ipacm_entry_free(struct ipa *ipa, struct ipa_ipacm_table_entry *entry)
 {
 	struct ipa_ipacm_table_group *group = entry->group;
@@ -216,8 +242,13 @@ bool ipa_ipacm_table_exit(struct ipa *ipa)
 			ipa_ipacm_table_dma_free(ipa, &route->group[j].next);
 		}
 		for (j = 0; j < IPA_IPACM_FILTER_SLOTS; j++) {
-			ipa_ipacm_table_dma_free(ipa, &filter->group[j].active);
-			ipa_ipacm_table_dma_free(ipa, &filter->group[j].next);
+			struct ipa_ipacm_table_group *group = &filter->group[j];
+
+			ipa_ipacm_table_dma_free(ipa, &group->active);
+			ipa_ipacm_table_dma_free(ipa, &group->next);
+			ipa_ipacm_modem_free(ipa, group->modem_active);
+			if (group->modem_active != group->modem_next)
+				ipa_ipacm_modem_free(ipa, group->modem_next);
 		}
 		ipa_ipacm_table_dma_free(ipa, &route->pointers);
 		ipa_ipacm_table_dma_free(ipa, &filter->pointers);
@@ -279,13 +310,19 @@ ipa_ipacm_entry_add(struct ipa_ipacm_tables *tables, struct ipa_ipacm_table_grou
 		    struct ipa_ipacm_program *program, struct list_head *after, unsigned int id)
 {
 	struct ipa_ipacm_table_entry *entry __free(kfree) = NULL;
+	DECLARE_BITMAP(ids, IPA_IPACM_RULE_ID_EXPLICIT_MAX + 1);
 	int ret;
 
+	if (group->modem_next)
+		bitmap_or(ids, group->ids, group->modem_next->ids, IPA_IPACM_RULE_ID_EXPLICIT_MAX + 1);
+	else
+		bitmap_copy(ids, group->ids, IPA_IPACM_RULE_ID_EXPLICIT_MAX + 1);
+
 	if (id) {
-		if (id > IPA_IPACM_RULE_ID_EXPLICIT_MAX || test_bit(id, group->ids))
+		if (id > IPA_IPACM_RULE_ID_EXPLICIT_MAX || test_bit(id, ids))
 			return ERR_PTR(-EINVAL);
 	} else {
-		id = find_next_zero_bit(group->ids, IPA_IPACM_RULE_ID_MAX + 1, 1);
+		id = find_next_zero_bit(ids, IPA_IPACM_RULE_ID_MAX + 1, 1);
 		if (id > IPA_IPACM_RULE_ID_MAX)
 			return ERR_PTR(-ENOSPC);
 	}
@@ -368,6 +405,8 @@ static bool ipa_ipacm_group_dirty(struct ipa_ipacm_table_group *group)
 {
 	const struct ipa_ipacm_table_entry *entry;
 
+	if (group->modem_active != group->modem_next)
+		return true;
 	list_for_each_entry(entry, &group->rules, list)
 		if (!entry->next || entry->next != entry->active)
 			return true;
@@ -375,12 +414,28 @@ static bool ipa_ipacm_group_dirty(struct ipa_ipacm_table_group *group)
 	return false;
 }
 
+static u8 *ipa_ipacm_emit_rule(const struct ipa_ipacm_program *program, u16 id,
+			      unsigned int *priority, u8 *data)
+{
+	u64 header = get_unaligned_le64(program->data);
+
+	header |= FIELD_PREP(IPA_IPACM_RULE_ID, id);
+	if (!program->max_priority)
+		header |= FIELD_PREP(IPA_IPACM_RULE_PRIORITY, (*priority)++);
+	put_unaligned_le64(header, data);
+	memcpy(data + sizeof(header), program->data + sizeof(header), program->size - sizeof(header));
+
+	return data + program->size;
+}
+
 static int ipa_ipacm_group_prepare(struct ipa *ipa, struct ipa_ipacm_table_group *group)
 {
+	const struct ipa_ipacm_modem_bank *modem = group->modem_next;
 	const struct ipa_ipacm_table_entry *entry;
 	unsigned int priority = 1;
 	size_t size = 0;
 	u8 *data;
+	unsigned int i;
 	int ret;
 
 	list_for_each_entry(entry, &group->rules, list) {
@@ -390,6 +445,14 @@ static int ipa_ipacm_group_prepare(struct ipa *ipa, struct ipa_ipacm_table_group
 		if (entry->next)
 			size += entry->next->size;
 	}
+	if (modem)
+		for (i = 0; i < modem->count; i++) {
+			const struct ipa_ipacm_program *program = modem->rules[i].program;
+
+			if (modem != group->modem_active && program->nat && !ipa_ipacm_nat_ready(ipa))
+				return -EAGAIN;
+			size += program->size;
+		}
 	if (!size)
 		return 0;
 
@@ -401,21 +464,16 @@ static int ipa_ipacm_group_prepare(struct ipa *ipa, struct ipa_ipacm_table_group
 	data = group->next.addr;
 	memset(data, 0, size);
 
-	list_for_each_entry(entry, &group->rules, list) {
-		const struct ipa_ipacm_program *program = entry->next;
-		u64 header;
-
-		if (!program)
-			continue;
-		header = get_unaligned_le64(program->data);
-		header |= FIELD_PREP(IPA_IPACM_RULE_ID, entry->id);
-		if (!program->max_priority)
-			header |= FIELD_PREP(IPA_IPACM_RULE_PRIORITY, priority++);
-		put_unaligned_le64(header, data);
-		memcpy(data + sizeof(header), program->data + sizeof(header),
-		       program->size - sizeof(header));
-		data += program->size;
-	}
+	list_for_each_entry(entry, &group->rules, list)
+		if (entry->next && !entry->after_modem)
+			data = ipa_ipacm_emit_rule(entry->next, entry->id, &priority, data);
+	if (modem)
+		for (i = 0; i < modem->count; i++)
+			data = ipa_ipacm_emit_rule(modem->rules[i].program, modem->rules[i].id,
+						   &priority, data);
+	list_for_each_entry(entry, &group->rules, list)
+		if (entry->next && entry->after_modem)
+			data = ipa_ipacm_emit_rule(entry->next, entry->id, &priority, data);
 
 	return 0;
 }
@@ -428,6 +486,10 @@ static void ipa_ipacm_group_activate(struct ipa *ipa, struct ipa_ipacm_table_gro
 	group->active = group->next;
 	group->next = (struct ipa_ipacm_table_dma) {};
 	group->published |= !!group->active.addr;
+	if (group->modem_active != group->modem_next) {
+		ipa_ipacm_modem_free(ipa, group->modem_active);
+		group->modem_active = group->modem_next;
+	}
 
 	list_for_each_entry_safe(entry, next, &group->rules, list) {
 		if (!entry->next) {
@@ -692,6 +754,7 @@ static int ipa_ipacm_filter_route(struct ipa *ipa, u32 ip,
 	unsigned int first = ipa->modem_route_count;
 	struct ipa_ipacm_table_group *group;
 	u32 index;
+	int ret;
 
 	if (rule->action == IPA_IPACM_FILTER_EXCEPTION)
 		return 0;
@@ -710,6 +773,16 @@ static int ipa_ipacm_filter_route(struct ipa *ipa, u32 ip,
 		index = first + slot;
 	}
 	group = &ipa->ipacm_tables->route[ip].group[index - first];
+	if (!group->active.addr && index - first < IPA_IPACM_DEFAULT_ROUTE_SLOTS) {
+		const char *name = index == first ? IPA_IPACM_DEFAULT_ROUTE : IPA_IPACM_DEFAULT_WAN_ROUTE;
+
+		group = ipa_ipacm_route_group(ipa, ip, name, false);
+		if (IS_ERR(group))
+			return PTR_ERR(group);
+		ret = ipa_ipacm_publish(ipa, false, BIT(ip));
+		if (ret)
+			return ret;
+	}
 
 	return group->active.addr ? index : -ENOENT;
 }
@@ -771,6 +844,89 @@ static struct ipa_ipacm_program *ipa_ipacm_filter_compile(struct ipa *ipa, u32 i
 	put_unaligned_le64(header, program->data);
 
 	return no_free_ptr(program);
+}
+
+static int ipa_ipacm_modem_rule_compile(struct ipa *ipa, struct ipa_ipacm_table_group *group,
+					struct ipa_ipacm_modem_bank *bank,
+					const struct ipa_ipacm_ext_prop *prop)
+{
+	struct ipa_ipacm_filter_rule rule = {
+		.action = prop->action,
+		.route_index = prop->route_index,
+		.eq = prop->eq,
+		.retain_header = 1,
+		.use_eq = 1,
+		.hashable = prop->hashable,
+	};
+	struct ipa_ipacm_program *program;
+	unsigned int id = prop->rule_id;
+
+	if (id > IPA_IPACM_RULE_ID_EXPLICIT_MAX || test_bit(id, group->ids) || test_bit(id, bank->ids))
+		return -EINVAL;
+
+	program = ipa_ipacm_filter_compile(ipa, prop->ip, &rule);
+	if (IS_ERR(program))
+		return PTR_ERR(program);
+	bank->rules[bank->count++] = (struct ipa_ipacm_modem_rule) {
+		.program = program,
+		.id = id,
+	};
+	__set_bit(id, bank->ids);
+
+	return 0;
+}
+
+int ipa_ipacm_table_modem(struct ipa *ipa, const struct ipa_ipacm_ext_prop *rules, u32 count)
+{
+	struct ipa_ipacm_modem_bank *bank[IPA_IPACM_FAMILY_COUNT] = {};
+	unsigned int num[IPA_IPACM_FAMILY_COUNT] = {};
+	struct ipa_ipacm_table_group *group[IPA_IPACM_FAMILY_COUNT];
+	unsigned int i;
+	int ret;
+
+	if (count > IPA_IPACM_RULE_ID_EXPLICIT_MAX || (!rules && count))
+		return -EINVAL;
+	ret = ipa_ipacm_table_init(ipa);
+	if (ret)
+		return ret;
+	if (ipa->ipacm_tables->faulted)
+		return -EIO;
+
+	for (i = 0; i < count; i++) {
+		if (rules[i].ip >= IPA_IPACM_FAMILY_COUNT)
+			return -EINVAL;
+		num[rules[i].ip]++;
+	}
+	for (i = 0; i < IPA_IPACM_FAMILY_COUNT; i++) {
+		group[i] = &ipa->ipacm_tables->filter[i].group[1];
+		if (!num[i])
+			continue;
+		bank[i] = kzalloc_flex(*bank[i], rules, num[i]);
+		if (!bank[i]) {
+			ret = -ENOMEM;
+			goto discard;
+		}
+	}
+	for (i = 0; i < count; i++) {
+		u32 ip = rules[i].ip;
+
+		ret = ipa_ipacm_modem_rule_compile(ipa, group[ip], bank[ip], &rules[i]);
+		if (ret)
+			goto discard;
+	}
+
+	for (i = 0; i < IPA_IPACM_FAMILY_COUNT; i++)
+		group[i]->modem_next = bank[i];
+	ret = ipa_ipacm_publish(ipa, true, GENMASK(IPA_IPACM_FAMILY_COUNT - 1, 0));
+	if (!ret || ipa->ipacm_tables->faulted)
+		return ret;
+
+	for (i = 0; i < IPA_IPACM_FAMILY_COUNT; i++)
+		group[i]->modem_next = group[i]->modem_active;
+discard:
+	for (i = 0; i < IPA_IPACM_FAMILY_COUNT; i++)
+		ipa_ipacm_modem_free(ipa, bank[i]);
+	return ret;
 }
 
 static struct ipa_ipacm_table_group *
@@ -905,6 +1061,8 @@ static int ipa_ipacm_filter_add(struct ipa *ipa, u32 ip, struct ipa_ipacm_table_
 		ipa_ipacm_program_free(ipa, program);
 		return PTR_ERR(entry);
 	}
+	entry->after_modem = *position ? list_entry(*position, struct ipa_ipacm_table_entry,
+						   list)->after_modem : request->at_rear;
 	if (*position)
 		*position = &entry->list;
 

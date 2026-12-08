@@ -18,7 +18,7 @@
 #define IPA_IPACM_RMNET_METADATA_MASK	GENMASK(31, 24)
 #define IPA_IPACM_RMNET_METADATA_SHIFT	24
 
-static bool ipa_ipacm_rmnet_mux(struct ipa *ipa, const char *name, u8 *mux_id)
+bool ipa_ipacm_rmnet_mux(struct ipa *ipa, const char *name, u8 *mux_id)
 {
 	const struct net_device *modem = READ_ONCE(ipa->modem_netdev);
 	const struct net_device *dev;

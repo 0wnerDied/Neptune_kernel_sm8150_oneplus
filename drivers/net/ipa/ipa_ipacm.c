@@ -25,6 +25,7 @@
 #include "ipa_ipacm_rmnet.h"
 #include "ipa_ipacm_rule.h"
 #include "ipa_ipacm_table.h"
+#include "ipa_qmi.h"
 
 #define IPA_IPACM_HW_V4_1	15
 #define IPA_IPACM_EVENT_LIMIT	128
@@ -86,6 +87,19 @@ static struct ipa_ipacm *ipa_ipacm_get(struct device *dev)
 		return NULL;
 
 	return ctx;
+}
+
+int ipa_ipacm_install_modem_rules(struct ipa *ipa, const struct ipa_ipacm_ext_prop *rules, u32 count)
+{
+	struct ipa_ipacm *ctx __free(ipa_ipacm_put) = ipa_ipacm_get(ipa->dev);
+
+	if (!ctx)
+		return -ENODEV;
+	guard(mutex)(&ctx->lock);
+	if (ctx->ipa != ipa)
+		return -ENODEV;
+
+	return ipa_ipacm_table_modem(ipa, rules, count);
 }
 
 static struct ipa_ipacm_interface *ipa_ipacm_find(struct ipa_ipacm *ctx, const char *name)
@@ -353,6 +367,7 @@ static long ipa_ipacm_query_interface(struct ipa_ipacm *ctx, void __user *arg)
 			ret = ipa_ipacm_rmnet_query(ctx->ipa, &query);
 			if (ret)
 				return ret;
+			query.ext_count = ipa_qmi_ipacm_ext_count(ctx->ipa);
 		}
 	}
 	return copy_to_user(arg, &query, sizeof(query)) ? -EFAULT : 0;
@@ -381,6 +396,24 @@ static long ipa_ipacm_query_props(struct ipa_ipacm *ctx, void __user *arg, bool 
 	props = tx ? (const void *)iface->tx : iface->rx;
 	size = tx ? sizeof(iface->tx) : sizeof(iface->rx);
 	return copy_to_user(arg + sizeof(query), props, size) ? -EFAULT : 0;
+}
+
+static int ipa_ipacm_query_ext(struct ipa_ipacm *ctx, void __user *arg)
+{
+	char name[IPA_IPACM_NAME_MAX];
+	u8 mux_id;
+
+	if (copy_from_user(name, arg, sizeof(name)))
+		return -EFAULT;
+	if (!memchr(name, '\0', sizeof(name)))
+		return -EINVAL;
+	guard(mutex)(&ctx->lock);
+	if (!ctx->ipa)
+		return -ENODEV;
+	if (!ipa_ipacm_rmnet_mux(ctx->ipa, name, &mux_id))
+		return -ENOENT;
+
+	return ipa_qmi_ipacm_query_ext(ctx->ipa, arg, mux_id);
 }
 
 const struct ipa_endpoint *ipa_ipacm_client_endpoint(struct ipa *ipa, unsigned long client)
@@ -466,6 +499,8 @@ static long ipa_ipacm_ioctl_arg(struct file *file, unsigned int cmd, void __user
 		case IPA_IPACM_QUERY_TX:
 		case IPA_IPACM_QUERY_RX:
 			return ipa_ipacm_query_props(ctx, arg, _IOC_NR(cmd) == IPA_IPACM_QUERY_TX);
+		case IPA_IPACM_QUERY_EXT:
+			return ipa_ipacm_query_ext(ctx, arg);
 		}
 	}
 	if (!(file->f_mode & FMODE_WRITE))
