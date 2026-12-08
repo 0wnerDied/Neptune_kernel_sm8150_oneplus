@@ -192,20 +192,21 @@ static char *icnss_driver_event_to_str(enum icnss_driver_event_type type)
 	return "UNKNOWN";
 };
 
-int icnss_driver_event_post(enum icnss_driver_event_type type,
-				   u32 flags, void *data)
+int icnss_driver_event_post(struct icnss_priv *priv,
+			    enum icnss_driver_event_type type,
+			    u32 flags, void *data)
 {
 	struct icnss_driver_event *event;
 	unsigned long irq_flags;
 	gfp_t gfp = GFP_KERNEL;
 	int ret = 0;
 
-	if (!penv)
+	if (!priv)
 		return -ENODEV;
 
 	icnss_pr_dbg("Posting event: %s(%d), %s, flags: 0x%x, state: 0x%lx\n",
 		     icnss_driver_event_to_str(type), type, current->comm,
-		     flags, penv->state);
+		     flags, priv->state);
 
 	if ((unsigned int)type >= ICNSS_DRIVER_EVENT_MAX) {
 		icnss_pr_err("Invalid Event type: %d, can't post", type);
@@ -219,7 +220,7 @@ int icnss_driver_event_post(enum icnss_driver_event_type type,
 	if (event == NULL)
 		return -ENOMEM;
 
-	icnss_pm_stay_awake(penv);
+	icnss_pm_stay_awake(priv);
 
 	event->type = type;
 	event->data = data;
@@ -227,12 +228,12 @@ int icnss_driver_event_post(enum icnss_driver_event_type type,
 	event->ret = ICNSS_EVENT_PENDING;
 	event->sync = !!(flags & ICNSS_EVENT_SYNC);
 
-	spin_lock_irqsave(&penv->event_lock, irq_flags);
-	list_add_tail(&event->list, &penv->event_list);
-	spin_unlock_irqrestore(&penv->event_lock, irq_flags);
+	spin_lock_irqsave(&priv->event_lock, irq_flags);
+	list_add_tail(&event->list, &priv->event_list);
+	spin_unlock_irqrestore(&priv->event_lock, irq_flags);
 
-	penv->stats.events[type].posted++;
-	queue_work(penv->event_wq, &penv->event_work);
+	priv->stats.events[type].posted++;
+	queue_work(priv->event_wq, &priv->event_work);
 
 	if (!(flags & ICNSS_EVENT_SYNC))
 		return 0;
@@ -243,16 +244,16 @@ int icnss_driver_event_post(enum icnss_driver_event_type type,
 		ret = wait_for_completion_interruptible(&event->complete);
 
 	icnss_pr_dbg("Completed event: %s(%d), state: 0x%lx, ret: %d/%d\n",
-		     icnss_driver_event_to_str(type), type, penv->state, ret,
+		     icnss_driver_event_to_str(type), type, priv->state, ret,
 		     event->ret);
 
-	spin_lock_irqsave(&penv->event_lock, irq_flags);
+	spin_lock_irqsave(&priv->event_lock, irq_flags);
 	if (ret == -ERESTARTSYS && event->ret == ICNSS_EVENT_PENDING) {
 		event->sync = false;
-		spin_unlock_irqrestore(&penv->event_lock, irq_flags);
+		spin_unlock_irqrestore(&priv->event_lock, irq_flags);
 		return -EINTR;
 	}
-	spin_unlock_irqrestore(&penv->event_lock, irq_flags);
+	spin_unlock_irqrestore(&priv->event_lock, irq_flags);
 
 	ret = event->ret;
 	kfree(event);
@@ -597,7 +598,7 @@ static irqreturn_t fw_crash_indication_handler(int irq, void *ctx)
 		}
 	}
 
-	icnss_driver_event_post(ICNSS_DRIVER_EVENT_FW_EARLY_CRASH_IND,
+	icnss_driver_event_post(priv, ICNSS_DRIVER_EVENT_FW_EARLY_CRASH_IND,
 				0, NULL);
 
 	return IRQ_HANDLED;
@@ -656,42 +657,37 @@ int icnss_call_driver_uevent(struct icnss_priv *priv,
 }
 
 
-static int icnss_driver_event_server_arrive(void *data)
+static int icnss_driver_event_server_arrive(struct icnss_priv *priv, void *data)
 {
 	int ret = 0;
 	bool ignore_assert = false;
 
-	if (!penv) {
-		kfree(data);
-		return -ENODEV;
-	}
-
-	if (test_bit(ICNSS_MODEM_SHUTDOWN, &penv->state)) {
+	if (test_bit(ICNSS_MODEM_SHUTDOWN, &priv->state)) {
 		icnss_pr_dbg("WLFW server arrive: Modem is down");
 		kfree(data);
 		return -EINVAL;
 	}
 
-	set_bit(ICNSS_WLFW_EXISTS, &penv->state);
-	clear_bit(ICNSS_FW_DOWN, &penv->state);
+	set_bit(ICNSS_WLFW_EXISTS, &priv->state);
+	clear_bit(ICNSS_FW_DOWN, &priv->state);
 	icnss_ignore_fw_timeout(false);
 
-	if (test_bit(ICNSS_WLFW_CONNECTED, &penv->state)) {
+	if (test_bit(ICNSS_WLFW_CONNECTED, &priv->state)) {
 		icnss_pr_err("QMI Server already in Connected State\n");
 		ICNSS_ASSERT(0);
 	}
 
-	ret = icnss_connect_to_fw_server(penv, data);
+	ret = icnss_connect_to_fw_server(priv, data);
 	if (ret)
 		goto fail;
 
-	set_bit(ICNSS_WLFW_CONNECTED, &penv->state);
+	set_bit(ICNSS_WLFW_CONNECTED, &priv->state);
 
-	ret = icnss_hw_power_on(penv);
+	ret = icnss_hw_power_on(priv);
 	if (ret)
 		goto clear_server;
 
-	ret = wlfw_ind_register_send_sync_msg(penv);
+	ret = wlfw_ind_register_send_sync_msg(priv);
 	if (ret < 0) {
 		if (ret == -EALREADY) {
 			ret = 0;
@@ -701,70 +697,67 @@ static int icnss_driver_event_server_arrive(void *data)
 		goto err_power_on;
 	}
 
-	if (!penv->msa_va) {
+	if (!priv->msa_va) {
 		icnss_pr_err("Invalid MSA address\n");
 		ret = -EINVAL;
 		goto err_power_on;
 	}
 
-	ret = wlfw_msa_mem_info_send_sync_msg(penv);
+	ret = wlfw_msa_mem_info_send_sync_msg(priv);
 	if (ret < 0) {
 		ignore_assert = true;
 		goto err_power_on;
 	}
 
-	if (!test_bit(ICNSS_MSA0_ASSIGNED, &penv->state)) {
-		ret = icnss_assign_msa_perm_all(penv,
+	if (!test_bit(ICNSS_MSA0_ASSIGNED, &priv->state)) {
+		ret = icnss_assign_msa_perm_all(priv,
 				ICNSS_MSA_PERM_WLAN_HW_RW);
 		if (ret < 0)
 			goto err_power_on;
-		set_bit(ICNSS_MSA0_ASSIGNED, &penv->state);
+		set_bit(ICNSS_MSA0_ASSIGNED, &priv->state);
 	}
 
-	ret = wlfw_msa_ready_send_sync_msg(penv);
+	ret = wlfw_msa_ready_send_sync_msg(priv);
 	if (ret < 0) {
 		ignore_assert = true;
 		goto err_setup_msa;
 	}
 
-	ret = wlfw_cap_send_sync_msg(penv);
+	ret = wlfw_cap_send_sync_msg(priv);
 	if (ret < 0) {
 		ignore_assert = true;
 		goto err_setup_msa;
 	}
 
-	wlfw_dynamic_feature_mask_send_sync_msg(penv,
+	wlfw_dynamic_feature_mask_send_sync_msg(priv,
 						dynamic_feature_mask);
 
-	icnss_register_fw_irq(penv, &penv->fw_error_fatal_irq, "fw-error-fatal",
+	icnss_register_fw_irq(priv, &priv->fw_error_fatal_irq, "fw-error-fatal",
 			      "qcom,smp2p-force-fatal-error", fw_error_fatal_handler);
-	icnss_register_fw_irq(penv, &penv->fw_early_crash_irq, "fw-early-crash",
+	icnss_register_fw_irq(priv, &priv->fw_early_crash_irq, "fw-early-crash",
 			      "qcom,smp2p-early-crash-ind",
 			      fw_crash_indication_handler);
 
 	return ret;
 
 err_setup_msa:
-	icnss_assign_msa_perm_all(penv, ICNSS_MSA_PERM_HLOS_ALL);
-	clear_bit(ICNSS_MSA0_ASSIGNED, &penv->state);
+	icnss_assign_msa_perm_all(priv, ICNSS_MSA_PERM_HLOS_ALL);
+	clear_bit(ICNSS_MSA0_ASSIGNED, &priv->state);
 err_power_on:
-	icnss_hw_power_off(penv);
+	icnss_hw_power_off(priv);
 clear_server:
-	icnss_clear_server(penv);
+	icnss_clear_server(priv);
 fail:
 	ICNSS_ASSERT(ignore_assert);
 qmi_registered:
 	return ret;
 }
 
-static int icnss_driver_event_server_exit(void *data)
+static int icnss_driver_event_server_exit(struct icnss_priv *priv)
 {
-	if (!penv)
-		return -ENODEV;
+	icnss_pr_info("WLAN FW Service Disconnected: 0x%lx\n", priv->state);
 
-	icnss_pr_info("WLAN FW Service Disconnected: 0x%lx\n", penv->state);
-
-	icnss_clear_server(penv);
+	icnss_clear_server(priv);
 
 
 	return 0;
@@ -819,13 +812,13 @@ static int icnss_call_driver_shutdown(struct icnss_priv *priv)
 	if (!priv->ops || !priv->ops->shutdown)
 		goto out;
 
-	if (test_bit(ICNSS_SHUTDOWN_DONE, &penv->state))
+	if (test_bit(ICNSS_SHUTDOWN_DONE, &priv->state))
 		goto out;
 
 	icnss_pr_dbg("Calling driver shutdown state: 0x%lx\n", priv->state);
 
 	priv->ops->shutdown(&priv->pdev->dev);
-	set_bit(ICNSS_SHUTDOWN_DONE, &penv->state);
+	set_bit(ICNSS_SHUTDOWN_DONE, &priv->state);
 
 out:
 	return 0;
@@ -878,7 +871,7 @@ static int icnss_pd_restart_complete(struct icnss_priv *priv)
 	}
 
 	icnss_block_shutdown(false);
-	clear_bit(ICNSS_SHUTDOWN_DONE, &penv->state);
+	clear_bit(ICNSS_SHUTDOWN_DONE, &priv->state);
 	return 0;
 
 call_probe:
@@ -892,30 +885,27 @@ out:
 }
 
 
-static int icnss_driver_event_fw_ready_ind(void *data)
+static int icnss_driver_event_fw_ready_ind(struct icnss_priv *priv)
 {
 	int ret = 0;
 
-	if (!penv)
-		return -ENODEV;
+	set_bit(ICNSS_FW_READY, &priv->state);
+	clear_bit(ICNSS_MODE_ON, &priv->state);
 
-	set_bit(ICNSS_FW_READY, &penv->state);
-	clear_bit(ICNSS_MODE_ON, &penv->state);
+	icnss_pr_info("WLAN FW is ready: 0x%lx\n", priv->state);
 
-	icnss_pr_info("WLAN FW is ready: 0x%lx\n", penv->state);
+	icnss_hw_power_off(priv);
 
-	icnss_hw_power_off(penv);
-
-	if (!penv->pdev) {
+	if (!priv->pdev) {
 		icnss_pr_err("Device is not ready\n");
 		ret = -ENODEV;
 		goto out;
 	}
 
-	if (test_bit(ICNSS_PD_RESTART, &penv->state))
-		ret = icnss_pd_restart_complete(penv);
+	if (test_bit(ICNSS_PD_RESTART, &priv->state))
+		ret = icnss_pd_restart_complete(priv);
 	else
-		ret = icnss_call_driver_probe(penv);
+		ret = icnss_call_driver_probe(priv);
 
 out:
 	return ret;
@@ -1150,32 +1140,33 @@ static int icnss_driver_event_idle_restart(void *data)
 
 static void icnss_driver_event_work(struct work_struct *work)
 {
+	struct icnss_priv *priv = container_of(work, struct icnss_priv, event_work);
 	struct icnss_driver_event *event;
 	unsigned long flags;
 	int ret;
 
-	spin_lock_irqsave(&penv->event_lock, flags);
+	spin_lock_irqsave(&priv->event_lock, flags);
 
-	while (!list_empty(&penv->event_list)) {
-		event = list_first_entry(&penv->event_list,
+	while (!list_empty(&priv->event_list)) {
+		event = list_first_entry(&priv->event_list,
 					 struct icnss_driver_event, list);
 		list_del(&event->list);
-		spin_unlock_irqrestore(&penv->event_lock, flags);
+		spin_unlock_irqrestore(&priv->event_lock, flags);
 
 		icnss_pr_dbg("Processing event: %s%s(%d), state: 0x%lx\n",
 			     icnss_driver_event_to_str(event->type),
 			     event->sync ? "-sync" : "", event->type,
-			     penv->state);
+			     priv->state);
 
 		switch (event->type) {
 		case ICNSS_DRIVER_EVENT_SERVER_ARRIVE:
-			ret = icnss_driver_event_server_arrive(event->data);
+			ret = icnss_driver_event_server_arrive(priv, event->data);
 			break;
 		case ICNSS_DRIVER_EVENT_SERVER_EXIT:
-			ret = icnss_driver_event_server_exit(event->data);
+			ret = icnss_driver_event_server_exit(priv);
 			break;
 		case ICNSS_DRIVER_EVENT_FW_READY_IND:
-			ret = icnss_driver_event_fw_ready_ind(event->data);
+			ret = icnss_driver_event_fw_ready_ind(priv);
 			break;
 		case ICNSS_DRIVER_EVENT_REGISTER_DRIVER:
 			ret = icnss_driver_event_register_driver(event->data);
@@ -1184,11 +1175,11 @@ static void icnss_driver_event_work(struct work_struct *work)
 			ret = icnss_driver_event_unregister_driver(event->data);
 			break;
 		case ICNSS_DRIVER_EVENT_PD_SERVICE_DOWN:
-			ret = icnss_driver_event_pd_service_down(penv,
+			ret = icnss_driver_event_pd_service_down(priv,
 								 event->data);
 			break;
 		case ICNSS_DRIVER_EVENT_FW_EARLY_CRASH_IND:
-			ret = icnss_driver_event_early_crash_ind(penv,
+			ret = icnss_driver_event_early_crash_ind(priv,
 								 event->data);
 			break;
 		case ICNSS_DRIVER_EVENT_IDLE_SHUTDOWN:
@@ -1204,27 +1195,27 @@ static void icnss_driver_event_work(struct work_struct *work)
 		}
 
 		if ((unsigned int)event->type < ICNSS_DRIVER_EVENT_MAX)
-			penv->stats.events[event->type].processed++;
+			priv->stats.events[event->type].processed++;
 
 		icnss_pr_dbg("Event Processed: %s%s(%d), ret: %d, state: 0x%lx\n",
 			     icnss_driver_event_to_str(event->type),
 			     event->sync ? "-sync" : "", event->type, ret,
-			     penv->state);
+			     priv->state);
 
-		icnss_pm_relax(penv);
-		spin_lock_irqsave(&penv->event_lock, flags);
+		icnss_pm_relax(priv);
+		spin_lock_irqsave(&priv->event_lock, flags);
 		if (event->sync) {
 			event->ret = ret;
 			complete(&event->complete);
 			continue;
 		}
-		spin_unlock_irqrestore(&penv->event_lock, flags);
+		spin_unlock_irqrestore(&priv->event_lock, flags);
 
 		kfree(event);
 
-		spin_lock_irqsave(&penv->event_lock, flags);
+		spin_lock_irqsave(&priv->event_lock, flags);
 	}
-	spin_unlock_irqrestore(&penv->event_lock, flags);
+	spin_unlock_irqrestore(&priv->event_lock, flags);
 }
 
 static int icnss_msa0_ramdump(struct icnss_priv *priv)
@@ -1357,7 +1348,7 @@ static int icnss_modem_notifier_nb(struct notifier_block *nb,
 					 ICNSS_UEVENT_FW_DOWN,
 					 &fw_down_data);
 
-	icnss_driver_event_post(ICNSS_DRIVER_EVENT_PD_SERVICE_DOWN,
+	icnss_driver_event_post(priv, ICNSS_DRIVER_EVENT_PD_SERVICE_DOWN,
 				ICNSS_EVENT_SYNC, event_data);
 
 	return NOTIFY_OK;
@@ -1451,7 +1442,7 @@ static void icnss_pdr_notify_status(int state, char *path, void *data)
 	}
 
 	/* The native PDR service sends its ACK after this callback returns. */
-	ret = icnss_driver_event_post(ICNSS_DRIVER_EVENT_PD_SERVICE_DOWN,
+	ret = icnss_driver_event_post(priv, ICNSS_DRIVER_EVENT_PD_SERVICE_DOWN,
 				      ICNSS_EVENT_SYNC_UNINTERRUPTIBLE, event);
 	if (ret)
 		kfree(event);
@@ -1518,7 +1509,7 @@ int __icnss_register_driver(struct icnss_driver_ops *ops,
 		goto out;
 	}
 
-	ret = icnss_driver_event_post(ICNSS_DRIVER_EVENT_REGISTER_DRIVER,
+	ret = icnss_driver_event_post(penv, ICNSS_DRIVER_EVENT_REGISTER_DRIVER,
 				      0, ops);
 
 	if (ret == -EINTR)
@@ -1546,7 +1537,7 @@ int icnss_unregister_driver(struct icnss_driver_ops *ops)
 		goto out;
 	}
 
-	ret = icnss_driver_event_post(ICNSS_DRIVER_EVENT_UNREGISTER_DRIVER,
+	ret = icnss_driver_event_post(penv, ICNSS_DRIVER_EVENT_UNREGISTER_DRIVER,
 				      ICNSS_EVENT_SYNC_UNINTERRUPTIBLE, NULL);
 out:
 	return ret;
@@ -1959,7 +1950,7 @@ int icnss_idle_shutdown(struct device *dev)
 		return -EBUSY;
 	}
 
-	return icnss_driver_event_post(ICNSS_DRIVER_EVENT_IDLE_SHUTDOWN,
+	return icnss_driver_event_post(priv, ICNSS_DRIVER_EVENT_IDLE_SHUTDOWN,
 					ICNSS_EVENT_SYNC_UNINTERRUPTIBLE, NULL);
 }
 EXPORT_SYMBOL(icnss_idle_shutdown);
@@ -1980,7 +1971,7 @@ int icnss_idle_restart(struct device *dev)
 		return -EBUSY;
 	}
 
-	return icnss_driver_event_post(ICNSS_DRIVER_EVENT_IDLE_RESTART,
+	return icnss_driver_event_post(priv, ICNSS_DRIVER_EVENT_IDLE_RESTART,
 					ICNSS_EVENT_SYNC_UNINTERRUPTIBLE, NULL);
 }
 EXPORT_SYMBOL(icnss_idle_restart);
@@ -2993,6 +2984,7 @@ static int icnss_probe(struct platform_device *pdev)
 
 	INIT_WORK(&priv->event_work, icnss_driver_event_work);
 	INIT_LIST_HEAD(&priv->event_list);
+	init_completion(&priv->unblock_shutdown);
 
 	ret = device_init_wakeup(dev, true);
 	if (ret) {
@@ -3000,6 +2992,7 @@ static int icnss_probe(struct platform_device *pdev)
 		goto out_destroy_wq;
 	}
 
+	/* QRTR can report a server before this probe returns. */
 	ret = icnss_register_fw_service(priv);
 	if (ret < 0) {
 		icnss_pr_err("fw service registration failed: %d\n", ret);
@@ -3012,8 +3005,6 @@ static int icnss_probe(struct platform_device *pdev)
 
 	penv = priv;
 
-	init_completion(&priv->unblock_shutdown);
-
 	ret = icnss_enable_recovery(priv);
 	if (ret)
 		dev_warn(dev, "could not enable WLAN recovery: %d\n", ret);
@@ -3023,7 +3014,9 @@ static int icnss_probe(struct platform_device *pdev)
 	return 0;
 
 out_disable_wakeup:
+	destroy_workqueue(priv->event_wq);
 	device_init_wakeup(dev, false);
+	goto out;
 out_destroy_wq:
 	destroy_workqueue(priv->event_wq);
 out:

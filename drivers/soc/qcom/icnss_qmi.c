@@ -1030,13 +1030,15 @@ static void icnss_handle_rejuvenate(struct icnss_priv *priv)
 
 	icnss_call_driver_uevent(priv, ICNSS_UEVENT_FW_DOWN,
 				 &fw_down_data);
-	icnss_driver_event_post(ICNSS_DRIVER_EVENT_PD_SERVICE_DOWN,
+	icnss_driver_event_post(priv, ICNSS_DRIVER_EVENT_PD_SERVICE_DOWN,
 				0, event_data);
 }
 
 static void fw_ready_ind_cb(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
 			    struct qmi_txn *txn, const void *data)
 {
+	struct icnss_priv *priv = container_of(qmi, struct icnss_priv, qmi);
+
 	icnss_pr_dbg("Received FW Ready Indication\n");
 
 	if (!txn) {
@@ -1044,7 +1046,7 @@ static void fw_ready_ind_cb(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
 		return;
 	}
 
-	icnss_driver_event_post(ICNSS_DRIVER_EVENT_FW_READY_IND,
+	icnss_driver_event_post(priv, ICNSS_DRIVER_EVENT_FW_READY_IND,
 				0, NULL);
 }
 
@@ -1241,7 +1243,7 @@ static int wlfw_new_server(struct qmi_handle *qmi,
 	event_data->node = service->node;
 	event_data->port = service->port;
 
-	ret = icnss_driver_event_post(ICNSS_DRIVER_EVENT_SERVER_ARRIVE,
+	ret = icnss_driver_event_post(priv, ICNSS_DRIVER_EVENT_SERVER_ARRIVE,
 				      0, event_data);
 	if (ret)
 		kfree(event_data);
@@ -1261,7 +1263,7 @@ static void wlfw_del_server(struct qmi_handle *qmi,
 		icnss_ignore_fw_timeout(true);
 	}
 
-	icnss_driver_event_post(ICNSS_DRIVER_EVENT_SERVER_EXIT,
+	icnss_driver_event_post(priv, ICNSS_DRIVER_EVENT_SERVER_EXIT,
 				0, NULL);
 }
 
