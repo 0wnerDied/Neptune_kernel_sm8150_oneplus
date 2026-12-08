@@ -143,7 +143,9 @@ static int cmd;
 static int cmd_type;
 static u32 start_addr;
 static size_t num_bytes;
-static u8 read_buffer[MAX_CMD_BYTES];
+static u8 *read_buffer;
+static size_t read_buffer_size;
+static DEFINE_MUTEX(command_lock);
 static char *firmware_file;
 static DEFINE_MUTEX(firmware_file_lock);
 
@@ -189,6 +191,7 @@ static int set_command(void *data, u64 value)
 	add_taint(TAINT_USER, LOCKDEP_STILL_OK);
 
 	dev_dbg(&slave->dev, "command: %s\n", str_read_write(value));
+	guard(mutex)(&command_lock);
 	cmd = value;
 
 	return 0;
@@ -208,6 +211,7 @@ static int set_command_type(void *data, u64 value)
 
 	dev_dbg(&slave->dev, "command type: %s\n", value ? "BRA" : "Column0");
 
+	guard(mutex)(&command_lock);
 	cmd_type = (int)value;
 
 	return 0;
@@ -224,6 +228,7 @@ static int set_start_address(void *data, u64 value)
 
 	dev_dbg(&slave->dev, "start address %#llx\n", value);
 
+	guard(mutex)(&command_lock);
 	start_addr = value;
 
 	return 0;
@@ -243,6 +248,7 @@ static int set_num_bytes(void *data, u64 value)
 
 	dev_dbg(&slave->dev, "number of bytes %lld\n", value);
 
+	guard(mutex)(&command_lock);
 	num_bytes = value;
 
 	return 0;
@@ -285,6 +291,8 @@ static int cmd_go(void *data, u64 value)
 
 	if (value != 1)
 		return -EINVAL;
+
+	guard(mutex)(&command_lock);
 
 	/* one last check */
 	if (start_addr > SDW_REG_MAX ||
@@ -332,7 +340,20 @@ static int cmd_go(void *data, u64 value)
 		else
 			ret = sdw_nwrite_no_pm(slave, start_addr, num_bytes, fw->data);
 	} else {
-		memset(read_buffer, 0, sizeof(read_buffer));
+		if (num_bytes > read_buffer_size) {
+			u8 *buf = kvzalloc(num_bytes, GFP_KERNEL);
+
+			if (!buf) {
+				ret = -ENOMEM;
+				goto out;
+			}
+
+			kvfree(read_buffer);
+			read_buffer = buf;
+			read_buffer_size = num_bytes;
+		} else {
+			memset(read_buffer, 0, read_buffer_size);
+		}
 
 		if (cmd_type)
 			ret = do_bpt_sequence(slave, false, read_buffer);
@@ -358,21 +379,18 @@ out:
 DEFINE_DEBUGFS_ATTRIBUTE(cmd_go_fops, NULL,
 			 cmd_go, "%llu\n");
 
-#define MAX_LINE_LEN 128
-
 static int read_buffer_show(struct seq_file *s_file, void *data)
 {
-	char buf[MAX_LINE_LEN];
-	int i;
+	unsigned int i;
+
+	guard(mutex)(&command_lock);
 
 	if (num_bytes == 0 || num_bytes > MAX_CMD_BYTES)
 		return -EINVAL;
 
-	for (i = 0; i < num_bytes; i++) {
-		scnprintf(buf, MAX_LINE_LEN, "address %#x val 0x%02x\n",
-			  start_addr + i, read_buffer[i]);
-		seq_printf(s_file, "%s", buf);
-	}
+	for (i = 0; i < num_bytes; i++)
+		seq_printf(s_file, "address %#x val 0x%02x\n", start_addr + i,
+			   i < read_buffer_size ? read_buffer[i] : 0);
 
 	return 0;
 }
@@ -425,6 +443,7 @@ void sdw_debugfs_init(void)
 void sdw_debugfs_exit(void)
 {
 	debugfs_remove_recursive(sdw_debugfs_root);
+	kvfree(read_buffer);
 	scoped_guard(mutex, &firmware_file_lock) {
 		kfree(firmware_file);
 	}
