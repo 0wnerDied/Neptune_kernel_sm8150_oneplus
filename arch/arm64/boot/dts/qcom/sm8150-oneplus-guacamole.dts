@@ -438,6 +438,19 @@
 &cci1_i2c0 {
 	clock-frequency = <400000>;
 
+	proximity@29 {
+		compatible = "st,stmvl53l1";
+		reg = <0x29>;
+
+		vdd-supply = <&vreg_l1c_1p8>;
+		reset-gpios = <&pm8150_gpios 4 GPIO_ACTIVE_LOW>;
+		enable-gpios = <&tlmm 26 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&pm8150b_gpios 10 IRQ_TYPE_EDGE_FALLING>;
+
+		pinctrl-0 = <&laser_xshut>, <&laser_enable>, <&laser_irq>;
+		pinctrl-names = "default";
+	};
+
 	camera@10 {
 		compatible = "oneplus,guacamole-imx471", "sony,imx471";
 		reg = <0x10>;
@@ -702,6 +715,14 @@
 };
 
 &pm8150_gpios {
+	laser_xshut: laser-xshut-state {
+		pins = "gpio4";
+		function = "normal";
+		power-source = <0>;
+		bias-disable;
+		output-low;
+	};
+
 	popup_sleep: popup-sleep-state {
 		pins = "gpio10";
 		function = "normal";
@@ -740,6 +761,14 @@
 };
 
 &pm8150b_gpios {
+	laser_irq: laser-irq-state {
+		pins = "gpio10";
+		function = "normal";
+		power-source = <0>;
+		bias-disable;
+		input-enable;
+	};
+
 	popup_boost: popup-boost-state {
 		pins = "gpio12";
 		function = "normal";
@@ -915,6 +944,14 @@
 };
 
 &tlmm {
+	laser_enable: laser-enable-state {
+		pins = "gpio26";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
+
 	aw8697_default: aw8697-default-state {
 		irq-pins {
 			pins = "gpio24";
