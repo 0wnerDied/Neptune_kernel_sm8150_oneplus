@@ -506,6 +506,7 @@ struct q6afe {
 	bool nxp_tx_calibrated;
 	bool nxp_tx_started;
 	bool nxp_rx_calibrated;
+	bool nxp_rx_instance_id;
 };
 
 static struct apr_driver qcom_q6afe_driver;
@@ -1525,6 +1526,33 @@ bool q6afe_nxp_speaker_ready(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(q6afe_nxp_speaker_ready);
 
+int q6afe_nxp_speaker_mute(struct device *dev)
+{
+	const u8 command[32] = { 0x00, 0x81, 0x04, 0x00, 0x00, 0xff, 0x00, 0x00, 0xff };
+	int ret = -ENODEV;
+
+	if (!dev)
+		return -ENODEV;
+	if (!device_trylock(dev))
+		return -EBUSY;
+	if (dev->driver == &qcom_q6afe_driver.driver && device_is_bound(dev)) {
+		struct q6afe *afe = dev_get_drvdata(dev);
+		guard(mutex)(&afe->lock);
+		ret = 0;
+		if (afe->nxp_rx_calibrated) {
+			ret = q6afe_set_inband_param(afe, NULL, AFE_PORT_ID_QUATERNARY_MI2S_RX,
+						     afe->nxp_rx_instance_id,
+						     AFE_MODULE_NXP_SPEAKER_RX,
+						     AFE_PARAM_NXP_SPEAKER_COMMAND,
+						     command, sizeof(command));
+			afe->nxp_rx_calibrated = false;
+		}
+	}
+	device_unlock(dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6afe_nxp_speaker_mute);
+
 int q6afe_set_nxp_speaker_re25(struct q6afe_port *port, bool instance_id_supported,
 			       u32 receiver_mohms, u32 speaker_mohms)
 {
@@ -1547,6 +1575,7 @@ int q6afe_set_nxp_speaker_re25(struct q6afe_port *port, bool instance_id_support
 				     AFE_MODULE_NXP_SPEAKER_RX, AFE_PARAM_NXP_SPEAKER_COMMAND,
 				     command, sizeof(command));
 	afe->nxp_rx_calibrated = !ret;
+	afe->nxp_rx_instance_id = instance_id_supported;
 	return ret;
 }
 EXPORT_SYMBOL_GPL(q6afe_set_nxp_speaker_re25);
