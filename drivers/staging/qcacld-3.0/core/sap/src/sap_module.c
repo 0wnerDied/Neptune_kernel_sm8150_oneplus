@@ -2569,7 +2569,8 @@ void wlansap_cleanup_cac_timer(struct sap_context *sap_ctx)
  */
 static int wlansap_validate_owe_ie(const uint8_t *ie, uint32_t remaining_ie_len)
 {
-	uint8_t ie_id, ie_len, ie_ext_id = 0;
+	uint8_t ie_id, ie_ext_id;
+	unsigned int ie_len;
 
 	if (remaining_ie_len < 2) {
 		QDF_TRACE_ERROR(QDF_MODULE_ID_SAP, "IE too short");
@@ -2578,6 +2579,10 @@ static int wlansap_validate_owe_ie(const uint8_t *ie, uint32_t remaining_ie_len)
 
 	ie_id = ie[0];
 	ie_len = ie[1];
+	if (ie_len + 2 > remaining_ie_len) {
+		QDF_TRACE_ERROR(QDF_MODULE_ID_SAP, "Invalid IE len");
+		return -EINVAL;
+	}
 
 	/* IEs that we are expecting in OWE IEs
 	 * - RSN IE
@@ -2591,34 +2596,27 @@ static int wlansap_validate_owe_ie(const uint8_t *ie, uint32_t remaining_ie_len)
 					"Invalid RSN IE len %d", ie_len);
 			return -EINVAL;
 		}
-		ie_len += 2;
 		break;
 	case DOT11F_EID_DH_PARAMETER_ELEMENT:
+		if (ie_len < DOT11F_IE_DH_PARAMETER_ELEMENT_MIN_LEN ||
+		    ie_len + 2 > DOT11F_IE_DH_PARAMETER_ELEMENT_MAX_LEN) {
+			QDF_TRACE_ERROR(QDF_MODULE_ID_SAP,
+					"Invalid DH IE len %d", ie_len);
+			return -EINVAL;
+		}
 		ie_ext_id = ie[2];
 		if (ie_ext_id != DH_OUI_TYPE) {
 			QDF_TRACE_ERROR(QDF_MODULE_ID_SAP,
 					"Invalid DH IE ID %d", ie_ext_id);
 			return -EINVAL;
 		}
-		if (ie_len < DOT11F_IE_DH_PARAMETER_ELEMENT_MIN_LEN ||
-		    ie_len > DOT11F_IE_DH_PARAMETER_ELEMENT_MAX_LEN) {
-			QDF_TRACE_ERROR(QDF_MODULE_ID_SAP,
-					"Invalid DH IE len %d", ie_len);
-			return -EINVAL;
-		}
-		ie_len += 2;
 		break;
 	default:
 		QDF_TRACE_ERROR(QDF_MODULE_ID_SAP, "Invalid IE %d", ie_id);
 		return -EINVAL;
 	}
 
-	if (ie_len > remaining_ie_len) {
-		QDF_TRACE_ERROR(QDF_MODULE_ID_SAP, "Invalid IE len");
-		return -EINVAL;
-	}
-
-	return ie_len;
+	return ie_len + 2;
 }
 
 /**
