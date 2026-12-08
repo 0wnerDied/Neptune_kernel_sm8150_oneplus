@@ -299,6 +299,20 @@ config VIDEO_IMX471
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx471.
 
+config VIDEO_IMX586
+	tristate "Sony IMX586 sensor support"
+	depends on GPIOLIB && PM && REGULATOR
+	select CRYPTO_LIB_SHA256
+	select FW_LOADER
+	select V4L2_CCI_I2C
+	help
+	  Support the Sony IMX586 image sensor module in the OnePlus 7 Pro.
+	  The module uses three C-PHY trios and requires firmware containing
+	  the register settings from the device ROM.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx586.
+
 config VIDEO_IMX678
 	tristate "Sony IMX678 sensor support"
 	depends on GPIOLIB
