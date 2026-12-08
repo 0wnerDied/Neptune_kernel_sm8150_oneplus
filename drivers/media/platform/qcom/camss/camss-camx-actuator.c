@@ -266,7 +266,8 @@ static int camx_actuator_stage_move(struct camss_camx_actuator *actuator,
 	req->id = request_id;
 	req->move = *move;
 	list_add_tail(&req->list, &actuator->requests);
-	ret = camss_camx_stage_device_request(actuator->camx, actuator->lease->device, request_id);
+	ret = camss_camx_stage_device_request(actuator->camx, actuator->lease->device,
+					     request_id, CAMX_FRAME_TIMING_NORMAL);
 	if (ret)
 		camx_actuator_cancel(actuator->camx, actuator->lease->device, request_id);
 	return ret;
@@ -322,7 +323,8 @@ static int camx_actuator_config(struct camss_camx_actuator *actuator,
 	if (pkt.op_code == CAMX_ACTUATOR_NOP) {
 		if (!pkt.request_id || cmd[0].length || cmd[0].type != CAMX_CMD_BUF_I2C)
 			return -EINVAL;
-		return camss_camx_stage_device_request(actuator->camx, ctx->device, pkt.request_id);
+		return camss_camx_stage_device_request(actuator->camx, ctx->device,
+						       pkt.request_id, CAMX_FRAME_TIMING_NORMAL);
 	}
 	if (pkt.op_code != CAMX_ACTUATOR_INIT && pkt.op_code != CAMX_ACTUATOR_AUTO &&
 	    pkt.op_code != CAMX_ACTUATOR_MANUAL)
@@ -338,7 +340,8 @@ static int camx_actuator_config(struct camss_camx_actuator *actuator,
 	ret = camx_actuator_move(actuator, &move);
 	if (ret || !pkt.request_id)
 		return ret;
-	ret = camss_camx_stage_device_request(actuator->camx, ctx->device, pkt.request_id);
+	ret = camss_camx_stage_device_request(actuator->camx, ctx->device,
+					     pkt.request_id, CAMX_FRAME_TIMING_NORMAL);
 	return ret == -ENOLINK ? 0 : ret;
 }
 

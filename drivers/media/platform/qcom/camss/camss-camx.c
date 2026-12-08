@@ -50,6 +50,8 @@ struct camss_camx_request {
 	u64 capture_sof;
 	DECLARE_BITMAP(ready, CAM_CRM_MAX_HANDLES);
 	DECLARE_BITMAP(applied, CAM_CRM_MAX_HANDLES);
+	DECLARE_BITMAP(apply_early, CAM_CRM_MAX_HANDLES);
+	u8 extra_sofs;
 	bool scheduled;
 	bool failed;
 };
@@ -413,7 +415,8 @@ void camss_camx_cancel_pending(struct camss_camx *camx, s32 device)
 	}
 }
 
-int camss_camx_stage_device_request(struct camss_camx *camx, s32 device, u64 request_id)
+int camss_camx_stage_device_request(struct camss_camx *camx, s32 device, u64 request_id,
+				    enum camss_camx_frame_timing timing)
 {
 	struct camss_camx_link *link = camss_camx_device_link(camx, device);
 	unsigned int slot = device & CAM_CRM_HANDLE_SLOT;
@@ -426,6 +429,14 @@ int camss_camx_stage_device_request(struct camss_camx *camx, s32 device, u64 req
 		return PTR_ERR(req);
 	if (__test_and_set_bit(slot, req->ready))
 		return -EALREADY;
+
+	/* Leave an idle SOF before firing and settle for another after OFF. */
+	if (timing == CAMX_FRAME_TIMING_FLASH_OFF) {
+		__set_bit(slot, req->apply_early);
+		req->extra_sofs = 2;
+	} else if (timing == CAMX_FRAME_TIMING_FLASH_FIRE && !req->extra_sofs) {
+		req->extra_sofs = 1;
+	}
 
 	return 0;
 }
@@ -562,23 +573,25 @@ static void camss_camx_apply_timing(struct camss_camx *camx, struct camss_camx_l
 		    !bitmap_equal(req->ready, link->timing, CAM_CRM_MAX_HANDLES))
 			break;
 		if (!req->capture_sof)
-			req->capture_sof = next_sof;
+			req->capture_sof = next_sof + req->extra_sofs;
 		next_sof = max(next_sof, req->capture_sof + 1);
 		if (req->failed || req->capture_sof <= link->sof)
 			continue;
 
 		for (unsigned int i = 0; i < link->num_devices; i++) {
 			const struct camss_camx_handle *dev = link->devices[i];
+			unsigned int slot = dev->id & CAM_CRM_HANDLE_SLOT;
+			unsigned int delay = dev->delay + test_bit(slot, req->apply_early);
 			int ret;
 
-			if (!dev->timing || req->capture_sof != (u64)link->sof + dev->delay)
+			if (!dev->timing || req->capture_sof != (u64)link->sof + delay)
 				continue;
 			ret = dev->timing->apply(camx, dev->id, req->id);
 			if (ret) {
 				req->failed = true;
 				break;
 			}
-			__set_bit(dev->id & CAM_CRM_HANDLE_SLOT, req->applied);
+			__set_bit(slot, req->applied);
 		}
 	}
 }

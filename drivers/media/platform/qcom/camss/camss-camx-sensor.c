@@ -569,7 +569,9 @@ static int camx_sensor_configure(struct camss_camx_sensor *sensor,
 			kfree(update);
 			return ret == -EBUSY ? -EALREADY : ret;
 		}
-		ret = camss_camx_stage_device_request(sensor->camx, ctx->device, settings.request_id);
+		ret = camss_camx_stage_device_request(sensor->camx, ctx->device,
+						     settings.request_id,
+						     CAMX_FRAME_TIMING_NORMAL);
 		if (ret)
 			kfree(xa_erase(&sensor->pending, settings.request_id));
 		return ret;

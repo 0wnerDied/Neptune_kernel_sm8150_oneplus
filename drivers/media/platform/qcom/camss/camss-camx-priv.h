@@ -62,6 +62,12 @@ struct camss_camx_timing_ops {
 	void (*cancel)(struct camss_camx *camx, s32 device, u64 request_id);
 };
 
+enum camss_camx_frame_timing {
+	CAMX_FRAME_TIMING_NORMAL,
+	CAMX_FRAME_TIMING_FLASH_FIRE,
+	CAMX_FRAME_TIMING_FLASH_OFF,
+};
+
 enum camx_ife_state {
 	CAMX_IFE_RESERVED,
 	CAMX_IFE_CONFIGURED,
@@ -165,7 +171,8 @@ bool camss_camx_handle_is_live(struct camss_camx_file *ctx, s32 handle,
 void camss_camx_handle_drop(struct camss_camx_file *ctx, s32 handle);
 void camss_camx_handle_timing(struct camss_camx_file *ctx, s32 handle, u8 delay,
 			      const struct camss_camx_timing_ops *ops);
-int camss_camx_stage_device_request(struct camss_camx *camx, s32 device, u64 request_id);
+int camss_camx_stage_device_request(struct camss_camx *camx, s32 device, u64 request_id,
+				    enum camss_camx_frame_timing timing);
 int camss_camx_stage_ife_request(struct camss_camx *camx, s32 device,
 				 u64 request_id, struct camx_ife_frame *frame);
 void camss_camx_arm_pending(struct camss_camx *camx, s32 device);
