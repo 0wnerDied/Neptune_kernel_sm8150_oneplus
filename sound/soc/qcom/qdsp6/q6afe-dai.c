@@ -17,6 +17,7 @@
 #include "q6dsp-common.h"
 #include "q6afe.h"
 #include "q6asm.h"
+#include "q6voice.h"
 
 #define GUACAMOLE_VI_ACDB_ID	102
 
@@ -467,11 +468,13 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 		if (dai->id == QUATERNARY_MI2S_TX) {
 			acdb_id = GUACAMOLE_VI_ACDB_ID;
 			expected_topology = Q6AFE_TOPOLOGY_NXP_FEEDBACK;
+		} else if (q6voice_is_backend(be, substream->stream)) {
+			acdb_id = q6voice_get_acdb_id(false);
 		} else {
 			acdb_id = q6asm_legacy_acdb_id(be, dai->id, substream->stream);
-			if (acdb_id < 0)
-				return acdb_id;
 		}
+		if (acdb_id < 0)
+			return acdb_id;
 		rc = q6afe_apply_port_calibration(port, acdb_id, rate, expected_topology, &calibration);
 		if (rc)
 			return rc;

@@ -177,6 +177,16 @@ config SND_SOC_QDSP6_ANDROID_CAL
 	  them to the native QDSP6 services and persistent audio DMA supplier.
 	  Enable this when the board runs the stock Qualcomm audio loader.
 
+config SND_SOC_QDSP6_VOICE
+	bool "Modem call audio on Qualcomm QDSP6"
+	depends on SND_SOC_QDSP6=y
+	help
+	  Expose the Guacamole hostless voice PCMs and connect them to
+	  the integrated modem with the ADSP voice services.
+
+	  The driver supports incoming and outgoing circuit-switched
+	  and IMS modem calls on the stock Android audio card.
+
 config SND_SOC_MSM8996
 	tristate "SoC Machine driver for MSM8996 and APQ8096 boards"
 	depends on QCOM_APR

@@ -19,6 +19,7 @@
 #include <uapi/linux/input-event-codes.h>
 #include "common.h"
 #include "qdsp6/q6afe.h"
+#include "qdsp6/q6voice.h"
 #include "sdw.h"
 #include "../codecs/rt5663.h"
 
@@ -990,11 +991,30 @@ static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 			format = SNDRV_PCM_FORMAT_S24_LE;
 			snd_mask_none(fmt);
 			break;
-		case SLIMBUS_0_TX:
-			/* The handset ADC sends one microphone on AIF1_CAP. */
+		case SLIMBUS_0_RX:
 			channels->min = 1;
 			channels->max = 1;
 			snd_mask_none(fmt);
+			break;
+		case SLIMBUS_0_TX:
+		case SLIMBUS_1_TX:
+			channels->min = 1;
+			channels->max = 1;
+			snd_mask_none(fmt);
+			if (q6voice_is_backend(rtd, SNDRV_PCM_STREAM_CAPTURE)) {
+				struct snd_soc_dai *codec = snd_soc_rtd_to_codec(rtd, 0);
+				unsigned int slots[SLIM_MAX_TX_PORTS];
+				unsigned int count;
+				int ret;
+
+				ret = snd_soc_dai_get_channel_map(codec, &count, slots, NULL, NULL);
+				if (ret)
+					return ret;
+				if (!count || count > codec->driver->capture.channels_max)
+					return -EINVAL;
+				channels->min = count;
+				channels->max = count;
+			}
 			break;
 		}
 	}

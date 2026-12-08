@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+#include <dt-bindings/sound/qcom,q6voice.h>
 #include "sm8150-oneplus-guacamole-kgsl-tavil.dts"
 #include "sm8150-oneplus-guacamole-display.dtsi"
 #include "sm8150-oneplus-guacamole-modem.dtsi"
@@ -80,6 +81,81 @@
 				qcom,nsessions = <4>;
 				dma-coherent;
 			};
+		};
+	};
+};
+
+&remoteproc_adsp {
+	glink-edge {
+		apr {
+			service@a {
+				compatible = "qcom,q6voice-cvs";
+				reg = <APR_SVC_ADSP_CVS>;
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+			};
+
+			service@b {
+				compatible = "qcom,q6voice-cvp";
+				reg = <APR_SVC_ADSP_CVP>;
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+			};
+
+			q6voice: service@9 {
+				compatible = "qcom,q6voice-mvm";
+				reg = <APR_SVC_ADSP_MVM>;
+				#sound-dai-cells = <1>;
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+			};
+		};
+	};
+};
+
+&tavil_sound {
+	voice-mmode1-dai-link {
+		link-name = "VoiceMMode1";
+
+		cpu {
+			sound-dai = <&q6voice Q6VOICE_PCM_MMODE1>;
+		};
+	};
+
+	voice-mmode2-dai-link {
+		link-name = "VoiceMMode2";
+
+		cpu {
+			sound-dai = <&q6voice Q6VOICE_PCM_MMODE2>;
+		};
+	};
+
+	slim0-rx-dai-link {
+		link-name = "SLIMBUS_0_RX";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_0_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&tavil AIF1_PB>;
+		};
+	};
+
+	slim1-tx-dai-link {
+		link-name = "SLIMBUS_1_TX";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_1_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&tavil AIF3_CAP>;
 		};
 	};
 };

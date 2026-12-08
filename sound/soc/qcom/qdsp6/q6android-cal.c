@@ -17,6 +17,7 @@
 #include "q6afe.h"
 #include "q6core.h"
 #include "q6dsp-dma.h"
+#include "q6voice.h"
 
 DEFINE_FREE(q6cal_dma_buf_put, struct dma_buf *,
 	if (!IS_ERR_OR_NULL(_T))
@@ -300,6 +301,41 @@ static struct q6cal_slot *q6cal_find_slot(struct q6cal *cal, const struct audio_
 	return NULL;
 }
 
+static bool q6cal_is_voice_topology(int type)
+{
+	return IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE) &&
+	       (type == CVP_VOC_RX_TOPOLOGY_CAL_TYPE || type == CVP_VOC_TX_TOPOLOGY_CAL_TYPE);
+}
+
+static int q6cal_voice_topology(enum q6cal_ioctl_number nr,
+				const struct audio_cal_basic *request)
+{
+	const struct audio_cal_voc_top *record = (const void *)request;
+	const struct audio_cal_type_basic *body = &request->cal_type;
+	const struct audio_cal_info_voc_top *info = &record->cal_type.cal_info;
+	bool capture = request->hdr.cal_type == CVP_VOC_TX_TOPOLOGY_CAL_TYPE;
+	struct q6voice_topology topology = {};
+
+	if (body->cal_data.cal_size || body->cal_data.mem_handle > 0 ||
+	    body->cal_hdr.buffer_number)
+		return -EINVAL;
+
+	if (nr == Q6CAL_ALLOC_NR)
+		return 0;
+	if (nr == Q6CAL_SET_NR) {
+		if (info->acdb_id <= 0 || info->topology < 0 ||
+		    info->num_channels > Q6VOICE_MAX_CHANNELS)
+			return -EINVAL;
+		topology.topology = info->topology;
+		topology.acdb_id = info->acdb_id;
+		topology.channels = info->num_channels;
+		memcpy(topology.map, info->channel_mapping, sizeof(topology.map));
+	}
+
+	q6voice_set_topology(capture, &topology);
+	return 0;
+}
+
 static int q6cal_execute(struct q6cal *cal, enum q6cal_ioctl_number nr,
 			 const struct audio_cal_basic *request,
 			 size_t size)
@@ -313,6 +349,8 @@ static int q6cal_execute(struct q6cal *cal, enum q6cal_ioctl_number nr,
 	guard(mutex)(&cal->lock);
 	if (cal->removed)
 		return -ENODEV;
+	if (q6cal_is_voice_topology(request->hdr.cal_type))
+		return q6cal_voice_topology(nr, request);
 	if (nr == Q6CAL_SET_NR && request->hdr.cal_type == ADM_TOPOLOGY_CAL_TYPE) {
 		adm = q6cal_find_service(cal, "qcom,q6adm");
 		return adm ? q6adm_set_legacy_topology(adm, request, size) : -ENODEV;
@@ -386,6 +424,8 @@ static long q6cal_ioctl_common(struct file *file, unsigned int cmd, void __user 
 		return -EINVAL;
 	if (nr == Q6CAL_SET_NR && request->hdr.cal_type == ADM_TOPOLOGY_CAL_TYPE)
 		expected = sizeof(struct audio_cal_adm_top);
+	else if (nr == Q6CAL_SET_NR && q6cal_is_voice_topology(request->hdr.cal_type))
+		expected = sizeof(struct audio_cal_voc_top);
 	else if (nr == Q6CAL_SET_NR && request->hdr.cal_type == ADM_AUDPROC_CAL_TYPE)
 		expected = sizeof(struct audio_cal_audproc);
 	else if (nr == Q6CAL_SET_NR && request->hdr.cal_type == AFE_TOPOLOGY_CAL_TYPE)
