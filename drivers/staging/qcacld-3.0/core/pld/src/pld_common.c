@@ -220,6 +220,15 @@ enum pld_bus_type pld_get_bus_type(struct device *dev)
 		return PLD_BUS_TYPE_NONE;
 }
 
+int pld_get_dms_mac_addr(struct device *dev, uint8_t *addr)
+{
+#ifdef CONFIG_PLD_SNOC_ICNSS
+	if (pld_get_bus_type(dev) == PLD_BUS_TYPE_SNOC)
+		return icnss_get_dms_mac_addr(dev, addr);
+#endif
+	return -EOPNOTSUPP;
+}
+
 /**
  * pld_get_if_dev() - Bus interface/pipe dev of the device
  * @dev: device
