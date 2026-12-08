@@ -4,6 +4,7 @@
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
 #include <linux/hrtimer.h>
+#include <linux/interrupt.h>
 #include <linux/iio/consumer.h>
 #include <linux/kernel.h>
 #include <linux/kstrtox.h>
@@ -69,12 +70,16 @@ struct guacamole_popup {
 	struct mutex hardware_lock;
 	struct work_struct move_work;
 	struct work_struct cutoff_work;
+	struct delayed_work free_fall_work;
 	struct hrtimer watchdog;
 	atomic_t stop_error;
 	atomic_t hardware_fault;
+	atomic_t free_fall_edges;
+	int free_fall_irq;
 	bool extend;
 	bool moving;
 	bool blocked;
+	bool recover;
 };
 
 static int guacamole_popup_idle(struct guacamole_popup *motor)
@@ -171,6 +176,48 @@ static void guacamole_popup_request_stop(struct guacamole_popup *motor, int erro
 {
 	if (!atomic_cmpxchg(&motor->stop_error, 0, error))
 		queue_work(system_highpri_wq, &motor->cutoff_work);
+}
+
+static void guacamole_popup_queue_motion(struct guacamole_popup *motor)
+{
+	atomic_set(&motor->stop_error, 0);
+	motor->moving = true;
+	queue_work(system_wq, &motor->move_work);
+}
+
+static void guacamole_popup_free_fall_worker(struct work_struct *work)
+{
+	struct guacamole_popup *motor = container_of(to_delayed_work(work), struct guacamole_popup,
+						     free_fall_work);
+
+	/* The shared detector reports a burst for an infrared event. */
+	if (atomic_xchg(&motor->free_fall_edges, 0) != 1)
+		return;
+
+	mutex_lock(&motor->calibration_lock);
+	if (motor->blocked || !motor->calibration[POPUP_TRAVEL] ||
+	    atomic_read(&motor->hardware_fault))
+		goto unlock;
+
+	if (!motor->moving) {
+		WRITE_ONCE(motor->extend, false);
+		guacamole_popup_queue_motion(motor);
+	} else if (motor->extend) {
+		motor->recover = true;
+		guacamole_popup_request_stop(motor, -EINTR);
+	}
+
+unlock:
+	mutex_unlock(&motor->calibration_lock);
+}
+
+static irqreturn_t guacamole_popup_free_fall_irq(int irq, void *data)
+{
+	struct guacamole_popup *motor = data;
+
+	if (!READ_ONCE(motor->blocked) && atomic_inc_return(&motor->free_fall_edges) == 1)
+		queue_delayed_work(system_highpri_wq, &motor->free_fall_work, msecs_to_jiffies(1));
+	return IRQ_HANDLED;
 }
 
 static enum hrtimer_restart guacamole_popup_watchdog(struct hrtimer *timer)
@@ -359,6 +406,11 @@ static void guacamole_popup_move_worker(struct work_struct *work)
 	/* Drain cutoffs before another request can start a pulse train. */
 	cancel_work_sync(&motor->cutoff_work);
 	motor->moving = false;
+	if (motor->recover && !motor->blocked && !atomic_read(&motor->hardware_fault)) {
+		WRITE_ONCE(motor->extend, false);
+		guacamole_popup_queue_motion(motor);
+	}
+	motor->recover = false;
 	mutex_unlock(&motor->calibration_lock);
 }
 
@@ -367,9 +419,13 @@ static int guacamole_popup_quiesce(struct guacamole_popup *motor)
 	bool moving;
 
 	mutex_lock(&motor->calibration_lock);
-	motor->blocked = true;
+	WRITE_ONCE(motor->blocked, true);
+	motor->recover = false;
 	moving = motor->moving;
 	mutex_unlock(&motor->calibration_lock);
+	synchronize_irq(motor->free_fall_irq);
+	cancel_delayed_work_sync(&motor->free_fall_work);
+	atomic_set(&motor->free_fall_edges, 0);
 	if (moving)
 		guacamole_popup_request_stop(motor, -ECANCELED);
 	cancel_work_sync(&motor->move_work);
@@ -564,9 +620,7 @@ static ssize_t enable_store(struct device *dev, struct device_attribute *attr,
 	} else if (atomic_read(&motor->hardware_fault)) {
 		ret = -EIO;
 	} else if (!motor->moving) {
-		atomic_set(&motor->stop_error, 0);
-		motor->moving = true;
-		queue_work(system_wq, &motor->move_work);
+		guacamole_popup_queue_motion(motor);
 	}
 	mutex_unlock(&motor->calibration_lock);
 
@@ -601,6 +655,7 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 	mutex_init(&motor->hardware_lock);
 	INIT_WORK(&motor->move_work, guacamole_popup_move_worker);
 	INIT_WORK(&motor->cutoff_work, guacamole_popup_cutoff);
+	INIT_DELAYED_WORK(&motor->free_fall_work, guacamole_popup_free_fall_worker);
 	hrtimer_setup(&motor->watchdog, guacamole_popup_watchdog, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL);
 	motor->extend = true;
@@ -654,6 +709,14 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(motor->hall_down),
 				     "failed to get lower Hall sensor\n");
 
+	motor->free_fall_irq = platform_get_irq(pdev, 0);
+	if (motor->free_fall_irq < 0)
+		return motor->free_fall_irq;
+	ret = devm_request_irq(dev, motor->free_fall_irq, guacamole_popup_free_fall_irq, 0,
+			       dev_name(dev), motor);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to request free-fall IRQ\n");
+
 	ret = devm_add_action_or_reset(dev, guacamole_popup_stop_all, motor);
 	if (ret)
 		return ret;
@@ -678,7 +741,7 @@ static int guacamole_popup_resume(struct device *dev)
 	struct guacamole_popup *motor = dev_get_drvdata(dev);
 
 	mutex_lock(&motor->calibration_lock);
-	motor->blocked = false;
+	WRITE_ONCE(motor->blocked, false);
 	mutex_unlock(&motor->calibration_lock);
 	return 0;
 }
