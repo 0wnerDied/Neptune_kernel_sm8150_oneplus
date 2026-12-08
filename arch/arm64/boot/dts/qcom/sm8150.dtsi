@@ -3986,7 +3986,10 @@
 			compatible = "qcom,sm8150-cam-icp";
 			reg = <0 0x0ac10000 0 0x8000>;
 			interrupts = <GIC_SPI 463 IRQ_TYPE_LEVEL_HIGH>;
-			resets = <&camcc CAM_CC_ICP_BCR>;
+			resets = <&camcc CAM_CC_ICP_BCR>,
+				 <&camcc CAM_CC_BPS_BCR>,
+				 <&camcc CAM_CC_IPE_0_BCR>,
+				 <&camcc CAM_CC_IPE_1_BCR>;
 
 			power-domains = <&camcc TITAN_TOP_GDSC>,
 					<&camcc BPS_GDSC>,

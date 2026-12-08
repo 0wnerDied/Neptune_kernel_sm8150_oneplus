@@ -9,6 +9,8 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/overflow.h>
+#include <linux/slab.h>
 
 #include "camss-icp-hfi.h"
 
@@ -118,6 +120,8 @@ static_assert(offsetof(struct icp_hfi_queue, write.value) == 892);
 	(ICP_HFI_REGION_IOVA + offsetof(struct icp_hfi_memory, member))
 #define ICP_HFI_HEAP_IOVA	(ICP_HFI_REGION_IOVA + SZ_2M)
 #define ICP_HFI_HEAP_SIZE	SZ_1M
+#define ICP_HFI_DMA_IOVA		0x13e00000
+#define ICP_HFI_DMA_END		0xdff00000
 
 struct icp_hfi_packet {
 	__le32 size;
@@ -299,10 +303,12 @@ static int camss_icp_hfi_read(struct camss_icp_hfi *hfi)
 
 	type = le32_to_cpu(ring[(read + 1) & (ICP_HFI_RING_WORDS - 1)]);
 	if (type == ICP_HFI_MSG_EVENT_NOTIFY) {
+		u32 event;
+
 		if (words < 6)
 			return -EPROTO;
-		if (le32_to_cpu(ring[(read + 3) & (ICP_HFI_RING_WORDS - 1)]) ==
-		    ICP_HFI_EVENT_SYS_ERROR)
+		event = le32_to_cpu(ring[(read + 3) & (ICP_HFI_RING_WORDS - 1)]);
+		if (event == ICP_HFI_EVENT_SYS_ERROR || event >= 200)
 			return -EIO;
 	}
 	if (hfi->reply && type == hfi->reply_type) {
@@ -443,6 +449,7 @@ int camss_icp_hfi_start(struct camss_icp_hfi *hfi, void *mem,
 
 	caps->firmware = readl(base + ICP_A5_FW_VERSION);
 	caps->api = le32_to_cpu(reply.api);
+	caps->cdm = le32_to_cpu(reply.cdm);
 	caps->a5 = le32_to_cpu(reply.a5);
 	caps->ipe[0] = le32_to_cpu(reply.ipe[0]);
 	caps->ipe[1] = le32_to_cpu(reply.ipe[1]);
@@ -475,4 +482,261 @@ void camss_icp_hfi_stop(struct camss_icp_hfi *hfi)
 	writel(0, base + ICP_A5_CONTROL);
 	writel(0, base + ICP_A5_INIT_REQUEST);
 	hfi->mem = NULL;
+}
+
+#define ICP_HFI_CMD_CREATE		0x01010008
+#define ICP_HFI_CMD_ASYNC_DIRECT	0x0101000a
+#define ICP_HFI_MSG_CREATE_ACK		0x01020008
+#define ICP_HFI_MSG_ASYNC_DIRECT_ACK	0x0102000a
+
+enum icp_hfi_ipe_bps_opcode {
+	ICP_HFI_BPS_CONFIG = 1,
+	ICP_HFI_BPS_FRAME,
+	ICP_HFI_BPS_ABORT,
+	ICP_HFI_BPS_DESTROY,
+	ICP_HFI_IPE_CONFIG,
+	ICP_HFI_IPE_FRAME,
+	ICP_HFI_IPE_ABORT,
+	ICP_HFI_IPE_DESTROY,
+	ICP_HFI_MEM_MAP = 0xe,
+	ICP_HFI_MEM_UNMAP,
+};
+
+struct icp_hfi_create {
+	struct icp_hfi_packet header;
+	__le32 engine;
+	__le64 cookie;
+	__le64 reserved;
+} __packed;
+
+struct icp_hfi_create_ack {
+	struct icp_hfi_status status;
+	__le32 firmware_handle;
+	__le64 cookie;
+	__le64 reserved;
+};
+
+struct icp_hfi_async {
+	struct icp_hfi_packet header;
+	__le32 opcode;
+	__le64 cookie;
+	__le64 request_id;
+	__le32 num_handles;
+	__le32 firmware_handle;
+	__le32 payload[];
+} __packed;
+
+struct icp_hfi_async_ack {
+	struct icp_hfi_packet header;
+	__le32 opcode;
+	__le64 cookie;
+	__le64 request_id;
+	__le32 error;
+	__le32 payload[10];
+} __packed;
+
+struct icp_hfi_mem_region {
+	__le64 reserved;
+	__le32 count;
+	__le32 address;
+	__le32 length;
+} __packed;
+
+struct icp_hfi_abort {
+	__le32 count;
+	__le32 request_id;
+	__le64 reserved;
+};
+
+static_assert(sizeof(struct icp_hfi_create) == 28);
+static_assert(sizeof(struct icp_hfi_create_ack) == 32);
+static_assert(sizeof(struct icp_hfi_async) == 36);
+static_assert(offsetof(struct icp_hfi_async_ack, payload) == 32);
+static_assert(sizeof(struct icp_hfi_mem_region) == 20);
+static_assert(sizeof(struct icp_hfi_abort) == 16);
+static_assert(sizeof(struct camss_icp_image_desc) == 84);
+static_assert(sizeof(struct camss_icp_bps_config) == 768);
+static_assert(sizeof(struct camss_icp_ipe_config) == 1216);
+static_assert(sizeof(struct camss_icp_bps_frame) == 192);
+static_assert(sizeof(struct camss_icp_ipe_frame) == 3816);
+
+void camss_icp_hfi_invalidate(struct camss_icp_hfi *hfi, int error)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&hfi->rx_lock, flags);
+	camss_icp_hfi_fault(hfi, error);
+	spin_unlock_irqrestore(&hfi->rx_lock, flags);
+}
+
+int camss_icp_hfi_create(struct camss_icp_hfi *hfi, enum camss_icp_engine engine,
+			 struct camss_icp_session *session)
+{
+	struct icp_hfi_create cmd = {
+		.header.size = cpu_to_le32(sizeof(cmd)),
+		.header.type = cpu_to_le32(ICP_HFI_CMD_CREATE),
+		.engine = cpu_to_le32(engine),
+	};
+	struct icp_hfi_create_ack reply;
+	int ret;
+
+	if (engine < CAMSS_ICP_BPS || engine > CAMSS_ICP_IPE_NON_RT)
+		return -EINVAL;
+
+	cmd.cookie = cpu_to_le64(++hfi->sequence);
+	ret = camss_icp_hfi_xfer(hfi, &cmd.header, sizeof(cmd),
+				 ICP_HFI_MSG_CREATE_ACK, &reply, sizeof(reply));
+	if (ret)
+		return ret;
+	if (reply.cookie != cmd.cookie || reply.reserved) {
+		camss_icp_hfi_invalidate(hfi, -EPROTO);
+		return -EPROTO;
+	}
+
+	if (le32_to_cpu(reply.status.error) || !le32_to_cpu(reply.firmware_handle))
+		return -EREMOTEIO;
+
+	session->engine = engine;
+	session->firmware_handle = le32_to_cpu(reply.firmware_handle);
+
+	return 0;
+}
+
+static int camss_icp_hfi_async(struct camss_icp_hfi *hfi,
+			       const struct camss_icp_session *session,
+			      enum icp_hfi_ipe_bps_opcode opcode, u64 request_id,
+			      const void *payload, size_t len,
+			      struct icp_hfi_async_ack *reply, u32 reply_words)
+{
+	size_t size = sizeof(struct icp_hfi_async) + len;
+	struct icp_hfi_async *cmd;
+	int ret;
+
+	if (!session->firmware_handle)
+		return -EINVAL;
+
+	cmd = kzalloc(size, GFP_KERNEL);
+	if (!cmd)
+		return -ENOMEM;
+
+	cmd->header.size = cpu_to_le32(size);
+	cmd->header.type = cpu_to_le32(ICP_HFI_CMD_ASYNC_DIRECT);
+	cmd->opcode = cpu_to_le32(opcode);
+	cmd->cookie = cpu_to_le64(++hfi->sequence);
+	cmd->request_id = cpu_to_le64(request_id);
+	cmd->num_handles = cpu_to_le32(1);
+	cmd->firmware_handle = cpu_to_le32(session->firmware_handle);
+	memcpy(cmd->payload, payload, len);
+	ret = camss_icp_hfi_xfer(hfi, (const struct icp_hfi_packet *)cmd, size,
+				 ICP_HFI_MSG_ASYNC_DIRECT_ACK, reply,
+				 offsetof(struct icp_hfi_async_ack, payload[reply_words]));
+	if (ret)
+		goto free_cmd;
+
+	if (reply->opcode != cmd->opcode || reply->cookie != cmd->cookie ||
+	    reply->request_id != cmd->request_id) {
+		ret = -EPROTO;
+		camss_icp_hfi_invalidate(hfi, ret);
+	} else if (le32_to_cpu(reply->error) || le32_to_cpu(reply->payload[0])) {
+		ret = -EREMOTEIO;
+	}
+
+free_cmd:
+	kfree(cmd);
+	return ret;
+}
+
+int camss_icp_hfi_configure(struct camss_icp_hfi *hfi,
+			    const struct camss_icp_session *session,
+			   const union camss_icp_config *config,
+			   struct camss_icp_config_result *result)
+{
+	struct icp_hfi_async_ack reply;
+	int ret;
+
+	if (session->engine == CAMSS_ICP_BPS) {
+		ret = camss_icp_hfi_async(hfi, session, ICP_HFI_BPS_CONFIG, 0,
+					  &config->bps, sizeof(config->bps),
+					 &reply, 4);
+		if (ret)
+			return ret;
+
+		result->scratch_size = 0;
+		result->cdm_size = le32_to_cpu(reply.payload[1]);
+	} else {
+		ret = camss_icp_hfi_async(hfi, session, ICP_HFI_IPE_CONFIG, 0,
+					  &config->ipe, sizeof(config->ipe),
+					 &reply, 6);
+		if (ret)
+			return ret;
+
+		result->scratch_size = le32_to_cpu(reply.payload[1]);
+		result->cdm_size = le32_to_cpu(reply.payload[2]);
+	}
+
+	return 0;
+}
+
+int camss_icp_hfi_process(struct camss_icp_hfi *hfi,
+			  const struct camss_icp_session *session,
+			 const union camss_icp_frame *frame, u64 request_id)
+{
+	struct icp_hfi_async_ack reply;
+
+	if (session->engine == CAMSS_ICP_BPS)
+		return camss_icp_hfi_async(hfi, session, ICP_HFI_BPS_FRAME,
+					  request_id, &frame->bps, sizeof(frame->bps),
+					  &reply, 6);
+
+	return camss_icp_hfi_async(hfi, session, ICP_HFI_IPE_FRAME,
+				  request_id, &frame->ipe, sizeof(frame->ipe),
+				  &reply, 10);
+}
+
+int camss_icp_hfi_map(struct camss_icp_hfi *hfi,
+		      const struct camss_icp_session *session,
+		     u32 address, u32 length, bool map)
+{
+	const struct icp_hfi_mem_region region = {
+		.count = cpu_to_le32(1),
+		.address = cpu_to_le32(address),
+		.length = cpu_to_le32(length),
+	};
+	struct icp_hfi_async_ack reply;
+	u32 end;
+
+	if (!IS_ALIGNED(address, SZ_4K) || !IS_ALIGNED(length, SZ_4K) ||
+	    !length || check_add_overflow(address, length, &end) ||
+	    address < ICP_HFI_SHARED_IOVA || end > ICP_HFI_DMA_END ||
+	    (address < ICP_HFI_DMA_IOVA && end > ICP_HFI_REGION_IOVA))
+		return -EINVAL;
+
+	return camss_icp_hfi_async(hfi, session, map ? ICP_HFI_MEM_MAP : ICP_HFI_MEM_UNMAP,
+				  0, &region, sizeof(region), &reply, 3);
+}
+
+int camss_icp_hfi_abort(struct camss_icp_hfi *hfi,
+			const struct camss_icp_session *session)
+{
+	const struct icp_hfi_abort payload = {};
+	struct icp_hfi_async_ack reply;
+	enum icp_hfi_ipe_bps_opcode opcode;
+
+	opcode = session->engine == CAMSS_ICP_BPS ? ICP_HFI_BPS_ABORT : ICP_HFI_IPE_ABORT;
+
+	return camss_icp_hfi_async(hfi, session, opcode, 0, &payload,
+				  sizeof(payload), &reply, 4);
+}
+
+int camss_icp_hfi_destroy(struct camss_icp_hfi *hfi,
+			  const struct camss_icp_session *session)
+{
+	const __le64 payload = 0;
+	struct icp_hfi_async_ack reply;
+	enum icp_hfi_ipe_bps_opcode opcode;
+
+	opcode = session->engine == CAMSS_ICP_BPS ? ICP_HFI_BPS_DESTROY : ICP_HFI_IPE_DESTROY;
+
+	return camss_icp_hfi_async(hfi, session, opcode, 0, &payload,
+				  sizeof(payload), &reply, 4);
 }
