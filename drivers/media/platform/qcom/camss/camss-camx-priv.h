@@ -18,6 +18,7 @@
 
 struct cam_config_dev_cmd;
 struct cam_crm_memory;
+struct camss_camx_actuator;
 struct camss_camx_eeprom;
 struct camss_camx_flash;
 struct clk;
@@ -139,6 +140,10 @@ struct camss_camx {
 	struct camss_camx_file *owner;
 	struct camss_camx_sensor *sensors[CAMX_SENSOR_SLOTS];
 	struct camss_camx_eeprom *eeproms[CAMX_SENSOR_SLOTS];
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_ACTUATOR)
+	struct camss_camx_actuator *actuators[CAMX_SENSOR_SLOTS];
+	struct v4l2_async_notifier actuator_notifier;
+#endif
 	struct camss_camx_flash *flash;
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_OIS)
 	struct camss_camx_ois *ois;
@@ -317,6 +322,26 @@ static inline u32 camss_camx_ois_slot(struct camss_camx *camx)
 }
 #endif
 
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_ACTUATOR)
+void camss_camx_actuator_register(struct camss *camss);
+void camss_camx_actuator_unregister(struct camss_camx *camx);
+u32 camss_camx_actuator_slot(struct camss_camx *camx, enum camx_sensor_slot slot);
+void camss_camx_actuator_release_slot(struct camss_camx *camx, enum camx_sensor_slot slot);
+void camss_camx_actuators_release(struct camss_camx *camx);
+#else
+static inline void camss_camx_actuator_register(struct camss *camss) { }
+static inline void camss_camx_actuator_unregister(struct camss_camx *camx) { }
+static inline void camss_camx_actuators_release(struct camss_camx *camx) { }
+
+static inline u32 camss_camx_actuator_slot(struct camss_camx *camx, enum camx_sensor_slot slot)
+{
+	return U32_MAX;
+}
+
+static inline void camss_camx_actuator_release_slot(struct camss_camx *camx,
+						    enum camx_sensor_slot slot) { }
+#endif
+
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS)
 int camss_camx_eeprom_register(struct camss_camx *camx, struct v4l2_subdev *sd,
 			      enum camx_sensor_slot slot, u8 addr);
@@ -328,6 +353,7 @@ int camss_camx_eeprom_read_nvmem(struct device *dev, unsigned int offset,
 void camss_camx_sensors_release(struct camss_camx *camx);
 struct v4l2_subdev *camss_camx_sensor_for_session(struct camss_camx *camx,
 						  s32 session_handle, u8 phy);
+int camss_camx_sensor_is_ofilm(struct camss_camx *camx, enum camx_sensor_slot slot, bool *ofilm);
 #else
 static inline void camss_camx_eeproms_release(struct camss_camx *camx) { }
 static inline void camss_camx_sensors_release(struct camss_camx *camx) { }

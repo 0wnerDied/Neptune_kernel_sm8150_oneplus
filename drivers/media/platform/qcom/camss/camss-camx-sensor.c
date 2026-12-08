@@ -31,6 +31,8 @@
 #define GUAC_MAIN_EEPROM_ADDR	0x51
 #define GUAC_MAIN_VENDOR_REG	0x0000
 #define GUAC_TELE_VENDOR_REG	0x1000
+#define GUAC_VENDOR_SEMCO	3
+#define GUAC_VENDOR_OFILM	6
 
 struct camx_vendor_match {
 	u16 reg;
@@ -71,6 +73,7 @@ struct camss_camx_sensor {
 	struct xarray pending;
 	u64 probed_generation;
 	u8 pipeline_delay;
+	bool ofilm;
 };
 
 #if IS_BUILTIN(CONFIG_VIDEO_S5K3M5) || IS_BUILTIN(CONFIG_VIDEO_IMX481)
@@ -173,7 +176,7 @@ static int camx_main_vendor(struct v4l2_subdev *sd,
 		return -ENODEV;
 
 	/* The generic Semco entry excludes the second lens revision. */
-	if (probe->vendor_id == 3) {
+	if (probe->vendor_id == GUAC_VENDOR_SEMCO) {
 		ret = imx586_camx_read_otp(sd, IMX586_OTP_LENS_ID, vendor, sizeof(vendor));
 		if (ret)
 			return ret;
@@ -197,8 +200,8 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.apply = imx586_camx_apply,
 		.set_stream = imx586_camx_set_stream,
 		.vendors = {
-			{ GUAC_MAIN_VENDOR_REG, 3 },
-			{ GUAC_MAIN_VENDOR_REG, 6 },
+			{ GUAC_MAIN_VENDOR_REG, GUAC_VENDOR_SEMCO },
+			{ GUAC_MAIN_VENDOR_REG, GUAC_VENDOR_OFILM },
 			{ IMX586_OTP_LENS_ID, IMX586_OTP_SEMCO_SECOND_LENS },
 		},
 		.yaw = 180,
@@ -218,8 +221,8 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.apply = s5k3m5_camx_apply,
 		.set_stream = s5k3m5_camx_set_stream,
 		.vendors = {
-			{ GUAC_TELE_VENDOR_REG, 3 },
-			{ GUAC_TELE_VENDOR_REG, 6 },
+			{ GUAC_TELE_VENDOR_REG, GUAC_VENDOR_SEMCO },
+			{ GUAC_TELE_VENDOR_REG, GUAC_VENDOR_OFILM },
 		},
 		.yaw = 180,
 		.phy = 0,
@@ -252,8 +255,8 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.apply = imx481_camx_apply,
 		.set_stream = imx481_camx_set_stream,
 		.vendors = {
-			{ GUAC_ULTRA_VENDOR_REG, 3 },
-			{ GUAC_ULTRA_VENDOR_REG, 6 },
+			{ GUAC_ULTRA_VENDOR_REG, GUAC_VENDOR_SEMCO },
+			{ GUAC_ULTRA_VENDOR_REG, GUAC_VENDOR_OFILM },
 		},
 		.phy = 3,
 		.data_type = 2,
@@ -316,9 +319,21 @@ static int camx_probe_sensor(struct camss_camx_sensor *sensor,
 	if (!ret) {
 		sensor->probed_generation = owner->generation;
 		sensor->pipeline_delay = probe.pipeline_delay;
+		sensor->ofilm = probe.vendor_id == GUAC_VENDOR_OFILM;
 	}
 
 	return ret;
+}
+
+int camss_camx_sensor_is_ofilm(struct camss_camx *camx, enum camx_sensor_slot slot, bool *ofilm)
+{
+	struct camss_camx_sensor *sensor = camx->sensors[slot];
+
+	lockdep_assert_held(&camx->lock);
+	if (!sensor || !camx->owner || sensor->probed_generation != camx->owner->generation)
+		return -ENODEV;
+	*ofilm = sensor->ofilm;
+	return 0;
 }
 
 static int camx_sensor_query(struct camss_camx_sensor *sensor, void __user *arg,
@@ -329,7 +344,7 @@ static int camx_sensor_query(struct camss_camx_sensor *sensor, void __user *arg,
 	struct cam_sensor_query_cap caps = {
 		.slot_info = sensor->slot,
 		.pos_yaw = sensor->type->yaw,
-		.actuator_slot_id = U32_MAX,
+		.actuator_slot_id = camss_camx_actuator_slot(sensor->camx, sensor->slot),
 		.eeprom_slot_id = camss_camx_eeprom_slot(sensor->camx, sensor->slot),
 		.ois_slot_id = sensor->slot == CAMX_MAIN_SLOT ?
 			       camss_camx_ois_slot(sensor->camx) : U32_MAX,
@@ -774,6 +789,7 @@ void camss_camx_unbind_sensor(struct camss *camss, struct v4l2_subdev *sd)
 		scoped_guard(mutex, &camx->lock) {
 			sensor = camx->sensors[i];
 			if (sensor && (!sd || sensor->sd == sd)) {
+				camss_camx_actuator_release_slot(camx, i);
 				if (i == CAMX_MAIN_SLOT)
 					camss_camx_ois_release(camx);
 				camx_sensor_drop_lease(sensor);

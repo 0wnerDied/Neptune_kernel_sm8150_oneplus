@@ -679,6 +679,7 @@ static int camss_camx_release(struct file *file)
 	camss_camx_icp_release(camx);
 	camss_camx_flash_release(camx);
 	camss_camx_ois_release(camx);
+	camss_camx_actuators_release(camx);
 	camss_camx_eeproms_release(camx);
 	camss_camx_sensors_release(camx);
 	camss_camx_csiphy_release_all(camx);
@@ -935,6 +936,7 @@ static int camss_camx_init(struct camss *camss)
 	mutex_unlock(&camx->lock);
 	if (!ret) {
 		camss_camx_ois_register(camss);
+		camss_camx_actuator_register(camss);
 		return 0;
 	}
 
@@ -975,6 +977,7 @@ void camss_camx_unregister(struct camss *camss)
 		return;
 
 	camss_camx_ois_unregister(camx);
+	camss_camx_actuator_unregister(camx);
 	camss_camx_unbind_sensor(camss, NULL);
 	camss->camx = NULL;
 	mutex_lock(&camx->lock);

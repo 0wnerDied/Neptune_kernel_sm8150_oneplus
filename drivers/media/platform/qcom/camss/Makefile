@@ -40,6 +40,7 @@ qcom-camss-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX) += camss-camx.o camss-camx-cpas.o \
 qcom-camss-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS) += camss-camx-eeprom.o \
 						    camss-camx-sensor.o
 qcom-camss-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX_OIS) += camss-camx-ois.o
+qcom-camss-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX_ACTUATOR) += camss-camx-actuator.o
 ifeq ($(CONFIG_VIDEO_QCOM_CAMSS_CAMX)$(CONFIG_LEDS_QCOM_FLASH),yy)
 qcom-camss-y += camss-camx-flash.o
 endif
