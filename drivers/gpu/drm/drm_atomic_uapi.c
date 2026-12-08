@@ -989,6 +989,8 @@ static int drm_atomic_connector_set_property(struct drm_connector *connector,
 			return -EFAULT;
 
 		state->state->connectors[index].retire_fence_ptr = fence_ptr;
+	} else if (property == connector->legacy_lp_property) {
+		state->legacy_lp_mode = val;
 	} else if (property == connector->max_bpc_property) {
 		state->max_requested_bpc = val;
 	} else if (property == connector->privacy_screen_sw_state_property) {
@@ -1078,6 +1080,8 @@ drm_atomic_connector_get_property(struct drm_connector *connector,
 		*val = 0;
 	} else if (property == connector->legacy_retire_fence_property) {
 		*val = 0;
+	} else if (property == connector->legacy_lp_property) {
+		*val = state->legacy_lp_mode;
 	} else if (property == connector->max_bpc_property) {
 		*val = state->max_requested_bpc;
 	} else if (property == connector->privacy_screen_sw_state_property) {

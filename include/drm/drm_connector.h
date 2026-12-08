@@ -1134,6 +1134,20 @@ struct drm_connector_hdmi_state {
 };
 
 /**
+ * enum drm_connector_legacy_lp_mode - Legacy connector power requests
+ * @DRM_CONNECTOR_LEGACY_LP_ON: Normal display operation
+ * @DRM_CONNECTOR_LEGACY_LP_DOZE: Display stays active with doze content
+ * @DRM_CONNECTOR_LEGACY_LP_DOZE_SUSPEND: Display collapses idle resources sooner
+ * @DRM_CONNECTOR_LEGACY_LP_OFF: Display power down
+ */
+enum drm_connector_legacy_lp_mode {
+	DRM_CONNECTOR_LEGACY_LP_ON = 0,
+	DRM_CONNECTOR_LEGACY_LP_DOZE = 1,
+	DRM_CONNECTOR_LEGACY_LP_DOZE_SUSPEND = 2,
+	DRM_CONNECTOR_LEGACY_LP_OFF = 5,
+};
+
+/**
  * struct drm_connector_state - mutable connector state
  */
 struct drm_connector_state {
@@ -1184,6 +1198,9 @@ struct drm_connector_state {
 
 	/** @tv: TV connector state */
 	struct drm_tv_connector_state tv;
+
+	/** @legacy_lp_mode: Requested low power state for the vendor LP ABI. */
+	enum drm_connector_legacy_lp_mode legacy_lp_mode;
 
 	/**
 	 * @self_refresh_aware:
@@ -2475,6 +2492,8 @@ struct drm_connector {
 	u64 retire_fence_context;
 	/** @retire_fence_seqno: Latest sequence on the retirement timeline. */
 	u64 retire_fence_seqno;
+	/** @legacy_lp_property: Optional vendor connector power enum. */
+	struct drm_property *legacy_lp_property;
 
 	/* DisplayID bits. FIXME: Extract into a substruct? */
 
@@ -2674,6 +2693,7 @@ int drm_mode_create_tv_properties(struct drm_device *dev,
 void drm_connector_attach_tv_margin_properties(struct drm_connector *conn);
 int drm_mode_create_scaling_mode_property(struct drm_device *dev);
 int drm_connector_attach_content_type_property(struct drm_connector *dev);
+int drm_connector_attach_legacy_lp_property(struct drm_connector *connector);
 int drm_connector_attach_scaling_mode_property(struct drm_connector *connector,
 					       u32 scaling_mode_mask);
 int drm_connector_attach_vrr_capable_property(

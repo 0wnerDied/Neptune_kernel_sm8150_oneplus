@@ -2110,6 +2110,38 @@ int drm_connector_attach_content_type_property(struct drm_connector *connector)
 EXPORT_SYMBOL(drm_connector_attach_content_type_property);
 
 /**
+ * drm_connector_attach_legacy_lp_property - attach the vendor LP property
+ * @connector: Connector whose committed power mode is consumed by the driver
+ *
+ * Attach this property before registering the connector. The property records
+ * the requested power mode alongside the standard CRTC ACTIVE property.
+ *
+ * Returns 0 on success or a negative error code.
+ */
+int drm_connector_attach_legacy_lp_property(struct drm_connector *connector)
+{
+	static const struct drm_prop_enum_list modes[] = {
+		{ DRM_CONNECTOR_LEGACY_LP_ON, "ON" },
+		{ DRM_CONNECTOR_LEGACY_LP_DOZE, "LP1" },
+		{ DRM_CONNECTOR_LEGACY_LP_DOZE_SUSPEND, "LP2" },
+		{ DRM_CONNECTOR_LEGACY_LP_OFF, "OFF" },
+	};
+	struct drm_property *property;
+
+	property = drm_property_create_enum(connector->dev, DRM_MODE_PROP_ATOMIC,
+					    "LP", modes, ARRAY_SIZE(modes));
+	if (!property)
+		return -ENOMEM;
+
+	connector->legacy_lp_property = property;
+	drm_object_attach_property(&connector->base, property,
+				   DRM_CONNECTOR_LEGACY_LP_ON);
+
+	return 0;
+}
+EXPORT_SYMBOL(drm_connector_attach_legacy_lp_property);
+
+/**
  * drm_connector_attach_tv_margin_properties - attach TV connector margin
  * 	properties
  * @connector: DRM connector
