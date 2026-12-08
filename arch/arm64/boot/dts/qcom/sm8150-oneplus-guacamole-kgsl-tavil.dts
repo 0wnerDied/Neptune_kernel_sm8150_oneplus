@@ -14,6 +14,9 @@
 };
 
 &tavil_sound {
+	pinctrl-names = "default", "quat-mi2s";
+	pinctrl-0 = <&quat_mi2s_sleep>;
+	pinctrl-1 = <&quat_mi2s_active>;
 	nvmem-cells = <&receiver_re25>, <&speaker_re25>;
 	nvmem-cell-names = "receiver-re25", "speaker-re25";
 	status = "okay";
