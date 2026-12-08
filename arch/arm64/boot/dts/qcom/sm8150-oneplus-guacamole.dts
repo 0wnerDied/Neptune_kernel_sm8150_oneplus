@@ -255,8 +255,6 @@
 		vreg_l3f_1p056: ldo3 {
 			regulator-min-microvolt = <1056000>;
 			regulator-max-microvolt = <1056000>;
-			/* Keep LDO3 off until its input supply is identified. */
-			status = "disabled";
 		};
 
 		vreg_l4f_1p056: ldo4 {
@@ -394,7 +392,13 @@
 	};
 };
 
+&cci1 {
+	status = "okay";
+};
+
 &cci1_i2c0 {
+	clock-frequency = <400000>;
+
 	camera@10 {
 		compatible = "oneplus,guacamole-imx471", "sony,imx471";
 		reg = <0x10>;
@@ -416,8 +420,6 @@
 
 		orientation = <0>;
 		rotation = <90>;
-
-		status = "disabled";
 
 		port {
 			imx471_ep: endpoint {
