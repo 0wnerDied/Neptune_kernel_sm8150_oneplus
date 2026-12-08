@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/oneplus,guacamole-aw8697.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: OnePlus 7 Pro Awinic AW8697 haptic controller
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  The OnePlus 7 Pro uses the Awinic AW8697 with a 170 Hz linear resonant
+  actuator. Its RAM waveform IDs and synchronization parameters match the
+  firmware and Android vibrator HAL for this board.
+
+properties:
+  compatible:
+    const: oneplus,guacamole-aw8697
+
+  reg:
+    const: 0x5a
+
+  reset-gpios:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - reset-gpios
+  - interrupts
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        vibrator@5a {
+            compatible = "oneplus,guacamole-aw8697";
+            reg = <0x5a>;
+            reset-gpios = <&tlmm 116 GPIO_ACTIVE_LOW>;
+            interrupts-extended = <&tlmm 24 IRQ_TYPE_EDGE_FALLING>;
+        };
+    };
