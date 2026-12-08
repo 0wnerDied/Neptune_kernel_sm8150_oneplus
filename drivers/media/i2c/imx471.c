@@ -64,6 +64,7 @@
 /* default link frequency and external clock */
 #define IMX471_LINK_FREQ_DEFAULT		200000000LL
 #define IMX471_EXT_CLK				19200000
+#define IMX471_GUACAMOLE_VANA_UV		3300000
 
 /* PLL */
 #define IMX471_REG_VTPXCK_DIV			CCI_REG8(0x0301)
@@ -531,6 +532,7 @@ static int imx471_identify_module(struct imx471 *sensor)
 static void imx471_guacamole_disable_supplies(struct imx471 *sensor,
 					      unsigned int enabled)
 {
+	struct regulator *vana = sensor->supplies[IMX471_SUPPLY_VANA].consumer;
 	int ret;
 
 	while (enabled) {
@@ -547,6 +549,10 @@ static void imx471_guacamole_disable_supplies(struct imx471 *sensor,
 		}
 		fsleep(USEC_PER_MSEC);
 	}
+
+	ret = regulator_set_voltage(vana, 0, INT_MAX);
+	if (ret)
+		dev_err(sensor->dev, "failed to release analogue voltage: %d\n", ret);
 }
 
 static void imx471_guacamole_power_off(struct imx471 *sensor)
@@ -564,8 +570,14 @@ static void imx471_guacamole_power_off(struct imx471 *sensor)
 
 static int imx471_guacamole_power_on(struct imx471 *sensor)
 {
+	struct regulator *vana = sensor->supplies[IMX471_SUPPLY_VANA].consumer;
 	unsigned int enabled;
 	int ret;
+
+	ret = regulator_set_voltage(vana, IMX471_GUACAMOLE_VANA_UV,
+				    IMX471_GUACAMOLE_VANA_UV);
+	if (ret)
+		return ret;
 
 	/* The analogue gate and rail must be on before VDIG and VIF. */
 	for (enabled = 0; enabled < sensor->num_supplies; enabled++) {
