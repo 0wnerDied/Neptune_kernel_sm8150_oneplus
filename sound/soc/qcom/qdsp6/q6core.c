@@ -32,6 +32,7 @@
 #define AVCS_CMDRSP_SHARED_MEM_MAP_REGIONS	0x00012925
 #define AVCS_CMD_SHARED_MEM_UNMAP_REGIONS	0x00012926
 #define AVCS_CMD_DEREGISTER_TOPOLOGIES		0x0001292a
+#define AVCS_CMD_LOAD_TOPOLOGY_MODULES		0x0001296c
 #define AVCS_MEMORY_MAP_SHMEM8_4K_POOL		3
 #define AVCS_DEREGISTER_ALL_CUSTOM_TOPOLOGIES	2
 #define AVCS_TOPOLOGY_TOKEN			BIT(31)
@@ -69,6 +70,11 @@ struct avcs_topology_deregister {
 struct avcs_topology_unmap {
 	struct apr_hdr hdr;
 	__le32 handle;
+} __packed;
+
+struct avcs_topology_load {
+	struct apr_hdr hdr;
+	__le32 topology;
 } __packed;
 
 struct q6core_topology_reply {
@@ -236,6 +242,11 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
 				core->get_state_supported = false;
 			core->resp_received = true;
 			break;
+		case AVCS_CMD_LOAD_TOPOLOGY_MODULES:
+			if (result->status && result->status != ADSP_EALREADY)
+				dev_dbg(&adev->dev, "topology module preload failed: %#x\n",
+					result->status);
+			return 0;
 		}
 		break;
 	}
@@ -477,6 +488,34 @@ int q6core_legacy_topology(struct device *dev, enum q6core_topology_op op,
 	return -EINVAL;
 }
 EXPORT_SYMBOL_GPL(q6core_legacy_topology);
+
+/**
+ * q6core_load_topology_modules() - Request AVCS module preload for one topology
+ * @topology: DSP topology identifier
+ *
+ * Return: zero when APR queues the asynchronous command, or a negative errno.
+ */
+int q6core_load_topology_modules(u32 topology)
+{
+	struct avcs_topology_load load = {
+		.hdr = {
+			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
+			.pkt_size = sizeof(load),
+			.opcode = AVCS_CMD_LOAD_TOPOLOGY_MODULES,
+		},
+		.topology = cpu_to_le32(topology),
+	};
+	int ret;
+
+	if (!topology)
+		return -EINVAL;
+	guard(mutex)(&q6core_lock);
+	if (!g_core)
+		return -ENODEV;
+	ret = apr_send_pkt(g_core->adev, (struct apr_pkt *)&load);
+	return ret < 0 ? ret : 0;
+}
+EXPORT_SYMBOL_GPL(q6core_load_topology_modules);
 
 static int q6core_get_fwk_versions(struct q6core *core)
 {
