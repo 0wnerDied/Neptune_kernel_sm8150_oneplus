@@ -586,8 +586,8 @@ static struct audio_client *q6asm_get_audio_client(struct q6asm *a,
 	else if (a->session[session_id]->session != session_id)
 		goto err;
 
-	ac = a->session[session_id];
-	kref_get(&ac->refcount);
+	if (kref_get_unless_zero(&a->session[session_id]->refcount))
+		ac = a->session[session_id];
 err:
 	return ac;
 }
@@ -834,34 +834,28 @@ EXPORT_SYMBOL_GPL(q6asm_get_session_id);
  * @dev: Pointer to asm child device.
  * @cb: event callback.
  * @priv: private data associated with this client.
- * @session_id: session id
+ * @preferred_id: zero-based preferred session id
  * @perf_mode: performace mode for this client
  *
  * Return: Will be an error pointer on error or a valid audio client
  * on success.
  */
 struct audio_client *q6asm_audio_client_alloc(struct device *dev, q6asm_cb cb,
-					      void *priv, int session_id,
+					      void *priv, int preferred_id,
 					      int perf_mode)
 {
 	struct q6asm *a = dev_get_drvdata(dev->parent);
 	struct audio_client *ac;
 	unsigned long flags;
+	int id;
 
-	ac = q6asm_get_audio_client(a, session_id + 1);
-	if (ac) {
-		dev_err(dev, "Audio Client already active\n");
-		return ac;
-	}
+	if (preferred_id < 0 || preferred_id >= MAX_SESSIONS)
+		return ERR_PTR(-EINVAL);
 
 	ac = kzalloc_obj(*ac);
 	if (!ac)
 		return ERR_PTR(-ENOMEM);
 
-	spin_lock_irqsave(&a->slock, flags);
-	a->session[session_id + 1] = ac;
-	spin_unlock_irqrestore(&a->slock, flags);
-	ac->session = session_id + 1;
 	ac->cb = cb;
 	ac->dev = dev;
 	ac->q6asm = a;
@@ -874,6 +868,24 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev, q6asm_cb cb,
 	init_waitqueue_head(&ac->cmd_wait);
 	mutex_init(&ac->cmd_lock);
 	spin_lock_init(&ac->lock);
+
+	spin_lock_irqsave(&a->slock, flags);
+	id = preferred_id + 1;
+	if (a->session[id]) {
+		for (id = 1; id <= MAX_SESSIONS; id++)
+			if (!a->session[id])
+				break;
+	}
+	if (id <= MAX_SESSIONS) {
+		ac->session = id;
+		a->session[id] = ac;
+	}
+	spin_unlock_irqrestore(&a->slock, flags);
+
+	if (id > MAX_SESSIONS) {
+		kfree(ac);
+		return ERR_PTR(-EBUSY);
+	}
 
 	return ac;
 }
