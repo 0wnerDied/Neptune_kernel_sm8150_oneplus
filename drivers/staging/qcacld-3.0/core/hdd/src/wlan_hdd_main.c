@@ -9778,146 +9778,64 @@ void hdd_set_vdev_bundle_require_flag(uint16_t vdev_id,
 
 #define HDD_BW_GET_DIFF(_x, _y) (unsigned long)((ULONG_MAX - (_y)) + (_x) + 1)
 
-#ifdef WLAN_FEATURE_DYNAMIC_RX_AGGREGATION
-static enum qdisc_filter_status
-__hdd_check_for_prio_filter_in_clsact_qdisc(struct tcf_block *block,
-					    uint32_t prio)
+#if defined(WLAN_FEATURE_DYNAMIC_RX_AGGREGATION) && IS_REACHABLE(CONFIG_NET_CLS)
+static bool hdd_ingress_disallows_gro(struct net_device *dev, u32 prio)
 {
+	const struct Qdisc_class_ops *cops;
+	struct netdev_queue *queue;
 	struct tcf_chain *chain;
-	struct tcf_proto *tp;
-	enum qdisc_filter_status ret = QDISC_FILTER_PRIO_MISMATCH;
+	struct tcf_proto *proto;
+	struct tcf_block *block;
+	struct Qdisc *qdisc;
+	bool found = false;
+
+	queue = dev_ingress_queue(dev);
+	if (!queue)
+		return false;
+
+	qdisc = rtnl_dereference(queue->qdisc);
+	if (!qdisc)
+		return false;
+	if (!strcmp(qdisc->ops->id, "ingress"))
+		return true;
+
+	cops = qdisc->ops->cl_ops;
+	if (strcmp(qdisc->ops->id, "clsact") || !cops || !cops->tcf_block)
+		return false;
+
+	block = cops->tcf_block(qdisc, TC_H_MIN_INGRESS, NULL);
+	if (!block)
+		return false;
+
+	for (chain = tcf_get_next_chain(block, NULL); chain;
+	     chain = tcf_get_next_chain(block, chain))
+		for (proto = tcf_get_next_proto(chain, NULL); proto;
+		     proto = tcf_get_next_proto(chain, proto))
+			if (proto->prio == prio << 16)
+				found = true;
+
+	return found;
+}
+
+static void hdd_rx_check_qdisc_for_adapter(struct hdd_adapter *adapter)
+{
+	u32 prio = adapter->hdd_ctx->dp_agg_param.tc_ingress_prio;
+	bool disable_gro;
 
 	if (!rtnl_trylock())
-		return QDISC_FILTER_RTNL_LOCK_FAIL;
+		return;
 
-	list_for_each_entry(chain, &block->chain_list, list) {
-		for (tp = rtnl_dereference(chain->filter_chain); tp;
-		     tp = rtnl_dereference(tp->next)) {
-			if (tp->prio == (prio << 16))
-				ret = QDISC_FILTER_PRIO_MATCH;
-		}
-	}
+	disable_gro = hdd_ingress_disallows_gro(adapter->dev, prio);
 	rtnl_unlock();
 
-	return ret;
-}
-
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0))
-/**
- * hdd_check_for_prio_filter_in_clsact_qdisc() - Check if priority 3 filter
- *  is configured in the ingress clsact qdisc
- * @qdisc: pointer to clsact qdisc
- *
- * Return: true if priority 3 filter is present else false
- */
-static enum qdisc_filter_status
-hdd_check_for_prio_filter_in_clsact_qdisc(struct Qdisc *qdisc, uint32_t prio)
-{
-	const struct Qdisc_class_ops *cops;
-	struct tcf_block *ingress_block;
-
-	cops = qdisc->ops->cl_ops;
-	if (qdf_unlikely(!cops || !cops->tcf_block))
-		return QDISC_FILTER_PRIO_MISMATCH;
-
-	ingress_block = cops->tcf_block(qdisc, TC_H_MIN_INGRESS, NULL);
-	if (qdf_unlikely(!ingress_block))
-		return QDISC_FILTER_PRIO_MISMATCH;
-
-	return __hdd_check_for_prio_filter_in_clsact_qdisc(ingress_block, prio);
-}
-#else
-static enum qdisc_filter_status
-hdd_check_for_prio_filter_in_clsact_qdisc(struct Qdisc *qdisc, uint32_t prio)
-{
-	const struct Qdisc_class_ops *cops;
-	struct tcf_block *ingress_block;
-
-	cops = qdisc->ops->cl_ops;
-	if (qdf_unlikely(!cops || !cops->tcf_block))
-		return QDISC_FILTER_PRIO_MISMATCH;
-
-	ingress_block = cops->tcf_block(qdisc, TC_H_MIN_INGRESS);
-	if (qdf_unlikely(!ingress_block))
-		return QDISC_FILTER_PRIO_MISMATCH;
-
-	return __hdd_check_for_prio_filter_in_clsact_qdisc(ingress_block, prio);
-}
-#endif
-
-/**
- * hdd_rx_check_qdisc_for_adapter() - Check if any ingress qdisc is configured
- *  for given adapter
- * @adapter: pointer to HDD adapter context
- * @rx_ctx_id: Rx context id
- *
- * The function checks if ingress qdisc is registered for a given
- * net device.
- *
- * Return: None
- */
-static void
-hdd_rx_check_qdisc_for_adapter(struct hdd_adapter *adapter)
-{
-	struct hdd_context *hdd_ctx = adapter->hdd_ctx;
-	struct netdev_queue *ingress_q;
-	struct Qdisc *ingress_qdisc;
-	bool disable_gro = false;
-	enum qdisc_filter_status ret;
-
-	if (!adapter->dev->ingress_queue)
-		goto reset_wl;
-
-	rcu_read_lock();
-
-	ingress_q = rcu_dereference(adapter->dev->ingress_queue);
-	if (qdf_unlikely(!ingress_q))
-		goto reset;
-
-	ingress_qdisc = rcu_dereference(ingress_q->qdisc);
-	if (qdf_unlikely(!ingress_qdisc))
-		goto reset;
-
-	if (qdf_str_eq(ingress_qdisc->ops->id, "ingress")) {
-		disable_gro = true;
-	} else if (qdf_str_eq(ingress_qdisc->ops->id, "clsact")) {
-		ret = hdd_check_for_prio_filter_in_clsact_qdisc(ingress_qdisc,
-					 hdd_ctx->dp_agg_param.tc_ingress_prio);
-
-		if (ret == QDISC_FILTER_RTNL_LOCK_FAIL) {
-			rcu_read_unlock();
-			return;
-		} else if (ret == QDISC_FILTER_PRIO_MISMATCH) {
-			goto reset;
-		}
-
-		disable_gro = true;
-	}
-
-	if (disable_gro) {
-		rcu_read_unlock();
-
-		if (qdf_likely(qdf_atomic_read(&adapter->gro_disallowed)))
-			return;
-
-		hdd_debug("ingress qdisc/filter configured disable GRO");
-		qdf_atomic_set(&adapter->gro_disallowed, 1);
-
+	if (disable_gro == !!qdf_atomic_read(&adapter->gro_disallowed))
 		return;
-	}
 
-reset:
-	rcu_read_unlock();
-
-reset_wl:
-	if (qdf_unlikely(qdf_atomic_read(&adapter->gro_disallowed))) {
-		hdd_debug("ingress qdisc/filter removed enable GRO");
-		qdf_atomic_set(&adapter->gro_disallowed, 0);
-	}
+	qdf_atomic_set(&adapter->gro_disallowed, disable_gro);
+	hdd_debug("ingress qdisc: GRO %s", disable_gro ? "disabled" : "enabled");
 }
 #else
-static inline void
-hdd_rx_check_qdisc_for_adapter(struct hdd_adapter *adapter)
+static inline void hdd_rx_check_qdisc_for_adapter(struct hdd_adapter *adapter)
 {
 }
 #endif
