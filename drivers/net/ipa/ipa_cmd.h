@@ -18,11 +18,13 @@ struct ipa_mem;
  *
  * @IPA_CMD_IP_V4_FILTER_INIT:	Initialize IPv4 filter table
  * @IPA_CMD_IP_V6_FILTER_INIT:	Initialize IPv6 filter table
+ * @IPA_CMD_IP_V4_NAT_INIT:	Initialize IPv4 NAT table
  * @IPA_CMD_IP_V4_ROUTING_INIT:	Initialize IPv4 routing table
  * @IPA_CMD_IP_V6_ROUTING_INIT:	Initialize IPv6 routing table
  * @IPA_CMD_HDR_INIT_LOCAL:	Initialize IPA-local header memory
  * @IPA_CMD_HDR_INIT_SYSTEM:	Set the system memory header table address
  * @IPA_CMD_REGISTER_WRITE:	Register write performed by IPA
+ * @IPA_CMD_TABLE_DMA:		Update a connection table field
  * @IPA_CMD_IP_PACKET_INIT:	Set up next packet's destination endpoint
  * @IPA_CMD_DMA_SHARED_MEM:	DMA command performed by IPA
  * @IPA_CMD_IP_PACKET_TAG_STATUS: Have next packet generate tag * status
@@ -34,15 +36,40 @@ enum ipa_cmd_opcode {
 	IPA_CMD_NONE			= 0x0,
 	IPA_CMD_IP_V4_FILTER_INIT	= 0x3,
 	IPA_CMD_IP_V6_FILTER_INIT	= 0x4,
+	IPA_CMD_IP_V4_NAT_INIT		= 0x5,
 	IPA_CMD_IP_V4_ROUTING_INIT	= 0x7,
 	IPA_CMD_IP_V6_ROUTING_INIT	= 0x8,
 	IPA_CMD_HDR_INIT_LOCAL		= 0x9,
 	IPA_CMD_HDR_INIT_SYSTEM		= 0xa,
 	IPA_CMD_REGISTER_WRITE		= 0xc,
+	IPA_CMD_TABLE_DMA		= 0xe,
 	IPA_CMD_IP_PACKET_INIT		= 0x10,
 	IPA_CMD_DMA_SHARED_MEM		= 0x13,
 	IPA_CMD_IP_PACKET_TAG_STATUS	= 0x14,
 };
+
+enum ipa_ipv4_nat_table {
+	IPA_NAT_RULES,
+	IPA_NAT_RULES_EXPANSION,
+	IPA_NAT_INDEX,
+	IPA_NAT_INDEX_EXPANSION,
+	IPA_NAT_TABLE_COUNT,
+};
+
+#define IPA_NAT_BASE_ENTRIES_MAX	0xfff
+#define IPA_NAT_EXPANSION_ENTRIES_MAX	0x3ff
+
+struct ipa_ipv4_nat_config {
+	dma_addr_t table[IPA_NAT_TABLE_COUNT];
+	u16 base_entries;
+	u16 expansion_entries;
+	u16 pdn_offset;
+};
+
+void ipa_cmd_ipv4_nat_init_add(struct gsi_trans *trans,
+			       const struct ipa_ipv4_nat_config *config);
+void ipa_cmd_nat_table_dma_add(struct gsi_trans *trans,
+			       enum ipa_ipv4_nat_table table, u32 offset, u16 data);
 
 /**
  * ipa_cmd_table_init_valid() - Validate a memory region holding a table
