@@ -3190,7 +3190,7 @@ static const struct dev_pm_ops icnss_pm_ops = {
 
 static const struct of_device_id icnss_dt_match[] = {
 	{.compatible = "qcom,icnss"},
-	{}
+	{ .compatible = "" },
 };
 
 MODULE_DEVICE_TABLE(of, icnss_dt_match);
