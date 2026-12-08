@@ -234,6 +234,9 @@ static int wcd934x_slim_status(struct slim_device *sdev,
 
 static int wcd934x_slim_probe(struct slim_device *sdev)
 {
+	static const char * const supplies[] = {
+		"vdd-buck", "vdd-buck-sido", "vdd-tx", "vdd-rx", "vdd-io",
+	};
 	struct device *dev = &sdev->dev;
 	struct device_node *np = dev->of_node;
 	struct wcd934x_ddata *ddata;
@@ -259,19 +262,13 @@ static int wcd934x_slim_probe(struct slim_device *sdev)
 		return dev_err_probe(dev, PTR_ERR(ddata->extclk),
 				     "Failed to get extclk");
 
-	ddata->supplies[0].supply = "vdd-buck";
-	ddata->supplies[1].supply = "vdd-buck-sido";
-	ddata->supplies[2].supply = "vdd-tx";
-	ddata->supplies[3].supply = "vdd-rx";
-	ddata->supplies[4].supply = "vdd-io";
-
-	ret = regulator_bulk_get(dev, WCD934X_MAX_SUPPLY, ddata->supplies);
-	if (ret)
-		return dev_err_probe(dev, ret, "Failed to get supplies\n");
-
-	ret = regulator_bulk_enable(WCD934X_MAX_SUPPLY, ddata->supplies);
+	ret = devm_regulator_bulk_get_enable(dev, ARRAY_SIZE(supplies), supplies);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to enable supplies\n");
+
+	ret = devm_regulator_get_enable_optional(dev, "vdd-3v3");
+	if (ret && ret != -ENODEV)
+		return dev_err_probe(dev, ret, "Failed to enable 3.3 V supply\n");
 
 	/*
 	 * For WCD934X, it takes about 600us for the Vout_A and
@@ -280,11 +277,9 @@ static int wcd934x_slim_probe(struct slim_device *sdev)
 	 */
 	usleep_range(600, 650);
 	reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
-	if (IS_ERR(reset_gpio)) {
-		ret = dev_err_probe(dev, PTR_ERR(reset_gpio),
-				    "Failed to get reset gpio\n");
-		goto err_disable_regulators;
-	}
+	if (IS_ERR(reset_gpio))
+		return dev_err_probe(dev, PTR_ERR(reset_gpio),
+				     "Failed to get reset gpio\n");
 	msleep(20);
 	gpiod_set_value(reset_gpio, 1);
 	msleep(20);
@@ -293,18 +288,11 @@ static int wcd934x_slim_probe(struct slim_device *sdev)
 	dev_set_drvdata(dev, ddata);
 
 	return 0;
-
-err_disable_regulators:
-	regulator_bulk_disable(WCD934X_MAX_SUPPLY, ddata->supplies);
-	return ret;
 }
 
 static void wcd934x_slim_remove(struct slim_device *sdev)
 {
-	struct wcd934x_ddata *ddata = dev_get_drvdata(&sdev->dev);
-
 	wcd934x_slim_status_down(sdev);
-	regulator_bulk_disable(WCD934X_MAX_SUPPLY, ddata->supplies);
 }
 
 static const struct slim_device_id wcd934x_slim_id[] = {
