@@ -446,14 +446,26 @@ static void guacamole_popup_move_worker(struct work_struct *work)
 		dev_warn(motor->dev, "camera motion stopped: %d\n", ret);
 }
 
-static int guacamole_popup_quiesce(struct guacamole_popup *motor)
+static void guacamole_popup_unblock(struct guacamole_popup *motor)
+{
+	mutex_lock(&motor->calibration_lock);
+	WRITE_ONCE(motor->blocked, false);
+	mutex_unlock(&motor->calibration_lock);
+}
+
+static int guacamole_popup_quiesce(struct guacamole_popup *motor, bool suspending)
 {
 	bool moving;
+	int ret;
 
 	mutex_lock(&motor->calibration_lock);
+	moving = motor->moving;
+	if (suspending && moving) {
+		mutex_unlock(&motor->calibration_lock);
+		return -EBUSY;
+	}
 	WRITE_ONCE(motor->blocked, true);
 	motor->recover = false;
-	moving = motor->moving;
 	mutex_unlock(&motor->calibration_lock);
 	synchronize_irq(motor->free_fall_irq);
 	cancel_delayed_work_sync(&motor->free_fall_work);
@@ -467,12 +479,16 @@ static int guacamole_popup_quiesce(struct guacamole_popup *motor)
 	mutex_lock(&motor->calibration_lock);
 	motor->moving = false;
 	mutex_unlock(&motor->calibration_lock);
-	return guacamole_popup_stop_hardware(motor);
+
+	ret = guacamole_popup_stop_hardware(motor);
+	if (ret && suspending)
+		guacamole_popup_unblock(motor);
+	return ret;
 }
 
 static void guacamole_popup_stop_all(void *data)
 {
-	guacamole_popup_quiesce(data);
+	guacamole_popup_quiesce(data, false);
 }
 
 static ssize_t hall_data_show(struct device *dev, struct device_attribute *attr,
@@ -780,16 +796,12 @@ static void guacamole_popup_shutdown(struct platform_device *pdev)
 
 static int guacamole_popup_suspend(struct device *dev)
 {
-	return guacamole_popup_quiesce(dev_get_drvdata(dev));
+	return guacamole_popup_quiesce(dev_get_drvdata(dev), true);
 }
 
 static int guacamole_popup_resume(struct device *dev)
 {
-	struct guacamole_popup *motor = dev_get_drvdata(dev);
-
-	mutex_lock(&motor->calibration_lock);
-	WRITE_ONCE(motor->blocked, false);
-	mutex_unlock(&motor->calibration_lock);
+	guacamole_popup_unblock(dev_get_drvdata(dev));
 	return 0;
 }
 
