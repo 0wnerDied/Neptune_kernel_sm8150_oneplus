@@ -21,12 +21,28 @@ allOf:
           contains:
             const: oneplus,guacamole-imx481
     then:
+      properties:
+        port:
+          properties:
+            endpoint:
+              properties:
+                link-frequencies:
                   maxItems: 2
+                  items:
                     enum: [360960000, 659200000]
       required:
         - power-domains
+    else:
+      properties:
         nvmem: false
         nvmem-names: false
+        port:
+          properties:
+            endpoint:
+              properties:
+                link-frequencies:
+                  items:
+                    - const: 654075000
 
 properties:
   compatible:
@@ -91,8 +107,6 @@ properties:
               maximum: 4
 
           link-frequencies:
-            items:
-              - const: 654075000
             maxItems: 2
 
         required:
