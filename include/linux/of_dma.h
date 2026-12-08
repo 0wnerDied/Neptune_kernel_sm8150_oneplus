@@ -66,6 +66,7 @@ extern int of_dma_router_register(struct device_node *np,
 
 extern struct dma_chan *of_dma_request_slave_channel(struct device_node *np,
 						     const char *name);
+struct dma_chan *of_dma_request_slave_channel_by_spec(struct of_phandle_args *dma_spec);
 extern struct dma_chan *of_dma_simple_xlate(struct of_phandle_args *dma_spec,
 		struct of_dma *ofdma);
 extern struct dma_chan *of_dma_xlate_by_chan_id(struct of_phandle_args *dma_spec,
@@ -105,6 +106,12 @@ static inline int of_dma_router_register(struct device_node *np,
 
 static inline struct dma_chan *of_dma_request_slave_channel(struct device_node *np,
 						     const char *name)
+{
+	return ERR_PTR(-ENODEV);
+}
+
+static inline struct dma_chan *
+of_dma_request_slave_channel_by_spec(struct of_phandle_args *dma_spec)
 {
 	return ERR_PTR(-ENODEV);
 }
