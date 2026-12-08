@@ -46,6 +46,9 @@
 	};
 };
 
+&wifi {
+	status = "okay";
+
 	video-protected-bitstream {
 		compatible = "qcom,sm8150-venus-secure-context";
 		iommus = <&apps_smmu 0x2301 0x4>;
@@ -60,6 +63,9 @@
 		compatible = "qcom,sm8150-venus-secure-context";
 		iommus = <&apps_smmu 0x2303 0x20>;
 	};
+};
+};
+
 &soc {
 	bt_bam: dma-controller@17204000 {
 		compatible = "qcom,bam-v1.7.4", "qcom,bam-v1.7.0";
@@ -245,8 +251,6 @@
 			qcom,vmids = <QCOM_SCM_VMID_HLOS QCOM_SCM_VMID_ADSP_Q6>;
 		};
 	};
-};
-
 
 	glink-edge {
 		fastrpc {
