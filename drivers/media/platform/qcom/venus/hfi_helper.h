@@ -946,6 +946,10 @@ struct hfi_h264_vui_timing_info {
 #define VIDC_BITDEPTH_8		0x00000
 #define VIDC_BITDEPTH_10	0x20002
 
+#define HFI_BITDEPTH_8		0
+#define HFI_BITDEPTH_9		1
+#define HFI_BITDEPTH_10		2
+
 struct hfi_bit_depth {
 	u32 buffer_type;
 	u32 bit_depth;
@@ -978,6 +982,10 @@ struct hfi_dpb_counts {
 	u32 max_dpb_count;
 	u32 max_ref_frames;
 	u32 max_dec_buffering;
+};
+
+struct hfi_dpb_counts_extended {
+	struct hfi_dpb_counts counts;
 	u32 max_reorder_frames;
 	u32 fw_min_cnt;
 };

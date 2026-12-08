@@ -860,8 +860,8 @@ static u32 find_hfi_id(u32 v4l2_id, const struct id_mapping *array, unsigned int
 	return 0;
 }
 
-static void
-v4l2_id_profile_level(u32 hfi_codec, struct hfi_profile_level *pl, u32 *profile, u32 *level)
+void venus_helper_v4l2_profile_level(u32 hfi_codec, const struct hfi_profile_level *pl,
+				    u32 *profile, u32 *level)
 {
 	u32 hfi_pf = pl->profile;
 	u32 hfi_lvl = pl->level;
@@ -895,6 +895,7 @@ v4l2_id_profile_level(u32 hfi_codec, struct hfi_profile_level *pl, u32 *profile,
 		break;
 	}
 }
+EXPORT_SYMBOL_GPL(venus_helper_v4l2_profile_level);
 
 static void
 hfi_id_profile_level(u32 hfi_codec, u32 v4l2_pf, u32 v4l2_lvl, struct hfi_profile_level *pl)
@@ -939,7 +940,7 @@ int venus_helper_get_profile_level(struct venus_inst *inst, u32 *profile, u32 *l
 	if (ret)
 		return ret;
 
-	v4l2_id_profile_level(inst->hfi_codec, &hprop.profile_level, profile, level);
+	venus_helper_v4l2_profile_level(inst->hfi_codec, &hprop.profile_level, profile, level);
 
 	return 0;
 }

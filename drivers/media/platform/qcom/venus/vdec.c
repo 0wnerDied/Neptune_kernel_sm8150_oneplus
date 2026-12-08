@@ -1509,6 +1509,55 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 	v4l2_m2m_buf_done(vbuf, state);
 }
 
+static void vdec_msm_event_change(struct venus_inst *inst, const struct hfi_event_data *data,
+				  bool sufficient)
+{
+	struct hfi_profile_level pl = { .profile = data->profile, .level = data->level };
+	u32 luma = data->bit_depth & U16_MAX;
+	u32 chroma = data->bit_depth >> 16;
+	u32 bit_depth = luma == HFI_BITDEPTH_8 ? 0 : U32_MAX;
+	u32 profile = 0, level = 0;
+	u32 settings[14] = {
+		data->height, data->width, 0, data->pic_struct, data->colour_space,
+		data->input_crop.top, data->input_crop.left, data->input_crop.height,
+		data->input_crop.width, 0, 0, data->max_dpb_count,
+		data->max_ref_frames, data->max_dec_buffering,
+	};
+
+	if (luma == HFI_BITDEPTH_9 || luma == HFI_BITDEPTH_10 ||
+	    chroma == HFI_BITDEPTH_9 || chroma == HFI_BITDEPTH_10)
+		bit_depth = 1;
+	settings[2] = bit_depth;
+
+	switch (inst->hfi_codec) {
+	case HFI_VIDEO_CODEC_H264:
+		venus_helper_v4l2_profile_level(inst->hfi_codec, &pl, &profile, &level);
+		if (pl.level == HFI_H264_LEVEL_52)
+			level = V4L2_MPEG_VIDEO_H264_LEVEL_5_2;
+		break;
+	case HFI_VIDEO_CODEC_HEVC:
+		pl.level &= GENMASK(12, 0);
+		venus_helper_v4l2_profile_level(inst->hfi_codec, &pl, &profile, &level);
+		if (profile == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10)
+			profile = 1;
+		else if (profile == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE)
+			profile = 2;
+		if (pl.level)
+			level = 2 * level + !!(data->level & (HFI_HEVC_TIER_HIGH0 << 28));
+		else
+			level = VIDC_MSM_HEVC_LEVEL_UNKNOWN;
+		break;
+	case HFI_VIDEO_CODEC_VP8:
+		level = pl.level ? __ffs(pl.level) : 0;
+		break;
+	}
+
+	settings[9] = profile;
+	settings[10] = level;
+	venus_msm_event(inst, sufficient ? VIDC_MSM_EVENT_SETTINGS_OK :
+			VIDC_MSM_EVENT_SETTINGS_CHANGE, settings, sizeof(settings));
+}
+
 static void vdec_event_change(struct venus_inst *inst,
 			      struct hfi_event_data *ev_data, bool sufficient)
 {
@@ -1517,13 +1566,6 @@ static void vdec_event_change(struct venus_inst *inst,
 		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION };
 	struct device *dev = inst->core->dev_dec;
 	struct v4l2_format format = {};
-	u32 settings[14] = {
-		ev_data->height, ev_data->width, ev_data->bit_depth,
-		ev_data->pic_struct, ev_data->colour_space,
-		ev_data->input_crop.top, ev_data->input_crop.left,
-		ev_data->input_crop.height, ev_data->input_crop.width,
-		ev_data->profile, ev_data->level, ev_data->buf_count,
-	};
 
 	mutex_lock(&inst->lock);
 
@@ -1605,8 +1647,8 @@ static void vdec_event_change(struct venus_inst *inst,
 	inst->next_buf_last = !inst->core->msm_vidc;
 	inst->reconfig = true;
 	v4l2_event_queue_fh(&inst->fh, &ev);
-	venus_msm_event(inst, sufficient ? VIDC_MSM_EVENT_SETTINGS_OK :
-			VIDC_MSM_EVENT_SETTINGS_CHANGE, settings, sizeof(settings));
+	if (inst->core->msm_vidc)
+		vdec_msm_event_change(inst, ev_data, sufficient);
 	wake_up(&inst->reconf_wait);
 
 	mutex_unlock(&inst->lock);

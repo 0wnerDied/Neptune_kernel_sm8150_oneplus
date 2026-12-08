@@ -134,15 +134,31 @@ static void event_seq_changed(struct venus_core *core, struct venus_inst *inst,
 			event.input_crop.top = crop->top;
 			event.input_crop.width = crop->width;
 			event.input_crop.height = crop->height;
+			/* Iris1 reports top, left, height, width. */
+			if (IS_IRIS1(core)) {
+				swap(event.input_crop.left, event.input_crop.top);
+				swap(event.input_crop.width, event.input_crop.height);
+			}
 			size_read = sizeof(struct hfi_extradata_input_crop);
 			break;
 		case HFI_PROPERTY_PARAM_VDEC_DPB_COUNTS:
-			if (rem_bytes < sizeof(struct hfi_dpb_counts))
+			size_read = IS_IRIS1(core) ? sizeof(struct hfi_dpb_counts) :
+				    sizeof(struct hfi_dpb_counts_extended);
+			if (rem_bytes < size_read)
 				goto error;
 
 			dpb_count = (struct hfi_dpb_counts *)data_ptr;
-			event.buf_count = dpb_count->fw_min_cnt;
-			size_read = sizeof(struct hfi_dpb_counts);
+			event.max_dpb_count = dpb_count->max_dpb_count;
+			event.max_ref_frames = dpb_count->max_ref_frames;
+			event.max_dec_buffering = dpb_count->max_dec_buffering;
+			if (IS_IRIS1(core)) {
+				if (!event.buf_count)
+					event.buf_count = dpb_count->max_dpb_count;
+			} else {
+				struct hfi_dpb_counts_extended *ext = (void *)data_ptr;
+
+				event.buf_count = ext->fw_min_cnt;
+			}
 			break;
 		default:
 			size_read = 0;
