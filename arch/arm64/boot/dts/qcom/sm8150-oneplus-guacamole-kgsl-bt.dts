@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "sm8150-oneplus-guacamole-kgsl.dts"
+
+/* The Android Cherokee HAL owns the raw UART and downloads its firmware. */
+&uart13 {
+	status = "okay";
+};
+
+&{/bluetooth-power} {
+	status = "okay";
+};
