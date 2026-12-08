@@ -14,6 +14,14 @@ config ZRAM
 
 	  See Documentation/admin-guide/blockdev/zram.rst for more information.
 
+config ZRAM_GUACAMOLE_VBSWAP
+	bool "Use the legacy Guacamole swap device name"
+	depends on ZRAM=y && ARCH_QCOM && OF && SWAP
+	help
+	  Name the first zram disk vbswap0 on the OnePlus 7 Pro. This lets
+	  the device init scripts configure their expected swap node with
+	  the native zram allocator and block I/O.
+
 config ZRAM_BACKEND_LZ4
 	bool "lz4 compression support"
 	depends on ZRAM
