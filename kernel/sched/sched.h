@@ -3758,6 +3758,16 @@ static inline unsigned long cpu_util_rt(struct rq *rq)
 #ifdef CONFIG_UCLAMP_TASK
 
 unsigned long uclamp_eff_value(struct task_struct *p, enum uclamp_id clamp_id);
+void uclamp_update_active(struct task_struct *p);
+
+#ifdef CONFIG_SCHEDTUNE_COMPAT
+unsigned int schedtune_compat_min(struct task_struct *p);
+#else
+static inline unsigned int schedtune_compat_min(struct task_struct *p)
+{
+	return 0;
+}
+#endif
 
 /*
  * When uclamp is compiled in, the aggregation at rq level is 'turned off'

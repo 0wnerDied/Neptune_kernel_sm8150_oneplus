@@ -1845,6 +1845,19 @@ uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
 	struct uclamp_se uc_eff;
 	int ret = 0;
 
+	if (clamp_id == UCLAMP_MIN) {
+		unsigned int compat_min = schedtune_compat_min(p);
+
+		if (compat_min > uc_req.value) {
+			struct uclamp_se limit = uclamp_tg_restrict(p, UCLAMP_MAX);
+			unsigned int value = min3(compat_min, (unsigned int)limit.value,
+						  (unsigned int)uclamp_default[UCLAMP_MAX].value);
+
+			if (value > uc_req.value)
+				uclamp_se_set(&uc_req, value, false);
+		}
+	}
+
 	trace_android_rvh_uclamp_eff_get(p, clamp_id, &uc_max, &uc_eff, &ret);
 	if (ret)
 		return uc_eff;
@@ -2052,8 +2065,7 @@ static inline void uclamp_rq_reinc_id(struct rq *rq, struct task_struct *p,
 		rq->uclamp_flags &= ~UCLAMP_FLAG_IDLE;
 }
 
-static inline void
-uclamp_update_active(struct task_struct *p)
+void uclamp_update_active(struct task_struct *p)
 {
 	enum uclamp_id clamp_id;
 	struct rq_flags rf;
