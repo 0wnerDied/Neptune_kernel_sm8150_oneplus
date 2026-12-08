@@ -13538,9 +13538,13 @@ void sme_register_p2p_lo_event(mac_handle_t mac_handle, void *context,
 			       p2p_lo_callback callback)
 {
 	struct mac_context *mac = MAC_CONTEXT(mac_handle);
-	QDF_STATUS status = QDF_STATUS_E_FAILURE;
+	QDF_STATUS status;
 
 	status = sme_acquire_global_lock(&mac->sme);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		sme_err("Failed to lock SME for P2P listen event: %d", status);
+		return;
+	}
 	mac->sme.p2p_lo_event_callback = callback;
 	mac->sme.p2p_lo_event_context = context;
 	sme_release_global_lock(&mac->sme);
