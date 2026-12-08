@@ -13,9 +13,9 @@ config VIDEO_QCOM_CAMSS_CAMX
 	depends on VIDEO_QCOM_CAMSS=y && VIDEO_QCOM_CAM_REQ_MGR_MEM && VIDEO_QCOM_CAM_SYNC
 	help
 	  Expose the CamX request manager's session and DMA-BUF ioctls
-	  using the native SM8150 camera capture device. The legacy node
-	  uses its translated DMA domain and owns handles for the lifetime
-	  of an open file. Enable this for CamX ABI testing.
+	  using the native SM8150 camera subsystem. The request manager
+	  owns the handles and translated DMA mappings for each open file.
+	  Enable this when running the Qualcomm Android camera HAL.
 
 config VIDEO_QCOM_CAMSS_CAMX_SENSORS
 	bool
