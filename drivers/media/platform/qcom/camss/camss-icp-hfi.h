@@ -8,6 +8,8 @@
 #include <linux/spinlock.h>
 #include <linux/types.h>
 
+#include "camss-icp.h"
+
 #define ICP_HFI_SHARED_IOVA	0x07400000
 #define ICP_HFI_SHARED_SIZE	0x0c800000
 #define ICP_HFI_REGION_IOVA	0x13a00000
@@ -15,16 +17,6 @@
 
 struct device;
 struct icp_hfi_memory;
-
-struct camss_icp_caps {
-	u32 firmware;
-	u32 api;
-	u32 a5;
-	u32 ipe[2];
-	u32 bps;
-	u8 num_ipe;
-	u8 num_bps;
-};
 
 struct camss_icp_hfi {
 	struct device *dev;
@@ -41,6 +33,7 @@ struct camss_icp_hfi {
 	void *reply;
 	size_t reply_size;
 	u32 reply_type;
+	u64 sequence;
 	int result;
 	int fault;
 };
@@ -50,5 +43,23 @@ int camss_icp_hfi_probe(struct camss_icp_hfi *hfi, struct device *dev,
 int camss_icp_hfi_start(struct camss_icp_hfi *hfi, void *mem,
 			const u32 ubwc[2], struct camss_icp_caps *caps);
 void camss_icp_hfi_stop(struct camss_icp_hfi *hfi);
+
+void camss_icp_hfi_invalidate(struct camss_icp_hfi *hfi, int error);
+int camss_icp_hfi_create(struct camss_icp_hfi *hfi, enum camss_icp_engine engine,
+			 struct camss_icp_session *session);
+int camss_icp_hfi_configure(struct camss_icp_hfi *hfi,
+			    const struct camss_icp_session *session,
+			    const union camss_icp_config *config,
+			    struct camss_icp_config_result *result);
+int camss_icp_hfi_process(struct camss_icp_hfi *hfi,
+			  const struct camss_icp_session *session,
+			  const union camss_icp_frame *frame, u64 request_id);
+int camss_icp_hfi_map(struct camss_icp_hfi *hfi,
+		      const struct camss_icp_session *session,
+		      u32 address, u32 length, bool map);
+int camss_icp_hfi_abort(struct camss_icp_hfi *hfi,
+			const struct camss_icp_session *session);
+int camss_icp_hfi_destroy(struct camss_icp_hfi *hfi,
+			  const struct camss_icp_session *session);
 
 #endif

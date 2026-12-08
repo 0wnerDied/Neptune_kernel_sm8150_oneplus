@@ -7,6 +7,7 @@
 #include <dt-bindings/power/qcom,rpmhpd.h>
 
 #include <linux/clk.h>
+#include <linux/cleanup.h>
 #include <linux/dma-mapping.h>
 #include <linux/elf.h>
 #include <linux/firmware.h>
@@ -60,6 +61,7 @@ struct camss_icp {
 	/* Serialize boot, shutdown and changes to the open count. */
 	struct mutex lock;
 	refcount_t users;
+	bool running;
 };
 
 static int camss_icp_load_elf(const struct firmware *fw, void __iomem *image,
@@ -174,9 +176,10 @@ static void camss_icp_shutdown(struct camss_icp *icp)
 	camss_icp_hfi_stop(&icp->hfi);
 	ret = reset_control_assert(icp->reset);
 	if (ret)
-		dev_err(icp->dev, "failed to assert A5 reset: %d\n", ret);
+		dev_err(icp->dev, "failed to assert camera resets: %d\n", ret);
 	pm_runtime_put_sync_suspend(icp->dev);
 	camss_icp_unmap_memory(icp);
+	icp->running = false;
 }
 
 int camss_icp_open(struct camss_icp *icp, struct camss_icp_caps *caps)
@@ -223,8 +226,9 @@ int camss_icp_open(struct camss_icp *icp, struct camss_icp_caps *caps)
 	}
 
 	refcount_set(&icp->users, 1);
+	icp->running = true;
 out:
-	if (!ret)
+	if (!ret && caps)
 		*caps = icp->caps;
 	mutex_unlock(&icp->lock);
 	return ret;
@@ -239,9 +243,111 @@ unmap:
 void camss_icp_close(struct camss_icp *icp)
 {
 	mutex_lock(&icp->lock);
-	if (refcount_dec_and_test(&icp->users))
+	if (refcount_dec_and_test(&icp->users) && icp->running)
 		camss_icp_shutdown(icp);
 	mutex_unlock(&icp->lock);
+}
+
+static int camss_icp_check_fault(struct camss_icp *icp, int ret)
+{
+	int fault = READ_ONCE(icp->hfi.fault);
+
+	if (fault)
+		camss_icp_shutdown(icp);
+
+	return ret ?: fault;
+}
+
+int camss_icp_session_create(struct camss_icp *icp, enum camss_icp_engine engine,
+			     struct camss_icp_session *session)
+{
+	int ret;
+
+	guard(mutex)(&icp->lock);
+	if (!icp->running)
+		return -EIO;
+
+	ret = camss_icp_hfi_create(&icp->hfi, engine, session);
+	return camss_icp_check_fault(icp, ret);
+}
+
+int camss_icp_session_configure(struct camss_icp *icp,
+				const struct camss_icp_session *session,
+				const union camss_icp_config *config,
+				struct camss_icp_config_result *result)
+{
+	int ret;
+
+	guard(mutex)(&icp->lock);
+	if (!icp->running)
+		return -EIO;
+
+	ret = camss_icp_hfi_configure(&icp->hfi, session, config, result);
+	return camss_icp_check_fault(icp, ret);
+}
+
+int camss_icp_session_process(struct camss_icp *icp,
+			      const struct camss_icp_session *session,
+			      const union camss_icp_frame *frame, u64 request_id)
+{
+	int ret;
+
+	guard(mutex)(&icp->lock);
+	if (!icp->running)
+		return -EIO;
+
+	ret = camss_icp_hfi_process(&icp->hfi, session, frame, request_id);
+	return camss_icp_check_fault(icp, ret);
+}
+
+int camss_icp_session_map(struct camss_icp *icp,
+			  const struct camss_icp_session *session,
+			  u32 address, u32 length, bool map)
+{
+	int ret;
+
+	guard(mutex)(&icp->lock);
+	if (!icp->running)
+		return -EIO;
+
+	ret = camss_icp_hfi_map(&icp->hfi, session, address, length, map);
+	if (ret && !map)
+		camss_icp_hfi_invalidate(&icp->hfi, ret);
+
+	return camss_icp_check_fault(icp, ret);
+}
+
+int camss_icp_session_abort(struct camss_icp *icp,
+			    const struct camss_icp_session *session)
+{
+	int ret;
+
+	guard(mutex)(&icp->lock);
+	if (!icp->running)
+		return -EIO;
+
+	ret = camss_icp_hfi_abort(&icp->hfi, session);
+	if (ret)
+		camss_icp_hfi_invalidate(&icp->hfi, ret);
+
+	return camss_icp_check_fault(icp, ret);
+}
+
+int camss_icp_session_destroy(struct camss_icp *icp,
+			      struct camss_icp_session *session)
+{
+	int ret = 0;
+
+	guard(mutex)(&icp->lock);
+	if (icp->running) {
+		ret = camss_icp_hfi_destroy(&icp->hfi, session);
+		if (ret)
+			camss_icp_hfi_invalidate(&icp->hfi, ret);
+		camss_icp_check_fault(icp, ret);
+	}
+	session->firmware_handle = 0;
+
+	return ret;
 }
 
 static int camss_icp_runtime_resume(struct device *dev)
@@ -339,9 +445,9 @@ static int camss_icp_probe(struct platform_device *pdev)
 	if (irq < 0)
 		return irq;
 
-	icp->reset = devm_reset_control_get_exclusive(dev, NULL);
+	icp->reset = devm_reset_control_array_get_exclusive(dev);
 	if (IS_ERR(icp->reset))
-		return dev_err_probe(dev, PTR_ERR(icp->reset), "A5 reset unavailable\n");
+		return dev_err_probe(dev, PTR_ERR(icp->reset), "camera resets unavailable\n");
 
 	icp->num_clocks = devm_clk_bulk_get_all(dev, &icp->clocks);
 	if (icp->num_clocks <= 0)
