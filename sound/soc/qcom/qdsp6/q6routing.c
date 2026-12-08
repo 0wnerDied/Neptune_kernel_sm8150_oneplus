@@ -372,6 +372,34 @@ struct msm_routing_data {
 
 static struct msm_routing_data *routing_data;
 
+/* Vendor machine-driver indices used by the Guacamole Android mixer ABI. */
+static const struct {
+	int legacy_be;
+	int port_id;
+} q6routing_legacy_ports[] = {
+	{ 2, SLIMBUS_0_RX },
+	{ 3, SLIMBUS_0_TX },
+	{ 39, QUATERNARY_MI2S_RX },
+	{ 40, QUATERNARY_MI2S_TX },
+};
+
+static_assert(ARRAY_SIZE(q6routing_legacy_ports) == Q6ROUTING_LEGACY_BACKENDS);
+
+int q6routing_legacy_backend_index(int legacy_be, int stream_type)
+{
+	bool playback = stream_type == SNDRV_PCM_STREAM_PLAYBACK;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(q6routing_legacy_ports); i++) {
+		if (q6routing_legacy_ports[i].legacy_be == legacy_be &&
+		    q6afe_port_is_playback(q6routing_legacy_ports[i].port_id) == playback)
+			return i;
+	}
+
+	return -EINVAL;
+}
+EXPORT_SYMBOL_GPL(q6routing_legacy_backend_index);
+
 /**
  * q6routing_stream_open() - Register a new stream for route setup
  *
@@ -379,11 +407,13 @@ static struct msm_routing_data *routing_data;
  * @perf_mode: Performance mode.
  * @stream_id: ASM stream id to map.
  * @stream_type: Direction of stream
+ * @app_configs: optional Android application configurations for each backend
  *
  * Return: A negative error code or zero on success.
  */
 int q6routing_stream_open(int fedai_id, int perf_mode,
-			   int stream_id, int stream_type)
+			  int stream_id, int stream_type,
+			  const struct q6routing_app_config *app_configs)
 {
 	struct msm_routing_data *data = routing_data;
 	struct route_payload payload = {
@@ -392,8 +422,9 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 	};
 	struct session_data *session;
 	const struct port_data *port;
+	struct q6adm_audproc_key key = {};
 	struct q6copp *copp;
-	int path, ret;
+	int path, ret, i;
 
 	if (!data)
 		return -ENODEV;
@@ -415,9 +446,18 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 	path = stream_type == SNDRV_PCM_STREAM_PLAYBACK ?
 		ADM_PATH_PLAYBACK : ADM_PATH_LIVE_REC;
 	port = &data->port_data[session->port_id];
+	for (i = 0; app_configs && i < ARRAY_SIZE(q6routing_legacy_ports); i++) {
+		if (q6routing_legacy_ports[i].port_id != session->port_id)
+			continue;
+		key.acdb_id = app_configs[i].acdb_id;
+		key.app_type = app_configs[i].app_type;
+		key.sample_rate = app_configs[i].sample_rate;
+		key.path = path == ADM_PATH_PLAYBACK ? Q6ADM_CAL_RX : Q6ADM_CAL_TX;
+		break;
+	}
 	copp = q6adm_open(data->dev, session->port_id, path, port->sample_rate,
 			  port->channels, NULL_COPP_TOPOLOGY, perf_mode,
-			  port->bits_per_sample, NULL);
+			  port->bits_per_sample, key.app_type && key.acdb_id ? &key : NULL);
 	if (IS_ERR(copp))
 		return PTR_ERR(copp);
 

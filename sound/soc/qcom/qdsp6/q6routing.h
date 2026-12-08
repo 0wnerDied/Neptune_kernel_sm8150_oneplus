@@ -2,8 +2,21 @@
 #ifndef _Q6_PCM_ROUTING_H
 #define _Q6_PCM_ROUTING_H
 
+#include <linux/types.h>
+
+#define Q6ROUTING_LEGACY_BACKENDS 4
+
+struct q6routing_app_config {
+	u32 app_type;
+	u32 acdb_id;
+	u32 sample_rate;
+	u32 legacy_be;
+};
+
+int q6routing_legacy_backend_index(int legacy_be, int stream_type);
 int q6routing_stream_open(int fedai_id, int perf_mode,
-			   int stream_id, int stream_type);
+			  int stream_id, int stream_type,
+			  const struct q6routing_app_config *app_configs);
 void q6routing_stream_close(int fedai_id, int stream_id, int stream_type);
 
 #endif /*_Q6_PCM_ROUTING_H */
