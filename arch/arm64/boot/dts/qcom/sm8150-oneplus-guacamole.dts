@@ -87,6 +87,16 @@
 	status = "okay";
 };
 
+&i2c8 {
+	clock-frequency = <100000>;
+	status = "okay";
+
+	fuel-gauge@55 {
+		compatible = "ti,bq27541";
+		reg = <0x55>;
+	};
+};
+
 &i2c9 {
 	status = "okay";
 
