@@ -192,6 +192,14 @@
 	};
 };
 
+&apps_rsc {
+	regulators-0 {
+		vreg_l18a_0p912: ldo18 {
+			regulator-min-microvolt = <912000>;
+			regulator-max-microvolt = <912000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
 };
 
 &apps_smmu {
@@ -238,6 +246,8 @@
 		nvmem = <&imx481_eeprom>;
 		nvmem-names = "module";
 				link-frequencies = /bits/ 64 <360960000 659200000>;
+};
+
 &dispcc {
 	status = "disabled";
 };
@@ -406,19 +416,19 @@
 	qcom,s3-src = "kpdpwr-and-resin";
 };
 
+	usb_vbus_cutoff: usb-vbus-cutoff-state {
+		pins = "gpio9";
+		function = "normal";
+		power-source = <1>;
+		output-low;
+	};
+
 	aboard_id0: aboard-id0-state {
 		pins = "gpio1";
 		function = "normal";
 		power-source = <0>;
 		bias-disable;
 		input-enable;
-	};
-
-	usb_vbus_cutoff: usb-vbus-cutoff-state {
-		pins = "gpio9";
-		function = "normal";
-		power-source = <1>;
-		output-low;
 	};
 
 &pm8150b_adc {
@@ -439,6 +449,14 @@
 		qcom,pre-scaling = <1 6>;
 		label = "chg_mid";
 	};
+	aboard_id1: aboard-id1-state {
+		pins = "gpio2";
+		function = "normal";
+		power-source = <0>;
+		bias-disable;
+		input-enable;
+	};
+
 };
 
 &q6afedai {
@@ -473,14 +491,6 @@
 	/delete-property/ reg-names;
 	/delete-property/ spi-max-frequency;
 	status = "okay";
-	aboard_id1: aboard-id1-state {
-		pins = "gpio2";
-		function = "normal";
-		power-source = <0>;
-		bias-disable;
-		input-enable;
-	};
-
 
 	secure-element@0 {
 		compatible = "nxp,p73";
@@ -724,8 +734,13 @@
 	qcom,hs-output-impedance-micro-ohms = <0>;
 };
 
+&usb_1_qmpphy {
 	compatible = "oneplus,guacamole-qmp-usb3-dp-phy",
 		     "qcom,sm8150-qmp-usb3-dp-phy";
+	vdda-phy-supply = <&vreg_l18a_0p912>;
+	vdda-pll-supply = <&vreg_l3c_1p2>;
+};
+
 &vreg_l17a_3p0 {
 	regulator-min-microvolt = <3008000>;
 };
