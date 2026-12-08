@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config QCOM_KGSL
+	bool "Qualcomm KGSL for the OnePlus 7 Pro"
+	depends on ARM64 && ARCH_QCOM && OF && INTERCONNECT && PM
+	depends on ARM_SMMU=y && NVMEM_QCOM_QFPROM=y && QCOM_SMEM=y
+	select DEVFREQ_GOV_SIMPLE_ONDEMAND
+	select FW_LOADER
+	select INTERVAL_TREE
+	select PM_DEVFREQ
+	select PM_OPP
+	select QCOM_MDT_LOADER
+	select QCOM_PAS
+	select QCOM_UBWC_CONFIG
+	select SYNC_FILE
+	select TRACE_GPU_MEM
+	help
+	  Enable the Qualcomm KGSL userspace interface for the Adreno 640 GPU
+	  on the OnePlus 7 Pro. Build this driver into the kernel.
+	  This configuration reserves the device GPU for KGSL.
+
+if QCOM_KGSL
+
+config QCOM_ADRENO_DEFAULT_GOVERNOR
+	string
+	default "msm-adreno-tz"
+
+config QCOM_KGSL_IDLE_TIMEOUT
+	int
+	default 58
+
+config QCOM_KGSL_CONTEXT_DEBUG
+	bool "Log KGSL context counts"
+	help
+	  Log per-process GPU context counts when context allocation fails.
+
+config QCOM_KGSL_IOCOHERENCY_DEFAULT
+	bool "Use I/O coherency by default for cached GPU memory"
+	help
+	  Apply I/O coherency to cached GPU memory on supporting hardware,
+	  even when userspace does not explicitly request it.
+
+config QCOM_KGSL_SORT_POOL
+	bool "Sort the KGSL memory pool by physical address"
+	help
+	  Keep memory pool pages in physical address order to favor adjacent
+	  memory accesses.
+
+config QCOM_KGSL_UPSTREAM
+	def_bool y
+
+endif
