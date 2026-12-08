@@ -41,8 +41,9 @@
 #define IMX481_GAIN_MAX		960
 
 #define IMX481_GUACAMOLE_FW	"sony/imx481-guacamole.bin"
-#define IMX481_WRITE_BYTES	3
-#define IMX481_GUACAMOLE_FW_SIZE	((205 + 147) * IMX481_WRITE_BYTES)
+#define IMX481_INIT_BYTES	(205 * CAMX_SENSOR_FW_BYTE_WRITE_SIZE)
+#define IMX481_MODE_BYTES	(147 * CAMX_SENSOR_FW_BYTE_WRITE_SIZE)
+#define IMX481_GUACAMOLE_FW_SIZE	(IMX481_INIT_BYTES + IMX481_MODE_BYTES)
 
 static const u8 imx481_firmware_sha256[SHA256_DIGEST_SIZE] = {
 	0x26, 0xa3, 0xb5, 0xb3, 0x87, 0x3e, 0x06, 0xc5,
@@ -106,7 +107,8 @@ struct imx481 {
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *gain;
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
-	bool camx_owned;
+	enum camx_sensor_state camx_state;
+	u8 camx_stream_commands;
 #endif
 };
 
@@ -437,7 +439,7 @@ static int imx481_set_ctrl(struct v4l2_ctrl *ctrl)
 	int ret;
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
-	if (sensor->camx_owned)
+	if (sensor->camx_state != CAMX_SENSOR_IDLE)
 		return -EBUSY;
 #endif
 
@@ -608,25 +610,32 @@ static int imx481_validate_firmware(const struct firmware *fw)
 		-EKEYREJECTED : 0;
 }
 
+static int imx481_get_firmware(struct imx481 *sensor, const struct firmware **fw)
+{
+	int ret;
+
+	ret = request_firmware_direct(fw, sensor->config->firmware_name, sensor->dev);
+	if (ret)
+		return ret;
+
+	return imx481_validate_firmware(*fw);
+}
+
 static int imx481_enable_streams(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state,
 				 u32 pad, u64 streams_mask)
 {
 	struct imx481 *sensor = to_imx481(sd);
 	const struct firmware *fw __free(firmware) = NULL;
-	unsigned int i;
 	int ret;
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
-	if (sensor->camx_owned)
+	if (sensor->camx_state != CAMX_SENSOR_IDLE)
 		return -EBUSY;
 #endif
 
 	if (sensor->config->firmware_name) {
-		ret = request_firmware_direct(&fw, sensor->config->firmware_name, sensor->dev);
-		if (ret)
-			return ret;
-		ret = imx481_validate_firmware(fw);
+		ret = imx481_get_firmware(sensor, &fw);
 		if (ret)
 			return ret;
 	}
@@ -636,12 +645,7 @@ static int imx481_enable_streams(struct v4l2_subdev *sd,
 		return ret;
 
 	if (fw) {
-		for (i = 0; i < fw->size && !ret; i += IMX481_WRITE_BYTES) {
-			const u8 *entry = fw->data + i;
-
-			cci_write(sensor->regmap, CCI_REG8(get_unaligned_be16(entry)),
-				  entry[2], &ret);
-		}
+		ret = camx_sensor_write_byte_settings(sensor->regmap, fw->data, fw->size);
 	} else {
 		cci_multi_reg_write(sensor->regmap, imx481_init_regs,
 				    ARRAY_SIZE(imx481_init_regs), &ret);
@@ -847,12 +851,14 @@ int imx481_camx_acquire(struct v4l2_subdev *sd)
 	int ret;
 
 	guard(mutex)(sd->state_lock);
-	if (sensor->camx_owned || v4l2_subdev_is_streaming(sd))
+	if (sensor->config != &imx481_guacamole_config)
+		return -EOPNOTSUPP;
+	if (sensor->camx_state != CAMX_SENSOR_IDLE || v4l2_subdev_is_streaming(sd))
 		return -EBUSY;
 
 	ret = pm_runtime_resume_and_get(sd->dev);
 	if (!ret)
-		sensor->camx_owned = true;
+		sensor->camx_state = CAMX_SENSOR_LEASED;
 
 	return ret;
 }
@@ -860,9 +866,16 @@ int imx481_camx_acquire(struct v4l2_subdev *sd)
 void imx481_camx_release(struct v4l2_subdev *sd)
 {
 	struct imx481 *sensor = to_imx481(sd);
+	int ret;
 
 	guard(mutex)(sd->state_lock);
-	sensor->camx_owned = false;
+	if (sensor->camx_state == CAMX_SENSOR_STREAMING) {
+		ret = cci_write(sensor->regmap, IMX481_REG_STREAM, 0, NULL);
+		if (ret)
+			dev_warn(sd->dev, "failed to stop CamX stream: %d\n", ret);
+	}
+	sensor->camx_state = CAMX_SENSOR_IDLE;
+	sensor->camx_stream_commands = 0;
 	pm_runtime_put_sync_suspend(sd->dev);
 }
 
@@ -872,6 +885,45 @@ int imx481_camx_identify(struct v4l2_subdev *sd, u32 reg, u32 expected)
 		return -ENODEV;
 
 	return imx481_identify_module(to_imx481(sd));
+}
+
+int imx481_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config,
+			  const u8 digest[SHA256_DIGEST_SIZE])
+{
+	struct imx481 *sensor = to_imx481(sd);
+	const struct firmware *fw __free(firmware) = NULL;
+	int ret;
+
+	guard(mutex)(sd->state_lock);
+	if (sensor->camx_state == CAMX_SENSOR_IDLE)
+		return -EACCES;
+	if (sensor->camx_state == CAMX_SENSOR_STREAMING)
+		return -EBUSY;
+
+	if (config == CAMX_SENSOR_CONFIG_STREAM_ON || config == CAMX_SENSOR_CONFIG_STREAM_OFF) {
+		if (!camx_sensor_stream_matches(config, digest))
+			return -EOPNOTSUPP;
+		sensor->camx_stream_commands |= BIT(config);
+		return 0;
+	}
+	if (config == CAMX_SENSOR_CONFIG_MODE && sensor->camx_state < CAMX_SENSOR_INITIALIZED)
+		return -EINVAL;
+
+	ret = imx481_get_firmware(sensor, &fw);
+	if (ret)
+		return ret;
+
+	return camx_sensor_configure_bytes(sensor->regmap, fw, IMX481_INIT_BYTES,
+					  config, digest, &sensor->camx_state);
+}
+
+int imx481_camx_set_stream(struct v4l2_subdev *sd, bool enable)
+{
+	struct imx481 *sensor = to_imx481(sd);
+
+	guard(mutex)(sd->state_lock);
+	return camx_sensor_write_stream(sensor->regmap, IMX481_REG_STREAM, enable,
+					&sensor->camx_state, sensor->camx_stream_commands);
 }
 #endif
 
