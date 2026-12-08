@@ -20405,6 +20405,7 @@ M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
 F:	Documentation/devicetree/bindings/net/nfc/nxp,p73.yaml
 F:	Documentation/devicetree/bindings/net/nfc/nxp,pn80t.yaml
+F:	drivers/nfc/nxp-pn8xt/
 
 ONEXPLAYER HID DRIVER
 M:	Derek J. Clark <derekjohn.clark@gmail.com>
