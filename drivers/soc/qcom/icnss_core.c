@@ -603,84 +603,39 @@ static irqreturn_t fw_crash_indication_handler(int irq, void *ctx)
 	return IRQ_HANDLED;
 }
 
-static void register_fw_error_notifications(struct device *dev)
+static void icnss_register_fw_irq(struct icnss_priv *priv, u32 *registered,
+				  const char *name, const char *legacy_name,
+				  irq_handler_t handler)
 {
-	struct icnss_priv *priv = dev_get_drvdata(dev);
-	struct device_node *dev_node;
-	int irq = 0, ret = 0;
+	struct device *dev = &priv->pdev->dev;
+	int irq, ret;
 
-	if (!priv)
+	if (*registered)
 		return;
 
-	dev_node = of_find_node_by_name(NULL, "qcom,smp2p_map_wlan_1_in");
-	if (!dev_node) {
-		icnss_pr_err("Failed to get smp2p node for force-fatal-error\n");
-		return;
+	irq = platform_get_irq_byname_optional(priv->pdev, name);
+	if (irq == -ENXIO) {
+		struct device_node *child __free(device_node) =
+			of_get_child_by_name(dev->of_node, "qcom,smp2p_map_wlan_1_in");
+
+		if (child)
+			irq = of_irq_get_byname(child, legacy_name);
 	}
-
-	icnss_pr_dbg("smp2p node->name=%s\n", dev_node->name);
-
-	if (strcmp("qcom,smp2p_map_wlan_1_in", dev_node->name) == 0) {
-		ret = irq = of_irq_get_byname(dev_node,
-					      "qcom,smp2p-force-fatal-error");
-		if (ret < 0) {
-			icnss_pr_err("Unable to get force-fatal-error irq %d\n",
-				     irq);
-			return;
-		}
-	}
-
-	ret = devm_request_threaded_irq(dev, irq, NULL, fw_error_fatal_handler,
-					IRQF_TRIGGER_RISING, "wlanfw-err",
-					priv);
-	if (ret < 0) {
-		icnss_pr_err("Unable to register for error fatal IRQ handler %d ret = %d",
-			     irq, ret);
-		return;
-	}
-	icnss_pr_dbg("FW force error fatal handler registered irq = %d\n", irq);
-	priv->fw_error_fatal_irq = irq;
-}
-
-static void register_early_crash_notifications(struct device *dev)
-{
-	struct icnss_priv *priv = dev_get_drvdata(dev);
-	struct device_node *dev_node;
-	int irq = 0, ret = 0;
-
-	if (!priv)
-		return;
-
-	dev_node = of_find_node_by_name(NULL, "qcom,smp2p_map_wlan_1_in");
-	if (!dev_node) {
-		icnss_pr_err("Failed to get smp2p node for early-crash-ind\n");
+	if (irq <= 0) {
+		dev_err(dev, "failed to get firmware IRQ %s: %d\n", name, irq);
 		return;
 	}
 
-	icnss_pr_dbg("smp2p node->name=%s\n", dev_node->name);
-
-	if (strcmp("qcom,smp2p_map_wlan_1_in", dev_node->name) == 0) {
-		ret = irq = of_irq_get_byname(dev_node,
-					      "qcom,smp2p-early-crash-ind");
-		if (ret < 0) {
-			icnss_pr_err("Unable to get early-crash-ind irq %d\n",
-				     irq);
-			return;
-		}
-	}
-
-	ret = devm_request_threaded_irq(dev, irq, NULL,
-					fw_crash_indication_handler,
-					IRQF_TRIGGER_RISING,
-					"wlanfw-early-crash-ind",
-					priv);
-	if (ret < 0) {
-		icnss_pr_err("Unable to register for early crash indication IRQ handler %d ret = %d",
-			     irq, ret);
+	ret = devm_request_threaded_irq(dev, irq, NULL, handler,
+					IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+					name, priv);
+	if (ret) {
+		dev_err(dev, "failed to request firmware IRQ %s: %d\n", name,
+			ret);
 		return;
 	}
-	icnss_pr_dbg("FW crash indication handler registered irq = %d\n", irq);
-	priv->fw_early_crash_irq = irq;
+
+	*registered = irq;
 }
 
 int icnss_call_driver_uevent(struct icnss_priv *priv,
@@ -781,11 +736,11 @@ static int icnss_driver_event_server_arrive(void *data)
 	wlfw_dynamic_feature_mask_send_sync_msg(penv,
 						dynamic_feature_mask);
 
-	if (!penv->fw_error_fatal_irq)
-		register_fw_error_notifications(&penv->pdev->dev);
-
-	if (!penv->fw_early_crash_irq)
-		register_early_crash_notifications(&penv->pdev->dev);
+	icnss_register_fw_irq(penv, &penv->fw_error_fatal_irq, "fw-error-fatal",
+			      "qcom,smp2p-force-fatal-error", fw_error_fatal_handler);
+	icnss_register_fw_irq(penv, &penv->fw_early_crash_irq, "fw-early-crash",
+			      "qcom,smp2p-early-crash-ind",
+			      fw_crash_indication_handler);
 
 	return ret;
 
