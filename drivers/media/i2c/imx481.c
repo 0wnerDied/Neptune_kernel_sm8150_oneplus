@@ -17,6 +17,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/unaligned.h>
 
+#include <media/i2c/imx481.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-fwnode.h>
@@ -104,6 +105,9 @@ struct imx481 {
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *gain;
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	bool camx_owned;
+#endif
 };
 
 static const struct cci_reg_sequence imx481_init_regs[] = {
@@ -432,6 +436,11 @@ static int imx481_set_ctrl(struct v4l2_ctrl *ctrl)
 	unsigned int exposure_default = sensor->config->vts - IMX481_EXPOSURE_MARGIN;
 	int ret;
 
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (sensor->camx_owned)
+		return -EBUSY;
+#endif
+
 	if (ctrl->id == V4L2_CID_VBLANK) {
 		ret = __v4l2_ctrl_modify_range(sensor->exposure, 1, exposure_max, 1,
 					       min(exposure_max, exposure_default));
@@ -607,6 +616,11 @@ static int imx481_enable_streams(struct v4l2_subdev *sd,
 	const struct firmware *fw __free(firmware) = NULL;
 	unsigned int i;
 	int ret;
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (sensor->camx_owned)
+		return -EBUSY;
+#endif
 
 	if (sensor->config->firmware_name) {
 		ret = request_firmware_direct(&fw, sensor->config->firmware_name, sensor->dev);
@@ -812,11 +826,59 @@ static int imx481_get_resources(struct imx481 *sensor)
 	return 0;
 }
 
+static int imx481_identify_module(struct imx481 *sensor)
+{
+	u64 id;
+	int ret;
+
+	ret = cci_read(sensor->regmap, IMX481_REG_CHIP_ID, &id, NULL);
+	if (ret)
+		return ret;
+	if (id != IMX481_CHIP_ID)
+		return dev_err_probe(sensor->dev, -ENODEV, "unexpected chip ID %#llx\n", id);
+
+	return 0;
+}
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX) && IS_BUILTIN(CONFIG_VIDEO_IMX481)
+int imx481_camx_acquire(struct v4l2_subdev *sd)
+{
+	struct imx481 *sensor = to_imx481(sd);
+	int ret;
+
+	guard(mutex)(sd->state_lock);
+	if (sensor->camx_owned || v4l2_subdev_is_streaming(sd))
+		return -EBUSY;
+
+	ret = pm_runtime_resume_and_get(sd->dev);
+	if (!ret)
+		sensor->camx_owned = true;
+
+	return ret;
+}
+
+void imx481_camx_release(struct v4l2_subdev *sd)
+{
+	struct imx481 *sensor = to_imx481(sd);
+
+	guard(mutex)(sd->state_lock);
+	sensor->camx_owned = false;
+	pm_runtime_put_sync_suspend(sd->dev);
+}
+
+int imx481_camx_identify(struct v4l2_subdev *sd, u32 reg, u32 expected)
+{
+	if (reg != CCI_REG_ADDR(IMX481_REG_CHIP_ID) || expected != IMX481_CHIP_ID)
+		return -ENODEV;
+
+	return imx481_identify_module(to_imx481(sd));
+}
+#endif
+
 static int imx481_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	struct imx481 *sensor;
-	u64 id;
 	int ret;
 
 	sensor = devm_kzalloc(dev, sizeof(*sensor), GFP_KERNEL);
@@ -857,14 +919,10 @@ static int imx481_probe(struct i2c_client *client)
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret)
 		goto disable_pm;
-	ret = cci_read(sensor->regmap, IMX481_REG_CHIP_ID, &id, NULL);
+	ret = imx481_identify_module(sensor);
 	pm_runtime_put_sync_suspend(dev);
 	if (ret)
 		goto disable_pm;
-	if (id != IMX481_CHIP_ID) {
-		ret = dev_err_probe(dev, -ENODEV, "unexpected chip ID %#llx\n", id);
-		goto disable_pm;
-	}
 
 	ret = v4l2_async_register_subdev_sensor(&sensor->sd);
 	if (!ret)

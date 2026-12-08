@@ -12,6 +12,7 @@
 #include <linux/unaligned.h>
 
 #include <media/i2c/imx471.h>
+#include <media/i2c/imx481.h>
 #include <media/i2c/imx586.h>
 #include <media/i2c/s5k3m5.h>
 #include <media/v4l2-ctrls.h>
@@ -25,6 +26,8 @@
 #define CAMX_SENSOR_ENTITY	(MEDIA_ENT_F_OLD_BASE + 1)
 #define GUAC_EEPROM_MASTER	1
 #define GUAC_FRONT_EEPROM_ADDR	0x54
+#define GUAC_ULTRA_EEPROM_ADDR	0x50
+#define GUAC_ULTRA_VENDOR_REG	0x0000
 #define GUAC_MAIN_EEPROM_ADDR	0x51
 #define GUAC_MAIN_VENDOR_REG	0x0000
 #define GUAC_MAIN_LENS_REG	0x0008
@@ -66,6 +69,27 @@ struct camss_camx_sensor {
 	u64 probed_generation;
 };
 
+#if IS_BUILTIN(CONFIG_VIDEO_S5K3M5) || IS_BUILTIN(CONFIG_VIDEO_IMX481)
+static int camx_i2c_read_vendor(struct i2c_adapter *adapter, u16 addr, u16 reg,
+				u32 expected)
+{
+	u8 address[2], vendor[2];
+	struct i2c_msg msgs[] = {
+		{ .addr = addr, .len = sizeof(address), .buf = address },
+		{ .addr = addr, .flags = I2C_M_RD,
+		  .len = sizeof(vendor), .buf = vendor },
+	};
+	int ret;
+
+	put_unaligned_be16(reg, address);
+	ret = i2c_transfer(adapter, msgs, ARRAY_SIZE(msgs));
+	if (ret == ARRAY_SIZE(msgs))
+		return get_unaligned_le16(vendor) == expected ? 0 : -ENODEV;
+
+	return ret < 0 ? ret : -EIO;
+}
+#endif
+
 #if IS_BUILTIN(CONFIG_VIDEO_S5K3M5)
 static struct i2c_adapter *camx_eeprom_adapter(struct i2c_client *sensor)
 {
@@ -88,29 +112,38 @@ static int camx_telephoto_vendor(struct v4l2_subdev *sd,
 				 const struct camx_probe_info *probe)
 {
 	struct i2c_adapter *adapter = camx_eeprom_adapter(to_i2c_client(sd->dev));
-	u8 address[2], vendor[2];
-	struct i2c_msg msgs[] = {
-		{ .addr = GUAC_MAIN_EEPROM_ADDR, .len = sizeof(address), .buf = address },
-		{ .addr = GUAC_MAIN_EEPROM_ADDR, .flags = I2C_M_RD,
-		  .len = sizeof(vendor), .buf = vendor },
-	};
 	int ret;
 
 	if (!adapter)
 		return -ENODEV;
 
 	/* This record shares the IMX586 module EEPROM on the same adapter. */
-	put_unaligned_be16(GUAC_TELE_VENDOR_REG, address);
-	ret = i2c_transfer(adapter, msgs, ARRAY_SIZE(msgs));
-	if (ret == ARRAY_SIZE(msgs))
-		ret = get_unaligned_le16(vendor) == probe->vendor_id ? 0 : -ENODEV;
-	else if (ret >= 0)
-		ret = -EIO;
+	ret = camx_i2c_read_vendor(adapter, GUAC_MAIN_EEPROM_ADDR,
+				   GUAC_TELE_VENDOR_REG, probe->vendor_id);
 	i2c_put_adapter(adapter);
 
 	return ret;
 }
+#endif
 
+#if IS_BUILTIN(CONFIG_VIDEO_IMX481)
+static int camx_ultrawide_vendor(struct v4l2_subdev *sd,
+				 const struct camx_probe_info *probe)
+{
+	struct i2c_adapter *adapter = to_i2c_client(sd->dev)->adapter;
+	struct i2c_client *eeprom;
+	int ret;
+
+	eeprom = i2c_new_dummy_device(adapter, GUAC_ULTRA_EEPROM_ADDR);
+	if (IS_ERR(eeprom))
+		return PTR_ERR(eeprom);
+
+	ret = camx_i2c_read_vendor(adapter, eeprom->addr, GUAC_ULTRA_VENDOR_REG,
+				   probe->vendor_id);
+	i2c_unregister_device(eeprom);
+
+	return ret;
+}
 #endif
 
 #if IS_BUILTIN(CONFIG_VIDEO_IMX586)
@@ -184,6 +217,22 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.phy = 2,
 		.data_type = 1,
 		.eeprom_addr = GUAC_FRONT_EEPROM_ADDR,
+	},
+#endif
+#if IS_BUILTIN(CONFIG_VIDEO_IMX481)
+	[CAMX_ULTRAWIDE_SLOT] = {
+		.compatible = "oneplus,guacamole-imx481",
+		.acquire = imx481_camx_acquire,
+		.release = imx481_camx_release,
+		.identify = imx481_camx_identify,
+		.verify_vendor = camx_ultrawide_vendor,
+		.vendors = {
+			{ GUAC_ULTRA_VENDOR_REG, 3 },
+			{ GUAC_ULTRA_VENDOR_REG, 6 },
+		},
+		.phy = 3,
+		.data_type = 2,
+		.eeprom_addr = GUAC_ULTRA_EEPROM_ADDR,
 	},
 #endif
 };
