@@ -417,7 +417,7 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 	port = &data->port_data[session->port_id];
 	copp = q6adm_open(data->dev, session->port_id, path, port->sample_rate,
 			  port->channels, NULL_COPP_TOPOLOGY, perf_mode,
-			  port->bits_per_sample, 0, 0);
+			  port->bits_per_sample, NULL);
 	if (IS_ERR(copp))
 		return PTR_ERR(copp);
 

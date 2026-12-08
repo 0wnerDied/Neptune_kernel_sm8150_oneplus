@@ -37,7 +37,7 @@ struct q6adm_audproc_key {
 
 struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 			   int channel_mode, int topology, int perf_mode,
-			   uint16_t bit_width, int app_type, int acdb_id);
+			   uint16_t bit_width, const struct q6adm_audproc_key *key);
 int q6adm_close(struct device *dev, struct q6copp *copp);
 int q6adm_get_copp_id(struct q6copp *copp);
 int q6adm_matrix_map(struct device *dev, int path,
@@ -48,5 +48,6 @@ int q6adm_map_audproc(struct device *dev, u32 slot, struct dma_buf *dmabuf);
 int q6adm_set_audproc(struct device *dev, u32 slot, const struct q6adm_audproc_key *key,
 		    enum q6adm_cal_param_format format, u32 size);
 int q6adm_unmap_audproc(struct device *dev, u32 slot);
+int q6adm_set_legacy_topology(struct device *dev, const void *record, size_t size);
 
 #endif /* __Q6_ADM_V2_H__ */
