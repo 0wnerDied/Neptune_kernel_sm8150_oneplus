@@ -24,6 +24,7 @@
  */
 
 #if defined(FEATURE_OEM_DATA_SUPPORT) || defined(FEATURE_OEM_DATA)
+#include <qdf_str.h>
 #include <linux/version.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -86,7 +87,7 @@ static int populate_oem_data_cap(struct hdd_adapter *adapter,
 	if (!chan_freq_list)
 		return -ENOMEM;
 
-	strlcpy(data_cap->oem_target_signature, OEM_TARGET_SIGNATURE,
+	qdf_str_lcopy(data_cap->oem_target_signature, OEM_TARGET_SIGNATURE,
 		OEM_TARGET_SIGNATURE_LEN);
 	data_cap->oem_target_type = hdd_ctx->target_type;
 	data_cap->oem_fw_version = hdd_ctx->target_fw_version;
