@@ -16,14 +16,28 @@ description:
 
 allOf:
   - $ref: /schemas/media/video-interface-devices.yaml#
+  - if:
+      properties:
+        reg:
+          minItems: 2
+    then:
+      required:
+        - reg-names
 
 properties:
   compatible:
     const: oneplus,guacamole-imx586
 
   reg:
+    minItems: 1
     items:
-      - const: 0x1a
+      - description: Image sensor at address 0x1a
+      - description: Module EEPROM at address 0x51
+
+  reg-names:
+    items:
+      - const: sensor
+      - const: eeprom
 
   clocks:
     description: 19.2 MHz external input clock
