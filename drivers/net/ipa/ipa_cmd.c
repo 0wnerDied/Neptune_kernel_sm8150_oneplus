@@ -134,6 +134,23 @@ struct ipa_cmd_ip_packet_tag_status {
 
 #define IP_PACKET_TAG_STATUS_TAG_FMASK			GENMASK_ULL(63, 16)
 
+struct ipa_cmd_hw_ipv4_nat_init {
+	__le64 table[IPA_NAT_TABLE_COUNT];
+	__le64 flags;
+};
+
+#define IPV4_NAT_INIT_BASE_FMASK				GENMASK_ULL(19, 8)
+#define IPV4_NAT_INIT_EXPANSION_FMASK			GENMASK_ULL(29, 20)
+#define IPV4_NAT_INIT_PDN_FMASK				GENMASK_ULL(63, 32)
+#define NAT_TABLE_DMA_BASE_FMASK				GENMASK_ULL(6, 4)
+#define NAT_TABLE_DMA_OFFSET_FMASK			GENMASK_ULL(39, 8)
+#define NAT_TABLE_DMA_DATA_FMASK				GENMASK_ULL(55, 40)
+
+static_assert(sizeof(struct ipa_cmd_hw_ipv4_nat_init) == 40);
+static_assert((IPV4_NAT_INIT_BASE_FMASK >> 8) == IPA_NAT_BASE_ENTRIES_MAX);
+static_assert((IPV4_NAT_INIT_EXPANSION_FMASK >> 20) == IPA_NAT_EXPANSION_ENTRIES_MAX);
+static_assert(IPA_NAT_TABLE_COUNT - 1 <= (NAT_TABLE_DMA_BASE_FMASK >> 4));
+
 /* Immediate command payload */
 union ipa_cmd_payload {
 	struct ipa_cmd_hw_ip_fltrt_init table_init;
@@ -143,6 +160,8 @@ union ipa_cmd_payload {
 	struct ipa_cmd_ip_packet_init ip_packet_init;
 	struct ipa_cmd_hw_dma_mem_mem dma_shared_mem;
 	struct ipa_cmd_ip_packet_tag_status ip_packet_tag_status;
+	struct ipa_cmd_hw_ipv4_nat_init ipv4_nat_init;
+	__le64 nat_table_dma;
 };
 
 static void ipa_cmd_validate_build(void)
@@ -356,6 +375,43 @@ ipa_cmd_payload_alloc(struct ipa *ipa, dma_addr_t *addr)
 	trans_info = &ipa->gsi.channel[endpoint->channel_id].trans_info;
 
 	return gsi_trans_pool_alloc_dma(&trans_info->cmd_pool, addr);
+}
+
+void ipa_cmd_ipv4_nat_init_add(struct gsi_trans *trans,
+			       const struct ipa_ipv4_nat_config *config)
+{
+	struct ipa *ipa = container_of(trans->gsi, struct ipa, gsi);
+	struct ipa_cmd_hw_ipv4_nat_init *payload;
+	dma_addr_t addr;
+	unsigned int i;
+	u64 flags;
+
+	payload = &ipa_cmd_payload_alloc(ipa, &addr)->ipv4_nat_init;
+	for (i = 0; i < ARRAY_SIZE(payload->table); i++)
+		payload->table[i] = cpu_to_le64(config->table[i]);
+
+	/* Table zero and system-memory address types have zero encodings. */
+	flags = FIELD_PREP(IPV4_NAT_INIT_BASE_FMASK, config->base_entries);
+	flags |= FIELD_PREP(IPV4_NAT_INIT_EXPANSION_FMASK, config->expansion_entries);
+	flags |= FIELD_PREP(IPV4_NAT_INIT_PDN_FMASK, config->pdn_offset);
+	payload->flags = cpu_to_le64(flags);
+	gsi_trans_cmd_add(trans, payload, sizeof(*payload), addr, IPA_CMD_IP_V4_NAT_INIT);
+}
+
+void ipa_cmd_nat_table_dma_add(struct gsi_trans *trans, enum ipa_ipv4_nat_table table,
+			       u32 offset, u16 data)
+{
+	struct ipa *ipa = container_of(trans->gsi, struct ipa, gsi);
+	dma_addr_t addr;
+	__le64 *payload;
+	u64 flags;
+
+	payload = &ipa_cmd_payload_alloc(ipa, &addr)->nat_table_dma;
+	flags = FIELD_PREP(NAT_TABLE_DMA_BASE_FMASK, table);
+	flags |= FIELD_PREP(NAT_TABLE_DMA_OFFSET_FMASK, offset);
+	flags |= FIELD_PREP(NAT_TABLE_DMA_DATA_FMASK, data);
+	*payload = cpu_to_le64(flags);
+	gsi_trans_cmd_add(trans, payload, sizeof(*payload), addr, IPA_CMD_TABLE_DMA);
 }
 
 /* If hash_size is 0, hash_offset and hash_addr ignored. */
