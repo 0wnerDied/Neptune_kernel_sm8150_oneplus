@@ -24,6 +24,8 @@
 
 /* Header files */
 
+#include <linux/unaligned.h>
+
 #include "wma.h"
 #include "wma_api.h"
 #include "cds_api.h"
@@ -2888,36 +2890,11 @@ QDF_STATUS wma_set_htconfig(uint8_t vdev_id, uint16_t ht_capab, int value)
  *
  * Return: PN extracted from header.
  */
-static uint64_t wma_extract_ccmp_pn(uint8_t *ccmp_ptr)
+static u64 wma_extract_ccmp_pn(const u8 *ccmp_ptr)
 {
-	uint8_t rsvd, key, pn[6];
-	uint64_t new_pn;
-
-	/*
-	 *   +-----+-----+------+----------+-----+-----+-----+-----+
-	 *   | PN0 | PN1 | rsvd | rsvd/key | PN2 | PN3 | PN4 | PN5 |
-	 *   +-----+-----+------+----------+-----+-----+-----+-----+
-	 *                   CCMP Header Format
-	 */
-
-	/* Extract individual bytes */
-	pn[0] = (uint8_t) *ccmp_ptr;
-	pn[1] = (uint8_t) *(ccmp_ptr + 1);
-	rsvd = (uint8_t) *(ccmp_ptr + 2);
-	key = (uint8_t) *(ccmp_ptr + 3);
-	pn[2] = (uint8_t) *(ccmp_ptr + 4);
-	pn[3] = (uint8_t) *(ccmp_ptr + 5);
-	pn[4] = (uint8_t) *(ccmp_ptr + 6);
-	pn[5] = (uint8_t) *(ccmp_ptr + 7);
-
-	/* Form 6 byte PN with 6 individual bytes of PN */
-	new_pn = ((uint64_t) pn[5] << 40) |
-		 ((uint64_t) pn[4] << 32) |
-		 ((uint64_t) pn[3] << 24) |
-		 ((uint64_t) pn[2] << 16) |
-		 ((uint64_t) pn[1] << 8) | ((uint64_t) pn[0] << 0);
-
-	return new_pn;
+	/* The reserved and key ID bytes separate PN1 and PN2. */
+	return get_unaligned_le16(ccmp_ptr) |
+	       (u64)get_unaligned_le32(ccmp_ptr + 4) << 16;
 }
 
 /**
