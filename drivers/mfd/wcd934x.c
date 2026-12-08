@@ -2,6 +2,7 @@
 // Copyright (c) 2019, Linaro Limited
 
 #include <linux/clk.h>
+#include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
@@ -123,6 +124,17 @@ static const struct regmap_config wcd934x_regmap_config = {
 
 static int wcd934x_bring_up(struct wcd934x_ddata *ddata)
 {
+	static const struct reg_sequence startup[] = {
+		REG_SEQ0(WCD934X_CODEC_RPM_RST_CTL, 0x01),
+		REG_SEQ0(WCD934X_SIDO_NEW_VOUT_A_STARTUP, 0x19),
+		/* Allow VOUT to settle before powering the codec. */
+		REG_SEQ(WCD934X_SIDO_NEW_VOUT_D_STARTUP, 0x15, 1000),
+		REG_SEQ0(WCD934X_CODEC_RPM_PWR_CDC_DIG_HM_CTL, 0x5),
+		REG_SEQ0(WCD934X_CODEC_RPM_PWR_CDC_DIG_HM_CTL, 0x7),
+		REG_SEQ0(WCD934X_CODEC_RPM_RST_CTL, 0x3),
+		REG_SEQ0(WCD934X_CODEC_RPM_RST_CTL, 0x7),
+		REG_SEQ0(WCD934X_CODEC_RPM_PWR_CDC_DIG_HM_CTL, 0x3),
+	};
 	struct regmap *regmap = ddata->regmap;
 	u16 id_minor, id_major;
 	int ret;
@@ -140,18 +152,20 @@ static int wcd934x_bring_up(struct wcd934x_ddata *ddata)
 	dev_info(ddata->dev, "WCD934x chip id major 0x%x, minor 0x%x\n",
 		 id_major, id_minor);
 
-	regmap_write(regmap, WCD934X_CODEC_RPM_RST_CTL, 0x01);
-	regmap_write(regmap, WCD934X_SIDO_NEW_VOUT_A_STARTUP, 0x19);
-	regmap_write(regmap, WCD934X_SIDO_NEW_VOUT_D_STARTUP, 0x15);
-	/* Add 1msec delay for VOUT to settle */
-	usleep_range(1000, 1100);
-	regmap_write(regmap, WCD934X_CODEC_RPM_PWR_CDC_DIG_HM_CTL, 0x5);
-	regmap_write(regmap, WCD934X_CODEC_RPM_PWR_CDC_DIG_HM_CTL, 0x7);
-	regmap_write(regmap, WCD934X_CODEC_RPM_RST_CTL, 0x3);
-	regmap_write(regmap, WCD934X_CODEC_RPM_RST_CTL, 0x7);
-	regmap_write(regmap, WCD934X_CODEC_RPM_PWR_CDC_DIG_HM_CTL, 0x3);
+	return regmap_multi_reg_write(regmap, startup, ARRAY_SIZE(startup));
+}
 
-	return 0;
+static void wcd934x_slim_status_down(struct slim_device *sdev)
+{
+	struct device *dev = &sdev->dev;
+	struct wcd934x_ddata *ddata = dev_get_drvdata(dev);
+
+	if (!ddata->regmap)
+		return;
+
+	devres_release_group(dev, ddata);
+	ddata->irq_data = NULL;
+	ddata->regmap = NULL;
 }
 
 static int wcd934x_slim_status_up(struct slim_device *sdev)
@@ -161,17 +175,20 @@ static int wcd934x_slim_status_up(struct slim_device *sdev)
 	int ret;
 
 	ddata = dev_get_drvdata(dev);
+	if (!devres_open_group(dev, ddata, GFP_KERNEL))
+		return -ENOMEM;
 
-	ddata->regmap = regmap_init_slimbus(sdev, &wcd934x_regmap_config);
+	ddata->regmap = devm_regmap_init_slimbus(sdev, &wcd934x_regmap_config);
 	if (IS_ERR(ddata->regmap)) {
 		dev_err(dev, "Error allocating slim regmap\n");
-		return PTR_ERR(ddata->regmap);
+		ret = PTR_ERR(ddata->regmap);
+		goto err_release_group;
 	}
 
 	ret = wcd934x_bring_up(ddata);
 	if (ret) {
 		dev_err(dev, "Failed to bring up WCD934X: err = %d\n", ret);
-		return ret;
+		goto err_release_group;
 	}
 
 	ret = devm_regmap_add_irq_chip(dev, ddata->regmap, ddata->irq,
@@ -180,17 +197,22 @@ static int wcd934x_slim_status_up(struct slim_device *sdev)
 				       &ddata->irq_data);
 	if (ret) {
 		dev_err(dev, "Failed to add IRQ chip: err = %d\n", ret);
-		return ret;
+		goto err_release_group;
 	}
 
-	ret = mfd_add_devices(dev, PLATFORM_DEVID_AUTO, wcd934x_devices,
-			      ARRAY_SIZE(wcd934x_devices), NULL, 0, NULL);
+	ret = devm_mfd_add_devices(dev, PLATFORM_DEVID_AUTO, wcd934x_devices,
+				   ARRAY_SIZE(wcd934x_devices), NULL, 0, NULL);
 	if (ret) {
 		dev_err(dev, "Failed to add child devices: err = %d\n",
 			ret);
-		return ret;
+		goto err_release_group;
 	}
 
+	devres_close_group(dev, ddata);
+	return 0;
+
+err_release_group:
+	wcd934x_slim_status_down(sdev);
 	return ret;
 }
 
@@ -201,7 +223,7 @@ static int wcd934x_slim_status(struct slim_device *sdev,
 	case SLIM_DEVICE_STATUS_UP:
 		return wcd934x_slim_status_up(sdev);
 	case SLIM_DEVICE_STATUS_DOWN:
-		mfd_remove_devices(&sdev->dev);
+		wcd934x_slim_status_down(sdev);
 		break;
 	default:
 		return -EINVAL;
@@ -281,8 +303,8 @@ static void wcd934x_slim_remove(struct slim_device *sdev)
 {
 	struct wcd934x_ddata *ddata = dev_get_drvdata(&sdev->dev);
 
+	wcd934x_slim_status_down(sdev);
 	regulator_bulk_disable(WCD934X_MAX_SUPPLY, ddata->supplies);
-	mfd_remove_devices(&sdev->dev);
 }
 
 static const struct slim_device_id wcd934x_slim_id[] = {
