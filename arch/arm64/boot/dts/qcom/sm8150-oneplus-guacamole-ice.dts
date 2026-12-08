@@ -45,6 +45,12 @@
 	status = "okay";
 };
 
+&venus {
+	compatible = "oneplus,guacamole-venus", "qcom,sm8150-venus";
+	firmware-name = "venus.mdt";
+	status = "okay";
+};
+
 &soc {
 	bt_bam: dma-controller@17204000 {
 		compatible = "qcom,bam-v1.7.4", "qcom,bam-v1.7.0";
