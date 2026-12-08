@@ -213,6 +213,9 @@ EXPORT_SYMBOL_GPL(venus_msm_event);
 
 int venus_msm_flush(struct venus_inst *inst, u32 flags)
 {
+	struct venus_core *core = inst->core;
+	struct device *dev = inst->session_type == VIDC_SESSION_TYPE_DEC ?
+			     core->dev_dec : core->dev_enc;
 	u32 flush_type;
 	int ret = 0;
 
@@ -231,8 +234,13 @@ int venus_msm_flush(struct venus_inst *inst, u32 flags)
 	}
 
 	mutex_lock(&inst->lock);
-	if (inst->state == INST_START)
-		ret = hfi_session_flush(inst, flush_type, true);
+	if (inst->state == INST_START) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (!ret) {
+			ret = hfi_session_flush(inst, flush_type, true);
+			pm_runtime_put_autosuspend(dev);
+		}
+	}
 	mutex_unlock(&inst->lock);
 	if (!ret)
 		venus_msm_event(inst, VIDC_MSM_EVENT_FLUSH_DONE, &flags, sizeof(flags));
