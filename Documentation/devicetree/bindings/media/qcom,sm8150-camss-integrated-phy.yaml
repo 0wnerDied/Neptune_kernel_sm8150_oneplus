@@ -84,6 +84,14 @@ properties:
       - const: hf_0_mnoc
       - const: hf_1_mnoc
 
+  leds:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - description: First rear flash LED
+        maxItems: 1
+      - description: Second rear flash LED
+        maxItems: 1
+
   power-domains:
     items:
       - description: IFE0 GDSC
