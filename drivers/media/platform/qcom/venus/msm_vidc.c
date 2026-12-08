@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/math.h>
 #include <linux/overflow.h>
 #include <linux/pm_runtime.h>
 #include <linux/version.h>
@@ -261,6 +262,30 @@ u32 venus_msm_pixel_format(u32 pixfmt, bool to_native)
 	return pixfmt;
 }
 EXPORT_SYMBOL_GPL(venus_msm_pixel_format);
+
+void venus_msm_raw_layout(struct v4l2_pix_format_mplane *pixmp)
+{
+	struct v4l2_plane_pix_format *plane = &pixmp->plane_fmt[0];
+	u32 width = pixmp->width;
+
+	switch (pixmp->pixelformat) {
+	case V4L2_PIX_FMT_NV12:
+	case V4L2_PIX_FMT_NV21:
+	case V4L2_PIX_FMT_QC08C:
+		plane->bytesperline = ALIGN(width, 128);
+		plane->reserved[0] = ALIGN(pixmp->height, 32);
+		break;
+	case V4L2_PIX_FMT_QC10C:
+		plane->bytesperline = roundup(width, 192) * 4 / 3;
+		plane->reserved[0] = ALIGN(pixmp->height, 16);
+		break;
+	case V4L2_PIX_FMT_P010:
+		plane->bytesperline = ALIGN(width * 2, 256);
+		plane->reserved[0] = ALIGN(pixmp->height, 32);
+		break;
+	}
+}
+EXPORT_SYMBOL_GPL(venus_msm_raw_layout);
 
 u32 venus_msm_buffer_flags(u32 flags, u32 hfi_flags)
 {
