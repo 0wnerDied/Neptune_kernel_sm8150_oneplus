@@ -12,10 +12,8 @@
 
 #define pr_fmt(fmt) "icnss: " fmt
 
-#include <asm/dma-iommu.h>
 #include <linux/of_address.h>
 #include <linux/clk.h>
-#include <linux/iommu.h>
 #include <linux/export.h>
 #include <linux/err.h>
 #include <linux/of.h>
@@ -2401,63 +2399,26 @@ int icnss_get_irq(struct device *dev, int ce_id)
 }
 EXPORT_SYMBOL(icnss_get_irq);
 
-struct dma_iommu_mapping *icnss_smmu_get_mapping(struct device *dev)
+struct iommu_domain *icnss_smmu_get_domain(struct device *dev)
 {
 	struct icnss_priv *priv = dev_get_drvdata(dev);
 
-	if (!priv) {
-		icnss_pr_err("Invalid drvdata: dev %pK, data %pK\n",
-			     dev, priv);
+	if (!priv || !priv->smmu)
 		return NULL;
-	}
 
-	return priv->smmu_mapping;
+	return icnss_smmu_domain(priv->smmu);
 }
-EXPORT_SYMBOL(icnss_smmu_get_mapping);
+EXPORT_SYMBOL(icnss_smmu_get_domain);
 
-int icnss_smmu_map(struct device *dev,
-		   phys_addr_t paddr, uint32_t *iova_addr, size_t size)
+int icnss_smmu_map(struct device *dev, phys_addr_t paddr, u32 *iova_addr,
+		   size_t size)
 {
 	struct icnss_priv *priv = dev_get_drvdata(dev);
-	unsigned long iova;
-	size_t len;
-	int ret = 0;
 
-	if (!priv) {
-		icnss_pr_err("Invalid drvdata: dev %pK, data %pK\n",
-			     dev, priv);
-		return -EINVAL;
-	}
+	if (!priv || !priv->smmu)
+		return -ENODEV;
 
-	if (!iova_addr) {
-		icnss_pr_err("iova_addr is NULL, paddr %pa, size %zu\n",
-			     &paddr, size);
-		return -EINVAL;
-	}
-
-	len = roundup(size + paddr - rounddown(paddr, PAGE_SIZE), PAGE_SIZE);
-	iova = roundup(penv->smmu_iova_ipa_start, PAGE_SIZE);
-
-	if (iova >= priv->smmu_iova_ipa_start + priv->smmu_iova_ipa_len) {
-		icnss_pr_err("No IOVA space to map, iova %lx, smmu_iova_ipa_start %pad, smmu_iova_ipa_len %zu\n",
-			     iova,
-			     &priv->smmu_iova_ipa_start,
-			     priv->smmu_iova_ipa_len);
-		return -ENOMEM;
-	}
-
-	ret = iommu_map(priv->smmu_mapping->domain, iova,
-			rounddown(paddr, PAGE_SIZE), len,
-			IOMMU_READ | IOMMU_WRITE);
-	if (ret) {
-		icnss_pr_err("PA to IOVA mapping failed, ret %d\n", ret);
-		return ret;
-	}
-
-	priv->smmu_iova_ipa_start = iova + len;
-	*iova_addr = (uint32_t)(iova + paddr - rounddown(paddr, PAGE_SIZE));
-
-	return 0;
+	return icnss_smmu_map_doorbell(priv->smmu, paddr, iova_addr, size);
 }
 EXPORT_SYMBOL(icnss_smmu_map);
 
@@ -2557,108 +2518,6 @@ int icnss_idle_restart(struct device *dev)
 }
 EXPORT_SYMBOL(icnss_idle_restart);
 
-
-static int icnss_smmu_init(struct icnss_priv *priv)
-{
-	struct dma_iommu_mapping *mapping;
-	int atomic_ctx = 1;
-	int s1_bypass = 1;
-	int fast = 1;
-	int stall_disable = 1;
-	int non_fatal_faults = 1;
-	int ret = 0;
-
-	icnss_pr_dbg("Initializing SMMU\n");
-
-	mapping = arm_iommu_create_mapping(&platform_bus_type,
-					   priv->smmu_iova_start,
-					   priv->smmu_iova_len);
-	if (IS_ERR(mapping)) {
-		icnss_pr_err("Create mapping failed, err = %d\n", ret);
-		ret = PTR_ERR(mapping);
-		goto map_fail;
-	}
-
-	if (priv->bypass_s1_smmu) {
-		ret = iommu_domain_set_attr(mapping->domain,
-					    DOMAIN_ATTR_S1_BYPASS,
-					    &s1_bypass);
-		if (ret < 0) {
-			icnss_pr_err("Set s1_bypass attribute failed, err = %d\n",
-				     ret);
-			goto set_attr_fail;
-		}
-		icnss_pr_dbg("SMMU S1 BYPASS\n");
-	} else {
-		ret = iommu_domain_set_attr(mapping->domain,
-					    DOMAIN_ATTR_ATOMIC,
-					    &atomic_ctx);
-		if (ret < 0) {
-			icnss_pr_err("Set atomic_ctx attribute failed, err = %d\n",
-				     ret);
-			goto set_attr_fail;
-		}
-		icnss_pr_dbg("SMMU ATTR ATOMIC\n");
-
-		ret = iommu_domain_set_attr(mapping->domain,
-					    DOMAIN_ATTR_FAST,
-					    &fast);
-		if (ret < 0) {
-			icnss_pr_err("Set fast map attribute failed, err = %d\n",
-				     ret);
-			goto set_attr_fail;
-		}
-		icnss_pr_dbg("SMMU FAST map set\n");
-
-		ret = iommu_domain_set_attr(mapping->domain,
-					    DOMAIN_ATTR_CB_STALL_DISABLE,
-					    &stall_disable);
-		if (ret < 0) {
-			icnss_pr_err("Set stall disable map attribute failed, err = %d\n",
-				     ret);
-			goto set_attr_fail;
-		}
-		icnss_pr_dbg("SMMU STALL DISABLE map set\n");
-
-		ret = iommu_domain_set_attr(mapping->domain,
-					    DOMAIN_ATTR_NON_FATAL_FAULTS,
-					    &non_fatal_faults);
-		if (ret) {
-			icnss_pr_err("Failed to set SMMU non_fatal_faults attribute, err = %d\n",
-				    ret);
-			goto set_attr_fail;
-		}
-		icnss_pr_dbg("SMMU NON FATAL map set\n");
-	}
-
-	ret = arm_iommu_attach_device(&priv->pdev->dev, mapping);
-	if (ret < 0) {
-		icnss_pr_err("Attach device failed, err = %d\n", ret);
-		goto attach_fail;
-	}
-
-	priv->smmu_mapping = mapping;
-
-	return ret;
-
-attach_fail:
-set_attr_fail:
-	arm_iommu_release_mapping(mapping);
-map_fail:
-	return ret;
-}
-
-
-static void icnss_smmu_deinit(struct icnss_priv *priv)
-{
-	if (!priv->smmu_mapping)
-		return;
-
-	arm_iommu_detach_device(&priv->pdev->dev);
-	arm_iommu_release_mapping(priv->smmu_mapping);
-
-	priv->smmu_mapping = NULL;
-}
 
 static int icnss_get_vreg_info(struct device *dev,
 			       struct icnss_vreg_info *vreg_info)
@@ -3634,11 +3493,6 @@ static int icnss_probe(struct platform_device *pdev)
 			goto out;
 	}
 
-	if (of_property_read_bool(pdev->dev.of_node, "qcom,smmu-s1-bypass"))
-		priv->bypass_s1_smmu = true;
-
-	icnss_pr_dbg("SMMU S1 BYPASS = %d\n", priv->bypass_s1_smmu);
-
 	if (of_property_read_bool(pdev->dev.of_node, "qcom,hyp_disabled"))
 		priv->is_hyp_disabled = true;
 
@@ -3668,6 +3522,13 @@ static int icnss_probe(struct platform_device *pdev)
 		if (ret < 0)
 			goto out;
 		priv->ce_irqs[i] = ret;
+	}
+
+	priv->smmu = icnss_smmu_init(pdev);
+	if (IS_ERR(priv->smmu)) {
+		ret = dev_err_probe(dev, PTR_ERR(priv->smmu),
+				    "failed to initialize WLAN DMA isolation\n");
+		goto out;
 	}
 
 	if (of_property_present(dev->of_node, "qcom,wlan-msa-fixed-region")) {
@@ -3700,38 +3561,6 @@ static int icnss_probe(struct platform_device *pdev)
 	icnss_pr_dbg("MSA pa: %pa, MSA va: 0x%pK MSA Memory Size: 0x%x\n",
 		     &priv->msa_pa, (void *)priv->msa_va, priv->msa_mem_size);
 
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
-					   "smmu_iova_base");
-	if (!res) {
-		icnss_pr_err("SMMU IOVA base not found\n");
-	} else {
-		priv->smmu_iova_start = res->start;
-		priv->smmu_iova_len = resource_size(res);
-		icnss_pr_dbg("SMMU IOVA start: %pa, len: %zu\n",
-			     &priv->smmu_iova_start, priv->smmu_iova_len);
-
-		res = platform_get_resource_byname(pdev,
-						   IORESOURCE_MEM,
-						   "smmu_iova_ipa");
-		if (!res) {
-			icnss_pr_err("SMMU IOVA IPA not found\n");
-		} else {
-			priv->smmu_iova_ipa_start = res->start;
-			priv->smmu_iova_ipa_len = resource_size(res);
-			icnss_pr_dbg("SMMU IOVA IPA start: %pa, len: %zu\n",
-				     &priv->smmu_iova_ipa_start,
-				     priv->smmu_iova_ipa_len);
-		}
-
-		ret = icnss_smmu_init(priv);
-		if (ret < 0) {
-			icnss_pr_err("SMMU init failed, err = %d, start: %pad, len: %zx\n",
-				     ret, &priv->smmu_iova_start,
-				     priv->smmu_iova_len);
-			goto out;
-		}
-	}
-
 	if (of_property_read_bool(pdev->dev.of_node,
 				  "qcom,clk-monitor-enable")) {
 		priv->clk_monitor_enable = true;
@@ -3741,7 +3570,7 @@ static int icnss_probe(struct platform_device *pdev)
 	if (priv->clk_monitor_enable) {
 		ret = icnss_ext_modem_ssr_register_notifier(priv);
 		if (ret)
-			goto out_smmu_deinit;
+			goto out;
 
 		ret = icnss_register_esoc_client(priv);
 		if (ret)
@@ -3793,8 +3622,6 @@ out_unregister_esoc_client:
 	icnss_unregister_esoc_client(priv);
 out_unregister_ext_modem:
 	icnss_ext_modem_ssr_unregister_notifier(priv);
-out_smmu_deinit:
-	icnss_smmu_deinit(priv);
 out:
 	dev_set_drvdata(dev, NULL);
 
