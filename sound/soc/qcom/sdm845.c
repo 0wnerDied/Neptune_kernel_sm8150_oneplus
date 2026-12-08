@@ -7,6 +7,7 @@
 #include <dt-bindings/sound/qcom,q6asm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
@@ -49,6 +50,9 @@ struct sdm845_snd_data {
 	struct mutex bt_rate_lock; /* Protects paired RX and TX rate updates. */
 	unsigned int bt_rate[SNDRV_PCM_STREAM_LAST + 1];
 	bool stream_prepared[AFE_PORT_MAX];
+	struct pinctrl *quat_pinctrl;
+	struct pinctrl_state *quat_mi2s_active;
+	struct pinctrl_state *quat_mi2s_idle;
 	uint32_t pri_mi2s_clk_count;
 	uint32_t sec_mi2s_clk_count;
 	uint32_t quat_mi2s_clk_count;
@@ -482,6 +486,24 @@ static bool guacamole_is_quat_mi2s(struct snd_soc_card *card, int id)
 	       (id == QUATERNARY_MI2S_RX || id == QUATERNARY_MI2S_TX);
 }
 
+static void guacamole_quat_mi2s_stop(struct snd_soc_pcm_runtime *rtd)
+{
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
+	int ret;
+
+	ret = snd_soc_dai_set_sysclk(cpu, Q6AFE_LPASS_CLK_ID_QUAD_MI2S_IBIT,
+				     0, SND_SOC_CLOCK_OUT);
+	if (ret)
+		dev_err(rtd->dev, "Failed to stop QUAT I2S bit clock: %d\n", ret);
+
+	if (data->quat_mi2s_idle) {
+		ret = pinctrl_select_state(data->quat_pinctrl, data->quat_mi2s_idle);
+		if (ret)
+			dev_err(rtd->dev, "Failed to idle QUAT I2S pins: %d\n", ret);
+	}
+}
+
 static int guacamole_quat_mi2s_startup(struct snd_soc_pcm_runtime *rtd)
 {
 	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
@@ -494,6 +516,14 @@ static int guacamole_quat_mi2s_startup(struct snd_soc_pcm_runtime *rtd)
 					     GUACAMOLE_QUAT_MI2S_BCLK, SND_SOC_CLOCK_OUT);
 		if (ret)
 			return ret;
+
+		if (data->quat_mi2s_active) {
+			ret = pinctrl_select_state(data->quat_pinctrl, data->quat_mi2s_active);
+			if (ret) {
+				guacamole_quat_mi2s_stop(rtd);
+				return ret;
+			}
+		}
 	}
 
 	data->quat_mi2s_clk_count++;
@@ -610,8 +640,7 @@ static void  sdm845_snd_shutdown(struct snd_pcm_substream *substream)
 	if (guacamole_is_quat_mi2s(card, cpu_dai->id)) {
 		snd_soc_dpcm_mutex_assert_held(rtd);
 		if (--data->quat_mi2s_clk_count == 0)
-			snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_QUAD_MI2S_IBIT,
-					       0, SND_SOC_CLOCK_OUT);
+			guacamole_quat_mi2s_stop(rtd);
 		return;
 	}
 
@@ -773,6 +802,23 @@ static void sdm845_add_ops(struct snd_soc_card *card)
 	}
 }
 
+static int guacamole_init_quat_pins(struct device *dev, struct sdm845_snd_data *data)
+{
+	if (of_property_match_string(dev->of_node, "pinctrl-names", "quat-mi2s") < 0)
+		return 0;
+
+	data->quat_pinctrl = devm_pinctrl_get(dev);
+	if (IS_ERR(data->quat_pinctrl))
+		return PTR_ERR(data->quat_pinctrl);
+
+	data->quat_mi2s_active = pinctrl_lookup_state(data->quat_pinctrl, "quat-mi2s");
+	if (IS_ERR(data->quat_mi2s_active))
+		return PTR_ERR(data->quat_mi2s_active);
+
+	data->quat_mi2s_idle = pinctrl_lookup_state(data->quat_pinctrl, PINCTRL_STATE_DEFAULT);
+	return PTR_ERR_OR_ZERO(data->quat_mi2s_idle);
+}
+
 static int sdm845_snd_platform_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card;
@@ -800,8 +846,12 @@ static int sdm845_snd_platform_probe(struct platform_device *pdev)
 	card->num_controls = ARRAY_SIZE(sdm845_snd_controls);
 	card->dev = dev;
 	card->owner = THIS_MODULE;
-	if (sdm845_is_guacamole_card(card))
+	if (sdm845_is_guacamole_card(card)) {
+		ret = guacamole_init_quat_pins(dev, data);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to get QUAT I2S pins\n");
 		card->late_probe = guacamole_snd_late_probe;
+	}
 	dev_set_drvdata(dev, card);
 	ret = qcom_snd_parse_of(card);
 	if (ret)
@@ -813,13 +863,12 @@ static int sdm845_snd_platform_probe(struct platform_device *pdev)
 	return devm_snd_soc_register_card(dev, card);
 }
 
-static const struct of_device_id sdm845_snd_device_id[]  = {
+static const struct of_device_id sdm845_snd_device_id[5] = {
 	{ .compatible = "qcom,sdm845-sndcard" },
 	/* Do not grow the list for compatible devices */
 	{ .compatible = "qcom,db845c-sndcard" },
 	{ .compatible = "lenovo,yoga-c630-sndcard" },
 	{ .compatible = "oneplus,guacamole-sndcard", .data = "sm8150" },
-	{},
 };
 MODULE_DEVICE_TABLE(of, sdm845_snd_device_id);
 
