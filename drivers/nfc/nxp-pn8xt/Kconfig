@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config NFC_NXP_PN8XT
+	tristate "NXP PN8xT NFC and secure element for OnePlus"
+	depends on I2C && SPI && GPIOLIB && OF && ONEPLUS_BOOT_MODE
+	help
+	  Provide the legacy Android interfaces for the PN553 NFC controller
+	  over I2C and its P73 embedded secure element over SPI. Userspace
+	  implements the NFC protocol and coordinates secure element access.
+	  The driver is independent of the kernel NFC protocol stack.
+	  The module will be called nxp-pn8xt.
