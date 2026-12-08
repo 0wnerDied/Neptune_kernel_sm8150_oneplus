@@ -2,6 +2,9 @@
 #ifndef QCOM_CAMSS_CAMX_PRIV_H
 #define QCOM_CAMSS_CAMX_PRIV_H
 
+#include <linux/atomic.h>
+#include <linux/kfifo.h>
+#include <linux/workqueue.h>
 #include <linux/xarray.h>
 #include <media/i2c/camx-sensor.h>
 #include <media/media-device.h>
@@ -61,6 +64,13 @@ struct camx_ife_votes {
 	u32 fps;
 };
 
+struct camx_ife_sof {
+	u64 request_id;
+	u64 qtimer_ns;
+	u64 boot_ns;
+	u32 sequence;
+};
+
 struct camss_camx_ife {
 	struct cam_isp_query_cap_cmd caps;
 	struct video_device *node;
@@ -73,7 +83,13 @@ struct camss_camx_ife {
 	struct v4l2_mbus_framefmt old_vfe_fmt[MSM_VFE_PADS_NUM];
 	struct v4l2_format old_video_fmt;
 	struct file *lease;
-	struct camx_ife_frame *frame;
+	struct camx_ife_frame *init_frame;
+	struct workqueue_struct *complete_wq;
+	struct work_struct rearm;
+	struct work_struct report_sof;
+	DECLARE_KFIFO(sof, struct camx_ife_sof, 32);
+	atomic_t queued_frames;
+	u32 sof_sequence;
 	struct camx_ife_votes votes;
 	struct clk *vfe_vote;
 	struct clk *csid_vote;
@@ -120,6 +136,14 @@ s32 camss_camx_handle_alloc(struct camss_camx_file *ctx,
 bool camss_camx_handle_is_live(struct camss_camx_file *ctx, s32 handle,
 			       enum camss_camx_handle_type type);
 void camss_camx_handle_drop(struct camss_camx_file *ctx, s32 handle);
+int camss_camx_stage_ife_request(struct camss_camx *camx, s32 device,
+				 u64 request_id, struct camx_ife_frame *frame);
+void camss_camx_arm_pending(struct camss_camx *camx, s32 device);
+void camss_camx_cancel_pending(struct camss_camx *camx, s32 device);
+void camss_camx_request_sof(struct camss_camx *camx, s32 device, u64 request_id,
+			   u32 frame_id, u64 qtimer_ns, u64 boot_ns);
+int camss_camx_ife_arm_request(struct camss_camx *camx, struct camx_ife_frame *frame);
+void camss_camx_ife_discard_request(struct camx_ife_frame *frame);
 int camss_camx_register_devnode(struct camss_camx *camx, struct video_device *video,
 				u32 function);
 int camss_camx_csiphy_register(struct camss *camss, struct camss_camx *camx);
@@ -130,6 +154,7 @@ struct camss_video *camss_camx_ife_phy_ready(struct camss_camx *camx, s32 sessio
 					    const struct csiphy_device *phy);
 void camss_camx_ife_release_route(struct camss_camx *camx);
 void camss_camx_ife_release(struct camss_camx *camx);
+void camss_camx_ife_flush_work(struct camss_camx *camx);
 
 #if IS_BUILTIN(CONFIG_LEDS_QCOM_FLASH)
 int camss_camx_flash_register(struct camss *camss, struct camss_camx *camx);
@@ -180,16 +205,23 @@ struct camx_ife_output {
 	s32 fence;
 };
 
-struct camx_ife_init {
+enum camx_ife_packet_type {
+	CAMX_IFE_INIT,
+	CAMX_IFE_UPDATE,
+};
+
+struct camx_ife_config {
 	struct camx_ife_votes votes;
 	struct camx_ife_output output;
+	u64 request_id;
+	enum camx_ife_packet_type type;
 	bool flush_halt;
 };
 
-int camss_camx_parse_ife_init(struct cam_crm_memory *mem,
-			      const struct cam_config_dev_cmd *cmd,
-			      const struct v4l2_pix_format_mplane *pix,
-			      struct camx_ife_init *init);
+int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
+				const struct cam_config_dev_cmd *cmd,
+				const struct v4l2_pix_format_mplane *pix,
+				struct camx_ife_config *config);
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_OIS)
 void camss_camx_ois_register(struct camss *camss);

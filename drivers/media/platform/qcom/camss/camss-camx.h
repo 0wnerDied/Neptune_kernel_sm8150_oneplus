@@ -7,6 +7,7 @@
 
 struct camss;
 struct camss_camx;
+struct vfe_line;
 
 #define CAM_CRM_DMA_TOKEN	1
 
@@ -23,5 +24,11 @@ long camss_camx_subdev_compat_ioctl(struct v4l2_subdev *sd, unsigned int cmd,
 int camss_camx_cpas_register(struct device *dev, struct v4l2_device *v4l2,
 			     struct camss_camx_cpas *cpas);
 int camss_camx_ife_register(struct camss *camss, struct camss_camx *camx);
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+void camss_camx_ife_capture_sof(struct vfe_line *line);
+#else
+static inline void camss_camx_ife_capture_sof(struct vfe_line *line) { }
+#endif
 
 #endif

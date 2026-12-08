@@ -10,6 +10,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/of.h>
 
 #include "camss-csid.h"
@@ -85,6 +86,8 @@
 #define CSID_IPP_FRM_DROP_PERIOD	0x210
 #define CSID_IPP_IRQ_SUBSAMPLE_PATTERN	0x214
 #define CSID_IPP_IRQ_SUBSAMPLE_PERIOD	0x218
+#define CSID_IPP_SOF_TIME_LO		0x290
+#define CSID_IPP_SOF_TIME_HI		0x294
 #define CSID_IPP_PIX_DROP_PATTERN	0x224
 #define CSID_IPP_PIX_DROP_PERIOD	0x228
 #define CSID_IPP_LINE_DROP_PATTERN	0x22c
@@ -496,6 +499,20 @@ static void csid_subdev_init(struct csid_device *csid)
 {
 	csid->testgen.modes = csid_testgen_modes;
 	csid->testgen.nmodes = CSID_PAYLOAD_MODE_NUM_SUPPORTED_GEN2;
+}
+
+u64 camss_csid_gen2_ipp_sof_ns(const struct csid_device *csid)
+{
+	u32 high = readl_relaxed(csid->base + CSID_IPP_SOF_TIME_HI);
+	u32 low = readl_relaxed(csid->base + CSID_IPP_SOF_TIME_LO);
+	u64 ticks;
+
+	if (high != readl_relaxed(csid->base + CSID_IPP_SOF_TIME_HI))
+		return 0;
+	ticks = (u64)high << 32 | low;
+
+	/* The CSID latches the 19.2 MHz QTimer at the IPP start of frame. */
+	return mul_u64_u32_div(ticks, 10000, 192);
 }
 
 const struct csid_hw_ops csid_ops_gen2 = {
