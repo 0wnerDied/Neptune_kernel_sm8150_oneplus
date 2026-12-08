@@ -100,6 +100,11 @@ struct camx_ife_sof {
 	u32 sequence;
 };
 
+struct camx_ife_hfr_config {
+	u32 batch_outputs;
+	u8 period;
+};
+
 #define CAMX_FULL_IFES	2
 
 struct camx_ife_rdi {
@@ -136,6 +141,7 @@ struct camss_camx_ife {
 	u16 stats_mask;
 	bool face_detection;
 	struct vfe_175_ubwc_config ubwc;
+	struct camx_ife_hfr_config hfr;
 	struct media_link *added_links[1 + VFE_LINE_NUM_MAX];
 	struct v4l2_mbus_framefmt old_phy_fmt[MSM_CSIPHY_PADS_NUM];
 	struct v4l2_mbus_framefmt old_csid_fmt[MSM_CSID_PADS_NUM];
@@ -150,6 +156,7 @@ struct camss_camx_ife {
 	DECLARE_KFIFO(sof, struct camx_ife_sof, 32);
 	atomic_t queued_frames;
 	u32 sof_sequence;
+	u32 hfr_boundary;
 	u64 peer_sof_request;
 	struct camx_ife_votes votes;
 	struct clk *vfe_vote;
@@ -387,6 +394,7 @@ struct camx_ife_output {
 	struct camx_ife_buffer_plane planes[2];
 	unsigned int num_planes;
 	s32 fence;
+	u8 frames;
 };
 
 enum camx_ife_packet_type {
@@ -396,6 +404,7 @@ enum camx_ife_packet_type {
 
 struct camx_ife_config {
 	struct camx_ife_votes votes;
+	struct camx_ife_hfr_config hfr;
 	struct camx_ife_output outputs[CAMX_IFE_MAX_OUTPUTS];
 	unsigned int num_outputs;
 	u16 stats_mask;

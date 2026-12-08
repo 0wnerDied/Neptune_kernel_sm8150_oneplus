@@ -142,6 +142,7 @@ struct vfe_output {
 	};
 	enum vfe_output_state state;
 	unsigned int sequence;
+	u8 comp_pending;
 
 	int wait_reg_update;
 	struct completion sof;
@@ -166,6 +167,8 @@ struct vfe_line {
 	struct vfe_175_ubwc_config camif_ubwc;
 	struct vfe_175_stripe camx_stripes[VFE_175_CAMIF_MAX_PLANES];
 	unsigned long camx_sync_mask;
+	u32 rdi_frame_inc;
+	u32 rdi_batch_addresses;
 	struct vfe_175_aux_output aux[VFE_175_AUX_COUNT];
 	u8 num_aux;
 	struct vfe_output output;
@@ -195,7 +198,7 @@ struct vfe_hw_ops {
 			     struct vfe_line *line);
 	void (*vfe_wm_stop)(struct vfe_device *vfe, u8 wm);
 	void (*vfe_select_wms)(struct vfe_device *vfe, struct vfe_line *line,
-			       unsigned long mask, u16 stats_mask);
+			      unsigned long mask, const struct camss_buffer *buf);
 	void (*vfe_buf_done)(struct vfe_device *vfe, int port_id);
 	void (*vfe_wm_update)(struct vfe_device *vfe, u8 wm, u32 addr,
 			      struct vfe_line *line);
@@ -377,6 +380,7 @@ int vfe_enable_v2(struct vfe_line *line);
  * @wm: Write master id
  */
 void vfe_buf_done(struct vfe_device *vfe, int wm);
+void vfe_buf_comp_done(struct vfe_device *vfe, int wm, u8 groups);
 
 /*
  * vfe_get_output_v2 - Get vfe output line
