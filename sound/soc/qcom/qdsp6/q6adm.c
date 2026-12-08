@@ -2,7 +2,9 @@
 // Copyright (c) 2011-2017, The Linux Foundation. All rights reserved.
 // Copyright (c) 2018, Linaro Limited
 
+#include <linux/completion.h>
 #include <linux/device.h>
+#include <linux/dma-buf.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kref.h>
@@ -11,20 +13,28 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/sched.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/apr.h>
+#include <linux/unaligned.h>
 #include <linux/wait.h>
 #include <sound/asound.h>
 #include "q6adm.h"
 #include "q6afe.h"
 #include "q6core.h"
 #include "q6dsp-common.h"
+#include "q6dsp-dma.h"
 #include "q6dsp-errno.h"
 
 #define ADM_CMD_DEVICE_OPEN_V5		0x00010326
 #define ADM_CMDRSP_DEVICE_OPEN_V5	0x00010329
 #define ADM_CMD_DEVICE_CLOSE_V5		0x00010327
 #define ADM_CMD_MATRIX_MAP_ROUTINGS_V5	0x00010325
+#define ADM_CMD_SHARED_MEM_MAP_REGIONS	0x00010322
+#define ADM_CMDRSP_SHARED_MEM_MAP_REGIONS	0x00010323
+#define ADM_CMD_SHARED_MEM_UNMAP_REGIONS	0x00010324
+#define ADM_CAL_TOKEN			BIT(31)
+#define ADM_MEMORY_MAP_SHMEM8_4K_POOL	3
 
 #define TIMEOUT_MS 1000
 #define RESET_COPP_ID 99
@@ -53,6 +63,14 @@ struct q6copp {
 	struct q6adm *adm;
 };
 
+struct q6adm_calibration_reply {
+	struct completion done;
+	u32 token;
+	u32 opcode;
+	u32 handle;
+	int status;
+};
+
 struct q6adm {
 	struct apr_device *apr;
 	struct device *dev;
@@ -63,7 +81,30 @@ struct q6adm {
 	struct aprv2_ibasic_rsp_result_t result;
 	struct mutex lock;
 	wait_queue_head_t matrix_map_wait;
+	struct device *dma_dev;
+	struct q6dsp_dma_lease *topology;
+	u32 topology_handle;
+	struct q6adm_calibration_reply cal_reply;
+	spinlock_t cal_lock; /* Protects only the APR calibration reply. */
 };
+
+static struct apr_driver qcom_q6adm_driver;
+static atomic_t q6adm_cal_sequence = ATOMIC_INIT(0);
+
+struct q6adm_calibration_map_packet {
+	struct apr_hdr hdr;
+	__le16 pool;
+	__le16 num_regions;
+	__le32 property;
+	__le32 address_lo;
+	__le32 address_hi;
+	__le32 size;
+} __packed;
+
+struct q6adm_calibration_unmap_packet {
+	struct apr_hdr hdr;
+	__le32 handle;
+} __packed;
 
 struct q6adm_cmd_device_open_v5 {
 	u16 flags;
@@ -186,6 +227,187 @@ static void q6adm_free_copp(struct kref *ref)
 	kfree(c);
 }
 
+static void q6adm_calibration_response(struct q6adm *adm,
+				      const struct apr_resp_pkt *data)
+{
+	struct q6adm_calibration_reply *reply = &adm->cal_reply;
+	const u8 *payload = data->payload;
+	u32 status;
+
+	guard(spinlock_irqsave)(&adm->cal_lock);
+	if (reply->token != data->hdr.token || completion_done(&reply->done))
+		return;
+
+	switch (data->hdr.opcode) {
+	case ADM_CMDRSP_SHARED_MEM_MAP_REGIONS:
+		if (reply->opcode != ADM_CMD_SHARED_MEM_MAP_REGIONS)
+			return;
+		if (data->payload_size >= (int)sizeof(u32))
+			reply->handle = get_unaligned_le32(payload);
+		if (reply->handle)
+			reply->status = 0;
+		break;
+	case APR_BASIC_RSP_RESULT:
+		if (data->payload_size < 2 * (int)sizeof(u32))
+			break;
+		if (get_unaligned_le32(payload) != reply->opcode)
+			return;
+		status = get_unaligned_le32(payload + sizeof(u32));
+		if (status == ADSP_EPENDING ||
+		    (!status && reply->opcode == ADM_CMD_SHARED_MEM_MAP_REGIONS))
+			return;
+		switch (status) {
+		case ADSP_EOK:
+			reply->status = 0;
+			break;
+		case ADSP_EBADPARAM:
+		case ADSP_EUNSUPPORTED:
+		case ADSP_EVERSION:
+		case ADSP_ENORESOURCE:
+		case ADSP_ENOMEMORY:
+			reply->status = -EINVAL;
+			break;
+		default:
+			reply->status = -EREMOTEIO;
+			break;
+		}
+		break;
+	default:
+		return;
+	}
+	complete_all(&reply->done);
+}
+
+static int q6adm_send_calibration(struct q6adm *adm, struct q6dsp_dma_lease *lease,
+				 struct apr_pkt *pkt, u32 *handle, bool *uncertain)
+{
+	struct q6adm_calibration_reply *reply = &adm->cal_reply;
+	int ret;
+
+	lockdep_assert_held(&adm->dev->mutex);
+	pkt->hdr.token = ADM_CAL_TOKEN | atomic_inc_return(&q6adm_cal_sequence);
+	scoped_guard(spinlock_irqsave, &adm->cal_lock) {
+		reinit_completion(&reply->done);
+		reply->token = pkt->hdr.token;
+		reply->opcode = pkt->hdr.opcode;
+		reply->handle = 0;
+		reply->status = -EPROTO;
+	}
+
+	ret = q6dsp_dma_send_packet(lease, adm->apr, pkt);
+	if (ret >= 0)
+		wait_for_completion_timeout(&reply->done, msecs_to_jiffies(TIMEOUT_MS));
+
+	guard(spinlock_irqsave)(&adm->cal_lock);
+	if (ret >= 0) {
+		ret = completion_done(&reply->done) ? reply->status : -ETIMEDOUT;
+		if (handle) {
+			*handle = reply->handle;
+			*uncertain = ret && ret != -EINVAL;
+		}
+	}
+	reply->token = 0;
+	return ret;
+}
+
+/**
+ * q6adm_map_custom_topology() - Map the startup audio COPP topology buffer
+ * @dev: native Q6ADM APR service device, held by the caller
+ * @dmabuf: borrowed 4 KiB calibration allocation
+ *
+ * Map the original allocation before the loader fills it. The mapping and
+ * buffer reference belong to Q6ADM until calibration free or service removal.
+ * Return: zero on success or a negative errno.
+ */
+int q6adm_map_custom_topology(struct device *dev, struct dma_buf *dmabuf)
+{
+	struct q6adm_calibration_map_packet pkt = {
+		.hdr = {
+			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
+			.pkt_size = sizeof(pkt),
+			.opcode = ADM_CMD_SHARED_MEM_MAP_REGIONS,
+		},
+		.pool = cpu_to_le16(ADM_MEMORY_MAP_SHMEM8_4K_POOL),
+		.num_regions = cpu_to_le16(1),
+		.size = cpu_to_le32(SZ_4K),
+	};
+	struct q6dsp_dma_lease *lease;
+	bool uncertain = false;
+	struct q6adm *adm;
+	phys_addr_t addr;
+	u32 handle;
+	int ret;
+
+	if (dmabuf->size != SZ_4K)
+		return -EINVAL;
+
+	guard(device)(dev);
+	if (dev->driver != &qcom_q6adm_driver.driver || !device_is_bound(dev))
+		return -ENODEV;
+	adm = dev_get_drvdata(dev);
+	if (!adm->dma_dev)
+		return -EOPNOTSUPP;
+	if (adm->topology)
+		return -EBUSY;
+
+	lease = q6dsp_dma_import_buffer(adm->dma_dev, dmabuf, &addr);
+	if (IS_ERR(lease))
+		return PTR_ERR(lease);
+
+	if (!IS_ALIGNED(addr, SZ_4K)) {
+		ret = -ERANGE;
+		goto release_buffer;
+	}
+	pkt.address_lo = cpu_to_le32(lower_32_bits(addr));
+	pkt.address_hi = cpu_to_le32(upper_32_bits(addr));
+	ret = q6adm_send_calibration(adm, lease, (struct apr_pkt *)&pkt, &handle, &uncertain);
+	if (ret)
+		goto release_buffer;
+
+	adm->topology = lease;
+	adm->topology_handle = handle;
+	return 0;
+
+release_buffer:
+	q6dsp_dma_release_buffer(lease, uncertain);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6adm_map_custom_topology);
+
+/**
+ * q6adm_unmap_custom_topology() - Release the startup topology mapping
+ * @dev: native Q6ADM APR service device, held by the caller
+ *
+ * An unconfirmed DSP unmap transfers the buffer to the LPASS shutdown lease.
+ * Return: zero on confirmed release or a negative errno.
+ */
+int q6adm_unmap_custom_topology(struct device *dev)
+{
+	struct q6adm_calibration_unmap_packet pkt = {
+		.hdr = {
+			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
+			.pkt_size = sizeof(pkt),
+			.opcode = ADM_CMD_SHARED_MEM_UNMAP_REGIONS,
+		},
+	};
+	struct q6adm *adm;
+	int ret;
+
+	guard(device)(dev);
+	if (dev->driver != &qcom_q6adm_driver.driver || !device_is_bound(dev))
+		return -ENODEV;
+	adm = dev_get_drvdata(dev);
+	if (!adm->topology)
+		return -ENOENT;
+
+	pkt.handle = cpu_to_le32(adm->topology_handle);
+	ret = q6adm_send_calibration(adm, adm->topology, (struct apr_pkt *)&pkt, NULL, NULL);
+	q6dsp_dma_release_buffer(adm->topology, ret != 0);
+	adm->topology = NULL;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6adm_unmap_custom_topology);
+
 static int q6adm_callback(struct apr_device *adev, const struct apr_resp_pkt *data)
 {
 	const struct aprv2_ibasic_rsp_result_t *result = data->payload;
@@ -194,6 +416,10 @@ static int q6adm_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 	struct q6copp *copp;
 	struct q6adm *adm = dev_get_drvdata(&adev->dev);
 
+	if (hdr->token & ADM_CAL_TOKEN) {
+		q6adm_calibration_response(adm, data);
+		return 0;
+	}
 	if (!data->payload_size)
 		return 0;
 
@@ -577,9 +803,16 @@ static int q6adm_probe(struct apr_device *adev)
 	adm->apr = adev;
 	dev_set_drvdata(dev, adm);
 	adm->dev = dev;
+	if (of_property_present(dev->of_node, "qcom,dma-device")) {
+		adm->dma_dev = q6dsp_dma_get_device(dev);
+		if (IS_ERR(adm->dma_dev))
+			return dev_err_probe(dev, PTR_ERR(adm->dma_dev), "no audio DMA owner\n");
+	}
 	q6core_get_svc_api_info(adev->svc_id, &adm->ainfo);
 	mutex_init(&adm->lock);
 	init_waitqueue_head(&adm->matrix_map_wait);
+	spin_lock_init(&adm->cal_lock);
+	init_completion(&adm->cal_reply.done);
 
 	INIT_LIST_HEAD(&adm->copps_list);
 	spin_lock_init(&adm->copps_list_lock);
@@ -587,16 +820,24 @@ static int q6adm_probe(struct apr_device *adev)
 	return devm_of_platform_populate(dev);
 }
 
+static void q6adm_remove(struct apr_device *adev)
+{
+	struct q6adm *adm = dev_get_drvdata(&adev->dev);
+
+	if (adm->topology)
+		q6dsp_dma_release_buffer(adm->topology, true);
+}
+
 #ifdef CONFIG_OF
-static const struct of_device_id q6adm_device_id[]  = {
+static const struct of_device_id q6adm_device_id[2] = {
 	{ .compatible = "qcom,q6adm" },
-	{},
 };
 MODULE_DEVICE_TABLE(of, q6adm_device_id);
 #endif
 
 static struct apr_driver qcom_q6adm_driver = {
 	.probe = q6adm_probe,
+	.remove = q6adm_remove,
 	.callback = q6adm_callback,
 	.driver = {
 		.name = "qcom-q6adm",

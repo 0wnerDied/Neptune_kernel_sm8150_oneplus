@@ -374,6 +374,10 @@
 	qcom,dma-device = <&audio_dma>;
 };
 
+&q6adm {
+	qcom,dma-device = <&audio_dma>;
+};
+
 &soc {
 	fingerprint {
 		compatible = "goodix,gf9508";
