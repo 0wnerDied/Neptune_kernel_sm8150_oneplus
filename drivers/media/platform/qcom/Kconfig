@@ -15,3 +15,13 @@ config VIDEO_QCOM_GUACAMOLE_POPUP
 
 	  To compile this driver as a module, choose M here. The module
 	  will be called guacamole-camera-popup.
+
+config VIDEO_QCOM_CAM_SYNC
+	bool "Qualcomm legacy camera fence synchronization"
+	depends on VIDEO_DEV && MEDIA_CONTROLLER
+	select DMA_SHARED_BUFFER
+	help
+	  Provide the Qualcomm CamX legacy camera synchronization device
+	  used by SM8150 Android userspace. The legacy media graph exposes
+	  a V4L2 node that creates per-open fence handles and reports
+	  completion through V4L2 events.
