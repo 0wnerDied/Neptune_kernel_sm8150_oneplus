@@ -240,6 +240,7 @@ static int rpmh_regulator_vrm_set_voltage_sel(struct regulator_dev *rdev,
 					unsigned int selector)
 {
 	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+	int old_uV, new_uV;
 
 	if (vreg->enabled == -EINVAL) {
 		/*
@@ -250,8 +251,11 @@ static int rpmh_regulator_vrm_set_voltage_sel(struct regulator_dev *rdev,
 		return 0;
 	}
 
-	return _rpmh_regulator_vrm_set_voltage_sel(rdev, selector,
-					selector > vreg->voltage_selector);
+	old_uV = vreg->voltage_selector < 0 ? 0 :
+		 regulator_list_voltage_linear_range(rdev, vreg->voltage_selector);
+	new_uV = regulator_list_voltage_linear_range(rdev, selector);
+
+	return _rpmh_regulator_vrm_set_voltage_sel(rdev, selector, new_uV > old_uV);
 }
 
 static int _rpmh_regulator_vrm_get_voltage(struct regulator_dev *rdev, int *uV)
@@ -278,9 +282,12 @@ static int rpmh_regulator_vrm_get_voltage_sel(struct regulator_dev *rdev)
 
 	if (vreg->voltage_selector < 0) {
 		ret = _rpmh_regulator_vrm_get_voltage(rdev, &uV);
-		if (!ret && uV != 0)
-			vreg->voltage_selector = regulator_map_voltage_linear_range(rdev,
-							uV, INT_MAX);
+		if (!ret && uV != 0) {
+			ret = regulator_map_voltage_linear_range(rdev, uV, uV);
+			if (ret < 0)
+				ret = regulator_map_voltage_linear_range(rdev, uV, INT_MAX);
+			vreg->voltage_selector = ret;
+		}
 	}
 
 	return vreg->voltage_selector;
@@ -481,6 +488,15 @@ static const struct regulator_ops rpmh_regulator_xob_ops = {
 	.is_enabled		= rpmh_regulator_is_enabled,
 };
 
+#define PMIC5_BOB_LINEAR_RANGE	REGULATOR_LINEAR_RANGE(3000000, 0, 31, 32000)
+#define PM8150L_BOB_FIRMWARE_UV	3300000
+
+static const struct linear_range pm8150l_bob_firmware_ranges[] = {
+	/* Prefer existing setpoints when they satisfy the requested limits. */
+	PMIC5_BOB_LINEAR_RANGE,
+	REGULATOR_LINEAR_RANGE(PM8150L_BOB_FIRMWARE_UV, 32, 32, 0),
+};
+
 /**
  * rpmh_regulator_init_vreg() - initialize all attributes of an rpmh-regulator
  * @vreg:		Pointer to the individual rpmh-regulator resource
@@ -504,6 +520,7 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 	const struct rpmh_vreg_init_data *rpmh_data;
 	struct regulator_init_data *init_data;
 	struct regulator_dev *rdev;
+	u32 firmware_vote;
 	int ret;
 
 	vreg->dev = dev;
@@ -547,6 +564,14 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 		vreg->rdesc.linear_ranges = rpmh_data->hw_data->voltage_ranges;
 		vreg->rdesc.n_linear_ranges = rpmh_data->hw_data->n_linear_ranges;
 		vreg->rdesc.n_voltages = rpmh_data->hw_data->n_voltages;
+	}
+	if (of_device_is_compatible(dev->of_node, "qcom,pm8150l-rpmh-regulators") &&
+	    !strcmp(rpmh_resource_name, "bobc1") &&
+	    !of_property_read_u32(node, "qcom,extra-vrm-vote-microvolt", &firmware_vote) &&
+	    firmware_vote == PM8150L_BOB_FIRMWARE_UV) {
+		vreg->rdesc.linear_ranges = pm8150l_bob_firmware_ranges;
+		vreg->rdesc.n_linear_ranges = ARRAY_SIZE(pm8150l_bob_firmware_ranges);
+		vreg->rdesc.n_voltages++;
 	}
 
 	vreg->always_wait_for_ack = of_property_read_bool(node,
@@ -1088,7 +1113,7 @@ static const struct rpmh_vreg_hw_data pmic5_bob = {
 	.regulator_type = VRM,
 	.ops = &rpmh_regulator_vrm_bypass_ops,
 	.voltage_ranges = (struct linear_range[]) {
-		REGULATOR_LINEAR_RANGE(3000000, 0, 31, 32000),
+		PMIC5_BOB_LINEAR_RANGE,
 	},
 	.n_linear_ranges = 1,
 	.n_voltages = 32,
