@@ -108,6 +108,10 @@ ipa_pdev_obj_create_notification(struct wlan_objmgr_pdev *pdev,
 						      WLAN_UMAC_COMP_IPA,
 						      ipa_obj);
 		qdf_mem_free(ipa_obj);
+#ifdef QCACLD_NATIVE_IPA_WDI2
+		if (status == QDF_STATUS_E_NOSUPPORT)
+			return QDF_STATUS_SUCCESS;
+#endif
 		return status;
 	}
 

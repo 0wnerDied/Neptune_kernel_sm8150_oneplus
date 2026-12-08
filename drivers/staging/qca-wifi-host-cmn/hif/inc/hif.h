@@ -35,7 +35,7 @@ extern "C" {
 #ifdef HIF_USB
 #include <linux/usb.h>
 #endif /* HIF_USB */
-#ifdef IPA_OFFLOAD
+#if defined(IPA_OFFLOAD) && !defined(QCACLD_NATIVE_IPA_WDI2)
 #include <linux/ipa.h>
 #endif
 #include "cfg_ucfg_api.h"
@@ -68,7 +68,7 @@ typedef void *hif_handle_t;
 #define HIF_TYPE_QCA6490 22
 #define HIF_TYPE_QCA6750 23
 
-#ifdef IPA_OFFLOAD
+#if defined(IPA_OFFLOAD) && !defined(QCACLD_NATIVE_IPA_WDI2)
 #define DMA_COHERENT_MASK_IPA_VER_3_AND_ABOVE   37
 #define DMA_COHERENT_MASK_BELOW_IPA_VER_3       32
 #endif
@@ -1104,7 +1104,7 @@ void hif_vote_link_down(struct hif_opaque_softc *hif_ctx);
 void hif_vote_link_up(struct hif_opaque_softc *hif_ctx);
 bool hif_can_suspend_link(struct hif_opaque_softc *hif_ctx);
 
-#ifdef IPA_OFFLOAD
+#if defined(IPA_OFFLOAD) && !defined(QCACLD_NATIVE_IPA_WDI2)
 /**
  * hif_get_ipa_hw_type() - get IPA hw type
  *

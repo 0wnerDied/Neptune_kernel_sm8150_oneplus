@@ -13522,7 +13522,11 @@ int hdd_configure_cds(struct hdd_context *hdd_ctx)
 
 	if (ucfg_ipa_uc_ol_init(hdd_ctx->pdev, qdf_ctx)) {
 		hdd_err("Failed to setup pipes");
+#ifdef QCACLD_NATIVE_IPA_WDI2
+		goto ipa_deinit;
+#else
 		goto out;
+#endif
 	}
 
 	/*
@@ -13533,7 +13537,7 @@ int hdd_configure_cds(struct hdd_context *hdd_ctx)
 
 	if (!QDF_IS_STATUS_SUCCESS(status)) {
 		hdd_err("cds_enable failed");
-		goto out;
+		goto ipa_deinit;
 	}
 
 	status = hdd_post_cds_enable_config(hdd_ctx);
@@ -13605,6 +13609,8 @@ int hdd_configure_cds(struct hdd_context *hdd_ctx)
 
 cds_disable:
 	cds_disable(hdd_ctx->psoc);
+ipa_deinit:
+	ucfg_ipa_uc_ol_deinit(hdd_ctx->pdev);
 
 out:
 	return -EINVAL;

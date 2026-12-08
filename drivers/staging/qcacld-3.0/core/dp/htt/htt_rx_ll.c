@@ -2363,8 +2363,6 @@ static QDF_STATUS htt_rx_hash_smmu_map(bool map, struct htt_pdev_t *pdev)
 			if (nbuf) {
 				if (qdf_unlikely(map ==
 					qdf_nbuf_is_rx_ipa_smmu_map(nbuf))) {
-					qdf_err("map/unmap err:%d, nbuf:%pK",
-						map, nbuf);
 					list_iter = list_iter->next;
 					continue;
 				}

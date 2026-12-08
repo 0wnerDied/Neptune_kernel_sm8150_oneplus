@@ -137,13 +137,21 @@ QDF_STATUS ol_txrx_ipa_uc_get_resource(struct cdp_soc_t *soc_hdl,
 				&ipa_res->ce_reg_paddr,
 				&ipa_res->tx_num_alloc_buffer);
 
+#ifdef QCACLD_NATIVE_IPA_WDI2
+	if (!ipa_res->ce_sr || !ipa_res->tx_comp_ring ||
+	    !ipa_res->rx_rdy_ring || !ipa_res->rx2_rdy_ring ||
+	    !ipa_res->rx_proc_done_idx || !ipa_res->rx2_proc_done_idx ||
+	    !ipa_res->tx_num_alloc_buffer)
+		return QDF_STATUS_E_FAILURE;
+#endif
+
 	if ((0 == qdf_mem_get_dma_addr(osdev,
 				&ipa_res->ce_sr->mem_info)) ||
 	    (0 == qdf_mem_get_dma_addr(osdev,
 				&ipa_res->tx_comp_ring->mem_info)) ||
 	    (0 == qdf_mem_get_dma_addr(osdev,
 				&ipa_res->rx_rdy_ring->mem_info))
-#if defined(QCA_WIFI_3_0) && defined(CONFIG_IPA3)
+#if defined(QCA_WIFI_3_0) && (defined(CONFIG_IPA3) || defined(QCACLD_NATIVE_IPA_WDI2))
 	    || (0 == qdf_mem_get_dma_addr(osdev,
 				&ipa_res->rx2_rdy_ring->mem_info))
 #endif
@@ -281,6 +289,60 @@ QDF_STATUS ol_txrx_ipa_disable_autonomy(struct cdp_soc_t *soc_hdl,
 }
 
 #ifdef CONFIG_IPA_WDI_UNIFIED_API
+
+#ifdef QCACLD_NATIVE_IPA_WDI2
+QDF_STATUS ol_txrx_ipa_setup(struct cdp_soc_t *soc_hdl, uint8_t pdev_id,
+			     void *ipa_i2w_cb, void *ipa_w2i_cb,
+			     void *ipa_wdi_meter_notifier_cb,
+			     uint32_t ipa_desc_size, void *ipa_priv,
+			     bool is_rm_enabled, uint32_t *p_tx_pipe_handle,
+			     uint32_t *p_rx_pipe_handle, bool is_smmu_enabled,
+			     qdf_ipa_sys_connect_params_t *sys_in, bool over_gsi)
+{
+	struct ol_txrx_soc_t *soc = cdp_soc_t_to_ol_txrx_soc_t(soc_hdl);
+	ol_txrx_pdev_handle pdev = ol_txrx_get_pdev_from_pdev_id(soc, pdev_id);
+	qdf_device_t osdev = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
+	struct ipa_wdi2_pipe tx = {}, rx = {};
+	struct ol_txrx_ipa_resources *res;
+	u32 tx_doorbell, rx_doorbell;
+	int ret;
+
+	if (!pdev || !osdev || !is_smmu_enabled)
+		return QDF_STATUS_E_INVAL;
+
+	res = &pdev->ipa_resource;
+	tx.ring.sgt = &res->tx_comp_ring->sgtable;
+	tx.ring.length = res->tx_comp_ring->mem_info.size;
+	tx.companion.sgt = &res->ce_sr->sgtable;
+	tx.companion.length = res->ce_sr_ring_size;
+	tx.doorbell = res->ce_reg_paddr;
+	tx.tx_buffers = res->tx_num_alloc_buffer;
+	tx.header_length = OL_TXRX_IPA_UC_WLAN_TX_HDR_LEN;
+
+	rx.ring.sgt = &res->rx_rdy_ring->sgtable;
+	rx.ring.length = res->rx_rdy_ring->mem_info.size;
+	rx.companion.sgt = &res->rx2_rdy_ring->sgtable;
+	rx.companion.length = res->rx2_rdy_ring->mem_info.size;
+	rx.ring_pointer = res->rx_proc_done_idx->mem_info.pa;
+	rx.companion_pointer = res->rx2_proc_done_idx->mem_info.pa;
+	rx.header_length = OL_TXRX_IPA_UC_WLAN_RX_HDR_LEN;
+
+	ret = qdf_ipa_wdi_connect(osdev->dev, &tx, &rx, &tx_doorbell,
+				  &rx_doorbell, ipa_w2i_cb, ipa_priv);
+	if (ret)
+		return qdf_status_from_os_return(ret);
+
+	res->tx_comp_doorbell_dmaaddr = tx_doorbell;
+	res->rx_ready_doorbell_dmaaddr = rx_doorbell;
+	return QDF_STATUS_SUCCESS;
+}
+
+QDF_STATUS ol_txrx_ipa_cleanup(struct cdp_soc_t *soc_hdl, uint8_t pdev_id,
+			       uint32_t tx_pipe_handle, uint32_t rx_pipe_handle)
+{
+	return qdf_status_from_os_return(qdf_ipa_wdi_disconn_pipes());
+}
+#else
 
 #ifndef QCA_LL_TX_FLOW_CONTROL_V2
 static inline void ol_txrx_setup_mcc_sys_pipes(
@@ -684,6 +746,8 @@ QDF_STATUS ol_txrx_ipa_cleanup(struct cdp_soc_t *soc_hdl, uint8_t pdev_id,
 	return QDF_STATUS_SUCCESS;
 }
 
+#endif /* QCACLD_NATIVE_IPA_WDI2 */
+
 /**
  * ol_txrx_ipa_setup_iface() - Setup IPA header and register interface
  * @ifname: Interface name
@@ -695,7 +759,7 @@ QDF_STATUS ol_txrx_ipa_cleanup(struct cdp_soc_t *soc_hdl, uint8_t pdev_id,
  *
  * Return: QDF_STATUS
  */
-QDF_STATUS ol_txrx_ipa_setup_iface(char *ifname, uint8_t *mac_addr,
+QDF_STATUS ol_txrx_ipa_setup_iface(char *ifname, const uint8_t *mac_addr,
 				   qdf_ipa_client_type_t prod_client,
 				   qdf_ipa_client_type_t cons_client,
 				   uint8_t session_id, bool is_ipv6_enabled)
@@ -746,6 +810,11 @@ QDF_STATUS ol_txrx_ipa_setup_iface(char *ifname, uint8_t *mac_addr,
 	}
 
 	ret = qdf_ipa_wdi_reg_intf(&in);
+#ifdef QCACLD_NATIVE_IPA_WDI2
+	/* The exception pipe handles local routing without a vendor client. */
+	if (ret == -ENODEV || ret == -EOPNOTSUPP)
+		return QDF_STATUS_SUCCESS;
+#endif
 	if (ret) {
 		QDF_TRACE(QDF_MODULE_ID_TXRX, QDF_TRACE_LEVEL_ERROR,
 			  "%s: ipa_wdi_reg_intf falied: ret=%d", __func__, ret);
@@ -767,6 +836,10 @@ QDF_STATUS ol_txrx_ipa_cleanup_iface(char *ifname, bool is_ipv6_enabled)
 
 	/* unregister the interface with IPA */
 	ret = qdf_ipa_wdi_dereg_intf(ifname);
+#ifdef QCACLD_NATIVE_IPA_WDI2
+	if (ret == -ENODEV || ret == -EOPNOTSUPP)
+		return QDF_STATUS_SUCCESS;
+#endif
 	if (ret) {
 		QDF_TRACE(QDF_MODULE_ID_TXRX, QDF_TRACE_LEVEL_DEBUG,
 			  "%s: ipa_wdi_dereg_intf failed: devname=%s, ret=%d",
@@ -793,6 +866,7 @@ QDF_STATUS ol_txrx_ipa_enable_pipes(struct cdp_soc_t *soc_hdl, uint8_t pdev_id)
 	if (status != QDF_STATUS_SUCCESS) {
 		QDF_TRACE(QDF_MODULE_ID_TXRX, QDF_TRACE_LEVEL_ERROR,
 			  "IPA SMMU map failed status:%d", status);
+		htt_rx_update_smmu_map(pdev->htt_pdev, false);
 		return status;
 	}
 
@@ -835,6 +909,7 @@ QDF_STATUS ol_txrx_ipa_disable_pipes(struct cdp_soc_t *soc_hdl, uint8_t pdev_id)
 		QDF_TRACE(QDF_MODULE_ID_TXRX, QDF_TRACE_LEVEL_ERROR,
 			  "%s: ipa_wdi_disable_pipes failed: ret=%d",
 			  __func__, ret);
+		return QDF_STATUS_E_FAILURE;
 	}
 
 	if (htt_rx_update_smmu_map(pdev->htt_pdev, false) !=
@@ -856,6 +931,9 @@ QDF_STATUS ol_txrx_ipa_disable_pipes(struct cdp_soc_t *soc_hdl, uint8_t pdev_id)
 QDF_STATUS ol_txrx_ipa_set_perf_level(int client,
 				      uint32_t max_supported_bw_mbps)
 {
+#ifdef QCACLD_NATIVE_IPA_WDI2
+	return qdf_status_from_os_return(qdf_ipa_wdi_set_bandwidth(max_supported_bw_mbps));
+#else
 	qdf_ipa_wdi_perf_profile_t profile;
 	int result;
 
@@ -872,6 +950,7 @@ QDF_STATUS ol_txrx_ipa_set_perf_level(int client,
 	}
 
 	return QDF_STATUS_SUCCESS;
+#endif /* QCACLD_NATIVE_IPA_WDI2 */
 }
 
 #else /* CONFIG_IPA_WDI_UNIFIED_API */
@@ -1233,7 +1312,7 @@ static QDF_STATUS ol_txrx_ipa_remove_header(char *name)
  *
  * Return: 0 on success, negativer errno value on error
  */
-static int ol_txrx_ipa_add_header_info(char *ifname, uint8_t *mac_addr,
+static int ol_txrx_ipa_add_header_info(char *ifname, const uint8_t *mac_addr,
 				       uint8_t session_id, bool is_ipv6_enabled)
 {
 	qdf_ipa_ioc_add_hdr_t *ipa_hdr = NULL;
@@ -1452,7 +1531,7 @@ register_interface_fail:
  *
  * Return: QDF_STATUS
  */
-QDF_STATUS ol_txrx_ipa_setup_iface(char *ifname, uint8_t *mac_addr,
+QDF_STATUS ol_txrx_ipa_setup_iface(char *ifname, const uint8_t *mac_addr,
 				   qdf_ipa_client_type_t prod_client,
 				   qdf_ipa_client_type_t cons_client,
 				   uint8_t session_id, bool is_ipv6_enabled)

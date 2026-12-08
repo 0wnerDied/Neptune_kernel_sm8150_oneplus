@@ -25,6 +25,7 @@
 #ifdef IPA_OFFLOAD
 
 #include <qdf_ipa.h>
+#ifndef QCACLD_NATIVE_IPA_WDI2
 #include <i_qdf_ipa_wdi3.h>
 
 #ifdef CONFIG_IPA_WDI_UNIFIED_API
@@ -423,5 +424,6 @@ static inline int qdf_ipa_uc_bw_monitor(qdf_ipa_wdi_bw_info_t *bw_info)
 }
 #endif
 
+#endif /* QCACLD_NATIVE_IPA_WDI2 */
 #endif /* IPA_OFFLOAD */
 #endif /* _QDF_IPA_WDI3_H */

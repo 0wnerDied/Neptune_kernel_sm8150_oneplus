@@ -19,8 +19,6 @@
 
 #ifdef IPA_OFFLOAD
 
-#include <i_qdf_ipa.h>
-
 /**
  * enum qdf_ipa_wlan_event - QDF IPA events
  * @QDF_IPA_CLIENT_CONNECT: Client Connects
@@ -52,6 +50,11 @@ typedef enum {
 	QDF_FWR_SSR_BEFORE_SHUTDOWN,
 	QDF_IPA_WLAN_EVENT_MAX
 } qdf_ipa_wlan_event;
+
+#ifdef QCACLD_NATIVE_IPA_WDI2
+#include <i_qdf_ipa_wdi2.h>
+#else
+#include <i_qdf_ipa.h>
 
 /**
  * qdf_ipa_wdi_meter_evt_type_t - type of event client callback is
@@ -682,5 +685,6 @@ static inline bool qdf_ipa_get_lan_rx_napi(void)
 	return false;
 }
 #endif /* IPA_LAN_RX_NAPI_SUPPORT */
+#endif /* QCACLD_NATIVE_IPA_WDI2 */
 #endif /* IPA_OFFLOAD */
 #endif /* _QDF_IPA_H */

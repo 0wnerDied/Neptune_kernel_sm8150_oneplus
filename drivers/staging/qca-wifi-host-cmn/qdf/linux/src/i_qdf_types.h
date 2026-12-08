@@ -56,7 +56,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/wireless.h>
 #include <linux/if.h>
-#ifdef IPA_OFFLOAD
+#if defined(IPA_OFFLOAD) && !defined(QCACLD_NATIVE_IPA_WDI2)
 #include <linux/ipa.h>
 #endif
 
@@ -179,7 +179,7 @@ typedef __be16 __qdf_be16_t;
 typedef __be32 __qdf_be32_t;
 typedef __be64 __qdf_be64_t;
 
-#ifdef IPA_OFFLOAD
+#if defined(IPA_OFFLOAD) && !defined(QCACLD_NATIVE_IPA_WDI2)
 typedef struct ipa_wdi_buffer_info __qdf_mem_info_t;
 #else
 /**

@@ -65,7 +65,9 @@
 #include "dp_txrx.h"
 #ifdef ENABLE_SMMU_S1_TRANSLATION
 #include "pld_common.h"
+#ifndef QCACLD_NATIVE_IPA_WDI2
 #include <asm/dma-iommu.h>
+#endif
 #include <linux/iommu.h>
 #endif
 
@@ -2927,7 +2929,15 @@ cds_dp_get_vdev_stats(uint8_t vdev_id, struct cds_vdev_dp_stats *stats)
 #endif
 
 #ifdef ENABLE_SMMU_S1_TRANSLATION
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0))
+#ifdef QCACLD_NATIVE_IPA_WDI2
+QDF_STATUS cds_smmu_mem_map_setup(qdf_device_t osdev, bool ipa_present)
+{
+	osdev->domain = pld_smmu_get_domain(osdev->dev);
+	osdev->smmu_s1_enabled = osdev->domain &&
+				 iommu_is_dma_domain(osdev->domain);
+	return QDF_STATUS_SUCCESS;
+}
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0))
 QDF_STATUS cds_smmu_mem_map_setup(qdf_device_t osdev, bool ipa_present)
 {
 	struct iommu_domain *domain;

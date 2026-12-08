@@ -30,6 +30,10 @@ static bool g_ipa_hw_support;
 
 bool ipa_check_hw_present(void)
 {
+#ifdef QCACLD_NATIVE_IPA_WDI2
+	g_ipa_hw_support = qdf_ipa_wdi_present();
+	return g_ipa_hw_support;
+#else
 	/* Check if ipa hw is enabled */
 	if (qdf_ipa_uc_reg_rdyCB(NULL) != -EPERM) {
 		g_ipa_hw_support = true;
@@ -37,6 +41,7 @@ bool ipa_check_hw_present(void)
 	} else {
 		return false;
 	}
+#endif
 }
 
 QDF_STATUS ipa_config_mem_alloc(void)

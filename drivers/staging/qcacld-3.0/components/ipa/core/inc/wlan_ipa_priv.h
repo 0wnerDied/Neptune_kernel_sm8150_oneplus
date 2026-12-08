@@ -285,7 +285,9 @@ struct wlan_ipa_pm_tx_cb {
 struct wlan_ipa_sys_pipe {
 	uint32_t conn_hdl;
 	uint8_t conn_hdl_valid;
+#ifndef QCACLD_NATIVE_IPA_WDI2
 	qdf_ipa_sys_connect_params_t ipa_sys_params;
+#endif
 };
 
 /**
@@ -671,9 +673,14 @@ struct wlan_ipa_priv {
 	qdf_mc_timer_t rt_debug_timer;
 	struct uc_rt_debug_info rt_bug_buffer[WLAN_IPA_UC_RT_DEBUG_BUF_COUNT];
 	unsigned int rt_buf_fill_index;
+#ifndef QCACLD_NATIVE_IPA_WDI2
 	qdf_ipa_wdi_in_params_t cons_pipe_in;
 	qdf_ipa_wdi_in_params_t prod_pipe_in;
+#endif
 	bool uc_loaded;
+#ifdef QCACLD_NATIVE_IPA_WDI2
+	bool uc_ops_ready;
+#endif
 	bool wdi_enabled;
 	bool over_gsi;
 	qdf_mc_timer_t rt_debug_fill_timer;
