@@ -233,6 +233,8 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.release = imx481_camx_release,
 		.identify = imx481_camx_identify,
 		.verify_vendor = camx_ultrawide_vendor,
+		.configure = imx481_camx_configure,
+		.set_stream = imx481_camx_set_stream,
 		.vendors = {
 			{ GUAC_ULTRA_VENDOR_REG, 3 },
 			{ GUAC_ULTRA_VENDOR_REG, 6 },
