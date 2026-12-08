@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/qcom,sm8150-cam-fd.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SM8150 camera face detection engine
+
+maintainers:
+  - Andrew Gigena <mail@andrewgigena.dev>
+
+description:
+  The Titan175 FD501 engine detects faces in luma images. Its core and
+  wrapper have separate register windows and share a single interrupt.
+
+properties:
+  compatible:
+    const: qcom,sm8150-cam-fd
+
+  reg:
+    items:
+      - description: FD core registers
+      - description: FD wrapper registers
+
+  reg-names:
+    items:
+      - const: core
+      - const: wrapper
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    items:
+      - description: FD core clock
+      - description: FD UAR clock
+      - description: Camera CPAS AHB clock
+      - description: Camera NoC AXI clock
+
+  clock-names:
+    items:
+      - const: core
+      - const: uar
+      - const: ahb
+      - const: camnoc
+
+  assigned-clocks:
+    maxItems: 1
+
+  assigned-clock-rates:
+    maxItems: 1
+
+  interconnects:
+    maxItems: 1
+
+  interconnect-names:
+    const: axi
+
+  iommus:
+    maxItems: 1
+
+  power-domains:
+    maxItems: 1
+
+  resets:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - clocks
+  - clock-names
+  - interconnects
+  - interconnect-names
+  - iommus
+  - power-domains
+  - resets
+
+additionalProperties: false
