@@ -405,6 +405,8 @@
 #define AFE_SHMEM8_4K_POOL	3
 #define AFE_MODULE_FEEDBACK	0x00010257
 #define AFE_PARAM_ID_FEEDBACK_PATH_CFG	0x0001022c
+#define AFE_MODULE_NXP_SPEAKER_RX	0x1000b911
+#define AFE_PARAM_NXP_SPEAKER_COMMAND	0x1000b921
 
 struct q6afe_calibration_slot {
 	struct list_head node;
@@ -1495,15 +1497,39 @@ int q6afe_set_quat_vi_feedback(struct device *dev, bool instance_id_supported)
 }
 EXPORT_SYMBOL_GPL(q6afe_set_quat_vi_feedback);
 
+int q6afe_set_nxp_speaker_re25(struct q6afe_port *port, bool instance_id_supported,
+			       u32 receiver_mohms, u32 speaker_mohms)
+{
+	/* NXP SetRe25C command followed by two 24-bit Q16 coil resistances. */
+	u8 command[32] = { 0x00, 0x81, 0x05 };
+
+	if (port->id != AFE_PORT_ID_QUATERNARY_MI2S_RX)
+		return -EINVAL;
+	if (receiver_mohms <= 4000 || receiver_mohms > U16_MAX ||
+	    speaker_mohms <= 4000 || speaker_mohms > U16_MAX)
+		return -ENODATA;
+
+	put_unaligned_be24(receiver_mohms * 65536U / 1000, &command[3]);
+	put_unaligned_be24(speaker_mohms * 65536U / 1000, &command[6]);
+
+	guard(mutex)(&port->afe->lock);
+	return q6afe_set_inband_param(port->afe, NULL, port->id, instance_id_supported,
+				     AFE_MODULE_NXP_SPEAKER_RX, AFE_PARAM_NXP_SPEAKER_COMMAND,
+				     command, sizeof(command));
+}
+EXPORT_SYMBOL_GPL(q6afe_set_nxp_speaker_re25);
+
 /**
  * q6afe_apply_port_calibration() - Configure the matched topology and parameters
  * @port: native AFE port before device start
  * @acdb_id: active route's ACDB device identifier
  * @rate: configured hardware port sample rate
+ * @result: topology and protocol installed after acknowledgements
  *
  * Return: zero after both DSP acknowledgements, or a negative errno.
  */
-int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate)
+int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
+				 struct q6afe_calibration_result *result)
 {
 	struct q6afe *afe = port->afe;
 	bool capture = !q6afe_port_is_playback(port->token);
@@ -1536,8 +1562,14 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate)
 		packet.addr_lo = cpu_to_le32(lower_32_bits(cal->address));
 		packet.addr_hi = cpu_to_le32(upper_32_bits(cal->address));
 		packet.handle = cpu_to_le32(cal->handle);
-		return q6afe_send_calibration(afe, cal->lease, (struct apr_pkt *)&packet,
-					      NULL, NULL);
+		ret = q6afe_send_calibration(afe, cal->lease, (struct apr_pkt *)&packet,
+					     NULL, NULL);
+		if (ret)
+			return ret;
+
+		result->topology = topology;
+		result->instance_id_supported = cal->instance_id_supported;
+		return 0;
 	}
 	return -ENODATA;
 }
