@@ -1367,7 +1367,7 @@ static int q6asm_dai_probe(struct platform_device *pdev)
 #ifdef CONFIG_OF
 static const struct of_device_id q6asm_dai_device_id[] = {
 	{ .compatible = "qcom,q6asm-dais" },
-	{},
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, q6asm_dai_device_id);
 #endif
