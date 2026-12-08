@@ -61,6 +61,7 @@
 
 &mdss_dsi0_out {
 	data-lanes = <0 1 2 3>;
+	link-frequencies = /bits/ 64 <550000000>;
 	qcom,te-source = "mdp_vsync_p";
 	remote-endpoint = <&panel_in>;
 };
