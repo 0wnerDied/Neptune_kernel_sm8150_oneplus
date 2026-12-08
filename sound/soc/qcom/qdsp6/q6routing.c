@@ -76,6 +76,7 @@
 	{ mix_name, "SLIMBUS_4_TX", "SLIMBUS_4_TX" },		\
 	{ mix_name, "SLIMBUS_5_TX", "SLIMBUS_5_TX" },		\
 	{ mix_name, "SLIMBUS_6_TX", "SLIMBUS_6_TX" },		\
+	{ mix_name, "SLIM_7_TX", "SLIMBUS_7_TX" },		\
 	{ mix_name, "PRIMARY_TDM_TX_0", "PRIMARY_TDM_TX_0"},	\
 	{ mix_name, "PRIMARY_TDM_TX_1", "PRIMARY_TDM_TX_1"},	\
 	{ mix_name, "PRIMARY_TDM_TX_2", "PRIMARY_TDM_TX_2"},	\
@@ -171,6 +172,9 @@
 		id, 1, 0, msm_routing_get_audio_mixer,			\
 		msm_routing_put_audio_mixer),				\
 	SOC_SINGLE_EXT("SLIMBUS_6_TX", SLIMBUS_6_TX,			\
+		id, 1, 0, msm_routing_get_audio_mixer,			\
+		msm_routing_put_audio_mixer),				\
+	SOC_SINGLE_EXT("SLIM_7_TX", SLIMBUS_7_TX,				\
 		id, 1, 0, msm_routing_get_audio_mixer,			\
 		msm_routing_put_audio_mixer),				\
 	SOC_SINGLE_EXT("PRIMARY_TDM_TX_0", PRIMARY_TDM_TX_0,		\
@@ -368,6 +372,7 @@ struct msm_routing_data {
 	struct port_data port_data[AFE_MAX_PORTS];
 	struct device *dev;
 	struct mutex lock;
+	unsigned int slim7_adm_channels;
 };
 
 static struct msm_routing_data *routing_data;
@@ -379,6 +384,8 @@ static const struct {
 } q6routing_legacy_ports[] = {
 	{ 2, SLIMBUS_0_RX },
 	{ 3, SLIMBUS_0_TX },
+	{ 32, SLIMBUS_7_RX },
+	{ 33, SLIMBUS_7_TX },
 	{ 39, QUATERNARY_MI2S_RX },
 	{ 40, QUATERNARY_MI2S_TX },
 };
@@ -424,7 +431,7 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 	const struct port_data *port;
 	struct q6adm_audproc_key key = {};
 	struct q6copp *copp;
-	int path, ret, i;
+	int channels, path, ret, i;
 
 	if (!data)
 		return -ENODEV;
@@ -446,6 +453,10 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 	path = stream_type == SNDRV_PCM_STREAM_PLAYBACK ?
 		ADM_PATH_PLAYBACK : ADM_PATH_LIVE_REC;
 	port = &data->port_data[session->port_id];
+	channels = port->channels;
+	if (session->port_id == SLIMBUS_7_RX && data->slim7_adm_channels)
+		channels = data->slim7_adm_channels;
+
 	for (i = 0; app_configs && i < ARRAY_SIZE(q6routing_legacy_ports); i++) {
 		if (q6routing_legacy_ports[i].port_id != session->port_id)
 			continue;
@@ -456,7 +467,7 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 		break;
 	}
 	copp = q6adm_open(data->dev, session->port_id, path, port->sample_rate,
-			  port->channels, NULL_COPP_TOPOLOGY, perf_mode,
+			  channels, NULL_COPP_TOPOLOGY, perf_mode,
 			  port->bits_per_sample, key.app_type && key.acdb_id ? &key : NULL);
 	if (IS_ERR(copp))
 		return PTR_ERR(copp);
@@ -594,6 +605,9 @@ static const struct snd_kcontrol_new slimbus_5_rx_mixer_controls[] = {
 
 static const struct snd_kcontrol_new slimbus_6_rx_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(SLIMBUS_6_RX) };
+
+static const struct snd_kcontrol_new slimbus_7_rx_mixer_controls[] = {
+	Q6ROUTING_RX_MIXERS(SLIMBUS_7_RX) };
 
 static const struct snd_kcontrol_new pri_tdm_rx_0_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(PRIMARY_TDM_RX_0) };
@@ -821,6 +835,9 @@ static const struct snd_soc_dapm_widget msm_qdsp6_widgets[] = {
 	SND_SOC_DAPM_MIXER("SLIMBUS_6_RX Audio Mixer", SND_SOC_NOPM, 0, 0,
 			   slimbus_6_rx_mixer_controls,
 			   ARRAY_SIZE(slimbus_6_rx_mixer_controls)),
+	SND_SOC_DAPM_MIXER("SLIMBUS_7_RX Audio Mixer", SND_SOC_NOPM, 0, 0,
+			   slimbus_7_rx_mixer_controls,
+			   ARRAY_SIZE(slimbus_7_rx_mixer_controls)),
 	SND_SOC_DAPM_MIXER("PRI_MI2S_RX Audio Mixer", SND_SOC_NOPM, 0, 0,
 			   primary_mi2s_rx_mixer_controls,
 			   ARRAY_SIZE(primary_mi2s_rx_mixer_controls)),
@@ -1044,6 +1061,7 @@ static const struct snd_soc_dapm_route intercon[] = {
 	Q6ROUTING_RX_DAPM_ROUTE("SLIMBUS_4_RX Audio Mixer", "SLIMBUS_4_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("SLIMBUS_5_RX Audio Mixer", "SLIMBUS_5_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("SLIMBUS_6_RX Audio Mixer", "SLIMBUS_6_RX"),
+	Q6ROUTING_RX_DAPM_ROUTE("SLIMBUS_7_RX Audio Mixer", "SLIMBUS_7_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("QUAT_MI2S_RX Audio Mixer", "QUAT_MI2S_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("QUIN_MI2S_RX Audio Mixer", "QUIN_MI2S_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("TERT_MI2S_RX Audio Mixer", "TERT_MI2S_RX"),
@@ -1169,6 +1187,48 @@ static int routing_hw_params(struct snd_soc_component *component,
 	return 0;
 }
 
+static int q6routing_slim7_channels_get(struct snd_kcontrol *control,
+					struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+
+	guard(mutex)(&data->lock);
+	value->value.enumerated.item[0] = data->slim7_adm_channels;
+
+	return 0;
+}
+
+static int q6routing_slim7_channels_put(struct snd_kcontrol *control,
+					struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	unsigned int channels = value->value.enumerated.item[0];
+
+	if (channels >= e->items)
+		return -EINVAL;
+
+	guard(mutex)(&data->lock);
+	if (data->slim7_adm_channels == channels)
+		return 0;
+
+	data->slim7_adm_channels = channels;
+	return 1;
+}
+
+static const char * const q6routing_slim7_channel_names[] = {
+	"Zero", "One", "Two",
+};
+
+static SOC_ENUM_SINGLE_EXT_DECL(q6routing_slim7_channels, q6routing_slim7_channel_names);
+
+static const struct snd_kcontrol_new q6routing_guacamole_controls[] = {
+	SOC_ENUM_EXT("SLIM7_RX ADM Channels", q6routing_slim7_channels,
+		     q6routing_slim7_channels_get, q6routing_slim7_channels_put),
+};
+
 static int msm_routing_probe(struct snd_soc_component *c)
 {
 	struct msm_routing_data *data = dev_get_drvdata(c->dev);
@@ -1177,6 +1237,10 @@ static int msm_routing_probe(struct snd_soc_component *c)
 	for (stream_type = 0; stream_type <= SNDRV_PCM_STREAM_LAST; stream_type++)
 		for (i = 0; i < MAX_SESSIONS; i++)
 			data->sessions[stream_type][i].port_id = -1;
+
+	if (of_device_is_compatible(c->card->dev->of_node, "oneplus,guacamole-sndcard"))
+		return snd_soc_add_component_controls(c, q6routing_guacamole_controls,
+						      ARRAY_SIZE(q6routing_guacamole_controls));
 
 	return 0;
 }
