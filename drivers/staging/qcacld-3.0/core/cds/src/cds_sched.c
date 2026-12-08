@@ -877,9 +877,7 @@ static int cds_ol_rx_thread(void *arg)
 	}
 
 	cds_debug("Exiting CDS OL rx thread");
-	complete_and_exit(&pSchedContext->ol_rx_shutdown, 0);
-
-	return 0;
+	kthread_complete_and_exit(&pSchedContext->ol_rx_shutdown, 0);
 }
 
 void cds_resume_rx_thread(void)
@@ -1491,9 +1489,7 @@ static int cds_ol_mon_thread(void *arg)
 
 	QDF_TRACE(QDF_MODULE_ID_QDF, QDF_TRACE_LEVEL_DEBUG,
 		  "%s: Exiting CDS OL mon thread", __func__);
-	complete_and_exit(&pschedcontext->sched_mon_ctx.ol_mon_shutdown, 0);
-
-	return 0;
+	kthread_complete_and_exit(&pschedcontext->sched_mon_ctx.ol_mon_shutdown, 0);
 }
 
 void cds_resume_mon_thread(void)

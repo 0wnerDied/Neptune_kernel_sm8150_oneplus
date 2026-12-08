@@ -869,9 +869,7 @@ static int wlan_logging_thread(void *Arg)
 		}
 	}
 
-	complete_and_exit(&gwlan_logging.shutdown_comp, 0);
-
-	return 0;
+	kthread_complete_and_exit(&gwlan_logging.shutdown_comp, 0);
 }
 
 void wlan_logging_set_active(bool active)
