@@ -248,6 +248,7 @@
 };
 
 &camss {
+	vdda-0p9-supply = <&vdda_csi_0_0p9>;
 	vdda-1p2-supply = <&vreg_l3c_1p2>;
 
 	ports {
