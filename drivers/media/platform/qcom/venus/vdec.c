@@ -22,6 +22,8 @@
 #include "vdec.h"
 #include "pm_helpers.h"
 
+static int vdec_msm_continue(struct venus_inst *inst);
+
 /*
  * Three resons to keep MPLANE formats (despite that the number of planes
  * currently is one):
@@ -578,12 +580,8 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 	if (inst->core->msm_vidc && cmd->cmd == VIDC_MSM_CMD_FLUSH)
 		return venus_msm_flush(inst, cmd->flags);
 
-	if (inst->core->msm_vidc && cmd->cmd == VIDC_MSM_CMD_SESSION_CONTINUE) {
-		mutex_lock(&inst->lock);
-		ret = hfi_session_continue(inst);
-		mutex_unlock(&inst->lock);
-		return ret;
-	}
+	if (inst->core->msm_vidc && cmd->cmd == VIDC_MSM_CMD_SESSION_CONTINUE)
+		return vdec_msm_continue(inst);
 
 	ret = v4l2_m2m_ioctl_try_decoder_cmd(file, fh, cmd);
 	if (ret)
@@ -1200,6 +1198,41 @@ err:
 	return ret;
 }
 
+static int vdec_msm_continue(struct venus_inst *inst)
+{
+	struct vb2_queue *dst = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+	int ret, pm_ret;
+
+	ret = vdec_pm_get(inst);
+	if (ret)
+		return ret;
+
+	mutex_lock(&inst->lock);
+	if (!inst->reconfig)
+		goto unlock;
+
+	if (inst->codec_state == VENUS_DEC_STATE_CAPTURE_SETUP) {
+		if (vb2_start_streaming_called(dst)) {
+			inst->codec_state = VENUS_DEC_STATE_STOPPED;
+			ret = vdec_start_capture(inst);
+			if (ret)
+				inst->codec_state = VENUS_DEC_STATE_CAPTURE_SETUP;
+		}
+	} else if (inst->streamon_cap && (inst->codec_state == VENUS_DEC_STATE_DECODING ||
+					  inst->codec_state == VENUS_DEC_STATE_DRAIN)) {
+		ret = hfi_session_continue(inst);
+		if (!ret)
+			inst->reconfig = false;
+	} else {
+		ret = -EINVAL;
+	}
+
+unlock:
+	mutex_unlock(&inst->lock);
+	pm_ret = vdec_pm_put(inst, true);
+	return ret ?: pm_ret;
+}
+
 static int vdec_start_output(struct venus_inst *inst)
 {
 	int ret;
@@ -1209,7 +1242,7 @@ static int vdec_start_output(struct venus_inst *inst)
 		if (ret)
 			return ret;
 
-		if (inst->next_buf_last) {
+		if (inst->next_buf_last || (inst->core->msm_vidc && inst->reconfig)) {
 			inst->codec_state = VENUS_DEC_STATE_DRC;
 		} else {
 			inst->codec_state = VENUS_DEC_STATE_DECODING;
@@ -1280,6 +1313,11 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 	mutex_lock(&inst->lock);
 
 	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		if (inst->core->msm_vidc) {
+			ret = vdec_pm_get_put(inst);
+			if (ret)
+				goto error;
+		}
 		ret = vdec_start_capture(inst);
 	} else {
 		ret = vdec_pm_get(inst);
@@ -1322,6 +1360,11 @@ static void vdec_cancel_dst_buffers(struct venus_inst *inst)
 static int vdec_stop_capture(struct venus_inst *inst)
 {
 	int ret = 0;
+
+	if (inst->core->msm_vidc && inst->reconfig &&
+	    (inst->codec_state == VENUS_DEC_STATE_DECODING ||
+	     inst->codec_state == VENUS_DEC_STATE_DRAIN))
+		inst->codec_state = VENUS_DEC_STATE_DRC;
 
 	switch (inst->codec_state) {
 	case VENUS_DEC_STATE_DECODING:
@@ -1694,7 +1737,8 @@ static void vdec_event_change(struct venus_inst *inst,
 		break;
 	case VENUS_DEC_STATE_DECODING:
 	case VENUS_DEC_STATE_DRAIN:
-		inst->codec_state = VENUS_DEC_STATE_DRC;
+		if (!inst->core->msm_vidc || !sufficient)
+			inst->codec_state = VENUS_DEC_STATE_DRC;
 		break;
 	default:
 		break;
@@ -1706,10 +1750,10 @@ static void vdec_event_change(struct venus_inst *inst,
 	 * itself doesn't mark the last decoder output buffer with HFI EOS flag.
 	 */
 
-	if (inst->codec_state == VENUS_DEC_STATE_DRC) {
+	if (!inst->core->msm_vidc && inst->codec_state == VENUS_DEC_STATE_DRC) {
 		int ret;
 
-		inst->next_buf_last = !inst->core->msm_vidc;
+		inst->next_buf_last = true;
 
 		ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT, false);
 		if (ret)
