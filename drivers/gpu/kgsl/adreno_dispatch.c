@@ -2321,7 +2321,6 @@ static void adreno_dispatcher_work(struct kthread_work *work)
 	struct adreno_dispatcher *dispatcher = &adreno_dev->dispatcher;
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
-	int count = 0;
 	unsigned int i = 0;
 
 	mutex_lock(&dispatcher->mutex);
@@ -2334,8 +2333,7 @@ static void adreno_dispatcher_work(struct kthread_work *work)
 		struct adreno_dispatcher_drawqueue *drawqueue =
 			DRAWQUEUE(&adreno_dev->ringbuffers[i]);
 
-		count += adreno_dispatch_process_drawqueue(adreno_dev,
-			drawqueue);
+		adreno_dispatch_process_drawqueue(adreno_dev, drawqueue);
 		if (dispatcher->inflight == 0)
 			break;
 	}

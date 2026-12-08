@@ -43,7 +43,9 @@
 #define IDR1_NUMPAGENDXB GENMASK(30, 28)
 #define IDR1_PAGESIZE BIT(31)
 
+#if IS_ENABLED(CONFIG_QCOM_SECURE_BUFFER)
 static const struct kgsl_mmu_pt_ops secure_pt_ops;
+#endif
 static const struct kgsl_mmu_pt_ops default_pt_ops;
 static const struct kgsl_mmu_pt_ops iopgtbl_pt_ops;
 
@@ -694,6 +696,7 @@ static int kgsl_iommu_default_map(struct kgsl_pagetable *pagetable,
 	return ret;
 }
 
+#if IS_ENABLED(CONFIG_QCOM_SECURE_BUFFER)
 static int kgsl_iommu_secure_unmap(struct kgsl_pagetable *pagetable,
 		struct kgsl_memdesc *memdesc)
 {
@@ -705,6 +708,8 @@ static int kgsl_iommu_secure_unmap(struct kgsl_pagetable *pagetable,
 	return _kgsl_iommu_unmap(to_iommu_domain(&iommu->secure_context),
 		memdesc);
 }
+
+#endif
 
 static int kgsl_iommu_default_unmap(struct kgsl_pagetable *pagetable,
 		struct kgsl_memdesc *memdesc)
@@ -2662,9 +2667,7 @@ err_domain_free:
 err_device_put:
 	platform_device_put(pdev);
 	context->pdev = NULL;
-err_node_put:
 	of_node_put(node);
-err:
 	return ret;
 }
 
@@ -2962,7 +2965,6 @@ err_device_put:
 	context->pdev = NULL;
 err_node_put:
 	of_node_put(node);
-err:
 	return ret;
 }
 
@@ -3402,6 +3404,7 @@ static const struct kgsl_mmu_pt_ops iopgtbl_pt_ops = {
 	.addr_in_range = kgsl_iommu_addr_in_range,
 };
 
+#if IS_ENABLED(CONFIG_QCOM_SECURE_BUFFER)
 static const struct kgsl_mmu_pt_ops secure_pt_ops = {
 	.mmu_map = kgsl_iommu_secure_map,
 	.mmu_unmap = kgsl_iommu_secure_unmap,
@@ -3412,6 +3415,8 @@ static const struct kgsl_mmu_pt_ops secure_pt_ops = {
 	.put_gpuaddr = kgsl_iommu_put_gpuaddr,
 	.addr_in_range = kgsl_iommu_addr_in_range,
 };
+
+#endif
 
 static const struct kgsl_mmu_pt_ops default_pt_ops = {
 	.mmu_map = kgsl_iommu_default_map,
