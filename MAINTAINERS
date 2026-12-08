@@ -20483,6 +20483,10 @@ S:	Maintained
 F:	Documentation/devicetree/bindings/power/supply/oneplus,guacamole-dash.yaml
 F:	drivers/power/supply/oneplus_dash.c
 
+ONEPLUS GUACAMOLE IR PROXIMITY POWER
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/misc/oneplus,guacamole-ir-proximity.yaml
 F:	drivers/misc/oneplus-ir-proximity.c
 
 ONEPLUS GUACAMOLE NPU
@@ -20493,6 +20497,7 @@ F:	drivers/clk/qcom/npucc-sm8150.c
 F:	drivers/misc/qcom_npu/
 F:	include/dt-bindings/clock/qcom,sm8150-npucc.h
 F:	include/uapi/linux/msm_npu.h
+
 F:	drivers/media/i2c/lc898124ep3.c
 F:	Documentation/ABI/testing/sysfs-platform-guacamole-popup
 F:	drivers/media/platform/qcom/guacamole-camera-popup.c
