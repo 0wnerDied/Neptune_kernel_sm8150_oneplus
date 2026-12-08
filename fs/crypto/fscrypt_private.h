@@ -405,6 +405,8 @@ fscrypt_using_inline_encryption(const struct fscrypt_inode_info *ci)
 	return S_ISREG(inode->i_mode) && inode->i_sb->s_cop->is_block_based;
 }
 
+bool fscrypt_legacy_ice_supported(struct super_block *sb);
+
 int fscrypt_prepare_inline_crypt_key(struct fscrypt_prepared_key *prep_key,
 				     const u8 *key_bytes, size_t key_size,
 				     bool is_hw_wrapped,
@@ -431,6 +433,11 @@ fscrypt_is_key_prepared(const struct fscrypt_prepared_key *prep_key,
 }
 
 #else /* CONFIG_FS_ENCRYPTION_INLINE_CRYPT */
+
+static inline bool fscrypt_legacy_ice_supported(struct super_block *sb)
+{
+	return false;
+}
 
 static inline bool
 fscrypt_using_inline_encryption(const struct fscrypt_inode_info *ci)

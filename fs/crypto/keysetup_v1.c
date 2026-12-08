@@ -256,9 +256,31 @@ static int setup_v1_file_key_derived(struct fscrypt_inode_info *ci,
 	return err;
 }
 
+static int setup_v1_legacy_ice_key(struct fscrypt_inode_info *ci,
+				   const u8 *raw_master_key)
+{
+	union {
+		u8 bytes[FSCRYPT_MAX_RAW_KEY_SIZE];
+		u32 words[FSCRYPT_MAX_RAW_KEY_SIZE / sizeof(u32)];
+	} key;
+	int err;
+
+	/* Preserve the raw class key byte order used by Qualcomm 4.14. */
+	memcpy(key.bytes, raw_master_key, sizeof(key.bytes));
+	for (unsigned int i = 0; i < ARRAY_SIZE(key.words); i++)
+		cpu_to_be32s(&key.words[i]);
+
+	err = setup_v1_file_key_direct(ci, key.bytes);
+	memzero_explicit(&key, sizeof(key));
+	return err;
+}
+
 int fscrypt_setup_v1_file_key(struct fscrypt_inode_info *ci,
 			      const u8 *raw_master_key)
 {
+	if (ci->ci_mode == &fscrypt_modes[FSCRYPT_MODE_PRIVATE])
+		return setup_v1_legacy_ice_key(ci, raw_master_key);
+
 	if (ci->ci_policy.v1.flags & FSCRYPT_POLICY_FLAG_DIRECT_KEY)
 		return setup_v1_file_key_direct(ci, raw_master_key);
 	else
