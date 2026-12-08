@@ -29,6 +29,7 @@ config VIDEO_QCOM_CAM_SYNC
 config VIDEO_QCOM_CAM_REQ_MGR_MEM
 	bool "Qualcomm legacy camera request buffer management"
 	depends on IOMMU_API && DMABUF_HEAPS_SYSTEM=y
+	select GENERIC_ALLOCATOR
 	help
 	  Build the memory backend for the Qualcomm SM8150 camera request
 	  manager. This connects CamX buffer handles to DMA-BUFs mapped by

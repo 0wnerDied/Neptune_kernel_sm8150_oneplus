@@ -11,11 +11,13 @@ struct cam_crm_buffer;
 struct cam_crm_memory;
 struct device;
 struct dma_buf;
+struct gen_pool;
 struct iosys_map;
 struct sg_table;
 
 struct cam_crm_context {
 	struct device *dev;
+	struct gen_pool *shared;
 	int token;
 };
 
