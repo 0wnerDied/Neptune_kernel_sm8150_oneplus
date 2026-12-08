@@ -95,6 +95,7 @@
 
 	fuel_gauge: fuel-gauge@55 {
 			qcom,fuel-gauge = <&fuel_gauge>;
+			qcom,usb-data-controller = <&usb_1_dwc3>;
 				     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>,
 				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>;
 			interrupt-names = "usb-plugin", "usbin-icl-change",

@@ -40,6 +40,10 @@ properties:
 
   monitored-battery: true
 
+
+  qcom,usb-data-controller:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: USB gadget controller attached to the SMB5 USB input port.
 required:
   - compatible
   - reg
