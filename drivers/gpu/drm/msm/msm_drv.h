@@ -256,6 +256,7 @@ void msm_gem_prime_unpin(struct drm_gem_object *obj);
 int msm_framebuffer_prepare(struct drm_framebuffer *fb, bool needs_dirtyfb);
 void msm_framebuffer_cleanup(struct drm_framebuffer *fb, bool needed_dirtyfb);
 uint32_t msm_framebuffer_iova(struct drm_framebuffer *fb, int plane);
+bool msm_framebuffer_is_protected(struct drm_framebuffer *fb);
 struct drm_gem_object *msm_framebuffer_bo(struct drm_framebuffer *fb, int plane);
 const struct msm_format *msm_framebuffer_format(struct drm_framebuffer *fb);
 struct drm_framebuffer *msm_framebuffer_create(struct drm_device *dev,

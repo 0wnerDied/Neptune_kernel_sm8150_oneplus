@@ -18,11 +18,12 @@
 struct msm_framebuffer {
 	struct drm_framebuffer base;
 	const struct msm_format *format;
+	bool protected_scanout;
 
 	/* Count of # of attached planes which need dirtyfb: */
 	refcount_t dirtyfb;
 
-	/* Framebuffer per-plane address, if pinned, else zero: */
+	/* Framebuffer per-plane address while mapped for scanout: */
 	uint64_t iova[DRM_FORMAT_MAX_PLANES];
 	atomic_t prepare_count;
 };
@@ -78,6 +79,9 @@ int msm_framebuffer_prepare(struct drm_framebuffer *fb, bool needs_dirtyfb)
 	struct msm_framebuffer *msm_fb = to_msm_framebuffer(fb);
 	int ret, i, n = fb->format->num_planes;
 
+	if (msm_fb->protected_scanout)
+		return 0;
+
 	if (needs_dirtyfb)
 		refcount_inc(&msm_fb->dirtyfb);
 
@@ -103,6 +107,9 @@ void msm_framebuffer_cleanup(struct drm_framebuffer *fb, bool needed_dirtyfb)
 	struct msm_framebuffer *msm_fb = to_msm_framebuffer(fb);
 	int i, n = fb->format->num_planes;
 
+	if (msm_fb->protected_scanout)
+		return;
+
 	if (needed_dirtyfb)
 		refcount_dec(&msm_fb->dirtyfb);
 
@@ -121,6 +128,11 @@ uint32_t msm_framebuffer_iova(struct drm_framebuffer *fb, int plane)
 {
 	struct msm_framebuffer *msm_fb = to_msm_framebuffer(fb);
 	return msm_fb->iova[plane] + fb->offsets[plane];
+}
+
+bool msm_framebuffer_is_protected(struct drm_framebuffer *fb)
+{
+	return to_msm_framebuffer(fb)->protected_scanout;
 }
 
 struct drm_gem_object *msm_framebuffer_bo(struct drm_framebuffer *fb, int plane)
@@ -170,18 +182,20 @@ msm_framebuffer_init(struct drm_device *dev, const struct drm_format_info *info,
 
 	msm_fb->format = format;
 
-	if (n > ARRAY_SIZE(fb->obj)) {
+	if (!n || n > ARRAY_SIZE(fb->obj)) {
 		ret = -EINVAL;
 		goto fail;
 	}
 
+	msm_fb->protected_scanout = to_msm_bo(bos[0])->protected_scanout;
 	for (i = 0; i < n; i++) {
+		struct msm_gem_object *bo = to_msm_bo(bos[i]);
 		unsigned int width = mode_cmd->width / (i ? info->hsub : 1);
 		unsigned int height = mode_cmd->height / (i ? info->vsub : 1);
-		unsigned int min_size;
+		u64 min_size;
 
-		min_size = (height - 1) * mode_cmd->pitches[i]
-			 + width * info->cpp[i]
+		min_size = (u64)(height - 1) * mode_cmd->pitches[i]
+			 + (u64)width * info->cpp[i]
 			 + mode_cmd->offsets[i];
 
 		if (bos[i]->size < min_size) {
@@ -189,10 +203,18 @@ msm_framebuffer_init(struct drm_device *dev, const struct drm_format_info *info,
 			goto fail;
 		}
 
-		if (to_msm_bo(bos[i])->flags & MSM_BO_NO_SHARE) {
+		if (bo->flags & MSM_BO_NO_SHARE) {
 			ret = UERR(EINVAL, dev, "Cannot map _NO_SHARE to kms vm");
 			goto fail;
 		}
+
+		if (msm_fb->protected_scanout != bo->protected_scanout) {
+			ret = -EINVAL;
+			goto fail;
+		}
+
+		if (bo->protected_scanout)
+			msm_fb->iova[i] = sg_dma_address(bo->sgt->sgl);
 
 		msm_fb->base.obj[i] = bos[i];
 	}

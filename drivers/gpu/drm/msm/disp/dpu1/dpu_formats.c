@@ -249,6 +249,20 @@ int dpu_format_populate_plane_sizes(
 	for (i = 0; i < DPU_MAX_PLANES; i++)
 		layout->total_size += layout->plane_size[i];
 
+	if (!msm_framebuffer_is_protected(fb))
+		return 0;
+
+	if (MSM_FORMAT_IS_UBWC(fmt) || MSM_FORMAT_IS_TILE(fmt)) {
+		if ((u64)fb->offsets[0] + layout->total_size >
+		    msm_framebuffer_bo(fb, 0)->size)
+			return -EINVAL;
+	} else {
+		for (i = 0; i < layout->num_planes; i++)
+			if ((u64)fb->offsets[i] + layout->plane_size[i] >
+			    msm_framebuffer_bo(fb, i)->size)
+				return -EINVAL;
+	}
+
 	return 0;
 }
 

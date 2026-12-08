@@ -11,8 +11,11 @@
 
 #include <linux/debugfs.h>
 #include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
+#include <linux/iommu/qcom-video.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
+#include <linux/of_platform.h>
 #include <linux/pm_opp.h>
 
 #include <drm/drm_crtc.h>
@@ -806,6 +809,10 @@ static int _dpu_kms_setup_displays(struct drm_device *dev,
 #define MAX_PLANES 20
 static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
 {
+	static const struct drm_prop_enum_list fb_translation_modes[] = {
+		{ 0, "non_sec" },
+		{ 1, "sec" },
+	};
 	struct drm_device *dev;
 	struct drm_plane *primary_planes[MAX_PLANES], *plane;
 	struct drm_plane *cursor_planes[MAX_PLANES] = { NULL };
@@ -838,6 +845,15 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
 	}
 
 	max_crtc_count = min(catalog->mixer_count, num_encoders);
+
+	if (dpu_kms->base.protected_scanout) {
+		dpu_kms->fb_translation_mode =
+			drm_property_create_enum(dev, 0, "fb_translation_mode",
+						 fb_translation_modes,
+						 ARRAY_SIZE(fb_translation_modes));
+		if (!dpu_kms->fb_translation_mode)
+			return -ENOMEM;
+	}
 
 	if (of_machine_is_compatible("oneplus,guacamole")) {
 		dpu_kms->plane_cust =
@@ -1519,6 +1535,48 @@ static int dpu_kms_mmap_dpu(struct dpu_kms *dpu_kms)
 	return 0;
 }
 
+static void dpu_put_protected_scanout(void *data)
+{
+	put_device(data);
+}
+
+static int dpu_init_protected_scanout(struct dpu_kms *dpu_kms)
+{
+	struct device *dev = &dpu_kms->pdev->dev;
+	struct platform_device *pdev;
+	struct device_node *np;
+	int ret;
+
+	np = of_parse_phandle(dev->of_node, "qcom,secure-context", 0);
+	if (!np)
+		return 0;
+
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return -EPROBE_DEFER;
+
+	if (!device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER) ||
+	    !device_is_bound(&pdev->dev)) {
+		put_device(&pdev->dev);
+		return -EPROBE_DEFER;
+	}
+
+	if (!qcom_video_secure_context(&pdev->dev, QCOM_SECURE_BUFFER_PIXEL)) {
+		dev_warn(dev, "protected scanout IOMMU context unavailable\n");
+		put_device(&pdev->dev);
+		return 0;
+	}
+
+	ret = devm_add_action_or_reset(dev, dpu_put_protected_scanout,
+				      &pdev->dev);
+	if (ret)
+		return ret;
+
+	dpu_kms->base.protected_scanout = &pdev->dev;
+	return 0;
+}
+
 static int dpu_dev_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1534,6 +1592,10 @@ static int dpu_dev_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	dpu_kms->pdev = pdev;
+
+	ret = dpu_init_protected_scanout(dpu_kms);
+	if (ret)
+		return ret;
 
 	ret = devm_pm_opp_set_clkname(dev, "core");
 	if (ret)
@@ -1672,12 +1734,34 @@ static struct platform_driver dpu_driver = {
 	},
 };
 
+static int dpu_protected_probe(struct platform_device *pdev)
+{
+	return dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+}
+
+static const struct of_device_id dpu_protected_dt_match[] = {
+	{ .compatible = "qcom,sm8150-dpu-protected" },
+	{}
+};
+MODULE_DEVICE_TABLE(of, dpu_protected_dt_match);
+
+static struct platform_driver dpu_protected_driver = {
+	.probe = dpu_protected_probe,
+	.driver = {
+		.name = "msm_dpu_protected",
+		.of_match_table = dpu_protected_dt_match,
+		.suppress_bind_attrs = true,
+	},
+};
+
 void __init msm_dpu_register(void)
 {
+	platform_driver_register(&dpu_protected_driver);
 	platform_driver_register(&dpu_driver);
 }
 
 void __exit msm_dpu_unregister(void)
 {
 	platform_driver_unregister(&dpu_driver);
+	platform_driver_unregister(&dpu_protected_driver);
 }

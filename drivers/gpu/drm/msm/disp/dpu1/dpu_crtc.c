@@ -14,6 +14,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_flip_work.h>
 #include <drm/drm_framebuffer.h>
@@ -1903,6 +1904,30 @@ static void dpu_crtc_check_dc_dimming(struct dpu_crtc_state *cstate)
 	cstate->dc_dimming = kms->dc_ops->read(kms->dc_data);
 }
 
+static bool dpu_crtc_has_only_internal_output(struct drm_crtc_state *crtc_state)
+{
+	struct drm_connector_list_iter iter;
+	struct drm_connector *connector;
+	u32 pending = crtc_state->connector_mask;
+
+	if (!pending)
+		return false;
+
+	drm_connector_list_iter_begin(crtc_state->crtc->dev, &iter);
+	drm_for_each_connector_iter(connector, &iter) {
+		u32 mask = drm_connector_mask(connector);
+
+		if (!(pending & mask))
+			continue;
+		if (connector->connector_type != DRM_MODE_CONNECTOR_DSI)
+			break;
+		pending &= ~mask;
+	}
+	drm_connector_list_iter_end(&iter);
+
+	return !pending;
+}
+
 static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
@@ -1913,6 +1938,7 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 
 	const struct drm_plane_state *pstate;
 	struct drm_plane *plane;
+	bool protected_scanout = false;
 
 	int rc = 0;
 
@@ -1980,8 +2006,12 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		if (!pstate->visible)
 			continue;
 
+		protected_scanout |= dpu_pstate->protected_scanout;
 		dpu_pstate->needs_dirtyfb = needs_dirtyfb;
 	}
+
+	if (protected_scanout && !dpu_crtc_has_only_internal_output(crtc_state))
+		return -EACCES;
 
 	atomic_inc(&_dpu_crtc_get_kms(crtc)->bandwidth_ref);
 

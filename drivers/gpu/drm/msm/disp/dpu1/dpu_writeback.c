@@ -60,6 +60,9 @@ static int dpu_wb_conn_atomic_check(struct drm_connector *connector,
 
 	fb = conn_state->writeback_job->fb;
 
+	if (msm_framebuffer_is_protected(fb))
+		return -EACCES;
+
 	DPU_DEBUG("[fb_id:%u][fb:%u,%u][mode:\"%s\":%ux%u]\n", fb->base.id, fb->width, fb->height,
 		  mode->name, mode->hdisplay, mode->vdisplay);
 

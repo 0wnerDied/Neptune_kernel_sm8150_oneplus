@@ -314,6 +314,7 @@ enum dpu_3d_blend_mode {
  * @plane_pitch: pitch of each plane
  */
 struct dpu_hw_fmt_layout {
+	bool protected_scanout;
 	uint32_t num_planes;
 	uint32_t width;
 	uint32_t height;
