@@ -28,15 +28,17 @@ properties:
 
 # Digital Audio Interfaces
 patternProperties:
-  '^dai@[0-9]+$':
+  '^dai@[0-9a-f]+$':
     type: object
     description:
       Q6DSP Digital Audio Interfaces.
 
     properties:
       reg:
-        description:
-          Digital Audio Interface ID
+        description: |
+          Digital Audio Interface ID from qcom,q6dsp-lpass-ports.h.
+          SLIMBUS_7_RX and SLIMBUS_7_TX identify playback and capture on
+          the second SLIMbus controller.
 
       qcom,sd-lines:
         $ref: /schemas/types.yaml#/definitions/uint32-array
