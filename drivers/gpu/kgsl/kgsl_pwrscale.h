@@ -28,6 +28,7 @@ struct kgsl_power_stats {
  * @freq_table - GPU frequencies for the DCVS algorithm
  * @accum_stats - Accumulated statistics for various frequency calculations
  * @enabled - Whether or not power scaling is enabled
+ * @tz_governor - Whether the GPU uses firmware DCVS
  * @time - Last submitted sample timestamp
  * @devfreq_wq - Main devfreq workqueue
  * @devfreq_suspend_ws - Pass device suspension to devfreq
@@ -48,6 +49,7 @@ struct kgsl_pwrscale {
 	unsigned long freq_table[KGSL_MAX_PWRLEVELS];
 	struct kgsl_power_stats accum_stats;
 	bool enabled;
+	bool tz_governor;
 	ktime_t time;
 	struct workqueue_struct *devfreq_wq;
 	struct work_struct devfreq_suspend_ws;
@@ -61,7 +63,7 @@ struct kgsl_pwrscale {
 	unsigned int ctxt_aware_target_pwrlevel;
 	unsigned int ctxt_aware_busy_penalty;
 	/** @busmondev: A child device for the busmon  governor */
-	struct device busmondev;
+	struct device *busmondev;
 	/** @bus_devfreq: Pointer to the bus devfreq device */
 	struct devfreq *bus_devfreq;
 	/** @devfreq_enabled: Whether or not devfreq is enabled */
@@ -87,38 +89,6 @@ void kgsl_pwrscale_wake(struct kgsl_device *device);
 void kgsl_pwrscale_governor_enable(struct kgsl_device *device);
 void kgsl_pwrscale_governor_disable(struct kgsl_device *device, bool turbo);
 void kgsl_pwrscale_fast_bus_hint(bool on);
-
-#if IS_ENABLED(CONFIG_DEVFREQ_GOV_QCOM_ADRENO_TZ) || \
-	defined(QCOM_KGSL_SKIP_MSM_GOVERNORS)
-static inline int msm_adreno_tz_init(void)
-{
-	return 0;
-}
-
-static inline void msm_adreno_tz_exit(void)
-{
-}
-#else
-int msm_adreno_tz_init(void);
-
-void msm_adreno_tz_exit(void);
-#endif
-
-#if IS_ENABLED(CONFIG_DEVFREQ_GOV_QCOM_GPUBW_MON) || \
-	defined(QCOM_KGSL_SKIP_MSM_GOVERNORS)
-static inline int devfreq_gpubw_init(void)
-{
-	return 0;
-}
-
-static inline void devfreq_gpubw_exit(void)
-{
-}
-#else
-int devfreq_gpubw_init(void);
-
-void devfreq_gpubw_exit(void);
-#endif
 
 bool kgsl_is_msm_adreno_tz_governor(struct kgsl_device *device);
 

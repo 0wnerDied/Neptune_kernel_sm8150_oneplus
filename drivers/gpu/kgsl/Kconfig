@@ -22,7 +22,7 @@ if QCOM_KGSL
 
 config QCOM_ADRENO_DEFAULT_GOVERNOR
 	string
-	default "simple_ondemand"
+	default "msm-adreno-tz"
 
 config QCOM_KGSL_IDLE_TIMEOUT
 	int

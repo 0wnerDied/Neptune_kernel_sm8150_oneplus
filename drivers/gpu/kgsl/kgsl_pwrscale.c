@@ -6,6 +6,7 @@
 
 #include <linux/devfreq.h>
 #include <linux/devfreq_cooling.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/slab.h>
 
 #include "kgsl_bus.h"
@@ -28,7 +29,7 @@ static void do_devfreq_notify(struct kthread_work *work);
 
 bool kgsl_is_msm_adreno_tz_governor(struct kgsl_device *device)
 {
-	return !strcmp(CONFIG_QCOM_ADRENO_DEFAULT_GOVERNOR, "msm-adreno-tz");
+	return device->pwrscale.tz_governor;
 }
 
 
@@ -539,6 +540,7 @@ static int kgsl_busmon_get_cur_freq(struct device *dev, unsigned long *freq)
 
 static void busmon_dev_release(struct device *dev)
 {
+	kfree(dev);
 }
 
 static void pwrscale_busmon_create(struct kgsl_device *device,
@@ -546,10 +548,14 @@ static void pwrscale_busmon_create(struct kgsl_device *device,
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	struct kgsl_pwrscale *pwrscale = &device->pwrscale;
-	struct device *dev = &pwrscale->busmondev;
+	struct device *dev;
 	struct msm_busmon_extended_profile *bus_profile;
 	struct devfreq *bus_devfreq;
 	int i, ret;
+
+	dev = kzalloc_obj(*dev);
+	if (!dev)
+		return;
 
 	bus_profile = &pwrscale->bus_profile;
 	bus_profile->private_data = &adreno_tz_data;
@@ -561,12 +567,15 @@ static void pwrscale_busmon_create(struct kgsl_device *device,
 	bus_profile->profile.max_state = pwr->num_pwrlevels;
 	bus_profile->profile.freq_table = table;
 
+	device_initialize(dev);
 	dev->parent = &pdev->dev;
 	dev->release = busmon_dev_release;
 
-	dev_set_name(dev, "kgsl-busmon");
 	dev_set_drvdata(dev, device);
-	if (device_register(dev)) {
+	ret = dev_set_name(dev, "kgsl-busmon");
+	if (!ret)
+		ret = device_add(dev);
+	if (ret) {
 		put_device(dev);
 		return;
 	}
@@ -576,29 +585,27 @@ static void pwrscale_busmon_create(struct kgsl_device *device,
 		if (!pwr->pwrlevels[i].gpu_freq)
 			continue;
 
-		dev_pm_opp_add(dev, pwr->pwrlevels[i].gpu_freq, 0);
-	}
-
-	ret = devfreq_gpubw_init();
-	if (ret) {
-		dev_err(&pdev->dev, "Failed to add busmon governor: %d\n", ret);
-		dev_pm_opp_remove_all_dynamic(dev);
-		device_unregister(dev);
-		return;
+		ret = dev_pm_opp_add(dev, pwr->pwrlevels[i].gpu_freq, 0);
+		if (ret)
+			goto unregister_bus;
 	}
 
 	bus_devfreq = devfreq_add_device(dev, &pwrscale->bus_profile.profile,
 		"gpubw_mon", NULL);
 
-	if (IS_ERR_OR_NULL(bus_devfreq)) {
-		dev_err(&pdev->dev, "Bus scaling not enabled\n");
-		devfreq_gpubw_exit();
-		dev_pm_opp_remove_all_dynamic(dev);
-		device_unregister(dev);
-		return;
+	if (IS_ERR(bus_devfreq)) {
+		ret = PTR_ERR(bus_devfreq);
+		goto unregister_bus;
 	}
 
+	pwrscale->busmondev = dev;
 	pwrscale->bus_devfreq = bus_devfreq;
+	return;
+
+unregister_bus:
+	dev_warn(&pdev->dev, "Could not start GPU bus governor: %d\n", ret);
+	dev_pm_opp_remove_all_dynamic(dev);
+	device_unregister(dev);
 }
 
 static void pwrscale_of_get_ca_target_pwrlevel(struct kgsl_device *device,
@@ -719,126 +726,64 @@ static void kgsl_pwrscale_passive_init(struct kgsl_device *device, struct platfo
 }
 #endif
 
-static inline void kgsl_gpu_governor_cleanup(void)
-{
-	if (!strcmp(CONFIG_QCOM_ADRENO_DEFAULT_GOVERNOR, "msm-adreno-tz"))
-		return msm_adreno_tz_exit();
-}
-
 struct devfreq_simple_ondemand_data ondemand_data = {
 	.upthreshold = 50,
 	.downdifferential = 10,
 };
 
-/**
- * kgsl_pwrscale_adreno_tz_init - Initialize the pwrscale subsystem for host based DCVS targets.
- * @device: Pointer to KGSL device
- * @pdev: Pointer to the GPU platform device
- * @governor: Default devfreq governor to use for GPU frequency scaling
- */
-static int kgsl_pwrscale_adreno_tz_init(struct kgsl_device *device, struct platform_device *pdev,
-		const char *governor)
+static void kgsl_pwrscale_adreno_tz_prepare(struct kgsl_device *device,
+					    struct platform_device *pdev)
 {
 	struct kgsl_pwrscale *pwrscale = &device->pwrscale;
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-	struct msm_adreno_extended_profile *gpu_profile = &pwrscale->gpu_profile;
-	int ret;
 
-	/* Set default bus control to true on all targets */
-	pwr->bus_control = true;
-
-	gpu_profile->private_data = &adreno_tz_data;
-
+	pwrscale->gpu_profile.private_data = &adreno_tz_data;
 	pwrscale_of_ca_aware(device);
 
-	/*
-	 * Max_state is the number of valid power levels.
-	 * The valid power levels range from 0 - (max_state - 1)
-	 */
-	gpu_profile->profile.max_state = pwr->num_pwrlevels;
-	/* link storage array to the devfreq profile pointer */
-	gpu_profile->profile.freq_table = pwrscale->freq_table;
-
-	/* initialize msm-adreno-tz governor specific data here */
 	adreno_tz_data.disable_busy_time_burst =
 		of_property_read_bool(pdev->dev.of_node,
-		"qcom,disable-busy-time-burst");
-
-	if (pwrscale->ctxt_aware_enable) {
-		adreno_tz_data.ctxt_aware_enable = pwrscale->ctxt_aware_enable;
-		adreno_tz_data.bin.ctxt_aware_target_pwrlevel =
-			pwrscale->ctxt_aware_target_pwrlevel;
-		adreno_tz_data.bin.ctxt_aware_busy_penalty =
-			pwrscale->ctxt_aware_busy_penalty;
-	}
+				      "qcom,disable-busy-time-burst");
+	adreno_tz_data.ctxt_aware_enable = pwrscale->ctxt_aware_enable;
+	adreno_tz_data.bin.ctxt_aware_target_pwrlevel =
+		pwrscale->ctxt_aware_target_pwrlevel;
+	adreno_tz_data.bin.ctxt_aware_busy_penalty =
+		pwrscale->ctxt_aware_busy_penalty;
 
 	/*
 	 * If there is a separate GX power rail, allow
 	 * independent modification to its voltage through
 	 * the bus bandwidth vote.
 	 */
-	if (pwr->bus_control) {
-		adreno_tz_data.bus.num = pwr->ddr_table_count;
-		adreno_tz_data.bus.ib_kbps = pwr->ddr_table;
-		adreno_tz_data.bus.width = pwr->bus_width;
-
-		if (!kgsl_of_property_read_ddrtype(device->pdev->dev.of_node,
-			"qcom,bus-accesses", &adreno_tz_data.bus.max))
-			adreno_tz_data.bus.floating = false;
-	}
-
-	ret = msm_adreno_tz_init();
-	if (ret) {
-		dev_err(device->dev, "Failed to add adreno tz governor: %d\n", ret);
-		device->pwrscale.enabled = false;
-		return ret;
-	}
-
-	if (adreno_tz_data.bus.num)
-		pwrscale_busmon_create(device, pdev, pwrscale->freq_table);
-
-	return 0;
+	adreno_tz_data.bus.num = pwr->ddr_table_count;
+	adreno_tz_data.bus.ib_kbps = pwr->ddr_table;
+	adreno_tz_data.bus.width = pwr->bus_width;
+	if (!kgsl_of_property_read_ddrtype(pdev->dev.of_node,
+					   "qcom,bus-accesses",
+					   &adreno_tz_data.bus.max))
+		adreno_tz_data.bus.floating = false;
 }
 
-static int kgsl_pwrscale_governor_init(struct kgsl_device *device, struct platform_device *pdev,
-		const char *governor)
+static int kgsl_pwrscale_governor_init(struct kgsl_device *device,
+				       struct platform_device *pdev)
 {
 	struct kgsl_pwrscale *pwrscale = &device->pwrscale;
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	struct msm_adreno_extended_profile *gpu_profile = &pwrscale->gpu_profile;
+	struct devfreq_dev_profile *profile = &gpu_profile->profile;
 	struct devfreq *devfreq = NULL;
-	struct msm_adreno_extended_profile *gpu_profile;
 	int i, ret;
-	void *data = NULL;
 
-	gpu_profile = &pwrscale->gpu_profile;
-	gpu_profile->profile.target = kgsl_devfreq_target;
-	gpu_profile->profile.get_dev_status = kgsl_devfreq_get_dev_status;
-	gpu_profile->profile.get_cur_freq = kgsl_devfreq_get_cur_freq;
-
-	gpu_profile->profile.initial_freq =
-		pwr->pwrlevels[pwr->default_pwrlevel].gpu_freq;
-
+	profile->target = kgsl_devfreq_target;
+	profile->get_dev_status = kgsl_devfreq_get_dev_status;
+	profile->get_cur_freq = kgsl_devfreq_get_cur_freq;
+	profile->initial_freq = pwr->pwrlevels[pwr->default_pwrlevel].gpu_freq;
+	profile->max_state = pwr->num_pwrlevels;
+	profile->freq_table = pwrscale->freq_table;
 	for (i = 0; i < pwr->num_pwrlevels; i++)
 		pwrscale->freq_table[i] = pwr->pwrlevels[i].gpu_freq;
 
-	if (!strcmp(governor, "simple_ondemand")) {
-		gpu_profile->profile.polling_ms = 50;
-		data = &ondemand_data;
-	} else if (!strcmp(governor, "msm-adreno-tz")) {
-		gpu_profile->profile.polling_ms = 10;
-		ret = kgsl_pwrscale_adreno_tz_init(device, pdev, governor);
-		if (ret)
-			return ret;
-
-		data = &adreno_tz_data;
-	} else {
-		dev_err(&pdev->dev, "Unknown GPU governor: %s\n", governor);
-		return -EINVAL;
-	}
-
 	pwrscale->devfreq_wq = create_freezable_workqueue("kgsl_devfreq_wq");
 	if (!pwrscale->devfreq_wq) {
-		kgsl_gpu_governor_cleanup();
 		device->pwrscale.enabled = false;
 		dev_err(device->dev, "Failed to allocate kgsl devfreq workqueue\n");
 		return -ENOMEM;
@@ -848,26 +793,43 @@ static int kgsl_pwrscale_governor_init(struct kgsl_device *device, struct platfo
 	if (IS_ERR(pwrscale->devfreq_notify_worker)) {
 		ret = PTR_ERR(pwrscale->devfreq_notify_worker);
 		destroy_workqueue(pwrscale->devfreq_wq);
-		kgsl_gpu_governor_cleanup();
 		pwrscale->devfreq_notify_worker = NULL;
 		dev_err(device->dev, "Failed to create devfreq notify worker ret: %d\n", ret);
 		return ret;
 	}
 
-	devfreq = devfreq_add_device(&pdev->dev, &gpu_profile->profile,
-			governor, data);
-	if (IS_ERR_OR_NULL(devfreq)) {
-		device->pwrscale.enabled = false;
-		destroy_workqueue(pwrscale->devfreq_wq);
-		kthread_destroy_worker(pwrscale->devfreq_notify_worker);
-		kgsl_gpu_governor_cleanup();
-		ret = IS_ERR(devfreq) ? PTR_ERR(devfreq) : -ENOMEM;
-		dev_err(device->dev, "Failed to add devfreq device for %s governor: %d\n",
-			governor, ret);
-		return ret;
+	if (!strcmp(CONFIG_QCOM_ADRENO_DEFAULT_GOVERNOR, "msm-adreno-tz") &&
+	    qcom_scm_dcvs_core_available()) {
+		kgsl_pwrscale_adreno_tz_prepare(device, pdev);
+		profile->polling_ms = 10;
+		devfreq = devfreq_add_device(&pdev->dev, profile,
+					     "msm-adreno-tz", &adreno_tz_data);
+		if (!IS_ERR(devfreq)) {
+			pwrscale->tz_governor = true;
+			pwr->bus_control = true;
+			if (adreno_tz_data.bus.num)
+				pwrscale_busmon_create(device, pdev,
+						       pwrscale->freq_table);
+		} else {
+			dev_warn(device->dev, "DCVS start failed: %ld\n",
+				 PTR_ERR(devfreq));
+		}
+	}
+
+	if (!pwrscale->tz_governor) {
+		profile->polling_ms = 50;
+		devfreq = devfreq_add_device(&pdev->dev, profile,
+					     "simple_ondemand", &ondemand_data);
+		if (IS_ERR(devfreq)) {
+			destroy_workqueue(pwrscale->devfreq_wq);
+			kthread_destroy_worker(pwrscale->devfreq_notify_worker);
+			return PTR_ERR(devfreq);
+		}
 	}
 
 	devfreq_suspend_device(devfreq);
+	if (pwrscale->bus_devfreq)
+		devfreq_suspend_device(pwrscale->bus_devfreq);
 	pwrscale->enabled = true;
 	pwrscale->devfreqptr = devfreq;
 
@@ -887,17 +849,10 @@ static int kgsl_pwrscale_governor_init(struct kgsl_device *device, struct platfo
 int kgsl_pwrscale_init(struct kgsl_device *device, struct platform_device *pdev)
 {
 	if (device->host_based_dcvs)
-		return kgsl_pwrscale_governor_init(device, pdev,
-				CONFIG_QCOM_ADRENO_DEFAULT_GOVERNOR);
+		return kgsl_pwrscale_governor_init(device, pdev);
 
 	kgsl_pwrscale_passive_init(device, pdev);
 	return 0;
-}
-
-static inline void kgsl_bus_governor_cleanup(void)
-{
-	if (!strcmp(CONFIG_QCOM_ADRENO_DEFAULT_GOVERNOR, "msm-adreno-tz"))
-		return devfreq_gpubw_exit();
 }
 
 /**
@@ -908,30 +863,26 @@ static void kgsl_pwrscale_governor_close(struct kgsl_device *device)
 {
 	struct kgsl_pwrscale *pwrscale = &device->pwrscale;
 
-	if (pwrscale->bus_devfreq) {
-		devfreq_remove_device(pwrscale->bus_devfreq);
-		pwrscale->bus_devfreq = NULL;
-		kgsl_bus_governor_cleanup();
-		dev_pm_opp_remove_all_dynamic(&pwrscale->busmondev);
-		device_unregister(&pwrscale->busmondev);
-		memset(&pwrscale->busmondev, 0, sizeof(pwrscale->busmondev));
-	}
-
 	if (!pwrscale->devfreqptr)
 		return;
 
-	if (!IS_ERR_OR_NULL(pwrscale->devfreq_notify_worker))
-		kthread_destroy_worker(pwrscale->devfreq_notify_worker);
+	pwrscale->enabled = false;
+	kthread_destroy_worker(pwrscale->devfreq_notify_worker);
+	flush_workqueue(pwrscale->devfreq_wq);
+	destroy_workqueue(pwrscale->devfreq_wq);
+	pwrscale->devfreq_wq = NULL;
 
-	if (pwrscale->devfreq_wq) {
-		flush_workqueue(pwrscale->devfreq_wq);
-		destroy_workqueue(pwrscale->devfreq_wq);
-		pwrscale->devfreq_wq = NULL;
+	if (pwrscale->bus_devfreq) {
+		devfreq_remove_device(pwrscale->bus_devfreq);
+		pwrscale->bus_devfreq = NULL;
+		dev_pm_opp_remove_all_dynamic(pwrscale->busmondev);
+		device_unregister(pwrscale->busmondev);
+		pwrscale->busmondev = NULL;
 	}
 
-	devfreq_remove_device(device->pwrscale.devfreqptr);
-	device->pwrscale.devfreqptr = NULL;
-	kgsl_gpu_governor_cleanup();
+	devfreq_remove_device(pwrscale->devfreqptr);
+	pwrscale->devfreqptr = NULL;
+	pwrscale->tz_governor = false;
 }
 
 #if IS_ENABLED(CONFIG_DEVFREQ_GOV_QCOM_ADRENO_RO)
