@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config CNSS_UTILS
+	bool "Qualcomm CNSS WLAN utilities"
+	depends on ARCH_QCOM || COMPILE_TEST
+	help
+	  Keep the channel restrictions, DFS state, and provisioned MAC
+	  addresses shared by the Qualcomm vendor WLAN stack.
+	  The station and access point interfaces use this state through
+	  the vendor platform driver, including across driver reloads.
