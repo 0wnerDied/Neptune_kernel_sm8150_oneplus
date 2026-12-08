@@ -6234,7 +6234,7 @@ void wlan_hdd_display_txrx_stats(struct hdd_context *ctx)
 		total_rx_refused = 0;
 		stats = &adapter->hdd_stats.tx_rx_stats;
 
-		if (adapter->vdev_id == INVAL_VDEV_ID) {
+		if (adapter->vdev_id == WLAN_UMAC_VDEV_ID_MAX) {
 			hdd_adapter_dev_put_debug(adapter, dbgid);
 			continue;
 		}
