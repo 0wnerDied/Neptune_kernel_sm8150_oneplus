@@ -2785,7 +2785,7 @@ static int hdd_parse_setmaxtxpower_command(uint8_t *command, int *tx_power)
 {
 	uint8_t *in_ptr = command;
 	int temp_int;
-	int v = 0;
+	int ret;
 	*tx_power = 0;
 
 	in_ptr = strnchr(command, strlen(command), SPACE_ASCII_VALUE);
@@ -2803,7 +2803,9 @@ static int hdd_parse_setmaxtxpower_command(uint8_t *command, int *tx_power)
 	if ('\0' == *in_ptr)
 		return 0;
 
-	v = kstrtos32(in_ptr, 10, &temp_int);
+	ret = kstrtos32(in_ptr, 10, &temp_int);
+	if (ret)
+		return ret;
 
 	/* Range checking for passed parameter */
 	if ((temp_int < HDD_MIN_TX_POWER) || (temp_int > HDD_MAX_TX_POWER))
@@ -3857,8 +3859,7 @@ static int drv_cmd_set_roam_scan_refresh_period(struct hdd_adapter *adapter,
 	int ret;
 	uint8_t *value = command;
 	uint8_t roam_scan_refresh_period = 0;
-	uint16_t neighbor_scan_refresh_period =
-		cfg_default(CFG_LFR_NEIGHBOR_SCAN_RESULTS_REFRESH_PERIOD);
+	u32 neighbor_scan_refresh_period;
 
 	/* input refresh period is in terms of seconds */
 	/* Move pointer to ahead of SETROAMSCANREFRESHPERIOD<delimiter> */
@@ -3880,8 +3881,9 @@ static int drv_cmd_set_roam_scan_refresh_period(struct hdd_adapter *adapter,
 		goto exit;
 	}
 
+	neighbor_scan_refresh_period = roam_scan_refresh_period * 1000U;
 	if (!cfg_in_range(CFG_LFR_NEIGHBOR_SCAN_RESULTS_REFRESH_PERIOD,
-			  roam_scan_refresh_period)) {
+			  neighbor_scan_refresh_period)) {
 		hdd_err("Neighbor scan results refresh period value %d is out of range (Min: %d Max: %d)",
 			roam_scan_refresh_period,
 			(cfg_min(CFG_LFR_NEIGHBOR_SCAN_RESULTS_REFRESH_PERIOD)
@@ -3891,7 +3893,6 @@ static int drv_cmd_set_roam_scan_refresh_period(struct hdd_adapter *adapter,
 		ret = -EINVAL;
 		goto exit;
 	}
-	neighbor_scan_refresh_period = roam_scan_refresh_period * 1000;
 
 	hdd_debug("Received Command to Set roam scan refresh period (Scan refresh period) = %d",
 		  neighbor_scan_refresh_period);
