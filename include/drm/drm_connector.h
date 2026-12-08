@@ -2469,6 +2469,13 @@ struct drm_connector {
 	 */
 	struct drm_connector_state *state;
 
+	/** @legacy_retire_fence_property: Optional vendor sync file output. */
+	struct drm_property *legacy_retire_fence_property;
+	/** @retire_fence_context: Timeline for legacy connector retirement. */
+	u64 retire_fence_context;
+	/** @retire_fence_seqno: Latest sequence on the retirement timeline. */
+	u64 retire_fence_seqno;
+
 	/* DisplayID bits. FIXME: Extract into a substruct? */
 
 	/**

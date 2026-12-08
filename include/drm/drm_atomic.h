@@ -245,6 +245,8 @@ struct __drm_connnectors_state {
 	 * the writeback.
 	 */
 	s32 __user *out_fence_ptr;
+	/** @retire_fence_ptr: Legacy 64-bit sync file result address. */
+	s64 __user *retire_fence_ptr;
 };
 
 struct drm_private_obj;

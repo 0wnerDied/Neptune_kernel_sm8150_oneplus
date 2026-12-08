@@ -397,6 +397,9 @@ struct drm_crtc_state {
 	 */
 	struct drm_pending_vblank_event *event;
 
+	/** @retire_fence: Optional legacy sync file armed by the driver. */
+	struct dma_fence *retire_fence;
+
 	/**
 	 * @commit:
 	 *
