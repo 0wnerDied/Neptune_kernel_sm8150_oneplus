@@ -18,16 +18,36 @@ maintainers:
 
 allOf:
   - $ref: /schemas/media/video-interface-devices.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: oneplus,guacamole-s5k3m5
+    then:
+      properties:
+        port:
+          properties:
+            endpoint:
+              properties:
+                link-frequencies:
+                  contains:
+                    const: 723200000
+      required:
+        - clocks
 
 properties:
   compatible:
-    const: samsung,s5k3m5
+    oneOf:
+      - const: samsung,s5k3m5
+      - items:
+          - const: oneplus,guacamole-s5k3m5
+          - const: samsung,s5k3m5
 
   reg:
     maxItems: 1
 
   clocks:
-    description: MCLK supply clock.
+    description: Sensor master clock. The OnePlus 7 Pro uses 19.2 MHz.
     maxItems: 1
 
   reset-gpios:
