@@ -18,5 +18,6 @@ int imx586_camx_set_stream(struct v4l2_subdev *sd, bool enable);
 int imx586_camx_apply(struct v4l2_subdev *sd, const struct camx_sensor_update *update);
 int imx586_camx_read_otp(struct v4l2_subdev *sd, unsigned int offset,
 			 void *data, size_t len);
+int imx586_camx_read_telephoto_otp(struct v4l2_subdev *sd, void *data, size_t len);
 
 #endif

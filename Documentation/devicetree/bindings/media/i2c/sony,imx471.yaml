@@ -31,6 +31,8 @@ allOf:
     else:
       properties:
         vana-enable-gpios: false
+        nvmem: false
+        nvmem-names: false
 
 properties:
   compatible:
@@ -67,6 +69,13 @@ properties:
   vana-enable-gpios:
     description: Active-high enable of the external analogue supply gate.
     maxItems: 1
+
+  nvmem:
+    description: Module calibration EEPROM on OnePlus 7 Pro
+    maxItems: 1
+
+  nvmem-names:
+    const: module
 
   port:
     $ref: /schemas/graph.yaml#/$defs/port-base
@@ -106,6 +115,10 @@ required:
   - vdig-supply
   - vif-supply
   - port
+
+dependentRequired:
+  nvmem: [nvmem-names]
+  nvmem-names: [nvmem]
 
 unevaluatedProperties: false
 

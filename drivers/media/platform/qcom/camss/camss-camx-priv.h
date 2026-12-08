@@ -18,6 +18,7 @@
 
 struct cam_config_dev_cmd;
 struct cam_crm_memory;
+struct camss_camx_eeprom;
 struct camss_camx_flash;
 struct clk;
 struct camx_ife_frame;
@@ -27,6 +28,8 @@ struct csiphy_device;
 struct pid;
 
 #define CAMX_CMD_BUF_I2C	7
+#define CAMX_IO_MAX_PLANES	3
+#define CAMX_IO_OUTPUT		2
 
 enum camx_sensor_slot {
 	CAMX_MAIN_SLOT,
@@ -135,6 +138,7 @@ struct camss_camx {
 	struct mutex lock;
 	struct camss_camx_file *owner;
 	struct camss_camx_sensor *sensors[CAMX_SENSOR_SLOTS];
+	struct camss_camx_eeprom *eeproms[CAMX_SENSOR_SLOTS];
 	struct camss_camx_flash *flash;
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_OIS)
 	struct camss_camx_ois *ois;
@@ -224,8 +228,50 @@ struct camx_packet_patch {
 	u32 src_offset;
 };
 
+struct camx_io_plane {
+	u32 width;
+	u32 height;
+	u32 stride;
+	u32 slice_height;
+	u32 meta_stride;
+	u32 meta_size;
+	u32 meta_offset;
+	u32 packer_config;
+	u32 mode_config;
+	u32 tile_config;
+	u32 h_init;
+	u32 v_init;
+};
+
+struct camx_io_config {
+	u32 handles[CAMX_IO_MAX_PLANES];
+	u32 offsets[CAMX_IO_MAX_PLANES];
+	struct camx_io_plane planes[CAMX_IO_MAX_PLANES];
+	u32 format;
+	u32 color_space;
+	u32 color_pattern;
+	u32 bpp;
+	u32 rotation;
+	u32 resource_type;
+	s32 fence;
+	s32 early_fence;
+	struct camx_cmd_buf aux;
+	u32 direction;
+	u32 batch_size;
+	u32 subsample_pattern;
+	u32 subsample_period;
+	u32 framedrop_pattern;
+	u32 framedrop_period;
+	u32 flags;
+	u32 padding;
+};
+
 int camss_camx_read(struct cam_crm_memory *mem, u32 handle, size_t offset,
 		    size_t span, size_t bytes, void *dest);
+int camss_camx_read_packet_section(struct cam_crm_memory *mem,
+				   const struct cam_config_dev_cmd *cmd,
+				   const struct camx_packet *pkt, u32 section,
+				   size_t bytes, void *dest);
 
 struct camx_ife_output {
 	u32 handle;
@@ -272,10 +318,18 @@ static inline u32 camss_camx_ois_slot(struct camss_camx *camx)
 #endif
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS)
+int camss_camx_eeprom_register(struct camss_camx *camx, struct v4l2_subdev *sd,
+			      enum camx_sensor_slot slot, u8 addr);
+void camss_camx_eeprom_unregister(struct camss_camx *camx, enum camx_sensor_slot slot);
+void camss_camx_eeproms_release(struct camss_camx *camx);
+u32 camss_camx_eeprom_slot(struct camss_camx *camx, enum camx_sensor_slot slot);
+int camss_camx_eeprom_read_nvmem(struct device *dev, unsigned int offset,
+				void *data, size_t length, unsigned int settle_us);
 void camss_camx_sensors_release(struct camss_camx *camx);
 struct v4l2_subdev *camss_camx_sensor_for_session(struct camss_camx *camx,
 						  s32 session_handle, u8 phy);
 #else
+static inline void camss_camx_eeproms_release(struct camss_camx *camx) { }
 static inline void camss_camx_sensors_release(struct camss_camx *camx) { }
 
 static inline struct v4l2_subdev *camss_camx_sensor_for_session(struct camss_camx *camx,

@@ -62,6 +62,7 @@ struct camx_sensor_probe_data {
 
 static_assert(sizeof(struct camx_packet) == 56);
 static_assert(sizeof(struct camx_cmd_buf) == 24);
+static_assert(sizeof(struct camx_io_config) == 256);
 static_assert(sizeof(struct camx_sensor_probe_data) == 44);
 
 int camss_camx_read(struct cam_crm_memory *mem, u32 handle, size_t offset,
@@ -86,6 +87,23 @@ int camss_camx_read(struct cam_crm_memory *mem, u32 handle, size_t offset,
 	cam_crm_mem_put(buf);
 
 	return ret;
+}
+
+int camss_camx_read_packet_section(struct cam_crm_memory *mem,
+				   const struct cam_config_dev_cmd *cmd,
+				   const struct camx_packet *pkt, u32 section,
+				   size_t bytes, void *dest)
+{
+	size_t start, offset;
+
+	if (!IS_ALIGNED(section, sizeof(u32)) ||
+	    check_add_overflow(sizeof(*pkt), section, &start) ||
+	    start > pkt->size || bytes > pkt->size - start ||
+	    check_add_overflow((size_t)cmd->offset, start, &offset))
+		return -EINVAL;
+
+	return camss_camx_read(mem, cmd->packet_handle, offset, pkt->size - start,
+			     bytes, dest);
 }
 
 static int camx_validate_power(const u8 *cur, size_t len)

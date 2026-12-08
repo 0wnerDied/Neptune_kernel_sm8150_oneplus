@@ -439,6 +439,13 @@
 &cci1_i2c0 {
 	clock-frequency = <400000>;
 
+	imx471_eeprom: eeprom@54 {
+		compatible = "st,24c64", "atmel,24c64";
+		reg = <0x54>;
+		read-only;
+		vcc-supply = <&vreg_l1c_1p8>;
+	};
+
 	proximity@29 {
 		compatible = "st,stmvl53l1";
 		reg = <0x29>;
@@ -473,6 +480,8 @@
 
 		orientation = <0>;
 		rotation = <90>;
+		nvmem = <&imx471_eeprom>;
+		nvmem-names = "module";
 
 		port {
 			imx471_ep: endpoint {
@@ -487,6 +496,13 @@
 };
 
 &cci1_i2c1 {
+	imx481_eeprom: eeprom@50 {
+		compatible = "catalyst,24c64", "atmel,24c64";
+		reg = <0x50>;
+		read-only;
+		vcc-supply = <&vreg_l1c_1p8>;
+	};
+
 	camera@1a {
 		compatible = "oneplus,guacamole-imx481", "sony,imx481";
 		reg = <0x1a>;
@@ -508,6 +524,8 @@
 
 		orientation = <1>;
 		rotation = <270>;
+		nvmem = <&imx481_eeprom>;
+		nvmem-names = "module";
 
 		status = "okay";
 
