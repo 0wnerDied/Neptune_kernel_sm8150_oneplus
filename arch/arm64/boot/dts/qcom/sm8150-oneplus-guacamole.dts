@@ -72,11 +72,11 @@
 			reg = <0 0x9c000000 0 0x02400000>;
 			no-map;
 		};
-};
-
 &apps_smmu {
 	interconnects = <&system_noc MASTER_GEM_NOC_SNOC QCOM_ICC_TAG_ACTIVE_ONLY
 			 &config_noc SLAVE_IMEM_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
+};
+
 	};
 };
 
@@ -116,6 +116,10 @@
 
 &qseecom_mem {
 	compatible = "shared-dma-pool";
+	qcom,dma-device = <&audio_dma>;
+};
+
+&q6adm {
 	pinctrl-0 = <&stm6620_ship_mode_default>;
 
 	debug_uart_active: debug-uart-active-state {
@@ -160,6 +164,9 @@
 			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
 	interconnect-names = "gfx-mem", "cpu-cfg";
 };
+
+&gpucc {
+	qcom,qmp = <&aoss_qmp>;
 &usb_1_hsphy {
 	qcom,hs-disconnect-bp = <2156>;
 	qcom,squelch-detector-bp = <0>;
@@ -169,11 +176,6 @@
 	qcom,hs-rise-fall-time-bp = <5430>;
 	qcom,hs-crossover-voltage-microvolt = <28000>;
 	qcom,hs-output-impedance-micro-ohms = <0>;
-};
-
-
-&gpucc {
-	qcom,qmp = <&aoss_qmp>;
 	compatible = "oneplus,guacamole-qmp-usb3-dp-phy",
 		     "qcom,sm8150-qmp-usb3-dp-phy";
 			pinctrl-names = "default";
@@ -204,5 +206,7 @@
 		#address-cells = <0>;
 		#interrupt-cells = <2>;
 	};
+};
+
 };
 
