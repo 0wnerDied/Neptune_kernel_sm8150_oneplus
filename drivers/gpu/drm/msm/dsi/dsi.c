@@ -147,6 +147,7 @@ static void dsi_unbind(struct device *dev, struct device *master,
 	struct msm_drm_private *priv = dev_get_drvdata(master);
 	struct msm_dsi *msm_dsi = dev_get_drvdata(dev);
 
+	msm_dsi_set_cmd_sync(msm_dsi, NULL);
 	msm_dsi_tx_buf_free(msm_dsi->host);
 	priv->kms->dsi[msm_dsi->id] = NULL;
 }

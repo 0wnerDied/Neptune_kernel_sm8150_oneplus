@@ -147,6 +147,7 @@ struct msm_dsi_host {
 	struct completion video_comp;
 	struct mutex dev_mutex;
 	struct mutex cmd_mutex;
+	struct msm_dsi_cmd_sync *cmd_sync;
 	spinlock_t intr_lock; /* Protect interrupt ctrl register */
 
 	u32 err_work_state;
@@ -1818,17 +1819,39 @@ static int dsi_host_detach(struct mipi_dsi_host *host,
 	return 0;
 }
 
+void msm_dsi_set_cmd_sync(struct msm_dsi *msm_dsi, struct msm_dsi_cmd_sync *sync)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(msm_dsi->host);
+
+	mutex_lock(&msm_host->cmd_mutex);
+	msm_host->cmd_sync = sync;
+	mutex_unlock(&msm_host->cmd_mutex);
+}
+
 static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	struct msm_dsi_cmd_sync *sync;
 	int ret;
 
 	if (!msg || !msm_host->power_on)
 		return -EINVAL;
 
 	mutex_lock(&msm_host->cmd_mutex);
+	sync = msm_host->cmd_sync;
+	if (sync) {
+		mutex_lock(&sync->lock);
+		ret = sync->wait_for_idle(sync);
+		if (ret)
+			goto unlock_sync;
+	}
+
 	ret = msm_dsi_manager_cmd_xfer(msm_host->id, msg);
+
+unlock_sync:
+	if (sync)
+		mutex_unlock(&sync->lock);
 	mutex_unlock(&msm_host->cmd_mutex);
 
 	return ret;
