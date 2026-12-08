@@ -1554,8 +1554,10 @@ struct media_intf_devnode *media_devnode_create(struct media_device *mdev,
 	devnode->major = major;
 	devnode->minor = minor;
 
+	mutex_lock(&mdev->graph_mutex);
 	media_interface_init(mdev, &devnode->intf, MEDIA_GRAPH_INTF_DEVNODE,
 			     type, flags);
+	mutex_unlock(&mdev->graph_mutex);
 
 	return devnode;
 }
@@ -1563,8 +1565,14 @@ EXPORT_SYMBOL_GPL(media_devnode_create);
 
 void media_devnode_remove(struct media_intf_devnode *devnode)
 {
-	media_remove_intf_links(&devnode->intf);
-	media_gobj_destroy(&devnode->intf.graph_obj);
+	struct media_device *mdev = devnode->intf.graph_obj.mdev;
+
+	if (mdev) {
+		mutex_lock(&mdev->graph_mutex);
+		__media_remove_intf_links(&devnode->intf);
+		media_gobj_destroy(&devnode->intf.graph_obj);
+		mutex_unlock(&mdev->graph_mutex);
+	}
 	kfree(devnode);
 }
 EXPORT_SYMBOL_GPL(media_devnode_remove);
