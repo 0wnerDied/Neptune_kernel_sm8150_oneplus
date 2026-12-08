@@ -19,6 +19,15 @@
 			no-map;
 		};
 
+		ipa_wlan_iova: ipa-wlan-iova {
+			iommu-addresses = <&ipa 0 0xa0000000 0 0x10000000>;
+		};
+
+		ipa_wlan_sram: ipa-wlan-sram@1e60000 {
+			reg = <0 0x01e60000 0 0x00080000>;
+			iommu-addresses = <&ipa 0 0x01e60000 0 0x00080000>;
+		};
+
 		/* Reserve everything outside each SLPI bank's 34-bit window. */
 		sdsp_rpc_cb1_iova: sdsp-rpc-cb1-iova {
 			iommu-addresses = <&sdsp_rpc_cb1 0 0 1 0x80000000>,
@@ -35,6 +44,14 @@
 					  <&sdsp_rpc_cb3 3 0xf8000000 0 0x08000000>;
 		};
 	};
+};
+
+&ipa {
+	iommus = <&apps_smmu 0x520 0x0>,
+		 <&apps_smmu 0x521 0x0>,
+		 <&apps_smmu 0x522 0x0>;
+	memory-region = <&ipa_fw_mem>, <&ipa_wlan_iova>, <&ipa_wlan_sram>;
+	qcom,ipa-wdi2;
 };
 
 &wifi {
