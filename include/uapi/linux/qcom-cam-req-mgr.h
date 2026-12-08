@@ -24,6 +24,9 @@ struct cam_control {
 
 #define CAM_QUERY_CAP			0x101
 #define CAM_ACQUIRE_DEV			0x102
+#define CAM_START_DEV			0x103
+#define CAM_STOP_DEV			0x104
+#define CAM_CONFIG_DEV			0x105
 #define CAM_RELEASE_DEV			0x106
 #define CAM_REQ_MGR_CREATE_SESSION	0x10b
 #define CAM_REQ_MGR_DESTROY_SESSION	0x10c
@@ -107,6 +110,13 @@ struct cam_req_mgr_session_info {
 struct cam_release_dev_cmd {
 	__s32 session_handle;
 	__s32 dev_handle;
+};
+
+struct cam_config_dev_cmd {
+	__s32 session_handle;
+	__s32 dev_handle;
+	__u64 offset;
+	__u64 packet_handle;
 };
 
 struct cam_mem_alloc_out_params {

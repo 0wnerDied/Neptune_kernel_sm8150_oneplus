@@ -25,31 +25,6 @@
 #define CAMX_POWER_TYPES	12
 #define CAMX_POWER_MAX_BYTES	(2 * CAMX_POWER_COUNT * (4 + 12 + 4))
 
-struct camx_sensor_packet {
-	u32 op_code;
-	u32 size;
-	u64 request_id;
-	u32 flags;
-	u32 padding;
-	u32 cmd_buf_offset;
-	u32 num_cmd_buf;
-	u32 io_configs_offset;
-	u32 num_io_configs;
-	u32 patch_offset;
-	u32 num_patches;
-	u32 kmd_cmd_buf_index;
-	u32 kmd_cmd_buf_offset;
-};
-
-struct camx_sensor_cmd_buf {
-	u32 handle;
-	u32 offset;
-	u32 size;
-	u32 length;
-	u32 type;
-	u32 metadata;
-};
-
 struct camx_sensor_probe_cmd {
 	u8 data_type;
 	u8 addr_type;
@@ -70,17 +45,21 @@ struct camx_sensor_probe_data {
 	struct camx_sensor_probe_cmd vendor;
 };
 
-static_assert(sizeof(struct camx_sensor_packet) == 56);
-static_assert(sizeof(struct camx_sensor_cmd_buf) == 24);
+static_assert(sizeof(struct camx_packet) == 56);
+static_assert(sizeof(struct camx_cmd_buf) == 24);
 static_assert(sizeof(struct camx_sensor_probe_data) == 44);
 
-static int camx_read(struct cam_crm_memory *mem, u32 handle, size_t offset,
-		     size_t span, size_t bytes, void *dest)
+int camss_camx_read(struct cam_crm_memory *mem, u32 handle, size_t offset,
+		    size_t span, size_t bytes, void *dest)
 {
-	struct cam_crm_buffer *buf = cam_crm_mem_get(mem, handle);
+	struct cam_crm_buffer *buf;
 	struct iosys_map map;
 	int ret;
 
+	if (bytes > span)
+		return -EINVAL;
+
+	buf = cam_crm_mem_get(mem, handle);
 	if (!buf)
 		return -ENOENT;
 
@@ -136,14 +115,14 @@ int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
 			   u16 addr, enum camx_sensor_slot slot, u8 data_type,
 			   struct camx_probe_info *out)
 {
-	struct camx_sensor_packet pkt;
-	struct camx_sensor_cmd_buf cmd[2];
+	struct camx_packet pkt;
+	struct camx_cmd_buf cmd[2];
 	struct camx_sensor_probe_data data;
 	u8 power[CAMX_POWER_MAX_BYTES];
 	size_t cmd_offset;
 	int ret;
 
-	ret = camx_read(mem, handle, 0, sizeof(pkt), sizeof(pkt), &pkt);
+	ret = camss_camx_read(mem, handle, 0, sizeof(pkt), sizeof(pkt), &pkt);
 	if (ret)
 		return ret;
 	if (pkt.op_code != CAMX_SENSOR_PROBE || pkt.request_id ||
@@ -153,7 +132,7 @@ int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
 	    cmd_offset > pkt.size || sizeof(cmd) > pkt.size - cmd_offset)
 		return -EINVAL;
 
-	ret = camx_read(mem, handle, cmd_offset, pkt.size - cmd_offset, sizeof(cmd), cmd);
+	ret = camss_camx_read(mem, handle, cmd_offset, pkt.size - cmd_offset, sizeof(cmd), cmd);
 	if (ret)
 		return ret;
 	if (cmd[0].type != CAMX_CMD_BUF_LEGACY || cmd[1].type != CAMX_CMD_BUF_I2C ||
@@ -162,7 +141,7 @@ int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
 	    !IS_ALIGNED(cmd[0].offset | cmd[1].offset, sizeof(u32)))
 		return -EINVAL;
 
-	ret = camx_read(mem, cmd[0].handle, cmd[0].offset, cmd[0].size, sizeof(data), &data);
+	ret = camss_camx_read(mem, cmd[0].handle, cmd[0].offset, cmd[0].size, sizeof(data), &data);
 	if (ret)
 		return ret;
 	if (data.slave_addr != addr << 1 || data.cmd_type != CAMX_I2C_INFO ||
@@ -175,8 +154,8 @@ int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
 	    data.vendor.data_mask)
 		return -EINVAL;
 
-	ret = camx_read(mem, cmd[1].handle, cmd[1].offset, cmd[1].size,
-			cmd[1].length, power);
+	ret = camss_camx_read(mem, cmd[1].handle, cmd[1].offset, cmd[1].size,
+			      cmd[1].length, power);
 	if (ret)
 		return ret;
 	ret = camx_validate_power(power, cmd[1].length);

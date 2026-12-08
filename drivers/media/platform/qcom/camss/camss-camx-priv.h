@@ -59,6 +59,34 @@ int camss_camx_register_devnode(struct camss_camx *camx, struct video_device *vi
 void camss_camx_ife_release_route(struct camss_camx *camx);
 void camss_camx_ife_release(struct camss_camx *camx);
 
+struct camx_packet {
+	u32 op_code;
+	u32 size;
+	u64 request_id;
+	u32 flags;
+	u32 padding;
+	u32 cmd_buf_offset;
+	u32 num_cmd_buf;
+	u32 io_configs_offset;
+	u32 num_io_configs;
+	u32 patch_offset;
+	u32 num_patches;
+	u32 kmd_cmd_buf_index;
+	u32 kmd_cmd_buf_offset;
+};
+
+struct camx_cmd_buf {
+	u32 handle;
+	u32 offset;
+	u32 size;
+	u32 length;
+	u32 type;
+	u32 metadata;
+};
+
+int camss_camx_read(struct cam_crm_memory *mem, u32 handle, size_t offset,
+		    size_t span, size_t bytes, void *dest);
+
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS)
 void camss_camx_sensors_release(struct camss_camx *camx);
 bool camss_camx_sensor_session_busy(struct camss_camx *camx, s32 session_handle);
