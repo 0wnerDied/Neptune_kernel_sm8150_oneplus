@@ -26,6 +26,7 @@
 
 #include <linux/compiler.h>
 #include <linux/kernel.h>
+#include <linux/hex.h>
 #include <linux/types.h>
 #include <linux/mm.h>
 #include <linux/errno.h>
