@@ -44,11 +44,17 @@ enum camss_camx_handle_type {
 
 struct camss_camx_file {
 	struct v4l2_fh fh;
+	struct camss_camx *camx;
 	struct cam_crm_memory *mem;
 	struct xarray handles;
 	struct pid *tgid;
 	u64 generation;
 	u32 next_slot;
+};
+
+struct camss_camx_timing_ops {
+	int (*apply)(struct camss_camx *camx, s32 device, u64 request_id);
+	void (*cancel)(struct camss_camx *camx, s32 device, u64 request_id);
 };
 
 enum camx_ife_state {
@@ -145,6 +151,9 @@ s32 camss_camx_handle_alloc(struct camss_camx_file *ctx,
 bool camss_camx_handle_is_live(struct camss_camx_file *ctx, s32 handle,
 			       enum camss_camx_handle_type type);
 void camss_camx_handle_drop(struct camss_camx_file *ctx, s32 handle);
+void camss_camx_handle_timing(struct camss_camx_file *ctx, s32 handle, u8 delay,
+			      const struct camss_camx_timing_ops *ops);
+int camss_camx_stage_device_request(struct camss_camx *camx, s32 device, u64 request_id);
 int camss_camx_stage_ife_request(struct camss_camx *camx, s32 device,
 				 u64 request_id, struct camx_ife_frame *frame);
 void camss_camx_arm_pending(struct camss_camx *camx, s32 device);
@@ -282,6 +291,7 @@ struct camx_probe_info {
 	u32 vendor_reg;
 	u32 vendor_id;
 	u16 vendor_addr;
+	u8 pipeline_delay;
 };
 
 int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
@@ -289,8 +299,12 @@ int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
 			   struct camx_probe_info *out);
 
 struct camx_sensor_settings {
+	u64 request_id;
 	enum camx_sensor_config operation;
-	u8 digest[SHA256_DIGEST_SIZE];
+	union {
+		u8 digest[SHA256_DIGEST_SIZE];
+		struct camx_sensor_update update;
+	};
 };
 
 int camss_camx_parse_sensor_config(struct cam_crm_memory *mem,

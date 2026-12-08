@@ -31,9 +31,11 @@
 #define CAMX_POWER_MAX_BYTES	(2 * CAMX_POWER_COUNT * (4 + 12 + 4))
 
 #define CAMX_SENSOR_STREAM_ON	0x01000000
+#define CAMX_SENSOR_UPDATE	0x01000001
 #define CAMX_SENSOR_INIT	0x01000002
 #define CAMX_SENSOR_MODE	0x01000004
 #define CAMX_SENSOR_STREAM_OFF	0x01000005
+#define CAMX_SENSOR_NOP		0x0100007f
 #define CAMX_I2C_RANDOM_WRITE	5
 #define CAMX_I2C_WRITE_OP	1
 #define CAMX_WAIT_HW		2
@@ -181,6 +183,8 @@ int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
 		.vendor_reg = data.vendor.reg_addr,
 		.vendor_id = data.vendor.expected_data,
 		.vendor_addr = data.vendor.reserved,
+		.pipeline_delay = data.chip.reserved && data.chip.reserved <= 3 ?
+				  data.chip.reserved : 2,
 	};
 
 	return 0;
@@ -188,9 +192,10 @@ int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS)
 /* Normalize grouped random writes before matching the native settings. */
-static int camx_sensor_hash_settings(const u8 *cur, size_t remaining, u16 addr,
-				     u8 digest[SHA256_DIGEST_SIZE])
+static int camx_sensor_decode_settings(const u8 *cur, size_t remaining, u16 addr,
+				       struct camx_sensor_settings *settings)
 {
+	bool frame = settings->operation == CAMX_SENSOR_CONFIG_UPDATE;
 	struct sha256_ctx hash;
 
 	if (remaining >= 4 && cur[3] == CAMX_I2C_INFO) {
@@ -202,7 +207,8 @@ static int camx_sensor_hash_settings(const u8 *cur, size_t remaining, u16 addr,
 	if (!remaining)
 		return -EINVAL;
 
-	sha256_init(&hash);
+	if (!frame)
+		sha256_init(&hash);
 	while (remaining) {
 		size_t len;
 		u32 delay = 0;
@@ -218,8 +224,13 @@ static int camx_sensor_hash_settings(const u8 *cur, size_t remaining, u16 addr,
 		len = 8 + (size_t)count * 8;
 		if (!count || len > remaining || (width != CAMX_I2C_BYTE && width != CAMX_I2C_WORD))
 			return -EINVAL;
+		if (frame && (width != CAMX_I2C_BYTE ||
+			      count > CAMX_SENSOR_MAX_UPDATE - settings->update.count))
+			return -EINVAL;
 
 		if (remaining - len >= 4 && cur[len + 3] == CAMX_POWER_WAIT) {
+			if (frame)
+				return -EINVAL;
 			delay = get_unaligned_le16(cur + len);
 			if (cur[len + 2] == CAMX_WAIT_SW)
 				delay *= USEC_PER_MSEC;
@@ -244,12 +255,16 @@ static int camx_sensor_hash_settings(const u8 *cur, size_t remaining, u16 addr,
 			if (reg_addr > U16_MAX ||
 			    value > (width == CAMX_I2C_BYTE ? U8_MAX : U16_MAX))
 				return -EINVAL;
-			sha256_update(&hash, (const u8 *)&write, sizeof(write));
+			if (frame)
+				settings->update.writes[settings->update.count++] = write;
+			else
+				sha256_update(&hash, (const u8 *)&write, sizeof(write));
 		}
 		cur += len;
 		remaining -= len;
 	}
-	sha256_final(&hash, digest);
+	if (!frame)
+		sha256_final(&hash, settings->digest);
 
 	return 0;
 }
@@ -274,14 +289,23 @@ int camss_camx_parse_sensor_config(struct cam_crm_memory *mem,
 	ret = camss_camx_read(mem, handle, offset, sizeof(pkt), sizeof(pkt), &pkt);
 	if (ret)
 		return ret;
-	if (pkt.request_id || pkt.num_cmd_buf != 1 || pkt.num_io_configs || pkt.num_patches ||
-	    !IS_ALIGNED(pkt.cmd_buf_offset, sizeof(u32)) ||
-	    check_add_overflow(sizeof(pkt), pkt.cmd_buf_offset, &desc_offset) ||
-	    desc_offset > pkt.size || sizeof(cmd) > pkt.size - desc_offset ||
-	    check_add_overflow(offset, desc_offset, &desc_pos))
+	if (pkt.size < sizeof(pkt) || pkt.num_io_configs || pkt.num_patches ||
+	    pkt.request_id > S64_MAX)
 		return -EINVAL;
 
+	out->request_id = pkt.request_id;
 	switch (pkt.op_code) {
+	case CAMX_SENSOR_UPDATE:
+		out->operation = CAMX_SENSOR_CONFIG_UPDATE;
+		out->update.count = 0;
+		break;
+	case CAMX_SENSOR_NOP:
+		out->operation = CAMX_SENSOR_CONFIG_NOP;
+		if (!pkt.request_id)
+			return -EINVAL;
+		if (!pkt.num_cmd_buf)
+			return 0;
+		break;
 	case CAMX_SENSOR_INIT:
 		out->operation = CAMX_SENSOR_CONFIG_INIT;
 		break;
@@ -298,9 +322,18 @@ int camss_camx_parse_sensor_config(struct cam_crm_memory *mem,
 		return -EOPNOTSUPP;
 	}
 
+	if (pkt.request_id && out->operation < CAMX_SENSOR_CONFIG_UPDATE)
+		return -EINVAL;
+	if (pkt.num_cmd_buf != 1 || !IS_ALIGNED(pkt.cmd_buf_offset, sizeof(u32)) ||
+	    check_add_overflow(sizeof(pkt), pkt.cmd_buf_offset, &desc_offset) ||
+	    desc_offset > pkt.size || sizeof(cmd) > pkt.size - desc_offset ||
+	    check_add_overflow(offset, desc_offset, &desc_pos))
+		return -EINVAL;
 	ret = camss_camx_read(mem, handle, desc_pos, pkt.size - desc_offset, sizeof(cmd), &cmd);
 	if (ret)
 		return ret;
+	if (out->operation == CAMX_SENSOR_CONFIG_NOP)
+		return cmd.length ? -EINVAL : 0;
 	if (cmd.type != CAMX_CMD_BUF_I2C || !cmd.length || cmd.length > SZ_16K ||
 	    cmd.length > cmd.size || !IS_ALIGNED(cmd.offset, sizeof(u32)))
 		return -EINVAL;
@@ -311,6 +344,6 @@ int camss_camx_parse_sensor_config(struct cam_crm_memory *mem,
 	ret = camss_camx_read(mem, cmd.handle, cmd.offset, cmd.size, cmd.length, settings);
 	if (ret)
 		return ret;
-	return camx_sensor_hash_settings(settings, cmd.length, addr, out->digest);
+	return camx_sensor_decode_settings(settings, cmd.length, addr, out);
 }
 #endif

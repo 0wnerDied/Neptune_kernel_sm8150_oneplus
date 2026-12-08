@@ -36,16 +36,22 @@ struct camss_camx_link;
 
 struct camss_camx_handle {
 	struct camss_camx_link *link;
+	const struct camss_camx_timing_ops *timing;
 	enum camss_camx_handle_type type;
 	s32 id;
 	s32 session;
+	u8 delay;
 };
 
 struct camss_camx_request {
 	struct list_head node;
 	struct camx_ife_frame *frame;
 	u64 id;
+	u64 capture_sof;
+	DECLARE_BITMAP(ready, CAM_CRM_MAX_HANDLES);
+	DECLARE_BITMAP(applied, CAM_CRM_MAX_HANDLES);
 	bool scheduled;
+	bool failed;
 };
 
 struct camss_camx_link {
@@ -54,6 +60,9 @@ struct camss_camx_link {
 	unsigned int num_requests;
 	unsigned int num_devices;
 	u64 request_floor;
+	DECLARE_BITMAP(timing, CAM_CRM_MAX_HANDLES);
+	u32 sof;
+	u8 delay;
 	bool paused;
 	struct camss_camx_handle *devices[];
 };
@@ -120,10 +129,33 @@ bool camss_camx_handle_is_live(struct camss_camx_file *ctx, s32 handle,
 	return entry && entry->type == type;
 }
 
-static void camss_camx_discard_pending(struct camss_camx_link *link)
+void camss_camx_handle_timing(struct camss_camx_file *ctx, s32 handle, u8 delay,
+			      const struct camss_camx_timing_ops *ops)
+{
+	struct camss_camx_handle *entry = camss_camx_find_handle(ctx, handle);
+
+	if (WARN_ON_ONCE(!entry || entry->link || !delay))
+		return;
+	entry->timing = ops;
+	entry->delay = delay;
+}
+
+static void camss_camx_cancel_timing(struct camss_camx_file *ctx,
+				     struct camss_camx_link *link, u64 request_id)
+{
+	for (unsigned int i = 0; i < link->num_devices; i++) {
+		const struct camss_camx_handle *dev = link->devices[i];
+
+		if (dev->timing)
+			dev->timing->cancel(ctx->camx, dev->id, request_id);
+	}
+}
+
+static void camss_camx_discard_pending(struct camss_camx_file *ctx, struct camss_camx_link *link)
 {
 	struct camss_camx_request *req, *tmp;
 
+	camss_camx_cancel_timing(ctx, link, 0);
 	list_for_each_entry_safe(req, tmp, &link->requests, node) {
 		if (req->frame)
 			camss_camx_ife_discard_request(req->frame);
@@ -138,7 +170,7 @@ static void camss_camx_drop_link(struct camss_camx_file *ctx,
 {
 	unsigned int i;
 
-	camss_camx_discard_pending(link);
+	camss_camx_discard_pending(ctx, link);
 	for (i = 0; i < link->num_devices; i++)
 		link->devices[i]->link = NULL;
 	xa_erase(&ctx->handles, link->handle.id & CAM_CRM_HANDLE_SLOT);
@@ -256,6 +288,10 @@ static int camss_camx_create_link(struct camss_camx_file *ctx, void __user *arg,
 			goto free_link;
 		}
 		link->devices[i] = entry;
+		if (entry->timing) {
+			__set_bit(entry->id & CAM_CRM_HANDLE_SLOT, link->timing);
+			link->delay = max(link->delay, entry->delay);
+		}
 	}
 
 	ret = camss_camx_add_handle(ctx, &link->handle);
@@ -346,13 +382,20 @@ void camss_camx_arm_pending(struct camss_camx *camx, s32 device)
 
 		if (!req->scheduled || !req->frame)
 			break;
-		ret = camss_camx_ife_arm_request(camx, req->frame);
+		if (link->delay && (!req->capture_sof || req->capture_sof > (u64)link->sof + 1))
+			break;
+		if (req->failed || (link->delay && (req->capture_sof <= link->sof ||
+		    !bitmap_equal(req->applied, link->timing, CAM_CRM_MAX_HANDLES))))
+			ret = -ETIME;
+		else
+			ret = camss_camx_ife_arm_request(camx, req->frame);
 		if (ret == -EAGAIN)
 			break;
-		if (ret)
+		if (ret) {
+			camss_camx_cancel_timing(camx->owner, link, req->id);
 			camss_camx_ife_discard_request(req->frame);
-		else
-			link->request_floor = req->id;
+		}
+		link->request_floor = req->id;
 		list_del(&req->node);
 		link->num_requests--;
 		kfree(req);
@@ -364,9 +407,27 @@ void camss_camx_cancel_pending(struct camss_camx *camx, s32 device)
 	struct camss_camx_link *link = camss_camx_device_link(camx, device);
 
 	if (link) {
-		camss_camx_discard_pending(link);
+		camss_camx_discard_pending(camx->owner, link);
 		link->request_floor = 0;
+		link->sof = 0;
 	}
+}
+
+int camss_camx_stage_device_request(struct camss_camx *camx, s32 device, u64 request_id)
+{
+	struct camss_camx_link *link = camss_camx_device_link(camx, device);
+	unsigned int slot = device & CAM_CRM_HANDLE_SLOT;
+	struct camss_camx_request *req;
+
+	if (!link || !test_bit(slot, link->timing))
+		return -ENOLINK;
+	req = camss_camx_get_request(link, request_id);
+	if (IS_ERR(req))
+		return PTR_ERR(req);
+	if (__test_and_set_bit(slot, req->ready))
+		return -EALREADY;
+
+	return 0;
 }
 
 int camss_camx_stage_ife_request(struct camss_camx *camx, s32 device,
@@ -437,7 +498,7 @@ static int camss_camx_flush(struct camss_camx *camx, void __user *arg, u32 size)
 		return -ENOENT;
 
 	if (info.flush_type == CAM_REQ_MGR_FLUSH_TYPE_ALL) {
-		camss_camx_discard_pending(link);
+		camss_camx_discard_pending(camx->owner, link);
 		if (info.req_id > 0)
 			link->request_floor = max(link->request_floor, (u64)info.req_id);
 		return 0;
@@ -449,6 +510,7 @@ static int camss_camx_flush(struct camss_camx *camx, void __user *arg, u32 size)
 	list_for_each_entry(req, &link->requests, node) {
 		if (req->id != info.req_id)
 			continue;
+		camss_camx_cancel_timing(camx->owner, link, req->id);
 		if (req->frame)
 			camss_camx_ife_discard_request(req->frame);
 		list_del(&req->node);
@@ -489,6 +551,38 @@ static int camss_camx_control_links(struct camss_camx *camx, void __user *arg, u
 	return 0;
 }
 
+static void camss_camx_apply_timing(struct camss_camx *camx, struct camss_camx_link *link)
+{
+	/* Apply the longest sensor pipeline first and arm IFE one frame ahead. */
+	u64 next_sof = (u64)link->sof + link->delay;
+	struct camss_camx_request *req;
+
+	list_for_each_entry(req, &link->requests, node) {
+		if (!req->scheduled || !req->frame ||
+		    !bitmap_equal(req->ready, link->timing, CAM_CRM_MAX_HANDLES))
+			break;
+		if (!req->capture_sof)
+			req->capture_sof = next_sof;
+		next_sof = max(next_sof, req->capture_sof + 1);
+		if (req->failed || req->capture_sof <= link->sof)
+			continue;
+
+		for (unsigned int i = 0; i < link->num_devices; i++) {
+			const struct camss_camx_handle *dev = link->devices[i];
+			int ret;
+
+			if (!dev->timing || req->capture_sof != (u64)link->sof + dev->delay)
+				continue;
+			ret = dev->timing->apply(camx, dev->id, req->id);
+			if (ret) {
+				req->failed = true;
+				break;
+			}
+			__set_bit(dev->id & CAM_CRM_HANDLE_SLOT, req->applied);
+		}
+	}
+}
+
 void camss_camx_request_sof(struct camss_camx *camx, s32 device, u64 request_id,
 			   u32 frame_id, u64 qtimer_ns, u64 boot_ns)
 {
@@ -505,6 +599,11 @@ void camss_camx_request_sof(struct camss_camx *camx, s32 device, u64 request_id,
 
 	if (!link || link->paused)
 		return;
+	if (link->delay && frame_id == READ_ONCE(camx->ife.sof_sequence)) {
+		link->sof = frame_id;
+		camss_camx_apply_timing(camx, link);
+		camss_camx_arm_pending(camx, device);
+	}
 	msg.session_hdl = link->handle.session;
 	msg.link_hdl = link->handle.id;
 	memcpy(event.u.data, &msg, sizeof(msg));
@@ -554,6 +653,7 @@ static int camss_camx_open(struct file *file)
 	}
 
 	xa_init_flags(&ctx->handles, XA_FLAGS_ALLOC);
+	ctx->camx = camx;
 	ctx->tgid = get_task_pid(current, PIDTYPE_TGID);
 	ctx->generation = ++camx->generation;
 	v4l2_fh_init(&ctx->fh, video);
