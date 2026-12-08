@@ -3121,7 +3121,7 @@ __lim_process_sme_delts_req(struct mac_context *mac, uint32_t *msg_buf)
 	tpDphHashNode sta = NULL;
 	struct pe_session *pe_session;
 	uint8_t sessionId;
-	uint32_t status = QDF_STATUS_SUCCESS;
+	QDF_STATUS status = QDF_STATUS_SUCCESS;
 	uint8_t smesessionId;
 
 	smesessionId = pDeltsReq->sessionId;
@@ -3143,9 +3143,7 @@ __lim_process_sme_delts_req(struct mac_context *mac, uint32_t *msg_buf)
 	    lim_validate_delts_req(mac, pDeltsReq, peerMacAddr, pe_session)) {
 		pe_err("lim_validate_delts_req failed");
 		status = QDF_STATUS_E_FAILURE;
-		lim_send_sme_delts_rsp(mac, pDeltsReq, QDF_STATUS_E_FAILURE,
-				       pe_session, smesessionId);
-		return;
+		goto end;
 	}
 
 	pe_debug("Sent DELTS request to station with assocId = %d MacAddr = "
@@ -3200,7 +3198,6 @@ __lim_process_sme_delts_req(struct mac_context *mac, uint32_t *msg_buf)
 	if (sta) {
 		lim_send_edca_params(mac, pe_session->gLimEdcaParamsActive,
 				     pe_session->vdev_id, false);
-		status = QDF_STATUS_SUCCESS;
 	} else {
 		pe_err("Self entry missing in Hash Table");
 		status = QDF_STATUS_E_FAILURE;
@@ -3211,7 +3208,7 @@ __lim_process_sme_delts_req(struct mac_context *mac, uint32_t *msg_buf)
 
 	/* send an sme response back */
 end:
-	lim_send_sme_delts_rsp(mac, pDeltsReq, QDF_STATUS_SUCCESS, pe_session,
+	lim_send_sme_delts_rsp(mac, pDeltsReq, status, pe_session,
 			       smesessionId);
 }
 
