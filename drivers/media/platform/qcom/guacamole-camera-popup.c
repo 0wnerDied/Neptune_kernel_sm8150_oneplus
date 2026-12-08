@@ -6,6 +6,7 @@
 #include <linux/hrtimer.h>
 #include <linux/interrupt.h>
 #include <linux/iio/consumer.h>
+#include <linux/input.h>
 #include <linux/kernel.h>
 #include <linux/kstrtox.h>
 #include <linux/module.h>
@@ -65,6 +66,7 @@ struct guacamole_popup {
 	struct pwm_device *step;
 	struct iio_channel *hall_up;
 	struct iio_channel *hall_down;
+	struct input_dev *input;
 	struct mutex calibration_lock;
 	u16 calibration[POPUP_CALIBRATION_FIELDS];
 	struct mutex hardware_lock;
@@ -305,7 +307,16 @@ static int guacamole_popup_wait_endpoint(struct guacamole_popup *motor, const u1
 	}
 }
 
-static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, bool extend)
+static void guacamole_popup_report_key(struct guacamole_popup *motor, unsigned int key)
+{
+	input_report_key(motor->input, key, 1);
+	input_sync(motor->input);
+	input_report_key(motor->input, key, 0);
+	input_sync(motor->input);
+}
+
+static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, bool extend,
+				bool *started)
 {
 	enum guacamole_popup_position target = extend ? POPUP_POSITION_OPEN : POPUP_POSITION_CLOSED;
 	enum guacamole_popup_position pos;
@@ -363,6 +374,8 @@ static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, b
 	mutex_unlock(&motor->hardware_lock);
 	if (ret)
 		return ret;
+	*started = true;
+	guacamole_popup_report_key(motor, extend ? KEY_F15 : KEY_F18);
 
 	ret = guacamole_popup_wait_endpoint(motor, cal, target, end);
 	if (ret || travel == ramp)
@@ -388,17 +401,30 @@ static void guacamole_popup_move_worker(struct work_struct *work)
 {
 	struct guacamole_popup *motor = container_of(work, struct guacamole_popup, move_work);
 	u16 cal[POPUP_CALIBRATION_FIELDS];
-	bool extend;
-	int ret;
+	bool extend, started = false;
+	int ret, stop_ret, down, up;
 
 	mutex_lock(&motor->calibration_lock);
 	memcpy(cal, motor->calibration, sizeof(cal));
 	extend = motor->extend;
 	mutex_unlock(&motor->calibration_lock);
 
-	ret = guacamole_popup_move(motor, cal, extend);
-	guacamole_popup_stop_hardware(motor);
+	ret = guacamole_popup_move(motor, cal, extend, &started);
+	stop_ret = guacamole_popup_stop_hardware(motor);
 	hrtimer_cancel(&motor->watchdog);
+	ret = ret ?: stop_ret;
+	if (started && !ret) {
+		ret = guacamole_popup_read_halls(motor, &down, &up);
+		if (!ret && guacamole_popup_get_position(cal, down, up) !=
+		    (extend ? POPUP_POSITION_OPEN : POPUP_POSITION_CLOSED))
+			ret = -EIO;
+	}
+	if (started) {
+		if (extend)
+			guacamole_popup_report_key(motor, ret ? KEY_F16 : KEY_F17);
+		else
+			guacamole_popup_report_key(motor, ret ? KEY_F19 : KEY_F20);
+	}
 	if (ret)
 		dev_warn(motor->dev, "camera motion stopped: %d\n", ret);
 
@@ -708,6 +734,21 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 	if (IS_ERR(motor->hall_down))
 		return dev_err_probe(dev, PTR_ERR(motor->hall_down),
 				     "failed to get lower Hall sensor\n");
+
+	motor->input = devm_input_allocate_device(dev);
+	if (!motor->input)
+		return -ENOMEM;
+	motor->input->name = "motor";
+	motor->input->id.bustype = BUS_I2C;
+	input_set_capability(motor->input, EV_KEY, KEY_F15);
+	input_set_capability(motor->input, EV_KEY, KEY_F16);
+	input_set_capability(motor->input, EV_KEY, KEY_F17);
+	input_set_capability(motor->input, EV_KEY, KEY_F18);
+	input_set_capability(motor->input, EV_KEY, KEY_F19);
+	input_set_capability(motor->input, EV_KEY, KEY_F20);
+	ret = input_register_device(motor->input);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to register motor input device\n");
 
 	motor->free_fall_irq = platform_get_irq(pdev, 0);
 	if (motor->free_fall_irq < 0)
