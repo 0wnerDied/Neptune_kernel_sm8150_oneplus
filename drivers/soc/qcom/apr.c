@@ -191,9 +191,10 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 {
 	uint16_t hdr_size, msg_type, ver, svc_id;
 	struct pkt_router_svc *svc;
+	struct device *service __free(put_device) = NULL;
+	struct apr_resp_pkt resp = {};
 	struct apr_device *adev;
-	struct apr_driver *adrv = NULL;
-	struct apr_resp_pkt resp;
+	struct apr_driver *adrv;
 	struct apr_hdr *hdr;
 	unsigned long flags;
 	void *buf = abuf->buf;
@@ -205,7 +206,7 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 		return -EINVAL;
 
 	hdr_size = APR_HDR_FIELD_SIZE_BYTES(hdr->hdr_field);
-	if (hdr_size < APR_HDR_SIZE) {
+	if (hdr_size < APR_HDR_SIZE || hdr_size > len) {
 		dev_err(apr->dev, "APR: Wrong hdr size:%d\n", hdr_size);
 		return -EINVAL;
 	}
@@ -232,13 +233,11 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 	svc_id = hdr->dest_svc;
 	spin_lock_irqsave(&apr->svcs_lock, flags);
 	svc = idr_find(&apr->svcs_idr, svc_id);
-	if (svc && svc->dev->driver) {
-		adev = svc_to_apr_device(svc);
-		adrv = to_apr_driver(adev->dev.driver);
-	}
+	if (svc)
+		service = get_device(&svc_to_apr_device(svc)->dev);
 	spin_unlock_irqrestore(&apr->svcs_lock, flags);
 
-	if (!adrv || !adev) {
+	if (!service) {
 		dev_err(apr->dev, "APR: service is not registered (%d)\n",
 			svc_id);
 		return -EINVAL;
@@ -254,8 +253,15 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 	if (resp.payload_size > 0)
 		resp.payload = buf + hdr_size;
 
-	adrv->callback(adev, &resp);
+	adev = to_apr_device(service);
+	guard(mutex)(&adev->rx_lock);
+	if (!adev->rx_enabled)
+		return -ENODEV;
+	adrv = to_apr_driver(adev->dev.driver);
+	if (!adrv->callback)
+		return -ENODEV;
 
+	adrv->callback(adev, &resp);
 	return 0;
 }
 
@@ -365,11 +371,16 @@ static int apr_device_probe(struct device *dev)
 {
 	struct apr_device *adev = to_apr_device(dev);
 	struct apr_driver *adrv = to_apr_driver(dev->driver);
+	struct packet_router *apr = adev->svc.pr;
 	int ret;
 
 	ret = adrv->probe(adev);
 	if (!ret)
 		adev->svc.callback = adrv->gpr_callback;
+	if (!ret && apr->type == PR_TYPE_APR) {
+		guard(mutex)(&adev->rx_lock);
+		adev->rx_enabled = true;
+	}
 
 	return ret;
 }
@@ -380,6 +391,10 @@ static void apr_device_remove(struct device *dev)
 	struct apr_driver *adrv = to_apr_driver(dev->driver);
 	struct packet_router *apr = dev_get_drvdata(adev->dev.parent);
 
+	if (apr->type == PR_TYPE_APR) {
+		guard(mutex)(&adev->rx_lock);
+		adev->rx_enabled = false;
+	}
 	if (adrv->remove)
 		adrv->remove(adev);
 	spin_lock(&apr->svcs_lock);
@@ -428,6 +443,7 @@ static int apr_add_device(struct device *dev, struct device_node *np,
 	svc->priv = adev;
 	svc->dev = dev;
 	spin_lock_init(&svc->lock);
+	mutex_init(&adev->rx_lock);
 
 	adev->domain_id = domain_id;
 
@@ -701,11 +717,10 @@ void apr_driver_unregister(struct apr_driver *drv)
 }
 EXPORT_SYMBOL_GPL(apr_driver_unregister);
 
-static const struct of_device_id pkt_router_of_match[] = {
+static const struct of_device_id pkt_router_of_match[4] = {
 	{ .compatible = "qcom,apr"},
 	{ .compatible = "qcom,apr-v2"},
 	{ .compatible = "qcom,gpr"},
-	{}
 };
 MODULE_DEVICE_TABLE(of, pkt_router_of_match);
 
