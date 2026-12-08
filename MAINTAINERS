@@ -20499,8 +20499,13 @@ F:	include/dt-bindings/clock/qcom,sm8150-npucc.h
 F:	include/uapi/linux/msm_npu.h
 
 F:	drivers/media/i2c/lc898124ep3.c
+ONEPLUS GUACAMOLE POP-UP CAMERA
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
 F:	Documentation/ABI/testing/sysfs-platform-guacamole-popup
+F:	Documentation/devicetree/bindings/media/oneplus,guacamole-camera-popup.yaml
 F:	drivers/media/platform/qcom/guacamole-camera-popup.c
+
 ONEPLUS GUACAMOLE RF CABLE DETECTION
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
