@@ -151,10 +151,6 @@ hdd_convert_cfgdot11mode_to_80211mode(enum csr_cfgdot11mode mode);
 #define CHANNEL_SWITCH_SUPPORTED
 #endif
 
-#if defined(CFG80211_DEL_STA_V2) || (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0)) || defined(WITH_BACKPORTS)
-#define USE_CFG80211_DEL_STA_V2
-#endif
-
 #define TWT_SETUP_WAKE_INTVL_MANTISSA_MAX 0xFFFF
 #define TWT_SETUP_WAKE_DURATION_MAX       0xFFFF
 #define TWT_SETUP_WAKE_INTVL_EXP_MAX      31
@@ -344,21 +340,9 @@ void hdd_select_cbmode(struct hdd_adapter *adapter, uint32_t oper_freq,
 bool wlan_hdd_is_ap_supports_immediate_power_save(uint8_t *ies, int length);
 int wlan_hdd_del_station(struct hdd_adapter *adapter);
 
-#if defined(USE_CFG80211_DEL_STA_V2)
 int wlan_hdd_cfg80211_del_station(struct wiphy *wiphy,
-				  struct net_device *dev,
+				  struct wireless_dev *wdev,
 				  struct station_del_parameters *param);
-#else
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0))
-int wlan_hdd_cfg80211_del_station(struct wiphy *wiphy,
-				  struct net_device *dev,
-				  const uint8_t *mac);
-#else
-int wlan_hdd_cfg80211_del_station(struct wiphy *wiphy,
-				  struct net_device *dev,
-				  uint8_t *mac);
-#endif
-#endif /* USE_CFG80211_DEL_STA_V2 */
 
 int wlan_hdd_send_avoid_freq_event(struct hdd_context *hdd_ctx,
 				   struct ch_avoid_ind_type *avoid_freq_list);

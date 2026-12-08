@@ -5056,18 +5056,22 @@ static int _wlan_hdd_cfg80211_get_station(struct wiphy *wiphy,
 /**
  * wlan_hdd_cfg80211_get_station() - get station statistics
  * @wiphy: Pointer to wiphy
- * @dev: Pointer to network device
+ * @wdev: wireless device
  * @mac: Pointer to mac
  * @sinfo: Pointer to station info
  *
  * Return: 0 for success, non-zero for failure
  */
 int wlan_hdd_cfg80211_get_station(struct wiphy *wiphy,
-				  struct net_device *dev, const uint8_t *mac,
+				  struct wireless_dev *wdev, const u8 *mac,
 				  struct station_info *sinfo)
 {
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+	struct net_device *dev = wdev->netdev;
+
+	if (!dev)
+		return -EOPNOTSUPP;
 
 	errno = osif_vdev_sync_op_start(dev, &vdev_sync);
 	if (errno)
@@ -5105,7 +5109,7 @@ static int __wlan_hdd_cfg80211_dump_station(struct wiphy *wiphy,
 /**
  * wlan_hdd_cfg80211_dump_station() - dump station statistics
  * @wiphy: Pointer to wiphy
- * @dev: Pointer to network device
+ * @wdev: wireless device
  * @idx: variable to determine whether to get stats or not
  * @mac: Pointer to mac
  * @sinfo: Pointer to station info
@@ -5113,12 +5117,16 @@ static int __wlan_hdd_cfg80211_dump_station(struct wiphy *wiphy,
  * Return: 0 for success, non-zero for failure
  */
 int wlan_hdd_cfg80211_dump_station(struct wiphy *wiphy,
-				struct net_device *dev,
+				struct wireless_dev *wdev,
 				int idx, u8 *mac,
 				struct station_info *sinfo)
 {
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+	struct net_device *dev = wdev->netdev;
+
+	if (!dev)
+		return -EOPNOTSUPP;
 
 	errno = osif_vdev_sync_op_start(dev, &vdev_sync);
 	if (errno)

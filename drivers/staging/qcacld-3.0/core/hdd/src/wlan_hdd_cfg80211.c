@@ -17439,7 +17439,7 @@ static int __wlan_hdd_change_station(struct wiphy *wiphy,
 /**
  * wlan_hdd_change_station() - cfg80211 change station handler function
  * @wiphy: Pointer to the wiphy structure
- * @dev: Pointer to the net device.
+ * @wdev: wireless device
  * @mac: bssid
  * @params: Pointer to station parameters
  *
@@ -17449,20 +17449,16 @@ static int __wlan_hdd_change_station(struct wiphy *wiphy,
  *
  * Return: 0 for success, error number on failure.
  */
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0)) || defined(WITH_BACKPORTS)
 static int wlan_hdd_change_station(struct wiphy *wiphy,
-				   struct net_device *dev,
-				   const u8 *mac,
+				   struct wireless_dev *wdev, const u8 *mac,
 				   struct station_parameters *params)
-#else
-static int wlan_hdd_change_station(struct wiphy *wiphy,
-				   struct net_device *dev,
-				   u8 *mac,
-				   struct station_parameters *params)
-#endif
 {
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+	struct net_device *dev = wdev->netdev;
+
+	if (!dev || params->link_sta_params.link_id != -1)
+		return -EOPNOTSUPP;
 
 	errno = osif_vdev_sync_op_start(dev, &vdev_sync);
 	if (errno)
@@ -22233,7 +22229,6 @@ fn_end:
 	return 0;
 }
 
-#if defined(USE_CFG80211_DEL_STA_V2)
 /**
  * wlan_hdd_del_station() - delete station wrapper
  * @adapter: pointer to the hdd adapter
@@ -22245,19 +22240,13 @@ int wlan_hdd_del_station(struct hdd_adapter *adapter)
 	struct station_del_parameters del_sta;
 
 	del_sta.mac = NULL;
+	del_sta.link_id = -1;
 	del_sta.subtype = IEEE80211_STYPE_DEAUTH >> 4;
 	del_sta.reason_code = WLAN_REASON_DEAUTH_LEAVING;
 
 	return wlan_hdd_cfg80211_del_station(adapter->wdev.wiphy,
-					     adapter->dev, &del_sta);
+					     &adapter->wdev, &del_sta);
 }
-#else
-int wlan_hdd_del_station(struct hdd_adapter *adapter)
-{
-	return wlan_hdd_cfg80211_del_station(adapter->wdev.wiphy,
-					     adapter->dev, NULL);
-}
-#endif
 
 /**
  * wlan_hdd_cfg80211_del_station() - delete station entry handler
@@ -22292,37 +22281,19 @@ static int _wlan_hdd_cfg80211_del_station(struct wiphy *wiphy,
 	return errno;
 }
 
-#ifdef USE_CFG80211_DEL_STA_V2
 int wlan_hdd_cfg80211_del_station(struct wiphy *wiphy,
-				  struct net_device *dev,
+				  struct wireless_dev *wdev,
 				  struct station_del_parameters *param)
 {
 	if (!param)
 		return -EINVAL;
+	if (!wdev->netdev || param->link_id != -1)
+		return -EOPNOTSUPP;
 
-	return _wlan_hdd_cfg80211_del_station(wiphy, dev, param->mac,
+	return _wlan_hdd_cfg80211_del_station(wiphy, wdev->netdev, param->mac,
 					      param->reason_code,
 					      param->subtype);
 }
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0))
-int wlan_hdd_cfg80211_del_station(struct wiphy *wiphy, struct net_device *dev,
-				  const uint8_t *mac)
-{
-	uint16_t reason = eSIR_MAC_DEAUTH_LEAVING_BSS_REASON;
-	uint8_t subtype = SIR_MAC_MGMT_DEAUTH >> 4;
-
-	return _wlan_hdd_cfg80211_del_station(wiphy, dev, mac, reason, subtype);
-}
-#else
-int wlan_hdd_cfg80211_del_station(struct wiphy *wiphy, struct net_device *dev,
-				  uint8_t *mac)
-{
-	uint16_t reason = eSIR_MAC_DEAUTH_LEAVING_BSS_REASON;
-	uint8_t subtype = SIR_MAC_MGMT_DEAUTH >> 4;
-
-	return _wlan_hdd_cfg80211_del_station(wiphy, dev, mac, reason, subtype);
-}
-#endif
 
 /**
  * __wlan_hdd_cfg80211_add_station() - add station
@@ -22387,24 +22358,22 @@ static int __wlan_hdd_cfg80211_add_station(struct wiphy *wiphy,
 /**
  * wlan_hdd_cfg80211_add_station() - add station
  * @wiphy: Pointer to wiphy
+ * @wdev: wireless device
  * @mac: Pointer to station mac address
- * @pmksa: Pointer to add station parameter
+ * @params: Pointer to add station parameter
  *
  * Return: 0 for success, non-zero for failure
  */
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0))
 static int wlan_hdd_cfg80211_add_station(struct wiphy *wiphy,
-					 struct net_device *dev,
-					 const uint8_t *mac,
-					 struct station_parameters *params)
-#else
-static int wlan_hdd_cfg80211_add_station(struct wiphy *wiphy,
-					 struct net_device *dev, uint8_t *mac,
-					 struct station_parameters *params)
-#endif
+					struct wireless_dev *wdev, const u8 *mac,
+					struct station_parameters *params)
 {
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+	struct net_device *dev = wdev->netdev;
+
+	if (!dev || params->link_sta_params.link_id != -1)
+		return -EOPNOTSUPP;
 
 	errno = osif_vdev_sync_op_start(dev, &vdev_sync);
 	if (errno)
