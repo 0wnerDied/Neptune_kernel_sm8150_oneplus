@@ -152,6 +152,8 @@ enum dpu_enc_rc_states {
  * @connector:		If a mode is set, cached pointer to the active connector
  * @enc_lock:			Lock around physical encoder
  *				create/destroy/enable/disable
+ * @dsi_cmd_sync:		Shared command/frame lock for this DSI encoder
+ * @dsi_cmd_active:		True while the command encoder can transmit frames
  * @frame_busy_mask:		Bitmask tracking which phys_enc we are still
  *				busy processing current command.
  *				Bit0 = phys_encs[0] etc.
@@ -195,6 +197,8 @@ struct dpu_encoder_virt {
 	struct drm_connector *connector;
 
 	struct mutex enc_lock;
+	struct msm_dsi_cmd_sync dsi_cmd_sync;
+	bool dsi_cmd_active;
 	DECLARE_BITMAP(frame_busy_mask, MAX_PHYS_ENCODERS_PER_VIRTUAL);
 
 	atomic_t frame_done_timeout_ms;
@@ -1333,6 +1337,44 @@ out:
 	mutex_unlock(&dpu_enc->enc_lock);
 }
 
+static int dpu_encoder_wait_dsi_idle(struct msm_dsi_cmd_sync *sync)
+{
+	struct dpu_encoder_virt *dpu_enc = container_of(sync, struct dpu_encoder_virt,
+						       dsi_cmd_sync);
+	long timeout = msecs_to_jiffies(KICKOFF_TIMEOUT_MS);
+	unsigned int i;
+
+	lockdep_assert_held(&sync->lock);
+	if (!dpu_enc->dsi_cmd_active)
+		return 0;
+
+	/* A kicked-off frame may still be waiting for the panel's TE. */
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		timeout = wait_event_timeout(phys->pending_kickoff_wq,
+					     !atomic_read(&phys->pending_kickoff_cnt),
+					     timeout);
+		if (!timeout)
+			return -ETIMEDOUT;
+	}
+
+	return 0;
+}
+
+static void dpu_encoder_set_dsi_cmd_active(struct dpu_encoder_virt *dpu_enc,
+					   bool active)
+{
+	struct msm_dsi_cmd_sync *sync = &dpu_enc->dsi_cmd_sync;
+
+	if (!sync->wait_for_idle)
+		return;
+
+	mutex_lock(&sync->lock);
+	dpu_enc->dsi_cmd_active = active;
+	mutex_unlock(&sync->lock);
+}
+
 static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 					struct drm_atomic_commit *state)
 {
@@ -1373,6 +1415,7 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 	}
 
 	_dpu_encoder_virt_enable_helper(drm_enc);
+	dpu_encoder_set_dsi_cmd_active(dpu_enc, true);
 
 	dpu_enc->enabled = true;
 
@@ -1425,6 +1468,7 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 	}
 
 	dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_STOP);
+	dpu_encoder_set_dsi_cmd_active(dpu_enc, false);
 
 	dpu_enc->connector = NULL;
 
@@ -2178,6 +2222,10 @@ static int dpu_encoder_kickoff_frame(struct drm_encoder *drm_enc,
 			   IDLE_SHORT_TIMEOUT : IDLE_TIMEOUT);
 	}
 
+	/* A command transfer owns the same link as a command-mode frame. */
+	if (dpu_enc->dsi_cmd_sync.wait_for_idle)
+		mutex_lock(&dpu_enc->dsi_cmd_sync.lock);
+
 	/* Exclude stale interrupt dispatch until a tracked transfer starts. */
 	if (transfer) {
 		struct dpu_hw_intr *intr = dpu_enc->cur_master->dpu_kms->hw_intr;
@@ -2189,6 +2237,9 @@ static int dpu_encoder_kickoff_frame(struct drm_encoder *drm_enc,
 	} else {
 		ret = _dpu_encoder_kickoff_phys(dpu_enc, NULL);
 	}
+
+	if (dpu_enc->dsi_cmd_sync.wait_for_idle)
+		mutex_unlock(&dpu_enc->dsi_cmd_sync.lock);
 
 	/* allow phys encs to handle any post-kickoff business */
 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
@@ -2858,6 +2909,19 @@ struct drm_encoder *dpu_encoder_init(struct drm_device *dev,
 	dpu_enc->idle_timeout = IDLE_TIMEOUT;
 
 	memcpy(&dpu_enc->disp_info, disp_info, sizeof(*disp_info));
+
+	if (disp_info->intf_type == INTF_DSI && disp_info->is_cmd_mode) {
+		unsigned int i;
+
+		mutex_init(&dpu_enc->dsi_cmd_sync.lock);
+		dpu_enc->dsi_cmd_sync.wait_for_idle = dpu_encoder_wait_dsi_idle;
+		for (i = 0; i < disp_info->num_of_h_tiles; i++) {
+			struct msm_dsi *dsi = priv->kms->dsi[disp_info->h_tile_instance[i]];
+
+			if (dsi)
+				msm_dsi_set_cmd_sync(dsi, &dpu_enc->dsi_cmd_sync);
+		}
+	}
 
 	DPU_DEBUG_ENC(dpu_enc, "created\n");
 
