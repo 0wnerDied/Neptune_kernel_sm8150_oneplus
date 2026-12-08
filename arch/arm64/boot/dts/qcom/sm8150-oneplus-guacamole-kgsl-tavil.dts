@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include "sm8150-oneplus-guacamole-kgsl-typec.dts"
+
+&remoteproc_adsp {
+	status = "okay";
+};
+
+&slimbam {
+	status = "okay";
+};
+
+&slim {
+	status = "okay";
+};
+
+&tavil_sound {
+	status = "okay";
+};

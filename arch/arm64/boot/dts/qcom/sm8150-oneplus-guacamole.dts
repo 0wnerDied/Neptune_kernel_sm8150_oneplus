@@ -8,6 +8,7 @@
 #include "sm8150-oneplus-common.dtsi"
 #include "sm8150-oneplus-guacamole-usb-therm.dtsi"
 #include "sm8150-oneplus-guacamole-bcl-soc.dtsi"
+#include "sm8150-oneplus-guacamole-tavil.dtsi"
 
 / {
 	model = "OnePlus 7 Pro";
@@ -73,11 +74,6 @@
 			no-map;
 		};
 	};
-&apps_smmu {
-	interconnects = <&system_noc MASTER_GEM_NOC_SNOC QCOM_ICC_TAG_ACTIVE_ONLY
-			 &config_noc SLAVE_IMEM_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
-};
-
 };
 
 &dispcc {
@@ -86,6 +82,11 @@
 	dash@26 {
 		compatible = "oneplus,guacamole-dash";
 		reg = <0x26>;
+
+&apps_smmu {
+	interconnects = <&system_noc MASTER_GEM_NOC_SNOC QCOM_ICC_TAG_ACTIVE_ONLY
+			 &config_noc SLAVE_IMEM_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
+};
 
 		reset-gpios = <&tlmm 10 GPIO_ACTIVE_HIGH>;
 		clock-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
