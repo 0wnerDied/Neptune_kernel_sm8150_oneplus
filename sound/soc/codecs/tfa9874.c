@@ -712,7 +712,7 @@ static int tfa9874_dai_mute(struct snd_soc_dai *dai, int mute, int stream)
 	return 0;
 }
 
-static int tfa9874_control_mute(struct snd_soc_component *component)
+static struct snd_soc_pcm_runtime *tfa9874_control_rtd(struct snd_soc_component *component)
 {
 	struct snd_soc_pcm_runtime *rtd;
 
@@ -720,10 +720,17 @@ static int tfa9874_control_mute(struct snd_soc_component *component)
 		if (rtd->dai_link->num_codecs == 2 &&
 		    snd_soc_rtd_to_codec(rtd, 0)->component == component &&
 		    snd_soc_rtd_to_codec(rtd, 1)->component->driver == &tfa9874_component)
-			return tfa9874_power_down_group(rtd);
+			return rtd;
 	}
 
-	return 0;
+	return NULL;
+}
+
+static int tfa9874_control_mute(struct snd_soc_component *component)
+{
+	struct snd_soc_pcm_runtime *rtd = tfa9874_control_rtd(component);
+
+	return rtd ? tfa9874_power_down_group(rtd) : 0;
 }
 
 static const char * const tfa9874_profiles[] = {
@@ -840,6 +847,37 @@ static int tfa9874_enable_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem
 	return ret ?: changed;
 }
 
+static int tfa9874_mute_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *value)
+{
+	value->value.integer.value[0] = 0;
+	return 0;
+}
+
+static int tfa9874_mute_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct snd_soc_pcm_runtime *rtd;
+	long mute = value->value.integer.value[0];
+	int ret = -ENODEV, stop;
+
+	if (mute < 0 || mute > 1)
+		return -EINVAL;
+	if (!mute)
+		return 0;
+
+	snd_soc_dpcm_mutex_lock(component->card);
+	rtd = tfa9874_control_rtd(component);
+	if (rtd) {
+		struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
+
+		ret = q6afe_nxp_speaker_mute(cpu->dev->parent);
+		stop = tfa9874_power_down_group(rtd);
+		ret = ret ?: stop;
+	}
+	snd_soc_dpcm_mutex_unlock(component->card);
+	return ret ?: 1;
+}
+
 static const struct snd_kcontrol_new tfa9874_controls[] = {
 	SOC_ENUM_EXT("stereo Profile", tfa9874_profile_enum,
 		     tfa9874_profile_get, tfa9874_profile_put),
@@ -856,6 +894,13 @@ static const struct snd_kcontrol_new tfa9874_controls[] = {
 		.info = tfa9874_control_info,
 		.get = tfa9874_enable_get,
 		.put = tfa9874_enable_put,
+		.private_value = 1,
+	}, {
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Tfa Mute",
+		.info = tfa9874_control_info,
+		.get = tfa9874_mute_get,
+		.put = tfa9874_mute_put,
 		.private_value = 1,
 	},
 };

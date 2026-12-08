@@ -278,10 +278,15 @@ int q6afe_set_quat_vi_feedback(struct device *dev, bool enable, bool instance_id
 
 #if IS_REACHABLE(CONFIG_SND_SOC_QDSP6_AFE)
 bool q6afe_nxp_speaker_ready(struct device *dev);
+int q6afe_nxp_speaker_mute(struct device *dev);
 #else
 static inline bool q6afe_nxp_speaker_ready(struct device *dev)
 {
 	return false;
+}
+static inline int q6afe_nxp_speaker_mute(struct device *dev)
+{
+	return -ENODEV;
 }
 #endif
 
