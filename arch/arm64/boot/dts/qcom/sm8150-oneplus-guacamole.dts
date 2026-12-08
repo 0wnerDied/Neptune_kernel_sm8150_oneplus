@@ -640,6 +640,11 @@
 			compatible = "qcom,pm8150b-charger";
 			reg = <0x1000>;
 			qcom,fuel-gauge = <&fuel_gauge>;
+			qcom,fg-profile-prefix = [
+				09 00 c7 ea c4 dc 8e e2
+				3a dd 00 00 15 bc a5 8a
+				02 80 d1 92 ab 9d 47 80
+			];
 			qcom,usb-data-controller = <&usb_1_dwc3>;
 			interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
 				     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>,
