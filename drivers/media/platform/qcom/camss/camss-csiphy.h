@@ -113,6 +113,7 @@ struct csiphy_device {
 	u32 timer_clk_rate;
 	struct regulator_bulk_data *supplies;
 	int num_supplies;
+	const struct media_entity *camx_reserving;
 	struct csiphy_config cfg;
 	struct v4l2_mbus_framefmt fmt[MSM_CSIPHY_PADS_NUM];
 	const struct csiphy_subdev_resources *res;

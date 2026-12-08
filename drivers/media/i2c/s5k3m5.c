@@ -1753,6 +1753,14 @@ static void s5k3m5_hash_mode(const struct s5k3m5_reg_list *regs,
 	sha256_final(&hash, digest);
 }
 
+bool s5k3m5_camx_mode_ready(struct v4l2_subdev *sd)
+{
+	struct s5k3m5 *sensor = to_s5k3m5(sd);
+
+	guard(mutex)(sd->state_lock);
+	return sensor->camx_state >= CAMX_SENSOR_CONFIGURED;
+}
+
 int s5k3m5_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config,
 			  const u8 digest[SHA256_DIGEST_SIZE])
 {
@@ -1813,6 +1821,9 @@ int s5k3m5_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 
 		s5k3m5->camx_stream_commands |= BIT(config);
 		return 0;
+	case CAMX_SENSOR_CONFIG_UPDATE:
+	case CAMX_SENSOR_CONFIG_NOP:
+		break;
 	}
 
 	return -EINVAL;

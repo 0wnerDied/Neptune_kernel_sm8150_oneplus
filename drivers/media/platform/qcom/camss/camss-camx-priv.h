@@ -445,17 +445,22 @@ u32 camss_camx_eeprom_slot(struct camss_camx *camx, enum camx_sensor_slot slot);
 int camss_camx_eeprom_read_nvmem(struct device *dev, unsigned int offset,
 				void *data, size_t length, unsigned int settle_us);
 void camss_camx_sensors_release(struct camss_camx *camx);
-struct v4l2_subdev *camss_camx_sensor_for_session(struct camss_camx *camx,
-						  s32 session_handle, u8 phy);
+struct v4l2_subdev *camss_camx_sensor_for_route(struct camss_camx *camx, s32 session, u8 phy);
+bool camss_camx_sensor_mode_ready(struct camss_camx *camx, s32 session, u8 phy);
 int camss_camx_sensor_is_ofilm(struct camss_camx *camx, enum camx_sensor_slot slot, bool *ofilm);
 #else
 static inline void camss_camx_eeproms_release(struct camss_camx *camx) { }
 static inline void camss_camx_sensors_release(struct camss_camx *camx) { }
 
-static inline struct v4l2_subdev *camss_camx_sensor_for_session(struct camss_camx *camx,
-								s32 handle, u8 phy)
+static inline struct v4l2_subdev *camss_camx_sensor_for_route(struct camss_camx *camx,
+							      s32 session, u8 phy)
 {
 	return NULL;
+}
+
+static inline bool camss_camx_sensor_mode_ready(struct camss_camx *camx, s32 session, u8 phy)
+{
+	return false;
 }
 #endif
 

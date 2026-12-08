@@ -786,9 +786,20 @@ static const struct v4l2_subdev_internal_ops csiphy_v4l2_internal_ops = {
 	.open = csiphy_init_formats,
 };
 
+static int csiphy_link_validate(struct media_link *link)
+{
+	struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(link->sink->entity);
+	struct csiphy_device *csiphy = v4l2_get_subdevdata(sd);
+
+	if (link->source->entity == csiphy->camx_reserving)
+		return 0;
+
+	return v4l2_subdev_link_validate(link);
+}
+
 static const struct media_entity_operations csiphy_media_ops = {
 	.link_setup = csiphy_link_setup,
-	.link_validate = v4l2_subdev_link_validate,
+	.link_validate = csiphy_link_validate,
 };
 
 /*

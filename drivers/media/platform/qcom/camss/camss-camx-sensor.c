@@ -47,6 +47,7 @@ struct camx_sensor_type {
 	int (*verify_vendor)(struct v4l2_subdev *sd, const struct camx_probe_info *probe);
 	int (*configure)(struct v4l2_subdev *sd, enum camx_sensor_config config,
 			 const u8 digest[SHA256_DIGEST_SIZE]);
+	bool (*mode_ready)(struct v4l2_subdev *sd);
 	int (*apply)(struct v4l2_subdev *sd, const struct camx_sensor_update *update);
 	int (*set_stream)(struct v4l2_subdev *sd, bool enable);
 	struct camx_vendor_match vendors[3];
@@ -197,6 +198,7 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.identify = imx586_camx_identify,
 		.verify_vendor = camx_main_vendor,
 		.configure = imx586_camx_configure,
+		.mode_ready = imx586_camx_mode_ready,
 		.apply = imx586_camx_apply,
 		.set_stream = imx586_camx_set_stream,
 		.vendors = {
@@ -218,6 +220,7 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.identify = s5k3m5_camx_identify,
 		.verify_vendor = camx_telephoto_vendor,
 		.configure = s5k3m5_camx_configure,
+		.mode_ready = s5k3m5_camx_mode_ready,
 		.apply = s5k3m5_camx_apply,
 		.set_stream = s5k3m5_camx_set_stream,
 		.vendors = {
@@ -237,6 +240,7 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.release = imx471_camx_release,
 		.identify = imx471_camx_identify,
 		.configure = imx471_camx_configure,
+		.mode_ready = imx471_camx_mode_ready,
 		.apply = imx471_camx_apply,
 		.set_stream = imx471_camx_set_stream,
 		.phy = 2,
@@ -252,6 +256,7 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.identify = imx481_camx_identify,
 		.verify_vendor = camx_ultrawide_vendor,
 		.configure = imx481_camx_configure,
+		.mode_ready = imx481_camx_mode_ready,
 		.apply = imx481_camx_apply,
 		.set_stream = imx481_camx_set_stream,
 		.vendors = {
@@ -420,6 +425,7 @@ static int camx_sensor_acquire(struct camss_camx_sensor *sensor,
 			       struct camss_camx_sensor_file *ctx,
 			       struct camss_camx_file *owner, void __user *arg, u32 size)
 {
+	struct camss_camx *camx = sensor->camx;
 	struct cam_sensor_acquire_dev acquire;
 	s32 handle;
 	int ret;
@@ -437,6 +443,10 @@ static int camx_sensor_acquire(struct camss_camx_sensor *sensor,
 		return -ENODEV;
 	if (sensor->lease)
 		return -EBUSY;
+	for (unsigned int i = 0; i < camx->num_ifes; i++)
+		if (camx->ifes[i].sensor == sensor->sd &&
+		    camx->ifes[i].session != acquire.session_handle)
+			return -EBUSY;
 
 	handle = camss_camx_handle_alloc(owner, CAMX_DEVICE_HANDLE, acquire.session_handle);
 	if (handle < 0)
@@ -469,10 +479,10 @@ static void camx_sensor_drop_lease(struct camss_camx_sensor *sensor)
 	struct camss_camx *camx = sensor->camx;
 
 	lockdep_assert_held(&camx->lock);
+	camss_camx_ife_disconnect_sensor(camx, sensor->sd);
 	if (!sensor->lease)
 		return;
 
-	camss_camx_ife_disconnect_sensor(camx, sensor->sd);
 	sensor->type->release(sensor->sd);
 	camss_camx_handle_drop(camx->owner, sensor->lease->device);
 	sensor->lease = NULL;
@@ -488,8 +498,7 @@ void camss_camx_sensors_release(struct camss_camx *camx)
 			camx_sensor_drop_lease(camx->sensors[i]);
 }
 
-struct v4l2_subdev *camss_camx_sensor_for_session(struct camss_camx *camx,
-						  s32 session_handle, u8 phy)
+static struct camss_camx_sensor *camx_sensor_by_phy(struct camss_camx *camx, u8 phy)
 {
 	unsigned int i;
 
@@ -497,12 +506,30 @@ struct v4l2_subdev *camss_camx_sensor_for_session(struct camss_camx *camx,
 	for (i = 0; i < ARRAY_SIZE(camx->sensors); i++) {
 		struct camss_camx_sensor *sensor = camx->sensors[i];
 
-		if (sensor && sensor->type->phy == phy && sensor->lease &&
-		    sensor->lease->session == session_handle)
-			return sensor->sd;
+		if (sensor && sensor->type->phy == phy)
+			return sensor;
 	}
 
 	return NULL;
+}
+
+struct v4l2_subdev *camss_camx_sensor_for_route(struct camss_camx *camx, s32 session, u8 phy)
+{
+	struct camss_camx_sensor *sensor = camx_sensor_by_phy(camx, phy);
+
+	if (!sensor || sensor->probed_generation != camx->owner->generation ||
+	    (sensor->lease && sensor->lease->session != session))
+		return NULL;
+
+	return sensor->sd;
+}
+
+bool camss_camx_sensor_mode_ready(struct camss_camx *camx, s32 session, u8 phy)
+{
+	struct camss_camx_sensor *sensor = camx_sensor_by_phy(camx, phy);
+
+	return sensor && sensor->lease && sensor->lease->session == session &&
+	       sensor->type->mode_ready(sensor->sd);
 }
 
 static bool camx_sensor_owns_lease(const struct camss_camx_sensor *sensor,
@@ -576,6 +603,15 @@ static int camx_sensor_configure(struct camss_camx_sensor *sensor,
 	}
 	if (settings.operation == CAMX_SENSOR_CONFIG_UPDATE)
 		return sensor->type->apply(sensor->sd, &settings.update);
+	if (settings.operation == CAMX_SENSOR_CONFIG_INIT ||
+	    settings.operation == CAMX_SENSOR_CONFIG_MODE) {
+		struct camss_camx *camx = sensor->camx;
+
+		for (unsigned int i = 0; i < camx->num_ifes; i++)
+			if (camx->ifes[i].sensor == sensor->sd &&
+			    camx->ifes[i].state == CAMX_IFE_STREAMING)
+				return -EBUSY;
+	}
 
 	return sensor->type->configure(sensor->sd, settings.operation, settings.digest);
 }
