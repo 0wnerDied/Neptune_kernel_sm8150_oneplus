@@ -33,6 +33,15 @@
 
 &mdss {
 	status = "okay";
+
+	dpu_protected: display-protected {
+		compatible = "qcom,sm8150-dpu-protected";
+		iommus = <&apps_smmu 0x801 0x420>;
+	};
+};
+
+&mdss_mdp {
+	qcom,secure-context = <&dpu_protected>;
 };
 
 &mdss_dsi0 {

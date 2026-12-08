@@ -191,6 +191,9 @@ static struct page **get_pages(struct drm_gem_object *obj)
 
 	msm_gem_assert_locked(obj);
 
+	if (msm_obj->protected_scanout)
+		return ERR_PTR(-EACCES);
+
 	if (!msm_obj->pages) {
 		struct drm_device *dev = obj->dev;
 		struct page **p;
@@ -1126,6 +1129,9 @@ static int msm_gem_object_mmap(struct drm_gem_object *obj, struct vm_area_struct
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
 
+	if (msm_obj->protected_scanout)
+		return -EACCES;
+
 	vm_flags_set(vma, VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_page_prot = msm_gem_pgprot(msm_obj, vma_get_page_prot(vma));
 
@@ -1304,13 +1310,23 @@ struct drm_gem_object *msm_gem_import(struct drm_device *dev,
 				      struct dma_buf_attachment *attach,
 				      struct sg_table *sgt)
 {
+	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_gem_object *msm_obj;
 	struct drm_gem_object *obj;
 	struct dma_buf *dmabuf = attach->dmabuf;
-	size_t size, npages;
+	size_t size = PAGE_ALIGN(dmabuf->size);
+	size_t npages = size / PAGE_SIZE;
+	bool protected = priv->kms &&
+			 attach->dev == priv->kms->protected_scanout;
 	int ret;
 
-	size = PAGE_ALIGN(dmabuf->size);
+	if (protected) {
+		dma_addr_t iova = sg_dma_address(sgt->sgl);
+
+		if (!size || iova > U32_MAX || size - 1 > U32_MAX - iova ||
+		    drm_prime_get_contiguous_size(sgt) < size)
+			return ERR_PTR(-ERANGE);
+	}
 
 	ret = msm_gem_new_impl(dev, MSM_BO_WC, &obj);
 	if (ret)
@@ -1324,18 +1340,18 @@ struct drm_gem_object *msm_gem_import(struct drm_device *dev,
 	obj->resv = dmabuf->resv;
 	drm_gem_private_object_init(dev, obj, size);
 
-	npages = size / PAGE_SIZE;
-
 	msm_obj = to_msm_bo(obj);
-	msm_obj->pages = kvmalloc_objs(struct page *, npages);
-	if (!msm_obj->pages) {
-		ret = -ENOMEM;
-		goto fail;
-	}
+	msm_obj->protected_scanout = protected;
+	if (!protected) {
+		msm_obj->pages = kvmalloc_objs(struct page *, npages);
+		if (!msm_obj->pages) {
+			ret = -ENOMEM;
+			goto fail;
+		}
 
-	ret = drm_prime_sg_to_page_array(sgt, msm_obj->pages, npages);
-	if (ret) {
-		goto fail;
+		ret = drm_prime_sg_to_page_array(sgt, msm_obj->pages, npages);
+		if (ret)
+			goto fail;
 	}
 
 	ret = msm_gem_init_bookkeeping(obj);

@@ -43,6 +43,7 @@ struct dpu_plane_state {
 	struct dpu_sw_pipe_cfg pipe_cfg[PIPES_PER_PLANE];
 	enum dpu_stage stage;
 	enum dpu_plane_custom_role custom_role;
+	bool protected_scanout;
 	bool needs_qos_remap;
 	bool pending;
 

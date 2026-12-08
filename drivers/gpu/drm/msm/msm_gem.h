@@ -211,6 +211,7 @@ struct msm_gem_object {
 	 * count of active vmap'ing
 	 */
 	uint8_t vmap_count;
+	bool protected_scanout;
 
 	/**
 	 * Node in list of all objects (mainly for debugfs, protected by

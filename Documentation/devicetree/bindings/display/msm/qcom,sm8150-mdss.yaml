@@ -44,6 +44,22 @@ properties:
   interconnect-names:
     maxItems: 2
 
+  display-protected:
+    type: object
+    additionalProperties: false
+    description: IOMMU context for protected scanout buffers
+
+    properties:
+      compatible:
+        const: qcom,sm8150-dpu-protected
+
+      iommus:
+        maxItems: 1
+
+    required:
+      - compatible
+      - iommus
+
 patternProperties:
   "^display-controller@[0-9a-f]+$":
     type: object

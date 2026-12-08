@@ -41,6 +41,18 @@ properties:
       - const: core
       - const: vsync
 
+  qcom,secure-context:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Protected scanout IOMMU context in the SM8150 MDSS
+
+if:
+  properties:
+    compatible:
+      const: qcom,sm8250-dpu
+then:
+  properties:
+    qcom,secure-context: false
+
 unevaluatedProperties: false
 
 examples:
