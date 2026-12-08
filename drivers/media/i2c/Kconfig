@@ -990,16 +990,16 @@ config VIDEO_LC898217XC
 	  Build it as a module by selecting M. The module is named lc898217xc.
 
 config VIDEO_LC898124EP3
-	tristate "OnePlus 7 Pro LC898124EP3 OIS firmware support"
+	tristate "OnePlus 7 Pro LC898124EP3 OIS controller"
 	depends on NVMEM && OF && PM
 	select CRYPTO_LIB_SHA256
 	select FW_LOADER
+	select V4L2_ASYNC
 	select V4L2_CCI_I2C
 	help
-	  Prepare the onsemi LC898124EP3 optical image stabilization
-	  controller on the OnePlus 7 Pro main camera. Select the factory
-	  firmware using the camera module EEPROM and verify its download
-	  whenever the controller is powered up.
+	  Control the onsemi LC898124EP3 optical image stabilization
+	  controller on the OnePlus 7 Pro main camera. Match and verify
+	  the factory firmware and calibration using the module EEPROM.
 
 endif
 
