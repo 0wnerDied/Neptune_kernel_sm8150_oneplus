@@ -138,6 +138,7 @@ struct ipa_cmd_ip_packet_tag_status {
 union ipa_cmd_payload {
 	struct ipa_cmd_hw_ip_fltrt_init table_init;
 	struct ipa_cmd_hw_hdr_init_local hdr_init_local;
+	__le64 hdr_init_system;
 	struct ipa_cmd_register_write register_write;
 	struct ipa_cmd_ip_packet_init ip_packet_init;
 	struct ipa_cmd_hw_dma_mem_mem dma_shared_mem;
@@ -425,6 +426,18 @@ void ipa_cmd_hdr_init_local_add(struct gsi_trans *trans, u32 offset, u16 size,
 
 	gsi_trans_cmd_add(trans, payload, sizeof(*payload), payload_addr,
 			  opcode);
+}
+
+void ipa_cmd_hdr_init_system_add(struct gsi_trans *trans, dma_addr_t addr)
+{
+	struct ipa *ipa = container_of(trans->gsi, struct ipa, gsi);
+	union ipa_cmd_payload *payload;
+	dma_addr_t payload_addr;
+
+	payload = ipa_cmd_payload_alloc(ipa, &payload_addr);
+	payload->hdr_init_system = cpu_to_le64(addr);
+	gsi_trans_cmd_add(trans, &payload->hdr_init_system, sizeof(payload->hdr_init_system),
+			  payload_addr, IPA_CMD_HDR_INIT_SYSTEM);
 }
 
 void ipa_cmd_register_write_add(struct gsi_trans *trans, u32 offset, u32 value,

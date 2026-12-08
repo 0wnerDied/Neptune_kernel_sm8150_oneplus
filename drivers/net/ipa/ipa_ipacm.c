@@ -20,6 +20,7 @@
 
 #include "ipa.h"
 #include "ipa_ipacm.h"
+#include "ipa_ipacm_header.h"
 
 #define IPA_IPACM_HW_V4_1	15
 #define IPA_IPACM_EVENT_LIMIT	128
@@ -298,6 +299,7 @@ static ssize_t ipa_ipacm_write(struct file *file, const char __user *buf, size_t
 
 static long ipa_ipacm_copy_header(struct ipa_ipacm *ctx, void __user *arg)
 {
+	const struct ipa_ipacm_header *header;
 	struct ipa_ipacm_interface *iface;
 	char name[IPA_IPACM_NAME_MAX];
 	unsigned int i;
@@ -307,6 +309,11 @@ static long ipa_ipacm_copy_header(struct ipa_ipacm *ctx, void __user *arg)
 	if (!memchr(name, '\0', sizeof(name)))
 		return -EINVAL;
 	guard(mutex)(&ctx->lock);
+	if (!ctx->ipa)
+		return -ENODEV;
+	header = ipa_ipacm_header_find(ctx->ipa, name);
+	if (header)
+		return copy_to_user(arg, header, sizeof(*header)) ? -EFAULT : 0;
 	list_for_each_entry(iface, &ctx->interfaces, node)
 		for (i = 0; i < ARRAY_SIZE(iface->headers); i++)
 			if (!strcmp(name, iface->headers[i].name))
@@ -409,6 +416,7 @@ static long ipa_ipacm_ioctl_arg(struct file *file, unsigned int cmd, void __user
 {
 	struct ipa_ipacm *ctx = file->private_data;
 	const u32 version = IPA_IPACM_HW_V4_1;
+	long ret;
 
 	if (READ_ONCE(ctx->closed))
 		return -ENODEV;
@@ -417,22 +425,27 @@ static long ipa_ipacm_ioctl_arg(struct file *file, unsigned int cmd, void __user
 	/* The endpoint query takes a client ID by value and returns its pipe. */
 	if (cmd == IPA_IPACM_QUERY_ENDPOINT)
 		return ipa_ipacm_query_endpoint(ctx, (unsigned long)arg);
-	if (_IOC_DIR(cmd) != (_IOC_READ | _IOC_WRITE) || _IOC_SIZE(cmd) != ptr_size)
-		return -EOPNOTSUPP;
 	/* The legacy commands encode pointer width, while their payloads are fixed. */
-	switch (_IOC_NR(cmd)) {
-	case IPA_IPACM_GET_HW_VERSION:
-		return copy_to_user(arg, &version, sizeof(version)) ? -EFAULT : 0;
-	case IPA_IPACM_COPY_HEADER:
-		return ipa_ipacm_copy_header(ctx, arg);
-	case IPA_IPACM_QUERY_INTERFACE:
-		return ipa_ipacm_query_interface(ctx, arg);
-	case IPA_IPACM_QUERY_TX:
-	case IPA_IPACM_QUERY_RX:
-		return ipa_ipacm_query_props(ctx, arg, _IOC_NR(cmd) == IPA_IPACM_QUERY_TX);
-	default:
-		return -EOPNOTSUPP;
+	if (_IOC_DIR(cmd) == (_IOC_READ | _IOC_WRITE) && _IOC_SIZE(cmd) == ptr_size) {
+		switch (_IOC_NR(cmd)) {
+		case IPA_IPACM_GET_HW_VERSION:
+			return copy_to_user(arg, &version, sizeof(version)) ? -EFAULT : 0;
+		case IPA_IPACM_COPY_HEADER:
+			return ipa_ipacm_copy_header(ctx, arg);
+		case IPA_IPACM_QUERY_INTERFACE:
+			return ipa_ipacm_query_interface(ctx, arg);
+		case IPA_IPACM_QUERY_TX:
+		case IPA_IPACM_QUERY_RX:
+			return ipa_ipacm_query_props(ctx, arg, _IOC_NR(cmd) == IPA_IPACM_QUERY_TX);
+		}
 	}
+	if (!(file->f_mode & FMODE_WRITE))
+		return -EBADF;
+	guard(mutex)(&ctx->lock);
+	if (!ctx->ipa)
+		return -ENODEV;
+	ret = ipa_ipacm_header_ioctl(ctx->ipa, cmd, (unsigned long)arg, arg, ptr_size);
+	return ret == -ENOIOCTLCMD ? -EOPNOTSUPP : ret;
 }
 
 static long ipa_ipacm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
