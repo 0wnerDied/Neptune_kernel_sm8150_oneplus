@@ -1008,6 +1008,7 @@ static void s5k3m5_release_firmware(void *data)
 	struct s5k3m5 *s5k3m5 = data;
 
 	release_firmware(s5k3m5->init_firmware);
+	s5k3m5->init_firmware = NULL;
 }
 
 static int s5k3m5_load_firmware(struct s5k3m5 *s5k3m5)
@@ -1095,6 +1096,13 @@ static int s5k3m5_enable_streams(struct v4l2_subdev *sd,
 	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
 	const struct s5k3m5_reg_list *reg_list = &s5k3m5->mode->reg_list;
 	int ret;
+
+	if (s5k3m5->profile == &s5k3m5_guacamole_profile &&
+	    !s5k3m5->init_firmware) {
+		ret = s5k3m5_load_firmware(s5k3m5);
+		if (ret)
+			return ret;
+	}
 
 	ret = pm_runtime_resume_and_get(s5k3m5->dev);
 	if (ret)
@@ -1575,13 +1583,6 @@ static int s5k3m5_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(s5k3m5->dev, ret,
 				     "failed to check HW configuration\n");
-
-	if (s5k3m5->profile == &s5k3m5_guacamole_profile) {
-		ret = s5k3m5_load_firmware(s5k3m5);
-		if (ret)
-			return dev_err_probe(s5k3m5->dev, ret,
-					     "failed to load Guacamole initialization\n");
-	}
 
 	s5k3m5->reset_gpio = devm_gpiod_get_optional(s5k3m5->dev, "reset",
 						     GPIOD_OUT_HIGH);
