@@ -183,7 +183,6 @@ struct qcom_slim_ngd_ctrl {
 	struct work_struct m_work;
 	struct work_struct ngd_up_work;
 	struct workqueue_struct *mwq;
-	struct completion qmi_up;
 	spinlock_t tx_buf_lock;
 	struct mutex tx_lock;
 	struct mutex ssr_lock;
@@ -200,6 +199,7 @@ struct qcom_slim_ngd_ctrl {
 	u32 ver;
 	int irq;
 	bool registered;
+	bool audio_up;
 };
 
 enum slimbus_mode_enum_type_v01 {
@@ -1463,11 +1463,12 @@ static int qcom_slim_ngd_qmi_new_server(struct qmi_handle *hdl,
 	struct qcom_slim_ngd_ctrl *ctrl =
 		container_of(qmi, struct qcom_slim_ngd_ctrl, qmi);
 
+	guard(mutex)(&ctrl->ssr_lock);
 	qmi->svc_info.sq_family = AF_QIPCRTR;
 	qmi->svc_info.sq_node = service->node;
 	qmi->svc_info.sq_port = service->port;
 
-	complete(&ctrl->qmi_up);
+	schedule_work(&ctrl->ngd_up_work);
 
 	return 0;
 }
@@ -1480,9 +1481,10 @@ static void qcom_slim_ngd_qmi_del_server(struct qmi_handle *hdl,
 	struct qcom_slim_ngd_ctrl *ctrl =
 		container_of(qmi, struct qcom_slim_ngd_ctrl, qmi);
 
-	reinit_completion(&ctrl->qmi_up);
-	qmi->svc_info.sq_node = 0;
-	qmi->svc_info.sq_port = 0;
+	guard(mutex)(&ctrl->ssr_lock);
+	if (qmi->svc_info.sq_node == service->node &&
+	    qmi->svc_info.sq_port == service->port)
+		qmi->svc_info = (struct sockaddr_qrtr){};
 }
 
 static const struct qmi_ops qcom_slim_ngd_qmi_svc_event_ops = {
@@ -1551,15 +1553,11 @@ static void qcom_slim_ngd_up_worker(struct work_struct *work)
 
 	ctrl = container_of(work, struct qcom_slim_ngd_ctrl, ngd_up_work);
 
-	/* Make sure qmi service is up before continuing */
-	if (!wait_for_completion_timeout(&ctrl->qmi_up, HZ)) {
-		dev_err(ctrl->dev, "QMI wait timeout\n");
+	guard(mutex)(&ctrl->ssr_lock);
+	if (!ctrl->audio_up || !ctrl->qmi.svc_info.sq_family)
 		return;
-	}
 
-	mutex_lock(&ctrl->ssr_lock);
 	ret = qcom_slim_ngd_enable(ctrl, true);
-	mutex_unlock(&ctrl->ssr_lock);
 	if (ret)
 		dev_err(ctrl->dev, "failed to start the SLIM controller: %d\n", ret);
 }
@@ -1571,6 +1569,7 @@ static int qcom_slim_ngd_ssr_pdr_notify(struct qcom_slim_ngd_ctrl *ctrl,
 	case QCOM_SSR_BEFORE_SHUTDOWN:
 	case SERVREG_SERVICE_STATE_DOWN:
 		scoped_guard(mutex, &ctrl->ssr_lock) {
+			ctrl->audio_up = false;
 			if (ctrl->registered) {
 				pm_runtime_get_noresume(ctrl->ctrl.dev);
 				pm_runtime_barrier(ctrl->ctrl.dev);
@@ -1581,7 +1580,10 @@ static int qcom_slim_ngd_ssr_pdr_notify(struct qcom_slim_ngd_ctrl *ctrl,
 		break;
 	case QCOM_SSR_AFTER_POWERUP:
 	case SERVREG_SERVICE_STATE_UP:
-		schedule_work(&ctrl->ngd_up_work);
+		scoped_guard(mutex, &ctrl->ssr_lock) {
+			ctrl->audio_up = true;
+			schedule_work(&ctrl->ngd_up_work);
+		}
 		break;
 	default:
 		break;
@@ -1824,7 +1826,6 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	spin_lock_init(&ctrl->tx_buf_lock);
 	init_completion(&ctrl->reconf);
 	init_completion(&ctrl->qmi.qmi_comp);
-	init_completion(&ctrl->qmi_up);
 
 	INIT_WORK(&ctrl->m_work, qcom_slim_ngd_master_worker);
 	INIT_WORK(&ctrl->ngd_up_work, qcom_slim_ngd_up_worker);
@@ -1843,6 +1844,8 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_pdr_release;
 
+	enable_irq(ctrl->irq);
+
 	pds = pdr_add_lookup(ctrl->pdr, "avs/audio", "msm/adsp/audio_pd");
 	if (IS_ERR(pds) && PTR_ERR(pds) != -EALREADY) {
 		ret = dev_err_probe(dev, PTR_ERR(pds), "pdr add lookup failed\n");
@@ -1856,12 +1859,11 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 		goto err_unregister_ngd;
 	}
 
-	enable_irq(ctrl->irq);
-
 	return 0;
 
 err_unregister_ngd:
 	pdr_handle_release(ctrl->pdr);
+	disable_irq(ctrl->irq);
 	qcom_slim_ngd_unregister(ctrl);
 	goto err_destroy_mwq;
 err_pdr_release:
