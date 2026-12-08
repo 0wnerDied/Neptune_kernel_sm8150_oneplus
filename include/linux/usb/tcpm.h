@@ -7,6 +7,7 @@
 #define __LINUX_USB_TCPM_H
 
 #include <linux/bitops.h>
+#include <linux/errno.h>
 #include <linux/usb/typec.h>
 #include "pd.h"
 
@@ -58,6 +59,9 @@ enum tcpm_transmit_type {
 /**
  * struct tcpc_dev - Port configuration and callback functions
  * @fwnode:	Pointer to port fwnode
+ * @android_dual_role:	Expose the legacy Android class for this port.
+ * @internal_psy:	The charger owns the 5 V sink policy and reports this
+ *			port to userspace. PPS requests require its approval.
  * @get_vbus:	Called to read current VBUS state
  * @get_current_limit:
  *		Optional; called by the tcpm core when configured as a snk
@@ -133,6 +137,8 @@ enum tcpm_transmit_type {
  */
 struct tcpc_dev {
 	struct fwnode_handle *fwnode;
+	bool android_dual_role;
+	bool internal_psy;
 
 	int (*init)(struct tcpc_dev *dev);
 	int (*get_vbus)(struct tcpc_dev *dev);
@@ -173,6 +179,57 @@ struct tcpc_dev {
 };
 
 struct tcpm_port;
+struct power_supply;
+
+enum tcpm_psy_online_states {
+	TCPM_PSY_OFFLINE = 0,
+	TCPM_PSY_FIXED_ONLINE,
+	TCPM_PSY_PPS_ONLINE,
+	TCPM_PSY_SPR_AVS_ONLINE,
+};
+
+enum tcpm_sink_contract_mode {
+	TCPM_SINK_CONTRACT_FIXED = 0,
+	TCPM_SINK_CONTRACT_PPS,
+};
+
+struct tcpm_sink_contract {
+	enum tcpm_sink_contract_mode mode;
+	u32 mv;
+	u32 ma;
+	u32 standby_ma;
+};
+
+struct tcpm_sink_contract_ops {
+	/* Check an internal PPS request before sending it to the source. */
+	int (*check)(void *data, const struct tcpm_sink_contract *contract);
+	int (*prepare)(void *data, const struct tcpm_sink_contract *contract);
+	int (*apply)(void *data, const struct tcpm_sink_contract *contract);
+	void (*release)(void *data);
+};
+
+#if IS_REACHABLE(CONFIG_TYPEC_TCPM)
+int tcpm_set_vbus_source_blocked(struct power_supply *supplier, bool blocked);
+int devm_tcpm_register_sink_contract_ops(struct device *dev,
+					 struct power_supply *supplier,
+					 const struct tcpm_sink_contract_ops *ops,
+					 void *data);
+#else
+static inline int tcpm_set_vbus_source_blocked(struct power_supply *supplier,
+					       bool blocked)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+devm_tcpm_register_sink_contract_ops(struct device *dev,
+				     struct power_supply *supplier,
+				     const struct tcpm_sink_contract_ops *ops,
+				     void *data)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc);
 void tcpm_unregister_port(struct tcpm_port *port);

@@ -5,6 +5,7 @@
  * USB Power Delivery protocol stack.
  */
 
+#include <linux/alarmtimer.h>
 #include <linux/completion.h>
 #include <linux/debugfs.h>
 #include <linux/device.h>
@@ -16,6 +17,7 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
 #include <linux/proc_fs.h>
 #include <linux/property.h>
@@ -33,6 +35,7 @@
 #include <linux/usb/role.h>
 #include <linux/usb/tcpm.h>
 #include <linux/usb/typec_altmode.h>
+#include <linux/workqueue.h>
 
 #include <uapi/linux/sched/types.h>
 
@@ -316,6 +319,10 @@ struct pd_mode_data {
  * @req_op_curr: Requested operating current to the port partner
  * @supported: Parter has at least one APDO hence supports PPS
  * @active: PPS mode is active
+ * @accepted: A PPS request was accepted and is awaiting PS_RDY
+ * @refresh: A periodic PPS request is in progress
+ * @fallback: Return to a fixed PDO when the sink can start an AMS
+ * @deadline: Latest time to start a PPS refresh from SNK_READY
  */
 struct pd_pps_data {
 	u32 min_volt;
@@ -328,6 +335,10 @@ struct pd_pps_data {
 	u32 req_op_curr;
 	bool supported;
 	bool active;
+	bool accepted;
+	bool refresh;
+	bool fallback;
+	ktime_t deadline;
 };
 
 enum spr_avs_status {
@@ -467,6 +478,9 @@ struct tcpm_port {
 
 	struct tcpc_dev	*tcpc;
 	struct usb_role_switch *role_sw;
+	struct device *android_role_dev;
+	struct work_struct android_role_work;
+	struct completion android_role_attached;
 
 	enum typec_role vconn_role;
 	enum typec_role pwr_role;
@@ -494,6 +508,7 @@ struct tcpm_port {
 	bool connected;
 	bool registered;
 	bool pd_supported;
+	bool vbus_source_blocked;
 	enum typec_port_type port_type;
 
 	/*
@@ -602,6 +617,8 @@ struct tcpm_port {
 	struct power_supply *psy;
 	struct power_supply_desc psy_desc;
 	enum power_supply_usb_type usb_type;
+	const struct tcpm_sink_contract_ops *sink_contract_ops;
+	void *sink_contract_data;
 
 	u32 bist_request;
 
@@ -619,6 +636,8 @@ struct tcpm_port {
 
 	/* PPS */
 	struct pd_pps_data pps_data;
+	struct alarm pps_timer;
+	struct kthread_work pps_work;
 
 	/* SPR AVS */
 	struct pd_spr_avs_data spr_avs_data;
@@ -626,6 +645,7 @@ struct tcpm_port {
 	/* Augmented supply request - PPS; SPR_AVS */
 	struct completion aug_supply_req_complete;
 	bool aug_supply_req_pending;
+	bool sink_wants_pps;
 	int aug_supply_req_status;
 
 	/* Alternate mode data */
@@ -1290,20 +1310,41 @@ static u32 tcpm_get_current_limit(struct tcpm_port *port)
 	return limit;
 }
 
-static int tcpm_set_current_limit(struct tcpm_port *port, u32 max_ma, u32 mv)
+static void tcpm_publish_current_limit(struct tcpm_port *port, u32 max_ma, u32 mv)
 {
-	int ret = -EOPNOTSUPP;
-
 	tcpm_log(port, "Setting voltage/current limit %u mV %u mA", mv, max_ma);
 
 	port->supply_voltage = mv;
 	port->current_limit = max_ma;
 	power_supply_changed(port->psy);
+}
 
+static int tcpm_set_current_limit(struct tcpm_port *port, u32 max_ma, u32 mv)
+{
+	int ret = -EOPNOTSUPP;
+
+	tcpm_publish_current_limit(port, max_ma, mv);
 	if (port->tcpc->set_current_limit)
 		ret = port->tcpc->set_current_limit(port->tcpc, max_ma, mv);
 
 	return ret;
+}
+
+static void tcpm_android_role_changed(struct tcpm_port *port)
+{
+	if (IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE) &&
+	    port->android_role_dev)
+		schedule_work(&port->android_role_work);
+}
+
+static void tcpm_set_pd_capable(struct tcpm_port *port, bool capable)
+{
+	if (port->pd_capable == capable)
+		return;
+
+	WRITE_ONCE(port->pd_capable, capable);
+	power_supply_changed(port->psy);
+	tcpm_android_role_changed(port);
 }
 
 static int tcpm_set_attached_state(struct tcpm_port *port, bool attached)
@@ -1317,6 +1358,7 @@ static int tcpm_set_roles(struct tcpm_port *port, bool attached, int state,
 {
 	enum typec_orientation orientation;
 	enum usb_role usb_role;
+	bool changed;
 	int ret;
 
 	if (port->polarity == TYPEC_POLARITY_CC1)
@@ -1363,16 +1405,20 @@ static int tcpm_set_roles(struct tcpm_port *port, bool attached, int state,
 			return ret;
 	}
 
+	changed = port->pwr_role != role || port->data_role != data;
 	port->pwr_role = role;
 	port->data_role = data;
 	typec_set_data_role(port->typec_port, data);
 	typec_set_pwr_role(port->typec_port, role);
+	if (changed && port->connected)
+		tcpm_android_role_changed(port);
 
 	return 0;
 }
 
 static int tcpm_set_pwr_role(struct tcpm_port *port, enum typec_role role)
 {
+	bool changed;
 	int ret;
 
 	ret = port->tcpc->set_roles(port->tcpc, true, role,
@@ -1380,8 +1426,11 @@ static int tcpm_set_pwr_role(struct tcpm_port *port, enum typec_role role)
 	if (ret < 0)
 		return ret;
 
+	changed = port->pwr_role != role;
 	port->pwr_role = role;
 	typec_set_pwr_role(port->typec_port, role);
+	if (changed && port->connected)
+		tcpm_android_role_changed(port);
 
 	return 0;
 }
@@ -1703,7 +1752,7 @@ send_cap:
 	 * requestor, then set the VID field to 0xffff. If the VID field is
 	 * 0xffff, set the PID field to 0.
 	 */
-	bcdb.vid = BATTERY_PROPERTY_UNKNOWN;
+	bcdb.vid = cpu_to_le16(BATTERY_PROPERTY_UNKNOWN);
 	bcdb.pid = 0;
 	bcdb.batt_design_cap = cpu_to_le16(design_cap);
 	bcdb.batt_last_chg_cap = cpu_to_le16(charge_cap);
@@ -1785,6 +1834,10 @@ static void tcpm_set_state(struct tcpm_port *port, enum tcpm_state state,
 		tcpm_log(port, "state change %s -> %s [%s %s]",
 			 tcpm_states[port->state], tcpm_states[state],
 			 pd_rev[port->negotiated_rev], tcpm_ams_str[port->ams]);
+		if (port->tcpc->internal_psy && port->state == SNK_READY &&
+		    state != SNK_READY)
+			alarm_cancel(&port->pps_timer);
+
 		port->delayed_state = INVALID_STATE;
 		port->prev_state = port->state;
 		port->state = state;
@@ -3742,6 +3795,181 @@ static void tcpm_aug_supply_req_complete(struct tcpm_port *port, int result)
 	}
 }
 
+static inline enum tcpm_state hard_reset_state(struct tcpm_port *port);
+
+/* Leave half of tPPSRequest for collisions and other AMS traffic. */
+#define TCPM_PPS_REQUEST_MS	10000
+#define TCPM_PPS_REFRESH_MS	(TCPM_PPS_REQUEST_MS / 2)
+
+static void tcpm_arm_pps_timer(struct tcpm_port *port, unsigned int delay_ms)
+{
+	if (!alarm_start_timer(&port->pps_timer, ms_to_ktime(delay_ms), true))
+		kthread_queue_work(port->wq, &port->pps_work);
+}
+
+static void tcpm_build_sink_contract(const struct tcpm_port *port,
+				     struct tcpm_sink_contract *contract)
+{
+	bool pps = port->tcpc->internal_psy ? port->pps_data.accepted : port->pps_data.active;
+	u32 cur_mv = port->supply_voltage ?: VSAFE5V;
+	u32 cur_ma = port->current_limit ?: PD_I_SNK_STBY_MA;
+
+	contract->mode = pps ? TCPM_SINK_CONTRACT_PPS : TCPM_SINK_CONTRACT_FIXED;
+	contract->mv = port->req_supply_voltage;
+	contract->ma = port->req_current_limit;
+
+	if (!pps && port->supply_voltage != contract->mv)
+		cur_ma = min(cur_ma, PD_P_SNK_STDBY_MW * 1000 / max(cur_mv, contract->mv));
+	else if (pps && abs_diff(cur_mv, contract->mv) > 500)
+		cur_ma = min_t(u32, cur_ma, PD_I_SNK_STBY_MA);
+
+	contract->standby_ma = min(cur_ma, contract->ma);
+}
+
+static bool tcpm_sink_connected(const struct tcpm_port *port)
+{
+	return port->registered && port->attached && port->pwr_role == TYPEC_SINK &&
+	       port->vbus_charge && port->vbus_present && port->explicit_contract;
+}
+
+static int tcpm_check_pps_request(struct tcpm_port *port)
+{
+	struct tcpm_sink_contract contract = {
+		.mode = TCPM_SINK_CONTRACT_PPS,
+		.mv = port->pps_data.req_out_volt,
+		.ma = port->pps_data.req_op_curr,
+	};
+
+	if (!tcpm_sink_connected(port))
+		return -ENOTCONN;
+	if (!port->sink_contract_ops || !port->sink_contract_ops->check ||
+	    !port->sink_contract_ops->prepare)
+		return -EOPNOTSUPP;
+
+	contract.standby_ma = min(port->current_limit, contract.ma);
+	return port->sink_contract_ops->check(port->sink_contract_data, &contract);
+}
+
+static void tcpm_start_sink_transition(struct tcpm_port *port)
+{
+	struct tcpm_sink_contract contract;
+	int ret = 0;
+
+	/* PS_RDY may already be queued ahead of the state machine work. */
+	if (port->sink_contract_ops && port->sink_contract_ops->prepare) {
+		tcpm_build_sink_contract(port, &contract);
+		ret = port->sink_contract_ops->prepare(port->sink_contract_data,
+						       &contract);
+	}
+	if (ret) {
+		tcpm_log(port, "Failed to prepare sink contract: %d", ret);
+		if (port->tcpc->internal_psy)
+			tcpm_aug_supply_req_complete(port, ret);
+		tcpm_set_state(port, hard_reset_state(port), 0);
+		return;
+	}
+
+	tcpm_set_state(port, SNK_TRANSITION_SINK, 0);
+}
+
+static bool tcpm_apply_sink_contract(struct tcpm_port *port)
+{
+	struct tcpm_sink_contract contract;
+	int ret;
+
+	if (!port->sink_contract_ops)
+		return true;
+
+	/* A charger probing late must inherit the confirmed contract. */
+	if (port->tcpc->internal_psy && port->state != SNK_TRANSITION_SINK &&
+	    port->state != SNK_TRANSITION_SINK_VBUS) {
+		contract.mode = port->pps_data.active ? TCPM_SINK_CONTRACT_PPS :
+							TCPM_SINK_CONTRACT_FIXED;
+		contract.mv = port->supply_voltage;
+		contract.ma = port->current_limit;
+	} else {
+		tcpm_build_sink_contract(port, &contract);
+	}
+	contract.standby_ma = contract.ma;
+	ret = port->sink_contract_ops->apply(port->sink_contract_data,
+					     &contract);
+	if (!ret) {
+		port->hard_reset_count = 0;
+		return true;
+	}
+
+	tcpm_log(port, "Failed to apply sink contract: %d", ret);
+	if (port->tcpc->internal_psy)
+		tcpm_aug_supply_req_complete(port, ret);
+	tcpm_set_state(port, hard_reset_state(port), 0);
+	return false;
+}
+
+static void tcpm_publish_pps(struct pd_pps_data *pps)
+{
+	pps->min_volt = pps->req_min_volt;
+	pps->max_volt = pps->req_max_volt;
+	pps->max_curr = pps->req_max_curr;
+	pps->active = true;
+}
+
+static bool tcpm_commit_sink_contract(struct tcpm_port *port, bool waited_vbus)
+{
+	u32 ma = port->req_current_limit, mv = port->req_supply_voltage;
+	int ret;
+
+	if (port->tcpc->internal_psy && port->pps_data.accepted &&
+	    (!port->registered || !port->sink_contract_ops || !port->vbus_charge)) {
+		tcpm_aug_supply_req_complete(port, -ENOTCONN);
+		tcpm_set_state(port, hard_reset_state(port), 0);
+		return false;
+	}
+
+	if (!tcpm_apply_sink_contract(port))
+		return false;
+
+	if (port->tcpc->internal_psy) {
+		if (port->tcpc->set_current_limit) {
+			ret = port->tcpc->set_current_limit(port->tcpc, ma, mv);
+			if (ret) {
+				tcpm_aug_supply_req_complete(port, ret);
+				tcpm_set_state(port, hard_reset_state(port), 0);
+				return false;
+			}
+		}
+
+		if (port->pps_data.accepted)
+			tcpm_publish_pps(&port->pps_data);
+		else
+			port->pps_data.active = false;
+		port->pps_data.accepted = false;
+		port->pps_data.fallback = false;
+		if (port->aug_supply_req_pending &&
+		    port->sink_wants_pps == port->pps_data.active)
+			port->aug_supply_req_status = 0;
+		tcpm_publish_current_limit(port, ma, mv);
+	} else if (!waited_vbus || port->sink_contract_ops) {
+		tcpm_set_current_limit(port, ma, mv);
+	}
+	port->explicit_contract = true;
+	return true;
+}
+
+static void tcpm_release_sink_contract(struct tcpm_port *port)
+{
+	if (port->tcpc->internal_psy) {
+		alarm_cancel(&port->pps_timer);
+		tcpm_aug_supply_req_complete(port, -ENOTCONN);
+		port->pps_data.fallback = false;
+		port->pps_data.refresh = false;
+		port->pps_data.active = false;
+		port->pps_data.accepted = false;
+	}
+
+	if (port->sink_contract_ops)
+		port->sink_contract_ops->release(port->sink_contract_data);
+}
+
 static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 				 const struct pd_message *msg,
 				 enum tcpm_transmit_type rx_sop_type)
@@ -3774,12 +4002,15 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		break;
 	case PD_CTRL_PS_RDY:
 		switch (port->state) {
+		case HARD_RESET_SEND:
+		case HARD_RESET_START:
+		case ERROR_RECOVERY:
+			/* A queued PS_RDY must not override recovery. */
+			break;
 		case SNK_TRANSITION_SINK:
 			if (port->vbus_present) {
-				tcpm_set_current_limit(port,
-						       port->req_current_limit,
-						       port->req_supply_voltage);
-				port->explicit_contract = true;
+				if (!tcpm_commit_sink_contract(port, false))
+					break;
 				tcpm_set_auto_vbus_discharge_threshold(port,
 								       TYPEC_PWR_MODE_PD,
 								       port->pps_data.active,
@@ -3820,6 +4051,17 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 	case PD_CTRL_NOT_SUPP:
 		switch (port->state) {
 		case SNK_NEGOTIATE_CAPABILITIES:
+			if (port->tcpc->internal_psy && port->pps_data.active) {
+				tcpm_aug_supply_req_complete(port, type == PD_CTRL_WAIT ?
+							     -EAGAIN : -EOPNOTSUPP);
+				if (type == PD_CTRL_WAIT && !port->pps_data.fallback) {
+					port->pps_data.fallback = true;
+					tcpm_set_state(port, SNK_READY, 0);
+				} else {
+					tcpm_set_state(port, hard_reset_state(port), 0);
+				}
+				break;
+			}
 			/* USB PD specification, Figure 8-43 */
 			if (port->explicit_contract)
 				next_state = SNK_READY;
@@ -3833,6 +4075,8 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 			tcpm_set_state(port, next_state, 0);
 			break;
 		case SNK_NEGOTIATE_PPS_CAPABILITIES:
+			if (port->pps_data.refresh)
+				port->pps_data.fallback = true;
 			/* Revert data back from any requested PPS updates */
 			port->pps_data.req_out_volt = port->supply_voltage;
 			port->pps_data.req_op_curr = port->current_limit;
@@ -3911,26 +4155,29 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 	case PD_CTRL_ACCEPT:
 		switch (port->state) {
 		case SNK_NEGOTIATE_CAPABILITIES:
-			port->pps_data.active = false;
+			port->pps_data.accepted = false;
+			if (!port->tcpc->internal_psy)
+				port->pps_data.active = false;
 			port->spr_avs_data.active = false;
-			tcpm_set_state(port, SNK_TRANSITION_SINK, 0);
+			tcpm_start_sink_transition(port);
 			break;
 		case SNK_NEGOTIATE_PPS_CAPABILITIES:
-			port->pps_data.active = true;
-			port->pps_data.min_volt = port->pps_data.req_min_volt;
-			port->pps_data.max_volt = port->pps_data.req_max_volt;
-			port->pps_data.max_curr = port->pps_data.req_max_curr;
 			port->req_supply_voltage = port->pps_data.req_out_volt;
 			port->req_current_limit = port->pps_data.req_op_curr;
-			power_supply_changed(port->psy);
-			tcpm_set_state(port, SNK_TRANSITION_SINK, 0);
+			if (port->tcpc->internal_psy) {
+				port->pps_data.accepted = true;
+			} else {
+				tcpm_publish_pps(&port->pps_data);
+				power_supply_changed(port->psy);
+			}
+			tcpm_start_sink_transition(port);
 			break;
 		case SNK_NEGOTIATE_SPR_AVS_CAPABILITIES:
 			port->spr_avs_data.active = true;
 			port->req_supply_voltage = port->spr_avs_data.req_out_volt_mv;
 			port->req_current_limit = port->spr_avs_data.req_op_curr_ma;
 			power_supply_changed(port->psy);
-			tcpm_set_state(port, SNK_TRANSITION_SINK, 0);
+			tcpm_start_sink_transition(port);
 			break;
 		case SOFT_RESET_SEND:
 			if (port->ams == SOFT_RESET_AMS)
@@ -4197,6 +4444,15 @@ static void tcpm_pd_rx_handler(struct kthread_work *work)
 			break;
 		}
 
+		/* The source can win the bus before the queued Request is sent. */
+		if (port->tcpc->internal_psy && port->pwr_role == TYPEC_SINK &&
+		    port->state == AMS_START && port->ams == POWER_NEGOTIATION) {
+			port->upcoming_state = INVALID_STATE;
+			tcpm_ams_finish(port);
+			tcpm_aug_supply_req_complete(port, -EAGAIN);
+			tcpm_set_state(port, SNK_READY, 0);
+		}
+
 		/*
 		 * If both ends believe to be DFP/host, we have a data role
 		 * mismatch.
@@ -4432,6 +4688,75 @@ static int tcpm_pd_check_request(struct tcpm_port *port)
 #define min_power(x, y) min(pdo_max_power(x), pdo_max_power(y))
 #define min_current(x, y) min(pdo_max_current(x), pdo_max_current(y))
 
+/* USB PD 3.2, Table 4.6: iPpsCLMin and iPpsCLStep. */
+#define PPS_MIN_CURRENT_MA	1000
+#define TYPEC_MAX_CURRENT_MA	3000
+
+static u32 tcpm_pps_min_current(const struct tcpm_port *port, u32 mv)
+{
+	u32 ma = DIV_ROUND_UP(port->operating_snk_mw * 1000, mv);
+
+	return max_t(u32, PPS_MIN_CURRENT_MA, roundup(ma, RDO_PROG_CURR_MA_STEP));
+}
+
+static bool tcpm_pps_apdo_overlap(const struct tcpm_port *port, u32 src_pdo,
+				  u32 snk_pdo, u32 *min_mv, u32 *max_mv, u32 *max_ma)
+{
+	u32 lo, hi, ma;
+
+	if (pdo_type(src_pdo) != PDO_TYPE_APDO ||
+	    pdo_apdo_type(src_pdo) != APDO_TYPE_PPS ||
+	    pdo_type(snk_pdo) != PDO_TYPE_APDO ||
+	    pdo_apdo_type(snk_pdo) != APDO_TYPE_PPS)
+		return false;
+
+	lo = max(pdo_pps_apdo_min_voltage(src_pdo),
+		 pdo_pps_apdo_min_voltage(snk_pdo));
+	hi = min(pdo_pps_apdo_max_voltage(src_pdo),
+		 pdo_pps_apdo_max_voltage(snk_pdo));
+	ma = min(pdo_pps_apdo_max_current(src_pdo),
+		 pdo_pps_apdo_max_current(snk_pdo));
+	if (lo > hi || !ma)
+		return false;
+
+	if (port->tcpc->internal_psy) {
+		u32 required_mv;
+
+		/* These single-cell chargers cannot accept VBUS above vSafe5V. */
+		hi = min_t(u32, hi, VSAFE5V);
+		ma = min_t(u32, ma, TYPEC_MAX_CURRENT_MA);
+		if (port->negotiated_rev < PD_REV30 || !lo || lo > hi ||
+		    ma < PPS_MIN_CURRENT_MA || hi * ma / 1000 < port->operating_snk_mw)
+			return false;
+
+		required_mv = DIV_ROUND_UP(port->operating_snk_mw * 1000, ma);
+		lo = max_t(u32, lo, roundup(required_mv, RDO_PROG_VOLT_MV_STEP));
+	}
+
+	if (min_mv)
+		*min_mv = lo;
+	if (max_mv)
+		*max_mv = hi;
+	if (max_ma)
+		*max_ma = ma;
+	return true;
+}
+
+static bool tcpm_has_pps_sink(const struct tcpm_port *port, u32 src_pdo)
+{
+	unsigned int i;
+	u32 mv, ma;
+
+	for (i = 0; i < port->nr_snk_pdo; i++) {
+		if (tcpm_pps_apdo_overlap(port, src_pdo, port->snk_pdo[i],
+					  NULL, &mv, &ma) &&
+		    mv * ma / 1000 >= port->operating_snk_mw)
+			return true;
+	}
+
+	return false;
+}
+
 static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
 			      int *src_pdo)
 {
@@ -4464,7 +4789,8 @@ static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
 			break;
 		case PDO_TYPE_APDO:
 			if (pdo_apdo_type(pdo) == APDO_TYPE_PPS) {
-				port->pps_data.supported = true;
+				if (tcpm_has_pps_sink(port, pdo))
+					port->pps_data.supported = true;
 			} else if (pdo_apdo_type(pdo) == APDO_TYPE_SPR_AVS) {
 				port->spr_avs_data.port_partner_src_status = SPR_AVS_SUPPORTED;
 				port->spr_avs_data.port_partner_src_pdo_index = i;
@@ -4491,8 +4817,14 @@ static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
 			continue;
 		}
 
+		if (port->tcpc->internal_psy &&
+		    (type != PDO_TYPE_FIXED || max_src_mv != VSAFE5V || !src_ma))
+			continue;
+
 		for (j = 0; j < port->nr_snk_pdo; j++) {
 			pdo = port->snk_pdo[j];
+			if (port->tcpc->internal_psy && pdo_type(pdo) != PDO_TYPE_FIXED)
+				continue;
 
 			switch (pdo_type(pdo)) {
 			case PDO_TYPE_FIXED:
@@ -4550,48 +4882,65 @@ static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
 	return ret;
 }
 
-static unsigned int tcpm_pd_select_pps_apdo(struct tcpm_port *port)
+static unsigned int tcpm_pd_select_pps_apdo(struct tcpm_port *port,
+					    struct pd_pps_data *pps)
 {
-	unsigned int i, src_ma, max_temp_mw = 0, max_op_ma, op_mw;
+	const bool managed = port->tcpc->internal_psy;
+	unsigned int i, j, max_temp_mw = 0, op_mw;
 	unsigned int src_pdo = 0;
-	u32 pdo, src;
+	u32 best_lo = 0, best_hi = 0, best_ma = 0, best_mv = 0;
 
 	for (i = 1; i < port->nr_source_caps; ++i) {
-		pdo = port->source_caps[i];
+		u32 pdo = port->source_caps[i];
 
-		switch (pdo_type(pdo)) {
-		case PDO_TYPE_APDO:
-			if (pdo_apdo_type(pdo) != APDO_TYPE_PPS) {
-				tcpm_log(port, "Not PPS APDO (source), ignoring");
-				continue;
-			}
-
-			if (port->pps_data.req_out_volt > pdo_pps_apdo_max_voltage(pdo) ||
-			    port->pps_data.req_out_volt < pdo_pps_apdo_min_voltage(pdo))
-				continue;
-
-			src_ma = pdo_pps_apdo_max_current(pdo);
-			max_op_ma = min(src_ma, port->pps_data.req_op_curr);
-			op_mw = max_op_ma * port->pps_data.req_out_volt / 1000;
-			if (op_mw > max_temp_mw) {
-				src_pdo = i;
-				max_temp_mw = op_mw;
-			}
-			break;
-		default:
+		if (pdo_type(pdo) != PDO_TYPE_APDO) {
 			tcpm_log(port, "Not APDO type (source), ignoring");
 			continue;
+		}
+		if (pdo_apdo_type(pdo) != APDO_TYPE_PPS) {
+			tcpm_log(port, "Not PPS APDO (source), ignoring");
+			continue;
+		}
+
+		for (j = 0; j < port->nr_snk_pdo; ++j) {
+			u32 lo, hi, ma, mv = pps->req_out_volt;
+
+			if (!tcpm_pps_apdo_overlap(port, pdo, port->snk_pdo[j],
+						   &lo, &hi, &ma))
+				continue;
+
+			if (managed) {
+				/* Enter near 5 V. Later updates must fit as requested. */
+				if (!pps->active)
+					mv = clamp(mv, lo, hi);
+				else if (pps->req_op_curr > ma)
+					continue;
+
+				/* Prefer the widest usable current range at this voltage. */
+				op_mw = ma * mv / 1000;
+			} else {
+				op_mw = min(ma, pps->req_op_curr) * mv / 1000;
+			}
+
+			if (!op_mw || mv < lo || mv > hi || mv < best_mv ||
+			    (mv == best_mv && op_mw <= max_temp_mw))
+				continue;
+
+			src_pdo = i;
+			max_temp_mw = op_mw;
+			best_lo = lo;
+			best_hi = hi;
+			best_ma = ma;
+			best_mv = mv;
 		}
 	}
 
 	if (src_pdo) {
-		src = port->source_caps[src_pdo];
-
-		port->pps_data.req_min_volt = pdo_pps_apdo_min_voltage(src);
-		port->pps_data.req_max_volt = pdo_pps_apdo_max_voltage(src);
-		port->pps_data.req_max_curr = pdo_pps_apdo_max_current(src);
-		port->pps_data.req_op_curr = min(port->pps_data.req_max_curr,
-						 port->pps_data.req_op_curr);
+		pps->req_out_volt = best_mv;
+		pps->req_min_volt = best_lo;
+		pps->req_max_volt = best_hi;
+		pps->req_max_curr = best_ma;
+		pps->req_op_curr = min(best_ma, pps->req_op_curr);
 	}
 
 	return src_pdo;
@@ -4716,6 +5065,8 @@ static int tcpm_pd_build_request(struct tcpm_port *port, u32 *rdo)
 		ma = 1000 * mw / mv;
 	} else {
 		ma = min_current(pdo, matching_snk_pdo);
+		if (port->tcpc->internal_psy)
+			ma = min_t(u32, ma, TYPEC_MAX_CURRENT_MA);
 		mw = ma * mv / 1000;
 	}
 
@@ -4791,7 +5142,7 @@ static int tcpm_pd_build_pps_request(struct tcpm_port *port, u32 *rdo)
 	unsigned int out_mv, op_ma, op_mw, max_mv, max_ma, flags;
 	unsigned int src_pdo_index;
 
-	src_pdo_index = tcpm_pd_select_pps_apdo(port);
+	src_pdo_index = tcpm_pd_select_pps_apdo(port, &port->pps_data);
 	if (!src_pdo_index)
 		return -EOPNOTSUPP;
 
@@ -4803,7 +5154,15 @@ static int tcpm_pd_build_pps_request(struct tcpm_port *port, u32 *rdo)
 	flags = RDO_USB_COMM | RDO_NO_SUSPEND;
 
 	op_mw = (op_ma * out_mv) / 1000;
-	if (op_mw < port->operating_snk_mw) {
+	if (port->tcpc->internal_psy) {
+		u32 min_ma = tcpm_pps_min_current(port, out_mv);
+
+		if (!port->pps_data.active)
+			op_ma = max_t(u32, rounddown(op_ma, RDO_PROG_CURR_MA_STEP), min_ma);
+		if (op_ma < min_ma || op_ma > max_ma ||
+		    op_ma % RDO_PROG_CURR_MA_STEP || out_mv % RDO_PROG_VOLT_MV_STEP)
+			return -ERANGE;
+	} else if (op_mw < port->operating_snk_mw) {
 		/*
 		 * Try raising current to meet power needs. If that's not enough
 		 * then try upping the voltage. If that's still not enough
@@ -4908,6 +5267,8 @@ static int tcpm_pd_send_aug_supply_request(struct tcpm_port *port,
 
 	if (type == PD_PPS) {
 		ret = tcpm_pd_build_pps_request(port, &rdo);
+		if (!ret && port->tcpc->internal_psy)
+			ret = tcpm_check_pps_request(port);
 	} else if (type == PD_SPR_AVS) {
 		ret = tcpm_pd_build_spr_avs_request(port, &rdo);
 	} else {
@@ -4935,6 +5296,8 @@ static int tcpm_set_vbus(struct tcpm_port *port, bool enable)
 {
 	int ret;
 
+	if (enable && port->vbus_source_blocked)
+		return -EBUSY;
 	if (enable && port->vbus_charge)
 		return -EINVAL;
 
@@ -4944,7 +5307,10 @@ static int tcpm_set_vbus(struct tcpm_port *port, bool enable)
 	if (ret < 0)
 		return ret;
 
-	port->vbus_source = enable;
+	if (port->vbus_source != enable) {
+		port->vbus_source = enable;
+		power_supply_changed(port->psy);
+	}
 	return 0;
 }
 
@@ -4954,6 +5320,9 @@ static int tcpm_set_charge(struct tcpm_port *port, bool charge)
 
 	if (charge && port->vbus_source)
 		return -EINVAL;
+
+	if (!charge)
+		tcpm_release_sink_contract(port);
 
 	if (charge != port->vbus_charge) {
 		tcpm_log(port, "vbus=%d charge:=%d", port->vbus_source, charge);
@@ -5013,6 +5382,10 @@ static void tcpm_typec_connect(struct tcpm_port *port)
 			port->partner_desc.accessory = TYPEC_ACCESSORY_AUDIO;
 		else
 			port->partner_desc.accessory = TYPEC_ACCESSORY_NONE;
+		if (IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE) &&
+		    port->tcpc->android_dual_role)
+			complete(&port->android_role_attached);
+		tcpm_android_role_changed(port);
 		partner = typec_register_partner(port->typec_port, &port->partner_desc);
 		if (IS_ERR(partner)) {
 			dev_err(port->dev, "Failed to register partner (%ld)\n", PTR_ERR(partner));
@@ -5067,7 +5440,7 @@ static int tcpm_src_attach(struct tcpm_port *port)
 			goto out_disable_mux;
 	}
 
-	port->pd_capable = false;
+	tcpm_set_pd_capable(port, false);
 
 	port->partner = NULL;
 
@@ -5105,6 +5478,7 @@ static void tcpm_typec_disconnect(struct tcpm_port *port)
 			port->partner = NULL;
 		}
 		port->connected = false;
+		tcpm_android_role_changed(port);
 	}
 }
 
@@ -5145,6 +5519,11 @@ static void tcpm_partner_source_caps_reset(struct tcpm_port *port)
 
 static void tcpm_reset_port(struct tcpm_port *port)
 {
+	tcpm_release_sink_contract(port);
+	if (port->tcpc->internal_psy) {
+		port->upcoming_state = INVALID_STATE;
+		port->next_ams = NONE_AMS;
+	}
 	tcpm_enable_auto_vbus_discharge(port, false);
 	port->in_ams = false;
 	port->ams = NONE_AMS;
@@ -5154,7 +5533,7 @@ static void tcpm_reset_port(struct tcpm_port *port)
 	tcpm_unregister_altmodes(port);
 	tcpm_typec_disconnect(port);
 	port->attached = false;
-	port->pd_capable = false;
+	tcpm_set_pd_capable(port, false);
 	port->pps_data.supported = false;
 	tcpm_set_partner_usb_comm_capable(port, false);
 
@@ -5229,7 +5608,7 @@ static int tcpm_snk_attach(struct tcpm_port *port)
 	if (ret < 0)
 		return ret;
 
-	port->pd_capable = false;
+	tcpm_set_pd_capable(port, false);
 
 	port->partner = NULL;
 
@@ -5548,7 +5927,7 @@ static void run_state_machine(struct tcpm_port *port)
 			 */
 			/* port->hard_reset_count = 0; */
 			port->caps_count = 0;
-			port->pd_capable = true;
+			tcpm_set_pd_capable(port, true);
 			tcpm_set_state_cond(port, SRC_SEND_CAPABILITIES_TIMEOUT,
 					    PD_T_SENDER_RESPONSE);
 		}
@@ -5883,11 +6262,14 @@ static void run_state_machine(struct tcpm_port *port)
 				       port->timings.sink_wait_cap_time);
 		break;
 	case SNK_NEGOTIATE_CAPABILITIES:
-		port->pd_capable = true;
+		tcpm_set_pd_capable(port, true);
 		tcpm_set_partner_usb_comm_capable(port,
 						  !!(port->source_caps[0] & PDO_FIXED_USB_COMM));
-		port->hard_reset_count = 0;
+		if (!port->sink_contract_ops)
+			port->hard_reset_count = 0;
 		ret = tcpm_pd_send_request(port);
+		if (!port->registered || port->enter_state != port->state)
+			break;
 		if (ret < 0) {
 			/* Restore back to the original state */
 			tcpm_set_auto_vbus_discharge_threshold(port, TYPEC_PWR_MODE_PD,
@@ -5896,8 +6278,7 @@ static void run_state_machine(struct tcpm_port *port)
 			/* Let the Source send capabilities again. */
 			tcpm_set_state(port, SNK_WAIT_CAPABILITIES, 0);
 		} else {
-			tcpm_set_state_cond(port, hard_reset_state(port),
-					    PD_T_SENDER_RESPONSE);
+			tcpm_set_state(port, hard_reset_state(port), PD_T_SENDER_RESPONSE);
 		}
 		break;
 	case SNK_NEGOTIATE_PPS_CAPABILITIES:
@@ -5905,12 +6286,16 @@ static void run_state_machine(struct tcpm_port *port)
 		ret = tcpm_pd_send_aug_supply_request(port, port->state ==
 						      SNK_NEGOTIATE_PPS_CAPABILITIES ?
 						      PD_PPS : PD_SPR_AVS);
+		if (!port->registered || port->enter_state != port->state)
+			break;
 		if (ret < 0) {
 			/* Restore back to the original state */
 			tcpm_set_auto_vbus_discharge_threshold(port, TYPEC_PWR_MODE_PD,
 							       port->pps_data.active,
 							       port->supply_voltage);
 			port->aug_supply_req_status = ret;
+			if (port->tcpc->internal_psy && port->pps_data.active)
+				port->pps_data.fallback = true;
 			/*
 			 * If this was called due to updates to sink
 			 * capabilities, and pps is no longer valid, we should
@@ -5921,8 +6306,7 @@ static void run_state_machine(struct tcpm_port *port)
 			else
 				tcpm_set_state(port, SNK_READY, 0);
 		} else {
-			tcpm_set_state_cond(port, hard_reset_state(port),
-					    PD_T_SENDER_RESPONSE);
+			tcpm_set_state(port, hard_reset_state(port), PD_T_SENDER_RESPONSE);
 		}
 		break;
 	case SNK_TRANSITION_SINK:
@@ -5963,17 +6347,21 @@ static void run_state_machine(struct tcpm_port *port)
 			 * continue to draw negotiated power without switching
 			 * to standby.
 			 */
-		} else if (port->supply_voltage != port->req_supply_voltage &&
-			   !port->pps_data.active &&
-			   (port->current_limit * port->supply_voltage / 1000 >
-			   PD_P_SNK_STDBY_MW)) {
-			u32 stdby_ma = PD_P_SNK_STDBY_MW * 1000 /
-				port->supply_voltage;
+		} else {
+			if (!(port->tcpc->internal_psy && port->sink_contract_ops) &&
+			    port->supply_voltage != port->req_supply_voltage &&
+			    !port->pps_data.active &&
+			    (port->current_limit * port->supply_voltage / 1000 >
+			     PD_P_SNK_STDBY_MW)) {
+				u32 stdby_ma = PD_P_SNK_STDBY_MW * 1000 /
+					port->supply_voltage;
 
-			tcpm_log(port, "Setting standby current %u mV @ %u mA",
-				 port->supply_voltage, stdby_ma);
-			tcpm_set_current_limit(port, stdby_ma,
-					       port->supply_voltage);
+				tcpm_log(port,
+					 "Setting standby current %u mV @ %u mA",
+					 port->supply_voltage, stdby_ma);
+				tcpm_set_current_limit(port, stdby_ma,
+						       port->supply_voltage);
+			}
 			tcpm_set_state(port, hard_reset_state(port),
 				       PD_T_PS_TRANSITION);
 		}
@@ -5998,6 +6386,15 @@ static void run_state_machine(struct tcpm_port *port)
 		if (port->pd_capable && port->source_caps[0] & PDO_FIXED_DUAL_ROLE)
 			mod_enable_frs_delayed_work(port, 0);
 		tcpm_aug_supply_req_complete(port, port->aug_supply_req_status);
+
+		if (port->tcpc->internal_psy && port->pps_data.active &&
+		    tcpm_sink_connected(port)) {
+			port->pps_data.refresh = false;
+			port->pps_data.deadline = ktime_add_ms(ktime_get_boottime(),
+							       TCPM_PPS_REQUEST_MS);
+			tcpm_arm_pps_timer(port, port->pps_data.fallback ?
+					   PD_T_SINK_REQUEST : TCPM_PPS_REFRESH_MS);
+		}
 
 		if (port->ams != NONE_AMS)
 			tcpm_ams_finish(port);
@@ -6071,6 +6468,8 @@ static void run_state_machine(struct tcpm_port *port)
 		tcpm_ams_start(port, HARD_RESET);
 		break;
 	case HARD_RESET_START:
+		if (port->tcpc->internal_psy)
+			tcpm_aug_supply_req_complete(port, -EPROTO);
 		port->sink_cap_done = false;
 		if (port->tcpc->enable_frs)
 			port->tcpc->enable_frs(port->tcpc, false);
@@ -6182,6 +6581,7 @@ static void run_state_machine(struct tcpm_port *port)
 		tcpm_partner_source_caps_reset(port);
 		tcpm_pd_send_control(port, PD_CTRL_ACCEPT, TCPC_TX_SOP);
 		port->vdm_sm_running = false;
+		/* Soft Reset leaves the contracted VBUS unchanged. */
 		port->explicit_contract = false;
 		tcpm_ams_finish(port);
 		if (port->pwr_role == TYPEC_SOURCE) {
@@ -6776,6 +7176,18 @@ static void _tcpm_cc_change(struct tcpm_port *port, enum typec_cc_status cc1,
 		/* Do nothing, CC change expected */
 		break;
 
+	case HARD_RESET_SEND:
+	case HARD_RESET_START:
+	case SNK_HARD_RESET_SINK_OFF:
+	case SNK_HARD_RESET_WAIT_VBUS:
+		/*
+		 * VBUS drops to vSafe0V during Sink Hard Reset and partner PD
+		 * controllers or TCPCs may transiently glitch CC while cycling
+		 * VBUS. Rely on the bounded SNK_HARD_RESET_WAIT_VBUS timer
+		 * (tSrcRecoverMax + tSrcTurnOn) to transition to SNK_UNATTACHED
+		 * on genuine physical unplug.
+		 */
+		break;
 	case PORT_RESET:
 	case PORT_RESET_WAIT_OFF:
 		/*
@@ -6807,7 +7219,8 @@ static void _tcpm_pd_vbus_on(struct tcpm_port *port)
 
 	switch (port->state) {
 	case SNK_TRANSITION_SINK_VBUS:
-		port->explicit_contract = true;
+		if (!tcpm_commit_sink_contract(port, true))
+			break;
 		tcpm_set_state(port, SNK_READY, 0);
 		break;
 	case SNK_DISCOVERY:
@@ -7612,6 +8025,89 @@ static int tcpm_try_role(struct typec_port *p, int role)
 	return ret;
 }
 
+static int tcpm_start_sink_request(struct tcpm_port *port, bool pps, u32 mv, u32 ma)
+{
+	int ret;
+
+	lockdep_assert_held(&port->lock);
+
+	if (!tcpm_sink_connected(port))
+		return -ENOTCONN;
+
+	/* Do not replace a queued AMS or preempt a VDM in flight. */
+	if (port->state != SNK_READY || port->vdm_sm_running ||
+	    port->ams != NONE_AMS || port->next_ams != NONE_AMS ||
+	    port->upcoming_state != INVALID_STATE || port->queued_message != PD_MSG_NONE ||
+	    port->aug_supply_req_pending)
+		return -EAGAIN;
+
+	if (pps && port->pps_data.fallback)
+		return -EAGAIN;
+
+	if (pps && (!port->pps_data.supported || !port->sink_contract_ops ||
+		    !port->sink_contract_ops->check || !port->sink_contract_ops->prepare))
+		return -EOPNOTSUPP;
+
+	port->upcoming_state = pps ? SNK_NEGOTIATE_PPS_CAPABILITIES :
+				     SNK_NEGOTIATE_CAPABILITIES;
+	ret = tcpm_ams_start(port, POWER_NEGOTIATION);
+	if (ret)
+		return ret;
+
+	if (pps) {
+		port->pps_data.req_out_volt = mv;
+		port->pps_data.req_op_curr = ma;
+	}
+	return 0;
+}
+
+static void tcpm_pps_timer(struct alarm *alarm, ktime_t now)
+{
+	struct tcpm_port *port = container_of(alarm, struct tcpm_port, pps_timer);
+
+	pm_wakeup_event(port->dev, PD_T_TCPC_TX_TIMEOUT + PD_T_SENDER_RESPONSE +
+			PD_T_PS_TRANSITION);
+	kthread_queue_work(port->wq, &port->pps_work);
+}
+
+static void tcpm_pps_work(struct kthread_work *work)
+{
+	struct tcpm_port *port = container_of(work, struct tcpm_port, pps_work);
+	struct pd_pps_data *pps = &port->pps_data;
+	ktime_t now;
+	int ret;
+
+	guard(mutex)(&port->lock);
+	now = ktime_get_boottime();
+	/* A newer contract may have superseded this queued alarm. */
+	if (!tcpm_sink_connected(port) || !pps->active || port->state != SNK_READY ||
+	    ktime_before(now, alarm_get_expires(&port->pps_timer)))
+		return;
+
+	if (!ktime_before(now, pps->deadline)) {
+		tcpm_set_state(port, hard_reset_state(port), 0);
+		return;
+	}
+
+	ret = tcpm_start_sink_request(port, !pps->fallback, port->supply_voltage,
+				      port->current_limit);
+	if (!ret) {
+		pps->refresh = !pps->fallback;
+		return;
+	}
+
+	if (ret != -EAGAIN)
+		pps->fallback = true;
+	tcpm_arm_pps_timer(port, PD_T_SINK_REQUEST);
+}
+
+static bool tcpm_snk_ready_for_aug_req(const struct tcpm_port *port)
+{
+	return port->state == SNK_READY && !port->vdm_sm_running &&
+	       (!port->explicit_contract ||
+		port->vdm_discovery_state == VDM_DISCOVERY_COMPLETE);
+}
+
 static int tcpm_aug_set_op_curr(struct tcpm_port *port, u16 req_op_curr_ma)
 {
 	unsigned int target_mw;
@@ -7637,7 +8133,7 @@ static int tcpm_aug_set_op_curr(struct tcpm_port *port, u16 req_op_curr_ma)
 		goto port_unlock;
 	}
 
-	if (port->state != SNK_READY) {
+	if (!tcpm_snk_ready_for_aug_req(port)) {
 		ret = -EAGAIN;
 		goto port_unlock;
 	}
@@ -7700,7 +8196,7 @@ static int tcpm_aug_set_out_volt(struct tcpm_port *port, u16 req_out_volt_mv)
 		goto port_unlock;
 	}
 
-	if (port->state != SNK_READY) {
+	if (!tcpm_snk_ready_for_aug_req(port)) {
 		ret = -EAGAIN;
 		goto port_unlock;
 	}
@@ -7757,7 +8253,7 @@ static int tcpm_pps_activate(struct tcpm_port *port, bool activate)
 	if (!port->pps_data.active && !activate)
 		goto port_unlock;
 
-	if (port->state != SNK_READY) {
+	if (!tcpm_snk_ready_for_aug_req(port)) {
 		ret = -EAGAIN;
 		goto port_unlock;
 	}
@@ -7910,31 +8406,299 @@ static void tcpm_init(struct tcpm_port *port)
 	tcpm_set_state(port, PORT_RESET, 0);
 }
 
-static int tcpm_port_type_set(struct typec_port *p, enum typec_port_type type)
+static void tcpm_set_port_type(struct tcpm_port *port, enum typec_port_type type)
 {
-	struct tcpm_port *port = typec_get_drvdata(p);
+	lockdep_assert_held(&port->lock);
 
-	mutex_lock(&port->lock);
+	if (port->vbus_source_blocked)
+		type = TYPEC_PORT_SNK;
 	if (type == port->port_type)
-		goto port_unlock;
+		return;
 
 	port->port_type = type;
 
 	if (!port->connected) {
 		tcpm_set_state(port, PORT_RESET, 0);
 	} else if (type == TYPEC_PORT_SNK) {
-		if (!(port->pwr_role == TYPEC_SINK &&
-		      port->data_role == TYPEC_DEVICE))
+		if (port->pwr_role != TYPEC_SINK ||
+		    (!port->vbus_source_blocked && port->data_role != TYPEC_DEVICE))
 			tcpm_set_state(port, PORT_RESET, 0);
 	} else if (type == TYPEC_PORT_SRC) {
 		if (!(port->pwr_role == TYPEC_SOURCE &&
 		      port->data_role == TYPEC_HOST))
 			tcpm_set_state(port, PORT_RESET, 0);
 	}
+}
 
-port_unlock:
-	mutex_unlock(&port->lock);
+static int tcpm_port_type_set(struct typec_port *p, enum typec_port_type type)
+{
+	struct tcpm_port *port = typec_get_drvdata(p);
+	bool android = IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE) &&
+		       port->tcpc->android_dual_role;
+	int ret = 0;
+
+	if (android)
+		mutex_lock(&port->swap_lock);
+	scoped_guard(mutex, &port->lock) {
+		if (port->vbus_source_blocked && type != TYPEC_PORT_SNK)
+			ret = -EBUSY;
+		else
+			tcpm_set_port_type(port, type);
+	}
+	if (android)
+		mutex_unlock(&port->swap_lock);
+	return ret;
+}
+
+/* Older Android HALs discover dual-role ports through this class. */
+#define TCPM_ANDROID_MODE_TIMEOUT_MS 2000
+
+static bool tcpm_android_port_connected(struct tcpm_port *port)
+{
+	return port->connected && port->partner_desc.accessory == TYPEC_ACCESSORY_NONE;
+}
+
+static const char *tcpm_android_mode(struct tcpm_port *port)
+{
+	if (!tcpm_android_port_connected(port))
+		return "none";
+	return port->data_role == TYPEC_HOST ? "dfp" : "ufp";
+}
+
+static const char *tcpm_android_power_role(struct tcpm_port *port)
+{
+	if (!tcpm_android_port_connected(port))
+		return "none";
+	return port->pwr_role == TYPEC_SOURCE ? "source" : "sink";
+}
+
+static const char *tcpm_android_data_role(struct tcpm_port *port)
+{
+	if (!tcpm_android_port_connected(port))
+		return "none";
+	return port->data_role == TYPEC_HOST ? "host" : "device";
+}
+
+static ssize_t supported_modes_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "ufp dfp\n");
+}
+static DEVICE_ATTR_RO(supported_modes);
+
+static ssize_t mode_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	struct tcpm_port *port = dev_get_drvdata(dev);
+
+	guard(mutex)(&port->lock);
+	return sysfs_emit(buf, "%s\n", tcpm_android_mode(port));
+}
+
+static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct tcpm_port *port = dev_get_drvdata(dev);
+	enum typec_port_type target, saved;
+	enum typec_data_role data;
+	enum typec_role power;
+	bool attached;
+
+	if (sysfs_streq(buf, "dfp")) {
+		target = TYPEC_PORT_SRC;
+		data = TYPEC_HOST;
+		power = TYPEC_SOURCE;
+	} else if (sysfs_streq(buf, "ufp")) {
+		target = TYPEC_PORT_SNK;
+		data = TYPEC_DEVICE;
+		power = TYPEC_SINK;
+	} else {
+		return -EINVAL;
+	}
+
+	guard(mutex)(&port->swap_lock);
+	scoped_guard(mutex, &port->lock) {
+		if (target == TYPEC_PORT_SRC && port->vbus_source_blocked)
+			return -EBUSY;
+		if (tcpm_android_port_connected(port) && port->pwr_role == power &&
+		    port->data_role == data)
+			return count;
+
+		/* Type-C mode changes use CC re-attachment, not PD role swaps. */
+		saved = port->vbus_source_blocked ? port->typec_caps.type :
+			port->port_type;
+		reinit_completion(&port->android_role_attached);
+		port->port_type = target;
+		tcpm_set_state(port, PORT_RESET, 0);
+	}
+
+	attached = wait_for_completion_timeout(&port->android_role_attached,
+					       msecs_to_jiffies(TCPM_ANDROID_MODE_TIMEOUT_MS));
+	guard(mutex)(&port->lock);
+	tcpm_set_port_type(port, saved);
+	if (!attached)
+		return -ETIMEDOUT;
+	if (!tcpm_android_port_connected(port) || port->pwr_role != power ||
+	    port->data_role != data)
+		return -EPROTO;
+	return count;
+}
+static DEVICE_ATTR_RW(mode);
+
+static ssize_t power_role_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	struct tcpm_port *port = dev_get_drvdata(dev);
+
+	guard(mutex)(&port->lock);
+	return sysfs_emit(buf, "%s\n", tcpm_android_power_role(port));
+}
+
+static ssize_t power_role_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct tcpm_port *port = dev_get_drvdata(dev);
+	enum typec_role role;
+	int ret;
+
+	if (sysfs_streq(buf, "source"))
+		role = TYPEC_SOURCE;
+	else if (sysfs_streq(buf, "sink"))
+		role = TYPEC_SINK;
+	else
+		return -EINVAL;
+
+	ret = tcpm_pr_set(port->typec_port, role);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&port->lock);
+	if (!tcpm_android_port_connected(port) || port->pwr_role != role)
+		return -EPROTO;
+	return count;
+}
+static DEVICE_ATTR_RW(power_role);
+
+static ssize_t data_role_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct tcpm_port *port = dev_get_drvdata(dev);
+
+	guard(mutex)(&port->lock);
+	return sysfs_emit(buf, "%s\n", tcpm_android_data_role(port));
+}
+
+static ssize_t data_role_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct tcpm_port *port = dev_get_drvdata(dev);
+	enum typec_data_role role;
+	int ret;
+
+	if (sysfs_streq(buf, "host"))
+		role = TYPEC_HOST;
+	else if (sysfs_streq(buf, "device"))
+		role = TYPEC_DEVICE;
+	else
+		return -EINVAL;
+
+	ret = tcpm_dr_set(port->typec_port, role);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&port->lock);
+	if (!tcpm_android_port_connected(port) || port->data_role != role)
+		return -EPROTO;
+	return count;
+}
+static DEVICE_ATTR_RW(data_role);
+
+static struct attribute *tcpm_android_role_attrs[] = {
+	&dev_attr_supported_modes.attr,
+	&dev_attr_mode.attr,
+	&dev_attr_power_role.attr,
+	&dev_attr_data_role.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(tcpm_android_role);
+
+static int tcpm_android_role_uevent(const struct device *dev,
+				    struct kobj_uevent_env *env)
+{
+	struct tcpm_port *port = dev_get_drvdata(dev);
+	int ret;
+
+	guard(mutex)(&port->lock);
+	ret = add_uevent_var(env, "DUAL_ROLE_NAME=%s", dev_name(dev));
+	if (!ret)
+		ret = add_uevent_var(env, "DUAL_ROLE_SUPPORTED_MODES=ufp dfp");
+	if (!ret)
+		ret = add_uevent_var(env, "DUAL_ROLE_MODE=%s", tcpm_android_mode(port));
+	if (!ret)
+		ret = add_uevent_var(env, "DUAL_ROLE_POWER_ROLE=%s",
+				     tcpm_android_power_role(port));
+	if (!ret)
+		ret = add_uevent_var(env, "DUAL_ROLE_DATA_ROLE=%s",
+				     tcpm_android_data_role(port));
+	return ret;
+}
+
+static const struct class tcpm_android_role_class = {
+	.name = "dual_role_usb",
+	.dev_groups = tcpm_android_role_groups,
+	.dev_uevent = tcpm_android_role_uevent,
+};
+
+static void tcpm_android_role_work(struct work_struct *work)
+{
+	struct tcpm_port *port = container_of(work, struct tcpm_port, android_role_work);
+	struct device *dev;
+
+	scoped_guard(mutex, &port->lock)
+		dev = port->android_role_dev;
+	if (dev)
+		kobject_uevent(&dev->kobj, KOBJ_CHANGE);
+}
+
+static int tcpm_android_role_register(struct tcpm_port *port)
+{
+	struct device *dev;
+
+	if (!IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE) ||
+	    !port->tcpc->android_dual_role)
+		return 0;
+	if (port->typec_caps.type != TYPEC_PORT_DRP ||
+	    port->typec_caps.data != TYPEC_PORT_DRD)
+		return -EINVAL;
+
+	INIT_WORK(&port->android_role_work, tcpm_android_role_work);
+	dev = device_create(&tcpm_android_role_class, port->dev, 0, port,
+			    "otg_default");
+	if (IS_ERR(dev))
+		return PTR_ERR(dev);
+
+	guard(mutex)(&port->lock);
+	port->android_role_dev = dev;
+	tcpm_android_role_changed(port);
 	return 0;
+}
+
+static void tcpm_android_role_unregister(struct tcpm_port *port)
+{
+	struct device *dev;
+
+	if (!IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE) ||
+	    !port->tcpc->android_dual_role)
+		return;
+
+	scoped_guard(mutex, &port->lock) {
+		dev = port->android_role_dev;
+		port->android_role_dev = NULL;
+	}
+	if (dev) {
+		cancel_work_sync(&port->android_role_work);
+		device_unregister(dev);
+	}
 }
 
 static struct pd_data *tcpm_find_pd_data(struct tcpm_port *port, struct usb_power_delivery *pd)
@@ -8533,15 +9297,9 @@ static void tcpm_fw_get_pd_revision(struct tcpm_port *port, struct fwnode_handle
 }
 
 /* Power Supply access to expose source power information */
-enum tcpm_psy_online_states {
-	TCPM_PSY_OFFLINE = 0,
-	TCPM_PSY_FIXED_ONLINE,
-	TCPM_PSY_PPS_ONLINE,
-	TCPM_PSY_SPR_AVS_ONLINE,
-};
-
 static enum power_supply_property tcpm_psy_props[] = {
 	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_PD_ACTIVE,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_VOLTAGE_MIN,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX,
@@ -8654,6 +9412,15 @@ static int tcpm_psy_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_USB_TYPE:
 		val->intval = port->usb_type;
 		break;
+	case POWER_SUPPLY_PROP_PD_ACTIVE:
+		if (!READ_ONCE(port->pd_capable))
+			val->intval = POWER_SUPPLY_PD_INACTIVE;
+		else if (READ_ONCE(port->pwr_role) == TYPEC_SINK &&
+			 READ_ONCE(port->pps_data.supported))
+			val->intval = POWER_SUPPLY_PD_PPS_ACTIVE;
+		else
+			val->intval = POWER_SUPPLY_PD_ACTIVE;
+		break;
 	case POWER_SUPPLY_PROP_ONLINE:
 		ret = tcpm_psy_get_online(port, val);
 		break;
@@ -8727,6 +9494,89 @@ static int tcpm_psy_set_online(struct tcpm_port *port,
 	return ret;
 }
 
+static int tcpm_internal_psy_set_prop(struct tcpm_port *port,
+				      enum power_supply_property psp, int value)
+{
+	bool pps = true;
+	u32 mv, ma;
+	int ret;
+
+	guard(mutex)(&port->swap_lock);
+	scoped_guard(mutex, &port->lock) {
+		if (!tcpm_sink_connected(port))
+			return -ENOTCONN;
+
+		mv = port->supply_voltage;
+		ma = port->current_limit;
+		switch (psp) {
+		case POWER_SUPPLY_PROP_ONLINE:
+			if (value != TCPM_PSY_FIXED_ONLINE && value != TCPM_PSY_PPS_ONLINE)
+				return -EINVAL;
+			pps = value == TCPM_PSY_PPS_ONLINE;
+			if (port->state == SNK_READY && pps == port->pps_data.active)
+				return pps && port->pps_data.fallback ? -EAGAIN : 0;
+			break;
+		case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+			if (!port->pps_data.active)
+				return -EOPNOTSUPP;
+			if (value <= 0 || value > VSAFE5V * 1000)
+				return -ERANGE;
+			mv = rounddown(value / 1000, RDO_PROG_VOLT_MV_STEP);
+			break;
+		case POWER_SUPPLY_PROP_CURRENT_NOW:
+			if (!port->pps_data.active)
+				return -EOPNOTSUPP;
+			if (value < PPS_MIN_CURRENT_MA * 1000 ||
+			    value > TYPEC_MAX_CURRENT_MA * 1000)
+				return -ERANGE;
+			ma = rounddown(value / 1000, RDO_PROG_CURR_MA_STEP);
+			break;
+		default:
+			return -EINVAL;
+		}
+
+		if (pps && port->pps_data.active) {
+			struct pd_pps_data target = {
+				.active = true,
+				.req_out_volt = mv,
+				.req_op_curr = ma,
+			};
+
+			/* A local refusal must not postpone the next PPS refresh. */
+			if (mv * ma / 1000 < port->operating_snk_mw ||
+			    !tcpm_pd_select_pps_apdo(port, &target))
+				return -ERANGE;
+
+			if (port->state == SNK_READY && !port->pps_data.fallback &&
+			    mv == port->supply_voltage && ma == port->current_limit)
+				return 0;
+		}
+
+		ret = tcpm_start_sink_request(port, pps, mv, ma);
+		if (ret)
+			return ret;
+
+		reinit_completion(&port->aug_supply_req_complete);
+		port->sink_wants_pps = pps;
+		/* Only PS_RDY for the requested mode changes this to success. */
+		port->aug_supply_req_status = -EAGAIN;
+		port->aug_supply_req_pending = true;
+	}
+
+	wait_for_completion_timeout(&port->aug_supply_req_complete,
+				    msecs_to_jiffies(PD_AUG_PSY_CTRL_TIMEOUT));
+
+	guard(mutex)(&port->lock);
+	if (port->aug_supply_req_pending) {
+		port->aug_supply_req_pending = false;
+		if (port->registered && port->attached)
+			tcpm_set_state(port, hard_reset_state(port), 0);
+		return -ETIMEDOUT;
+	}
+
+	return port->aug_supply_req_status;
+}
+
 static int tcpm_psy_set_prop(struct power_supply *psy,
 			     enum power_supply_property psp,
 			     const union power_supply_propval *val)
@@ -8740,6 +9590,9 @@ static int tcpm_psy_set_prop(struct power_supply *psy,
 	 */
 	if (!port->pd_supported)
 		return -EOPNOTSUPP;
+
+	if (port->tcpc->internal_psy)
+		return tcpm_internal_psy_set_prop(port, psp, val->intval);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
@@ -8774,6 +9627,106 @@ static int tcpm_psy_prop_writeable(struct power_supply *psy,
 
 static const char *tcpm_psy_name_prefix = "tcpm-source-psy-";
 
+/**
+ * tcpm_set_vbus_source_blocked - Keep a dual-role port from sourcing VBUS
+ * @supplier: TCPM power supply linked as a supplier of the caller
+ * @blocked: inhibit sourcing until the board clears the restriction
+ *
+ * A board may restrict sourcing for thermal or policy reasons. Keep any
+ * active sink and its data role. Restore the firmware port mode on release.
+ * The caller must not hold a lock used by the TCPM sink contract callbacks.
+ * Ports with autonomous fast role swap do not support this restriction.
+ *
+ * Return: 0 on success or a negative errno.
+ */
+int tcpm_set_vbus_source_blocked(struct power_supply *supplier, bool blocked)
+{
+	struct tcpm_port *port;
+
+	if (!supplier || supplier->desc->get_property != tcpm_psy_get_prop)
+		return -EINVAL;
+
+	port = power_supply_get_drvdata(supplier);
+	guard(mutex)(&port->lock);
+	if (!port->registered)
+		return -ESHUTDOWN;
+	if (port->typec_caps.type != TYPEC_PORT_DRP || port->tcpc->enable_frs)
+		return -EOPNOTSUPP;
+
+	if (port->vbus_source_blocked != blocked) {
+		port->vbus_source_blocked = blocked;
+		tcpm_set_port_type(port, blocked ? TYPEC_PORT_SNK :
+				   port->typec_caps.type);
+		if (blocked && port->ams == POWER_ROLE_SWAP)
+			tcpm_set_state(port, PORT_RESET, 0);
+	}
+
+	return blocked ? tcpm_set_vbus(port, false) : 0;
+}
+EXPORT_SYMBOL_GPL(tcpm_set_vbus_source_blocked);
+
+static void tcpm_unregister_sink_contract(void *data)
+{
+	struct tcpm_port *port = data;
+
+	guard(mutex)(&port->lock);
+	if (port->tcpc->internal_psy && port->registered && port->attached &&
+	    (port->pps_data.active || port->pps_data.accepted ||
+	     port->state == SNK_NEGOTIATE_PPS_CAPABILITIES))
+		tcpm_set_state(port, hard_reset_state(port), 0);
+
+	tcpm_release_sink_contract(port);
+	port->sink_contract_ops = NULL;
+	port->sink_contract_data = NULL;
+}
+
+/**
+ * devm_tcpm_register_sink_contract_ops - Register sink contract transition ops
+ * @dev: charger consuming the port power supply
+ * @supplier: TCPM power supply linked as a supplier of @dev
+ * @ops: check, prepare, apply, and release callbacks for sink contracts
+ * @data: context for @ops
+ *
+ * TCPM serializes @ops with role and policy changes. Callbacks may sleep and
+ * must not reenter the port's policy engine. The supplier must outlive the
+ * registration.
+ *
+ * Return: 0 on success or a negative errno.
+ */
+int devm_tcpm_register_sink_contract_ops(struct device *dev,
+					 struct power_supply *supplier,
+					 const struct tcpm_sink_contract_ops *ops,
+					 void *data)
+{
+	struct tcpm_port *port;
+	int ret;
+
+	if (!supplier || supplier->desc->get_property != tcpm_psy_get_prop ||
+	    !ops || !ops->apply || !ops->release)
+		return -EINVAL;
+
+	port = power_supply_get_drvdata(supplier);
+	guard(mutex)(&port->lock);
+	if (!port->registered)
+		return -EPROBE_DEFER;
+	if (port->sink_contract_ops)
+		return -EBUSY;
+
+	ret = devm_add_action(dev, tcpm_unregister_sink_contract, port);
+	if (ret)
+		return ret;
+
+	port->sink_contract_ops = ops;
+	port->sink_contract_data = data;
+	if (port->pwr_role == TYPEC_SINK && port->explicit_contract &&
+	    port->vbus_charge && port->vbus_present &&
+	    port->state != SNK_TRANSITION_SINK && port->state != SNK_TRANSITION_SINK_VBUS)
+		tcpm_apply_sink_contract(port);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(devm_tcpm_register_sink_contract_ops);
+
 static int devm_tcpm_psy_register(struct tcpm_port *port)
 {
 	struct power_supply_config psy_cfg = {};
@@ -8784,6 +9737,8 @@ static int devm_tcpm_psy_register(struct tcpm_port *port)
 
 	psy_cfg.drv_data = port;
 	psy_cfg.fwnode = dev_fwnode(port->dev);
+	psy_cfg.internal = port->tcpc->internal_psy;
+	psy_cfg.no_wakeup_source = port->tcpc->internal_psy;
 	psy_name = devm_kzalloc(port->dev, psy_name_len, GFP_KERNEL);
 	if (!psy_name)
 		return -ENOMEM;
@@ -8791,7 +9746,8 @@ static int devm_tcpm_psy_register(struct tcpm_port *port)
 	snprintf(psy_name, psy_name_len, "%s%s", tcpm_psy_name_prefix,
 		 port_dev_name);
 	port->psy_desc.name = psy_name;
-	port->psy_desc.type = POWER_SUPPLY_TYPE_USB;
+	port->psy_desc.type = port->tcpc->internal_psy ?
+			      POWER_SUPPLY_TYPE_UNKNOWN : POWER_SUPPLY_TYPE_USB;
 	port->psy_desc.usb_types = BIT(POWER_SUPPLY_USB_TYPE_C)  |
 				   BIT(POWER_SUPPLY_USB_TYPE_PD) |
 				   BIT(POWER_SUPPLY_USB_TYPE_PD_PPS) |
@@ -8801,7 +9757,8 @@ static int devm_tcpm_psy_register(struct tcpm_port *port)
 	port->psy_desc.num_properties = ARRAY_SIZE(tcpm_psy_props);
 	port->psy_desc.get_property = tcpm_psy_get_prop;
 	port->psy_desc.set_property = tcpm_psy_set_prop;
-	port->psy_desc.property_is_writeable = tcpm_psy_prop_writeable;
+	if (!port->tcpc->internal_psy)
+		port->psy_desc.property_is_writeable = tcpm_psy_prop_writeable;
 
 	port->usb_type = POWER_SUPPLY_USB_TYPE_C;
 
@@ -8878,6 +9835,10 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 	kthread_init_work(&port->event_work, tcpm_pd_event_handler);
 	kthread_init_work(&port->enable_frs, tcpm_enable_frs_work);
 	kthread_init_work(&port->vdm_discovery_work, tcpm_vdm_discovery_work);
+	if (tcpc->internal_psy) {
+		kthread_init_work(&port->pps_work, tcpm_pps_work);
+		alarm_init(&port->pps_timer, ALARM_BOOTTIME, tcpm_pps_timer);
+	}
 	hrtimer_setup(&port->state_machine_timer, state_machine_timer_handler, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL);
 	hrtimer_setup(&port->vdm_state_machine_timer, vdm_state_machine_timer_handler,
@@ -8891,6 +9852,9 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 
 	init_completion(&port->tx_complete);
 	init_completion(&port->swap_complete);
+	if (IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE) &&
+	    tcpc->android_dual_role)
+		init_completion(&port->android_role_attached);
 	init_completion(&port->aug_supply_req_complete);
 	tcpm_debugfs_init(port);
 
@@ -8958,6 +9922,12 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 	tcpm_init(port);
 	mutex_unlock(&port->lock);
 
+	err = tcpm_android_role_register(port);
+	if (err) {
+		tcpm_unregister_port(port);
+		return ERR_PTR(err);
+	}
+
 	tcpm_log(port, "%s: registered", dev_name(dev));
 	return port;
 
@@ -8976,7 +9946,16 @@ void tcpm_unregister_port(struct tcpm_port *port)
 {
 	int i;
 
-	port->registered = false;
+	tcpm_android_role_unregister(port);
+	if (port->tcpc->internal_psy) {
+		guard(mutex)(&port->lock);
+		port->registered = false;
+		alarm_cancel(&port->pps_timer);
+		tcpm_swap_complete(port, -ENOTCONN);
+		tcpm_aug_supply_req_complete(port, -ENOTCONN);
+	} else {
+		port->registered = false;
+	}
 	kthread_destroy_worker(port->wq);
 	port->wq = NULL;
 
@@ -8986,7 +9965,14 @@ void tcpm_unregister_port(struct tcpm_port *port)
 	hrtimer_cancel(&port->state_machine_timer);
 
 	power_supply_put_system_batteries(port->fixed_batt, port->fixed_batt_cnt);
-	tcpm_reset_port(port);
+	if (port->tcpc->internal_psy) {
+		/* Drain the requester before releasing the charger's callbacks. */
+		guard(mutex)(&port->swap_lock);
+		guard(mutex)(&port->lock);
+		tcpm_reset_port(port);
+	} else {
+		tcpm_reset_port(port);
+	}
 
 	tcpm_port_unregister_pd(port);
 
@@ -8997,6 +9983,21 @@ void tcpm_unregister_port(struct tcpm_port *port)
 	tcpm_debugfs_exit(port);
 }
 EXPORT_SYMBOL_GPL(tcpm_unregister_port);
+
+static int __init tcpm_android_role_init(void)
+{
+	if (IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE))
+		return class_register(&tcpm_android_role_class);
+	return 0;
+}
+subsys_initcall(tcpm_android_role_init);
+
+static void __exit tcpm_android_role_exit(void)
+{
+	if (IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE))
+		class_unregister(&tcpm_android_role_class);
+}
+module_exit(tcpm_android_role_exit);
 
 MODULE_AUTHOR("Guenter Roeck <groeck@chromium.org>");
 MODULE_DESCRIPTION("USB Type-C Port Manager");
