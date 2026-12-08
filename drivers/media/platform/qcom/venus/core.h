@@ -10,6 +10,7 @@
 #include <linux/bitops.h>
 #include <linux/dma-mapping.h>
 #include <linux/list.h>
+#include <linux/spinlock.h>
 #include <media/videobuf2-v4l2.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -24,9 +25,10 @@
 #define VDBGH	"VenusHigh: "
 #define VDBGFW	"VenusFW  : "
 
-#define VIDC_CLKS_NUM_MAX		4
+#define VIDC_CLKS_NUM_MAX		5
 #define VIDC_VCODEC_CLKS_NUM_MAX	2
-#define VIDC_RESETS_NUM_MAX		2
+#define VIDC_RESETS_NUM_MAX		4
+#define VIDC_IRIS1_LLCC_SLICES		2
 #define VIDC_MAX_HIER_CODING_LAYER 6
 
 #define VENUS_MAX_FPS			240
@@ -107,6 +109,7 @@ struct venus_resources {
 	u32 cp_size;
 	u32 cp_nonpixel_start;
 	u32 cp_nonpixel_size;
+	unsigned int max_secure_sessions;
 	const char *fwname;
 	const char *enc_nodename;
 	const char *dec_nodename;
@@ -155,6 +158,7 @@ struct venus_format {
  * @vcodec1_clks: an array of vcodec1 struct clk pointers
  * @video_path: an interconnect handle to video to/from memory path
  * @cpucfg_path: an interconnect handle to cpu configuration path
+ * @firmware_path: interconnect path from the Iris 1 controller to memory
  * @pmdomains:	a pointer to a list of pmdomains
  * @opp_pmdomain: an OPP power-domain
  * @resets: an array of reset signals
@@ -167,9 +171,16 @@ struct venus_format {
  * @dev_enc:	convenience struct device pointer for encoder device
  * @use_tz:	a flag that suggests presence of trustzone
  * @fw:		structure of firmware parameters
+ * @fw_lock: serializes the first firmware load
+ * @fw_loaded: the firmware and HFI have been initialized
+ * @msm_vidc: expose the OnePlus SM8150 Android V4L2 interface
  * @lock:	a lock for this strucure
  * @instances:	a list_head of all instances
  * @insts_count:	num of instances
+ * @secure_count:	number of protected decoder sessions
+ * @secure_lock:	protects retired mappings and the firmware generation
+ * @secure_generation:	generation of protected DMA mappings
+ * @secure_retired:	mappings held until the firmware stops
  * @state:	the state of the venus core
  * @done:	a completion for sync HFI operations
  * @error:	an error returned during last HFI sync operations
@@ -194,6 +205,12 @@ struct venus_format {
  * @ocs:	OF changeset pointer
  * @hwmode_dev:	a flag indicating that HW_CTRL_TRIGGER is used in clock driver
  * @iova_state: a pointer to an array of dma_iova_state entries reserved for restricted IOVA region
+ * @iris1_domains: runtime PM references held by the Iris 1 parent
+ * @iris1_clocks: enabled Iris 1 clock groups
+ * @iris1_hwmode: domains controlled by firmware
+ * @iris1_llcc: system cache slice descriptors
+ * @iris1_llcc_active: system cache slices with an active vote
+ * @iris1_irq_enabled: IRQ enabled by runtime PM
  */
 struct venus_core {
 	void __iomem *base;
@@ -211,6 +228,7 @@ struct venus_core {
 	struct clk *vcodec1_clks[VIDC_VCODEC_CLKS_NUM_MAX];
 	struct icc_path *video_path;
 	struct icc_path *cpucfg_path;
+	struct icc_path *firmware_path;
 	struct dev_pm_domain_list *pmdomains;
 	struct dev_pm_domain_list *opp_pmdomain;
 	struct reset_control *resets[VIDC_RESETS_NUM_MAX];
@@ -229,9 +247,16 @@ struct venus_core {
 		phys_addr_t mem_phys;
 		size_t mem_size;
 	} fw;
+	struct mutex fw_lock;
+	bool fw_loaded;
+	bool msm_vidc;
 	struct mutex lock;
 	struct list_head instances;
 	atomic_t insts_count;
+	atomic_t secure_count;
+	spinlock_t secure_lock;
+	unsigned long secure_generation;
+	struct list_head secure_retired;
 	unsigned int state;
 	struct completion done;
 	unsigned int error;
@@ -256,9 +281,16 @@ struct venus_core {
 	struct of_changeset *ocs;
 	bool hwmode_dev;
 	struct dma_iova_state *iova_state;
+	unsigned int iris1_domains;
+	unsigned int iris1_clocks;
+	unsigned int iris1_hwmode;
+	struct llcc_slice_desc *iris1_llcc[VIDC_IRIS1_LLCC_SLICES];
+	unsigned int iris1_llcc_active;
+	bool iris1_irq_enabled;
 };
 
 struct vdec_controls {
+	bool msm_split_output;
 	u32 post_loop_deb_mode;
 	u32 profile;
 	u32 level;
@@ -268,6 +300,19 @@ struct vdec_controls {
 };
 
 struct venc_controls {
+	struct hfi_video_signal_metadata msm_signal;
+	u32 msm_idr_period;
+	u32 msm_rate_control;
+	u32 msm_nal_format;
+	u32 msm_hevc_tier_level;
+	u32 msm_rotation;
+	u32 msm_hier_b_layers;
+	u32 msm_hybrid_hierp;
+	u32 msm_max_hierp_layers;
+	u32 msm_blur_width;
+	u32 msm_blur_height;
+	bool msm_vui_timing;
+	bool msm_bitrate_savings;
 	u16 gop_size;
 	u32 num_p_frames;
 	u32 num_b_frames;
@@ -351,10 +396,16 @@ struct venus_buffer {
 	struct list_head reg_list;
 	u32 flags;
 	struct list_head ref_list;
+	bool in_fw;
+	bool dmabuf_map_synced;
+	struct v4l2_rect crop;
+	u32 width;
+	u32 height;
 };
 
 struct clock_data {
 	u32 core_id;
+	u32 work_route;
 	unsigned long freq;
 	unsigned long vpp_freq;
 	unsigned long vsp_freq;
@@ -404,6 +455,7 @@ enum venus_inst_modes {
  * @dpbbufs:	a list of decoded picture buffers
  * @internalbufs:	a list of internal bufferes
  * @registeredbufs:	a list of registered capture bufferes
+ * @registeredbufs_lock:	protects buffer registration and reference release
  * @delayed_process:	a list of delayed buffers
  * @delayed_process_work:	a work_struct for process delayed buffers
  * @nonblock:		nonblocking flag
@@ -427,6 +479,10 @@ enum venus_inst_modes {
  * @reconf_wait:	wait queue for resolution change event
  * @subscriptions:	used to hold current events subscriptions
  * @buf_count:		used to count number of buffers (reqbuf(0))
+ * @eos_buf_va:		kernel address of the Iris1 EOS dummy DMA buffer
+ * @eos_buf_da:		device address of the Iris1 EOS dummy DMA buffer
+ * @eos_buf_size:	size of the Iris1 EOS dummy DMA buffer
+ * @eos_buf_attrs:	DMA attributes of the Iris1 EOS dummy DMA buffer
  * @tss:		timestamp metadata
  * @payloads:		cache plane payload to use it for clock/BW scaling
  * @fps:		holds current FPS
@@ -463,15 +519,22 @@ enum venus_inst_modes {
  * @drain_active:	Drain sequence is in progress
  * @flags:	bitmask flags describing current instance mode
  * @dpb_ids:	DPB buffer ID's
+ * @secure:	protected decoder context and buffer ownership
  */
 struct venus_inst {
 	struct list_head list;
 	struct mutex lock;
 	struct venus_core *core;
+	struct venus_secure_session *secure;
 	struct clock_data clk_data;
+	u32 msm_operating_rate;
+	bool msm_realtime;
+	bool msm_low_latency;
+	bool msm_flushing;
 	struct list_head dpbbufs;
 	struct list_head internalbufs;
 	struct list_head registeredbufs;
+	spinlock_t registeredbufs_lock;
 	struct list_head delayed_process;
 	struct work_struct delayed_process_work;
 	bool nonblock;
@@ -498,6 +561,10 @@ struct venus_inst {
 	wait_queue_head_t reconf_wait;
 	unsigned int subscriptions;
 	int buf_count;
+	void *eos_buf_va;
+	dma_addr_t eos_buf_da;
+	size_t eos_buf_size;
+	unsigned long eos_buf_attrs;
 	struct venus_ts_metadata tss[VIDEO_MAX_FRAME];
 	unsigned long payloads[VIDEO_MAX_FRAME];
 	u64 fps;
@@ -605,4 +672,5 @@ is_fw_rev_or_older(struct venus_core *core, u32 vmajor, u32 vminor, u32 vrev)
 }
 
 void venus_close_common(struct venus_inst *inst, struct file *filp);
+int venus_load_firmware(struct venus_core *core);
 #endif

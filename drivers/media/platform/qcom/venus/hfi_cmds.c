@@ -8,6 +8,7 @@
 #include <linux/hash.h>
 
 #include "hfi_cmds.h"
+#include "core.h"
 
 static enum hfi_version hfi_ver;
 
@@ -92,6 +93,20 @@ int pkt_sys_set_resource(struct hfi_sys_set_resource_pkt *pkt, u32 id, u32 size,
 	}
 
 	return 0;
+}
+
+void pkt_sys_set_cache(struct hfi_sys_set_resource_pkt *pkt,
+		       const struct hfi_resource_subcache *slices, u32 num_slices,
+		       void *cookie)
+{
+	struct hfi_resource_syscache *cache = (void *)pkt->resource_data;
+
+	pkt->hdr.size = sizeof(*pkt) + struct_size(cache, slices, num_slices);
+	pkt->hdr.pkt_type = HFI_CMD_SYS_SET_RESOURCE;
+	pkt->resource_handle = hash32_ptr(cookie);
+	pkt->resource_type = HFI_RESOURCE_SYSCACHE;
+	cache->num_slices = num_slices;
+	memcpy(cache->slices, slices, flex_array_size(cache, slices, num_slices));
 }
 
 int pkt_sys_unset_resource(struct hfi_sys_release_resource_pkt *pkt, u32 id,
@@ -587,6 +602,14 @@ static int pkt_session_set_property_1x(struct hfi_session_set_property_pkt *pkt,
 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*en);
 		break;
 	}
+	case HFI_PROPERTY_PARAM_SECURE_SESSION: {
+		const struct hfi_enable *in = pdata;
+		struct hfi_enable *en = prop_data;
+
+		en->enable = in->enable;
+		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*en);
+		break;
+	}
 	case HFI_PROPERTY_CONFIG_VENC_SYNC_FRAME_SEQUENCE_HEADER: {
 		struct hfi_enable *in = pdata, *en = prop_data;
 
@@ -619,6 +642,7 @@ static int pkt_session_set_property_1x(struct hfi_session_set_property_pkt *pkt,
 	}
 	case HFI_PROPERTY_PARAM_PROFILE_LEVEL_CURRENT: {
 		struct hfi_profile_level *in = pdata, *pl = prop_data;
+		struct venus_inst *inst = cookie;
 
 		pl->level = in->level;
 		pl->profile = in->profile;
@@ -626,7 +650,7 @@ static int pkt_session_set_property_1x(struct hfi_session_set_property_pkt *pkt,
 			/* Profile not supported, falling back to high */
 			pl->profile = HFI_H264_PROFILE_HIGH;
 
-		if (!pl->level)
+		if (!pl->level && !IS_IRIS1(inst->core))
 			/* Level not supported, falling back to 1 */
 			pl->level = 1;
 
@@ -651,6 +675,8 @@ static int pkt_session_set_property_1x(struct hfi_session_set_property_pkt *pkt,
 		case HFI_RATE_CONTROL_CBR_VFR:
 		case HFI_RATE_CONTROL_VBR_CFR:
 		case HFI_RATE_CONTROL_VBR_VFR:
+		case HFI_RATE_CONTROL_MBR_CFR:
+		case HFI_RATE_CONTROL_MBR_VFR:
 		case HFI_RATE_CONTROL_CQ:
 			break;
 		default:
@@ -777,6 +803,7 @@ static int pkt_session_set_property_1x(struct hfi_session_set_property_pkt *pkt,
 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*color);
 		break;
 	}
+	case HFI_PROPERTY_PARAM_VPE_ROTATION:
 	case HFI_PROPERTY_CONFIG_VPE_OPERATIONS: {
 		struct hfi_operations_type *in = pdata, *ops = prop_data;
 
@@ -1209,12 +1236,12 @@ pkt_session_set_property_4xx(struct hfi_session_set_property_pkt *pkt,
 	 */
 	switch (ptype) {
 	case HFI_PROPERTY_PARAM_BUFFER_COUNT_ACTUAL: {
-		struct hfi_buffer_count_actual *in = pdata;
+		struct hfi_buffer_count_actual_4xx *in = pdata;
 		struct hfi_buffer_count_actual_4xx *count = prop_data;
 
 		count->count_actual = in->count_actual;
 		count->type = in->type;
-		count->count_min_host = in->count_actual;
+		count->count_min_host = in->count_min_host;
 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*count);
 		break;
 	}
@@ -1223,6 +1250,39 @@ pkt_session_set_property_4xx(struct hfi_session_set_property_pkt *pkt,
 
 		wm->video_work_mode = in->video_work_mode;
 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*wm);
+		break;
+	}
+	case HFI_PROPERTY_PARAM_WORK_ROUTE: {
+		struct hfi_video_work_route *in = pdata, *route = prop_data;
+
+		route->video_work_route = in->video_work_route;
+		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*route);
+		break;
+	}
+	case HFI_PROPERTY_CONFIG_OPERATING_RATE:
+	case HFI_PROPERTY_PARAM_VENC_LOW_LATENCY_MODE:
+	case HFI_PROPERTY_PARAM_VENC_BITRATE_SAVINGS:
+		*(u32 *)prop_data = *(u32 *)pdata;
+		pkt->shdr.hdr.size += sizeof(u32) * 2;
+		break;
+	case HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO: {
+		struct hfi_video_signal_metadata *signal = prop_data;
+
+		*signal = *(struct hfi_video_signal_metadata *)pdata;
+		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*signal);
+		break;
+	}
+	case HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO: {
+		struct hfi_uncompressed_plane_actual_constraints_info *in = pdata;
+		struct hfi_uncompressed_plane_actual_constraints_info *info = prop_data;
+
+		info->buffer_type = in->buffer_type;
+		info->num_planes = in->num_planes;
+		info->plane_format[0] = in->plane_format[0];
+		if (in->num_planes > 1)
+			info->plane_format[1] = in->plane_format[1];
+
+		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*info);
 		break;
 	}
 	case HFI_PROPERTY_CONFIG_VIDEOCORES_USAGE: {
@@ -1271,6 +1331,7 @@ pkt_session_set_property_4xx(struct hfi_session_set_property_pkt *pkt,
 		if (min_qp > 0xff || max_qp > 0xff)
 			return -ERANGE;
 
+		memset(range, 0, sizeof(*range));
 		range->min_qp.layer_id = 0xFF;
 		range->max_qp.layer_id = 0xFF;
 		range->min_qp.qp_packed = (min_qp & 0xFF) | ((min_qp & 0xFF) << 8) |
@@ -1280,6 +1341,13 @@ pkt_session_set_property_4xx(struct hfi_session_set_property_pkt *pkt,
 		range->min_qp.enable = 7;
 		range->max_qp.enable = 7;
 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*range);
+		break;
+	}
+	case HFI_PROPERTY_CONFIG_VENC_FRAME_QP_4XX: {
+		struct hfi_quantization_v2 *qp = prop_data;
+
+		memcpy(qp, pdata, sizeof(*qp));
+		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*qp);
 		break;
 	}
 	case HFI_PROPERTY_CONFIG_VENC_MAX_BITRATE:
@@ -1314,31 +1382,11 @@ pkt_session_set_property_6xx(struct hfi_session_set_property_pkt *pkt,
 	pkt->data[0] = ptype;
 
 	switch (ptype) {
-	case HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO: {
-		struct hfi_uncompressed_plane_actual_constraints_info *in = pdata;
-		struct hfi_uncompressed_plane_actual_constraints_info *info = prop_data;
-
-		info->buffer_type = in->buffer_type;
-		info->num_planes = in->num_planes;
-		info->plane_format[0] = in->plane_format[0];
-		if (in->num_planes > 1)
-			info->plane_format[1] = in->plane_format[1];
-
-		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*info);
-		break;
-	}
 	case HFI_PROPERTY_CONFIG_HEIC_FRAME_QUALITY: {
 		struct hfi_heic_frame_quality *in = pdata, *cq = prop_data;
 
 		cq->frame_quality = in->frame_quality;
 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*cq);
-		break;
-	}
-	case HFI_PROPERTY_PARAM_WORK_ROUTE: {
-		struct hfi_video_work_route *in = pdata, *wr = prop_data;
-
-		wr->video_work_route = in->video_work_route;
-		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*wr);
 		break;
 	}
 	default:

@@ -10,6 +10,7 @@
 #include <media/videobuf2-v4l2.h>
 
 #include "core.h"
+#include "msm_vidc.h"
 #include "hfi.h"
 #include "hfi_helper.h"
 #include "hfi_msgs.h"
@@ -136,12 +137,23 @@ static void event_seq_changed(struct venus_core *core, struct venus_inst *inst,
 			size_read = sizeof(struct hfi_extradata_input_crop);
 			break;
 		case HFI_PROPERTY_PARAM_VDEC_DPB_COUNTS:
-			if (rem_bytes < sizeof(struct hfi_dpb_counts))
+			size_read = IS_IRIS1(core) ? sizeof(struct hfi_dpb_counts) :
+				    sizeof(struct hfi_dpb_counts_extended);
+			if (rem_bytes < size_read)
 				goto error;
 
 			dpb_count = (struct hfi_dpb_counts *)data_ptr;
-			event.buf_count = dpb_count->fw_min_cnt;
-			size_read = sizeof(struct hfi_dpb_counts);
+			event.max_dpb_count = dpb_count->max_dpb_count;
+			event.max_ref_frames = dpb_count->max_ref_frames;
+			event.max_dec_buffering = dpb_count->max_dec_buffering;
+			if (IS_IRIS1(core)) {
+				if (!event.buf_count)
+					event.buf_count = dpb_count->max_dpb_count;
+			} else {
+				struct hfi_dpb_counts_extended *ext = (void *)data_ptr;
+
+				event.buf_count = ext->fw_min_cnt;
+			}
 			break;
 		default:
 			size_read = 0;
@@ -166,6 +178,9 @@ static void event_release_buffer_ref(struct venus_core *core,
 {
 	struct hfi_event_data event = {0};
 	struct hfi_msg_event_release_buffer_ref_pkt *data;
+
+	if (pkt->shdr.hdr.size < sizeof(*pkt) + sizeof(*data))
+		return;
 
 	data = (struct hfi_msg_event_release_buffer_ref_pkt *)
 		pkt->ext_event_data;
@@ -294,7 +309,7 @@ sys_get_prop_image_version(struct venus_core *core,
 {
 	struct device *dev = core->dev;
 	u8 *smem_tbl_ptr;
-	u8 *img_ver;
+	char img_ver[VER_STR_SZ + 1];
 	int req_bytes;
 	size_t smem_blk_sz;
 	int ret;
@@ -305,9 +320,9 @@ sys_get_prop_image_version(struct venus_core *core,
 		/* bad packet */
 		return;
 
-	img_ver = pkt->data;
-	if (!img_ver)
-		return;
+	/* HFI sends a fixed-size SMEM record without a guaranteed terminator. */
+	memcpy(img_ver, pkt->data, VER_STR_SZ);
+	img_ver[VER_STR_SZ] = '\0';
 
 	ret = sscanf(img_ver, "14:video-firmware.%u.%u-%u",
 		     &core->venus_ver.major, &core->venus_ver.minor, &core->venus_ver.rev);
@@ -322,6 +337,11 @@ sys_get_prop_image_version(struct venus_core *core,
 	ret = sscanf(img_ver, "14:VIDEO.VE.%u.%u-%u",
 		     &core->venus_ver.major, &core->venus_ver.minor, &core->venus_ver.rev);
 	if (ret)
+		goto done;
+
+	ret = sscanf(img_ver, "14:VIDEO.IR.%u.%u-%u",
+		     &core->venus_ver.major, &core->venus_ver.minor, &core->venus_ver.rev);
+	if (ret == 3)
 		goto done;
 
 	dev_err(dev, VDBGL "error reading F/W version\n");
@@ -440,12 +460,11 @@ session_get_prop_buf_req(struct hfi_msg_session_property_info_pkt *pkt,
 		return HFI_ERR_SESSION_INVALID_PARAMETER;
 
 	while (req_bytes) {
-		memcpy(&bufreq[idx], buf_req, sizeof(*bufreq));
-		idx++;
-
 		if (idx >= HFI_BUFFER_TYPE_MAX)
 			return HFI_ERR_SESSION_INVALID_PARAMETER;
 
+		memcpy(&bufreq[idx], buf_req, sizeof(*bufreq));
+		idx++;
 		req_bytes -= sizeof(struct hfi_buffer_requirements);
 		buf_req++;
 	}
@@ -599,6 +618,9 @@ static void hfi_session_ftb_done(struct venus_core *core,
 
 	switch (pic_type) {
 	case HFI_PICTURE_IDR:
+		if (core->msm_vidc)
+			flags |= VIDC_MSM_BUF_FLAG_IDRFRAME;
+		fallthrough;
 	case HFI_PICTURE_I:
 		flags |= V4L2_BUF_FLAG_KEYFRAME;
 		break;

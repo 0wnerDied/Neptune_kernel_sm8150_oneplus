@@ -11,8 +11,10 @@
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
+#include <linux/soc/qcom/llcc-qcom.h>
 
 #include "core.h"
+#include "fastcvpd.h"
 #include "hfi_cmds.h"
 #include "hfi_msgs.h"
 #include "hfi_venus.h"
@@ -94,6 +96,20 @@ struct hfi_queue_header {
 #define SHARED_QSIZE		ALIGN(ALIGNED_SFR_SIZE + ALIGNED_QUEUE_SIZE + \
 				      ALIGNED_QDSS_SIZE, SZ_1M)
 
+/* The CDSP ABI reserves an opaque cookie and driver name before the rings. */
+struct hfi_dsp_queue_table {
+	struct hfi_queue_table_header header;
+	u64 cookie;
+	char name[256];
+	struct hfi_queue_header queues[IFACEQ_NUM];
+};
+
+static_assert(offsetof(struct hfi_dsp_queue_table, queues) == 288);
+static_assert(sizeof(struct hfi_dsp_queue_table) == 456);
+
+#define DSP_QUEUE_SIZE ALIGN(sizeof(struct hfi_dsp_queue_table) + \
+			     IFACEQ_QUEUE_SIZE * IFACEQ_NUM, SZ_1M)
+
 struct mem_desc {
 	dma_addr_t da;	/* device address */
 	void *kva;	/* kernel virtual address */
@@ -123,6 +139,7 @@ struct venus_hfi_device {
 	struct completion pwr_collapse_prep;
 	struct completion release_resource;
 	struct mem_desc ifaceq_table;
+	struct fastcvpd_queue *dsp_queue;
 	struct mem_desc sfr;
 	struct iface_queue queues[IFACEQ_NUM];
 	u8 pkt_buf[IFACEQ_VAR_HUGE_PKT_SIZE];
@@ -468,6 +485,7 @@ static int venus_boot_core(struct venus_hfi_device *hdev)
 	struct device *dev = hdev->core->dev;
 	static const unsigned int max_tries = 100;
 	u32 ctrl_status = 0, mask_val = 0;
+	u32 init = BIT(VIDC_CTRL_INIT_CTRL_SHIFT);
 	unsigned int count = 0;
 	void __iomem *cpu_cs_base = hdev->core->cpu_cs_base;
 	void __iomem *wrapper_base = hdev->core->wrapper_base;
@@ -477,6 +495,10 @@ static int venus_boot_core(struct venus_hfi_device *hdev)
 		mask_val = readl(wrapper_base + WRAPPER_INTR_MASK);
 		mask_val &= ~(WRAPPER_INTR_MASK_A2HWD_BASK_V6 |
 			      WRAPPER_INTR_MASK_A2HCPU_MASK);
+	} else if (IS_IRIS1(hdev->core)) {
+		mask_val = readl(wrapper_base + WRAPPER_INTR_MASK);
+		mask_val &= ~(WRAPPER_INTR_MASK_A2HWD_BASK |
+			      WRAPPER_INTR_MASK_A2HCPU_MASK);
 	} else {
 		mask_val = WRAPPER_INTR_MASK_A2HVCODEC_MASK;
 	}
@@ -485,7 +507,9 @@ static int venus_boot_core(struct venus_hfi_device *hdev)
 	if (IS_V1(hdev->core))
 		writel(1, cpu_cs_base + CPU_CS_SCIACMDARG3);
 
-	writel(BIT(VIDC_CTRL_INIT_CTRL_SHIFT), cpu_cs_base + VIDC_CTRL_INIT);
+	if (hdev->dsp_queue)
+		init |= VIDC_CTRL_INIT_CVP;
+	writel(init, cpu_cs_base + VIDC_CTRL_INIT);
 	while (!ctrl_status && count < max_tries) {
 		ctrl_status = readl(cpu_cs_base + CPU_CS_SCIACMDARG0);
 		if ((ctrl_status & CPU_CS_SCIACMDARG0_ERROR_STATUS_MASK) == 4) {
@@ -530,6 +554,8 @@ static u32 venus_hwversion(struct venus_hfi_device *hdev)
 	return major;
 }
 
+static void venus_dsp_queues_init(struct fastcvpd_queue *q);
+
 static int venus_run(struct venus_hfi_device *hdev)
 {
 	struct device *dev = hdev->core->dev;
@@ -542,12 +568,34 @@ static int venus_run(struct venus_hfi_device *hdev)
 	 */
 	venus_set_registers(hdev);
 
+	if (IS_IRIS1(hdev->core)) {
+		writel(0, hdev->core->wrapper_base + WRAPPER_CPU_CGC_DIS);
+		writel(0, hdev->core->wrapper_base + WRAPPER_CPU_CLOCK_CONFIG);
+	}
+
 	writel(hdev->ifaceq_table.da, cpu_cs_base + UC_REGION_ADDR);
 	writel(SHARED_QSIZE, cpu_cs_base + UC_REGION_SIZE);
 	writel(hdev->ifaceq_table.da, cpu_cs_base + CPU_CS_SCIACMDARG2);
 	writel(0x01, cpu_cs_base + CPU_CS_SCIACMDARG1);
 	if (hdev->sfr.da)
 		writel(hdev->sfr.da, cpu_cs_base + SFR_ADDR);
+
+	if (IS_IRIS1(hdev->core)) {
+		writel(hdev->ifaceq_table.da, cpu_cs_base + HFI_DSP_QTBL_ADDR);
+		writel(hdev->ifaceq_table.da, cpu_cs_base + HFI_DSP_UC_REGION_ADDR);
+		writel(SHARED_QSIZE, cpu_cs_base + HFI_DSP_UC_REGION_SIZE);
+	}
+
+	if (hdev->dsp_queue) {
+		struct fastcvpd_queue *q = hdev->dsp_queue;
+
+		if (hdev->state != VENUS_STATE_INIT)
+			venus_dsp_queues_init(q);
+
+		writel(q->iova, cpu_cs_base + HFI_DSP_QTBL_ADDR);
+		writel(q->iova, cpu_cs_base + HFI_DSP_UC_REGION_ADDR);
+		writel(q->size, cpu_cs_base + HFI_DSP_UC_REGION_SIZE);
+	}
 
 	ret = venus_boot_core(hdev);
 	if (ret) {
@@ -571,7 +619,7 @@ static int venus_halt_axi(struct venus_hfi_device *hdev)
 	u32 mask_val;
 	int ret;
 
-	if (IS_AR50_LITE(hdev->core))
+	if (IS_AR50_LITE(hdev->core) || IS_IRIS1(hdev->core))
 		return 0;
 
 	if (IS_IRIS2(hdev->core) || IS_IRIS2_1(hdev->core)) {
@@ -775,6 +823,32 @@ static void venus_set_qhdr_defaults(struct hfi_queue_header *qhdr)
 	qhdr->write_idx = 0;
 }
 
+static void venus_dsp_queues_init(struct fastcvpd_queue *q)
+{
+	struct hfi_dsp_queue_table *table = q->kva;
+	unsigned int i;
+
+	memset(q->kva, 0, q->size);
+	strscpy(table->name, "msm_v4l2_vidc");
+	table->header.size = sizeof(*table);
+	table->header.qhdr0_offset = offsetof(struct hfi_dsp_queue_table, queues);
+	table->header.qhdr_size = sizeof(*table->queues);
+	table->header.num_q = IFACEQ_NUM;
+	table->header.num_active_q = IFACEQ_NUM;
+
+	for (i = 0; i < IFACEQ_NUM; i++) {
+		struct hfi_queue_header *hdr = &table->queues[i];
+
+		venus_set_qhdr_defaults(hdr);
+		hdr->start_addr = q->iova + sizeof(*table) + i * IFACEQ_QUEUE_SIZE;
+		hdr->type |= i;
+	}
+
+	table->queues[IFACEQ_DBG_IDX].rx_req = 0;
+	/* Publish all queue headers before handing the table to firmware. */
+	wmb();
+}
+
 static void venus_interface_queues_release(struct venus_hfi_device *hdev)
 {
 	mutex_lock(&hdev->lock);
@@ -897,8 +971,8 @@ static int venus_sys_set_idle_message(struct venus_hfi_device *hdev,
 	return venus_iface_cmdq_write(hdev, pkt, false);
 }
 
-static int venus_sys_set_power_control(struct venus_hfi_device *hdev,
-				       bool enable)
+static int venus_sys_set_power_control_nolock(struct venus_hfi_device *hdev,
+					      bool enable)
 {
 	struct hfi_sys_set_property_pkt *pkt;
 	u8 packet[IFACEQ_VAR_SMALL_PKT_SIZE];
@@ -907,7 +981,19 @@ static int venus_sys_set_power_control(struct venus_hfi_device *hdev,
 
 	pkt_sys_power_control(pkt, enable);
 
-	return venus_iface_cmdq_write(hdev, pkt, false);
+	return venus_iface_cmdq_write_nolock(hdev, pkt, false);
+}
+
+static int venus_sys_set_power_control(struct venus_hfi_device *hdev,
+				       bool enable)
+{
+	int ret;
+
+	mutex_lock(&hdev->lock);
+	ret = venus_sys_set_power_control_nolock(hdev, enable);
+	mutex_unlock(&hdev->lock);
+
+	return ret;
 }
 
 static int venus_sys_set_ubwc_config(struct venus_hfi_device *hdev)
@@ -960,10 +1046,11 @@ static int venus_sys_set_default_properties(struct venus_hfi_device *hdev)
 			dev_warn(dev, "setting idle response ON failed (%d)\n", ret);
 	}
 
-	ret = venus_sys_set_power_control(hdev, venus_fw_low_power_mode);
-	if (ret)
-		dev_warn(dev, "setting hw power collapse ON failed (%d)\n",
-			 ret);
+	if (!IS_IRIS1(hdev->core)) {
+		ret = venus_sys_set_power_control(hdev, venus_fw_low_power_mode);
+		if (ret)
+			dev_warn(dev, "setting hw power collapse ON failed (%d)\n", ret);
+	}
 
 	/* For specific venus core, it is mandatory to set the UBWC configuration */
 	if (res->ubwc_conf) {
@@ -1167,6 +1254,37 @@ static irqreturn_t venus_isr(struct venus_core *core)
 	return IRQ_WAKE_THREAD;
 }
 
+static int venus_set_cache_nolock(struct venus_hfi_device *hdev)
+{
+	struct venus_core *core = hdev->core;
+	struct hfi_resource_subcache slices[VIDC_IRIS1_LLCC_SLICES];
+	u8 packet[IFACEQ_VAR_SMALL_PKT_SIZE];
+	unsigned int i;
+
+	if (!core->iris1_llcc_active)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(slices); i++) {
+		slices[i].size = llcc_get_slice_size(core->iris1_llcc[i]);
+		slices[i].id = llcc_get_slice_id(core->iris1_llcc[i]);
+	}
+
+	pkt_sys_set_cache((struct hfi_sys_set_resource_pkt *)packet,
+			  slices, ARRAY_SIZE(slices), hdev);
+	return venus_iface_cmdq_write_nolock(hdev, packet, false);
+}
+
+static int venus_set_cache(struct venus_hfi_device *hdev)
+{
+	int ret;
+
+	mutex_lock(&hdev->lock);
+	ret = venus_set_cache_nolock(hdev);
+	mutex_unlock(&hdev->lock);
+
+	return ret;
+}
+
 static int venus_core_init(struct venus_core *core)
 {
 	struct venus_hfi_device *hdev = to_hfi_priv(core);
@@ -1193,14 +1311,28 @@ static int venus_core_init(struct venus_core *core)
 	if (ret)
 		return ret;
 
+	ret = venus_set_cache(hdev);
+	if (ret)
+		return ret;
+
+	ret = fastcvpd_set_state(hdev->dsp_queue, FASTCVPD_RUNNING);
+	if (ret)
+		dev_warn(dev, "failed to publish FastCVPD queue: %d\n", ret);
+
 	return 0;
 }
 
 static int venus_core_deinit(struct venus_core *core)
 {
 	struct venus_hfi_device *hdev = to_hfi_priv(core);
+	int ret;
 
 	venus_set_state(hdev, VENUS_STATE_DEINIT);
+	ret = fastcvpd_set_state(hdev->dsp_queue, FASTCVPD_OFF);
+	if (ret) {
+		dev_err(core->dev, "disabling unconfirmed FastCVPD queue: %d\n", ret);
+		hdev->dsp_queue = NULL;
+	}
 	hdev->suspended = true;
 	hdev->power_enabled = false;
 
@@ -1230,6 +1362,12 @@ static int venus_session_init(struct venus_inst *inst, u32 session_type,
 	ret = venus_sys_set_debug(hdev, venus_fw_debug);
 	if (ret)
 		goto err;
+
+	if (IS_IRIS1(inst->core)) {
+		ret = venus_sys_set_power_control(hdev, venus_fw_low_power_mode);
+		if (ret)
+			goto err;
+	}
 
 	ret = pkt_session_init(&pkt, inst, session_type, codec);
 	if (ret)
@@ -1433,7 +1571,7 @@ static int venus_session_set_property(struct venus_inst *inst, u32 ptype,
 {
 	struct venus_hfi_device *hdev = to_hfi_priv(inst->core);
 	struct hfi_session_set_property_pkt *pkt;
-	u8 packet[IFACEQ_VAR_LARGE_PKT_SIZE];
+	u8 packet[IFACEQ_VAR_LARGE_PKT_SIZE] = {};
 	int ret;
 
 	pkt = (struct hfi_session_set_property_pkt *)packet;
@@ -1471,6 +1609,17 @@ static int venus_resume(struct venus_core *core)
 		goto unlock;
 
 	ret = venus_power_on(hdev);
+	if (!ret && hdev->state == VENUS_STATE_INIT) {
+		if (IS_IRIS1(core) &&
+		    venus_sys_set_power_control_nolock(hdev, venus_fw_low_power_mode))
+			dev_warn(core->dev,
+				 "failed to restore hw power collapse\n");
+		if (venus_set_cache_nolock(hdev))
+			dev_warn(core->dev,
+				 "failed to restore video cache slices\n");
+		if (fastcvpd_set_state(hdev->dsp_queue, FASTCVPD_RUNNING))
+			dev_warn(core->dev, "failed to resume FastCVPD\n");
+	}
 
 unlock:
 	if (!ret)
@@ -1649,10 +1798,24 @@ power_off:
 
 static int venus_suspend(struct venus_core *core)
 {
-	if (IS_V3(core) || IS_V4(core) || IS_V6(core))
-		return venus_suspend_3xx(core);
+	struct venus_hfi_device *hdev = to_hfi_priv(core);
+	int ret;
 
-	return venus_suspend_1xx(core);
+	if (!(IS_V3(core) || IS_V4(core) || IS_V6(core)))
+		return venus_suspend_1xx(core);
+
+	if (!hdev->power_enabled || hdev->suspended ||
+	    hdev->state == VENUS_STATE_DEINIT)
+		return 0;
+
+	if (fastcvpd_set_state(hdev->dsp_queue, FASTCVPD_SUSPENDED))
+		return -EBUSY;
+
+	ret = venus_suspend_3xx(core);
+	if (ret && fastcvpd_set_state(hdev->dsp_queue, FASTCVPD_RUNNING))
+		dev_warn(core->dev, "failed to resume FastCVPD after suspend error\n");
+
+	return ret;
 }
 
 static const struct hfi_ops venus_hfi_ops = {
@@ -1693,7 +1856,6 @@ void venus_hfi_destroy(struct venus_core *core)
 	venus_interface_queues_release(hdev);
 	mutex_destroy(&hdev->lock);
 	kfree(hdev);
-	disable_irq(core->irq);
 	core->ops = NULL;
 }
 
@@ -1712,6 +1874,14 @@ int venus_hfi_create(struct venus_core *core)
 	hdev->suspended = true;
 	core->priv = hdev;
 	core->ops = &venus_hfi_ops;
+
+	if (IS_IRIS1(core)) {
+		hdev->dsp_queue = fastcvpd_create(core->dev, DSP_QUEUE_SIZE);
+		if (IS_ERR(hdev->dsp_queue)) {
+			dev_warn(core->dev, "FastCVPD unavailable: %pe\n", hdev->dsp_queue);
+			hdev->dsp_queue = NULL;
+		}
+	}
 
 	ret = venus_interface_queues_init(hdev);
 	if (ret)
