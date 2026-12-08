@@ -2299,6 +2299,8 @@ config SND_SOC_TFA9874
 	depends on I2C
 	help
 	  Read the silicon revision from NXP TFA9874 speaker amplifiers.
+	  With NVMEM enabled, provide the calibrated coil resistance stored
+	  in each amplifier's MTP.
 	  The revision identifies the part on boards that share an I2C bus
 	  with other peripherals. This driver performs no output or reset
 	  configuration and leaves playback to a speaker protection driver.
