@@ -370,7 +370,7 @@ static const struct category_info cinfo[MAX_SUPPORTED_CATEGORY] = {
 	[QDF_MODULE_ID_GPIO] = {QDF_TRACE_LEVEL_ALL},
 };
 
-struct notifier_block hdd_netdev_notifier;
+static struct notifier_block hdd_netdev_notifier;
 
 struct sock *cesium_nl_srv_sock;
 #ifdef FEATURE_WLAN_AUTO_SHUTDOWN
@@ -596,7 +596,7 @@ static void
 hdd_mic_init_work(struct hdd_adapter *adapter)
 {
 	qdf_spinlock_create(&adapter->mic_work.lock);
-	qdf_create_work(0, &adapter->mic_work.work,
+	qdf_create_work(NULL, &adapter->mic_work.work,
 			hdd_process_mic_error, adapter);
 	adapter->mic_work.status = MIC_INITIALIZED;
 	adapter->mic_work.info = NULL;
@@ -844,9 +844,11 @@ void wlan_hdd_txrx_pause_cb(uint8_t vdev_id,
  * post processing
  */
 #ifdef BUILD_TAG
-uint8_t g_wlan_driver_version[] = QWLAN_VERSIONSTR TIMER_MANAGER_STR MEMORY_DEBUG_STR PANIC_ON_BUG_STR "; " BUILD_TAG;
+static const char g_wlan_driver_version[] =
+	QWLAN_VERSIONSTR TIMER_MANAGER_STR MEMORY_DEBUG_STR PANIC_ON_BUG_STR "; " BUILD_TAG;
 #else
-uint8_t g_wlan_driver_version[] = QWLAN_VERSIONSTR TIMER_MANAGER_STR MEMORY_DEBUG_STR PANIC_ON_BUG_STR;
+static const char g_wlan_driver_version[] =
+	QWLAN_VERSIONSTR TIMER_MANAGER_STR MEMORY_DEBUG_STR PANIC_ON_BUG_STR;
 #endif
 
 int hdd_validate_channel_and_bandwidth(struct hdd_adapter *adapter,
@@ -1065,7 +1067,7 @@ static int hdd_netdev_notifier_call(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
-struct notifier_block hdd_netdev_notifier = {
+static struct notifier_block hdd_netdev_notifier = {
 	.notifier_call = hdd_netdev_notifier_call,
 };
 
@@ -1073,7 +1075,7 @@ struct notifier_block hdd_netdev_notifier = {
 static int con_mode;
 
 static int con_mode_ftm;
-int con_mode_epping;
+static int con_mode_epping;
 
 /* Variable to hold connection mode including module parameter con_mode */
 static int curr_con_mode;
@@ -1750,10 +1752,10 @@ static void hdd_update_wiphy_vhtcap(struct hdd_context *hdd_ctx)
 		  band_5g->vht_cap.cap, value, value1);
 
 	ucfg_mlme_cfg_get_vht_rx_mcs_map(hdd_ctx->psoc, &value2);
-	band_5g->vht_cap.vht_mcs.rx_mcs_map = value2;
+	band_5g->vht_cap.vht_mcs.rx_mcs_map = cpu_to_le16(value2);
 
 	ucfg_mlme_cfg_get_vht_tx_mcs_map(hdd_ctx->psoc, &value2);
-	band_5g->vht_cap.vht_mcs.tx_mcs_map = value2;
+	band_5g->vht_cap.vht_mcs.tx_mcs_map = cpu_to_le16(value2);
 
 }
 
@@ -9093,7 +9095,7 @@ hdd_rx_mic_error_ind(struct cdp_ctrl_objmgr_psoc *psoc, uint8_t pdev_id,
 	 */
 	adapter->mic_work.status = MIC_SCHEDULED;
 	adapter->mic_work.info = hdd_mic_info;
-	qdf_sched_work(0, &adapter->mic_work.work);
+	qdf_sched_work(NULL, &adapter->mic_work.work);
 	qdf_spin_unlock_bh(&adapter->mic_work.lock);
 
 release_ref_and_return:
@@ -10186,8 +10188,8 @@ void hdd_deinit_adapter_ops_wq(struct hdd_context *hdd_ctx)
 {
 	hdd_enter();
 
-	qdf_flush_workqueue(0, hdd_ctx->adapter_ops_wq);
-	qdf_destroy_workqueue(0, hdd_ctx->adapter_ops_wq);
+	qdf_flush_workqueue(NULL, hdd_ctx->adapter_ops_wq);
+	qdf_destroy_workqueue(NULL, hdd_ctx->adapter_ops_wq);
 
 	hdd_exit();
 }
@@ -10198,7 +10200,7 @@ QDF_STATUS hdd_adapter_feature_update_work_init(struct hdd_adapter *adapter)
 
 	hdd_enter();
 
-	status = qdf_create_work(0, &adapter->netdev_features_update_work,
+	status = qdf_create_work(NULL, &adapter->netdev_features_update_work,
 				 hdd_adapter_param_update_work, adapter);
 
 	hdd_exit();
@@ -14931,7 +14933,7 @@ void wlan_hdd_send_svc_nlink_msg(int radio, int type, void *data, int len)
 	struct nlmsghdr *nlh;
 	tAniMsgHdr *ani_hdr;
 	void *nl_data = NULL;
-	int flags = GFP_KERNEL;
+	gfp_t flags = GFP_KERNEL;
 	struct radio_index_tlv *radio_info;
 	int tlv_len;
 
@@ -15724,7 +15726,7 @@ static int wlan_hdd_state_ctrl_param_release(struct inode *inode,
 	return 0;
 }
 
-const struct file_operations wlan_hdd_state_fops = {
+static const struct file_operations wlan_hdd_state_fops = {
 	.owner = THIS_MODULE,
 	.open = wlan_hdd_state_ctrl_param_open,
 	.write = wlan_hdd_state_ctrl_param_write,
@@ -16946,10 +16948,10 @@ void hdd_clean_up_pre_cac_interface(struct hdd_context *hdd_ctx)
 		return;
 	}
 
-	qdf_create_work(0, &hdd_ctx->sap_pre_cac_work,
+	qdf_create_work(NULL, &hdd_ctx->sap_pre_cac_work,
 			wlan_hdd_sap_pre_cac_failure,
 			(void *)precac_adapter);
-	qdf_sched_work(0, &hdd_ctx->sap_pre_cac_work);
+	qdf_sched_work(NULL, &hdd_ctx->sap_pre_cac_work);
 
 }
 
