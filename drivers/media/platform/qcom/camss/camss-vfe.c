@@ -727,8 +727,8 @@ int vfe_get_output_v2(struct vfe_line *line)
 			output->wm_num = 2;
 			break;
 		}
-		for (i = 0; i < line->num_downscale; i++)
-			output->wm_idx[output->wm_num++] = line->downscale[i].wm;
+		for (i = 0; i < line->num_aux; i++)
+			output->wm_idx[output->wm_num++] = line->aux[i].wm;
 	}
 
 	output->wm_idx[0] = wm;
