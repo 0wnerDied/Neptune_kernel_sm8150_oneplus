@@ -280,6 +280,7 @@ struct venus_core {
 };
 
 struct vdec_controls {
+	bool msm_split_output;
 	u32 post_loop_deb_mode;
 	u32 profile;
 	u32 level;
