@@ -88,6 +88,7 @@
 	{ mix_name, "SLIMBUS_6_TX", "SLIMBUS_6_TX" },		\
 	{ mix_name, "SLIM_7_TX", "SLIMBUS_7_TX" },		\
 	{ mix_name, "USB_AUDIO_TX", "USB_TX" },			\
+	{ mix_name, "AFE_PCM_TX", "AFE_PCM_TX" },		\
 	{ mix_name, "PRIMARY_TDM_TX_0", "PRIMARY_TDM_TX_0"},	\
 	{ mix_name, "PRIMARY_TDM_TX_1", "PRIMARY_TDM_TX_1"},	\
 	{ mix_name, "PRIMARY_TDM_TX_2", "PRIMARY_TDM_TX_2"},	\
@@ -189,6 +190,9 @@
 		id, 1, 0, msm_routing_get_audio_mixer,			\
 		msm_routing_put_audio_mixer),				\
 	SOC_SINGLE_EXT("USB_AUDIO_TX", USB_TX,				\
+		id, 1, 0, msm_routing_get_audio_mixer,			\
+		msm_routing_put_audio_mixer),				\
+	SOC_SINGLE_EXT("AFE_PCM_TX", AFE_PCM_TX,				\
 		id, 1, 0, msm_routing_get_audio_mixer,			\
 		msm_routing_put_audio_mixer),				\
 	SOC_SINGLE_EXT("PRIMARY_TDM_TX_0", PRIMARY_TDM_TX_0,		\
@@ -410,6 +414,8 @@ static const struct {
 } q6routing_legacy_ports[] = {
 	{ 2, SLIMBUS_0_RX },
 	{ 3, SLIMBUS_0_TX },
+	{ 9, AFE_PCM_RX },
+	{ 10, AFE_PCM_TX },
 	{ 21, SLIMBUS_1_TX },
 	{ 30, SLIMBUS_6_RX },
 	{ 32, SLIMBUS_7_RX },
@@ -697,6 +703,9 @@ static int msm_routing_put_audio_mixer(struct snd_kcontrol *kcontrol,
 static const struct snd_kcontrol_new usb_rx_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(USB_RX) };
 
+static const struct snd_kcontrol_new afe_proxy_rx_mixer_controls[] = {
+	Q6ROUTING_RX_MIXERS(AFE_PCM_RX) };
+
 static const struct snd_kcontrol_new hdmi_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(HDMI_RX) };
 
@@ -949,6 +958,9 @@ static const struct snd_kcontrol_new mmul17_mixer_controls[] = {
 	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA17) };
 
 static const struct snd_soc_dapm_widget msm_qdsp6_widgets[] = {
+	SND_SOC_DAPM_AIF_IN("AFE_PCM_RX", NULL, 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_OUT("AFE_PCM_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
+
 	/* Mixer definitions */
 	SND_SOC_DAPM_MIXER("HDMI Mixer", SND_SOC_NOPM, 0, 0,
 			   hdmi_mixer_controls,
@@ -1155,6 +1167,9 @@ static const struct snd_soc_dapm_widget msm_qdsp6_widgets[] = {
 	SND_SOC_DAPM_MIXER("USB_RX Audio Mixer", SND_SOC_NOPM, 0, 0,
 			   usb_rx_mixer_controls,
 			   ARRAY_SIZE(usb_rx_mixer_controls)),
+	SND_SOC_DAPM_MIXER("AFE_PCM_RX Audio Mixer", SND_SOC_NOPM, 0, 0,
+			   afe_proxy_rx_mixer_controls,
+			   ARRAY_SIZE(afe_proxy_rx_mixer_controls)),
 	SND_SOC_DAPM_MIXER("LPI_MI2S_RX_0 Audio Mixer", SND_SOC_NOPM, 0, 0,
 		lpi_mi2s_rx_0_mixer_controls,
 		ARRAY_SIZE(lpi_mi2s_rx_0_mixer_controls)),
@@ -1276,6 +1291,7 @@ static const struct snd_soc_dapm_route intercon[] = {
 	Q6ROUTING_RX_DAPM_ROUTE("RX_CODEC_DMA_RX_6 Audio Mixer", "RX_CODEC_DMA_RX_6"),
 	Q6ROUTING_RX_DAPM_ROUTE("RX_CODEC_DMA_RX_7 Audio Mixer", "RX_CODEC_DMA_RX_7"),
 	Q6ROUTING_RX_DAPM_ROUTE("USB_RX Audio Mixer", "USB_RX"),
+	Q6ROUTING_RX_DAPM_ROUTE("AFE_PCM_RX Audio Mixer", "AFE_PCM_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("LPI_MI2S_RX_0 Audio Mixer", "LPI_MI2S_RX_0"),
 	Q6ROUTING_RX_DAPM_ROUTE("LPI_MI2S_RX_1 Audio Mixer", "LPI_MI2S_RX_1"),
 	Q6ROUTING_RX_DAPM_ROUTE("LPI_MI2S_RX_2 Audio Mixer", "LPI_MI2S_RX_2"),

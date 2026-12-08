@@ -19,6 +19,7 @@
 #include <uapi/linux/input-event-codes.h>
 #include "common.h"
 #include "qdsp6/q6afe.h"
+#include "qdsp6/q6afe-proxy.h"
 #include "qdsp6/q6elliptic.h"
 #include "qdsp6/q6routing.h"
 #include "qdsp6/q6voice.h"
@@ -664,6 +665,20 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 	if (sdm845_is_guacamole_bt_link(rtd))
 		return guacamole_bt_init(rtd);
 
+	if (sdm845_is_guacamole_card(card)) {
+		switch (cpu_dai->id) {
+		case AFE_PROXY_PLAYBACK:
+			rtd->id = 6;
+			return 0;
+		case AFE_PROXY_CAPTURE:
+			rtd->id = 7;
+			return 0;
+		case AFE_PCM_RX:
+		case AFE_PCM_TX:
+			return 0;
+		}
+	}
+
 	if (guacamole_is_a2dp_abr(card, link)) {
 		rtd->id = GUACAMOLE_A2DP_ABR_PCM;
 		return 0;
@@ -1199,6 +1214,23 @@ static void sdm845_add_ops(struct snd_soc_card *card)
 		bool vi_pcm = guacamole_is_vi_pcm(card, link);
 		bool ultrasound_rx = guacamole_is_ultrasound_rx(card, link);
 		bool ultrasound_tx = guacamole_is_ultrasound_tx(card, link);
+
+		if (sdm845_is_guacamole_card(card)) {
+			switch (link->id) {
+			case AFE_PROXY_PLAYBACK:
+			case AFE_PROXY_CAPTURE:
+				link->dynamic = 0;
+				break;
+			case AFE_PCM_RX:
+			case AFE_PCM_TX:
+				link->dynamic = 0;
+				link->no_pcm = 1;
+				link->ignore_pmdown_time = 1;
+				link->be_hw_params_fixup = q6afe_proxy_be_fixup;
+				link->init = sdm845_dai_init;
+				continue;
+			}
+		}
 
 		if (link->no_pcm && sdm845_is_guacamole_card(card) &&
 		    (link->id == USB_RX || link->id == USB_TX)) {

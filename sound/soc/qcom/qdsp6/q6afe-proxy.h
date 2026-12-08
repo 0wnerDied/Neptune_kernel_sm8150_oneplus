@@ -7,6 +7,8 @@
 struct device;
 struct q6afe_port;
 struct q6dsp_dma_lease;
+struct snd_soc_pcm_runtime;
+struct snd_pcm_hw_params;
 
 struct q6afe_proxy_buffer {
 	struct q6dsp_dma_lease *lease;
@@ -29,5 +31,6 @@ int q6afe_proxy_start(struct q6afe_port *port, unsigned int rate,
 u32 q6afe_proxy_next_token(void);
 int q6afe_proxy_transfer(struct q6afe_port *port, const struct q6afe_proxy_buffer *buffer,
 			 size_t offset, size_t bytes, u32 token);
+int q6afe_proxy_be_fixup(struct snd_soc_pcm_runtime *rtd, struct snd_pcm_hw_params *params);
 
 #endif
