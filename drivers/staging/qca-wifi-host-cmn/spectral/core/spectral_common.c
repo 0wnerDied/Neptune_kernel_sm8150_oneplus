@@ -372,7 +372,9 @@ spectral_control_cmn(struct wlan_objmgr_pdev *pdev,
 		break;
 
 	case SPECTRAL_GET_CONFIG:
-		sc->sptrlc_get_spectral_config(pdev, &sp_out, smode);
+		status = sc->sptrlc_get_spectral_config(pdev, &sp_out, smode);
+		if (QDF_IS_STATUS_ERROR(status))
+			goto bad;
 		spectralparams = &sscan_req->config_req.sscan_config;
 		spectralparams->ss_fft_period = sp_out.ss_fft_period;
 		spectralparams->ss_period = sp_out.ss_period;
@@ -438,22 +440,12 @@ spectral_control_cmn(struct wlan_objmgr_pdev *pdev,
 		break;
 
 	case SPECTRAL_GET_CAPABILITY_INFO:
-		{
-			struct spectral_caps *caps;
-
-			caps  = &sscan_req->caps_req.sscan_caps;
-			sc->sptrlc_get_spectral_capinfo(pdev, caps);
-		}
-		break;
+		return sc->sptrlc_get_spectral_capinfo(pdev,
+						    &sscan_req->caps_req.sscan_caps);
 
 	case SPECTRAL_GET_DIAG_STATS:
-		{
-			struct spectral_diag_stats *diag;
-
-			diag  = &sscan_req->diag_req.sscan_diag;
-			sc->sptrlc_get_spectral_diagstats(pdev, diag);
-		}
-		break;
+		return sc->sptrlc_get_spectral_diagstats(pdev,
+						       &sscan_req->diag_req.sscan_diag);
 
 	case SPECTRAL_GET_CHAN_WIDTH:
 		{
