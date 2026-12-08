@@ -2400,12 +2400,15 @@ static int __wlan_hdd_cfg80211_set_txpower(struct wiphy *wiphy,
 }
 
 int wlan_hdd_cfg80211_set_txpower(struct wiphy *wiphy,
-				  struct wireless_dev *wdev,
+				  struct wireless_dev *wdev, int radio_idx,
 				  enum nl80211_tx_power_setting type,
 				  int mbm)
 {
 	struct osif_psoc_sync *psoc_sync;
 	int errno;
+
+	if (radio_idx != -1)
+		return -EOPNOTSUPP;
 
 	errno = osif_psoc_sync_op_start(wiphy_dev(wiphy), &psoc_sync);
 	if (errno)
@@ -2615,11 +2618,14 @@ static int __wlan_hdd_cfg80211_get_txpower(struct wiphy *wiphy,
 }
 
 int wlan_hdd_cfg80211_get_txpower(struct wiphy *wiphy,
-					 struct wireless_dev *wdev,
-					 int *dbm)
+					 struct wireless_dev *wdev, int radio_idx,
+					 unsigned int link_id, int *dbm)
 {
 	struct osif_psoc_sync *psoc_sync;
 	int errno;
+
+	if (radio_idx != -1 || link_id)
+		return -EOPNOTSUPP;
 
 	errno = osif_psoc_sync_op_start(wiphy_dev(wiphy), &psoc_sync);
 	if (errno)

@@ -355,6 +355,8 @@ void hdd_ipv6_notifier_work_queue(struct work_struct *work);
  * wlan_hdd_cfg80211_get_txpower() - cfg80211 get power handler function
  * @wiphy: Pointer to wiphy structure.
  * @wdev: Pointer to wireless_dev structure.
+ * @radio_idx: radio index or -1 for global power control
+ * @link_id: cfg80211 link index
  * @dbm: dbm
  *
  * This is the cfg80211 get txpower handler function which invokes
@@ -364,20 +366,21 @@ void hdd_ipv6_notifier_work_queue(struct work_struct *work);
  * Return: 0 for success, error number on failure.
  */
 int wlan_hdd_cfg80211_get_txpower(struct wiphy *wiphy,
-				  struct wireless_dev *wdev,
-				  int *dbm);
+				  struct wireless_dev *wdev, int radio_idx,
+				  unsigned int link_id, int *dbm);
 
 /**
  * wlan_hdd_cfg80211_set_txpower() - set TX power
  * @wiphy: Pointer to wiphy
  * @wdev: Pointer to network device
  * @type: TX power setting type
+ * @radio_idx: radio index or -1 for global power control
  * @dbm: TX power in dbm
  *
  * Return: 0 for success, non-zero for failure
  */
 int wlan_hdd_cfg80211_set_txpower(struct wiphy *wiphy,
-				  struct wireless_dev *wdev,
+				  struct wireless_dev *wdev, int radio_idx,
 				  enum nl80211_tx_power_setting type,
 				  int dbm);
 
