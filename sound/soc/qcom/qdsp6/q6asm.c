@@ -7,6 +7,9 @@
 #include <linux/wait.h>
 #include <linux/module.h>
 #include <linux/atomic.h>
+#include <linux/bitfield.h>
+#include <linux/completion.h>
+#include <linux/unaligned.h>
 #include <linux/soc/qcom/apr.h>
 #include <linux/device.h>
 #include <linux/of_platform.h>
@@ -35,6 +38,9 @@
 #define ASM_CMD_SHARED_MEM_MAP_REGIONS		0x00010D92
 #define ASM_CMDRSP_SHARED_MEM_MAP_REGIONS	0x00010D93
 #define ASM_CMD_SHARED_MEM_UNMAP_REGIONS	0x00010D94
+#define ASM_MEMORY_TOKEN_SESSION		GENMASK(11, 8)
+#define ASM_MEMORY_TOKEN_DIRECTION		GENMASK(3, 0)
+#define ASM_MEMORY_TOKEN_SEQUENCE_SHIFT		12
 #define ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2	0x00010D98
 #define ASM_DATA_EVENT_WRITE_DONE_V2		0x00010D99
 #define ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2	0x00010DA3
@@ -254,11 +260,17 @@ struct audio_port_data {
 	atomic_t hw_ptr;
 };
 
+struct q6asm_memory_reply {
+	struct completion done;
+	u32 token;
+	u32 opcode;
+	int status;
+};
+
 struct q6asm {
 	struct apr_device *adev;
 	struct device *dev;
 	struct q6core_svc_api_info ainfo;
-	wait_queue_head_t mem_wait;
 	spinlock_t slock;
 	struct audio_client *session[MAX_SESSIONS + 1];
 };
@@ -275,6 +287,7 @@ struct audio_client {
 	/* idx:1 out port, 0: in port */
 	struct audio_port_data port[2];
 	wait_queue_head_t cmd_wait;
+	struct q6asm_memory_reply memory_reply;
 	struct aprv2_ibasic_rsp_result_t result;
 	int perf_mode;
 	struct q6asm *q6asm;
@@ -293,50 +306,51 @@ static inline void q6asm_add_hdr(struct audio_client *ac, struct apr_hdr *hdr,
 		hdr->token = ac->session;
 }
 
-static int q6asm_apr_send_session_pkt(struct q6asm *a, struct audio_client *ac,
-				      struct apr_pkt *pkt, uint32_t rsp_opcode)
+static atomic_t q6asm_memory_sequence = ATOMIC_INIT(0);
+
+static int q6asm_send_memory_command(struct audio_client *ac, struct apr_pkt *pkt,
+				     unsigned int dir)
 {
+	struct q6asm_memory_reply *reply = &ac->memory_reply;
 	struct apr_hdr *hdr = &pkt->hdr;
-	int rc;
+	unsigned long flags;
+	u32 sequence;
+	int ret;
 
-	mutex_lock(&ac->cmd_lock);
-	ac->result.opcode = 0;
-	ac->result.status = 0;
-	rc = apr_send_pkt(a->adev, pkt);
-	if (rc < 0)
-		goto err;
+	guard(mutex)(&ac->cmd_lock);
+	sequence = atomic_inc_return(&q6asm_memory_sequence);
+	hdr->token = (sequence << ASM_MEMORY_TOKEN_SEQUENCE_SHIFT) |
+		     FIELD_PREP(ASM_MEMORY_TOKEN_SESSION, ac->session) |
+		     FIELD_PREP(ASM_MEMORY_TOKEN_DIRECTION, dir);
 
-	if (rsp_opcode)
-		rc = wait_event_timeout(a->mem_wait,
-					(ac->result.opcode == hdr->opcode) ||
-					(ac->result.opcode == rsp_opcode),
-					5 * HZ);
-	else
-		rc = wait_event_timeout(a->mem_wait,
-					(ac->result.opcode == hdr->opcode),
-					5 * HZ);
+	spin_lock_irqsave(&ac->lock, flags);
+	reinit_completion(&reply->done);
+	reply->token = hdr->token;
+	reply->opcode = hdr->opcode;
+	reply->status = -EPROTO;
+	spin_unlock_irqrestore(&ac->lock, flags);
 
-	if (!rc) {
-		dev_err(a->dev, "CMD %x timeout\n", hdr->opcode);
-		rc = -ETIMEDOUT;
-	} else if (ac->result.status > 0) {
-		dev_err(a->dev, "DSP returned error[%x]\n",
-			ac->result.status);
-		rc = -EINVAL;
-	}
+	ret = apr_send_pkt(ac->adev, pkt);
+	if (ret >= 0)
+		wait_for_completion_timeout(&reply->done, 5 * HZ);
 
-err:
-	mutex_unlock(&ac->cmd_lock);
-	return rc;
+	spin_lock_irqsave(&ac->lock, flags);
+	if (ret >= 0)
+		ret = completion_done(&reply->done) ? reply->status : -ETIMEDOUT;
+	reply->token = 0;
+	spin_unlock_irqrestore(&ac->lock, flags);
+
+	if (ret)
+		dev_err(ac->dev, "memory command %#x failed: %d\n", hdr->opcode, ret);
+
+	return ret;
 }
 
-static int __q6asm_memory_unmap(struct audio_client *ac,
-				phys_addr_t buf_add, int dir)
+static int __q6asm_memory_unmap(struct audio_client *ac, unsigned int dir)
 {
 	struct avs_cmd_shared_mem_unmap_regions *mem_unmap;
-	struct q6asm *a = dev_get_drvdata(ac->dev->parent);
 	struct apr_pkt *pkt;
-	int rc, pkt_size;
+	int pkt_size;
 
 	if (ac->port[dir].mem_map_handle == 0) {
 		dev_err(ac->dev, "invalid mem handle\n");
@@ -355,18 +369,11 @@ static int __q6asm_memory_unmap(struct audio_client *ac,
 	pkt->hdr.src_port = 0;
 	pkt->hdr.dest_port = 0;
 	pkt->hdr.pkt_size = pkt_size;
-	pkt->hdr.token = ((ac->session << 8) | dir);
 
 	pkt->hdr.opcode = ASM_CMD_SHARED_MEM_UNMAP_REGIONS;
 	mem_unmap->mem_map_handle = ac->port[dir].mem_map_handle;
 
-	rc = q6asm_apr_send_session_pkt(a, ac, pkt, 0);
-	if (rc < 0)
-		return rc;
-
-	ac->port[dir].mem_map_handle = 0;
-
-	return 0;
+	return q6asm_send_memory_command(ac, pkt, dir);
 }
 
 
@@ -396,6 +403,8 @@ int q6asm_unmap_memory_regions(unsigned int dir, struct audio_client *ac)
 	int cnt = 0;
 	int rc = 0;
 
+	if (dir >= ARRAY_SIZE(ac->port))
+		return -EINVAL;
 	port = &ac->port[dir];
 	if (!port->buf) {
 		rc = -EINVAL;
@@ -404,7 +413,7 @@ int q6asm_unmap_memory_regions(unsigned int dir, struct audio_client *ac)
 
 	cnt = port->num_periods - 1;
 	if (cnt >= 0) {
-		rc = __q6asm_memory_unmap(ac, port->buf[dir].phys, dir);
+		rc = __q6asm_memory_unmap(ac, dir);
 		if (rc < 0) {
 			dev_err(ac->dev, "%s: Memory_unmap_regions failed %d\n",
 				__func__, rc);
@@ -425,7 +434,6 @@ static int __q6asm_memory_map_regions(struct audio_client *ac, int dir,
 {
 	struct avs_cmd_shared_mem_map_regions *cmd = NULL;
 	struct avs_shared_map_region_payload *mregions = NULL;
-	struct q6asm *a = dev_get_drvdata(ac->dev->parent);
 	struct audio_port_data *port = NULL;
 	struct audio_buffer *ab = NULL;
 	struct apr_pkt *pkt;
@@ -459,7 +467,6 @@ static int __q6asm_memory_map_regions(struct audio_client *ac, int dir,
 	pkt->hdr.src_port = 0;
 	pkt->hdr.dest_port = 0;
 	pkt->hdr.pkt_size = pkt_size;
-	pkt->hdr.token = ((ac->session << 8) | dir);
 	pkt->hdr.opcode = ASM_CMD_SHARED_MEM_MAP_REGIONS;
 
 	cmd->mem_pool_id = ADSP_MEMORY_MAP_SHMEM8_4K_POOL;
@@ -478,7 +485,7 @@ static int __q6asm_memory_map_regions(struct audio_client *ac, int dir,
 	}
 	spin_unlock_irqrestore(&ac->lock, flags);
 
-	return q6asm_apr_send_session_pkt(a, ac, pkt, ASM_CMDRSP_SHARED_MEM_MAP_REGIONS);
+	return q6asm_send_memory_command(ac, pkt, dir);
 }
 
 /**
@@ -501,11 +508,14 @@ int q6asm_map_memory_regions(unsigned int dir, struct audio_client *ac,
 	int cnt;
 	int rc;
 
+	if (dir >= ARRAY_SIZE(ac->port) || !periods || !period_sz)
+		return -EINVAL;
+
 	spin_lock_irqsave(&ac->lock, flags);
 	if (ac->port[dir].buf) {
-		dev_err(ac->dev, "Buffer already allocated\n");
+		rc = ac->port[dir].mem_map_handle ? 0 : -EBUSY;
 		spin_unlock_irqrestore(&ac->lock, flags);
-		return 0;
+		return rc;
 	}
 
 	buf = kzalloc_objs(*buf, periods, GFP_ATOMIC);
@@ -745,71 +755,89 @@ done:
 	return ret;
 }
 
+static bool q6asm_memory_response(struct audio_client *ac,
+				  const struct apr_resp_pkt *data, unsigned int dir)
+{
+	struct q6asm_memory_reply *reply = &ac->memory_reply;
+	struct audio_port_data *port = &ac->port[dir];
+	const u8 *payload;
+	u32 status, handle;
+	bool notify = false;
+
+	guard(spinlock_irqsave)(&ac->lock);
+	if (!reply->token || data->hdr.token != reply->token ||
+	    completion_done(&reply->done))
+		return false;
+
+	switch (data->hdr.opcode) {
+	case APR_BASIC_RSP_RESULT:
+		if (data->payload_size < 2 * (int)sizeof(u32))
+			break;
+		payload = data->payload;
+		if (get_unaligned_le32(payload) != reply->opcode)
+			return false;
+
+		status = get_unaligned_le32(payload + sizeof(u32));
+		if (status == ADSP_EPENDING ||
+		    (!status && reply->opcode == ASM_CMD_SHARED_MEM_MAP_REGIONS))
+			return false;
+		reply->status = status ? -EINVAL : 0;
+		if (!status)
+			port->mem_map_handle = 0;
+		break;
+	case ASM_CMDRSP_SHARED_MEM_MAP_REGIONS:
+		if (reply->opcode != ASM_CMD_SHARED_MEM_MAP_REGIONS)
+			return false;
+		if (data->payload_size < (int)sizeof(handle))
+			break;
+
+		handle = get_unaligned_le32(data->payload);
+		if (handle) {
+			port->mem_map_handle = handle;
+			reply->status = 0;
+			notify = true;
+		}
+		break;
+	case ASM_CMD_SHARED_MEM_UNMAP_REGIONS:
+		if (reply->opcode != ASM_CMD_SHARED_MEM_UNMAP_REGIONS)
+			return false;
+		port->mem_map_handle = 0;
+		reply->status = 0;
+		notify = true;
+		break;
+	default:
+		return false;
+	}
+
+	complete_all(&reply->done);
+	return notify;
+}
+
 static int q6asm_srvc_callback(struct apr_device *adev,
 			       const struct apr_resp_pkt *data)
 {
 	struct q6asm *q6asm = dev_get_drvdata(&adev->dev);
-	struct aprv2_ibasic_rsp_result_t *result;
-	struct audio_port_data *port;
-	struct audio_client *ac = NULL;
 	const struct apr_hdr *hdr = &data->hdr;
-	struct q6asm *a;
-	uint32_t sid = 0;
-	uint32_t dir = 0;
+	struct audio_client *ac;
+	unsigned int dir;
 	int session_id;
 
 	session_id = (hdr->dest_port >> 8) & 0xFF;
 	if (session_id)
 		return q6asm_stream_callback(adev, data, session_id);
+	if (data->payload_size < 0)
+		return -EPROTO;
 
-	sid = (hdr->token >> 8) & 0x0F;
-	ac = q6asm_get_audio_client(q6asm, sid);
-	if (!ac) {
-		dev_err(&adev->dev, "Audio Client not active\n");
+	session_id = FIELD_GET(ASM_MEMORY_TOKEN_SESSION, hdr->token);
+	ac = q6asm_get_audio_client(q6asm, session_id);
+	if (!ac)
 		return 0;
-	}
 
-	a = dev_get_drvdata(ac->dev->parent);
-	dir = (hdr->token & 0x0F);
-	port = &ac->port[dir];
-	result = data->payload;
+	dir = FIELD_GET(ASM_MEMORY_TOKEN_DIRECTION, hdr->token);
+	if (dir < ARRAY_SIZE(ac->port) && q6asm_memory_response(ac, data, dir) && ac->cb)
+		ac->cb(hdr->opcode, hdr->token, data->payload_size ? data->payload : NULL,
+		       ac->priv);
 
-	switch (hdr->opcode) {
-	case APR_BASIC_RSP_RESULT:
-		switch (result->opcode) {
-		case ASM_CMD_SHARED_MEM_MAP_REGIONS:
-		case ASM_CMD_SHARED_MEM_UNMAP_REGIONS:
-			ac->result = *result;
-			wake_up(&a->mem_wait);
-			break;
-		default:
-			dev_err(&adev->dev, "command[0x%x] not expecting rsp\n",
-				 result->opcode);
-			break;
-		}
-		goto done;
-	case ASM_CMDRSP_SHARED_MEM_MAP_REGIONS:
-		ac->result.status = 0;
-		ac->result.opcode = hdr->opcode;
-		port->mem_map_handle = result->opcode;
-		wake_up(&a->mem_wait);
-		break;
-	case ASM_CMD_SHARED_MEM_UNMAP_REGIONS:
-		ac->result.opcode = hdr->opcode;
-		ac->result.status = 0;
-		port->mem_map_handle = 0;
-		wake_up(&a->mem_wait);
-		break;
-	default:
-		dev_dbg(&adev->dev, "command[0x%x]success [0x%x]\n",
-			result->opcode, result->status);
-		break;
-	}
-
-	if (ac->cb)
-		ac->cb(hdr->opcode, hdr->token, data->payload, ac->priv);
-
-done:
 	kref_put(&ac->refcount, q6asm_audio_client_release);
 
 	return 0;
@@ -866,6 +894,7 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev, q6asm_cb cb,
 	kref_init(&ac->refcount);
 
 	init_waitqueue_head(&ac->cmd_wait);
+	init_completion(&ac->memory_reply.done);
 	mutex_init(&ac->cmd_lock);
 	spin_lock_init(&ac->lock);
 
@@ -1698,7 +1727,6 @@ static int q6asm_probe(struct apr_device *adev)
 
 	q6asm->dev = dev;
 	q6asm->adev = adev;
-	init_waitqueue_head(&q6asm->mem_wait);
 	spin_lock_init(&q6asm->slock);
 	dev_set_drvdata(dev, q6asm);
 

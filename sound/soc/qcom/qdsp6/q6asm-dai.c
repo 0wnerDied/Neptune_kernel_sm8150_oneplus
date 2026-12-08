@@ -254,9 +254,8 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 				       prtd->periods);
 
 	if (ret < 0) {
-		dev_err(dev, "Audio Start: Buffer Allocation failed rc = %d\n",
-							ret);
-		return -ENOMEM;
+		dev_err(dev, "Audio Start: Buffer Mapping failed rc = %d\n", ret);
+		return ret;
 	}
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
@@ -968,7 +967,6 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 
 	if (ret < 0) {
 		dev_err(dev, "Buffer Mapping failed ret:%d\n", ret);
-		ret = -ENOMEM;
 		goto q6_err;
 	}
 
