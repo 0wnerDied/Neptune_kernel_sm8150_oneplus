@@ -207,6 +207,13 @@ struct dpu_crtc {
  * @fingerprint_dim_alpha: Requested opacity of the optical dim layer
  * @fingerprint_dim_stage: Validated blend stage for the optical dim layer
  */
+enum dpu_fingerprint_dim_request {
+	DPU_FINGERPRINT_OFF,
+	DPU_FINGERPRINT_DIM_NORMAL,
+	DPU_FINGERPRINT_DIM_DOZE,
+	DPU_FINGERPRINT_AUTH_DONE,
+};
+
 struct dpu_crtc_state {
 	struct drm_crtc_state base;
 
@@ -228,7 +235,8 @@ struct dpu_crtc_state {
 	enum dpu_crtc_crc_source crc_source;
 	int crc_frame_skip_count;
 
-	bool fingerprint_dim_enabled;
+	enum dpu_fingerprint_dim_request fingerprint_request;
+	bool fingerprint_doze;
 	bool fingerprint_press_requested;
 	bool fingerprint_press_visible;
 	u8 fingerprint_dim_alpha;

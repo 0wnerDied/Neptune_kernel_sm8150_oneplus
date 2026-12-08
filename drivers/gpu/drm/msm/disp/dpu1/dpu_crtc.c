@@ -1115,7 +1115,8 @@ static void dpu_crtc_begin_frame(struct dpu_crtc *dpu_crtc)
 	dpu_crtc->play_count++;
 }
 
-static int dpu_crtc_fingerprint_hbm_off(struct dpu_kms *kms, struct drm_crtc *crtc)
+static int dpu_crtc_fingerprint_hbm_off(struct dpu_kms *kms, struct drm_crtc *crtc,
+					enum msm_dpu_fingerprint_scene scene, bool wait)
 {
 	int ret;
 
@@ -1123,9 +1124,11 @@ static int dpu_crtc_fingerprint_hbm_off(struct dpu_kms *kms, struct drm_crtc *cr
 	if (kms->fingerprint_owner != crtc)
 		return 0;
 
-	ret = kms->fingerprint_ops->set_hbm(kms->fingerprint_data, false);
-	kms->fingerprint_ops->report_ready(kms->fingerprint_data, false);
-	kms->fingerprint_ready = false;
+	ret = kms->fingerprint_ops->set_hbm(kms->fingerprint_data, scene, false);
+	if (!wait || ret) {
+		kms->fingerprint_ops->report_ready(kms->fingerprint_data, false);
+		kms->fingerprint_ready = false;
+	}
 	if (!ret)
 		kms->fingerprint_owner = NULL;
 	return ret;
@@ -1137,6 +1140,8 @@ static bool dpu_crtc_kickoff_fingerprint(struct drm_crtc *crtc,
 {
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+	enum msm_dpu_fingerprint_scene scene = cstate->fingerprint_doze ?
+		MSM_DPU_FINGERPRINT_DOZE : MSM_DPU_FINGERPRINT_NORMAL;
 	struct drm_connector *connector;
 	int ret;
 
@@ -1145,12 +1150,12 @@ static bool dpu_crtc_kickoff_fingerprint(struct drm_crtc *crtc,
 	if (connector && connector->state->crtc == crtc &&
 	    encoder->encoder_type == DRM_MODE_ENCODER_DSI) {
 		kms->fingerprint_owner = crtc;
-		ret = kms->fingerprint_ops->set_hbm(kms->fingerprint_data, true);
+		ret = kms->fingerprint_ops->set_hbm(kms->fingerprint_data, scene, true);
 	} else {
 		ret = -ENODEV;
 	}
 	if (ret) {
-		dpu_crtc_fingerprint_hbm_off(kms, crtc);
+		dpu_crtc_fingerprint_hbm_off(kms, crtc, scene, false);
 		WRITE_ONCE(cstate->fingerprint_result, ret);
 		_dpu_crtc_blend_setup(crtc, DPU_STAGE_BASE);
 		return false;
@@ -1162,13 +1167,42 @@ static bool dpu_crtc_kickoff_fingerprint(struct drm_crtc *crtc,
 	dpu_crtc_begin_frame(to_dpu_crtc(crtc));
 	ret = dpu_encoder_kickoff_and_wait_for_transfer(encoder);
 	if (ret) {
-		dpu_crtc_fingerprint_hbm_off(kms, crtc);
+		dpu_crtc_fingerprint_hbm_off(kms, crtc, scene, false);
 		WRITE_ONCE(cstate->fingerprint_result, ret);
 	} else {
 		kms->fingerprint_ready = cstate->fingerprint_press_visible;
 		kms->fingerprint_ops->report_ready(kms->fingerprint_data, kms->fingerprint_ready);
 	}
 
+	return true;
+}
+
+static bool dpu_crtc_kickoff_fingerprint_release(struct drm_crtc *crtc,
+						 struct drm_encoder *encoder)
+{
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+	enum msm_dpu_fingerprint_scene scene = MSM_DPU_FINGERPRINT_NORMAL;
+	bool wait;
+	int ret;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	if (kms->fingerprint_owner != crtc)
+		return false;
+
+	if (cstate->fingerprint_doze && cstate->fingerprint_request != DPU_FINGERPRINT_AUTH_DONE)
+		scene = MSM_DPU_FINGERPRINT_DOZE;
+	wait = scene == MSM_DPU_FINGERPRINT_DOZE && kms->fingerprint_ready;
+	ret = dpu_crtc_fingerprint_hbm_off(kms, crtc, scene, wait);
+	WRITE_ONCE(cstate->fingerprint_result, ret);
+	if (!wait || ret)
+		return false;
+
+	dpu_crtc_begin_frame(to_dpu_crtc(crtc));
+	ret = dpu_encoder_kickoff_and_wait_for_transfer(encoder);
+	kms->fingerprint_ops->report_ready(kms->fingerprint_data, false);
+	kms->fingerprint_ready = false;
+	WRITE_ONCE(cstate->fingerprint_result, ret);
 	return true;
 }
 
@@ -1184,9 +1218,11 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	bool optical_dim = cstate->fingerprint_dim_stage != DPU_STAGE_BASE;
 
-	if (dpu_kms->plane_cust && !optical_dim) {
+	if (dpu_kms->plane_cust &&
+	    (!cstate->num_mixers || drm_crtc_in_clone_mode(crtc->state))) {
 		scoped_guard(mutex, &dpu_kms->fingerprint_lock) {
-			int ret = dpu_crtc_fingerprint_hbm_off(dpu_kms, crtc);
+			int ret = dpu_crtc_fingerprint_hbm_off(dpu_kms, crtc,
+							      MSM_DPU_FINGERPRINT_NORMAL, false);
 
 			WRITE_ONCE(cstate->fingerprint_result, ret);
 		}
@@ -1226,8 +1262,14 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 
 		drm_for_each_encoder_mask(encoder, crtc->dev,
 				crtc->state->encoder_mask) {
-			if (optical_dim && dpu_crtc_kickoff_fingerprint(crtc, encoder))
-				goto end;
+			if (dpu_kms->plane_cust) {
+				bool submitted = optical_dim ?
+					dpu_crtc_kickoff_fingerprint(crtc, encoder) :
+					dpu_crtc_kickoff_fingerprint_release(crtc, encoder);
+
+				if (submitted)
+					goto end;
+			}
 			dpu_encoder_kickoff(encoder);
 			dpu_encoder_start_frame_done_timer(encoder);
 		}
@@ -1302,7 +1344,7 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 
 	if (kms->plane_cust) {
 		scoped_guard(mutex, &kms->fingerprint_lock)
-			dpu_crtc_fingerprint_hbm_off(kms, crtc);
+			dpu_crtc_fingerprint_hbm_off(kms, crtc, MSM_DPU_FINGERPRINT_NORMAL, false);
 	}
 
 	/* If disable is triggered while in self refresh mode,
@@ -1635,6 +1677,7 @@ static int dpu_crtc_check_fingerprint_dim(struct dpu_crtc_state *cstate)
 	struct drm_connector *connector;
 	struct drm_encoder *encoder;
 	struct drm_plane *plane;
+	enum msm_dpu_fingerprint_scene scene = MSM_DPU_FINGERPRINT_NORMAL;
 	bool command_display = false;
 	int alpha;
 
@@ -1642,7 +1685,8 @@ static int dpu_crtc_check_fingerprint_dim(struct dpu_crtc_state *cstate)
 	cstate->fingerprint_dim_alpha = 0;
 	cstate->fingerprint_result = 0;
 	cstate->fingerprint_press_visible = false;
-	if (!cstate->fingerprint_dim_enabled)
+	cstate->fingerprint_doze = false;
+	if (!kms->plane_cust)
 		return 0;
 
 	drm_for_each_encoder_mask(encoder, state->crtc->dev, state->encoder_mask) {
@@ -1659,9 +1703,25 @@ static int dpu_crtc_check_fingerprint_dim(struct dpu_crtc_state *cstate)
 		connector_state = drm_atomic_get_new_connector_state(state->state, connector);
 		if (!connector_state)
 			connector_state = connector->state;
-		if (connector_state->legacy_lp_mode != DRM_CONNECTOR_LEGACY_LP_ON)
-			goto reset;
-		alpha = kms->fingerprint_ops->read_dim_alpha(kms->fingerprint_data);
+		cstate->fingerprint_doze =
+			connector_state->legacy_lp_mode == DRM_CONNECTOR_LEGACY_LP_DOZE ||
+			connector_state->legacy_lp_mode == DRM_CONNECTOR_LEGACY_LP_DOZE_SUSPEND;
+
+		switch (cstate->fingerprint_request) {
+		case DPU_FINGERPRINT_OFF:
+		case DPU_FINGERPRINT_AUTH_DONE:
+			return 0;
+		case DPU_FINGERPRINT_DIM_DOZE:
+			if (!cstate->fingerprint_doze)
+				goto reset;
+			scene = MSM_DPU_FINGERPRINT_DOZE;
+			break;
+		case DPU_FINGERPRINT_DIM_NORMAL:
+			if (connector_state->legacy_lp_mode != DRM_CONNECTOR_LEGACY_LP_ON)
+				goto reset;
+			break;
+		}
+		alpha = kms->fingerprint_ops->read_dim_alpha(kms->fingerprint_data, scene);
 	}
 	if (alpha <= 0)
 		goto reset;
@@ -1699,20 +1759,25 @@ static int dpu_crtc_check_fingerprint_dim(struct dpu_crtc_state *cstate)
 		}
 	}
 
-	if (last == DPU_STAGE_BASE)
+	if (last == DPU_STAGE_BASE) {
+		if (cstate->fingerprint_doze)
+			return 0;
 		goto reset;
+	}
+	cstate->fingerprint_press_visible = cstate->fingerprint_press_requested &&
+					   pressed != DPU_STAGE_BASE;
+	if (cstate->fingerprint_doze && !cstate->fingerprint_press_visible)
+		return 0;
 	if (icon != DPU_STAGE_BASE && pressed != DPU_STAGE_BASE && icon >= pressed)
 		return -EINVAL;
 	if (last + 1 >= _dpu_crtc_get_kms(state->crtc)->catalog->caps->max_mixer_blendstages)
 		return -EINVAL;
 
 	cstate->fingerprint_dim_stage = icon ?: pressed ?: last + 1;
-	cstate->fingerprint_press_visible = cstate->fingerprint_press_requested &&
-					   pressed != DPU_STAGE_BASE;
 	return 0;
 
 reset:
-	cstate->fingerprint_dim_enabled = false;
+	cstate->fingerprint_request = DPU_FINGERPRINT_OFF;
 	cstate->fingerprint_press_requested = false;
 	return 0;
 }
@@ -1754,7 +1819,8 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 				crtc->base.id, crtc_state->enable,
 				crtc_state->active);
 		memset(&cstate->new_perf, 0, sizeof(cstate->new_perf));
-		cstate->fingerprint_dim_enabled = false;
+		cstate->fingerprint_request = DPU_FINGERPRINT_OFF;
+		cstate->fingerprint_doze = false;
 		cstate->fingerprint_press_requested = false;
 		cstate->fingerprint_press_visible = false;
 		cstate->fingerprint_dim_alpha = 0;
@@ -2097,6 +2163,11 @@ int msm_dpu_set_fingerprint_request(struct drm_connector *connector,
 		}
 	}
 
+	/* The Goodix HAL also writes 2 during normal-screen authentication. */
+	if (request == MSM_DPU_FINGERPRINT_DIM_DOZE &&
+	    connector->state->legacy_lp_mode == DRM_CONNECTOR_LEGACY_LP_ON)
+		goto unlock;
+
 	state = drm_atomic_commit_alloc(dev);
 	if (!state) {
 		ret = -ENOMEM;
@@ -2112,9 +2183,18 @@ int msm_dpu_set_fingerprint_request(struct drm_connector *connector,
 	cstate = to_dpu_crtc_state(crtc_state);
 	switch (request) {
 	case MSM_DPU_FINGERPRINT_DIM:
-		cstate->fingerprint_dim_enabled = enable;
+		cstate->fingerprint_request = enable ? DPU_FINGERPRINT_DIM_NORMAL :
+						       DPU_FINGERPRINT_OFF;
 		if (!enable)
 			cstate->fingerprint_press_requested = false;
+		break;
+	case MSM_DPU_FINGERPRINT_DIM_DOZE:
+		cstate->fingerprint_request = DPU_FINGERPRINT_DIM_DOZE;
+		cstate->fingerprint_press_requested = true;
+		break;
+	case MSM_DPU_FINGERPRINT_AUTH_DONE:
+		cstate->fingerprint_request = DPU_FINGERPRINT_AUTH_DONE;
+		cstate->fingerprint_press_requested = false;
 		break;
 	case MSM_DPU_FINGERPRINT_PRESS:
 		cstate->fingerprint_press_requested = enable;
@@ -2129,8 +2209,10 @@ int msm_dpu_set_fingerprint_request(struct drm_connector *connector,
 		ret = drm_atomic_commit(state);
 	if (!ret) {
 		ret = READ_ONCE(cstate->fingerprint_result);
-		if (!ret && enable && request == MSM_DPU_FINGERPRINT_DIM &&
-		    !cstate->fingerprint_dim_enabled)
+		if (!ret && enable &&
+		    (request == MSM_DPU_FINGERPRINT_DIM ||
+		     request == MSM_DPU_FINGERPRINT_DIM_DOZE) &&
+		    cstate->fingerprint_request == DPU_FINGERPRINT_OFF)
 			ret = -EPIPE;
 	}
 put:
