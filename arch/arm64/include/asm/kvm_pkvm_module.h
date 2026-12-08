@@ -16,13 +16,19 @@ struct pkvm_sglist_page {
 	u8	order;
 } __packed;
 
-#if defined(CONFIG_MODULES) && defined(CONFIG_KVM)
+enum pkvm_smc_handler_ret {
+	GUEST_SMC_HANDLED,
+	GUEST_SMC_NOT_HANDLED,
+	GUEST_SMC_NEED_TOPUP,
+};
+
 enum pkvm_psci_notification {
 	PKVM_PSCI_CPU_SUSPEND,
 	PKVM_PSCI_SYSTEM_SUSPEND,
 	PKVM_PSCI_CPU_ENTRY,
 };
 
+#if defined(CONFIG_MODULES) && defined(CONFIG_KVM)
 struct kvm_power_domain;
 struct kvm_power_domain_ops;
 struct kvm_hyp_iommu_domain;
@@ -42,12 +48,6 @@ struct pkvm_module_trng_ops {
 
 	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
-};
-
-enum pkvm_smc_handler_ret {
-	GUEST_SMC_HANDLED,
-	GUEST_SMC_NOT_HANDLED,
-	GUEST_SMC_NEED_TOPUP,
 };
 
 /**
