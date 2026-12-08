@@ -9,10 +9,12 @@
  */
 
 #include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/overflow.h>
@@ -27,6 +29,7 @@
 #include <linux/types.h>
 #include <linux/usb/gadget.h>
 #include <linux/workqueue.h>
+#include <soc/qcom/qcom-spmi-pmic.h>
 
 /* clang-format off */
 #define BATTERY_CHARGER_STATUS_1			0x06
@@ -1750,6 +1753,262 @@ static const struct power_supply_desc smb5_battery_desc = {
 	.get_property = smb5_get_battery_property,
 };
 
+#define PM8150B_FG_SOC_RT_STS		0x4010
+#define PM8150B_FG_SOC_READY		BIT(1)
+#define PM8150B_FG_SOC_EN_CTL		0x4046
+#define PM8150B_FG_ALG_ENABLE		BIT(7)
+#define PM8150B_FG_PEEK_MUX		0x41ee
+#define PM8150B_FG_PEEK_ALG		0xac
+#define PM8150B_FG_PEEK_STATUS		0x41ef
+#define PM8150B_FG_ALG_ACTIVE		BIT(3)
+#define PM8150B_FG_ADC_RT_STS		0x4210
+#define PM8150B_FG_BATT_MISSING		BIT(0)
+#define PM8150B_FG_MEM_RT_STS		0x4310
+#define PM8150B_FG_DMA_GRANTED		BIT(3)
+#define PM8150B_FG_MEM_ARB		0x4340
+#define PM8150B_FG_MEM_ARB_REQ		BIT(0)
+#define PM8150B_FG_MEM_CFG		0x4350
+#define PM8150B_FG_MEM_CFG_REQ		BIT(7)
+#define PM8150B_FG_MEM_CFG_IACS		BIT(5)
+#define PM8150B_FG_DMA_STATUS		0x4370
+#define PM8150B_FG_DMA_ERROR		GENMASK(2, 1)
+#define PM8150B_FG_DMA_CTL		0x4371
+#define PM8150B_FG_DMA_PARTITION	BIT(1)
+
+/* Gen4 DMA addresses for SRAM words 65, 299, 331, 368/371 and 417/425. */
+#define PM8150B_FG_PROFILE		0x4522
+#define PM8150B_FG_PROFILE_STATE		0x4750
+#define PM8150B_FG_ESR			0x485e
+#define PM8150B_FG_RSLOW_V1		0x48a8
+#define PM8150B_FG_RSLOW_V2		0x48ae
+#define PM8150B_FG_OCV_V1		0x4936
+#define PM8150B_FG_OCV_V2		0x4946
+#define PM8150B_FG_OCV_MASK		GENMASK(14, 0)
+#define PM8150B_FG_PROFILE_PREFIX_LEN	24
+
+struct pm8150b_fg {
+	struct regmap *regmap;
+	/* Serialize DMA requests and the checks around each SRAM read. */
+	struct mutex lock;
+	bool rev1;
+	u8 profile_prefix[PM8150B_FG_PROFILE_PREFIX_LEN];
+};
+
+struct pm8150b_fg_sample {
+	__le16 esr;
+	__le16 rslow;
+	__le16 ocv;
+};
+
+static int pm8150b_fg_ready(struct regmap *map)
+{
+	unsigned int status;
+	int ret;
+
+	ret = regmap_read(map, PM8150B_FG_ADC_RT_STS, &status);
+	if (ret || (status & PM8150B_FG_BATT_MISSING))
+		return ret ?: -ENODATA;
+
+	ret = regmap_read(map, PM8150B_FG_SOC_EN_CTL, &status);
+	if (ret || !(status & PM8150B_FG_ALG_ENABLE))
+		return ret ?: -ENODATA;
+
+	ret = regmap_read(map, PM8150B_FG_SOC_RT_STS, &status);
+	if (ret || !(status & PM8150B_FG_SOC_READY))
+		return ret ?: -ENODATA;
+
+	return 0;
+}
+
+static int pm8150b_fg_read_sram(struct pm8150b_fg *fg,
+				struct pm8150b_fg_sample *sample)
+{
+	/* Values from the stock profile integrity check after a completed load. */
+	static const u8 valid_states[] = { 0x03, 0x07, 0x09, 0x0d, 0x13, 0x17, 0x1d };
+	u8 profile[PM8150B_FG_PROFILE_PREFIX_LEN];
+	struct regmap *map = fg->regmap;
+	unsigned int status;
+	int ret;
+
+	ret = regmap_read(map, PM8150B_FG_PROFILE_STATE, &status);
+	if (ret || !memchr(valid_states, status, sizeof(valid_states)))
+		return ret ?: -ENODATA;
+
+	ret = regmap_bulk_read(map, PM8150B_FG_PROFILE, profile, sizeof(profile));
+	if (ret || memcmp(profile, fg->profile_prefix, sizeof(profile)))
+		return ret ?: -ENODATA;
+
+	ret = regmap_bulk_read(map, PM8150B_FG_ESR, &sample->esr, sizeof(sample->esr));
+	if (ret)
+		return ret;
+	ret = regmap_bulk_read(map, fg->rev1 ? PM8150B_FG_RSLOW_V1 : PM8150B_FG_RSLOW_V2,
+			       &sample->rslow, sizeof(sample->rslow));
+	if (ret)
+		return ret;
+	ret = regmap_bulk_read(map, fg->rev1 ? PM8150B_FG_OCV_V1 : PM8150B_FG_OCV_V2,
+			       &sample->ocv, sizeof(sample->ocv));
+	if (ret)
+		return ret;
+
+	ret = regmap_read(map, PM8150B_FG_DMA_STATUS, &status);
+	if (ret || (status & PM8150B_FG_DMA_ERROR))
+		return ret ?: -EIO;
+	ret = regmap_read(map, PM8150B_FG_MEM_RT_STS, &status);
+	if (ret || !(status & PM8150B_FG_DMA_GRANTED))
+		return ret ?: -EIO;
+
+	return 0;
+}
+
+static int pm8150b_fg_read_sample(struct pm8150b_fg *fg,
+				  struct pm8150b_fg_sample *sample)
+{
+	const unsigned int cfg_mask = PM8150B_FG_MEM_CFG_REQ | PM8150B_FG_MEM_CFG_IACS;
+	struct regmap *map = fg->regmap;
+	int ret, release_cfg, release_arb;
+	unsigned int cfg, status;
+
+	guard(mutex)(&fg->lock);
+	ret = pm8150b_fg_ready(map);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(map, PM8150B_FG_DMA_CTL, &status);
+	if (ret || !(status & PM8150B_FG_DMA_PARTITION))
+		return ret ?: -ENODATA;
+
+	if (fg->rev1) {
+		/* Rev 1 needs the fuel gauge algorithm to be idle for DMA. */
+		ret = regmap_read(map, PM8150B_FG_PEEK_MUX, &status);
+		if (ret || status != PM8150B_FG_PEEK_ALG)
+			return ret ?: -ENODATA;
+		ret = regmap_read_poll_timeout(map, PM8150B_FG_PEEK_STATUS, status,
+					       !(status & PM8150B_FG_ALG_ACTIVE), 10000, 350000);
+		if (ret)
+			return ret;
+		usleep_range(1000, 1001);
+	}
+
+	ret = regmap_read(map, PM8150B_FG_MEM_ARB, &status);
+	if (ret || (status & PM8150B_FG_MEM_ARB_REQ))
+		return ret ?: -EBUSY;
+	ret = regmap_read(map, PM8150B_FG_MEM_CFG, &cfg);
+	if (ret || (cfg & PM8150B_FG_MEM_CFG_REQ))
+		return ret ?: -EBUSY;
+
+	ret = regmap_set_bits(map, PM8150B_FG_MEM_ARB, PM8150B_FG_MEM_ARB_REQ);
+	if (ret)
+		goto release;
+	ret = regmap_update_bits(map, PM8150B_FG_MEM_CFG, cfg_mask, PM8150B_FG_MEM_CFG_REQ);
+	if (ret)
+		goto release;
+	usleep_range(40, 41);
+	ret = regmap_read_poll_timeout(map, PM8150B_FG_MEM_RT_STS, status,
+				       status & PM8150B_FG_DMA_GRANTED, 30, 10000);
+	if (ret)
+		goto release;
+	if (fg->rev1)
+		usleep_range(1000, 1001);
+
+	ret = pm8150b_fg_read_sram(fg, sample);
+release:
+	release_cfg = regmap_update_bits(map, PM8150B_FG_MEM_CFG, cfg_mask, cfg & cfg_mask);
+	release_arb = regmap_clear_bits(map, PM8150B_FG_MEM_ARB, PM8150B_FG_MEM_ARB_REQ);
+	if (ret || release_cfg || release_arb)
+		return ret ?: release_cfg ?: release_arb;
+
+	return pm8150b_fg_ready(map);
+}
+
+static int pm8150b_fg_get_property(struct power_supply *psy,
+				   const struct power_supply_ext *ext, void *data,
+				   enum power_supply_property prop,
+				   union power_supply_propval *val)
+{
+	struct pm8150b_fg_sample sample;
+	u16 esr, rslow, ocv;
+	int ret;
+
+	ret = pm8150b_fg_read_sample(data, &sample);
+	if (ret) {
+		dev_dbg_ratelimited(&psy->dev, "Fuel gauge telemetry unavailable: %d\n", ret);
+		return -ENODATA;
+	}
+
+	esr = le16_to_cpu(sample.esr);
+	rslow = le16_to_cpu(sample.rslow);
+	ocv = le16_to_cpu(sample.ocv) & PM8150B_FG_OCV_MASK;
+	if (!esr || esr == U16_MAX || rslow == U16_MAX || !ocv || ocv == PM8150B_FG_OCV_MASK)
+		return -ENODATA;
+
+	switch (prop) {
+	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
+		val->intval = div_u64(244141ULL * ocv, 1000);
+		return 0;
+	case POWER_SUPPLY_PROP_INTERNAL_RESISTANCE:
+		val->intval = div_u64(244141ULL * esr, 1000) + div_u64(244141ULL * rslow, 1000);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static const enum power_supply_property pm8150b_fg_properties[] = {
+	POWER_SUPPLY_PROP_VOLTAGE_OCV,
+	POWER_SUPPLY_PROP_INTERNAL_RESISTANCE,
+};
+
+static const struct power_supply_ext pm8150b_fg_extension = {
+	.name = "pm8150b-fg",
+	.properties = pm8150b_fg_properties,
+	.num_properties = ARRAY_SIZE(pm8150b_fg_properties),
+	.get_property = pm8150b_fg_get_property,
+};
+
+static void smb5_unregister_fg_telemetry(void *data)
+{
+	power_supply_unregister_extension(data, &pm8150b_fg_extension);
+}
+
+static int smb5_register_fg_telemetry(struct smb_chip *chip)
+{
+	const struct qcom_spmi_pmic *pmic;
+	struct device *dev = chip->dev;
+	struct pm8150b_fg *fg;
+	int ret;
+
+	if (!device_property_present(dev, "qcom,fg-profile-prefix"))
+		return 0;
+
+	pmic = qcom_pmic_get(dev);
+	if (IS_ERR(pmic) || pmic->subtype != PM8150B_SUBTYPE ||
+	    (pmic->major != 1 && pmic->major != 2))
+		return 0;
+	ret = device_property_count_u8(dev, "qcom,fg-profile-prefix");
+	if (ret < 0)
+		return ret;
+	if (ret != PM8150B_FG_PROFILE_PREFIX_LEN)
+		return -EINVAL;
+
+	fg = devm_kzalloc(dev, sizeof(*fg), GFP_KERNEL);
+	if (!fg)
+		return -ENOMEM;
+
+	ret = device_property_read_u8_array(dev, "qcom,fg-profile-prefix", fg->profile_prefix,
+					    sizeof(fg->profile_prefix));
+	if (ret)
+		return ret;
+
+	fg->regmap = chip->regmap;
+	fg->rev1 = pmic->major == 1;
+	mutex_init(&fg->lock);
+	ret = power_supply_register_extension(chip->batt_psy, &pm8150b_fg_extension, dev, fg);
+	if (ret)
+		return ret;
+
+	return devm_add_action_or_reset(dev, smb5_unregister_fg_telemetry, chip->batt_psy);
+}
+
 #if IS_REACHABLE(CONFIG_BATTERY_BQ27XXX)
 /*
  * Ice Health reads its remaining capacity in µAh from this attribute.
@@ -1832,6 +2091,10 @@ static int smb5_register_battery_supply(struct smb_chip *chip)
 						     &config);
 	if (IS_ERR(chip->batt_psy))
 		return PTR_ERR(chip->batt_psy);
+
+	ret = smb5_register_fg_telemetry(chip);
+	if (ret)
+		return ret;
 
 	chip->battery_nb.notifier_call = smb5_battery_changed;
 	ret = power_supply_reg_notifier(&chip->battery_nb);
