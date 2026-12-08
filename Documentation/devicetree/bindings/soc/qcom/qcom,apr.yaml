@@ -105,6 +105,9 @@ patternProperties:
           - qcom,q6adm
           - qcom,q6apm
           - qcom,q6prm
+          - qcom,q6voice-mvm
+          - qcom,q6voice-cvs
+          - qcom,q6voice-cvp
 
 required:
   - compatible
