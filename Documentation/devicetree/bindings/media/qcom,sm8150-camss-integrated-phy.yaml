@@ -104,6 +104,10 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: JPEG encoder and DMA scaler
 
+  qcom,lrme:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Low-resolution motion estimator for video stabilization
+
   power-domains:
     items:
       - description: IFE0 GDSC
