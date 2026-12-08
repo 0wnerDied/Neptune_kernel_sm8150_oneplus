@@ -377,6 +377,7 @@ struct venus_buffer {
 
 struct clock_data {
 	u32 core_id;
+	u32 work_route;
 	unsigned long freq;
 	unsigned long vpp_freq;
 	unsigned long vsp_freq;

@@ -1213,12 +1213,12 @@ pkt_session_set_property_4xx(struct hfi_session_set_property_pkt *pkt,
 	 */
 	switch (ptype) {
 	case HFI_PROPERTY_PARAM_BUFFER_COUNT_ACTUAL: {
-		struct hfi_buffer_count_actual *in = pdata;
+		struct hfi_buffer_count_actual_4xx *in = pdata;
 		struct hfi_buffer_count_actual_4xx *count = prop_data;
 
 		count->count_actual = in->count_actual;
 		count->type = in->type;
-		count->count_min_host = in->count_actual;
+		count->count_min_host = in->count_min_host;
 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*count);
 		break;
 	}
@@ -1227,6 +1227,13 @@ pkt_session_set_property_4xx(struct hfi_session_set_property_pkt *pkt,
 
 		wm->video_work_mode = in->video_work_mode;
 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*wm);
+		break;
+	}
+	case HFI_PROPERTY_PARAM_WORK_ROUTE: {
+		struct hfi_video_work_route *in = pdata, *route = prop_data;
+
+		route->video_work_route = in->video_work_route;
+		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*route);
 		break;
 	}
 	case HFI_PROPERTY_CONFIG_OPERATING_RATE:
@@ -1281,6 +1288,7 @@ pkt_session_set_property_4xx(struct hfi_session_set_property_pkt *pkt,
 		if (min_qp > 0xff || max_qp > 0xff)
 			return -ERANGE;
 
+		memset(range, 0, sizeof(*range));
 		range->min_qp.layer_id = 0xFF;
 		range->max_qp.layer_id = 0xFF;
 		range->min_qp.qp_packed = (min_qp & 0xFF) | ((min_qp & 0xFF) << 8) |
@@ -1290,6 +1298,13 @@ pkt_session_set_property_4xx(struct hfi_session_set_property_pkt *pkt,
 		range->min_qp.enable = 7;
 		range->max_qp.enable = 7;
 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*range);
+		break;
+	}
+	case HFI_PROPERTY_CONFIG_VENC_FRAME_QP_4XX: {
+		struct hfi_quantization_v2 *qp = prop_data;
+
+		memcpy(qp, pdata, sizeof(*qp));
+		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*qp);
 		break;
 	}
 	case HFI_PROPERTY_CONFIG_VENC_MAX_BITRATE:
@@ -1342,13 +1357,6 @@ pkt_session_set_property_6xx(struct hfi_session_set_property_pkt *pkt,
 
 		cq->frame_quality = in->frame_quality;
 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*cq);
-		break;
-	}
-	case HFI_PROPERTY_PARAM_WORK_ROUTE: {
-		struct hfi_video_work_route *in = pdata, *wr = prop_data;
-
-		wr->video_work_route = in->video_work_route;
-		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*wr);
 		break;
 	}
 	default:

@@ -1449,7 +1449,7 @@ static int venus_session_set_property(struct venus_inst *inst, u32 ptype,
 {
 	struct venus_hfi_device *hdev = to_hfi_priv(inst->core);
 	struct hfi_session_set_property_pkt *pkt;
-	u8 packet[IFACEQ_VAR_LARGE_PKT_SIZE];
+	u8 packet[IFACEQ_VAR_LARGE_PKT_SIZE] = {};
 	int ret;
 
 	pkt = (struct hfi_session_set_property_pkt *)packet;
