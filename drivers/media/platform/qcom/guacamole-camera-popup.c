@@ -517,7 +517,7 @@ static int guacamole_popup_parse_calibration(const char *buf, size_t count, u16 
 	memcpy(data, buf, count);
 	data[count] = '\0';
 
-	for (i = 0; i < POPUP_CALIBRATION_FIELDS; i++) {
+	for (i = 0; i < POPUP_SENSITIVITY; i++) {
 		char *field = strsep(&cursor, ",");
 
 		if (!field || kstrtou16(field, 10, &cal[i]))
@@ -526,7 +526,12 @@ static int guacamole_popup_parse_calibration(const char *buf, size_t count, u16 
 			return -EINVAL;
 	}
 
-	if (cursor || !cal[POPUP_DOWN_LIMIT] || !cal[POPUP_UP_LIMIT] ||
+	/* The Ice CameraHelper fallback omits the stock default sensitivity. */
+	cal[POPUP_SENSITIVITY] = GUACAMOLE_POPUP_SENSITIVITY_0P034MT;
+	if (cursor && kstrtou16(cursor, 10, &cal[POPUP_SENSITIVITY]))
+		return -EINVAL;
+
+	if (!cal[POPUP_DOWN_LIMIT] || !cal[POPUP_UP_LIMIT] ||
 	    !cal[POPUP_TRAVEL] || cal[POPUP_SENSITIVITY] != GUACAMOLE_POPUP_SENSITIVITY_0P034MT)
 		return -EINVAL;
 
