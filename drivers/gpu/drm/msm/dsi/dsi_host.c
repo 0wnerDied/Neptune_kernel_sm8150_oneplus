@@ -689,6 +689,13 @@ unsigned long dsi_byte_clk_get_rate(struct mipi_dsi_host *host, bool is_bonded_d
 	return msm_host->fixed_byte_clk_rate;
 }
 
+unsigned long msm_dsi_host_get_fixed_bit_clk_rate(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	return msm_host->fixed_byte_clk_rate * 8;
+}
+
 static int dsi_calc_pclk(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 {
 	unsigned int bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);

@@ -512,6 +512,7 @@ static int dsi_mgr_attach_panel_capabilities(struct msm_dsi *msm_dsi,
 struct dsi_panel_topology {
 	struct drm_property *property;
 	struct drm_property_blob *blob;
+	unsigned long bit_clk_rate;
 };
 
 static void dsi_mgr_put_panel_topology(struct drm_device *dev, void *data)
@@ -524,12 +525,13 @@ static void dsi_mgr_put_panel_topology(struct drm_device *dev, void *data)
 static void dsi_mgr_update_panel_topology(struct drm_connector *connector,
 					  void *data)
 {
-	static const char format[] = "mode_name=%s\n"
+	static const char format[] = "mode_name=%s\n%s"
 				     "topology=sde_dualpipe_dscmerge\n";
 	struct dsi_panel_topology *topology = data;
 	struct drm_device *dev = connector->dev;
 	struct list_head *modes = &connector->modes;
 	const struct drm_display_mode *mode;
+	char link_rate[sizeof("bit_clk_rate=18446744073709551615\n")] = {};
 	size_t size, len = 0;
 	char *info = NULL;
 	int ret = 0;
@@ -540,13 +542,17 @@ static void dsi_mgr_update_panel_topology(struct drm_connector *connector,
 	 * topology entry with the corresponding mode in the probed list.
 	 */
 	if (!list_empty(modes)) {
+		if (topology->bit_clk_rate)
+			scnprintf(link_rate, sizeof(link_rate), "bit_clk_rate=%lu\n",
+				  topology->bit_clk_rate);
+
 		size = array_size(list_count_nodes(modes),
-				  sizeof(format) + DRM_DISPLAY_MODE_LEN);
+				  sizeof(format) + DRM_DISPLAY_MODE_LEN + strlen(link_rate));
 		info = kmalloc(size, GFP_KERNEL);
 		if (info)
 			list_for_each_entry(mode, modes, head)
 				len += scnprintf(info + len, size - len, format,
-						 mode->name);
+						 mode->name, link_rate);
 	}
 
 	drm_modeset_lock(&dev->mode_config.connection_mutex, NULL);
@@ -564,7 +570,8 @@ static void dsi_mgr_update_panel_topology(struct drm_connector *connector,
 	kfree(info);
 }
 
-static int dsi_mgr_attach_panel_topology(struct drm_connector *connector)
+static int dsi_mgr_attach_panel_topology(struct msm_dsi *msm_dsi,
+					 struct drm_connector *connector)
 {
 	struct drm_device *dev = connector->dev;
 	struct dsi_panel_topology *topology;
@@ -574,6 +581,7 @@ static int dsi_mgr_attach_panel_topology(struct drm_connector *connector)
 	if (!topology)
 		return -ENOMEM;
 
+	topology->bit_clk_rate = msm_dsi_host_get_fixed_bit_clk_rate(msm_dsi->host);
 	topology->property = drm_property_create(dev,
 						 DRM_MODE_PROP_BLOB |
 						 DRM_MODE_PROP_IMMUTABLE,
@@ -635,7 +643,7 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 	if (ret || !msm_dsi_get_dsc_config(msm_dsi) || msm_dsi_is_bonded_dsi(msm_dsi))
 		return ret;
 
-	ret = dsi_mgr_attach_panel_topology(connector);
+	ret = dsi_mgr_attach_panel_topology(msm_dsi, connector);
 	if (ret || !msm_dsi_is_cmd_mode(msm_dsi))
 		return ret;
 
