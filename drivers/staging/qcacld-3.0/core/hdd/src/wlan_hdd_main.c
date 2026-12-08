@@ -47,6 +47,7 @@
 #include <wlan_hdd_wext.h>
 #include "wlan_hdd_trace.h"
 #include "wlan_hdd_ioctl.h"
+#include "wlan_hdd_ctrl.h"
 #include "wlan_hdd_ftm.h"
 #include "wlan_hdd_power.h"
 #include "wlan_hdd_stats.h"
@@ -15678,42 +15679,36 @@ static ssize_t wlan_hdd_state_ctrl_param_write(struct file *filp,
 						size_t count,
 						loff_t *f_pos)
 {
-	char buf[3];
-	static const char wlan_off_str[] = "OFF";
-	static const char wlan_on_str[] = "ON";
-	int ret;
+	char buf[HDD_WLAN_CTRL_MAX_SIZE];
+	enum hdd_wlan_ctrl_command command;
+	struct hdd_context *hdd_ctx;
 	unsigned long rc;
-	struct hdd_context *hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
-	bool turning_on = false;
 
-	if (copy_from_user(buf, user_buf, 3)) {
+	if (!count || count > sizeof(buf))
+		return -EINVAL;
+
+	if (copy_from_user(buf, user_buf, count)) {
 		pr_err("Failed to read buffer\n");
 		return -EINVAL;
 	}
 
-	if (strncmp(buf, wlan_off_str, strlen(wlan_off_str)) == 0) {
+	command = hdd_wlan_ctrl_parse(buf, count);
+	if (command == HDD_WLAN_CTRL_INVALID)
+		return -EINVAL;
+
+	if (command == HDD_WLAN_CTRL_OFF) {
 		hdd_info("Wifi turning off from UI\n");
 		hdd_inform_wifi_off();
-		goto exit;
+		return count;
 	}
 
-	if (strncmp(buf, wlan_on_str, strlen(wlan_on_str)) == 0) {
-		hdd_info("Wifi Turning On from UI\n");
-		turning_on = true;
-	}
-
-	if (strncmp(buf, wlan_on_str, strlen(wlan_on_str)) != 0) {
-		pr_err("Invalid value received from framework");
-		goto exit;
-	}
-
+	hdd_info("Wifi Turning On from UI\n");
 	if (!cds_is_driver_loaded() || cds_is_driver_recovering()) {
 		rc = wait_for_completion_timeout(&wlan_start_comp,
 				msecs_to_jiffies(HDD_WLAN_START_WAIT_TIME));
 		if (!rc) {
-			pr_err("Timed-out!!");
-			ret = -EINVAL;
-			return ret;
+			pr_err("Timed-out!!\n");
+			return -EINVAL;
 		}
 	}
 
@@ -15721,11 +15716,10 @@ static ssize_t wlan_hdd_state_ctrl_param_write(struct file *filp,
 	 * Flush idle shutdown work for cases to synchronize the wifi on
 	 * during the idle shutdown.
 	 */
+	hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
 	if (hdd_ctx)
 		hdd_psoc_idle_timer_stop(hdd_ctx);
-exit:
-	if (turning_on)
-		hdd_inform_wifi_on();
+	hdd_inform_wifi_on();
 
 	return count;
 }
