@@ -55,6 +55,18 @@
 			sound-dai = <&tfa_receiver>, <&tfa_speaker>;
 		};
 	};
+
+	quat-vi-dai-link {
+		link-name = "Quaternary MI2S TX_Hostless";
+
+		cpu {
+			sound-dai = <&q6afedai QUATERNARY_MI2S_TX>;
+		};
+
+		codec {
+			sound-dai = <&tfa_receiver>, <&tfa_speaker>;
+		};
+	};
 };
 
 &tfa_receiver {
