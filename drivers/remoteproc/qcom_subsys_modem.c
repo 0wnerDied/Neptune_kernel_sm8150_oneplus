@@ -17,9 +17,11 @@ struct qcom_subsys_modem {
 	struct device dev;
 	struct cdev cdev;
 	struct rproc *rproc;
+	struct work_struct boot_work;
 	struct work_struct stop_work;
 	struct mutex lock;
 	unsigned int users;
+	int boot_result;
 	bool accepting_opens;
 	bool power_held;
 };
@@ -79,6 +81,14 @@ static struct attribute *qcom_subsys_modem_attrs[] = {
 };
 ATTRIBUTE_GROUPS(qcom_subsys_modem);
 
+static void qcom_subsys_modem_boot(struct work_struct *work)
+{
+	struct qcom_subsys_modem *modem =
+		container_of(work, struct qcom_subsys_modem, boot_work);
+
+	modem->boot_result = rproc_boot(modem->rproc);
+}
+
 static void qcom_subsys_modem_stop(struct work_struct *work)
 {
 	struct qcom_subsys_modem *modem =
@@ -112,7 +122,10 @@ static int qcom_subsys_modem_open(struct inode *inode, struct file *file)
 	}
 
 	if (!modem->power_held) {
-		ret = rproc_boot(modem->rproc);
+		/* Request firmware with the kernel worker's credentials. */
+		schedule_work(&modem->boot_work);
+		flush_work(&modem->boot_work);
+		ret = modem->boot_result;
 		if (ret)
 			goto out;
 		modem->power_held = true;
@@ -172,6 +185,7 @@ struct qcom_subsys_modem *qcom_subsys_modem_register(struct rproc *rproc)
 	modem->dev.type = &qcom_subsys_modem_type;
 	modem->dev.groups = qcom_subsys_modem_groups;
 	mutex_init(&modem->lock);
+	INIT_WORK(&modem->boot_work, qcom_subsys_modem_boot);
 	INIT_WORK(&modem->stop_work, qcom_subsys_modem_stop);
 
 	ret = dev_set_name(&modem->dev, "subsys0");
