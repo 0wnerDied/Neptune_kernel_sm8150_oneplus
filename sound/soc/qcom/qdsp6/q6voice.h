@@ -80,11 +80,15 @@ int q6voice_shared_command(enum q6voice_mode mode, enum q6voice_service_id id,
 struct q6voice_calibration *q6voice_cal_map(enum q6voice_mode mode, struct device *dev,
 					   const struct q6voice_cal_key *key);
 int q6voice_cal_register(enum q6voice_mode mode, struct q6voice_calibration *cal);
+int q6voice_cal_deregister(enum q6voice_mode mode, struct q6voice_calibration *cal);
 int q6voice_cal_release(enum q6voice_mode mode, struct q6voice_calibration *cal,
 		       bool disconnected);
 int q6voice_start(enum q6voice_mode mode, const struct q6voice_route *route);
 int q6voice_stop(enum q6voice_mode mode);
 int q6voice_standby(enum q6voice_mode mode, bool standby);
+int q6voice_route_pause(enum q6voice_mode mode);
+int q6voice_route_resume(enum q6voice_mode mode, const struct q6voice_route *route,
+			bool standby);
 int q6voice_get_version(char version[Q6VOICE_VERSION_SIZE]);
 int q6voice_get_control(enum q6voice_control control, long value[3]);
 int q6voice_set_control(enum q6voice_control control, u32 vsid, u32 value, u16 ramp);

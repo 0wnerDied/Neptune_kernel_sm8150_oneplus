@@ -28,10 +28,13 @@
 #define VSS_IMVM_CMD_START_VOICE		0x00011190
 #define VSS_IMVM_CMD_STANDBY_VOICE		0x00011191
 #define VSS_IMVM_CMD_STOP_VOICE			0x00011192
+#define VSS_IMVM_CMD_PAUSE_VOICE		0x0001137d
 #define VSS_ISTREAM_CMD_SET_TTY_MODE		0x00011196
 #define APR_CMD_DESTROY_SESSION			0x0001003c
 #define VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V2	0x000112bf
 #define VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V3	0x00013169
+#define VSS_IVOCPROC_CMD_SET_DEVICE_V2		0x000112c6
+#define VSS_IVOCPROC_CMD_SET_DEVICE_V3		0x0001316a
 #define VSS_IVOCPROC_CMD_TOPOLOGY_SET_DEV_CHANNELS	0x00013199
 #define VSS_IVOCPROC_CMD_TOPOLOGY_COMMIT		0x00013198
 #define VSS_IVOCPROC_CMD_ENABLE			0x000100c6
@@ -45,6 +48,9 @@
 #define VSS_PARAM_RX_PORT_ENDPOINT_MEDIA_INFO	0x00013254
 #define VSS_PARAM_EC_REF_PORT_ENDPOINT_MEDIA_INFO	0x00013255
 #define VSS_MODULE_CVD_GENERIC			0x0001316e
+#define AUDPROC_MODULE_ID_MFC			0x00010912
+#define AUDPROC_PARAM_ID_MFC_OUTPUT_MEDIA_FORMAT	0x00010913
+#define AUDPROC_CHMIXER_PARAM_ID_COEFF		0x00010342
 #define VSS_IVOCPROC_TOPOLOGY_ID_NONE		0x00010f70
 #define VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT	0x00010f77
 #define VSS_ICOMMON_CAL_NETWORK_ID_NONE		0x0001135e
@@ -61,6 +67,7 @@ enum q6voice_state {
 	Q6VOICE_IDLE,
 	Q6VOICE_RUNNING,
 	Q6VOICE_STANDBY,
+	Q6VOICE_ROUTING,
 	Q6VOICE_CLEANUP,
 };
 
@@ -74,17 +81,30 @@ static const struct q6voice_mode_info q6voice_modes[Q6VOICE_MODES] = {
 	[Q6VOICE_MMODE2] = { 0x11dc5000, 7 },
 };
 
+struct q6voice_cvp_port {
+	__le16 port;
+	__le32 topology;
+} __packed;
+
 struct q6voice_cvp_create {
 	__le16 direction;
-	__le16 tx_port;
-	__le32 tx_topology;
-	__le16 rx_port;
-	__le32 rx_topology;
+	struct q6voice_cvp_port tx;
+	struct q6voice_cvp_port rx;
 	__le32 profile;
 	__le32 mode;
 	__le16 ec_port;
 	char name[VSS_SESSION_NAME_LEN];
 } __packed;
+
+struct q6voice_cvp_device {
+	struct q6voice_cvp_port tx;
+	struct q6voice_cvp_port rx;
+	__le32 mode;
+	__le16 ec_port;
+} __packed;
+
+static_assert(sizeof(struct q6voice_cvp_create) == 44);
+static_assert(sizeof(struct q6voice_cvp_device) == 18);
 
 struct q6voice_channel_info {
 	__le32 channels;
@@ -100,6 +120,25 @@ struct q6voice_media_info {
 	u8 map[Q6VOICE_MAX_CHANNELS];
 } __packed;
 
+struct q6voice_mfc_format {
+	__le32 rate;
+	__le16 bits;
+	__le16 channels;
+	__le16 map[Q6VOICE_MAX_CHANNELS];
+} __packed;
+
+struct q6voice_channel_mix {
+	__le32 index;
+	__le16 out_channels;
+	__le16 in_channels;
+	__le16 out_map[2];
+	__le16 in_map;
+	__le16 coefficient[2];
+	__le16 reserved;
+} __packed;
+
+static_assert(sizeof(struct q6voice_channel_mix) == 20);
+
 struct q6voice_param {
 	__le32 mem_handle;
 	__le64 mem_addr;
@@ -108,7 +147,7 @@ struct q6voice_param {
 	__le32 id;
 	__le16 size;
 	__le16 reserved;
-	u8 data[sizeof(struct q6voice_media_info)];
+	u8 data[sizeof(struct q6voice_mfc_format)];
 } __packed;
 
 struct q6voice_reply {
@@ -140,6 +179,7 @@ struct q6voice_service {
 struct q6voice_session {
 	u16 handle[Q6VOICE_SERVICES];
 	struct q6voice_calibration *cal;
+	unsigned int cvd;
 	enum q6voice_state state;
 	bool attached;
 	bool started;
@@ -396,24 +436,39 @@ void q6voice_set_topology(bool capture, const struct q6voice_topology *topology)
 
 int q6voice_get_acdb_id(bool capture)
 {
+	u32 acdb;
+
 	guard(mutex)(&q6voice_lock);
-	return q6voice_topology[capture].acdb_id ?: -ENODATA;
+	acdb = q6voice_topology[capture].acdb_id;
+	return acdb ? (int)acdb : -ENODATA;
 }
 EXPORT_SYMBOL_GPL(q6voice_get_acdb_id);
 
-static int q6voice_set_param(enum q6voice_mode mode, u32 id, const void *data, u16 size)
+static int q6voice_set_param(enum q6voice_mode mode, u32 module, u32 id,
+			    const void *data, u16 size)
 {
 	struct q6voice_param param = {
 		.mem_size = cpu_to_le32(sizeof(param.module) + sizeof(param.id) +
 				       sizeof(param.size) + sizeof(param.reserved) + size),
-		.module = cpu_to_le32(VSS_MODULE_CVD_GENERIC),
+		.module = cpu_to_le32(module),
 		.id = cpu_to_le32(id),
 		.size = cpu_to_le16(size),
 	};
 
+	if (WARN_ON_ONCE(size > sizeof(param.data)))
+		return -EINVAL;
 	memcpy(param.data, data, size);
 	return q6voice_command(mode, Q6VOICE_CVP, VSS_ICOMMON_CMD_SET_PARAM_V2,
 			       &param, offsetof(struct q6voice_param, data) + size);
+}
+
+static void q6voice_channel_map(u8 map[Q6VOICE_MAX_CHANNELS], u16 count,
+				 const struct q6voice_topology *topology)
+{
+	if (topology->channels)
+		memcpy(map, topology->map, Q6VOICE_MAX_CHANNELS);
+	else
+		q6dsp_map_channels(map, count);
 }
 
 static int q6voice_configure_endpoint(enum q6voice_mode mode,
@@ -434,29 +489,74 @@ static int q6voice_configure_endpoint(enum q6voice_mode mode,
 	};
 	int ret;
 
-	if (topology->channels)
-		memcpy(channels.map, topology->map, sizeof(channels.map));
-	else
-		q6dsp_map_channels(channels.map, count);
+	q6voice_channel_map(channels.map, count, topology);
 	memcpy(media.map, channels.map, sizeof(media.map));
 
 	if (channel_id) {
-		ret = q6voice_set_param(mode, channel_id, &channels, sizeof(channels));
+		ret = q6voice_set_param(mode, VSS_MODULE_CVD_GENERIC, channel_id,
+					 &channels, sizeof(channels));
 		if (ret)
 			return ret;
 	}
 
 	if (media_id)
-		return q6voice_set_param(mode, media_id, &media, sizeof(media));
+		return q6voice_set_param(mode, VSS_MODULE_CVD_GENERIC, media_id,
+					  &media, sizeof(media));
 	return 0;
+}
+
+static int q6voice_configure_stereo(enum q6voice_mode mode, const struct q6voice_endpoint *rx)
+{
+	const struct q6voice_topology *topology = &q6voice_topology[false];
+	u16 channels = topology->channels ?: rx->channels;
+	const struct q6voice_channel_mix mix = {
+		.out_channels = cpu_to_le16(2),
+		.in_channels = cpu_to_le16(1),
+		.out_map = { cpu_to_le16(PCM_CHANNEL_FL), cpu_to_le16(PCM_CHANNEL_FR) },
+		.in_map = cpu_to_le16(PCM_CHANNEL_FL),
+		.coefficient = { cpu_to_le16(BIT(14)), cpu_to_le16(BIT(14)) },
+	};
+	struct q6voice_mfc_format format = {
+		.rate = cpu_to_le32(rx->rate),
+		.bits = cpu_to_le16(16),
+		.channels = cpu_to_le16(channels),
+	};
+	u8 map[Q6VOICE_MAX_CHANNELS] = {};
+	int i, ret;
+
+	if (channels != 2)
+		return 0;
+	ret = q6voice_set_param(mode, AUDPROC_MODULE_ID_MFC, AUDPROC_CHMIXER_PARAM_ID_COEFF,
+			       &mix, sizeof(mix));
+	if (ret)
+		return ret;
+	q6voice_channel_map(map, channels, topology);
+	for (i = 0; i < ARRAY_SIZE(map); i++)
+		format.map[i] = cpu_to_le16(map[i]);
+
+	return q6voice_set_param(mode, AUDPROC_MODULE_ID_MFC,
+				 AUDPROC_PARAM_ID_MFC_OUTPUT_MEDIA_FORMAT,
+				 &format, sizeof(format));
 }
 
 static int q6voice_configure_cvp(enum q6voice_mode mode, const struct q6voice_route *route,
 				unsigned int cvd_version)
 {
+	static const u32 channel_ids[] = {
+		VSS_PARAM_VOCPROC_RX_CHANNEL_INFO,
+		VSS_PARAM_VOCPROC_TX_CHANNEL_INFO,
+		VSS_PARAM_VOCPROC_EC_REF_CHANNEL_INFO,
+	};
+	static const u32 media_ids[] = {
+		VSS_PARAM_RX_PORT_ENDPOINT_MEDIA_INFO,
+		VSS_PARAM_TX_PORT_ENDPOINT_MEDIA_INFO,
+		VSS_PARAM_EC_REF_PORT_ENDPOINT_MEDIA_INFO,
+	};
+	const struct q6voice_endpoint *endpoints[] = { &route->rx, &route->tx, &route->rx };
+	const struct q6voice_topology physical_format = {};
 	struct q6core_svc_api_info info = {};
 	bool channels, media = cvd_version >= 23;
-	int ret;
+	int i, ret;
 
 	if (cvd_version < 22)
 		return 0;
@@ -471,29 +571,33 @@ static int q6voice_configure_cvp(enum q6voice_mode mode, const struct q6voice_ro
 				      counts, sizeof(counts));
 		if (ret)
 			return ret;
+	} else {
+		for (i = 0; i < ARRAY_SIZE(endpoints); i++) {
+			ret = q6voice_configure_endpoint(mode, endpoints[i],
+							 &q6voice_topology[i == 1],
+							 channel_ids[i], 0);
+			if (ret)
+				return ret;
+		}
 	}
 
-	ret = q6voice_configure_endpoint(mode, &route->rx,
-					 &q6voice_topology[false],
-					 channels ? VSS_PARAM_VOCPROC_RX_CHANNEL_INFO : 0,
-					 media ? VSS_PARAM_RX_PORT_ENDPOINT_MEDIA_INFO : 0);
-	if (ret)
-		return ret;
-	ret = q6voice_configure_endpoint(mode, &route->tx,
-					 &q6voice_topology[true],
-					 channels ? VSS_PARAM_VOCPROC_TX_CHANNEL_INFO : 0,
-					 media ? VSS_PARAM_TX_PORT_ENDPOINT_MEDIA_INFO : 0);
-	if (ret)
-		return ret;
-	ret = q6voice_configure_endpoint(mode, &route->rx,
-					 &q6voice_topology[false],
-					 channels ? VSS_PARAM_VOCPROC_EC_REF_CHANNEL_INFO : 0,
-					 media && route->external_ec ?
-					 VSS_PARAM_EC_REF_PORT_ENDPOINT_MEDIA_INFO : 0);
-	if (ret)
-		return ret;
+	if (media) {
+		int count = route->external_ec ? ARRAY_SIZE(endpoints) : ARRAY_SIZE(endpoints) - 1;
 
-	return q6voice_command(mode, Q6VOICE_CVP, VSS_IVOCPROC_CMD_TOPOLOGY_COMMIT, NULL, 0);
+		for (i = 0; i < count; i++) {
+			const struct q6voice_topology *format =
+				i == 2 ? &physical_format : &q6voice_topology[i == 1];
+
+			ret = q6voice_configure_endpoint(mode, endpoints[i],
+							 format, 0, media_ids[i]);
+			if (ret)
+				return ret;
+		}
+	}
+	ret = q6voice_command(mode, Q6VOICE_CVP, VSS_IVOCPROC_CMD_TOPOLOGY_COMMIT, NULL, 0);
+	if (ret || !channels)
+		return ret;
+	return q6voice_configure_stereo(mode, &route->rx);
 }
 
 static int q6voice_apply_control(enum q6voice_mode mode, enum q6voice_control control,
@@ -638,34 +742,78 @@ static int q6voice_teardown(enum q6voice_mode mode)
 	return ret;
 }
 
-int q6voice_start(enum q6voice_mode mode, const struct q6voice_route *route)
+static struct q6voice_cvp_device q6voice_device_config(const struct q6voice_route *route)
 {
-	struct q6voice_session *session = &q6voice_sessions[mode];
-	struct q6voice_cvp_create cvp = {
-		.direction = cpu_to_le16(VSS_IVOCPROC_DIRECTION_RX_TX),
-		.tx_port = cpu_to_le16(route->tx.port),
-		.rx_port = cpu_to_le16(route->rx.port),
-		.profile = cpu_to_le32(VSS_ICOMMON_CAL_NETWORK_ID_NONE),
+	return (struct q6voice_cvp_device) {
+		.tx = {
+			.port = cpu_to_le16(route->tx.port),
+			.topology = cpu_to_le32(q6voice_topology[true].topology ?:
+					       VSS_IVOCPROC_TOPOLOGY_ID_NONE),
+		},
+		.rx = {
+			.port = cpu_to_le16(route->rx.port),
+			.topology = cpu_to_le32(q6voice_topology[false].topology ?:
+					       VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT),
+		},
 		.mode = cpu_to_le32(route->external_ec ? VSS_IVOCPROC_MODE_EC_EXT_MIXING :
 				    VSS_IVOCPROC_MODE_EC_INT_MIXING),
 		.ec_port = cpu_to_le16(route->external_ec ? route->rx.port :
 				      VSS_IVOCPROC_PORT_ID_NONE),
 	};
-	unsigned int major = 0, minor = 0, cvd;
-	struct q6voice_cal_key key;
+}
+
+static int q6voice_setup_calibration(enum q6voice_mode mode)
+{
+	const struct q6voice_cal_key key = {
+		.rx_acdb = q6voice_topology[false].acdb_id,
+		.tx_acdb = q6voice_topology[true].acdb_id,
+	};
+	struct q6voice_session *session = &q6voice_sessions[mode];
+	struct q6voice_calibration *cal;
+
+	cal = q6voice_cal_map(mode, q6voice_services[Q6VOICE_MVM]->dma_dev, &key);
+	if (IS_ERR(cal))
+		return PTR_ERR(cal);
+	session->cal = cal;
+	return q6voice_cal_register(mode, cal);
+}
+
+static int q6voice_apply_settings(enum q6voice_mode mode)
+{
+	__le32 tty = cpu_to_le32(q6voice_tty);
+	int i, ret;
+
+	ret = q6voice_command(mode, Q6VOICE_MVM, VSS_ISTREAM_CMD_SET_TTY_MODE, &tty, sizeof(tty));
+	if (ret && q6voice_tty)
+		return ret;
+
+	for (i = 0; i < Q6VOICE_NUM_CONTROLS; i++) {
+		ret = q6voice_apply_control(mode, i, &q6voice_settings[mode][i]);
+		if (ret && (i == Q6VOICE_TX_MUTE || q6voice_settings[mode][i].value))
+			return ret;
+	}
+	return 0;
+}
+
+int q6voice_start(enum q6voice_mode mode, const struct q6voice_route *route)
+{
+	struct q6voice_session *session = &q6voice_sessions[mode];
+	struct q6voice_cvp_device device;
+	struct q6voice_cvp_create cvp;
+	unsigned int major = 0, minor = 0;
 	struct q6voice_service *mvm;
 	const u8 dual_control = 1;
 	char name[VSS_SESSION_NAME_LEN] = {};
 	__le16 handle;
-	__le32 tty;
-	int i, ret, cleanup;
+	int ret, cleanup;
 
 	guard(mutex)(&q6voice_lock);
 	mvm = q6voice_services[Q6VOICE_MVM];
 
 	if (!mvm || !q6voice_services[Q6VOICE_CVS] || !q6voice_services[Q6VOICE_CVP])
 		return -ENODEV;
-	if (session->state == Q6VOICE_RUNNING || session->state == Q6VOICE_STANDBY)
+	if (session->state == Q6VOICE_RUNNING || session->state == Q6VOICE_STANDBY ||
+	    session->state == Q6VOICE_ROUTING)
 		return 0;
 	if (session->state == Q6VOICE_CLEANUP) {
 		ret = q6voice_teardown(mode);
@@ -678,7 +826,7 @@ int q6voice_start(enum q6voice_mode mode, const struct q6voice_route *route)
 		return ret;
 	if (sscanf(q6voice_version, "%u.%u", &major, &minor) != 2 || major > 9 || minor > 9)
 		return -EPROTO;
-	cvd = major * 10 + minor;
+	session->cvd = major * 10 + minor;
 
 	snprintf(name, sizeof(name), "%08X", q6voice_modes[mode].vsid);
 	ret = q6voice_create(mode, Q6VOICE_MVM, VSS_IMVM_CMD_CREATE_PASSIVE_CONTROL_SESSION,
@@ -695,31 +843,26 @@ int q6voice_start(enum q6voice_mode mode, const struct q6voice_route *route)
 	if (ret)
 		goto fail;
 
-	cvp.tx_topology = cpu_to_le32(q6voice_topology[true].topology ?:
-				     VSS_IVOCPROC_TOPOLOGY_ID_NONE);
-	cvp.rx_topology = cpu_to_le32(q6voice_topology[false].topology ?:
-				     VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT);
+	device = q6voice_device_config(route);
+	cvp = (struct q6voice_cvp_create) {
+		.direction = cpu_to_le16(VSS_IVOCPROC_DIRECTION_RX_TX),
+		.tx = device.tx,
+		.rx = device.rx,
+		.profile = cpu_to_le32(VSS_ICOMMON_CAL_NETWORK_ID_NONE),
+		.mode = device.mode,
+		.ec_port = device.ec_port,
+	};
 	ret = q6voice_create(mode, Q6VOICE_CVP,
-			     cvd >= 22 ? VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V3 :
-					 VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V2,
+			     session->cvd >= 22 ? VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V3 :
+						  VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V2,
 			     &cvp, sizeof(cvp));
 	if (ret)
 		goto fail;
-	ret = q6voice_configure_cvp(mode, route, cvd);
+	ret = q6voice_configure_cvp(mode, route, session->cvd);
 	if (ret)
 		goto fail;
 
-	key = (struct q6voice_cal_key) {
-		.rx_acdb = q6voice_topology[false].acdb_id,
-		.tx_acdb = q6voice_topology[true].acdb_id,
-	};
-	session->cal = q6voice_cal_map(mode, mvm->dma_dev, &key);
-	if (IS_ERR(session->cal)) {
-		ret = PTR_ERR(session->cal);
-		session->cal = NULL;
-		goto fail;
-	}
-	ret = q6voice_cal_register(mode, session->cal);
+	ret = q6voice_setup_calibration(mode);
 	if (ret)
 		goto fail;
 
@@ -734,16 +877,9 @@ int q6voice_start(enum q6voice_mode mode, const struct q6voice_route *route)
 	if (ret)
 		goto fail;
 
-	tty = cpu_to_le32(q6voice_tty);
-	ret = q6voice_command(mode, Q6VOICE_MVM, VSS_ISTREAM_CMD_SET_TTY_MODE, &tty, sizeof(tty));
-	if (ret && q6voice_tty)
+	ret = q6voice_apply_settings(mode);
+	if (ret)
 		goto fail;
-
-	for (i = 0; i < Q6VOICE_NUM_CONTROLS; i++) {
-		ret = q6voice_apply_control(mode, i, &q6voice_settings[mode][i]);
-		if (ret && (i == Q6VOICE_TX_MUTE || q6voice_settings[mode][i].value))
-			goto fail;
-	}
 
 	ret = q6voice_command(mode, Q6VOICE_MVM, VSS_IMVM_CMD_START_VOICE, NULL, 0);
 	session->started = !ret || ret == -ETIMEDOUT;
@@ -761,6 +897,67 @@ fail:
 		dev_warn(&mvm->adev->dev, "voice %#x rollback failed: %pe\n",
 			 q6voice_modes[mode].vsid, ERR_PTR(cleanup));
 	return ret;
+}
+
+int q6voice_route_pause(enum q6voice_mode mode)
+{
+	struct q6voice_session *session = &q6voice_sessions[mode];
+	int ret;
+
+	guard(mutex)(&q6voice_lock);
+	if (session->state == Q6VOICE_RUNNING) {
+		ret = q6voice_command(mode, Q6VOICE_MVM, VSS_IMVM_CMD_PAUSE_VOICE, NULL, 0);
+		if (ret && ret != -EALREADY)
+			return ret;
+	} else if (session->state != Q6VOICE_STANDBY) {
+		return 0;
+	}
+	session->state = Q6VOICE_ROUTING;
+	return 0;
+}
+
+int q6voice_route_resume(enum q6voice_mode mode, const struct q6voice_route *route, bool standby)
+{
+	struct q6voice_session *session = &q6voice_sessions[mode];
+	struct q6voice_cvp_device device;
+	u32 opcode;
+	int ret;
+
+	guard(mutex)(&q6voice_lock);
+	if (session->state != Q6VOICE_ROUTING)
+		return 0;
+
+	ret = q6voice_cal_deregister(mode, session->cal);
+	if (ret)
+		return ret;
+	ret = q6voice_cal_release(mode, session->cal, false);
+	session->cal = NULL;
+	if (ret)
+		return ret;
+
+	device = q6voice_device_config(route);
+	opcode = session->cvd >= 22 ? VSS_IVOCPROC_CMD_SET_DEVICE_V3 :
+				      VSS_IVOCPROC_CMD_SET_DEVICE_V2;
+	ret = q6voice_command(mode, Q6VOICE_CVP, opcode, &device, sizeof(device));
+	if (ret)
+		return ret;
+	ret = q6voice_configure_cvp(mode, route, session->cvd);
+	if (ret)
+		return ret;
+	ret = q6voice_setup_calibration(mode);
+	if (ret)
+		return ret;
+	ret = q6voice_apply_settings(mode);
+	if (ret)
+		return ret;
+
+	if (!standby) {
+		ret = q6voice_command(mode, Q6VOICE_MVM, VSS_IMVM_CMD_START_VOICE, NULL, 0);
+		if (ret)
+			return ret;
+	}
+	session->state = standby ? Q6VOICE_STANDBY : Q6VOICE_RUNNING;
+	return 0;
 }
 
 int q6voice_standby(enum q6voice_mode mode, bool standby)
