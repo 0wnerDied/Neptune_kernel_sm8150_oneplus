@@ -675,24 +675,27 @@ int q6adm_set_legacy_topology(struct device *dev, const void *record, size_t siz
 	if (dev->driver != &qcom_q6adm_driver.driver || !device_is_bound(dev))
 		return -ENODEV;
 	adm = dev_get_drvdata(dev);
-	guard(mutex)(&adm->lock);
-	list_for_each_entry(entry, &adm->device_topologies, node) {
-		if (entry->slot == slot) {
-			selected = entry;
-			break;
+	scoped_guard(mutex, &adm->lock) {
+		list_for_each_entry(entry, &adm->device_topologies, node) {
+			if (entry->slot == slot) {
+				selected = entry;
+				break;
+			}
 		}
+		if (!selected) {
+			selected = kzalloc_obj(*selected);
+			if (!selected)
+				return -ENOMEM;
+			selected->slot = slot;
+			list_add_tail(&selected->node, &adm->device_topologies);
+		}
+		selected->acdb_id = acdb_id;
+		selected->path = path;
+		selected->app_type = app_type;
+		selected->topology = topology;
 	}
-	if (!selected) {
-		selected = kzalloc_obj(*selected);
-		if (!selected)
-			return -ENOMEM;
-		selected->slot = slot;
-		list_add_tail(&selected->node, &adm->device_topologies);
-	}
-	selected->acdb_id = acdb_id;
-	selected->path = path;
-	selected->app_type = app_type;
-	selected->topology = topology;
+	if (topology != NULL_COPP_TOPOLOGY && q6core_load_topology_modules(topology) < 0)
+		dev_dbg(dev, "could not request module preload for topology %#x\n", topology);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(q6adm_set_legacy_topology);

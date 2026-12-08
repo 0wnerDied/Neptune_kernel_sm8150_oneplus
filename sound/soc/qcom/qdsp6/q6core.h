@@ -22,6 +22,7 @@ struct q6core_svc_api_info {
 
 bool q6core_is_adsp_ready(void);
 int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo);
+int q6core_load_topology_modules(u32 topology);
 int q6core_legacy_topology(struct device *dev, enum q6core_topology_op op,
 			   const void *record, size_t size, struct dma_buf *buffer);
 
