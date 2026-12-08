@@ -597,6 +597,15 @@ config PKVM_IOMMU_TEMPLATE
 
 	  Say N here unless you know what you are doing.
 
+config STMVL53L1
+	bool "STMicroelectronics VL53L1 camera ranging sensor"
+	depends on I2C && GPIOLIB && REGULATOR && NET && SYSFS
+	select REGMAP_I2C
+	help
+	  Enable the I2C time-of-flight sensor and the camera ranging ABI
+	  used by the OnePlus 7 Pro Android camera HAL. Histogram processing
+	  uses the ST VL53L1 userspace daemon.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"
