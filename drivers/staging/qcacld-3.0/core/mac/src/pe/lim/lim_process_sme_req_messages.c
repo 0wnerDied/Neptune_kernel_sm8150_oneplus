@@ -3995,8 +3995,9 @@ skip_match:
 				(qdf_list_node_t *)lim_mgmt_regn,
 				(qdf_list_node_t **)&next);
 		qdf_mutex_release(&mac_ctx->lim.lim_frame_register_lock);
+		if (QDF_IS_STATUS_ERROR(qdf_status))
+			break;
 		lim_mgmt_regn = next;
-		next = NULL;
 	}
 	if (match) {
 		qdf_mutex_acquire(&mac_ctx->lim.lim_frame_register_lock);

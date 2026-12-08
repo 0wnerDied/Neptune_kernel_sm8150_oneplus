@@ -1141,8 +1141,9 @@ lim_check_mgmt_registered_frames(struct mac_context *mac_ctx, uint8_t *buff_desc
 			(qdf_list_node_t *) mgmt_frame,
 			(qdf_list_node_t **) &next_frm);
 		qdf_mutex_release(&mac_ctx->lim.lim_frame_register_lock);
+		if (QDF_IS_STATUS_ERROR(qdf_status))
+			break;
 		mgmt_frame = next_frm;
-		next_frm = NULL;
 	}
 	if (match) {
 		pe_debug("rcvd frame match with registered frame params");
