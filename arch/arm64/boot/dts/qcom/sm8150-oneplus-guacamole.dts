@@ -76,6 +76,8 @@
 &dispcc {
 	status = "disabled";
 };
+	fuel_gauge: fuel-gauge@55 {
+			qcom,fuel-gauge = <&fuel_gauge>;
 };
 
 &qseecom_mem {

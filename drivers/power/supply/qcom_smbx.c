@@ -405,6 +405,9 @@ struct smb_match_data {
  * @usb_in_v_chan:	USB_IN voltage measurement channel
  * @mid_v_chan:		SMB5 intermediate charge voltage measurement channel
  * @chg_psy:		Charger power supply instance
+ * @batt_psy:		SMB5 battery power supply
+ * @fuel_gauge:		External battery fuel gauge
+ * @battery_nb:		Notifier forwarding gauge and USB changes
  */
 struct smb_chip {
 	struct device *dev;
@@ -424,6 +427,9 @@ struct smb_chip {
 	struct iio_channel *mid_v_chan;
 
 	struct power_supply *chg_psy;
+	struct power_supply *batt_psy;
+	struct power_supply *fuel_gauge;
+	struct notifier_block battery_nb;
 };
 
 static enum power_supply_property smb_properties[] = {
@@ -1088,6 +1094,92 @@ static void smb5_unregister_pd_extension(void *data)
 	power_supply_unregister_extension(data, &smb5_pd_extension);
 }
 
+static const enum power_supply_property smb5_battery_properties[] = {
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_HEALTH,
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_TECHNOLOGY,
+	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_CURRENT_AVG,
+	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+	POWER_SUPPLY_PROP_CYCLE_COUNT,
+};
+
+static int smb5_get_battery_property(struct power_supply *psy,
+				     enum power_supply_property prop,
+				     union power_supply_propval *val)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(psy);
+
+	return power_supply_get_property(chip->fuel_gauge, prop, val);
+}
+
+static const struct power_supply_desc smb5_battery_desc = {
+	.name = "battery",
+	.type = POWER_SUPPLY_TYPE_BATTERY,
+	.properties = smb5_battery_properties,
+	.num_properties = ARRAY_SIZE(smb5_battery_properties),
+	.get_property = smb5_get_battery_property,
+};
+
+static int smb5_battery_changed(struct notifier_block *notifier,
+				unsigned long event, void *data)
+{
+	struct smb_chip *chip = container_of(notifier, struct smb_chip, battery_nb);
+
+	if (event != PSY_EVENT_PROP_CHANGED ||
+	    (data != chip->fuel_gauge && data != chip->chg_psy))
+		return NOTIFY_DONE;
+
+	power_supply_changed(chip->batt_psy);
+	return NOTIFY_OK;
+}
+
+static void smb5_unregister_battery_notifier(void *data)
+{
+	power_supply_unreg_notifier(data);
+}
+
+static int smb5_register_battery_supply(struct smb_chip *chip)
+{
+	struct power_supply_config config = { .drv_data = chip };
+	int ret;
+
+	if (!device_property_present(chip->dev, "qcom,fuel-gauge"))
+		return 0;
+
+	chip->fuel_gauge = devm_power_supply_get_by_reference(chip->dev,
+							     "qcom,fuel-gauge");
+	if (IS_ERR(chip->fuel_gauge))
+		return PTR_ERR(chip->fuel_gauge);
+	if (!chip->fuel_gauge)
+		return -EPROBE_DEFER;
+	if (chip->fuel_gauge->desc->type != POWER_SUPPLY_TYPE_BATTERY)
+		return -EINVAL;
+
+	if (!device_link_add(chip->dev, chip->fuel_gauge->dev.parent,
+			     DL_FLAG_AUTOREMOVE_CONSUMER))
+		return -EINVAL;
+
+	chip->batt_psy = devm_power_supply_register(chip->dev, &smb5_battery_desc,
+						     &config);
+	if (IS_ERR(chip->batt_psy))
+		return PTR_ERR(chip->batt_psy);
+
+	chip->battery_nb.notifier_call = smb5_battery_changed;
+	ret = power_supply_reg_notifier(&chip->battery_nb);
+	if (ret)
+		return ret;
+
+	return devm_add_action_or_reset(chip->dev, smb5_unregister_battery_notifier,
+					&chip->battery_nb);
+}
+
 static int smb5_register_usb_supply(struct smb_chip *chip)
 {
 	struct power_supply_config config = {
@@ -1188,8 +1280,12 @@ static int smb_probe(struct platform_device *pdev)
 				     "Couldn't get usbin_i IIO channel\n");
 	}
 
-	if (chip->match->monitor_input)
-		return smb5_register_usb_supply(chip);
+	if (chip->match->monitor_input) {
+		rc = smb5_register_usb_supply(chip);
+		if (rc)
+			return rc;
+		return smb5_register_battery_supply(chip);
+	}
 
 	rc = regmap_read(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
 			 &charge_enable);
