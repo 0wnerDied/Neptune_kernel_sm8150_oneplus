@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0
 // Copyright (c) 2025 Linaro Ltd
 
+#include <crypto/sha2.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/string.h>
 #include <linux/units.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
@@ -15,8 +18,13 @@
 #include <media/v4l2-fwnode.h>
 
 #define S5K3M5_LINK_FREQ_602P5MHZ	(602500ULL * HZ_PER_KHZ)
+#define S5K3M5_LINK_FREQ_723P2MHZ	(723200ULL * HZ_PER_KHZ)
 #define S5K3M5_MCLK_FREQ_24MHZ		(24 * HZ_PER_MHZ)
+#define S5K3M5_MCLK_FREQ_19P2MHZ		(19200 * HZ_PER_KHZ)
 #define S5K3M5_DATA_LANES		4
+
+#define S5K3M5_GUACAMOLE_FW		"samsung/s5k3m5-guacamole-v103.bin"
+#define S5K3M5_GUACAMOLE_INIT_WRITES	919
 
 /* Register map is similar to MIPI CCS compliant camera sensors */
 #define S5K3M5_REG_CHIP_ID		CCI_REG16(0x0000)
@@ -55,10 +63,6 @@
 
 #define to_s5k3m5(_sd)			container_of(_sd, struct s5k3m5, sd)
 
-static const s64 s5k3m5_link_freq_menu[] = {
-	S5K3M5_LINK_FREQ_602P5MHZ,
-};
-
 /* List of supported formats to cover horizontal and vertical flip controls */
 static const u32 s5k3m5_mbus_formats[] = {
 	MEDIA_BUS_FMT_SGRBG10_1X10,	MEDIA_BUS_FMT_SRGGB10_1X10,
@@ -78,6 +82,29 @@ struct s5k3m5_mode {
 	u32 exposure;			/* Default exposure value */
 
 	const struct s5k3m5_reg_list reg_list;	/* Sensor register setting */
+};
+
+struct s5k3m5_profile {
+	const struct s5k3m5_mode *modes;
+	unsigned int num_modes;
+	unsigned long mclk_rate;
+	s64 link_freq;
+	s64 pixel_rate;
+};
+
+/* One register write and its settling delay for sensor patch revision 0x0103. */
+struct s5k3m5_init_write {
+	__be16 addr;
+	__be16 value;
+	__be16 delay_us;
+	u8 value_size;
+} __packed;
+
+static const u8 s5k3m5_guacamole_fw_hash[SHA256_DIGEST_SIZE] = {
+	0xa8, 0x24, 0x8c, 0xb3, 0x0f, 0x37, 0xa4, 0x09,
+	0x86, 0x45, 0xfb, 0x38, 0x83, 0x21, 0x30, 0xa3,
+	0xf4, 0xaf, 0x94, 0xcb, 0xda, 0xf7, 0x3c, 0x3a,
+	0xb2, 0x97, 0xe5, 0x79, 0x1e, 0xef, 0x40, 0xb0,
 };
 
 static const char * const s5k3m5_test_pattern_menu[] = {
@@ -117,6 +144,8 @@ struct s5k3m5 {
 	struct v4l2_ctrl *hflip;
 
 	const struct s5k3m5_mode *mode;
+	const struct s5k3m5_profile *profile;
+	const struct firmware *init_firmware;
 };
 
 static const struct cci_reg_sequence burst_array_setting[] = {
@@ -690,6 +719,75 @@ static const struct cci_reg_sequence s5k3m5_2104x1184_60fps_mode[] = {
 	{ CCI_REG16(0x0810), 0x0020 },
 };
 
+/* This mode is identical in the stock Semco and O-Film modules. */
+static const struct cci_reg_sequence s5k3m5_guacamole_regs[] = {
+	{ CCI_REG16(0x6214), 0x7971 },
+	{ CCI_REG16(0x6218), 0x7150 },
+	{ CCI_REG16(0x0344), 0x0000 },
+	{ CCI_REG16(0x0346), 0x0008 },
+	{ CCI_REG16(0x0348), 0x1077 },
+	{ CCI_REG16(0x034a), 0x0c37 },
+	{ CCI_REG16(0x034c), 0x1070 },
+	{ CCI_REG16(0x034e), 0x0c30 },
+	{ CCI_REG16(0x0340), 0x0ce7 },
+	{ CCI_REG16(0x0342), 0x12f0 },
+	{ CCI_REG16(0x0900), 0x0011 },
+	{ CCI_REG16(0x0380), 0x0001 },
+	{ CCI_REG16(0x0382), 0x0001 },
+	{ CCI_REG16(0x0384), 0x0001 },
+	{ CCI_REG16(0x0386), 0x0001 },
+	{ CCI_REG16(0x0402), 0x1010 },
+	{ CCI_REG16(0x0404), 0x1000 },
+	{ CCI_REG16(0x0350), 0x0008 },
+	{ CCI_REG16(0x0352), 0x0000 },
+	{ CCI_REG16(0x0136), 0x1333 },
+	{ CCI_REG16(0x013e), 0x0001 },
+	{ CCI_REG16(0x0300), 0x0008 },
+	{ CCI_REG16(0x0302), 0x0001 },
+	{ CCI_REG16(0x0304), 0x0005 },
+	{ CCI_REG16(0x0306), 0x00fb },
+	{ CCI_REG16(0x0308), 0x0008 },
+	{ CCI_REG16(0x030a), 0x0001 },
+	{ CCI_REG16(0x030c), 0x0000 },
+	{ CCI_REG16(0x030e), 0x0003 },
+	{ CCI_REG16(0x0310), 0x0071 },
+	{ CCI_REG16(0x0312), 0x0000 },
+	{ CCI_REG16(0x0b06), 0x0101 },
+	{ CCI_REG16(0x6028), 0x2000 },
+	{ CCI_REG16(0x602a), 0x1ff6 },
+	{ CCI_REG16(0x6f12), 0x0000 },
+	{ CCI_REG16(0x021e), 0x0000 },
+	{ CCI_REG16(0x0202), 0x0100 },
+	{ CCI_REG16(0x0204), 0x0020 },
+	{ CCI_REG16(0x0d00), 0x0101 },
+	{ CCI_REG16(0x0d02), 0x0101 },
+	{ CCI_REG16(0x0114), 0x0301 },
+	{ CCI_REG16(0x0d06), 0x0208 },
+	{ CCI_REG16(0x0d08), 0x0300 },
+	{ CCI_REG16(0x6028), 0x2000 },
+	{ CCI_REG16(0x602a), 0x0f10 },
+	{ CCI_REG16(0x6f12), 0x0003 },
+	{ CCI_REG16(0x602a), 0x0f12 },
+	{ CCI_REG16(0x6f12), 0x0200 },
+	{ CCI_REG16(0x602a), 0x2bc0 },
+	{ CCI_REG16(0x6f12), 0x0001 },
+	{ CCI_REG16(0x0b30), 0x0000 },
+	{ CCI_REG16(0x0b32), 0x0001 },
+	{ CCI_REG16(0x0b34), 0x0001 },
+};
+
+static const struct s5k3m5_mode s5k3m5_guacamole_mode = {
+	.width = 4208,
+	.height = 3120,
+	.hts = 4848,
+	.vts = 3303,
+	.exposure = 256,
+	.reg_list = {
+		.regs = s5k3m5_guacamole_regs,
+		.num_regs = ARRAY_SIZE(s5k3m5_guacamole_regs),
+	},
+};
+
 static const struct s5k3m5_mode s5k3m5_supported_modes[] = {
 	{
 		.width = 4208,
@@ -713,6 +811,23 @@ static const struct s5k3m5_mode s5k3m5_supported_modes[] = {
 			.num_regs = ARRAY_SIZE(s5k3m5_2104x1184_60fps_mode),
 		},
 	},
+};
+
+static const struct s5k3m5_profile s5k3m5_generic_profile = {
+	.modes = s5k3m5_supported_modes,
+	.num_modes = ARRAY_SIZE(s5k3m5_supported_modes),
+	.mclk_rate = S5K3M5_MCLK_FREQ_24MHZ,
+	.link_freq = S5K3M5_LINK_FREQ_602P5MHZ,
+	.pixel_rate = S5K3M5_LINK_FREQ_602P5MHZ * 2 * S5K3M5_DATA_LANES / 10,
+};
+
+static const struct s5k3m5_profile s5k3m5_guacamole_profile = {
+	.modes = &s5k3m5_guacamole_mode,
+	.num_modes = 1,
+	.mclk_rate = S5K3M5_MCLK_FREQ_19P2MHZ,
+	.link_freq = S5K3M5_LINK_FREQ_723P2MHZ,
+	/* The pixel array and D-PHY use separate PLLs. */
+	.pixel_rate = 481920000,
 };
 
 static int s5k3m5_set_ctrl(struct v4l2_ctrl *ctrl)
@@ -775,16 +890,13 @@ static const struct v4l2_ctrl_ops s5k3m5_ctrl_ops = {
 	.s_ctrl = s5k3m5_set_ctrl,
 };
 
-static inline u64 s5k3m5_freq_to_pixel_rate(const u64 freq)
-{
-	return div_u64(freq * 2 * S5K3M5_DATA_LANES, 10);
-}
-
 static int s5k3m5_init_controls(struct s5k3m5 *s5k3m5)
 {
 	struct v4l2_ctrl_handler *ctrl_hdlr = &s5k3m5->ctrl_handler;
+	const struct s5k3m5_profile *profile = s5k3m5->profile;
 	const struct s5k3m5_mode *mode = s5k3m5->mode;
-	s64 pixel_rate, hblank, vblank, exposure_max;
+	s64 pixel_rate = profile->pixel_rate;
+	s64 hblank, vblank, exposure_max;
 	struct v4l2_fwnode_device_properties props;
 	int ret;
 
@@ -792,12 +904,10 @@ static int s5k3m5_init_controls(struct s5k3m5 *s5k3m5)
 
 	s5k3m5->link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr, &s5k3m5_ctrl_ops,
 					V4L2_CID_LINK_FREQ,
-					ARRAY_SIZE(s5k3m5_link_freq_menu) - 1,
-					0, s5k3m5_link_freq_menu);
+					0, 0, &profile->link_freq);
 	if (s5k3m5->link_freq)
 		s5k3m5->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
-	pixel_rate = s5k3m5_freq_to_pixel_rate(s5k3m5_link_freq_menu[0]);
 	s5k3m5->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &s5k3m5_ctrl_ops,
 					       V4L2_CID_PIXEL_RATE,
 					       0, pixel_rate, 1, pixel_rate);
@@ -861,17 +971,79 @@ error_free_hdlr:
 	return ret;
 }
 
-static int s5k3m5_enable_streams(struct v4l2_subdev *sd,
-				 struct v4l2_subdev_state *state, u32 pad,
-				 u64 streams_mask)
+static int s5k3m5_validate_firmware(const struct firmware *fw)
 {
-	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
-	const struct s5k3m5_reg_list *reg_list = &s5k3m5->mode->reg_list;
+	u8 digest[SHA256_DIGEST_SIZE];
+
+	if (fw->size != S5K3M5_GUACAMOLE_INIT_WRITES *
+			sizeof(struct s5k3m5_init_write))
+		return -EINVAL;
+
+	sha256(fw->data, fw->size, digest);
+	if (memcmp(digest, s5k3m5_guacamole_fw_hash, sizeof(digest)))
+		return -EBADMSG;
+
+	return 0;
+}
+
+static void s5k3m5_release_firmware(void *data)
+{
+	struct s5k3m5 *s5k3m5 = data;
+
+	release_firmware(s5k3m5->init_firmware);
+}
+
+static int s5k3m5_load_firmware(struct s5k3m5 *s5k3m5)
+{
+	const struct firmware *fw;
 	int ret;
 
-	ret = pm_runtime_resume_and_get(s5k3m5->dev);
+	ret = request_firmware_direct(&fw, S5K3M5_GUACAMOLE_FW, s5k3m5->dev);
 	if (ret)
 		return ret;
+
+	ret = s5k3m5_validate_firmware(fw);
+	if (ret) {
+		release_firmware(fw);
+		return ret;
+	}
+
+	s5k3m5->init_firmware = fw;
+	return devm_add_action_or_reset(s5k3m5->dev, s5k3m5_release_firmware,
+					s5k3m5);
+}
+
+static int s5k3m5_write_fw(struct s5k3m5 *s5k3m5)
+{
+	const struct s5k3m5_init_write *entry =
+		(const void *)s5k3m5->init_firmware->data;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < S5K3M5_GUACAMOLE_INIT_WRITES; i++, entry++) {
+		u16 addr = be16_to_cpu(entry->addr);
+		u16 delay = be16_to_cpu(entry->delay_us);
+		u32 reg;
+
+		reg = entry->value_size == 1 ? CCI_REG8(addr) : CCI_REG16(addr);
+		ret = cci_write(s5k3m5->regmap, reg,
+				be16_to_cpu(entry->value), NULL);
+		if (ret)
+			return ret;
+
+		if (delay)
+			fsleep(delay);
+	}
+
+	return 0;
+}
+
+static int s5k3m5_write_init(struct s5k3m5 *s5k3m5)
+{
+	int ret = 0;
+
+	if (s5k3m5->init_firmware)
+		return s5k3m5_write_fw(s5k3m5);
 
 	/* Page pointer */
 	cci_write(s5k3m5->regmap, CCI_REG16(0x6028), 0x4000, &ret);
@@ -882,7 +1054,7 @@ static int s5k3m5_enable_streams(struct v4l2_subdev *sd,
 	cci_write(s5k3m5->regmap, CCI_REG16(0x6214), 0x7971, &ret);
 	cci_write(s5k3m5->regmap, CCI_REG16(0x6218), 0x7150, &ret);
 	if (ret)
-		goto error;
+		return ret;
 
 	usleep_range(4 * USEC_PER_MSEC, 5 * USEC_PER_MSEC);
 
@@ -895,6 +1067,26 @@ static int s5k3m5_enable_streams(struct v4l2_subdev *sd,
 			    ARRAY_SIZE(burst_array_setting), &ret);
 	cci_multi_reg_write(s5k3m5->regmap, init_array_setting,
 			    ARRAY_SIZE(init_array_setting), &ret);
+
+	return ret;
+}
+
+static int s5k3m5_enable_streams(struct v4l2_subdev *sd,
+				 struct v4l2_subdev_state *state, u32 pad,
+				 u64 streams_mask)
+{
+	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
+	const struct s5k3m5_reg_list *reg_list = &s5k3m5->mode->reg_list;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(s5k3m5->dev);
+	if (ret)
+		return ret;
+
+	ret = s5k3m5_write_init(s5k3m5);
+	if (ret)
+		goto error;
+
 	cci_multi_reg_write(s5k3m5->regmap, reg_list->regs,
 			    reg_list->num_regs, &ret);
 	if (ret)
@@ -965,8 +1157,8 @@ static int s5k3m5_set_pad_format(struct v4l2_subdev *sd,
 	s64 hblank, vblank, exposure_max;
 	const struct s5k3m5_mode *mode;
 
-	mode = v4l2_find_nearest_size(s5k3m5_supported_modes,
-				      ARRAY_SIZE(s5k3m5_supported_modes),
+	mode = v4l2_find_nearest_size(s5k3m5->profile->modes,
+				      s5k3m5->profile->num_modes,
 				      width, height,
 				      fmt->format.width, fmt->format.height);
 
@@ -1023,15 +1215,15 @@ static int s5k3m5_enum_frame_size(struct v4l2_subdev *sd,
 {
 	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
 
-	if (fse->index >= ARRAY_SIZE(s5k3m5_supported_modes))
+	if (fse->index >= s5k3m5->profile->num_modes)
 		return -EINVAL;
 
 	if (fse->code != s5k3m5_get_format_code(s5k3m5))
 		return -EINVAL;
 
-	fse->min_width = s5k3m5_supported_modes[fse->index].width;
+	fse->min_width = s5k3m5->profile->modes[fse->index].width;
 	fse->max_width = fse->min_width;
-	fse->min_height = s5k3m5_supported_modes[fse->index].height;
+	fse->min_height = s5k3m5->profile->modes[fse->index].height;
 	fse->max_height = fse->min_height;
 
 	return 0;
@@ -1162,8 +1354,7 @@ static int s5k3m5_check_hwcfg(struct s5k3m5 *s5k3m5)
 
 	ret = v4l2_link_freq_to_bitmap(s5k3m5->dev, bus_cfg.link_frequencies,
 				       bus_cfg.nr_of_link_frequencies,
-				       s5k3m5_link_freq_menu,
-				       ARRAY_SIZE(s5k3m5_link_freq_menu),
+				       &s5k3m5->profile->link_freq, 1,
 				       &freq_bitmap);
 
 endpoint_free:
@@ -1235,8 +1426,12 @@ static int s5k3m5_probe(struct i2c_client *client)
 		return dev_err_probe(s5k3m5->dev, PTR_ERR(s5k3m5->mclk),
 				     "failed to get MCLK clock\n");
 
+	s5k3m5->profile = i2c_get_match_data(client);
+	if (!s5k3m5->profile)
+		s5k3m5->profile = &s5k3m5_generic_profile;
+
 	freq = clk_get_rate(s5k3m5->mclk);
-	if (freq != S5K3M5_MCLK_FREQ_24MHZ)
+	if (freq != s5k3m5->profile->mclk_rate)
 		return dev_err_probe(s5k3m5->dev, -EINVAL,
 				     "MCLK clock frequency %lu is not supported\n",
 				     freq);
@@ -1245,6 +1440,13 @@ static int s5k3m5_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(s5k3m5->dev, ret,
 				     "failed to check HW configuration\n");
+
+	if (s5k3m5->profile == &s5k3m5_guacamole_profile) {
+		ret = s5k3m5_load_firmware(s5k3m5);
+		if (ret)
+			return dev_err_probe(s5k3m5->dev, ret,
+					     "failed to load Guacamole initialization\n");
+	}
 
 	s5k3m5->reset_gpio = devm_gpiod_get_optional(s5k3m5->dev, "reset",
 						     GPIOD_OUT_HIGH);
@@ -1272,7 +1474,7 @@ static int s5k3m5_probe(struct i2c_client *client)
 		goto power_off;
 	}
 
-	s5k3m5->mode = &s5k3m5_supported_modes[0];
+	s5k3m5->mode = &s5k3m5->profile->modes[0];
 	ret = s5k3m5_init_controls(s5k3m5);
 	if (ret) {
 		dev_err_probe(s5k3m5->dev, ret, "failed to init controls\n");
@@ -1355,6 +1557,10 @@ static const struct dev_pm_ops s5k3m5_pm_ops = {
 };
 
 static const struct of_device_id s5k3m5_of_match[] = {
+	{
+		.compatible = "oneplus,guacamole-s5k3m5",
+		.data = &s5k3m5_guacamole_profile,
+	},
 	{ .compatible = "samsung,s5k3m5" },
 	{ .compatible = "" }
 };
@@ -1374,4 +1580,5 @@ module_i2c_driver(s5k3m5_i2c_driver);
 
 MODULE_AUTHOR("Vladimir Zapolskiy <vladimir.zapolskiy@linaro.org>");
 MODULE_DESCRIPTION("Samsung S5K3M5 image sensor driver");
+MODULE_FIRMWARE(S5K3M5_GUACAMOLE_FW);
 MODULE_LICENSE("GPL");
