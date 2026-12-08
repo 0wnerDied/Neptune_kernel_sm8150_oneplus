@@ -44,6 +44,10 @@ properties:
       - const: default
       - const: tx
 
+  oneplus,fuel-gauge:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: BQ27541 fuel gauge shared with the STM8S controller.
+
 required:
   - compatible
   - reg

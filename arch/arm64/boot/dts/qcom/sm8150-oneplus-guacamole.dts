@@ -278,6 +278,7 @@
 		pinctrl-names = "default", "tx";
 		pinctrl-0 = <&dash_mcu_default>;
 		pinctrl-1 = <&dash_mcu_tx>;
+		oneplus,fuel-gauge = <&fuel_gauge>;
 
 		status = "disabled";
 	};

@@ -39,6 +39,7 @@ enum bq27xxx_chip {
 };
 
 struct bq27xxx_device_info;
+struct bq27541_bus_lease;
 struct bq27xxx_access_methods {
 	int (*read)(struct bq27xxx_device_info *di, u8 reg, bool single);
 	int (*write)(struct bq27xxx_device_info *di, u8 reg, int value, bool single);
@@ -70,12 +71,15 @@ struct bq27xxx_device_info {
 	struct power_supply *bat;
 	struct list_head list;
 	struct mutex lock;
+	struct bq27541_bus_lease *bus_lease;
 	u8 *regs;
 };
 
 void bq27xxx_battery_update(struct bq27xxx_device_info *di);
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di);
 void bq27xxx_battery_teardown(struct bq27xxx_device_info *di);
+int bq27541_hold_bus(struct power_supply *psy, struct device *owner);
+void bq27541_release_bus(struct power_supply *psy, struct device *owner);
 extern const struct dev_pm_ops bq27xxx_battery_battery_pm_ops;
 
 #endif
