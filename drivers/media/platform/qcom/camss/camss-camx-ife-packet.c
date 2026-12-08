@@ -261,8 +261,10 @@ static int camx_ife_parse_io(const struct camx_io_config *io, const struct camss
 	if (slot) {
 		const struct camx_ife_stats_port *stats = camss_camx_ife_stats_port(io->resource_type);
 
-		if (stats)
+		if (stats) {
+			config->stats_mask |= stats->enable;
 			return camx_ife_parse_stats(io, stats, out);
+		}
 		if (io->resource_type == CAM_ISP_IFE_OUT_RES_FD)
 			return camx_ife_parse_fd(io, &ife->aux[slot - 1], out);
 		return camx_ife_parse_downscale(io, &ife->aux[slot - 1], out);
@@ -499,10 +501,11 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 		return ret;
 	if (pkt.flags || pkt.num_patches > ARRAY_SIZE(patches) || !pkt.num_cmd_buf ||
 	    pkt.num_cmd_buf > ARRAY_SIZE(buffers) ||
-	    (pkt.num_io_configs && pkt.num_io_configs != 1 + ife->num_aux))
+	    pkt.num_io_configs > 1 + ife->num_aux)
 		return -EOPNOTSUPP;
 	if (pkt.padding)
 		return -EINVAL;
+	config->num_outputs = pkt.num_io_configs;
 	switch (pkt.op_code) {
 	case CAMX_IFE_PACKET_INIT:
 		config->type = CAMX_IFE_INIT;

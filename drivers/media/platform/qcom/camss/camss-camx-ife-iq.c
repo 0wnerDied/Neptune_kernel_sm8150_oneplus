@@ -57,6 +57,7 @@ struct camx_ife_iq {
 	u32 zoom_modules;
 	u32 scale_modules;
 	u32 stats_modules;
+	bool stats_programmed;
 	u32 count;
 	u32 words;
 	struct camx_ife_iq_op ops[CAMX_IFE_MAX_IQ_OPS];
@@ -231,9 +232,8 @@ static int camx_ife_iq_add_register(struct camx_ife_iq *iq, const struct camss_c
 		break;
 	case VFE_MODULE_STATS_EN:
 		value &= ife->stats_mask;
-		if (value != ife->stats_mask)
-			return -EOPNOTSUPP;
 		iq->stats_modules = value;
+		iq->stats_programmed = true;
 		break;
 	case VFE_MODULE_ZOOM_EN:
 		value &= display ? zoom_mask : zoom_mask | scale_mask;
@@ -415,6 +415,7 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 		iq->zoom_modules = 0;
 		iq->scale_modules = 0;
 		iq->stats_modules = 0;
+		iq->stats_programmed = false;
 	}
 
 	while (idx < words) {
@@ -496,6 +497,8 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 	    (!(iq->lens_modules & CAMX_LENS_DEMOSAIC_EN) || !(iq->zoom_modules & CAMX_ZOOM_CST_EN)))
 		return -EOPNOTSUPP;
 	if (iq && config->type == CAMX_IFE_INIT && iq->stats_modules != ife->stats_mask)
+		return -EOPNOTSUPP;
+	if (iq && iq->stats_programmed && (iq->stats_modules & config->stats_mask) != config->stats_mask)
 		return -EOPNOTSUPP;
 	if (iq && config->type == CAMX_IFE_INIT && ife->face_detection &&
 	    (iq->zoom_modules & CAMX_ZOOM_FD) != CAMX_ZOOM_FD)

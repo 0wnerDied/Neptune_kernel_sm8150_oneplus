@@ -364,6 +364,8 @@ enum camx_ife_packet_type {
 struct camx_ife_config {
 	struct camx_ife_votes votes;
 	struct camx_ife_output outputs[CAMX_IFE_MAX_OUTPUTS];
+	unsigned int num_outputs;
+	u16 stats_mask;
 	struct vfe_175_ubwc_config ubwc;
 	struct camx_ife_iq *iq;
 	u64 request_id;

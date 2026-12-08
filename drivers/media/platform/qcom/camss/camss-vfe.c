@@ -473,9 +473,17 @@ static void vfe_update_buffer_v2(struct vfe_device *vfe, struct vfe_line *line,
 	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
 	const struct vfe_output *output = &line->output;
 	const dma_addr_t *addresses = buf->extended_addr ?: buf->addr;
+	unsigned int count = output->wm_num;
+	unsigned long mask;
 	unsigned int i;
 
-	for (i = 0; i < output->wm_num; i++)
+	if (!count || count > ARRAY_SIZE(output->wm_idx))
+		return;
+	mask = buf->write_mask ?: GENMASK(count - 1, 0);
+
+	if (ops->vfe_select_wms)
+		ops->vfe_select_wms(vfe, line, mask, buf->stats_mask);
+	for_each_set_bit(i, &mask, count)
 		ops->vfe_wm_update(vfe, output->wm_idx[i], addresses[i], line);
 	ops->reg_update(vfe, line->id);
 }
