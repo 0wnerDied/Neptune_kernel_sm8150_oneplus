@@ -293,11 +293,11 @@ samsung_oneplus_dsc_create_backlight(struct mipi_dsi_device *dsi)
 	struct device *dev = &dsi->dev;
 	const struct backlight_properties props = {
 		.type = BACKLIGHT_RAW,
-		.brightness = 320,
+		.brightness = 200,
 		.max_brightness = 1023,
 	};
 
-	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
+	return devm_backlight_device_register(dev, "panel0-backlight", dev, dsi,
 					      &samsung_oneplus_dsc_bl_ops, &props);
 }
 
