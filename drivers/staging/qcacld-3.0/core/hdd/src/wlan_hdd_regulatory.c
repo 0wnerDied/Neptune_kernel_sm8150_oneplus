@@ -34,6 +34,9 @@
 #include <net/cfg80211.h>
 #include "wlan_policy_mgr_ucfg.h"
 
+struct regulatory_channel reg_channels[NUM_CHANNELS];
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 4, 0)
 #define REG_RULE_2412_2462    REG_RULE(2412-10, 2462+10, 40, 0, 20, 0)
 
 #define REG_RULE_2467_2472    REG_RULE(2467-10, 2472+10, 40, 0, 20, \
@@ -54,8 +57,6 @@
 
 static bool init_by_driver;
 static bool init_by_reg_core;
-
-struct regulatory_channel reg_channels[NUM_CHANNELS];
 
 static const struct ieee80211_regdomain
 hdd_world_regrules_60_61_62 = {
@@ -125,7 +126,6 @@ hdd_world_regrules_67_68_6A_6C = {
  *
  * Return: regulatory rules ptr
  */
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 4, 0))
 static const struct ieee80211_regdomain *hdd_get_world_regrules(
 	struct regulatory *reg)
 {
@@ -201,8 +201,10 @@ static int hdd_update_regulatory_info(struct hdd_context *hdd_ctx)
  */
 void hdd_reset_global_reg_params(void)
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 4, 0)
 	init_by_driver = false;
 	init_by_reg_core = false;
+#endif
 }
 
 static void reg_program_config_vars(struct hdd_context *hdd_ctx,
@@ -663,15 +665,13 @@ void hdd_update_indoor_channel(struct hdd_context *hdd_ctx,
 	int band_num;
 	int chan_num;
 	enum channel_enum chan_enum = CHAN_ENUM_2412;
-	struct ieee80211_channel *wiphy_chan, *wiphy_chan_144 = NULL;
+	struct ieee80211_channel *wiphy_chan;
 	struct regulatory_channel *cds_chan;
-	uint8_t band_capability;
 	struct wiphy *wiphy = hdd_ctx->wiphy;
 
 	hdd_enter();
 	hdd_debug("mark indoor channel disable: %d", disable);
 
-	band_capability = hdd_ctx->curr_band;
 	for (band_num = 0; band_num < HDD_NUM_NL80211_BANDS; band_num++) {
 
 		if (!wiphy->bands[band_num])
@@ -685,8 +685,6 @@ void hdd_update_indoor_channel(struct hdd_context *hdd_ctx,
 			wiphy_chan =
 				&(wiphy->bands[band_num]->channels[chan_num]);
 			cds_chan = &(reg_channels[chan_enum]);
-			if (chan_enum == CHAN_ENUM_5720)
-				wiphy_chan_144 = wiphy_chan;
 
 			chan_enum++;
 			hdd_modify_indoor_channel_state_flags(hdd_ctx,
@@ -1513,6 +1511,12 @@ void hdd_update_regdb_offload_config(struct hdd_context *hdd_ctx)
 	status = ucfg_mlme_get_ignore_fw_reg_offload_ind(
 						hdd_ctx->psoc,
 						&ignore_fw_reg_offload_ind);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		hdd_err("Failed to get regulatory offload configuration: %d",
+			status);
+		return;
+	}
+
 	if (!ignore_fw_reg_offload_ind) {
 		hdd_debug("regdb offload is based on firmware capability");
 		return;
