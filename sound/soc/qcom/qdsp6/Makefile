@@ -15,6 +15,7 @@ obj-$(CONFIG_SND_SOC_QDSP6_ANDROID_CAL) += q6android-cal.o
 CFLAGS_q6android-cal.o += -I$(srctree)/techpack/audio/include/uapi
 snd-q6voice-y := q6voice.o q6voice-pcm.o q6voice-cal.o
 obj-$(CONFIG_SND_SOC_QDSP6_VOICE) += snd-q6voice.o
+obj-$(CONFIG_SND_SOC_QDSP6_ELLIPTIC) += q6elliptic.o
 
 obj-$(CONFIG_SND_SOC_QDSP6_APM) += snd-q6apm.o
 obj-$(CONFIG_SND_SOC_QDSP6_APM_DAI) += q6apm-dai.o

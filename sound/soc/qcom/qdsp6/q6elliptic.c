@@ -1,0 +1,642 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright Elliptic Labs 2015-2016
+
+#include <linux/cleanup.h>
+#include <linux/compat.h>
+#include <linux/device.h>
+#include <linux/fs.h>
+#include <linux/init.h>
+#include <linux/input.h>
+#include <linux/kfifo.h>
+#include <linux/kobject.h>
+#include <linux/miscdevice.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/pm_wakeup.h>
+#include <linux/poll.h>
+#include <linux/proc_fs.h>
+#include <linux/soc/qcom/apr.h>
+#include <linux/sysfs.h>
+#include <linux/uaccess.h>
+#include <sound/soc.h>
+
+#include "q6elliptic.h"
+
+#define ELLIPTIC_FRAME_SIZE	512
+#define ELLIPTIC_QUEUE_DEPTH	8
+#define ELLIPTIC_WAKE_MS	250
+#define ELLIPTIC_CANCEL		_IO(197, 2)
+#define ELLIPTIC_MIRROR		_IOW(197, 117, unsigned char *)
+#define ELLIPTIC_MIRROR_TAG	0x3d0a4842
+
+enum elliptic_response_id {
+	ELLIPTIC_ENGINE_DATA = 3,
+	ELLIPTIC_CALIBRATION = 11,
+	ELLIPTIC_CALIBRATION_V2 = 15,
+	ELLIPTIC_PROXIMITY = 16,
+	ELLIPTIC_ML_DATA = 19,
+};
+
+enum elliptic_setting {
+	ELLIPTIC_MICROPHONE_INDEX = 4,
+	ELLIPTIC_MODE = 5,
+	ELLIPTIC_CALIBRATION_STATE = 8,
+	ELLIPTIC_GAIN = 11,
+	ELLIPTIC_LOG_LEVEL = 12,
+	ELLIPTIC_SUSPEND = 32,
+	ELLIPTIC_EVENT = 35,
+	ELLIPTIC_DEBUG_MODE = 38,
+	ELLIPTIC_CAPTURE = 41,
+	ELLIPTIC_ENABLE,
+	ELLIPTIC_RAMP_DOWN,
+	ELLIPTIC_RX_PORT,
+	ELLIPTIC_TX_PORT,
+	ELLIPTIC_SETTING_COUNT,
+};
+
+struct elliptic_frame {
+	u8 data[ELLIPTIC_FRAME_SIZE];
+};
+
+struct elliptic_endpoint {
+	struct miscdevice device;
+	DECLARE_KFIFO(frames, struct elliptic_frame, ELLIPTIC_QUEUE_DEPTH);
+	wait_queue_head_t wait;
+	/* Serialize reads from dup()ed descriptors. */
+	struct mutex read_lock;
+	bool opened;
+	bool cancelled;
+};
+
+struct elliptic_response {
+	__le32 module;
+	__le32 id;
+	__le16 size;
+	__le16 reserved;
+	u8 data[];
+} __packed;
+
+struct elliptic_blob {
+	size_t size;
+	u8 data[448];
+	bool ready;
+};
+
+static struct elliptic_blob elliptic_blobs[] = {
+	[ELLIPTIC_CALIBRATION] = { .size = 64 },
+	[ELLIPTIC_CALIBRATION_V2] = { .size = 448 },
+	[ELLIPTIC_ML_DATA] = { .size = 432 },
+};
+
+/* Commands hold the AFE binding for the duration of the APR transaction. */
+static DEFINE_MUTEX(elliptic_command_lock);
+/* The receive path cannot take the command lock while a command awaits APR. */
+static DEFINE_SPINLOCK(elliptic_data_lock);
+static struct device *elliptic_afe;
+static struct input_dev *elliptic_input;
+static struct wakeup_source *elliptic_wake;
+static bool elliptic_ready;
+static bool elliptic_instance_id;
+static s32 elliptic_settings[ELLIPTIC_SETTING_COUNT];
+
+void q6elliptic_attach(struct device *dev)
+{
+	guard(mutex)(&elliptic_command_lock);
+	guard(spinlock_irqsave)(&elliptic_data_lock);
+	elliptic_afe = dev;
+}
+
+void q6elliptic_detach(struct device *dev)
+{
+	guard(mutex)(&elliptic_command_lock);
+	guard(spinlock_irqsave)(&elliptic_data_lock);
+	if (elliptic_afe == dev) {
+		elliptic_afe = NULL;
+		memset(elliptic_settings, 0, sizeof(elliptic_settings));
+	}
+}
+
+void q6elliptic_set_instance_id_support(bool supported)
+{
+	WRITE_ONCE(elliptic_instance_id, supported);
+}
+
+static int elliptic_send_locked(const void *data, size_t size)
+{
+	lockdep_assert_held(&elliptic_command_lock);
+	if (!smp_load_acquire(&elliptic_ready) || !elliptic_afe)
+		return -ENODEV;
+
+	return q6afe_elliptic_set_param(elliptic_afe, READ_ONCE(elliptic_instance_id),
+				       data, size);
+}
+
+static int elliptic_send_user(const void __user *data, size_t size)
+{
+	u8 command[Q6ELLIPTIC_MAX_COMMAND];
+
+	if (!size || size > sizeof(command))
+		return -EMSGSIZE;
+	if (copy_from_user(command, data, size))
+		return -EFAULT;
+
+	guard(mutex)(&elliptic_command_lock);
+	return elliptic_send_locked(command, size);
+}
+
+static int elliptic_open(struct inode *inode, struct file *file)
+{
+	struct elliptic_endpoint *endpoint =
+		container_of(file->private_data, struct elliptic_endpoint, device);
+
+	guard(spinlock_irqsave)(&elliptic_data_lock);
+	if (!smp_load_acquire(&elliptic_ready))
+		return -ENODEV;
+	if (endpoint->opened)
+		return -EBUSY;
+	endpoint->opened = true;
+	endpoint->cancelled = false;
+	kfifo_reset(&endpoint->frames);
+	return stream_open(inode, file);
+}
+
+static int elliptic_release(struct inode *inode, struct file *file)
+{
+	struct elliptic_endpoint *endpoint =
+		container_of(file->private_data, struct elliptic_endpoint, device);
+
+	guard(spinlock_irqsave)(&elliptic_data_lock);
+	endpoint->opened = false;
+	return 0;
+}
+
+static bool elliptic_has_frame(struct elliptic_endpoint *endpoint)
+{
+	guard(spinlock_irqsave)(&elliptic_data_lock);
+	return !kfifo_is_empty(&endpoint->frames) || endpoint->cancelled;
+}
+
+static ssize_t elliptic_read(struct file *file, char __user *data, size_t size, loff_t *pos)
+{
+	struct elliptic_endpoint *endpoint =
+		container_of(file->private_data, struct elliptic_endpoint, device);
+	struct elliptic_frame frame;
+	int ret;
+
+	if (size < sizeof(frame))
+		return 0;
+	if (file->f_flags & O_NONBLOCK) {
+		if (!mutex_trylock(&endpoint->read_lock))
+			return -EAGAIN;
+	} else {
+		ret = mutex_lock_interruptible(&endpoint->read_lock);
+		if (ret)
+			return ret;
+		ret = wait_event_interruptible(endpoint->wait, elliptic_has_frame(endpoint));
+		if (ret)
+			goto unlock;
+	}
+
+	scoped_guard(spinlock_irqsave, &elliptic_data_lock) {
+		if (endpoint->cancelled) {
+			endpoint->cancelled = false;
+			ret = 0;
+			goto unlock;
+		}
+		if (!kfifo_get(&endpoint->frames, &frame)) {
+			ret = -EAGAIN;
+			goto unlock;
+		}
+	}
+	ret = copy_to_user(data, &frame, sizeof(frame)) ? -EFAULT : (int)sizeof(frame);
+unlock:
+	mutex_unlock(&endpoint->read_lock);
+	return ret;
+}
+
+static ssize_t elliptic_write(struct file *file, const char __user *data, size_t size, loff_t *pos)
+{
+	int ret;
+
+	if (!size)
+		return 0;
+	ret = elliptic_send_user(data, size);
+	return ret ? ret : (ssize_t)size;
+}
+
+static __poll_t elliptic_poll(struct file *file, poll_table *wait)
+{
+	struct elliptic_endpoint *endpoint =
+		container_of(file->private_data, struct elliptic_endpoint, device);
+
+	poll_wait(file, &endpoint->wait, wait);
+	return elliptic_has_frame(endpoint) ? EPOLLIN | EPOLLRDNORM : 0;
+}
+
+static long elliptic_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct elliptic_endpoint *endpoint =
+		container_of(file->private_data, struct elliptic_endpoint, device);
+	struct {
+		u32 tag;
+		u32 size;
+	} request;
+	const void __user *ptr = (const void __user *)arg;
+
+	switch (cmd) {
+	case ELLIPTIC_CANCEL:
+		scoped_guard(spinlock_irqsave, &elliptic_data_lock)
+			endpoint->cancelled = true;
+		wake_up_interruptible_poll(&endpoint->wait, EPOLLIN | EPOLLRDNORM);
+		return 0;
+	case ELLIPTIC_MIRROR:
+		if (copy_from_user(&request, ptr, sizeof(request)))
+			return -EFAULT;
+		if (request.tag != ELLIPTIC_MIRROR_TAG)
+			return -EINVAL;
+		return elliptic_send_user(ptr + sizeof(request), request.size);
+	default:
+		return -ENOTTY;
+	}
+}
+
+#ifdef CONFIG_COMPAT
+static long elliptic_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	if (cmd == _IOW(197, 117, compat_uptr_t))
+		cmd = ELLIPTIC_MIRROR;
+	return elliptic_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
+}
+#endif
+
+static const struct file_operations elliptic_fops = {
+	.open = elliptic_open,
+	.release = elliptic_release,
+	.read = elliptic_read,
+	.write = elliptic_write,
+	.poll = elliptic_poll,
+	.unlocked_ioctl = elliptic_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = elliptic_compat_ioctl,
+#endif
+};
+
+static struct elliptic_endpoint elliptic_endpoints[] = {
+	{ .device = { .name = "elliptic0", .minor = MISC_DYNAMIC_MINOR, .fops = &elliptic_fops } },
+	{ .device = { .name = "elliptic1", .minor = MISC_DYNAMIC_MINOR, .fops = &elliptic_fops } },
+};
+
+static void elliptic_record(const void *data, size_t size)
+{
+	struct elliptic_frame frame = {};
+	struct elliptic_endpoint *endpoint;
+	bool delivered = false;
+	int i;
+
+	lockdep_assert_held(&elliptic_data_lock);
+	if (size > sizeof(frame))
+		return;
+	memcpy(frame.data, data, size);
+	for (i = 0; i < ARRAY_SIZE(elliptic_endpoints); i++) {
+		endpoint = &elliptic_endpoints[i];
+		if (!endpoint->opened)
+			continue;
+		if (kfifo_is_full(&endpoint->frames))
+			kfifo_skip(&endpoint->frames);
+		kfifo_put(&endpoint->frames, frame);
+		wake_up_interruptible_poll(&endpoint->wait, EPOLLIN | EPOLLRDNORM);
+		delivered = true;
+	}
+	if (delivered)
+		__pm_wakeup_event(elliptic_wake, ELLIPTIC_WAKE_MS);
+}
+
+void q6elliptic_receive(struct device *dev, const struct apr_resp_pkt *pkt)
+{
+	const struct elliptic_response *response = pkt->payload;
+	struct elliptic_blob *blob;
+	u32 id;
+	size_t size;
+
+	if (!smp_load_acquire(&elliptic_ready) || pkt->payload_size < (int)sizeof(*response) ||
+	    response->module != cpu_to_le32(Q6ELLIPTIC_MODULE_TX))
+		return;
+	size = le16_to_cpu(response->size);
+	if (!size || size > pkt->payload_size - sizeof(*response))
+		return;
+	id = le32_to_cpu(response->id);
+
+	guard(spinlock_irqsave)(&elliptic_data_lock);
+	if (elliptic_afe != dev)
+		return;
+	switch (id) {
+	case ELLIPTIC_ENGINE_DATA:
+		elliptic_record(response->data, size);
+		break;
+	case ELLIPTIC_PROXIMITY:
+		__pm_wakeup_event(elliptic_wake, ELLIPTIC_WAKE_MS);
+		input_event(elliptic_input, EV_MSC, MSC_RAW, response->data[0] == 0);
+		input_sync(elliptic_input);
+		break;
+	case ELLIPTIC_CALIBRATION:
+	case ELLIPTIC_CALIBRATION_V2:
+	case ELLIPTIC_ML_DATA:
+		blob = &elliptic_blobs[id];
+		if (size < blob->size)
+			return;
+		memcpy(blob->data, response->data, blob->size);
+		blob->ready = true;
+		break;
+	}
+}
+
+static int elliptic_get_setting(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	const struct soc_mixer_control *mc = (void *)control->private_value;
+
+	guard(mutex)(&elliptic_command_lock);
+	value->value.integer.value[0] = elliptic_settings[mc->reg];
+	return 0;
+}
+
+static int elliptic_set_setting(enum elliptic_setting setting, s32 value)
+{
+	__le32 params[4] = { cpu_to_le32(setting), cpu_to_le32(value) };
+	int ret;
+
+	if (!smp_load_acquire(&elliptic_ready))
+		return -ENODEV;
+
+	guard(mutex)(&elliptic_command_lock);
+	if (!elliptic_afe)
+		return -ENODEV;
+	if (setting == ELLIPTIC_RX_PORT || setting == ELLIPTIC_TX_PORT) {
+		if (elliptic_settings[setting] == value)
+			return 0;
+		ret = q6afe_elliptic_set_pseudo_port(elliptic_afe, setting == ELLIPTIC_RX_PORT,
+						   value);
+	} else if (setting == ELLIPTIC_ENABLE || setting == ELLIPTIC_RAMP_DOWN) {
+		if (setting == ELLIPTIC_RAMP_DOWN && !value)
+			return 0;
+		params[0] = cpu_to_le32(setting == ELLIPTIC_RAMP_DOWN ? -1 : value);
+		params[1] = 0;
+		ret = elliptic_send_locked(params, sizeof(params));
+	} else {
+		ret = elliptic_send_locked(params, 3 * sizeof(*params));
+	}
+	if (ret)
+		return ret;
+	if (setting == ELLIPTIC_RAMP_DOWN)
+		return 1;
+	ret = elliptic_settings[setting] != value;
+	elliptic_settings[setting] = value;
+	return ret;
+}
+
+static int elliptic_put_setting(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	const struct soc_mixer_control *mc = (void *)control->private_value;
+	long setting = value->value.integer.value[0];
+
+	if (setting < 0 || setting > mc->max)
+		return -EINVAL;
+	return elliptic_set_setting(mc->reg, setting);
+}
+
+static int elliptic_get_switch(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	const struct soc_enum *e = (void *)control->private_value;
+
+	guard(mutex)(&elliptic_command_lock);
+	value->value.enumerated.item[0] = elliptic_settings[e->shift_l];
+	return 0;
+}
+
+static int elliptic_put_switch(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	const struct soc_enum *e = (void *)control->private_value;
+	unsigned int item = value->value.enumerated.item[0];
+
+	if (item >= e->items)
+		return -EINVAL;
+	return elliptic_set_setting(e->shift_l, item);
+}
+
+static int elliptic_blob_info(struct snd_kcontrol *control, struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_BYTES;
+	info->count = elliptic_blobs[control->private_value].size;
+	return 0;
+}
+
+static int elliptic_blob_get(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	const struct elliptic_blob *blob = &elliptic_blobs[control->private_value];
+
+	guard(spinlock_irqsave)(&elliptic_data_lock);
+	if (!blob->ready)
+		return -ENODATA;
+	memcpy(value->value.bytes.data, blob->data, blob->size);
+	return 0;
+}
+
+static int elliptic_blob_put(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	const struct elliptic_blob *blob = &elliptic_blobs[control->private_value];
+	int ret;
+
+	guard(mutex)(&elliptic_command_lock);
+	ret = elliptic_send_locked(value->value.bytes.data, blob->size);
+	return ret ?: 1;
+}
+
+static const char * const elliptic_on_off[] = { "Off", "On" };
+static SOC_ENUM_SINGLE_DECL(elliptic_enable, SND_SOC_NOPM, ELLIPTIC_ENABLE, elliptic_on_off);
+static SOC_ENUM_SINGLE_DECL(elliptic_ramp_down, SND_SOC_NOPM, ELLIPTIC_RAMP_DOWN, elliptic_on_off);
+static SOC_ENUM_SINGLE_DECL(elliptic_rx_port, SND_SOC_NOPM, ELLIPTIC_RX_PORT, elliptic_on_off);
+static SOC_ENUM_SINGLE_DECL(elliptic_tx_port, SND_SOC_NOPM, ELLIPTIC_TX_PORT, elliptic_on_off);
+
+/* The hostless link fixes the dedicated microphone at one channel and 48 kHz. */
+static const char * const elliptic_tx_channels[] = { "One" };
+static const char * const elliptic_tx_rate[] = { "KHZ_48" };
+static SOC_ENUM_SINGLE_EXT_DECL(elliptic_slim_channels, elliptic_tx_channels);
+static SOC_ENUM_SINGLE_EXT_DECL(elliptic_slim_rate, elliptic_tx_rate);
+
+static int elliptic_slim_get(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	value->value.enumerated.item[0] = 0;
+	return 0;
+}
+
+static int elliptic_slim_put(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	return value->value.enumerated.item[0] ? -EINVAL : 0;
+}
+
+#define ELLIPTIC_SW(_name, _enum) \
+	SOC_ENUM_EXT("Ultrasound " _name, _enum, elliptic_get_switch, elliptic_put_switch)
+#define ELLIPTIC_CTL(_name, _id, _max) \
+	SOC_SINGLE_EXT("Ultrasound " _name, _id, 0, _max, 0, elliptic_get_setting, elliptic_put_setting)
+#define ELLIPTIC_BLOB(_name, _id) { \
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = "Ultrasound " _name, \
+	.info = elliptic_blob_info, .get = elliptic_blob_get, .put = elliptic_blob_put, \
+	.private_value = _id, \
+}
+
+static const struct snd_kcontrol_new elliptic_controls[] = {
+	SOC_ENUM_EXT("SLIM_2_TX Channels", elliptic_slim_channels, elliptic_slim_get, elliptic_slim_put),
+	SOC_ENUM_EXT("SLIM_2_TX SampleRate", elliptic_slim_rate, elliptic_slim_get, elliptic_slim_put),
+	ELLIPTIC_SW("Enable", elliptic_enable),
+	ELLIPTIC_SW("RampDown", elliptic_ramp_down),
+	ELLIPTIC_SW("Rx Port", elliptic_rx_port),
+	ELLIPTIC_SW("Tx Port", elliptic_tx_port),
+	ELLIPTIC_CTL("Calibration State", ELLIPTIC_CALIBRATION_STATE, 256),
+	ELLIPTIC_CTL("Capture", ELLIPTIC_CAPTURE, 256),
+	ELLIPTIC_CTL("Debug Mode", ELLIPTIC_DEBUG_MODE, 256),
+	ELLIPTIC_CTL("Event", ELLIPTIC_EVENT, 256),
+	ELLIPTIC_CTL("Gain", ELLIPTIC_GAIN, 256),
+	ELLIPTIC_CTL("Log Level", ELLIPTIC_LOG_LEVEL, 7),
+	ELLIPTIC_CTL("Microphone Index", ELLIPTIC_MICROPHONE_INDEX, 20),
+	ELLIPTIC_CTL("Mode", ELLIPTIC_MODE, 1023),
+	ELLIPTIC_CTL("Suspend", ELLIPTIC_SUSPEND, 1),
+	ELLIPTIC_BLOB("Calibration Data", ELLIPTIC_CALIBRATION),
+	ELLIPTIC_BLOB("Calibration Ext Data", ELLIPTIC_CALIBRATION_V2),
+	ELLIPTIC_BLOB("ML", ELLIPTIC_ML_DATA),
+};
+
+int q6elliptic_add_controls(struct snd_soc_component *component)
+{
+	return snd_soc_add_component_controls(component, elliptic_controls,
+					      ARRAY_SIZE(elliptic_controls));
+}
+
+bool q6elliptic_rx_only(struct snd_soc_pcm_runtime *be)
+{
+	struct snd_soc_dpcm *dpcm;
+	bool ultrasound = false;
+
+	snd_soc_dpcm_mutex_assert_held(be);
+	for_each_dpcm_fe(be, SNDRV_PCM_STREAM_PLAYBACK, dpcm) {
+		if (strcmp(dpcm->fe->dai_link->name, Q6ELLIPTIC_RX_LINK))
+			return false;
+		ultrasound = true;
+	}
+	return ultrasound;
+}
+EXPORT_SYMBOL_GPL(q6elliptic_rx_only);
+
+static ssize_t calibration_v2_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	const struct elliptic_blob *blob = &elliptic_blobs[ELLIPTIC_CALIBRATION_V2];
+	u8 calibration[sizeof(blob->data)];
+	int len = 0, i;
+
+	scoped_guard(spinlock_irqsave, &elliptic_data_lock) {
+		if (!blob->ready)
+			return -ENODATA;
+		memcpy(calibration, blob->data, sizeof(calibration));
+	}
+	for (i = 0; i < sizeof(calibration); i++)
+		len += sysfs_emit_at(buf, len, "0x%02x ", calibration[i]);
+	return len + sysfs_emit_at(buf, len, "\n\n");
+}
+
+static struct kobj_attribute calibration_v2_attr = __ATTR_RO(calibration_v2);
+static struct attribute *elliptic_attrs[] = {
+	&calibration_v2_attr.attr,
+	NULL,
+};
+
+static const struct attribute_group elliptic_sysfs_group = {
+	.name = "engine",
+	.attrs = elliptic_attrs,
+};
+
+static ssize_t elliptic_event_num(struct file *file, char __user *buf, size_t size, loff_t *pos)
+{
+	struct input_handle *handle;
+	char name[16] = {};
+
+	scoped_guard(mutex, &elliptic_input->mutex) {
+		list_for_each_entry(handle, &elliptic_input->h_list, d_node) {
+			if (strstarts(handle->name, "event")) {
+				strscpy(name, handle->name);
+				break;
+			}
+		}
+	}
+	return simple_read_from_buffer(buf, size, pos, name, strlen(name));
+}
+
+static const struct proc_ops elliptic_event_num_ops = {
+	.proc_read = elliptic_event_num,
+};
+
+static int __init q6elliptic_init(void)
+{
+	struct proc_dir_entry *proc;
+	struct kobject *sysfs;
+	int i, ret;
+
+	if (!of_machine_is_compatible("oneplus,guacamole"))
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(elliptic_endpoints); i++) {
+		struct elliptic_endpoint *endpoint = &elliptic_endpoints[i];
+
+		INIT_KFIFO(endpoint->frames);
+		init_waitqueue_head(&endpoint->wait);
+		mutex_init(&endpoint->read_lock);
+		ret = misc_register(&endpoint->device);
+		if (ret)
+			goto unregister_devices;
+	}
+
+	elliptic_wake = wakeup_source_register(NULL, "elliptic");
+	if (!elliptic_wake) {
+		ret = -ENOMEM;
+		goto unregister_devices;
+	}
+	elliptic_input = input_allocate_device();
+	if (!elliptic_input) {
+		ret = -ENOMEM;
+		goto unregister_wake;
+	}
+	elliptic_input->name = "elliptic_ultrasound_proximity";
+	input_set_capability(elliptic_input, EV_MSC, MSC_RAW);
+	ret = input_register_device(elliptic_input);
+	if (ret) {
+		input_free_device(elliptic_input);
+		goto unregister_wake;
+	}
+
+	ret = -ENOMEM;
+	proc = proc_mkdir("ultrasound", NULL);
+	if (!proc)
+		goto unregister_input;
+	if (!proc_create("event_num", 0444, proc, &elliptic_event_num_ops))
+		goto remove_proc;
+	sysfs = kobject_create_and_add("elliptic", NULL);
+	if (!sysfs)
+		goto remove_proc;
+	ret = sysfs_create_group(sysfs, &elliptic_sysfs_group);
+	if (ret) {
+		kobject_put(sysfs);
+		goto remove_proc;
+	}
+	smp_store_release(&elliptic_ready, true);
+	return 0;
+
+remove_proc:
+	proc_remove(proc);
+unregister_input:
+	input_unregister_device(elliptic_input);
+unregister_wake:
+	wakeup_source_unregister(elliptic_wake);
+unregister_devices:
+	while (i--)
+		misc_deregister(&elliptic_endpoints[i].device);
+	return ret;
+}
+device_initcall(q6elliptic_init);

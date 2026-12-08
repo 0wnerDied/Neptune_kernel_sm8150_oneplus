@@ -269,7 +269,7 @@ int qcom_snd_parse_of(struct snd_soc_card *card)
 			return ret;
 		}
 
-		link->id = args.args[0];
+		link->id = args.args_count ? args.args[0] : 0;
 
 		if (link->id >= LPASS_MAX_PORT) {
 			dev_err(dev, "%s: Invalid cpu dai id %d\n", link->name, link->id);

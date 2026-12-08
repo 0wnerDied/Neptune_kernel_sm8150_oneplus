@@ -22,6 +22,7 @@
 #include "q6afe.h"
 #include "q6asm.h"
 #include "q6adm.h"
+#include "q6elliptic.h"
 #include "q6routing.h"
 
 #define DRV_NAME "q6routing-component"
@@ -596,7 +597,9 @@ static const struct snd_kcontrol_new secondary_mi2s_rx_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(SECONDARY_MI2S_RX) };
 
 static const struct snd_kcontrol_new quaternary_mi2s_rx_mixer_controls[] = {
-	Q6ROUTING_RX_MIXERS(QUATERNARY_MI2S_RX) };
+	Q6ROUTING_RX_MIXERS(QUATERNARY_MI2S_RX)
+	SOC_DAPM_SINGLE_VIRT("Ultrasound", 1),
+};
 
 static const struct snd_kcontrol_new quinary_mi2s_rx_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(QUINARY_MI2S_RX) };
@@ -1171,6 +1174,20 @@ static const struct snd_soc_dapm_route intercon[] = {
 	{"MM_UL8", NULL, "MultiMedia8 Mixer"},
 };
 
+static const struct snd_soc_dapm_route elliptic_rx_route =
+	{ "QUAT_MI2S_RX Audio Mixer", "Ultrasound", Q6ELLIPTIC_RX_LINK };
+
+static struct snd_soc_dai_driver elliptic_rx_dai = {
+	.name = "q6routing-ultrasound-rx",
+	.playback = {
+		.stream_name = Q6ELLIPTIC_RX_LINK,
+		.channels_min = 1,
+		.channels_max = 1,
+		.rates = SNDRV_PCM_RATE_48000,
+		.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	},
+};
+
 static int routing_hw_params(struct snd_soc_component *component,
 			     struct snd_pcm_substream *substream,
 			     struct snd_pcm_hw_params *params)
@@ -1180,6 +1197,8 @@ static int routing_hw_params(struct snd_soc_component *component,
 	unsigned int be_id = snd_soc_rtd_to_cpu(rtd, 0)->id;
 	struct port_data *port;
 
+	if (rtd->dai_link->dynamic)
+		return 0;
 	if (be_id >= AFE_MAX_PORTS)
 		return -EINVAL;
 
@@ -1368,9 +1387,13 @@ static int q6routing_put_instance_id_support(struct snd_kcontrol *kcontrol,
 					     struct snd_ctl_elem_value *value)
 {
 	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	bool enabled = value->value.integer.value[0];
+	int ret;
 
-	return q6adm_set_instance_id_support(component->dev->parent,
-					   value->value.integer.value[0]);
+	ret = q6adm_set_instance_id_support(component->dev->parent, enabled);
+	if (ret >= 0 && IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC))
+		q6elliptic_set_instance_id_support(enabled);
+	return ret;
 }
 
 static const struct snd_kcontrol_new q6routing_instance_id_control = {
@@ -1398,6 +1421,15 @@ static int msm_routing_probe(struct snd_soc_component *c)
 		ret = q6routing_add_vi_feedback(c);
 		if (ret)
 			return ret;
+		if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC)) {
+			ret = snd_soc_dapm_add_routes(snd_soc_component_to_dapm(c),
+						      &elliptic_rx_route, 1);
+			if (ret)
+				return ret;
+			ret = q6elliptic_add_controls(c);
+			if (ret)
+				return ret;
+		}
 	}
 	if (of_machine_is_compatible("oneplus,guacamole"))
 		return snd_soc_add_component_controls(c, &q6routing_instance_id_control, 1);
@@ -1446,6 +1478,10 @@ static int q6pcm_routing_probe(struct platform_device *pdev)
 	mutex_init(&routing_data->lock);
 	dev_set_drvdata(dev, routing_data);
 
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) &&
+	    of_machine_is_compatible("oneplus,guacamole"))
+		return devm_snd_soc_register_component(dev, &msm_soc_routing_component,
+						      &elliptic_rx_dai, 1);
 	return devm_snd_soc_register_component(dev, &msm_soc_routing_component,
 					  NULL, 0);
 }

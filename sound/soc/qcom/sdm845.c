@@ -19,6 +19,7 @@
 #include <uapi/linux/input-event-codes.h>
 #include "common.h"
 #include "qdsp6/q6afe.h"
+#include "qdsp6/q6elliptic.h"
 #include "qdsp6/q6voice.h"
 #include "sdw.h"
 #include "../codecs/rt5663.h"
@@ -39,6 +40,8 @@
 #define GUACAMOLE_BT_TX_CHANNEL		161
 #define GUACAMOLE_QUAT_MI2S_BCLK	(DEFAULT_SAMPLE_RATE_48K * 2 * 32)
 #define GUACAMOLE_VI_PCM_DEVICE		35
+#define GUACAMOLE_ULTRASOUND_RX_PCM	37
+#define GUACAMOLE_ULTRASOUND_TX_PCM	44
 #define GUACAMOLE_RECEIVER_BOB_UA	2000000
 #define GUACAMOLE_RECEIVER_LDO_UV	3312000
 
@@ -60,6 +63,8 @@ struct guacamole_receiver_power {
 	struct regulator *ldo;
 	struct mutex lock; /* Protects the ordered supply transitions. */
 	enum guacamole_receiver_power_state state;
+	bool manual;
+	bool ultrasound;
 };
 
 struct sdm845_snd_data {
@@ -232,7 +237,7 @@ static int guacamole_receiver_power_get(struct snd_kcontrol *control,
 	struct guacamole_receiver_power *power = &data->receiver_power;
 
 	guard(mutex)(&power->lock);
-	value->value.enumerated.item[0] = power->state == GUACAMOLE_RECEIVER_LDO_ON;
+	value->value.enumerated.item[0] = power->manual;
 	return 0;
 }
 
@@ -268,21 +273,29 @@ static int guacamole_receiver_power_put(struct snd_kcontrol *control,
 
 	guard(mutex)(&card->pcm_mutex);
 	guard(mutex)(&power->lock);
-	was_enabled = power->state == GUACAMOLE_RECEIVER_LDO_ON;
-	if (enable ? was_enabled : power->state == GUACAMOLE_RECEIVER_OFF)
-		return 0;
+	was_enabled = power->manual;
+	if (power->ultrasound || (enable && power->state == GUACAMOLE_RECEIVER_LDO_ON)) {
+		power->manual = enable;
+		return was_enabled != enable;
+	}
 
 	if (!enable) {
+		if (power->state == GUACAMOLE_RECEIVER_OFF)
+			return 0;
 		ret = guacamole_mute_receiver(card);
 		if (ret)
 			return ret;
 		ret = guacamole_receiver_power_off(power);
+		if (!ret)
+			power->manual = false;
 		return ret ?: was_enabled;
 	}
 
 	ret = guacamole_receiver_power_on(power);
-	if (!ret)
+	if (!ret) {
+		power->manual = true;
 		return 1;
+	}
 
 	rollback = guacamole_receiver_power_off(power);
 	if (rollback)
@@ -334,6 +347,49 @@ static bool guacamole_is_vi_pcm(struct snd_soc_card *card, struct snd_soc_dai_li
 {
 	return sdm845_is_guacamole_card(card) && link->id == QUATERNARY_MI2S_TX &&
 	       !link->dynamic && !link->no_pcm;
+}
+
+static bool guacamole_is_ultrasound_rx(struct snd_soc_card *card, struct snd_soc_dai_link *link)
+{
+	return IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) && sdm845_is_guacamole_card(card) &&
+	       link->dynamic && !strcmp(link->name, Q6ELLIPTIC_RX_LINK);
+}
+
+static bool guacamole_is_ultrasound_tx(struct snd_soc_card *card, struct snd_soc_dai_link *link)
+{
+	return IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) && sdm845_is_guacamole_card(card) &&
+	       link->id == SLIMBUS_2_TX && !link->dynamic && !link->no_pcm;
+}
+
+static int guacamole_ultrasound_power(struct snd_soc_card *card, bool enable)
+{
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+	struct guacamole_receiver_power *power = &data->receiver_power;
+	int ret;
+
+	snd_soc_dpcm_mutex_assert_held(card);
+	guard(mutex)(&power->lock);
+	if (!power->bob || !power->ldo)
+		return -ENODEV;
+	if (power->manual || (enable && power->state == GUACAMOLE_RECEIVER_LDO_ON)) {
+		power->ultrasound = enable;
+		return 0;
+	}
+	if (enable) {
+		ret = guacamole_receiver_power_on(power);
+		if (ret) {
+			int rollback = guacamole_receiver_power_off(power);
+
+			if (rollback)
+				dev_err(card->dev, "Failed to roll back ultrasound power: %d\n", rollback);
+			return ret;
+		}
+		power->ultrasound = true;
+		return 0;
+	}
+	power->ultrasound = false;
+	ret = guacamole_mute_receiver(card);
+	return ret ?: guacamole_receiver_power_off(power);
 }
 
 static bool sdm845_is_guacamole_bt_link(struct snd_soc_pcm_runtime *rtd)
@@ -415,7 +471,8 @@ static int sdm845_slim_snd_hw_params(struct snd_pcm_substream *substream,
 		}
 
 		if (sdm845_is_guacamole_card(rtd->card) &&
-		    (cpu_dai->id == SLIMBUS_6_RX || cpu_dai->id == SLIMBUS_0_TX) &&
+		    (cpu_dai->id == SLIMBUS_6_RX || cpu_dai->id == SLIMBUS_0_TX ||
+		     guacamole_is_ultrasound_tx(rtd->card, rtd->dai_link)) &&
 		    (playback ? rx_ch_cnt : tx_ch_cnt) != params_channels(params))
 			return -EINVAL;
 
@@ -597,6 +654,12 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 	if (sdm845_is_guacamole_bt_link(rtd))
 		return guacamole_bt_init(rtd);
 
+	if (guacamole_is_ultrasound_rx(card, link)) {
+		rtd->id = GUACAMOLE_ULTRASOUND_RX_PCM;
+		return 0;
+	}
+	if (guacamole_is_ultrasound_tx(card, link))
+		rtd->id = GUACAMOLE_ULTRASOUND_TX_PCM;
 	if (guacamole_is_vi_pcm(card, link))
 		rtd->id = GUACAMOLE_VI_PCM_DEVICE;
 
@@ -749,6 +812,21 @@ static const struct snd_pcm_hardware guacamole_vi_pcm_hardware = {
 	.periods_max = 4,
 };
 
+static const struct snd_pcm_hardware guacamole_ultrasound_pcm_hardware = {
+	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.rates = SNDRV_PCM_RATE_48000,
+	.rate_min = DEFAULT_SAMPLE_RATE_48K,
+	.rate_max = DEFAULT_SAMPLE_RATE_48K,
+	.channels_min = 1,
+	.channels_max = 1,
+	.buffer_bytes_max = 8192,
+	.period_bytes_min = 2048,
+	.period_bytes_max = 2048,
+	.periods_min = 4,
+	.periods_max = 4,
+};
+
 static int sdm845_snd_startup(struct snd_pcm_substream *substream)
 {
 	unsigned int fmt = SND_SOC_DAIFMT_BP_FP;
@@ -760,6 +838,13 @@ static int sdm845_snd_startup(struct snd_pcm_substream *substream)
 	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
 	int j;
 	int ret;
+
+	if (guacamole_is_ultrasound_rx(card, rtd->dai_link)) {
+		snd_soc_set_runtime_hwparams(substream, &guacamole_ultrasound_pcm_hardware);
+		return guacamole_ultrasound_power(card, true);
+	}
+	if (guacamole_is_ultrasound_tx(card, rtd->dai_link))
+		snd_soc_set_runtime_hwparams(substream, &guacamole_ultrasound_pcm_hardware);
 
 	if (guacamole_is_quat_mi2s(card, cpu_dai->id)) {
 		if (guacamole_is_vi_pcm(card, rtd->dai_link))
@@ -859,6 +944,14 @@ static void  sdm845_snd_shutdown(struct snd_pcm_substream *substream)
 	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 
+	if (guacamole_is_ultrasound_rx(card, rtd->dai_link)) {
+		int ret = guacamole_ultrasound_power(card, false);
+
+		if (ret)
+			dev_err(rtd->dev, "Failed to release ultrasound power: %d\n", ret);
+		return;
+	}
+
 	if (guacamole_is_quat_mi2s(card, cpu_dai->id)) {
 		snd_soc_dpcm_mutex_assert_held(rtd);
 		if (--data->quat_mi2s_clk_count == 0)
@@ -954,6 +1047,11 @@ static const struct snd_soc_ops sdm845_be_ops = {
 	.shutdown = sdm845_snd_shutdown,
 };
 
+static const struct snd_soc_ops sdm845_ultrasound_rx_ops = {
+	.startup = sdm845_snd_startup,
+	.shutdown = sdm845_snd_shutdown,
+};
+
 static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 				struct snd_pcm_hw_params *params)
 {
@@ -1043,16 +1141,22 @@ static void sdm845_add_ops(struct snd_soc_card *card)
 
 	for_each_card_prelinks(card, i, link) {
 		bool vi_pcm = guacamole_is_vi_pcm(card, link);
+		bool ultrasound_rx = guacamole_is_ultrasound_rx(card, link);
+		bool ultrasound_tx = guacamole_is_ultrasound_tx(card, link);
 
 		if (link->no_pcm == 1) {
 			link->ops = &sdm845_be_ops;
 			link->be_hw_params_fixup = sdm845_be_hw_params_fixup;
 		}
-		if (vi_pcm) {
+		if (vi_pcm || ultrasound_tx) {
 			link->ops = &sdm845_be_ops;
 			link->capture_only = 1;
 			link->ignore_suspend = 1;
 			link->nonatomic = 1;
+		}
+		if (ultrasound_rx) {
+			link->ops = &sdm845_ultrasound_rx_ops;
+			link->playback_only = 1;
 		}
 		if ((link->no_pcm || vi_pcm) && guacamole_is_quat_mi2s(card, link->id))
 			link->dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
