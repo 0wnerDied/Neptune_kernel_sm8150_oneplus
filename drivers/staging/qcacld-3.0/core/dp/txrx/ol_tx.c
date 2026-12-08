@@ -180,7 +180,6 @@ ol_txrx_mgmt_send_ext(struct cdp_soc_t *soc_hdl, uint8_t vdev_id,
 	struct ol_txrx_pdev_t *pdev;
 	struct ol_tx_desc_t *tx_desc;
 	struct ol_txrx_msdu_info_t tx_msdu_info;
-	int result = 0;
 
 	if (!vdev || !vdev->pdev)
 		return QDF_STATUS_E_FAULT;
@@ -245,8 +244,9 @@ ol_txrx_mgmt_send_ext(struct cdp_soc_t *soc_hdl, uint8_t vdev_id,
 	TXRX_ASSERT1(type < OL_TXRX_MGMT_NUM_TYPES);
 	tx_desc->pkt_type = type + OL_TXRX_MGMT_TYPE_BASE;
 
-	result = ol_txrx_mgmt_send_frame(vdev, tx_desc, tx_mgmt_frm,
-						&tx_msdu_info, chanfreq);
+	/* The datapath owns the frame once the TX descriptor is allocated. */
+	ol_txrx_mgmt_send_frame(vdev, tx_desc, tx_mgmt_frm, &tx_msdu_info,
+				chanfreq);
 
 	return 0;               /* accepted the tx mgmt frame */
 }

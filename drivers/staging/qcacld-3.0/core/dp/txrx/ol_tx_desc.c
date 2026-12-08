@@ -905,7 +905,6 @@ void ol_tx_desc_frame_list_free(struct ol_txrx_pdev_t *pdev,
 void ol_tx_desc_frame_free_nonstd(struct ol_txrx_pdev_t *pdev,
 				  struct ol_tx_desc_t *tx_desc, int had_error)
 {
-	int mgmt_type;
 	ol_txrx_mgmt_tx_cb ota_ack_cb;
 
 	qdf_atomic_init(&tx_desc->ref_cnt);     /* clear the ref cnt */
@@ -954,12 +953,6 @@ void ol_tx_desc_frame_free_nonstd(struct ol_txrx_pdev_t *pdev,
 					    tx_desc->htt_tx_desc, 0,
 					    frag_desc_paddr, 1);
 
-		mgmt_type = tx_desc->pkt_type - OL_TXRX_MGMT_TYPE_BASE;
-		/*
-		 *  we already checked the value when the mgmt frame was
-		 *  provided to the txrx layer.
-		 *  no need to check it a 2nd time.
-		 */
 		ota_ack_cb = pdev->tx_mgmt_cb.ota_ack_cb;
 		if (ota_ack_cb) {
 			void *ctxt;
