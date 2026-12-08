@@ -1092,6 +1092,7 @@ properties:
       - items:
           - enum:
               - microsoft,surface-duo
+              - oneplus,guacamole
               - qcom,sm8150-hdk
               - qcom,sm8150-mtp
               - sony,bahamut-generic
