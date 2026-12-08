@@ -5,3 +5,26 @@ Description:
 		Read the magnitudes of the raw Hall samples at the retracted
 		and extended ends of travel. The values are returned in that
 		order as comma-separated decimal numbers.
+
+What:		/sys/devices/platform/vendor/vendor:motor_pl/hall_calibration
+Date:		December 2026
+Contact:	0wnerDied <l7z@0b1t.tech>
+Description:
+		Read or supply the 12 comma-separated values from the device's
+		factory Hall calibration. The record contains the lower and
+		upper thresholds, two pairs of braking samples, two pairs of
+		endpoint samples, travel in full steps and the sensitivity.
+		Each pair lists the lower sensor first.
+
+		The driver accepts sensitivity 2 for the native 0.034 mT
+		MXM1120 profile. The endpoint samples must cross their matching
+		thresholds and stay below or at the opposite thresholds. A read
+		before a valid record has been written returns ENODATA.
+
+What:		/sys/devices/platform/vendor/vendor:motor_pl/position
+Date:		December 2026
+Contact:	0wnerDied <l7z@0b1t.tech>
+Description:
+		Read 0 for the extended endpoint, 1 for the retracted endpoint,
+		or 2 if the Hall readings do not identify a single endpoint.
+		A read before a valid calibration is present returns ENODATA.
