@@ -354,7 +354,7 @@
 &cci0_i2c1 {
 	clock-frequency = <400000>;
 
-	camera@1a {
+	imx586: camera@1a {
 		compatible = "oneplus,guacamole-imx586";
 		reg = <0x1a>, <0x51>;
 		reg-names = "sensor", "eeprom";
@@ -389,6 +389,17 @@
 				remote-endpoint = <&csiphy1_ep>;
 			};
 		};
+	};
+
+	ois@3e {
+		compatible = "oneplus,guacamole-lc898124ep3";
+		reg = <0x3e>;
+
+		vddio-supply = <&vreg_l1c_1p8>;
+		vdda-supply = <&vreg_l5f_2p85>;
+		vddd-supply = <&vreg_l6f_2p85>;
+		nvmem = <&imx586>;
+		nvmem-names = "module";
 	};
 };
 
