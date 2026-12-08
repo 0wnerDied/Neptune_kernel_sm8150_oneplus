@@ -48,6 +48,14 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: BQ27541 fuel gauge shared with the STM8S controller.
 
+  oneplus,smb5-input:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: PM8150B USB input shared with the STM8S charging path.
+
+dependencies:
+  oneplus,smb5-input:
+    - oneplus,fuel-gauge
+
 required:
   - compatible
   - reg

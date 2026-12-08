@@ -2,6 +2,10 @@
 #include <dt-bindings/usb/pd.h>
 #include "sm8150-oneplus-guacamole-kgsl.dts"
 
+&dash_mcu {
+	oneplus,smb5-input = <&guacamole_charger>;
+};
+
 &i2c4 {
 	typec-mux@42 {
 		compatible = "fcs,fsa4480";

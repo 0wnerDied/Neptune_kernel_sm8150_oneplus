@@ -1174,7 +1174,7 @@ config BATTERY_CHARGER_SURFACE_RT
 
 config CHARGER_ONEPLUS_DASH
 	tristate "OnePlus Guacamole Dash MCU transport"
-	depends on BATTERY_BQ27XXX
+	depends on BATTERY_BQ27XXX && CHARGER_QCOM_SMB2
 	depends on GPIOLIB && I2C && OF && PINCTRL && PROC_FS
 	select CRYPTO_LIB_SHA256
 	help
