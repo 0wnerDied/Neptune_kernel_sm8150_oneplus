@@ -634,6 +634,10 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 	if (ret || !msm_dsi_is_cmd_mode(msm_dsi))
 		return ret;
 
+	ret = drm_connector_attach_legacy_lp_property(connector);
+	if (ret)
+		return ret;
+
 	return drm_connector_attach_legacy_retire_fence(connector);
 }
 

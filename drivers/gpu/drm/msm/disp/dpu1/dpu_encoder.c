@@ -984,7 +984,7 @@ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
 		}
 
 		queue_delayed_work(priv->kms->wq, &dpu_enc->delayed_off_work,
-				   msecs_to_jiffies(dpu_enc->idle_timeout));
+				   msecs_to_jiffies(READ_ONCE(dpu_enc->idle_timeout)));
 
 		trace_dpu_enc_rc(DRMID(drm_enc), sw_event,
 				 dpu_enc->idle_pc_supported, dpu_enc->rc_state,
@@ -2153,12 +2153,23 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
 {
 	struct dpu_encoder_virt *dpu_enc;
 	struct dpu_encoder_phys *phys;
+	struct drm_connector *connector;
 	unsigned int i;
 
 	DPU_ATRACE_BEGIN("encoder_kickoff");
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
 
 	trace_dpu_enc_kickoff(DRMID(drm_enc));
+
+	/* Let frame-done IRQs use the mode of the frame being kicked off. */
+	connector = dpu_enc->connector;
+	if (connector && connector->legacy_lp_property) {
+		enum drm_connector_legacy_lp_mode mode = connector->state->legacy_lp_mode;
+
+		WRITE_ONCE(dpu_enc->idle_timeout,
+			   mode == DRM_CONNECTOR_LEGACY_LP_DOZE_SUSPEND ?
+			   IDLE_SHORT_TIMEOUT : IDLE_TIMEOUT);
+	}
 
 	/* All phys encs are ready to go, trigger the kickoff */
 	_dpu_encoder_kickoff_phys(dpu_enc);
