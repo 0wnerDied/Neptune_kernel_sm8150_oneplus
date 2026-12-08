@@ -7,6 +7,7 @@
 
 #include <dt-bindings/clock/qcom,sm8150-camcc.h>
 #include <dt-bindings/iio/qcom,spmi-vadc.h>
+#include <dt-bindings/input/input.h>
 #include <dt-bindings/media/video-interfaces.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
@@ -55,6 +56,31 @@
 		vdd-ldo-supply = <&vreg_l11c_3p3>;
 		vdd-pa-supply = <&vreg_l2c_1p3>;
 		status = "disabled";
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		label = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&volume_keys_default>;
+
+		key-vol-down {
+			label = "volume_down";
+			linux,code = <KEY_VOLUMEDOWN>;
+			gpios = <&pm8150_gpios 7 GPIO_ACTIVE_LOW>;
+			debounce-interval = <15>;
+			linux,can-disable;
+			wakeup-source;
+		};
+
+		key-vol-up {
+			label = "volume_up";
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&pm8150_gpios 6 GPIO_ACTIVE_LOW>;
+			debounce-interval = <15>;
+			linux,can-disable;
+			wakeup-source;
+		};
 	};
 
 	s5k3m5_vana: regulator-s5k3m5-vana {
@@ -632,6 +658,14 @@
 		power-source = <0>;
 		bias-disable;
 		output-low;
+	};
+
+	volume_keys_default: volume-keys-state {
+		pins = "gpio6", "gpio7";
+		function = "normal";
+		power-source = <1>;
+		bias-pull-up;
+		input-enable;
 	};
 };
 
