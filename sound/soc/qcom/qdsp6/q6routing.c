@@ -1258,18 +1258,53 @@ static int q6routing_fixup_controls(struct snd_soc_component *component)
 	return 0;
 }
 
+static int q6routing_get_instance_id_support(struct snd_kcontrol *kcontrol,
+					     struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	int ret;
+
+	ret = q6adm_get_instance_id_support(component->dev->parent);
+	if (ret < 0)
+		return ret;
+	value->value.integer.value[0] = ret;
+	return 0;
+}
+
+static int q6routing_put_instance_id_support(struct snd_kcontrol *kcontrol,
+					     struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+
+	return q6adm_set_instance_id_support(component->dev->parent,
+					   value->value.integer.value[0]);
+}
+
+static const struct snd_kcontrol_new q6routing_instance_id_control = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "Instance ID Support",
+	.info = snd_ctl_boolean_mono_info,
+	.get = q6routing_get_instance_id_support,
+	.put = q6routing_put_instance_id_support,
+};
+
 static int msm_routing_probe(struct snd_soc_component *c)
 {
 	struct msm_routing_data *data = dev_get_drvdata(c->dev);
-	int stream_type, i;
+	int stream_type, i, ret;
 
 	for (stream_type = 0; stream_type <= SNDRV_PCM_STREAM_LAST; stream_type++)
 		for (i = 0; i < MAX_SESSIONS; i++)
 			data->sessions[stream_type][i].port_id = -1;
 
-	if (q6routing_is_guacamole(c))
-		return snd_soc_add_component_controls(c, q6routing_guacamole_controls,
-						      ARRAY_SIZE(q6routing_guacamole_controls));
+	if (q6routing_is_guacamole(c)) {
+		ret = snd_soc_add_component_controls(c, q6routing_guacamole_controls,
+						     ARRAY_SIZE(q6routing_guacamole_controls));
+		if (ret)
+			return ret;
+	}
+	if (of_machine_is_compatible("oneplus,guacamole"))
+		return snd_soc_add_component_controls(c, &q6routing_instance_id_control, 1);
 
 	return 0;
 }
@@ -1326,9 +1361,8 @@ static void q6pcm_routing_remove(struct platform_device *pdev)
 }
 
 #ifdef CONFIG_OF
-static const struct of_device_id q6pcm_routing_device_id[] = {
+static const struct of_device_id q6pcm_routing_device_id[2] = {
 	{ .compatible = "qcom,q6adm-routing" },
-	{},
 };
 MODULE_DEVICE_TABLE(of, q6pcm_routing_device_id);
 #endif
