@@ -144,6 +144,7 @@ static void wlan_scan_rand_attrs(struct wlan_objmgr_vdev *vdev,
 /**
  * wlan_config_sched_scan_plan() - configures the sched scan plans
  *   from the framework.
+ * @psoc: Physical system object
  * @pno_req: pointer to PNO scan request
  * @request: pointer to scan request from framework
  *
@@ -717,11 +718,12 @@ wlan_schedule_scan_start_request(struct wlan_objmgr_pdev *pdev,
 
 /**
  * wlan_scan_request_dequeue() - dequeue scan request
- * @nl_ctx: Global HDD context
+ * @pdev: Physical device object
  * @scan_id: scan id
  * @req: scan request
  * @dev: net device
- * @source : returns source of the scan request
+ * @source: returns source of the scan request
+ * @scan_start_timestamp: returns the scan start time
  *
  * Return: QDF_STATUS
  */
@@ -1306,6 +1308,7 @@ void wlan_cfg80211_cleanup_scan_queue(struct wlan_objmgr_pdev *pdev,
 /**
  * wlan_cfg80211_update_scan_policy_type_flags() - Set scan flags according to
  * scan request
+ * @req: cfg80211 scan request
  * @scan_req: Pointer to csr scan req
  *
  * Return: None
@@ -1797,9 +1800,7 @@ int wlan_vendor_abort_scan(struct wlan_objmgr_pdev *pdev,
 	int ret = -EINVAL;
 	wlan_scan_id scan_id;
 	uint64_t cookie;
-	uint8_t pdev_id;
 
-	pdev_id = wlan_objmgr_pdev_get_pdev_id(pdev);
 	if (wlan_cfg80211_nla_parse(tb, QCA_WLAN_VENDOR_ATTR_SCAN_MAX, data,
 				    data_len, scan_policy)) {
 		osif_err("Invalid ATTR");
@@ -1887,7 +1888,7 @@ static inline void wlan_add_age_ie(uint8_t *mgmt_frame,
 /**
  * wlan_fill_per_chain_rssi() - fill per chain RSSI in inform bss
  * @data: bss data
- * @per_chain_snr: per chain RSSI
+ * @bss: Scan result with per-chain RSSI samples
  *
  * Return: void
  */
