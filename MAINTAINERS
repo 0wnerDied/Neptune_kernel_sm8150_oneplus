@@ -22202,6 +22202,7 @@ F:	sound/soc/codecs/pm4125.*
 F:	sound/soc/codecs/wcd-clsh-v2.*
 F:	sound/soc/codecs/wcd-mbhc-v2.*
 F:	sound/soc/codecs/wcd93*.*
+F:	sound/soc/codecs/wcn3990-slim.c
 F:	sound/soc/codecs/wsa88*.*
 F:	sound/soc/qcom/
 

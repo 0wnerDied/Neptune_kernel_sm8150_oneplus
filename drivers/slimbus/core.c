@@ -66,7 +66,7 @@ static int slim_device_probe(struct device *dev)
 	int ret;
 
 	ret = sbdrv->probe(sbdev);
-	if (ret)
+	if (ret || sbdrv->defer_laddr)
 		return ret;
 
 	/* try getting the logical address after probe */
