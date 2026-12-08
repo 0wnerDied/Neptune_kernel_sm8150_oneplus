@@ -18,6 +18,7 @@
 #include <linux/kobject.h>
 #include <linux/esoc_client.h>
 #include "icnss_msa.h"
+#include "icnss_smmu.h"
 
 #define icnss_ipc_log_string(_x...) do {				\
 	if (icnss_ipc_log_context)					\
@@ -297,11 +298,7 @@ struct icnss_priv {
 	u32 ce_irqs[ICNSS_MAX_IRQ_REGISTRATIONS];
 	phys_addr_t mem_base_pa;
 	void __iomem *mem_base_va;
-	struct dma_iommu_mapping *smmu_mapping;
-	dma_addr_t smmu_iova_start;
-	size_t smmu_iova_len;
-	dma_addr_t smmu_iova_ipa_start;
-	size_t smmu_iova_ipa_len;
+	struct icnss_smmu *smmu;
 	struct qmi_handle qmi;
 	struct list_head event_list;
 	spinlock_t event_lock;
@@ -339,7 +336,6 @@ struct icnss_priv {
 	uint8_t *diag_reg_read_buf;
 	atomic_t pm_count;
 	struct ramdump_device *msa0_dump_dev;
-	bool bypass_s1_smmu;
 	bool force_err_fatal;
 	bool allow_recursive_recovery;
 	bool early_crash_ind;
