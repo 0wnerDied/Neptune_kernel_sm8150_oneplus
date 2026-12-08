@@ -264,7 +264,7 @@ static int camx_csiphy_release(struct camss_camx_csiphy *csiphy, void __user *ar
 	return 0;
 }
 
-void camss_camx_csiphy_release_route(struct camss_camx *camx)
+void camss_camx_csiphy_release_route(struct camss_camx *camx, struct camss_video *video)
 {
 	unsigned int i;
 
@@ -272,7 +272,7 @@ void camss_camx_csiphy_release_route(struct camss_camx *camx)
 	for (i = 0; i < camx->num_csiphys; i++) {
 		struct camss_camx_csiphy *csiphy = &camx->csiphys[i];
 
-		if (csiphy->video == camx->ife.video)
+		if (csiphy->video == video)
 			camx_csiphy_stop(csiphy);
 	}
 }
