@@ -15,10 +15,17 @@ description:
 
 properties:
   compatible:
-    const: nxp,tfa9874
+    oneOf:
+      - const: nxp,tfa9874
+      - items:
+          - const: oneplus,guacamole-tfa9874
+          - const: nxp,tfa9874
 
   reg:
     maxItems: 1
+
+  '#sound-dai-cells':
+    const: 0
 
   nvmem-layout:
     $ref: /schemas/nvmem/layouts/fixed-layout.yaml#
@@ -29,6 +36,18 @@ properties:
 required:
   - compatible
   - reg
+
+if:
+  properties:
+    compatible:
+      contains:
+        const: oneplus,guacamole-tfa9874
+then:
+  required:
+    - '#sound-dai-cells'
+else:
+  properties:
+    '#sound-dai-cells': false
 
 additionalProperties: false
 
