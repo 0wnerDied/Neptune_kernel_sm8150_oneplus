@@ -49,6 +49,12 @@
 		wakeup-source;
 	};
 
+	guacamole_battery: battery {
+		compatible = "simple-battery";
+		alert-celsius = <(-2) 50>;
+		over-voltage-threshold-microvolt = <4500000>;
+	};
+
 	bluetooth-power {
 		compatible = "oneplus,guacamole-btpower";
 		oneplus,uart = <&uart13>;
@@ -653,6 +659,7 @@
 		guacamole_charger: charger@1000 {
 			compatible = "qcom,pm8150b-charger";
 			reg = <0x1000>;
+			monitored-battery = <&guacamole_battery>;
 			qcom,fuel-gauge = <&fuel_gauge>;
 			qcom,fg-profile-prefix = [
 				09 00 c7 ea c4 dc 8e e2

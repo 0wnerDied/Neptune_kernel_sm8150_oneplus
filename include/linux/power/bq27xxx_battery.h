@@ -83,6 +83,14 @@ int bq27541_read_remaining_charge(struct power_supply *psy,
 int bq27541_read_live_current(struct power_supply *psy,
 			      union power_supply_propval *val);
 
+struct bq27541_charge_sample {
+	int temperature_decic;
+	int voltage_uv;
+};
+
+int bq27541_read_charge_sample(struct power_supply *psy,
+			       struct bq27541_charge_sample *sample);
+
 enum bq27541_bus_release {
 	BQ27541_BUS_RETURN,
 	BQ27541_BUS_KEEP_CACHED,
