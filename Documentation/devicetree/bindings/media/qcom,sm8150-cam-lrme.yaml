@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/qcom,sm8150-cam-lrme.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SM8150 camera low-resolution motion estimator
+
+maintainers:
+  - Andrew Gigena <mail@andrewgigena.dev>
+
+description:
+  The Titan 175 LRME estimates motion between low-resolution camera
+  frames and can produce a downscaled frame for later requests.
+
+properties:
+  compatible:
+    const: qcom,sm8150-cam-lrme
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    items:
+      - description: LRME core clock
+      - description: Camera NoC AXI clock
+      - description: Camera CPAS AHB clock
+      - description: GCC camera AHB clock
+      - description: GCC camera slow AXI clock
+
+  clock-names:
+    items:
+      - const: lrme
+      - const: camnoc-axi
+      - const: cpas-ahb
+      - const: gcc-ahb
+      - const: gcc-axi
+
+  assigned-clocks:
+    maxItems: 1
+
+  assigned-clock-rates:
+    maxItems: 1
+
+  interconnects:
+    maxItems: 1
+
+  interconnect-names:
+    const: axi
+
+  iommus:
+    minItems: 2
+    maxItems: 2
+
+  power-domains:
+    maxItems: 1
+
+  resets:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+  - interconnects
+  - interconnect-names
+  - iommus
+  - power-domains
+  - resets
+
+additionalProperties: false
