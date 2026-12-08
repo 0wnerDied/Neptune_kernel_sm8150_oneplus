@@ -17,6 +17,7 @@
 #include "q6dsp-common.h"
 #include "q6afe.h"
 #include "q6asm.h"
+#include "q6elliptic.h"
 #include "q6voice.h"
 
 #define GUACAMOLE_VI_ACDB_ID	102
@@ -472,6 +473,9 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 			acdb_id = q6voice_get_acdb_id(false);
 		} else {
 			acdb_id = q6asm_legacy_acdb_id(be, dai->id, substream->stream);
+			if (acdb_id == -ENODATA && IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) &&
+			    q6elliptic_rx_only(be))
+				acdb_id = Q6AFE_GUACAMOLE_RECEIVER_ACDB_ID;
 		}
 		if (acdb_id < 0)
 			return acdb_id;

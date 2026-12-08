@@ -41,6 +41,28 @@
 	status = "okay";
 };
 
+&tavil_sound {
+	ultrasound-rx-dai-link {
+		link-name = "Quaternary MI2S_RX Hostless Playback";
+
+		cpu {
+			sound-dai = <&q6routing>;
+		};
+	};
+
+	ultrasound-tx-dai-link {
+		link-name = "SLIMBUS_2 Hostless Capture";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_2_TX>;
+		};
+
+		codec {
+			sound-dai = <&tavil AIF2_CAP>;
+		};
+	};
+};
+
 &remoteproc_adsp {
 	glink-edge {
 		fastrpc {

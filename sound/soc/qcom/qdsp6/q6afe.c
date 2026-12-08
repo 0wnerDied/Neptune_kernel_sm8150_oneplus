@@ -28,8 +28,13 @@
 #include "q6core.h"
 #include "q6afe.h"
 #include "q6dsp-dma.h"
+#include "q6elliptic.h"
 
 /* AFE CMDs */
+#define AFE_PSEUDOPORT_CMD_START		0x000100cf
+#define AFE_PSEUDOPORT_CMD_STOP		0x000100d0
+#define AFE_PSEUDOPORT_RX_1		0x8001
+#define AFE_PSEUDOPORT_TX_1		0x8002
 #define AFE_PORT_CMD_DEVICE_START	0x000100E5
 #define AFE_PORT_CMD_DEVICE_STOP	0x000100E6
 #define AFE_PORT_CMD_SET_PARAM_V2	0x000100EF
@@ -40,7 +45,6 @@
 #define AFE_MODULE_AUDIO_DEV_INTERFACE	0x0001020C
 #define AFE_MODULE_TDM			0x0001028A
 #define AFE_TOPOLOGY_DEFAULT_RX		0x000112fc
-#define GUACAMOLE_RECEIVER_ACDB_ID	7
 
 #define AFE_PARAM_ID_CDC_SLIMBUS_SLAVE_CFG 0x00010235
 #define AFE_PARAM_ID_USB_AUDIO_DEV_PARAMS    0x000102A5
@@ -1131,7 +1135,7 @@ static struct q6afe_port *q6afe_find_port(struct q6afe *afe, int token)
 	return ret;
 }
 
-static void q6afe_calibration_response(struct q6afe *afe, const struct apr_resp_pkt *data)
+static void q6afe_sync_response(struct q6afe *afe, const struct apr_resp_pkt *data)
 {
 	struct q6afe_calibration_reply *reply = &afe->cal_reply;
 	const u8 *payload;
@@ -1181,8 +1185,8 @@ static void q6afe_calibration_response(struct q6afe *afe, const struct apr_resp_
 	complete_all(&reply->done);
 }
 
-static int q6afe_send_calibration(struct q6afe *afe, struct q6dsp_dma_lease *lease,
-				struct apr_pkt *pkt, u32 *handle, bool *uncertain)
+static int q6afe_send_sync(struct q6afe *afe, struct q6dsp_dma_lease *lease,
+			  struct apr_pkt *pkt, u32 *handle, bool *uncertain)
 {
 	struct q6afe_calibration_reply *reply = &afe->cal_reply;
 	int ret;
@@ -1277,7 +1281,7 @@ int q6afe_map_calibration(struct device *dev, enum q6afe_calibration_type type, 
 	pkt.addr_lo = cpu_to_le32(lower_32_bits(addr));
 	pkt.addr_hi = cpu_to_le32(upper_32_bits(addr));
 	pkt.size = cpu_to_le32(dmabuf->size);
-	ret = q6afe_send_calibration(afe, cal->lease, (struct apr_pkt *)&pkt,
+	ret = q6afe_send_sync(afe, cal->lease, (struct apr_pkt *)&pkt,
 				   &cal->handle, &uncertain);
 	if (ret) {
 		q6dsp_dma_release_buffer(cal->lease, uncertain);
@@ -1324,7 +1328,7 @@ int q6afe_unmap_calibration(struct device *dev, enum q6afe_calibration_type type
 	if (!cal)
 		return -ENOENT;
 	pkt.handle = cpu_to_le32(cal->handle);
-	ret = q6afe_send_calibration(afe, cal->lease, (struct apr_pkt *)&pkt, NULL, NULL);
+	ret = q6afe_send_sync(afe, cal->lease, (struct apr_pkt *)&pkt, NULL, NULL);
 	q6dsp_dma_release_buffer(cal->lease, ret != 0);
 	list_del(&cal->node);
 	kfree(cal);
@@ -1465,8 +1469,45 @@ static int q6afe_set_inband_param(struct q6afe *afe, struct q6dsp_dma_lease *lea
 	}
 	memcpy(payload + header_size, data, size);
 	packet->hdr.pkt_size = offset + header_size + size;
-	return q6afe_send_calibration(afe, lease, (struct apr_pkt *)packet, NULL, NULL);
+	return q6afe_send_sync(afe, lease, (struct apr_pkt *)packet, NULL, NULL);
 }
+
+#if IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC)
+int q6afe_elliptic_set_param(struct device *dev, bool instance_id_supported,
+			    const void *data, size_t size)
+{
+	struct q6afe *afe = dev_get_drvdata(dev);
+
+	if (!size || size > Q6ELLIPTIC_MAX_COMMAND)
+		return -EMSGSIZE;
+
+	guard(mutex)(&afe->lock);
+	return q6afe_set_inband_param(afe, NULL, AFE_PORT_ID_SLIMBUS_MULTI_CHAN_2_TX,
+				     instance_id_supported, Q6ELLIPTIC_MODULE_TX,
+				     Q6ELLIPTIC_SET_PARAMS, data, size);
+}
+
+int q6afe_elliptic_set_pseudo_port(struct device *dev, bool playback, bool enable)
+{
+	struct q6afe *afe = dev_get_drvdata(dev);
+	struct {
+		struct apr_hdr hdr;
+		__le16 port_id;
+		__le16 timing;
+	} __packed cmd = {
+		.hdr = {
+			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
+			.pkt_size = sizeof(cmd),
+			.opcode = enable ? AFE_PSEUDOPORT_CMD_START : AFE_PSEUDOPORT_CMD_STOP,
+		},
+		.port_id = cpu_to_le16(playback ? AFE_PSEUDOPORT_RX_1 : AFE_PSEUDOPORT_TX_1),
+		.timing = cpu_to_le16(enable),
+	};
+
+	guard(mutex)(&afe->lock);
+	return q6afe_send_sync(afe, NULL, (struct apr_pkt *)&cmd, NULL, NULL);
+}
+#endif
 
 static int q6afe_program_topology(struct q6afe_port *port, struct q6afe_calibration_slot *cal,
 				  u32 topology)
@@ -1636,7 +1677,7 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 		return -EINVAL;
 	/* The Umaru handset route has a topology and an empty AFE table. */
 	receiver = port->id == AFE_PORT_ID_QUATERNARY_MI2S_RX &&
-		   acdb_id == GUACAMOLE_RECEIVER_ACDB_ID && topology == AFE_TOPOLOGY_DEFAULT_RX;
+		   acdb_id == Q6AFE_GUACAMOLE_RECEIVER_ACDB_ID && topology == AFE_TOPOLOGY_DEFAULT_RX;
 	list_for_each_entry(cal, &afe->cal_slots, node) {
 		if (cal->type != type || cal->acdb_id != acdb_id || cal->rate != rate ||
 		    (!cal->size && !receiver))
@@ -1651,7 +1692,7 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 			packet.addr_lo = cpu_to_le32(lower_32_bits(cal->address));
 			packet.addr_hi = cpu_to_le32(upper_32_bits(cal->address));
 			packet.handle = cpu_to_le32(cal->handle);
-			ret = q6afe_send_calibration(afe, cal->lease, (struct apr_pkt *)&packet,
+			ret = q6afe_send_sync(afe, cal->lease, (struct apr_pkt *)&packet,
 						     NULL, NULL);
 			if (ret)
 				return ret;
@@ -1677,8 +1718,12 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 	struct q6afe_port *port;
 	uint32_t *vote_res;
 
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) && hdr->opcode == Q6ELLIPTIC_EVENT) {
+		q6elliptic_receive(&adev->dev, data);
+		return 0;
+	}
 	if (hdr->token & AFE_CAL_TOKEN) {
-		q6afe_calibration_response(afe, data);
+		q6afe_sync_response(afe, data);
 		return 0;
 	}
 	if (!data->payload_size)
@@ -2671,6 +2716,7 @@ static int q6afe_probe(struct apr_device *adev)
 {
 	struct q6afe *afe;
 	struct device *dev = &adev->dev;
+	int ret;
 
 	afe = devm_kzalloc(dev, sizeof(*afe), GFP_KERNEL);
 	if (!afe)
@@ -2696,7 +2742,11 @@ static int q6afe_probe(struct apr_device *adev)
 
 	dev_set_drvdata(dev, afe);
 
-	return devm_of_platform_populate(dev);
+	ret = devm_of_platform_populate(dev);
+	if (!ret && IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) &&
+	    of_machine_is_compatible("oneplus,guacamole"))
+		q6elliptic_attach(dev);
+	return ret;
 }
 
 static void q6afe_remove(struct apr_device *adev)
@@ -2705,6 +2755,8 @@ static void q6afe_remove(struct apr_device *adev)
 	struct q6afe_calibration_slot *cal, *next;
 	struct q6afe_calibration_topology *entry, *tmp;
 
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC))
+		q6elliptic_detach(&adev->dev);
 	guard(mutex)(&afe->lock);
 	list_for_each_entry_safe(cal, next, &afe->cal_slots, node) {
 		q6dsp_dma_release_buffer(cal->lease, true);

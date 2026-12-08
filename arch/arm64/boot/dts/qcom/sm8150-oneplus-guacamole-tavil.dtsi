@@ -20,7 +20,8 @@
 				"AMIC3", "MIC BIAS4",
 				"AMIC4", "MIC BIAS1",
 				"AMIC5", "MIC BIAS1",
-				"MIC BIAS1", "Int Mic";
+				"MIC BIAS1", "Int Mic",
+				"MIC BIAS4", "Int Mic";
 		status = "disabled";
 
 		multimedia1-dai-link {

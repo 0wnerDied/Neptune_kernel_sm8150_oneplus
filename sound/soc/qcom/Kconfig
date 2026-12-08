@@ -187,6 +187,15 @@ config SND_SOC_QDSP6_VOICE
 	  The driver supports incoming and outgoing circuit-switched
 	  and IMS modem calls on the stock Android audio card.
 
+config SND_SOC_QDSP6_ELLIPTIC
+	bool "Elliptic ultrasound on the OnePlus 7 Pro"
+	depends on SND_SOC_QDSP6_ANDROID_CAL && INPUT_EVDEV=y && PROC_FS
+	help
+	  Support the OnePlus 7 Pro ultrasound firmware on the Qualcomm DSP.
+	  Expose the mixer controls, capture buffers and proximity input used
+	  by the Guacamole audio and sensors HALs. Keep the interfaces available
+	  while the DSP restarts.
+
 config SND_SOC_MSM8996
 	tristate "SoC Machine driver for MSM8996 and APQ8096 boards"
 	depends on QCOM_APR

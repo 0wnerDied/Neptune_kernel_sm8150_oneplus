@@ -16,6 +16,7 @@
 #include <sound/soc.h>
 #include "../qcom/common.h"
 #include "../qcom/qdsp6/q6afe.h"
+#include "../qcom/qdsp6/q6elliptic.h"
 
 #define TFA9874_SYS_CTRL0_REG	0x00
 #define TFA9874_PWDN		BIT(0)
@@ -532,7 +533,8 @@ static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
 	struct tfa9874 *primary;
 	const char *expected, *name;
 	unsigned int i, slot;
-	bool receive;
+	bool receive, ultrasound;
+	u8 selected;
 	size_t length;
 	int ret;
 
@@ -563,12 +565,12 @@ static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
 		return -EINVAL;
 
 	primary = snd_soc_dai_get_drvdata(receiver);
-	if (!primary->playback_enabled ||
-	    !(tfa9874_chip_masks[primary->selection] &
-	      BIT(client->addr - TFA9874_GUAC_RECEIVER_ADDR)))
+	ultrasound = IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) && q6elliptic_rx_only(rtd);
+	selected = ultrasound ? BIT(0) : tfa9874_chip_masks[primary->selection];
+	if (!primary->playback_enabled || !(selected & BIT(client->addr - TFA9874_GUAC_RECEIVER_ADDR)))
 		return 0;
 
-	receive = primary->profile == TFA9874_PROFILE_RECEIVER;
+	receive = ultrasound || primary->profile == TFA9874_PROFILE_RECEIVER;
 	if (receive && dai != receiver)
 		return 0;
 
@@ -677,7 +679,7 @@ static int tfa9874_dai_prepare(struct snd_pcm_substream *substream, struct snd_s
 	struct tfa9874 *primary = snd_soc_dai_get_drvdata(dai);
 	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
 	struct snd_soc_dai *codec;
-	bool receiver = primary->profile == TFA9874_PROFILE_RECEIVER;
+	bool receiver;
 	u8 selected = tfa9874_chip_masks[primary->selection];
 	int i, ret;
 
@@ -685,6 +687,11 @@ static int tfa9874_dai_prepare(struct snd_pcm_substream *substream, struct snd_s
 		return 0;
 	if (!primary->playback_enabled)
 		return 0;
+	receiver = primary->profile == TFA9874_PROFILE_RECEIVER;
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) && q6elliptic_rx_only(rtd)) {
+		receiver = true;
+		selected = BIT(0);
+	}
 	if (receiver) {
 		selected &= BIT(0);
 		if (!selected || !sdm845_guacamole_receiver_powered(rtd->card)) {
