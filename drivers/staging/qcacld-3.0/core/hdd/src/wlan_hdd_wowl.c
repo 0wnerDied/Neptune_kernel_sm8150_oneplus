@@ -38,7 +38,6 @@
 static char *g_hdd_wowl_ptrns[WOWL_MAX_PTRNS_ALLOWED];
 static bool g_hdd_wowl_ptrns_debugfs[WOWL_MAX_PTRNS_ALLOWED] = { 0 };
 
-static uint8_t g_hdd_wowl_ptrns_count;
 
 static inline int find_ptrn_len(const char *ptrn)
 {
@@ -402,11 +401,7 @@ bool hdd_add_wowl_ptrn_debugfs(struct hdd_adapter *adapter, uint8_t pattern_idx,
 		return false;
 	}
 
-	/* All is good. */
-	if (!g_hdd_wowl_ptrns_debugfs[pattern_idx]) {
-		g_hdd_wowl_ptrns_debugfs[pattern_idx] = 1;
-		g_hdd_wowl_ptrns_count++;
-	}
+	g_hdd_wowl_ptrns_debugfs[pattern_idx] = 1;
 
 	dump_hdd_wowl_ptrn(&wow_pattern);
 
@@ -450,7 +445,6 @@ bool hdd_del_wowl_ptrn_debugfs(struct hdd_adapter *adapter,
 	}
 
 	g_hdd_wowl_ptrns_debugfs[pattern_idx] = 0;
-	g_hdd_wowl_ptrns_count--;
 
 	return true;
 }
