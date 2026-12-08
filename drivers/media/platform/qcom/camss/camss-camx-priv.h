@@ -10,6 +10,7 @@
 #include "camss-camx.h"
 
 struct cam_crm_memory;
+struct camss_camx_flash;
 struct camss_camx_sensor;
 struct pid;
 
@@ -45,6 +46,7 @@ struct camss_camx {
 	struct mutex lock;
 	struct camss_camx_file *owner;
 	struct camss_camx_sensor *sensors[CAMX_SENSOR_SLOTS];
+	struct camss_camx_flash *flash;
 	u64 generation;
 	bool online;
 };
@@ -58,6 +60,25 @@ int camss_camx_register_devnode(struct camss_camx *camx, struct video_device *vi
 				u32 function);
 void camss_camx_ife_release_route(struct camss_camx *camx);
 void camss_camx_ife_release(struct camss_camx *camx);
+
+#if IS_BUILTIN(CONFIG_LEDS_QCOM_FLASH)
+int camss_camx_flash_register(struct camss *camss, struct camss_camx *camx);
+void camss_camx_flash_unregister(struct camss_camx *camx);
+void camss_camx_flash_release(struct camss_camx *camx);
+bool camss_camx_flash_session_busy(struct camss_camx *camx, s32 handle);
+#else
+static inline int camss_camx_flash_register(struct camss *camss, struct camss_camx *camx)
+{
+	return 0;
+}
+
+static inline void camss_camx_flash_unregister(struct camss_camx *camx) { }
+static inline void camss_camx_flash_release(struct camss_camx *camx) { }
+static inline bool camss_camx_flash_session_busy(struct camss_camx *camx, s32 handle)
+{
+	return false;
+}
+#endif
 
 struct camx_packet {
 	u32 op_code;

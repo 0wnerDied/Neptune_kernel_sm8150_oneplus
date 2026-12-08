@@ -76,6 +76,7 @@ static int camss_camx_session(struct camss_camx *camx,
 		if (!camss_camx_handle_is_live(ctx, info.session_hdl, CAMX_SESSION_HANDLE))
 			return -ENOENT;
 		if (camx->ife.session == info.session_hdl ||
+		    camss_camx_flash_session_busy(camx, info.session_hdl) ||
 		    camss_camx_sensor_session_busy(camx, info.session_hdl))
 			return -EBUSY;
 		camss_camx_handle_drop(ctx, info.session_hdl);
@@ -153,6 +154,7 @@ static int camss_camx_release(struct file *file)
 
 	mutex_lock(&camx->lock);
 	camss_camx_ife_release(camx);
+	camss_camx_flash_release(camx);
 	camss_camx_sensors_release(camx);
 	if (ctx->mem)
 		cam_crm_mem_close(ctx->mem);
@@ -373,6 +375,10 @@ static int camss_camx_init(struct camss *camss)
 	if (ret)
 		goto unregister_video;
 
+	ret = camss_camx_flash_register(camss, camx);
+	if (ret)
+		goto unregister_ife;
+
 	camx->video = video;
 	mutex_lock(&camx->lock);
 	ret = media_device_register(&camx->media);
@@ -384,6 +390,8 @@ static int camss_camx_init(struct camss *camss)
 	if (!ret)
 		return 0;
 
+	camss_camx_flash_unregister(camx);
+unregister_ife:
 	video_unregister_device(camx->ife.node);
 unregister_video:
 	video_unregister_device(video);
@@ -425,6 +433,7 @@ void camss_camx_unregister(struct camss *camss)
 	}
 	mutex_unlock(&camx->lock);
 
+	camss_camx_flash_unregister(camx);
 	media_device_unregister(&camx->media);
 	video_unregister_device(camx->ife.node);
 	video_unregister_device(camx->video);

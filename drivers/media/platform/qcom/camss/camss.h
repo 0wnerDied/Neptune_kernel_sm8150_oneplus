@@ -123,6 +123,7 @@ struct camss_resources {
 };
 
 struct camss_camx;
+struct camss_camx_flash;
 
 struct camss {
 	struct v4l2_device v4l2_dev;
@@ -143,6 +144,7 @@ struct camss {
 	const struct camss_resources *res;
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
 	struct camss_camx *camx;
+	struct camss_camx_flash *flash;
 #endif
 };
 
@@ -192,6 +194,21 @@ void camss_camx_unregister(struct camss *camss);
 #else
 static inline void camss_camx_register(struct camss *camss) { }
 static inline void camss_camx_unregister(struct camss *camss) { }
+#endif
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX) && IS_BUILTIN(CONFIG_LEDS_QCOM_FLASH)
+int camss_camx_flash_prepare(struct camss *camss);
+u32 camss_camx_flash_sensor_slot(struct camss_camx *camx, unsigned int slot);
+#else
+static inline int camss_camx_flash_prepare(struct camss *camss)
+{
+	return 0;
+}
+
+static inline u32 camss_camx_flash_sensor_slot(struct camss_camx *camx, unsigned int slot)
+{
+	return U32_MAX;
+}
 #endif
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS)
