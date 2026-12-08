@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/net/nfc/nxp,pn80t.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: NXP PN80T NFC controller
+
+description:
+  The PN80T package contains a PN553 NFC controller and a P73 embedded secure
+  element. The NFC controller is connected to I2C and the secure element has
+  its own SPI interface. They share the supply enable for the secure element.
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+properties:
+  compatible:
+    const: nxp,pn80t
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  irq-gpios:
+    maxItems: 1
+    description: Data-ready level on the interrupt line.
+
+  enable-gpios:
+    maxItems: 1
+    description: VEN input enabling the contactless controller.
+
+  firmware-gpios:
+    maxItems: 1
+    description: Download request input sampled when VEN is asserted.
+
+  ese-enable-gpios:
+    maxItems: 1
+    description: Supply enable for the embedded secure element.
+
+  wakeup-source: true
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - irq-gpios
+  - enable-gpios
+  - firmware-gpios
+  - ese-enable-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        nfc@28 {
+            compatible = "nxp,pn80t";
+            reg = <0x28>;
+            interrupt-parent = <&tlmm>;
+            interrupts = <47 IRQ_TYPE_LEVEL_HIGH>;
+            irq-gpios = <&tlmm 47 GPIO_ACTIVE_HIGH>;
+            enable-gpios = <&tlmm 41 GPIO_ACTIVE_HIGH>;
+            firmware-gpios = <&tlmm 48 GPIO_ACTIVE_HIGH>;
+            ese-enable-gpios = <&tlmm 49 GPIO_ACTIVE_HIGH>;
+        };
+    };

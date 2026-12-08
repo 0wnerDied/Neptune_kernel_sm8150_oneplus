@@ -20400,6 +20400,12 @@ S:	Maintained
 F:	drivers/mtd/nand/onenand/
 F:	include/linux/mtd/onenand*.h
 
+ONEPLUS PN8XT NFC AND SECURE ELEMENT
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/net/nfc/nxp,p73.yaml
+F:	Documentation/devicetree/bindings/net/nfc/nxp,pn80t.yaml
+
 ONEXPLAYER HID DRIVER
 M:	Derek J. Clark <derekjohn.clark@gmail.com>
 L:	linux-input@vger.kernel.org
