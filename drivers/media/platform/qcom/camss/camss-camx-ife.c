@@ -95,11 +95,11 @@ void camss_camx_ife_discard_request(struct camx_ife_frame *frame)
 static void camx_ife_rearm(struct work_struct *work)
 {
 	struct camss_camx_ife *ife = container_of(work, struct camss_camx_ife, rearm);
-	struct camss_camx *camx = container_of(ife, struct camss_camx, ife);
+	struct camss_camx *camx = ife->camx;
 
 	guard(mutex)(&camx->lock);
 	if (camx->online && ife->state == CAMX_IFE_STREAMING)
-		camss_camx_arm_pending(camx, ife->device);
+		camss_camx_arm_pending(ife);
 }
 
 static void camx_ife_finish_frame(struct work_struct *work)
@@ -132,13 +132,12 @@ static void camx_ife_done(struct camss_buffer *buf, enum vb2_buffer_state result
 static void camx_ife_report_sof(struct work_struct *work)
 {
 	struct camss_camx_ife *ife = container_of(work, struct camss_camx_ife, report_sof);
-	struct camss_camx *camx = container_of(ife, struct camss_camx, ife);
+	struct camss_camx *camx = ife->camx;
 	struct camx_ife_sof sof;
 
 	guard(mutex)(&camx->lock);
 	while (camx->online && ife->state == CAMX_IFE_STREAMING && kfifo_get(&ife->sof, &sof))
-		camss_camx_request_sof(camx, ife->device, sof.request_id, sof.sequence,
-				       sof.qtimer_ns, sof.boot_ns);
+		camss_camx_request_sof(ife, &sof);
 }
 
 void camss_camx_ife_capture_sof(struct vfe_line *line)
@@ -154,7 +153,7 @@ void camss_camx_ife_capture_sof(struct vfe_line *line)
 		return;
 
 	sof.sequence = ++ife->sof_sequence;
-	sof.qtimer_ns = camss_csid_gen2_ipp_sof_ns(&ife->camss->csid[0]);
+	sof.qtimer_ns = camss_csid_gen2_ipp_sof_ns(&ife->camss->csid[ife->hw_index]);
 	sof.boot_ns = ktime_get_boottime_ns();
 	if (!sof.qtimer_ns)
 		return;
@@ -200,13 +199,12 @@ static void camx_ife_queue_frame(struct camss_camx_ife *ife, struct camx_ife_fra
 	vfe_queue_buffer_v2(ife->video, &frame->capture);
 }
 
-int camss_camx_ife_arm_request(struct camss_camx *camx, struct camx_ife_frame *frame)
+int camss_camx_ife_arm_request(struct camss_camx_ife *ife, struct camx_ife_frame *frame)
 {
-	struct camss_camx_ife *ife = &camx->ife;
 	unsigned int limit = ife->out.res_type == CAM_ISP_IFE_OUT_RES_RAW_DUMP ?
 			     CAMSS_INIT_BUF_COUNT : 1;
 
-	lockdep_assert_held(&camx->lock);
+	lockdep_assert_held(&ife->camx->lock);
 	if (ife->state != CAMX_IFE_STREAMING ||
 	    atomic_read(&ife->queued_frames) >= limit)
 		return -EAGAIN;
@@ -288,7 +286,7 @@ static struct camx_ife_frame *camx_ife_get_frame(struct cam_crm_memory *mem,
 	return frame;
 }
 
-static int camx_ife_query(const struct camss_camx_ife *ife,
+static int camx_ife_query(const struct cam_isp_query_cap_cmd *caps,
 			  const struct cam_control *control)
 {
 	struct cam_query_cap_cmd query;
@@ -297,9 +295,9 @@ static int camx_ife_query(const struct camss_camx_ife *ife,
 		return -EINVAL;
 	if (copy_from_user(&query, u64_to_user_ptr(control->handle), sizeof(query)))
 		return -EFAULT;
-	if (query.size != sizeof(ife->caps) || query.handle_type != CAM_HANDLE_USER_POINTER)
+	if (query.size != sizeof(*caps) || query.handle_type != CAM_HANDLE_USER_POINTER)
 		return -EINVAL;
-	if (copy_to_user(u64_to_user_ptr(query.caps_handle), &ife->caps, sizeof(ife->caps)))
+	if (copy_to_user(u64_to_user_ptr(query.caps_handle), caps, sizeof(*caps)))
 		return -EFAULT;
 
 	return 0;
@@ -530,7 +528,7 @@ static void camx_ife_restore_formats(struct camss_camx_ife *ife, struct csiphy_d
 				    struct vfe_line *line)
 {
 	memcpy(phy->fmt, ife->old_phy_fmt, sizeof(ife->old_phy_fmt));
-	memcpy(ife->camss->csid[0].fmt, ife->old_csid_fmt, sizeof(ife->old_csid_fmt));
+	memcpy(ife->camss->csid[ife->hw_index].fmt, ife->old_csid_fmt, sizeof(ife->old_csid_fmt));
 	memcpy(line->fmt, ife->old_vfe_fmt, sizeof(ife->old_vfe_fmt));
 	line->camif_output = VFE_175_CAMIF_RAW;
 	memset(&line->camif_ubwc, 0, sizeof(line->camif_ubwc));
@@ -561,8 +559,8 @@ static int camx_ife_pin_route(struct camss_camx_ife *ife, struct csiphy_device *
 {
 	const struct cam_isp_in_port_info *port = &acquire->in;
 	struct camss *camss = ife->camss;
-	struct csid_device *csid = &camss->csid[0];
-	struct vfe_line *line = &camss->vfe[0].line[VFE_LINE_PIX];
+	struct csid_device *csid = &camss->csid[ife->hw_index];
+	struct vfe_line *line = &camss->vfe[ife->hw_index].line[VFE_LINE_PIX];
 	struct camss_video *video = &line->video_out;
 	struct v4l2_mbus_framefmt frame;
 	struct media_link *links[2];
@@ -677,6 +675,7 @@ static int camx_ife_check_bandwidth(const struct camss_camx_ife *ife,
 {
 	const struct camss_resources *res = ife->camss->res;
 	const struct v4l2_pix_format_mplane *pix = &ife->video->active_fmt.fmt.pix_mp;
+	const char *name = ife->hw_index ? "hf_1_mnoc" : "hf_0_mnoc";
 	u64 size = pix->plane_fmt[0].sizeimage;
 	u64 required;
 	unsigned int i;
@@ -700,7 +699,7 @@ static int camx_ife_check_bandwidth(const struct camss_camx_ife *ife,
 	for (i = 0; i < res->icc_path_num; i++) {
 		const struct resources_icc *path = &res->icc_res[i];
 
-		if (!strcmp(path->name, "hf_0_mnoc"))
+		if (!strcmp(path->name, name))
 			return required <= (u64)path->icc_bw_tbl.avg * 1000 ? 0 : -ERANGE;
 	}
 
@@ -757,16 +756,18 @@ static void camx_ife_put_clock_votes(struct camss_camx_ife *ife)
 static int camx_ife_take_clock_votes(struct camss_camx_ife *ife)
 {
 	struct camss *camss = ife->camss;
-	struct vfe_device *vfe = &camss->vfe[0];
-	struct csid_device *csid = &camss->csid[0];
+	struct vfe_device *vfe = &camss->vfe[ife->hw_index];
+	struct csid_device *csid = &camss->csid[ife->hw_index];
+	const char *vfe_name = ife->hw_index ? "vfe1" : "vfe0";
+	const char *csid_name = ife->hw_index ? "vfe1_csid" : "vfe0_csid";
 	struct clk *vote;
 
-	vote = camx_ife_clock_vote(camss->dev, vfe->clock, vfe->nclocks, "vfe0",
+	vote = camx_ife_clock_vote(camss->dev, vfe->clock, vfe->nclocks, vfe_name,
 				   ife->votes.vfe_hz);
 	if (IS_ERR(vote))
 		return PTR_ERR(vote);
 	ife->vfe_vote = vote;
-	vote = camx_ife_clock_vote(camss->dev, csid->clock, csid->nclocks, "vfe0_csid",
+	vote = camx_ife_clock_vote(camss->dev, csid->clock, csid->nclocks, csid_name,
 				   ife->votes.csid_hz);
 	if (IS_ERR(vote)) {
 		camx_ife_put_clock_votes(ife);
@@ -784,12 +785,12 @@ static void camx_ife_drain(struct camss_camx_ife *ife)
 	ife->complete_wq = NULL;
 }
 
-static int camx_ife_stop(struct camss_camx *camx)
+static int camx_ife_stop(struct camss_camx_ife *ife)
 {
-	struct camss_camx_ife *ife = &camx->ife;
+	struct camss_camx *camx = ife->camx;
 	struct camss_video *video = ife->video;
 	struct vfe_line *line = container_of(video, struct vfe_line, video_out);
-	struct csid_device *csid = &ife->camss->csid[0];
+	struct csid_device *csid = &ife->camss->csid[ife->hw_index];
 	int ret, vfe_ret;
 
 	ife->state = CAMX_IFE_RESERVED;
@@ -806,13 +807,13 @@ static int camx_ife_stop(struct camss_camx *camx)
 	return ret ?: vfe_ret;
 }
 
-static int camx_ife_start(struct camss_camx *camx)
+static int camx_ife_start(struct camss_camx_ife *ife)
 {
-	struct camss_camx_ife *ife = &camx->ife;
+	struct camss_camx *camx = ife->camx;
 	struct camss_video *video = ife->video;
 	struct camx_ife_frame *init_frame = ife->init_frame;
 	struct vfe_line *line = container_of(video, struct vfe_line, video_out);
-	struct csid_device *csid = &ife->camss->csid[0];
+	struct csid_device *csid = &ife->camss->csid[ife->hw_index];
 	int ret;
 
 	ret = v4l2_pipeline_pm_get(&video->vdev.entity);
@@ -847,7 +848,7 @@ static int camx_ife_start(struct camss_camx *camx)
 	}
 	ife->state = CAMX_IFE_STREAMING;
 	camx_ife_sof_irq(ife, line, true);
-	camss_camx_arm_pending(camx, ife->device);
+	camss_camx_arm_pending(ife);
 
 	return 0;
 
@@ -864,21 +865,36 @@ power_put:
 	return ret;
 }
 
+struct camss_camx_ife *camss_camx_ife_find(struct camss_camx *camx, s32 device)
+{
+	lockdep_assert_held(&camx->lock);
+	for (unsigned int i = 0; i < camx->num_ifes; i++) {
+		struct camss_camx_ife *ife = &camx->ifes[i];
+
+		if (ife->device && ife->device == device)
+			return ife;
+	}
+
+	return NULL;
+}
+
 struct camss_video *camss_camx_ife_phy_ready(struct camss_camx *camx, s32 session,
 					     const struct csiphy_device *phy)
 {
-	struct camss_camx_ife *ife = &camx->ife;
-
 	lockdep_assert_held(&camx->lock);
-	if (ife->state != CAMX_IFE_STREAMING || ife->session != session || ife->phy != phy)
-		return NULL;
+	for (unsigned int i = 0; i < camx->num_ifes; i++) {
+		struct camss_camx_ife *ife = &camx->ifes[i];
 
-	return ife->video;
+		if (ife->state == CAMX_IFE_STREAMING && ife->session == session && ife->phy == phy)
+			return ife->video;
+	}
+
+	return NULL;
 }
 
-void camss_camx_ife_release_route(struct camss_camx *camx)
+static void camx_ife_release_route(struct camss_camx_ife *ife)
 {
-	struct camss_camx_ife *ife = &camx->ife;
+	struct camss_camx *camx = ife->camx;
 	struct camss_video *video = ife->video;
 	struct vfe_line *line;
 
@@ -887,7 +903,7 @@ void camss_camx_ife_release_route(struct camss_camx *camx)
 		return;
 
 	if (ife->state == CAMX_IFE_STREAMING)
-		camx_ife_stop(camx);
+		camx_ife_stop(ife);
 	else
 		camss_camx_cancel_pending(camx, ife->device);
 	camss_camx_ife_discard_request(ife->init_frame);
@@ -895,7 +911,7 @@ void camss_camx_ife_release_route(struct camss_camx *camx)
 	kvfree(ife->init_iq);
 	ife->init_iq = NULL;
 	ife->state = CAMX_IFE_RESERVED;
-	camss_camx_csiphy_release_route(camx);
+	camss_camx_csiphy_release_route(camx, video);
 
 	line = container_of(video, struct vfe_line, video_out);
 	guard(mutex)(&video->lock);
@@ -910,30 +926,47 @@ void camss_camx_ife_release_route(struct camss_camx *camx)
 	memset(&ife->ubwc, 0, sizeof(ife->ubwc));
 }
 
-void camss_camx_ife_flush_work(struct camss_camx *camx)
+void camss_camx_ife_disconnect_sensor(struct camss_camx *camx, struct v4l2_subdev *sd)
 {
-	cancel_work_sync(&camx->ife.rearm);
-	cancel_work_sync(&camx->ife.report_sof);
+	lockdep_assert_held(&camx->lock);
+	for (unsigned int i = 0; i < camx->num_ifes; i++)
+		if (camx->ifes[i].sensor == sd)
+			camx_ife_release_route(&camx->ifes[i]);
 }
 
-void camss_camx_ife_release(struct camss_camx *camx)
+void camss_camx_ife_flush_work(struct camss_camx *camx)
 {
-	struct camss_camx_ife *ife = &camx->ife;
+	for (unsigned int i = 0; i < camx->num_ifes; i++) {
+		cancel_work_sync(&camx->ifes[i].rearm);
+		cancel_work_sync(&camx->ifes[i].report_sof);
+	}
+}
+
+static void camx_ife_release(struct camss_camx_ife *ife)
+{
+	struct camss_camx *camx = ife->camx;
 
 	lockdep_assert_held(&camx->lock);
 	if (!ife->device)
 		return;
 
-	camss_camx_ife_release_route(camx);
+	camx_ife_release_route(ife);
 	camss_camx_handle_drop(camx->owner, ife->device);
 	ife->lease = NULL;
 	ife->device = 0;
 	ife->session = 0;
 }
 
+void camss_camx_ife_release(struct camss_camx *camx)
+{
+	for (unsigned int i = 0; i < camx->num_ifes; i++)
+		camx_ife_release(&camx->ifes[i]);
+}
+
 static int camx_ife_acquire_dev(struct camss_camx *camx, struct file *file,
 				void __user *arg, u32 size)
 {
+	struct camss_camx_ife *ife = NULL;
 	struct cam_acquire_dev_cmd cmd;
 	s32 handle;
 
@@ -947,7 +980,13 @@ static int camx_ife_acquire_dev(struct camss_camx *camx, struct file *file,
 		return -EINVAL;
 	if (!camss_camx_handle_is_live(camx->owner, cmd.session_handle, CAMX_SESSION_HANDLE))
 		return -ENOENT;
-	if (camx->ife.device)
+	for (unsigned int i = 0; i < camx->num_ifes; i++) {
+		if (!camx->ifes[i].device) {
+			ife = &camx->ifes[i];
+			break;
+		}
+	}
+	if (!ife)
 		return -EBUSY;
 
 	handle = camss_camx_handle_alloc(camx->owner, CAMX_DEVICE_HANDLE, cmd.session_handle);
@@ -958,21 +997,25 @@ static int camx_ife_acquire_dev(struct camss_camx *camx, struct file *file,
 		camss_camx_handle_drop(camx->owner, handle);
 		return -EFAULT;
 	}
-	camx->ife.session = cmd.session_handle;
-	camx->ife.device = handle;
-	camx->ife.lease = file;
+	ife->session = cmd.session_handle;
+	ife->device = handle;
+	ife->lease = file;
 
 	return 0;
 }
 
-static bool camx_ife_matches(const struct camss_camx_ife *ife, s32 session, s32 device)
+static struct camss_camx_ife *camx_ife_owned(struct camss_camx *camx, struct file *file,
+					    s32 session, s32 device)
 {
-	return ife->device && ife->device == device && ife->session == session;
+	struct camss_camx_ife *ife = camss_camx_ife_find(camx, device);
+
+	return ife && ife->lease == file && ife->session == session ? ife : NULL;
 }
 
-static int camx_ife_config(struct camss_camx *camx, void __user *arg, u32 size)
+static int camx_ife_config(struct camss_camx *camx, struct file *file,
+			    void __user *arg, u32 size)
 {
-	struct camss_camx_ife *ife = &camx->ife;
+	struct camss_camx_ife *ife;
 	struct cam_config_dev_cmd cmd;
 	struct camx_ife_config config = {};
 	struct camx_ife_frame *frame = NULL;
@@ -983,7 +1026,8 @@ static int camx_ife_config(struct camss_camx *camx, void __user *arg, u32 size)
 		return -EINVAL;
 	if (copy_from_user(&cmd, arg, sizeof(cmd)))
 		return -EFAULT;
-	if (!camx_ife_matches(ife, cmd.session_handle, cmd.dev_handle) || !ife->video)
+	ife = camx_ife_owned(camx, file, cmd.session_handle, cmd.dev_handle);
+	if (!ife || !ife->video)
 		return -ENOENT;
 
 	ret = camss_camx_parse_ife_packet(camx->owner->mem, &cmd, ife, &config);
@@ -1029,10 +1073,10 @@ static int camx_ife_config(struct camss_camx *camx, void __user *arg, u32 size)
 	return 0;
 }
 
-static int camx_ife_stream(struct camss_camx *camx, void __user *arg, u32 size,
-			   bool enable)
+static int camx_ife_stream(struct camss_camx *camx, struct file *file,
+			   void __user *arg, u32 size, bool enable)
 {
-	struct camss_camx_ife *ife = &camx->ife;
+	struct camss_camx_ife *ife;
 	/* Start, stop and release share the legacy handle pair. */
 	struct cam_release_dev_cmd cmd;
 
@@ -1040,22 +1084,24 @@ static int camx_ife_stream(struct camss_camx *camx, void __user *arg, u32 size,
 		return -EINVAL;
 	if (copy_from_user(&cmd, arg, sizeof(cmd)))
 		return -EFAULT;
-	if (!camx_ife_matches(ife, cmd.session_handle, cmd.dev_handle) || !ife->video)
+	ife = camx_ife_owned(camx, file, cmd.session_handle, cmd.dev_handle);
+	if (!ife || !ife->video)
 		return -ENOENT;
 	if (enable) {
 		if (ife->state != CAMX_IFE_CONFIGURED)
 			return -EINVAL;
-		return camx_ife_start(camx);
+		return camx_ife_start(ife);
 	}
 	if (ife->state != CAMX_IFE_STREAMING)
 		return -EINVAL;
 
-	return camx_ife_stop(camx);
+	return camx_ife_stop(ife);
 }
 
-static int camx_ife_acquire_hw(struct camss_camx *camx, void __user *arg, u32 size)
+static int camx_ife_acquire_hw(struct camss_camx *camx, struct file *file,
+			    void __user *arg, u32 size)
 {
-	struct camss_camx_ife *ife = &camx->ife;
+	struct camss_camx_ife *ife;
 	struct cam_acquire_hw_cmd_v1 cmd;
 	struct camx_ife_acquire acquire;
 	struct v4l2_subdev *sensor;
@@ -1069,7 +1115,8 @@ static int camx_ife_acquire_hw(struct camss_camx *camx, void __user *arg, u32 si
 	if (cmd.struct_version != CAM_ACQUIRE_HW_STRUCT_VERSION_1 || cmd.reserved ||
 	    cmd.handle_type != CAM_HANDLE_USER_POINTER)
 		return -EINVAL;
-	if (!camx_ife_matches(ife, cmd.session_handle, cmd.dev_handle))
+	ife = camx_ife_owned(camx, file, cmd.session_handle, cmd.dev_handle);
+	if (!ife)
 		return -ENOENT;
 	if (ife->video)
 		return -EBUSY;
@@ -1087,8 +1134,10 @@ static int camx_ife_acquire_hw(struct camss_camx *camx, void __user *arg, u32 si
 	return camx_ife_pin_route(ife, &ife->camss->csiphy[phy_id], sensor, &acquire);
 }
 
-static int camx_ife_release_hw(struct camss_camx *camx, void __user *arg, u32 size)
+static int camx_ife_release_hw(struct camss_camx *camx, struct file *file,
+			    void __user *arg, u32 size)
 {
+	struct camss_camx_ife *ife;
 	struct cam_release_hw_cmd_v1 cmd;
 
 	if (size != sizeof(cmd))
@@ -1097,25 +1146,29 @@ static int camx_ife_release_hw(struct camss_camx *camx, void __user *arg, u32 si
 		return -EFAULT;
 	if (cmd.struct_version != CAM_RELEASE_HW_STRUCT_VERSION_1 || cmd.reserved)
 		return -EINVAL;
-	if (!camx_ife_matches(&camx->ife, cmd.session_handle, cmd.dev_handle) || !camx->ife.video)
+	ife = camx_ife_owned(camx, file, cmd.session_handle, cmd.dev_handle);
+	if (!ife || !ife->video)
 		return -ENOENT;
 
-	camss_camx_ife_release_route(camx);
+	camx_ife_release_route(ife);
 	return 0;
 }
 
-static int camx_ife_release_dev(struct camss_camx *camx, void __user *arg, u32 size)
+static int camx_ife_release_dev(struct camss_camx *camx, struct file *file,
+			    void __user *arg, u32 size)
 {
+	struct camss_camx_ife *ife;
 	struct cam_release_dev_cmd cmd;
 
 	if (size != sizeof(cmd))
 		return -EINVAL;
 	if (copy_from_user(&cmd, arg, sizeof(cmd)))
 		return -EFAULT;
-	if (!camx_ife_matches(&camx->ife, cmd.session_handle, cmd.dev_handle))
+	ife = camx_ife_owned(camx, file, cmd.session_handle, cmd.dev_handle);
+	if (!ife)
 		return -ENOENT;
 
-	camss_camx_ife_release(camx);
+	camx_ife_release(ife);
 	return 0;
 }
 
@@ -1136,28 +1189,26 @@ static long camss_camx_ife_ioctl(struct file *file, unsigned int cmd, unsigned l
 	if (!camx->online)
 		return -ENODEV;
 	if (control.op_code == CAM_QUERY_CAP)
-		return camx_ife_query(&camx->ife, &control);
+		return camx_ife_query(&camx->ife_caps, &control);
 	if (!camx->owner || camx->owner->tgid != task_tgid(current))
 		return -EACCES;
 	data = u64_to_user_ptr(control.handle);
 	if (control.op_code == CAM_ACQUIRE_DEV)
 		return camx_ife_acquire_dev(camx, file, data, control.size);
-	if (camx->ife.lease != file)
-		return -ENOENT;
 	/* The legacy ioctl writes the result payload through control.handle. */
 	switch (control.op_code) {
 	case CAM_CONFIG_DEV:
-		return camx_ife_config(camx, data, control.size);
+		return camx_ife_config(camx, file, data, control.size);
 	case CAM_START_DEV:
-		return camx_ife_stream(camx, data, control.size, true);
+		return camx_ife_stream(camx, file, data, control.size, true);
 	case CAM_STOP_DEV:
-		return camx_ife_stream(camx, data, control.size, false);
+		return camx_ife_stream(camx, file, data, control.size, false);
 	case CAM_ACQUIRE_HW:
-		return camx_ife_acquire_hw(camx, data, control.size);
+		return camx_ife_acquire_hw(camx, file, data, control.size);
 	case CAM_RELEASE_HW:
-		return camx_ife_release_hw(camx, data, control.size);
+		return camx_ife_release_hw(camx, file, data, control.size);
 	case CAM_RELEASE_DEV:
-		return camx_ife_release_dev(camx, data, control.size);
+		return camx_ife_release_dev(camx, file, data, control.size);
 	default:
 		return -ENOTTY;
 	}
@@ -1178,8 +1229,9 @@ static int camss_camx_ife_close(struct file *file)
 	struct camss_camx *camx = video_drvdata(file);
 
 	scoped_guard(mutex, &camx->lock) {
-		if (camx->ife.lease == file)
-			camss_camx_ife_release(camx);
+		for (unsigned int i = 0; i < camx->num_ifes; i++)
+			if (camx->ifes[i].lease == file)
+				camx_ife_release(&camx->ifes[i]);
 	}
 	return v4l2_fh_release(file);
 }
@@ -1204,8 +1256,7 @@ static const struct v4l2_file_operations camss_camx_ife_fops = {
 
 int camss_camx_ife_register(struct camss *camss, struct camss_camx *camx)
 {
-	struct camss_camx_ife *ife = &camx->ife;
-	struct cam_isp_query_cap_cmd *caps = &ife->caps;
+	struct cam_isp_query_cap_cmd *caps = &camx->ife_caps;
 	struct video_device *node;
 	unsigned int i;
 	int ret;
@@ -1214,28 +1265,34 @@ int camss_camx_ife_register(struct camss *camss, struct camss_camx *camx)
 	caps->device_iommu.secure = -1;
 	caps->cdm_iommu.non_secure = -1;
 	caps->cdm_iommu.secure = -1;
-	for (i = 0; i < camss->res->vfe_num; i++) {
+	for (i = 0; i < min(camss->res->vfe_num, camss->res->csid_num); i++) {
 		struct vfe_device *vfe = &camss->vfe[i];
+		struct camss_camx_ife *ife;
 
-		if (!vfe->res->camif_wm || vfe_is_lite(vfe))
+		if (!vfe->res->camif_wm || vfe_is_lite(vfe) || !camss->csid[i].res->has_ipp)
 			continue;
-		if (caps->num_dev == ARRAY_SIZE(caps->dev_caps))
+		if (camx->num_ifes == ARRAY_SIZE(camx->ifes))
 			return -EOVERFLOW;
 
+		ife = &camx->ifes[camx->num_ifes];
+		ife->camx = camx;
+		ife->camss = camss;
+		ife->hw_index = i;
+		INIT_WORK(&ife->rearm, camx_ife_rearm);
+		INIT_WORK(&ife->report_sof, camx_ife_report_sof);
+		INIT_KFIFO(ife->sof);
+		atomic_set(&ife->queued_frames, 0);
+
 		/* The legacy IFE ABI reports the v17x family on Titan 175. */
-		caps->dev_caps[caps->num_dev++] = (struct cam_isp_dev_cap_info) {
+		caps->dev_caps[camx->num_ifes++] = (struct cam_isp_dev_cap_info) {
 			.hw_type = CAM_ISP_HW_IFE,
 			.hw_version = { .major = 1, .minor = 7 },
 		};
 	}
-	if (!caps->num_dev)
+	if (!camx->num_ifes)
 		return -ENODEV;
+	caps->num_dev = camx->num_ifes;
 
-	ife->camss = camss;
-	INIT_WORK(&ife->rearm, camx_ife_rearm);
-	INIT_WORK(&ife->report_sof, camx_ife_report_sof);
-	INIT_KFIFO(ife->sof);
-	atomic_set(&ife->queued_frames, 0);
 	node = video_device_alloc();
 	if (!node)
 		return -ENOMEM;
@@ -1247,6 +1304,6 @@ int camss_camx_ife_register(struct camss *camss, struct camss_camx *camx)
 	ret = camss_camx_register_devnode(camx, node, CAM_IFE_DEVICE_TYPE);
 	if (ret)
 		return ret;
-	ife->node = node;
+	camx->ife_node = node;
 	return 0;
 }

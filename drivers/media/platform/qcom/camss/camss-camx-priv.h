@@ -92,9 +92,10 @@ struct camx_ife_sof {
 	u32 sequence;
 };
 
+#define CAMX_FULL_IFES	2
+
 struct camss_camx_ife {
-	struct cam_isp_query_cap_cmd caps;
-	struct video_device *node;
+	struct camss_camx *camx;
 	struct camss *camss;
 	struct camss_video *video;
 	struct csiphy_device *phy;
@@ -125,6 +126,7 @@ struct camss_camx_ife {
 	struct clk *csid_vote;
 	enum camx_ife_state state;
 	bool flush_halt;
+	u8 hw_index;
 	s32 session;
 	s32 device;
 };
@@ -168,8 +170,11 @@ struct camss_camx {
 	struct media_device media;
 	struct v4l2_device v4l2;
 	struct video_device *video;
+	struct video_device *ife_node;
 	struct camss_camx_cpas cpas;
-	struct camss_camx_ife ife;
+	struct cam_isp_query_cap_cmd ife_caps;
+	struct camss_camx_ife ifes[CAMX_FULL_IFES];
+	unsigned int num_ifes;
 	struct camss_camx_icp icp;
 	struct camss_camx_jpeg jpeg;
 	struct camss_camx_fd fd;
@@ -205,21 +210,21 @@ int camss_camx_stage_device_request(struct camss_camx *camx, s32 device, u64 req
 				    enum camss_camx_frame_timing timing);
 int camss_camx_stage_ife_request(struct camss_camx *camx, s32 device,
 				 u64 request_id, struct camx_ife_frame *frame);
-void camss_camx_arm_pending(struct camss_camx *camx, s32 device);
+void camss_camx_arm_pending(struct camss_camx_ife *ife);
 void camss_camx_cancel_pending(struct camss_camx *camx, s32 device);
-void camss_camx_request_sof(struct camss_camx *camx, s32 device, u64 request_id,
-			   u32 frame_id, u64 qtimer_ns, u64 boot_ns);
-int camss_camx_ife_arm_request(struct camss_camx *camx, struct camx_ife_frame *frame);
+void camss_camx_request_sof(struct camss_camx_ife *ife, const struct camx_ife_sof *sof);
+struct camss_camx_ife *camss_camx_ife_find(struct camss_camx *camx, s32 device);
+int camss_camx_ife_arm_request(struct camss_camx_ife *ife, struct camx_ife_frame *frame);
 void camss_camx_ife_discard_request(struct camx_ife_frame *frame);
 int camss_camx_register_devnode(struct camss_camx *camx, struct video_device *video,
 				u32 function);
 int camss_camx_csiphy_register(struct camss *camss, struct camss_camx *camx);
 void camss_camx_csiphy_unregister(struct camss_camx *camx);
-void camss_camx_csiphy_release_route(struct camss_camx *camx);
+void camss_camx_csiphy_release_route(struct camss_camx *camx, struct camss_video *video);
 void camss_camx_csiphy_release_all(struct camss_camx *camx);
 struct camss_video *camss_camx_ife_phy_ready(struct camss_camx *camx, s32 session,
 					    const struct csiphy_device *phy);
-void camss_camx_ife_release_route(struct camss_camx *camx);
+void camss_camx_ife_disconnect_sensor(struct camss_camx *camx, struct v4l2_subdev *sd);
 void camss_camx_ife_release(struct camss_camx *camx);
 void camss_camx_ife_flush_work(struct camss_camx *camx);
 int camss_camx_icp_register(struct camss *camss, struct camss_camx *camx);

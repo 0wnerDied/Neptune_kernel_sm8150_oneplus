@@ -472,8 +472,7 @@ static void camx_sensor_drop_lease(struct camss_camx_sensor *sensor)
 	if (!sensor->lease)
 		return;
 
-	if (camx->ife.sensor == sensor->sd)
-		camss_camx_ife_release_route(camx);
+	camss_camx_ife_disconnect_sensor(camx, sensor->sd);
 	sensor->type->release(sensor->sd);
 	camss_camx_handle_drop(camx->owner, sensor->lease->device);
 	sensor->lease = NULL;
