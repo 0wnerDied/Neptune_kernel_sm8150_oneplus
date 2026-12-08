@@ -16,6 +16,7 @@
 #include <linux/of_address.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_qos.h>
 #include <linux/sort.h>
 #include <linux/of_platform.h>
 #include <linux/rpmsg.h>
@@ -71,6 +72,7 @@
 #define INIT_FILE_NAMELEN_MAX (128)
 #define INIT_LEGACY_MEMLEN_MAX (8 * 1024 * 1024)
 #define FASTRPC_LEGACY_MAX_MAP_SIZE 0x78000000
+#define FASTRPC_LEGACY_CPU_LATENCY_US 235
 #define FASTRPC_DEVICE_NAME	"fastrpc"
 
 /* Add memory to static PD pool, protection thru XPU */
@@ -358,12 +360,16 @@ struct fastrpc_user {
 	struct fastrpc_channel_ctx *cctx;
 	struct fastrpc_session_ctx *sctx;
 	struct fastrpc_buf *init_mem;
+	struct pm_qos_request latency_req;
+	struct wakeup_source *wake_source;
+	unsigned int wake_users;
 
 	int client_id;
 	int pd;
 	bool is_secure_dev;
 	bool legacy;
 	bool dsp_initialized;
+	bool wake_enabled;
 	/* Flags poll mode state */
 	bool poll_mode;
 	/* Lock for lists */
@@ -1534,10 +1540,37 @@ static int fastrpc_wait_for_completion(struct fastrpc_invoke_ctx *ctx,
 	return fastrpc_wait_for_response(ctx, kernel);
 }
 
+static bool fastrpc_legacy_stay_awake(struct fastrpc_user *fl)
+{
+	bool enabled;
+
+	if (!READ_ONCE(fl->wake_enabled))
+		return false;
+
+	spin_lock(&fl->lock);
+	enabled = fl->wake_enabled;
+	if (enabled && !fl->wake_users++)
+		__pm_stay_awake(fl->wake_source);
+	spin_unlock(&fl->lock);
+	return enabled;
+}
+
+static void fastrpc_legacy_relax(struct fastrpc_user *fl, bool awake)
+{
+	if (!awake)
+		return;
+
+	spin_lock(&fl->lock);
+	if (!--fl->wake_users)
+		__pm_relax(fl->wake_source);
+	spin_unlock(&fl->lock);
+}
+
 static int fastrpc_do_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle, u32 sc, int pd,
 			     const struct fastrpc_invoke_args *args, u32 __user *crc)
 {
 	struct fastrpc_invoke_ctx *ctx = NULL;
+	bool awake;
 	int err = 0;
 
 	if (!fl->sctx)
@@ -1556,6 +1589,7 @@ static int fastrpc_do_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle, u3
 	if (IS_ERR(ctx))
 		return PTR_ERR(ctx);
 
+	awake = fastrpc_legacy_stay_awake(fl);
 	err = fastrpc_get_args(kernel, ctx);
 	if (err)
 		goto bail;
@@ -1564,6 +1598,8 @@ static int fastrpc_do_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle, u3
 	dma_wmb();
 	/* Send invoke buffer to remote dsp */
 	err = fastrpc_invoke_send(ctx, kernel, handle, pd);
+	fastrpc_legacy_relax(fl, awake);
+	awake = false;
 	if (err)
 		goto bail;
 
@@ -1595,6 +1631,7 @@ static int fastrpc_do_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle, u3
 		goto bail;
 
 bail:
+	fastrpc_legacy_relax(fl, awake);
 	fastrpc_context_put(ctx);
 
 	if (err)
@@ -2471,6 +2508,10 @@ static int fastrpc_legacy_release(struct inode *inode, struct file *file)
 
 	if (fl->dsp_initialized || fl->init_mem)
 		err = fastrpc_release_current_dsp_process(fl);
+	if (fl->wake_source)
+		wakeup_source_unregister(fl->wake_source);
+	if (cpu_latency_qos_request_active(&fl->latency_req))
+		cpu_latency_qos_remove_request(&fl->latency_req);
 	if (err) {
 		spin_lock_irqsave(&cctx->lock, flags);
 		spin_lock(&fl->lock);
@@ -2785,15 +2826,54 @@ free:
 	return err;
 }
 
-static int fastrpc_legacy_control(struct fastrpc_legacy_control __user *argp)
+static int fastrpc_legacy_control(struct fastrpc_user *fl,
+				   struct fastrpc_legacy_control __user *argp)
 {
-	u32 req;
+	struct fastrpc_legacy_control req;
+	s32 latency;
+	int err = 0;
 
-	if (get_user(req, &argp->request))
+	if (copy_from_user(&req, argp, sizeof(req)))
 		return -EFAULT;
-	if (req == FASTRPC_LEGACY_CONTROL_KALLOC)
+	if (req.request == FASTRPC_LEGACY_CONTROL_KALLOC)
 		return put_user(1, &argp->value[0]);
-	return -EBADRQC;
+
+	mutex_lock(&fl->mutex);
+	switch (req.request) {
+	case FASTRPC_LEGACY_CONTROL_LATENCY:
+		if (!IS_ENABLED(CONFIG_CPU_IDLE)) {
+			err = -EOPNOTSUPP;
+			break;
+		}
+		latency = req.value[0] == 1 ? FASTRPC_LEGACY_CPU_LATENCY_US : PM_QOS_DEFAULT_VALUE;
+		if (cpu_latency_qos_request_active(&fl->latency_req))
+			cpu_latency_qos_update_request(&fl->latency_req, latency);
+		else
+			cpu_latency_qos_add_request(&fl->latency_req, latency);
+		break;
+	case FASTRPC_LEGACY_CONTROL_WAKELOCK:
+		if (!IS_ENABLED(CONFIG_PM_SLEEP)) {
+			err = -EOPNOTSUPP;
+			break;
+		}
+		if (req.value[0] && !fl->wake_source) {
+			fl->wake_source = wakeup_source_register(NULL, "adsprpc-smd");
+			if (!fl->wake_source) {
+				err = -ENOMEM;
+				break;
+			}
+		}
+		spin_lock(&fl->lock);
+		WRITE_ONCE(fl->wake_enabled, req.value[0] != 0);
+		spin_unlock(&fl->lock);
+		break;
+	default:
+		err = -EBADRQC;
+		break;
+	}
+	mutex_unlock(&fl->mutex);
+
+	return err;
 }
 
 static int fastrpc_legacy_get_dsp_info(struct fastrpc_user *fl, void __user *argp)
@@ -3077,7 +3157,7 @@ static long fastrpc_legacy_ioctl(struct file *file, unsigned int cmd,
 	if (cmd == FASTRPC_LEGACY_IOCTL_SETMODE)
 		return fastrpc_legacy_setmode(fl, arg);
 	if (cmd == FASTRPC_LEGACY_IOCTL_CONTROL)
-		return fastrpc_legacy_control((void __user *)arg);
+		return fastrpc_legacy_control(fl, (void __user *)arg);
 	if (cmd == FASTRPC_LEGACY_IOCTL_GET_DSP_INFO)
 		return fastrpc_legacy_get_dsp_info(fl, (void __user *)arg);
 
