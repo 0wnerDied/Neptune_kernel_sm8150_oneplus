@@ -4,7 +4,7 @@
 
 #include <linux/types.h>
 
-#define Q6ROUTING_LEGACY_BACKENDS 9
+#define Q6ROUTING_LEGACY_BACKENDS 10
 
 struct q6routing_app_config {
 	u32 app_type;

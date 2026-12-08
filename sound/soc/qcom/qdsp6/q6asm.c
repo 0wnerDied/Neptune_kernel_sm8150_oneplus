@@ -959,7 +959,7 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev, q6asm_cb cb,
 	unsigned long flags;
 	int id;
 
-	if (preferred_id < 0 || preferred_id >= MAX_SESSIONS)
+	if (preferred_id < 0 || preferred_id >= Q6ASM_NUM_FRONTENDS)
 		return ERR_PTR(-EINVAL);
 
 	ac = kzalloc_obj(*ac);
@@ -983,7 +983,7 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev, q6asm_cb cb,
 
 	spin_lock_irqsave(&a->slock, flags);
 	id = preferred_id + 1;
-	if (a->session[id]) {
+	if (id > MAX_SESSIONS || a->session[id]) {
 		for (id = 1; id <= MAX_SESSIONS; id++)
 			if (!a->session[id])
 				break;
@@ -1038,15 +1038,15 @@ err:
 	return rc;
 }
 
-static u32 q6asm_pcm_format_id(bool packed_pcm)
+static u32 q6asm_pcm_format_id(bool pcm_v4)
 {
-	return packed_pcm ? ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V4 :
+	return pcm_v4 ? ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V4 :
 			    ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2;
 }
 
-static size_t q6asm_pcm_format_size(bool packed_pcm)
+static size_t q6asm_pcm_format_size(bool pcm_v4)
 {
-	return packed_pcm ? sizeof(struct asm_pcm_format) :
+	return pcm_v4 ? sizeof(struct asm_pcm_format) :
 			    offsetof(struct asm_pcm_format, endianness);
 }
 
@@ -1148,13 +1148,13 @@ int q6asm_shared_cmd(struct audio_client *ac, u32 stream_id, unsigned int dir,
  * @codec_profile: compressed format profile
  * @bits_per_sample: bits per sample
  * @is_gapless: flag to indicate if this is a gapless stream
- * @packed_pcm: use the V4 format for packed 24-bit PCM
+ * @pcm_v4: use the V4 format for packed 24-bit or 32-bit PCM
  *
  * Return: Will be an negative value on error or zero on success
  */
 int q6asm_open_write(struct audio_client *ac, u32 stream_id,
 		     u32 format, u32 codec_profile,
-		     u16 bits_per_sample, bool is_gapless, bool packed_pcm)
+		     u16 bits_per_sample, bool is_gapless, bool pcm_v4)
 {
 	struct asm_stream_cmd_open_write_v3 *open;
 	struct apr_pkt *pkt;
@@ -1185,7 +1185,7 @@ int q6asm_open_write(struct audio_client *ac, u32 stream_id,
 		open->dec_fmt_id = ASM_MEDIA_FMT_MP3;
 		break;
 	case FORMAT_LINEAR_PCM:
-		open->dec_fmt_id = q6asm_pcm_format_id(packed_pcm);
+		open->dec_fmt_id = q6asm_pcm_format_id(pcm_v4);
 		break;
 	case SND_AUDIOCODEC_FLAC:
 		open->dec_fmt_id = ASM_MEDIA_FMT_FLAC;
@@ -1308,7 +1308,7 @@ EXPORT_SYMBOL_GPL(q6asm_run_nowait);
  * @channels: number of audio channels.
  * @channel_map: channel map pointer
  * @bits_per_sample: bits per sample
- * @packed_pcm: use the V4 format for packed 24-bit PCM
+ * @pcm_v4: use the V4 format for packed 24-bit or 32-bit PCM
  *
  * Return: Will be an negative value on error or zero on success
  */
@@ -1316,12 +1316,12 @@ int q6asm_media_format_block_multi_ch_pcm(struct audio_client *ac,
 					  u32 stream_id,
 					  u32 rate, u32 channels,
 					  u8 channel_map[PCM_MAX_NUM_CHANNEL],
-					  u16 bits_per_sample, bool packed_pcm)
+					  u16 bits_per_sample, bool pcm_v4)
 {
 	struct asm_multi_channel_pcm_fmt_blk *fmt;
 	struct apr_pkt *pkt;
 	u8 *channel_mapping;
-	size_t pcm_size = q6asm_pcm_format_size(packed_pcm);
+	size_t pcm_size = q6asm_pcm_format_size(pcm_v4);
 	int pkt_size = APR_HDR_SIZE + sizeof(fmt->fmt_blk) + pcm_size;
 
 	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
@@ -1339,8 +1339,8 @@ int q6asm_media_format_block_multi_ch_pcm(struct audio_client *ac,
 	fmt->pcm.bits_per_sample = bits_per_sample;
 	fmt->pcm.sample_rate = rate;
 	fmt->pcm.is_signed = 1;
-	if (packed_pcm)
-		fmt->pcm.sample_word_size = 24;
+	if (pcm_v4)
+		fmt->pcm.sample_word_size = bits_per_sample;
 
 	channel_mapping = fmt->pcm.channel_mapping;
 
@@ -1581,20 +1581,20 @@ EXPORT_SYMBOL_GPL(q6asm_stream_remove_trailing_silence);
  * @rate: audio sample rate
  * @channels: number of audio channels.
  * @bits_per_sample: bits per sample
- * @packed_pcm: use the V4 format for packed 24-bit PCM
+ * @pcm_v4: use the V4 format for packed 24-bit or 32-bit PCM
  *
  * Return: Will be an negative value on error or zero on success
  */
 int q6asm_enc_cfg_blk_pcm_format_support(struct audio_client *ac,
 					 u32 stream_id, u32 rate,
 					 u32 channels,
-					 u16 bits_per_sample, bool packed_pcm)
+					 u16 bits_per_sample, bool pcm_v4)
 {
 	struct asm_multi_channel_pcm_enc_cfg *enc_cfg;
 	struct apr_pkt *pkt;
 	u8 *channel_mapping;
 	u32 frames_per_buf = 0;
-	size_t pcm_size = q6asm_pcm_format_size(packed_pcm);
+	size_t pcm_size = q6asm_pcm_format_size(pcm_v4);
 	int pkt_size = APR_HDR_SIZE + sizeof(enc_cfg->encdec) +
 		       sizeof(enc_cfg->encblk) + pcm_size;
 
@@ -1617,8 +1617,8 @@ int q6asm_enc_cfg_blk_pcm_format_support(struct audio_client *ac,
 	enc_cfg->pcm.bits_per_sample = bits_per_sample;
 	enc_cfg->pcm.sample_rate = rate;
 	enc_cfg->pcm.is_signed = 1;
-	if (packed_pcm)
-		enc_cfg->pcm.sample_word_size = 24;
+	if (pcm_v4)
+		enc_cfg->pcm.sample_word_size = bits_per_sample;
 	channel_mapping = enc_cfg->pcm.channel_mapping;
 
 	if (q6dsp_map_channels(channel_mapping, channels))
@@ -1689,7 +1689,7 @@ EXPORT_SYMBOL_GPL(q6asm_read);
 
 static int __q6asm_open_read(struct audio_client *ac, u32 stream_id,
 			     u32 format, u16 bits_per_sample,
-			     bool packed_pcm)
+			     bool pcm_v4)
 {
 	struct asm_stream_cmd_open_read_v3 *open;
 	struct apr_pkt *pkt;
@@ -1715,7 +1715,7 @@ static int __q6asm_open_read(struct audio_client *ac, u32 stream_id,
 	switch (format) {
 	case FORMAT_LINEAR_PCM:
 		open->mode_flags |= 0x00;
-		open->enc_cfg_id = q6asm_pcm_format_id(packed_pcm);
+		open->enc_cfg_id = q6asm_pcm_format_id(pcm_v4);
 		break;
 	default:
 		pr_err("Invalid format[%d]\n", format);
@@ -1731,14 +1731,14 @@ static int __q6asm_open_read(struct audio_client *ac, u32 stream_id,
  * @stream_id: stream id
  * @format: audio sample format
  * @bits_per_sample: bits per sample
- * @packed_pcm: use the V4 format for packed 24-bit PCM
+ * @pcm_v4: use the V4 format for packed 24-bit or 32-bit PCM
  *
  * Return: Will be an negative value on error or zero on success
  */
 int q6asm_open_read(struct audio_client *ac, u32 stream_id,
-		    u32 format, u16 bits_per_sample, bool packed_pcm)
+		    u32 format, u16 bits_per_sample, bool pcm_v4)
 {
-	return __q6asm_open_read(ac, stream_id, format, bits_per_sample, packed_pcm);
+	return __q6asm_open_read(ac, stream_id, format, bits_per_sample, pcm_v4);
 }
 EXPORT_SYMBOL_GPL(q6asm_open_read);
 

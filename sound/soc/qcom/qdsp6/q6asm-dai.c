@@ -53,7 +53,7 @@ struct q6asm_app_stream {
 
 struct q6asm_legacy_app {
 	struct mutex lock; /* Protects the mixer values and the PCM route snapshot. */
-	struct q6asm_app_stream streams[SNDRV_PCM_STREAM_LAST + 1][MAX_SESSIONS];
+	struct q6asm_app_stream streams[SNDRV_PCM_STREAM_LAST + 1][Q6ASM_NUM_FRONTENDS];
 };
 
 /* Default values used if user space does not set */
@@ -140,6 +140,7 @@ struct q6asm_dai_data {
 
 #define Q6ASM_PCM_FORMATS (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE | \
 			   SNDRV_PCM_FMTBIT_S24_3LE)
+#define Q6ASM_HIFI_RATES (SNDRV_PCM_RATE_8000_192000 & ~SNDRV_PCM_RATE_64000)
 
 static const struct snd_pcm_hardware q6asm_dai_hardware_capture = {
 	.info =                 (SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_BATCH |
@@ -185,7 +186,7 @@ static const struct snd_pcm_hardware q6asm_dai_hardware_playback = {
 	.fifo_size =            0,
 };
 
-#define Q6ASM_FEDAI_DRIVER(num) { \
+#define Q6ASM_FEDAI_DRIVER(num) [MSM_FRONTEND_DAI_MULTIMEDIA##num] = { \
 		.playback = {						\
 			.stream_name = "MultiMedia"#num" Playback",	\
 			.rates = (SNDRV_PCM_RATE_8000_48000 |		\
@@ -374,7 +375,8 @@ static int q6asm_route_pcm(struct q6asm_legacy_app *legacy,
 	if (legacy) {
 		const struct q6asm_app_stream *stream;
 
-		if (dir < 0 || dir > SNDRV_PCM_STREAM_LAST || fe_id < 0 || fe_id >= MAX_SESSIONS)
+		if (dir < 0 || dir > SNDRV_PCM_STREAM_LAST ||
+		    fe_id < 0 || fe_id >= Q6ASM_NUM_FRONTENDS)
 			return -EINVAL;
 		stream = &legacy->streams[dir][fe_id];
 		guard(mutex)(&legacy->lock);
@@ -545,7 +547,8 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 	struct q6asm_dai_data *pdata;
 	struct device *dev = component->dev;
-	bool packed_pcm = runtime->format == SNDRV_PCM_FORMAT_S24_3LE;
+	bool pcm_v4 = runtime->format == SNDRV_PCM_FORMAT_S24_3LE ||
+		      runtime->format == SNDRV_PCM_FORMAT_S32_LE;
 	int ret, i;
 
 	pdata = snd_soc_component_get_drvdata(component);
@@ -621,11 +624,11 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		ret = q6asm_open_write(prtd->audio_client, prtd->stream_id,
 				       FORMAT_LINEAR_PCM,
-				       0, prtd->bits_per_sample, false, packed_pcm);
+				       0, prtd->bits_per_sample, false, pcm_v4);
 	} else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
 		ret = q6asm_open_read(prtd->audio_client, prtd->stream_id,
 				      FORMAT_LINEAR_PCM,
-				      prtd->bits_per_sample, packed_pcm);
+				      prtd->bits_per_sample, pcm_v4);
 	}
 
 	if (ret < 0) {
@@ -643,13 +646,13 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 		ret = q6asm_media_format_block_multi_ch_pcm(
 				prtd->audio_client, prtd->stream_id,
 				runtime->rate, runtime->channels, NULL,
-				prtd->bits_per_sample, packed_pcm);
+				prtd->bits_per_sample, pcm_v4);
 	} else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
 		ret = q6asm_enc_cfg_blk_pcm_format_support(prtd->audio_client,
 							   prtd->stream_id,
 							   runtime->rate,
 							   runtime->channels,
-							   prtd->bits_per_sample, packed_pcm);
+							   prtd->bits_per_sample, pcm_v4);
 	}
 	if (ret < 0) {
 		dev_info(dev, "%s: CMD Format block failed\n", __func__);
@@ -758,6 +761,12 @@ static int q6asm_dai_dma_address(const struct snd_soc_component *component,
 	return 0;
 }
 
+static bool q6asm_dai_is_noirq(const struct q6asm_dai_data *pdata, int fe_id)
+{
+	return pdata->legacy_app && (fe_id == MSM_FRONTEND_DAI_MULTIMEDIA8 ||
+				     fe_id == MSM_FRONTEND_DAI_MULTIMEDIA16);
+}
+
 static int q6asm_dai_open(struct snd_soc_component *component,
 			  struct snd_pcm_substream *substream)
 {
@@ -782,7 +791,7 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 		return -EINVAL;
 	}
 
-	noirq = pdata->legacy_app && stream_id == MSM_FRONTEND_DAI_MULTIMEDIA8;
+	noirq = q6asm_dai_is_noirq(pdata, stream_id);
 	if (noirq && (!IS_ENABLED(CONFIG_SND_SOC_QDSP6_NOIRQ_PCM) || pdata->dma_dev == dev))
 		return -ENODEV;
 
@@ -804,12 +813,15 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 	prtd->substream = substream;
 	prtd->fe_id = stream_id;
 	prtd->perf_mode = LEGACY_PCM_MODE;
-	if (noirq || (pdata->legacy_app && stream_id == MSM_FRONTEND_DAI_MULTIMEDIA5)) {
-		prtd->perf_mode = LOW_LATENCY_PCM_MODE;
+	if (pdata->legacy_app) {
 		period_param = SNDRV_PCM_HW_PARAM_PERIOD_BYTES;
 		buffer_param = SNDRV_PCM_HW_PARAM_BUFFER_BYTES;
 		alignment = 32;
 	}
+	if (noirq || (pdata->legacy_app &&
+		      (stream_id == MSM_FRONTEND_DAI_MULTIMEDIA5 ||
+		       stream_id == MSM_FRONTEND_DAI_MULTIMEDIA10)))
+		prtd->perf_mode = LOW_LATENCY_PCM_MODE;
 	if (noirq && substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 		prtd->perf_mode = ULTRA_LOW_LATENCY_PCM_MODE;
 
@@ -873,6 +885,12 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 	} else {
 		snd_soc_set_runtime_hwparams(substream, &q6asm_dai_hardware_capture);
 		runtime->dma_bytes = q6asm_dai_hardware_capture.buffer_bytes_max;
+	}
+
+	if (pdata->legacy_app && stream_id == MSM_FRONTEND_DAI_MULTIMEDIA2) {
+		runtime->hw.formats |= SNDRV_PCM_FMTBIT_S32_LE;
+		runtime->hw.rates = Q6ASM_HIFI_RATES;
+		runtime->hw.rate_max = 192000;
 	}
 
 	if (noirq) {
@@ -987,15 +1005,7 @@ static int q6asm_dai_hw_params(struct snd_soc_component *component,
 	prtd->pcm_size = params_buffer_bytes(params);
 	prtd->periods = params_periods(params);
 
-	switch (params_format(params)) {
-	case SNDRV_PCM_FORMAT_S16_LE:
-		prtd->bits_per_sample = 16;
-		break;
-	case SNDRV_PCM_FORMAT_S24_LE:
-	case SNDRV_PCM_FORMAT_S24_3LE:
-		prtd->bits_per_sample = 24;
-		break;
-	}
+	prtd->bits_per_sample = snd_pcm_format_width(params_format(params));
 
 	return 0;
 }
@@ -1763,7 +1773,7 @@ static int q6asm_add_legacy_app_controls(struct snd_pcm *pcm, struct q6asm_legac
 {
 	unsigned int stream;
 
-	if (fe_id < 0 || fe_id >= MAX_SESSIONS)
+	if (fe_id < 0 || fe_id >= Q6ASM_NUM_FRONTENDS)
 		return -EINVAL;
 	for (stream = 0; stream <= SNDRV_PCM_STREAM_LAST; stream++) {
 		const struct snd_pcm_str *pcm_stream = &pcm->streams[stream];
@@ -1898,8 +1908,8 @@ static int q6asm_dai_pcm_new(struct snd_soc_component *component,
 			return ret;
 	}
 
-	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_NOIRQ_PCM) && pdata->legacy_app &&
-	    stream_id == MSM_FRONTEND_DAI_MULTIMEDIA8) {
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_NOIRQ_PCM) &&
+	    q6asm_dai_is_noirq(pdata, stream_id)) {
 		struct snd_hwdep *hw;
 		char name[16];
 
@@ -1934,6 +1944,8 @@ static const struct snd_soc_dapm_widget q6asm_dapm_widgets[] = {
 	SND_SOC_DAPM_AIF_IN("MM_DL6", "MultiMedia6 Playback", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_IN("MM_DL7", "MultiMedia7 Playback", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_IN("MM_DL8", "MultiMedia8 Playback", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_IN("MM_DL10", "MultiMedia10 Playback", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_IN("MM_DL16", "MultiMedia16 Playback", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("MM_UL1", "MultiMedia1 Capture", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("MM_UL2", "MultiMedia2 Capture", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("MM_UL3", "MultiMedia3 Capture", 0, SND_SOC_NOPM, 0, 0),
@@ -1942,6 +1954,8 @@ static const struct snd_soc_dapm_widget q6asm_dapm_widgets[] = {
 	SND_SOC_DAPM_AIF_OUT("MM_UL6", "MultiMedia6 Capture", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("MM_UL7", "MultiMedia7 Capture", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("MM_UL8", "MultiMedia8 Capture", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_OUT("MM_UL10", "MultiMedia10 Capture", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_OUT("MM_UL16", "MultiMedia16 Capture", 0, SND_SOC_NOPM, 0, 0),
 };
 
 static const struct snd_soc_component_driver q6asm_fe_dai_component = {
@@ -1992,7 +2006,7 @@ int q6asm_legacy_acdb_id(struct snd_soc_pcm_runtime *be, int port_id, int stream
 		int fe_id = dai->driver->id;
 
 		if (dai->component->driver != &q6asm_fe_dai_component ||
-		    fe_id < 0 || fe_id >= MAX_SESSIONS)
+		    fe_id < 0 || fe_id >= Q6ASM_NUM_FRONTENDS)
 			continue;
 		data = snd_soc_component_get_drvdata(dai->component);
 		if (!data->legacy_app)
@@ -2010,7 +2024,7 @@ int q6asm_legacy_acdb_id(struct snd_soc_pcm_runtime *be, int port_id, int stream
 }
 EXPORT_SYMBOL_GPL(q6asm_legacy_acdb_id);
 
-static struct snd_soc_dai_driver q6asm_fe_dais_template[] = {
+static const struct snd_soc_dai_driver q6asm_fe_dais_template[] = {
 	Q6ASM_FEDAI_DRIVER(1),
 	Q6ASM_FEDAI_DRIVER(2),
 	Q6ASM_FEDAI_DRIVER(3),
@@ -2019,6 +2033,8 @@ static struct snd_soc_dai_driver q6asm_fe_dais_template[] = {
 	Q6ASM_FEDAI_DRIVER(6),
 	Q6ASM_FEDAI_DRIVER(7),
 	Q6ASM_FEDAI_DRIVER(8),
+	Q6ASM_FEDAI_DRIVER(10),
+	Q6ASM_FEDAI_DRIVER(16),
 };
 
 static const struct snd_soc_dai_ops q6asm_dai_ops = {
@@ -2029,12 +2045,11 @@ static int of_q6asm_parse_dai_data(struct device *dev,
 				    struct q6asm_dai_data *pdata)
 {
 	struct snd_soc_dai_driver *dai_drv;
-	struct snd_soc_pcm_stream empty_stream;
-	struct device_node *node;
-	int ret, id, dir, idx = 0;
+	const struct snd_soc_pcm_stream empty_stream = {};
+	u32 id, dir;
+	int ret, idx = 0;
 
-
-	pdata->num_dais = of_get_child_count(dev->of_node);
+	pdata->num_dais = of_get_available_child_count(dev->of_node);
 	if (!pdata->num_dais) {
 		dev_err(dev, "No dais found in DT\n");
 		return -EINVAL;
@@ -2045,17 +2060,22 @@ static int of_q6asm_parse_dai_data(struct device *dev,
 	if (!pdata->dais)
 		return -ENOMEM;
 
-	memset(&empty_stream, 0, sizeof(empty_stream));
-
-	for_each_child_of_node(dev->of_node, node) {
+	for_each_available_child_of_node_scoped(dev->of_node, node) {
 		ret = of_property_read_u32(node, "reg", &id);
-		if (ret || id >= MAX_SESSIONS || id < 0) {
-			dev_err(dev, "valid dai id not found:%d\n", ret);
-			continue;
-		}
+		if (ret || id >= ARRAY_SIZE(q6asm_fe_dais_template) ||
+		    !q6asm_fe_dais_template[id].name)
+			return dev_err_probe(dev, -EINVAL, "invalid DAI %pOF\n", node);
 
 		dai_drv = &pdata->dais[idx++];
 		*dai_drv = q6asm_fe_dais_template[id];
+
+		if (pdata->legacy_app && id == MSM_FRONTEND_DAI_MULTIMEDIA2) {
+			dai_drv->playback.formats |= SNDRV_PCM_FMTBIT_S32_LE;
+			dai_drv->capture.formats |= SNDRV_PCM_FMTBIT_S32_LE;
+			dai_drv->playback.rates = Q6ASM_HIFI_RATES;
+			dai_drv->capture.rates = Q6ASM_HIFI_RATES;
+			dai_drv->capture.rate_max = 192000;
+		}
 
 		ret = of_property_read_u32(node, "direction", &dir);
 		if (ret)

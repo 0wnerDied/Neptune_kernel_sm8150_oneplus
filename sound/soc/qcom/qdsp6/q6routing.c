@@ -51,6 +51,12 @@
 	msm_routing_put_audio_mixer),					\
 	SOC_SINGLE_EXT("MultiMedia8", id,				\
 	MSM_FRONTEND_DAI_MULTIMEDIA8, 1, 0, msm_routing_get_audio_mixer,\
+	msm_routing_put_audio_mixer),					\
+	SOC_SINGLE_EXT("MultiMedia10", id,				\
+	MSM_FRONTEND_DAI_MULTIMEDIA10, 1, 0, msm_routing_get_audio_mixer,\
+	msm_routing_put_audio_mixer),					\
+	SOC_SINGLE_EXT("MultiMedia16", id,				\
+	MSM_FRONTEND_DAI_MULTIMEDIA16, 1, 0, msm_routing_get_audio_mixer,\
 	msm_routing_put_audio_mixer),
 
 #define Q6ROUTING_RX_DAPM_ROUTE(mix_name, s)	\
@@ -62,6 +68,8 @@
 	{ mix_name, "MultiMedia6", "MM_DL6" },	\
 	{ mix_name, "MultiMedia7", "MM_DL7" },	\
 	{ mix_name, "MultiMedia8", "MM_DL8" },	\
+	{ mix_name, "MultiMedia10", "MM_DL10" },	\
+	{ mix_name, "MultiMedia16", "MM_DL16" },	\
 	{ s, NULL, mix_name }
 
 #define Q6ROUTING_TX_DAPM_ROUTE(mix_name)		\
@@ -378,7 +386,7 @@ enum q6routing_vi_feedback {
 };
 
 struct msm_routing_data {
-	struct session_data sessions[SNDRV_PCM_STREAM_LAST + 1][MAX_SESSIONS];
+	struct session_data sessions[SNDRV_PCM_STREAM_LAST + 1][Q6ASM_NUM_FRONTENDS];
 	struct port_data port_data[AFE_MAX_PORTS];
 	struct device *dev;
 	struct mutex lock;
@@ -396,6 +404,7 @@ static const struct {
 } q6routing_legacy_ports[] = {
 	{ 2, SLIMBUS_0_RX },
 	{ 3, SLIMBUS_0_TX },
+	{ 21, SLIMBUS_1_TX },
 	{ 30, SLIMBUS_6_RX },
 	{ 32, SLIMBUS_7_RX },
 	{ 33, SLIMBUS_7_TX },
@@ -461,7 +470,7 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 
 	if (!data)
 		return -ENODEV;
-	if (fedai_id < 0 || fedai_id >= MAX_SESSIONS ||
+	if (fedai_id < 0 || fedai_id >= Q6ASM_NUM_FRONTENDS ||
 	    stream_id < 1 || stream_id > MAX_SESSIONS ||
 	    stream_type < 0 || stream_type > SNDRV_PCM_STREAM_LAST)
 		return -EINVAL;
@@ -524,7 +533,7 @@ void q6routing_stream_close(int fedai_id, int stream_id, int stream_type)
 	struct msm_routing_data *data = routing_data;
 	struct session_data *session;
 
-	if (!data || fedai_id < 0 || fedai_id >= MAX_SESSIONS ||
+	if (!data || fedai_id < 0 || fedai_id >= Q6ASM_NUM_FRONTENDS ||
 	    stream_type < 0 || stream_type > SNDRV_PCM_STREAM_LAST)
 		return;
 
@@ -832,6 +841,12 @@ static const struct snd_kcontrol_new mmul7_mixer_controls[] = {
 static const struct snd_kcontrol_new mmul8_mixer_controls[] = {
 	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA8) };
 
+static const struct snd_kcontrol_new mmul10_mixer_controls[] = {
+	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA10) };
+
+static const struct snd_kcontrol_new mmul16_mixer_controls[] = {
+	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA16) };
+
 static const struct snd_soc_dapm_widget msm_qdsp6_widgets[] = {
 	/* Mixer definitions */
 	SND_SOC_DAPM_MIXER("HDMI Mixer", SND_SOC_NOPM, 0, 0,
@@ -1076,6 +1091,10 @@ static const struct snd_soc_dapm_widget msm_qdsp6_widgets[] = {
 		mmul7_mixer_controls, ARRAY_SIZE(mmul7_mixer_controls)),
 	SND_SOC_DAPM_MIXER("MultiMedia8 Mixer", SND_SOC_NOPM, 0, 0,
 		mmul8_mixer_controls, ARRAY_SIZE(mmul8_mixer_controls)),
+	SND_SOC_DAPM_MIXER("MultiMedia10 Mixer", SND_SOC_NOPM, 0, 0,
+		mmul10_mixer_controls, ARRAY_SIZE(mmul10_mixer_controls)),
+	SND_SOC_DAPM_MIXER("MultiMedia16 Mixer", SND_SOC_NOPM, 0, 0,
+		mmul16_mixer_controls, ARRAY_SIZE(mmul16_mixer_controls)),
 };
 
 static const struct snd_soc_dapm_route intercon[] = {
@@ -1169,6 +1188,8 @@ static const struct snd_soc_dapm_route intercon[] = {
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia6 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia7 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia8 Mixer"),
+	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia10 Mixer"),
+	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia16 Mixer"),
 
 	{"MM_UL1", NULL, "MultiMedia1 Mixer"},
 	{"MM_UL2", NULL, "MultiMedia2 Mixer"},
@@ -1178,6 +1199,8 @@ static const struct snd_soc_dapm_route intercon[] = {
 	{"MM_UL6", NULL, "MultiMedia6 Mixer"},
 	{"MM_UL7", NULL, "MultiMedia7 Mixer"},
 	{"MM_UL8", NULL, "MultiMedia8 Mixer"},
+	{"MM_UL10", NULL, "MultiMedia10 Mixer"},
+	{"MM_UL16", NULL, "MultiMedia16 Mixer"},
 };
 
 static const struct snd_soc_dapm_route elliptic_rx_route =
@@ -1374,9 +1397,15 @@ static int q6routing_fixup_controls(struct snd_soc_component *component)
 		return 0;
 
 	/* Keep a single DAPM connection while restoring the Android control name. */
-	for (i = 1; i <= MAX_SESSIONS; i++) {
+	for (i = 1; i <= Q6ASM_NUM_FRONTENDS; i++) {
 		snprintf(native.name, sizeof(native.name), "MultiMedia%d Mixer SLIMBUS_0_TX", i);
 		snprintf(legacy.name, sizeof(legacy.name), "MultiMedia%d Mixer SLIM_0_TX", i);
+		ret = snd_ctl_rename_id(card, &native, &legacy);
+		if (ret && ret != -ENOENT)
+			return ret;
+
+		snprintf(native.name, sizeof(native.name), "MultiMedia%d Mixer SLIMBUS_1_TX", i);
+		snprintf(legacy.name, sizeof(legacy.name), "MultiMedia%d Mixer SLIM_1_TX", i);
 		ret = snd_ctl_rename_id(card, &native, &legacy);
 		if (ret && ret != -ENOENT)
 			return ret;
@@ -1431,7 +1460,7 @@ static int msm_routing_probe(struct snd_soc_component *c)
 	int stream_type, i, ret;
 
 	for (stream_type = 0; stream_type <= SNDRV_PCM_STREAM_LAST; stream_type++)
-		for (i = 0; i < MAX_SESSIONS; i++)
+		for (i = 0; i < Q6ASM_NUM_FRONTENDS; i++)
 			data->sessions[stream_type][i].port_id = -1;
 
 	if (q6routing_is_guacamole(c)) {

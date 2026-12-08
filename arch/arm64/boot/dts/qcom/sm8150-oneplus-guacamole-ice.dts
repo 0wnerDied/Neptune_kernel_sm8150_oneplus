@@ -82,6 +82,30 @@
 };
 
 &tavil_sound {
+	multimedia2-dai-link {
+		link-name = "MultiMedia2";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
+		};
+	};
+
+	multimedia10-dai-link {
+		link-name = "MultiMedia10";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA10>;
+		};
+	};
+
+	multimedia16-dai-link {
+		link-name = "MultiMedia16";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA16>;
+		};
+	};
+
 	slim7-rx-dai-link {
 		link-name = "SLIMBUS_7_RX";
 
@@ -132,6 +156,20 @@
 		codec {
 			sound-dai = <&tavil AIF2_CAP>;
 		};
+	};
+};
+
+&q6asmdai {
+	dai@1 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
+	};
+
+	dai@9 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA10>;
+	};
+
+	dai@f {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA16>;
 	};
 };
 
