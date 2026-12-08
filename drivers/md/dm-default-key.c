@@ -27,7 +27,7 @@ static const struct dm_default_key_cipher {
 };
 
 /**
- * struct dm_default_c - private data of a default-key target
+ * struct default_key_c - private data of a default-key target
  * @dev: the underlying device
  * @start: starting sector of the range of @dev which this target actually maps.
  *	   For this purpose a "sector" is 512 bytes.
@@ -37,6 +37,7 @@ static const struct dm_default_key_cipher {
  * @sector_size: crypto sector size in bytes (usually 4096)
  * @sector_bits: log2(sector_size)
  * @key: the encryption key to use
+ * @key_type: raw or hardware-wrapped encryption key type
  * @max_dun: the maximum DUN that may be used (computed from other params)
  */
 struct default_key_c {
@@ -140,17 +141,39 @@ static int default_key_ctr_optional(struct dm_target *ti,
  * This syntax matches dm-crypt's, but lots of unneeded functionality has been
  * removed.  Also, dm-default-key requires that the "iv_large_sectors" option be
  * given whenever a non-default sector size is used.
+ *
+ * Qualcomm's legacy format for raw UFS metadata encryption is:
+ * AES-256-XTS <key> <dev_path> <start>
  */
 static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 {
 	struct default_key_c *dkc;
 	const struct dm_default_key_cipher *cipher;
-	u8 key_bytes[BLK_CRYPTO_MAX_ANY_KEY_SIZE];
+	union {
+		u8 bytes[BLK_CRYPTO_MAX_ANY_KEY_SIZE];
+		u32 words[BLK_CRYPTO_MAX_ANY_KEY_SIZE / sizeof(u32)];
+	} key;
+	char *legacy_argv[5];
+	bool legacy = argc && !strcmp(argv[0], "AES-256-XTS");
 	unsigned int key_size;
 	unsigned int dun_bytes;
 	unsigned long long tmpll;
 	char dummy;
 	int err;
+
+	if (legacy) {
+		if (argc != 4) {
+			ti->error = "Invalid legacy default-key arguments";
+			return -EINVAL;
+		}
+		legacy_argv[0] = "aes-xts-plain64";
+		legacy_argv[1] = argv[1];
+		legacy_argv[2] = "0";
+		legacy_argv[3] = argv[2];
+		legacy_argv[4] = argv[3];
+		argv = legacy_argv;
+		argc = ARRAY_SIZE(legacy_argv);
+	}
 
 	if (argc < 5) {
 		ti->error = "Not enough arguments";
@@ -187,7 +210,7 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		goto bad;
 	}
 	key_size /= 2;
-	if (hex2bin(key_bytes, argv[1], key_size) != 0) {
+	if (hex2bin(key.bytes, argv[1], key_size) != 0) {
 		ti->error = "Malformed key string";
 		err = -EINVAL;
 		goto bad;
@@ -235,7 +258,25 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 
 	/* optional arguments */
 	dkc->sector_size = SECTOR_SIZE;
-	if (argc > 5) {
+	if (legacy) {
+		if (key_size != cipher->key_size) {
+			ti->error = "Invalid legacy key size";
+			err = -EINVAL;
+			goto bad;
+		}
+
+		/*
+		 * Preserve the on-disk key byte order established by legacy
+		 * Qualcomm dm-default-key before programming UFS ICE.
+		 */
+		for (unsigned int i = 0; i < key_size / sizeof(u32); i++)
+			cpu_to_be32s(&key.words[i]);
+
+		/* The legacy UFS DUN includes the physical partition offset. */
+		dkc->iv_offset = get_start_sect(dkc->dev->bdev);
+		dkc->sector_size = 4096;
+		ti->num_discard_bios = 1;
+	} else if (argc > 5) {
 		err = default_key_ctr_optional(ti, argc - 5, &argv[5]);
 		if (err)
 			goto bad;
@@ -251,7 +292,7 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		       (dkc->sector_bits - SECTOR_SHIFT);
 	dun_bytes = DIV_ROUND_UP(fls64(dkc->max_dun), 8);
 
-	err = blk_crypto_init_key(&dkc->key, key_bytes, key_size,
+	err = blk_crypto_init_key(&dkc->key, key.bytes, key_size,
 				  dkc->key_type, cipher->mode_num,
 				  dun_bytes, dkc->sector_size,
 				  BLK_CRYPTO_CFG_ALLOW_HW);
@@ -274,7 +315,7 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 bad:
 	default_key_dtr(ti);
 out:
-	memzero_explicit(key_bytes, sizeof(key_bytes));
+	memzero_explicit(&key, sizeof(key));
 	return err;
 }
 
