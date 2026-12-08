@@ -408,6 +408,17 @@ int q6routing_legacy_backend_index(int legacy_be, int stream_type)
 }
 EXPORT_SYMBOL_GPL(q6routing_legacy_backend_index);
 
+int q6routing_legacy_port_index(int port_id)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(q6routing_legacy_ports); i++)
+		if (q6routing_legacy_ports[i].port_id == port_id)
+			return i;
+	return -EINVAL;
+}
+EXPORT_SYMBOL_GPL(q6routing_legacy_port_index);
+
 /**
  * q6routing_stream_open() - Register a new stream for route setup
  *

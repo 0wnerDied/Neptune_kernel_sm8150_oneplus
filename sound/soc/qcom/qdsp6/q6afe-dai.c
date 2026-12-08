@@ -15,6 +15,7 @@
 #include "q6dsp-lpass-ports.h"
 #include "q6dsp-common.h"
 #include "q6afe.h"
+#include "q6asm.h"
 
 
 struct q6afe_dai_priv_data {
@@ -401,6 +402,7 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 			dev_err(dai->dev, "fail to close AFE port (%d)\n", rc);
 			return rc;
 		}
+		dai_data->is_port_started[dai->id] = false;
 	}
 
 	switch (dai->id) {
@@ -444,6 +446,19 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 		return -EINVAL;
 	}
 
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ANDROID_CAL) &&
+	    of_machine_is_compatible("oneplus,guacamole") && dai->id == QUATERNARY_MI2S_RX) {
+		struct snd_soc_pcm_runtime *be = snd_soc_substream_to_rtd(substream);
+		u32 rate = dai_data->port_config[dai->id].i2s_cfg.sample_rate;
+		int acdb_id;
+
+		acdb_id = q6asm_legacy_acdb_id(be, dai->id, substream->stream);
+		if (acdb_id < 0)
+			return acdb_id;
+		rc = q6afe_apply_port_calibration(dai_data->port[dai->id], acdb_id, rate);
+		if (rc)
+			return rc;
+	}
 	rc = q6afe_port_start(dai_data->port[dai->id]);
 	if (rc < 0) {
 		dev_err(dai->dev, "fail to start AFE port %x\n", dai->id);
@@ -1189,9 +1204,8 @@ static int q6afe_dai_dev_probe(struct platform_device *pdev)
 }
 
 #ifdef CONFIG_OF
-static const struct of_device_id q6afe_dai_device_id[] = {
+static const struct of_device_id q6afe_dai_device_id[2] = {
 	{ .compatible = "qcom,q6afe-dais" },
-	{},
 };
 MODULE_DEVICE_TABLE(of, q6afe_dai_device_id);
 #endif

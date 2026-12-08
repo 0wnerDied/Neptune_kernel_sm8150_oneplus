@@ -14,6 +14,7 @@ struct q6routing_app_config {
 };
 
 int q6routing_legacy_backend_index(int legacy_be, int stream_type);
+int q6routing_legacy_port_index(int port_id);
 int q6routing_stream_open(int fedai_id, int perf_mode,
 			  int stream_id, int stream_type,
 			  const struct q6routing_app_config *app_configs);

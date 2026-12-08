@@ -31,6 +31,9 @@ enum {
 };
 
 #define MAX_SESSIONS	8
+
+struct snd_soc_pcm_runtime;
+int q6asm_legacy_acdb_id(struct snd_soc_pcm_runtime *be, int port_id, int stream);
 #define FORMAT_LINEAR_PCM   0x0000
 #define ASM_LAST_BUFFER_FLAG           BIT(30)
 
