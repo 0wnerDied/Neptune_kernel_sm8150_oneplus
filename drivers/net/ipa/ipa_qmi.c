@@ -4,11 +4,21 @@
  * Copyright (C) 2018-2024 Linaro Ltd.
  */
 
+#include <linux/compat.h>
+#include <linux/fs.h>
+#include <linux/kref.h>
+#include <linux/miscdevice.h>
+#include <linux/module.h>
+#include <linux/of.h>
 #include <linux/qrtr.h>
+#include <linux/rcupdate.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/types.h>
+#include <linux/uaccess.h>
 
 #include "ipa.h"
+#include "ipa_ipacm.h"
 #include "ipa_mem.h"
 #include "ipa_modem.h"
 #include "ipa_qmi_msg.h"
@@ -76,6 +86,370 @@
 
 #define QMI_INIT_DRIVER_TIMEOUT		60000	/* A minute in milliseconds */
 
+#define IPA_QMI_FILTER_TIMEOUT		5000
+#define IPA_WAN_IOC_MAGIC		0x69
+#define IPA_WAN_IOC_FILTER_INDEX		1
+#define IPA_WAN_IOC_INSTALL_FILTER_EX	9
+
+/* Fixed wire size of an EX or EX2 match, with all equation slots. */
+#define IPA_QMI_FILTER_SPEC_EX_SZ	173
+
+static_assert(sizeof(struct ipa_ipacm_ext_prop) == 216);
+static_assert(offsetof(struct ipa_ipacm_ext_prop, mux_id) == 196);
+static_assert(sizeof(struct ipa_qmi_install_filter_ex_req) == 42296);
+static_assert(offsetof(struct ipa_qmi_install_filter_ex_req, rule_ex2) ==
+	      28208);
+static_assert(sizeof(struct ipa_qmi_filter_installed_req) == 1908);
+static_assert(offsetof(struct ipa_qmi_filter_installed_req, rule_id) == 580);
+
+struct ipa_qmi_ipacm {
+	struct miscdevice misc;
+	struct kref ref;
+	struct mutex ioctl_lock;
+	struct ipa *ipa;
+};
+
+struct ipa_qmi_ipacm_rules {
+	struct rcu_head rcu;
+	u32 count;
+	struct ipa_ipacm_ext_prop rule[];
+};
+
+static bool ipa_qmi_get_modem(struct ipa_qmi *qmi, struct sockaddr_qrtr *sq,
+			     bool require_ready)
+{
+	guard(spinlock)(&qmi->modem_lock);
+	if (qmi->stopping || !qmi->modem_sq.sq_family ||
+	    (require_ready && !READ_ONCE(qmi->modem_ready)))
+		return false;
+	*sq = qmi->modem_sq;
+	return true;
+}
+
+static int ipa_qmi_request(struct ipa_qmi *ipa_qmi, struct sockaddr_qrtr *sq,
+			   unsigned int msg, size_t len,
+			   const struct qmi_elem_info *req_ei, const void *req,
+			   const struct qmi_elem_info *rsp_ei, void *rsp)
+{
+	struct qmi_handle *qmi = &ipa_qmi->client_handle;
+	struct qmi_response_type_v01 *status = rsp;
+	struct qmi_txn txn;
+	int ret;
+
+	status->result = QMI_RESULT_FAILURE_V01;
+	status->error = QMI_ERR_MALFORMED_MSG_V01;
+	ret = qmi_txn_init(qmi, &txn, rsp_ei, rsp);
+	if (ret < 0)
+		return ret;
+
+	ret = qmi_send_request(qmi, sq, &txn, msg, len, req_ei, req);
+	if (ret) {
+		qmi_txn_cancel(&txn);
+		return ret;
+	}
+
+	ret = qmi_txn_wait(&txn, msecs_to_jiffies(IPA_QMI_FILTER_TIMEOUT));
+	if (ret < 0)
+		return ret;
+	if (status->result != QMI_RESULT_SUCCESS_V01 ||
+	    status->error != QMI_ERR_NONE_V01)
+		return -EREMOTEIO;
+
+	return 0;
+}
+
+static int ipa_qmi_notify_filter(struct ipa_qmi *qmi, struct sockaddr_qrtr *sq,
+				 const struct ipa_qmi_filter_installed_req *req)
+{
+	struct ipa_driver_init_complete_rsp rsp = {};
+
+	return ipa_qmi_request(qmi, sq, IPA_QMI_FILTER_INSTALLED,
+			       IPA_QMI_FILTER_INSTALLED_REQ_SZ,
+			       ipa_qmi_filter_installed_req_ei, req,
+			       ipa_driver_init_complete_rsp_ei, &rsp);
+}
+
+static bool ipa_qmi_filter_eq_valid(const struct ipa_ipacm_rule_eq *eq)
+{
+	return eq->range_count <= ARRAY_SIZE(eq->range) &&
+	       eq->mask32_count <= ARRAY_SIZE(eq->mask32) &&
+	       eq->ihl_mask32_count <= ARRAY_SIZE(eq->ihl_mask32) &&
+	       eq->mask128_count <= ARRAY_SIZE(eq->mask128);
+}
+
+static bool ipa_qmi_filter_ex_valid(const struct ipa_qmi_filter_spec_ex *rule,
+				  u32 count)
+{
+	for (u32 i = 0; i < count; i++) {
+		const struct ipa_qmi_filter_match *match = &rule[i].match;
+
+		if (match->ip != IPA_QMI_FILTER_IPV4 &&
+		    match->ip != IPA_QMI_FILTER_IPV6)
+			return false;
+		if (match->action < IPA_QMI_FILTER_SRC_NAT ||
+		    match->action > IPA_QMI_FILTER_EXCEPTION ||
+		    match->route_index_valid != 1 || match->mux_id_valid != 1 ||
+		    match->mux_id > U8_MAX || rule[i].hashable > 1 ||
+		    !ipa_qmi_filter_eq_valid(&match->eq))
+			return false;
+	}
+
+	return true;
+}
+
+static int
+ipa_qmi_install_filter_ex(struct ipa *ipa, struct sockaddr_qrtr *sq,
+			  const struct ipa_qmi_install_filter_ex_req *req)
+{
+	struct ipa_qmi_install_filter_ex_rsp rsp = {};
+	size_t len = 0;
+
+	if (req->source_pipe_valid ||
+	    req->rule_ex_count > ARRAY_SIZE(req->rule_ex) ||
+	    req->rule_ex2_count > ARRAY_SIZE(req->rule_ex2) ||
+	    req->xlat_count > ARRAY_SIZE(req->xlat) ||
+	    req->firewall_count > ARRAY_SIZE(req->firewall))
+		return -EINVAL;
+
+	if (req->rule_ex_valid) {
+		if (!ipa_qmi_filter_ex_valid(req->rule_ex, req->rule_ex_count))
+			return -EINVAL;
+		len += 4 + IPA_QMI_FILTER_SPEC_EX_SZ * req->rule_ex_count;
+	}
+	if (req->rule_ex2_valid) {
+		if (!ipa_qmi_filter_ex_valid(req->rule_ex2, req->rule_ex2_count))
+			return -EINVAL;
+		len += 4 + IPA_QMI_FILTER_SPEC_EX_SZ * req->rule_ex2_count;
+	}
+	if (req->ipv4_count_valid)
+		len += 7;
+	if (req->ipv6_count_valid)
+		len += 7;
+	if (req->xlat_valid)
+		len += 4 + sizeof(req->xlat[0]) * req->xlat_count;
+	if (req->firewall_valid)
+		len += 4 + sizeof(req->firewall[0]) * req->firewall_count;
+
+	return ipa_qmi_request(&ipa->qmi, sq, IPA_QMI_INSTALL_FILTER_RULE_EX, len,
+			       ipa_qmi_install_filter_ex_req_ei,
+			       len ? req : NULL,
+			       ipa_qmi_install_filter_ex_rsp_ei, &rsp);
+}
+
+static int ipa_qmi_ipacm_notify(struct ipa *ipa, struct sockaddr_qrtr *sq,
+			       const struct ipa_qmi_filter_installed_req *req)
+{
+	if (req->status != QMI_RESULT_SUCCESS_V01 ||
+	    (req->rule_id_valid != 1 && req->rule_id_ex_valid != 1) ||
+	    req->rule_id_count > ARRAY_SIZE(req->rule_id) ||
+	    req->rule_id_ex_count > ARRAY_SIZE(req->rule_id_ex) ||
+	    req->filter_index_count > ARRAY_SIZE(req->filter_index) ||
+	    req->dst_pipe_count > ARRAY_SIZE(req->dst_pipe) ||
+	    req->source_pipe >= ipa->endpoint_count ||
+	    req->embedded_mux_valid != req->embedded_pipe_valid ||
+	    req->embedded_pipe_valid > 1 ||
+	    (req->embedded_pipe_valid &&
+	     req->embedded_pipe >= ipa->endpoint_count))
+		return -EINVAL;
+
+	return ipa_qmi_notify_filter(&ipa->qmi, sq, req);
+}
+
+static void ipa_qmi_ipacm_free(struct kref *ref)
+{
+	struct ipa_qmi_ipacm *ctx = container_of(ref, struct ipa_qmi_ipacm, ref);
+
+	put_device(ctx->misc.parent);
+	kfree(ctx);
+}
+
+static int ipa_qmi_ipacm_open(struct inode *inode, struct file *file)
+{
+	struct ipa_qmi_ipacm *ctx = container_of(file->private_data,
+						struct ipa_qmi_ipacm, misc);
+
+	if (!READ_ONCE(ctx->ipa))
+		return -ENODEV;
+	kref_get(&ctx->ref);
+	file->private_data = ctx;
+
+	return nonseekable_open(inode, file);
+}
+
+static int ipa_qmi_ipacm_release(struct inode *inode, struct file *file)
+{
+	struct ipa_qmi_ipacm *ctx = file->private_data;
+
+	kref_put(&ctx->ref, ipa_qmi_ipacm_free);
+	return 0;
+}
+
+static long ipa_qmi_ipacm_ioctl_arg(struct file *file, unsigned int cmd,
+				   void __user *arg, size_t ptr_size)
+{
+	struct ipa_qmi_ipacm *ctx = file->private_data;
+	struct sockaddr_qrtr sq;
+	struct ipa *ipa;
+	void *req;
+	size_t size;
+	int ret;
+
+	if (cmd == _IOC(_IOC_READ | _IOC_WRITE, IPA_WAN_IOC_MAGIC,
+			IPA_WAN_IOC_INSTALL_FILTER_EX, ptr_size))
+		size = sizeof(struct ipa_qmi_install_filter_ex_req);
+	else if (cmd == _IOC(_IOC_READ | _IOC_WRITE, IPA_WAN_IOC_MAGIC,
+			     IPA_WAN_IOC_FILTER_INDEX, ptr_size))
+		size = sizeof(struct ipa_qmi_filter_installed_req);
+	else
+		return -ENOTTY;
+
+	req = vmemdup_user(arg, size);
+	if (IS_ERR(req))
+		return PTR_ERR(req);
+
+	scoped_guard(mutex, &ctx->ioctl_lock) {
+		ipa = ctx->ipa;
+		if (!ipa)
+			ret = -ENODEV;
+		else if (!ipa_qmi_get_modem(&ipa->qmi, &sq, true))
+			ret = -EAGAIN;
+		else if (_IOC_NR(cmd) == IPA_WAN_IOC_INSTALL_FILTER_EX)
+			ret = ipa_qmi_install_filter_ex(ipa, &sq, req);
+		else
+			ret = ipa_qmi_ipacm_notify(ipa, &sq, req);
+	}
+	if (!ret && copy_to_user(arg, req, size))
+		ret = -EFAULT;
+	kvfree(req);
+
+	return ret;
+}
+
+static long ipa_qmi_ipacm_ioctl(struct file *file, unsigned int cmd,
+			       unsigned long arg)
+{
+	return ipa_qmi_ipacm_ioctl_arg(file, cmd, (void __user *)arg,
+				      sizeof(void *));
+}
+
+#ifdef CONFIG_COMPAT
+static long ipa_qmi_ipacm_compat_ioctl(struct file *file, unsigned int cmd,
+				      unsigned long arg)
+{
+	return ipa_qmi_ipacm_ioctl_arg(file, cmd, compat_ptr(arg),
+				      sizeof(compat_uptr_t));
+}
+#endif
+
+static const struct file_operations ipa_qmi_ipacm_fops = {
+	.owner = THIS_MODULE,
+	.open = ipa_qmi_ipacm_open,
+	.release = ipa_qmi_ipacm_release,
+	.unlocked_ioctl = ipa_qmi_ipacm_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = ipa_qmi_ipacm_compat_ioctl,
+#endif
+};
+
+static int ipa_qmi_ipacm_start(struct ipa *ipa)
+{
+	struct ipa_qmi_ipacm *ctx;
+	int ret;
+
+	ctx = kzalloc_obj(*ctx);
+	if (!ctx)
+		return -ENOMEM;
+
+	kref_init(&ctx->ref);
+	mutex_init(&ctx->ioctl_lock);
+	ctx->ipa = ipa;
+	ctx->misc.minor = MISC_DYNAMIC_MINOR;
+	ctx->misc.name = "wwan_ioctl";
+	ctx->misc.fops = &ipa_qmi_ipacm_fops;
+	ctx->misc.parent = get_device(ipa->dev);
+	ctx->misc.mode = 0660;
+	ret = misc_register(&ctx->misc);
+	if (ret) {
+		kref_put(&ctx->ref, ipa_qmi_ipacm_free);
+		return ret;
+	}
+
+	WRITE_ONCE(ipa->qmi.ipacm, ctx);
+	return 0;
+}
+
+void ipa_qmi_ipacm_stop(struct ipa *ipa)
+{
+	struct ipa_qmi_ipacm *ctx = READ_ONCE(ipa->qmi.ipacm);
+
+	if (!ctx)
+		return;
+
+	scoped_guard(mutex, &ctx->ioctl_lock) {
+		if (!ctx->ipa)
+			return;
+		WRITE_ONCE(ctx->ipa, NULL);
+	}
+	misc_deregister(&ctx->misc);
+}
+
+/* Replacements are serialized by the native IPA server workqueue. */
+static void ipa_qmi_publish_rules(struct ipa_qmi *qmi,
+				  struct ipa_qmi_ipacm_rules *rules)
+{
+	struct ipa_qmi_ipacm_rules *old;
+
+	old = rcu_replace_pointer(qmi->rules, rules, true);
+	if (old)
+		kvfree_rcu(old, rcu);
+}
+
+u32 ipa_qmi_ipacm_ext_count(struct ipa *ipa)
+{
+	const struct ipa_qmi_ipacm_rules *rules;
+
+	guard(rcu)();
+	rules = rcu_dereference(ipa->qmi.rules);
+
+	return rules ? rules->count : 0;
+}
+
+int ipa_qmi_ipacm_query_ext(struct ipa *ipa, void __user *arg, u8 mux_id)
+{
+	struct ipa_ipacm_query_props __user *query = arg;
+	struct ipa_ipacm_ext_prop *props;
+	const struct ipa_qmi_ipacm_rules *rules;
+	u32 count;
+	int ret = 0;
+
+	if (get_user(count, &query->count))
+		return -EFAULT;
+	if (count > IPA_QMI_FILTER_MAX)
+		return -EINVAL;
+
+	props = kcalloc(count, sizeof(*props), GFP_KERNEL);
+	if (!props)
+		return -ENOMEM;
+
+	scoped_guard(rcu) {
+		rules = rcu_dereference(ipa->qmi.rules);
+		if (count != (rules ? rules->count : 0))
+			ret = -EINVAL;
+		else if (count)
+			memcpy(props, rules->rule, count * sizeof(*props));
+	}
+
+	if (!ret && count) {
+		for (u32 i = 0; i < count; i++)
+			props[i].mux_id = mux_id;
+		if (copy_to_user(query + 1, props, count * sizeof(*props)))
+			ret = -EFAULT;
+	}
+	kfree(props);
+
+	return ret;
+}
+
 enum ipa_wdi2_force_clear_msg {
 	IPA_WDI2_FORCE_CLEAR_ENABLE	= 0x25,
 	IPA_WDI2_FORCE_CLEAR_DISABLE	= 0x26,
@@ -117,38 +491,23 @@ static const struct qmi_elem_info ipa_wdi2_force_clear_disable_ei[] = {
 
 int ipa_qmi_wdi2_force_clear(struct ipa *ipa, u32 endpoint, bool enable)
 {
-	struct ipa_driver_init_complete_rsp response = {};
-	struct ipa_qmi *ipa_qmi = &ipa->qmi;
-	struct qmi_handle *qmi = &ipa_qmi->client_handle;
+	struct ipa_driver_init_complete_rsp rsp = {};
 	struct ipa_wdi2_force_clear_req req = {
 		.pipe_mask = BIT(endpoint),
 		.request_id = endpoint,
 	};
 	struct sockaddr_qrtr address;
-	struct qmi_txn txn;
-	int ret;
 
-	if (!READ_ONCE(ipa_qmi->modem_ready))
+	if (!ipa_qmi_get_modem(&ipa->qmi, &address, true))
 		return -ENOTCONN;
-	address = ipa_qmi->modem_sq;
 
-	ret = qmi_txn_init(qmi, &txn, ipa_driver_init_complete_rsp_ei, &response);
-	if (ret)
-		return ret;
-	ret = qmi_send_request(qmi, &address, &txn,
-			       enable ? IPA_WDI2_FORCE_CLEAR_ENABLE : IPA_WDI2_FORCE_CLEAR_DISABLE,
+	return ipa_qmi_request(&ipa->qmi, &address,
+			       enable ? IPA_WDI2_FORCE_CLEAR_ENABLE :
+					IPA_WDI2_FORCE_CLEAR_DISABLE,
 			       enable ? 14 : 7,
 			       enable ? ipa_wdi2_force_clear_enable_ei :
-					ipa_wdi2_force_clear_disable_ei, &req);
-	if (ret) {
-		qmi_txn_cancel(&txn);
-		return ret;
-	}
-	ret = qmi_txn_wait(&txn, msecs_to_jiffies(5000));
-	if (ret)
-		return ret;
-
-	return response.rsp.result == QMI_RESULT_SUCCESS_V01 ? 0 : -EREMOTEIO;
+					ipa_wdi2_force_clear_disable_ei,
+			       &req, ipa_driver_init_complete_rsp_ei, &rsp);
 }
 
 /* Send an INIT_COMPLETE indication message to the modem */
@@ -156,14 +515,17 @@ static void ipa_server_init_complete(struct ipa_qmi *ipa_qmi)
 {
 	struct ipa *ipa = container_of(ipa_qmi, struct ipa, qmi);
 	struct qmi_handle *qmi = &ipa_qmi->server_handle;
-	struct sockaddr_qrtr *sq = &ipa_qmi->modem_sq;
 	struct ipa_init_complete_ind ind = { };
+	struct sockaddr_qrtr sq;
 	int ret;
+
+	if (!ipa_qmi_get_modem(ipa_qmi, &sq, false))
+		return;
 
 	ind.status.result = QMI_RESULT_SUCCESS_V01;
 	ind.status.error = QMI_ERR_NONE_V01;
 
-	ret = qmi_send_indication(qmi, sq, IPA_QMI_INIT_COMPLETE,
+	ret = qmi_send_indication(qmi, &sq, IPA_QMI_INIT_COMPLETE,
 				   IPA_QMI_INIT_COMPLETE_IND_SZ,
 				   ipa_init_complete_ind_ei, &ind);
 	if (ret)
@@ -200,7 +562,7 @@ static void ipa_qmi_ready(struct ipa_qmi *ipa_qmi)
 	int ret;
 
 	/* We aren't ready until the modem and microcontroller are */
-	if (!ipa_qmi->modem_ready || !ipa_qmi->uc_ready)
+	if (!READ_ONCE(ipa_qmi->modem_ready) || !ipa_qmi->uc_ready)
 		return;
 
 	/* Send the indication message if it was requested */
@@ -226,17 +588,31 @@ static void ipa_qmi_ready(struct ipa_qmi *ipa_qmi)
 static void ipa_server_bye(struct qmi_handle *qmi, unsigned int node)
 {
 	struct ipa_qmi *ipa_qmi;
+	struct ipa *ipa;
+	int ret;
 
 	ipa_qmi = container_of(qmi, struct ipa_qmi, server_handle);
+	ipa = container_of(ipa_qmi, struct ipa, qmi);
 
-	/* The modem client and server go away at the same time */
-	memset(&ipa_qmi->modem_sq, 0, sizeof(ipa_qmi->modem_sq));
+	scoped_guard(spinlock, &ipa_qmi->modem_lock) {
+		if (!ipa_qmi->modem_sq.sq_family ||
+		    ipa_qmi->modem_sq.sq_node != node)
+			return;
 
-	/* initial_boot doesn't change when modem reboots */
-	/* uc_ready doesn't change when modem reboots */
-	ipa_qmi->modem_ready = false;
+		memset(&ipa_qmi->modem_sq, 0, sizeof(ipa_qmi->modem_sq));
+		WRITE_ONCE(ipa_qmi->modem_ready, false);
+	}
+
+	/* The modem client and server go away at the same time. */
 	ipa_qmi->indication_requested = false;
 	ipa_qmi->indication_sent = false;
+	if (rcu_access_pointer(ipa_qmi->rules)) {
+		ret = ipa_ipacm_install_modem_rules(ipa, NULL, 0);
+		if (ret)
+			dev_warn(ipa->dev, "clearing modem IPA filters: %pe\n",
+				 ERR_PTR(ret));
+		ipa_qmi_publish_rules(ipa_qmi, NULL);
+	}
 }
 
 static const struct qmi_ops ipa_server_ops = {
@@ -304,9 +680,164 @@ static void ipa_server_driver_init_complete(struct qmi_handle *qmi,
 	}
 }
 
-/* The server handles two request message types sent by the modem. */
+static int
+ipa_qmi_store_modem_rules(struct ipa *ipa,
+			 const struct ipa_qmi_install_filter_req *req,
+			 struct ipa_qmi_filter_installed_req *notify)
+{
+	const struct ipa_endpoint *tx = ipa->name_map[IPA_ENDPOINT_AP_MODEM_TX];
+	const struct ipa_qmi_filter_spec_ex *spec;
+	struct ipa_qmi_ipacm_rules *rules;
+	u32 count;
+	int ret;
+
+	if (req->rule_ex_valid == req->rule_ex2_valid ||
+	    (req->source_pipe_valid && req->source_pipe != tx->endpoint_id))
+		return -EINVAL;
+
+	if (req->rule_ex_valid) {
+		count = req->rule_ex_count;
+		spec = req->rule_ex;
+	} else {
+		count = req->rule_ex2_count;
+		spec = req->rule_ex2;
+	}
+	if (count > IPA_QMI_FILTER_MAX ||
+	    req->xlat_count > count || req->firewall_count > count)
+		return -EINVAL;
+
+	rules = kvzalloc(struct_size(rules, rule, count), GFP_KERNEL);
+	if (!rules)
+		return -ENOMEM;
+	rules->count = count;
+
+	notify->source_pipe = tx->endpoint_id;
+	notify->status = QMI_RESULT_SUCCESS_V01;
+	notify->rule_id_valid = 1;
+	notify->rule_id_count = count;
+
+	for (u32 i = 0; i < count; i++) {
+		const struct ipa_qmi_filter_match *match = &spec[i].match;
+		struct ipa_ipacm_ext_prop *prop = &rules->rule[i];
+
+		/* The modem's AP uplink rules use IPA table ordinals. */
+		if (match->ip < IPA_IPACM_IPV4 ||
+		    match->ip >= IPA_IPACM_FAMILY_COUNT ||
+		    match->action < 0 ||
+		    match->action >= IPA_QMI_FILTER_EXCEPTION ||
+		    match->route_index_valid > 1 || match->mux_id_valid > 1 ||
+		    (match->mux_id_valid && match->mux_id > U8_MAX) ||
+		    spec[i].hashable > 1 || !ipa_qmi_filter_eq_valid(&match->eq)) {
+			ret = -EINVAL;
+			goto err_free;
+		}
+
+		prop->ip = match->ip;
+		prop->eq = match->eq;
+		prop->action = match->action;
+		if (match->route_index_valid)
+			prop->route_index = match->route_index;
+		if (match->mux_id_valid)
+			prop->mux_id = match->mux_id;
+		prop->rule_id = spec[i].rule_id;
+		prop->hashable = spec[i].hashable;
+		notify->rule_id[i] = prop->rule_id;
+	}
+
+	for (u32 i = 0; req->xlat_valid && i < req->xlat_count; i++) {
+		if (req->xlat[i] >= count) {
+			ret = -EINVAL;
+			goto err_free;
+		}
+		rules->rule[req->xlat[i]].xlat = 1;
+	}
+	for (u32 i = 0; req->firewall_valid && i < req->firewall_count; i++) {
+		if (req->firewall[i] >= count) {
+			ret = -EINVAL;
+			goto err_free;
+		}
+		rules->rule[req->firewall[i]].replicate = 1;
+	}
+
+	ret = ipa_ipacm_install_modem_rules(ipa, rules->rule, count);
+	if (ret)
+		goto err_free;
+
+	ipa_qmi_publish_rules(&ipa->qmi, rules);
+	return 0;
+
+err_free:
+	kvfree(rules);
+	return ret;
+}
+
+static void ipa_server_install_filter(struct qmi_handle *qmi,
+				      struct sockaddr_qrtr *sq,
+				      struct qmi_txn *txn, const void *decoded)
+{
+	const struct ipa_qmi_install_filter_req *req = decoded;
+	struct ipa_qmi_filter_installed_req *notify;
+	struct ipa_qmi_install_filter_rsp rsp = {};
+	struct ipa_qmi_ipacm *ctx;
+	struct sockaddr_qrtr modem;
+	struct ipa_qmi *ipa_qmi;
+	struct ipa *ipa;
+	int ret;
+
+	ipa_qmi = container_of(qmi, struct ipa_qmi, server_handle);
+	ipa = container_of(ipa_qmi, struct ipa, qmi);
+	ctx = READ_ONCE(ipa_qmi->ipacm);
+	if (!ctx || !READ_ONCE(ctx->ipa))
+		return;
+	if (!ipa_qmi_get_modem(ipa_qmi, &modem, false) ||
+	    modem.sq_node != sq->sq_node || sq->sq_node == qmi->sq.sq_node)
+		return;
+
+	notify = kzalloc_obj(*notify);
+	ret = notify ? ipa_qmi_store_modem_rules(ipa, req, notify) : -ENOMEM;
+	if (ret) {
+		rsp.rsp.result = QMI_RESULT_FAILURE_V01;
+		if (ret == -EINVAL)
+			rsp.rsp.error = QMI_ERR_MALFORMED_MSG_V01;
+		else if (ret == -ENOMEM)
+			rsp.rsp.error = QMI_ERR_NO_MEMORY_V01;
+		else
+			rsp.rsp.error = QMI_ERR_INTERNAL_V01;
+		dev_err_ratelimited(ipa->dev, "installing modem IPA filters: %pe\n",
+				    ERR_PTR(ret));
+	} else if (req->rule_ex_valid) {
+		rsp.rule_id_valid = 1;
+		rsp.rule_id_count = notify->rule_id_count;
+		memcpy(rsp.rule_id, notify->rule_id,
+		       rsp.rule_id_count * sizeof(rsp.rule_id[0]));
+	}
+
+	ret = qmi_send_response(qmi, sq, txn, IPA_QMI_INSTALL_FILTER_RULE,
+				IPA_QMI_INSTALL_FILTER_RSP_SZ,
+				ipa_qmi_install_filter_rsp_ei, &rsp);
+	if (!ret && rsp.rsp.result == QMI_RESULT_SUCCESS_V01)
+		ret = ipa_qmi_notify_filter(ipa_qmi, &modem, notify);
+	if (ret)
+		dev_err_ratelimited(ipa->dev, "reporting modem IPA filters: %pe\n",
+				    ERR_PTR(ret));
+
+	kfree(notify);
+}
+
+enum ipa_qmi_server_handler {
+	IPA_QMI_SERVER_WITH_IPACM,
+	IPA_QMI_SERVER_NATIVE,
+};
+
 static const struct qmi_msg_handler ipa_server_msg_handlers[] = {
-	{
+	[IPA_QMI_SERVER_WITH_IPACM] = {
+		.type		= QMI_REQUEST,
+		.msg_id		= IPA_QMI_INSTALL_FILTER_RULE,
+		.ei		= ipa_qmi_install_filter_req_ei,
+		.decoded_size	= sizeof(struct ipa_qmi_install_filter_req),
+		.fn		= ipa_server_install_filter,
+	},
+	[IPA_QMI_SERVER_NATIVE] = {
 		.type		= QMI_REQUEST,
 		.msg_id		= IPA_QMI_INDICATION_REGISTER,
 		.ei		= ipa_indication_register_req_ei,
@@ -328,7 +859,9 @@ static void ipa_client_init_driver(struct qmi_handle *qmi,
 				   struct sockaddr_qrtr *sq,
 				   struct qmi_txn *txn, const void *decoded)
 {
-	txn->result = 0;	/* IPA_QMI_INIT_DRIVER request was successful */
+	const struct ipa_init_modem_driver_rsp *rsp = decoded;
+
+	txn->result = rsp->rsp.result == QMI_RESULT_SUCCESS_V01 ? 0 : -EREMOTEIO;
 	complete(&txn->completion);
 }
 
@@ -477,6 +1010,7 @@ static void ipa_client_init_driver_work(struct work_struct *work)
 {
 	unsigned long timeout = msecs_to_jiffies(QMI_INIT_DRIVER_TIMEOUT);
 	const struct ipa_init_modem_driver_req *req;
+	struct sockaddr_qrtr sq;
 	struct ipa_qmi *ipa_qmi;
 	struct qmi_handle *qmi;
 	struct qmi_txn txn;
@@ -490,29 +1024,40 @@ static void ipa_client_init_driver_work(struct work_struct *work)
 	ipa = container_of(ipa_qmi, struct ipa, qmi);
 	dev = ipa->dev;
 
+	if (!ipa_qmi_get_modem(ipa_qmi, &sq, false))
+		return;
+
 	ret = qmi_txn_init(qmi, &txn, NULL, NULL);
 	if (ret < 0) {
 		dev_err(dev, "error %d preparing init driver request\n", ret);
 		return;
 	}
 
-	/* Send the request, and if successful wait for its response */
 	req = init_modem_driver_req(ipa_qmi);
-	ret = qmi_send_request(qmi, &ipa_qmi->modem_sq, &txn,
+	ret = qmi_send_request(qmi, &sq, &txn,
 			       IPA_QMI_INIT_DRIVER, IPA_QMI_INIT_DRIVER_REQ_SZ,
 			       ipa_init_modem_driver_req_ei, req);
-	if (ret)
-		dev_err(dev, "error %d sending init driver request\n", ret);
-	else if ((ret = qmi_txn_wait(&txn, timeout)))
-		dev_err(dev, "error %d awaiting init driver response\n", ret);
-
-	if (!ret) {
-		ipa_qmi->modem_ready = true;
-		ipa_qmi_ready(ipa_qmi);		/* We might be ready now */
-	} else {
-		/* If any error occurs we need to cancel the transaction */
+	if (ret) {
 		qmi_txn_cancel(&txn);
+		dev_err(dev, "error %d sending init driver request\n", ret);
+		return;
 	}
+
+	ret = qmi_txn_wait(&txn, timeout);
+	if (ret) {
+		dev_err(dev, "error %d awaiting init driver response\n", ret);
+		return;
+	}
+
+	scoped_guard(spinlock, &ipa_qmi->modem_lock) {
+		if (ipa_qmi->stopping ||
+		    ipa_qmi->modem_sq.sq_family != sq.sq_family ||
+		    ipa_qmi->modem_sq.sq_node != sq.sq_node ||
+		    ipa_qmi->modem_sq.sq_port != sq.sq_port)
+			return;
+		WRITE_ONCE(ipa_qmi->modem_ready, true);
+	}
+	ipa_qmi_ready(ipa_qmi);
 }
 
 /* The modem server is now available.  We will send an INIT_DRIVER request
@@ -526,10 +1071,14 @@ ipa_client_new_server(struct qmi_handle *qmi, struct qmi_service *svc)
 
 	ipa_qmi = container_of(qmi, struct ipa_qmi, client_handle);
 
+	guard(spinlock)(&ipa_qmi->modem_lock);
+	if (ipa_qmi->stopping)
+		return -ESHUTDOWN;
+
 	ipa_qmi->modem_sq.sq_family = AF_QIPCRTR;
 	ipa_qmi->modem_sq.sq_node = svc->node;
 	ipa_qmi->modem_sq.sq_port = svc->port;
-
+	WRITE_ONCE(ipa_qmi->modem_ready, false);
 	schedule_work(&ipa_qmi->init_driver_work);
 
 	return 0;
@@ -543,66 +1092,85 @@ static const struct qmi_ops ipa_client_ops = {
 int ipa_qmi_setup(struct ipa *ipa)
 {
 	struct ipa_qmi *ipa_qmi = &ipa->qmi;
+	bool ipacm = ipa->wdi2 && of_machine_is_compatible("oneplus,guacamole");
+	const struct qmi_msg_handler *server_handlers;
+	size_t client_size, server_size;
 	int ret;
 
+	spin_lock_init(&ipa_qmi->modem_lock);
 	ipa_qmi->initial_boot = true;
+	ipa_qmi->stopping = false;
 
-	/* The server handle is used to handle the DRIVER_INIT_COMPLETE
-	 * request on the first modem boot.  It also receives the
-	 * INDICATION_REGISTER request on the first boot and (optionally)
-	 * subsequent boots.  The INIT_COMPLETE indication message is
-	 * sent over the server handle if requested.
-	 */
-	ret = qmi_handle_init(&ipa_qmi->server_handle,
-			      IPA_QMI_SERVER_MAX_RCV_SZ, &ipa_server_ops,
-			      ipa_server_msg_handlers);
+	client_size = ipacm ? IPA_QMI_INSTALL_FILTER_EX_RSP_SZ :
+			     IPA_QMI_CLIENT_MAX_RCV_SZ;
+	server_size = ipacm ? IPA_QMI_INSTALL_FILTER_REQ_SZ :
+			     IPA_QMI_SERVER_MAX_RCV_SZ;
+	server_handlers = &ipa_server_msg_handlers[ipacm ?
+				IPA_QMI_SERVER_WITH_IPACM : IPA_QMI_SERVER_NATIVE];
+
+	ret = qmi_handle_init(&ipa_qmi->server_handle, server_size,
+			      &ipa_server_ops, server_handlers);
 	if (ret)
 		return ret;
+
+	ret = qmi_handle_init(&ipa_qmi->client_handle, client_size,
+			      &ipa_client_ops, ipa_client_msg_handlers);
+	if (ret)
+		goto err_server_handle_release;
+
+	/* We need this ready before the service lookup is added. */
+	INIT_WORK(&ipa_qmi->init_driver_work, ipa_client_init_driver_work);
+
+	if (ipacm) {
+		ret = ipa_qmi_ipacm_start(ipa);
+		if (ret)
+			dev_warn(ipa->dev, "registering IPA WAN control: %pe\n",
+				 ERR_PTR(ret));
+	}
 
 	ret = qmi_add_server(&ipa_qmi->server_handle, IPA_HOST_SERVICE_SVC_ID,
 			     IPA_HOST_SVC_VERS, IPA_HOST_SERVICE_INS_ID);
 	if (ret)
-		goto err_server_handle_release;
-
-	/* The client handle is only used for sending an INIT_DRIVER request
-	 * to the modem, and receiving its response message.
-	 */
-	ret = qmi_handle_init(&ipa_qmi->client_handle,
-			      IPA_QMI_CLIENT_MAX_RCV_SZ, &ipa_client_ops,
-			      ipa_client_msg_handlers);
-	if (ret)
-		goto err_server_handle_release;
-
-	/* We need this ready before the service lookup is added */
-	INIT_WORK(&ipa_qmi->init_driver_work, ipa_client_init_driver_work);
+		goto err_teardown;
 
 	ret = qmi_add_lookup(&ipa_qmi->client_handle, IPA_MODEM_SERVICE_SVC_ID,
 			     IPA_MODEM_SVC_VERS, IPA_MODEM_SERVICE_INS_ID);
 	if (ret)
-		goto err_client_handle_release;
+		goto err_teardown;
 
 	return 0;
 
-err_client_handle_release:
-	/* Releasing the handle also removes registered lookups */
-	qmi_handle_release(&ipa_qmi->client_handle);
-	memset(&ipa_qmi->client_handle, 0, sizeof(ipa_qmi->client_handle));
+err_teardown:
+	ipa_qmi_teardown(ipa);
+	return ret;
+
 err_server_handle_release:
-	/* Releasing the handle also removes registered services */
 	qmi_handle_release(&ipa_qmi->server_handle);
 	memset(&ipa_qmi->server_handle, 0, sizeof(ipa_qmi->server_handle));
-
 	return ret;
 }
 
 /* Tear down IPA QMI handles */
 void ipa_qmi_teardown(struct ipa *ipa)
 {
-	cancel_work_sync(&ipa->qmi.init_driver_work);
+	struct ipa_qmi *ipa_qmi = &ipa->qmi;
+	struct ipa_qmi_ipacm *ctx = READ_ONCE(ipa_qmi->ipacm);
 
-	qmi_handle_release(&ipa->qmi.client_handle);
-	memset(&ipa->qmi.client_handle, 0, sizeof(ipa->qmi.client_handle));
+	ipa_qmi_ipacm_stop(ipa);
+	scoped_guard(spinlock, &ipa_qmi->modem_lock)
+		ipa_qmi->stopping = true;
 
-	qmi_handle_release(&ipa->qmi.server_handle);
-	memset(&ipa->qmi.server_handle, 0, sizeof(ipa->qmi.server_handle));
+	cancel_work_sync(&ipa_qmi->init_driver_work);
+
+	/* Filter requests handled on the server may use the client socket. */
+	qmi_handle_release(&ipa_qmi->server_handle);
+	memset(&ipa_qmi->server_handle, 0, sizeof(ipa_qmi->server_handle));
+
+	qmi_handle_release(&ipa_qmi->client_handle);
+	memset(&ipa_qmi->client_handle, 0, sizeof(ipa_qmi->client_handle));
+
+	ipa_qmi_publish_rules(ipa_qmi, NULL);
+	WRITE_ONCE(ipa_qmi->ipacm, NULL);
+	if (ctx)
+		kref_put(&ctx->ref, ipa_qmi_ipacm_free);
 }
