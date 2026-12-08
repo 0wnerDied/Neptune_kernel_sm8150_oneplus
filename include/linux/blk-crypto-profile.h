@@ -147,6 +147,12 @@ struct blk_crypto_profile {
 	unsigned int key_types_supported;
 
 	/**
+	 * @supports_dun_from_sector: Hardware requests can use their sector as
+	 * the DUN, for compatibility with legacy Qualcomm ext4 encryption.
+	 */
+	bool supports_dun_from_sector;
+
+	/**
 	 * @modes_supported: Array of bitmasks that specifies whether each
 	 * combination of crypto mode and data unit size is supported.
 	 * Specifically, the i'th bit of modes_supported[crypto_mode] is set if

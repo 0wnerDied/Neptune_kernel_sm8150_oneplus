@@ -77,6 +77,9 @@ enum blk_crypto_key_type {
  */
 #define BLK_CRYPTO_CFG_ALLOW_HW		(1 << 0)
 
+/* Use the final hardware request sector, in data units, as the DUN. */
+#define BLK_CRYPTO_CFG_DUN_FROM_SECTOR	BIT(1)
+
 /**
  * struct blk_crypto_config - an inline encryption key's crypto configuration
  * @crypto_mode: encryption algorithm this key is for
@@ -123,6 +126,7 @@ struct blk_crypto_key {
  * struct bio_crypt_ctx - an inline encryption context
  * @bc_key: the key, algorithm, and data unit size to use
  * @bc_dun: the data unit number (starting IV) to use
+ * @bc_dun_override: use the explicit DUN for a sector-derived key
  *
  * A bio_crypt_ctx specifies that the contents of the bio will be encrypted (for
  * write requests) or decrypted (for read requests) inline by the storage device
@@ -131,6 +135,7 @@ struct blk_crypto_key {
 struct bio_crypt_ctx {
 	const struct blk_crypto_key	*bc_key;
 	u64				bc_dun[BLK_CRYPTO_DUN_ARRAY_SIZE];
+	bool				bc_dun_override;
 };
 
 #include <linux/blk_types.h>
