@@ -21,6 +21,7 @@
  * This file defines the important functions pertinent to
  * wifi positioning to initialize and de-initialize the component.
  */
+#include <linux/unaligned.h>
 #include "target_if_wifi_pos.h"
 #include "wifi_pos_oem_interface_i.h"
 #include "wifi_pos_utils_i.h"
@@ -144,11 +145,9 @@ wifi_pos_prepare_reg_resp(uint32_t *rsp_len,
 static QDF_STATUS wifi_pos_process_data_req(struct wlan_objmgr_psoc *psoc,
 					struct wifi_pos_req_msg *req)
 {
-	uint8_t idx;
+	uint32_t idx;
 	uint32_t sub_type = 0;
-	uint32_t channel_mhz = 0;
 	uint32_t pdev_id = 0;
-	uint32_t offset;
 	struct oem_data_req data_req;
 	struct wlan_lmac_if_wifi_pos_tx_ops *tx_ops;
 	struct wlan_objmgr_pdev *pdev;
@@ -163,39 +162,37 @@ static QDF_STATUS wifi_pos_process_data_req(struct wlan_objmgr_psoc *psoc,
 	wifi_pos_debug("Received data req pid(%d), len(%d)",
 			req->pid, req->buf_len);
 
-	/* look for fields */
-	if (req->field_info_buf)
-		for (idx = 0; idx < req->field_info_buf->count; idx++) {
-			offset = req->field_info_buf->fields[idx].offset;
-			/*
-			 * replace following reads with read_api based on
-			 * length
-			 */
-			if (req->field_info_buf->fields[idx].id ==
-					WMIRTT_FIELD_ID_oem_data_sub_type) {
-				sub_type = *((uint32_t *)&req->buf[offset]);
-				continue;
-			}
+	if (req->field_info_buf) {
+		const struct wifi_pos_field_info *info = req->field_info_buf;
+		u32 count;
 
-			if (req->field_info_buf->fields[idx].id ==
-					WMIRTT_FIELD_ID_channel_mhz) {
-				channel_mhz = *((uint32_t *)&req->buf[offset]);
-				continue;
-			}
+		if (req->field_info_buf_len < sizeof(*info))
+			return QDF_STATUS_E_INVAL;
+		count = get_unaligned_le32(&info->count);
+		if (struct_size(info, fields, count) > req->field_info_buf_len)
+			return QDF_STATUS_E_INVAL;
 
-			if (req->field_info_buf->fields[idx].id ==
-					WMIRTT_FIELD_ID_pdev) {
-				pdev_id = *((uint32_t *)&req->buf[offset]);
-				/* pdev_id in FW starts from 1. So convert it to
-				 * host id by decrementing it.
-				 * zero has special meaning due to backward
-				 * compatibility. Dont change it.
-				 */
-				if (pdev_id)
-					pdev_id -= 1;
+		for (idx = 0; idx < count; idx++) {
+			const struct wifi_pos_field *field = &info->fields[idx];
+			u32 id = get_unaligned_le32(&field->id);
+			u32 offset = get_unaligned_le32(&field->offset);
+			u32 value;
+
+			if (id != WMIRTT_FIELD_ID_oem_data_sub_type &&
+			    id != WMIRTT_FIELD_ID_pdev)
 				continue;
-			}
+			if (req->buf_len < sizeof(value) ||
+			    offset > req->buf_len - sizeof(value))
+				return QDF_STATUS_E_INVAL;
+
+			value = get_unaligned_le32(req->buf + offset);
+			if (id == WMIRTT_FIELD_ID_oem_data_sub_type)
+				sub_type = value;
+			/* Firmware pdev IDs begin at one. Zero is a legacy value. */
+			else
+				pdev_id = value ? value - 1 : 0;
 		}
+	}
 
 	switch (sub_type) {
 	case TARGET_OEM_CAPABILITY_REQ:

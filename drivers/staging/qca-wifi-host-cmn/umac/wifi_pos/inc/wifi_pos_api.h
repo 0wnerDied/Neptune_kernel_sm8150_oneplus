@@ -50,7 +50,7 @@ struct wifi_pos_field {
  */
 struct wifi_pos_field_info {
 	uint32_t count;
-	struct wifi_pos_field fields[1];
+	struct wifi_pos_field fields[];
 };
 
 #ifdef WIFI_POS_CONVERGED
