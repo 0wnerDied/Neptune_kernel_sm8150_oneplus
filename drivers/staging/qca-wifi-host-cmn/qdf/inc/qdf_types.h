@@ -714,8 +714,6 @@ enum QDF_GLOBAL_MODE {
 #define QDF_P2P_GO_MASK (1 << QDF_P2P_GO_MODE)
 #define QDF_MONITOR_MASK (1 << QDF_MONITOR_MODE)
 
-#ifdef FEATURE_WLAN_MCC_TO_SCC_SWITCH
-
 /**
  * typedef tQDF_MCC_TO_SCC_SWITCH_MODE - MCC to SCC switch mode.
  * @QDF_MCC_TO_SCC_SWITCH_DISABLE: Disable switch
@@ -741,7 +739,6 @@ typedef enum {
 	QDF_MCC_TO_SCC_WITH_PREFERRED_BAND,
 	QDF_MCC_TO_SCC_SWITCH_MAX
 } tQDF_MCC_TO_SCC_SWITCH_MODE;
-#endif
 
 #if !defined(NULL)
 #ifdef __cplusplus
