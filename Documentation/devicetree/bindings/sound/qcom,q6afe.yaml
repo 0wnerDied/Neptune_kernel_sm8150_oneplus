@@ -40,6 +40,27 @@ properties:
     unevaluatedProperties: false
     description: Qualcomm DSP USB audio ports
 
+  proxy:
+    type: object
+    additionalProperties: false
+    description: Qualcomm DSP real-time proxy PCM ports
+
+    properties:
+      compatible:
+        const: qcom,q6afe-proxy
+
+      "#sound-dai-cells":
+        const: 1
+
+      qcom,dma-device:
+        $ref: /schemas/types.yaml#/definitions/phandle
+        description: DMA owner used to share PCM buffers with LPASS.
+
+    required:
+      - compatible
+      - "#sound-dai-cells"
+      - qcom,dma-device
+
 required:
   - compatible
   - dais
