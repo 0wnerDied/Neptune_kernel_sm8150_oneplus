@@ -23,6 +23,7 @@
  * debugfs with roaming related information
  */
 
+#include <qdf_str.h>
 #include "osif_sync.h"
 #include <wlan_hdd_debugfs_csr.h>
 #include <wlan_hdd_main.h>
@@ -328,7 +329,7 @@ void wlan_hdd_debugfs_csr_init(struct hdd_adapter *adapter)
 
 	csr = &adapter->csr_file[HDD_DEBUFS_FILE_ID_CONNECT_INFO];
 	if (!csr->entry) {
-		strlcpy(csr->name, "connect_info", max_len);
+		qdf_str_lcopy(csr->name, "connect_info", max_len);
 		csr->id = HDD_DEBUFS_FILE_ID_CONNECT_INFO;
 		csr->buf_max_size = DEBUGFS_CONNECT_INFO_BUF_SIZE;
 		csr->entry = debugfs_create_file(csr->name, 0444,
@@ -341,7 +342,7 @@ void wlan_hdd_debugfs_csr_init(struct hdd_adapter *adapter)
 
 	csr = &adapter->csr_file[HDD_DEBUFS_FILE_ID_OFFLOAD_INFO];
 	if (!csr->entry) {
-		strlcpy(csr->name, "offload_info", max_len);
+		qdf_str_lcopy(csr->name, "offload_info", max_len);
 		csr->id = HDD_DEBUFS_FILE_ID_OFFLOAD_INFO;
 		csr->buf_max_size = DEBUGFS_OFFLOAD_INFO_BUF_SIZE;
 		csr->entry = debugfs_create_file(csr->name, 0444,
@@ -353,7 +354,7 @@ void wlan_hdd_debugfs_csr_init(struct hdd_adapter *adapter)
 
 	csr = &adapter->csr_file[HDD_DEBUFS_FILE_ID_ROAM_SCAN_STATS_INFO];
 	if (!csr->entry) {
-		strlcpy(csr->name, "roam_stats", max_len);
+		qdf_str_lcopy(csr->name, "roam_stats", max_len);
 		csr->id = HDD_DEBUFS_FILE_ID_ROAM_SCAN_STATS_INFO;
 		csr->buf_max_size = DEBUGFS_ROAM_SCAN_STATS_INFO_BUF_SIZE;
 		csr->entry = debugfs_create_file(csr->name, 0444,

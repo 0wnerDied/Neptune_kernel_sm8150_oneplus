@@ -23,6 +23,7 @@
  * debugfs with offload information
  */
 
+#include <qdf_str.h>
 #include <wlan_hdd_debugfs_csr.h>
 #include <wlan_hdd_main.h>
 #include <cds_sched.h>
@@ -283,9 +284,9 @@ wlan_hdd_ns_offload_info_debugfs(struct hdd_context *hdd_ctx,
 
 		if (info.target_ipv6_addr_ac_type[i] ==
 		    PMO_IPV6_ADDR_AC_TYPE)
-			strlcpy(cast_string, "(ANY CAST)", 12);
+			qdf_str_lcopy(cast_string, "(ANY CAST)", 12);
 		else
-			strlcpy(cast_string, "(UNI CAST)", 12);
+			qdf_str_lcopy(cast_string, "(UNI CAST)", 12);
 
 		ret = scnprintf(buf + length, buf_avail_len - length,
 				"%u. %s %s and scope is: %s\n",

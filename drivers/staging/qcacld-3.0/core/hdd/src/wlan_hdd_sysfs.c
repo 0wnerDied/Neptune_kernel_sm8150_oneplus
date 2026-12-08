@@ -23,6 +23,7 @@
  *
  */
 
+#include <qdf_str.h>
 #include <linux/module.h>
 #include <linux/kobject.h>
 #include <linux/fs.h>
@@ -530,7 +531,7 @@ hdd_sysfs_validate_and_copy_buf(char *dest_buf, size_t dest_buf_size,
 	 * is not needed. Doing this extra copy operation just to ensure
 	 * the local buf is properly null-terminated.
 	 */
-	strlcpy(dest_buf, source_buf, dest_buf_size);
+	qdf_str_lcopy(dest_buf, source_buf, dest_buf_size);
 	/* default 'echo' cmd takes new line character to here */
 	if (dest_buf[source_buf_size - 1] == '\n')
 		dest_buf[source_buf_size - 1] = '\0';
