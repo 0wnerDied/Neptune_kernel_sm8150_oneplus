@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/net/wireless/qcom,sm8150-icnss.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SM8150 WCN3990 WLAN connectivity subsystem
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  The SM8150 connectivity subsystem exposes the WCN3990 WLAN copy engines.
+  The modem supplies WLAN firmware, shared memory and crash notifications.
+
+properties:
+  compatible:
+    items:
+      - const: qcom,sm8150-icnss
+      - const: qcom,icnss
+
+  reg:
+    maxItems: 1
+
+  reg-names:
+    const: membase
+
+  interrupts:
+    minItems: 14
+    maxItems: 14
+
+  interrupt-names:
+    items:
+      - const: ce0
+      - const: ce1
+      - const: ce2
+      - const: ce3
+      - const: ce4
+      - const: ce5
+      - const: ce6
+      - const: ce7
+      - const: ce8
+      - const: ce9
+      - const: ce10
+      - const: ce11
+      - const: fw-error-fatal
+      - const: fw-early-crash
+
+  iommus:
+    maxItems: 1
+
+  memory-region:
+    items:
+      - description: Fixed WLAN modem shared area in physical memory
+      - description: IOVA reservation below the WLAN DMA window
+      - description: IOVA reservation above the WLAN DMA window
+
+  qcom,wlan-msa-fixed-region:
+    description: Phandle to the fixed WLAN modem shared area.
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  qcom,wlan-iova-ranges:
+    description: WLAN DMA and IPA doorbell windows in the translated domain.
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      - items:
+          - description: WLAN DMA IOVA base
+          - description: WLAN DMA window size in bytes
+      - items:
+          - description: IPA doorbell IOVA base
+          - description: IPA doorbell window size in bytes
+
+  vdd-cx-mx-supply:
+    description: WLAN core and memory supply.
+
+  vdd-1.8-xo-supply:
+    description: 1.8 V oscillator supply.
+
+  vdd-1.3-rfa-supply:
+    description: 1.3 V radio front-end supply.
+
+  vdd-3.3-ch0-supply:
+    description: 3.3 V radio channel 0 supply.
+
+  qcom,vdd-3.3-ch0-config:
+    description: Minimum and maximum voltage in microvolts for channel 0.
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 2
+    maxItems: 2
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - iommus
+  - memory-region
+  - qcom,wlan-msa-fixed-region
+  - qcom,wlan-iova-ranges
+  - vdd-cx-mx-supply
+  - vdd-1.8-xo-supply
+  - vdd-1.3-rfa-supply
+  - vdd-3.3-ch0-supply
+
+additionalProperties: false
