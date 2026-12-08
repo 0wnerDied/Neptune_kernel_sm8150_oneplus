@@ -24,6 +24,7 @@ static const struct of_device_id gmu_match_table[] = {
 	{ .compatible = "qcom,gen7-gmu", .data = &gen7_gmu_driver },
 	{ .compatible = "qcom,gen8-gmu", .data = &gen8_gmu_driver },
 	{ .compatible = "qcom,adreno-gmu-623.0", .data = &a6xx_gmu_driver },
+	{ .compatible = "qcom,adreno-gmu-640.1", .data = &a6xx_gmu_driver },
 	{ .compatible = "qcom,adreno-gmu-663.0", .data = &a6xx_gmu_driver },
 	{ .compatible = "qcom,adreno-gmu-635.0", .data = &a6xx_gmu_driver },
 	{ .compatible = "qcom,adreno-rgmu", .data = &a6xx_rgmu_driver },
