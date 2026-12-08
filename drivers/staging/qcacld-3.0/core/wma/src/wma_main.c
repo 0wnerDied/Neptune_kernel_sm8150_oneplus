@@ -1781,6 +1781,8 @@ static void wma_shutdown_notifier_cb(void *priv)
 	status = scheduler_post_message(QDF_MODULE_ID_WMA,
 					QDF_MODULE_ID_WMA,
 					QDF_MODULE_ID_TARGET_IF, &msg);
+	if (QDF_IS_STATUS_ERROR(status))
+		WMA_LOGE(FL("Failed to queue vdev cleanup: %d"), status);
 }
 
 struct wma_version_info g_wmi_version_info;
