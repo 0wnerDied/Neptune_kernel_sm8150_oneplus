@@ -6,14 +6,17 @@
  * Copyright (C) 2026 Kate Hsuan <hpa@redhat.com>
  */
 
+#include <crypto/sha2.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/unaligned.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-subdev.h>
@@ -65,6 +68,8 @@
 #define IMX471_LINK_FREQ_DEFAULT		200000000LL
 #define IMX471_EXT_CLK				19200000
 #define IMX471_GUACAMOLE_VANA_UV		3300000
+#define IMX471_GUACAMOLE_FW		"sony/imx471-guacamole-sunny.bin"
+#define IMX471_GUACAMOLE_FW_SIZE		630
 
 /* PLL */
 #define IMX471_REG_VTPXCK_DIV			CCI_REG8(0x0301)
@@ -134,6 +139,9 @@ static const char * const imx471_supply_name[] = {
 struct imx471_mode {
 	u32 width;
 	u32 height;
+	struct v4l2_rect crop;
+	s64 link_freq;
+	u32 pixel_rate;
 
 	/* V-timing */
 	u32 fll_def;
@@ -165,6 +173,7 @@ struct imx471 {
 
 	struct device *dev;
 	struct regmap *regmap;
+	const struct imx471_mode *mode;
 };
 
 static const struct cci_reg_sequence imx471_global_regs[] = {
@@ -271,10 +280,6 @@ static const char * const imx471_test_pattern_menu[] = {
 	"Pseudorandom Sequence (PN9)",
 };
 
-static const s64 link_freq_menu_items[] = {
-	IMX471_LINK_FREQ_DEFAULT,
-};
-
 /*
  * The Bayer formats for the flipping.
  * - no flip
@@ -289,17 +294,74 @@ static const u32 imx471_hv_flips_bayer_order[] = {
 	MEDIA_BUS_FMT_SBGGR10_1X10,
 };
 
-static const struct imx471_mode imx471_modes[] = {
-	{
-		.width = 1928,
-		.height = 1088,
-		.fll_def = 1308,
-		.fll_min = 1308,
-		.llp = 2328,
-		.default_mode_regs = mode_1928x1088_regs,
-		.default_mode_regs_length = ARRAY_SIZE(mode_1928x1088_regs),
-	},
+static const struct imx471_mode imx471_default_mode = {
+	.width = 1928,
+	.height = 1088,
+	.crop = { 424, 624, 3856, 2176 },
+	.link_freq = IMX471_LINK_FREQ_DEFAULT,
+	.pixel_rate = IMX471_LINK_FREQ_DEFAULT * 2 * 4 / 10,
+	.fll_def = 1308,
+	.fll_min = 1308,
+	.llp = 2328,
+	.default_mode_regs = mode_1928x1088_regs,
+	.default_mode_regs_length = ARRAY_SIZE(mode_1928x1088_regs),
 };
+
+static const struct imx471_mode imx471_guacamole_mode = {
+	.width = 2328,
+	.height = 1748,
+	.crop = { IMX471_PIXEL_ARRAY_LEFT, IMX471_PIXEL_ARRAY_TOP,
+		  IMX471_PIXEL_ARRAY_WIDTH, IMX471_PIXEL_ARRAY_HEIGHT },
+	.link_freq = 250000000,
+	/* Four pixels per VT clock at 19.2 MHz * 153 / (3 * 2 * 6). */
+	.pixel_rate = 206933333,
+	.fll_def = 2685,
+	.fll_min = 2685,
+	.llp = 2560,
+};
+
+static const u8 imx471_guacamole_fw_sha256[SHA256_DIGEST_SIZE] = {
+	0xca, 0x94, 0x33, 0x11, 0xa2, 0xa0, 0x4a, 0xe2,
+	0x9d, 0x20, 0x66, 0x6d, 0x2e, 0x78, 0x31, 0x4f,
+	0xee, 0x45, 0x2b, 0x77, 0x38, 0x2b, 0xaa, 0xdd,
+	0x29, 0x0c, 0x44, 0x97, 0x92, 0xe0, 0xb8, 0x65,
+};
+
+static int imx471_write_guacamole_firmware(struct imx471 *sensor)
+{
+	u8 digest[SHA256_DIGEST_SIZE];
+	const struct firmware *fw;
+	unsigned int i;
+	int ret;
+
+	ret = request_firmware_direct(&fw, IMX471_GUACAMOLE_FW, sensor->dev);
+	if (ret)
+		return ret;
+
+	if (fw->size != IMX471_GUACAMOLE_FW_SIZE) {
+		ret = -EINVAL;
+		goto out_release;
+	}
+
+	sha256(fw->data, fw->size, digest);
+	if (memcmp(digest, imx471_guacamole_fw_sha256, sizeof(digest))) {
+		ret = -EBADMSG;
+		goto out_release;
+	}
+
+	for (i = 0; i < fw->size; i += 3) {
+		u16 addr = get_unaligned_be16(fw->data + i);
+
+		ret = cci_write(sensor->regmap, CCI_REG8(addr),
+				fw->data[i + 2], NULL);
+		if (ret)
+			break;
+	}
+
+out_release:
+	release_firmware(fw);
+	return ret;
+}
 
 static int imx471_get_regulators(struct device *dev, struct imx471 *sensor)
 {
@@ -408,12 +470,14 @@ static int imx471_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *sd_state,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index >= ARRAY_SIZE(imx471_modes))
+	const struct imx471_mode *mode = to_imx471(sd)->mode;
+
+	if (fse->index)
 		return -EINVAL;
 
-	fse->min_width = imx471_modes[fse->index].width;
+	fse->min_width = mode->width;
 	fse->max_width = fse->min_width;
-	fse->min_height = imx471_modes[fse->index].height;
+	fse->min_height = mode->height;
 	fse->max_height = fse->min_height;
 
 	return 0;
@@ -434,12 +498,12 @@ static int imx471_set_pad_format(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_format *fmt)
 {
 	struct imx471 *sensor = to_imx471(sd);
-	const struct imx471_mode *mode;
+	const struct imx471_mode *mode = sensor->mode;
 	int h_blank, ret;
 
-	mode = v4l2_find_nearest_size(imx471_modes, ARRAY_SIZE(imx471_modes),
-				      width, height, fmt->format.width,
-				      fmt->format.height);
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
+	    media_entity_is_streaming(&sensor->sd.entity))
+		return -EBUSY;
 
 	imx471_update_pad_format(sensor, mode, fmt);
 
@@ -447,9 +511,6 @@ static int imx471_set_pad_format(struct v4l2_subdev *sd,
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
 		return 0;
-
-	if (media_entity_is_streaming(&sensor->sd.entity))
-		return -EBUSY;
 
 	ret = __v4l2_ctrl_modify_range(sensor->vblank,
 				       mode->fll_min - mode->height,
@@ -474,8 +535,8 @@ static int imx471_get_selection(struct v4l2_subdev *sd,
 {
 	switch (sel->target) {
 	case V4L2_SEL_TGT_CROP:
-		sel->r = *v4l2_subdev_state_get_crop(sd_state, sel->pad);
-		break;
+		sel->r = to_imx471(sd)->mode->crop;
+		return 0;
 
 	case V4L2_SEL_TGT_NATIVE_SIZE:
 		sel->r.top = 0;
@@ -501,11 +562,6 @@ static int imx471_init_state(struct v4l2_subdev *sd,
 {
 	struct v4l2_subdev_format fmt = {
 		.which = V4L2_SUBDEV_FORMAT_TRY,
-		.format = {
-			.code = MEDIA_BUS_FMT_SRGGB10_1X10,
-			.width = imx471_modes[0].width,
-			.height = imx471_modes[0].height,
-		},
 	};
 
 	return imx471_set_pad_format(sd, sd_state, &fmt);
@@ -664,8 +720,7 @@ static int imx471_enable_stream(struct v4l2_subdev *sd,
 				u32 pad, u64 streams_mask)
 {
 	struct imx471 *sensor = to_imx471(sd);
-	const struct imx471_mode *mode;
-	struct v4l2_mbus_framefmt *fmt;
+	const struct imx471_mode *mode = sensor->mode;
 	int ret;
 
 	ret = pm_runtime_resume_and_get(sensor->dev);
@@ -676,20 +731,18 @@ static int imx471_enable_stream(struct v4l2_subdev *sd,
 	if (ret)
 		goto error_powerdown;
 
-	ret = cci_multi_reg_write(sensor->regmap, imx471_global_regs,
-				  ARRAY_SIZE(imx471_global_regs), NULL);
-	if (ret) {
-		dev_err(sensor->dev, "failed to set global settings: %d\n",
-			ret);
-		goto error_powerdown;
+	if (mode->default_mode_regs) {
+		ret = cci_multi_reg_write(sensor->regmap, imx471_global_regs,
+					  ARRAY_SIZE(imx471_global_regs), NULL);
+		if (ret)
+			goto error_powerdown;
+
+		ret = cci_multi_reg_write(sensor->regmap, mode->default_mode_regs,
+					  mode->default_mode_regs_length, NULL);
+	} else {
+		ret = imx471_write_guacamole_firmware(sensor);
 	}
 
-	fmt = v4l2_subdev_state_get_format(state, 0);
-	mode = v4l2_find_nearest_size(imx471_modes, ARRAY_SIZE(imx471_modes),
-				      width, height, fmt->width, fmt->height);
-
-	ret = cci_multi_reg_write(sensor->regmap, mode->default_mode_regs,
-				  mode->default_mode_regs_length, NULL);
 	if (ret) {
 		dev_err(sensor->dev, "failed to set mode: %d\n", ret);
 		goto error_powerdown;
@@ -715,7 +768,7 @@ static int imx471_enable_stream(struct v4l2_subdev *sd,
 	return ret;
 
 error_powerdown:
-	pm_runtime_put(sensor->dev);
+	pm_runtime_put_sync_suspend(sensor->dev);
 
 	return ret;
 }
@@ -729,12 +782,15 @@ static int imx471_disable_stream(struct v4l2_subdev *sd,
 
 	ret = cci_write(sensor->regmap, IMX471_REG_MODE_SELECT,
 			IMX471_MODE_STANDBY, NULL);
-	pm_runtime_put(sensor->dev);
 
-	if (ret)
+	if (ret) {
 		dev_err(sensor->dev,
 			"failed to disable stream with return value: %d\n",
 			ret);
+		pm_runtime_put_sync_suspend(sensor->dev);
+	} else {
+		pm_runtime_put(sensor->dev);
+	}
 
 	__v4l2_ctrl_grab(sensor->vflip, false);
 	__v4l2_ctrl_grab(sensor->hflip, false);
@@ -767,12 +823,12 @@ static const struct v4l2_subdev_internal_ops imx471_internal_ops = {
 
 static int imx471_init_controls(struct imx471 *sensor)
 {
-	const struct imx471_mode *mode = &imx471_modes[0];
+	const struct imx471_mode *mode = sensor->mode;
 	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *ctrl_hdlr;
 	struct v4l2_ctrl *link_freq;
 	s64 exposure_max, hblank;
-	u64 pixel_rate;
+	u64 pixel_rate = mode->pixel_rate;
 	int ret;
 
 	ret = v4l2_fwnode_device_parse(sensor->dev, &props);
@@ -788,13 +844,8 @@ static int imx471_init_controls(struct imx471 *sensor)
 
 	link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr,
 					   &imx471_ctrl_ops,
-					   V4L2_CID_LINK_FREQ,
-					   ARRAY_SIZE(link_freq_menu_items) - 1,
-					   0,
-					   link_freq_menu_items);
-
-	/* pixel_rate = link_freq * 2 * nr_of_lanes / bits_per_sample */
-	pixel_rate = div_u64(IMX471_LINK_FREQ_DEFAULT * 2 * 4, 10);
+					   V4L2_CID_LINK_FREQ, 0, 0,
+					   &mode->link_freq);
 
 	v4l2_ctrl_new_std(ctrl_hdlr, &imx471_ctrl_ops,
 			  V4L2_CID_PIXEL_RATE, pixel_rate,
@@ -897,8 +948,7 @@ static int imx471_check_hwcfg(struct imx471 *sensor)
 
 	ret = v4l2_link_freq_to_bitmap(sensor->dev, bus_cfg.link_frequencies,
 				       bus_cfg.nr_of_link_frequencies,
-				       link_freq_menu_items,
-				       ARRAY_SIZE(link_freq_menu_items),
+				       &sensor->mode->link_freq, 1,
 				       &link_freq_bitmap);
 
 done_endpoint_free:
@@ -918,6 +968,9 @@ static int imx471_probe(struct i2c_client *client)
 				     "failed to allocate memory\n");
 
 	sensor->dev = &client->dev;
+	sensor->mode = device_get_match_data(sensor->dev);
+	if (!sensor->mode)
+		sensor->mode = &imx471_default_mode;
 
 	ret = imx471_check_hwcfg(sensor);
 	if (ret)
@@ -935,8 +988,7 @@ static int imx471_probe(struct i2c_client *client)
 		return dev_err_probe(sensor->dev, PTR_ERR(sensor->reset_gpio),
 				     "failed to get reset gpio\n");
 
-	if (of_device_is_compatible(dev_of_node(sensor->dev),
-				    "oneplus,guacamole-imx471")) {
+	if (sensor->mode == &imx471_guacamole_mode) {
 		if (!sensor->reset_gpio)
 			return dev_err_probe(sensor->dev, -EINVAL,
 					     "reset GPIO is required\n");
@@ -1056,11 +1108,12 @@ static const struct acpi_device_id imx471_acpi_ids[] __maybe_unused = {
 MODULE_DEVICE_TABLE(acpi, imx471_acpi_ids);
 
 static const struct of_device_id imx471_of_match[] = {
-	{ .compatible = "oneplus,guacamole-imx471" },
+	{ .compatible = "oneplus,guacamole-imx471", .data = &imx471_guacamole_mode },
 	{ .compatible = "sony,imx471" },
 	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, imx471_of_match);
+MODULE_FIRMWARE(IMX471_GUACAMOLE_FW);
 
 static struct i2c_driver imx471_i2c_driver = {
 	.driver = {

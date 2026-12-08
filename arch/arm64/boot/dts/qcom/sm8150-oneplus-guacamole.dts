@@ -73,6 +73,7 @@
 			reg = <0 0x9c000000 0 0x02400000>;
 			no-map;
 		};
+				link-frequencies = /bits/ 64 <250000000>;
 	};
 };
 
