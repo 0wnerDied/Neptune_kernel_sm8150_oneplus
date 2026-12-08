@@ -4,7 +4,7 @@
 // Copyright (c) 2017 Samsung Electronics Co., Ltd.
 // Copyright (c) 2017 Andi Shyti <andi@etezian.org>
 
-#include <linux/unaligned.h>
+#include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/input/mt.h>
@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/unaligned.h>
 
 /* commands */
 #define S6SY761_SENSE_ON		0x10
@@ -29,11 +30,13 @@
 #define S6SY761_APPLICATION_MODE	0xe4
 
 /* events */
+#define S6SY761_EVENT_ERROR		0x01
 #define S6SY761_EVENT_INFO		0x02
 #define S6SY761_EVENT_VENDOR_INFO	0x07
 
 /* info */
 #define S6SY761_INFO_BOOT_COMPLETE	0x00
+#define S6SY761_ERROR_QUEUE_FULL	0x01
 
 /* firmware status */
 #define S6SY761_FW_OK			0x80
@@ -65,6 +68,7 @@
 #define S6SY761_MASK_TOUCH_STATE	0xc0 /* byte 0 */
 #define S6SY761_MASK_TID		0x3c
 #define S6SY761_MASK_EID		0x03
+#define S6SY761_MASK_STATUS_TYPE	GENMASK(5, 2)
 #define S6SY761_MASK_X			0xf0 /* byte 3 */
 #define S6SY761_MASK_Y			0x0f
 #define S6SY761_MASK_Z			0x3f /* byte 6 */
@@ -196,6 +200,18 @@ static void s6sy761_handle_coordinates(struct s6sy761_data *sdata, u8 *event)
 	}
 }
 
+static void s6sy761_release_contacts(struct s6sy761_data *sdata)
+{
+	struct input_dev *input = sdata->input;
+
+	for (int i = 0; i < input->mt->num_slots; i++) {
+		input_mt_slot(input, i);
+		input_mt_report_slot_state(input, MT_TOOL_FINGER, false);
+	}
+	input_mt_sync_frame(input);
+	input_sync(input);
+}
+
 static void s6sy761_handle_events(struct s6sy761_data *sdata, u8 n_events)
 {
 	int i;
@@ -214,6 +230,10 @@ static void s6sy761_handle_events(struct s6sy761_data *sdata, u8 n_events)
 			break;
 
 		case S6SY761_EVENT_ID_STATUS:
+			if (FIELD_GET(S6SY761_MASK_STATUS_TYPE, event[0]) ==
+			    S6SY761_EVENT_ERROR &&
+			    event[1] == S6SY761_ERROR_QUEUE_FULL)
+				s6sy761_release_contacts(sdata);
 			break;
 
 		default:
@@ -311,7 +331,7 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
 	if (ret < 0)
 		return ret;
 
-	event = (buffer[0] >> 2) & 0xf;
+	event = FIELD_GET(S6SY761_MASK_STATUS_TYPE, buffer[0]);
 
 	if ((event != S6SY761_EVENT_INFO &&
 	     event != S6SY761_EVENT_VENDOR_INFO) ||
@@ -495,6 +515,7 @@ static int s6sy761_suspend(struct device *dev)
 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
 
 	s6sy761_power_off(sdata);
+	s6sy761_release_contacts(sdata);
 
 	return 0;
 }
