@@ -2291,6 +2291,24 @@ int bq27541_read_remaining_charge(struct power_supply *psy,
 }
 EXPORT_SYMBOL_GPL(bq27541_read_remaining_charge);
 
+static void bq27541_sample_bus(struct bq27xxx_device_info *di,
+			       struct bq27541_bus_lease *lease,
+			       const struct power_supply_desc *desc)
+{
+	unsigned int i;
+
+	/* Readers and polling stay excluded by di->lock during the grant. */
+	di->bus_lease = NULL;
+	bq27xxx_battery_update_unlocked(di);
+	lease->remaining_charge.error =
+		bq27541_read_charge_unlocked(di, &lease->remaining_charge.value);
+	for (i = 0; i < desc->num_properties; i++)
+		lease->samples[i].error = bq27xxx_battery_read_property(di,
+						desc->properties[i], &lease->samples[i].value);
+	di->bus_lease = lease;
+	cancel_delayed_work(&di->work);
+}
+
 /**
  * bq27541_hold_bus() - quiesce AP transfers before an external MCU takes over
  * @psy: BQ27541 supply linked as a supplier of @owner
@@ -2303,7 +2321,6 @@ int bq27541_hold_bus(struct power_supply *psy, struct device *owner)
 {
 	struct bq27xxx_device_info *di;
 	struct bq27541_bus_lease *lease;
-	unsigned int i;
 
 	if (!psy || !owner || psy->desc->get_property != bq27xxx_battery_get_property)
 		return -EINVAL;
@@ -2321,20 +2338,32 @@ int bq27541_hold_bus(struct power_supply *psy, struct device *owner)
 	if (!lease)
 		return -ENOMEM;
 	lease->owner = owner;
-	bq27xxx_battery_update_unlocked(di);
-	lease->remaining_charge.error =
-		bq27541_read_charge_unlocked(di, &lease->remaining_charge.value);
-	for (i = 0; i < psy->desc->num_properties; i++)
-		lease->samples[i].error = bq27xxx_battery_read_property(di,
-						psy->desc->properties[i],
-						&lease->samples[i].value);
-	di->bus_lease = lease;
-	cancel_delayed_work(&di->work);
+	bq27541_sample_bus(di, lease, psy->desc);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(bq27541_hold_bus);
 
-void bq27541_release_bus(struct power_supply *psy, struct device *owner)
+int bq27541_refresh_bus(struct power_supply *psy, struct device *owner)
+{
+	struct bq27xxx_device_info *di;
+
+	if (!psy || !owner || psy->desc->get_property != bq27xxx_battery_get_property)
+		return -EINVAL;
+	di = power_supply_get_drvdata(psy);
+	guard(mutex)(&di->lock);
+	if (di->removed)
+		return -ENODEV;
+	if (!di->bus_lease || di->bus_lease->owner != owner)
+		return -EPERM;
+
+	bq27541_sample_bus(di, di->bus_lease, psy->desc);
+	power_supply_changed(psy);
+	return min(di->cache.flags, 0);
+}
+EXPORT_SYMBOL_GPL(bq27541_refresh_bus);
+
+void bq27541_release_bus(struct power_supply *psy, struct device *owner,
+			 enum bq27541_bus_release release)
 {
 	struct bq27xxx_device_info *di;
 
@@ -2345,6 +2374,10 @@ void bq27541_release_bus(struct power_supply *psy, struct device *owner)
 	guard(mutex)(&di->lock);
 	if (!di->bus_lease || di->bus_lease->owner != owner)
 		return;
+	if (release == BQ27541_BUS_KEEP_CACHED) {
+		di->bus_lease->owner = NULL;
+		return;
+	}
 
 	kfree(di->bus_lease);
 	di->bus_lease = NULL;

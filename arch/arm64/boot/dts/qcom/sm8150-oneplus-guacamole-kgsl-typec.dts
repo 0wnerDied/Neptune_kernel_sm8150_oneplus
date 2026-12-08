@@ -8,6 +8,8 @@
 
 &dash_mcu {
 	oneplus,smb5-input = <&guacamole_charger>;
+	io-channels = <&usb_connector_therm>;
+	io-channel-names = "usb-connector";
 };
 
 &i2c4 {

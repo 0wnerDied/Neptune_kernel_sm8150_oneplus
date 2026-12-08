@@ -8,6 +8,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/kref.h>
@@ -40,8 +41,15 @@
 #define DASH_NOTIFY_FIRMWARE_UPDATE	_IO(0xff, 1)
 #define DASH_NOTIFY_FAST_PRESENT	_IOW(0xff, 2, int)
 #define DASH_NOTIFY_FAST_ABSENT		_IOW(0xff, 3, int)
+#define DASH_NOTIFY_FULL		_IOW(0xff, 4, int)
+#define DASH_NOTIFY_TEMP_OVER		_IOW(0xff, 7, int)
+#define DASH_NOTIFY_ADAPTER_FW_UPDATE	_IOW(0xff, 8, int)
+#define DASH_NOTIFY_BTB_TEMP_OVER	_IOW(0xff, 9, int)
 #define DASH_NOTIFY_ALLOW_READING_IIC	_IOW(0xff, 10, int)
+#define DASH_NOTIFY_UNDEFINED_CMD	_IO(0xff, 11)
+#define DASH_NOTIFY_INVALID_DATA_CMD	_IO(0xff, 12)
 #define DASH_NOTIFY_REQUEST_IRQ		_IO(0xff, 13)
+#define DASH_NOTIFY_UPDATE_DASH_PRESENT	_IOW(0xff, 14, int)
 #define DASH_MCU_RX_SETTLE_US		25000
 #define DASH_GAUGE_WATCHDOG_MS		15000
 #define DASH_INPUT_RECHECK_MS		500
@@ -55,11 +63,33 @@
 #define DASH_MIN_VOLTAGE_UV		3450000
 #define DASH_MIN_TEMP_DECIC		125
 #define DASH_MAX_TEMP_DECIC		430
+#define DASH_BATTERY_OVP_UV		4500000
+#define DASH_CONN_MIN_MC		(-40000)
+#define DASH_CONN_CRITICAL_MC		60000
+#define DASH_CONN_HOT_MC		45000
+#define DASH_CONN_CHECK_MC		40000
+#define DASH_CONN_BASE_MC		20000
+#define DASH_CONN_DELTA_MC		15000
+#define DASH_CONN_RISE_MC		3000
+#define DASH_CONN_RISE_WINDOW_MS	1500
+#define DASH_CONN_CHECK_MS		300
+#define DASH_CONN_HOT_CHECK_MS		100
 
 enum dash_mcu_event {
 	DASH_MCU_FAST_PRESENT = 0x52,
 	DASH_MCU_FAST_ABSENT = 0x54,
 	DASH_MCU_GAUGE_READY = 0x58,
+	DASH_MCU_BAD_CONNECTED = 0x59,
+	DASH_MCU_FULL = 0x5a,
+	DASH_MCU_ADAPTER_UPDATE = 0x5b,
+	DASH_MCU_TEMP_OVER = 0x5c,
+	DASH_MCU_BTB_TEMP_OVER = 0x5d,
+};
+
+/* Two reply bits followed by the zero device bit for BQ27541. */
+enum dash_mcu_reply {
+	DASH_MCU_ALLOW = 0x4,
+	DASH_MCU_REJECT = 0x6,
 };
 
 enum dash_irq_state {
@@ -72,6 +102,7 @@ enum dash_irq_state {
 enum dash_route {
 	DASH_ROUTE_NORMAL,
 	DASH_ROUTE_MCU,
+	DASH_ROUTE_CHARGING,
 	DASH_ROUTE_RESTORE,
 	DASH_ROUTE_TRIED,
 };
@@ -99,6 +130,9 @@ struct oneplus_dash {
 	struct pinctrl_state *tx_pins;
 	struct power_supply *gauge;
 	struct power_supply *input_supply;
+	struct iio_channel *connector_therm;
+	unsigned long connector_deadline;
+	int connector_start_temp;
 	struct notifier_block input_nb;
 	struct delayed_work route_work;
 	unsigned long route_deadline;
@@ -120,6 +154,7 @@ struct oneplus_dash {
 	bool firmware_seen;
 	bool running;
 	bool removed;
+	bool gauge_held;
 };
 
 static int dash_reset(struct oneplus_dash *dash, bool application)
@@ -212,20 +247,22 @@ static void dash_put(void *data)
 
 static bool dash_holds_route(struct oneplus_dash *dash)
 {
-	return dash->route == DASH_ROUTE_MCU || dash->route == DASH_ROUTE_RESTORE;
+	return dash->route == DASH_ROUTE_MCU || dash->route == DASH_ROUTE_CHARGING ||
+	       dash->route == DASH_ROUTE_RESTORE;
 }
 
-static void dash_release_gauge(struct oneplus_dash *dash)
+static void dash_release_gauge(struct oneplus_dash *dash, enum bq27541_bus_release release)
 {
-	if (!dash->gauge_file)
+	if (!dash->gauge_held)
 		return;
 
 	cancel_delayed_work(&dash->gauge_watchdog);
 	if (dash->input_supply && !dash_holds_route(dash))
 		qcom_smb5_release_dash_input(dash->input_supply, dash->misc.parent,
 					    QCOM_SMB5_DASH_RESTORE_LIMIT);
-	bq27541_release_bus(dash->gauge, dash->misc.parent);
+	bq27541_release_bus(dash->gauge, dash->misc.parent, release);
 	dash->gauge_file = NULL;
+	dash->gauge_held = false;
 	if (!dash_holds_route(dash))
 		__pm_relax(dash->gauge_ws);
 }
@@ -244,7 +281,7 @@ static void dash_gauge_watchdog(struct work_struct *work)
 	    (dash->input_supply &&
 	     qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent))) {
 		dash->event = (struct dash_event){};
-		dash_release_gauge(dash);
+		dash_release_gauge(dash, BQ27541_BUS_RETURN);
 		return;
 	}
 	if (dash->input_supply)
@@ -275,7 +312,7 @@ static int dash_release(struct inode *inode, struct file *file)
 		if (dash->event.file == file)
 			dash->event = (struct dash_event){};
 		if (dash->gauge_file == file)
-			dash_release_gauge(dash);
+			dash_release_gauge(dash, BQ27541_BUS_RETURN);
 	}
 	dash_put(dash);
 	return 0;
@@ -347,13 +384,13 @@ static int dash_start_application(struct oneplus_dash *dash)
 	if (ret)
 		return ret;
 	dash->event = (struct dash_event){};
-	dash_release_gauge(dash);
+	dash_release_gauge(dash, BQ27541_BUS_RETURN);
 	dash->running = true;
 	dash_arm_irq(dash);
 	return 0;
 }
 
-static int dash_check_battery(struct oneplus_dash *dash)
+static int dash_check_battery(struct oneplus_dash *dash, bool admission)
 {
 	union power_supply_propval temp, capacity, voltage;
 	int ret;
@@ -361,19 +398,58 @@ static int dash_check_battery(struct oneplus_dash *dash)
 	ret = power_supply_get_property(dash->gauge, POWER_SUPPLY_PROP_TEMP, &temp);
 	if (ret)
 		return ret;
-	ret = power_supply_get_property(dash->gauge, POWER_SUPPLY_PROP_CAPACITY,
-					&capacity);
-	if (ret)
-		return ret;
 	ret = power_supply_get_property(dash->gauge, POWER_SUPPLY_PROP_VOLTAGE_NOW,
 					&voltage);
 	if (ret)
 		return ret;
 	if (temp.intval < DASH_MIN_TEMP_DECIC || temp.intval > DASH_MAX_TEMP_DECIC ||
-	    capacity.intval < DASH_SOC_MIN || capacity.intval > DASH_SOC_MAX ||
+	    voltage.intval <= 0 || voltage.intval > DASH_BATTERY_OVP_UV)
+		return -ERANGE;
+	if (!admission)
+		return 0;
+	ret = power_supply_get_property(dash->gauge, POWER_SUPPLY_PROP_CAPACITY, &capacity);
+	if (ret)
+		return ret;
+	if (capacity.intval < DASH_SOC_MIN || capacity.intval > DASH_SOC_MAX ||
 	    (voltage.intval < DASH_MIN_VOLTAGE_UV &&
 	     capacity.intval < DASH_SOC_MIN_AT_LOW_VOLTAGE))
 		return -ERANGE;
+	return 0;
+}
+
+static int dash_check_connector(struct oneplus_dash *dash, unsigned long *delay)
+{
+	union power_supply_propval batt;
+	int connector, delta, ret;
+
+	if (!dash->connector_therm)
+		return -EOPNOTSUPP;
+	ret = iio_read_channel_processed(dash->connector_therm, &connector);
+	if (ret)
+		return ret;
+	ret = power_supply_get_property(dash->gauge, POWER_SUPPLY_PROP_TEMP, &batt);
+	if (ret)
+		return ret;
+	delta = connector - batt.intval * 100;
+	if (connector <= DASH_CONN_MIN_MC || connector >= DASH_CONN_CRITICAL_MC ||
+	    (connector >= DASH_CONN_HOT_MC && delta >= DASH_CONN_DELTA_MC))
+		return -ERANGE;
+	if (connector >= DASH_CONN_CHECK_MC ||
+	    (connector >= DASH_CONN_BASE_MC && delta >= DASH_CONN_DELTA_MC)) {
+		if (dash->connector_deadline && time_before_eq(jiffies, dash->connector_deadline)) {
+			if (connector - dash->connector_start_temp >= DASH_CONN_RISE_MC)
+				return -ERANGE;
+		} else {
+			dash->connector_start_temp = connector;
+			dash->connector_deadline = jiffies +
+				msecs_to_jiffies(DASH_CONN_RISE_WINDOW_MS);
+		}
+	} else {
+		dash->connector_deadline = 0;
+	}
+	if (delay)
+		*delay = msecs_to_jiffies(connector >= DASH_CONN_HOT_MC ?
+					 DASH_CONN_HOT_CHECK_MS : DASH_CONN_CHECK_MS);
 	return 0;
 }
 
@@ -385,13 +461,13 @@ static int dash_prepare_gauge(struct oneplus_dash *dash, struct file *file)
 		return -ENODATA;
 	if (!dash->gauge || !dash->tx_pins)
 		return -EOPNOTSUPP;
-	if (dash->gauge_file)
+	if (dash->gauge_held)
 		return -EBUSY;
 
 	ret = bq27541_hold_bus(dash->gauge, dash->misc.parent);
 	if (ret)
 		return ret;
-	ret = dash_check_battery(dash);
+	ret = dash_check_battery(dash, true);
 	if (ret)
 		goto release;
 	if (dash->input_supply) {
@@ -404,6 +480,7 @@ static int dash_prepare_gauge(struct oneplus_dash *dash, struct file *file)
 	}
 
 	dash->gauge_file = file;
+	dash->gauge_held = true;
 	__pm_stay_awake(dash->gauge_ws);
 	if (dash_holds_route(dash))
 		return 0;
@@ -414,7 +491,7 @@ static int dash_prepare_gauge(struct oneplus_dash *dash, struct file *file)
 	return 0;
 
 release:
-	bq27541_release_bus(dash->gauge, dash->misc.parent);
+	bq27541_release_bus(dash->gauge, dash->misc.parent, BQ27541_BUS_RETURN);
 	return ret;
 }
 
@@ -446,32 +523,46 @@ static int dash_set_usb_switches(struct oneplus_dash *dash, bool enable)
 
 static int dash_restore_route(struct oneplus_dash *dash, bool restart)
 {
-	int ret, switch_ret;
+	int reset_ret, ret, switch_ret;
 
 	dash->route = DASH_ROUTE_RESTORE;
 	dash->running = false;
 	dash_mask_irq(dash);
 	atomic_set(&dash->irq_state, DASH_IRQ_RESYNC);
-	ret = gpiod_set_value_cansleep(dash->reset, 1);
+	reset_ret = gpiod_set_value_cansleep(dash->reset, 1);
+	if (!reset_ret) {
+		reset_ret = gpiod_get_value_cansleep(dash->reset);
+		reset_ret = reset_ret == 1 ? 0 : (reset_ret ?: -EIO);
+	}
 	/* Disconnect the MCU even if reset assertion fails. */
 	switch_ret = dash_set_usb_switches(dash, false);
-	ret = ret ?: switch_ret;
+	ret = reset_ret ?: switch_ret;
 	if (!ret && restart) {
 		ret = dash_restore_rx(dash);
 		if (!ret)
 			ret = dash_start_application(dash);
 	}
+	if (!restart && !reset_ret)
+		usleep_range(10000, 11000);
+	if (!ret)
+		ret = qcom_smb5_release_dash_input(dash->input_supply, dash->misc.parent,
+						  QCOM_SMB5_DASH_RESTORE_LIMIT);
 	if (ret && restart) {
+		dash->running = false;
+		dash_mask_irq(dash);
+		atomic_set(&dash->irq_state, DASH_IRQ_RESYNC);
 		dev_err_ratelimited(dash->misc.parent, "USB route recovery: %pe\n", ERR_PTR(ret));
 		mod_delayed_work(system_percpu_wq, &dash->route_work,
 				 msecs_to_jiffies(DASH_INPUT_RECHECK_MS));
 		return ret;
 	}
 
-	dash_release_gauge(dash);
+	if (ret)
+		qcom_smb5_release_dash_input(dash->input_supply, dash->misc.parent,
+					    QCOM_SMB5_DASH_KEEP_LIMIT);
+	dash_release_gauge(dash, reset_ret ? BQ27541_BUS_KEEP_CACHED : BQ27541_BUS_RETURN);
 	dash->route = DASH_ROUTE_TRIED;
-	qcom_smb5_release_dash_input(dash->input_supply, dash->misc.parent,
-				    ret ? QCOM_SMB5_DASH_KEEP_LIMIT : QCOM_SMB5_DASH_RESTORE_LIMIT);
+	dash->connector_deadline = 0;
 	__pm_relax(dash->gauge_ws);
 	if (restart)
 		mod_delayed_work(system_percpu_wq, &dash->route_work, 0);
@@ -545,7 +636,7 @@ static void dash_route_work(struct work_struct *work)
 	struct oneplus_dash *dash = container_of(to_delayed_work(work),
 					       struct oneplus_dash, route_work);
 	union power_supply_propval present;
-	unsigned long now;
+	unsigned long now, delay = msecs_to_jiffies(DASH_INPUT_RECHECK_MS);
 	int ret;
 
 	guard(mutex)(&dash->lock);
@@ -555,12 +646,12 @@ static void dash_route_work(struct work_struct *work)
 		now = jiffies;
 		if (dash->route == DASH_ROUTE_RESTORE ||
 		    time_after_eq(now, dash->route_deadline) ||
-		    qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent))
+		    qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent) ||
+		    (dash->route == DASH_ROUTE_CHARGING && dash_check_connector(dash, &delay)))
 			dash_restore_route(dash, true);
 		else
 			mod_delayed_work(system_percpu_wq, &dash->route_work,
-					 min(dash->route_deadline - now,
-					     msecs_to_jiffies(DASH_INPUT_RECHECK_MS)));
+					 min(dash->route_deadline - now, delay));
 		return;
 	}
 	if (!dash->running)
@@ -572,7 +663,7 @@ static void dash_route_work(struct work_struct *work)
 		dash->route = DASH_ROUTE_NORMAL;
 	else if (dash->route == DASH_ROUTE_NORMAL &&
 		 atomic_read(&dash->irq_state) == DASH_IRQ_ARMED &&
-		 !dash_check_battery(dash))
+		 !dash_check_battery(dash, true))
 		dash_route_to_mcu(dash);
 }
 
@@ -600,11 +691,9 @@ static void dash_unregister_input_notifier(void *data)
 	power_supply_unreg_notifier(data);
 }
 
-static int dash_reject_fast_charge(struct oneplus_dash *dash,
-				   enum dash_mcu_event event)
+static int dash_reply(struct oneplus_dash *dash, enum dash_mcu_event event,
+		      enum dash_mcu_reply reply)
 {
-	/* The two rejection bits are followed by the BQ27541 device bit. */
-	static const u8 reply[] = { 1, 1, 0 };
 	int i, ret, restore_ret;
 
 	if (dash->event.code != event)
@@ -621,8 +710,8 @@ static int dash_reject_fast_charge(struct oneplus_dash *dash,
 	if (ret)
 		goto restore;
 
-	for (i = 0; i < ARRAY_SIZE(reply); i++) {
-		ret = gpiod_set_value_cansleep(dash->data, reply[i]);
+	for (i = 2; i >= 0; i--) {
+		ret = gpiod_set_value_cansleep(dash->data, !!(reply & BIT(i)));
 		if (ret)
 			break;
 		ret = gpiod_set_value_cansleep(dash->clock, 0);
@@ -641,15 +730,101 @@ restore:
 		return ret ?: restore_ret;
 	dash->event = (struct dash_event){};
 	atomic_set(&dash->irq_state, DASH_IRQ_MASKED);
-	if (dash_holds_route(dash))
-		return dash_restore_route(dash, true);
 	return 0;
+}
+
+static int dash_reject_fast_charge(struct oneplus_dash *dash, enum dash_mcu_event event)
+{
+	int ret;
+
+	ret = dash_reply(dash, event, DASH_MCU_REJECT);
+	if (!ret && dash_holds_route(dash))
+		ret = dash_restore_route(dash, true);
+	return ret;
+}
+
+static void dash_refresh_deadline(struct oneplus_dash *dash, unsigned long delay)
+{
+	dash->route_deadline = jiffies + msecs_to_jiffies(DASH_GAUGE_WATCHDOG_MS);
+	mod_delayed_work(system_percpu_wq, &dash->route_work, delay);
+}
+
+static int dash_allow_fast_charge(struct oneplus_dash *dash, struct file *file)
+{
+	unsigned long delay;
+	int ret;
+
+	if (dash->event.code != DASH_MCU_FAST_PRESENT)
+		return -ENODATA;
+	if (dash->route != DASH_ROUTE_MCU || !dash->connector_therm)
+		return -EOPNOTSUPP;
+	if (dash->gauge_file != file)
+		return -EPERM;
+	if (time_after_eq(jiffies, dash->route_deadline))
+		return -ETIMEDOUT;
+	ret = dash_check_connector(dash, &delay);
+	if (ret)
+		return ret;
+	ret = qcom_smb5_start_dash_charge(dash->input_supply, dash->misc.parent);
+	if (ret)
+		return ret;
+	ret = dash_check_connector(dash, &delay);
+	if (ret)
+		return ret;
+	dash->route = DASH_ROUTE_CHARGING;
+	dash->gauge_file = NULL;
+	ret = dash_reply(dash, DASH_MCU_FAST_PRESENT, DASH_MCU_ALLOW);
+	if (!ret)
+		dash_refresh_deadline(dash, delay);
+	return ret;
+}
+
+static int dash_gauge_grant(struct oneplus_dash *dash)
+{
+	unsigned long delay;
+	int ret, restore_ret;
+
+	if (dash->event.code != DASH_MCU_GAUGE_READY)
+		return -ENODATA;
+	if (dash->route != DASH_ROUTE_CHARGING) {
+		ret = -EOPNOTSUPP;
+		goto restore;
+	}
+	if (time_after_eq(jiffies, dash->route_deadline)) {
+		ret = -ETIMEDOUT;
+		goto restore;
+	}
+	ret = qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent);
+	if (ret)
+		goto restore;
+	ret = bq27541_refresh_bus(dash->gauge, dash->misc.parent);
+	if (ret)
+		goto restore;
+	ret = dash_check_battery(dash, false);
+	if (ret)
+		goto restore;
+	ret = dash_check_connector(dash, &delay);
+	if (ret)
+		goto restore;
+	ret = qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent);
+	if (ret)
+		goto restore;
+	ret = dash_reply(dash, DASH_MCU_GAUGE_READY, DASH_MCU_ALLOW);
+	if (ret)
+		goto restore;
+	qcom_smb5_dash_charge_sampled(dash->input_supply, dash->misc.parent);
+	dash_refresh_deadline(dash, delay);
+	return 0;
+
+restore:
+	restore_ret = dash_resync_mcu(dash);
+	return restore_ret ?: ret;
 }
 
 static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct oneplus_dash *dash = file->private_data;
-	int ret;
+	int ret, err;
 
 	guard(mutex)(&dash->lock);
 	if (dash->removed)
@@ -671,24 +846,63 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			return dash_prepare_gauge(dash, file);
 		if (arg != cmd + 2 && arg != cmd + 3)
 			return -EINVAL;
+		err = 0;
+		if (arg == cmd + 3) {
+			err = dash_allow_fast_charge(dash, file);
+			if (!err)
+				return 0;
+			if (dash->route == DASH_ROUTE_CHARGING) {
+				ret = dash_resync_mcu(dash);
+				return ret ?: err;
+			}
+		}
 		ret = dash_reject_fast_charge(dash, DASH_MCU_FAST_PRESENT);
 		if (ret)
 			return ret;
-		dash_release_gauge(dash);
-		return arg == cmd + 3 ? -EOPNOTSUPP : 0;
+		dash_release_gauge(dash, BQ27541_BUS_RETURN);
+		return err;
 	case DASH_NOTIFY_FAST_ABSENT:
 		if (arg == cmd + 2)
-			return -EOPNOTSUPP;
+			return 0;
 		if (arg != cmd + 1)
 			return -EINVAL;
 		return dash_reject_fast_charge(dash, DASH_MCU_FAST_ABSENT);
+	case DASH_NOTIFY_FULL:
+		if (arg == cmd + 2 || arg == cmd + 3)
+			return 0;
+		if (arg != cmd + 1)
+			return -EINVAL;
+		if (dash->event.code != DASH_MCU_FULL && dash->event.code != DASH_MCU_BAD_CONNECTED)
+			return -ENODATA;
+		return dash_resync_mcu(dash);
+	case DASH_NOTIFY_TEMP_OVER:
+		if (arg == cmd + 2)
+			return 0;
+		if (arg != cmd + 1)
+			return -EINVAL;
+		if (dash->event.code != DASH_MCU_TEMP_OVER)
+			return -ENODATA;
+		return dash_resync_mcu(dash);
+	case DASH_NOTIFY_BTB_TEMP_OVER:
+		if (arg != cmd + 1)
+			return -EINVAL;
+		if (dash->event.code != DASH_MCU_BTB_TEMP_OVER)
+			return -ENODATA;
+		return dash_resync_mcu(dash);
+	case DASH_NOTIFY_ADAPTER_FW_UPDATE:
+		if (arg != cmd + 1 && arg != cmd + 2)
+			return -EINVAL;
+		ret = dash->event.code == DASH_MCU_ADAPTER_UPDATE ? dash_resync_mcu(dash) : 0;
+		return ret ?: -EOPNOTSUPP;
 	case DASH_NOTIFY_ALLOW_READING_IIC:
 		if (arg != cmd + 1)
 			return -EINVAL;
-		if (dash->event.code != DASH_MCU_GAUGE_READY)
-			return -ENODATA;
-		ret = dash_resync_mcu(dash);
-		return ret ?: -EOPNOTSUPP;
+		return dash_gauge_grant(dash);
+	case DASH_NOTIFY_UNDEFINED_CMD:
+	case DASH_NOTIFY_INVALID_DATA_CMD:
+		return dash_holds_route(dash) ? dash_resync_mcu(dash) : 0;
+	case DASH_NOTIFY_UPDATE_DASH_PRESENT:
+		return arg == cmd + 1 ? 0 : -EINVAL;
 	case DASH_NOTIFY_REQUEST_IRQ:
 		if (atomic_read(&dash->irq_state) == DASH_IRQ_RESYNC)
 			return dash_resync_mcu(dash);
@@ -704,24 +918,30 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		}
 
 		dash->event = (struct dash_event){};
-		dash_release_gauge(dash);
+		if (dash->route != DASH_ROUTE_CHARGING)
+			dash_release_gauge(dash, BQ27541_BUS_RETURN);
 		if (dash->tx_pins) {
 			ret = dash_restore_rx(dash);
 			if (ret)
-				return ret;
+				goto rearm_failed;
 		}
 		ret = gpiod_set_value_cansleep(dash->clock, 0);
 		if (ret)
-			return ret;
+			goto rearm_failed;
 		usleep_range(10000, 11000);
 		ret = gpiod_set_value_cansleep(dash->clock, 1);
 		if (ret)
-			return ret;
+			goto rearm_failed;
 		dash_arm_irq(dash);
 		return 0;
 	default:
 		return -ENOTTY;
 	}
+
+rearm_failed:
+	if (dash->route == DASH_ROUTE_CHARGING)
+		dash_resync_mcu(dash);
+	return ret;
 }
 
 static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
@@ -788,7 +1008,8 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 
 	switch (frame) {
 	case DASH_MCU_FAST_ABSENT:
-		dash_release_gauge(dash);
+		if (dash->route != DASH_ROUTE_CHARGING)
+			dash_release_gauge(dash, BQ27541_BUS_RETURN);
 		fallthrough;
 	case DASH_MCU_FAST_PRESENT:
 	case DASH_MCU_GAUGE_READY:
@@ -805,6 +1026,8 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 	dash->event = (struct dash_event){ .file = file, .code = frame };
 	ret = sizeof(frame);
 out:
+	if (ret < 0 && dash->route == DASH_ROUTE_CHARGING)
+		dash_resync_mcu(dash);
 	mutex_unlock(&dash->lock);
 	return ret;
 }
@@ -834,6 +1057,7 @@ static int dash_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	struct oneplus_dash *dash;
+	enum iio_chan_type type;
 	int ret, restore_ret;
 
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_I2C_BLOCK))
@@ -885,6 +1109,15 @@ static int dash_probe(struct i2c_client *client)
 		if (!device_link_add(dev, dash->input_supply->dev.parent,
 				     DL_FLAG_AUTOREMOVE_CONSUMER))
 			return -EINVAL;
+	}
+	if (device_property_present(dev, "io-channels")) {
+		dash->connector_therm = devm_iio_channel_get(dev, "usb-connector");
+		if (IS_ERR(dash->connector_therm))
+			return dev_err_probe(dev, PTR_ERR(dash->connector_therm),
+					     "USB thermistor\n");
+		ret = iio_get_channel_type(dash->connector_therm, &type);
+		if (ret || type != IIO_TEMP)
+			return ret ?: -EINVAL;
 	}
 
 	dash->switches = devm_gpiod_get_array(dev, "usb-switch", GPIOD_OUT_LOW);
@@ -969,7 +1202,7 @@ static void dash_stop(struct oneplus_dash *dash)
 		dash->event = (struct dash_event){};
 		if (dash_holds_route(dash) && dash_restore_route(dash, false))
 			dev_err(dash->misc.parent, "failed to restore normal USB route\n");
-		dash_release_gauge(dash);
+		dash_release_gauge(dash, BQ27541_BUS_RETURN);
 		dash_mask_irq(dash);
 	}
 	cancel_delayed_work_sync(&dash->route_work);

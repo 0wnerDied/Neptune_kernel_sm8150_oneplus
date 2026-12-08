@@ -263,6 +263,7 @@
 #define USBIN_LOAD_CFG					0x365
 #define USBIN_OV_CH_LOAD_OPTION_BIT			BIT(7)
 #define ICL_OVERRIDE_AFTER_APSD_BIT			BIT(4)
+#define SMB5_USBIN_COLLAPSE_GF_MASK			GENMASK(1, 0)
 
 #define USBIN_ICL_OPTIONS				0x366
 #define CFG_USB3P0_SEL_BIT				BIT(2)
@@ -406,6 +407,29 @@ struct smb_init_register {
 	u8 val;
 };
 
+/* Disable ordinary charging before applying the vendor Dash collapse profile. */
+static const struct smb_init_register smb5_dash_charge_config[] = {
+	{ CHARGING_ENABLE_CMD, CHARGING_ENABLE_CMD_BIT, 0 },
+	{ USBIN_5V_AICL_THRESHOLD_CFG, GENMASK(1, 0), GENMASK(1, 0) },
+	{ USBIN_CONT_AICL_THRESHOLD_CFG, GENMASK(1, 0), GENMASK(1, 0) },
+	{ USBIN_AICL_OPTIONS_CFG, SUSPEND_ON_COLLAPSE_USBIN_BIT |
+	  USBIN_HV_COLLAPSE_RESPONSE_BIT | USBIN_LV_COLLAPSE_RESPONSE_BIT |
+	  USBIN_AICL_RERUN_EN_BIT, SUSPEND_ON_COLLAPSE_USBIN_BIT |
+	  USBIN_HV_COLLAPSE_RESPONSE_BIT | USBIN_LV_COLLAPSE_RESPONSE_BIT },
+	{ USBIN_LOAD_CFG, SMB5_USBIN_COLLAPSE_GF_MASK, SMB5_USBIN_COLLAPSE_GF_MASK },
+};
+
+enum smb5_charge_state {
+	SMB5_INHIBIT_CHARGE = 0,
+	SMB5_TRICKLE_CHARGE,
+	SMB5_PRE_CHARGE,
+	SMB5_FULLON_CHARGE,
+	SMB5_TAPER_CHARGE,
+	SMB5_TERMINATE_CHARGE,
+	SMB5_PAUSE_CHARGE,
+	SMB5_DISABLE_CHARGE,
+};
+
 struct smb_match_data {
 	const char *name;
 	unsigned int power_path_status;
@@ -422,6 +446,9 @@ struct smb5_dash_icl {
 	unsigned int previous;
 	unsigned int applied;
 	unsigned int retries;
+	u8 charge_saved[ARRAY_SIZE(smb5_dash_charge_config)];
+	unsigned int charge_steps;
+	bool charge_sampled;
 	bool restore_pending;
 	bool source_changed;
 };
@@ -476,6 +503,7 @@ struct smb_chip {
 };
 
 static void smb5_dash_input_changed(struct smb_chip *chip, bool cable_edge);
+static int smb5_get_battery_health(struct smb_chip *chip, int *val);
 
 static DEFINE_MUTEX(smb5_boot_lock);
 static struct smb_chip *smb5_boot_chip;
@@ -1311,6 +1339,69 @@ static int smb5_dash_input_ready(struct smb_chip *chip)
 	return smb5_dash_port_unowned(chip);
 }
 
+static int smb5_dash_check_charge(struct smb_chip *chip)
+{
+	const struct smb_init_register *cfg;
+	int health, ret;
+	unsigned int i, state;
+
+	ret = smb5_get_battery_health(chip, &health);
+	if (ret)
+		return ret;
+	if (health != POWER_SUPPLY_HEALTH_GOOD)
+		return -ERANGE;
+	for (i = 0; i < ARRAY_SIZE(smb5_dash_charge_config); i++) {
+		cfg = &smb5_dash_charge_config[i];
+		ret = regmap_read(chip->regmap, chip->base + cfg->addr, &state);
+		if (ret)
+			return ret;
+		if ((state & cfg->mask) != cfg->val)
+			return -ESTALE;
+	}
+	ret = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_1, &state);
+	if (ret)
+		return ret;
+	return (state & BATTERY_CHARGER_STATUS_MASK) == SMB5_DISABLE_CHARGE ? 0 : -EBUSY;
+}
+
+static int smb5_set_dash_charge_reg(struct smb_chip *chip,
+				   const struct smb_init_register *cfg, u8 val)
+{
+	unsigned int raw;
+	int ret;
+
+	ret = regmap_update_bits(chip->regmap, chip->base + cfg->addr, cfg->mask, val);
+	if (ret)
+		return ret;
+	ret = regmap_read(chip->regmap, chip->base + cfg->addr, &raw);
+	if (ret)
+		return ret;
+	return (raw & cfg->mask) == val ? 0 : -EIO;
+}
+
+static int smb5_restore_dash_charge(struct smb_chip *chip)
+{
+	struct smb5_dash_icl *limit = &chip->dash_icl;
+	const struct smb_init_register *cfg;
+	unsigned int i, raw;
+	int ret;
+
+	while (limit->charge_steps) {
+		i = limit->charge_steps - 1;
+		cfg = &smb5_dash_charge_config[i];
+		ret = regmap_read(chip->regmap, chip->base + cfg->addr, &raw);
+		if (ret)
+			return ret;
+		if ((raw & cfg->mask) == cfg->val && cfg->val != limit->charge_saved[i]) {
+			ret = smb5_set_dash_charge_reg(chip, cfg, limit->charge_saved[i]);
+			if (ret)
+				return ret;
+		}
+		limit->charge_steps--;
+	}
+	return 0;
+}
+
 static void smb5_try_restore_dash_icl(struct smb_chip *chip)
 {
 	struct smb5_dash_icl *limit = &chip->dash_icl;
@@ -1416,7 +1507,7 @@ int qcom_smb5_hold_dash_input(struct power_supply *psy, struct device *owner)
 	limit = &chip->dash_icl;
 
 	guard(mutex)(&chip->dash_icl.lock);
-	if (limit->owner)
+	if (limit->owner || limit->charge_steps)
 		return -EBUSY;
 	smb5_try_restore_dash_icl(chip);
 	if (limit->restore_pending)
@@ -1464,19 +1555,12 @@ int qcom_smb5_hold_dash_input(struct power_supply *psy, struct device *owner)
 }
 EXPORT_SYMBOL_GPL(qcom_smb5_hold_dash_input);
 
-int qcom_smb5_check_dash_input(struct power_supply *psy, struct device *owner)
+static int smb5_dash_check_input(struct smb_chip *chip, struct device *owner)
 {
-	struct smb5_dash_icl *limit;
-	struct smb_chip *chip;
+	struct smb5_dash_icl *limit = &chip->dash_icl;
 	unsigned int raw;
 	int ret;
 
-	if (!psy || !owner || psy->desc != &smb5_usb_desc)
-		return -EINVAL;
-	chip = power_supply_get_drvdata(psy);
-	limit = &chip->dash_icl;
-
-	guard(mutex)(&chip->dash_icl.lock);
 	if (limit->owner != owner || limit->source_changed)
 		return -ESTALE;
 	ret = smb5_dash_input_ready(chip);
@@ -1484,37 +1568,121 @@ int qcom_smb5_check_dash_input(struct power_supply *psy, struct device *owner)
 		ret = smb5_read_icl_config(chip, &raw);
 	if (!ret && raw != limit->applied)
 		ret = -ESTALE;
+	if (!ret && limit->charge_steps)
+		ret = smb5_dash_check_charge(chip);
 	if (ret)
 		limit->source_changed = true;
 	return ret;
 }
+
+int qcom_smb5_check_dash_input(struct power_supply *psy, struct device *owner)
+{
+	struct smb_chip *chip;
+
+	if (!psy || !owner || psy->desc != &smb5_usb_desc)
+		return -EINVAL;
+	chip = power_supply_get_drvdata(psy);
+	guard(mutex)(&chip->dash_icl.lock);
+	return smb5_dash_check_input(chip, owner);
+}
 EXPORT_SYMBOL_GPL(qcom_smb5_check_dash_input);
 
-void qcom_smb5_release_dash_input(struct power_supply *psy, struct device *owner,
-				enum qcom_smb5_dash_input_release release)
+int qcom_smb5_start_dash_charge(struct power_supply *psy, struct device *owner)
 {
+	const struct smb_init_register *cfg;
 	struct smb5_dash_icl *limit;
+	struct smb_chip *chip;
+	unsigned int i, raw, state;
+	int health, ret;
+
+	if (!psy || !owner || psy->desc != &smb5_usb_desc)
+		return -EINVAL;
+	chip = power_supply_get_drvdata(psy);
+	if (!chip->batt_psy)
+		return -EOPNOTSUPP;
+	limit = &chip->dash_icl;
+	guard(mutex)(&limit->lock);
+	if (limit->charge_steps)
+		return -EBUSY;
+	ret = smb5_dash_check_input(chip, owner);
+	if (ret)
+		return ret;
+	ret = smb5_get_battery_health(chip, &health);
+	if (ret)
+		return ret;
+	if (health != POWER_SUPPLY_HEALTH_GOOD)
+		return -ERANGE;
+
+	for (i = 0; i < ARRAY_SIZE(smb5_dash_charge_config); i++) {
+		cfg = &smb5_dash_charge_config[i];
+		ret = regmap_read(chip->regmap, chip->base + cfg->addr, &raw);
+		if (ret)
+			return ret;
+		if (!i && !(raw & CHARGING_ENABLE_CMD_BIT))
+			return -EBUSY;
+		limit->charge_saved[i] = raw & cfg->mask;
+		limit->charge_steps++;
+		ret = smb5_set_dash_charge_reg(chip, cfg, cfg->val);
+		if (ret)
+			return ret;
+	}
+	ret = regmap_read_poll_timeout(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_1,
+				       state, (state & BATTERY_CHARGER_STATUS_MASK) ==
+				       SMB5_DISABLE_CHARGE, 1000, 25000);
+	return ret ?: smb5_dash_check_input(chip, owner);
+}
+EXPORT_SYMBOL_GPL(qcom_smb5_start_dash_charge);
+
+void qcom_smb5_dash_charge_sampled(struct power_supply *psy, struct device *owner)
+{
 	struct smb_chip *chip;
 
 	if (!psy || !owner || psy->desc != &smb5_usb_desc)
 		return;
 	chip = power_supply_get_drvdata(psy);
+	guard(mutex)(&chip->dash_icl.lock);
+	if (chip->dash_icl.owner == owner && chip->dash_icl.charge_steps) {
+		chip->dash_icl.charge_sampled = true;
+		power_supply_changed(chip->batt_psy);
+	}
+}
+EXPORT_SYMBOL_GPL(qcom_smb5_dash_charge_sampled);
+
+int qcom_smb5_release_dash_input(struct power_supply *psy, struct device *owner,
+			       enum qcom_smb5_dash_input_release release)
+{
+	struct smb5_dash_icl *limit;
+	struct smb_chip *chip;
+	int ret;
+
+	if (!psy || !owner || psy->desc != &smb5_usb_desc)
+		return -EINVAL;
+	chip = power_supply_get_drvdata(psy);
 	limit = &chip->dash_icl;
 
 	guard(mutex)(&limit->lock);
 	if (limit->owner != owner)
-		return;
-	limit->owner = NULL;
-	if (release == QCOM_SMB5_DASH_KEEP_LIMIT) {
-		limit->restore_pending = false;
-		return;
+		return -ENOENT;
+	if (limit->charge_sampled) {
+		limit->charge_sampled = false;
+		power_supply_changed(chip->batt_psy);
 	}
+	if (release == QCOM_SMB5_DASH_KEEP_LIMIT) {
+		limit->owner = NULL;
+		limit->restore_pending = false;
+		return 0;
+	}
+	ret = smb5_restore_dash_charge(chip);
+	if (ret)
+		return ret;
+	limit->owner = NULL;
 	smb5_try_restore_dash_icl(chip);
 	if (limit->source_changed && limit->restore_pending) {
 		limit->retries = SMB5_DASH_RESTORE_RETRIES;
 		mod_delayed_work(system_percpu_wq, &limit->restore_work,
 				 msecs_to_jiffies(SMB5_DASH_RESTORE_DELAY_MS));
 	}
+	return 0;
 }
 EXPORT_SYMBOL_GPL(qcom_smb5_release_dash_input);
 
@@ -1633,20 +1801,9 @@ static const enum power_supply_property smb5_battery_properties[] = {
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
 };
 
-/* SMB5 uses a different charge-state encoding from SMB2. */
-enum smb5_charge_state {
-	SMB5_INHIBIT_CHARGE = 0,
-	SMB5_TRICKLE_CHARGE,
-	SMB5_PRE_CHARGE,
-	SMB5_FULLON_CHARGE,
-	SMB5_TAPER_CHARGE,
-	SMB5_TERMINATE_CHARGE,
-	SMB5_PAUSE_CHARGE,
-	SMB5_DISABLE_CHARGE,
-};
-
 static int smb5_get_battery_status(struct smb_chip *chip, int *val)
 {
+	union power_supply_propval status;
 	unsigned int state, reg;
 	int online, ret;
 
@@ -1659,6 +1816,18 @@ static int smb5_get_battery_status(struct smb_chip *chip, int *val)
 	if (ret)
 		return ret;
 	state &= BATTERY_CHARGER_STATUS_MASK;
+	if (online && state == SMB5_DISABLE_CHARGE) {
+		scoped_guard(mutex, &chip->dash_icl.lock) {
+			if (chip->dash_icl.charge_sampled) {
+				ret = power_supply_get_property(chip->fuel_gauge,
+								POWER_SUPPLY_PROP_STATUS, &status);
+				if (ret)
+					return ret;
+				*val = status.intval;
+				return 0;
+			}
+		}
+	}
 
 	if (online) {
 		ret = regmap_read(chip->regmap, chip->base + SMB5_CHARGING_PAUSE_CMD,
