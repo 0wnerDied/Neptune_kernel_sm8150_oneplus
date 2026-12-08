@@ -665,11 +665,20 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 
 	if (link->dynamic && sdm845_is_guacamole_card(card)) {
 		switch (link->id) {
+		case MSM_FRONTEND_DAI_MULTIMEDIA2:
+			rtd->id = 1;
+			break;
 		case MSM_FRONTEND_DAI_MULTIMEDIA5:
 			rtd->id = 13;
 			break;
 		case MSM_FRONTEND_DAI_MULTIMEDIA8:
 			rtd->id = 17;
+			break;
+		case MSM_FRONTEND_DAI_MULTIMEDIA10:
+			rtd->id = 16;
+			break;
+		case MSM_FRONTEND_DAI_MULTIMEDIA16:
+			rtd->id = 33;
 			break;
 		}
 	}

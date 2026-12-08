@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #ifndef __Q6_ASM_H__
 #define __Q6_ASM_H__
+#include <dt-bindings/sound/qcom,q6asm.h>
 #include "q6dsp-common.h"
 
 /* ASM client callback events */
@@ -31,6 +32,7 @@ enum {
 };
 
 #define MAX_SESSIONS	8
+#define Q6ASM_NUM_FRONTENDS	(MSM_FRONTEND_DAI_MULTIMEDIA16 + 1)
 
 struct snd_soc_pcm_runtime;
 int q6asm_legacy_acdb_id(struct snd_soc_pcm_runtime *be, int port_id, int stream);
@@ -127,14 +129,14 @@ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
 		      uint32_t msw_ts, uint32_t lsw_ts, uint32_t wflags);
 int q6asm_open_write(struct audio_client *ac, u32 stream_id,
 		     u32 format, u32 codec_profile,
-		     u16 bits_per_sample, bool is_gapless, bool packed_pcm);
+		     u16 bits_per_sample, bool is_gapless, bool pcm_v4);
 
 int q6asm_open_read(struct audio_client *ac, u32 stream_id,
-		    u32 format, u16 bits_per_sample, bool packed_pcm);
+		    u32 format, u16 bits_per_sample, bool pcm_v4);
 int q6asm_enc_cfg_blk_pcm_format_support(struct audio_client *ac,
 					 u32 stream_id, u32 rate,
 					 u32 channels,
-					 u16 bits_per_sample, bool packed_pcm);
+					 u16 bits_per_sample, bool pcm_v4);
 
 int q6asm_read(struct audio_client *ac, uint32_t stream_id);
 
@@ -142,7 +144,7 @@ int q6asm_media_format_block_multi_ch_pcm(struct audio_client *ac,
 					  u32 stream_id,
 					  u32 rate, u32 channels,
 					  u8 channel_map[PCM_MAX_NUM_CHANNEL],
-					  u16 bits_per_sample, bool packed_pcm);
+					  u16 bits_per_sample, bool pcm_v4);
 int q6asm_stream_media_format_block_flac(struct audio_client *ac,
 					 uint32_t stream_id,
 					 struct q6asm_flac_cfg *cfg);
