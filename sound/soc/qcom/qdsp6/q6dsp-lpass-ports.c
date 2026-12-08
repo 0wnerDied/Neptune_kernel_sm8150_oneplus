@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 // Copyright (c) 2020, Linaro Limited
 
+#include <linux/err.h>
+#include <linux/slab.h>
 #include <sound/pcm.h>
 #include <sound/soc.h>
 #include <sound/pcm_params.h>
@@ -132,7 +134,7 @@
 		.id = did,						\
 	}
 
-static struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
+static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 	{
 		.playback = {
 			.stream_name = "USB Playback",
@@ -682,18 +684,17 @@ int q6dsp_audio_ports_of_xlate_dai_name(struct snd_soc_component *component,
 					const char **dai_name)
 {
 	int id = args->args[0];
-	int ret = -EINVAL;
-	int i;
+	struct snd_soc_dai *dai;
 
-	for (i = 0; i  < ARRAY_SIZE(q6dsp_audio_fe_dais); i++) {
-		if (q6dsp_audio_fe_dais[i].id == id) {
-			*dai_name = q6dsp_audio_fe_dais[i].name;
-			ret = 0;
-			break;
-		}
+	for_each_component_dais(component, dai) {
+		if (dai->driver->id != id)
+			continue;
+
+		*dai_name = dai->driver->name;
+		return 0;
 	}
 
-	return ret;
+	return -EINVAL;
 }
 EXPORT_SYMBOL_GPL(q6dsp_audio_ports_of_xlate_dai_name);
 
@@ -701,35 +702,41 @@ struct snd_soc_dai_driver *q6dsp_audio_ports_set_config(struct device *dev,
 				struct q6dsp_audio_port_dai_driver_config *cfg,
 				int *num_dais)
 {
+	struct snd_soc_dai_driver *dais;
 	int i;
 
-	for (i = 0; i  < ARRAY_SIZE(q6dsp_audio_fe_dais); i++) {
-		switch (q6dsp_audio_fe_dais[i].id) {
+	dais = devm_kmemdup(dev, q6dsp_audio_fe_dais,
+			    sizeof(q6dsp_audio_fe_dais), GFP_KERNEL);
+	if (!dais)
+		return ERR_PTR(-ENOMEM);
+
+	for (i = 0; i < ARRAY_SIZE(q6dsp_audio_fe_dais); i++) {
+		switch (dais[i].id) {
 		case HDMI_RX:
 		case DISPLAY_PORT_RX:
-			q6dsp_audio_fe_dais[i].ops = cfg->q6hdmi_ops;
+			dais[i].ops = cfg->q6hdmi_ops;
 			break;
 		case DISPLAY_PORT_RX_1 ... DISPLAY_PORT_RX_7:
-			q6dsp_audio_fe_dais[i].ops = cfg->q6hdmi_ops;
+			dais[i].ops = cfg->q6hdmi_ops;
 			break;
 		case SLIMBUS_0_RX ... SLIMBUS_6_TX:
-			q6dsp_audio_fe_dais[i].ops = cfg->q6slim_ops;
+			dais[i].ops = cfg->q6slim_ops;
 			break;
 		case SENARY_MI2S_RX ... SENARY_MI2S_TX:
 		case QUINARY_MI2S_RX ... QUINARY_MI2S_TX:
 		case PRIMARY_MI2S_RX ... QUATERNARY_MI2S_TX:
 		case LPI_MI2S_RX_0 ... LPI_MI2S_TX_4:
 		case LPI_MI2S_RX_5 ... LPI_MI2S_TX_6:
-			q6dsp_audio_fe_dais[i].ops = cfg->q6i2s_ops;
+			dais[i].ops = cfg->q6i2s_ops;
 			break;
 		case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
-			q6dsp_audio_fe_dais[i].ops = cfg->q6tdm_ops;
+			dais[i].ops = cfg->q6tdm_ops;
 			break;
 		case WSA_CODEC_DMA_RX_0 ... RX_CODEC_DMA_RX_7:
-			q6dsp_audio_fe_dais[i].ops = cfg->q6dma_ops;
+			dais[i].ops = cfg->q6dma_ops;
 			break;
 		case USB_RX:
-			q6dsp_audio_fe_dais[i].ops = cfg->q6usb_ops;
+			dais[i].ops = cfg->q6usb_ops;
 			break;
 		default:
 			break;
@@ -737,6 +744,6 @@ struct snd_soc_dai_driver *q6dsp_audio_ports_set_config(struct device *dev,
 	}
 
 	*num_dais = ARRAY_SIZE(q6dsp_audio_fe_dais);
-	return q6dsp_audio_fe_dais;
+	return dais;
 }
 EXPORT_SYMBOL_GPL(q6dsp_audio_ports_set_config);
