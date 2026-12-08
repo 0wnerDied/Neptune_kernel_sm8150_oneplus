@@ -474,6 +474,7 @@ void *__drm_dev_alloc(struct device *parent,
 		      const struct drm_driver *driver,
 		      size_t size, size_t offset);
 
+int drm_dev_set_primary_sysfs_parent(struct drm_device *dev, struct device *parent);
 int drm_dev_register(struct drm_device *dev, unsigned long flags);
 void drm_dev_unregister(struct drm_device *dev);
 

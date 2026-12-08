@@ -214,6 +214,7 @@ struct __drm_crtcs_state {
 	struct drm_crtc_commit *commit;
 
 	s32 __user *out_fence_ptr;
+	s64 __user *legacy_out_fence_ptr;
 	u64 last_vblank_count;
 };
 
@@ -245,6 +246,8 @@ struct __drm_connnectors_state {
 	 * the writeback.
 	 */
 	s32 __user *out_fence_ptr;
+	/** @retire_fence_ptr: Legacy 64-bit sync file result address. */
+	s64 __user *retire_fence_ptr;
 };
 
 struct drm_private_obj;

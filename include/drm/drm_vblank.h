@@ -49,6 +49,8 @@ struct drm_pending_vblank_event {
 	 * @pipe: drm_crtc_index() of the &drm_crtc this event is for.
 	 */
 	unsigned int pipe;
+	/** @legacy_output_fence: Track completion of the SDE scanout transfer. */
+	bool legacy_output_fence;
 	/**
 	 * @sequence: frame event should be triggered at
 	 */

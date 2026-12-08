@@ -67,6 +67,14 @@ struct drm_bridge_connector {
 	 */
 	struct drm_encoder *encoder;
 	/**
+	 * @mode_probe: Callback to publish metadata after the mode list is filled.
+	 */
+	void (*mode_probe)(struct drm_connector *connector, void *data);
+	/**
+	 * @mode_probe_data: Data passed to @mode_probe.
+	 */
+	void *mode_probe_data;
+	/**
 	 * @bridge_edid:
 	 *
 	 * The last bridge in the chain (closest to the connector) that provides
@@ -306,10 +314,25 @@ drm_bridge_connector_color_format(const struct drm_connector_state *conn_state)
 	return conn_state->color_format;
 }
 
+static int drm_bridge_connector_fill_modes(struct drm_connector *connector,
+					   u32 max_width, u32 max_height)
+{
+	struct drm_bridge_connector *bridge_connector =
+		to_drm_bridge_connector(connector);
+	int count;
+
+	count = drm_helper_probe_single_connector_modes(connector, max_width,
+							max_height);
+	if (bridge_connector->mode_probe)
+		bridge_connector->mode_probe(connector, bridge_connector->mode_probe_data);
+
+	return count;
+}
+
 static const struct drm_connector_funcs drm_bridge_connector_funcs = {
 	.detect = drm_bridge_connector_detect,
 	.force = drm_bridge_connector_force,
-	.fill_modes = drm_helper_probe_single_connector_modes,
+	.fill_modes = drm_bridge_connector_fill_modes,
 	.atomic_create_state = drm_bridge_connector_create_state,
 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
@@ -317,6 +340,28 @@ static const struct drm_connector_funcs drm_bridge_connector_funcs = {
 	.oob_hotplug_event = drm_bridge_connector_oob_hotplug_event,
 	.color_format = drm_bridge_connector_color_format,
 };
+
+/**
+ * drm_bridge_connector_set_mode_probe - Install a mode metadata callback
+ * @connector: Connector created by drm_bridge_connector_init()
+ * @mode_probe: Callback after the final mode list is built
+ * @data: Driver-owned callback data
+ *
+ * Call before registering the DRM device. @mode_probe runs with the mode
+ * config mutex held and may update connector properties for the new modes.
+ */
+void drm_bridge_connector_set_mode_probe(struct drm_connector *connector,
+					 void (*mode_probe)(struct drm_connector *connector,
+							    void *data),
+					 void *data)
+{
+	struct drm_bridge_connector *bridge_connector =
+		to_drm_bridge_connector(connector);
+
+	bridge_connector->mode_probe = mode_probe;
+	bridge_connector->mode_probe_data = data;
+}
+EXPORT_SYMBOL(drm_bridge_connector_set_mode_probe);
 
 /* -----------------------------------------------------------------------------
  * Bridge Connector Helper Functions

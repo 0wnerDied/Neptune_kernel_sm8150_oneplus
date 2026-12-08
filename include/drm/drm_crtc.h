@@ -397,6 +397,9 @@ struct drm_crtc_state {
 	 */
 	struct drm_pending_vblank_event *event;
 
+	/** @retire_fence: Optional legacy sync file armed by the driver. */
+	struct dma_fence *retire_fence;
+
 	/**
 	 * @commit:
 	 *
@@ -1132,6 +1135,9 @@ struct drm_crtc {
 	 * the intensity of the sharpness requested.
 	 */
 	struct drm_property *sharpness_strength_property;
+
+	/** @legacy_output_fence_property: Optional 64-bit sync file output. */
+	struct drm_property *legacy_output_fence_property;
 
 	/**
 	 * @state:

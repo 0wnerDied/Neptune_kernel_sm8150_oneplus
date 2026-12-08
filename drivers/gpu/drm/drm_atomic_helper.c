@@ -2756,6 +2756,10 @@ void drm_atomic_helper_commit_hw_done(struct drm_atomic_commit *state)
 
 		/* backend must have consumed any event by now */
 		WARN_ON(new_crtc_state->event);
+		if (new_crtc_state->retire_fence) {
+			dma_fence_set_error(new_crtc_state->retire_fence, -EIO);
+			dma_fence_signal(new_crtc_state->retire_fence);
+		}
 		complete_all(&commit->hw_done);
 	}
 

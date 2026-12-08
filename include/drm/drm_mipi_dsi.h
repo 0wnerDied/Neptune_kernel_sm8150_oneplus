@@ -20,6 +20,8 @@ struct drm_dsc_picture_parameter_set;
 #define MIPI_DSI_MSG_REQ_ACK	BIT(0)
 /* use Low Power Mode to transmit message */
 #define MIPI_DSI_MSG_USE_LPM	BIT(1)
+/* queue message for batched DMA transmission with following message */
+#define MIPI_DSI_MSG_BATCH_MORE	BIT(2)
 
 /**
  * struct mipi_dsi_msg - read/write DSI buffer

@@ -1649,12 +1649,12 @@ bool drm_mode_equal_no_clocks_no_stereo(const struct drm_display_mode *mode1,
 EXPORT_SYMBOL(drm_mode_equal_no_clocks_no_stereo);
 
 static enum drm_mode_status
-drm_mode_validate_basic(const struct drm_display_mode *mode)
+drm_mode_validate_basic(const struct drm_display_mode *mode, u32 extra_flags)
 {
 	if (mode->type & ~DRM_MODE_TYPE_ALL)
 		return MODE_BAD;
 
-	if (mode->flags & ~DRM_MODE_FLAG_ALL)
+	if (mode->flags & ~(DRM_MODE_FLAG_ALL | extra_flags))
 		return MODE_BAD;
 
 	if ((mode->flags & DRM_MODE_FLAG_3D_MASK) > DRM_MODE_FLAG_3D_MAX)
@@ -1696,7 +1696,7 @@ drm_mode_validate_driver(struct drm_device *dev,
 {
 	enum drm_mode_status status;
 
-	status = drm_mode_validate_basic(mode);
+	status = drm_mode_validate_basic(mode, dev->mode_config.extra_mode_flags);
 	if (status != MODE_OK)
 		return status;
 
