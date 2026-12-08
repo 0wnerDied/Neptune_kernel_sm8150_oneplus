@@ -243,7 +243,7 @@ static uint8_t sap_random_channel_sel(struct sap_context *sap_ctx)
 			  FL("No available channel found!!!"));
 		sap_signal_hdd_event(sap_ctx, NULL,
 				eSAP_DFS_NO_AVAILABLE_CHANNEL,
-				(void *)eSAP_STATUS_SUCCESS);
+				eSAP_STATUS_SUCCESS);
 		return 0;
 	}
 	mac_ctx->sap.SapDfsInfo.new_chanWidth = ch_params->ch_width;
@@ -1381,19 +1381,21 @@ static bool sap_save_owe_pending_assoc_ind(struct sap_context *sap_ctx,
 }
 
 /**
- * sap_signal_hdd_event() - send event notification
+ * sap_emit_hdd_event() - send event notification
  * @sap_ctx: Sap Context
  * @csr_roaminfo: Pointer to CSR roam information
  * @sap_hddevent: SAP HDD event
- * @context: to pass the element for future support
+ * @status: completion status for status events
+ * @peer_mac: MAC address for an unknown station event
  *
  * Function for HDD to send the event notification using callback
  *
  * Return: QDF_STATUS
  */
-QDF_STATUS sap_signal_hdd_event(struct sap_context *sap_ctx,
-		struct csr_roam_info *csr_roaminfo, eSapHddEvent sap_hddevent,
-		void *context)
+static QDF_STATUS sap_emit_hdd_event(struct sap_context *sap_ctx,
+				     struct csr_roam_info *csr_roaminfo,
+				     eSapHddEvent sap_hddevent,
+				     eSapStatus status, const u8 *peer_mac)
 {
 	QDF_STATUS qdf_status = QDF_STATUS_SUCCESS;
 	struct sap_event sap_ap_event = {0};
@@ -1486,7 +1488,7 @@ QDF_STATUS sap_signal_hdd_event(struct sap_context *sap_ctx,
 			return QDF_STATUS_E_INVAL;
 		}
 
-		bss_complete->status = (eSapStatus) context;
+		bss_complete->status = status;
 		bss_complete->staId = sap_ctx->sap_sta_id;
 
 		QDF_TRACE(QDF_MODULE_ID_SAP, QDF_TRACE_LEVEL_INFO_HIGH,
@@ -1505,16 +1507,16 @@ QDF_STATUS sap_signal_hdd_event(struct sap_context *sap_ctx,
 	case eSAP_DFS_NO_AVAILABLE_CHANNEL:
 		sap_ap_event.sapHddEventCode = sap_hddevent;
 		sap_ap_event.sapevt.sapStopBssCompleteEvent.status =
-			(eSapStatus) context;
+			status;
 		break;
 	case eSAP_ACS_SCAN_SUCCESS_EVENT:
 		sap_handle_acs_scan_event(sap_ctx, &sap_ap_event,
-			(eSapStatus)context);
+			status);
 		break;
 	case eSAP_ACS_CHANNEL_SELECTED:
 		sap_ap_event.sapHddEventCode = sap_hddevent;
 		acs_selected = &sap_ap_event.sapevt.sap_ch_selected;
-		if (eSAP_STATUS_SUCCESS == (eSapStatus)context) {
+		if (eSAP_STATUS_SUCCESS == status) {
 			acs_selected->pri_ch_freq =
 						sap_ctx->acs_cfg->pri_ch_freq;
 			acs_selected->ht_sec_ch_freq =
@@ -1524,7 +1526,7 @@ QDF_STATUS sap_signal_hdd_event(struct sap_context *sap_ctx,
 				sap_ctx->acs_cfg->vht_seg0_center_ch_freq;
 			acs_selected->vht_seg1_center_ch_freq =
 				sap_ctx->acs_cfg->vht_seg1_center_ch_freq;
-		} else if (eSAP_STATUS_FAILURE == (eSapStatus)context) {
+		} else if (eSAP_STATUS_FAILURE == status) {
 			acs_selected->pri_ch_freq = 0;
 		}
 		break;
@@ -1532,7 +1534,7 @@ QDF_STATUS sap_signal_hdd_event(struct sap_context *sap_ctx,
 	case eSAP_STOP_BSS_EVENT:
 		sap_ap_event.sapHddEventCode = eSAP_STOP_BSS_EVENT;
 		sap_ap_event.sapevt.sapStopBssCompleteEvent.status =
-			(eSapStatus) context;
+			status;
 		break;
 
 	case eSAP_STA_ASSOC_EVENT:
@@ -1606,7 +1608,7 @@ QDF_STATUS sap_signal_hdd_event(struct sap_context *sap_ctx,
 		chaninfo->rate_flags = csr_roaminfo->chan_info.rate_flags;
 
 		reassoc_complete->wmmEnabled = csr_roaminfo->wmmEnabledSta;
-		reassoc_complete->status = (eSapStatus) context;
+		reassoc_complete->status = status;
 		reassoc_complete->timingMeasCap = csr_roaminfo->timingMeasCap;
 		reassoc_complete->ampdu = csr_roaminfo->ampdu;
 		reassoc_complete->sgi_enable = csr_roaminfo->sgi_enable;
@@ -1650,7 +1652,7 @@ QDF_STATUS sap_signal_hdd_event(struct sap_context *sap_ctx,
 			disassoc_comp->reason = eSAP_MAC_INITATED_DISASSOC;
 
 		disassoc_comp->status_code = csr_roaminfo->status_code;
-		disassoc_comp->status = (eSapStatus) context;
+		disassoc_comp->status = status;
 		disassoc_comp->rssi = csr_roaminfo->rssi;
 		disassoc_comp->rx_rate = csr_roaminfo->rx_rate;
 		disassoc_comp->tx_rate = csr_roaminfo->tx_rate;
@@ -1669,7 +1671,7 @@ QDF_STATUS sap_signal_hdd_event(struct sap_context *sap_ctx,
 		sap_ap_event.sapHddEventCode = eSAP_STA_SET_KEY_EVENT;
 		key_complete =
 			&sap_ap_event.sapevt.sapStationSetKeyCompleteEvent;
-		key_complete->status = (eSapStatus) context;
+		key_complete->status = status;
 		qdf_copy_macaddr(&key_complete->peerMacAddr,
 				 &csr_roaminfo->peerMac);
 		break;
@@ -1719,20 +1721,21 @@ QDF_STATUS sap_signal_hdd_event(struct sap_context *sap_ctx,
 	case eSAP_DISCONNECT_ALL_P2P_CLIENT:
 		sap_ap_event.sapHddEventCode = eSAP_DISCONNECT_ALL_P2P_CLIENT;
 		sap_ap_event.sapevt.sapActionCnf.actionSendSuccess =
-			(eSapStatus) context;
+			status;
 		break;
 
 	case eSAP_MAC_TRIG_STOP_BSS_EVENT:
 		sap_ap_event.sapHddEventCode = eSAP_MAC_TRIG_STOP_BSS_EVENT;
 		sap_ap_event.sapevt.sapActionCnf.actionSendSuccess =
-			(eSapStatus) context;
+			status;
 		break;
 
 	case eSAP_UNKNOWN_STA_JOIN:
+		if (!peer_mac)
+			return QDF_STATUS_E_INVAL;
 		sap_ap_event.sapHddEventCode = eSAP_UNKNOWN_STA_JOIN;
-		qdf_mem_copy((void *) sap_ap_event.sapevt.sapUnknownSTAJoin.
-			     macaddr.bytes, (void *) context,
-			     QDF_MAC_ADDR_SIZE);
+		qdf_mem_copy(sap_ap_event.sapevt.sapUnknownSTAJoin.macaddr.bytes,
+			     peer_mac, QDF_MAC_ADDR_SIZE);
 		break;
 
 	case eSAP_MAX_ASSOC_EXCEEDED:
@@ -1828,6 +1831,14 @@ QDF_STATUS sap_signal_hdd_event(struct sap_context *sap_ctx,
 
 	return qdf_status;
 
+}
+
+QDF_STATUS sap_signal_hdd_event(struct sap_context *sap_ctx,
+				struct csr_roam_info *csr_roaminfo,
+				eSapHddEvent sap_hddevent, eSapStatus status)
+{
+	return sap_emit_hdd_event(sap_ctx, csr_roaminfo, sap_hddevent, status,
+				  NULL);
 }
 
 bool sap_is_dfs_cac_wait_state(struct sap_context *sap_ctx)
@@ -1962,7 +1973,6 @@ static QDF_STATUS sap_cac_start_notify(mac_handle_t mac_handle)
 
 			qdf_status = sap_signal_hdd_event(sap_context, NULL,
 							  eSAP_DFS_CAC_START,
-							  (void *)
 							  eSAP_STATUS_SUCCESS);
 			if (QDF_STATUS_SUCCESS != qdf_status) {
 				QDF_TRACE(QDF_MODULE_ID_SAP,
@@ -2001,7 +2011,7 @@ static QDF_STATUS wlansap_update_pre_cac_end(struct sap_context *sap_context,
 		  __func__, intf);
 	qdf_status = sap_signal_hdd_event(sap_context,
 			NULL, eSAP_DFS_PRE_CAC_END,
-			(void *)eSAP_STATUS_SUCCESS);
+			eSAP_STATUS_SUCCESS);
 	if (QDF_IS_STATUS_ERROR(qdf_status)) {
 		QDF_TRACE(QDF_MODULE_ID_SAP,
 				QDF_TRACE_LEVEL_ERROR,
@@ -2075,7 +2085,6 @@ static QDF_STATUS sap_cac_end_notify(mac_handle_t mac_handle,
 
 			qdf_status = sap_signal_hdd_event(sap_context, NULL,
 							  eSAP_DFS_CAC_END,
-							  (void *)
 							  eSAP_STATUS_SUCCESS);
 			if (QDF_STATUS_SUCCESS != qdf_status) {
 				QDF_TRACE(QDF_MODULE_ID_SAP,
@@ -2106,7 +2115,6 @@ static QDF_STATUS sap_cac_end_notify(mac_handle_t mac_handle,
 			/*Action code for transition */
 			qdf_status = sap_signal_hdd_event(sap_context, roamInfo,
 							  eSAP_START_BSS_EVENT,
-							  (void *)
 							  eSAP_STATUS_SUCCESS);
 			if (QDF_STATUS_SUCCESS != qdf_status) {
 				QDF_TRACE(QDF_MODULE_ID_SAP,
@@ -2175,7 +2183,7 @@ static QDF_STATUS sap_validate_dfs_nol(struct sap_context *sap_ctx,
 				  FL("No available channel found!!!"));
 			sap_signal_hdd_event(sap_ctx, NULL,
 					     eSAP_DFS_NO_AVAILABLE_CHANNEL,
-					     (void *)eSAP_STATUS_SUCCESS);
+					     eSAP_STATUS_SUCCESS);
 			return QDF_STATUS_E_FAULT;
 		}
 
@@ -2287,7 +2295,7 @@ static QDF_STATUS sap_goto_starting(struct sap_context *sap_ctx,
 		  sap_ctx->chan_freq);
 	sap_signal_hdd_event(sap_ctx, NULL,
 			     eSAP_CHANNEL_CHANGE_EVENT,
-			     (void *)eSAP_STATUS_SUCCESS);
+			     eSAP_STATUS_SUCCESS);
 	sap_dfs_set_current_channel(sap_ctx);
 
 	QDF_TRACE(QDF_MODULE_ID_SAP, QDF_TRACE_LEVEL_DEBUG, "%s: session: %d",
@@ -2480,7 +2488,6 @@ static QDF_STATUS sap_fsm_handle_start_failure(struct sap_context *sap_ctx,
 		sap_ctx->fsm_state = SAP_INIT;
 		qdf_status = sap_signal_hdd_event(sap_ctx, NULL,
 						  eSAP_START_BSS_EVENT,
-						  (void *)
 						  eSAP_STATUS_FAILURE);
 		qdf_status = sap_goto_init(sap_ctx);
 	}
@@ -2503,7 +2510,6 @@ static void sap_propagate_cac_events(struct sap_context *sap_ctx)
 
 	qdf_status = sap_signal_hdd_event(sap_ctx, NULL,
 					  eSAP_DFS_CAC_START,
-					  (void *)
 					  eSAP_STATUS_SUCCESS);
 	if (qdf_status != QDF_STATUS_SUCCESS) {
 		QDF_TRACE(QDF_MODULE_ID_SAP,
@@ -2515,7 +2521,6 @@ static void sap_propagate_cac_events(struct sap_context *sap_ctx)
 
 	qdf_status = sap_signal_hdd_event(sap_ctx, NULL,
 					  eSAP_DFS_CAC_END,
-					  (void *)
 					  eSAP_STATUS_SUCCESS);
 	if (qdf_status != QDF_STATUS_SUCCESS) {
 		QDF_TRACE(QDF_MODULE_ID_SAP,
@@ -2565,13 +2570,13 @@ static QDF_STATUS sap_fsm_state_starting(struct sap_context *sap_ctx,
 			/* SAP channel change request processing is completed */
 			qdf_status = sap_signal_hdd_event(sap_ctx, roam_info,
 						eSAP_CHANNEL_CHANGE_EVENT,
-						(void *)eSAP_STATUS_SUCCESS);
+						eSAP_STATUS_SUCCESS);
 			sap_ctx->is_chan_change_inprogress = false;
 		} else {
 			/* Action code for transition */
 			qdf_status = sap_signal_hdd_event(sap_ctx, roam_info,
 					eSAP_START_BSS_EVENT,
-					(void *) eSAP_STATUS_SUCCESS);
+					eSAP_STATUS_SUCCESS);
 		}
 		sap_chan_freq = sap_ctx->chan_freq;
 		band = wlan_reg_freq_to_band(sap_ctx->chan_freq);
@@ -2660,7 +2665,7 @@ static QDF_STATUS sap_fsm_state_starting(struct sap_context *sap_ctx,
 		/* Indicate change in the state to upper layers */
 		qdf_status = sap_signal_hdd_event(sap_ctx, roam_info,
 				  eSAP_START_BSS_EVENT,
-				  (void *)eSAP_STATUS_SUCCESS);
+				  eSAP_STATUS_SUCCESS);
 	} else if (msg == eSAP_DFS_CHANNEL_CAC_RADAR_FOUND) {
 		qdf_status = sap_fsm_handle_radar_during_cac(sap_ctx, mac_ctx);
 	} else if (msg == eSAP_DFS_CHANNEL_CAC_END) {
@@ -2829,7 +2834,7 @@ sap_fsm_state_stopping(struct sap_context *sap_ctx,
 		/* Close the SME session */
 		qdf_status = sap_signal_hdd_event(sap_ctx, NULL,
 					eSAP_STOP_BSS_EVENT,
-					(void *)eSAP_STATUS_SUCCESS);
+					eSAP_STATUS_SUCCESS);
 	} else if (msg == eSAP_HDD_STOP_INFRA_BSS) {
 		/*
 		 * In case the SAP is already in stopping case and
@@ -3323,8 +3328,8 @@ QDF_STATUS sap_is_peer_mac_allowed(struct sap_context *sap_ctx,
 	 * but send a wifi event notification indicating the mac address being denied
 	 */
 	if (eSAP_SUPPORT_ACCEPT_AND_DENY == sap_ctx->eSapMacAddrAclMode) {
-		sap_signal_hdd_event(sap_ctx, NULL, eSAP_UNKNOWN_STA_JOIN,
-				     (void *) peerMac);
+		sap_emit_hdd_event(sap_ctx, NULL, eSAP_UNKNOWN_STA_JOIN,
+				   eSAP_STATUS_SUCCESS, peerMac);
 		QDF_TRACE(QDF_MODULE_ID_SAP, QDF_TRACE_LEVEL_INFO_HIGH,
 			  "In %s, Peer " QDF_MAC_ADDR_FMT
 			  " denied, Mac filter mode is eSAP_SUPPORT_ACCEPT_AND_DENY",
@@ -3657,13 +3662,13 @@ uint8_t sap_indicate_radar(struct sap_context *sap_ctx)
 
 	if (sap_ctx->vendor_acs_dfs_lte_enabled && (QDF_STATUS_SUCCESS ==
 	    sap_signal_hdd_event(sap_ctx, NULL, eSAP_DFS_NEXT_CHANNEL_REQ,
-	    (void *) eSAP_STATUS_SUCCESS)))
+				 eSAP_STATUS_SUCCESS)))
 		return 0;
 
 	target_channel = sap_random_channel_sel(sap_ctx);
 	if (!target_channel)
 		sap_signal_hdd_event(sap_ctx, NULL,
-		eSAP_DFS_NO_AVAILABLE_CHANNEL, (void *) eSAP_STATUS_SUCCESS);
+		eSAP_DFS_NO_AVAILABLE_CHANNEL, eSAP_STATUS_SUCCESS);
 
 	QDF_TRACE(QDF_MODULE_ID_SAP, QDF_TRACE_LEVEL_WARN,
 		  FL("sapdfs: New selected target channel is [%d]"),

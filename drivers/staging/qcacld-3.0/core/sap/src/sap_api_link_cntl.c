@@ -151,7 +151,7 @@ static QDF_STATUS sap_hdd_signal_event_handler(void *ctx)
 	}
 	status = sap_signal_hdd_event(sap_ctx, NULL,
 			sap_ctx->sap_state,
-			(void *) sap_ctx->sap_status);
+			sap_ctx->sap_status);
 	return status;
 }
 
@@ -189,7 +189,7 @@ static void wlansap_send_acs_success_event(struct sap_context *sap_ctx,
 			  FL("Sending ACS Scan skip event"));
 		sap_signal_hdd_event(sap_ctx, NULL,
 				     eSAP_ACS_SCAN_SUCCESS_EVENT,
-				     (void *)eSAP_STATUS_SUCCESS);
+				     eSAP_STATUS_SUCCESS);
 	} else {
 		QDF_TRACE(QDF_MODULE_ID_SAP, QDF_TRACE_LEVEL_DEBUG,
 			  FL("ACS scanid: %d (skipped ACS SCAN)"),
@@ -713,7 +713,7 @@ wlansap_roam_process_dfs_radar_found(struct mac_context *mac_ctx,
 		 */
 		qdf_status = sap_signal_hdd_event(sap_ctx, NULL,
 				eSAP_DFS_CAC_INTERRUPTED,
-				(void *) eSAP_STATUS_SUCCESS);
+				eSAP_STATUS_SUCCESS);
 		if (QDF_STATUS_SUCCESS != qdf_status) {
 			QDF_TRACE(QDF_MODULE_ID_SAP, QDF_TRACE_LEVEL_ERROR,
 				FL("Failed to send CAC end"));
@@ -790,7 +790,7 @@ wlansap_roam_process_infra_assoc_ind(struct sap_context *sap_ctx,
 	if (QDF_STATUS_SUCCESS == qdf_status) {
 		qdf_status = sap_signal_hdd_event(sap_ctx,
 				csr_roam_info, eSAP_STA_ASSOC_IND,
-				(void *) eSAP_STATUS_SUCCESS);
+				eSAP_STATUS_SUCCESS);
 		if (!QDF_IS_STATUS_SUCCESS(qdf_status)) {
 			QDF_TRACE(QDF_MODULE_ID_SAP, QDF_TRACE_LEVEL_ERROR,
 				  FL("CSR roam_result = (%d) MAC ("QDF_MAC_ADDR_FMT") fail"),
@@ -922,7 +922,7 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 		if (roam_result == eCSR_ROAM_RESULT_FAILURE)
 			sap_signal_hdd_event(sap_ctx, csr_roam_info,
 					     eSAP_STA_SET_KEY_EVENT,
-					     (void *) eSAP_STATUS_FAILURE);
+					     eSAP_STATUS_FAILURE);
 		break;
 	case eCSR_ROAM_ASSOCIATION_COMPLETION:
 		QDF_TRACE(QDF_MODULE_ID_SAP, QDF_TRACE_LEVEL_INFO_HIGH,
@@ -931,7 +931,7 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 		if (roam_result == eCSR_ROAM_RESULT_FAILURE)
 			sap_signal_hdd_event(sap_ctx, csr_roam_info,
 					     eSAP_STA_REASSOC_EVENT,
-					     (void *) eSAP_STATUS_FAILURE);
+					     eSAP_STATUS_FAILURE);
 		break;
 	case eCSR_ROAM_DISASSOCIATED:
 		QDF_TRACE(QDF_MODULE_ID_SAP, QDF_TRACE_LEVEL_INFO_HIGH,
@@ -940,7 +940,7 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 		if (roam_result == eCSR_ROAM_RESULT_MIC_FAILURE)
 			sap_signal_hdd_event(sap_ctx, csr_roam_info,
 					     eSAP_STA_MIC_FAILURE_EVENT,
-					     (void *) eSAP_STATUS_FAILURE);
+					     eSAP_STATUS_FAILURE);
 		break;
 	case eCSR_ROAM_WPS_PBC_PROBE_REQ_IND:
 		QDF_TRACE(QDF_MODULE_ID_SAP, QDF_TRACE_LEVEL_INFO_HIGH,
@@ -950,14 +950,14 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 	case eCSR_ROAM_DISCONNECT_ALL_P2P_CLIENTS:
 		sap_signal_hdd_event(sap_ctx, csr_roam_info,
 				     eSAP_DISCONNECT_ALL_P2P_CLIENT,
-				     (void *) eSAP_STATUS_SUCCESS);
+				     eSAP_STATUS_SUCCESS);
 		break;
 	case eCSR_ROAM_SEND_P2P_STOP_BSS:
 		QDF_TRACE(QDF_MODULE_ID_SAP, QDF_TRACE_LEVEL_INFO_HIGH,
 			  FL("Received stopbss"));
 		sap_signal_hdd_event(sap_ctx, csr_roam_info,
 				     eSAP_MAC_TRIG_STOP_BSS_EVENT,
-				     (void *) eSAP_STATUS_SUCCESS);
+				     eSAP_STATUS_SUCCESS);
 		break;
 	case eCSR_ROAM_CHANNEL_COMPLETE_IND:
 		QDF_TRACE(QDF_MODULE_ID_SAP, QDF_TRACE_LEVEL_INFO_HIGH,
@@ -1011,14 +1011,14 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 				false;
 			sap_signal_hdd_event(sap_ctx, NULL,
 					eSAP_DFS_RADAR_DETECT_DURING_PRE_CAC,
-					(void *) eSAP_STATUS_SUCCESS);
+					eSAP_STATUS_SUCCESS);
 			break;
 		}
 
 		QDF_TRACE(QDF_MODULE_ID_SAP, QDF_TRACE_LEVEL_INFO_MED,
 			  FL("sapdfs: Indicate eSAP_DFS_RADAR_DETECT to HDD"));
 		sap_signal_hdd_event(sap_ctx, NULL, eSAP_DFS_RADAR_DETECT,
-				     (void *) eSAP_STATUS_SUCCESS);
+				     eSAP_STATUS_SUCCESS);
 		mac_ctx->sap.SapDfsInfo.target_chan_freq =
 			wlan_reg_chan_to_freq(mac_ctx->pdev, sap_indicate_radar(sap_ctx));
 		/* if there is an assigned next channel hopping */
@@ -1066,7 +1066,7 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 					  sap_context);
 				sap_signal_hdd_event(sap_context, NULL,
 					eSAP_STOP_BSS_DUE_TO_NO_CHNL,
-					(void *) eSAP_STATUS_SUCCESS);
+					eSAP_STATUS_SUCCESS);
 			}
 		}
 		break;
@@ -1116,7 +1116,7 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 		/* Fill in the event structure */
 		qdf_status = sap_signal_hdd_event(sap_ctx, csr_roam_info,
 					eSAP_STA_ASSOC_EVENT,
-					(void *) eSAP_STATUS_SUCCESS);
+					eSAP_STATUS_SUCCESS);
 		if (!QDF_IS_STATUS_SUCCESS(qdf_status))
 			qdf_ret_status = QDF_STATUS_E_FAILURE;
 		break;
@@ -1128,7 +1128,7 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 		/* Fill in the event structure */
 		qdf_status = sap_signal_hdd_event(sap_ctx, csr_roam_info,
 					eSAP_STA_DISASSOC_EVENT,
-					(void *) eSAP_STATUS_SUCCESS);
+					eSAP_STATUS_SUCCESS);
 		if (!QDF_IS_STATUS_SUCCESS(qdf_status))
 			qdf_ret_status = QDF_STATUS_E_FAILURE;
 		break;
@@ -1142,7 +1142,7 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 		 */
 		qdf_status = sap_signal_hdd_event(sap_ctx, csr_roam_info,
 						eSAP_STA_MIC_FAILURE_EVENT,
-						(void *) NULL);
+						eSAP_STATUS_SUCCESS);
 		if (!QDF_IS_STATUS_SUCCESS(qdf_status))
 			qdf_ret_status = QDF_STATUS_E_FAILURE;
 		break;
@@ -1157,7 +1157,7 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 		qdf_status =
 			sap_signal_hdd_event(sap_ctx, csr_roam_info,
 					  eSAP_STA_MIC_FAILURE_EVENT,
-					  (void *) NULL);
+					  eSAP_STATUS_SUCCESS);
 		if (!QDF_IS_STATUS_SUCCESS(qdf_status)) {
 			qdf_ret_status = QDF_STATUS_E_FAILURE;
 		}
@@ -1169,7 +1169,7 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 		/* Fill in the event structure */
 		sap_signal_hdd_event(sap_ctx, csr_roam_info,
 				  eSAP_STA_SET_KEY_EVENT,
-				  (void *) eSAP_STATUS_SUCCESS);
+				  eSAP_STATUS_SUCCESS);
 		if (!QDF_IS_STATUS_SUCCESS(qdf_status))
 			qdf_ret_status = QDF_STATUS_E_FAILURE;
 		break;
@@ -1180,7 +1180,7 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 		/* Fill in the event structure */
 		sap_signal_hdd_event(sap_ctx, csr_roam_info,
 				     eSAP_STA_REASSOC_EVENT,
-				     (void *) eSAP_STATUS_SUCCESS);
+				     eSAP_STATUS_SUCCESS);
 		break;
 	case eCSR_ROAM_RESULT_INFRA_STARTED:
 		if (!csr_roam_info) {
@@ -1231,7 +1231,7 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 		 */
 		qdf_status = sap_signal_hdd_event(sap_ctx, csr_roam_info,
 						eSAP_WPS_PBC_PROBE_REQ_EVENT,
-						(void *) NULL);
+						eSAP_STATUS_SUCCESS);
 		if (!QDF_IS_STATUS_SUCCESS(qdf_status))
 			qdf_ret_status = QDF_STATUS_E_FAILURE;
 		break;
@@ -1246,7 +1246,7 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 		 */
 		sap_signal_hdd_event(sap_ctx, csr_roam_info,
 				     eSAP_STA_DISASSOC_EVENT,
-				     (void *) eSAP_STATUS_SUCCESS);
+				     eSAP_STATUS_SUCCESS);
 		break;
 	case eCSR_ROAM_RESULT_NONE:
 		QDF_TRACE(QDF_MODULE_ID_SAP, QDF_TRACE_LEVEL_INFO_HIGH,
@@ -1260,7 +1260,7 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 		if (roam_status == eCSR_ROAM_SET_KEY_COMPLETE)
 			sap_signal_hdd_event(sap_ctx, csr_roam_info,
 					     eSAP_STA_SET_KEY_EVENT,
-					     (void *) eSAP_STATUS_SUCCESS);
+					     eSAP_STATUS_SUCCESS);
 		break;
 	case eCSR_ROAM_RESULT_MAX_ASSOC_EXCEEDED:
 		QDF_TRACE(QDF_MODULE_ID_SAP, QDF_TRACE_LEVEL_INFO_HIGH,
@@ -1269,7 +1269,7 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 		/* Fill in the event structure */
 		qdf_status = sap_signal_hdd_event(sap_ctx, csr_roam_info,
 						  eSAP_MAX_ASSOC_EXCEEDED,
-						  NULL);
+						  eSAP_STATUS_SUCCESS);
 		if (!QDF_IS_STATUS_SUCCESS(qdf_status))
 			qdf_ret_status = QDF_STATUS_E_FAILURE;
 
@@ -1304,12 +1304,12 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 			qdf_ret_status =
 				sap_signal_hdd_event(sap_ctx, csr_roam_info,
 						     eSAP_CHANNEL_CHANGE_RESP,
-						   (void *)eSAP_STATUS_FAILURE);
+						   eSAP_STATUS_FAILURE);
 		else
 			qdf_ret_status =
 				sap_signal_hdd_event(sap_ctx, csr_roam_info,
 						     eSAP_CHANNEL_CHANGE_RESP,
-						   (void *)QDF_STATUS_SUCCESS);
+						   eSAP_STATUS_SUCCESS);
 		break;
 	case eCSR_ROAM_RESULT_CHANNEL_CHANGE_FAILURE:
 		/* This is much more serious issue, we have to vacate the
@@ -1321,11 +1321,11 @@ QDF_STATUS wlansap_roam_callback(void *ctx,
 		qdf_ret_status =
 			sap_signal_hdd_event(sap_ctx, csr_roam_info,
 					     eSAP_CHANNEL_CHANGE_RESP,
-					     (void *)QDF_STATUS_E_FAILURE);
+					     eSAP_STATUS_FAILURE);
 		break;
 	case eCSR_ROAM_EXT_CHG_CHNL_UPDATE_IND:
 		qdf_status = sap_signal_hdd_event(sap_ctx, csr_roam_info,
-				   eSAP_ECSA_CHANGE_CHAN_IND, NULL);
+				   eSAP_ECSA_CHANGE_CHAN_IND, eSAP_STATUS_SUCCESS);
 		if (!QDF_IS_STATUS_SUCCESS(qdf_status))
 			qdf_ret_status = QDF_STATUS_E_FAILURE;
 		break;
