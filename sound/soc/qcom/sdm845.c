@@ -5,6 +5,7 @@
 
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
@@ -30,11 +31,21 @@
 #define SLIM_MAX_TX_PORTS 16
 #define SLIM_MAX_RX_PORTS 13
 #define WCD934X_DEFAULT_MCLK_RATE	9600000
+#define GUACAMOLE_BT_RX_CHANNEL		157
+#define GUACAMOLE_BT_TX_CHANNEL		161
+
+enum guacamole_bt_rate_scope {
+	GUACAMOLE_BT_RATE_BOTH,
+	GUACAMOLE_BT_RATE_RX,
+	GUACAMOLE_BT_RATE_TX,
+};
 
 struct sdm845_snd_data {
 	struct snd_soc_jack jack;
 	bool jack_setup;
 	bool slim_port_setup;
+	struct mutex bt_rate_lock; /* Protects paired RX and TX rate updates. */
+	unsigned int bt_rate[SNDRV_PCM_STREAM_LAST + 1];
 	bool stream_prepared[AFE_PORT_MAX];
 	uint32_t pri_mi2s_clk_count;
 	uint32_t sec_mi2s_clk_count;
@@ -54,6 +65,119 @@ static struct snd_soc_jack_pin sdm845_jack_pins[] = {
 };
 
 static unsigned int tdm_slot_offset[8] = {0, 4, 8, 12, 16, 20, 24, 28};
+
+static const char * const guacamole_bt_rate_names[] = {
+	"KHZ_8", "KHZ_16", "KHZ_44P1", "KHZ_48", "KHZ_88P2", "KHZ_96",
+};
+
+static const unsigned int guacamole_bt_rates[] = {
+	8000, 16000, 44100, 48000, 88200, 96000,
+};
+
+static_assert(ARRAY_SIZE(guacamole_bt_rate_names) == ARRAY_SIZE(guacamole_bt_rates));
+
+static SOC_ENUM_SINGLE_DECL(guacamole_bt_rate, SND_SOC_NOPM,
+			    GUACAMOLE_BT_RATE_BOTH, guacamole_bt_rate_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_bt_rate_rx, SND_SOC_NOPM,
+			    GUACAMOLE_BT_RATE_RX, guacamole_bt_rate_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_bt_rate_tx, SND_SOC_NOPM,
+			    GUACAMOLE_BT_RATE_TX, guacamole_bt_rate_names);
+
+static int guacamole_bt_rate_get(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(control);
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	int stream = e->shift_l == GUACAMOLE_BT_RATE_TX ?
+		     SNDRV_PCM_STREAM_CAPTURE : SNDRV_PCM_STREAM_PLAYBACK;
+
+	guard(mutex)(&data->bt_rate_lock);
+	value->value.enumerated.item[0] = data->bt_rate[stream];
+	return 0;
+}
+
+static int guacamole_bt_rate_put(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(control);
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	unsigned int rate = value->value.enumerated.item[0];
+	bool changed = false;
+
+	if (rate >= ARRAY_SIZE(guacamole_bt_rates))
+		return -EINVAL;
+
+	guard(mutex)(&data->bt_rate_lock);
+	if (e->shift_l != GUACAMOLE_BT_RATE_TX &&
+	    data->bt_rate[SNDRV_PCM_STREAM_PLAYBACK] != rate) {
+		data->bt_rate[SNDRV_PCM_STREAM_PLAYBACK] = rate;
+		changed = true;
+	}
+	if (e->shift_l != GUACAMOLE_BT_RATE_RX &&
+	    data->bt_rate[SNDRV_PCM_STREAM_CAPTURE] != rate) {
+		data->bt_rate[SNDRV_PCM_STREAM_CAPTURE] = rate;
+		changed = true;
+	}
+
+	return changed;
+}
+
+static const struct snd_kcontrol_new guacamole_bt_controls[] = {
+	SOC_ENUM_EXT("BT SampleRate", guacamole_bt_rate,
+		     guacamole_bt_rate_get, guacamole_bt_rate_put),
+	SOC_ENUM_EXT("BT SampleRate RX", guacamole_bt_rate_rx,
+		     guacamole_bt_rate_get, guacamole_bt_rate_put),
+	SOC_ENUM_EXT("BT SampleRate TX", guacamole_bt_rate_tx,
+		     guacamole_bt_rate_get, guacamole_bt_rate_put),
+};
+
+static bool sdm845_is_guacamole_bt_link(struct snd_soc_pcm_runtime *rtd)
+{
+	int id = snd_soc_rtd_to_cpu(rtd, 0)->id;
+
+	return (id == SLIMBUS_7_RX || id == SLIMBUS_7_TX) &&
+	       rtd->dai_link->no_pcm &&
+	       of_device_is_compatible(rtd->card->dev->of_node,
+				       "oneplus,guacamole-sndcard");
+}
+
+static int guacamole_bt_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
+	struct snd_soc_dai *codec;
+	unsigned int rx_channel = GUACAMOLE_BT_RX_CHANNEL;
+	unsigned int tx_channel = GUACAMOLE_BT_TX_CHANNEL;
+	bool playback = cpu->id == SLIMBUS_7_RX;
+	int ret;
+
+	if (rtd->dai_link->num_codecs != 1)
+		return -EINVAL;
+
+	codec = snd_soc_rtd_to_codec(rtd, 0);
+	if (!of_device_is_compatible(codec->component->dev->of_node, "slim217,220"))
+		return -EINVAL;
+
+	ret = snd_soc_dai_set_channel_map(codec, !playback, playback ? NULL : &tx_channel,
+					  playback, playback ? &rx_channel : NULL);
+	if (ret)
+		return ret;
+
+	return snd_soc_dai_set_channel_map(cpu, !playback, playback ? NULL : &tx_channel,
+					    playback, playback ? &rx_channel : NULL);
+}
+
+static int guacamole_snd_late_probe(struct snd_soc_card *card)
+{
+	struct snd_soc_pcm_runtime *rtd;
+
+	for_each_card_rtds(card, rtd) {
+		if (sdm845_is_guacamole_bt_link(rtd))
+			return snd_soc_add_card_controls(card, guacamole_bt_controls,
+							 ARRAY_SIZE(guacamole_bt_controls));
+	}
+
+	return 0;
+}
 
 static int sdm845_slim_snd_hw_params(struct snd_pcm_substream *substream,
 				     struct snd_pcm_hw_params *params)
@@ -212,6 +336,8 @@ static int sdm845_snd_hw_params(struct snd_pcm_substream *substream,
 		break;
 	case QUATERNARY_MI2S_RX:
 	case SECONDARY_MI2S_RX:
+	case SLIMBUS_7_RX:
+	case SLIMBUS_7_TX:
 		break;
 	default:
 		pr_err("%s: invalid dai id 0x%x\n", __func__, cpu_dai->id);
@@ -249,6 +375,8 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 					    140, 141, 142, 143};
 	int rval, i;
 
+	if (sdm845_is_guacamole_bt_link(rtd))
+		return guacamole_bt_init(rtd);
 
 	if (!pdata->jack_setup) {
 		rval = snd_soc_card_jack_new_pins(card, "Headset Jack",
@@ -411,6 +539,8 @@ static int sdm845_snd_startup(struct snd_pcm_substream *substream)
 		}
 		break;
 	case SLIMBUS_0_RX...SLIMBUS_6_TX:
+	case SLIMBUS_7_RX:
+	case SLIMBUS_7_TX:
 		break;
 
 	default:
@@ -467,6 +597,8 @@ static void  sdm845_snd_shutdown(struct snd_pcm_substream *substream)
 		break;
 
 	case SLIMBUS_0_RX...SLIMBUS_6_TX:
+	case SLIMBUS_7_RX:
+	case SLIMBUS_7_TX:
 		break;
 
 	default:
@@ -514,6 +646,18 @@ static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 
 	rate->min = rate->max = DEFAULT_SAMPLE_RATE_48K;
 	channels->min = channels->max = 2;
+	if (sdm845_is_guacamole_bt_link(rtd)) {
+		struct sdm845_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+		int stream = snd_soc_rtd_to_cpu(rtd, 0)->id == SLIMBUS_7_RX ?
+			     SNDRV_PCM_STREAM_PLAYBACK : SNDRV_PCM_STREAM_CAPTURE;
+
+		guard(mutex)(&data->bt_rate_lock);
+		rate->min = guacamole_bt_rates[data->bt_rate[stream]];
+		rate->max = rate->min;
+		channels->min = 1;
+		channels->max = 1;
+		snd_mask_none(fmt);
+	}
 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
 
 	return 0;
@@ -562,7 +706,13 @@ static int sdm845_snd_platform_probe(struct platform_device *pdev)
 	if (!data)
 		return -ENOMEM;
 
-	card->driver_name = DRIVER_NAME;
+	ret = devm_mutex_init(dev, &data->bt_rate_lock);
+	if (ret)
+		return ret;
+
+	card->driver_name = of_device_get_match_data(dev) ?: DRIVER_NAME;
+	if (of_device_is_compatible(dev->of_node, "oneplus,guacamole-sndcard"))
+		card->late_probe = guacamole_snd_late_probe;
 	card->dapm_widgets = sdm845_snd_widgets;
 	card->num_dapm_widgets = ARRAY_SIZE(sdm845_snd_widgets);
 	card->controls = sdm845_snd_controls;
@@ -585,6 +735,7 @@ static const struct of_device_id sdm845_snd_device_id[]  = {
 	/* Do not grow the list for compatible devices */
 	{ .compatible = "qcom,db845c-sndcard" },
 	{ .compatible = "lenovo,yoga-c630-sndcard" },
+	{ .compatible = "oneplus,guacamole-sndcard", .data = "sm8150" },
 	{},
 };
 MODULE_DEVICE_TABLE(of, sdm845_snd_device_id);

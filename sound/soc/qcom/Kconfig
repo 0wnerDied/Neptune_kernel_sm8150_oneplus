@@ -169,7 +169,7 @@ config SND_SOC_MSM8996
 	  Say Y if you want to use audio device on this SoCs
 
 config SND_SOC_SDM845
-	tristate "SoC Machine driver for SDM845 boards"
+	tristate "ASoC machine driver for SDM845 boards and OnePlus 7 Pro"
 	depends on QCOM_APR && I2C && SOUNDWIRE
 	depends on COMMON_CLK
 	select SND_SOC_QDSP6
@@ -179,9 +179,9 @@ config SND_SOC_SDM845
 	select SND_SOC_MAX98927
 	imply SND_SOC_CROS_EC_CODEC
 	help
-	  To add support for audio on Qualcomm Technologies Inc.
-	  SDM845 SoC-based systems.
-	  Say Y if you want to use audio device on this SoCs.
+	  Enable audio on Qualcomm SDM845 boards and the OnePlus 7 Pro
+	  with its SM8150 audio DSP and SlimBus codecs.
+	  Say Y to build this driver into the kernel.
 
 config SND_SOC_SM8250
 	tristate "SoC Machine driver for SM8250 boards"
