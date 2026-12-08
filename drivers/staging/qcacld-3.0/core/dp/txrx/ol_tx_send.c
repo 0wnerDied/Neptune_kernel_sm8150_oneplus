@@ -423,101 +423,51 @@ int ol_tx_deduct_one_credit(struct ol_txrx_pdev_t *pdev)
  * In the performance path, we choose to force the inlining, in preference to
  * type-checking offered by the actual inlined functions.
  */
-#define ol_tx_msdu_complete_batch(_pdev, _tx_desc, _tx_descs, _status) \
-	TAILQ_INSERT_TAIL(&(_tx_descs), (_tx_desc), tx_desc_list_elem)
-#ifndef ATH_11AC_TXCOMPACT
-#define ol_tx_msdu_complete_single(_pdev, _tx_desc, _netbuf,\
-				   _lcl_freelist, _tx_desc_last)	\
-	do {								\
-		qdf_atomic_init(&(_tx_desc)->ref_cnt);			\
-		/* restore orginal hdr offset */			\
-		OL_TX_RESTORE_HDR((_tx_desc), (_netbuf));		\
-		qdf_nbuf_unmap((_pdev)->osdev, (_netbuf), QDF_DMA_TO_DEVICE); \
-		qdf_nbuf_free((_netbuf));				\
-		((union ol_tx_desc_list_elem_t *)(_tx_desc))->next =	\
-			(_lcl_freelist);				\
-		if (qdf_unlikely(!lcl_freelist)) {			\
-			(_tx_desc_last) = (union ol_tx_desc_list_elem_t *)\
-				(_tx_desc);				\
-		}							\
-		(_lcl_freelist) = (union ol_tx_desc_list_elem_t *)(_tx_desc); \
-	} while (0)
-#else    /*!ATH_11AC_TXCOMPACT */
-#define ol_tx_msdu_complete_single(_pdev, _tx_desc, _netbuf,\
-				   _lcl_freelist, _tx_desc_last)	\
-	do {								\
-		/* restore orginal hdr offset */			\
-		OL_TX_RESTORE_HDR((_tx_desc), (_netbuf));		\
-		qdf_nbuf_unmap((_pdev)->osdev, (_netbuf), QDF_DMA_TO_DEVICE); \
-		qdf_nbuf_free((_netbuf));				\
-		((union ol_tx_desc_list_elem_t *)(_tx_desc))->next =	\
-			(_lcl_freelist);				\
-		if (qdf_unlikely(!lcl_freelist)) {			\
-			(_tx_desc_last) = (union ol_tx_desc_list_elem_t *)\
-				(_tx_desc);				\
-		}							\
-		(_lcl_freelist) = (union ol_tx_desc_list_elem_t *)(_tx_desc); \
-	} while (0)
+static inline void
+ol_tx_msdu_complete(struct ol_txrx_pdev_t *pdev, struct ol_tx_desc_t *tx_desc,
+		    ol_tx_desc_list *tx_descs,
+		    union ol_tx_desc_list_elem_t **lcl_freelist,
+		    union ol_tx_desc_list_elem_t **tx_desc_last,
+		    enum htt_tx_status status)
+{
+#ifdef QCA_TX_SINGLE_COMPLETIONS
+	union ol_tx_desc_list_elem_t *elem;
+	qdf_nbuf_t netbuf;
+#endif
 
-#endif /*!ATH_11AC_TXCOMPACT */
+#ifndef QCA_TX_STD_PATH_ONLY
+	if (qdf_unlikely(tx_desc->pkt_type != OL_TX_FRM_STD)) {
+		ol_tx_desc_frame_free_nonstd(pdev, tx_desc,
+					     status != htt_tx_status_ok);
+		return;
+	}
+#endif
 
 #ifdef QCA_TX_SINGLE_COMPLETIONS
-#ifdef QCA_TX_STD_PATH_ONLY
-#define ol_tx_msdu_complete(_pdev, _tx_desc, _tx_descs,			\
-			    _netbuf, _lcl_freelist,			\
-			    _tx_desc_last, _status, is_tx_desc_freed)	\
-	{								\
-		is_tx_desc_freed = 0;					\
-		ol_tx_msdu_complete_single((_pdev), (_tx_desc),		\
-					   (_netbuf), (_lcl_freelist),	\
-					   _tx_desc_last)		\
-	}
-#else                           /* !QCA_TX_STD_PATH_ONLY */
-#define ol_tx_msdu_complete(_pdev, _tx_desc, _tx_descs,			\
-			    _netbuf, _lcl_freelist,			\
-			    _tx_desc_last, _status, is_tx_desc_freed)	\
-	do {								\
-		if (qdf_likely((_tx_desc)->pkt_type == OL_TX_FRM_STD)) { \
-			is_tx_desc_freed = 0;				\
-			ol_tx_msdu_complete_single((_pdev), (_tx_desc),\
-						   (_netbuf), (_lcl_freelist), \
-						   (_tx_desc_last));	\
-		} else {						\
-			is_tx_desc_freed = 1;				\
-			ol_tx_desc_frame_free_nonstd(			\
-				(_pdev), (_tx_desc),			\
-				(_status) != htt_tx_status_ok);		\
-		}							\
-	} while (0)
-#endif /* !QCA_TX_STD_PATH_ONLY */
-#else                           /* !QCA_TX_SINGLE_COMPLETIONS */
-#ifdef QCA_TX_STD_PATH_ONLY
-#define ol_tx_msdu_complete(_pdev, _tx_desc, _tx_descs,			\
-			    _netbuf, _lcl_freelist,			\
-			    _tx_desc_last, _status, is_tx_desc_freed)	\
-	{								\
-		is_tx_desc_freed = 0;					\
-		ol_tx_msdu_complete_batch((_pdev), (_tx_desc),		\
-					(_tx_descs), (_status))		\
-	}
-#else                           /* !QCA_TX_STD_PATH_ONLY */
-#define ol_tx_msdu_complete(_pdev, _tx_desc, _tx_descs,			\
-			    _netbuf, _lcl_freelist,			\
-			    _tx_desc_last, _status, is_tx_desc_freed)	\
-	do {								\
-		if (qdf_likely((_tx_desc)->pkt_type == OL_TX_FRM_STD)) { \
-			is_tx_desc_freed = 0;				\
-			ol_tx_msdu_complete_batch((_pdev), (_tx_desc),	\
-						  (_tx_descs), (_status)); \
-		} else {						\
-			is_tx_desc_freed = 1;				\
-			ol_tx_desc_frame_free_nonstd((_pdev), (_tx_desc), \
-						     (_status) !=	\
-						     htt_tx_status_ok); \
-		}							\
-	} while (0)
-#endif /* !QCA_TX_STD_PATH_ONLY */
-#endif /* QCA_TX_SINGLE_COMPLETIONS */
+#ifndef ATH_11AC_TXCOMPACT
+	qdf_atomic_init(&tx_desc->ref_cnt);
+#endif
+	netbuf = tx_desc->netbuf;
+	OL_TX_RESTORE_HDR(tx_desc, netbuf);
+	qdf_nbuf_unmap(pdev->osdev, netbuf, QDF_DMA_TO_DEVICE);
+	qdf_nbuf_free(netbuf);
+
+	elem = (union ol_tx_desc_list_elem_t *)tx_desc;
+	elem->next = *lcl_freelist;
+	if (!*lcl_freelist)
+		*tx_desc_last = elem;
+	*lcl_freelist = elem;
+#else
+	TAILQ_INSERT_TAIL(tx_descs, tx_desc, tx_desc_list_elem);
+#endif
+
+#ifdef QCA_SUPPORT_TXDESC_SANITY_CHECKS
+	tx_desc->pkt_type = ol_tx_frm_freed;
+#ifdef QCA_COMPUTE_TX_DELAY
+	tx_desc->entry_timestamp_ticks = 0xffffffff;
+#endif
+#endif
+}
 
 #if !defined(CONFIG_HL_SUPPORT)
 void ol_tx_discard_target_frms(ol_txrx_pdev_handle pdev)
@@ -856,7 +806,6 @@ ol_tx_completion_handler(ol_txrx_pdev_handle pdev,
 	ol_txrx_pktdump_cb packetdump_cb;
 	void *soc = cds_get_context(QDF_MODULE_ID_SOC);
 #endif
-	uint32_t is_tx_desc_freed = 0;
 	struct htt_tx_compl_ind_append_tx_tstamp *txtstamp_list = NULL;
 	struct htt_tx_compl_ind_append_tx_tsf64 *txtstamp64_list = NULL;
 	u_int32_t *msg_word_header = (u_int32_t *)msg;
@@ -956,18 +905,8 @@ ol_tx_completion_handler(ol_txrx_pdev_handle pdev,
 							  (tx_desc->
 							   htt_tx_desc))),
 				status != htt_tx_status_ok);
-			ol_tx_msdu_complete(pdev, tx_desc, tx_descs, netbuf,
-					    lcl_freelist, tx_desc_last, status,
-					    is_tx_desc_freed);
-
-#ifdef QCA_SUPPORT_TXDESC_SANITY_CHECKS
-			if (!is_tx_desc_freed) {
-				tx_desc->pkt_type = ol_tx_frm_freed;
-#ifdef QCA_COMPUTE_TX_DELAY
-				tx_desc->entry_timestamp_ticks = 0xffffffff;
-#endif
-			}
-#endif
+			ol_tx_msdu_complete(pdev, tx_desc, &tx_descs, &lcl_freelist,
+					    &tx_desc_last, status);
 		}
 	}
 
@@ -1229,9 +1168,7 @@ ol_tx_inspect_handler(ol_txrx_pdev_handle pdev,
 	struct ol_tx_desc_t *tx_desc;
 	union ol_tx_desc_list_elem_t *lcl_freelist = NULL;
 	union ol_tx_desc_list_elem_t *tx_desc_last = NULL;
-	qdf_nbuf_t netbuf;
 	ol_tx_desc_list tx_descs;
-	uint32_t is_tx_desc_freed = 0;
 
 	TAILQ_INIT(&tx_descs);
 
@@ -1246,7 +1183,6 @@ ol_tx_inspect_handler(ol_txrx_pdev_handle pdev,
 		tx_desc = ol_tx_desc_find(pdev, tx_desc_id);
 		qdf_assert(tx_desc);
 		ol_tx_desc_update_comp_ts(tx_desc);
-		netbuf = tx_desc->netbuf;
 
 		/* find the "vdev" this tx_desc belongs to */
 		vdev_id = HTT_TX_DESC_VDEV_ID_GET(*((uint32_t *)
@@ -1268,18 +1204,8 @@ ol_tx_inspect_handler(ol_txrx_pdev_handle pdev,
 			 * "htt_tx_status_ok"
 			 * for graceful freeing of this multicast frame
 			 */
-			ol_tx_msdu_complete(pdev, tx_desc, tx_descs, netbuf,
-					    lcl_freelist, tx_desc_last,
-					    htt_tx_status_ok,
-					    is_tx_desc_freed);
-#ifdef QCA_SUPPORT_TXDESC_SANITY_CHECKS
-			if (!is_tx_desc_freed) {
-				tx_desc->pkt_type = ol_tx_frm_freed;
-#ifdef QCA_COMPUTE_TX_DELAY
-				tx_desc->entry_timestamp_ticks = 0xffffffff;
-#endif
-			}
-#endif
+			ol_tx_msdu_complete(pdev, tx_desc, &tx_descs, &lcl_freelist,
+					    &tx_desc_last, htt_tx_status_ok);
 		}
 	}
 
