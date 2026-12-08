@@ -36,6 +36,8 @@
         <option name='binary' key='kernel/time/time_test' value='/data/kunit/x86_64/time_test.ko' />
         <option name='binary' key='lib/crc/tests/crc_kunit' value='/data/kunit/x86_64/crc_kunit.ko' />
         <option name='binary' key='lib/crypto/tests/aes_cbc_macs_kunit' value='/data/kunit/x86_64/aes_cbc_macs_kunit.ko' />
+        <option name='binary' key='lib/crypto/tests/aes_ccm_kunit' value='/data/kunit/x86_64/aes_ccm_kunit.ko' />
+        <option name='binary' key='lib/crypto/tests/aes_gcm_kunit' value='/data/kunit/x86_64/aes_gcm_kunit.ko' />
         <option name='binary' key='lib/crypto/tests/blake2b_kunit' value='/data/kunit/x86_64/blake2b_kunit.ko' />
         <option name='binary' key='lib/crypto/tests/blake2s_kunit' value='/data/kunit/x86_64/blake2s_kunit.ko' />
         <option name='binary' key='lib/crypto/tests/chacha20poly1305_kunit' value='/data/kunit/x86_64/chacha20poly1305_kunit.ko' />

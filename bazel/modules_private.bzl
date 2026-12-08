@@ -232,6 +232,8 @@ _KUNIT_COMMON_MODULES_LIST = [
     "kernel/time/time_test.ko",
     "lib/crc/tests/crc_kunit.ko",
     "lib/crypto/tests/aes_cbc_macs_kunit.ko",
+    "lib/crypto/tests/aes_ccm_kunit.ko",
+    "lib/crypto/tests/aes_gcm_kunit.ko",
     "lib/crypto/tests/blake2b_kunit.ko",
     "lib/crypto/tests/blake2s_kunit.ko",
     "lib/crypto/tests/chacha20poly1305_kunit.ko",
