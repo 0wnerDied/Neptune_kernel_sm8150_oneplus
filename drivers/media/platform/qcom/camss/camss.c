@@ -2028,6 +2028,7 @@ static const struct camss_subdev_resources csid_res_sm8150[] = {
 		.reg = { "csid0" },
 		.interrupt = { "csid0" },
 		.csid = {
+			.has_ipp = true,
 			.hw_ops = &csid_ops_gen2,
 			.parent_dev_ops = &vfe_parent_dev_ops,
 			.formats = &csid_formats_gen2
@@ -2043,6 +2044,7 @@ static const struct camss_subdev_resources csid_res_sm8150[] = {
 		.reg = { "csid1" },
 		.interrupt = { "csid1" },
 		.csid = {
+			.has_ipp = true,
 			.hw_ops = &csid_ops_gen2,
 			.parent_dev_ops = &vfe_parent_dev_ops,
 			.formats = &csid_formats_gen2
@@ -2093,11 +2095,12 @@ static const struct camss_subdev_resources vfe_res_sm8150[] = {
 		.interrupt = { "vfe0" },
 		.vfe = {
 			.line_num = 4,
+			.camif_wm = VFE_175_CAMIF_RAW_WM,
 			.has_pd = true,
 			.pd_name = "ife0",
 			.hw_ops = &vfe_ops_170,
 			.formats_rdi = &vfe_formats_rdi_845,
-			.formats_pix = &vfe_formats_pix_845
+			.formats_pix = &vfe_formats_camif_8150
 		}
 	},
 	/* VFE1 */
@@ -2112,11 +2115,12 @@ static const struct camss_subdev_resources vfe_res_sm8150[] = {
 		.interrupt = { "vfe1" },
 		.vfe = {
 			.line_num = 4,
+			.camif_wm = VFE_175_CAMIF_RAW_WM,
 			.has_pd = true,
 			.pd_name = "ife1",
 			.hw_ops = &vfe_ops_170,
 			.formats_rdi = &vfe_formats_rdi_845,
-			.formats_pix = &vfe_formats_pix_845
+			.formats_pix = &vfe_formats_camif_8150
 		}
 	},
 	/* VFE_LITE_0 */
@@ -5269,6 +5273,9 @@ static int camss_link_entities(struct camss *camss)
 				for (j = 0; j < camss->vfe[k].res->line_num; j++) {
 					struct v4l2_subdev *csid = &camss->csid[i].subdev;
 					struct v4l2_subdev *vfe = &camss->vfe[k].line[j].subdev;
+
+					if (camss->res->version == CAMSS_8150 && i != k)
+						continue;
 
 					ret = media_create_pad_link(&csid->entity,
 								    MSM_CSID_PAD_FIRST_SRC + j,

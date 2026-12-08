@@ -29,6 +29,11 @@
 #define	CSID_CSI2_RX_IRQ_MASK	0x24
 #define CSID_CSI2_RX_IRQ_CLEAR	0x28
 
+#define CSID_IPP_IRQ_STATUS	0x30
+#define CSID_IPP_IRQ_MASK	0x34
+#define CSID_IPP_IRQ_CLEAR	0x38
+#define		IPP_IRQ_FIFO_OVERFLOW	BIT(2)
+
 #define CSID_CSI2_RDIN_IRQ_STATUS(rdi)		((csid_is_lite(csid) ? 0x30 : 0x40) \
 						 + 0x10 * (rdi))
 #define CSID_CSI2_RDIN_IRQ_MASK(rdi)		((csid_is_lite(csid) ? 0x34 : 0x44) \
@@ -67,6 +72,24 @@
 #define			CGC_MODE_DYNAMIC_GATING		0
 #define			CGC_MODE_ALWAYS_ON		1
 
+#define CSID_IPP_CFG0			0x200
+#define		IPP_CFG0_TIMESTAMP_EN	BIT(0)
+#define		IPP_CFG0_FORMAT_MEASURE	BIT(1)
+#define		IPP_CFG0_PIX_STORE_EN	BIT(7)
+#define		IPP_CFG0_DECODE_FORMAT	12
+#define		IPP_CFG0_DATA_TYPE	16
+#define		IPP_CFG0_ENABLE		BIT(31)
+#define CSID_IPP_CFG1			0x204
+#define CSID_IPP_CTRL			0x208
+#define CSID_IPP_FRM_DROP_PATTERN	0x20c
+#define CSID_IPP_FRM_DROP_PERIOD	0x210
+#define CSID_IPP_IRQ_SUBSAMPLE_PATTERN	0x214
+#define CSID_IPP_IRQ_SUBSAMPLE_PERIOD	0x218
+#define CSID_IPP_PIX_DROP_PATTERN	0x224
+#define CSID_IPP_PIX_DROP_PERIOD	0x228
+#define CSID_IPP_LINE_DROP_PATTERN	0x22c
+#define CSID_IPP_LINE_DROP_PERIOD	0x230
+
 #define CSID_RDI_CFG0(rdi)			((csid_is_lite(csid) ? 0x200 : 0x300) \
 						 + 0x100 * (rdi))
 #define		RDI_CFG0_BYTE_CNTR_EN		0
@@ -101,6 +124,7 @@
 #define		RDI_CTRL_HALT_CMD		0
 #define			HALT_CMD_HALT_AT_FRAME_BOUNDARY		0
 #define			HALT_CMD_RESUME_AT_FRAME_BOUNDARY	1
+#define			HALT_CMD_HALT_IMMEDIATELY		2
 #define		RDI_CTRL_HALT_MODE		2
 
 #define CSID_RDI_FRM_DROP_PATTERN(rdi)			((csid_is_lite(csid) ? 0x20C : 0x30C)\
@@ -319,8 +343,44 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	writel_relaxed(val, csid->base + CSID_RDI_CTRL(port));
 
 	val = readl_relaxed(csid->base + CSID_RDI_CFG0(port));
-	val |=  enable << RDI_CFG0_ENABLE;
+	val |= (u32)enable << RDI_CFG0_ENABLE;
 	writel_relaxed(val, csid->base + CSID_RDI_CFG0(port));
+}
+
+static void csid_configure_ipp(struct csid_device *csid, bool enable)
+{
+	const struct v4l2_mbus_framefmt *src =
+		&csid->fmt[MSM_CSID_PAD_FIRST_SRC + MSM_CSID_IPP];
+	const struct csid_formats *formats = csid->res->formats;
+	const struct csid_format_info *format;
+	u32 cfg;
+
+	if (!enable) {
+		writel_relaxed(0, csid->base + CSID_IPP_IRQ_MASK);
+		writel_relaxed(HALT_CMD_HALT_IMMEDIATELY, csid->base + CSID_IPP_CTRL);
+		writel(0, csid->base + CSID_IPP_CFG0);
+		return;
+	}
+
+	format = csid_get_fmt_entry(formats->formats, formats->nformats, src->code);
+	cfg = format->data_type << IPP_CFG0_DATA_TYPE |
+	      format->decode_format << IPP_CFG0_DECODE_FORMAT |
+	      IPP_CFG0_PIX_STORE_EN | IPP_CFG0_FORMAT_MEASURE | IPP_CFG0_TIMESTAMP_EN;
+
+	writel_relaxed(cfg, csid->base + CSID_IPP_CFG0);
+	/* Use the timestamp strobe after IRQ subsampling. */
+	writel_relaxed(2, csid->base + CSID_IPP_CFG1);
+	writel_relaxed(0, csid->base + CSID_IPP_FRM_DROP_PATTERN);
+	writel_relaxed(1, csid->base + CSID_IPP_FRM_DROP_PERIOD);
+	writel_relaxed(0, csid->base + CSID_IPP_IRQ_SUBSAMPLE_PATTERN);
+	writel_relaxed(1, csid->base + CSID_IPP_IRQ_SUBSAMPLE_PERIOD);
+	writel_relaxed(0, csid->base + CSID_IPP_PIX_DROP_PATTERN);
+	writel_relaxed(1, csid->base + CSID_IPP_PIX_DROP_PERIOD);
+	writel_relaxed(0, csid->base + CSID_IPP_LINE_DROP_PATTERN);
+	writel_relaxed(1, csid->base + CSID_IPP_LINE_DROP_PERIOD);
+	writel_relaxed(IPP_IRQ_FIFO_OVERFLOW, csid->base + CSID_IPP_IRQ_MASK);
+	writel(cfg | IPP_CFG0_ENABLE, csid->base + CSID_IPP_CFG0);
+	writel(HALT_CMD_RESUME_AT_FRAME_BOUNDARY, csid->base + CSID_IPP_CTRL);
 }
 
 static void csid_configure_stream(struct csid_device *csid, u8 enable)
@@ -333,6 +393,12 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 		if (csid->phy.en_vc & BIT(i)) {
 			if (tg->enabled)
 				__csid_configure_testgen(csid, enable, i, 0);
+
+			if (csid->res->has_ipp && i == MSM_CSID_IPP) {
+				__csid_configure_rx(csid, &csid->phy, 0);
+				csid_configure_ipp(csid, enable);
+				continue;
+			}
 
 			__csid_configure_rdi_stream(csid, enable, i, 0);
 			__csid_configure_rx(csid, &csid->phy, 0);
@@ -358,6 +424,7 @@ static int csid_configure_testgen_pattern(struct csid_device *csid, s32 val)
 static irqreturn_t csid_isr(int irq, void *dev)
 {
 	struct csid_device *csid = dev;
+	int num_rdi = csid->res->has_ipp ? MSM_CSID_IPP : MSM_CSID_MAX_SRC_STREAMS;
 	u32 val;
 	u8 reset_done;
 	int i;
@@ -369,8 +436,16 @@ static irqreturn_t csid_isr(int irq, void *dev)
 	val = readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_STATUS);
 	writel_relaxed(val, csid->base + CSID_CSI2_RX_IRQ_CLEAR);
 
+	if (csid->res->has_ipp) {
+		val = readl_relaxed(csid->base + CSID_IPP_IRQ_STATUS);
+		writel_relaxed(val, csid->base + CSID_IPP_IRQ_CLEAR);
+		if (val & IPP_IRQ_FIFO_OVERFLOW)
+			dev_err_ratelimited(csid->camss->dev, "CSID%u IPP FIFO overflow\n",
+					    csid->id);
+	}
+
 	/* Read and clear IRQ status for each enabled RDI channel */
-	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
+	for (i = 0; i < num_rdi; i++)
 		if (csid->phy.en_vc & BIT(i)) {
 			val = readl_relaxed(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(i));
 			writel_relaxed(val, csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(i));

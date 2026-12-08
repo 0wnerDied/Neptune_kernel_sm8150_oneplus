@@ -26,6 +26,7 @@
 
 /* CSID hardware can demultiplex up to 4 outputs */
 #define MSM_CSID_MAX_SRC_STREAMS	4
+#define MSM_CSID_IPP			3
 
 #define CSID_RESET_TIMEOUT_MS 500
 
@@ -141,6 +142,7 @@ struct csid_hw_ops {
 };
 
 struct csid_subdev_resources {
+	bool has_ipp;
 	bool is_lite;
 	const struct csid_hw_ops *hw_ops;
 	const struct parent_dev_ops *parent_dev_ops;

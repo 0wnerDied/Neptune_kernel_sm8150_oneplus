@@ -777,7 +777,8 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 			return -ENOLINK;
 	}
 
-	if (csid->phy.need_vc_update) {
+	if (csid->phy.need_vc_update ||
+	    (csid->res->has_ipp && (csid->phy.en_vc & BIT(MSM_CSID_IPP)))) {
 		csid->res->hw_ops->configure_stream(csid, enable);
 		csid->phy.need_vc_update = false;
 	}
@@ -1303,11 +1304,18 @@ static int csid_link_setup(struct media_entity *entity,
 		struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(entity);
 		struct csid_device *csid = v4l2_get_subdevdata(sd);
 		struct device *dev = csid->camss->dev;
+		u32 channel = BIT(local->index - MSM_CSID_PAD_FIRST_SRC);
 
-		if (flags & MEDIA_LNK_FL_ENABLED)
-			csid->phy.en_vc |= BIT(local->index - 1);
-		else
-			csid->phy.en_vc &= ~BIT(local->index - 1);
+		if (flags & MEDIA_LNK_FL_ENABLED) {
+			/* shortcut: one link with IPP until per-stream start/stop */
+			if (csid->res->has_ipp && csid->phy.en_vc &&
+			    ((csid->phy.en_vc | channel) & BIT(MSM_CSID_IPP)))
+				return -EBUSY;
+
+			csid->phy.en_vc |= channel;
+		} else {
+			csid->phy.en_vc &= ~channel;
+		}
 
 		csid->phy.need_vc_update = true;
 

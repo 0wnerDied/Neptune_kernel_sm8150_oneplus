@@ -33,6 +33,10 @@
 #define		GLOBAL_RESET_CMD_RESET_BYPASS	BIT(31)
 
 #define VFE_CORE_CFG				(0x050)
+#define		CFG_PIXEL_PATTERN_RGGB		(0x0)
+#define		CFG_PIXEL_PATTERN_GRBG		(0x1)
+#define		CFG_PIXEL_PATTERN_BGGR		(0x2)
+#define		CFG_PIXEL_PATTERN_GBRG		(0x3)
 #define		CFG_PIXEL_PATTERN_YCBYCR	(0x4)
 #define		CFG_PIXEL_PATTERN_YCRYCB	(0x5)
 #define		CFG_PIXEL_PATTERN_CBYCRY	(0x6)
@@ -45,8 +49,10 @@
 #define VFE_IRQ_MASK_0					(0x05c)
 #define		MASK_0_CAMIF_SOF			BIT(0)
 #define		MASK_0_CAMIF_EOF			BIT(1)
+#define		MASK_0_CAMIF_REG_UPDATE			BIT(4)
 #define		MASK_0_RDI_REG_UPDATE(n)		BIT((n) + 5)
 #define		MASK_0_IMAGE_MASTER_n_PING_PONG(n)	BIT((n) + 8)
+#define		MASK_0_BUS_IRQ				BIT(9)
 #define		MASK_0_IMAGE_COMPOSITE_DONE_n(n)	BIT((n) + 25)
 #define		MASK_0_RESET_ACK			BIT(31)
 
@@ -62,6 +68,7 @@
 
 #define VFE_IRQ_STATUS_0				(0x06c)
 #define		STATUS_0_CAMIF_SOF			BIT(0)
+#define		STATUS_0_CAMIF_REG_UPDATE		BIT(4)
 #define		STATUS_0_RDI_REG_UPDATE(n)		BIT((n) + 5)
 #define		STATUS_0_IMAGE_MASTER_PING_PONG(n)	BIT((n) + 8)
 #define		STATUS_0_IMAGE_COMPOSITE_DONE(n)	BIT((n) + 25)
@@ -92,8 +99,17 @@
 #define		CFG_FRAME_BASED_EN		BIT(10)
 #define		CFG_RAW_CROP_EN			BIT(22)
 
+#define VFE_CAMIF_IRQ_SUBSAMPLE_PATTERN		(0x49c)
+#define VFE_CAMIF_EPOCH_IRQ			(0x4a0)
+
 #define VFE_REG_UPDATE_CMD			(0x4ac)
+#define		REG_UPDATE_CAMIF		BIT(0)
 #define		REG_UPDATE_RDI(n)		BIT(1 + (n))
+
+#define VFE_CAMIF_RAW_CROP_WIDTH			(0xce4)
+#define VFE_CAMIF_RAW_CROP_HEIGHT		(0xce8)
+#define VFE_RAW_DUMP_CFG			(0xf04)
+#define		RAW_DUMP_CAMIF			(0)
 
 #define VFE_BUS_IRQ_MASK(n)		(0x2044 + (n) * 4)
 #define VFE_BUS_IRQ_CLEAR(n)		(0x2050 + (n) * 4)
@@ -163,6 +179,8 @@
 
 #define VFE_BUS_WM_BUFFER_HEIGHT_CFG(n)		(0x2220 + (n) * 0x100)
 #define VFE_BUS_WM_PACKER_CFG(n)		(0x2224 + (n) * 0x100)
+#define		WM_PACKER_PLAIN16_10		(0x2)
+#define		WM_PACKER_LSB			BIT(4)
 
 #define VFE_BUS_WM_STRIDE(n)			(0x2228 + (n) * 0x100)
 #define		WM_STRIDE_DEFAULT_STRIDE	(0xFF01)
@@ -204,8 +222,42 @@ static void vfe_global_reset(struct vfe_device *vfe)
 	writel_relaxed(reset_bits, vfe->base + VFE_GLOBAL_RESET_CMD);
 }
 
+static void vfe_camif_raw_start(struct vfe_device *vfe, struct vfe_line *line)
+{
+	const struct v4l2_mbus_framefmt *sink = &line->fmt[MSM_VFE_PAD_SINK];
+	u32 last_line = sink->height - 1;
+	u32 pattern;
+
+	switch (sink->code) {
+	case MEDIA_BUS_FMT_SRGGB10_1X10:
+		pattern = CFG_PIXEL_PATTERN_RGGB;
+		break;
+	case MEDIA_BUS_FMT_SGRBG10_1X10:
+		pattern = CFG_PIXEL_PATTERN_GRBG;
+		break;
+	case MEDIA_BUS_FMT_SGBRG10_1X10:
+		pattern = CFG_PIXEL_PATTERN_GBRG;
+		break;
+	default:
+		pattern = CFG_PIXEL_PATTERN_BGGR;
+		break;
+	}
+
+	writel_relaxed(pattern, vfe->base + VFE_CORE_CFG);
+	writel_relaxed(RAW_DUMP_CAMIF, vfe->base + VFE_RAW_DUMP_CFG);
+	writel_relaxed(sink->width - 1, vfe->base + VFE_CAMIF_RAW_CROP_WIDTH);
+	writel_relaxed(last_line, vfe->base + VFE_CAMIF_RAW_CROP_HEIGHT);
+	writel_relaxed(1, vfe->base + VFE_CAMIF_IRQ_SUBSAMPLE_PATTERN);
+	writel_relaxed((last_line * 2 / 3) << 16 | min(last_line, 20U),
+		       vfe->base + VFE_CAMIF_EPOCH_IRQ);
+	writel_relaxed(CMD_CLEAR_CAMIF_STATUS, vfe->base + VFE_CAMIF_CMD);
+	writel_relaxed(CFG_RAW_CROP_EN | CFG_VFE_OUTPUT_EN | CFG_BUS_OUTPUT_EN,
+		       vfe->base + VFE_CAMIF_CFG);
+}
+
 static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 {
+	const struct v4l2_pix_format_mplane *pix = &line->video_out.active_fmt.fmt.pix_mp;
 	u32 val;
 
 	/*Set Debug Registers*/
@@ -228,23 +280,26 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 
 	writel_relaxed(0xf, vfe->base + VFE_BUS_WM_BURST_LIMIT(wm));
 
-	val = WM_BUFFER_DEFAULT_WIDTH;
-	writel_relaxed(val, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+	if (vfe_line_is_camif_raw(line)) {
+		vfe_camif_raw_start(vfe, line);
+		writel_relaxed(pix->width * 2, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+		writel_relaxed(pix->height, vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
+		writel_relaxed(WM_PACKER_PLAIN16_10 | WM_PACKER_LSB,
+			       vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
+		writel_relaxed(pix->plane_fmt[0].bytesperline,
+			       vfe->base + VFE_BUS_WM_STRIDE(wm));
+	} else {
+		writel_relaxed(WM_BUFFER_DEFAULT_WIDTH,
+			       vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+		writel_relaxed(0, vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
+		writel_relaxed(0, vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
+		writel_relaxed(WM_STRIDE_DEFAULT_STRIDE, vfe->base + VFE_BUS_WM_STRIDE(wm));
+	}
 
-	val = 0;
-	writel_relaxed(val, vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
-
-	val = 0;
-	writel_relaxed(val, vfe->base + VFE_BUS_WM_PACKER_CFG(wm)); // XXX 1 for PLAIN8?
-
-	/* Configure stride for RDIs */
-	val = WM_STRIDE_DEFAULT_STRIDE;
-	writel_relaxed(val, vfe->base + VFE_BUS_WM_STRIDE(wm));
-
-	/* Enable WM */
-	val = 1 << WM_CFG_EN |
-	      MODE_MIPI_RAW << WM_CFG_MODE;
-	writel_relaxed(val, vfe->base + VFE_BUS_WM_CFG(wm));
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_FRAMEDROP_PERIOD(wm));
+	writel_relaxed(1, vfe->base + VFE_BUS_WM_FRAMEDROP_PATTERN(wm));
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(wm));
+	writel_relaxed(1, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(wm));
 }
 
 static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
@@ -259,14 +314,28 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 	struct v4l2_pix_format_mplane *pix =
 		&line->video_out.active_fmt.fmt.pix_mp;
 	u32 stride = pix->plane_fmt[0].bytesperline;
+	u32 cfg = BIT(WM_CFG_EN);
+
+	if (!vfe_line_is_camif_raw(line))
+		cfg |= MODE_MIPI_RAW << WM_CFG_MODE;
 
 	writel_relaxed(addr, vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
 	writel_relaxed(stride * pix->height, vfe->base + VFE_BUS_WM_FRAME_INC(wm));
+	/* Load the first buffer before enabling DMA. */
+	writel(cfg, vfe->base + VFE_BUS_WM_CFG(wm));
+}
+
+static u32 vfe_reg_update_mask(struct vfe_device *vfe, enum vfe_line_id line_id)
+{
+	if (vfe_line_is_camif_raw(&vfe->line[line_id]))
+		return REG_UPDATE_CAMIF;
+
+	return REG_UPDATE_RDI(line_id);
 }
 
 static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 {
-	vfe->reg_update |= REG_UPDATE_RDI(line_id);
+	vfe->reg_update |= vfe_reg_update_mask(vfe, line_id);
 
 	/* Enforce ordering between previous reg writes and reg update */
 	wmb();
@@ -280,11 +349,23 @@ static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 static inline void vfe_reg_update_clear(struct vfe_device *vfe,
 					enum vfe_line_id line_id)
 {
-	vfe->reg_update &= ~REG_UPDATE_RDI(line_id);
+	vfe->reg_update &= ~vfe_reg_update_mask(vfe, line_id);
 }
 
 static void vfe_enable_irq_common(struct vfe_device *vfe)
 {
+	if (vfe->res->camif_wm) {
+		writel_relaxed(MASK_0_RESET_ACK | MASK_0_BUS_IRQ | MASK_0_CAMIF_REG_UPDATE |
+			       MASK_0_RDI_REG_UPDATE(0) | MASK_0_RDI_REG_UPDATE(1) |
+			       MASK_0_RDI_REG_UPDATE(2), vfe->base + VFE_IRQ_MASK_0);
+		writel_relaxed(0, vfe->base + VFE_IRQ_MASK_1);
+		writel_relaxed(0, vfe->base + VFE_BUS_IRQ_MASK(0));
+		writel_relaxed(GENMASK(2, 0) | BIT(vfe->res->camif_wm),
+			       vfe->base + VFE_BUS_IRQ_MASK(1));
+		writel_relaxed(0, vfe->base + VFE_BUS_IRQ_MASK(2));
+		return;
+	}
+
 	vfe_reg_set(vfe, VFE_IRQ_MASK_0, ~0u);
 	vfe_reg_set(vfe, VFE_IRQ_MASK_1, ~0u);
 
@@ -328,7 +409,8 @@ static void vfe_violation_read(struct vfe_device *vfe)
 static irqreturn_t vfe_isr(int irq, void *dev)
 {
 	struct vfe_device *vfe = dev;
-	u32 status0, status1, vfe_bus_status[VFE_LINE_NUM_MAX];
+	u32 vfe_bus_status[3];
+	u32 status0, status1;
 	int i, wm;
 
 	status0 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_0);
@@ -337,7 +419,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	writel_relaxed(status0, vfe->base + VFE_IRQ_CLEAR_0);
 	writel_relaxed(status1, vfe->base + VFE_IRQ_CLEAR_1);
 
-	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
+	for (i = 0; i < ARRAY_SIZE(vfe_bus_status); i++) {
 		vfe_bus_status[i] = readl_relaxed(vfe->base + VFE_BUS_IRQ_STATUS(i));
 		writel_relaxed(vfe_bus_status[i], vfe->base + VFE_BUS_IRQ_CLEAR(i));
 	}
@@ -350,6 +432,27 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 
 	if (status0 & STATUS_0_RESET_ACK)
 		vfe->isr_ops.reset_ack(vfe);
+
+	if (vfe->res->camif_wm) {
+		if (status0 & STATUS_0_CAMIF_REG_UPDATE)
+			vfe->isr_ops.reg_update(vfe, VFE_LINE_PIX);
+
+		for (i = VFE_LINE_RDI0; i < VFE_LINE_PIX; i++)
+			if (status0 & STATUS_0_RDI_REG_UPDATE(i))
+				vfe->isr_ops.reg_update(vfe, i);
+
+		if (!(status0 & MASK_0_BUS_IRQ))
+			return IRQ_HANDLED;
+
+		if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(vfe->res->camif_wm))
+			vfe_buf_done(vfe, vfe->res->camif_wm);
+
+		for (wm = VFE_LINE_RDI0; wm < VFE_LINE_PIX; wm++)
+			if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
+				vfe_buf_done(vfe, wm);
+
+		return IRQ_HANDLED;
+	}
 
 	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++)
 		if (status0 & STATUS_0_RDI_REG_UPDATE(i))
@@ -467,52 +570,7 @@ static void vfe_isr_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
  */
 static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 {
-	struct vfe_line *line = &vfe->line[vfe->wm_output_map[wm]];
-	struct camss_buffer *ready_buf;
-	struct vfe_output *output;
-	unsigned long flags;
-	u32 index;
-	u64 ts = ktime_get_ns();
-
-	spin_lock_irqsave(&vfe->output_lock, flags);
-
-	if (vfe->wm_output_map[wm] == VFE_LINE_NONE) {
-		dev_err_ratelimited(vfe->camss->dev,
-				    "Received wm done for unmapped index\n");
-		goto out_unlock;
-	}
-	output = &vfe->line[vfe->wm_output_map[wm]].output;
-
-	ready_buf = output->buf[0];
-	if (!ready_buf) {
-		dev_err_ratelimited(vfe->camss->dev,
-				    "Missing ready buf %d!\n", output->state);
-		goto out_unlock;
-	}
-
-	ready_buf->vb.vb2_buf.timestamp = ts;
-	ready_buf->vb.sequence = output->sequence++;
-
-	index = 0;
-	output->buf[0] = output->buf[1];
-	if (output->buf[0])
-		index = 1;
-
-	output->buf[index] = vfe_buf_get_pending(output);
-
-	if (output->buf[index])
-		vfe_wm_update(vfe, output->wm_idx[0], output->buf[index]->addr[0], line);
-	else
-		output->gen2.active_num--;
-
-	spin_unlock_irqrestore(&vfe->output_lock, flags);
-
-	vb2_buffer_done(&ready_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
-
-	return;
-
-out_unlock:
-	spin_unlock_irqrestore(&vfe->output_lock, flags);
+	vfe_buf_done(vfe, wm);
 }
 
 static const struct vfe_isr_ops vfe_isr_ops_170 = {
