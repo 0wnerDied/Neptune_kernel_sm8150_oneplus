@@ -50,6 +50,7 @@
 #define DASH_NOTIFY_INVALID_DATA_CMD	_IO(0xff, 12)
 #define DASH_NOTIFY_REQUEST_IRQ		_IO(0xff, 13)
 #define DASH_NOTIFY_UPDATE_DASH_PRESENT	_IOW(0xff, 14, int)
+#define DASH_NOTIFY_ADAPTER_INFO	_IOW(0xff, 15, int)
 #define DASH_MCU_RX_SETTLE_US		25000
 #define DASH_GAUGE_WATCHDOG_MS		15000
 #define DASH_INPUT_RECHECK_MS		500
@@ -84,6 +85,8 @@ enum dash_mcu_event {
 	DASH_MCU_ADAPTER_UPDATE = 0x5b,
 	DASH_MCU_TEMP_OVER = 0x5c,
 	DASH_MCU_BTB_TEMP_OVER = 0x5d,
+	DASH_MCU_ADAPTER_VERSION = 0x5e,
+	DASH_DAEMON_ADAPTER_ID = 0x5f,
 };
 
 /* Two reply bits followed by the zero device bit for BQ27541. */
@@ -102,6 +105,7 @@ enum dash_irq_state {
 enum dash_route {
 	DASH_ROUTE_NORMAL,
 	DASH_ROUTE_MCU,
+	DASH_ROUTE_VERSION,
 	DASH_ROUTE_CHARGING,
 	DASH_ROUTE_RESTORE,
 	DASH_ROUTE_TRIED,
@@ -245,9 +249,14 @@ static void dash_put(void *data)
 	kref_put(&dash->ref, dash_free);
 }
 
+static bool dash_charge_prepared(struct oneplus_dash *dash)
+{
+	return dash->route == DASH_ROUTE_VERSION || dash->route == DASH_ROUTE_CHARGING;
+}
+
 static bool dash_holds_route(struct oneplus_dash *dash)
 {
-	return dash->route == DASH_ROUTE_MCU || dash->route == DASH_ROUTE_CHARGING ||
+	return dash->route == DASH_ROUTE_MCU || dash_charge_prepared(dash) ||
 	       dash->route == DASH_ROUTE_RESTORE;
 }
 
@@ -453,12 +462,10 @@ static int dash_check_connector(struct oneplus_dash *dash, unsigned long *delay)
 	return 0;
 }
 
-static int dash_prepare_gauge(struct oneplus_dash *dash, struct file *file)
+static int dash_hold_gauge(struct oneplus_dash *dash, struct file *file)
 {
 	int ret;
 
-	if (dash->event.code != DASH_MCU_FAST_PRESENT)
-		return -ENODATA;
 	if (!dash->gauge || !dash->tx_pins)
 		return -EOPNOTSUPP;
 	if (dash->gauge_held)
@@ -492,6 +499,22 @@ static int dash_prepare_gauge(struct oneplus_dash *dash, struct file *file)
 
 release:
 	bq27541_release_bus(dash->gauge, dash->misc.parent, BQ27541_BUS_RETURN);
+	return ret;
+}
+
+static int dash_prepare_gauge(struct oneplus_dash *dash, struct file *file)
+{
+	int ret;
+
+	if (dash->event.code != DASH_MCU_FAST_PRESENT)
+		return -ENODATA;
+	if (dash->route != DASH_ROUTE_VERSION)
+		return dash_hold_gauge(dash, file);
+	if (!dash->gauge_held || dash->gauge_file)
+		return -EBUSY;
+	ret = dash_check_battery(dash, true);
+	if (!ret)
+		dash->gauge_file = file;
 	return ret;
 }
 
@@ -647,7 +670,7 @@ static void dash_route_work(struct work_struct *work)
 		if (dash->route == DASH_ROUTE_RESTORE ||
 		    time_after_eq(now, dash->route_deadline) ||
 		    qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent) ||
-		    (dash->route == DASH_ROUTE_CHARGING && dash_check_connector(dash, &delay)))
+		    (dash_charge_prepared(dash) && dash_check_connector(dash, &delay)))
 			dash_restore_route(dash, true);
 		else
 			mod_delayed_work(system_percpu_wq, &dash->route_work,
@@ -749,6 +772,49 @@ static void dash_refresh_deadline(struct oneplus_dash *dash, unsigned long delay
 	mod_delayed_work(system_percpu_wq, &dash->route_work, delay);
 }
 
+static int dash_prepare_charge(struct oneplus_dash *dash, unsigned long *delay)
+{
+	int ret;
+
+	if (time_after_eq(jiffies, dash->route_deadline))
+		return -ETIMEDOUT;
+	ret = dash_check_connector(dash, delay);
+	if (ret)
+		return ret;
+	if (dash->route == DASH_ROUTE_VERSION)
+		return qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent);
+	ret = qcom_smb5_start_dash_charge(dash->input_supply, dash->misc.parent);
+	return ret ?: dash_check_connector(dash, delay);
+}
+
+static int dash_request_adapter_id(struct oneplus_dash *dash, struct file *file)
+{
+	unsigned long delay;
+	int ret, restore_ret;
+
+	if (dash->route != DASH_ROUTE_MCU) {
+		ret = -EOPNOTSUPP;
+		goto restore;
+	}
+	ret = dash_hold_gauge(dash, file);
+	if (ret)
+		goto restore;
+	ret = dash_prepare_charge(dash, &delay);
+	if (ret)
+		goto restore;
+	dash->route = DASH_ROUTE_VERSION;
+	dash->gauge_file = NULL;
+	ret = dash_reply(dash, DASH_MCU_ADAPTER_VERSION, DASH_MCU_ALLOW);
+	if (ret)
+		goto restore;
+	mod_delayed_work(system_percpu_wq, &dash->route_work, delay);
+	return 0;
+
+restore:
+	restore_ret = dash_resync_mcu(dash);
+	return restore_ret ?: ret;
+}
+
 static int dash_allow_fast_charge(struct oneplus_dash *dash, struct file *file)
 {
 	unsigned long delay;
@@ -756,19 +822,12 @@ static int dash_allow_fast_charge(struct oneplus_dash *dash, struct file *file)
 
 	if (dash->event.code != DASH_MCU_FAST_PRESENT)
 		return -ENODATA;
-	if (dash->route != DASH_ROUTE_MCU || !dash->connector_therm)
+	if ((dash->route != DASH_ROUTE_MCU && dash->route != DASH_ROUTE_VERSION) ||
+	    !dash->connector_therm)
 		return -EOPNOTSUPP;
 	if (dash->gauge_file != file)
 		return -EPERM;
-	if (time_after_eq(jiffies, dash->route_deadline))
-		return -ETIMEDOUT;
-	ret = dash_check_connector(dash, &delay);
-	if (ret)
-		return ret;
-	ret = qcom_smb5_start_dash_charge(dash->input_supply, dash->misc.parent);
-	if (ret)
-		return ret;
-	ret = dash_check_connector(dash, &delay);
+	ret = dash_prepare_charge(dash, &delay);
 	if (ret)
 		return ret;
 	dash->route = DASH_ROUTE_CHARGING;
@@ -886,6 +945,8 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case DASH_NOTIFY_BTB_TEMP_OVER:
 		if (arg != cmd + 1)
 			return -EINVAL;
+		if (dash->event.code == DASH_MCU_ADAPTER_VERSION)
+			return dash_request_adapter_id(dash, file);
 		if (dash->event.code != DASH_MCU_BTB_TEMP_OVER)
 			return -ENODATA;
 		return dash_resync_mcu(dash);
@@ -903,6 +964,13 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return dash_holds_route(dash) ? dash_resync_mcu(dash) : 0;
 	case DASH_NOTIFY_UPDATE_DASH_PRESENT:
 		return arg == cmd + 1 ? 0 : -EINVAL;
+	case DASH_NOTIFY_ADAPTER_INFO:
+		if (arg < 1 || arg > 3)
+			return -EINVAL;
+		if (dash->route != DASH_ROUTE_VERSION || dash->event.code != DASH_DAEMON_ADAPTER_ID)
+			return -ENODATA;
+		dash->event.code = DASH_MCU_FAST_PRESENT;
+		return 0;
 	case DASH_NOTIFY_REQUEST_IRQ:
 		if (atomic_read(&dash->irq_state) == DASH_IRQ_RESYNC)
 			return dash_resync_mcu(dash);
@@ -918,7 +986,7 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		}
 
 		dash->event = (struct dash_event){};
-		if (dash->route != DASH_ROUTE_CHARGING)
+		if (!dash_charge_prepared(dash))
 			dash_release_gauge(dash, BQ27541_BUS_RETURN);
 		if (dash->tx_pins) {
 			ret = dash_restore_rx(dash);
@@ -939,7 +1007,7 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	}
 
 rearm_failed:
-	if (dash->route == DASH_ROUTE_CHARGING)
+	if (dash_charge_prepared(dash))
 		dash_resync_mcu(dash);
 	return ret;
 }
@@ -950,7 +1018,7 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 	struct oneplus_dash *dash = file->private_data;
 	s64 settle_us;
 	int i, bit, ret;
-	u8 frame = 0;
+	u8 frame = 0, event;
 
 	if (!size)
 		return 0;
@@ -1006,7 +1074,9 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 		frame = (frame << 1) | bit;
 	}
 
-	switch (frame) {
+	/* dashd interprets the next raw byte as the ID and synthesizes 0x5f. */
+	event = dash->route == DASH_ROUTE_VERSION ? DASH_DAEMON_ADAPTER_ID : frame;
+	switch (event) {
 	case DASH_MCU_FAST_ABSENT:
 		if (dash->route != DASH_ROUTE_CHARGING)
 			dash_release_gauge(dash, BQ27541_BUS_RETURN);
@@ -1023,10 +1093,10 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 		ret = -EFAULT;
 		goto out;
 	}
-	dash->event = (struct dash_event){ .file = file, .code = frame };
+	dash->event = (struct dash_event){ .file = file, .code = event };
 	ret = sizeof(frame);
 out:
-	if (ret < 0 && dash->route == DASH_ROUTE_CHARGING)
+	if (ret < 0 && dash_charge_prepared(dash))
 		dash_resync_mcu(dash);
 	mutex_unlock(&dash->lock);
 	return ret;
