@@ -265,7 +265,7 @@
 	clock-frequency = <100000>;
 	status = "okay";
 
-	dash@26 {
+	dash_mcu: dash@26 {
 		compatible = "oneplus,guacamole-dash";
 		reg = <0x26>;
 
