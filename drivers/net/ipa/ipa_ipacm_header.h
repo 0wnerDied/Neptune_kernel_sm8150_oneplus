@@ -7,8 +7,11 @@
 struct ipa;
 struct ipa_ipacm_header;
 
+#define IPA_IPACM_HDR_MAX_LEN	64
+
 const struct ipa_ipacm_header *ipa_ipacm_header_find(struct ipa *ipa, const char *name);
 int ipa_ipacm_header_pin(struct ipa *ipa, u32 handle, u16 *word);
+const struct ipa_ipacm_header *ipa_ipacm_header_pin_data(struct ipa *ipa, u32 handle);
 void ipa_ipacm_header_unpin(struct ipa *ipa, u32 handle);
 int ipa_ipacm_header_enable(struct ipa *ipa);
 long ipa_ipacm_header_ioctl(struct ipa *ipa, unsigned int cmd, unsigned long arg,

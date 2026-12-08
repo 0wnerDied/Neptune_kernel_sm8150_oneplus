@@ -107,6 +107,7 @@ struct ipa {
 	struct ipa_ipacm_headers *ipacm_headers;
 	struct ipa_ipacm_tables *ipacm_tables;
 	struct ipa_ipacm_nat *ipacm_nat;
+	struct ipa_ipacm_proc_contexts *ipacm_proc;
 
 	void __iomem *reg_virt;
 	const struct regs *regs;

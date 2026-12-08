@@ -14,12 +14,13 @@
 #include "gsi_trans.h"
 #include "ipa.h"
 #include "ipa_cmd.h"
+#include "ipa_ipacm.h"
 #include "ipa_ipacm_header.h"
+#include "ipa_ipacm_proc.h"
 #include "ipa_ipacm_rmnet.h"
 
 #define IPA_IPACM_HDR_BANK_SIZE	0x800
 #define IPA_IPACM_HDR_WORDS	(IPA_IPACM_HDR_BANK_SIZE / sizeof(u32))
-#define IPA_IPACM_HDR_MAX_LEN	64
 #define IPA_IPACM_HDR_L2_TYPES	4
 
 static_assert(sizeof(struct ipa_ipacm_header_add) == 184);
@@ -35,6 +36,7 @@ struct ipa_ipacm_hdr_record {
 	u16 word;
 	bool deleted;
 	bool published;
+	bool wlan_template;
 };
 
 struct ipa_ipacm_headers {
@@ -81,6 +83,7 @@ void ipa_ipacm_header_exit(struct ipa *ipa)
 	struct ipa_ipacm_hdr_record *record;
 	unsigned long handle;
 
+	ipa_ipacm_proc_exit(ipa);
 	if (!headers)
 		return;
 	xa_for_each(&headers->records, handle, record)
@@ -115,7 +118,7 @@ const struct ipa_ipacm_header *ipa_ipacm_header_find(struct ipa *ipa, const char
 {
 	struct ipa_ipacm_hdr_record *record = ipa_ipacm_header_named(ipa->ipacm_headers, name, NULL);
 
-	return record ? &record->header : NULL;
+	return record && !record->wlan_template ? &record->header : NULL;
 }
 
 int ipa_ipacm_header_pin(struct ipa *ipa, u32 handle, u16 *word)
@@ -137,6 +140,22 @@ int ipa_ipacm_header_pin(struct ipa *ipa, u32 handle, u16 *word)
 	record->rule_references++;
 	*word = record->word;
 	return 0;
+}
+
+const struct ipa_ipacm_header *ipa_ipacm_header_pin_data(struct ipa *ipa, u32 handle)
+{
+	struct ipa_ipacm_hdr_record *record;
+	u16 word;
+	int ret;
+
+	if (!handle)
+		return ERR_PTR(-EINVAL);
+	ret = ipa_ipacm_header_pin(ipa, handle, &word);
+	if (ret)
+		return ERR_PTR(ret);
+	record = xa_load(&ipa->ipacm_headers->records, handle);
+
+	return &record->header;
 }
 
 void ipa_ipacm_header_unpin(struct ipa *ipa, u32 handle)
@@ -355,28 +374,38 @@ static int ipa_ipacm_del_headers(struct ipa *ipa, void __user *arg)
 	return ret;
 }
 
-static int ipa_ipacm_header_import_rmnet(struct ipa *ipa,
-					struct ipa_ipacm_header_handle *query)
+static int ipa_ipacm_header_import(struct ipa *ipa, struct ipa_ipacm_header_handle *query,
+				   const struct ipa_ipacm_header *wlan)
 {
-	struct ipa_ipacm_header header = {};
+	struct ipa_ipacm_hdr_record *record;
+	struct ipa_ipacm_header rmnet = {};
+	const struct ipa_ipacm_header *header = wlan;
 	struct ipa_ipacm_header_add add = {};
 	int ret;
 
-	ret = ipa_ipacm_rmnet_header(ipa, query->name, &header);
-	if (ret)
-		return ret;
+	if (!header) {
+		ret = ipa_ipacm_rmnet_header(ipa, query->name, &rmnet);
+		if (ret)
+			return ret;
+		header = &rmnet;
+	}
 	ret = ipa_ipacm_header_init(ipa);
 	if (ret)
 		return ret;
 	if (ipa->ipacm_headers->faulted)
 		return -EIO;
-	strscpy(add.name, header.name);
-	memcpy(add.data, header.data, header.length);
-	add.length = header.length;
-	add.type = header.type;
+	strscpy(add.name, header->name);
+	memcpy(add.data, header->data, header->length);
+	add.length = header->length;
+	add.type = header->type;
+	add.partial = header->partial;
+	add.eth_offset_valid = header->eth_offset_valid;
+	add.eth_offset = header->eth_offset;
 	ret = ipa_ipacm_header_insert(ipa->ipacm_headers, &add);
 	if (ret)
 		return ret;
+	record = xa_load(&ipa->ipacm_headers->records, add.handle);
+	record->wlan_template = !!wlan;
 	ret = ipa_ipacm_header_publish(ipa);
 	if (ret) {
 		ipa_ipacm_header_erase(ipa->ipacm_headers, add.handle);
@@ -390,6 +419,7 @@ static int ipa_ipacm_get_header(struct ipa *ipa, void __user *arg)
 {
 	struct ipa_ipacm_header_handle query = {};
 	struct ipa_ipacm_hdr_record *record;
+	const struct ipa_ipacm_header *wlan;
 	int ret;
 
 	if (copy_from_user(query.name, arg, sizeof(query.name)))
@@ -397,8 +427,17 @@ static int ipa_ipacm_get_header(struct ipa *ipa, void __user *arg)
 	if (!memchr(query.name, '\0', sizeof(query.name)))
 		return -EINVAL;
 	record = ipa_ipacm_header_named(ipa->ipacm_headers, query.name, &query.handle);
+	wlan = ipa_ipacm_wlan_header(ipa, query.name);
+	if (record && record->wlan_template) {
+		if (!wlan)
+			return -ENOENT;
+		if (memcmp(wlan, &record->header, sizeof(*wlan))) {
+			record->deleted = true;
+			record = NULL;
+		}
+	}
 	if (!record) {
-		ret = ipa_ipacm_header_import_rmnet(ipa, &query);
+		ret = ipa_ipacm_header_import(ipa, &query, wlan);
 		if (ret)
 			return ret;
 		record = xa_load(&ipa->ipacm_headers->records, query.handle);
@@ -417,11 +456,14 @@ long ipa_ipacm_header_ioctl(struct ipa *ipa, unsigned int cmd, unsigned long arg
 	struct ipa_ipacm_headers *headers = ipa->ipacm_headers;
 	struct ipa_ipacm_hdr_record *record;
 	unsigned long handle;
+	int ret;
 
 	switch (cmd) {
 	case IPA_IPACM_COMMIT_HEADER:
-		return ipa_ipacm_header_publish(ipa);
+		ret = ipa_ipacm_header_publish(ipa);
+		return ret ?: ipa_ipacm_proc_publish(ipa);
 	case IPA_IPACM_RESET_HEADER:
+		ipa_ipacm_proc_reset(ipa);
 		if (headers)
 			xa_for_each(&headers->records, handle, record)
 				record->deleted = true;
@@ -444,6 +486,9 @@ long ipa_ipacm_header_ioctl(struct ipa *ipa, unsigned int cmd, unsigned long arg
 		return ipa_ipacm_del_headers(ipa, argp);
 	case IPA_IPACM_GET_HEADER:
 		return ipa_ipacm_get_header(ipa, argp);
+	case IPA_IPACM_ADD_PROC_CTX:
+	case IPA_IPACM_DEL_PROC_CTX:
+		return ipa_ipacm_proc_batch(ipa, argp, _IOC_NR(cmd) == IPA_IPACM_ADD_PROC_CTX);
 	default:
 		return -ENOIOCTLCMD;
 	}

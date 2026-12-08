@@ -315,13 +315,32 @@ static ssize_t ipa_ipacm_write(struct file *file, const char __user *buf, size_t
 	return count;
 }
 
+const struct ipa_ipacm_header *ipa_ipacm_wlan_header(struct ipa *ipa, const char *name)
+{
+	struct ipa_ipacm_interface *iface;
+	struct ipa_ipacm *ctx;
+	unsigned int i;
+
+	guard(rcu)();
+	ctx = rcu_dereference(ipa_ipacm_device);
+	if (!ctx || ctx->misc.parent != ipa->dev)
+		return NULL;
+
+	/* The caller holds the interface registry mutex through its use. */
+	lockdep_assert_held(&ctx->lock);
+	list_for_each_entry(iface, &ctx->interfaces, node)
+		for (i = 0; i < ARRAY_SIZE(iface->headers); i++)
+			if (!strcmp(name, iface->headers[i].name))
+				return &iface->headers[i];
+
+	return NULL;
+}
+
 static long ipa_ipacm_copy_header(struct ipa_ipacm *ctx, void __user *arg)
 {
 	const struct ipa_ipacm_header *header;
 	struct ipa_ipacm_header rmnet_header;
-	struct ipa_ipacm_interface *iface;
 	char name[IPA_IPACM_NAME_MAX];
-	unsigned int i;
 	int ret;
 
 	if (copy_from_user(name, arg, sizeof(name)))
@@ -332,13 +351,10 @@ static long ipa_ipacm_copy_header(struct ipa_ipacm *ctx, void __user *arg)
 	if (!ctx->ipa)
 		return -ENODEV;
 	header = ipa_ipacm_header_find(ctx->ipa, name);
+	if (!header)
+		header = ipa_ipacm_wlan_header(ctx->ipa, name);
 	if (header)
 		return copy_to_user(arg, header, sizeof(*header)) ? -EFAULT : 0;
-	list_for_each_entry(iface, &ctx->interfaces, node)
-		for (i = 0; i < ARRAY_SIZE(iface->headers); i++)
-			if (!strcmp(name, iface->headers[i].name))
-				return copy_to_user(arg, &iface->headers[i], sizeof(iface->headers[i])) ?
-					-EFAULT : 0;
 	ret = ipa_ipacm_rmnet_header(ctx->ipa, name, &rmnet_header);
 	if (ret)
 		return ret;
