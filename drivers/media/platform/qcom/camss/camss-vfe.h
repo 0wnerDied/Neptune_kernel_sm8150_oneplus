@@ -114,6 +114,13 @@ struct vfe_175_ubwc_config {
 	struct vfe_175_ubwc_plane plane[2];
 };
 
+struct vfe_175_stripe {
+	u32 width;
+	/* Linear byte offset or UBWC horizontal start pixel. */
+	u32 offset;
+	u32 tile;
+};
+
 struct vfe_output {
 	u8 wm_num;
 	u8 wm_idx[VFE_175_CAMIF_MAX_PLANES];
@@ -157,6 +164,8 @@ struct vfe_line {
 	enum vfe_175_camif_output camif_output;
 	struct vfe_175_plane_layout camif_planes[2];
 	struct vfe_175_ubwc_config camif_ubwc;
+	struct vfe_175_stripe camx_stripes[VFE_175_CAMIF_MAX_PLANES];
+	unsigned long camx_sync_mask;
 	struct vfe_175_aux_output aux[VFE_175_AUX_COUNT];
 	u8 num_aux;
 	struct vfe_output output;
