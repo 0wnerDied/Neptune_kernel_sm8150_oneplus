@@ -234,6 +234,9 @@ enum rproc_features {
  * @attach_work: workqueue for attaching rproc
  * @crash_handler: workqueue for handling a crash
  * @crash_handler_lock: serializes crash handler queueing and deletion
+ * @crash_pending: a crash reason is queued for the crash handler
+ * @pending_crash_type: reason for the first queued crash report
+ * @crash_type: reason for the crash currently handled by recovery
  * @deleting: remoteproc deletion has begun
  * @crash_cnt: crash counter
  * @recovery_disabled: flag that state if recovery was disabled
@@ -299,6 +302,9 @@ struct rproc {
 	struct cdev cdev;
 	bool cdev_put_on_release;
 	DECLARE_BITMAP(features, RPROC_MAX_FEATURES);
+	bool crash_pending;
+	enum rproc_crash_type pending_crash_type;
+	enum rproc_crash_type crash_type;
 };
 
 /**
