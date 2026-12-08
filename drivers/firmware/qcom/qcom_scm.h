@@ -7,6 +7,33 @@
 struct device;
 struct qcom_tzmem_pool;
 
+struct qcom_qseecom_sg_info {
+	u32 index_flags;
+	u32 size_count;
+};
+
+struct qcom_qseecom_listener_ops {
+	int (*dispatch)(u32 id, struct qcom_qseecom_sg_info *sg_info);
+	void (*complete)(u32 id, bool consumed);
+};
+
+int qcom_scm_qseecom_get_version(u32 *version);
+bool qcom_scm_qseecom_legacy_whitelist(void);
+int qcom_scm_qseecom_legacy_load(phys_addr_t image, u32 mdt_len, u32 image_len,
+				 u32 *app_id, bool whitelist,
+				 const struct qcom_qseecom_listener_ops *listener,
+				 bool *pending);
+int qcom_scm_qseecom_legacy_unload(u32 app_id, bool whitelist,
+				   const struct qcom_qseecom_listener_ops *listener,
+				   bool *pending);
+int qcom_scm_qseecom_legacy_register(u32 id, phys_addr_t phys, u32 size, bool *pending);
+int qcom_scm_qseecom_legacy_deregister(u32 id);
+int qcom_scm_qseecom_legacy_send(u32 app_id, phys_addr_t req, u32 req_len,
+				 phys_addr_t rsp, u32 rsp_len, bool whitelist,
+				 const struct qcom_qseecom_sg_info *sg_info,
+				 const struct qcom_qseecom_listener_ops *listener,
+				 bool *pending);
+
 enum qcom_scm_convention {
 	SMC_CONVENTION_UNKNOWN,
 	SMC_CONVENTION_LEGACY,
@@ -114,6 +141,9 @@ int qcom_scm_shm_bridge_enable(struct device *scm_dev);
 #define QCOM_SCM_SVC_INFO		0x06
 #define QCOM_SCM_INFO_IS_CALL_AVAIL	0x01
 
+#define QCOM_SCM_SVC_PWR		0x09
+#define QCOM_SCM_PWR_DEASSERT_PS_HOLD	0x02
+
 #define QCOM_SCM_SVC_MP				0x0c
 #define QCOM_SCM_MP_RESTORE_SEC_CFG		0x02
 #define QCOM_SCM_MP_IOMMU_SECURE_PTBL_SIZE	0x03
@@ -125,6 +155,15 @@ int qcom_scm_shm_bridge_enable(struct device *scm_dev);
 #define QCOM_SCM_MP_SHM_BRIDGE_ENABLE		0x1c
 #define QCOM_SCM_MP_SHM_BRIDGE_DELETE		0x1d
 #define QCOM_SCM_MP_SHM_BRIDGE_CREATE		0x1e
+
+#define QCOM_SCM_SVC_DCVS		0x0d
+#define QCOM_SCM_DCVS_RESET		0x07
+#define QCOM_SCM_DCVS_UPDATE		0x08
+#define QCOM_SCM_DCVS_INIT		0x09
+#define QCOM_SCM_DCVS_UPDATE_V2		0x0a
+#define QCOM_SCM_DCVS_INIT_V2		0x0b
+#define QCOM_SCM_DCVS_INIT_CA_V2		0x0c
+#define QCOM_SCM_DCVS_UPDATE_CA_V2	0x0d
 
 #define QCOM_SCM_SVC_OCMEM		0x0f
 #define QCOM_SCM_OCMEM_LOCK_CMD		0x01
@@ -149,6 +188,9 @@ int qcom_scm_shm_bridge_enable(struct device *scm_dev);
 #define QCOM_SCM_SMMU_PT_FORMAT			0x01
 #define QCOM_SCM_SMMU_CONFIG_ERRATA1		0x03
 #define QCOM_SCM_SMMU_CONFIG_ERRATA1_CLIENT_ALL	0x02
+
+#define QCOM_SCM_SVC_TSENS		0x1e
+#define QCOM_SCM_TSENS_REINIT		0x05
 
 #define QCOM_SCM_SVC_WAITQ			0x24
 #define QCOM_SCM_WAITQ_RESUME			0x02

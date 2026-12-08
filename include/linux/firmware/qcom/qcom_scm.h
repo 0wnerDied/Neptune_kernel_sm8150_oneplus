@@ -60,6 +60,7 @@ enum qcom_scm_ice_cipher {
 #define QCOM_SCM_PERM_RWX (QCOM_SCM_PERM_RW | QCOM_SCM_PERM_EXEC)
 
 bool qcom_scm_is_available(void);
+int qcom_scm_tsens_reinit(void);
 
 int qcom_scm_set_cold_boot_addr(void *entry);
 int qcom_scm_set_warm_boot_addr(void *entry);
@@ -139,6 +140,15 @@ int qcom_scm_lmh_dcvsh(u32 payload_fn, u32 payload_reg, u32 payload_val,
 int qcom_scm_lmh_profile_change(u32 profile_id);
 bool qcom_scm_lmh_dcvsh_available(void);
 
+bool qcom_scm_dcvs_core_available(void);
+bool qcom_scm_dcvs_ca_available(void);
+int qcom_scm_dcvs_reset(void);
+int qcom_scm_dcvs_init_v2(const u32 *table, size_t size, u32 *version);
+int qcom_scm_dcvs_init_ca_v2(const u32 *params, size_t size);
+int qcom_scm_dcvs_update_v2(int level, s64 total_time, s64 busy_time, int *delta);
+int qcom_scm_dcvs_update_ca_v2(int level, s64 total_time, s64 busy_time,
+			      int context_count, int *delta);
+
 /*
  * Request TZ to program set of access controlled registers necessary
  * irrespective of any features
@@ -194,5 +204,19 @@ int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
 			     u64 *result, u64 *response_type);
 int qcom_scm_qtee_callback_response(phys_addr_t buf, size_t buf_size,
 				    u64 *result, u64 *response_type);
+int qcom_scm_qtee_invoke_smc_legacy(phys_addr_t inbuf, size_t inbuf_size,
+				    phys_addr_t outbuf, size_t outbuf_size,
+				    u64 *result, u64 *resp_type, u64 *data);
+int qcom_scm_qtee_callback_response_legacy(phys_addr_t buf, size_t buf_size,
+					   u64 *result, u64 *resp_type,
+					   u64 *data);
+
+#ifdef CONFIG_QCOM_QSEECOM_LEGACY
+struct qcom_qseecom_listener_ops;
+
+int qcom_scm_qseecom_legacy_process_listener(
+	bool whitelist, const struct qcom_qseecom_listener_ops *listener,
+	u32 *result, u64 *response_type, unsigned int *data, bool *pending);
+#endif
 
 #endif
