@@ -66,6 +66,14 @@ description: |
       For PMX65, smps1 - smps8, ldo1 - ldo21
       For PMX75, smps1 - smps10, ldo1 - ldo21
 
+$defs:
+  always-wait-for-ack:
+    description: |
+      Boolean flag which indicates that the application processor must wait
+      for an ACK or a NACK from RPMh for every request sent for this regulator
+      including those which are for a strictly lower power state.
+    $ref: /schemas/types.yaml#/definitions/flag
+
 properties:
   compatible:
     enum:
@@ -117,12 +125,7 @@ properties:
     pattern: "^[a-n]|[A-N]_E[0-3]+$"
 
   qcom,always-wait-for-ack:
-    description: |
-        Boolean flag which indicates that the application processor
-        must wait for an ACK or a NACK from RPMh for every request
-        sent for this regulator including those which are for a
-        strictly lower power state.
-    $ref: /schemas/types.yaml#/definitions/flag
+    $ref: '#/$defs/always-wait-for-ack'
 
   vdd-flash-supply:
     description: Input supply phandle of flash.
@@ -135,7 +138,30 @@ properties:
     $ref: regulator.yaml#
     unevaluatedProperties: false
     description: BOB regulator node.
+    properties:
+      qcom,always-wait-for-ack:
+        $ref: '#/$defs/always-wait-for-ack'
+      qcom,extra-vrm-vote-microvolt:
+        const: 3300000
+        description:
+          Additional nominal voltage vote accepted by the firmware for the
+          PM8150L bobc1 resource. This value is encoded as a millivolt vote.
+      qcom,pwm-load-threshold-microamp:
+        minimum: 1
+        maximum: 2147483647
+        description:
+          Aggregate active consumer load at which the PM8150L bobc1 resource
+          switches from automatic mode to forced PWM.
+      qcom,sleep-pfm-load-threshold-microamp:
+        minimum: 1
+        maximum: 2147483646
+        description:
+          PM8150L bobc1 load at which the sleep vote changes from pass
+          through to PFM. The active-only client keeps the awake vote
+          at AUTO below the PWM threshold. Both sets use PWM above it.
     dependencies:
+      qcom,sleep-pfm-load-threshold-microamp: [ qcom,pwm-load-threshold-microamp ]
+      qcom,pwm-load-threshold-microamp: [ regulator-allow-set-load ]
       regulator-allow-set-load: [ regulator-allowed-modes ]
 
 patternProperties:
@@ -144,6 +170,24 @@ patternProperties:
     $ref: regulator.yaml#
     unevaluatedProperties: false
     description: smps/ldo regulator nodes(s).
+    properties:
+      qcom,always-wait-for-ack:
+        $ref: '#/$defs/always-wait-for-ack'
+      qcom,xob:
+        type: boolean
+        description:
+          Firmware routes this fixed-voltage regulator through an XOB
+          resource. Only the enable register is available.
+    if:
+      required: [ 'qcom,xob' ]
+    then:
+      required:
+        - regulator-min-microvolt
+        - regulator-max-microvolt
+      properties:
+        regulator-initial-mode: false
+        regulator-allowed-modes: false
+        regulator-allow-set-load: false
     dependencies:
       regulator-allow-set-load: [ regulator-allowed-modes ]
 
@@ -152,6 +196,21 @@ required:
   - qcom,pmic-id
 
 allOf:
+  - if:
+      not:
+        properties:
+          compatible:
+            const: qcom,pm8150l-rpmh-regulators
+          qcom,pmic-id:
+            const: c
+    then:
+      properties:
+        bob:
+          properties:
+            qcom,extra-vrm-vote-microvolt: false
+            qcom,pwm-load-threshold-microamp: false
+            qcom,sleep-pfm-load-threshold-microamp: false
+
   - if:
       properties:
         compatible:
