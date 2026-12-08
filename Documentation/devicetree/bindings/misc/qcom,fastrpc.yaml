@@ -29,6 +29,9 @@ properties:
               - qcom,maili-fastrpc
               - qcom,nord-fastrpc
           - const: qcom,kaanapali-fastrpc
+      - items:
+          - const: qcom,sm8150-sdsp-fastrpc
+          - const: qcom,fastrpc
 
   label:
     enum:
@@ -73,10 +76,10 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32-array
 
   "#address-cells":
-    const: 1
+    enum: [1, 2]
 
   "#size-cells":
-    const: 0
+    enum: [0, 2]
 
 patternProperties:
   "(compute-)?cb@[0-9]*$":
@@ -98,6 +101,10 @@ patternProperties:
         minItems: 1
         maxItems: 10
 
+      memory-region:
+        maxItems: 1
+        description: IOVA reservations delimiting the context bank's DMA window.
+
       qcom,nsessions:
         $ref: /schemas/types.yaml#/definitions/uint32
         default: 1
@@ -109,6 +116,31 @@ patternProperties:
       - reg
 
     additionalProperties: false
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: qcom,sm8150-sdsp-fastrpc
+    then:
+      properties:
+        label:
+          const: sdsp
+        "#address-cells":
+          const: 2
+        "#size-cells":
+          const: 2
+      patternProperties:
+        "(compute-)?cb@[0-9]*$":
+          required:
+            - memory-region
+    else:
+      properties:
+        "#address-cells":
+          const: 1
+        "#size-cells":
+          const: 0
 
 required:
   - compatible
