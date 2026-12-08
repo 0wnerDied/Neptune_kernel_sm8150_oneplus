@@ -14,7 +14,9 @@
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/proc_fs.h>
+#include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
@@ -31,8 +33,15 @@
 #define DASH_IMAGE_SIZE			(DASH_FLASH_RECORD_SIZE * DASH_FLASH_RECORDS)
 
 #define DASH_NOTIFY_FIRMWARE_UPDATE	_IO(0xff, 1)
+#define DASH_NOTIFY_FAST_PRESENT	_IOW(0xff, 2, int)
+#define DASH_NOTIFY_FAST_ABSENT		_IOW(0xff, 3, int)
 #define DASH_NOTIFY_REQUEST_IRQ		_IO(0xff, 13)
 #define DASH_MCU_RX_SETTLE_US		25000
+
+enum dash_mcu_event {
+	DASH_MCU_FAST_PRESENT = 0x52,
+	DASH_MCU_FAST_ABSENT = 0x54,
+};
 
 enum dash_irq_state {
 	DASH_IRQ_MASKED,
@@ -52,6 +61,9 @@ struct oneplus_dash {
 	struct gpio_desc *reset;
 	struct gpio_desc *clock;
 	struct gpio_desc *data;
+	struct pinctrl *pins;
+	struct pinctrl_state *rx_pins;
+	struct pinctrl_state *tx_pins;
 	struct miscdevice misc;
 	struct proc_dir_entry *warp_node;
 	/* Serialize GPIO transactions and changes to the application state. */
@@ -61,6 +73,7 @@ struct oneplus_dash {
 	atomic_t irq_state;
 	ktime_t irq_masked_at;
 	int irq;
+	u8 pending_event;
 	bool firmware_seen;
 	bool running;
 	bool removed;
@@ -217,6 +230,55 @@ static void dash_arm_irq(struct oneplus_dash *dash)
 	enable_irq(dash->irq);
 }
 
+static int dash_restore_rx(struct oneplus_dash *dash)
+{
+	int ret, pins_ret;
+
+	ret = gpiod_direction_input(dash->data);
+	pins_ret = pinctrl_select_state(dash->pins, dash->rx_pins);
+	return ret ?: pins_ret;
+}
+
+static int dash_reject_fast_charge(struct oneplus_dash *dash,
+				   enum dash_mcu_event event)
+{
+	/* The two rejection bits are followed by the BQ27541 device bit. */
+	static const u8 reply[] = { 1, 1, 0 };
+	int i, ret, restore_ret;
+
+	if (dash->pending_event != event)
+		return -ENODATA;
+	if (!dash->tx_pins)
+		return -EOPNOTSUPP;
+
+	dash->pending_event = 0;
+	usleep_range(2000, 2100);
+	ret = gpiod_direction_output(dash->data, 0);
+	if (ret)
+		goto restore;
+	ret = pinctrl_select_state(dash->pins, dash->tx_pins);
+	if (ret)
+		goto restore;
+
+	for (i = 0; i < ARRAY_SIZE(reply); i++) {
+		ret = gpiod_set_value_cansleep(dash->data, reply[i]);
+		if (ret)
+			break;
+		ret = gpiod_set_value_cansleep(dash->clock, 0);
+		if (ret)
+			break;
+		usleep_range(1000, 1100);
+		ret = gpiod_set_value_cansleep(dash->clock, 1);
+		if (ret)
+			break;
+		usleep_range(19000, 20000);
+	}
+
+restore:
+	restore_ret = dash_restore_rx(dash);
+	return ret ?: restore_ret;
+}
+
 static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct oneplus_dash *dash = file->private_data;
@@ -238,6 +300,20 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			dash_arm_irq(dash);
 		}
 		return 0;
+	case DASH_NOTIFY_FAST_PRESENT:
+		/* dashd passes a scalar command offset despite the _IOW encoding. */
+		if (arg == cmd + 1)
+			return -EOPNOTSUPP;
+		if (arg != cmd + 2 && arg != cmd + 3)
+			return -EINVAL;
+		ret = dash_reject_fast_charge(dash, DASH_MCU_FAST_PRESENT);
+		return ret ?: (arg == cmd + 3 ? -EOPNOTSUPP : 0);
+	case DASH_NOTIFY_FAST_ABSENT:
+		if (arg == cmd + 2)
+			return -EOPNOTSUPP;
+		if (arg != cmd + 1)
+			return -EINVAL;
+		return dash_reject_fast_charge(dash, DASH_MCU_FAST_ABSENT);
 	case DASH_NOTIFY_REQUEST_IRQ:
 		if (!dash->running)
 			return -EAGAIN;
@@ -250,6 +326,12 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			break;
 		}
 
+		dash->pending_event = 0;
+		if (dash->tx_pins) {
+			ret = dash_restore_rx(dash);
+			if (ret)
+				return ret;
+		}
 		ret = gpiod_set_value_cansleep(dash->clock, 0);
 		if (ret)
 			return ret;
@@ -301,6 +383,7 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 
 	/* A reader can observe PENDING before the handler masks the IRQ. */
 	synchronize_irq(dash->irq);
+	dash->pending_event = 0;
 	settle_us = DASH_MCU_RX_SETTLE_US -
 		    ktime_us_delta(ktime_get(), dash->irq_masked_at);
 	if (settle_us > 0)
@@ -323,7 +406,12 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 		frame = (frame << 1) | bit;
 	}
 
-	ret = put_user(frame, buf) ? -EFAULT : sizeof(frame);
+	if (put_user(frame, buf)) {
+		ret = -EFAULT;
+		goto out;
+	}
+	dash->pending_event = frame;
+	ret = sizeof(frame);
 out:
 	mutex_unlock(&dash->lock);
 	return ret;
@@ -383,6 +471,18 @@ static int dash_probe(struct i2c_client *client)
 	dash->data = devm_gpiod_get(dev, "data", GPIOD_IN);
 	if (IS_ERR(dash->data))
 		return dev_err_probe(dev, PTR_ERR(dash->data), "MCU data GPIO\n");
+
+	if (device_property_match_string(dev, "pinctrl-names", "tx") >= 0) {
+		dash->pins = devm_pinctrl_get(dev);
+		if (IS_ERR(dash->pins))
+			return dev_err_probe(dev, PTR_ERR(dash->pins), "MCU pinctrl\n");
+		dash->rx_pins = pinctrl_lookup_state(dash->pins, PINCTRL_STATE_DEFAULT);
+		if (IS_ERR(dash->rx_pins))
+			return dev_err_probe(dev, PTR_ERR(dash->rx_pins), "MCU input pins\n");
+		dash->tx_pins = pinctrl_lookup_state(dash->pins, "tx");
+		if (IS_ERR(dash->tx_pins))
+			return dev_err_probe(dev, PTR_ERR(dash->tx_pins), "MCU output pins\n");
+	}
 
 	dash->irq = gpiod_to_irq(dash->data);
 	if (dash->irq < 0)

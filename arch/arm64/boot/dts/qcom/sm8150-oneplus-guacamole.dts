@@ -65,11 +65,11 @@
 			reg = <0 0x9c000000 0 0x02400000>;
 			no-map;
 		};
+};
+
 &apps_smmu {
 	interconnects = <&system_noc MASTER_GEM_NOC_SNOC QCOM_ICC_TAG_ACTIVE_ONLY
 			 &config_noc SLAVE_IMEM_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
-};
-
 	};
 };
 
@@ -85,8 +85,9 @@
 		data-gpios = <&tlmm 93 GPIO_ACTIVE_HIGH>;
 		usb-switch-gpios = <&tlmm 94 GPIO_ACTIVE_HIGH>,
 				   <&tlmm 59 GPIO_ACTIVE_HIGH>;
-		pinctrl-names = "default";
+		pinctrl-names = "default", "tx";
 		pinctrl-0 = <&dash_mcu_default>;
+		pinctrl-1 = <&dash_mcu_tx>;
 
 		status = "disabled";
 	};
@@ -101,7 +102,6 @@
 
 &qseecom_mem {
 	compatible = "shared-dma-pool";
-		};
 	pinctrl-0 = <&stm6620_ship_mode_default>;
 
 	debug_uart_active: debug-uart-active-state {
@@ -110,6 +110,7 @@
 		drive-strength = <2>;
 		bias-disable;
 	};
+		};
 	};
 
 	dash_mcu_default: dash-mcu-default-state {
@@ -125,6 +126,13 @@
 			function = "gpio";
 			drive-strength = <16>;
 			bias-pull-down;
+	};
+
+	dash_mcu_tx: dash-mcu-tx-state {
+		pins = "gpio93";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
 };
 
 &uart2 {
@@ -132,6 +140,22 @@
 	pinctrl-1 = <&debug_uart_idle>;
 	pinctrl-2 = <&debug_uart_idle>;
 	pinctrl-names = "default", "sleep", "init";
+	status = "okay";
+};
+&usb_1_hsphy {
+	qcom,hs-disconnect-bp = <2156>;
+	qcom,squelch-detector-bp = <0>;
+	qcom,hs-amplitude-bp = <650>;
+	qcom,pre-emphasis-duration-bp = <20000>;
+	qcom,pre-emphasis-amplitude-bp = <40000>;
+	qcom,hs-rise-fall-time-bp = <5430>;
+	qcom,hs-crossover-voltage-microvolt = <28000>;
+	qcom,hs-output-impedance-micro-ohms = <0>;
+};
+
+
+&gpucc {
+	qcom,qmp = <&aoss_qmp>;
 &slpi_smp2p {
 	wakeup-source;
 
@@ -146,21 +170,5 @@
 		#address-cells = <0>;
 		#interrupt-cells = <2>;
 	};
-};
-
-	status = "okay";
-&gpucc {
-	qcom,qmp = <&aoss_qmp>;
-&usb_1_hsphy {
-	qcom,hs-disconnect-bp = <2156>;
-	qcom,squelch-detector-bp = <0>;
-	qcom,hs-amplitude-bp = <650>;
-	qcom,pre-emphasis-duration-bp = <20000>;
-	qcom,pre-emphasis-amplitude-bp = <40000>;
-	qcom,hs-rise-fall-time-bp = <5430>;
-	qcom,hs-crossover-voltage-microvolt = <28000>;
-	qcom,hs-output-impedance-micro-ohms = <0>;
-};
-
 };
 
