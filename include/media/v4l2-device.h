@@ -175,6 +175,16 @@ int __must_check __v4l2_device_register_subdev(struct v4l2_device *v4l2_dev,
 void v4l2_device_unregister_subdev(struct v4l2_subdev *sd);
 
 /**
+ * v4l2_device_register_subdev_node - Register one subdevice's devnode
+ * @sd: a registered subdevice
+ *
+ * Registers an unrestricted devnode if @sd requests one. The caller
+ * serializes registration against removal and unregisters @sd on error,
+ * including if media interface setup fails after the devnode is created.
+ */
+int __must_check v4l2_device_register_subdev_node(struct v4l2_subdev *sd);
+
+/**
  * __v4l2_device_register_subdev_nodes - Registers device nodes for
  *      all subdevs of the v4l2 device that are marked with the
  *      %V4L2_SUBDEV_FL_HAS_DEVNODE flag.
