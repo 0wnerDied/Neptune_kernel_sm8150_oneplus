@@ -30,6 +30,7 @@ struct csiphy_device;
 struct pid;
 
 #define CAMX_CMD_BUF_I2C	7
+#define CAMX_IFE_MAX_OUTPUTS	(1 + VFE_175_DOWNSCALE_COUNT)
 #define CAMX_IO_MAX_PLANES	3
 #define CAMX_IO_OUTPUT		2
 
@@ -97,6 +98,9 @@ struct camss_camx_ife {
 	struct csiphy_device *phy;
 	struct v4l2_subdev *sensor;
 	struct cam_isp_out_port_info out;
+	struct cam_isp_out_port_info downscale[VFE_175_DOWNSCALE_COUNT];
+	u8 num_downscale;
+	u8 downscale_mask;
 	struct vfe_175_ubwc_config ubwc;
 	struct media_link *added_links[2];
 	struct v4l2_mbus_framefmt old_phy_fmt[MSM_CSIPHY_PADS_NUM];
@@ -309,7 +313,7 @@ enum camx_ife_packet_type {
 
 struct camx_ife_config {
 	struct camx_ife_votes votes;
-	struct camx_ife_output output;
+	struct camx_ife_output outputs[CAMX_IFE_MAX_OUTPUTS];
 	struct vfe_175_ubwc_config ubwc;
 	struct camx_ife_iq *iq;
 	u64 request_id;

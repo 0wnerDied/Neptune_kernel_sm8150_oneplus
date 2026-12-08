@@ -472,10 +472,11 @@ static void vfe_update_buffer_v2(struct vfe_device *vfe, struct vfe_line *line,
 {
 	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
 	const struct vfe_output *output = &line->output;
+	const dma_addr_t *addresses = buf->extended_addr ?: buf->addr;
 	unsigned int i;
 
 	for (i = 0; i < output->wm_num; i++)
-		ops->vfe_wm_update(vfe, output->wm_idx[i], buf->addr[i], line);
+		ops->vfe_wm_update(vfe, output->wm_idx[i], addresses[i], line);
 	ops->reg_update(vfe, line->id);
 }
 
@@ -726,6 +727,8 @@ int vfe_get_output_v2(struct vfe_line *line)
 			output->wm_num = 2;
 			break;
 		}
+		for (i = 0; i < line->num_downscale; i++)
+			output->wm_idx[output->wm_num++] = line->downscale[i].wm;
 	}
 
 	output->wm_idx[0] = wm;

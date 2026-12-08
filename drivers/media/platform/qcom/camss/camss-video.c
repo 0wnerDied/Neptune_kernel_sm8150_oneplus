@@ -158,6 +158,7 @@ static int video_buf_init(struct vb2_buffer *vb)
 						&video->active_fmt.fmt.pix_mp;
 	unsigned int i;
 
+	buffer->extended_addr = NULL;
 	for (i = 0; i < format->num_planes; i++)
 		buffer->addr[i] = vb2_dma_contig_plane_dma_addr(vb, i);
 
