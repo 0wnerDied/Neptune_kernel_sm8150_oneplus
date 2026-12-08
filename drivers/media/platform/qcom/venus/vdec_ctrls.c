@@ -8,6 +8,7 @@
 
 #include "core.h"
 #include "helpers.h"
+#include "msm_vidc.h"
 #include "vdec.h"
 
 static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
@@ -36,6 +37,14 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE:
 		ctr->display_delay_enable = ctrl->val;
 		break;
+	case VIDC_MSM_CID_OUTPUT_ORDER:
+		ctr->display_delay_enable = ctrl->val;
+		ctr->display_delay = 0;
+		break;
+	case VIDC_MSM_CID_PRIORITY:
+	case VIDC_MSM_CID_OPERATING_RATE:
+	case VIDC_MSM_CID_LOW_LATENCY:
+		return venus_msm_session_control(inst, ctrl->id, ctrl->val);
 	case V4L2_CID_MPEG_VIDEO_DEC_CONCEAL_COLOR:
 		ctr->conceal_color = *ctrl->p_new.p_s64;
 		break;
@@ -81,6 +90,11 @@ static int vdec_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 		if (!ret)
 			ctrl->val = hfi_bufreq_get_count_min(&bufreq, ver);
 		break;
+	case V4L2_CID_MIN_BUFFERS_FOR_OUTPUT:
+		ret = venus_helper_get_bufreq(inst, HFI_BUFFER_INPUT, &bufreq);
+		if (!ret)
+			ctrl->val = hfi_bufreq_get_count_min(&bufreq, ver);
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -92,6 +106,35 @@ static const struct v4l2_ctrl_ops vdec_ctrl_ops = {
 	.s_ctrl = vdec_op_s_ctrl,
 	.g_volatile_ctrl = vdec_op_g_volatile_ctrl,
 };
+
+static void vdec_msm_ctrl_init(struct venus_inst *inst)
+{
+	static const char * const output_order[] = { "Display Order", "Decode Order", NULL };
+	static const struct v4l2_ctrl_config controls[] = {
+		{ .id = VIDC_MSM_CID_OUTPUT_ORDER, .name = "Output Order",
+		  .type = V4L2_CTRL_TYPE_MENU, .max = 1, .qmenu = output_order },
+		VIDC_MSM_CTRL(VIDC_MSM_CID_PRIORITY, "Session Priority",
+			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 0),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_OPERATING_RATE, "Set Decoder Operating rate",
+			      V4L2_CTRL_TYPE_INTEGER, 0, INT_MAX, 0),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_LOW_LATENCY, "Low Latency Mode",
+			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 0),
+	};
+	struct v4l2_ctrl *ctrl;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(controls); i++) {
+		struct v4l2_ctrl_config config = controls[i];
+
+		config.ops = &vdec_ctrl_ops;
+		v4l2_ctrl_new_custom(&inst->ctrl_handler, &config, NULL);
+	}
+
+	ctrl = v4l2_ctrl_new_std(&inst->ctrl_handler, &vdec_ctrl_ops,
+				V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 1, VIDEO_MAX_FRAME, 1, 4);
+	if (ctrl)
+		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE;
+}
 
 int vdec_ctrl_init(struct venus_inst *inst)
 {
@@ -178,6 +221,9 @@ int vdec_ctrl_init(struct venus_inst *inst)
 	v4l2_ctrl_new_std(&inst->ctrl_handler, &vdec_ctrl_ops,
 			  V4L2_CID_MPEG_VIDEO_DEC_CONCEAL_COLOR, 0,
 			  0xffffffffffffLL, 1, 0x8000800010LL);
+
+	if (inst->core->msm_vidc)
+		vdec_msm_ctrl_init(inst);
 
 	ret = inst->ctrl_handler.error;
 	if (ret) {

@@ -700,13 +700,27 @@ static int venc_set_properties(struct venus_inst *inst)
 	struct hfi_enable en;
 	struct hfi_ltr_mode ltr_mode;
 	struct hfi_intra_refresh intra_refresh = {};
-	u32 ptype, rate_control, bitrate;
+	u32 ptype, rate_control = HFI_RATE_CONTROL_OFF, bitrate;
 	u32 profile, level;
 	int ret;
 
 	ret = venus_helper_set_work_mode(inst);
 	if (ret)
 		return ret;
+
+	ret = venus_msm_session_properties(inst);
+	if (ret)
+		return ret;
+
+	if (inst->core->msm_vidc &&
+	    (inst->hfi_codec == HFI_VIDEO_CODEC_H264 || inst->hfi_codec == HFI_VIDEO_CODEC_HEVC)) {
+		struct hfi_nal_stream_format_select nal = { .format = ctr->msm_nal_format };
+
+		ret = hfi_session_set_property(inst, HFI_PROPERTY_PARAM_NAL_STREAM_FORMAT_SELECT,
+					       &nal);
+		if (ret)
+			return ret;
+	}
 
 	ptype = HFI_PROPERTY_CONFIG_FRAME_RATE;
 	frate.buffer_type = HFI_BUFFER_OUTPUT;
@@ -723,7 +737,7 @@ static int venc_set_properties(struct venus_inst *inst)
 		struct hfi_h264_8x8_transform h264_transform;
 
 		ptype = HFI_PROPERTY_PARAM_VENC_H264_VUI_TIMING_INFO;
-		info.enable = 1;
+		info.enable = !inst->core->msm_vidc || ctr->msm_vui_timing;
 		info.fixed_framerate = 1;
 		info.time_scale = NSEC_PER_SEC;
 
@@ -795,7 +809,7 @@ static int venc_set_properties(struct venus_inst *inst)
 		 * n > 1 - every n-th I-frame will be IDR frame
 		 */
 		ptype = HFI_PROPERTY_CONFIG_VENC_IDR_PERIOD;
-		idrp.idr_period = 0;
+		idrp.idr_period = ctr->msm_idr_period;
 		ret = hfi_session_set_property(inst, ptype, &idrp);
 		if (ret)
 			return ret;
@@ -848,7 +862,9 @@ static int venc_set_properties(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
-	if (!ctr->rc_enable)
+	if (inst->core->msm_vidc)
+		rate_control = ctr->msm_rate_control;
+	else if (!ctr->rc_enable)
 		rate_control = HFI_RATE_CONTROL_OFF;
 	else if (ctr->bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_VBR)
 		rate_control = ctr->frame_skip_mode ? HFI_RATE_CONTROL_VBR_VFR :
@@ -863,6 +879,13 @@ static int venc_set_properties(struct venus_inst *inst)
 	ret = hfi_session_set_property(inst, ptype, &rate_control);
 	if (ret)
 		return ret;
+
+	if (inst->core->msm_vidc) {
+		en.enable = ctr->msm_bitrate_savings;
+		ret = hfi_session_set_property(inst, HFI_PROPERTY_PARAM_VENC_BITRATE_SAVINGS, &en);
+		if (ret)
+			return ret;
+	}
 
 	if (rate_control == HFI_RATE_CONTROL_CQ && ctr->const_quality) {
 		struct hfi_heic_frame_quality quality = {};

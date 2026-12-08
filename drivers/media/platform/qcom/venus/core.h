@@ -284,6 +284,12 @@ struct vdec_controls {
 };
 
 struct venc_controls {
+	u32 msm_idr_period;
+	u32 msm_rate_control;
+	u32 msm_nal_format;
+	u32 msm_hevc_tier_level;
+	bool msm_vui_timing;
+	bool msm_bitrate_savings;
 	u16 gop_size;
 	u32 num_p_frames;
 	u32 num_b_frames;
@@ -485,6 +491,9 @@ struct venus_inst {
 	struct mutex lock;
 	struct venus_core *core;
 	struct clock_data clk_data;
+	u32 msm_operating_rate;
+	bool msm_realtime;
+	bool msm_low_latency;
 	struct list_head dpbbufs;
 	struct list_head internalbufs;
 	struct list_head registeredbufs;

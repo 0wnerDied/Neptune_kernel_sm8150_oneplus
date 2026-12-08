@@ -32,6 +32,28 @@ struct video_device;
 #define VIDC_MSM_BUF_FLAG_READONLY	0x04000000
 #define VIDC_MSM_BUF_FLAG_IDRFRAME	0x80000000
 
+#define VIDC_MSM_CID_BASE		(V4L2_CTRL_CLASS_CODEC | 0x2000)
+#define VIDC_MSM_CID_NAL_FORMAT		(VIDC_MSM_CID_BASE + 2)
+#define VIDC_MSM_CID_OUTPUT_ORDER	(VIDC_MSM_CID_BASE + 3)
+#define VIDC_MSM_CID_IDR_PERIOD		(VIDC_MSM_CID_BASE + 5)
+#define VIDC_MSM_CID_P_FRAMES		(VIDC_MSM_CID_BASE + 6)
+#define VIDC_MSM_CID_B_FRAMES		(VIDC_MSM_CID_BASE + 7)
+#define VIDC_MSM_CID_REQUEST_IFRAME	(VIDC_MSM_CID_BASE + 8)
+#define VIDC_MSM_CID_AUD		(VIDC_MSM_CID_BASE + 14)
+#define VIDC_MSM_CID_VUI_TIMING		(VIDC_MSM_CID_BASE + 19)
+#define VIDC_MSM_CID_HEVC_PROFILE	(VIDC_MSM_CID_BASE + 40)
+#define VIDC_MSM_CID_HEVC_TIER_LEVEL	(VIDC_MSM_CID_BASE + 41)
+#define VIDC_MSM_CID_PRIORITY		(VIDC_MSM_CID_BASE + 52)
+#define VIDC_MSM_CID_OPERATING_RATE	(VIDC_MSM_CID_BASE + 53)
+#define VIDC_MSM_CID_LOW_LATENCY		(VIDC_MSM_CID_BASE + 56)
+#define VIDC_MSM_CID_BITRATE_SAVINGS	(VIDC_MSM_CID_BASE + 131)
+
+#define VIDC_MSM_HEVC_LEVEL_UNKNOWN	26
+
+#define VIDC_MSM_CTRL(_id, _name, _type, _min, _max, _def) \
+	{ .id = _id, .name = _name, .type = _type, .min = _min, \
+	  .max = _max, .def = _def, .step = 1 }
+
 int venus_msm_register_device(struct video_device *vdev, bool encoder);
 void venus_msm_querycap(struct v4l2_capability *cap, bool encoder);
 int venus_msm_reqbufs(struct file *file, void *fh, struct v4l2_requestbuffers *req);
@@ -42,5 +64,7 @@ void venus_msm_event(struct venus_inst *inst, u32 type, const u32 *data, size_t 
 int venus_msm_flush(struct venus_inst *inst, u32 flags);
 u32 venus_msm_pixel_format(u32 pixfmt, bool to_native);
 u32 venus_msm_buffer_flags(u32 flags, u32 hfi_flags);
+int venus_msm_session_properties(struct venus_inst *inst);
+int venus_msm_session_control(struct venus_inst *inst, u32 id, u32 value);
 
 #endif

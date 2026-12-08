@@ -8,6 +8,7 @@
 #include <linux/hash.h>
 
 #include "hfi_cmds.h"
+#include "core.h"
 
 static enum hfi_version hfi_ver;
 
@@ -619,6 +620,7 @@ static int pkt_session_set_property_1x(struct hfi_session_set_property_pkt *pkt,
 	}
 	case HFI_PROPERTY_PARAM_PROFILE_LEVEL_CURRENT: {
 		struct hfi_profile_level *in = pdata, *pl = prop_data;
+		struct venus_inst *inst = cookie;
 
 		pl->level = in->level;
 		pl->profile = in->profile;
@@ -626,7 +628,7 @@ static int pkt_session_set_property_1x(struct hfi_session_set_property_pkt *pkt,
 			/* Profile not supported, falling back to high */
 			pl->profile = HFI_H264_PROFILE_HIGH;
 
-		if (!pl->level)
+		if (!pl->level && !IS_IRIS1(inst->core))
 			/* Level not supported, falling back to 1 */
 			pl->level = 1;
 
@@ -651,6 +653,8 @@ static int pkt_session_set_property_1x(struct hfi_session_set_property_pkt *pkt,
 		case HFI_RATE_CONTROL_CBR_VFR:
 		case HFI_RATE_CONTROL_VBR_CFR:
 		case HFI_RATE_CONTROL_VBR_VFR:
+		case HFI_RATE_CONTROL_MBR_CFR:
+		case HFI_RATE_CONTROL_MBR_VFR:
 		case HFI_RATE_CONTROL_CQ:
 			break;
 		default:
@@ -1225,6 +1229,12 @@ pkt_session_set_property_4xx(struct hfi_session_set_property_pkt *pkt,
 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*wm);
 		break;
 	}
+	case HFI_PROPERTY_CONFIG_OPERATING_RATE:
+	case HFI_PROPERTY_PARAM_VENC_LOW_LATENCY_MODE:
+	case HFI_PROPERTY_PARAM_VENC_BITRATE_SAVINGS:
+		*(u32 *)prop_data = *(u32 *)pdata;
+		pkt->shdr.hdr.size += sizeof(u32) * 2;
+		break;
 	case HFI_PROPERTY_CONFIG_VIDEOCORES_USAGE: {
 		struct hfi_videocores_usage_type *in = pdata, *cu = prop_data;
 
