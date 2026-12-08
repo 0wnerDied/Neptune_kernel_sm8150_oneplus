@@ -29,6 +29,7 @@
 #include "ipa_resource.h"
 #include "ipa_smp2p.h"
 #include "ipa_sysfs.h"
+#include "ipa_ipacm.h"
 #include "ipa_table.h"
 #include "ipa_uc.h"
 #include "ipa_wdi.h"
@@ -154,6 +155,9 @@ int ipa_setup(struct ipa *ipa)
 		goto err_default_route_clear;
 
 	WRITE_ONCE(ipa->setup_complete, true);
+	ret = ipa_ipacm_start(ipa);
+	if (ret)
+		dev_warn(dev, "Unable to publish the IPA control device: %pe\n", ERR_PTR(ret));
 	ipa_wdi2_notify_ready(ipa);
 
 	dev_info(dev, "IPA driver setup completed successfully\n");
@@ -182,7 +186,8 @@ static void ipa_teardown(struct ipa *ipa)
 	struct ipa_endpoint *command_endpoint;
 
 	/* We're going to tear everything down, as if setup never completed */
-	ipa->setup_complete = false;
+	WRITE_ONCE(ipa->setup_complete, false);
+	ipa_ipacm_stop(ipa);
 
 	ipa_qmi_teardown(ipa);
 	ipa_endpoint_default_route_clear(ipa);
