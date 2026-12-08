@@ -43,6 +43,7 @@
 #define BAT_TEMP_STATUS_COLD_SOFT_LIMIT_BIT		BIT(2)
 #define BAT_TEMP_STATUS_TOO_HOT_BIT			BIT(1)
 #define BAT_TEMP_STATUS_TOO_COLD_BIT			BIT(0)
+#define SMB5_BAT_OV_BIT					BIT(1)
 
 #define BATTERY_CHARGER_STATUS_4			0x0A
 #define CHARGE_CURRENT_POST_JEITA_MASK			GENMASK(7, 0)
@@ -56,6 +57,10 @@
 #define TOO_HOT_ADC_BIT					BIT(2)
 #define HOT_SL_ADC_BIT					BIT(1)
 #define COLD_SL_ADC_BIT					BIT(0)
+#define SMB5_BAT_TEMP_HOT_SOFT_BIT			BIT(5)
+#define SMB5_BAT_TEMP_COLD_SOFT_BIT			BIT(4)
+#define SMB5_BAT_TEMP_TOO_HOT_BIT			BIT(3)
+#define SMB5_BAT_TEMP_TOO_COLD_BIT			BIT(2)
 
 #define CHARGING_ENABLE_CMD				0x42
 #define CHARGING_ENABLE_CMD_BIT				BIT(0)
@@ -1177,16 +1182,53 @@ static int smb5_get_battery_status(struct smb_chip *chip, int *val)
 	return 0;
 }
 
+static int smb5_get_battery_health(struct smb_chip *chip, int *val)
+{
+	unsigned int status;
+	int ret;
+
+	ret = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2,
+			  &status);
+	if (ret)
+		return ret;
+	if (status & SMB5_BAT_OV_BIT) {
+		*val = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+		return 0;
+	}
+
+	ret = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_7,
+			  &status);
+	if (ret)
+		return ret;
+
+	if (status & SMB5_BAT_TEMP_TOO_COLD_BIT)
+		*val = POWER_SUPPLY_HEALTH_COLD;
+	else if (status & SMB5_BAT_TEMP_TOO_HOT_BIT)
+		*val = POWER_SUPPLY_HEALTH_OVERHEAT;
+	else if (status & SMB5_BAT_TEMP_COLD_SOFT_BIT)
+		*val = POWER_SUPPLY_HEALTH_COOL;
+	else if (status & SMB5_BAT_TEMP_HOT_SOFT_BIT)
+		*val = POWER_SUPPLY_HEALTH_WARM;
+	else
+		*val = POWER_SUPPLY_HEALTH_GOOD;
+
+	return 0;
+}
+
 static int smb5_get_battery_property(struct power_supply *psy,
 				     enum power_supply_property prop,
 				     union power_supply_propval *val)
 {
 	struct smb_chip *chip = power_supply_get_drvdata(psy);
 
-	if (prop == POWER_SUPPLY_PROP_STATUS)
+	switch (prop) {
+	case POWER_SUPPLY_PROP_STATUS:
 		return smb5_get_battery_status(chip, &val->intval);
-
-	return power_supply_get_property(chip->fuel_gauge, prop, val);
+	case POWER_SUPPLY_PROP_HEALTH:
+		return smb5_get_battery_health(chip, &val->intval);
+	default:
+		return power_supply_get_property(chip->fuel_gauge, prop, val);
+	}
 }
 
 static const struct power_supply_desc smb5_battery_desc = {
