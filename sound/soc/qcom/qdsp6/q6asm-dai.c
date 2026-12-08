@@ -8,11 +8,13 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
 #include <linux/file.h>
+#include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/time64.h>
 #include <sound/control.h>
 #include <sound/hwdep.h>
 #include <sound/soc.h>
@@ -61,6 +63,7 @@ struct q6asm_legacy_app {
 #define COMPR_PLAYBACK_MAX_FRAGMENT_SIZE (128 * 1024)
 #define COMPR_PLAYBACK_MIN_NUM_FRAGMENTS (4)
 #define COMPR_PLAYBACK_MAX_NUM_FRAGMENTS (16 * 4)
+#define Q6ASM_COMPR_UNITY_GAIN	0x2000
 
 #define ALAC_CH_LAYOUT_MONO   ((101 << 16) | 1)
 #define ALAC_CH_LAYOUT_STEREO ((101 << 16) | 2)
@@ -99,6 +102,7 @@ struct q6asm_dai_rtd {
 	struct snd_pcm_substream *substream;
 	struct snd_compr_stream *cstream;
 	struct snd_codec codec;
+	struct snd_codec next_codec;
 	struct snd_dma_buffer dma_buffer;
 	struct q6dsp_dma_lease *dma_lease;
 	enum q6asm_memory_map_state dma_state;
@@ -114,12 +118,19 @@ struct q6asm_dai_rtd {
 	uint64_t bytes_sent;
 	uint64_t bytes_received;
 	uint64_t copied_total;
+	u64 skipped_bytes;
+	u64 rendered_frames;
 	uint16_t bits_per_sample;
 	snd_pcm_uframes_t queue_ptr;
 	uint16_t source; /* Encoding source bit mask */
 	struct audio_client *audio_client;
 	uint32_t next_track_stream_id;
 	bool next_track;
+	bool next_codec_valid;
+	bool gapless;
+	bool compr_started;
+	bool eos_queued;
+	bool initial_silence_pending;
 	uint32_t stream_id;
 	uint16_t session_id;
 	int fe_id;
@@ -133,6 +144,12 @@ struct q6asm_dai_rtd {
 struct q6asm_dai_data {
 	struct device *dma_dev;
 	struct q6asm_legacy_app *legacy_app;
+	struct q6asm_legacy_offload {
+		struct mutex lock; /* Protects volume and the active decoder. */
+		struct q6asm_dai_rtd *stream;
+		u16 gain[2];
+		bool gapless;
+	} offload;
 	struct snd_soc_dai_driver *dais;
 	int num_dais;
 	long long int sid;
@@ -218,6 +235,7 @@ static const struct snd_pcm_hardware q6asm_dai_hardware_playback = {
 	}
 
 static const struct snd_compr_codec_caps q6asm_compr_caps = {
+	.codec = SND_AUDIOCODEC_MP3,
 	.num_descriptors = 1,
 	.descriptor[0].max_ch = 2,
 	.descriptor[0].sample_rates = {	8000, 11025, 12000, 16000, 22050,
@@ -230,6 +248,12 @@ static const struct snd_compr_codec_caps q6asm_compr_caps = {
 	.descriptor[0].profiles = 0,
 	.descriptor[0].modes = SND_AUDIOCHANMODE_MP3_STEREO,
 	.descriptor[0].formats = 0,
+};
+
+static const u32 q6asm_compr_codecs[] = {
+	SND_AUDIOCODEC_MP3, SND_AUDIOCODEC_AAC, SND_AUDIOCODEC_FLAC,
+	SND_AUDIOCODEC_WMA, SND_AUDIOCODEC_ALAC, SND_AUDIOCODEC_APE,
+	SND_AUDIOCODEC_VORBIS, SND_AUDIOCODEC_PCM,
 };
 
 static void event_handler(uint32_t opcode, uint32_t token,
@@ -1013,96 +1037,91 @@ static int q6asm_dai_hw_params(struct snd_soc_component *component,
 	return 0;
 }
 
+static int q6asm_compr_queue(struct q6asm_dai_rtd *prtd)
+{
+	u64 pending = prtd->bytes_received - prtd->bytes_sent;
+	u32 bytes, flags = 0;
+	int ret;
+
+	lockdep_assert_held(&prtd->lock);
+	if (!prtd->compr_started || prtd->bytes_sent != prtd->copied_total ||
+	    prtd->eos_queued)
+		return 0;
+	if (pending < prtd->pcm_count && !prtd->notify_on_drain)
+		return 0;
+
+	if (!pending) {
+		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id, CMD_EOS);
+		if (ret < 0)
+			return ret;
+		prtd->eos_queued = true;
+		return 0;
+	}
+
+	if (prtd->initial_silence_pending) {
+		ret = q6asm_stream_remove_initial_silence(prtd->audio_client, prtd->stream_id,
+							  prtd->initial_samples_drop);
+		if (ret < 0)
+			return ret;
+		prtd->initial_silence_pending = false;
+	}
+
+	if (pending <= prtd->pcm_count && prtd->cstream->partial_drain) {
+		flags = ASM_LAST_BUFFER_FLAG;
+		ret = q6asm_stream_remove_trailing_silence(prtd->audio_client, prtd->stream_id,
+							   prtd->trailing_samples_drop);
+		if (ret < 0)
+			return ret;
+	}
+
+	bytes = min_t(u64, pending, prtd->pcm_count);
+	ret = q6asm_write_async(prtd->audio_client, prtd->stream_id, bytes, 0, 0, flags);
+	if (!ret)
+		prtd->bytes_sent += bytes;
+	return ret;
+}
+
 static void compress_event_handler(uint32_t opcode, uint32_t token,
 				   void *payload, void *priv)
 {
 	struct q6asm_dai_rtd *prtd = priv;
-	struct snd_compr_stream *substream = prtd->cstream;
-	u32 wflags = 0;
-	uint64_t avail;
-	uint32_t bytes_written, bytes_to_write;
-	bool is_last_buffer = false;
+	struct snd_compr_stream *stream = prtd->cstream;
+	int ret = 0;
 
 	guard(spinlock_irqsave)(&prtd->lock);
 
 	switch (opcode) {
 	case ASM_CLIENT_EVENT_CMD_RUN_DONE:
-		if (!prtd->bytes_sent) {
-			q6asm_stream_remove_initial_silence(prtd->audio_client,
-						    prtd->stream_id,
-						    prtd->initial_samples_drop);
-
-			q6asm_write_async(prtd->audio_client, prtd->stream_id,
-					  prtd->pcm_count, 0, 0, 0);
-			prtd->bytes_sent += prtd->pcm_count;
-		}
-
+		prtd->compr_started = true;
+		ret = q6asm_compr_queue(prtd);
 		break;
 
 	case ASM_CLIENT_EVENT_CMD_EOS_DONE:
-		if (prtd->notify_on_drain) {
-			if (substream->partial_drain) {
-				/*
-				 * Close old stream and make it stale, switch
-				 * the active stream now!
-				 */
-				q6asm_cmd_nowait(prtd->audio_client,
-						 prtd->stream_id,
-						 CMD_CLOSE);
-				/*
-				 * vaild stream ids start from 1, So we are
-				 * toggling this between 1 and 2.
-				 */
-				prtd->stream_id = (prtd->stream_id == 1 ? 2 : 1);
-			}
-
-			snd_compr_drain_notify(prtd->cstream);
-			prtd->notify_on_drain = false;
-
+		if (!prtd->notify_on_drain)
+			break;
+		prtd->notify_on_drain = false;
+		prtd->eos_queued = false;
+		prtd->compr_started = false;
+		if (stream->partial_drain) {
+			q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id, CMD_CLOSE);
+			prtd->stream_id = prtd->next_track_stream_id;
+			prtd->next_track = true;
 		}
+		snd_compr_drain_notify(stream);
 		break;
 
 	case ASM_CLIENT_EVENT_DATA_WRITE_DONE:
-
-		bytes_written = token >> ASM_WRITE_TOKEN_LEN_SHIFT;
-		prtd->copied_total += bytes_written;
-		snd_compr_fragment_elapsed(substream);
-
-		if (prtd->state != Q6ASM_STREAM_RUNNING)
-			break;
-
-		avail = prtd->bytes_received - prtd->bytes_sent;
-		if (avail > prtd->pcm_count) {
-			bytes_to_write = prtd->pcm_count;
-		} else {
-			if (substream->partial_drain || prtd->notify_on_drain)
-				is_last_buffer = true;
-			bytes_to_write = avail;
-		}
-
-		if (bytes_to_write) {
-			if (substream->partial_drain && is_last_buffer) {
-				wflags |= ASM_LAST_BUFFER_FLAG;
-				q6asm_stream_remove_trailing_silence(prtd->audio_client,
-						     prtd->stream_id,
-						     prtd->trailing_samples_drop);
-			}
-
-			q6asm_write_async(prtd->audio_client, prtd->stream_id,
-					  bytes_to_write, 0, 0, wflags);
-
-			prtd->bytes_sent += bytes_to_write;
-		}
-
-		if (prtd->notify_on_drain && is_last_buffer)
-			q6asm_cmd_nowait(prtd->audio_client,
-					 prtd->stream_id, CMD_EOS);
-
+		prtd->copied_total = prtd->bytes_sent;
+		snd_compr_fragment_elapsed(stream);
+		ret = q6asm_compr_queue(prtd);
 		break;
 
 	default:
 		break;
 	}
+
+	if (ret < 0)
+		snd_compr_stop_error(stream, SNDRV_PCM_STATE_XRUN);
 }
 
 static int q6asm_dai_compr_open(struct snd_soc_component *component,
@@ -1132,6 +1151,7 @@ static int q6asm_dai_compr_open(struct snd_soc_component *component,
 
 	prtd->cstream = stream;
 	prtd->fe_id = stream_id;
+	prtd->gapless = !pdata->legacy_app || READ_ONCE(pdata->offload.gapless);
 	prtd->audio_client = q6asm_audio_client_alloc(dev,
 					(q6asm_cb)compress_event_handler,
 					prtd, stream_id, LEGACY_PCM_MODE);
@@ -1159,6 +1179,10 @@ static int q6asm_dai_compr_open(struct snd_soc_component *component,
 	snd_compr_set_runtime_buffer(stream, &prtd->dma_buffer);
 	spin_lock_init(&prtd->lock);
 	runtime->private_data = prtd;
+	if (pdata->legacy_app) {
+		guard(mutex)(&pdata->offload.lock);
+		pdata->offload.stream = prtd;
+	}
 
 	return 0;
 
@@ -1175,20 +1199,25 @@ free_prtd:
 static int q6asm_dai_compr_free(struct snd_soc_component *component,
 				struct snd_compr_stream *stream)
 {
+	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(component);
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 	int ret;
 
+	if (pdata->legacy_app) {
+		guard(mutex)(&pdata->offload.lock);
+		pdata->offload.stream = NULL;
+	}
+
+	scoped_guard(spinlock_irqsave, &prtd->lock) {
+		prtd->notify_on_drain = false;
+		prtd->compr_started = false;
+	}
+
 	if (prtd->audio_client) {
-		if (prtd->state == Q6ASM_STREAM_RUNNING) {
-			q6asm_cmd(prtd->audio_client, prtd->stream_id,
-				  CMD_CLOSE);
-			if (prtd->next_track_stream_id) {
-				q6asm_cmd(prtd->audio_client,
-					  prtd->next_track_stream_id,
-					  CMD_CLOSE);
-			}
-		}
+		if (prtd->state == Q6ASM_STREAM_RUNNING &&
+		    (!prtd->next_track || !prtd->next_track_stream_id))
+			q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_CLOSE);
 		if (prtd->dma_state == Q6ASM_MEMORY_MAPPED) {
 			ret = q6asm_unmap_memory_regions(stream->direction,
 							 prtd->audio_client);
@@ -1214,8 +1243,8 @@ static int q6asm_dai_compr_free(struct snd_soc_component *component,
 
 static int __q6asm_dai_compr_set_codec_params(struct snd_soc_component *component,
 					      struct snd_compr_stream *stream,
-					      struct snd_codec *codec,
-					      int stream_id)
+					      const struct snd_codec *codec,
+					      int stream_id, u16 bits)
 {
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
@@ -1226,17 +1255,21 @@ static int __q6asm_dai_compr_set_codec_params(struct snd_soc_component *componen
 	unsigned int wma_v9 = 0;
 	struct device *dev = component->dev;
 	int ret;
-	union snd_codec_options *codec_options;
-	struct snd_dec_flac *flac;
-	struct snd_dec_wma *wma;
-	struct snd_dec_alac *alac;
-	struct snd_dec_ape *ape;
-
-	codec_options = &(prtd->codec.options);
-
-	memcpy(&prtd->codec, codec, sizeof(*codec));
+	const union snd_codec_options *codec_options = &codec->options;
+	const struct snd_dec_flac *flac;
+	const struct snd_dec_wma *wma;
+	const struct snd_dec_alac *alac;
+	const struct snd_dec_ape *ape;
 
 	switch (codec->id) {
+	case SND_AUDIOCODEC_PCM:
+		return q6asm_media_format_block_multi_ch_pcm(prtd->audio_client, stream_id,
+					codec->sample_rate, codec->ch_in, NULL, bits,
+					codec->pcm_format == SNDRV_PCM_FORMAT_S24_3LE ||
+					codec->pcm_format == SNDRV_PCM_FORMAT_S32_LE);
+	case SND_AUDIOCODEC_AAC:
+	case SND_AUDIOCODEC_VORBIS:
+		return q6asm_media_format_block_compr(prtd->audio_client, stream_id, codec);
 	case SND_AUDIOCODEC_FLAC:
 
 		memset(&flac_cfg, 0x0, sizeof(struct q6asm_flac_cfg));
@@ -1262,6 +1295,9 @@ static int __q6asm_dai_compr_set_codec_params(struct snd_soc_component *componen
 
 	case SND_AUDIOCODEC_WMA:
 		wma = &codec_options->wma_d;
+		if (codec->align > U16_MAX || wma->encoder_option > U16_MAX ||
+		    wma->adv_encoder_option > U16_MAX)
+			return -EINVAL;
 
 		memset(&wma_cfg, 0x0, sizeof(struct q6asm_wma_cfg));
 
@@ -1269,12 +1305,14 @@ static int __q6asm_dai_compr_set_codec_params(struct snd_soc_component *componen
 		wma_cfg.num_channels = codec->ch_in;
 		wma_cfg.bytes_per_sec = codec->bit_rate / 8;
 		wma_cfg.block_align = codec->align;
-		wma_cfg.bits_per_sample = prtd->bits_per_sample;
+		wma_cfg.bits_per_sample = bits;
 		wma_cfg.enc_options = wma->encoder_option;
 		wma_cfg.adv_enc_options = wma->adv_encoder_option;
 		wma_cfg.adv_enc_options2 = wma->adv_encoder_option2;
 
-		if (wma_cfg.num_channels == 1)
+		if (stream->device->qcom_legacy_abi && codec->ch_mode)
+			wma_cfg.channel_mask = codec->ch_mode;
+		else if (wma_cfg.num_channels == 1)
 			wma_cfg.channel_mask = 4; /* Mono Center */
 		else if (wma_cfg.num_channels == 2)
 			wma_cfg.channel_mask = 3; /* Stereo FL/FR */
@@ -1327,10 +1365,12 @@ static int __q6asm_dai_compr_set_codec_params(struct snd_soc_component *componen
 	case SND_AUDIOCODEC_ALAC:
 		memset(&alac_cfg, 0x0, sizeof(alac_cfg));
 		alac = &codec_options->alac_d;
+		if (alac->max_run > U16_MAX)
+			return -EINVAL;
 
 		alac_cfg.sample_rate = codec->sample_rate;
 		alac_cfg.avg_bit_rate = codec->bit_rate;
-		alac_cfg.bit_depth = prtd->bits_per_sample;
+		alac_cfg.bit_depth = bits;
 		alac_cfg.num_channels = codec->ch_in;
 
 		alac_cfg.frame_length = alac->frame_length;
@@ -1341,14 +1381,12 @@ static int __q6asm_dai_compr_set_codec_params(struct snd_soc_component *componen
 		alac_cfg.compatible_version = alac->compatible_version;
 		alac_cfg.max_frame_bytes = alac->max_frame_bytes;
 
-		switch (codec->ch_in) {
-		case 1:
+		if (stream->device->qcom_legacy_abi && codec->format)
+			alac_cfg.channel_layout_tag = codec->format;
+		else if (codec->ch_in == 1)
 			alac_cfg.channel_layout_tag = ALAC_CH_LAYOUT_MONO;
-			break;
-		case 2:
+		else if (codec->ch_in == 2)
 			alac_cfg.channel_layout_tag = ALAC_CH_LAYOUT_STEREO;
-			break;
-		}
 		ret = q6asm_stream_media_format_block_alac(prtd->audio_client,
 							   stream_id,
 							   &alac_cfg);
@@ -1364,7 +1402,7 @@ static int __q6asm_dai_compr_set_codec_params(struct snd_soc_component *componen
 
 		ape_cfg.sample_rate = codec->sample_rate;
 		ape_cfg.num_channels = codec->ch_in;
-		ape_cfg.bits_per_sample = prtd->bits_per_sample;
+		ape_cfg.bits_per_sample = bits;
 
 		ape_cfg.compatible_version = ape->compatible_version;
 		ape_cfg.compression_level = ape->compression_level;
@@ -1390,6 +1428,81 @@ static int __q6asm_dai_compr_set_codec_params(struct snd_soc_component *componen
 	return 0;
 }
 
+static int q6asm_compr_sample_bits(const struct snd_codec *codec)
+{
+	switch (codec->pcm_format) {
+	case SNDRV_PCM_FORMAT_S16_LE:
+	case SNDRV_PCM_FORMAT_S24_LE:
+	case SNDRV_PCM_FORMAT_S24_3LE:
+	case SNDRV_PCM_FORMAT_S32_LE:
+		return snd_pcm_format_width(codec->pcm_format);
+	case SNDRV_PCM_FORMAT_S8:
+	case SNDRV_PCM_FORMAT_S20_LE:
+		if (codec->id != SND_AUDIOCODEC_PCM)
+			return snd_pcm_format_width(codec->pcm_format);
+		break;
+	}
+	return -EINVAL;
+}
+
+static int q6asm_compr_open_decoder(struct snd_soc_component *component,
+				   struct snd_compr_stream *stream,
+				   const struct snd_codec *codec)
+{
+	struct q6asm_dai_rtd *prtd = stream->runtime->private_data;
+	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(component);
+	struct q6asm_legacy_offload *offload = &pdata->offload;
+	bool pcm_v4 = codec->id == SND_AUDIOCODEC_PCM &&
+		      (codec->pcm_format == SNDRV_PCM_FORMAT_S24_3LE ||
+		       codec->pcm_format == SNDRV_PCM_FORMAT_S32_LE);
+	int bits = q6asm_compr_sample_bits(codec);
+	u32 stream_id = prtd->stream_id;
+	int ret;
+
+	if (bits < 0 || !codec->sample_rate || codec->sample_rate > 384000 ||
+	    !codec->ch_in || codec->ch_in > PCM_MAX_NUM_CHANNEL)
+		return -EINVAL;
+
+	ret = q6asm_open_write(prtd->audio_client, stream_id, codec->id, codec->profile,
+			       max(bits, 16), prtd->gapless, pcm_v4);
+	if (ret)
+		return ret;
+
+	ret = __q6asm_dai_compr_set_codec_params(component, stream, codec, stream_id, bits);
+	if (!ret && pdata->legacy_app) {
+		guard(mutex)(&offload->lock);
+		if (offload->gain[0] != Q6ASM_COMPR_UNITY_GAIN ||
+		    offload->gain[1] != Q6ASM_COMPR_UNITY_GAIN)
+			ret = q6asm_set_playback_gain(prtd->audio_client, stream_id, codec->ch_in,
+						    offload->gain[0], offload->gain[1]);
+		if (!ret)
+			prtd->codec = *codec;
+	} else if (!ret) {
+		prtd->codec = *codec;
+	}
+	if (ret) {
+		q6asm_cmd(prtd->audio_client, stream_id, CMD_CLOSE);
+		return ret;
+	}
+
+	return 0;
+}
+
+static int q6asm_dai_compr_set_next_track_params(struct snd_soc_component *component,
+					       struct snd_compr_stream *stream,
+					       const struct snd_codec *codec)
+{
+	struct q6asm_dai_rtd *prtd = stream->runtime->private_data;
+
+	if (!prtd->next_track_stream_id || codec->id != prtd->codec.id ||
+	    q6asm_compr_sample_bits(codec) < 0)
+		return -EINVAL;
+
+	prtd->next_codec = *codec;
+	prtd->next_codec_valid = true;
+	return 0;
+}
+
 static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 				      struct snd_compr_stream *stream,
 				      struct snd_compr_params *params)
@@ -1397,6 +1510,7 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 	struct snd_soc_pcm_runtime *fe = stream->private_data;
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
+	struct snd_codec *codec = &params->codec;
 	int dir = stream->direction;
 	struct q6asm_dai_data *pdata;
 	struct device *dev = component->dev;
@@ -1412,7 +1526,15 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 		return -EINVAL;
 	}
 
-	if (runtime->buffer_size > prtd->dma_buffer.bytes)
+	if (codec->id == SND_AUDIOCODEC_PCM && !codec->pcm_format)
+		codec->pcm_format = codec->format;
+	else if (!codec->pcm_format && !stream->device->qcom_legacy_abi)
+		codec->pcm_format = SNDRV_PCM_FORMAT_S16_LE;
+	if (stream->next_track)
+		return q6asm_dai_compr_set_next_track_params(component, stream, codec);
+
+	if (dir != SND_COMPRESS_PLAYBACK || runtime->buffer_size > prtd->dma_buffer.bytes ||
+	    !IS_ALIGNED(runtime->fragment_size, 32))
 		return -EINVAL;
 	if (prtd->dma_lease && prtd->dma_state == Q6ASM_MEMORY_UNCONFIRMED)
 		return -EBUSY;
@@ -1420,18 +1542,9 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 	prtd->periods = runtime->fragments;
 	prtd->pcm_count = runtime->fragment_size;
 	prtd->pcm_size = runtime->fragments * runtime->fragment_size;
-	prtd->bits_per_sample = 16;
-
-	if (dir == SND_COMPRESS_PLAYBACK) {
-		ret = q6asm_open_write(prtd->audio_client, prtd->stream_id, params->codec.id,
-				params->codec.profile, prtd->bits_per_sample,
-				true, false);
-
-		if (ret < 0) {
-			dev_err(dev, "q6asm_open_write failed\n");
-			goto open_err;
-		}
-	}
+	ret = q6asm_compr_open_decoder(component, stream, codec);
+	if (ret)
+		return ret;
 
 	if (fe->dai_link->dynamic)
 		snd_soc_dpcm_mutex_lock(fe);
@@ -1441,14 +1554,6 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 	if (ret) {
 		dev_err(dev, "Stream reg failed ret:%d\n", ret);
 		goto routing_err;
-	}
-
-	ret = __q6asm_dai_compr_set_codec_params(component, stream,
-						 &params->codec,
-						 prtd->stream_id);
-	if (ret) {
-		dev_err(dev, "codec param setup failed ret:%d\n", ret);
-		goto q6_err;
 	}
 
 	if (pdata->dma_dev != dev && !prtd->dma_lease) {
@@ -1472,6 +1577,7 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 	}
 
 	prtd->state = Q6ASM_STREAM_RUNNING;
+	prtd->initial_silence_pending = prtd->gapless;
 
 	return 0;
 
@@ -1479,8 +1585,6 @@ q6_err:
 	q6routing_stream_close(prtd->fe_id, prtd->session_id, dir);
 routing_err:
 	q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_CLOSE);
-
-open_err:
 	return ret;
 }
 
@@ -1488,88 +1592,93 @@ static int q6asm_dai_compr_set_metadata(struct snd_soc_component *component,
 					struct snd_compr_stream *stream,
 					struct snd_compr_metadata *metadata)
 {
-	struct snd_compr_runtime *runtime = stream->runtime;
-	struct q6asm_dai_rtd *prtd = runtime->private_data;
-	int ret = 0;
+	struct q6asm_dai_rtd *prtd = stream->runtime->private_data;
 
+	guard(spinlock_irqsave)(&prtd->lock);
 	switch (metadata->key) {
 	case SNDRV_COMPRESS_ENCODER_PADDING:
 		prtd->trailing_samples_drop = metadata->value[0];
-		break;
+		return 0;
 	case SNDRV_COMPRESS_ENCODER_DELAY:
 		prtd->initial_samples_drop = metadata->value[0];
-		if (prtd->next_track_stream_id) {
-			ret = q6asm_open_write(prtd->audio_client,
-					       prtd->next_track_stream_id,
-					       prtd->codec.id,
-					       prtd->codec.profile,
-					       prtd->bits_per_sample,
-				       true, false);
-			if (ret < 0) {
-				dev_err(component->dev, "q6asm_open_write failed\n");
-				return ret;
-			}
-			ret = __q6asm_dai_compr_set_codec_params(component, stream,
-								 &prtd->codec,
-								 prtd->next_track_stream_id);
-			if (ret < 0) {
-				dev_err(component->dev, "q6asm_open_write failed\n");
-				return ret;
-			}
-
-			ret = q6asm_stream_remove_initial_silence(prtd->audio_client,
-						    prtd->next_track_stream_id,
-						    prtd->initial_samples_drop);
-			prtd->next_track_stream_id = 0;
-
-		}
-
-		break;
+		return 0;
 	default:
-		ret = -EINVAL;
-		break;
+		return -EINVAL;
+	}
+}
+
+static int q6asm_dai_compr_stop(struct q6asm_dai_rtd *prtd)
+{
+	int ret;
+
+	scoped_guard(spinlock_irqsave, &prtd->lock) {
+		prtd->compr_started = false;
+		prtd->notify_on_drain = false;
+		prtd->eos_queued = false;
 	}
 
-	return ret;
+	if (!prtd->next_track || !prtd->next_track_stream_id) {
+		ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_PAUSE);
+		if (ret)
+			return ret;
+		ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_FLUSH);
+		if (ret)
+			return ret;
+	}
+
+	guard(spinlock_irqsave)(&prtd->lock);
+	prtd->bytes_sent = 0;
+	prtd->copied_total = 0;
+	prtd->skipped_bytes = 0;
+	prtd->bytes_received = 0;
+	prtd->rendered_frames = 0;
+	prtd->next_codec_valid = false;
+	prtd->initial_silence_pending = prtd->gapless;
+	if (!prtd->next_track)
+		prtd->next_track_stream_id = 0;
+	return 0;
 }
 
 static int q6asm_dai_compr_trigger(struct snd_soc_component *component,
-				   struct snd_compr_stream *stream, int cmd)
+				  struct snd_compr_stream *stream, int cmd)
 {
-	struct snd_compr_runtime *runtime = stream->runtime;
-	struct q6asm_dai_rtd *prtd = runtime->private_data;
-	int ret = 0;
+	struct q6asm_dai_rtd *prtd = stream->runtime->private_data;
+	int ret;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		ret = q6asm_run_nowait(prtd->audio_client, prtd->stream_id,
-				       0, 0, 0);
-		break;
+		return q6asm_run_nowait(prtd->audio_client, prtd->stream_id, 0, 0, 0);
 	case SNDRV_PCM_TRIGGER_STOP:
-		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
-				       CMD_EOS);
-		break;
+		return q6asm_dai_compr_stop(prtd);
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
-				       CMD_PAUSE);
-		break;
-	case SND_COMPR_TRIGGER_NEXT_TRACK:
-		prtd->next_track = true;
-		prtd->next_track_stream_id = (prtd->stream_id == 1 ? 2 : 1);
-		break;
-	case SND_COMPR_TRIGGER_DRAIN:
-	case SND_COMPR_TRIGGER_PARTIAL_DRAIN:
-		prtd->notify_on_drain = true;
-		break;
-	default:
-		ret = -EINVAL;
-		break;
+		scoped_guard(spinlock_irqsave, &prtd->lock)
+			prtd->compr_started = false;
+		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id, CMD_PAUSE);
+		return ret < 0 ? ret : 0;
+	case SND_COMPR_TRIGGER_NEXT_TRACK: {
+		guard(spinlock_irqsave)(&prtd->lock);
+		if (!prtd->gapless)
+			return -EOPNOTSUPP;
+		if (prtd->next_track_stream_id)
+			return -EBUSY;
+		prtd->next_track_stream_id = prtd->stream_id == 1 ? 2 : 1;
+		return 0;
 	}
-
-	return ret;
+	case SND_COMPR_TRIGGER_DRAIN:
+	case SND_COMPR_TRIGGER_PARTIAL_DRAIN: {
+		guard(spinlock_irqsave)(&prtd->lock);
+		prtd->notify_on_drain = true;
+		ret = q6asm_compr_queue(prtd);
+		if (ret < 0)
+			prtd->notify_on_drain = false;
+		return ret;
+	}
+	default:
+		return -EINVAL;
+	}
 }
 
 static int q6asm_dai_compr_pointer(struct snd_soc_component *component,
@@ -1578,13 +1687,22 @@ static int q6asm_dai_compr_pointer(struct snd_soc_component *component,
 {
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
-	uint64_t temp_copied_total;
+	u64 copied, skipped, time;
+	u32 stream_id;
 
-	guard(spinlock_irqsave)(&prtd->lock);
+	scoped_guard(spinlock_irqsave, &prtd->lock) {
+		copied = prtd->copied_total;
+		skipped = prtd->skipped_bytes;
+		stream_id = prtd->stream_id;
+	}
 
-	tstamp->copied_total = prtd->copied_total;
-	temp_copied_total = tstamp->copied_total;
-	tstamp->byte_offset = do_div(temp_copied_total, prtd->pcm_size);
+	tstamp->copied_total = copied - skipped;
+	tstamp->byte_offset = do_div(copied, prtd->pcm_size);
+	tstamp->sampling_rate = prtd->codec.sample_rate;
+	if (tstamp->copied_total && !READ_ONCE(prtd->next_track) &&
+	    !q6asm_get_session_time(prtd->audio_client, stream_id, &time))
+		prtd->rendered_frames = mul_u64_u32_div(time, tstamp->sampling_rate, USEC_PER_SEC);
+	tstamp->pcm_io_frames = prtd->rendered_frames;
 
 	return 0;
 }
@@ -1593,69 +1711,51 @@ static int q6asm_compr_copy(struct snd_soc_component *component,
 			    struct snd_compr_stream *stream, char __user *buf,
 			    size_t count)
 {
-	struct snd_compr_runtime *runtime = stream->runtime;
-	struct q6asm_dai_rtd *prtd = runtime->private_data;
-	u32 wflags = 0;
-	uint64_t avail, bytes_in_flight = 0;
-	void *dstn;
+	struct q6asm_dai_rtd *prtd = stream->runtime->private_data;
+	const struct snd_codec *codec;
+	u64 position, skipped = 0;
 	size_t copy;
-	u32 app_pointer;
-	uint64_t bytes_received;
-	uint64_t temp_bytes_received;
+	u32 offset;
+	int ret;
 
-	bytes_received = prtd->bytes_received;
-	temp_bytes_received = bytes_received;
-
-	/**
-	 * Make sure that next track data pointer is aligned at 32 bit boundary
-	 * This is a Mandatory requirement from DSP data buffers alignment
-	 */
-	if (prtd->next_track) {
-		bytes_received = ALIGN(prtd->bytes_received, prtd->pcm_count);
-		temp_bytes_received = bytes_received;
+	scoped_guard(spinlock_irqsave, &prtd->lock) {
+		position = prtd->bytes_received;
+		if (prtd->next_track)
+			skipped = roundup(position, prtd->pcm_count) - position;
+	}
+	if (prtd->next_track && prtd->next_track_stream_id) {
+		codec = prtd->next_codec_valid ? &prtd->next_codec : &prtd->codec;
+		ret = q6asm_compr_open_decoder(component, stream, codec);
+		if (ret)
+			return ret;
+		prtd->next_codec_valid = false;
+		prtd->next_track_stream_id = 0;
 	}
 
-	app_pointer = do_div(temp_bytes_received, prtd->pcm_size);
-	dstn = prtd->dma_buffer.area + app_pointer;
-
-	if (count < prtd->pcm_size - app_pointer) {
-		if (copy_from_user(dstn, buf, count))
-			return -EFAULT;
-	} else {
-		copy = prtd->pcm_size - app_pointer;
-		if (copy_from_user(dstn, buf, copy))
-			return -EFAULT;
-		if (copy_from_user(prtd->dma_buffer.area, buf + copy,
-				   count - copy))
-			return -EFAULT;
-	}
+	position += skipped;
+	offset = do_div(position, prtd->pcm_size);
+	copy = min_t(size_t, count, prtd->pcm_size - offset);
+	if (copy_from_user(prtd->dma_buffer.area + offset, buf, copy) ||
+	    (copy != count &&
+	     copy_from_user(prtd->dma_buffer.area, buf + copy, count - copy)))
+		return -EFAULT;
 
 	guard(spinlock_irqsave)(&prtd->lock);
-
-	bytes_in_flight = prtd->bytes_received - prtd->copied_total;
-
 	if (prtd->next_track) {
+		ret = q6asm_run_nowait(prtd->audio_client, prtd->stream_id, 0, 0, 0);
+		if (ret < 0)
+			return ret;
 		prtd->next_track = false;
-		prtd->copied_total = ALIGN(prtd->copied_total, prtd->pcm_count);
-		prtd->bytes_sent = ALIGN(prtd->bytes_sent, prtd->pcm_count);
+		prtd->initial_silence_pending = true;
+		prtd->skipped_bytes += skipped;
+		prtd->bytes_sent += skipped;
+		prtd->copied_total += skipped;
 	}
 
-	prtd->bytes_received = bytes_received + count;
-
-	/* Kick off the data to dsp if its starving!! */
-	if (prtd->state == Q6ASM_STREAM_RUNNING && (bytes_in_flight == 0)) {
-		uint32_t bytes_to_write = prtd->pcm_count;
-
-		avail = prtd->bytes_received - prtd->bytes_sent;
-
-		if (avail < prtd->pcm_count)
-			bytes_to_write = avail;
-
-		q6asm_write_async(prtd->audio_client, prtd->stream_id,
-				  bytes_to_write, 0, 0, wflags);
-		prtd->bytes_sent += bytes_to_write;
-	}
-
+	prtd->bytes_received += count + skipped;
+	ret = q6asm_compr_queue(prtd);
+	if (ret < 0)
+		snd_compr_stop_error(stream, SNDRV_PCM_STATE_XRUN);
 	return count;
 }
 
@@ -1681,12 +1781,8 @@ static int q6asm_dai_compr_get_caps(struct snd_soc_component *component,
 	caps->max_fragment_size = COMPR_PLAYBACK_MAX_FRAGMENT_SIZE;
 	caps->min_fragments = COMPR_PLAYBACK_MIN_NUM_FRAGMENTS;
 	caps->max_fragments = COMPR_PLAYBACK_MAX_NUM_FRAGMENTS;
-	caps->num_codecs = 5;
-	caps->codecs[0] = SND_AUDIOCODEC_MP3;
-	caps->codecs[1] = SND_AUDIOCODEC_FLAC;
-	caps->codecs[2] = SND_AUDIOCODEC_WMA;
-	caps->codecs[3] = SND_AUDIOCODEC_ALAC;
-	caps->codecs[4] = SND_AUDIOCODEC_APE;
+	caps->num_codecs = ARRAY_SIZE(q6asm_compr_codecs);
+	memcpy(caps->codecs, q6asm_compr_codecs, sizeof(q6asm_compr_codecs));
 
 	return 0;
 }
@@ -1699,6 +1795,16 @@ static int q6asm_dai_compr_get_codec_caps(struct snd_soc_component *component,
 	case SND_AUDIOCODEC_MP3:
 		*codec = q6asm_compr_caps;
 		break;
+	case SND_AUDIOCODEC_AAC:
+		*codec = q6asm_compr_caps;
+		codec->codec = SND_AUDIOCODEC_AAC;
+		codec->descriptor[0].profiles = SND_AUDIOPROFILE_AAC;
+		codec->descriptor[0].modes = SND_AUDIOMODE_AAC_LC | SND_AUDIOMODE_AAC_HE |
+					     SND_AUDIOMODE_AAC_HE_PS;
+		codec->descriptor[0].formats = SND_AUDIOSTREAMFORMAT_MP4ADTS |
+					       SND_AUDIOSTREAMFORMAT_MP4LATM |
+					       SND_AUDIOSTREAMFORMAT_RAW;
+		break;
 	default:
 		break;
 	}
@@ -1706,10 +1812,23 @@ static int q6asm_dai_compr_get_codec_caps(struct snd_soc_component *component,
 	return 0;
 }
 
+static int q6asm_dai_compr_get_params(struct snd_soc_component *component,
+				     struct snd_compr_stream *stream, struct snd_codec *codec)
+{
+	struct q6asm_dai_rtd *prtd = stream->runtime->private_data;
+
+	if (!prtd->codec.id)
+		return -EBADFD;
+	*codec = prtd->codec;
+	return 0;
+}
+
 static const struct snd_compress_ops q6asm_dai_compress_ops = {
 	.open		= q6asm_dai_compr_open,
 	.free		= q6asm_dai_compr_free,
 	.set_params	= q6asm_dai_compr_set_params,
+	.get_params	= q6asm_dai_compr_get_params,
+	.set_next_track_params = q6asm_dai_compr_set_next_track_params,
 	.set_metadata	= q6asm_dai_compr_set_metadata,
 	.pointer	= q6asm_dai_compr_pointer,
 	.trigger	= q6asm_dai_compr_trigger,
@@ -2044,8 +2163,124 @@ static const struct snd_soc_dai_driver q6asm_fe_dais_template[] = {
 	Q6ASM_FEDAI_DRIVER(16),
 };
 
+static int q6asm_compr_volume_info(struct snd_kcontrol *ctl, struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	info->count = 2;
+	info->value.integer.min = 0;
+	info->value.integer.max = Q6ASM_COMPR_UNITY_GAIN;
+	return 0;
+}
+
+static int q6asm_compr_volume_get(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *value)
+{
+	struct q6asm_legacy_offload *offload = snd_kcontrol_chip(ctl);
+
+	guard(mutex)(&offload->lock);
+	value->value.integer.value[0] = offload->gain[0];
+	value->value.integer.value[1] = offload->gain[1];
+	return 0;
+}
+
+static int q6asm_compr_volume_put(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *value)
+{
+	struct q6asm_legacy_offload *offload = snd_kcontrol_chip(ctl);
+	const long *gain = value->value.integer.value;
+	struct q6asm_dai_rtd *prtd;
+	int ret;
+
+	if (gain[0] < 0 || gain[0] > Q6ASM_COMPR_UNITY_GAIN ||
+	    gain[1] < 0 || gain[1] > Q6ASM_COMPR_UNITY_GAIN)
+		return -EINVAL;
+
+	guard(mutex)(&offload->lock);
+	if (offload->gain[0] == gain[0] && offload->gain[1] == gain[1])
+		return 0;
+
+	prtd = offload->stream;
+	if (prtd && READ_ONCE(prtd->state) == Q6ASM_STREAM_RUNNING && !READ_ONCE(prtd->next_track)) {
+		ret = q6asm_set_playback_gain(prtd->audio_client, READ_ONCE(prtd->stream_id),
+					    prtd->codec.ch_in, gain[0], gain[1]);
+		if (ret)
+			return ret;
+	}
+
+	offload->gain[0] = gain[0];
+	offload->gain[1] = gain[1];
+	return 1;
+}
+
+static int q6asm_compr_gapless_get(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *value)
+{
+	struct q6asm_legacy_offload *offload = snd_kcontrol_chip(ctl);
+
+	value->value.integer.value[0] = READ_ONCE(offload->gapless);
+	return 0;
+}
+
+static int q6asm_compr_gapless_put(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *value)
+{
+	struct q6asm_legacy_offload *offload = snd_kcontrol_chip(ctl);
+	long enabled = value->value.integer.value[0];
+	bool changed;
+
+	if (enabled < 0 || enabled > 1)
+		return -EINVAL;
+
+	guard(mutex)(&offload->lock);
+	changed = offload->gapless != enabled;
+	WRITE_ONCE(offload->gapless, enabled);
+	return changed;
+}
+
+static const struct snd_kcontrol_new q6asm_legacy_compr_controls[] = {
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Compress Playback 8 Volume",
+		.info = q6asm_compr_volume_info,
+		.get = q6asm_compr_volume_get,
+		.put = q6asm_compr_volume_put,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Compress Gapless Playback",
+		.info = snd_ctl_boolean_mono_info,
+		.get = q6asm_compr_gapless_get,
+		.put = q6asm_compr_gapless_put,
+	},
+};
+
+static int q6asm_compr_new(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
+	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(cpu->component);
+	bool legacy = pdata->legacy_app && cpu->driver->id == MSM_FRONTEND_DAI_MULTIMEDIA4 &&
+		      rtd->id == 8;
+	int i, ret;
+
+	if (legacy)
+		rtd->dai_link->playback_only = 1;
+	ret = snd_soc_new_compress(rtd);
+	if (ret || !legacy)
+		return ret;
+
+	rtd->compr->qcom_legacy_abi = true;
+	for (i = 0; i < ARRAY_SIZE(q6asm_legacy_compr_controls); i++) {
+		struct snd_kcontrol *ctl;
+
+		ctl = snd_ctl_new1(&q6asm_legacy_compr_controls[i], &pdata->offload);
+		if (!ctl)
+			return -ENOMEM;
+		ret = snd_ctl_add(rtd->card->snd_card, ctl);
+		if (ret)
+			return ret;
+	}
+
+	return q6asm_add_legacy_app_controls(rtd->pcm, pdata->legacy_app, cpu->driver->id);
+}
+
 static const struct snd_soc_dai_ops q6asm_dai_ops = {
-	.compress_new = snd_soc_new_compress,
+	.compress_new = q6asm_compr_new,
 };
 
 static int of_q6asm_parse_dai_data(struct device *dev,
@@ -2119,6 +2354,9 @@ static int q6asm_dai_probe(struct platform_device *pdev)
 		if (!pdata->legacy_app)
 			return -ENOMEM;
 		mutex_init(&pdata->legacy_app->lock);
+		mutex_init(&pdata->offload.lock);
+		pdata->offload.gain[0] = Q6ASM_COMPR_UNITY_GAIN;
+		pdata->offload.gain[1] = Q6ASM_COMPR_UNITY_GAIN;
 	}
 	if (of_property_present(node, "qcom,dma-device")) {
 		if (of_property_present(node, "iommus"))
