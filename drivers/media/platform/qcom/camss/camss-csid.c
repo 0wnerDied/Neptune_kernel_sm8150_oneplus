@@ -980,16 +980,15 @@ static int csid_get_format(struct v4l2_subdev *sd,
 }
 
 /*
- * csid_set_format - Handle set format by pads subdev method
+ * camss_csid_set_format - Handle set format by pads subdev method
  * @sd: CSID V4L2 subdevice
  * @sd_state: V4L2 subdev state
  * @fmt: pointer to v4l2 subdev format structure
  *
  * Return -EINVAL or zero on success
  */
-static int csid_set_format(struct v4l2_subdev *sd,
-			   struct v4l2_subdev_state *sd_state,
-			   struct v4l2_subdev_format *fmt)
+int camss_csid_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			  struct v4l2_subdev_format *fmt)
 {
 	struct csid_device *csid = v4l2_get_subdevdata(sd);
 	struct v4l2_mbus_framefmt *format;
@@ -1015,6 +1014,12 @@ static int csid_set_format(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static int csid_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			   struct v4l2_subdev_format *fmt)
+{
+	return camss_set_user_pad_format(sd, sd_state, fmt, camss_csid_set_format);
+}
+
 /*
  * csid_init_formats - Initialize formats on all pads
  * @sd: CSID V4L2 subdevice
@@ -1037,7 +1042,7 @@ static int csid_init_formats(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 		}
 	};
 
-	return csid_set_format(sd, fh ? fh->state : NULL, &format);
+	return camss_csid_set_format(sd, fh ? fh->state : NULL, &format);
 }
 
 /*

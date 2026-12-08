@@ -74,7 +74,8 @@ static int camx_ife_parse_port(const struct cam_acquire_hw_cmd_v1 *cmd,
 }
 
 static int camx_ife_check_source(struct csiphy_device *phy, struct v4l2_subdev *sensor,
-				 const struct cam_isp_in_port_info *port)
+				 const struct cam_isp_in_port_info *port,
+				 struct v4l2_mbus_framefmt *frame)
 {
 	static const u32 codes[] = {
 		[CAM_ISP_PATTERN_BAYER_RGRGRG] = MEDIA_BUS_FMT_SRGGB10_1X10,
@@ -109,7 +110,52 @@ static int camx_ife_check_source(struct csiphy_device *phy, struct v4l2_subdev *
 	    format.format.code != codes[port->test_pattern])
 		return -EPIPE;
 
+	*frame = format.format;
 	return 0;
+}
+
+static int camx_ife_set_formats(struct csiphy_device *phy, struct csid_device *csid,
+				struct vfe_line *vfe, const struct v4l2_mbus_framefmt *frame)
+{
+	struct v4l2_subdev_format fmt = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+		.pad = MSM_CSIPHY_PAD_SINK,
+		.format = *frame,
+	};
+	struct v4l2_format video_fmt = {};
+	int ret;
+
+	ret = camss_csiphy_set_format(&phy->subdev, NULL, &fmt);
+	if (ret)
+		return ret;
+	fmt.pad = MSM_CSID_PAD_SINK;
+	fmt.format = phy->fmt[MSM_CSIPHY_PAD_SRC];
+	ret = camss_csid_set_format(&csid->subdev, NULL, &fmt);
+	if (ret)
+		return ret;
+	fmt.pad = MSM_VFE_PAD_SINK;
+	fmt.format = csid->fmt[MSM_CSID_PAD_FIRST_SRC + MSM_CSID_IPP];
+	ret = camss_vfe_set_format(&vfe->subdev, NULL, &fmt);
+	if (ret)
+		return ret;
+	ret = camss_video_get_subdev_format(&vfe->video_out, &video_fmt);
+	if (ret)
+		return ret;
+	if (video_fmt.fmt.pix_mp.num_planes != 1 || video_fmt.fmt.pix_mp.width != frame->width ||
+	    video_fmt.fmt.pix_mp.height != frame->height ||
+	    video_fmt.fmt.pix_mp.plane_fmt[0].bytesperline < frame->width * 2)
+		return -EPIPE;
+	vfe->video_out.active_fmt = video_fmt;
+
+	return 0;
+}
+
+static void camx_ife_restore_formats(struct camss_camx_ife *ife, struct vfe_line *line)
+{
+	memcpy(ife->camss->csiphy[0].fmt, ife->old_phy_fmt, sizeof(ife->old_phy_fmt));
+	memcpy(ife->camss->csid[0].fmt, ife->old_csid_fmt, sizeof(ife->old_csid_fmt));
+	memcpy(line->fmt, ife->old_vfe_fmt, sizeof(ife->old_vfe_fmt));
+	line->video_out.active_fmt = ife->old_video_fmt;
 }
 
 static void camx_ife_restore_links(struct camss_camx_ife *ife)
@@ -137,17 +183,19 @@ static int camx_ife_pin_route(struct camss_camx_ife *ife, struct v4l2_subdev *se
 	struct csid_device *csid = &camss->csid[0];
 	struct vfe_line *line = &camss->vfe[0].line[VFE_LINE_PIX];
 	struct camss_video *video = &line->video_out;
+	struct v4l2_mbus_framefmt frame;
 	struct media_link *links[2];
 	unsigned int i;
 	int ret;
 
+	guard(mutex)(&video->lock);
 	guard(mutex)(&video->q_lock);
 	guard(mutex)(&camss->media_dev.graph_mutex);
 	if (vb2_is_busy(&video->vb2_q) || media_pad_pipeline(&video->pad))
 		return -EBUSY;
 	if (!vfe_line_is_camif_raw(line) || !csid->res->has_ipp)
 		return -ENODEV;
-	ret = camx_ife_check_source(phy, sensor, port);
+	ret = camx_ife_check_source(phy, sensor, port, &frame);
 	if (ret)
 		return ret;
 
@@ -168,15 +216,23 @@ static int camx_ife_pin_route(struct camss_camx_ife *ife, struct v4l2_subdev *se
 		ife->added_links[i] = link;
 	}
 
-	/* shortcut: require native pad formats until CamX can negotiate them. */
+	memcpy(ife->old_phy_fmt, phy->fmt, sizeof(ife->old_phy_fmt));
+	memcpy(ife->old_csid_fmt, csid->fmt, sizeof(ife->old_csid_fmt));
+	memcpy(ife->old_vfe_fmt, line->fmt, sizeof(ife->old_vfe_fmt));
+	ife->old_video_fmt = video->active_fmt;
+	ret = camx_ife_set_formats(phy, csid, line, &frame);
+	if (ret)
+		goto restore_formats;
 	ret = __media_pipeline_start(&video->pad, &video->pipe);
 	if (ret)
-		goto restore_links;
+		goto restore_formats;
 	ife->video = video;
 	ife->sensor = sensor;
 
 	return 0;
 
+restore_formats:
+	camx_ife_restore_formats(ife, line);
 restore_links:
 	camx_ife_restore_links(ife);
 	return ret;
@@ -186,14 +242,18 @@ void camss_camx_ife_release_route(struct camss_camx *camx)
 {
 	struct camss_camx_ife *ife = &camx->ife;
 	struct camss_video *video = ife->video;
+	struct vfe_line *line;
 
 	lockdep_assert_held(&camx->lock);
 	if (!video)
 		return;
 
+	line = container_of(video, struct vfe_line, video_out);
+	guard(mutex)(&video->lock);
 	guard(mutex)(&video->q_lock);
 	guard(mutex)(&ife->camss->media_dev.graph_mutex);
 	__media_pipeline_stop(&video->pad);
+	camx_ife_restore_formats(ife, line);
 	camx_ife_restore_links(ife);
 	ife->video = NULL;
 	ife->sensor = NULL;

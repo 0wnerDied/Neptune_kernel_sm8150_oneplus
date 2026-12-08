@@ -199,6 +199,8 @@ const struct csid_format_info *csid_get_fmt_entry(const struct csid_format_info 
 						  unsigned int nformats,
 						  u32 code);
 
+int camss_csid_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			  struct v4l2_subdev_format *fmt);
 int msm_csid_subdev_init(struct camss *camss, struct csid_device *csid,
 			 const struct camss_subdev_resources *res, u8 id);
 
