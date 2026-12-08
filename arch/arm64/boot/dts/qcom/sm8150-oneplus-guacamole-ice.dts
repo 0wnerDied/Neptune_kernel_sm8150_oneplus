@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include <dt-bindings/sound/qcom,q6voice.h>
-#include "sm8150-oneplus-guacamole-kgsl-tavil.dts"
+#include "sm8150-oneplus-guacamole-kgsl-noirq-tavil.dts"
 #include "sm8150-oneplus-guacamole-display.dtsi"
 #include "sm8150-oneplus-guacamole-modem.dtsi"
 #include "sm8150-oneplus-guacamole-bluetooth.dtsi"
 
 / {
+	aliases {
+		usb0 = &usb_1_dwc3;
+	};
+
 	reserved-memory {
 		adsp_rpc_remote_heap_mem: adsp-rpc-remote-heap {
 			compatible = "shared-dma-pool";
@@ -201,6 +205,19 @@
 	};
 };
 
+&q6afe {
+	q6usbdai: usbd {
+		compatible = "qcom,sm8150-q6usb", "qcom,q6usb";
+		iommus = <&apps_smmu 0x1b2f 0>;
+		#sound-dai-cells = <1>;
+		qcom,usb-audio-intr-idx = /bits/ 16 <2>;
+	};
+};
+
+&usb_1_dwc3 {
+	num-hc-interrupters = /bits/ 16 <3>;
+};
+
 &tavil_sound {
 	voice-mmode1-dai-link {
 		link-name = "VoiceMMode1";
@@ -247,6 +264,38 @@
 
 		codec {
 			sound-dai = <&tavil AIF3_CAP>;
+		};
+	};
+
+	usb-rx-dai-link {
+		link-name = "USB_RX";
+
+		cpu {
+			sound-dai = <&q6afedai USB_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&q6usbdai USB_RX>;
+		};
+	};
+
+	usb-tx-dai-link {
+		link-name = "USB_TX";
+
+		cpu {
+			sound-dai = <&q6afedai USB_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&q6usbdai USB_TX>;
 		};
 	};
 };

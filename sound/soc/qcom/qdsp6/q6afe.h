@@ -297,8 +297,8 @@ int q6afe_port_stop(struct q6afe_port *port);
 void q6afe_port_put(struct q6afe_port *port);
 int q6afe_get_port_id(int index);
 bool q6afe_port_is_playback(unsigned int id);
-void q6afe_usb_port_prepare(struct q6afe_port *port,
-			    struct q6afe_usb_cfg *cfg);
+int q6afe_usb_port_prepare(struct q6afe_port *port,
+			   const struct q6afe_usb_cfg *cfg);
 void q6afe_hdmi_port_prepare(struct q6afe_port *port,
 			    struct q6afe_hdmi_cfg *cfg);
 void q6afe_slim_port_prepare(struct q6afe_port *port,
@@ -308,7 +308,19 @@ void q6afe_tdm_port_prepare(struct q6afe_port *port, struct q6afe_tdm_cfg *cfg);
 void q6afe_cdc_dma_port_prepare(struct q6afe_port *port,
 				struct q6afe_cdc_dma_cfg *cfg);
 
-int afe_port_send_usb_dev_param(struct q6afe_port *port, int cardidx, int pcmidx);
+int afe_port_send_usb_dev_param(struct q6afe_port *port, u32 token,
+			       u32 endian, u32 service_interval);
+#if IS_REACHABLE(CONFIG_SND_SOC_QDSP6_USB)
+int q6usb_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+			     struct snd_pcm_hw_params *params);
+#else
+static inline int q6usb_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+					  struct snd_pcm_hw_params *params)
+{
+	return -ENODEV;
+}
+#endif
+
 int q6afe_port_set_sysclk(struct q6afe_port *port, int clk_id,
 			  int clk_src, int clk_root,
 			  unsigned int freq, int dir);

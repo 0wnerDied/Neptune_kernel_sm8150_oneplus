@@ -1144,7 +1144,10 @@ static void sdm845_add_ops(struct snd_soc_card *card)
 		bool ultrasound_rx = guacamole_is_ultrasound_rx(card, link);
 		bool ultrasound_tx = guacamole_is_ultrasound_tx(card, link);
 
-		if (link->no_pcm == 1) {
+		if (link->no_pcm && sdm845_is_guacamole_card(card) &&
+		    (link->id == USB_RX || link->id == USB_TX)) {
+			link->be_hw_params_fixup = q6usb_be_hw_params_fixup;
+		} else if (link->no_pcm) {
 			link->ops = &sdm845_be_ops;
 			link->be_hw_params_fixup = sdm845_be_hw_params_fixup;
 		}

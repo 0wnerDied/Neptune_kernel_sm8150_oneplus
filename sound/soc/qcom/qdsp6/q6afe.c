@@ -97,6 +97,7 @@
 
 /* USB AFE port */
 #define AFE_PORT_ID_USB_RX                       0x7000
+#define AFE_PORT_ID_USB_TX                       0x7001
 
 #define AFE_API_VERSION_SLIMBUS_CONFIG 0x1
 /* Clock set API version */
@@ -1076,6 +1077,7 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 	[RX_CODEC_DMA_RX_7] = { AFE_PORT_ID_RX_CODEC_DMA_RX_7,
 				RX_CODEC_DMA_RX_7, 1, 1},
 	[USB_RX] = { AFE_PORT_ID_USB_RX, USB_RX, 1, 1},
+	[USB_TX] = { AFE_PORT_ID_USB_TX, USB_TX, 0, 1},
 	[LPI_MI2S_RX_0] = { AFE_PORT_ID_INT0_MI2S_RX,
 				LPI_MI2S_RX_0, 1, 1},
 	[LPI_MI2S_TX_0] = { AFE_PORT_ID_INT0_MI2S_TX,
@@ -2164,8 +2166,9 @@ EXPORT_SYMBOL_GPL(q6afe_tdm_port_prepare);
  * afe_port_send_usb_dev_param() - Send USB dev token
  *
  * @port: Instance of afe port
- * @cardidx: USB SND card index to reference
- * @pcmidx: USB SND PCM device index to reference
+ * @token: USB card, PCM device and stream direction
+ * @endian: byte order of the USB endpoint
+ * @service_interval: requested USB service interval in microseconds
  *
  * The USB dev token carries information about which USB SND card instance and
  * PCM device to execute the offload on.  This information is carried through
@@ -2173,7 +2176,8 @@ EXPORT_SYMBOL_GPL(q6afe_tdm_port_prepare);
  * driver.  The information is parsed to determine which USB device to query
  * the required resources for.
  */
-int afe_port_send_usb_dev_param(struct q6afe_port *port, int cardidx, int pcmidx)
+int afe_port_send_usb_dev_param(struct q6afe_port *port, u32 token,
+			       u32 endian, u32 service_interval)
 {
 	struct afe_param_id_usb_audio_dev_params usb_dev;
 	int ret;
@@ -2181,30 +2185,29 @@ int afe_port_send_usb_dev_param(struct q6afe_port *port, int cardidx, int pcmidx
 	memset(&usb_dev, 0, sizeof(usb_dev));
 
 	usb_dev.cfg_minor_version = AFE_API_MINOR_VERSION_USB_AUDIO_CONFIG;
-	usb_dev.dev_token = (cardidx << 16) | (pcmidx << 8);
+	usb_dev.dev_token = token;
 	ret = q6afe_port_set_param_v2(port, &usb_dev,
 				      AFE_PARAM_ID_USB_AUDIO_DEV_PARAMS,
 				      AFE_MODULE_AUDIO_DEV_INTERFACE,
 				      sizeof(usb_dev));
-	if (ret)
+	if (ret) {
 		dev_err(port->afe->dev, "%s: AFE device param cmd failed %d\n",
 			__func__, ret);
+		return ret;
+	}
 
-	return ret;
+	port->port_cfg.usb_cfg.endian = endian;
+	port->port_cfg.usb_cfg.service_interval = service_interval;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(afe_port_send_usb_dev_param);
 
-static int afe_port_send_usb_params(struct q6afe_port *port, struct q6afe_usb_cfg *cfg)
+static int afe_port_send_usb_params(struct q6afe_port *port)
 {
 	union afe_port_config *pcfg = &port->port_cfg;
 	struct afe_param_id_usb_audio_dev_lpcm_fmt lpcm_fmt;
 	struct afe_param_id_usb_audio_svc_interval svc_int;
 	int ret;
-
-	if (!pcfg) {
-		dev_err(port->afe->dev, "%s: Error, no configuration data\n", __func__);
-		return -EINVAL;
-	}
 
 	memset(&lpcm_fmt, 0, sizeof(lpcm_fmt));
 	memset(&svc_int, 0, sizeof(svc_int));
@@ -2239,8 +2242,8 @@ static int afe_port_send_usb_params(struct q6afe_port *port, struct q6afe_usb_cf
  * @cfg: USB configuration for the afe port
  *
  */
-void q6afe_usb_port_prepare(struct q6afe_port *port,
-			    struct q6afe_usb_cfg *cfg)
+int q6afe_usb_port_prepare(struct q6afe_port *port,
+			   const struct q6afe_usb_cfg *cfg)
 {
 	union afe_port_config *pcfg = &port->port_cfg;
 
@@ -2249,7 +2252,7 @@ void q6afe_usb_port_prepare(struct q6afe_port *port,
 	pcfg->usb_cfg.num_channels = cfg->num_channels;
 	pcfg->usb_cfg.bit_width = cfg->bit_width;
 
-	afe_port_send_usb_params(port, cfg);
+	return afe_port_send_usb_params(port);
 }
 EXPORT_SYMBOL_GPL(q6afe_usb_port_prepare);
 
@@ -2600,6 +2603,7 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 		cfg_type = AFE_PARAM_ID_CODEC_DMA_CONFIG;
 		break;
 	case AFE_PORT_ID_USB_RX:
+	case AFE_PORT_ID_USB_TX:
 		cfg_type = AFE_PARAM_ID_USB_AUDIO_CONFIG;
 		break;
 	default:

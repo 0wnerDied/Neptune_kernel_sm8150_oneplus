@@ -4,6 +4,7 @@
  */
 
 #include <linux/auxiliary_bus.h>
+#include <linux/bitfield.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-map-ops.h>
@@ -11,6 +12,7 @@
 #include <linux/init.h>
 #include <linux/iommu.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 
@@ -28,13 +30,36 @@
 #include "q6dsp-lpass-ports.h"
 
 #define Q6_USB_SID_MASK	0xF
+#define USB_TOKEN_CARD	GENMASK(31, 16)
+#define USB_TOKEN_PCM	GENMASK(15, 8)
+#define USB_TOKEN_DIR	GENMASK(7, 0)
+#define USB_RATE_48000	6
+
+#define Q6_USB_RATES	(SNDRV_PCM_RATE_8000_384000 & ~SNDRV_PCM_RATE_64000)
+#define Q6_USB_FORMATS	(SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE | \
+			 SNDRV_PCM_FMTBIT_S24_3LE | SNDRV_PCM_FMTBIT_S32_LE)
+
+enum q6usb_param {
+	USB_PARAM_RATE,
+	USB_PARAM_CHANNELS,
+	USB_PARAM_FORMAT,
+	USB_PARAM_TOKEN,
+	USB_PARAM_ENDIAN,
+	USB_PARAM_INTERVAL,
+	USB_PARAM_COUNT,
+};
+
+struct q6usb_stream_cfg {
+	u32 params[USB_PARAM_COUNT];
+	bool token_valid;
+};
 
 struct q6usb_port_data {
 	struct auxiliary_device uauxdev;
-	struct q6afe_usb_cfg usb_cfg;
 	struct snd_soc_usb *usb;
 	struct snd_soc_jack *hs_jack;
 	struct q6usb_offload priv;
+	struct q6usb_stream_cfg streams[SNDRV_PCM_STREAM_LAST + 1];
 
 	/* Protects against operations between SOC USB and ASoC */
 	struct mutex mutex;
@@ -46,8 +71,180 @@ static const struct snd_soc_dapm_widget q6usb_dai_widgets[] = {
 };
 
 static const struct snd_soc_dapm_route q6usb_dapm_routes[] = {
-	{"USB Playback", NULL, "USB_RX_BE"},
+	{ "USB_RX_BE", NULL, "USB BE RX" },
 };
+
+static const struct snd_soc_dapm_widget q6usb_capture_widget =
+	SND_SOC_DAPM_MIC("USB_TX_BE", NULL);
+
+static const struct snd_soc_dapm_route q6usb_capture_route = {
+	"USB BE TX", NULL, "USB_TX_BE"
+};
+
+static const char * const q6usb_rates[] = {
+	"KHZ_8", "KHZ_11P025", "KHZ_16", "KHZ_22P05", "KHZ_32", "KHZ_44P1",
+	[USB_RATE_48000] = "KHZ_48", "KHZ_88P2", "KHZ_96", "KHZ_176P4", "KHZ_192",
+	"KHZ_352P8", "KHZ_384",
+};
+
+static const unsigned int q6usb_rate_values[] = {
+	8000, 11025, 16000, 22050, 32000, 44100, [USB_RATE_48000] = 48000,
+	88200, 96000, 176400,
+	192000, 352800, 384000,
+};
+
+static const char * const q6usb_channels[] = {
+	"One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight",
+};
+
+static const char * const q6usb_formats[] = {
+	"S16_LE", "S24_LE", "S24_3LE", "S32_LE",
+};
+
+static const snd_pcm_format_t q6usb_format_values[] = {
+	SNDRV_PCM_FORMAT_S16_LE, SNDRV_PCM_FORMAT_S24_LE,
+	SNDRV_PCM_FORMAT_S24_3LE, SNDRV_PCM_FORMAT_S32_LE,
+};
+
+static_assert(ARRAY_SIZE(q6usb_rates) == ARRAY_SIZE(q6usb_rate_values));
+static_assert(ARRAY_SIZE(q6usb_formats) == ARRAY_SIZE(q6usb_format_values));
+
+static int q6usb_enum_get(struct snd_kcontrol *kcontrol,
+			  struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct q6usb_port_data *data = dev_get_drvdata(component->dev);
+	const struct soc_enum *e = (const struct soc_enum *)kcontrol->private_value;
+
+	guard(mutex)(&data->mutex);
+	value->value.enumerated.item[0] = data->streams[e->reg].params[e->shift_l];
+	return 0;
+}
+
+static int q6usb_enum_put(struct snd_kcontrol *kcontrol,
+			  struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct q6usb_port_data *data = dev_get_drvdata(component->dev);
+	const struct soc_enum *e = (const struct soc_enum *)kcontrol->private_value;
+	u32 item = value->value.enumerated.item[0];
+	u32 *param = &data->streams[e->reg].params[e->shift_l];
+
+	if (item >= e->items)
+		return -EINVAL;
+
+	guard(mutex)(&data->mutex);
+	if (*param == item)
+		return 0;
+
+	*param = item;
+	return 1;
+}
+
+static int q6usb_param_get(struct snd_kcontrol *kcontrol,
+			    struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct q6usb_port_data *data = dev_get_drvdata(component->dev);
+	const struct soc_mixer_control *mc =
+		(const struct soc_mixer_control *)kcontrol->private_value;
+
+	guard(mutex)(&data->mutex);
+	value->value.integer.value[0] = data->streams[mc->reg].params[mc->shift];
+	return 0;
+}
+
+static int q6usb_param_put(struct snd_kcontrol *kcontrol,
+			    struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct q6usb_port_data *data = dev_get_drvdata(component->dev);
+	const struct soc_mixer_control *mc =
+		(const struct soc_mixer_control *)kcontrol->private_value;
+	struct q6usb_stream_cfg *cfg = &data->streams[mc->reg];
+	long entry = value->value.integer.value[0];
+	bool changed;
+
+	if (entry < 0 || entry > (unsigned int)mc->max)
+		return -EINVAL;
+	if (mc->shift == USB_PARAM_TOKEN &&
+	    (FIELD_GET(USB_TOKEN_DIR, entry) != mc->reg ||
+	     FIELD_GET(USB_TOKEN_CARD, entry) >= SNDRV_CARDS))
+		return -EINVAL;
+
+	guard(mutex)(&data->mutex);
+	changed = cfg->params[mc->shift] != entry;
+	if (mc->shift == USB_PARAM_TOKEN) {
+		changed |= !cfg->token_valid;
+		cfg->token_valid = true;
+	}
+	cfg->params[mc->shift] = entry;
+	return changed;
+}
+
+#define Q6USB_ENUM(name, stream, param, labels) \
+	SOC_ENUM_EXT(name, ((const struct soc_enum)SOC_ENUM_SINGLE(stream, param, \
+								ARRAY_SIZE(labels), labels)), \
+		     q6usb_enum_get, q6usb_enum_put)
+
+#define Q6USB_PARAM(name, stream, param, max) \
+	SOC_SINGLE_EXT(name, stream, param, max, 0, q6usb_param_get, q6usb_param_put)
+
+#define Q6USB_CONTROLS(name, stream) \
+	Q6USB_ENUM(name " SampleRate", stream, USB_PARAM_RATE, q6usb_rates), \
+	Q6USB_ENUM(name " Channels", stream, USB_PARAM_CHANNELS, q6usb_channels), \
+	Q6USB_ENUM(name " Format", stream, USB_PARAM_FORMAT, q6usb_formats), \
+	Q6USB_PARAM(name " dev_token", stream, USB_PARAM_TOKEN, INT_MAX), \
+	Q6USB_PARAM(name " endian", stream, USB_PARAM_ENDIAN, 1)
+
+static const struct snd_kcontrol_new q6usb_legacy_controls[] = {
+	Q6USB_CONTROLS("USB_AUDIO_RX", SNDRV_PCM_STREAM_PLAYBACK),
+	Q6USB_CONTROLS("USB_AUDIO_TX", SNDRV_PCM_STREAM_CAPTURE),
+	Q6USB_PARAM("USB_AUDIO_RX service_interval", SNDRV_PCM_STREAM_PLAYBACK,
+		    USB_PARAM_INTERVAL, INT_MAX),
+};
+
+int q6usb_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+			     struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_dai *codec = snd_soc_rtd_to_codec(rtd, 0);
+	struct q6usb_port_data *data = dev_get_drvdata(codec->dev);
+	int stream = codec->id == USB_TX ? SNDRV_PCM_STREAM_CAPTURE : SNDRV_PCM_STREAM_PLAYBACK;
+	const u32 *cfg = data->streams[stream].params;
+	struct snd_interval *rate = hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE);
+	struct snd_interval *channels = hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS);
+	struct snd_mask *format = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+
+	guard(mutex)(&data->mutex);
+	rate->min = rate->max = q6usb_rate_values[cfg[USB_PARAM_RATE]];
+	channels->min = channels->max = cfg[USB_PARAM_CHANNELS] + 1;
+	snd_mask_none(format);
+	snd_mask_set_format(format, q6usb_format_values[cfg[USB_PARAM_FORMAT]]);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6usb_be_hw_params_fixup);
+
+static int q6usb_find_pcm(struct snd_soc_usb_device *sdev,
+			 const struct q6usb_stream_cfg *cfg, int direction)
+{
+	int count = direction == SNDRV_PCM_STREAM_CAPTURE ? sdev->num_capture : sdev->num_playback;
+	const unsigned int *pcm = direction == SNDRV_PCM_STREAM_CAPTURE ? sdev->cpcm_idx : sdev->ppcm_idx;
+	u32 token = cfg->params[USB_PARAM_TOKEN];
+	int i;
+
+	if (!count)
+		return -ENODEV;
+	if (!cfg->token_valid)
+		return pcm[count - 1];
+	if (sdev->card_idx != FIELD_GET(USB_TOKEN_CARD, token))
+		return -ENODEV;
+
+	for (i = 0; i < count; i++) {
+		if (pcm[i] == FIELD_GET(USB_TOKEN_PCM, token))
+			return pcm[i];
+	}
+	return -ENODEV;
+}
 
 static int q6usb_hw_params(struct snd_pcm_substream *substream,
 			   struct snd_pcm_hw_params *params,
@@ -59,32 +256,39 @@ static int q6usb_hw_params(struct snd_pcm_substream *substream,
 	int direction = substream->stream;
 	struct q6afe_port *q6usb_afe;
 	struct snd_soc_usb_device *sdev;
-	int ret = -EINVAL;
+	struct q6usb_stream_cfg cfg;
+	int card = -1, chip = -1, pcm = -ENODEV;
+	u32 token;
+	int ret;
 
-	mutex_lock(&data->mutex);
-
-	/* No active chip index */
-	if (list_empty(&data->devices))
-		goto out;
-
-	sdev = list_last_entry(&data->devices, struct snd_soc_usb_device, list);
-
-	ret = snd_soc_usb_find_supported_format(sdev->chip_idx, params, direction);
-	if (ret < 0)
-		goto out;
-
-	q6usb_afe = q6afe_port_get_from_id(cpu_dai->dev, USB_RX);
-	if (IS_ERR(q6usb_afe)) {
-		ret = PTR_ERR(q6usb_afe);
-		goto out;
+	scoped_guard(mutex, &data->mutex) {
+		cfg = data->streams[direction];
+		list_for_each_entry_reverse(sdev, &data->devices, list) {
+			pcm = q6usb_find_pcm(sdev, &cfg, direction);
+			if (pcm >= 0) {
+				card = sdev->card_idx;
+				chip = sdev->chip_idx;
+				break;
+			}
+		}
 	}
+	if (pcm < 0)
+		return pcm;
+
+	ret = snd_soc_usb_find_supported_format(chip, pcm, params, direction);
+	if (ret < 0)
+		return ret;
+
+	q6usb_afe = q6afe_port_get_from_id(cpu_dai->dev, cpu_dai->id);
+	if (IS_ERR(q6usb_afe))
+		return PTR_ERR(q6usb_afe);
 
 	/* Notify audio DSP about the devices being offloaded */
-	ret = afe_port_send_usb_dev_param(q6usb_afe, sdev->card_idx,
-					  sdev->ppcm_idx[sdev->num_playback - 1]);
-
-out:
-	mutex_unlock(&data->mutex);
+	token = FIELD_PREP(USB_TOKEN_CARD, card) | FIELD_PREP(USB_TOKEN_PCM, pcm) |
+		FIELD_PREP(USB_TOKEN_DIR, direction);
+	ret = afe_port_send_usb_dev_param(q6usb_afe, token, cfg.params[USB_PARAM_ENDIAN],
+					 cfg.params[USB_PARAM_INTERVAL]);
+	q6afe_port_put(q6usb_afe);
 
 	return ret;
 }
@@ -114,27 +318,21 @@ static struct snd_soc_dai_driver q6usb_be_dais[] = {
 		.id = USB_RX,
 		.name = "USB_RX_BE",
 		.ops = &q6usb_ops,
+	}, {
+		.capture = {
+			.stream_name = "USB BE TX",
+			.rates = Q6_USB_RATES,
+			.formats = Q6_USB_FORMATS,
+			.channels_min = 1,
+			.channels_max = 8,
+			.rate_max = 384000,
+			.rate_min = 8000,
+		},
+		.id = USB_TX,
+		.name = "USB_TX_BE",
+		.ops = &q6usb_ops,
 	},
 };
-
-static int q6usb_audio_ports_of_xlate_dai_name(struct snd_soc_component *component,
-					       const struct of_phandle_args *args,
-					       const char **dai_name)
-{
-	int id = args->args[0];
-	int ret = -EINVAL;
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(q6usb_be_dais); i++) {
-		if (q6usb_be_dais[i].id == id) {
-			*dai_name = q6usb_be_dais[i].name;
-			ret = 0;
-			break;
-		}
-	}
-
-	return ret;
-}
 
 static int q6usb_get_pcm_id_from_widget(struct snd_soc_dapm_widget *w)
 {
@@ -221,7 +419,7 @@ static int q6usb_update_offload_route(struct snd_soc_component *component, int c
 	 * active offload index.
 	 */
 	if (card == sdev->card_idx &&
-	    pcm == sdev->ppcm_idx[sdev->num_playback - 1]) {
+	    pcm == q6usb_find_pcm(sdev, &data->streams[direction], direction)) {
 		idx = path == SND_SOC_USB_KCTL_CARD_ROUTE ?
 				component->card->snd_card->number :
 				q6usb_get_pcm_id(component);
@@ -252,10 +450,10 @@ static int q6usb_alsa_connection_cb(struct snd_soc_usb *usb,
 		/* Selects the latest USB headset plugged in for offloading */
 		list_add_tail(&sdev->list, &data->devices);
 	} else {
-		list_del(&sdev->list);
+		list_del_init(&sdev->list);
 
 		if (data->hs_jack)
-			snd_jack_report(data->hs_jack->jack, 0);
+			snd_jack_report(data->hs_jack->jack, !list_empty(&data->devices) ? SND_JACK_USB : 0);
 	}
 	mutex_unlock(&data->mutex);
 
@@ -319,22 +517,36 @@ static int q6usb_dai_add_aux_device(struct q6usb_port_data *data,
 static int q6usb_component_probe(struct snd_soc_component *component)
 {
 	struct q6usb_port_data *data = dev_get_drvdata(component->dev);
+	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
 	struct snd_soc_usb *usb;
 	int ret;
 
-	/* Add the QC USB SND aux device */
-	ret = q6usb_dai_add_aux_device(data, &data->uauxdev);
-	if (ret < 0)
-		return ret;
+	if (data->priv.capture) {
+		ret = snd_soc_dapm_new_controls(dapm, &q6usb_capture_widget, 1);
+		if (ret)
+			return ret;
+		ret = snd_soc_dapm_add_routes(dapm, &q6usb_capture_route, 1);
+		if (ret)
+			return ret;
+		ret = snd_soc_add_component_controls(component, q6usb_legacy_controls,
+						     ARRAY_SIZE(q6usb_legacy_controls));
+		if (ret)
+			return ret;
+	}
 
 	usb = snd_soc_usb_allocate_port(component, &data->priv);
 	if (IS_ERR(usb))
-		return -ENOMEM;
+		return PTR_ERR(usb);
 
 	usb->connection_status_cb = q6usb_alsa_connection_cb;
 	usb->update_offload_route_info = q6usb_update_offload_route;
 
 	snd_soc_usb_add_port(usb);
+	ret = q6usb_dai_add_aux_device(data, &data->uauxdev);
+	if (ret) {
+		snd_soc_usb_free_port(usb);
+		return ret;
+	}
 	data->usb = usb;
 
 	return 0;
@@ -344,7 +556,6 @@ static void q6usb_component_remove(struct snd_soc_component *component)
 {
 	struct q6usb_port_data *data = dev_get_drvdata(component->dev);
 
-	snd_soc_usb_remove_port(data->usb);
 	auxiliary_device_delete(&data->uauxdev);
 	auxiliary_device_uninit(&data->uauxdev);
 	snd_soc_usb_free_port(data->usb);
@@ -359,15 +570,17 @@ static const struct snd_soc_component_driver q6usb_dai_component = {
 	.num_dapm_widgets = ARRAY_SIZE(q6usb_dai_widgets),
 	.dapm_routes = q6usb_dapm_routes,
 	.num_dapm_routes = ARRAY_SIZE(q6usb_dapm_routes),
-	.of_xlate_dai_name = q6usb_audio_ports_of_xlate_dai_name,
+	.of_xlate_dai_name = q6dsp_audio_ports_of_xlate_dai_name,
 };
 
 static int q6usb_dai_dev_probe(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node;
 	struct q6usb_port_data *data;
+	struct snd_soc_dai_driver *dais = q6usb_be_dais;
 	struct device *dev = &pdev->dev;
 	struct of_phandle_args args;
+	int count = 1;
 	int ret;
 
 	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
@@ -382,21 +595,40 @@ static int q6usb_dai_dev_probe(struct platform_device *pdev)
 	}
 
 	ret = of_parse_phandle_with_fixed_args(node, "iommus", 1, 0, &args);
-	if (!ret)
+	if (!ret) {
 		data->priv.sid = args.args[0] & Q6_USB_SID_MASK;
+		of_node_put(args.np);
+	}
 
 	ret = devm_mutex_init(dev, &data->mutex);
 	if (ret < 0)
 		return ret;
 
 	data->priv.domain = iommu_get_domain_for_dev(&pdev->dev);
+	if (!data->priv.domain)
+		return dev_err_probe(dev, -ENODEV, "missing USB offload IOMMU domain\n");
+
+	data->priv.capture = of_device_is_compatible(node, "qcom,sm8150-q6usb");
+	if (data->priv.capture) {
+		data->streams[SNDRV_PCM_STREAM_PLAYBACK].params[USB_PARAM_RATE] = USB_RATE_48000;
+		data->streams[SNDRV_PCM_STREAM_PLAYBACK].params[USB_PARAM_CHANNELS] = 1;
+		data->streams[SNDRV_PCM_STREAM_CAPTURE].params[USB_PARAM_RATE] = USB_RATE_48000;
+		count = ARRAY_SIZE(q6usb_be_dais);
+		dais = devm_kmemdup(dev, q6usb_be_dais, sizeof(q6usb_be_dais), GFP_KERNEL);
+		if (!dais)
+			return -ENOMEM;
+		dais[0].playback.rates = Q6_USB_RATES;
+		dais[0].playback.formats = Q6_USB_FORMATS;
+		dais[0].playback.channels_max = 8;
+		dais[0].playback.rate_max = 384000;
+	}
 
 	data->priv.dev = dev;
 	INIT_LIST_HEAD(&data->devices);
 	dev_set_drvdata(dev, data);
 
 	return devm_snd_soc_register_component(dev, &q6usb_dai_component,
-					q6usb_be_dais, ARRAY_SIZE(q6usb_be_dais));
+					      dais, count);
 }
 
 static const struct of_device_id q6usb_dai_device_id[] = {

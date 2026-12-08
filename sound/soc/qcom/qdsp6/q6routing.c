@@ -78,6 +78,7 @@
 	{ mix_name, "SLIMBUS_5_TX", "SLIMBUS_5_TX" },		\
 	{ mix_name, "SLIMBUS_6_TX", "SLIMBUS_6_TX" },		\
 	{ mix_name, "SLIM_7_TX", "SLIMBUS_7_TX" },		\
+	{ mix_name, "USB_AUDIO_TX", "USB_TX" },			\
 	{ mix_name, "PRIMARY_TDM_TX_0", "PRIMARY_TDM_TX_0"},	\
 	{ mix_name, "PRIMARY_TDM_TX_1", "PRIMARY_TDM_TX_1"},	\
 	{ mix_name, "PRIMARY_TDM_TX_2", "PRIMARY_TDM_TX_2"},	\
@@ -176,6 +177,9 @@
 		id, 1, 0, msm_routing_get_audio_mixer,			\
 		msm_routing_put_audio_mixer),				\
 	SOC_SINGLE_EXT("SLIM_7_TX", SLIMBUS_7_TX,				\
+		id, 1, 0, msm_routing_get_audio_mixer,			\
+		msm_routing_put_audio_mixer),				\
+	SOC_SINGLE_EXT("USB_AUDIO_TX", USB_TX,				\
 		id, 1, 0, msm_routing_get_audio_mixer,			\
 		msm_routing_put_audio_mixer),				\
 	SOC_SINGLE_EXT("PRIMARY_TDM_TX_0", PRIMARY_TDM_TX_0,		\
@@ -397,6 +401,8 @@ static const struct {
 	{ 33, SLIMBUS_7_TX },
 	{ 39, QUATERNARY_MI2S_RX },
 	{ 40, QUATERNARY_MI2S_TX },
+	{ 136, USB_RX },
+	{ 137, USB_TX },
 };
 
 static_assert(ARRAY_SIZE(q6routing_legacy_ports) == Q6ROUTING_LEGACY_BACKENDS);
@@ -1211,11 +1217,20 @@ static int routing_hw_params(struct snd_soc_component *component,
 
 	switch (params_format(params)) {
 	case SNDRV_PCM_FORMAT_S16_LE:
+	case SNDRV_PCM_FORMAT_S16_BE:
+	case SNDRV_PCM_FORMAT_U16_LE:
+	case SNDRV_PCM_FORMAT_U16_BE:
 		port->bits_per_sample = 16;
 		break;
 	case SNDRV_PCM_FORMAT_S24_LE:
+	case SNDRV_PCM_FORMAT_S24_BE:
+	case SNDRV_PCM_FORMAT_U24_LE:
+	case SNDRV_PCM_FORMAT_U24_BE:
 	case SNDRV_PCM_FORMAT_S24_3LE:
 		port->bits_per_sample = 24;
+		break;
+	case SNDRV_PCM_FORMAT_S32_LE:
+		port->bits_per_sample = 32;
 		break;
 	default:
 		break;
@@ -1362,6 +1377,12 @@ static int q6routing_fixup_controls(struct snd_soc_component *component)
 	for (i = 1; i <= MAX_SESSIONS; i++) {
 		snprintf(native.name, sizeof(native.name), "MultiMedia%d Mixer SLIMBUS_0_TX", i);
 		snprintf(legacy.name, sizeof(legacy.name), "MultiMedia%d Mixer SLIM_0_TX", i);
+		ret = snd_ctl_rename_id(card, &native, &legacy);
+		if (ret && ret != -ENOENT)
+			return ret;
+
+		snprintf(native.name, sizeof(native.name), "USB_RX Audio Mixer MultiMedia%d", i);
+		snprintf(legacy.name, sizeof(legacy.name), "USB_AUDIO_RX Audio Mixer MultiMedia%d", i);
 		ret = snd_ctl_rename_id(card, &native, &legacy);
 		if (ret && ret != -ENOENT)
 			return ret;

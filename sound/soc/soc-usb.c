@@ -148,7 +148,8 @@ EXPORT_SYMBOL_GPL(snd_soc_usb_find_priv_data);
 
 /**
  * snd_soc_usb_find_supported_format() - Check if audio format is supported
- * @card_idx: USB sound chip array index
+ * @chip_idx: USB sound chip array index
+ * @pcm_idx: USB PCM device index
  * @params: PCM parameters
  * @direction: capture or playback
  *
@@ -158,13 +159,13 @@ EXPORT_SYMBOL_GPL(snd_soc_usb_find_priv_data);
  * Return 0 on success, negative on error.
  *
  */
-int snd_soc_usb_find_supported_format(int card_idx,
+int snd_soc_usb_find_supported_format(int chip_idx, int pcm_idx,
 				      struct snd_pcm_hw_params *params,
 				      int direction)
 {
 	struct snd_usb_stream *as;
 
-	as = snd_usb_find_suppported_substream(card_idx, params, direction);
+	as = snd_usb_find_suppported_substream(chip_idx, pcm_idx, params, direction);
 	if (!as)
 		return -EOPNOTSUPP;
 
