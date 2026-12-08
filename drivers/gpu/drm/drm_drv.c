@@ -122,6 +122,7 @@ static void drm_minor_alloc_release(struct drm_device *dev, void *data)
 	WARN_ON(dev != minor->dev);
 
 	put_device(minor->kdev);
+	put_device(minor->sysfs_parent);
 
 	xa_erase(drm_minor_get_xa(minor->type), minor->index);
 }
@@ -171,6 +172,35 @@ static int drm_minor_alloc(struct drm_device *dev, enum drm_minor_type type)
 	*drm_minor_get_slot(dev, type) = minor;
 	return 0;
 }
+
+/**
+ * drm_dev_set_primary_sysfs_parent - place the primary node under its bus parent
+ * @dev: DRM device
+ * @parent: direct parent of the DRM hardware device
+ *
+ * Drivers call this before registration if the display subsystem owns the
+ * userspace sysfs interface. The DRM device keeps its hardware device for all
+ * KMS, DMA and power operations.
+ *
+ * Return: zero on success or a negative error code.
+ */
+int drm_dev_set_primary_sysfs_parent(struct drm_device *dev, struct device *parent)
+{
+	struct drm_minor *minor = dev->primary;
+
+	if (!minor || !parent || parent != dev->dev->parent)
+		return -EINVAL;
+	if (dev->registered || device_is_registered(minor->kdev))
+		return -EBUSY;
+	if (minor->sysfs_parent)
+		return minor->sysfs_parent == parent ? 0 : -EBUSY;
+
+	minor->sysfs_parent = get_device(parent);
+	minor->kdev->parent = minor->sysfs_parent;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(drm_dev_set_primary_sysfs_parent);
 
 static int drm_minor_register(struct drm_device *dev, enum drm_minor_type type)
 {
