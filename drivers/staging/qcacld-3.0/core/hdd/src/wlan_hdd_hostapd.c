@@ -6114,14 +6114,18 @@ static enum hw_mode_bandwidth wlan_hdd_get_channel_bw(
  * wlan_hdd_cfg80211_stop_ap() - stop sap
  * @wiphy: Pointer to wiphy
  * @dev: Pointer to netdev
+ * @link_id: cfg80211 AP link index
  *
  * Return: zero for success non-zero for failure
  */
 int wlan_hdd_cfg80211_stop_ap(struct wiphy *wiphy,
-				struct net_device *dev)
+				struct net_device *dev, unsigned int link_id)
 {
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+
+	if (link_id)
+		return -EOPNOTSUPP;
 
 	errno = osif_vdev_sync_op_start(dev, &vdev_sync);
 	/*
@@ -6774,6 +6778,9 @@ int wlan_hdd_cfg80211_start_ap(struct wiphy *wiphy,
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
 
+	if (params->beacon.link_id)
+		return -EOPNOTSUPP;
+
 	errno = osif_vdev_sync_op_start(dev, &vdev_sync);
 	if (errno)
 		return errno;
@@ -6858,22 +6865,25 @@ static int __wlan_hdd_cfg80211_change_beacon(struct wiphy *wiphy,
  * wlan_hdd_cfg80211_change_beacon() - change beacon content in sap mode
  * @wiphy: Pointer to wiphy
  * @dev: Pointer to netdev
- * @params: Pointer to change beacon parameters
+ * @params: Pointer to AP update parameters
  *
  * Return: zero for success non-zero for failure
  */
 int wlan_hdd_cfg80211_change_beacon(struct wiphy *wiphy,
 				struct net_device *dev,
-				struct cfg80211_beacon_data *params)
+				struct cfg80211_ap_update *params)
 {
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+
+	if (params->beacon.link_id)
+		return -EOPNOTSUPP;
 
 	errno = osif_vdev_sync_op_start(dev, &vdev_sync);
 	if (errno)
 		return errno;
 
-	errno = __wlan_hdd_cfg80211_change_beacon(wiphy, dev, params);
+	errno = __wlan_hdd_cfg80211_change_beacon(wiphy, dev, &params->beacon);
 
 	osif_vdev_sync_op_stop(vdev_sync);
 
