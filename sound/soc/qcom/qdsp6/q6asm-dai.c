@@ -55,6 +55,8 @@ struct q6asm_dai_rtd {
 	struct snd_compr_stream *cstream;
 	struct snd_codec codec;
 	struct snd_dma_buffer dma_buffer;
+	struct q6dsp_dma_lease *dma_lease;
+	enum q6asm_memory_map_state dma_state;
 	spinlock_t lock;
 	phys_addr_t phys;
 	unsigned int pcm_size;
@@ -704,6 +706,7 @@ static int q6asm_dai_compr_free(struct snd_soc_component *component,
 {
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
+	int ret;
 
 	if (prtd->audio_client) {
 		if (prtd->state == Q6ASM_STREAM_RUNNING) {
@@ -714,13 +717,22 @@ static int q6asm_dai_compr_free(struct snd_soc_component *component,
 					  prtd->next_track_stream_id,
 					  CMD_CLOSE);
 			}
-
-			q6asm_unmap_memory_regions(stream->direction,
-					   prtd->audio_client);
+		}
+		if (prtd->dma_state == Q6ASM_MEMORY_MAPPED) {
+			ret = q6asm_unmap_memory_regions(stream->direction,
+							 prtd->audio_client);
+			if (!ret)
+				prtd->dma_state = Q6ASM_MEMORY_UNMAPPED;
 		}
 		q6routing_stream_close(prtd->fe_id, prtd->session_id,
 				       stream->direction);
-		snd_dma_free_pages(&prtd->dma_buffer);
+		if (prtd->dma_lease && prtd->dma_state != Q6ASM_MEMORY_UNMAPPED) {
+			q6dsp_dma_release_lease(prtd->dma_lease, &prtd->dma_buffer);
+		} else {
+			if (prtd->dma_lease)
+				q6dsp_dma_release_lease(prtd->dma_lease, NULL);
+			snd_dma_free_pages(&prtd->dma_buffer);
+		}
 		q6asm_audio_client_free(prtd->audio_client);
 		prtd->audio_client = NULL;
 	}
@@ -916,6 +928,7 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 	int dir = stream->direction;
 	struct q6asm_dai_data *pdata;
 	struct device *dev = component->dev;
+	struct q6dsp_dma_lease *lease;
 	int ret;
 
 	pdata = snd_soc_component_get_drvdata(component);
@@ -929,6 +942,8 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 
 	if (runtime->buffer_size > prtd->dma_buffer.bytes)
 		return -EINVAL;
+	if (prtd->dma_lease && prtd->dma_state == Q6ASM_MEMORY_UNCONFIRMED)
+		return -EBUSY;
 
 	prtd->periods = runtime->fragments;
 	prtd->pcm_count = runtime->fragment_size;
@@ -961,12 +976,23 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 		goto q6_err;
 	}
 
-	ret = q6asm_map_memory_regions(dir, prtd->audio_client, prtd->phys,
-				       (prtd->pcm_size / prtd->periods),
-				       prtd->periods);
+	if (pdata->dma_dev != dev && !prtd->dma_lease) {
+		lease = q6dsp_dma_begin_lease(pdata->dma_dev);
+		if (IS_ERR(lease)) {
+			ret = PTR_ERR(lease);
+			goto q6_err;
+		}
+		prtd->dma_lease = lease;
+	}
 
+	ret = q6asm_map_memory_regions_state(dir, prtd->audio_client, prtd->phys,
+					     prtd->pcm_count, prtd->periods, &prtd->dma_state);
 	if (ret < 0) {
 		dev_err(dev, "Buffer Mapping failed ret:%d\n", ret);
+		if (prtd->dma_lease && prtd->dma_state == Q6ASM_MEMORY_UNMAPPED) {
+			q6dsp_dma_release_lease(prtd->dma_lease, NULL);
+			prtd->dma_lease = NULL;
+		}
 		goto q6_err;
 	}
 

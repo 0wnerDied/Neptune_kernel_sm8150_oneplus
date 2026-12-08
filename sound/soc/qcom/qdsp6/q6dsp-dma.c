@@ -3,16 +3,41 @@
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/iommu.h>
+#include <linux/list.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/remoteproc/qcom_rproc.h>
+#include <linux/slab.h>
+#include <sound/memalloc.h>
 
 #include "q6dsp-dma.h"
 
 #define SM8150_ADSP_STREAM_ID	0x1b21
 #define SM8150_ADSP_IOVA_START	0x10000000
 #define SM8150_ADSP_IOVA_END	0x1fffefff
+
+struct q6dsp_dma_owner {
+	struct mutex lock; /* Protects the shutdown generation and retired buffers. */
+	struct list_head retired;
+	struct notifier_block ssr_notifier;
+	void *ssr;
+	u64 generation;
+};
+
+struct q6dsp_dma_lease {
+	struct q6dsp_dma_owner *owner;
+	struct snd_dma_buffer buffer;
+	struct list_head node;
+	u64 generation;
+};
+
+static DEFINE_MUTEX(q6dsp_dma_owner_lock);
+static struct q6dsp_dma_owner *q6dsp_dma_owner;
+static LIST_HEAD(q6dsp_dma_abandoned);
 
 /**
  * q6dsp_dma_get_device() - Attach a probing consumer to the audio DMA owner
@@ -70,10 +95,96 @@ int q6dsp_dma_encode_address(dma_addr_t iova, size_t size, phys_addr_t *addr)
 }
 EXPORT_SYMBOL_GPL(q6dsp_dma_encode_address);
 
+/**
+ * q6dsp_dma_begin_lease() - Record the owner before a DSP map request
+ * @dev: persistent SM8150 audio DMA device
+ *
+ * The consumer's managed link keeps the DMA owner bound while it holds a
+ * lease. Preallocate the retirement record before sending the request.
+ *
+ * Return: a lease or an error pointer.
+ */
+struct q6dsp_dma_lease *q6dsp_dma_begin_lease(struct device *dev)
+{
+	struct q6dsp_dma_owner *owner = dev_get_drvdata(dev);
+	struct q6dsp_dma_lease *lease;
+
+	if (!owner->ssr)
+		return ERR_PTR(-EOPNOTSUPP);
+
+	lease = kzalloc_obj(*lease);
+	if (!lease)
+		return ERR_PTR(-ENOMEM);
+
+	lease->owner = owner;
+	scoped_guard(mutex, &owner->lock)
+		lease->generation = owner->generation;
+
+	return lease;
+}
+EXPORT_SYMBOL_GPL(q6dsp_dma_begin_lease);
+
+/**
+ * q6dsp_dma_release_lease() - End an audio DMA lease
+ * @lease: lease created before the map request
+ * @buffer: buffer to transfer if the DSP may still access it, or NULL
+ *
+ * Keep transferred memory and its DMA mapping until LPASS stops. A shutdown
+ * that already ended this lease's generation also permits immediate release.
+ */
+void q6dsp_dma_release_lease(struct q6dsp_dma_lease *lease,
+			     struct snd_dma_buffer *buffer)
+{
+	struct q6dsp_dma_owner *owner = lease->owner;
+
+	if (buffer) {
+		guard(mutex)(&owner->lock);
+		if (lease->generation == owner->generation) {
+			lease->buffer = *buffer;
+			*buffer = (struct snd_dma_buffer) {};
+			get_device(lease->buffer.dev.dev);
+			__module_get(THIS_MODULE);
+			list_add_tail(&lease->node, &owner->retired);
+			return;
+		}
+
+		snd_dma_free_pages(buffer);
+	}
+
+	kfree(lease);
+}
+EXPORT_SYMBOL_GPL(q6dsp_dma_release_lease);
+
+static int q6dsp_dma_lpass_notify(struct notifier_block *nb,
+				  unsigned long event, void *data)
+{
+	struct q6dsp_dma_owner *owner =
+		container_of(nb, struct q6dsp_dma_owner, ssr_notifier);
+	struct q6dsp_dma_lease *lease, *tmp;
+
+	if (event != QCOM_SSR_AFTER_SHUTDOWN)
+		return NOTIFY_DONE;
+
+	guard(mutex)(&owner->lock);
+	owner->generation++;
+	list_for_each_entry_safe(lease, tmp, &owner->retired, node) {
+		struct device *dev = lease->buffer.dev.dev;
+
+		list_del(&lease->node);
+		snd_dma_free_pages(&lease->buffer);
+		put_device(dev);
+		kfree(lease);
+		module_put(THIS_MODULE);
+	}
+
+	return NOTIFY_OK;
+}
+
 static int q6dsp_dma_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+	struct q6dsp_dma_owner *owner;
 	struct of_phandle_args spec;
 	int ret;
 
@@ -96,7 +207,47 @@ static int q6dsp_dma_probe(struct platform_device *pdev)
 
 	dma_set_max_seg_size(dev, SM8150_ADSP_IOVA_END - SM8150_ADSP_IOVA_START + 1);
 
+	owner = devm_kzalloc(dev, sizeof(*owner), GFP_KERNEL);
+	if (!owner)
+		return -ENOMEM;
+
+	mutex_init(&owner->lock);
+	INIT_LIST_HEAD(&owner->retired);
+	owner->ssr_notifier.notifier_call = q6dsp_dma_lpass_notify;
+
+	guard(mutex)(&q6dsp_dma_owner_lock);
+	if (q6dsp_dma_owner || !list_empty(&q6dsp_dma_abandoned))
+		return -EBUSY;
+
+	if (IS_REACHABLE(CONFIG_QCOM_RPROC_COMMON)) {
+		owner->ssr = qcom_register_ssr_notifier("lpass", &owner->ssr_notifier);
+		if (IS_ERR(owner->ssr))
+			return dev_err_probe(dev, PTR_ERR(owner->ssr),
+					     "failed to subscribe to LPASS shutdown\n");
+	}
+	dev_set_drvdata(dev, owner);
+	q6dsp_dma_owner = owner;
+
 	return 0;
+}
+
+static void q6dsp_dma_remove(struct platform_device *pdev)
+{
+	struct q6dsp_dma_owner *owner = platform_get_drvdata(pdev);
+
+	if (IS_REACHABLE(CONFIG_QCOM_RPROC_COMMON) && owner->ssr)
+		qcom_unregister_ssr_notifier(owner->ssr, &owner->ssr_notifier);
+
+	guard(mutex)(&q6dsp_dma_owner_lock);
+	q6dsp_dma_owner = NULL;
+	if (!list_empty(&owner->retired)) {
+		/*
+		 * Removing the supplier is not an LPASS shutdown. Retain the
+		 * allocations and prevent another owner using the stream ID.
+		 */
+		list_splice_init(&owner->retired, &q6dsp_dma_abandoned);
+		dev_err(&pdev->dev, "LPASS still owns retired DMA buffers\n");
+	}
 }
 
 static const struct of_device_id q6dsp_dma_of_match[2] = {
@@ -106,6 +257,7 @@ MODULE_DEVICE_TABLE(of, q6dsp_dma_of_match);
 
 static struct platform_driver q6dsp_dma_driver = {
 	.probe = q6dsp_dma_probe,
+	.remove = q6dsp_dma_remove,
 	.driver = {
 		.name = "qcom-q6dsp-dma",
 		.of_match_table = q6dsp_dma_of_match,
