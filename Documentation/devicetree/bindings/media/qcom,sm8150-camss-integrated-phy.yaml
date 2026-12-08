@@ -92,6 +92,10 @@ properties:
       - description: Second rear flash LED
         maxItems: 1
 
+  qcom,icp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Image Control Processor for BPS and IPE processing
+
   power-domains:
     items:
       - description: IFE0 GDSC
