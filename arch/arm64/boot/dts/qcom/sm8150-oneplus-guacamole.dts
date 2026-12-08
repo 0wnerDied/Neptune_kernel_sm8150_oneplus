@@ -261,8 +261,6 @@
 			regulator-allow-set-load;
 			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
 						   RPMH_REGULATOR_MODE_HPM>;
-			/* Keep LDO4 off until its input supply is identified. */
-			status = "disabled";
 		};
 	};
 };
@@ -454,14 +452,14 @@
 		orientation = <1>;
 		rotation = <270>;
 
-		status = "disabled";
+		status = "okay";
 
 		port {
 			imx481_ep: endpoint {
 				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
 				clock-lanes = <0>;
 				data-lanes = <1 2 3 4>;
-				link-frequencies = /bits/ 64 <654075000>;
+				link-frequencies = /bits/ 64 <659200000>;
 				remote-endpoint = <&csiphy3_ep>;
 			};
 		};
