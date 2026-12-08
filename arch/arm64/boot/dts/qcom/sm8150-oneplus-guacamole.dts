@@ -190,9 +190,13 @@
 	status = "okay";
 };
 
-	dash@26 {
 	tfa_receiver: amplifier@34 {
 	tfa_speaker: amplifier@35 {
+&i2c8 {
+	clock-frequency = <100000>;
+	status = "okay";
+
+	dash@26 {
 		compatible = "oneplus,guacamole-dash";
 		reg = <0x26>;
 
@@ -210,6 +214,11 @@
 	};
 
 	fuel_gauge: fuel-gauge@55 {
+		compatible = "ti,bq27541";
+		reg = <0x55>;
+	};
+};
+
 &i2c9 {
 	status = "okay";
 
@@ -308,7 +317,6 @@
 };
 
 	qcom,dma-device = <&audio_dma>;
-};
 	aboard_id0: aboard-id0-state {
 		pins = "gpio1";
 		function = "normal";
@@ -324,10 +332,6 @@
 		output-low;
 	};
 
-
-&q6adm {
-	qcom,dma-device = <&audio_dma>;
-};
 	aboard_id1: aboard-id1-state {
 		pins = "gpio2";
 		function = "normal";
@@ -336,21 +340,10 @@
 		input-enable;
 	};
 
+};
 
-&slpi_smp2p {
-	wakeup-source;
-
-	slpi_sleepstate_out: sleepstate-out {
-		qcom,entry-name = "sleepstate";
-		#qcom,smem-state-cells = <1>;
-	};
-
-	slpi_sleepstate_in: sleepstate-in {
-		qcom,entry-name = "sleepstate_see";
-		interrupt-controller;
-		#address-cells = <0>;
-		#interrupt-cells = <2>;
-	};
+&q6adm {
+	qcom,dma-device = <&audio_dma>;
 };
 
 &q6afe {
@@ -465,6 +458,10 @@
 &vreg_l17a_3p0 {
 	regulator-min-microvolt = <3008000>;
 };
+	dai@8 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
+	};
+
 			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
 			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
 			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
@@ -473,10 +470,22 @@
 
 &gpucc {
 	qcom,qmp = <&aoss_qmp>;
-	dai@8 {
-		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
+};
+
+&slpi_smp2p {
+	wakeup-source;
+
+	slpi_sleepstate_out: sleepstate-out {
+		qcom,entry-name = "sleepstate";
+		#qcom,smem-state-cells = <1>;
 	};
 
+	slpi_sleepstate_in: sleepstate-in {
+		qcom,entry-name = "sleepstate_see";
+		interrupt-controller;
+		#address-cells = <0>;
+		#interrupt-cells = <2>;
+	};
 };
 
 &q6routing {
