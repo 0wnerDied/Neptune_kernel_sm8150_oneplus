@@ -11,7 +11,20 @@
 
 #define ION_HEAP_TYPE_SYSTEM	0
 #define ION_HEAP_TYPE_DMA	4
+#define ION_HEAP_TYPE_SYSTEM_SECURE	7
+#define ION_HEAP_TYPE_HYP_CMA	8
+
+#define ION_SECURE_HEAP_ID		9
+#define ION_SECURE_DISPLAY_HEAP_ID	10
+
 #define ION_FLAG_CACHED		1
+#define ION_FLAG_POOL_FORCE_ALLOC	(1U << 16)
+#define ION_FLAG_CP_BITSTREAM		(1U << 18)
+#define ION_FLAG_CP_PIXEL		(1U << 19)
+#define ION_FLAG_CP_NON_PIXEL		(1U << 20)
+#define ION_FLAG_ALLOW_NON_CONTIG	(1U << 28)
+#define ION_FLAG_SECURE			(1U << 31)
+
 #define MAX_HEAP_NAME		32
 
 struct ion_allocation_data {
