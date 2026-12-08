@@ -11,6 +11,14 @@ config TYPEC_TCPM
 
 if TYPEC_TCPM
 
+config TYPEC_TCPM_ANDROID_DUAL_ROLE
+	bool "Legacy Android dual-role USB class"
+	help
+	  Expose the dual_role_usb class on explicitly opted-in Type-C ports
+	  for older Android userspace. The class reports CC attachment and
+	  supplies role change events to the Android USB HAL. Role changes
+	  use the controller operations and the TCPM state machine.
+
 config TYPEC_TCPCI
 	tristate "Type-C Port Controller Interface driver"
 	depends on I2C

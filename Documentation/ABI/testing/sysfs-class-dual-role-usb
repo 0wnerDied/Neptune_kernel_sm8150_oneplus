@@ -1,0 +1,36 @@
+What:		/sys/class/dual_role_usb/otg_default/supported_modes
+Date:		December 2026
+Contact:	linux-usb@vger.kernel.org
+Description:
+		An opted-in dual-role USB-C port exposes this compatibility
+		class for Android USB HALs. This attribute reads "ufp dfp".
+
+What:		/sys/class/dual_role_usb/otg_default/mode
+Date:		December 2026
+Contact:	linux-usb@vger.kernel.org
+Description:
+		Read the attached port's data mode as "dfp" or "ufp". An
+		unattached port reads "none". Writing "dfp" or "ufp"
+		requests attachment as source and host or sink and device.
+		A mode change uses CC reattachment and restores the port's
+		original Type-C policy afterward. The write waits for the
+		requested roles or returns an error.
+
+What:		/sys/class/dual_role_usb/otg_default/power_role
+Date:		December 2026
+Contact:	linux-usb@vger.kernel.org
+Description:
+		Read "source", "sink", or "none". Write "source" or "sink"
+		to request a TCPM power-role change on a connected port.
+
+What:		/sys/class/dual_role_usb/otg_default/data_role
+Date:		December 2026
+Contact:	linux-usb@vger.kernel.org
+Description:
+		Read "host", "device", or "none". Write "host" or "device"
+		to request a TCPM data-role change on a connected port.
+
+		The class device emits change uevents for connection state,
+		roles and PD capability. The events carry DUAL_ROLE_NAME,
+		DUAL_ROLE_SUPPORTED_MODES, DUAL_ROLE_MODE,
+		DUAL_ROLE_POWER_ROLE and DUAL_ROLE_DATA_ROLE.
