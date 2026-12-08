@@ -7,6 +7,7 @@
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/device.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <sound/pcm.h>
@@ -393,11 +394,14 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 		struct snd_soc_dai *dai)
 {
 	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
+	struct q6afe_calibration_result calibration = {};
+	struct q6afe_port *port = dai_data->port[dai->id];
+	u32 receiver_mohms, speaker_mohms;
 	int rc;
 
 	if (dai_data->is_port_started[dai->id]) {
 		/* stop the port and restart with new port config */
-		rc = q6afe_port_stop(dai_data->port[dai->id]);
+		rc = q6afe_port_stop(port);
 		if (rc < 0) {
 			dev_err(dai->dev, "fail to close AFE port (%d)\n", rc);
 			return rc;
@@ -455,16 +459,40 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 		acdb_id = q6asm_legacy_acdb_id(be, dai->id, substream->stream);
 		if (acdb_id < 0)
 			return acdb_id;
-		rc = q6afe_apply_port_calibration(dai_data->port[dai->id], acdb_id, rate);
+		rc = q6afe_apply_port_calibration(port, acdb_id, rate, &calibration);
 		if (rc)
 			return rc;
+		if (calibration.topology == Q6AFE_TOPOLOGY_NXP_SPEAKER) {
+			rc = nvmem_cell_read_variable_le_u32(be->card->dev, "receiver-re25",
+							     &receiver_mohms);
+			if (rc)
+				return rc;
+			rc = nvmem_cell_read_variable_le_u32(be->card->dev, "speaker-re25",
+							     &speaker_mohms);
+			if (rc)
+				return rc;
+		}
 	}
-	rc = q6afe_port_start(dai_data->port[dai->id]);
+	rc = q6afe_port_start(port);
 	if (rc < 0) {
 		dev_err(dai->dev, "fail to start AFE port %x\n", dai->id);
 		return rc;
 	}
 	dai_data->is_port_started[dai->id] = true;
+
+	if (calibration.topology == Q6AFE_TOPOLOGY_NXP_SPEAKER) {
+		rc = q6afe_set_nxp_speaker_re25(port, calibration.instance_id_supported,
+						receiver_mohms, speaker_mohms);
+		if (rc) {
+			int stop = q6afe_port_stop(port);
+
+			if (stop)
+				dev_err(dai->dev, "failed to stop speaker AFE port: %d\n", stop);
+			else
+				dai_data->is_port_started[dai->id] = false;
+			return rc;
+		}
+	}
 
 	return 0;
 }
