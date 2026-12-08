@@ -25644,6 +25644,13 @@ S:	Maintained
 F:	Documentation/devicetree/bindings/media/i2c/sony,imx471.yaml
 F:	drivers/media/i2c/imx471.c
 
+SONY IMX586 GUACAMOLE SENSOR DRIVER
+M:	0wnerDied <l7z@0b1t.tech>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/i2c/oneplus,guacamole-imx586.yaml
+F:	drivers/media/i2c/imx586.c
+
 SONY IMX678 SENSOR DRIVER
 M:	Jai Luthra <jai.luthra@ideasonboard.com>
 L:	linux-media@vger.kernel.org
