@@ -771,7 +771,7 @@ static void qcom_ice_remove(struct platform_device *pdev)
 
 static const struct of_device_id qcom_ice_of_match_table[] = {
 	{ .compatible = "qcom,inline-crypto-engine" },
-	{ },
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, qcom_ice_of_match_table);
 
