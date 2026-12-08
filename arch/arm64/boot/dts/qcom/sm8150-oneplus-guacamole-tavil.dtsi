@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include <dt-bindings/clock/qcom,rpmh.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/sound/qcom,wcd934x.h>
+
+/ {
+	tavil_sound: sound {
+		compatible = "oneplus,guacamole-sndcard";
+		model = "sm8150-tavil-snd-card";
+		audio-routing = "RX_BIAS", "MCLK",
+				"Headphone Jack", "HPHL",
+				"Headphone Jack", "HPHR",
+				"AMIC1", "MIC BIAS1",
+				"AMIC2", "MIC BIAS2",
+				"MIC BIAS2", "Headset Mic",
+				"AMIC3", "MIC BIAS4",
+				"AMIC4", "MIC BIAS1",
+				"AMIC5", "MIC BIAS1",
+				"MIC BIAS1", "Int Mic";
+		status = "disabled";
+
+		multimedia1-dai-link {
+			link-name = "MultiMedia1";
+
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+			};
+		};
+
+		headphones-dai-link {
+			link-name = "SLIMBUS_6_RX";
+
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_6_RX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing>;
+			};
+
+			codec {
+				sound-dai = <&tavil AIF4_PB>;
+			};
+		};
+
+		microphone-dai-link {
+			link-name = "SLIMBUS_0_TX";
+
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_0_TX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing>;
+			};
+
+			codec {
+				sound-dai = <&tavil AIF1_CAP>;
+			};
+		};
+	};
+};
+
+&q6asmdai {
+	dai@0 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+	};
+};
+
+&slim {
+	slim@1 {
+		reg = <1>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		tavil_ifd: ifd@0,0 {
+			compatible = "slim217,250";
+			reg = <0 0>;
+		};
+
+		tavil: codec@1,0 {
+			compatible = "slim217,250";
+			reg = <1 0>;
+			slim-ifc-dev = <&tavil_ifd>;
+			reset-gpios = <&tlmm 143 GPIO_ACTIVE_HIGH>;
+			interrupts-extended = <&tlmm 123 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+
+			clocks = <&rpmhcc RPMH_LN_BB_CLK2>;
+			clock-names = "extclk";
+			#clock-cells = <0>;
+			clock-frequency = <9600000>;
+			clock-output-names = "mclk";
+
+			vdd-buck-supply = <&vreg_s4a_1p8>;
+			vdd-buck-sido-supply = <&vreg_s4a_1p8>;
+			vdd-rx-supply = <&vreg_s4a_1p8>;
+			vdd-tx-supply = <&vreg_s4a_1p8>;
+			vdd-io-supply = <&vreg_s4a_1p8>;
+			vdd-3v3-supply = <&vreg_bob>;
+
+			qcom,micbias1-microvolt = <2700000>;
+			qcom,micbias2-microvolt = <2700000>;
+			qcom,micbias3-microvolt = <1800000>;
+			qcom,micbias4-microvolt = <2700000>;
+
+			pinctrl-names = "default";
+			pinctrl-0 = <&tavil_irq>;
+			#sound-dai-cells = <1>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+		};
+	};
+};
+
+&tlmm {
+	tavil_irq: tavil-irq-state {
+		pins = "gpio123";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		output-disable;
+	};
+};
