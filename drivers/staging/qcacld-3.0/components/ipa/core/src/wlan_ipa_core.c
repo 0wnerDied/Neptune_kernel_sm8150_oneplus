@@ -17,6 +17,8 @@
  */
 
 /* Include Files */
+#include <linux/etherdevice.h>
+
 #include "wlan_ipa_core.h"
 #include "wlan_ipa_main.h"
 #include "wlan_hdd_main.h"
@@ -1432,16 +1434,16 @@ end:
  */
 static bool wlan_ipa_uc_find_add_assoc_sta(struct wlan_ipa_priv *ipa_ctx,
 					   bool sta_add,
-					   uint8_t *mac_addr)
+					   const uint8_t *mac_addr)
 {
 	bool sta_found = false;
 	uint8_t idx;
 
 	for (idx = 0; idx < WLAN_IPA_MAX_STA_COUNT; idx++) {
-		if ((ipa_ctx->assoc_stas_map[idx].is_reserved) &&
-		    (qdf_is_macaddr_equal(
-			&ipa_ctx->assoc_stas_map[idx].mac_addr,
-			(struct qdf_mac_addr *)mac_addr))) {
+		const u8 *addr = ipa_ctx->assoc_stas_map[idx].mac_addr.bytes;
+
+		if (ipa_ctx->assoc_stas_map[idx].is_reserved &&
+		    ether_addr_equal_unaligned(addr, mac_addr)) {
 			sta_found = true;
 			break;
 		}
@@ -1469,10 +1471,10 @@ static bool wlan_ipa_uc_find_add_assoc_sta(struct wlan_ipa_priv *ipa_ctx,
 	}
 	if (!sta_add) {
 		for (idx = 0; idx < WLAN_IPA_MAX_STA_COUNT; idx++) {
-			if ((ipa_ctx->assoc_stas_map[idx].is_reserved) &&
-			    (qdf_is_macaddr_equal(
-				&ipa_ctx->assoc_stas_map[idx].mac_addr,
-				(struct qdf_mac_addr *)mac_addr))) {
+			const u8 *addr = ipa_ctx->assoc_stas_map[idx].mac_addr.bytes;
+
+			if (ipa_ctx->assoc_stas_map[idx].is_reserved &&
+			    ether_addr_equal_unaligned(addr, mac_addr)) {
 				ipa_ctx->assoc_stas_map[idx].is_reserved =
 					false;
 				qdf_mem_zero(
@@ -2019,13 +2021,13 @@ void wlan_ipa_uc_bw_monitor(struct wlan_ipa_priv *ipa_ctx, bool stop)
  * wlan_ipa_send_msg() - Allocate and send message to IPA
  * @net_dev: Interface net device
  * @type: event enum of type ipa_wlan_event
- * @mac_address: MAC address associated with the event
+ * @mac_addr: MAC address associated with the event
  *
  * Return: QDF STATUS
  */
 static QDF_STATUS wlan_ipa_send_msg(qdf_netdev_t net_dev,
 				      qdf_ipa_wlan_event type,
-				      uint8_t *mac_addr)
+				      const uint8_t *mac_addr)
 {
 	qdf_ipa_msg_meta_t meta;
 	qdf_ipa_wlan_msg_t *msg;
@@ -2101,7 +2103,7 @@ void wlan_ipa_handle_multiple_sap_evt(struct wlan_ipa_priv *ipa_ctx,
 
 static inline void
 wlan_ipa_save_bssid_iface_ctx(struct wlan_ipa_priv *ipa_ctx, uint8_t iface_id,
-			      uint8_t *mac_addr)
+			      const uint8_t *mac_addr)
 {
 	qdf_mem_copy(ipa_ctx->iface_context[iface_id].bssid.bytes,
 		     mac_addr, QDF_MAC_ADDR_SIZE);
@@ -2113,7 +2115,7 @@ wlan_ipa_save_bssid_iface_ctx(struct wlan_ipa_priv *ipa_ctx, uint8_t iface_id,
  * @device_mode: Net interface device mode
  * @session_id: session id for the event
  * @type: event enum of type ipa_wlan_event
- * @mac_address: MAC address associated with the event
+ * @mac_addr: MAC address associated with the event
  *
  * This function is meant to be called from within wlan_ipa_ctx.c
  *
@@ -2122,7 +2124,7 @@ wlan_ipa_save_bssid_iface_ctx(struct wlan_ipa_priv *ipa_ctx, uint8_t iface_id,
 static QDF_STATUS __wlan_ipa_wlan_evt(qdf_netdev_t net_dev, uint8_t device_mode,
 				      uint8_t session_id,
 				      qdf_ipa_wlan_event type,
-				      uint8_t *mac_addr)
+				      const uint8_t *mac_addr)
 {
 	struct wlan_ipa_priv *ipa_ctx = gp_ipa;
 	struct wlan_ipa_iface_context *iface_ctx = NULL;
@@ -2807,14 +2809,14 @@ wlan_host_to_ipa_wlan_event(enum wlan_ipa_wlan_event wlan_ipa_event_type)
  * @device_mode: Net interface device mode
  * @session_id: session id for the event
  * @ipa_event_type: event enum of type wlan_ipa_wlan_event
- * @mac_address: MAC address associated with the event
+ * @mac_addr: MAC address associated with the event
  *
  * Return: QDF_STATUS
  */
 QDF_STATUS wlan_ipa_wlan_evt(qdf_netdev_t net_dev, uint8_t device_mode,
 		      uint8_t session_id,
 		      enum wlan_ipa_wlan_event ipa_event_type,
-		      uint8_t *mac_addr)
+		      const uint8_t *mac_addr)
 {
 	qdf_ipa_wlan_event type = wlan_host_to_ipa_wlan_event(ipa_event_type);
 	QDF_STATUS status = QDF_STATUS_SUCCESS;
@@ -3882,7 +3884,7 @@ QDF_STATUS wlan_ipa_uc_ol_deinit(struct wlan_ipa_priv *ipa_ctx)
  */
 static QDF_STATUS wlan_ipa_uc_send_evt(qdf_netdev_t net_dev,
 				       qdf_ipa_wlan_event type,
-				       uint8_t *mac_addr)
+				       const uint8_t *mac_addr)
 {
 	struct wlan_ipa_priv *ipa_ctx = gp_ipa;
 	qdf_ipa_msg_meta_t meta;
