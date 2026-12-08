@@ -10,6 +10,7 @@
 #include <linux/types.h>
 
 #define ION_HEAP_TYPE_SYSTEM	0
+#define ION_HEAP_TYPE_DMA	4
 #define ION_FLAG_CACHED		1
 #define MAX_HEAP_NAME		32
 
