@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include <dt-bindings/clock/qcom,rpmh.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/sound/qcom,wcd934x.h>
+
+/ {
+	tavil_sound: sound {
+		compatible = "oneplus,sm8150-sndcard";
+		model = "sm8150-tavil-snd-card";
+		audio-routing = "RX_BIAS", "MCLK",
+				"Headphone Jack", "HPHL",
+				"Headphone Jack", "HPHR",
+				"AMIC1", "MIC BIAS1",
+				"AMIC1", "Int Mic",
+				"AMIC2", "MIC BIAS2",
+				"AMIC2", "Headset Mic",
+				"AMIC3", "MIC BIAS4",
+				"AMIC3", "Int Mic",
+				"AMIC4", "MIC BIAS1",
+				"AMIC4", "Int Mic",
+				"AMIC5", "MIC BIAS1",
+				"DMIC0 Pin", "MIC BIAS1",
+				"DMIC1 Pin", "MIC BIAS1",
+				"DMIC2 Pin", "MIC BIAS3",
+				"DMIC3 Pin", "MIC BIAS3",
+				"DMIC4 Pin", "MIC BIAS4",
+				"DMIC5 Pin", "MIC BIAS4";
+		status = "disabled";
+
+		multimedia1-dai-link {
+			link-name = "MultiMedia1";
+
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+			};
+		};
+
+		multimedia5-dai-link {
+			link-name = "MultiMedia5";
+
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA5>;
+			};
+		};
+
+		headphones-dai-link {
+			link-name = "SLIMBUS_6_RX";
+
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_6_RX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing 0>;
+			};
+
+			codec {
+				sound-dai = <&tavil AIF4_PB>;
+			};
+		};
+
+		microphone-dai-link {
+			link-name = "SLIMBUS_0_TX";
+
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_0_TX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing 0>;
+			};
+
+			codec {
+				sound-dai = <&tavil AIF1_CAP>;
+			};
+		};
+	};
+};
+
+&q6asmdai {
+	dai@0 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+	};
+
+	dai@4 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA5>;
+	};
+};
+
+&slim {
+	slim@1 {
+		reg = <1>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		tavil_ifd: ifd@0,0 {
+			compatible = "slim217,250";
+			reg = <0 0>;
+		};
+
+		tavil: codec@1,0 {
+			compatible = "slim217,250";
+			reg = <1 0>;
+			slim-ifc-dev = <&tavil_ifd>;
+			qcom,wdsp-spi = <&tavil_dsp_spi>;
+			reset-gpios = <&tlmm 143 GPIO_ACTIVE_HIGH>;
+			interrupts-extended = <&tlmm 123 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+
+			clocks = <&rpmhcc RPMH_LN_BB_CLK2>;
+			clock-names = "extclk";
+			#clock-cells = <0>;
+			clock-frequency = <9600000>;
+			clock-output-names = "mclk";
+
+			vdd-buck-supply = <&vreg_s4a_1p8>;
+			vdd-buck-sido-supply = <&vreg_s4a_1p8>;
+			vdd-rx-supply = <&vreg_s4a_1p8>;
+			vdd-tx-supply = <&vreg_s4a_1p8>;
+			vdd-io-supply = <&vreg_s4a_1p8>;
+			vdd-3v3-supply = <&vreg_bob>;
+
+			qcom,micbias1-microvolt = <2700000>;
+			qcom,micbias2-microvolt = <2700000>;
+			qcom,micbias3-microvolt = <1800000>;
+			qcom,micbias4-microvolt = <2700000>;
+			qcom,dmic-sample-rate = <4800000>;
+			qcom,mad-dmic-rate-hz = <600000>;
+
+			qcom,hphl-jack-type-normally-closed;
+			qcom,mbhc-headset-vthreshold-microvolt = <2550000>;
+			qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
+			qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000
+								  500000 500000 500000
+								  500000 500000>;
+			qcom,typec-analog-mux = <&fsa4480>;
+
+			pinctrl-names = "default";
+			pinctrl-0 = <&tavil_irq>;
+			#sound-dai-cells = <1>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			gpio@42 {
+				compatible = "qcom,wcd9340-gpio";
+				reg = <0x42 0x2>;
+				gpio-controller;
+				#gpio-cells = <2>;
+			};
+
+			soundwire@c85 {
+				compatible = "qcom,soundwire-v1.3.0";
+				reg = <0xc85 0x40>;
+				interrupts-extended = <&tavil 20>;
+				clocks = <&tavil>;
+				clock-names = "iface";
+				#sound-dai-cells = <1>;
+				#address-cells = <2>;
+				#size-cells = <0>;
+
+				qcom,ports-sinterval-low = /bits/ 8 <7 31 63 7 31 63 15 15>;
+				qcom,ports-offset1 = /bits/ 8 <1 2 12 6 18 13 7 10>;
+				qcom,ports-offset2 = /bits/ 8 <0 0 31 0 0 31 0 0>;
+
+				status = "disabled";
+			};
+		};
+	};
+};
+
+&spi3 {
+	/delete-property/ reg-names;
+	/delete-property/ spi-max-frequency;
+	interconnects = <&aggre1_noc MASTER_QUP_0 0 &config_noc SLAVE_QUP_0 0>,
+			<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_QUP_0 0>,
+			<&aggre1_noc MASTER_QUP_0 0 &mc_virt SLAVE_EBI_CH0 0>;
+	interconnect-names = "qup-core", "qup-config", "qup-memory";
+	pinctrl-names = "default", "sleep";
+	pinctrl-1 = <&tavil_spi_sleep &tavil_spi_miso_sleep>;
+	status = "okay";
+
+	tavil_dsp_spi: codec-dsp@0 {
+		compatible = "qcom,wcd9340-dsp-spi";
+		reg = <0>;
+		spi-max-frequency = <24000000>;
+	};
+};
+
+&tlmm {
+	tavil_spi_sleep: tavil-spi-sleep-state {
+		pins = "gpio145", "gpio146", "gpio147";
+		function = "qup3";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	tavil_spi_miso_sleep: tavil-spi-miso-sleep-state {
+		pins = "gpio144";
+		function = "qup3";
+		drive-strength = <6>;
+		bias-pull-down;
+	};
+
+	tavil_irq: tavil-irq-state {
+		pins = "gpio123";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		output-disable;
+	};
+};
