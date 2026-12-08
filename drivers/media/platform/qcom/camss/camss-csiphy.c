@@ -746,15 +746,17 @@ static int csiphy_link_setup(struct media_entity *entity,
 		struct csiphy_device *csiphy;
 		struct csid_device *csid;
 
-		if (media_pad_remote_pad_first(local))
-			return -EBUSY;
-
 		sd = media_entity_to_v4l2_subdev(entity);
 		csiphy = v4l2_get_subdevdata(sd);
 
 		sd = media_entity_to_v4l2_subdev(remote->entity);
 		csid = v4l2_get_subdevdata(sd);
 
+		if (media_pad_remote_pad_first(local)) {
+			u32 paths = BIT(csiphy->cfg.csid_id) | BIT(csid->id);
+
+			return (csiphy->camx_csid_mask & paths) == paths ? 0 : -EBUSY;
+		}
 		csiphy->cfg.csid_id = csid->id;
 	}
 

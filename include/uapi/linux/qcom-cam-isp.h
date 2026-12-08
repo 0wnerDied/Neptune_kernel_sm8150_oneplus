@@ -39,6 +39,7 @@
 #define CAM_ISP_LANE_TYPE_DPHY		0
 #define CAM_ISP_LANE_TYPE_CPHY		1
 #define CAM_ISP_RES_USAGE_SINGLE	0
+#define CAM_ISP_RES_USAGE_DUAL		1
 #define CAM_FORMAT_MIPI_RAW_10		3
 #define CAM_FORMAT_PLAIN8		12
 #define CAM_FORMAT_PLAIN16_10		14
@@ -131,6 +132,23 @@ struct cam_isp_in_port_info {
 	__u32 reserved;
 	__u32 num_out_res;
 	struct cam_isp_out_port_info data[1];
+};
+
+struct cam_isp_dual_stripe_config {
+	__u32 offset;
+	__u32 width;
+	__u32 tileconfig;
+	__u32 port_id;
+};
+
+struct cam_isp_dual_config {
+	__u32 num_ports;
+	__u32 reserved;
+	__u32 split_point;
+	__u32 right_padding;
+	__u32 left_padding;
+	__u32 split_reserved;
+	struct cam_isp_dual_stripe_config stripes[];
 };
 
 #endif

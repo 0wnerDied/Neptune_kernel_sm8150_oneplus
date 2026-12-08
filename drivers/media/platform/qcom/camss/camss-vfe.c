@@ -660,9 +660,9 @@ int vfe_queue_buffer_v2(struct camss_video *vid, struct camss_buffer *buf)
 }
 
 void vfe_queue_camx_frame(struct vfe_device *vfe,
-			 struct camss_buffer * const buffers[VFE_LINE_NUM_MAX], unsigned long paths)
+			 struct camss_buffer * const buffers[VFE_LINE_NUM_MAX], unsigned long paths,
+			 unsigned long update)
 {
-	unsigned long update = 0;
 	unsigned int i;
 
 	guard(spinlock_irqsave)(&vfe->output_lock);
