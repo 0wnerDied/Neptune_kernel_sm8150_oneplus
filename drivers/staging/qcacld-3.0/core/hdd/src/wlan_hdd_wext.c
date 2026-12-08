@@ -8722,7 +8722,7 @@ static int __iw_set_host_offload(struct net_device *dev,
 			break;
 		case WLAN_OFFLOAD_ARP_AND_BC_FILTER_ENABLE:
 			hdd_debug("   BC Filtering enable");
-			/* fallthrough */
+			fallthrough;
 		case WLAN_OFFLOAD_ENABLE:
 			hdd_debug("   ARP offload enable");
 			hdd_debug("   IP address: %pI4",
@@ -9568,7 +9568,7 @@ static int iw_set_band_config(struct net_device *dev,
 	return errno;
 }
 
-static int printk_adapter(void *priv, const char *fmt, ...)
+static __printf(2, 3) int printk_adapter(void *priv, const char *fmt, ...)
 {
 	int ret;
 	va_list args;
