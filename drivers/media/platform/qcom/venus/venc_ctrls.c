@@ -439,6 +439,11 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	case VIDC_MSM_CID_BITRATE_SAVINGS:
 		ctr->msm_bitrate_savings = ctrl->val;
 		break;
+	case V4L2_CID_ROTATE: {
+		guard(mutex)(&inst->lock);
+		ctr->msm_rotation = ctrl->val;
+		break;
+	}
 	case VIDC_MSM_CID_COLOR_SPACE:
 	case VIDC_MSM_CID_FULL_RANGE:
 	case VIDC_MSM_CID_TRANSFER_CHARS:
@@ -695,6 +700,8 @@ static void venc_msm_ctrl_init(struct venus_inst *inst)
 				V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, 1, VIDEO_MAX_FRAME, 1, 5);
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE;
+
+	v4l2_ctrl_new_std(&inst->ctrl_handler, &venc_ctrl_ops, V4L2_CID_ROTATE, 0, 270, 90, 0);
 }
 
 int venc_ctrl_init(struct venus_inst *inst)

@@ -320,8 +320,10 @@ static int venc_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	format.fmt.pix_mp.height = orig_pixmp.height;
 	venc_try_fmt_common(inst, &format);
 
-	inst->width = format.fmt.pix_mp.width;
-	inst->height = format.fmt.pix_mp.height;
+	if (!inst->core->msm_vidc || f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		inst->width = format.fmt.pix_mp.width;
+		inst->height = format.fmt.pix_mp.height;
+	}
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
 		inst->fmt_out = fmt;
@@ -705,6 +707,29 @@ static void venc_pm_touch(struct venus_inst *inst)
 	pm_runtime_mark_last_busy(inst->core->dev_enc);
 }
 
+static int venc_msm_set_rotation(struct venus_inst *inst)
+{
+	static const u32 rotations[] = {
+		HFI_ROTATE_NONE, HFI_ROTATE_90, HFI_ROTATE_180, HFI_ROTATE_270,
+	};
+	u32 rotation = inst->controls.enc.msm_rotation;
+	struct hfi_operations_type ops = {
+		.rotation = rotations[rotation / 90],
+		.flip = HFI_FLIP_NONE,
+	};
+	u32 width = inst->width, height = inst->height;
+	int ret;
+
+	ret = hfi_session_set_property(inst, HFI_PROPERTY_PARAM_VPE_ROTATION, &ops);
+	if (ret)
+		return ret;
+
+	if (rotation == 90 || rotation == 270)
+		swap(width, height);
+
+	return venus_helper_set_output_resolution(inst, width, height, HFI_BUFFER_OUTPUT);
+}
+
 static int venc_set_properties(struct venus_inst *inst)
 {
 	struct venc_controls *ctr = &inst->controls.enc;
@@ -729,6 +754,12 @@ static int venc_set_properties(struct venus_inst *inst)
 	ret = venus_msm_session_properties(inst);
 	if (ret)
 		return ret;
+
+	if (inst->core->msm_vidc) {
+		ret = venc_msm_set_rotation(inst);
+		if (ret)
+			return ret;
+	}
 
 	if (inst->core->msm_vidc &&
 	    (inst->hfi_codec == HFI_VIDEO_CODEC_H264 || inst->hfi_codec == HFI_VIDEO_CODEC_HEVC)) {
