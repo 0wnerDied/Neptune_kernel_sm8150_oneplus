@@ -772,7 +772,7 @@ static int icnss_driver_event_server_exit(void *data)
 
 static int icnss_call_driver_probe(struct icnss_priv *priv)
 {
-	int ret = 0;
+	int ret;
 	int probe_cnt = 0;
 
 	if (!priv->ops || !priv->ops->probe)
@@ -783,7 +783,9 @@ static int icnss_call_driver_probe(struct icnss_priv *priv)
 
 	icnss_pr_dbg("Calling driver probe state: 0x%lx\n", priv->state);
 
-	icnss_hw_power_on(priv);
+	ret = icnss_hw_power_on(priv);
+	if (ret)
+		return ret;
 
 	icnss_block_shutdown(true);
 	while (probe_cnt < ICNSS_MAX_PROBE_CNT) {
@@ -859,7 +861,9 @@ static int icnss_pd_restart_complete(struct icnss_priv *priv)
 
 	icnss_pr_dbg("Calling driver reinit state: 0x%lx\n", priv->state);
 
-	icnss_hw_power_on(priv);
+	ret = icnss_hw_power_on(priv);
+	if (ret)
+		return ret;
 
 	icnss_block_shutdown(true);
 
