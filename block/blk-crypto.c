@@ -265,6 +265,10 @@ bool __blk_crypto_submit_bio(struct bio *bio)
 	 * the fallback if available.
 	 */
 	if (!blk_crypto_config_supported_natively(bdev, &bc_key->crypto_cfg)) {
+		if (bc_key->crypto_cfg.flags & BLK_CRYPTO_CFG_DUN_FROM_SECTOR) {
+			bio_endio_status(bio, BLK_STS_NOTSUPP);
+			return false;
+		}
 		if (!IS_ENABLED(CONFIG_BLK_INLINE_ENCRYPTION_FALLBACK)) {
 			pr_warn_once("%pg: crypto API fallback disabled; failing request.\n",
 				bdev);
@@ -319,7 +323,12 @@ int blk_crypto_init_key(struct blk_crypto_key *blk_key,
 	if (crypto_mode >= ARRAY_SIZE(blk_crypto_modes))
 		return -EINVAL;
 
-	if (flags & ~BLK_CRYPTO_CFG_ALLOW_HW)
+	if (flags & ~(BLK_CRYPTO_CFG_ALLOW_HW | BLK_CRYPTO_CFG_DUN_FROM_SECTOR))
+		return -EINVAL;
+
+	if ((flags & BLK_CRYPTO_CFG_DUN_FROM_SECTOR) &&
+	    (!(flags & BLK_CRYPTO_CFG_ALLOW_HW) || data_unit_size < SECTOR_SIZE ||
+	     key_type != BLK_CRYPTO_KEY_TYPE_RAW))
 		return -EINVAL;
 
 	mode = &blk_crypto_modes[crypto_mode];
@@ -383,6 +392,9 @@ bool blk_crypto_config_supported_natively(struct block_device *bdev,
 		return false;
 	if (!(profile->key_types_supported & cfg->key_type))
 		return false;
+	if ((cfg->flags & BLK_CRYPTO_CFG_DUN_FROM_SECTOR) &&
+	    !profile->supports_dun_from_sector)
+		return false;
 	return true;
 }
 
@@ -397,8 +409,8 @@ bool blk_crypto_config_supported_natively(struct block_device *bdev,
  * an skcipher, and *should not* be called from the data path, since that might
  * cause a deadlock
  *
- * Return: 0 on success; -EOPNOTSUPP if the key is wrapped but the hardware does
- *	   not support wrapped keys; -ENOPKG if the key is a raw key but the
+ * Return: 0 on success; -EOPNOTSUPP if the hardware cannot handle a wrapped
+ *	   key or sector-based DUN; -ENOPKG if the key is a raw key but the
  *	   hardware does not support raw keys and blk-crypto-fallback is either
  *	   disabled or the needed algorithm is disabled in the crypto API; or
  *	   another -errno code if something else went wrong.
@@ -408,6 +420,8 @@ int blk_crypto_start_using_key(struct block_device *bdev,
 {
 	if (blk_crypto_config_supported_natively(bdev, &key->crypto_cfg))
 		return 0;
+	if (key->crypto_cfg.flags & BLK_CRYPTO_CFG_DUN_FROM_SECTOR)
+		return -EOPNOTSUPP;
 	if (key->crypto_cfg.key_type != BLK_CRYPTO_KEY_TYPE_RAW) {
 		pr_warn_ratelimited("%pg: no support for wrapped keys\n", bdev);
 		return -EOPNOTSUPP;

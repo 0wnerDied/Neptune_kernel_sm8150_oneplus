@@ -28,6 +28,8 @@
 #include <linux/ratelimit.h>
 #include <linux/scatterlist.h>
 
+#include <linux/magic.h>
+
 #include "fscrypt_private.h"
 
 static unsigned int num_prealloc_crypto_pages = 32;
@@ -86,7 +88,8 @@ void fscrypt_generate_iv(union fscrypt_iv *iv, u64 index,
 	memset(iv, 0, sizeof(*iv));
 
 	if ((flags & FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64) ||
-	    ci->ci_mode == &fscrypt_modes[FSCRYPT_MODE_PRIVATE]) {
+	    (ci->ci_mode == &fscrypt_modes[FSCRYPT_MODE_PRIVATE] &&
+	     ci->ci_inode->i_sb->s_magic == F2FS_SUPER_MAGIC)) {
 		WARN_ON_ONCE(index > U32_MAX);
 		WARN_ON_ONCE(ci->ci_inode->i_ino > U32_MAX);
 		index |= (u64)ci->ci_inode->i_ino << 32;

@@ -15,13 +15,20 @@
 static inline void ufshcd_prepare_lrbp_crypto(struct request *rq,
 					      struct ufshcd_lrb *lrbp)
 {
+	const struct blk_crypto_key *key;
+
 	if (!rq || !rq->crypt_keyslot) {
 		lrbp->crypto_key_slot = -1;
 		return;
 	}
 
 	lrbp->crypto_key_slot = blk_crypto_keyslot_index(rq->crypt_keyslot);
-	lrbp->data_unit_num = rq->crypt_ctx->bc_dun[0];
+	key = rq->crypt_ctx->bc_key;
+	if (key->crypto_cfg.flags & BLK_CRYPTO_CFG_DUN_FROM_SECTOR)
+		lrbp->data_unit_num = blk_rq_pos(rq) >>
+			(key->data_unit_size_bits - SECTOR_SHIFT);
+	else
+		lrbp->data_unit_num = rq->crypt_ctx->bc_dun[0];
 }
 
 static inline void

@@ -199,6 +199,8 @@ static int ufs_qcom_ice_init(struct ufs_qcom_host *host)
 	profile->ll_ops = ufs_qcom_crypto_ops;
 	profile->max_dun_bytes_supported = 8;
 	profile->key_types_supported = qcom_ice_get_supported_key_type(ice);
+	profile->supports_dun_from_sector =
+		of_device_is_compatible(dev->of_node, "qcom,sm8150-ufshc");
 	profile->dev = dev;
 
 	/*

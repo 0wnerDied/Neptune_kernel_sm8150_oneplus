@@ -563,11 +563,13 @@ void blk_crypto_intersect_capabilities(struct blk_crypto_profile *parent,
 		for (i = 0; i < ARRAY_SIZE(child->modes_supported); i++)
 			parent->modes_supported[i] &= child->modes_supported[i];
 		parent->key_types_supported &= child->key_types_supported;
+		parent->supports_dun_from_sector &= child->supports_dun_from_sector;
 	} else {
 		parent->max_dun_bytes_supported = 0;
 		memset(parent->modes_supported, 0,
 		       sizeof(parent->modes_supported));
 		parent->key_types_supported = 0;
+		parent->supports_dun_from_sector = false;
 	}
 }
 EXPORT_SYMBOL_GPL(blk_crypto_intersect_capabilities);
@@ -601,6 +603,9 @@ bool blk_crypto_has_capabilities(const struct blk_crypto_profile *target,
 		return false;
 
 	if (reference->key_types_supported & ~target->key_types_supported)
+		return false;
+
+	if (reference->supports_dun_from_sector && !target->supports_dun_from_sector)
 		return false;
 
 	return true;
@@ -638,5 +643,6 @@ void blk_crypto_update_capabilities(struct blk_crypto_profile *dst,
 
 	dst->max_dun_bytes_supported = src->max_dun_bytes_supported;
 	dst->key_types_supported = src->key_types_supported;
+	dst->supports_dun_from_sector = src->supports_dun_from_sector;
 }
 EXPORT_SYMBOL_GPL(blk_crypto_update_capabilities);

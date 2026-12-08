@@ -77,6 +77,9 @@ enum blk_crypto_key_type {
  */
 #define BLK_CRYPTO_CFG_ALLOW_HW		(1 << 0)
 
+/* Use the final hardware request sector, in data units, as the DUN. */
+#define BLK_CRYPTO_CFG_DUN_FROM_SECTOR	BIT(1)
+
 /**
  * struct blk_crypto_config - an inline encryption key's crypto configuration
  * @crypto_mode: encryption algorithm this key is for
