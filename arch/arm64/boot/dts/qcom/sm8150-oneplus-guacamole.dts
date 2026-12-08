@@ -66,6 +66,14 @@
 	};
 
 	reserved-memory {
+		qseecom-ta {
+			compatible = "shared-dma-pool";
+			reusable;
+			size = <0 0x01000000>;
+			alignment = <0 0x00400000>;
+			alloc-ranges = <0 0 0 0xffffffff>;
+		};
+
 		memory@9c000000 {
 			reg = <0 0x9c000000 0 0x02400000>;
 			no-map;
