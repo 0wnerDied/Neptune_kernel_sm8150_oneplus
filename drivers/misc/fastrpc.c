@@ -3,6 +3,7 @@
 // Copyright (c) 2018, Linaro Limited
 
 #include <linux/completion.h>
+#include <linux/compat.h>
 #include <linux/device.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
@@ -28,6 +29,8 @@
 #include <linux/bitops.h>
 #include <linux/compiler.h>
 #include <linux/iopoll.h>
+
+#include "fastrpc-legacy.h"
 
 #define ADSP_DOMAIN_ID (0)
 #define MDSP_DOMAIN_ID (1)
@@ -65,8 +68,8 @@
 
 #define INIT_FILELEN_MAX (2 * 1024 * 1024)
 #define INIT_FILE_NAMELEN_MAX (128)
+#define INIT_LEGACY_MEMLEN_MAX (8 * 1024 * 1024)
 #define FASTRPC_DEVICE_NAME	"fastrpc"
-#define FASTRPC_LEGACY_IOCTL_GETINFO	_IOWR('R', 8, u32)
 
 /* Add memory to static PD pool, protection thru XPU */
 #define ADSP_MMAP_HEAP_ADDR  4
@@ -347,6 +350,7 @@ struct fastrpc_user {
 	int client_id;
 	int pd;
 	bool is_secure_dev;
+	bool dsp_initialized;
 	/* Flags poll mode state */
 	bool poll_mode;
 	/* Lock for lists */
@@ -1268,7 +1272,7 @@ static int fastrpc_invoke_send(struct fastrpc_invoke_ctx *ctx, u32 kernel, u32 h
 	int ret;
 
 	msg->client_id = fl->client_id;
-	msg->tid = current->pid;
+	msg->tid = current->pid | (fl->client_id & FASTRPC_LEGACY_SESSION_BIT);
 
 	if (kernel)
 		msg->client_id = 0;
@@ -2335,6 +2339,8 @@ static int fastrpc_legacy_release(struct inode *inode, struct file *file)
 {
 	struct fastrpc_user *fl = file->private_data;
 
+	if (fl->dsp_initialized)
+		fastrpc_release_current_dsp_process(fl);
 	fastrpc_user_put(fl);
 
 	return 0;
@@ -2376,13 +2382,105 @@ static int fastrpc_legacy_getinfo(struct fastrpc_user *fl, u32 __user *argp)
 	return err ?: put_user(info, argp);
 }
 
+static int fastrpc_legacy_read_init(unsigned int cmd, void __user *argp,
+				    struct fastrpc_legacy_init_attrs *init)
+{
+	if (in_compat_syscall()) {
+		struct fastrpc_compat_init_attrs compat = {};
+
+		if (cmd != FASTRPC_LEGACY_COMPAT_IOCTL_INIT &&
+		    cmd != FASTRPC_LEGACY_COMPAT_IOCTL_INIT_ATTRS)
+			return -ENOTTY;
+		if (copy_from_user(&compat, argp, _IOC_SIZE(cmd)))
+			return -EFAULT;
+
+		init->init.flags = compat.init.flags;
+		init->init.file = compat.init.file;
+		init->init.filelen = compat.init.filelen;
+		init->init.filefd = compat.init.filefd;
+		init->init.mem = compat.init.mem;
+		init->init.memlen = compat.init.memlen;
+		init->init.memfd = compat.init.memfd;
+		init->attrs = compat.attrs;
+		init->siglen = compat.siglen;
+		return 0;
+	}
+
+	if (cmd != FASTRPC_LEGACY_IOCTL_INIT && cmd != FASTRPC_LEGACY_IOCTL_INIT_ATTRS)
+		return -ENOTTY;
+	return copy_from_user(init, argp, _IOC_SIZE(cmd)) ? -EFAULT : 0;
+}
+
+static int fastrpc_legacy_init_process(struct fastrpc_user *fl, unsigned int cmd,
+				       void __user *argp)
+{
+	struct fastrpc_legacy_init_attrs init = {};
+	int err, pd;
+
+	err = fastrpc_legacy_read_init(cmd, argp, &init);
+	if (err)
+		return err;
+	if (init.init.filelen >= INIT_FILELEN_MAX || init.init.memlen >= INIT_LEGACY_MEMLEN_MAX)
+		return -EINVAL;
+
+	switch (init.init.flags) {
+	case FASTRPC_LEGACY_INIT_ATTACH:
+		pd = ROOT_PD;
+		break;
+	case FASTRPC_LEGACY_INIT_ATTACH_SENSORS:
+		pd = SENSORS_PD;
+		break;
+	default:
+		return -ENOTTY;
+	}
+
+	mutex_lock(&fl->mutex);
+	if (!fl->cctx)
+		err = -EBADR;
+	else if (!fl->is_secure_dev)
+		err = -ECONNREFUSED;
+	else if (fl->dsp_initialized)
+		err = -EALREADY;
+	else {
+		err = fastrpc_init_attach(fl, pd);
+		if (!err)
+			fl->dsp_initialized = true;
+	}
+	mutex_unlock(&fl->mutex);
+
+	return err;
+}
+
+static int fastrpc_legacy_setmode(struct fastrpc_user *fl, u32 mode)
+{
+	int err = 0;
+
+	if (mode != FASTRPC_LEGACY_MODE_SESSION)
+		return -ENOTTY;
+
+	mutex_lock(&fl->mutex);
+	if (!fl->cctx)
+		err = -EBADR;
+	else if (fl->dsp_initialized)
+		err = -EALREADY;
+	else
+		fl->client_id |= FASTRPC_LEGACY_SESSION_BIT;
+	mutex_unlock(&fl->mutex);
+
+	return err;
+}
+
 static long fastrpc_legacy_ioctl(struct file *file, unsigned int cmd,
 				unsigned long arg)
 {
-	if (cmd == FASTRPC_LEGACY_IOCTL_GETINFO)
-		return fastrpc_legacy_getinfo(file->private_data, (u32 __user *)arg);
+	struct fastrpc_user *fl = file->private_data;
 
-	return -ENOTTY;
+	if (cmd == FASTRPC_LEGACY_IOCTL_GETINFO)
+		return fastrpc_legacy_getinfo(fl, (u32 __user *)arg);
+	if (cmd == FASTRPC_LEGACY_IOCTL_SETMODE)
+		return fastrpc_legacy_setmode(fl, arg);
+
+	return fastrpc_legacy_init_process(fl, cmd, (void __user *)arg);
 }
 
 static const struct file_operations fastrpc_legacy_fops = {

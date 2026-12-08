@@ -22533,6 +22533,7 @@ L:	linux-arm-msm@vger.kernel.org
 L:	dri-devel@lists.freedesktop.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
+F:	drivers/misc/fastrpc-legacy.h
 F:	drivers/misc/fastrpc.c
 F:	include/uapi/misc/fastrpc.h
 
