@@ -6,6 +6,7 @@
 /dts-v1/;
 
 #include "sm8150-oneplus-common.dtsi"
+#include "sm8150-oneplus-guacamole-usb-therm.dtsi"
 
 / {
 	model = "OnePlus 7 Pro";
