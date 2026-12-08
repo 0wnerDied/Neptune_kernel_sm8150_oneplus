@@ -28,9 +28,12 @@
 #define TFA9874_MTP_FLAGS_REG	0xf0
 #define TFA9874_MTP_CALIBRATED	BIT(1)
 #define TFA9874_MTP_RE25_REG	0xf5
-#define TFA9874_TDM_FIRST_REG	0x20
-#define TFA9874_TDM_LAST_REG	0x27
-#define TFA9874_TDM_SENSE_REG	0x68
+#define TFA9874_TEST_KEY_REG	0x0f
+#define TFA9874_TEST_KEY		0x5a6b
+#define TFA9874_MTP_KEY1_REG	0xa0
+#define TFA9874_MTP_KEY2_REG	0xa1
+#define TFA9874_MTP_KEY		0x005a
+#define TFA9874_KEY_CHALLENGE_REG	0xfb
 
 #define TFA9874_GUAC_FIRMWARE		"tfa98xx.cnt"
 #define TFA9874_GUAC_FW_SIZE		3575
@@ -42,7 +45,9 @@
 enum tfa9874_pm3_type {
 	TFA9874_PM3_DEVICE = 0,
 	TFA9874_PM3_PROFILE = 1,
+	TFA9874_PM3_REGISTER = 2,
 	TFA9874_PM3_STRING = 3,
+	TFA9874_PM3_PATCH = 5,
 	TFA9874_PM3_BITFIELD = 16,
 	TFA9874_PM3_DEFAULT = 17,
 };
@@ -96,6 +101,33 @@ struct tfa9874 {
 	enum tfa9874_selection selection;
 	bool playback_enabled;
 	int probe_error;
+};
+
+struct tfa9874_regval {
+	u8 reg;
+	u16 value;
+};
+
+/* NXP revision settings from Neptune U-Ice tfa9874_specific(). */
+static const struct tfa9874_regval tfa9874_rev_a[] = {
+	{ 0x02, 0x22a8 }, { 0x51, 0x0020 }, { 0x52, 0x57dc }, { 0x58, 0x16a4 },
+	{ 0x61, 0x0110 }, { 0x66, 0x0701 }, { 0x6f, 0x00a3 }, { 0x70, 0x07f8 },
+	{ 0x73, 0x0007 }, { 0x74, 0x5068 }, { 0x75, 0x0d28 }, { 0x83, 0x0594 },
+	{ 0x84, 0x0001 }, { 0x85, 0x0001 }, { 0x88, 0x0000 }, { 0xc4, 0x2001 },
+};
+
+static const struct tfa9874_regval tfa9874_rev_b[] = {
+	{ 0x02, 0x22a8 }, { 0x51, 0x0020 }, { 0x52, 0x57dc }, { 0x58, 0x16a4 },
+	{ 0x61, 0x0110 }, { 0x66, 0x0701 }, { 0x6f, 0x00a3 }, { 0x70, 0x07f8 },
+	{ 0x73, 0x0047 }, { 0x74, 0x5068 }, { 0x75, 0x0d28 }, { 0x83, 0x0595 },
+	{ 0x84, 0x0001 }, { 0x85, 0x0001 }, { 0x88, 0x0000 }, { 0xc4, 0x2001 },
+};
+
+static const struct tfa9874_regval tfa9874_rev_c[] = {
+	{ 0x02, 0x22c8 }, { 0x52, 0x57dc }, { 0x53, 0x003e }, { 0x56, 0x0400 },
+	{ 0x61, 0x0110 }, { 0x6f, 0x00a5 }, { 0x70, 0x07f8 }, { 0x73, 0x0047 },
+	{ 0x74, 0x5098 }, { 0x75, 0x8d28 }, { 0x80, 0x0000 }, { 0x83, 0x0799 },
+	{ 0x84, 0x0081 },
 };
 
 /* Project ICE Umaru's Guacamole PM3_01 container. */
@@ -200,45 +232,64 @@ static void tfa9874_dai_shutdown(struct snd_pcm_substream *substream,
 	tfa->part = NULL;
 }
 
-static int tfa9874_setup_tdm(struct i2c_client *client, const struct firmware *fw,
-			     const struct tfa9874_pm3_ref *items, unsigned int count)
+static int tfa9874_setup_registers(struct i2c_client *client, const struct firmware *fw,
+				    const struct tfa9874_pm3_ref *items, unsigned int count)
 {
 	unsigned int i;
 
 	for (i = 0; i < count; i++) {
 		const struct tfa9874_pm3_ref *ref = &items[i];
-		unsigned int reg, shift, width;
-		unsigned int field, mask, value;
+		unsigned int reg, mask, value;
 		const u8 *data;
 		int prev, ret;
 
-		if (ref->type == TFA9874_PM3_DEFAULT)
+		switch (ref->type) {
+		case TFA9874_PM3_REGISTER:
+			data = tfa9874_pm3_item(fw, ref, TFA9874_PM3_REGISTER, 5);
+			if (!data)
+				return -EINVAL;
+
+			reg = data[0];
+			mask = get_unaligned_le16(data + 3);
+			value = get_unaligned_le16(data + 1) & mask;
 			break;
-		if (ref->type != TFA9874_PM3_BITFIELD)
-			continue;
+		case TFA9874_PM3_BITFIELD: {
+			unsigned int field, shift, width;
 
-		data = tfa9874_pm3_item(fw, ref, TFA9874_PM3_BITFIELD, 4);
-		if (!data)
+			data = tfa9874_pm3_item(fw, ref, TFA9874_PM3_BITFIELD, 4);
+			if (!data)
+				return -EINVAL;
+
+			field = get_unaligned_le16(data + 2);
+			reg = field >> 8;
+			shift = (field >> 4) & 0xf;
+			width = (field & 0xf) + 1;
+			value = get_unaligned_le16(data);
+			if (shift + width > 16 || value >> width)
+				return -EINVAL;
+
+			mask = GENMASK(shift + width - 1, shift);
+			value <<= shift;
+			break;
+		}
+		case TFA9874_PM3_PATCH:
+		case TFA9874_PM3_DEFAULT:
+			return 0;
+		default:
 			return -EINVAL;
+		}
 
-		field = get_unaligned_le16(data + 2);
-		reg = field >> 8;
-		if ((reg < TFA9874_TDM_FIRST_REG || reg > TFA9874_TDM_LAST_REG) &&
-		    reg != TFA9874_TDM_SENSE_REG)
+		/* The selected boost mode takes effect with the output stage. */
+		if (reg == TFA9874_SYS_CTRL0_REG) {
+			if (mask != TFA9874_DCA)
+				return -EINVAL;
 			continue;
+		}
 
-		shift = (field >> 4) & 0xf;
-		width = (field & 0xf) + 1;
-		value = get_unaligned_le16(data);
-		if (shift + width > 16 || value >> width)
-			return -EINVAL;
-
-		mask = GENMASK(shift + width - 1, shift);
-		value <<= shift;
 		prev = i2c_smbus_read_word_swapped(client, reg);
 		if (prev < 0)
 			return prev;
-		if ((prev & mask) == value)
+		if (ref->type == TFA9874_PM3_BITFIELD && (prev & mask) == value)
 			continue;
 		ret = i2c_smbus_write_word_swapped(client, reg, (prev & ~mask) | value);
 		if (ret)
@@ -246,6 +297,101 @@ static int tfa9874_setup_tdm(struct i2c_client *client, const struct firmware *f
 	}
 
 	return 0;
+}
+
+static int tfa9874_set_key2(struct i2c_client *client, bool unlock)
+{
+	int ret, close;
+
+	ret = i2c_smbus_write_word_swapped(client, TFA9874_TEST_KEY_REG, TFA9874_TEST_KEY);
+	if (!ret)
+		ret = i2c_smbus_write_word_swapped(client, TFA9874_MTP_KEY2_REG,
+						   unlock ? TFA9874_MTP_KEY : 0);
+	close = i2c_smbus_write_word_swapped(client, TFA9874_TEST_KEY_REG, 0);
+	return ret ?: close;
+}
+
+static int tfa9874_setup_revision(struct i2c_client *client,
+				   const struct tfa9874_regval *settings, unsigned int count)
+{
+	unsigned int i;
+	int ret;
+
+	ret = i2c_smbus_write_word_swapped(client, TFA9874_TEST_KEY_REG, TFA9874_TEST_KEY);
+	if (ret)
+		return ret;
+	ret = i2c_smbus_read_word_swapped(client, TFA9874_KEY_CHALLENGE_REG);
+	if (ret < 0)
+		return ret;
+	ret = i2c_smbus_write_word_swapped(client, TFA9874_MTP_KEY1_REG, ret ^ TFA9874_MTP_KEY);
+	if (ret)
+		return ret;
+	ret = tfa9874_set_key2(client, true);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < count; i++) {
+		ret = i2c_smbus_write_word_swapped(client, settings[i].reg, settings[i].value);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static int tfa9874_configure_down(struct i2c_client *client, const struct tfa9874 *tfa,
+				   const struct tfa9874_pm3_profile *profile)
+{
+	const struct tfa9874_regval *settings;
+	struct device *dev = &client->dev;
+	int ret, lock_ret;
+	unsigned int count;
+
+	ACQUIRE(device_try, lock)(dev);
+	ret = ACQUIRE_ERR(device_try, &lock);
+	if (ret)
+		return ret;
+	if (dev->driver != &tfa9874_driver.driver || !device_is_bound(dev))
+		return -ENODEV;
+
+	ret = i2c_smbus_read_word_swapped(client, TFA9874_REVISION_REG);
+	switch (ret) {
+	case 0x0a74:
+		settings = tfa9874_rev_a;
+		count = ARRAY_SIZE(tfa9874_rev_a);
+		break;
+	case 0x0b74:
+		settings = tfa9874_rev_b;
+		count = ARRAY_SIZE(tfa9874_rev_b);
+		break;
+	case 0x0c74:
+		settings = tfa9874_rev_c;
+		count = ARRAY_SIZE(tfa9874_rev_c);
+		break;
+	default:
+		return ret < 0 ? ret : -EOPNOTSUPP;
+	}
+
+	ret = tfa9874_powerdown(client);
+	if (ret)
+		return ret;
+	ret = i2c_smbus_read_word_swapped(client, TFA9874_STATUS1_REG);
+	if (ret < 0)
+		return ret;
+	if (ret & TFA9874_MTP_BUSY)
+		return -EBUSY;
+
+	ret = tfa9874_setup_revision(client, settings, count);
+	if (!ret)
+		ret = tfa9874_setup_registers(client, tfa->firmware, tfa->part->items,
+					      tfa->part->count);
+	if (!ret)
+		ret = tfa9874_setup_registers(client, tfa->firmware, profile->items,
+					      profile->count - 1);
+	lock_ret = tfa9874_set_key2(client, false);
+	if (lock_ret)
+		dev_err(dev, "Failed to lock amplifier configuration: %d\n", lock_ret);
+	return ret ?: lock_ret;
 }
 
 static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
@@ -312,13 +458,7 @@ static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
 		if (!name || memcmp(name, expected, length))
 			return -EINVAL;
 
-		ret = tfa9874_powerdown(client);
-		if (ret)
-			return ret;
-		ret = tfa9874_setup_tdm(client, tfa->firmware, tfa->part->items, tfa->part->count);
-		if (ret)
-			return ret;
-		ret = tfa9874_setup_tdm(client, tfa->firmware, profile->items, profile->count - 1);
+		ret = tfa9874_configure_down(client, tfa, profile);
 		if (ret)
 			return ret;
 
