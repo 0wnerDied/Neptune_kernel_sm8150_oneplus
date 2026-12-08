@@ -16,32 +16,106 @@ description:
   array, is programmable through an I2C interface, and outputs image data
   through MIPI CSI-2.
 
+  On the OnePlus 7 the same connector can carry the two-lane IMX520
+  module. Both sensors answer at 0x10. The chip ID selects the active
+  lanes and the address of the attached calibration EEPROM.
+
 allOf:
   - $ref: /schemas/media/video-interface-devices.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: oneplus,op7-pro-imx471
+    then:
+      required:
+        - power-domains
+        - reset-gpios
+        - vana-enable-gpios
+    else:
+      properties:
+        vana-enable-gpios: false
+        vdig-enable-gpios: false
+        nvmem: false
+        nvmem-names: false
+  - if:
+      required:
+        - reg-names
+    then:
+      properties:
+        reg:
+          items:
+            - items:
+                - const: 0x10
+            - items:
+                - const: 0x51
+            - items:
+                - const: 0x54
+        nvmem: false
+        nvmem-names: false
+      required:
+        - vdig-enable-gpios
+    else:
+      properties:
+        reg:
+          maxItems: 1
 
 properties:
   compatible:
-    const: sony,imx471
+    oneOf:
+      - const: sony,imx471
+      - items:
+          - const: oneplus,op7-pro-imx471
+          - const: sony,imx471
 
   reg:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: Sensor address
+      - description: OnePlus 7 IMX471 calibration EEPROM
+      - description: OnePlus 7 IMX520 calibration EEPROM
+
+  reg-names:
+    items:
+      - const: sensor
+      - const: imx471-eeprom
+      - const: imx520-eeprom
 
   clocks:
     description: External input clock (19.2 MHz)
     maxItems: 1
 
   vana-supply:
-    description: Analog power supply (2.8 V)
+    description: Analog power supply or source upstream of an external gate
 
   vdig-supply:
-    description: Digital core power supply (1.05 V)
+    description: Digital core power supply or input to the external digital gate
+
+  vdig-enable-gpios:
+    description: Active-high enable for the OnePlus 7 external digital rail
+    maxItems: 1
 
   vif-supply:
     description: I/O interface power supply (1.8 V)
 
+  power-domains:
+    description: Power domain supplying the external clock on OnePlus 7 Pro
+    maxItems: 1
+
   reset-gpios:
     description: Sensor reset (XCLR) GPIO
     maxItems: 1
+
+  vana-enable-gpios:
+    description: Active-high enable of the external analogue supply gate.
+    maxItems: 1
+
+  nvmem:
+    description: Module calibration EEPROM on OnePlus 7 Pro
+    maxItems: 1
+
+  nvmem-names:
+    const: module
 
   port:
     $ref: /schemas/graph.yaml#/$defs/port-base
@@ -81,6 +155,10 @@ required:
   - vdig-supply
   - vif-supply
   - port
+
+dependentRequired:
+  nvmem: [nvmem-names]
+  nvmem-names: [nvmem]
 
 unevaluatedProperties: false
 
