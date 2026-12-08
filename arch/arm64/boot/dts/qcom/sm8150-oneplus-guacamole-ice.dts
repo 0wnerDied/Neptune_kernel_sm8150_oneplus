@@ -341,6 +341,12 @@
 };
 
 &q6afe {
+	q6afe_proxy: proxy {
+		compatible = "qcom,q6afe-proxy";
+		#sound-dai-cells = <1>;
+		qcom,dma-device = <&audio_dma>;
+	};
+
 	q6usbdai: usbd {
 		compatible = "qcom,sm8150-q6usb", "qcom,q6usb";
 		iommus = <&apps_smmu 0x1b2f 0>;
@@ -351,6 +357,48 @@
 
 &usb_1_dwc3 {
 	num-hc-interrupters = /bits/ 16 <3>;
+};
+
+&tavil_sound {
+	afe-proxy-playback-dai-link {
+		link-name = "MSM AFE-PCM RX";
+
+		cpu {
+			sound-dai = <&q6afe_proxy AFE_PROXY_PLAYBACK>;
+		};
+	};
+
+	afe-proxy-capture-dai-link {
+		link-name = "MSM AFE-PCM TX";
+
+		cpu {
+			sound-dai = <&q6afe_proxy AFE_PROXY_CAPTURE>;
+		};
+	};
+
+	afe-proxy-rx-dai-link {
+		link-name = "AFE_PCM_RX";
+
+		cpu {
+			sound-dai = <&q6afe_proxy AFE_PCM_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+	};
+
+	afe-proxy-tx-dai-link {
+		link-name = "AFE_PCM_TX";
+
+		cpu {
+			sound-dai = <&q6afe_proxy AFE_PCM_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+	};
 };
 
 &tavil_sound {
