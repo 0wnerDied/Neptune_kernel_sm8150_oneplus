@@ -28,7 +28,7 @@
 
 #define IPA_NAT_RULE_BYTES	32
 #define IPA_NAT_INDEX_BYTES	4
-#define IPA_NAT_PDN_COUNT	5
+#define IPA_NAT_EMPTY_BYTES	128
 #define IPA_NAT_QMAP_TETH_BIT	BIT(30)
 #define IPA_NAT_DMA_OPS_MAX	4
 
@@ -56,6 +56,7 @@ struct ipa_nat_range {
 };
 
 enum ipa_nat_state {
+	IPA_NAT_UNCONFIGURED,
 	IPA_NAT_IDLE,
 	IPA_NAT_ACTIVE,
 	IPA_NAT_RESET_REQUIRED,
@@ -78,6 +79,8 @@ struct ipa_ipacm_nat {
 	struct kref ref;
 	struct mutex lock;
 	struct ipa_nat_buffer *buffer;
+	void *empty;
+	dma_addr_t empty_dma;
 	struct ipa_nat_pdn *pdn;
 	dma_addr_t pdn_dma;
 	const struct ipa_mem *pdn_mem;
@@ -282,7 +285,7 @@ static int ipa_nat_program(struct ipa_ipacm_nat *nat, const struct ipa_ipv4_nat_
 {
 	struct gsi_trans *trans;
 
-	trans = ipa_nat_trans_alloc(nat, 3);
+	trans = ipa_nat_trans_alloc(nat, 4);
 	if (IS_ERR(trans))
 		return PTR_ERR(trans);
 
@@ -293,7 +296,25 @@ static int ipa_nat_program(struct ipa_ipacm_nat *nat, const struct ipa_ipv4_nat_
 	ipa_cmd_ipv4_nat_init_add(trans, config);
 	ipa_cmd_dma_shared_mem_add(trans, nat->pdn_mem->offset, nat->pdn_mem->size,
 				   nat->pdn_dma, true);
+	ipa_cmd_register_write_add(trans, 0, 0, 0, true);
 	return ipa_nat_commit(nat, trans);
+}
+
+static int ipa_nat_program_empty(struct ipa_ipacm_nat *nat)
+{
+	struct ipa_ipv4_nat_config config = {};
+	unsigned int i;
+	int ret;
+
+	lockdep_assert_held(&nat->lock);
+	/* The zero-sized tables keep valid DMA addresses even on a miss. */
+	for (i = 0; i < ARRAY_SIZE(config.table); i++)
+		config.table[i] = nat->empty_dma;
+	ret = ipa_nat_program(nat, &config, 0);
+	if (!ret)
+		WRITE_ONCE(nat->state, IPA_NAT_IDLE);
+
+	return ret;
 }
 
 static int ipa_nat_alloc_table(struct ipa_ipacm_nat *nat, void __user *arg, unsigned int ptr_size)
@@ -365,7 +386,7 @@ static int ipa_nat_init_table(struct ipa_ipacm_nat *nat, void __user *arg)
 		return -EFAULT;
 	if (!buf || !buf->mapped)
 		return -ENXIO;
-	if (nat->state != IPA_NAT_IDLE)
+	if (nat->state != IPA_NAT_IDLE && nat->state != IPA_NAT_UNCONFIGURED)
 		return -EBUSY;
 
 	base_count = (u32)req.base_entries + 1;
@@ -391,7 +412,7 @@ static int ipa_nat_init_table(struct ipa_ipacm_nat *nat, void __user *arg)
 		return -EINVAL;
 
 	for (i = 0; i < IPA_NAT_TABLE_COUNT; i++)
-		config.table[i] = ranges[i].size ? buf->dma + ranges[i].offset : nat->ipa->zero_addr;
+		config.table[i] = ranges[i].size ? buf->dma + ranges[i].offset : nat->empty_dma;
 	config.base_entries = req.base_entries;
 	config.expansion_entries = req.expansion_entries;
 	config.pdn_offset = nat->pdn_mem->offset;
@@ -454,7 +475,7 @@ static int ipa_nat_modify_pdn(struct ipa_ipacm_nat *nat, void __user *arg)
 		return -EFAULT;
 	if (nat->state != IPA_NAT_ACTIVE)
 		return -ENXIO;
-	if (req.pdn_index >= IPA_NAT_PDN_COUNT)
+	if (req.pdn_index >= IPA_IPACM_NAT_PDN_COUNT)
 		return -EINVAL;
 
 	trans = ipa_nat_trans_alloc(nat, 1);
@@ -474,18 +495,13 @@ static int ipa_nat_modify_pdn(struct ipa_ipacm_nat *nat, void __user *arg)
 
 static int ipa_nat_reset_locked(struct ipa_ipacm_nat *nat)
 {
-	struct ipa_ipv4_nat_config config = {};
-	unsigned int i;
 	int ret;
 
 	lockdep_assert_held(&nat->lock);
-	if (nat->state != IPA_NAT_IDLE) {
-		for (i = 0; i < IPA_NAT_TABLE_COUNT; i++)
-			config.table[i] = nat->ipa->zero_addr;
-		ret = ipa_nat_program(nat, &config, 0);
+	if (nat->state == IPA_NAT_ACTIVE || nat->state == IPA_NAT_RESET_REQUIRED) {
+		ret = ipa_nat_program_empty(nat);
 		if (ret)
 			return ret;
-		WRITE_ONCE(nat->state, IPA_NAT_IDLE);
 	}
 	if (nat->buffer) {
 		ipa_nat_buffer_free(nat->ipa->dev, nat->buffer);
@@ -502,6 +518,21 @@ int ipa_ipacm_nat_reset(struct ipa *ipa)
 		return 0;
 	guard(mutex)(&nat->lock);
 	return ipa_nat_reset_locked(nat);
+}
+
+int ipa_ipacm_nat_prepare(struct ipa *ipa)
+{
+	struct ipa_ipacm_nat *nat = ipa->ipacm_nat;
+
+	if (!nat)
+		return -ENODEV;
+	guard(mutex)(&nat->lock);
+	if (!nat->online)
+		return -ENODEV;
+	if (nat->state == IPA_NAT_RESET_REQUIRED)
+		return -EIO;
+
+	return nat->state == IPA_NAT_UNCONFIGURED ? ipa_nat_program_empty(nat) : 0;
 }
 
 bool ipa_ipacm_nat_ready(struct ipa *ipa)
@@ -555,7 +586,7 @@ int ipa_ipacm_nat_start(struct ipa *ipa)
 	int ret;
 
 	if (ipa->version != IPA_VERSION_4_1 || !mem ||
-	    mem->size != IPA_NAT_PDN_COUNT * sizeof(*nat->pdn))
+	    mem->size != IPA_IPACM_NAT_PDN_COUNT * sizeof(*nat->pdn))
 		return -ENODEV;
 	nat = kzalloc_obj(*nat);
 	if (!nat)
@@ -566,6 +597,11 @@ int ipa_ipacm_nat_start(struct ipa *ipa)
 	if (!nat->pdn) {
 		kfree(nat);
 		return -ENOMEM;
+	}
+	nat->empty = dma_alloc_coherent(ipa->dev, IPA_NAT_EMPTY_BYTES, &nat->empty_dma, GFP_KERNEL);
+	if (!nat->empty) {
+		ret = -ENOMEM;
+		goto free_pdn;
 	}
 
 	kref_init(&nat->ref);
@@ -579,13 +615,17 @@ int ipa_ipacm_nat_start(struct ipa *ipa)
 	};
 	WRITE_ONCE(nat->online, true);
 	ret = misc_register(&nat->misc);
-	if (ret) {
-		dma_free_coherent(ipa->dev, mem->size, nat->pdn, nat->pdn_dma);
-		kfree(nat);
-		return ret;
-	}
+	if (ret)
+		goto free_empty;
 	ipa->ipacm_nat = nat;
 	return 0;
+
+free_empty:
+	dma_free_coherent(ipa->dev, IPA_NAT_EMPTY_BYTES, nat->empty, nat->empty_dma);
+free_pdn:
+	dma_free_coherent(ipa->dev, mem->size, nat->pdn, nat->pdn_dma);
+	kfree(nat);
+	return ret;
 }
 
 void ipa_ipacm_nat_stop(struct ipa *ipa)
@@ -612,12 +652,13 @@ void ipa_ipacm_nat_exit(struct ipa *ipa)
 		return;
 	ipa_ipacm_nat_stop(ipa);
 	ipa->ipacm_nat = NULL;
-	if (nat->state != IPA_NAT_IDLE) {
+	if (nat->state == IPA_NAT_ACTIVE || nat->state == IPA_NAT_RESET_REQUIRED) {
 		dev_err(ipa->dev, "IPv4 NAT table still active, retaining DMA memory\n");
 		return;
 	}
 	if (nat->buffer)
 		ipa_nat_buffer_free(ipa->dev, nat->buffer);
+	dma_free_coherent(ipa->dev, IPA_NAT_EMPTY_BYTES, nat->empty, nat->empty_dma);
 	dma_free_coherent(ipa->dev, nat->pdn_mem->size, nat->pdn, nat->pdn_dma);
 	kref_put(&nat->ref, ipa_nat_free);
 }
