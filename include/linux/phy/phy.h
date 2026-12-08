@@ -62,6 +62,13 @@ union phy_notify {
 	enum phy_ufs_state ufs_state;
 };
 
+/* Host controller revision used to select UFS PHY calibration. */
+struct phy_configure_opts_ufs {
+	u16 step;
+	u16 minor;
+	u8 major;
+};
+
 /**
  * union phy_configure_opts - Opaque generic phy configuration
  *
@@ -73,12 +80,14 @@ union phy_notify {
  *		the LVDS phy mode.
  * @hdmi:	Configuration set applicable for phys supporting
  *		the HDMI phy mode.
+ * @ufs:	Controller revision for UFS high-speed modes.
  */
 union phy_configure_opts {
 	struct phy_configure_opts_mipi_dphy	mipi_dphy;
 	struct phy_configure_opts_dp		dp;
 	struct phy_configure_opts_lvds		lvds;
 	struct phy_configure_opts_hdmi		hdmi;
+	struct phy_configure_opts_ufs		ufs;
 };
 
 /**
