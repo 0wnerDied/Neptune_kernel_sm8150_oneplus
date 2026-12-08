@@ -21,7 +21,6 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/panic_notifier.h>
-#include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -158,7 +157,6 @@ struct qcom_geni_serial_port {
 	unsigned int tx_remaining;
 	unsigned int tx_queued;
 	bool tx_dma_stale;
-	int wakeup_irq;
 	bool rx_tx_swap;
 	bool cts_rts_swap;
 	bool manual_flow;
@@ -297,6 +295,10 @@ static struct qcom_geni_serial_port *get_port_from_line(int line, bool console, 
 	} else {
 		int max_alias_num = of_alias_get_highest_id("serial");
 
+		port = devm_kzalloc(dev, sizeof(*port), GFP_KERNEL);
+		if (!port)
+			return ERR_PTR(-ENOMEM);
+
 		if (line < 0 || line >= nr_ports)
 			line = ida_alloc_range(&port_ida, max_alias_num + 1,
 					       nr_ports - 1, GFP_KERNEL);
@@ -306,10 +308,6 @@ static struct qcom_geni_serial_port *get_port_from_line(int line, bool console, 
 
 		if (line < 0)
 			return ERR_PTR(-ENXIO);
-
-		port = devm_kzalloc(dev, sizeof(*port), GFP_KERNEL);
-		if (!port)
-			return ERR_PTR(-ENOMEM);
 
 		port->uport.iotype = UPIO_MEM;
 		port->uport.ops = &qcom_geni_uart_pops;
@@ -1940,6 +1938,7 @@ static int qcom_geni_serial_panic_notifier(struct notifier_block *nb,
 static int qcom_geni_serial_probe(struct platform_device *pdev)
 {
 	int ret = 0;
+	int wakeup_irq = -ENXIO;
 	int line;
 	struct qcom_geni_serial_port *port;
 	struct uart_port *uport;
@@ -1956,6 +1955,11 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 		drv = &qcom_geni_console_driver;
 		line = of_alias_get_id(pdev->dev.of_node, "serial");
 	} else {
+		wakeup_irq = platform_get_irq_optional(pdev, 1);
+		if (wakeup_irq < 0 && wakeup_irq != -ENXIO)
+			return dev_err_probe(&pdev->dev, wakeup_irq,
+					     "failed to get wakeup IRQ\n");
+
 		drv = &qcom_geni_uart_driver;
 		line = of_alias_get_id(pdev->dev.of_node, "serial");
 		if (line == -ENODEV) /* compat with non-standard aliases */
@@ -1980,7 +1984,7 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 
 	ret = port->dev_data->resources_init(&port->se);
 	if (ret)
-		return ret;
+		goto error_line;
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (!res) {
@@ -2008,6 +2012,7 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 						   DMA_RX_BUF_SIZE, DMA_FROM_DEVICE);
 		if (dma_mapping_error(pdev->dev.parent, port->rx_dma_addr)) {
 			ret = -EIO;
+			port->rx_dma_addr = 0;
 			dev_err(&pdev->dev, "Failed to map RX DMA buffer: %d\n", ret);
 			goto error;
 		}
@@ -2029,9 +2034,6 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 
 	uport->irq = irq;
 	uport->has_sysrq = IS_ENABLED(CONFIG_SERIAL_QCOM_GENI_CONSOLE);
-
-	if (!data->console)
-		port->wakeup_irq = platform_get_irq_optional(pdev, 1);
 
 	if (of_property_read_bool(pdev->dev.of_node, "rx-tx-swap"))
 		port->rx_tx_swap = true;
@@ -2056,15 +2058,14 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 	if (ret)
 		goto error;
 
-	if (port->wakeup_irq > 0) {
-		device_init_wakeup(&pdev->dev, true);
-		ret = dev_pm_set_dedicated_wake_irq(&pdev->dev,
-						port->wakeup_irq);
-		if (ret) {
-			device_init_wakeup(&pdev->dev, false);
-			ida_free(&port_ida, uport->line);
-			goto error;
-		}
+	if (wakeup_irq > 0) {
+		ret = device_init_wakeup(&pdev->dev, true);
+		if (ret)
+			goto error_wakeup;
+
+		ret = dev_pm_set_dedicated_wake_irq(&pdev->dev, wakeup_irq);
+		if (ret)
+			goto error_wakeup;
 	}
 
 	devm_pm_runtime_enable(port->se.dev);
@@ -2072,26 +2073,35 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 	ret = pm_runtime_resume_and_get(uport->dev);
 	if (ret < 0) {
 		dev_err(uport->dev, "Failed to resume and get %d\n", ret);
-		goto error;
+		goto error_wake_irq;
 	}
 
 	ret = uart_add_one_port(drv, uport);
 	pm_runtime_put(uport->dev);
 	if (ret)
-		goto error;
+		goto error_wake_irq;
 
 	port->panic_nb.notifier_call = qcom_geni_serial_panic_notifier;
 	atomic_notifier_chain_register(&panic_notifier_list, &port->panic_nb);
 
 	return 0;
 
+error_wake_irq:
+	if (wakeup_irq > 0)
+		dev_pm_clear_wake_irq(&pdev->dev);
+error_wakeup:
+	if (wakeup_irq > 0)
+		device_init_wakeup(&pdev->dev, false);
 error:
 	if (port->rx_dma_addr) {
 		dma_unmap_single(pdev->dev.parent, port->rx_dma_addr,
 				 DMA_RX_BUF_SIZE, DMA_FROM_DEVICE);
 		port->rx_dma_addr = 0;
 	}
-	dev_pm_domain_detach_list(port->se.pd_list);
+	uport->private_data = NULL;
+error_line:
+	if (!data->console)
+		ida_free(&port_ida, uport->line);
 	return ret;
 }
 
@@ -2107,16 +2117,16 @@ static void qcom_geni_serial_remove(struct platform_device *pdev)
 	irq_work_sync(&port->tx_kick);
 	dev_pm_clear_wake_irq(&pdev->dev);
 	device_init_wakeup(&pdev->dev, false);
-	ida_free(&port_ida, uport->line);
 	uart_remove_one_port(drv, &port->uport);
+	if (!port->dev_data->console)
+		ida_free(&port_ida, uport->line);
+	uport->private_data = NULL;
 
 	if (port->rx_dma_addr) {
 		dma_unmap_single(pdev->dev.parent, port->rx_dma_addr,
 				 DMA_RX_BUF_SIZE, DMA_FROM_DEVICE);
 		port->rx_dma_addr = 0;
 	}
-
-	dev_pm_domain_detach_list(port->se.pd_list);
 }
 
 static int __maybe_unused qcom_geni_serial_runtime_suspend(struct device *dev)
