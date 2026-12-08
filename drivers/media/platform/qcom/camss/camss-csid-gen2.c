@@ -6,9 +6,11 @@
  *
  * Copyright (C) 2020 Linaro Ltd.
  */
+#include <linux/bitfield.h>
 #include <linux/completion.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/math64.h>
 #include <linux/of.h>
@@ -76,22 +78,33 @@
 #define CSID_IPP_CFG0			0x200
 #define		IPP_CFG0_TIMESTAMP_EN	BIT(0)
 #define		IPP_CFG0_FORMAT_MEASURE	BIT(1)
+#define		IPP_CFG0_CROP_H_EN	BIT(5)
+#define		IPP_CFG0_CROP_V_EN	BIT(6)
 #define		IPP_CFG0_PIX_STORE_EN	BIT(7)
 #define		IPP_CFG0_DECODE_FORMAT	12
 #define		IPP_CFG0_DATA_TYPE	16
+#define		IPP_CFG0_EARLY_EOF_EN	BIT(29)
 #define		IPP_CFG0_ENABLE		BIT(31)
 #define CSID_IPP_CFG1			0x204
 #define CSID_IPP_CTRL			0x208
+#define		IPP_CTRL_HALT_MODE	GENMASK(3, 2)
+#define			IPP_HALT_MODE_MASTER	2
+#define			IPP_HALT_MODE_SLAVE	3
+#define		IPP_CTRL_MASTER_SEL	GENMASK(5, 4)
 #define CSID_IPP_FRM_DROP_PATTERN	0x20c
 #define CSID_IPP_FRM_DROP_PERIOD	0x210
 #define CSID_IPP_IRQ_SUBSAMPLE_PATTERN	0x214
 #define CSID_IPP_IRQ_SUBSAMPLE_PERIOD	0x218
+#define CSID_IPP_HCROP			0x21c
+#define CSID_IPP_VCROP			0x220
 #define CSID_SOF_TIME_LO		0x90
 #define CSID_SOF_TIME_HI		0x94
 #define CSID_IPP_PIX_DROP_PATTERN	0x224
 #define CSID_IPP_PIX_DROP_PERIOD	0x228
 #define CSID_IPP_LINE_DROP_PATTERN	0x22c
 #define CSID_IPP_LINE_DROP_PERIOD	0x230
+#define CSID_IPP_STATUS			0x254
+#define		IPP_STATUS_HALTED	BIT(0)
 
 #define CSID_RDI_CFG0(rdi)			((csid_is_lite(csid) ? 0x200 : 0x300) \
 						 + 0x100 * (rdi))
@@ -371,15 +384,30 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 
 static void csid_configure_ipp(struct csid_device *csid, bool enable)
 {
+	const struct csid_ipp_split *split = &csid->ipp_split;
 	const struct v4l2_mbus_framefmt *src =
 		&csid->fmt[MSM_CSID_PAD_FIRST_SRC + MSM_CSID_IPP];
 	const struct csid_formats *formats = csid->res->formats;
 	const struct csid_format_info *format;
-	u32 cfg;
+	u32 cfg, status, ctrl = 0;
+
+	if (split->sync == CSID_IPP_SYNC_MASTER)
+		ctrl = FIELD_PREP(IPP_CTRL_HALT_MODE, IPP_HALT_MODE_MASTER);
+	else if (split->sync == CSID_IPP_SYNC_SLAVE)
+		ctrl = FIELD_PREP(IPP_CTRL_HALT_MODE, IPP_HALT_MODE_SLAVE) |
+		       FIELD_PREP(IPP_CTRL_MASTER_SEL, split->master);
 
 	if (!enable) {
 		writel_relaxed(0, csid->base + CSID_IPP_IRQ_MASK);
-		writel_relaxed(HALT_CMD_HALT_IMMEDIATELY, csid->base + CSID_IPP_CTRL);
+		if (split->sync != CSID_IPP_SYNC_SLAVE)
+			writel(ctrl | HALT_CMD_HALT_IMMEDIATELY, csid->base + CSID_IPP_CTRL);
+		if (split->sync != CSID_IPP_SYNC_NONE &&
+		    readl_poll_timeout(csid->base + CSID_IPP_STATUS, status,
+				       status & IPP_STATUS_HALTED, 1000, 100000)) {
+			dev_err_ratelimited(csid->camss->dev, "CSID%u IPP halt timed out\n",
+					    csid->id);
+			writel(HALT_CMD_HALT_IMMEDIATELY, csid->base + CSID_IPP_CTRL);
+		}
 		writel(0, csid->base + CSID_IPP_CFG0);
 		return;
 	}
@@ -388,6 +416,14 @@ static void csid_configure_ipp(struct csid_device *csid, bool enable)
 	cfg = format->data_type << IPP_CFG0_DATA_TYPE |
 	      format->decode_format << IPP_CFG0_DECODE_FORMAT |
 	      IPP_CFG0_PIX_STORE_EN | IPP_CFG0_FORMAT_MEASURE | IPP_CFG0_TIMESTAMP_EN;
+	if (split->sync != CSID_IPP_SYNC_NONE) {
+		u32 height = csid->fmt[MSM_CSID_PAD_SINK].height;
+
+		writel_relaxed((u32)split->last_pixel << 16 | split->first_pixel,
+			       csid->base + CSID_IPP_HCROP);
+		writel_relaxed((height - 1) << 16, csid->base + CSID_IPP_VCROP);
+		cfg |= IPP_CFG0_CROP_H_EN | IPP_CFG0_CROP_V_EN | IPP_CFG0_EARLY_EOF_EN;
+	}
 
 	writel_relaxed(cfg, csid->base + CSID_IPP_CFG0);
 	/* Use the timestamp strobe after IRQ subsampling. */
@@ -402,7 +438,10 @@ static void csid_configure_ipp(struct csid_device *csid, bool enable)
 	writel_relaxed(1, csid->base + CSID_IPP_LINE_DROP_PERIOD);
 	writel_relaxed(IPP_IRQ_FIFO_OVERFLOW, csid->base + CSID_IPP_IRQ_MASK);
 	writel(cfg | IPP_CFG0_ENABLE, csid->base + CSID_IPP_CFG0);
-	writel(HALT_CMD_RESUME_AT_FRAME_BOUNDARY, csid->base + CSID_IPP_CTRL);
+	/* The slave starts on the master's frame-boundary command. */
+	if (split->sync != CSID_IPP_SYNC_SLAVE)
+		ctrl |= HALT_CMD_RESUME_AT_FRAME_BOUNDARY;
+	writel(ctrl, csid->base + CSID_IPP_CTRL);
 }
 
 static void csid_configure_stream(struct csid_device *csid, u8 enable)
