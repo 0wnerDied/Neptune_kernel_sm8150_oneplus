@@ -20,6 +20,7 @@
 #include "common.h"
 #include "qdsp6/q6afe.h"
 #include "qdsp6/q6elliptic.h"
+#include "qdsp6/q6routing.h"
 #include "qdsp6/q6voice.h"
 #include "sdw.h"
 #include "../codecs/rt5663.h"
@@ -40,6 +41,7 @@
 #define GUACAMOLE_BT_TX_CHANNEL		161
 #define GUACAMOLE_QUAT_MI2S_BCLK	(DEFAULT_SAMPLE_RATE_48K * 2 * 32)
 #define GUACAMOLE_VI_PCM_DEVICE		35
+#define GUACAMOLE_A2DP_ABR_PCM		40
 #define GUACAMOLE_ULTRASOUND_RX_PCM	37
 #define GUACAMOLE_ULTRASOUND_TX_PCM	44
 #define GUACAMOLE_RECEIVER_BOB_UA	2000000
@@ -355,6 +357,12 @@ static bool guacamole_is_ultrasound_rx(struct snd_soc_card *card, struct snd_soc
 	       link->dynamic && !strcmp(link->name, Q6ELLIPTIC_RX_LINK);
 }
 
+static bool guacamole_is_a2dp_abr(struct snd_soc_card *card, struct snd_soc_dai_link *link)
+{
+	return sdm845_is_guacamole_card(card) && link->dynamic &&
+	       !strcmp(link->name, Q6ROUTING_BT_ABR_LINK);
+}
+
 static bool guacamole_is_ultrasound_tx(struct snd_soc_card *card, struct snd_soc_dai_link *link)
 {
 	return IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) && sdm845_is_guacamole_card(card) &&
@@ -654,6 +662,10 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 	if (sdm845_is_guacamole_bt_link(rtd))
 		return guacamole_bt_init(rtd);
 
+	if (guacamole_is_a2dp_abr(card, link)) {
+		rtd->id = GUACAMOLE_A2DP_ABR_PCM;
+		return 0;
+	}
 	if (guacamole_is_ultrasound_rx(card, link)) {
 		rtd->id = GUACAMOLE_ULTRASOUND_RX_PCM;
 		return 0;
@@ -1179,6 +1191,8 @@ static void sdm845_add_ops(struct snd_soc_card *card)
 			link->ops = &sdm845_ultrasound_rx_ops;
 			link->playback_only = 1;
 		}
+		if (guacamole_is_a2dp_abr(card, link))
+			link->capture_only = 1;
 		if ((link->no_pcm || vi_pcm) && guacamole_is_quat_mi2s(card, link->id))
 			link->dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
 					SND_SOC_DAIFMT_BC_FC;

@@ -56,6 +56,7 @@ struct wcn3990_slim {
 	struct slim_device *ifd;
 	struct mutex lock; /* Serializes stream state and port programming. */
 	struct wcn3990_path paths[2];
+	bool feedback;
 };
 
 static int wcn3990_read_revision(struct wcn3990_slim *wcn)
@@ -176,8 +177,6 @@ static int wcn3990_prepare_path(struct wcn3990_slim *wcn, enum wcn3990_dai_id id
 		.chs = &path->channel,
 		.port_mask = BIT(playback ? WCN3990_SCO_A2DP_RX_PORT : WCN3990_SCO_TX_PORT),
 		.direction = playback ? SNDRV_PCM_STREAM_PLAYBACK : SNDRV_PCM_STREAM_CAPTURE,
-		.data_format = path->rate <= 16000 ? SLIM_CH_DATA_FMT_LPCM_AUDIO :
-						    SLIM_CH_DATA_FMT_NOT_DEFINED,
 	};
 	int ret;
 
@@ -185,6 +184,9 @@ static int wcn3990_prepare_path(struct wcn3990_slim *wcn, enum wcn3990_dai_id id
 		return 0;
 	if (!path->stream || !path->channel || !path->rate)
 		return -EINVAL;
+
+	if (path->rate <= 16000 && (playback || !wcn->feedback))
+		cfg.data_format = SLIM_CH_DATA_FMT_LPCM_AUDIO;
 
 	if (!wcn3990_prepared(wcn)) {
 		ret = wcn3990_read_revision(wcn);
@@ -325,9 +327,33 @@ static int wcn3990_get_status(struct snd_kcontrol *control, struct snd_ctl_elem_
 	return 0;
 }
 
+static int wcn3990_feedback_get(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(control);
+	struct wcn3990_slim *wcn = snd_soc_component_get_drvdata(comp);
+
+	guard(mutex)(&wcn->lock);
+	value->value.integer.value[0] = wcn->feedback;
+	return 0;
+}
+
+static int wcn3990_feedback_put(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(control);
+	struct wcn3990_slim *wcn = snd_soc_component_get_drvdata(comp);
+	bool enable = value->value.integer.value[0];
+	bool changed;
+
+	guard(mutex)(&wcn->lock);
+	changed = wcn->feedback != enable;
+	wcn->feedback = enable;
+	return changed;
+}
+
 static const struct snd_kcontrol_new wcn3990_controls[] = {
 	SOC_SINGLE_BOOL_EXT_ACC("BT SOC status", 0, wcn3990_get_status, NULL,
 				SNDRV_CTL_ELEM_ACCESS_READ),
+	SOC_SINGLE_BOOL_EXT("BT set feedback channel", 0, wcn3990_feedback_get, wcn3990_feedback_put),
 };
 
 static const struct snd_soc_dai_ops wcn3990_dai_ops = {

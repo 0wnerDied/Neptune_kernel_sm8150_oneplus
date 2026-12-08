@@ -1311,8 +1311,44 @@ static const struct snd_soc_dapm_route intercon[] = {
 static const struct snd_soc_dapm_route elliptic_rx_route =
 	{ "QUAT_MI2S_RX Audio Mixer", "Ultrasound", Q6ELLIPTIC_RX_LINK };
 
-static struct snd_soc_dai_driver elliptic_rx_dai = {
-	.name = "q6routing-ultrasound-rx",
+static const struct snd_kcontrol_new a2dp_abr_switch = SOC_DAPM_SINGLE_VIRT("Switch", 1);
+
+static const struct snd_soc_dapm_widget a2dp_abr_widget =
+	SND_SOC_DAPM_SWITCH("A2DP_SLIM7_UL_HL", SND_SOC_NOPM, 0, 0, &a2dp_abr_switch);
+
+static const struct snd_soc_dapm_route a2dp_abr_routes[] = {
+	{ Q6ROUTING_BT_ABR_LINK, NULL, "A2DP_SLIM7_UL_HL" },
+	{ "A2DP_SLIM7_UL_HL", "Switch", "SLIMBUS_7_TX" },
+};
+
+static const struct snd_pcm_hardware a2dp_abr_hw = {
+	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.rates = SNDRV_PCM_RATE_8000,
+	.rate_min = 8000,
+	.rate_max = 8000,
+	.channels_min = 1,
+	.channels_max = 1,
+	.buffer_bytes_max = 4096,
+	.period_bytes_min = 64,
+	.period_bytes_max = 4096,
+	.periods_min = 2,
+	.periods_max = 16,
+};
+
+static int q6routing_hostless_startup(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
+{
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+		return snd_soc_set_runtime_hwparams(substream, &a2dp_abr_hw);
+	return 0;
+}
+
+static const struct snd_soc_dai_ops q6routing_hostless_ops = {
+	.startup = q6routing_hostless_startup,
+};
+
+static struct snd_soc_dai_driver q6routing_hostless_dai = {
+	.name = "q6routing-hostless",
 	.playback = {
 		.stream_name = Q6ELLIPTIC_RX_LINK,
 		.channels_min = 1,
@@ -1320,6 +1356,14 @@ static struct snd_soc_dai_driver elliptic_rx_dai = {
 		.rates = SNDRV_PCM_RATE_48000,
 		.formats = SNDRV_PCM_FMTBIT_S16_LE,
 	},
+	.capture = {
+		.stream_name = Q6ROUTING_BT_ABR_LINK,
+		.channels_min = 1,
+		.channels_max = 1,
+		.rates = SNDRV_PCM_RATE_8000,
+		.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	},
+	.ops = &q6routing_hostless_ops,
 };
 
 static int routing_hw_params(struct snd_soc_component *component,
@@ -1562,6 +1606,7 @@ static const struct snd_kcontrol_new q6routing_instance_id_control = {
 static int msm_routing_probe(struct snd_soc_component *c)
 {
 	struct msm_routing_data *data = dev_get_drvdata(c->dev);
+	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(c);
 	int stream_type, i, ret;
 
 	for (stream_type = 0; stream_type <= SNDRV_PCM_STREAM_LAST; stream_type++)
@@ -1574,6 +1619,12 @@ static int msm_routing_probe(struct snd_soc_component *c)
 		if (ret)
 			return ret;
 		ret = q6routing_add_vi_feedback(c);
+		if (ret)
+			return ret;
+		ret = snd_soc_dapm_new_controls(dapm, &a2dp_abr_widget, 1);
+		if (ret)
+			return ret;
+		ret = snd_soc_dapm_add_routes(dapm, a2dp_abr_routes, ARRAY_SIZE(a2dp_abr_routes));
 		if (ret)
 			return ret;
 		if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC)) {
@@ -1634,10 +1685,9 @@ static int q6pcm_routing_probe(struct platform_device *pdev)
 	mutex_init(&routing_data->mixer_lock);
 	dev_set_drvdata(dev, routing_data);
 
-	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) &&
-	    of_machine_is_compatible("oneplus,guacamole"))
+	if (of_machine_is_compatible("oneplus,guacamole"))
 		return devm_snd_soc_register_component(dev, &msm_soc_routing_component,
-						      &elliptic_rx_dai, 1);
+						      &q6routing_hostless_dai, 1);
 	return devm_snd_soc_register_component(dev, &msm_soc_routing_component,
 					  NULL, 0);
 }

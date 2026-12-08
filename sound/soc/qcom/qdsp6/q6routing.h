@@ -5,6 +5,7 @@
 #include <linux/types.h>
 
 #define Q6ROUTING_LEGACY_BACKENDS 10
+#define Q6ROUTING_BT_ABR_LINK "SLIMBUS_7 Hostless"
 
 struct q6routing_app_config {
 	u32 app_type;

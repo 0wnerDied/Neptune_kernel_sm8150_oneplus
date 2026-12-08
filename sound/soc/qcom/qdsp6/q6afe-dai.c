@@ -22,6 +22,7 @@
 #include "q6afe-a2dp.h"
 #include "q6asm.h"
 #include "q6elliptic.h"
+#include "q6routing.h"
 #include "q6voice.h"
 
 #define GUACAMOLE_VI_ACDB_ID	102
@@ -663,12 +664,14 @@ static void q6afe_dai_shutdown(struct snd_pcm_substream *substream, struct snd_s
 		dev_err(dai->dev, "fail to close AFE port (%d)\n", ret);
 }
 
-static int q6afe_bt_dai_prepare(struct snd_soc_dai *dai)
+static int q6afe_bt_dai_prepare(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
 {
+	struct snd_soc_pcm_runtime *be = snd_soc_substream_to_rtd(substream);
 	struct q6afe_dai_data *data = dev_get_drvdata(dai->dev);
+	const struct q6afe_a2dp_config *config = NULL;
 	struct q6afe_port *port = data->port[dai->id];
 	bool playback = dai->id == SLIMBUS_7_RX;
-	const struct q6afe_a2dp_config *config = playback ? &data->bt_rx : &data->bt_tx;
+	struct snd_soc_dpcm *dpcm;
 	int ret;
 
 	guard(mutex)(&data->bt_lock);
@@ -676,14 +679,29 @@ static int q6afe_bt_dai_prepare(struct snd_soc_dai *dai)
 	if (ret)
 		return ret;
 
+	if (playback) {
+		if (data->bt_rx.format != Q6AFE_A2DP_PCM &&
+		    data->port_config[dai->id].slim.sample_rate >= 44100)
+			config = &data->bt_rx;
+	} else {
+		for_each_dpcm_fe(be, SNDRV_PCM_STREAM_CAPTURE, dpcm) {
+			if (!strcmp(dpcm->fe->dai_link->name, Q6ROUTING_BT_ABR_LINK)) {
+				if (data->bt_tx.format == Q6AFE_A2DP_PCM)
+					return -EINVAL;
+				config = &data->bt_tx;
+				break;
+			}
+		}
+	}
+
 	q6afe_slim_port_prepare(port, &data->port_config[dai->id].slim);
-	ret = q6afe_port_start(port, config->format != Q6AFE_A2DP_PCM ? config : NULL);
+	ret = q6afe_port_start(port, config);
 	if (ret)
 		return ret;
 
 	data->is_port_started[dai->id] = true;
 	if (playback)
-		data->bt_rx_active = config->format;
+		data->bt_rx_active = config ? config->format : Q6AFE_A2DP_PCM;
 	return 0;
 }
 
@@ -697,7 +715,7 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 	int rc;
 
 	if (q6afe_is_guacamole_bt(dai))
-		return q6afe_bt_dai_prepare(dai);
+		return q6afe_bt_dai_prepare(substream, dai);
 
 	rc = q6afe_dai_stop(dai);
 	if (rc)
