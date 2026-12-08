@@ -30,7 +30,6 @@
 #include <linux/interrupt.h>
 #include <linux/sched.h>
 #include <linux/delay.h>
-#include <linux/dma-mapping.h>
 #include <linux/thread_info.h>
 #include <linux/uaccess.h>
 #include <linux/etherdevice.h>
@@ -3009,31 +3008,12 @@ static int icnss_probe(struct platform_device *pdev)
 		goto out;
 	}
 
-	if (of_property_present(dev->of_node, "qcom,wlan-msa-fixed-region")) {
-		priv->msa_va = icnss_msa_map_reserved(dev, &priv->msa_pa,
-						     &priv->msa_mem_size);
-		if (IS_ERR(priv->msa_va)) {
-			ret = PTR_ERR(priv->msa_va);
-			icnss_pr_err("Failed to map reserved MSA memory: %d\n", ret);
-			goto out;
-		}
-	} else {
-		ret = of_property_read_u32(dev->of_node, "qcom,wlan-msa-memory",
-					   &priv->msa_mem_size);
-		if (ret || priv->msa_mem_size == 0) {
-			icnss_pr_err("Fail to get MSA Memory Size: %u ret: %d\n",
-				     priv->msa_mem_size, ret);
-			goto out;
-		}
-
-		priv->msa_va = dmam_alloc_coherent(&pdev->dev,
-				priv->msa_mem_size, &priv->msa_pa, GFP_KERNEL);
-
-		if (!priv->msa_va) {
-			icnss_pr_err("DMA alloc failed for MSA\n");
-			ret = -ENOMEM;
-			goto out;
-		}
+	priv->msa_va = icnss_msa_map_reserved(dev, &priv->msa_pa,
+					     &priv->msa_mem_size);
+	if (IS_ERR(priv->msa_va)) {
+		ret = dev_err_probe(dev, PTR_ERR(priv->msa_va),
+				    "failed to map reserved WLAN MSA memory\n");
+		goto out;
 	}
 
 	icnss_pr_dbg("MSA pa: %pa, MSA va: 0x%pK MSA Memory Size: 0x%x\n",
