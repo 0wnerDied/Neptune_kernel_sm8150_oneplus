@@ -3,7 +3,11 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  */
 
-#include "drm/drm_bridge_connector.h"
+#include <linux/of.h>
+
+#include <drm/drm_bridge_connector.h>
+#include <drm/drm_managed.h>
+#include <drm/drm_property.h>
 
 #include "msm_kms.h"
 #include "dsi.h"
@@ -457,6 +461,52 @@ static const struct drm_bridge_funcs dsi_mgr_bridge_funcs = {
 	.mode_valid = dsi_mgr_bridge_mode_valid,
 };
 
+static void dsi_mgr_put_connector_capabilities(struct drm_device *dev, void *data)
+{
+	drm_property_blob_put(data);
+}
+
+static int dsi_mgr_attach_panel_capabilities(struct msm_dsi *msm_dsi,
+					     struct drm_connector *connector)
+{
+	struct drm_bridge *panel_bridge = msm_dsi->next_bridge;
+	struct drm_device *dev = connector->dev;
+	struct drm_property_blob *blob;
+	struct drm_property *property;
+	char info[128];
+	const char *mode;
+	int len, ret;
+
+	if (!of_machine_is_compatible("oneplus,guacamole") || msm_dsi->id != DSI_0 ||
+	    !panel_bridge || !drm_bridge_is_panel(panel_bridge) ||
+	    !of_device_is_compatible(panel_bridge->of_node, "samsung,oneplus-dsc"))
+		return 0;
+
+	/* The Android composer reads the primary display role from this blob. */
+	mode = msm_dsi_host_get_mode_flags(msm_dsi->host) & MIPI_DSI_MODE_VIDEO ?
+		"video" : "command";
+	len = scnprintf(info, sizeof(info), "display type=primary\n"
+			"panel name=samsung dsc cmd mode oneplus dsi panel\n"
+			"panel mode=%s\n", mode);
+
+	property = drm_property_create(dev, DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE,
+				       "capabilities", 0);
+	if (!property)
+		return -ENOMEM;
+
+	blob = drm_property_create_blob(dev, len, info);
+	if (IS_ERR(blob))
+		return PTR_ERR(blob);
+
+	ret = drmm_add_action_or_reset(dev, dsi_mgr_put_connector_capabilities, blob);
+	if (ret)
+		return ret;
+
+	drm_object_attach_property(&connector->base, property, blob->base.id);
+
+	return 0;
+}
+
 /* initialize bridge */
 int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 				   struct drm_encoder *encoder)
@@ -490,7 +540,7 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 		return PTR_ERR(connector);
 	}
 
-	return 0;
+	return dsi_mgr_attach_panel_capabilities(msm_dsi, connector);
 }
 
 int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
