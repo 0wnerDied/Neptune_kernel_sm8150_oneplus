@@ -161,6 +161,16 @@
 	};
 };
 
+&apps_rsc {
+	regulators-0 {
+		vreg_l18a_0p912: ldo18 {
+			regulator-min-microvolt = <912000>;
+			regulator-max-microvolt = <912000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
 &dispcc {
 	status = "disabled";
 };
@@ -528,6 +538,11 @@
 		vddxo-supply = <&vreg_l7a_1p8>;
 		status = "disabled";
 	};
+};
+
+&usb_1_qmpphy {
+	vdda-phy-supply = <&vreg_l18a_0p912>;
+	vdda-pll-supply = <&vreg_l3c_1p2>;
 };
 
 &vreg_l17a_3p0 {
