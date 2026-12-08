@@ -35,6 +35,13 @@
 		};
 	};
 
+	firmware {
+		qseecom {
+			compatible = "qcom,sm8150-qseecom";
+			memory-region = <&qseecom_mem>;
+		};
+	};
+
 	reserved-memory {
 		qseecom-ta {
 			compatible = "shared-dma-pool";
@@ -54,3 +61,7 @@
 &dispcc {
 	status = "disabled";
 };
+};
+
+&qseecom_mem {
+	compatible = "shared-dma-pool";
