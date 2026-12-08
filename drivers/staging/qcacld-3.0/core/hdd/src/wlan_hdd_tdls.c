@@ -417,27 +417,6 @@ int wlan_hdd_cfg80211_exttdls_disable(struct wiphy *wiphy,
 	return errno;
 }
 
-#if TDLS_MGMT_VERSION2
-/**
- * __wlan_hdd_cfg80211_tdls_mgmt() - handle management actions on a given peer
- * @wiphy: wiphy
- * @dev: net device
- * @peer: MAC address of the TDLS peer
- * @action_code: action code
- * @dialog_token: dialog token
- * @status_code: status code
- * @peer_capability: peer capability
- * @buf: additional IE to include
- * @len: length of buf in bytes
- *
- * Return: 0 if success; negative errno otherwise
- */
-static int __wlan_hdd_cfg80211_tdls_mgmt(struct wiphy *wiphy,
-				struct net_device *dev, u8 *peer,
-				u8 action_code, u8 dialog_token,
-				u16 status_code, u32 peer_capability,
-				const u8 *buf, size_t len)
-#else
 /**
  * __wlan_hdd_cfg80211_tdls_mgmt() - handle management actions on a given peer
  * @wiphy: wiphy
@@ -451,44 +430,16 @@ static int __wlan_hdd_cfg80211_tdls_mgmt(struct wiphy *wiphy,
  *
  * Return: 0 if success; negative errno otherwise
  */
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 17, 0))
 static int __wlan_hdd_cfg80211_tdls_mgmt(struct wiphy *wiphy,
-				struct net_device *dev, const uint8_t *peer,
-				uint8_t action_code, uint8_t dialog_token,
-				uint16_t status_code, uint32_t peer_capability,
-				bool initiator, const uint8_t *buf,
-				size_t len)
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0))
-static int __wlan_hdd_cfg80211_tdls_mgmt(struct wiphy *wiphy,
-				struct net_device *dev, const uint8_t *peer,
-				uint8_t action_code, uint8_t dialog_token,
-				uint16_t status_code, uint32_t peer_capability,
-				const uint8_t *buf, size_t len)
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 15, 0))
-static int __wlan_hdd_cfg80211_tdls_mgmt(struct wiphy *wiphy,
-				struct net_device *dev, uint8_t *peer,
-				uint8_t action_code, uint8_t dialog_token,
-				uint16_t status_code, uint32_t peer_capability,
-				const uint8_t *buf, size_t len)
-#else
-static int __wlan_hdd_cfg80211_tdls_mgmt(struct wiphy *wiphy,
-				struct net_device *dev, uint8_t *peer,
-				uint8_t action_code, uint8_t dialog_token,
-				uint16_t status_code, const uint8_t *buf,
-				size_t len)
-#endif
-#endif
+				       struct net_device *dev, const u8 *peer,
+				       u8 action_code, u8 dialog_token,
+				       u16 status_code, u32 peer_capability,
+				       const u8 *buf, size_t len)
 {
 	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(dev);
 	struct hdd_context *hdd_ctx = wiphy_priv(wiphy);
 	bool tdls_support;
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(3, 15, 0))
-#if !(TDLS_MGMT_VERSION2)
-	u32 peer_capability;
 
-	peer_capability = 0;
-#endif
-#endif
 
 	if (QDF_GLOBAL_FTM_MODE == hdd_get_conparam()) {
 		hdd_err("Command not allowed in FTM mode");
@@ -535,10 +486,12 @@ static int __wlan_hdd_cfg80211_tdls_mgmt(struct wiphy *wiphy,
  * @wiphy: Pointer to wiphy structure.
  * @dev: Pointer to net_device structure.
  * @peer: peer address
+ * @link_id: link index or -1 for the non-MLO interface
  * @action_code: action code
  * @dialog_token: dialog token
  * @status_code: status code
  * @peer_capability: peer capability
+ * @initiator: whether local device initiates the TDLS link
  * @buf: buffer
  * @len: Length of @buf
  *
@@ -548,76 +501,25 @@ static int __wlan_hdd_cfg80211_tdls_mgmt(struct wiphy *wiphy,
  *
  * Return: 0 for success, error number on failure.
  */
-#if TDLS_MGMT_VERSION2
 int wlan_hdd_cfg80211_tdls_mgmt(struct wiphy *wiphy,
-					struct net_device *dev,
-					u8 *peer, u8 action_code,
-					u8 dialog_token,
-					u16 status_code, u32 peer_capability,
-					const u8 *buf, size_t len)
-#else /* TDLS_MGMT_VERSION2 */
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 17, 0)) || defined(WITH_BACKPORTS)
-int wlan_hdd_cfg80211_tdls_mgmt(struct wiphy *wiphy,
-					struct net_device *dev,
-					const u8 *peer, u8 action_code,
-					u8 dialog_token, u16 status_code,
-					u32 peer_capability, bool initiator,
-					const u8 *buf, size_t len)
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0))
-int wlan_hdd_cfg80211_tdls_mgmt(struct wiphy *wiphy,
-					struct net_device *dev,
-					const u8 *peer, u8 action_code,
-					u8 dialog_token, u16 status_code,
-					u32 peer_capability, const u8 *buf,
-					size_t len)
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 15, 0))
-int wlan_hdd_cfg80211_tdls_mgmt(struct wiphy *wiphy,
-					struct net_device *dev,
-					u8 *peer, u8 action_code,
-					u8 dialog_token,
-					u16 status_code, u32 peer_capability,
-					const u8 *buf, size_t len)
-#else
-int wlan_hdd_cfg80211_tdls_mgmt(struct wiphy *wiphy,
-					struct net_device *dev,
-					u8 *peer, u8 action_code,
-					u8 dialog_token,
-					u16 status_code, const u8 *buf,
-					size_t len)
-#endif
-#endif
+			       struct net_device *dev, const u8 *peer,
+			       int link_id, u8 action_code, u8 dialog_token,
+			       u16 status_code, u32 peer_capability,
+			       bool initiator, const u8 *buf, size_t len)
 {
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+
+	if (link_id != -1)
+		return -EOPNOTSUPP;
 
 	errno = osif_vdev_sync_op_start(dev, &vdev_sync);
 	if (errno)
 		return errno;
 
-#if TDLS_MGMT_VERSION2
 	errno = __wlan_hdd_cfg80211_tdls_mgmt(wiphy, dev, peer, action_code,
-					      dialog_token, status_code,
-					      peer_capability, buf, len);
-#else /* TDLS_MGMT_VERSION2 */
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 17, 0)) || defined(WITH_BACKPORTS)
-	errno = __wlan_hdd_cfg80211_tdls_mgmt(wiphy, dev, peer, action_code,
-					      dialog_token, status_code,
-					      peer_capability, initiator,
-					      buf, len);
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0))
-	errno = __wlan_hdd_cfg80211_tdls_mgmt(wiphy, dev, peer, action_code,
-					      dialog_token, status_code,
-					      peer_capability, buf, len);
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 15, 0))
-	errno = __wlan_hdd_cfg80211_tdls_mgmt(wiphy, dev, peer, action_code,
-					      dialog_token, status_code,
-					      peer_capability, buf, len);
-#else
-	errno = __wlan_hdd_cfg80211_tdls_mgmt(wiphy, dev, peer, action_code,
-					      dialog_token, status_code,
-					      buf, len);
-#endif
-#endif
+					     dialog_token, status_code,
+					     peer_capability, buf, len);
 
 	osif_vdev_sync_op_stop(vdev_sync);
 
