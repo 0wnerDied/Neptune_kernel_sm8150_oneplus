@@ -682,69 +682,55 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
 	struct csid_device *csid = v4l2_get_subdevdata(sd);
 	struct camss *camss = csid->camss;
 	struct device *dev = camss->dev;
-	int ret = 0;
+	int ret;
 
-	if (on) {
-		/*
-		 * From SDM845 onwards, the VFE needs to be powered on before
-		 * switching on the CSID. Do so unconditionally, as there is no
-		 * drawback in following the same powering order on older SoCs.
-		 */
-		ret = csid->res->parent_dev_ops->get(camss, csid->id);
-		if (ret < 0)
-			return ret;
-
-		ret = pm_runtime_resume_and_get(dev);
-		if (ret < 0)
-			return ret;
-
-		ret = regulator_bulk_enable(csid->num_supplies,
-					    csid->supplies);
-		if (ret < 0) {
-			pm_runtime_put_sync(dev);
-			return ret;
-		}
-
-		ret = csid_set_clock_rates(csid);
-		if (ret < 0) {
-			regulator_bulk_disable(csid->num_supplies,
-					       csid->supplies);
-			pm_runtime_put_sync(dev);
-			return ret;
-		}
-
-		ret = camss_enable_clocks(csid->nclocks, csid->clock, dev);
-		if (ret < 0) {
-			regulator_bulk_disable(csid->num_supplies,
-					       csid->supplies);
-			pm_runtime_put_sync(dev);
-			return ret;
-		}
-
-		csid->phy.need_vc_update = true;
-
-		enable_irq(csid->irq);
-
-		ret = csid->res->hw_ops->reset(csid);
-		if (ret < 0) {
-			disable_irq(csid->irq);
-			camss_disable_clocks(csid->nclocks, csid->clock);
-			regulator_bulk_disable(csid->num_supplies,
-					       csid->supplies);
-			pm_runtime_put_sync(dev);
-			return ret;
-		}
-
-		csid->res->hw_ops->hw_version(csid);
-	} else {
+	if (!on) {
 		disable_irq(csid->irq);
 		camss_disable_clocks(csid->nclocks, csid->clock);
-		regulator_bulk_disable(csid->num_supplies,
-				       csid->supplies);
+		regulator_bulk_disable(csid->num_supplies, csid->supplies);
 		pm_runtime_put_sync(dev);
 		csid->res->parent_dev_ops->put(camss, csid->id);
+		return 0;
 	}
 
+	/*
+	 * From SDM845 onwards, power the VFE before switching on the CSID.
+	 * Follow the same ordering on older SoCs.
+	 */
+	ret = csid->res->parent_dev_ops->get(camss, csid->id);
+	if (ret < 0)
+		return ret;
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		goto put_parent;
+	ret = regulator_bulk_enable(csid->num_supplies, csid->supplies);
+	if (ret < 0)
+		goto put_runtime;
+	ret = csid_set_clock_rates(csid);
+	if (ret < 0)
+		goto disable_supplies;
+	ret = camss_enable_clocks(csid->nclocks, csid->clock, dev);
+	if (ret < 0)
+		goto disable_supplies;
+
+	csid->phy.need_vc_update = true;
+	enable_irq(csid->irq);
+	ret = csid->res->hw_ops->reset(csid);
+	if (ret < 0)
+		goto disable_clocks;
+
+	csid->res->hw_ops->hw_version(csid);
+	return 0;
+
+disable_clocks:
+	disable_irq(csid->irq);
+	camss_disable_clocks(csid->nclocks, csid->clock);
+disable_supplies:
+	regulator_bulk_disable(csid->num_supplies, csid->supplies);
+put_runtime:
+	pm_runtime_put_sync(dev);
+put_parent:
+	csid->res->parent_dev_ops->put(camss, csid->id);
 	return ret;
 }
 
