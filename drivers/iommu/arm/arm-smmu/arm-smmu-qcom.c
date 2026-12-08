@@ -5,12 +5,18 @@
 
 #include <linux/acpi.h>
 #include <linux/adreno-smmu-priv.h>
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/interconnect.h>
 #include <linux/of_device.h>
+#include <linux/of_platform.h>
+#include <linux/once_lite.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pstore_ram.h>
+#include <linux/ratelimit.h>
 
 #include "arm-smmu.h"
 #include "arm-smmu-qcom.h"
@@ -64,6 +70,8 @@ static const struct of_device_id qcom_smmu_actlr_client_of_match[] = {
 			.data = (const void *) (PREFETCH_SHALLOW | CPRE | CMTLB) },
 	{ .compatible = "qcom,sm8150-mdss",
 			.data = (const void *) (PREFETCH_SHALLOW | CPRE | CMTLB) },
+	{ .compatible = "qcom,sm8150-venus",
+			.data = (const void *) (PREFETCH_SHALLOW | CPRE | CMTLB) },
 	{ .compatible = "qcom,sm8250-mdss",
 			.data = (const void *) (PREFETCH_SHALLOW | CPRE | CMTLB) },
 	{ .compatible = "qcom,sm8350-mdss",
@@ -78,7 +86,7 @@ static const struct of_device_id qcom_smmu_actlr_client_of_match[] = {
 			.data = (const void *) (PREFETCH_DEFAULT | CMTLB) },
 	{ .compatible = "qcom,x1e80100-mdss",
 			.data = (const void *) (PREFETCH_DEFAULT | CMTLB) },
-	{ }
+	{ .compatible = "" }
 };
 
 static struct qcom_smmu *to_qcom_smmu(struct arm_smmu_device *smmu)
@@ -86,24 +94,75 @@ static struct qcom_smmu *to_qcom_smmu(struct arm_smmu_device *smmu)
 	return container_of(smmu, struct qcom_smmu, smmu);
 }
 
+static void qcom_smmu_log_sync_reg(struct arm_smmu_device *smmu, const char *name, u32 offset)
+{
+	u32 val;
+	int ret;
+
+	ret = qcom_scm_io_readl(smmu->ioaddr + offset, &val);
+	if (ret)
+		dev_err(smmu->dev, "%s read failed: %d\n", name, ret);
+	else
+		dev_err(smmu->dev, "%s: %#x\n", name, val);
+}
+
+static void qcom_smmu_tlb_timeout(struct arm_smmu_device *smmu, int page, u32 status)
+{
+	static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
+				      DEFAULT_RATELIMIT_BURST);
+	const struct qcom_smmu_config *cfg = to_qcom_smmu(smmu)->data->cfg;
+
+	if (!__ratelimit(&rs))
+		return;
+
+	dev_err(smmu->dev, "TLB sync timed out on page %#x, status %#x\n", page, status);
+	/* Storage can stall after init starts, before a panic can be saved. */
+	DO_ONCE_LITE_IF(of_device_is_compatible(smmu->dev->of_node, "qcom,sm8150-smmu-500"),
+			dump_stack);
+	if (!cfg || (!IS_ENABLED(CONFIG_ARM_SMMU_QCOM_DEBUG) &&
+		     !of_device_is_compatible(smmu->dev->of_node, "qcom,sm8150-smmu-500")))
+		return;
+
+	qcom_smmu_log_sync_reg(smmu, "TBU sync/inv ack",
+			       cfg->reg_offset[QCOM_SMMU_STATS_SYNC_INV_TBU_ACK]);
+	qcom_smmu_log_sync_reg(smmu, "TBU power", cfg->reg_offset[QCOM_SMMU_TBU_PWR_STATUS]);
+	qcom_smmu_log_sync_reg(smmu, "TCU sync/inv progress",
+			       cfg->reg_offset[QCOM_SMMU_MMU2QSS_AND_SAFE_WAIT_CNTR]);
+}
+
 static void qcom_smmu_tlb_sync(struct arm_smmu_device *smmu, int page,
 				int sync, int status)
 {
-	unsigned int spin_cnt, delay;
+	unsigned int spin_cnt, delay = 1, elapsed = 0;
+	bool reported = false;
 	u32 reg;
 
 	arm_smmu_writel(smmu, page, sync, QCOM_DUMMY_VAL);
-	for (delay = 1; delay < TLB_LOOP_TIMEOUT; delay *= 2) {
+	for (;;) {
 		for (spin_cnt = TLB_SPIN_COUNT; spin_cnt > 0; spin_cnt--) {
 			reg = arm_smmu_readl(smmu, page, status);
 			if (!(reg & ARM_SMMU_sTLBGSTATUS_GSACTIVE))
 				return;
 			cpu_relax();
 		}
+		/* Order the first slow poll against clock and domain handoff in pmsg. */
+		if (IS_BUILTIN(CONFIG_ARM_SMMU) && !reported && elapsed >= USEC_PER_MSEC &&
+		    system_state < SYSTEM_RUNNING) {
+			ramoops_boot_trace("TLB wait %s page=%#x cpu=%u status=%#x\n",
+					   dev_name(smmu->dev), page, raw_smp_processor_id(), reg);
+			reported = true;
+		}
+		if (elapsed >= TLB_LOOP_TIMEOUT)
+			break;
+
+		/* Poll at least once per millisecond with local IRQs masked. */
+		delay = min(delay, TLB_LOOP_TIMEOUT - elapsed);
 		udelay(delay);
+		elapsed += delay;
+		delay = min(delay * 2, 1000U);
 	}
 
-	qcom_smmu_tlb_sync_debug(smmu);
+	qcom_smmu_tlb_timeout(smmu, page, reg);
 }
 
 static void qcom_adreno_smmu_write_sctlr(struct arm_smmu_device *smmu, int idx,
@@ -117,8 +176,31 @@ static void qcom_adreno_smmu_write_sctlr(struct arm_smmu_device *smmu, int idx,
 	 */
 	reg |= ARM_SMMU_SCTLR_HUPCF;
 
+	if (of_device_is_compatible(smmu->dev->of_node,
+				    "qcom,sm8150-smmu-500"))
+		reg &= ~ARM_SMMU_SCTLR_CFRE;
+
 	if (qsmmu->stall_enabled & BIT(idx))
 		reg |= ARM_SMMU_SCTLR_CFCFG;
+
+	arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_SCTLR, reg);
+}
+
+static void qcom_smmu_500_write_sctlr(struct arm_smmu_device *smmu, int idx,
+				      u32 reg)
+{
+	/*
+	 * On SM8150 apps_smmu, continue subsequent transactions after a
+	 * context fault (HUPCF) and clear CFRE (matching Qualcomm
+	 * DOMAIN_ATTR_NO_CFRE) so stray DMA from crashed masters terminates
+	 * RAZ/WI OKAY instead of returning AXI SLVERR onto ANOC2/SYSTEM_NOC
+	 * and firing an EL3 NOCError FIQ while HLOS IRQs are masked.
+	 */
+	if (of_device_is_compatible(smmu->dev->of_node,
+				    "qcom,sm8150-smmu-500")) {
+		reg |= ARM_SMMU_SCTLR_HUPCF;
+		reg &= ~ARM_SMMU_SCTLR_CFRE;
+	}
 
 	arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_SCTLR, reg);
 }
@@ -428,7 +510,7 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
 	{ .compatible = "qcom,sm8250-mdss" },
 	{ .compatible = "qcom,sm8450-mdss" },
 	{ .compatible = "qcom,x1e80100-mdss" },
-	{ }
+	{ .compatible = "" }
 };
 
 static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
@@ -441,6 +523,16 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 
 	smmu_domain->cfg.flush_walk_prefer_tlbiasid = true;
 
+	/* Use the downstream unmap sequence on the two boot DMA paths. */
+	if (smmu_domain->stage == ARM_SMMU_DOMAIN_S1 && oneplus_sm8150_machine() &&
+	    of_device_is_compatible(smmu->dev->of_node, "qcom,sm8150-smmu-500") &&
+	    (of_device_is_compatible(dev->of_node, "qcom,sm8150-ufshc") ||
+	     of_device_is_compatible(dev->of_node, "qcom,geni-se-qup"))) {
+		/* Firmware may have used this bank for a prefetching client. */
+		arm_smmu_cb_write(smmu, cbndx, ARM_SMMU_CB_ACTLR, 0);
+		smmu_domain->cfg.flush_leaf_by_asid = true;
+	}
+
 	client_match = qsmmu->data->client_match;
 
 	if (client_match)
@@ -452,10 +544,28 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 static int qcom_smmu_cfg_probe(struct arm_smmu_device *smmu)
 {
 	struct qcom_smmu *qsmmu = to_qcom_smmu(smmu);
+	struct device *dev = smmu->dev;
 	unsigned int last_s2cr;
 	u32 reg;
 	u32 smr;
-	int i;
+	int i, ret;
+
+	if (oneplus_sm8150_machine() &&
+	    of_device_is_compatible(dev->of_node, "qcom,sm8150-smmu-500")) {
+		/* OnePlus firmware uses three levels for 4K apps SMMU page tables. */
+		if (IS_ENABLED(CONFIG_ARM64_4K_PAGES))
+			smmu->va_size = min(smmu->va_size, 39UL);
+
+		if (of_get_available_child_count(dev->of_node)) {
+			ret = oneplus_sm8150_select_tbus(dev->of_node);
+			if (ret)
+				return dev_err_probe(dev, ret, "cannot select TBU routing\n");
+
+			ret = devm_of_platform_populate(dev);
+			if (ret)
+				return dev_err_probe(dev, ret, "cannot register TBUs\n");
+		}
+	}
 
 	/*
 	 * MSM8998 LPASS SMMU reports 13 context banks, but accessing
@@ -609,23 +719,41 @@ static int qcom_sdm845_smmu500_reset(struct arm_smmu_device *smmu)
 	return ret;
 }
 
-static int qcom_adreno_smmu_icc_init(struct arm_smmu_device *smmu)
+static int qcom_smmu_icc_init(struct arm_smmu_device *smmu)
 {
-	struct qcom_smmu *qsmmu = container_of(smmu, struct qcom_smmu, smmu);
+	struct qcom_smmu *qsmmu = to_qcom_smmu(smmu);
+	struct icc_path *tcu;
 	int err;
 
 	qsmmu->icc_path = devm_of_icc_get(smmu->dev, NULL);
-	if (!IS_ERR(qsmmu->icc_path))
-		return 0;
-
-	err = PTR_ERR(qsmmu->icc_path);
-
-	if (err == -ENODEV) {
-		qsmmu->icc_path = NULL;
-		return 0;
+	if (IS_ERR(qsmmu->icc_path)) {
+		err = PTR_ERR(qsmmu->icc_path);
+		if (err == -ENODEV) {
+			qsmmu->icc_path = NULL;
+			return 0;
+		}
+		return dev_err_probe(smmu->dev, err, "failed to get interconnect path\n");
 	}
-	return dev_err_probe(smmu->dev, err,
-			     "failed to get interconnect path\n");
+
+	if (smmu->impl == qsmmu->data->adreno_impl)
+		return 0;
+
+	/* The apps SMMU stays active without runtime PM. */
+	err = icc_set_bw(qsmmu->icc_path, MBps_to_icc(1), MBps_to_icc(1));
+	if (err)
+		return err;
+
+	/* Older DTs only describe the register path. */
+	if (of_count_phandle_with_args(smmu->dev->of_node, "interconnects",
+				       "#interconnect-cells") <= 2)
+		return 0;
+
+	tcu = devm_of_icc_get_by_index(smmu->dev, 1);
+	if (IS_ERR(tcu))
+		return dev_err_probe(smmu->dev, PTR_ERR(tcu), "failed to get system TCU path\n");
+
+	/* Keep page table walks independent of the GPU's runtime PM vote. */
+	return icc_set_bw(tcu, MBps_to_icc(1), MBps_to_icc(1));
 }
 
 static int qcom_adreno_smmu_runtime_resume(struct arm_smmu_device *smmu)
@@ -662,6 +790,7 @@ static const struct arm_smmu_impl qcom_smmu_500_impl = {
 	.def_domain_type = qcom_smmu_def_domain_type,
 	.reset = arm_mmu500_reset,
 	.write_s2cr = qcom_smmu_write_s2cr,
+	.write_sctlr = qcom_smmu_500_write_sctlr,
 	.tlb_sync = qcom_smmu_tlb_sync,
 #ifdef CONFIG_ARM_SMMU_QCOM_DEBUG
 	.context_fault = qcom_smmu_context_fault,
@@ -735,7 +864,10 @@ static struct arm_smmu_device *qcom_smmu_create(struct arm_smmu_device *smmu,
 	qsmmu->smmu.impl = impl;
 	qsmmu->data = data;
 
-	if (data->icc_init && impl == data->adreno_impl) {
+	if (data->icc_init &&
+	    (impl == data->adreno_impl ||
+	     (of_device_is_compatible(np, "qcom,sm8150-smmu-500") &&
+	      of_property_present(np, "interconnects")))) {
 		ret = data->icc_init(&qsmmu->smmu);
 		if (ret)
 			return ERR_PTR(ret);
@@ -783,7 +915,7 @@ static const struct qcom_smmu_match_data qcom_smmu_500_impl0_data = {
 	.adreno_impl = &qcom_adreno_smmu_500_impl,
 	.cfg = &qcom_smmu_impl0_cfg,
 	.client_match = qcom_smmu_actlr_client_of_match,
-	.icc_init = qcom_adreno_smmu_icc_init,
+	.icc_init = qcom_smmu_icc_init,
 };
 
 /*
@@ -816,7 +948,7 @@ static const struct of_device_id __maybe_unused qcom_smmu_impl_of_match[] = {
 	{ .compatible = "qcom,sm8350-smmu-500", .data = &qcom_smmu_500_impl0_data },
 	{ .compatible = "qcom,sm8450-smmu-500", .data = &qcom_smmu_500_impl0_data },
 	{ .compatible = "qcom,smmu-500", .data = &qcom_smmu_500_impl0_data },
-	{ }
+	{ .compatible = "" }
 };
 
 #ifdef CONFIG_ACPI
@@ -827,10 +959,138 @@ static struct acpi_platform_list qcom_acpi_platlist[] = {
 };
 #endif
 
+struct sm8150_tbu {
+	struct icc_path *path;
+	struct clk *clk;
+};
+
+static int qcom_smmu_tbu_runtime_resume(struct device *dev)
+{
+	struct sm8150_tbu *tbu = dev_get_drvdata(dev);
+	int ret;
+
+	if (!tbu)
+		return 0;
+
+	ret = icc_set_bw(tbu->path, 0, MBps_to_icc(1));
+	if (ret)
+		return ret;
+
+	ret = clk_prepare_enable(tbu->clk);
+	if (ret)
+		icc_set_bw(tbu->path, 0, 0);
+	return ret;
+}
+
+static int qcom_smmu_tbu_runtime_suspend(struct device *dev)
+{
+	struct sm8150_tbu *tbu = dev_get_drvdata(dev);
+	int ret;
+
+	if (!tbu)
+		return 0;
+
+	/* Let asynchronous storage discovery finish before dropping boot votes. */
+	if (READ_ONCE(system_state) < SYSTEM_RUNNING) {
+		pm_runtime_mark_last_busy(dev);
+		return -EAGAIN;
+	}
+
+	ret = icc_set_bw(tbu->path, 0, 0);
+	if (ret)
+		return ret;
+
+	clk_disable_unprepare(tbu->clk);
+	return 0;
+}
+
+static const struct dev_pm_ops qcom_smmu_tbu_pm_ops = {
+	RUNTIME_PM_OPS(qcom_smmu_tbu_runtime_suspend, qcom_smmu_tbu_runtime_resume, NULL)
+};
+
+static void qcom_sm8150_tbu_release(void *data)
+{
+	struct device *dev = data;
+	struct sm8150_tbu *tbu = dev_get_drvdata(dev);
+
+	if (!pm_runtime_status_suspended(dev)) {
+		icc_set_bw(tbu->path, 0, 0);
+		clk_disable_unprepare(tbu->clk);
+		pm_runtime_set_suspended(dev);
+	}
+}
+
+static void qcom_sm8150_tbu_put(void *data)
+{
+	pm_runtime_put_noidle(data);
+}
+
+static int qcom_sm8150_tbu_probe(struct device *dev)
+{
+	struct sm8150_tbu *tbu;
+	u32 sid;
+	int ret;
+
+	ret = of_property_read_u32_index(dev->of_node, "qcom,stream-id-range", 1, &sid);
+	if (ret)
+		return ret;
+
+	tbu = devm_kzalloc(dev, sizeof(*tbu), GFP_KERNEL);
+	if (!tbu)
+		return -ENOMEM;
+	tbu->path = devm_of_icc_get(dev, NULL);
+	if (IS_ERR_OR_NULL(tbu->path))
+		return dev_err_probe(dev, PTR_ERR(tbu->path) ?: -ENODEV,
+				     "cannot get TBU path\n");
+	tbu->clk = devm_clk_get_optional(dev, NULL);
+	if (IS_ERR(tbu->clk))
+		return dev_err_probe(dev, PTR_ERR(tbu->clk), "cannot get TBU clock\n");
+	dev_set_drvdata(dev, tbu);
+
+	if (!IS_ENABLED(CONFIG_PM)) {
+		ret = qcom_smmu_tbu_runtime_resume(dev);
+		if (ret)
+			return ret;
+	}
+
+	ret = devm_add_action_or_reset(dev, qcom_sm8150_tbu_release, dev);
+	if (ret)
+		return ret;
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		return ret;
+
+	if (dev->pm_domain) {
+		pm_runtime_set_autosuspend_delay(dev, MSEC_PER_SEC);
+		pm_runtime_use_autosuspend(dev);
+	}
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "cannot power TBU\n");
+	if (dev->pm_domain) {
+		pm_runtime_put_autosuspend(dev);
+	} else {
+		/*
+		 * Always-powered TBUs without a GDSC still answer TCU
+		 * broadcast TLB_SYNC requests. Keep their active-only
+		 * interconnect path voted while the AP is awake.
+		 */
+		ret = devm_add_action_or_reset(dev, qcom_sm8150_tbu_put, dev);
+		if (ret)
+			return ret;
+	}
+	dev_info(dev, "TBU SID %#x active\n", sid);
+	return 0;
+}
+
 static int qcom_smmu_tbu_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	int ret;
+
+	/* SM8150 firmware does not allow halting the PCIe TBU for ATOS. */
+	if (of_device_is_compatible(dev->of_node, "qcom,sm8150-tbu"))
+		return qcom_sm8150_tbu_probe(dev);
 
 	if (IS_ENABLED(CONFIG_ARM_SMMU_QCOM_DEBUG)) {
 		ret = qcom_tbu_probe(pdev);
@@ -849,13 +1109,15 @@ static int qcom_smmu_tbu_probe(struct platform_device *pdev)
 static const struct of_device_id qcom_smmu_tbu_of_match[] = {
 	{ .compatible = "qcom,sc7280-tbu" },
 	{ .compatible = "qcom,sdm845-tbu" },
-	{ }
+	{ .compatible = "qcom,sm8150-tbu" },
+	{ .compatible = "" }
 };
 
 static struct platform_driver qcom_smmu_tbu_driver = {
 	.driver = {
 		.name           = "qcom_tbu",
 		.of_match_table = qcom_smmu_tbu_of_match,
+		.pm = pm_ptr(&qcom_smmu_tbu_pm_ops),
 	},
 	.probe = qcom_smmu_tbu_probe,
 };
@@ -894,7 +1156,7 @@ int __init qcom_smmu_module_init(void)
 	return platform_driver_register(&qcom_smmu_tbu_driver);
 }
 
-void __exit qcom_smmu_module_exit(void)
+void qcom_smmu_module_exit(void)
 {
 	platform_driver_unregister(&qcom_smmu_tbu_driver);
 }

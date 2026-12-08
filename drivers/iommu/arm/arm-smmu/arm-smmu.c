@@ -25,18 +25,23 @@
 #include <linux/err.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iommu-dma.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_iommu.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/pci.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pstore_ram.h>
 #include <linux/ratelimit.h>
 #include <linux/slab.h>
 #include <linux/string_choices.h>
 
 #include <linux/fsl/mc.h>
+#include <linux/oneplus/sm8150.h>
 
 #include "arm-smmu.h"
 #include "../../dma-iommu.h"
@@ -66,6 +71,10 @@ MODULE_PARM_DESC(disable_bypass,
 #define s2cr_init_val (struct arm_smmu_s2cr){				\
 	.type = disable_bypass ? S2CR_TYPE_FAULT : S2CR_TYPE_BYPASS,	\
 }
+
+static bool trace_handoff;
+module_param(trace_handoff, bool, 0444);
+MODULE_PARM_DESC(trace_handoff, "Report inherited OnePlus 7 APPS stream mappings at probe");
 
 static bool using_legacy_binding, using_generic_binding;
 
@@ -110,6 +119,31 @@ static struct arm_smmu_domain *to_smmu_domain(struct iommu_domain *dom)
 
 static struct platform_driver arm_smmu_driver;
 static const struct iommu_ops arm_smmu_ops;
+
+static bool arm_smmu_video_secure_device(struct device *dev)
+{
+	return of_device_is_compatible(dev->of_node,
+				       "qcom,sm8150-venus-secure-context") ||
+	       of_device_is_compatible(dev->of_node, "qcom,sm8150-dpu-protected");
+}
+
+#if IS_ENABLED(CONFIG_ARM_SMMU_QCOM)
+struct arm_smmu_domain *arm_smmu_get_video_domain(struct device *dev)
+{
+	struct iommu_domain *domain;
+
+	if (!dev || !arm_smmu_video_secure_device(dev) || !device_is_bound(dev) ||
+	    !use_dma_iommu(dev))
+		return NULL;
+
+	domain = iommu_get_domain_for_dev(dev);
+	if (!domain || domain->owner != &arm_smmu_ops ||
+	    domain->type != IOMMU_DOMAIN_DMA || domain != iommu_get_dma_domain(dev))
+		return NULL;
+
+	return to_smmu_domain(domain);
+}
+#endif
 
 #ifdef CONFIG_ARM_SMMU_LEGACY_DT_BINDINGS
 static struct device_node *dev_get_dev_node(struct device *dev)
@@ -345,6 +379,16 @@ static void arm_smmu_tlb_add_page_s1(struct iommu_iotlb_gather *gather,
 				     unsigned long iova, size_t granule,
 				     void *cookie)
 {
+	struct arm_smmu_domain *smmu_domain = cookie;
+
+	if (smmu_domain->cfg.flush_leaf_by_asid) {
+		if (gather)
+			iommu_iotlb_gather_add_range(gather, iova, granule);
+		else
+			arm_smmu_tlb_inv_context_s1(cookie);
+		return;
+	}
+
 	arm_smmu_tlb_inv_range_s1(iova, granule, granule, cookie,
 				  ARM_SMMU_CB_S1_TLBIVAL);
 }
@@ -467,6 +511,10 @@ static irqreturn_t arm_smmu_context_fault(int irq, void *dev)
 	if (!(cfi.fsr & ARM_SMMU_CB_FSR_FAULT))
 		return IRQ_NONE;
 
+	if (oneplus_sm8150_machine())
+		ramoops_boot_progress("SMMU fault cb=%d sid=%#x iova=%#lx fsr=%#x fsynr=%#x\n",
+				      idx, cfi.cbfrsynra, cfi.iova, cfi.fsr, cfi.fsynr);
+
 	ret = report_iommu_fault(&smmu_domain->domain, NULL, cfi.iova,
 		cfi.fsynr & ARM_SMMU_CB_FSYNR0_WNR ? IOMMU_FAULT_WRITE : IOMMU_FAULT_READ);
 
@@ -497,6 +545,10 @@ static irqreturn_t arm_smmu_global_fault(int irq, void *dev)
 
 	if (!gfsr)
 		return IRQ_NONE;
+
+	if (oneplus_sm8150_machine())
+		ramoops_boot_progress("SMMU global fault fsr=%#x syn=%#x/%#x/%#x\n",
+				      gfsr, gfsynr0, gfsynr1, gfsynr2);
 
 	if (__ratelimit(&rs)) {
 		if (IS_ENABLED(CONFIG_ARM_SMMU_DISABLE_BYPASS_BY_DEFAULT) &&
@@ -686,8 +738,11 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 	irqreturn_t (*context_fault)(int irq, void *dev);
 
 	mutex_lock(&smmu_domain->init_mutex);
-	if (smmu_domain->smmu)
+	if (smmu_domain->smmu) {
+		if (arm_smmu_video_secure_device(dev) || smmu_domain->video_pgtable)
+			ret = qcom_video_domain_matches(smmu_domain, dev) ? 0 : -EINVAL;
 		goto out_unlock;
+	}
 
 	/*
 	 * Mapping the requested stage onto what we support is surprisingly
@@ -822,6 +877,12 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 	if (smmu_domain->pgtbl_quirks)
 		pgtbl_cfg.quirks |= smmu_domain->pgtbl_quirks;
 
+	if (arm_smmu_video_secure_device(dev)) {
+		ret = qcom_video_domain_init(smmu_domain, &pgtbl_cfg, dev);
+		if (ret)
+			goto out_clear_smmu;
+	}
+
 	pgtbl_ops = alloc_io_pgtable_ops(fmt, &pgtbl_cfg, smmu_domain);
 	if (!pgtbl_ops) {
 		ret = -ENOMEM;
@@ -831,11 +892,13 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 	/* Update the domain's page sizes to reflect the page table format */
 	domain->pgsize_bitmap = pgtbl_cfg.pgsize_bitmap;
 
-	if (pgtbl_cfg.quirks & IO_PGTABLE_QUIRK_ARM_TTBR1) {
-		domain->geometry.aperture_start = ~0UL << ias;
-		domain->geometry.aperture_end = ~0UL;
-	} else {
-		domain->geometry.aperture_end = (1UL << ias) - 1;
+	if (!smmu_domain->video_pgtable) {
+		if (pgtbl_cfg.quirks & IO_PGTABLE_QUIRK_ARM_TTBR1) {
+			domain->geometry.aperture_start = ~0UL << ias;
+			domain->geometry.aperture_end = ~0UL;
+		} else {
+			domain->geometry.aperture_end = (1UL << ias) - 1;
+		}
 	}
 
 	domain->geometry.force_aperture = true;
@@ -875,6 +938,7 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 	return 0;
 
 out_clear_smmu:
+	qcom_video_domain_free(smmu_domain);
 	__arm_smmu_free_bitmap(smmu->context_map, cfg->cbndx);
 	smmu_domain->smmu = NULL;
 out_unlock:
@@ -882,35 +946,61 @@ out_unlock:
 	return ret;
 }
 
-static void arm_smmu_destroy_domain_context(struct arm_smmu_domain *smmu_domain)
+static bool arm_smmu_destroy_domain_context(struct arm_smmu_domain *smmu_domain)
 {
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
 	struct arm_smmu_cfg *cfg = &smmu_domain->cfg;
+	struct io_pgtable_ops *ops = smmu_domain->pgtbl_ops;
 	int ret, irq;
 
 	if (!smmu)
-		return;
+		return true;
 
 	ret = arm_smmu_rpm_get(smmu);
-	if (ret < 0)
-		return;
 
-	/*
-	 * Disable the context bank and free the page tables before freeing
-	 * it.
-	 */
+	mutex_lock(&smmu->stream_map_mutex);
 	smmu->cbs[cfg->cbndx].cfg = NULL;
-	arm_smmu_write_context_bank(smmu, cfg->cbndx);
+	if (ret >= 0) {
+		arm_smmu_write_context_bank(smmu, cfg->cbndx);
+	} else {
+		int i;
+
+		/* Prevent runtime resume from restoring a stale stream mapping. */
+		for (i = 0; i < smmu->num_mapping_groups; i++) {
+			struct arm_smmu_s2cr *s2cr = &smmu->s2crs[i];
+
+			if (s2cr->type == S2CR_TYPE_TRANS && s2cr->cbndx == cfg->cbndx) {
+				s2cr->type = S2CR_TYPE_FAULT;
+				s2cr->cbndx = 0;
+			}
+		}
+	}
+	mutex_unlock(&smmu->stream_map_mutex);
 
 	if (cfg->irptndx != ARM_SMMU_INVALID_IRPTNDX) {
 		irq = smmu->irqs[cfg->irptndx];
 		devm_free_irq(smmu->dev, irq, smmu_domain);
 	}
 
-	free_io_pgtable_ops(smmu_domain->pgtbl_ops);
+	if (ret < 0) {
+		/* Resume disables the bank and invalidates the TLB before reuse. */
+		if (!pm_runtime_suspended(smmu->dev)) {
+			dev_err(smmu->dev, "retaining unavailable context bank %u\n", cfg->cbndx);
+			return false;
+		}
+
+		if (ops)
+			io_pgtable_ops_to_pgtable(ops)->cfg.tlb = NULL;
+	}
+
+	free_io_pgtable_ops(ops);
+	qcom_video_domain_free(smmu_domain);
 	__arm_smmu_free_bitmap(smmu->context_map, cfg->cbndx);
 
-	arm_smmu_rpm_put(smmu);
+	if (ret >= 0)
+		arm_smmu_rpm_put(smmu);
+
+	return true;
 }
 
 static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
@@ -918,12 +1008,8 @@ static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
 	struct arm_smmu_domain *smmu_domain;
 	struct arm_smmu_master_cfg *cfg = dev_iommu_priv_get(dev);
 	struct arm_smmu_device *smmu = cfg->smmu;
+	int ret;
 
-	/*
-	 * Allocate the domain and initialise some of its data structures.
-	 * We can't really do anything meaningful until we've added a
-	 * master.
-	 */
 	smmu_domain = kzalloc_obj(*smmu_domain);
 	if (!smmu_domain)
 		return NULL;
@@ -932,7 +1018,24 @@ static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
 	spin_lock_init(&smmu_domain->cb_lock);
 	smmu_domain->domain.pgsize_bitmap = smmu->pgsize_bitmap;
 
+	/* The IPA SRAM mapping must be in place before its streams switch. */
+	if (of_device_is_compatible(dev->of_node, "qcom,sm8150-ipa") &&
+	    oneplus_sm8150_machine()) {
+		ret = arm_smmu_rpm_get(smmu);
+		if (ret < 0)
+			goto err_free;
+
+		ret = arm_smmu_init_domain_context(smmu_domain, smmu, dev);
+		arm_smmu_rpm_put(smmu);
+		if (ret)
+			goto err_free;
+	}
+
 	return &smmu_domain->domain;
+
+err_free:
+	kfree(smmu_domain);
+	return ERR_PTR(ret);
 }
 
 static void arm_smmu_domain_free(struct iommu_domain *domain)
@@ -943,8 +1046,8 @@ static void arm_smmu_domain_free(struct iommu_domain *domain)
 	 * Free the domain resources. We assume that all devices have
 	 * already been detached.
 	 */
-	arm_smmu_destroy_domain_context(smmu_domain);
-	kfree(smmu_domain);
+	if (arm_smmu_destroy_domain_context(smmu_domain))
+		kfree(smmu_domain);
 }
 
 static void arm_smmu_write_smr(struct arm_smmu_device *smmu, int idx)
@@ -980,8 +1083,10 @@ static void arm_smmu_write_s2cr(struct arm_smmu_device *smmu, int idx)
 
 static void arm_smmu_write_sme(struct arm_smmu_device *smmu, int idx)
 {
+	if (smmu->smrs && !smmu->smrs[idx].valid)
+		arm_smmu_write_smr(smmu, idx);
 	arm_smmu_write_s2cr(smmu, idx);
-	if (smmu->smrs)
+	if (smmu->smrs && smmu->smrs[idx].valid)
 		arm_smmu_write_smr(smmu, idx);
 }
 
@@ -1107,6 +1212,8 @@ static int arm_smmu_master_alloc_smes(struct device *dev)
 			smrs[idx].id = sid;
 			smrs[idx].mask = mask;
 			smrs[idx].valid = true;
+			if (arm_smmu_video_secure_device(dev))
+				smmu->s2crs[idx].type = S2CR_TYPE_FAULT;
 		}
 		smmu->s2crs[idx].count++;
 		cfg->smendx[i] = (s16)idx;
@@ -1151,6 +1258,7 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
 	struct arm_smmu_s2cr *s2cr = smmu->s2crs;
 	int i, idx;
 
+	mutex_lock(&smmu->stream_map_mutex);
 	for_each_cfg_sme(cfg, fwspec, i, idx) {
 		if (type == s2cr[idx].type && cbndx == s2cr[idx].cbndx)
 			continue;
@@ -1160,6 +1268,71 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
 		s2cr[idx].cbndx = cbndx;
 		arm_smmu_write_s2cr(smmu, idx);
 	}
+	mutex_unlock(&smmu->stream_map_mutex);
+}
+
+static int arm_smmu_map_unmanaged_direct_regions(struct iommu_domain *domain,
+						 struct device *dev)
+{
+	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
+	struct io_pgtable_ops *ops = smmu_domain->pgtbl_ops;
+	struct iommu_resv_region *entry;
+	LIST_HEAD(resv_regions);
+	size_t pgsize;
+	bool mapped_any = false;
+	int ret = 0;
+
+	if (domain->type != IOMMU_DOMAIN_UNMANAGED || !ops || !dev->of_node ||
+	    !domain->pgsize_bitmap)
+		return 0;
+
+	pgsize = BIT(__ffs(domain->pgsize_bitmap));
+	of_iommu_get_resv_regions(dev, &resv_regions);
+
+	list_for_each_entry(entry, &resv_regions, list) {
+		phys_addr_t paddr, end;
+
+		if (entry->type != IOMMU_RESV_DIRECT &&
+		    entry->type != IOMMU_RESV_DIRECT_RELAXABLE)
+			continue;
+
+		paddr = ALIGN_DOWN(entry->start, pgsize);
+		end = ALIGN(entry->start + entry->length, pgsize);
+
+		while (paddr < end) {
+			size_t max_run = min_t(size_t, (end - paddr) / pgsize, 512UL);
+			size_t run = 0;
+			size_t mapped = 0;
+
+			if (ops->iova_to_phys(ops, paddr)) {
+				paddr += pgsize;
+				continue;
+			}
+
+			while (run < max_run &&
+			       !ops->iova_to_phys(ops, paddr + run * pgsize))
+				run++;
+
+			ret = ops->map_pages(ops, paddr, paddr, pgsize, run,
+					     entry->prot, GFP_KERNEL, &mapped);
+			if (ret)
+				goto out_put;
+			if (!mapped) {
+				ret = -EINVAL;
+				goto out_put;
+			}
+
+			mapped_any = true;
+			paddr += mapped;
+		}
+	}
+
+	if (mapped_any && smmu_domain->flush_ops)
+		smmu_domain->flush_ops->tlb_flush_all(smmu_domain);
+
+out_put:
+	iommu_put_resv_regions(dev, &resv_regions);
+	return ret;
 }
 
 static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev,
@@ -1202,9 +1375,16 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev,
 		goto rpm_put;
 	}
 
+	ret = arm_smmu_map_unmanaged_direct_regions(domain, dev);
+	if (ret)
+		goto rpm_put;
+
 	/* Looks ok, so add the device to the domain */
 	arm_smmu_master_install_s2crs(cfg, S2CR_TYPE_TRANS,
 				      smmu_domain->cfg.cbndx, fwspec);
+	if (IS_BUILTIN(CONFIG_ARM_SMMU) && system_state < SYSTEM_RUNNING)
+		ramoops_boot_trace("SMMU %s page=%#x %s\n", dev_name(smmu->dev),
+				   ARM_SMMU_CB(smmu, smmu_domain->cfg.cbndx), dev_name(dev));
 rpm_put:
 	arm_smmu_rpm_put(smmu);
 	return ret;
@@ -1235,6 +1415,9 @@ static int arm_smmu_attach_dev_identity(struct iommu_domain *domain,
 					struct device *dev,
 					struct iommu_domain *old)
 {
+	if (arm_smmu_video_secure_device(dev))
+		return -EPERM;
+
 	return arm_smmu_attach_dev_type(dev, S2CR_TYPE_BYPASS);
 }
 
@@ -1274,7 +1457,10 @@ static int arm_smmu_map_pages(struct iommu_domain *domain, unsigned long iova,
 	if (!ops)
 		return -ENODEV;
 
-	arm_smmu_rpm_get(smmu);
+	ret = arm_smmu_rpm_get(smmu);
+	if (ret < 0)
+		return ret;
+
 	ret = ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot, gfp, mapped);
 	arm_smmu_rpm_put(smmu);
 
@@ -1292,7 +1478,9 @@ static size_t arm_smmu_unmap_pages(struct iommu_domain *domain, unsigned long io
 	if (!ops)
 		return 0;
 
-	arm_smmu_rpm_get(smmu);
+	if (arm_smmu_rpm_get(smmu) < 0)
+		return 0;
+
 	ret = ops->unmap_pages(ops, iova, pgsize, pgcount, iotlb_gather);
 	arm_smmu_rpm_put(smmu);
 
@@ -1304,11 +1492,11 @@ static void arm_smmu_flush_iotlb_all(struct iommu_domain *domain)
 	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
 
-	if (smmu_domain->flush_ops) {
-		arm_smmu_rpm_get(smmu);
-		smmu_domain->flush_ops->tlb_flush_all(smmu_domain);
-		arm_smmu_rpm_put(smmu);
-	}
+	if (!smmu_domain->flush_ops || arm_smmu_rpm_get(smmu) < 0)
+		return;
+
+	smmu_domain->flush_ops->tlb_flush_all(smmu_domain);
+	arm_smmu_rpm_put(smmu);
 }
 
 static void arm_smmu_iotlb_sync(struct iommu_domain *domain,
@@ -1317,12 +1505,13 @@ static void arm_smmu_iotlb_sync(struct iommu_domain *domain,
 	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
 
-	if (!smmu)
+	if (!smmu || arm_smmu_rpm_get(smmu) < 0)
 		return;
 
-	arm_smmu_rpm_get(smmu);
-	if (smmu->version == ARM_SMMU_V2 ||
-	    smmu_domain->stage == ARM_SMMU_DOMAIN_S1)
+	if (smmu_domain->cfg.flush_leaf_by_asid)
+		arm_smmu_tlb_inv_context_s1(smmu_domain);
+	else if (smmu->version == ARM_SMMU_V2 ||
+		 smmu_domain->stage == ARM_SMMU_DOMAIN_S1)
 		arm_smmu_tlb_sync_context(smmu_domain);
 	else
 		arm_smmu_tlb_sync_global(smmu);
@@ -1606,6 +1795,9 @@ static void arm_smmu_get_resv_regions(struct device *dev,
 	struct iommu_resv_region *region;
 	int prot = IOMMU_WRITE | IOMMU_NOEXEC | IOMMU_MMIO;
 
+	if (arm_smmu_video_secure_device(dev))
+		return;
+
 	region = iommu_alloc_resv_region(MSI_IOVA_BASE, MSI_IOVA_LENGTH,
 					 prot, IOMMU_RESV_SW_MSI, GFP_KERNEL);
 	if (!region)
@@ -1614,12 +1806,32 @@ static void arm_smmu_get_resv_regions(struct device *dev,
 	list_add_tail(&region->list, head);
 
 	iommu_dma_get_resv_regions(dev, head);
+
+	/* The IPA streams share a domain. Keep the adjacent TSENS pages out. */
+	if (oneplus_sm8150_ipa_has_counter(dev->of_node)) {
+		prot = IOMMU_READ | IOMMU_NOEXEC | IOMMU_MMIO;
+		region = iommu_alloc_resv_region(ONEPLUS_SM8150_IPA_COUNTER,
+						 ONEPLUS_SM8150_IPA_COUNTER_SIZE,
+						 prot, IOMMU_RESV_DIRECT, GFP_KERNEL);
+		if (region)
+			list_add_tail(&region->list, head);
+	}
 }
 
 static int arm_smmu_def_domain_type(struct device *dev)
 {
 	struct arm_smmu_master_cfg *cfg = dev_iommu_priv_get(dev);
 	const struct arm_smmu_impl *impl = cfg->smmu->impl;
+
+	if (arm_smmu_video_secure_device(dev))
+		return IOMMU_DOMAIN_DMA;
+
+	/* The stock OnePlus SM8150 WLAN binding uses physical DMA addresses. */
+	if (oneplus_op7_pro_machine() &&
+	    of_device_is_compatible(dev->of_node, "qcom,sm8150-icnss") &&
+	    of_property_read_bool(dev->of_node, "qcom,smmu-s1-bypass") &&
+	    !of_property_present(dev->of_node, "qcom,ipa"))
+		return IOMMU_DOMAIN_IDENTITY;
 
 	if (using_legacy_binding)
 		return IOMMU_DOMAIN_IDENTITY;
@@ -1665,17 +1877,22 @@ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
 	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sGFSR, reg);
 
 	/*
+	 * Write context banks before stream mapping groups so QHEE sees a
+	 * valid Stage-1 CBAR before programming secure SMRs on resume.
+	 */
+	mutex_lock(&smmu->stream_map_mutex);
+	for (i = 0; i < smmu->num_context_banks; ++i) {
+		arm_smmu_write_context_bank(smmu, i);
+		arm_smmu_cb_write(smmu, i, ARM_SMMU_CB_FSR, ARM_SMMU_CB_FSR_FAULT);
+	}
+
+	/*
 	 * Reset stream mapping groups: Initial values mark all SMRn as
 	 * invalid and all S2CRn as bypass unless overridden.
 	 */
 	for (i = 0; i < smmu->num_mapping_groups; ++i)
 		arm_smmu_write_sme(smmu, i);
-
-	/* Make sure all context banks are disabled and clear CB_FSR  */
-	for (i = 0; i < smmu->num_context_banks; ++i) {
-		arm_smmu_write_context_bank(smmu, i);
-		arm_smmu_cb_write(smmu, i, ARM_SMMU_CB_FSR, ARM_SMMU_CB_FSR_FAULT);
-	}
+	mutex_unlock(&smmu->stream_map_mutex);
 
 	/* Invalidate the TLB, just in case */
 	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_TLBIALLH, QCOM_DUMMY_VAL);
@@ -1734,6 +1951,48 @@ static int arm_smmu_id_size_to_bits(int size)
 	default:
 		return 48;
 	}
+}
+
+static void arm_smmu_log_oneplus_streams(struct arm_smmu_device *smmu, const char *phase)
+{
+	struct device_node *np = smmu->dev->of_node;
+	unsigned int i, groups, hits = 0;
+
+	if (!trace_handoff || !smmu->smrs || !oneplus_sm8150_machine() ||
+	    !of_device_is_compatible(np, "qcom,sm8150-smmu-500") ||
+	    of_device_is_compatible(np, "qcom,adreno-smmu"))
+		return;
+
+	/* Follow the SMR validity convention used by qcom_smmu_cfg_probe(). */
+	if (smmu->features & ARM_SMMU_FEAT_EXIDS) {
+		dev_info(smmu->dev, "%s skipping extended stream IDs\n", phase);
+		return;
+	}
+
+	/* Stay within the architected groups, as in qcom_smmu_cfg_probe(). */
+	groups = min(smmu->num_mapping_groups, 128U);
+	for (i = 0; i < groups; i++) {
+		u32 smr, s2cr, sid, mask, type, cb;
+		bool wlan;
+
+		smr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(i));
+		if (!(smr & ARM_SMMU_SMR_VALID))
+			continue;
+		s2cr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(i));
+		smr &= ~ARM_SMMU_SMR_VALID;
+
+		sid = FIELD_GET(ARM_SMMU_SMR_ID, smr);
+		mask = FIELD_GET(ARM_SMMU_SMR_MASK, smr);
+		type = FIELD_GET(ARM_SMMU_S2CR_TYPE, s2cr);
+		cb = FIELD_GET(ARM_SMMU_S2CR_CBNDX, s2cr);
+		/* ICNSS uses stream IDs 0x640 and 0x641. */
+		wlan = !((sid ^ 0x640) & ~(mask | 1));
+		hits += wlan;
+		dev_info(smmu->dev, "%s SMR%u sid=%#x mask=%#x type=%u cb=%u wlan=%u\n",
+			 phase, i, sid, mask, type, cb, wlan);
+	}
+	dev_info(smmu->dev, "%s groups=%u/%u wlan_hits=%u\n",
+		 phase, groups, smmu->num_mapping_groups, hits);
 }
 
 static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
@@ -1905,6 +2164,7 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 	}
 
 	if (smmu->impl && smmu->impl->cfg_probe) {
+		arm_smmu_log_oneplus_streams(smmu, "handoff");
 		ret = smmu->impl->cfg_probe(smmu);
 		if (ret)
 			return ret;
@@ -1960,7 +2220,7 @@ static const struct of_device_id arm_smmu_of_match[] = {
 	{ .compatible = "cavium,smmu-v2", .data = &cavium_smmuv2 },
 	{ .compatible = "nvidia,smmu-500", .data = &arm_mmu500 },
 	{ .compatible = "qcom,smmu-v2", .data = &qcom_smmuv2 },
-	{ },
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, arm_smmu_of_match);
 
@@ -2236,6 +2496,7 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	arm_smmu_rmr_install_bypass_smr(smmu);
 
 	arm_smmu_device_reset(smmu);
+	arm_smmu_log_oneplus_streams(smmu, "post-reset");
 	arm_smmu_test_smr_masks(smmu);
 
 	err = iommu_device_sysfs_add(&smmu->iommu, smmu->dev, NULL,
@@ -2281,10 +2542,10 @@ static void arm_smmu_device_shutdown(struct platform_device *pdev)
 	if (!bitmap_empty(smmu->context_map, ARM_SMMU_MAX_CBS))
 		dev_notice(&pdev->dev, "disabling translation\n");
 
-	arm_smmu_rpm_get(smmu);
-	/* Turn the thing off */
-	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sCR0, ARM_SMMU_sCR0_CLIENTPD);
-	arm_smmu_rpm_put(smmu);
+	if (arm_smmu_rpm_get(smmu) >= 0) {
+		arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sCR0, ARM_SMMU_sCR0_CLIENTPD);
+		arm_smmu_rpm_put(smmu);
+	}
 
 	if (pm_runtime_enabled(smmu->dev)) {
 		pm_runtime_force_suspend(smmu->dev);
@@ -2404,13 +2665,14 @@ static int __init arm_smmu_init(void)
 {
 	int ret;
 
-	ret = platform_driver_register(&arm_smmu_driver);
+	/* An implementation may populate its child devices during probe. */
+	ret = arm_smmu_impl_module_init();
 	if (ret)
 		return ret;
 
-	ret = arm_smmu_impl_module_init();
+	ret = platform_driver_register(&arm_smmu_driver);
 	if (ret)
-		platform_driver_unregister(&arm_smmu_driver);
+		arm_smmu_impl_module_exit();
 
 	return ret;
 }
@@ -2418,8 +2680,8 @@ module_init(arm_smmu_init);
 
 static void __exit arm_smmu_exit(void)
 {
-	arm_smmu_impl_module_exit();
 	platform_driver_unregister(&arm_smmu_driver);
+	arm_smmu_impl_module_exit();
 }
 module_exit(arm_smmu_exit);
 
