@@ -796,6 +796,7 @@ static void *vb2_dc_attach_dmabuf(struct vb2_buffer *vb, struct device *dev,
 
 	buf->dma_dir = vb->vb2_queue->dma_dir;
 	buf->size = size;
+	dba->dma_map_attrs |= vb->vb2_queue->dma_attrs & DMA_ATTR_IOMMU_USE_UPSTREAM_HINT;
 	buf->db_attach = dba;
 
 	return buf;

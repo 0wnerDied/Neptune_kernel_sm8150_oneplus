@@ -204,6 +204,8 @@ int venus_helper_alloc_dpb_bufs(struct venus_inst *inst)
 		buf->size = dpb_size;
 		buf->attrs = DMA_ATTR_WRITE_COMBINE |
 			     DMA_ATTR_NO_KERNEL_MAPPING;
+		if (core->iris1_llcc[0])
+			buf->attrs |= DMA_ATTR_IOMMU_USE_UPSTREAM_HINT;
 		buf->va = dma_alloc_attrs(dev, buf->size, &buf->da, GFP_KERNEL,
 					  buf->attrs);
 		if (!buf->va) {
@@ -260,6 +262,8 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
 		buf->size = bufreq.size;
 		buf->attrs = DMA_ATTR_WRITE_COMBINE |
 			     DMA_ATTR_NO_KERNEL_MAPPING;
+		if (core->iris1_llcc[0])
+			buf->attrs |= DMA_ATTR_IOMMU_USE_UPSTREAM_HINT;
 		buf->va = dma_alloc_attrs(dev, buf->size, &buf->da, GFP_KERNEL,
 					  buf->attrs);
 		if (!buf->va) {

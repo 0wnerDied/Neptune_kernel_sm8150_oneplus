@@ -21,9 +21,6 @@
 #define IOMMU_SYS_CACHE_NWA	(0)
 #endif
 
-/* Use upstream device's bus attribute */
-#define IOMMU_USE_UPSTREAM_HINT	(IOMMU_SYS_CACHE)
-
 /* Use upstream device's bus attribute with no write-allocate cache policy */
 #define IOMMU_USE_LLC_NWA	(IOMMU_SYS_CACHE_NWA)
 

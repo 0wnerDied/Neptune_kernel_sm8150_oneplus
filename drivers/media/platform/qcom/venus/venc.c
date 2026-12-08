@@ -1491,6 +1491,10 @@ static int m2m_queue_init(void *priv, struct vb2_queue *src_vq,
 	src_vq->lock = &inst->ctx_q_lock;
 	if (IS_V1(inst->core) || IS_IRIS1(inst->core))
 		src_vq->bidirectional = 1;
+	if (inst->core->iris1_llcc[0]) {
+		src_vq->dma_attrs |= DMA_ATTR_IOMMU_USE_UPSTREAM_HINT;
+		src_vq->non_coherent_mem = 1;
+	}
 	ret = vb2_queue_init(src_vq);
 	if (ret)
 		return ret;
@@ -1508,6 +1512,10 @@ static int m2m_queue_init(void *priv, struct vb2_queue *src_vq,
 	dst_vq->lock = &inst->ctx_q_lock;
 	if (IS_IRIS1(inst->core))
 		dst_vq->bidirectional = 1;
+	if (inst->core->iris1_llcc[0]) {
+		dst_vq->dma_attrs |= DMA_ATTR_IOMMU_USE_UPSTREAM_HINT;
+		dst_vq->non_coherent_mem = 1;
+	}
 	return vb2_queue_init(dst_vq);
 }
 
