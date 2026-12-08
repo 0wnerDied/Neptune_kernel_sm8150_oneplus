@@ -5,6 +5,7 @@
 #include <linux/bitmap.h>
 #include <linux/compat.h>
 #include <linux/iommu.h>
+#include <linux/list.h>
 #include <linux/module.h>
 #include <linux/pid.h>
 #include <linux/random.h>
@@ -25,6 +26,7 @@
 #define CAM_CRM_MAX_EVENTS	30
 #define CAM_CRM_MAX_HANDLES	CAM_REQ_MGR_MAX_DEVICES
 #define CAM_CRM_MAX_LINKS	4
+#define CAM_CRM_MAX_REQUESTS	48
 #define CAM_CRM_HANDLE_SLOT	GENMASK(7, 0)
 #define CAM_CRM_HANDLE_TYPE	GENMASK(11, 8)
 #define CAM_CRM_HANDLE_RANDOM	16
@@ -38,14 +40,28 @@ struct camss_camx_handle {
 	s32 session;
 };
 
+struct camss_camx_request {
+	struct list_head node;
+	struct camx_ife_frame *frame;
+	u64 id;
+	bool scheduled;
+};
+
 struct camss_camx_link {
 	struct camss_camx_handle handle;
+	struct list_head requests;
+	unsigned int num_requests;
 	unsigned int num_devices;
+	u64 last_armed;
+	bool paused;
 	struct camss_camx_handle *devices[];
 };
 
 static_assert(sizeof(struct cam_req_mgr_link_info) == 524);
 static_assert(sizeof(struct cam_req_mgr_unlink_info) == 8);
+static_assert(sizeof(struct cam_req_mgr_sched_request) == 24);
+static_assert(sizeof(struct cam_req_mgr_link_control) == 24);
+static_assert(sizeof(struct cam_req_mgr_frame_event) == 40);
 
 static s32 camss_camx_add_handle(struct camss_camx_file *ctx,
 				 struct camss_camx_handle *entry)
@@ -102,11 +118,25 @@ bool camss_camx_handle_is_live(struct camss_camx_file *ctx, s32 handle,
 	return entry && entry->type == type;
 }
 
+static void camss_camx_discard_pending(struct camss_camx_link *link)
+{
+	struct camss_camx_request *req, *tmp;
+
+	list_for_each_entry_safe(req, tmp, &link->requests, node) {
+		if (req->frame)
+			camss_camx_ife_discard_request(req->frame);
+		list_del(&req->node);
+		kfree(req);
+	}
+	link->num_requests = 0;
+}
+
 static void camss_camx_drop_link(struct camss_camx_file *ctx,
 				 struct camss_camx_link *link)
 {
 	unsigned int i;
 
+	camss_camx_discard_pending(link);
 	for (i = 0; i < link->num_devices; i++)
 		link->devices[i]->link = NULL;
 	xa_erase(&ctx->handles, link->handle.id & CAM_CRM_HANDLE_SLOT);
@@ -210,6 +240,7 @@ static int camss_camx_create_link(struct camss_camx_file *ctx, void __user *arg,
 	link->handle.type = CAMX_LINK_HANDLE;
 	link->handle.session = info.session_hdl;
 	link->num_devices = info.num_devices;
+	INIT_LIST_HEAD(&link->requests);
 
 	for (i = 0; i < info.num_devices; i++) {
 		entry = camss_camx_find_handle(ctx, info.dev_hdls[i]);
@@ -257,6 +288,187 @@ static int camss_camx_unlink(struct camss_camx_file *ctx, void __user *arg, u32 
 
 	camss_camx_drop_link(ctx, link);
 	return 0;
+}
+
+static struct camss_camx_link *camss_camx_device_link(struct camss_camx *camx, s32 device)
+{
+	struct camss_camx_handle *entry;
+
+	lockdep_assert_held(&camx->lock);
+	if (!camx->owner)
+		return NULL;
+	entry = camss_camx_find_handle(camx->owner, device);
+
+	return entry && entry->type == CAMX_DEVICE_HANDLE ? entry->link : NULL;
+}
+
+static struct camss_camx_request *
+camss_camx_get_request(struct camss_camx_link *link, u64 request_id)
+{
+	struct list_head *before = &link->requests;
+	struct camss_camx_request *req;
+
+	if (!request_id || request_id > S64_MAX)
+		return ERR_PTR(-EINVAL);
+	if (request_id <= link->last_armed)
+		return ERR_PTR(-ESTALE);
+	list_for_each_entry(req, &link->requests, node) {
+		if (request_id == req->id)
+			return req;
+		if (request_id < req->id) {
+			before = &req->node;
+			break;
+		}
+	}
+	if (link->num_requests == CAM_CRM_MAX_REQUESTS)
+		return ERR_PTR(-ENOSPC);
+	req = kzalloc_obj(*req, GFP_KERNEL_ACCOUNT);
+	if (!req)
+		return ERR_PTR(-ENOMEM);
+	req->id = request_id;
+	list_add_tail(&req->node, before);
+	link->num_requests++;
+
+	return req;
+}
+
+void camss_camx_arm_pending(struct camss_camx *camx, s32 device)
+{
+	struct camss_camx_link *link = camss_camx_device_link(camx, device);
+	struct camss_camx_request *req, *tmp;
+
+	if (!link || link->paused || camx->ife.device != device)
+		return;
+	list_for_each_entry_safe(req, tmp, &link->requests, node) {
+		int ret;
+
+		if (!req->scheduled || !req->frame)
+			break;
+		ret = camss_camx_ife_arm_request(camx, req->frame);
+		if (ret == -EAGAIN)
+			break;
+		if (ret)
+			camss_camx_ife_discard_request(req->frame);
+		else
+			link->last_armed = req->id;
+		list_del(&req->node);
+		link->num_requests--;
+		kfree(req);
+	}
+}
+
+void camss_camx_cancel_pending(struct camss_camx *camx, s32 device)
+{
+	struct camss_camx_link *link = camss_camx_device_link(camx, device);
+
+	if (link) {
+		camss_camx_discard_pending(link);
+		link->last_armed = 0;
+	}
+}
+
+int camss_camx_stage_ife_request(struct camss_camx *camx, s32 device,
+				 u64 request_id, struct camx_ife_frame *frame)
+{
+	struct camss_camx_link *link = camss_camx_device_link(camx, device);
+	struct camss_camx_request *req;
+
+	if (!link || camx->ife.device != device)
+		return -ENOLINK;
+	req = camss_camx_get_request(link, request_id);
+	if (IS_ERR(req))
+		return PTR_ERR(req);
+	if (req->frame)
+		return -EALREADY;
+	req->frame = frame;
+	camss_camx_arm_pending(camx, device);
+
+	return 0;
+}
+
+static int camss_camx_schedule(struct camss_camx *camx, void __user *arg, u32 size)
+{
+	struct cam_req_mgr_sched_request info;
+	struct camss_camx_request *req;
+	struct camss_camx_link *link;
+
+	if (size != sizeof(info))
+		return -EINVAL;
+	if (copy_from_user(&info, arg, sizeof(info)))
+		return -EFAULT;
+	if (info.req_id <= 0 || info.bubble_enable < 0 || info.bubble_enable > 1)
+		return -EINVAL;
+	if (info.sync_mode)
+		return -EOPNOTSUPP;
+	link = camss_camx_find_link(camx->owner, info.session_hdl, info.link_hdl);
+	if (!link)
+		return -ENOENT;
+	if (camss_camx_device_link(camx, camx->ife.device) != link)
+		return -ENOLINK;
+
+	req = camss_camx_get_request(link, info.req_id);
+	if (IS_ERR(req))
+		return PTR_ERR(req);
+	if (req->scheduled)
+		return -EALREADY;
+	/* shortcut: report native fence errors until hardware bubble replay is wired. */
+	req->scheduled = true;
+	camss_camx_arm_pending(camx, camx->ife.device);
+
+	return 0;
+}
+
+static int camss_camx_control_links(struct camss_camx *camx, void __user *arg, u32 size)
+{
+	struct camss_camx_link *links[CAM_REQ_MGR_MAX_CONTROL_LINKS];
+	struct cam_req_mgr_link_control info;
+	int i;
+
+	if (size != sizeof(info))
+		return -EINVAL;
+	if (copy_from_user(&info, arg, sizeof(info)))
+		return -EFAULT;
+	if (info.reserved || info.num_links <= 0 ||
+	    info.num_links > CAM_REQ_MGR_MAX_CONTROL_LINKS ||
+	    (info.ops != CAM_REQ_MGR_LINK_ACTIVATE && info.ops != CAM_REQ_MGR_LINK_DEACTIVATE))
+		return -EINVAL;
+
+	for (i = 0; i < info.num_links; i++) {
+		links[i] = camss_camx_find_link(camx->owner, info.session_hdl, info.link_hdls[i]);
+		if (!links[i])
+			return -ENOENT;
+	}
+	for (i = 0; i < info.num_links; i++)
+		links[i]->paused = info.ops == CAM_REQ_MGR_LINK_DEACTIVATE;
+	camss_camx_arm_pending(camx, camx->ife.device);
+
+	return 0;
+}
+
+void camss_camx_request_sof(struct camss_camx *camx, s32 device, u64 request_id,
+			   u32 frame_id, u64 qtimer_ns, u64 boot_ns)
+{
+	struct camss_camx_link *link = camss_camx_device_link(camx, device);
+	struct v4l2_event event = {
+		.id = V4L_EVENT_CAM_REQ_MGR_SOF,
+		.type = V4L_EVENT_CAM_REQ_MGR_EVENT,
+	};
+	struct cam_req_mgr_frame_event msg = {
+		.request_id = request_id,
+		.frame_id = frame_id,
+		.timestamp = qtimer_ns,
+	};
+
+	if (!link || link->paused)
+		return;
+	msg.session_hdl = link->handle.session;
+	msg.link_hdl = link->handle.id;
+	memcpy(event.u.data, &msg, sizeof(msg));
+	v4l2_event_queue_fh(&camx->owner->fh, &event);
+	msg.timestamp = boot_ns;
+	event.id = V4L_EVENT_CAM_REQ_MGR_SOF_BOOT_TS;
+	memcpy(event.u.data, &msg, sizeof(msg));
+	v4l2_event_queue_fh(&camx->owner->fh, &event);
 }
 
 static int camss_camx_open(struct file *file)
@@ -365,6 +577,10 @@ static long camss_camx_ioctl(struct file *file, unsigned int cmd,
 		ret = camss_camx_create_link(ctx, u64_to_user_ptr(ctl.handle), ctl.size);
 	} else if (ctl.op_code == CAM_REQ_MGR_UNLINK) {
 		ret = camss_camx_unlink(ctx, u64_to_user_ptr(ctl.handle), ctl.size);
+	} else if (ctl.op_code == CAM_REQ_MGR_SCHED_REQ) {
+		ret = camss_camx_schedule(camx, u64_to_user_ptr(ctl.handle), ctl.size);
+	} else if (ctl.op_code == CAM_REQ_MGR_LINK_CONTROL) {
+		ret = camss_camx_control_links(camx, u64_to_user_ptr(ctl.handle), ctl.size);
 	} else {
 		ret = cam_crm_mem_ioctl(ctx->mem, &ctl);
 		if (ret == -ENOIOCTLCMD)
@@ -615,6 +831,7 @@ void camss_camx_unregister(struct camss *camss)
 	}
 	mutex_unlock(&camx->lock);
 
+	camss_camx_ife_flush_work(camx);
 	camss_camx_flash_unregister(camx);
 	camss_camx_csiphy_unregister(camx);
 	media_device_unregister(&camx->media);

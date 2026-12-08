@@ -32,13 +32,18 @@ struct cam_control {
 #define CAM_REQ_MGR_DESTROY_SESSION	0x10c
 #define CAM_REQ_MGR_LINK		0x10d
 #define CAM_REQ_MGR_UNLINK		0x10e
+#define CAM_REQ_MGR_SCHED_REQ		0x10f
 #define CAM_REQ_MGR_ALLOC_BUF		0x112
 #define CAM_REQ_MGR_MAP_BUF		0x113
 #define CAM_REQ_MGR_RELEASE_BUF		0x114
 #define CAM_REQ_MGR_CACHE_OPS		0x115
+#define CAM_REQ_MGR_LINK_CONTROL	0x116
 #define CAM_REQ_MGR_LINK_V2		0x117
 
 #define CAM_REQ_MGR_MAX_DEVICES		128
+#define CAM_REQ_MGR_MAX_CONTROL_LINKS	2
+#define CAM_REQ_MGR_LINK_ACTIVATE	0
+#define CAM_REQ_MGR_LINK_DEACTIVATE	1
 
 #define V4L_EVENT_CAM_REQ_MGR_EVENT	(V4L2_EVENT_PRIVATE_START + 0)
 #define V4L_EVENT_CAM_REQ_MGR_SOF	0
@@ -123,6 +128,32 @@ struct cam_req_mgr_link_info {
 struct cam_req_mgr_unlink_info {
 	__s32 session_hdl;
 	__s32 link_hdl;
+};
+
+struct cam_req_mgr_sched_request {
+	__s32 session_hdl;
+	__s32 link_hdl;
+	__s32 bubble_enable;
+	__s32 sync_mode;
+	__s64 req_id;
+};
+
+struct cam_req_mgr_link_control {
+	__s32 ops;
+	__s32 session_hdl;
+	__s32 num_links;
+	__s32 reserved;
+	__s32 link_hdls[CAM_REQ_MGR_MAX_CONTROL_LINKS];
+};
+
+struct cam_req_mgr_frame_event {
+	__s32 session_hdl;
+	__s32 reserved;
+	__u64 request_id;
+	__u64 frame_id;
+	__u64 timestamp;
+	__s32 link_hdl;
+	__u32 sof_status;
 };
 
 struct cam_release_dev_cmd {

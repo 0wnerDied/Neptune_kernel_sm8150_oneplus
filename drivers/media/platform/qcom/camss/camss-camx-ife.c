@@ -6,6 +6,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/overflow.h>
 #include <linux/sched/signal.h>
+#include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 #include <media/mipi-csi2.h>
@@ -24,23 +25,51 @@
 struct camx_ife_frame {
 	struct camss_buffer capture;
 	struct work_struct finish;
+	struct camss_camx_ife *ife;
 	struct cam_crm_buffer *memory;
 	struct cam_crm_dma_view dma;
 	struct dma_fence *fence;
+	u64 request_id;
 	enum vb2_buffer_state result;
-	bool started;
 };
+
+static void camx_ife_frame_put(struct camx_ife_frame *frame)
+{
+	dma_fence_put(frame->fence);
+	cam_crm_mem_put(frame->memory);
+	kfree(frame);
+}
+
+void camss_camx_ife_discard_request(struct camx_ife_frame *frame)
+{
+	if (!frame)
+		return;
+	cam_sync_fence_signal(frame->fence, -ECANCELED);
+	camx_ife_frame_put(frame);
+}
+
+static void camx_ife_rearm(struct work_struct *work)
+{
+	struct camss_camx_ife *ife = container_of(work, struct camss_camx_ife, rearm);
+	struct camss_camx *camx = container_of(ife, struct camss_camx, ife);
+
+	guard(mutex)(&camx->lock);
+	if (camx->online && ife->state == CAMX_IFE_STREAMING)
+		camss_camx_arm_pending(camx, ife->device);
+}
 
 static void camx_ife_finish_frame(struct work_struct *work)
 {
 	struct camx_ife_frame *frame = container_of(work, struct camx_ife_frame, finish);
+	struct camss_camx_ife *ife = frame->ife;
 	int error = frame->result == VB2_BUF_STATE_DONE ? 0 : -ECANCELED;
 
-	if (frame->started)
-		dma_sync_sgtable_for_cpu(frame->dma.dev, frame->dma.sgt, frame->dma.direction);
+	dma_sync_sgtable_for_cpu(frame->dma.dev, frame->dma.sgt, frame->dma.direction);
 	cam_sync_fence_signal(frame->fence, error);
-	dma_fence_put(frame->fence);
-	cam_crm_mem_put(frame->memory);
+	camx_ife_frame_put(frame);
+	atomic_dec(&ife->queued_frames);
+	if (!error)
+		schedule_work(&ife->rearm);
 }
 
 static void camx_ife_done(struct camss_buffer *buf, enum vb2_buffer_state result)
@@ -48,31 +77,87 @@ static void camx_ife_done(struct camss_buffer *buf, enum vb2_buffer_state result
 	struct camx_ife_frame *frame = container_of(buf, struct camx_ife_frame, capture);
 
 	frame->result = result;
-	schedule_work(&frame->finish);
+	queue_work(frame->ife->complete_wq, &frame->finish);
 }
 
-static void camx_ife_drop_frame(struct camss_camx_ife *ife)
+static void camx_ife_report_sof(struct work_struct *work)
 {
-	struct camx_ife_frame *frame = ife->frame;
+	struct camss_camx_ife *ife = container_of(work, struct camss_camx_ife, report_sof);
+	struct camss_camx *camx = container_of(ife, struct camss_camx, ife);
+	struct camx_ife_sof sof;
 
-	if (!frame)
+	guard(mutex)(&camx->lock);
+	while (camx->online && ife->state == CAMX_IFE_STREAMING && kfifo_get(&ife->sof, &sof))
+		camss_camx_request_sof(camx, ife->device, sof.request_id, sof.sequence,
+				       sof.qtimer_ns, sof.boot_ns);
+}
+
+void camss_camx_ife_capture_sof(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	struct camss_camx_ife *ife;
+	struct camss_buffer *buf;
+	struct camx_ife_sof sof = {};
+
+	guard(spinlock_irqsave)(&vfe->output_lock);
+	ife = line->camx_ife;
+	if (!ife || line->output.state != VFE_OUTPUT_ON)
 		return;
-	if (!frame->started)
-		camx_ife_done(&frame->capture, VB2_BUF_STATE_ERROR);
-	flush_work(&frame->finish);
-	kfree(frame);
-	ife->frame = NULL;
+
+	sof.sequence = ++ife->sof_sequence;
+	sof.qtimer_ns = camss_csid_gen2_ipp_sof_ns(&ife->camss->csid[0]);
+	sof.boot_ns = ktime_get_boottime_ns();
+	if (!sof.qtimer_ns)
+		return;
+	buf = line->output.buf[0];
+	if (buf && buf->done == camx_ife_done)
+		sof.request_id = container_of(buf, struct camx_ife_frame, capture)->request_id;
+	if (kfifo_put(&ife->sof, sof))
+		schedule_work(&ife->report_sof);
 }
 
-static int camx_ife_get_frame(struct camss_camx_ife *ife, struct cam_crm_memory *mem,
-			      const struct camx_ife_output *output)
+static void camx_ife_sof_irq(struct camss_camx_ife *ife, struct vfe_line *line, bool enable)
 {
+	struct vfe_device *vfe = to_vfe(line);
+
+	guard(spinlock_irqsave)(&vfe->output_lock);
+	line->camx_ife = enable ? ife : NULL;
+	if (enable)
+		ife->sof_sequence = 0;
+	vfe_175_raw_sof_irq(line, enable);
+}
+
+static void camx_ife_queue_frame(struct camss_camx_ife *ife, struct camx_ife_frame *frame)
+{
+	dma_sync_sgtable_for_device(frame->dma.dev, frame->dma.sgt, frame->dma.direction);
+	frame->ife = ife;
+	atomic_inc(&ife->queued_frames);
+	vfe_queue_buffer_v2(ife->video, &frame->capture);
+}
+
+int camss_camx_ife_arm_request(struct camss_camx *camx, struct camx_ife_frame *frame)
+{
+	struct camss_camx_ife *ife = &camx->ife;
+
+	lockdep_assert_held(&camx->lock);
+	if (ife->state != CAMX_IFE_STREAMING ||
+	    atomic_read(&ife->queued_frames) >= CAMSS_INIT_BUF_COUNT)
+		return -EAGAIN;
+	camx_ife_queue_frame(ife, frame);
+
+	return 0;
+}
+
+static struct camx_ife_frame *camx_ife_get_frame(struct cam_crm_memory *mem,
+						 const struct camx_ife_config *config)
+{
+	const struct camx_ife_output *output = &config->output;
 	struct camx_ife_frame *frame;
 	int ret;
 
 	frame = kzalloc_obj(*frame, GFP_KERNEL_ACCOUNT);
 	if (!frame)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 	frame->memory = cam_crm_mem_get(mem, output->handle);
 	if (!frame->memory) {
 		ret = -ENOENT;
@@ -96,16 +181,16 @@ static int camx_ife_get_frame(struct camss_camx_ife *ife, struct cam_crm_memory 
 
 	frame->capture.addr[0] = frame->dma.iova;
 	frame->capture.done = camx_ife_done;
+	frame->request_id = config->request_id;
 	INIT_WORK(&frame->finish, camx_ife_finish_frame);
-	ife->frame = frame;
 
-	return 0;
+	return frame;
 
 put_memory:
 	cam_crm_mem_put(frame->memory);
 free_frame:
 	kfree(frame);
-	return ret;
+	return ERR_PTR(ret);
 }
 
 static int camx_ife_query(const struct camss_camx_ife *ife,
@@ -424,32 +509,42 @@ static int camx_ife_take_clock_votes(struct camss_camx_ife *ife)
 	return 0;
 }
 
-static int camx_ife_stop(struct camss_camx_ife *ife)
+static void camx_ife_drain(struct camss_camx_ife *ife)
 {
+	vfe_flush_buffers(ife->video, VB2_BUF_STATE_ERROR);
+	destroy_workqueue(ife->complete_wq);
+	ife->complete_wq = NULL;
+}
+
+static int camx_ife_stop(struct camss_camx *camx)
+{
+	struct camss_camx_ife *ife = &camx->ife;
 	struct camss_video *video = ife->video;
 	struct vfe_line *line = container_of(video, struct vfe_line, video_out);
 	struct csid_device *csid = &ife->camss->csid[0];
 	int ret, vfe_ret;
 
+	ife->state = CAMX_IFE_RESERVED;
+	camss_camx_cancel_pending(camx, ife->device);
+	camx_ife_sof_irq(ife, line, false);
 	ret = v4l2_subdev_call(&csid->subdev, video, s_stream, 0);
 	vfe_ret = v4l2_subdev_call(&line->subdev, video, s_stream, 0);
-	vfe_flush_buffers(video, VB2_BUF_STATE_ERROR);
-	camx_ife_drop_frame(ife);
+	camx_ife_drain(ife);
+	kfifo_reset(&ife->sof);
 	if (ife->flush_halt)
 		vfe_175_raw_flush_halt(line, false);
 	camx_ife_put_clock_votes(ife);
 	v4l2_pipeline_pm_put(&video->vdev.entity);
-	ife->state = CAMX_IFE_RESERVED;
-
 	return ret ?: vfe_ret;
 }
 
-static int camx_ife_start(struct camss_camx_ife *ife)
+static int camx_ife_start(struct camss_camx *camx)
 {
+	struct camss_camx_ife *ife = &camx->ife;
 	struct camss_video *video = ife->video;
+	struct camx_ife_frame *init_frame = ife->init_frame;
 	struct vfe_line *line = container_of(video, struct vfe_line, video_out);
 	struct csid_device *csid = &ife->camss->csid[0];
-	struct camx_ife_frame *frame = ife->frame;
 	int ret;
 
 	ret = v4l2_pipeline_pm_get(&video->vdev.entity);
@@ -459,11 +554,14 @@ static int camx_ife_start(struct camss_camx_ife *ife)
 	if (ret)
 		goto power_put;
 
-	if (frame) {
-		dma_sync_sgtable_for_device(frame->dma.dev, frame->dma.sgt,
-					    frame->dma.direction);
-		frame->started = true;
-		vfe_queue_buffer_v2(video, &frame->capture);
+	ife->complete_wq = alloc_ordered_workqueue("camss-camx-ife", WQ_MEM_RECLAIM);
+	if (!ife->complete_wq) {
+		ret = -ENOMEM;
+		goto put_votes;
+	}
+	if (init_frame) {
+		ife->init_frame = NULL;
+		camx_ife_queue_frame(ife, init_frame);
 	}
 	if (ife->flush_halt)
 		vfe_175_raw_flush_halt(line, true);
@@ -476,16 +574,19 @@ static int camx_ife_start(struct camss_camx_ife *ife)
 		goto flush;
 	}
 	ife->state = CAMX_IFE_STREAMING;
+	camx_ife_sof_irq(ife, line, true);
+	camss_camx_arm_pending(camx, ife->device);
 
 	return 0;
 
 flush:
-	vfe_flush_buffers(video, VB2_BUF_STATE_ERROR);
-	camx_ife_drop_frame(ife);
+	camss_camx_cancel_pending(camx, ife->device);
+	camx_ife_drain(ife);
 	if (ife->flush_halt)
 		vfe_175_raw_flush_halt(line, false);
-	camx_ife_put_clock_votes(ife);
 	ife->state = CAMX_IFE_RESERVED;
+put_votes:
+	camx_ife_put_clock_votes(ife);
 power_put:
 	v4l2_pipeline_pm_put(&video->vdev.entity);
 	return ret;
@@ -516,8 +617,11 @@ void camss_camx_ife_release_route(struct camss_camx *camx)
 		return;
 
 	if (ife->state == CAMX_IFE_STREAMING)
-		camx_ife_stop(ife);
-	camx_ife_drop_frame(ife);
+		camx_ife_stop(camx);
+	else
+		camss_camx_cancel_pending(camx, ife->device);
+	camss_camx_ife_discard_request(ife->init_frame);
+	ife->init_frame = NULL;
 	ife->state = CAMX_IFE_RESERVED;
 	camss_camx_csiphy_release_route(camx);
 
@@ -530,6 +634,12 @@ void camss_camx_ife_release_route(struct camss_camx *camx)
 	camx_ife_restore_links(ife);
 	ife->video = NULL;
 	ife->sensor = NULL;
+}
+
+void camss_camx_ife_flush_work(struct camss_camx *camx)
+{
+	cancel_work_sync(&camx->ife.rearm);
+	cancel_work_sync(&camx->ife.report_sof);
 }
 
 void camss_camx_ife_release(struct camss_camx *camx)
@@ -590,7 +700,8 @@ static int camx_ife_config(struct camss_camx *camx, void __user *arg, u32 size)
 {
 	struct camss_camx_ife *ife = &camx->ife;
 	struct cam_config_dev_cmd cmd;
-	struct camx_ife_init init = {};
+	struct camx_ife_config config = {};
+	struct camx_ife_frame *frame = NULL;
 	int ret;
 
 	if (size != sizeof(cmd))
@@ -599,31 +710,48 @@ static int camx_ife_config(struct camss_camx *camx, void __user *arg, u32 size)
 		return -EFAULT;
 	if (!camx_ife_matches(ife, cmd.session_handle, cmd.dev_handle) || !ife->video)
 		return -ENOENT;
-	if (ife->state != CAMX_IFE_RESERVED)
-		return -EBUSY;
 
-	ret = camss_camx_parse_ife_init(camx->owner->mem, &cmd,
-					&ife->video->active_fmt.fmt.pix_mp, &init);
+	ret = camss_camx_parse_ife_packet(camx->owner->mem, &cmd,
+					  &ife->video->active_fmt.fmt.pix_mp, &config);
 	if (ret)
 		return ret;
-	ret = camx_ife_check_bandwidth(ife, &init.votes);
-	if (ret)
-		return ret;
-	if (init.output.handle) {
-		ret = camx_ife_get_frame(ife, camx->owner->mem, &init.output);
-		if (ret)
-			return ret;
+	if (config.type == CAMX_IFE_INIT && ife->state != CAMX_IFE_RESERVED)
+		return -EBUSY;
+	if (config.type == CAMX_IFE_UPDATE) {
+		if (ife->state == CAMX_IFE_RESERVED)
+			return -EPIPE;
+		if (config.votes.vfe_hz > ife->votes.vfe_hz ||
+		    config.votes.csid_hz > ife->votes.csid_hz ||
+		    (config.flush_halt && !ife->flush_halt))
+			return -EOPNOTSUPP;
 	}
-	ife->votes = init.votes;
-	ife->flush_halt = init.flush_halt;
+	ret = camx_ife_check_bandwidth(ife, &config.votes);
+	if (ret)
+		return ret;
+	if (config.output.handle) {
+		frame = camx_ife_get_frame(camx->owner->mem, &config);
+		if (IS_ERR(frame))
+			return PTR_ERR(frame);
+	}
+
+	if (config.type == CAMX_IFE_UPDATE) {
+		ret = camss_camx_stage_ife_request(camx, ife->device, config.request_id, frame);
+		if (ret)
+			camx_ife_frame_put(frame);
+		return ret;
+	}
+	ife->init_frame = frame;
+	ife->votes = config.votes;
+	ife->flush_halt = config.flush_halt;
 	ife->state = CAMX_IFE_CONFIGURED;
 
 	return 0;
 }
 
-static int camx_ife_stream(struct camss_camx_ife *ife, void __user *arg, u32 size,
+static int camx_ife_stream(struct camss_camx *camx, void __user *arg, u32 size,
 			   bool enable)
 {
+	struct camss_camx_ife *ife = &camx->ife;
 	/* Start, stop and release share the legacy handle pair. */
 	struct cam_release_dev_cmd cmd;
 
@@ -636,12 +764,12 @@ static int camx_ife_stream(struct camss_camx_ife *ife, void __user *arg, u32 siz
 	if (enable) {
 		if (ife->state != CAMX_IFE_CONFIGURED)
 			return -EINVAL;
-		return camx_ife_start(ife);
+		return camx_ife_start(camx);
 	}
 	if (ife->state != CAMX_IFE_STREAMING)
 		return -EINVAL;
 
-	return camx_ife_stop(ife);
+	return camx_ife_stop(camx);
 }
 
 static int camx_ife_acquire_hw(struct camss_camx *camx, void __user *arg, u32 size)
@@ -736,9 +864,9 @@ static long camss_camx_ife_ioctl(struct file *file, unsigned int cmd, unsigned l
 	case CAM_CONFIG_DEV:
 		return camx_ife_config(camx, data, control.size);
 	case CAM_START_DEV:
-		return camx_ife_stream(&camx->ife, data, control.size, true);
+		return camx_ife_stream(camx, data, control.size, true);
 	case CAM_STOP_DEV:
-		return camx_ife_stream(&camx->ife, data, control.size, false);
+		return camx_ife_stream(camx, data, control.size, false);
 	case CAM_ACQUIRE_HW:
 		return camx_ife_acquire_hw(camx, data, control.size);
 	case CAM_RELEASE_HW:
@@ -819,6 +947,10 @@ int camss_camx_ife_register(struct camss *camss, struct camss_camx *camx)
 		return -ENODEV;
 
 	ife->camss = camss;
+	INIT_WORK(&ife->rearm, camx_ife_rearm);
+	INIT_WORK(&ife->report_sof, camx_ife_report_sof);
+	INIT_KFIFO(ife->sof);
+	atomic_set(&ife->queued_frames, 0);
 	node = video_device_alloc();
 	if (!node)
 		return -ENOMEM;

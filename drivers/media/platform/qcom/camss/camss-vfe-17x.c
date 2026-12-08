@@ -12,6 +12,7 @@
 #include <linux/iopoll.h>
 
 #include "camss.h"
+#include "camss-camx.h"
 #include "camss-vfe.h"
 #include "camss-vfe-17x.h"
 
@@ -252,6 +253,18 @@ void vfe_175_raw_flush_halt(struct vfe_line *line, bool enable)
 		       vfe->base + VFE_ISP_FLUSH_HALT_CFG);
 }
 
+void vfe_175_raw_sof_irq(struct vfe_line *line, bool enable)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	u32 mask = readl_relaxed(vfe->base + VFE_IRQ_MASK_0);
+
+	if (enable)
+		mask |= MASK_0_CAMIF_SOF;
+	else
+		mask &= ~MASK_0_CAMIF_SOF;
+	writel_relaxed(mask, vfe->base + VFE_IRQ_MASK_0);
+}
+
 static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 {
 	const struct v4l2_pix_format_mplane *pix = &line->video_out.active_fmt.fmt.pix_mp;
@@ -431,6 +444,8 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 		vfe->isr_ops.reset_ack(vfe);
 
 	if (vfe->res->camif_wm) {
+		if (status0 & STATUS_0_CAMIF_SOF)
+			camss_camx_ife_capture_sof(&vfe->line[VFE_LINE_PIX]);
 		if (status0 & STATUS_0_CAMIF_REG_UPDATE)
 			vfe->isr_ops.reg_update(vfe, VFE_LINE_PIX);
 

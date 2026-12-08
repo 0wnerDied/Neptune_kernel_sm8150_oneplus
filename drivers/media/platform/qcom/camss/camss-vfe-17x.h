@@ -36,5 +36,6 @@
 struct vfe_line;
 
 void vfe_175_raw_flush_halt(struct vfe_line *line, bool enable);
+void vfe_175_raw_sof_irq(struct vfe_line *line, bool enable);
 
 #endif

@@ -8,6 +8,7 @@
 #include "camss-vfe-17x.h"
 
 #define CAMX_IFE_PACKET_INIT		0x0f000000
+#define CAMX_IFE_PACKET_UPDATE		0x0f000001
 #define CAMX_IFE_CMD_DIRECT		5
 #define CAMX_IFE_CMD_GENERIC		9
 #define CAMX_IFE_META_COMMON		3
@@ -390,10 +391,10 @@ static int camx_ife_parse_generic(struct cam_crm_memory *mem, const struct camx_
 	return len ? -EINVAL : 0;
 }
 
-int camss_camx_parse_ife_init(struct cam_crm_memory *mem,
-			      const struct cam_config_dev_cmd *cmd,
-			      const struct v4l2_pix_format_mplane *pix,
-			      struct camx_ife_init *init)
+int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
+				const struct cam_config_dev_cmd *cmd,
+				const struct v4l2_pix_format_mplane *pix,
+				struct camx_ife_config *config)
 {
 	struct camx_packet pkt;
 	struct camx_cmd_buf buffers[2];
@@ -410,11 +411,24 @@ int camss_camx_parse_ife_init(struct cam_crm_memory *mem,
 	if (ret)
 		return ret;
 	/* shortcut: one native RAW route until additional IFE outputs are supported. */
-	if (pkt.op_code != CAMX_IFE_PACKET_INIT || pkt.flags || pkt.num_patches ||
-	    !pkt.num_cmd_buf || pkt.num_cmd_buf > ARRAY_SIZE(buffers) || pkt.num_io_configs > 1)
+	if (pkt.flags || pkt.num_patches || !pkt.num_cmd_buf ||
+	    pkt.num_cmd_buf > ARRAY_SIZE(buffers) || pkt.num_io_configs > 1)
 		return -EOPNOTSUPP;
 	if (pkt.padding)
 		return -EINVAL;
+	switch (pkt.op_code) {
+	case CAMX_IFE_PACKET_INIT:
+		config->type = CAMX_IFE_INIT;
+		break;
+	case CAMX_IFE_PACKET_UPDATE:
+		if (!pkt.request_id || pkt.request_id > S64_MAX || pkt.num_io_configs != 1)
+			return -EINVAL;
+		config->type = CAMX_IFE_UPDATE;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	config->request_id = pkt.request_id;
 	cmds_size = pkt.num_cmd_buf * sizeof(buffers[0]);
 	ret = camx_ife_read_section(mem, cmd, &pkt, pkt.cmd_buf_offset,
 				    cmds_size, buffers);
@@ -422,11 +436,11 @@ int camss_camx_parse_ife_init(struct cam_crm_memory *mem,
 		return ret;
 	if (pkt.kmd_cmd_buf_index || pkt.kmd_cmd_buf_offset != buffers[0].length)
 		return -EINVAL;
-	ret = camx_ife_parse_direct(mem, &buffers[0], pix, &init->flush_halt);
+	ret = camx_ife_parse_direct(mem, &buffers[0], pix, &config->flush_halt);
 	if (ret)
 		return ret;
 	if (pkt.num_cmd_buf == ARRAY_SIZE(buffers)) {
-		ret = camx_ife_parse_generic(mem, &buffers[1], &init->votes);
+		ret = camx_ife_parse_generic(mem, &buffers[1], &config->votes);
 		if (ret)
 			return ret;
 	}
@@ -439,5 +453,5 @@ int camss_camx_parse_ife_init(struct cam_crm_memory *mem,
 	if (ret)
 		return ret;
 
-	return camx_ife_parse_io(&io, pix, &init->output);
+	return camx_ife_parse_io(&io, pix, &config->output);
 }

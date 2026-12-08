@@ -84,6 +84,8 @@ struct vfe_output {
 	struct completion reg_update;
 };
 
+struct camss_camx_ife;
+
 struct vfe_line {
 	enum vfe_line_id id;
 	struct v4l2_subdev subdev;
@@ -92,6 +94,7 @@ struct vfe_line {
 	struct v4l2_rect compose;
 	struct v4l2_rect crop;
 	struct camss_video video_out;
+	struct camss_camx_ife *camx_ife;
 	struct vfe_output output;
 	const struct camss_format_info *formats;
 	unsigned int nformats;

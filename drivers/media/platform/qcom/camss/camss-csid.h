@@ -222,6 +222,7 @@ extern const struct csid_hw_ops csid_ops_4_7;
 extern const struct csid_hw_ops csid_ops_340;
 extern const struct csid_hw_ops csid_ops_680;
 extern const struct csid_hw_ops csid_ops_gen2;
+u64 camss_csid_gen2_ipp_sof_ns(const struct csid_device *csid);
 extern const struct csid_hw_ops csid_ops_gen3;
 
 /*
