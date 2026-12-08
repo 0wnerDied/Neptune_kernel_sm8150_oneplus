@@ -122,6 +122,8 @@ struct camss_resources {
 	const unsigned int vfe_num;
 };
 
+struct camss_camx;
+
 struct camss {
 	struct v4l2_device v4l2_dev;
 	struct v4l2_async_notifier notifier;
@@ -139,6 +141,9 @@ struct camss {
 	struct device_link *genpd_link;
 	struct icc_path *icc_path[ICC_SM8250_COUNT];
 	const struct camss_resources *res;
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	struct camss_camx *camx;
+#endif
 };
 
 struct camss_camera_interface {
@@ -180,5 +185,13 @@ void camss_delete(struct camss *camss);
 void camss_buf_done(struct camss *camss, int hw_id, int port_id);
 void camss_reg_update(struct camss *camss, int hw_id,
 		      int port_id, bool is_clear);
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+void camss_camx_register(struct camss *camss);
+void camss_camx_unregister(struct camss *camss);
+#else
+static inline void camss_camx_register(struct camss *camss) { }
+static inline void camss_camx_unregister(struct camss *camss) { }
+#endif
 
 #endif /* QC_MSM_CAMSS_H */

@@ -7,3 +7,12 @@ config VIDEO_QCOM_CAMSS
 	select VIDEO_V4L2_SUBDEV_API
 	select VIDEOBUF2_DMA_CONTIG
 	select V4L2_FWNODE
+
+config VIDEO_QCOM_CAMSS_CAMX
+	bool "SM8150 legacy CamX request manager"
+	depends on VIDEO_QCOM_CAMSS=y && VIDEO_QCOM_CAM_REQ_MGR_MEM
+	help
+	  Expose the CamX request manager's session and DMA-BUF ioctls
+	  using the native SM8150 camera capture device. The legacy node
+	  uses its translated DMA domain and owns handles for the lifetime
+	  of an open file. Enable this for CamX ABI testing.
