@@ -18,6 +18,15 @@
 		display0 = &framebuffer0;
 	};
 
+	alert-slider {
+		compatible = "oneplus,guacamole-alert-slider";
+		slider-gpios = <&tlmm 125 GPIO_ACTIVE_LOW>,
+			       <&tlmm 134 GPIO_ACTIVE_LOW>,
+			       <&tlmm 27 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&alert_slider_state>;
+		pinctrl-names = "default";
+		wakeup-source;
+	};
 
 	touch_vdd: regulator-touch-vdd {
 		compatible = "regulator-fixed";
@@ -88,6 +97,13 @@
 };
 
 &tlmm {
+	alert_slider_state: alert-slider-state {
+		pins = "gpio125", "gpio134", "gpio27";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 	touch_irq_state: touch-irq-state {
 		pins = "gpio122";
 		function = "gpio";
