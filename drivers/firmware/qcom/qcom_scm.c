@@ -32,6 +32,7 @@
 #include <linux/remoteproc.h>
 #include <linux/sizes.h>
 #include <linux/types.h>
+#include <uapi/linux/qseecom.h>
 
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 
@@ -2486,17 +2487,16 @@ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send);
 
 #define QSEECOM_WHITELIST_FEATURE	15
 #define QSEECOM_WHITELIST_VERSION	BIT(22)
-#define QSEECOM_WHITELIST_WORDS		(4 * 2)
 #define QSEECOM_MAX_CONTINUATIONS	256
 
-struct qseecom_empty_whitelists {
-	u32 app[QSEECOM_WHITELIST_WORDS];
-	u32 listener[QSEECOM_WHITELIST_WORDS];
+struct qseecom_whitelists {
+	struct qcom_qseecom_sg_info app[QSEECOM_MAX_ION_FD];
+	struct qcom_qseecom_sg_info listener[QSEECOM_MAX_ION_FD];
 };
 
 /* Protected by qcom_scm_qseecom_call_lock. */
 static bool qseecom_listener_sessions;
-static struct qseecom_empty_whitelists *qseecom_whitelists;
+static struct qseecom_whitelists *qseecom_whitelists;
 
 bool qcom_scm_qseecom_legacy_whitelist(void)
 {
@@ -2602,6 +2602,7 @@ static int qcom_scm_qseecom_legacy_resume(u32 app_id, int listener_error, bool w
 
 int qcom_scm_qseecom_legacy_send(u32 app_id, phys_addr_t req, u32 req_len,
 				 phys_addr_t rsp, u32 rsp_len, bool whitelist,
+				 const struct qcom_qseecom_sg_info *sg_info,
 				 int (*listener)(u32 id), bool *pending)
 {
 	struct qcom_scm_desc desc = {
@@ -2627,7 +2628,10 @@ int qcom_scm_qseecom_legacy_send(u32 app_id, phys_addr_t req, u32 req_len,
 			if (!qseecom_whitelists)
 				return -ENOMEM;
 		}
-		memset(qseecom_whitelists->app, 0, sizeof(qseecom_whitelists->app));
+		if (sg_info)
+			memcpy(qseecom_whitelists->app, sg_info, sizeof(qseecom_whitelists->app));
+		else
+			memset(qseecom_whitelists->app, 0, sizeof(qseecom_whitelists->app));
 		desc.cmd = QSEECOM_TZ_CMD_APP_SEND_WHITELIST;
 		desc.arginfo = QCOM_SCM_ARGS(7, QCOM_SCM_VAL, QCOM_SCM_RW,
 					     QCOM_SCM_VAL, QCOM_SCM_RW, QCOM_SCM_VAL,
