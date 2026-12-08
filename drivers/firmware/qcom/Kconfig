@@ -78,6 +78,15 @@ config QCOM_QSEECOM
 
 	  Select Y here to enable the QSEECOM interface driver.
 
+config QCOM_QSEECOM_LEGACY
+	bool "OnePlus 7 Pro legacy QSEECOM transport"
+	depends on QCOM_QSEECOM && ARM64 && DMABUF_HEAPS_QCOM_ION && FW_LOADER=y
+	help
+	  Expose the legacy QSEECOM session, command and listener ioctls
+	  for the preloaded Keymaster app and the signed Widevine app.
+	  The transport exchanges data with the device's registered
+	  QSEECOM listeners using their dedicated shared memory pool.
+
 config QCOM_QSEECOM_UEFISECAPP
 	bool "Qualcomm SEE UEFI Secure App client driver"
 	depends on QCOM_QSEECOM
