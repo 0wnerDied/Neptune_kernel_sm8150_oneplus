@@ -25,6 +25,12 @@
 		serial0 = &uart13;
 	};
 
+	audio_dma: audio-dma {
+		compatible = "qcom,sm8150-adsp-dma";
+		iommus = <&apps_smmu 0x1b21 0>;
+		memory-region = <&audio_dsp_iova>;
+	};
+
 	alert-slider {
 		compatible = "oneplus,guacamole-alert-slider";
 		slider-gpios = <&tlmm 125 GPIO_ACTIVE_LOW>,
@@ -88,6 +94,11 @@
 	};
 
 	reserved-memory {
+		audio_dsp_iova: audio-dsp-iova {
+			iommu-addresses = <&audio_dma 0 0 0 0x10000000>,
+					  <&audio_dma 0 0x1ffff000 0 0xe0001000>;
+		};
+
 		qseecom-ta {
 			compatible = "shared-dma-pool";
 			reusable;
@@ -316,6 +327,11 @@
 		nxp,nfcc = <&nfc>;
 
 	};
+};
+
+&q6asmdai {
+	/delete-property/ iommus;
+	qcom,dma-device = <&audio_dma>;
 };
 
 &soc {
