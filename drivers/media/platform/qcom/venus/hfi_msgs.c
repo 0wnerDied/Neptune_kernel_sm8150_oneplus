@@ -441,12 +441,11 @@ session_get_prop_buf_req(struct hfi_msg_session_property_info_pkt *pkt,
 		return HFI_ERR_SESSION_INVALID_PARAMETER;
 
 	while (req_bytes) {
-		memcpy(&bufreq[idx], buf_req, sizeof(*bufreq));
-		idx++;
-
 		if (idx >= HFI_BUFFER_TYPE_MAX)
 			return HFI_ERR_SESSION_INVALID_PARAMETER;
 
+		memcpy(&bufreq[idx], buf_req, sizeof(*bufreq));
+		idx++;
 		req_bytes -= sizeof(struct hfi_buffer_requirements);
 		buf_req++;
 	}

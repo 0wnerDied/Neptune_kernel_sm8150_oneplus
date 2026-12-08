@@ -22,6 +22,7 @@
 
 #define NUM_MBS_720P	(((ALIGN(1280, 16)) >> 4) * ((ALIGN(736, 16)) >> 4))
 #define NUM_MBS_4K	(((ALIGN(4096, 16)) >> 4) * ((ALIGN(2304, 16)) >> 4))
+#define IRIS1_CBR_MB_LIMIT	(((1280 / 16) * (720 / 16)) * 30)
 
 enum dpb_buf_owner {
 	DRIVER,
@@ -1172,6 +1173,9 @@ static u32 venus_helper_get_work_mode(struct venus_inst *inst)
 	u32 mode;
 	u32 num_mbs;
 
+	if (IS_IRIS1(inst->core) && inst->msm_low_latency)
+		return VIDC_WORK_MODE_1;
+
 	mode = VIDC_WORK_MODE_2;
 	if (inst->session_type == VIDC_SESSION_TYPE_DEC) {
 		num_mbs = (ALIGN(inst->height, 16) * ALIGN(inst->width, 16)) / 256;
@@ -1193,14 +1197,46 @@ int venus_helper_set_work_mode(struct venus_inst *inst)
 {
 	const u32 ptype = HFI_PROPERTY_PARAM_WORK_MODE;
 	struct hfi_video_work_mode wm;
-	u32 mode;
+	struct hfi_video_work_route route = { .video_work_route = 2 };
+	struct hfi_enable latency;
+	int ret;
 
 	if (!IS_V4(inst->core) && !IS_V6(inst->core))
 		return 0;
 
-	mode = venus_helper_get_work_mode(inst);
-	wm.video_work_mode = mode;
-	return hfi_session_set_property(inst, ptype, &wm);
+	wm.video_work_mode = venus_helper_get_work_mode(inst);
+	ret = hfi_session_set_property(inst, ptype, &wm);
+	if (ret || !IS_IRIS1(inst->core))
+		return ret;
+
+	if (inst->session_type == VIDC_SESSION_TYPE_DEC) {
+		if (inst->hfi_codec == HFI_VIDEO_CODEC_MPEG2 ||
+		    (inst->hfi_codec == HFI_VIDEO_CODEC_H264 &&
+		     inst->pic_struct != HFI_INTERLACE_FRAME_PROGRESSIVE))
+			route.video_work_route = 1;
+	} else {
+		struct venc_controls *ctr = &inst->controls.enc;
+		u32 mbs = DIV_ROUND_UP(inst->width, 16) * DIV_ROUND_UP(inst->height, 16);
+		u32 mbps = mbs * inst->fps;
+
+		if (inst->hfi_codec == HFI_VIDEO_CODEC_VP8 ||
+		    (ctr->bitrate_mode != V4L2_MPEG_VIDEO_BITRATE_MODE_CQ &&
+		     ctr->multi_slice_mode == V4L2_MPEG_VIDEO_MULTI_SLICE_MODE_MAX_BYTES) ||
+		    (ctr->bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CBR &&
+		     mbps <= IRIS1_CBR_MB_LIMIT))
+			route.video_work_route = 1;
+
+		latency.enable = wm.video_work_mode == VIDC_WORK_MODE_1;
+		ret = hfi_session_set_property(inst, HFI_PROPERTY_PARAM_VENC_LOW_LATENCY_MODE,
+					       &latency);
+		if (ret)
+			return ret;
+	}
+
+	ret = hfi_session_set_property(inst, HFI_PROPERTY_PARAM_WORK_ROUTE, &route);
+	if (!ret)
+		inst->clk_data.work_route = route.video_work_route;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(venus_helper_set_work_mode);
 
@@ -1236,32 +1272,34 @@ int venus_helper_set_num_bufs(struct venus_inst *inst, unsigned int input_bufs,
 			      unsigned int output_bufs,
 			      unsigned int output2_bufs)
 {
-	u32 ptype = HFI_PROPERTY_PARAM_BUFFER_COUNT_ACTUAL;
-	struct hfi_buffer_count_actual buf_count;
+	struct hfi_buffer_count_actual_4xx config[] = {
+		{ HFI_BUFFER_INPUT, input_bufs, input_bufs },
+		{ HFI_BUFFER_OUTPUT, output_bufs, output_bufs },
+		{ HFI_BUFFER_OUTPUT2, output2_bufs, output2_bufs },
+	};
+	unsigned int entries = output2_bufs ? ARRAY_SIZE(config) : ARRAY_SIZE(config) - 1;
+	unsigned int i;
 	int ret;
 
-	buf_count.type = HFI_BUFFER_INPUT;
-	buf_count.count_actual = input_bufs;
+	if (IS_IRIS1(inst->core)) {
+		for (i = 0; i < entries; i++) {
+			struct hfi_buffer_requirements req;
 
-	ret = hfi_session_set_property(inst, ptype, &buf_count);
-	if (ret)
-		return ret;
-
-	buf_count.type = HFI_BUFFER_OUTPUT;
-	buf_count.count_actual = output_bufs;
-
-	ret = hfi_session_set_property(inst, ptype, &buf_count);
-	if (ret)
-		return ret;
-
-	if (output2_bufs) {
-		buf_count.type = HFI_BUFFER_OUTPUT2;
-		buf_count.count_actual = output2_bufs;
-
-		ret = hfi_session_set_property(inst, ptype, &buf_count);
+			ret = venus_helper_get_bufreq(inst, config[i].type, &req);
+			if (ret)
+				return ret;
+			config[i].count_min_host = hfi_bufreq_get_count_min_host(&req, HFI_VERSION_4XX);
+		}
 	}
 
-	return ret;
+	for (i = 0; i < entries; i++) {
+		ret = hfi_session_set_property(inst, HFI_PROPERTY_PARAM_BUFFER_COUNT_ACTUAL,
+					       &config[i]);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
 }
 EXPORT_SYMBOL_GPL(venus_helper_set_num_bufs);
 

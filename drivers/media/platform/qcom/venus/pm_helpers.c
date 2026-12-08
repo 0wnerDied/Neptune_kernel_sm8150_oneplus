@@ -163,14 +163,17 @@ static void vcodec_clks_disable(struct venus_core *core, struct clk **clks)
 
 static u32 load_per_instance(struct venus_inst *inst)
 {
-	u32 mbs;
+	u32 mbs, fps;
 
 	if (!inst || !(inst->state >= INST_INIT && inst->state < INST_STOP))
 		return 0;
 
 	mbs = (ALIGN(inst->width, 16) / 16) * (ALIGN(inst->height, 16) / 16);
+	fps = inst->fps;
+	if (inst->msm_operating_rate && inst->msm_operating_rate != INT_MAX)
+		fps = max(fps, min_t(u32, inst->msm_operating_rate >> 16, VENUS_MAX_FPS));
 
-	return mbs * inst->fps;
+	return mbs * fps;
 }
 
 static u32 load_per_type(struct venus_core *core, u32 session_type)
@@ -794,11 +797,13 @@ static int decide_core(struct venus_inst *inst)
 
 	cur_inst_load = load_per_instance(inst);
 	cur_inst_load *= inst->clk_data.vpp_freq;
-	/*TODO : divide this inst->load by work_route */
+	if (inst->clk_data.work_route)
+		cur_inst_load = DIV_ROUND_UP(cur_inst_load, inst->clk_data.work_route);
 
 	cur_inst_lp_load = load_per_instance(inst);
 	cur_inst_lp_load *= inst->clk_data.low_power_freq;
-	/*TODO : divide this inst->load by work_route */
+	if (inst->clk_data.work_route)
+		cur_inst_lp_load = DIV_ROUND_UP(cur_inst_lp_load, inst->clk_data.work_route);
 
 	opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
 	if (!IS_ERR(opp))
@@ -1341,6 +1346,8 @@ static unsigned long calculate_inst_freq(struct venus_inst *inst,
 	}
 
 	/* 21 / 20 is overhead factor */
+	if (inst->clk_data.work_route)
+		vpp_freq = DIV_ROUND_UP(vpp_freq, inst->clk_data.work_route);
 	vpp_freq += vpp_freq / 20;
 	vsp_freq = mbs_per_sec * inst->clk_data.vsp_freq;
 
@@ -1366,10 +1373,18 @@ static int load_scale_v4(struct venus_inst *inst)
 	for (i = 0; i < inst->num_input_bufs; i++)
 		filled_len = max(filled_len, inst->payloads[i]);
 
-	if (inst->session_type == VIDC_SESSION_TYPE_DEC && !filled_len)
+	if (!filled_len && (inst->session_type == VIDC_SESSION_TYPE_DEC || IS_IRIS1(core)))
 		return ret;
 
+	opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
+	if (!IS_ERR(opp))
+		dev_pm_opp_put(opp);
+	else if (IS_IRIS1(core))
+		return PTR_ERR(opp);
+
 	freq = calculate_inst_freq(inst, filled_len);
+	if (IS_IRIS1(core) && (inst->sequence_out < 16 || inst->msm_operating_rate == INT_MAX))
+		freq = max_freq;
 	inst->clk_data.freq = freq;
 
 	mutex_lock(&core->lock);
@@ -1385,10 +1400,6 @@ static int load_scale_v4(struct venus_inst *inst)
 	}
 
 	freq = max(freq_core1, freq_core2);
-
-	opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
-	if (!IS_ERR(opp))
-		dev_pm_opp_put(opp);
 
 	if (freq > max_freq) {
 		dev_dbg(dev, VDBGL "requested clock rate: %lu scaling clock rate : %lu\n",

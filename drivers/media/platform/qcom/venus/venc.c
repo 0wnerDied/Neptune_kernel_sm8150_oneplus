@@ -949,7 +949,16 @@ static int venc_set_properties(struct venus_inst *inst)
 		quant.qp_b = ctr->h264_b_qp;
 	}
 	quant.layer_id = 0;
-	ret = hfi_session_set_property(inst, ptype, &quant);
+	if (IS_IRIS1(inst->core) && rate_control == HFI_RATE_CONTROL_OFF) {
+		struct hfi_quantization_v2 qp = {
+			.qp_packed = quant.qp_i | (quant.qp_p << 8) | (quant.qp_b << 16),
+			.enable = 7,
+		};
+
+		ret = hfi_session_set_property(inst, HFI_PROPERTY_CONFIG_VENC_FRAME_QP_4XX, &qp);
+	} else {
+		ret = hfi_session_set_property(inst, ptype, &quant);
+	}
 	if (ret)
 		return ret;
 
