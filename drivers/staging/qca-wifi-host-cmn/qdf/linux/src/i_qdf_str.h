@@ -28,11 +28,20 @@
 
 #define __qdf_is_space(c) isspace(c)
 #define __qdf_str_cmp(left, right) strcmp(left, right)
-#define __qdf_str_lcopy(dest, src, dest_size) strlcpy(dest, src, dest_size)
 #define __qdf_str_left_trim(str) skip_spaces(str)
 #define __qdf_str_len(str) strlen(str)
 #define __qdf_str_trim(str) strim(str)
 #define __qdf_str_nlen(str, limit) strnlen(str, limit)
 #define __qdf_str_ncmp(left, right, limit) strncmp(left, right, limit)
+
+static inline size_t __qdf_str_lcopy(char *dest, const char *src, size_t size)
+{
+	ssize_t copied = strscpy(dest, src, size);
+
+	if (copied < 0)
+		return strlen(src);
+
+	return copied;
+}
 
 #endif /* __I_QDF_STR_H */
