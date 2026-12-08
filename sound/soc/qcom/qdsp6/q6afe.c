@@ -120,6 +120,11 @@
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_RX      0x400c
 /* SLIMbus Tx port on channel 6. */
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_TX      0x400d
+#define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX      0x400e
+#define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX      0x400f
+
+#define AFE_SLIMBUS_DEVICE_1			0
+#define AFE_SLIMBUS_DEVICE_2			1
 #define AFE_PORT_ID_PRIMARY_MI2S_RX         0x1000
 #define AFE_PORT_ID_PRIMARY_MI2S_TX         0x1001
 #define AFE_PORT_ID_SECONDARY_MI2S_RX       0x1002
@@ -715,6 +720,10 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 				SLIMBUS_5_TX, 0, 1},
 	[SLIMBUS_6_TX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_TX,
 				SLIMBUS_6_TX, 0, 1},
+	[SLIMBUS_7_RX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX,
+				SLIMBUS_7_RX, 1, 1},
+	[SLIMBUS_7_TX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX,
+				SLIMBUS_7_TX, 0, 1},
 	[PRIMARY_MI2S_RX] = { AFE_PORT_ID_PRIMARY_MI2S_RX,
 				PRIMARY_MI2S_RX, 1, 1},
 	[PRIMARY_MI2S_TX] = { AFE_PORT_ID_PRIMARY_MI2S_TX,
@@ -1382,15 +1391,21 @@ void q6afe_slim_port_prepare(struct q6afe_port *port,
 	union afe_port_config *pcfg = &port->port_cfg;
 
 	pcfg->slim_cfg.sb_cfg_minor_version = AFE_API_VERSION_SLIMBUS_CONFIG;
+	switch (port->id) {
+	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX:
+	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX:
+		pcfg->slim_cfg.slimbus_dev_id = AFE_SLIMBUS_DEVICE_2;
+		break;
+	default:
+		pcfg->slim_cfg.slimbus_dev_id = AFE_SLIMBUS_DEVICE_1;
+		break;
+	}
 	pcfg->slim_cfg.sample_rate = cfg->sample_rate;
 	pcfg->slim_cfg.bit_width = cfg->bit_width;
 	pcfg->slim_cfg.num_channels = cfg->num_channels;
 	pcfg->slim_cfg.data_format = cfg->data_format;
-	pcfg->slim_cfg.shared_ch_mapping[0] = cfg->ch_mapping[0];
-	pcfg->slim_cfg.shared_ch_mapping[1] = cfg->ch_mapping[1];
-	pcfg->slim_cfg.shared_ch_mapping[2] = cfg->ch_mapping[2];
-	pcfg->slim_cfg.shared_ch_mapping[3] = cfg->ch_mapping[3];
-
+	memcpy(pcfg->slim_cfg.shared_ch_mapping, cfg->ch_mapping,
+	       sizeof(pcfg->slim_cfg.shared_ch_mapping));
 }
 EXPORT_SYMBOL_GPL(q6afe_slim_port_prepare);
 
@@ -1822,6 +1837,8 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_4_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_5_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_RX:
+	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX:
+	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX:
 		cfg_type = AFE_PARAM_ID_SLIMBUS_CONFIG;
 		break;
 

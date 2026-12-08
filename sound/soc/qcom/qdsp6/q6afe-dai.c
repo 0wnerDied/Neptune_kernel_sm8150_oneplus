@@ -42,6 +42,10 @@ static int q6slim_hw_params(struct snd_pcm_substream *substream,
 	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
 	struct q6afe_slim_cfg *slim = &dai_data->port_config[dai->id].slim;
 
+	if ((dai->id == SLIMBUS_7_RX || dai->id == SLIMBUS_7_TX) &&
+	    slim->num_channels != params_channels(params))
+		return -EINVAL;
+
 	slim->sample_rate = params_rate(params);
 
 	switch (params_format(params)) {
@@ -406,6 +410,8 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 					&dai_data->port_config[dai->id].hdmi);
 		break;
 	case SLIMBUS_0_RX ... SLIMBUS_6_TX:
+	case SLIMBUS_7_RX:
+	case SLIMBUS_7_TX:
 		q6afe_slim_port_prepare(dai_data->port[dai->id],
 					&dai_data->port_config[dai->id].slim);
 		break;
@@ -455,35 +461,31 @@ static int q6slim_set_channel_map(struct snd_soc_dai *dai,
 				  const unsigned int *rx_slot)
 {
 	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
-	struct q6afe_port_config *pcfg = &dai_data->port_config[dai->id];
-	int i;
+	struct q6afe_slim_cfg *slim = &dai_data->port_config[dai->id].slim;
+	u8 mapping[AFE_MAX_CHAN_COUNT] = {};
+	const unsigned int *slots;
+	unsigned int count, i;
 
-	if (dai->id & 0x1) {
-		/* TX */
-		if (!tx_slot) {
-			pr_err("%s: tx slot not found\n", __func__);
-			return -EINVAL;
-		}
-
-		for (i = 0; i < tx_num; i++)
-			pcfg->slim.ch_mapping[i] = tx_slot[i];
-
-		pcfg->slim.num_channels = tx_num;
-
-
+	if (q6afe_port_is_playback(dai->id)) {
+		slots = rx_slot;
+		count = rx_num;
 	} else {
-		if (!rx_slot) {
-			pr_err("%s: rx slot not found\n", __func__);
-			return -EINVAL;
-		}
-
-		for (i = 0; i < rx_num; i++)
-			pcfg->slim.ch_mapping[i] =   rx_slot[i];
-
-		pcfg->slim.num_channels = rx_num;
-
+		slots = tx_slot;
+		count = tx_num;
 	}
 
+	if (!slots || count > ARRAY_SIZE(mapping))
+		return -EINVAL;
+
+	for (i = 0; i < count; i++) {
+		if (slots[i] > U8_MAX)
+			return -EINVAL;
+
+		mapping[i] = slots[i];
+	}
+
+	memcpy(slim->ch_mapping, mapping, sizeof(mapping));
+	slim->num_channels = count;
 	return 0;
 }
 
@@ -529,6 +531,7 @@ static const struct snd_soc_dapm_route q6afe_dapm_routes[] = {
 	{"Slimbus4 Playback", NULL, "SLIMBUS_4_RX"},
 	{"Slimbus5 Playback", NULL, "SLIMBUS_5_RX"},
 	{"Slimbus6 Playback", NULL, "SLIMBUS_6_RX"},
+	{"Slimbus7 Playback", NULL, "SLIMBUS_7_RX"},
 
 	{"SLIMBUS_0_TX", NULL, "Slimbus Capture"},
 	{"SLIMBUS_1_TX", NULL, "Slimbus1 Capture"},
@@ -537,6 +540,7 @@ static const struct snd_soc_dapm_route q6afe_dapm_routes[] = {
 	{"SLIMBUS_4_TX", NULL, "Slimbus4 Capture"},
 	{"SLIMBUS_5_TX", NULL, "Slimbus5 Capture"},
 	{"SLIMBUS_6_TX", NULL, "Slimbus6 Capture"},
+	{"SLIMBUS_7_TX", NULL, "Slimbus7 Capture"},
 
 	{"Primary MI2S Playback", NULL, "PRI_MI2S_RX"},
 	{"Secondary MI2S Playback", NULL, "SEC_MI2S_RX"},
@@ -783,6 +787,7 @@ static const struct snd_soc_dapm_widget q6afe_dai_widgets[] = {
 	SND_SOC_DAPM_AIF_IN("SLIMBUS_4_RX", NULL, 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_IN("SLIMBUS_5_RX", NULL, 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_IN("SLIMBUS_6_RX", NULL, 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_IN("SLIMBUS_7_RX", NULL, 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("SLIMBUS_0_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("SLIMBUS_1_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("SLIMBUS_2_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
@@ -790,6 +795,7 @@ static const struct snd_soc_dapm_widget q6afe_dai_widgets[] = {
 	SND_SOC_DAPM_AIF_OUT("SLIMBUS_4_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("SLIMBUS_5_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("SLIMBUS_6_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_OUT("SLIMBUS_7_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_IN("SEN_MI2S_RX", NULL, 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("SEN_MI2S_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_IN("QUIN_MI2S_RX", NULL,

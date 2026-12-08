@@ -677,6 +677,37 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 	Q6AFE_CDC_DMA_TX_DAI(TX_CODEC_DMA_TX_5),
 	Q6AFE_CDC_DMA_RX_DAI(RX_CODEC_DMA_RX_6),
 	Q6AFE_CDC_DMA_RX_DAI(RX_CODEC_DMA_RX_7),
+	{
+		.name = "SLIMBUS_7_RX",
+		.id = SLIMBUS_7_RX,
+		.playback = {
+			.stream_name = "Slimbus7 Playback",
+			.rates = SNDRV_PCM_RATE_8000_384000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE |
+				   SNDRV_PCM_FMTBIT_S24_LE |
+				   SNDRV_PCM_FMTBIT_S32_LE,
+			.channels_min = 1,
+			.channels_max = 8,
+			.rate_min = 8000,
+			.rate_max = 384000,
+		},
+	}, {
+		.name = "SLIMBUS_7_TX",
+		.id = SLIMBUS_7_TX,
+		.capture = {
+			.stream_name = "Slimbus7 Capture",
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |
+				 SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_96000 |
+				 SNDRV_PCM_RATE_192000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE |
+				   SNDRV_PCM_FMTBIT_S24_LE |
+				   SNDRV_PCM_FMTBIT_S32_LE,
+			.channels_min = 1,
+			.channels_max = 8,
+			.rate_min = 8000,
+			.rate_max = 192000,
+		},
+	},
 };
 
 int q6dsp_audio_ports_of_xlate_dai_name(struct snd_soc_component *component,
@@ -703,47 +734,58 @@ struct snd_soc_dai_driver *q6dsp_audio_ports_set_config(struct device *dev,
 				int *num_dais)
 {
 	struct snd_soc_dai_driver *dais;
-	int i;
+	int i, count = 0;
 
-	dais = devm_kmemdup(dev, q6dsp_audio_fe_dais,
-			    sizeof(q6dsp_audio_fe_dais), GFP_KERNEL);
+	dais = devm_kcalloc(dev, ARRAY_SIZE(q6dsp_audio_fe_dais),
+			    sizeof(*dais), GFP_KERNEL);
 	if (!dais)
 		return ERR_PTR(-ENOMEM);
 
 	for (i = 0; i < ARRAY_SIZE(q6dsp_audio_fe_dais); i++) {
-		switch (dais[i].id) {
+		const struct snd_soc_dai_driver *port = &q6dsp_audio_fe_dais[i];
+		struct snd_soc_dai_driver *dai = &dais[count];
+
+		if ((port->id == SLIMBUS_7_RX || port->id == SLIMBUS_7_TX) &&
+		    !cfg->q6slim_ops)
+			continue;
+
+		*dai = *port;
+		switch (dai->id) {
 		case HDMI_RX:
 		case DISPLAY_PORT_RX:
-			dais[i].ops = cfg->q6hdmi_ops;
+			dai->ops = cfg->q6hdmi_ops;
 			break;
 		case DISPLAY_PORT_RX_1 ... DISPLAY_PORT_RX_7:
-			dais[i].ops = cfg->q6hdmi_ops;
+			dai->ops = cfg->q6hdmi_ops;
 			break;
 		case SLIMBUS_0_RX ... SLIMBUS_6_TX:
-			dais[i].ops = cfg->q6slim_ops;
+		case SLIMBUS_7_RX:
+		case SLIMBUS_7_TX:
+			dai->ops = cfg->q6slim_ops;
 			break;
 		case SENARY_MI2S_RX ... SENARY_MI2S_TX:
 		case QUINARY_MI2S_RX ... QUINARY_MI2S_TX:
 		case PRIMARY_MI2S_RX ... QUATERNARY_MI2S_TX:
 		case LPI_MI2S_RX_0 ... LPI_MI2S_TX_4:
 		case LPI_MI2S_RX_5 ... LPI_MI2S_TX_6:
-			dais[i].ops = cfg->q6i2s_ops;
+			dai->ops = cfg->q6i2s_ops;
 			break;
 		case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
-			dais[i].ops = cfg->q6tdm_ops;
+			dai->ops = cfg->q6tdm_ops;
 			break;
 		case WSA_CODEC_DMA_RX_0 ... RX_CODEC_DMA_RX_7:
-			dais[i].ops = cfg->q6dma_ops;
+			dai->ops = cfg->q6dma_ops;
 			break;
 		case USB_RX:
-			dais[i].ops = cfg->q6usb_ops;
+			dai->ops = cfg->q6usb_ops;
 			break;
 		default:
 			break;
 		}
+		count++;
 	}
 
-	*num_dais = ARRAY_SIZE(q6dsp_audio_fe_dais);
+	*num_dais = count;
 	return dais;
 }
 EXPORT_SYMBOL_GPL(q6dsp_audio_ports_set_config);
