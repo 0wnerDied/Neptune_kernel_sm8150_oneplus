@@ -374,6 +374,7 @@
 #define SMB5_DASH_ICL_UA				1800000
 #define SMB5_DASH_RESTORE_DELAY_MS			100
 #define SMB5_DASH_RESTORE_RETRIES			4
+#define SMB5_USB_DEFAULT_VOLTAGE_UV			5000000
 /* The voltage on the SMB5 USBIN current-sense channel is 0.2 V/A. */
 #define SMB5_USBIN_UV_TO_UA				5
 #define SMB5_MID_VALID_MIN_UV				1000000
@@ -1493,6 +1494,7 @@ EXPORT_SYMBOL_GPL(qcom_smb5_release_dash_input);
 
 static const enum power_supply_property smb5_pd_properties[] = {
 	POWER_SUPPLY_PROP_PD_ACTIVE,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX,
 };
 
 static int smb5_get_pd_property(struct power_supply *psy,
@@ -1500,7 +1502,33 @@ static int smb5_get_pd_property(struct power_supply *psy,
 				enum power_supply_property prop,
 				union power_supply_propval *val)
 {
-	return power_supply_get_property_direct(data, prop, val);
+	struct smb_chip *chip = power_supply_get_drvdata(psy);
+	union power_supply_propval pd;
+	unsigned int options;
+	int ret;
+
+	if (prop != POWER_SUPPLY_PROP_VOLTAGE_MAX)
+		return power_supply_get_property_direct(data, prop, val);
+
+	ret = power_supply_get_property_direct(data, POWER_SUPPLY_PROP_PD_ACTIVE, &pd);
+	if (ret)
+		return ret;
+
+	if (pd.intval != POWER_SUPPLY_PD_INACTIVE) {
+		ret = power_supply_get_property_direct(data, prop, val);
+		if (ret)
+			return ret;
+		return val->intval > 0 ? 0 : -ENODATA;
+	}
+
+	ret = regmap_read(chip->regmap, chip->base + USBIN_OPTIONS_1_CFG, &options);
+	if (ret)
+		return ret;
+	if (options & HVDCP_EN_BIT)
+		return -ENODATA;
+
+	val->intval = SMB5_USB_DEFAULT_VOLTAGE_UV;
+	return 0;
 }
 
 static const struct power_supply_ext smb5_pd_extension = {
