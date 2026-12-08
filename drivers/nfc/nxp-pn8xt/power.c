@@ -25,6 +25,9 @@
 #define PN8XT_DWP_TIMEOUT_MS 500
 #define PN8XT_ESE_TIMEOUT_MS 200
 
+/* The arm64 Qualcomm HAL encodes these scalar ioctls with unsigned long. */
+#define PN8XT_NQ64_IOCTL(cmd) _IOW(_IOC_TYPE(cmd), _IOC_NR(cmd), __u64)
+
 /* Access and event values shared with the PN8xT HAL. */
 enum pn8xt_state {
 	ST_SPI_SVDD_SY_START = 0x0001,
@@ -563,12 +566,15 @@ long pn8xt_power_ioctl(struct pn8xt_power *power, unsigned int cmd, unsigned lon
 
 	switch (cmd) {
 	case PN8XT_GET_ESE_ACCESS:
+	case PN8XT_NQ64_IOCTL(PN8XT_GET_ESE_ACCESS):
 		if (arg > UINT_MAX)
 			return -EINVAL;
 		return pn8xt_acquire_ese(power, arg);
 	case PN8XT_REL_SVDD_WAIT:
+	case PN8XT_NQ64_IOCTL(PN8XT_REL_SVDD_WAIT):
 		return pn8xt_acknowledge(power, PN8XT_ACK_SVDD, arg);
 	case PN8XT_REL_DWP_WAIT:
+	case PN8XT_NQ64_IOCTL(PN8XT_REL_DWP_WAIT):
 		return pn8xt_acknowledge(power, PN8XT_ACK_DWP, arg);
 	}
 
@@ -589,13 +595,16 @@ long pn8xt_power_ioctl(struct pn8xt_power *power, unsigned int cmd, unsigned lon
 		wake_up(&power->dwp_wait);
 		return ret;
 	case PN8XT_SET_NFC_SERVICE_PID:
+	case PN8XT_NQ64_IOCTL(PN8XT_SET_NFC_SERVICE_PID):
 		return pn8xt_set_service(power, arg);
 	case PN8XT_SET_POWER_SCM:
+	case PN8XT_NQ64_IOCTL(PN8XT_SET_POWER_SCM):
 		if (arg != PN80T_LEGACY_PWR_SCM && arg != PN80T_EXT_PMU_SCM)
 			return -EINVAL;
 		power->scheme = arg;
 		return 0;
 	case PN8XT_SET_DN_STATUS:
+	case PN8XT_NQ64_IOCTL(PN8XT_SET_DN_STATUS):
 		return set_jcop_download_state(power, arg);
 	case PN8XT_SECURE_TIMER_SESSION:
 		if (arg > UINT_MAX)
