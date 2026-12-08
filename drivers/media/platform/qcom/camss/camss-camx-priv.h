@@ -23,6 +23,7 @@ struct camss_camx_eeprom;
 struct camss_camx_flash;
 struct clk;
 struct camx_ife_frame;
+struct camx_ife_iq;
 struct camss_camx_ois;
 struct camss_camx_sensor;
 struct csiphy_device;
@@ -89,6 +90,7 @@ struct camss_camx_ife {
 	struct camss_video *video;
 	struct csiphy_device *phy;
 	struct v4l2_subdev *sensor;
+	struct cam_isp_out_port_info out;
 	struct media_link *added_links[2];
 	struct v4l2_mbus_framefmt old_phy_fmt[MSM_CSIPHY_PADS_NUM];
 	struct v4l2_mbus_framefmt old_csid_fmt[MSM_CSID_PADS_NUM];
@@ -96,6 +98,7 @@ struct camss_camx_ife {
 	struct v4l2_format old_video_fmt;
 	struct file *lease;
 	struct camx_ife_frame *init_frame;
+	struct camx_ife_iq *init_iq;
 	struct workqueue_struct *complete_wq;
 	struct work_struct rearm;
 	struct work_struct report_sof;
@@ -278,10 +281,16 @@ int camss_camx_read_packet_section(struct cam_crm_memory *mem,
 				   const struct camx_packet *pkt, u32 section,
 				   size_t bytes, void *dest);
 
-struct camx_ife_output {
+struct camx_ife_buffer_plane {
 	u32 handle;
 	u32 offset;
+	u32 stride;
 	u32 length;
+};
+
+struct camx_ife_output {
+	struct camx_ife_buffer_plane planes[2];
+	unsigned int num_planes;
 	s32 fence;
 };
 
@@ -293,6 +302,7 @@ enum camx_ife_packet_type {
 struct camx_ife_config {
 	struct camx_ife_votes votes;
 	struct camx_ife_output output;
+	struct camx_ife_iq *iq;
 	u64 request_id;
 	enum camx_ife_packet_type type;
 	bool flush_halt;
@@ -300,12 +310,13 @@ struct camx_ife_config {
 
 int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 				const struct cam_config_dev_cmd *cmd,
-				const struct v4l2_pix_format_mplane *pix,
+				const struct camss_camx_ife *ife,
 				struct camx_ife_config *config);
 int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_buf *desc,
-			    const struct v4l2_pix_format_mplane *pix,
+			   const struct camss_camx_ife *ife,
 			    const struct camx_packet_patch *patches, unsigned int num_patches,
-			    bool *flush_halt);
+			   struct camx_ife_config *config);
+void camss_camx_apply_ife_iq(struct vfe_line *line, const struct camx_ife_iq *iq);
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_OIS)
 void camss_camx_ois_register(struct camss *camss);
