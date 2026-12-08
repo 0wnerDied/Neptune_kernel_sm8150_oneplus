@@ -12,6 +12,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/kref.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
@@ -31,6 +32,8 @@
 
 #define PN553_MAX_TRANSFER 512
 #define PN553_WAKEUP_MS 5000
+#define PN553_ROM_REPLY_LEN 14
+#define PN553_ROM_READY_US 2000000
 
 struct pn8xt_nfc {
 	struct kref ref;
@@ -258,6 +261,45 @@ static const struct file_operations pn553_fops = {
 #endif
 };
 
+static int pn553_read_rom_version(struct pn8xt_nfc *nfc)
+{
+	/* Boot ROM Get Version frame, including its CRC. */
+	static const u8 get_version[] = { 0x00, 0x04, 0xf1, 0x00, 0x00, 0x00, 0x6e, 0xef };
+	int level, ret;
+
+	ret = pn8xt_power_ioctl(nfc->power, PN8XT_SET_PWR, PN553_DOWNLOAD_RESET);
+	if (ret)
+		return ret;
+
+	memcpy(nfc->rx_buf, get_version, sizeof(get_version));
+	ret = i2c_master_send(nfc->client, nfc->rx_buf, sizeof(get_version));
+	if (ret != sizeof(get_version)) {
+		ret = ret < 0 ? ret : -EIO;
+		goto power_off;
+	}
+
+	ret = read_poll_timeout(gpiod_get_value_cansleep, level, level,
+				1000, PN553_ROM_READY_US, false, nfc->irq_gpio);
+	if (ret)
+		goto power_off;
+	if (level < 0) {
+		ret = level;
+		goto power_off;
+	}
+
+	ret = i2c_master_recv(nfc->client, nfc->rx_buf, PN553_ROM_REPLY_LEN);
+	if (ret == PN553_ROM_REPLY_LEN && !nfc->rx_buf[2]) {
+		dev_dbg(&nfc->client->dev, "boot ROM hardware version %#x\n", nfc->rx_buf[3]);
+		ret = 0;
+	} else if (ret >= 0) {
+		ret = -EIO;
+	}
+
+power_off:
+	pn8xt_power_ioctl(nfc->power, PN8XT_SET_PWR, PN553_POWER_OFF);
+	return ret;
+}
+
 static int pn553_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -329,6 +371,10 @@ static int pn553_probe(struct i2c_client *client)
 		ret = PTR_ERR(nfc->power);
 		goto put;
 	}
+
+	ret = pn553_read_rom_version(nfc);
+	if (ret)
+		dev_warn(dev, "failed to read boot ROM hardware version: %d\n", ret);
 
 	ret = request_irq(client->irq, pn553_irq, IRQF_NO_AUTOEN, "pn553", nfc);
 	if (ret)

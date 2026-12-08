@@ -11,6 +11,14 @@ struct pn8xt_nfc;
 struct pn8xt_power;
 struct spi_driver;
 
+enum pn553_power_request {
+	PN553_POWER_OFF,
+	PN553_POWER_ON,
+	PN553_DOWNLOAD_RESET,
+	PN553_ISO_RESET,
+	PN553_DOWNLOAD_ENABLE,
+};
+
 /* /dev/pn553 takes a scalar, except for the status output pointer. */
 #define PN8XT_SET_PWR _IOW(0xe9, 0x01, __u32)
 #define PN8XT_SET_SPI_PWR _IOW(0xe9, 0x02, __u32)
