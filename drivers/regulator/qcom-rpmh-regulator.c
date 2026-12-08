@@ -2150,7 +2150,7 @@ static const struct of_device_id __maybe_unused rpmh_regulator_match_table[] = {
 		.compatible = "qcom,pm660l-rpmh-regulators",
 		.data = pm660l_vreg_data,
 	},
-	{}
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, rpmh_regulator_match_table);
 
