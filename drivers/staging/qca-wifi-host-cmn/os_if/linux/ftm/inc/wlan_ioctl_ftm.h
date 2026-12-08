@@ -32,6 +32,6 @@
  * Return: 0 on success, otherwise the error code.
  */
 int wlan_ioctl_ftm_testmode_cmd(struct wlan_objmgr_pdev *pdev, int cmd,
-				uint8_t *userdata);
+				u8 __user *userdata);
 
 #endif

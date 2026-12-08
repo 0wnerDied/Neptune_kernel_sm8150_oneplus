@@ -29,13 +29,13 @@
 #include <wlan_ioctl_ftm.h>
 
 static QDF_STATUS
-wlan_process_ftm_ioctl_cmd(struct wlan_objmgr_pdev *pdev, uint8_t *userdata)
+wlan_process_ftm_ioctl_cmd(struct wlan_objmgr_pdev *pdev, u8 __user *userdata)
 {
 	uint8_t *buffer;
 	QDF_STATUS error;
 	int length;
 
-	if (get_user(length, (uint32_t *)userdata) != 0)
+	if (get_user(length, (u32 __user *)userdata) != 0)
 		return QDF_STATUS_E_FAILURE;
 
 	if (length > WLAN_FTM_DATA_MAX_LEN)
@@ -56,7 +56,7 @@ wlan_process_ftm_ioctl_cmd(struct wlan_objmgr_pdev *pdev, uint8_t *userdata)
 }
 
 static QDF_STATUS
-wlan_process_ftm_ioctl_rsp(struct wlan_objmgr_pdev *pdev, uint8_t *userdata)
+wlan_process_ftm_ioctl_rsp(struct wlan_objmgr_pdev *pdev, u8 __user *userdata)
 {
 	uint8_t *buffer;
 	QDF_STATUS error;
@@ -81,7 +81,7 @@ wlan_process_ftm_ioctl_rsp(struct wlan_objmgr_pdev *pdev, uint8_t *userdata)
 
 int
 wlan_ioctl_ftm_testmode_cmd(struct wlan_objmgr_pdev *pdev, int cmd,
-			    uint8_t *userdata)
+			    u8 __user *userdata)
 {
 	QDF_STATUS error;
 	struct wifi_ftm_pdev_priv_obj *ftm_pdev_obj;

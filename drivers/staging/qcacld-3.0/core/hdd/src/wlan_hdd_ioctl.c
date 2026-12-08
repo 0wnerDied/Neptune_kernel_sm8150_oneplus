@@ -18,6 +18,8 @@
 
 /* Include Files */
 
+#include <linux/compat.h>
+#include <linux/uaccess.h>
 #include "osif_sync.h"
 #include <wlan_hdd_includes.h>
 #include <wlan_hdd_wowl.h>
@@ -8370,7 +8372,8 @@ exit:
 }
 
 #ifdef CONFIG_COMPAT
-static int hdd_driver_compat_ioctl(struct hdd_adapter *adapter, struct ifreq *ifr)
+static int hdd_driver_compat_ioctl(struct hdd_adapter *adapter,
+				   void __user *data)
 {
 	struct {
 		compat_uptr_t buf;
@@ -8378,53 +8381,37 @@ static int hdd_driver_compat_ioctl(struct hdd_adapter *adapter, struct ifreq *if
 		int total_len;
 	} compat_priv_data;
 	struct hdd_priv_data priv_data;
-	int ret = 0;
 
-	/*
-	 * Note that adapter and ifr have already been verified by caller,
-	 * and HDD context has also been validated
-	 */
-	if (copy_from_user(&compat_priv_data, ifr->ifr_data,
-			   sizeof(compat_priv_data))) {
-		ret = -EFAULT;
-		goto exit;
-	}
+	if (copy_from_user(&compat_priv_data, data, sizeof(compat_priv_data)))
+		return -EFAULT;
+
 	priv_data.buf = compat_ptr(compat_priv_data.buf);
 	priv_data.used_len = compat_priv_data.used_len;
 	priv_data.total_len = compat_priv_data.total_len;
-	ret = hdd_driver_command(adapter, &priv_data);
-exit:
-	return ret;
-}
-#else /* CONFIG_COMPAT */
-static int hdd_driver_compat_ioctl(struct hdd_adapter *adapter, struct ifreq *ifr)
-{
-	/* will never be invoked */
-	return 0;
-}
-#endif /* CONFIG_COMPAT */
 
-static int hdd_driver_ioctl(struct hdd_adapter *adapter, struct ifreq *ifr)
+	return hdd_driver_command(adapter, &priv_data);
+}
+#endif
+
+static int hdd_driver_ioctl(struct hdd_adapter *adapter, void __user *data)
 {
 	struct hdd_priv_data priv_data;
-	int ret = 0;
 
-	/*
-	 * Note that adapter and ifr have already been verified by caller,
-	 * and HDD context has also been validated
-	 */
-	if (copy_from_user(&priv_data, ifr->ifr_data, sizeof(priv_data)))
-		ret = -EFAULT;
-	else
-		ret = hdd_driver_command(adapter, &priv_data);
+#ifdef CONFIG_COMPAT
+	if (in_compat_syscall())
+		return hdd_driver_compat_ioctl(adapter, data);
+#endif
 
-	return ret;
+	if (copy_from_user(&priv_data, data, sizeof(priv_data)))
+		return -EFAULT;
+
+	return hdd_driver_command(adapter, &priv_data);
 }
 
 /**
  * __hdd_ioctl() - ioctl handler for wlan network interfaces
  * @dev: device upon which the ioctl was received
- * @ifr: ioctl request information
+ * @data: userspace ioctl payload
  * @cmd: ioctl command
  *
  * This function does initial processing of wlan device ioctls.
@@ -8439,7 +8426,7 @@ static int hdd_driver_ioctl(struct hdd_adapter *adapter, struct ifreq *ifr)
  *
  * Return: 0 on success, non-zero on error
  */
-static int __hdd_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
+static int __hdd_ioctl(struct net_device *dev, void __user *data, int cmd)
 {
 	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(dev);
 	struct hdd_context *hdd_ctx;
@@ -8453,7 +8440,7 @@ static int __hdd_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
 		goto exit;
 	}
 
-	if ((!ifr) || (!ifr->ifr_data)) {
+	if (!data) {
 		hdd_err("invalid data cmd: %d", cmd);
 		ret = -EINVAL;
 		goto exit;
@@ -8461,7 +8448,7 @@ static int __hdd_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
 #if  defined(QCA_WIFI_FTM) && defined(LINUX_QCMBR)
 	if (QDF_GLOBAL_FTM_MODE == hdd_get_conparam()) {
 		if (SIOCIOCTLTX99 == cmd) {
-			ret = wlan_hdd_qcmbr_unified_ioctl(adapter, ifr);
+			ret = wlan_hdd_qcmbr_unified_ioctl(adapter, data);
 			goto exit;
 		}
 	}
@@ -8474,10 +8461,7 @@ static int __hdd_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
 
 	switch (cmd) {
 	case (SIOCDEVPRIVATE + 1):
-		if (in_compat_syscall())
-			ret = hdd_driver_compat_ioctl(adapter, ifr);
-		else
-			ret = hdd_driver_ioctl(adapter, ifr);
+		ret = hdd_driver_ioctl(adapter, data);
 		break;
 	default:
 		hdd_warn("unknown ioctl %d", cmd);
@@ -8493,6 +8477,7 @@ exit:
  * hdd_ioctl() - ioctl handler (wrapper) for wlan network interfaces
  * @net_dev: device upon which the ioctl was received
  * @ifr: ioctl request information
+ * @data: userspace ioctl payload
  * @cmd: ioctl command
  *
  * This function acts as an SSR-protecting wrapper to __hdd_ioctl()
@@ -8500,7 +8485,8 @@ exit:
  *
  * Return: 0 on success, non-zero on error
  */
-int hdd_ioctl(struct net_device *net_dev, struct ifreq *ifr, int cmd)
+int hdd_ioctl(struct net_device *net_dev, struct ifreq *ifr,
+	      void __user *data, int cmd)
 {
 	struct osif_vdev_sync *vdev_sync;
 	int errno;
@@ -8509,7 +8495,7 @@ int hdd_ioctl(struct net_device *net_dev, struct ifreq *ifr, int cmd)
 	if (errno)
 		return errno;
 
-	errno = __hdd_ioctl(net_dev, ifr, cmd);
+	errno = __hdd_ioctl(net_dev, data, cmd);
 
 	osif_vdev_sync_op_stop(vdev_sync);
 
