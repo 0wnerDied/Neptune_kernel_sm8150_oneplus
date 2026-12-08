@@ -20438,7 +20438,9 @@ F:	drivers/misc/oneplus-ir-proximity.c
 ONEPLUS GUACAMOLE POP-UP CAMERA
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
+F:	Documentation/ABI/testing/sysfs-platform-guacamole-popup
 F:	Documentation/devicetree/bindings/media/oneplus,guacamole-camera-popup.yaml
+F:	drivers/media/platform/qcom/guacamole-camera-popup.c
 
 ONEPLUS PN8XT NFC AND SECURE ELEMENT
 M:	0wnerDied <l7z@0b1t.tech>
