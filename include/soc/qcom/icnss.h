@@ -124,6 +124,8 @@ extern void icnss_enable_irq(struct device *dev, unsigned int ce_id);
 extern void icnss_disable_irq(struct device *dev, unsigned int ce_id);
 extern int icnss_get_soc_info(struct device *dev, struct icnss_soc_info *info);
 int icnss_get_dms_mac_addr(struct device *dev, u8 addr[ETH_ALEN]);
+int icnss_get_oem_wlan_secondary_addr(struct device *dev, const u8 primary[ETH_ALEN],
+				      u8 secondary[ETH_ALEN]);
 extern int icnss_ce_free_irq(struct device *dev, unsigned int ce_id, void *ctx);
 extern int icnss_ce_request_irq(struct device *dev, unsigned int ce_id,
 	irqreturn_t (*handler)(int, void *),

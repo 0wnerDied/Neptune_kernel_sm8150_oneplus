@@ -2102,7 +2102,7 @@ struct hdd_context {
 	struct qdf_mac_addr derived_mac_addr[QDF_MAX_CONCURRENCY_PERSONA];
 	uint32_t num_provisioned_addr;
 	uint32_t num_derived_addr;
-	bool dms_mac_only;
+	bool modem_mac_only;
 	unsigned long provisioned_intf_addr_mask;
 	unsigned long derived_intf_addr_mask;
 
