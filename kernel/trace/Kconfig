@@ -871,6 +871,15 @@ config BPF_EVENTS
 	  This allows the user to attach BPF programs to kprobe, uprobe, and
 	  tracepoint events.
 
+config ANDROID_LEGACY_SCHED_PROCESS_FREE
+	bool "Legacy Android sched_process_free tracepoint layout"
+	depends on BPF_EVENTS
+	help
+	  Keep the fixed-size task name in sched_process_free for Android
+	  userspace that uses a fixed PID offset in its CPU accounting BPF
+	  program. Enable this when running Android 14 userspace with the
+	  legacy tracepoint layout.
+
 config DYNAMIC_EVENTS
 	def_bool n
 
