@@ -18,6 +18,11 @@ properties:
     enum:
       - qcom,q6core
 
+  qcom,dma-device:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Audio DMA device whose IOMMU mapping outlives the APR endpoint.
+
 required:
   - compatible
 
