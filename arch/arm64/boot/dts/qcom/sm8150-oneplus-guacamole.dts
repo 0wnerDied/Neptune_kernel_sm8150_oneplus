@@ -89,6 +89,35 @@
 	status = "okay";
 };
 
+&i2c1 {
+	clock-frequency = <100000>;
+	status = "okay";
+
+	hall_up: magnetometer@c {
+		compatible = "magnachip,mxm1120";
+		reg = <0x0c>;
+		label = "camera-popup-up";
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <120 IRQ_TYPE_LEVEL_LOW>;
+		vdd-supply = <&vreg_l7c_3p0>;
+		vio-supply = <&vreg_l8c_1p8>;
+		#io-channel-cells = <0>;
+	};
+
+	hall_down: magnetometer@d {
+		compatible = "magnachip,mxm1120";
+		reg = <0x0d>;
+		label = "camera-popup-down";
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <121 IRQ_TYPE_LEVEL_LOW>;
+		vdd-supply = <&vreg_l7c_3p0>;
+		vio-supply = <&vreg_l8c_1p8>;
+		#io-channel-cells = <0>;
+	};
+};
+
 &i2c4 {
 	clock-frequency = <100000>;
 	status = "okay";
