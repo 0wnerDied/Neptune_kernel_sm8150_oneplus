@@ -335,22 +335,36 @@
 };
 
 		aw8697: vibrator@5a {
+&spmi_bus {
+	pmic@2 {
+		charger@1000 {
+			compatible = "qcom,pm8150b-charger";
+			reg = <0x1000>;
 			monitored-battery = <&guacamole_battery>;
 			qcom,fuel-gauge = <&fuel_gauge>;
 			qcom,usb-data-controller = <&usb_1_dwc3>;
 			pinctrl-names = "default";
 			pinctrl-0 = <&usb_vbus_cutoff>;
 			usb-vbus-cutoff-gpios = <&pm8150_gpios 9 GPIO_ACTIVE_HIGH>;
+			interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
 				     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>,
 				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
 				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
 			interrupt-names = "usb-plugin", "usbin-icl-change",
 					  "chg-state-change", "usbin-src-change";
+			io-channels = <&pm8150b_adc ADC5_USB_IN_I>,
+				      <&pm8150b_adc ADC5_USB_IN_V_16>,
+				      <&pm8150b_adc ADC5_MID_CHG_DIV6>;
+			io-channel-names = "usbin_i", "usbin_v", "mid_voltage";
+		};
+	};
 };
 
 &pon {
 	qcom,disable-key-s2-reset;
 	qcom,s3-src = "kpdpwr-and-resin";
+};
+
 	aboard_id0: aboard-id0-state {
 		pins = "gpio1";
 		function = "normal";
@@ -378,6 +392,12 @@
 		qcom,pre-scaling = <1 16>;
 		label = "usb_in_v_div_16";
 	};
+
+	channel@1e {
+		reg = <ADC5_MID_CHG_DIV6>;
+		qcom,pre-scaling = <1 6>;
+		label = "chg_mid";
+	};
 };
 
 &q6afedai {
@@ -402,6 +422,10 @@
 
 &qupv3_id_1 {
 	status = "okay";
+};
+
+&qupv3_id_2 {
+	status = "okay";
 	aboard_id1: aboard-id1-state {
 		pins = "gpio2";
 		function = "normal";
@@ -410,10 +434,6 @@
 		input-enable;
 	};
 
-};
-
-&qupv3_id_2 {
-	status = "okay";
 };
 
 &spi0 {
@@ -722,6 +742,7 @@
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
 	};
 
+};
 &slpi_smp2p {
 	wakeup-source;
 
@@ -738,7 +759,6 @@
 	};
 };
 
-};
 
 &q6routing {
 	#sound-dai-cells = <1>;
