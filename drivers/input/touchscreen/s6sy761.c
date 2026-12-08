@@ -157,6 +157,7 @@ static void s6sy761_report_coordinates(struct s6sy761_data *sdata,
 	input_report_abs(sdata->input, ABS_MT_TOUCH_MINOR, minor);
 	input_report_abs(sdata->input, ABS_MT_PRESSURE, z);
 
+	input_mt_sync_frame(sdata->input);
 	input_sync(sdata->input);
 }
 
@@ -166,6 +167,7 @@ static void s6sy761_report_release(struct s6sy761_data *sdata,
 	input_mt_slot(sdata->input, tid);
 	input_mt_report_slot_state(sdata->input, MT_TOOL_FINGER, false);
 
+	input_mt_sync_frame(sdata->input);
 	input_sync(sdata->input);
 }
 
