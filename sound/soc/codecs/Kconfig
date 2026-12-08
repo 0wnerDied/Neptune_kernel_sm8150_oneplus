@@ -281,6 +281,7 @@ config SND_SOC_ALL_CODECS
 	imply SND_SOC_TAS6424
 	imply SND_SOC_TAS675X
 	imply SND_SOC_TDA7419
+	imply SND_SOC_TFA9874
 	imply SND_SOC_TFA9879
 	imply SND_SOC_TFA989X
 	imply SND_SOC_TLV320ADC3XXX
@@ -2293,6 +2294,17 @@ config SND_SOC_TDA7419
 	depends on I2C
 	select REGMAP_I2C
 
+config SND_SOC_TFA9874
+	tristate "NXP TFA9874 amplifier"
+	depends on I2C
+	select CRYPTO_LIB_SHA256
+	select FW_LOADER
+	help
+	  Identify NXP TFA9874 speaker amplifiers and validate the OnePlus SM8150
+	  amplifier profiles on the native I2S interface.
+	  With NVMEM enabled, provide the calibrated coil resistance stored
+	  in each amplifier's MTP.
+
 config SND_SOC_TFA9879
 	tristate "NXP Semiconductors TFA9879 amplifier"
 	depends on I2C
@@ -2457,6 +2469,7 @@ config SND_SOC_WCD934X
 	depends on SOUNDWIRE || !SOUNDWIRE
 	select REGMAP_IRQ
 	select REGMAP_SLIMBUS
+	select SND_HWDEP
 	select SND_SOC_WCD_CLASSH
 	select SND_SOC_WCD_COMMON
 	select SND_SOC_WCD_MBHC
@@ -2464,6 +2477,18 @@ config SND_SOC_WCD934X
 	help
 	  The WCD9340/9341 is a audio codec IC Integrated in
 	  Qualcomm SoCs like SDM845.
+
+config SND_SOC_WCD934X_WDSP
+	bool "WCD9340 voice DSP support"
+	depends on SND_SOC_WCD934X && MFD_WCD934X && ARCH_QCOM
+	depends on SPI_MASTER && FW_LOADER=y && SYSFS && !CPU_BIG_ENDIAN
+	select QCOM_MDT_LOADER
+	select RPMSG_QCOM_GLINK_SPI
+	help
+	  Boot the WCD9340 voice DSP over its SPI memory interface and
+	  expose the codec DSP control device for sound trigger clients.
+	  Enable this on boards that connect the DSP SPI port to the host.
+	  The driver loads the cpe_9340 firmware through the firmware loader.
 
 config SND_SOC_WCD937X
 	depends on SND_SOC_WCD937X_SDW
@@ -2523,6 +2548,15 @@ config SND_SOC_WCD939X_SDW
 	help
 	  The WCD9390/9395 is a audio codec IC Integrated in
 	  Qualcomm SoCs like SM8650.
+
+config SND_SOC_WCN3990_SLIM
+	tristate "Qualcomm WCN3990 SlimBus codec"
+	depends on SLIMBUS
+	help
+	  Enable the SlimBus audio interface for Bluetooth A2DP playback and
+	  SCO playback and capture on the Qualcomm WCN3990 radio.
+	  The host Bluetooth driver powers the radio and loads its firmware.
+	  An ASoC machine driver connects the codec to the DSP audio links.
 
 config SND_SOC_WM0010
 	tristate
