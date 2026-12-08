@@ -237,8 +237,9 @@ static int camx_ife_parse_port(const struct cam_acquire_hw_cmd_v1 *cmd,
 	if (copy_from_user(port, u64_to_user_ptr(address), sizeof(*port)))
 		return -EFAULT;
 
-	if (port->num_out_res != 1 || port->res_type != CAM_ISP_IFE_IN_RES_PHY_0 ||
-	    port->lane_type != CAM_ISP_LANE_TYPE_DPHY || port->vc ||
+	if (port->num_out_res != 1 || port->res_type < CAM_ISP_IFE_IN_RES_PHY_0 ||
+	    port->res_type > CAM_ISP_IFE_IN_RES_PHY_3 ||
+	    port->lane_type > CAM_ISP_LANE_TYPE_CPHY || port->vc ||
 	    port->dt != MIPI_CSI2_DT_RAW10 || port->format != CAM_FORMAT_MIPI_RAW_10 ||
 	    port->usage_type != CAM_ISP_RES_USAGE_SINGLE || port->batch_size > 1 ||
 	    port->dsp_mode || out->res_type != CAM_ISP_IFE_OUT_RES_RAW_DUMP ||
@@ -264,6 +265,7 @@ static int camx_ife_check_source(struct csiphy_device *phy, struct v4l2_subdev *
 		[CAM_ISP_PATTERN_BAYER_GBGBGB] = MEDIA_BUS_FMT_SGBRG10_1X10,
 	};
 	struct v4l2_subdev_format format = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
+	bool cphy = port->lane_type == CAM_ISP_LANE_TYPE_CPHY;
 	const struct csiphy_lanes_cfg *lanes;
 	struct media_pad *remote;
 	u32 lane_cfg = 0;
@@ -274,8 +276,9 @@ static int camx_ife_check_source(struct csiphy_device *phy, struct v4l2_subdev *
 	if (!remote || remote->entity != &sensor->entity || !phy->cfg.csi2)
 		return -ENOLINK;
 	lanes = &phy->cfg.csi2->lane_cfg;
-	if (lanes->bus_type != V4L2_MBUS_CSI2_DPHY || lanes->num_data < 1 ||
-	    lanes->num_data > 4 || lanes->num_data != port->lane_num)
+	if (lanes->bus_type != (cphy ? V4L2_MBUS_CSI2_CPHY : V4L2_MBUS_CSI2_DPHY) ||
+	    lanes->num_data < 1 || lanes->num_data > (cphy ? 3 : 4) ||
+	    lanes->num_data != port->lane_num)
 		return -EINVAL;
 	for (i = 0; i < lanes->num_data; i++)
 		lane_cfg |= (u32)lanes->data[i].pos << (4 * i);
@@ -330,9 +333,10 @@ static int camx_ife_set_formats(struct csiphy_device *phy, struct csid_device *c
 	return 0;
 }
 
-static void camx_ife_restore_formats(struct camss_camx_ife *ife, struct vfe_line *line)
+static void camx_ife_restore_formats(struct camss_camx_ife *ife, struct csiphy_device *phy,
+				    struct vfe_line *line)
 {
-	memcpy(ife->camss->csiphy[0].fmt, ife->old_phy_fmt, sizeof(ife->old_phy_fmt));
+	memcpy(phy->fmt, ife->old_phy_fmt, sizeof(ife->old_phy_fmt));
 	memcpy(ife->camss->csid[0].fmt, ife->old_csid_fmt, sizeof(ife->old_csid_fmt));
 	memcpy(line->fmt, ife->old_vfe_fmt, sizeof(ife->old_vfe_fmt));
 	line->video_out.active_fmt = ife->old_video_fmt;
@@ -355,11 +359,11 @@ static void camx_ife_restore_links(struct camss_camx_ife *ife)
 	}
 }
 
-static int camx_ife_pin_route(struct camss_camx_ife *ife, struct v4l2_subdev *sensor,
+static int camx_ife_pin_route(struct camss_camx_ife *ife, struct csiphy_device *phy,
+			      struct v4l2_subdev *sensor,
 			      const struct cam_isp_in_port_info *port)
 {
 	struct camss *camss = ife->camss;
-	struct csiphy_device *phy = &camss->csiphy[0];
 	struct csid_device *csid = &camss->csid[0];
 	struct vfe_line *line = &camss->vfe[0].line[VFE_LINE_PIX];
 	struct camss_video *video = &line->video_out;
@@ -407,12 +411,13 @@ static int camx_ife_pin_route(struct camss_camx_ife *ife, struct v4l2_subdev *se
 	if (ret)
 		goto restore_formats;
 	ife->video = video;
+	ife->phy = phy;
 	ife->sensor = sensor;
 
 	return 0;
 
 restore_formats:
-	camx_ife_restore_formats(ife, line);
+	camx_ife_restore_formats(ife, phy, line);
 restore_links:
 	camx_ife_restore_links(ife);
 	return ret;
@@ -598,9 +603,7 @@ struct camss_video *camss_camx_ife_phy_ready(struct camss_camx *camx, s32 sessio
 	struct camss_camx_ife *ife = &camx->ife;
 
 	lockdep_assert_held(&camx->lock);
-	if (ife->state != CAMX_IFE_STREAMING || ife->session != session ||
-	    !ife->sensor ||
-	    camss_camx_sensor_for_session(camx, session, phy->id) != ife->sensor)
+	if (ife->state != CAMX_IFE_STREAMING || ife->session != session || ife->phy != phy)
 		return NULL;
 
 	return ife->video;
@@ -630,9 +633,10 @@ void camss_camx_ife_release_route(struct camss_camx *camx)
 	guard(mutex)(&video->q_lock);
 	guard(mutex)(&ife->camss->media_dev.graph_mutex);
 	__media_pipeline_stop(&video->pad);
-	camx_ife_restore_formats(ife, line);
+	camx_ife_restore_formats(ife, ife->phy, line);
 	camx_ife_restore_links(ife);
 	ife->video = NULL;
+	ife->phy = NULL;
 	ife->sensor = NULL;
 }
 
@@ -774,9 +778,11 @@ static int camx_ife_stream(struct camss_camx *camx, void __user *arg, u32 size,
 
 static int camx_ife_acquire_hw(struct camss_camx *camx, void __user *arg, u32 size)
 {
+	struct camss_camx_ife *ife = &camx->ife;
 	struct cam_acquire_hw_cmd_v1 cmd;
 	struct cam_isp_in_port_info port;
 	struct v4l2_subdev *sensor;
+	unsigned int phy_id;
 	int ret;
 
 	if (size != sizeof(cmd))
@@ -786,20 +792,22 @@ static int camx_ife_acquire_hw(struct camss_camx *camx, void __user *arg, u32 si
 	if (cmd.struct_version != CAM_ACQUIRE_HW_STRUCT_VERSION_1 || cmd.reserved ||
 	    cmd.handle_type != CAM_HANDLE_USER_POINTER)
 		return -EINVAL;
-	if (!camx_ife_matches(&camx->ife, cmd.session_handle, cmd.dev_handle))
+	if (!camx_ife_matches(ife, cmd.session_handle, cmd.dev_handle))
 		return -ENOENT;
-	if (camx->ife.video)
+	if (ife->video)
 		return -EBUSY;
 
 	ret = camx_ife_parse_port(&cmd, &port);
 	if (ret)
 		return ret;
-	sensor = camss_camx_sensor_for_session(camx, cmd.session_handle,
-					     port.res_type - CAM_ISP_IFE_IN_RES_PHY_0);
+	phy_id = port.res_type - CAM_ISP_IFE_IN_RES_PHY_0;
+	if (phy_id >= ife->camss->res->csiphy_num)
+		return -ENODEV;
+	sensor = camss_camx_sensor_for_session(camx, cmd.session_handle, phy_id);
 	if (!sensor)
 		return -ENOLINK;
 
-	return camx_ife_pin_route(&camx->ife, sensor, &port);
+	return camx_ife_pin_route(ife, &ife->camss->csiphy[phy_id], sensor, &port);
 }
 
 static int camx_ife_release_hw(struct camss_camx *camx, void __user *arg, u32 size)
