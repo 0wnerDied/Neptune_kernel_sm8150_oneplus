@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/qcom,q6voice.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm QDSP6 modem voice services
+
+maintainers:
+  - Srinivas Kandagatla <srinivas.kandagatla@linaro.org>
+
+properties:
+  compatible:
+    enum:
+      - qcom,q6voice-mvm
+      - qcom,q6voice-cvs
+      - qcom,q6voice-cvp
+
+  reg:
+    enum: [9, 10, 11]
+
+  '#sound-dai-cells':
+    const: 1
+    description: Voice PCM identifier from qcom,q6voice.h
+
+required:
+  - compatible
+
+allOf:
+  - $ref: /schemas/soc/qcom/qcom,apr-services.yaml#
+  - if:
+      properties:
+        compatible:
+          const: qcom,q6voice-mvm
+    then:
+      properties:
+        reg:
+          const: 9
+      required:
+        - '#sound-dai-cells'
+    else:
+      properties:
+        '#sound-dai-cells': false
+  - if:
+      properties:
+        compatible:
+          const: qcom,q6voice-cvs
+    then:
+      properties:
+        reg:
+          const: 10
+  - if:
+      properties:
+        compatible:
+          const: qcom,q6voice-cvp
+    then:
+      properties:
+        reg:
+          const: 11
+
+unevaluatedProperties: false
