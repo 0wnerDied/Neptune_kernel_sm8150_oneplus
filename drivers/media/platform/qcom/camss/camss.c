@@ -4855,18 +4855,23 @@ struct media_pad *camss_find_sensor_pad(struct media_entity *entity)
  * camss_get_link_freq - Get link frequency from sensor
  * @entity: Media entity in the current pipeline
  * @bpp: Number of bits per pixel for the current format
- * @lanes: Number of lanes in the link to the sensor
+ * @lanes: Number of lanes or trios in the link to the sensor
+ * @is_cphy: Whether CSI-2 uses C-PHY encoding
  *
  * Return link frequency on success or a negative error code otherwise
  */
 s64 camss_get_link_freq(struct media_entity *entity, unsigned int bpp,
-			unsigned int lanes)
+			unsigned int lanes, bool is_cphy)
 {
 	struct media_pad *sensor_pad;
 
 	sensor_pad = camss_find_sensor_pad(entity);
 	if (!sensor_pad)
 		return -ENODEV;
+
+	/* C-PHY carries 16 bits every seven symbols. */
+	if (is_cphy)
+		return v4l2_get_link_freq(sensor_pad, 16 * bpp, 14 * lanes);
 
 	return v4l2_get_link_freq(sensor_pad, bpp, 2 * lanes);
 }
@@ -4981,17 +4986,16 @@ static int camss_parse_endpoint_node(struct camss *camss,
 	struct v4l2_mbus_config_mipi_csi2 *mipi_csi2;
 	struct v4l2_fwnode_endpoint vep = { { 0 } };
 	unsigned int i;
+	bool is_cphy;
 	int ret;
 
 	ret = v4l2_fwnode_endpoint_parse(ep, &vep);
 	if (ret)
 		return ret;
 
-	/*
-	 * Most SoCs support both D-PHY and C-PHY standards, but currently only
-	 * D-PHY is supported in the driver.
-	 */
-	if (vep.bus_type != V4L2_MBUS_CSI2_DPHY) {
+	is_cphy = vep.bus_type == V4L2_MBUS_CSI2_CPHY;
+	if (vep.bus_type != V4L2_MBUS_CSI2_DPHY &&
+	    !(is_cphy && camss->res->version == CAMSS_8150)) {
 		dev_err(dev, "Unsupported bus type %d\n", vep.bus_type);
 		return -EINVAL;
 	}
@@ -4999,8 +5003,19 @@ static int camss_parse_endpoint_node(struct camss *camss,
 	csd->interface.csiphy_id = vep.base.port;
 
 	mipi_csi2 = &vep.bus.mipi_csi2;
+	lncfg->bus_type = vep.bus_type;
 
-	if (camss->res->version == CAMSS_8150) {
+	if (is_cphy) {
+		if (!mipi_csi2->num_data_lanes || mipi_csi2->num_data_lanes > 3)
+			return dev_err_probe(dev, -EINVAL,
+					     "Invalid SM8150 C-PHY trio count\n");
+
+		for (i = 0; i < mipi_csi2->num_data_lanes; i++)
+			if (mipi_csi2->data_lanes[i] > 2 ||
+			    mipi_csi2->line_orders[i] != V4L2_MBUS_CSI2_CPHY_LINE_ORDER_ABC)
+				return dev_err_probe(dev, -EINVAL,
+						     "Invalid SM8150 C-PHY trio configuration\n");
+	} else if (camss->res->version == CAMSS_8150) {
 		if (mipi_csi2->clock_lane != 7 || !mipi_csi2->num_data_lanes ||
 		    mipi_csi2->num_data_lanes > 4)
 			return dev_err_probe(dev, -EINVAL,
@@ -5012,8 +5027,10 @@ static int camss_parse_endpoint_node(struct camss *camss,
 						     "Invalid SM8150 CSI-2 data lane\n");
 	}
 
-	lncfg->clk.pos = mipi_csi2->clock_lane;
-	lncfg->clk.pol = mipi_csi2->lane_polarities[0];
+	if (!is_cphy) {
+		lncfg->clk.pos = mipi_csi2->clock_lane;
+		lncfg->clk.pol = mipi_csi2->lane_polarities[0];
+	}
 	lncfg->num_data = mipi_csi2->num_data_lanes;
 
 	lncfg->data = devm_kcalloc(dev,
@@ -5024,7 +5041,8 @@ static int camss_parse_endpoint_node(struct camss *camss,
 
 	for (i = 0; i < lncfg->num_data; i++) {
 		lncfg->data[i].pos = mipi_csi2->data_lanes[i];
-		lncfg->data[i].pol = mipi_csi2->lane_polarities[i + 1];
+		if (!is_cphy)
+			lncfg->data[i].pol = mipi_csi2->lane_polarities[i + 1];
 	}
 
 	return 0;
@@ -6018,7 +6036,7 @@ static const struct of_device_id camss_dt_match[] = {
 	{ .compatible = "qcom,sm8550-camss", .data = &sm8550_resources },
 	{ .compatible = "qcom,sm8650-camss", .data = &sm8650_resources },
 	{ .compatible = "qcom,x1e80100-camss", .data = &x1e80100_resources },
-	{ }
+	{ .compatible = "" }
 };
 
 MODULE_DEVICE_TABLE(of, camss_dt_match);
