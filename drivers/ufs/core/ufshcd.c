@@ -13,6 +13,7 @@
 #include <linux/devfreq.h>
 #include <linux/nls.h>
 #include <linux/of.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/bitfield.h>
 #include <linux/blk-pm.h>
 #include <linux/blkdev.h>
@@ -22,6 +23,7 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/pm_opp.h>
+#include <linux/pstore_ram.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sched/clock.h>
 #include <linux/sizes.h>
@@ -31,6 +33,7 @@
 #include <scsi/scsi_driver.h>
 #include <scsi/scsi_eh.h>
 #include <scsi/scsi_tcq.h>
+#include <uapi/scsi/ufs/ioctl.h>
 #include <ufs/ufs.h>
 #include "ufshcd-priv.h"
 #include <ufs/ufs_quirks.h>
@@ -41,6 +44,7 @@
 #include "ufs_bsg.h"
 #include "ufshcd-crypto.h"
 #include <linux/unaligned.h>
+#include <linux/uaccess.h>
 
 #define CREATE_TRACE_POINTS
 #include "ufs_trace.h"
@@ -107,8 +111,8 @@ enum {
 /* Polling time to wait for fDeviceInit */
 #define FDEVICEINIT_COMPL_TIMEOUT 1500 /* millisecs */
 
-/* Default RTC update every 10 seconds */
-#define UFS_RTC_UPDATE_INTERVAL_MS (10 * MSEC_PER_SEC)
+/* Default RTC update every 60 seconds */
+#define UFS_RTC_UPDATE_INTERVAL_MS (60 * MSEC_PER_SEC)
 
 /* bMaxNumOfRTT is equal to two after device manufacturing */
 #define DEFAULT_MAX_NUM_RTT 2
@@ -3070,17 +3074,6 @@ static void ufshcd_setup_scsi_cmd(struct ufs_hba *hba, struct scsi_cmnd *cmd,
 	ufshcd_comp_scsi_upiu(hba, cmd);
 }
 
-/**
- * ufshcd_upiu_wlun_to_scsi_wlun - maps UPIU W-LUN id to SCSI W-LUN ID
- * @upiu_wlun_id: UPIU W-LUN id
- *
- * Return: SCSI W-LUN id.
- */
-static inline u16 ufshcd_upiu_wlun_to_scsi_wlun(u8 upiu_wlun_id)
-{
-	return (upiu_wlun_id & ~UFS_UPIU_WLUN_ID) | SCSI_W_LUN_BASE;
-}
-
 static inline bool is_device_wlun(struct scsi_device *sdev)
 {
 	return sdev->lun ==
@@ -3125,6 +3118,30 @@ static void ufshcd_map_queues(struct Scsi_Host *shost)
 static int ufshcd_init_cmd_priv(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 {
 	return 0;
+}
+
+static inline void ufshcd_trace_discovery(struct scsi_cmnd *cmd, const char *stage)
+{
+	if (!IS_BUILTIN(CONFIG_SCSI_UFSHCD) || likely(system_state >= SYSTEM_RUNNING))
+		return;
+
+	switch (cmd->cmnd[0]) {
+	case READ_6:
+	case READ_10:
+	case READ_16:
+		ramoops_boot_trace("UFS %s lun=%llu tag=%d op=%#x sec=%llu len=%u rc=%#x us=%lld\n",
+				   stage, cmd->device->lun, scsi_cmd_to_rq(cmd)->tag,
+				   cmd->cmnd[0], (u64)scsi_get_sector(cmd), scsi_bufflen(cmd),
+				   cmd->result, ktime_to_us(ktime_get()));
+		break;
+	case REPORT_LUNS:
+	case INQUIRY:
+	case TEST_UNIT_READY:
+	case READ_CAPACITY:
+	case SERVICE_ACTION_IN_16:
+		ramoops_boot_trace("UFS %s lun=%llu tag=%d op=%#x\n", stage,
+				   cmd->device->lun, scsi_cmd_to_rq(cmd)->tag, cmd->cmnd[0]);
+	}
 }
 
 /**
@@ -3207,6 +3224,7 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
 	if (hba->mcq_enabled)
 		hwq = ufshcd_mcq_req_to_hwq(hba, scsi_cmd_to_rq(cmd));
 
+	ufshcd_trace_discovery(cmd, "send");
 	ufshcd_send_command(hba, cmd, hwq);
 
 out:
@@ -3387,14 +3405,14 @@ static void ufshcd_dev_man_unlock(struct ufs_hba *hba)
 static struct scsi_cmnd *ufshcd_get_dev_mgmt_cmd(struct ufs_hba *hba)
 {
 	/*
-	 * The caller must hold this lock to guarantee that the NOWAIT
-	 * allocation will succeed.
+	 * Serialize reserved tag allocation across callers; wait if a block
+	 * layer tag iterator temporarily holds a reference on the tag.
 	 */
 	lockdep_assert_held(&hba->dev_cmd.lock);
 
 	return scsi_get_internal_cmd(
 		hba->host->pseudo_sdev, DMA_TO_DEVICE,
-		BLK_MQ_REQ_RESERVED | BLK_MQ_REQ_NOWAIT);
+		BLK_MQ_REQ_RESERVED);
 }
 
 static void ufshcd_put_dev_mgmt_cmd(struct scsi_cmnd *cmd)
@@ -4598,11 +4616,18 @@ static int ufshcd_uic_pwr_ctrl(struct ufs_hba *hba, struct uic_command *cmd)
 check_upmcrs:
 	status = ufshcd_get_upmcrs(hba);
 	if (status != PWR_LOCAL) {
-		dev_err(hba->dev,
-			"pwr ctrl cmd 0x%x with (MIBattribute 0x%x, mode 0x%x) failed, host upmcrs:0x%x\n",
-			cmd->command, UIC_GET_ATTR_ID(cmd->argument1),
-			cmd->argument3, status);
-		ret = (status != PWR_OK) ? status : -1;
+		if (cmd->command == UIC_CMD_DME_HIBER_ENTER &&
+		    status == PWR_OK && READ_ONCE(hba->ahit) &&
+		    !ufshcd_readl(hba, REG_UIC_ERROR_CODE_PHY_ADAPTER_LAYER)) {
+			dev_dbg(hba->dev,
+				"hibern8 enter completed with PWR_OK while auto-hibern8 enabled\n");
+		} else {
+			dev_err(hba->dev,
+				"pwr ctrl cmd 0x%x with (MIBattribute 0x%x, mode 0x%x) failed, host upmcrs:0x%x\n",
+				cmd->command, UIC_GET_ATTR_ID(cmd->argument1),
+				cmd->argument3, status);
+			ret = (status != PWR_OK) ? status : -1;
+		}
 	}
 out:
 	if (ret) {
@@ -4749,16 +4774,33 @@ int ufshcd_uic_hibern8_enter(struct ufs_hba *hba)
 
 	ufshcd_vops_hibern8_notify(hba, UIC_CMD_DME_HIBER_ENTER, PRE_CHANGE);
 
+	if (ufshcd_is_auto_hibern8_supported(hba)) {
+		mutex_lock(&hba->ahit_mutex);
+		hba->sw_hibern8_ahit_disabled = true;
+		ufshcd_writel(hba, 0, REG_AUTO_HIBERNATE_IDLE_TIMER);
+		ufshcd_readl(hba, REG_AUTO_HIBERNATE_IDLE_TIMER);
+		mutex_unlock(&hba->ahit_mutex);
+	}
+
 	ret = ufshcd_uic_pwr_ctrl(hba, &uic_cmd);
 	trace_ufshcd_profile_hibern8(hba, "enter",
 			     ktime_to_us(ktime_sub(ktime_get(), start)), ret);
 
-	if (ret)
+	if (ret) {
 		dev_err(hba->dev, "%s: hibern8 enter failed. ret = %d\n",
 			__func__, ret);
-	else
+		if (ufshcd_is_auto_hibern8_supported(hba)) {
+			mutex_lock(&hba->ahit_mutex);
+			hba->sw_hibern8_ahit_disabled = false;
+			if (!hba->ahit_disable_depth && hba->ahit)
+				ufshcd_writel(hba, hba->ahit,
+					      REG_AUTO_HIBERNATE_IDLE_TIMER);
+			mutex_unlock(&hba->ahit_mutex);
+		}
+	} else {
 		ufshcd_vops_hibern8_notify(hba, UIC_CMD_DME_HIBER_ENTER,
-								POST_CHANGE);
+					   POST_CHANGE);
+	}
 
 	return ret;
 }
@@ -4782,8 +4824,16 @@ int ufshcd_uic_hibern8_exit(struct ufs_hba *hba)
 		dev_err(hba->dev, "%s: hibern8 exit failed. ret = %d\n",
 			__func__, ret);
 	} else {
+		if (ufshcd_is_auto_hibern8_supported(hba)) {
+			mutex_lock(&hba->ahit_mutex);
+			hba->sw_hibern8_ahit_disabled = false;
+			if (!hba->ahit_disable_depth && hba->ahit)
+				ufshcd_writel(hba, hba->ahit,
+					      REG_AUTO_HIBERNATE_IDLE_TIMER);
+			mutex_unlock(&hba->ahit_mutex);
+		}
 		ufshcd_vops_hibern8_notify(hba, UIC_CMD_DME_HIBER_EXIT,
-								POST_CHANGE);
+					   POST_CHANGE);
 		hba->ufs_stats.last_hibern8_exit_tstamp = local_clock();
 		hba->ufs_stats.hibern8_exit_cnt++;
 	}
@@ -4797,7 +4847,11 @@ static void ufshcd_configure_auto_hibern8(struct ufs_hba *hba)
 	if (!ufshcd_is_auto_hibern8_supported(hba))
 		return;
 
-	ufshcd_writel(hba, hba->ahit, REG_AUTO_HIBERNATE_IDLE_TIMER);
+	mutex_lock(&hba->ahit_mutex);
+	hba->sw_hibern8_ahit_disabled = false;
+	if (!hba->ahit_disable_depth)
+		ufshcd_writel(hba, hba->ahit, REG_AUTO_HIBERNATE_IDLE_TIMER);
+	mutex_unlock(&hba->ahit_mutex);
 }
 
 void ufshcd_auto_hibern8_update(struct ufs_hba *hba, u32 ahit)
@@ -4819,8 +4873,9 @@ void ufshcd_auto_hibern8_update(struct ufs_hba *hba, u32 ahit)
 		 * never blocks a resume that the driver's path may need.
 		 */
 		mutex_lock(&hba->ahit_mutex);
-		if (!hba->ahit_disable_depth)
-			ufshcd_configure_auto_hibern8(hba);
+		if (!hba->ahit_disable_depth && !hba->sw_hibern8_ahit_disabled)
+			ufshcd_writel(hba, hba->ahit,
+				      REG_AUTO_HIBERNATE_IDLE_TIMER);
 		mutex_unlock(&hba->ahit_mutex);
 		ufshcd_release(hba);
 		ufshcd_rpm_put_sync(hba);
@@ -5229,7 +5284,7 @@ EXPORT_SYMBOL_GPL(ufshcd_hba_stop);
  */
 static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 {
-	int retry;
+	int ret, retry;
 
 	for (retry = 3; retry > 0; retry--) {
 		if (ufshcd_is_hba_active(hba))
@@ -5239,7 +5294,9 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 		/* UniPro link is disabled at this point */
 		ufshcd_set_link_off(hba);
 
-		ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		ret = ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		if (ret)
+			return ret;
 
 		/* start controller initialization sequence */
 		ufshcd_hba_start(hba);
@@ -5270,9 +5327,13 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 	/* enable UIC related interrupts */
 	ufshcd_enable_intr(hba, UFSHCD_UIC_MASK);
 
-	ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
-
-	return 0;
+	ret = ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
+	if (ret) {
+		ufshcd_disable_intr(hba, UFSHCD_UIC_MASK);
+		ufshcd_readl(hba, REG_INTERRUPT_ENABLE);
+		ufshcd_hba_stop(hba);
+	}
+	return ret;
 }
 
 int ufshcd_hba_enable(struct ufs_hba *hba)
@@ -5281,7 +5342,9 @@ int ufshcd_hba_enable(struct ufs_hba *hba)
 
 	if (hba->quirks & UFSHCI_QUIRK_BROKEN_HCE) {
 		ufshcd_set_link_off(hba);
-		ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		ret = ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		if (ret)
+			return ret;
 
 		/* enable UIC related interrupts */
 		ufshcd_enable_intr(hba, UFSHCD_UIC_MASK);
@@ -5297,7 +5360,11 @@ int ufshcd_hba_enable(struct ufs_hba *hba)
 			return ret;
 		}
 
-		ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
+		ret = ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
+		if (ret) {
+			ufshcd_disable_intr(hba, UFSHCD_UIC_MASK);
+			ufshcd_readl(hba, REG_INTERRUPT_ENABLE);
+		}
 	} else {
 		ret = ufshcd_hba_execute_hce(hba);
 	}
@@ -5420,9 +5487,9 @@ static int ufshcd_link_startup(struct ufs_hba *hba)
 
 link_startup:
 	do {
-		ufshcd_vops_link_startup_notify(hba, PRE_CHANGE);
-
-		ret = ufshcd_dme_link_startup(hba);
+		ret = ufshcd_vops_link_startup_notify(hba, PRE_CHANGE);
+		if (!ret)
+			ret = ufshcd_dme_link_startup(hba);
 
 		/* check if device is detected by inter-connect layer */
 		if (!ret && !ufshcd_is_device_present(hba)) {
@@ -6001,7 +6068,9 @@ static irqreturn_t ufshcd_uic_cmd_compl(struct ufs_hba *hba, u32 intr_status)
 /* Release the resources allocated for processing a SCSI command. */
 void ufshcd_release_scsi_cmd(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 {
+	ufshcd_trace_discovery(cmd, "unmap");
 	scsi_dma_unmap(cmd);
+	ufshcd_trace_discovery(cmd, "released");
 	ufshcd_crypto_clear_prdt(hba, cmd);
 	ufshcd_release(hba);
 	ufshcd_clk_scaling_update_busy(hba);
@@ -8320,8 +8389,8 @@ static int ufshcd_host_reset_and_restore(struct ufs_hba *hba)
 	ufshcd_complete_requests(hba, true);
 	hba->silence_err_logs = false;
 
-	/* scale up clocks to max frequency before full reinitialization */
-	if (ufshcd_is_clkscaling_supported(hba))
+	/* Before devfreq registration the clocks already run at maximum. */
+	if (ufshcd_is_clkscaling_supported(hba) && hba->devfreq)
 		ufshcd_scale_clks(hba, ULONG_MAX, true);
 
 	err = ufshcd_hba_enable(hba);
@@ -8331,7 +8400,8 @@ static int ufshcd_host_reset_and_restore(struct ufs_hba *hba)
 		ktime_t probe_start = ktime_get();
 
 		err = ufshcd_device_init(hba, /*init_dev_params=*/false);
-		if (!err)
+		/* Initial probe configures device features during the scan. */
+		if (!err && hba->ufs_device_wlun)
 			err = ufshcd_probe_hba(hba, false);
 		ufshcd_process_probe_result(hba, probe_start, err);
 	}
@@ -8864,7 +8934,9 @@ static void ufshcd_rtc_work(struct work_struct *work)
 	 /* Update RTC only when there are no requests in progress and UFSHCI is operational */
 	if (!ufshcd_is_ufs_dev_busy(hba) &&
 	    hba->ufshcd_state == UFSHCD_STATE_OPERATIONAL &&
-	    !hba->clk_gating.active_reqs)
+	    !hba->clk_gating.active_reqs &&
+	    (!ufshcd_is_clkgating_allowed(hba) ||
+	     READ_ONCE(hba->clk_gating.state) == CLKS_ON))
 		ufshcd_update_rtc(hba);
 
 	if (ufshcd_is_ufs_dev_active(hba) && hba->dev_info.rtc_update_period)
@@ -9208,6 +9280,8 @@ static int ufshcd_device_geo_params_init(struct ufs_hba *hba)
 	else if (desc_buf[GEOMETRY_DESC_PARAM_MAX_NUM_LUN] == 0)
 		hba->dev_info.max_lu_supported = 8;
 
+	hba->dev_info.raw_device_capacity =
+		get_unaligned_be64(desc_buf + GEOMETRY_DESC_PARAM_DEV_CAP);
 	hba->dev_info.rpmb_io_size = desc_buf[GEOMETRY_DESC_PARAM_RPMB_RW_SIZE];
 
 out:
@@ -9360,16 +9434,25 @@ static int ufshcd_add_lus(struct ufs_hba *hba)
 
 	/* Initialize devfreq after UFS device is detected */
 	if (ufshcd_is_clkscaling_supported(hba)) {
+		bool defer = oneplus_sm8150_machine() &&
+			of_device_is_compatible(hba->dev->of_node, "qcom,sm8150-ufshc");
+
 		memcpy(&hba->clk_scaling.saved_pwr_info,
 			&hba->pwr_info,
 			sizeof(struct ufs_pa_layer_attr));
-		hba->clk_scaling.is_allowed = true;
+		hba->clk_scaling.is_allowed = !defer;
 
 		ret = ufshcd_devfreq_init(hba);
 		if (ret)
 			goto out;
 
-		hba->clk_scaling.is_enabled = true;
+		/* OxygenOS 11 enables scaling at boot completion via clkscale_enable. */
+		if (defer) {
+			ufshcd_suspend_clkscaling(hba);
+			ufshcd_clk_scaling_allow(hba, true);
+		} else {
+			hba->clk_scaling.is_enabled = true;
+		}
 		ufshcd_init_clk_scaling_sysfs(hba);
 	}
 
@@ -9575,7 +9658,12 @@ static int ufshcd_device_init(struct ufs_hba *hba, bool init_dev_params)
 		}
 	}
 
-	return ufshcd_post_device_init(hba);
+	ret = ufshcd_post_device_init(hba);
+	/* Gear reinitialization during initial scan still has no device W-LUN. */
+	if (ret && init_dev_params && ufshcd_is_link_broken(hba))
+		ret = ufshcd_reset_and_restore(hba);
+
+	return ret;
 }
 
 /**
@@ -9631,6 +9719,22 @@ static int ufshcd_probe_hba(struct ufs_hba *hba, bool init_dev_params)
 	return 0;
 }
 
+static ASYNC_DOMAIN(ufshcd_boot_scans);
+
+#ifndef MODULE
+/*
+ * Deferred probe starts the OnePlus 7 boot LUN scan. Finish its DMA
+ * before late_initcall_sync drops the clock and interconnect handoff
+ * votes. Other asynchronous probes can still depend on those initcalls.
+ */
+static int __init ufshcd_finish_boot_scans(void)
+{
+	async_synchronize_full_domain(&ufshcd_boot_scans);
+	return 0;
+}
+late_initcall(ufshcd_finish_boot_scans);
+#endif
+
 /**
  * ufshcd_async_scan - asynchronous execution for probing hba
  * @data: data pointer to pass to this function
@@ -9669,6 +9773,38 @@ static enum scsi_timeout_action ufshcd_eh_timed_out(struct scsi_cmnd *scmd)
 	if (!hba->pm_op_in_progress) {
 		/* Activate the error handler in the SCSI core. */
 		return SCSI_EH_NOT_HANDLED;
+	}
+
+	if (!ufshcd_is_scsi_cmd(scmd)) {
+		struct request *rq = scsi_cmd_to_rq(scmd);
+		int err;
+
+		/*
+		 * Do not call ufshcd_link_recovery() while the block timeout
+		 * iterator still holds a reference on the single reserved tag,
+		 * or ufshcd_verify_dev_init() will starve with -ENOMEM.
+		 */
+		err = ufshcd_clear_cmd(hba, rq->tag);
+		if (err) {
+			unsigned long flags;
+
+			spin_lock_irqsave(hba->host->host_lock, flags);
+			hba->force_reset = true;
+			ufshcd_schedule_eh_work(hba);
+			spin_unlock_irqrestore(hba->host->host_lock, flags);
+		}
+
+		if (!test_bit(SCMD_STATE_COMPLETE, &scmd->state)) {
+			if (!hba->mcq_enabled &&
+			    !ufshcd_clear_outstanding_reqs(hba, BIT(rq->tag)))
+				return SCSI_EH_DONE;
+
+			set_host_byte(scmd, DID_TIME_OUT);
+			scsi_done(scmd);
+		}
+
+		trace_android_vh_ufs_eh_timed_out(hba, scmd);
+		return SCSI_EH_DONE;
 	}
 
 	/*
@@ -9721,6 +9857,119 @@ static struct ufs_hba_variant_params ufs_hba_vps = {
 	.ondemand_data.downdifferential	= 5,
 };
 
+/* The boot HAL submits the boot attribute on the XBL partition's own LU. */
+static int ufshcd_set_boot_lun(struct scsi_device *sdev, u32 boot_lun)
+{
+	struct ufs_hba *hba = shost_priv(sdev->host);
+	u8 id;
+	int ret;
+
+	if ((boot_lun != 1 && boot_lun != 2) || scsi_is_wlun(sdev->lun))
+		return -EINVAL;
+
+	ret = ufshcd_read_unit_desc_param(hba, sdev->lun,
+					  UNIT_DESC_PARAM_BOOT_LUN_ID, &id, 1);
+	if (ret)
+		return ret;
+	if (id != boot_lun)
+		return -EINVAL;
+
+	return ufshcd_query_attr_retry(hba, UPIU_QUERY_OPCODE_WRITE_ATTR,
+				       QUERY_ATTR_IDN_BOOT_LU_EN, 0, 0, &boot_lun);
+}
+
+/*
+ * Qualcomm's SM8150 RPMB listener discovers its device through SCSI SG.
+ * It reads three descriptor prefixes through the legacy UFS query ABI.
+ */
+static int ufshcd_qcom_query_ioctl(struct scsi_device *sdev, unsigned int cmd,
+				   void __user *arg)
+{
+	struct ufs_ioctl_query_data __user *data = arg;
+	struct ufs_hba *hba = shost_priv(sdev->host);
+	struct ufs_ioctl_query_data query;
+	u8 desc[32] = {};
+	u32 boot_lun = 0;
+	int len = sizeof(desc);
+	int min_len;
+	u8 index = 0;
+	int ret;
+
+	if (cmd != UFS_IOCTL_QUERY ||
+	    !of_device_is_compatible(hba->dev->of_node, "qcom,sm8150-ufshc"))
+		return -ENOIOCTLCMD;
+
+	if (copy_from_user(&query, data, sizeof(query)))
+		return -EFAULT;
+	if (query.buf_size != sizeof(desc))
+		return -EINVAL;
+
+	if (query.opcode == UPIU_QUERY_OPCODE_WRITE_ATTR) {
+		if (query.idn != QUERY_ATTR_IDN_BOOT_LU_EN ||
+		    !oneplus_sm8150_machine())
+			return -EINVAL;
+		if (copy_from_user(&boot_lun, data->buffer, sizeof(boot_lun)))
+			return -EFAULT;
+	} else {
+		if (query.opcode != UPIU_QUERY_OPCODE_READ_DESC ||
+		    sdev->lun != ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN))
+			return -EINVAL;
+
+		switch (query.idn) {
+		case QUERY_DESC_IDN_DEVICE:
+			min_len = DEVICE_DESC_PARAM_DEVICE_SUB_CLASS + 1;
+			break;
+		case QUERY_DESC_IDN_GEOMETRY:
+			min_len = GEOMETRY_DESC_PARAM_RPMB_RW_SIZE + 1;
+			break;
+		case QUERY_DESC_IDN_UNIT:
+			min_len = RPMB_UNIT_DESC_PARAM_LOGICAL_BLK_COUNT + sizeof(__be64);
+			index = UFS_UPIU_RPMB_WLUN;
+			break;
+		default:
+			return -EINVAL;
+		}
+	}
+
+	down(&hba->host_sem);
+	if (!ufshcd_is_user_access_allowed(hba)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
+	ret = ufshcd_rpm_resume_and_get(hba);
+	if (ret)
+		goto unlock;
+
+	if (query.opcode == UPIU_QUERY_OPCODE_WRITE_ATTR)
+		ret = ufshcd_set_boot_lun(sdev, boot_lun);
+	else
+		ret = ufshcd_query_descriptor_retry(hba, UPIU_QUERY_OPCODE_READ_DESC,
+						    query.idn, index, 0, desc, &len);
+	ufshcd_rpm_put_sync(hba);
+
+unlock:
+	up(&hba->host_sem);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+	if (query.opcode == UPIU_QUERY_OPCODE_WRITE_ATTR)
+		return 0;
+	if (len < min_len || len > sizeof(desc) ||
+	    desc[QUERY_DESC_DESC_TYPE_OFFSET] != query.idn)
+		return -EIO;
+
+	len = min_t(int, len, desc[QUERY_DESC_LENGTH_OFFSET]);
+	if (len < min_len)
+		return -EIO;
+
+	query.reserved = 0;
+	query.buf_size = len;
+	if (copy_to_user(data->buffer, desc, len) ||
+	    copy_to_user(data, &query, sizeof(query)))
+		return -EFAULT;
+	return 0;
+}
+
 static const struct scsi_host_template ufshcd_driver_template = {
 	.module			= THIS_MODULE,
 	.name			= UFSHCD,
@@ -9740,6 +9989,10 @@ static const struct scsi_host_template ufshcd_driver_template = {
 	.eh_device_reset_handler = ufshcd_eh_device_reset_handler,
 	.eh_host_reset_handler   = ufshcd_eh_host_reset_handler,
 	.eh_timed_out		= ufshcd_eh_timed_out,
+	.ioctl			= ufshcd_qcom_query_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl		= ufshcd_qcom_query_ioctl,
+#endif
 	.this_id		= -1,
 	.sg_tablesize		= SG_ALL,
 	.max_segment_size	= PRDT_DATA_BYTE_COUNT_MAX,
@@ -9916,13 +10169,19 @@ static int ufshcd_init_hba_vreg(struct ufs_hba *hba)
 	return ufshcd_get_vreg(hba->dev, info->vdd_hba);
 }
 
+static bool ufshcd_clk_needs_change(const struct ufs_clk_info *clki, bool on, bool active)
+{
+	return !IS_ERR_OR_NULL(clki->clk) && clki->enabled != on &&
+		!(active && clki->keep_link_active);
+}
+
 static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on)
 {
-	int ret = 0;
-	struct ufs_clk_info *clki;
 	struct list_head *head = &hba->clk_list_head;
+	struct ufs_clk_info *clki, *last = NULL;
 	ktime_t start = ktime_get();
-	bool clk_state_changed = false;
+	bool active;
+	int ret = 0;
 
 	if (list_empty(head))
 		goto out;
@@ -9931,53 +10190,55 @@ static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on)
 	if (ret)
 		return ret;
 
+	active = ufshcd_is_link_active(hba);
 	list_for_each_entry(clki, head, list) {
-		if (!IS_ERR_OR_NULL(clki->clk)) {
-			/*
-			 * Don't disable clocks which are needed
-			 * to keep the link active.
-			 */
-			if (ufshcd_is_link_active(hba) &&
-			    clki->keep_link_active)
+		if (!ufshcd_clk_needs_change(clki, on, active))
+			continue;
+
+		if (on) {
+			ret = clk_prepare_enable(clki->clk);
+			if (ret) {
+				dev_err(hba->dev, "%s: %s prepare enable failed, %d\n",
+					__func__, clki->name, ret);
+				break;
+			}
+		} else {
+			clk_disable_unprepare(clki->clk);
+			clki->enabled = false;
+		}
+		last = clki;
+		dev_dbg(hba->dev, "%s: clk: %s %sabled\n", __func__,
+			clki->name, on ? "en" : "dis");
+	}
+
+	if (!ret)
+		ret = ufshcd_vops_setup_clocks(hba, on, POST_CHANGE);
+
+	/* Keep the previous state until we know which votes to unwind. */
+	if (on && last) {
+		clki = last;
+		list_for_each_entry_from_reverse(clki, head, list) {
+			if (!ufshcd_clk_needs_change(clki, on, active))
 				continue;
 
-			clk_state_changed = on ^ clki->enabled;
-			if (on && !clki->enabled) {
-				ret = clk_prepare_enable(clki->clk);
-				if (ret) {
-					dev_err(hba->dev, "%s: %s prepare enable failed, %d\n",
-						__func__, clki->name, ret);
-					goto out;
-				}
-			} else if (!on && clki->enabled) {
+			if (ret)
 				clk_disable_unprepare(clki->clk);
-			}
-			clki->enabled = on;
-			dev_dbg(hba->dev, "%s: clk: %s %sabled\n", __func__,
-					clki->name, on ? "en" : "dis");
+			else
+				clki->enabled = true;
 		}
 	}
 
-	ret = ufshcd_vops_setup_clocks(hba, on, POST_CHANGE);
-	if (ret)
-		return ret;
-
-	if (!ufshcd_is_clkscaling_supported(hba))
+	if (!ret && !ufshcd_is_clkscaling_supported(hba))
 		ufshcd_pm_qos_update(hba, on);
 out:
-	if (ret) {
-		list_for_each_entry(clki, head, list) {
-			if (!IS_ERR_OR_NULL(clki->clk) && clki->enabled)
-				clk_disable_unprepare(clki->clk);
-		}
-	} else if (!ret && on && hba->clk_gating.is_initialized) {
+	if (!ret && on && hba->clk_gating.is_initialized) {
 		scoped_guard(spinlock_irqsave, &hba->clk_gating.lock)
 			hba->clk_gating.state = CLKS_ON;
 		trace_ufshcd_clk_gating(hba,
 					hba->clk_gating.state);
 	}
 
-	if (clk_state_changed)
+	if (last)
 		trace_ufshcd_profile_clk_gating(hba,
 			(on ? "on" : "off"),
 			ktime_to_us(ktime_sub(ktime_get(), start)), ret);
@@ -10639,17 +10900,19 @@ static int __ufshcd_wl_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	schedule_delayed_work(&hba->ufs_rtc_update_work,
 			      msecs_to_jiffies(UFS_RTC_UPDATE_INTERVAL_MS));
 
-	if (ufshcd_keep_autobkops_enabled_except_suspend(hba))
-		ufshcd_enable_auto_bkops(hba);
-	else
-		/*
-		 * If BKOPs operations are urgently needed at this moment then
-		 * keep auto-bkops enabled or else disable it.
-		 */
-		ufshcd_bkops_ctrl(hba);
+	if (!ufshcd_is_link_broken(hba)) {
+		if (ufshcd_keep_autobkops_enabled_except_suspend(hba))
+			ufshcd_enable_auto_bkops(hba);
+		else
+			/*
+			 * If BKOPs operations are urgently needed at this moment then
+			 * keep auto-bkops enabled or else disable it.
+			 */
+			ufshcd_bkops_ctrl(hba);
 
-	if (hba->ee_usr_mask)
-		ufshcd_write_ee_control(hba);
+		if (hba->ee_usr_mask)
+			ufshcd_write_ee_control(hba);
+	}
 
 	if (ufshcd_is_clkscaling_supported(hba))
 		ufshcd_clk_scaling_suspend(hba, false);
@@ -10706,10 +10969,20 @@ static int ufshcd_wl_runtime_resume(struct device *dev)
 
 	hba = shost_priv(sdev->host);
 
+	if (READ_ONCE(hba->is_sys_suspended) &&
+	    !READ_ONCE(hba->in_suspend_transition)) {
+		wait_for_completion(&hba->sys_resume_comp);
+		if (READ_ONCE(hba->sys_spm_suspended)) {
+			ret = -EIO;
+			goto out;
+		}
+	}
+
 	ret = __ufshcd_wl_resume(hba, UFS_RUNTIME_PM);
 	if (ret)
 		dev_err(&sdev->sdev_gendev, "%s failed: %d\n", __func__, ret);
 
+out:
 	trace_ufshcd_wl_runtime_resume(hba, ret,
 		ktime_to_us(ktime_sub(ktime_get(), start)),
 		hba->curr_dev_pwr_mode, hba->uic_link_state);
@@ -10727,25 +11000,48 @@ static int ufshcd_wl_suspend(struct device *dev)
 	ktime_t start = ktime_get();
 
 	hba = shost_priv(sdev->host);
+	pm_runtime_barrier(dev);
 	down(&hba->host_sem);
 
-	if (pm_runtime_suspended(dev))
+	reinit_completion(&hba->sys_resume_comp);
+	WRITE_ONCE(hba->in_suspend_transition, true);
+
+	if (pm_runtime_suspended(dev)) {
+		hba->wl_spm_suspended = false;
+		WRITE_ONCE(hba->is_sys_suspended, true);
 		goto out;
+	}
 
 	ret = __ufshcd_wl_suspend(hba, UFS_SYSTEM_PM);
 	if (ret) {
-		dev_err(&sdev->sdev_gendev, "%s failed: %d\n", __func__,  ret);
+		dev_err(&sdev->sdev_gendev, "%s failed: %d\n", __func__, ret);
+		WRITE_ONCE(hba->in_suspend_transition, false);
+		complete_all(&hba->sys_resume_comp);
 		up(&hba->host_sem);
+		goto out;
 	}
 
+	hba->wl_spm_suspended = true;
+	WRITE_ONCE(hba->is_sys_suspended, true);
+
 out:
-	if (!ret)
-		hba->is_sys_suspended = true;
 	trace_ufshcd_wl_suspend(hba, ret,
 		ktime_to_us(ktime_sub(ktime_get(), start)),
 		hba->curr_dev_pwr_mode, hba->uic_link_state);
 
 	return ret;
+}
+
+static int ufshcd_wl_suspend_late(struct device *dev)
+{
+	struct ufs_hba *hba = shost_priv(to_scsi_device(dev)->host);
+
+	WRITE_ONCE(hba->in_suspend_transition, false);
+	if (READ_ONCE(hba->is_sys_suspended) && !hba->wl_spm_suspended &&
+	    !pm_runtime_status_suspended(dev))
+		return -EBUSY;
+
+	return 0;
 }
 
 static int ufshcd_wl_resume(struct device *dev)
@@ -10757,9 +11053,10 @@ static int ufshcd_wl_resume(struct device *dev)
 
 	hba = shost_priv(sdev->host);
 
-	if (pm_runtime_suspended(dev))
+	if (!hba->wl_spm_suspended)
 		goto out;
 
+	hba->wl_spm_suspended = false;
 	ret = __ufshcd_wl_resume(hba, UFS_SYSTEM_PM);
 	if (ret)
 		dev_err(&sdev->sdev_gendev, "%s failed: %d\n", __func__, ret);
@@ -10767,9 +11064,11 @@ out:
 	trace_ufshcd_wl_resume(hba, ret,
 		ktime_to_us(ktime_sub(ktime_get(), start)),
 		hba->curr_dev_pwr_mode, hba->uic_link_state);
+	WRITE_ONCE(hba->in_suspend_transition, false);
 	if (!ret)
-		hba->is_sys_suspended = false;
+		WRITE_ONCE(hba->is_sys_suspended, false);
 	up(&hba->host_sem);
+	complete_all(&hba->sys_resume_comp);
 	return ret;
 }
 #endif
@@ -10872,10 +11171,14 @@ int ufshcd_system_suspend(struct device *dev)
 	int ret = 0;
 	ktime_t start = ktime_get();
 
-	if (pm_runtime_suspended(hba->dev))
+	if (pm_runtime_suspended(hba->dev)) {
+		WRITE_ONCE(hba->sys_spm_suspended, false);
 		goto out;
+	}
 
 	ret = ufshcd_suspend(hba);
+	if (!ret)
+		WRITE_ONCE(hba->sys_spm_suspended, true);
 out:
 	trace_ufshcd_system_suspend(hba, ret,
 		ktime_to_us(ktime_sub(ktime_get(), start)),
@@ -10899,10 +11202,12 @@ int ufshcd_system_resume(struct device *dev)
 	ktime_t start = ktime_get();
 	int ret = 0;
 
-	if (pm_runtime_suspended(hba->dev))
+	if (!READ_ONCE(hba->sys_spm_suspended))
 		goto out;
 
 	ret = ufshcd_resume(hba);
+	if (!ret)
+		WRITE_ONCE(hba->sys_spm_suspended, false);
 
 out:
 	trace_ufshcd_system_resume(hba, ret,
@@ -10999,6 +11304,17 @@ static void ufshcd_wl_shutdown(struct scsi_device *sdev)
 	hba->is_powered = false;
 }
 
+static void ufshcd_remove_scsi_host(struct ufs_hba *hba)
+{
+	blk_mq_destroy_queue(hba->tmf_queue);
+	blk_put_queue(hba->tmf_queue);
+	blk_mq_free_tag_set(&hba->tmf_tag_set);
+	if (hba->scsi_host_added) {
+		scsi_remove_host(hba->host);
+		hba->scsi_host_added = false;
+	}
+}
+
 /**
  * ufshcd_remove - de-allocate SCSI host and host memory space
  *		data structure memory
@@ -11013,11 +11329,7 @@ void ufshcd_remove(struct ufs_hba *hba)
 	ufs_rpmb_remove(hba);
 	ufs_sysfs_remove_nodes(hba->dev);
 	cancel_delayed_work_sync(&hba->ufs_rtc_update_work);
-	blk_mq_destroy_queue(hba->tmf_queue);
-	blk_put_queue(hba->tmf_queue);
-	blk_mq_free_tag_set(&hba->tmf_tag_set);
-	if (hba->scsi_host_added)
-		scsi_remove_host(hba->host);
+	ufshcd_remove_scsi_host(hba);
 	/* disable interrupts */
 	ufshcd_disable_intr(hba, hba->intr_mask);
 	ufshcd_hba_stop(hba);
@@ -11229,8 +11541,8 @@ free_tmf_tag_set:
 	blk_mq_free_tag_set(&hba->tmf_tag_set);
 
 remove_scsi_host:
-	if (hba->scsi_host_added)
-		scsi_remove_host(hba->host);
+	scsi_remove_host(hba->host);
+	hba->scsi_host_added = false;
 
 	return err;
 }
@@ -11374,6 +11686,8 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	mutex_init(&hba->wb_mutex);
 
 	mutex_init(&hba->ahit_mutex);
+	init_completion(&hba->sys_resume_comp);
+	complete_all(&hba->sys_resume_comp);
 
 	init_rwsem(&hba->clk_scaling_lock);
 
@@ -11418,11 +11732,11 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 		dev_err(hba->dev, "Host controller enable failed\n");
 		ufshcd_print_evt_hist(hba);
 		ufshcd_print_host_state(hba);
-		goto out_release;
+		goto out_free_irq;
 	}
 
 	INIT_DELAYED_WORK(&hba->rpm_dev_flush_recheck_work, ufshcd_rpm_dev_flush_recheck_work);
-	INIT_DELAYED_WORK(&hba->ufs_rtc_update_work, ufshcd_rtc_work);
+	INIT_DEFERRABLE_WORK(&hba->ufs_rtc_update_work, ufshcd_rtc_work);
 
 	/* Set the default auto-hiberate idle timer value to 150 ms */
 	if (ufshcd_is_auto_hibern8_supported(hba) && !hba->ahit) {
@@ -11432,10 +11746,12 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	err = ufshcd_add_scsi_host(hba);
 	if (err)
-		goto out_release;
+		goto out_stop_hba;
 
 	/* Hold auto suspend until async scan completes */
 	pm_runtime_get_sync(dev);
+
+	down(&hba->host_sem);
 
 	/*
 	 * We are assuming that device wasn't put in sleep/power-down
@@ -11452,7 +11768,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	err = ufshcd_link_startup(hba);
 	if (err)
-		goto out_release;
+		goto initialized;
 
 	if (hba->mcq_enabled)
 		ufshcd_config_mcq(hba);
@@ -11469,28 +11785,36 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	/* Verify device initialization by sending NOP OUT UPIU */
 	err = ufshcd_verify_dev_init(hba);
 	if (err)
-		goto out_release;
+		goto initialized;
 
 	/* Initiate UFS initialization, and waiting until completion */
 	err = ufshcd_complete_dev_init(hba);
 	if (err)
-		goto out_release;
+		goto initialized;
 
 	err = ufshcd_device_params_init(hba);
 	if (err)
-		goto out_release;
+		goto initialized;
 
 	err = ufshcd_post_device_init(hba);
+	/* The error handler needs a device W-LUN to recover a broken link. */
+	if (err && ufshcd_is_link_broken(hba))
+		err = ufshcd_reset_and_restore(hba);
 
 initialized:
 	ufshcd_process_probe_result(hba, probe_start, err);
+	up(&hba->host_sem);
 	if (err)
-		goto out_release;
+		goto out_remove_host;
 
 	ufs_sysfs_add_nodes(hba->dev);
 	hba->dme_qos_sysfs_handle = sysfs_get_dirent(hba->dev->kobj.sd,
 						     "dme_qos_notification");
-	async_schedule(ufshcd_async_scan, hba);
+	if (IS_BUILTIN(CONFIG_SCSI_UFSHCD) && oneplus_sm8150_machine() &&
+	    of_device_is_compatible(dev->of_node, "qcom,sm8150-ufshc"))
+		async_schedule_domain(ufshcd_async_scan, hba, &ufshcd_boot_scans);
+	else
+		async_schedule(ufshcd_async_scan, hba);
 
 	trace_android_vh_ufs_update_sysfs(hba);
 
@@ -11498,6 +11822,14 @@ initialized:
 	ufshcd_pm_qos_init(hba);
 	return 0;
 
+out_remove_host:
+	ufshcd_remove_scsi_host(hba);
+	pm_runtime_put_noidle(dev);
+out_stop_hba:
+	ufshcd_disable_intr(hba, hba->intr_mask);
+	ufshcd_hba_stop(hba);
+out_free_irq:
+	devm_free_irq(dev, irq, hba);
 out_release:
 	ufshcd_release(hba);
 out_disable:
@@ -11553,6 +11885,7 @@ int __ufshcd_suspend_prepare(struct device *dev, bool rpm_ok_for_spm)
 	if (hba->ufs_device_wlun) {
 		/* Prevent runtime suspend */
 		ufshcd_rpm_get_noresume(hba);
+		pm_runtime_barrier(&hba->ufs_device_wlun->sdev_gendev);
 		/*
 		 * Check if already runtime suspended in same state as system
 		 * suspend would be.
@@ -11612,8 +11945,10 @@ static void ufshcd_wl_remove(struct scsi_device *sdev)
 static const struct dev_pm_ops ufshcd_wl_pm_ops = {
 #ifdef CONFIG_PM_SLEEP
 	.suspend = ufshcd_wl_suspend,
+	.suspend_late = ufshcd_wl_suspend_late,
 	.resume = ufshcd_wl_resume,
 	.freeze = ufshcd_wl_suspend,
+	.freeze_late = ufshcd_wl_suspend_late,
 	.thaw = ufshcd_wl_resume,
 	.poweroff = ufshcd_wl_poweroff,
 	.restore = ufshcd_wl_resume,

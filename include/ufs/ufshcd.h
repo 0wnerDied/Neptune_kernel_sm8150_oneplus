@@ -1150,6 +1150,14 @@ struct ufs_hba {
 	 * the last disabler drops it back to zero. Guarded by ahit_mutex.
 	 */
 	int ahit_disable_depth;
+	/*
+	 * True while SW hibern8 enter has cleared REG_AUTO_HIBERNATE_IDLE_TIMER.
+	 * Blocks concurrent sysfs AHIT writes until hibern8 exit or error
+	 * rollback re-enables AH8. Guarded by ahit_mutex.
+	 */
+	bool sw_hibern8_ahit_disabled;
+	/* Last enabled timer saved by sysfs, guarded by host_sem. */
+	u32 ahit_before_disable;
 
 	unsigned long outstanding_tasks;
 	spinlock_t outstanding_lock;
@@ -1238,6 +1246,10 @@ struct ufs_hba {
 	struct devfreq *devfreq;
 	struct ufs_clk_scaling clk_scaling;
 	bool is_sys_suspended;
+	bool wl_spm_suspended;
+	bool sys_spm_suspended;
+	bool in_suspend_transition;
+	struct completion sys_resume_comp;
 
 	enum bkops_status urgent_bkops_lvl;
 	bool is_urgent_bkops_lvl_checked;
@@ -1344,6 +1356,17 @@ struct ufs_hw_queue {
 };
 
 #define MCQ_QCFG_SIZE		0x40
+
+/**
+ * ufshcd_upiu_wlun_to_scsi_wlun - maps UPIU W-LUN id to SCSI W-LUN ID
+ * @upiu_wlun_id: UPIU W-LUN id
+ *
+ * Return: SCSI W-LUN id.
+ */
+static inline u16 ufshcd_upiu_wlun_to_scsi_wlun(u8 upiu_wlun_id)
+{
+	return (upiu_wlun_id & ~UFS_UPIU_WLUN_ID) | SCSI_W_LUN_BASE;
+}
 
 static inline unsigned int ufshcd_mcq_opr_offset(struct ufs_hba *hba,
 		enum ufshcd_mcq_opr opr, int idx)

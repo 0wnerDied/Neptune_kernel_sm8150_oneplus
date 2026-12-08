@@ -667,6 +667,7 @@ struct ufs_dev_info {
 	char *device_id;
 	u8 rpmb_io_size;
 	u8 rpmb_region_size[4];
+	u64 raw_device_capacity; /* 512-byte sectors */
 };
 
 #endif /* End of Header */
