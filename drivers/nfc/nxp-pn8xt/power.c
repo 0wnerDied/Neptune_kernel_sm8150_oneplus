@@ -220,6 +220,7 @@ static int pn8xt_nfc_pwr(struct pn8xt_power *power, unsigned long arg)
 
 	switch (arg) {
 	case PN553_POWER_OFF:
+		pn8xt_update_state(power, ST_DN, false);
 		if (!(power->state & (ST_WIRED | ST_SPI | ST_SPI_PRIO)))
 			pn8xt_update_state(power, ST_IDLE, true);
 		gpiod_set_value_cansleep(power->download, 0);
