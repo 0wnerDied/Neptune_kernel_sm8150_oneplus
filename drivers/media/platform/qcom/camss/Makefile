@@ -31,6 +31,7 @@ qcom-camss-y += \
 		camss-video.o
 
 qcom-camss-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX) += camss-camx.o camss-camx-cpas.o \
+					    camss-camx-csiphy.o \
 					    camss-camx-ife.o camss-camx-ife-packet.o \
 					    camss-camx-packet.o
 qcom-camss-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS) += camss-camx-sensor.o

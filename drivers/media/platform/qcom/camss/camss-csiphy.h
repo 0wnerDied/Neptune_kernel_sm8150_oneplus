@@ -49,6 +49,7 @@ struct csiphy_csi2_cfg {
 struct csiphy_config {
 	u8 combo_mode;
 	u8 csid_id;
+	int settle_count;
 	struct csiphy_csi2_cfg *csi2;
 };
 
@@ -130,6 +131,8 @@ int msm_csiphy_register_entity(struct csiphy_device *csiphy,
 			       struct v4l2_device *v4l2_dev);
 
 void msm_csiphy_unregister_entity(struct csiphy_device *csiphy);
+int msm_csiphy_stream_on(struct csiphy_device *csiphy, int settle_count);
+void msm_csiphy_stream_off(struct csiphy_device *csiphy);
 
 extern const struct csiphy_formats csiphy_formats_8x16;
 extern const struct csiphy_formats csiphy_formats_8x96;

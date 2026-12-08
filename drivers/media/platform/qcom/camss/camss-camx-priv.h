@@ -17,6 +17,7 @@ struct camss_camx_flash;
 struct clk;
 struct camx_ife_frame;
 struct camss_camx_sensor;
+struct csiphy_device;
 struct pid;
 
 enum camx_sensor_slot {
@@ -76,6 +77,17 @@ struct camss_camx_ife {
 	s32 device;
 };
 
+struct camss_camx_csiphy {
+	struct camss_camx *camx;
+	struct csiphy_device *phy;
+	struct video_device *node;
+	struct file *lease;
+	struct camss_video *video;
+	s32 session;
+	s32 device;
+	int settle_count;
+};
+
 struct camss_camx {
 	struct media_device media;
 	struct v4l2_device v4l2;
@@ -89,6 +101,8 @@ struct camss_camx {
 	struct camss_camx_flash *flash;
 	u64 generation;
 	bool online;
+	unsigned int num_csiphys;
+	struct camss_camx_csiphy csiphys[] __counted_by(num_csiphys);
 };
 
 s32 camss_camx_handle_alloc(struct camss_camx_file *ctx,
@@ -98,10 +112,15 @@ bool camss_camx_handle_is_live(struct camss_camx_file *ctx, s32 handle,
 void camss_camx_handle_drop(struct camss_camx_file *ctx, s32 handle);
 int camss_camx_register_devnode(struct camss_camx *camx, struct video_device *video,
 				u32 function);
+int camss_camx_csiphy_register(struct camss *camss, struct camss_camx *camx);
+void camss_camx_csiphy_unregister(struct camss_camx *camx);
+void camss_camx_csiphy_release_route(struct camss_camx *camx);
+void camss_camx_csiphy_release_all(struct camss_camx *camx);
+bool camss_camx_csiphy_session_busy(struct camss_camx *camx, s32 session);
+struct camss_video *camss_camx_ife_phy_ready(struct camss_camx *camx, s32 session,
+					    const struct csiphy_device *phy);
 void camss_camx_ife_release_route(struct camss_camx *camx);
 void camss_camx_ife_release(struct camss_camx *camx);
-struct camss_video *camss_camx_ife_phy_ready(struct camss_camx *camx, s32 session,
-					     const struct csiphy_device *phy);
 
 #if IS_BUILTIN(CONFIG_LEDS_QCOM_FLASH)
 int camss_camx_flash_register(struct camss *camss, struct camss_camx *camx);

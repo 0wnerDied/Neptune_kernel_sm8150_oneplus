@@ -490,8 +490,9 @@ struct camss_video *camss_camx_ife_phy_ready(struct camss_camx *camx, s32 sessio
 	struct camss_camx_ife *ife = &camx->ife;
 
 	lockdep_assert_held(&camx->lock);
-	if (ife->session != session || ife->state != CAMX_IFE_STREAMING ||
-	    phy != &ife->camss->csiphy[0])
+	if (ife->state != CAMX_IFE_STREAMING || ife->session != session ||
+	    !ife->sensor ||
+	    camss_camx_sensor_for_session(camx, session, phy->id) != ife->sensor)
 		return NULL;
 
 	return ife->video;
@@ -511,6 +512,7 @@ void camss_camx_ife_release_route(struct camss_camx *camx)
 		camx_ife_stop(ife);
 	camx_ife_drop_frame(ife);
 	ife->state = CAMX_IFE_RESERVED;
+	camss_camx_csiphy_release_route(camx);
 
 	line = container_of(video, struct vfe_line, video_out);
 	guard(mutex)(&video->lock);
