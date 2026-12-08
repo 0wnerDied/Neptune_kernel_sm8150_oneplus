@@ -213,17 +213,13 @@ static bool wlan_objmgr_del_obj_match(union wlan_objmgr_del_obj *obj,
 {
 	switch (obj_type) {
 	case WLAN_PSOC_OP:
-		if (del_obj->obj_psoc == obj->obj_psoc)
-			return true;
+		return del_obj->obj_psoc == obj->obj_psoc;
 	case WLAN_PDEV_OP:
-		if (del_obj->obj_pdev == obj->obj_pdev)
-			return true;
+		return del_obj->obj_pdev == obj->obj_pdev;
 	case WLAN_VDEV_OP:
-		if (del_obj->obj_vdev == obj->obj_vdev)
-			return true;
+		return del_obj->obj_vdev == obj->obj_vdev;
 	case WLAN_PEER_OP:
-		if (del_obj->obj_peer == obj->obj_peer)
-			return true;
+		return del_obj->obj_peer == obj->obj_peer;
 	default:
 		return false;
 	}
@@ -246,9 +242,8 @@ wlan_objmgr_rem_ld_obj_from_list(union wlan_objmgr_del_obj *obj,
 	while (QDF_IS_STATUS_SUCCESS(status)) {
 		obj_to_remove = qdf_container_of(node,
 						 struct log_del_obj, node);
-		if (wlan_objmgr_del_obj_match(obj, &obj_to_remove->obj,
-					      obj_type) &&
-		    obj_to_remove->obj_type == obj_type) {
+		if (obj_to_remove->obj_type == obj_type &&
+		    wlan_objmgr_del_obj_match(obj, &obj_to_remove->obj, obj_type)) {
 			status = qdf_list_remove_node(list,
 						      &obj_to_remove->node);
 			/* Stop timer if list is empty */
