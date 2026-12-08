@@ -80,6 +80,8 @@ struct slim_device {
  * @driver: SLIMbus device drivers should initialize name and owner field of
  *	    this structure
  * @id_table: List of SLIMbus devices supported by this driver
+ * @defer_laddr: Let the driver request the logical address when it needs
+ *	the peripheral, for devices powered independently of the bus.
  */
 
 struct slim_driver {
@@ -90,6 +92,7 @@ struct slim_driver {
 				 enum slim_device_status s);
 	struct device_driver		driver;
 	const struct slim_device_id	*id_table;
+	bool				defer_laddr;
 };
 #define to_slim_driver(d) container_of_const(d, struct slim_driver, driver)
 
@@ -194,6 +197,7 @@ struct slim_device *of_slim_get_device(struct slim_controller *ctrl,
 struct slim_device *slim_get_device(struct slim_controller *ctrl,
 				    struct slim_eaddr *e_addr);
 int slim_get_logical_addr(struct slim_device *sbdev);
+void slim_report_absent(struct slim_device *sbdev);
 
 /* Information Element management messages */
 #define SLIM_MSG_MC_REQUEST_INFORMATION          0x20
