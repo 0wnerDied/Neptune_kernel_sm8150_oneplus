@@ -44,6 +44,7 @@ struct ipa_ipacm_headers {
 	dma_addr_t dma;
 	u32 next_handle;
 	u8 active;
+	bool active_valid;
 	bool faulted;
 };
 
@@ -205,6 +206,7 @@ static int ipa_ipacm_header_publish(struct ipa *ipa)
 	}
 
 	headers->active ^= 1;
+	headers->active_valid = true;
 	xa_for_each(&headers->records, handle, record) {
 		if (ipa_ipacm_header_live(record))
 			record->published = true;
@@ -212,6 +214,21 @@ static int ipa_ipacm_header_publish(struct ipa *ipa)
 			ipa_ipacm_header_erase(headers, handle);
 	}
 	return 0;
+}
+
+int ipa_ipacm_header_enable(struct ipa *ipa)
+{
+	struct ipa_ipacm_headers *headers;
+	int ret;
+
+	ret = ipa_ipacm_header_init(ipa);
+	if (ret)
+		return ret;
+	headers = ipa->ipacm_headers;
+	if (headers->faulted)
+		return -EIO;
+
+	return headers->active_valid ? 0 : ipa_ipacm_header_publish(ipa);
 }
 
 static int ipa_ipacm_header_insert(struct ipa_ipacm_headers *headers,

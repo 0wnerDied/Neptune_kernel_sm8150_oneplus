@@ -27,6 +27,8 @@
 #define IPA_IPACM_FILTER_SLOTS		2
 #define IPA_IPACM_ROUTE_TABLE_ID		0x40000000
 #define IPA_IPACM_DEFAULT_ROUTE		"ipa_dflt_rt"
+#define IPA_IPACM_DEFAULT_WAN_ROUTE	"ipa_dflt_wan_rt"
+#define IPA_IPACM_DEFAULT_ROUTE_SLOTS	2
 #define IPA_IPACM_RULE_HEADROOM		256
 #define IPA_IPACM_RULE_ALIGN		128
 #define IPA_IPACM_RULE_ID_MAX		511
@@ -310,20 +312,29 @@ static struct ipa_ipacm_table_group *
 ipa_ipacm_route_group(struct ipa *ipa, u32 ip, const char *name, bool add)
 {
 	struct ipa_ipacm_table_set *set = &ipa->ipacm_tables->route[ip];
-	struct ipa_ipacm_table_group *group = set->group;
 	struct ipa_ipacm_table_group *available = NULL;
+	struct ipa_ipacm_table_group *group;
+	bool wan = !strcmp(name, IPA_IPACM_DEFAULT_WAN_ROUTE);
 	unsigned int i;
 
-	if (!strcmp(name, IPA_IPACM_DEFAULT_ROUTE)) {
+	if (wan || !strcmp(name, IPA_IPACM_DEFAULT_ROUTE)) {
 		const struct ipa_ipacm_route_rule rule = {
-			.dst = IPA_IPACM_AP_LAN_CONSUMER,
-			.retain_header = 1,
+			.dst = wan ? IPA_IPACM_AP_WAN_CONSUMER : IPA_IPACM_AP_LAN_CONSUMER,
+			.retain_header = !wan,
 		};
 		struct ipa_ipacm_program *program;
 		struct ipa_ipacm_table_entry *entry;
+		int ret;
 
+		group = &set->group[wan];
 		if (group->name[0])
 			return group;
+		if (wan) {
+			/* Offset zero supplies the default QMAP bytes; hardware inserts the mux. */
+			ret = ipa_ipacm_header_enable(ipa);
+			if (ret)
+				return ERR_PTR(ret);
+		}
 		program = ipa_ipacm_route_compile(ipa, ip, &rule);
 		if (IS_ERR(program))
 			return ERR_CAST(program);
@@ -337,7 +348,7 @@ ipa_ipacm_route_group(struct ipa *ipa, u32 ip, const char *name, bool add)
 		return group;
 	}
 
-	for (i = 1; i < ARRAY_SIZE(set->group); i++) {
+	for (i = IPA_IPACM_DEFAULT_ROUTE_SLOTS; i < ARRAY_SIZE(set->group); i++) {
 		group = &set->group[i];
 		if (!strcmp(group->name, name))
 			return group;
@@ -617,7 +628,8 @@ static int ipa_ipacm_route_add(struct ipa *ipa, u32 ip, const char *name,
 	struct list_head *after;
 
 	if (request->at_rear > 1 ||
-	    (request->at_rear && !strcmp(name, IPA_IPACM_DEFAULT_ROUTE)))
+	    (request->at_rear && (!strcmp(name, IPA_IPACM_DEFAULT_ROUTE) ||
+				  !strcmp(name, IPA_IPACM_DEFAULT_WAN_ROUTE))))
 		return -EINVAL;
 	program = ipa_ipacm_route_compile(ipa, ip, &request->rule);
 	if (IS_ERR(program))
@@ -1038,7 +1050,7 @@ static int ipa_ipacm_route_lookup(struct ipa *ipa, u32 ip, const char *name)
 	group = ipa_ipacm_route_group(ipa, ip, name, false);
 	if (IS_ERR(group))
 		return PTR_ERR(group);
-	if (!group->active.addr && group == set->group) {
+	if (!group->active.addr && group - set->group < IPA_IPACM_DEFAULT_ROUTE_SLOTS) {
 		ret = ipa_ipacm_publish(ipa, false, BIT(ip));
 		if (ret)
 			return ret;
