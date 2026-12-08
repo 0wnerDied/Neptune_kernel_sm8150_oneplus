@@ -3592,9 +3592,6 @@ static int icnss_probe(struct platform_device *pdev)
 	int i;
 	struct device *dev = &pdev->dev;
 	struct icnss_priv *priv;
-	const __be32 *addrp;
-	u64 prop_size = 0;
-	struct device_node *np;
 
 	if (penv) {
 		icnss_pr_err("Driver is already initialized\n");
@@ -3677,32 +3674,14 @@ static int icnss_probe(struct platform_device *pdev)
 		}
 	}
 
-	np = of_parse_phandle(dev->of_node,
-			      "qcom,wlan-msa-fixed-region", 0);
-	if (np) {
-		addrp = of_get_address(np, 0, &prop_size, NULL);
-		if (!addrp) {
-			icnss_pr_err("Failed to get assigned-addresses or property\n");
-			ret = -EINVAL;
+	if (of_property_present(dev->of_node, "qcom,wlan-msa-fixed-region")) {
+		priv->msa_va = icnss_msa_map_reserved(dev, &priv->msa_pa,
+						     &priv->msa_mem_size);
+		if (IS_ERR(priv->msa_va)) {
+			ret = PTR_ERR(priv->msa_va);
+			icnss_pr_err("Failed to map reserved MSA memory: %d\n", ret);
 			goto out;
 		}
-
-		priv->msa_pa = of_translate_address(np, addrp);
-		if (priv->msa_pa == OF_BAD_ADDR) {
-			icnss_pr_err("Failed to translate MSA PA from device-tree\n");
-			ret = -EINVAL;
-			goto out;
-		}
-
-		priv->msa_va = memremap(priv->msa_pa,
-					(unsigned long)prop_size, MEMREMAP_WT);
-		if (!priv->msa_va) {
-			icnss_pr_err("MSA PA ioremap failed: phy addr: %pa\n",
-				     &priv->msa_pa);
-			ret = -EINVAL;
-			goto out;
-		}
-		priv->msa_mem_size = prop_size;
 	} else {
 		ret = of_property_read_u32(dev->of_node, "qcom,wlan-msa-memory",
 					   &priv->msa_mem_size);
