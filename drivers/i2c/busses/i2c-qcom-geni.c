@@ -15,6 +15,7 @@
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/soc/qcom/geni-se.h>
@@ -115,6 +116,7 @@ struct geni_i2c_gpi_multi_desc_xfer {
 
 struct geni_i2c_dev {
 	struct geni_se se;
+	struct device *wrapper_dev;
 	u32 tx_wm;
 	int irq;
 	int err;
@@ -621,12 +623,12 @@ static void geni_i2c_gpi_unmap(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
 			       void *rx_buf, dma_addr_t rx_addr)
 {
 	if (tx_buf) {
-		dma_unmap_single(gi2c->se.dev->parent, tx_addr, msg->len, DMA_TO_DEVICE);
+		dma_unmap_single(gi2c->wrapper_dev, tx_addr, msg->len, DMA_TO_DEVICE);
 		i2c_put_dma_safe_msg_buf(tx_buf, msg, !gi2c->err);
 	}
 
 	if (rx_buf) {
-		dma_unmap_single(gi2c->se.dev->parent, rx_addr, msg->len, DMA_FROM_DEVICE);
+		dma_unmap_single(gi2c->wrapper_dev, rx_addr, msg->len, DMA_FROM_DEVICE);
 		i2c_put_dma_safe_msg_buf(rx_buf, msg, !gi2c->err);
 	}
 }
@@ -737,9 +739,9 @@ static int geni_i2c_gpi(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[],
 	else
 		map_dirn = DMA_FROM_DEVICE;
 
-	addr = dma_map_single(gi2c->se.dev->parent, dma_buf,
+	addr = dma_map_single(gi2c->wrapper_dev, dma_buf,
 			      msgs[msg_idx].len, map_dirn);
-	if (dma_mapping_error(gi2c->se.dev->parent, addr)) {
+	if (dma_mapping_error(gi2c->wrapper_dev, addr)) {
 		i2c_put_dma_safe_msg_buf(dma_buf, &msgs[msg_idx], false);
 		ret = -ENOMEM;
 		goto out;
@@ -830,7 +832,7 @@ skip_tx_dma_map:
 err_config:
 	/* Avoid DMA unmap as the write operation skipped DMA mapping */
 	if (dma_buf) {
-		dma_unmap_single(gi2c->se.dev->parent, addr,
+		dma_unmap_single(gi2c->wrapper_dev, addr,
 				 msgs[msg_idx].len, map_dirn);
 		i2c_put_dma_safe_msg_buf(dma_buf, &msgs[msg_idx], false);
 	}
@@ -1150,6 +1152,33 @@ static int geni_i2c_resources_init(struct geni_se *se)
 				  Bps_to_icc(gi2c->clk_freq_out));
 }
 
+static struct device *geni_i2c_get_wrapper(struct device *dev)
+{
+	struct device_node *node __free(device_node) = NULL;
+	struct platform_device *pdev;
+	struct device *wrapper;
+
+	if (!device_property_present(dev, "qcom,wrapper-core"))
+		return dev->parent;
+
+	node = of_parse_phandle(dev->of_node, "qcom,wrapper-core", 0);
+	if (!of_device_is_compatible(node, "qcom,geni-se-qup"))
+		return ERR_PTR(-EINVAL);
+
+	pdev = of_find_device_by_node(node);
+	if (!pdev)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	wrapper = &pdev->dev;
+	if (!device_link_add(dev, wrapper, DL_FLAG_AUTOREMOVE_CONSUMER))
+		wrapper = ERR_PTR(-EINVAL);
+	else if (!device_is_bound(wrapper))
+		wrapper = ERR_PTR(-EPROBE_DEFER);
+
+	platform_device_put(pdev);
+	return wrapper;
+}
+
 static int geni_i2c_probe(struct platform_device *pdev)
 {
 	struct geni_i2c_dev *gi2c;
@@ -1160,8 +1189,13 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	if (!gi2c)
 		return -ENOMEM;
 
+	gi2c->wrapper_dev = geni_i2c_get_wrapper(dev);
+	if (IS_ERR(gi2c->wrapper_dev))
+		return dev_err_probe(dev, PTR_ERR(gi2c->wrapper_dev),
+				     "failed to get QUP wrapper\n");
+
 	gi2c->se.dev = dev;
-	gi2c->se.wrapper = dev_get_drvdata(dev->parent);
+	gi2c->se.wrapper = dev_get_drvdata(gi2c->wrapper_dev);
 	gi2c->se.base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(gi2c->se.base))
 		return PTR_ERR(gi2c->se.base);
@@ -1348,7 +1382,7 @@ static const struct of_device_id geni_i2c_dt_match[] = {
 	{ .compatible = "qcom,geni-i2c", .data = &geni_i2c },
 	{ .compatible = "qcom,geni-i2c-master-hub", .data = &i2c_master_hub },
 	{ .compatible = "qcom,sa8255p-geni-i2c", .data = &sa8255p_geni_i2c },
-	{}
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, geni_i2c_dt_match);
 
