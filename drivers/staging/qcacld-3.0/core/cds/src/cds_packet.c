@@ -109,7 +109,7 @@ QDF_STATUS cds_packet_alloc_debug(uint16_t size, void **data, void **ppPacket,
 
 	if (nbuf) {
 		qdf_nbuf_put_tail(nbuf, size);
-		qdf_nbuf_set_protocol(nbuf, ETH_P_CONTROL);
+		qdf_nbuf_set_protocol(nbuf, htons(ETH_P_CONTROL));
 		*ppPacket = nbuf;
 		*data = qdf_nbuf_data(nbuf);
 		qdf_ret_status = QDF_STATUS_SUCCESS;
@@ -132,7 +132,7 @@ QDF_STATUS cds_packet_alloc(uint16_t size, void **data, void **ppPacket)
 
 	if (nbuf) {
 		qdf_nbuf_put_tail(nbuf, size);
-		qdf_nbuf_set_protocol(nbuf, ETH_P_CONTROL);
+		qdf_nbuf_set_protocol(nbuf, htons(ETH_P_CONTROL));
 		*ppPacket = nbuf;
 		*data = qdf_nbuf_data(nbuf);
 		qdf_ret_status = QDF_STATUS_SUCCESS;

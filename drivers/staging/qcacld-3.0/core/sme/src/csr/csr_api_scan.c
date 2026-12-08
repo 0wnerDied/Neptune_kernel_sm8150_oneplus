@@ -406,7 +406,7 @@ static void csr_scan_add_result(struct mac_context *mac_ctx,
 		return;
 
 	qdf_nbuf_put_tail(buf, buf_len);
-	qdf_nbuf_set_protocol(buf, ETH_P_CONTROL);
+	qdf_nbuf_set_protocol(buf, htons(ETH_P_CONTROL));
 
 	data = qdf_nbuf_data(buf);
 	hdr = (struct wlan_frame_hdr *) data;

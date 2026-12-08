@@ -2093,7 +2093,7 @@ qdf_nbuf_queue_last(qdf_nbuf_queue_t *head)
  *
  * Return: skb protocol
  */
-static inline uint16_t qdf_nbuf_get_protocol(struct sk_buff *skb)
+static inline __be16 qdf_nbuf_get_protocol(struct sk_buff *skb)
 {
 	return __qdf_nbuf_get_protocol(skb);
 }
@@ -2269,7 +2269,7 @@ static inline uint8_t qdf_nbuf_get_exemption_type(qdf_nbuf_t buf)
  *
  * Return: none
  */
-static inline void qdf_nbuf_set_protocol(qdf_nbuf_t buf, uint16_t proto)
+static inline void qdf_nbuf_set_protocol(qdf_nbuf_t buf, __be16 proto)
 {
 	__qdf_nbuf_set_protocol(buf, proto);
 }
