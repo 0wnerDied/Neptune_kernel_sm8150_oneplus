@@ -405,6 +405,7 @@ static int q6core_register_legacy_topology(struct q6core *core, u32 size)
 
 /**
  * q6core_legacy_topology() - Process the Android type 39 calibration record
+ * @dev: native CORE service device held by the caller
  * @op: operation selected by the calibration dispatcher
  * @record: borrowed 32-byte type 39 record copied from the loader
  * @size: byte size of @record
@@ -416,8 +417,8 @@ static int q6core_register_legacy_topology(struct q6core *core, u32 size)
  * with the DSP transaction.
  * Return: zero on success or a negative errno.
  */
-int q6core_legacy_topology(enum q6core_topology_op op, const void *record, size_t size,
-			   struct dma_buf *buffer)
+int q6core_legacy_topology(struct device *dev, enum q6core_topology_op op,
+			   const void *record, size_t size, struct dma_buf *buffer)
 {
 	const struct q6core_legacy_record *wire = record;
 	struct q6dsp_dma_lease *lease;
@@ -436,7 +437,7 @@ int q6core_legacy_topology(enum q6core_topology_op op, const void *record, size_
 
 	guard(mutex)(&q6core_lock);
 	core = g_core;
-	if (!core)
+	if (!core || &core->adev->dev != dev)
 		return -ENODEV;
 	if (!core->dma_dev)
 		return -EOPNOTSUPP;
