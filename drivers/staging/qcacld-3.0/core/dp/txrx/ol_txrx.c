@@ -1912,6 +1912,11 @@ ol_txrx_vdev_attach(struct cdp_soc_t *soc_hdl, uint8_t pdev_id,
 	vdev = qdf_mem_malloc(sizeof(*vdev));
 	if (!vdev)
 		return QDF_STATUS_E_NOMEM;    /* failure */
+	qdf_status = qdf_event_create(&vdev->wait_delete_comp);
+	if (QDF_IS_STATUS_ERROR(qdf_status)) {
+		qdf_mem_free(vdev);
+		return qdf_status;
+	}
 
 	/* store provided params */
 	vdev->pdev = pdev;
@@ -1980,7 +1985,6 @@ ol_txrx_vdev_attach(struct cdp_soc_t *soc_hdl, uint8_t pdev_id,
 	/* Default MAX Q depth for every VDEV */
 	vdev->ll_pause.max_q_depth =
 		ol_tx_cfg_max_tx_queue_depth_ll(vdev->pdev->ctrl_pdev);
-	qdf_status = qdf_event_create(&vdev->wait_delete_comp);
 
 	ol_txrx_vdev_init_tcp_del_ack(vdev);
 
