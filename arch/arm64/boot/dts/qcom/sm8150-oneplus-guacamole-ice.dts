@@ -191,6 +191,14 @@
 		};
 	};
 
+	a2dp-feedback-dai-link {
+		link-name = "SLIMBUS_7 Hostless";
+
+		cpu {
+			sound-dai = <&q6routing>;
+		};
+	};
+
 	ultrasound-rx-dai-link {
 		link-name = "Quaternary MI2S_RX Hostless Playback";
 
