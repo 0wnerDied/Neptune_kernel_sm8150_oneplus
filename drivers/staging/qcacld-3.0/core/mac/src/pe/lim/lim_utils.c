@@ -4187,13 +4187,10 @@ lim_validate_delts_req(struct mac_context *mac_ctx, tpSirDeltsReq delts_req,
 	}
 
 	if (LIM_IS_STA_ROLE(session)) {
-		uint32_t val;
-
 		/* station always talks to the AP */
 		sta = dph_get_hash_entry(mac_ctx, DPH_STA_HASH_INDEX_PEER,
 					&session->dph.dphHashTable);
 
-		val = sizeof(tSirMacAddr);
 		sir_copy_mac_addr(peer_mac_addr, session->bssId);
 
 	} else {
