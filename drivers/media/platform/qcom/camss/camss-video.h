@@ -23,6 +23,8 @@ struct camss_buffer {
 	struct vb2_v4l2_buffer vb;
 	dma_addr_t addr[3];
 	const dma_addr_t *extended_addr;
+	unsigned long write_mask;
+	u16 stats_mask;
 	struct list_head queue;
 	void (*done)(struct camss_buffer *buf, enum vb2_buffer_state state);
 };

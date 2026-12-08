@@ -350,13 +350,7 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 		u32 packer = WM_PACKER_YUV420;
 
 		if (!chroma) {
-			u32 wms = 0;
-			unsigned int i;
-
 			vfe_camif_start(vfe, line);
-			for (i = 0; i < line->output.wm_num; i++)
-				wms |= BIT(line->output.wm_idx[i]);
-			writel_relaxed(wms, vfe->base + VFE_BUS_FULL_COMPOSITE_MASK);
 			vfe_reg_set(vfe, VFE_BUS_IRQ_MASK(0), STATUS0_COMP0_BUF_DONE);
 		} else if (pix->pixelformat == V4L2_PIX_FMT_NV21M) {
 			packer = WM_PACKER_YUV420_SWAP;
@@ -392,6 +386,20 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 	writel_relaxed(1, vfe->base + VFE_BUS_WM_FRAMEDROP_PATTERN(wm));
 	writel_relaxed(0, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(wm));
 	writel_relaxed(1, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(wm));
+}
+
+static void vfe_175_select_wms(struct vfe_device *vfe, struct vfe_line *line,
+			       unsigned long mask, u16 stats_mask)
+{
+	u32 hardware_mask = 0;
+	unsigned int i;
+
+	if (!vfe_175_camif_has_chroma(line))
+		return;
+	for_each_set_bit(i, &mask, line->output.wm_num)
+		hardware_mask |= BIT(line->output.wm_idx[i]);
+	writel_relaxed(hardware_mask, vfe->base + VFE_BUS_FULL_COMPOSITE_MASK);
+	writel_relaxed(stats_mask, vfe->base + VFE_MODULE_STATS_EN);
 }
 
 static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
@@ -776,5 +784,6 @@ const struct vfe_hw_ops vfe_ops_170 = {
 	.violation_read = vfe_violation_read,
 	.vfe_wm_start = vfe_wm_start,
 	.vfe_wm_stop = vfe_wm_stop,
+	.vfe_select_wms = vfe_175_select_wms,
 	.vfe_wm_update = vfe_wm_update,
 };
