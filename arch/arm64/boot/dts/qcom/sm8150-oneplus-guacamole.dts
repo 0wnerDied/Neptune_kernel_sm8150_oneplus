@@ -265,6 +265,21 @@
 	clock-frequency = <100000>;
 	status = "okay";
 
+	dash@26 {
+		compatible = "oneplus,guacamole-dash";
+		reg = <0x26>;
+
+		reset-gpios = <&tlmm 10 GPIO_ACTIVE_HIGH>;
+		clock-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
+		data-gpios = <&tlmm 93 GPIO_ACTIVE_HIGH>;
+		usb-switch-gpios = <&tlmm 94 GPIO_ACTIVE_HIGH>,
+				   <&tlmm 59 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&dash_mcu_default>;
+
+		status = "disabled";
+	};
+
 	fuel_gauge: fuel-gauge@55 {
 		compatible = "ti,bq27541";
 		reg = <0x55>;
@@ -526,6 +541,22 @@
 			pins = "gpio116";
 			function = "gpio";
 			drive-strength = <2>;
+		};
+	};
+
+	dash_mcu_default: dash-mcu-default-state {
+		control-pins {
+			pins = "gpio10", "gpio92", "gpio93";
+			function = "gpio";
+			drive-strength = <16>;
+			bias-pull-up;
+		};
+
+		switch-pins {
+			pins = "gpio59", "gpio94";
+			function = "gpio";
+			drive-strength = <16>;
+			bias-pull-down;
 		};
 	};
 

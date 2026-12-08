@@ -1172,6 +1172,16 @@ config BATTERY_CHARGER_SURFACE_RT
 	  This driver can also be built as a module. If so, the module
 	  will be called surface-rt-ec.
 
+config CHARGER_ONEPLUS_DASH
+	tristate "OnePlus Guacamole Dash MCU transport"
+	depends on I2C && GPIOLIB && PROC_FS && OF
+	select CRYPTO_LIB_SHA256
+	help
+	  Verify the installed firmware and expose device events from the
+	  STM8S controller in the OnePlus 7 Pro. This driver uses the
+	  normal USB path while handling the Dash control interface.
+	  The Android dashd service uses this interface to start the MCU.
+
 config CHARGER_QCOM_SMB2
 	tristate "Qualcomm SMB2 charger and SMB5 USB input monitor"
 	depends on MFD_SPMI_PMIC

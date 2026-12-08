@@ -20429,6 +20429,12 @@ S:	Maintained
 F:	drivers/misc/oneplus-boot-mode.c
 F:	include/linux/oneplus/boot_mode.h
 
+ONEPLUS GUACAMOLE DASH CONTROLLER
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/power/supply/oneplus,guacamole-dash.yaml
+F:	drivers/power/supply/oneplus_dash.c
+
 ONEPLUS GUACAMOLE IR PROXIMITY POWER
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
