@@ -412,7 +412,7 @@
 };
 
 &soc {
-	fingerprint {
+	goodix_fp {
 		compatible = "goodix,gf9508";
 
 		interrupt-parent = <&tlmm>;
