@@ -9,6 +9,7 @@
 #include <linux/mutex.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
@@ -36,11 +37,27 @@
 #define GUACAMOLE_BT_RX_CHANNEL		157
 #define GUACAMOLE_BT_TX_CHANNEL		161
 #define GUACAMOLE_QUAT_MI2S_BCLK	(DEFAULT_SAMPLE_RATE_48K * 2 * 32)
+#define GUACAMOLE_RECEIVER_BOB_UA	2000000
+#define GUACAMOLE_RECEIVER_LDO_UV	3312000
 
 enum guacamole_bt_rate_scope {
 	GUACAMOLE_BT_RATE_BOTH,
 	GUACAMOLE_BT_RATE_RX,
 	GUACAMOLE_BT_RATE_TX,
+};
+
+enum guacamole_receiver_power_state {
+	GUACAMOLE_RECEIVER_OFF,
+	GUACAMOLE_RECEIVER_BOB_ON,
+	GUACAMOLE_RECEIVER_LDO_VOLTAGE,
+	GUACAMOLE_RECEIVER_LDO_ON,
+};
+
+struct guacamole_receiver_power {
+	struct regulator *bob;
+	struct regulator *ldo;
+	struct mutex lock; /* Protects the ordered supply transitions. */
+	enum guacamole_receiver_power_state state;
 };
 
 struct sdm845_snd_data {
@@ -53,6 +70,7 @@ struct sdm845_snd_data {
 	struct pinctrl *quat_pinctrl;
 	struct pinctrl_state *quat_mi2s_active;
 	struct pinctrl_state *quat_mi2s_idle;
+	struct guacamole_receiver_power receiver_power;
 	uint32_t pri_mi2s_clk_count;
 	uint32_t sec_mi2s_clk_count;
 	uint32_t quat_mi2s_clk_count;
@@ -137,6 +155,136 @@ static const struct snd_kcontrol_new guacamole_bt_controls[] = {
 		     guacamole_bt_rate_get, guacamole_bt_rate_put),
 };
 
+static int guacamole_receiver_power_off(struct guacamole_receiver_power *power)
+{
+	int ret;
+
+	if (power->state == GUACAMOLE_RECEIVER_LDO_ON) {
+		ret = regulator_disable(power->ldo);
+		if (ret)
+			return ret;
+		power->state = GUACAMOLE_RECEIVER_LDO_VOLTAGE;
+	}
+
+	if (power->state == GUACAMOLE_RECEIVER_LDO_VOLTAGE) {
+		ret = regulator_set_voltage(power->ldo, 0, GUACAMOLE_RECEIVER_LDO_UV);
+		if (ret)
+			return ret;
+		power->state = GUACAMOLE_RECEIVER_BOB_ON;
+	}
+
+	if (power->state == GUACAMOLE_RECEIVER_BOB_ON) {
+		/* Keep the enable reference if dropping the load fails. */
+		ret = regulator_set_load(power->bob, 0);
+		if (ret)
+			return ret;
+		ret = regulator_disable(power->bob);
+		if (ret)
+			return ret;
+		power->state = GUACAMOLE_RECEIVER_OFF;
+	}
+
+	return 0;
+}
+
+static int guacamole_receiver_power_on(struct guacamole_receiver_power *power)
+{
+	int ret;
+
+	ret = regulator_set_load(power->bob, GUACAMOLE_RECEIVER_BOB_UA);
+	if (ret)
+		return ret;
+	if (power->state == GUACAMOLE_RECEIVER_OFF) {
+		ret = regulator_enable(power->bob);
+		if (ret) {
+			regulator_set_load(power->bob, 0);
+			return ret;
+		}
+		power->state = GUACAMOLE_RECEIVER_BOB_ON;
+	}
+
+	if (regulator_get_mode(power->bob) != REGULATOR_MODE_FAST)
+		return -EOPNOTSUPP;
+
+	if (power->state == GUACAMOLE_RECEIVER_BOB_ON) {
+		ret = regulator_set_voltage(power->ldo, GUACAMOLE_RECEIVER_LDO_UV,
+					    GUACAMOLE_RECEIVER_LDO_UV);
+		if (ret)
+			return ret;
+		power->state = GUACAMOLE_RECEIVER_LDO_VOLTAGE;
+	}
+
+	ret = regulator_enable(power->ldo);
+	if (ret)
+		return ret;
+	power->state = GUACAMOLE_RECEIVER_LDO_ON;
+
+	return 0;
+}
+
+static int guacamole_receiver_power_get(struct snd_kcontrol *control,
+					struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(control);
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+	struct guacamole_receiver_power *power = &data->receiver_power;
+
+	guard(mutex)(&power->lock);
+	value->value.enumerated.item[0] = power->state == GUACAMOLE_RECEIVER_LDO_ON;
+	return 0;
+}
+
+static int guacamole_receiver_power_put(struct snd_kcontrol *control,
+					struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(control);
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+	struct guacamole_receiver_power *power = &data->receiver_power;
+	unsigned int enable = value->value.enumerated.item[0];
+	bool was_enabled;
+	int ret, rollback;
+
+	if (enable > 1)
+		return -EINVAL;
+
+	guard(mutex)(&power->lock);
+	was_enabled = power->state == GUACAMOLE_RECEIVER_LDO_ON;
+	if (enable ? was_enabled : power->state == GUACAMOLE_RECEIVER_OFF)
+		return 0;
+
+	if (!enable) {
+		ret = guacamole_receiver_power_off(power);
+		return ret ?: was_enabled;
+	}
+
+	ret = guacamole_receiver_power_on(power);
+	if (!ret)
+		return 1;
+
+	rollback = guacamole_receiver_power_off(power);
+	if (rollback)
+		dev_err(card->dev, "Failed to roll back receiver power: %pe\n",
+			ERR_PTR(rollback));
+	return ret;
+}
+
+static const char * const guacamole_receiver_power_names[] = { "Disable", "Enable" };
+static SOC_ENUM_SINGLE_DECL(guacamole_receiver_power_enum, SND_SOC_NOPM, 0,
+			    guacamole_receiver_power_names);
+
+static const struct snd_kcontrol_new guacamole_receiver_power_control =
+	SOC_ENUM_EXT("Bob Regulator", guacamole_receiver_power_enum,
+		     guacamole_receiver_power_get, guacamole_receiver_power_put);
+
+static int guacamole_receiver_power_remove(struct snd_soc_card *card)
+{
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+	struct guacamole_receiver_power *power = &data->receiver_power;
+
+	guard(mutex)(&power->lock);
+	return guacamole_receiver_power_off(power);
+}
+
 static bool sdm845_is_guacamole_card(struct snd_soc_card *card)
 {
 	return of_device_is_compatible(card->dev->of_node, "oneplus,guacamole-sndcard");
@@ -178,7 +326,15 @@ static int guacamole_bt_init(struct snd_soc_pcm_runtime *rtd)
 
 static int guacamole_snd_late_probe(struct snd_soc_card *card)
 {
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
 	struct snd_soc_pcm_runtime *rtd;
+	int ret;
+
+	if (data->receiver_power.bob) {
+		ret = snd_soc_add_card_controls(card, &guacamole_receiver_power_control, 1);
+		if (ret)
+			return ret;
+	}
 
 	for_each_card_rtds(card, rtd) {
 		if (sdm845_is_guacamole_bt_link(rtd))
@@ -819,6 +975,32 @@ static int guacamole_init_quat_pins(struct device *dev, struct sdm845_snd_data *
 	return PTR_ERR_OR_ZERO(data->quat_mi2s_idle);
 }
 
+static int guacamole_init_receiver_power(struct snd_soc_card *card,
+					 struct guacamole_receiver_power *power)
+{
+	struct device *dev = card->dev;
+	int ret;
+
+	if (!of_property_present(dev->of_node, "receiver-bob-supply") &&
+	    !of_property_present(dev->of_node, "receiver-ldo-supply"))
+		return 0;
+
+	power->bob = devm_regulator_get_optional(dev, "receiver-bob");
+	if (IS_ERR(power->bob))
+		return dev_err_probe(dev, PTR_ERR(power->bob), "Failed to get receiver BOB\n");
+
+	power->ldo = devm_regulator_get_optional(dev, "receiver-ldo");
+	if (IS_ERR(power->ldo))
+		return dev_err_probe(dev, PTR_ERR(power->ldo), "Failed to get receiver LDO\n");
+
+	ret = devm_mutex_init(dev, &power->lock);
+	if (ret)
+		return ret;
+
+	card->remove = guacamole_receiver_power_remove;
+	return 0;
+}
+
 static int sdm845_snd_platform_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card;
@@ -850,6 +1032,9 @@ static int sdm845_snd_platform_probe(struct platform_device *pdev)
 		ret = guacamole_init_quat_pins(dev, data);
 		if (ret)
 			return dev_err_probe(dev, ret, "Failed to get QUAT I2S pins\n");
+		ret = guacamole_init_receiver_power(card, &data->receiver_power);
+		if (ret)
+			return ret;
 		card->late_probe = guacamole_snd_late_probe;
 	}
 	dev_set_drvdata(dev, card);
