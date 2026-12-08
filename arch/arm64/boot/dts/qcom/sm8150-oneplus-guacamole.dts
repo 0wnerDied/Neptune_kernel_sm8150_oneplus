@@ -57,6 +57,19 @@
 		status = "disabled";
 	};
 
+	s5k3m5_vana: regulator-s5k3m5-vana {
+		compatible = "regulator-fixed";
+		regulator-name = "s5k3m5-vana";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		vin-supply = <&vreg_bob>;
+		gpio = <&tlmm 148 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&s5k3m5_vana_en>;
+		pinctrl-names = "default";
+		status = "disabled";
+	};
+
 	touch_vdd: regulator-touch-vdd {
 		compatible = "regulator-fixed";
 		regulator-name = "touch-vdd-1p8";
@@ -236,6 +249,15 @@
 
 &camss {
 	ports {
+		port@0 {
+			csiphy0_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+				clock-lanes = <7>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&s5k3m5_ep>;
+			};
+		};
+
 		port@1 {
 			csiphy1_ep: endpoint {
 				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
@@ -259,6 +281,44 @@
 				clock-lanes = <7>;
 				data-lanes = <0 1 2 3>;
 				remote-endpoint = <&imx481_ep>;
+			};
+		};
+	};
+};
+
+&cci0_i2c0 {
+	clock-frequency = <400000>;
+
+	camera@10 {
+		compatible = "oneplus,guacamole-s5k3m5", "samsung,s5k3m5";
+		reg = <0x10>;
+
+		clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		assigned-clock-rates = <19200000>;
+		power-domains = <&camcc TITAN_TOP_GDSC>;
+
+		vdda-supply = <&s5k3m5_vana>;
+		vdda-input-supply = <&vreg_bob>;
+		vddd-supply = <&vreg_l2f_1p2>;
+		vddio-supply = <&vreg_l1c_1p8>;
+
+		reset-gpios = <&tlmm 28 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&s5k3m5_mclk>, <&s5k3m5_reset>;
+		pinctrl-names = "default";
+
+		orientation = <1>;
+		rotation = <90>;
+
+		status = "disabled";
+
+		port {
+			s5k3m5_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+				clock-lanes = <0>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <723200000>;
+				remote-endpoint = <&csiphy0_ep>;
 			};
 		};
 	};
@@ -830,6 +890,27 @@
 	imx586_mclk: imx586-mclk-state {
 		pins = "gpio14";
 		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	s5k3m5_mclk: s5k3m5-mclk-state {
+		pins = "gpio13";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	s5k3m5_reset: s5k3m5-reset-state {
+		pins = "gpio28";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	s5k3m5_vana_en: s5k3m5-vana-en-state {
+		pins = "gpio148";
+		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
 	};
