@@ -28496,6 +28496,7 @@ USB TYPEC PORT CONTROLLER DRIVERS
 M:	Badhri Jagan Sridharan <badhri@google.com>
 L:	linux-usb@vger.kernel.org
 S:	Maintained
+F:	Documentation/ABI/testing/sysfs-class-dual-role-usb
 F:	drivers/usb/typec/tcpm/tcpci.c
 F:	drivers/usb/typec/tcpm/tcpm.c
 F:	include/linux/usb/tcpci.h

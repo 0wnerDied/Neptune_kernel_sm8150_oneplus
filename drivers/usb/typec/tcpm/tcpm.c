@@ -33,6 +33,7 @@
 #include <linux/usb/role.h>
 #include <linux/usb/tcpm.h>
 #include <linux/usb/typec_altmode.h>
+#include <linux/workqueue.h>
 
 #include <uapi/linux/sched/types.h>
 
@@ -467,6 +468,9 @@ struct tcpm_port {
 
 	struct tcpc_dev	*tcpc;
 	struct usb_role_switch *role_sw;
+	struct device *android_role_dev;
+	struct work_struct android_role_work;
+	struct completion android_role_attached;
 
 	enum typec_role vconn_role;
 	enum typec_role pwr_role;
@@ -1306,6 +1310,23 @@ static int tcpm_set_current_limit(struct tcpm_port *port, u32 max_ma, u32 mv)
 	return ret;
 }
 
+static void tcpm_android_role_changed(struct tcpm_port *port)
+{
+	if (IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE) &&
+	    port->android_role_dev)
+		schedule_work(&port->android_role_work);
+}
+
+static void tcpm_set_pd_capable(struct tcpm_port *port, bool capable)
+{
+	if (port->pd_capable == capable)
+		return;
+
+	WRITE_ONCE(port->pd_capable, capable);
+	power_supply_changed(port->psy);
+	tcpm_android_role_changed(port);
+}
+
 static int tcpm_set_attached_state(struct tcpm_port *port, bool attached)
 {
 	return port->tcpc->set_roles(port->tcpc, attached, port->pwr_role,
@@ -1317,6 +1338,7 @@ static int tcpm_set_roles(struct tcpm_port *port, bool attached, int state,
 {
 	enum typec_orientation orientation;
 	enum usb_role usb_role;
+	bool changed;
 	int ret;
 
 	if (port->polarity == TYPEC_POLARITY_CC1)
@@ -1363,16 +1385,20 @@ static int tcpm_set_roles(struct tcpm_port *port, bool attached, int state,
 			return ret;
 	}
 
+	changed = port->pwr_role != role || port->data_role != data;
 	port->pwr_role = role;
 	port->data_role = data;
 	typec_set_data_role(port->typec_port, data);
 	typec_set_pwr_role(port->typec_port, role);
+	if (changed && port->connected)
+		tcpm_android_role_changed(port);
 
 	return 0;
 }
 
 static int tcpm_set_pwr_role(struct tcpm_port *port, enum typec_role role)
 {
+	bool changed;
 	int ret;
 
 	ret = port->tcpc->set_roles(port->tcpc, true, role,
@@ -1380,8 +1406,11 @@ static int tcpm_set_pwr_role(struct tcpm_port *port, enum typec_role role)
 	if (ret < 0)
 		return ret;
 
+	changed = port->pwr_role != role;
 	port->pwr_role = role;
 	typec_set_pwr_role(port->typec_port, role);
+	if (changed && port->connected)
+		tcpm_android_role_changed(port);
 
 	return 0;
 }
@@ -5013,6 +5042,10 @@ static void tcpm_typec_connect(struct tcpm_port *port)
 			port->partner_desc.accessory = TYPEC_ACCESSORY_AUDIO;
 		else
 			port->partner_desc.accessory = TYPEC_ACCESSORY_NONE;
+		if (IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE) &&
+		    port->tcpc->android_dual_role)
+			complete(&port->android_role_attached);
+		tcpm_android_role_changed(port);
 		partner = typec_register_partner(port->typec_port, &port->partner_desc);
 		if (IS_ERR(partner)) {
 			dev_err(port->dev, "Failed to register partner (%ld)\n", PTR_ERR(partner));
@@ -5067,7 +5100,7 @@ static int tcpm_src_attach(struct tcpm_port *port)
 			goto out_disable_mux;
 	}
 
-	port->pd_capable = false;
+	tcpm_set_pd_capable(port, false);
 
 	port->partner = NULL;
 
@@ -5105,6 +5138,7 @@ static void tcpm_typec_disconnect(struct tcpm_port *port)
 			port->partner = NULL;
 		}
 		port->connected = false;
+		tcpm_android_role_changed(port);
 	}
 }
 
@@ -5154,7 +5188,7 @@ static void tcpm_reset_port(struct tcpm_port *port)
 	tcpm_unregister_altmodes(port);
 	tcpm_typec_disconnect(port);
 	port->attached = false;
-	port->pd_capable = false;
+	tcpm_set_pd_capable(port, false);
 	port->pps_data.supported = false;
 	tcpm_set_partner_usb_comm_capable(port, false);
 
@@ -5229,7 +5263,7 @@ static int tcpm_snk_attach(struct tcpm_port *port)
 	if (ret < 0)
 		return ret;
 
-	port->pd_capable = false;
+	tcpm_set_pd_capable(port, false);
 
 	port->partner = NULL;
 
@@ -5548,7 +5582,7 @@ static void run_state_machine(struct tcpm_port *port)
 			 */
 			/* port->hard_reset_count = 0; */
 			port->caps_count = 0;
-			port->pd_capable = true;
+			tcpm_set_pd_capable(port, true);
 			tcpm_set_state_cond(port, SRC_SEND_CAPABILITIES_TIMEOUT,
 					    PD_T_SENDER_RESPONSE);
 		}
@@ -5883,7 +5917,7 @@ static void run_state_machine(struct tcpm_port *port)
 				       port->timings.sink_wait_cap_time);
 		break;
 	case SNK_NEGOTIATE_CAPABILITIES:
-		port->pd_capable = true;
+		tcpm_set_pd_capable(port, true);
 		tcpm_set_partner_usb_comm_capable(port,
 						  !!(port->source_caps[0] & PDO_FIXED_USB_COMM));
 		port->hard_reset_count = 0;
@@ -7910,13 +7944,12 @@ static void tcpm_init(struct tcpm_port *port)
 	tcpm_set_state(port, PORT_RESET, 0);
 }
 
-static int tcpm_port_type_set(struct typec_port *p, enum typec_port_type type)
+static void tcpm_set_port_type(struct tcpm_port *port, enum typec_port_type type)
 {
-	struct tcpm_port *port = typec_get_drvdata(p);
+	lockdep_assert_held(&port->lock);
 
-	mutex_lock(&port->lock);
 	if (type == port->port_type)
-		goto port_unlock;
+		return;
 
 	port->port_type = type;
 
@@ -7931,10 +7964,269 @@ static int tcpm_port_type_set(struct typec_port *p, enum typec_port_type type)
 		      port->data_role == TYPEC_HOST))
 			tcpm_set_state(port, PORT_RESET, 0);
 	}
+}
 
-port_unlock:
-	mutex_unlock(&port->lock);
+static int tcpm_port_type_set(struct typec_port *p, enum typec_port_type type)
+{
+	struct tcpm_port *port = typec_get_drvdata(p);
+	bool android = IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE) &&
+		       port->tcpc->android_dual_role;
+
+	if (android)
+		mutex_lock(&port->swap_lock);
+	scoped_guard(mutex, &port->lock)
+		tcpm_set_port_type(port, type);
+	if (android)
+		mutex_unlock(&port->swap_lock);
 	return 0;
+}
+
+/* Older Android HALs discover dual-role ports through this class. */
+#define TCPM_ANDROID_MODE_TIMEOUT_MS 2000
+
+static bool tcpm_android_port_connected(struct tcpm_port *port)
+{
+	return port->connected && port->partner_desc.accessory == TYPEC_ACCESSORY_NONE;
+}
+
+static const char *tcpm_android_mode(struct tcpm_port *port)
+{
+	if (!tcpm_android_port_connected(port))
+		return "none";
+	return port->data_role == TYPEC_HOST ? "dfp" : "ufp";
+}
+
+static const char *tcpm_android_power_role(struct tcpm_port *port)
+{
+	if (!tcpm_android_port_connected(port))
+		return "none";
+	return port->pwr_role == TYPEC_SOURCE ? "source" : "sink";
+}
+
+static const char *tcpm_android_data_role(struct tcpm_port *port)
+{
+	if (!tcpm_android_port_connected(port))
+		return "none";
+	return port->data_role == TYPEC_HOST ? "host" : "device";
+}
+
+static ssize_t supported_modes_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "ufp dfp\n");
+}
+static DEVICE_ATTR_RO(supported_modes);
+
+static ssize_t mode_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	struct tcpm_port *port = dev_get_drvdata(dev);
+
+	guard(mutex)(&port->lock);
+	return sysfs_emit(buf, "%s\n", tcpm_android_mode(port));
+}
+
+static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct tcpm_port *port = dev_get_drvdata(dev);
+	enum typec_port_type target, saved;
+	enum typec_data_role data;
+	enum typec_role power;
+	bool attached;
+
+	if (sysfs_streq(buf, "dfp")) {
+		target = TYPEC_PORT_SRC;
+		data = TYPEC_HOST;
+		power = TYPEC_SOURCE;
+	} else if (sysfs_streq(buf, "ufp")) {
+		target = TYPEC_PORT_SNK;
+		data = TYPEC_DEVICE;
+		power = TYPEC_SINK;
+	} else {
+		return -EINVAL;
+	}
+
+	guard(mutex)(&port->swap_lock);
+	scoped_guard(mutex, &port->lock) {
+		if (tcpm_android_port_connected(port) && port->pwr_role == power &&
+		    port->data_role == data)
+			return count;
+
+		/* Type-C mode changes use CC re-attachment, not PD role swaps. */
+		saved = port->port_type;
+		reinit_completion(&port->android_role_attached);
+		port->port_type = target;
+		tcpm_set_state(port, PORT_RESET, 0);
+	}
+
+	attached = wait_for_completion_timeout(&port->android_role_attached,
+					       msecs_to_jiffies(TCPM_ANDROID_MODE_TIMEOUT_MS));
+	guard(mutex)(&port->lock);
+	tcpm_set_port_type(port, saved);
+	if (!attached)
+		return -ETIMEDOUT;
+	if (!tcpm_android_port_connected(port) || port->pwr_role != power ||
+	    port->data_role != data)
+		return -EPROTO;
+	return count;
+}
+static DEVICE_ATTR_RW(mode);
+
+static ssize_t power_role_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	struct tcpm_port *port = dev_get_drvdata(dev);
+
+	guard(mutex)(&port->lock);
+	return sysfs_emit(buf, "%s\n", tcpm_android_power_role(port));
+}
+
+static ssize_t power_role_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct tcpm_port *port = dev_get_drvdata(dev);
+	enum typec_role role;
+	int ret;
+
+	if (sysfs_streq(buf, "source"))
+		role = TYPEC_SOURCE;
+	else if (sysfs_streq(buf, "sink"))
+		role = TYPEC_SINK;
+	else
+		return -EINVAL;
+
+	ret = tcpm_pr_set(port->typec_port, role);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&port->lock);
+	if (!tcpm_android_port_connected(port) || port->pwr_role != role)
+		return -EPROTO;
+	return count;
+}
+static DEVICE_ATTR_RW(power_role);
+
+static ssize_t data_role_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct tcpm_port *port = dev_get_drvdata(dev);
+
+	guard(mutex)(&port->lock);
+	return sysfs_emit(buf, "%s\n", tcpm_android_data_role(port));
+}
+
+static ssize_t data_role_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct tcpm_port *port = dev_get_drvdata(dev);
+	enum typec_data_role role;
+	int ret;
+
+	if (sysfs_streq(buf, "host"))
+		role = TYPEC_HOST;
+	else if (sysfs_streq(buf, "device"))
+		role = TYPEC_DEVICE;
+	else
+		return -EINVAL;
+
+	ret = tcpm_dr_set(port->typec_port, role);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&port->lock);
+	if (!tcpm_android_port_connected(port) || port->data_role != role)
+		return -EPROTO;
+	return count;
+}
+static DEVICE_ATTR_RW(data_role);
+
+static struct attribute *tcpm_android_role_attrs[] = {
+	&dev_attr_supported_modes.attr,
+	&dev_attr_mode.attr,
+	&dev_attr_power_role.attr,
+	&dev_attr_data_role.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(tcpm_android_role);
+
+static int tcpm_android_role_uevent(const struct device *dev,
+				    struct kobj_uevent_env *env)
+{
+	struct tcpm_port *port = dev_get_drvdata(dev);
+	int ret;
+
+	guard(mutex)(&port->lock);
+	ret = add_uevent_var(env, "DUAL_ROLE_NAME=%s", dev_name(dev));
+	if (!ret)
+		ret = add_uevent_var(env, "DUAL_ROLE_SUPPORTED_MODES=ufp dfp");
+	if (!ret)
+		ret = add_uevent_var(env, "DUAL_ROLE_MODE=%s", tcpm_android_mode(port));
+	if (!ret)
+		ret = add_uevent_var(env, "DUAL_ROLE_POWER_ROLE=%s",
+				     tcpm_android_power_role(port));
+	if (!ret)
+		ret = add_uevent_var(env, "DUAL_ROLE_DATA_ROLE=%s",
+				     tcpm_android_data_role(port));
+	return ret;
+}
+
+static const struct class tcpm_android_role_class = {
+	.name = "dual_role_usb",
+	.dev_groups = tcpm_android_role_groups,
+	.dev_uevent = tcpm_android_role_uevent,
+};
+
+static void tcpm_android_role_work(struct work_struct *work)
+{
+	struct tcpm_port *port = container_of(work, struct tcpm_port, android_role_work);
+	struct device *dev;
+
+	scoped_guard(mutex, &port->lock)
+		dev = port->android_role_dev;
+	if (dev)
+		kobject_uevent(&dev->kobj, KOBJ_CHANGE);
+}
+
+static int tcpm_android_role_register(struct tcpm_port *port)
+{
+	struct device *dev;
+
+	if (!IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE) ||
+	    !port->tcpc->android_dual_role)
+		return 0;
+	if (port->typec_caps.type != TYPEC_PORT_DRP ||
+	    port->typec_caps.data != TYPEC_PORT_DRD)
+		return -EINVAL;
+
+	INIT_WORK(&port->android_role_work, tcpm_android_role_work);
+	dev = device_create(&tcpm_android_role_class, port->dev, 0, port,
+			    "otg_default");
+	if (IS_ERR(dev))
+		return PTR_ERR(dev);
+
+	guard(mutex)(&port->lock);
+	port->android_role_dev = dev;
+	tcpm_android_role_changed(port);
+	return 0;
+}
+
+static void tcpm_android_role_unregister(struct tcpm_port *port)
+{
+	struct device *dev;
+
+	if (!IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE) ||
+	    !port->tcpc->android_dual_role)
+		return;
+
+	scoped_guard(mutex, &port->lock) {
+		dev = port->android_role_dev;
+		port->android_role_dev = NULL;
+	}
+	if (dev) {
+		cancel_work_sync(&port->android_role_work);
+		device_unregister(dev);
+	}
 }
 
 static struct pd_data *tcpm_find_pd_data(struct tcpm_port *port, struct usb_power_delivery *pd)
@@ -8901,6 +9193,9 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 
 	init_completion(&port->tx_complete);
 	init_completion(&port->swap_complete);
+	if (IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE) &&
+	    tcpc->android_dual_role)
+		init_completion(&port->android_role_attached);
 	init_completion(&port->aug_supply_req_complete);
 	tcpm_debugfs_init(port);
 
@@ -8968,6 +9263,12 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 	tcpm_init(port);
 	mutex_unlock(&port->lock);
 
+	err = tcpm_android_role_register(port);
+	if (err) {
+		tcpm_unregister_port(port);
+		return ERR_PTR(err);
+	}
+
 	tcpm_log(port, "%s: registered", dev_name(dev));
 	return port;
 
@@ -8986,6 +9287,7 @@ void tcpm_unregister_port(struct tcpm_port *port)
 {
 	int i;
 
+	tcpm_android_role_unregister(port);
 	port->registered = false;
 	kthread_destroy_worker(port->wq);
 	port->wq = NULL;
@@ -9007,6 +9309,21 @@ void tcpm_unregister_port(struct tcpm_port *port)
 	tcpm_debugfs_exit(port);
 }
 EXPORT_SYMBOL_GPL(tcpm_unregister_port);
+
+static int __init tcpm_android_role_init(void)
+{
+	if (IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE))
+		return class_register(&tcpm_android_role_class);
+	return 0;
+}
+subsys_initcall(tcpm_android_role_init);
+
+static void __exit tcpm_android_role_exit(void)
+{
+	if (IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE))
+		class_unregister(&tcpm_android_role_class);
+}
+module_exit(tcpm_android_role_exit);
 
 MODULE_AUTHOR("Guenter Roeck <groeck@chromium.org>");
 MODULE_DESCRIPTION("USB Type-C Port Manager");
