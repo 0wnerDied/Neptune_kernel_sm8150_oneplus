@@ -1076,6 +1076,7 @@ static int samsung_oneplus_dsc_prepare(struct drm_panel *panel)
 		dev_err(dev, "Failed to transmit DSC PPS: %d\n", ret);
 		goto disable_supplies;
 	}
+	usleep_range(10000, 11000);
 
 	/* Use the stock default until this panel has completed one startup. */
 	if (ctx->oscillator == SAMSUNG_ONEPLUS_OSC_UNREAD) {
