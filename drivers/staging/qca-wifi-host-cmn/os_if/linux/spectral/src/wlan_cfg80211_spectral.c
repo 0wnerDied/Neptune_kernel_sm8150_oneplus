@@ -550,6 +550,7 @@ int wlan_cfg80211_spectral_scan_get_config(struct wiphy *wiphy,
 	struct spectral_cp_request sscan_req;
 	enum spectral_scan_mode sscan_mode = SPECTRAL_SCAN_MODE_NORMAL;
 	QDF_STATUS status;
+	int ret = -EINVAL;
 
 	if (wlan_cfg80211_nla_parse(
 			tb,
@@ -581,6 +582,10 @@ int wlan_cfg80211_spectral_scan_get_config(struct wiphy *wiphy,
 	sscan_req.ss_mode = sscan_mode;
 	sscan_req.req_id = SPECTRAL_GET_CONFIG;
 	status = ucfg_spectral_control(pdev, &sscan_req);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		ret = qdf_status_to_os_return(status);
+		goto fail;
+	}
 	sconfig = &sscan_req.config_req.sscan_config;
 	if (nla_put_u32(skb,
 			QCA_WLAN_VENDOR_ATTR_SPECTRAL_SCAN_CONFIG_SCAN_COUNT,
@@ -651,6 +656,10 @@ int wlan_cfg80211_spectral_scan_get_config(struct wiphy *wiphy,
 	sscan_req.ss_mode = sscan_mode;
 	sscan_req.req_id = SPECTRAL_GET_DEBUG_LEVEL;
 	status = ucfg_spectral_control(pdev, &sscan_req);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		ret = qdf_status_to_os_return(status);
+		goto fail;
+	}
 	spectral_dbg_level = sscan_req.debug_req.spectral_dbg_level;
 	if (nla_put_u32(skb,
 			QCA_WLAN_VENDOR_ATTR_SPECTRAL_SCAN_CONFIG_DEBUG_LEVEL,
@@ -661,7 +670,7 @@ int wlan_cfg80211_spectral_scan_get_config(struct wiphy *wiphy,
 	return 0;
 fail:
 	wlan_cfg80211_vendor_free_skb(skb);
-	return -EINVAL;
+	return ret;
 }
 
 int wlan_cfg80211_spectral_scan_get_cap(struct wiphy *wiphy,
@@ -671,11 +680,15 @@ int wlan_cfg80211_spectral_scan_get_cap(struct wiphy *wiphy,
 {
 	struct spectral_caps *scaps;
 	struct sk_buff *skb;
-	struct spectral_cp_request sscan_req;
+	struct spectral_cp_request sscan_req = {
+		.ss_mode = SPECTRAL_SCAN_MODE_NORMAL,
+		.req_id = SPECTRAL_GET_CAPABILITY_INFO,
+	};
 	QDF_STATUS status;
 
-	sscan_req.req_id = SPECTRAL_GET_CAPABILITY_INFO;
 	status = ucfg_spectral_control(pdev, &sscan_req);
+	if (QDF_IS_STATUS_ERROR(status))
+		return qdf_status_to_os_return(status);
 	scaps = &sscan_req.caps_req.sscan_caps;
 
 	skb = wlan_cfg80211_vendor_cmd_alloc_reply_skb(wiphy,
@@ -791,11 +804,15 @@ int wlan_cfg80211_spectral_scan_get_diag_stats(struct wiphy *wiphy,
 {
 	struct spectral_diag_stats *spetcral_diag;
 	struct sk_buff *skb;
-	struct spectral_cp_request sscan_req;
+	struct spectral_cp_request sscan_req = {
+		.ss_mode = SPECTRAL_SCAN_MODE_NORMAL,
+		.req_id = SPECTRAL_GET_DIAG_STATS,
+	};
 	QDF_STATUS status;
 
-	sscan_req.req_id = SPECTRAL_GET_DIAG_STATS;
 	status = ucfg_spectral_control(pdev, &sscan_req);
+	if (QDF_IS_STATUS_ERROR(status))
+		return qdf_status_to_os_return(status);
 	spetcral_diag = &sscan_req.diag_req.sscan_diag;
 
 	skb = wlan_cfg80211_vendor_cmd_alloc_reply_skb(wiphy,
@@ -869,11 +886,15 @@ int wlan_cfg80211_spectral_scan_get_status(struct wiphy *wiphy,
 	sscan_req.ss_mode = sscan_mode;
 	sscan_req.req_id = SPECTRAL_IS_ACTIVE;
 	status = ucfg_spectral_control(pdev, &sscan_req);
+	if (QDF_IS_STATUS_ERROR(status))
+		return qdf_status_to_os_return(status);
 	sscan_state.is_active = sscan_req.status_req.is_active;
 
 	sscan_req.ss_mode = sscan_mode;
 	sscan_req.req_id = SPECTRAL_IS_ENABLED;
 	status = ucfg_spectral_control(pdev, &sscan_req);
+	if (QDF_IS_STATUS_ERROR(status))
+		return qdf_status_to_os_return(status);
 	sscan_state.is_enabled = sscan_req.status_req.is_enabled;
 
 	skb = wlan_cfg80211_vendor_cmd_alloc_reply_skb(wiphy,
