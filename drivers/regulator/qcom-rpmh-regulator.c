@@ -152,6 +152,9 @@ struct rpmh_vreg_hw_data {
  *				wait for an ACK from RPMh before continuing even
  *				if it corresponds to a strictly lower power
  *				state (e.g. enabled --> disabled).
+ * @pwm_load_threshold_uA:	Minimum active BOB load that requires forced PWM
+ * @sleep_pfm_uA:		Minimum sleep load for PFM, zero for a single vote
+ * @bob_load_uA:		Last accepted aggregate load on a split-vote BOB
  * @enabled:			Flag indicating if the regulator is enabled or
  *				not
  * @bypassed:			Boolean indicating if the regulator is in
@@ -167,6 +170,9 @@ struct rpmh_vreg {
 	struct regulator_desc		rdesc;
 	const struct rpmh_vreg_hw_data	*hw_data;
 	bool				always_wait_for_ack;
+	int				pwm_load_threshold_uA;
+	int				sleep_pfm_uA;
+	int				bob_load_uA;
 
 	int				enabled;
 	bool				bypassed;
@@ -240,6 +246,7 @@ static int rpmh_regulator_vrm_set_voltage_sel(struct regulator_dev *rdev,
 					unsigned int selector)
 {
 	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+	int old_uV, new_uV;
 
 	if (vreg->enabled == -EINVAL) {
 		/*
@@ -250,8 +257,11 @@ static int rpmh_regulator_vrm_set_voltage_sel(struct regulator_dev *rdev,
 		return 0;
 	}
 
-	return _rpmh_regulator_vrm_set_voltage_sel(rdev, selector,
-					selector > vreg->voltage_selector);
+	old_uV = vreg->voltage_selector < 0 ? 0 :
+		 regulator_list_voltage_linear_range(rdev, vreg->voltage_selector);
+	new_uV = regulator_list_voltage_linear_range(rdev, selector);
+
+	return _rpmh_regulator_vrm_set_voltage_sel(rdev, selector, new_uV > old_uV);
 }
 
 static int _rpmh_regulator_vrm_get_voltage(struct regulator_dev *rdev, int *uV)
@@ -278,9 +288,12 @@ static int rpmh_regulator_vrm_get_voltage_sel(struct regulator_dev *rdev)
 
 	if (vreg->voltage_selector < 0) {
 		ret = _rpmh_regulator_vrm_get_voltage(rdev, &uV);
-		if (!ret && uV != 0)
-			vreg->voltage_selector = regulator_map_voltage_linear_range(rdev,
-							uV, INT_MAX);
+		if (!ret && uV != 0) {
+			ret = regulator_map_voltage_linear_range(rdev, uV, uV);
+			if (ret < 0)
+				ret = regulator_map_voltage_linear_range(rdev, uV, INT_MAX);
+			vreg->voltage_selector = ret;
+		}
 	}
 
 	return vreg->voltage_selector;
@@ -334,10 +347,13 @@ static int rpmh_regulator_vrm_set_mode_bypass(struct rpmh_vreg *vreg,
 	struct tcs_cmd cmd = {
 		.addr = vreg->addr + RPMH_REGULATOR_REG_VRM_MODE,
 	};
-	int pmic_mode;
+	int pmic_mode, ret;
 
 	if (mode > REGULATOR_MODE_STANDBY)
 		return -EINVAL;
+
+	if (vreg->pwm_load_threshold_uA && bypassed && mode == REGULATOR_MODE_FAST)
+		return -EBUSY;
 
 	pmic_mode = vreg->hw_data->pmic_mode_map[mode];
 	if (pmic_mode < 0)
@@ -348,7 +364,20 @@ static int rpmh_regulator_vrm_set_mode_bypass(struct rpmh_vreg *vreg,
 	else
 		cmd.data = pmic_mode;
 
-	return rpmh_regulator_send_request(vreg, &cmd, true);
+	ret = rpmh_regulator_send_request(vreg, &cmd, true);
+	if (ret || !vreg->sleep_pfm_uA)
+		return ret;
+
+	/*
+	 * The active command already cached the wake value. Drop the
+	 * active-only AUTO floor for sleep. Equal votes (PWM or bypass)
+	 * retire any earlier pair on the next RPMh flush.
+	 */
+	if (!bypassed && mode == REGULATOR_MODE_NORMAL)
+		cmd.data = vreg->bob_load_uA >= vreg->sleep_pfm_uA ?
+			   PMIC5_BOB_MODE_PFM : PMIC5_BOB_MODE_PASS;
+
+	return rpmh_write(vreg->dev, RPMH_SLEEP_STATE, &cmd, 1);
 }
 
 static int rpmh_regulator_vrm_set_mode(struct regulator_dev *rdev,
@@ -357,7 +386,7 @@ static int rpmh_regulator_vrm_set_mode(struct regulator_dev *rdev,
 	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
 	int ret;
 
-	if (mode == vreg->mode)
+	if (mode == vreg->mode && !vreg->sleep_pfm_uA)
 		return 0;
 
 	ret = rpmh_regulator_vrm_set_mode_bypass(vreg, mode, vreg->bypassed);
@@ -439,6 +468,25 @@ static int rpmh_regulator_vrm_get_bypass(struct regulator_dev *rdev,
 	return 0;
 }
 
+static int rpmh_regulator_bob_set_load(struct regulator_dev *rdev, int load_uA)
+{
+	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+	unsigned int mode = load_uA >= vreg->pwm_load_threshold_uA ?
+			    REGULATOR_MODE_FAST : REGULATOR_MODE_NORMAL;
+	int old_load = vreg->bob_load_uA;
+	int ret;
+
+	/* Vote even if the cached mode already reflects another RPMh voter. */
+	vreg->bob_load_uA = load_uA;
+	ret = rpmh_regulator_vrm_set_mode_bypass(vreg, mode, vreg->bypassed);
+	if (!ret)
+		vreg->mode = mode;
+	else
+		vreg->bob_load_uA = old_load;
+
+	return ret;
+}
+
 static const struct regulator_ops rpmh_regulator_vrm_ops = {
 	.enable			= rpmh_regulator_enable,
 	.disable		= rpmh_regulator_disable,
@@ -475,10 +523,38 @@ static const struct regulator_ops rpmh_regulator_vrm_bypass_ops = {
 	.get_bypass		= rpmh_regulator_vrm_get_bypass,
 };
 
+static const struct regulator_ops rpmh_regulator_bob_load_ops = {
+	.enable			= rpmh_regulator_enable,
+	.disable		= rpmh_regulator_disable,
+	.is_enabled		= rpmh_regulator_is_enabled,
+	.set_voltage_sel	= rpmh_regulator_vrm_set_voltage_sel,
+	.get_voltage_sel	= rpmh_regulator_vrm_get_voltage_sel,
+	.list_voltage		= regulator_list_voltage_linear_range,
+	.set_mode		= rpmh_regulator_vrm_set_mode,
+	.get_mode		= rpmh_regulator_vrm_get_mode,
+	.set_bypass		= rpmh_regulator_vrm_set_bypass,
+	.get_bypass		= rpmh_regulator_vrm_get_bypass,
+	.set_load		= rpmh_regulator_bob_set_load,
+};
+
 static const struct regulator_ops rpmh_regulator_xob_ops = {
 	.enable			= rpmh_regulator_enable,
 	.disable		= rpmh_regulator_disable,
 	.is_enabled		= rpmh_regulator_is_enabled,
+};
+
+static const struct rpmh_vreg_hw_data rpmh_xob = {
+	.regulator_type = XOB,
+	.ops = &rpmh_regulator_xob_ops,
+};
+
+#define PMIC5_BOB_LINEAR_RANGE	REGULATOR_LINEAR_RANGE(3000000, 0, 31, 32000)
+#define PM8150L_BOB_FIRMWARE_UV	3300000
+
+static const struct linear_range pm8150l_bob_firmware_ranges[] = {
+	/* Prefer existing setpoints when they satisfy the requested limits. */
+	PMIC5_BOB_LINEAR_RANGE,
+	REGULATOR_LINEAR_RANGE(PM8150L_BOB_FIRMWARE_UV, 32, 32, 0),
 };
 
 /**
@@ -504,6 +580,9 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 	const struct rpmh_vreg_init_data *rpmh_data;
 	struct regulator_init_data *init_data;
 	struct regulator_dev *rdev;
+	const unsigned int bob_modes = REGULATOR_MODE_FAST | REGULATOR_MODE_NORMAL;
+	bool pm8150l_bob;
+	u32 firmware_vote, pwm_load;
 	int ret;
 
 	vreg->dev = dev;
@@ -539,14 +618,31 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 	vreg->rdesc.supply_name = rpmh_data->supply_name;
 	vreg->hw_data = rpmh_data->hw_data;
 
+	/* XOB and VRM resources share the same command DB slave ID. */
+	if (of_property_read_bool(node, "qcom,xob")) {
+		if (rpmh_data->vreg_hw_type != LDO && rpmh_data->vreg_hw_type != SMPS)
+			return dev_err_probe(dev, -EINVAL, "%pOFn: invalid XOB type\n", node);
+
+		vreg->hw_data = &rpmh_xob;
+	}
+
 	vreg->enabled = -EINVAL;
 	vreg->voltage_selector = -ENOTRECOVERABLE;
 	vreg->mode = REGULATOR_MODE_INVALID;
 
-	if (rpmh_data->hw_data->n_voltages) {
-		vreg->rdesc.linear_ranges = rpmh_data->hw_data->voltage_ranges;
-		vreg->rdesc.n_linear_ranges = rpmh_data->hw_data->n_linear_ranges;
-		vreg->rdesc.n_voltages = rpmh_data->hw_data->n_voltages;
+	if (vreg->hw_data->n_voltages) {
+		vreg->rdesc.linear_ranges = vreg->hw_data->voltage_ranges;
+		vreg->rdesc.n_linear_ranges = vreg->hw_data->n_linear_ranges;
+		vreg->rdesc.n_voltages = vreg->hw_data->n_voltages;
+	}
+	pm8150l_bob = of_device_is_compatible(dev->of_node, "qcom,pm8150l-rpmh-regulators") &&
+		      !strcmp(rpmh_resource_name, "bobc1");
+	if (pm8150l_bob &&
+	    !of_property_read_u32(node, "qcom,extra-vrm-vote-microvolt", &firmware_vote) &&
+	    firmware_vote == PM8150L_BOB_FIRMWARE_UV) {
+		vreg->rdesc.linear_ranges = pm8150l_bob_firmware_ranges;
+		vreg->rdesc.n_linear_ranges = ARRAY_SIZE(pm8150l_bob_firmware_ranges);
+		vreg->rdesc.n_voltages++;
 	}
 
 	vreg->always_wait_for_ack = of_property_read_bool(node,
@@ -557,15 +653,51 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 	vreg->rdesc.ops		= vreg->hw_data->ops;
 	vreg->rdesc.of_map_mode	= vreg->hw_data->of_map_mode;
 
+	if (of_property_present(node, "qcom,pwm-load-threshold-microamp")) {
+		if (!pm8150l_bob || cmd_db_read_slave_id(rpmh_resource_name) != CMD_DB_HW_VRM)
+			return dev_err_probe(dev, -EINVAL, "Invalid BOB PWM resource %s\n",
+					     rpmh_resource_name);
+
+		ret = of_property_read_variable_u32_array(node, "qcom,pwm-load-threshold-microamp",
+							  &pwm_load, 1, 1);
+		if (ret != 1 || !pwm_load || pwm_load > INT_MAX)
+			return dev_err_probe(dev, -EINVAL, "Invalid BOB PWM load threshold\n");
+
+		vreg->pwm_load_threshold_uA = pwm_load;
+		vreg->rdesc.ops = &rpmh_regulator_bob_load_ops;
+	}
+
+	if (of_property_present(node, "qcom,sleep-pfm-load-threshold-microamp")) {
+		u32 pfm_load;
+
+		ret = of_property_read_variable_u32_array(node,
+							  "qcom,sleep-pfm-load-threshold-microamp",
+							  &pfm_load, 1, 1);
+		if (ret != 1 || !pfm_load || pfm_load >= vreg->pwm_load_threshold_uA)
+			return dev_err_probe(dev, -EINVAL, "Invalid BOB sleep PFM threshold\n");
+
+		vreg->sleep_pfm_uA = pfm_load;
+	}
+
 	init_data = of_get_regulator_init_data(dev, node, &vreg->rdesc);
 	if (!init_data)
 		return -ENOMEM;
 
-	if (rpmh_data->hw_data->regulator_type == XOB &&
-	    init_data->constraints.min_uV &&
-	    init_data->constraints.min_uV == init_data->constraints.max_uV) {
-		vreg->rdesc.fixed_uV = init_data->constraints.min_uV;
-		vreg->rdesc.n_voltages = 1;
+	if (vreg->pwm_load_threshold_uA &&
+	    (!(init_data->constraints.valid_ops_mask & REGULATOR_CHANGE_DRMS) ||
+	     (init_data->constraints.valid_modes_mask & bob_modes) != bob_modes))
+		return dev_err_probe(dev, -EINVAL, "BOB load changes require AUTO and PWM modes\n");
+
+	if (vreg->hw_data->regulator_type == XOB) {
+		const struct regulation_constraints *constraints = &init_data->constraints;
+
+		if (constraints->min_uV && constraints->min_uV == constraints->max_uV) {
+			vreg->rdesc.fixed_uV = constraints->min_uV;
+			vreg->rdesc.n_voltages = 1;
+		} else if (rpmh_data->vreg_hw_type != VS) {
+			return dev_err_probe(dev, -EINVAL, "%pOFn: XOB requires a fixed voltage\n",
+					     node);
+		}
 	}
 
 	reg_config.dev		= dev;
@@ -595,6 +727,9 @@ static int rpmh_regulator_determine_initial_mode(struct rpmh_vreg *vreg)
 	int ret, pmic_mode, mode;
 	int sts;
 
+	if (vreg->hw_data->regulator_type == XOB)
+		return 0;
+
 	ret = rpmh_read(vreg->dev, &cmd);
 	if (ret) {
 		dev_err(vreg->dev, "failed to read ENABLE status ret = %d\n", ret);
@@ -604,9 +739,6 @@ static int rpmh_regulator_determine_initial_mode(struct rpmh_vreg *vreg)
 
 	sts = cmd.data & RPMH_REGULATOR_ENABLE_MASK;
 	if (!sts)
-		return 0;
-
-	if (vreg->hw_data->regulator_type == XOB)
 		return 0;
 
 	ret = rpmh_regulator_vrm_get_pmic_mode(vreg, &pmic_mode);
@@ -888,12 +1020,6 @@ static const struct rpmh_vreg_hw_data pmic4_bob = {
 	.of_map_mode = rpmh_regulator_pmic4_bob_of_map_mode,
 };
 
-static const struct rpmh_vreg_hw_data pmic4_lvs = {
-	.regulator_type = XOB,
-	.ops = &rpmh_regulator_xob_ops,
-	/* LVS hardware does not support voltage or mode configuration. */
-};
-
 static const struct rpmh_vreg_hw_data pmic5_pldo = {
 	.regulator_type = VRM,
 	.ops = &rpmh_regulator_vrm_drms_ops,
@@ -1088,7 +1214,7 @@ static const struct rpmh_vreg_hw_data pmic5_bob = {
 	.regulator_type = VRM,
 	.ops = &rpmh_regulator_vrm_bypass_ops,
 	.voltage_ranges = (struct linear_range[]) {
-		REGULATOR_LINEAR_RANGE(3000000, 0, 31, 32000),
+		PMIC5_BOB_LINEAR_RANGE,
 	},
 	.n_linear_ranges = 1,
 	.n_voltages = 32,
@@ -1213,8 +1339,8 @@ static const struct rpmh_vreg_init_data pm8998_vreg_data[] = {
 	RPMH_VREG("ldo26",  LDO,  26, &pmic4_nldo,      "vdd-l26"),
 	RPMH_VREG("ldo27",  LDO,  27, &pmic4_nldo,      "vdd-l1-l27"),
 	RPMH_VREG("ldo28",  LDO,  28, &pmic4_pldo,      "vdd-l16-l28"),
-	RPMH_VREG("lvs1",   VS,   1,  &pmic4_lvs,       "vin-lvs-1-2"),
-	RPMH_VREG("lvs2",   VS,   2,  &pmic4_lvs,       "vin-lvs-1-2"),
+	RPMH_VREG("lvs1",   VS,   1,  &rpmh_xob,        "vin-lvs-1-2"),
+	RPMH_VREG("lvs2",   VS,   2,  &rpmh_xob,        "vin-lvs-1-2"),
 	{}
 };
 
@@ -2125,7 +2251,7 @@ static const struct of_device_id __maybe_unused rpmh_regulator_match_table[] = {
 		.compatible = "qcom,pm660l-rpmh-regulators",
 		.data = pm660l_vreg_data,
 	},
-	{}
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, rpmh_regulator_match_table);
 
