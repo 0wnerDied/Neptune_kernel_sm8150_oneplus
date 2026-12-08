@@ -6,6 +6,9 @@
 
 struct v4l2_subdev;
 
+#define IMX586_OTP_LENS_ID		0x0008
+#define IMX586_OTP_SEMCO_SECOND_LENS	0x00e2
+
 int imx586_camx_acquire(struct v4l2_subdev *sd);
 void imx586_camx_release(struct v4l2_subdev *sd);
 int imx586_camx_identify(struct v4l2_subdev *sd, u32 reg, u32 expected);
