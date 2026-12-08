@@ -419,3 +419,11 @@
 &goodix_fp {
 	status = "okay";
 };
+
+&remoteproc_cdsp {
+	status = "okay";
+};
+
+&remoteproc_slpi {
+	status = "okay";
+};
