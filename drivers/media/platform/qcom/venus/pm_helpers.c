@@ -21,8 +21,6 @@
 #include "pm_helpers.h"
 #include "hfi_platform.h"
 
-static bool legacy_binding;
-
 static int core_clks_get(struct venus_core *core)
 {
 	const struct venus_resources *res = core->res;
@@ -93,7 +91,7 @@ static int core_clks_set_rate(struct venus_core *core, unsigned long freq)
 	int ret, i;
 
 	ret = dev_pm_opp_set_rate(core->dev, freq);
-	if (ret)
+	if (ret || IS_IRIS1(core))
 		return ret;
 
 	if (!res->vcodec_clks_num)
@@ -782,7 +780,7 @@ static int decide_core(struct venus_inst *inst)
 	struct device *dev = core->dev;
 	struct dev_pm_opp *opp;
 
-	if (legacy_binding) {
+	if (!core->res->vcodec_pmdomains_num) {
 		if (inst->session_type == VIDC_SESSION_TYPE_DEC)
 			cu.video_core_enable_mask = VIDC_CORE_ID_1;
 		else
@@ -896,7 +894,7 @@ static int coreid_power_v4(struct venus_inst *inst, int on)
 	struct venus_core *core = inst->core;
 	int ret;
 
-	if (legacy_binding)
+	if (!core->res->vcodec_pmdomains_num)
 		return 0;
 
 	if (on == POWER_ON) {
@@ -920,7 +918,7 @@ static int vdec_get_v4(struct device *dev)
 {
 	struct venus_core *core = dev_get_drvdata(dev);
 
-	if (!legacy_binding)
+	if (core->res->vcodec_pmdomains_num)
 		return 0;
 
 	return vcodec_clks_get(core, dev, core->vcodec0_clks,
@@ -932,7 +930,7 @@ static void vdec_put_v4(struct device *dev)
 	struct venus_core *core = dev_get_drvdata(dev);
 	unsigned int i;
 
-	if (!legacy_binding)
+	if (core->res->vcodec_pmdomains_num)
 		return;
 
 	for (i = 0; i < core->res->vcodec_clks_num; i++)
@@ -944,7 +942,7 @@ static int vdec_power_v4(struct device *dev, int on)
 	struct venus_core *core = dev_get_drvdata(dev);
 	int ret;
 
-	if (!legacy_binding)
+	if (core->res->vcodec_pmdomains_num)
 		return 0;
 
 	ret = vcodec_control_v4(core, VIDC_CORE_ID_1, true);
@@ -965,7 +963,7 @@ static int venc_get_v4(struct device *dev)
 {
 	struct venus_core *core = dev_get_drvdata(dev);
 
-	if (!legacy_binding)
+	if (core->res->vcodec_pmdomains_num)
 		return 0;
 
 	return vcodec_clks_get(core, dev, core->vcodec1_clks,
@@ -977,7 +975,7 @@ static void venc_put_v4(struct device *dev)
 	struct venus_core *core = dev_get_drvdata(dev);
 	unsigned int i;
 
-	if (!legacy_binding)
+	if (core->res->vcodec_pmdomains_num)
 		return;
 
 	for (i = 0; i < core->res->vcodec_clks_num; i++)
@@ -989,7 +987,7 @@ static int venc_power_v4(struct device *dev, int on)
 	struct venus_core *core = dev_get_drvdata(dev);
 	int ret;
 
-	if (!legacy_binding)
+	if (core->res->vcodec_pmdomains_num)
 		return 0;
 
 	ret = vcodec_control_v4(core, VIDC_CORE_ID_2, true);
@@ -1106,10 +1104,7 @@ static int core_get_v4(struct venus_core *core)
 	if (ret)
 		return ret;
 
-	if (!res->vcodec_pmdomains_num)
-		legacy_binding = true;
-
-	dev_info(dev, "%s legacy binding\n", legacy_binding ? "" : "non");
+	dev_info(dev, "%s legacy binding\n", res->vcodec_pmdomains_num ? "non" : "");
 
 	ret = vcodec_clks_get(core, dev, core->vcodec0_clks, res->vcodec0_clks);
 	if (ret)
@@ -1123,7 +1118,7 @@ static int core_get_v4(struct venus_core *core)
 	if (ret)
 		return ret;
 
-	if (legacy_binding)
+	if (!res->vcodec_pmdomains_num)
 		return 0;
 
 	ret = devm_pm_opp_set_clkname(dev, "core");
@@ -1137,7 +1132,7 @@ static int core_get_v4(struct venus_core *core)
 	if (core->res->opp_pmdomain) {
 		ret = devm_pm_opp_of_add_table(dev);
 		if (ret) {
-			if (ret == -ENODEV) {
+			if (ret == -ENODEV && num_rows) {
 				for (i = 0; i < num_rows; i++) {
 					ret = dev_pm_opp_add(dev, freq_tbl[i].freq, 0);
 					if (ret)
@@ -1194,6 +1189,131 @@ static int core_power_v4(struct venus_core *core, int on)
 		if (pmctrl)
 			pm_runtime_put_sync(pmctrl);
 	}
+
+	return ret;
+}
+
+static int iris1_power_off(struct venus_core *core)
+{
+	struct device *dev = core->dev;
+	int i, ret, error = 0;
+
+	/* Regain software control before disabling the shared clocks. */
+	for (i = 2; i > 0; i--) {
+		if (!(core->iris1_hwmode & BIT(i)))
+			continue;
+		ret = dev_pm_genpd_set_hwmode(core->pmdomains->pd_devs[i], false);
+		if (ret)
+			return ret;
+		core->iris1_hwmode &= ~BIT(i);
+	}
+
+	if (core->iris1_clocks & BIT(2))
+		vcodec_clks_disable(core, core->vcodec1_clks);
+	if (core->iris1_clocks & BIT(1))
+		vcodec_clks_disable(core, core->vcodec0_clks);
+	if (core->iris1_clocks & BIT(0))
+		core_clks_disable(core);
+	core->iris1_clocks = 0;
+
+	for (i = 2; i >= 0; i--) {
+		if (!(core->iris1_domains & BIT(i)))
+			continue;
+		ret = pm_runtime_put_sync(core->pmdomains->pd_devs[i]);
+		core->iris1_domains &= ~BIT(i);
+		if (ret < 0 && !error)
+			error = ret;
+	}
+
+	ret = dev_pm_opp_set_rate(dev, 0);
+	return error ?: ret;
+}
+
+static int core_power_iris1(struct venus_core *core, int on)
+{
+	struct device *dev = core->dev;
+	unsigned long freq = ULONG_MAX;
+	struct dev_pm_opp *opp;
+	unsigned int i;
+	int ret;
+
+	if (on == POWER_OFF)
+		return iris1_power_off(core);
+
+	if (core->iris1_domains || core->iris1_clocks) {
+		ret = iris1_power_off(core);
+		if (ret)
+			return ret;
+	}
+
+	for (i = 0; i < 3; i++) {
+		ret = pm_runtime_resume_and_get(core->pmdomains->pd_devs[i]);
+		if (ret < 0)
+			goto err;
+		core->iris1_domains |= BIT(i);
+	}
+
+	ret = core_resets_reset(core);
+	if (ret)
+		goto err;
+
+	opp = dev_pm_opp_find_freq_floor(dev, &freq);
+	if (IS_ERR(opp)) {
+		ret = PTR_ERR(opp);
+		goto err;
+	}
+	dev_pm_opp_put(opp);
+	ret = core_clks_set_rate(core, freq);
+	if (ret)
+		goto err;
+
+	ret = core_clks_enable(core);
+	if (ret)
+		goto err;
+	core->iris1_clocks |= BIT(0);
+	ret = vcodec_clks_enable(core, core->vcodec0_clks);
+	if (ret)
+		goto err;
+	core->iris1_clocks |= BIT(1);
+	ret = vcodec_clks_enable(core, core->vcodec1_clks);
+	if (ret)
+		goto err;
+	core->iris1_clocks |= BIT(2);
+
+	for (i = 1; i < 3; i++) {
+		ret = dev_pm_genpd_set_hwmode(core->pmdomains->pd_devs[i], true);
+		if (ret)
+			goto err;
+		core->iris1_hwmode |= BIT(i);
+	}
+
+	return 0;
+
+err:
+	if (iris1_power_off(core))
+		dev_err(dev, "failed to release Iris 1 power resources\n");
+	return ret;
+}
+
+static void core_put_iris1(struct venus_core *core)
+{
+	if (core->iris1_domains && iris1_power_off(core))
+		dev_err(core->dev, "failed to power down Iris 1\n");
+}
+
+static int coreid_power_iris1(struct venus_inst *inst, int on)
+{
+	struct venus_core *core = inst->core;
+	int ret = 0;
+
+	if (on == POWER_ON && !inst->core_acquired)
+		ret = decide_core(inst);
+
+	mutex_lock(&core->lock);
+	inst->core_acquired = on == POWER_ON && !ret;
+	if (!inst->core_acquired)
+		inst->clk_data.core_id = VIDC_CORE_ID_DEFAULT;
+	mutex_unlock(&core->lock);
 
 	return ret;
 }
@@ -1316,9 +1436,20 @@ static const struct venus_pm_ops pm_ops_v4 = {
 	.load_scale = load_scale_v4,
 };
 
-const struct venus_pm_ops *venus_pm_get(enum hfi_version version)
+static const struct venus_pm_ops pm_ops_iris1 = {
+	.core_get = core_get_v4,
+	.core_put = core_put_iris1,
+	.core_power = core_power_iris1,
+	.coreid_power = coreid_power_iris1,
+	.load_scale = load_scale_v4,
+};
+
+const struct venus_pm_ops *venus_pm_get(struct venus_core *core)
 {
-	switch (version) {
+	if (IS_IRIS1(core))
+		return &pm_ops_iris1;
+
+	switch (core->res->hfi_version) {
 	case HFI_VERSION_1XX:
 	default:
 		return &pm_ops_v1;

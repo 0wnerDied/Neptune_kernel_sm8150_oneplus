@@ -68,6 +68,9 @@ static void venus_event_notify(struct venus_core *core, u32 event)
 		return;
 	}
 
+	if (IS_IRIS1(core) && !READ_ONCE(core->fw_loaded))
+		return;
+
 	mutex_lock(&core->lock);
 	set_bit(0, &core->sys_error);
 	set_bit(0, &core->dump_core);
@@ -428,10 +431,82 @@ err_free_iova:
 	return ret;
 }
 
+static int venus_start_firmware(struct venus_core *core)
+{
+	int ret;
+
+	ret = venus_firmware_init(core);
+	if (ret)
+		return ret;
+
+	ret = venus_boot(core);
+	if (ret)
+		goto err_firmware_deinit;
+
+	ret = venus_firmware_cfg(core);
+	if (ret)
+		goto err_shutdown;
+
+	ret = hfi_core_resume(core, true);
+	if (ret)
+		goto err_hfi_deinit;
+
+	ret = hfi_core_init(core);
+	if (ret)
+		goto err_hfi_deinit;
+
+	ret = venus_firmware_check(core);
+	if (ret) {
+		hfi_core_deinit(core, false);
+		goto err_shutdown;
+	}
+
+	WRITE_ONCE(core->fw_loaded, true);
+	return 0;
+
+err_hfi_deinit:
+	core->ops->core_deinit(core);
+err_shutdown:
+	venus_shutdown(core);
+	synchronize_irq(core->irq);
+	hfi_reinit(core);
+err_firmware_deinit:
+	venus_firmware_deinit(core);
+	return ret;
+}
+
+int venus_load_firmware(struct venus_core *core)
+{
+	struct device *dev = core->dev;
+	int ret = 0;
+
+	if (!IS_IRIS1(core))
+		return 0;
+
+	mutex_lock(&core->fw_lock);
+	if (core->fw_loaded)
+		goto out;
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret)
+		goto out;
+
+	ret = venus_start_firmware(core);
+	if (ret)
+		pm_runtime_put_sync(dev);
+	else
+		pm_runtime_put_autosuspend(dev);
+out:
+	mutex_unlock(&core->fw_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(venus_load_firmware);
+
 static int venus_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct venus_core *core;
+	unsigned long irq_flags = IRQF_TRIGGER_HIGH | IRQF_ONESHOT;
 	int ret;
 
 	core = devm_kzalloc(dev, sizeof(*core), GFP_KERNEL);
@@ -460,9 +535,17 @@ static int venus_probe(struct platform_device *pdev)
 	if (!core->res)
 		return -ENODEV;
 
-	mutex_init(&core->pm_lock);
+	if (IS_IRIS1(core)) {
+		core->firmware_path = devm_of_icc_get(dev, "firmware-mem");
+		if (IS_ERR(core->firmware_path))
+			return PTR_ERR(core->firmware_path);
+		irq_flags |= IRQF_NO_AUTOEN;
+	}
 
-	core->pm_ops = venus_pm_get(core->res->hfi_version);
+	mutex_init(&core->pm_lock);
+	mutex_init(&core->fw_lock);
+
+	core->pm_ops = venus_pm_get(core);
 	if (!core->pm_ops)
 		return -ENODEV;
 
@@ -492,49 +575,35 @@ static int venus_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_unresv_iova_region;
 
-	ret = devm_request_threaded_irq(dev, core->irq, hfi_isr, venus_isr_thread,
-					IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
-					"venus", core);
-	if (ret)
-		goto err_unresv_iova_region;
-
 	venus_assign_register_offsets(core);
 
-	ret = v4l2_device_register(dev, &core->v4l2_dev);
+	ret = devm_request_threaded_irq(dev, core->irq, hfi_isr, venus_isr_thread,
+					irq_flags, "venus", core);
 	if (ret)
 		goto err_hfi_destroy;
 
+	ret = v4l2_device_register(dev, &core->v4l2_dev);
+	if (ret)
+		goto err_free_irq;
+
 	platform_set_drvdata(pdev, core);
 
+	if (IS_IRIS1(core)) {
+		pm_runtime_set_autosuspend_delay(dev, 1500);
+		pm_runtime_use_autosuspend(dev);
+	}
 	pm_runtime_enable(dev);
 
-	ret = pm_runtime_get_sync(dev);
-	if (ret < 0)
-		goto err_runtime_disable;
+	/* Android mounts the signed Iris 1 firmware after platform probe. */
+	if (!IS_IRIS1(core)) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret)
+			goto err_runtime_disable;
 
-	ret = venus_firmware_init(core);
-	if (ret)
-		goto err_runtime_disable;
-
-	ret = venus_boot(core);
-	if (ret)
-		goto err_firmware_deinit;
-
-	ret = venus_firmware_cfg(core);
-	if (ret)
-		goto err_venus_shutdown;
-
-	ret = hfi_core_resume(core, true);
-	if (ret)
-		goto err_venus_shutdown;
-
-	ret = hfi_core_init(core);
-	if (ret)
-		goto err_venus_shutdown;
-
-	ret = venus_firmware_check(core);
-	if (ret)
-		goto err_core_deinit;
+		ret = venus_start_firmware(core);
+		if (ret)
+			goto err_runtime_put;
+	}
 
 	if (core->res->dec_nodename || core->res->enc_nodename) {
 		ret = venus_add_dynamic_nodes(core);
@@ -554,10 +623,12 @@ static int venus_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_of_depopulate;
 
-	ret = pm_runtime_put_sync(dev);
-	if (ret) {
-		pm_runtime_get_noresume(dev);
-		goto err_of_depopulate;
+	if (!IS_IRIS1(core)) {
+		ret = pm_runtime_put_sync(dev);
+		if (ret) {
+			pm_runtime_get_noresume(dev);
+			goto err_of_depopulate;
+		}
 	}
 
 	venus_dbgfs_init(core);
@@ -569,16 +640,20 @@ err_of_depopulate:
 err_remove_dynamic_nodes:
 	venus_remove_dynamic_nodes(core);
 err_core_deinit:
-	hfi_core_deinit(core, false);
-err_venus_shutdown:
-	venus_shutdown(core);
-err_firmware_deinit:
-	venus_firmware_deinit(core);
+	if (core->fw_loaded) {
+		hfi_core_deinit(core, false);
+		venus_shutdown(core);
+		venus_firmware_deinit(core);
+	}
+err_runtime_put:
+	if (!IS_IRIS1(core))
+		pm_runtime_put_noidle(dev);
 err_runtime_disable:
-	pm_runtime_put_noidle(dev);
 	pm_runtime_disable(dev);
 	pm_runtime_set_suspended(dev);
 	v4l2_device_unregister(&core->v4l2_dev);
+err_free_irq:
+	devm_free_irq(dev, core->irq, core);
 err_hfi_destroy:
 	hfi_destroy(core);
 err_unresv_iova_region:
@@ -597,20 +672,24 @@ static void venus_remove(struct platform_device *pdev)
 	int ret;
 
 	cancel_delayed_work_sync(&core->work);
-	ret = pm_runtime_get_sync(dev);
-	WARN_ON(ret < 0);
+	if (core->fw_loaded) {
+		ret = pm_runtime_get_sync(dev);
+		WARN_ON(ret < 0);
 
-	ret = hfi_core_deinit(core, true);
-	WARN_ON(ret);
+		ret = hfi_core_deinit(core, true);
+		WARN_ON(ret);
 
-	venus_shutdown(core);
+		venus_shutdown(core);
+	}
 	of_platform_depopulate(dev);
 
-	venus_firmware_deinit(core);
+	if (core->fw_loaded) {
+		venus_firmware_deinit(core);
+		pm_runtime_put_sync(dev);
+	}
 
 	venus_remove_dynamic_nodes(core);
 
-	pm_runtime_put_sync(dev);
 	pm_runtime_disable(dev);
 
 	if (pm_ops->core_put)
@@ -618,11 +697,13 @@ static void venus_remove(struct platform_device *pdev)
 
 	v4l2_device_unregister(&core->v4l2_dev);
 
+	devm_free_irq(dev, core->irq, core);
 	hfi_destroy(core);
 
 	venus_unreserve_iova_region(dev, core->iova_state);
 
 	mutex_destroy(&core->pm_lock);
+	mutex_destroy(&core->fw_lock);
 	mutex_destroy(&core->lock);
 	venus_dbgfs_deinit(core);
 }
@@ -630,6 +711,9 @@ static void venus_remove(struct platform_device *pdev)
 static void venus_core_shutdown(struct platform_device *pdev)
 {
 	struct venus_core *core = platform_get_drvdata(pdev);
+
+	if (!core->fw_loaded)
+		return;
 
 	pm_runtime_get_sync(core->dev);
 	venus_shutdown(core);
@@ -644,13 +728,23 @@ static __maybe_unused int venus_runtime_suspend(struct device *dev)
 	int ret;
 
 	ret = hfi_core_suspend(core);
-	if (ret)
+	if (ret) {
+		if (IS_IRIS1(core) && ret == -ETIMEDOUT)
+			return -EBUSY;
 		return ret;
+	}
+
+	if (core->iris1_irq_enabled) {
+		disable_irq(core->irq);
+		core->iris1_irq_enabled = false;
+	}
 
 	if (pm_ops->core_power) {
 		ret = pm_ops->core_power(core, POWER_OFF);
-		if (ret)
+		if (ret && !IS_IRIS1(core))
 			return ret;
+		if (ret)
+			goto err_cpucfg_path;
 	}
 
 	ret = icc_set_bw(core->cpucfg_path, 0, 0);
@@ -661,13 +755,22 @@ static __maybe_unused int venus_runtime_suspend(struct device *dev)
 	if (ret)
 		goto err_video_path;
 
+	ret = icc_set_bw(core->firmware_path, 0, 0);
+	if (ret) {
+		icc_set_bw(core->video_path, kbps_to_icc(20000), 0);
+		goto err_video_path;
+	}
+
 	return ret;
 
 err_video_path:
 	icc_set_bw(core->cpucfg_path, kbps_to_icc(1000), 0);
 err_cpucfg_path:
-	if (pm_ops->core_power)
-		pm_ops->core_power(core, POWER_ON);
+	if (pm_ops->core_power && !pm_ops->core_power(core, POWER_ON) &&
+	    IS_IRIS1(core) && !hfi_core_resume(core, false)) {
+		core->iris1_irq_enabled = true;
+		enable_irq(core->irq);
+	}
 
 	return ret;
 }
@@ -704,15 +807,40 @@ static __maybe_unused int venus_runtime_resume(struct device *dev)
 
 	ret = icc_set_bw(core->cpucfg_path, kbps_to_icc(1000), 0);
 	if (ret)
-		return ret;
+		goto err_video;
+
+	ret = icc_set_bw(core->firmware_path, kbps_to_icc(304000), 0);
+	if (ret)
+		goto err_cpucfg;
 
 	if (pm_ops->core_power) {
 		ret = pm_ops->core_power(core, POWER_ON);
 		if (ret)
-			return ret;
+			goto err_firmware;
 	}
 
-	return hfi_core_resume(core, false);
+	ret = hfi_core_resume(core, false);
+	if (ret)
+		goto err_power;
+
+	if (IS_IRIS1(core)) {
+		core->iris1_irq_enabled = true;
+		enable_irq(core->irq);
+	}
+	return 0;
+
+err_power:
+	if (pm_ops->core_power && pm_ops->core_power(core, POWER_OFF))
+		return ret;
+err_firmware:
+	if (core->iris1_domains)
+		return ret;
+	icc_set_bw(core->firmware_path, 0, 0);
+err_cpucfg:
+	icc_set_bw(core->cpucfg_path, 0, 0);
+err_video:
+	icc_set_bw(core->video_path, 0, 0);
+	return ret;
 }
 
 static const struct dev_pm_ops venus_pm_ops = {
@@ -1055,26 +1183,56 @@ static const struct venus_resources sc7180_res = {
 	.enc_nodename = "video-encoder",
 };
 
-#if (!IS_ENABLED(CONFIG_VIDEO_QCOM_IRIS))
-static const struct freq_tbl sm8250_freq_table[] = {
-	{ 0, 444000000 },
-	{ 0, 366000000 },
-	{ 0, 338000000 },
-	{ 0, 240000000 },
-};
-
-static const struct bw_tbl sm8250_bw_table_enc[] = {
+static const struct bw_tbl iris_bw_table_enc[] = {
 	{ 1944000, 1954000, 0, 3711000, 0 },	/* 3840x2160@60 */
 	{  972000,  996000, 0, 1905000, 0 },	/* 3840x2160@30 */
 	{  489600,  645000, 0,  977000, 0 },	/* 1920x1080@60 */
 	{  244800,  332000, 0,	498000, 0 },	/* 1920x1080@30 */
 };
 
-static const struct bw_tbl sm8250_bw_table_dec[] = {
+static const struct bw_tbl iris_bw_table_dec[] = {
 	{ 2073600, 2403000, 0, 4113000, 0 },	/* 4096x2160@60 */
 	{ 1036800, 1224000, 0, 2079000, 0 },	/* 4096x2160@30 */
 	{  489600,  812000, 0,  998000, 0 },	/* 1920x1080@60 */
 	{  244800,  416000, 0,  509000, 0 },	/* 1920x1080@30 */
+};
+
+static const struct venus_resources sm8150_res = {
+	.bw_tbl_enc = iris_bw_table_enc,
+	.bw_tbl_enc_size = ARRAY_SIZE(iris_bw_table_enc),
+	.bw_tbl_dec = iris_bw_table_dec,
+	.bw_tbl_dec_size = ARRAY_SIZE(iris_bw_table_dec),
+	.clks = { "core", "iface", "axi0", "axi1", "bus" },
+	.clks_num = 5,
+	.vcodec0_clks = { "vcodec0_core" },
+	.vcodec1_clks = { "cvp_core" },
+	.vcodec_clks_num = 1,
+	.vcodec_pmdomains = (const char *[]) { "venus", "vcodec0", "cvp" },
+	.vcodec_pmdomains_num = 3,
+	.opp_pmdomain = (const char *[]) { "mmcx" },
+	.opp_pmdomain_num = 1,
+	.vcodec_num = 1,
+	.resets = { "bus", "core", "axi0", "axi1" },
+	.resets_num = 4,
+	.hfi_version = HFI_VERSION_4XX,
+	.vpu_version = VPU_VERSION_IRIS1,
+	.num_vpp_pipes = 2,
+	.max_load = 3916800,
+	.dma_mask = 0xe0000000 - 1,
+	.cp_size = VENUS_NP_RESERVE_IOVA_SIZE,
+	.cp_nonpixel_start = 0x1000000,
+	.cp_nonpixel_size = 0x24800000,
+	.fwname = "qcom/sm8150/venus.mdt",
+	.dec_nodename = "video-decoder",
+	.enc_nodename = "video-encoder",
+};
+
+#if (!IS_ENABLED(CONFIG_VIDEO_QCOM_IRIS))
+static const struct freq_tbl sm8250_freq_table[] = {
+	{ 0, 444000000 },
+	{ 0, 366000000 },
+	{ 0, 338000000 },
+	{ 0, 240000000 },
 };
 
 static const struct reg_val sm8250_reg_preset[] = {
@@ -1086,10 +1244,10 @@ static const struct venus_resources sm8250_res = {
 	.freq_tbl_size = ARRAY_SIZE(sm8250_freq_table),
 	.reg_tbl = sm8250_reg_preset,
 	.reg_tbl_size = ARRAY_SIZE(sm8250_reg_preset),
-	.bw_tbl_enc = sm8250_bw_table_enc,
-	.bw_tbl_enc_size = ARRAY_SIZE(sm8250_bw_table_enc),
-	.bw_tbl_dec = sm8250_bw_table_dec,
-	.bw_tbl_dec_size = ARRAY_SIZE(sm8250_bw_table_dec),
+	.bw_tbl_enc = iris_bw_table_enc,
+	.bw_tbl_enc_size = ARRAY_SIZE(iris_bw_table_enc),
+	.bw_tbl_dec = iris_bw_table_dec,
+	.bw_tbl_dec_size = ARRAY_SIZE(iris_bw_table_dec),
 	.clks = {"core", "iface"},
 	.clks_num = 2,
 	.resets = { "bus", "core" },
@@ -1240,6 +1398,7 @@ static const struct of_device_id venus_dt_match[] = {
 	{ .compatible = "qcom,sdm660-venus", .data = &sdm660_res, },
 	{ .compatible = "qcom,sdm845-venus", .data = &sdm845_res, },
 	{ .compatible = "qcom,sdm845-venus-v2", .data = &sdm845_res_v2, },
+	{ .compatible = "qcom,sm8150-venus", .data = &sm8150_res, },
 #if (!IS_ENABLED(CONFIG_VIDEO_QCOM_IRIS))
 	{ .compatible = "qcom,sc7280-venus", .data = &sc7280_res, },
 	{ .compatible = "qcom,sm8250-venus", .data = &sm8250_res, },

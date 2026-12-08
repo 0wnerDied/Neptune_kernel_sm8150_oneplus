@@ -24,9 +24,9 @@
 #define VDBGH	"VenusHigh: "
 #define VDBGFW	"VenusFW  : "
 
-#define VIDC_CLKS_NUM_MAX		4
+#define VIDC_CLKS_NUM_MAX		5
 #define VIDC_VCODEC_CLKS_NUM_MAX	2
-#define VIDC_RESETS_NUM_MAX		2
+#define VIDC_RESETS_NUM_MAX		4
 #define VIDC_MAX_HIER_CODING_LAYER 6
 
 #define VENUS_MAX_FPS			240
@@ -155,6 +155,7 @@ struct venus_format {
  * @vcodec1_clks: an array of vcodec1 struct clk pointers
  * @video_path: an interconnect handle to video to/from memory path
  * @cpucfg_path: an interconnect handle to cpu configuration path
+ * @firmware_path: interconnect path from the Iris 1 controller to memory
  * @pmdomains:	a pointer to a list of pmdomains
  * @opp_pmdomain: an OPP power-domain
  * @resets: an array of reset signals
@@ -167,6 +168,8 @@ struct venus_format {
  * @dev_enc:	convenience struct device pointer for encoder device
  * @use_tz:	a flag that suggests presence of trustzone
  * @fw:		structure of firmware parameters
+ * @fw_lock: serializes the first firmware load
+ * @fw_loaded: the firmware and HFI have been initialized
  * @lock:	a lock for this strucure
  * @instances:	a list_head of all instances
  * @insts_count:	num of instances
@@ -194,6 +197,10 @@ struct venus_format {
  * @ocs:	OF changeset pointer
  * @hwmode_dev:	a flag indicating that HW_CTRL_TRIGGER is used in clock driver
  * @iova_state: a pointer to an array of dma_iova_state entries reserved for restricted IOVA region
+ * @iris1_domains: runtime PM references held by the Iris 1 parent
+ * @iris1_clocks: enabled Iris 1 clock groups
+ * @iris1_hwmode: domains controlled by firmware
+ * @iris1_irq_enabled: IRQ enabled by runtime PM
  */
 struct venus_core {
 	void __iomem *base;
@@ -211,6 +218,7 @@ struct venus_core {
 	struct clk *vcodec1_clks[VIDC_VCODEC_CLKS_NUM_MAX];
 	struct icc_path *video_path;
 	struct icc_path *cpucfg_path;
+	struct icc_path *firmware_path;
 	struct dev_pm_domain_list *pmdomains;
 	struct dev_pm_domain_list *opp_pmdomain;
 	struct reset_control *resets[VIDC_RESETS_NUM_MAX];
@@ -229,6 +237,8 @@ struct venus_core {
 		phys_addr_t mem_phys;
 		size_t mem_size;
 	} fw;
+	struct mutex fw_lock;
+	bool fw_loaded;
 	struct mutex lock;
 	struct list_head instances;
 	atomic_t insts_count;
@@ -256,6 +266,10 @@ struct venus_core {
 	struct of_changeset *ocs;
 	bool hwmode_dev;
 	struct dma_iova_state *iova_state;
+	unsigned int iris1_domains;
+	unsigned int iris1_clocks;
+	unsigned int iris1_hwmode;
+	bool iris1_irq_enabled;
 };
 
 struct vdec_controls {
@@ -605,4 +619,5 @@ is_fw_rev_or_older(struct venus_core *core, u32 vmajor, u32 vminor, u32 vrev)
 }
 
 void venus_close_common(struct venus_inst *inst, struct file *filp);
+int venus_load_firmware(struct venus_core *core);
 #endif

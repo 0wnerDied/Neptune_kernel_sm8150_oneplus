@@ -203,7 +203,7 @@ int venus_firmware_cfg(struct venus_core *core)
 {
 	void __iomem *cpu_cs_base = core->cpu_cs_base;
 
-	if (IS_AR50_LITE(core))
+	if (IS_AR50_LITE(core) || IS_IRIS1(core))
 		writel(CPU_CS_VCICMD_ARP_OFF, cpu_cs_base + CPU_CS_VCICMD);
 
 	return 0;
@@ -228,10 +228,8 @@ int venus_boot(struct venus_core *core)
 		fwpath = core->res->fwname;
 
 	ret = venus_load_fw(core, fwpath, &mem_phys, &mem_size);
-	if (ret) {
-		dev_err(dev, "fail to load video firmware\n");
-		return -EINVAL;
-	}
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to load %s\n", fwpath);
 
 	core->fw.mem_size = mem_size;
 	core->fw.mem_phys = mem_phys;
