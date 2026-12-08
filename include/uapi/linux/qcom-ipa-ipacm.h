@@ -8,10 +8,16 @@
 #include <linux/types.h>
 
 #define IPA_IPACM_IOCTL_MAGIC		0xcf
+#define IPA_IPACM_ADD_HEADER		0
+#define IPA_IPACM_DEL_HEADER		1
+#define IPA_IPACM_COMMIT_HEADER		_IO(IPA_IPACM_IOCTL_MAGIC, 6)
+#define IPA_IPACM_RESET_HEADER		_IO(IPA_IPACM_IOCTL_MAGIC, 7)
 #define IPA_IPACM_COPY_HEADER		15
 #define IPA_IPACM_QUERY_INTERFACE	16
 #define IPA_IPACM_QUERY_TX		17
 #define IPA_IPACM_QUERY_RX		18
+#define IPA_IPACM_GET_HEADER		19
+#define IPA_IPACM_PUT_HEADER		_IOW(IPA_IPACM_IOCTL_MAGIC, 20, __u32)
 #define IPA_IPACM_QUERY_ENDPOINT	_IOR(IPA_IPACM_IOCTL_MAGIC, 33, __u32)
 #define IPA_IPACM_GET_HW_VERSION	45
 #define IPA_IPACM_NAME_MAX		32
@@ -122,6 +128,34 @@ struct ipa_ipacm_header {
 	__u8 partial;
 	__u8 eth_offset_valid;
 	__u16 eth_offset;
+};
+
+struct ipa_ipacm_header_add {
+	char name[IPA_IPACM_NAME_MAX];
+	__u8 data[IPA_IPACM_HEADER_MAX];
+	__u8 length;
+	__u32 type;
+	__u8 partial;
+	__u32 handle;
+	__s32 status;
+	__u8 eth_offset_valid;
+	__u16 eth_offset;
+};
+
+struct ipa_ipacm_header_delete {
+	__u32 handle;
+	__s32 status;
+};
+
+struct ipa_ipacm_header_batch {
+	__u8 commit;
+	__u8 count;
+	__u16 reserved;
+};
+
+struct ipa_ipacm_header_handle {
+	char name[IPA_IPACM_NAME_MAX];
+	__u32 handle;
 };
 
 #endif /* __UAPI_QCOM_IPA_IPACM_H__ */

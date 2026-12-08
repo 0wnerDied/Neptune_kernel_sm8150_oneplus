@@ -104,6 +104,7 @@ struct ipa {
 	u8 uc_status;
 	bool uc_faulted;
 	struct ipa_wdi2 *wdi2;
+	struct ipa_ipacm_headers *ipacm_headers;
 
 	void __iomem *reg_virt;
 	const struct regs *regs;
