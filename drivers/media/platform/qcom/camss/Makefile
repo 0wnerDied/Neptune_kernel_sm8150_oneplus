@@ -30,6 +30,7 @@ qcom-camss-y += \
 		camss-vfe-vbif.o \
 		camss-video.o
 
-qcom-camss-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX) += camss-camx.o camss-camx-cpas.o
+qcom-camss-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX) += camss-camx.o camss-camx-cpas.o \
+					    camss-camx-ife.o
 
 obj-$(CONFIG_VIDEO_QCOM_CAMSS) += qcom-camss.o

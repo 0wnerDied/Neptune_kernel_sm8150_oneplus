@@ -68,6 +68,34 @@ struct cam_cpas_query_cap {
 	struct cam_hw_version cpas_version;
 };
 
+#define CAM_ISP_HW_IFE			3
+#define CAM_ISP_HW_MAX			5
+
+struct cam_iommu_handle {
+	__s32 non_secure;
+	__s32 secure;
+};
+
+struct cam_query_cap_cmd {
+	__u32 size;
+	__u32 handle_type;
+	__u64 caps_handle;
+};
+
+struct cam_isp_dev_cap_info {
+	__u32 hw_type;
+	__u32 reserved;
+	struct cam_hw_version hw_version;
+};
+
+struct cam_isp_query_cap_cmd {
+	struct cam_iommu_handle device_iommu;
+	struct cam_iommu_handle cdm_iommu;
+	__s32 num_dev;
+	__u32 reserved;
+	struct cam_isp_dev_cap_info dev_caps[CAM_ISP_HW_MAX];
+};
+
 struct cam_req_mgr_session_info {
 	__s32 session_hdl;
 	__s32 reserved;

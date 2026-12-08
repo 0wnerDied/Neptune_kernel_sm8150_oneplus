@@ -24,7 +24,6 @@
 #define CAM_CRM_SESSION_SLOT	GENMASK(7, 0)
 #define CAM_CRM_SESSION_TYPE	(2U << 8)
 #define CAM_CRM_SESSION_RANDOM	16
-#define CAM_CRM_DMA_TOKEN	1
 
 struct camss_camx_file {
 	struct v4l2_fh fh;
@@ -38,6 +37,7 @@ struct camss_camx {
 	struct v4l2_device v4l2;
 	struct video_device *video;
 	struct camss_camx_cpas cpas;
+	struct camss_camx_ife ife;
 	/* Serialize open, ioctl and detachment of the native DMA device. */
 	struct mutex lock;
 	struct camss_camx_file *owner;
@@ -191,6 +191,25 @@ static long camss_camx_compat_ioctl(struct file *file, unsigned int cmd,
 {
 	return camss_camx_ioctl(file, cmd, (unsigned long)compat_ptr(user_arg));
 }
+
+long camss_camx_subdev_compat_ioctl(struct v4l2_subdev *sd, unsigned int cmd,
+				    unsigned long arg)
+{
+	void __user *ptr = compat_ptr(arg);
+	struct cam_control control;
+	long ret;
+
+	if (cmd != VIDIOC_CAM_CONTROL)
+		return -ENOIOCTLCMD;
+	if (copy_from_user(&control, ptr, sizeof(control)))
+		return -EFAULT;
+
+	ret = v4l2_subdev_call(sd, core, ioctl, cmd, &control);
+	if (!ret && copy_to_user(ptr, &control, sizeof(control)))
+		return -EFAULT;
+
+	return ret;
+}
 #endif
 
 static int camss_camx_subscribe(struct v4l2_fh *fh,
@@ -292,6 +311,10 @@ static int camss_camx_init(struct camss *camss)
 	video->entity.name = video_device_node_name(video);
 	video->entity.function = MEDIA_ENT_F_OLD_BASE;
 	ret = camss_camx_cpas_register(dev, &camx->v4l2, &camx->cpas);
+	if (ret)
+		goto unregister_video;
+
+	ret = camss_camx_ife_register(camss, &camx->v4l2, &camx->ife);
 	if (ret)
 		goto unregister_video;
 
