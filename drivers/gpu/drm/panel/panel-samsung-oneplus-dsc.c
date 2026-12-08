@@ -93,6 +93,7 @@ struct samsung_oneplus_dsc {
 	bool prepared;
 	bool fingerprint_registered;
 	bool optical_hbm;
+	enum msm_dpu_fingerprint_scene optical_scene;
 	bool loading_effect;
 	bool loading_effect_applied;
 	bool loading_effect_requested;
@@ -313,25 +314,6 @@ static const struct samsung_oneplus_hbm_cmd samsung_oneplus_hbm_boost[] = {
 	HBM_SHORT(0, 0x95, 0x30),
 };
 
-static const struct samsung_oneplus_hbm_cmd samsung_oneplus_hbm_on_60hz[] = {
-	HBM_LONG(20, 0xf0, 0xa5, 0xa5),
-	HBM_SHORT(0, 0x53, 0x20),
-	HBM_LONG(13, 0x51, 0x0f, 0xff),
-	HBM_LONG(0, 0xf0, 0x5a, 0x5a),
-	HBM_SHORT(0, 0x92, 0x00),
-	HBM_LONG(0, 0xf0, 0xa5, 0xa5),
-};
-
-static const struct samsung_oneplus_hbm_cmd samsung_oneplus_hbm_on_90hz[] = {
-	HBM_LONG(16, 0xf0, 0xa5, 0xa5),
-	HBM_SHORT(0, 0x53, 0x30),
-	HBM_LONG(12, 0x51, 0x0f, 0xff),
-	HBM_LONG(0, 0xf0, 0x5a, 0x5a),
-	HBM_SHORT(0, 0x92, 0x00),
-	HBM_LONG(0, 0xf0, 0xa5, 0xa5),
-	HBM_SHORT(0, 0x53, 0x30),
-};
-
 static const struct samsung_oneplus_hbm_cmd samsung_oneplus_hbm_fingerprint_off[] = {
 	HBM_LONG(0, 0xf0, 0x5a, 0x5a),
 	HBM_SHORT(0, 0x92, 0x02),
@@ -382,7 +364,7 @@ static bool samsung_oneplus_dsc_has_hbm_brightness(const struct samsung_oneplus_
 }
 
 static int samsung_oneplus_dsc_program_hbm(struct samsung_oneplus_dsc *ctx,
-					   bool enable)
+					   bool enable, bool doze)
 {
 	const struct samsung_oneplus_hbm_cmd pre_60hz = HBM_SHORT(17, 0x53, 0x30);
 	const struct samsung_oneplus_hbm_cmd post_60hz = HBM_SHORT(0, 0x53, 0x20);
@@ -400,6 +382,15 @@ static int samsung_oneplus_dsc_program_hbm(struct samsung_oneplus_dsc *ctx,
 		HBM_LONG(!enable && brightness_hbm ? frame_ms : 0, 0xf0, 0xa5, 0xa5);
 	const struct samsung_oneplus_hbm_cmd control =
 		HBM_SHORT(frame_ms, 0x53, ctx->control_display);
+	const struct samsung_oneplus_hbm_cmd optical_hbm_on[] = {
+		HBM_LONG(doze ? 0 : hz90 ? 16 : 20, 0xf0, 0xa5, 0xa5),
+		HBM_SHORT(0, 0x53, ctx->control_display),
+		HBM_LONG(doze ? 0 : hz90 ? 12 : 13, 0x51, 0x0f, 0xff),
+		HBM_LONG(0, 0xf0, 0x5a, 0x5a),
+		HBM_SHORT(0, 0x92, 0x00),
+		HBM_LONG(0, 0xf0, 0xa5, 0xa5),
+		HBM_SHORT(0, 0x53, 0x30), /* 90 Hz only */
+	};
 	int ret;
 
 	ret = samsung_oneplus_dsc_run_hbm(ctx, gain_cmds, ARRAY_SIZE(gain_cmds));
@@ -417,15 +408,12 @@ static int samsung_oneplus_dsc_program_hbm(struct samsung_oneplus_dsc *ctx,
 				return ret;
 			return samsung_oneplus_dsc_run_hbm(ctx, &control, 1);
 		}
-		if (hz90)
-			return samsung_oneplus_dsc_run_hbm(ctx, samsung_oneplus_hbm_on_90hz,
-							  ARRAY_SIZE(samsung_oneplus_hbm_on_90hz));
-		return samsung_oneplus_dsc_run_hbm(ctx, samsung_oneplus_hbm_on_60hz,
-						  ARRAY_SIZE(samsung_oneplus_hbm_on_60hz));
+		return samsung_oneplus_dsc_run_hbm(ctx, optical_hbm_on,
+						  ARRAY_SIZE(optical_hbm_on) - !hz90);
 	}
 
 	if (!brightness_hbm) {
-		if (!hz90) {
+		if (!hz90 && !doze) {
 			ret = samsung_oneplus_dsc_run_hbm(ctx, &pre_60hz, 1);
 			if (ret)
 				return ret;
@@ -442,7 +430,7 @@ static int samsung_oneplus_dsc_program_hbm(struct samsung_oneplus_dsc *ctx,
 		return ret;
 
 	ret = samsung_oneplus_dsc_run_hbm(ctx, &lock, 1);
-	if (!ret && !brightness_hbm && !hz90)
+	if (!ret && !brightness_hbm && !hz90 && !doze)
 		ret = samsung_oneplus_dsc_run_hbm(ctx, &post_60hz, 1);
 
 	return ret;
@@ -462,18 +450,18 @@ static int samsung_oneplus_dsc_write_brightness(struct samsung_oneplus_dsc *ctx,
 	return ret;
 }
 
-static int samsung_oneplus_dsc_hbm_off(struct samsung_oneplus_dsc *ctx)
+static int samsung_oneplus_dsc_hbm_restore(struct samsung_oneplus_dsc *ctx, bool doze)
 {
 	static const u8 lock[] = { 0xf0, 0xa5, 0xa5 };
 	bool brightness_hbm = samsung_oneplus_dsc_has_hbm_brightness(ctx);
 	int ret;
 
 	lockdep_assert_held(&ctx->io_lock);
-	ret = samsung_oneplus_dsc_program_hbm(ctx, false);
+	ret = samsung_oneplus_dsc_program_hbm(ctx, false, doze);
 	if (ret)
 		samsung_oneplus_dsc_write(ctx->dsi, MIPI_DSI_GENERIC_LONG_WRITE,
 					  0, lock, sizeof(lock));
-	else
+	else if (!doze)
 		ret = samsung_oneplus_dsc_write_brightness(ctx, ctx->brightness);
 
 	if (ret) {
@@ -484,6 +472,11 @@ static int samsung_oneplus_dsc_hbm_off(struct samsung_oneplus_dsc *ctx)
 
 	ctx->hbm_state = SAMSUNG_ONEPLUS_HBM_OFF;
 	return 0;
+}
+
+static int samsung_oneplus_dsc_hbm_off(struct samsung_oneplus_dsc *ctx)
+{
+	return samsung_oneplus_dsc_hbm_restore(ctx, false);
 }
 
 /*
@@ -500,15 +493,24 @@ static const struct {
 	{ 400, 118 }, { 500, 102 }, { 600, 89 }, { 800, 66 }, { 1023, 42 },
 };
 
-static int samsung_oneplus_fingerprint_alpha(void *data)
+static int samsung_oneplus_fingerprint_alpha(void *data,
+					     enum msm_dpu_fingerprint_scene scene)
 {
 	struct samsung_oneplus_dsc *ctx = data;
 	unsigned int i;
 	int x, xa, xb, ya, yb, delta, fraction;
 
 	guard(mutex)(&ctx->io_lock);
-	if (!ctx->prepared || !ctx->brightness)
+	if (!ctx->prepared)
 		return -EPIPE;
+	if (scene == MSM_DPU_FINGERPRINT_DOZE) {
+		if (READ_ONCE(ctx->aod_requested_mode) != 2)
+			return -EOPNOTSUPP;
+		if (!ctx->brightness)
+			return samsung_oneplus_optical_alpha[0].alpha;
+	} else if (!ctx->brightness) {
+		return -EPIPE;
+	}
 
 	x = ctx->brightness;
 	for (i = 1; i < ARRAY_SIZE(samsung_oneplus_optical_alpha); i++) {
@@ -527,9 +529,11 @@ static int samsung_oneplus_fingerprint_alpha(void *data)
 	return samsung_oneplus_optical_alpha[ARRAY_SIZE(samsung_oneplus_optical_alpha) - 1].alpha;
 }
 
-static int samsung_oneplus_fingerprint_hbm(void *data, bool enable)
+static int samsung_oneplus_fingerprint_hbm(void *data, enum msm_dpu_fingerprint_scene scene,
+					   bool enable)
 {
 	struct samsung_oneplus_dsc *ctx = data;
+	bool doze = scene == MSM_DPU_FINGERPRINT_DOZE;
 	int ret;
 
 	guard(mutex)(&ctx->panel.follower_lock);
@@ -538,10 +542,11 @@ static int samsung_oneplus_fingerprint_hbm(void *data, bool enable)
 
 	guard(mutex)(&ctx->io_lock);
 	if (!enable) {
+		doze = doze && READ_ONCE(ctx->aod_requested_mode) == 2;
 		if (!ctx->optical_hbm)
 			return 0;
 
-		ret = samsung_oneplus_dsc_hbm_off(ctx);
+		ret = samsung_oneplus_dsc_hbm_restore(ctx, doze);
 		if (ret)
 			samsung_oneplus_dsc_write_brightness(ctx, 0);
 		else
@@ -549,22 +554,26 @@ static int samsung_oneplus_fingerprint_hbm(void *data, bool enable)
 		return ret;
 	}
 
-	if (!ctx->prepared || !ctx->brightness)
+	if (!ctx->prepared || (!doze && !ctx->brightness))
 		return -EPIPE;
-	if (ctx->optical_hbm && ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_ON)
+	if (doze && READ_ONCE(ctx->aod_requested_mode) != 2)
+		return -EOPNOTSUPP;
+	if (ctx->optical_hbm && ctx->optical_scene == scene &&
+	    ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_ON)
 		return 0;
 	if (!ctx->optical_hbm && ctx->hbm_state != SAMSUNG_ONEPLUS_HBM_OFF)
 		return -EBUSY;
 	if (ctx->optical_hbm) {
-		ret = samsung_oneplus_dsc_hbm_off(ctx);
+		ret = samsung_oneplus_dsc_hbm_restore(ctx, doze);
 		if (ret)
 			return ret;
 	}
 
 	ctx->optical_hbm = true;
-	ret = samsung_oneplus_dsc_program_hbm(ctx, true);
+	ctx->optical_scene = scene;
+	ret = samsung_oneplus_dsc_program_hbm(ctx, true, doze);
 	if (ret) {
-		if (samsung_oneplus_dsc_hbm_off(ctx))
+		if (samsung_oneplus_dsc_hbm_restore(ctx, doze))
 			samsung_oneplus_dsc_write_brightness(ctx, 0);
 		else
 			ctx->optical_hbm = false;
@@ -581,8 +590,12 @@ static void samsung_oneplus_fingerprint_ready(void *data, bool ready)
 
 	guard(mutex)(&ctx->panel.follower_lock);
 	guard(mutex)(&ctx->io_lock);
-	ready = ready && ctx->prepared && ctx->brightness && ctx->optical_hbm &&
+	ready = ready && ctx->prepared && ctx->optical_hbm &&
 		ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_ON;
+	if (ctx->optical_scene == MSM_DPU_FINGERPRINT_DOZE)
+		ready = ready && READ_ONCE(ctx->aod_requested_mode) == 2;
+	else
+		ready = ready && ctx->brightness;
 	gf9508_report_display_ready_locked(&ctx->panel, ready);
 }
 
@@ -603,11 +616,22 @@ static ssize_t samsung_oneplus_notify_fingerprint(struct device *dev,
 	ret = kstrtouint(buf, 10, &enable);
 	if (ret)
 		return ret;
-	if (enable > 1)
+	if (request == MSM_DPU_FINGERPRINT_DIM) {
+		if (enable == 2)
+			request = MSM_DPU_FINGERPRINT_DIM_DOZE;
+		else if (enable == 5)
+			request = MSM_DPU_FINGERPRINT_AUTH_DONE;
+		else if (enable > 1)
+			return -EOPNOTSUPP;
+	} else if (enable > 1) {
 		return -EOPNOTSUPP;
+	}
 
 	ret = msm_dpu_set_fingerprint_request(connector, request, enable);
-	return ret ? ret : count;
+	if (ret)
+		return ret;
+
+	return count;
 }
 
 static ssize_t notify_dim_store(struct device *dev, struct device_attribute *attr,
@@ -668,7 +692,7 @@ static ssize_t hbm_store(struct device *dev, struct device_attribute *attr,
 			return ret;
 	}
 
-	ret = samsung_oneplus_dsc_program_hbm(ctx, true);
+	ret = samsung_oneplus_dsc_program_hbm(ctx, true, false);
 	if (ret) {
 		samsung_oneplus_dsc_hbm_off(ctx);
 		return ret;
@@ -761,7 +785,7 @@ static ssize_t hbm_brightness_store(struct device *dev, struct device_attribute 
 
 	if (ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_OFF) {
 		ctx->hbm_state = SAMSUNG_ONEPLUS_HBM_BRIGHTNESS_UNKNOWN;
-		ret = samsung_oneplus_dsc_program_hbm(ctx, true);
+		ret = samsung_oneplus_dsc_program_hbm(ctx, true, false);
 		if (ret)
 			goto restore_brightness;
 	}
@@ -1222,7 +1246,9 @@ static int samsung_oneplus_dsc_bl_update_status(struct backlight_device *bl)
 	if (!ctx->prepared)
 		return 0;
 
-	if (ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_ON && ctx->brightness)
+	if (ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_ON &&
+	    (ctx->brightness || (ctx->optical_hbm &&
+				ctx->optical_scene == MSM_DPU_FINGERPRINT_DOZE)))
 		return 0;
 	if (ctx->hbm_state != SAMSUNG_ONEPLUS_HBM_OFF) {
 		ret = samsung_oneplus_dsc_hbm_off(ctx);

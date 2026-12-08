@@ -1363,7 +1363,8 @@ void msm_dpu_unregister_fingerprint_panel(struct drm_connector *connector)
 		return;
 
 	if (kms->fingerprint_owner) {
-		kms->fingerprint_ops->set_hbm(kms->fingerprint_data, false);
+		kms->fingerprint_ops->set_hbm(kms->fingerprint_data,
+					     MSM_DPU_FINGERPRINT_NORMAL, false);
 		kms->fingerprint_ops->report_ready(kms->fingerprint_data, false);
 	}
 	kms->fingerprint_ready = false;

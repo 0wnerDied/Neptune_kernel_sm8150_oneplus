@@ -11,11 +11,18 @@ struct drm_connector;
 enum msm_dpu_fingerprint_request {
 	MSM_DPU_FINGERPRINT_DIM,
 	MSM_DPU_FINGERPRINT_PRESS,
+	MSM_DPU_FINGERPRINT_DIM_DOZE,
+	MSM_DPU_FINGERPRINT_AUTH_DONE,
+};
+
+enum msm_dpu_fingerprint_scene {
+	MSM_DPU_FINGERPRINT_NORMAL,
+	MSM_DPU_FINGERPRINT_DOZE,
 };
 
 struct msm_dpu_fingerprint_panel_ops {
-	int (*read_dim_alpha)(void *data);
-	int (*set_hbm)(void *data, bool enable);
+	int (*read_dim_alpha)(void *data, enum msm_dpu_fingerprint_scene scene);
+	int (*set_hbm)(void *data, enum msm_dpu_fingerprint_scene scene, bool enable);
 	void (*report_ready)(void *data, bool ready);
 };
 
