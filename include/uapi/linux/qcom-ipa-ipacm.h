@@ -59,8 +59,8 @@ struct ipa_ipacm_rule_attrib {
 	__u32 spi;
 	__u16 src_port;
 	__u16 dst_port;
-	__be32 metadata;
-	__be32 metadata_mask;
+	__u32 metadata;
+	__u32 metadata_mask;
 	__u8 src_mac_addr[ETH_ALEN];
 	__u8 src_mac_addr_mask[ETH_ALEN];
 	__u8 dst_mac_addr[ETH_ALEN];
