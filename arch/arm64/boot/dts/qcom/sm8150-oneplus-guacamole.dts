@@ -364,6 +364,7 @@
 
 		orientation = <1>;
 		rotation = <90>;
+		focus-actuator = <&s5k3m5_vcm>;
 
 		status = "okay";
 
@@ -376,6 +377,16 @@
 				remote-endpoint = <&csiphy0_ep>;
 			};
 		};
+	};
+
+	s5k3m5_vcm: camera-lens@74 {
+		compatible = "oneplus,guacamole-s5k3m5-vcm";
+		reg = <0x74>;
+		vddio-supply = <&vreg_l1c_1p8>;
+		vaf-supply = <&vreg_bob>;
+		enable-gpios = <&tlmm 35 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&s5k3m5_vaf>;
+		pinctrl-names = "default";
 	};
 };
 
@@ -406,6 +417,7 @@
 
 		orientation = <1>;
 		rotation = <90>;
+		focus-actuator = <&imx586_vcm>;
 		ois-controller = <&imx586_ois>;
 
 		status = "okay";
@@ -418,6 +430,16 @@
 				remote-endpoint = <&csiphy1_ep>;
 			};
 		};
+	};
+
+	imx586_vcm: camera-lens@2d {
+		compatible = "oneplus,guacamole-imx586-vcm";
+		reg = <0x2d>, <0x72>;
+		vddio-supply = <&vreg_l1c_1p8>;
+		vaf-supply = <&vreg_bob>;
+		enable-gpios = <&tlmm 25 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&imx586_vaf>;
+		pinctrl-names = "default";
 	};
 
 	imx586_ois: ois@3e {
@@ -503,6 +525,16 @@
 		vcc-supply = <&vreg_l1c_1p8>;
 	};
 
+	imx481_vcm: camera-lens@c {
+		compatible = "oneplus,guacamole-imx481-vcm";
+		reg = <0x0c>;
+		vddio-supply = <&vreg_l1c_1p8>;
+		vaf-supply = <&vreg_bob>;
+		enable-gpios = <&pm8150l_gpios 4 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&imx481_vaf>;
+		pinctrl-names = "default";
+	};
+
 	camera@1a {
 		compatible = "oneplus,guacamole-imx481", "sony,imx481";
 		reg = <0x1a>;
@@ -524,6 +556,7 @@
 
 		orientation = <1>;
 		rotation = <270>;
+		focus-actuator = <&imx481_vcm>;
 		nvmem = <&imx481_eeprom>;
 		nvmem-names = "module";
 
@@ -844,6 +877,14 @@
 		output-low;
 	};
 
+	imx481_vaf: imx481-vaf-state {
+		pins = "gpio4";
+		function = "normal";
+		power-source = <0>;
+		input-disable;
+		output-low;
+	};
+
 	imx586_pvdd: imx586-pvdd-state {
 		pins = "gpio1";
 		function = "normal";
@@ -1066,6 +1107,13 @@
 		bias-disable;
 	};
 
+	imx586_vaf: imx586-vaf-state {
+		pins = "gpio25";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 	s5k3m5_mclk: s5k3m5-mclk-state {
 		pins = "gpio13";
 		function = "cam_mclk";
@@ -1075,6 +1123,13 @@
 
 	s5k3m5_reset: s5k3m5-reset-state {
 		pins = "gpio28";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	s5k3m5_vaf: s5k3m5-vaf-state {
+		pins = "gpio35";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
