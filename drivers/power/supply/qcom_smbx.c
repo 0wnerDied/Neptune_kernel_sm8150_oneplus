@@ -29,6 +29,7 @@
 #include <linux/types.h>
 #include <linux/usb/gadget.h>
 #include <linux/usb/role.h>
+#include <linux/usb/tcpm.h>
 #include <linux/workqueue.h>
 #include <soc/qcom/qcom-spmi-pmic.h>
 
@@ -383,6 +384,9 @@
 #define SMB5_DASH_RESTORE_DELAY_MS			100
 #define SMB5_DASH_RESTORE_RETRIES			4
 #define SMB5_USB_DEFAULT_VOLTAGE_UV			5000000
+#define SMB5_PD_FIXED_MAX_MA				3000
+#define SMB5_PD_RESTORE_DELAY_MS				100
+#define SMB5_PD_RESTORE_RETRIES				4
 /* The voltage on the SMB5 USBIN current-sense channel is 0.2 V/A. */
 #define SMB5_USBIN_UV_TO_UA				5
 #define SMB5_MID_VALID_MIN_UV				1000000
@@ -454,6 +458,28 @@ struct smb5_dash_icl {
 	bool source_changed;
 };
 
+static const struct smb_init_register smb5_pd_icl_mode[] = {
+	{ USBIN_ICL_OPTIONS, USBIN_MODE_CHG_BIT, USBIN_MODE_CHG_BIT },
+	{ SMB5_CMD_ICL_OVERRIDE, SMB5_CMD_ICL_OVERRIDE_BIT, 0 },
+	{ USBIN_LOAD_CFG, ICL_OVERRIDE_AFTER_APSD_BIT, ICL_OVERRIDE_AFTER_APSD_BIT },
+};
+
+enum smb5_pd_icl_state {
+	SMB5_PD_ICL_IDLE,
+	SMB5_PD_ICL_RESTORE,
+	SMB5_PD_ICL_ACTIVE,
+};
+
+struct smb5_pd_icl {
+	struct delayed_work restore_work;
+	enum smb5_pd_icl_state state;
+	unsigned int previous;
+	unsigned int retries;
+	u8 mode[ARRAY_SIZE(smb5_pd_icl_mode)];
+	bool input_suspended;
+	bool forced_suspend;
+};
+
 /**
  * struct smb_chip - smb chip structure
  * @dev:		Device reference for power_supply
@@ -476,6 +502,7 @@ struct smb5_dash_icl {
  * @data_controller:	USB controller attached to the same physical port
  * @pd_supply:		USB Type-C supply for the same port
  * @dash_icl:		Temporary SMB5 input limit owned by Dash
+ * @pd_icl:		USB PD input limit serialized by the Dash ICL lock
  */
 struct smb_chip {
 	struct device *dev;
@@ -501,10 +528,12 @@ struct smb_chip {
 	struct fwnode_handle *data_controller;
 	struct power_supply *pd_supply;
 	struct smb5_dash_icl dash_icl;
+	struct smb5_pd_icl pd_icl;
 };
 
 static void smb5_dash_input_changed(struct smb_chip *chip, bool cable_edge);
 static int smb5_get_battery_health(struct smb_chip *chip, int *val);
+static void smb5_pd_input_changed(struct smb_chip *chip);
 
 static DEFINE_MUTEX(smb5_boot_lock);
 static struct smb_chip *smb5_boot_chip;
@@ -906,8 +935,10 @@ static irqreturn_t smb_handle_supply_change(int irq, void *data)
 {
 	struct smb_chip *chip = data;
 
-	if (chip->match->monitor_input)
+	if (chip->match->monitor_input) {
+		smb5_pd_input_changed(chip);
 		smb5_dash_input_changed(chip, irq == chip->cable_irq);
+	}
 	power_supply_changed(chip->chg_psy);
 
 	return IRQ_HANDLED;
@@ -1200,6 +1231,11 @@ static int smb5_get_usb_type(struct smb_chip *chip, int *val)
 	if (ret || !present)
 		return ret;
 
+	if (READ_ONCE(chip->pd_icl.state) == SMB5_PD_ICL_ACTIVE) {
+		*val = POWER_SUPPLY_USB_TYPE_PD;
+		return 0;
+	}
+
 	ret = smb_read_apsd_result(chip, &stat);
 	if (ret)
 		return ret == -EAGAIN ? 0 : ret;
@@ -1259,12 +1295,216 @@ static const struct power_supply_desc smb5_usb_desc = {
 	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_SDP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_PD) |
 		     BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
 	.properties = smb5_usb_properties,
 	.num_properties = ARRAY_SIZE(smb5_usb_properties),
 	.get_property = smb5_get_usb_property,
 	.external_power_changed = power_supply_changed,
 };
+
+static int smb5_pd_write_icl(struct smb_chip *chip, unsigned int value)
+{
+	unsigned int actual;
+	int ret;
+
+	ret = regmap_update_bits(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
+				 USBIN_CURRENT_LIMIT_MASK, value);
+	if (ret)
+		return ret;
+
+	ret = smb5_read_icl_config(chip, &actual);
+	return ret ?: (actual == value ? 0 : -EIO);
+}
+
+static int smb5_pd_suspend_input(struct smb_chip *chip, bool suspend)
+{
+	const unsigned int addr = chip->base + USBIN_CMD_IL;
+	unsigned int value;
+	int ret, present;
+
+	ret = regmap_update_bits(chip->regmap, addr, USBIN_SUSPEND_BIT,
+				 suspend ? USBIN_SUSPEND_BIT : 0);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(chip->regmap, addr, &value);
+	if (ret || !!(value & USBIN_SUSPEND_BIT) != suspend)
+		return ret ?: -EIO;
+	if (!suspend)
+		return 0;
+
+	ret = smb5_get_usb_present(chip, &present);
+	if (ret || !present)
+		return ret;
+
+	return regmap_read_poll_timeout(chip->regmap, chip->base + SMB5_POWER_PATH_STATUS,
+				       value, value & P_PATH_USBIN_SUSPEND_STS_BIT, 100, 10000);
+}
+
+static int smb5_pd_restore_icl(struct smb_chip *chip)
+{
+	struct smb5_pd_icl *pd = &chip->pd_icl;
+	const struct smb_init_register *reg;
+	union power_supply_propval active;
+	unsigned int fallback = SDP_CURRENT_UA;
+	bool inactive;
+	int ret, err, present, type, i;
+
+	if (pd->state == SMB5_PD_ICL_IDLE)
+		return 0;
+
+	WRITE_ONCE(pd->state, SMB5_PD_ICL_RESTORE);
+	inactive = !power_supply_get_property_direct(chip->pd_supply,
+						      POWER_SUPPLY_PROP_PD_ACTIVE, &active) &&
+		   active.intval == POWER_SUPPLY_PD_INACTIVE;
+	if (inactive && !smb5_get_usb_present(chip, &present) && present &&
+	    !smb5_get_usb_type(chip, &type)) {
+		if (type == POWER_SUPPLY_USB_TYPE_CDP)
+			fallback = CDP_CURRENT_UA;
+		else if (type == POWER_SUPPLY_USB_TYPE_DCP)
+			fallback = DCP_CURRENT_UA;
+	}
+
+	ret = smb5_pd_write_icl(chip, min(pd->previous, fallback / SMB5_ICL_STEP_UA));
+	if (ret)
+		goto suspend;
+
+	for (i = ARRAY_SIZE(smb5_pd_icl_mode) - 1; i >= 0; i--) {
+		reg = &smb5_pd_icl_mode[i];
+		err = regmap_update_bits(chip->regmap, chip->base + reg->addr,
+					 reg->mask, pd->mode[i]);
+		ret = ret ?: err;
+	}
+	if (ret)
+		goto suspend;
+	if (pd->forced_suspend) {
+		ret = smb5_pd_suspend_input(chip, pd->input_suspended);
+		if (ret)
+			goto suspend;
+		pd->forced_suspend = false;
+	}
+
+	pd->retries = 0;
+	if (inactive)
+		WRITE_ONCE(pd->state, SMB5_PD_ICL_IDLE);
+
+	return 0;
+
+suspend:
+	pd->forced_suspend = true;
+	err = smb5_pd_suspend_input(chip, true);
+	if (err)
+		dev_err_ratelimited(chip->dev, "Failed to suspend USB input: %d\n", err);
+	if (pd->retries < SMB5_PD_RESTORE_RETRIES) {
+		pd->retries++;
+		mod_delayed_work(system_percpu_wq, &pd->restore_work,
+				 msecs_to_jiffies(SMB5_PD_RESTORE_DELAY_MS));
+	}
+	return ret;
+}
+
+static void smb5_pd_restore_work(struct work_struct *work)
+{
+	struct smb5_pd_icl *pd = container_of(to_delayed_work(work),
+					     struct smb5_pd_icl, restore_work);
+	struct smb_chip *chip = container_of(pd, struct smb_chip, pd_icl);
+
+	guard(mutex)(&chip->dash_icl.lock);
+	if (pd->state == SMB5_PD_ICL_RESTORE)
+		smb5_pd_restore_icl(chip);
+}
+
+static void smb5_pd_input_changed(struct smb_chip *chip)
+{
+	int present;
+
+	guard(mutex)(&chip->dash_icl.lock);
+	if (chip->pd_icl.state == SMB5_PD_ICL_RESTORE ||
+	    (chip->pd_icl.state == SMB5_PD_ICL_ACTIVE &&
+	     (smb5_get_usb_present(chip, &present) || !present)))
+		smb5_pd_restore_icl(chip);
+}
+
+static int smb5_set_pd_contract(void *data, u32 mv, u32 ma)
+{
+	struct smb_chip *chip = data;
+	struct smb5_pd_icl *pd = &chip->pd_icl;
+	const struct smb_init_register *reg;
+	unsigned int i, value, raw, startup;
+	int ret, present, uv;
+
+	guard(mutex)(&chip->dash_icl.lock);
+	if (!mv && !ma) {
+		ret = smb5_pd_restore_icl(chip);
+		power_supply_changed(chip->chg_psy);
+		return ret;
+	}
+	if (mv != SMB5_USB_DEFAULT_VOLTAGE_UV / 1000 ||
+	    ma < SMB5_ICL_STEP_UA / 1000 || ma > SMB5_PD_FIXED_MAX_MA)
+		return -ERANGE;
+	if (chip->dash_icl.owner || chip->dash_icl.charge_steps)
+		return -EBUSY;
+
+	ret = smb5_get_usb_present(chip, &present);
+	if (ret || !present)
+		return ret ?: -ENOLINK;
+	ret = smb5_get_usb_voltage(chip, &uv);
+	if (ret || uv <= SMB5_DASH_UVP_UV || uv > SMB5_DASH_OVP_UV)
+		return ret ?: -ERANGE;
+
+	if (pd->state == SMB5_PD_ICL_RESTORE) {
+		ret = smb5_pd_restore_icl(chip);
+		if (ret)
+			return ret;
+	}
+
+	if (pd->state == SMB5_PD_ICL_IDLE) {
+		for (i = 0; i < ARRAY_SIZE(smb5_pd_icl_mode); i++) {
+			reg = &smb5_pd_icl_mode[i];
+			ret = regmap_read(chip->regmap, chip->base + reg->addr, &value);
+			if (ret)
+				return ret;
+			pd->mode[i] = value & reg->mask;
+		}
+		ret = smb5_read_icl_config(chip, &pd->previous);
+		if (ret)
+			return ret;
+		ret = regmap_read(chip->regmap, chip->base + USBIN_CMD_IL, &value);
+		if (ret)
+			return ret;
+		pd->input_suspended = !!(value & USBIN_SUSPEND_BIT);
+
+		/* TCPM owns subsequent input changes after Dash releases the mux. */
+		chip->dash_icl.restore_pending = false;
+		WRITE_ONCE(pd->state, SMB5_PD_ICL_RESTORE);
+	}
+
+	raw = ma / (SMB5_ICL_STEP_UA / 1000);
+	startup = min3(pd->previous, raw, SDP_CURRENT_UA / SMB5_ICL_STEP_UA);
+	ret = smb5_pd_write_icl(chip, startup);
+	if (ret)
+		goto restore;
+
+	for (i = 0; i < ARRAY_SIZE(smb5_pd_icl_mode); i++) {
+		reg = &smb5_pd_icl_mode[i];
+		ret = regmap_update_bits(chip->regmap, chip->base + reg->addr,
+					 reg->mask, reg->val);
+		if (ret)
+			goto restore;
+	}
+	ret = smb5_pd_write_icl(chip, raw);
+	if (ret)
+		goto restore;
+
+	WRITE_ONCE(pd->state, SMB5_PD_ICL_ACTIVE);
+	power_supply_changed(chip->chg_psy);
+	return 0;
+
+restore:
+	smb5_pd_restore_icl(chip);
+	return ret;
+}
 
 static int smb5_dash_hc_mode(struct smb_chip *chip)
 {
@@ -1521,7 +1761,8 @@ int qcom_smb5_hold_dash_input(struct power_supply *psy, struct device *owner)
 	limit = &chip->dash_icl;
 
 	guard(mutex)(&chip->dash_icl.lock);
-	if (limit->owner || limit->charge_steps)
+	if (limit->owner || limit->charge_steps ||
+	    chip->pd_icl.state != SMB5_PD_ICL_IDLE)
 		return -EBUSY;
 	smb5_try_restore_dash_icl(chip);
 	if (limit->restore_pending)
@@ -2242,6 +2483,7 @@ static int smb5_battery_changed(struct notifier_block *notifier,
 	if (event != PSY_EVENT_PROP_CHANGED)
 		return NOTIFY_DONE;
 	if (data == chip->pd_supply) {
+		smb5_pd_input_changed(chip);
 		smb5_dash_input_changed(chip, false);
 		return NOTIFY_OK;
 	}
@@ -2359,6 +2601,11 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 	if (ret)
 		return ret;
 
+	ret = devm_delayed_work_autocancel(chip->dev, &chip->pd_icl.restore_work,
+					   smb5_pd_restore_work);
+	if (ret)
+		return ret;
+
 	ret = smb_init_irq(chip, &chip->cable_irq, "usb-plugin", smb_handle_supply_change);
 	if (ret)
 		return ret;
@@ -2381,6 +2628,15 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 	ret = devm_pm_set_wake_irq(chip->dev, chip->cable_irq);
 	if (ret)
 		return ret;
+
+	if (pd_supply && of_machine_is_compatible("oneplus,guacamole")) {
+		ret = devm_tcpm_register_sink_contract(chip->dev, pd_supply,
+						       smb5_set_pd_contract, chip);
+		if (ret)
+			return dev_err_probe(chip->dev, ret,
+					     "Failed to attach the USB PD input controller\n");
+	}
+
 	return smb5_register_boot_provider(chip);
 }
 

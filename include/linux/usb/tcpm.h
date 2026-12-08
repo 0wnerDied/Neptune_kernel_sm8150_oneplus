@@ -7,6 +7,7 @@
 #define __LINUX_USB_TCPM_H
 
 #include <linux/bitops.h>
+#include <linux/errno.h>
 #include <linux/usb/typec.h>
 #include "pd.h"
 
@@ -175,6 +176,23 @@ struct tcpc_dev {
 };
 
 struct tcpm_port;
+struct power_supply;
+
+typedef int (*tcpm_sink_contract_fn)(void *data, u32 mv, u32 ma);
+
+#if IS_REACHABLE(CONFIG_TYPEC_TCPM)
+int devm_tcpm_register_sink_contract(struct device *dev,
+				     struct power_supply *supplier,
+				     tcpm_sink_contract_fn set, void *data);
+#else
+static inline int devm_tcpm_register_sink_contract(struct device *dev,
+						   struct power_supply *supplier,
+						   tcpm_sink_contract_fn set,
+						   void *data)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc);
 void tcpm_unregister_port(struct tcpm_port *port);
