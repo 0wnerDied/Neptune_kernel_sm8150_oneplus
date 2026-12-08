@@ -26,6 +26,7 @@
 #include <linux/slab.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
+#include <linux/remoteproc/qcom_rproc.h>
 #include <linux/interrupt.h>
 #include <linux/sched.h>
 #include <linux/delay.h>
@@ -40,11 +41,8 @@
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/socinfo.h>
 #include <linux/sysfs.h>
-#include <soc/qcom/memory_dump.h>
+#include <linux/vmalloc.h>
 #include <soc/qcom/icnss.h>
-#include <soc/qcom/subsystem_notif.h>
-#include <soc/qcom/subsystem_restart.h>
-#include <soc/qcom/ramdump.h>
 #include "icnss_private.h"
 #include "icnss_qmi.h"
 
@@ -56,7 +54,7 @@
 #define ICNSS_QUIRKS_DEFAULT		BIT(FW_REJUVENATE_ENABLE)
 #define ICNSS_MAX_PROBE_CNT		2
 
-#define SUBSYS_INTERNAL_MODEM_NAME	"modem"
+#define ICNSS_MODEM_SSR_NAME		"mpss"
 
 #define PROBE_TIMEOUT			15000
 #define FW_READY_TIMEOUT		50000
@@ -1273,12 +1271,37 @@ static void icnss_driver_event_work(struct work_struct *work)
 
 static int icnss_msa0_ramdump(struct icnss_priv *priv)
 {
-	struct ramdump_segment segment;
+	void *snapshot;
+	int ret;
 
-	memset(&segment, 0, sizeof(segment));
-	segment.v_address = priv->msa_va;
-	segment.size = priv->msa_mem_size;
-	return do_ramdump(priv->msa0_dump_dev, &segment, 1);
+	if (!priv->msa0_dump || !icnss_dump_requested(priv->msa0_dump) ||
+	    !test_bit(ICNSS_MSA0_ASSIGNED, &priv->state))
+		return 0;
+
+	snapshot = kvmalloc(priv->msa_mem_size, GFP_KERNEL);
+	if (!snapshot)
+		return -ENOMEM;
+
+	ret = icnss_assign_msa_perm_all(priv, ICNSS_MSA_PERM_HLOS_ALL);
+	if (ret)
+		goto free_snapshot;
+
+	memcpy(snapshot, priv->msa_va, priv->msa_mem_size);
+	ret = icnss_assign_msa_perm_all(priv, ICNSS_MSA_PERM_WLAN_HW_RW);
+	if (ret) {
+		clear_bit(ICNSS_MSA0_ASSIGNED, &priv->state);
+		goto free_snapshot;
+	}
+
+	ret = icnss_dump_submit(priv->msa0_dump, snapshot, priv->msa_mem_size);
+	if (ret)
+		goto free_snapshot;
+
+	return 0;
+
+free_snapshot:
+	kvfree(snapshot);
+	return ret;
 }
 
 static int icnss_modem_notifier_nb(struct notifier_block *nb,
@@ -1286,7 +1309,7 @@ static int icnss_modem_notifier_nb(struct notifier_block *nb,
 				  void *data)
 {
 	struct icnss_event_pd_service_down_data *event_data;
-	struct notif_data *notif = data;
+	const struct qcom_ssr_notify_data *notif = data;
 	struct icnss_priv *priv = container_of(nb, struct icnss_priv,
 					       modem_ssr_nb);
 	struct icnss_uevent_fw_down_data fw_down_data;
@@ -1294,36 +1317,27 @@ static int icnss_modem_notifier_nb(struct notifier_block *nb,
 
 	icnss_pr_vdbg("Modem-Notify: event %lu\n", code);
 
-	if (code == SUBSYS_AFTER_SHUTDOWN &&
-	    notif->crashed == CRASH_STATUS_ERR_FATAL) {
-		ret = icnss_assign_msa_perm_all(priv,
-						ICNSS_MSA_PERM_HLOS_ALL);
-		if (!ret) {
-			icnss_pr_info("Collecting msa0 segment dump\n");
-			icnss_msa0_ramdump(priv);
-			icnss_assign_msa_perm_all(priv,
-						  ICNSS_MSA_PERM_WLAN_HW_RW);
-		} else {
-			icnss_pr_err("Not able to Collect msa0 segment dump, Apps permissions not assigned %d\n",
-				     ret);
+	if (code == QCOM_SSR_AFTER_SHUTDOWN) {
+		if (test_and_clear_bit(ICNSS_MODEM_FATAL, &priv->state)) {
+			ret = icnss_msa0_ramdump(priv);
+			if (ret)
+				icnss_pr_err("Failed to collect MSA0 dump: %d\n", ret);
 		}
 		clear_bit(ICNSS_MODEM_SHUTDOWN, &priv->state);
 		return NOTIFY_OK;
 	}
 
-	if (code == SUBSYS_AFTER_SHUTDOWN)
-		clear_bit(ICNSS_MODEM_SHUTDOWN, &priv->state);
-
-	if (code != SUBSYS_BEFORE_SHUTDOWN)
+	if (code != QCOM_SSR_BEFORE_SHUTDOWN)
 		return NOTIFY_OK;
 
 	set_bit(ICNSS_MODEM_SHUTDOWN, &priv->state);
-	if (notif->crashed)
-		set_bit(ICNSS_MODEM_CRASHED, &priv->state);
+	assign_bit(ICNSS_MODEM_CRASHED, &priv->state, notif->crashed);
+	assign_bit(ICNSS_MODEM_FATAL, &priv->state,
+		   notif->crashed && notif->crash_type == RPROC_FATAL_ERROR);
 	/* Make the modem crash flag visible before PDR classifies the event. */
 	smp_store_release(&priv->is_ssr, true);
 
-	if (code == SUBSYS_BEFORE_SHUTDOWN && !notif->crashed &&
+	if (!notif->crashed &&
 	    atomic_read(&priv->is_shutdown)) {
 		atomic_set(&priv->is_shutdown, false);
 		if (!test_bit(ICNSS_PD_RESTART, &priv->state) &&
@@ -1332,14 +1346,14 @@ static int icnss_modem_notifier_nb(struct notifier_block *nb,
 		}
 	}
 
-	if (code == SUBSYS_BEFORE_SHUTDOWN && !notif->crashed &&
+	if (!notif->crashed &&
 	    test_bit(ICNSS_BLOCK_SHUTDOWN, &priv->state)) {
 		if (!wait_for_completion_timeout(&priv->unblock_shutdown,
 				msecs_to_jiffies(PROBE_TIMEOUT)))
 			icnss_pr_err("modem block shutdown timeout\n");
 	}
 
-	if (code == SUBSYS_BEFORE_SHUTDOWN && !notif->crashed) {
+	if (!notif->crashed) {
 		ret = wlfw_send_modem_shutdown_msg(priv);
 		if (ret < 0)
 			icnss_pr_err("Fail to send modem shutdown Indication %d\n",
@@ -1393,34 +1407,26 @@ static int icnss_modem_notifier_nb(struct notifier_block *nb,
 
 static int icnss_modem_ssr_register_notifier(struct icnss_priv *priv)
 {
-	int ret = 0;
+	void *handle;
 
 	priv->modem_ssr_nb.notifier_call = icnss_modem_notifier_nb;
+	handle = qcom_register_ssr_notifier(ICNSS_MODEM_SSR_NAME,
+					   &priv->modem_ssr_nb);
+	if (IS_ERR_OR_NULL(handle))
+		return handle ? PTR_ERR(handle) : -ENODEV;
 
-	priv->modem_notify_handler =
-		subsys_notif_register_notifier(SUBSYS_INTERNAL_MODEM_NAME,
-					       &priv->modem_ssr_nb);
-
-	if (IS_ERR(priv->modem_notify_handler)) {
-		ret = PTR_ERR(priv->modem_notify_handler);
-		icnss_pr_err("Modem register notifier failed: %d\n", ret);
-	}
-
+	priv->modem_notify_handler = handle;
 	set_bit(ICNSS_SSR_REGISTERED, &priv->state);
-
-	return ret;
+	return 0;
 }
 
-static int icnss_modem_ssr_unregister_notifier(struct icnss_priv *priv)
+static void icnss_modem_ssr_unregister_notifier(struct icnss_priv *priv)
 {
 	if (!test_and_clear_bit(ICNSS_SSR_REGISTERED, &priv->state))
-		return 0;
+		return;
 
-	subsys_notif_unregister_notifier(priv->modem_notify_handler,
-					 &priv->modem_ssr_nb);
+	qcom_unregister_ssr_notifier(priv->modem_notify_handler, &priv->modem_ssr_nb);
 	priv->modem_notify_handler = NULL;
-
-	return 0;
 }
 
 static void icnss_pdr_notify_status(int state, char *path, void *data)
@@ -1507,15 +1513,19 @@ static int icnss_enable_recovery(struct icnss_priv *priv)
 		goto enable_pdr;
 	}
 
-	priv->msa0_dump_dev = create_ramdump_device("wcss_msa0",
-						    &priv->pdev->dev);
-	if (!priv->msa0_dump_dev)
-		return -ENOMEM;
+	priv->msa0_dump = icnss_dump_register(&priv->pdev->dev);
+	if (IS_ERR(priv->msa0_dump)) {
+		icnss_pr_warn("Could not register MSA0 dump device: %ld\n",
+			      PTR_ERR(priv->msa0_dump));
+		priv->msa0_dump = NULL;
+	}
 
-	icnss_modem_ssr_register_notifier(priv);
+	ret = icnss_modem_ssr_register_notifier(priv);
+	if (ret)
+		icnss_pr_err("Could not register modem SSR notifier: %d\n", ret);
 	if (test_bit(SSR_ONLY, &quirks)) {
 		icnss_pr_dbg("PDR disabled through module parameter\n");
-		return 0;
+		return ret;
 	}
 
 enable_pdr:
@@ -1735,7 +1745,7 @@ int icnss_get_soc_info(struct device *dev, struct icnss_soc_info *info)
 	info->fw_version = penv->fw_version_info.fw_version;
 	fw_build_timestamp = penv->fw_version_info.fw_build_timestamp;
 	fw_build_timestamp[WLFW_MAX_TIMESTAMP_LEN] = '\0';
-	strlcpy(info->fw_build_timestamp,
+	strscpy(info->fw_build_timestamp,
 		penv->fw_version_info.fw_build_timestamp,
 		WLFW_MAX_TIMESTAMP_LEN + 1);
 
@@ -2126,6 +2136,16 @@ out:
 	return ret;
 }
 
+static void icnss_allow_recursive_recovery(struct device *dev)
+{
+	struct icnss_priv *priv = dev_get_drvdata(dev);
+
+	priv->allow_recursive_recovery = true;
+
+	icnss_pr_info("Recursive recovery allowed for WLAN\n");
+}
+
+#ifdef CONFIG_ICNSS_DEBUG
 static int icnss_fw_debug_show(struct seq_file *s, void *data)
 {
 	struct icnss_priv *priv = s->private;
@@ -2241,15 +2261,6 @@ out:
 	return ret;
 }
 
-static void icnss_allow_recursive_recovery(struct device *dev)
-{
-	struct icnss_priv *priv = dev_get_drvdata(dev);
-
-	priv->allow_recursive_recovery = true;
-
-	icnss_pr_info("Recursive recovery allowed for WLAN\n");
-}
-
 static void icnss_disallow_recursive_recovery(struct device *dev)
 {
 	struct icnss_priv *priv = dev_get_drvdata(dev);
@@ -2342,6 +2353,8 @@ static const struct file_operations icnss_fw_debug_fops = {
 	.llseek		= seq_lseek,
 };
 
+#endif
+
 static ssize_t icnss_stats_write(struct file *fp, const char __user *buf,
 				    size_t count, loff_t *off)
 {
@@ -2403,6 +2416,12 @@ static int icnss_stats_show_state(struct seq_file *s, struct icnss_priv *priv)
 		case ICNSS_PDR_REGISTERED:
 			seq_puts(s, "PDR REGISTERED");
 			continue;
+		case ICNSS_PDR_ONLINE:
+			seq_puts(s, "PDR ONLINE");
+			continue;
+		case ICNSS_PDR_STOPPING:
+			seq_puts(s, "PDR STOPPING");
+			continue;
 		case ICNSS_PD_RESTART:
 			seq_puts(s, "PD RESTART");
 			continue;
@@ -2438,6 +2457,9 @@ static int icnss_stats_show_state(struct seq_file *s, struct icnss_priv *priv)
 			continue;
 		case ICNSS_MODEM_CRASHED:
 			seq_puts(s, "MODEM CRASHED");
+			continue;
+		case ICNSS_MODEM_FATAL:
+			seq_puts(s, "MODEM FATAL");
 			continue;
 		case ICNSS_MODEM_SHUTDOWN:
 			seq_puts(s, "MODEM SHUTDOWN");
@@ -2602,6 +2624,7 @@ static const struct file_operations icnss_stats_fops = {
 	.llseek		= seq_lseek,
 };
 
+#ifdef CONFIG_ICNSS_DEBUG
 static int icnss_regwrite_show(struct seq_file *s, void *data)
 {
 	struct icnss_priv *priv = s->private;
@@ -2814,7 +2837,6 @@ static const struct file_operations icnss_regread_fops = {
 	.llseek         = seq_lseek,
 };
 
-#ifdef CONFIG_ICNSS_DEBUG
 static int icnss_debugfs_create(struct icnss_priv *priv)
 {
 	int ret = 0;
@@ -3071,7 +3093,7 @@ out:
 	return ret;
 }
 
-static int icnss_remove(struct platform_device *pdev)
+static void icnss_remove(struct platform_device *pdev)
 {
 	icnss_pr_info("Removing driver: state: 0x%lx\n", penv->state);
 
@@ -3083,7 +3105,8 @@ static int icnss_remove(struct platform_device *pdev)
 
 	icnss_modem_ssr_unregister_notifier(penv);
 
-	destroy_ramdump_device(penv->msa0_dump_dev);
+	if (penv->msa0_dump)
+		icnss_dump_unregister(penv->msa0_dump);
 
 	set_bit(ICNSS_PDR_STOPPING, &penv->state);
 	clear_bit(ICNSS_PDR_ONLINE, &penv->state);
@@ -3103,8 +3126,6 @@ static int icnss_remove(struct platform_device *pdev)
 	clear_bit(ICNSS_MSA0_ASSIGNED, &penv->state);
 
 	dev_set_drvdata(&pdev->dev, NULL);
-
-	return 0;
 }
 
 #ifdef CONFIG_PM_SLEEP
@@ -3253,4 +3274,4 @@ static struct platform_driver icnss_driver = {
 module_platform_driver(icnss_driver);
 
 MODULE_LICENSE("GPL v2");
-MODULE_DESCRIPTION(DEVICE "iCNSS CORE platform driver");
+MODULE_DESCRIPTION("Qualcomm SM8150 integrated WLAN platform driver");
