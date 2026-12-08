@@ -38,6 +38,8 @@ source "drivers/staging/media/Kconfig"
 
 source "drivers/staging/android/Kconfig"
 
+source "drivers/staging/qcacld-3.0/Kconfig"
+
 source "drivers/staging/fbtft/Kconfig"
 
 source "drivers/staging/most/Kconfig"
