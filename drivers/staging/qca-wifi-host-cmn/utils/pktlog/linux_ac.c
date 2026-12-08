@@ -31,6 +31,7 @@
 #include <linux/module.h>
 #include <linux/vmalloc.h>
 #include <linux/proc_fs.h>
+#include <linux/sysctl.h>
 #include <pktlog_ac_i.h>
 #include <pktlog_ac_fmt.h>
 #include "i_host_diag_core_log.h"
@@ -48,22 +49,7 @@
 
 /* Permissions for creating proc entries */
 #define PKTLOG_PROC_PERM        0444
-#define PKTLOG_PROCSYS_DIR_PERM 0555
 #define PKTLOG_PROCSYS_PERM     0644
-
-#ifndef __MOD_INC_USE_COUNT
-#define PKTLOG_MOD_INC_USE_COUNT	do {			\
-	if (!try_module_get(THIS_MODULE)) {			\
-		qdf_nofl_info("try_module_get failed");	\
-	} } while (0)
-
-#define PKTLOG_MOD_DEC_USE_COUNT        module_put(THIS_MODULE)
-#else
-#define PKTLOG_MOD_INC_USE_COUNT        MOD_INC_USE_COUNT
-#define PKTLOG_MOD_DEC_USE_COUNT        MOD_DEC_USE_COUNT
-#endif
-
-static struct ath_pktlog_info *g_pktlog_info;
 
 static struct proc_dir_entry *g_pktlog_pde;
 
@@ -73,13 +59,14 @@ static int pktlog_attach(struct hif_opaque_softc *scn);
 static void pktlog_detach(struct hif_opaque_softc *scn);
 static int pktlog_open(struct inode *i, struct file *f);
 static int pktlog_release(struct inode *i, struct file *f);
-static ssize_t pktlog_read(struct file *file, char *buf, size_t nbytes,
+static ssize_t pktlog_read(struct file *file, char __user *buf, size_t nbytes,
 			   loff_t *ppos);
 
-static struct file_operations pktlog_fops = {
-	open:  pktlog_open,
-	release:pktlog_release,
-	read : pktlog_read,
+static const struct proc_ops pktlog_proc_ops = {
+	.proc_open = pktlog_open,
+	.proc_release = pktlog_release,
+	.proc_read = pktlog_read,
+	.proc_lseek = default_llseek,
 };
 
 void pktlog_disable_adapter_logging(struct hif_opaque_softc *scn)
@@ -186,316 +173,190 @@ static void pktlog_cleanup(struct ath_pktlog_info *pl_info)
 	mutex_destroy(&pl_info->pktlog_mutex);
 }
 
-/* sysctl procfs handler to enable pktlog */
-static int
-qdf_sysctl_decl(ath_sysctl_pktlog_enable, ctl, write, filp, buffer, lenp, ppos)
+static int ath_sysctl_pktlog_enable(const struct ctl_table *ctl, int write,
+				    void *buffer, size_t *lenp, loff_t *ppos)
 {
-	int ret, enable;
-	ol_ath_generic_softc_handle scn;
+	struct hif_opaque_softc *scn = ctl->extra1;
+	int enable, ret;
+	const struct ctl_table table = {
+		.procname = ctl->procname,
+		.data = &enable,
+		.maxlen = sizeof(enable),
+	};
 	struct pktlog_dev_t *pl_dev;
 
-	mutex_lock(&proc_mutex);
-	scn = (ol_ath_generic_softc_handle) ctl->extra1;
-
-	if (!scn) {
-		mutex_unlock(&proc_mutex);
-		qdf_nofl_info("%s: Invalid scn context", __func__);
-		ASSERT(0);
+	if (!scn)
 		return -EINVAL;
-	}
 
+	guard(mutex)(&proc_mutex);
 	pl_dev = get_pktlog_handle();
-
-	if (!pl_dev) {
-		mutex_unlock(&proc_mutex);
-		qdf_nofl_info("%s: Invalid pktlog context", __func__);
-		ASSERT(0);
+	if (!pl_dev || !pl_dev->pl_info)
 		return -ENODEV;
-	}
 
-	ctl->data = &enable;
-	ctl->maxlen = sizeof(enable);
+	enable = READ_ONCE(pl_dev->pl_info->log_state);
 
-	if (write) {
-		ret = QDF_SYSCTL_PROC_DOINTVEC(ctl, write, filp, buffer,
-					       lenp, ppos);
-		if (ret == 0) {
-			ret = pl_dev->pl_funcs->pktlog_enable(
-					(struct hif_opaque_softc *)scn, enable,
-					cds_is_packet_log_enabled(), 0, 1);
-		}
-		else
-			QDF_TRACE(QDF_MODULE_ID_SYS, QDF_TRACE_LEVEL_DEBUG,
-				  "Line:%d %s:proc_dointvec failed reason %d",
-				   __LINE__, __func__, ret);
-	} else {
-		ret = QDF_SYSCTL_PROC_DOINTVEC(ctl, write, filp, buffer,
-					       lenp, ppos);
-		if (ret)
-			QDF_TRACE(QDF_MODULE_ID_SYS, QDF_TRACE_LEVEL_DEBUG,
-				  "Line:%d %s:proc_dointvec failed reason %d",
-				   __LINE__, __func__, ret);
-	}
-
-	ctl->data = NULL;
-	ctl->maxlen = 0;
-	mutex_unlock(&proc_mutex);
+	ret = proc_dointvec(&table, write, buffer, lenp, ppos);
+	if (!ret && write && *lenp)
+		ret = pl_dev->pl_funcs->pktlog_enable(scn, enable,
+						     cds_is_packet_log_enabled(),
+						     0, 1);
 
 	return ret;
 }
 
-static int get_pktlog_bufsize(struct pktlog_dev_t *pl_dev)
+static int ath_sysctl_pktlog_size(const struct ctl_table *ctl, int write,
+				  void *buffer, size_t *lenp, loff_t *ppos)
 {
-	return pl_dev->pl_info->buf_size;
-}
-
-/* sysctl procfs handler to set/get pktlog size */
-static int
-qdf_sysctl_decl(ath_sysctl_pktlog_size, ctl, write, filp, buffer, lenp, ppos)
-{
-	int ret, size;
-	ol_ath_generic_softc_handle scn;
+	struct hif_opaque_softc *scn = ctl->extra1;
+	int size, ret;
+	const struct ctl_table table = {
+		.procname = ctl->procname,
+		.data = &size,
+		.maxlen = sizeof(size),
+	};
 	struct pktlog_dev_t *pl_dev;
 
-	mutex_lock(&proc_mutex);
-	scn = (ol_ath_generic_softc_handle) ctl->extra1;
-
-	if (!scn) {
-		mutex_unlock(&proc_mutex);
-		qdf_nofl_info("%s: Invalid scn context", __func__);
-		ASSERT(0);
+	if (!scn)
 		return -EINVAL;
-	}
 
+	guard(mutex)(&proc_mutex);
 	pl_dev = get_pktlog_handle();
-
-	if (!pl_dev) {
-		mutex_unlock(&proc_mutex);
-		qdf_nofl_info("%s: Invalid pktlog handle", __func__);
-		ASSERT(0);
+	if (!pl_dev || !pl_dev->pl_info)
 		return -ENODEV;
-	}
 
-	ctl->data = &size;
-	ctl->maxlen = sizeof(size);
+	size = READ_ONCE(pl_dev->pl_info->buf_size);
 
-	if (write) {
-		ret = QDF_SYSCTL_PROC_DOINTVEC(ctl, write, filp, buffer,
-					       lenp, ppos);
-		if (ret == 0)
-			ret = pl_dev->pl_funcs->pktlog_setsize(
-					(struct hif_opaque_softc *)scn, size);
-	} else {
-		size = get_pktlog_bufsize(pl_dev);
-		ret = QDF_SYSCTL_PROC_DOINTVEC(ctl, write, filp, buffer,
-					       lenp, ppos);
-	}
-
-	ctl->data = NULL;
-	ctl->maxlen = 0;
-	mutex_unlock(&proc_mutex);
+	ret = proc_dointvec(&table, write, buffer, lenp, ppos);
+	if (!ret && write && *lenp)
+		ret = pl_dev->pl_funcs->pktlog_setsize(scn, size);
 
 	return ret;
 }
 
-/* Register sysctl table */
-static int pktlog_sysctl_register(struct hif_opaque_softc *scn)
+static int pktlog_sysctl_register(struct ath_pktlog_info_lnx *pl_info_lnx,
+				  struct hif_opaque_softc *scn,
+				  const char *proc_name)
+{
+	struct ath_pktlog_info *info = &pl_info_lnx->info;
+	const struct ctl_table entries[] = {
+		{
+			.procname = "enable",
+			.mode = PKTLOG_PROCSYS_PERM,
+			.proc_handler = ath_sysctl_pktlog_enable,
+			.extra1 = scn,
+		}, {
+			.procname = "size",
+			.mode = PKTLOG_PROCSYS_PERM,
+			.proc_handler = ath_sysctl_pktlog_size,
+			.extra1 = scn,
+		}, {
+			.procname = "options",
+			.mode = PKTLOG_PROCSYS_PERM,
+			.proc_handler = proc_dointvec,
+			.data = &info->options,
+			.maxlen = sizeof(info->options),
+		}, {
+			.procname = "sack_thr",
+			.mode = PKTLOG_PROCSYS_PERM,
+			.proc_handler = proc_dointvec,
+			.data = &info->sack_thr,
+			.maxlen = sizeof(info->sack_thr),
+		}, {
+			.procname = "tail_length",
+			.mode = PKTLOG_PROCSYS_PERM,
+			.proc_handler = proc_dointvec,
+			.data = &info->tail_length,
+			.maxlen = sizeof(info->tail_length),
+		}, {
+			.procname = "thruput_thresh",
+			.mode = PKTLOG_PROCSYS_PERM,
+			.proc_handler = proc_dointvec,
+			.data = &info->thruput_thresh,
+			.maxlen = sizeof(info->thruput_thresh),
+		}, {
+			.procname = "phyerr_thresh",
+			.mode = PKTLOG_PROCSYS_PERM,
+			.proc_handler = proc_dointvec,
+			.data = &info->phyerr_thresh,
+			.maxlen = sizeof(info->phyerr_thresh),
+		}, {
+			.procname = "per_thresh",
+			.mode = PKTLOG_PROCSYS_PERM,
+			.proc_handler = proc_dointvec,
+			.data = &info->per_thresh,
+			.maxlen = sizeof(info->per_thresh),
+		}, {
+			.procname = "trigger_interval",
+			.mode = PKTLOG_PROCSYS_PERM,
+			.proc_handler = proc_dointvec,
+			.data = &info->trigger_interval,
+			.maxlen = sizeof(info->trigger_interval),
+		},
+	};
+	char path[sizeof(PKTLOG_PROC_DIR) + PKTLOG_DEVNAME_SIZE];
+
+	static_assert(sizeof(entries) == sizeof(pl_info_lnx->sysctls));
+	memcpy(pl_info_lnx->sysctls, entries, sizeof(entries));
+
+	if (snprintf(path, sizeof(path), "%s/%s", PKTLOG_PROC_DIR,
+		     proc_name) >= sizeof(path))
+		return -ENAMETOOLONG;
+
+	pl_info_lnx->sysctl_header = register_sysctl(path, pl_info_lnx->sysctls);
+	if (!pl_info_lnx->sysctl_header)
+		return -EINVAL;
+
+	return 0;
+}
+
+static int pktlog_attach(struct hif_opaque_softc *scn)
 {
 	struct pktlog_dev_t *pl_dev = get_pktlog_handle();
 	struct ath_pktlog_info_lnx *pl_info_lnx;
-	char *proc_name;
+	struct ath_pktlog_info *info;
+	struct proc_dir_entry *entry;
+	int ret = -EINVAL;
 
-	if (pl_dev) {
-		pl_info_lnx = PL_INFO_LNX(pl_dev->pl_info);
-		proc_name = pl_dev->name;
-	} else {
-		pl_info_lnx = PL_INFO_LNX(g_pktlog_info);
-		proc_name = PKTLOG_PROC_SYSTEM;
-	}
-
-	/*
-	 * Setup the sysctl table for creating the following sysctl entries:
-	 * /proc/sys/PKTLOG_PROC_DIR/<adapter>/enable for enabling/disabling
-	 * pktlog
-	 * /proc/sys/PKTLOG_PROC_DIR/<adapter>/size for changing the buffer size
-	 */
-	memset(pl_info_lnx->sysctls, 0, sizeof(pl_info_lnx->sysctls));
-	pl_info_lnx->sysctls[0].procname = PKTLOG_PROC_DIR;
-	pl_info_lnx->sysctls[0].mode = PKTLOG_PROCSYS_DIR_PERM;
-	pl_info_lnx->sysctls[0].child = &pl_info_lnx->sysctls[2];
-
-	/* [1] is NULL terminator */
-	pl_info_lnx->sysctls[2].procname = proc_name;
-	pl_info_lnx->sysctls[2].mode = PKTLOG_PROCSYS_DIR_PERM;
-	pl_info_lnx->sysctls[2].child = &pl_info_lnx->sysctls[4];
-
-	/* [3] is NULL terminator */
-	pl_info_lnx->sysctls[4].procname = "enable";
-	pl_info_lnx->sysctls[4].mode = PKTLOG_PROCSYS_PERM;
-	pl_info_lnx->sysctls[4].proc_handler = ath_sysctl_pktlog_enable;
-	pl_info_lnx->sysctls[4].extra1 = scn;
-
-	pl_info_lnx->sysctls[5].procname = "size";
-	pl_info_lnx->sysctls[5].mode = PKTLOG_PROCSYS_PERM;
-	pl_info_lnx->sysctls[5].proc_handler = ath_sysctl_pktlog_size;
-	pl_info_lnx->sysctls[5].extra1 = scn;
-
-	pl_info_lnx->sysctls[6].procname = "options";
-	pl_info_lnx->sysctls[6].mode = PKTLOG_PROCSYS_PERM;
-	pl_info_lnx->sysctls[6].proc_handler = proc_dointvec;
-	pl_info_lnx->sysctls[6].data = &pl_info_lnx->info.options;
-	pl_info_lnx->sysctls[6].maxlen = sizeof(pl_info_lnx->info.options);
-
-	pl_info_lnx->sysctls[7].procname = "sack_thr";
-	pl_info_lnx->sysctls[7].mode = PKTLOG_PROCSYS_PERM;
-	pl_info_lnx->sysctls[7].proc_handler = proc_dointvec;
-	pl_info_lnx->sysctls[7].data = &pl_info_lnx->info.sack_thr;
-	pl_info_lnx->sysctls[7].maxlen = sizeof(pl_info_lnx->info.sack_thr);
-
-	pl_info_lnx->sysctls[8].procname = "tail_length";
-	pl_info_lnx->sysctls[8].mode = PKTLOG_PROCSYS_PERM;
-	pl_info_lnx->sysctls[8].proc_handler = proc_dointvec;
-	pl_info_lnx->sysctls[8].data = &pl_info_lnx->info.tail_length;
-	pl_info_lnx->sysctls[8].maxlen = sizeof(pl_info_lnx->info.tail_length);
-
-	pl_info_lnx->sysctls[9].procname = "thruput_thresh";
-	pl_info_lnx->sysctls[9].mode = PKTLOG_PROCSYS_PERM;
-	pl_info_lnx->sysctls[9].proc_handler = proc_dointvec;
-	pl_info_lnx->sysctls[9].data = &pl_info_lnx->info.thruput_thresh;
-	pl_info_lnx->sysctls[9].maxlen =
-		sizeof(pl_info_lnx->info.thruput_thresh);
-
-	pl_info_lnx->sysctls[10].procname = "phyerr_thresh";
-	pl_info_lnx->sysctls[10].mode = PKTLOG_PROCSYS_PERM;
-	pl_info_lnx->sysctls[10].proc_handler = proc_dointvec;
-	pl_info_lnx->sysctls[10].data = &pl_info_lnx->info.phyerr_thresh;
-	pl_info_lnx->sysctls[10].maxlen =
-		sizeof(pl_info_lnx->info.phyerr_thresh);
-
-	pl_info_lnx->sysctls[11].procname = "per_thresh";
-	pl_info_lnx->sysctls[11].mode = PKTLOG_PROCSYS_PERM;
-	pl_info_lnx->sysctls[11].proc_handler = proc_dointvec;
-	pl_info_lnx->sysctls[11].data = &pl_info_lnx->info.per_thresh;
-	pl_info_lnx->sysctls[11].maxlen = sizeof(pl_info_lnx->info.per_thresh);
-
-	pl_info_lnx->sysctls[12].procname = "trigger_interval";
-	pl_info_lnx->sysctls[12].mode = PKTLOG_PROCSYS_PERM;
-	pl_info_lnx->sysctls[12].proc_handler = proc_dointvec;
-	pl_info_lnx->sysctls[12].data = &pl_info_lnx->info.trigger_interval;
-	pl_info_lnx->sysctls[12].maxlen =
-		sizeof(pl_info_lnx->info.trigger_interval);
-	/* [13] is NULL terminator */
-
-	/* and register everything */
-	/* register_sysctl_table changed from 2.6.21 onwards */
-	pl_info_lnx->sysctl_header =
-		register_sysctl_table(pl_info_lnx->sysctls);
-
-	if (!pl_info_lnx->sysctl_header) {
-		qdf_nofl_info("%s: failed to register sysctls!", proc_name);
+	if (!pl_dev)
 		return -EINVAL;
-	}
 
-	return 0;
-}
+	pl_info_lnx = kzalloc_obj(*pl_info_lnx);
+	if (!pl_info_lnx)
+		return -ENOMEM;
 
-/*
- * Initialize logging for system or adapter
- * Parameter scn should be NULL for system wide logging
- */
-static int pktlog_attach(struct hif_opaque_softc *scn)
-{
-	struct pktlog_dev_t *pl_dev;
-	struct ath_pktlog_info_lnx *pl_info_lnx;
-	char *proc_name;
-	struct proc_dir_entry *proc_entry;
+	info = &pl_info_lnx->info;
+	pl_dev->pl_info = info;
+	pl_dev->name = WLANDEV_BASENAME;
 
-	/* Allocate pktlog dev for later use */
-	pl_dev = get_pktlog_handle();
+	if (!pl_dev->pl_funcs)
+		pl_dev->pl_funcs = &ol_pl_funcs;
 
-	if (pl_dev) {
-		pl_info_lnx = kmalloc(sizeof(*pl_info_lnx), GFP_KERNEL);
-		if (!pl_info_lnx) {
-			QDF_TRACE(QDF_MODULE_ID_QDF, QDF_TRACE_LEVEL_ERROR,
-				 "%s: Allocation failed for pl_info",
-				 __func__);
-			goto attach_fail1;
-		}
+	pl_dev->pl_funcs->pktlog_init(scn);
 
-		pl_dev->pl_info = &pl_info_lnx->info;
-		pl_dev->name = WLANDEV_BASENAME;
-		proc_name = pl_dev->name;
+	/* Publish the proc entry and its sysctl state together to openers. */
+	mutex_lock(&info->pktlog_mutex);
+	entry = proc_create_data(pl_dev->name, PKTLOG_PROC_PERM, g_pktlog_pde,
+				 &pktlog_proc_ops, info);
+	pl_info_lnx->proc_entry = entry;
+	if (entry)
+		ret = pktlog_sysctl_register(pl_info_lnx, scn, pl_dev->name);
+	mutex_unlock(&info->pktlog_mutex);
 
-		if (!pl_dev->pl_funcs)
-			pl_dev->pl_funcs = &ol_pl_funcs;
+	if (!ret)
+		return 0;
 
-		/*
-		 * Valid for both direct attach and offload architecture
-		 */
-		pl_dev->pl_funcs->pktlog_init(scn);
-	} else {
-		return -EINVAL;
-	}
+	proc_remove(entry);
+	pktlog_cleanup(info);
+	pl_dev->pl_info = NULL;
+	kfree(pl_info_lnx);
 
-	/*
-	 * initialize log info
-	 * might be good to move to pktlog_init
-	 */
-	/* pl_dev->tgt_pktlog_alloced = false; */
-	pl_info_lnx->proc_entry = NULL;
-	pl_info_lnx->sysctl_header = NULL;
-
-	proc_entry = proc_create_data(proc_name, PKTLOG_PROC_PERM,
-			g_pktlog_pde, &pktlog_fops,
-			&pl_info_lnx->info);
-
-	if (!proc_entry) {
-		qdf_nofl_info(PKTLOG_TAG "%s: create_proc_entry failed for %s",
-			      __func__, proc_name);
-		goto attach_fail1;
-	}
-
-	pl_info_lnx->proc_entry = proc_entry;
-
-	if (pktlog_sysctl_register(scn)) {
-		qdf_nofl_info(PKTLOG_TAG "%s: sysctl register failed for %s",
-			      __func__, proc_name);
-		goto attach_fail2;
-	}
-
-	return 0;
-
-attach_fail2:
-	remove_proc_entry(proc_name, g_pktlog_pde);
-
-attach_fail1:
-	if (pl_dev)
-		kfree(pl_dev->pl_info);
-
-	return -EINVAL;
-}
-
-static void pktlog_sysctl_unregister(struct pktlog_dev_t *pl_dev)
-{
-	struct ath_pktlog_info_lnx *pl_info_lnx;
-
-	if (!pl_dev) {
-		qdf_nofl_info("%s: Invalid pktlog context", __func__);
-		ASSERT(0);
-		return;
-	}
-
-	pl_info_lnx = (pl_dev) ? PL_INFO_LNX(pl_dev->pl_info) :
-		      PL_INFO_LNX(g_pktlog_info);
-
-	if (pl_info_lnx->sysctl_header) {
-		unregister_sysctl_table(pl_info_lnx->sysctl_header);
-		pl_info_lnx->sysctl_header = NULL;
-	}
+	return ret;
 }
 
 static void pktlog_detach(struct hif_opaque_softc *scn)
 {
+	struct ath_pktlog_info_lnx *pl_info_lnx;
+	struct ctl_table_header *sysctl_header;
 	struct ath_pktlog_info *pl_info;
 	struct pktlog_dev_t *pl_dev = get_pktlog_handle();
 
@@ -511,9 +372,15 @@ static void pktlog_detach(struct hif_opaque_softc *scn)
 		ASSERT(0);
 		return;
 	}
+	pl_info_lnx = PL_INFO_LNX(pl_info);
 	mutex_lock(&pl_info->pktlog_mutex);
-	remove_proc_entry(WLANDEV_BASENAME, g_pktlog_pde);
-	pktlog_sysctl_unregister(pl_dev);
+	sysctl_header = pl_info_lnx->sysctl_header;
+	pl_info_lnx->sysctl_header = NULL;
+	mutex_unlock(&pl_info->pktlog_mutex);
+
+	/* Proc teardown may call pktlog_release() and take pktlog_mutex. */
+	unregister_sysctl_table(sysctl_header);
+	proc_remove(pl_info_lnx->proc_entry);
 
 	qdf_spin_lock_bh(&pl_info->log_lock);
 
@@ -522,13 +389,10 @@ static void pktlog_detach(struct hif_opaque_softc *scn)
 		pl_dev->tgt_pktlog_alloced = false;
 	}
 	qdf_spin_unlock_bh(&pl_info->log_lock);
-	mutex_unlock(&pl_info->pktlog_mutex);
 	pktlog_cleanup(pl_info);
 
-	if (pl_dev) {
-		kfree(pl_info);
-		pl_dev->pl_info = NULL;
-	}
+	pl_dev->pl_info = NULL;
+	kfree(pl_info_lnx);
 }
 
 static int __pktlog_open(struct inode *i, struct file *f)
@@ -539,7 +403,6 @@ static int __pktlog_open(struct inode *i, struct file *f)
 	struct ath_pktlog_info_lnx *pl_info_lnx;
 	int ret = 0;
 
-	PKTLOG_MOD_INC_USE_COUNT;
 	scn = cds_get_context(QDF_MODULE_ID_HIF);
 	if (!scn) {
 		qdf_print("%s: Invalid scn context", __func__);
@@ -563,14 +426,11 @@ static int __pktlog_open(struct inode *i, struct file *f)
 	}
 
 	mutex_lock(&pl_info->pktlog_mutex);
-	pl_info_lnx = (pl_dev) ? PL_INFO_LNX(pl_dev->pl_info) :
-		PL_INFO_LNX(g_pktlog_info);
+	pl_info_lnx = PL_INFO_LNX(pl_info);
 
 	if (!pl_info_lnx->sysctl_header) {
 		mutex_unlock(&pl_info->pktlog_mutex);
-		qdf_print("%s: pktlog sysctl is unergistered.", __func__);
-		ASSERT(0);
-		return -EINVAL;
+		return -ENODEV;
 	}
 
 	if (pl_info->curr_pkt_state != PKTLOG_OPR_NOT_IN_PROGRESS) {
@@ -625,7 +485,6 @@ static int __pktlog_release(struct inode *i, struct file *f)
 	struct ath_pktlog_info_lnx *pl_info_lnx;
 	int ret = 0;
 
-	PKTLOG_MOD_DEC_USE_COUNT;
 	scn = cds_get_context(QDF_MODULE_ID_HIF);
 	if (!scn) {
 		qdf_print("%s: Invalid scn context", __func__);
@@ -650,15 +509,12 @@ static int __pktlog_release(struct inode *i, struct file *f)
 	}
 
 	mutex_lock(&pl_info->pktlog_mutex);
-	pl_info_lnx = (pl_dev) ? PL_INFO_LNX(pl_dev->pl_info) :
-		PL_INFO_LNX(g_pktlog_info);
+	pl_info_lnx = PL_INFO_LNX(pl_info);
 
 	if (!pl_info_lnx->sysctl_header) {
 		pl_info->curr_pkt_state = PKTLOG_OPR_NOT_IN_PROGRESS;
 		mutex_unlock(&pl_info->pktlog_mutex);
-		qdf_print("%s: pktlog sysctl is unergistered.", __func__);
-		ASSERT(0);
-		return -EINVAL;
+		return -ENODEV;
 	}
 	pl_info->curr_pkt_state = PKTLOG_OPR_IN_PROGRESS_READ_COMPLETE;
 	/*clear pktlog buffer.*/
@@ -856,19 +712,15 @@ rd_done:
 }
 
 static ssize_t
-__pktlog_read(struct file *file, char *buf, size_t nbytes, loff_t *ppos)
+__pktlog_read(struct ath_pktlog_info *pl_info, char __user *buf,
+	      size_t nbytes, loff_t *ppos)
 {
 	size_t bufhdr_size;
 	size_t count = 0, ret_val = 0;
 	int rem_len;
 	int start_offset, end_offset;
 	int fold_offset, ppos_data, cur_rd_offset;
-	struct ath_pktlog_info *pl_info;
 	struct ath_pktlog_buf *log_buf;
-
-	pl_info = PDE_DATA(file->f_path.dentry->d_inode);
-	if (!pl_info)
-		return 0;
 
 	qdf_spin_lock_bh(&pl_info->log_lock);
 	log_buf = pl_info->buf;
@@ -1007,9 +859,9 @@ rd_done:
 }
 
 static ssize_t
-pktlog_read(struct file *file, char *buf, size_t nbytes, loff_t *ppos)
+pktlog_read(struct file *file, char __user *buf, size_t nbytes, loff_t *ppos)
 {
-	struct ath_pktlog_info *info = PDE_DATA(file->f_path.dentry->d_inode);
+	struct ath_pktlog_info *info = pde_data(file_inode(file));
 	struct qdf_op_sync *op_sync;
 	ssize_t err_size;
 
@@ -1021,7 +873,7 @@ pktlog_read(struct file *file, char *buf, size_t nbytes, loff_t *ppos)
 		return err_size;
 
 	mutex_lock(&info->pktlog_mutex);
-	err_size = __pktlog_read(file, buf, nbytes, ppos);
+	err_size = __pktlog_read(info, buf, nbytes, ppos);
 	mutex_unlock(&info->pktlog_mutex);
 
 	qdf_op_unprotect(op_sync);
@@ -1051,7 +903,7 @@ int pktlogmod_init(void *context)
 	return ret;
 
 attach_fail:
-	remove_proc_entry(PKTLOG_PROC_DIR, NULL);
+	proc_remove(g_pktlog_pde);
 	g_pktlog_pde = NULL;
 
 	return ret;
@@ -1064,9 +916,7 @@ void pktlogmod_exit(void *context)
 
 	pktlog_detach((struct hif_opaque_softc *)context);
 
-	/*
-	 *  pdev kill needs to be implemented
-	 */
-	remove_proc_entry(PKTLOG_PROC_DIR, NULL);
+	proc_remove(g_pktlog_pde);
+	g_pktlog_pde = NULL;
 }
 #endif
