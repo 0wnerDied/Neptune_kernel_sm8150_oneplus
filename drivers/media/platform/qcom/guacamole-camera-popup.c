@@ -419,25 +419,28 @@ static void guacamole_popup_move_worker(struct work_struct *work)
 		    (extend ? POPUP_POSITION_OPEN : POPUP_POSITION_CLOSED))
 			ret = -EIO;
 	}
-	if (started) {
-		if (extend)
-			guacamole_popup_report_key(motor, ret ? KEY_F16 : KEY_F17);
-		else
-			guacamole_popup_report_key(motor, ret ? KEY_F19 : KEY_F20);
-	}
-	if (ret)
-		dev_warn(motor->dev, "camera motion stopped: %d\n", ret);
-
 	mutex_lock(&motor->calibration_lock);
 	/* Drain cutoffs before another request can start a pulse train. */
 	cancel_work_sync(&motor->cutoff_work);
+	ret = ret ?: atomic_read(&motor->hardware_fault);
 	motor->moving = false;
 	if (motor->recover && !motor->blocked && !atomic_read(&motor->hardware_fault)) {
 		WRITE_ONCE(motor->extend, false);
 		guacamole_popup_queue_motion(motor);
 	}
 	motor->recover = false;
+
+	/* Userspace can issue the next command as soon as it sees completion. */
+	if (started) {
+		if (extend)
+			guacamole_popup_report_key(motor, ret ? KEY_F16 : KEY_F17);
+		else
+			guacamole_popup_report_key(motor, ret ? KEY_F19 : KEY_F20);
+	}
 	mutex_unlock(&motor->calibration_lock);
+
+	if (ret)
+		dev_warn(motor->dev, "camera motion stopped: %d\n", ret);
 }
 
 static int guacamole_popup_quiesce(struct guacamole_popup *motor)
