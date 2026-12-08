@@ -15,6 +15,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/list.h>
+#include <linux/log2.h>
 #include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
@@ -34,6 +35,8 @@
 #include <sound/compress_offload.h>
 #include <sound/compress_driver.h>
 
+#include "compress_qcom.h"
+
 /* struct snd_compr_codec_caps overflows the ioctl bit size for some
  * architectures, so we need to disable the relevant ioctls.
  */
@@ -44,6 +47,13 @@
 struct snd_compr_file {
 	unsigned long caps;
 	struct snd_compr_stream stream;
+	struct snd_codec qcom_codec;
+};
+
+enum snd_compr_tstamp_format {
+	SND_COMPR_TSTAMP_32,
+	SND_COMPR_TSTAMP_64,
+	SND_COMPR_TSTAMP_QCOM,
 };
 
 static void error_delayed_work(struct work_struct *work);
@@ -180,6 +190,18 @@ snd_compr_tstamp32_from_64(struct snd_compr_tstamp *tstamp32,
 	tstamp32->sampling_rate = tstamp64->sampling_rate;
 }
 
+static struct snd_compr_qcom_tstamp
+snd_compr_qcom_tstamp_from_64(const struct snd_compr_tstamp64 *tstamp)
+{
+	return (struct snd_compr_qcom_tstamp) {
+		.byte_offset = tstamp->byte_offset,
+		.copied_total = tstamp->copied_total,
+		.pcm_frames = tstamp->pcm_frames,
+		.pcm_io_frames = tstamp->pcm_io_frames,
+		.sampling_rate = tstamp->sampling_rate,
+	};
+}
+
 static int snd_compr_update_tstamp(struct snd_compr_stream *stream,
 				   struct snd_compr_tstamp64 *tstamp)
 {
@@ -258,10 +280,12 @@ static void snd_compr_avail32_from_64(struct snd_compr_avail *avail32,
 }
 
 static int snd_compr_ioctl_avail(struct snd_compr_stream *stream,
-				 unsigned long arg, bool is_32bit)
+				 unsigned long arg,
+				 enum snd_compr_tstamp_format format)
 {
 	struct snd_compr_avail64 ioctl_avail64;
 	struct snd_compr_avail ioctl_avail32;
+	struct snd_compr_qcom_avail qcom_avail;
 	size_t avail;
 	const void *copy_from = &ioctl_avail64;
 	size_t copy_size = sizeof(ioctl_avail64);
@@ -271,10 +295,15 @@ static int snd_compr_ioctl_avail(struct snd_compr_stream *stream,
 
 	avail = snd_compr_calc_avail(stream, &ioctl_avail64);
 	ioctl_avail64.avail = avail;
-	if (is_32bit) {
+	if (format == SND_COMPR_TSTAMP_32) {
 		snd_compr_avail32_from_64(&ioctl_avail32, &ioctl_avail64);
 		copy_from = &ioctl_avail32;
 		copy_size = sizeof(ioctl_avail32);
+	} else if (format == SND_COMPR_TSTAMP_QCOM) {
+		qcom_avail.avail = ioctl_avail64.avail;
+		qcom_avail.tstamp = snd_compr_qcom_tstamp_from_64(&ioctl_avail64.tstamp);
+		copy_from = &qcom_avail;
+		copy_size = sizeof(qcom_avail);
 	}
 
 	switch (stream->runtime->state) {
@@ -496,10 +525,12 @@ static __poll_t snd_compr_poll(struct file *f, poll_table *wait)
 }
 
 static int
-snd_compr_get_caps(struct snd_compr_stream *stream, unsigned long arg)
+snd_compr_get_caps(struct snd_compr_stream *stream, unsigned long arg,
+		   bool qcom_legacy)
 {
 	int retval;
 	struct snd_compr_caps caps;
+	u32 i, count;
 
 	if (!stream->ops->get_caps)
 		return -ENXIO;
@@ -508,17 +539,52 @@ snd_compr_get_caps(struct snd_compr_stream *stream, unsigned long arg)
 	retval = stream->ops->get_caps(stream, &caps);
 	if (retval)
 		goto out;
+	if (qcom_legacy) {
+		count = min_t(u32, caps.num_codecs, ARRAY_SIZE(caps.codecs));
+		caps.num_codecs = count;
+		for (i = 0; i < count; i++) {
+			switch (caps.codecs[i]) {
+			case SND_AUDIOCODEC_WMA:
+				if (caps.num_codecs < ARRAY_SIZE(caps.codecs))
+					caps.codecs[caps.num_codecs++] = SND_COMPR_QCOM_WMA_PRO;
+				break;
+			case SND_AUDIOCODEC_ALAC:
+				caps.codecs[i] = SND_COMPR_QCOM_ALAC;
+				break;
+			case SND_AUDIOCODEC_APE:
+				caps.codecs[i] = SND_COMPR_QCOM_APE;
+				break;
+			}
+		}
+	}
 	if (copy_to_user((void __user *)arg, &caps, sizeof(caps)))
 		retval = -EFAULT;
 out:
 	return retval;
 }
 
+static u32 snd_compr_qcom_codec_id(u32 id)
+{
+	switch (id) {
+	case SND_COMPR_QCOM_WMA_PRO:
+		return SND_AUDIOCODEC_WMA;
+	case SND_COMPR_QCOM_ALAC:
+		return SND_AUDIOCODEC_ALAC;
+	case SND_COMPR_QCOM_APE:
+		return SND_AUDIOCODEC_APE;
+	default:
+		return id <= SND_AUDIOCODEC_BESPOKE ? id : 0;
+	}
+}
+
 #ifndef COMPR_CODEC_CAPS_OVERFLOW
 static int
-snd_compr_get_codec_caps(struct snd_compr_stream *stream, unsigned long arg)
+snd_compr_get_codec_caps(struct snd_compr_stream *stream, unsigned long arg,
+			 bool qcom_legacy)
 {
+	struct snd_compr_codec_caps __user *ucaps = (void __user *)arg;
 	int retval;
+	u32 id = 0, i;
 
 	if (!stream->ops->get_codec_caps)
 		return -ENXIO;
@@ -528,10 +594,22 @@ snd_compr_get_codec_caps(struct snd_compr_stream *stream, unsigned long arg)
 	if (!caps)
 		return -ENOMEM;
 
+	if (qcom_legacy) {
+		if (get_user(id, &ucaps->codec))
+			return -EFAULT;
+		caps->codec = snd_compr_qcom_codec_id(id);
+		if (!caps->codec)
+			return -EINVAL;
+	}
 	retval = stream->ops->get_codec_caps(stream, caps);
 	if (retval)
 		return retval;
-	if (copy_to_user((void __user *)arg, caps, sizeof(*caps)))
+	if (qcom_legacy) {
+		caps->codec = id;
+		for (i = 0; i < ARRAY_SIZE(caps->descriptor); i++)
+			memset_after(&caps->descriptor[i], 0, min_buffer);
+	}
+	if (copy_to_user(ucaps, caps, sizeof(*caps)))
 		return -EFAULT;
 	return retval;
 }
@@ -649,62 +727,202 @@ snd_compress_check_input(struct snd_compr_stream *stream, struct snd_compr_param
 	return 0;
 }
 
-static int
-snd_compr_set_params(struct snd_compr_stream *stream, unsigned long arg)
+static u32 snd_compr_qcom_wma_profile(u32 format)
 {
+	switch (format) {
+	case 0x161:
+		return SND_AUDIOPROFILE_WMA9;
+	case 0x162:
+		return SND_AUDIOPROFILE_WMA9_PRO;
+	case 0x163:
+		return SND_AUDIOPROFILE_WMA9_LOSSLESS;
+	case 0x166:
+		return SND_AUDIOPROFILE_WMA10;
+	case 0x167:
+		return SND_AUDIOPROFILE_WMA10_LOSSLESS;
+	default:
+		return 0;
+	}
+}
+
+static u32 snd_compr_qcom_pcm_format(u32 bits)
+{
+	switch (bits) {
+	case 8:
+		return SNDRV_PCM_FORMAT_S8;
+	case 20:
+		return SNDRV_PCM_FORMAT_S20_LE;
+	case 24:
+		return SNDRV_PCM_FORMAT_S24_LE;
+	case 32:
+		return SNDRV_PCM_FORMAT_S32_LE;
+	default:
+		return SNDRV_PCM_FORMAT_S16_LE;
+	}
+}
+
+static void snd_compr_qcom_codec_options(struct snd_codec *codec,
+					const union snd_compr_qcom_options *options)
+{
+	switch (codec->id) {
+	case SND_AUDIOCODEC_WMA:
+		codec->bit_rate = options->wma.avg_bit_rate;
+		codec->align = options->wma.super_block_align;
+		codec->ch_mode = options->wma.channel_mask;
+		codec->pcm_format = snd_compr_qcom_pcm_format(options->wma.bits_per_sample);
+		codec->options.wma_d = (struct snd_dec_wma) {
+			.encoder_option = options->wma.encode_opt,
+			.adv_encoder_option = options->wma.adv_encode_opt,
+			.adv_encoder_option2 = options->wma.adv_encode_opt2,
+		};
+		break;
+	case SND_AUDIOCODEC_FLAC:
+		codec->options.flac_d = options->flac;
+		codec->options.flac_d.reserved = 0;
+		break;
+	case SND_AUDIOCODEC_VORBIS:
+		codec->format = options->vorbis_bit_stream_fmt;
+		break;
+	case SND_AUDIOCODEC_ALAC:
+		codec->bit_rate = options->alac.avg_bit_rate;
+		codec->format = options->alac.channel_layout_tag;
+		codec->pcm_format = snd_compr_qcom_pcm_format(options->alac.bit_depth);
+		codec->options.alac_d = (struct snd_dec_alac) {
+			.frame_length = options->alac.frame_length,
+			.compatible_version = options->alac.compatible_version,
+			.pb = options->alac.pb,
+			.mb = options->alac.mb,
+			.kb = options->alac.kb,
+			.max_run = options->alac.max_run,
+			.max_frame_bytes = options->alac.max_frame_bytes,
+		};
+		break;
+	case SND_AUDIOCODEC_APE:
+		codec->pcm_format = snd_compr_qcom_pcm_format(options->ape.bits_per_sample);
+		codec->options.ape_d = (struct snd_dec_ape) {
+			.compatible_version = options->ape.compatible_version,
+			.compression_level = options->ape.compression_level,
+			.format_flags = options->ape.format_flags,
+			.blocks_per_frame = options->ape.blocks_per_frame,
+			.final_frame_blocks = options->ape.final_frame_blocks,
+			.total_frames = options->ape.total_frames,
+			.seek_table_present = options->ape.seek_table_present,
+		};
+		break;
+	}
+}
+
+static int snd_compr_qcom_copy_params(struct snd_compr_params *params,
+				    unsigned long arg)
+{
+	struct snd_compr_qcom_params qcom;
+	u32 rate;
+
+	if (copy_from_user(&qcom, (void __user *)arg, sizeof(qcom)))
+		return -EFAULT;
+
+	/* The legacy timestamp flag changes the payload of write(). */
+	if (qcom.codec.passthrough || (qcom.codec.flags & SND_COMPR_QCOM_TIMESTAMP))
+		return -EOPNOTSUPP;
+
+	memset(params, 0, sizeof(*params));
+	params->buffer = qcom.buffer;
+	params->no_wake_mode = qcom.no_wake_mode;
+	/* Both layouts have the same fixed codec fields before options. */
+	memcpy(&params->codec, &qcom.codec, offsetof(struct snd_codec, options));
+	params->codec.id = snd_compr_qcom_codec_id(qcom.codec.id);
+
+	/* The older tinycompress helper uses a rate bit instead of Hertz. */
+	rate = qcom.codec.sample_rate;
+	if (rate <= SNDRV_PCM_RATE_192000 && is_power_of_2(rate))
+		params->codec.sample_rate = snd_pcm_rate_bit_to_rate(rate);
+
+	if (params->codec.id == SND_AUDIOCODEC_PCM)
+		params->codec.pcm_format = qcom.codec.format;
+	else if (params->codec.id == SND_AUDIOCODEC_WMA) {
+		params->codec.profile = snd_compr_qcom_wma_profile(qcom.codec.format);
+		if (!params->codec.profile)
+			return -EINVAL;
+	}
+
+	snd_compr_qcom_codec_options(&params->codec, &qcom.codec.options);
+	return 0;
+}
+
+static int snd_compr_qcom_next_track_params(struct snd_compr_file *data,
+					   unsigned long arg)
+{
+	struct snd_compr_stream *stream = &data->stream;
+	struct snd_codec codec = data->qcom_codec;
+	union snd_compr_qcom_options options;
+
+	if (stream->runtime->state != SNDRV_PCM_STATE_SETUP &&
+	    stream->runtime->state != SNDRV_PCM_STATE_RUNNING)
+		return -EPERM;
+	if (!stream->ops->set_next_track_params || !codec.id)
+		return -ENXIO;
+	if (copy_from_user(&options, (void __user *)arg, sizeof(options)))
+		return -EFAULT;
+
+	snd_compr_qcom_codec_options(&codec, &options);
+	return stream->ops->set_next_track_params(stream, &codec);
+}
+
+static int snd_compr_set_params(struct snd_compr_file *data, unsigned long arg,
+			       bool qcom_legacy)
+{
+	struct snd_compr_stream *stream = &data->stream;
+	struct snd_compr_params params;
 	int retval;
 
-	if (stream->runtime->state == SNDRV_PCM_STATE_OPEN || stream->next_track) {
-		/*
-		 * we should allow parameter change only when stream has been
-		 * opened not in other cases
-		 */
-		struct snd_compr_params *params __free(kfree) =
-			memdup_user((void __user *)arg, sizeof(*params));
+	if (stream->runtime->state != SNDRV_PCM_STATE_OPEN && !stream->next_track)
+		return -EPERM;
 
-		if (IS_ERR(params))
-			return PTR_ERR(params);
-
-		retval = snd_compress_check_input(stream, params);
+	if (qcom_legacy) {
+		retval = snd_compr_qcom_copy_params(&params, arg);
 		if (retval)
 			return retval;
-
-		if (stream->next_track) {
-			/*
-			 * total_bytes_available/transferred still refer to the
-			 * current buffer; its geometry must not change.
-			 */
-			if (params->buffer.fragment_size != stream->runtime->fragment_size ||
-			    params->buffer.fragments != stream->runtime->fragments)
-				return -EINVAL;
-		} else {
-			retval = snd_compr_allocate_buffer(stream, params);
-			if (retval)
-				return retval;
-		}
-
-		retval = stream->ops->set_params(stream, params);
-		if (retval) {
-			/* the stream stays OPEN: drop the buffer of the rejected setup */
-			if (stream->runtime->state == SNDRV_PCM_STATE_OPEN &&
-			    !stream->runtime->dma_buffer_p) {
-				kfree(stream->runtime->buffer);
-				stream->runtime->buffer = NULL;
-			}
-			return retval;
-		}
-
-		if (stream->next_track)
-			return retval;
-
-		stream->metadata_set = false;
-		stream->next_track = false;
-
-		stream->runtime->state = SNDRV_PCM_STATE_SETUP;
-	} else {
-		return -EPERM;
+	} else if (copy_from_user(&params, (void __user *)arg, sizeof(params))) {
+		return -EFAULT;
 	}
-	return retval;
+
+	retval = snd_compress_check_input(stream, &params);
+	if (retval)
+		return retval;
+
+	if (stream->next_track) {
+		/* Byte counters still refer to the current buffer geometry. */
+		if (params.buffer.fragment_size != stream->runtime->fragment_size ||
+		    params.buffer.fragments != stream->runtime->fragments)
+			return -EINVAL;
+	} else {
+		retval = snd_compr_allocate_buffer(stream, &params);
+		if (retval)
+			return retval;
+	}
+
+	retval = stream->ops->set_params(stream, &params);
+	if (retval) {
+		/* The stream stays OPEN after a rejected setup. */
+		if (stream->runtime->state == SNDRV_PCM_STATE_OPEN &&
+		    !stream->runtime->dma_buffer_p) {
+			kfree(stream->runtime->buffer);
+			stream->runtime->buffer = NULL;
+		}
+		return retval;
+	}
+
+	if (qcom_legacy)
+		data->qcom_codec = params.codec;
+	else
+		data->qcom_codec.id = 0;
+
+	if (stream->next_track)
+		return 0;
+
+	stream->metadata_set = false;
+	stream->runtime->state = SNDRV_PCM_STATE_SETUP;
+	return 0;
 }
 
 static int
@@ -774,20 +992,26 @@ snd_compr_set_metadata(struct snd_compr_stream *stream, unsigned long arg)
 }
 
 static inline int snd_compr_tstamp(struct snd_compr_stream *stream,
-				   unsigned long arg, bool is_32bit)
+				   unsigned long arg,
+				   enum snd_compr_tstamp_format format)
 {
 	struct snd_compr_tstamp64 tstamp64 = { 0 };
 	struct snd_compr_tstamp tstamp32 = { 0 };
+	struct snd_compr_qcom_tstamp qcom_tstamp;
 	const void *copy_from = &tstamp64;
 	size_t copy_size = sizeof(tstamp64);
 	int ret;
 
 	ret = snd_compr_update_tstamp(stream, &tstamp64);
 	if (ret == 0) {
-		if (is_32bit) {
+		if (format == SND_COMPR_TSTAMP_32) {
 			snd_compr_tstamp32_from_64(&tstamp32, &tstamp64);
 			copy_from = &tstamp32;
 			copy_size = sizeof(tstamp32);
+		} else if (format == SND_COMPR_TSTAMP_QCOM) {
+			qcom_tstamp = snd_compr_qcom_tstamp_from_64(&tstamp64);
+			copy_from = &qcom_tstamp;
+			copy_size = sizeof(qcom_tstamp);
 		}
 		ret = copy_to_user((void __user *)arg, copy_from, copy_size) ?
 			      -EFAULT :
@@ -1332,25 +1556,44 @@ static long snd_compr_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	struct snd_compr_file *data = f->private_data;
 	struct snd_compr_stream *stream;
+	bool qcom_legacy;
 
 	if (snd_BUG_ON(!data))
 		return -EFAULT;
 
 	stream = &data->stream;
+	qcom_legacy = stream->device->qcom_legacy_abi &&
+		      stream->direction == SND_COMPRESS_PLAYBACK;
 
 	guard(mutex)(&stream->device->lock);
+	if (qcom_legacy) {
+		switch (cmd) {
+		case SND_COMPR_QCOM_SET_PARAMS:
+			return snd_compr_set_params(data, arg, true);
+		case SND_COMPR_QCOM_GET_PARAMS:
+			return -EBADFD;
+		case SND_COMPR_QCOM_TSTAMP:
+			return snd_compr_tstamp(stream, arg, SND_COMPR_TSTAMP_QCOM);
+		case SND_COMPR_QCOM_AVAIL:
+			return snd_compr_ioctl_avail(stream, arg,
+						    SND_COMPR_TSTAMP_QCOM);
+		case SND_COMPR_QCOM_SET_NEXT_TRACK_PARAMS:
+			return snd_compr_qcom_next_track_params(data, arg);
+		}
+	}
+
 	switch (cmd) {
 	case SNDRV_COMPRESS_IOCTL_VERSION:
-		return put_user(SNDRV_COMPRESS_VERSION,
+		return put_user(qcom_legacy ? SND_COMPR_QCOM_VERSION : SNDRV_COMPRESS_VERSION,
 				(int __user *)arg) ? -EFAULT : 0;
 	case SNDRV_COMPRESS_GET_CAPS:
-		return snd_compr_get_caps(stream, arg);
+		return snd_compr_get_caps(stream, arg, qcom_legacy);
 #ifndef COMPR_CODEC_CAPS_OVERFLOW
 	case SNDRV_COMPRESS_GET_CODEC_CAPS:
-		return snd_compr_get_codec_caps(stream, arg);
+		return snd_compr_get_codec_caps(stream, arg, qcom_legacy);
 #endif
 	case SNDRV_COMPRESS_SET_PARAMS:
-		return snd_compr_set_params(stream, arg);
+		return snd_compr_set_params(data, arg, false);
 	case SNDRV_COMPRESS_GET_PARAMS:
 		return snd_compr_get_params(stream, arg);
 	case SNDRV_COMPRESS_SET_METADATA:
@@ -1379,13 +1622,13 @@ static long snd_compr_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 
 	switch (cmd) {
 	case SNDRV_COMPRESS_TSTAMP:
-		return snd_compr_tstamp(stream, arg, true);
+		return snd_compr_tstamp(stream, arg, SND_COMPR_TSTAMP_32);
 	case SNDRV_COMPRESS_TSTAMP64:
-		return snd_compr_tstamp(stream, arg, false);
+		return snd_compr_tstamp(stream, arg, SND_COMPR_TSTAMP_64);
 	case SNDRV_COMPRESS_AVAIL:
-		return snd_compr_ioctl_avail(stream, arg, true);
+		return snd_compr_ioctl_avail(stream, arg, SND_COMPR_TSTAMP_32);
 	case SNDRV_COMPRESS_AVAIL64:
-		return snd_compr_ioctl_avail(stream, arg, false);
+		return snd_compr_ioctl_avail(stream, arg, SND_COMPR_TSTAMP_64);
 	case SNDRV_COMPRESS_PAUSE:
 		return snd_compr_pause(stream);
 	case SNDRV_COMPRESS_RESUME:

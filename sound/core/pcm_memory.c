@@ -499,3 +499,38 @@ int snd_pcm_lib_free_pages(struct snd_pcm_substream *substream)
 	return 0;
 }
 EXPORT_SYMBOL(snd_pcm_lib_free_pages);
+
+/**
+ * snd_pcm_lib_detach_pages - transfer a dynamically allocated runtime buffer
+ * @substream: PCM substream under exclusive buffer access
+ * @buffer: storage for the transferred allocation
+ *
+ * Clear the runtime's references and remove the allocation from PCM card
+ * accounting. The caller takes ownership and must free it with
+ * snd_dma_free_pages(). This is for explicit runtime allocations, with
+ * user mappings and buffer access excluded by the caller.
+ *
+ * Return: zero on success or a negative error code.
+ */
+int snd_pcm_lib_detach_pages(struct snd_pcm_substream *substream,
+			     struct snd_dma_buffer *buffer)
+{
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	struct snd_dma_buffer *dmab;
+
+	if (PCM_RUNTIME_CHECK(substream))
+		return -EINVAL;
+	dmab = runtime->dma_buffer_p;
+	if (!dmab || dmab == &substream->dma_buffer || !dmab->area)
+		return -EINVAL;
+	if (atomic_read(&substream->mmap_count) || atomic_read(&runtime->buffer_accessing) > 0)
+		return -EBUSY;
+
+	*buffer = *dmab;
+	snd_pcm_set_runtime_buffer(substream, NULL);
+	decrease_allocated_size(substream->pcm->card, buffer->bytes);
+	kfree(dmab);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(snd_pcm_lib_detach_pages);

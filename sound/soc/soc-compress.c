@@ -503,11 +503,29 @@ static int soc_compr_get_metadata(struct snd_compr_stream *cstream,
 	return snd_soc_component_compr_get_metadata(cstream, metadata);
 }
 
+static int soc_compr_set_next_track_params(struct snd_compr_stream *stream,
+					   const struct snd_codec *params)
+{
+	struct snd_soc_pcm_runtime *rtd = stream->private_data;
+	struct snd_soc_component *component;
+	int i;
+
+	for_each_rtd_components(rtd, i, component) {
+		const struct snd_compress_ops *ops = component->driver->compress_ops;
+
+		if (ops && ops->set_next_track_params)
+			return ops->set_next_track_params(component, stream, params);
+	}
+
+	return -ENOTTY;
+}
+
 /* ASoC Compress operations */
 static struct snd_compr_ops soc_compr_ops = {
 	.open		= soc_compr_open,
 	.free		= soc_compr_free,
 	.set_params	= soc_compr_set_params,
+	.set_next_track_params = soc_compr_set_next_track_params,
 	.set_metadata   = soc_compr_set_metadata,
 	.get_metadata	= soc_compr_get_metadata,
 	.get_params	= soc_compr_get_params,
@@ -523,6 +541,7 @@ static struct snd_compr_ops soc_compr_dyn_ops = {
 	.open		= soc_compr_open_fe,
 	.free		= soc_compr_free_fe,
 	.set_params	= soc_compr_set_params_fe,
+	.set_next_track_params = soc_compr_set_next_track_params,
 	.get_params	= soc_compr_get_params,
 	.set_metadata   = soc_compr_set_metadata,
 	.get_metadata	= soc_compr_get_metadata,

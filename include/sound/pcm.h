@@ -58,6 +58,8 @@ struct snd_pcm_ops {
 	int (*close)(struct snd_pcm_substream *substream);
 	int (*ioctl)(struct snd_pcm_substream * substream,
 		     unsigned int cmd, void *arg);
+	int (*user_ioctl)(struct snd_pcm_substream *substream,
+			  unsigned int cmd, void __user *arg);
 	int (*hw_params)(struct snd_pcm_substream *substream,
 			 struct snd_pcm_hw_params *params);
 	int (*hw_free)(struct snd_pcm_substream *substream);
@@ -502,6 +504,7 @@ struct snd_pcm_substream {
 	/* misc flags */
 	unsigned int hw_opened: 1;
 	unsigned int managed_buffer_alloc:1;
+	unsigned int hw_no_buffer:1;	/* stream controls a hardware-only path */
 #ifdef CONFIG_SND_PCM_XRUN_DEBUG
 	unsigned int xrun_counter; /* number of times xrun happens */
 #endif /* CONFIG_SND_PCM_XRUN_DEBUG */
@@ -1316,6 +1319,8 @@ void snd_pcm_lib_preallocate_pages_for_all(struct snd_pcm *pcm,
 					  size_t size, size_t max);
 int snd_pcm_lib_malloc_pages(struct snd_pcm_substream *substream, size_t size);
 int snd_pcm_lib_free_pages(struct snd_pcm_substream *substream);
+int snd_pcm_lib_detach_pages(struct snd_pcm_substream *substream,
+			     struct snd_dma_buffer *buffer);
 
 int snd_pcm_set_managed_buffer(struct snd_pcm_substream *substream, int type,
 			       struct device *data, size_t size, size_t max);

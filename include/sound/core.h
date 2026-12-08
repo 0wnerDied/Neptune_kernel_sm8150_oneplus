@@ -134,6 +134,10 @@ struct snd_card {
 
 	struct snd_info_entry *proc_root;	/* root for soundcard specific files */
 	struct proc_dir_entry *proc_root_link;	/* number link to real id */
+	bool offline;
+#ifdef CONFIG_SND_PROC_CARD_STATE
+	atomic_t state_change;
+#endif
 
 	struct list_head files_list;	/* all files associated to this card */
 	struct snd_shutdown_f_ops *s_f_ops; /* file operations in the shutdown
@@ -313,6 +317,8 @@ int snd_devm_card_new(struct device *parent, int idx, const char *xid,
 		      struct snd_card **card_ret);
 
 void snd_card_disconnect(struct snd_card *card);
+void snd_card_change_online_state(struct snd_card *card, bool online);
+bool snd_card_is_online_state(struct snd_card *card);
 void snd_card_disconnect_sync(struct snd_card *card);
 void snd_card_free(struct snd_card *card);
 void snd_card_free_when_closed(struct snd_card *card);

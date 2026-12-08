@@ -28,9 +28,9 @@ struct snd_soc_usb_device {
 	int chip_idx;
 
 	/* PCM index arrays */
-	unsigned int *cpcm_idx; /* TODO: capture path is not tested yet */
+	unsigned int *cpcm_idx;
 	unsigned int *ppcm_idx;
-	int num_capture; /* TODO: capture path is not tested yet */
+	int num_capture;
 	int num_playback;
 
 	struct list_head list;
@@ -63,7 +63,7 @@ struct snd_soc_usb {
 };
 
 #if IS_ENABLED(CONFIG_SND_SOC_USB)
-int snd_soc_usb_find_supported_format(int card_idx,
+int snd_soc_usb_find_supported_format(int chip_idx, int pcm_idx,
 				      struct snd_pcm_hw_params *params,
 				      int direction);
 
@@ -84,8 +84,8 @@ void snd_soc_usb_add_port(struct snd_soc_usb *usb);
 void snd_soc_usb_remove_port(struct snd_soc_usb *usb);
 #else
 static inline int
-snd_soc_usb_find_supported_format(int card_idx, struct snd_pcm_hw_params *params,
-				  int direction)
+snd_soc_usb_find_supported_format(int chip_idx, int pcm_idx,
+				  struct snd_pcm_hw_params *params, int direction)
 {
 	return -EINVAL;
 }

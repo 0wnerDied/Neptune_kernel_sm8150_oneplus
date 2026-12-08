@@ -39,6 +39,9 @@ struct snd_compress_ops {
 	int (*get_params)(struct snd_soc_component *component,
 			  struct snd_compr_stream *stream,
 			  struct snd_codec *params);
+	int (*set_next_track_params)(struct snd_soc_component *component,
+				     struct snd_compr_stream *stream,
+				     const struct snd_codec *params);
 	int (*set_metadata)(struct snd_soc_component *component,
 			    struct snd_compr_stream *stream,
 			    struct snd_compr_metadata *metadata);
@@ -122,6 +125,9 @@ struct snd_soc_component_driver {
 	int (*ioctl)(struct snd_soc_component *component,
 		     struct snd_pcm_substream *substream,
 		     unsigned int cmd, void *arg);
+	int (*user_ioctl)(struct snd_soc_component *component,
+			  struct snd_pcm_substream *substream,
+			  unsigned int cmd, void __user *arg);
 	int (*hw_params)(struct snd_soc_component *component,
 			 struct snd_pcm_substream *substream,
 			 struct snd_pcm_hw_params *params);

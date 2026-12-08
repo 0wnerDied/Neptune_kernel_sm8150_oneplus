@@ -259,3 +259,15 @@ void snd_soc_card_set_topology_name(struct snd_soc_card *card, const char *prefi
 	card->name = card->topology_shortname;
 }
 EXPORT_SYMBOL_GPL(snd_soc_card_set_topology_name);
+
+/**
+ * snd_soc_card_change_online_state() - Publish a card's online state.
+ * @card: ASoC card.
+ * @online: Whether the card is online.
+ */
+void snd_soc_card_change_online_state(struct snd_soc_card *card, bool online)
+{
+	if (card && card->snd_card)
+		snd_card_change_online_state(card->snd_card, online);
+}
+EXPORT_SYMBOL_GPL(snd_soc_card_change_online_state);

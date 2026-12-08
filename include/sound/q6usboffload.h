@@ -11,10 +11,12 @@
  * @domain: allocated iommu domain
  * @intr_num: usb interrupter number
  * @sid: streamID for iommu
+ * @capture: backend supports capture streams
  **/
 struct q6usb_offload {
 	struct device *dev;
 	struct iommu_domain *domain;
 	u16 intr_num;
 	u8 sid;
+	bool capture;
 };
