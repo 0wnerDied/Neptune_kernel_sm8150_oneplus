@@ -70,6 +70,7 @@
 #define INIT_FILELEN_MAX (2 * 1024 * 1024)
 #define INIT_FILE_NAMELEN_MAX (128)
 #define INIT_LEGACY_MEMLEN_MAX (8 * 1024 * 1024)
+#define FASTRPC_LEGACY_MAX_MAP_SIZE 0x78000000
 #define FASTRPC_DEVICE_NAME	"fastrpc"
 
 /* Add memory to static PD pool, protection thru XPU */
@@ -2091,24 +2092,27 @@ static int fastrpc_get_dsp_info(struct fastrpc_user *fl, char __user *argp)
 	return 0;
 }
 
+static int fastrpc_munmap_on_dsp(struct fastrpc_user *fl, u64 raddr, u64 size)
+{
+	struct fastrpc_munmap_req_msg req = {
+		.client_id = fl->client_id,
+		.size = size,
+		.vaddr = raddr,
+	};
+	struct fastrpc_invoke_args arg = {
+		.ptr = (uintptr_t)&req, .length = sizeof(req), .fd = -1,
+	};
+	u32 sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MUNMAP, 1, 0);
+
+	return fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc, &arg);
+}
+
 static int fastrpc_req_munmap_impl(struct fastrpc_user *fl, struct fastrpc_buf *buf)
 {
-	struct fastrpc_invoke_args args[1] = { [0] = { 0 } };
-	struct fastrpc_munmap_req_msg req_msg;
 	struct device *dev = fl->sctx->dev;
 	int err;
-	u32 sc;
 
-	req_msg.client_id = fl->client_id;
-	req_msg.size = buf->size;
-	req_msg.vaddr = buf->raddr;
-
-	args[0].ptr = (u64) (uintptr_t) &req_msg;
-	args[0].length = sizeof(req_msg);
-
-	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MUNMAP, 1, 0);
-	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc,
-				      &args[0]);
+	err = fastrpc_munmap_on_dsp(fl, buf->raddr, buf->size);
 	if (!err) {
 		dev_dbg(dev, "unmmap\tpt 0x%09lx OK\n", buf->raddr);
 		fastrpc_buf_free(buf);
@@ -2155,17 +2159,38 @@ static int fastrpc_req_munmap(struct fastrpc_user *fl, char __user *argp)
 	return err;
 }
 
+static int fastrpc_mmap_on_dsp(struct fastrpc_user *fl, struct fastrpc_req_mmap *req,
+			       dma_addr_t addr, u64 size)
+{
+	struct fastrpc_phy_page page = { .addr = addr, .size = size };
+	struct fastrpc_mmap_req_msg msg = {
+		.client_id = fl->client_id,
+		.flags = req->flags,
+		.vaddr = req->vaddrin,
+		.num = sizeof(page),
+	};
+	struct fastrpc_mmap_rsp_msg rsp;
+	struct fastrpc_invoke_args args[] = {
+		{ .ptr = (uintptr_t)&msg, .length = sizeof(msg), .fd = -1 },
+		{ .ptr = (uintptr_t)&page, .length = sizeof(page), .fd = -1 },
+		{ .ptr = (uintptr_t)&rsp, .length = sizeof(rsp), .fd = -1 },
+	};
+	u32 sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MMAP, 2, 1);
+	int err;
+
+	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc, args);
+	if (!err)
+		req->vaddrout = rsp.vaddr;
+
+	return err;
+}
+
 static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 {
-	struct fastrpc_invoke_args args[3] = { [0 ... 2] = { 0 } };
 	struct fastrpc_buf *buf = NULL;
-	struct fastrpc_mmap_req_msg req_msg;
-	struct fastrpc_mmap_rsp_msg rsp_msg;
-	struct fastrpc_phy_page pages;
 	struct fastrpc_req_mmap req;
 	struct device *dev = fl->sctx->dev;
 	int err;
-	u32 sc;
 
 	if (copy_from_user(&req, argp, sizeof(req)))
 		return -EFAULT;
@@ -2188,54 +2213,26 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 		return err;
 	}
 
-	req_msg.client_id = fl->client_id;
-	req_msg.flags = req.flags;
-	req_msg.vaddr = req.vaddrin;
-	req_msg.num = sizeof(pages);
-
-	args[0].ptr = (u64) (uintptr_t) &req_msg;
-	args[0].length = sizeof(req_msg);
-
-	pages.addr = buf->dma_addr;
-	pages.size = buf->size;
-
-	args[1].ptr = (u64) (uintptr_t) &pages;
-	args[1].length = sizeof(pages);
-
-	args[2].ptr = (u64) (uintptr_t) &rsp_msg;
-	args[2].length = sizeof(rsp_msg);
-
-	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MMAP, 2, 1);
-	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc,
-				      &args[0]);
+	err = fastrpc_mmap_on_dsp(fl, &req, buf->dma_addr, buf->size);
 	if (err) {
 		dev_err(dev, "mmap error (len 0x%08llx)\n", buf->size);
 		fastrpc_buf_free(buf);
 		return err;
 	}
 
-	/* update the buffer to be able to deallocate the memory on the DSP */
-	buf->raddr = (uintptr_t) rsp_msg.vaddr;
-
-	/* let the client know the address to use */
-	req.vaddrout = rsp_msg.vaddr;
-
-	spin_lock(&fl->lock);
-	list_add_tail(&buf->node, &fl->mmaps);
-	spin_unlock(&fl->lock);
-
-	if (copy_to_user((void __user *)argp, &req, sizeof(req))) {
+	buf->raddr = req.vaddrout;
+	if (copy_to_user(argp, &req, sizeof(req))) {
+		if (!fastrpc_req_munmap_impl(fl, buf))
+			return -EFAULT;
 		err = -EFAULT;
-		goto err_assign;
 	}
 
 	dev_dbg(dev, "mmap\t\tpt 0x%09lx OK [len 0x%08llx]\n",
 		buf->raddr, buf->size);
 
-	return 0;
-
-err_assign:
-	fastrpc_req_munmap_impl(fl, buf);
+	spin_lock(&fl->lock);
+	list_add_tail(&buf->node, &fl->mmaps);
+	spin_unlock(&fl->lock);
 
 	return err;
 }
@@ -2450,14 +2447,18 @@ static int fastrpc_legacy_release(struct inode *inode, struct file *file)
 	struct fastrpc_user *fl = file->private_data;
 	struct fastrpc_channel_ctx *cctx = fl->cctx;
 	unsigned long flags;
+	bool has_mappings;
 	int err = 0;
 
 	if (fl->dsp_initialized || fl->init_mem)
 		err = fastrpc_release_current_dsp_process(fl);
-	if (err && fl->init_mem) {
+	if (err) {
 		spin_lock_irqsave(&cctx->lock, flags);
-		if (cctx->rpdev) {
-			/* Keep donated pages until the DSP stops using this channel. */
+		spin_lock(&fl->lock);
+		has_mappings = !list_empty(&fl->maps);
+		spin_unlock(&fl->lock);
+		if (cctx->rpdev && (fl->init_mem || !list_empty(&fl->mmaps) || has_mappings)) {
+			/* Keep mapped pages until the DSP stops using this channel. */
 			list_add_tail(&fl->orphan, &cctx->orphaned_users);
 			fl = NULL;
 		}
@@ -2776,6 +2777,190 @@ static int fastrpc_legacy_control(struct fastrpc_legacy_control __user *argp)
 	return -EBADRQC;
 }
 
+static int fastrpc_legacy_map(struct fastrpc_user *fl, struct fastrpc_req_mmap *req)
+{
+	struct fastrpc_buf *buf = NULL;
+	struct fastrpc_map *map = NULL;
+	int err;
+
+	if (!req->size || req->size >= FASTRPC_LEGACY_MAX_MAP_SIZE)
+		return -EINVAL;
+	if (!fl->sctx->iommu_mapped)
+		return -EOPNOTSUPP;
+
+	switch (req->flags) {
+	case ADSP_MMAP_ADD_PAGES:
+		if (req->vaddrin)
+			return -EINVAL;
+		err = fastrpc_buf_alloc(fl, fl->sctx->dev, req->size, &buf);
+		if (err)
+			return err;
+		err = fastrpc_mmap_on_dsp(fl, req, buf->dma_addr, buf->size);
+		if (err && err != -ETIMEDOUT) {
+			fastrpc_buf_free(buf);
+			return err;
+		}
+		buf->raddr = req->vaddrout;
+		list_add_tail(&buf->node, &fl->mmaps);
+		break;
+	case 0:
+	case ADSP_MMAP_DMA_BUFFER:
+		err = fastrpc_map_attach(fl, req->fd, req->size, 0, false, &map);
+		if (err)
+			return err;
+		if (map->size >= FASTRPC_LEGACY_MAX_MAP_SIZE) {
+			fastrpc_map_put(map);
+			return -EINVAL;
+		}
+		err = fastrpc_mmap_on_dsp(fl, req, map->dma_addr, map->size);
+		if (err && err != -ETIMEDOUT) {
+			fastrpc_map_put(map);
+			return err;
+		}
+		map->raddr = req->vaddrout;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	return err ?: (req->vaddrout ? 0 : -EIO);
+}
+
+static int fastrpc_legacy_unmap(struct fastrpc_user *fl, u64 raddr, u64 size)
+{
+	struct fastrpc_map *map = NULL, *iter;
+	struct fastrpc_buf *buf;
+	int err;
+
+	if (!raddr || !size)
+		return -EINVAL;
+
+	list_for_each_entry(buf, &fl->mmaps, node) {
+		if (buf->raddr == raddr && buf->size == size) {
+			err = fastrpc_munmap_on_dsp(fl, raddr, buf->size);
+			if (!err) {
+				list_del(&buf->node);
+				fastrpc_buf_free(buf);
+			}
+			return err;
+		}
+	}
+
+	spin_lock(&fl->lock);
+	list_for_each_entry(iter, &fl->maps, node) {
+		if (iter->raddr == raddr && iter->len == size) {
+			map = iter;
+			break;
+		}
+	}
+	spin_unlock(&fl->lock);
+	if (!map)
+		return -EINVAL;
+
+	err = fastrpc_munmap_on_dsp(fl, raddr, map->size);
+	if (!err) {
+		map->raddr = 0;
+		fastrpc_map_put(map);
+	}
+	return err;
+}
+
+static int fastrpc_legacy_mmap_ioctl(struct fastrpc_user *fl, unsigned int cmd,
+				     void __user *argp)
+{
+	struct fastrpc_req_mmap req = {};
+	u32 __user *out32 = NULL;
+	u64 __user *out64 = NULL;
+	int err;
+
+	if (in_compat_syscall() && cmd == FASTRPC_LEGACY_COMPAT_IOCTL_MMAP) {
+		struct fastrpc_compat_mmap __user *u = argp;
+		struct fastrpc_compat_mmap data;
+
+		if (copy_from_user(&data, u, sizeof(data)))
+			return -EFAULT;
+		req.fd = data.fd;
+		req.flags = data.flags;
+		req.vaddrin = data.vaddrin;
+		req.size = data.size;
+		out32 = &u->vaddrout;
+	} else if (in_compat_syscall() && cmd == FASTRPC_LEGACY_COMPAT_IOCTL_MMAP_64) {
+		struct fastrpc_compat_mmap64 __user *u = argp;
+		struct fastrpc_compat_mmap64 data;
+
+		if (copy_from_user(&data, u, sizeof(data)))
+			return -EFAULT;
+		req.fd = data.fd;
+		req.flags = data.flags;
+		req.vaddrin = data.vaddrin;
+		req.size = data.size;
+		out64 = &u->vaddrout;
+	} else if (!in_compat_syscall() && (cmd == FASTRPC_LEGACY_IOCTL_MMAP ||
+					    cmd == FASTRPC_LEGACY_IOCTL_MMAP_64)) {
+		struct fastrpc_req_mmap __user *u = argp;
+
+		if (copy_from_user(&req, u, sizeof(req)))
+			return -EFAULT;
+		req.vaddrout = 0;
+		out64 = &u->vaddrout;
+	} else {
+		return -ENOTTY;
+	}
+
+	mutex_lock(&fl->mutex);
+	err = fl->dsp_initialized ? fastrpc_legacy_map(fl, &req) : -EHOSTDOWN;
+	if (err)
+		goto unlock;
+
+	if (out64)
+		err = put_user(req.vaddrout, out64);
+	else if (req.vaddrout > U32_MAX)
+		err = -EOVERFLOW;
+	else
+		err = put_user((u32)req.vaddrout, out32);
+	if (err)
+		fastrpc_legacy_unmap(fl, req.vaddrout, req.size);
+
+unlock:
+	mutex_unlock(&fl->mutex);
+	return err;
+}
+
+static int fastrpc_legacy_munmap_ioctl(struct fastrpc_user *fl, unsigned int cmd,
+				       void __user *argp)
+{
+	struct fastrpc_req_munmap req;
+	int err;
+
+	if (in_compat_syscall() && cmd == FASTRPC_LEGACY_COMPAT_IOCTL_MUNMAP) {
+		struct fastrpc_compat_munmap data;
+
+		if (copy_from_user(&data, argp, sizeof(data)))
+			return -EFAULT;
+		req.vaddrout = data.vaddrout;
+		req.size = data.size;
+	} else if (in_compat_syscall() && cmd == FASTRPC_LEGACY_COMPAT_IOCTL_MUNMAP_64) {
+		struct fastrpc_compat_munmap64 data;
+
+		if (copy_from_user(&data, argp, sizeof(data)))
+			return -EFAULT;
+		req.vaddrout = data.vaddrout;
+		req.size = data.size;
+	} else if (!in_compat_syscall() && (cmd == FASTRPC_LEGACY_IOCTL_MUNMAP ||
+					    cmd == FASTRPC_LEGACY_IOCTL_MUNMAP_64)) {
+		if (copy_from_user(&req, argp, sizeof(req)))
+			return -EFAULT;
+	} else {
+		return -ENOTTY;
+	}
+
+	mutex_lock(&fl->mutex);
+	err = fl->dsp_initialized ? fastrpc_legacy_unmap(fl, req.vaddrout, req.size) : -EHOSTDOWN;
+	mutex_unlock(&fl->mutex);
+
+	return err;
+}
+
 static long fastrpc_legacy_ioctl(struct file *file, unsigned int cmd,
 				unsigned long arg)
 {
@@ -2794,6 +2979,12 @@ static long fastrpc_legacy_ioctl(struct file *file, unsigned int cmd,
 	case FASTRPC_LEGACY_INVOKE_ATTRS:
 	case FASTRPC_LEGACY_INVOKE_CRC:
 		return fastrpc_legacy_invoke(fl, cmd, (void __user *)arg);
+	case _IOC_NR(FASTRPC_LEGACY_IOCTL_MMAP):
+	case _IOC_NR(FASTRPC_LEGACY_IOCTL_MMAP_64):
+		return fastrpc_legacy_mmap_ioctl(fl, cmd, (void __user *)arg);
+	case _IOC_NR(FASTRPC_LEGACY_IOCTL_MUNMAP):
+	case _IOC_NR(FASTRPC_LEGACY_IOCTL_MUNMAP_64):
+		return fastrpc_legacy_munmap_ioctl(fl, cmd, (void __user *)arg);
 	default:
 		return fastrpc_legacy_init_process(fl, cmd, (void __user *)arg);
 	}
