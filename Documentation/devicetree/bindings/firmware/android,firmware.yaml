@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/firmware/android,firmware.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Android first-stage mount firmware data
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  On Android devices with static partitions, the first-stage init can read
+  fstab entries and the Verified Boot partition list from /firmware/android.
+
+properties:
+  compatible:
+    const: android,firmware
+
+  vbmeta:
+    type: object
+    additionalProperties: false
+    properties:
+      compatible:
+        const: android,vbmeta
+      parts:
+        $ref: /schemas/types.yaml#/definitions/string
+        description: Comma-separated names of Verified Boot partitions.
+    required:
+      - compatible
+      - parts
+
+  fstab:
+    type: object
+    additionalProperties: false
+    properties:
+      compatible:
+        const: android,fstab
+    patternProperties:
+      '^(odm|product|system|system_ext|vendor)$':
+        type: object
+        additionalProperties: false
+        properties:
+          compatible:
+            enum:
+              - android,odm
+              - android,product
+              - android,system
+              - android,system_ext
+              - android,vendor
+          dev:
+            $ref: /schemas/types.yaml#/definitions/string
+            description: Block-device path before applying the slot suffix.
+          type:
+            $ref: /schemas/types.yaml#/definitions/string
+            description: File system type.
+          mnt_flags:
+            $ref: /schemas/types.yaml#/definitions/string
+            description: Comma-separated VFS mount flags.
+          fsmgr_flags:
+            $ref: /schemas/types.yaml#/definitions/string
+            description: Comma-separated Android fs_mgr options.
+        required:
+          - compatible
+          - dev
+          - type
+          - mnt_flags
+          - fsmgr_flags
+    required:
+      - compatible
+
+required:
+  - compatible
+  - fstab
+
+additionalProperties: false
