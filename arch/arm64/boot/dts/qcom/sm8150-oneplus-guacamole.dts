@@ -89,6 +89,14 @@
 			pmsg-size = <0x200000>;
 			record-size = <0x40000>;
 		};
+
+		wlan_iova_low: wlan-iova-low {
+			iommu-addresses = <&wifi 0 0 0 0xa0000000>;
+		};
+
+		wlan_iova_high: wlan-iova-high {
+			iommu-addresses = <&wifi 0 0xb0000000 0 0x50000000>;
+		};
 	};
 };
 
@@ -431,4 +439,51 @@
 
 &vreg_l17a_3p0 {
 	regulator-min-microvolt = <3008000>;
+};
+
+&wifi {
+	compatible = "qcom,sm8150-icnss", "qcom,icnss";
+
+	/delete-property/ clocks;
+	/delete-property/ clock-names;
+	/delete-property/ interrupts;
+
+	interrupts-extended = <&intc GIC_SPI 414 IRQ_TYPE_LEVEL_HIGH>,
+			      <&intc GIC_SPI 415 IRQ_TYPE_LEVEL_HIGH>,
+			      <&intc GIC_SPI 416 IRQ_TYPE_LEVEL_HIGH>,
+			      <&intc GIC_SPI 417 IRQ_TYPE_LEVEL_HIGH>,
+			      <&intc GIC_SPI 418 IRQ_TYPE_LEVEL_HIGH>,
+			      <&intc GIC_SPI 419 IRQ_TYPE_LEVEL_HIGH>,
+			      <&intc GIC_SPI 420 IRQ_TYPE_LEVEL_HIGH>,
+			      <&intc GIC_SPI 421 IRQ_TYPE_LEVEL_HIGH>,
+			      <&intc GIC_SPI 422 IRQ_TYPE_LEVEL_HIGH>,
+			      <&intc GIC_SPI 423 IRQ_TYPE_LEVEL_HIGH>,
+			      <&intc GIC_SPI 424 IRQ_TYPE_LEVEL_HIGH>,
+			      <&intc GIC_SPI 425 IRQ_TYPE_LEVEL_HIGH>,
+			      <&wlan_smp2p_in 0 IRQ_TYPE_EDGE_RISING>,
+			      <&wlan_smp2p_in 1 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "ce0", "ce1", "ce2", "ce3", "ce4", "ce5", "ce6",
+			  "ce7", "ce8", "ce9", "ce10", "ce11",
+			  "fw-error-fatal", "fw-early-crash";
+
+	memory-region = <&wlan_mem>, <&wlan_iova_low>, <&wlan_iova_high>;
+	qcom,wlan-msa-fixed-region = <&wlan_mem>;
+	qcom,wlan-iova-ranges = <0xa0000000 0x10000000>, <0xb0000000 0x10000>;
+
+	vdd-cx-mx-supply = <&vreg_l1a_0p75>;
+	vdd-1.8-xo-supply = <&vreg_l7a_1p8>;
+	vdd-1.3-rfa-supply = <&vreg_l2c_1p3>;
+	vdd-3.3-ch0-supply = <&vreg_l11c_3p3>;
+	qcom,vdd-3.3-ch0-config = <3104000 3312000>;
+
+	status = "disabled";
+};
+
+&{/smp2p-mpss} {
+	wlan_smp2p_in: wlan-modem-to-ap {
+		qcom,entry-name = "wlan";
+		interrupt-controller;
+		#address-cells = <0>;
+		#interrupt-cells = <2>;
+	};
 };
