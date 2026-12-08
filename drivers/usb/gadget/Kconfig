@@ -398,6 +398,15 @@ config USB_CONFIGFS_F_FS
 	  implemented in kernel space (for instance Ethernet, serial or
 	  mass storage) and other are implemented in user space.
 
+config USB_CONFIGFS_F_MTP
+	bool "Android MTP and PTP"
+	depends on USB_CONFIGFS=y
+	help
+	  Provide the MTP and PTP configfs functions used by older
+	  Android USB configurations. Android's media transfer server
+	  exchanges protocol packets, file data and events through
+	  the /dev/mtp_usb device.
+
 config USB_CONFIGFS_F_ACC
 	bool "Android Open Accessory"
 	depends on USB_CONFIGFS=y && HID=y
