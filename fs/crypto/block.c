@@ -16,6 +16,7 @@
 #include <linux/blk-crypto.h>
 #include <linux/blkdev.h>
 #include <linux/export.h>
+#include <linux/magic.h>
 #include <linux/sched/mm.h>
 #include <linux/slab.h>
 #include <linux/uio.h>
@@ -34,7 +35,7 @@ fscrypt_get_devices(struct super_block *sb,
 
 bool fscrypt_legacy_ice_supported(struct super_block *sb)
 {
-	const struct blk_crypto_config cfg = {
+	struct blk_crypto_config cfg = {
 		.crypto_mode = BLK_ENCRYPTION_MODE_AES_256_XTS,
 		.data_unit_size = 4096,
 		.dun_bytes = sizeof(__le64),
@@ -44,11 +45,22 @@ bool fscrypt_legacy_ice_supported(struct super_block *sb)
 	struct block_device *devs[FSCRYPT_MAX_DEVICES];
 	unsigned int num_devs;
 
-	if (!(sb->s_flags & SB_INLINECRYPT) || sb->s_blocksize != 4096 ||
-	    !sb->s_cop->has_32bit_inodes || !sb->s_cop->has_stable_inodes ||
-	    !sb->s_cop->has_stable_inodes(sb) ||
-	    fscrypt_max_file_dun_bits(sb, sb->s_blocksize_bits) > 32)
+	if (!(sb->s_flags & SB_INLINECRYPT) || sb->s_blocksize != 4096)
 		return false;
+
+	switch (sb->s_magic) {
+	case EXT4_SUPER_MAGIC:
+		cfg.flags |= BLK_CRYPTO_CFG_DUN_FROM_SECTOR;
+		break;
+	case F2FS_SUPER_MAGIC:
+		if (!sb->s_cop->has_32bit_inodes || !sb->s_cop->has_stable_inodes ||
+		    !sb->s_cop->has_stable_inodes(sb) ||
+		    fscrypt_max_file_dun_bits(sb, sb->s_blocksize_bits) > 32)
+			return false;
+		break;
+	default:
+		return false;
+	}
 
 	num_devs = fscrypt_get_devices(sb, devs);
 	for (unsigned int i = 0; i < num_devs; i++)
@@ -110,6 +122,7 @@ int fscrypt_prepare_inline_crypt_key(struct fscrypt_prepared_key *prep_key,
 	const struct inode *inode = ci->ci_inode;
 	struct super_block *sb = inode->i_sb;
 	bool inlinecrypt = sb->s_flags & SB_INLINECRYPT;
+	int cfg_flags = inlinecrypt ? BLK_CRYPTO_CFG_ALLOW_HW : 0;
 	struct fscrypt_mode *mode = ci->ci_mode;
 	enum blk_crypto_key_type key_type = is_hw_wrapped ?
 		BLK_CRYPTO_KEY_TYPE_HW_WRAPPED : BLK_CRYPTO_KEY_TYPE_RAW;
@@ -134,11 +147,14 @@ int fscrypt_prepare_inline_crypt_key(struct fscrypt_prepared_key *prep_key,
 	if (!blk_key)
 		return -ENOMEM;
 
+	if (mode == &fscrypt_modes[FSCRYPT_MODE_PRIVATE] &&
+	    sb->s_magic == EXT4_SUPER_MAGIC)
+		cfg_flags |= BLK_CRYPTO_CFG_DUN_FROM_SECTOR;
+
 	err = blk_crypto_init_key(blk_key, key_bytes, key_size, key_type,
 				  mode->blk_crypto_mode,
 				  fscrypt_get_dun_bytes(ci),
-				  1U << ci->ci_data_unit_bits,
-				  inlinecrypt ? BLK_CRYPTO_CFG_ALLOW_HW : 0);
+				  1U << ci->ci_data_unit_bits, cfg_flags);
 	if (err) {
 		fscrypt_err(inode, "Error %d initializing blk-crypto key", err);
 		goto fail;
