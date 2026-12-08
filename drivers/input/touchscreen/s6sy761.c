@@ -254,7 +254,7 @@ static irqreturn_t s6sy761_irq_handler(int irq, void *dev)
 					    S6SY761_READ_ONE_EVENT,
 					    S6SY761_EVENT_SIZE,
 					    sdata->data);
-	if (ret < 0) {
+	if (ret != S6SY761_EVENT_SIZE) {
 		dev_err(&sdata->client->dev, "failed to read events\n");
 		return IRQ_HANDLED;
 	}
