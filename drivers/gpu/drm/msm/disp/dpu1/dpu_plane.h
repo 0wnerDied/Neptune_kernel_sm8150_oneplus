@@ -14,12 +14,20 @@
 #include "dpu_hw_mdss.h"
 #include "dpu_hw_sspp.h"
 
+enum dpu_plane_custom_role {
+	DPU_PLANE_CUSTOM_NONE,
+	DPU_PLANE_CUSTOM_FINGERPRINT_ICON,
+	DPU_PLANE_CUSTOM_FINGERPRINT_PRESSED,
+	DPU_PLANE_CUSTOM_AOD,
+};
+
 /**
  * struct dpu_plane_state: Define dpu extension of drm plane state object
  * @base:	base drm plane state object
  * @pipe:	software pipe description array
  * @pipe_cfg:	software pipe configuration array
  * @stage:	assigned by crtc blender
+ * @custom_role: OnePlus layer role supplied by the compositor
  * @needs_qos_remap: qos remap settings need to be updated
  * @multirect_index: index of the rectangle of SSPP
  * @multirect_mode: parallel or time multiplex multirect mode
@@ -34,6 +42,7 @@ struct dpu_plane_state {
 	struct dpu_sw_pipe pipe[PIPES_PER_PLANE];
 	struct dpu_sw_pipe_cfg pipe_cfg[PIPES_PER_PLANE];
 	enum dpu_stage stage;
+	enum dpu_plane_custom_role custom_role;
 	bool needs_qos_remap;
 	bool pending;
 
