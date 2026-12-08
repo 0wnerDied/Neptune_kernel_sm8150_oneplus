@@ -116,7 +116,7 @@
 		enable-active-high;
 		pinctrl-0 = <&s5k3m5_vana_en>;
 		pinctrl-names = "default";
-		status = "disabled";
+		status = "okay";
 	};
 
 	touch_vdd: regulator-touch-vdd {
@@ -326,6 +326,7 @@
 	qcom,icp = <&cam_icp>;
 	vdda-0p9-supply = <&vdda_csi_0_0p9>;
 	vdda-1p2-supply = <&vreg_l3c_1p2>;
+	status = "okay";
 
 	ports {
 		port@0 {
@@ -365,6 +366,10 @@
 	};
 };
 
+&cci0 {
+	status = "okay";
+};
+
 &cci0_i2c0 {
 	clock-frequency = <400000>;
 
@@ -389,7 +394,7 @@
 		orientation = <1>;
 		rotation = <90>;
 
-		status = "disabled";
+		status = "okay";
 
 		port {
 			s5k3m5_ep: endpoint {
