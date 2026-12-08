@@ -1306,7 +1306,8 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 	u8 val;
 	int i;
 
-	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
+	settle_cnt = cfg->settle_count >= 0 ? cfg->settle_count :
+		     csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
 
 	/* C-PHY trios use the odd lane bits and have no separate clock. */
 	val = is_cphy ? 0 : CSIPHY_3PH_CMN_CSI_COMMON_CTRL5_CLK_ENABLE;

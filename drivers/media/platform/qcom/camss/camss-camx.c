@@ -77,6 +77,7 @@ static int camss_camx_session(struct camss_camx *camx,
 			return -ENOENT;
 		if (camx->ife.session == info.session_hdl ||
 		    camss_camx_flash_session_busy(camx, info.session_hdl) ||
+		    camss_camx_csiphy_session_busy(camx, info.session_hdl) ||
 		    camss_camx_sensor_session_busy(camx, info.session_hdl))
 			return -EBUSY;
 		camss_camx_handle_drop(ctx, info.session_hdl);
@@ -156,6 +157,7 @@ static int camss_camx_release(struct file *file)
 	camss_camx_ife_release(camx);
 	camss_camx_flash_release(camx);
 	camss_camx_sensors_release(camx);
+	camss_camx_csiphy_release_all(camx);
 	if (ctx->mem)
 		cam_crm_mem_close(ctx->mem);
 	camx->owner = NULL;
@@ -324,7 +326,7 @@ static int camss_camx_init(struct camss *camss)
 	if (!domain || !iommu_is_dma_domain(domain))
 		return -ENODEV;
 
-	camx = kzalloc_obj(*camx);
+	camx = kzalloc_flex(*camx, csiphys, camss->res->csiphy_num);
 	if (!camx)
 		return -ENOMEM;
 
@@ -375,9 +377,13 @@ static int camss_camx_init(struct camss *camss)
 	if (ret)
 		goto unregister_video;
 
-	ret = camss_camx_flash_register(camss, camx);
+	ret = camss_camx_csiphy_register(camss, camx);
 	if (ret)
 		goto unregister_ife;
+
+	ret = camss_camx_flash_register(camss, camx);
+	if (ret)
+		goto unregister_csiphy;
 
 	camx->video = video;
 	mutex_lock(&camx->lock);
@@ -391,6 +397,8 @@ static int camss_camx_init(struct camss *camss)
 		return 0;
 
 	camss_camx_flash_unregister(camx);
+unregister_csiphy:
+	camss_camx_csiphy_unregister(camx);
 unregister_ife:
 	video_unregister_device(camx->ife.node);
 unregister_video:
@@ -427,6 +435,7 @@ void camss_camx_unregister(struct camss *camss)
 	mutex_lock(&camx->lock);
 	camx->online = false;
 	camss_camx_ife_release(camx);
+	camss_camx_csiphy_release_all(camx);
 	if (camx->owner) {
 		cam_crm_mem_close(camx->owner->mem);
 		camx->owner->mem = NULL;
@@ -434,6 +443,7 @@ void camss_camx_unregister(struct camss *camss)
 	mutex_unlock(&camx->lock);
 
 	camss_camx_flash_unregister(camx);
+	camss_camx_csiphy_unregister(camx);
 	media_device_unregister(&camx->media);
 	video_unregister_device(camx->ife.node);
 	video_unregister_device(camx->video);

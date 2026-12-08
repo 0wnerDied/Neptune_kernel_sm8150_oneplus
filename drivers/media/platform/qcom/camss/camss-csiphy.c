@@ -260,26 +260,31 @@ static int csiphy_set_power(struct v4l2_subdev *sd, int on)
 }
 
 /*
- * csiphy_stream_on - Enable streaming on CSIPHY module
+ * msm_csiphy_stream_on - Enable streaming on CSIPHY module
  * @csiphy: CSIPHY device
+ * @settle_count: Hardware settle count, or -1 to use the current link rate
  *
  * Helper function to enable streaming on CSIPHY module.
  * Main configuration of CSIPHY module is also done here.
  *
  * Return 0 on success or a negative error code otherwise
  */
-static int csiphy_stream_on(struct csiphy_device *csiphy)
+int msm_csiphy_stream_on(struct csiphy_device *csiphy, int settle_count)
 {
-	struct csiphy_config *cfg = &csiphy->cfg;
+	struct csiphy_config cfg = csiphy->cfg;
 	s64 link_freq;
-	u8 lane_mask = csiphy->res->hw_ops->get_lane_mask(&cfg->csi2->lane_cfg);
-	u8 bpp = csiphy_get_bpp(csiphy->res->formats->formats, csiphy->res->formats->nformats,
-				csiphy->fmt[MSM_CSIPHY_PAD_SINK].code);
-	u8 num_lanes = csiphy->cfg.csi2->lane_cfg.num_data;
+	u8 lane_mask, bpp, num_lanes;
 	u8 val;
 
+	if (!cfg.csi2)
+		return -ENOLINK;
+	cfg.settle_count = settle_count;
+	lane_mask = csiphy->res->hw_ops->get_lane_mask(&cfg.csi2->lane_cfg);
+	bpp = csiphy_get_bpp(csiphy->res->formats->formats, csiphy->res->formats->nformats,
+			     csiphy->fmt[MSM_CSIPHY_PAD_SINK].code);
+	num_lanes = cfg.csi2->lane_cfg.num_data;
 	link_freq = camss_get_link_freq(&csiphy->subdev.entity, bpp, num_lanes,
-				       csiphy->cfg.csi2->lane_cfg.bus_type ==
+				       cfg.csi2->lane_cfg.bus_type ==
 				       V4L2_MBUS_CSI2_CPHY);
 
 	if (link_freq < 0) {
@@ -290,12 +295,12 @@ static int csiphy_stream_on(struct csiphy_device *csiphy)
 
 	if (csiphy->base_clk_mux) {
 		val = readl_relaxed(csiphy->base_clk_mux);
-		if (cfg->combo_mode && (lane_mask & 0x18) == 0x18) {
+		if (cfg.combo_mode && (lane_mask & 0x18) == 0x18) {
 			val &= ~0xf0;
-			val |= cfg->csid_id << 4;
+			val |= cfg.csid_id << 4;
 		} else {
 			val &= ~0xf;
-			val |= cfg->csid_id;
+			val |= cfg.csid_id;
 		}
 		writel_relaxed(val, csiphy->base_clk_mux);
 
@@ -303,18 +308,18 @@ static int csiphy_stream_on(struct csiphy_device *csiphy)
 		wmb();
 	}
 
-	csiphy->res->hw_ops->lanes_enable(csiphy, cfg, link_freq, lane_mask);
+	csiphy->res->hw_ops->lanes_enable(csiphy, &cfg, link_freq, lane_mask);
 
 	return 0;
 }
 
 /*
- * csiphy_stream_off - Disable streaming on CSIPHY module
+ * msm_csiphy_stream_off - Disable streaming on CSIPHY module
  * @csiphy: CSIPHY device
  *
  * Helper function to disable streaming on CSIPHY module
  */
-static void csiphy_stream_off(struct csiphy_device *csiphy)
+void msm_csiphy_stream_off(struct csiphy_device *csiphy)
 {
 	csiphy->res->hw_ops->lanes_disable(csiphy, &csiphy->cfg);
 }
@@ -333,9 +338,9 @@ static int csiphy_set_stream(struct v4l2_subdev *sd, int enable)
 	int ret = 0;
 
 	if (enable)
-		ret = csiphy_stream_on(csiphy);
+		ret = msm_csiphy_stream_on(csiphy, -1);
 	else
-		csiphy_stream_off(csiphy);
+		msm_csiphy_stream_off(csiphy);
 
 	return ret;
 }
