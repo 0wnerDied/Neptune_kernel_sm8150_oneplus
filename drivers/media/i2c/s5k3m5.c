@@ -14,6 +14,7 @@
 #include <linux/string.h>
 #include <linux/units.h>
 #include <media/i2c/s5k3m5.h>
+#include <media/mipi-csi2.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -86,6 +87,9 @@ struct s5k3m5_mode {
 	u32 vts;			/* Default vertical timing size */
 	u32 exposure;			/* Default exposure value */
 
+	struct v4l2_rect crop;
+	u16 pdaf_width;
+	u16 pdaf_height;
 	const struct s5k3m5_reg_list reg_list;	/* Sensor register setting */
 };
 
@@ -159,7 +163,7 @@ struct s5k3m5 {
 	const struct firmware *init_firmware;
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
 	enum camx_sensor_state camx_state;
-	u32 camx_saved_code;
+	const struct s5k3m5_mode *camx_mode;
 	u8 camx_stream_commands;
 #endif
 };
@@ -792,15 +796,228 @@ static const struct cci_reg_sequence s5k3m5_guacamole_regs[] = {
 	{ CCI_REG16(0x0b34), 0x0001 },
 };
 
-static const struct s5k3m5_mode s5k3m5_guacamole_mode = {
-	.width = 4208,
-	.height = 3120,
-	.hts = 4848,
-	.vts = 3303,
-	.exposure = 256,
-	.reg_list = {
-		.regs = s5k3m5_guacamole_regs,
-		.num_regs = ARRAY_SIZE(s5k3m5_guacamole_regs),
+static const struct cci_reg_sequence s5k3m5_guacamole_3264x2448_regs[] = {
+	{ CCI_REG16(0x6214), 0x7971 },
+	{ CCI_REG16(0x6218), 0x7150 },
+	{ CCI_REG16(0x0344), 0x01e0 },
+	{ CCI_REG16(0x0346), 0x0158 },
+	{ CCI_REG16(0x0348), 0x0e9f },
+	{ CCI_REG16(0x034a), 0x0ae7 },
+	{ CCI_REG16(0x034c), 0x0cc0 },
+	{ CCI_REG16(0x034e), 0x0990 },
+	{ CCI_REG16(0x0340), 0x0a10 },
+	{ CCI_REG16(0x0342), 0x1850 },
+	{ CCI_REG16(0x0900), 0x0011 },
+	{ CCI_REG16(0x0380), 0x0001 },
+	{ CCI_REG16(0x0382), 0x0001 },
+	{ CCI_REG16(0x0384), 0x0001 },
+	{ CCI_REG16(0x0386), 0x0001 },
+	{ CCI_REG16(0x0402), 0x1010 },
+	{ CCI_REG16(0x0404), 0x1000 },
+	{ CCI_REG16(0x0350), 0x0000 },
+	{ CCI_REG16(0x0352), 0x0000 },
+	{ CCI_REG16(0x0136), 0x1333 },
+	{ CCI_REG16(0x013e), 0x0001 },
+	{ CCI_REG16(0x0300), 0x0008 },
+	{ CCI_REG16(0x0302), 0x0001 },
+	{ CCI_REG16(0x0304), 0x0005 },
+	{ CCI_REG16(0x0306), 0x00fb },
+	{ CCI_REG16(0x0308), 0x0008 },
+	{ CCI_REG16(0x030a), 0x0001 },
+	{ CCI_REG16(0x030c), 0x0000 },
+	{ CCI_REG16(0x030e), 0x0003 },
+	{ CCI_REG16(0x0310), 0x0071 },
+	{ CCI_REG16(0x0312), 0x0000 },
+	{ CCI_REG16(0x0b06), 0x0101 },
+	{ CCI_REG16(0x6028), 0x2000 },
+	{ CCI_REG16(0x602a), 0x1ff6 },
+	{ CCI_REG16(0x6f12), 0x0000 },
+	{ CCI_REG16(0x021e), 0x0000 },
+	{ CCI_REG16(0x0202), 0x0100 },
+	{ CCI_REG16(0x0204), 0x0020 },
+	{ CCI_REG16(0x0d00), 0x0101 },
+	{ CCI_REG16(0x0d02), 0x0101 },
+	{ CCI_REG16(0x0114), 0x0301 },
+	{ CCI_REG16(0x0d06), 0x0198 },
+	{ CCI_REG16(0x0d08), 0x0260 },
+	{ CCI_REG16(0x6028), 0x2000 },
+	{ CCI_REG16(0x602a), 0x0f10 },
+	{ CCI_REG16(0x6f12), 0x0003 },
+	{ CCI_REG16(0x602a), 0x0f12 },
+	{ CCI_REG16(0x6f12), 0x0200 },
+	{ CCI_REG16(0x602a), 0x2bc0 },
+	{ CCI_REG16(0x6f12), 0x0001 },
+	{ CCI_REG16(0x0b30), 0x0000 },
+	{ CCI_REG16(0x0b32), 0x0001 },
+	{ CCI_REG16(0x0b34), 0x0001 },
+};
+
+static const struct cci_reg_sequence s5k3m5_guacamole_2104x1560_regs[] = {
+	{ CCI_REG16(0x6214), 0x7971 },
+	{ CCI_REG16(0x6218), 0x7150 },
+	{ CCI_REG16(0x0344), 0x0000 },
+	{ CCI_REG16(0x0346), 0x0008 },
+	{ CCI_REG16(0x0348), 0x1077 },
+	{ CCI_REG16(0x034a), 0x0c37 },
+	{ CCI_REG16(0x034c), 0x0838 },
+	{ CCI_REG16(0x034e), 0x0618 },
+	{ CCI_REG16(0x0340), 0x0678 },
+	{ CCI_REG16(0x0342), 0x12f0 },
+	{ CCI_REG16(0x0900), 0x0112 },
+	{ CCI_REG16(0x0380), 0x0001 },
+	{ CCI_REG16(0x0382), 0x0001 },
+	{ CCI_REG16(0x0384), 0x0001 },
+	{ CCI_REG16(0x0386), 0x0003 },
+	{ CCI_REG16(0x0402), 0x1010 },
+	{ CCI_REG16(0x0404), 0x2000 },
+	{ CCI_REG16(0x0350), 0x0004 },
+	{ CCI_REG16(0x0352), 0x0000 },
+	{ CCI_REG16(0x0136), 0x1333 },
+	{ CCI_REG16(0x013e), 0x0001 },
+	{ CCI_REG16(0x0300), 0x0008 },
+	{ CCI_REG16(0x0302), 0x0001 },
+	{ CCI_REG16(0x0304), 0x0005 },
+	{ CCI_REG16(0x0306), 0x00fb },
+	{ CCI_REG16(0x0308), 0x0008 },
+	{ CCI_REG16(0x030a), 0x0001 },
+	{ CCI_REG16(0x030c), 0x0000 },
+	{ CCI_REG16(0x030e), 0x0003 },
+	{ CCI_REG16(0x0310), 0x0071 },
+	{ CCI_REG16(0x0312), 0x0000 },
+	{ CCI_REG16(0x0b06), 0x0101 },
+	{ CCI_REG16(0x6028), 0x2000 },
+	{ CCI_REG16(0x602a), 0x1ff6 },
+	{ CCI_REG16(0x6f12), 0x0000 },
+	{ CCI_REG16(0x021e), 0x0000 },
+	{ CCI_REG16(0x0202), 0x0100 },
+	{ CCI_REG16(0x0204), 0x0020 },
+	{ CCI_REG16(0x0d00), 0x0101 },
+	{ CCI_REG16(0x0d02), 0x0101 },
+	{ CCI_REG16(0x0114), 0x0301 },
+	{ CCI_REG16(0x0d06), 0x0208 },
+	{ CCI_REG16(0x0d08), 0x0300 },
+	{ CCI_REG16(0x6028), 0x2000 },
+	{ CCI_REG16(0x602a), 0x0f10 },
+	{ CCI_REG16(0x6f12), 0x0003 },
+	{ CCI_REG16(0x602a), 0x0f12 },
+	{ CCI_REG16(0x6f12), 0x0200 },
+	{ CCI_REG16(0x602a), 0x2bc0 },
+	{ CCI_REG16(0x6f12), 0x0001 },
+	{ CCI_REG16(0x0b30), 0x0000 },
+	{ CCI_REG16(0x0b32), 0x0001 },
+	{ CCI_REG16(0x0b34), 0x0001 },
+};
+
+static const struct cci_reg_sequence s5k3m5_guacamole_1312x738_regs[] = {
+	{ CCI_REG16(0x6214), 0x7971 },
+	{ CCI_REG16(0x6218), 0x7150 },
+	{ CCI_REG16(0x0344), 0x0090 },
+	{ CCI_REG16(0x0346), 0x01ce },
+	{ CCI_REG16(0x0348), 0x0fef },
+	{ CCI_REG16(0x034a), 0x0a73 },
+	{ CCI_REG16(0x034c), 0x0520 },
+	{ CCI_REG16(0x034e), 0x02e2 },
+	{ CCI_REG16(0x0340), 0x033c },
+	{ CCI_REG16(0x0342), 0x12f0 },
+	{ CCI_REG16(0x0900), 0x0113 },
+	{ CCI_REG16(0x0380), 0x0001 },
+	{ CCI_REG16(0x0382), 0x0001 },
+	{ CCI_REG16(0x0384), 0x0001 },
+	{ CCI_REG16(0x0386), 0x0005 },
+	{ CCI_REG16(0x0402), 0x1010 },
+	{ CCI_REG16(0x0404), 0x3000 },
+	{ CCI_REG16(0x0350), 0x0000 },
+	{ CCI_REG16(0x0352), 0x0000 },
+	{ CCI_REG16(0x0136), 0x1333 },
+	{ CCI_REG16(0x013e), 0x0001 },
+	{ CCI_REG16(0x0300), 0x0008 },
+	{ CCI_REG16(0x0302), 0x0001 },
+	{ CCI_REG16(0x0304), 0x0005 },
+	{ CCI_REG16(0x0306), 0x00fb },
+	{ CCI_REG16(0x0308), 0x0008 },
+	{ CCI_REG16(0x030a), 0x0001 },
+	{ CCI_REG16(0x030c), 0x0000 },
+	{ CCI_REG16(0x030e), 0x0003 },
+	{ CCI_REG16(0x0310), 0x0071 },
+	{ CCI_REG16(0x0312), 0x0000 },
+	{ CCI_REG16(0x0b06), 0x0101 },
+	{ CCI_REG16(0x6028), 0x2000 },
+	{ CCI_REG16(0x602a), 0x1ff6 },
+	{ CCI_REG16(0x6f12), 0x0000 },
+	{ CCI_REG16(0x021e), 0x0000 },
+	{ CCI_REG16(0x0202), 0x0100 },
+	{ CCI_REG16(0x0204), 0x0020 },
+	{ CCI_REG16(0x0d00), 0x0101 },
+	{ CCI_REG16(0x0d02), 0x0101 },
+	{ CCI_REG16(0x0114), 0x0301 },
+	{ CCI_REG16(0x0d06), 0x0000 },
+	{ CCI_REG16(0x0d08), 0x0000 },
+	{ CCI_REG16(0x6028), 0x2000 },
+	{ CCI_REG16(0x602a), 0x0f10 },
+	{ CCI_REG16(0x6f12), 0x0003 },
+	{ CCI_REG16(0x602a), 0x0f12 },
+	{ CCI_REG16(0x6f12), 0x0200 },
+	{ CCI_REG16(0x602a), 0x2bc0 },
+	{ CCI_REG16(0x6f12), 0x0001 },
+	{ CCI_REG16(0x0b30), 0x0000 },
+	{ CCI_REG16(0x0b32), 0x0000 },
+	{ CCI_REG16(0x0b34), 0x0001 },
+};
+
+static const struct s5k3m5_mode s5k3m5_guacamole_modes[] = {
+	{
+		.width = 4208,
+		.height = 3120,
+		.hts = 4848,
+		.vts = 3303,
+		.exposure = 256,
+		.crop = { 0, 8, 4216, 3120 },
+		.pdaf_width = 520,
+		.pdaf_height = 768,
+		.reg_list = {
+			.regs = s5k3m5_guacamole_regs,
+			.num_regs = ARRAY_SIZE(s5k3m5_guacamole_regs),
+		},
+	},
+	{
+		.width = 3264,
+		.height = 2448,
+		.hts = 6224,
+		.vts = 2576,
+		.exposure = 256,
+		.crop = { 480, 344, 3264, 2448 },
+		.pdaf_width = 408,
+		.pdaf_height = 608,
+		.reg_list = {
+			.regs = s5k3m5_guacamole_3264x2448_regs,
+			.num_regs = ARRAY_SIZE(s5k3m5_guacamole_3264x2448_regs),
+		},
+	},
+	{
+		.width = 2104,
+		.height = 1560,
+		.hts = 4848,
+		.vts = 1656,
+		.exposure = 256,
+		.crop = { 0, 8, 4216, 3120 },
+		.pdaf_width = 520,
+		.pdaf_height = 768,
+		.reg_list = {
+			.regs = s5k3m5_guacamole_2104x1560_regs,
+			.num_regs = ARRAY_SIZE(s5k3m5_guacamole_2104x1560_regs),
+		},
+	},
+	{
+		.width = 1312,
+		.height = 738,
+		.hts = 4848,
+		.vts = 828,
+		.exposure = 256,
+		.crop = { 144, 462, 3936, 2214 },
+		.reg_list = {
+			.regs = s5k3m5_guacamole_1312x738_regs,
+			.num_regs = ARRAY_SIZE(s5k3m5_guacamole_1312x738_regs),
+		},
 	},
 };
 
@@ -838,8 +1055,8 @@ static const struct s5k3m5_profile s5k3m5_generic_profile = {
 };
 
 static const struct s5k3m5_profile s5k3m5_guacamole_profile = {
-	.modes = &s5k3m5_guacamole_mode,
-	.num_modes = 1,
+	.modes = s5k3m5_guacamole_modes,
+	.num_modes = ARRAY_SIZE(s5k3m5_guacamole_modes),
 	.mclk_rate = S5K3M5_MCLK_FREQ_19P2MHZ,
 	.link_freq = S5K3M5_LINK_FREQ_723P2MHZ,
 	/* The pixel array and D-PHY use separate PLLs. */
@@ -1164,6 +1381,11 @@ static u32 s5k3m5_get_format_code(struct s5k3m5 *s5k3m5)
 {
 	unsigned int i;
 
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (s5k3m5->camx_state != CAMX_SENSOR_IDLE)
+		return s5k3m5_mbus_formats[0];
+#endif
+
 	i = (s5k3m5->vflip->val ? 2 : 0) | (s5k3m5->hflip->val ? 1 : 0);
 
 	return s5k3m5_mbus_formats[i];
@@ -1197,6 +1419,9 @@ static int s5k3m5_set_pad_format(struct v4l2_subdev *sd,
 		return -EBUSY;
 #endif
 
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && v4l2_subdev_is_streaming(sd))
+		return -EBUSY;
+
 	mode = v4l2_find_nearest_size(s5k3m5->profile->modes,
 				      s5k3m5->profile->num_modes,
 				      width, height,
@@ -1207,6 +1432,8 @@ static int s5k3m5_set_pad_format(struct v4l2_subdev *sd,
 	/* Format code could be updated with respect to flip controls */
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY || s5k3m5->mode == mode)
 		goto set_format;
+
+	s5k3m5->mode = mode;
 
 	/* Update limits and set FPS and exposure to default values */
 	hblank = mode->hts - mode->width;
@@ -1225,8 +1452,6 @@ static int s5k3m5_set_pad_format(struct v4l2_subdev *sd,
 
 	if (s5k3m5->sd.ctrl_handler->error)
 		return s5k3m5->sd.ctrl_handler->error;
-
-	s5k3m5->mode = mode;
 
 set_format:
 	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
@@ -1269,25 +1494,116 @@ static int s5k3m5_enum_frame_size(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static const struct s5k3m5_mode *s5k3m5_active_mode(struct s5k3m5 *sensor)
+{
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (sensor->camx_mode)
+		return sensor->camx_mode;
+#endif
+
+	return sensor->mode;
+}
+
 static int s5k3m5_get_selection(struct v4l2_subdev *sd,
-				struct v4l2_subdev_state *sd_state,
+				struct v4l2_subdev_state *state,
 				struct v4l2_subdev_selection *sel)
 {
-	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
+	struct s5k3m5 *sensor = to_s5k3m5(sd);
+	const struct s5k3m5_mode *mode = s5k3m5_active_mode(sensor);
 
 	if (sel->which != V4L2_SUBDEV_FORMAT_ACTIVE)
 		return -EINVAL;
 
 	switch (sel->target) {
 	case V4L2_SEL_TGT_CROP:
+		if (mode->crop.width) {
+			sel->r = mode->crop;
+			return 0;
+		}
+		break;
 	case V4L2_SEL_TGT_CROP_BOUNDS:
-		sel->r.left = 0;
-		sel->r.top = 0;
-		sel->r.width = s5k3m5->mode->width;
-		sel->r.height = s5k3m5->mode->width;
-		return 0;
+		if (sensor->profile == &s5k3m5_guacamole_profile) {
+			sel->r = s5k3m5_guacamole_modes[0].crop;
+			return 0;
+		}
+		break;
 	default:
 		return -EINVAL;
+	}
+
+	sel->r = (struct v4l2_rect) { .width = mode->width, .height = mode->height };
+	return 0;
+}
+
+static int s5k3m5_enum_frame_interval(struct v4l2_subdev *sd,
+				      struct v4l2_subdev_state *state,
+				      struct v4l2_subdev_frame_interval_enum *fie)
+{
+	struct s5k3m5 *sensor = to_s5k3m5(sd);
+	const struct s5k3m5_profile *profile = sensor->profile;
+	unsigned int i;
+
+	if (fie->index || fie->code != s5k3m5_get_format_code(sensor))
+		return -EINVAL;
+
+	for (i = 0; i < profile->num_modes; i++) {
+		const struct s5k3m5_mode *mode = &profile->modes[i];
+
+		if (mode->width == fie->width && mode->height == fie->height) {
+			fie->interval.numerator = mode->hts * mode->vts;
+			fie->interval.denominator = profile->pixel_rate;
+			return 0;
+		}
+	}
+
+	return -EINVAL;
+}
+
+static int s5k3m5_get_frame_interval(struct v4l2_subdev *sd,
+				     struct v4l2_subdev_state *state,
+				     struct v4l2_subdev_frame_interval *fi)
+{
+	struct s5k3m5 *sensor = to_s5k3m5(sd);
+	const struct s5k3m5_mode *mode = s5k3m5_active_mode(sensor);
+	u32 vts = mode->vts;
+
+	if (fi->which != V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EINVAL;
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (sensor->camx_state == CAMX_SENSOR_IDLE)
+#endif
+		vts = mode->height + sensor->vblank->val;
+
+	fi->interval.numerator = mode->hts * vts;
+	fi->interval.denominator = sensor->profile->pixel_rate;
+	return 0;
+}
+
+static int s5k3m5_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				 struct v4l2_mbus_frame_desc *fd)
+{
+	struct s5k3m5 *sensor = to_s5k3m5(sd);
+	const struct s5k3m5_mode *mode;
+
+	if (pad)
+		return -EINVAL;
+
+	guard(mutex)(sd->state_lock);
+	mode = s5k3m5_active_mode(sensor);
+	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	fd->num_entries = 1;
+	fd->entry[0] = (struct v4l2_mbus_frame_desc_entry) {
+		.pixelcode = s5k3m5_get_format_code(sensor),
+		.bus.csi2.dt = MIPI_CSI2_DT_RAW10,
+	};
+	if (mode->pdaf_width) {
+		fd->entry[fd->num_entries++] = (struct v4l2_mbus_frame_desc_entry) {
+			.flags = V4L2_MBUS_FRAME_DESC_FL_BLOB | V4L2_MBUS_FRAME_DESC_FL_LEN_MAX,
+			.stream = 1,
+			.length = mode->pdaf_width * mode->pdaf_height * 10 / 8,
+			.bus.csi2 = { .vc = 1, .dt = 0x30 },
+		};
 	}
 
 	return 0;
@@ -1322,6 +1638,9 @@ static const struct v4l2_subdev_pad_ops s5k3m5_pad_ops = {
 	.get_selection = s5k3m5_get_selection,
 	.enum_mbus_code = s5k3m5_enum_mbus_code,
 	.enum_frame_size = s5k3m5_enum_frame_size,
+	.enum_frame_interval = s5k3m5_enum_frame_interval,
+	.get_frame_interval = s5k3m5_get_frame_interval,
+	.get_frame_desc = s5k3m5_get_frame_desc,
 	.enable_streams = s5k3m5_enable_streams,
 	.disable_streams = s5k3m5_disable_streams,
 };
@@ -1377,9 +1696,9 @@ int s5k3m5_camx_acquire(struct v4l2_subdev *sd)
 		return ret;
 
 	format = v4l2_subdev_state_get_format(v4l2_subdev_get_locked_active_state(sd), 0);
-	s5k3m5->camx_saved_code = format->code;
-	format->code = s5k3m5_mbus_formats[0];
 	s5k3m5->camx_state = CAMX_SENSOR_LEASED;
+	s5k3m5->camx_mode = &s5k3m5_guacamole_modes[0];
+	s5k3m5_update_pad_format(s5k3m5, s5k3m5->camx_mode, format);
 
 	return 0;
 }
@@ -1394,8 +1713,9 @@ void s5k3m5_camx_release(struct v4l2_subdev *sd)
 	if (s5k3m5->camx_state == CAMX_SENSOR_STREAMING)
 		ret = cci_write(s5k3m5->regmap, S5K3M5_REG_STREAM_MODE, 0, NULL);
 	format = v4l2_subdev_state_get_format(v4l2_subdev_get_locked_active_state(sd), 0);
-	format->code = s5k3m5->camx_saved_code;
 	s5k3m5->camx_state = CAMX_SENSOR_IDLE;
+	s5k3m5->camx_mode = NULL;
+	s5k3m5_update_pad_format(s5k3m5, s5k3m5->mode, format);
 	s5k3m5->camx_stream_commands = 0;
 	if (ret) {
 		dev_warn(sd->dev, "failed to stop CamX stream: %d\n", ret);
@@ -1413,14 +1733,15 @@ int s5k3m5_camx_identify(struct v4l2_subdev *sd, u32 reg, u32 expected)
 	return s5k3m5_identify_sensor(to_s5k3m5(sd));
 }
 
-static void s5k3m5_hash_guacamole_mode(u8 digest[SHA256_DIGEST_SIZE])
+static void s5k3m5_hash_mode(const struct s5k3m5_reg_list *regs,
+			      u8 digest[SHA256_DIGEST_SIZE])
 {
 	struct sha256_ctx hash;
 	unsigned int i;
 
 	sha256_init(&hash);
-	for (i = 0; i < ARRAY_SIZE(s5k3m5_guacamole_regs); i++) {
-		const struct cci_reg_sequence *reg = &s5k3m5_guacamole_regs[i];
+	for (i = 0; i < regs->num_regs; i++) {
+		const struct cci_reg_sequence *reg = &regs->regs[i];
 		const struct camx_sensor_write write = {
 			.addr = cpu_to_be16(CCI_REG_ADDR(reg->reg)),
 			.value = cpu_to_be16(reg->val),
@@ -1436,7 +1757,11 @@ int s5k3m5_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 			  const u8 digest[SHA256_DIGEST_SIZE])
 {
 	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
+	const struct s5k3m5_mode *mode;
+	struct v4l2_mbus_framefmt *format;
+	const struct s5k3m5_reg_list *regs;
 	u8 expected[SHA256_DIGEST_SIZE];
+	unsigned int i;
 	int ret;
 
 	guard(mutex)(sd->state_lock);
@@ -1461,16 +1786,26 @@ int s5k3m5_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 	case CAMX_SENSOR_CONFIG_MODE:
 		if (s5k3m5->camx_state < CAMX_SENSOR_INITIALIZED)
 			return -EINVAL;
-		s5k3m5_hash_guacamole_mode(expected);
-		if (memcmp(digest, expected, sizeof(expected)))
+		for (i = 0; i < ARRAY_SIZE(s5k3m5_guacamole_modes); i++) {
+			mode = &s5k3m5_guacamole_modes[i];
+			regs = &mode->reg_list;
+			s5k3m5_hash_mode(regs, expected);
+			if (!memcmp(digest, expected, sizeof(expected)))
+				break;
+		}
+		if (i == ARRAY_SIZE(s5k3m5_guacamole_modes))
 			return -EOPNOTSUPP;
 
 		s5k3m5->camx_state = CAMX_SENSOR_INITIALIZED;
-		ret = cci_multi_reg_write(s5k3m5->regmap, s5k3m5_guacamole_regs,
-					  ARRAY_SIZE(s5k3m5_guacamole_regs), NULL);
-		if (!ret)
-			s5k3m5->camx_state = CAMX_SENSOR_CONFIGURED;
-		return ret;
+		ret = cci_multi_reg_write(s5k3m5->regmap, regs->regs, regs->num_regs, NULL);
+		if (ret)
+			return ret;
+
+		s5k3m5->camx_mode = mode;
+		format = v4l2_subdev_state_get_format(v4l2_subdev_get_locked_active_state(sd), 0);
+		s5k3m5_update_pad_format(s5k3m5, mode, format);
+		s5k3m5->camx_state = CAMX_SENSOR_CONFIGURED;
+		return 0;
 	case CAMX_SENSOR_CONFIG_STREAM_ON:
 	case CAMX_SENSOR_CONFIG_STREAM_OFF:
 		if (!camx_sensor_stream_matches(config, digest))
