@@ -22,6 +22,7 @@
  * TDLS south bound interface definitions
  */
 
+#include <linux/ieee80211.h>
 #include "qdf_status.h"
 #include <wlan_tdls_tgt_api.h>
 #include "../../core/src/wlan_tdls_main.h"
@@ -250,7 +251,6 @@ QDF_STATUS tgt_tdls_mgmt_frame_process_rx_cb(
 	struct scheduler_msg msg = {0};
 	struct wlan_objmgr_vdev *vdev;
 	uint32_t vdev_id;
-	uint8_t *pdata;
 	QDF_STATUS status;
 
 	tdls_soc_obj = wlan_objmgr_psoc_get_comp_private_obj(psoc,
@@ -283,15 +283,20 @@ QDF_STATUS tgt_tdls_mgmt_frame_process_rx_cb(
 		return QDF_STATUS_E_NOMEM;
 	}
 
-	rx_mgmt = qdf_mem_malloc_atomic(sizeof(*rx_mgmt) +
-			mgmt_rx_params->buf_len);
+	rx_mgmt = qdf_mem_malloc_atomic(struct_size(rx_mgmt, buf,
+						     mgmt_rx_params->buf_len));
 	if (!rx_mgmt) {
 		tdls_debug_rl("Failed to allocate rx mgmt frame");
 		qdf_mem_free(rx_mgmt_event);
 		return QDF_STATUS_E_NOMEM;
 	}
 
-	pdata = (uint8_t *)qdf_nbuf_data(buf);
+	if (qdf_nbuf_copy_bits(buf, 0, mgmt_rx_params->buf_len, rx_mgmt->buf)) {
+		qdf_mem_free(rx_mgmt);
+		qdf_mem_free(rx_mgmt_event);
+		return QDF_STATUS_E_INVAL;
+	}
+
 	rx_mgmt->frame_len = mgmt_rx_params->buf_len;
 	rx_mgmt->rx_freq = mgmt_rx_params->chan_freq;
 	rx_mgmt->vdev_id = vdev_id;
@@ -300,7 +305,6 @@ QDF_STATUS tgt_tdls_mgmt_frame_process_rx_cb(
 
 	rx_mgmt_event->rx_mgmt = rx_mgmt;
 	rx_mgmt_event->tdls_soc_obj = tdls_soc_obj;
-	qdf_mem_copy(rx_mgmt->buf, pdata, mgmt_rx_params->buf_len);
 	msg.type = TDLS_EVENT_RX_MGMT;
 	msg.bodyptr = rx_mgmt_event;
 	msg.callback = tdls_process_rx_frame;
@@ -312,8 +316,6 @@ QDF_STATUS tgt_tdls_mgmt_frame_process_rx_cb(
 		qdf_mem_free(rx_mgmt);
 		qdf_mem_free(rx_mgmt_event);
 	}
-
-	qdf_nbuf_free(buf);
 
 	return status;
 }
@@ -342,18 +344,27 @@ QDF_STATUS tgt_tdls_mgmt_frame_rx_cb(
 		goto release_nbuf;
 	}
 
-	status = wlan_objmgr_peer_try_get_ref(peer, WLAN_TDLS_SB_ID);
-	if (QDF_STATUS_SUCCESS != status)
+	if (mgmt_rx_params->buf_len < TDLS_PUBLIC_ACTION_FRAME_OFFSET + 2 ||
+	    mgmt_rx_params->buf_len > IEEE80211_MAX_FRAME_LEN ||
+	    mgmt_rx_params->buf_len > qdf_nbuf_len(buf)) {
+		status = QDF_STATUS_E_INVAL;
 		goto release_nbuf;
+	}
+
+	if (peer) {
+		status = wlan_objmgr_peer_try_get_ref(peer, WLAN_TDLS_SB_ID);
+		if (QDF_IS_STATUS_ERROR(status))
+			goto release_nbuf;
+	}
 
 	status = tgt_tdls_mgmt_frame_process_rx_cb(psoc, peer, buf,
 						   mgmt_rx_params, frm_type);
 
-	wlan_objmgr_peer_release_ref(peer, WLAN_TDLS_SB_ID);
+	if (peer)
+		wlan_objmgr_peer_release_ref(peer, WLAN_TDLS_SB_ID);
 
-	if (QDF_STATUS_SUCCESS != status)
 release_nbuf:
-		qdf_nbuf_free(buf);
+	qdf_nbuf_free(buf);
 	return status;
 }
 
