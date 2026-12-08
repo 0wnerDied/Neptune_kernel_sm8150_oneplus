@@ -207,6 +207,11 @@
 					  <&audio_dma 0 0x1ffff000 0 0xe0001000>;
 		};
 
+		camera_icp_iova: camera-icp-iova {
+			iommu-addresses = <&cam_icp 0 0x00500000 0 0x13900000>,
+					  <&cam_icp 0 0xdff00000 0 0x20100000>;
+		};
+
 		qseecom-ta {
 			compatible = "shared-dma-pool";
 			reusable;
@@ -270,6 +275,21 @@
 						   RPMH_REGULATOR_MODE_HPM>;
 		};
 	};
+};
+
+&camera_mem {
+	iommu-addresses = <&cam_icp 0 0 0 0x00500000>;
+};
+
+&cam_icp {
+	iommus = <&apps_smmu 0x2222 0>,
+		 <&apps_smmu 0x2080 0x20>,
+		 <&apps_smmu 0x2100 0x20>,
+		 <&apps_smmu 0x20c0 0>,
+		 <&apps_smmu 0x2140 0>;
+	memory-region = <&camera_mem>, <&camera_icp_iova>;
+	memory-region-names = "firmware", "iova";
+	status = "okay";
 };
 
 &camss {

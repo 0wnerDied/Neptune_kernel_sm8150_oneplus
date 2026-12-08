@@ -3982,6 +3982,59 @@
 			};
 		};
 
+		cam_icp: camera-processor@ac10000 {
+			compatible = "qcom,sm8150-cam-icp";
+			reg = <0 0x0ac10000 0 0x8000>;
+			interrupts = <GIC_SPI 463 IRQ_TYPE_LEVEL_HIGH>;
+			resets = <&camcc CAM_CC_ICP_BCR>;
+
+			power-domains = <&camcc TITAN_TOP_GDSC>,
+					<&camcc BPS_GDSC>,
+					<&camcc IPE_0_GDSC>,
+					<&camcc IPE_1_GDSC>,
+					<&rpmhpd SM8150_MMCX>;
+			power-domain-names = "top", "bps", "ipe0", "ipe1", "mmcx";
+
+			clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK>,
+				 <&camcc CAM_CC_CPAS_AHB_CLK>,
+				 <&camcc CAM_CC_FAST_AHB_CLK_SRC>,
+				 <&gcc GCC_CAMERA_SF_AXI_CLK>,
+				 <&camcc CAM_CC_ICP_AHB_CLK>,
+				 <&camcc CAM_CC_ICP_CLK>,
+				 <&camcc CAM_CC_BPS_AHB_CLK>,
+				 <&camcc CAM_CC_BPS_AREG_CLK>,
+				 <&camcc CAM_CC_BPS_AXI_CLK>,
+				 <&camcc CAM_CC_BPS_CLK>,
+				 <&camcc CAM_CC_IPE_0_AHB_CLK>,
+				 <&camcc CAM_CC_IPE_0_AREG_CLK>,
+				 <&camcc CAM_CC_IPE_0_AXI_CLK>,
+				 <&camcc CAM_CC_IPE_0_CLK>,
+				 <&camcc CAM_CC_IPE_1_AHB_CLK>,
+				 <&camcc CAM_CC_IPE_1_AREG_CLK>,
+				 <&camcc CAM_CC_IPE_1_AXI_CLK>,
+				 <&camcc CAM_CC_IPE_1_CLK>;
+			clock-names = "camnoc-axi", "cpas-ahb", "fast-ahb", "sf-axi",
+				      "a5-ahb", "a5",
+				      "bps-ahb", "bps-areg", "bps-axi", "bps",
+				      "ipe0-ahb", "ipe0-areg", "ipe0-axi", "ipe0",
+				      "ipe1-ahb", "ipe1-areg", "ipe1-axi", "ipe1";
+			assigned-clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK_SRC>,
+					  <&camcc CAM_CC_FAST_AHB_CLK_SRC>,
+					  <&camcc CAM_CC_ICP_CLK_SRC>,
+					  <&camcc CAM_CC_BPS_CLK_SRC>,
+					  <&camcc CAM_CC_IPE_0_CLK_SRC>;
+			assigned-clock-rates = <150000000>, <200000000>, <400000000>,
+					       <400000000>, <475000000>;
+
+			interconnects = <&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_CAMERA_CFG 0>,
+					<&mmss_noc MASTER_CAMNOC_SF 0 &mc_virt SLAVE_EBI_CH0 0>;
+			interconnect-names = "ahb", "axi";
+
+			firmware-name = "CAMERA_ICP.elf";
+			qcom,ubwc-config = <0x7b 0x1ef>;
+			status = "disabled";
+		};
+
 		camss: isp@ac65000 {
 			compatible = "qcom,sm8150-camss-integrated-phy";
 

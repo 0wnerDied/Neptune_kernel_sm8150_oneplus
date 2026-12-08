@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Qualcomm SM8150 Image Control Processor
+ * Copyright (c) 2017-2019, The Linux Foundation. All rights reserved.
+ */
+
+#include <dt-bindings/power/qcom,rpmhpd.h>
+
+#include <linux/clk.h>
+#include <linux/dma-mapping.h>
+#include <linux/elf.h>
+#include <linux/firmware.h>
+#include <linux/interconnect.h>
+#include <linux/io.h>
+#include <linux/iommu.h>
+#include <linux/of.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/platform_device.h>
+#include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
+#include <linux/property.h>
+#include <linux/refcount.h>
+#include <linux/reset.h>
+#include <linux/unaligned.h>
+
+#include "camss-icp.h"
+#include "camss-icp-hfi.h"
+
+#define ICP_FW_IOVA		0
+#define ICP_FW_SIZE		(SZ_4M + SZ_1M)
+#define ICP_BOOT_AHB_PEAK	150000
+#define ICP_BOOT_AXI_BW		40000
+
+enum camss_icp_pd {
+	ICP_PD_TITAN,
+	ICP_PD_BPS,
+	ICP_PD_IPE0,
+	ICP_PD_IPE1,
+	ICP_PD_MMCX,
+	ICP_PD_COUNT,
+};
+
+struct camss_icp {
+	struct device *dev;
+	struct clk_bulk_data *clocks;
+	int num_clocks;
+	struct dev_pm_domain_list *pds;
+	struct icc_bulk_data paths[2];
+	struct reset_control *reset;
+	struct iommu_domain *domain;
+	struct resource fw_region;
+	void __iomem *fw_image;
+	const char *fw_name;
+	void *hfi_mem;
+	dma_addr_t hfi_dma;
+	u32 ubwc[2];
+	struct camss_icp_hfi hfi;
+	struct camss_icp_caps caps;
+
+	/* Serialize boot, shutdown and changes to the open count. */
+	struct mutex lock;
+	refcount_t users;
+};
+
+static int camss_icp_load_elf(const struct firmware *fw, void __iomem *image,
+			      size_t image_size)
+{
+	const struct elf32_hdr *ehdr = (const struct elf32_hdr *)fw->data;
+	size_t headers, image_end = 0;
+	u32 phoff;
+	u16 phnum;
+	unsigned int i;
+
+	if (fw->size < sizeof(*ehdr) ||
+	    memcmp(ehdr->e_ident, ELFMAG, SELFMAG) ||
+	    ehdr->e_ident[EI_CLASS] != ELFCLASS32 ||
+	    ehdr->e_ident[EI_DATA] != ELFDATA2LSB ||
+	    ehdr->e_ident[EI_VERSION] != EV_CURRENT ||
+	    get_unaligned_le16(&ehdr->e_type) != ET_EXEC ||
+	    get_unaligned_le16(&ehdr->e_machine) != EM_ARM ||
+	    get_unaligned_le32(&ehdr->e_version) != EV_CURRENT ||
+	    get_unaligned_le32(&ehdr->e_entry) ||
+	    get_unaligned_le16(&ehdr->e_ehsize) != sizeof(*ehdr) ||
+	    get_unaligned_le16(&ehdr->e_phentsize) != sizeof(struct elf32_phdr))
+		return -ENOEXEC;
+
+	phoff = get_unaligned_le32(&ehdr->e_phoff);
+	phnum = get_unaligned_le16(&ehdr->e_phnum);
+	headers = array_size(phnum, sizeof(struct elf32_phdr));
+	if (!phnum || phoff < sizeof(*ehdr) || phoff > fw->size ||
+	    headers > fw->size - phoff)
+		return -ENOEXEC;
+
+	memset_io(image, 0, image_size);
+	for (i = 0; i < phnum; i++) {
+		const struct elf32_phdr *ph = (const struct elf32_phdr *)(fw->data + phoff +
+							   i * sizeof(*ph));
+		u32 addr = get_unaligned_le32(&ph->p_vaddr);
+		u32 offset = get_unaligned_le32(&ph->p_offset);
+		u32 filesz = get_unaligned_le32(&ph->p_filesz);
+		u32 memsz = get_unaligned_le32(&ph->p_memsz);
+
+		if (get_unaligned_le32(&ph->p_type) != PT_LOAD)
+			continue;
+		if (addr != get_unaligned_le32(&ph->p_paddr) ||
+		    addr < image_end || addr > image_size || !memsz ||
+		    memsz > image_size - addr || filesz > memsz ||
+		    offset > fw->size || filesz > fw->size - offset)
+			return -ENOEXEC;
+		if (!image_end && (addr || filesz < sizeof(u32) ||
+				   !(get_unaligned_le32(&ph->p_flags) & PF_X)))
+			return -ENOEXEC;
+
+		if (filesz)
+			memcpy_toio(image + addr, fw->data + offset, filesz);
+		image_end = addr + (size_t)memsz;
+	}
+
+	return image_end ? 0 : -ENOEXEC;
+}
+
+static int camss_icp_map_memory(struct camss_icp *icp)
+{
+	struct device *dev = icp->dev;
+	struct sg_table sgt;
+	ssize_t mapped;
+	int ret;
+
+	ret = iommu_map(icp->domain, ICP_FW_IOVA, icp->fw_region.start, ICP_FW_SIZE,
+			IOMMU_READ | IOMMU_WRITE | IOMMU_PRIV, GFP_KERNEL);
+	if (ret)
+		return ret;
+
+	icp->hfi_mem = dma_alloc_coherent(dev, ICP_HFI_REGION_SIZE, &icp->hfi_dma,
+					  GFP_KERNEL);
+	if (!icp->hfi_mem) {
+		ret = -ENOMEM;
+		goto unmap_firmware;
+	}
+
+	/* The A5 uses the original shared-memory and heap aperture. */
+	ret = dma_get_sgtable(dev, &sgt, icp->hfi_mem, icp->hfi_dma,
+			      ICP_HFI_REGION_SIZE);
+	if (ret)
+		goto free_hfi;
+
+	mapped = iommu_map_sgtable(icp->domain, ICP_HFI_REGION_IOVA, &sgt,
+				   IOMMU_READ | IOMMU_WRITE | IOMMU_NOEXEC);
+	sg_free_table(&sgt);
+	if (mapped == ICP_HFI_REGION_SIZE)
+		return 0;
+
+	if (mapped > 0)
+		iommu_unmap(icp->domain, ICP_HFI_REGION_IOVA, mapped);
+	ret = mapped < 0 ? mapped : -EIO;
+free_hfi:
+	dma_free_coherent(dev, ICP_HFI_REGION_SIZE, icp->hfi_mem, icp->hfi_dma);
+unmap_firmware:
+	iommu_unmap(icp->domain, ICP_FW_IOVA, ICP_FW_SIZE);
+	return ret;
+}
+
+static void camss_icp_unmap_memory(struct camss_icp *icp)
+{
+	iommu_unmap(icp->domain, ICP_HFI_REGION_IOVA, ICP_HFI_REGION_SIZE);
+	dma_free_coherent(icp->dev, ICP_HFI_REGION_SIZE, icp->hfi_mem, icp->hfi_dma);
+	iommu_unmap(icp->domain, ICP_FW_IOVA, ICP_FW_SIZE);
+}
+
+static void camss_icp_shutdown(struct camss_icp *icp)
+{
+	int ret;
+
+	camss_icp_hfi_stop(&icp->hfi);
+	ret = reset_control_assert(icp->reset);
+	if (ret)
+		dev_err(icp->dev, "failed to assert A5 reset: %d\n", ret);
+	pm_runtime_put_sync_suspend(icp->dev);
+	camss_icp_unmap_memory(icp);
+}
+
+int camss_icp_open(struct camss_icp *icp, struct camss_icp_caps *caps)
+{
+	const struct firmware *fw;
+	int ret = 0;
+
+	mutex_lock(&icp->lock);
+	if (refcount_read(&icp->users)) {
+		ret = READ_ONCE(icp->hfi.fault);
+		if (!ret)
+			refcount_inc(&icp->users);
+		goto out;
+	}
+
+	ret = request_firmware(&fw, icp->fw_name, icp->dev);
+	if (ret)
+		goto out;
+
+	ret = camss_icp_load_elf(fw, icp->fw_image, ICP_FW_SIZE);
+	release_firmware(fw);
+	if (ret)
+		goto out;
+
+	/* Complete the image writes before releasing the A5 from reset. */
+	wmb();
+	ret = camss_icp_map_memory(icp);
+	if (ret)
+		goto out;
+
+	ret = pm_runtime_resume_and_get(icp->dev);
+	if (ret)
+		goto unmap;
+
+	ret = reset_control_reset(icp->reset);
+	if (ret)
+		goto put_pm;
+
+	ret = camss_icp_hfi_start(&icp->hfi, icp->hfi_mem, icp->ubwc, &icp->caps);
+	if (ret) {
+		dev_err(icp->dev, "A5 startup failed: %d\n", ret);
+		camss_icp_shutdown(icp);
+		goto out;
+	}
+
+	refcount_set(&icp->users, 1);
+out:
+	if (!ret)
+		*caps = icp->caps;
+	mutex_unlock(&icp->lock);
+	return ret;
+
+put_pm:
+	pm_runtime_put_sync_suspend(icp->dev);
+unmap:
+	camss_icp_unmap_memory(icp);
+	goto out;
+}
+
+void camss_icp_close(struct camss_icp *icp)
+{
+	mutex_lock(&icp->lock);
+	if (refcount_dec_and_test(&icp->users))
+		camss_icp_shutdown(icp);
+	mutex_unlock(&icp->lock);
+}
+
+static int camss_icp_runtime_resume(struct device *dev)
+{
+	struct camss_icp *icp = dev_get_drvdata(dev);
+	int ret;
+
+	ret = dev_pm_genpd_set_performance_state(icp->pds->pd_devs[ICP_PD_MMCX],
+						 RPMH_REGULATOR_LEVEL_SVS);
+	if (ret)
+		return ret;
+
+	ret = icc_bulk_enable(ARRAY_SIZE(icp->paths), icp->paths);
+	if (ret)
+		goto clear_perf;
+
+	ret = clk_bulk_prepare_enable(icp->num_clocks, icp->clocks);
+	if (!ret)
+		return 0;
+
+	icc_bulk_disable(ARRAY_SIZE(icp->paths), icp->paths);
+clear_perf:
+	dev_pm_genpd_set_performance_state(icp->pds->pd_devs[ICP_PD_MMCX], 0);
+	return ret;
+}
+
+static int camss_icp_runtime_suspend(struct device *dev)
+{
+	struct camss_icp *icp = dev_get_drvdata(dev);
+
+	clk_bulk_disable_unprepare(icp->num_clocks, icp->clocks);
+	icc_bulk_disable(ARRAY_SIZE(icp->paths), icp->paths);
+	dev_pm_genpd_set_performance_state(icp->pds->pd_devs[ICP_PD_MMCX], 0);
+
+	return 0;
+}
+
+static int camss_icp_suspend(struct device *dev)
+{
+	struct camss_icp *icp = dev_get_drvdata(dev);
+
+	if (refcount_read(&icp->users))
+		return -EBUSY;
+
+	return pm_runtime_force_suspend(dev);
+}
+
+static int camss_icp_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct camss_icp *icp;
+	void __iomem *base;
+	int irq, ret;
+
+	icp = devm_kzalloc(dev, sizeof(*icp), GFP_KERNEL);
+	if (!icp)
+		return -ENOMEM;
+
+	icp->dev = dev;
+	mutex_init(&icp->lock);
+	platform_set_drvdata(pdev, icp);
+
+	icp->domain = iommu_get_domain_for_dev(dev);
+	if (!icp->domain || !iommu_is_dma_domain(icp->domain))
+		return dev_err_probe(dev, -ENODEV, "translated IOMMU domain required\n");
+
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+
+	ret = of_reserved_mem_region_to_resource_byname(dev->of_node, "firmware",
+							&icp->fw_region);
+	if (ret)
+		return ret;
+	if (resource_size(&icp->fw_region) != ICP_FW_SIZE ||
+	    !PAGE_ALIGNED(icp->fw_region.start))
+		return -EINVAL;
+
+	icp->fw_image = devm_ioremap_wc(dev, icp->fw_region.start, ICP_FW_SIZE);
+	if (!icp->fw_image)
+		return -ENOMEM;
+
+	ret = device_property_read_string(dev, "firmware-name", &icp->fw_name);
+	if (ret)
+		return ret;
+	ret = device_property_read_u32_array(dev, "qcom,ubwc-config", icp->ubwc,
+					     ARRAY_SIZE(icp->ubwc));
+	if (ret)
+		return ret;
+
+	base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(base))
+		return PTR_ERR(base);
+	irq = platform_get_irq(pdev, 0);
+	if (irq < 0)
+		return irq;
+
+	icp->reset = devm_reset_control_get_exclusive(dev, NULL);
+	if (IS_ERR(icp->reset))
+		return dev_err_probe(dev, PTR_ERR(icp->reset), "A5 reset unavailable\n");
+
+	icp->num_clocks = devm_clk_bulk_get_all(dev, &icp->clocks);
+	if (icp->num_clocks <= 0)
+		return dev_err_probe(dev, icp->num_clocks ?: -EINVAL,
+				     "camera clocks unavailable\n");
+
+	ret = devm_pm_domain_attach_list(dev, NULL, &icp->pds);
+	if (ret != ICP_PD_COUNT)
+		return dev_err_probe(dev, ret < 0 ? ret : -EINVAL,
+				     "camera power domains unavailable\n");
+
+	icp->paths[0].name = "ahb";
+	icp->paths[0].peak_bw = ICP_BOOT_AHB_PEAK;
+	icp->paths[1].name = "axi";
+	icp->paths[1].avg_bw = ICP_BOOT_AXI_BW;
+	icp->paths[1].peak_bw = ICP_BOOT_AXI_BW;
+	ret = devm_of_icc_bulk_get(dev, ARRAY_SIZE(icp->paths), icp->paths);
+	if (ret)
+		return dev_err_probe(dev, ret, "camera interconnects unavailable\n");
+
+	icc_bulk_disable(ARRAY_SIZE(icp->paths), icp->paths);
+	ret = icc_bulk_set_bw(ARRAY_SIZE(icp->paths), icp->paths);
+	if (ret)
+		return ret;
+
+	ret = camss_icp_hfi_probe(&icp->hfi, dev, base, irq);
+	if (ret)
+		return ret;
+
+	return devm_pm_runtime_enable(dev);
+}
+
+static const struct dev_pm_ops camss_icp_pm_ops = {
+	RUNTIME_PM_OPS(camss_icp_runtime_suspend, camss_icp_runtime_resume, NULL)
+	SYSTEM_SLEEP_PM_OPS(camss_icp_suspend, pm_runtime_force_resume)
+};
+
+static const struct of_device_id camss_icp_of_match[] = {
+	{ .compatible = "qcom,sm8150-cam-icp" },
+	{ }
+};
+
+static struct platform_driver camss_icp_driver = {
+	.probe = camss_icp_probe,
+	.driver = {
+		.name = "qcom-sm8150-cam-icp",
+		.of_match_table = camss_icp_of_match,
+		.pm = pm_ptr(&camss_icp_pm_ops),
+	},
+};
+builtin_platform_driver(camss_icp_driver);

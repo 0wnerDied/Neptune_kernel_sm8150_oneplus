@@ -1,0 +1,478 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * SM8150 A5 host firmware interface.
+ * Copyright (c) 2017-2019, The Linux Foundation. All rights reserved.
+ */
+
+#include <linux/bitfield.h>
+#include <linux/device.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+
+#include "camss-icp-hfi.h"
+
+#define ICP_A5_RESET			0x004
+#define ICP_A5_CONTROL			0x008
+#define ICP_A5_IRQ_ENABLE		0x010
+#define ICP_A5_IRQ_CLEAR		0x018
+#define ICP_A5_IRQ_STATUS		0x01c
+#define ICP_A5_DOORBELL			0x030
+#define ICP_A5_FW_VERSION		0x044
+#define ICP_A5_INIT_REQUEST		0x048
+#define ICP_A5_INIT_RESPONSE		0x04c
+#define ICP_A5_SHARED_PTR		0x050
+#define ICP_A5_SHARED_SIZE		0x054
+#define ICP_A5_QUEUE_PTR		0x058
+#define ICP_A5_HEAP_PTR			0x05c
+#define ICP_A5_HEAP_SIZE		0x060
+#define ICP_A5_SFR_PTR			0x068
+#define ICP_A5_QDSS_PTR			0x06c
+#define ICP_A5_QDSS_SIZE		0x070
+#define ICP_A5_STATUS			0x200
+
+#define ICP_A5_RESET_RELEASE		BIT(4)
+#define ICP_A5_ENABLE			BIT(9)
+#define ICP_A5_WAKEUP_ENABLE		BIT(4)
+#define ICP_A5_CLOCK_GATE_WFI		BIT(12)
+#define ICP_A5_HOST_IRQ			BIT(0)
+#define ICP_A5_WATCHDOG_IRQS		GENMASK(2, 1)
+#define ICP_A5_WFI			BIT(7)
+#define ICP_A5_INIT_OK			1
+#define ICP_A5_INIT_US			100000
+#define ICP_A5_WFI_US			1500000
+#define ICP_HFI_REPLY_MS		5000
+
+#define ICP_HFI_CMD_SYS_INIT		0x00010001
+#define ICP_HFI_CMD_SYS_PC_PREP		0x00010002
+#define ICP_HFI_CMD_SYS_SET_PROPERTY	0x00010003
+#define ICP_HFI_MSG_SYS_INIT_DONE	0x00020001
+#define ICP_HFI_MSG_SYS_PC_PREP_DONE	0x00020002
+#define ICP_HFI_MSG_EVENT_NOTIFY	0x00020008
+#define ICP_HFI_EVENT_SYS_ERROR		1
+#define ICP_HFI_PROP_UBWC_CFG		2
+#define ICP_HFI_PROP_SUPPORTED		4
+
+#define ICP_HFI_DEBUG_WORDS		(SZ_1K * 100 / sizeof(__le32))
+#define ICP_HFI_RING_WORDS		(SZ_4K / sizeof(__le32))
+#define ICP_HFI_SFR_SIZE		SZ_4K
+
+enum icp_hfi_queue_id {
+	ICP_HFI_COMMAND,
+	ICP_HFI_MESSAGE,
+	ICP_HFI_DEBUG,
+	ICP_HFI_QUEUES,
+};
+
+struct icp_hfi_field {
+	__le32 padding[15];
+	__le32 value;
+};
+
+struct icp_hfi_queue {
+	struct icp_hfi_field status;
+	struct icp_hfi_field start;
+	struct icp_hfi_field type;
+	struct icp_hfi_field words;
+	struct icp_hfi_field packet_size;
+	struct icp_hfi_field dropped;
+	struct icp_hfi_field rx_watermark;
+	struct icp_hfi_field tx_watermark;
+	struct icp_hfi_field rx_request;
+	struct icp_hfi_field tx_request;
+	struct icp_hfi_field rx_irq;
+	struct icp_hfi_field tx_irq;
+	struct icp_hfi_field read;
+	struct icp_hfi_field write;
+	__le32 padding[15];
+};
+
+struct icp_hfi_table {
+	__le32 version;
+	__le32 size;
+	__le32 queue_offset;
+	__le32 queue_size;
+	__le32 queues;
+	__le32 active_queues;
+	struct icp_hfi_queue queue[ICP_HFI_QUEUES + 1];
+};
+
+struct icp_hfi_memory {
+	struct icp_hfi_table table;
+	u8 reserved[SZ_4K - sizeof(struct icp_hfi_table)];
+	__le32 cmd[ICP_HFI_RING_WORDS];
+	__le32 msg[ICP_HFI_RING_WORDS];
+	__le32 sfr_size;
+	u8 reserved_sfr[SZ_1M - 3 * SZ_4K - sizeof(__le32)];
+	__le32 dbg[ICP_HFI_DEBUG_WORDS];
+	u8 reserved_dbg[SZ_1M - ICP_HFI_DEBUG_WORDS * sizeof(__le32)];
+};
+
+static_assert(sizeof(struct icp_hfi_queue) == 956);
+static_assert(sizeof(struct icp_hfi_table) == 3848);
+static_assert(sizeof(struct icp_hfi_memory) == SZ_2M);
+static_assert(offsetof(struct icp_hfi_queue, read.value) == 828);
+static_assert(offsetof(struct icp_hfi_queue, write.value) == 892);
+
+#define ICP_HFI_IOVA(member) \
+	(ICP_HFI_REGION_IOVA + offsetof(struct icp_hfi_memory, member))
+#define ICP_HFI_HEAP_IOVA	(ICP_HFI_REGION_IOVA + SZ_2M)
+#define ICP_HFI_HEAP_SIZE	SZ_1M
+
+struct icp_hfi_packet {
+	__le32 size;
+	__le32 type;
+};
+
+struct icp_hfi_status {
+	struct icp_hfi_packet header;
+	__le32 error;
+};
+
+struct icp_hfi_init_done {
+	struct icp_hfi_status status;
+	__le32 properties;
+	__le32 property;
+	__le32 api;
+	__le32 cdm;
+	__le32 cores;
+	__le32 a5;
+	__le32 bps;
+	__le32 ipe[2];
+	__le32 grain_bpp;
+	__le32 reserved;
+};
+
+struct icp_hfi_ubwc {
+	struct icp_hfi_packet header;
+	__le32 properties;
+	__le32 property;
+	__le32 fetch;
+	__le32 write;
+};
+
+static_assert(sizeof(struct icp_hfi_init_done) == 56);
+
+static void camss_icp_hfi_queue_init(struct icp_hfi_table *table,
+				     enum icp_hfi_queue_id id, u32 iova, u32 words)
+{
+	struct icp_hfi_queue *queue = &table->queue[id];
+
+	queue->status.value = cpu_to_le32(1);
+	queue->start.value = cpu_to_le32(iova);
+	queue->type.value = cpu_to_le32(id);
+	queue->words.value = cpu_to_le32(words);
+	queue->rx_watermark.value = cpu_to_le32(1);
+	queue->tx_watermark.value = cpu_to_le32(id == ICP_HFI_DEBUG ? 1024 : 1);
+	queue->rx_request.value = cpu_to_le32(id != ICP_HFI_DEBUG);
+}
+
+static void camss_icp_hfi_memory_init(struct icp_hfi_memory *mem)
+{
+	struct icp_hfi_table *table = &mem->table;
+
+	table->version = cpu_to_le32(U32_MAX);
+	table->size = cpu_to_le32(sizeof(*table));
+	table->queue_offset = cpu_to_le32(offsetof(struct icp_hfi_table, queue));
+	table->queue_size = cpu_to_le32(sizeof(*table->queue));
+	table->queues = cpu_to_le32(ICP_HFI_QUEUES);
+	table->active_queues = table->queues;
+	camss_icp_hfi_queue_init(table, ICP_HFI_COMMAND, ICP_HFI_IOVA(cmd),
+				 ICP_HFI_RING_WORDS);
+	camss_icp_hfi_queue_init(table, ICP_HFI_MESSAGE, ICP_HFI_IOVA(msg),
+				 ICP_HFI_RING_WORDS);
+	camss_icp_hfi_queue_init(table, ICP_HFI_DEBUG, ICP_HFI_IOVA(dbg),
+				 ICP_HFI_DEBUG_WORDS);
+	mem->sfr_size = cpu_to_le32(ICP_HFI_SFR_SIZE);
+}
+
+static void camss_icp_hfi_fault(struct camss_icp_hfi *hfi, int error)
+{
+	if (!hfi->fault)
+		WRITE_ONCE(hfi->fault, error);
+
+	if (hfi->reply) {
+		hfi->reply = NULL;
+		hfi->result = hfi->fault;
+		complete(&hfi->reply_done);
+	}
+}
+
+static int camss_icp_hfi_send(struct camss_icp_hfi *hfi,
+			      const struct icp_hfi_packet *cmd, size_t len)
+{
+	struct icp_hfi_queue *queue = &hfi->mem->table.queue[ICP_HFI_COMMAND];
+	__le32 *ring = hfi->mem->cmd;
+	u32 words = len / sizeof(*ring);
+	u32 read, write, first;
+
+	read = le32_to_cpu(READ_ONCE(queue->read.value));
+	write = le32_to_cpu(READ_ONCE(queue->write.value));
+	if (read >= ICP_HFI_RING_WORDS || write >= ICP_HFI_RING_WORDS)
+		return -EPROTO;
+	if (words >= ICP_HFI_RING_WORDS -
+	    ((write - read) & (ICP_HFI_RING_WORDS - 1)))
+		return -ENOSPC;
+
+	dma_mb();
+	first = min_t(u32, words, ICP_HFI_RING_WORDS - write);
+	memcpy(ring + write, cmd, first * sizeof(*ring));
+	memcpy(ring, (const u8 *)cmd + first * sizeof(*ring),
+	       (words - first) * sizeof(*ring));
+	dma_wmb();
+	WRITE_ONCE(queue->write.value,
+		   cpu_to_le32((write + words) & (ICP_HFI_RING_WORDS - 1)));
+	writel(1, hfi->base + ICP_A5_DOORBELL);
+
+	return 0;
+}
+
+static int camss_icp_hfi_xfer(struct camss_icp_hfi *hfi,
+			      const struct icp_hfi_packet *cmd, size_t len,
+			      u32 type, void *reply, size_t reply_size)
+{
+	unsigned long flags;
+	int ret;
+
+	if (len < sizeof(*cmd) || len % sizeof(__le32) ||
+	    le32_to_cpu(cmd->size) != len)
+		return -EINVAL;
+
+	mutex_lock(&hfi->tx_lock);
+	spin_lock_irqsave(&hfi->rx_lock, flags);
+	if (hfi->fault) {
+		ret = hfi->fault;
+		goto unlock_rx;
+	}
+
+	reinit_completion(&hfi->reply_done);
+	hfi->reply = reply;
+	hfi->reply_size = reply_size;
+	hfi->reply_type = type;
+	ret = camss_icp_hfi_send(hfi, cmd, len);
+	if (ret) {
+		camss_icp_hfi_fault(hfi, ret);
+		goto unlock_rx;
+	}
+	spin_unlock_irqrestore(&hfi->rx_lock, flags);
+
+	if (reply) {
+		if (!wait_for_completion_timeout(&hfi->reply_done,
+						 msecs_to_jiffies(ICP_HFI_REPLY_MS))) {
+			spin_lock_irqsave(&hfi->rx_lock, flags);
+			if (hfi->reply)
+				camss_icp_hfi_fault(hfi, -ETIMEDOUT);
+			spin_unlock_irqrestore(&hfi->rx_lock, flags);
+		}
+		ret = hfi->result;
+	}
+
+	mutex_unlock(&hfi->tx_lock);
+	return ret;
+
+unlock_rx:
+	spin_unlock_irqrestore(&hfi->rx_lock, flags);
+	mutex_unlock(&hfi->tx_lock);
+	return ret;
+}
+
+static int camss_icp_hfi_read(struct camss_icp_hfi *hfi)
+{
+	struct icp_hfi_queue *queue = &hfi->mem->table.queue[ICP_HFI_MESSAGE];
+	const __le32 *ring = hfi->mem->msg;
+	u32 read, write, pending, size, words, type, first;
+
+	read = le32_to_cpu(READ_ONCE(queue->read.value));
+	write = le32_to_cpu(READ_ONCE(queue->write.value));
+	if (read >= ICP_HFI_RING_WORDS || write >= ICP_HFI_RING_WORDS)
+		return -EPROTO;
+	if (read == write)
+		return 0;
+
+	dma_rmb();
+	size = le32_to_cpu(ring[read]);
+	words = size / sizeof(*ring);
+	pending = (write - read) & (ICP_HFI_RING_WORDS - 1);
+	if (size < sizeof(struct icp_hfi_packet) || size % sizeof(*ring) ||
+	    words > pending)
+		return -EPROTO;
+
+	type = le32_to_cpu(ring[(read + 1) & (ICP_HFI_RING_WORDS - 1)]);
+	if (type == ICP_HFI_MSG_EVENT_NOTIFY) {
+		if (words < 6)
+			return -EPROTO;
+		if (le32_to_cpu(ring[(read + 3) & (ICP_HFI_RING_WORDS - 1)]) ==
+		    ICP_HFI_EVENT_SYS_ERROR)
+			return -EIO;
+	}
+	if (hfi->reply && type == hfi->reply_type) {
+		if (size != hfi->reply_size)
+			return -EPROTO;
+		first = min_t(u32, words, ICP_HFI_RING_WORDS - read);
+		memcpy(hfi->reply, ring + read, first * sizeof(*ring));
+		memcpy((u8 *)hfi->reply + first * sizeof(*ring), ring,
+		       (words - first) * sizeof(*ring));
+		hfi->reply = NULL;
+		hfi->result = 0;
+		complete(&hfi->reply_done);
+	}
+
+	dma_mb();
+	WRITE_ONCE(queue->read.value,
+		   cpu_to_le32((read + words) & (ICP_HFI_RING_WORDS - 1)));
+
+	return words;
+}
+
+static irqreturn_t camss_icp_hfi_irq(int irq, void *data)
+{
+	struct camss_icp_hfi *hfi = data;
+	struct icp_hfi_queue *debug = &hfi->mem->table.queue[ICP_HFI_DEBUG];
+	unsigned long flags;
+	u32 status, write;
+	int ret = 0;
+
+	status = readl(hfi->base + ICP_A5_IRQ_STATUS);
+	if (!status)
+		return IRQ_NONE;
+
+	writel(status, hfi->base + ICP_A5_IRQ_CLEAR);
+	spin_lock_irqsave(&hfi->rx_lock, flags);
+	if (status & ICP_A5_WATCHDOG_IRQS)
+		ret = -EIO;
+	else if (!hfi->fault)
+		do {
+			ret = camss_icp_hfi_read(hfi);
+		} while (ret > 0);
+
+	if (ret)
+		camss_icp_hfi_fault(hfi, ret);
+	spin_unlock_irqrestore(&hfi->rx_lock, flags);
+
+	write = le32_to_cpu(READ_ONCE(debug->write.value));
+	if (write < ICP_HFI_DEBUG_WORDS)
+		WRITE_ONCE(debug->read.value, cpu_to_le32(write));
+	if (ret)
+		dev_err_ratelimited(hfi->dev, "A5 IRQ %#x failed: %d\n", status, ret);
+
+	return IRQ_HANDLED;
+}
+
+int camss_icp_hfi_probe(struct camss_icp_hfi *hfi, struct device *dev,
+			void __iomem *base, int irq)
+{
+	hfi->dev = dev;
+	hfi->base = base;
+	hfi->irq = irq;
+	mutex_init(&hfi->tx_lock);
+	spin_lock_init(&hfi->rx_lock);
+	init_completion(&hfi->reply_done);
+
+	return devm_request_threaded_irq(dev, irq, NULL, camss_icp_hfi_irq,
+					 IRQF_ONESHOT | IRQF_NO_AUTOEN,
+					 dev_name(dev), hfi);
+}
+
+int camss_icp_hfi_start(struct camss_icp_hfi *hfi, void *mem,
+			const u32 ubwc[2], struct camss_icp_caps *caps)
+{
+	const struct icp_hfi_packet init = {
+		.size = cpu_to_le32(sizeof(init)),
+		.type = cpu_to_le32(ICP_HFI_CMD_SYS_INIT),
+	};
+	const struct icp_hfi_ubwc config = {
+		.header.size = cpu_to_le32(sizeof(config)),
+		.header.type = cpu_to_le32(ICP_HFI_CMD_SYS_SET_PROPERTY),
+		.properties = cpu_to_le32(1),
+		.property = cpu_to_le32(ICP_HFI_PROP_UBWC_CFG),
+		.fetch = cpu_to_le32(ubwc[0]),
+		.write = cpu_to_le32(ubwc[1]),
+	};
+	struct icp_hfi_init_done reply;
+	void __iomem *base = hfi->base;
+	u32 status, cores;
+	int ret;
+
+	hfi->mem = mem;
+	hfi->fault = 0;
+	camss_icp_hfi_memory_init(mem);
+
+	writel(0, base + ICP_A5_IRQ_ENABLE);
+	writel(U32_MAX, base + ICP_A5_IRQ_CLEAR);
+	writel(0, base + ICP_A5_INIT_REQUEST);
+	writel(0, base + ICP_A5_INIT_RESPONSE);
+	writel(ICP_HFI_IOVA(table), base + ICP_A5_QUEUE_PTR);
+	writel(ICP_HFI_IOVA(sfr_size), base + ICP_A5_SFR_PTR);
+	writel(ICP_HFI_SHARED_IOVA, base + ICP_A5_SHARED_PTR);
+	writel(ICP_HFI_SHARED_SIZE, base + ICP_A5_SHARED_SIZE);
+	writel(ICP_HFI_HEAP_IOVA, base + ICP_A5_HEAP_PTR);
+	writel(ICP_HFI_HEAP_SIZE, base + ICP_A5_HEAP_SIZE);
+	writel(0, base + ICP_A5_QDSS_PTR);
+	writel(0, base + ICP_A5_QDSS_SIZE);
+
+	writel(ICP_A5_ENABLE, base + ICP_A5_CONTROL);
+	writel(ICP_A5_RESET_RELEASE, base + ICP_A5_RESET);
+	writel(ICP_A5_ENABLE | ICP_A5_WAKEUP_ENABLE | ICP_A5_CLOCK_GATE_WFI,
+	       base + ICP_A5_CONTROL);
+	writel(1, base + ICP_A5_INIT_REQUEST);
+
+	ret = readl_poll_timeout(base + ICP_A5_INIT_RESPONSE, status, status, 100,
+				 ICP_A5_INIT_US);
+	if (ret || status != ICP_A5_INIT_OK)
+		return ret ?: -EIO;
+
+	writel(ICP_A5_HOST_IRQ | ICP_A5_WATCHDOG_IRQS, base + ICP_A5_IRQ_ENABLE);
+	enable_irq(hfi->irq);
+	hfi->irq_enabled = true;
+
+	ret = camss_icp_hfi_xfer(hfi, &init, sizeof(init),
+				 ICP_HFI_MSG_SYS_INIT_DONE, &reply, sizeof(reply));
+	if (ret)
+		return ret;
+	if (le32_to_cpu(reply.status.error) || le32_to_cpu(reply.properties) != 1 ||
+	    le32_to_cpu(reply.property) != ICP_HFI_PROP_SUPPORTED ||
+	    FIELD_GET(GENMASK(31, 24), le32_to_cpu(reply.api)) != 1)
+		return -EPROTO;
+
+	cores = le32_to_cpu(reply.cores);
+	caps->num_ipe = FIELD_GET(GENMASK(23, 16), cores);
+	caps->num_bps = FIELD_GET(GENMASK(31, 24), cores);
+	if (!caps->num_ipe || caps->num_ipe > ARRAY_SIZE(caps->ipe) ||
+	    caps->num_bps != 1)
+		return -EPROTO;
+
+	caps->firmware = readl(base + ICP_A5_FW_VERSION);
+	caps->api = le32_to_cpu(reply.api);
+	caps->a5 = le32_to_cpu(reply.a5);
+	caps->ipe[0] = le32_to_cpu(reply.ipe[0]);
+	caps->ipe[1] = le32_to_cpu(reply.ipe[1]);
+	caps->bps = le32_to_cpu(reply.bps);
+
+	return camss_icp_hfi_xfer(hfi, &config.header, sizeof(config), 0, NULL, 0);
+}
+
+void camss_icp_hfi_stop(struct camss_icp_hfi *hfi)
+{
+	const struct icp_hfi_packet prep = {
+		.size = cpu_to_le32(sizeof(prep)),
+		.type = cpu_to_le32(ICP_HFI_CMD_SYS_PC_PREP),
+	};
+	struct icp_hfi_status reply;
+	void __iomem *base = hfi->base;
+	u32 status;
+
+	if (hfi->irq_enabled) {
+		if (!camss_icp_hfi_xfer(hfi, &prep, sizeof(prep),
+					ICP_HFI_MSG_SYS_PC_PREP_DONE, &reply,
+					sizeof(reply)) && !le32_to_cpu(reply.error))
+			readl_poll_timeout(base + ICP_A5_STATUS, status,
+					   status & ICP_A5_WFI, 100, ICP_A5_WFI_US);
+
+		writel(0, base + ICP_A5_IRQ_ENABLE);
+		disable_irq(hfi->irq);
+		hfi->irq_enabled = false;
+	}
+	writel(0, base + ICP_A5_CONTROL);
+	writel(0, base + ICP_A5_INIT_REQUEST);
+	hfi->mem = NULL;
+}
