@@ -2503,7 +2503,7 @@ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
 	{ .compatible = "qcom,x1e80100-crd" },
 	{ .compatible = "qcom,x1e80100-qcp" },
 	{ .compatible = "qcom,x1p42100-crd" },
-	{ }
+	{ .compatible = "" }
 };
 
 static void qcom_scm_qseecom_free(void *data)
@@ -3133,7 +3133,7 @@ static const struct of_device_id qcom_scm_dt_match[] = {
 	{ .compatible = "qcom,scm-msm8953" },
 	{ .compatible = "qcom,scm-msm8974" },
 	{ .compatible = "qcom,scm-msm8996" },
-	{}
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, qcom_scm_dt_match);
 
