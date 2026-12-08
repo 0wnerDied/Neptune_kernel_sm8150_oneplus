@@ -389,10 +389,16 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 	if (sdm845_is_guacamole_bt_link(rtd))
 		return guacamole_bt_init(rtd);
 
-	/* The Android HAL opens MultiMedia5 as PCM device 13. */
-	if (link->dynamic && link->id == MSM_FRONTEND_DAI_MULTIMEDIA5 &&
-	    sdm845_is_guacamole_card(card))
-		rtd->id = 13;
+	if (link->dynamic && sdm845_is_guacamole_card(card)) {
+		switch (link->id) {
+		case MSM_FRONTEND_DAI_MULTIMEDIA5:
+			rtd->id = 13;
+			break;
+		case MSM_FRONTEND_DAI_MULTIMEDIA8:
+			rtd->id = 17;
+			break;
+		}
+	}
 
 	if (!pdata->jack_setup) {
 		rval = snd_soc_card_jack_new_pins(card, "Headset Jack",

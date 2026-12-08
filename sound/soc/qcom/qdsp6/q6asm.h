@@ -94,6 +94,30 @@ struct q6asm_ape_cfg {
 typedef void (*q6asm_cb) (uint32_t opcode, uint32_t token,
 			  void *payload, void *priv);
 struct audio_client;
+struct q6dsp_dma_lease;
+
+struct q6asm_shared_region {
+	struct q6dsp_dma_lease *lease;
+	phys_addr_t addr;
+	u32 size;
+};
+
+struct q6asm_shared_io {
+	struct q6asm_shared_region ring;
+	struct q6asm_shared_region position;
+	u32 ring_bytes;
+	u32 rate;
+	u16 channels;
+	u16 sample_bits;
+	u16 word_bits;
+};
+
+enum q6asm_shared_command {
+	Q6ASM_SHARED_RUN,
+	Q6ASM_SHARED_PAUSE,
+	Q6ASM_SHARED_FLUSH,
+	Q6ASM_SHARED_CLOSE,
+};
 struct audio_client *q6asm_audio_client_alloc(struct device *dev,
 					      q6asm_cb cb, void *priv,
 					      int preferred_id, int perf_mode);
@@ -152,6 +176,12 @@ enum q6asm_memory_map_state {
 	Q6ASM_MEMORY_MAPPED,
 	Q6ASM_MEMORY_UNCONFIRMED,
 };
+
+int q6asm_open_shared(struct audio_client *ac, u32 stream_id, unsigned int dir,
+		      const struct q6asm_shared_io *cfg,
+		      enum q6asm_memory_map_state *state);
+int q6asm_shared_cmd(struct audio_client *ac, u32 stream_id, unsigned int dir,
+		     enum q6asm_shared_command cmd, const struct q6asm_shared_io *cfg);
 
 int q6asm_map_memory_regions(unsigned int dir, struct audio_client *ac,
 			     phys_addr_t phys, size_t period_sz, unsigned int periods);

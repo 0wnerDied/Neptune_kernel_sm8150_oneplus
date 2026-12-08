@@ -5,11 +5,16 @@
 #include <dt-bindings/sound/qcom,q6asm.h>
 #include <linux/init.h>
 #include <linux/err.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-heap.h>
+#include <linux/file.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <sound/control.h>
+#include <sound/hwdep.h>
 #include <sound/soc.h>
 #include <sound/soc-dpcm.h>
 #include <sound/soc-dapm.h>
@@ -65,6 +70,30 @@ enum stream_state {
 	Q6ASM_STREAM_RUNNING,
 };
 
+struct q6asm_noirq_buffer {
+	struct dma_buf *dmabuf;
+	struct iosys_map map;
+};
+
+struct q6asm_noirq_position {
+	__le32 sequence;
+	__le32 index;
+	__le32 timestamp_lo;
+	__le32 timestamp_hi;
+};
+
+struct q6asm_noirq {
+	struct q6asm_noirq_buffer ring;
+	struct q6asm_noirq_buffer position;
+	struct q6asm_shared_io cfg;
+	struct snd_dma_buffer pcm;
+	enum q6asm_memory_map_state state;
+	struct mutex lock; /* Serializes mmap and FD export with DMA teardown. */
+	snd_pcm_uframes_t last_position;
+	bool mmap_done;
+	bool routed;
+};
+
 struct q6asm_dai_rtd {
 	struct snd_pcm_substream *substream;
 	struct snd_compr_stream *cstream;
@@ -73,6 +102,7 @@ struct q6asm_dai_rtd {
 	struct q6dsp_dma_lease *dma_lease;
 	enum q6asm_memory_map_state dma_state;
 	struct device *pcm_dma_dev;
+	struct q6asm_noirq *noirq;
 	bool pcm_stopping;
 	bool pcm_needs_reopen;
 	spinlock_t lock;
@@ -262,12 +292,52 @@ static int q6asm_dai_pcm_stop(struct q6asm_dai_rtd *prtd, unsigned int dir)
 	return ret ?: err;
 }
 
+static void q6asm_noirq_free_region(struct q6asm_noirq_buffer *buffer,
+				    struct q6asm_shared_region *region, bool retire)
+{
+	if (!buffer->dmabuf)
+		return;
+
+	dma_buf_vunmap_unlocked(buffer->dmabuf, &buffer->map);
+	q6dsp_dma_release_buffer(region->lease, retire);
+	dma_buf_put(buffer->dmabuf);
+	buffer->dmabuf = NULL;
+	region->lease = NULL;
+}
+
+static int q6asm_noirq_free(struct q6asm_dai_rtd *prtd)
+{
+	struct q6asm_noirq *noirq = prtd->noirq;
+	unsigned int dir = prtd->substream->stream;
+	int ret = 0;
+
+	guard(mutex)(&noirq->lock);
+	if (noirq->state != Q6ASM_MEMORY_UNMAPPED)
+		ret = q6asm_shared_cmd(prtd->audio_client, prtd->stream_id, dir,
+				       Q6ASM_SHARED_CLOSE, &noirq->cfg);
+	if (noirq->routed) {
+		q6routing_stream_close(prtd->fe_id, prtd->session_id, dir);
+		noirq->routed = false;
+	}
+	q6asm_noirq_free_region(&noirq->ring, &noirq->cfg.ring, ret);
+	q6asm_noirq_free_region(&noirq->position, &noirq->cfg.position, ret);
+	noirq->mmap_done = false;
+	noirq->state = Q6ASM_MEMORY_UNMAPPED;
+	prtd->pcm_needs_reopen |= !!ret;
+	snd_pcm_set_runtime_buffer(prtd->substream, NULL);
+
+	return ret;
+}
+
 static int q6asm_dai_pcm_hw_free(struct snd_soc_component *component,
 				 struct snd_pcm_substream *substream)
 {
 	struct q6asm_dai_rtd *prtd = substream->runtime->private_data;
 	struct snd_dma_buffer backing;
 	int ret, err;
+
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_NOIRQ_PCM) && prtd && prtd->noirq)
+		return q6asm_noirq_free(prtd);
 
 	if (!prtd || !prtd->pcm_dma_dev)
 		return 0;
@@ -314,6 +384,159 @@ static int q6asm_route_pcm(struct q6asm_legacy_app *legacy,
 	return q6routing_stream_open(fe_id, prtd->perf_mode, prtd->session_id, dir, configs);
 }
 
+static int q6asm_noirq_alloc_region(struct dma_heap *heap, struct device *dev, size_t bytes,
+				    struct q6asm_noirq_buffer *buffer,
+				    struct q6asm_shared_region *region)
+{
+	struct dma_buf *dmabuf;
+	int ret;
+
+	dmabuf = dma_heap_buffer_alloc(heap, PAGE_ALIGN(bytes), O_RDWR, 0);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
+
+	ret = dma_buf_vmap_unlocked(dmabuf, &buffer->map);
+	if (ret)
+		goto put_buffer;
+
+	region->lease = q6dsp_dma_import_buffer(dev, dmabuf, &region->addr);
+	if (IS_ERR(region->lease)) {
+		ret = PTR_ERR(region->lease);
+		goto unmap_buffer;
+	}
+
+	buffer->dmabuf = dmabuf;
+	region->size = dmabuf->size;
+	memset(buffer->map.vaddr, 0, dmabuf->size);
+
+	return 0;
+
+unmap_buffer:
+	dma_buf_vunmap_unlocked(dmabuf, &buffer->map);
+put_buffer:
+	dma_buf_put(dmabuf);
+	return ret;
+}
+
+static int q6asm_noirq_hw_params(struct q6asm_dai_rtd *prtd,
+				 struct q6asm_dai_data *pdata,
+				 struct snd_pcm_hw_params *params)
+{
+	struct q6asm_noirq *noirq = prtd->noirq;
+	struct q6asm_shared_io *cfg = &noirq->cfg;
+	unsigned int dir = prtd->substream->stream;
+	struct dma_heap *heap;
+	int ret;
+
+	if (prtd->pcm_needs_reopen)
+		return -EPIPE;
+	if (noirq->ring.dmabuf) {
+		ret = q6asm_noirq_free(prtd);
+		if (ret)
+			return ret;
+	}
+
+	heap = dma_heap_find("system-uncached");
+	if (!heap)
+		return -ENODEV;
+
+	cfg->ring_bytes = params_buffer_bytes(params);
+	cfg->rate = params_rate(params);
+	cfg->channels = params_channels(params);
+	cfg->sample_bits = snd_pcm_format_width(params_format(params));
+	cfg->word_bits = snd_pcm_format_physical_width(params_format(params));
+
+	ret = q6asm_noirq_alloc_region(heap, pdata->dma_dev, cfg->ring_bytes,
+				       &noirq->ring, &cfg->ring);
+	if (!ret)
+		ret = q6asm_noirq_alloc_region(heap, pdata->dma_dev,
+					       sizeof(struct q6asm_noirq_position),
+					       &noirq->position, &cfg->position);
+	dma_heap_put(heap);
+	if (ret)
+		goto free_buffers;
+
+	dma_wmb();
+	ret = q6asm_open_shared(prtd->audio_client, prtd->stream_id, dir, cfg, &noirq->state);
+	if (ret)
+		goto free_buffers;
+
+	ret = q6asm_route_pcm(pdata->legacy_app, prtd, dir);
+	if (ret)
+		goto free_buffers;
+	noirq->routed = true;
+
+	noirq->pcm.area = noirq->ring.map.vaddr;
+	noirq->pcm.bytes = cfg->ring_bytes;
+	noirq->last_position = 0;
+	snd_pcm_set_runtime_buffer(prtd->substream, &noirq->pcm);
+
+	return 0;
+
+free_buffers:
+	q6asm_noirq_free(prtd);
+	return ret;
+}
+
+static snd_pcm_uframes_t q6asm_noirq_pointer(struct q6asm_noirq *noirq,
+					     struct snd_pcm_runtime *runtime)
+{
+	const struct q6asm_noirq_position *position = noirq->position.map.vaddr;
+	u32 sequence, index;
+	int i;
+
+	for (i = 0; position && i < 4; i++) {
+		sequence = le32_to_cpu(READ_ONCE(position->sequence));
+		if (!sequence)
+			continue;
+		dma_rmb();
+		index = le32_to_cpu(READ_ONCE(position->index));
+		dma_rmb();
+		if (sequence == le32_to_cpu(READ_ONCE(position->sequence)) &&
+		    index < noirq->cfg.ring_bytes) {
+			noirq->last_position = rounddown(bytes_to_frames(runtime, index),
+							 runtime->period_size);
+			break;
+		}
+	}
+
+	return noirq->last_position;
+}
+
+static int q6asm_noirq_trigger(struct q6asm_dai_rtd *prtd, int cmd)
+{
+	struct q6asm_noirq *noirq = prtd->noirq;
+	struct audio_client *ac = prtd->audio_client;
+	unsigned int dir = prtd->substream->stream;
+	int ret;
+
+	if (noirq->state != Q6ASM_MEMORY_MAPPED)
+		return -EPIPE;
+
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_RESUME:
+	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		dma_wmb();
+		return q6asm_shared_cmd(ac, prtd->stream_id, dir, Q6ASM_SHARED_RUN, &noirq->cfg);
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+		return q6asm_shared_cmd(ac, prtd->stream_id, dir, Q6ASM_SHARED_PAUSE, &noirq->cfg);
+	case SNDRV_PCM_TRIGGER_STOP:
+		ret = q6asm_shared_cmd(ac, prtd->stream_id, dir, Q6ASM_SHARED_PAUSE, &noirq->cfg);
+		if (ret)
+			return ret;
+		ret = q6asm_shared_cmd(ac, prtd->stream_id, dir, Q6ASM_SHARED_FLUSH, &noirq->cfg);
+		if (ret)
+			return ret;
+		memset(noirq->ring.map.vaddr, 0, noirq->cfg.ring_bytes);
+		noirq->last_position = 0;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 static int q6asm_dai_prepare(struct snd_soc_component *component,
 			     struct snd_pcm_substream *substream)
 {
@@ -333,6 +556,9 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 			__func__);
 		return -EINVAL;
 	}
+
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_NOIRQ_PCM) && prtd->noirq)
+		return prtd->noirq->state == Q6ASM_MEMORY_MAPPED ? 0 : -EPIPE;
 
 	prtd->pcm_count = snd_pcm_lib_period_bytes(substream);
 	/* rate and channels are sent to audio driver */
@@ -462,6 +688,9 @@ static int q6asm_dai_ack(struct snd_soc_component *component, struct snd_pcm_sub
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 	int i, ret = 0, avail_periods;
 
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_NOIRQ_PCM) && prtd->noirq)
+		return 0;
+
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK && prtd->state == Q6ASM_STREAM_RUNNING) {
 		avail_periods = (runtime->control->appl_ptr - prtd->queue_ptr)/runtime->period_size;
 		for (i = 0; i < avail_periods; i++) {
@@ -485,6 +714,9 @@ static int q6asm_dai_trigger(struct snd_soc_component *component,
 	int ret = 0;
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
+
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_NOIRQ_PCM) && prtd->noirq)
+		return q6asm_noirq_trigger(prtd, cmd);
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -539,6 +771,7 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 	unsigned long alignment = 480;
 	int ret = 0;
 	int stream_id;
+	bool noirq;
 
 	stream_id = cpu_dai->driver->id;
 
@@ -547,6 +780,10 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 		dev_err(dev, "Drv data not found ..\n");
 		return -EINVAL;
 	}
+
+	noirq = pdata->legacy_app && stream_id == MSM_FRONTEND_DAI_MULTIMEDIA8;
+	if (noirq && (!IS_ENABLED(CONFIG_SND_SOC_QDSP6_NOIRQ_PCM) || pdata->dma_dev == dev))
+		return -ENODEV;
 
 	prtd = kzalloc_obj(*prtd);
 	if (prtd == NULL)
@@ -566,14 +803,17 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 	prtd->substream = substream;
 	prtd->fe_id = stream_id;
 	prtd->perf_mode = LEGACY_PCM_MODE;
-	if (pdata->legacy_app && stream_id == MSM_FRONTEND_DAI_MULTIMEDIA5) {
+	if (noirq || (pdata->legacy_app && stream_id == MSM_FRONTEND_DAI_MULTIMEDIA5)) {
 		prtd->perf_mode = LOW_LATENCY_PCM_MODE;
 		period_param = SNDRV_PCM_HW_PARAM_PERIOD_BYTES;
 		buffer_param = SNDRV_PCM_HW_PARAM_BUFFER_BYTES;
 		alignment = 32;
 	}
+	if (noirq && substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		prtd->perf_mode = ULTRA_LOW_LATENCY_PCM_MODE;
+
 	prtd->audio_client = q6asm_audio_client_alloc(dev,
-				(q6asm_cb)event_handler, prtd, stream_id,
+				noirq ? NULL : (q6asm_cb)event_handler, prtd, stream_id,
 				prtd->perf_mode);
 	if (IS_ERR(prtd->audio_client)) {
 		dev_info(dev, "%s: Could not allocate memory\n", __func__);
@@ -594,10 +834,13 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 	/* Ensure that buffer size is a multiple of period size */
 	ret = snd_pcm_hw_constraint_integer(runtime,
 					    SNDRV_PCM_HW_PARAM_PERIODS);
-	if (ret < 0)
+	if (ret < 0) {
+		if (noirq)
+			goto free_client;
 		dev_info(dev, "snd_pcm_hw_constraint_integer failed\n");
+	}
 
-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+	if (!noirq && substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		ret = snd_pcm_hw_constraint_minmax(runtime,
 			SNDRV_PCM_HW_PARAM_BUFFER_BYTES,
 			PLAYBACK_MIN_NUM_PERIODS * PLAYBACK_MIN_PERIOD_SIZE,
@@ -610,16 +853,18 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 
 	ret = snd_pcm_hw_constraint_step(runtime, 0, period_param, alignment);
 	if (ret < 0) {
+		if (noirq)
+			goto free_client;
 		dev_err(dev, "constraint for period bytes step ret = %d\n",
 								ret);
 	}
 	ret = snd_pcm_hw_constraint_step(runtime, 0, buffer_param, alignment);
 	if (ret < 0) {
+		if (noirq)
+			goto free_client;
 		dev_err(dev, "constraint for buffer bytes step ret = %d\n",
 								ret);
 	}
-
-	runtime->private_data = prtd;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		snd_soc_set_runtime_hwparams(substream, &q6asm_dai_hardware_playback);
@@ -629,7 +874,34 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 		runtime->dma_bytes = q6asm_dai_hardware_capture.buffer_bytes_max;
 	}
 
+	if (noirq) {
+		ret = snd_pcm_hw_constraint_mask64(runtime, SNDRV_PCM_HW_PARAM_ACCESS,
+						   BIT_ULL(SNDRV_PCM_ACCESS_MMAP_INTERLEAVED));
+		if (ret)
+			goto free_client;
+
+		prtd->noirq = kzalloc_obj(*prtd->noirq);
+		if (!prtd->noirq) {
+			ret = -ENOMEM;
+			goto free_client;
+		}
+
+		mutex_init(&prtd->noirq->lock);
+		runtime->hw.info &= ~(SNDRV_PCM_INFO_BATCH | SNDRV_PCM_INFO_SYNC_APPLPTR);
+		runtime->hw.info |= SNDRV_PCM_INFO_NO_PERIOD_WAKEUP;
+		runtime->hw.period_bytes_min = 48;
+		runtime->hw.periods_max = 512;
+		runtime->hw.buffer_bytes_max = 512 * runtime->hw.period_bytes_max;
+		runtime->dma_bytes = 0;
+	}
+
+	runtime->private_data = prtd;
 	return 0;
+
+free_client:
+	q6asm_audio_client_free(prtd->audio_client);
+	kfree(prtd);
+	return ret;
 }
 
 static int q6asm_dai_close(struct snd_soc_component *component,
@@ -653,6 +925,7 @@ static int q6asm_dai_close(struct snd_soc_component *component,
 		q6asm_audio_client_free(prtd->audio_client);
 		prtd->audio_client = NULL;
 	}
+	kfree(prtd->noirq);
 	kfree(prtd);
 	return 0;
 }
@@ -664,6 +937,9 @@ static snd_pcm_uframes_t q6asm_dai_pointer(struct snd_soc_component *component,
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 	snd_pcm_uframes_t ptr;
+
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_NOIRQ_PCM) && prtd->noirq)
+		return q6asm_noirq_pointer(prtd->noirq, runtime);
 
 	/* a full lap of period buffers is the start of the ring again */
 	ptr = q6asm_get_hw_pointer(prtd->audio_client, substream->stream) % runtime->periods;
@@ -679,6 +955,9 @@ static int q6asm_dai_hw_params(struct snd_soc_component *component,
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(component);
 	int ret;
+
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_NOIRQ_PCM) && prtd->noirq)
+		return q6asm_noirq_hw_params(prtd, pdata, params);
 
 	if (prtd->pcm_dma_dev) {
 		if (prtd->dma_lease) {
@@ -1516,19 +1795,123 @@ static int q6asm_add_legacy_app_controls(struct snd_pcm *pcm, struct q6asm_legac
 	return 0;
 }
 
+struct q6asm_noirq_mmap_fd {
+	__s32 dir;
+	__s32 fd;
+	__s32 size;
+	__s32 actual_size;
+};
+
+#define Q6ASM_NOIRQ_MMAP_DATA_FD _IOWR('U', 0xd2, struct q6asm_noirq_mmap_fd)
+#define Q6ASM_NOIRQ_HWDEP_BASE 3000
+#define Q6ASM_NOIRQ_HWDEP_IFACE 27
+
+static int q6asm_noirq_ioctl(struct snd_hwdep *hw, struct file *file,
+			     unsigned int cmd, unsigned long arg)
+{
+	struct q6asm_noirq_mmap_fd __user *user = (void __user *)arg;
+	struct q6asm_noirq_mmap_fd data = {};
+	struct snd_pcm *pcm = hw->private_data;
+	struct snd_pcm_substream *substream;
+	struct q6asm_dai_rtd *prtd;
+	struct dma_buf *dmabuf;
+	int fd;
+
+	if (cmd != Q6ASM_NOIRQ_MMAP_DATA_FD)
+		return -ENOIOCTLCMD;
+	if (get_user(data.dir, &user->dir))
+		return -EFAULT;
+	if (data.dir < 0 || data.dir > SNDRV_PCM_STREAM_LAST)
+		return -EINVAL;
+
+	guard(mutex)(&pcm->open_mutex);
+	substream = pcm->streams[data.dir].substream;
+	if (!substream || !substream->runtime)
+		return -ENODEV;
+
+	prtd = substream->runtime->private_data;
+	if (!prtd || !prtd->noirq)
+		return -ENODEV;
+
+	guard(mutex)(&prtd->noirq->lock);
+	if (!prtd->noirq->mmap_done || !prtd->noirq->ring.dmabuf)
+		return -EFAULT;
+
+	dmabuf = prtd->noirq->ring.dmabuf;
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0)
+		return fd;
+
+	data.fd = fd;
+	data.size = dmabuf->size;
+	data.actual_size = data.size;
+	if (copy_to_user(user, &data, sizeof(data))) {
+		put_unused_fd(fd);
+		return -EFAULT;
+	}
+
+	get_dma_buf(dmabuf);
+	dma_buf_fd_install(dmabuf, fd);
+	return 0;
+}
+
+static int q6asm_dai_mmap(struct snd_soc_component *component,
+			  struct snd_pcm_substream *substream,
+			  struct vm_area_struct *area)
+{
+	struct q6asm_dai_rtd *prtd = substream->runtime->private_data;
+	struct q6asm_noirq *noirq = prtd->noirq;
+	struct file *pcm_file;
+	int ret;
+
+	if (!noirq)
+		return snd_pcm_lib_default_mmap(substream, area);
+
+	guard(mutex)(&noirq->lock);
+	if (!noirq->ring.dmabuf)
+		return -ENXIO;
+
+	/* Hold the PCM for ALSA's VMA callbacks; its runtime owns the ring. */
+	pcm_file = get_file(area->vm_file);
+	ret = dma_buf_mmap(noirq->ring.dmabuf, area, area->vm_pgoff);
+	vma_set_file(area, pcm_file);
+	fput(pcm_file);
+	if (!ret)
+		noirq->mmap_done = true;
+
+	return ret;
+}
+
 static int q6asm_dai_pcm_new(struct snd_soc_component *component,
 			     struct snd_soc_pcm_runtime *rtd)
 {
 	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(component);
 	struct snd_pcm *pcm = rtd->pcm;
 	size_t size = q6asm_dai_hardware_playback.buffer_bytes_max;
+	int stream_id = snd_soc_rtd_to_cpu(rtd, 0)->driver->id;
 	int ret;
 
 	if (pdata->legacy_app) {
-		ret = q6asm_add_legacy_app_controls(pcm, pdata->legacy_app,
-						   snd_soc_rtd_to_cpu(rtd, 0)->driver->id);
+		ret = q6asm_add_legacy_app_controls(pcm, pdata->legacy_app, stream_id);
 		if (ret)
 			return ret;
+	}
+
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_NOIRQ_PCM) && pdata->legacy_app &&
+	    stream_id == MSM_FRONTEND_DAI_MULTIMEDIA8) {
+		struct snd_hwdep *hw;
+		char name[16];
+
+		snprintf(name, sizeof(name), "NOIRQ_%d", pcm->device);
+		ret = snd_hwdep_new(pcm->card, name, Q6ASM_NOIRQ_HWDEP_BASE + pcm->device, &hw);
+		if (ret)
+			return ret;
+
+		hw->iface = Q6ASM_NOIRQ_HWDEP_IFACE;
+		hw->private_data = pcm;
+		hw->ops.ioctl = q6asm_noirq_ioctl;
+		hw->ops.ioctl_compat = q6asm_noirq_ioctl;
+		return 0;
 	}
 
 	if (pdata->dma_dev != component->dev) {
@@ -1570,6 +1953,8 @@ static const struct snd_soc_component_driver q6asm_fe_dai_component = {
 	.trigger		= q6asm_dai_trigger,
 	.ack			= q6asm_dai_ack,
 	.pointer		= q6asm_dai_pointer,
+	.mmap			= IS_ENABLED(CONFIG_SND_SOC_QDSP6_NOIRQ_PCM) ?
+				  q6asm_dai_mmap : NULL,
 	.pcm_new		= q6asm_dai_pcm_new,
 	.compress_ops		= &q6asm_dai_compress_ops,
 	.dapm_widgets		= q6asm_dapm_widgets,
@@ -1748,3 +2133,4 @@ module_platform_driver(q6asm_dai_platform_driver);
 
 MODULE_DESCRIPTION("Q6ASM dai driver");
 MODULE_LICENSE("GPL v2");
+MODULE_IMPORT_NS("DMA_BUF");

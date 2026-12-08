@@ -24,6 +24,9 @@ struct q6dsp_dma_lease *q6dsp_dma_import_buffer(struct device *dev,
 					     phys_addr_t *addr);
 int q6dsp_dma_send_packet(struct q6dsp_dma_lease *lease, struct apr_device *adev,
 			 struct apr_pkt *pkt);
+int q6dsp_dma_send_shared_packet(struct q6dsp_dma_lease *ring,
+				 struct q6dsp_dma_lease *position,
+				 struct apr_device *adev, struct apr_pkt *pkt);
 void q6dsp_dma_release_buffer(struct q6dsp_dma_lease *lease, bool retire);
 
 #endif /* __Q6DSP_DMA_H__ */

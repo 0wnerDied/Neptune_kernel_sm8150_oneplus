@@ -47,6 +47,7 @@
 /* Definition for a legacy device session. */
 #define ADM_LEGACY_DEVICE_SESSION	0
 #define ADM_LOW_LATENCY_DEVICE_SESSION	0x2000
+#define ADM_ULTRA_LOW_LATENCY_DEVICE_SESSION	0x4000
 #define ADM_MATRIX_ID_AUDIO_RX		0
 #define ADM_MATRIX_ID_AUDIO_TX		1
 
@@ -946,8 +947,17 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
 	pkt->hdr.dest_port = afe_port;
 	pkt->hdr.token = port_id << 16 | copp->copp_idx;
 	pkt->hdr.opcode = ADM_CMD_DEVICE_OPEN_V5;
-	open->flags = copp->mode == LOW_LATENCY_PCM_MODE ?
-		      ADM_LOW_LATENCY_DEVICE_SESSION : ADM_LEGACY_DEVICE_SESSION;
+	switch (copp->mode) {
+	case ULTRA_LOW_LATENCY_PCM_MODE:
+		open->flags = ADM_ULTRA_LOW_LATENCY_DEVICE_SESSION;
+		break;
+	case LOW_LATENCY_PCM_MODE:
+		open->flags = ADM_LOW_LATENCY_DEVICE_SESSION;
+		break;
+	default:
+		open->flags = ADM_LEGACY_DEVICE_SESSION;
+		break;
+	}
 	open->mode_of_operation = path;
 	open->endpoint_id_1 = afe_port;
 	open->topology_id = topology;
@@ -992,9 +1002,16 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 		dev_err(dev, "Invalid port_id %d\n", port_id);
 		return ERR_PTR(-EINVAL);
 	}
-	ret = q6adm_register_custom_topology(adm);
-	if (ret)
-		return ERR_PTR(ret);
+	if (perf_mode == ULTRA_LOW_LATENCY_PCM_MODE) {
+		rate = 48000;
+		bit_width = 16;
+		topology = NULL_COPP_TOPOLOGY;
+		key = NULL;
+	} else {
+		ret = q6adm_register_custom_topology(adm);
+		if (ret)
+			return ERR_PTR(ret);
+	}
 	if (key) {
 		if (!key->sample_rate ||
 		    (path == ADM_PATH_PLAYBACK ? key->path != Q6ADM_CAL_RX :
