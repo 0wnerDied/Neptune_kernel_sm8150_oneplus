@@ -25,6 +25,7 @@
 
 #define MSM_VFE_IMAGE_MASTERS_NUM 7
 #define MSM_VFE_COMPOSITE_IRQ_NUM 4
+#define VFE_175_CAMIF_RAW_WM 9
 
 /* VFE halt timeout */
 #define VFE_HALT_TIMEOUT_MS 100
@@ -134,6 +135,7 @@ struct vfe_isr_ops {
 struct vfe_subdev_resources {
 	bool is_lite;
 	u8 line_num;
+	u8 camif_wm;
 	bool has_pd;
 	char *pd_name;
 	bool has_vbif;
@@ -159,7 +161,7 @@ struct vfe_device {
 	struct mutex stream_lock;
 	int stream_count;
 	spinlock_t output_lock;
-	enum vfe_line_id wm_output_map[MSM_VFE_IMAGE_MASTERS_NUM];
+	enum vfe_line_id wm_output_map[VFE_175_CAMIF_RAW_WM + 1];
 	struct vfe_line line[VFE_LINE_NUM_MAX];
 	u32 reg_update;
 	u8 was_streaming;
@@ -170,6 +172,11 @@ struct vfe_device {
 	struct device *genpd;
 	struct device_link *genpd_link;
 };
+
+static inline bool vfe_line_is_camif_raw(struct vfe_line *line)
+{
+	return line->id == VFE_LINE_PIX && to_vfe(line)->res->camif_wm;
+}
 
 struct camss_subdev_resources;
 
@@ -240,6 +247,7 @@ extern const struct camss_formats vfe_formats_rdi_8x96;
 extern const struct camss_formats vfe_formats_pix_8x96;
 extern const struct camss_formats vfe_formats_rdi_845;
 extern const struct camss_formats vfe_formats_pix_845;
+extern const struct camss_formats vfe_formats_camif_8150;
 
 extern const struct vfe_hw_ops vfe_ops_4_1;
 extern const struct vfe_hw_ops vfe_ops_4_7;
