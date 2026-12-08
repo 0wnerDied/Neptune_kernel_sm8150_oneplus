@@ -6,6 +6,7 @@
 /dts-v1/;
 
 #include <dt-bindings/iio/qcom,spmi-vadc.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
 
 /* Keep the Android boot device under /devices/platform/soc. */
@@ -67,6 +68,34 @@
 		infrared_pl {
 			compatible = "oneplus,guacamole-ir-proximity";
 			vdd-supply = <&vreg_l9c_2p9>;
+		};
+
+		motor_pl {
+			compatible = "oneplus,guacamole-camera-popup";
+
+			boost-gpios = <&pm8150b_gpios 12 GPIO_ACTIVE_HIGH>;
+			direction-gpios = <&pm8150l_gpios 11 GPIO_ACTIVE_LOW>;
+			mode1-gpios = <&pm8150l_gpios 8 GPIO_ACTIVE_HIGH>;
+			sleep-gpios = <&pm8150_gpios 10 GPIO_ACTIVE_LOW>;
+
+			pwms = <&pm8150l_lpg 4 20000000>;
+			pwm-names = "step";
+
+			io-channels = <&hall_up>, <&hall_down>;
+			io-channel-names = "hall-up", "hall-down";
+
+			interrupt-parent = <&tlmm>;
+			interrupts = <163 IRQ_TYPE_EDGE_RISING>;
+
+			pinctrl-names = "default", "step";
+			pinctrl-0 = <&popup_sleep>, <&popup_boost>, <&popup_mode0>,
+				    <&popup_control>, <&popup_step_idle>,
+				    <&popup_free_fall>;
+			pinctrl-1 = <&popup_sleep>, <&popup_boost>, <&popup_mode0>,
+				    <&popup_control>, <&popup_step_pwm>,
+				    <&popup_free_fall>;
+
+			status = "disabled";
 		};
 	};
 
@@ -340,6 +369,16 @@
 	};
 };
 
+&pm8150_gpios {
+	popup_sleep: popup-sleep-state {
+		pins = "gpio10";
+		function = "normal";
+		power-source = <0>;
+		bias-disable;
+		output-low;
+	};
+};
+
 &pm8150b_adc {
 	channel@7 {
 		reg = <ADC5_USB_IN_I>;
@@ -357,6 +396,52 @@
 		reg = <ADC5_MID_CHG_DIV6>;
 		qcom,pre-scaling = <1 6>;
 		label = "chg_mid";
+	};
+};
+
+&pm8150b_gpios {
+	popup_boost: popup-boost-state {
+		pins = "gpio12";
+		function = "normal";
+		bias-disable;
+		output-low;
+	};
+
+	popup_mode0: popup-mode0-state {
+		pins = "gpio5";
+		function = "normal";
+		bias-high-impedance;
+	};
+};
+
+&pm8150l_gpios {
+	popup_control: popup-control-state {
+		pins = "gpio8", "gpio11";
+		function = "normal";
+		power-source = <0>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+		bias-disable;
+		output-low;
+	};
+
+	popup_step_idle: popup-step-idle-state {
+		pins = "gpio10";
+		function = "normal";
+		power-source = <0>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+		bias-disable;
+		drive-push-pull;
+		output-low;
+	};
+
+	popup_step_pwm: popup-step-pwm-state {
+		pins = "gpio10";
+		function = "func1";
+		power-source = <0>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+		bias-disable;
+		drive-push-pull;
+		output-low;
 	};
 };
 
@@ -478,6 +563,14 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
+	};
+
+	popup_free_fall: popup-free-fall-state {
+		pins = "gpio163";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-disable;
 	};
 
 	quat_mi2s_active: quat-mi2s-active-state {
