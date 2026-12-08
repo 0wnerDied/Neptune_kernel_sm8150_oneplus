@@ -2344,6 +2344,7 @@ static void wma_acquire_wow_wakelock(t_wma_handle *wma, int wake_reason)
 	case WOW_REASON_ROAM_PREAUTH_START:
 		wl = &wma->roam_preauth_wl;
 		ms = WMA_ROAM_PREAUTH_WAKE_LOCK_DURATION;
+		break;
 	default:
 		return;
 	}
@@ -2409,7 +2410,6 @@ static int wma_wake_event_packet(
 	uint32_t length)
 {
 	WOW_EVENT_INFO_fixed_param *wake_info;
-	struct wma_txrx_node *vdev;
 	uint8_t *packet;
 	uint32_t packet_len;
 
@@ -2459,7 +2459,6 @@ static int wma_wake_event_packet(
 		qdf_trace_hex_dump(QDF_MODULE_ID_WMA, QDF_TRACE_LEVEL_DEBUG,
 				   packet, packet_len);
 
-		vdev = &wma->interfaces[wake_info->vdev_id];
 		wma_wow_parse_data_pkt(wma, wake_info->vdev_id,
 				       packet, packet_len);
 		break;
