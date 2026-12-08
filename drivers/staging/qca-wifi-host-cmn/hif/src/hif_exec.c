@@ -19,7 +19,6 @@
 #include <hif_exec.h>
 #include <ce_main.h>
 #include "qdf_module.h"
-#include "qdf_net_if.h"
 /* mapping NAPI budget 0 to internal budget 0
  * NAPI budget 1 to internal budget [1,scaler -1]
  * NAPI budget 2 to internal budget [scaler, 2 * scaler - 1], etc
@@ -664,14 +663,15 @@ static void hif_exec_napi_kill(struct hif_exec_context *ctx)
 
 	if (ctx->inited) {
 		napi_disable(&n_ctx->napi);
-		ctx->inited = 0;
+		netif_napi_del(&n_ctx->napi);
+		free_netdev(n_ctx->netdev);
+		ctx->inited = false;
 	}
 
 	for (irq_ind = 0; irq_ind < ctx->numirq; irq_ind++)
 		hif_irq_affinity_remove(ctx->os_irq[irq_ind]);
 
 	hif_core_ctl_set_boost(false);
-	netif_napi_del(&(n_ctx->napi));
 }
 
 struct hif_execution_ops napi_sched_ops = {
@@ -692,12 +692,17 @@ static struct hif_exec_context *hif_exec_napi_create(uint32_t scale)
 	if (!ctx)
 		return NULL;
 
+	ctx->netdev = alloc_netdev_dummy(0);
+	if (!ctx->netdev) {
+		qdf_mem_free(ctx);
+		return NULL;
+	}
+
 	ctx->exec_ctx.sched_ops = &napi_sched_ops;
 	ctx->exec_ctx.inited = true;
 	ctx->exec_ctx.scale_bin_shift = scale;
-	qdf_net_if_create_dummy_if((struct qdf_net_if *)&ctx->netdev);
-	netif_napi_add(&(ctx->netdev), &(ctx->napi), hif_exec_poll,
-		       QCA_NAPI_BUDGET);
+	netif_napi_add_weight(ctx->netdev, &ctx->napi, hif_exec_poll,
+			      QCA_NAPI_BUDGET);
 	napi_enable(&ctx->napi);
 
 	return &ctx->exec_ctx;
