@@ -22,6 +22,7 @@
 
 	aliases {
 		display0 = &framebuffer0;
+		i2c2 = &aw8697_bus;
 		serial0 = &uart13;
 	};
 
@@ -290,6 +291,36 @@
 	};
 };
 
+/delete-node/ &i2c7;
+
+&soc {
+	aw8697_bus: i2c@89c000 {
+		compatible = "qcom,geni-i2c";
+		reg = <0 0x0089c000 0 0x4000>;
+		qcom,wrapper-core = <&qupv3_id_0>;
+		clock-names = "se";
+		clocks = <&gcc GCC_QUPV3_WRAP0_S7_CLK>;
+		clock-frequency = <100000>;
+		dmas = <&gpi_dma0 0 7 QCOM_GPI_I2C>,
+		       <&gpi_dma0 1 7 QCOM_GPI_I2C>;
+		dma-names = "tx", "rx";
+		pinctrl-names = "default";
+		pinctrl-0 = <&qup_i2c7_default>;
+		interrupts = <GIC_SPI 608 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		vibrator@5a {
+			compatible = "oneplus,guacamole-aw8697";
+			reg = <0x5a>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&aw8697_default>;
+			reset-gpios = <&tlmm 116 GPIO_ACTIVE_LOW>;
+			interrupts-extended = <&tlmm 24 IRQ_TYPE_EDGE_FALLING>;
+		};
+	};
+};
+
 &spmi_bus {
 	pmic@2 {
 		guacamole_charger: charger@1000 {
@@ -398,6 +429,21 @@
 };
 
 &tlmm {
+	aw8697_default: aw8697-default-state {
+		irq-pins {
+			pins = "gpio24";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		reset-pins {
+			pins = "gpio116";
+			function = "gpio";
+			drive-strength = <2>;
+		};
+	};
+
 	alert_slider_state: alert-slider-state {
 		pins = "gpio125", "gpio134", "gpio27";
 		function = "gpio";
