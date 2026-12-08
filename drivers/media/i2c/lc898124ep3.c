@@ -44,6 +44,9 @@
 
 #define LC898124EP3_OFILM_FW "onsemi/lc898124ep3-guacamole-ofilm.bin"
 #define LC898124EP3_SEMCO_FW "onsemi/lc898124ep3-guacamole-semco.bin"
+#define LC898124EP3_TELE_OFILM_FW "onsemi/lc898124ep3-guacamole-telephoto-ofilm.bin"
+#define LC898124EP3_TELE_SEMCO_FW "onsemi/lc898124ep3-guacamole-telephoto-semco.bin"
+#define LC898124EP3_SO3600		0x03
 
 #define LC898124EP3_OTP_SHIFT_OFFSET	0x0170
 #define LC898124EP3_SHIFT_SAMPLES	9
@@ -103,6 +106,43 @@ static const struct lc898124ep3_program lc898124ep3_programs[] = {
 	}
 };
 
+static const struct lc898124ep3_program lc898124ep3_tele_ofilm = {
+	.name = LC898124EP3_TELE_OFILM_FW,
+	.module = "ofilm_s5k3m5_lc898124ep3_ois",
+	.actuator = 0x07,
+	.gyro_yx = -S32_MAX,
+	.pm_words = 1901,
+	.dma_words = 21,
+	.dmb_words = 290,
+	.pm_checksum = 0x000b24b4,
+	.dma_checksum = 0x0800650d,
+	.dmb_checksum = 0xdd64b009,
+	.digest = {
+		0xa1, 0x71, 0x6b, 0x7e, 0x41, 0xde, 0x88, 0xab,
+		0xe6, 0x86, 0xc0, 0xb4, 0x75, 0x67, 0xc6, 0xc3,
+		0x26, 0xe7, 0xe7, 0x6b, 0x54, 0x7a, 0x14, 0xa6,
+		0xfa, 0xa2, 0xcb, 0xb4, 0x37, 0xad, 0x58, 0x03,
+	},
+};
+
+static const struct lc898124ep3_program lc898124ep3_tele_semco = {
+	.name = LC898124EP3_TELE_SEMCO_FW,
+	.module = "s5k3m5_lc898124ep3_ois",
+	.actuator = LC898124EP3_SO3600,
+	.pm_words = 1944,
+	.dma_words = 21,
+	.dmb_words = 295,
+	.pm_checksum = 0x000b4f4e,
+	.dma_checksum = 0x0800650d,
+	.dmb_checksum = 0xf73f8ae4,
+	.digest = {
+		0xf4, 0x87, 0x8e, 0x29, 0x59, 0xe7, 0xe9, 0xb6,
+		0xc6, 0x72, 0x83, 0x5b, 0x5a, 0x05, 0x54, 0x21,
+		0x60, 0x52, 0x77, 0x03, 0x20, 0xed, 0xda, 0xd9,
+		0xc1, 0xdb, 0xe1, 0x82, 0xe4, 0xb2, 0xba, 0xa4,
+	},
+};
+
 static const char * const lc898124ep3_supply_names[] = {
 	"vddio", "vdda", "vddd",
 };
@@ -120,6 +160,7 @@ struct lc898124ep3 {
 		s32 max;
 	} shift[2];
 	bool shift_valid;
+	bool telephoto;
 };
 
 static struct lc898124ep3 *to_lc898124ep3(struct v4l2_subdev *sd)
@@ -352,6 +393,7 @@ static void lc898124ep3_release_firmware(void *data)
 	struct lc898124ep3 *ois = data;
 
 	release_firmware(ois->fw);
+	ois->fw = NULL;
 }
 
 static int lc898124ep3_load_firmware(struct lc898124ep3 *ois)
@@ -424,16 +466,17 @@ static int lc898124ep3_command(struct lc898124ep3 *ois,
 
 static int lc898124ep3_boot(struct lc898124ep3 *ois)
 {
+	bool so3600 = ois->program->actuator == LC898124EP3_SO3600;
 	const struct cci_reg_sequence gyro[] = {
-		{ CCI_REG32(0x86a4), 0 },
-		{ CCI_REG32(0x86a8), S32_MAX },
-		{ CCI_REG32(0x86ac), 0 },
+		{ CCI_REG32(0x86a4), so3600 ? (u32)-S32_MAX : 0 },
+		{ CCI_REG32(0x86a8), so3600 ? 0 : S32_MAX },
+		{ CCI_REG32(0x86ac), so3600 ? (u32)-S32_MAX : 0 },
 		{ CCI_REG32(0x86b0), (u32)ois->program->gyro_yx },
 		{ CCI_REG32(0x86c8), S32_MAX },
-		{ CCI_REG32(0x86b4), 0 },
-		{ CCI_REG32(0x86b8), S32_MAX },
-		{ CCI_REG32(0x867c), 0 },
-		{ CCI_REG32(0x8680), S32_MAX },
+		{ CCI_REG32(0x86b4), so3600 ? S32_MAX : 0 },
+		{ CCI_REG32(0x86b8), so3600 ? 0 : S32_MAX },
+		{ CCI_REG32(0x867c), so3600 ? (u32)-S32_MAX : 0 },
+		{ CCI_REG32(0x8680), so3600 ? 0 : S32_MAX },
 		{ CCI_REG32(0x8684), S32_MAX },
 	};
 	u64 version;
@@ -445,13 +488,13 @@ static int lc898124ep3_boot(struct lc898124ep3 *ois)
 	if (FIELD_GET(LC898124EP3_ACTUATOR, version) != ois->program->actuator)
 		return -ENODEV;
 
-	/* The Ofilm actuator reverses the gyro Y-to-X axis before remap. */
+	/* Apply the module's gyro and accelerometer axis coefficients before remap. */
 	ret = cci_multi_reg_write(ois->regmap, gyro, ARRAY_SIZE(gyro), NULL);
 	if (ret)
 		return ret;
 
 	ret = lc898124ep3_command(ois, LC898124EP3_INIT, 0);
-	if (ret)
+	if (ret || ois->telephoto)
 		return ret;
 
 	cci_write(ois->regmap, LC898124EP3_GYRO_TRANSFER, 1, &ret);
@@ -459,16 +502,35 @@ static int lc898124ep3_boot(struct lc898124ep3 *ois)
 	return ret;
 }
 
-const char *lc898124ep3_module_name(struct v4l2_subdev *sd)
+static const struct lc898124ep3_program *
+lc898124ep3_module_program(const struct lc898124ep3 *ois, bool ofilm)
 {
-	return to_lc898124ep3(sd)->program->module;
+	if (ois->telephoto)
+		return ofilm ? &lc898124ep3_tele_ofilm : &lc898124ep3_tele_semco;
+	return ois->program;
 }
 
-int lc898124ep3_resume(struct v4l2_subdev *sd)
+const char *lc898124ep3_module_name(struct v4l2_subdev *sd, bool ofilm)
 {
-	int ret = pm_runtime_resume_and_get(sd->dev);
+	return lc898124ep3_module_program(to_lc898124ep3(sd), ofilm)->module;
+}
 
-	if (ret && !lc898124ep3_power_off(to_lc898124ep3(sd)))
+int lc898124ep3_resume(struct v4l2_subdev *sd, bool ofilm)
+{
+	struct lc898124ep3 *ois = to_lc898124ep3(sd);
+	const struct lc898124ep3_program *program = lc898124ep3_module_program(ois, ofilm);
+	int ret;
+
+	if (ois->fw && ois->program != program)
+		return -ENODEV;
+	if (!ois->fw) {
+		ois->program = program;
+		ret = lc898124ep3_load_firmware(ois);
+		if (ret)
+			return ret;
+	}
+	ret = pm_runtime_resume_and_get(sd->dev);
+	if (ret && !lc898124ep3_power_off(ois))
 		pm_runtime_set_suspended(sd->dev);
 
 	return ret;
@@ -530,6 +592,9 @@ static int lc898124ep3_runtime_resume(struct device *dev)
 	struct lc898124ep3 *ois = to_lc898124ep3(dev_get_drvdata(dev));
 	int ret;
 
+	if (!ois->fw)
+		return -ENODATA;
+
 	/* The module requires VIO, VAF and then VDIG. */
 	for (; ois->supplies_on < ARRAY_SIZE(ois->supplies); ois->supplies_on++) {
 		ret = regulator_enable(ois->supplies[ois->supplies_on].consumer);
@@ -556,6 +621,36 @@ static int lc898124ep3_runtime_suspend(struct device *dev)
 
 static const struct v4l2_subdev_ops lc898124ep3_subdev_ops = { };
 
+static int lc898124ep3_link_gyro(struct device *dev)
+{
+	struct device_node *node;
+	struct i2c_client *master;
+	struct device_link *link;
+	int ret;
+
+	node = of_parse_phandle(dev_of_node(dev), "oneplus,gyro-master", 0);
+	if (!of_device_is_compatible(node, LC898124EP3_COMPATIBLE)) {
+		of_node_put(node);
+		return -EINVAL;
+	}
+	master = of_find_i2c_device_by_node(node);
+	of_node_put(node);
+	if (!master)
+		return -EPROBE_DEFER;
+
+	link = device_link_add(dev, &master->dev, DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_CONSUMER);
+	ret = -EPROBE_DEFER;
+	if (!link) {
+		ret = -EINVAL;
+	} else if (device_trylock(&master->dev)) {
+		if (device_is_bound(&master->dev))
+			ret = 0;
+		device_unlock(&master->dev);
+	}
+	put_device(&master->dev);
+	return ret;
+}
+
 static int lc898124ep3_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -574,13 +669,20 @@ static int lc898124ep3_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	ois->client = client;
-	ret = lc898124ep3_select_program(ois);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to identify camera module\n");
+	ois->telephoto = of_device_is_compatible(dev_of_node(dev), LC898124EP3_TELEPHOTO_COMPATIBLE);
+	if (ois->telephoto) {
+		ret = lc898124ep3_link_gyro(dev);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to link gyro supplier\n");
+	} else {
+		ret = lc898124ep3_select_program(ois);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to identify camera module\n");
 
-	ret = lc898124ep3_load_firmware(ois);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to load OIS firmware\n");
+		ret = lc898124ep3_load_firmware(ois);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to load OIS firmware\n");
+	}
 
 	ois->regmap = devm_cci_regmap_init_i2c(client, 16);
 	if (IS_ERR(ois->regmap))
@@ -619,6 +721,7 @@ static DEFINE_RUNTIME_DEV_PM_OPS(lc898124ep3_pm_ops, lc898124ep3_runtime_suspend
 
 static const struct of_device_id lc898124ep3_of_match[] = {
 	{ .compatible = LC898124EP3_COMPATIBLE },
+	{ .compatible = LC898124EP3_TELEPHOTO_COMPATIBLE },
 	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, lc898124ep3_of_match);
@@ -638,3 +741,5 @@ MODULE_DESCRIPTION("OnePlus 7 Pro LC898124EP3 OIS driver");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE(LC898124EP3_OFILM_FW);
 MODULE_FIRMWARE(LC898124EP3_SEMCO_FW);
+MODULE_FIRMWARE(LC898124EP3_TELE_OFILM_FW);
+MODULE_FIRMWARE(LC898124EP3_TELE_SEMCO_FW);

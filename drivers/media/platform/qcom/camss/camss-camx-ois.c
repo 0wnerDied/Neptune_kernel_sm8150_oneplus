@@ -2,6 +2,7 @@
 /* CamX access to the OnePlus 7 Pro main optical stabilizer. */
 
 #include <linux/compat.h>
+#include <linux/i2c.h>
 #include <linux/of.h>
 #include <linux/overflow.h>
 #include <linux/property.h>
@@ -16,7 +17,8 @@
 #include "camss-camx-priv.h"
 
 #define CAMX_OIS_ENTITY		(MEDIA_ENT_F_OLD_BASE + 13)
-#define CAMX_OIS_SLOT		2
+#define CAMX_MAIN_OIS_SLOT	2
+#define CAMX_TELEPHOTO_OIS_SLOT	3
 #define CAMX_OIS_INIT		0x06000000
 #define CAMX_OIS_CONTROL	0x06000001
 #define CAMX_CMD_BUF_GENERIC	9
@@ -45,6 +47,8 @@ struct camss_camx_ois {
 	struct video_device *video;
 	struct camx_ois_file *lease;
 	enum camx_ois_state state;
+	enum camx_sensor_slot sensor_slot;
+	u32 slot;
 };
 
 struct camx_ois_bus_info {
@@ -78,8 +82,10 @@ static int camx_ois_read_cmd(struct cam_crm_memory *mem, const struct camx_cmd_b
 }
 
 static int camx_ois_validate_init(struct camss_camx_ois *ois,
-				 struct cam_crm_memory *mem, const struct camx_cmd_buf *cmd)
+				 struct cam_crm_memory *mem, const struct camx_cmd_buf *cmd,
+				 bool ofilm)
 {
+	struct i2c_client *client = to_i2c_client(ois->sd->dev);
 	struct camx_ois_bus_info info;
 	u32 power[ARRAY_SIZE(camx_ois_power)];
 	int ret;
@@ -87,10 +93,10 @@ static int camx_ois_validate_init(struct camss_camx_ois *ois,
 	ret = camx_ois_read_cmd(mem, &cmd[0], CAMX_CMD_BUF_GENERIC, sizeof(info), &info);
 	if (ret)
 		return ret;
-	if (info.slave_addr != 0x7c || info.frequency != CAMX_OIS_FAST_PLUS ||
+	if (info.slave_addr != client->addr << 1 || info.frequency != CAMX_OIS_FAST_PLUS ||
 	    info.type != CAMX_OIS_BUS_INFO || info.firmware != 1 || info.calibration ||
 	    memchr_inv(info.opcode, 0, sizeof(info.opcode)) ||
-	    strncmp(info.name, lc898124ep3_module_name(ois->sd), sizeof(info.name)))
+	    strncmp(info.name, lc898124ep3_module_name(ois->sd, ofilm), sizeof(info.name)))
 		return -EINVAL;
 
 	ret = camx_ois_read_cmd(mem, &cmd[1], CAMX_CMD_BUF_GENERIC, sizeof(power), power);
@@ -100,7 +106,7 @@ static int camx_ois_validate_init(struct camss_camx_ois *ois,
 }
 
 static int camx_ois_apply(struct camss_camx_ois *ois, struct cam_crm_memory *mem,
-			  const struct camx_cmd_buf *cmd, bool init)
+			  const struct camx_cmd_buf *cmd, bool init, bool ofilm)
 {
 	u32 settings[5 + ARRAY_SIZE(camx_ois_poll)];
 	unsigned int words, next = 4;
@@ -135,7 +141,7 @@ static int camx_ois_apply(struct camss_camx_ois *ois, struct cam_crm_memory *mem
 	if (init) {
 		if (reg != LC898124EP3_INIT || value)
 			return -EINVAL;
-		return lc898124ep3_resume(ois->sd);
+		return lc898124ep3_resume(ois->sd, ofilm);
 	}
 
 	return lc898124ep3_set_mode(ois->sd, reg, value);
@@ -148,7 +154,7 @@ static int camx_ois_config(struct camss_camx_ois *ois, struct camx_ois_file *ctx
 	struct camx_cmd_buf cmd[3];
 	struct camx_packet pkt;
 	size_t cmd_offset, offset, cmd_size;
-	bool init;
+	bool init, ofilm = false;
 	int ret;
 
 	if (size != sizeof(config))
@@ -185,12 +191,17 @@ static int camx_ois_config(struct camss_camx_ois *ois, struct camx_ois_file *ctx
 	if (ret)
 		return ret;
 	if (!init)
-		return camx_ois_apply(ois, mem, cmd, false);
+		return camx_ois_apply(ois, mem, cmd, false, false);
 
-	ret = camx_ois_validate_init(ois, mem, cmd);
+	if (ois->sensor_slot == CAMX_TELEPHOTO_SLOT) {
+		ret = camss_camx_sensor_is_ofilm(ois->camx, ois->sensor_slot, &ofilm);
+		if (ret)
+			return ret;
+	}
+	ret = camx_ois_validate_init(ois, mem, cmd, ofilm);
 	if (ret)
 		return ret;
-	ret = camx_ois_apply(ois, mem, &cmd[2], true);
+	ret = camx_ois_apply(ois, mem, &cmd[2], true, ofilm);
 	if (!ret)
 		ois->state = CAMX_OIS_CONFIGURED;
 
@@ -212,7 +223,7 @@ static int camx_ois_acquire(struct camss_camx_ois *ois, struct camx_ois_file *ct
 		return -EINVAL;
 	if (!camss_camx_handle_is_live(owner, acquire.session_handle, CAMX_SESSION_HANDLE))
 		return -ENOENT;
-	if (!ois->camx->sensors[CAMX_MAIN_SLOT])
+	if (!ois->camx->sensors[ois->sensor_slot])
 		return -ENODEV;
 	if (ois->lease)
 		return -EBUSY;
@@ -281,17 +292,25 @@ static int camx_ois_change_state(struct camss_camx_ois *ois, struct camx_ois_fil
 	}
 }
 
-u32 camss_camx_ois_slot(struct camss_camx *camx)
+u32 camss_camx_ois_slot(struct camss_camx *camx, enum camx_sensor_slot slot)
 {
 	lockdep_assert_held(&camx->lock);
-	return camx->ois ? CAMX_OIS_SLOT : U32_MAX;
+	return camx->ois[slot] ? camx->ois[slot]->slot : U32_MAX;
+}
+
+void camss_camx_ois_release_slot(struct camss_camx *camx, enum camx_sensor_slot slot)
+{
+	lockdep_assert_held(&camx->lock);
+	if (camx->ois[slot])
+		camx_ois_drop_lease(camx->ois[slot]);
 }
 
 void camss_camx_ois_release(struct camss_camx *camx)
 {
-	lockdep_assert_held(&camx->lock);
-	if (camx->ois)
-		camx_ois_drop_lease(camx->ois);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(camx->ois); i++)
+		camss_camx_ois_release_slot(camx, i);
 }
 
 static int camx_ois_open(struct file *file)
@@ -302,7 +321,7 @@ static int camx_ois_open(struct file *file)
 	struct camx_ois_file *ctx;
 
 	guard(mutex)(&camx->lock);
-	if (!camx->online || camx->ois != ois)
+	if (!camx->online || camx->ois[ois->sensor_slot] != ois)
 		return -ENODEV;
 	if (!camx->owner || camx->owner->tgid != task_tgid(current))
 		return -EACCES;
@@ -337,8 +356,8 @@ static int camx_ois_close(struct file *file)
 
 static long camx_ois_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	const struct cam_ois_query_cap caps = { .slot_info = CAMX_OIS_SLOT };
 	struct camss_camx_ois *ois = video_drvdata(file);
+	const struct cam_ois_query_cap caps = { .slot_info = ois->slot };
 	struct camss_camx *camx = ois->camx;
 	struct v4l2_fh *fh = file_to_v4l2_fh(file);
 	struct camx_ois_file *ctx = container_of(fh, typeof(*ctx), fh);
@@ -355,7 +374,7 @@ static long camx_ois_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 	data = u64_to_user_ptr(ctl.handle);
 
 	guard(mutex)(&camx->lock);
-	if (!camx->online || camx->ois != ois)
+	if (!camx->online || camx->ois[ois->sensor_slot] != ois)
 		return -ENODEV;
 	owner = camx->owner;
 	if (!owner || owner->generation != ctx->generation || owner->tgid != task_tgid(current))
@@ -402,17 +421,32 @@ static void camx_ois_free(struct video_device *video)
 	video_device_release(video);
 }
 
+static enum camx_sensor_slot camx_ois_sensor_slot(struct v4l2_subdev *sd)
+{
+	struct device_node *node = dev_of_node(sd->dev);
+
+	if (of_device_is_compatible(node, LC898124EP3_COMPATIBLE))
+		return CAMX_MAIN_SLOT;
+	if (of_device_is_compatible(node, LC898124EP3_TELEPHOTO_COMPATIBLE))
+		return CAMX_TELEPHOTO_SLOT;
+	return CAMX_SENSOR_SLOTS;
+}
+
 static int camx_ois_bound(struct v4l2_async_notifier *notifier, struct v4l2_subdev *sd,
 			 struct v4l2_async_connection *asc)
 {
 	struct camss_camx *camx = container_of(notifier, typeof(*camx), ois_notifier);
+	enum camx_sensor_slot slot = camx_ois_sensor_slot(sd);
 	struct camss_camx_ois *ois;
 	struct video_device *video;
 	int ret;
 
-	if (!of_device_is_compatible(dev_of_node(sd->dev), LC898124EP3_COMPATIBLE))
+	if (slot == CAMX_SENSOR_SLOTS)
 		return -ENODEV;
 
+	guard(mutex)(&camx->lock);
+	if (camx->ois[slot])
+		return -EBUSY;
 	ois = kzalloc_obj(*ois);
 	if (!ois)
 		return -ENOMEM;
@@ -424,16 +458,17 @@ static int camx_ois_bound(struct v4l2_async_notifier *notifier, struct v4l2_subd
 	ois->camx = camx;
 	ois->sd = sd;
 	ois->video = video;
+	ois->sensor_slot = slot;
+	ois->slot = slot == CAMX_MAIN_SLOT ? CAMX_MAIN_OIS_SLOT : CAMX_TELEPHOTO_OIS_SLOT;
 	strscpy(video->name, "cam-ois");
 	video->dev_parent = sd->dev;
 	video->fops = &camx_ois_fops;
 	video->release = camx_ois_free;
 	video_set_drvdata(video, ois);
 
-	guard(mutex)(&camx->lock);
 	ret = camss_camx_register_devnode(camx, video, CAMX_OIS_ENTITY);
 	if (!ret)
-		camx->ois = ois;
+		camx->ois[slot] = ois;
 	return ret;
 }
 
@@ -441,12 +476,13 @@ static void camx_ois_unbind(struct v4l2_async_notifier *notifier, struct v4l2_su
 				struct v4l2_async_connection *asc)
 {
 	struct camss_camx *camx = container_of(notifier, typeof(*camx), ois_notifier);
+	enum camx_sensor_slot slot = camx_ois_sensor_slot(sd);
 	struct camss_camx_ois *ois;
 
 	scoped_guard(mutex, &camx->lock) {
-		ois = camx->ois;
-		camss_camx_ois_release(camx);
-		camx->ois = NULL;
+		ois = camx->ois[slot];
+		camss_camx_ois_release_slot(camx, slot);
+		camx->ois[slot] = NULL;
 	}
 	media_device_unregister_entity(&ois->video->entity);
 	video_unregister_device(ois->video);
@@ -461,6 +497,7 @@ void camss_camx_ois_register(struct camss *camss)
 {
 	struct camss_camx *camx = camss->camx;
 	struct fwnode_handle *ep;
+	int ret;
 
 	v4l2_async_nf_init(&camx->ois_notifier, &camss->v4l2_dev);
 	camx->ois_notifier.ops = &camx_ois_async_ops;
@@ -470,7 +507,6 @@ void camss_camx_ois_register(struct camss *camss)
 			fwnode_graph_get_remote_port_parent(ep);
 		struct v4l2_async_connection *asc;
 		struct fwnode_reference_args ois;
-		int ret;
 
 		if (!fwnode_device_is_available(sensor) ||
 		    fwnode_property_get_reference_args(sensor, "ois-controller", NULL, 0, 0, &ois))
@@ -479,16 +515,18 @@ void camss_camx_ois_register(struct camss *camss)
 		asc = v4l2_async_nf_add_fwnode(&camx->ois_notifier, ois.fwnode,
 					      struct v4l2_async_connection);
 		fwnode_handle_put(ois.fwnode);
-		fwnode_handle_put(ep);
-		ret = PTR_ERR_OR_ZERO(asc);
-		if (!ret)
-			ret = v4l2_async_nf_register(&camx->ois_notifier);
-		if (ret) {
-			v4l2_async_nf_cleanup(&camx->ois_notifier);
-			dev_warn(camss->dev, "CamX OIS unavailable: %pe\n", ERR_PTR(ret));
+		if (IS_ERR(asc)) {
+			ret = PTR_ERR(asc);
+			fwnode_handle_put(ep);
+			goto fail;
 		}
-		return;
 	}
+	ret = v4l2_async_nf_register(&camx->ois_notifier);
+	if (!ret)
+		return;
+fail:
+	v4l2_async_nf_cleanup(&camx->ois_notifier);
+	dev_warn(camss->dev, "CamX OIS unavailable: %pe\n", ERR_PTR(ret));
 }
 
 void camss_camx_ois_unregister(struct camss_camx *camx)

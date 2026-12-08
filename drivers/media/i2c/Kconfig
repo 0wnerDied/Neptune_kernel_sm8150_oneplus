@@ -1007,8 +1007,8 @@ config VIDEO_LC898124EP3
 	select V4L2_CCI_I2C
 	help
 	  Control the onsemi LC898124EP3 optical image stabilization
-	  controller on the OnePlus 7 Pro main camera. Match and verify
-	  the factory firmware and calibration using the module EEPROM.
+	  controllers for the OnePlus 7 Pro main and telephoto cameras.
+	  Match and verify factory firmware and calibration using the module EEPROM.
 
 endif
 

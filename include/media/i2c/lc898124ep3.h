@@ -19,9 +19,10 @@ enum lc898124ep3_register {
 #define LC898124EP3_CENTER_ON		3
 #define LC898124EP3_CENTER_DELAY_MS	5
 #define LC898124EP3_COMPATIBLE		"oneplus,guacamole-lc898124ep3"
+#define LC898124EP3_TELEPHOTO_COMPATIBLE	"oneplus,guacamole-lc898124ep3-telephoto"
 
-const char *lc898124ep3_module_name(struct v4l2_subdev *sd);
-int lc898124ep3_resume(struct v4l2_subdev *sd);
+const char *lc898124ep3_module_name(struct v4l2_subdev *sd, bool ofilm);
+int lc898124ep3_resume(struct v4l2_subdev *sd, bool ofilm);
 int lc898124ep3_suspend(struct v4l2_subdev *sd);
 int lc898124ep3_set_mode(struct v4l2_subdev *sd,
 			 enum lc898124ep3_register reg, u32 value);

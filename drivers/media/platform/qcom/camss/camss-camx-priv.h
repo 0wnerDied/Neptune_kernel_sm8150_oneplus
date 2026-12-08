@@ -156,7 +156,7 @@ struct camss_camx {
 #endif
 	struct camss_camx_flash *flash;
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_OIS)
-	struct camss_camx_ois *ois;
+	struct camss_camx_ois *ois[CAMX_SENSOR_SLOTS];
 	struct v4l2_async_notifier ois_notifier;
 #endif
 	u64 generation;
@@ -345,12 +345,15 @@ void camss_camx_apply_ife_iq(struct vfe_line *line, const struct camx_ife_iq *iq
 void camss_camx_ois_register(struct camss *camss);
 void camss_camx_ois_unregister(struct camss_camx *camx);
 void camss_camx_ois_release(struct camss_camx *camx);
-u32 camss_camx_ois_slot(struct camss_camx *camx);
+void camss_camx_ois_release_slot(struct camss_camx *camx, enum camx_sensor_slot slot);
+u32 camss_camx_ois_slot(struct camss_camx *camx, enum camx_sensor_slot slot);
 #else
 static inline void camss_camx_ois_register(struct camss *camss) { }
 static inline void camss_camx_ois_unregister(struct camss_camx *camx) { }
 static inline void camss_camx_ois_release(struct camss_camx *camx) { }
-static inline u32 camss_camx_ois_slot(struct camss_camx *camx)
+static inline void camss_camx_ois_release_slot(struct camss_camx *camx,
+					       enum camx_sensor_slot slot) { }
+static inline u32 camss_camx_ois_slot(struct camss_camx *camx, enum camx_sensor_slot slot)
 {
 	return U32_MAX;
 }
