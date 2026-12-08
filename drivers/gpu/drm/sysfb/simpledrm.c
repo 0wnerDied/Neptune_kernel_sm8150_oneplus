@@ -951,8 +951,8 @@ static void simpledrm_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id simpledrm_of_match_table[] = {
-	{ .compatible = "simple-framebuffer", },
-	{ },
+	{ .compatible = "simple-framebuffer" },
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, simpledrm_of_match_table);
 
