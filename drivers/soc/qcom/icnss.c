@@ -63,6 +63,12 @@
 #define PROBE_TIMEOUT			15000
 #define FW_READY_TIMEOUT		50000
 
+struct service_notifier_context {
+	void *handle;
+	uint32_t instance_id;
+	char name[QMI_SERVREG_LOC_NAME_LENGTH_V01 + 1];
+};
+
 static struct icnss_priv *penv;
 
 unsigned long quirks = ICNSS_QUIRKS_DEFAULT;
