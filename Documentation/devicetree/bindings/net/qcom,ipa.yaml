@@ -52,6 +52,7 @@ properties:
           - qcom,sdx55-ipa
           - qcom,sdx65-ipa
           - qcom,sm6350-ipa
+          - qcom,sm8150-ipa
           - qcom,sm8350-ipa
           - qcom,sm8550-ipa
       - items:
@@ -199,6 +200,15 @@ required:
   - qcom,smem-states
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: qcom,sm8150-ipa
+    then:
+      required:
+        - sram
+
   # If qcom,gsi-loader is present, modem-init must not be present
   - if:
       required:
