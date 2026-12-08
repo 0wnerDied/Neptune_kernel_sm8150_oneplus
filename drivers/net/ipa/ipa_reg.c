@@ -56,6 +56,9 @@ static bool ipa_reg_id_valid(struct ipa *ipa, enum ipa_reg_id reg_id)
 		return version < IPA_VERSION_5_0 &&
 			version != IPA_VERSION_4_2;
 
+	case ENDP_INIT_CTRL_SCND:
+		return version == IPA_VERSION_4_1;
+
 	case IRQ_SUSPEND_EN:
 	case IRQ_SUSPEND_CLR:
 		return version >= IPA_VERSION_3_1;

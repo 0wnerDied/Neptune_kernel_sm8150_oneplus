@@ -62,6 +62,32 @@ static const struct ipa_qsb_data ipa_qsb_data[] = {
 
 /* Endpoint data for an SoC having IPA v4.1 */
 static const struct ipa_gsi_endpoint_data ipa_gsi_endpoint_data[] = {
+	[IPA_ENDPOINT_UC_WLAN_TX] = {
+		.ee_id		= GSI_EE_UC,
+		.channel_id	= 2,
+		.endpoint_id	= 6,
+		.toward_ipa	= true,
+		.endpoint = {
+			.filter_support = true,
+			.config = {
+				.resource_group = IPA_RSRC_GROUP_SRC_UL_DL,
+				.tx = {
+					.seq_type = IPA_SEQ_2_PASS_SKIP_LAST_UC,
+					.seq_rep_type = IPA_SEQ_REP_DMA_PARSER,
+				},
+			},
+		},
+	},
+	[IPA_ENDPOINT_UC_WLAN_RX] = {
+		.ee_id		= GSI_EE_UC,
+		.channel_id	= 3,
+		.endpoint_id	= 18,
+		.endpoint = {
+			.config = {
+				.resource_group = IPA_RSRC_GROUP_DST_UL_DL_DPL,
+			},
+		},
+	},
 	[IPA_ENDPOINT_AP_COMMAND_TX] = {
 		.ee_id		= GSI_EE_AP,
 		.channel_id	= 4,

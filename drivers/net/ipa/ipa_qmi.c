@@ -76,6 +76,81 @@
 
 #define QMI_INIT_DRIVER_TIMEOUT		60000	/* A minute in milliseconds */
 
+enum ipa_wdi2_force_clear_msg {
+	IPA_WDI2_FORCE_CLEAR_ENABLE	= 0x25,
+	IPA_WDI2_FORCE_CLEAR_DISABLE	= 0x26,
+};
+
+struct ipa_wdi2_force_clear_req {
+	u32 pipe_mask;
+	u32 request_id;
+};
+
+static const struct qmi_elem_info ipa_wdi2_force_clear_enable_ei[] = {
+	{
+		.data_type = QMI_UNSIGNED_4_BYTE,
+		.elem_len = 1,
+		.elem_size = sizeof(u32),
+		.tlv_type = 0x01,
+		.offset = offsetof(struct ipa_wdi2_force_clear_req, pipe_mask),
+	},
+	{
+		.data_type = QMI_UNSIGNED_4_BYTE,
+		.elem_len = 1,
+		.elem_size = sizeof(u32),
+		.tlv_type = 0x02,
+		.offset = offsetof(struct ipa_wdi2_force_clear_req, request_id),
+	},
+	{ .data_type = QMI_EOTI },
+};
+
+static const struct qmi_elem_info ipa_wdi2_force_clear_disable_ei[] = {
+	{
+		.data_type = QMI_UNSIGNED_4_BYTE,
+		.elem_len = 1,
+		.elem_size = sizeof(u32),
+		.tlv_type = 0x01,
+		.offset = offsetof(struct ipa_wdi2_force_clear_req, request_id),
+	},
+	{ .data_type = QMI_EOTI },
+};
+
+int ipa_qmi_wdi2_force_clear(struct ipa *ipa, u32 endpoint, bool enable)
+{
+	struct ipa_driver_init_complete_rsp response = {};
+	struct ipa_qmi *ipa_qmi = &ipa->qmi;
+	struct qmi_handle *qmi = &ipa_qmi->client_handle;
+	struct ipa_wdi2_force_clear_req req = {
+		.pipe_mask = BIT(endpoint),
+		.request_id = endpoint,
+	};
+	struct sockaddr_qrtr address;
+	struct qmi_txn txn;
+	int ret;
+
+	if (!READ_ONCE(ipa_qmi->modem_ready))
+		return -ENOTCONN;
+	address = ipa_qmi->modem_sq;
+
+	ret = qmi_txn_init(qmi, &txn, ipa_driver_init_complete_rsp_ei, &response);
+	if (ret)
+		return ret;
+	ret = qmi_send_request(qmi, &address, &txn,
+			       enable ? IPA_WDI2_FORCE_CLEAR_ENABLE : IPA_WDI2_FORCE_CLEAR_DISABLE,
+			       enable ? 14 : 7,
+			       enable ? ipa_wdi2_force_clear_enable_ei :
+					ipa_wdi2_force_clear_disable_ei, &req);
+	if (ret) {
+		qmi_txn_cancel(&txn);
+		return ret;
+	}
+	ret = qmi_txn_wait(&txn, msecs_to_jiffies(5000));
+	if (ret)
+		return ret;
+
+	return response.rsp.result == QMI_RESULT_SUCCESS_V01 ? 0 : -EREMOTEIO;
+}
+
 /* Send an INIT_COMPLETE indication message to the modem */
 static void ipa_server_init_complete(struct ipa_qmi *ipa_qmi)
 {

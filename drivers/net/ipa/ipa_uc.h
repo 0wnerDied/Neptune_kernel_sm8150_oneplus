@@ -41,6 +41,8 @@ void ipa_uc_deconfig(struct ipa *ipa);
  */
 void ipa_uc_power(struct ipa *ipa);
 
+int ipa_uc_command(struct ipa *ipa, u8 command, u32 parameter, u8 success);
+
 /**
  * ipa_uc_panic_notifier()
  * @ipa:	IPA pointer
