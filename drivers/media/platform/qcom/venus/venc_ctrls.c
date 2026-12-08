@@ -559,6 +559,31 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	return 0;
 }
 
+static int venc_msm_min_buffers(struct venus_inst *inst, u32 type, s32 *count)
+{
+	struct device *dev = inst->core->dev_enc;
+	struct hfi_buffer_requirements req;
+	int ret;
+
+	if (inst->state == INST_UNINIT) {
+		*count = 4;
+		return 0;
+	}
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret)
+		return ret;
+
+	ret = venus_helper_get_bufreq(inst, type, &req);
+	pm_runtime_put_autosuspend(dev);
+	if (ret)
+		return ret;
+
+	*count = max(hfi_bufreq_get_count_min_host(&req, HFI_VERSION_4XX),
+		     hfi_bufreq_get_count_min(&req, HFI_VERSION_4XX));
+	return 0;
+}
+
 static int venc_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct venus_inst *inst = ctrl_to_inst(ctrl);
@@ -568,11 +593,15 @@ static int venc_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 
 	switch (ctrl->id) {
 	case V4L2_CID_MIN_BUFFERS_FOR_OUTPUT:
+		if (inst->core->msm_vidc)
+			return venc_msm_min_buffers(inst, HFI_BUFFER_INPUT, &ctrl->val);
 		ret = venus_helper_get_bufreq(inst, HFI_BUFFER_INPUT, &bufreq);
 		if (!ret)
 			ctrl->val = hfi_bufreq_get_count_min(&bufreq, ver);
 		break;
 	case V4L2_CID_MIN_BUFFERS_FOR_CAPTURE:
+		if (inst->core->msm_vidc)
+			return venc_msm_min_buffers(inst, HFI_BUFFER_OUTPUT, &ctrl->val);
 		ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &bufreq);
 		if (!ret)
 			ctrl->val = hfi_bufreq_get_count_min(&bufreq, ver);

@@ -90,9 +90,7 @@ int venus_msm_prepare_format(struct file *file, struct vb2_queue *q)
 	}
 
 	/* OMX reserves empty slots before deciding on the final format. */
-	if (inst->state == INST_INIT &&
-	    !vb2_is_streaming(v4l2_m2m_get_src_vq(inst->m2m_ctx)) &&
-	    !vb2_is_streaming(v4l2_m2m_get_dst_vq(inst->m2m_ctx))) {
+	if (inst->state == INST_INIT) {
 		ret = pm_runtime_resume_and_get(dev);
 		if (ret)
 			return ret;
