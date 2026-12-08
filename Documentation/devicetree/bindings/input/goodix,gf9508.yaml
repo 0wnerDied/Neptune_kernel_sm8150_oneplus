@@ -27,6 +27,10 @@ properties:
   reset-gpios:
     maxItems: 1
 
+  panel:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Display panel containing the optical sensing area.
+
   wakeup-source: true
 
 required:
