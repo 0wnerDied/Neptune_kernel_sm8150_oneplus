@@ -248,6 +248,8 @@
 };
 
 &camss {
+	vdda-1p2-supply = <&vreg_l3c_1p2>;
+
 	ports {
 		port@0 {
 			csiphy0_ep: endpoint {
