@@ -167,6 +167,7 @@ struct camss {
 	struct camss_icp *icp;
 	struct camss_jpeg *jpeg;
 	struct camss_fd *fd;
+	struct camss_lrme *lrme;
 #endif
 };
 
@@ -214,12 +215,14 @@ void camss_reg_update(struct camss *camss, int hw_id,
 int camss_camx_icp_prepare(struct camss *camss);
 int camss_camx_jpeg_prepare(struct camss *camss);
 int camss_camx_fd_prepare(struct camss *camss);
+int camss_camx_lrme_prepare(struct camss *camss);
 void camss_camx_register(struct camss *camss);
 void camss_camx_unregister(struct camss *camss);
 #else
 static inline int camss_camx_icp_prepare(struct camss *camss) { return 0; }
 static inline int camss_camx_jpeg_prepare(struct camss *camss) { return 0; }
 static inline int camss_camx_fd_prepare(struct camss *camss) { return 0; }
+static inline int camss_camx_lrme_prepare(struct camss *camss) { return 0; }
 static inline void camss_camx_register(struct camss *camss) { }
 static inline void camss_camx_unregister(struct camss *camss) { }
 #endif

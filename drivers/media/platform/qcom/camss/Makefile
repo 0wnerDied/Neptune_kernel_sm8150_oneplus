@@ -36,7 +36,7 @@ qcom-camss-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX) += camss-camx.o camss-camx-cpas.o \
 					    camss-camx-icp.o camss-camx-icp-job.o \
 					    camss-camx-icp-packet.o \
 					    camss-camx-ife.o camss-camx-ife-packet.o \
-					    camss-camx-ife-iq.o \
+					    camss-camx-ife-iq.o camss-camx-lrme.o \
 					    camss-camx-jpeg.o camss-camx-jpeg-packet.o \
 					    camss-camx-packet.o
 qcom-camss-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS) += camss-camx-eeprom.o \
@@ -48,7 +48,7 @@ qcom-camss-y += camss-camx-flash.o
 endif
 
 obj-$(CONFIG_VIDEO_QCOM_CAMSS) += qcom-camss.o
-obj-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX) += camss-fd.o
+obj-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX) += camss-fd.o camss-lrme.o
 obj-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX) += qcom-sm8150-icp.o
 obj-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX) += camss-jpeg.o
 qcom-sm8150-icp-y := camss-icp.o camss-icp-hfi.o
