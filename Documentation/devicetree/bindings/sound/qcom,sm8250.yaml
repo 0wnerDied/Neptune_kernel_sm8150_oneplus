@@ -36,6 +36,7 @@ properties:
           - ayaneo,pocket-s2-sndcard
           - fairphone,fp4-sndcard
           - fairphone,fp5-sndcard
+          - oneplus,sm8150-sndcard
           - qcom,apq8096-sndcard
           - qcom,glymur-sndcard
           - qcom,qcm6490-idp-sndcard
@@ -72,6 +73,22 @@ properties:
   model:
     $ref: /schemas/types.yaml#/definitions/string
     description: User visible long sound card name
+
+  nvmem-cells:
+    items:
+      - description: Calibrated resistance of the receiver amplifier at address 0x34
+      - description: Calibrated resistance of the speaker amplifier at address 0x35
+
+  nvmem-cell-names:
+    items:
+      - const: receiver-re25
+      - const: speaker-re25
+
+  receiver-bob-supply:
+    description: PM8150L BOB supply for the OnePlus SM8150 receiver path
+
+  receiver-ldo-supply:
+    description: PM8150L LDO10 supply for the OnePlus SM8150 receiver path
 
 patternProperties:
   ".*-dai-link$":
@@ -150,6 +167,32 @@ patternProperties:
 required:
   - compatible
   - model
+
+dependencies:
+  nvmem-cells: [nvmem-cell-names]
+  nvmem-cell-names: [nvmem-cells]
+  receiver-bob-supply: [receiver-ldo-supply]
+  receiver-ldo-supply: [receiver-bob-supply]
+
+allOf:
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              const: oneplus,sm8150-sndcard
+    then:
+      properties:
+        nvmem-cells: false
+        nvmem-cell-names: false
+        receiver-bob-supply: false
+        receiver-ldo-supply: false
+    else:
+      properties:
+        pinctrl-names:
+          items:
+            - const: default
+            - const: quat-mi2s
 
 additionalProperties: false
 
