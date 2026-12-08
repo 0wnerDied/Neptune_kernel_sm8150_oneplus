@@ -215,6 +215,8 @@ void camss_camx_cancel_pending(struct camss_camx *camx, s32 device);
 void camss_camx_request_sof(struct camss_camx_ife *ife, const struct camx_ife_sof *sof);
 struct camss_camx_ife *camss_camx_ife_find(struct camss_camx *camx, s32 device);
 bool camss_camx_ife_can_arm_request(const struct camss_camx_ife *ife);
+int camss_camx_ife_check_frame(const struct camss_camx_ife *ife,
+			       const struct camx_ife_frame *frame);
 void camss_camx_ife_arm_request(struct camss_camx_ife *ife, struct camx_ife_frame *frame);
 void camss_camx_ife_discard_request(struct camx_ife_frame *frame);
 int camss_camx_register_devnode(struct camss_camx *camx, struct video_device *video,
@@ -386,6 +388,13 @@ static inline enum vfe_175_ubwc_format camss_camx_ubwc_format(u32 format)
 	default:
 		return VFE_175_UBWC_DISABLED;
 	}
+}
+
+static inline int camss_camx_ife_rdi(u32 resource)
+{
+	if (resource < CAM_ISP_IFE_OUT_RES_RDI_0 || resource > CAM_ISP_IFE_OUT_RES_RDI_2)
+		return -1;
+	return resource - CAM_ISP_IFE_OUT_RES_RDI_0;
 }
 
 int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,

@@ -38,6 +38,7 @@ struct camx_ife_frame {
 	unsigned int num_fences;
 	u64 request_id;
 	enum vb2_buffer_state result;
+	bool saw_sof;
 };
 
 struct camx_ife_acquire {
@@ -143,8 +144,8 @@ void camss_camx_ife_capture_sof(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
 	struct camss_camx_ife *ife;
-	struct camss_buffer *buf;
 	struct camx_ife_sof sof = {};
+	unsigned int i;
 
 	guard(spinlock_irqsave)(&vfe->output_lock);
 	ife = line->camx_ife;
@@ -153,13 +154,23 @@ void camss_camx_ife_capture_sof(struct vfe_line *line)
 
 	sof.sequence = ife->sof_sequence + 1;
 	WRITE_ONCE(ife->sof_sequence, sof.sequence);
-	sof.qtimer_ns = camss_csid_gen2_ipp_sof_ns(&ife->camss->csid[ife->hw_index]);
+	sof.qtimer_ns = camss_csid_gen2_sof_ns(&ife->camss->csid[ife->hw_index], line->id);
 	sof.boot_ns = ktime_get_boottime_ns();
 	if (!sof.qtimer_ns)
 		return;
-	buf = line->output.buf[0];
-	if (buf && buf->done == camx_ife_done)
-		sof.request_id = container_of(buf, struct camx_ife_frame, capture)->request_id;
+	for (i = 0; i < ARRAY_SIZE(line->output.buf); i++) {
+		struct camss_buffer *buf = line->output.buf[i];
+		struct camx_ife_frame *frame;
+
+		if (!buf || buf->done != camx_ife_done)
+			continue;
+		frame = container_of(buf, struct camx_ife_frame, capture);
+		if (frame->saw_sof)
+			continue;
+		frame->saw_sof = true;
+		sof.request_id = frame->request_id;
+		break;
+	}
 	if (kfifo_put(&ife->sof, sof))
 		schedule_work(&ife->report_sof);
 }
@@ -172,7 +183,7 @@ static void camx_ife_sof_irq(struct camss_camx_ife *ife, struct vfe_line *line, 
 	line->camx_ife = enable ? ife : NULL;
 	if (enable)
 		ife->sof_sequence = 0;
-	vfe_175_raw_sof_irq(line, enable);
+	vfe_175_sof_irq(line, enable);
 }
 
 static void camx_ife_queue_frame(struct camss_camx_ife *ife, struct camx_ife_frame *frame)
@@ -201,11 +212,24 @@ static void camx_ife_queue_frame(struct camss_camx_ife *ife, struct camx_ife_fra
 
 bool camss_camx_ife_can_arm_request(const struct camss_camx_ife *ife)
 {
-	unsigned int limit = ife->out.res_type == CAM_ISP_IFE_OUT_RES_RAW_DUMP ?
+	unsigned int limit = (ife->out.res_type == CAM_ISP_IFE_OUT_RES_RAW_DUMP ||
+			      camss_camx_ife_rdi(ife->out.res_type) >= 0) ?
 			     CAMSS_INIT_BUF_COUNT : 1;
 
 	lockdep_assert_held(&ife->camx->lock);
 	return ife->state == CAMX_IFE_STREAMING && atomic_read(&ife->queued_frames) < limit;
+}
+
+int camss_camx_ife_check_frame(const struct camss_camx_ife *ife,
+			       const struct camx_ife_frame *frame)
+{
+	const struct vfe_line *line;
+
+	lockdep_assert_held(&ife->camx->lock);
+	if (!ife->video)
+		return -ENOLINK;
+	line = container_of(ife->video, struct vfe_line, video_out);
+	return frame->planes[0].size < line->camx_rdi_payload ? -ERANGE : 0;
 }
 
 void camss_camx_ife_arm_request(struct camss_camx_ife *ife, struct camx_ife_frame *frame)
@@ -348,8 +372,7 @@ static int camx_ife_parse_port(const struct cam_acquire_hw_cmd_v1 *cmd,
 	if (!port->num_out_res || port->num_out_res > CAMX_IFE_MAX_OUTPUTS ||
 	    port->res_type < CAM_ISP_IFE_IN_RES_PHY_0 ||
 	    port->res_type > CAM_ISP_IFE_IN_RES_PHY_3 ||
-	    port->lane_type > CAM_ISP_LANE_TYPE_CPHY || port->vc ||
-	    port->dt != MIPI_CSI2_DT_RAW10 || port->format != CAM_FORMAT_MIPI_RAW_10 ||
+	    port->lane_type > CAM_ISP_LANE_TYPE_CPHY || port->vc > 3 || port->dt > 0x3f ||
 	    port->usage_type != CAM_ISP_RES_USAGE_SINGLE || port->batch_size > 1 || port->dsp_mode)
 		return -EOPNOTSUPP;
 	aux_size = (port->num_out_res - 1) * sizeof(*out);
@@ -375,7 +398,23 @@ static int camx_ife_parse_port(const struct cam_acquire_hw_cmd_v1 *cmd,
 	}
 	if (out->reserved || out->split_point || out->secure_mode)
 		return -EOPNOTSUPP;
+	if (camss_camx_ife_rdi(out->res_type) < 0 &&
+	    (port->vc || port->dt != MIPI_CSI2_DT_RAW10 || port->format != CAM_FORMAT_MIPI_RAW_10))
+		return -EOPNOTSUPP;
 	switch (out->res_type) {
+	case CAM_ISP_IFE_OUT_RES_RDI_0 ... CAM_ISP_IFE_OUT_RES_RDI_2:
+		if (aux_size || port->dt < 0x10 || !out->width || !out->height ||
+		    (u64)out->width * out->height > U32_MAX)
+			return -EOPNOTSUPP;
+		if (out->format == CAM_FORMAT_MIPI_RAW_10) {
+			if (port->vc || port->dt != MIPI_CSI2_DT_RAW10 ||
+			    port->format != CAM_FORMAT_MIPI_RAW_10 ||
+			    out->width != port->left_width || out->height != port->height)
+				return -EOPNOTSUPP;
+		} else if (out->format != CAM_FORMAT_PLAIN128) {
+			return -EOPNOTSUPP;
+		}
+		break;
 	case CAM_ISP_IFE_OUT_RES_RAW_DUMP:
 		if (aux_size || out->format != CAM_FORMAT_PLAIN16_10 ||
 		    out->width != port->left_width ||
@@ -476,6 +515,8 @@ static int camx_ife_validate_source(const struct camss_camx_ife *ife)
 		return -ENOLINK;
 	if (!camss_camx_sensor_mode_ready(ife->camx, ife->session, ife->phy->id))
 		return -EPIPE;
+	if (ife->out.format == CAM_FORMAT_PLAIN128 && camss_camx_ife_rdi(ife->out.res_type) >= 0)
+		return 0;
 
 	format.pad = source->index;
 	ret = v4l2_subdev_call_state_active(ife->sensor, pad, get_fmt, &format);
@@ -513,10 +554,24 @@ static int camx_ife_set_formats(struct csiphy_device *phy, struct csid_device *c
 	if (ret)
 		return ret;
 	fmt.pad = MSM_VFE_PAD_SINK;
-	fmt.format = csid->fmt[MSM_CSID_PAD_FIRST_SRC + MSM_CSID_IPP];
+	fmt.format = csid->fmt[MSM_CSID_PAD_FIRST_SRC + vfe->id];
 	ret = camss_vfe_set_format(&vfe->subdev, NULL, &fmt);
 	if (ret)
 		return ret;
+	if (vfe->id != VFE_LINE_PIX) {
+		ret = camss_video_get_subdev_format(&vfe->video_out, &video_fmt);
+		if (ret)
+			return ret;
+		if (out->format == CAM_FORMAT_PLAIN128) {
+			pix->width = out->width;
+			pix->height = out->height;
+			pix->pixelformat = V4L2_PIX_FMT_GREY;
+			pix->plane_fmt[0].bytesperline = out->width;
+			pix->plane_fmt[0].sizeimage = out->width * out->height;
+		}
+		vfe->video_out.active_fmt = video_fmt;
+		return 0;
+	}
 	if (out->res_type != CAM_ISP_IFE_OUT_RES_RAW_DUMP) {
 		enum vfe_175_ubwc_format ubwc = camss_camx_ubwc_format(out->format);
 		u32 stride = ALIGN(out->width, 16);
@@ -566,6 +621,7 @@ static void camx_ife_restore_formats(struct camss_camx_ife *ife, struct csiphy_d
 	memcpy(phy->fmt, ife->old_phy_fmt, sizeof(ife->old_phy_fmt));
 	memcpy(ife->camss->csid[ife->hw_index].fmt, ife->old_csid_fmt, sizeof(ife->old_csid_fmt));
 	memcpy(line->fmt, ife->old_vfe_fmt, sizeof(ife->old_vfe_fmt));
+	line->camx_rdi_payload = 0;
 	line->camif_output = VFE_175_CAMIF_RAW;
 	memset(&line->camif_ubwc, 0, sizeof(line->camif_ubwc));
 	line->num_aux = 0;
@@ -596,7 +652,8 @@ static int camx_ife_pin_route(struct camss_camx_ife *ife, struct csiphy_device *
 	const struct cam_isp_in_port_info *port = &acquire->in;
 	struct camss *camss = ife->camss;
 	struct csid_device *csid = &camss->csid[ife->hw_index];
-	struct vfe_line *line = &camss->vfe[ife->hw_index].line[VFE_LINE_PIX];
+	int rdi = camss_camx_ife_rdi(port->data[0].res_type);
+	struct vfe_line *line = &camss->vfe[ife->hw_index].line[rdi < 0 ? VFE_LINE_PIX : rdi];
 	struct camss_video *video = &line->video_out;
 	struct v4l2_mbus_framefmt frame;
 	struct media_link *links[2];
@@ -610,15 +667,17 @@ static int camx_ife_pin_route(struct camss_camx_ife *ife, struct csiphy_device *
 	    media_entity_is_streaming(&phy->subdev.entity) ||
 	    media_entity_is_streaming(&csid->subdev.entity))
 		return -EBUSY;
-	if (!vfe_line_is_camif_raw(line) || !csid->res->has_ipp)
+	if (!to_vfe(line)->res->camif_wm || !csid->res->has_ipp)
 		return -ENODEV;
+	if (csid->phy.en_vc & ~BIT(line->id))
+		return -EBUSY;
 	ret = camx_ife_check_source(phy, sensor, port, &frame);
 	if (ret)
 		return ret;
 
 	links[0] = media_entity_find_link(&phy->pads[MSM_CSIPHY_PAD_SRC],
 					  &csid->pads[MSM_CSID_PAD_SINK]);
-	links[1] = media_entity_find_link(&csid->pads[MSM_CSID_PAD_FIRST_SRC + MSM_CSID_IPP],
+	links[1] = media_entity_find_link(&csid->pads[MSM_CSID_PAD_FIRST_SRC + line->id],
 					  &line->pads[MSM_VFE_PAD_SINK]);
 	if (!links[0] || !links[1])
 		return -ENOLINK;
@@ -650,6 +709,8 @@ static int camx_ife_pin_route(struct camss_camx_ife *ife, struct csiphy_device *
 	ife->phy = phy;
 	ife->sensor = sensor;
 	ife->out = port->data[0];
+	if (rdi >= 0)
+		csid->rdi_filter[rdi] = (struct csid_rdi_filter) { .vc = port->vc, .dt = port->dt };
 	ife->num_aux = port->num_out_res - 1;
 	ife->downscale_mask = 0;
 	ife->stats_mask = 0;
@@ -819,6 +880,50 @@ static int camx_ife_take_clock_votes(struct camss_camx_ife *ife)
 	return 0;
 }
 
+static int camx_ife_validate_rdi(struct camss_camx_ife *ife, const struct csid_device *csid,
+				struct vfe_line *line)
+{
+	struct v4l2_mbus_frame_desc desc = {};
+	const struct csid_rdi_filter *filter;
+	struct media_pad *pad;
+	unsigned int i;
+	u32 payload = 0;
+	int ret;
+
+	if (line->id == VFE_LINE_PIX)
+		return 0;
+	filter = &csid->rdi_filter[line->id];
+	pad = media_pad_remote_pad_first(&ife->phy->pads[MSM_CSIPHY_PAD_SINK]);
+	if (!pad || pad->entity != &ife->sensor->entity)
+		return -ENOLINK;
+	ret = v4l2_subdev_call(ife->sensor, pad, get_frame_desc, pad->index, &desc);
+	if (ret)
+		return ret;
+	if (desc.type != V4L2_MBUS_FRAME_DESC_TYPE_CSI2)
+		return -EPIPE;
+	for (i = 0; i < desc.num_entries; i++) {
+		const struct v4l2_mbus_frame_desc_entry *entry = &desc.entry[i];
+
+		if (entry->bus.csi2.vc != filter->vc || entry->bus.csi2.dt != filter->dt)
+			continue;
+		if (ife->out.format == CAM_FORMAT_MIPI_RAW_10) {
+			if (entry->flags & V4L2_MBUS_FRAME_DESC_FL_BLOB)
+				return -EPIPE;
+			payload = ALIGN(DIV_ROUND_UP(ife->out.width * 10, 8), 16) * ife->out.height;
+		} else if (entry->flags & V4L2_MBUS_FRAME_DESC_FL_BLOB && entry->length) {
+			payload = ALIGN(entry->length, 16);
+		}
+		break;
+	}
+	if (!payload)
+		return -EPIPE;
+	if (ife->init_frame && ife->init_frame->planes[0].size < payload)
+		return -ERANGE;
+	line->camx_rdi_payload = payload;
+
+	return 0;
+}
+
 static void camx_ife_drain(struct camss_camx_ife *ife)
 {
 	vfe_flush_buffers(ife->video, VB2_BUF_STATE_ERROR);
@@ -858,6 +963,9 @@ static int camx_ife_start(struct camss_camx_ife *ife)
 	int ret;
 
 	ret = camx_ife_validate_source(ife);
+	if (ret)
+		return ret;
+	ret = camx_ife_validate_rdi(ife, csid, line);
 	if (ret)
 		return ret;
 	ret = v4l2_pipeline_pm_get(&video->vdev.entity);
@@ -962,6 +1070,8 @@ static void camx_ife_release_route(struct camss_camx_ife *ife)
 	guard(mutex)(&video->q_lock);
 	guard(mutex)(&ife->camss->media_dev.graph_mutex);
 	__media_pipeline_stop(&video->pad);
+	if (line->id < VFE_LINE_PIX)
+		ife->camss->csid[0].rdi_filter[line->id] = (struct csid_rdi_filter) {};
 	camx_ife_restore_formats(ife, ife->phy, line);
 	camx_ife_restore_links(ife);
 	ife->video = NULL;

@@ -489,7 +489,11 @@ static int camss_camx_arm_status(const struct camss_camx_link *link,
 		    !bitmap_equal(req->applied, link->timing, CAM_CRM_MAX_HANDLES))
 			return -ETIME;
 	}
-	return req->fault_device ? -ETIME : 0;
+	if (req->fault_device)
+		return -ETIME;
+	if (!camss_camx_ife_can_arm_request(link->ife))
+		return -EAGAIN;
+	return camss_camx_ife_check_frame(link->ife, req->frame);
 }
 
 static bool camss_camx_arm_pair(struct camss_camx *camx, struct camss_camx_link *link,
@@ -511,13 +515,14 @@ static bool camss_camx_arm_pair(struct camss_camx *camx, struct camss_camx_link 
 
 	ret = camss_camx_arm_status(link, req);
 	peer_ret = camss_camx_arm_status(peer, other);
-	if (ret == -ETIME || peer_ret == -ETIME) {
-		camss_camx_finish_request(camx->owner, link, req, -ETIME);
-		camss_camx_finish_request(camx->owner, peer, other, -ETIME);
+	if ((ret && ret != -EAGAIN) || (peer_ret && peer_ret != -EAGAIN)) {
+		int error = ret && ret != -EAGAIN ? ret : peer_ret;
+
+		camss_camx_finish_request(camx->owner, link, req, error);
+		camss_camx_finish_request(camx->owner, peer, other, error);
 		return true;
 	}
-	if (ret || peer_ret || !camss_camx_ife_can_arm_request(link->ife) ||
-	    !camss_camx_ife_can_arm_request(peer->ife))
+	if (ret || peer_ret)
 		return false;
 
 	camss_camx_ife_arm_request(link->ife, req->frame);
@@ -545,11 +550,8 @@ static void camss_camx_arm_link(struct camss_camx *camx, struct camss_camx_link 
 		ret = camss_camx_arm_status(link, req);
 		if (ret == -EAGAIN)
 			break;
-		if (!ret) {
-			if (!camss_camx_ife_can_arm_request(link->ife))
-				break;
+		if (!ret)
 			camss_camx_ife_arm_request(link->ife, req->frame);
-		}
 		camss_camx_finish_request(camx->owner, link, req, ret);
 	}
 }
