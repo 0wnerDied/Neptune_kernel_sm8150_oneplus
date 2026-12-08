@@ -1642,6 +1642,10 @@ static void vdec_msm_event_change(struct venus_inst *inst, const struct hfi_even
 		venus_helper_v4l2_profile_level(inst->hfi_codec, &pl, &profile, &level);
 		if (pl.level == HFI_H264_LEVEL_52)
 			level = V4L2_MPEG_VIDEO_H264_LEVEL_5_2;
+		else if (pl.level == HFI_H264_LEVEL_6)
+			level = V4L2_MPEG_VIDEO_H264_LEVEL_6_0;
+		else if (!pl.level)
+			level = VIDC_MSM_H264_LEVEL_UNKNOWN;
 		break;
 	case HFI_VIDEO_CODEC_HEVC:
 		pl.level &= GENMASK(12, 0);

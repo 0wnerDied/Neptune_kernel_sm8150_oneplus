@@ -49,6 +49,7 @@ struct vb2_queue;
 #define VIDC_MSM_CID_PRIORITY		(VIDC_MSM_CID_BASE + 52)
 #define VIDC_MSM_CID_OPERATING_RATE	(VIDC_MSM_CID_BASE + 53)
 #define VIDC_MSM_CID_LOW_LATENCY		(VIDC_MSM_CID_BASE + 56)
+#define VIDC_MSM_CID_H264_TRANSFORM_8X8	(VIDC_MSM_CID_BASE + 59)
 #define VIDC_MSM_CID_COLOR_SPACE		(VIDC_MSM_CID_BASE + 60)
 #define VIDC_MSM_CID_FULL_RANGE		(VIDC_MSM_CID_BASE + 61)
 #define VIDC_MSM_CID_TRANSFER_CHARS	(VIDC_MSM_CID_BASE + 62)
@@ -56,6 +57,7 @@ struct vb2_queue;
 #define VIDC_MSM_CID_BITRATE_SAVINGS	(VIDC_MSM_CID_BASE + 131)
 
 #define VIDC_MSM_HEVC_LEVEL_UNKNOWN	26
+#define VIDC_MSM_H264_LEVEL_UNKNOWN	18
 
 #define VIDC_MSM_CTRL(_id, _name, _type, _min, _max, _def) \
 	{ .id = _id, .name = _name, .type = _type, .min = _min, \
