@@ -61,6 +61,11 @@
 	};
 
 	reserved-memory {
+		camera_icp_iova: camera-icp-iova {
+			iommu-addresses = <&cam_icp 0 0x00500000 0 0x13900000>,
+					  <&cam_icp 0 0xdff00000 0 0x20100000>;
+		};
+
 		qseecom-ta {
 			compatible = "shared-dma-pool";
 			reusable;
@@ -73,6 +78,26 @@
 			reg = <0 0x9c000000 0 0x02400000>;
 			no-map;
 		};
+};
+
+&apps_smmu {
+	interconnects = <&system_noc MASTER_GEM_NOC_SNOC QCOM_ICC_TAG_ACTIVE_ONLY
+			 &config_noc SLAVE_IMEM_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
+};
+
+&camera_mem {
+	iommu-addresses = <&cam_icp 0 0 0 0x00500000>;
+};
+
+&cam_icp {
+	iommus = <&apps_smmu 0x2222 0>,
+		 <&apps_smmu 0x2080 0x20>,
+		 <&apps_smmu 0x2100 0x20>,
+		 <&apps_smmu 0x20c0 0>,
+		 <&apps_smmu 0x2140 0>;
+	memory-region = <&camera_mem>, <&camera_icp_iova>;
+	memory-region-names = "firmware", "iova";
+	status = "okay";
 				link-frequencies = /bits/ 64 <250000000>;
 	};
 };
@@ -85,11 +110,6 @@
 	tfa_speaker: amplifier@35 {
 		compatible = "oneplus,guacamole-dash";
 		reg = <0x26>;
-
-&apps_smmu {
-	interconnects = <&system_noc MASTER_GEM_NOC_SNOC QCOM_ICC_TAG_ACTIVE_ONLY
-			 &config_noc SLAVE_IMEM_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
-};
 
 		reset-gpios = <&tlmm 10 GPIO_ACTIVE_HIGH>;
 		clock-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
@@ -114,10 +134,6 @@
 					  "chg-state-change";
 };
 
-&pon {
-	qcom,s3-src = "kpdpwr-and-resin";
-};
-
 &qseecom_mem {
 	compatible = "shared-dma-pool";
 	qcom,dma-device = <&audio_dma>;
@@ -131,8 +147,22 @@
 	qcom,dma-device = <&audio_dma>;
 };
 
+&pon {
+	qcom,s3-src = "kpdpwr-and-resin";
+};
+
 &q6core {
 	pinctrl-0 = <&stm6620_ship_mode_default>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&usb_vbus_cutoff>;
+			usb-vbus-cutoff-gpios = <&pm8150_gpios 9 GPIO_ACTIVE_HIGH>;
+	usb_vbus_cutoff: usb-vbus-cutoff-state {
+		pins = "gpio9";
+		function = "normal";
+		power-source = <1>;
+		output-low;
+	};
+
 
 	debug_uart_active: debug-uart-active-state {
 		pins = "gpio85", "gpio86";
@@ -175,8 +205,7 @@
 			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
 			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
 	interconnect-names = "gfx-mem", "cpu-cfg";
-&gpucc {
-	qcom,qmp = <&aoss_qmp>;
+};
 &usb_1_hsphy {
 	qcom,hs-disconnect-bp = <2156>;
 	qcom,squelch-detector-bp = <0>;
@@ -186,28 +215,16 @@
 	qcom,hs-rise-fall-time-bp = <5430>;
 	qcom,hs-crossover-voltage-microvolt = <28000>;
 	qcom,hs-output-impedance-micro-ohms = <0>;
+};
+
 	compatible = "oneplus,guacamole-qmp-usb3-dp-phy",
 		     "qcom,sm8150-qmp-usb3-dp-phy";
-			pinctrl-names = "default";
-			pinctrl-0 = <&usb_vbus_cutoff>;
-			usb-vbus-cutoff-gpios = <&pm8150_gpios 9 GPIO_ACTIVE_HIGH>;
-	usb_vbus_cutoff: usb-vbus-cutoff-state {
-		pins = "gpio9";
-		function = "normal";
-		power-source = <1>;
-		output-low;
-	};
-
 &slpi_smp2p {
 	wakeup-source;
 
 	slpi_sleepstate_out: sleepstate-out {
 		qcom,entry-name = "sleepstate";
 		#qcom,smem-state-cells = <1>;
-				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
-				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
-					  "chg-state-change", "usbin-src-change";
-	qcom,disable-key-s2-reset;
 	};
 
 	slpi_sleepstate_in: sleepstate-in {
@@ -218,7 +235,10 @@
 	};
 };
 
-};
 
-};
-
+&gpucc {
+	qcom,qmp = <&aoss_qmp>;
+				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
+				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
+					  "chg-state-change", "usbin-src-change";
+	qcom,disable-key-s2-reset;

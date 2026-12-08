@@ -41,3 +41,5 @@ qcom-camss-y += camss-camx-flash.o
 endif
 
 obj-$(CONFIG_VIDEO_QCOM_CAMSS) += qcom-camss.o
+obj-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX) += qcom-sm8150-icp.o
+qcom-sm8150-icp-y := camss-icp.o camss-icp-hfi.o
