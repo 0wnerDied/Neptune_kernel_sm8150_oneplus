@@ -150,9 +150,11 @@ properties:
                     - clock-lanes
 
   reg:
-    maxItems: 12
+    minItems: 12
+    maxItems: 13
 
   reg-names:
+    minItems: 12
     items:
       - const: csiphy0
       - const: csiphy1
@@ -166,6 +168,7 @@ properties:
       - const: csid1
       - const: csid_lite0
       - const: csid_lite1
+      - const: cpas
 
   vdda-0p9-supply:
     description: CSI PHY analog supply at 0.9 V.
