@@ -16,11 +16,12 @@ config DMABUF_HEAPS_SYSTEM_CC_SHARED
 config DMABUF_HEAPS_QCOM_ION
 	bool "Qualcomm ION system heap compatibility"
 	depends on ARCH_QCOM && DMABUF_HEAPS_SYSTEM=y
+	select DMA_DECLARE_COHERENT
 	help
 	  Expose the cached and uncached system heap through the Qualcomm ION
 	  v2 interface at /dev/ion. This serves clients built against the
-	  legacy allocator. Protected and physically contiguous allocations
-	  require their respective platform drivers.
+	  legacy allocator, including the QSEECOM carveout on supported
+	  devices.
 
 config DMABUF_HEAPS_CMA
 	tristate "DMA-BUF CMA Heap"

@@ -5,6 +5,7 @@
  * Based on the ION ABI from the Android kernel.
  */
 
+#include <linux/device.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
 #include <linux/file.h>
@@ -15,10 +16,14 @@
 #include <linux/uaccess.h>
 #include <uapi/linux/ion.h>
 
+#include "ion_qseecom.h"
+
 #define ION_QSECOM_TA_HEAP_ID	19
 #define ION_SYSTEM_HEAP_ID	25
+#define ION_QSECOM_HEAP_ID	27
 #define ION_FLAG_POOL_FORCE_ALLOC	BIT(16)
 
+static struct device *ion_qseecom_dev __ro_after_init;
 static struct dma_heap *ion_qsecom_ta_heap __ro_after_init;
 static struct dma_heap *ion_system_heap __ro_after_init;
 static struct dma_heap *ion_system_uncached_heap __ro_after_init;
@@ -27,7 +32,10 @@ static struct file *ion_system_alloc_file(struct dma_heap *heap, unsigned long l
 {
 	struct dma_buf *dmabuf;
 
-	dmabuf = dma_heap_buffer_alloc(heap, len, O_RDWR, 0);
+	if (heap)
+		dmabuf = dma_heap_buffer_alloc(heap, len, O_RDWR, 0);
+	else
+		dmabuf = ion_qseecom_alloc(ion_qseecom_dev, len);
 	if (IS_ERR(dmabuf))
 		return ERR_CAST(dmabuf);
 
@@ -37,7 +45,7 @@ static struct file *ion_system_alloc_file(struct dma_heap *heap, unsigned long l
 static long ion_system_alloc(struct ion_allocation_data __user *arg)
 {
 	struct ion_allocation_data data;
-	struct dma_heap *heap;
+	struct dma_heap *heap = NULL;
 	unsigned long len;
 
 	if (copy_from_user(&data, arg, sizeof(data)))
@@ -54,12 +62,16 @@ static long ion_system_alloc(struct ion_allocation_data __user *arg)
 		if (data.flags != ION_FLAG_CACHED)
 			return -EINVAL;
 		heap = ion_qsecom_ta_heap;
+		if (!heap)
+			return -ENODEV;
+	} else if (data.heap_id_mask & BIT(ION_QSECOM_HEAP_ID)) {
+		if (data.flags)
+			return -EINVAL;
+		if (!ion_qseecom_dev)
+			return -ENODEV;
 	} else {
 		return -ENODEV;
 	}
-
-	if (!heap)
-		return -ENODEV;
 
 	len = PAGE_ALIGN(data.len);
 	if (len / PAGE_SIZE > totalram_pages() / 2)
@@ -77,19 +89,28 @@ static long ion_system_alloc(struct ion_allocation_data __user *arg)
 
 static long ion_system_query(struct ion_heap_query __user *arg)
 {
-	static const struct ion_heap_data heaps[] = {
+	struct ion_heap_data heaps[3] = {
 		{
 			.name = "system",
 			.type = ION_HEAP_TYPE_SYSTEM,
 			.heap_id = ION_SYSTEM_HEAP_ID,
-		}, {
+		},
+	};
+	struct ion_heap_query query;
+	unsigned int count = 1;
+
+	if (ion_qsecom_ta_heap)
+		heaps[count++] = (struct ion_heap_data) {
 			.name = "qsecom_ta",
 			.type = ION_HEAP_TYPE_DMA,
 			.heap_id = ION_QSECOM_TA_HEAP_ID,
-		},
-	};
-	unsigned int count = ion_qsecom_ta_heap ? ARRAY_SIZE(heaps) : 1;
-	struct ion_heap_query query;
+		};
+	if (ion_qseecom_dev)
+		heaps[count++] = (struct ion_heap_data) {
+			.name = "qsecom",
+			.type = ION_HEAP_TYPE_DMA,
+			.heap_id = ION_QSECOM_HEAP_ID,
+		};
 
 	if (copy_from_user(&query, arg, offsetofend(struct ion_heap_query, heaps)))
 		return -EFAULT;
@@ -99,8 +120,10 @@ static long ion_system_query(struct ion_heap_query __user *arg)
 		return -EINVAL;
 
 	count = min(count, query.cnt);
-	return copy_to_user(u64_to_user_ptr(query.heaps), heaps,
-			    count * sizeof(heaps[0])) ? -EFAULT : 0;
+	if (copy_to_user(u64_to_user_ptr(query.heaps), heaps,
+			 count * sizeof(heaps[0])))
+		return -EFAULT;
+	return put_user(count, &arg->cnt);
 }
 
 static long ion_system_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -144,11 +167,18 @@ static int __init ion_system_init(void)
 	}
 
 	ion_qsecom_ta_heap = dma_heap_find("qseecom-ta");
+	ion_qseecom_dev = ion_qseecom_pool_init();
+	if (IS_ERR(ion_qseecom_dev)) {
+		pr_warn("ion: failed to initialize the QSEECOM heap: %pe\n",
+			ion_qseecom_dev);
+		ion_qseecom_dev = NULL;
+	}
 
 	ret = misc_register(&ion_system_dev);
 	if (!ret)
 		return 0;
 
+	ion_qseecom_pool_release(ion_qseecom_dev);
 	if (ion_qsecom_ta_heap)
 		dma_heap_put(ion_qsecom_ta_heap);
 	dma_heap_put(ion_system_uncached_heap);

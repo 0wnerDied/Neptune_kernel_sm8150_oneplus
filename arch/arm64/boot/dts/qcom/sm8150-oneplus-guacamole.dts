@@ -67,6 +67,13 @@
 		};
 	};
 
+	firmware {
+		qseecom {
+			compatible = "qcom,sm8150-qseecom";
+			memory-region = <&qseecom_mem>;
+		};
+	};
+
 	reserved-memory {
 		qseecom-ta {
 			compatible = "shared-dma-pool";
@@ -243,6 +250,10 @@
 		reg = <QUATERNARY_MI2S_TX>;
 		qcom,sd-lines = <0>;
 	};
+};
+
+&qseecom_mem {
+	compatible = "shared-dma-pool";
 };
 
 &qupv3_id_0 {
