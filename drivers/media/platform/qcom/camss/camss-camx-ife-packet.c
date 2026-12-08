@@ -147,8 +147,8 @@ static int camx_ife_find_output(const struct camss_camx_ife *ife, u32 resource)
 
 	if (resource == ife->out.res_type)
 		return 0;
-	for (i = 0; i < ife->num_downscale; i++)
-		if (resource == ife->downscale[i].res_type)
+	for (i = 0; i < ife->num_aux; i++)
+		if (resource == ife->aux[i].res_type)
 			return i + 1;
 
 	return -EOPNOTSUPP;
@@ -179,6 +179,29 @@ static int camx_ife_parse_downscale(const struct camx_io_config *io,
 	return 0;
 }
 
+static int camx_ife_parse_stats(const struct camx_io_config *io,
+				const struct camx_ife_stats_port *stats, struct camx_ife_output *out)
+{
+	const struct camx_io_plane *plane = &io->planes[0];
+
+	if ((io->format != CAM_FORMAT_PLAIN128 && io->format != stats->format) ||
+	    !io->handles[0] || io->handles[1] || io->handles[2] ||
+	    plane->width != stats->bytes || plane->height != 1 || plane->slice_height != 1 ||
+	    plane->stride != stats->bytes || plane->meta_size || plane->meta_stride ||
+	    plane->meta_offset || plane->h_init || plane->v_init)
+		return -EINVAL;
+	out->planes[0] = (struct camx_ife_buffer_plane) {
+		.handle = io->handles[0],
+		.offset = io->offsets[0],
+		.stride = 1,
+		.length = stats->bytes,
+	};
+	out->num_planes = 1;
+	out->fence = io->fence;
+
+	return 0;
+}
+
 static int camx_ife_parse_io(const struct camx_io_config *io, const struct camss_camx_ife *ife,
 			     const struct vfe_175_ubwc_config *ubwc, struct camx_ife_config *config)
 {
@@ -201,8 +224,13 @@ static int camx_ife_parse_io(const struct camx_io_config *io, const struct camss
 	out = &config->outputs[slot];
 	if (out->num_planes)
 		return -EINVAL;
-	if (slot)
-		return camx_ife_parse_downscale(io, &ife->downscale[slot - 1], out);
+	if (slot) {
+		const struct camx_ife_stats_port *stats = camss_camx_ife_stats_port(io->resource_type);
+
+		if (stats)
+			return camx_ife_parse_stats(io, stats, out);
+		return camx_ife_parse_downscale(io, &ife->aux[slot - 1], out);
+	}
 	if (io->format != ife->out.format || (pix->num_planes == 1 && io->handles[1]))
 		return -EINVAL;
 	for (i = 0; i < pix->num_planes; i++) {
@@ -435,7 +463,7 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 		return ret;
 	if (pkt.flags || pkt.num_patches > ARRAY_SIZE(patches) || !pkt.num_cmd_buf ||
 	    pkt.num_cmd_buf > ARRAY_SIZE(buffers) ||
-	    (pkt.num_io_configs && pkt.num_io_configs != 1 + ife->num_downscale))
+	    (pkt.num_io_configs && pkt.num_io_configs != 1 + ife->num_aux))
 		return -EOPNOTSUPP;
 	if (pkt.padding)
 		return -EINVAL;

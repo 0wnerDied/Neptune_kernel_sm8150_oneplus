@@ -31,8 +31,10 @@
 #define VFE_175_DISPLAY_LUMA_WM 20
 #define VFE_175_DISPLAY_CHROMA_WM 21
 #define VFE_175_BUS_WM_COUNT 24
-#define VFE_175_DOWNSCALE_COUNT 2
-#define VFE_175_DOWNSCALE_PLANES (2 + VFE_175_DOWNSCALE_COUNT)
+#define VFE_175_STATS_WM_BASE 11
+#define VFE_175_STATS_COUNT 9
+#define VFE_175_AUX_COUNT (2 + VFE_175_STATS_COUNT)
+#define VFE_175_CAMIF_MAX_PLANES (2 + VFE_175_AUX_COUNT)
 
 /* VFE halt timeout */
 #define VFE_HALT_TIMEOUT_MS 100
@@ -75,11 +77,18 @@ struct vfe_175_plane_layout {
 	u32 size;
 };
 
-struct vfe_175_downscale_output {
+enum vfe_175_aux_type {
+	VFE_175_AUX_DOWNSCALE,
+	VFE_175_AUX_STATS16,
+	VFE_175_AUX_STATS64,
+};
+
+struct vfe_175_aux_output {
 	struct vfe_175_plane_layout plane;
 	u16 width;
 	u16 height;
 	u8 wm;
+	enum vfe_175_aux_type type;
 };
 
 enum vfe_175_ubwc_format {
@@ -103,7 +112,7 @@ struct vfe_175_ubwc_config {
 
 struct vfe_output {
 	u8 wm_num;
-	u8 wm_idx[VFE_175_DOWNSCALE_PLANES];
+	u8 wm_idx[VFE_175_CAMIF_MAX_PLANES];
 
 	struct camss_buffer *buf[2];
 	struct camss_buffer *last_buffer;
@@ -142,8 +151,8 @@ struct vfe_line {
 	enum vfe_175_camif_output camif_output;
 	struct vfe_175_plane_layout camif_planes[2];
 	struct vfe_175_ubwc_config camif_ubwc;
-	struct vfe_175_downscale_output downscale[VFE_175_DOWNSCALE_COUNT];
-	u8 num_downscale;
+	struct vfe_175_aux_output aux[VFE_175_AUX_COUNT];
+	u8 num_aux;
 	struct vfe_output output;
 	const struct camss_format_info *formats;
 	unsigned int nformats;

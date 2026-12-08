@@ -6,6 +6,7 @@
 #include <linux/bits.h>
 #include <linux/types.h>
 
+#define VFE_MODULE_STATS_EN			0x044
 #define VFE_MODULE_ZOOM_EN			0x04c
 #define VFE_ZOOM_PIXEL_RAW_DUMP_EN		BIT(17)
 

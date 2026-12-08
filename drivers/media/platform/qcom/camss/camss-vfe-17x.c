@@ -168,6 +168,8 @@
 #define VFE_BUS_WM_BUFFER_HEIGHT_CFG(n)		(0x2220 + (n) * 0x100)
 #define VFE_BUS_WM_PACKER_CFG(n)		(0x2224 + (n) * 0x100)
 #define		WM_PACKER_PLAIN16_10		(0x2)
+#define		WM_PACKER_PLAIN16_16		(0x5)
+#define		WM_PACKER_PLAIN64		(0xa)
 #define		WM_PACKER_TP10			(0xb)
 #define		WM_PACKER_YUV420		(0xe)
 #define		WM_PACKER_YUV420_SWAP		(0xf)
@@ -279,14 +281,14 @@ void vfe_175_raw_sof_irq(struct vfe_line *line, bool enable)
 	writel_relaxed(mask, vfe->base + VFE_IRQ_MASK_0);
 }
 
-static const struct vfe_175_downscale_output *vfe_175_downscale_wm(const struct vfe_line *line,
+static const struct vfe_175_aux_output *vfe_175_aux_wm(const struct vfe_line *line,
 								u8 wm)
 {
 	unsigned int i;
 
-	for (i = 0; i < line->num_downscale; i++)
-		if (line->downscale[i].wm == wm)
-			return &line->downscale[i];
+	for (i = 0; i < line->num_aux; i++)
+		if (line->aux[i].wm == wm)
+			return &line->aux[i];
 
 	return NULL;
 }
@@ -294,7 +296,7 @@ static const struct vfe_175_downscale_output *vfe_175_downscale_wm(const struct 
 static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 {
 	const struct v4l2_pix_format_mplane *pix = &line->video_out.active_fmt.fmt.pix_mp;
-	const struct vfe_175_downscale_output *ds = vfe_175_downscale_wm(line, wm);
+	const struct vfe_175_aux_output *aux = vfe_175_aux_wm(line, wm);
 	u32 val;
 
 	/*Set Debug Registers*/
@@ -317,10 +319,24 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 
 	writel_relaxed(0xf, vfe->base + VFE_BUS_WM_BURST_LIMIT(wm));
 
-	if (ds) {
-		writel_relaxed(ALIGN(ds->width * 4, 16), vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
-		writel_relaxed(ds->height / 2, vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
-		writel_relaxed(0, vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
+	if (aux) {
+		u32 width = 0, height = 0, packer = 0;
+
+		switch (aux->type) {
+		case VFE_175_AUX_DOWNSCALE:
+			width = ALIGN(aux->width * 4, 16);
+			height = aux->height / 2;
+			break;
+		case VFE_175_AUX_STATS16:
+			packer = WM_PACKER_PLAIN16_16;
+			break;
+		case VFE_175_AUX_STATS64:
+			packer = WM_PACKER_PLAIN64;
+			break;
+		}
+		writel_relaxed(width, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+		writel_relaxed(height, vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
+		writel_relaxed(packer, vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
 	} else if (vfe_175_camif_has_chroma(line)) {
 		bool chroma = wm == line->output.wm_idx[1];
 		u32 width = pix->width;
@@ -401,16 +417,18 @@ static void vfe_wm_write_ubwc(struct vfe_device *vfe, u8 wm, u32 addr,
 static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 			  struct vfe_line *line)
 {
-	const struct vfe_175_downscale_output *ds = vfe_175_downscale_wm(line, wm);
+	const struct vfe_175_aux_output *aux = vfe_175_aux_wm(line, wm);
 	struct v4l2_pix_format_mplane *pix =
 		&line->video_out.active_fmt.fmt.pix_mp;
 	u32 stride = pix->plane_fmt[0].bytesperline;
 	u32 frame_size = stride * pix->height;
 	u32 cfg = BIT(WM_CFG_EN);
 
-	if (ds) {
-		writel_relaxed(ds->plane.stride, vfe->base + VFE_BUS_WM_STRIDE(wm));
-		frame_size = ds->plane.size;
+	if (aux) {
+		if (aux->type != VFE_175_AUX_DOWNSCALE)
+			cfg |= MODE_MIPI_RAW << WM_CFG_MODE;
+		writel_relaxed(aux->plane.stride, vfe->base + VFE_BUS_WM_STRIDE(wm));
+		frame_size = aux->plane.size;
 	} else if (vfe_175_camif_has_chroma(line)) {
 		unsigned int i = wm == line->output.wm_idx[1];
 		const struct vfe_175_plane_layout *plane = &line->camif_planes[i];
@@ -620,6 +638,7 @@ static int vfe_disable_17x(struct vfe_line *line)
 			writel_relaxed(mask & ~STATUS0_COMP0_BUF_DONE,
 				       vfe->base + VFE_BUS_IRQ_MASK(0));
 			writel_relaxed(0, vfe->base + VFE_BUS_FULL_COMPOSITE_MASK);
+			writel_relaxed(0, vfe->base + VFE_MODULE_STATS_EN);
 		}
 	}
 
