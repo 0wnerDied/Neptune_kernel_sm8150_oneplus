@@ -52,6 +52,13 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: PM8150B USB input shared with the STM8S charging path.
 
+  io-channels:
+    maxItems: 1
+    description: Calibrated USB connector temperature in millicelsius.
+
+  io-channel-names:
+    const: usb-connector
+
 dependencies:
   oneplus,smb5-input:
     - oneplus,fuel-gauge

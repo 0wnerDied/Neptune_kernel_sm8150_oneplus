@@ -24,6 +24,10 @@ properties:
   '#thermal-sensor-cells':
     const: 0
 
+  '#io-channel-cells':
+    const: 0
+    description: The processed temperature channel exposed to IIO consumers.
+
   io-channels:
     maxItems: 1
 
