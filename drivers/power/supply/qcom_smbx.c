@@ -19,6 +19,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/of.h>
+#include <linux/power/bq27xxx_battery.h>
 #include <linux/power/qcom_smb5.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
@@ -1727,6 +1728,33 @@ static const struct power_supply_desc smb5_battery_desc = {
 	.get_property = smb5_get_battery_property,
 };
 
+#if IS_REACHABLE(CONFIG_BATTERY_BQ27XXX)
+/*
+ * Ice Health reads its remaining capacity in µAh from this attribute.
+ * Keep the board's Android mapping local to the aggregate battery device.
+ */
+static ssize_t charge_counter_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
+	union power_supply_propval val;
+	int ret;
+
+	ret = bq27541_read_remaining_charge(chip->fuel_gauge, &val);
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "%d\n", val.intval);
+}
+static DEVICE_ATTR_RO(charge_counter);
+
+static struct attribute *smb5_guacamole_battery_attrs[] = {
+	&dev_attr_charge_counter.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(smb5_guacamole_battery);
+#endif
+
 static int smb5_battery_changed(struct notifier_block *notifier,
 				unsigned long event, void *data)
 {
@@ -1770,6 +1798,13 @@ static int smb5_register_battery_supply(struct smb_chip *chip)
 	if (!device_link_add(chip->dev, chip->fuel_gauge->dev.parent,
 			     DL_FLAG_AUTOREMOVE_CONSUMER))
 		return -EINVAL;
+
+#if IS_REACHABLE(CONFIG_BATTERY_BQ27XXX)
+	if (of_machine_is_compatible("oneplus,guacamole") &&
+	    of_device_is_compatible(dev_of_node(chip->fuel_gauge->dev.parent),
+				    "ti,bq27541"))
+		config.attr_grp = smb5_guacamole_battery_groups;
+#endif
 
 	chip->batt_psy = devm_power_supply_register(chip->dev, &smb5_battery_desc,
 						     &config);

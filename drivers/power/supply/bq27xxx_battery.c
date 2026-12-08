@@ -2223,6 +2223,7 @@ struct bq27541_property_sample {
 
 struct bq27541_bus_lease {
 	struct device *owner;
+	struct bq27541_property_sample remaining_charge;
 	struct bq27541_property_sample samples[];
 };
 
@@ -2248,6 +2249,47 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 		bq27xxx_battery_update_unlocked(di);
 	return bq27xxx_battery_read_property(di, psp, val);
 }
+
+static int bq27541_read_charge_unlocked(struct bq27xxx_device_info *di,
+					union power_supply_propval *val)
+{
+	if (di->cache.flags < 0)
+		return di->cache.flags;
+
+	return bq27xxx_battery_read_rc(di, val);
+}
+
+/**
+ * bq27541_read_remaining_charge() - read compensated remaining charge in µAh
+ * @psy: BQ27541 power supply
+ * @val: remaining charge or the value sampled before handing the bus to the MCU
+ *
+ * Return: 0 on success, or a negative error.
+ */
+int bq27541_read_remaining_charge(struct power_supply *psy,
+				  union power_supply_propval *val)
+{
+	struct bq27xxx_device_info *di;
+
+	if (!psy || psy->desc->get_property != bq27xxx_battery_get_property)
+		return -EINVAL;
+	di = power_supply_get_drvdata(psy);
+	if (di->chip != BQ27541)
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&di->lock);
+	if (di->removed)
+		return -ENODEV;
+	if (di->bus_lease) {
+		*val = di->bus_lease->remaining_charge.value;
+		return di->bus_lease->remaining_charge.error;
+	}
+
+	if (time_is_before_jiffies(di->last_update + 5 * HZ))
+		bq27xxx_battery_update_unlocked(di);
+	return bq27541_read_charge_unlocked(di, val);
+}
+EXPORT_SYMBOL_GPL(bq27541_read_remaining_charge);
 
 /**
  * bq27541_hold_bus() - quiesce AP transfers before an external MCU takes over
@@ -2280,6 +2322,8 @@ int bq27541_hold_bus(struct power_supply *psy, struct device *owner)
 		return -ENOMEM;
 	lease->owner = owner;
 	bq27xxx_battery_update_unlocked(di);
+	lease->remaining_charge.error =
+		bq27541_read_charge_unlocked(di, &lease->remaining_charge.value);
 	for (i = 0; i < psy->desc->num_properties; i++)
 		lease->samples[i].error = bq27xxx_battery_read_property(di,
 						psy->desc->properties[i],
