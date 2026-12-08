@@ -208,6 +208,9 @@ static int do_fsync(unsigned int fd, int datasync)
 	if (fd_empty(f))
 		return -EBADF;
 
+#ifdef CONFIG_UID_SYS_STATS
+	WRITE_ONCE(current->ioac.syscfs, current->ioac.syscfs + 1);
+#endif
 	return vfs_fsync(fd_file(f), datasync);
 }
 
