@@ -97,24 +97,24 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev,
 void q6asm_audio_client_free(struct audio_client *ac);
 int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
 		      uint32_t msw_ts, uint32_t lsw_ts, uint32_t wflags);
-int q6asm_open_write(struct audio_client *ac, uint32_t stream_id,
-		     uint32_t format, u32 codec_profile,
-		     uint16_t bits_per_sample, bool is_gapless);
+int q6asm_open_write(struct audio_client *ac, u32 stream_id,
+		     u32 format, u32 codec_profile,
+		     u16 bits_per_sample, bool is_gapless, bool packed_pcm);
 
-int q6asm_open_read(struct audio_client *ac, uint32_t stream_id,
-		    uint32_t format, uint16_t bits_per_sample);
+int q6asm_open_read(struct audio_client *ac, u32 stream_id,
+		    u32 format, u16 bits_per_sample, bool packed_pcm);
 int q6asm_enc_cfg_blk_pcm_format_support(struct audio_client *ac,
-					 uint32_t stream_id, uint32_t rate,
-					 uint32_t channels,
-					 uint16_t bits_per_sample);
+					 u32 stream_id, u32 rate,
+					 u32 channels,
+					 u16 bits_per_sample, bool packed_pcm);
 
 int q6asm_read(struct audio_client *ac, uint32_t stream_id);
 
 int q6asm_media_format_block_multi_ch_pcm(struct audio_client *ac,
-					  uint32_t stream_id,
-					  uint32_t rate, uint32_t channels,
+					  u32 stream_id,
+					  u32 rate, u32 channels,
 					  u8 channel_map[PCM_MAX_NUM_CHANNEL],
-					  uint16_t bits_per_sample);
+					  u16 bits_per_sample, bool packed_pcm);
 int q6asm_stream_media_format_block_flac(struct audio_client *ac,
 					 uint32_t stream_id,
 					 struct q6asm_flac_cfg *cfg);
