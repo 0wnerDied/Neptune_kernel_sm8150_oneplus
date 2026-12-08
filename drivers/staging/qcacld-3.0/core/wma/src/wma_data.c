@@ -348,13 +348,9 @@ static void wma_set_ht_vht_mcast_rate(uint32_t shortgi, int32_t mbpsx10_rate,
  * @nss: nss
  * @rate: rate
  * @streaming_rate: streaming rate
- *
- * Return: QDF status
  */
-static QDF_STATUS wma_fill_ht20_mcast_rate(uint32_t shortgi,
-					   int32_t mbpsx10_rate, uint8_t nss,
-					   uint8_t *rate,
-					   int32_t *streaming_rate)
+static void wma_fill_ht20_mcast_rate(u32 shortgi, s32 mbpsx10_rate, u8 nss,
+				     u8 *rate, s32 *streaming_rate)
 {
 	uint8_t sgi_idx = 0, lgi_idx = 0;
 	int32_t sgi_rate, lgi_rate;
@@ -377,7 +373,6 @@ static QDF_STATUS wma_fill_ht20_mcast_rate(uint32_t shortgi,
 				  lgi_idx, lgi_rate, 2, rate, streaming_rate);
 	if (nss == 1)
 		*streaming_rate = *streaming_rate << 1;
-	return QDF_STATUS_SUCCESS;
 }
 
 /**
@@ -387,13 +382,9 @@ static QDF_STATUS wma_fill_ht20_mcast_rate(uint32_t shortgi,
  * @nss: nss
  * @rate: rate
  * @streaming_rate: streaming rate
- *
- * Return: QDF status
  */
-static QDF_STATUS wma_fill_ht40_mcast_rate(uint32_t shortgi,
-					   int32_t mbpsx10_rate, uint8_t nss,
-					   uint8_t *rate,
-					   int32_t *streaming_rate)
+static void wma_fill_ht40_mcast_rate(u32 shortgi, s32 mbpsx10_rate, u8 nss,
+				     u8 *rate, s32 *streaming_rate)
 {
 	uint8_t sgi_idx = 0, lgi_idx = 0;
 	int32_t sgi_rate, lgi_rate;
@@ -415,8 +406,6 @@ static QDF_STATUS wma_fill_ht40_mcast_rate(uint32_t shortgi,
 
 	wma_set_ht_vht_mcast_rate(shortgi, mbpsx10_rate, sgi_idx, sgi_rate,
 				  lgi_idx, lgi_rate, 2, rate, streaming_rate);
-
-	return QDF_STATUS_SUCCESS;
 }
 
 /**
@@ -426,13 +415,9 @@ static QDF_STATUS wma_fill_ht40_mcast_rate(uint32_t shortgi,
  * @nss: nss
  * @rate: rate
  * @streaming_rate: streaming rate
- *
- * Return: QDF status
  */
-static QDF_STATUS wma_fill_vht20_mcast_rate(uint32_t shortgi,
-					    int32_t mbpsx10_rate, uint8_t nss,
-					    uint8_t *rate,
-					    int32_t *streaming_rate)
+static void wma_fill_vht20_mcast_rate(u32 shortgi, s32 mbpsx10_rate, u8 nss,
+				      u8 *rate, s32 *streaming_rate)
 {
 	uint8_t sgi_idx = 0, lgi_idx = 0;
 	int32_t sgi_rate, lgi_rate;
@@ -456,7 +441,6 @@ static QDF_STATUS wma_fill_vht20_mcast_rate(uint32_t shortgi,
 				  lgi_idx, lgi_rate, 3, rate, streaming_rate);
 	if (nss == 1)
 		*streaming_rate = *streaming_rate << 1;
-	return QDF_STATUS_SUCCESS;
 }
 
 /**
@@ -466,13 +450,9 @@ static QDF_STATUS wma_fill_vht20_mcast_rate(uint32_t shortgi,
  * @nss: nss
  * @rate: rate
  * @streaming_rate: streaming rate
- *
- * Return: QDF status
  */
-static QDF_STATUS wma_fill_vht40_mcast_rate(uint32_t shortgi,
-					    int32_t mbpsx10_rate, uint8_t nss,
-					    uint8_t *rate,
-					    int32_t *streaming_rate)
+static void wma_fill_vht40_mcast_rate(u32 shortgi, s32 mbpsx10_rate, u8 nss,
+				      u8 *rate, s32 *streaming_rate)
 {
 	uint8_t sgi_idx = 0, lgi_idx = 0;
 	int32_t sgi_rate, lgi_rate;
@@ -497,7 +477,6 @@ static QDF_STATUS wma_fill_vht40_mcast_rate(uint32_t shortgi,
 				  3, rate, streaming_rate);
 	if (nss == 1)
 		*streaming_rate = *streaming_rate << 1;
-	return QDF_STATUS_SUCCESS;
 }
 
 /**
@@ -507,13 +486,9 @@ static QDF_STATUS wma_fill_vht40_mcast_rate(uint32_t shortgi,
  * @nss: nss
  * @rate: rate
  * @streaming_rate: streaming rate
- *
- * Return: QDF status
  */
-static QDF_STATUS wma_fill_vht80_mcast_rate(uint32_t shortgi,
-					    int32_t mbpsx10_rate, uint8_t nss,
-					    uint8_t *rate,
-					    int32_t *streaming_rate)
+static void wma_fill_vht80_mcast_rate(u32 shortgi, s32 mbpsx10_rate, u8 nss,
+				      u8 *rate, s32 *streaming_rate)
 {
 	uint8_t sgi_idx = 0, lgi_idx = 0;
 	int32_t sgi_rate, lgi_rate;
@@ -537,7 +512,6 @@ static QDF_STATUS wma_fill_vht80_mcast_rate(uint32_t shortgi,
 				  lgi_idx, lgi_rate, 3, rate, streaming_rate);
 	if (nss == 1)
 		*streaming_rate = *streaming_rate << 1;
-	return QDF_STATUS_SUCCESS;
 }
 
 /**
@@ -558,15 +532,13 @@ static QDF_STATUS wma_fill_ht_mcast_rate(uint32_t shortgi,
 					 uint8_t nss, uint8_t *rate,
 					 int32_t *streaming_rate)
 {
-	int32_t ret = 0;
-
 	*streaming_rate = 0;
 	if (chwidth == 0)
-		ret = wma_fill_ht20_mcast_rate(shortgi, mbpsx10_rate,
-					       nss, rate, streaming_rate);
+		wma_fill_ht20_mcast_rate(shortgi, mbpsx10_rate, nss,
+					 rate, streaming_rate);
 	else if (chwidth == 1)
-		ret = wma_fill_ht40_mcast_rate(shortgi, mbpsx10_rate,
-					       nss, rate, streaming_rate);
+		wma_fill_ht40_mcast_rate(shortgi, mbpsx10_rate, nss,
+					 rate, streaming_rate);
 	else
 		WMA_LOGE("%s: Error, Invalid chwidth enum %d", __func__,
 			 chwidth);
@@ -592,18 +564,16 @@ static QDF_STATUS wma_fill_vht_mcast_rate(uint32_t shortgi,
 					  uint8_t *rate,
 					  int32_t *streaming_rate)
 {
-	int32_t ret = 0;
-
 	*streaming_rate = 0;
 	if (chwidth == 0)
-		ret = wma_fill_vht20_mcast_rate(shortgi, mbpsx10_rate, nss,
-						rate, streaming_rate);
+		wma_fill_vht20_mcast_rate(shortgi, mbpsx10_rate, nss,
+					  rate, streaming_rate);
 	else if (chwidth == 1)
-		ret = wma_fill_vht40_mcast_rate(shortgi, mbpsx10_rate, nss,
-						rate, streaming_rate);
+		wma_fill_vht40_mcast_rate(shortgi, mbpsx10_rate, nss,
+					  rate, streaming_rate);
 	else if (chwidth == 2)
-		ret = wma_fill_vht80_mcast_rate(shortgi, mbpsx10_rate, nss,
-						rate, streaming_rate);
+		wma_fill_vht80_mcast_rate(shortgi, mbpsx10_rate, nss,
+					  rate, streaming_rate);
 	else
 		WMA_LOGE("%s: chwidth enum %d not supported",
 			 __func__, chwidth);
