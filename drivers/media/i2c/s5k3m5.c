@@ -1356,7 +1356,7 @@ static const struct dev_pm_ops s5k3m5_pm_ops = {
 
 static const struct of_device_id s5k3m5_of_match[] = {
 	{ .compatible = "samsung,s5k3m5" },
-	{ /* sentinel */ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, s5k3m5_of_match);
 
