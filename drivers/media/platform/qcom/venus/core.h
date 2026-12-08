@@ -289,6 +289,7 @@ struct vdec_controls {
 };
 
 struct venc_controls {
+	struct hfi_video_signal_metadata msm_signal;
 	u32 msm_idr_period;
 	u32 msm_rate_control;
 	u32 msm_nal_format;

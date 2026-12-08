@@ -1256,6 +1256,13 @@ pkt_session_set_property_4xx(struct hfi_session_set_property_pkt *pkt,
 		*(u32 *)prop_data = *(u32 *)pdata;
 		pkt->shdr.hdr.size += sizeof(u32) * 2;
 		break;
+	case HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO: {
+		struct hfi_video_signal_metadata *signal = prop_data;
+
+		*signal = *(struct hfi_video_signal_metadata *)pdata;
+		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*signal);
+		break;
+	}
 	case HFI_PROPERTY_CONFIG_VIDEOCORES_USAGE: {
 		struct hfi_videocores_usage_type *in = pdata, *cu = prop_data;
 

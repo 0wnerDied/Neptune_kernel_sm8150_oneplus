@@ -723,6 +723,11 @@ static int venc_set_properties(struct venus_inst *inst)
 					       &nal);
 		if (ret)
 			return ret;
+
+		ret = hfi_session_set_property(inst, HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO,
+					       &ctr->msm_signal);
+		if (ret)
+			return ret;
 	}
 
 	ptype = HFI_PROPERTY_CONFIG_FRAME_RATE;
