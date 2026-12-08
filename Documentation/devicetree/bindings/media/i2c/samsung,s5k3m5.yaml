@@ -42,6 +42,7 @@ allOf:
     else:
       properties:
         vdda-input-supply: false
+        focus-actuator: false
 
 properties:
   compatible:
@@ -67,6 +68,10 @@ properties:
 
   afvdd-supply:
     description: Autofocus actuator voltage supply, 2.8-3.0 volts.
+
+  focus-actuator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Focus motor controller for the OnePlus 7 Pro module.
 
   vdda-supply:
     description: Sensor analogue supply, switched on the OnePlus 7 Pro.

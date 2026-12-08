@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/i2c/oneplus,guacamole-vcm.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: OnePlus 7 Pro camera lens voice coil actuator
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  The rear camera focus motors use either the AK7374 or LC898217XC
+  according to the installed camera module. The main motor's address
+  depends on the module vendor. The telephoto module uses one address
+  for both motor types. The ultra-wide module always uses the AK7374.
+
+properties:
+  compatible:
+    enum:
+      - oneplus,guacamole-imx586-vcm
+      - oneplus,guacamole-s5k3m5-vcm
+      - oneplus,guacamole-imx481-vcm
+
+  reg:
+    minItems: 1
+    items:
+      - description: Ofilm module actuator or shared module address
+      - description: Semco main module actuator address
+
+  vddio-supply:
+    description: Camera control bus 1.8 V supply
+
+  vaf-supply:
+    description: Motor analogue supply upstream of the module gate
+
+  enable-gpios:
+    description: Active-high motor supply gate
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - vddio-supply
+  - vaf-supply
+  - enable-gpios
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: oneplus,guacamole-imx586-vcm
+    then:
+      properties:
+        reg:
+          minItems: 2
+    else:
+      properties:
+        reg:
+          maxItems: 1
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        camera-lens@2d {
+            compatible = "oneplus,guacamole-imx586-vcm";
+            reg = <0x2d>, <0x72>;
+            vddio-supply = <&vreg_camera_vif>;
+            vaf-supply = <&vreg_bob>;
+            enable-gpios = <&tlmm 25 GPIO_ACTIVE_HIGH>;
+        };
+    };
