@@ -60,6 +60,7 @@ struct q6copp {
 	int rate;
 	int bit_width;
 	int channels;
+	u8 channel_map[PCM_MAX_NUM_CHANNEL];
 	struct q6adm_audproc_key cal_key;
 	u64 audproc_generation;
 
@@ -898,6 +899,7 @@ static struct q6copp *q6adm_find_matching_copp(struct q6adm *adm,
 					       int port_id, int topology,
 					       int mode, int rate,
 					       int channel_mode, int bit_width,
+					       const u8 *channel_map,
 					       const struct q6adm_audproc_key *key)
 {
 	struct q6copp *c;
@@ -910,6 +912,7 @@ static struct q6copp *q6adm_find_matching_copp(struct q6adm *adm,
 		if ((port_id == c->afe_port) && (topology == c->topology) &&
 		    (mode == c->mode) && (rate == c->rate) &&
 		    (bit_width == c->bit_width) && (channel_mode == c->channels) &&
+		    !memcmp(channel_map, c->channel_map, sizeof(c->channel_map)) &&
 		    (key->app_type == c->cal_key.app_type) &&
 		    (key->acdb_id == c->cal_key.acdb_id) &&
 		    (key->sample_rate == c->cal_key.sample_rate) &&
@@ -931,7 +934,7 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
 	struct q6adm_cmd_device_open_v5 *open;
 	int afe_port = q6afe_get_port_id(port_id);
 	struct apr_pkt *pkt;
-	int ret, pkt_size = APR_HDR_SIZE + sizeof(*open);
+	int pkt_size = APR_HDR_SIZE + sizeof(*open);
 
 	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
 	if (!p)
@@ -965,10 +968,7 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
 	open->bit_width = bit_width;
 	open->sample_rate = rate;
 
-	ret = q6dsp_map_channels(&open->dev_channel_mapping[0],
-				 channel_mode);
-	if (ret)
-		return ret;
+	memcpy(open->dev_channel_mapping, copp->channel_map, sizeof(copp->channel_map));
 
 	return q6adm_apr_send_copp_pkt(adm, copp, pkt, ADM_CMDRSP_DEVICE_OPEN_V5);
 }
@@ -984,16 +984,19 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
  * @topology: adm topology id
  * @perf_mode: performace mode.
  * @bit_width: audio sample bit width
+ * @device_map: optional DSP channel mapping for the device
  * @key: exact Android calibration key or NULL for the caller's topology
  *
  * Return: Will be an negative on error or a valid copp pointer on success.
  */
 struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	       int channel_mode, int topology, int perf_mode,
-	       uint16_t bit_width, const struct q6adm_audproc_key *key)
+	       uint16_t bit_width, const u8 *device_map,
+	       const struct q6adm_audproc_key *key)
 {
 	const struct q6adm_audproc_key default_key = {};
 	struct q6adm *adm = dev_get_drvdata(dev->parent);
+	u8 channel_map[PCM_MAX_NUM_CHANNEL] = {};
 	struct q6copp *copp;
 	unsigned long flags;
 	int ret = 0;
@@ -1001,6 +1004,15 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	if (port_id < 0 || port_id >= AFE_MAX_PORTS) {
 		dev_err(dev, "Invalid port_id %d\n", port_id);
 		return ERR_PTR(-EINVAL);
+	}
+	if (channel_mode < 1 || channel_mode > ARRAY_SIZE(channel_map))
+		return ERR_PTR(-EINVAL);
+	if (device_map && !memchr(device_map, 0, channel_mode)) {
+		memcpy(channel_map, device_map, channel_mode);
+	} else {
+		ret = q6dsp_map_channels(channel_map, channel_mode);
+		if (ret)
+			return ERR_PTR(ret);
 	}
 	if (perf_mode == ULTRA_LOW_LATENCY_PCM_MODE) {
 		rate = 48000;
@@ -1025,7 +1037,7 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	}
 
 	copp = q6adm_find_matching_copp(adm, port_id, topology, perf_mode,
-				      rate, channel_mode, bit_width, key);
+				      rate, channel_mode, bit_width, channel_map, key);
 	if (copp) {
 		dev_err(dev, "Found Matching Copp 0x%x\n", copp->copp_idx);
 		return copp;
@@ -1043,6 +1055,7 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	copp->mode = perf_mode;
 	copp->rate = rate;
 	copp->channels = channel_mode;
+	memcpy(copp->channel_map, channel_map, sizeof(copp->channel_map));
 	copp->bit_width = bit_width;
 	copp->cal_key = *key;
 	list_add_tail(&copp->node, &adm->copps_list);
