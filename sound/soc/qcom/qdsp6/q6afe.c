@@ -33,6 +33,7 @@
 #define AFE_PORT_CMD_DEVICE_START	0x000100E5
 #define AFE_PORT_CMD_DEVICE_STOP	0x000100E6
 #define AFE_PORT_CMD_SET_PARAM_V2	0x000100EF
+#define AFE_PORT_CMD_SET_PARAM_V3	0x000100FA
 #define AFE_SVC_CMD_SET_PARAM		0x000100f3
 #define AFE_PORT_CMDRSP_GET_PARAM_V2	0x00010106
 #define AFE_PARAM_ID_HDMI_CONFIG	0x00010210
@@ -48,6 +49,7 @@
 
 #define AFE_PARAM_ID_SLIMBUS_CONFIG    0x00010212
 #define AFE_PARAM_ID_I2S_CONFIG	0x0001020D
+#define AFE_PARAM_ID_SET_TOPOLOGY	0x0001025A
 #define AFE_PARAM_ID_TDM_CONFIG	0x0001029D
 #define AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG	0x00010297
 #define AFE_PARAM_ID_CODEC_DMA_CONFIG	0x000102B8
@@ -406,8 +408,22 @@ struct q6afe_calibration_slot {
 	struct list_head node;
 	struct q6dsp_dma_lease *lease;
 	enum q6afe_calibration_type type;
+	phys_addr_t address;
 	u32 slot;
 	u32 handle;
+	u32 capacity;
+	u32 acdb_id;
+	u32 rate;
+	u32 size;
+	bool instance_id_supported;
+};
+
+struct q6afe_calibration_topology {
+	struct list_head node;
+	u32 slot;
+	u32 acdb_id;
+	u32 topology;
+	bool capture;
 };
 
 struct q6afe_calibration_reply {
@@ -433,6 +449,35 @@ struct q6afe_unmap_packet {
 	__le32 handle;
 } __packed;
 
+struct q6afe_calibration_packet {
+	struct apr_hdr hdr;
+	__le16 port;
+	__le16 size_v2;
+	__le32 addr_lo;
+	__le32 addr_hi;
+	__le32 handle;
+	__le32 size_v3;
+} __packed;
+
+struct q6afe_topology_param_v2 {
+	__le32 module;
+	__le32 param;
+	__le16 size;
+	__le16 reserved;
+	__le32 minor;
+	__le32 topology;
+} __packed;
+
+struct q6afe_topology_param_v3 {
+	__le32 module;
+	__le16 instance;
+	__le16 reserved;
+	__le32 param;
+	__le32 size;
+	__le32 minor;
+	__le32 topology;
+} __packed;
+
 struct q6afe {
 	struct apr_device *apr;
 	struct device *dev;
@@ -445,6 +490,7 @@ struct q6afe {
 	spinlock_t port_list_lock;
 	struct device *dma_dev;
 	struct list_head cal_slots;
+	struct list_head cal_topologies;
 	struct q6afe_calibration_reply cal_reply;
 	spinlock_t cal_lock; /* Protects the active calibration reply. */
 };
@@ -1215,6 +1261,8 @@ int q6afe_map_calibration(struct device *dev, enum q6afe_calibration_type type, 
 	}
 	cal->type = type;
 	cal->slot = slot;
+	cal->address = addr;
+	cal->capacity = dmabuf->size;
 	list_add_tail(&cal->node, &afe->cal_slots);
 	retain_and_null_ptr(cal);
 	return 0;
@@ -1259,6 +1307,191 @@ int q6afe_unmap_calibration(struct device *dev, enum q6afe_calibration_type type
 	return ret;
 }
 EXPORT_SYMBOL_GPL(q6afe_unmap_calibration);
+
+/**
+ * q6afe_set_common_calibration() - Publish a synchronized AFE table
+ * @dev: native AFE APR device held by the caller
+ * @type: common RX or TX calibration type
+ * @slot: the loader's mapped slot
+ * @acdb_id: ACDB device selected by the loader
+ * @rate: hardware port sample rate
+ * @instance_id_supported: parameter format selected by the HAL
+ * @size: populated byte count, or zero to clear
+ *
+ * Return: zero on success or a negative errno.
+ */
+int q6afe_set_common_calibration(struct device *dev, enum q6afe_calibration_type type, u32 slot,
+				u32 acdb_id, u32 rate, bool instance_id_supported, u32 size)
+{
+	struct q6afe_calibration_slot *cal;
+	struct q6afe *afe;
+
+	if (type != Q6AFE_CAL_COMMON_RX && type != Q6AFE_CAL_COMMON_TX)
+		return -EINVAL;
+	if (size && (!acdb_id || !rate || !IS_ALIGNED(size, sizeof(u32)) ||
+	    (!instance_id_supported && size > U16_MAX)))
+		return -EINVAL;
+	guard(device)(dev);
+	if (dev->driver != &qcom_q6afe_driver.driver || !device_is_bound(dev))
+		return -ENODEV;
+	afe = dev_get_drvdata(dev);
+	guard(mutex)(&afe->lock);
+	cal = q6afe_calibration_slot(afe, type, slot);
+	if (!cal)
+		return -ENOENT;
+	if (size > cal->capacity)
+		return -EMSGSIZE;
+	cal->acdb_id = acdb_id;
+	cal->rate = rate;
+	cal->size = size;
+	cal->instance_id_supported = instance_id_supported;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6afe_set_common_calibration);
+
+/**
+ * q6afe_set_device_topology() - Publish a topology for an ACDB device
+ * @dev: native AFE APR device held by the caller
+ * @slot: the loader's metadata slot
+ * @capture: true for a capture topology
+ * @acdb_id: ACDB device identifier
+ * @topology: registered DSP topology identifier
+ *
+ * Return: zero on success or a negative errno.
+ */
+int q6afe_set_device_topology(struct device *dev, u32 slot, bool capture, u32 acdb_id, u32 topology)
+{
+	struct q6afe_calibration_topology *entry, *selected = NULL;
+	struct q6afe *afe;
+
+	if (!acdb_id || !topology)
+		return -EINVAL;
+	guard(device)(dev);
+	if (dev->driver != &qcom_q6afe_driver.driver || !device_is_bound(dev))
+		return -ENODEV;
+	afe = dev_get_drvdata(dev);
+	guard(mutex)(&afe->lock);
+	list_for_each_entry(entry, &afe->cal_topologies, node) {
+		if (entry->slot == slot) {
+			selected = entry;
+			break;
+		}
+	}
+	if (!selected) {
+		selected = kzalloc_obj(*selected);
+		if (!selected)
+			return -ENOMEM;
+		selected->slot = slot;
+		list_add_tail(&selected->node, &afe->cal_topologies);
+	}
+	selected->capture = capture;
+	selected->acdb_id = acdb_id;
+	selected->topology = topology;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6afe_set_device_topology);
+
+static size_t q6afe_calibration_packet(struct q6afe_calibration_packet *packet, u16 port,
+				       bool instance_id_supported, u32 size)
+{
+	packet->hdr.hdr_field = APR_SEQ_CMD_HDR_FIELD;
+	packet->port = cpu_to_le16(port);
+	if (instance_id_supported) {
+		packet->hdr.opcode = AFE_PORT_CMD_SET_PARAM_V3;
+		packet->size_v3 = cpu_to_le32(size);
+		return sizeof(*packet);
+	}
+	packet->hdr.opcode = AFE_PORT_CMD_SET_PARAM_V2;
+	packet->size_v2 = cpu_to_le16(size);
+	return offsetof(typeof(*packet), size_v3);
+}
+
+static int q6afe_program_topology(struct q6afe_port *port, struct q6afe_calibration_slot *cal,
+				  u32 topology)
+{
+	struct {
+		struct q6afe_calibration_packet packet;
+		struct q6afe_topology_param_v3 param;
+	} command = {};
+	size_t length;
+	void *payload;
+
+	if (cal->instance_id_supported) {
+		command.param = (struct q6afe_topology_param_v3) {
+			.module = cpu_to_le32(AFE_MODULE_AUDIO_DEV_INTERFACE),
+			.param = cpu_to_le32(AFE_PARAM_ID_SET_TOPOLOGY),
+			.size = cpu_to_le32(2 * sizeof(u32)),
+			.minor = cpu_to_le32(1),
+			.topology = cpu_to_le32(topology),
+		};
+		length = q6afe_calibration_packet(&command.packet, port->id, true,
+						 sizeof(command.param));
+		length += sizeof(command.param);
+	} else {
+		const struct q6afe_topology_param_v2 param = {
+			.module = cpu_to_le32(AFE_MODULE_AUDIO_DEV_INTERFACE),
+			.param = cpu_to_le32(AFE_PARAM_ID_SET_TOPOLOGY),
+			.size = cpu_to_le16(2 * sizeof(u32)),
+			.minor = cpu_to_le32(1),
+			.topology = cpu_to_le32(topology),
+		};
+		length = q6afe_calibration_packet(&command.packet, port->id, false, sizeof(param));
+		payload = (u8 *)&command + length;
+		memcpy(payload, &param, sizeof(param));
+		length += sizeof(param);
+	}
+	command.packet.hdr.pkt_size = length;
+	return q6afe_send_calibration(port->afe, cal->lease, (struct apr_pkt *)&command,
+				      NULL, NULL);
+}
+
+/**
+ * q6afe_apply_port_calibration() - Configure the matched topology and parameters
+ * @port: native AFE port before device start
+ * @acdb_id: active route's ACDB device identifier
+ * @rate: configured hardware port sample rate
+ *
+ * Return: zero after both DSP acknowledgements, or a negative errno.
+ */
+int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate)
+{
+	struct q6afe *afe = port->afe;
+	bool capture = !q6afe_port_is_playback(port->token);
+	enum q6afe_calibration_type type = capture ? Q6AFE_CAL_COMMON_TX : Q6AFE_CAL_COMMON_RX;
+	struct q6afe_calibration_topology *entry;
+	struct q6afe_calibration_packet packet = {};
+	struct q6afe_calibration_slot *cal;
+	u32 topology = 0;
+	size_t length;
+	int ret;
+
+	guard(mutex)(&afe->lock);
+	list_for_each_entry(entry, &afe->cal_topologies, node) {
+		if (entry->capture == capture && entry->acdb_id == acdb_id) {
+			topology = entry->topology;
+			break;
+		}
+	}
+	if (!topology)
+		return -ENODATA;
+	list_for_each_entry(cal, &afe->cal_slots, node) {
+		if (cal->type != type || !cal->size || cal->acdb_id != acdb_id || cal->rate != rate)
+			continue;
+		ret = q6afe_program_topology(port, cal, topology);
+		if (ret)
+			return ret;
+		length = q6afe_calibration_packet(&packet, port->id, cal->instance_id_supported,
+						 cal->size);
+		packet.hdr.pkt_size = length;
+		packet.addr_lo = cpu_to_le32(lower_32_bits(cal->address));
+		packet.addr_hi = cpu_to_le32(upper_32_bits(cal->address));
+		packet.handle = cpu_to_le32(cal->handle);
+		return q6afe_send_calibration(afe, cal->lease, (struct apr_pkt *)&packet,
+					      NULL, NULL);
+	}
+	return -ENODATA;
+}
+EXPORT_SYMBOL_GPL(q6afe_apply_port_calibration);
 
 static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *data)
 {
@@ -2254,6 +2487,7 @@ static int q6afe_probe(struct apr_device *adev)
 	init_waitqueue_head(&afe->wait);
 	afe->dev = dev;
 	INIT_LIST_HEAD(&afe->cal_slots);
+	INIT_LIST_HEAD(&afe->cal_topologies);
 	init_completion(&afe->cal_reply.done);
 	spin_lock_init(&afe->cal_lock);
 	if (of_property_present(dev->of_node, "qcom,dma-device")) {
@@ -2274,12 +2508,17 @@ static void q6afe_remove(struct apr_device *adev)
 {
 	struct q6afe *afe = dev_get_drvdata(&adev->dev);
 	struct q6afe_calibration_slot *cal, *next;
+	struct q6afe_calibration_topology *entry, *tmp;
 
 	guard(mutex)(&afe->lock);
 	list_for_each_entry_safe(cal, next, &afe->cal_slots, node) {
 		q6dsp_dma_release_buffer(cal->lease, true);
 		list_del(&cal->node);
 		kfree(cal);
+	}
+	list_for_each_entry_safe(entry, tmp, &afe->cal_topologies, node) {
+		list_del(&entry->node);
+		kfree(entry);
 	}
 }
 

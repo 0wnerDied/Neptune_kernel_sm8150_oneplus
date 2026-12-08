@@ -11,6 +11,7 @@
 #include <linux/slab.h>
 #include <sound/control.h>
 #include <sound/soc.h>
+#include <sound/soc-dpcm.h>
 #include <sound/soc-dapm.h>
 #include <sound/pcm.h>
 #include <linux/spinlock.h>
@@ -1564,6 +1565,52 @@ static const struct snd_soc_component_driver q6asm_fe_dai_component = {
 	.num_dapm_widgets	= ARRAY_SIZE(q6asm_dapm_widgets),
 	.legacy_dai_naming	= 1,
 };
+
+/**
+ * q6asm_legacy_acdb_id() - Get the HAL's ACDB device for a backend
+ * @be: ASoC backend runtime being prepared
+ * @port_id: native AFE port identifier
+ * @stream: ALSA playback or capture direction
+ *
+ * The caller holds the ASoC PCM mutex while traversing the DPCM links.
+ * Return: the selected ACDB identifier or a negative errno.
+ */
+int q6asm_legacy_acdb_id(struct snd_soc_pcm_runtime *be, int port_id, int stream)
+{
+	struct snd_soc_dpcm *dpcm;
+	u32 acdb_id = 0;
+	int index;
+
+	if (stream < 0 || stream > SNDRV_PCM_STREAM_LAST)
+		return -EINVAL;
+	index = q6routing_legacy_port_index(port_id);
+	if (index < 0)
+		return index;
+
+	for_each_dpcm_fe(be, stream, dpcm) {
+		struct snd_soc_dai *dai = snd_soc_rtd_to_cpu(dpcm->fe, 0);
+		struct q6asm_dai_data *data;
+		u32 selected;
+		int fe_id = dai->driver->id;
+
+		if (dai->component->driver != &q6asm_fe_dai_component ||
+		    fe_id < 0 || fe_id >= MAX_SESSIONS)
+			continue;
+		data = snd_soc_component_get_drvdata(dai->component);
+		if (!data->legacy_app)
+			continue;
+		scoped_guard(mutex, &data->legacy_app->lock)
+			selected = data->legacy_app->streams[stream][fe_id].backends[index].acdb_id;
+		if (!selected)
+			continue;
+		if (acdb_id && acdb_id != selected)
+			return -EINVAL;
+		acdb_id = selected;
+	}
+
+	return acdb_id ? (int)acdb_id : -ENODATA;
+}
+EXPORT_SYMBOL_GPL(q6asm_legacy_acdb_id);
 
 static struct snd_soc_dai_driver q6asm_fe_dais_template[] = {
 	Q6ASM_FEDAI_DRIVER(1),
