@@ -236,6 +236,33 @@ static int camx_ife_parse_fd(const struct camx_io_config *io,
 	return 0;
 }
 
+static int camx_ife_parse_rdi(const struct camx_io_config *io, const struct camss_camx_ife *ife,
+			     struct camx_ife_output *out)
+{
+	const struct v4l2_pix_format_mplane *pix = &ife->video->active_fmt.fmt.pix_mp;
+	const struct camx_io_plane *plane = &io->planes[0];
+	struct camx_ife_buffer_plane *buf = &out->planes[0];
+
+	if (io->format != ife->out.format || !io->handles[0] || io->handles[1] ||
+	    !plane->height || !plane->width || plane->slice_height < plane->height ||
+	    plane->stride < plane->width || plane->meta_size || plane->meta_stride ||
+	    plane->meta_offset || plane->h_init || plane->v_init ||
+	    check_mul_overflow(plane->stride, plane->slice_height, &buf->length))
+		return -EINVAL;
+	if (io->format == CAM_FORMAT_MIPI_RAW_10 &&
+	    ((plane->width != pix->width && plane->width != DIV_ROUND_UP(pix->width * 10, 8)) ||
+	     plane->height != pix->height || plane->stride < pix->plane_fmt[0].bytesperline ||
+	     !IS_ALIGNED(plane->stride, 16)))
+		return -EINVAL;
+	buf->handle = io->handles[0];
+	buf->offset = io->offsets[0];
+	buf->stride = plane->stride;
+	out->num_planes = 1;
+	out->fence = io->fence;
+
+	return 0;
+}
+
 static int camx_ife_parse_io(const struct camx_io_config *io, const struct camss_camx_ife *ife,
 			     const struct vfe_175_ubwc_config *ubwc, struct camx_ife_config *config)
 {
@@ -269,6 +296,8 @@ static int camx_ife_parse_io(const struct camx_io_config *io, const struct camss
 			return camx_ife_parse_fd(io, &ife->aux[slot - 1], out);
 		return camx_ife_parse_downscale(io, &ife->aux[slot - 1], out);
 	}
+	if (camss_camx_ife_rdi(io->resource_type) >= 0)
+		return camx_ife_parse_rdi(io, ife, out);
 	if (io->format != ife->out.format || (pix->num_planes == 1 && io->handles[1]))
 		return -EINVAL;
 	for (i = 0; i < pix->num_planes; i++) {
@@ -362,7 +391,7 @@ static int camx_ife_parse_hfr(const void *data, size_t size, const struct camss_
 	return 0;
 }
 
-static int camx_ife_parse_clock(const void *data, size_t size, u64 *hz)
+static int camx_ife_parse_clock(const void *data, size_t size, int rdi, u64 *hz)
 {
 	const size_t prefix = offsetof(struct camx_ife_blob_clock, rdi_hz);
 	struct camx_ife_blob_clock clock = {};
@@ -377,14 +406,16 @@ static int camx_ife_parse_clock(const void *data, size_t size, u64 *hz)
 	if (clock.usage != CAM_ISP_RES_USAGE_SINGLE || clock.right_hz)
 		return -EOPNOTSUPP;
 	for (i = 0; i < clock.rdi_count; i++)
-		if (clock.rdi_hz[i])
+		if (i != rdi && clock.rdi_hz[i])
 			return -EOPNOTSUPP;
 
 	*hz = clock.left_hz;
+	if (rdi >= 0 && rdi < clock.rdi_count)
+		*hz = max(*hz, clock.rdi_hz[rdi]);
 	return 0;
 }
 
-static int camx_ife_parse_bandwidth(const void *data, size_t size,
+static int camx_ife_parse_bandwidth(const void *data, size_t size, int rdi,
 				    struct camx_ife_votes *votes)
 {
 	const size_t prefix = offsetof(struct camx_ife_bandwidth, rdi);
@@ -399,11 +430,16 @@ static int camx_ife_parse_bandwidth(const void *data, size_t size,
 	if (bw.usage != CAM_ISP_RES_USAGE_SINGLE || bw.right.camnoc_bps || bw.right.memory_bps)
 		return -EOPNOTSUPP;
 	for (i = 0; i < bw.rdi_count; i++)
-		if (bw.rdi[i].camnoc_bps || bw.rdi[i].memory_bps)
+		if (i != rdi && (bw.rdi[i].camnoc_bps || bw.rdi[i].memory_bps))
 			return -EOPNOTSUPP;
 
 	votes->camnoc_bps = bw.left.camnoc_bps;
 	votes->memory_bps = bw.left.memory_bps;
+	if (rdi >= 0 && rdi < bw.rdi_count) {
+		if (check_add_overflow(votes->camnoc_bps, bw.rdi[rdi].camnoc_bps, &votes->camnoc_bps) ||
+		    check_add_overflow(votes->memory_bps, bw.rdi[rdi].memory_bps, &votes->memory_bps))
+			return -ERANGE;
+	}
 	return 0;
 }
 
@@ -411,14 +447,15 @@ static int camx_ife_handle_blob(u32 type, const u8 *data, size_t size,
 				const struct camss_camx_ife *ife, struct camx_ife_config *config)
 {
 	struct camx_ife_votes *votes = &config->votes;
+	int rdi = camss_camx_ife_rdi(ife->out.res_type);
 
 	switch (type) {
 	case CAMX_IFE_BLOB_HFR:
 		return camx_ife_parse_hfr(data, size, ife);
 	case CAMX_IFE_BLOB_CLOCK:
-		return camx_ife_parse_clock(data, size, &votes->vfe_hz);
+		return camx_ife_parse_clock(data, size, rdi, &votes->vfe_hz);
 	case CAMX_IFE_BLOB_BANDWIDTH:
-		return camx_ife_parse_bandwidth(data, size, votes);
+		return camx_ife_parse_bandwidth(data, size, rdi, votes);
 	case CAMX_IFE_BLOB_UBWC:
 		return camx_ife_parse_ubwc(data, size, ife, &config->ubwc);
 	case CAMX_IFE_BLOB_CSID_CLOCK:

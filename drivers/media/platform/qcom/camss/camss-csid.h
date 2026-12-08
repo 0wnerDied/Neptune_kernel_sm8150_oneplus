@@ -74,6 +74,11 @@ struct csid_phy_config {
 	u8 need_vc_update;
 };
 
+struct csid_rdi_filter {
+	u8 vc;
+	u8 dt;
+};
+
 struct csid_device;
 
 struct csid_hw_ops {
@@ -166,6 +171,7 @@ struct csid_device {
 	struct csid_testgen_config testgen;
 	bool tpg_linked;
 	struct csid_phy_config phy;
+	struct csid_rdi_filter rdi_filter[MSM_CSID_IPP];
 	struct v4l2_mbus_framefmt fmt[MSM_CSID_PADS_NUM];
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *testgen_mode;
@@ -222,7 +228,7 @@ extern const struct csid_hw_ops csid_ops_4_7;
 extern const struct csid_hw_ops csid_ops_340;
 extern const struct csid_hw_ops csid_ops_680;
 extern const struct csid_hw_ops csid_ops_gen2;
-u64 camss_csid_gen2_ipp_sof_ns(const struct csid_device *csid);
+u64 camss_csid_gen2_sof_ns(const struct csid_device *csid, u8 port);
 extern const struct csid_hw_ops csid_ops_gen3;
 
 /*
@@ -231,7 +237,7 @@ extern const struct csid_hw_ops csid_ops_gen3;
  *
  * Return whether CSID is CSID lite
  */
-bool csid_is_lite(struct csid_device *csid);
+bool csid_is_lite(const struct csid_device *csid);
 
 /*
  * csid_hw_version - CSID hardware version query

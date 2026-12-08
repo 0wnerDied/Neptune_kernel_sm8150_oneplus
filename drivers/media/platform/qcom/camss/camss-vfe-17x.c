@@ -63,7 +63,7 @@
 #define		MASK_1_VIOLATION			BIT(7)
 #define		MASK_1_BUS_BDG_HALT_ACK			BIT(8)
 #define		MASK_1_IMAGE_MASTER_n_BUS_OVERFLOW(n)	BIT((n) + 9)
-#define		MASK_1_RDI_SOF(n)			BIT((n) + 29)
+#define		MASK_1_RDI_SOF(n)			BIT((n) + 27)
 
 #define VFE_IRQ_CLEAR_0					(0x064)
 #define VFE_IRQ_CLEAR_1					(0x068)
@@ -269,16 +269,19 @@ void vfe_175_raw_flush_halt(struct vfe_line *line, bool enable)
 		       vfe->base + VFE_ISP_FLUSH_HALT_CFG);
 }
 
-void vfe_175_raw_sof_irq(struct vfe_line *line, bool enable)
+void vfe_175_sof_irq(struct vfe_line *line, bool enable)
 {
 	struct vfe_device *vfe = to_vfe(line);
-	u32 mask = readl_relaxed(vfe->base + VFE_IRQ_MASK_0);
+	bool pix = line->id == VFE_LINE_PIX;
+	u32 reg = pix ? VFE_IRQ_MASK_0 : VFE_IRQ_MASK_1;
+	u32 sof = pix ? MASK_0_CAMIF_SOF : MASK_1_RDI_SOF(line->id);
+	u32 mask = readl_relaxed(vfe->base + reg);
 
 	if (enable)
-		mask |= MASK_0_CAMIF_SOF;
+		mask |= sof;
 	else
-		mask &= ~MASK_0_CAMIF_SOF;
-	writel_relaxed(mask, vfe->base + VFE_IRQ_MASK_0);
+		mask &= ~sof;
+	writel_relaxed(mask, vfe->base + reg);
 }
 
 static const struct vfe_175_aux_output *vfe_175_aux_wm(const struct vfe_line *line,
@@ -458,6 +461,8 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 		frame_size = plane->size;
 	} else if (!vfe_line_is_camif_raw(line)) {
 		cfg |= MODE_MIPI_RAW << WM_CFG_MODE;
+		if (line->camx_rdi_payload)
+			frame_size = line->camx_rdi_payload;
 	}
 
 	writel_relaxed(addr, vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
@@ -582,9 +587,12 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 		if (status0 & STATUS_0_CAMIF_REG_UPDATE)
 			vfe->isr_ops.reg_update(vfe, VFE_LINE_PIX);
 
-		for (i = VFE_LINE_RDI0; i < VFE_LINE_PIX; i++)
+		for (i = VFE_LINE_RDI0; i < VFE_LINE_PIX; i++) {
+			if (status1 & STATUS_1_RDI_SOF(i))
+				camss_camx_ife_capture_sof(&vfe->line[i]);
 			if (status0 & STATUS_0_RDI_REG_UPDATE(i))
 				vfe->isr_ops.reg_update(vfe, i);
+		}
 
 		if (!(status0 & MASK_0_BUS_IRQ))
 			return IRQ_HANDLED;
@@ -609,7 +617,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 			vfe->isr_ops.reg_update(vfe, i);
 
 	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++)
-		if (status0 & STATUS_1_RDI_SOF(i))
+		if (status1 & STATUS_1_RDI_SOF(i))
 			vfe->isr_ops.sof(vfe, i);
 
 	for (i = 0; i < MSM_VFE_COMPOSITE_IRQ_NUM; i++)

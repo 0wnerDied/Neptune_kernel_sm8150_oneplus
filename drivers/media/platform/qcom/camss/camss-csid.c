@@ -764,7 +764,7 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 	}
 
 	if (csid->phy.need_vc_update ||
-	    (csid->res->has_ipp && (csid->phy.en_vc & BIT(MSM_CSID_IPP)))) {
+	    (csid->res->has_ipp && csid->phy.en_vc)) {
 		csid->res->hw_ops->configure_stream(csid, enable);
 		csid->phy.need_vc_update = false;
 	}
@@ -1442,7 +1442,7 @@ void msm_csid_unregister_entity(struct csid_device *csid)
 		v4l2_ctrl_handler_free(&csid->ctrls);
 }
 
-inline bool csid_is_lite(struct csid_device *csid)
+bool csid_is_lite(const struct csid_device *csid)
 {
 	return csid->camss->res->csid_res[csid->id].csid.is_lite;
 }

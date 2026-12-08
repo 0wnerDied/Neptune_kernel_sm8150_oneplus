@@ -86,8 +86,8 @@
 #define CSID_IPP_FRM_DROP_PERIOD	0x210
 #define CSID_IPP_IRQ_SUBSAMPLE_PATTERN	0x214
 #define CSID_IPP_IRQ_SUBSAMPLE_PERIOD	0x218
-#define CSID_IPP_SOF_TIME_LO		0x290
-#define CSID_IPP_SOF_TIME_HI		0x294
+#define CSID_SOF_TIME_LO		0x90
+#define CSID_SOF_TIME_HI		0x94
 #define CSID_IPP_PIX_DROP_PATTERN	0x224
 #define CSID_IPP_PIX_DROP_PERIOD	0x228
 #define CSID_IPP_LINE_DROP_PATTERN	0x22c
@@ -303,13 +303,21 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	 * CID   : VC 3:0 << 2 | DT_ID 1:0
 	 */
 	u8 dt_id = port & 0x03;
+	u8 dt = format->data_type;
+
+	if (port < ARRAY_SIZE(csid->rdi_filter) && csid->rdi_filter[port].dt) {
+		const struct csid_rdi_filter *filter = &csid->rdi_filter[port];
+
+		dt = filter->dt;
+		vc = filter->vc;
+	}
 
 	val = 1 << RDI_CFG0_BYTE_CNTR_EN;
 	val |= 1 << RDI_CFG0_FORMAT_MEASURE_EN;
 	val |= 1 << RDI_CFG0_TIMESTAMP_EN;
 	/* note: for non-RDI path, this should be format->decode_format */
 	val |= DECODE_FORMAT_PAYLOAD_ONLY << RDI_CFG0_DECODE_FORMAT;
-	val |= format->data_type << RDI_CFG0_DATA_TYPE;
+	val |= dt << RDI_CFG0_DATA_TYPE;
 	val |= vc << RDI_CFG0_VIRTUAL_CHANNEL;
 	val |= dt_id << RDI_CFG0_DT_ID;
 	writel_relaxed(val, csid->base + CSID_RDI_CFG0(port));
@@ -400,6 +408,12 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 			if (csid->res->has_ipp && i == MSM_CSID_IPP) {
 				__csid_configure_rx(csid, &csid->phy, 0);
 				csid_configure_ipp(csid, enable);
+				continue;
+			}
+			if (csid->res->has_ipp && !enable) {
+				writel_relaxed(HALT_CMD_HALT_IMMEDIATELY,
+					       csid->base + CSID_RDI_CTRL(i));
+				writel(0, csid->base + CSID_RDI_CFG0(i));
 				continue;
 			}
 
@@ -501,17 +515,19 @@ static void csid_subdev_init(struct csid_device *csid)
 	csid->testgen.nmodes = CSID_PAYLOAD_MODE_NUM_SUPPORTED_GEN2;
 }
 
-u64 camss_csid_gen2_ipp_sof_ns(const struct csid_device *csid)
+u64 camss_csid_gen2_sof_ns(const struct csid_device *csid, u8 port)
 {
-	u32 high = readl_relaxed(csid->base + CSID_IPP_SOF_TIME_HI);
-	u32 low = readl_relaxed(csid->base + CSID_IPP_SOF_TIME_LO);
+	void __iomem *base = csid->base +
+		(csid->res->has_ipp && port == MSM_CSID_IPP ? CSID_IPP_CFG0 : CSID_RDI_CFG0(port));
+	u32 high = readl_relaxed(base + CSID_SOF_TIME_HI);
+	u32 low = readl_relaxed(base + CSID_SOF_TIME_LO);
 	u64 ticks;
 
-	if (high != readl_relaxed(csid->base + CSID_IPP_SOF_TIME_HI))
+	if (high != readl_relaxed(base + CSID_SOF_TIME_HI))
 		return 0;
 	ticks = (u64)high << 32 | low;
 
-	/* The CSID latches the 19.2 MHz QTimer at the IPP start of frame. */
+	/* The CSID latches the 19.2 MHz QTimer at the start of frame. */
 	return mul_u64_u32_div(ticks, 10000, 192);
 }
 

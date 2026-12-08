@@ -152,6 +152,7 @@ struct vfe_line {
 	struct v4l2_rect crop;
 	struct camss_video video_out;
 	struct camss_camx_ife *camx_ife;
+	u32 camx_rdi_payload;
 	enum vfe_175_camif_output camif_output;
 	struct vfe_175_plane_layout camif_planes[2];
 	struct vfe_175_ubwc_config camif_ubwc;

@@ -381,7 +381,8 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 			    const struct camx_packet_patch *patches, unsigned int num_patches,
 			   struct camx_ife_config *config)
 {
-	bool processed = ife->out.res_type != CAM_ISP_IFE_OUT_RES_RAW_DUMP;
+	bool raw = ife->out.res_type == CAM_ISP_IFE_OUT_RES_RAW_DUMP;
+	bool processed = !raw && camss_camx_ife_rdi(ife->out.res_type) < 0;
 	struct camx_ife_camif camif = {
 		.crop_width = ife->out.width - 1,
 		.crop_height = ife->out.height - 1,
@@ -440,7 +441,7 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 				u32 address = reg + i * sizeof(u32);
 				u32 value = data[idx++];
 
-				ret = camx_ife_check_reg(&camif, processed, address, value);
+				ret = camx_ife_check_reg(&camif, !raw, address, value);
 				if (ret)
 					return ret;
 				if (iq) {
@@ -490,7 +491,7 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 
 	if (next_patch != num_patches)
 		return -EINVAL;
-	if (!iq && (camif.crop_width != ife->out.width - 1 ||
+	if (raw && (camif.crop_width != ife->out.width - 1 ||
 		    camif.crop_height != ife->out.height - 1))
 		return -EOPNOTSUPP;
 	if (iq && config->type == CAMX_IFE_INIT &&
@@ -507,7 +508,7 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 	    (((ife->downscale_mask & BIT(0)) && !(iq->scale_modules & CAMX_ZOOM_R2PD4_EN)) ||
 	     ((ife->downscale_mask & BIT(1)) && !(iq->scale_modules & CAMX_ZOOM_R2PD16_EN))))
 		return -EOPNOTSUPP;
-	config->flush_halt = camif.flush_halt;
+	config->flush_halt = camif.flush_halt && (raw || processed);
 	config->iq = no_free_ptr(iq);
 
 	return 0;
