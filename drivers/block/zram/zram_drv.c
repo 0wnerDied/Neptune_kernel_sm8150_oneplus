@@ -33,6 +33,7 @@
 #include <linux/cpuhotplug.h>
 #include <linux/part_stat.h>
 #include <linux/kernel_read_file.h>
+#include <linux/of.h>
 #include <linux/rcupdate.h>
 
 #include "zram_drv.h"
@@ -3060,6 +3061,7 @@ static int zram_add(void)
 		.features			= BLK_FEAT_STABLE_WRITES |
 						  BLK_FEAT_SYNCHRONOUS,
 	};
+	const char *disk_prefix = "zram";
 	struct zram *zram;
 	int ret, device_id;
 
@@ -3093,7 +3095,11 @@ static int zram_add(void)
 	zram->disk->flags |= GENHD_FL_NO_PART;
 	zram->disk->fops = &zram_devops;
 	zram->disk->private_data = zram;
-	snprintf(zram->disk->disk_name, 16, "zram%d", device_id);
+	if (IS_ENABLED(CONFIG_ZRAM_GUACAMOLE_VBSWAP) && !device_id &&
+	    of_machine_is_compatible("oneplus,guacamole"))
+		disk_prefix = "vbswap";
+	snprintf(zram->disk->disk_name, sizeof(zram->disk->disk_name), "%s%d",
+		 disk_prefix, device_id);
 	zram_comp_params_reset(zram);
 	comp_algorithm_set(zram, ZRAM_PRIMARY_COMP, default_compressor);
 
