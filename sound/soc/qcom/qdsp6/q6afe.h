@@ -277,12 +277,12 @@ int q6afe_set_nxp_speaker_re25(struct q6afe_port *port, bool instance_id_support
 int q6afe_set_quat_vi_feedback(struct device *dev, bool enable, bool instance_id_supported);
 
 #if IS_REACHABLE(CONFIG_SND_SOC_QDSP6_AFE)
-bool q6afe_nxp_speaker_ready(struct device *dev);
+int q6afe_check_quat_rx(struct device *dev, bool receiver);
 int q6afe_nxp_speaker_mute(struct device *dev);
 #else
-static inline bool q6afe_nxp_speaker_ready(struct device *dev)
+static inline int q6afe_check_quat_rx(struct device *dev, bool receiver)
 {
-	return false;
+	return -ENODEV;
 }
 static inline int q6afe_nxp_speaker_mute(struct device *dev)
 {
