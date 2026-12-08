@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/oneplus,guacamole-camera-popup.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: OnePlus 7 Pro pop-up camera motor
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  The OnePlus 7 Pro uses a DRV8834 stepper driver with a PWM step clock,
+  a switched boost converter and two Hall sensors for position feedback.
+
+properties:
+  compatible:
+    const: oneplus,guacamole-camera-popup
+
+  boost-gpios:
+    description: Active-high motor boost converter enable.
+    maxItems: 1
+
+  direction-gpios:
+    description: Direction input, with the active state selecting extension.
+    maxItems: 1
+
+  mode1-gpios:
+    description: Active-high driver M1 microstep selection input.
+    maxItems: 1
+
+  sleep-gpios:
+    description: Active-low driver nSLEEP input, asserted to disable the bridges.
+    maxItems: 1
+
+  pwms:
+    description: Pulse source for the motor driver's STEP input.
+    maxItems: 1
+
+  pwm-names:
+    const: step
+
+  pinctrl-names:
+    items:
+      - const: default
+      - const: step
+
+  pinctrl-0:
+    description: Drive STEP low and leave M0 in the high-impedance state.
+
+  pinctrl-1:
+    description: Route STEP to the PWM output and leave M0 in high impedance.
+
+  io-channels:
+    items:
+      - description: Hall sensor at the extended end of travel.
+      - description: Hall sensor at the retracted end of travel.
+
+  io-channel-names:
+    items:
+      - const: hall-up
+      - const: hall-down
+
+  interrupts:
+    description: Free-fall detector interrupt.
+    maxItems: 1
+
+required:
+  - compatible
+  - boost-gpios
+  - direction-gpios
+  - mode1-gpios
+  - sleep-gpios
+  - pwms
+  - pwm-names
+  - pinctrl-names
+  - pinctrl-0
+  - pinctrl-1
+  - io-channels
+  - io-channel-names
+  - interrupts
+
+additionalProperties: false
+...
