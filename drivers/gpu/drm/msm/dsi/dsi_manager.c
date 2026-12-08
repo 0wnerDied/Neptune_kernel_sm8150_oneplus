@@ -4,9 +4,11 @@
  */
 
 #include <linux/of.h>
+#include <linux/slab.h>
 
 #include <drm/drm_bridge_connector.h>
 #include <drm/drm_managed.h>
+#include <drm/drm_print.h>
 #include <drm/drm_property.h>
 
 #include "msm_kms.h"
@@ -469,18 +471,12 @@ static void dsi_mgr_put_connector_capabilities(struct drm_device *dev, void *dat
 static int dsi_mgr_attach_panel_capabilities(struct msm_dsi *msm_dsi,
 					     struct drm_connector *connector)
 {
-	struct drm_bridge *panel_bridge = msm_dsi->next_bridge;
 	struct drm_device *dev = connector->dev;
 	struct drm_property_blob *blob;
 	struct drm_property *property;
 	char info[128];
 	const char *mode;
 	int len, ret;
-
-	if (!of_machine_is_compatible("oneplus,guacamole") || msm_dsi->id != DSI_0 ||
-	    !panel_bridge || !drm_bridge_is_panel(panel_bridge) ||
-	    !of_device_is_compatible(panel_bridge->of_node, "samsung,oneplus-dsc"))
-		return 0;
 
 	/* The Android composer reads the primary display role from this blob. */
 	mode = msm_dsi_host_get_mode_flags(msm_dsi->host) & MIPI_DSI_MODE_VIDEO ?
@@ -507,11 +503,95 @@ static int dsi_mgr_attach_panel_capabilities(struct msm_dsi *msm_dsi,
 	return 0;
 }
 
+struct dsi_panel_topology {
+	struct drm_property *property;
+	struct drm_property_blob *blob;
+};
+
+static void dsi_mgr_put_panel_topology(struct drm_device *dev, void *data)
+{
+	struct dsi_panel_topology *topology = data;
+
+	drm_property_blob_put(topology->blob);
+}
+
+static void dsi_mgr_update_panel_topology(struct drm_connector *connector,
+					  void *data)
+{
+	static const char format[] = "mode_name=%s\n"
+				     "topology=sde_dualpipe_dscmerge\n";
+	struct dsi_panel_topology *topology = data;
+	struct drm_device *dev = connector->dev;
+	struct list_head *modes = &connector->modes;
+	const struct drm_display_mode *mode;
+	size_t size, len = 0;
+	char *info = NULL;
+	int ret = 0;
+
+	/*
+	 * SM8150 drives this panel through two layer mixers, two DSC
+	 * encoders and one DSI link. The Android composer associates each
+	 * topology entry with the corresponding mode in the probed list.
+	 */
+	if (!list_empty(modes)) {
+		size = array_size(list_count_nodes(modes),
+				  sizeof(format) + DRM_DISPLAY_MODE_LEN);
+		info = kmalloc(size, GFP_KERNEL);
+		if (info)
+			list_for_each_entry(mode, modes, head)
+				len += scnprintf(info + len, size - len, format,
+						 mode->name);
+	}
+
+	drm_modeset_lock(&dev->mode_config.connection_mutex, NULL);
+	if (!topology->blob || topology->blob->length != len ||
+	    memcmp(topology->blob->data, info, len))
+		ret = drm_property_replace_global_blob(dev, &topology->blob, len,
+						       info, &connector->base,
+						       topology->property);
+	if (ret) {
+		drm_dbg_kms(dev, "could not publish panel topology: %d\n", ret);
+		drm_property_replace_global_blob(dev, &topology->blob, 0, NULL,
+						 &connector->base, topology->property);
+	}
+	drm_modeset_unlock(&dev->mode_config.connection_mutex);
+	kfree(info);
+}
+
+static int dsi_mgr_attach_panel_topology(struct drm_connector *connector)
+{
+	struct drm_device *dev = connector->dev;
+	struct dsi_panel_topology *topology;
+	int ret;
+
+	topology = drmm_kzalloc(dev, sizeof(*topology), GFP_KERNEL);
+	if (!topology)
+		return -ENOMEM;
+
+	topology->property = drm_property_create(dev,
+						 DRM_MODE_PROP_BLOB |
+						 DRM_MODE_PROP_IMMUTABLE,
+						 "mode_properties", 0);
+	if (!topology->property)
+		return -ENOMEM;
+
+	ret = drmm_add_action_or_reset(dev, dsi_mgr_put_panel_topology, topology);
+	if (ret)
+		return ret;
+
+	drm_object_attach_property(&connector->base, topology->property, 0);
+	drm_bridge_connector_set_mode_probe(connector, dsi_mgr_update_panel_topology,
+					    topology);
+
+	return 0;
+}
+
 /* initialize bridge */
 int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 				   struct drm_encoder *encoder)
 {
 	struct drm_device *dev = msm_dsi->dev;
+	struct drm_bridge *panel_bridge = msm_dsi->next_bridge;
 	struct drm_bridge *bridge;
 	struct dsi_bridge *dsi_bridge;
 	struct drm_connector *connector;
@@ -540,7 +620,16 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 		return PTR_ERR(connector);
 	}
 
-	return dsi_mgr_attach_panel_capabilities(msm_dsi, connector);
+	if (!of_machine_is_compatible("oneplus,guacamole") || msm_dsi->id != DSI_0 ||
+	    !panel_bridge || !drm_bridge_is_panel(panel_bridge) ||
+	    !of_device_is_compatible(panel_bridge->of_node, "samsung,oneplus-dsc"))
+		return 0;
+
+	ret = dsi_mgr_attach_panel_capabilities(msm_dsi, connector);
+	if (ret || !msm_dsi_get_dsc_config(msm_dsi) || msm_dsi_is_bonded_dsi(msm_dsi))
+		return ret;
+
+	return dsi_mgr_attach_panel_topology(connector);
 }
 
 int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)

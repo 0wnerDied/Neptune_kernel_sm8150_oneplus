@@ -12,5 +12,9 @@ struct drm_encoder;
 
 struct drm_connector *drm_bridge_connector_init(struct drm_device *drm,
 						struct drm_encoder *encoder);
+void drm_bridge_connector_set_mode_probe(struct drm_connector *connector,
+					 void (*mode_probe)(struct drm_connector *connector,
+							    void *data),
+					 void *data);
 
 #endif /* __DRM_BRIDGE_CONNECTOR_H__ */
