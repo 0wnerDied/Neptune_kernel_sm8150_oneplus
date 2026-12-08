@@ -235,10 +235,9 @@
 	clock-frequency = <100000>;
 	status = "okay";
 
-	fuel-gauge@55 {
+	fuel_gauge: fuel-gauge@55 {
 		compatible = "ti,bq27541";
 		reg = <0x55>;
-		label = "battery";
 	};
 };
 
@@ -296,6 +295,7 @@
 		guacamole_charger: charger@1000 {
 			compatible = "qcom,pm8150b-charger";
 			reg = <0x1000>;
+			qcom,fuel-gauge = <&fuel_gauge>;
 			interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
 				     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>;
 			interrupt-names = "usb-plugin", "usbin-icl-change";
