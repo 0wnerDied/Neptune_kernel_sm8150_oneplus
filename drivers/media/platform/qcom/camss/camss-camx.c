@@ -2,6 +2,7 @@
 /* Qualcomm SM8150 CamX request manager ABI. */
 
 #include <linux/bitfield.h>
+#include <linux/bitmap.h>
 #include <linux/compat.h>
 #include <linux/iommu.h>
 #include <linux/module.h>
@@ -22,45 +23,112 @@
 #include "camss-camx-priv.h"
 
 #define CAM_CRM_MAX_EVENTS	30
-#define CAM_CRM_MAX_HANDLES	128
+#define CAM_CRM_MAX_HANDLES	CAM_REQ_MGR_MAX_DEVICES
+#define CAM_CRM_MAX_LINKS	4
 #define CAM_CRM_HANDLE_SLOT	GENMASK(7, 0)
 #define CAM_CRM_HANDLE_TYPE	GENMASK(11, 8)
 #define CAM_CRM_HANDLE_RANDOM	16
 
-s32 camss_camx_handle_alloc(struct camss_camx_file *ctx,
-			    enum camss_camx_handle_type type)
+struct camss_camx_link;
+
+struct camss_camx_handle {
+	struct camss_camx_link *link;
+	enum camss_camx_handle_type type;
+	s32 id;
+	s32 session;
+};
+
+struct camss_camx_link {
+	struct camss_camx_handle handle;
+	unsigned int num_devices;
+	struct camss_camx_handle *devices[];
+};
+
+static_assert(sizeof(struct cam_req_mgr_link_info) == 524);
+static_assert(sizeof(struct cam_req_mgr_unlink_info) == 8);
+
+static s32 camss_camx_add_handle(struct camss_camx_file *ctx,
+				 struct camss_camx_handle *entry)
 {
+	/* The legacy ABI encodes link handles as device handles. */
+	enum camss_camx_handle_type type = entry->type == CAMX_LINK_HANDLE ?
+					 CAMX_DEVICE_HANDLE : entry->type;
 	u32 handle = FIELD_PREP(CAM_CRM_HANDLE_TYPE, type) |
 		     (u32)get_random_u8() << CAM_CRM_HANDLE_RANDOM;
 	u32 slot;
 	int ret;
 
-	ret = xa_alloc_cyclic(&ctx->handles, &slot, xa_mk_value(handle),
+	ret = xa_alloc_cyclic(&ctx->handles, &slot, entry,
 			      XA_LIMIT(0, CAM_CRM_MAX_HANDLES - 1),
 			      &ctx->next_slot, GFP_KERNEL_ACCOUNT);
 	if (ret < 0)
 		return ret == -EBUSY ? -ENOSPC : ret;
 
-	return handle | slot;
+	entry->id = handle | slot;
+	return entry->id;
+}
+
+s32 camss_camx_handle_alloc(struct camss_camx_file *ctx,
+			    enum camss_camx_handle_type type, s32 session)
+{
+	struct camss_camx_handle *entry;
+	s32 id;
+
+	entry = kzalloc_obj(*entry, GFP_KERNEL_ACCOUNT);
+	if (!entry)
+		return -ENOMEM;
+	entry->type = type;
+	entry->session = session;
+	id = camss_camx_add_handle(ctx, entry);
+	if (id < 0)
+		kfree(entry);
+
+	return id;
+}
+
+static struct camss_camx_handle *camss_camx_find_handle(struct camss_camx_file *ctx,
+							s32 handle)
+{
+	struct camss_camx_handle *entry = xa_load(&ctx->handles, handle & CAM_CRM_HANDLE_SLOT);
+
+	return entry && entry->id == handle ? entry : NULL;
 }
 
 bool camss_camx_handle_is_live(struct camss_camx_file *ctx, s32 handle,
 			       enum camss_camx_handle_type type)
 {
-	u32 slot = handle & CAM_CRM_HANDLE_SLOT;
-	u32 value = (u32)handle & ~CAM_CRM_HANDLE_SLOT;
+	struct camss_camx_handle *entry = camss_camx_find_handle(ctx, handle);
 
-	return FIELD_GET(CAM_CRM_HANDLE_TYPE, value) == type &&
-	       xa_load(&ctx->handles, slot) == xa_mk_value(value);
+	return entry && entry->type == type;
+}
+
+static void camss_camx_drop_link(struct camss_camx_file *ctx,
+				 struct camss_camx_link *link)
+{
+	unsigned int i;
+
+	for (i = 0; i < link->num_devices; i++)
+		link->devices[i]->link = NULL;
+	xa_erase(&ctx->handles, link->handle.id & CAM_CRM_HANDLE_SLOT);
+	kfree(link);
 }
 
 void camss_camx_handle_drop(struct camss_camx_file *ctx, s32 handle)
 {
-	xa_erase(&ctx->handles, handle & CAM_CRM_HANDLE_SLOT);
+	struct camss_camx_handle *entry = camss_camx_find_handle(ctx, handle);
+
+	if (!entry)
+		return;
+	if (entry->type == CAMX_LINK_HANDLE) {
+		camss_camx_drop_link(ctx, container_of(entry, struct camss_camx_link, handle));
+		return;
+	}
+	if (entry->link)
+		camss_camx_drop_link(ctx, entry->link);
+	kfree(xa_erase(&ctx->handles, handle & CAM_CRM_HANDLE_SLOT));
 }
 
-static int camss_camx_session(struct camss_camx *camx,
-			      struct camss_camx_file *ctx,
+static int camss_camx_session(struct camss_camx_file *ctx,
 			      const struct cam_control *ctl)
 {
 	void __user *arg = u64_to_user_ptr(ctl->handle);
@@ -73,19 +141,19 @@ static int camss_camx_session(struct camss_camx *camx,
 		return -EFAULT;
 
 	if (ctl->op_code == CAM_REQ_MGR_DESTROY_SESSION) {
+		struct camss_camx_handle *entry;
+		unsigned long slot;
+
 		if (!camss_camx_handle_is_live(ctx, info.session_hdl, CAMX_SESSION_HANDLE))
 			return -ENOENT;
-		if (camx->ife.session == info.session_hdl ||
-		    camss_camx_flash_session_busy(camx, info.session_hdl) ||
-		    camss_camx_csiphy_session_busy(camx, info.session_hdl) ||
-		    camss_camx_ois_session_busy(camx, info.session_hdl) ||
-		    camss_camx_sensor_session_busy(camx, info.session_hdl))
-			return -EBUSY;
+		xa_for_each(&ctx->handles, slot, entry)
+			if (entry->session == info.session_hdl)
+				return -EBUSY;
 		camss_camx_handle_drop(ctx, info.session_hdl);
 		return 0;
 	}
 
-	handle = camss_camx_handle_alloc(ctx, CAMX_SESSION_HANDLE);
+	handle = camss_camx_handle_alloc(ctx, CAMX_SESSION_HANDLE, 0);
 	if (handle < 0)
 		return handle;
 
@@ -96,6 +164,98 @@ static int camss_camx_session(struct camss_camx *camx,
 		return -EFAULT;
 	}
 
+	return 0;
+}
+
+static struct camss_camx_link *camss_camx_find_link(struct camss_camx_file *ctx,
+						    s32 session, s32 handle)
+{
+	struct camss_camx_handle *entry = camss_camx_find_handle(ctx, handle);
+
+	if (!entry || entry->type != CAMX_LINK_HANDLE || entry->session != session)
+		return NULL;
+
+	return container_of(entry, struct camss_camx_link, handle);
+}
+
+static int camss_camx_create_link(struct camss_camx_file *ctx, void __user *arg, u32 size)
+{
+	struct cam_req_mgr_link_info __user *user = arg;
+	struct cam_req_mgr_link_info info;
+	struct camss_camx_handle *entry;
+	struct camss_camx_link *link;
+	DECLARE_BITMAP(devices, CAM_CRM_MAX_HANDLES) = {};
+	unsigned int num_links = 0, i;
+	unsigned long slot;
+	int ret;
+
+	if (size != sizeof(info))
+		return -EINVAL;
+	if (copy_from_user(&info, user, sizeof(info)))
+		return -EFAULT;
+	if (!info.num_devices || info.num_devices > ARRAY_SIZE(info.dev_hdls))
+		return -EINVAL;
+	if (!camss_camx_handle_is_live(ctx, info.session_hdl, CAMX_SESSION_HANDLE))
+		return -ENOENT;
+
+	xa_for_each(&ctx->handles, slot, entry)
+		if (entry->type == CAMX_LINK_HANDLE && entry->session == info.session_hdl)
+			num_links++;
+	if (num_links >= CAM_CRM_MAX_LINKS)
+		return -ENOSPC;
+
+	link = kzalloc(struct_size(link, devices, info.num_devices), GFP_KERNEL_ACCOUNT);
+	if (!link)
+		return -ENOMEM;
+	link->handle.type = CAMX_LINK_HANDLE;
+	link->handle.session = info.session_hdl;
+	link->num_devices = info.num_devices;
+
+	for (i = 0; i < info.num_devices; i++) {
+		entry = camss_camx_find_handle(ctx, info.dev_hdls[i]);
+		if (!entry || entry->type != CAMX_DEVICE_HANDLE ||
+		    entry->session != info.session_hdl) {
+			ret = -ENOENT;
+			goto free_link;
+		}
+		if (entry->link || __test_and_set_bit(entry->id & CAM_CRM_HANDLE_SLOT, devices)) {
+			ret = -EBUSY;
+			goto free_link;
+		}
+		link->devices[i] = entry;
+	}
+
+	ret = camss_camx_add_handle(ctx, &link->handle);
+	if (ret < 0)
+		goto free_link;
+	for (i = 0; i < link->num_devices; i++)
+		link->devices[i]->link = link;
+	if (put_user(ret, &user->link_hdl)) {
+		camss_camx_drop_link(ctx, link);
+		return -EFAULT;
+	}
+
+	return 0;
+
+free_link:
+	kfree(link);
+	return ret;
+}
+
+static int camss_camx_unlink(struct camss_camx_file *ctx, void __user *arg, u32 size)
+{
+	struct cam_req_mgr_unlink_info info;
+	struct camss_camx_link *link;
+
+	if (size != sizeof(info))
+		return -EINVAL;
+	if (copy_from_user(&info, arg, sizeof(info)))
+		return -EFAULT;
+	link = camss_camx_find_link(ctx, info.session_hdl, info.link_hdl);
+	if (!link)
+		return -ENOENT;
+
+	camss_camx_drop_link(ctx, link);
 	return 0;
 }
 
@@ -153,6 +313,8 @@ static int camss_camx_release(struct file *file)
 	struct camss_camx *camx = video_drvdata(file);
 	struct v4l2_fh *fh = file_to_v4l2_fh(file);
 	struct camss_camx_file *ctx = container_of(fh, typeof(*ctx), fh);
+	struct camss_camx_handle *entry;
+	unsigned long slot;
 
 	mutex_lock(&camx->lock);
 	camss_camx_ife_release(camx);
@@ -160,6 +322,8 @@ static int camss_camx_release(struct file *file)
 	camss_camx_ois_release(camx);
 	camss_camx_sensors_release(camx);
 	camss_camx_csiphy_release_all(camx);
+	xa_for_each(&ctx->handles, slot, entry)
+		camss_camx_handle_drop(ctx, entry->id);
 	if (ctx->mem)
 		cam_crm_mem_close(ctx->mem);
 	camx->owner = NULL;
@@ -196,7 +360,11 @@ static long camss_camx_ioctl(struct file *file, unsigned int cmd,
 		ret = -ENODEV;
 	} else if (ctl.op_code == CAM_REQ_MGR_CREATE_SESSION ||
 		   ctl.op_code == CAM_REQ_MGR_DESTROY_SESSION) {
-		ret = camss_camx_session(camx, ctx, &ctl);
+		ret = camss_camx_session(ctx, &ctl);
+	} else if (ctl.op_code == CAM_REQ_MGR_LINK || ctl.op_code == CAM_REQ_MGR_LINK_V2) {
+		ret = camss_camx_create_link(ctx, u64_to_user_ptr(ctl.handle), ctl.size);
+	} else if (ctl.op_code == CAM_REQ_MGR_UNLINK) {
+		ret = camss_camx_unlink(ctx, u64_to_user_ptr(ctl.handle), ctl.size);
 	} else {
 		ret = cam_crm_mem_ioctl(ctx->mem, &ctl);
 		if (ret == -ENOIOCTLCMD)

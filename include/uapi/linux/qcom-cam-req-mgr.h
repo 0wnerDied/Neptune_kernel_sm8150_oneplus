@@ -30,10 +30,15 @@ struct cam_control {
 #define CAM_RELEASE_DEV			0x106
 #define CAM_REQ_MGR_CREATE_SESSION	0x10b
 #define CAM_REQ_MGR_DESTROY_SESSION	0x10c
+#define CAM_REQ_MGR_LINK		0x10d
+#define CAM_REQ_MGR_UNLINK		0x10e
 #define CAM_REQ_MGR_ALLOC_BUF		0x112
 #define CAM_REQ_MGR_MAP_BUF		0x113
 #define CAM_REQ_MGR_RELEASE_BUF		0x114
 #define CAM_REQ_MGR_CACHE_OPS		0x115
+#define CAM_REQ_MGR_LINK_V2		0x117
+
+#define CAM_REQ_MGR_MAX_DEVICES		128
 
 #define V4L_EVENT_CAM_REQ_MGR_EVENT	(V4L2_EVENT_PRIVATE_START + 0)
 #define V4L_EVENT_CAM_REQ_MGR_SOF	0
@@ -105,6 +110,19 @@ struct cam_isp_query_cap_cmd {
 struct cam_req_mgr_session_info {
 	__s32 session_hdl;
 	__s32 reserved;
+};
+
+/* Both legacy link versions have this layout on SM8150. */
+struct cam_req_mgr_link_info {
+	__s32 session_hdl;
+	__u32 num_devices;
+	__s32 dev_hdls[CAM_REQ_MGR_MAX_DEVICES];
+	__s32 link_hdl;
+};
+
+struct cam_req_mgr_unlink_info {
+	__s32 session_hdl;
+	__s32 link_hdl;
 };
 
 struct cam_release_dev_cmd {

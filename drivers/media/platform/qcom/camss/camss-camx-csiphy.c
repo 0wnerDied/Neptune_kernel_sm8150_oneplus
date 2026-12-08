@@ -59,7 +59,7 @@ static int camx_csiphy_acquire(struct camss_camx_csiphy *csiphy, struct file *fi
 	if (params.combo_mode)
 		return -EOPNOTSUPP;
 
-	handle = camss_camx_handle_alloc(owner, CAMX_DEVICE_HANDLE);
+	handle = camss_camx_handle_alloc(owner, CAMX_DEVICE_HANDLE, cmd.session_handle);
 	if (handle < 0)
 		return handle;
 	cmd.device_handle = handle;
@@ -284,19 +284,6 @@ void camss_camx_csiphy_release_all(struct camss_camx *camx)
 	lockdep_assert_held(&camx->lock);
 	for (i = 0; i < camx->num_csiphys; i++)
 		camx_csiphy_drop_lease(&camx->csiphys[i]);
-}
-
-bool camss_camx_csiphy_session_busy(struct camss_camx *camx, s32 session)
-{
-	unsigned int i;
-
-	lockdep_assert_held(&camx->lock);
-	for (i = 0; i < camx->num_csiphys; i++) {
-		if (camx->csiphys[i].session == session)
-			return true;
-	}
-
-	return false;
 }
 
 static long camx_csiphy_ioctl(struct file *file, unsigned int cmd, unsigned long arg)

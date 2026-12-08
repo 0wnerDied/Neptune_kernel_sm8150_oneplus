@@ -352,7 +352,7 @@ static int camx_sensor_acquire(struct camss_camx_sensor *sensor,
 	if (sensor->lease)
 		return -EBUSY;
 
-	handle = camss_camx_handle_alloc(owner, CAMX_DEVICE_HANDLE);
+	handle = camss_camx_handle_alloc(owner, CAMX_DEVICE_HANDLE, acquire.session_handle);
 	if (handle < 0)
 		return handle;
 	ret = sensor->type->acquire(sensor->sd);
@@ -400,21 +400,6 @@ void camss_camx_sensors_release(struct camss_camx *camx)
 	for (i = 0; i < ARRAY_SIZE(camx->sensors); i++)
 		if (camx->sensors[i])
 			camx_sensor_drop_lease(camx->sensors[i]);
-}
-
-bool camss_camx_sensor_session_busy(struct camss_camx *camx, s32 session_handle)
-{
-	unsigned int i;
-
-	lockdep_assert_held(&camx->lock);
-	for (i = 0; i < ARRAY_SIZE(camx->sensors); i++) {
-		struct camss_camx_sensor *sensor = camx->sensors[i];
-
-		if (sensor && sensor->lease && sensor->lease->session == session_handle)
-			return true;
-	}
-
-	return false;
 }
 
 struct v4l2_subdev *camss_camx_sensor_for_session(struct camss_camx *camx,

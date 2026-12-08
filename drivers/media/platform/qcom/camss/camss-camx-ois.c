@@ -217,7 +217,7 @@ static int camx_ois_acquire(struct camss_camx_ois *ois, struct camx_ois_file *ct
 	if (ois->lease)
 		return -EBUSY;
 
-	handle = camss_camx_handle_alloc(owner, CAMX_DEVICE_HANDLE);
+	handle = camss_camx_handle_alloc(owner, CAMX_DEVICE_HANDLE, acquire.session_handle);
 	if (handle < 0)
 		return handle;
 	acquire.device_handle = handle;
@@ -292,12 +292,6 @@ void camss_camx_ois_release(struct camss_camx *camx)
 	lockdep_assert_held(&camx->lock);
 	if (camx->ois)
 		camx_ois_drop_lease(camx->ois);
-}
-
-bool camss_camx_ois_session_busy(struct camss_camx *camx, s32 session)
-{
-	lockdep_assert_held(&camx->lock);
-	return camx->ois && camx->ois->lease && camx->ois->lease->session == session;
 }
 
 static int camx_ois_open(struct file *file)

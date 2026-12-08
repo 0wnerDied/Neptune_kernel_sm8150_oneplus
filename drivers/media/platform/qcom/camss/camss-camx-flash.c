@@ -133,7 +133,7 @@ static int camx_flash_acquire(struct camss_camx *camx, struct camx_flash_file *c
 	if (flash->leases[slot] || (flash->session && flash->session != acquire.session_handle))
 		return -EBUSY;
 
-	handle = camss_camx_handle_alloc(camx->owner, CAMX_DEVICE_HANDLE);
+	handle = camss_camx_handle_alloc(camx->owner, CAMX_DEVICE_HANDLE, acquire.session_handle);
 	if (handle < 0)
 		return handle;
 	if (!flash->session) {
@@ -215,14 +215,6 @@ void camss_camx_flash_release(struct camss_camx *camx)
 	for (i = 0; i < ARRAY_SIZE(flash->leases); i++)
 		if (flash->leases[i])
 			camx_flash_close_slot(camx, i);
-}
-
-bool camss_camx_flash_session_busy(struct camss_camx *camx, s32 handle)
-{
-	struct camss_camx_flash *flash = camx->flash;
-
-	lockdep_assert_held(&camx->lock);
-	return flash && flash->session == handle;
 }
 
 static int camx_flash_request(struct camss_camx *camx, struct camx_flash_file *ctx,
