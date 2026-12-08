@@ -51,6 +51,29 @@
 	status = "okay";
 };
 
+&mdss_dp {
+	status = "okay";
+};
+
+&mdss_dp_out {
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
+};
+
+&pm8150b_typec {
+	connector {
+		altmodes {
+			displayport {
+				svid = /bits/ 16 <0xff01>;
+				vdo = <0x00001c46>;
+			};
+		};
+	};
+};
+
+&usb_1_qmpphy {
+	mode-switch;
+};
+
 &soc {
 	bt_bam: dma-controller@17204000 {
 		compatible = "qcom,bam-v1.7.4", "qcom,bam-v1.7.0";
