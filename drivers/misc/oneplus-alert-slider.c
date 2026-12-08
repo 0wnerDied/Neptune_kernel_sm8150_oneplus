@@ -31,7 +31,17 @@ struct oneplus_slider {
 	struct delayed_work work;
 	int irqs[SLIDER_NUM_CONTACTS];
 	unsigned long reported;
+	bool initial_pending;
+	bool wake_armed;
 };
+
+static void oneplus_slider_debounce(struct oneplus_slider *slider)
+{
+	/* An early edge must not advance the initial Android report. */
+	if (!READ_ONCE(slider->initial_pending))
+		mod_delayed_work(system_freezable_wq, &slider->work,
+				 msecs_to_jiffies(SLIDER_DEBOUNCE_MS));
+}
 
 static void oneplus_slider_sample(struct work_struct *work)
 {
@@ -44,6 +54,7 @@ static void oneplus_slider_sample(struct work_struct *work)
 	unsigned long active = 0;
 	int ret;
 
+	WRITE_ONCE(slider->initial_pending, false);
 	ret = gpiod_get_array_value_cansleep(contacts->ndescs, contacts->desc,
 					     contacts->info, &active);
 	if (ret) {
@@ -72,8 +83,7 @@ static irqreturn_t oneplus_slider_irq(int irq, void *data)
 	struct oneplus_slider *slider = data;
 
 	pm_wakeup_event(slider->dev, 2 * SLIDER_DEBOUNCE_MS);
-	mod_delayed_work(system_percpu_wq, &slider->work,
-			 msecs_to_jiffies(SLIDER_DEBOUNCE_MS));
+	oneplus_slider_debounce(slider);
 	return IRQ_HANDLED;
 }
 
@@ -105,6 +115,7 @@ static int oneplus_slider_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	slider->initial_pending = true;
 	for (i = 0; i < SLIDER_NUM_CONTACTS; i++) {
 		ret = gpiod_to_irq(slider->contacts->desc[i]);
 		if (ret < 0)
@@ -120,7 +131,8 @@ static int oneplus_slider_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, slider);
 	/* Give the Android daemon time to subscribe before the first report. */
-	schedule_delayed_work(&slider->work, SLIDER_INITIAL_DELAY);
+	queue_delayed_work(system_freezable_wq, &slider->work,
+			   SLIDER_INITIAL_DELAY);
 	return 0;
 }
 
@@ -140,6 +152,7 @@ static int oneplus_slider_suspend(struct device *dev)
 			return ret;
 		}
 	}
+	slider->wake_armed = true;
 
 	return 0;
 }
@@ -149,12 +162,13 @@ static int oneplus_slider_resume(struct device *dev)
 	struct oneplus_slider *slider = dev_get_drvdata(dev);
 	int i;
 
-	if (device_may_wakeup(dev))
+	if (slider->wake_armed) {
 		for (i = 0; i < SLIDER_NUM_CONTACTS; i++)
 			disable_irq_wake(slider->irqs[i]);
+		slider->wake_armed = false;
+	}
 
-	mod_delayed_work(system_percpu_wq, &slider->work,
-			 msecs_to_jiffies(SLIDER_DEBOUNCE_MS));
+	oneplus_slider_debounce(slider);
 	return 0;
 }
 
