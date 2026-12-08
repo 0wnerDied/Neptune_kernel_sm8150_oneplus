@@ -154,10 +154,6 @@ static int a6xx_counter_inline_enable(struct adreno_device *adreno_dev,
 	if (!(KGSL_DEVICE(adreno_dev)->state == KGSL_STATE_ACTIVE))
 		return a6xx_counter_enable(adreno_dev, group, counter, countable);
 
-	if (adreno_dev->hwsched_enabled)
-		return a6xx_hwsched_counter_inline_enable(adreno_dev, group,
-			counter, countable);
-
 	return a6xx_swsched_counter_inline_enable(adreno_dev, group,
 			counter, countable);
 }
