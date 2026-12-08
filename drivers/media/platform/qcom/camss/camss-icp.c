@@ -11,6 +11,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/elf.h>
 #include <linux/firmware.h>
+#include <linux/genalloc.h>
 #include <linux/interconnect.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
@@ -50,6 +51,7 @@ struct camss_icp {
 	struct icc_bulk_data paths[2];
 	struct reset_control *reset;
 	struct iommu_domain *domain;
+	struct gen_pool *shared;
 	struct resource fw_region;
 	void __iomem *fw_image;
 	const char *fw_name;
@@ -101,6 +103,11 @@ struct camss_icp *camss_icp_get(struct device *consumer)
 struct device *camss_icp_dma_device(struct camss_icp *icp)
 {
 	return icp ? icp->dev : NULL;
+}
+
+struct gen_pool *camss_icp_shared_pool(struct camss_icp *icp)
+{
+	return icp ? icp->shared : NULL;
 }
 
 static int camss_icp_load_elf(const struct firmware *fw, void __iomem *image,
@@ -454,6 +461,16 @@ static int camss_icp_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -ENODEV, "translated IOMMU domain required\n");
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+
+	/* Keep userspace buffers clear of the HFI queues and secondary heap. */
+	icp->shared = devm_gen_pool_create(dev, PAGE_SHIFT, dev_to_node(dev), NULL);
+	if (IS_ERR(icp->shared))
+		return PTR_ERR(icp->shared);
+
+	ret = gen_pool_add(icp->shared, ICP_HFI_SHARED_IOVA,
+			   ICP_HFI_REGION_IOVA - ICP_HFI_SHARED_IOVA, dev_to_node(dev));
 	if (ret)
 		return ret;
 

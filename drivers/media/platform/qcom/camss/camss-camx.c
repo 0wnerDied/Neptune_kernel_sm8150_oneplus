@@ -22,6 +22,7 @@
 #include "../cam-req-mgr-mem.h"
 #include "camss.h"
 #include "camss-camx-priv.h"
+#include "camss-icp.h"
 
 #define CAM_CRM_MAX_EVENTS	30
 #define CAM_CRM_MAX_HANDLES	CAM_REQ_MGR_MAX_DEVICES
@@ -518,9 +519,9 @@ static int camss_camx_open(struct file *file)
 {
 	struct video_device *video = video_devdata(file);
 	struct camss_camx *camx = video_get_drvdata(video);
-	const struct cam_crm_context contexts[] = {
+	struct cam_crm_context contexts[] = {
 		{ .dev = video->dev_parent, .token = CAM_CRM_DMA_TOKEN },
-		{ .dev = camss_camx_icp_dma_dev(camx), .token = CAM_CRM_ICP_DMA_TOKEN },
+		{ .token = CAM_CRM_ICP_DMA_TOKEN },
 	};
 	struct camss_camx_file *ctx;
 	int ret;
@@ -541,6 +542,8 @@ static int camss_camx_open(struct file *file)
 		goto unlock;
 	}
 
+	contexts[1].dev = camss_camx_icp_dma_dev(camx);
+	contexts[1].shared = camss_icp_shared_pool(camx->icp.hw);
 	ctx->mem = cam_crm_mem_open(contexts, contexts[1].dev ? 2 : 1);
 	if (IS_ERR(ctx->mem)) {
 		ret = PTR_ERR(ctx->mem);

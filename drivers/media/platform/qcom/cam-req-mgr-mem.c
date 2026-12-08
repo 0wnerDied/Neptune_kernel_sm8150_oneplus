@@ -6,8 +6,10 @@
 #include <linux/device.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
+#include <linux/dma-map-ops.h>
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
+#include <linux/genalloc.h>
 #include <linux/iommu.h>
 #include <linux/iosys-map.h>
 #include <linux/kref.h>
@@ -29,12 +31,12 @@
 
 #define CAM_MEM_KNOWN_FLAGS	GENMASK(12, 0)
 #define CAM_MEM_UNSUPPORTED	(CAM_MEM_FLAG_PROTECTED_MODE | \
-				 CAM_MEM_FLAG_HW_SHARED_ACCESS | \
 				 CAM_MEM_FLAG_CDSP_OUTPUT)
 
 struct cam_crm_attachment {
 	struct dma_buf_attachment *attach;
 	struct sg_table *sgt;
+	struct gen_pool *shared;
 	dma_addr_t iova;
 	int token;
 };
@@ -109,8 +111,8 @@ cam_crm_mem_open(const struct cam_crm_context *contexts, unsigned int count)
 	xa_init_flags(&mem->buffers, XA_FLAGS_ALLOC1);
 	mem->ncontexts = count;
 	for (i = 0; i < count; i++) {
+		mem->contexts[i] = contexts[i];
 		mem->contexts[i].dev = get_device(contexts[i].dev);
-		mem->contexts[i].token = contexts[i].token;
 	}
 
 	return mem;
@@ -128,6 +130,12 @@ static void cam_crm_mem_free(struct kref *ref)
 		const struct cam_crm_attachment *map = &buffer->attachments[i];
 		struct device *dev = map->attach->dev;
 
+		if (map->shared) {
+			size_t len = buffer->dmabuf->size;
+
+			iommu_unmap(iommu_get_domain_for_dev(dev), map->iova, len);
+			gen_pool_free(map->shared, map->iova, len);
+		}
 		dma_buf_unmap_attachment_unlocked(map->attach, map->sgt,
 						  buffer->direction);
 		dma_buf_detach(buffer->dmabuf, map->attach);
@@ -260,13 +268,41 @@ static enum dma_data_direction cam_crm_direction(u32 flags)
 	return DMA_NONE;
 }
 
-static int cam_crm_attach(struct cam_crm_buffer *buffer, struct device *dev,
-			  int token)
+static int cam_crm_map_shared(struct device *dev, struct gen_pool *pool,
+			      struct sg_table *sgt, size_t len, dma_addr_t *address)
 {
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+	int prot = IOMMU_READ | IOMMU_WRITE | IOMMU_NOEXEC;
+	unsigned long iova;
+	ssize_t mapped;
+
+	iova = gen_pool_alloc(pool, len);
+	if (!iova)
+		return -ENOSPC;
+
+	if (dev_is_dma_coherent(dev))
+		prot |= IOMMU_CACHE;
+
+	mapped = iommu_map_sgtable(domain, iova, sgt, prot);
+	if (mapped == len) {
+		*address = iova;
+		return 0;
+	}
+
+	if (mapped > 0)
+		iommu_unmap(domain, iova, mapped);
+	gen_pool_free(pool, iova, len);
+	return mapped < 0 ? mapped : -EIO;
+}
+
+static int cam_crm_attach(struct cam_crm_buffer *buffer,
+			  const struct cam_crm_context *context, bool shared)
+{
+	struct device *dev = context->dev;
 	struct cam_crm_attachment *map;
 	struct dma_buf_attachment *attach;
 	struct sg_table *sgt;
-	dma_addr_t expected;
+	dma_addr_t expected, iova;
 	size_t covered = 0;
 	struct scatterlist *sg;
 	unsigned int i;
@@ -310,12 +346,22 @@ static int cam_crm_attach(struct cam_crm_buffer *buffer, struct device *dev,
 		goto unmap;
 	}
 
+	iova = sg_dma_address(sgt->sgl);
+	if (shared) {
+		/* Keep the DMA attachment for cache synchronization of the alias. */
+		ret = cam_crm_map_shared(dev, context->shared, sgt,
+					 buffer->dmabuf->size, &iova);
+		if (ret)
+			goto unmap;
+	}
+
 	get_device(dev);
 	map = &buffer->attachments[buffer->nattach++];
 	map->attach = attach;
 	map->sgt = sgt;
-	map->iova = sg_dma_address(sgt->sgl);
-	map->token = token;
+	map->iova = iova;
+	map->shared = shared ? context->shared : NULL;
+	map->token = context->token;
 	return 0;
 
 unmap:
@@ -334,6 +380,7 @@ cam_crm_import(struct cam_crm_memory *mem, struct dma_buf *dmabuf, size_t len,
 	enum dma_data_direction direction = cam_crm_direction(flags);
 	struct cam_crm_buffer *buffer;
 	bool needs_dma = direction != DMA_NONE;
+	bool shared = flags & CAM_MEM_FLAG_HW_SHARED_ACCESS;
 	unsigned int i, j;
 	int ret;
 
@@ -355,6 +402,10 @@ cam_crm_import(struct cam_crm_memory *mem, struct dma_buf *dmabuf, size_t len,
 				return ERR_PTR(-EINVAL);
 	}
 
+	if (shared && (count != 1 || direction != DMA_BIDIRECTIONAL ||
+		       !contexts[0]->shared))
+		return ERR_PTR(-EINVAL);
+
 	buffer = kzalloc_flex(*buffer, attachments, count);
 	if (!buffer)
 		return ERR_PTR(-ENOMEM);
@@ -367,11 +418,12 @@ cam_crm_import(struct cam_crm_memory *mem, struct dma_buf *dmabuf, size_t len,
 	buffer->capacity = count;
 
 	for (i = 0; i < count; i++) {
-		ret = cam_crm_attach(buffer, contexts[i]->dev, tokens[i]);
+		ret = cam_crm_attach(buffer, contexts[i], shared);
 		if (ret)
 			goto free_buffer;
 	}
-	if (flags & CAM_MEM_FLAG_KMD_ACCESS) {
+	/* The A5 configuration also needs a host snapshot on shared allocations. */
+	if (shared || (flags & CAM_MEM_FLAG_KMD_ACCESS)) {
 		ret = dma_buf_vmap_unlocked(dmabuf, &buffer->cpu_map);
 		if (ret)
 			goto free_buffer;
@@ -478,6 +530,8 @@ static int cam_crm_map(struct cam_crm_memory *mem, void __user *arg)
 		return -EINVAL;
 	if (cmd.flags & CAM_MEM_UNSUPPORTED)
 		return -EOPNOTSUPP;
+	if (cmd.flags & CAM_MEM_FLAG_HW_SHARED_ACCESS)
+		return -EINVAL;
 
 	dmabuf = dma_buf_get(cmd.fd);
 	if (IS_ERR(dmabuf))
