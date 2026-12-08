@@ -27,6 +27,7 @@
 #define VIDC_CLKS_NUM_MAX		5
 #define VIDC_VCODEC_CLKS_NUM_MAX	2
 #define VIDC_RESETS_NUM_MAX		4
+#define VIDC_IRIS1_LLCC_SLICES		2
 #define VIDC_MAX_HIER_CODING_LAYER 6
 
 #define VENUS_MAX_FPS			240
@@ -201,6 +202,8 @@ struct venus_format {
  * @iris1_domains: runtime PM references held by the Iris 1 parent
  * @iris1_clocks: enabled Iris 1 clock groups
  * @iris1_hwmode: domains controlled by firmware
+ * @iris1_llcc: system cache slice descriptors
+ * @iris1_llcc_active: system cache slices with an active vote
  * @iris1_irq_enabled: IRQ enabled by runtime PM
  */
 struct venus_core {
@@ -271,6 +274,8 @@ struct venus_core {
 	unsigned int iris1_domains;
 	unsigned int iris1_clocks;
 	unsigned int iris1_hwmode;
+	struct llcc_slice_desc *iris1_llcc[VIDC_IRIS1_LLCC_SLICES];
+	unsigned int iris1_llcc_active;
 	bool iris1_irq_enabled;
 };
 

@@ -12,6 +12,7 @@
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/soc/qcom/llcc-qcom.h>
 #include <linux/types.h>
 #include <media/v4l2-mem2mem.h>
 
@@ -1198,6 +1199,44 @@ static int core_power_v4(struct venus_core *core, int on)
 	return ret;
 }
 
+static void iris1_llcc_disable(struct venus_core *core)
+{
+	int i, ret;
+
+	for (i = ARRAY_SIZE(core->iris1_llcc) - 1; i >= 0; i--) {
+		if (!(core->iris1_llcc_active & BIT(i)))
+			continue;
+		ret = llcc_slice_deactivate(core->iris1_llcc[i]);
+		if (ret)
+			dev_warn(core->dev, "failed to deactivate video cache slice %d: %d\n", i, ret);
+		else
+			core->iris1_llcc_active &= ~BIT(i);
+	}
+}
+
+static int core_get_iris1(struct venus_core *core)
+{
+	static const u32 usecases[] = { LLCC_VIDSC0, LLCC_VIDSC1 };
+	unsigned int i;
+	int ret;
+
+	ret = core_get_v4(core);
+	if (ret || !IS_ENABLED(CONFIG_QCOM_LLCC))
+		return ret;
+
+	for (i = 0; i < ARRAY_SIZE(usecases); i++) {
+		core->iris1_llcc[i] = llcc_slice_getd(usecases[i]);
+		if (IS_ERR(core->iris1_llcc[i])) {
+			ret = PTR_ERR(core->iris1_llcc[i]);
+			while (i--)
+				llcc_slice_putd(core->iris1_llcc[i]);
+			return dev_err_probe(core->dev, ret, "failed to get video cache slices\n");
+		}
+	}
+
+	return 0;
+}
+
 static int iris1_power_off(struct venus_core *core)
 {
 	struct device *dev = core->dev;
@@ -1231,6 +1270,7 @@ static int iris1_power_off(struct venus_core *core)
 	}
 
 	ret = dev_pm_opp_set_rate(dev, 0);
+	iris1_llcc_disable(core);
 	return error ?: ret;
 }
 
@@ -1292,6 +1332,15 @@ static int core_power_iris1(struct venus_core *core, int on)
 		core->iris1_hwmode |= BIT(i);
 	}
 
+	for (i = 0; i < ARRAY_SIZE(core->iris1_llcc); i++) {
+		if (!core->iris1_llcc[i] || core->iris1_llcc_active & BIT(i))
+			continue;
+		ret = llcc_slice_activate(core->iris1_llcc[i]);
+		if (ret)
+			goto err;
+		core->iris1_llcc_active |= BIT(i);
+	}
+
 	return 0;
 
 err:
@@ -1302,8 +1351,13 @@ err:
 
 static void core_put_iris1(struct venus_core *core)
 {
+	unsigned int i;
+
 	if (core->iris1_domains && iris1_power_off(core))
 		dev_err(core->dev, "failed to power down Iris 1\n");
+	iris1_llcc_disable(core);
+	for (i = 0; i < ARRAY_SIZE(core->iris1_llcc); i++)
+		llcc_slice_putd(core->iris1_llcc[i]);
 }
 
 static int coreid_power_iris1(struct venus_inst *inst, int on)
@@ -1448,7 +1502,7 @@ static const struct venus_pm_ops pm_ops_v4 = {
 };
 
 static const struct venus_pm_ops pm_ops_iris1 = {
-	.core_get = core_get_v4,
+	.core_get = core_get_iris1,
 	.core_put = core_put_iris1,
 	.core_power = core_power_iris1,
 	.coreid_power = coreid_power_iris1,

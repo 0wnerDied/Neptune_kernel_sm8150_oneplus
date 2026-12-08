@@ -95,6 +95,20 @@ int pkt_sys_set_resource(struct hfi_sys_set_resource_pkt *pkt, u32 id, u32 size,
 	return 0;
 }
 
+void pkt_sys_set_cache(struct hfi_sys_set_resource_pkt *pkt,
+		       const struct hfi_resource_subcache *slices, u32 num_slices,
+		       void *cookie)
+{
+	struct hfi_resource_syscache *cache = (void *)pkt->resource_data;
+
+	pkt->hdr.size = sizeof(*pkt) + struct_size(cache, slices, num_slices);
+	pkt->hdr.pkt_type = HFI_CMD_SYS_SET_RESOURCE;
+	pkt->resource_handle = hash32_ptr(cookie);
+	pkt->resource_type = HFI_RESOURCE_SYSCACHE;
+	cache->num_slices = num_slices;
+	memcpy(cache->slices, slices, flex_array_size(cache, slices, num_slices));
+}
+
 int pkt_sys_unset_resource(struct hfi_sys_release_resource_pkt *pkt, u32 id,
 			   u32 size, void *cookie)
 {

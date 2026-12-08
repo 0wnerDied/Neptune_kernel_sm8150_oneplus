@@ -259,6 +259,9 @@ void pkt_sys_power_control(struct hfi_sys_set_property_pkt *pkt, u32 enable);
 void pkt_sys_ubwc_config(struct hfi_sys_set_property_pkt *pkt, const struct hfi_ubwc_config *hfi);
 int pkt_sys_set_resource(struct hfi_sys_set_resource_pkt *pkt, u32 id, u32 size,
 			 u32 addr, void *cookie);
+void pkt_sys_set_cache(struct hfi_sys_set_resource_pkt *pkt,
+		       const struct hfi_resource_subcache *slices, u32 num_slices,
+		       void *cookie);
 int pkt_sys_unset_resource(struct hfi_sys_release_resource_pkt *pkt, u32 id,
 			   u32 size, void *cookie);
 void pkt_sys_debug_config(struct hfi_sys_set_property_pkt *pkt, u32 mode,
