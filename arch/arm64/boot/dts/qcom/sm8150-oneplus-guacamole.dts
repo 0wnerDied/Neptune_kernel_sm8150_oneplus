@@ -178,6 +178,14 @@
 	status = "disabled";
 };
 
+&gpi_dma0 {
+	status = "okay";
+};
+
+&gpi_dma1 {
+	status = "okay";
+};
+
 &gpi_dma2 {
 	status = "okay";
 };
@@ -202,6 +210,33 @@
 	};
 
 	fuel_gauge: fuel-gauge@55 {
+&i2c9 {
+	status = "okay";
+
+	nfc: nfc@28 {
+		compatible = "nxp,pn80t";
+		reg = <0x28>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <47 IRQ_TYPE_LEVEL_HIGH>;
+
+		clocks = <&rpmhcc RPMH_LN_BB_CLK3>;
+		vdd-supply = <&vreg_s4a_1p8>;
+
+		irq-gpios = <&tlmm 47 GPIO_ACTIVE_HIGH>;
+		enable-gpios = <&tlmm 41 GPIO_ACTIVE_HIGH>;
+		firmware-gpios = <&tlmm 48 GPIO_ACTIVE_HIGH>;
+		ese-enable-gpios = <&tlmm 49 GPIO_ACTIVE_HIGH>;
+		clock-request-gpios = <&tlmm 113 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-0 = <&nfc_irq_state>, <&nfc_default_state>;
+		pinctrl-1 = <&nfc_irq_state>, <&nfc_sleep_state>;
+		pinctrl-names = "default", "sleep";
+
+		wakeup-source;
+	};
+};
+
 &i2c17 {
 	clock-frequency = <400000>;
 	status = "okay";
@@ -236,12 +271,44 @@
 				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
 				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
 			interrupt-names = "usb-plugin", "usbin-icl-change",
+&qseecom_mem {
+	compatible = "shared-dma-pool";
 					  "chg-state-change", "usbin-src-change";
 };
 
 &pon {
 	qcom,disable-key-s2-reset;
 	qcom,s3-src = "kpdpwr-and-resin";
+};
+
+&qupv3_id_0 {
+	status = "okay";
+};
+
+&qupv3_id_1 {
+	status = "okay";
+};
+
+&qupv3_id_2 {
+	status = "okay";
+};
+
+&spi0 {
+	/delete-property/ reg-names;
+	/delete-property/ spi-max-frequency;
+	status = "okay";
+
+	secure-element@0 {
+		compatible = "nxp,p73";
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		nxp,nfcc = <&nfc>;
+
+	};
+};
+
+	qcom,dma-device = <&audio_dma>;
+};
 	aboard_id0: aboard-id0-state {
 		pins = "gpio1";
 		function = "normal";
@@ -257,6 +324,10 @@
 		output-low;
 	};
 
+
+&q6adm {
+	qcom,dma-device = <&audio_dma>;
+};
 	aboard_id1: aboard-id1-state {
 		pins = "gpio2";
 		function = "normal";
@@ -265,19 +336,21 @@
 		input-enable;
 	};
 
-&qseecom_mem {
-	compatible = "shared-dma-pool";
-};
 
-&qupv3_id_2 {
-	status = "okay";
-};
+&slpi_smp2p {
+	wakeup-source;
 
-	qcom,dma-device = <&audio_dma>;
-};
+	slpi_sleepstate_out: sleepstate-out {
+		qcom,entry-name = "sleepstate";
+		#qcom,smem-state-cells = <1>;
+	};
 
-&q6adm {
-	qcom,dma-device = <&audio_dma>;
+	slpi_sleepstate_in: sleepstate-in {
+		qcom,entry-name = "sleepstate_see";
+		interrupt-controller;
+		#address-cells = <0>;
+		#interrupt-cells = <2>;
+	};
 };
 
 &q6afe {
@@ -324,6 +397,27 @@
 		bias-disable;
 	};
 
+	nfc_default_state: nfc-default-state {
+		pins = "gpio41", "gpio48", "gpio113";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	nfc_irq_state: nfc-irq-state {
+		pins = "gpio47";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	nfc_sleep_state: nfc-sleep-state {
+		pins = "gpio41", "gpio48", "gpio113";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 	touch_irq_state: touch-irq-state {
 		pins = "gpio122";
 		function = "gpio";
@@ -344,16 +438,32 @@
 		function = "gpio";
 		drive-strength = <8>;
 		bias-pull-up;
+&uart2 {
+	pinctrl-0 = <&debug_uart_active>;
+	pinctrl-1 = <&debug_uart_idle>;
+	pinctrl-2 = <&debug_uart_idle>;
+	pinctrl-names = "default", "sleep", "init";
+	status = "okay";
+};
+
 	};
 };
 
+&usb_1_hsphy {
+	qcom,hs-disconnect-bp = <2156>;
+	qcom,squelch-detector-bp = <0>;
+	qcom,hs-amplitude-bp = <650>;
+	qcom,pre-emphasis-duration-bp = <20000>;
+	qcom,pre-emphasis-amplitude-bp = <40000>;
+	qcom,hs-rise-fall-time-bp = <5430>;
+	qcom,hs-crossover-voltage-microvolt = <28000>;
+	qcom,hs-output-impedance-micro-ohms = <0>;
+};
+
+	compatible = "oneplus,guacamole-qmp-usb3-dp-phy",
+		     "qcom,sm8150-qmp-usb3-dp-phy";
 &vreg_l17a_3p0 {
 	regulator-min-microvolt = <3008000>;
-};
-	dai@8 {
-		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
-	};
-
 };
 			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
 			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
@@ -363,6 +473,11 @@
 
 &gpucc {
 	qcom,qmp = <&aoss_qmp>;
+	dai@8 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
+	};
+
+};
 
 &q6routing {
 	#sound-dai-cells = <1>;
@@ -376,14 +491,6 @@
 		};
 	};
 
-};
-
-&uart2 {
-	pinctrl-0 = <&debug_uart_active>;
-	pinctrl-1 = <&debug_uart_idle>;
-	pinctrl-2 = <&debug_uart_idle>;
-	pinctrl-names = "default", "sleep", "init";
-	status = "okay";
 			sound-dai = <&q6routing 0>;
 			sound-dai = <&q6routing 0>;
 			sound-dai = <&q6routing 1>;
@@ -392,35 +499,6 @@
 
 	slim0-hostless-dai-link {
 		link-name = "SLIMBUS_0 Hostless";
-};
-
-&usb_1_hsphy {
-	qcom,hs-disconnect-bp = <2156>;
-	qcom,squelch-detector-bp = <0>;
-	qcom,hs-amplitude-bp = <650>;
-	qcom,pre-emphasis-duration-bp = <20000>;
-	qcom,pre-emphasis-amplitude-bp = <40000>;
-	qcom,hs-rise-fall-time-bp = <5430>;
-	qcom,hs-crossover-voltage-microvolt = <28000>;
-	qcom,hs-output-impedance-micro-ohms = <0>;
-	compatible = "oneplus,guacamole-qmp-usb3-dp-phy",
-		     "qcom,sm8150-qmp-usb3-dp-phy";
-&slpi_smp2p {
-	wakeup-source;
-
-	slpi_sleepstate_out: sleepstate-out {
-		qcom,entry-name = "sleepstate";
-		#qcom,smem-state-cells = <1>;
-	};
-
-	slpi_sleepstate_in: sleepstate-in {
-		qcom,entry-name = "sleepstate_see";
-		interrupt-controller;
-		#address-cells = <0>;
-		#interrupt-cells = <2>;
-	};
-};
-
 
 		cpu {
 			sound-dai = <&q6routing 2>;
