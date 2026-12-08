@@ -223,7 +223,8 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 		return -EINVAL;
 
 	num_ports = hweight32(cfg->port_mask);
-	if (!num_ports || !cfg->chs || num_ports != cfg->ch_count || !cfg->rate)
+	if (!num_ports || !cfg->chs || num_ports != cfg->ch_count || !cfg->rate ||
+	    (unsigned int)cfg->data_format > SLIM_CH_DATA_FMT_PACKED_PDM_AUDIO)
 		return -EINVAL;
 
 	prrate = slim_get_prate_code(cfg->rate);
@@ -264,7 +265,7 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 		port->id = port_id;
 		port->ch.prrate = prrate;
 		port->ch.id = cfg->chs[i];
-		port->ch.data_fmt = SLIM_CH_DATA_FMT_NOT_DEFINED;
+		port->ch.data_fmt = cfg->data_format;
 		port->ch.aux_fmt = SLIM_CH_AUX_FMT_NOT_APPLICABLE;
 		port->ch.state = SLIM_CH_STATE_ALLOCATED;
 

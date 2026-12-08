@@ -117,6 +117,21 @@ struct slim_val_inf {
 #define SLIM_DEVICE_MAX_PORTS		32
 
 /**
+ * enum slim_ch_data_fmt: SLIMbus channel data Type identifiers according to
+ *	Table 60 of SLIMbus Spec 1.01.01
+ * @SLIM_CH_DATA_FMT_NOT_DEFINED: Undefined
+ * @SLIM_CH_DATA_FMT_LPCM_AUDIO: LPCM audio
+ * @SLIM_CH_DATA_FMT_IEC61937_COMP_AUDIO: IEC61937 Compressed audio
+ * @SLIM_CH_DATA_FMT_PACKED_PDM_AUDIO: Packed PDM audio
+ */
+enum slim_ch_data_fmt {
+	SLIM_CH_DATA_FMT_NOT_DEFINED = 0,
+	SLIM_CH_DATA_FMT_LPCM_AUDIO = 1,
+	SLIM_CH_DATA_FMT_IEC61937_COMP_AUDIO = 2,
+	SLIM_CH_DATA_FMT_PACKED_PDM_AUDIO = 3,
+};
+
+/**
  * struct slim_stream_config - SLIMbus stream configuration
  *	Configuring a stream is done at hw_params or prepare call
  *	from audio drivers where they have all the required information
@@ -130,6 +145,7 @@ struct slim_val_inf {
  * @port_mask: port mask of ports to use for this stream
  * @direction: direction of the stream, SNDRV_PCM_STREAM_PLAYBACK
  *	or SNDRV_PCM_STREAM_CAPTURE.
+ * @data_format: Channel data format. The default leaves the format undefined.
  */
 struct slim_stream_config {
 	unsigned int rate;
@@ -140,6 +156,7 @@ struct slim_stream_config {
 	/* Max 32 ports per device */
 	unsigned long port_mask;
 	int direction;
+	enum slim_ch_data_fmt data_format;
 };
 
 /*
