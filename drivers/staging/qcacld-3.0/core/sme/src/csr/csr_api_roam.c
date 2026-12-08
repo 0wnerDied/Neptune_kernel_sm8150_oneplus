@@ -11111,10 +11111,11 @@ void csr_roam_joined_state_msg_processor(struct mac_context *mac, void *msg_buf)
 							(struct qdf_mac_addr *)
 							   pUpperLayerAssocCnf->
 							   bssId, &sessionId);
-		pSession = CSR_GET_SESSION(mac, sessionId);
+		pSession = QDF_IS_STATUS_SUCCESS(status) ?
+			CSR_GET_SESSION(mac, sessionId) : NULL;
 
 		if (!pSession) {
-			sme_err("session %d not found", sessionId);
+			sme_err("Association confirmation has no live BSS session");
 			if (pUpperLayerAssocCnf->ies)
 				qdf_mem_free(pUpperLayerAssocCnf->ies);
 			return;
@@ -11193,10 +11194,9 @@ void csr_roam_joined_state_msg_processor(struct mac_context *mac, void *msg_buf)
 				eCSR_ASSOC_STATE_TYPE_INFRA_CONNECTED;
 			roam_info->fReassocReq =
 				pUpperLayerAssocCnf->reassocReq;
-			status = csr_roam_call_callback(mac, sessionId,
-						       roam_info, 0,
-						       eCSR_ROAM_INFRA_IND,
-					eCSR_ROAM_RESULT_INFRA_ASSOCIATION_CNF);
+			csr_roam_call_callback(mac, sessionId, roam_info, 0,
+					       eCSR_ROAM_INFRA_IND,
+					       eCSR_ROAM_RESULT_INFRA_ASSOCIATION_CNF);
 		}
 		if (pUpperLayerAssocCnf->ies)
 			qdf_mem_free(pUpperLayerAssocCnf->ies);
