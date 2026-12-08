@@ -63,6 +63,11 @@ enum dash_irq_state {
 	DASH_IRQ_PENDING,
 };
 
+struct dash_event {
+	struct file *file;
+	u8 code;
+};
+
 /* SHA-256 of the STM8S MCL image carried by Guacamole Ice-umaru dashd. */
 static const u8 dash_image_digest[SHA256_DIGEST_SIZE] = {
 	0x48, 0x19, 0x5c, 0x4a, 0x2a, 0x4e, 0xd4, 0x60,
@@ -93,7 +98,7 @@ struct oneplus_dash {
 	atomic_t irq_state;
 	ktime_t irq_masked_at;
 	int irq;
-	u8 pending_event;
+	struct dash_event event;
 	bool firmware_seen;
 	bool running;
 	bool removed;
@@ -213,7 +218,7 @@ static void dash_gauge_watchdog(struct work_struct *work)
 	if (time_after_eq(now, dash->gauge_deadline) ||
 	    (dash->input_supply &&
 	     qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent))) {
-		dash->pending_event = 0;
+		dash->event = (struct dash_event){};
 		dash_release_gauge(dash);
 		return;
 	}
@@ -238,6 +243,8 @@ static int dash_release(struct inode *inode, struct file *file)
 	struct oneplus_dash *dash = file->private_data;
 
 	scoped_guard(mutex, &dash->lock) {
+		if (dash->event.file == file)
+			dash->event = (struct dash_event){};
 		if (dash->gauge_file == file)
 			dash_release_gauge(dash);
 	}
@@ -297,7 +304,7 @@ static int dash_prepare_gauge(struct oneplus_dash *dash, struct file *file)
 	union power_supply_propval temp, capacity, voltage;
 	int ret;
 
-	if (dash->pending_event != DASH_MCU_FAST_PRESENT)
+	if (dash->event.code != DASH_MCU_FAST_PRESENT)
 		return -ENODATA;
 	if (!dash->gauge || !dash->tx_pins)
 		return -EOPNOTSUPP;
@@ -360,12 +367,12 @@ static int dash_reject_fast_charge(struct oneplus_dash *dash,
 	static const u8 reply[] = { 1, 1, 0 };
 	int i, ret, restore_ret;
 
-	if (dash->pending_event != event)
+	if (dash->event.code != event)
 		return -ENODATA;
 	if (!dash->tx_pins)
 		return -EOPNOTSUPP;
 
-	dash->pending_event = 0;
+	dash->event = (struct dash_event){};
 	usleep_range(2000, 2100);
 	ret = gpiod_direction_output(dash->data, 0);
 	if (ret)
@@ -401,6 +408,9 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	guard(mutex)(&dash->lock);
 	if (dash->removed)
 		return -ENODEV;
+	if ((dash->event.file && dash->event.file != file) ||
+	    (dash->gauge_file && dash->gauge_file != file))
+		return -EBUSY;
 
 	switch (cmd) {
 	case DASH_NOTIFY_FIRMWARE_UPDATE:
@@ -441,7 +451,7 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			break;
 		}
 
-		dash->pending_event = 0;
+		dash->event = (struct dash_event){};
 		dash_release_gauge(dash);
 		if (dash->tx_pins) {
 			ret = dash_restore_rx(dash);
@@ -499,7 +509,7 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 
 	/* A reader can observe PENDING before the handler masks the IRQ. */
 	synchronize_irq(dash->irq);
-	dash->pending_event = 0;
+	dash->event = (struct dash_event){};
 	settle_us = DASH_MCU_RX_SETTLE_US -
 		    ktime_us_delta(ktime_get(), dash->irq_masked_at);
 	if (settle_us > 0)
@@ -528,7 +538,7 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 		ret = -EFAULT;
 		goto out;
 	}
-	dash->pending_event = frame;
+	dash->event = (struct dash_event){ .file = file, .code = frame };
 	ret = sizeof(frame);
 out:
 	mutex_unlock(&dash->lock);
@@ -680,6 +690,7 @@ static void dash_stop(struct oneplus_dash *dash)
 {
 	scoped_guard(mutex, &dash->lock) {
 		WRITE_ONCE(dash->removed, true);
+		dash->event = (struct dash_event){};
 		dash_release_gauge(dash);
 		if (atomic_xchg(&dash->irq_state, DASH_IRQ_MASKED) == DASH_IRQ_ARMED)
 			disable_irq(dash->irq);
