@@ -1,15 +1,3 @@
 // SPDX-License-Identifier: BSD-3-Clause
-
 #include "sm8150-oneplus-guacamole-kgsl.dts"
-
-/* The Android Cherokee HAL owns the raw UART and downloads its firmware. */
-&uart13 {
-	/delete-property/ interrupts;
-	interrupts-extended = <&intc GIC_SPI 585 IRQ_TYPE_LEVEL_HIGH>,
-			      <&tlmm 46 IRQ_TYPE_EDGE_FALLING>;
-	status = "okay";
-};
-
-&{/bluetooth-power} {
-	status = "okay";
-};
+#include "sm8150-oneplus-guacamole-bluetooth.dtsi"
