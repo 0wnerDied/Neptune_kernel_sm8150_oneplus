@@ -8,6 +8,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
 #include <linux/idr.h>
+#include <linux/iommu.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
@@ -65,6 +66,7 @@
 #define INIT_FILELEN_MAX (2 * 1024 * 1024)
 #define INIT_FILE_NAMELEN_MAX (128)
 #define FASTRPC_DEVICE_NAME	"fastrpc"
+#define FASTRPC_LEGACY_IOCTL_GETINFO	_IOWR('R', 8, u32)
 
 /* Add memory to static PD pool, protection thru XPU */
 #define ADSP_MMAP_HEAP_ADDR  4
@@ -290,6 +292,7 @@ struct fastrpc_session_ctx {
 	int sid;
 	bool used;
 	bool valid;
+	bool iommu_mapped;
 };
 
 struct fastrpc_soc_data {
@@ -358,6 +361,10 @@ struct fastrpc_user {
 	/* Reference count */
 	struct kref refcount;
 };
+
+static DEFINE_MUTEX(fastrpc_legacy_lock);
+static struct fastrpc_channel_ctx *fastrpc_legacy_channels[CDSP_DOMAIN_ID + 1];
+static bool fastrpc_legacy_enabled;
 
 /* Extract SMMU PA from consolidated IOVA */
 static inline dma_addr_t fastrpc_ipa_to_dma_addr(struct fastrpc_channel_ctx *cctx, dma_addr_t iova)
@@ -578,7 +585,10 @@ static void fastrpc_user_free(struct kref *ref)
 		fastrpc_buf_free(buf);
 	}
 
-	fastrpc_channel_ctx_put(fl->cctx);
+	if (fl->sctx)
+		put_device(fl->sctx->dev);
+	if (fl->cctx)
+		fastrpc_channel_ctx_put(fl->cctx);
 	mutex_destroy(&fl->mutex);
 	kfree(fl);
 }
@@ -1672,36 +1682,49 @@ err:
 	return err;
 }
 
-static struct fastrpc_session_ctx *fastrpc_session_alloc(
-					struct fastrpc_user *fl)
+static int fastrpc_user_bind(struct fastrpc_user *fl,
+			     struct fastrpc_channel_ctx *cctx, int client_id)
 {
-	struct fastrpc_channel_ctx *cctx = fl->cctx;
-	struct fastrpc_session_ctx *session = NULL;
 	unsigned long flags;
+	int err = -EBUSY;
 	int i;
 
 	spin_lock_irqsave(&cctx->lock, flags);
+	if (!cctx->rpdev) {
+		err = -ENOTCONN;
+		goto unlock;
+	}
+
 	for (i = 0; i < cctx->sesscount; i++) {
 		if (!cctx->session[i].used && cctx->session[i].valid) {
 			cctx->session[i].used = true;
-			session = &cctx->session[i];
-			/* any non-zero ID will work, session_idx + 1 is the simplest one */
-			fl->client_id = i + 1;
+			fl->sctx = &cctx->session[i];
+			fl->client_id = client_id ?: i + 1;
+			fl->cctx = cctx;
+			get_device(fl->sctx->dev);
+			fastrpc_channel_ctx_get(cctx);
+			list_add_tail(&fl->user, &cctx->users);
+			err = 0;
 			break;
 		}
 	}
+unlock:
 	spin_unlock_irqrestore(&cctx->lock, flags);
 
-	return session;
+	return err;
 }
 
-static void fastrpc_session_free(struct fastrpc_channel_ctx *cctx,
-				 struct fastrpc_session_ctx *session)
+static void fastrpc_user_unbind(struct fastrpc_user *fl)
 {
+	struct fastrpc_channel_ctx *cctx = fl->cctx;
 	unsigned long flags;
 
+	if (!cctx)
+		return;
+
 	spin_lock_irqsave(&cctx->lock, flags);
-	session->used = false;
+	list_del(&fl->user);
+	fl->sctx->used = false;
 	spin_unlock_irqrestore(&cctx->lock, flags);
 }
 
@@ -1723,65 +1746,53 @@ static int fastrpc_release_current_dsp_process(struct fastrpc_user *fl)
 
 static int fastrpc_device_release(struct inode *inode, struct file *file)
 {
-	struct fastrpc_user *fl = (struct fastrpc_user *)file->private_data;
-	struct fastrpc_channel_ctx *cctx = fl->cctx;
-	unsigned long flags;
+	struct fastrpc_user *fl = file->private_data;
 
 	fastrpc_release_current_dsp_process(fl);
-
-	spin_lock_irqsave(&cctx->lock, flags);
-	list_del(&fl->user);
-	spin_unlock_irqrestore(&cctx->lock, flags);
-
-	fastrpc_session_free(cctx, fl->sctx);
+	fastrpc_user_unbind(fl);
 	file->private_data = NULL;
-	/* Release the reference taken in fastrpc_device_open */
 	fastrpc_user_put(fl);
 
 	return 0;
 }
 
-static int fastrpc_device_open(struct inode *inode, struct file *filp)
+static struct fastrpc_user *fastrpc_user_alloc(bool secure)
 {
-	struct fastrpc_channel_ctx *cctx;
-	struct fastrpc_device *fdevice;
-	struct fastrpc_user *fl = NULL;
-	unsigned long flags;
-
-	fdevice = miscdev_to_fdevice(filp->private_data);
-	cctx = fdevice->cctx;
+	struct fastrpc_user *fl;
 
 	fl = kzalloc_obj(*fl);
 	if (!fl)
-		return -ENOMEM;
+		return NULL;
 
-	/* Released in fastrpc_device_release() */
-	fastrpc_channel_ctx_get(cctx);
-
-	filp->private_data = fl;
 	spin_lock_init(&fl->lock);
 	mutex_init(&fl->mutex);
 	INIT_LIST_HEAD(&fl->pending);
 	INIT_LIST_HEAD(&fl->maps);
 	INIT_LIST_HEAD(&fl->mmaps);
 	INIT_LIST_HEAD(&fl->user);
-	fl->cctx = cctx;
-	fl->is_secure_dev = fdevice->secure;
-
-	fl->sctx = fastrpc_session_alloc(fl);
-	if (!fl->sctx) {
-		dev_err(&cctx->rpdev->dev, "No session available\n");
-		mutex_destroy(&fl->mutex);
-		kfree(fl);
-		fastrpc_channel_ctx_put(cctx);
-		return -EBUSY;
-	}
-
-	spin_lock_irqsave(&cctx->lock, flags);
-	list_add_tail(&fl->user, &cctx->users);
-	spin_unlock_irqrestore(&cctx->lock, flags);
+	fl->is_secure_dev = secure;
 	kref_init(&fl->refcount);
 
+	return fl;
+}
+
+static int fastrpc_device_open(struct inode *inode, struct file *filp)
+{
+	struct fastrpc_device *fdevice = miscdev_to_fdevice(filp->private_data);
+	struct fastrpc_user *fl;
+	int err;
+
+	fl = fastrpc_user_alloc(fdevice->secure);
+	if (!fl)
+		return -ENOMEM;
+
+	err = fastrpc_user_bind(fl, fdevice->cctx, 0);
+	if (err) {
+		fastrpc_user_put(fl);
+		return err;
+	}
+
+	filp->private_data = fl;
 	return 0;
 }
 
@@ -2333,11 +2344,105 @@ static const struct file_operations fastrpc_fops = {
 	.compat_ioctl = fastrpc_device_ioctl,
 };
 
+static int fastrpc_legacy_open(struct inode *inode, struct file *file)
+{
+	struct fastrpc_device *fdev = miscdev_to_fdevice(file->private_data);
+	struct fastrpc_user *fl;
+
+	fl = fastrpc_user_alloc(fdev->secure);
+	if (!fl)
+		return -ENOMEM;
+
+	file->private_data = fl;
+	return 0;
+}
+
+static int fastrpc_legacy_release(struct inode *inode, struct file *file)
+{
+	struct fastrpc_user *fl = file->private_data;
+
+	fastrpc_user_unbind(fl);
+	fastrpc_user_put(fl);
+
+	return 0;
+}
+
+static int fastrpc_legacy_getinfo(struct fastrpc_user *fl, u32 __user *argp)
+{
+	struct fastrpc_channel_ctx *cctx;
+	u32 domain, info = 0;
+	int err = 0;
+
+	if (get_user(domain, argp))
+		return -EFAULT;
+
+	mutex_lock(&fl->mutex);
+	mutex_lock(&fastrpc_legacy_lock);
+	if (fl->cctx) {
+		cctx = fl->cctx;
+		if (fastrpc_legacy_channels[cctx->domain_id] != cctx)
+			err = -ENOTCONN;
+	} else if (domain >= ARRAY_SIZE(fastrpc_legacy_channels)) {
+		err = -ECHRNG;
+	} else if (!fl->is_secure_dev && domain != CDSP_DOMAIN_ID) {
+		err = -EACCES;
+	} else {
+		cctx = fastrpc_legacy_channels[domain];
+		if (!cctx)
+			err = -ENODEV;
+		else
+			err = fastrpc_user_bind(fl, cctx, task_tgid_nr(current));
+	}
+	if (!err)
+		info = fl->sctx->iommu_mapped;
+	mutex_unlock(&fastrpc_legacy_lock);
+	mutex_unlock(&fl->mutex);
+
+	if (err == -EBUSY)
+		return -EUSERS;
+	return err ?: put_user(info, argp);
+}
+
+static long fastrpc_legacy_ioctl(struct file *file, unsigned int cmd,
+				unsigned long arg)
+{
+	if (cmd == FASTRPC_LEGACY_IOCTL_GETINFO)
+		return fastrpc_legacy_getinfo(file->private_data, (u32 __user *)arg);
+
+	return -ENOTTY;
+}
+
+static const struct file_operations fastrpc_legacy_fops = {
+	.owner = THIS_MODULE,
+	.open = fastrpc_legacy_open,
+	.release = fastrpc_legacy_release,
+	.unlocked_ioctl = fastrpc_legacy_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+};
+
+static struct fastrpc_device fastrpc_legacy_devices[] = {
+	{
+		.miscdev = {
+			.minor = MISC_DYNAMIC_MINOR,
+			.name = "adsprpc-smd",
+			.fops = &fastrpc_legacy_fops,
+		},
+	}, {
+		.secure = true,
+		.miscdev = {
+			.minor = MISC_DYNAMIC_MINOR,
+			.name = "adsprpc-smd-secure",
+			.fops = &fastrpc_legacy_fops,
+		},
+	},
+};
+
 static int fastrpc_cb_probe(struct platform_device *pdev)
 {
 	struct fastrpc_channel_ctx *cctx;
 	struct fastrpc_session_ctx *sess;
 	struct device *dev = &pdev->dev;
+	struct iommu_domain *domain;
 	int i, sessions = 0;
 	unsigned long flags;
 	u32 dma_bits;
@@ -2352,22 +2457,30 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
 	if (of_property_read_u32(dev->of_node, "reg", &sid))
 		dev_info(dev, "FastRPC Session ID not specified in DT\n");
 
+	dma_bits = cctx->soc_data->dma_addr_bits_default;
+	if (cctx->domain_id == CDSP_DOMAIN_ID)
+		dma_bits = cctx->soc_data->dma_addr_bits_cdsp;
+
+	rc = dma_set_mask(dev, DMA_BIT_MASK(dma_bits));
+	if (rc) {
+		dev_err(dev, "%u-bit DMA enable failed\n", dma_bits);
+		return rc;
+	}
+	domain = iommu_get_domain_for_dev(dev);
+
 	spin_lock_irqsave(&cctx->lock, flags);
 	if (cctx->sesscount >= FASTRPC_MAX_SESSIONS) {
 		spin_unlock_irqrestore(&cctx->lock, flags);
 		dev_err(&pdev->dev, "too many sessions\n");
 		return -ENOSPC;
 	}
-	dma_bits = cctx->soc_data->dma_addr_bits_default;
 	sess = &cctx->session[cctx->sesscount++];
 	sess->used = false;
 	sess->valid = true;
 	sess->dev = dev;
 	dev_set_drvdata(dev, sess);
 	sess->sid = sid;
-
-	if (cctx->domain_id == CDSP_DOMAIN_ID)
-		dma_bits = cctx->soc_data->dma_addr_bits_cdsp;
+	sess->iommu_mapped = domain && iommu_is_dma_domain(domain);
 
 	if (sessions > 0) {
 		struct fastrpc_session_ctx *dup_sess;
@@ -2380,11 +2493,6 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
 		}
 	}
 	spin_unlock_irqrestore(&cctx->lock, flags);
-	rc = dma_set_mask(dev, DMA_BIT_MASK(dma_bits));
-	if (rc) {
-		dev_err(dev, "%u-bit DMA enable failed\n", dma_bits);
-		return rc;
-	}
 
 	return 0;
 }
@@ -2547,6 +2655,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	struct device *rdev = &rpdev->dev;
 	struct fastrpc_channel_ctx *data;
 	int i, err, domain_id = -1, vmcount;
+	unsigned long flags;
 	const char *domain;
 	bool secure_dsp;
 	unsigned int vmids[FASTRPC_MAX_VMIDS];
@@ -2599,6 +2708,14 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	data->poll_mode_supported = soc_data->poll_mode_supported ||
 		of_machine_get_match(fastrpc_poll_supported_machines);
 
+	kref_init(&data->refcount);
+	atomic_set(&data->ctx_seq, 0);
+	INIT_LIST_HEAD(&data->users);
+	INIT_LIST_HEAD(&data->invoke_interrupted_mmaps);
+	spin_lock_init(&data->lock);
+	idr_init(&data->ctx_idr);
+	data->domain_id = domain_id;
+
 	switch (domain_id) {
 	case ADSP_DOMAIN_ID:
 	case MDSP_DOMAIN_ID:
@@ -2607,7 +2724,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		data->unsigned_support = false;
 		err = fastrpc_device_register(rdev, data, secure_dsp, domain);
 		if (err)
-			goto err_free_data;
+			goto err_put_data;
 		break;
 	case CDSP_DOMAIN_ID:
 	case GDSP_DOMAIN_ID:
@@ -2615,7 +2732,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		/* Create both device nodes so that we can allow both Signed and Unsigned PD */
 		err = fastrpc_device_register(rdev, data, true, domain);
 		if (err)
-			goto err_free_data;
+			goto err_put_data;
 
 		err = fastrpc_device_register(rdev, data, false, domain);
 		if (err)
@@ -2623,25 +2740,28 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		break;
 	default:
 		err = -EINVAL;
-		goto err_free_data;
+		goto err_put_data;
 	}
-
-	kref_init(&data->refcount);
-	atomic_set(&data->ctx_seq, 0);
 
 	rdev->dma_mask = &data->dma_mask;
 	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
-	INIT_LIST_HEAD(&data->users);
-	INIT_LIST_HEAD(&data->invoke_interrupted_mmaps);
-	spin_lock_init(&data->lock);
-	idr_init(&data->ctx_idr);
-	data->domain_id = domain_id;
-	data->rpdev = rpdev;
 	dev_set_drvdata(&rpdev->dev, data);
 
 	err = of_platform_populate(rdev->of_node, NULL, NULL, rdev);
-	if (err)
+	if (err) {
+		of_platform_depopulate(rdev);
+		dev_set_drvdata(rdev, NULL);
 		goto err_deregister_fdev;
+	}
+
+	spin_lock_irqsave(&data->lock, flags);
+	data->rpdev = rpdev;
+	spin_unlock_irqrestore(&data->lock, flags);
+	if (fastrpc_legacy_enabled && domain_id < ARRAY_SIZE(fastrpc_legacy_channels)) {
+		mutex_lock(&fastrpc_legacy_lock);
+		fastrpc_legacy_channels[domain_id] = data;
+		mutex_unlock(&fastrpc_legacy_lock);
+	}
 
 	return 0;
 
@@ -2650,6 +2770,10 @@ err_deregister_fdev:
 		misc_deregister(&data->fdevice->miscdev);
 	if (data->secure_fdevice)
 		misc_deregister(&data->secure_fdevice->miscdev);
+
+err_put_data:
+	fastrpc_channel_ctx_put(data);
+	return err;
 
 err_free_data:
 	kfree(data);
@@ -2674,6 +2798,13 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	struct fastrpc_buf *buf, *b;
 	struct fastrpc_user *user;
 	unsigned long flags;
+
+	if (fastrpc_legacy_enabled && cctx->domain_id < ARRAY_SIZE(fastrpc_legacy_channels)) {
+		mutex_lock(&fastrpc_legacy_lock);
+		if (fastrpc_legacy_channels[cctx->domain_id] == cctx)
+			fastrpc_legacy_channels[cctx->domain_id] = NULL;
+		mutex_unlock(&fastrpc_legacy_lock);
+	}
 
 	/* No invocations past this point */
 	spin_lock_irqsave(&cctx->lock, flags);
@@ -2800,29 +2931,49 @@ static struct rpmsg_driver fastrpc_driver = {
 
 static int fastrpc_init(void)
 {
-	int ret;
+	int ret, i = 0;
+
+	fastrpc_legacy_enabled = of_machine_is_compatible("oneplus,guacamole");
+	if (fastrpc_legacy_enabled) {
+		for (; i < ARRAY_SIZE(fastrpc_legacy_devices); i++) {
+			ret = misc_register(&fastrpc_legacy_devices[i].miscdev);
+			if (ret)
+				goto err_legacy;
+		}
+	}
 
 	ret = platform_driver_register(&fastrpc_cb_driver);
 	if (ret < 0) {
 		pr_err("fastrpc: failed to register cb driver\n");
-		return ret;
+		goto err_legacy;
 	}
 
 	ret = register_rpmsg_driver(&fastrpc_driver);
 	if (ret < 0) {
 		pr_err("fastrpc: failed to register rpmsg driver\n");
 		platform_driver_unregister(&fastrpc_cb_driver);
-		return ret;
+		goto err_legacy;
 	}
 
 	return 0;
+
+err_legacy:
+	while (i--)
+		misc_deregister(&fastrpc_legacy_devices[i].miscdev);
+	return ret;
 }
 module_init(fastrpc_init);
 
 static void fastrpc_exit(void)
 {
-	platform_driver_unregister(&fastrpc_cb_driver);
+	int i;
+
 	unregister_rpmsg_driver(&fastrpc_driver);
+	platform_driver_unregister(&fastrpc_cb_driver);
+	if (fastrpc_legacy_enabled) {
+		for (i = 0; i < ARRAY_SIZE(fastrpc_legacy_devices); i++)
+			misc_deregister(&fastrpc_legacy_devices[i].miscdev);
+	}
 }
 module_exit(fastrpc_exit);
 
