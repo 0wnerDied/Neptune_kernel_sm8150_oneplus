@@ -800,9 +800,6 @@ target_if_process_phyerr_gen2(struct target_if_spectral *spectral,
 
 	uint8_t control_rssi = 0;
 	uint8_t extension_rssi = 0;
-	uint8_t combined_rssi = 0;
-
-	uint32_t tstamp = 0;
 
 	struct target_if_spectral_ops *p_sops =
 		GET_TARGET_IF_SPECTRAL_OPS(spectral);
@@ -872,10 +869,6 @@ target_if_process_phyerr_gen2(struct target_if_spectral *spectral,
 
 		target_if_process_sfft_report_gen2(ptlv, ptlv->length,
 						   &search_fft_info);
-
-		tstamp = p_sops->get_tsf64(spectral) & SPECTRAL_TSMASK;
-
-		combined_rssi = p_rfqual->rssi_comb;
 
 		if (spectral->upper_is_control)
 			rssi_up = control_rssi;
