@@ -17,6 +17,8 @@
 #include <linux/seq_file.h>
 #include <linux/string.h>
 
+#include <linux/magic.h>
+
 #include "fscrypt_private.h"
 
 /**
@@ -200,8 +202,16 @@ static bool supported_iv_ino_lblk_policy(const struct fscrypt_policy_v2 *policy,
 static bool fscrypt_supported_v1_policy(const struct fscrypt_policy_v1 *policy,
 					const struct inode *inode)
 {
-	if (!fscrypt_valid_enc_modes_v1(policy->contents_encryption_mode,
-				     policy->filenames_encryption_mode)) {
+	if (policy->contents_encryption_mode == FSCRYPT_MODE_PRIVATE) {
+		if (policy->filenames_encryption_mode != FSCRYPT_MODE_AES_256_CTS ||
+		    (policy->flags & ~FSCRYPT_POLICY_FLAGS_PAD_MASK) ||
+		    inode->i_sb->s_magic != F2FS_SUPER_MAGIC ||
+		    !fscrypt_legacy_ice_supported(inode->i_sb)) {
+			fscrypt_warn(inode, "Unsupported legacy ICE encryption policy");
+			return false;
+		}
+	} else if (!fscrypt_valid_enc_modes_v1(policy->contents_encryption_mode,
+					    policy->filenames_encryption_mode)) {
 		fscrypt_warn(inode,
 			     "Unsupported encryption modes (contents %d, filenames %d)",
 			     policy->contents_encryption_mode,
