@@ -21,6 +21,7 @@
 #include "ipa.h"
 #include "ipa_ipacm.h"
 #include "ipa_ipacm_header.h"
+#include "ipa_ipacm_rmnet.h"
 
 #define IPA_IPACM_HW_V4_1	15
 #define IPA_IPACM_EVENT_LIMIT	128
@@ -172,8 +173,8 @@ int ipa_legacy_wlan_register(struct device *ipa_dev, const struct ipa_legacy_wla
 		rx->src_pipe = IPA_IPACM_WLAN_PRODUCER;
 		if (wlan->metadata_valid) {
 			rx->attrib.attrib_mask = IPA_IPACM_FILTER_METADATA;
-			rx->attrib.metadata = wlan->metadata;
-			rx->attrib.metadata_mask = wlan->metadata_mask;
+			rx->attrib.metadata = (__force u32)wlan->metadata;
+			rx->attrib.metadata_mask = (__force u32)wlan->metadata_mask;
 		}
 	}
 
@@ -300,9 +301,11 @@ static ssize_t ipa_ipacm_write(struct file *file, const char __user *buf, size_t
 static long ipa_ipacm_copy_header(struct ipa_ipacm *ctx, void __user *arg)
 {
 	const struct ipa_ipacm_header *header;
+	struct ipa_ipacm_header rmnet_header;
 	struct ipa_ipacm_interface *iface;
 	char name[IPA_IPACM_NAME_MAX];
 	unsigned int i;
+	int ret;
 
 	if (copy_from_user(name, arg, sizeof(name)))
 		return -EFAULT;
@@ -319,13 +322,17 @@ static long ipa_ipacm_copy_header(struct ipa_ipacm *ctx, void __user *arg)
 			if (!strcmp(name, iface->headers[i].name))
 				return copy_to_user(arg, &iface->headers[i], sizeof(iface->headers[i])) ?
 					-EFAULT : 0;
-	return -ENOENT;
+	ret = ipa_ipacm_rmnet_header(ctx->ipa, name, &rmnet_header);
+	if (ret)
+		return ret;
+	return copy_to_user(arg, &rmnet_header, sizeof(rmnet_header)) ? -EFAULT : 0;
 }
 
 static long ipa_ipacm_query_interface(struct ipa_ipacm *ctx, void __user *arg)
 {
 	struct ipa_ipacm_query_interface query = {};
 	struct ipa_ipacm_interface *iface;
+	int ret;
 
 	if (copy_from_user(query.name, arg, sizeof(query.name)))
 		return -EFAULT;
@@ -333,11 +340,17 @@ static long ipa_ipacm_query_interface(struct ipa_ipacm *ctx, void __user *arg)
 		return -EINVAL;
 	scoped_guard(mutex, &ctx->lock) {
 		iface = ipa_ipacm_find(ctx, query.name);
-		if (!iface)
-			return -ENOENT;
-		query.tx_count = ARRAY_SIZE(iface->tx);
-		query.rx_count = ARRAY_SIZE(iface->rx);
-		query.exception_pipe = IPA_IPACM_AP_LAN_CONSUMER;
+		if (iface) {
+			query.tx_count = ARRAY_SIZE(iface->tx);
+			query.rx_count = ARRAY_SIZE(iface->rx);
+			query.exception_pipe = IPA_IPACM_AP_LAN_CONSUMER;
+		} else {
+			if (!ctx->ipa)
+				return -ENODEV;
+			ret = ipa_ipacm_rmnet_query(ctx->ipa, &query);
+			if (ret)
+				return ret;
+		}
 	}
 	return copy_to_user(arg, &query, sizeof(query)) ? -EFAULT : 0;
 }
@@ -355,8 +368,11 @@ static long ipa_ipacm_query_props(struct ipa_ipacm *ctx, void __user *arg, bool 
 		return -EINVAL;
 	guard(mutex)(&ctx->lock);
 	iface = ipa_ipacm_find(ctx, query.name);
-	if (!iface)
-		return -ENOENT;
+	if (!iface) {
+		if (!ctx->ipa)
+			return -ENODEV;
+		return ipa_ipacm_rmnet_props(ctx->ipa, &query, arg + sizeof(query), tx);
+	}
 	if (query.count != (tx ? ARRAY_SIZE(iface->tx) : ARRAY_SIZE(iface->rx)))
 		return -EINVAL;
 	props = tx ? (const void *)iface->tx : iface->rx;

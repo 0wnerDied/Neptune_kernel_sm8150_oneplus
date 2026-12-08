@@ -5,6 +5,7 @@
  */
 
 #include <net/sock.h>
+#include <linux/if_rmnet.h>
 #include <linux/module.h>
 #include <linux/netlink.h>
 #include <linux/netdevice.h>
@@ -428,6 +429,21 @@ static int rmnet_fill_ul_agg_info(struct sk_buff *skb, struct rmnet_port *port)
 	params.time_nsec = time_nsec;
 	return nla_put(skb, IFLA_RMNET_UL_AGG_PARAMS, sizeof(params), &params);
 }
+
+bool rmnet_vnd_get_mux_id(const struct net_device *dev,
+			 const struct net_device *real_dev, u8 *mux_id)
+{
+	struct rmnet_priv *priv;
+
+	if (!dev || dev->rtnl_link_ops != &rmnet_link_ops)
+		return false;
+	priv = netdev_priv(dev);
+	if (READ_ONCE(priv->real_dev) != real_dev)
+		return false;
+	*mux_id = READ_ONCE(priv->mux_id);
+	return true;
+}
+EXPORT_SYMBOL_GPL(rmnet_vnd_get_mux_id);
 
 static int rmnet_fill_info(struct sk_buff *skb, const struct net_device *dev)
 {
