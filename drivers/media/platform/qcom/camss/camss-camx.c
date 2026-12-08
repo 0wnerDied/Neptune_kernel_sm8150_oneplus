@@ -52,7 +52,7 @@ struct camss_camx_link {
 	struct list_head requests;
 	unsigned int num_requests;
 	unsigned int num_devices;
-	u64 last_armed;
+	u64 request_floor;
 	bool paused;
 	struct camss_camx_handle *devices[];
 };
@@ -60,6 +60,7 @@ struct camss_camx_link {
 static_assert(sizeof(struct cam_req_mgr_link_info) == 524);
 static_assert(sizeof(struct cam_req_mgr_unlink_info) == 8);
 static_assert(sizeof(struct cam_req_mgr_sched_request) == 24);
+static_assert(sizeof(struct cam_req_mgr_flush_info) == 24);
 static_assert(sizeof(struct cam_req_mgr_link_control) == 24);
 static_assert(sizeof(struct cam_req_mgr_frame_event) == 40);
 
@@ -310,7 +311,7 @@ camss_camx_get_request(struct camss_camx_link *link, u64 request_id)
 
 	if (!request_id || request_id > S64_MAX)
 		return ERR_PTR(-EINVAL);
-	if (request_id <= link->last_armed)
+	if (request_id <= link->request_floor)
 		return ERR_PTR(-ESTALE);
 	list_for_each_entry(req, &link->requests, node) {
 		if (request_id == req->id)
@@ -350,7 +351,7 @@ void camss_camx_arm_pending(struct camss_camx *camx, s32 device)
 		if (ret)
 			camss_camx_ife_discard_request(req->frame);
 		else
-			link->last_armed = req->id;
+			link->request_floor = req->id;
 		list_del(&req->node);
 		link->num_requests--;
 		kfree(req);
@@ -363,7 +364,7 @@ void camss_camx_cancel_pending(struct camss_camx *camx, s32 device)
 
 	if (link) {
 		camss_camx_discard_pending(link);
-		link->last_armed = 0;
+		link->request_floor = 0;
 	}
 }
 
@@ -416,6 +417,48 @@ static int camss_camx_schedule(struct camss_camx *camx, void __user *arg, u32 si
 	camss_camx_arm_pending(camx, camx->ife.device);
 
 	return 0;
+}
+
+static int camss_camx_flush(struct camss_camx *camx, void __user *arg, u32 size)
+{
+	struct cam_req_mgr_flush_info info;
+	struct camss_camx_link *link;
+	struct camss_camx_request *req;
+
+	if (size != sizeof(info))
+		return -EINVAL;
+	if (copy_from_user(&info, arg, sizeof(info)))
+		return -EFAULT;
+	if (info.reserved || info.flush_type > CAM_REQ_MGR_FLUSH_TYPE_CANCEL_REQ)
+		return -EINVAL;
+	link = camss_camx_find_link(camx->owner, info.session_hdl, info.link_hdl);
+	if (!link)
+		return -ENOENT;
+
+	if (info.flush_type == CAM_REQ_MGR_FLUSH_TYPE_ALL) {
+		camss_camx_discard_pending(link);
+		if (info.req_id > 0)
+			link->request_floor = max(link->request_floor, (u64)info.req_id);
+		return 0;
+	}
+	if (info.req_id <= 0)
+		return -EINVAL;
+	if ((u64)info.req_id <= link->request_floor)
+		return -EBUSY;
+	list_for_each_entry(req, &link->requests, node) {
+		if (req->id != info.req_id)
+			continue;
+		if (req->frame)
+			camss_camx_ife_discard_request(req->frame);
+		list_del(&req->node);
+		link->num_requests--;
+		kfree(req);
+		if (camss_camx_device_link(camx, camx->ife.device) == link)
+			camss_camx_arm_pending(camx, camx->ife.device);
+		return 0;
+	}
+
+	return -ENOENT;
 }
 
 static int camss_camx_control_links(struct camss_camx *camx, void __user *arg, u32 size)
@@ -579,6 +622,8 @@ static long camss_camx_ioctl(struct file *file, unsigned int cmd,
 		ret = camss_camx_unlink(ctx, u64_to_user_ptr(ctl.handle), ctl.size);
 	} else if (ctl.op_code == CAM_REQ_MGR_SCHED_REQ) {
 		ret = camss_camx_schedule(camx, u64_to_user_ptr(ctl.handle), ctl.size);
+	} else if (ctl.op_code == CAM_REQ_MGR_FLUSH_REQ) {
+		ret = camss_camx_flush(camx, u64_to_user_ptr(ctl.handle), ctl.size);
 	} else if (ctl.op_code == CAM_REQ_MGR_LINK_CONTROL) {
 		ret = camss_camx_control_links(camx, u64_to_user_ptr(ctl.handle), ctl.size);
 	} else {
