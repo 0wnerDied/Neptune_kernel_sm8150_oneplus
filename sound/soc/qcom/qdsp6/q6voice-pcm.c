@@ -15,6 +15,7 @@
 #define VOICE_BOTH_STREAMS (BIT(SNDRV_PCM_STREAM_PLAYBACK) | BIT(SNDRV_PCM_STREAM_CAPTURE))
 
 static DEFINE_MUTEX(q6voice_pcm_lock); /* Protects duplex prepare and standby state. */
+static DEFINE_MUTEX(q6voice_route_lock); /* Orders mixer updates across DPCM graph changes. */
 static unsigned int q6voice_prepared[Q6VOICE_MODES];
 static unsigned int q6voice_paused[Q6VOICE_MODES];
 static bool q6voice_external_ec;
@@ -84,6 +85,16 @@ static int q6voice_pcm_endpoint(struct snd_soc_pcm_runtime *fe, int stream,
 		struct snd_soc_pcm_runtime *be = dpcm->be;
 		const struct snd_pcm_hw_params *params = &be->dpcm[stream].hw_params;
 
+		switch (be->dpcm[stream].state) {
+		case SND_SOC_DPCM_STATE_PREPARE:
+		case SND_SOC_DPCM_STATE_START:
+		case SND_SOC_DPCM_STATE_STOP:
+		case SND_SOC_DPCM_STATE_PAUSED:
+		case SND_SOC_DPCM_STATE_SUSPEND:
+			break;
+		default:
+			continue;
+		}
 		if (endpoint->rate)
 			return -EBUSY;
 		port = q6afe_get_port_id(snd_soc_rtd_to_cpu(be, 0)->id);
@@ -100,20 +111,25 @@ static int q6voice_pcm_endpoint(struct snd_soc_pcm_runtime *fe, int stream,
 	return endpoint->rate ? 0 : -ENOLINK;
 }
 
-static int q6voice_pcm_start(struct snd_soc_pcm_runtime *fe, enum q6voice_mode mode)
+static int q6voice_pcm_apply(struct snd_soc_pcm_runtime *fe, enum q6voice_mode mode,
+			     bool routing)
 {
 	struct q6voice_route route = {};
 	int ret;
 
 	ret = q6voice_pcm_endpoint(fe, SNDRV_PCM_STREAM_PLAYBACK, &route.rx);
-	if (ret)
-		return ret;
-	ret = q6voice_pcm_endpoint(fe, SNDRV_PCM_STREAM_CAPTURE, &route.tx);
+	if (!ret)
+		ret = q6voice_pcm_endpoint(fe, SNDRV_PCM_STREAM_CAPTURE, &route.tx);
+	/* The HAL replaces the playback and capture switches independently. */
+	if (routing && (ret == -ENOLINK || ret == -EBUSY))
+		return 0;
 	if (ret)
 		return ret;
 
 	route.external_ec = q6voice_external_ec &&
 			    route.rx.port == q6afe_get_port_id(QUATERNARY_MI2S_RX);
+	if (routing)
+		return q6voice_route_resume(mode, &route, q6voice_paused[mode]);
 	return q6voice_start(mode, &route);
 }
 
@@ -127,7 +143,7 @@ static int q6voice_pcm_prepare(struct snd_soc_component *component,
 
 	guard(mutex)(&q6voice_pcm_lock);
 	if ((q6voice_prepared[mode] | stream) == VOICE_BOTH_STREAMS) {
-		ret = q6voice_pcm_start(fe, mode);
+		ret = q6voice_pcm_apply(fe, mode, false);
 		if (ret)
 			return ret;
 	}
@@ -287,23 +303,90 @@ static const struct snd_kcontrol_new q6voice_controls[] = {
 	},
 };
 
+static int q6voice_route_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_dapm_context *dapm = snd_soc_dapm_kcontrol_to_dapm(kcontrol);
+	struct snd_soc_card *card = snd_soc_dapm_to_card(dapm);
+	const struct soc_mixer_control *control = (const void *)kcontrol->private_value;
+	enum q6voice_mode mode = control->shift;
+	struct snd_ctl_elem_value old = {};
+	struct snd_soc_pcm_runtime *fe;
+	bool change;
+	int ret;
+
+	if (value->value.integer.value[0] < 0 || value->value.integer.value[0] > 1)
+		return -EINVAL;
+
+	for_each_card_rtds(card, fe) {
+		if (snd_soc_rtd_to_cpu(fe, 0)->component->driver == &q6voice_component &&
+		    q6voice_pcm_mode(fe) == mode)
+			goto found;
+	}
+	return -ENODEV;
+
+found:;
+	guard(mutex)(&q6voice_route_lock);
+	ret = snd_soc_dapm_get_volsw(kcontrol, &old);
+	if (ret)
+		return ret;
+	change = value->value.integer.value[0] != old.value.integer.value[0];
+	if (change) {
+		snd_soc_dpcm_mutex_lock(fe);
+		scoped_guard(mutex, &q6voice_pcm_lock) {
+			if (q6voice_prepared[mode] == VOICE_BOTH_STREAMS)
+				ret = q6voice_route_pause(mode);
+		}
+		snd_soc_dpcm_mutex_unlock(fe);
+		if (ret)
+			return ret;
+
+		ret = snd_soc_dapm_put_volsw(kcontrol, value);
+		if (ret < 0)
+			return ret;
+	}
+
+	snd_soc_dpcm_mutex_lock(fe);
+	scoped_guard(mutex, &q6voice_pcm_lock) {
+		if (q6voice_prepared[mode] == VOICE_BOTH_STREAMS)
+			ret = q6voice_pcm_apply(fe, mode, true);
+	}
+	snd_soc_dpcm_mutex_unlock(fe);
+
+	if (ret < 0)
+		return ret;
+	return change;
+}
+
+#define Q6VOICE_SWITCH(name, mode) \
+	SOC_SINGLE_EXT(name, SND_SOC_NOPM, mode, 1, 0, snd_soc_dapm_get_volsw, q6voice_route_put)
+
 #define Q6VOICE_RX_CONTROLS { \
-	SOC_DAPM_SINGLE_VIRT(VOICE1, 1), \
-	SOC_DAPM_SINGLE_VIRT(VOICE2, 1), \
+	Q6VOICE_SWITCH(VOICE1, Q6VOICE_MMODE1), \
+	Q6VOICE_SWITCH(VOICE2, Q6VOICE_MMODE2), \
 }
 
 static const struct snd_kcontrol_new q6voice_quat_rx[] = Q6VOICE_RX_CONTROLS;
 static const struct snd_kcontrol_new q6voice_slim0_rx[] = Q6VOICE_RX_CONTROLS;
 static const struct snd_kcontrol_new q6voice_slim6_rx[] = Q6VOICE_RX_CONTROLS;
+static const struct snd_kcontrol_new q6voice_slim7_rx[] = Q6VOICE_RX_CONTROLS;
+static const struct snd_kcontrol_new q6voice_usb_rx[] = Q6VOICE_RX_CONTROLS;
+static const struct snd_kcontrol_new q6voice_dp_rx[] = Q6VOICE_RX_CONTROLS;
+static const struct snd_kcontrol_new q6voice_afe_rx[] = Q6VOICE_RX_CONTROLS;
 
 static const struct snd_kcontrol_new q6voice1_tx_mixer[] = {
-	SOC_DAPM_SINGLE_VIRT("SLIM_0_TX_MMode1", 1),
-	SOC_DAPM_SINGLE_VIRT("SLIM_1_TX_MMode1", 1),
+	Q6VOICE_SWITCH("SLIM_0_TX_MMode1", Q6VOICE_MMODE1),
+	Q6VOICE_SWITCH("SLIM_1_TX_MMode1", Q6VOICE_MMODE1),
+	Q6VOICE_SWITCH("SLIM_7_TX_MMode1", Q6VOICE_MMODE1),
+	Q6VOICE_SWITCH("USB_AUDIO_TX_MMode1", Q6VOICE_MMODE1),
+	Q6VOICE_SWITCH("AFE_PCM_TX_MMode1", Q6VOICE_MMODE1),
 };
 
 static const struct snd_kcontrol_new q6voice2_tx_mixer[] = {
-	SOC_DAPM_SINGLE_VIRT("SLIM_0_TX_MMode2", 1),
-	SOC_DAPM_SINGLE_VIRT("SLIM_1_TX_MMode2", 1),
+	Q6VOICE_SWITCH("SLIM_0_TX_MMode2", Q6VOICE_MMODE2),
+	Q6VOICE_SWITCH("SLIM_1_TX_MMode2", Q6VOICE_MMODE2),
+	Q6VOICE_SWITCH("SLIM_7_TX_MMode2", Q6VOICE_MMODE2),
+	Q6VOICE_SWITCH("USB_AUDIO_TX_MMode2", Q6VOICE_MMODE2),
+	Q6VOICE_SWITCH("AFE_PCM_TX_MMode2", Q6VOICE_MMODE2),
 };
 
 #define Q6VOICE_MIXER(name, controls) \
@@ -335,6 +418,72 @@ static const struct snd_soc_dapm_route q6voice_routes[] = {
 	{ VOICE2 " Capture", NULL, VOICE2 "_Tx Mixer" },
 };
 
+static const struct snd_soc_dapm_widget q6voice_bluetooth_playback =
+	Q6VOICE_MIXER("SLIM_7_RX_Voice Mixer", q6voice_slim7_rx);
+static const struct snd_soc_dapm_widget q6voice_usb_playback =
+	Q6VOICE_MIXER("USB_AUDIO_RX_Voice Mixer", q6voice_usb_rx);
+static const struct snd_soc_dapm_widget q6voice_dp_playback =
+	Q6VOICE_MIXER("DISPLAY_PORT_RX_Voice Mixer", q6voice_dp_rx);
+static const struct snd_soc_dapm_widget q6voice_afe_playback =
+	Q6VOICE_MIXER("AFE_PCM_RX_Voice Mixer", q6voice_afe_rx);
+
+static int q6voice_add_optional_routes(struct snd_soc_component *component)
+{
+	static const struct {
+		const char *name;
+		const struct snd_soc_dapm_widget *mixer;
+		const char *tx_control[Q6VOICE_MODES];
+	} optional[] = {
+		{ "SLIMBUS_7_RX", &q6voice_bluetooth_playback, {} },
+		{ "SLIMBUS_7_TX", NULL, { "SLIM_7_TX_MMode1", "SLIM_7_TX_MMode2" } },
+		{ "USB_RX", &q6voice_usb_playback, {} },
+		{ "USB_TX", NULL, { "USB_AUDIO_TX_MMode1", "USB_AUDIO_TX_MMode2" } },
+		{ "DISPLAY_PORT_RX", &q6voice_dp_playback, {} },
+		{ "AFE_PCM_RX", &q6voice_afe_playback, {} },
+		{ "AFE_PCM_TX", NULL, { "AFE_PCM_TX_MMode1", "AFE_PCM_TX_MMode2" } },
+	};
+	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
+	struct snd_soc_pcm_runtime *be;
+	int i, ret;
+
+	for_each_card_rtds(component->card, be) {
+		struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(be, 0);
+
+		if (!be->dai_link->no_pcm)
+			continue;
+		for (i = 0; i < ARRAY_SIZE(optional); i++) {
+			const struct snd_soc_dapm_widget *mixer = optional[i].mixer;
+			int stream = mixer ? SNDRV_PCM_STREAM_PLAYBACK : SNDRV_PCM_STREAM_CAPTURE;
+			struct snd_soc_dapm_widget *widget = snd_soc_dai_get_widget(cpu, stream);
+
+			if (strcmp(be->dai_link->name, optional[i].name) || !widget)
+				continue;
+			if (mixer) {
+				const struct snd_soc_dapm_route routes[] = {
+					{ mixer->name, VOICE1, VOICE1 " Playback" },
+					{ mixer->name, VOICE2, VOICE2 " Playback" },
+					{ widget->name, NULL, mixer->name },
+				};
+
+				ret = snd_soc_dapm_new_controls(dapm, mixer, 1);
+				if (ret)
+					return ret;
+				ret = snd_soc_dapm_add_routes(dapm, routes, ARRAY_SIZE(routes));
+			} else {
+				const struct snd_soc_dapm_route routes[] = {
+					{ VOICE1 "_Tx Mixer", optional[i].tx_control[0], widget->name },
+					{ VOICE2 "_Tx Mixer", optional[i].tx_control[1], widget->name },
+				};
+
+				ret = snd_soc_dapm_add_routes(dapm, routes, ARRAY_SIZE(routes));
+			}
+			if (ret)
+				return ret;
+		}
+	}
+	return 0;
+}
+
 static int q6voice_xlate_dai_name(struct snd_soc_component *component,
 				  const struct of_phandle_args *args, const char **name)
 {
@@ -362,6 +511,7 @@ static void q6voice_pcm_remove(struct snd_soc_component *component)
 static const struct snd_soc_component_driver q6voice_component = {
 	.name = "q6voice-pcm",
 	.probe_order = SND_SOC_COMP_ORDER_LATE,
+	.probe = q6voice_add_optional_routes,
 	.remove = q6voice_pcm_remove,
 	.controls = q6voice_controls,
 	.num_controls = ARRAY_SIZE(q6voice_controls),

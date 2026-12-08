@@ -21,12 +21,19 @@
 #define VSS_IMEMORY_RSP_MAP					0x00011336
 #define VSS_IMEMORY_CMD_UNMAP					0x00011337
 #define VSS_ISTREAM_CMD_REGISTER_CALIBRATION_DATA_V2		0x00011369
+#define VSS_ISTREAM_CMD_DEREGISTER_CALIBRATION_DATA		0x0001127a
 #define VSS_ISTREAM_CMD_REGISTER_STATIC_CALIBRATION_DATA		0x0001307d
+#define VSS_ISTREAM_CMD_DEREGISTER_STATIC_CALIBRATION_DATA	0x0001307e
 #define VSS_IVOCPROC_CMD_REGISTER_DEVICE_CONFIG			0x00011371
+#define VSS_IVOCPROC_CMD_DEREGISTER_DEVICE_CONFIG		0x00011372
 #define VSS_IVOCPROC_CMD_REGISTER_CALIBRATION_DATA_V2		0x00011373
+#define VSS_IVOCPROC_CMD_DEREGISTER_CALIBRATION_DATA		0x00011276
 #define VSS_IVOCPROC_CMD_REGISTER_VOL_CALIBRATION_DATA		0x00011374
+#define VSS_IVOCPROC_CMD_DEREGISTER_VOL_CALIBRATION_DATA		0x00011375
 #define VSS_IVOCPROC_CMD_REGISTER_STATIC_CALIBRATION_DATA		0x00013079
+#define VSS_IVOCPROC_CMD_DEREGISTER_STATIC_CALIBRATION_DATA	0x0001307a
 #define VSS_IVOCPROC_CMD_REGISTER_DYNAMIC_CALIBRATION_DATA	0x0001307b
+#define VSS_IVOCPROC_CMD_DEREGISTER_DYNAMIC_CALIBRATION_DATA	0x0001307c
 
 #define Q6VOICE_DSP_PAGE_SIZE	SZ_4K
 
@@ -34,6 +41,8 @@ struct q6voice_cal_protocol {
 	enum q6voice_service_id service;
 	u32 register_legacy;
 	u32 register_vocoder;
+	u32 deregister_legacy;
+	u32 deregister_vocoder;
 };
 
 static const struct q6voice_cal_protocol q6voice_cal_protocols[Q6VOICE_CAL_TYPES] = {
@@ -41,21 +50,29 @@ static const struct q6voice_cal_protocol q6voice_cal_protocols[Q6VOICE_CAL_TYPES
 		Q6VOICE_CVS,
 		VSS_ISTREAM_CMD_REGISTER_CALIBRATION_DATA_V2,
 		VSS_ISTREAM_CMD_REGISTER_STATIC_CALIBRATION_DATA,
+		VSS_ISTREAM_CMD_DEREGISTER_CALIBRATION_DATA,
+		VSS_ISTREAM_CMD_DEREGISTER_STATIC_CALIBRATION_DATA,
 	},
 	[Q6VOICE_CAL_DEVICE] = {
 		Q6VOICE_CVP,
 		VSS_IVOCPROC_CMD_REGISTER_DEVICE_CONFIG,
 		VSS_IVOCPROC_CMD_REGISTER_DEVICE_CONFIG,
+		VSS_IVOCPROC_CMD_DEREGISTER_DEVICE_CONFIG,
+		VSS_IVOCPROC_CMD_DEREGISTER_DEVICE_CONFIG,
 	},
 	[Q6VOICE_CAL_STATIC] = {
 		Q6VOICE_CVP,
 		VSS_IVOCPROC_CMD_REGISTER_CALIBRATION_DATA_V2,
 		VSS_IVOCPROC_CMD_REGISTER_STATIC_CALIBRATION_DATA,
+		VSS_IVOCPROC_CMD_DEREGISTER_CALIBRATION_DATA,
+		VSS_IVOCPROC_CMD_DEREGISTER_STATIC_CALIBRATION_DATA,
 	},
 	[Q6VOICE_CAL_DYNAMIC] = {
 		Q6VOICE_CVP,
 		VSS_IVOCPROC_CMD_REGISTER_VOL_CALIBRATION_DATA,
 		VSS_IVOCPROC_CMD_REGISTER_DYNAMIC_CALIBRATION_DATA,
+		VSS_IVOCPROC_CMD_DEREGISTER_VOL_CALIBRATION_DATA,
+		VSS_IVOCPROC_CMD_DEREGISTER_DYNAMIC_CALIBRATION_DATA,
 	},
 };
 
@@ -84,6 +101,7 @@ struct q6voice_calibration {
 	struct q6dsp_dma_lease *lease;
 	struct q6voice_cal_record records[Q6VOICE_CAL_TYPES];
 	unsigned long per_vocoder;
+	unsigned long registered;
 	u32 handle;
 };
 
@@ -312,8 +330,32 @@ int q6voice_cal_register(enum q6voice_mode mode, struct q6voice_calibration *cal
 		record->handle = cpu_to_le32(cal->handle);
 		ret = q6voice_shared_command(mode, protocol->service, opcode, record, size,
 					     0, NULL, cal->lease);
+		if (!ret || ret == -ETIMEDOUT)
+			cal->registered |= BIT(i);
 		if (ret)
 			return ret;
+	}
+	return 0;
+}
+
+int q6voice_cal_deregister(enum q6voice_mode mode, struct q6voice_calibration *cal)
+{
+	int i, ret;
+
+	if (!cal)
+		return 0;
+	for (i = Q6VOICE_CAL_TYPES - 1; i >= 0; i--) {
+		const struct q6voice_cal_protocol *protocol = &q6voice_cal_protocols[i];
+		u32 opcode = (cal->per_vocoder & BIT(i)) ?
+			     protocol->deregister_vocoder : protocol->deregister_legacy;
+
+		if (!(cal->registered & BIT(i)))
+			continue;
+		ret = q6voice_shared_command(mode, protocol->service, opcode, NULL, 0,
+					     0, NULL, cal->lease);
+		if (ret && ret != -ENOENT)
+			return ret;
+		cal->registered &= ~BIT(i);
 	}
 	return 0;
 }
