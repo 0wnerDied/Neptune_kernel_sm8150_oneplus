@@ -133,7 +133,8 @@ static int camx_validate_power(const u8 *cur, size_t len)
 }
 
 int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
-			   unsigned int addr, u16 slot, struct camx_probe_info *out)
+			   u16 addr, enum camx_sensor_slot slot, u8 data_type,
+			   struct camx_probe_info *out)
 {
 	struct camx_sensor_packet pkt;
 	struct camx_sensor_cmd_buf cmd[2];
@@ -166,20 +167,13 @@ int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
 		return ret;
 	if (data.slave_addr != addr << 1 || data.cmd_type != CAMX_I2C_INFO ||
 	    data.i2c_freq_mode > CAMX_I2C_MAX_MODE || data.chip.slot != slot ||
-	    data.chip.addr_type != CAMX_I2C_WORD || data.chip.data_type != CAMX_I2C_WORD ||
+	    data.chip.addr_type != CAMX_I2C_WORD || data.chip.data_type != data_type ||
 	    data.chip.op_code != CAMX_PROBE_OP || data.chip.cmd_type != CAMX_PROBE_CMD ||
 	    (data.chip.data_mask && data.chip.data_mask != U16_MAX) ||
 	    data.vendor.addr_type != CAMX_I2C_WORD || data.vendor.data_type != CAMX_I2C_BYTE ||
 	    data.vendor.op_code != CAMX_PROBE_OP || data.vendor.cmd_type != CAMX_PROBE_CMD ||
 	    data.vendor.data_mask)
 		return -EINVAL;
-
-	/* Guacamole's module selector uses two bytes of the shared EEPROM. */
-	if (data.vendor.reserved != CAMX_TELEPHOTO_EEPROM_ADDR << 1 ||
-	    data.vendor.reg_addr != ((CAMX_TELEPHOTO_VENDOR_REG + 1) << 16 |
-				     CAMX_TELEPHOTO_VENDOR_REG) ||
-	    (data.vendor.expected_data != 3 && data.vendor.expected_data != 6))
-		return -EOPNOTSUPP;
 
 	ret = camx_read(mem, cmd[1].handle, cmd[1].offset, cmd[1].size,
 			cmd[1].length, power);
@@ -192,7 +186,9 @@ int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
 	*out = (struct camx_probe_info) {
 		.chip_reg = data.chip.reg_addr,
 		.chip_id = data.chip.expected_data,
+		.vendor_reg = data.vendor.reg_addr,
 		.vendor_id = data.vendor.expected_data,
+		.vendor_addr = data.vendor.reserved,
 	};
 
 	return 0;

@@ -151,7 +151,7 @@ static int camss_camx_release(struct file *file)
 	struct camss_camx_file *ctx = container_of(fh, typeof(*ctx), fh);
 
 	mutex_lock(&camx->lock);
-	camss_camx_sensor_release(camx);
+	camss_camx_sensors_release(camx);
 	if (ctx->mem)
 		cam_crm_mem_close(ctx->mem);
 	camx->owner = NULL;

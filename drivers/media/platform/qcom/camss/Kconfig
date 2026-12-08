@@ -16,3 +16,8 @@ config VIDEO_QCOM_CAMSS_CAMX
 	  using the native SM8150 camera capture device. The legacy node
 	  uses its translated DMA domain and owns handles for the lifetime
 	  of an open file. Enable this for CamX ABI testing.
+
+config VIDEO_QCOM_CAMSS_CAMX_SENSORS
+	bool
+	depends on VIDEO_QCOM_CAMSS_CAMX
+	default y if VIDEO_S5K3M5=y || VIDEO_IMX586=y
