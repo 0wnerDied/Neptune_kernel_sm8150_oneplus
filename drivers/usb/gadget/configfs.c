@@ -5,6 +5,7 @@
 #include <linux/device.h>
 #include <linux/kstrtox.h>
 #include <linux/nls.h>
+#include <linux/usb/android_accessory.h>
 #include <linux/usb/composite.h>
 #include <linux/usb/func_utils.h>
 #include <linux/usb/gadget_configfs.h>
@@ -649,6 +650,7 @@ static struct config_group *function_make(
 
 	mutex_lock(&gi->lock);
 	list_add_tail(&fi->cfs_list, &gi->available_func);
+	android_acc_set_owner(fi, &gi->cdev);
 	mutex_unlock(&gi->lock);
 	return &fi->group;
 }
