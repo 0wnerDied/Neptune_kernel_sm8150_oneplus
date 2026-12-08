@@ -10,6 +10,7 @@
 #include "camss-camx.h"
 #include "camss.h"
 
+struct cam_config_dev_cmd;
 struct cam_crm_memory;
 struct camss_camx_flash;
 struct camss_camx_sensor;
@@ -155,5 +156,7 @@ struct camx_probe_info {
 int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
 			   u16 addr, enum camx_sensor_slot slot, u8 data_type,
 			   struct camx_probe_info *out);
+int camss_camx_configure_s5k3m5(struct v4l2_subdev *sd, struct cam_crm_memory *mem,
+				const struct cam_config_dev_cmd *config);
 
 #endif
