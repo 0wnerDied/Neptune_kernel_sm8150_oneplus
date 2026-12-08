@@ -26,6 +26,7 @@
 
 /* CSID hardware can demultiplex up to 4 outputs */
 #define MSM_CSID_MAX_SRC_STREAMS	4
+#define MSM_CSID_IPP			3
 
 #define CSID_RESET_TIMEOUT_MS 500
 
@@ -71,6 +72,27 @@ struct csid_phy_config {
 	u32 lane_assign;
 	u32 en_vc;
 	u8 need_vc_update;
+};
+
+struct csid_rdi_filter {
+	u16 unpack_width;
+	u16 unpack_height;
+	u8 vc;
+	u8 dt;
+	u8 dt_id;
+};
+
+enum csid_ipp_sync {
+	CSID_IPP_SYNC_NONE,
+	CSID_IPP_SYNC_MASTER,
+	CSID_IPP_SYNC_SLAVE,
+};
+
+struct csid_ipp_split {
+	u16 first_pixel;
+	u16 last_pixel;
+	enum csid_ipp_sync sync;
+	u8 master;
 };
 
 struct csid_device;
@@ -141,6 +163,7 @@ struct csid_hw_ops {
 };
 
 struct csid_subdev_resources {
+	bool has_ipp;
 	bool is_lite;
 	const struct csid_hw_ops *hw_ops;
 	const struct parent_dev_ops *parent_dev_ops;
@@ -164,6 +187,9 @@ struct csid_device {
 	struct csid_testgen_config testgen;
 	bool tpg_linked;
 	struct csid_phy_config phy;
+	struct csid_rdi_filter rdi_filter[MSM_CSID_IPP];
+	struct csid_ipp_split ipp_split;
+	unsigned long camx_paths;
 	struct v4l2_mbus_framefmt fmt[MSM_CSID_PADS_NUM];
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *testgen_mode;
@@ -197,6 +223,8 @@ const struct csid_format_info *csid_get_fmt_entry(const struct csid_format_info 
 						  unsigned int nformats,
 						  u32 code);
 
+int camss_csid_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			  struct v4l2_subdev_format *fmt);
 int msm_csid_subdev_init(struct camss *camss, struct csid_device *csid,
 			 const struct camss_subdev_resources *res, u8 id);
 
@@ -218,6 +246,7 @@ extern const struct csid_hw_ops csid_ops_4_7;
 extern const struct csid_hw_ops csid_ops_340;
 extern const struct csid_hw_ops csid_ops_680;
 extern const struct csid_hw_ops csid_ops_gen2;
+u64 camss_csid_gen2_sof_ns(const struct csid_device *csid, u8 port);
 extern const struct csid_hw_ops csid_ops_gen3;
 
 /*
@@ -226,7 +255,7 @@ extern const struct csid_hw_ops csid_ops_gen3;
  *
  * Return whether CSID is CSID lite
  */
-bool csid_is_lite(struct csid_device *csid);
+bool csid_is_lite(const struct csid_device *csid);
 
 /*
  * csid_hw_version - CSID hardware version query

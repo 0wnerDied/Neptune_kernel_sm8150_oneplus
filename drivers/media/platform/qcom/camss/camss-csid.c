@@ -682,69 +682,55 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
 	struct csid_device *csid = v4l2_get_subdevdata(sd);
 	struct camss *camss = csid->camss;
 	struct device *dev = camss->dev;
-	int ret = 0;
+	int ret;
 
-	if (on) {
-		/*
-		 * From SDM845 onwards, the VFE needs to be powered on before
-		 * switching on the CSID. Do so unconditionally, as there is no
-		 * drawback in following the same powering order on older SoCs.
-		 */
-		ret = csid->res->parent_dev_ops->get(camss, csid->id);
-		if (ret < 0)
-			return ret;
-
-		ret = pm_runtime_resume_and_get(dev);
-		if (ret < 0)
-			return ret;
-
-		ret = regulator_bulk_enable(csid->num_supplies,
-					    csid->supplies);
-		if (ret < 0) {
-			pm_runtime_put_sync(dev);
-			return ret;
-		}
-
-		ret = csid_set_clock_rates(csid);
-		if (ret < 0) {
-			regulator_bulk_disable(csid->num_supplies,
-					       csid->supplies);
-			pm_runtime_put_sync(dev);
-			return ret;
-		}
-
-		ret = camss_enable_clocks(csid->nclocks, csid->clock, dev);
-		if (ret < 0) {
-			regulator_bulk_disable(csid->num_supplies,
-					       csid->supplies);
-			pm_runtime_put_sync(dev);
-			return ret;
-		}
-
-		csid->phy.need_vc_update = true;
-
-		enable_irq(csid->irq);
-
-		ret = csid->res->hw_ops->reset(csid);
-		if (ret < 0) {
-			disable_irq(csid->irq);
-			camss_disable_clocks(csid->nclocks, csid->clock);
-			regulator_bulk_disable(csid->num_supplies,
-					       csid->supplies);
-			pm_runtime_put_sync(dev);
-			return ret;
-		}
-
-		csid->res->hw_ops->hw_version(csid);
-	} else {
+	if (!on) {
 		disable_irq(csid->irq);
 		camss_disable_clocks(csid->nclocks, csid->clock);
-		regulator_bulk_disable(csid->num_supplies,
-				       csid->supplies);
+		regulator_bulk_disable(csid->num_supplies, csid->supplies);
 		pm_runtime_put_sync(dev);
 		csid->res->parent_dev_ops->put(camss, csid->id);
+		return 0;
 	}
 
+	/*
+	 * From SDM845 onwards, power the VFE before switching on the CSID.
+	 * Follow the same ordering on older SoCs.
+	 */
+	ret = csid->res->parent_dev_ops->get(camss, csid->id);
+	if (ret < 0)
+		return ret;
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		goto put_parent;
+	ret = regulator_bulk_enable(csid->num_supplies, csid->supplies);
+	if (ret < 0)
+		goto put_runtime;
+	ret = csid_set_clock_rates(csid);
+	if (ret < 0)
+		goto disable_supplies;
+	ret = camss_enable_clocks(csid->nclocks, csid->clock, dev);
+	if (ret < 0)
+		goto disable_supplies;
+
+	csid->phy.need_vc_update = true;
+	enable_irq(csid->irq);
+	ret = csid->res->hw_ops->reset(csid);
+	if (ret < 0)
+		goto disable_clocks;
+
+	csid->res->hw_ops->hw_version(csid);
+	return 0;
+
+disable_clocks:
+	disable_irq(csid->irq);
+	camss_disable_clocks(csid->nclocks, csid->clock);
+disable_supplies:
+	regulator_bulk_disable(csid->num_supplies, csid->supplies);
+put_runtime:
+	pm_runtime_put_sync(dev);
+put_parent:
+	csid->res->parent_dev_ops->put(camss, csid->id);
 	return ret;
 }
 
@@ -777,7 +763,8 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 			return -ENOLINK;
 	}
 
-	if (csid->phy.need_vc_update) {
+	if (csid->phy.need_vc_update || csid->camx_paths ||
+	    (csid->res->has_ipp && csid->phy.en_vc)) {
 		csid->res->hw_ops->configure_stream(csid, enable);
 		csid->phy.need_vc_update = false;
 	}
@@ -979,16 +966,15 @@ static int csid_get_format(struct v4l2_subdev *sd,
 }
 
 /*
- * csid_set_format - Handle set format by pads subdev method
+ * camss_csid_set_format - Handle set format by pads subdev method
  * @sd: CSID V4L2 subdevice
  * @sd_state: V4L2 subdev state
  * @fmt: pointer to v4l2 subdev format structure
  *
  * Return -EINVAL or zero on success
  */
-static int csid_set_format(struct v4l2_subdev *sd,
-			   struct v4l2_subdev_state *sd_state,
-			   struct v4l2_subdev_format *fmt)
+int camss_csid_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			  struct v4l2_subdev_format *fmt)
 {
 	struct csid_device *csid = v4l2_get_subdevdata(sd);
 	struct v4l2_mbus_framefmt *format;
@@ -1014,6 +1000,12 @@ static int csid_set_format(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static int csid_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			   struct v4l2_subdev_format *fmt)
+{
+	return camss_set_user_pad_format(sd, sd_state, fmt, camss_csid_set_format);
+}
+
 /*
  * csid_init_formats - Initialize formats on all pads
  * @sd: CSID V4L2 subdevice
@@ -1036,7 +1028,7 @@ static int csid_init_formats(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 		}
 	};
 
-	return csid_set_format(sd, fh ? fh->state : NULL, &format);
+	return camss_csid_set_format(sd, fh ? fh->state : NULL, &format);
 }
 
 /*
@@ -1303,11 +1295,22 @@ static int csid_link_setup(struct media_entity *entity,
 		struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(entity);
 		struct csid_device *csid = v4l2_get_subdevdata(sd);
 		struct device *dev = csid->camss->dev;
+		u32 channel = BIT(local->index - MSM_CSID_PAD_FIRST_SRC);
 
-		if (flags & MEDIA_LNK_FL_ENABLED)
-			csid->phy.en_vc |= BIT(local->index - 1);
-		else
-			csid->phy.en_vc &= ~BIT(local->index - 1);
+		if (flags & MEDIA_LNK_FL_ENABLED) {
+			u32 channels = csid->phy.en_vc | channel;
+
+			/* CamX starts and stops its CSI-2 paths as a group. */
+			if ((csid->camx_paths ||
+			     (csid->res->has_ipp && csid->phy.en_vc &&
+			      (channels & BIT(MSM_CSID_IPP)))) &&
+			    (channels & ~csid->camx_paths))
+				return -EBUSY;
+
+			csid->phy.en_vc |= channel;
+		} else {
+			csid->phy.en_vc &= ~channel;
+		}
 
 		csid->phy.need_vc_update = true;
 
@@ -1443,7 +1446,7 @@ void msm_csid_unregister_entity(struct csid_device *csid)
 		v4l2_ctrl_handler_free(&csid->ctrls);
 }
 
-inline bool csid_is_lite(struct csid_device *csid)
+bool csid_is_lite(const struct csid_device *csid)
 {
 	return csid->camss->res->csid_res[csid->id].csid.is_lite;
 }

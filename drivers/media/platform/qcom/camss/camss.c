@@ -2028,6 +2028,7 @@ static const struct camss_subdev_resources csid_res_sm8150[] = {
 		.reg = { "csid0" },
 		.interrupt = { "csid0" },
 		.csid = {
+			.has_ipp = true,
 			.hw_ops = &csid_ops_gen2,
 			.parent_dev_ops = &vfe_parent_dev_ops,
 			.formats = &csid_formats_gen2
@@ -2043,6 +2044,7 @@ static const struct camss_subdev_resources csid_res_sm8150[] = {
 		.reg = { "csid1" },
 		.interrupt = { "csid1" },
 		.csid = {
+			.has_ipp = true,
 			.hw_ops = &csid_ops_gen2,
 			.parent_dev_ops = &vfe_parent_dev_ops,
 			.formats = &csid_formats_gen2
@@ -2086,19 +2088,19 @@ static const struct camss_subdev_resources vfe_res_sm8150[] = {
 		.clock = { "gcc_axi_hf", "cpas_ahb", "camnoc_axi",
 			   "vfe0", "vfe0_axi" },
 		.clock_rate = { {}, {},
-				{ 19200000, 150000000, 266666667,
-				  320000000, 400000000, 480000000 },
+				{ 400000000 },
 				{ 400000000, 558000000, 637000000, 847000000, 950000000 },
 				{ 0 } },
 		.reg = { "vfe0" },
 		.interrupt = { "vfe0" },
 		.vfe = {
 			.line_num = 4,
+			.camif_wm = VFE_175_CAMIF_RAW_WM,
 			.has_pd = true,
 			.pd_name = "ife0",
 			.hw_ops = &vfe_ops_170,
 			.formats_rdi = &vfe_formats_rdi_845,
-			.formats_pix = &vfe_formats_pix_845
+			.formats_pix = &vfe_formats_camif_8150
 		}
 	},
 	/* VFE1 */
@@ -2106,19 +2108,19 @@ static const struct camss_subdev_resources vfe_res_sm8150[] = {
 		.clock = { "gcc_axi_hf", "cpas_ahb", "camnoc_axi",
 			   "vfe1", "vfe1_axi" },
 		.clock_rate = { {}, {},
-				{ 19200000, 150000000, 266666667,
-				  320000000, 400000000, 480000000 },
+				{ 400000000 },
 				{ 400000000, 558000000, 637000000, 847000000, 950000000 },
 				{ 0 } },
 		.reg = { "vfe1" },
 		.interrupt = { "vfe1" },
 		.vfe = {
 			.line_num = 4,
+			.camif_wm = VFE_175_CAMIF_RAW_WM,
 			.has_pd = true,
 			.pd_name = "ife1",
 			.hw_ops = &vfe_ops_170,
 			.formats_rdi = &vfe_formats_rdi_845,
-			.formats_pix = &vfe_formats_pix_845
+			.formats_pix = &vfe_formats_camif_8150
 		}
 	},
 	/* VFE_LITE_0 */
@@ -2126,8 +2128,7 @@ static const struct camss_subdev_resources vfe_res_sm8150[] = {
 		.clock = { "gcc_axi_hf", "cpas_ahb", "camnoc_axi",
 			   "vfe_lite0" },
 		.clock_rate = { {}, {},
-				{ 19200000, 150000000, 266666667,
-				  320000000, 400000000, 480000000 },
+				{ 400000000 },
 				{ 320000000, 400000000, 480000000, 600000000 } },
 		.reg = { "vfe_lite0" },
 		.interrupt = { "vfe_lite0" },
@@ -2144,8 +2145,7 @@ static const struct camss_subdev_resources vfe_res_sm8150[] = {
 		.clock = { "gcc_axi_hf", "cpas_ahb", "camnoc_axi",
 			   "vfe_lite1" },
 		.clock_rate = { {}, {},
-				{ 19200000, 150000000, 266666667,
-				  320000000, 400000000, 480000000 },
+				{ 400000000 },
 				{ 320000000, 400000000, 480000000, 600000000 } },
 		.reg = { "vfe_lite1" },
 		.interrupt = { "vfe_lite1" },
@@ -5031,7 +5031,8 @@ static int camss_parse_endpoint_node(struct camss *camss,
 		lncfg->clk.pos = mipi_csi2->clock_lane;
 		lncfg->clk.pol = mipi_csi2->lane_polarities[0];
 	}
-	lncfg->num_data = mipi_csi2->num_data_lanes;
+	csd->interface.wired_lanes = mipi_csi2->num_data_lanes;
+	lncfg->num_data = csd->interface.wired_lanes;
 
 	lncfg->data = devm_kcalloc(dev,
 				   lncfg->num_data, sizeof(*lncfg->data),
@@ -5061,7 +5062,12 @@ static int camss_parse_ports(struct camss *camss)
 	int ret;
 
 	fwnode_graph_for_each_endpoint(fwnode, ep) {
+		struct fwnode_handle *remote __free(fwnode_handle) =
+			fwnode_graph_get_remote_port_parent(ep);
 		struct camss_async_subdev *csd;
+
+		if (remote && !fwnode_device_is_available(remote))
+			continue;
 
 		csd = v4l2_async_nf_add_fwnode_remote(&camss->notifier, ep,
 						      typeof(*csd));
@@ -5169,7 +5175,7 @@ static int camss_init_subdevices(struct camss *camss)
  * @src_name: name for source of the link
  * @sink_name: name for sink of the link
  */
-inline void camss_link_err(struct camss *camss,
+static void camss_link_err(struct camss *camss,
 			   const char *src_name,
 			   const char *sink_name,
 			   int ret)
@@ -5268,6 +5274,9 @@ static int camss_link_entities(struct camss *camss)
 				for (j = 0; j < camss->vfe[k].res->line_num; j++) {
 					struct v4l2_subdev *csid = &camss->csid[i].subdev;
 					struct v4l2_subdev *vfe = &camss->vfe[k].line[j].subdev;
+
+					if (camss->res->version == CAMSS_8150 && i != k)
+						continue;
 
 					ret = media_create_pad_link(&csid->entity,
 								    MSM_CSID_PAD_FIRST_SRC + j,
@@ -5437,56 +5446,79 @@ static int camss_subdev_notifier_bound(struct v4l2_async_notifier *async,
 		container_of(asd, struct camss_async_subdev, asd);
 	u8 id = csd->interface.csiphy_id;
 	struct csiphy_device *csiphy = &camss->csiphy[id];
+	struct media_entity *sensor = &subdev->entity;
+	struct media_entity *input = &csiphy->subdev.entity;
+	unsigned int lanes = csd->interface.wired_lanes;
+	unsigned int i;
+	int ret;
 
-	csiphy->cfg.csi2 = &csd->interface.csi2;
-	subdev->host_priv = csiphy;
+	for (i = 0; i < sensor->num_pads; i++) {
+		if (sensor->pads[i].flags & MEDIA_PAD_FL_SOURCE)
+			break;
+	}
+	if (i == sensor->num_pads) {
+		dev_err(camss->dev, "No source pad in external entity\n");
+		return -EINVAL;
+	}
 
-	return 0;
+	/* A replaceable module may use only the first pair of wired lanes. */
+	if (camss->res->version == CAMSS_8150 &&
+	    csd->interface.csi2.lane_cfg.bus_type == V4L2_MBUS_CSI2_DPHY &&
+	    v4l2_subdev_has_op(subdev, pad, get_mbus_config)) {
+		struct v4l2_mbus_config config = {};
+
+		ret = v4l2_subdev_call(subdev, pad, get_mbus_config, i, &config);
+		if (ret)
+			return ret;
+		if (config.type != V4L2_MBUS_CSI2_DPHY ||
+		    !config.bus.mipi_csi2.num_data_lanes ||
+		    config.bus.mipi_csi2.num_data_lanes > lanes)
+			return -EINVAL;
+		lanes = config.bus.mipi_csi2.num_data_lanes;
+	}
+
+	mutex_lock(&camss->media_dev.graph_mutex);
+	ret = media_create_pad_link(sensor, i, input, MSM_CSIPHY_PAD_SINK,
+				    MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED);
+	if (!ret) {
+		csd->interface.csi2.lane_cfg.num_data = lanes;
+		csiphy->cfg.csi2 = &csd->interface.csi2;
+		subdev->host_priv = csiphy;
+	}
+	mutex_unlock(&camss->media_dev.graph_mutex);
+	if (ret) {
+		camss_link_err(camss, sensor->name, input->name, ret);
+		return ret;
+	}
+
+	ret = v4l2_device_register_subdev_node(subdev);
+	if (!ret)
+		camss_camx_bind_sensor(camss, subdev, id);
+
+	return ret;
 }
 
 static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
 {
 	struct camss *camss = container_of(async, struct camss, notifier);
-	struct v4l2_device *v4l2_dev = &camss->v4l2_dev;
-	struct v4l2_subdev *sd;
 
-	list_for_each_entry(sd, &v4l2_dev->subdevs, list) {
-		struct csiphy_device *csiphy = sd->host_priv;
-		struct media_entity *input, *sensor;
-		unsigned int i;
-		int ret;
-
-		if (!csiphy)
-			continue;
-
-		input = &csiphy->subdev.entity;
-		sensor = &sd->entity;
-
-		for (i = 0; i < sensor->num_pads; i++) {
-			if (sensor->pads[i].flags & MEDIA_PAD_FL_SOURCE)
-				break;
-		}
-		if (i == sensor->num_pads) {
-			dev_err(camss->dev,
-				"No source pad in external entity\n");
-			return -EINVAL;
-		}
-
-		ret = media_create_pad_link(sensor, i, input,
-					    MSM_CSIPHY_PAD_SINK,
-					    MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED);
-		if (ret < 0) {
-			camss_link_err(camss, sensor->name, input->name, ret);
-			return ret;
-		}
-	}
-
+	/* Register ancillary subdevices from the sensor notifiers. */
 	return v4l2_device_register_subdev_nodes(&camss->v4l2_dev);
+}
+
+static void camss_subdev_notifier_unbind(struct v4l2_async_notifier *async,
+					 struct v4l2_subdev *subdev,
+					 struct v4l2_async_connection *asd)
+{
+	struct camss *camss = container_of(async, struct camss, notifier);
+
+	camss_camx_unbind_sensor(camss, subdev);
 }
 
 static const struct v4l2_async_notifier_operations camss_subdev_notifier_ops = {
 	.bound = camss_subdev_notifier_bound,
 	.complete = camss_subdev_notifier_complete,
+	.unbind = camss_subdev_notifier_unbind,
 };
 
 static const struct media_device_ops camss_media_ops = {
@@ -5632,6 +5664,26 @@ static int camss_probe(struct platform_device *pdev)
 	camss->dev = dev;
 	platform_set_drvdata(pdev, camss);
 
+	ret = camss_camx_icp_prepare(camss);
+	if (ret)
+		return dev_err_probe(dev, ret, "Cannot prepare camera image processor\n");
+
+	ret = camss_camx_jpeg_prepare(camss);
+	if (ret)
+		return dev_err_probe(dev, ret, "Cannot prepare camera JPEG engines\n");
+
+	ret = camss_camx_fd_prepare(camss);
+	if (ret)
+		return dev_err_probe(dev, ret, "Cannot prepare face detection engine\n");
+
+	ret = camss_camx_lrme_prepare(camss);
+	if (ret)
+		return dev_err_probe(dev, ret, "Cannot prepare camera motion estimator\n");
+
+	ret = camss_camx_flash_prepare(camss);
+	if (ret)
+		return dev_err_probe(dev, ret, "Cannot prepare rear camera LEDs\n");
+
 	camss->csiphy = devm_kcalloc(dev, camss->res->csiphy_num,
 				     sizeof(*camss->csiphy), GFP_KERNEL);
 	if (!camss->csiphy)
@@ -5710,12 +5762,17 @@ static int camss_probe(struct platform_device *pdev)
 	if (ret < 0)
 		goto err_register_subdevs;
 
+	ret = v4l2_device_register_subdev_nodes(&camss->v4l2_dev);
+	if (ret < 0)
+		goto err_register_subdevs;
+
 	ret = media_device_register(&camss->media_dev);
 	if (ret < 0) {
 		dev_err(dev, "Failed to register media device: %d\n", ret);
 		goto err_register_subdevs;
 	}
 
+	camss_camx_register(camss);
 	camss->notifier.ops = &camss_subdev_notifier_ops;
 	ret = v4l2_async_nf_register(&camss->notifier);
 	if (ret) {
@@ -5727,6 +5784,7 @@ static int camss_probe(struct platform_device *pdev)
 	return 0;
 
 err_media_device_unregister:
+	camss_camx_unregister(camss);
 	media_device_unregister(&camss->media_dev);
 err_register_subdevs:
 	camss_unregister_entities(camss);
@@ -5762,6 +5820,7 @@ static void camss_remove(struct platform_device *pdev)
 	struct camss *camss = platform_get_drvdata(pdev);
 
 	v4l2_async_nf_unregister(&camss->notifier);
+	camss_camx_unregister(camss);
 	v4l2_async_nf_cleanup(&camss->notifier);
 	camss_unregister_entities(camss);
 

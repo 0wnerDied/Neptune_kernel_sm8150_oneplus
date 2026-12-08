@@ -22,7 +22,14 @@
 struct camss_buffer {
 	struct vb2_v4l2_buffer vb;
 	dma_addr_t addr[3];
+	const dma_addr_t *extended_addr;
+	unsigned long write_mask;
+	unsigned long batch_mask;
+	u32 frame_inc;
+	u16 stats_mask;
+	u8 hfr_period;
 	struct list_head queue;
+	void (*done)(struct camss_buffer *buf, enum vb2_buffer_state state);
 };
 
 struct camss_video;
@@ -41,6 +48,7 @@ struct camss_video {
 	struct v4l2_format active_fmt;
 	enum v4l2_buf_type type;
 	struct media_pipeline pipe;
+	bool camx_reserved;
 	const struct camss_video_ops *ops;
 	struct mutex lock;
 	struct mutex q_lock;
@@ -50,6 +58,7 @@ struct camss_video {
 	unsigned int nformats;
 };
 
+int camss_video_get_subdev_format(struct camss_video *video, struct v4l2_format *format);
 int msm_video_register(struct camss_video *video, struct v4l2_device *v4l2_dev,
 		       const char *name);
 

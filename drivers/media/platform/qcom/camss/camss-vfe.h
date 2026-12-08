@@ -25,6 +25,19 @@
 
 #define MSM_VFE_IMAGE_MASTERS_NUM 7
 #define MSM_VFE_COMPOSITE_IRQ_NUM 4
+#define VFE_175_FULL_LUMA_WM 3
+#define VFE_175_FULL_CHROMA_WM 4
+#define VFE_175_CAMIF_RAW_WM 9
+#define VFE_175_DISPLAY_LUMA_WM 20
+#define VFE_175_DISPLAY_CHROMA_WM 21
+#define VFE_175_BUS_WM_COUNT 24
+#define VFE_175_COMP_COUNT 6
+#define VFE_175_STATS_WM_BASE 11
+#define VFE_175_STATS_COUNT 9
+#define VFE_175_FD_LUMA_WM 7
+#define VFE_175_FD_CHROMA_WM 8
+#define VFE_175_AUX_COUNT (4 + VFE_175_STATS_COUNT)
+#define VFE_175_CAMIF_MAX_PLANES (2 + VFE_175_AUX_COUNT)
 
 /* VFE halt timeout */
 #define VFE_HALT_TIMEOUT_MS 100
@@ -56,9 +69,63 @@ enum vfe_line_id {
 	VFE_LINE_NUM_MAX = 4
 };
 
+enum vfe_175_camif_output {
+	VFE_175_CAMIF_RAW,
+	VFE_175_CAMIF_FULL,
+	VFE_175_CAMIF_DISPLAY,
+};
+
+struct vfe_175_plane_layout {
+	u32 stride;
+	u32 size;
+};
+
+enum vfe_175_aux_type {
+	VFE_175_AUX_DOWNSCALE,
+	VFE_175_AUX_STATS16,
+	VFE_175_AUX_STATS64,
+	VFE_175_AUX_FD_YUV,
+	VFE_175_AUX_FD_VU,
+};
+
+struct vfe_175_aux_output {
+	struct vfe_175_plane_layout plane;
+	u16 width;
+	u16 height;
+	u8 wm;
+	enum vfe_175_aux_type type;
+};
+
+enum vfe_175_ubwc_format {
+	VFE_175_UBWC_DISABLED,
+	VFE_175_UBWC_NV12,
+	VFE_175_UBWC_NV12_4R,
+	VFE_175_UBWC_TP10,
+};
+
+struct vfe_175_ubwc_plane {
+	u32 metadata_stride;
+	u32 metadata_size;
+	u32 mode;
+	u32 loss_config;
+	u32 tile;
+};
+
+struct vfe_175_ubwc_config {
+	enum vfe_175_ubwc_format format;
+	struct vfe_175_ubwc_plane plane[2];
+};
+
+struct vfe_175_stripe {
+	u32 width;
+	/* Linear byte offset or UBWC horizontal start pixel. */
+	u32 offset;
+	u32 tile;
+};
+
 struct vfe_output {
 	u8 wm_num;
-	u8 wm_idx[3];
+	u8 wm_idx[VFE_175_CAMIF_MAX_PLANES];
 
 	struct camss_buffer *buf[2];
 	struct camss_buffer *last_buffer;
@@ -77,11 +144,15 @@ struct vfe_output {
 	};
 	enum vfe_output_state state;
 	unsigned int sequence;
+	u8 comp_pending;
+	u32 wm_pending;
 
 	int wait_reg_update;
 	struct completion sof;
 	struct completion reg_update;
 };
+
+struct camss_camx_ife;
 
 struct vfe_line {
 	enum vfe_line_id id;
@@ -91,6 +162,19 @@ struct vfe_line {
 	struct v4l2_rect compose;
 	struct v4l2_rect crop;
 	struct camss_video video_out;
+	struct camss_camx_ife *camx_ife;
+	u32 camx_rdi_payload;
+	bool camx_rdi_unpack;
+	enum vfe_175_camif_output camif_output;
+	struct vfe_175_plane_layout camif_planes[2];
+	struct vfe_175_ubwc_config camif_ubwc;
+	struct vfe_175_stripe camx_stripes[VFE_175_CAMIF_MAX_PLANES];
+	unsigned long camx_sync_mask;
+	u8 camx_comp_group[VFE_175_CAMIF_MAX_PLANES];
+	u32 rdi_frame_inc;
+	u32 rdi_batch_addresses;
+	struct vfe_175_aux_output aux[VFE_175_AUX_COUNT];
+	u8 num_aux;
 	struct vfe_output output;
 	const struct camss_format_info *formats;
 	unsigned int nformats;
@@ -117,6 +201,8 @@ struct vfe_hw_ops {
 	void (*vfe_wm_start)(struct vfe_device *vfe, u8 wm,
 			     struct vfe_line *line);
 	void (*vfe_wm_stop)(struct vfe_device *vfe, u8 wm);
+	void (*vfe_select_wms)(struct vfe_device *vfe, struct vfe_line *line,
+			      unsigned long mask, const struct camss_buffer *buf);
 	void (*vfe_buf_done)(struct vfe_device *vfe, int port_id);
 	void (*vfe_wm_update)(struct vfe_device *vfe, u8 wm, u32 addr,
 			      struct vfe_line *line);
@@ -134,6 +220,7 @@ struct vfe_isr_ops {
 struct vfe_subdev_resources {
 	bool is_lite;
 	u8 line_num;
+	u8 camif_wm;
 	bool has_pd;
 	char *pd_name;
 	bool has_vbif;
@@ -159,7 +246,13 @@ struct vfe_device {
 	struct mutex stream_lock;
 	int stream_count;
 	spinlock_t output_lock;
-	enum vfe_line_id wm_output_map[MSM_VFE_IMAGE_MASTERS_NUM];
+	struct camss_camx_ife *camx_rdi;
+	struct {
+		u32 top[2];
+		u32 bus[3];
+		u8 sofs;
+	} camx_irq;
+	enum vfe_line_id wm_output_map[VFE_175_BUS_WM_COUNT];
 	struct vfe_line line[VFE_LINE_NUM_MAX];
 	u32 reg_update;
 	u8 was_streaming;
@@ -171,8 +264,20 @@ struct vfe_device {
 	struct device_link *genpd_link;
 };
 
+static inline bool vfe_line_is_camif_raw(struct vfe_line *line)
+{
+	return line->id == VFE_LINE_PIX && to_vfe(line)->res->camif_wm;
+}
+
+static inline bool vfe_175_camif_has_chroma(const struct vfe_line *line)
+{
+	return line->camif_output != VFE_175_CAMIF_RAW;
+}
+
 struct camss_subdev_resources;
 
+int camss_vfe_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			 struct v4l2_subdev_format *fmt);
 int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 			const struct camss_subdev_resources *res, u8 id);
 
@@ -221,6 +326,7 @@ int vfe_reset(struct vfe_device *vfe);
  * Return 0 on success or a negative error code otherwise
  */
 int vfe_disable(struct vfe_line *line);
+void vfe_disable_output_v2(struct vfe_line *line);
 
 /*
  * vfe_pm_domain_off - Disable power domains specific to this VFE.
@@ -240,6 +346,7 @@ extern const struct camss_formats vfe_formats_rdi_8x96;
 extern const struct camss_formats vfe_formats_pix_8x96;
 extern const struct camss_formats vfe_formats_rdi_845;
 extern const struct camss_formats vfe_formats_pix_845;
+extern const struct camss_formats vfe_formats_camif_8150;
 
 extern const struct vfe_hw_ops vfe_ops_4_1;
 extern const struct vfe_hw_ops vfe_ops_4_7;
@@ -284,6 +391,7 @@ int vfe_enable_v2(struct vfe_line *line);
  * @wm: Write master id
  */
 void vfe_buf_done(struct vfe_device *vfe, int wm);
+void vfe_buf_comp_done(struct vfe_device *vfe, int wm, u8 groups, u32 clients);
 
 /*
  * vfe_get_output_v2 - Get vfe output line
@@ -299,7 +407,7 @@ int vfe_get_output_v2(struct vfe_line *line);
  *
  * Return 0 on success or a negative error code otherwise
  */
-int vfe_enable_output_v2(struct vfe_line *line);
+int vfe_enable_output_v2(struct vfe_line *line, bool defer_update);
 
 /*
  * vfe_queue_buffer_v2 - Add empty buffer
@@ -313,5 +421,8 @@ int vfe_enable_output_v2(struct vfe_line *line);
  */
 int vfe_queue_buffer_v2(struct camss_video *vid,
 			struct camss_buffer *buf);
+void vfe_queue_camx_frame(struct vfe_device *vfe,
+			 struct camss_buffer * const buffers[VFE_LINE_NUM_MAX], unsigned long paths,
+			 unsigned long update);
 
 #endif /* QC_MSM_CAMSS_VFE_H */

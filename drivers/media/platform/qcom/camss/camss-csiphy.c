@@ -260,26 +260,31 @@ static int csiphy_set_power(struct v4l2_subdev *sd, int on)
 }
 
 /*
- * csiphy_stream_on - Enable streaming on CSIPHY module
+ * msm_csiphy_stream_on - Enable streaming on CSIPHY module
  * @csiphy: CSIPHY device
+ * @settle_count: Hardware settle count, or -1 to use the current link rate
  *
  * Helper function to enable streaming on CSIPHY module.
  * Main configuration of CSIPHY module is also done here.
  *
  * Return 0 on success or a negative error code otherwise
  */
-static int csiphy_stream_on(struct csiphy_device *csiphy)
+int msm_csiphy_stream_on(struct csiphy_device *csiphy, int settle_count)
 {
-	struct csiphy_config *cfg = &csiphy->cfg;
+	struct csiphy_config cfg = csiphy->cfg;
 	s64 link_freq;
-	u8 lane_mask = csiphy->res->hw_ops->get_lane_mask(&cfg->csi2->lane_cfg);
-	u8 bpp = csiphy_get_bpp(csiphy->res->formats->formats, csiphy->res->formats->nformats,
-				csiphy->fmt[MSM_CSIPHY_PAD_SINK].code);
-	u8 num_lanes = csiphy->cfg.csi2->lane_cfg.num_data;
+	u8 lane_mask, bpp, num_lanes;
 	u8 val;
 
+	if (!cfg.csi2)
+		return -ENOLINK;
+	cfg.settle_count = settle_count;
+	lane_mask = csiphy->res->hw_ops->get_lane_mask(&cfg.csi2->lane_cfg);
+	bpp = csiphy_get_bpp(csiphy->res->formats->formats, csiphy->res->formats->nformats,
+			     csiphy->fmt[MSM_CSIPHY_PAD_SINK].code);
+	num_lanes = cfg.csi2->lane_cfg.num_data;
 	link_freq = camss_get_link_freq(&csiphy->subdev.entity, bpp, num_lanes,
-				       csiphy->cfg.csi2->lane_cfg.bus_type ==
+				       cfg.csi2->lane_cfg.bus_type ==
 				       V4L2_MBUS_CSI2_CPHY);
 
 	if (link_freq < 0) {
@@ -290,12 +295,12 @@ static int csiphy_stream_on(struct csiphy_device *csiphy)
 
 	if (csiphy->base_clk_mux) {
 		val = readl_relaxed(csiphy->base_clk_mux);
-		if (cfg->combo_mode && (lane_mask & 0x18) == 0x18) {
+		if (cfg.combo_mode && (lane_mask & 0x18) == 0x18) {
 			val &= ~0xf0;
-			val |= cfg->csid_id << 4;
+			val |= cfg.csid_id << 4;
 		} else {
 			val &= ~0xf;
-			val |= cfg->csid_id;
+			val |= cfg.csid_id;
 		}
 		writel_relaxed(val, csiphy->base_clk_mux);
 
@@ -303,18 +308,18 @@ static int csiphy_stream_on(struct csiphy_device *csiphy)
 		wmb();
 	}
 
-	csiphy->res->hw_ops->lanes_enable(csiphy, cfg, link_freq, lane_mask);
+	csiphy->res->hw_ops->lanes_enable(csiphy, &cfg, link_freq, lane_mask);
 
 	return 0;
 }
 
 /*
- * csiphy_stream_off - Disable streaming on CSIPHY module
+ * msm_csiphy_stream_off - Disable streaming on CSIPHY module
  * @csiphy: CSIPHY device
  *
  * Helper function to disable streaming on CSIPHY module
  */
-static void csiphy_stream_off(struct csiphy_device *csiphy)
+void msm_csiphy_stream_off(struct csiphy_device *csiphy)
 {
 	csiphy->res->hw_ops->lanes_disable(csiphy, &csiphy->cfg);
 }
@@ -333,9 +338,9 @@ static int csiphy_set_stream(struct v4l2_subdev *sd, int enable)
 	int ret = 0;
 
 	if (enable)
-		ret = csiphy_stream_on(csiphy);
+		ret = msm_csiphy_stream_on(csiphy, -1);
 	else
-		csiphy_stream_off(csiphy);
+		msm_csiphy_stream_off(csiphy);
 
 	return ret;
 }
@@ -503,16 +508,15 @@ static int csiphy_get_format(struct v4l2_subdev *sd,
 }
 
 /*
- * csiphy_set_format - Handle set format by pads subdev method
+ * camss_csiphy_set_format - Handle set format by pads subdev method
  * @sd: CSIPHY V4L2 subdevice
  * @sd_state: V4L2 subdev state
  * @fmt: pointer to v4l2 subdev format structure
  *
  * Return -EINVAL or zero on success
  */
-static int csiphy_set_format(struct v4l2_subdev *sd,
-			     struct v4l2_subdev_state *sd_state,
-			     struct v4l2_subdev_format *fmt)
+int camss_csiphy_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			    struct v4l2_subdev_format *fmt)
 {
 	struct csiphy_device *csiphy = v4l2_get_subdevdata(sd);
 	struct v4l2_mbus_framefmt *format;
@@ -540,6 +544,12 @@ static int csiphy_set_format(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static int csiphy_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			     struct v4l2_subdev_format *fmt)
+{
+	return camss_set_user_pad_format(sd, sd_state, fmt, camss_csiphy_set_format);
+}
+
 /*
  * csiphy_init_formats - Initialize formats on all pads
  * @sd: CSIPHY V4L2 subdevice
@@ -563,7 +573,7 @@ static int csiphy_init_formats(struct v4l2_subdev *sd,
 		}
 	};
 
-	return csiphy_set_format(sd, fh ? fh->state : NULL, &format);
+	return camss_csiphy_set_format(sd, fh ? fh->state : NULL, &format);
 }
 
 static bool __printf(2, 3)
@@ -736,15 +746,17 @@ static int csiphy_link_setup(struct media_entity *entity,
 		struct csiphy_device *csiphy;
 		struct csid_device *csid;
 
-		if (media_pad_remote_pad_first(local))
-			return -EBUSY;
-
 		sd = media_entity_to_v4l2_subdev(entity);
 		csiphy = v4l2_get_subdevdata(sd);
 
 		sd = media_entity_to_v4l2_subdev(remote->entity);
 		csid = v4l2_get_subdevdata(sd);
 
+		if (media_pad_remote_pad_first(local)) {
+			u32 paths = BIT(csiphy->cfg.csid_id) | BIT(csid->id);
+
+			return (csiphy->camx_csid_mask & paths) == paths ? 0 : -EBUSY;
+		}
 		csiphy->cfg.csid_id = csid->id;
 	}
 
@@ -776,9 +788,20 @@ static const struct v4l2_subdev_internal_ops csiphy_v4l2_internal_ops = {
 	.open = csiphy_init_formats,
 };
 
+static int csiphy_link_validate(struct media_link *link)
+{
+	struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(link->sink->entity);
+	struct csiphy_device *csiphy = v4l2_get_subdevdata(sd);
+
+	if (link->source->entity == csiphy->camx_reserving)
+		return 0;
+
+	return v4l2_subdev_link_validate(link);
+}
+
 static const struct media_entity_operations csiphy_media_ops = {
 	.link_setup = csiphy_link_setup,
-	.link_validate = v4l2_subdev_link_validate,
+	.link_validate = csiphy_link_validate,
 };
 
 /*

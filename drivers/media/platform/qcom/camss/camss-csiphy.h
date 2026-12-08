@@ -49,6 +49,7 @@ struct csiphy_csi2_cfg {
 struct csiphy_config {
 	u8 combo_mode;
 	u8 csid_id;
+	int settle_count;
 	struct csiphy_csi2_cfg *csi2;
 };
 
@@ -112,6 +113,8 @@ struct csiphy_device {
 	u32 timer_clk_rate;
 	struct regulator_bulk_data *supplies;
 	int num_supplies;
+	const struct media_entity *camx_reserving;
+	unsigned long camx_csid_mask;
 	struct csiphy_config cfg;
 	struct v4l2_mbus_framefmt fmt[MSM_CSIPHY_PADS_NUM];
 	const struct csiphy_subdev_resources *res;
@@ -120,6 +123,8 @@ struct csiphy_device {
 
 struct camss_subdev_resources;
 
+int camss_csiphy_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			    struct v4l2_subdev_format *fmt);
 int msm_csiphy_subdev_init(struct camss *camss,
 			   struct csiphy_device *csiphy,
 			   const struct camss_subdev_resources *res, u8 id);
@@ -128,6 +133,8 @@ int msm_csiphy_register_entity(struct csiphy_device *csiphy,
 			       struct v4l2_device *v4l2_dev);
 
 void msm_csiphy_unregister_entity(struct csiphy_device *csiphy);
+int msm_csiphy_stream_on(struct csiphy_device *csiphy, int settle_count);
+void msm_csiphy_stream_off(struct csiphy_device *csiphy);
 
 extern const struct csiphy_formats csiphy_formats_8x16;
 extern const struct csiphy_formats csiphy_formats_8x96;

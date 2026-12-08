@@ -23,6 +23,7 @@
 #include <media/v4l2-subdev.h>
 
 #include "camss-vfe.h"
+#include "camss-vfe-17x.h"
 #include "camss.h"
 
 #define MSM_VFE_NAME "msm_vfe"
@@ -283,6 +284,22 @@ const struct camss_formats vfe_formats_pix_845 = {
 	.formats = formats_rdi_845
 };
 
+static const struct camss_format_info formats_camif_8150[] = {
+	{ MEDIA_BUS_FMT_SBGGR10_1X10, 10, V4L2_PIX_FMT_SBGGR10, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 16) },
+	{ MEDIA_BUS_FMT_SGBRG10_1X10, 10, V4L2_PIX_FMT_SGBRG10, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 16) },
+	{ MEDIA_BUS_FMT_SGRBG10_1X10, 10, V4L2_PIX_FMT_SGRBG10, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 16) },
+	{ MEDIA_BUS_FMT_SRGGB10_1X10, 10, V4L2_PIX_FMT_SRGGB10, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 16) },
+};
+
+const struct camss_formats vfe_formats_camif_8150 = {
+	.nformats = ARRAY_SIZE(formats_camif_8150),
+	.formats = formats_camif_8150,
+};
+
 static u32 vfe_src_pad_code(struct vfe_line *line, u32 sink_code,
 			    unsigned int index, u32 src_req_code)
 {
@@ -443,18 +460,56 @@ u32 vfe_hw_version(struct vfe_device *vfe)
 	return hw_version;
 }
 
+static void camss_buffer_done(struct camss_buffer *buf, enum vb2_buffer_state state)
+{
+	if (buf->done)
+		buf->done(buf, state);
+	else
+		vb2_buffer_done(&buf->vb.vb2_buf, state);
+}
+
+static void vfe_program_buffer_v2(struct vfe_device *vfe, struct vfe_line *line,
+				  const struct camss_buffer *buf)
+{
+	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
+	const struct vfe_output *output = &line->output;
+	const dma_addr_t *addresses = buf->extended_addr ?: buf->addr;
+	unsigned int count = output->wm_num;
+	unsigned long mask;
+	unsigned int i;
+
+	if (!count || count > ARRAY_SIZE(output->wm_idx))
+		return;
+	mask = buf->write_mask ?: GENMASK(count - 1, 0);
+
+	if (ops->vfe_select_wms)
+		ops->vfe_select_wms(vfe, line, mask, buf);
+	for_each_set_bit(i, &mask, count)
+		ops->vfe_wm_update(vfe, output->wm_idx[i], addresses[i], line);
+}
+
+static void vfe_update_buffer_v2(struct vfe_device *vfe, struct vfe_line *line,
+				 const struct camss_buffer *buf)
+{
+	vfe_program_buffer_v2(vfe, line, buf);
+	vfe->res->hw_ops->reg_update(vfe, line->id);
+}
+
 /*
- * vfe_buf_done - Process write master done interrupt
+ * vfe_buf_complete - Retire a write master or a set of composite groups
  * @vfe: VFE Device
  * @wm: Write master id
+ * @groups: Completed hardware composite groups
+ * @clients: Individual pixel write masters with a buffer done IRQ
  */
-void vfe_buf_done(struct vfe_device *vfe, int wm)
+static void vfe_buf_complete(struct vfe_device *vfe, int wm, u8 groups, u32 clients)
 {
-	struct vfe_line *line = &vfe->line[vfe->wm_output_map[wm]];
 	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
 	struct camss_buffer *ready_buf;
+	struct vfe_line *line;
 	struct vfe_output *output;
 	unsigned long flags;
+	unsigned int i;
 	u32 index;
 	u64 ts = ktime_get_ns();
 
@@ -465,7 +520,19 @@ void vfe_buf_done(struct vfe_device *vfe, int wm)
 				    "Received wm done for unmapped index\n");
 		goto out_unlock;
 	}
-	output = &vfe->line[vfe->wm_output_map[wm]].output;
+	line = &vfe->line[vfe->wm_output_map[wm]];
+	output = &line->output;
+
+	if (output->state != VFE_OUTPUT_ON)
+		goto out_unlock;
+	if (groups || clients) {
+		if (!(output->comp_pending & groups) && !(output->wm_pending & clients))
+			goto out_unlock;
+		output->comp_pending &= ~groups;
+		output->wm_pending &= ~clients;
+		if (output->comp_pending || output->wm_pending)
+			goto out_unlock;
+	}
 
 	ready_buf = output->buf[0];
 	if (!ready_buf) {
@@ -485,17 +552,20 @@ void vfe_buf_done(struct vfe_device *vfe, int wm)
 	output->buf[index] = vfe_buf_get_pending(output);
 
 	if (output->buf[index]) {
-		ops->vfe_wm_update(vfe, output->wm_idx[0],
-				   output->buf[index]->addr[0],
-				   line);
-		ops->reg_update(vfe, line->id);
+		vfe_update_buffer_v2(vfe, line, output->buf[index]);
 	} else {
 		output->gen2.active_num--;
+		if (!output->gen2.active_num && ready_buf->done) {
+			for (i = 0; i < output->wm_num; i++)
+				ops->vfe_wm_stop(vfe, output->wm_idx[i]);
+			if (!vfe->camx_rdi)
+				ops->reg_update(vfe, line->id);
+		}
 	}
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
-	vb2_buffer_done(&ready_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+	camss_buffer_done(ready_buf, VB2_BUF_STATE_DONE);
 
 	return;
 
@@ -503,7 +573,17 @@ out_unlock:
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 }
 
-int vfe_enable_output_v2(struct vfe_line *line)
+void vfe_buf_done(struct vfe_device *vfe, int wm)
+{
+	vfe_buf_complete(vfe, wm, 0, 0);
+}
+
+void vfe_buf_comp_done(struct vfe_device *vfe, int wm, u8 groups, u32 clients)
+{
+	vfe_buf_complete(vfe, wm, groups, clients);
+}
+
+int vfe_enable_output_v2(struct vfe_line *line, bool defer_update)
 {
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe_output *output = &line->output;
@@ -541,24 +621,45 @@ int vfe_enable_output_v2(struct vfe_line *line)
 	output->state = VFE_OUTPUT_ON;
 
 	output->sequence = 0;
+	output->comp_pending = 0;
+	output->wm_pending = 0;
 	output->wait_reg_update = 0;
 	reinit_completion(&output->reg_update);
 
-	ops->vfe_wm_start(vfe, output->wm_idx[0], line);
+	for (i = 0; i < output->wm_num; i++)
+		ops->vfe_wm_start(vfe, output->wm_idx[i], line);
 
 	for (i = 0; i < CAMSS_INIT_BUF_COUNT; i++) {
 		output->buf[i] = vfe_buf_get_pending(output);
 		if (!output->buf[i])
 			break;
 		output->gen2.active_num++;
-		ops->vfe_wm_update(vfe, output->wm_idx[0],
-				   output->buf[i]->addr[0], line);
-		ops->reg_update(vfe, line->id);
+		vfe_program_buffer_v2(vfe, line, output->buf[i]);
+		if (!defer_update)
+			ops->reg_update(vfe, line->id);
 	}
+	if (vfe_175_camif_has_chroma(line) && !output->gen2.active_num)
+		ops->reg_update(vfe, line->id);
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
 	return 0;
+}
+
+static bool vfe_queue_buffer_locked(struct vfe_device *vfe, struct vfe_line *line,
+				    struct camss_buffer *buf)
+{
+	struct vfe_output *output = &line->output;
+
+	if (output->state == VFE_OUTPUT_ON &&
+	    output->gen2.active_num < 2) {
+		output->buf[output->gen2.active_num++] = buf;
+		vfe_program_buffer_v2(vfe, line, buf);
+		return true;
+	}
+	vfe_buf_add_pending(output, buf);
+
+	return false;
 }
 
 /*
@@ -571,32 +672,30 @@ int vfe_enable_output_v2(struct vfe_line *line)
  *
  * Return 0 on success or a negative error code otherwise
  */
-int vfe_queue_buffer_v2(struct camss_video *vid,
-			struct camss_buffer *buf)
+int vfe_queue_buffer_v2(struct camss_video *vid, struct camss_buffer *buf)
 {
 	struct vfe_line *line = container_of(vid, struct vfe_line, video_out);
 	struct vfe_device *vfe = to_vfe(line);
-	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
-	struct vfe_output *output;
-	unsigned long flags;
 
-	output = &line->output;
-
-	spin_lock_irqsave(&vfe->output_lock, flags);
-
-	if (output->state == VFE_OUTPUT_ON &&
-	    output->gen2.active_num < 2) {
-		output->buf[output->gen2.active_num++] = buf;
-		ops->vfe_wm_update(vfe, output->wm_idx[0],
-				   buf->addr[0], line);
-		ops->reg_update(vfe, line->id);
-	} else {
-		vfe_buf_add_pending(output, buf);
-	}
-
-	spin_unlock_irqrestore(&vfe->output_lock, flags);
+	guard(spinlock_irqsave)(&vfe->output_lock);
+	if (vfe_queue_buffer_locked(vfe, line, buf))
+		vfe->res->hw_ops->reg_update(vfe, line->id);
 
 	return 0;
+}
+
+void vfe_queue_camx_frame(struct vfe_device *vfe,
+			 struct camss_buffer * const buffers[VFE_LINE_NUM_MAX], unsigned long paths,
+			 unsigned long update)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&vfe->output_lock);
+	for_each_set_bit(i, &paths, VFE_LINE_NUM_MAX)
+		if (vfe_queue_buffer_locked(vfe, &vfe->line[i], buffers[i]))
+			update |= BIT(i);
+	if (update)
+		vfe_175_reg_update_paths(vfe, update);
 }
 
 /*
@@ -624,7 +723,7 @@ int vfe_enable_v2(struct vfe_line *line)
 	if (ret < 0)
 		goto error_get_output;
 
-	ret = vfe_enable_output_v2(line);
+	ret = vfe_enable_output_v2(line, false);
 	if (ret < 0)
 		goto error_enable_output;
 
@@ -656,6 +755,8 @@ int vfe_get_output_v2(struct vfe_line *line)
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe_output *output;
 	unsigned long flags;
+	unsigned int i;
+	u8 wm = line->id;
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 
@@ -667,12 +768,29 @@ int vfe_get_output_v2(struct vfe_line *line)
 
 	output->wm_num = 1;
 
-	/* Correspondence between VFE line number and WM number.
-	 * line 0 -> RDI 0, line 1 -> RDI1, line 2 -> RDI2, line 3 -> PIX/RDI3
-	 * Note this 1:1 mapping will not work for PIX streams.
-	 */
-	output->wm_idx[0] = line->id;
-	vfe->wm_output_map[line->id] = line->id;
+	if (vfe_line_is_camif_raw(line)) {
+		switch (line->camif_output) {
+		case VFE_175_CAMIF_RAW:
+			wm = vfe->res->camif_wm;
+			break;
+		case VFE_175_CAMIF_FULL:
+			wm = VFE_175_FULL_LUMA_WM;
+			output->wm_idx[1] = VFE_175_FULL_CHROMA_WM;
+			output->wm_num = 2;
+			break;
+		case VFE_175_CAMIF_DISPLAY:
+			wm = VFE_175_DISPLAY_LUMA_WM;
+			output->wm_idx[1] = VFE_175_DISPLAY_CHROMA_WM;
+			output->wm_num = 2;
+			break;
+		}
+		for (i = 0; i < line->num_aux; i++)
+			output->wm_idx[output->wm_num++] = line->aux[i].wm;
+	}
+
+	output->wm_idx[0] = wm;
+	for (i = 0; i < output->wm_num; i++)
+		vfe->wm_output_map[output->wm_idx[i]] = line->id;
 
 	output->drop_update_idx = 0;
 
@@ -732,7 +850,7 @@ int vfe_reserve_wm(struct vfe_device *vfe, enum vfe_line_id line_id)
 	int ret = -EBUSY;
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(vfe->wm_output_map); i++) {
+	for (i = 0; i < MSM_VFE_IMAGE_MASTERS_NUM; i++) {
 		if (vfe->wm_output_map[i] == VFE_LINE_NONE) {
 			vfe->wm_output_map[i] = line_id;
 			ret = i;
@@ -786,8 +904,8 @@ static void vfe_buf_flush_pending(struct vfe_output *output,
 	struct camss_buffer *t;
 
 	list_for_each_entry_safe(buf, t, &output->pending_bufs, queue) {
-		vb2_buffer_done(&buf->vb.vb2_buf, state);
 		list_del(&buf->queue);
+		camss_buffer_done(buf, state);
 	}
 }
 
@@ -809,7 +927,7 @@ int vfe_put_output(struct vfe_line *line)
 	return 0;
 }
 
-static void vfe_disable_output(struct vfe_line *line)
+void vfe_disable_output_v2(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe_output *output = &line->output;
@@ -817,6 +935,7 @@ static void vfe_disable_output(struct vfe_line *line)
 	unsigned int i;
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
+	output->state = VFE_OUTPUT_STOPPING;
 	for (i = 0; i < output->wm_num; i++)
 		vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
 	output->gen2.active_num = 0;
@@ -834,7 +953,7 @@ int vfe_disable(struct vfe_line *line)
 	struct vfe_device *vfe = to_vfe(line);
 	int ret = 0;
 
-	vfe_disable_output(line);
+	vfe_disable_output_v2(line);
 
 	vfe_put_output(line);
 
@@ -939,6 +1058,34 @@ static bool vfe_check_clock_levels(struct camss_clock *clock)
 	return false;
 }
 
+static u64 vfe_min_clock_rate(struct vfe_device *vfe, struct camss_clock *clock,
+			      const u64 *pixel_clock)
+{
+	u64 min_rate = 0;
+	int i;
+
+	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
+		struct vfe_line *line = &vfe->line[i];
+		u64 rate = pixel_clock[i];
+
+		if (i != VFE_LINE_PIX) {
+			u8 bpp = camss_format_get_bpp(line->formats, line->nformats,
+						    line->fmt[MSM_VFE_PAD_SINK].code);
+
+			rate = rate * bpp / 64;
+		} else if (vfe_line_is_camif_raw(line) && !strcmp(clock->name, "camnoc_axi")) {
+			/* CAMNOC carries 16 bits per stored RAW10 sample. */
+			rate = rate / 4;
+		}
+
+		min_rate = max(min_rate, rate);
+	}
+
+	camss_add_clock_margin(&min_rate);
+
+	return min_rate;
+}
+
 /*
  * vfe_set_clock_rates - Calculate and set clock rates on VFE module
  * @vfe: VFE device
@@ -963,29 +1110,8 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 		struct camss_clock *clock = &vfe->clock[i];
 
 		if (vfe_match_clock_names(vfe, clock) && vfe_check_clock_levels(clock)) {
-			u64 min_rate = 0;
+			u64 min_rate = vfe_min_clock_rate(vfe, clock, pixel_clock);
 			long rate;
-
-			for (j = VFE_LINE_RDI0; j < vfe->res->line_num; j++) {
-				u32 tmp;
-				u8 bpp;
-
-				if (j == VFE_LINE_PIX) {
-					tmp = pixel_clock[j];
-				} else {
-					struct vfe_line *l = &vfe->line[j];
-
-					bpp = camss_format_get_bpp(l->formats,
-								   l->nformats,
-								   l->fmt[MSM_VFE_PAD_SINK].code);
-					tmp = pixel_clock[j] * bpp / 64;
-				}
-
-				if (min_rate < tmp)
-					min_rate = tmp;
-			}
-
-			camss_add_clock_margin(&min_rate);
 
 			for (j = 0; j < clock->nfreqs; j++)
 				if (min_rate < clock->freq[j])
@@ -1030,7 +1156,7 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 static int vfe_check_clock_rates(struct vfe_device *vfe)
 {
 	u64 pixel_clock[VFE_LINE_NUM_MAX];
-	int i, j;
+	int i;
 	int ret;
 
 	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
@@ -1044,29 +1170,8 @@ static int vfe_check_clock_rates(struct vfe_device *vfe)
 		struct camss_clock *clock = &vfe->clock[i];
 
 		if (vfe_match_clock_names(vfe, clock) && vfe_check_clock_levels(clock)) {
-			u64 min_rate = 0;
+			u64 min_rate = vfe_min_clock_rate(vfe, clock, pixel_clock);
 			unsigned long rate;
-
-			for (j = VFE_LINE_RDI0; j < vfe->res->line_num; j++) {
-				u32 tmp;
-				u8 bpp;
-
-				if (j == VFE_LINE_PIX) {
-					tmp = pixel_clock[j];
-				} else {
-					struct vfe_line *l = &vfe->line[j];
-
-					bpp = camss_format_get_bpp(l->formats,
-								   l->nformats,
-								   l->fmt[MSM_VFE_PAD_SINK].code);
-					tmp = pixel_clock[j] * bpp / 64;
-				}
-
-				if (min_rate < tmp)
-					min_rate = tmp;
-			}
-
-			camss_add_clock_margin(&min_rate);
 
 			rate = clk_get_rate(clock->clk);
 			if (rate < min_rate)
@@ -1185,6 +1290,7 @@ int vfe_flush_buffers(struct camss_video *vid,
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe_output *output;
 	unsigned long flags;
+	unsigned int i;
 
 	output = &line->output;
 
@@ -1192,14 +1298,15 @@ int vfe_flush_buffers(struct camss_video *vid,
 
 	vfe_buf_flush_pending(output, state);
 
-	if (output->buf[0])
-		vb2_buffer_done(&output->buf[0]->vb.vb2_buf, state);
-
-	if (output->buf[1])
-		vb2_buffer_done(&output->buf[1]->vb.vb2_buf, state);
+	for (i = 0; i < ARRAY_SIZE(output->buf); i++) {
+		if (output->buf[i]) {
+			camss_buffer_done(output->buf[i], state);
+			output->buf[i] = NULL;
+		}
+	}
 
 	if (output->last_buffer) {
-		vb2_buffer_done(&output->last_buffer->vb.vb2_buf, state);
+		camss_buffer_done(output->last_buffer, state);
 		output->last_buffer = NULL;
 	}
 
@@ -1337,6 +1444,7 @@ static void vfe_try_format(struct vfe_line *line,
 			   struct v4l2_mbus_framefmt *fmt,
 			   enum v4l2_subdev_format_whence which)
 {
+	bool camif_raw = vfe_line_is_camif_raw(line);
 	unsigned int i;
 	u32 code;
 
@@ -1348,9 +1456,8 @@ static void vfe_try_format(struct vfe_line *line,
 			if (fmt->code == line->formats[i].code)
 				break;
 
-		/* If not found, use UYVY as default */
 		if (i >= line->nformats)
-			fmt->code = MEDIA_BUS_FMT_UYVY8_1X16;
+			fmt->code = camif_raw ? line->formats[0].code : MEDIA_BUS_FMT_UYVY8_1X16;
 
 		fmt->width = clamp_t(u32, fmt->width, 1, 8191);
 		fmt->height = clamp_t(u32, fmt->height, 1, 8191);
@@ -1369,7 +1476,7 @@ static void vfe_try_format(struct vfe_line *line,
 
 		fmt->code = vfe_src_pad_code(line, fmt->code, 0, code);
 
-		if (line->id == VFE_LINE_PIX) {
+		if (line->id == VFE_LINE_PIX && !camif_raw) {
 			struct v4l2_rect *rect;
 
 			rect = __vfe_get_crop(line, sd_state, which);
@@ -1381,7 +1488,7 @@ static void vfe_try_format(struct vfe_line *line,
 		break;
 	}
 
-	fmt->colorspace = V4L2_COLORSPACE_SRGB;
+	fmt->colorspace = camif_raw ? V4L2_COLORSPACE_RAW : V4L2_COLORSPACE_SRGB;
 }
 
 /*
@@ -1567,16 +1674,15 @@ static int vfe_set_selection(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_selection *sel);
 
 /*
- * vfe_set_format - Handle set format by pads subdev method
+ * camss_vfe_set_format - Handle set format by pads subdev method
  * @sd: VFE V4L2 subdevice
  * @sd_state: V4L2 subdev state
  * @fmt: pointer to v4l2 subdev format structure
  *
  * Return -EINVAL or zero on success
  */
-static int vfe_set_format(struct v4l2_subdev *sd,
-			  struct v4l2_subdev_state *sd_state,
-			  struct v4l2_subdev_format *fmt)
+int camss_vfe_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			 struct v4l2_subdev_format *fmt)
 {
 	struct vfe_line *line = v4l2_get_subdevdata(sd);
 	struct v4l2_mbus_framefmt *format;
@@ -1600,7 +1706,7 @@ static int vfe_set_format(struct v4l2_subdev *sd,
 		vfe_try_format(line, sd_state, MSM_VFE_PAD_SRC, format,
 			       fmt->which);
 
-		if (line->id != VFE_LINE_PIX)
+		if (line->id != VFE_LINE_PIX || vfe_line_is_camif_raw(line))
 			return 0;
 
 		/* Reset sink pad compose selection */
@@ -1615,6 +1721,16 @@ static int vfe_set_format(struct v4l2_subdev *sd,
 	}
 
 	return 0;
+}
+
+static int vfe_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
+			  struct v4l2_subdev_format *fmt)
+{
+	struct vfe_line *line = v4l2_get_subdevdata(sd);
+
+	if (!to_vfe(line)->res->camif_wm)
+		return camss_vfe_set_format(sd, sd_state, fmt);
+	return camss_set_user_pad_format(sd, sd_state, fmt, camss_vfe_set_format);
 }
 
 /*
@@ -1634,7 +1750,7 @@ static int vfe_get_selection(struct v4l2_subdev *sd,
 	struct v4l2_rect *rect;
 	int ret;
 
-	if (line->id != VFE_LINE_PIX)
+	if (line->id != VFE_LINE_PIX || vfe_line_is_camif_raw(line))
 		return -EINVAL;
 
 	if (sel->pad == MSM_VFE_PAD_SINK)
@@ -1703,7 +1819,7 @@ static int vfe_set_selection(struct v4l2_subdev *sd,
 	struct v4l2_rect *rect;
 	int ret;
 
-	if (line->id != VFE_LINE_PIX)
+	if (line->id != VFE_LINE_PIX || vfe_line_is_camif_raw(line))
 		return -EINVAL;
 
 	if (sel->target == V4L2_SEL_TGT_COMPOSE &&
@@ -1743,7 +1859,7 @@ static int vfe_set_selection(struct v4l2_subdev *sd,
 
 		fmt.format.width = rect->width;
 		fmt.format.height = rect->height;
-		ret = vfe_set_format(sd, sd_state, &fmt);
+		ret = camss_vfe_set_format(sd, sd_state, &fmt);
 	} else {
 		ret = -EINVAL;
 	}
@@ -1773,7 +1889,7 @@ static int vfe_init_formats(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 		}
 	};
 
-	return vfe_set_format(sd, fh ? fh->state : NULL, &format);
+	return camss_vfe_set_format(sd, fh ? fh->state : NULL, &format);
 }
 
 /*
@@ -2111,7 +2227,8 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 		video_out->ops = &vfe->video_ops;
 		if (i == VFE_LINE_PIX) {
 			video_out->bpl_alignment = vfe_bpl_align_pix(vfe);
-			video_out->line_based = 1;
+			/* CAMIF RAW uses the alignment-derived stride. */
+			video_out->line_based = !vfe_line_is_camif_raw(&vfe->line[i]);
 		} else {
 			video_out->bpl_alignment = vfe_bpl_align_rdi(vfe);
 			video_out->line_based = 0;

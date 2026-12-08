@@ -7,3 +7,27 @@ config VIDEO_QCOM_CAMSS
 	select VIDEO_V4L2_SUBDEV_API
 	select VIDEOBUF2_DMA_CONTIG
 	select V4L2_FWNODE
+
+config VIDEO_QCOM_CAMSS_CAMX
+	bool "SM8150 legacy CamX request manager"
+	depends on VIDEO_QCOM_CAMSS=y && VIDEO_QCOM_CAM_REQ_MGR_MEM && VIDEO_QCOM_CAM_SYNC
+	help
+	  Expose the CamX request manager's session and DMA-BUF ioctls
+	  using the native SM8150 camera subsystem. The request manager
+	  owns the handles and translated DMA mappings for each open file.
+	  Enable this when running the Qualcomm Android camera HAL.
+
+config VIDEO_QCOM_CAMSS_CAMX_SENSORS
+	bool
+	depends on VIDEO_QCOM_CAMSS_CAMX
+	default y if VIDEO_S5K3M5=y || VIDEO_IMX586=y || VIDEO_IMX471=y
+	default y if VIDEO_IMX481=y || VIDEO_GC5035
+
+config VIDEO_QCOM_CAMSS_CAMX_OIS
+	def_bool y
+	depends on VIDEO_QCOM_CAMSS_CAMX_SENSORS && VIDEO_IMX586=y
+	depends on VIDEO_LC898124EP3=y
+
+config VIDEO_QCOM_CAMSS_CAMX_ACTUATOR
+	def_bool y
+	depends on VIDEO_QCOM_CAMSS_CAMX_SENSORS && VIDEO_ONEPLUS_VCM=y

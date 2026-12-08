@@ -105,6 +105,25 @@ enum icc_count {
 	ICC_SM8250_COUNT = 4,
 };
 
+static inline int
+camss_set_user_pad_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
+			  struct v4l2_subdev_format *fmt,
+			  int (*set)(struct v4l2_subdev *, struct v4l2_subdev_state *,
+				     struct v4l2_subdev_format *))
+{
+	struct media_device *mdev = sd->entity.graph_obj.mdev;
+
+	if (IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX) && mdev &&
+	    fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
+		guard(mutex)(&mdev->graph_mutex);
+		if (media_entity_is_streaming(&sd->entity))
+			return -EBUSY;
+		return set(sd, state, fmt);
+	}
+
+	return set(sd, state, fmt);
+}
+
 struct camss_resources {
 	enum camss_version version;
 	const char *pd_name;
@@ -121,6 +140,9 @@ struct camss_resources {
 	const unsigned int csid_num;
 	const unsigned int vfe_num;
 };
+
+struct camss_camx;
+struct camss_camx_flash;
 
 struct camss {
 	struct v4l2_device v4l2_dev;
@@ -139,10 +161,19 @@ struct camss {
 	struct device_link *genpd_link;
 	struct icc_path *icc_path[ICC_SM8250_COUNT];
 	const struct camss_resources *res;
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	struct camss_camx *camx;
+	struct camss_camx_flash *flash;
+	struct camss_icp *icp;
+	struct camss_jpeg *jpeg;
+	struct camss_fd *fd;
+	struct camss_lrme *lrme;
+#endif
 };
 
 struct camss_camera_interface {
 	u8 csiphy_id;
+	u8 wired_lanes;
 	struct csiphy_csi2_cfg csi2;
 };
 
@@ -180,5 +211,46 @@ void camss_delete(struct camss *camss);
 void camss_buf_done(struct camss *camss, int hw_id, int port_id);
 void camss_reg_update(struct camss *camss, int hw_id,
 		      int port_id, bool is_clear);
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+int camss_camx_icp_prepare(struct camss *camss);
+int camss_camx_jpeg_prepare(struct camss *camss);
+int camss_camx_fd_prepare(struct camss *camss);
+int camss_camx_lrme_prepare(struct camss *camss);
+void camss_camx_register(struct camss *camss);
+void camss_camx_unregister(struct camss *camss);
+#else
+static inline int camss_camx_icp_prepare(struct camss *camss) { return 0; }
+static inline int camss_camx_jpeg_prepare(struct camss *camss) { return 0; }
+static inline int camss_camx_fd_prepare(struct camss *camss) { return 0; }
+static inline int camss_camx_lrme_prepare(struct camss *camss) { return 0; }
+static inline void camss_camx_register(struct camss *camss) { }
+static inline void camss_camx_unregister(struct camss *camss) { }
+#endif
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX) && IS_BUILTIN(CONFIG_LEDS_QCOM_FLASH)
+int camss_camx_flash_prepare(struct camss *camss);
+u32 camss_camx_flash_sensor_slot(struct camss_camx *camx, unsigned int slot);
+#else
+static inline int camss_camx_flash_prepare(struct camss *camss)
+{
+	return 0;
+}
+
+static inline u32 camss_camx_flash_sensor_slot(struct camss_camx *camx, unsigned int slot)
+{
+	return U32_MAX;
+}
+#endif
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS)
+void camss_camx_bind_sensor(struct camss *camss, struct v4l2_subdev *sd, u8 phy);
+void camss_camx_unbind_sensor(struct camss *camss, struct v4l2_subdev *sd);
+#else
+static inline void camss_camx_bind_sensor(struct camss *camss,
+					  struct v4l2_subdev *sd, u8 phy) { }
+static inline void camss_camx_unbind_sensor(struct camss *camss,
+					    struct v4l2_subdev *sd) { }
+#endif
 
 #endif /* QC_MSM_CAMSS_H */
