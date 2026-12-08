@@ -99,10 +99,11 @@
 	memory-region-names = "firmware", "iova";
 	status = "okay";
 	qcom,icp = <&cam_icp>;
-				link-frequencies = /bits/ 64 <680000000 840000000
-							      842400000 1024000000
-							      1056000000 1312000000
-							      1422400000 2332800000>;
+				link-frequencies = /bits/ 64 <680000000 698400000
+							      840000000 842400000
+							      1024000000 1056000000
+							      1312000000 1422400000
+							      2332800000>;
 	imx471_eeprom: eeprom@54 {
 		compatible = "st,24c64", "atmel,24c64";
 		reg = <0x54>;
