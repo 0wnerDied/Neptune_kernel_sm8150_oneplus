@@ -152,6 +152,7 @@ struct rpmh_vreg_hw_data {
  *				wait for an ACK from RPMh before continuing even
  *				if it corresponds to a strictly lower power
  *				state (e.g. enabled --> disabled).
+ * @pwm_load_threshold_uA:	Minimum active BOB load that requires forced PWM
  * @enabled:			Flag indicating if the regulator is enabled or
  *				not
  * @bypassed:			Boolean indicating if the regulator is in
@@ -167,6 +168,7 @@ struct rpmh_vreg {
 	struct regulator_desc		rdesc;
 	const struct rpmh_vreg_hw_data	*hw_data;
 	bool				always_wait_for_ack;
+	int				pwm_load_threshold_uA;
 
 	int				enabled;
 	bool				bypassed;
@@ -346,6 +348,9 @@ static int rpmh_regulator_vrm_set_mode_bypass(struct rpmh_vreg *vreg,
 	if (mode > REGULATOR_MODE_STANDBY)
 		return -EINVAL;
 
+	if (vreg->pwm_load_threshold_uA && bypassed && mode == REGULATOR_MODE_FAST)
+		return -EBUSY;
+
 	pmic_mode = vreg->hw_data->pmic_mode_map[mode];
 	if (pmic_mode < 0)
 		return pmic_mode;
@@ -446,6 +451,21 @@ static int rpmh_regulator_vrm_get_bypass(struct regulator_dev *rdev,
 	return 0;
 }
 
+static int rpmh_regulator_bob_set_load(struct regulator_dev *rdev, int load_uA)
+{
+	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+	unsigned int mode = load_uA >= vreg->pwm_load_threshold_uA ?
+			    REGULATOR_MODE_FAST : REGULATOR_MODE_NORMAL;
+	int ret;
+
+	/* Vote even if the cached mode already reflects another RPMh voter. */
+	ret = rpmh_regulator_vrm_set_mode_bypass(vreg, mode, vreg->bypassed);
+	if (!ret)
+		vreg->mode = mode;
+
+	return ret;
+}
+
 static const struct regulator_ops rpmh_regulator_vrm_ops = {
 	.enable			= rpmh_regulator_enable,
 	.disable		= rpmh_regulator_disable,
@@ -480,6 +500,20 @@ static const struct regulator_ops rpmh_regulator_vrm_bypass_ops = {
 	.get_mode		= rpmh_regulator_vrm_get_mode,
 	.set_bypass		= rpmh_regulator_vrm_set_bypass,
 	.get_bypass		= rpmh_regulator_vrm_get_bypass,
+};
+
+static const struct regulator_ops rpmh_regulator_bob_load_ops = {
+	.enable			= rpmh_regulator_enable,
+	.disable		= rpmh_regulator_disable,
+	.is_enabled		= rpmh_regulator_is_enabled,
+	.set_voltage_sel	= rpmh_regulator_vrm_set_voltage_sel,
+	.get_voltage_sel	= rpmh_regulator_vrm_get_voltage_sel,
+	.list_voltage		= regulator_list_voltage_linear_range,
+	.set_mode		= rpmh_regulator_vrm_set_mode,
+	.get_mode		= rpmh_regulator_vrm_get_mode,
+	.set_bypass		= rpmh_regulator_vrm_set_bypass,
+	.get_bypass		= rpmh_regulator_vrm_get_bypass,
+	.set_load		= rpmh_regulator_bob_set_load,
 };
 
 static const struct regulator_ops rpmh_regulator_xob_ops = {
@@ -520,7 +554,9 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 	const struct rpmh_vreg_init_data *rpmh_data;
 	struct regulator_init_data *init_data;
 	struct regulator_dev *rdev;
-	u32 firmware_vote;
+	const unsigned int bob_modes = REGULATOR_MODE_FAST | REGULATOR_MODE_NORMAL;
+	bool pm8150l_bob;
+	u32 firmware_vote, pwm_load;
 	int ret;
 
 	vreg->dev = dev;
@@ -565,8 +601,9 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 		vreg->rdesc.n_linear_ranges = rpmh_data->hw_data->n_linear_ranges;
 		vreg->rdesc.n_voltages = rpmh_data->hw_data->n_voltages;
 	}
-	if (of_device_is_compatible(dev->of_node, "qcom,pm8150l-rpmh-regulators") &&
-	    !strcmp(rpmh_resource_name, "bobc1") &&
+	pm8150l_bob = of_device_is_compatible(dev->of_node, "qcom,pm8150l-rpmh-regulators") &&
+		      !strcmp(rpmh_resource_name, "bobc1");
+	if (pm8150l_bob &&
 	    !of_property_read_u32(node, "qcom,extra-vrm-vote-microvolt", &firmware_vote) &&
 	    firmware_vote == PM8150L_BOB_FIRMWARE_UV) {
 		vreg->rdesc.linear_ranges = pm8150l_bob_firmware_ranges;
@@ -582,9 +619,28 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 	vreg->rdesc.ops		= vreg->hw_data->ops;
 	vreg->rdesc.of_map_mode	= vreg->hw_data->of_map_mode;
 
+	if (of_property_present(node, "qcom,pwm-load-threshold-microamp")) {
+		if (!pm8150l_bob || cmd_db_read_slave_id(rpmh_resource_name) != CMD_DB_HW_VRM)
+			return dev_err_probe(dev, -EINVAL, "Invalid BOB PWM resource %s\n",
+					     rpmh_resource_name);
+
+		ret = of_property_read_variable_u32_array(node, "qcom,pwm-load-threshold-microamp",
+							  &pwm_load, 1, 1);
+		if (ret != 1 || !pwm_load || pwm_load > INT_MAX)
+			return dev_err_probe(dev, -EINVAL, "Invalid BOB PWM load threshold\n");
+
+		vreg->pwm_load_threshold_uA = pwm_load;
+		vreg->rdesc.ops = &rpmh_regulator_bob_load_ops;
+	}
+
 	init_data = of_get_regulator_init_data(dev, node, &vreg->rdesc);
 	if (!init_data)
 		return -ENOMEM;
+
+	if (vreg->pwm_load_threshold_uA &&
+	    (!(init_data->constraints.valid_ops_mask & REGULATOR_CHANGE_DRMS) ||
+	     (init_data->constraints.valid_modes_mask & bob_modes) != bob_modes))
+		return dev_err_probe(dev, -EINVAL, "BOB load changes require AUTO and PWM modes\n");
 
 	if (rpmh_data->hw_data->regulator_type == XOB &&
 	    init_data->constraints.min_uV &&
