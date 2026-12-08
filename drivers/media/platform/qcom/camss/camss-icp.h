@@ -85,6 +85,13 @@ struct camss_icp_config_result {
 	u32 cdm_size;
 };
 
+struct camss_icp_vote {
+	u64 budget_ns;
+	u64 average_bps;
+	u64 peak_bps;
+	u32 frame_cycles;
+};
+
 struct camss_icp_frame_buffer {
 	__le32 planes[CAMSS_ICP_FRAME_PLANES];
 	__le32 metadata[CAMSS_ICP_FRAME_PLANES];
@@ -152,7 +159,8 @@ int camss_icp_session_configure(struct camss_icp *icp,
 			       struct camss_icp_config_result *result);
 int camss_icp_session_process(struct camss_icp *icp,
 			      const struct camss_icp_session *session,
-			     const union camss_icp_frame *frame, u64 request_id);
+			      const union camss_icp_frame *frame, u64 request_id,
+			      const struct camss_icp_vote *vote);
 int camss_icp_session_map(struct camss_icp *icp,
 			  const struct camss_icp_session *session,
 			 u32 address, u32 length, bool map);

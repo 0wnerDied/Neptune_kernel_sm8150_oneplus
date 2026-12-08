@@ -10,28 +10,7 @@
 #include <media/v4l2-device.h>
 #include <uapi/linux/qcom-cam-isp.h>
 
-#include "camss-camx-icp-abi.h"
-#include "camss-camx-priv.h"
-#include "camss-icp.h"
-
-#define ICP_MAX_DIMENSION	8192
-#define ICP_MAX_STRIDE		SZ_128K
-
-enum camx_icp_state {
-	CAMX_ICP_ACQUIRED,
-	CAMX_ICP_STARTED,
-};
-
-struct camx_icp_device {
-	struct list_head entry;
-	struct file *lease;
-	s32 session_handle;
-	s32 device_handle;
-	enum camx_icp_state state;
-	struct camss_icp_session session;
-	struct camss_icp_config_result requirements;
-	union camss_icp_config config;
-};
+#include "camss-camx-icp-priv.h"
 
 static_assert(sizeof(struct camx_icp_query_cap) == 176);
 static_assert(offsetof(struct camx_icp_acquire_info, outputs) == 44);
@@ -153,9 +132,8 @@ static int camx_icp_check_images(struct camss_icp_image_desc *images,
 	return images[0].format && output ? 0 : -EINVAL;
 }
 
-static int camx_icp_read_config(struct cam_crm_memory *mem, enum camss_icp_engine engine,
-				u32 handle, size_t offset, size_t len,
-				union camss_icp_config *config)
+int camx_icp_read_config(struct cam_crm_memory *mem, enum camss_icp_engine engine,
+			u32 handle, size_t offset, size_t len, union camss_icp_config *config)
 {
 	size_t size = engine == CAMSS_ICP_BPS ? sizeof(config->bps) : sizeof(config->ipe);
 	int ret;
@@ -188,6 +166,8 @@ static int camx_icp_read_config(struct cam_crm_memory *mem, enum camss_icp_engin
 
 static void camx_icp_destroy_device(struct camss_camx *camx, struct camx_icp_device *dev)
 {
+	camx_icp_jobs_stop(dev);
+	camx_icp_release_mappings(dev);
 	camss_icp_session_destroy(camx->icp.hw, &dev->session);
 	camss_icp_close(camx->icp.hw);
 	camss_camx_handle_drop(camx->owner, dev->device_handle);
@@ -273,9 +253,13 @@ static int camx_icp_acquire(struct camss_camx *camx, struct file *file,
 	}
 
 	dev->lease = file;
+	dev->hw = camx->icp.hw;
 	dev->session_handle = cmd.session_handle;
 	dev->device_handle = dev_handle;
 	dev->state = CAMX_ICP_ACQUIRED;
+	dev->active_config = dev->config;
+	INIT_LIST_HEAD(&dev->mappings);
+	camx_icp_jobs_init(dev);
 	list_add_tail(&dev->entry, &camx->icp.devices);
 
 	return 0;
@@ -308,6 +292,8 @@ static long camx_icp_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 {
 	struct camss_camx *camx = video_drvdata(file);
 	struct cam_start_stop_dev_cmd lifecycle;
+	struct cam_config_dev_cmd config;
+	struct camx_icp_flush flush;
 	struct camx_icp_device *dev;
 	struct cam_control ctl;
 	void __user *data;
@@ -331,6 +317,33 @@ static long camx_icp_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		return camx_icp_acquire(camx, file, &ctl);
 
 	data = u64_to_user_ptr(ctl.handle);
+	if (ctl.op_code == CAM_CONFIG_DEV) {
+		if (ctl.size != sizeof(config))
+			return -EINVAL;
+		if (copy_from_user(&config, data, sizeof(config)))
+			return -EFAULT;
+		dev = camx_icp_find(camx, file, config.session_handle, config.dev_handle);
+		return dev ? camx_icp_configure(dev, camx->owner->mem, &config) : -ENOENT;
+	}
+	if (ctl.op_code == CAMX_ICP_FLUSH_REQ) {
+		if (ctl.size != sizeof(flush))
+			return -EINVAL;
+		if (copy_from_user(&flush, data, sizeof(flush)))
+			return -EFAULT;
+		if (flush.reserved || flush.type > 1)
+			return -EINVAL;
+		dev = camx_icp_find(camx, file, flush.session_handle, flush.device_handle);
+		if (!dev)
+			return -ENOENT;
+		if (!flush.type)
+			return flush.request_id ? camx_icp_job_cancel(dev, flush.request_id) : -EINVAL;
+
+		camx_icp_jobs_stop(dev);
+		ret = camss_icp_session_abort(camx->icp.hw, &dev->session);
+		WRITE_ONCE(dev->stopping, false);
+		return ret;
+	}
+
 	if (ctl.size != sizeof(lifecycle))
 		return -EINVAL;
 	if (copy_from_user(&lifecycle, data, sizeof(lifecycle)))
@@ -344,11 +357,13 @@ static long camx_icp_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 	case CAM_START_DEV:
 		if (dev->state != CAMX_ICP_ACQUIRED)
 			return -EALREADY;
+		WRITE_ONCE(dev->stopping, false);
 		dev->state = CAMX_ICP_STARTED;
 		return 0;
 	case CAM_STOP_DEV:
 		if (dev->state != CAMX_ICP_STARTED)
 			return -EINVAL;
+		camx_icp_jobs_stop(dev);
 		ret = camss_icp_session_abort(camx->icp.hw, &dev->session);
 		dev->state = CAMX_ICP_ACQUIRED;
 		return ret;

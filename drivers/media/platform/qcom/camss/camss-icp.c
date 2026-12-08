@@ -15,6 +15,7 @@
 #include <linux/interconnect.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
+#include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
@@ -24,6 +25,7 @@
 #include <linux/property.h>
 #include <linux/refcount.h>
 #include <linux/reset.h>
+#include <linux/time64.h>
 #include <linux/unaligned.h>
 
 #include "camss-icp.h"
@@ -33,6 +35,8 @@
 #define ICP_FW_SIZE		(SZ_4M + SZ_1M)
 #define ICP_BOOT_AHB_PEAK	150000
 #define ICP_BOOT_AXI_BW		40000
+#define ICP_MAX_CORE_HZ		600000000
+#define ICP_MAX_BPS		19200000000ULL
 
 enum camss_icp_pd {
 	ICP_PD_TITAN,
@@ -47,6 +51,10 @@ struct camss_icp {
 	struct device *dev;
 	struct clk_bulk_data *clocks;
 	int num_clocks;
+	struct clk *ipe_clock;
+	struct clk *bps_clock;
+	unsigned long ipe_boot_rate;
+	unsigned long bps_boot_rate;
 	struct dev_pm_domain_list *pds;
 	struct icc_bulk_data paths[2];
 	struct reset_control *reset;
@@ -329,18 +337,56 @@ int camss_icp_session_configure(struct camss_icp *icp,
 		return -EIO;
 
 	ret = camss_icp_hfi_configure(&icp->hfi, session, config, result);
+	if (ret)
+		camss_icp_hfi_invalidate(&icp->hfi, ret);
 	return camss_icp_check_fault(icp, ret);
+}
+
+static int camss_icp_apply_vote(struct camss_icp *icp, enum camss_icp_engine engine,
+				const struct camss_icp_vote *vote)
+{
+	struct clk *clock = engine == CAMSS_ICP_BPS ? icp->bps_clock : icp->ipe_clock;
+	u64 rate;
+	int ret;
+
+	if (!vote->budget_ns)
+		return 0;
+	if (vote->peak_bps > ICP_MAX_BPS || vote->average_bps > vote->peak_bps)
+		return -ERANGE;
+
+	rate = div64_u64((u64)vote->frame_cycles * NSEC_PER_SEC, vote->budget_ns);
+	if (rate > ICP_MAX_CORE_HZ)
+		return -ERANGE;
+	if (rate > clk_get_rate(clock)) {
+		ret = dev_pm_genpd_set_performance_state(icp->pds->pd_devs[ICP_PD_MMCX],
+							RPMH_REGULATOR_LEVEL_NOM);
+		if (ret)
+			return ret;
+
+		ret = clk_set_rate(clock, rate);
+		if (ret)
+			return ret;
+	}
+
+	return icc_set_bw(icp->paths[1].path, max_t(u32, Bps_to_icc(vote->average_bps),
+						  ICP_BOOT_AXI_BW),
+			  max_t(u32, Bps_to_icc(vote->peak_bps), ICP_BOOT_AXI_BW));
 }
 
 int camss_icp_session_process(struct camss_icp *icp,
 			      const struct camss_icp_session *session,
-			      const union camss_icp_frame *frame, u64 request_id)
+			      const union camss_icp_frame *frame, u64 request_id,
+			      const struct camss_icp_vote *vote)
 {
 	int ret;
 
 	guard(mutex)(&icp->lock);
 	if (!icp->running)
 		return -EIO;
+
+	ret = camss_icp_apply_vote(icp, session->engine, vote);
+	if (ret)
+		return ret;
 
 	ret = camss_icp_hfi_process(&icp->hfi, session, frame, request_id);
 	return camss_icp_check_fault(icp, ret);
@@ -357,7 +403,7 @@ int camss_icp_session_map(struct camss_icp *icp,
 		return -EIO;
 
 	ret = camss_icp_hfi_map(&icp->hfi, session, address, length, map);
-	if (ret && !map)
+	if (ret)
 		camss_icp_hfi_invalidate(&icp->hfi, ret);
 
 	return camss_icp_check_fault(icp, ret);
@@ -399,12 +445,21 @@ int camss_icp_session_destroy(struct camss_icp *icp,
 static int camss_icp_runtime_resume(struct device *dev)
 {
 	struct camss_icp *icp = dev_get_drvdata(dev);
+	u32 perf = RPMH_REGULATOR_LEVEL_SVS;
 	int ret;
 
+	if (clk_get_rate(icp->ipe_clock) > icp->ipe_boot_rate ||
+	    clk_get_rate(icp->bps_clock) > icp->bps_boot_rate)
+		perf = RPMH_REGULATOR_LEVEL_NOM;
+
 	ret = dev_pm_genpd_set_performance_state(icp->pds->pd_devs[ICP_PD_MMCX],
-						 RPMH_REGULATOR_LEVEL_SVS);
+						 perf);
 	if (ret)
 		return ret;
+
+	ret = icc_bulk_set_bw(ARRAY_SIZE(icp->paths), icp->paths);
+	if (ret)
+		goto clear_perf;
 
 	ret = icc_bulk_enable(ARRAY_SIZE(icp->paths), icp->paths);
 	if (ret)
@@ -425,6 +480,8 @@ static int camss_icp_runtime_suspend(struct device *dev)
 	struct camss_icp *icp = dev_get_drvdata(dev);
 
 	clk_bulk_disable_unprepare(icp->num_clocks, icp->clocks);
+	clk_set_rate(icp->ipe_clock, icp->ipe_boot_rate);
+	clk_set_rate(icp->bps_clock, icp->bps_boot_rate);
 	icc_bulk_disable(ARRAY_SIZE(icp->paths), icp->paths);
 	dev_pm_genpd_set_performance_state(icp->pds->pd_devs[ICP_PD_MMCX], 0);
 
@@ -509,6 +566,14 @@ static int camss_icp_probe(struct platform_device *pdev)
 	if (icp->num_clocks <= 0)
 		return dev_err_probe(dev, icp->num_clocks ?: -EINVAL,
 				     "camera clocks unavailable\n");
+	icp->ipe_clock = devm_clk_get(dev, "ipe0");
+	if (IS_ERR(icp->ipe_clock))
+		return PTR_ERR(icp->ipe_clock);
+	icp->bps_clock = devm_clk_get(dev, "bps");
+	if (IS_ERR(icp->bps_clock))
+		return PTR_ERR(icp->bps_clock);
+	icp->ipe_boot_rate = clk_get_rate(icp->ipe_clock);
+	icp->bps_boot_rate = clk_get_rate(icp->bps_clock);
 
 	ret = devm_pm_domain_attach_list(dev, NULL, &icp->pds);
 	if (ret != ICP_PD_COUNT)

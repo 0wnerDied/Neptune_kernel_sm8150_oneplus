@@ -7,6 +7,7 @@
 
 #define CAMX_ICP_DEVICE_TYPE	(MEDIA_ENT_F_OLD_BASE + 3)
 #define CAMX_ICP_MAX_OUTPUTS	6
+#define CAMX_ICP_FLUSH_REQ	0x108
 
 enum camx_icp_dev_type {
 	CAMX_ICP_DEV_A5 = 1,
@@ -49,6 +50,15 @@ struct camx_icp_acquire_info {
 	struct camx_icp_resource input;
 	u32 num_outputs;
 	struct camx_icp_resource outputs[CAMX_ICP_MAX_OUTPUTS];
+};
+
+struct camx_icp_flush {
+	u64 version;
+	s32 session_handle;
+	s32 device_handle;
+	u32 type;
+	u32 reserved;
+	u64 request_id;
 };
 
 #endif
