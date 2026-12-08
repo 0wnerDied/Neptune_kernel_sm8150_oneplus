@@ -14,6 +14,7 @@
 #include <linux/unaligned.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
+#include "../qcom/qdsp6/q6afe.h"
 
 #define TFA9874_SYS_CTRL0_REG	0x00
 #define TFA9874_PWDN		BIT(0)
@@ -95,6 +96,7 @@ enum tfa9874_playback_state {
 	TFA9874_IDLE,
 	TFA9874_CONFIGURED,
 	TFA9874_CLOCK_REQUESTED,
+	TFA9874_OUTPUT_ENABLED,
 };
 
 static const u8 tfa9874_chip_masks[] = {
@@ -107,10 +109,13 @@ static const u8 tfa9874_chip_masks[] = {
 struct tfa9874 {
 	const struct firmware *firmware;
 	const struct tfa9874_pm3_device *part;
+	struct gpio_desc *reset;
 	enum tfa9874_profile profile;
 	enum tfa9874_selection selection;
 	enum tfa9874_playback_state playback_state;
 	bool playback_enabled;
+	bool boost_requested;
+	bool reset_held;
 	int probe_error;
 };
 
@@ -207,7 +212,7 @@ static int tfa9874_set_clocked(struct snd_soc_dai *dai, bool clocked)
 	int control0, control1, ret, status;
 
 	if (tfa->playback_state == TFA9874_IDLE ||
-	    (!clocked && tfa->playback_state != TFA9874_CLOCK_REQUESTED))
+	    (!clocked && tfa->playback_state == TFA9874_CONFIGURED))
 		return 0;
 
 	ACQUIRE(device_try, lock)(dev);
@@ -221,6 +226,17 @@ static int tfa9874_set_clocked(struct snd_soc_dai *dai, bool clocked)
 		ret = tfa9874_powerdown(client);
 		if (!ret)
 			tfa->playback_state = TFA9874_CONFIGURED;
+		else if (tfa->reset) {
+			int reset = gpiod_set_value_cansleep(tfa->reset, 1);
+
+			if (reset) {
+				dev_err(dev, "Failed to hold amplifier reset: %pe\n",
+					ERR_PTR(reset));
+			} else {
+				tfa->reset_held = true;
+				tfa->playback_state = TFA9874_IDLE;
+			}
+		}
 		return ret;
 	}
 
@@ -309,6 +325,8 @@ static void tfa9874_dai_shutdown(struct snd_pcm_substream *substream,
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 		tfa9874_release_playback(dai);
+	else if (tfa->playback_state == TFA9874_OUTPUT_ENABLED)
+		tfa9874_set_clocked(dai, false);
 
 	if (snd_soc_dai_active(dai))
 		return;
@@ -319,7 +337,8 @@ static void tfa9874_dai_shutdown(struct snd_pcm_substream *substream,
 }
 
 static int tfa9874_setup_registers(struct i2c_client *client, const struct firmware *fw,
-				    const struct tfa9874_pm3_ref *items, unsigned int count)
+				    const struct tfa9874_pm3_ref *items, unsigned int count,
+				    bool *boost_requested)
 {
 	unsigned int i;
 
@@ -369,6 +388,7 @@ static int tfa9874_setup_registers(struct i2c_client *client, const struct firmw
 		if (reg == TFA9874_SYS_CTRL0_REG) {
 			if (mask != TFA9874_DCA)
 				return -EINVAL;
+			*boost_requested = !!value;
 			continue;
 		}
 
@@ -425,7 +445,7 @@ static int tfa9874_setup_revision(struct i2c_client *client,
 	return 0;
 }
 
-static int tfa9874_configure_down(struct i2c_client *client, const struct tfa9874 *tfa,
+static int tfa9874_configure_down(struct i2c_client *client, struct tfa9874 *tfa,
 				   const struct tfa9874_pm3_profile *profile)
 {
 	const struct tfa9874_regval *settings;
@@ -439,6 +459,15 @@ static int tfa9874_configure_down(struct i2c_client *client, const struct tfa987
 		return ret;
 	if (dev->driver != &tfa9874_driver.driver || !device_is_bound(dev))
 		return -ENODEV;
+
+	if (tfa->reset_held) {
+		fsleep(1000);
+		ret = gpiod_set_value_cansleep(tfa->reset, 0);
+		if (ret)
+			return ret;
+		fsleep(1000);
+		tfa->reset_held = false;
+	}
 
 	ret = i2c_smbus_read_word_swapped(client, TFA9874_REVISION_REG);
 	switch (ret) {
@@ -467,13 +496,14 @@ static int tfa9874_configure_down(struct i2c_client *client, const struct tfa987
 	if (ret & TFA9874_MTP_BUSY)
 		return -EBUSY;
 
+	tfa->boost_requested = false;
 	ret = tfa9874_setup_revision(client, settings, count);
 	if (!ret)
 		ret = tfa9874_setup_registers(client, tfa->firmware, tfa->part->items,
-					      tfa->part->count);
+					      tfa->part->count, &tfa->boost_requested);
 	if (!ret)
 		ret = tfa9874_setup_registers(client, tfa->firmware, profile->items,
-					      profile->count - 1);
+					      profile->count - 1, &tfa->boost_requested);
 	lock_ret = tfa9874_set_key2(client, false);
 	if (lock_ret)
 		dev_err(dev, "Failed to lock amplifier configuration: %d\n", lock_ret);
@@ -567,11 +597,74 @@ static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
 	return -EINVAL;
 }
 
+static int tfa9874_enable_output(struct snd_soc_dai *dai)
+{
+	struct tfa9874 *tfa = snd_soc_dai_get_drvdata(dai);
+	struct i2c_client *client = to_i2c_client(dai->dev);
+	struct device *dev = &client->dev;
+	int control, ret;
+
+	if (tfa->playback_state != TFA9874_CLOCK_REQUESTED || !tfa->boost_requested || !tfa->reset)
+		return -ENODATA;
+
+	ACQUIRE(device_try, lock)(dev);
+	ret = ACQUIRE_ERR(device_try, &lock);
+	if (ret)
+		return ret;
+	if (dev->driver != &tfa9874_driver.driver || !device_is_bound(dev))
+		return -ENODEV;
+
+	ret = i2c_smbus_read_word_swapped(client, TFA9874_STATUS1_REG);
+	if (ret < 0)
+		return ret;
+	if (!(ret & TFA9874_CLKS))
+		return -EIO;
+	control = i2c_smbus_read_word_swapped(client, TFA9874_SYS_CTRL0_REG);
+	if (control < 0)
+		return control;
+	if (control & (TFA9874_POWER_MASK | TFA9874_I2CR))
+		return -EIO;
+
+	control |= TFA9874_DCA;
+	ret = i2c_smbus_write_word_swapped(client, TFA9874_SYS_CTRL0_REG, control);
+	if (ret)
+		return ret;
+	ret = i2c_smbus_write_word_swapped(client, TFA9874_SYS_CTRL0_REG, control | TFA9874_AMPE);
+	if (ret)
+		return ret;
+	control = i2c_smbus_read_word_swapped(client, TFA9874_SYS_CTRL0_REG);
+	if (control < 0)
+		return control;
+	if ((control & TFA9874_POWER_MASK) != (TFA9874_DCA | TFA9874_AMPE))
+		return -EIO;
+
+	tfa->playback_state = TFA9874_OUTPUT_ENABLED;
+	return 0;
+}
+
+static int tfa9874_power_down_group(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_dai *codec;
+	int i, ret = 0, stop;
+
+	for_each_rtd_codec_dais(rtd, i, codec) {
+		stop = tfa9874_set_clocked(codec, false);
+		if (stop) {
+			dev_err(codec->dev, "Failed to power down amplifier: %pe\n", ERR_PTR(stop));
+			if (!ret)
+				ret = stop;
+		}
+	}
+	return ret;
+}
+
 static int tfa9874_dai_prepare(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct tfa9874 *primary = snd_soc_dai_get_drvdata(dai);
+	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
 	struct snd_soc_dai *codec;
-	int i, ret, stop;
+	int i, ret;
 
 	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK || dai != snd_soc_rtd_to_codec(rtd, 0))
 		return 0;
@@ -582,14 +675,24 @@ static int tfa9874_dai_prepare(struct snd_pcm_substream *substream, struct snd_s
 			goto powerdown;
 	}
 
+	if (!primary->playback_enabled || primary->profile != TFA9874_PROFILE_SPEAKER ||
+	    primary->selection != TFA9874_STEREO)
+		return 0;
+	/* The card's DPCM lock also serializes capture preparation and close. */
+	if (!q6afe_nxp_speaker_ready(cpu->dev->parent)) {
+		ret = -ENODATA;
+		goto powerdown;
+	}
+	for_each_rtd_codec_dais(rtd, i, codec) {
+		ret = tfa9874_enable_output(codec);
+		if (ret)
+			goto powerdown;
+	}
+
 	return 0;
 
 powerdown:
-	for_each_rtd_codec_dais(rtd, i, codec) {
-		stop = tfa9874_set_clocked(codec, false);
-		if (stop)
-			dev_err(codec->dev, "Failed to roll back amplifier clock: %d\n", stop);
-	}
+	tfa9874_power_down_group(rtd);
 	return ret;
 }
 
@@ -597,6 +700,28 @@ static int tfa9874_dai_hw_free(struct snd_pcm_substream *substream, struct snd_s
 {
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 		return tfa9874_release_playback(dai);
+
+	return tfa9874_set_clocked(dai, false);
+}
+
+static int tfa9874_dai_mute(struct snd_soc_dai *dai, int mute, int stream)
+{
+	if (mute)
+		return tfa9874_set_clocked(dai, false);
+
+	return 0;
+}
+
+static int tfa9874_control_mute(struct snd_soc_component *component)
+{
+	struct snd_soc_pcm_runtime *rtd;
+
+	for_each_card_rtds(component->card, rtd) {
+		if (rtd->dai_link->num_codecs == 2 &&
+		    snd_soc_rtd_to_codec(rtd, 0)->component == component &&
+		    snd_soc_rtd_to_codec(rtd, 1)->component->driver == &tfa9874_component)
+			return tfa9874_power_down_group(rtd);
+	}
 
 	return 0;
 }
@@ -627,15 +752,19 @@ static int tfa9874_profile_put(struct snd_kcontrol *kcontrol,
 	struct tfa9874 *tfa = snd_soc_component_get_drvdata(component);
 	unsigned int profile = value->value.enumerated.item[0];
 	bool changed;
+	int ret = 0;
 
 	if (profile >= ARRAY_SIZE(tfa9874_profiles))
 		return -EINVAL;
 
 	snd_soc_dpcm_mutex_lock(component->card);
 	changed = tfa->profile != profile;
-	tfa->profile = profile;
+	if (changed)
+		ret = tfa9874_control_mute(component);
+	if (!ret)
+		tfa->profile = profile;
 	snd_soc_dpcm_mutex_unlock(component->card);
-	return changed;
+	return ret ?: changed;
 }
 
 static int tfa9874_control_info(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_info *info)
@@ -664,15 +793,19 @@ static int tfa9874_selection_put(struct snd_kcontrol *kcontrol, struct snd_ctl_e
 	struct tfa9874 *tfa = snd_soc_component_get_drvdata(component);
 	long selection = value->value.integer.value[0];
 	bool changed;
+	int ret = 0;
 
 	if (selection < 0 || selection >= ARRAY_SIZE(tfa9874_chip_masks))
 		return -EINVAL;
 
 	snd_soc_dpcm_mutex_lock(component->card);
 	changed = tfa->selection != selection;
-	tfa->selection = selection;
+	if (changed)
+		ret = tfa9874_control_mute(component);
+	if (!ret)
+		tfa->selection = selection;
 	snd_soc_dpcm_mutex_unlock(component->card);
-	return changed;
+	return ret ?: changed;
 }
 
 static int tfa9874_enable_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *value)
@@ -692,15 +825,19 @@ static int tfa9874_enable_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem
 	struct tfa9874 *tfa = snd_soc_component_get_drvdata(component);
 	long enabled = value->value.integer.value[0];
 	bool changed;
+	int ret = 0;
 
 	if (enabled < 0 || enabled > 1)
 		return -EINVAL;
 
 	snd_soc_dpcm_mutex_lock(component->card);
 	changed = tfa->playback_enabled != enabled;
-	tfa->playback_enabled = enabled;
+	if (changed && !enabled)
+		ret = tfa9874_control_mute(component);
+	if (!ret)
+		tfa->playback_enabled = enabled;
 	snd_soc_dpcm_mutex_unlock(component->card);
-	return changed;
+	return ret ?: changed;
 }
 
 static const struct snd_kcontrol_new tfa9874_controls[] = {
@@ -756,6 +893,7 @@ static const struct snd_soc_dai_ops tfa9874_dai_ops = {
 	.hw_params = tfa9874_dai_hw_params,
 	.prepare = tfa9874_dai_prepare,
 	.hw_free = tfa9874_dai_hw_free,
+	.mute_stream = tfa9874_dai_mute,
 };
 
 static struct snd_soc_dai_driver tfa9874_dai = {
@@ -816,14 +954,12 @@ static int tfa9874_read_re25(void *priv, unsigned int offset, void *value, size_
 	return 0;
 }
 
-static int tfa9874_reset(struct device *dev)
+static int tfa9874_reset(struct gpio_desc *reset)
 {
-	struct gpio_desc *reset;
 	int ret;
 
-	reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
-	if (IS_ERR_OR_NULL(reset))
-		return PTR_ERR_OR_ZERO(reset);
+	if (!reset)
+		return 0;
 
 	ret = gpiod_set_value_cansleep(reset, 1);
 	if (ret)
@@ -893,6 +1029,7 @@ static int tfa9874_probe(struct i2c_client *client)
 		.reg_read = tfa9874_read_re25,
 		.priv = client,
 	};
+	struct gpio_desc *reset;
 	struct tfa9874 *tfa;
 	int ret;
 
@@ -900,7 +1037,8 @@ static int tfa9874_probe(struct i2c_client *client)
 	    client->addr != TFA9874_GUAC_SPEAKER_ADDR)
 		return dev_err_probe(dev, -ENODEV, "Unexpected Guacamole amplifier address\n");
 
-	ret = tfa9874_reset(dev);
+	reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
+	ret = IS_ERR(reset) ? PTR_ERR(reset) : tfa9874_reset(reset);
 	if (!ret)
 		ret = tfa9874_identify(client);
 	if (!ret && IS_ENABLED(CONFIG_NVMEM))
@@ -919,6 +1057,7 @@ static int tfa9874_probe(struct i2c_client *client)
 
 	/* Keep the other links on the Tavil card available on amplifier faults. */
 	tfa->probe_error = ret;
+	tfa->reset = IS_ERR(reset) ? NULL : reset;
 	tfa->playback_enabled = true;
 	i2c_set_clientdata(client, tfa);
 	return devm_snd_soc_register_component(dev, &tfa9874_component, &tfa9874_dai, 1);
