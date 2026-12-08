@@ -33,7 +33,7 @@
 #include "snoc_api.h"
 #include "pld_common.h"
 #include "qdf_util.h"
-#ifdef IPA_OFFLOAD
+#if defined(IPA_OFFLOAD) && !defined(QCACLD_NATIVE_IPA_WDI2)
 #include <uapi/linux/msm_ipa.h>
 #endif
 #include "target_type.h"
@@ -225,7 +225,7 @@ static inline int hif_snoc_get_target_type(struct hif_softc *ol_sc,
 	return 0;
 }
 
-#ifdef IPA_OFFLOAD
+#if defined(IPA_OFFLOAD) && !defined(QCACLD_NATIVE_IPA_WDI2)
 static int hif_set_dma_coherent_mask(qdf_device_t osdev)
 {
 	uint8_t addr_bits;

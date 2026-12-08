@@ -288,6 +288,7 @@ static void wlan_ipa_dump_ipa_ctx(struct wlan_ipa_priv *ipa_ctx)
 		ipa_ctx->ipa_p_rx_packets,
 		ipa_ctx->stat_req_reason);
 
+#ifndef QCACLD_NATIVE_IPA_WDI2
 	ipa_info("\ncons_pipe_in----\n"
 		"\tsys: %pK\n"
 		"\tdl.comp_ring_base_pa: 0x%x\n"
@@ -322,6 +323,7 @@ static void wlan_ipa_dump_ipa_ctx(struct wlan_ipa_priv *ipa_ctx)
 		&ipa_ctx->rt_debug_fill_timer,
 		&ipa_ctx->rt_debug_lock,
 		&ipa_ctx->ipa_lock);
+#endif
 
 	ipa_info("\nvdev_to_iface----");
 	for (i = 0; i < WLAN_IPA_MAX_SESSION; i++)
@@ -350,6 +352,7 @@ static void wlan_ipa_dump_ipa_ctx(struct wlan_ipa_priv *ipa_ctx)
  *
  * Return: none
  */
+#ifndef QCACLD_NATIVE_IPA_WDI2
 static void wlan_ipa_dump_sys_pipe(struct wlan_ipa_priv *ipa_ctx)
 {
 	int i;
@@ -400,6 +403,7 @@ static void wlan_ipa_dump_sys_pipe(struct wlan_ipa_priv *ipa_ctx)
 			QDF_IPA_SYS_PARAMS_KEEP_IPA_AWAKE(ipa_sys_params));
 	}
 }
+#endif
 
 /**
  * wlan_ipa_dump_iface_context() - dump IPA IPA Interface Context struct
@@ -443,7 +447,9 @@ static void wlan_ipa_dump_iface_context(struct wlan_ipa_priv *ipa_ctx)
 void wlan_ipa_dump_info(struct wlan_ipa_priv *ipa_ctx)
 {
 	wlan_ipa_dump_ipa_ctx(ipa_ctx);
+#ifndef QCACLD_NATIVE_IPA_WDI2
 	wlan_ipa_dump_sys_pipe(ipa_ctx);
+#endif
 	wlan_ipa_dump_iface_context(ipa_ctx);
 }
 
@@ -663,6 +669,7 @@ void wlan_ipa_print_fw_wdi_stats(struct wlan_ipa_priv *ipa_ctx,
  *
  * Return: None
  */
+#ifndef QCACLD_NATIVE_IPA_WDI2
 static void wlan_ipa_print_ipa_wdi_stats(struct wlan_ipa_priv *ipa_ctx)
 {
 	qdf_ipa_hw_stats_wdi_info_data_t ipa_stat;
@@ -731,6 +738,7 @@ static void wlan_ipa_print_ipa_wdi_stats(struct wlan_ipa_priv *ipa_ctx)
 		ipa_stat.rx_ch_stats.num_unexpected_db,
 		ipa_stat.rx_ch_stats.num_bam_int_handled);
 }
+#endif
 
 void wlan_ipa_uc_info(struct wlan_ipa_priv *ipa_ctx)
 {
@@ -742,7 +750,9 @@ void wlan_ipa_uc_stat(struct wlan_ipa_priv *ipa_ctx)
 	/* IPA IPA TX/RX stats */
 	wlan_ipa_print_txrx_stats(ipa_ctx);
 	/* IPA WDI stats */
+#ifndef QCACLD_NATIVE_IPA_WDI2
 	wlan_ipa_print_ipa_wdi_stats(ipa_ctx);
+#endif
 	/* WLAN FW WDI stats */
 	wlan_ipa_uc_stat_request(ipa_ctx, WLAN_IPA_UC_STAT_REASON_DEBUG);
 }

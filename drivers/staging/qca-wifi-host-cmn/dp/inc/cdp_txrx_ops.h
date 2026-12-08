@@ -1552,7 +1552,7 @@ struct cdp_ipa_ops {
 	QDF_STATUS (*ipa_cleanup)(struct cdp_soc_t *soc_hdl, uint8_t pdev_id,
 				  uint32_t tx_pipe_handle,
 				  uint32_t rx_pipe_handle);
-	QDF_STATUS (*ipa_setup_iface)(char *ifname, uint8_t *mac_addr,
+	QDF_STATUS (*ipa_setup_iface)(char *ifname, const uint8_t *mac_addr,
 		qdf_ipa_client_type_t prod_client,
 		qdf_ipa_client_type_t cons_client,
 		uint8_t session_id, bool is_ipv6_enabled);
