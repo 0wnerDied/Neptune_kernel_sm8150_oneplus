@@ -79,6 +79,20 @@ properties:
   opp-table:
     type: object
 
+patternProperties:
+  '^video-protected-(bitstream|pixel|nonpixel)$':
+    type: object
+    description: Firmware content-protection context for a class of buffers.
+    additionalProperties: false
+    properties:
+      compatible:
+        const: qcom,sm8150-venus-secure-context
+      iommus:
+        maxItems: 1
+    required:
+      - compatible
+      - iommus
+
 required:
   - compatible
   - power-domain-names

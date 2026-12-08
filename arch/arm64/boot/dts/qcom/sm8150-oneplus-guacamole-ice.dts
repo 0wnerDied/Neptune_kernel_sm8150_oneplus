@@ -76,6 +76,21 @@
 	compatible = "oneplus,guacamole-venus", "qcom,sm8150-venus";
 	firmware-name = "venus.mdt";
 	status = "okay";
+
+	video-protected-bitstream {
+		compatible = "qcom,sm8150-venus-secure-context";
+		iommus = <&apps_smmu 0x2301 0x4>;
+	};
+
+	video-protected-nonpixel {
+		compatible = "qcom,sm8150-venus-secure-context";
+		iommus = <&apps_smmu 0x2304 0x60>;
+	};
+
+	video-protected-pixel {
+		compatible = "qcom,sm8150-venus-secure-context";
+		iommus = <&apps_smmu 0x2303 0x20>;
+	};
 };
 
 &mdss_dp {
