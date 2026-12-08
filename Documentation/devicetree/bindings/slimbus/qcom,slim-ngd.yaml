@@ -21,6 +21,7 @@ properties:
     enum:
       - qcom,slim-ngd-v1.5.0        # for MSM8996
       - qcom,slim-ngd-v2.1.0        # for SDM845
+      - qcom,sm8150-bt-slim-ngd
 
   reg:
     maxItems: 1
@@ -38,6 +39,12 @@ properties:
     items:
       - const: rx
       - const: tx
+
+  qcom,bam-dma:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      BAM controller for the message queues whose pipe numbers are reported by
+      the NGD after the remote processor powers the Bluetooth bus.
 
   interrupts:
     maxItems: 1
@@ -63,9 +70,31 @@ required:
   - reg
   - "#address-cells"
   - "#size-cells"
-  - dmas
-  - dma-names
   - interrupts
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: qcom,sm8150-bt-slim-ngd
+    then:
+      properties:
+        dmas: false
+        dma-names: false
+      patternProperties:
+        "^slim@[0-9a-f]+$":
+          properties:
+            reg:
+              items:
+                - const: 3
+      required:
+        - qcom,bam-dma
+    else:
+      properties:
+        qcom,bam-dma: false
+      required:
+        - dmas
+        - dma-names
 
 additionalProperties: false
 
