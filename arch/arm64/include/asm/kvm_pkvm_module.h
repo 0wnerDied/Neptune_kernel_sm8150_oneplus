@@ -44,12 +44,13 @@ struct pkvm_device_ops {
 	ANDROID_KABI_RESERVE(8);
 };
 
-#if defined(CONFIG_MODULES) && defined(CONFIG_KVM)
 enum pkvm_psci_notification {
 	PKVM_PSCI_CPU_SUSPEND,
 	PKVM_PSCI_SYSTEM_SUSPEND,
 	PKVM_PSCI_CPU_ENTRY,
 };
+
+#if defined(CONFIG_MODULES) && defined(CONFIG_KVM)
 
 struct kvm_power_domain;
 struct kvm_power_domain_ops;
