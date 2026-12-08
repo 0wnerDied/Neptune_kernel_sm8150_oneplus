@@ -7,6 +7,7 @@
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/limits.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
@@ -25,6 +26,8 @@
 
 #define S5K3M5_GUACAMOLE_FW		"samsung/s5k3m5-guacamole-v103.bin"
 #define S5K3M5_GUACAMOLE_INIT_WRITES	919
+#define S5K3M5_GUACAMOLE_VANA_UV		3300000
+#define S5K3M5_GUACAMOLE_VDIG_UV		1056000
 
 /* Register map is similar to MIPI CCS compliant camera sensors */
 #define S5K3M5_REG_CHIP_ID		CCI_REG16(0x0000)
@@ -115,14 +118,26 @@ static const char * const s5k3m5_test_pattern_menu[] = {
 	"PN9",
 };
 
-static const char * const s5k3m5_supply_names[] = {
-	"afvdd",	/* Autofocus power */
-	"vdda",		/* Analog power */
-	"vddd",		/* Digital core power */
-	"vddio",	/* Digital I/O power */
+enum s5k3m5_supply {
+	S5K3M5_AFVDD,
+	S5K3M5_VDDA,
+	S5K3M5_VDDD,
+	S5K3M5_VDDIO,
+	S5K3M5_NUM_SUPPLIES,
 };
 
-#define S5K3M5_NUM_SUPPLIES	ARRAY_SIZE(s5k3m5_supply_names)
+static const char * const s5k3m5_supply_names[] = {
+	[S5K3M5_AFVDD] = "afvdd",
+	[S5K3M5_VDDA] = "vdda",
+	[S5K3M5_VDDD] = "vddd",
+	[S5K3M5_VDDIO] = "vddio",
+};
+
+static const enum s5k3m5_supply s5k3m5_guacamole_power_order[] = {
+	S5K3M5_VDDA,
+	S5K3M5_VDDIO,
+	S5K3M5_VDDD,
+};
 
 struct s5k3m5 {
 	struct device *dev;
@@ -130,6 +145,8 @@ struct s5k3m5 {
 	struct clk *mclk;
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data supplies[S5K3M5_NUM_SUPPLIES];
+	struct regulator *vdda_input;
+	unsigned int supplies_enabled;
 
 	struct v4l2_subdev sd;
 	struct media_pad pad;
@@ -1363,11 +1380,120 @@ endpoint_free:
 	return ret;
 }
 
+static void s5k3m5_guacamole_release_votes(struct s5k3m5 *s5k3m5)
+{
+	int ret;
+
+	ret = regulator_set_voltage(s5k3m5->supplies[S5K3M5_VDDD].consumer,
+				    0, INT_MAX);
+	if (ret)
+		dev_err(s5k3m5->dev, "failed to release digital voltage: %d\n", ret);
+
+	ret = regulator_set_voltage(s5k3m5->vdda_input, 0, INT_MAX);
+	if (ret)
+		dev_err(s5k3m5->dev, "failed to release analogue voltage: %d\n", ret);
+}
+
+static void s5k3m5_guacamole_disable_supplies(struct s5k3m5 *s5k3m5)
+{
+	while (s5k3m5->supplies_enabled) {
+		const enum s5k3m5_supply id =
+			s5k3m5_guacamole_power_order[s5k3m5->supplies_enabled - 1];
+		struct regulator_bulk_data *supply = &s5k3m5->supplies[id];
+		int ret;
+
+		ret = regulator_disable(supply->consumer);
+		if (ret) {
+			dev_err(s5k3m5->dev, "failed to disable %s: %d\n",
+				supply->supply, ret);
+			/* Keep upstream rails and votes until shutdown can retry. */
+			return;
+		}
+
+		s5k3m5->supplies_enabled--;
+	}
+
+	s5k3m5_guacamole_release_votes(s5k3m5);
+}
+
+static void s5k3m5_guacamole_cleanup(void *data)
+{
+	struct s5k3m5 *s5k3m5 = data;
+
+	if (s5k3m5->supplies_enabled)
+		s5k3m5_guacamole_disable_supplies(s5k3m5);
+}
+
+static void s5k3m5_guacamole_assert_reset(struct s5k3m5 *s5k3m5)
+{
+	int ret;
+
+	ret = gpiod_set_value_cansleep(s5k3m5->reset_gpio, 1);
+	if (ret)
+		dev_err(s5k3m5->dev, "failed to assert reset: %d\n", ret);
+
+	fsleep(USEC_PER_MSEC);
+}
+
+static int s5k3m5_guacamole_power_on(struct s5k3m5 *s5k3m5)
+{
+	int ret;
+
+	ret = gpiod_set_value_cansleep(s5k3m5->reset_gpio, 1);
+	if (ret)
+		return ret;
+
+	/* Apply the BOB vote before the analogue switch opens. */
+	ret = regulator_set_voltage(s5k3m5->vdda_input, S5K3M5_GUACAMOLE_VANA_UV,
+				    S5K3M5_GUACAMOLE_VANA_UV);
+	if (ret)
+		return ret;
+
+	ret = regulator_set_voltage(s5k3m5->supplies[S5K3M5_VDDD].consumer,
+				    S5K3M5_GUACAMOLE_VDIG_UV,
+				    S5K3M5_GUACAMOLE_VDIG_UV);
+	if (ret)
+		goto disable_supplies;
+
+	while (s5k3m5->supplies_enabled < ARRAY_SIZE(s5k3m5_guacamole_power_order)) {
+		const enum s5k3m5_supply id =
+			s5k3m5_guacamole_power_order[s5k3m5->supplies_enabled];
+
+		ret = regulator_enable(s5k3m5->supplies[id].consumer);
+		if (ret)
+			goto disable_supplies;
+
+		s5k3m5->supplies_enabled++;
+	}
+
+	fsleep(5 * USEC_PER_MSEC);
+	ret = gpiod_set_value_cansleep(s5k3m5->reset_gpio, 0);
+	if (ret)
+		goto assert_reset;
+
+	fsleep(12 * USEC_PER_MSEC);
+	ret = clk_prepare_enable(s5k3m5->mclk);
+	if (ret)
+		goto assert_reset;
+
+	fsleep(10 * USEC_PER_MSEC);
+	return 0;
+
+assert_reset:
+	s5k3m5_guacamole_assert_reset(s5k3m5);
+disable_supplies:
+	s5k3m5_guacamole_disable_supplies(s5k3m5);
+	return ret;
+}
+
 static int s5k3m5_power_on(struct device *dev)
 {
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
 	int ret;
+
+	if (s5k3m5->vdda_input)
+		return s5k3m5_guacamole_power_on(s5k3m5);
 
 	ret = regulator_bulk_enable(S5K3M5_NUM_SUPPLIES, s5k3m5->supplies);
 	if (ret)
@@ -1393,6 +1519,14 @@ static int s5k3m5_power_off(struct device *dev)
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
 
+	if (s5k3m5->vdda_input) {
+		clk_disable_unprepare(s5k3m5->mclk);
+		fsleep(USEC_PER_MSEC);
+		s5k3m5_guacamole_assert_reset(s5k3m5);
+		s5k3m5_guacamole_disable_supplies(s5k3m5);
+		return 0;
+	}
+
 	gpiod_set_value_cansleep(s5k3m5->reset_gpio, 1);
 
 	clk_disable_unprepare(s5k3m5->mclk);
@@ -1405,6 +1539,7 @@ static int s5k3m5_power_off(struct device *dev)
 static int s5k3m5_probe(struct i2c_client *client)
 {
 	struct s5k3m5 *s5k3m5;
+	unsigned int first_supply = S5K3M5_AFVDD;
 	unsigned long freq;
 	unsigned int i;
 	int ret;
@@ -1454,14 +1589,33 @@ static int s5k3m5_probe(struct i2c_client *client)
 		return dev_err_probe(s5k3m5->dev, PTR_ERR(s5k3m5->reset_gpio),
 				     "cannot get reset GPIO\n");
 
-	for (i = 0; i < S5K3M5_NUM_SUPPLIES; i++)
+	if (s5k3m5->profile == &s5k3m5_guacamole_profile) {
+		if (!s5k3m5->reset_gpio)
+			return dev_err_probe(s5k3m5->dev, -EINVAL, "missing reset GPIO\n");
+
+		s5k3m5->vdda_input = devm_regulator_get_optional(s5k3m5->dev, "vdda-input");
+		if (IS_ERR(s5k3m5->vdda_input))
+			return dev_err_probe(s5k3m5->dev, PTR_ERR(s5k3m5->vdda_input),
+					     "failed to get analogue input supply\n");
+
+		first_supply = S5K3M5_VDDA;
+	}
+
+	for (i = first_supply; i < S5K3M5_NUM_SUPPLIES; i++)
 		s5k3m5->supplies[i].supply = s5k3m5_supply_names[i];
 
-	ret = devm_regulator_bulk_get(s5k3m5->dev, S5K3M5_NUM_SUPPLIES,
-				      s5k3m5->supplies);
+	ret = devm_regulator_bulk_get(s5k3m5->dev, S5K3M5_NUM_SUPPLIES - first_supply,
+				      &s5k3m5->supplies[first_supply]);
 	if (ret)
 		return dev_err_probe(s5k3m5->dev, ret,
 				     "failed to get supply regulators\n");
+
+	if (s5k3m5->vdda_input) {
+		ret = devm_add_action_or_reset(s5k3m5->dev, s5k3m5_guacamole_cleanup,
+					       s5k3m5);
+		if (ret)
+			return ret;
+	}
 
 	/* The sensor must be powered on to read the CHIP_ID register */
 	ret = s5k3m5_power_on(s5k3m5->dev);

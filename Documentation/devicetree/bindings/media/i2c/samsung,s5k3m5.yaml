@@ -18,6 +18,14 @@ maintainers:
 
 allOf:
   - $ref: /schemas/media/video-interface-devices.yaml#
+        - reset-gpios
+        - vdda-supply
+        - vdda-input-supply
+        - vddd-supply
+        - vddio-supply
+    else:
+      properties:
+        vdda-input-supply: false
 
 properties:
   compatible:
@@ -30,6 +38,9 @@ properties:
     description: MCLK supply clock.
     maxItems: 1
 
+  power-domains:
+    maxItems: 1
+
   reset-gpios:
     description: Active low GPIO connected to RESET pad of the sensor.
     maxItems: 1
@@ -38,7 +49,10 @@ properties:
     description: Autofocus actuator voltage supply, 2.8-3.0 volts.
 
   vdda-supply:
-    description: Analogue voltage supply, 2.8 volts.
+    description: Sensor analogue supply, switched on the OnePlus 7 Pro.
+
+  vdda-input-supply:
+    description: Programmable input of the OnePlus 7 Pro analogue load switch.
 
   vddd-supply:
     description: Digital core voltage supply, 1.05 volts.
