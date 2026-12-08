@@ -932,6 +932,9 @@ static void dpu_kms_destroy(struct msm_kms *kms)
 		dpu_kms->fingerprint_ready = false;
 		dpu_kms->fingerprint_ops = NULL;
 		dpu_kms->fingerprint_data = NULL;
+		dpu_kms->dc_connector = NULL;
+		dpu_kms->dc_ops = NULL;
+		dpu_kms->dc_data = NULL;
 	}
 	_dpu_kms_hw_destroy(dpu_kms);
 
@@ -1311,7 +1314,7 @@ error:
 	return rc;
 }
 
-static struct dpu_kms *dpu_kms_fingerprint_connector(struct drm_connector *connector)
+static struct dpu_kms *dpu_kms_guacamole_connector(struct drm_connector *connector)
 {
 	struct drm_device *dev = connector->dev;
 	struct msm_drm_private *priv;
@@ -1334,7 +1337,7 @@ int msm_dpu_register_fingerprint_panel(struct drm_connector *connector,
 				       const struct msm_dpu_fingerprint_panel_ops *ops,
 				       void *data)
 {
-	struct dpu_kms *kms = dpu_kms_fingerprint_connector(connector);
+	struct dpu_kms *kms = dpu_kms_guacamole_connector(connector);
 
 	if (!kms)
 		return -EOPNOTSUPP;
@@ -1353,7 +1356,7 @@ EXPORT_SYMBOL_GPL(msm_dpu_register_fingerprint_panel);
 
 void msm_dpu_unregister_fingerprint_panel(struct drm_connector *connector)
 {
-	struct dpu_kms *kms = dpu_kms_fingerprint_connector(connector);
+	struct dpu_kms *kms = dpu_kms_guacamole_connector(connector);
 
 	if (!kms)
 		return;
@@ -1374,6 +1377,52 @@ void msm_dpu_unregister_fingerprint_panel(struct drm_connector *connector)
 	kms->fingerprint_data = NULL;
 }
 EXPORT_SYMBOL_GPL(msm_dpu_unregister_fingerprint_panel);
+
+int msm_dpu_register_dc_dimming_panel(struct drm_connector *connector,
+				      const struct msm_dpu_dc_dimming_ops *ops,
+				      void *data)
+{
+	struct dpu_kms *kms = dpu_kms_guacamole_connector(connector);
+
+	if (!kms || !kms->catalog->caps->has_dim_layer)
+		return -EOPNOTSUPP;
+
+	/*
+	 * Native planes use stage DPU_STAGE_0 + normalized_zpos. Keep a
+	 * fill stage above all of them, including a restore-failure frame.
+	 */
+	if (DPU_STAGE_0 + kms->catalog->sspp_count >= kms->catalog->caps->max_mixer_blendstages)
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	if (kms->dc_connector)
+		return -EBUSY;
+
+	kms->dc_connector = connector;
+	kms->dc_ops = ops;
+	kms->dc_data = data;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_register_dc_dimming_panel);
+
+void msm_dpu_unregister_dc_dimming_panel(struct drm_connector *connector)
+{
+	struct dpu_kms *kms = dpu_kms_guacamole_connector(connector);
+
+	if (!kms)
+		return;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	if (kms->dc_connector != connector)
+		return;
+
+	kms->dc_ops->prepare(kms->dc_data, (struct msm_dpu_dc_dimming){});
+	kms->dc_connector = NULL;
+	kms->dc_ops = NULL;
+	kms->dc_data = NULL;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_unregister_dc_dimming_panel);
 
 static int dpu_kms_init(struct drm_device *ddev)
 {

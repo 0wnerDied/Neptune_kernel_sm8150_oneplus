@@ -57,6 +57,7 @@
 extern bool dpu_use_virtual_planes;
 
 struct msm_dpu_fingerprint_panel_ops;
+struct msm_dpu_dc_dimming_ops;
 
 struct dpu_kms {
 	struct msm_kms base;
@@ -71,6 +72,10 @@ struct dpu_kms {
 	bool fingerprint_ready;
 	const struct msm_dpu_fingerprint_panel_ops *fingerprint_ops;
 	void *fingerprint_data;
+
+	struct drm_connector *dc_connector;
+	const struct msm_dpu_dc_dimming_ops *dc_ops;
+	void *dc_data;
 
 	/* io/register spaces: */
 	void __iomem *mmio, *vbif;
