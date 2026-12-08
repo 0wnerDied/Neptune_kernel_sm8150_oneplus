@@ -290,8 +290,6 @@
 			regulator-allow-set-load;
 			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
 						   RPMH_REGULATOR_MODE_HPM>;
-			/* Keep LDO4 off until its input supply is identified. */
-			status = "disabled";
 		};
 	};
 };
@@ -526,14 +524,13 @@
 		nvmem = <&imx481_eeprom>;
 		nvmem-names = "module";
 
-		status = "disabled";
+		status = "okay";
 
 		port {
 			imx481_ep: endpoint {
 				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
 				clock-lanes = <0>;
 				data-lanes = <1 2 3 4>;
-				link-frequencies = /bits/ 64 <654075000>;
 				link-frequencies = /bits/ 64 <360960000 659200000>;
 				remote-endpoint = <&csiphy3_ep>;
 			};
@@ -1304,6 +1301,20 @@
 		#interrupt-cells = <2>;
 	};
 };
+	dai@8 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
+	};
+
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
+			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
+			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
+	interconnect-names = "gfx-mem", "cpu-cfg";
+};
+
+&gpucc {
+	qcom,qmp = <&aoss_qmp>;
+};
+
 &slpi_smp2p {
 	wakeup-source;
 
@@ -1320,31 +1331,17 @@
 	};
 };
 
-	dai@8 {
-		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
-	};
-
-};
-
 &q6routing {
 	#sound-dai-cells = <1>;
 			sound-dai = <&q6routing 0>;
 			sound-dai = <&q6routing 0>;
 	multimedia9-dai-link {
 		link-name = "MultiMedia9";
-			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
-			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
-			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
-	interconnect-names = "gfx-mem", "cpu-cfg";
 
 		cpu {
 			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA9>;
 		};
 	};
-
-&gpucc {
-	qcom,qmp = <&aoss_qmp>;
-};
 
 			sound-dai = <&q6routing 0>;
 			sound-dai = <&q6routing 0>;
