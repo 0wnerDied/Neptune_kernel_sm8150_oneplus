@@ -14,6 +14,7 @@
 #include <linux/unaligned.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
+#include "../qcom/common.h"
 #include "../qcom/qdsp6/q6afe.h"
 
 #define TFA9874_SYS_CTRL0_REG	0x00
@@ -318,6 +319,15 @@ static int tfa9874_dai_startup(struct snd_pcm_substream *substream,
 	return 0;
 }
 
+static int tfa9874_mute_playback(struct snd_soc_dai *dai, int stream)
+{
+	struct tfa9874 *tfa = snd_soc_dai_get_drvdata(dai);
+
+	if (stream == SNDRV_PCM_STREAM_CAPTURE && !tfa->boost_requested)
+		return 0;
+	return tfa9874_set_clocked(dai, false);
+}
+
 static void tfa9874_dai_shutdown(struct snd_pcm_substream *substream,
 				 struct snd_soc_dai *dai)
 {
@@ -326,7 +336,7 @@ static void tfa9874_dai_shutdown(struct snd_pcm_substream *substream,
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 		tfa9874_release_playback(dai);
 	else if (tfa->playback_state == TFA9874_OUTPUT_ENABLED)
-		tfa9874_set_clocked(dai, false);
+		tfa9874_mute_playback(dai, substream->stream);
 
 	if (snd_soc_dai_active(dai))
 		return;
@@ -596,14 +606,16 @@ static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
 	return -EINVAL;
 }
 
-static int tfa9874_enable_output(struct snd_soc_dai *dai)
+static int tfa9874_enable_output(struct snd_soc_dai *dai, bool boost)
 {
 	struct tfa9874 *tfa = snd_soc_dai_get_drvdata(dai);
 	struct i2c_client *client = to_i2c_client(dai->dev);
 	struct device *dev = &client->dev;
+	unsigned int power = TFA9874_AMPE | (boost ? TFA9874_DCA : 0);
 	int control, ret;
 
-	if (tfa->playback_state != TFA9874_CLOCK_REQUESTED || !tfa->boost_requested || !tfa->reset)
+	if (tfa->playback_state != TFA9874_CLOCK_REQUESTED || tfa->boost_requested != boost ||
+	    !tfa->reset)
 		return -ENODATA;
 
 	ACQUIRE(device_try, lock)(dev);
@@ -624,17 +636,19 @@ static int tfa9874_enable_output(struct snd_soc_dai *dai)
 	if (control & (TFA9874_POWER_MASK | TFA9874_I2CR))
 		return -EIO;
 
-	control |= TFA9874_DCA;
-	ret = i2c_smbus_write_word_swapped(client, TFA9874_SYS_CTRL0_REG, control);
-	if (ret)
-		return ret;
-	ret = i2c_smbus_write_word_swapped(client, TFA9874_SYS_CTRL0_REG, control | TFA9874_AMPE);
+	if (boost) {
+		ret = i2c_smbus_write_word_swapped(client, TFA9874_SYS_CTRL0_REG,
+						   control | TFA9874_DCA);
+		if (ret)
+			return ret;
+	}
+	ret = i2c_smbus_write_word_swapped(client, TFA9874_SYS_CTRL0_REG, control | power);
 	if (ret)
 		return ret;
 	control = i2c_smbus_read_word_swapped(client, TFA9874_SYS_CTRL0_REG);
 	if (control < 0)
 		return control;
-	if ((control & TFA9874_POWER_MASK) != (TFA9874_DCA | TFA9874_AMPE))
+	if ((control & TFA9874_POWER_MASK) != power)
 		return -EIO;
 
 	tfa->playback_state = TFA9874_OUTPUT_ENABLED;
@@ -663,11 +677,26 @@ static int tfa9874_dai_prepare(struct snd_pcm_substream *substream, struct snd_s
 	struct tfa9874 *primary = snd_soc_dai_get_drvdata(dai);
 	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
 	struct snd_soc_dai *codec;
+	bool receiver = primary->profile == TFA9874_PROFILE_RECEIVER;
 	u8 selected = tfa9874_chip_masks[primary->selection];
 	int i, ret;
 
 	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK || dai != snd_soc_rtd_to_codec(rtd, 0))
 		return 0;
+	if (!primary->playback_enabled)
+		return 0;
+	if (receiver) {
+		selected &= BIT(0);
+		if (!selected || !sdm845_guacamole_receiver_powered(rtd->card)) {
+			ret = -ENODATA;
+			goto powerdown;
+		}
+	}
+
+	/* The card's DPCM lock also serializes feedback and receiver power. */
+	ret = q6afe_check_quat_rx(cpu->dev->parent, receiver);
+	if (ret)
+		goto powerdown;
 
 	for_each_rtd_codec_dais(rtd, i, codec) {
 		if (!(selected & BIT(i)))
@@ -677,17 +706,10 @@ static int tfa9874_dai_prepare(struct snd_pcm_substream *substream, struct snd_s
 			goto powerdown;
 	}
 
-	if (!primary->playback_enabled || primary->profile != TFA9874_PROFILE_SPEAKER)
-		return 0;
-	/* The card's DPCM lock also serializes capture preparation and close. */
-	if (!q6afe_nxp_speaker_ready(cpu->dev->parent)) {
-		ret = -ENODATA;
-		goto powerdown;
-	}
 	for_each_rtd_codec_dais(rtd, i, codec) {
 		if (!(selected & BIT(i)))
 			continue;
-		ret = tfa9874_enable_output(codec);
+		ret = tfa9874_enable_output(codec, !receiver);
 		if (ret)
 			goto powerdown;
 	}
@@ -704,13 +726,13 @@ static int tfa9874_dai_hw_free(struct snd_pcm_substream *substream, struct snd_s
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 		return tfa9874_release_playback(dai);
 
-	return tfa9874_set_clocked(dai, false);
+	return tfa9874_mute_playback(dai, substream->stream);
 }
 
 static int tfa9874_dai_mute(struct snd_soc_dai *dai, int mute, int stream)
 {
 	if (mute)
-		return tfa9874_set_clocked(dai, false);
+		return tfa9874_mute_playback(dai, stream);
 
 	return 0;
 }

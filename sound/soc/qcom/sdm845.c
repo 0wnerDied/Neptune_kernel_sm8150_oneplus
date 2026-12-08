@@ -235,6 +235,23 @@ static int guacamole_receiver_power_get(struct snd_kcontrol *control,
 	return 0;
 }
 
+static int guacamole_mute_receiver(struct snd_soc_card *card)
+{
+	struct snd_soc_pcm_runtime *rtd;
+
+	for_each_card_rtds(card, rtd) {
+		struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
+
+		if (!rtd->dai_link->no_pcm || cpu->id != QUATERNARY_MI2S_RX)
+			continue;
+		if (q6afe_check_quat_rx(cpu->dev->parent, true) == -ENODATA)
+			break;
+		return snd_soc_dai_digital_mute(snd_soc_rtd_to_codec(rtd, 0), 1,
+						SNDRV_PCM_STREAM_PLAYBACK);
+	}
+	return 0;
+}
+
 static int guacamole_receiver_power_put(struct snd_kcontrol *control,
 					struct snd_ctl_elem_value *value)
 {
@@ -248,12 +265,16 @@ static int guacamole_receiver_power_put(struct snd_kcontrol *control,
 	if (enable > 1)
 		return -EINVAL;
 
+	guard(mutex)(&card->pcm_mutex);
 	guard(mutex)(&power->lock);
 	was_enabled = power->state == GUACAMOLE_RECEIVER_LDO_ON;
 	if (enable ? was_enabled : power->state == GUACAMOLE_RECEIVER_OFF)
 		return 0;
 
 	if (!enable) {
+		ret = guacamole_mute_receiver(card);
+		if (ret)
+			return ret;
 		ret = guacamole_receiver_power_off(power);
 		return ret ?: was_enabled;
 	}
@@ -290,6 +311,23 @@ static bool sdm845_is_guacamole_card(struct snd_soc_card *card)
 {
 	return of_device_is_compatible(card->dev->of_node, "oneplus,guacamole-sndcard");
 }
+
+bool sdm845_guacamole_receiver_powered(struct snd_soc_card *card)
+{
+	struct guacamole_receiver_power *power;
+	struct sdm845_snd_data *data;
+
+	snd_soc_dpcm_mutex_assert_held(card);
+	if (!sdm845_is_guacamole_card(card))
+		return false;
+	data = snd_soc_card_get_drvdata(card);
+	power = &data->receiver_power;
+	if (!power->bob)
+		return false;
+	guard(mutex)(&power->lock);
+	return power->state == GUACAMOLE_RECEIVER_LDO_ON;
+}
+EXPORT_SYMBOL_GPL(sdm845_guacamole_receiver_powered);
 
 static bool guacamole_is_vi_pcm(struct snd_soc_card *card, struct snd_soc_dai_link *link)
 {

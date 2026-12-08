@@ -39,6 +39,8 @@
 #define AFE_PARAM_ID_HDMI_CONFIG	0x00010210
 #define AFE_MODULE_AUDIO_DEV_INTERFACE	0x0001020C
 #define AFE_MODULE_TDM			0x0001028A
+#define AFE_TOPOLOGY_DEFAULT_RX		0x000112fc
+#define GUACAMOLE_RECEIVER_ACDB_ID	7
 
 #define AFE_PARAM_ID_CDC_SLIMBUS_SLAVE_CFG 0x00010235
 #define AFE_PARAM_ID_USB_AUDIO_DEV_PARAMS    0x000102A5
@@ -487,6 +489,13 @@ struct q6afe_vi_feedback_path {
 	__le32 reserved;
 } __packed;
 
+enum q6afe_quat_rx_state {
+	Q6AFE_QUAT_RX_IDLE,
+	Q6AFE_QUAT_RX_RECEIVER_CONFIGURED,
+	Q6AFE_QUAT_RX_RECEIVER_STARTED,
+	Q6AFE_QUAT_RX_SPEAKER_CALIBRATED,
+};
+
 struct q6afe {
 	struct apr_device *apr;
 	struct device *dev;
@@ -505,7 +514,7 @@ struct q6afe {
 	bool quat_vi_connected;
 	bool nxp_tx_calibrated;
 	bool nxp_tx_started;
-	bool nxp_rx_calibrated;
+	enum q6afe_quat_rx_state quat_rx_state;
 	bool nxp_rx_instance_id;
 };
 
@@ -1331,7 +1340,7 @@ EXPORT_SYMBOL_GPL(q6afe_unmap_calibration);
  * @acdb_id: ACDB device selected by the loader
  * @rate: hardware port sample rate
  * @instance_id_supported: parameter format selected by the HAL
- * @size: populated byte count, or zero to clear
+ * @size: populated byte count, or zero for an empty table
  *
  * Return: zero on success or a negative errno.
  */
@@ -1509,22 +1518,30 @@ int q6afe_set_quat_vi_feedback(struct device *dev, bool enable, bool instance_id
 }
 EXPORT_SYMBOL_GPL(q6afe_set_quat_vi_feedback);
 
-bool q6afe_nxp_speaker_ready(struct device *dev)
+int q6afe_check_quat_rx(struct device *dev, bool receiver)
 {
-	bool ready = false;
+	int ret = -ENODEV;
 
-	if (!dev || !device_trylock(dev))
-		return false;
+	if (!dev)
+		return -ENODEV;
+	if (!device_trylock(dev))
+		return -EBUSY;
 	if (dev->driver == &qcom_q6afe_driver.driver && device_is_bound(dev)) {
 		struct q6afe *afe = dev_get_drvdata(dev);
+		bool ready;
 
 		guard(mutex)(&afe->lock);
-		ready = afe->quat_vi_connected && afe->nxp_tx_started && afe->nxp_rx_calibrated;
+		if (receiver)
+			ready = afe->quat_rx_state == Q6AFE_QUAT_RX_RECEIVER_STARTED;
+		else
+			ready = afe->quat_rx_state == Q6AFE_QUAT_RX_SPEAKER_CALIBRATED &&
+				afe->quat_vi_connected && afe->nxp_tx_started;
+		ret = ready ? 0 : -ENODATA;
 	}
 	device_unlock(dev);
-	return ready;
+	return ret;
 }
-EXPORT_SYMBOL_GPL(q6afe_nxp_speaker_ready);
+EXPORT_SYMBOL_GPL(q6afe_check_quat_rx);
 
 int q6afe_nxp_speaker_mute(struct device *dev)
 {
@@ -1539,13 +1556,13 @@ int q6afe_nxp_speaker_mute(struct device *dev)
 		struct q6afe *afe = dev_get_drvdata(dev);
 		guard(mutex)(&afe->lock);
 		ret = 0;
-		if (afe->nxp_rx_calibrated) {
+		if (afe->quat_rx_state == Q6AFE_QUAT_RX_SPEAKER_CALIBRATED) {
 			ret = q6afe_set_inband_param(afe, NULL, AFE_PORT_ID_QUATERNARY_MI2S_RX,
 						     afe->nxp_rx_instance_id,
 						     AFE_MODULE_NXP_SPEAKER_RX,
 						     AFE_PARAM_NXP_SPEAKER_COMMAND,
 						     command, sizeof(command));
-			afe->nxp_rx_calibrated = false;
+			afe->quat_rx_state = Q6AFE_QUAT_RX_IDLE;
 		}
 	}
 	device_unlock(dev);
@@ -1574,7 +1591,7 @@ int q6afe_set_nxp_speaker_re25(struct q6afe_port *port, bool instance_id_support
 	ret = q6afe_set_inband_param(afe, NULL, port->id, instance_id_supported,
 				     AFE_MODULE_NXP_SPEAKER_RX, AFE_PARAM_NXP_SPEAKER_COMMAND,
 				     command, sizeof(command));
-	afe->nxp_rx_calibrated = !ret;
+	afe->quat_rx_state = ret ? Q6AFE_QUAT_RX_IDLE : Q6AFE_QUAT_RX_SPEAKER_CALIBRATED;
 	afe->nxp_rx_instance_id = instance_id_supported;
 	return ret;
 }
@@ -1588,7 +1605,7 @@ EXPORT_SYMBOL_GPL(q6afe_set_nxp_speaker_re25);
  * @expected_topology: topology required by the route, or zero for any topology
  * @result: topology and protocol installed after acknowledgements
  *
- * Return: zero after both DSP acknowledgements, or a negative errno.
+ * Return: zero after the DSP acknowledges the configuration, or a negative errno.
  */
 int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 				 u32 expected_topology, struct q6afe_calibration_result *result)
@@ -1600,10 +1617,13 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 	struct q6afe_calibration_packet packet = {};
 	struct q6afe_calibration_slot *cal;
 	u32 topology = 0;
+	bool receiver;
 	size_t length;
 	int ret;
 
 	guard(mutex)(&afe->lock);
+	if (port->id == AFE_PORT_ID_QUATERNARY_MI2S_RX)
+		afe->quat_rx_state = Q6AFE_QUAT_RX_IDLE;
 	list_for_each_entry(entry, &afe->cal_topologies, node) {
 		if (entry->capture == capture && entry->acdb_id == acdb_id) {
 			topology = entry->topology;
@@ -1614,25 +1634,33 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 		return -ENODATA;
 	if (expected_topology && topology != expected_topology)
 		return -EINVAL;
+	/* The Umaru handset route has a topology and an empty AFE table. */
+	receiver = port->id == AFE_PORT_ID_QUATERNARY_MI2S_RX &&
+		   acdb_id == GUACAMOLE_RECEIVER_ACDB_ID && topology == AFE_TOPOLOGY_DEFAULT_RX;
 	list_for_each_entry(cal, &afe->cal_slots, node) {
-		if (cal->type != type || !cal->size || cal->acdb_id != acdb_id || cal->rate != rate)
+		if (cal->type != type || cal->acdb_id != acdb_id || cal->rate != rate ||
+		    (!cal->size && !receiver))
 			continue;
 		ret = q6afe_program_topology(port, cal, topology);
 		if (ret)
 			return ret;
-		length = q6afe_calibration_packet(&packet, port->id, cal->instance_id_supported,
-						 cal->size);
-		packet.hdr.pkt_size = length;
-		packet.addr_lo = cpu_to_le32(lower_32_bits(cal->address));
-		packet.addr_hi = cpu_to_le32(upper_32_bits(cal->address));
-		packet.handle = cpu_to_le32(cal->handle);
-		ret = q6afe_send_calibration(afe, cal->lease, (struct apr_pkt *)&packet,
-					     NULL, NULL);
-		if (ret)
-			return ret;
+		if (cal->size) {
+			length = q6afe_calibration_packet(&packet, port->id,
+							  cal->instance_id_supported, cal->size);
+			packet.hdr.pkt_size = length;
+			packet.addr_lo = cpu_to_le32(lower_32_bits(cal->address));
+			packet.addr_hi = cpu_to_le32(upper_32_bits(cal->address));
+			packet.handle = cpu_to_le32(cal->handle);
+			ret = q6afe_send_calibration(afe, cal->lease, (struct apr_pkt *)&packet,
+						     NULL, NULL);
+			if (ret)
+				return ret;
+		}
 
 		if (port->id == AFE_PORT_ID_QUATERNARY_MI2S_TX)
 			afe->nxp_tx_calibrated = topology == Q6AFE_TOPOLOGY_NXP_FEEDBACK;
+		if (receiver)
+			afe->quat_rx_state = Q6AFE_QUAT_RX_RECEIVER_CONFIGURED;
 		result->topology = topology;
 		result->instance_id_supported = cal->instance_id_supported;
 		return 0;
@@ -1980,7 +2008,7 @@ int q6afe_port_stop(struct q6afe_port *port)
 	    port_id == AFE_PORT_ID_QUATERNARY_MI2S_TX) {
 		guard(mutex)(&afe->lock);
 		if (port_id == AFE_PORT_ID_QUATERNARY_MI2S_RX) {
-			afe->nxp_rx_calibrated = false;
+			afe->quat_rx_state = Q6AFE_QUAT_RX_IDLE;
 		} else {
 			afe->nxp_tx_started = false;
 			afe->nxp_tx_calibrated = false;
@@ -2428,6 +2456,10 @@ int q6afe_port_start(struct q6afe_port *port)
 	else if (port_id == AFE_PORT_ID_QUATERNARY_MI2S_TX) {
 		guard(mutex)(&afe->lock);
 		afe->nxp_tx_started = afe->nxp_tx_calibrated && afe->quat_vi_connected;
+	} else if (port_id == AFE_PORT_ID_QUATERNARY_MI2S_RX) {
+		guard(mutex)(&afe->lock);
+		if (afe->quat_rx_state == Q6AFE_QUAT_RX_RECEIVER_CONFIGURED)
+			afe->quat_rx_state = Q6AFE_QUAT_RX_RECEIVER_STARTED;
 	}
 
 	return ret;
