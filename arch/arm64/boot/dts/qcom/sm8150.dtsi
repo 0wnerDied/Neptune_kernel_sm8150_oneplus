@@ -3982,6 +3982,27 @@
 			};
 		};
 
+		cam_fd: face-detection@ac5a000 {
+			compatible = "qcom,sm8150-cam-fd";
+			reg = <0 0x0ac5a000 0 0x1000>,
+			      <0 0x0ac5b000 0 0x400>;
+			reg-names = "core", "wrapper";
+			interrupts = <GIC_SPI 462 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&camcc CAM_CC_FD_CORE_CLK>,
+				 <&camcc CAM_CC_FD_CORE_UAR_CLK>,
+				 <&camcc CAM_CC_CPAS_AHB_CLK>,
+				 <&camcc CAM_CC_CAMNOC_AXI_CLK>;
+			clock-names = "core", "uar", "ahb", "camnoc";
+			assigned-clocks = <&camcc CAM_CC_FD_CORE_CLK_SRC>;
+			assigned-clock-rates = <400000000>;
+			interconnects = <&mmss_noc MASTER_CAMNOC_SF 0 &mc_virt SLAVE_EBI_CH0 0>;
+			interconnect-names = "axi";
+			iommus = <&apps_smmu 0x21c0 0x20>;
+			power-domains = <&camcc TITAN_TOP_GDSC>;
+			resets = <&camcc CAM_CC_FD_BCR>;
+			status = "disabled";
+		};
+
 		cam_jpeg: jpeg-codec@ac4e000 {
 			compatible = "qcom,sm8150-cam-jpeg";
 			reg = <0 0x0ac4e000 0 0x4000>,

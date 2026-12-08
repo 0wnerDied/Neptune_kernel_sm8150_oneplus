@@ -292,11 +292,16 @@
 	status = "okay";
 };
 
+&cam_fd {
+	status = "okay";
+};
+
 &cam_jpeg {
 	status = "okay";
 };
 
 &camss {
+	qcom,fd = <&cam_fd>;
 	qcom,icp = <&cam_icp>;
 	qcom,jpeg = <&cam_jpeg>;
 	leds = <&rear_flash0>, <&rear_flash1>;
