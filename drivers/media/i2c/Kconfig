@@ -304,6 +304,8 @@ config VIDEO_IMX471
 config VIDEO_IMX481
 	tristate "Sony IMX481 sensor support"
 	depends on OF && GPIOLIB && PM && REGULATOR
+	select CRYPTO_LIB_SHA256
+	select FW_LOADER
 	select V4L2_CCI_I2C
 	help
 	  Support the Sony IMX481 image sensor. The driver provides
