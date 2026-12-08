@@ -11,6 +11,8 @@
 #include <linux/dma-buf/qcom_secure_buffer.h>
 #include <linux/dma-heap.h>
 #include <linux/dma-mapping.h>
+#include <linux/elf.h>
+#include <linux/firmware.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/fs.h>
 #include <linux/iosys-map.h>
@@ -24,6 +26,7 @@
 #include <linux/platform_device.h>
 #include <linux/scatterlist.h>
 #include <linux/sched/mm.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
@@ -36,6 +39,9 @@
 #define QSEOS_ABI_VERSION	0x14
 #define KEYMASTER_NAME		"keymaster64"
 #define WIDEVINE_NAME		"widevine"
+#define CMNLIB64_NAME		"cmnlib64"
+#define QSEECOM_MAX_FW_PARTS	100
+#define QSEECOM_MAX_FW_SIZE	SZ_16M
 #define QSEECOM_DEREGISTER_RETRIES	10
 #define QSEECOM_SG_MAX_SEGMENTS	4096
 #define QSEECOM_SG_OFFSET_MASK	GENMASK(29, 0)
@@ -43,6 +49,7 @@
 
 static_assert(offsetof(struct qseecom_send_modfd_cmd, ifd_data) == 28);
 static_assert(sizeof(struct qseecom_send_modfd_cmd) == 64);
+static_assert(sizeof(struct qseecom_load_img) == 84);
 
 static struct device *qseecom_dev;
 static bool qseecom_active;
@@ -53,6 +60,11 @@ static DEFINE_MUTEX(qseecom_transport_lock);
 static LIST_HEAD(qseecom_listeners);
 static DECLARE_WAIT_QUEUE_HEAD(qseecom_listener_wait);
 static struct dma_buf *qseecom_stalled_buffer;
+static void *qseecom_stalled_image;
+static bool qseecom_stalled_teardown;
+static bool qseecom_cmnlib64_loaded;
+static u32 qseecom_owned_widevine;
+static unsigned long qseecom_widevine_users;
 
 struct qseecom_buffer {
 	struct dma_buf *dmabuf;
@@ -112,7 +124,8 @@ static bool qseecom_transport_ready(void)
 	lockdep_assert_held(&qseecom_transport_lock);
 
 	return READ_ONCE(qseecom_active) && !qseecom_stalled_buffer &&
-	       !qseecom_stalled_modfd;
+	       !qseecom_stalled_modfd && !qseecom_stalled_image &&
+	       !qseecom_stalled_teardown;
 }
 
 static void qseecom_put_buffer(struct qseecom_buffer *buffer)
@@ -129,17 +142,11 @@ static void qseecom_put_buffer(struct qseecom_buffer *buffer)
 	buffer->dmabuf = NULL;
 }
 
-static void qseecom_close_app(struct qseecom_session *session)
-{
-	/* Preloaded trusted apps remain owned by the secure OS. */
-	qseecom_put_buffer(&session->buffer);
-	session->closed = true;
-}
-
 static int qseecom_query_app(struct qseecom_session *session, void __user *arg)
 {
 	struct qseecom_load_query query;
 	const char *name;
+	bool widevine;
 	u32 app_id;
 	int ret;
 
@@ -147,9 +154,10 @@ static int qseecom_query_app(struct qseecom_session *session, void __user *arg)
 		return -EBUSY;
 	if (copy_from_user(&query, arg, sizeof(query)))
 		return -EFAULT;
+	widevine = !strncmp(query.app_name, WIDEVINE_NAME, sizeof(WIDEVINE_NAME));
 	if (!strncmp(query.app_name, KEYMASTER_NAME, sizeof(KEYMASTER_NAME)))
 		name = KEYMASTER_NAME;
-	else if (!strncmp(query.app_name, WIDEVINE_NAME, sizeof(WIDEVINE_NAME)))
+	else if (widevine)
 		name = WIDEVINE_NAME;
 	else
 		return -EOPNOTSUPP;
@@ -167,13 +175,14 @@ static int qseecom_query_app(struct qseecom_session *session, void __user *arg)
 		return -EPROTO;
 
 	query.app_id = app_id;
-	/* The legacy query reports an unknown class for bootloader apps. */
-	query.app_arch = 0;
+	query.app_arch = widevine ? ELFCLASS64 : 0;
 	if (copy_to_user(arg, &query, sizeof(query)))
 		return -EFAULT;
 
 	session->app_id = app_id;
-	session->widevine = !strcmp(name, WIDEVINE_NAME);
+	session->widevine = widevine;
+	if (widevine)
+		qseecom_widevine_users++;
 	return -EEXIST;
 }
 
@@ -438,6 +447,223 @@ static int qseecom_dispatch_listener(u32 id)
 	WRITE_ONCE(listener->state, QSEECOM_LISTENER_CLOSED);
 	wake_up_all(&qseecom_listener_wait);
 	return ret ? -EINTR : -ESHUTDOWN;
+}
+
+static int qseecom_unload_widevine(void)
+{
+	bool pending;
+	int ret;
+
+	lockdep_assert_held(&qseecom_transport_lock);
+	ret = qcom_scm_qseecom_legacy_unload(qseecom_owned_widevine, qseecom_whitelist,
+					     qseecom_dispatch_listener, &pending);
+	if (pending)
+		qseecom_stalled_teardown = true;
+	if (ret)
+		dev_err(qseecom_dev, "cannot release Widevine: %pe\n", ERR_PTR(ret));
+	else
+		qseecom_owned_widevine = 0;
+
+	return ret;
+}
+
+static int qseecom_close_app(struct qseecom_session *session)
+{
+	int ret = 0;
+
+	if (session->widevine) {
+		guard(mutex)(&qseecom_transport_lock);
+		session->widevine = false;
+		qseecom_widevine_users--;
+		if (!qseecom_widevine_users && qseecom_owned_widevine &&
+		    qseecom_transport_ready()) {
+			ret = qseecom_unload_widevine();
+			if (qseecom_stalled_teardown && session->buffer.dmabuf) {
+				get_dma_buf(session->buffer.dmabuf);
+				qseecom_stalled_buffer = session->buffer.dmabuf;
+			}
+		}
+	}
+	qseecom_put_buffer(&session->buffer);
+	session->closed = true;
+	return ret;
+}
+
+static int qseecom_validate_firmware_fd(const struct qseecom_load_img *req,
+					const void *data)
+{
+	struct dma_buf *dmabuf;
+	struct iosys_map map;
+	int ret, end_ret;
+
+	dmabuf = dma_buf_get(req->ifd_data_fd);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
+	if (req->img_len > dmabuf->size) {
+		ret = -EINVAL;
+		goto put_buffer;
+	}
+
+	ret = dma_buf_begin_cpu_access(dmabuf, DMA_FROM_DEVICE);
+	if (ret)
+		goto put_buffer;
+	ret = dma_buf_vmap_unlocked(dmabuf, &map);
+	if (ret)
+		goto end_access;
+
+	if (map.is_iomem || memcmp(map.vaddr, data, req->img_len))
+		ret = -EKEYREJECTED;
+	dma_buf_vunmap_unlocked(dmabuf, &map);
+end_access:
+	end_ret = dma_buf_end_cpu_access(dmabuf, DMA_FROM_DEVICE);
+	if (!ret)
+		ret = end_ret;
+put_buffer:
+	dma_buf_put(dmabuf);
+	return ret;
+}
+
+static int qseecom_load_firmware(const char *name, const struct qseecom_load_img *req,
+				 u32 *app_id)
+{
+	const struct firmware *parts[QSEECOM_MAX_FW_PARTS] = {};
+	bool split = !req || req->mdt_len;
+	char filename[QSEECOM_MAX_APP_NAME];
+	unsigned int count = 1, i;
+	const Elf64_Ehdr *hdr;
+	size_t size, offset;
+	dma_addr_t dma;
+	bool pending;
+	void *data;
+	int ret;
+
+	lockdep_assert_held(&qseecom_transport_lock);
+
+	snprintf(filename, sizeof(filename), "%s.%s", name, split ? "mdt" : "mbn");
+	ret = request_firmware(&parts[0], filename, qseecom_dev);
+	if (ret)
+		return ret;
+
+	size = parts[0]->size;
+	hdr = (const Elf64_Ehdr *)parts[0]->data;
+	if (size < sizeof(*hdr) || size > QSEECOM_MAX_FW_SIZE ||
+	    memcmp(hdr->e_ident, ELFMAG, SELFMAG) ||
+	    hdr->e_ident[EI_CLASS] != ELFCLASS64 || hdr->e_ident[EI_DATA] != ELFDATA2LSB) {
+		ret = -ENOEXEC;
+		goto release_parts;
+	}
+
+	if (split) {
+		if (!hdr->e_phnum || hdr->e_phnum >= ARRAY_SIZE(parts)) {
+			ret = -EINVAL;
+			goto release_parts;
+		}
+		count += hdr->e_phnum;
+	}
+
+	/* QSEE authenticates the MDT followed by the packed segment files. */
+	for (i = 1; i < count; i++) {
+		snprintf(filename, sizeof(filename), "%s.b%02u", name, i - 1);
+		ret = request_firmware(&parts[i], filename, qseecom_dev);
+		if (ret)
+			goto release_parts;
+		if (parts[i]->size > QSEECOM_MAX_FW_SIZE - size) {
+			ret = -EFBIG;
+			goto release_parts;
+		}
+		size += parts[i]->size;
+	}
+
+	if (req && (req->img_len != size ||
+		    (split && req->mdt_len != parts[0]->size))) {
+		ret = -EINVAL;
+		goto release_parts;
+	}
+	data = dma_alloc_coherent(qseecom_dev, size, &dma, GFP_KERNEL);
+	if (!data) {
+		ret = -ENOMEM;
+		goto release_parts;
+	}
+	for (i = 0, offset = 0; i < count; i++) {
+		memcpy(data + offset, parts[i]->data, parts[i]->size);
+		offset += parts[i]->size;
+	}
+
+	if (req) {
+		ret = qseecom_validate_firmware_fd(req, data);
+		if (ret)
+			goto free_image;
+	}
+	ret = qcom_scm_qseecom_legacy_load(dma, split ? parts[0]->size : 0, size,
+					   app_id, qseecom_whitelist, qseecom_dispatch_listener,
+					   &pending);
+	if (pending) {
+		/* Preserve the image while the secure OS retains its address. */
+		qseecom_stalled_image = data;
+		goto release_parts;
+	}
+
+free_image:
+	dma_free_coherent(qseecom_dev, size, data, dma);
+release_parts:
+	for (i = 0; i < count; i++)
+		release_firmware(parts[i]);
+	return ret;
+}
+
+static int qseecom_load_app(struct qseecom_session *session, void __user *arg)
+{
+	struct qseecom_load_img req;
+	u32 app_id, reported_id;
+	int ret;
+
+	if (session->app_id || session->listener)
+		return -EBUSY;
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+	if (strncmp(req.img_name, WIDEVINE_NAME, sizeof(WIDEVINE_NAME)))
+		return -EOPNOTSUPP;
+	if (req.app_arch != ELFCLASS64 || !req.img_len || req.mdt_len > req.img_len)
+		return -EINVAL;
+
+	guard(mutex)(&qseecom_transport_lock);
+	if (!qseecom_transport_ready())
+		return -ESHUTDOWN;
+
+	ret = qcom_scm_qseecom_app_get_id(WIDEVINE_NAME, &app_id);
+	if (ret == -ENOENT) {
+		if (!qseecom_cmnlib64_loaded) {
+			ret = qseecom_load_firmware(CMNLIB64_NAME, NULL, NULL);
+			if (ret)
+				return ret;
+			qseecom_cmnlib64_loaded = true;
+		}
+		ret = qseecom_load_firmware(WIDEVINE_NAME, &req, &app_id);
+		if (ret)
+			return ret;
+		ret = qcom_scm_qseecom_app_get_id(WIDEVINE_NAME, &reported_id);
+		if (ret)
+			return ret;
+		if (reported_id != app_id)
+			return -EPROTO;
+		qseecom_owned_widevine = app_id;
+	} else if (ret) {
+		return ret;
+	}
+	if (!app_id)
+		return -EPROTO;
+
+	req.app_id = app_id;
+	if (copy_to_user(arg, &req, sizeof(req))) {
+		if (!qseecom_widevine_users && qseecom_owned_widevine == app_id)
+			qseecom_unload_widevine();
+		return -EFAULT;
+	}
+
+	session->app_id = app_id;
+	session->widevine = true;
+	qseecom_widevine_users++;
+	return 0;
 }
 
 static bool qseecom_listener_ready(struct qseecom_listener *listener)
@@ -768,6 +994,8 @@ static long qseecom_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		return qseecom_send_modfd_cmd(session, argp);
 	case QSEECOM_IOCTL_SEND_RESP_REQ:
 		return qseecom_reply_listener(session);
+	case QSEECOM_IOCTL_LOAD_APP_REQ:
+		return qseecom_load_app(session, argp);
 	case QSEECOM_IOCTL_GET_QSEOS_VERSION_REQ:
 		return put_user(QSEOS_ABI_VERSION, (u32 __user *)argp);
 	case QSEECOM_IOCTL_APP_LOADED_QUERY_REQ:
@@ -777,8 +1005,7 @@ static long qseecom_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	case QSEECOM_IOCTL_UNLOAD_APP_REQ:
 		if (session->listener)
 			return -EINVAL;
-		qseecom_close_app(session);
-		return 0;
+		return qseecom_close_app(session);
 	default:
 		return -ENOTTY;
 	}
