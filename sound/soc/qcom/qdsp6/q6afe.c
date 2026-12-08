@@ -403,6 +403,8 @@
 #define AFE_RSP_MAP		0x000100eb
 #define AFE_CMD_UNMAP		0x000100ec
 #define AFE_SHMEM8_4K_POOL	3
+#define AFE_MODULE_FEEDBACK	0x00010257
+#define AFE_PARAM_ID_FEEDBACK_PATH_CFG	0x0001022c
 
 struct q6afe_calibration_slot {
 	struct list_head node;
@@ -459,23 +461,28 @@ struct q6afe_calibration_packet {
 	__le32 size_v3;
 } __packed;
 
-struct q6afe_topology_param_v2 {
+struct q6afe_param_v2 {
 	__le32 module;
 	__le32 param;
 	__le16 size;
 	__le16 reserved;
-	__le32 minor;
-	__le32 topology;
 } __packed;
 
-struct q6afe_topology_param_v3 {
+struct q6afe_param_v3 {
 	__le32 module;
 	__le16 instance;
 	__le16 reserved;
 	__le32 param;
 	__le32 size;
+} __packed;
+
+struct q6afe_vi_feedback_path {
 	__le32 minor;
-	__le32 topology;
+	__le32 destination;
+	__le32 channels;
+	__le32 channel_info[4];
+	/* The vendor speaker protection union carries one more word. */
+	__le32 reserved;
 } __packed;
 
 struct q6afe {
@@ -1173,7 +1180,8 @@ static int q6afe_send_calibration(struct q6afe *afe, struct q6dsp_dma_lease *lea
 		reply->handle = 0;
 		reply->status = -EPROTO;
 	}
-	ret = q6dsp_dma_send_packet(lease, afe->apr, pkt);
+	ret = lease ? q6dsp_dma_send_packet(lease, afe->apr, pkt) :
+		      apr_send_pkt(afe->apr, pkt);
 	if (ret >= 0)
 		wait_for_completion_timeout(&reply->done, msecs_to_jiffies(TIMEOUT_MS));
 
@@ -1406,44 +1414,86 @@ static size_t q6afe_calibration_packet(struct q6afe_calibration_packet *packet, 
 	return offsetof(typeof(*packet), size_v3);
 }
 
+static int q6afe_set_inband_param(struct q6afe *afe, struct q6dsp_dma_lease *lease, u16 port,
+				  bool instance_id_supported, u32 module, u32 id,
+				  const void *data, size_t size)
+{
+	size_t header_size = instance_id_supported ? sizeof(struct q6afe_param_v3) :
+						     sizeof(struct q6afe_param_v2);
+	struct q6afe_calibration_packet *packet __free(kfree) = NULL;
+	size_t offset;
+	u8 *payload;
+
+	packet = kzalloc(sizeof(*packet) + header_size + size, GFP_KERNEL);
+	if (!packet)
+		return -ENOMEM;
+
+	offset = q6afe_calibration_packet(packet, port, instance_id_supported, header_size + size);
+	payload = (u8 *)packet + offset;
+	if (instance_id_supported) {
+		const struct q6afe_param_v3 param = {
+			.module = cpu_to_le32(module),
+			.param = cpu_to_le32(id),
+			.size = cpu_to_le32(size),
+		};
+
+		memcpy(payload, &param, sizeof(param));
+	} else {
+		const struct q6afe_param_v2 param = {
+			.module = cpu_to_le32(module),
+			.param = cpu_to_le32(id),
+			.size = cpu_to_le16(size),
+		};
+
+		memcpy(payload, &param, sizeof(param));
+	}
+	memcpy(payload + header_size, data, size);
+	packet->hdr.pkt_size = offset + header_size + size;
+	return q6afe_send_calibration(afe, lease, (struct apr_pkt *)packet, NULL, NULL);
+}
+
 static int q6afe_program_topology(struct q6afe_port *port, struct q6afe_calibration_slot *cal,
 				  u32 topology)
 {
-	struct {
-		struct q6afe_calibration_packet packet;
-		struct q6afe_topology_param_v3 param;
-	} command = {};
-	size_t length;
-	void *payload;
+	const __le32 data[] = { cpu_to_le32(1), cpu_to_le32(topology) };
 
-	if (cal->instance_id_supported) {
-		command.param = (struct q6afe_topology_param_v3) {
-			.module = cpu_to_le32(AFE_MODULE_AUDIO_DEV_INTERFACE),
-			.param = cpu_to_le32(AFE_PARAM_ID_SET_TOPOLOGY),
-			.size = cpu_to_le32(2 * sizeof(u32)),
-			.minor = cpu_to_le32(1),
-			.topology = cpu_to_le32(topology),
-		};
-		length = q6afe_calibration_packet(&command.packet, port->id, true,
-						 sizeof(command.param));
-		length += sizeof(command.param);
-	} else {
-		const struct q6afe_topology_param_v2 param = {
-			.module = cpu_to_le32(AFE_MODULE_AUDIO_DEV_INTERFACE),
-			.param = cpu_to_le32(AFE_PARAM_ID_SET_TOPOLOGY),
-			.size = cpu_to_le16(2 * sizeof(u32)),
-			.minor = cpu_to_le32(1),
-			.topology = cpu_to_le32(topology),
-		};
-		length = q6afe_calibration_packet(&command.packet, port->id, false, sizeof(param));
-		payload = (u8 *)&command + length;
-		memcpy(payload, &param, sizeof(param));
-		length += sizeof(param);
-	}
-	command.packet.hdr.pkt_size = length;
-	return q6afe_send_calibration(port->afe, cal->lease, (struct apr_pkt *)&command,
-				      NULL, NULL);
+	return q6afe_set_inband_param(port->afe, cal->lease, port->id, cal->instance_id_supported,
+				     AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_SET_TOPOLOGY,
+				     data, sizeof(data));
 }
+
+/**
+ * q6afe_set_quat_vi_feedback() - Select the QUAT MI2S voltage/current feedback
+ * @dev: AFE service backing both QUAT DAIs
+ * @instance_id_supported: firmware supports instance IDs in parameter headers
+ *
+ * Return: zero after the DSP acknowledges the path, or a negative errno.
+ */
+int q6afe_set_quat_vi_feedback(struct device *dev, bool instance_id_supported)
+{
+	const struct q6afe_vi_feedback_path path = {
+		.minor = cpu_to_le32(1),
+		.destination = cpu_to_le32(AFE_PORT_ID_QUATERNARY_MI2S_RX),
+		.channels = cpu_to_le32(2),
+		.channel_info = { cpu_to_le32(1), cpu_to_le32(2) },
+	};
+	struct q6afe *afe;
+	int ret = -ENODEV;
+
+	/* Unbinding can be waiting for this ALSA control to finish. */
+	if (!device_trylock(dev))
+		return -EBUSY;
+	if (dev->driver == &qcom_q6afe_driver.driver && device_is_bound(dev)) {
+		afe = dev_get_drvdata(dev);
+		guard(mutex)(&afe->lock);
+		ret = q6afe_set_inband_param(afe, NULL, AFE_PORT_ID_QUATERNARY_MI2S_TX,
+					     instance_id_supported, AFE_MODULE_FEEDBACK,
+					     AFE_PARAM_ID_FEEDBACK_PATH_CFG, &path, sizeof(path));
+	}
+	device_unlock(dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6afe_set_quat_vi_feedback);
 
 /**
  * q6afe_apply_port_calibration() - Configure the matched topology and parameters
