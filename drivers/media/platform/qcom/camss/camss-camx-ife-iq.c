@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/io.h>
 #include <linux/overflow.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -9,6 +10,7 @@
 #include "camss-vfe-17x.h"
 
 #define CAMX_IFE_MAX_IQ_BYTES		SZ_16K
+#define CAMX_IFE_MAX_IQ_OPS		512
 #define CAMX_IFE_CMD_DIRECT		5
 #define CAMX_IFE_META_COMMON		3
 #define CAMX_CDM_DMI			1
@@ -18,6 +20,35 @@
 #define CAMX_CDM_INLINE_DMI_32		0x4c
 #define CAMX_CDM_INLINE_DMI_64		0x4d
 #define CAMX_DMI_CONFIG			0xc24
+#define CAMX_DMI_AUTO_INC		BIT(8)
+#define CAMX_DMI_ADDR			0xc28
+#define CAMX_DMI_DATA_HI			0xc2c
+#define CAMX_DMI_DATA_LO			0xc30
+#define CAMX_LENS_EN			0x040
+#define CAMX_LENS_DEMOSAIC_EN		BIT(10)
+#define CAMX_LENS_MODULES		(GENMASK(8, 0) | GENMASK(11, 10) | BIT(14))
+#define CAMX_COLOR_EN			0x048
+#define CAMX_COLOR_MODULES		GENMASK(3, 1)
+#define CAMX_ZOOM_CST_EN		BIT(0)
+#define CAMX_ZOOM_FULL			GENMASK(4, 3)
+#define CAMX_DISPLAY_EN			0xfb0
+
+struct camx_ife_iq_op {
+	u16 reg;
+	u16 count;
+	u16 offset;
+	u8 dmi_select;
+	u8 dmi_words;
+};
+
+struct camx_ife_iq {
+	u32 lens_modules;
+	u32 zoom_modules;
+	u32 count;
+	u32 words;
+	struct camx_ife_iq_op ops[CAMX_IFE_MAX_IQ_OPS];
+	u32 data[CAMX_IFE_MAX_IQ_BYTES / sizeof(u32)];
+};
 
 struct camx_ife_camif {
 	u32 crop_width;
@@ -25,7 +56,7 @@ struct camx_ife_camif {
 	bool flush_halt;
 };
 
-static int camx_ife_raw_register(struct camx_ife_camif *camif, u32 reg, u32 value)
+static int camx_ife_check_reg(struct camx_ife_camif *camif, bool processed, u32 reg, u32 value)
 {
 	const u32 camif_cfg = VFE_CAMIF_CFG_RAW_CROP_EN | VFE_CAMIF_CFG_VFE_OUTPUT_EN |
 			      VFE_CAMIF_CFG_BUS_OUTPUT_EN;
@@ -34,6 +65,8 @@ static int camx_ife_raw_register(struct camx_ife_camif *camif, u32 reg, u32 valu
 	case VFE_CAMIF_CMD:
 		return value == VFE_CAMIF_CLEAR_STATUS ? 0 : -EOPNOTSUPP;
 	case VFE_CAMIF_CFG:
+		if (processed)
+			value &= ~VFE_CAMIF_CFG_BUS_SUBSAMPLE_EN;
 		return value == camif_cfg ? 0 : -EOPNOTSUPP;
 	case VFE_CAMIF_IRQ_SUBSAMPLE_PATTERN:
 		return value == 1 ? 0 : -EOPNOTSUPP;
@@ -44,7 +77,7 @@ static int camx_ife_raw_register(struct camx_ife_camif *camif, u32 reg, u32 valu
 		camif->crop_height = value;
 		return 0;
 	case VFE_MODULE_ZOOM_EN:
-		return value & VFE_ZOOM_PIXEL_RAW_DUMP_EN ? 0 : -EOPNOTSUPP;
+		return processed || (value & VFE_ZOOM_PIXEL_RAW_DUMP_EN) ? 0 : -EOPNOTSUPP;
 	case VFE_RAW_DUMP_CFG:
 		return value == VFE_RAW_DUMP_CAMIF ? 0 : -EOPNOTSUPP;
 	case VFE_DSP_TO_SEL:
@@ -59,9 +92,9 @@ static int camx_ife_raw_register(struct camx_ife_camif *camif, u32 reg, u32 valu
 	case VFE_CAMIF_SKIP_PERIOD:
 		/* CAMIF subsampling is disabled on this route. */
 		return 0;
-	case 0x040: /* Lens module enable. */
+	case CAMX_LENS_EN:
 	case 0x044: /* Statistics module enable. */
-	case 0x048: /* Color module enable. */
+	case CAMX_COLOR_EN:
 	case 0x4b0 ... 0x55c: /* Pedestal and linearization. */
 	case 0x560 ... 0x5c0: /* Demux and HDR. */
 	case 0x5c4 ... 0x5e0: /* Bad pixel and column correction. */
@@ -71,8 +104,8 @@ static int camx_ife_raw_register(struct camx_ife_camif *camif, u32 reg, u32 valu
 	case 0x6f8 ... 0x708: /* Demosaic and white balance. */
 	case 0x71c ... 0x720: /* Demosaic classifier. */
 	case 0x760 ... 0x798: /* Color correction, tone mapping and gamma. */
-	case 0x9ac ... 0xa00: /* Full luma and chroma scaler. */
-	case 0xa3c ... 0xa90: /* Face-detection luma and chroma scaler. */
+	case 0x9ac ... 0xa00: /* Face-detection luma and chroma scaler. */
+	case 0xa3c ... 0xa90: /* Full luma and chroma scaler. */
 	case 0xaac ... 0xc1c: /* Image statistics. */
 	case 0xc84:
 	case 0xc8c ... 0xc90: /* Additional HDR controls. */
@@ -88,7 +121,7 @@ static int camx_ife_raw_register(struct camx_ife_camif *camif, u32 reg, u32 valu
 	case 0xe4c ... 0xe54: /* Face-detection luma crop, round and clamp. */
 	case 0xe6c ... 0xe74: /* Face-detection chroma crop, round and clamp. */
 	case 0xf30 ... 0xf5c: /* Color space transform. */
-	case 0xfb0: /* Display module enable. */
+	case CAMX_DISPLAY_EN:
 	case 0xfb4: /* Dual phase-detection path configuration. */
 	case 0xfc0 ... 0xfd0: /* CAMIF lite, unused by the full-size RAW tap. */
 	case 0xfe0 ... 0x1028: /* Dual phase-detection tuning. */
@@ -105,6 +138,62 @@ static int camx_ife_raw_register(struct camx_ife_camif *camif, u32 reg, u32 valu
 	default:
 		return -EOPNOTSUPP;
 	}
+}
+
+static int camx_ife_iq_add_register(struct camx_ife_iq *iq, u32 resource, u32 reg, u32 value)
+{
+	struct camx_ife_iq_op *op;
+	bool display = resource == CAM_ISP_IFE_OUT_RES_FULL_DISP;
+
+	switch (reg) {
+	case CAMX_LENS_EN:
+		value &= CAMX_LENS_MODULES;
+		iq->lens_modules = value;
+		break;
+	case CAMX_COLOR_EN:
+		value &= CAMX_COLOR_MODULES;
+		break;
+	case VFE_MODULE_ZOOM_EN:
+		value &= display ? CAMX_ZOOM_CST_EN : CAMX_ZOOM_CST_EN | CAMX_ZOOM_FULL;
+		iq->zoom_modules = value;
+		break;
+	case CAMX_DISPLAY_EN:
+		value = display ? value & CAMX_ZOOM_FULL : 0;
+		break;
+	case 0x4b0 ... 0x648: /* Qualified lens and defect correction ranges. */
+	case 0x6b0 ... 0x720: /* Black level, lens shading, demosaic and white balance. */
+	case 0x760 ... 0x798: /* Color correction, tone mapping and gamma. */
+	case 0xc84 ... 0xc90: /* Additional HDR controls. */
+	case 0xcb4 ... 0xcdc: /* Phase-detection pixel correction. */
+	case 0xf30 ... 0xf5c: /* Color space transform. */
+		break;
+	case 0xa3c ... 0xa90: /* Video scaler. */
+	case 0xe0c ... 0xe14: /* Full luma crop, round and clamp. */
+	case 0xe2c ... 0xe34: /* Full chroma crop, round and clamp. */
+		if (display)
+			return 0;
+		break;
+	case 0x1040 ... 0x1094: /* Display scaler. */
+	case 0x1134 ... 0x113c: /* Display full luma crop, round and clamp. */
+	case 0x1148 ... 0x1150: /* Display full chroma crop, round and clamp. */
+		if (!display)
+			return 0;
+		break;
+	default:
+		return 0;
+	}
+
+	if (iq->count == ARRAY_SIZE(iq->ops) || iq->words == ARRAY_SIZE(iq->data))
+		return -E2BIG;
+	op = &iq->ops[iq->count++];
+	*op = (struct camx_ife_iq_op) {
+		.reg = reg,
+		.offset = iq->words,
+		.count = 1,
+	};
+	iq->data[iq->words++] = value;
+
+	return 0;
 }
 
 /* Match only the Titan 175 lookup tables downstream of the CAMIF tap. */
@@ -150,20 +239,56 @@ static int camx_ife_validate_patch(struct cam_crm_memory *mem,
 	return valid ? 0 : -EINVAL;
 }
 
-int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_buf *desc,
-			    const struct v4l2_pix_format_mplane *pix,
-			    const struct camx_packet_patch *patches, unsigned int num_patches,
-			    bool *flush_halt)
+static int camx_ife_iq_add_dmi(struct cam_crm_memory *mem, struct camx_ife_iq *iq,
+			       u32 select, u32 bytes, const u32 *inline_data,
+			       const struct camx_packet_patch *patch)
 {
+	struct camx_ife_iq_op *op;
+	u32 words = bytes / sizeof(u32);
+	int ret;
+
+	/* Statistics and dual phase-detection do not feed the selected output. */
+	if (select == 0x0b || select >= 0x40)
+		return 0;
+	if (iq->count == ARRAY_SIZE(iq->ops) || words > ARRAY_SIZE(iq->data) - iq->words)
+		return -E2BIG;
+	if (inline_data) {
+		memcpy(iq->data + iq->words, inline_data, bytes);
+	} else {
+		ret = camss_camx_read(mem, patch->src_handle, patch->src_offset, bytes, bytes,
+				      iq->data + iq->words);
+		if (ret)
+			return ret;
+	}
+	op = &iq->ops[iq->count++];
+	*op = (struct camx_ife_iq_op) {
+		.offset = iq->words,
+		.count = words,
+		.dmi_select = select,
+		.dmi_words = (select == 0x09 || select == 0x0a || select == 0x18 ||
+			      select == 0x19) ? 2 : 1,
+	};
+	iq->words += words;
+
+	return 0;
+}
+
+int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_buf *desc,
+			   const struct camss_camx_ife *ife,
+			    const struct camx_packet_patch *patches, unsigned int num_patches,
+			   struct camx_ife_config *config)
+{
+	bool processed = ife->out.res_type != CAM_ISP_IFE_OUT_RES_RAW_DUMP;
 	struct camx_ife_camif camif = {
-		.crop_width = pix->width - 1,
-		.crop_height = pix->height - 1,
+		.crop_width = ife->out.width - 1,
+		.crop_height = ife->out.height - 1,
 	};
 	unsigned int words = desc->length / sizeof(u32);
 	size_t length = max_t(size_t, desc->length, sizeof(u32));
 	unsigned int idx = 0, next_patch = 0;
 
 	u32 *data __free(kvfree) = NULL;
+	struct camx_ife_iq *iq __free(kvfree) = NULL;
 	int ret;
 
 	if (desc->type != CAMX_IFE_CMD_DIRECT || desc->metadata != CAMX_IFE_META_COMMON)
@@ -177,8 +302,18 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 	ret = camss_camx_read(mem, desc->handle, desc->offset, desc->size, length, data);
 	if (ret)
 		return ret;
+	if (processed) {
+		iq = kvmalloc_obj(*iq, GFP_KERNEL_ACCOUNT);
+		if (!iq)
+			return -ENOMEM;
+		iq->count = 0;
+		iq->words = 0;
+		iq->lens_modules = 0;
+		iq->zoom_modules = 0;
+	}
 
 	while (idx < words) {
+		const struct camx_packet_patch *patch = NULL;
 		u32 header = data[idx++];
 		u32 opcode = header >> 24;
 		u32 count = header & U16_MAX;
@@ -196,10 +331,18 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 			    !IS_ALIGNED(reg, sizeof(u32)))
 				return -EINVAL;
 			for (i = 0; i < count; i++) {
-				ret = camx_ife_raw_register(&camif, reg + i * sizeof(u32),
-							    data[idx++]);
+				u32 address = reg + i * sizeof(u32);
+				u32 value = data[idx++];
+
+				ret = camx_ife_check_reg(&camif, processed, address, value);
 				if (ret)
 					return ret;
+				if (iq) {
+					ret = camx_ife_iq_add_register(iq, ife->out.res_type,
+								       address, value);
+					if (ret)
+						return ret;
+				}
 			}
 			continue;
 		}
@@ -219,24 +362,62 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 			return -EOPNOTSUPP;
 		if (next_patch < num_patches && patches[next_patch].dst_handle == desc->handle &&
 		    patches[next_patch].dst_offset == offset) {
-			ret = camx_ife_validate_patch(mem, &patches[next_patch++], count);
+			patch = &patches[next_patch++];
+			ret = camx_ife_validate_patch(mem, patch, count);
 			if (ret)
 				return ret;
 		} else if (!inline_dmi) {
 			return -EINVAL;
 		}
-		if (inline_dmi) {
-			if (count / sizeof(u32) > words - idx)
-				return -EINVAL;
-			idx += count / sizeof(u32);
+		if (inline_dmi && count / sizeof(u32) > words - idx)
+			return -EINVAL;
+		if (iq) {
+			ret = camx_ife_iq_add_dmi(mem, iq, select >> 24, count,
+						  inline_dmi ? data + idx : NULL, patch);
+			if (ret)
+				return ret;
 		}
+		if (inline_dmi)
+			idx += count / sizeof(u32);
 	}
 
 	if (next_patch != num_patches)
 		return -EINVAL;
-	if (camif.crop_width != pix->width - 1 || camif.crop_height != pix->height - 1)
+	if (!iq && (camif.crop_width != ife->out.width - 1 ||
+		    camif.crop_height != ife->out.height - 1))
 		return -EOPNOTSUPP;
-	*flush_halt = camif.flush_halt;
+	if (iq && config->type == CAMX_IFE_INIT &&
+	    (!(iq->lens_modules & CAMX_LENS_DEMOSAIC_EN) || !(iq->zoom_modules & CAMX_ZOOM_CST_EN)))
+		return -EOPNOTSUPP;
+	config->flush_halt = camif.flush_halt;
+	config->iq = no_free_ptr(iq);
 
 	return 0;
+}
+
+void camss_camx_apply_ife_iq(struct vfe_line *line, const struct camx_ife_iq *iq)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	unsigned int i;
+
+	if (!iq)
+		return;
+	for (i = 0; i < iq->count; i++) {
+		const struct camx_ife_iq_op *op = &iq->ops[i];
+		const u32 *data = iq->data + op->offset;
+		unsigned int j;
+
+		if (!op->dmi_select) {
+			writel_relaxed(*data, vfe->base + op->reg);
+			continue;
+		}
+		writel_relaxed(op->dmi_select | CAMX_DMI_AUTO_INC, vfe->base + CAMX_DMI_CONFIG);
+		writel_relaxed(0, vfe->base + CAMX_DMI_ADDR);
+		for (j = 0; j < op->count; j += op->dmi_words) {
+			writel_relaxed(data[j], vfe->base + CAMX_DMI_DATA_LO);
+			if (op->dmi_words == 2)
+				writel_relaxed(data[j + 1], vfe->base + CAMX_DMI_DATA_HI);
+		}
+		writel_relaxed(0, vfe->base + CAMX_DMI_CONFIG);
+	}
 }

@@ -25,7 +25,12 @@
 
 #define MSM_VFE_IMAGE_MASTERS_NUM 7
 #define MSM_VFE_COMPOSITE_IRQ_NUM 4
+#define VFE_175_FULL_LUMA_WM 3
+#define VFE_175_FULL_CHROMA_WM 4
 #define VFE_175_CAMIF_RAW_WM 9
+#define VFE_175_DISPLAY_LUMA_WM 20
+#define VFE_175_DISPLAY_CHROMA_WM 21
+#define VFE_175_BUS_WM_COUNT 24
 
 /* VFE halt timeout */
 #define VFE_HALT_TIMEOUT_MS 100
@@ -55,6 +60,17 @@ enum vfe_line_id {
 	VFE_LINE_RDI2 = 2,
 	VFE_LINE_PIX = 3,
 	VFE_LINE_NUM_MAX = 4
+};
+
+enum vfe_175_camif_output {
+	VFE_175_CAMIF_RAW,
+	VFE_175_CAMIF_FULL,
+	VFE_175_CAMIF_DISPLAY,
+};
+
+struct vfe_175_plane_layout {
+	u32 stride;
+	u32 size;
 };
 
 struct vfe_output {
@@ -95,6 +111,8 @@ struct vfe_line {
 	struct v4l2_rect crop;
 	struct camss_video video_out;
 	struct camss_camx_ife *camx_ife;
+	enum vfe_175_camif_output camif_output;
+	struct vfe_175_plane_layout camif_planes[2];
 	struct vfe_output output;
 	const struct camss_format_info *formats;
 	unsigned int nformats;
@@ -164,7 +182,7 @@ struct vfe_device {
 	struct mutex stream_lock;
 	int stream_count;
 	spinlock_t output_lock;
-	enum vfe_line_id wm_output_map[VFE_175_CAMIF_RAW_WM + 1];
+	enum vfe_line_id wm_output_map[VFE_175_BUS_WM_COUNT];
 	struct vfe_line line[VFE_LINE_NUM_MAX];
 	u32 reg_update;
 	u8 was_streaming;
@@ -179,6 +197,11 @@ struct vfe_device {
 static inline bool vfe_line_is_camif_raw(struct vfe_line *line)
 {
 	return line->id == VFE_LINE_PIX && to_vfe(line)->res->camif_wm;
+}
+
+static inline bool vfe_175_camif_has_chroma(const struct vfe_line *line)
+{
+	return line->camif_output != VFE_175_CAMIF_RAW;
 }
 
 struct camss_subdev_resources;

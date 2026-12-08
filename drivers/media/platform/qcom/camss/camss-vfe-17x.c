@@ -141,12 +141,12 @@
 #define VFE_BUS_WM_ADDR_SYNC_FRAME_HEADER	(0x2080)
 
 #define VFE_BUS_WM_ADDR_SYNC_NO_SYNC		(0x2084)
-#define		BUS_VER2_MAX_CLIENTS (24)
 #define		WM_ADDR_NO_SYNC_DEFAULT_VAL \
-				((1 << BUS_VER2_MAX_CLIENTS) - 1)
+				GENMASK(VFE_175_BUS_WM_COUNT - 1, 0)
 
 #define VFE_BUS_WM_CGC_OVERRIDE			(0x200c)
 #define		WM_CGC_OVERRIDE_ALL		(0xFFFFF)
+#define VFE_BUS_FULL_COMPOSITE_MASK		(0x2010)
 
 #define VFE_BUS_WM_TEST_BUS_CTRL		(0x211c)
 
@@ -168,6 +168,8 @@
 #define VFE_BUS_WM_BUFFER_HEIGHT_CFG(n)		(0x2220 + (n) * 0x100)
 #define VFE_BUS_WM_PACKER_CFG(n)		(0x2224 + (n) * 0x100)
 #define		WM_PACKER_PLAIN16_10		(0x2)
+#define		WM_PACKER_YUV420		(0xe)
+#define		WM_PACKER_YUV420_SWAP		(0xf)
 #define		WM_PACKER_LSB			BIT(4)
 
 #define VFE_BUS_WM_STRIDE(n)			(0x2228 + (n) * 0x100)
@@ -210,9 +212,10 @@ static void vfe_global_reset(struct vfe_device *vfe)
 	writel_relaxed(reset_bits, vfe->base + VFE_GLOBAL_RESET_CMD);
 }
 
-static void vfe_camif_raw_start(struct vfe_device *vfe, struct vfe_line *line)
+static void vfe_camif_start(struct vfe_device *vfe, struct vfe_line *line)
 {
 	const struct v4l2_mbus_framefmt *sink = &line->fmt[MSM_VFE_PAD_SINK];
+	u32 cfg = VFE_CAMIF_CFG_VFE_OUTPUT_EN | VFE_CAMIF_CFG_BUS_OUTPUT_EN;
 	u32 last_line = sink->height - 1;
 	u32 pattern;
 
@@ -232,17 +235,18 @@ static void vfe_camif_raw_start(struct vfe_device *vfe, struct vfe_line *line)
 	}
 
 	writel_relaxed(pattern, vfe->base + VFE_CORE_CFG);
-	writel_relaxed(VFE_RAW_DUMP_CAMIF, vfe->base + VFE_RAW_DUMP_CFG);
-	vfe_reg_set(vfe, VFE_MODULE_ZOOM_EN, VFE_ZOOM_PIXEL_RAW_DUMP_EN);
-	writel_relaxed(sink->width - 1, vfe->base + VFE_CAMIF_RAW_CROP_WIDTH);
-	writel_relaxed(last_line, vfe->base + VFE_CAMIF_RAW_CROP_HEIGHT);
+	if (!vfe_175_camif_has_chroma(line)) {
+		writel_relaxed(VFE_RAW_DUMP_CAMIF, vfe->base + VFE_RAW_DUMP_CFG);
+		vfe_reg_set(vfe, VFE_MODULE_ZOOM_EN, VFE_ZOOM_PIXEL_RAW_DUMP_EN);
+		writel_relaxed(sink->width - 1, vfe->base + VFE_CAMIF_RAW_CROP_WIDTH);
+		writel_relaxed(last_line, vfe->base + VFE_CAMIF_RAW_CROP_HEIGHT);
+		cfg |= VFE_CAMIF_CFG_RAW_CROP_EN;
+	}
 	writel_relaxed(1, vfe->base + VFE_CAMIF_IRQ_SUBSAMPLE_PATTERN);
 	writel_relaxed((last_line * 2 / 3) << 16 | min(last_line, 20U),
 		       vfe->base + VFE_CAMIF_EPOCH_IRQ);
 	writel_relaxed(VFE_CAMIF_CLEAR_STATUS, vfe->base + VFE_CAMIF_CMD);
-	writel_relaxed(VFE_CAMIF_CFG_RAW_CROP_EN | VFE_CAMIF_CFG_VFE_OUTPUT_EN |
-		       VFE_CAMIF_CFG_BUS_OUTPUT_EN,
-		       vfe->base + VFE_CAMIF_CFG);
+	writel_relaxed(cfg, vfe->base + VFE_CAMIF_CFG);
 }
 
 void vfe_175_raw_flush_halt(struct vfe_line *line, bool enable)
@@ -290,8 +294,25 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 
 	writel_relaxed(0xf, vfe->base + VFE_BUS_WM_BURST_LIMIT(wm));
 
-	if (vfe_line_is_camif_raw(line)) {
-		vfe_camif_raw_start(vfe, line);
+	if (vfe_175_camif_has_chroma(line)) {
+		bool chroma = wm == line->output.wm_idx[1];
+		u32 packer = WM_PACKER_YUV420;
+
+		if (!chroma) {
+			u32 wms = BIT(line->output.wm_idx[0]) | BIT(line->output.wm_idx[1]);
+
+			vfe_camif_start(vfe, line);
+			writel_relaxed(wms, vfe->base + VFE_BUS_FULL_COMPOSITE_MASK);
+			vfe_reg_set(vfe, VFE_BUS_IRQ_MASK(0), STATUS0_COMP0_BUF_DONE);
+		} else if (pix->pixelformat == V4L2_PIX_FMT_NV21M) {
+			packer = WM_PACKER_YUV420_SWAP;
+		}
+		writel_relaxed(pix->width, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+		writel_relaxed(chroma ? pix->height / 2 : pix->height,
+			       vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
+		writel_relaxed(packer, vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
+	} else if (vfe_line_is_camif_raw(line)) {
+		vfe_camif_start(vfe, line);
 		writel_relaxed(pix->width * 2, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
 		writel_relaxed(pix->height, vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
 		writel_relaxed(WM_PACKER_PLAIN16_10 | WM_PACKER_LSB,
@@ -324,13 +345,21 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 	struct v4l2_pix_format_mplane *pix =
 		&line->video_out.active_fmt.fmt.pix_mp;
 	u32 stride = pix->plane_fmt[0].bytesperline;
+	u32 frame_size = stride * pix->height;
 	u32 cfg = BIT(WM_CFG_EN);
 
-	if (!vfe_line_is_camif_raw(line))
+	if (vfe_175_camif_has_chroma(line)) {
+		const struct vfe_175_plane_layout *plane;
+
+		plane = &line->camif_planes[wm == line->output.wm_idx[1]];
+		writel_relaxed(plane->stride, vfe->base + VFE_BUS_WM_STRIDE(wm));
+		frame_size = plane->size;
+	} else if (!vfe_line_is_camif_raw(line)) {
 		cfg |= MODE_MIPI_RAW << WM_CFG_MODE;
+	}
 
 	writel_relaxed(addr, vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
-	writel_relaxed(stride * pix->height, vfe->base + VFE_BUS_WM_FRAME_INC(wm));
+	writel_relaxed(frame_size, vfe->base + VFE_BUS_WM_FRAME_INC(wm));
 	/* Load the first buffer before enabling DMA. */
 	writel(cfg, vfe->base + VFE_BUS_WM_CFG(wm));
 }
@@ -444,6 +473,8 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 		vfe->isr_ops.reset_ack(vfe);
 
 	if (vfe->res->camif_wm) {
+		const struct vfe_line *line = &vfe->line[VFE_LINE_PIX];
+
 		if (status0 & STATUS_0_CAMIF_SOF)
 			camss_camx_ife_capture_sof(&vfe->line[VFE_LINE_PIX]);
 		if (status0 & STATUS_0_CAMIF_REG_UPDATE)
@@ -458,6 +489,11 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 
 		if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(vfe->res->camif_wm))
 			vfe_buf_done(vfe, vfe->res->camif_wm);
+		if (vfe_bus_status[0] & STATUS0_COMP0_BUF_DONE && vfe_175_camif_has_chroma(line)) {
+			wm = line->camif_output == VFE_175_CAMIF_FULL ?
+			     VFE_175_FULL_LUMA_WM : VFE_175_DISPLAY_LUMA_WM;
+			vfe_buf_done(vfe, wm);
+		}
 
 		for (wm = VFE_LINE_RDI0; wm < VFE_LINE_PIX; wm++)
 			if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
@@ -509,6 +545,13 @@ static int vfe_disable_17x(struct vfe_line *line)
 
 		writel_relaxed(zoom & ~VFE_ZOOM_PIXEL_RAW_DUMP_EN,
 			       vfe->base + VFE_MODULE_ZOOM_EN);
+		if (vfe_175_camif_has_chroma(line)) {
+			u32 mask = readl_relaxed(vfe->base + VFE_BUS_IRQ_MASK(0));
+
+			writel_relaxed(mask & ~STATUS0_COMP0_BUF_DONE,
+				       vfe->base + VFE_BUS_IRQ_MASK(0));
+			writel_relaxed(0, vfe->base + VFE_BUS_FULL_COMPOSITE_MASK);
+		}
 	}
 
 	return ret;

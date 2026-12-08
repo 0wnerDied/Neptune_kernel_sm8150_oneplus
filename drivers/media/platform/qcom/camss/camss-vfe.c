@@ -467,6 +467,18 @@ static void camss_buffer_done(struct camss_buffer *buf, enum vb2_buffer_state st
 		vb2_buffer_done(&buf->vb.vb2_buf, state);
 }
 
+static void vfe_update_buffer_v2(struct vfe_device *vfe, struct vfe_line *line,
+				 const struct camss_buffer *buf)
+{
+	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
+	const struct vfe_output *output = &line->output;
+	unsigned int i;
+
+	for (i = 0; i < output->wm_num; i++)
+		ops->vfe_wm_update(vfe, output->wm_idx[i], buf->addr[i], line);
+	ops->reg_update(vfe, line->id);
+}
+
 /*
  * vfe_buf_done - Process write master done interrupt
  * @vfe: VFE Device
@@ -479,6 +491,7 @@ void vfe_buf_done(struct vfe_device *vfe, int wm)
 	struct vfe_line *line;
 	struct vfe_output *output;
 	unsigned long flags;
+	unsigned int i;
 	u32 index;
 	u64 ts = ktime_get_ns();
 
@@ -513,14 +526,12 @@ void vfe_buf_done(struct vfe_device *vfe, int wm)
 	output->buf[index] = vfe_buf_get_pending(output);
 
 	if (output->buf[index]) {
-		ops->vfe_wm_update(vfe, output->wm_idx[0],
-				   output->buf[index]->addr[0],
-				   line);
-		ops->reg_update(vfe, line->id);
+		vfe_update_buffer_v2(vfe, line, output->buf[index]);
 	} else {
 		output->gen2.active_num--;
 		if (!output->gen2.active_num && ready_buf->done) {
-			ops->vfe_wm_stop(vfe, output->wm_idx[0]);
+			for (i = 0; i < output->wm_num; i++)
+				ops->vfe_wm_stop(vfe, output->wm_idx[i]);
 			ops->reg_update(vfe, line->id);
 		}
 	}
@@ -576,17 +587,18 @@ int vfe_enable_output_v2(struct vfe_line *line)
 	output->wait_reg_update = 0;
 	reinit_completion(&output->reg_update);
 
-	ops->vfe_wm_start(vfe, output->wm_idx[0], line);
+	for (i = 0; i < output->wm_num; i++)
+		ops->vfe_wm_start(vfe, output->wm_idx[i], line);
 
 	for (i = 0; i < CAMSS_INIT_BUF_COUNT; i++) {
 		output->buf[i] = vfe_buf_get_pending(output);
 		if (!output->buf[i])
 			break;
 		output->gen2.active_num++;
-		ops->vfe_wm_update(vfe, output->wm_idx[0],
-				   output->buf[i]->addr[0], line);
-		ops->reg_update(vfe, line->id);
+		vfe_update_buffer_v2(vfe, line, output->buf[i]);
 	}
+	if (vfe_175_camif_has_chroma(line) && !output->gen2.active_num)
+		ops->reg_update(vfe, line->id);
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
@@ -608,7 +620,6 @@ int vfe_queue_buffer_v2(struct camss_video *vid,
 {
 	struct vfe_line *line = container_of(vid, struct vfe_line, video_out);
 	struct vfe_device *vfe = to_vfe(line);
-	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
 	struct vfe_output *output;
 	unsigned long flags;
 
@@ -619,9 +630,7 @@ int vfe_queue_buffer_v2(struct camss_video *vid,
 	if (output->state == VFE_OUTPUT_ON &&
 	    output->gen2.active_num < 2) {
 		output->buf[output->gen2.active_num++] = buf;
-		ops->vfe_wm_update(vfe, output->wm_idx[0],
-				   buf->addr[0], line);
-		ops->reg_update(vfe, line->id);
+		vfe_update_buffer_v2(vfe, line, buf);
 	} else {
 		vfe_buf_add_pending(output, buf);
 	}
@@ -688,6 +697,7 @@ int vfe_get_output_v2(struct vfe_line *line)
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe_output *output;
 	unsigned long flags;
+	unsigned int i;
 	u8 wm = line->id;
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
@@ -700,11 +710,27 @@ int vfe_get_output_v2(struct vfe_line *line)
 
 	output->wm_num = 1;
 
-	if (vfe_line_is_camif_raw(line))
-		wm = vfe->res->camif_wm;
+	if (vfe_line_is_camif_raw(line)) {
+		switch (line->camif_output) {
+		case VFE_175_CAMIF_RAW:
+			wm = vfe->res->camif_wm;
+			break;
+		case VFE_175_CAMIF_FULL:
+			wm = VFE_175_FULL_LUMA_WM;
+			output->wm_idx[1] = VFE_175_FULL_CHROMA_WM;
+			output->wm_num = 2;
+			break;
+		case VFE_175_CAMIF_DISPLAY:
+			wm = VFE_175_DISPLAY_LUMA_WM;
+			output->wm_idx[1] = VFE_175_DISPLAY_CHROMA_WM;
+			output->wm_num = 2;
+			break;
+		}
+	}
 
 	output->wm_idx[0] = wm;
-	vfe->wm_output_map[wm] = line->id;
+	for (i = 0; i < output->wm_num; i++)
+		vfe->wm_output_map[output->wm_idx[i]] = line->id;
 
 	output->drop_update_idx = 0;
 
