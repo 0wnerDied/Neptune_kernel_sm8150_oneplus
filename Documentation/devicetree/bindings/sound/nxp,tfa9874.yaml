@@ -20,6 +20,12 @@ properties:
   reg:
     maxItems: 1
 
+  nvmem-layout:
+    $ref: /schemas/nvmem/layouts/fixed-layout.yaml#
+    description:
+      The two bytes at offset zero contain the calibrated speaker coil
+      resistance in milliohms as an unsigned little-endian value.
+
 required:
   - compatible
   - reg
@@ -35,5 +41,15 @@ examples:
         audio-codec@34 {
             compatible = "nxp,tfa9874";
             reg = <0x34>;
+
+            nvmem-layout {
+                compatible = "fixed-layout";
+                #address-cells = <1>;
+                #size-cells = <1>;
+
+                speaker-resistance@0 {
+                    reg = <0x0 0x2>;
+                };
+            };
         };
     };
