@@ -1805,7 +1805,8 @@ QDF_STATUS sme_set_ese_roam_scan_channel_list(mac_handle_t mac_handle,
 	tpCsrChannelInfo curchnl_list_info = NULL;
 	uint8_t oldChannelList[CFG_VALID_CHANNEL_LIST_LEN * 5] = { 0 };
 	uint8_t newChannelList[CFG_VALID_CHANNEL_LIST_LEN * 5] = { 0 };
-	uint8_t i = 0, j = 0;
+	u8 i;
+	size_t j = 0;
 	enum band_info band = -1;
 	uint32_t band_bitmap;
 
@@ -1825,7 +1826,7 @@ QDF_STATUS sme_set_ese_roam_scan_channel_list(mac_handle_t mac_handle,
 
 	if (curchnl_list_info->freq_list) {
 		for (i = 0; i < curchnl_list_info->numOfChannels; i++) {
-			j += snprintf(oldChannelList + j,
+			j += scnprintf(oldChannelList + j,
 				sizeof(oldChannelList) - j, "%d",
 				curchnl_list_info->freq_list[i]);
 		}
@@ -1839,7 +1840,7 @@ QDF_STATUS sme_set_ese_roam_scan_channel_list(mac_handle_t mac_handle,
 		if (curchnl_list_info->freq_list) {
 			j = 0;
 			for (i = 0; i < curchnl_list_info->numOfChannels; i++) {
-				j += snprintf(newChannelList + j,
+				j += scnprintf(newChannelList + j,
 					sizeof(newChannelList) - j, "%d",
 					curchnl_list_info->freq_list[i]);
 			}
@@ -7547,7 +7548,8 @@ QDF_STATUS sme_change_roam_scan_channel_list(mac_handle_t mac_handle,
 	tpCsrNeighborRoamControlInfo pNeighborRoamInfo = NULL;
 	uint8_t oldChannelList[CFG_VALID_CHANNEL_LIST_LEN * 5] = { 0 };
 	uint8_t newChannelList[CFG_VALID_CHANNEL_LIST_LEN * 5] = { 0 };
-	uint8_t i = 0, j = 0;
+	u8 i;
+	size_t j = 0;
 	tCsrChannelInfo *chan_info;
 
 	if (sessionId >= WLAN_MAX_VDEVS) {
@@ -7567,7 +7569,7 @@ QDF_STATUS sme_change_roam_scan_channel_list(mac_handle_t mac_handle,
 	if (chan_info->freq_list) {
 		for (i = 0; i < chan_info->numOfChannels; i++) {
 			if (j < sizeof(oldChannelList))
-				j += snprintf(oldChannelList + j,
+				j += scnprintf(oldChannelList + j,
 					sizeof(oldChannelList) -
 					j, " %d",
 					chan_info->freq_list[i]);
@@ -7583,7 +7585,7 @@ QDF_STATUS sme_change_roam_scan_channel_list(mac_handle_t mac_handle,
 		j = 0;
 		for (i = 0; i < chan_info->numOfChannels; i++) {
 			if (j < sizeof(newChannelList))
-				j += snprintf(newChannelList + j,
+				j += scnprintf(newChannelList + j,
 					sizeof(newChannelList) -
 					j, " %d", chan_info->freq_list[i]);
 			else
