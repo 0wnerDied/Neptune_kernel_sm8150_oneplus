@@ -796,6 +796,8 @@ config VIDEO_S5C73M3
 
 config VIDEO_S5K3M5
 	tristate "Samsung S5K3M5 sensor support"
+	select CRYPTO_LIB_SHA256
+	select FW_LOADER
 	select V4L2_CCI_I2C
 	help
 	  This is a V4L2 sensor driver for Samsung S5K3M5 13MP raw
