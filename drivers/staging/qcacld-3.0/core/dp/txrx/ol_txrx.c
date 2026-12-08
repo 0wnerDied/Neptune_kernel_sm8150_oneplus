@@ -546,7 +546,7 @@ ol_txrx_peer_handle ol_txrx_peer_get_ref_by_addr(ol_txrx_pdev_handle pdev,
  */
 ol_txrx_peer_handle
 ol_txrx_peer_get_ref_by_local_id(struct cdp_pdev *ppdev,
-			      uint8_t local_peer_id,
+			      u16 local_peer_id,
 			      enum peer_debug_id_type dbg_id)
 {
 	struct ol_txrx_peer_t *peer = NULL;

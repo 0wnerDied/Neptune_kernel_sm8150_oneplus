@@ -150,7 +150,7 @@ void *ol_get_pldev(struct cdp_soc_t *soc, uint8_t pdev_id)
 #ifdef QCA_SUPPORT_TXRX_LOCAL_PEER_ID
 ol_txrx_peer_handle
 ol_txrx_peer_get_ref_by_local_id(struct cdp_pdev *ppdev,
-				 uint8_t local_peer_id,
+				 u16 local_peer_id,
 				 enum peer_debug_id_type dbg_id);
 #endif /* QCA_SUPPORT_TXRX_LOCAL_PEER_ID */
 
