@@ -324,6 +324,8 @@ struct fastrpc_channel_ctx {
 	bool valid_attributes;
 	/* Flag if audio PD init mem was allocated */
 	bool audio_init_mem;
+	/* Serializes audio heap handoff across session files. */
+	struct mutex audio_lock;
 	/* Audio PD reserved remote heap region */
 	phys_addr_t remote_heap_addr;
 	u64 remote_heap_size;
@@ -572,6 +574,7 @@ static void fastrpc_channel_ctx_free(struct kref *ref)
 	cctx = container_of(ref, struct fastrpc_channel_ctx, refcount);
 
 	idr_destroy(&cctx->ctx_idr);
+	mutex_destroy(&cctx->audio_lock);
 	mutex_destroy(&cctx->rpmsg_lock);
 	put_device(cctx->dev);
 	kfree(cctx);
@@ -1583,12 +1586,11 @@ static bool is_session_rejected(struct fastrpc_user *fl, bool unsigned_pd_reques
 	return false;
 }
 
-static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
-					      char __user *argp)
+static int fastrpc_create_static_process(struct fastrpc_user *fl,
+					 const struct fastrpc_init_create_static *init)
 {
-	struct fastrpc_init_create_static init;
-	struct fastrpc_invoke_args *args;
-	struct fastrpc_phy_page pages[1];
+	struct fastrpc_invoke_args args[FASTRPC_CREATE_STATIC_PROCESS_NARGS];
+	struct fastrpc_phy_page page = {};
 	struct fastrpc_channel_ctx *cctx = fl->cctx;
 	char *name;
 	int err;
@@ -1598,8 +1600,6 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
 		u32 pageslen;
 	} inbuf;
 	u32 sc;
-	unsigned long flags;
-	bool sent_heap = false;
 
 	if (!cctx->remote_heap_addr || !cctx->remote_heap_size) {
 		err = -ENOMEM;
@@ -1608,38 +1608,32 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
 		return err;
 	}
 
-	args = kzalloc_objs(*args, FASTRPC_CREATE_STATIC_PROCESS_NARGS);
-	if (!args)
-		return -ENOMEM;
+	if (init->namelen > INIT_FILE_NAMELEN_MAX ||
+	    (fl->legacy && (!init->namelen || init->memlen > cctx->remote_heap_size)))
+		return -EINVAL;
 
-	if (copy_from_user(&init, argp, sizeof(init))) {
-		err = -EFAULT;
-		goto err;
-	}
-
-	if (init.namelen > INIT_FILE_NAMELEN_MAX) {
-		err = -EINVAL;
-		goto err;
-	}
-
-	name = memdup_user(u64_to_user_ptr(init.name), init.namelen);
-	if (IS_ERR(name)) {
-		err = PTR_ERR(name);
-		goto err;
+	name = memdup_user(u64_to_user_ptr(init->name), init->namelen);
+	if (IS_ERR(name))
+		return PTR_ERR(name);
+	if (fl->legacy && name[init->namelen - 1]) {
+		kfree(name);
+		return -EINVAL;
 	}
 	inbuf.client_id = fl->client_id;
-	inbuf.namelen = init.namelen;
+	inbuf.namelen = init->namelen;
 	inbuf.pageslen = 0;
 
 	fl->pd = USER_PD;
 
-	args[0].ptr = (u64)(uintptr_t)&inbuf;
-	args[0].length = sizeof(inbuf);
-	args[0].fd = -1;
-
-	args[1].ptr = (u64)(uintptr_t)name;
-	args[1].length = inbuf.namelen;
-	args[1].fd = -1;
+	args[0] = (struct fastrpc_invoke_args) {
+		.ptr = (uintptr_t)&inbuf, .length = sizeof(inbuf), .fd = -1,
+	};
+	args[1] = (struct fastrpc_invoke_args) {
+		.ptr = (uintptr_t)name, .length = inbuf.namelen, .fd = -1,
+	};
+	args[2] = (struct fastrpc_invoke_args) {
+		.ptr = (uintptr_t)&page, .length = sizeof(page), .fd = -1,
+	};
 
 	/*
 	 * Audio PD is a static PD and retains the remote heap
@@ -1648,45 +1642,32 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
 	 * DSP. Subsequent attaches reuse the previously
 	 * initialized memory pool.
 	 */
-	spin_lock_irqsave(&cctx->lock, flags);
+	mutex_lock(&cctx->audio_lock);
 	if (!cctx->audio_init_mem) {
-		pages[0].addr = cctx->remote_heap_addr;
-		pages[0].size = cctx->remote_heap_size;
-		cctx->audio_init_mem = true;
+		page.addr = cctx->remote_heap_addr;
+		page.size = cctx->remote_heap_size;
 		inbuf.pageslen = 1;
-		sent_heap = true;
-	} else {
-		pages[0].addr = 0;
-		pages[0].size = 0;
 	}
-	spin_unlock_irqrestore(&cctx->lock, flags);
-
-	args[2].ptr = (u64)(uintptr_t) pages;
-	args[2].length = sizeof(*pages);
-	args[2].fd = -1;
 
 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_CREATE_STATIC, 3, 0);
 
 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
 				      sc, args);
-	if (err)
-		goto err_invoke;
-
-	kfree(args);
+	if (!err)
+		cctx->audio_init_mem = true;
+	mutex_unlock(&cctx->audio_lock);
 	kfree(name);
-
-	return 0;
-err_invoke:
-	if (sent_heap) {
-		spin_lock_irqsave(&cctx->lock, flags);
-		cctx->audio_init_mem = false;
-		spin_unlock_irqrestore(&cctx->lock, flags);
-	}
-	kfree(name);
-err:
-	kfree(args);
 
 	return err;
+}
+
+static int fastrpc_init_create_static_process(struct fastrpc_user *fl, void __user *argp)
+{
+	struct fastrpc_init_create_static init;
+
+	if (copy_from_user(&init, argp, sizeof(init)))
+		return -EFAULT;
+	return fastrpc_create_static_process(fl, &init);
 }
 
 static int fastrpc_create_process(struct fastrpc_user *fl, const struct fastrpc_init_create *init)
@@ -2559,6 +2540,7 @@ static int fastrpc_legacy_init_process(struct fastrpc_user *fl, unsigned int cmd
 				       void __user *argp)
 {
 	struct fastrpc_legacy_init_attrs init = {};
+	struct fastrpc_init_create_static static_init;
 	int err, pd;
 
 	err = fastrpc_legacy_read_init(cmd, argp, &init);
@@ -2585,6 +2567,20 @@ static int fastrpc_legacy_init_process(struct fastrpc_user *fl, unsigned int cmd
 		break;
 	case FASTRPC_LEGACY_INIT_CREATE:
 		err = fastrpc_legacy_create_process(fl, &init);
+		break;
+	case FASTRPC_LEGACY_INIT_CREATE_STATIC:
+		if (!fl->is_secure_dev) {
+			err = -ECONNREFUSED;
+			break;
+		}
+		if (fl->cctx->domain_id != ADSP_DOMAIN_ID) {
+			err = -EOPNOTSUPP;
+			break;
+		}
+		static_init.name = init.init.file;
+		static_init.namelen = init.init.filelen;
+		static_init.memlen = init.init.memlen;
+		err = fastrpc_create_static_process(fl, &static_init);
 		break;
 	default:
 		err = -ENOTTY;
@@ -3067,10 +3063,6 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		}
 	}
 
-	err = fastrpc_init_reserved_mem(data, rdev, domain_id);
-	if (err)
-		goto err_free_data;
-
 	secure_dsp = !(of_property_read_bool(rdev->of_node, "qcom,non-secure-domain"));
 	data->secure = secure_dsp;
 	data->soc_data = soc_data;
@@ -3081,6 +3073,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	atomic_set(&data->ctx_seq, 0);
 	spin_lock_init(&data->lock);
 	mutex_init(&data->rpmsg_lock);
+	mutex_init(&data->audio_lock);
 	idr_init(&data->ctx_idr);
 	INIT_LIST_HEAD(&data->orphaned_users);
 	data->domain_id = domain_id;
@@ -3122,10 +3115,11 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	dev_set_drvdata(&rpdev->dev, data);
 
 	err = of_platform_populate(rdev->of_node, NULL, NULL, rdev);
-	if (err) {
-		of_platform_depopulate(rdev);
-		goto err_deregister_fdev;
-	}
+	if (err)
+		goto err_depopulate;
+	err = fastrpc_init_reserved_mem(data, rdev, domain_id);
+	if (err)
+		goto err_depopulate;
 
 	spin_lock_irqsave(&data->lock, flags);
 	WRITE_ONCE(data->rpdev, rpdev);
@@ -3138,16 +3132,14 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 
 	return 0;
 
+err_depopulate:
+	of_platform_depopulate(rdev);
 err_deregister_fdev:
 	if (data->fdevice)
 		misc_deregister(&data->fdevice->miscdev);
 	if (data->secure_fdevice)
 		misc_deregister(&data->secure_fdevice->miscdev);
 
-	return err;
-
-err_free_data:
-	kfree(data);
 	return err;
 }
 
