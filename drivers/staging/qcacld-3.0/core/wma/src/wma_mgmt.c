@@ -176,8 +176,8 @@ static void wma_send_bcn_buf_ll(tp_wma_handle wma,
 		bcn->seq_no = MIN_SW_SEQ;
 
 	wh = (struct ieee80211_frame *)bcn_payload;
-	*(uint16_t *) &wh->i_seq[0] = htole16(bcn->seq_no
-					      << IEEE80211_SEQ_SEQ_SHIFT);
+	put_unaligned_le16(bcn->seq_no << IEEE80211_SEQ_SEQ_SHIFT,
+			   wh->i_seq);
 	bcn->seq_no++;
 
 	if (WMI_UNIFIED_NOA_ATTR_IS_MODIFIED(p2p_noa_info)) {
@@ -1991,7 +1991,7 @@ static int wmi_unified_probe_rsp_tmpl_send(tp_wma_handle wma,
 				   uint8_t vdev_id,
 				   tpSendProbeRespParams probe_rsp_info)
 {
-	uint64_t adjusted_tsf_le;
+	__le64 adjusted_tsf_le;
 	struct ieee80211_frame *wh;
 	struct wmi_probe_resp_params params;
 
@@ -2034,7 +2034,7 @@ static QDF_STATUS wma_unified_bcn_tmpl_send(tp_wma_handle wma,
 	QDF_STATUS ret;
 	uint8_t *p2p_ie;
 	uint16_t p2p_ie_len = 0;
-	uint64_t adjusted_tsf_le;
+	__le64 adjusted_tsf_le;
 	struct ieee80211_frame *wh;
 
 	if (!wma_is_vdev_valid(vdev_id)) {
