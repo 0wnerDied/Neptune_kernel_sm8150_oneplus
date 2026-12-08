@@ -178,6 +178,7 @@ void __drm_atomic_helper_crtc_duplicate_state(struct drm_crtc *crtc,
 	state->zpos_changed = false;
 	state->commit = NULL;
 	state->event = NULL;
+	state->retire_fence = NULL;
 	state->async_flip = false;
 
 	/* Self refresh should be canceled when a new update is available */
@@ -242,6 +243,7 @@ void __drm_atomic_helper_crtc_destroy_state(struct drm_crtc_state *state)
 	drm_property_blob_put(state->degamma_lut);
 	drm_property_blob_put(state->ctm);
 	drm_property_blob_put(state->gamma_lut);
+	dma_fence_put(state->retire_fence);
 }
 EXPORT_SYMBOL(__drm_atomic_helper_crtc_destroy_state);
 

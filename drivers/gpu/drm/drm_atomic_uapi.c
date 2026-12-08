@@ -401,6 +401,33 @@ static s32 __user *get_out_fence_for_connector(struct drm_atomic_commit *state,
 	return fence_ptr;
 }
 
+/**
+ * drm_connector_attach_legacy_retire_fence - attach the 64-bit retire output
+ * @connector: Connector which retires buffers at its hardware frame boundary
+ *
+ * Drivers with this legacy ABI must consume the CRTC state's retire fence at
+ * kickoff and signal it on actual retire or an error. Call before registering
+ * the connector.
+ *
+ * Returns 0 on success or a negative error code.
+ */
+int drm_connector_attach_legacy_retire_fence(struct drm_connector *connector)
+{
+	struct drm_property *property;
+
+	property = drm_property_create_range(connector->dev, DRM_MODE_PROP_ATOMIC,
+					     "RETIRE_FENCE", 0, U64_MAX);
+	if (!property)
+		return -ENOMEM;
+
+	connector->legacy_retire_fence_property = property;
+	connector->retire_fence_context = dma_fence_context_alloc(1);
+	drm_object_attach_property(&connector->base, property, 0);
+
+	return 0;
+}
+EXPORT_SYMBOL(drm_connector_attach_legacy_retire_fence);
+
 static int drm_atomic_crtc_set_property(struct drm_crtc *crtc,
 		struct drm_crtc_state *state, struct drm_property *property,
 		uint64_t val)
@@ -954,6 +981,14 @@ static int drm_atomic_connector_set_property(struct drm_connector *connector,
 
 		return set_out_fence_for_connector(state->state, connector,
 						   fence_ptr);
+	} else if (property == connector->legacy_retire_fence_property) {
+		s64 __user *fence_ptr = u64_to_user_ptr(val);
+		unsigned int index = drm_connector_index(connector);
+
+		if (fence_ptr && put_user(-1, fence_ptr))
+			return -EFAULT;
+
+		state->state->connectors[index].retire_fence_ptr = fence_ptr;
 	} else if (property == connector->max_bpc_property) {
 		state->max_requested_bpc = val;
 	} else if (property == connector->privacy_screen_sw_state_property) {
@@ -1040,6 +1075,8 @@ drm_atomic_connector_get_property(struct drm_connector *connector,
 		/* Writeback framebuffer is one-shot, write and forget */
 		*val = 0;
 	} else if (property == config->writeback_out_fence_ptr_property) {
+		*val = 0;
+	} else if (property == connector->legacy_retire_fence_property) {
 		*val = 0;
 	} else if (property == connector->max_bpc_property) {
 		*val = state->max_requested_bpc;
@@ -1394,9 +1431,18 @@ int drm_atomic_set_property(struct drm_atomic_commit *state,
 
 struct drm_out_fence_state {
 	s32 __user *out_fence_ptr;
+	s64 __user *retire_fence_ptr;
 	struct sync_file *sync_file;
 	int fd;
 };
+
+static int put_out_fence_fd(const struct drm_out_fence_state *state, int fd)
+{
+	if (state->retire_fence_ptr)
+		return put_user(fd, state->retire_fence_ptr);
+
+	return put_user(fd, state->out_fence_ptr);
+}
 
 static int setup_out_fence(struct drm_out_fence_state *fence_state,
 			   struct dma_fence *fence)
@@ -1405,13 +1451,76 @@ static int setup_out_fence(struct drm_out_fence_state *fence_state,
 	if (fence_state->fd < 0)
 		return fence_state->fd;
 
-	if (put_user(fence_state->fd, fence_state->out_fence_ptr))
+	if (put_out_fence_fd(fence_state, fence_state->fd))
 		return -EFAULT;
 
 	fence_state->sync_file = sync_file_create(fence);
 	if (!fence_state->sync_file)
 		return -ENOMEM;
 
+	return 0;
+}
+
+struct drm_retire_fence {
+	struct dma_fence base;
+	/* Fence lock remains valid while userspace holds the sync file. */
+	spinlock_t lock;
+};
+
+static const char *retire_fence_driver_name(struct dma_fence *fence)
+{
+	return "drm";
+}
+
+static const char *retire_fence_timeline_name(struct dma_fence *fence)
+{
+	return "connector-retire";
+}
+
+static const struct dma_fence_ops retire_fence_ops = {
+	.get_driver_name = retire_fence_driver_name,
+	.get_timeline_name = retire_fence_timeline_name,
+};
+
+static int prepare_retire_fence(struct drm_atomic_commit *state,
+				struct drm_connector_state *conn_state,
+				s64 __user *fence_ptr,
+				struct drm_out_fence_state **fence_state,
+				unsigned int *num_fences)
+{
+	struct drm_connector *connector = conn_state->connector;
+	struct drm_crtc_state *crtc_state;
+	struct drm_retire_fence *fence;
+	struct drm_out_fence_state *f;
+	int ret;
+
+	if (!conn_state->crtc)
+		return -EINVAL;
+	crtc_state = drm_atomic_get_new_crtc_state(state, conn_state->crtc);
+	if (!crtc_state || !crtc_state->active || crtc_state->retire_fence)
+		return -EINVAL;
+
+	f = krealloc_array(*fence_state, *num_fences + 1, sizeof(*f), GFP_KERNEL);
+	if (!f)
+		return -ENOMEM;
+	*fence_state = f;
+
+	fence = kzalloc_obj(*fence);
+	if (!fence)
+		return -ENOMEM;
+
+	spin_lock_init(&fence->lock);
+	dma_fence_init(&fence->base, &retire_fence_ops, &fence->lock,
+		       connector->retire_fence_context,
+		       ++connector->retire_fence_seqno);
+	f[*num_fences] = (struct drm_out_fence_state) { .retire_fence_ptr = fence_ptr };
+	ret = setup_out_fence(&f[(*num_fences)++], &fence->base);
+	if (ret) {
+		dma_fence_put(&fence->base);
+		return ret;
+	}
+
+	crtc_state->retire_fence = &fence->base;
 	return 0;
 }
 
@@ -1495,6 +1604,14 @@ static int prepare_signaling(struct drm_device *dev,
 		struct drm_out_fence_state *f;
 		struct dma_fence *fence;
 		s32 __user *fence_ptr;
+		s64 __user *retire_ptr = state->connectors[i].retire_fence_ptr;
+
+		if (retire_ptr) {
+			ret = prepare_retire_fence(state, conn_state, retire_ptr,
+						   fence_state, num_fences);
+			if (ret)
+				return ret;
+		}
 
 		if (!conn_state->writeback_job)
 			continue;
@@ -1552,7 +1669,7 @@ static void complete_signaling(struct drm_device *dev,
 {
 	struct drm_crtc *crtc;
 	struct drm_crtc_state *crtc_state;
-	int i;
+	unsigned int i;
 
 	if (install_fds) {
 		for (i = 0; i < num_fences; i++)
@@ -1588,8 +1705,7 @@ static void complete_signaling(struct drm_device *dev,
 			put_unused_fd(fence_state[i].fd);
 
 		/* If this fails log error to the user */
-		if (fence_state[i].out_fence_ptr &&
-		    put_user(-1, fence_state[i].out_fence_ptr))
+		if (put_out_fence_fd(&fence_state[i], -1))
 			drm_dbg_atomic(dev, "Couldn't clear out_fence_ptr\n");
 	}
 

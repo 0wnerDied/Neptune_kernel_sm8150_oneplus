@@ -299,6 +299,7 @@ void drm_atomic_commit_default_clear(struct drm_atomic_commit *state)
 		state->connectors[i].state_to_destroy = NULL;
 		state->connectors[i].old_state = NULL;
 		state->connectors[i].new_state = NULL;
+		state->connectors[i].retire_fence_ptr = NULL;
 		drm_connector_put(connector);
 	}
 

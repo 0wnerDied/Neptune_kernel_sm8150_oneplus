@@ -6,6 +6,7 @@
 #include <linux/of.h>
 #include <linux/slab.h>
 
+#include <drm/drm_atomic_uapi.h>
 #include <drm/drm_bridge_connector.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_print.h>
@@ -629,7 +630,11 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 	if (ret || !msm_dsi_get_dsc_config(msm_dsi) || msm_dsi_is_bonded_dsi(msm_dsi))
 		return ret;
 
-	return dsi_mgr_attach_panel_topology(connector);
+	ret = dsi_mgr_attach_panel_topology(connector);
+	if (ret || !msm_dsi_is_cmd_mode(msm_dsi))
+		return ret;
+
+	return drm_connector_attach_legacy_retire_fence(connector);
 }
 
 int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
