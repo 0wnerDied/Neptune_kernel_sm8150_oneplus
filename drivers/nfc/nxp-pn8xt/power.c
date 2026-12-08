@@ -199,14 +199,6 @@ static int pn8xt_acknowledge(struct pn8xt_power *power, enum pn8xt_ack type, uns
 	return 0;
 }
 
-enum pn553_power_request {
-	PN553_POWER_OFF,
-	PN553_POWER_ON,
-	PN553_DOWNLOAD_RESET,
-	PN553_ISO_RESET,
-	PN553_DOWNLOAD_ENABLE,
-};
-
 enum p73_power_request {
 	P73_POWER_OFF,
 	P73_POWER_ON,
