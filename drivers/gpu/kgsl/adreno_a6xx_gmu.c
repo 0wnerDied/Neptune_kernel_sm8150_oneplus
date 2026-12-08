@@ -13,6 +13,7 @@
 #include <linux/kobject.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/soc/qcom/kgsl.h>
 #include <linux/sysfs.h>
 #include <linux/mailbox/qmp.h>
 #include <linux/vmalloc.h>
@@ -1197,7 +1198,7 @@ void a6xx_gmu_sptprac_disable(struct adreno_device *adreno_dev)
 #define GX_CLK_OFF		BIT(7)
 #define is_on(val)		(!(val & (GX_GDSC_POWER_OFF | GX_CLK_OFF)))
 
-bool a6xx_gmu_gx_is_on(struct adreno_device *adreno_dev)
+bool kgsl_a6xx_gmu_gx_is_on(struct adreno_device *adreno_dev)
 {
 	unsigned int val;
 
@@ -1224,12 +1225,12 @@ static bool a6xx_gmu_rpmh_pwr_state_is_active(struct kgsl_device *device)
 }
 
 /*
- * a6xx_gmu_sptprac_is_on() - Check if SPTP is on using pwr status register
+ * kgsl_a6xx_gmu_sptprac_is_on() - Check if SPTP is on using pwr status register
  * @adreno_dev - Pointer to adreno_device
  * This check should only be performed if the keepalive bit is set or it
  * can be guaranteed that the power state of the GPU will remain unchanged
  */
-bool a6xx_gmu_sptprac_is_on(struct adreno_device *adreno_dev)
+bool kgsl_a6xx_gmu_sptprac_is_on(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	unsigned int val;
@@ -1385,7 +1386,7 @@ int a6xx_gmu_wait_for_lowest_idle(struct adreno_device *adreno_dev)
 
 /* Bitmask for GPU idle status check */
 #define CXGXCPUBUSYIGNAHB	BIT(30)
-int a6xx_gmu_wait_for_idle(struct adreno_device *adreno_dev)
+int kgsl_a6xx_gmu_wait_for_idle(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	unsigned int status2;
@@ -1757,7 +1758,7 @@ static int a6xx_gmu_init(struct adreno_device *adreno_dev)
 	if (ret)
 		return ret;
 
-	return a6xx_hfi_init(adreno_dev);
+	return kgsl_a6xx_hfi_init(adreno_dev);
 }
 
 #define A6XX_VBIF_XIN_HALT_CTRL1_ACKS   (BIT(0) | BIT(1) | BIT(2) | BIT(3))
@@ -1793,7 +1794,7 @@ static void a6xx_gmu_pwrctrl_suspend(struct adreno_device *adreno_dev)
 
 	if (!adreno_is_a630(adreno_dev)) {
 		/* Halt GX traffic */
-		if (a6xx_gmu_gx_is_on(adreno_dev)) {
+		if (kgsl_a6xx_gmu_gx_is_on(adreno_dev)) {
 			kgsl_regwrite(device, A6XX_RBBM_GBIF_HALT,
 				A6XX_GBIF_GX_HALT_MASK);
 			adreno_wait_for_halt_ack(device,
@@ -1813,7 +1814,7 @@ static void a6xx_gmu_pwrctrl_suspend(struct adreno_device *adreno_dev)
 	 * access. Thus, trigger RBBM_SW_RESET_CMD only when GPU is fully active
 	 * i.e., IFPC sequence is completed.
 	 */
-	if (a6xx_gmu_gx_is_on(adreno_dev) && a6xx_gmu_rpmh_pwr_state_is_active(device))
+	if (kgsl_a6xx_gmu_gx_is_on(adreno_dev) && a6xx_gmu_rpmh_pwr_state_is_active(device))
 		kgsl_regwrite(device, A6XX_RBBM_SW_RESET_CMD, 0x1);
 
 	/* Make sure above writes are posted before turning off power resources */
@@ -1827,7 +1828,7 @@ static void a6xx_gmu_pwrctrl_suspend(struct adreno_device *adreno_dev)
 	 * the GX HS. This code path is the only client voting for GX from linux
 	 * kernel.
 	 */
-	if (!a6xx_gmu_gx_is_on(adreno_dev))
+	if (!kgsl_a6xx_gmu_gx_is_on(adreno_dev))
 		return;
 
 	/*
@@ -1851,7 +1852,7 @@ static void a6xx_gmu_pwrctrl_suspend(struct adreno_device *adreno_dev)
 	if (adreno_is_a660(adreno_dev))
 		gmu_core_regrmw(device, A6XX_GPU_CPR_FSM_CTL, 1, 1);
 
-	if (a6xx_gmu_gx_is_on(adreno_dev))
+	if (kgsl_a6xx_gmu_gx_is_on(adreno_dev))
 		dev_err(GMU_PDEV_DEV(device), "gx is stuck on\n");
 }
 
@@ -2055,7 +2056,7 @@ void a6xx_gmu_send_nmi(struct kgsl_device *device, bool force,
 	 * Do not send NMI if the SMMU is stalled because GMU will not be able
 	 * to save cm3 state to DDR.
 	 */
-	if (a6xx_gmu_gx_is_on(adreno_dev) && adreno_smmu_is_stalled(adreno_dev)) {
+	if (kgsl_a6xx_gmu_gx_is_on(adreno_dev) && adreno_smmu_is_stalled(adreno_dev)) {
 		dev_err(GMU_PDEV_DEV(device),
 			"Skipping NMI because SMMU is stalled\n");
 		goto done;
@@ -2368,7 +2369,7 @@ static int a6xx_gmu_first_boot(struct adreno_device *adreno_dev)
 	if (ret)
 		goto err;
 
-	ret = a6xx_hfi_start(adreno_dev);
+	ret = kgsl_a6xx_hfi_start(adreno_dev);
 	if (ret)
 		goto err;
 
@@ -2452,7 +2453,7 @@ static int a6xx_gmu_boot(struct adreno_device *adreno_dev)
 	if (ret)
 		goto err;
 
-	ret = a6xx_hfi_start(adreno_dev);
+	ret = kgsl_a6xx_hfi_start(adreno_dev);
 	if (ret)
 		goto err;
 
@@ -2649,7 +2650,7 @@ static int a6xx_gmu_reg_probe(struct adreno_device *adreno_dev)
 	return ret;
 }
 
-void a6xx_gmu_remove(struct kgsl_device *device)
+void kgsl_a6xx_gmu_remove(struct kgsl_device *device)
 {
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
@@ -2806,7 +2807,7 @@ int a6xx_gmu_probe(struct kgsl_device *device,
 	ret = gmu->irq;
 
 error:
-	a6xx_gmu_remove(device);
+	kgsl_a6xx_gmu_remove(device);
 	return ret;
 }
 
@@ -2851,7 +2852,7 @@ static int a6xx_gmu_power_off(struct adreno_device *adreno_dev)
 	if (ret)
 		goto error;
 
-	ret = a6xx_gmu_wait_for_idle(adreno_dev);
+	ret = kgsl_a6xx_gmu_wait_for_idle(adreno_dev);
 	if (ret)
 		goto error;
 
@@ -2868,7 +2869,7 @@ static int a6xx_gmu_power_off(struct adreno_device *adreno_dev)
 
 	a6xx_gmu_irq_disable(adreno_dev);
 
-	a6xx_hfi_stop(adreno_dev);
+	kgsl_a6xx_hfi_stop(adreno_dev);
 
 	gmu_core_disable_clks(device);
 
@@ -2882,7 +2883,7 @@ static int a6xx_gmu_power_off(struct adreno_device *adreno_dev)
 
 error:
 	a6xx_gmu_irq_disable(adreno_dev);
-	a6xx_hfi_stop(adreno_dev);
+	kgsl_a6xx_hfi_stop(adreno_dev);
 	a6xx_gmu_suspend(adreno_dev, false);
 
 	return ret;
@@ -2901,7 +2902,7 @@ void a6xx_disable_gpu_irq(struct adreno_device *adreno_dev)
 {
 	kgsl_pwrctrl_irq(KGSL_DEVICE(adreno_dev), false);
 
-	if (a6xx_gmu_gx_is_on(adreno_dev))
+	if (kgsl_a6xx_gmu_gx_is_on(adreno_dev))
 		adreno_irqctrl(adreno_dev, 0);
 
 }
@@ -3482,7 +3483,7 @@ int a6xx_gmu_reset(struct adreno_device *adreno_dev)
 
 	a6xx_gmu_irq_disable(adreno_dev);
 
-	a6xx_hfi_stop(adreno_dev);
+	kgsl_a6xx_hfi_stop(adreno_dev);
 
 	/* Hard reset the gmu and gpu */
 	a6xx_gmu_suspend(adreno_dev, true);
@@ -3554,7 +3555,7 @@ static int a6xx_gmu_bind(struct device *dev, struct device *master, void *data)
 		ret = a6xx_gpudev->hfi_probe(adreno_dev);
 
 		if (ret) {
-			a6xx_gmu_remove(device);
+			kgsl_a6xx_gmu_remove(device);
 			return ret;
 		}
 	}
@@ -3573,7 +3574,7 @@ static void a6xx_gmu_unbind(struct device *dev, struct device *master,
 	if (a6xx_gpudev->hfi_remove)
 		a6xx_gpudev->hfi_remove(adreno_dev);
 
-	a6xx_gmu_remove(device);
+	kgsl_a6xx_gmu_remove(device);
 }
 
 static const struct component_ops a6xx_gmu_component_ops = {
@@ -3583,16 +3584,6 @@ static const struct component_ops a6xx_gmu_component_ops = {
 
 static int a6xx_gmu_probe_dev(struct platform_device *pdev)
 {
-	/*
-	 * Let us say there are two devices. One with "qcom,adreno-gmu" compatible
-	 * and one with "qcom,gpu-gmu" compatible. In this case probe only the
-	 * device with legacy compatible string and return error for the device
-	 * with "qcom,adreno-gmu".
-	 */
-	if (of_device_is_compatible(pdev->dev.of_node, "qcom,adreno-gmu") &&
-		kgsl_is_compatible_node_available("qcom,gpu-gmu"))
-		return -ENODEV;
-
 	return component_add(&pdev->dev, &a6xx_gmu_component_ops);
 }
 
@@ -3610,8 +3601,7 @@ static int a6xx_gmu_remove_dev(struct platform_device *pdev)
 #endif
 
 static const struct of_device_id a6xx_gmu_match_table[] = {
-	{ .compatible = "qcom,gpu-gmu" },
-	{ .compatible = "qcom,adreno-gmu" },
+	{ .compatible = QCOM_KGSL_GMU_COMPATIBLE },
 	{ },
 };
 

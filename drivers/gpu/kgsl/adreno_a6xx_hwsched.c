@@ -305,7 +305,7 @@ static int a6xx_hwsched_gmu_power_off(struct adreno_device *adreno_dev)
 	if (ret)
 		goto error;
 
-	ret = a6xx_gmu_wait_for_idle(adreno_dev);
+	ret = kgsl_a6xx_gmu_wait_for_idle(adreno_dev);
 	if (ret)
 		goto error;
 

@@ -1667,7 +1667,7 @@ static int a5xx_microcode_load(struct adreno_device *adreno_dev)
 		ADRENO_CPZ_RETENTION)))
 		return a5xx_zap_shader_resume(device);
 
-	return adreno_zap_shader_load(adreno_dev, a5xx_core->zap_name);
+	return kgsl_adreno_zap_shader_load(adreno_dev, a5xx_core->zap_name);
 }
 
 static int _me_init_ucode_workarounds(struct adreno_device *adreno_dev)

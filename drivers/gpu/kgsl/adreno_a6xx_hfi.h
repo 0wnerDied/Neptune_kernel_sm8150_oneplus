@@ -33,23 +33,23 @@ struct a6xx_gmu_device;
 irqreturn_t a6xx_hfi_irq_handler(int irq, void *data);
 
 /**
- * a6xx_hfi_start - Send the various HFIs during device boot up
+ * kgsl_a6xx_hfi_start - Send the various HFIs during device boot up
  * @adreno_dev: Pointer to the adreno device
  *
  * Return: 0 on success or negative error on failure
  */
-int a6xx_hfi_start(struct adreno_device *adreno_dev);
+int kgsl_a6xx_hfi_start(struct adreno_device *adreno_dev);
 
 /**
- * a6xx_hfi_start - Send the various HFIs during device boot up
+ * kgsl_a6xx_hfi_start - Send the various HFIs during device boot up
  * @adreno_dev: Pointer to the adreno device
  *
  * Return: 0 on success or negative error on failure
  */
-void a6xx_hfi_stop(struct adreno_device *adreno_dev);
+void kgsl_a6xx_hfi_stop(struct adreno_device *adreno_dev);
 
 /**
- * a6xx_hfi_init - Initialize hfi resources
+ * kgsl_a6xx_hfi_init - Initialize hfi resources
  * @adreno_dev: Pointer to the adreno device
  *
  * This function allocates and sets up hfi queues
@@ -57,7 +57,7 @@ void a6xx_hfi_stop(struct adreno_device *adreno_dev);
  *
  * Return: 0 on success or negative error on failure
  */
-int a6xx_hfi_init(struct adreno_device *adreno_dev);
+int kgsl_a6xx_hfi_init(struct adreno_device *adreno_dev);
 
 /* Helper function to get to a6xx hfi struct from adreno device */
 struct a6xx_hfi *to_a6xx_hfi(struct adreno_device *adreno_dev);

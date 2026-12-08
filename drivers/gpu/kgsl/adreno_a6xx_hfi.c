@@ -216,7 +216,7 @@ static void init_queues(struct adreno_device *adreno_dev)
 	}
 }
 
-int a6xx_hfi_init(struct adreno_device *adreno_dev)
+int kgsl_a6xx_hfi_init(struct adreno_device *adreno_dev)
 {
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
 	struct a6xx_hfi *hfi = &gmu->hfi;
@@ -679,7 +679,7 @@ static void reset_hfi_queues(struct adreno_device *adreno_dev)
 	}
 }
 
-int a6xx_hfi_start(struct adreno_device *adreno_dev)
+int kgsl_a6xx_hfi_start(struct adreno_device *adreno_dev)
 {
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
@@ -746,13 +746,13 @@ int a6xx_hfi_start(struct adreno_device *adreno_dev)
 
 err:
 	if (result)
-		a6xx_hfi_stop(adreno_dev);
+		kgsl_a6xx_hfi_stop(adreno_dev);
 
 	return result;
 
 }
 
-void a6xx_hfi_stop(struct adreno_device *adreno_dev)
+void kgsl_a6xx_hfi_stop(struct adreno_device *adreno_dev)
 {
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);

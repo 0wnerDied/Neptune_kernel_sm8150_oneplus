@@ -19,6 +19,7 @@
 #include <linux/nvmem-consumer.h>
 #include <linux/pm_domain.h>
 #include <linux/reset.h>
+#include <linux/soc/qcom/kgsl.h>
 #include <linux/soc/qcom/mdt_loader.h>
 #include <linux/trace.h>
 #include <linux/units.h>
@@ -297,7 +298,7 @@ static bool adreno_check_zap_enabled(struct kgsl_device *device)
 	return present;
 }
 
-int adreno_zap_shader_load(struct adreno_device *adreno_dev,
+int kgsl_adreno_zap_shader_load(struct adreno_device *adreno_dev,
 		const char *name)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
@@ -909,9 +910,7 @@ adreno_identify_gpu(struct platform_device *pdev, u32 *chipid)
 }
 
 static const struct of_device_id adreno_match_table[] = {
-	{ .compatible = "qcom,kgsl-3d0", .data = &device_3d0 },
-	{ .compatible = "qcom,kgsl", .data = &device_3d0 },
-	{ .compatible = "qcom,adreno", .data = &device_3d0 },
+	{ .compatible = QCOM_KGSL_GPU_COMPATIBLE, .data = &device_3d0 },
 	{ },
 };
 
@@ -1800,23 +1799,6 @@ static void adreno_setup_device(struct adreno_device *adreno_dev)
 			ALIGN(adreno_dev->gpucore->gmem_size,
 				adreno_dev->gpucore->uche_gmem_alignment);
 }
-
-static const struct of_device_id adreno_component_match[] = {
-	{ .compatible = "qcom,adreno-gmu" },
-	{ .compatible = "qcom,adreno-rgmu" },
-	{},
-};
-
-static const struct of_device_id adreno_component_match_legacy[] = {
-	{ .compatible = "qcom,gen8-gmu" },
-	{ .compatible = "qcom,gen7-gmu" },
-	{ .compatible = "qcom,gpu-gmu" },
-	{ .compatible = "qcom,gpu-rgmu" },
-	/* Legacy components for kgsl-smmu */
-	{ .compatible = "qcom,kgsl-smmu-v2" },
-	{ .compatible = "qcom,smmu-kgsl-cb" },
-	{},
-};
 
 static int adreno_irq_setup(struct platform_device *pdev,
 		struct adreno_device *adreno_dev)
@@ -4731,79 +4713,30 @@ static void _release_of(struct device *dev, void *data)
 	of_node_put(data);
 }
 
-static void adreno_add_components(struct device *dev,
-		struct component_match **match, const struct of_device_id *matches)
-{
-	struct device_node *node;
-
-	/*
-	 * Add kgsl-smmu, context banks and gmu as components, if supported.
-	 * Master bind (adreno_bind) will be called only once all added
-	 * components are available.
-	 */
-	for_each_matching_node(node, matches) {
-		if (!of_device_is_available(node))
-			continue;
-
-		component_match_add_release(dev, match, _release_of, _compare_of, node);
-	}
-}
-
 static int adreno_probe(struct platform_device *pdev)
 {
 	struct component_match *match = NULL;
-	const struct of_device_id *matches = adreno_component_match_legacy;
+	struct device_node *node = pdev->dev.of_node;
+	struct device_node *gmu;
 
-	/*
-	 * Let us say there are two devices. One with "qcom,adreno" compatible
-	 * and one with "qcom,kgsl-3d0" or "qcom,kgsl" compatible. In this case
-	 * probe only the device with legacy compatible strings and return
-	 * error for the device with "qcom,adreno". Also choose the match table
-	 * accordingly.
-	 */
-	if (of_device_is_compatible(pdev->dev.of_node, "qcom,adreno")) {
-		if (kgsl_is_compatible_node_available("qcom,kgsl") ||
-				kgsl_is_compatible_node_available("qcom,kgsl-3d0"))
-			return -ENODEV;
-		matches = adreno_component_match;
-	}
-
-	/*
-	 * With standard DT bindings, there is no component to match
-	 * from adreno_component_match list for no GMU targets. Invoke
-	 * adreno_bind directly in this case.
-	 */
-	if (is_gmu_wrapper_available())
-		return adreno_bind(&pdev->dev);
-
-	adreno_add_components(&pdev->dev, &match, matches);
-
-	if (!match)
+	if (!qcom_kgsl_handles_gpu(node))
 		return -ENODEV;
 
-	return component_master_add_with_match(&pdev->dev,
-			&adreno_ops, match);
+	gmu = of_parse_phandle(node, "qcom,gmu", 0);
+	if (!of_device_is_available(gmu) ||
+	    !of_device_is_compatible(gmu, QCOM_KGSL_GMU_COMPATIBLE)) {
+		of_node_put(gmu);
+		return -ENODEV;
+	}
+
+	component_match_add_release(&pdev->dev, &match, _release_of, _compare_of, gmu);
+	return component_master_add_with_match(&pdev->dev, &adreno_ops, match);
 }
 
-#if (KERNEL_VERSION(6, 10, 0) <= LINUX_VERSION_CODE)
 static void adreno_remove(struct platform_device *pdev)
 {
-	if (is_gmu_wrapper_available())
-		adreno_unbind(&pdev->dev);
-	else
-		component_master_del(&pdev->dev, &adreno_ops);
+	component_master_del(&pdev->dev, &adreno_ops);
 }
-#else
-static int adreno_remove(struct platform_device *pdev)
-{
-	if (is_gmu_wrapper_available())
-		adreno_unbind(&pdev->dev);
-	else
-		component_master_del(&pdev->dev, &adreno_ops);
-
-	return 0;
-}
-#endif
 
 #if IS_ENABLED(CONFIG_QCOM_KGSL_HIBERNATION)
 #if IS_ENABLED(CONFIG_QCOM_SECURE_BUFFER)
@@ -5039,24 +4972,24 @@ static int __init kgsl_3d_init(void)
 {
 	int ret;
 
+	if (!qcom_kgsl_enabled_for_board())
+		return 0;
+
 	ret = kgsl_core_init();
 	if (ret)
 		return ret;
 
-	ret = kgsl_mmu_init();
-	if (ret) {
-		kgsl_core_exit();
-		return ret;
-	}
+	ret = gmu_core_register();
+	if (ret)
+		goto exit_core;
 
-	gmu_core_register();
 	ret = platform_driver_register(&adreno_platform_driver);
-	if (ret) {
-		gmu_core_unregister();
-		kgsl_mmu_exit();
-		kgsl_core_exit();
-	}
+	if (!ret)
+		return 0;
 
+	gmu_core_unregister();
+exit_core:
+	kgsl_core_exit();
 	return ret;
 }
 
@@ -5064,7 +4997,6 @@ static void __exit kgsl_3d_exit(void)
 {
 	platform_driver_unregister(&adreno_platform_driver);
 	gmu_core_unregister();
-	kgsl_mmu_exit();
 	kgsl_core_exit();
 }
 
@@ -5085,7 +5017,6 @@ module_exit(kgsl_3d_exit);
 
 MODULE_DESCRIPTION("3D Graphics driver");
 MODULE_LICENSE("GPL v2");
-MODULE_SOFTDEP("pre: arm_smmu nvmem_qfprom socinfo governor_msm_adreno_tz governor_gpubw_mon governor_msm_adreno_ro");
 #if (KERNEL_VERSION(6, 13, 0) <= LINUX_VERSION_CODE)
 MODULE_IMPORT_NS("DMA_BUF");
 #elif (KERNEL_VERSION(5, 18, 0) <= LINUX_VERSION_CODE)

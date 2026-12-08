@@ -6,6 +6,10 @@
 #ifndef _MSM_KGSL_H
 #define _MSM_KGSL_H
 
+#include <linux/types.h>
+
+struct notifier_block;
+
 /**
  * struct kgsl_gpu_freq_stat - Per GPU freq stat struct
  * @freq: GPU frequency in Hz

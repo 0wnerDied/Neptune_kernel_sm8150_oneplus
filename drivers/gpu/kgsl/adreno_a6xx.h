@@ -242,7 +242,7 @@ void a6xx_snapshot(struct adreno_device *adreno_dev,
 void a6xx_crashdump_init(struct adreno_device *adreno_dev);
 int a6xx_gmu_sptprac_enable(struct adreno_device *adreno_dev);
 void a6xx_gmu_sptprac_disable(struct adreno_device *adreno_dev);
-bool a6xx_gmu_sptprac_is_on(struct adreno_device *adreno_dev);
+bool kgsl_a6xx_gmu_sptprac_is_on(struct adreno_device *adreno_dev);
 bool a619_holi_gx_is_on(struct adreno_device *adreno_dev);
 
 /**
@@ -376,7 +376,7 @@ int a6xx_ringbuffer_submitcmd(struct adreno_device *adreno_dev,
 		struct adreno_submit_time *time);
 
 
-int a6xx_fenced_write(struct adreno_device *adreno_dev, u32 offset,
+int kgsl_a6xx_fenced_write(struct adreno_device *adreno_dev, u32 offset,
 		u32 value, u32 mask);
 
 int a6xx_ringbuffer_submit(struct adreno_ringbuffer *rb,

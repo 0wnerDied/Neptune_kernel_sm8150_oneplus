@@ -134,7 +134,7 @@ static u32 a615_pwrup_reglist[] = {
 	A6XX_UCHE_GBIF_GX_CONFIG,
 };
 
-int a6xx_fenced_write(struct adreno_device *adreno_dev, u32 offset,
+int kgsl_a6xx_fenced_write(struct adreno_device *adreno_dev, u32 offset,
 		u32 value, u32 mask)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
@@ -1203,7 +1203,7 @@ int a6xx_rb_start(struct adreno_device *adreno_dev)
 	if (ret)
 		return ret;
 
-	ret = adreno_zap_shader_load(adreno_dev, a6xx_core->zap_name);
+	ret = kgsl_adreno_zap_shader_load(adreno_dev, a6xx_core->zap_name);
 	if (ret)
 		return ret;
 
@@ -2420,7 +2420,7 @@ const struct a6xx_gpudev adreno_a6xx_hwsched_gpudev = {
 		.power_stats = a6xx_power_stats,
 		.hw_isidle = a6xx_hw_isidle,
 		.add_to_va_minidump = a6xx_hwsched_add_to_minidump,
-		.gx_is_on = a6xx_gmu_gx_is_on,
+		.gx_is_on = kgsl_a6xx_gmu_gx_is_on,
 		.send_recurring_cmdobj = a6xx_hwsched_send_recurring_cmdobj,
 		.set_isdb_breakpoint_registers = a6xx_set_isdb_breakpoint_registers,
 	},
@@ -2449,7 +2449,7 @@ const struct a6xx_gpudev adreno_a6xx_gmu_gpudev = {
 		.ringbuffer_submitcmd = a6xx_ringbuffer_submitcmd,
 		.power_stats = a6xx_power_stats,
 		.add_to_va_minidump = a6xx_gmu_add_to_minidump,
-		.gx_is_on = a6xx_gmu_gx_is_on,
+		.gx_is_on = kgsl_a6xx_gmu_gx_is_on,
 		.set_isdb_breakpoint_registers = a6xx_set_isdb_breakpoint_registers,
 	},
 	.hfi_probe = a6xx_gmu_hfi_probe,
@@ -2526,7 +2526,7 @@ const struct a6xx_gpudev adreno_a630_gpudev = {
 		.ringbuffer_submitcmd = a6xx_ringbuffer_submitcmd,
 		.power_stats = a6xx_power_stats,
 		.add_to_va_minidump = a6xx_gmu_add_to_minidump,
-		.gx_is_on = a6xx_gmu_gx_is_on,
+		.gx_is_on = kgsl_a6xx_gmu_gx_is_on,
 	},
 	.hfi_probe = a6xx_gmu_hfi_probe,
 	.handle_watchdog = a6xx_gmu_handle_watchdog,

@@ -2354,7 +2354,7 @@ int gen7_hwsched_cp_init(struct adreno_device *adreno_dev)
 	if (ret)
 		return ret;
 
-	ret = adreno_zap_shader_load(adreno_dev, gen7_core->zap_name);
+	ret = kgsl_adreno_zap_shader_load(adreno_dev, gen7_core->zap_name);
 	if (ret)
 		return ret;
 

@@ -84,13 +84,13 @@ struct adreno_device *a6xx_gmu_to_adreno(struct a6xx_gmu_device *gmu);
 int a6xx_build_rpmh_tables(struct adreno_device *adreno_dev);
 
 /**
- * a6xx_gmu_gx_is_on - Check if GX is on
+ * kgsl_a6xx_gmu_gx_is_on - Check if GX is on
  * @adreno_dev: Pointer to the adreno device
  *
  * This function reads pwr status registers to check if GX
  * is on or off
  */
-bool a6xx_gmu_gx_is_on(struct adreno_device *adreno_dev);
+bool kgsl_a6xx_gmu_gx_is_on(struct adreno_device *adreno_dev);
 
 /**
  * a6xx_gmu_device_snapshot - A6XX GMU snapshot function
@@ -292,12 +292,12 @@ void a6xx_gmu_oob_clear(struct kgsl_device *device, enum oob_request oob);
 int a6xx_gmu_wait_for_lowest_idle(struct adreno_device *adreno_dev);
 
 /**
- * a6xx_gmu_wait_for_idle - Wait for gmu to become idle
+ * kgsl_a6xx_gmu_wait_for_idle - Wait for gmu to become idle
  * @adreno_dev: Pointer to the adreno device
  *
  * Return: 0 on success or negative error on failure
  */
-int a6xx_gmu_wait_for_idle(struct adreno_device *adreno_dev);
+int kgsl_a6xx_gmu_wait_for_idle(struct adreno_device *adreno_dev);
 
 /**
  * a6xx_rscc_sleep_sequence - Trigger rscc sleep sequence
@@ -341,10 +341,10 @@ int a6xx_load_pdc_ucode(struct adreno_device *adreno_dev);
 void a6xx_load_rsc_ucode(struct adreno_device *adreno_dev);
 
 /**
- * a6xx_gmu_remove - Clean up gmu probed resources
+ * kgsl_a6xx_gmu_remove - Clean up gmu probed resources
  * @device: Pointer to the kgsl device
  */
-void a6xx_gmu_remove(struct kgsl_device *device);
+void kgsl_a6xx_gmu_remove(struct kgsl_device *device);
 
 /**
  * a6xx_gmu_handle_watchdog - Handle watchdog interrupt
