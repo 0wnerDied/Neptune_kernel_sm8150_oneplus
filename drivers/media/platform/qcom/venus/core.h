@@ -109,6 +109,7 @@ struct venus_resources {
 	u32 cp_size;
 	u32 cp_nonpixel_start;
 	u32 cp_nonpixel_size;
+	unsigned int max_secure_sessions;
 	const char *fwname;
 	const char *enc_nodename;
 	const char *dec_nodename;
@@ -176,6 +177,10 @@ struct venus_format {
  * @lock:	a lock for this strucure
  * @instances:	a list_head of all instances
  * @insts_count:	num of instances
+ * @secure_count:	number of protected decoder sessions
+ * @secure_lock:	protects retired mappings and the firmware generation
+ * @secure_generation:	generation of protected DMA mappings
+ * @secure_retired:	mappings held until the firmware stops
  * @state:	the state of the venus core
  * @done:	a completion for sync HFI operations
  * @error:	an error returned during last HFI sync operations
@@ -248,6 +253,10 @@ struct venus_core {
 	struct mutex lock;
 	struct list_head instances;
 	atomic_t insts_count;
+	atomic_t secure_count;
+	spinlock_t secure_lock;
+	unsigned long secure_generation;
+	struct list_head secure_retired;
 	unsigned int state;
 	struct completion done;
 	unsigned int error;
@@ -496,11 +505,13 @@ enum venus_inst_modes {
  * @drain_active:	Drain sequence is in progress
  * @flags:	bitmask flags describing current instance mode
  * @dpb_ids:	DPB buffer ID's
+ * @secure:	protected decoder context and buffer ownership
  */
 struct venus_inst {
 	struct list_head list;
 	struct mutex lock;
 	struct venus_core *core;
+	struct venus_secure_session *secure;
 	struct clock_data clk_data;
 	u32 msm_operating_rate;
 	bool msm_realtime;

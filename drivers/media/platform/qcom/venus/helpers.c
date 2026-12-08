@@ -19,6 +19,7 @@
 #include "pm_helpers.h"
 #include "hfi_platform.h"
 #include "hfi_parser.h"
+#include "secure.h"
 
 #define NUM_MBS_720P	(((ALIGN(1280, 16)) >> 4) * ((ALIGN(736, 16)) >> 4))
 #define NUM_MBS_4K	(((ALIGN(4096, 16)) >> 4) * ((ALIGN(2304, 16)) >> 4))
@@ -36,6 +37,7 @@ struct intbuf {
 	void *va;
 	dma_addr_t da;
 	unsigned long attrs;
+	struct venus_secure_buffer *secure;
 	enum dpb_buf_owner owned_by;
 	u32 dpb_out_tag;
 };
@@ -92,13 +94,40 @@ bool venus_helper_check_codec(struct venus_inst *inst, u32 v4l2_pixfmt)
 }
 EXPORT_SYMBOL_GPL(venus_helper_check_codec);
 
+static int alloc_internal_buf(struct venus_inst *inst, struct intbuf *buf)
+{
+	struct venus_core *core = inst->core;
+	struct venus_secure_buffer *secure;
+
+	if (inst->secure) {
+		secure = venus_secure_alloc(inst, buf->type, buf->size, &buf->da);
+		if (IS_ERR(secure))
+			return PTR_ERR(secure);
+		buf->secure = secure;
+		return 0;
+	}
+
+	buf->attrs = DMA_ATTR_WRITE_COMBINE | DMA_ATTR_NO_KERNEL_MAPPING;
+	if (core->iris1_llcc[0])
+		buf->attrs |= DMA_ATTR_IOMMU_USE_UPSTREAM_HINT;
+	buf->va = dma_alloc_attrs(core->dev, buf->size, &buf->da, GFP_KERNEL, buf->attrs);
+	return buf->va ? 0 : -ENOMEM;
+}
+
+static void free_internal_buf(struct venus_inst *inst, struct intbuf *buf)
+{
+	if (buf->secure)
+		venus_secure_release(buf->secure);
+	else
+		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da, buf->attrs);
+}
+
 static void free_dpb_buf(struct venus_inst *inst, struct intbuf *buf)
 {
 	ida_free(&inst->dpb_ids, buf->dpb_out_tag);
 
 	list_del_init(&buf->list);
-	dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
-		       buf->attrs);
+	free_internal_buf(inst, buf);
 	kfree(buf);
 }
 
@@ -164,7 +193,6 @@ EXPORT_SYMBOL_GPL(venus_helper_free_dpb_bufs);
 int venus_helper_alloc_dpb_bufs(struct venus_inst *inst)
 {
 	struct venus_core *core = inst->core;
-	struct device *dev = core->dev;
 	enum hfi_version ver = core->res->hfi_version;
 	struct hfi_buffer_requirements bufreq;
 	u32 buftype = inst->dpb_buftype;
@@ -202,21 +230,15 @@ int venus_helper_alloc_dpb_bufs(struct venus_inst *inst)
 
 		buf->type = buftype;
 		buf->size = dpb_size;
-		buf->attrs = DMA_ATTR_WRITE_COMBINE |
-			     DMA_ATTR_NO_KERNEL_MAPPING;
-		if (core->iris1_llcc[0])
-			buf->attrs |= DMA_ATTR_IOMMU_USE_UPSTREAM_HINT;
-		buf->va = dma_alloc_attrs(dev, buf->size, &buf->da, GFP_KERNEL,
-					  buf->attrs);
-		if (!buf->va) {
-			ret = -ENOMEM;
+		ret = alloc_internal_buf(inst, buf);
+		if (ret)
 			goto fail;
-		}
 		buf->owned_by = DRIVER;
 
 		id = ida_alloc_min(&inst->dpb_ids, VB2_MAX_FRAME, GFP_KERNEL);
 		if (id < 0) {
 			ret = id;
+			free_internal_buf(inst, buf);
 			goto fail;
 		}
 
@@ -260,16 +282,9 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
 
 		buf->type = bufreq.type;
 		buf->size = bufreq.size;
-		buf->attrs = DMA_ATTR_WRITE_COMBINE |
-			     DMA_ATTR_NO_KERNEL_MAPPING;
-		if (core->iris1_llcc[0])
-			buf->attrs |= DMA_ATTR_IOMMU_USE_UPSTREAM_HINT;
-		buf->va = dma_alloc_attrs(dev, buf->size, &buf->da, GFP_KERNEL,
-					  buf->attrs);
-		if (!buf->va) {
-			ret = -ENOMEM;
+		ret = alloc_internal_buf(inst, buf);
+		if (ret)
 			goto fail;
-		}
 
 		memset(&bd, 0, sizeof(bd));
 		bd.buffer_size = buf->size;
@@ -289,7 +304,7 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
 	return 0;
 
 dma_free:
-	dma_free_attrs(dev, buf->size, buf->va, buf->da, buf->attrs);
+	free_internal_buf(inst, buf);
 fail:
 	kfree(buf);
 	return ret;
@@ -309,10 +324,11 @@ static int intbufs_unset_buffers(struct venus_inst *inst)
 		bd.response_required = true;
 
 		ret = hfi_session_unset_buffers(inst, &bd);
+		if (ret && buf->secure)
+			return ret;
 
 		list_del_init(&buf->list);
-		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
-			       buf->attrs);
+		free_internal_buf(inst, buf);
 		kfree(buf);
 	}
 
@@ -400,9 +416,10 @@ int venus_helper_intbufs_realloc(struct venus_inst *inst)
 		bd.response_required = true;
 
 		ret = hfi_session_unset_buffers(inst, &bd);
+		if (ret && buf->secure)
+			return ret;
 
-		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
-			       buf->attrs);
+		free_internal_buf(inst, buf);
 
 		list_del_init(&buf->list);
 		kfree(buf);
@@ -425,6 +442,21 @@ err:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(venus_helper_intbufs_realloc);
+
+void venus_helper_retire_secure_bufs(struct venus_inst *inst)
+{
+	struct intbuf *buf, *next;
+
+	list_for_each_entry_safe(buf, next, &inst->dpbbufs, list)
+		free_dpb_buf(inst, buf);
+
+	list_for_each_entry_safe(buf, next, &inst->internalbufs, list) {
+		list_del_init(&buf->list);
+		free_internal_buf(inst, buf);
+		kfree(buf);
+	}
+}
+EXPORT_SYMBOL_GPL(venus_helper_retire_secure_bufs);
 
 static void fill_buffer_desc(const struct venus_buffer *buf,
 			     struct hfi_buffer_desc *bd, bool response)
