@@ -18,16 +18,49 @@ maintainers:
 
 allOf:
   - $ref: /schemas/media/video-interface-devices.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: oneplus,op7-pro-s5k3m5
+    then:
+      properties:
+        port:
+          properties:
+            endpoint:
+              properties:
+                link-frequencies:
+                  contains:
+                    const: 723200000
+      required:
+        - clocks
+        - reset-gpios
+        - vdda-supply
+        - vdda-input-supply
+        - vddd-supply
+        - vddio-supply
+    else:
+      properties:
+        vdda-input-supply: false
+        focus-actuator: false
+        ois-controller: false
 
 properties:
   compatible:
-    const: samsung,s5k3m5
+    oneOf:
+      - const: samsung,s5k3m5
+      - items:
+          - const: oneplus,op7-pro-s5k3m5
+          - const: samsung,s5k3m5
 
   reg:
     maxItems: 1
 
   clocks:
-    description: MCLK supply clock.
+    description: Sensor master clock. The OnePlus 7 Pro uses 19.2 MHz.
+    maxItems: 1
+
+  power-domains:
     maxItems: 1
 
   reset-gpios:
@@ -37,8 +70,19 @@ properties:
   afvdd-supply:
     description: Autofocus actuator voltage supply, 2.8-3.0 volts.
 
+  focus-actuator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Focus motor controller for the OnePlus 7 Pro module.
+
+  ois-controller:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optical image stabilization controller for the OnePlus 7 Pro module.
+
   vdda-supply:
-    description: Analogue voltage supply, 2.8 volts.
+    description: Sensor analogue supply, switched on the OnePlus 7 Pro.
+
+  vdda-input-supply:
+    description: Programmable input of the OnePlus 7 Pro analogue load switch.
 
   vddd-supply:
     description: Digital core voltage supply, 1.05 volts.
