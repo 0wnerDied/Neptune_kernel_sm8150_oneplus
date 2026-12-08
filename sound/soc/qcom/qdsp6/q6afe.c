@@ -1524,12 +1524,13 @@ EXPORT_SYMBOL_GPL(q6afe_set_nxp_speaker_re25);
  * @port: native AFE port before device start
  * @acdb_id: active route's ACDB device identifier
  * @rate: configured hardware port sample rate
+ * @expected_topology: topology required by the route, or zero for any topology
  * @result: topology and protocol installed after acknowledgements
  *
  * Return: zero after both DSP acknowledgements, or a negative errno.
  */
 int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
-				 struct q6afe_calibration_result *result)
+				 u32 expected_topology, struct q6afe_calibration_result *result)
 {
 	struct q6afe *afe = port->afe;
 	bool capture = !q6afe_port_is_playback(port->token);
@@ -1550,6 +1551,8 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 	}
 	if (!topology)
 		return -ENODATA;
+	if (expected_topology && topology != expected_topology)
+		return -EINVAL;
 	list_for_each_entry(cal, &afe->cal_slots, node) {
 		if (cal->type != type || !cal->size || cal->acdb_id != acdb_id || cal->rate != rate)
 			continue;

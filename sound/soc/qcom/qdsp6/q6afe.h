@@ -248,6 +248,7 @@ struct q6afe_port;
 struct dma_buf;
 
 #define Q6AFE_TOPOLOGY_NXP_SPEAKER	0x1000b910
+#define Q6AFE_TOPOLOGY_NXP_FEEDBACK	0x1000b909
 
 struct q6afe_calibration_result {
 	u32 topology;
@@ -270,7 +271,7 @@ int q6afe_set_common_calibration(struct device *dev, enum q6afe_calibration_type
 int q6afe_set_device_topology(struct device *dev, u32 slot, bool capture, u32 acdb_id,
 			      u32 topology);
 int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
-				 struct q6afe_calibration_result *result);
+				 u32 expected_topology, struct q6afe_calibration_result *result);
 int q6afe_set_nxp_speaker_re25(struct q6afe_port *port, bool instance_id_supported,
 			       u32 receiver_mohms, u32 speaker_mohms);
 int q6afe_set_quat_vi_feedback(struct device *dev, bool instance_id_supported);
