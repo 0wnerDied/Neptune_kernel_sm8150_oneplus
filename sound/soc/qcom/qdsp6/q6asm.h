@@ -32,7 +32,7 @@ enum {
 };
 
 #define MAX_SESSIONS	8
-#define Q6ASM_NUM_FRONTENDS	(MSM_FRONTEND_DAI_MULTIMEDIA16 + 1)
+#define Q6ASM_NUM_FRONTENDS	(MSM_FRONTEND_DAI_MULTIMEDIA17 + 1)
 
 struct snd_soc_pcm_runtime;
 struct snd_codec;
@@ -99,6 +99,15 @@ typedef void (*q6asm_cb) (uint32_t opcode, uint32_t token,
 struct audio_client;
 struct q6dsp_dma_lease;
 
+struct q6asm_read_done {
+	u32 status;
+	u32 buf_addr_lsw;
+	u32 buf_addr_msw;
+	u32 mem_map_handle;
+	u32 size;
+	u32 offset;
+} __packed;
+
 struct q6asm_shared_region {
 	struct q6dsp_dma_lease *lease;
 	phys_addr_t addr;
@@ -137,7 +146,7 @@ int q6asm_open_read(struct audio_client *ac, u32 stream_id,
 int q6asm_enc_cfg_blk_pcm_format_support(struct audio_client *ac,
 					 u32 stream_id, u32 rate,
 					 u32 channels,
-					 u16 bits_per_sample, bool pcm_v4);
+					 u16 bits_per_sample, u16 word_size);
 
 int q6asm_read(struct audio_client *ac, uint32_t stream_id);
 

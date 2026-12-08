@@ -945,6 +945,9 @@ static const struct snd_kcontrol_new mmul10_mixer_controls[] = {
 static const struct snd_kcontrol_new mmul16_mixer_controls[] = {
 	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA16) };
 
+static const struct snd_kcontrol_new mmul17_mixer_controls[] = {
+	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA17) };
+
 static const struct snd_soc_dapm_widget msm_qdsp6_widgets[] = {
 	/* Mixer definitions */
 	SND_SOC_DAPM_MIXER("HDMI Mixer", SND_SOC_NOPM, 0, 0,
@@ -1193,6 +1196,8 @@ static const struct snd_soc_dapm_widget msm_qdsp6_widgets[] = {
 		mmul10_mixer_controls, ARRAY_SIZE(mmul10_mixer_controls)),
 	SND_SOC_DAPM_MIXER("MultiMedia16 Mixer", SND_SOC_NOPM, 0, 0,
 		mmul16_mixer_controls, ARRAY_SIZE(mmul16_mixer_controls)),
+	SND_SOC_DAPM_MIXER("MultiMedia17 Mixer", SND_SOC_NOPM, 0, 0,
+		mmul17_mixer_controls, ARRAY_SIZE(mmul17_mixer_controls)),
 };
 
 static const struct snd_soc_dapm_route intercon[] = {
@@ -1288,6 +1293,7 @@ static const struct snd_soc_dapm_route intercon[] = {
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia8 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia10 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia16 Mixer"),
+	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia17 Mixer"),
 
 	{"MM_UL1", NULL, "MultiMedia1 Mixer"},
 	{"MM_UL2", NULL, "MultiMedia2 Mixer"},
@@ -1299,6 +1305,7 @@ static const struct snd_soc_dapm_route intercon[] = {
 	{"MM_UL8", NULL, "MultiMedia8 Mixer"},
 	{"MM_UL10", NULL, "MultiMedia10 Mixer"},
 	{"MM_UL16", NULL, "MultiMedia16 Mixer"},
+	{"MM_UL17", NULL, "MultiMedia17 Mixer"},
 };
 
 static const struct snd_soc_dapm_route elliptic_rx_route =

@@ -122,6 +122,14 @@
 		};
 	};
 
+	compress-capture-dai-link {
+		link-name = "Compress9";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA17>;
+		};
+	};
+
 	slim7-rx-dai-link {
 		link-name = "SLIMBUS_7_RX";
 
@@ -198,6 +206,12 @@
 
 	dai@f {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA16>;
+	};
+
+	dai@10 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA17>;
+		direction = <Q6ASM_DAI_TX>;
+		is-compress-dai;
 	};
 };
 
