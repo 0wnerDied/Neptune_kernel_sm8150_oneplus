@@ -95,6 +95,8 @@ static inline struct f_rndis *func_to_rndis(struct usb_function *f)
 #define RNDIS_STATUS_INTERVAL_MS	32
 #define STATUS_BYTECOUNT		8	/* 8 bytes data */
 
+/* Bind copies these shared descriptor templates for each function. */
+static DEFINE_MUTEX(rndis_desc_lock);
 
 /* interface descriptor: */
 
@@ -672,9 +674,10 @@ rndis_bind(struct usb_configuration *c, struct usb_function *f)
 	if (!can_support_rndis(c))
 		return -EINVAL;
 
+	guard(mutex)(&rndis_desc_lock);
 	rndis_opts = container_of(f->fi, struct f_rndis_opts, func_inst);
 
-	if (cdev->use_os_string) {
+	if (cdev->use_os_string && !rndis_opts->gsi_rndis) {
 		os_desc_table = kzalloc_obj(*os_desc_table);
 		if (!os_desc_table)
 			return -ENOMEM;
@@ -684,6 +687,12 @@ rndis_bind(struct usb_configuration *c, struct usb_function *f)
 		rndis_iad_descriptor.bFunctionClass = rndis_opts->class;
 		rndis_iad_descriptor.bFunctionSubClass = rndis_opts->subclass;
 		rndis_iad_descriptor.bFunctionProtocol = rndis_opts->protocol;
+		rndis_control_intf.bInterfaceClass = rndis_opts->gsi_rndis ?
+			rndis_opts->class : USB_CLASS_COMM;
+		rndis_control_intf.bInterfaceSubClass = rndis_opts->gsi_rndis ?
+			rndis_opts->subclass : USB_CDC_SUBCLASS_ACM;
+		rndis_control_intf.bInterfaceProtocol = rndis_opts->gsi_rndis ?
+			rndis_opts->protocol : USB_CDC_ACM_PROTO_VENDOR;
 
 		if (rndis_opts->bind_count == 0 && !rndis_opts->borrowed_net) {
 			if (!device_is_registered(&rndis_opts->net->dev)) {
@@ -785,7 +794,7 @@ rndis_bind(struct usb_configuration *c, struct usb_function *f)
 		return -EINVAL;
 	}
 
-	if (cdev->use_os_string) {
+	if (os_desc_table) {
 		os_desc_table[0].os_desc = &rndis_opts->rndis_os_desc;
 		os_desc_table[0].if_id = rndis_iad_descriptor.bFirstInterface;
 		f->os_desc_table = no_free_ptr(os_desc_table);
@@ -869,6 +878,17 @@ static const struct config_item_type rndis_func_type = {
 	.ct_owner	= THIS_MODULE,
 };
 
+static const struct config_item_type gsi_rndis_func_type = {
+	.ct_item_ops	= &rndis_item_ops,
+	.ct_owner	= THIS_MODULE,
+};
+
+static int gsi_rndis_set_inst_name(struct usb_function_instance *fi,
+				   const char *name)
+{
+	return strcmp(name, "rndis") ? -EINVAL : 0;
+}
+
 static void rndis_free_inst(struct usb_function_instance *f)
 {
 	struct f_rndis_opts *opts;
@@ -885,7 +905,7 @@ static void rndis_free_inst(struct usb_function_instance *f)
 	kfree(opts);
 }
 
-static struct usb_function_instance *rndis_alloc_inst(void)
+static struct usb_function_instance *rndis_alloc_inst_profile(bool gsi_rndis)
 {
 	struct f_rndis_opts *opts;
 	struct usb_os_desc *descs[1];
@@ -899,17 +919,29 @@ static struct usb_function_instance *rndis_alloc_inst(void)
 
 	mutex_init(&opts->lock);
 	opts->func_inst.free_func_inst = rndis_free_inst;
-	opts->net = gether_setup_default();
+	opts->gsi_rndis = gsi_rndis;
+	opts->net = gether_setup_name_default(gsi_rndis ? "rndis" : "usb");
 	if (IS_ERR(opts->net)) {
 		struct net_device *net = opts->net;
 		kfree(opts);
 		return ERR_CAST(net);
 	}
-	INIT_LIST_HEAD(&opts->rndis_os_desc.ext_prop);
+	if (gsi_rndis) {
+		/* USB-IF Miscellaneous, RNDIS over Ethernet. */
+		opts->class = USB_CLASS_MISC;
+		opts->subclass = 0x04;
+		opts->protocol = 0x01;
+		opts->func_inst.set_inst_name = gsi_rndis_set_inst_name;
+		config_group_init_type_name(&opts->func_inst.group, "",
+					    &gsi_rndis_func_type);
 
-	opts->class = rndis_iad_descriptor.bFunctionClass;
-	opts->subclass = rndis_iad_descriptor.bFunctionSubClass;
-	opts->protocol = rndis_iad_descriptor.bFunctionProtocol;
+		return &opts->func_inst;
+	}
+
+	INIT_LIST_HEAD(&opts->rndis_os_desc.ext_prop);
+	opts->class = USB_CLASS_COMM;
+	opts->subclass = USB_CDC_SUBCLASS_ETHERNET;
+	opts->protocol = USB_CDC_PROTO_NONE;
 
 	descs[0] = &opts->rndis_os_desc;
 	names[0] = "rndis";
@@ -925,6 +957,11 @@ static struct usb_function_instance *rndis_alloc_inst(void)
 	opts->rndis_interf_group = rndis_interf_group;
 
 	return &opts->func_inst;
+}
+
+static struct usb_function_instance *rndis_alloc_inst(void)
+{
+	return rndis_alloc_inst_profile(false);
 }
 
 static void rndis_free(struct usb_function *f)
@@ -1008,7 +1045,40 @@ static struct usb_function *rndis_alloc(struct usb_function_instance *fi)
 	return &rndis->port.func;
 }
 
+#if IS_ENABLED(CONFIG_USB_CONFIGFS_RNDIS_GSI)
+static struct usb_function_instance *gsi_rndis_alloc_inst(void)
+{
+	return rndis_alloc_inst_profile(true);
+}
+
+DECLARE_USB_FUNCTION(rndis, rndis_alloc_inst, rndis_alloc);
+DECLARE_USB_FUNCTION(gsi, gsi_rndis_alloc_inst, rndis_alloc);
+
+static int __init rndis_mod_init(void)
+{
+	int ret;
+
+	ret = usb_function_register(&rndisusb_func);
+	if (ret)
+		return ret;
+
+	ret = usb_function_register(&gsiusb_func);
+	if (ret)
+		usb_function_unregister(&rndisusb_func);
+
+	return ret;
+}
+module_init(rndis_mod_init);
+
+static void __exit rndis_mod_exit(void)
+{
+	usb_function_unregister(&gsiusb_func);
+	usb_function_unregister(&rndisusb_func);
+}
+module_exit(rndis_mod_exit);
+#else
 DECLARE_USB_FUNCTION_INIT(rndis, rndis_alloc_inst, rndis_alloc);
+#endif
 MODULE_DESCRIPTION("RNDIS link function driver");
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("David Brownell");

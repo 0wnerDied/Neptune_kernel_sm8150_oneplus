@@ -327,6 +327,15 @@ config USB_CONFIGFS_RNDIS
 	   XP, you'll need to download drivers from Microsoft's website; a URL
 	   is given in comments found in that info file.
 
+config USB_CONFIGFS_RNDIS_GSI
+	bool "Android gsi.rndis compatibility"
+	depends on USB_CONFIGFS_RNDIS
+	help
+	  Register the gsi.rndis configfs instance used by Android vendor
+	  USB tethering configurations. The USB-IF RNDIS over Ethernet
+	  descriptors identify the control interface and its association.
+	  The generic Ethernet gadget layer creates the rndis%d netdev.
+
 config USB_CONFIGFS_EEM
 	bool "Ethernet Emulation Model (EEM)"
 	depends on USB_CONFIGFS
