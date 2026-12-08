@@ -4,12 +4,40 @@
 #include <linux/gpio/consumer.h>
 #include <linux/iio/consumer.h>
 #include <linux/kernel.h>
+#include <linux/kstrtox.h>
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
+#include <linux/mutex.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pwm.h>
 #include <linux/slab.h>
+#include <linux/string.h>
+
+#define GUACAMOLE_POPUP_HALL_MAX	512
+#define GUACAMOLE_POPUP_SENSITIVITY_0P034MT	2
+
+enum guacamole_popup_calibration_field {
+	POPUP_DOWN_LIMIT,
+	POPUP_UP_LIMIT,
+	POPUP_BRAKE_DOWN_HALL_DOWN,
+	POPUP_BRAKE_DOWN_HALL_UP,
+	POPUP_BRAKE_UP_HALL_DOWN,
+	POPUP_BRAKE_UP_HALL_UP,
+	POPUP_CLOSED_HALL_DOWN,
+	POPUP_CLOSED_HALL_UP,
+	POPUP_OPEN_HALL_DOWN,
+	POPUP_OPEN_HALL_UP,
+	POPUP_TRAVEL,
+	POPUP_SENSITIVITY,
+	POPUP_CALIBRATION_FIELDS,
+};
+
+enum guacamole_popup_position {
+	POPUP_POSITION_OPEN = 0,
+	POPUP_POSITION_CLOSED = 1,
+	POPUP_POSITION_BETWEEN = 2,
+};
 
 struct guacamole_popup {
 	struct device *dev;
@@ -22,6 +50,8 @@ struct guacamole_popup {
 	struct pwm_device *step;
 	struct iio_channel *hall_up;
 	struct iio_channel *hall_down;
+	struct mutex calibration_lock;
+	u16 calibration[POPUP_CALIBRATION_FIELDS];
 };
 
 static int guacamole_popup_idle(struct guacamole_popup *motor)
@@ -54,26 +84,153 @@ static void guacamole_popup_power_off(void *data)
 		dev_err(motor->dev, "failed to put the motor in standby: %d\n", ret);
 }
 
+static int guacamole_popup_read_halls(struct guacamole_popup *motor, int *down,
+				      int *up)
+{
+	int ret;
+
+	ret = iio_read_channel_raw(motor->hall_down, down);
+	if (ret < 0)
+		return ret;
+
+	ret = iio_read_channel_raw(motor->hall_up, up);
+	if (ret < 0)
+		return ret;
+
+	if (*down < -GUACAMOLE_POPUP_HALL_MAX || *down >= GUACAMOLE_POPUP_HALL_MAX ||
+	    *up < -GUACAMOLE_POPUP_HALL_MAX || *up >= GUACAMOLE_POPUP_HALL_MAX)
+		return -ERANGE;
+
+	*down = abs(*down);
+	*up = abs(*up);
+	return 0;
+}
+
 static ssize_t hall_data_show(struct device *dev, struct device_attribute *attr,
 			      char *buf)
 {
 	struct guacamole_popup *motor = dev_get_drvdata(dev);
 	int down, up, ret;
 
-	ret = iio_read_channel_raw(motor->hall_down, &down);
-	if (ret < 0)
+	ret = guacamole_popup_read_halls(motor, &down, &up);
+	if (ret)
 		return ret;
 
-	ret = iio_read_channel_raw(motor->hall_up, &up);
-	if (ret < 0)
-		return ret;
-
-	return sysfs_emit(buf, "%d,%d\n", abs(down), abs(up));
+	return sysfs_emit(buf, "%d,%d\n", down, up);
 }
 static DEVICE_ATTR_RO(hall_data);
 
+static int guacamole_popup_parse_calibration(const char *buf, size_t count, u16 *cal)
+{
+	char data[POPUP_CALIBRATION_FIELDS * 6 + 1];
+	char *cursor = data;
+	unsigned int i;
+
+	if (!count || count >= sizeof(data) || strnlen(buf, count) != count)
+		return -EINVAL;
+
+	memcpy(data, buf, count);
+	data[count] = '\0';
+
+	for (i = 0; i < POPUP_CALIBRATION_FIELDS; i++) {
+		char *field = strsep(&cursor, ",");
+
+		if (!field || kstrtou16(field, 10, &cal[i]))
+			return -EINVAL;
+		if (i < POPUP_TRAVEL && cal[i] > GUACAMOLE_POPUP_HALL_MAX)
+			return -EINVAL;
+	}
+
+	if (cursor || !cal[POPUP_DOWN_LIMIT] || !cal[POPUP_UP_LIMIT] ||
+	    !cal[POPUP_TRAVEL] || cal[POPUP_SENSITIVITY] != GUACAMOLE_POPUP_SENSITIVITY_0P034MT)
+		return -EINVAL;
+
+	if (cal[POPUP_CLOSED_HALL_DOWN] <= cal[POPUP_DOWN_LIMIT] ||
+	    cal[POPUP_CLOSED_HALL_UP] > cal[POPUP_UP_LIMIT] ||
+	    cal[POPUP_OPEN_HALL_DOWN] > cal[POPUP_DOWN_LIMIT] ||
+	    cal[POPUP_OPEN_HALL_UP] <= cal[POPUP_UP_LIMIT])
+		return -EINVAL;
+
+	return 0;
+}
+
+static ssize_t hall_calibration_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct guacamole_popup *motor = dev_get_drvdata(dev);
+	unsigned int i;
+	ssize_t len = 0;
+
+	mutex_lock(&motor->calibration_lock);
+	if (motor->calibration[POPUP_TRAVEL]) {
+		for (i = 0; i < POPUP_CALIBRATION_FIELDS; i++)
+			len += sysfs_emit_at(buf, len, "%u%c", motor->calibration[i],
+					     i == POPUP_CALIBRATION_FIELDS - 1 ? '\n' : ',');
+	} else {
+		len = -ENODATA;
+	}
+	mutex_unlock(&motor->calibration_lock);
+
+	return len;
+}
+
+static ssize_t hall_calibration_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct guacamole_popup *motor = dev_get_drvdata(dev);
+	u16 cal[POPUP_CALIBRATION_FIELDS];
+	int ret;
+
+	ret = guacamole_popup_parse_calibration(buf, count, cal);
+	if (ret)
+		return ret;
+
+	mutex_lock(&motor->calibration_lock);
+	memcpy(motor->calibration, cal, sizeof(cal));
+	mutex_unlock(&motor->calibration_lock);
+
+	return count;
+}
+static DEVICE_ATTR_RW(hall_calibration);
+
+static ssize_t position_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct guacamole_popup *motor = dev_get_drvdata(dev);
+	enum guacamole_popup_position position = POPUP_POSITION_BETWEEN;
+	bool closed, opened;
+	int down, up, ret;
+
+	mutex_lock(&motor->calibration_lock);
+	if (!motor->calibration[POPUP_TRAVEL]) {
+		ret = -ENODATA;
+		goto unlock;
+	}
+
+	ret = guacamole_popup_read_halls(motor, &down, &up);
+	if (ret)
+		goto unlock;
+
+	closed = down > motor->calibration[POPUP_DOWN_LIMIT];
+	opened = up > motor->calibration[POPUP_UP_LIMIT];
+	if (closed && !opened)
+		position = POPUP_POSITION_CLOSED;
+	else if (opened && !closed)
+		position = POPUP_POSITION_OPEN;
+
+	ret = sysfs_emit(buf, "%u\n", position);
+
+unlock:
+	mutex_unlock(&motor->calibration_lock);
+	return ret;
+}
+static DEVICE_ATTR_RO(position);
+
 static struct attribute *guacamole_popup_attrs[] = {
+	&dev_attr_hall_calibration.attr,
 	&dev_attr_hall_data.attr,
+	&dev_attr_position.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(guacamole_popup);
@@ -90,6 +247,7 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	motor->dev = dev;
+	mutex_init(&motor->calibration_lock);
 	motor->sleep = devm_gpiod_get(dev, "sleep", GPIOD_OUT_HIGH);
 	if (IS_ERR(motor->sleep))
 		return dev_err_probe(dev, PTR_ERR(motor->sleep), "failed to assert sleep\n");
