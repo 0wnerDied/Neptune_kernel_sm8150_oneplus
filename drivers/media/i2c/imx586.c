@@ -65,8 +65,9 @@
 #define IMX586_INIT_WRITES	1710
 #define IMX586_MODE_WRITES	100
 #define IMX586_WRITE_BYTES	3
-#define IMX586_FIRMWARE_SIZE	((IMX586_INIT_WRITES + IMX586_MODE_WRITES) * \
-				 IMX586_WRITE_BYTES)
+#define IMX586_INIT_BYTES	(IMX586_INIT_WRITES * IMX586_WRITE_BYTES)
+#define IMX586_MODE_BYTES	(IMX586_MODE_WRITES * IMX586_WRITE_BYTES)
+#define IMX586_FIRMWARE_SIZE	(IMX586_INIT_BYTES + IMX586_MODE_BYTES)
 
 static const u8 imx586_firmware_sha256[SHA256_DIGEST_SIZE] = {
 	0x6c, 0x95, 0x97, 0x63, 0x34, 0x0f, 0x80, 0x9d,
@@ -100,7 +101,8 @@ struct imx586 {
 	struct v4l2_ctrl *gain;
 	bool streaming;
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
-	bool camx_owned;
+	enum camx_sensor_state camx_state;
+	u8 camx_stream_commands;
 #endif
 };
 
@@ -149,14 +151,14 @@ static int imx586_load_firmware(struct imx586 *sensor)
 					sensor);
 }
 
-static int imx586_write_firmware(struct imx586 *sensor)
+static int imx586_write_firmware(struct imx586 *sensor, unsigned int offset, unsigned int bytes)
 {
 	const struct firmware *fw = sensor->firmware;
 	unsigned int i;
 	int ret;
 
-	for (i = 0; i < fw->size; i += IMX586_WRITE_BYTES) {
-		const u8 *write = fw->data + i;
+	for (i = 0; i < bytes; i += IMX586_WRITE_BYTES) {
+		const u8 *write = fw->data + offset + i;
 
 		ret = cci_write(sensor->regmap, CCI_REG8(get_unaligned_be16(write)),
 				write[2], NULL);
@@ -187,12 +189,12 @@ int imx586_camx_acquire(struct v4l2_subdev *sd)
 	int ret;
 
 	guard(mutex)(sd->state_lock);
-	if (sensor->camx_owned || sensor->streaming)
+	if (sensor->camx_state != CAMX_SENSOR_IDLE || sensor->streaming)
 		return -EBUSY;
 
 	ret = pm_runtime_resume_and_get(sd->dev);
 	if (!ret)
-		sensor->camx_owned = true;
+		sensor->camx_state = CAMX_SENSOR_LEASED;
 
 	return ret;
 }
@@ -200,9 +202,16 @@ int imx586_camx_acquire(struct v4l2_subdev *sd)
 void imx586_camx_release(struct v4l2_subdev *sd)
 {
 	struct imx586 *sensor = to_imx586(sd);
+	int ret;
 
 	guard(mutex)(sd->state_lock);
-	sensor->camx_owned = false;
+	if (sensor->camx_state == CAMX_SENSOR_STREAMING) {
+		ret = cci_write(sensor->regmap, IMX586_REG_STREAM, 0, NULL);
+		if (ret)
+			dev_warn(sd->dev, "failed to stop CamX stream: %d\n", ret);
+	}
+	sensor->camx_state = CAMX_SENSOR_IDLE;
+	sensor->camx_stream_commands = 0;
 	pm_runtime_put_sync_suspend(sd->dev);
 }
 
@@ -212,6 +221,80 @@ int imx586_camx_identify(struct v4l2_subdev *sd, u32 reg, u32 expected)
 		return -ENODEV;
 
 	return imx586_identify_module(to_imx586(sd));
+}
+
+static bool imx586_camx_matches_settings(const u8 *data, size_t bytes,
+					 const u8 digest[SHA256_DIGEST_SIZE])
+{
+	u8 expected[SHA256_DIGEST_SIZE];
+	struct sha256_ctx hash;
+	unsigned int i;
+
+	sha256_init(&hash);
+	for (i = 0; i < bytes; i += IMX586_WRITE_BYTES) {
+		const struct camx_sensor_write write = {
+			.addr = cpu_to_be16(get_unaligned_be16(data + i)),
+			.value = cpu_to_be16(data[i + 2]),
+			.value_size = 1,
+		};
+
+		sha256_update(&hash, (const u8 *)&write, sizeof(write));
+	}
+	sha256_final(&hash, expected);
+
+	return !memcmp(digest, expected, sizeof(expected));
+}
+
+int imx586_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config,
+			  const u8 digest[SHA256_DIGEST_SIZE])
+{
+	struct imx586 *sensor = to_imx586(sd);
+	unsigned int offset, bytes;
+	bool init;
+	int ret;
+
+	guard(mutex)(sd->state_lock);
+	if (sensor->camx_state == CAMX_SENSOR_IDLE)
+		return -EACCES;
+	if (sensor->camx_state == CAMX_SENSOR_STREAMING)
+		return -EBUSY;
+
+	if (config == CAMX_SENSOR_CONFIG_STREAM_ON || config == CAMX_SENSOR_CONFIG_STREAM_OFF) {
+		if (!camx_sensor_stream_matches(config, digest))
+			return -EOPNOTSUPP;
+		sensor->camx_stream_commands |= BIT(config);
+		return 0;
+	}
+	init = config == CAMX_SENSOR_CONFIG_INIT;
+	if (!init && (config != CAMX_SENSOR_CONFIG_MODE ||
+		      sensor->camx_state < CAMX_SENSOR_INITIALIZED))
+		return -EINVAL;
+	if (!sensor->firmware) {
+		ret = imx586_load_firmware(sensor);
+		if (ret)
+			return ret;
+	}
+
+	offset = init ? 0 : IMX586_INIT_BYTES;
+	bytes = init ? IMX586_INIT_BYTES : IMX586_MODE_BYTES;
+	if (!imx586_camx_matches_settings(sensor->firmware->data + offset, bytes, digest))
+		return -EOPNOTSUPP;
+
+	sensor->camx_state = init ? CAMX_SENSOR_LEASED : CAMX_SENSOR_INITIALIZED;
+	ret = imx586_write_firmware(sensor, offset, bytes);
+	if (!ret)
+		sensor->camx_state = init ? CAMX_SENSOR_INITIALIZED : CAMX_SENSOR_CONFIGURED;
+
+	return ret;
+}
+
+int imx586_camx_set_stream(struct v4l2_subdev *sd, bool enable)
+{
+	struct imx586 *sensor = to_imx586(sd);
+
+	guard(mutex)(sd->state_lock);
+	return camx_sensor_write_stream(sensor->regmap, IMX586_REG_STREAM, enable,
+					&sensor->camx_state, sensor->camx_stream_commands);
 }
 
 int imx586_camx_read_otp(struct v4l2_subdev *sd, unsigned int offset,
@@ -336,7 +419,7 @@ static int imx586_set_ctrl(struct v4l2_ctrl *ctrl)
 	int ret;
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
-	if (sensor->camx_owned)
+	if (sensor->camx_state != CAMX_SENSOR_IDLE)
 		return -EBUSY;
 #endif
 
@@ -506,7 +589,7 @@ static int imx586_enable_streams(struct v4l2_subdev *sd,
 	int ret;
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
-	if (sensor->camx_owned)
+	if (sensor->camx_state != CAMX_SENSOR_IDLE)
 		return -EBUSY;
 #endif
 
@@ -520,7 +603,7 @@ static int imx586_enable_streams(struct v4l2_subdev *sd,
 	if (ret)
 		return ret;
 
-	ret = imx586_write_firmware(sensor);
+	ret = imx586_write_firmware(sensor, 0, IMX586_FIRMWARE_SIZE);
 	if (!ret)
 		ret = imx586_update_timing(sensor, IMX586_HEIGHT + sensor->vblank->val);
 	if (!ret)

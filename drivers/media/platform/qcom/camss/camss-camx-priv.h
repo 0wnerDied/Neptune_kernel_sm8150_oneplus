@@ -3,6 +3,7 @@
 #define QCOM_CAMSS_CAMX_PRIV_H
 
 #include <linux/xarray.h>
+#include <media/i2c/camx-sensor.h>
 #include <media/media-device.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-fh.h>
@@ -156,7 +157,14 @@ struct camx_probe_info {
 int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
 			   u16 addr, enum camx_sensor_slot slot, u8 data_type,
 			   struct camx_probe_info *out);
-int camss_camx_configure_s5k3m5(struct v4l2_subdev *sd, struct cam_crm_memory *mem,
-				const struct cam_config_dev_cmd *config);
+
+struct camx_sensor_settings {
+	enum camx_sensor_config operation;
+	u8 digest[SHA256_DIGEST_SIZE];
+};
+
+int camss_camx_parse_sensor_config(struct cam_crm_memory *mem,
+				   const struct cam_config_dev_cmd *config, u16 addr,
+				   struct camx_sensor_settings *out);
 
 #endif

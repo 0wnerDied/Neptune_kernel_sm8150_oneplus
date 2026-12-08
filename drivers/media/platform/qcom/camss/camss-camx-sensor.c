@@ -45,8 +45,8 @@ struct camx_sensor_type {
 	void (*release)(struct v4l2_subdev *sd);
 	int (*identify)(struct v4l2_subdev *sd, u32 reg, u32 expected);
 	int (*verify_vendor)(struct v4l2_subdev *sd, const struct camx_probe_info *probe);
-	int (*configure)(struct v4l2_subdev *sd, struct cam_crm_memory *mem,
-			 const struct cam_config_dev_cmd *config);
+	int (*configure)(struct v4l2_subdev *sd, enum camx_sensor_config config,
+			 const u8 digest[SHA256_DIGEST_SIZE]);
 	int (*set_stream)(struct v4l2_subdev *sd, bool enable);
 	struct camx_vendor_match vendors[3];
 	u16 yaw;
@@ -183,6 +183,8 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.release = imx586_camx_release,
 		.identify = imx586_camx_identify,
 		.verify_vendor = camx_main_vendor,
+		.configure = imx586_camx_configure,
+		.set_stream = imx586_camx_set_stream,
 		.vendors = {
 			{ GUAC_MAIN_VENDOR_REG, 3 },
 			{ GUAC_MAIN_VENDOR_REG, 6 },
@@ -201,7 +203,7 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.release = s5k3m5_camx_release,
 		.identify = s5k3m5_camx_identify,
 		.verify_vendor = camx_telephoto_vendor,
-		.configure = camss_camx_configure_s5k3m5,
+		.configure = s5k3m5_camx_configure,
 		.set_stream = s5k3m5_camx_set_stream,
 		.vendors = {
 			{ GUAC_TELE_VENDOR_REG, 3 },
@@ -459,6 +461,9 @@ static int camx_sensor_configure(struct camss_camx_sensor *sensor,
 				 struct cam_crm_memory *mem, void __user *arg, u32 size)
 {
 	struct cam_config_dev_cmd config;
+	struct camx_sensor_settings settings;
+	u16 addr = to_i2c_client(sensor->sd->dev)->addr;
+	int ret;
 
 	if (size != sizeof(config))
 		return -EINVAL;
@@ -469,7 +474,11 @@ static int camx_sensor_configure(struct camss_camx_sensor *sensor,
 	if (!sensor->type->configure)
 		return -EOPNOTSUPP;
 
-	return sensor->type->configure(sensor->sd, mem, &config);
+	ret = camss_camx_parse_sensor_config(mem, &config, addr, &settings);
+	if (ret)
+		return ret;
+
+	return sensor->type->configure(sensor->sd, settings.operation, settings.digest);
 }
 
 static int camx_sensor_set_stream(struct camss_camx_sensor *sensor,

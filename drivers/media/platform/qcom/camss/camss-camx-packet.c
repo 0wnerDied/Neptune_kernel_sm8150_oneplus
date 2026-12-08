@@ -2,15 +2,12 @@
 /* Qualcomm SM8150 CamX command packets. */
 
 #include <crypto/sha2.h>
-#include <linux/i2c.h>
 #include <linux/iosys-map.h>
 #include <linux/overflow.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
 #include <linux/units.h>
-
-#include <media/i2c/s5k3m5.h>
 
 #include <uapi/linux/qcom-cam-req-mgr.h>
 
@@ -190,9 +187,9 @@ int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
 	return 0;
 }
 
-#if IS_BUILTIN(CONFIG_VIDEO_S5K3M5)
-/* Normalize grouped random writes to the native firmware record format. */
-static int camx_s5k3m5_hash_settings(const u8 *cur, size_t remaining, u16 addr,
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS)
+/* Normalize grouped random writes before matching the native settings. */
+static int camx_sensor_hash_settings(const u8 *cur, size_t remaining, u16 addr,
 				     u8 digest[SHA256_DIGEST_SIZE])
 {
 	struct sha256_ctx hash;
@@ -238,7 +235,7 @@ static int camx_s5k3m5_hash_settings(const u8 *cur, size_t remaining, u16 addr,
 			const u8 *reg = cur + 8 + i * 8;
 			u32 reg_addr = get_unaligned_le32(reg);
 			u32 value = get_unaligned_le32(reg + 4);
-			struct s5k3m5_init_write write = {
+			struct camx_sensor_write write = {
 				.addr = cpu_to_be16(reg_addr),
 				.value = cpu_to_be16(value),
 				.delay_us = cpu_to_be16(i + 1 == count ? delay : 0),
@@ -258,13 +255,12 @@ static int camx_s5k3m5_hash_settings(const u8 *cur, size_t remaining, u16 addr,
 	return 0;
 }
 
-int camss_camx_configure_s5k3m5(struct v4l2_subdev *sd, struct cam_crm_memory *mem,
-				const struct cam_config_dev_cmd *config)
+int camss_camx_parse_sensor_config(struct cam_crm_memory *mem,
+				   const struct cam_config_dev_cmd *config, u16 addr,
+				   struct camx_sensor_settings *out)
 {
-	enum s5k3m5_camx_config operation;
 	struct camx_packet pkt;
 	struct camx_cmd_buf cmd;
-	u8 digest[SHA256_DIGEST_SIZE];
 	u32 handle = config->packet_handle;
 	size_t offset = config->offset;
 	size_t desc_offset, desc_pos;
@@ -288,16 +284,16 @@ int camss_camx_configure_s5k3m5(struct v4l2_subdev *sd, struct cam_crm_memory *m
 
 	switch (pkt.op_code) {
 	case CAMX_SENSOR_INIT:
-		operation = S5K3M5_CAMX_CONFIG_INIT;
+		out->operation = CAMX_SENSOR_CONFIG_INIT;
 		break;
 	case CAMX_SENSOR_MODE:
-		operation = S5K3M5_CAMX_CONFIG_MODE;
+		out->operation = CAMX_SENSOR_CONFIG_MODE;
 		break;
 	case CAMX_SENSOR_STREAM_ON:
-		operation = S5K3M5_CAMX_CONFIG_STREAM_ON;
+		out->operation = CAMX_SENSOR_CONFIG_STREAM_ON;
 		break;
 	case CAMX_SENSOR_STREAM_OFF:
-		operation = S5K3M5_CAMX_CONFIG_STREAM_OFF;
+		out->operation = CAMX_SENSOR_CONFIG_STREAM_OFF;
 		break;
 	default:
 		return -EOPNOTSUPP;
@@ -306,7 +302,7 @@ int camss_camx_configure_s5k3m5(struct v4l2_subdev *sd, struct cam_crm_memory *m
 	ret = camss_camx_read(mem, handle, desc_pos, pkt.size - desc_offset, sizeof(cmd), &cmd);
 	if (ret)
 		return ret;
-	if (cmd.type != CAMX_CMD_BUF_I2C || !cmd.length || cmd.length > SZ_8K ||
+	if (cmd.type != CAMX_CMD_BUF_I2C || !cmd.length || cmd.length > SZ_16K ||
 	    cmd.length > cmd.size || !IS_ALIGNED(cmd.offset, sizeof(u32)))
 		return -EINVAL;
 
@@ -316,10 +312,6 @@ int camss_camx_configure_s5k3m5(struct v4l2_subdev *sd, struct cam_crm_memory *m
 	ret = camss_camx_read(mem, cmd.handle, cmd.offset, cmd.size, cmd.length, settings);
 	if (ret)
 		return ret;
-	ret = camx_s5k3m5_hash_settings(settings, cmd.length, to_i2c_client(sd->dev)->addr, digest);
-	if (ret)
-		return ret;
-
-	return s5k3m5_camx_configure(sd, operation, digest);
+	return camx_sensor_hash_settings(settings, cmd.length, addr, out->digest);
 }
 #endif
