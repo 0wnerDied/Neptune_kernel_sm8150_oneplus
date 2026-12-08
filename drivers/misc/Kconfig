@@ -623,6 +623,15 @@ config ONEPLUS_IR_PROXIMITY
 	  through this attribute. Build the control in when using the
 	  Guacamole Android device tree and sensor configuration.
 
+config ONEPLUS_AUDIO_SENSOR
+	tristate "OnePlus 7 Pro ultrasound HAL notifications"
+	depends on ARCH_QCOM || COMPILE_TEST
+	help
+	  Allow the Android audio and sensor HALs to exchange ultrasound
+	  activation and state notifications through their legacy devices.
+	  Enable this option with the OnePlus 7 Pro Android vendor image.
+	  The module is named oneplus-audio-sensor.
+
 config STMVL53L1
 	bool "STMicroelectronics VL53L1 camera ranging sensor"
 	depends on I2C && GPIOLIB && REGULATOR && NET && SYSFS
