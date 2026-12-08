@@ -535,6 +535,14 @@ int imx586_camx_identify(struct v4l2_subdev *sd, u32 reg, u32 expected)
 	return imx586_identify_module(to_imx586(sd));
 }
 
+bool imx586_camx_mode_ready(struct v4l2_subdev *sd)
+{
+	struct imx586 *sensor = to_imx586(sd);
+
+	guard(mutex)(sd->state_lock);
+	return sensor->camx_state >= CAMX_SENSOR_CONFIGURED && !sensor->camx_needs_mode;
+}
+
 int imx586_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config,
 			  const u8 digest[SHA256_DIGEST_SIZE])
 {

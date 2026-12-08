@@ -435,13 +435,11 @@ static int camx_ife_check_source(struct csiphy_device *phy, struct v4l2_subdev *
 		[CAM_ISP_PATTERN_BAYER_BGBGBG] = MEDIA_BUS_FMT_SBGGR10_1X10,
 		[CAM_ISP_PATTERN_BAYER_GBGBGB] = MEDIA_BUS_FMT_SGBRG10_1X10,
 	};
-	struct v4l2_subdev_format format = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
 	bool cphy = port->lane_type == CAM_ISP_LANE_TYPE_CPHY;
 	const struct csiphy_lanes_cfg *lanes;
 	struct media_pad *remote;
 	u32 lane_cfg = 0;
 	unsigned int i;
-	int ret;
 
 	remote = media_pad_remote_pad_first(&phy->pads[MSM_CSIPHY_PAD_SINK]);
 	if (!remote || remote->entity != &sensor->entity || !phy->cfg.csi2)
@@ -456,15 +454,37 @@ static int camx_ife_check_source(struct csiphy_device *phy, struct v4l2_subdev *
 	if (lane_cfg != port->lane_cfg || port->test_pattern >= ARRAY_SIZE(codes))
 		return -EINVAL;
 
-	format.pad = remote->index;
-	ret = v4l2_subdev_call_state_active(sensor, pad, get_fmt, &format);
-	if (ret)
-		return ret;
-	if (format.format.width != port->left_width || format.format.height != port->height ||
-	    format.format.code != codes[port->test_pattern])
+	*frame = (struct v4l2_mbus_framefmt) {
+		.width = port->left_width,
+		.height = port->height,
+		.code = codes[port->test_pattern],
+		.field = V4L2_FIELD_NONE,
+	};
+	return 0;
+}
+
+static int camx_ife_validate_source(const struct camss_camx_ife *ife)
+{
+	struct v4l2_subdev_format format = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
+	const struct v4l2_mbus_framefmt *sink = &ife->phy->fmt[MSM_CSIPHY_PAD_SINK];
+	struct media_pad *source;
+	int ret;
+
+	guard(mutex)(&ife->camss->media_dev.graph_mutex);
+	source = media_pad_remote_pad_first(&ife->phy->pads[MSM_CSIPHY_PAD_SINK]);
+	if (!source || source->entity != &ife->sensor->entity)
+		return -ENOLINK;
+	if (!camss_camx_sensor_mode_ready(ife->camx, ife->session, ife->phy->id))
 		return -EPIPE;
 
-	*frame = format.format;
+	format.pad = source->index;
+	ret = v4l2_subdev_call_state_active(ife->sensor, pad, get_fmt, &format);
+	if (ret)
+		return ret;
+	if (format.format.width != sink->width || format.format.height != sink->height ||
+	    format.format.code != sink->code || format.format.field != sink->field)
+		return -EPIPE;
+
 	return 0;
 }
 
@@ -484,6 +504,9 @@ static int camx_ife_set_formats(struct csiphy_device *phy, struct csid_device *c
 	ret = camss_csiphy_set_format(&phy->subdev, NULL, &fmt);
 	if (ret)
 		return ret;
+	if (fmt.format.width != frame->width || fmt.format.height != frame->height ||
+	    fmt.format.code != frame->code)
+		return -ERANGE;
 	fmt.pad = MSM_CSID_PAD_SINK;
 	fmt.format = phy->fmt[MSM_CSIPHY_PAD_SRC];
 	ret = camss_csid_set_format(&csid->subdev, NULL, &fmt);
@@ -583,7 +606,9 @@ static int camx_ife_pin_route(struct camss_camx_ife *ife, struct csiphy_device *
 	guard(mutex)(&video->lock);
 	guard(mutex)(&video->q_lock);
 	guard(mutex)(&camss->media_dev.graph_mutex);
-	if (vb2_is_busy(&video->vb2_q) || media_pad_pipeline(&video->pad))
+	if (vb2_is_busy(&video->vb2_q) || media_pad_pipeline(&video->pad) ||
+	    media_entity_is_streaming(&phy->subdev.entity) ||
+	    media_entity_is_streaming(&csid->subdev.entity))
 		return -EBUSY;
 	if (!vfe_line_is_camif_raw(line) || !csid->res->has_ipp)
 		return -ENODEV;
@@ -615,7 +640,10 @@ static int camx_ife_pin_route(struct camss_camx_ife *ife, struct csiphy_device *
 	ret = camx_ife_set_formats(phy, csid, line, &frame, &port->data[0]);
 	if (ret)
 		goto restore_formats;
+	/* CamX programs the sensor mode on a separate worker. */
+	phy->camx_reserving = &sensor->entity;
 	ret = __media_pipeline_start(&video->pad, &video->pipe);
+	phy->camx_reserving = NULL;
 	if (ret)
 		goto restore_formats;
 	ife->video = video;
@@ -829,6 +857,9 @@ static int camx_ife_start(struct camss_camx_ife *ife)
 	struct csid_device *csid = &ife->camss->csid[ife->hw_index];
 	int ret;
 
+	ret = camx_ife_validate_source(ife);
+	if (ret)
+		return ret;
 	ret = v4l2_pipeline_pm_get(&video->vdev.entity);
 	if (ret)
 		return ret;
@@ -1138,7 +1169,7 @@ static int camx_ife_acquire_hw(struct camss_camx *camx, struct file *file,
 	phy_id = acquire.in.res_type - CAM_ISP_IFE_IN_RES_PHY_0;
 	if (phy_id >= ife->camss->res->csiphy_num)
 		return -ENODEV;
-	sensor = camss_camx_sensor_for_session(camx, cmd.session_handle, phy_id);
+	sensor = camss_camx_sensor_for_route(camx, cmd.session_handle, phy_id);
 	if (!sensor)
 		return -ENOLINK;
 

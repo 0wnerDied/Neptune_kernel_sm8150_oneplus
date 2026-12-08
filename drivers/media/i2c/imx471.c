@@ -926,6 +926,14 @@ int imx471_camx_identify(struct v4l2_subdev *sd, u32 reg, u32 expected)
 	return imx471_identify_module(to_imx471(sd));
 }
 
+bool imx471_camx_mode_ready(struct v4l2_subdev *sd)
+{
+	struct imx471 *sensor = to_imx471(sd);
+
+	guard(mutex)(sd->state_lock);
+	return sensor->camx_state >= CAMX_SENSOR_CONFIGURED;
+}
+
 int imx471_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config,
 			  const u8 digest[SHA256_DIGEST_SIZE])
 {
