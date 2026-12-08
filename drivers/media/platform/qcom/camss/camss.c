@@ -5653,6 +5653,10 @@ static int camss_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Cannot prepare camera JPEG engines\n");
 
+	ret = camss_camx_fd_prepare(camss);
+	if (ret)
+		return dev_err_probe(dev, ret, "Cannot prepare face detection engine\n");
+
 	ret = camss_camx_flash_prepare(camss);
 	if (ret)
 		return dev_err_probe(dev, ret, "Cannot prepare rear camera LEDs\n");
