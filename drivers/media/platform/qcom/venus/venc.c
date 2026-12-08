@@ -24,6 +24,8 @@
 
 #define NUM_B_FRAMES_MAX	4
 
+static int venc_msm_capture_size(struct venus_inst *inst, u32 *size);
+
 /*
  * Three resons to keep MPLANE formats (despite that the number of planes
  * currently is one):
@@ -323,6 +325,11 @@ static int venc_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 		inst->fmt_out = fmt;
 	else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		inst->fmt_cap = fmt;
+		if (inst->core->msm_vidc) {
+			ret = venc_msm_capture_size(inst, &pixmp->plane_fmt[0].sizeimage);
+			if (ret)
+				return ret;
+		}
 		inst->output_buf_size = pixmp->plane_fmt[0].sizeimage;
 	}
 
@@ -357,6 +364,9 @@ static int venc_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	}
 
 	venc_try_fmt_common(inst, f);
+	if (inst->core->msm_vidc && f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+	    inst->output_buf_size)
+		pixmp->plane_fmt[0].sizeimage = inst->output_buf_size;
 
 	return 0;
 }
@@ -1108,8 +1118,10 @@ static int venc_init_session(struct venus_inst *inst)
 	if (ret)
 		goto deinit;
 
-	ret = venus_helper_set_input_resolution(inst, inst->width,
-						inst->height);
+	if (inst->core->msm_vidc)
+		ret = venus_helper_set_input_resolution(inst, inst->out_width, inst->out_height);
+	else
+		ret = venus_helper_set_input_resolution(inst, inst->width, inst->height);
 	if (ret)
 		goto deinit;
 
@@ -1147,14 +1159,36 @@ static int venc_out_num_buffers(struct venus_inst *inst, unsigned int *num)
 	return 0;
 }
 
+static int venc_msm_capture_size(struct venus_inst *inst, u32 *size)
+{
+	struct hfi_buffer_requirements req;
+	int ret, pm_ret;
+
+	ret = venc_pm_get(inst);
+	if (ret)
+		return ret;
+
+	mutex_lock(&inst->lock);
+	ret = venc_init_session(inst);
+	if (!ret)
+		ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &req);
+	if (!ret && req.size)
+		*size = req.size;
+	mutex_unlock(&inst->lock);
+
+	pm_ret = venc_pm_put(inst, false);
+	return ret ?: pm_ret;
+}
+
 static int venc_queue_setup(struct vb2_queue *q,
 			    unsigned int *num_buffers, unsigned int *num_planes,
 			    unsigned int sizes[], struct device *alloc_devs[])
 {
 	struct venus_inst *inst = vb2_get_drv_priv(q);
 	struct venus_core *core = inst->core;
+	struct hfi_buffer_requirements req;
 	unsigned int num, min = 4;
-	int ret;
+	int ret, pm_ret;
 
 	if (*num_planes) {
 		if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
@@ -1192,14 +1226,8 @@ static int venc_queue_setup(struct vb2_queue *q,
 
 	mutex_lock(&inst->lock);
 	ret = venc_init_session(inst);
-	mutex_unlock(&inst->lock);
-
 	if (ret)
 		goto put_power;
-
-	ret = venc_pm_put(inst, false);
-	if (ret)
-		return ret;
 
 	switch (q->type) {
 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
@@ -1220,12 +1248,21 @@ static int venc_queue_setup(struct vb2_queue *q,
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
 		*num_planes = inst->fmt_cap->num_planes;
+		if (core->msm_vidc) {
+			ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &req);
+			if (ret)
+				break;
+			min = max(min, req.count_actual);
+			min = max(min, hfi_bufreq_get_count_min_host(&req, HFI_VERSION_4XX));
+			if (req.size)
+				inst->output_buf_size = req.size;
+		}
 		*num_buffers = max(*num_buffers, min);
 		inst->num_output_bufs = *num_buffers;
-		sizes[0] = venus_helper_get_framesz(inst->fmt_cap->pixfmt,
-						    inst->width,
-						    inst->height);
-		sizes[0] = max(sizes[0], inst->output_buf_size);
+		sizes[0] = inst->output_buf_size;
+		if (!core->msm_vidc || !sizes[0])
+			sizes[0] = max(sizes[0], venus_helper_get_framesz(inst->fmt_cap->pixfmt,
+									inst->width, inst->height));
 		inst->output_buf_size = sizes[0];
 		break;
 	default:
@@ -1233,10 +1270,10 @@ static int venc_queue_setup(struct vb2_queue *q,
 		break;
 	}
 
-	return ret;
 put_power:
-	venc_pm_put(inst, false);
-	return ret;
+	mutex_unlock(&inst->lock);
+	pm_ret = venc_pm_put(inst, false);
+	return ret ?: pm_ret;
 }
 
 static int venc_buf_init(struct vb2_buffer *vb)
