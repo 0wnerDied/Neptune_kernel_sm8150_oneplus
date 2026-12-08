@@ -13,6 +13,7 @@
 #define __LINUX_POWER_SUPPLY_H__
 
 #include <linux/device.h>
+#include <linux/klist.h>
 #include <linux/workqueue.h>
 #include <linux/leds.h>
 #include <linux/rwsem.h>
@@ -179,6 +180,7 @@ enum power_supply_property {
 	POWER_SUPPLY_PROP_TIME_TO_FULL_AVG,
 	POWER_SUPPLY_PROP_TYPE, /* use power_supply.type instead */
 	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_PD_ACTIVE,
 	POWER_SUPPLY_PROP_SCOPE,
 	POWER_SUPPLY_PROP_PRECHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
@@ -226,6 +228,12 @@ enum power_supply_usb_type {
 	POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID,	/* Apple Charging Method */
 };
 
+enum power_supply_pd_active {
+	POWER_SUPPLY_PD_INACTIVE = 0,
+	POWER_SUPPLY_PD_ACTIVE,
+	POWER_SUPPLY_PD_PPS_ACTIVE,
+};
+
 enum power_supply_charge_behaviour {
 	POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO = 0,
 	POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE,
@@ -259,6 +267,7 @@ struct power_supply_config {
 	size_t num_supplicants;
 
 	bool no_wakeup_source;
+	bool internal;
 };
 
 /* Description of power supply */
@@ -355,6 +364,8 @@ struct power_supply {
 	bool update_groups;
 	bool initialized;
 	bool removing;
+	bool internal;
+	struct klist_node internal_node;
 	atomic_t use_cnt;
 	struct power_supply_battery_info *battery_info;
 	/*
