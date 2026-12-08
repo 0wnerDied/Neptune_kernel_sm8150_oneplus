@@ -84,6 +84,12 @@ properties:
       - const: receiver-re25
       - const: speaker-re25
 
+  receiver-bob-supply:
+    description: PM8150L BOB supply for the Guacamole receiver path
+
+  receiver-ldo-supply:
+    description: PM8150L LDO10 supply for the Guacamole receiver path
+
 patternProperties:
   ".*-dai-link$":
     description:
@@ -165,6 +171,8 @@ required:
 dependencies:
   nvmem-cells: [nvmem-cell-names]
   nvmem-cell-names: [nvmem-cells]
+  receiver-bob-supply: [receiver-ldo-supply]
+  receiver-ldo-supply: [receiver-bob-supply]
 
 allOf:
   - if:
@@ -177,6 +185,8 @@ allOf:
       properties:
         nvmem-cells: false
         nvmem-cell-names: false
+        receiver-bob-supply: false
+        receiver-ldo-supply: false
     else:
       properties:
         pinctrl-names:
