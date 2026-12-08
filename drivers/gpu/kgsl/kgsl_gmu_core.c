@@ -18,56 +18,14 @@
 #include "kgsl_sync.h"
 #include "kgsl_trace.h"
 
-static const struct of_device_id gmu_match_table[] = {
-	{ .compatible = "qcom,gpu-gmu", .data = &a6xx_gmu_driver },
-	{ .compatible = "qcom,gpu-rgmu", .data = &a6xx_rgmu_driver },
-	{ .compatible = "qcom,gen7-gmu", .data = &gen7_gmu_driver },
-	{ .compatible = "qcom,gen8-gmu", .data = &gen8_gmu_driver },
-	{ .compatible = "qcom,adreno-gmu-623.0", .data = &a6xx_gmu_driver },
-	{ .compatible = "qcom,adreno-gmu-640.1", .data = &a6xx_gmu_driver },
-	{ .compatible = "qcom,adreno-gmu-663.0", .data = &a6xx_gmu_driver },
-	{ .compatible = "qcom,adreno-gmu-635.0", .data = &a6xx_gmu_driver },
-	{ .compatible = "qcom,adreno-rgmu", .data = &a6xx_rgmu_driver },
-	{ .compatible = "qcom,adreno-gmu-x185.1", .data = &gen7_gmu_driver },
-	{ .compatible = "qcom,adreno-gmu-x145.0", .data = &gen7_gmu_driver },
-	{ .compatible = "qcom,adreno-gmu-x285.1", .data = &gen8_gmu_driver },
-	{ .compatible = "qcom,adreno-gmu-x285.0", .data = &gen8_gmu_driver },
-	{ .compatible = "qcom,adreno-gmu-x290.1", .data = &gen8_gmu_driver },
-	{ .compatible = "qcom,adreno-gmu-722.0", .data = &gen7_gmu_driver },
-	{ .compatible = "qcom,adreno-gmu-753.1", .data = &gen7_gmu_driver },
-	{ .compatible = "qcom,adreno-gmu-830.1", .data = &gen8_gmu_driver },
-	{ .compatible = "qcom,adreno-gmu-840.1", .data = &gen8_gmu_driver },
-	{ .compatible = "qcom,adreno-gmu-845.0", .data = &gen8_gmu_driver },
-	{ .compatible = "qcom,adreno-gmu-850.1", .data = &gen8_gmu_driver },
-	{},
-};
-
-void __init gmu_core_register(void)
+int __init gmu_core_register(void)
 {
-	const struct of_device_id *match;
-	struct device_node *node;
-
-	node = of_find_matching_node_and_match(NULL, gmu_match_table,
-		&match);
-	if (!node)
-		return;
-
-	platform_driver_register((struct platform_driver *) match->data);
-	of_node_put(node);
+	return platform_driver_register(&a6xx_gmu_driver);
 }
 
 void gmu_core_unregister(void)
 {
-	const struct of_device_id *match;
-	struct device_node *node;
-
-	node = of_find_matching_node_and_match(NULL, gmu_match_table,
-		&match);
-	if (!node)
-		return;
-
-	platform_driver_unregister((struct platform_driver *) match->data);
-	of_node_put(node);
+	platform_driver_unregister(&a6xx_gmu_driver);
 }
 
 bool gmu_core_isenabled(struct kgsl_device *device)

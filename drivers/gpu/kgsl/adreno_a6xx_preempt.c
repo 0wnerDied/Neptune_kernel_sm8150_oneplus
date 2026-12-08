@@ -33,7 +33,7 @@ static void _update_wptr(struct adreno_device *adreno_dev, bool reset_timer,
 		 */
 		if (rb->skip_inline_wptr) {
 
-			ret = a6xx_fenced_write(adreno_dev,
+			ret = kgsl_a6xx_fenced_write(adreno_dev,
 				A6XX_CP_RB_WPTR, rb->wptr,
 				FENCE_STATUS_WRITEDROPPED0_MASK);
 
@@ -322,7 +322,7 @@ void a6xx_preemption_trigger(struct adreno_device *adreno_dev, bool atomic)
 	 * Fenced writes on this path will make sure the GPU is woken up
 	 * in case it was power collapsed by the GMU.
 	 */
-	if (a6xx_fenced_write(adreno_dev,
+	if (kgsl_a6xx_fenced_write(adreno_dev,
 		A6XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR_LO,
 		lower_32_bits(next->preemption_desc->gpuaddr),
 		FENCE_STATUS_WRITEDROPPED1_MASK))
@@ -340,33 +340,33 @@ void a6xx_preemption_trigger(struct adreno_device *adreno_dev, bool atomic)
 	if (!atomic && gmu_core_dev_wait_for_active_transition(device))
 		goto err;
 
-	if (a6xx_fenced_write(adreno_dev,
+	if (kgsl_a6xx_fenced_write(adreno_dev,
 		A6XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR_HI,
 		upper_32_bits(next->preemption_desc->gpuaddr),
 		FENCE_STATUS_WRITEDROPPED1_MASK))
 		goto err;
 
 	if (kgsl_mmu_is_secured(&device->mmu)) {
-		if (a6xx_fenced_write(adreno_dev,
+		if (kgsl_a6xx_fenced_write(adreno_dev,
 			A6XX_CP_CONTEXT_SWITCH_PRIV_SECURE_RESTORE_ADDR_LO,
 			lower_32_bits(next->secure_preemption_desc->gpuaddr),
 			FENCE_STATUS_WRITEDROPPED1_MASK))
 			goto err;
 
-		if (a6xx_fenced_write(adreno_dev,
+		if (kgsl_a6xx_fenced_write(adreno_dev,
 			A6XX_CP_CONTEXT_SWITCH_PRIV_SECURE_RESTORE_ADDR_HI,
 			upper_32_bits(next->secure_preemption_desc->gpuaddr),
 			FENCE_STATUS_WRITEDROPPED1_MASK))
 			goto err;
 	}
 
-	if (a6xx_fenced_write(adreno_dev,
+	if (kgsl_a6xx_fenced_write(adreno_dev,
 		A6XX_CP_CONTEXT_SWITCH_NON_PRIV_RESTORE_ADDR_LO,
 		lower_32_bits(gpuaddr),
 		FENCE_STATUS_WRITEDROPPED1_MASK))
 		goto err;
 
-	if (a6xx_fenced_write(adreno_dev,
+	if (kgsl_a6xx_fenced_write(adreno_dev,
 		A6XX_CP_CONTEXT_SWITCH_NON_PRIV_RESTORE_ADDR_HI,
 		upper_32_bits(gpuaddr),
 		FENCE_STATUS_WRITEDROPPED1_MASK))
@@ -394,7 +394,7 @@ void a6xx_preemption_trigger(struct adreno_device *adreno_dev, bool atomic)
 	adreno_set_preempt_state(adreno_dev, ADRENO_PREEMPT_TRIGGERED);
 
 	/* Trigger the preemption */
-	if (a6xx_fenced_write(adreno_dev, A6XX_CP_CONTEXT_SWITCH_CNTL, cntl,
+	if (kgsl_a6xx_fenced_write(adreno_dev, A6XX_CP_CONTEXT_SWITCH_CNTL, cntl,
 					FENCE_STATUS_WRITEDROPPED1_MASK)) {
 		adreno_dev->next_rb = NULL;
 		kgsl_delete_timer(&adreno_dev->preempt.timer);

@@ -1700,7 +1700,7 @@ void a6xx_snapshot(struct adreno_device *adreno_dev,
 					ARRAY_SIZE(a6xx_gmu_wrapper_registers) / 2);
 	}
 
-	sptprac_on = a6xx_gmu_sptprac_is_on(adreno_dev);
+	sptprac_on = kgsl_a6xx_gmu_sptprac_is_on(adreno_dev);
 
 	if (!adreno_gx_is_on(adreno_dev))
 		return;

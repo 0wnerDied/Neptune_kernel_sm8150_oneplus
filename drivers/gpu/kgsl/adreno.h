@@ -2113,7 +2113,7 @@ int adreno_request_firmware(const struct firmware **fw,
 int adreno_get_firmware(struct adreno_device *adreno_dev,
 		const char *fwfile, struct adreno_firmware *firmware, bool log_error);
 /**
- * adreno_zap_shader_load - Helper function for loading the zap shader
+ * kgsl_adreno_zap_shader_load - Helper function for loading the zap shader
  * adreno_dev: A handle to an Adreno GPU device
  * name: Name of the zap shader to load
  *
@@ -2121,7 +2121,7 @@ int adreno_get_firmware(struct adreno_device *adreno_dev,
  *
  * Return: 0 on success or negative on failure.
  */
-int adreno_zap_shader_load(struct adreno_device *adreno_dev,
+int kgsl_adreno_zap_shader_load(struct adreno_device *adreno_dev,
 		const char *name);
 
 /**
