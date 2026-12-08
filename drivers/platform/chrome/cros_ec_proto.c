@@ -214,7 +214,7 @@ retry:
 	ret = cros_ec_xfer_command(ec_dev, msg);
 
 	if (msg->result == EC_RES_IN_PROGRESS)
-		return cros_ec_wait_until_complete(ec_dev, msg);
+		ret = cros_ec_wait_until_complete(ec_dev, msg);
 
 	if (ret == -EAGAIN && retry_count--) {
 		usleep_range(10000, 11000);
