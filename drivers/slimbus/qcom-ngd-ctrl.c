@@ -90,6 +90,7 @@
 #define SLIM_RX_MSGQ_TIMEOUT_VAL	0x10000
 
 #define NGD_STREAM_CLIENT_ADDR		GENMASK(4, 0)
+#define NGD_STREAM_DATA_FORMAT		GENMASK(7, 5)
 #define NGD_STREAM_CONTROL		GENMASK(7, 6)
 #define NGD_STREAM_CONTROL_REMOVE	2
 
@@ -1114,7 +1115,8 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 	if (coef < 0)
 		return coef;
 
-	wbuf[num++] = FIELD_PREP(NGD_STREAM_CLIENT_ADDR, sdev->laddr);
+	wbuf[num++] = FIELD_PREP(NGD_STREAM_CLIENT_ADDR, sdev->laddr) |
+		      FIELD_PREP(NGD_STREAM_DATA_FORMAT, port->ch.data_fmt);
 	wbuf[num++] = (rt->bps >> 2) | (port->ch.aux_fmt << 6) |
 		      (coef ? BIT(5) : 0);
 	wbuf[num++] = (exp << 4) | rt->prot;

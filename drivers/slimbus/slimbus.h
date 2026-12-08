@@ -229,21 +229,6 @@ enum slim_channel_state {
 };
 
 /**
- * enum slim_ch_data_fmt: SLIMbus channel data Type identifiers according to
- *	Table 60 of SLIMbus Spec 1.01.01
- * @SLIM_CH_DATA_FMT_NOT_DEFINED: Undefined
- * @SLIM_CH_DATA_FMT_LPCM_AUDIO: LPCM audio
- * @SLIM_CH_DATA_FMT_IEC61937_COMP_AUDIO: IEC61937 Compressed audio
- * @SLIM_CH_DATA_FMT_PACKED_PDM_AUDIO: Packed PDM audio
- */
-enum slim_ch_data_fmt {
-	SLIM_CH_DATA_FMT_NOT_DEFINED = 0,
-	SLIM_CH_DATA_FMT_LPCM_AUDIO = 1,
-	SLIM_CH_DATA_FMT_IEC61937_COMP_AUDIO = 2,
-	SLIM_CH_DATA_FMT_PACKED_PDM_AUDIO = 3,
-};
-
-/**
  * enum slim_ch_aux_bit_fmt: SLIMbus channel Aux Field format IDs according to
  *	Table 63 of SLIMbus Spec 2.0
  * @SLIM_CH_AUX_FMT_NOT_APPLICABLE: Undefined
