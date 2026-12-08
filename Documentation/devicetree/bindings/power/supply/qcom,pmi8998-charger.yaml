@@ -60,6 +60,10 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: External battery fuel gauge providing SMB5 battery telemetry.
 
+  qcom,usb-data-controller:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: USB gadget controller attached to the SMB5 USB input port.
+
   power-supplies:
     maxItems: 1
     description: USB Type-C power supply reporting PD status for SMB5.

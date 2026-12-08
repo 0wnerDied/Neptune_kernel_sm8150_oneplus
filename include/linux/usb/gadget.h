@@ -948,6 +948,17 @@ static inline void usb_gadget_unmap_request(struct usb_gadget *gadget,
 extern void usb_gadget_set_state(struct usb_gadget *gadget,
 		enum usb_device_state state);
 
+#if IS_REACHABLE(CONFIG_USB_GADGET)
+int usb_gadget_get_state_by_fwnode(const struct fwnode_handle *controller,
+				  enum usb_device_state *state);
+#else
+static inline int usb_gadget_get_state_by_fwnode(const struct fwnode_handle *controller,
+						enum usb_device_state *state)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
 /*-------------------------------------------------------------------------*/
 
 /* utility to tell udc core that the bus reset occurs */

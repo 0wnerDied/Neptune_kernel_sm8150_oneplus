@@ -15,6 +15,7 @@
 #include <linux/idr.h>
 #include <linux/err.h>
 #include <linux/dma-mapping.h>
+#include <linux/property.h>
 #include <linux/sched/task_stack.h>
 #include <linux/workqueue.h>
 
@@ -1138,6 +1139,50 @@ void usb_gadget_set_state(struct usb_gadget *gadget,
 	trace_usb_gadget_set_state(gadget, 0);
 }
 EXPORT_SYMBOL_GPL(usb_gadget_set_state);
+
+/**
+ * usb_gadget_get_state_by_fwnode() - read the state of a specific UDC
+ * @controller: firmware node of the gadget's controller device
+ * @state: current USB protocol state, or USB_STATE_NOTATTACHED with pull-up off
+ *
+ * Context: May sleep.
+ * Return: 0 when the controller has a registered UDC, or a negative error.
+ */
+int usb_gadget_get_state_by_fwnode(const struct fwnode_handle *controller,
+				  enum usb_device_state *state)
+{
+	struct usb_gadget *gadget = NULL;
+	struct usb_udc *udc;
+	unsigned long flags;
+	int ret = -ENODEV;
+
+	if (!controller)
+		return -EINVAL;
+
+	scoped_guard(mutex, &udc_lock) {
+		list_for_each_entry(udc, &udc_list, list) {
+			if (dev_fwnode(udc->dev.parent) != controller)
+				continue;
+
+			gadget = usb_get_gadget(udc->gadget);
+			break;
+		}
+	}
+	if (!gadget)
+		return -ENODEV;
+
+	scoped_guard(mutex, &gadget->udc->connect_lock) {
+		spin_lock_irqsave(&gadget->state_lock, flags);
+		if (!gadget->teardown) {
+			*state = gadget->connected ? gadget->state : USB_STATE_NOTATTACHED;
+			ret = 0;
+		}
+		spin_unlock_irqrestore(&gadget->state_lock, flags);
+	}
+	usb_put_gadget(gadget);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(usb_gadget_get_state_by_fwnode);
 
 /* ------------------------------------------------------------------------- */
 

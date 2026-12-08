@@ -20,8 +20,10 @@
 #include <linux/pm_wakeirq.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/types.h>
+#include <linux/usb/gadget.h>
 #include <linux/workqueue.h>
 
 /* clang-format off */
@@ -417,6 +419,7 @@ struct smb_match_data {
  * @batt_psy:		SMB5 battery power supply
  * @fuel_gauge:		External battery fuel gauge
  * @battery_nb:		Notifier forwarding gauge and USB changes
+ * @data_controller:	USB controller attached to the same physical port
  */
 struct smb_chip {
 	struct device *dev;
@@ -439,7 +442,45 @@ struct smb_chip {
 	struct power_supply *batt_psy;
 	struct power_supply *fuel_gauge;
 	struct notifier_block battery_nb;
+	struct fwnode_handle *data_controller;
 };
+
+static DEFINE_MUTEX(smb5_boot_lock);
+static struct smb_chip *smb5_boot_chip;
+static int smb5_boot_complete;
+
+static int smb5_set_boot_complete(const char *value, const struct kernel_param *param)
+{
+	int complete, ret;
+
+	if (!of_machine_is_compatible("oneplus,guacamole"))
+		return -EOPNOTSUPP;
+
+	ret = kstrtoint(value, 10, &complete);
+	if (ret)
+		return ret;
+	if (complete != 0 && complete != 1)
+		return -EINVAL;
+
+	guard(mutex)(&smb5_boot_lock);
+	*(int *)param->arg = complete;
+	if (complete && smb5_boot_chip)
+		power_supply_changed(smb5_boot_chip->chg_psy);
+	return 0;
+}
+
+static const struct kernel_param_ops smb5_boot_ops = {
+	.set = smb5_set_boot_complete,
+	.get = param_get_int,
+};
+
+#ifdef MODULE
+module_param_cb(sys_boot_complete, &smb5_boot_ops, &smb5_boot_complete, 0644);
+#else
+/* Ice init writes the parameter under the original built-in module name. */
+__module_param_call("smb5_lib.", sys_boot_complete, &smb5_boot_ops,
+		    &smb5_boot_complete, 0644, -1, 0);
+#endif
 
 static enum power_supply_property smb_properties[] = {
 	POWER_SUPPLY_PROP_MANUFACTURER,
@@ -1062,6 +1103,7 @@ static enum power_supply_property smb5_usb_properties[] = {
 
 static int smb5_get_usb_type(struct smb_chip *chip, int *val)
 {
+	enum usb_device_state state;
 	unsigned int stat;
 	int present, ret;
 
@@ -1086,6 +1128,11 @@ static int smb5_get_usb_type(struct smb_chip *chip, int *val)
 	case FLOAT_CHARGER_BIT:
 	case DCP_CHARGER_BIT | QC_2P0_BIT:
 	case DCP_CHARGER_BIT | QC_3P0_BIT:
+		/* A host has already started enumeration on this physical port. */
+		if (chip->data_controller &&
+		    !usb_gadget_get_state_by_fwnode(chip->data_controller, &state) &&
+		    state >= USB_STATE_DEFAULT)
+			break;
 		*val = POWER_SUPPLY_USB_TYPE_DCP;
 		break;
 	}
@@ -1151,6 +1198,54 @@ static const struct power_supply_ext smb5_pd_extension = {
 static void smb5_unregister_pd_extension(void *data)
 {
 	power_supply_unregister_extension(data, &smb5_pd_extension);
+}
+
+static void smb5_unregister_boot_provider(void *data)
+{
+	struct smb_chip *chip = data;
+
+	guard(mutex)(&smb5_boot_lock);
+	if (smb5_boot_chip == chip)
+		smb5_boot_chip = NULL;
+}
+
+static void smb5_put_data_controller(void *data)
+{
+	fwnode_handle_put(data);
+}
+
+static int smb5_find_data_controller(struct smb_chip *chip)
+{
+	struct fwnode_handle *controller;
+
+	if (!device_property_present(chip->dev, "qcom,usb-data-controller"))
+		return 0;
+	controller = fwnode_find_reference(dev_fwnode(chip->dev),
+					   "qcom,usb-data-controller", 0);
+	if (IS_ERR(controller))
+		return PTR_ERR(controller);
+	chip->data_controller = controller;
+	return devm_add_action_or_reset(chip->dev, smb5_put_data_controller, controller);
+}
+
+static int smb5_register_boot_provider(struct smb_chip *chip)
+{
+	int ret;
+
+	if (!chip->data_controller || !of_machine_is_compatible("oneplus,guacamole"))
+		return 0;
+
+	ret = devm_add_action_or_reset(chip->dev, smb5_unregister_boot_provider, chip);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&smb5_boot_lock);
+	if (smb5_boot_chip)
+		return -EBUSY;
+	smb5_boot_chip = chip;
+	if (smb5_boot_complete)
+		power_supply_changed(chip->chg_psy);
+	return 0;
 }
 
 static const enum power_supply_property smb5_battery_properties[] = {
@@ -1351,6 +1446,10 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 	struct power_supply *pd_supply = NULL;
 	int ret;
 
+	ret = smb5_find_data_controller(chip);
+	if (ret)
+		return ret;
+
 	if (device_property_present(chip->dev, "power-supplies")) {
 		pd_supply = devm_power_supply_get_by_reference(chip->dev,
 							       "power-supplies");
@@ -1407,7 +1506,10 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 	if (ret)
 		return ret;
 
-	return devm_pm_set_wake_irq(chip->dev, chip->cable_irq);
+	ret = devm_pm_set_wake_irq(chip->dev, chip->cable_irq);
+	if (ret)
+		return ret;
+	return smb5_register_boot_provider(chip);
 }
 
 static int smb_probe(struct platform_device *pdev)
