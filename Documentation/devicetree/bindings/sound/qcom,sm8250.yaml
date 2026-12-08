@@ -74,6 +74,16 @@ properties:
     $ref: /schemas/types.yaml#/definitions/string
     description: User visible long sound card name
 
+  nvmem-cells:
+    items:
+      - description: Calibrated resistance of the receiver amplifier at address 0x34
+      - description: Calibrated resistance of the speaker amplifier at address 0x35
+
+  nvmem-cell-names:
+    items:
+      - const: receiver-re25
+      - const: speaker-re25
+
 patternProperties:
   ".*-dai-link$":
     description:
@@ -151,6 +161,22 @@ patternProperties:
 required:
   - compatible
   - model
+
+dependencies:
+  nvmem-cells: [nvmem-cell-names]
+  nvmem-cell-names: [nvmem-cells]
+
+allOf:
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              const: oneplus,guacamole-sndcard
+    then:
+      properties:
+        nvmem-cells: false
+        nvmem-cell-names: false
 
 additionalProperties: false
 
