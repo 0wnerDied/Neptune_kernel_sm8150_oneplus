@@ -13,6 +13,15 @@ config DMABUF_HEAPS_SYSTEM_CC_SHARED
 	  allows allocating shared (decrypted) memory for confidential computing
 	  (CoCo) VMs.
 
+config DMABUF_HEAPS_QCOM_ION
+	bool "Qualcomm ION system heap compatibility"
+	depends on ARCH_QCOM && DMABUF_HEAPS_SYSTEM=y
+	help
+	  Expose the cached and uncached system heap through the Qualcomm ION
+	  v2 interface at /dev/ion. This serves clients built against the
+	  legacy allocator. Protected and physically contiguous allocations
+	  require their respective platform drivers.
+
 config DMABUF_HEAPS_CMA
 	tristate "DMA-BUF CMA Heap"
 	depends on DMABUF_HEAPS && DMA_CMA
