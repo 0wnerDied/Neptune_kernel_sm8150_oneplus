@@ -5,8 +5,6 @@
 #include <linux/qcom-cam-req-mgr.h>
 #include <linux/types.h>
 
-#define CAM_ACQUIRE_DEV		0x102
-#define CAM_RELEASE_DEV		0x106
 #define CAM_SENSOR_PROBE_CMD	0x10a
 
 struct cam_sensor_query_cap {
@@ -29,11 +27,6 @@ struct cam_sensor_acquire_dev {
 	__u32 handle_type;
 	__u32 reserved;
 	__u64 info_handle;
-};
-
-struct cam_release_dev_cmd {
-	__s32 session_handle;
-	__s32 dev_handle;
 };
 
 #endif

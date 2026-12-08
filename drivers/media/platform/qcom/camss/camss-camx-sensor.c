@@ -375,6 +375,8 @@ static void camx_sensor_drop_lease(struct camss_camx_sensor *sensor)
 	if (!sensor->lease)
 		return;
 
+	if (camx->ife.sensor == sensor->sd)
+		camss_camx_ife_release_route(camx);
 	sensor->type->release(sensor->sd);
 	camss_camx_handle_drop(camx->owner, sensor->lease->device);
 	sensor->lease = NULL;
@@ -403,6 +405,23 @@ bool camss_camx_sensor_session_busy(struct camss_camx *camx, s32 session_handle)
 	}
 
 	return false;
+}
+
+struct v4l2_subdev *camss_camx_sensor_for_session(struct camss_camx *camx,
+						  s32 session_handle, u8 phy)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&camx->lock);
+	for (i = 0; i < ARRAY_SIZE(camx->sensors); i++) {
+		struct camss_camx_sensor *sensor = camx->sensors[i];
+
+		if (sensor && sensor->type->phy == phy && sensor->lease &&
+		    sensor->lease->session == session_handle)
+			return sensor->sd;
+	}
+
+	return NULL;
 }
 
 static int camx_sensor_release(struct camss_camx_sensor *sensor,
@@ -533,7 +552,6 @@ static int camx_sensor_register(struct camss_camx *camx, struct v4l2_subdev *sd,
 {
 	struct camss_camx_sensor *sensor;
 	struct video_device *video;
-	struct media_link *link;
 	int ret;
 
 	guard(mutex)(&camx->lock);
@@ -555,44 +573,15 @@ static int camx_sensor_register(struct camss_camx *camx, struct v4l2_subdev *sd,
 	sensor->type = &camx_sensor_types[slot];
 	strscpy(video->name, sd->name);
 	video->dev_parent = sd->dev;
-	video->v4l2_dev = &camx->v4l2;
 	video->fops = &camx_sensor_fops;
 	video->release = camx_sensor_free;
 	video_set_drvdata(video, sensor);
-	ret = video_register_device(video, VFL_TYPE_SUBDEV, -1);
-	if (ret) {
-		camx_sensor_free(video);
-		return ret;
-	}
-
-	if (!video->intf_devnode) {
-		ret = -ENOMEM;
-		goto unregister_video;
-	}
-	video->entity.name = video_device_node_name(video);
-	video->entity.function = CAMX_SENSOR_ENTITY;
-	video->entity.info.dev.major = VIDEO_MAJOR;
-	video->entity.info.dev.minor = video->minor;
-	ret = media_device_register_entity(&camx->media, &video->entity);
+	ret = camss_camx_register_devnode(camx, video, CAMX_SENSOR_ENTITY);
 	if (ret)
-		goto unregister_video;
-
-	link = media_create_intf_link(&video->entity, &video->intf_devnode->intf,
-				      MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
-	if (!link) {
-		ret = -ENOMEM;
-		goto unregister_entity;
-	}
+		return ret;
 	camx->sensors[slot] = sensor;
 
 	return 0;
-
-unregister_entity:
-	media_device_unregister_entity(&video->entity);
-unregister_video:
-	video_unregister_device(video);
-
-	return ret;
 }
 
 void camss_camx_bind_sensor(struct camss *camss, struct v4l2_subdev *sd, u8 phy)

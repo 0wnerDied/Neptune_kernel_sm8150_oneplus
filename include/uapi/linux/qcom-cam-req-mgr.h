@@ -23,6 +23,8 @@ struct cam_control {
 	_IOWR('V', BASE_VIDIOC_PRIVATE, struct cam_control)
 
 #define CAM_QUERY_CAP			0x101
+#define CAM_ACQUIRE_DEV			0x102
+#define CAM_RELEASE_DEV			0x106
 #define CAM_REQ_MGR_CREATE_SESSION	0x10b
 #define CAM_REQ_MGR_DESTROY_SESSION	0x10c
 #define CAM_REQ_MGR_ALLOC_BUF		0x112
@@ -100,6 +102,11 @@ struct cam_isp_query_cap_cmd {
 struct cam_req_mgr_session_info {
 	__s32 session_hdl;
 	__s32 reserved;
+};
+
+struct cam_release_dev_cmd {
+	__s32 session_handle;
+	__s32 dev_handle;
 };
 
 struct cam_mem_alloc_out_params {
