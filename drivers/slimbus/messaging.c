@@ -124,16 +124,20 @@ int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 		 txn->mc <= SLIM_MSG_MC_RECONFIGURE_NOW))
 		clk_pause_msg = true;
 
+	/* Initialize tid to invalid value */
+	txn->tid = 0;
 	if (!clk_pause_msg) {
-		ret = pm_runtime_get_sync(ctrl->dev);
+		ret = pm_runtime_resume_and_get(ctrl->dev);
+		if (ret < 0)
+			return ret;
+
 		if (ctrl->sched.clk_state != SLIM_CLK_ACTIVE) {
+			ret = -EAGAIN;
 			dev_err(ctrl->dev, "ctrl wrong state:%d, ret:%d\n",
 				ctrl->sched.clk_state, ret);
 			goto slim_xfer_err;
 		}
 	}
-	/* Initialize tid to invalid value */
-	txn->tid = 0;
 	need_tid = slim_tid_txn(txn->mt, txn->mc);
 
 	if (need_tid) {
