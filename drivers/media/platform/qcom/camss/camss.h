@@ -165,6 +165,7 @@ struct camss {
 	struct camss_camx *camx;
 	struct camss_camx_flash *flash;
 	struct camss_icp *icp;
+	struct camss_jpeg *jpeg;
 #endif
 };
 
@@ -210,10 +211,12 @@ void camss_reg_update(struct camss *camss, int hw_id,
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
 int camss_camx_icp_prepare(struct camss *camss);
+int camss_camx_jpeg_prepare(struct camss *camss);
 void camss_camx_register(struct camss *camss);
 void camss_camx_unregister(struct camss *camss);
 #else
 static inline int camss_camx_icp_prepare(struct camss *camss) { return 0; }
+static inline int camss_camx_jpeg_prepare(struct camss *camss) { return 0; }
 static inline void camss_camx_register(struct camss *camss) { }
 static inline void camss_camx_unregister(struct camss *camss) { }
 #endif

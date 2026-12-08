@@ -654,11 +654,12 @@ static int camss_camx_open(struct file *file)
 {
 	struct video_device *video = video_devdata(file);
 	struct camss_camx *camx = video_get_drvdata(video);
-	struct cam_crm_context contexts[] = {
+	struct cam_crm_context contexts[3] = {
 		{ .dev = video->dev_parent, .token = CAM_CRM_DMA_TOKEN },
-		{ .token = CAM_CRM_ICP_DMA_TOKEN },
 	};
 	struct camss_camx_file *ctx;
+	struct device *dma_dev;
+	unsigned int count = 1;
 	int ret;
 
 	mutex_lock(&camx->lock);
@@ -677,9 +678,22 @@ static int camss_camx_open(struct file *file)
 		goto unlock;
 	}
 
-	contexts[1].dev = camss_camx_icp_dma_dev(camx);
-	contexts[1].shared = camss_icp_shared_pool(camx->icp.hw);
-	ctx->mem = cam_crm_mem_open(contexts, contexts[1].dev ? 2 : 1);
+	dma_dev = camss_camx_icp_dma_dev(camx);
+	if (dma_dev)
+		contexts[count++] = (struct cam_crm_context) {
+			.dev = dma_dev,
+			.shared = camss_icp_shared_pool(camx->icp.hw),
+			.token = CAM_CRM_ICP_DMA_TOKEN,
+		};
+
+	dma_dev = camss_camx_jpeg_dma_dev(camx);
+	if (dma_dev)
+		contexts[count++] = (struct cam_crm_context) {
+			.dev = dma_dev,
+			.token = CAM_CRM_JPEG_DMA_TOKEN,
+		};
+
+	ctx->mem = cam_crm_mem_open(contexts, count);
 	if (IS_ERR(ctx->mem)) {
 		ret = PTR_ERR(ctx->mem);
 		if (ret == -EPROBE_DEFER)
@@ -713,6 +727,7 @@ static int camss_camx_release(struct file *file)
 	mutex_lock(&camx->lock);
 	camss_camx_ife_release(camx);
 	camss_camx_icp_release(camx);
+	camss_camx_jpeg_release(camx);
 	camss_camx_flash_release(camx);
 	camss_camx_ois_release(camx);
 	camss_camx_actuators_release(camx);
@@ -958,9 +973,13 @@ static int camss_camx_init(struct camss *camss)
 	if (ret)
 		goto unregister_csiphy;
 
-	ret = camss_camx_flash_register(camss, camx);
+	ret = camss_camx_jpeg_register(camss, camx);
 	if (ret)
 		goto unregister_icp;
+
+	ret = camss_camx_flash_register(camss, camx);
+	if (ret)
+		goto unregister_jpeg;
 
 	camx->video = video;
 	mutex_lock(&camx->lock);
@@ -977,6 +996,8 @@ static int camss_camx_init(struct camss *camss)
 	}
 
 	camss_camx_flash_unregister(camx);
+unregister_jpeg:
+	camss_camx_jpeg_unregister(camx);
 unregister_icp:
 	camss_camx_icp_unregister(camx);
 unregister_csiphy:
@@ -1021,6 +1042,7 @@ void camss_camx_unregister(struct camss *camss)
 	camss_camx_ife_release(camx);
 	camss_camx_csiphy_release_all(camx);
 	camss_camx_icp_release(camx);
+	camss_camx_jpeg_release(camx);
 	if (camx->owner) {
 		cam_crm_mem_close(camx->owner->mem);
 		camx->owner->mem = NULL;
@@ -1029,6 +1051,7 @@ void camss_camx_unregister(struct camss *camss)
 
 	camss_camx_ife_flush_work(camx);
 	camss_camx_flash_unregister(camx);
+	camss_camx_jpeg_unregister(camx);
 	camss_camx_icp_unregister(camx);
 	camss_camx_csiphy_unregister(camx);
 	media_device_unregister(&camx->media);
