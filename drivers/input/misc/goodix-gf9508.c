@@ -5,6 +5,7 @@
  * Copyright (C) 2016, 2017 Goodix
  */
 
+#include <drm/drm_panel.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/gpio/consumer.h>
@@ -36,6 +37,8 @@
 
 #define GF_NETLINK_PROTOCOL	25
 #define GF_NETLINK_IRQ		1
+#define GF_NETLINK_FB_BLACK	2
+#define GF_NETLINK_FB_UNBLACK	3
 #define GF_NETLINK_PAYLOAD_LEN	32
 #define GF_WAKEUP_MS		500
 
@@ -45,11 +48,13 @@ struct gf9508 {
 	struct miscdevice miscdev;
 	struct gpio_desc *enable;
 	struct gpio_desc *reset;
-	struct mutex lock; /* Serialize power, reset and IRQ state changes. */
+	struct mutex lock; /* Serialize power, panel, reset and IRQ state. */
 	int irq;
 	bool powered;
 	bool irq_enabled;
 	bool removed;
+	bool screen_on;
+	struct drm_panel_follower panel_follower;
 
 	struct sock *sock;
 	spinlock_t listener_lock; /* HAL file, credentials and netlink port. */
@@ -125,34 +130,39 @@ static void gf9508_netlink_close(void *data)
 	synchronize_rcu();
 }
 
-static irqreturn_t gf9508_irq(int irq, void *data)
+static void gf9508_notify(struct gf9508 *sensor, u8 event)
 {
-	struct gf9508 *sensor = data;
 	struct nlmsghdr *header;
 	struct sk_buff *skb;
 	u8 *payload;
 	u32 port;
 
-	pm_wakeup_event(sensor->dev, GF_WAKEUP_MS);
-
 	scoped_guard(spinlock, &sensor->listener_lock)
 		port = sensor->listener_port;
 	if (!port)
-		return IRQ_HANDLED;
+		return;
 
 	skb = nlmsg_new(GF_NETLINK_PAYLOAD_LEN, GFP_KERNEL);
 	if (!skb)
-		return IRQ_HANDLED;
+		return;
 
 	header = nlmsg_put(skb, 0, 0, 0, GF_NETLINK_PAYLOAD_LEN, 0);
 	if (!header) {
 		nlmsg_free(skb);
-		return IRQ_HANDLED;
+		return;
 	}
 	payload = nlmsg_data(header);
 	memset(payload, 0, GF_NETLINK_PAYLOAD_LEN);
-	payload[0] = GF_NETLINK_IRQ;
+	payload[0] = event;
 	nlmsg_unicast(sensor->sock, skb, port);
+}
+
+static irqreturn_t gf9508_irq(int irq, void *data)
+{
+	struct gf9508 *sensor = data;
+
+	pm_wakeup_event(sensor->dev, GF_WAKEUP_MS);
+	gf9508_notify(sensor, GF_NETLINK_IRQ);
 	return IRQ_HANDLED;
 }
 
@@ -167,6 +177,39 @@ static void gf9508_irq_enable(struct gf9508 *sensor, bool enable)
 		disable_irq(sensor->irq);
 	sensor->irq_enabled = enable;
 }
+
+static int gf9508_panel_screen(struct drm_panel_follower *follower, bool on)
+{
+	struct gf9508 *sensor = container_of(follower, struct gf9508,
+					    panel_follower);
+
+	guard(mutex)(&sensor->lock);
+	if (sensor->removed || sensor->screen_on == on)
+		return 0;
+
+	sensor->screen_on = on;
+	if (!on)
+		gf9508_irq_enable(sensor, false);
+	if (sensor->powered)
+		gf9508_notify(sensor, on ? GF_NETLINK_FB_UNBLACK :
+					  GF_NETLINK_FB_BLACK);
+	return 0;
+}
+
+static int gf9508_panel_enabled(struct drm_panel_follower *follower)
+{
+	return gf9508_panel_screen(follower, true);
+}
+
+static int gf9508_panel_disabling(struct drm_panel_follower *follower)
+{
+	return gf9508_panel_screen(follower, false);
+}
+
+static const struct drm_panel_follower_funcs gf9508_panel_funcs = {
+	.panel_enabled = gf9508_panel_enabled,
+	.panel_disabling = gf9508_panel_disabling,
+};
 
 static void gf9508_set_power(struct gf9508 *sensor, bool enable)
 {
@@ -234,7 +277,8 @@ static long gf9508_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case GF_IOC_ENABLE_IRQ:
 		if (!sensor->powered)
 			return -EHOSTDOWN;
-		gf9508_irq_enable(sensor, true);
+		if (sensor->screen_on)
+			gf9508_irq_enable(sensor, true);
 		return 0;
 	case GF_IOC_DISABLE_IRQ:
 		gf9508_irq_enable(sensor, false);
@@ -324,17 +368,29 @@ static int gf9508_probe(struct platform_device *pdev)
 			return ret;
 	}
 
+	if (device_property_present(dev, "panel")) {
+		sensor->panel_follower.funcs = &gf9508_panel_funcs;
+		ret = devm_drm_panel_add_follower(dev, &sensor->panel_follower);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to follow panel\n");
+	} else {
+		sensor->screen_on = true;
+	}
+
 	sensor->miscdev = (struct miscdevice){
 		.minor = MISC_DYNAMIC_MINOR,
 		.name = "goodix_fp",
 		.fops = &gf9508_fops,
 		.parent = dev,
 	};
-	if (get_boot_mode() != MSM_BOOT_MODE__FACTORY)
+	if (get_boot_mode() != MSM_BOOT_MODE__FACTORY) {
+		guard(mutex)(&sensor->lock);
 		gf9508_set_power(sensor, true);
+	}
 
 	ret = misc_register(&sensor->miscdev);
 	if (ret) {
+		guard(mutex)(&sensor->lock);
 		gf9508_set_power(sensor, false);
 		return ret;
 	}
