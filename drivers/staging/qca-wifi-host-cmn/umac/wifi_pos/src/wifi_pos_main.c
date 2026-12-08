@@ -461,9 +461,9 @@ static void wifi_pos_get_ch_info(struct wlan_objmgr_psoc *psoc,
 static QDF_STATUS wifi_pos_process_ch_info_req(struct wlan_objmgr_psoc *psoc,
 					struct wifi_pos_req_msg *req)
 {
-	uint8_t idx, band_mask;
+	uint8_t band_mask;
 	uint8_t *buf;
-	uint32_t len, i, freq;
+	uint32_t len, i, idx;
 	uint32_t reg_info_1;
 	uint32_t reg_info_2;
 	bool oem_6g_support_disable;
@@ -485,20 +485,23 @@ static QDF_STATUS wifi_pos_process_ch_info_req(struct wlan_objmgr_psoc *psoc,
 	wifi_pos_debug("Received ch info req pid(%d), len(%d)",
 			req->pid, req->buf_len);
 
+	if (num_ch > NUM_CHANNELS) {
+		wifi_pos_err("Invalid number of channels");
+		return QDF_STATUS_E_INVAL;
+	}
+
 	/* get first pdev since we need that only for freq and dfs state */
 	pdev = wlan_objmgr_get_pdev_by_id(psoc, 0, WLAN_WIFI_POS_CORE_ID);
 	if (!pdev) {
 		wifi_pos_err("pdev get API failed");
 		return QDF_STATUS_E_INVAL;
 	}
-	if (num_ch > NUM_CHANNELS) {
-		wifi_pos_err("Invalid number of channels");
-		return QDF_STATUS_E_INVAL;
-	}
 
 	ch_list = qdf_mem_malloc(sizeof(*ch_list));
-	if (!ch_list)
+	if (!ch_list) {
+		wlan_objmgr_pdev_release_ref(pdev, WLAN_WIFI_POS_CORE_ID);
 		return QDF_STATUS_E_NOMEM;
+	}
 
 	if (num_ch == 0 && req->rsp_version == WIFI_POS_RSP_V2_NL) {
 		wifi_pos_get_ch_info(psoc, ch_list);
@@ -508,9 +511,8 @@ static QDF_STATUS wifi_pos_process_ch_info_req(struct wlan_objmgr_psoc *psoc,
 
 		/* ch_list has the frequencies in order of 2.4g, 5g & 6g */
 		for (i = 0; i < ch_list->num_channels; i++) {
-			freq = ch_list->chan_info[i].center_freq;
 			if (oem_6g_support_disable &&
-			    WLAN_REG_IS_6GHZ_CHAN_FREQ(freq))
+			    WLAN_REG_IS_6GHZ_CHAN_FREQ(ch_list->chan_info[i].center_freq))
 				continue;
 			num_valid_channels++;
 		}
@@ -528,6 +530,12 @@ static QDF_STATUS wifi_pos_process_ch_info_req(struct wlan_objmgr_psoc *psoc,
 						ch_list->chan_info[i].chan_num,
 						band_mask);
 		}
+	}
+
+	if (num_valid_channels > U8_MAX) {
+		qdf_mem_free(ch_list);
+		wlan_objmgr_pdev_release_ref(pdev, WLAN_WIFI_POS_CORE_ID);
+		return QDF_STATUS_E_INVAL;
 	}
 
 	len = sizeof(uint8_t) + sizeof(struct wifi_pos_ch_info_rsp) *
@@ -851,7 +859,6 @@ QDF_STATUS wifi_pos_populate_caps(struct wlan_objmgr_psoc *psoc,
 			   struct wifi_pos_driver_caps *caps)
 {
 	uint16_t i, count = 0;
-	uint32_t freq;
 	struct wifi_pos_psoc_priv_obj *wifi_pos_obj =
 					wifi_pos_get_psoc_priv_obj(psoc);
 	struct wifi_pos_channel_list *ch_list = NULL;
@@ -866,7 +873,7 @@ QDF_STATUS wifi_pos_populate_caps(struct wlan_objmgr_psoc *psoc,
 	if (!ch_list)
 		return QDF_STATUS_E_NOMEM;
 
-	strlcpy(caps->oem_target_signature,
+	strscpy(caps->oem_target_signature,
 		OEM_TARGET_SIGNATURE,
 		OEM_TARGET_SIGNATURE_LEN);
 	caps->oem_target_type = wifi_pos_obj->oem_target_type;
@@ -884,8 +891,7 @@ QDF_STATUS wifi_pos_populate_caps(struct wlan_objmgr_psoc *psoc,
 
 	/* copy valid channels list to caps */
 	for (i = 0; i < ch_list->num_channels; i++) {
-		freq = ch_list->chan_info[i].center_freq;
-		if (WLAN_REG_IS_6GHZ_CHAN_FREQ(freq))
+		if (WLAN_REG_IS_6GHZ_CHAN_FREQ(ch_list->chan_info[i].center_freq))
 			continue;
 		caps->channel_list[count++] = ch_list->chan_info[i].chan_num;
 	}
