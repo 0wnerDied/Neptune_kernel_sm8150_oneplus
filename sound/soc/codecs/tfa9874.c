@@ -558,8 +558,7 @@ static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
 	      BIT(client->addr - TFA9874_GUAC_RECEIVER_ADDR)))
 		return 0;
 
-	receive = primary->profile == TFA9874_PROFILE_RECEIVER ||
-		  primary->selection == TFA9874_RECEIVER_ONLY;
+	receive = primary->profile == TFA9874_PROFILE_RECEIVER;
 	if (receive && dai != receiver)
 		return 0;
 
@@ -664,19 +663,21 @@ static int tfa9874_dai_prepare(struct snd_pcm_substream *substream, struct snd_s
 	struct tfa9874 *primary = snd_soc_dai_get_drvdata(dai);
 	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
 	struct snd_soc_dai *codec;
+	u8 selected = tfa9874_chip_masks[primary->selection];
 	int i, ret;
 
 	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK || dai != snd_soc_rtd_to_codec(rtd, 0))
 		return 0;
 
 	for_each_rtd_codec_dais(rtd, i, codec) {
+		if (!(selected & BIT(i)))
+			continue;
 		ret = tfa9874_set_clocked(codec, true);
 		if (ret)
 			goto powerdown;
 	}
 
-	if (!primary->playback_enabled || primary->profile != TFA9874_PROFILE_SPEAKER ||
-	    primary->selection != TFA9874_STEREO)
+	if (!primary->playback_enabled || primary->profile != TFA9874_PROFILE_SPEAKER)
 		return 0;
 	/* The card's DPCM lock also serializes capture preparation and close. */
 	if (!q6afe_nxp_speaker_ready(cpu->dev->parent)) {
@@ -684,6 +685,8 @@ static int tfa9874_dai_prepare(struct snd_pcm_substream *substream, struct snd_s
 		goto powerdown;
 	}
 	for_each_rtd_codec_dais(rtd, i, codec) {
+		if (!(selected & BIT(i)))
+			continue;
 		ret = tfa9874_enable_output(codec);
 		if (ret)
 			goto powerdown;
