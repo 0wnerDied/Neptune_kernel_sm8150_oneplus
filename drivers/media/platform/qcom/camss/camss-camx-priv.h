@@ -208,6 +208,13 @@ struct camx_cmd_buf {
 	u32 metadata;
 };
 
+struct camx_packet_patch {
+	u32 dst_handle;
+	u32 dst_offset;
+	u32 src_handle;
+	u32 src_offset;
+};
+
 int camss_camx_read(struct cam_crm_memory *mem, u32 handle, size_t offset,
 		    size_t span, size_t bytes, void *dest);
 
@@ -235,6 +242,10 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 				const struct cam_config_dev_cmd *cmd,
 				const struct v4l2_pix_format_mplane *pix,
 				struct camx_ife_config *config);
+int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_buf *desc,
+			    const struct v4l2_pix_format_mplane *pix,
+			    const struct camx_packet_patch *patches, unsigned int num_patches,
+			    bool *flush_halt);
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_OIS)
 void camss_camx_ois_register(struct camss *camss);
