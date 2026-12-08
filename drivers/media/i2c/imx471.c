@@ -70,7 +70,10 @@
 #define IMX471_EXT_CLK				19200000
 #define IMX471_GUACAMOLE_VANA_UV		3300000
 #define IMX471_GUACAMOLE_FW		"sony/imx471-guacamole-sunny.bin"
-#define IMX471_GUACAMOLE_FW_SIZE		630
+#define IMX471_GUACAMOLE_INIT_BYTES	(153 * CAMX_SENSOR_FW_BYTE_WRITE_SIZE)
+#define IMX471_GUACAMOLE_MODE_BYTES	(57 * CAMX_SENSOR_FW_BYTE_WRITE_SIZE)
+#define IMX471_GUACAMOLE_FW_SIZE		(IMX471_GUACAMOLE_INIT_BYTES + \
+					 IMX471_GUACAMOLE_MODE_BYTES)
 
 /* PLL */
 #define IMX471_REG_VTPXCK_DIV			CCI_REG8(0x0301)
@@ -176,7 +179,9 @@ struct imx471 {
 	struct regmap *regmap;
 	const struct imx471_mode *mode;
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
-	bool camx_owned;
+	enum camx_sensor_state camx_state;
+	u32 camx_saved_code;
+	u8 camx_stream_commands;
 #endif
 };
 
@@ -331,40 +336,32 @@ static const u8 imx471_guacamole_fw_sha256[SHA256_DIGEST_SIZE] = {
 	0x29, 0x0c, 0x44, 0x97, 0x92, 0xe0, 0xb8, 0x65,
 };
 
-static int imx471_write_guacamole_firmware(struct imx471 *sensor)
+static int imx471_get_guacamole_firmware(struct imx471 *sensor, const struct firmware **fw)
 {
 	u8 digest[SHA256_DIGEST_SIZE];
-	const struct firmware *fw;
-	unsigned int i;
 	int ret;
 
-	ret = request_firmware_direct(&fw, IMX471_GUACAMOLE_FW, sensor->dev);
+	ret = request_firmware_direct(fw, IMX471_GUACAMOLE_FW, sensor->dev);
 	if (ret)
 		return ret;
 
-	if (fw->size != IMX471_GUACAMOLE_FW_SIZE) {
-		ret = -EINVAL;
-		goto out_release;
-	}
+	if ((*fw)->size != IMX471_GUACAMOLE_FW_SIZE)
+		return -EINVAL;
 
-	sha256(fw->data, fw->size, digest);
-	if (memcmp(digest, imx471_guacamole_fw_sha256, sizeof(digest))) {
-		ret = -EBADMSG;
-		goto out_release;
-	}
+	sha256((*fw)->data, (*fw)->size, digest);
+	return memcmp(digest, imx471_guacamole_fw_sha256, sizeof(digest)) ? -EBADMSG : 0;
+}
 
-	for (i = 0; i < fw->size; i += 3) {
-		u16 addr = get_unaligned_be16(fw->data + i);
+static int imx471_write_guacamole_firmware(struct imx471 *sensor)
+{
+	const struct firmware *fw __free(firmware) = NULL;
+	int ret;
 
-		ret = cci_write(sensor->regmap, CCI_REG8(addr),
-				fw->data[i + 2], NULL);
-		if (ret)
-			break;
-	}
+	ret = imx471_get_guacamole_firmware(sensor, &fw);
+	if (ret)
+		return ret;
 
-out_release:
-	release_firmware(fw);
-	return ret;
+	return camx_sensor_write_byte_settings(sensor->regmap, fw->data, fw->size);
 }
 
 static int imx471_get_regulators(struct device *dev, struct imx471 *sensor)
@@ -389,7 +386,7 @@ static int imx471_set_ctrl(struct v4l2_ctrl *ctrl)
 	int ret;
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
-	if (sensor->camx_owned)
+	if (sensor->camx_state != CAMX_SENSOR_IDLE)
 		return -EBUSY;
 #endif
 
@@ -511,7 +508,7 @@ static int imx471_set_pad_format(struct v4l2_subdev *sd,
 	int h_blank, ret;
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
-	if (sensor->camx_owned && fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE)
+	if (sensor->camx_state != CAMX_SENSOR_IDLE && fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE)
 		return -EBUSY;
 #endif
 
@@ -733,26 +730,44 @@ static int imx471_power_on(struct device *dev)
 int imx471_camx_acquire(struct v4l2_subdev *sd)
 {
 	struct imx471 *sensor = to_imx471(sd);
+	struct v4l2_mbus_framefmt *format;
 	int ret;
 
 	guard(mutex)(sd->state_lock);
-	if (sensor->camx_owned || v4l2_subdev_is_streaming(sd))
+	if (sensor->mode != &imx471_guacamole_mode)
+		return -EOPNOTSUPP;
+	if (sensor->camx_state != CAMX_SENSOR_IDLE || v4l2_subdev_is_streaming(sd))
 		return -EBUSY;
 
 	ret = pm_runtime_resume_and_get(sd->dev);
-	if (!ret)
-		sensor->camx_owned = true;
+	if (ret)
+		return ret;
 
-	return ret;
+	format = v4l2_subdev_state_get_format(v4l2_subdev_get_locked_active_state(sd), 0);
+	sensor->camx_saved_code = format->code;
+	format->code = imx471_hv_flips_bayer_order[0];
+	sensor->camx_state = CAMX_SENSOR_LEASED;
+
+	return 0;
 }
 
 void imx471_camx_release(struct v4l2_subdev *sd)
 {
 	struct imx471 *sensor = to_imx471(sd);
+	struct v4l2_mbus_framefmt *format;
+	int ret;
 
 	guard(mutex)(sd->state_lock);
-	sensor->camx_owned = false;
-	pm_runtime_put(sd->dev);
+	if (sensor->camx_state == CAMX_SENSOR_STREAMING) {
+		ret = cci_write(sensor->regmap, IMX471_REG_MODE_SELECT, IMX471_MODE_STANDBY, NULL);
+		if (ret)
+			dev_warn(sd->dev, "failed to stop CamX stream: %d\n", ret);
+	}
+	format = v4l2_subdev_state_get_format(v4l2_subdev_get_locked_active_state(sd), 0);
+	format->code = sensor->camx_saved_code;
+	sensor->camx_state = CAMX_SENSOR_IDLE;
+	sensor->camx_stream_commands = 0;
+	pm_runtime_put_sync_suspend(sd->dev);
 }
 
 int imx471_camx_identify(struct v4l2_subdev *sd, u32 reg, u32 expected)
@@ -761,6 +776,45 @@ int imx471_camx_identify(struct v4l2_subdev *sd, u32 reg, u32 expected)
 		return -ENODEV;
 
 	return imx471_identify_module(to_imx471(sd));
+}
+
+int imx471_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config,
+			  const u8 digest[SHA256_DIGEST_SIZE])
+{
+	struct imx471 *sensor = to_imx471(sd);
+	const struct firmware *fw __free(firmware) = NULL;
+	int ret;
+
+	guard(mutex)(sd->state_lock);
+	if (sensor->camx_state == CAMX_SENSOR_IDLE)
+		return -EACCES;
+	if (sensor->camx_state == CAMX_SENSOR_STREAMING)
+		return -EBUSY;
+
+	if (config == CAMX_SENSOR_CONFIG_STREAM_ON || config == CAMX_SENSOR_CONFIG_STREAM_OFF) {
+		if (!camx_sensor_stream_matches(config, digest))
+			return -EOPNOTSUPP;
+		sensor->camx_stream_commands |= BIT(config);
+		return 0;
+	}
+	if (config == CAMX_SENSOR_CONFIG_MODE && sensor->camx_state < CAMX_SENSOR_INITIALIZED)
+		return -EINVAL;
+
+	ret = imx471_get_guacamole_firmware(sensor, &fw);
+	if (ret)
+		return ret;
+
+	return camx_sensor_configure_bytes(sensor->regmap, fw, IMX471_GUACAMOLE_INIT_BYTES,
+					  config, digest, &sensor->camx_state);
+}
+
+int imx471_camx_set_stream(struct v4l2_subdev *sd, bool enable)
+{
+	struct imx471 *sensor = to_imx471(sd);
+
+	guard(mutex)(sd->state_lock);
+	return camx_sensor_write_stream(sensor->regmap, IMX471_REG_MODE_SELECT, enable,
+					&sensor->camx_state, sensor->camx_stream_commands);
 }
 #endif
 
@@ -773,7 +827,7 @@ static int imx471_enable_stream(struct v4l2_subdev *sd,
 	int ret;
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
-	if (sensor->camx_owned)
+	if (sensor->camx_state != CAMX_SENSOR_IDLE)
 		return -EBUSY;
 #endif
 
