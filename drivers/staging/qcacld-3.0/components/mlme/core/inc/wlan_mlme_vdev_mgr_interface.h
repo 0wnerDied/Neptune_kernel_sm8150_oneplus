@@ -176,7 +176,7 @@ mlme_set_mbssid_info(struct wlan_objmgr_vdev *vdev,
 /**
  * mlme_get_mbssid_info() - get mbssid info
  * @vdev: vdev pointer
- * @mbss_11ax: mbss 11ax info
+ * @mbss_11ax: destination for the saved MBSSID information
  *
  * Return: None
  */
