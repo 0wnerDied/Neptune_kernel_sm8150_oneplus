@@ -506,6 +506,22 @@ Kernel parameters
 			Format: <a>,<b>
 			See also Documentation/input/joydev/joystick.rst
 
+	androidboot.ftm_mode= [KNL,ARM64]
+			OnePlus factory mode from the bootloader. Values are
+			ftm_at, ftm_rf, ftm_wlan, ftm_mos, ftm_recovery, and
+			ftm_aging. Takes precedence over androidboot.mode.
+
+	androidboot.mode= [KNL,ARM64]
+			OnePlus normal boot mode. Recovery and charger select
+			the corresponding mode for OnePlus device drivers.
+
+	androidboot.project_name= [KNL,ARM64]
+			OnePlus project identifier from the bootloader.
+
+	androidboot.sec_bd_abs= [KNL,ARM64]
+			OnePlus secondary board absence flag from the
+			bootloader.
+
 	analog.map=	[HW,JOY] Analog joystick and gamepad support
 			Specifies type or capabilities of an analog joystick
 			connected to one of 16 gameports
