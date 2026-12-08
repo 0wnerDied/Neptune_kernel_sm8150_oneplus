@@ -431,7 +431,10 @@
 			imx586_ep: endpoint {
 				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
 				data-lanes = <0 1 2>;
-				link-frequencies = /bits/ 64 <842400000>;
+				link-frequencies = /bits/ 64 <680000000 840000000
+							      842400000 1024000000
+							      1056000000 1312000000
+							      1422400000 2332800000>;
 				remote-endpoint = <&csiphy1_ep>;
 			};
 		};

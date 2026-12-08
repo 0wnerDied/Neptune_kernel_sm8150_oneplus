@@ -98,8 +98,11 @@ properties:
               - const: 2
 
           link-frequencies:
+            minItems: 1
+            maxItems: 8
             items:
-              - const: 842400000
+              enum: [680000000, 840000000, 842400000, 1024000000, 1056000000,
+                     1312000000, 1422400000, 2332800000]
 
         required:
           - bus-type
