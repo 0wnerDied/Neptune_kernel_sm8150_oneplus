@@ -149,7 +149,7 @@ int nl_srv_ucast(struct sk_buff *skb, int dst_pid, int flag)
 int nl_srv_bcast(struct sk_buff *skb)
 {
 	int err = -EINVAL;
-	int flags = GFP_KERNEL;
+	gfp_t flags = GFP_KERNEL;
 
 	if (in_interrupt() || irqs_disabled() || in_atomic())
 		flags = GFP_ATOMIC;
@@ -267,8 +267,16 @@ qdf_export_symbol(nl_srv_is_initialized);
 #include <net/genetlink.h>
 #include <net/cnss_nl.h>
 
+static void *cld80211hdr_put(struct sk_buff *skb, u32 portid,
+			     u32 seq, u8 cmd)
+{
+	struct genl_family *cld80211_fam = cld80211_get_genl_family();
+
+	return genlmsg_put(skb, portid, seq, cld80211_fam, 0, cmd);
+}
+
 void cld80211_oem_send_reply(struct sk_buff *msg, void *hdr,
-				    struct nlattr *nest, int flags)
+				    struct nlattr *nest, gfp_t flags)
 {
 	struct genl_family *cld80211_fam = cld80211_get_genl_family();
 
@@ -281,7 +289,7 @@ void cld80211_oem_send_reply(struct sk_buff *msg, void *hdr,
 
 struct sk_buff *
 cld80211_oem_rsp_alloc_skb(uint32_t portid, void **hdr, struct nlattr **nest,
-			   int *flags)
+			   gfp_t *flags)
 {
 	struct sk_buff *msg;
 
@@ -295,22 +303,21 @@ cld80211_oem_rsp_alloc_skb(uint32_t portid, void **hdr, struct nlattr **nest,
 		return NULL;
 	}
 
-	*hdr = nl80211hdr_put(msg, portid, 0, *flags, WLAN_NL_MSG_OEM);
+	*hdr = cld80211hdr_put(msg, portid, 0, WLAN_NL_MSG_OEM);
 	if (*hdr == NULL) {
 		QDF_TRACE(QDF_MODULE_ID_HDD, QDF_TRACE_LEVEL_ERROR,
 					"nl80211 hdr put failed");
-		goto nla_put_failure;
+		goto free_msg;
 	}
 
 	*nest = nla_nest_start(msg, CLD80211_ATTR_VENDOR_DATA);
 	if (*nest == NULL) {
 		QDF_TRACE(QDF_MODULE_ID_HDD, QDF_TRACE_LEVEL_ERROR,
 					"nla_nest_start failed");
-		goto nla_put_failure;
+		goto free_msg;
 	}
 	return msg;
-nla_put_failure:
-	genlmsg_cancel(msg, *hdr);
+free_msg:
 	nlmsg_free(msg);
 	return NULL;
 }
@@ -341,20 +348,11 @@ int nl_srv_unregister(tWlanNlModTypes msg_type, nl_srv_msg_callback msg_handler)
 	return 0;
 }
 
-void *nl80211hdr_put(struct sk_buff *skb, uint32_t portid,
-		     uint32_t seq, int flags, uint8_t cmd)
-{
-	struct genl_family *cld80211_fam = cld80211_get_genl_family();
-
-	return genlmsg_put(skb, portid, seq, cld80211_fam, flags, cmd);
-}
-
 /**
  * cld80211_fill_data() - API to fill payload to nl message
  * @msg: Sk buffer
  * @portid: Port ID
  * @seq: Sequence number
- * @flags: Flags
  * @cmd: Command ID
  * @buf: data buffer/payload to be filled
  * @len: length of the payload ie. @buf
@@ -363,14 +361,13 @@ void *nl80211hdr_put(struct sk_buff *skb, uint32_t portid,
  *
  * Return: zero on success
  */
-static int cld80211_fill_data(struct sk_buff *msg, uint32_t portid,
-					uint32_t seq, int flags, uint8_t cmd,
-					uint8_t *buf, int len)
+static int cld80211_fill_data(struct sk_buff *msg, u32 portid, u32 seq,
+			      u8 cmd, u8 *buf, int len)
 {
 	void *hdr;
 	struct nlattr *nest;
 
-	hdr = nl80211hdr_put(msg, portid, seq, flags, cmd);
+	hdr = cld80211hdr_put(msg, portid, seq, cmd);
 	if (!hdr) {
 		QDF_TRACE(QDF_MODULE_ID_HDD, QDF_TRACE_LEVEL_ERROR,
 						"nl80211 hdr put failed");
@@ -417,7 +414,7 @@ static int send_msg_to_cld80211(int mcgroup_id, int pid, int app_id,
 	struct sk_buff *msg;
 	struct genl_family *cld80211_fam = cld80211_get_genl_family();
 	int status;
-	int flags = GFP_KERNEL;
+	gfp_t flags = GFP_KERNEL;
 
 	if (in_interrupt() || irqs_disabled() || in_atomic())
 		flags = GFP_ATOMIC;
@@ -439,7 +436,7 @@ static int send_msg_to_cld80211(int mcgroup_id, int pid, int app_id,
 		return -EPERM;
 	}
 
-	status = cld80211_fill_data(msg, pid, 0, 0, app_id, buf, len);
+	status = cld80211_fill_data(msg, pid, 0, app_id, buf, len);
 	if (status) {
 		nlmsg_free(msg);
 		return -EPERM;
@@ -641,7 +638,7 @@ int nl_srv_ucast(struct sk_buff *skb, int dst_pid, int flag)
 int nl_srv_bcast(struct sk_buff *skb)
 {
 	int err = -EINVAL;
-	int flags = GFP_KERNEL;
+	gfp_t flags = GFP_KERNEL;
 
 	if (in_interrupt() || irqs_disabled() || in_atomic())
 		flags = GFP_ATOMIC;

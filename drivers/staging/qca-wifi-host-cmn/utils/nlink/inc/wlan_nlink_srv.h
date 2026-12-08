@@ -43,7 +43,7 @@ typedef int (*nl_srv_msg_callback)(struct sk_buff *skb);
 /**
  * cld80211_oem_send_reply() - API to send cld80211 msg
  * @skb: Sk buffer
- * @hdr: nl80211hdr pointer
+ * @hdr: Generic netlink header pointer
  * @nest: pointer of vendor nested attribute
  * @flags: Flags
  *
@@ -52,11 +52,11 @@ typedef int (*nl_srv_msg_callback)(struct sk_buff *skb);
  * Return: None
  */
 void cld80211_oem_send_reply(struct sk_buff *msg, void *hdr,
-				    struct nlattr *nest, int flags);
+				    struct nlattr *nest, gfp_t flags);
 
 /**
- * nl80211hdr_put() - API to allocate skb for cld80211 msg
- * @hdr: nl80211hdr pointer
+ * cld80211_oem_rsp_alloc_skb() - Allocate an OEM message buffer
+ * @hdr: Generic netlink header pointer
  * @portid: Port ID
  * @nest: pointer of vendor nested attribute
  * @flags: Flags
@@ -68,7 +68,7 @@ void cld80211_oem_send_reply(struct sk_buff *msg, void *hdr,
 
 struct sk_buff *
 cld80211_oem_rsp_alloc_skb(uint32_t portid, void **hdr, struct nlattr **nest,
-			   int *flags);
+			   gfp_t *flags);
 int nl_srv_init(void *wiphy, int proto);
 void nl_srv_exit(void);
 int nl_srv_register(tWlanNlModTypes msg_type, nl_srv_msg_callback msg_handler);
@@ -79,21 +79,6 @@ int nl_srv_unregister(tWlanNlModTypes msg_type,
 int nl_srv_ucast(struct sk_buff *skb, int dst_pid, int flag,
 			int app_id, int mcgroup_id);
 int nl_srv_bcast(struct sk_buff *skb, int mcgroup_id, int app_id);
-
-/**
- * nl80211hdr_put() - API to fill genlmsg header
- * @skb: Sk buffer
- * @portid: Port ID
- * @seq: Sequence number
- * @flags: Flags
- * @cmd: Command id
- *
- * API to fill genl message header for brodcast events to user space
- *
- * Return: Pointer to user specific header/payload
- */
-void *nl80211hdr_put(struct sk_buff *skb, uint32_t portid,
-		     uint32_t seq, int flags, uint8_t cmd);
 #else
 int nl_srv_ucast(struct sk_buff *skb, int dst_pid, int flag);
 int nl_srv_bcast(struct sk_buff *skb);
