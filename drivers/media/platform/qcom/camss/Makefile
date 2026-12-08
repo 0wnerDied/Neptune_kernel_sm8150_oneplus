@@ -36,6 +36,7 @@ qcom-camss-$(CONFIG_VIDEO_QCOM_CAMSS_CAMX) += camss-camx.o camss-camx-cpas.o \
 					    camss-camx-icp.o camss-camx-icp-job.o \
 					    camss-camx-icp-packet.o \
 					    camss-camx-ife.o camss-camx-ife-packet.o \
+					    camss-camx-ife-stripe.o \
 					    camss-camx-ife-iq.o camss-camx-lrme.o \
 					    camss-camx-jpeg.o camss-camx-jpeg-packet.o \
 					    camss-camx-packet.o

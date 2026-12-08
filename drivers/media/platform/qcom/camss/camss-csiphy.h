@@ -114,6 +114,7 @@ struct csiphy_device {
 	struct regulator_bulk_data *supplies;
 	int num_supplies;
 	const struct media_entity *camx_reserving;
+	unsigned long camx_csid_mask;
 	struct csiphy_config cfg;
 	struct v4l2_mbus_framefmt fmt[MSM_CSIPHY_PADS_NUM];
 	const struct csiphy_subdev_resources *res;

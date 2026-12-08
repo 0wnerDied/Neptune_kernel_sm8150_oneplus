@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/bitmap.h>
 #include <linux/io.h>
 #include <linux/overflow.h>
 #include <linux/sizes.h>
@@ -12,7 +13,6 @@
 #define CAMX_IFE_MAX_IQ_BYTES		SZ_16K
 #define CAMX_IFE_MAX_IQ_OPS		512
 #define CAMX_IFE_CMD_DIRECT		5
-#define CAMX_IFE_META_COMMON		3
 #define CAMX_CDM_DMI			1
 #define CAMX_CDM_REG_CONT		3
 #define CAMX_CDM_DMI_32			0x0a
@@ -376,60 +376,42 @@ static int camx_ife_iq_add_dmi(struct cam_crm_memory *mem, struct camx_ife_iq *i
 	return 0;
 }
 
-int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_buf *desc,
-			   const struct camss_camx_ife *ife,
-			    const struct camx_packet_patch *patches, unsigned int num_patches,
-			   struct camx_ife_config *config)
+static int camx_ife_append_iq(struct cam_crm_memory *mem, const struct camx_cmd_buf *desc,
+			     const struct camss_camx_ife *ife, struct camx_ife_iq *iq,
+			     struct camx_ife_camif *camif, const struct camx_packet_patch *patches,
+			     unsigned int num_patches, unsigned long *matched)
 {
 	bool raw = ife->out.res_type == CAM_ISP_IFE_OUT_RES_RAW_DUMP;
-	bool processed = !raw && (ife->paths & BIT(VFE_LINE_PIX));
-	struct camx_ife_camif camif = {
-		.crop_width = ife->out.width - 1,
-		.crop_height = ife->out.height - 1,
-	};
 	unsigned int words = desc->length / sizeof(u32);
-	size_t length = max_t(size_t, desc->length, sizeof(u32));
-	unsigned int idx = 0, next_patch = 0;
-
 	u32 *data __free(kvfree) = NULL;
-	struct camx_ife_iq *iq __free(kvfree) = NULL;
+	unsigned int idx = 0;
 	int ret;
 
-	if (desc->type != CAMX_IFE_CMD_DIRECT || desc->metadata != CAMX_IFE_META_COMMON)
+	if (desc->type != CAMX_IFE_CMD_DIRECT)
 		return -EOPNOTSUPP;
-	if (length > desc->size || length > CAMX_IFE_MAX_IQ_BYTES ||
+	if (desc->length > desc->size || desc->length > CAMX_IFE_MAX_IQ_BYTES ||
 	    !IS_ALIGNED(desc->offset | desc->length, sizeof(u32)))
 		return -EINVAL;
-	data = kvmalloc(length, GFP_KERNEL_ACCOUNT);
+	if (!words)
+		return 0;
+	data = kvmalloc(desc->length, GFP_KERNEL_ACCOUNT);
 	if (!data)
 		return -ENOMEM;
-	ret = camss_camx_read(mem, desc->handle, desc->offset, desc->size, length, data);
+	ret = camss_camx_read(mem, desc->handle, desc->offset, desc->size, desc->length, data);
 	if (ret)
 		return ret;
-	if (processed) {
-		iq = kvmalloc_obj(*iq, GFP_KERNEL_ACCOUNT);
-		if (!iq)
-			return -ENOMEM;
-		iq->count = 0;
-		iq->words = 0;
-		iq->lens_modules = 0;
-		iq->zoom_modules = 0;
-		iq->scale_modules = 0;
-		iq->stats_modules = 0;
-		iq->stats_programmed = false;
-	}
 
 	while (idx < words) {
 		const struct camx_packet_patch *patch = NULL;
 		u32 header = data[idx++];
 		u32 opcode = header >> 24;
 		u32 count = header & U16_MAX;
+		unsigned int i;
 		u32 offset, select;
 		bool inline_dmi;
 
 		if (opcode == CAMX_CDM_REG_CONT) {
 			u32 reg;
-			unsigned int i;
 
 			if (idx == words || !count || count > words - idx - 1)
 				return -EINVAL;
@@ -441,7 +423,7 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 				u32 address = reg + i * sizeof(u32);
 				u32 value = data[idx++];
 
-				ret = camx_ife_check_reg(&camif, !raw, address, value);
+				ret = camx_ife_check_reg(camif, !raw, address, value);
 				if (ret)
 					return ret;
 				if (iq) {
@@ -467,9 +449,15 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 		if ((select & GENMASK(23, 0)) != CAMX_DMI_CONFIG ||
 		    !camx_ife_bypasses_dmi(select >> 24, count))
 			return -EOPNOTSUPP;
-		if (next_patch < num_patches && patches[next_patch].dst_handle == desc->handle &&
-		    patches[next_patch].dst_offset == offset) {
-			patch = &patches[next_patch++];
+		for (i = 0; i < num_patches; i++) {
+			if (patches[i].dst_handle != desc->handle || patches[i].dst_offset != offset)
+				continue;
+			if (patch)
+				return -EINVAL;
+			patch = &patches[i];
+			__set_bit(i, matched);
+		}
+		if (patch) {
 			ret = camx_ife_validate_patch(mem, patch, count);
 			if (ret)
 				return ret;
@@ -489,27 +477,93 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 			idx += count / sizeof(u32);
 	}
 
-	if (next_patch != num_patches)
+	return 0;
+}
+
+static int camx_ife_check_iq(const struct camss_camx_ife *ife, const struct camx_ife_config *config,
+			    const struct camx_ife_iq *iq, unsigned int stripe)
+{
+	u16 stats = config->stripes ? config->stripes->stats_mask[stripe] : config->stats_mask;
+
+	if (config->type == CAMX_IFE_INIT &&
+	    (!(iq->lens_modules & CAMX_LENS_DEMOSAIC_EN) || !(iq->zoom_modules & CAMX_ZOOM_CST_EN)))
+		return -EOPNOTSUPP;
+	if (!ife->peer && config->type == CAMX_IFE_INIT && iq->stats_modules != ife->stats_mask)
+		return -EOPNOTSUPP;
+	if (iq->stats_programmed && (iq->stats_modules & stats) != stats)
+		return -EOPNOTSUPP;
+	if (config->type == CAMX_IFE_INIT && ife->face_detection &&
+	    (iq->zoom_modules & CAMX_ZOOM_FD) != CAMX_ZOOM_FD)
+		return -EOPNOTSUPP;
+	if (config->type == CAMX_IFE_INIT &&
+	    (((ife->downscale_mask & BIT(0)) && !(iq->scale_modules & CAMX_ZOOM_R2PD4_EN)) ||
+	     ((ife->downscale_mask & BIT(1)) && !(iq->scale_modules & CAMX_ZOOM_R2PD16_EN))))
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_buf *common,
+			   const struct camx_cmd_buf *left, const struct camx_cmd_buf *right,
+			   const struct camss_camx_ife *ife,
+			   const struct camx_packet_patch *patches, unsigned int num_patches,
+			   struct camx_ife_config *config)
+{
+	bool raw = ife->out.res_type == CAM_ISP_IFE_OUT_RES_RAW_DUMP;
+	bool processed = !raw && (ife->paths & BIT(VFE_LINE_PIX));
+	struct camx_ife_camif camif = {
+		.crop_width = ife->out.width - 1,
+		.crop_height = ife->out.height - 1,
+	};
+	DECLARE_BITMAP(matched, CAMX_IFE_MAX_PATCHES) = {};
+	struct camx_ife_iq *iq __free(kvfree) = NULL;
+	struct camx_ife_iq *peer __free(kvfree) = NULL;
+	int ret;
+
+	if (processed) {
+		iq = kvzalloc(sizeof(*iq), GFP_KERNEL_ACCOUNT);
+		if (!iq)
+			return -ENOMEM;
+	}
+	ret = camx_ife_append_iq(mem, common, ife, iq, &camif, patches, num_patches, matched);
+	if (ret)
+		return ret;
+	if (left) {
+		struct camx_ife_camif peer_camif = camif;
+
+		if (!iq)
+			return -EINVAL;
+		peer = kvmemdup(iq, sizeof(*iq), GFP_KERNEL_ACCOUNT);
+		if (!peer)
+			return -ENOMEM;
+		ret = camx_ife_append_iq(mem, left, ife, iq, &camif, patches, num_patches, matched);
+		if (ret)
+			return ret;
+		ret = camx_ife_append_iq(mem, right, ife, peer, &peer_camif, patches,
+					num_patches, matched);
+		if (ret)
+			return ret;
+		ret = camx_ife_check_iq(ife, config, peer, 1);
+		if (ret)
+			return ret;
+		if (config->type == CAMX_IFE_INIT &&
+		    (iq->stats_modules | peer->stats_modules) != ife->stats_mask)
+			return -EOPNOTSUPP;
+		camif.flush_halt |= peer_camif.flush_halt;
+	}
+	if (bitmap_weight(matched, num_patches) != num_patches)
 		return -EINVAL;
 	if (raw && (camif.crop_width != ife->out.width - 1 ||
 		    camif.crop_height != ife->out.height - 1))
 		return -EOPNOTSUPP;
-	if (iq && config->type == CAMX_IFE_INIT &&
-	    (!(iq->lens_modules & CAMX_LENS_DEMOSAIC_EN) || !(iq->zoom_modules & CAMX_ZOOM_CST_EN)))
-		return -EOPNOTSUPP;
-	if (iq && config->type == CAMX_IFE_INIT && iq->stats_modules != ife->stats_mask)
-		return -EOPNOTSUPP;
-	if (iq && iq->stats_programmed && (iq->stats_modules & config->stats_mask) != config->stats_mask)
-		return -EOPNOTSUPP;
-	if (iq && config->type == CAMX_IFE_INIT && ife->face_detection &&
-	    (iq->zoom_modules & CAMX_ZOOM_FD) != CAMX_ZOOM_FD)
-		return -EOPNOTSUPP;
-	if (iq && config->type == CAMX_IFE_INIT &&
-	    (((ife->downscale_mask & BIT(0)) && !(iq->scale_modules & CAMX_ZOOM_R2PD4_EN)) ||
-	     ((ife->downscale_mask & BIT(1)) && !(iq->scale_modules & CAMX_ZOOM_R2PD16_EN))))
-		return -EOPNOTSUPP;
+	if (iq) {
+		ret = camx_ife_check_iq(ife, config, iq, 0);
+		if (ret)
+			return ret;
+	}
 	config->flush_halt = camif.flush_halt && (raw || processed);
 	config->iq = no_free_ptr(iq);
+	config->peer_iq = no_free_ptr(peer);
 
 	return 0;
 }

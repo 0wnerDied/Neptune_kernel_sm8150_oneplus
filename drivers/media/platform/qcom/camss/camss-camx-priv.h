@@ -25,6 +25,7 @@ struct camss_camx_flash;
 struct clk;
 struct camx_ife_frame;
 struct camx_ife_iq;
+struct camx_ife_stripes;
 struct camss_camx_ois;
 struct camss_camx_sensor;
 struct camss_jpeg;
@@ -36,6 +37,7 @@ struct pid;
 #define CAMX_IFE_CAMIF_OUTPUTS	(1 + CAMX_IFE_MAX_AUX_PORTS)
 #define CAMX_IFE_RDI_OUTPUT(n)	(CAMX_IFE_CAMIF_OUTPUTS + (n))
 #define CAMX_IFE_MAX_OUTPUTS	CAMX_IFE_RDI_OUTPUT(VFE_LINE_PIX)
+#define CAMX_IFE_MAX_PATCHES	96
 #define CAMX_IO_MAX_PLANES	3
 #define CAMX_IO_OUTPUT		2
 
@@ -82,9 +84,12 @@ enum camx_ife_state {
 
 struct camx_ife_votes {
 	u64 vfe_hz;
+	u64 peer_vfe_hz;
 	u64 csid_hz;
 	u64 camnoc_bps;
 	u64 memory_bps;
+	u64 peer_camnoc_bps;
+	u64 peer_memory_bps;
 	u32 fps;
 };
 
@@ -107,10 +112,19 @@ struct camx_ife_line_format {
 	struct v4l2_format video;
 };
 
+struct camx_ife_split_input {
+	u16 left_end;
+	u16 right_start;
+	u16 right_end;
+};
+
 struct camss_camx_ife {
 	struct camss_camx *camx;
 	struct camss *camss;
 	struct camss_video *video;
+	struct camss_camx_ife *peer;
+	bool split_reserved;
+	struct camx_ife_split_input split;
 	struct csiphy_device *phy;
 	struct v4l2_subdev *sensor;
 	struct cam_isp_out_port_info out;
@@ -129,12 +143,14 @@ struct camss_camx_ife {
 	struct file *lease;
 	struct camx_ife_frame *init_frame;
 	struct camx_ife_iq *init_iq;
+	struct camx_ife_iq *peer_init_iq;
 	struct workqueue_struct *complete_wq;
 	struct work_struct rearm;
 	struct work_struct report_sof;
 	DECLARE_KFIFO(sof, struct camx_ife_sof, 32);
 	atomic_t queued_frames;
 	u32 sof_sequence;
+	u64 peer_sof_request;
 	struct camx_ife_votes votes;
 	struct clk *vfe_vote;
 	struct clk *csid_vote;
@@ -385,10 +401,20 @@ struct camx_ife_config {
 	u16 stats_mask;
 	struct vfe_175_ubwc_config ubwc;
 	struct camx_ife_iq *iq;
+	struct camx_ife_iq *peer_iq;
+	struct camx_ife_stripes *stripes;
 	u64 request_id;
 	enum camx_ife_packet_type type;
 	bool flush_halt;
 };
+
+struct camx_ife_stripes {
+	struct vfe_175_stripe path[CAMX_FULL_IFES][VFE_175_CAMIF_MAX_PLANES];
+	u16 stats_mask[CAMX_FULL_IFES];
+};
+
+int camss_camx_parse_ife_stripes(struct cam_crm_memory *mem, const struct camx_cmd_buf *desc,
+				const struct camss_camx_ife *ife, struct camx_ife_config *config);
 
 static inline enum vfe_175_ubwc_format camss_camx_ubwc_format(u32 format)
 {
@@ -415,9 +441,10 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 				const struct cam_config_dev_cmd *cmd,
 				const struct camss_camx_ife *ife,
 				struct camx_ife_config *config);
-int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_buf *desc,
+int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_buf *common,
+			   const struct camx_cmd_buf *left, const struct camx_cmd_buf *right,
 			   const struct camss_camx_ife *ife,
-			    const struct camx_packet_patch *patches, unsigned int num_patches,
+			   const struct camx_packet_patch *patches, unsigned int num_patches,
 			   struct camx_ife_config *config);
 void camss_camx_apply_ife_iq(struct vfe_line *line, const struct camx_ife_iq *iq);
 
