@@ -144,7 +144,7 @@ int q6asm_read(struct audio_client *ac, uint32_t stream_id);
 int q6asm_media_format_block_multi_ch_pcm(struct audio_client *ac,
 					  u32 stream_id,
 					  u32 rate, u32 channels,
-					  u8 channel_map[PCM_MAX_NUM_CHANNEL],
+					  const u8 channel_map[PCM_MAX_NUM_CHANNEL],
 					  u16 bits_per_sample, bool pcm_v4);
 int q6asm_stream_media_format_block_flac(struct audio_client *ac,
 					 uint32_t stream_id,

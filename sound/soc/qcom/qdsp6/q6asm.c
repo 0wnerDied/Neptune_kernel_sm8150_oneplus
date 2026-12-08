@@ -1473,7 +1473,7 @@ EXPORT_SYMBOL_GPL(q6asm_run_nowait);
 int q6asm_media_format_block_multi_ch_pcm(struct audio_client *ac,
 					  u32 stream_id,
 					  u32 rate, u32 channels,
-					  u8 channel_map[PCM_MAX_NUM_CHANNEL],
+					  const u8 channel_map[PCM_MAX_NUM_CHANNEL],
 					  u16 bits_per_sample, bool pcm_v4)
 {
 	struct asm_multi_channel_pcm_fmt_blk *fmt;

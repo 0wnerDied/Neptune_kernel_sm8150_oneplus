@@ -148,8 +148,8 @@ struct q6asm_dai_data {
 		struct mutex lock; /* Protects volume and the active decoder. */
 		struct q6asm_dai_rtd *stream;
 		u16 gain[2];
-		bool gapless;
-	} offload;
+	} offload[Q6ASM_NUM_FRONTENDS];
+	bool offload_gapless;
 	struct snd_soc_dai_driver *dais;
 	int num_dais;
 	long long int sid;
@@ -1151,7 +1151,7 @@ static int q6asm_dai_compr_open(struct snd_soc_component *component,
 
 	prtd->cstream = stream;
 	prtd->fe_id = stream_id;
-	prtd->gapless = !pdata->legacy_app || READ_ONCE(pdata->offload.gapless);
+	prtd->gapless = !stream->device->qcom_legacy_abi || READ_ONCE(pdata->offload_gapless);
 	prtd->audio_client = q6asm_audio_client_alloc(dev,
 					(q6asm_cb)compress_event_handler,
 					prtd, stream_id, LEGACY_PCM_MODE);
@@ -1179,9 +1179,11 @@ static int q6asm_dai_compr_open(struct snd_soc_component *component,
 	snd_compr_set_runtime_buffer(stream, &prtd->dma_buffer);
 	spin_lock_init(&prtd->lock);
 	runtime->private_data = prtd;
-	if (pdata->legacy_app) {
-		guard(mutex)(&pdata->offload.lock);
-		pdata->offload.stream = prtd;
+	if (stream->device->qcom_legacy_abi) {
+		struct q6asm_legacy_offload *offload = &pdata->offload[stream_id];
+
+		guard(mutex)(&offload->lock);
+		offload->stream = prtd;
 	}
 
 	return 0;
@@ -1204,9 +1206,11 @@ static int q6asm_dai_compr_free(struct snd_soc_component *component,
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 	int ret;
 
-	if (pdata->legacy_app) {
-		guard(mutex)(&pdata->offload.lock);
-		pdata->offload.stream = NULL;
+	if (stream->device->qcom_legacy_abi) {
+		struct q6asm_legacy_offload *offload = &pdata->offload[prtd->fe_id];
+
+		guard(mutex)(&offload->lock);
+		offload->stream = NULL;
 	}
 
 	scoped_guard(spinlock_irqsave, &prtd->lock) {
@@ -1246,6 +1250,14 @@ static int __q6asm_dai_compr_set_codec_params(struct snd_soc_component *componen
 					      const struct snd_codec *codec,
 					      int stream_id, u16 bits)
 {
+	static const u8 legacy_surround[][PCM_MAX_NUM_CHANNEL] = {
+		{ PCM_CHANNEL_FL, PCM_CHANNEL_FR, PCM_CHANNEL_FC, PCM_CHANNEL_LFE,
+		  PCM_CHANNEL_LS, PCM_CHANNEL_RS },
+		{ PCM_CHANNEL_FL, PCM_CHANNEL_FR, PCM_CHANNEL_FC, PCM_CHANNEL_LFE,
+		  PCM_CHANNEL_LS, PCM_CHANNEL_RS, PCM_CHANNEL_CS },
+		{ PCM_CHANNEL_FL, PCM_CHANNEL_FR, PCM_CHANNEL_FC, PCM_CHANNEL_LFE,
+		  PCM_CHANNEL_LB, PCM_CHANNEL_RB, PCM_CHANNEL_LS, PCM_CHANNEL_RS },
+	};
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 	struct q6asm_flac_cfg flac_cfg;
@@ -1260,11 +1272,14 @@ static int __q6asm_dai_compr_set_codec_params(struct snd_soc_component *componen
 	const struct snd_dec_wma *wma;
 	const struct snd_dec_alac *alac;
 	const struct snd_dec_ape *ape;
+	const u8 *channel_map = NULL;
 
 	switch (codec->id) {
 	case SND_AUDIOCODEC_PCM:
+		if (stream->device->qcom_legacy_abi && codec->ch_in >= 6)
+			channel_map = legacy_surround[codec->ch_in - 6];
 		return q6asm_media_format_block_multi_ch_pcm(prtd->audio_client, stream_id,
-					codec->sample_rate, codec->ch_in, NULL, bits,
+					codec->sample_rate, codec->ch_in, channel_map, bits,
 					codec->pcm_format == SNDRV_PCM_FORMAT_S24_3LE ||
 					codec->pcm_format == SNDRV_PCM_FORMAT_S32_LE);
 	case SND_AUDIOCODEC_AAC:
@@ -1451,7 +1466,7 @@ static int q6asm_compr_open_decoder(struct snd_soc_component *component,
 {
 	struct q6asm_dai_rtd *prtd = stream->runtime->private_data;
 	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(component);
-	struct q6asm_legacy_offload *offload = &pdata->offload;
+	struct q6asm_legacy_offload *offload = &pdata->offload[prtd->fe_id];
 	bool pcm_v4 = codec->id == SND_AUDIOCODEC_PCM &&
 		      (codec->pcm_format == SNDRV_PCM_FORMAT_S24_3LE ||
 		       codec->pcm_format == SNDRV_PCM_FORMAT_S32_LE);
@@ -1469,7 +1484,7 @@ static int q6asm_compr_open_decoder(struct snd_soc_component *component,
 		return ret;
 
 	ret = __q6asm_dai_compr_set_codec_params(component, stream, codec, stream_id, bits);
-	if (!ret && pdata->legacy_app) {
+	if (!ret && stream->device->qcom_legacy_abi) {
 		guard(mutex)(&offload->lock);
 		if (offload->gain[0] != Q6ASM_COMPR_UNITY_GAIN ||
 		    offload->gain[1] != Q6ASM_COMPR_UNITY_GAIN)
@@ -2212,51 +2227,49 @@ static int q6asm_compr_volume_put(struct snd_kcontrol *ctl, struct snd_ctl_elem_
 
 static int q6asm_compr_gapless_get(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *value)
 {
-	struct q6asm_legacy_offload *offload = snd_kcontrol_chip(ctl);
+	struct q6asm_dai_data *pdata = snd_kcontrol_chip(ctl);
 
-	value->value.integer.value[0] = READ_ONCE(offload->gapless);
+	value->value.integer.value[0] = READ_ONCE(pdata->offload_gapless);
 	return 0;
 }
 
 static int q6asm_compr_gapless_put(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *value)
 {
-	struct q6asm_legacy_offload *offload = snd_kcontrol_chip(ctl);
+	struct q6asm_dai_data *pdata = snd_kcontrol_chip(ctl);
 	long enabled = value->value.integer.value[0];
-	bool changed;
 
 	if (enabled < 0 || enabled > 1)
 		return -EINVAL;
 
-	guard(mutex)(&offload->lock);
-	changed = offload->gapless != enabled;
-	WRITE_ONCE(offload->gapless, enabled);
-	return changed;
+	return xchg(&pdata->offload_gapless, (bool)enabled) != enabled;
 }
 
-static const struct snd_kcontrol_new q6asm_legacy_compr_controls[] = {
-	{
-		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
-		.name = "Compress Playback 8 Volume",
-		.info = q6asm_compr_volume_info,
-		.get = q6asm_compr_volume_get,
-		.put = q6asm_compr_volume_put,
-	},
-	{
-		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
-		.name = "Compress Gapless Playback",
-		.info = snd_ctl_boolean_mono_info,
-		.get = q6asm_compr_gapless_get,
-		.put = q6asm_compr_gapless_put,
-	},
+static const struct snd_kcontrol_new q6asm_compr_gapless_control = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "Compress Gapless Playback",
+	.info = snd_ctl_boolean_mono_info,
+	.get = q6asm_compr_gapless_get,
+	.put = q6asm_compr_gapless_put,
 };
 
 static int q6asm_compr_new(struct snd_soc_pcm_runtime *rtd)
 {
 	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
 	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(cpu->component);
-	bool legacy = pdata->legacy_app && cpu->driver->id == MSM_FRONTEND_DAI_MULTIMEDIA4 &&
-		      rtd->id == 8;
-	int i, ret;
+	int fe_id = cpu->driver->id;
+	bool primary = fe_id == MSM_FRONTEND_DAI_MULTIMEDIA4 && rtd->id == 8;
+	bool direct = fe_id == MSM_FRONTEND_DAI_MULTIMEDIA7 && rtd->id == 15;
+	bool legacy = pdata->legacy_app && (primary || direct);
+	struct snd_kcontrol_new volume = {
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.info = q6asm_compr_volume_info,
+		.get = q6asm_compr_volume_get,
+		.put = q6asm_compr_volume_put,
+	};
+	char name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
+	struct q6asm_legacy_offload *offload;
+	struct snd_kcontrol *ctl;
+	int ret;
 
 	if (legacy)
 		rtd->dai_link->playback_only = 1;
@@ -2265,10 +2278,21 @@ static int q6asm_compr_new(struct snd_soc_pcm_runtime *rtd)
 		return ret;
 
 	rtd->compr->qcom_legacy_abi = true;
-	for (i = 0; i < ARRAY_SIZE(q6asm_legacy_compr_controls); i++) {
-		struct snd_kcontrol *ctl;
+	offload = &pdata->offload[fe_id];
+	mutex_init(&offload->lock);
+	offload->gain[0] = Q6ASM_COMPR_UNITY_GAIN;
+	offload->gain[1] = Q6ASM_COMPR_UNITY_GAIN;
+	snprintf(name, sizeof(name), "Compress Playback %d Volume", rtd->id);
+	volume.name = name;
+	ctl = snd_ctl_new1(&volume, offload);
+	if (!ctl)
+		return -ENOMEM;
+	ret = snd_ctl_add(rtd->card->snd_card, ctl);
+	if (ret)
+		return ret;
 
-		ctl = snd_ctl_new1(&q6asm_legacy_compr_controls[i], &pdata->offload);
+	if (primary) {
+		ctl = snd_ctl_new1(&q6asm_compr_gapless_control, pdata);
 		if (!ctl)
 			return -ENOMEM;
 		ret = snd_ctl_add(rtd->card->snd_card, ctl);
@@ -2276,7 +2300,7 @@ static int q6asm_compr_new(struct snd_soc_pcm_runtime *rtd)
 			return ret;
 	}
 
-	return q6asm_add_legacy_app_controls(rtd->pcm, pdata->legacy_app, cpu->driver->id);
+	return q6asm_add_legacy_app_controls(rtd->pcm, pdata->legacy_app, fe_id);
 }
 
 static const struct snd_soc_dai_ops q6asm_dai_ops = {
@@ -2354,9 +2378,6 @@ static int q6asm_dai_probe(struct platform_device *pdev)
 		if (!pdata->legacy_app)
 			return -ENOMEM;
 		mutex_init(&pdata->legacy_app->lock);
-		mutex_init(&pdata->offload.lock);
-		pdata->offload.gain[0] = Q6ASM_COMPR_UNITY_GAIN;
-		pdata->offload.gain[1] = Q6ASM_COMPR_UNITY_GAIN;
 	}
 	if (of_property_present(node, "qcom,dma-device")) {
 		if (of_property_present(node, "iommus"))
