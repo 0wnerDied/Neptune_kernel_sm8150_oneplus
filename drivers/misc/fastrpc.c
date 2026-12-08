@@ -261,6 +261,8 @@ struct fastrpc_map {
 	u32 attr;
 	bool legacy_handle;
 	bool dsp_owned;
+	bool legacy_mmap;
+	bool keep_map;
 	struct kref refcount;
 };
 
@@ -623,8 +625,11 @@ static void fastrpc_user_free(struct kref *ref)
 
 	fastrpc_buf_free(fl->init_mem);
 
-	list_for_each_entry_safe(map, m, &fl->maps, node)
+	list_for_each_entry_safe(map, m, &fl->maps, node) {
+		if (map->legacy_mmap && map->keep_map)
+			fastrpc_map_put(map);
 		fastrpc_map_put(map);
+	}
 
 	list_for_each_entry_safe(buf, b, &fl->mmaps, node) {
 		list_del(&buf->node);
@@ -1441,6 +1446,19 @@ static int fastrpc_invoke_send(struct fastrpc_invoke_ctx *ctx, u32 kernel, u32 h
 	}
 	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
 	ctx->sent = !ret;
+	if (fl->legacy && ctx->sent) {
+		spin_lock(&fl->lock);
+		for (i = 0; i < ctx->nbufs; i++) {
+			struct fastrpc_map *map = ctx->maps[i];
+
+			if (map && !map->keep_map &&
+			    (ctx->args[i].attr & FASTRPC_LEGACY_ATTR_KEEP_MAP)) {
+				kref_get(&map->refcount);
+				map->keep_map = true;
+			}
+		}
+		spin_unlock(&fl->lock);
+	}
 	if (ret) {
 		spin_lock_irqsave(&cctx->lock, flags);
 		fastrpc_complete_invoke(ctx, ret);
@@ -2720,7 +2738,7 @@ static int fastrpc_legacy_read_arg(const struct fastrpc_legacy_invoke *inv, unsi
 	if (arg->fd < -1)
 		return -EBADF;
 	if (arg->attr & ~(FASTRPC_LEGACY_ATTR_NOVA | FASTRPC_LEGACY_ATTR_NON_COHERENT |
-			  FASTRPC_LEGACY_ATTR_COHERENT))
+			  FASTRPC_LEGACY_ATTR_COHERENT | FASTRPC_LEGACY_ATTR_KEEP_MAP))
 		return -EOPNOTSUPP;
 	return 0;
 }
@@ -2844,6 +2862,7 @@ static int fastrpc_legacy_map(struct fastrpc_user *fl, struct fastrpc_req_mmap *
 			return err;
 		}
 		map->raddr = req->vaddrout;
+		map->legacy_mmap = true;
 		break;
 	default:
 		return -EOPNOTSUPP;
@@ -2886,6 +2905,7 @@ static int fastrpc_legacy_unmap(struct fastrpc_user *fl, u64 raddr, u64 size)
 	err = fastrpc_munmap_on_dsp(fl, raddr, map->size);
 	if (!err) {
 		map->raddr = 0;
+		map->legacy_mmap = false;
 		fastrpc_map_put(map);
 	}
 	return err;
@@ -2987,6 +3007,66 @@ static int fastrpc_legacy_munmap_ioctl(struct fastrpc_user *fl, unsigned int cmd
 	return err;
 }
 
+static int fastrpc_legacy_munmap_fd(struct fastrpc_user *fl, unsigned int cmd, void __user *argp)
+{
+	struct fastrpc_legacy_munmap_fd req;
+	struct fastrpc_map *map, *iter;
+	struct dma_buf *buf;
+	u64 end;
+	int err = -ENOENT;
+
+	if (in_compat_syscall() && cmd == FASTRPC_LEGACY_COMPAT_IOCTL_MUNMAP_FD) {
+		struct fastrpc_compat_munmap_fd data;
+
+		if (copy_from_user(&data, argp, sizeof(data)))
+			return -EFAULT;
+		req.fd = data.fd;
+		req.va = data.va;
+		req.len = data.len;
+	} else if (!in_compat_syscall() && cmd == FASTRPC_LEGACY_IOCTL_MUNMAP_FD) {
+		if (copy_from_user(&req, argp, sizeof(req)))
+			return -EFAULT;
+	} else {
+		return -ENOTTY;
+	}
+
+	if (req.len < 0 || check_add_overflow(req.va, (u64)req.len, &end))
+		return -EINVAL;
+	mutex_lock(&fl->mutex);
+	if (!fl->dsp_initialized) {
+		err = -EHOSTDOWN;
+		goto unlock;
+	}
+	buf = dma_buf_get(req.fd);
+	if (IS_ERR(buf)) {
+		err = PTR_ERR(buf);
+		goto unlock;
+	}
+	mutex_lock(&fl->cctx->rpmsg_lock);
+	do {
+		map = NULL;
+		spin_lock(&fl->lock);
+		list_for_each_entry(iter, &fl->maps, node) {
+			if (iter->fd == req.fd && iter->buf == buf && iter->keep_map &&
+			    req.len <= iter->size) {
+				map = iter;
+				map->keep_map = false;
+				break;
+			}
+		}
+		spin_unlock(&fl->lock);
+		if (map) {
+			err = 0;
+			fastrpc_map_put(map);
+		}
+	} while (map);
+	mutex_unlock(&fl->cctx->rpmsg_lock);
+	dma_buf_put(buf);
+unlock:
+	mutex_unlock(&fl->mutex);
+	return err;
+}
+
 static long fastrpc_legacy_ioctl(struct file *file, unsigned int cmd,
 				unsigned long arg)
 {
@@ -3013,6 +3093,8 @@ static long fastrpc_legacy_ioctl(struct file *file, unsigned int cmd,
 	case _IOC_NR(FASTRPC_LEGACY_IOCTL_MUNMAP):
 	case _IOC_NR(FASTRPC_LEGACY_IOCTL_MUNMAP_64):
 		return fastrpc_legacy_munmap_ioctl(fl, cmd, (void __user *)arg);
+	case _IOC_NR(FASTRPC_LEGACY_IOCTL_MUNMAP_FD):
+		return fastrpc_legacy_munmap_fd(fl, cmd, (void __user *)arg);
 	default:
 		return fastrpc_legacy_init_process(fl, cmd, (void __user *)arg);
 	}
