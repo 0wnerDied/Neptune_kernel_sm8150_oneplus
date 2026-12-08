@@ -18,7 +18,6 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
-#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/scatterlist.h>
 #include <linux/sched/mm.h>
@@ -34,12 +33,14 @@
 #define KEYMASTER_NAME		"keymaster64"
 #define QSEECOM_DEREGISTER_RETRIES	10
 
-static struct device *qseecom_dev __ro_after_init;
-static bool qseecom_whitelist __ro_after_init;
+static struct device *qseecom_dev;
+static bool qseecom_active;
+static bool qseecom_whitelist;
 
 /* Serialize complete firmware calls and protect the registered listeners. */
 static DEFINE_MUTEX(qseecom_transport_lock);
 static LIST_HEAD(qseecom_listeners);
+static DECLARE_WAIT_QUEUE_HEAD(qseecom_listener_wait);
 static struct dma_buf *qseecom_stalled_buffer;
 
 struct qseecom_buffer {
@@ -63,7 +64,6 @@ struct qseecom_listener {
 	struct list_head node;
 	struct qseecom_buffer buffer;
 	struct mutex lock; /* Protects the listener request state. */
-	wait_queue_head_t wait;
 	struct delayed_work deregister;
 	enum qseecom_listener_state state;
 	unsigned int retries;
@@ -78,6 +78,13 @@ struct qseecom_session {
 	u32 app_id;
 	bool closed;
 };
+
+static bool qseecom_transport_ready(void)
+{
+	lockdep_assert_held(&qseecom_transport_lock);
+
+	return READ_ONCE(qseecom_active) && !qseecom_stalled_buffer;
+}
 
 static void qseecom_put_buffer(struct qseecom_buffer *buffer)
 {
@@ -112,7 +119,7 @@ static int qseecom_query_app(struct qseecom_session *session, void __user *arg)
 		return -EOPNOTSUPP;
 
 	guard(mutex)(&qseecom_transport_lock);
-	if (qseecom_stalled_buffer)
+	if (!qseecom_transport_ready())
 		return -ESHUTDOWN;
 
 	ret = qcom_scm_qseecom_app_get_id(KEYMASTER_NAME, &app_id);
@@ -179,6 +186,13 @@ static int qseecom_get_buffer(struct mm_struct *mm, int fd,
 		goto detach;
 	}
 
+	/* The secure OS consumes host physical addresses without an IOMMU. */
+	if (sgt->nents != 1 || sg_dma_len(sgt->sgl) != dmabuf->size ||
+	    sg_dma_address(sgt->sgl) != sg_phys(sgt->sgl)) {
+		ret = -ERANGE;
+		goto unmap;
+	}
+
 	buffer->dmabuf = dmabuf;
 	buffer->attachment = attachment;
 	buffer->sgt = sgt;
@@ -186,6 +200,8 @@ static int qseecom_get_buffer(struct mm_struct *mm, int fd,
 	buffer->size = size;
 	return 0;
 
+unmap:
+	dma_buf_unmap_attachment_unlocked(attachment, sgt, DMA_BIDIRECTIONAL);
 detach:
 	dma_buf_detach(dmabuf, attachment);
 put_buffer:
@@ -201,6 +217,10 @@ static int qseecom_bind_buffer(struct qseecom_session *session, void __user *arg
 		return -EINVAL;
 	if (copy_from_user(&req, arg, sizeof(req)))
 		return -EFAULT;
+
+	guard(mutex)(&qseecom_transport_lock);
+	if (!qseecom_transport_ready())
+		return -ESHUTDOWN;
 
 	return qseecom_get_buffer(session->mm, req.ifd_data_fd, req.virt_sb_base,
 				  req.sb_len, &session->buffer);
@@ -252,7 +272,7 @@ static void qseecom_deregister_listener(struct work_struct *work)
 	int ret;
 
 	guard(mutex)(&qseecom_transport_lock);
-	if (qseecom_stalled_buffer)
+	if (!qseecom_transport_ready())
 		return;
 
 	ret = qcom_scm_qseecom_legacy_deregister(listener->id);
@@ -289,7 +309,7 @@ static int qseecom_register_listener(struct qseecom_session *session, void __use
 		return -EINVAL;
 
 	guard(mutex)(&qseecom_transport_lock);
-	if (qseecom_stalled_buffer)
+	if (!qseecom_transport_ready())
 		return -ESHUTDOWN;
 	if (qseecom_find_listener(req.listener_id))
 		return -EBUSY;
@@ -301,7 +321,6 @@ static int qseecom_register_listener(struct qseecom_session *session, void __use
 	listener->id = req.listener_id;
 	kref_init(&listener->refcount);
 	mutex_init(&listener->lock);
-	init_waitqueue_head(&listener->wait);
 	INIT_DELAYED_WORK(&listener->deregister, qseecom_deregister_listener);
 	ret = qseecom_get_buffer(session->mm, req.ifd_data_fd, req.virt_sb_base,
 				 req.sb_size, &listener->buffer);
@@ -339,7 +358,7 @@ static int qseecom_close_listener(struct qseecom_session *session)
 
 	scoped_guard(mutex, &listener->lock)
 		WRITE_ONCE(listener->state, QSEECOM_LISTENER_CLOSED);
-	wake_up(&listener->wait);
+	wake_up_all(&qseecom_listener_wait);
 
 	/* The registry holds the buffer until secure deregistration completes. */
 	mod_delayed_work(system_wq, &listener->deregister, 0);
@@ -362,19 +381,20 @@ static int qseecom_dispatch_listener(u32 id)
 			return -ESHUTDOWN;
 		WRITE_ONCE(listener->state, QSEECOM_LISTENER_READY);
 	}
-	wake_up(&listener->wait);
+	wake_up_all(&qseecom_listener_wait);
 
-	ret = wait_event_killable(listener->wait,
+	ret = wait_event_killable(qseecom_listener_wait,
+				  !READ_ONCE(qseecom_active) ||
 				  READ_ONCE(listener->state) == QSEECOM_LISTENER_REPLIED ||
 				  READ_ONCE(listener->state) == QSEECOM_LISTENER_CLOSED);
 	guard(mutex)(&listener->lock);
-	if (listener->state == QSEECOM_LISTENER_REPLIED) {
+	if (READ_ONCE(qseecom_active) && listener->state == QSEECOM_LISTENER_REPLIED) {
 		WRITE_ONCE(listener->state, QSEECOM_LISTENER_IDLE);
 		return 0;
 	}
 
 	WRITE_ONCE(listener->state, QSEECOM_LISTENER_CLOSED);
-	wake_up(&listener->wait);
+	wake_up_all(&qseecom_listener_wait);
 	return ret ? -EINTR : -ESHUTDOWN;
 }
 
@@ -398,12 +418,14 @@ static int qseecom_receive_request(struct qseecom_session *session)
 	}
 
 	for (;;) {
-		ret = wait_event_interruptible(listener->wait, qseecom_listener_ready(listener));
+		ret = wait_event_interruptible(qseecom_listener_wait,
+					       !READ_ONCE(qseecom_active) ||
+					       qseecom_listener_ready(listener));
 		if (ret)
 			break;
 
 		guard(mutex)(&listener->lock);
-		if (listener->state == QSEECOM_LISTENER_CLOSED) {
+		if (!READ_ONCE(qseecom_active) || listener->state == QSEECOM_LISTENER_CLOSED) {
 			ret = -ESHUTDOWN;
 			break;
 		}
@@ -430,7 +452,7 @@ static int qseecom_reply_listener(struct qseecom_session *session)
 
 	dma_wmb();
 	WRITE_ONCE(listener->state, QSEECOM_LISTENER_REPLIED);
-	wake_up(&listener->wait);
+	wake_up_all(&qseecom_listener_wait);
 	return 0;
 }
 
@@ -474,7 +496,7 @@ static int qseecom_send_cmd(struct qseecom_session *session, void __user *arg)
 		return -EFAULT;
 
 	guard(mutex)(&qseecom_transport_lock);
-	if (qseecom_stalled_buffer)
+	if (!qseecom_transport_ready())
 		return -ESHUTDOWN;
 
 	phys = sg_dma_address(buffer->sgt->sgl);
@@ -498,6 +520,8 @@ static long qseecom_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 
 	if (session->mm != current->mm)
 		return -EPERM;
+	if (!READ_ONCE(qseecom_active))
+		return -ESHUTDOWN;
 	if (cmd == QSEECOM_IOCTL_RECEIVE_REQ)
 		return qseecom_receive_request(session);
 
@@ -533,6 +557,9 @@ static long qseecom_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 static int qseecom_open(struct inode *inode, struct file *file)
 {
 	struct qseecom_session *session;
+
+	if (!READ_ONCE(qseecom_active))
+		return -ENODEV;
 
 	if (!current->mm || !(file->f_mode & FMODE_READ) ||
 	    !(file->f_mode & FMODE_WRITE))
@@ -575,7 +602,7 @@ static struct miscdevice qseecom_misc = {
 	.fops = &qseecom_fops,
 };
 
-static int __init qseecom_verify_firmware(void)
+static int qseecom_verify_firmware(void)
 {
 	u32 version, app_id;
 	int ret;
@@ -593,41 +620,71 @@ static int __init qseecom_verify_firmware(void)
 	return app_id ? 0 : -EPROTO;
 }
 
-static int __init qseecom_legacy_init(void)
+static int qseecom_legacy_probe(struct platform_device *pdev)
 {
-	struct device_node *node __free(device_node) = NULL;
-	struct platform_device *pdev;
+	struct device *dev = &pdev->dev;
 	int ret;
 
-	if (!of_machine_is_compatible("oneplus,guacamole") ||
-	    !qcom_scm_is_available())
-		return 0;
-
-	node = of_find_compatible_node(NULL, NULL, "qcom,sm8150-qseecom");
-	if (!node || !of_device_is_available(node))
+	if (!of_machine_is_compatible("oneplus,guacamole"))
 		return -ENODEV;
+	if (!qcom_scm_is_available())
+		return dev_err_probe(dev, -EPROBE_DEFER, "waiting for Qualcomm SCM\n");
+	if (device_iommu_mapped(dev))
+		return dev_err_probe(dev, -EINVAL, "QSEE requires direct physical DMA\n");
 
-	pdev = of_find_device_by_node(node);
-	if (!pdev)
-		return -ENODEV;
+	guard(mutex)(&qseecom_transport_lock);
+	if (qseecom_dev)
+		return -EBUSY;
 
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
 	ret = qseecom_verify_firmware();
-	if (ret) {
-		dev_err_probe(&pdev->dev, ret, "preloaded Keymaster is unavailable\n");
-		goto put_device;
-	}
+	if (ret)
+		return dev_err_probe(dev, ret, "preloaded Keymaster is unavailable\n");
 
 	qseecom_whitelist = qcom_scm_qseecom_legacy_whitelist();
-	qseecom_dev = &pdev->dev;
-	qseecom_misc.parent = qseecom_dev;
+	qseecom_dev = get_device(dev);
+	qseecom_misc.parent = dev;
+	WRITE_ONCE(qseecom_active, true);
 	ret = misc_register(&qseecom_misc);
-	if (!ret)
-		return 0;
+	if (ret) {
+		WRITE_ONCE(qseecom_active, false);
+		qseecom_misc.parent = NULL;
+		qseecom_dev = NULL;
+		put_device(dev);
+	}
 
-put_device:
-	put_device(&pdev->dev);
 	return ret;
 }
-late_initcall(qseecom_legacy_init);
+
+static void qseecom_legacy_remove(struct platform_device *pdev)
+{
+	WRITE_ONCE(qseecom_active, false);
+	wake_up_all(&qseecom_listener_wait);
+	misc_deregister(&qseecom_misc);
+
+	/*
+	 * Drain in-flight SCM calls. The device and unreleased firmware
+	 * allocations stay pinned until reboot.
+	 */
+	scoped_guard(mutex, &qseecom_transport_lock)
+		qseecom_misc.parent = NULL;
+}
+
+static const struct of_device_id qseecom_legacy_of_match[2] = {
+	{ .compatible = "qcom,sm8150-qseecom" },
+};
+
+static struct platform_driver qseecom_legacy_driver = {
+	.probe = qseecom_legacy_probe,
+	.remove = qseecom_legacy_remove,
+	.driver = {
+		.name = "qcom-sm8150-qseecom",
+		.of_match_table = qseecom_legacy_of_match,
+		.suppress_bind_attrs = true,
+	},
+};
+builtin_platform_driver(qseecom_legacy_driver);
 
 MODULE_IMPORT_NS("DMA_BUF");
