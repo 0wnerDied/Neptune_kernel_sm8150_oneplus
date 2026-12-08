@@ -76,3 +76,4 @@ obj-$(CONFIG_PKVM_SMC_FILTER)	+= pkvm-smc/
 obj-$(CONFIG_PKVM_IOMMU_TEMPLATE) += pkvm-iommu-temp/
 obj-$(CONFIG_ONEPLUS_ALERT_SLIDER) += oneplus-alert-slider.o
 obj-$(CONFIG_ONEPLUS_BOOT_MODE)	+= oneplus-boot-mode.o
+obj-$(CONFIG_ONEPLUS_IR_PROXIMITY) += oneplus-ir-proximity.o

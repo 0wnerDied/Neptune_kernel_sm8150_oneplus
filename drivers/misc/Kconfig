@@ -614,6 +614,15 @@ config ONEPLUS_ALERT_SLIDER
 	  To compile this driver as a module, choose M here. The module will
 	  be called oneplus-alert-slider.
 
+config ONEPLUS_IR_PROXIMITY
+	bool "OnePlus 7 Pro infrared proximity emitter power"
+	depends on OF && REGULATOR
+	help
+	  Expose infrared_power_enable to the Android sensors HAL on the
+	  OnePlus 7 Pro. The HAL switches the emitter's dedicated regulator
+	  through this attribute. Build the control in when using the
+	  Guacamole Android device tree and sensor configuration.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"

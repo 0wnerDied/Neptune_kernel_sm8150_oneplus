@@ -20432,6 +20432,7 @@ ONEPLUS GUACAMOLE IR PROXIMITY POWER
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
 F:	Documentation/devicetree/bindings/misc/oneplus,guacamole-ir-proximity.yaml
+F:	drivers/misc/oneplus-ir-proximity.c
 
 ONEPLUS PN8XT NFC AND SECURE ELEMENT
 M:	0wnerDied <l7z@0b1t.tech>
