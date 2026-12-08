@@ -10,6 +10,7 @@ struct v4l2_fh;
 struct v4l2_requestbuffers;
 struct venus_inst;
 struct video_device;
+struct vb2_queue;
 
 #define VIDC_MSM_EVENT_BASE		(V4L2_EVENT_PRIVATE_START + 0x1000)
 #define VIDC_MSM_EVENT_FLUSH_DONE	(VIDC_MSM_EVENT_BASE + 1)
@@ -57,6 +58,7 @@ struct video_device;
 int venus_msm_register_device(struct video_device *vdev, bool encoder);
 void venus_msm_querycap(struct v4l2_capability *cap, bool encoder);
 int venus_msm_reqbufs(struct file *file, void *fh, struct v4l2_requestbuffers *req);
+int venus_msm_prepare_format(struct file *file, struct vb2_queue *q);
 int venus_msm_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf);
 int venus_msm_dqbuf(struct file *file, void *fh, struct v4l2_buffer *buf);
 int venus_msm_subscribe(struct v4l2_fh *fh, const struct v4l2_event_subscription *sub);
