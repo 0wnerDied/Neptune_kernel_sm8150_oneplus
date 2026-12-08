@@ -72,6 +72,10 @@ properties:
     description: Active-high module PVDD enable signal
     maxItems: 1
 
+  ois-controller:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optical image stabilization controller for this module
+
   port:
     $ref: /schemas/graph.yaml#/$defs/port-base
     unevaluatedProperties: false
