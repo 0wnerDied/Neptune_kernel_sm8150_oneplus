@@ -1383,7 +1383,8 @@ void lim_handle_sme_join_result(struct mac_context *mac_ctx,
 					       WLAN_VDEV_SM_EV_CONNECTION_FAIL,
 					       sizeof(param), &param);
 
-	return;
+	if (QDF_IS_STATUS_ERROR(status))
+		pe_err("Failed to deliver join failure: %d", status);
 }
 
 
