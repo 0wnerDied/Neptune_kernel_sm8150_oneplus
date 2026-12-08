@@ -3458,6 +3458,7 @@ F:	include/dt-bindings/soc/qcom*
 F:	include/linux/firmware/qcom
 F:	include/linux/soc/qcom/
 F:	include/soc/qcom/
+F:	include/uapi/linux/qseecom.h
 
 ARM/RDA MICRO ARCHITECTURE
 M:	Manivannan Sadhasivam <mani@kernel.org>
