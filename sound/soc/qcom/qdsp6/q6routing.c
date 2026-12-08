@@ -13,6 +13,7 @@
 #include <linux/cleanup.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
 #include <sound/core.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
@@ -23,10 +24,20 @@
 #include "q6afe.h"
 #include "q6asm.h"
 #include "q6adm.h"
+#include "q6dsp-common.h"
 #include "q6elliptic.h"
 #include "q6routing.h"
 
 #define DRV_NAME "q6routing-component"
+#define Q6ROUTING_LEGACY_CHANNELS	32
+#define Q6ROUTING_LEGACY_CHANNEL_MAX	34
+
+struct q6routing_backend_name {
+	u32 id;
+	char name[24];
+};
+
+static_assert(sizeof(struct q6routing_backend_name) == 28);
 
 #define Q6ROUTING_RX_MIXERS(id)						\
 	SOC_SINGLE_EXT("MultiMedia1", id,				\
@@ -387,6 +398,7 @@ struct port_data {
 	int sample_rate;
 	int bits_per_sample;
 	int channels;
+	u8 channel_map[PCM_MAX_NUM_CHANNEL];
 };
 
 enum q6routing_vi_feedback {
@@ -409,21 +421,22 @@ static struct msm_routing_data *routing_data;
 
 /* Vendor machine-driver indices used by the Guacamole Android mixer ABI. */
 static const struct {
-	int legacy_be;
+	struct q6routing_backend_name legacy;
 	int port_id;
 } q6routing_legacy_ports[] = {
-	{ 2, SLIMBUS_0_RX },
-	{ 3, SLIMBUS_0_TX },
-	{ 9, AFE_PCM_RX },
-	{ 10, AFE_PCM_TX },
-	{ 21, SLIMBUS_1_TX },
-	{ 30, SLIMBUS_6_RX },
-	{ 32, SLIMBUS_7_RX },
-	{ 33, SLIMBUS_7_TX },
-	{ 39, QUATERNARY_MI2S_RX },
-	{ 40, QUATERNARY_MI2S_TX },
-	{ 136, USB_RX },
-	{ 137, USB_TX },
+	{ { 2, "SLIMBUS_0_RX" }, SLIMBUS_0_RX },
+	{ { 3, "SLIMBUS_0_TX" }, SLIMBUS_0_TX },
+	{ { 9, "RT_PROXY_DAI_001_RX" }, AFE_PCM_RX },
+	{ { 10, "RT_PROXY_DAI_002_TX" }, AFE_PCM_TX },
+	{ { 21, "SLIMBUS_1_TX" }, SLIMBUS_1_TX },
+	{ { 30, "SLIMBUS_6_RX" }, SLIMBUS_6_RX },
+	{ { 32, "SLIMBUS_7_RX" }, SLIMBUS_7_RX },
+	{ { 33, "SLIMBUS_7_TX" }, SLIMBUS_7_TX },
+	{ { 39, "QUAT_MI2S_RX" }, QUATERNARY_MI2S_RX },
+	{ { 40, "QUAT_MI2S_TX" }, QUATERNARY_MI2S_TX },
+	{ { 136, "USB_AUDIO_RX" }, USB_RX },
+	{ { 137, "USB_AUDIO_TX" }, USB_TX },
+	{ { 138, "DISPLAY_PORT" }, DISPLAY_PORT_RX },
 };
 
 static_assert(ARRAY_SIZE(q6routing_legacy_ports) == Q6ROUTING_LEGACY_BACKENDS);
@@ -434,7 +447,7 @@ int q6routing_legacy_backend_index(int legacy_be, int stream_type)
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(q6routing_legacy_ports); i++) {
-		if (q6routing_legacy_ports[i].legacy_be == legacy_be &&
+		if (q6routing_legacy_ports[i].legacy.id == legacy_be &&
 		    q6afe_port_is_playback(q6routing_legacy_ports[i].port_id) == playback)
 			return i;
 	}
@@ -479,6 +492,7 @@ static struct q6copp *q6routing_open_copp(struct msm_routing_data *data,
 
 	return q6adm_open(data->dev, port_id, path, port->sample_rate, channels,
 			  NULL_COPP_TOPOLOGY, session->perf_mode, port->bits_per_sample,
+			  port->channel_map,
 			  key.app_type && key.acdb_id ? &key : NULL);
 }
 
@@ -1465,9 +1479,95 @@ static const char * const q6routing_slim7_channel_names[] = {
 
 static SOC_ENUM_SINGLE_EXT_DECL(q6routing_slim7_channels, q6routing_slim7_channel_names);
 
+static int q6routing_backend_names_info(struct snd_kcontrol *ctl, struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_BYTES;
+	info->count = sizeof(struct q6routing_backend_name) * ARRAY_SIZE(q6routing_legacy_ports);
+	return 0;
+}
+
+static int q6routing_backend_names_get(struct snd_kcontrol *ctl, unsigned int __user *tlv,
+					unsigned int size)
+{
+	struct q6routing_backend_name names[ARRAY_SIZE(q6routing_legacy_ports)];
+	unsigned int i;
+
+	if (size < sizeof(names))
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(names); i++)
+		names[i] = q6routing_legacy_ports[i].legacy;
+	return copy_to_user(tlv, names, sizeof(names)) ? -EFAULT : 0;
+}
+
+static int q6routing_backend_map_info(struct snd_kcontrol *ctl, struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	info->count = Q6ROUTING_LEGACY_CHANNELS + 1;
+	info->value.integer.min = 0;
+	info->value.integer.max = LPASS_MAX_PORT - 1;
+	return 0;
+}
+
+static int q6routing_backend_map_put(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(ctl);
+	struct msm_routing_data *data = snd_soc_component_get_drvdata(component);
+	long legacy_be = value->value.integer.value[0];
+	u8 channel_map[PCM_MAX_NUM_CHANNEL] = {};
+	struct port_data *port;
+	unsigned int i;
+	int port_id = -1;
+
+	if (legacy_be < 0 || legacy_be >= LPASS_MAX_PORT)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(q6routing_legacy_ports); i++) {
+		if (legacy_be == q6routing_legacy_ports[i].legacy.id) {
+			port_id = q6routing_legacy_ports[i].port_id;
+			break;
+		}
+	}
+	if (port_id < 0)
+		return -EINVAL;
+	for (i = 0; i < Q6ROUTING_LEGACY_CHANNELS; i++) {
+		long channel = value->value.integer.value[i + 1];
+
+		if (channel < 0 || channel > Q6ROUTING_LEGACY_CHANNEL_MAX)
+			return -EINVAL;
+		if (i < ARRAY_SIZE(channel_map))
+			channel_map[i] = channel;
+		else if (channel)
+			return -EOPNOTSUPP;
+	}
+
+	guard(mutex)(&data->lock);
+	port = &data->port_data[port_id];
+	if (!memcmp(port->channel_map, channel_map, sizeof(channel_map)))
+		return 0;
+	memcpy(port->channel_map, channel_map, sizeof(channel_map));
+	return 1;
+}
+
 static const struct snd_kcontrol_new q6routing_guacamole_controls[] = {
 	SOC_ENUM_EXT("SLIM7_RX ADM Channels", q6routing_slim7_channels,
 		     q6routing_slim7_channels_get, q6routing_slim7_channels_put),
+	{
+		.name = "Backend DAI Name Table",
+		.iface = SNDRV_CTL_ELEM_IFACE_CARD,
+		.access = SNDRV_CTL_ELEM_ACCESS_TLV_READ | SNDRV_CTL_ELEM_ACCESS_TLV_CALLBACK,
+		.info = q6routing_backend_names_info,
+		.tlv.c = snd_soc_bytes_tlv_callback,
+		.private_value = (unsigned long)&(struct soc_bytes_ext) {
+			.max = sizeof(struct q6routing_backend_name) * ARRAY_SIZE(q6routing_legacy_ports),
+			.get = q6routing_backend_names_get,
+		},
+	},
+	{
+		.name = "Backend Device Channel Map",
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.access = SNDRV_CTL_ELEM_ACCESS_WRITE,
+		.info = q6routing_backend_map_info,
+		.put = q6routing_backend_map_put,
+	},
 };
 
 static int q6routing_vi_feedback_get(struct snd_kcontrol *control,
