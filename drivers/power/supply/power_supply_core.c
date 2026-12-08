@@ -696,19 +696,19 @@ EXPORT_SYMBOL_GPL(power_supply_get_by_reference);
 static int power_supply_match_device_fwnode_array(struct device *dev,
 						  void *data)
 {
-	struct match_fwnode_array_param *param =
-		(struct match_fwnode_array_param *)data;
+	struct match_fwnode_array_param *param = data;
 	struct power_supply **psy = param->psy;
 	ssize_t size = param->psy_size;
 	ssize_t *count = &param->psy_count;
 
-	if (!dev->parent || dev_fwnode(dev->parent) != param->parent_fwnode)
+	if (!power_supply_match_device_fwnode(dev, param->parent_fwnode))
 		return 0;
 
 	if (*count >= size)
 		return -EOVERFLOW;
 
 	psy[*count] = dev_to_psy(dev);
+	get_device(dev);
 	atomic_inc(&psy[*count]->use_cnt);
 	(*count)++;
 
@@ -731,8 +731,8 @@ static int power_supply_match_device_fwnode_array(struct device *dev,
  *
  * Return: On success returns the number of power supply objects filled
  * in the @psy array.
- * -EOVERFLOW when size of @psy array is not suffice.
- * -EINVAL when @psy is NULL or @size is 0.
+ * -EOVERFLOW when @size is insufficient. Releases any acquired references.
+ * -EINVAL when @psy is NULL or @size is not positive.
  * -ENODEV when matching fwnode is not found.
  */
 int power_supply_get_by_reference_array(struct fwnode_handle *fwnode,
@@ -741,10 +741,11 @@ int power_supply_get_by_reference_array(struct fwnode_handle *fwnode,
 					ssize_t size)
 {
 	struct fwnode_handle *power_supply_fwnode;
-	int ret;
 	struct match_fwnode_array_param param;
+	ssize_t i;
+	int ret;
 
-	if (!psy || !size)
+	if (!psy || size <= 0)
 		return -EINVAL;
 
 	power_supply_fwnode = fwnode_find_reference(fwnode, property, 0);
@@ -759,6 +760,14 @@ int power_supply_get_by_reference_array(struct fwnode_handle *fwnode,
 				    power_supply_match_device_fwnode_array);
 
 	fwnode_handle_put(power_supply_fwnode);
+
+	if (ret) {
+		for (i = 0; i < param.psy_count; i++) {
+			power_supply_put(psy[i]);
+			psy[i] = NULL;
+		}
+		return ret;
+	}
 
 	return param.psy_count;
 }
