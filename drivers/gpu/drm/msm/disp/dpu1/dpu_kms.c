@@ -11,12 +11,14 @@
 
 #include <linux/debugfs.h>
 #include <linux/dma-buf.h>
+#include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/pm_opp.h>
 
 #include <drm/drm_crtc.h>
 #include <drm/drm_file.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_property.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_writeback.h>
 
@@ -834,6 +836,15 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
 	}
 
 	max_crtc_count = min(catalog->mixer_count, num_encoders);
+
+	if (of_machine_is_compatible("oneplus,guacamole")) {
+		dpu_kms->plane_cust =
+			drm_property_create_range(dev, 0, "PLANE_CUST",
+						  DPU_PLANE_CUSTOM_NONE,
+						  DPU_PLANE_CUSTOM_AOD);
+		if (!dpu_kms->plane_cust)
+			return -ENOMEM;
+	}
 
 	/* Create the planes, keeping track of one primary/cursor per crtc */
 	for (i = 0; i < catalog->sspp_count; i++) {

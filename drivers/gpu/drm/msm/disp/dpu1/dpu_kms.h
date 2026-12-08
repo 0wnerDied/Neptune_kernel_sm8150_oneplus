@@ -61,6 +61,7 @@ struct dpu_kms {
 	struct drm_device *dev;
 	const struct dpu_mdss_cfg *catalog;
 	const struct qcom_ubwc_cfg_data *mdss;
+	struct drm_property *plane_cust;
 
 	/* io/register spaces: */
 	void __iomem *mmio, *vbif;
