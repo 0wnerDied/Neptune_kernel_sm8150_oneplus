@@ -29,8 +29,9 @@
 			       <&pm8150b_gpios 2 GPIO_ACTIVE_HIGH>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&aboard_id0 &aboard_id1>;
-		oneplus,haptics = <&aw8697>;
 	};
+
+		oneplus,haptics = <&aw8697>;
 
 	guacamole_battery: battery {
 		compatible = "simple-battery";
@@ -52,6 +53,15 @@
 		compatible = "qcom,sm8150-smp2p-sleepstate";
 		interrupts-extended = <&slpi_sleepstate_in 0 IRQ_TYPE_EDGE_RISING>;
 		qcom,smem-states = <&slpi_sleepstate_out 12>;
+	};
+
+	touch_vdd: regulator-touch-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "touch-vdd-1p8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		pinctrl-0 = <&touch_vdd_state>;
+		pinctrl-names = "default";
 	};
 
 	chosen {
@@ -149,6 +159,11 @@
 &dispcc {
 	status = "disabled";
 };
+
+&gpi_dma2 {
+	status = "okay";
+};
+
 	dash@26 {
 	tfa_receiver: amplifier@34 {
 	tfa_speaker: amplifier@35 {
@@ -169,6 +184,30 @@
 	};
 
 	fuel_gauge: fuel-gauge@55 {
+&i2c17 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	touchscreen@48 {
+		compatible = "samsung,s6sy761";
+		reg = <0x48>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <122 IRQ_TYPE_LEVEL_LOW>;
+
+		avdd-supply = <&vreg_l17a_3p0>;
+		vdd-supply = <&touch_vdd>;
+
+		pinctrl-0 = <&touch_irq_state>, <&touch_reset_state>;
+		pinctrl-names = "default";
+
+		samsung,proximity-sensor;
+		touchscreen-size-x = <1440>;
+		touchscreen-size-y = <3120>;
+	};
+};
+
+		aw8697: vibrator@5a {
 			monitored-battery = <&guacamole_battery>;
 			qcom,fuel-gauge = <&fuel_gauge>;
 			qcom,usb-data-controller = <&usb_1_dwc3>;
@@ -185,15 +224,19 @@
 &pon {
 	qcom,disable-key-s2-reset;
 	qcom,s3-src = "kpdpwr-and-resin";
-};
-		aw8697: vibrator@5a {
-		samsung,proximity-sensor;
 	aboard_id0: aboard-id0-state {
 		pins = "gpio1";
 		function = "normal";
 		power-source = <0>;
 		bias-disable;
 		input-enable;
+	};
+
+	usb_vbus_cutoff: usb-vbus-cutoff-state {
+		pins = "gpio9";
+		function = "normal";
+		power-source = <1>;
+		output-low;
 	};
 
 	aboard_id1: aboard-id1-state {
@@ -204,70 +247,15 @@
 		input-enable;
 	};
 
-
 &qseecom_mem {
 	compatible = "shared-dma-pool";
-	qcom,dma-device = <&audio_dma>;
-	pinctrl-0 = <&stm6620_ship_mode_default>;
-			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
-			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
-			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
-	interconnect-names = "gfx-mem", "cpu-cfg";
-&gpucc {
-	qcom,qmp = <&aoss_qmp>;
-&usb_1_hsphy {
-	qcom,hs-disconnect-bp = <2156>;
-	qcom,squelch-detector-bp = <0>;
-	qcom,hs-amplitude-bp = <650>;
-	qcom,pre-emphasis-duration-bp = <20000>;
-	qcom,pre-emphasis-amplitude-bp = <40000>;
-	qcom,hs-rise-fall-time-bp = <5430>;
-	qcom,hs-crossover-voltage-microvolt = <28000>;
-	qcom,hs-output-impedance-micro-ohms = <0>;
-	compatible = "oneplus,guacamole-qmp-usb3-dp-phy",
-		     "qcom,sm8150-qmp-usb3-dp-phy";
-	usb_vbus_cutoff: usb-vbus-cutoff-state {
-		pins = "gpio9";
-		function = "normal";
-		power-source = <1>;
-		output-low;
-	};
-
 };
 
-&slpi_smp2p {
-	wakeup-source;
-
-	slpi_sleepstate_out: sleepstate-out {
-		qcom,entry-name = "sleepstate";
-		#qcom,smem-state-cells = <1>;
-	};
-
-	slpi_sleepstate_in: sleepstate-in {
-		qcom,entry-name = "sleepstate_see";
-		interrupt-controller;
-		#address-cells = <0>;
-		#interrupt-cells = <2>;
-	};
-};
-
-};
-
-
-	debug_uart_active: debug-uart-active-state {
-		pins = "gpio85", "gpio86";
-		function = "qup12";
-		drive-strength = <2>;
-		bias-disable;
-	};
-};
-
-&uart2 {
-	pinctrl-0 = <&debug_uart_active>;
-	pinctrl-1 = <&debug_uart_idle>;
-	pinctrl-2 = <&debug_uart_idle>;
-	pinctrl-names = "default", "sleep", "init";
+&qupv3_id_2 {
 	status = "okay";
+};
+
+	qcom,dma-device = <&audio_dma>;
 };
 
 &q6adm {
@@ -279,6 +267,15 @@
 };
 
 &q6core {
+&tlmm {
+	pinctrl-0 = <&stm6620_ship_mode_default>;
+
+	debug_uart_active: debug-uart-active-state {
+		pins = "gpio85", "gpio86";
+		function = "qup12";
+		drive-strength = <2>;
+		bias-disable;
+	};
 		};
 	};
 
@@ -302,10 +299,79 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
+	touch_irq_state: touch-irq-state {
+		pins = "gpio122";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	touch_reset_state: touch-reset-state {
+		pins = "gpio54";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+		output-high;
+	};
+
+	touch_vdd_state: touch-vdd-state {
+		pins = "gpio119";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+};
+
+&vreg_l17a_3p0 {
+	regulator-min-microvolt = <3008000>;
+};
 	dai@8 {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
 	};
 
+};
+
+&uart2 {
+	pinctrl-0 = <&debug_uart_active>;
+	pinctrl-1 = <&debug_uart_idle>;
+	pinctrl-2 = <&debug_uart_idle>;
+	pinctrl-names = "default", "sleep", "init";
+	status = "okay";
+};
+
+};
+
+&usb_1_hsphy {
+	qcom,hs-disconnect-bp = <2156>;
+	qcom,squelch-detector-bp = <0>;
+	qcom,hs-amplitude-bp = <650>;
+	qcom,pre-emphasis-duration-bp = <20000>;
+	qcom,pre-emphasis-amplitude-bp = <40000>;
+	qcom,hs-rise-fall-time-bp = <5430>;
+	qcom,hs-crossover-voltage-microvolt = <28000>;
+	qcom,hs-output-impedance-micro-ohms = <0>;
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
+			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
+			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
+	interconnect-names = "gfx-mem", "cpu-cfg";
+};
+
+&gpucc {
+	qcom,qmp = <&aoss_qmp>;
+&slpi_smp2p {
+	wakeup-source;
+
+	slpi_sleepstate_out: sleepstate-out {
+		qcom,entry-name = "sleepstate";
+		#qcom,smem-state-cells = <1>;
+	};
+
+	slpi_sleepstate_in: sleepstate-in {
+		qcom,entry-name = "sleepstate_see";
+		interrupt-controller;
+		#address-cells = <0>;
+		#interrupt-cells = <2>;
+	};
 };
 
 &q6routing {
@@ -328,6 +394,8 @@
 
 	slim0-hostless-dai-link {
 		link-name = "SLIMBUS_0 Hostless";
+	compatible = "oneplus,guacamole-qmp-usb3-dp-phy",
+		     "qcom,sm8150-qmp-usb3-dp-phy";
 
 		cpu {
 			sound-dai = <&q6routing 2>;
