@@ -811,7 +811,7 @@ QDF_STATUS wlansap_start_bss(struct sap_context *sap_ctx,
 
 	/* Fill in the event structure for FSM */
 	sap_event.event = eSAP_HDD_START_INFRA_BSS;
-	sap_event.params = 0;    /* pSapPhysLinkCreate */
+	sap_event.params = NULL;    /* pSapPhysLinkCreate */
 
 	/* Store the HDD callback in SAP context */
 	sap_ctx->sap_event_cb = sap_event_cb;
@@ -870,7 +870,7 @@ QDF_STATUS wlansap_stop_bss(struct sap_context *sap_ctx)
 
 	/* Fill in the event structure for FSM */
 	sap_event.event = eSAP_HDD_STOP_INFRA_BSS;
-	sap_event.params = 0;
+	sap_event.params = NULL;
 
 	/* Handle event */
 	qdf_status = sap_fsm(sap_ctx, &sap_event);

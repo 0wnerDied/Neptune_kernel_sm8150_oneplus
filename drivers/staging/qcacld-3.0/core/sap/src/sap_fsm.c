@@ -1239,7 +1239,7 @@ static QDF_STATUS sap_goto_init(struct sap_context *sap_ctx)
 
 	/* hardcoded event */
 	sap_event.event = eSAP_MAC_READY_FOR_CONNECTIONS;
-	sap_event.params = 0;
+	sap_event.params = NULL;
 	sap_event.u1 = 0;
 	sap_event.u2 = 0;
 	/* Handle event */
@@ -3718,7 +3718,7 @@ void sap_dfs_cac_timer_callback(void *data)
 			sap_ctx->chan_freq, sap_ctx);
 
 	sap_event.event = eSAP_DFS_CHANNEL_CAC_END;
-	sap_event.params = 0;
+	sap_event.params = NULL;
 	sap_event.u1 = 0;
 	sap_event.u2 = 0;
 
