@@ -75,7 +75,7 @@ static void htt_rx_frag_set_last_msdu(struct htt_pdev_t *pdev, qdf_nbuf_t msg)
 	qdf_nbuf_t msdu;
 	struct htt_host_rx_desc_base *rx_desc;
 	int start_idx;
-	uint8_t *p_fw_msdu_rx_desc = 0;
+	uint8_t *p_fw_msdu_rx_desc = NULL;
 
 	msg_word = (uint32_t *) qdf_nbuf_data(msg);
 	num_msdu_bytes = HTT_RX_FRAG_IND_FW_RX_DESC_BYTES_GET(
@@ -703,6 +703,7 @@ static void htt_t2h_lp_msg_handler(void *context, qdf_nbuf_t htt_t2h_msg,
 		break;
 		}
 		}
+		break;
 	}
 
 	default:
@@ -1071,7 +1072,7 @@ void htt_t2h_msg_handler(void *context, HTC_PACKET *pkt)
 					(QDF_NBUF_CB_PADDR(_buf)),	\
 					(skb_end_pointer(_buf) -	\
 					(_buf)->data),			\
-					PCI_DMA_FROMDEVICE);		\
+					DMA_FROM_DEVICE);		\
 	} while (0)
 
 /**
@@ -1488,7 +1489,7 @@ int16_t htt_rx_ind_rssi_dbm(htt_pdev_handle pdev, qdf_nbuf_t rx_ind_msg)
 		return HTT_RSSI_INVALID;
 
 	rssi = HTT_RX_IND_RSSI_CMB_GET(*msg_word);
-	return (HTT_TGT_RSSI_INVALID == rssi) ?
+	return (HTT_TGT_RSSI_INVALID == (u8)rssi) ?
 	       HTT_RSSI_INVALID : rssi;
 }
 
@@ -1524,7 +1525,7 @@ htt_rx_ind_rssi_dbm_chain(htt_pdev_handle pdev, qdf_nbuf_t rx_ind_msg,
 	msg_word += 1 + chain;
 
 	rssi = HTT_RX_IND_RSSI_PRI20_GET(*msg_word);
-	return (HTT_TGT_RSSI_INVALID == rssi) ?
+	return (HTT_TGT_RSSI_INVALID == (u8)rssi) ?
 		HTT_RSSI_INVALID :
 		rssi;
 }
