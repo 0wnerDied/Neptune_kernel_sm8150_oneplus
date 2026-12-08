@@ -397,18 +397,16 @@ static QDF_STATUS extract_twt_disable_comp_event_tlv(wmi_unified_t wmi_handle,
 	wmi_twt_disable_complete_event_fixed_param *ev;
 
 	param_buf = (WMI_TWT_DISABLE_COMPLETE_EVENTID_param_tlvs *)evt_buf;
-	if (!param_buf) {
-		WMI_LOGE("evt_buf is NULL");
+	if (!param_buf || !param_buf->fixed_param || !params) {
+		WMI_LOGE("Invalid TWT disable completion");
 		return QDF_STATUS_E_INVAL;
 	}
 
 	ev = param_buf->fixed_param;
 
-#if 0
 	params->pdev_id =
-		wmi_handle->ops->convert_pdev_id_target_to_host(ev->pdev_id);
-	params->status = ev->status;
-#endif
+		wmi_handle->ops->convert_pdev_id_target_to_host(wmi_handle,
+								ev->pdev_id);
 
 	return QDF_STATUS_SUCCESS;
 }
