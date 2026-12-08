@@ -10,6 +10,7 @@
 #include "core.h"
 #include "helpers.h"
 #include "msm_vidc.h"
+#include "secure.h"
 #include "vdec.h"
 
 static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
@@ -53,6 +54,8 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	case VIDC_MSM_CID_OPERATING_RATE:
 	case VIDC_MSM_CID_LOW_LATENCY:
 		return venus_msm_session_control(inst, ctrl->id, ctrl->val);
+	case VIDC_MSM_CID_SECURE:
+		return venus_secure_enable(inst);
 	case V4L2_CID_MPEG_VIDEO_DEC_CONCEAL_COLOR:
 		ctr->conceal_color = *ctrl->p_new.p_s64;
 		break;
@@ -166,6 +169,8 @@ static void vdec_msm_ctrl_init(struct venus_inst *inst)
 			      V4L2_CTRL_TYPE_INTEGER, 0, INT_MAX, 0),
 		VIDC_MSM_CTRL(VIDC_MSM_CID_LOW_LATENCY, "Low Latency Mode",
 			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 0),
+		{ .id = VIDC_MSM_CID_SECURE, .name = "Secure Mode",
+		  .type = V4L2_CTRL_TYPE_BUTTON },
 	};
 	struct v4l2_ctrl *ctrl;
 	unsigned int i;

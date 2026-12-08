@@ -21,6 +21,7 @@
 #include "msm_vidc.h"
 #include "vdec.h"
 #include "pm_helpers.h"
+#include "secure.h"
 
 static int vdec_msm_continue(struct venus_inst *inst);
 
@@ -355,6 +356,8 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 		return -EINVAL;
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+		if (inst->secure && !venus_secure_codec(fmt->pixfmt))
+			return -EINVAL;
 		pixfmt_out = pixmp->pixelformat;
 		pixfmt_cap = inst->fmt_cap->pixfmt;
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
@@ -930,6 +933,10 @@ static int vdec_session_init(struct venus_inst *inst)
 	else if (ret)
 		return ret;
 
+	ret = venus_secure_configure(inst);
+	if (ret)
+		goto deinit;
+
 	ret = venus_helper_set_input_resolution(inst, frame_width_min(inst),
 						frame_height_min(inst));
 	if (ret)
@@ -1311,6 +1318,10 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 	int ret;
 
 	mutex_lock(&inst->lock);
+	if (!venus_secure_usable(inst)) {
+		ret = -EIO;
+		goto buffers_done;
+	}
 
 	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		if (inst->core->msm_vidc) {
@@ -1344,6 +1355,9 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 put_power:
 	vdec_pm_put(inst, false);
 error:
+	if (inst->state >= INST_LOAD_RESOURCES)
+		venus_secure_fail(inst);
+buffers_done:
 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_QUEUED);
 	mutex_unlock(&inst->lock);
 	return ret;
@@ -1380,7 +1394,8 @@ static int vdec_stop_capture(struct venus_inst *inst)
 	case VENUS_DEC_STATE_DRC:
 		ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT, true);
 		inst->codec_state = VENUS_DEC_STATE_CAPTURE_SETUP;
-		venus_helper_free_dpb_bufs(inst);
+		if (!ret || !inst->secure)
+			venus_helper_free_dpb_bufs(inst);
 		break;
 	default:
 		break;
@@ -1426,6 +1441,9 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 	else
 		ret = vdec_stop_output(inst);
 
+	if (ret)
+		venus_secure_fail(inst);
+
 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
 
 	inst->session_error = 0;
@@ -1445,31 +1463,35 @@ unlock:
 static void vdec_session_release(struct venus_inst *inst)
 {
 	struct venus_core *core = inst->core;
-	int ret, abort = 0;
+	int ret;
 
 	vdec_pm_get(inst);
 
 	mutex_lock(&inst->lock);
 	inst->codec_state = VENUS_DEC_STATE_DEINIT;
 
-	ret = hfi_session_stop(inst);
-	abort = (ret && ret != -EINVAL) ? 1 : 0;
-	ret = hfi_session_unload_res(inst);
-	abort = (ret && ret != -EINVAL) ? 1 : 0;
-	ret = venus_helper_unregister_bufs(inst);
-	abort = (ret && ret != -EINVAL) ? 1 : 0;
-	ret = venus_helper_intbufs_free(inst);
-	abort = (ret && ret != -EINVAL) ? 1 : 0;
+	hfi_session_stop(inst);
+	hfi_session_unload_res(inst);
+	venus_helper_unregister_bufs(inst);
+	venus_helper_intbufs_free(inst);
 	ret = hfi_session_deinit(inst);
-	abort = (ret && ret != -EINVAL) ? 1 : 0;
 
-	if (inst->session_error || test_bit(0, &core->sys_error))
-		abort = 1;
+	if (inst->secure) {
+		if (ret || test_bit(0, &core->sys_error)) {
+			ret = hfi_session_abort(inst);
+			if (ret)
+				venus_secure_fail(inst);
+			else
+				inst->state = INST_UNINIT;
+		}
+		venus_helper_retire_secure_bufs(inst);
+	} else {
+		if ((ret && ret != -EINVAL) || inst->session_error ||
+		    test_bit(0, &core->sys_error))
+			hfi_session_abort(inst);
+		venus_helper_free_dpb_bufs(inst);
+	}
 
-	if (abort)
-		hfi_session_abort(inst);
-
-	venus_helper_free_dpb_bufs(inst);
 	venus_pm_load_scale(inst);
 	INIT_LIST_HEAD(&inst->registeredbufs);
 	mutex_unlock(&inst->lock);
@@ -1985,7 +2007,10 @@ static int vdec_close(struct file *file)
 
 	vdec_pm_get(inst);
 	cancel_work_sync(&inst->delayed_process_work);
+	if (inst->secure && !inst->buf_count && inst->state != INST_UNINIT)
+		vdec_session_release(inst);
 	venus_close_common(inst, file);
+	venus_secure_close(inst);
 	ida_destroy(&inst->dpb_ids);
 	vdec_pm_put(inst, false);
 

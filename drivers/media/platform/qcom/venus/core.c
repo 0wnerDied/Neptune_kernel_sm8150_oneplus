@@ -28,6 +28,7 @@
 #include "firmware.h"
 #include "pm_helpers.h"
 #include "hfi_venus_io.h"
+#include "secure.h"
 
 static void venus_coredump(struct venus_core *core)
 {
@@ -72,7 +73,10 @@ static void venus_event_notify(struct venus_core *core, u32 event)
 		return;
 
 	mutex_lock(&core->lock);
-	set_bit(0, &core->sys_error);
+	if (test_and_set_bit(0, &core->sys_error)) {
+		mutex_unlock(&core->lock);
+		return;
+	}
 	set_bit(0, &core->dump_core);
 	list_for_each_entry(inst, &core->instances, list)
 		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
@@ -95,6 +99,7 @@ static void venus_sys_error_handler(struct work_struct *work)
 	int ret, i, max_attempts = RPM_WAIT_FOR_IDLE_MAX_ATTEMPTS;
 	const char *err_msg = "";
 	bool failed = false;
+	bool stopped;
 
 	ret = pm_runtime_get_sync(core->dev);
 	if (ret < 0) {
@@ -114,7 +119,9 @@ static void venus_sys_error_handler(struct work_struct *work)
 
 	mutex_lock(&core->lock);
 
-	venus_shutdown(core);
+	stopped = !venus_shutdown(core);
+	if (stopped)
+		venus_secure_reclaim(core);
 
 	if (test_bit(0, &core->dump_core)) {
 		venus_coredump(core);
@@ -139,6 +146,8 @@ static void venus_sys_error_handler(struct work_struct *work)
 	}
 
 	ret = venus_boot(core);
+	if (!ret && !stopped)
+		venus_secure_reclaim(core);
 	if (ret && !failed) {
 		err_msg = "boot Venus";
 		failed = true;
@@ -570,6 +579,9 @@ static int venus_probe(struct platform_device *pdev)
 
 	INIT_LIST_HEAD(&core->instances);
 	mutex_init(&core->lock);
+	spin_lock_init(&core->secure_lock);
+	INIT_LIST_HEAD(&core->secure_retired);
+	atomic_set(&core->secure_count, 0);
 	INIT_DELAYED_WORK(&core->work, venus_sys_error_handler);
 	init_waitqueue_head(&core->sys_err_done);
 
@@ -681,7 +693,8 @@ static void venus_remove(struct platform_device *pdev)
 		ret = hfi_core_deinit(core, true);
 		WARN_ON(ret);
 
-		venus_shutdown(core);
+		if (!venus_shutdown(core))
+			venus_secure_reclaim(core);
 	}
 	of_platform_depopulate(dev);
 
@@ -1224,6 +1237,7 @@ static const struct venus_resources sm8150_res = {
 	.cp_size = VENUS_NP_RESERVE_IOVA_SIZE,
 	.cp_nonpixel_start = 0x1000000,
 	.cp_nonpixel_size = 0x24800000,
+	.max_secure_sessions = 3,
 	.fwname = "qcom/sm8150/venus.mdt",
 	.dec_nodename = "video-decoder",
 	.enc_nodename = "video-encoder",
