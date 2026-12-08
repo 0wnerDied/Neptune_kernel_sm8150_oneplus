@@ -104,7 +104,7 @@ qdf_dentry_t qdf_debugfs_create_file(const char *name, uint16_t mode,
  * @f: the format string to use
  * @...: arguments for the format string
  */
-void qdf_debugfs_printf(qdf_debugfs_file_t file, const char *f, ...);
+__printf(2, 3) void qdf_debugfs_printf(qdf_debugfs_file_t file, const char *f, ...);
 
 /**
  * qdf_debugfs_hexdump() - print hexdump into debugfs file
@@ -143,12 +143,9 @@ void qdf_debugfs_write(qdf_debugfs_file_t file, const uint8_t *buf,
  * @mode: qdf file mode
  * @parent: parent node. If NULL, defaults to base 'qdf_debugfs_root'
  * @value: pointer to a u8 variable (global/static)
- *
- * Return: dentry for the file; NULL in case of failure.
- *
  */
-qdf_dentry_t qdf_debugfs_create_u8(const char *name, uint16_t mode,
-				   qdf_dentry_t parent, u8 *value);
+void qdf_debugfs_create_u8(const char *name, umode_t mode,
+			   qdf_dentry_t parent, u8 *value);
 
 /**
  * qdf_debugfs_create_u16() - create a debugfs file for a u16 variable
@@ -156,12 +153,9 @@ qdf_dentry_t qdf_debugfs_create_u8(const char *name, uint16_t mode,
  * @mode: qdf file mode
  * @parent: parent node. If NULL, defaults to base 'qdf_debugfs_root'
  * @value: pointer to a u16 variable (global/static)
- *
- * Return: dentry for the file; NULL in case of failure.
- *
  */
-qdf_dentry_t qdf_debugfs_create_u16(const char *name, uint16_t mode,
-				    qdf_dentry_t parent, u16 *value);
+void qdf_debugfs_create_u16(const char *name, umode_t mode,
+			    qdf_dentry_t parent, u16 *value);
 
 /**
  * qdf_debugfs_create_u32() - create a debugfs file for a u32 variable
@@ -169,12 +163,9 @@ qdf_dentry_t qdf_debugfs_create_u16(const char *name, uint16_t mode,
  * @mode: qdf file mode
  * @parent: parent node. If NULL, defaults to base 'qdf_debugfs_root'
  * @value: pointer to a u32 variable (global/static)
- *
- * Return: dentry for the file; NULL in case of failure.
- *
  */
-qdf_dentry_t qdf_debugfs_create_u32(const char *name, uint16_t mode,
-				    qdf_dentry_t parent, u32 *value);
+void qdf_debugfs_create_u32(const char *name, umode_t mode,
+			    qdf_dentry_t parent, u32 *value);
 
 /**
  * qdf_debugfs_create_u64() - create a debugfs file for a u64 variable
@@ -182,12 +173,9 @@ qdf_dentry_t qdf_debugfs_create_u32(const char *name, uint16_t mode,
  * @mode: qdf file mode
  * @parent: parent node. If NULL, defaults to base 'qdf_debugfs_root'
  * @value: pointer to a u64 variable (global/static)
- *
- * Return: dentry for the file; NULL in case of failure.
- *
  */
-qdf_dentry_t qdf_debugfs_create_u64(const char *name, uint16_t mode,
-				    qdf_dentry_t parent, u64 *value);
+void qdf_debugfs_create_u64(const char *name, umode_t mode,
+			    qdf_dentry_t parent, u64 *value);
 
 /**
  * qdf_debugfs_create_atomic() - create a debugfs file for an atomic variable
@@ -195,13 +183,10 @@ qdf_dentry_t qdf_debugfs_create_u64(const char *name, uint16_t mode,
  * @mode: qdf file mode
  * @parent: parent node. If NULL, defaults to base 'qdf_debugfs_root'
  * @value: pointer to an atomic variable (global/static)
- *
- * Return: dentry for the file; NULL in case of failure.
- *
  */
-qdf_dentry_t qdf_debugfs_create_atomic(const char *name, uint16_t mode,
-				       qdf_dentry_t parent,
-				       qdf_atomic_t *value);
+void qdf_debugfs_create_atomic(const char *name, umode_t mode,
+			       qdf_dentry_t parent,
+			       qdf_atomic_t *value);
 
 /**
  * qdf_debugfs_create_string() - create a debugfs file for a string
@@ -275,7 +260,7 @@ qdf_dentry_t qdf_debugfs_create_file_simplified(const char *name, uint16_t mode,
  * string into the debugfs file.
  * This function can be passed when the argument is of type qdf_abstract_print
  */
-int qdf_debugfs_printer(void *priv, const char *fmt, ...);
+__printf(2, 3) int qdf_debugfs_printer(void *priv, const char *fmt, ...);
 
 #else /* WLAN_DEBUGFS */
 
@@ -299,8 +284,10 @@ qdf_debugfs_create_file(const char *name, uint16_t mode, qdf_dentry_t parent,
 	return NULL;
 }
 
-static inline void qdf_debugfs_printf(qdf_debugfs_file_t file, const char *f,
-				      ...)
+static inline __printf(2, 3)
+void qdf_debugfs_printf(qdf_debugfs_file_t file,
+			const char *f,
+			...)
 {
 }
 
@@ -320,43 +307,38 @@ static inline void qdf_debugfs_write(qdf_debugfs_file_t file,
 {
 }
 
-static inline qdf_dentry_t qdf_debugfs_create_u8(const char *name,
-						 uint16_t mode,
-						 qdf_dentry_t parent, u8 *value)
+static inline void qdf_debugfs_create_u8(const char *name,
+					 umode_t mode,
+					 qdf_dentry_t parent, u8 *value)
 {
-	return NULL;
 }
 
-static inline qdf_dentry_t qdf_debugfs_create_u16(const char *name,
-						  uint16_t mode,
-						  qdf_dentry_t parent,
-						  u16 *value)
+static inline void qdf_debugfs_create_u16(const char *name,
+					  umode_t mode,
+					  qdf_dentry_t parent,
+					  u16 *value)
 {
-	return NULL;
 }
 
-static inline qdf_dentry_t qdf_debugfs_create_u32(const char *name,
-						  uint16_t mode,
-						  qdf_dentry_t parent,
-						  u32 *value)
+static inline void qdf_debugfs_create_u32(const char *name,
+					  umode_t mode,
+					  qdf_dentry_t parent,
+					  u32 *value)
 {
-	return NULL;
 }
 
-static inline qdf_dentry_t qdf_debugfs_create_u64(const char *name,
-						  uint16_t mode,
-						  qdf_dentry_t parent,
-						  u64 *value)
+static inline void qdf_debugfs_create_u64(const char *name,
+					  umode_t mode,
+					  qdf_dentry_t parent,
+					  u64 *value)
 {
-	return NULL;
 }
 
-static inline qdf_dentry_t qdf_debugfs_create_atomic(const char *name,
-						     uint16_t mode,
-						     qdf_dentry_t parent,
-						     qdf_atomic_t *value)
+static inline void qdf_debugfs_create_atomic(const char *name,
+					     umode_t mode,
+					     qdf_dentry_t parent,
+					     qdf_atomic_t *value)
 {
-	return NULL;
 }
 
 static inline qdf_dentry_t debugfs_create_string(const char *name,
@@ -378,7 +360,7 @@ qdf_dentry_t qdf_debugfs_create_file_simplified(const char *name, uint16_t mode,
 	return NULL;
 }
 
-static inline
+static inline __printf(2, 3)
 int qdf_debugfs_printer(void *priv, const char *fmt, ...)
 {
 	return 0;
