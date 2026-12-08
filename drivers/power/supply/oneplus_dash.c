@@ -40,6 +40,7 @@
 #define DASH_NOTIFY_FIRMWARE_UPDATE	_IO(0xff, 1)
 #define DASH_NOTIFY_FAST_PRESENT	_IOW(0xff, 2, int)
 #define DASH_NOTIFY_FAST_ABSENT		_IOW(0xff, 3, int)
+#define DASH_NOTIFY_ALLOW_READING_IIC	_IOW(0xff, 10, int)
 #define DASH_NOTIFY_REQUEST_IRQ		_IO(0xff, 13)
 #define DASH_MCU_RX_SETTLE_US		25000
 #define DASH_GAUGE_WATCHDOG_MS		15000
@@ -55,12 +56,14 @@
 enum dash_mcu_event {
 	DASH_MCU_FAST_PRESENT = 0x52,
 	DASH_MCU_FAST_ABSENT = 0x54,
+	DASH_MCU_GAUGE_READY = 0x58,
 };
 
 enum dash_irq_state {
 	DASH_IRQ_MASKED,
 	DASH_IRQ_ARMED,
 	DASH_IRQ_PENDING,
+	DASH_IRQ_RESYNC,
 };
 
 struct dash_event {
@@ -299,6 +302,18 @@ static void dash_arm_irq(struct oneplus_dash *dash)
 	enable_irq(dash->irq);
 }
 
+static int dash_start_application(struct oneplus_dash *dash)
+{
+	int ret;
+
+	ret = dash_reset(dash, true);
+	if (ret)
+		return ret;
+	dash->running = true;
+	dash_arm_irq(dash);
+	return 0;
+}
+
 static int dash_prepare_gauge(struct oneplus_dash *dash, struct file *file)
 {
 	union power_supply_propval temp, capacity, voltage;
@@ -360,6 +375,27 @@ static int dash_restore_rx(struct oneplus_dash *dash)
 	return ret ?: pins_ret;
 }
 
+static int dash_resync_gauge_window(struct oneplus_dash *dash)
+{
+	int ret;
+
+	/*
+	 * The MCU expects a charging reply after its gauge grant. Reset the
+	 * application before sending another clock sequence in normal mode.
+	 */
+	if (dash->gauge_file)
+		return -EBUSY;
+
+	dash->running = false;
+	ret = dash_restore_rx(dash);
+	if (ret)
+		return ret;
+	ret = dash_start_application(dash);
+	if (!ret)
+		dash->event = (struct dash_event){};
+	return ret;
+}
+
 static int dash_reject_fast_charge(struct oneplus_dash *dash,
 				   enum dash_mcu_event event)
 {
@@ -416,14 +452,9 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case DASH_NOTIFY_FIRMWARE_UPDATE:
 		if (!dash->firmware_seen)
 			return -ENODATA;
-		if (!dash->running) {
-			ret = dash_reset(dash, true);
-			if (ret)
-				return ret;
-			dash->running = true;
-			dash_arm_irq(dash);
-		}
-		return 0;
+		if (atomic_read(&dash->irq_state) == DASH_IRQ_RESYNC)
+			return dash_resync_gauge_window(dash);
+		return dash->running ? 0 : dash_start_application(dash);
 	case DASH_NOTIFY_FAST_PRESENT:
 		/* dashd passes a scalar command offset despite the _IOW encoding. */
 		if (arg == cmd + 1)
@@ -439,7 +470,16 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (arg != cmd + 1)
 			return -EINVAL;
 		return dash_reject_fast_charge(dash, DASH_MCU_FAST_ABSENT);
+	case DASH_NOTIFY_ALLOW_READING_IIC:
+		if (arg != cmd + 1)
+			return -EINVAL;
+		if (dash->event.code != DASH_MCU_GAUGE_READY)
+			return -ENODATA;
+		ret = dash_resync_gauge_window(dash);
+		return ret ?: -EOPNOTSUPP;
 	case DASH_NOTIFY_REQUEST_IRQ:
+		if (atomic_read(&dash->irq_state) == DASH_IRQ_RESYNC)
+			return dash_resync_gauge_window(dash);
 		if (!dash->running)
 			return -EAGAIN;
 		switch (atomic_read(&dash->irq_state)) {
@@ -534,6 +574,8 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 
 	if (frame == DASH_MCU_FAST_ABSENT)
 		dash_release_gauge(dash);
+	else if (frame == DASH_MCU_GAUGE_READY)
+		atomic_set(&dash->irq_state, DASH_IRQ_RESYNC);
 	if (put_user(frame, buf)) {
 		ret = -EFAULT;
 		goto out;
