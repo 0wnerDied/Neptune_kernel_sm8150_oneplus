@@ -373,6 +373,8 @@
 #define SMB5_ICL_STEP_UA				50000
 #define SMB5_ICL_MAX_UA					5000000
 #define SMB5_DASH_ICL_UA				1800000
+#define SMB5_DASH_UVP_UV				4300000
+#define SMB5_DASH_OVP_UV				5800000
 #define SMB5_DASH_RESTORE_DELAY_MS			100
 #define SMB5_DASH_RESTORE_RETRIES			4
 #define SMB5_USB_DEFAULT_VOLTAGE_UV			5000000
@@ -1278,7 +1280,7 @@ static int smb5_dash_port_unowned(struct smb_chip *chip)
 static int smb5_dash_input_ready(struct smb_chip *chip)
 {
 	unsigned int apsd;
-	int online, present, ret;
+	int online, present, voltage, ret;
 
 	ret = smb5_get_usb_present(chip, &present);
 	if (ret)
@@ -1288,6 +1290,12 @@ static int smb5_dash_input_ready(struct smb_chip *chip)
 		return ret;
 	if (!present || !online)
 		return -ENOLINK;
+
+	ret = smb5_get_usb_voltage(chip, &voltage);
+	if (ret)
+		return ret;
+	if (voltage <= SMB5_DASH_UVP_UV || voltage > SMB5_DASH_OVP_UV)
+		return -ERANGE;
 
 	ret = smb_read_apsd_result(chip, &apsd);
 	if (ret)
@@ -1306,7 +1314,7 @@ static void smb5_try_restore_dash_icl(struct smb_chip *chip)
 	unsigned int raw;
 	int present, ret;
 
-	if (!limit->restore_pending)
+	if (limit->owner || !limit->restore_pending)
 		return;
 	ret = smb5_read_icl_config(chip, &raw);
 	if (ret) {
@@ -1359,12 +1367,14 @@ static void smb5_dash_input_changed(struct smb_chip *chip, bool cable_edge)
 	struct smb5_dash_icl *limit = &chip->dash_icl;
 
 	guard(mutex)(&chip->dash_icl.lock);
-	if (cable_edge && (limit->owner || limit->restore_pending))
+	if (limit->owner) {
+		if (cable_edge || smb5_dash_input_ready(chip))
+			limit->source_changed = true;
+		return;
+	}
+	if (cable_edge && limit->restore_pending)
 		limit->source_changed = true;
-	else if (limit->owner && smb5_dash_input_ready(chip))
-		limit->source_changed = true;
-	if (limit->source_changed || !limit->owner)
-		smb5_try_restore_dash_icl(chip);
+	smb5_try_restore_dash_icl(chip);
 
 	if (cable_edge && limit->restore_pending) {
 		/* PMIC removal may precede Type-C and UDC disconnect. */
@@ -1477,19 +1487,31 @@ int qcom_smb5_check_dash_input(struct power_supply *psy, struct device *owner)
 }
 EXPORT_SYMBOL_GPL(qcom_smb5_check_dash_input);
 
-void qcom_smb5_release_dash_input(struct power_supply *psy, struct device *owner)
+void qcom_smb5_release_dash_input(struct power_supply *psy, struct device *owner,
+				enum qcom_smb5_dash_input_release release)
 {
+	struct smb5_dash_icl *limit;
 	struct smb_chip *chip;
 
 	if (!psy || !owner || psy->desc != &smb5_usb_desc)
 		return;
 	chip = power_supply_get_drvdata(psy);
+	limit = &chip->dash_icl;
 
-	guard(mutex)(&chip->dash_icl.lock);
-	if (chip->dash_icl.owner != owner)
+	guard(mutex)(&limit->lock);
+	if (limit->owner != owner)
 		return;
-	chip->dash_icl.owner = NULL;
+	limit->owner = NULL;
+	if (release == QCOM_SMB5_DASH_KEEP_LIMIT) {
+		limit->restore_pending = false;
+		return;
+	}
 	smb5_try_restore_dash_icl(chip);
+	if (limit->source_changed && limit->restore_pending) {
+		limit->retries = SMB5_DASH_RESTORE_RETRIES;
+		mod_delayed_work(system_percpu_wq, &limit->restore_work,
+				 msecs_to_jiffies(SMB5_DASH_RESTORE_DELAY_MS));
+	}
 }
 EXPORT_SYMBOL_GPL(qcom_smb5_release_dash_input);
 
