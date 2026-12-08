@@ -7,7 +7,11 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
+#include <linux/pm_wakeup.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/usb/tcpm.h>
@@ -80,11 +84,28 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
 			return ret;
 	}
 
+	if (device_property_read_bool(dev, "wakeup-source")) {
+		ret = device_init_wakeup(dev, true);
+		if (ret) {
+			device_init_wakeup(dev, false);
+			return ret;
+		}
+
+		ret = devm_add_action_or_reset(dev, device_disable_wakeup, dev);
+		if (ret)
+			return ret;
+	}
+
 	platform_set_drvdata(pdev, tcpm);
 
 	tcpm->tcpc.fwnode = device_get_named_child_node(tcpm->dev, "connector");
 	if (!tcpm->tcpc.fwnode)
 		return -EINVAL;
+
+	tcpm->tcpc.android_dual_role =
+		oneplus_sm8150_machine() &&
+		of_device_is_compatible(tcpm->dev->of_node, "qcom,pm8150b-typec");
+	tcpm->tcpc.internal_psy = tcpm->tcpc.android_dual_role;
 
 	bridge_dev = devm_drm_dp_hpd_bridge_alloc(tcpm->dev, to_of_node(tcpm->tcpc.fwnode));
 	if (IS_ERR(bridge_dev)) {
@@ -134,6 +155,22 @@ static void qcom_pmic_typec_remove(struct platform_device *pdev)
 	fwnode_handle_put(tcpm->tcpc.fwnode);
 }
 
+static int qcom_pmic_typec_suspend(struct device *dev)
+{
+	if (!device_may_wakeup(dev))
+		return 0;
+
+	return qcom_pmic_typec_port_set_wake(dev_get_drvdata(dev), true);
+}
+
+static int qcom_pmic_typec_resume(struct device *dev)
+{
+	return qcom_pmic_typec_port_set_wake(dev_get_drvdata(dev), false);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(qcom_pmic_typec_pm_ops,
+				qcom_pmic_typec_suspend, qcom_pmic_typec_resume);
+
 static const struct pmic_typec_resources pm8150b_typec_res = {
 	.pdphy_res = &pm8150b_pdphy_res,
 	.port_res = &pm8150b_port_res,
@@ -147,7 +184,7 @@ static const struct pmic_typec_resources pmi632_typec_res = {
 static const struct of_device_id qcom_pmic_typec_table[] = {
 	{ .compatible = "qcom,pm8150b-typec", .data = &pm8150b_typec_res },
 	{ .compatible = "qcom,pmi632-typec", .data = &pmi632_typec_res },
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, qcom_pmic_typec_table);
 
@@ -155,6 +192,7 @@ static struct platform_driver qcom_pmic_typec_driver = {
 	.driver = {
 		.name = "qcom,pmic-typec",
 		.of_match_table = qcom_pmic_typec_table,
+		.pm = pm_sleep_ptr(&qcom_pmic_typec_pm_ops),
 	},
 	.probe = qcom_pmic_typec_probe,
 	.remove = qcom_pmic_typec_remove,
