@@ -884,6 +884,16 @@ static int sdm845_snd_prepare(struct snd_pcm_substream *substream)
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct snd_soc_dai *codec;
+	int i, ret;
+
+	if (guacamole_is_quat_mi2s(rtd->card, cpu_dai->id)) {
+		for_each_rtd_codec_dais(rtd, i, codec) {
+			ret = snd_soc_dai_digital_mute(codec, 1, substream->stream);
+			if (ret && ret != -ENOTSUPP)
+				return ret;
+		}
+	}
 
 	return qcom_snd_sdw_prepare(substream, &data->stream_prepared[cpu_dai->id]);
 }

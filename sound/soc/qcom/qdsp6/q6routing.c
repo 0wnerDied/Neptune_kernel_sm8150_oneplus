@@ -1265,6 +1265,7 @@ static int q6routing_vi_feedback_put(struct snd_kcontrol *control,
 	struct snd_soc_component *component = snd_kcontrol_chip(control);
 	struct msm_routing_data *data = dev_get_drvdata(component->dev);
 	unsigned int item = value->value.enumerated.item[0];
+	int instance_id_supported = 0;
 	bool changed;
 	int ret;
 
@@ -1273,14 +1274,15 @@ static int q6routing_vi_feedback_put(struct snd_kcontrol *control,
 
 	guard(mutex)(&data->lock);
 	if (item == Q6ROUTING_VI_QUAT_TX) {
-		ret = q6adm_get_instance_id_support(component->dev->parent);
-		if (ret < 0)
-			return ret;
-		ret = q6afe_set_quat_vi_feedback(data->vi_afe, ret);
-		if (ret)
-			return ret;
+		instance_id_supported = q6adm_get_instance_id_support(component->dev->parent);
+		if (instance_id_supported < 0)
+			return instance_id_supported;
 	}
-	/* Clearing the mux leaves the feedback capture stream to stop its port. */
+	ret = q6afe_set_quat_vi_feedback(data->vi_afe, item == Q6ROUTING_VI_QUAT_TX,
+				       instance_id_supported);
+	if (ret)
+		return ret;
+
 	changed = data->vi_feedback != item;
 	data->vi_feedback = item;
 	return changed;

@@ -502,6 +502,10 @@ struct q6afe {
 	struct list_head cal_topologies;
 	struct q6afe_calibration_reply cal_reply;
 	spinlock_t cal_lock; /* Protects the active calibration reply. */
+	bool quat_vi_connected;
+	bool nxp_tx_calibrated;
+	bool nxp_tx_started;
+	bool nxp_rx_calibrated;
 };
 
 static struct apr_driver qcom_q6afe_driver;
@@ -1467,11 +1471,12 @@ static int q6afe_program_topology(struct q6afe_port *port, struct q6afe_calibrat
 /**
  * q6afe_set_quat_vi_feedback() - Select the QUAT MI2S voltage/current feedback
  * @dev: AFE service backing both QUAT DAIs
+ * @enable: select the TX port or clear the selection after capture stops
  * @instance_id_supported: firmware supports instance IDs in parameter headers
  *
  * Return: zero after the DSP acknowledges the path, or a negative errno.
  */
-int q6afe_set_quat_vi_feedback(struct device *dev, bool instance_id_supported)
+int q6afe_set_quat_vi_feedback(struct device *dev, bool enable, bool instance_id_supported)
 {
 	const struct q6afe_vi_feedback_path path = {
 		.minor = cpu_to_le32(1),
@@ -1488,20 +1493,45 @@ int q6afe_set_quat_vi_feedback(struct device *dev, bool instance_id_supported)
 	if (dev->driver == &qcom_q6afe_driver.driver && device_is_bound(dev)) {
 		afe = dev_get_drvdata(dev);
 		guard(mutex)(&afe->lock);
-		ret = q6afe_set_inband_param(afe, NULL, AFE_PORT_ID_QUATERNARY_MI2S_TX,
-					     instance_id_supported, AFE_MODULE_FEEDBACK,
-					     AFE_PARAM_ID_FEEDBACK_PATH_CFG, &path, sizeof(path));
+		if (enable)
+			ret = q6afe_set_inband_param(afe, NULL, AFE_PORT_ID_QUATERNARY_MI2S_TX,
+						     instance_id_supported, AFE_MODULE_FEEDBACK,
+						     AFE_PARAM_ID_FEEDBACK_PATH_CFG,
+						     &path, sizeof(path));
+		else
+			ret = afe->nxp_tx_started ? -EBUSY : 0;
+		if (!ret)
+			afe->quat_vi_connected = enable;
 	}
 	device_unlock(dev);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(q6afe_set_quat_vi_feedback);
 
+bool q6afe_nxp_speaker_ready(struct device *dev)
+{
+	bool ready = false;
+
+	if (!dev || !device_trylock(dev))
+		return false;
+	if (dev->driver == &qcom_q6afe_driver.driver && device_is_bound(dev)) {
+		struct q6afe *afe = dev_get_drvdata(dev);
+
+		guard(mutex)(&afe->lock);
+		ready = afe->quat_vi_connected && afe->nxp_tx_started && afe->nxp_rx_calibrated;
+	}
+	device_unlock(dev);
+	return ready;
+}
+EXPORT_SYMBOL_GPL(q6afe_nxp_speaker_ready);
+
 int q6afe_set_nxp_speaker_re25(struct q6afe_port *port, bool instance_id_supported,
 			       u32 receiver_mohms, u32 speaker_mohms)
 {
+	struct q6afe *afe = port->afe;
 	/* NXP SetRe25C command followed by two 24-bit Q16 coil resistances. */
 	u8 command[32] = { 0x00, 0x81, 0x05 };
+	int ret;
 
 	if (port->id != AFE_PORT_ID_QUATERNARY_MI2S_RX)
 		return -EINVAL;
@@ -1512,10 +1542,12 @@ int q6afe_set_nxp_speaker_re25(struct q6afe_port *port, bool instance_id_support
 	put_unaligned_be24(receiver_mohms * 65536U / 1000, &command[3]);
 	put_unaligned_be24(speaker_mohms * 65536U / 1000, &command[6]);
 
-	guard(mutex)(&port->afe->lock);
-	return q6afe_set_inband_param(port->afe, NULL, port->id, instance_id_supported,
+	guard(mutex)(&afe->lock);
+	ret = q6afe_set_inband_param(afe, NULL, port->id, instance_id_supported,
 				     AFE_MODULE_NXP_SPEAKER_RX, AFE_PARAM_NXP_SPEAKER_COMMAND,
 				     command, sizeof(command));
+	afe->nxp_rx_calibrated = !ret;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(q6afe_set_nxp_speaker_re25);
 
@@ -1570,6 +1602,8 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 		if (ret)
 			return ret;
 
+		if (port->id == AFE_PORT_ID_QUATERNARY_MI2S_TX)
+			afe->nxp_tx_calibrated = topology == Q6AFE_TOPOLOGY_NXP_FEEDBACK;
 		result->topology = topology;
 		result->instance_id_supported = cal->instance_id_supported;
 		return 0;
@@ -1912,6 +1946,17 @@ int q6afe_port_stop(struct q6afe_port *port)
 	int port_id = port->id;
 	int ret = 0;
 	int index, pkt_size;
+
+	if (port_id == AFE_PORT_ID_QUATERNARY_MI2S_RX ||
+	    port_id == AFE_PORT_ID_QUATERNARY_MI2S_TX) {
+		guard(mutex)(&afe->lock);
+		if (port_id == AFE_PORT_ID_QUATERNARY_MI2S_RX) {
+			afe->nxp_rx_calibrated = false;
+		} else {
+			afe->nxp_tx_started = false;
+			afe->nxp_tx_calibrated = false;
+		}
+	}
 
 	index = port->token;
 	if (index < 0 || index >= AFE_PORT_MAX) {
@@ -2351,6 +2396,10 @@ int q6afe_port_start(struct q6afe_port *port)
 	if (ret)
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
+	else if (port_id == AFE_PORT_ID_QUATERNARY_MI2S_TX) {
+		guard(mutex)(&afe->lock);
+		afe->nxp_tx_started = afe->nxp_tx_calibrated && afe->quat_vi_connected;
+	}
 
 	return ret;
 }

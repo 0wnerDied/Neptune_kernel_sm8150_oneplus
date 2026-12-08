@@ -274,7 +274,16 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 				 u32 expected_topology, struct q6afe_calibration_result *result);
 int q6afe_set_nxp_speaker_re25(struct q6afe_port *port, bool instance_id_supported,
 			       u32 receiver_mohms, u32 speaker_mohms);
-int q6afe_set_quat_vi_feedback(struct device *dev, bool instance_id_supported);
+int q6afe_set_quat_vi_feedback(struct device *dev, bool enable, bool instance_id_supported);
+
+#if IS_REACHABLE(CONFIG_SND_SOC_QDSP6_AFE)
+bool q6afe_nxp_speaker_ready(struct device *dev);
+#else
+static inline bool q6afe_nxp_speaker_ready(struct device *dev)
+{
+	return false;
+}
+#endif
 
 struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id);
 int q6afe_port_start(struct q6afe_port *port);
