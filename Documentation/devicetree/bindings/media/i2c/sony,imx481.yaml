@@ -21,8 +21,25 @@ allOf:
           contains:
             const: oneplus,guacamole-imx481
     then:
+      properties:
+        port:
+          properties:
+            endpoint:
+              properties:
+                link-frequencies:
+                  items:
+                    - const: 659200000
       required:
         - power-domains
+    else:
+      properties:
+        port:
+          properties:
+            endpoint:
+              properties:
+                link-frequencies:
+                  items:
+                    - const: 654075000
 
 properties:
   compatible:
@@ -80,8 +97,7 @@ properties:
               maximum: 4
 
           link-frequencies:
-            items:
-              - const: 654075000
+            maxItems: 1
 
         required:
           - data-lanes
