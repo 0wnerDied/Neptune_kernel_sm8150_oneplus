@@ -22,6 +22,7 @@
 #include "qdsp6/q6elliptic.h"
 #include "qdsp6/q6routing.h"
 #include "qdsp6/q6voice.h"
+#include "sdm845-displayport.h"
 #include "sdw.h"
 #include "../codecs/rt5663.h"
 
@@ -71,6 +72,7 @@ struct guacamole_receiver_power {
 
 struct sdm845_snd_data {
 	struct snd_soc_jack jack;
+	struct guacamole_dp_audio dp;
 	bool jack_setup;
 	bool slim_port_setup;
 	struct mutex bt_rate_lock; /* Protects paired RX and TX rate updates. */
@@ -666,6 +668,10 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 		rtd->id = GUACAMOLE_A2DP_ABR_PCM;
 		return 0;
 	}
+
+	if (link->no_pcm && cpu_dai->id == DISPLAY_PORT_RX && sdm845_is_guacamole_card(card))
+		return guacamole_dp_audio_init(rtd, &pdata->dp);
+
 	if (guacamole_is_ultrasound_rx(card, link)) {
 		rtd->id = GUACAMOLE_ULTRASOUND_RX_PCM;
 		return 0;
@@ -1082,6 +1088,20 @@ static const struct snd_soc_ops sdm845_ultrasound_rx_ops = {
 	.shutdown = sdm845_snd_shutdown,
 };
 
+static int sdm845_dp_hw_params(struct snd_pcm_substream *substream,
+			       struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+
+	guacamole_dp_audio_hw_params(&data->dp, snd_soc_rtd_to_cpu(rtd, 0));
+	return 0;
+}
+
+static const struct snd_soc_ops sdm845_dp_ops = {
+	.hw_params = sdm845_dp_hw_params,
+};
+
 static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 				struct snd_pcm_hw_params *params)
 {
@@ -1092,6 +1112,12 @@ static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
 	int port_id = snd_soc_rtd_to_cpu(rtd, 0)->id;
 	snd_pcm_format_t format = SNDRV_PCM_FORMAT_S16_LE;
+
+	if (port_id == DISPLAY_PORT_RX && sdm845_is_guacamole_card(rtd->card)) {
+		struct sdm845_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+
+		return guacamole_dp_audio_fixup(&data->dp, params);
+	}
 
 	rate->min = rate->max = DEFAULT_SAMPLE_RATE_48K;
 	channels->min = channels->max = 2;
@@ -1177,6 +1203,10 @@ static void sdm845_add_ops(struct snd_soc_card *card)
 		if (link->no_pcm && sdm845_is_guacamole_card(card) &&
 		    (link->id == USB_RX || link->id == USB_TX)) {
 			link->be_hw_params_fixup = q6usb_be_hw_params_fixup;
+		} else if (link->no_pcm && link->id == DISPLAY_PORT_RX &&
+			   sdm845_is_guacamole_card(card)) {
+			link->ops = &sdm845_dp_ops;
+			link->be_hw_params_fixup = sdm845_be_hw_params_fixup;
 		} else if (link->no_pcm) {
 			link->ops = &sdm845_be_ops;
 			link->be_hw_params_fixup = sdm845_be_hw_params_fixup;

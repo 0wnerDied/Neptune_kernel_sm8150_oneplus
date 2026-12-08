@@ -42,6 +42,8 @@ struct q6afe_dai_data {
 	struct q6afe_port_config port_config[AFE_PORT_MAX];
 	bool is_port_started[AFE_PORT_MAX];
 	struct q6afe_dai_priv_data priv[AFE_PORT_MAX];
+	int dp_channel_allocation;
+	bool dp_override_allocation;
 	struct mutex bt_lock; /* Serializes SLIM7 configuration and port state. */
 	struct q6afe_a2dp_config bt_rx;
 	struct q6afe_a2dp_config bt_tx;
@@ -284,6 +286,19 @@ static const struct snd_kcontrol_new q6afe_a2dp_tx_control = {
 	.private_value = sizeof(__le32) + sizeof(struct q6afe_a2dp_imc) + 12,
 };
 
+void q6afe_dai_set_dp_audio_config(struct snd_soc_dai *dai, bool encoded,
+				  int allocation)
+{
+	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
+	struct q6afe_hdmi_cfg *hdmi = &dai_data->port_config[DISPLAY_PORT_RX].hdmi;
+
+	hdmi->datatype = encoded;
+	dai_data->dp_override_allocation = allocation >= 0;
+	if (dai_data->dp_override_allocation)
+		dai_data->dp_channel_allocation = allocation;
+}
+EXPORT_SYMBOL_GPL(q6afe_dai_set_dp_audio_config);
+
 static int q6slim_hw_params(struct snd_pcm_substream *substream,
 			    struct snd_pcm_hw_params *params,
 			    struct snd_soc_dai *dai)
@@ -333,11 +348,17 @@ static int q6hdmi_hw_params(struct snd_pcm_substream *substream,
 		hdmi->bit_width = 16;
 		break;
 	case SNDRV_PCM_FORMAT_S24_LE:
+	case SNDRV_PCM_FORMAT_S24_3LE:
 		hdmi->bit_width = 24;
 		break;
+	default:
+		return -EINVAL;
 	}
 
-	ret = q6dsp_get_channel_allocation(channels);
+	if (dai->id == DISPLAY_PORT_RX && dai_data->dp_override_allocation)
+		ret = dai_data->dp_channel_allocation;
+	else
+		ret = q6dsp_get_channel_allocation(channels);
 	if (ret < 0)
 		return ret;
 

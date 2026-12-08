@@ -1122,6 +1122,19 @@ static const struct snd_soc_component_driver hdmi_driver = {
 	.set_jack		= hdmi_codec_set_jack,
 };
 
+int snd_soc_hdmi_codec_get_eld(struct snd_soc_component *component,
+			       u8 *eld, size_t len)
+{
+	struct hdmi_codec_priv *hcp = snd_soc_component_get_drvdata(component);
+	struct device *dev = component->dev;
+
+	if (component->driver != &hdmi_driver || !hcp->hcd.ops->get_eld)
+		return -EOPNOTSUPP;
+
+	return hcp->hcd.ops->get_eld(dev->parent, hcp->hcd.data, eld, len);
+}
+EXPORT_SYMBOL_GPL(snd_soc_hdmi_codec_get_eld);
+
 static int hdmi_codec_probe(struct platform_device *pdev)
 {
 	struct hdmi_codec_pdata *hcd = pdev->dev.platform_data;
