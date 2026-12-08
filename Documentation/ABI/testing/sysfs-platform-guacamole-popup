@@ -1,3 +1,20 @@
+What:		/sys/devices/platform/vendor/vendor:motor_pl/direction
+Date:		December 2026
+Contact:	0wnerDied <l7z@0b1t.tech>
+Description:
+		Read or select the direction for the next request. Write 1 for
+		extension or 0 for retraction. A conflicting direction during
+		a move returns EBUSY.
+
+What:		/sys/devices/platform/vendor/vendor:motor_pl/enable
+Date:		December 2026
+Contact:	0wnerDied <l7z@0b1t.tech>
+Description:
+		Write 1 to queue motion in the selected direction once factory
+		Hall calibration is present. Motion starts from a Hall-confirmed
+		endpoint and stops at the target, on sensor error or at the
+		travel timeout. Write 0 to stop the current request.
+
 What:		/sys/devices/platform/vendor/vendor:motor_pl/hall_data
 Date:		December 2026
 Contact:	0wnerDied <l7z@0b1t.tech>

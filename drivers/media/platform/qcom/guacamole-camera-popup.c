@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
+#include <linux/hrtimer.h>
 #include <linux/iio/consumer.h>
 #include <linux/kernel.h>
 #include <linux/kstrtox.h>
@@ -10,12 +12,23 @@
 #include <linux/mutex.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pwm.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/workqueue.h>
 
 #define GUACAMOLE_POPUP_HALL_MAX	512
 #define GUACAMOLE_POPUP_SENSITIVITY_0P034MT	2
+#define GUACAMOLE_POPUP_MICROSTEPS	32
+#define GUACAMOLE_POPUP_TRAVEL_LIMIT	1380
+#define GUACAMOLE_POPUP_RETRACT_EXTRA	20
+#define GUACAMOLE_POPUP_RAMP_STEPS	30
+#define GUACAMOLE_POPUP_SLOW_NS		104166
+#define GUACAMOLE_POPUP_FAST_NS		12000
+#define GUACAMOLE_POPUP_BOOST_US		10000
+#define GUACAMOLE_POPUP_WAKE_US		1000
+#define GUACAMOLE_POPUP_STEP_MIN_NS	1900
 
 enum guacamole_popup_calibration_field {
 	POPUP_DOWN_LIMIT,
@@ -47,11 +60,21 @@ struct guacamole_popup {
 	struct gpio_desc *mode1;
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *idle_pins;
+	struct pinctrl_state *step_pins;
 	struct pwm_device *step;
 	struct iio_channel *hall_up;
 	struct iio_channel *hall_down;
 	struct mutex calibration_lock;
 	u16 calibration[POPUP_CALIBRATION_FIELDS];
+	struct mutex hardware_lock;
+	struct work_struct move_work;
+	struct work_struct cutoff_work;
+	struct hrtimer watchdog;
+	atomic_t stop_error;
+	atomic_t hardware_fault;
+	bool extend;
+	bool moving;
+	bool blocked;
 };
 
 static int guacamole_popup_idle(struct guacamole_popup *motor)
@@ -84,6 +107,80 @@ static void guacamole_popup_power_off(void *data)
 		dev_err(motor->dev, "failed to put the motor in standby: %d\n", ret);
 }
 
+static int guacamole_popup_pwm(struct guacamole_popup *motor, unsigned int period,
+			       bool enable)
+{
+	struct pwm_state state;
+
+	pwm_init_state(motor->step, &state);
+	if (enable) {
+		state.period = period;
+		state.duty_cycle = period / 2;
+	}
+	state.enabled = enable;
+
+	return pwm_apply_might_sleep(motor->step, &state);
+}
+
+static int guacamole_popup_measure_period(struct guacamole_popup *motor,
+					  unsigned int period, u64 *actual)
+{
+	struct pwm_state state;
+	int ret, stop_ret;
+
+	/* The bridge is asleep, the boost is off and STEP is isolated. */
+	ret = guacamole_popup_pwm(motor, period, true);
+	if (!ret)
+		ret = pwm_get_state_hw(motor->step, &state);
+	stop_ret = guacamole_popup_pwm(motor, 0, false);
+	if (ret || stop_ret)
+		return ret ?: stop_ret;
+
+	if (!state.enabled || state.period > period || state.duty_cycle >= state.period ||
+	    state.duty_cycle < GUACAMOLE_POPUP_STEP_MIN_NS ||
+	    state.period - state.duty_cycle < GUACAMOLE_POPUP_STEP_MIN_NS)
+		return -ERANGE;
+
+	*actual = state.period;
+	return 0;
+}
+
+static int guacamole_popup_stop_hardware(struct guacamole_popup *motor)
+{
+	int ret;
+
+	mutex_lock(&motor->hardware_lock);
+	ret = guacamole_popup_idle(motor);
+	mutex_unlock(&motor->hardware_lock);
+	if (ret) {
+		atomic_set(&motor->hardware_fault, ret);
+		dev_err(motor->dev, "failed to stop the motor: %d\n", ret);
+	}
+	return ret;
+}
+
+static void guacamole_popup_cutoff(struct work_struct *work)
+{
+	struct guacamole_popup *motor = container_of(work, struct guacamole_popup,
+						     cutoff_work);
+
+	guacamole_popup_stop_hardware(motor);
+}
+
+static void guacamole_popup_request_stop(struct guacamole_popup *motor, int error)
+{
+	if (!atomic_cmpxchg(&motor->stop_error, 0, error))
+		queue_work(system_highpri_wq, &motor->cutoff_work);
+}
+
+static enum hrtimer_restart guacamole_popup_watchdog(struct hrtimer *timer)
+{
+	struct guacamole_popup *motor = container_of(timer, struct guacamole_popup, watchdog);
+
+	guacamole_popup_request_stop(motor, -ETIMEDOUT);
+	return HRTIMER_NORESTART;
+}
+
 static int guacamole_popup_read_halls(struct guacamole_popup *motor, int *down,
 				      int *up)
 {
@@ -104,6 +201,190 @@ static int guacamole_popup_read_halls(struct guacamole_popup *motor, int *down,
 	*down = abs(*down);
 	*up = abs(*up);
 	return 0;
+}
+
+static enum guacamole_popup_position guacamole_popup_get_position(const u16 *cal,
+								  int down, int up)
+{
+	bool closed = down > cal[POPUP_DOWN_LIMIT];
+	bool opened = up > cal[POPUP_UP_LIMIT];
+
+	if (closed && !opened)
+		return POPUP_POSITION_CLOSED;
+	if (opened && !closed)
+		return POPUP_POSITION_OPEN;
+	return POPUP_POSITION_BETWEEN;
+}
+
+static int guacamole_popup_prepare(struct guacamole_popup *motor, bool extend,
+				   u64 duration)
+{
+	int ret;
+
+	ret = pinctrl_select_state(motor->pinctrl, motor->step_pins);
+	if (ret)
+		return ret;
+	ret = gpiod_set_value_cansleep(motor->direction, extend);
+	if (ret)
+		return ret;
+	ret = gpiod_set_value_cansleep(motor->mode1, 1);
+	if (ret)
+		return ret;
+
+	/* The whole powered interval is covered, including startup delays. */
+	hrtimer_start(&motor->watchdog, ns_to_ktime(duration), HRTIMER_MODE_REL);
+	return gpiod_set_value_cansleep(motor->boost, 1);
+}
+
+static int guacamole_popup_wait_endpoint(struct guacamole_popup *motor, const u16 *cal,
+					 enum guacamole_popup_position target, u64 end)
+{
+	int down, up, ret;
+
+	for (;;) {
+		ret = atomic_read(&motor->stop_error);
+		if (ret)
+			return ret;
+		if (end && ktime_get_ns() >= end)
+			return 0;
+
+		ret = guacamole_popup_read_halls(motor, &down, &up);
+		if (ret)
+			return ret;
+		if (guacamole_popup_get_position(cal, down, up) == target)
+			return 1;
+		if (down > cal[POPUP_DOWN_LIMIT] && up > cal[POPUP_UP_LIMIT])
+			return -ERANGE;
+	}
+}
+
+static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, bool extend)
+{
+	enum guacamole_popup_position target = extend ? POPUP_POSITION_OPEN : POPUP_POSITION_CLOSED;
+	enum guacamole_popup_position pos;
+	unsigned int travel, ramp;
+	u64 slow, fast, duration, end;
+	int down, up, ret;
+
+	ret = guacamole_popup_read_halls(motor, &down, &up);
+	if (ret)
+		return ret;
+	pos = guacamole_popup_get_position(cal, down, up);
+	if (pos == target)
+		return 0;
+	if (pos == POPUP_POSITION_BETWEEN)
+		return -EAGAIN;
+
+	travel = min_t(unsigned int, cal[POPUP_TRAVEL], GUACAMOLE_POPUP_TRAVEL_LIMIT);
+	if (!extend)
+		travel += GUACAMOLE_POPUP_RETRACT_EXTRA;
+	travel *= GUACAMOLE_POPUP_MICROSTEPS;
+	ramp = min(travel, GUACAMOLE_POPUP_RAMP_STEPS * GUACAMOLE_POPUP_MICROSTEPS);
+
+	mutex_lock(&motor->hardware_lock);
+	ret = atomic_read(&motor->stop_error);
+	if (!ret)
+		ret = guacamole_popup_measure_period(motor, GUACAMOLE_POPUP_SLOW_NS, &slow);
+	if (!ret)
+		ret = guacamole_popup_measure_period(motor, GUACAMOLE_POPUP_FAST_NS, &fast);
+	if (!ret)
+		ret = atomic_read(&motor->stop_error);
+	if (!ret) {
+		duration = slow * ramp + fast * (travel - ramp);
+		duration += (GUACAMOLE_POPUP_BOOST_US + GUACAMOLE_POPUP_WAKE_US) * NSEC_PER_USEC;
+		ret = guacamole_popup_prepare(motor, extend, duration);
+	}
+	mutex_unlock(&motor->hardware_lock);
+	if (ret)
+		return ret;
+
+	fsleep(GUACAMOLE_POPUP_BOOST_US);
+	mutex_lock(&motor->hardware_lock);
+	ret = atomic_read(&motor->stop_error);
+	if (!ret)
+		ret = gpiod_set_value_cansleep(motor->sleep, 0);
+	mutex_unlock(&motor->hardware_lock);
+	if (ret)
+		return ret;
+
+	fsleep(GUACAMOLE_POPUP_WAKE_US);
+	mutex_lock(&motor->hardware_lock);
+	ret = atomic_read(&motor->stop_error);
+	end = ktime_get_ns() + slow * ramp;
+	if (!ret)
+		ret = guacamole_popup_pwm(motor, GUACAMOLE_POPUP_SLOW_NS, true);
+	mutex_unlock(&motor->hardware_lock);
+	if (ret)
+		return ret;
+
+	ret = guacamole_popup_wait_endpoint(motor, cal, target, end);
+	if (ret || travel == ramp)
+		return ret > 0 ? 0 : ret ?: -ETIMEDOUT;
+
+	mutex_lock(&motor->hardware_lock);
+	ret = atomic_read(&motor->stop_error);
+	if (!ret)
+		ret = guacamole_popup_pwm(motor, 0, false);
+	if (!ret)
+		ret = atomic_read(&motor->stop_error);
+	if (!ret)
+		ret = guacamole_popup_pwm(motor, GUACAMOLE_POPUP_FAST_NS, true);
+	mutex_unlock(&motor->hardware_lock);
+	if (ret)
+		return ret;
+
+	ret = guacamole_popup_wait_endpoint(motor, cal, target, 0);
+	return ret > 0 ? 0 : ret;
+}
+
+static void guacamole_popup_move_worker(struct work_struct *work)
+{
+	struct guacamole_popup *motor = container_of(work, struct guacamole_popup, move_work);
+	u16 cal[POPUP_CALIBRATION_FIELDS];
+	bool extend;
+	int ret;
+
+	mutex_lock(&motor->calibration_lock);
+	memcpy(cal, motor->calibration, sizeof(cal));
+	extend = motor->extend;
+	mutex_unlock(&motor->calibration_lock);
+
+	ret = guacamole_popup_move(motor, cal, extend);
+	guacamole_popup_stop_hardware(motor);
+	hrtimer_cancel(&motor->watchdog);
+	if (ret)
+		dev_warn(motor->dev, "camera motion stopped: %d\n", ret);
+
+	mutex_lock(&motor->calibration_lock);
+	/* Drain cutoffs before another request can start a pulse train. */
+	cancel_work_sync(&motor->cutoff_work);
+	motor->moving = false;
+	mutex_unlock(&motor->calibration_lock);
+}
+
+static int guacamole_popup_quiesce(struct guacamole_popup *motor)
+{
+	bool moving;
+
+	mutex_lock(&motor->calibration_lock);
+	motor->blocked = true;
+	moving = motor->moving;
+	mutex_unlock(&motor->calibration_lock);
+	if (moving)
+		guacamole_popup_request_stop(motor, -ECANCELED);
+	cancel_work_sync(&motor->move_work);
+	hrtimer_cancel(&motor->watchdog);
+	cancel_work_sync(&motor->cutoff_work);
+
+	mutex_lock(&motor->calibration_lock);
+	motor->moving = false;
+	mutex_unlock(&motor->calibration_lock);
+	return guacamole_popup_stop_hardware(motor);
+}
+
+static void guacamole_popup_stop_all(void *data)
+{
+	guacamole_popup_quiesce(data);
 }
 
 static ssize_t hall_data_show(struct device *dev, struct device_attribute *attr,
@@ -187,9 +468,14 @@ static ssize_t hall_calibration_store(struct device *dev,
 		return ret;
 
 	mutex_lock(&motor->calibration_lock);
-	memcpy(motor->calibration, cal, sizeof(cal));
+	if (motor->moving)
+		ret = -EBUSY;
+	else
+		memcpy(motor->calibration, cal, sizeof(cal));
 	mutex_unlock(&motor->calibration_lock);
 
+	if (ret)
+		return ret;
 	return count;
 }
 static DEVICE_ATTR_RW(hall_calibration);
@@ -198,36 +484,101 @@ static ssize_t position_show(struct device *dev, struct device_attribute *attr,
 			     char *buf)
 {
 	struct guacamole_popup *motor = dev_get_drvdata(dev);
-	enum guacamole_popup_position position = POPUP_POSITION_BETWEEN;
-	bool closed, opened;
+	u16 cal[POPUP_CALIBRATION_FIELDS];
 	int down, up, ret;
 
 	mutex_lock(&motor->calibration_lock);
-	if (!motor->calibration[POPUP_TRAVEL]) {
-		ret = -ENODATA;
-		goto unlock;
-	}
+	memcpy(cal, motor->calibration, sizeof(cal));
+	mutex_unlock(&motor->calibration_lock);
+	if (!cal[POPUP_TRAVEL])
+		return -ENODATA;
 
 	ret = guacamole_popup_read_halls(motor, &down, &up);
 	if (ret)
-		goto unlock;
+		return ret;
 
-	closed = down > motor->calibration[POPUP_DOWN_LIMIT];
-	opened = up > motor->calibration[POPUP_UP_LIMIT];
-	if (closed && !opened)
-		position = POPUP_POSITION_CLOSED;
-	else if (opened && !closed)
-		position = POPUP_POSITION_OPEN;
-
-	ret = sysfs_emit(buf, "%u\n", position);
-
-unlock:
-	mutex_unlock(&motor->calibration_lock);
-	return ret;
+	return sysfs_emit(buf, "%u\n", guacamole_popup_get_position(cal, down, up));
 }
 static DEVICE_ATTR_RO(position);
 
+static int guacamole_popup_parse_command(const char *buf, size_t count)
+{
+	/* CamX sends a digit and a NUL byte. The ROM helper sends only the digit. */
+	if (!count || count > 2 || (buf[0] != '0' && buf[0] != '1'))
+		return -EINVAL;
+	if (count == 2 && buf[1] != '\0' && buf[1] != '\n')
+		return -EINVAL;
+	return buf[0] - '0';
+}
+
+static ssize_t direction_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct guacamole_popup *motor = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(motor->extend));
+}
+
+static ssize_t direction_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct guacamole_popup *motor = dev_get_drvdata(dev);
+	int direction, ret = 0;
+
+	direction = guacamole_popup_parse_command(buf, count);
+	if (direction < 0)
+		return direction;
+
+	mutex_lock(&motor->calibration_lock);
+	if (motor->blocked)
+		ret = -ESHUTDOWN;
+	else if (motor->moving && motor->extend != direction)
+		ret = -EBUSY;
+	else
+		WRITE_ONCE(motor->extend, direction);
+	mutex_unlock(&motor->calibration_lock);
+
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR_RW(direction);
+
+static ssize_t enable_store(struct device *dev, struct device_attribute *attr,
+			    const char *buf, size_t count)
+{
+	struct guacamole_popup *motor = dev_get_drvdata(dev);
+	int enable, ret = 0;
+
+	enable = guacamole_popup_parse_command(buf, count);
+	if (enable < 0)
+		return enable;
+
+	mutex_lock(&motor->calibration_lock);
+	if (motor->blocked) {
+		ret = -ESHUTDOWN;
+	} else if (!enable) {
+		if (motor->moving)
+			guacamole_popup_request_stop(motor, -ECANCELED);
+	} else if (!motor->calibration[POPUP_TRAVEL]) {
+		ret = -ENODATA;
+	} else if (atomic_read(&motor->hardware_fault)) {
+		ret = -EIO;
+	} else if (!motor->moving) {
+		atomic_set(&motor->stop_error, 0);
+		motor->moving = true;
+		queue_work(system_wq, &motor->move_work);
+	}
+	mutex_unlock(&motor->calibration_lock);
+
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR_WO(enable);
+
 static struct attribute *guacamole_popup_attrs[] = {
+	&dev_attr_direction.attr,
+	&dev_attr_enable.attr,
 	&dev_attr_hall_calibration.attr,
 	&dev_attr_hall_data.attr,
 	&dev_attr_position.attr,
@@ -239,7 +590,6 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct guacamole_popup *motor;
-	struct pinctrl_state *step_pins;
 	int ret;
 
 	motor = devm_kzalloc(dev, sizeof(*motor), GFP_KERNEL);
@@ -248,6 +598,12 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 
 	motor->dev = dev;
 	mutex_init(&motor->calibration_lock);
+	mutex_init(&motor->hardware_lock);
+	INIT_WORK(&motor->move_work, guacamole_popup_move_worker);
+	INIT_WORK(&motor->cutoff_work, guacamole_popup_cutoff);
+	hrtimer_setup(&motor->watchdog, guacamole_popup_watchdog, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL);
+	motor->extend = true;
 	motor->sleep = devm_gpiod_get(dev, "sleep", GPIOD_OUT_HIGH);
 	if (IS_ERR(motor->sleep))
 		return dev_err_probe(dev, PTR_ERR(motor->sleep), "failed to assert sleep\n");
@@ -272,9 +628,9 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 	if (IS_ERR(motor->idle_pins))
 		return dev_err_probe(dev, PTR_ERR(motor->idle_pins), "missing standby pins\n");
 
-	step_pins = pinctrl_lookup_state(motor->pinctrl, "step");
-	if (IS_ERR(step_pins))
-		return dev_err_probe(dev, PTR_ERR(step_pins), "missing STEP pins\n");
+	motor->step_pins = pinctrl_lookup_state(motor->pinctrl, "step");
+	if (IS_ERR(motor->step_pins))
+		return dev_err_probe(dev, PTR_ERR(motor->step_pins), "missing STEP pins\n");
 
 	motor->step = devm_pwm_get(dev, "step");
 	if (IS_ERR(motor->step))
@@ -298,6 +654,10 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(motor->hall_down),
 				     "failed to get lower Hall sensor\n");
 
+	ret = devm_add_action_or_reset(dev, guacamole_popup_stop_all, motor);
+	if (ret)
+		return ret;
+
 	platform_set_drvdata(pdev, motor);
 
 	return 0;
@@ -305,8 +665,26 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 
 static void guacamole_popup_shutdown(struct platform_device *pdev)
 {
-	guacamole_popup_power_off(platform_get_drvdata(pdev));
+	guacamole_popup_stop_all(platform_get_drvdata(pdev));
 }
+
+static int guacamole_popup_suspend(struct device *dev)
+{
+	return guacamole_popup_quiesce(dev_get_drvdata(dev));
+}
+
+static int guacamole_popup_resume(struct device *dev)
+{
+	struct guacamole_popup *motor = dev_get_drvdata(dev);
+
+	mutex_lock(&motor->calibration_lock);
+	motor->blocked = false;
+	mutex_unlock(&motor->calibration_lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(guacamole_popup_pm_ops, guacamole_popup_suspend,
+			       guacamole_popup_resume);
 
 static const struct of_device_id guacamole_popup_of_match[] = {
 	{ .compatible = "oneplus,guacamole-camera-popup" },
@@ -321,6 +699,7 @@ static struct platform_driver guacamole_popup_driver = {
 		.name = "guacamole-camera-popup",
 		.of_match_table = guacamole_popup_of_match,
 		.dev_groups = guacamole_popup_groups,
+		.pm = pm_sleep_ptr(&guacamole_popup_pm_ops),
 	},
 };
 module_platform_driver(guacamole_popup_driver);
