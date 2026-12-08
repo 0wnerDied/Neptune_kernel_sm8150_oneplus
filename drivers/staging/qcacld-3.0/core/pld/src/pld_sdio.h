@@ -130,7 +130,7 @@ static inline void *pld_sdio_get_virt_ramdump_mem(struct device *dev,
 		unsigned long *size)
 {
 	size_t length = 0;
-	int flags = GFP_KERNEL;
+	gfp_t flags = GFP_KERNEL;
 
 	length = TOTAL_DUMP_SIZE;
 
@@ -268,7 +268,7 @@ static inline void *pld_hif_sdio_get_virt_ramdump_mem(struct device *dev,
 						unsigned long *size)
 {
 	size_t length = 0;
-	int flags = GFP_KERNEL;
+	gfp_t flags = GFP_KERNEL;
 
 	length = TOTAL_DUMP_SIZE;
 
