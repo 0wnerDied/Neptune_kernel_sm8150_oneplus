@@ -80,11 +80,9 @@ int dfs_staggered_check(struct wlan_dfs *dfs, struct dfs_filter *rf,
 		uint32_t deltaT, uint32_t width)
 {
 	uint32_t refpri, refdur, searchpri = 0, deltapri;
-	uint32_t n, i, primargin, durmargin;
+	u32 n, i, primargin;
 	int score[DFS_MAX_DL_SIZE], delayindex, dindex, found = 0;
 	struct dfs_delayline *dl;
-	uint32_t scoreindex, lowpriindex = 0, lowpri = 0xffff;
-	int  higherthan, lowerthan, numscores;
 	int numpulseshigh = 0, numpulsesmid = 0, numpulsestemp = 0;
 	uint32_t lowestscore = 0, lowestscoreindex = 0, lowestpri = 0;
 	uint32_t midscore = 0, midscoreindex = 0, midpri = 0;
@@ -106,23 +104,8 @@ int dfs_staggered_check(struct wlan_dfs *dfs, struct dfs_filter *rf,
 		return 0;
 	}
 	primargin = 6;
-	if (rf->rf_maxdur < 10)
-		durmargin = 4;
-	else
-		durmargin = 6;
 
 	qdf_mem_zero(score, sizeof(int)*DFS_MAX_DL_SIZE);
-	/* Find out the lowest pri */
-	for (n = 0; n < dl->dl_numelems; n++) {
-		delayindex = (dl->dl_firstelem + n) & DFS_MAX_DL_MASK;
-		refpri = dl->dl_elems[delayindex].de_time;
-		if (refpri == 0) {
-			continue;
-		} else if (refpri < lowpri) {
-			lowpri = dl->dl_elems[delayindex].de_time;
-			lowpriindex = n;
-		}
-	}
 
 	/* Find out the each delay element's pri score */
 	for (n = 0; n < dl->dl_numelems; n++) {
@@ -157,14 +140,12 @@ int dfs_staggered_check(struct wlan_dfs *dfs, struct dfs_filter *rf,
 	}
 
 	/* Find out the 2 or 3 highest scorers */
-	scoreindex = 0;
 	highestscore = 0;
 	highestscoreindex = 0;
-	highestpri = 0; numscores = 0; lowestscore = 0;
+	highestpri = 0;
+	lowestscore = 0;
 
 	for (n = 0; n < dl->dl_numelems; n++) {
-		higherthan = 0;
-		lowerthan = 0;
 		delayindex = (dl->dl_firstelem + n) & DFS_MAX_DL_MASK;
 		refpri = dl->dl_elems[delayindex].de_time;
 
