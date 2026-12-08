@@ -330,7 +330,10 @@ static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, b
 	pos = guacamole_popup_get_position(cal, down, up);
 	if (pos == target)
 		return 0;
-	if (pos == POPUP_POSITION_BETWEEN)
+	if (down > cal[POPUP_DOWN_LIMIT] && up > cal[POPUP_UP_LIMIT])
+		return -ERANGE;
+	/* A stopped extension can leave the camera partway out. */
+	if (extend && pos == POPUP_POSITION_BETWEEN)
 		return -EAGAIN;
 
 	travel = min_t(unsigned int, cal[POPUP_TRAVEL], GUACAMOLE_POPUP_TRAVEL_LIMIT);
