@@ -211,7 +211,7 @@ static QDF_STATUS hdd_debugfs_mws_coex_state_read(qdf_debugfs_file_t file,
 	status = __hdd_debugfs_mws_coex_state_read(hdd_ctx, file);
 
 	osif_psoc_sync_op_stop(psoc_sync);
-	return qdf_status_from_os_return(ret);
+	return status;
 }
 
 static QDF_STATUS __hdd_debugfs_mws_coex_dpwb_read(struct hdd_context *hdd_ctx,
@@ -312,7 +312,7 @@ static QDF_STATUS hdd_debugfs_mws_coex_dpwb_read(qdf_debugfs_file_t file,
 	status = __hdd_debugfs_mws_coex_dpwb_read(hdd_ctx, file);
 
 	osif_psoc_sync_op_stop(psoc_sync);
-	return qdf_status_from_os_return(ret);
+	return status;
 }
 
 static QDF_STATUS __hdd_debugfs_mws_tdm_state_read(struct hdd_context *hdd_ctx,
@@ -398,7 +398,7 @@ static QDF_STATUS hdd_debugfs_mws_tdm_state_read(qdf_debugfs_file_t file,
 	status = __hdd_debugfs_mws_tdm_state_read(hdd_ctx, file);
 
 	osif_psoc_sync_op_stop(psoc_sync);
-	return qdf_status_from_os_return(ret);
+	return status;
 }
 
 static QDF_STATUS __hdd_debugfs_mws_coex_idrx_read(struct hdd_context *hdd_ctx,
@@ -500,7 +500,7 @@ static QDF_STATUS hdd_debugfs_mws_coex_idrx_read(qdf_debugfs_file_t file,
 	status = __hdd_debugfs_mws_coex_idrx_read(hdd_ctx, file);
 
 	osif_psoc_sync_op_stop(psoc_sync);
-	return qdf_status_from_os_return(ret);
+	return status;
 }
 
 static QDF_STATUS __hdd_debugfs_mws_antenna_sharing_read(struct hdd_context
@@ -610,7 +610,7 @@ static QDF_STATUS hdd_debugfs_mws_antenna_sharing_read(qdf_debugfs_file_t file,
 	status = __hdd_debugfs_mws_antenna_sharing_read(hdd_ctx, file);
 
 	osif_psoc_sync_op_stop(psoc_sync);
-	return qdf_status_from_os_return(ret);
+	return status;
 }
 
 static struct qdf_debugfs_fops hdd_mws_debugfs_coex_state_fops = {
