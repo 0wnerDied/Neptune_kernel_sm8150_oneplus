@@ -908,10 +908,15 @@
 		};
 	};
 
+#ifdef SM8150_ANDROID_SOC_PATH
+	soc: soc {
+		ranges;
+#else
 	soc: soc@0 {
+		ranges = <0 0 0 0 0x10 0>;
+#endif
 		#address-cells = <2>;
 		#size-cells = <2>;
-		ranges = <0 0 0 0 0x10 0>;
 		dma-ranges = <0 0 0 0 0x10 0>;
 		compatible = "simple-bus";
 
