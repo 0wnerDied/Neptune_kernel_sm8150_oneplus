@@ -281,6 +281,7 @@ config SND_SOC_ALL_CODECS
 	imply SND_SOC_TAS6424
 	imply SND_SOC_TAS675X
 	imply SND_SOC_TDA7419
+	imply SND_SOC_TFA9874
 	imply SND_SOC_TFA9879
 	imply SND_SOC_TFA989X
 	imply SND_SOC_TLV320ADC3XXX
@@ -2292,6 +2293,15 @@ config SND_SOC_TDA7419
 	tristate "ST TDA7419 audio processor"
 	depends on I2C
 	select REGMAP_I2C
+
+config SND_SOC_TFA9874
+	tristate "NXP TFA9874 amplifier identification"
+	depends on I2C
+	help
+	  Read the silicon revision from NXP TFA9874 speaker amplifiers.
+	  The revision identifies the part on boards that share an I2C bus
+	  with other peripherals. This driver performs no output or reset
+	  configuration and leaves playback to a speaker protection driver.
 
 config SND_SOC_TFA9879
 	tristate "NXP Semiconductors TFA9879 amplifier"
