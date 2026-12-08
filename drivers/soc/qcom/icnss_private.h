@@ -200,11 +200,7 @@ struct icnss_stats {
 #define WLFW_MAX_NUM_SVC 24
 #define WLFW_MAX_NUM_SHADOW_REG 24
 
-struct service_notifier_context {
-	void *handle;
-	uint32_t instance_id;
-	char name[QMI_SERVREG_LOC_NAME_LENGTH_V01 + 1];
-};
+struct service_notifier_context;
 
 struct wlfw_rf_chip_info {
 	uint32_t chip_id;

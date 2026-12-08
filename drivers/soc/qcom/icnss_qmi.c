@@ -26,8 +26,6 @@
 #include <linux/thread_info.h>
 #include <linux/soc/qcom/qmi.h>
 #include <soc/qcom/icnss.h>
-#include <soc/qcom/service-locator.h>
-#include <soc/qcom/service-notifier.h>
 #include "wlan_firmware_service_v01.h"
 #include "icnss_private.h"
 #include "icnss_qmi.h"
@@ -407,12 +405,12 @@ int wlfw_cap_send_sync_msg(struct icnss_priv *priv)
 	if (resp->fw_version_info_valid) {
 		priv->fw_version_info.fw_version =
 			resp->fw_version_info.fw_version;
-		strlcpy(priv->fw_version_info.fw_build_timestamp,
+		strscpy(priv->fw_version_info.fw_build_timestamp,
 				resp->fw_version_info.fw_build_timestamp,
 				WLFW_MAX_TIMESTAMP_LEN + 1);
 	}
 	if (resp->fw_build_id_valid)
-		strlcpy(priv->fw_build_id, resp->fw_build_id,
+		strscpy(priv->fw_build_id, resp->fw_build_id,
 			QMI_WLFW_MAX_BUILD_ID_LEN_V01 + 1);
 
 	icnss_pr_dbg("Capability, chip_id: 0x%x, chip_family: 0x%x, board_id: 0x%x, soc_id: 0x%x, fw_version: 0x%x, fw_build_timestamp: %s, fw_build_id: %s",
@@ -433,7 +431,7 @@ out:
 	return ret;
 }
 
-int wlfw_wlan_mode_send_sync_msg(struct icnss_priv *priv,
+static int wlfw_wlan_mode_send_sync_msg(struct icnss_priv *priv,
 		enum wlfw_driver_mode_enum_v01 mode)
 {
 	int ret;
@@ -526,7 +524,7 @@ out:
 	return ret;
 }
 
-int wlfw_wlan_cfg_send_sync_msg(struct icnss_priv *priv,
+static int wlfw_wlan_cfg_send_sync_msg(struct icnss_priv *priv,
 		struct wlfw_wlan_cfg_req_msg_v01 *data)
 {
 	int ret;
@@ -1016,7 +1014,7 @@ out:
 	return ret;
 }
 
-void icnss_handle_rejuvenate(struct icnss_priv *priv)
+static void icnss_handle_rejuvenate(struct icnss_priv *priv)
 {
 	struct icnss_event_pd_service_down_data *event_data;
 	struct icnss_uevent_fw_down_data fw_down_data;
@@ -1173,19 +1171,26 @@ static struct qmi_msg_handler wlfw_msg_handlers[] = {
 int icnss_connect_to_fw_server(struct icnss_priv *priv, void *data)
 {
 	struct icnss_event_server_arrive_data *event_data = data;
-	struct qmi_handle *qmi = &priv->qmi;
+	struct qmi_handle *qmi;
 	struct sockaddr_qrtr sq = { 0 };
 	int ret = 0;
 
-	if (!priv) {
-		ret = -ENODEV;
-		goto out;
+	if (!priv || !event_data) {
+		kfree(data);
+		return priv ? -EINVAL : -ENODEV;
 	}
 
+	qmi = &priv->qmi;
 	sq.sq_family = AF_QIPCRTR;
 	sq.sq_node = event_data->node;
 	sq.sq_port = event_data->port;
-	ret = kernel_connect(qmi->sock, (struct sockaddr *)&sq, sizeof(sq), 0);
+	mutex_lock(&qmi->sock_lock);
+	if (qmi->sock)
+		ret = kernel_connect(qmi->sock, (struct sockaddr_unsized *)&sq,
+				     sizeof(sq), 0);
+	else
+		ret = -ENOTCONN;
+	mutex_unlock(&qmi->sock_lock);
 	if (ret < 0) {
 		icnss_pr_err("Fail to connect to remote service port\n");
 		goto out;
@@ -1198,7 +1203,8 @@ int icnss_connect_to_fw_server(struct icnss_priv *priv, void *data)
 
 out:
 	kfree(data);
-	ICNSS_ASSERT(0);
+	if (ret != -ENOTCONN)
+		ICNSS_ASSERT(0);
 	return ret;
 }
 
@@ -1218,6 +1224,7 @@ static int wlfw_new_server(struct qmi_handle *qmi,
 {
 	struct icnss_priv *priv = container_of(qmi, struct icnss_priv, qmi);
 	struct icnss_event_server_arrive_data *event_data;
+	int ret;
 
 	icnss_pr_dbg("WLFW server arrive: node %u port %u\n",
 		     service->node, service->port);
@@ -1234,10 +1241,12 @@ static int wlfw_new_server(struct qmi_handle *qmi,
 	event_data->node = service->node;
 	event_data->port = service->port;
 
-	icnss_driver_event_post(ICNSS_DRIVER_EVENT_SERVER_ARRIVE,
-				0, event_data);
+	ret = icnss_driver_event_post(ICNSS_DRIVER_EVENT_SERVER_ARRIVE,
+				      0, event_data);
+	if (ret)
+		kfree(event_data);
 
-	return 0;
+	return ret;
 }
 
 static void wlfw_del_server(struct qmi_handle *qmi,
@@ -1273,6 +1282,9 @@ int icnss_register_fw_service(struct icnss_priv *priv)
 
 	ret = qmi_add_lookup(&priv->qmi, WLFW_SERVICE_ID_V01,
 			     WLFW_SERVICE_VERS_V01, 0);
+	if (ret)
+		qmi_handle_release(&priv->qmi);
+
 	return ret;
 }
 
@@ -1306,7 +1318,7 @@ int icnss_send_wlan_enable_to_fw(struct icnss_priv *priv,
 	}
 
 	req.host_version_valid = 1;
-	strlcpy(req.host_version, host_version,
+	strscpy(req.host_version, host_version,
 		WLFW_MAX_STR_LEN + 1);
 
 	req.tgt_cfg_valid = 1;
