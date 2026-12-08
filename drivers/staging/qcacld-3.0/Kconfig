@@ -3,6 +3,7 @@ comment "Qualcomm Atheros CLD WLAN module"
 config QCA_CLD_WLAN
 
 	tristate "Qualcomm Atheros CLD WLAN module"
+	select CRYPTO_LIB_AES_CBC_MACS
 	default n
 	help
 	Add support for the Qualcomm Atheros CLD WLAN module
