@@ -31,6 +31,14 @@
 			};
 		};
 
+		multimedia5-dai-link {
+			link-name = "MultiMedia5";
+
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA5>;
+			};
+		};
+
 		headphones-dai-link {
 			link-name = "SLIMBUS_6_RX";
 
@@ -68,6 +76,10 @@
 &q6asmdai {
 	dai@0 {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+	};
+
+	dai@4 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA5>;
 	};
 };
 

@@ -21,6 +21,7 @@
 #include <sound/asound.h>
 #include "q6adm.h"
 #include "q6afe.h"
+#include "q6asm.h"
 #include "q6core.h"
 #include "q6dsp-common.h"
 #include "q6dsp-dma.h"
@@ -45,6 +46,7 @@
 #define INVALID_COPP_ID 0xFF
 /* Definition for a legacy device session. */
 #define ADM_LEGACY_DEVICE_SESSION	0
+#define ADM_LOW_LATENCY_DEVICE_SESSION	0x2000
 #define ADM_MATRIX_ID_AUDIO_RX		0
 #define ADM_MATRIX_ID_AUDIO_TX		1
 
@@ -944,7 +946,8 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
 	pkt->hdr.dest_port = afe_port;
 	pkt->hdr.token = port_id << 16 | copp->copp_idx;
 	pkt->hdr.opcode = ADM_CMD_DEVICE_OPEN_V5;
-	open->flags = ADM_LEGACY_DEVICE_SESSION;
+	open->flags = copp->mode == LOW_LATENCY_PCM_MODE ?
+		      ADM_LOW_LATENCY_DEVICE_SESSION : ADM_LEGACY_DEVICE_SESSION;
 	open->mode_of_operation = path;
 	open->endpoint_id_1 = afe_port;
 	open->topology_id = topology;

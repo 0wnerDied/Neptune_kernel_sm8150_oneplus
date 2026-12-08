@@ -64,9 +64,8 @@
 #define ASM_DATA_CMD_REMOVE_TRAILING_SILENCE	0x00010D68
 
 
-#define ASM_LEGACY_STREAM_SESSION	0
-/* Bit shift for the stream_perf_mode subfield. */
-#define ASM_SHIFT_STREAM_PERF_MODE_FLAG_IN_OPEN_READ              29
+#define ASM_LOW_LATENCY_RX_SESSION	BIT(28)
+#define ASM_LOW_LATENCY_TX_SESSION	BIT(29)
 #define ASM_END_POINT_DEVICE_MATRIX	0
 #define ASM_DEFAULT_APP_TYPE		0
 #define ASM_SYNC_IO_MODE		0x0001
@@ -1019,7 +1018,8 @@ int q6asm_open_write(struct audio_client *ac, u32 stream_id,
 
 	pkt->hdr.opcode = ASM_STREAM_CMD_OPEN_WRITE_V3;
 	open->mode_flags = 0x00;
-	open->mode_flags |= ASM_LEGACY_STREAM_SESSION;
+	if (ac->perf_mode == LOW_LATENCY_PCM_MODE)
+		open->mode_flags |= ASM_LOW_LATENCY_RX_SESSION;
 	if (is_gapless)
 		open->mode_flags |= BIT(ASM_SHIFT_GAPLESS_MODE_FLAG);
 
@@ -1557,10 +1557,8 @@ static int __q6asm_open_read(struct audio_client *ac, u32 stream_id,
 
 	open->preprocopo_id = ASM_STREAM_POSTPROC_TOPO_ID_NONE;
 	open->bits_per_sample = bits_per_sample;
-	open->mode_flags = 0x0;
-
-	open->mode_flags |= ASM_LEGACY_STREAM_SESSION <<
-				ASM_SHIFT_STREAM_PERF_MODE_FLAG_IN_OPEN_READ;
+	if (ac->perf_mode == LOW_LATENCY_PCM_MODE)
+		open->mode_flags = ASM_LOW_LATENCY_TX_SESSION;
 
 	switch (format) {
 	case FORMAT_LINEAR_PCM:

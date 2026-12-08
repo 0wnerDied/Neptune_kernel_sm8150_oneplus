@@ -92,6 +92,7 @@ struct q6asm_dai_rtd {
 	uint32_t stream_id;
 	uint16_t session_id;
 	int fe_id;
+	int perf_mode;
 	enum stream_state state;
 	uint32_t initial_samples_drop;
 	uint32_t trailing_samples_drop;
@@ -292,10 +293,12 @@ static int q6asm_dai_pcm_hw_free(struct snd_soc_component *component,
 	return ret;
 }
 
-static int q6asm_route_pcm(struct q6asm_legacy_app *legacy, int fe_id, int session_id, int dir)
+static int q6asm_route_pcm(struct q6asm_legacy_app *legacy,
+			   const struct q6asm_dai_rtd *prtd, int dir)
 {
 	struct q6routing_app_config app_configs[Q6ROUTING_LEGACY_BACKENDS];
 	const struct q6routing_app_config *configs = NULL;
+	int fe_id = prtd->fe_id;
 
 	if (legacy) {
 		const struct q6asm_app_stream *stream;
@@ -308,7 +311,7 @@ static int q6asm_route_pcm(struct q6asm_legacy_app *legacy, int fe_id, int sessi
 		configs = app_configs;
 	}
 
-	return q6routing_stream_open(fe_id, LEGACY_PCM_MODE, session_id, dir, configs);
+	return q6routing_stream_open(fe_id, prtd->perf_mode, prtd->session_id, dir, configs);
 }
 
 static int q6asm_dai_prepare(struct snd_soc_component *component,
@@ -403,7 +406,7 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 		goto open_err;
 	}
 
-	ret = q6asm_route_pcm(pdata->legacy_app, prtd->fe_id, prtd->session_id, substream->stream);
+	ret = q6asm_route_pcm(pdata->legacy_app, prtd, substream->stream);
 	if (ret) {
 		dev_err(dev, "%s: stream reg failed ret:%d\n", __func__, ret);
 		goto routing_err;
@@ -531,6 +534,9 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 	struct q6asm_dai_rtd *prtd;
 	struct q6asm_dai_data *pdata;
 	struct device *dev = component->dev;
+	unsigned int period_param = SNDRV_PCM_HW_PARAM_PERIOD_SIZE;
+	unsigned int buffer_param = SNDRV_PCM_HW_PARAM_BUFFER_SIZE;
+	unsigned long alignment = 480;
 	int ret = 0;
 	int stream_id;
 
@@ -559,9 +565,16 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 
 	prtd->substream = substream;
 	prtd->fe_id = stream_id;
+	prtd->perf_mode = LEGACY_PCM_MODE;
+	if (pdata->legacy_app && stream_id == MSM_FRONTEND_DAI_MULTIMEDIA5) {
+		prtd->perf_mode = LOW_LATENCY_PCM_MODE;
+		period_param = SNDRV_PCM_HW_PARAM_PERIOD_BYTES;
+		buffer_param = SNDRV_PCM_HW_PARAM_BUFFER_BYTES;
+		alignment = 32;
+	}
 	prtd->audio_client = q6asm_audio_client_alloc(dev,
 				(q6asm_cb)event_handler, prtd, stream_id,
-				LEGACY_PCM_MODE);
+				prtd->perf_mode);
 	if (IS_ERR(prtd->audio_client)) {
 		dev_info(dev, "%s: Could not allocate memory\n", __func__);
 		ret = PTR_ERR(prtd->audio_client);
@@ -595,14 +608,12 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 		}
 	}
 
-	ret = snd_pcm_hw_constraint_step(runtime, 0,
-		SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 480);
+	ret = snd_pcm_hw_constraint_step(runtime, 0, period_param, alignment);
 	if (ret < 0) {
 		dev_err(dev, "constraint for period bytes step ret = %d\n",
 								ret);
 	}
-	ret = snd_pcm_hw_constraint_step(runtime, 0,
-		SNDRV_PCM_HW_PARAM_BUFFER_SIZE, 480);
+	ret = snd_pcm_hw_constraint_step(runtime, 0, buffer_param, alignment);
 	if (ret < 0) {
 		dev_err(dev, "constraint for buffer bytes step ret = %d\n",
 								ret);
