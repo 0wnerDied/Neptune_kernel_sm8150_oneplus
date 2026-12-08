@@ -13,6 +13,8 @@
 #define _RMNET_CONFIG_H_
 
 #define RMNET_MAX_LOGICAL_EP 255
+#define RMNET_AGG_MAX_PACKETS 64
+#define RMNET_AGG_MAX_BYTES 32768
 
 struct rmnet_endpoint {
 	u8 mux_id;

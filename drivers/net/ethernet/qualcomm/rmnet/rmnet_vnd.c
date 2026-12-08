@@ -244,15 +244,17 @@ static int rmnet_set_coalesce(struct net_device *dev,
 
 	port = rmnet_get_port_rtnl(priv->real_dev);
 
-	if (kernel_coal->tx_aggr_max_frames < 1 || kernel_coal->tx_aggr_max_frames > 64)
+	if (kernel_coal->tx_aggr_max_frames < 1 ||
+	    kernel_coal->tx_aggr_max_frames > RMNET_AGG_MAX_PACKETS)
 		return -EINVAL;
 
-	if (kernel_coal->tx_aggr_max_bytes > 32768)
+	if (kernel_coal->tx_aggr_max_bytes > RMNET_AGG_MAX_BYTES)
 		return -EINVAL;
 
 	rmnet_map_update_ul_agg_config(port, kernel_coal->tx_aggr_max_bytes,
 				       kernel_coal->tx_aggr_max_frames,
-				       kernel_coal->tx_aggr_time_usecs);
+				       (u64)kernel_coal->tx_aggr_time_usecs *
+				       NSEC_PER_USEC);
 
 	return 0;
 }

@@ -2026,6 +2026,8 @@ enum {
 	IFLA_RMNET_UNSPEC,
 	IFLA_RMNET_MUX_ID,
 	IFLA_RMNET_FLAGS,
+	IFLA_RMNET_UL_AGG_PARAMS = 4,
+	IFLA_RMNET_UL_AGG_STATE_ID,
 	__IFLA_RMNET_MAX,
 };
 
@@ -2034,6 +2036,14 @@ enum {
 struct ifla_rmnet_flags {
 	__u32	flags;
 	__u32	mask;
+};
+
+/* CodeLinaro uplink aggregation RTNETLINK payload. */
+struct ifla_rmnet_ul_agg_params {
+	__u16	bytes;
+	__u8	packets;
+	__u8	features; /* use zero */
+	__u32	time_nsec;
 };
 
 /* MCTP section */

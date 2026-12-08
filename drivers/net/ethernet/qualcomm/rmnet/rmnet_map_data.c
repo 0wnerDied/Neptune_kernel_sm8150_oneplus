@@ -684,12 +684,12 @@ no_aggr:
 }
 
 void rmnet_map_update_ul_agg_config(struct rmnet_port *port, u32 size,
-				    u32 count, u32 time)
+				    u32 count, u64 time_nsec)
 {
 	spin_lock_bh(&port->agg_lock);
 	port->egress_agg_params.bytes = size;
 	WRITE_ONCE(port->egress_agg_params.count, count);
-	port->egress_agg_params.time_nsec = time * NSEC_PER_USEC;
+	port->egress_agg_params.time_nsec = time_nsec;
 	spin_unlock_bh(&port->agg_lock);
 }
 
@@ -698,7 +698,7 @@ void rmnet_map_tx_aggregate_init(struct rmnet_port *port)
 	hrtimer_setup(&port->hrtimer, rmnet_map_flush_tx_packet_queue, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL);
 	spin_lock_init(&port->agg_lock);
-	rmnet_map_update_ul_agg_config(port, 4096, 1, 800);
+	rmnet_map_update_ul_agg_config(port, 4096, 1, 800 * NSEC_PER_USEC);
 	INIT_WORK(&port->agg_wq, rmnet_map_flush_tx_packet_work);
 }
 
