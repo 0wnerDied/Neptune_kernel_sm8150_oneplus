@@ -263,6 +263,7 @@ int q6afe_set_common_calibration(struct device *dev, enum q6afe_calibration_type
 int q6afe_set_device_topology(struct device *dev, u32 slot, bool capture, u32 acdb_id,
 			      u32 topology);
 int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate);
+int q6afe_set_quat_vi_feedback(struct device *dev, bool instance_id_supported);
 
 struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id);
 int q6afe_port_start(struct q6afe_port *port);

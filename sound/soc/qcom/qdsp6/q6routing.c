@@ -367,12 +367,19 @@ struct port_data {
 	int channels;
 };
 
+enum q6routing_vi_feedback {
+	Q6ROUTING_VI_ZERO,
+	Q6ROUTING_VI_QUAT_TX,
+};
+
 struct msm_routing_data {
 	struct session_data sessions[SNDRV_PCM_STREAM_LAST + 1][MAX_SESSIONS];
 	struct port_data port_data[AFE_MAX_PORTS];
 	struct device *dev;
 	struct mutex lock;
 	unsigned int slim7_adm_channels;
+	struct device *vi_afe;
+	enum q6routing_vi_feedback vi_feedback;
 };
 
 static struct msm_routing_data *routing_data;
@@ -1241,6 +1248,79 @@ static const struct snd_kcontrol_new q6routing_guacamole_controls[] = {
 		     q6routing_slim7_channels_get, q6routing_slim7_channels_put),
 };
 
+static int q6routing_vi_feedback_get(struct snd_kcontrol *control,
+				     struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+
+	guard(mutex)(&data->lock);
+	value->value.enumerated.item[0] = data->vi_feedback;
+	return 0;
+}
+
+static int q6routing_vi_feedback_put(struct snd_kcontrol *control,
+				     struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	unsigned int item = value->value.enumerated.item[0];
+	bool changed;
+	int ret;
+
+	if (item > Q6ROUTING_VI_QUAT_TX)
+		return -EINVAL;
+
+	guard(mutex)(&data->lock);
+	if (item == Q6ROUTING_VI_QUAT_TX) {
+		ret = q6adm_get_instance_id_support(component->dev->parent);
+		if (ret < 0)
+			return ret;
+		ret = q6afe_set_quat_vi_feedback(data->vi_afe, ret);
+		if (ret)
+			return ret;
+	}
+	/* Clearing the mux leaves the feedback capture stream to stop its port. */
+	changed = data->vi_feedback != item;
+	data->vi_feedback = item;
+	return changed;
+}
+
+static const char * const q6routing_vi_feedback_names[] = {
+	[Q6ROUTING_VI_ZERO] = "ZERO",
+	[Q6ROUTING_VI_QUAT_TX] = "QUAT_MI2S_TX",
+};
+
+static SOC_ENUM_SINGLE_EXT_DECL(q6routing_vi_feedback, q6routing_vi_feedback_names);
+
+static const struct snd_kcontrol_new q6routing_vi_feedback_control =
+	SOC_ENUM_EXT("QUAT_MI2S_RX_VI_FB_MUX", q6routing_vi_feedback,
+		     q6routing_vi_feedback_get, q6routing_vi_feedback_put);
+
+static int q6routing_add_vi_feedback(struct snd_soc_component *component)
+{
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	struct device *rx_afe = NULL, *tx_afe = NULL;
+	struct snd_soc_pcm_runtime *rtd;
+	struct snd_soc_dai *cpu;
+
+	data->vi_feedback = Q6ROUTING_VI_ZERO;
+	for_each_card_rtds(component->card, rtd) {
+		if (!rtd->dai_link->no_pcm)
+			continue;
+		cpu = snd_soc_rtd_to_cpu(rtd, 0);
+		if (cpu->id == QUATERNARY_MI2S_RX)
+			rx_afe = cpu->dev->parent;
+		if (cpu->id == QUATERNARY_MI2S_TX)
+			tx_afe = cpu->dev->parent;
+	}
+	if (!rx_afe || rx_afe != tx_afe)
+		return 0;
+
+	data->vi_afe = tx_afe;
+	return snd_soc_add_component_controls(component, &q6routing_vi_feedback_control, 1);
+}
+
 static bool q6routing_is_guacamole(struct snd_soc_component *component)
 {
 	return of_device_is_compatible(component->card->dev->of_node,
@@ -1311,6 +1391,9 @@ static int msm_routing_probe(struct snd_soc_component *c)
 	if (q6routing_is_guacamole(c)) {
 		ret = snd_soc_add_component_controls(c, q6routing_guacamole_controls,
 						     ARRAY_SIZE(q6routing_guacamole_controls));
+		if (ret)
+			return ret;
+		ret = q6routing_add_vi_feedback(c);
 		if (ret)
 			return ret;
 	}
