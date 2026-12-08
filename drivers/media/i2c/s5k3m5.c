@@ -1580,29 +1580,47 @@ static int s5k3m5_get_frame_interval(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static struct camx_sensor_pdaf s5k3m5_pdaf(const struct s5k3m5_mode *mode)
+{
+	return (struct camx_sensor_pdaf) {
+		.width = mode->pdaf_width,
+		.height = mode->pdaf_height,
+		.vc = 1,
+		.dt = 0x30,
+	};
+}
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+struct camx_sensor_pdaf s5k3m5_camx_pdaf(struct v4l2_subdev *sd)
+{
+	guard(mutex)(sd->state_lock);
+	return s5k3m5_pdaf(s5k3m5_active_mode(to_s5k3m5(sd)));
+}
+#endif
+
 static int s5k3m5_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
 				 struct v4l2_mbus_frame_desc *fd)
 {
 	struct s5k3m5 *sensor = to_s5k3m5(sd);
-	const struct s5k3m5_mode *mode;
+	struct camx_sensor_pdaf pdaf;
 
 	if (pad)
 		return -EINVAL;
 
 	guard(mutex)(sd->state_lock);
-	mode = s5k3m5_active_mode(sensor);
+	pdaf = s5k3m5_pdaf(s5k3m5_active_mode(sensor));
 	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
 	fd->num_entries = 1;
 	fd->entry[0] = (struct v4l2_mbus_frame_desc_entry) {
 		.pixelcode = s5k3m5_get_format_code(sensor),
 		.bus.csi2.dt = MIPI_CSI2_DT_RAW10,
 	};
-	if (mode->pdaf_width) {
+	if (pdaf.width) {
 		fd->entry[fd->num_entries++] = (struct v4l2_mbus_frame_desc_entry) {
 			.flags = V4L2_MBUS_FRAME_DESC_FL_BLOB | V4L2_MBUS_FRAME_DESC_FL_LEN_MAX,
 			.stream = 1,
-			.length = mode->pdaf_width * mode->pdaf_height * 10 / 8,
-			.bus.csi2 = { .vc = 1, .dt = 0x30 },
+			.length = pdaf.width * pdaf.height * 10 / 8,
+			.bus.csi2 = { .vc = pdaf.vc, .dt = pdaf.dt },
 		};
 	}
 

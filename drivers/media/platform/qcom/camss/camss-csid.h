@@ -75,6 +75,8 @@ struct csid_phy_config {
 };
 
 struct csid_rdi_filter {
+	u16 unpack_width;
+	u16 unpack_height;
 	u8 vc;
 	u8 dt;
 	u8 dt_id;

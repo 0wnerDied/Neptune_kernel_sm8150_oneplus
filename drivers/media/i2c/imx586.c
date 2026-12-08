@@ -1223,11 +1223,34 @@ static int imx586_get_selection(struct v4l2_subdev *sd,
 	}
 }
 
+static struct camx_sensor_pdaf imx586_pdaf(enum imx586_mode_id id)
+{
+	switch (id) {
+	case IMX586_MODE_BINNED:
+	case IMX586_MODE_BINNED_HFR:
+	case IMX586_MODE_QHDR:
+	case IMX586_MODE_QUAD:
+	case IMX586_MODE_BINNED_840MHZ:
+		return (struct camx_sensor_pdaf) { .width = 992, .height = 1488, .dt = 0x34 };
+	default:
+		return (struct camx_sensor_pdaf) {};
+	}
+}
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+struct camx_sensor_pdaf imx586_camx_pdaf(struct v4l2_subdev *sd)
+{
+	guard(mutex)(sd->state_lock);
+	return imx586_pdaf(imx586_active_mode(to_imx586(sd)) - imx586_modes);
+}
+#endif
+
 static int imx586_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
 				 struct v4l2_mbus_frame_desc *fd)
 {
 	struct imx586 *sensor = to_imx586(sd);
 	const struct camx_sensor_mode *mode;
+	struct camx_sensor_pdaf pdaf;
 	enum imx586_mode_id id;
 	bool hdr_stats;
 
@@ -1237,6 +1260,7 @@ static int imx586_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
 	guard(mutex)(sd->state_lock);
 	mode = imx586_active_mode(sensor);
 	id = mode - imx586_modes;
+	pdaf = imx586_pdaf(id);
 	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
 	fd->num_entries = 1;
 	fd->entry[0] = (struct v4l2_mbus_frame_desc_entry) {
@@ -1256,13 +1280,12 @@ static int imx586_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
 			.bus.csi2.dt = 0x39,
 		};
 	}
-	if (id == IMX586_MODE_BINNED || id == IMX586_MODE_BINNED_HFR ||
-	    id == IMX586_MODE_QHDR || id == IMX586_MODE_QUAD || id == IMX586_MODE_BINNED_840MHZ) {
+	if (pdaf.width) {
 		fd->entry[fd->num_entries++] = (struct v4l2_mbus_frame_desc_entry) {
 			.flags = V4L2_MBUS_FRAME_DESC_FL_BLOB | V4L2_MBUS_FRAME_DESC_FL_LEN_MAX,
 			.stream = 2,
-			.length = 992 * 1488 * 10 / 8,
-			.bus.csi2.dt = 0x34,
+			.length = pdaf.width * pdaf.height * 10 / 8,
+			.bus.csi2 = { .vc = pdaf.vc, .dt = pdaf.dt },
 		};
 	}
 

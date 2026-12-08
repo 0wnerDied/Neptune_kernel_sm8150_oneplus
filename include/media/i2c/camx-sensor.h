@@ -196,6 +196,13 @@ struct camx_sensor_mode {
 	u8 digest[SHA256_DIGEST_SIZE];
 };
 
+struct camx_sensor_pdaf {
+	u16 width;
+	u16 height;
+	u8 vc;
+	u8 dt;
+};
+
 static inline struct v4l2_fract camx_sensor_mode_interval(const struct camx_sensor_mode *mode,
 							   u32 vts)
 {

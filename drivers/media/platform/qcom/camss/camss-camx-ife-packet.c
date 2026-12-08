@@ -263,6 +263,10 @@ static int camx_ife_parse_rdi(const struct camx_io_config *io, const struct cams
 	     plane->height != pix->height || plane->stride < pix->plane_fmt[0].bytesperline ||
 	     !IS_ALIGNED(plane->stride, 16)))
 		return -EINVAL;
+	if (io->format == CAM_FORMAT_PLAIN16_10 &&
+	    (io->bpp != 10 || plane->width != DIV_ROUND_UP(pix->width * 10, 8) ||
+	     plane->height != pix->height || plane->stride != pix->plane_fmt[0].bytesperline))
+		return -EINVAL;
 	buf->handle = io->handles[0];
 	buf->offset = io->offsets[0];
 	buf->stride = plane->stride;

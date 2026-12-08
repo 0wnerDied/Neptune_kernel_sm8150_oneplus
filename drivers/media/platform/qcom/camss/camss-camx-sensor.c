@@ -48,6 +48,7 @@ struct camx_sensor_type {
 	int (*configure)(struct v4l2_subdev *sd, enum camx_sensor_config config,
 			 const u8 digest[SHA256_DIGEST_SIZE]);
 	bool (*mode_ready)(struct v4l2_subdev *sd);
+	struct camx_sensor_pdaf (*pdaf)(struct v4l2_subdev *sd);
 	int (*apply)(struct v4l2_subdev *sd, const struct camx_sensor_update *update);
 	int (*set_stream)(struct v4l2_subdev *sd, bool enable);
 	struct camx_vendor_match vendors[3];
@@ -199,6 +200,7 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.verify_vendor = camx_main_vendor,
 		.configure = imx586_camx_configure,
 		.mode_ready = imx586_camx_mode_ready,
+		.pdaf = imx586_camx_pdaf,
 		.apply = imx586_camx_apply,
 		.set_stream = imx586_camx_set_stream,
 		.vendors = {
@@ -221,6 +223,7 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.verify_vendor = camx_telephoto_vendor,
 		.configure = s5k3m5_camx_configure,
 		.mode_ready = s5k3m5_camx_mode_ready,
+		.pdaf = s5k3m5_camx_pdaf,
 		.apply = s5k3m5_camx_apply,
 		.set_stream = s5k3m5_camx_set_stream,
 		.vendors = {
@@ -530,6 +533,16 @@ bool camss_camx_sensor_mode_ready(struct camss_camx *camx, s32 session, u8 phy)
 
 	return sensor && sensor->lease && sensor->lease->session == session &&
 	       sensor->type->mode_ready(sensor->sd);
+}
+
+struct camx_sensor_pdaf camss_camx_sensor_pdaf(struct camss_camx *camx, s32 session, u8 phy)
+{
+	struct camss_camx_sensor *sensor = camx_sensor_by_phy(camx, phy);
+
+	if (!sensor || !sensor->lease || sensor->lease->session != session || !sensor->type->pdaf)
+		return (struct camx_sensor_pdaf) {};
+
+	return sensor->type->pdaf(sensor->sd);
 }
 
 static bool camx_sensor_owns_lease(const struct camss_camx_sensor *sensor,

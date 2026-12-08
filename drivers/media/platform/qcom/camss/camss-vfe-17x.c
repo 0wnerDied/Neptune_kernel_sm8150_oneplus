@@ -377,6 +377,11 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 			       vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
 		writel_relaxed(pix->plane_fmt[0].bytesperline,
 			       vfe->base + VFE_BUS_WM_STRIDE(wm));
+	} else if (line->camx_rdi_unpack) {
+		writel_relaxed(pix->width * 2, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+		writel_relaxed(pix->height, vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
+		writel_relaxed(WM_PACKER_LSB, vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
+		writel_relaxed(pix->plane_fmt[0].bytesperline, vfe->base + VFE_BUS_WM_STRIDE(wm));
 	} else {
 		writel_relaxed(WM_BUFFER_DEFAULT_WIDTH,
 			       vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
@@ -460,7 +465,8 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 		writel_relaxed(plane->stride, vfe->base + VFE_BUS_WM_STRIDE(wm));
 		frame_size = plane->size;
 	} else if (!vfe_line_is_camif_raw(line)) {
-		cfg |= MODE_MIPI_RAW << WM_CFG_MODE;
+		if (!line->camx_rdi_unpack)
+			cfg |= MODE_MIPI_RAW << WM_CFG_MODE;
 		if (line->camx_rdi_payload)
 			frame_size = line->camx_rdi_payload;
 	}
