@@ -48,12 +48,12 @@ struct camss_camx_request {
 	struct camx_ife_frame *frame;
 	u64 id;
 	u64 capture_sof;
+	s32 fault_device;
 	DECLARE_BITMAP(ready, CAM_CRM_MAX_HANDLES);
 	DECLARE_BITMAP(applied, CAM_CRM_MAX_HANDLES);
 	DECLARE_BITMAP(apply_early, CAM_CRM_MAX_HANDLES);
 	u8 extra_sofs;
 	bool scheduled;
-	bool failed;
 };
 
 struct camss_camx_link {
@@ -75,6 +75,7 @@ static_assert(sizeof(struct cam_req_mgr_sched_request) == 24);
 static_assert(sizeof(struct cam_req_mgr_flush_info) == 24);
 static_assert(sizeof(struct cam_req_mgr_link_control) == 24);
 static_assert(sizeof(struct cam_req_mgr_frame_event) == 40);
+static_assert(sizeof(struct cam_req_mgr_error_event) == 32);
 
 static s32 camss_camx_add_handle(struct camss_camx_file *ctx,
 				 struct camss_camx_handle *entry)
@@ -372,6 +373,26 @@ camss_camx_get_request(struct camss_camx_link *link, u64 request_id)
 	return req;
 }
 
+static void camss_camx_notify_request_error(struct camss_camx_file *ctx,
+					    const struct camss_camx_link *link,
+					    s32 device, u64 request_id)
+{
+	struct v4l2_event event = {
+		.id = V4L_EVENT_CAM_REQ_MGR_ERROR,
+		.type = V4L_EVENT_CAM_REQ_MGR_EVENT,
+	};
+	const struct cam_req_mgr_error_event msg = {
+		.session_hdl = link->handle.session,
+		.error_type = CAM_REQ_MGR_ERROR_TYPE_REQUEST,
+		.request_id = request_id,
+		.device_hdl = device,
+		.link_hdl = link->handle.id,
+	};
+
+	memcpy(event.u.data, &msg, sizeof(msg));
+	v4l2_event_queue_fh(&ctx->fh, &event);
+}
+
 void camss_camx_arm_pending(struct camss_camx *camx, s32 device)
 {
 	struct camss_camx_link *link = camss_camx_device_link(camx, device);
@@ -386,7 +407,7 @@ void camss_camx_arm_pending(struct camss_camx *camx, s32 device)
 			break;
 		if (link->delay && (!req->capture_sof || req->capture_sof > (u64)link->sof + 1))
 			break;
-		if (req->failed || (link->delay && (req->capture_sof <= link->sof ||
+		if (req->fault_device || (link->delay && (req->capture_sof <= link->sof ||
 		    !bitmap_equal(req->applied, link->timing, CAM_CRM_MAX_HANDLES))))
 			ret = -ETIME;
 		else
@@ -394,6 +415,8 @@ void camss_camx_arm_pending(struct camss_camx *camx, s32 device)
 		if (ret == -EAGAIN)
 			break;
 		if (ret) {
+			camss_camx_notify_request_error(camx->owner, link,
+						       req->fault_device ?: device, req->id);
 			camss_camx_cancel_timing(camx->owner, link, req->id);
 			camss_camx_ife_discard_request(req->frame);
 		}
@@ -575,7 +598,7 @@ static void camss_camx_apply_timing(struct camss_camx *camx, struct camss_camx_l
 		if (!req->capture_sof)
 			req->capture_sof = next_sof + req->extra_sofs;
 		next_sof = max(next_sof, req->capture_sof + 1);
-		if (req->failed || req->capture_sof <= link->sof)
+		if (req->fault_device || req->capture_sof <= link->sof)
 			continue;
 
 		for (unsigned int i = 0; i < link->num_devices; i++) {
@@ -588,7 +611,7 @@ static void camss_camx_apply_timing(struct camss_camx *camx, struct camss_camx_l
 				continue;
 			ret = dev->timing->apply(camx, dev->id, req->id);
 			if (ret) {
-				req->failed = true;
+				req->fault_device = dev->id;
 				break;
 			}
 			__set_bit(slot, req->applied);

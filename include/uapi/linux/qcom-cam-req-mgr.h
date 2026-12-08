@@ -167,6 +167,18 @@ struct cam_req_mgr_frame_event {
 	__u32 sof_status;
 };
 
+#define CAM_REQ_MGR_ERROR_TYPE_REQUEST	1
+
+struct cam_req_mgr_error_event {
+	__s32 session_hdl;
+	__u32 reserved;
+	__u32 error_type;
+	__u32 request_id;
+	__s32 device_hdl;
+	__s32 link_hdl;
+	__u64 resource_size;
+};
+
 struct cam_release_dev_cmd {
 	__s32 session_handle;
 	__s32 dev_handle;
