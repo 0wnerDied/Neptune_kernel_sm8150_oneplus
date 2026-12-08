@@ -31,6 +31,7 @@
 #include "ipa_sysfs.h"
 #include "ipa_table.h"
 #include "ipa_uc.h"
+#include "ipa_wdi.h"
 #include "ipa_version.h"
 
 /**
@@ -152,7 +153,8 @@ int ipa_setup(struct ipa *ipa)
 	if (ret)
 		goto err_default_route_clear;
 
-	ipa->setup_complete = true;
+	WRITE_ONCE(ipa->setup_complete, true);
+	ipa_wdi2_notify_ready(ipa);
 
 	dev_info(dev, "IPA driver setup completed successfully\n");
 
@@ -859,9 +861,13 @@ static int ipa_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_kfree_ipa;
 
-	ret = ipa_mem_init(ipa, pdev, data->mem_data);
+	ret = ipa_wdi2_init(ipa, pdev);
 	if (ret)
 		goto err_reg_exit;
+
+	ret = ipa_mem_init(ipa, pdev, data->mem_data);
+	if (ret)
+		goto err_wdi_exit;
 
 	ret = ipa_cmd_init(ipa);
 	if (ret)
@@ -931,6 +937,8 @@ err_gsi_exit:
 	gsi_exit(&ipa->gsi);
 err_mem_exit:
 	ipa_mem_exit(ipa);
+err_wdi_exit:
+	ipa_wdi2_exit(ipa);
 err_reg_exit:
 	ipa_reg_exit(ipa);
 err_kfree_ipa:
@@ -992,6 +1000,7 @@ static void ipa_remove(struct platform_device *pdev)
 out_power_put:
 	pm_runtime_put_noidle(dev);
 	ipa_smp2p_exit(ipa);
+	ipa_wdi2_exit(ipa);
 	ipa_table_exit(ipa);
 	ipa_endpoint_exit(ipa);
 	gsi_exit(&ipa->gsi);

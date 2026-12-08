@@ -6,6 +6,8 @@
 #ifndef _IPA_H_
 #define _IPA_H_
 
+#include <linux/completion.h>
+#include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/types.h>
 
@@ -20,6 +22,7 @@ struct net_device;
 struct ipa_interrupt;
 struct ipa_power;
 struct ipa_smp2p;
+struct ipa_wdi2;
 
 /**
  * struct ipa - IPA information
@@ -39,6 +42,12 @@ struct ipa_smp2p;
  * @interrupt:		IPA Interrupt information
  * @uc_powered:		true if power is active by proxy for microcontroller
  * @uc_loaded:		true after microcontroller has reported it's ready
+ * @uc_lock:		serializes microcontroller commands
+ * @uc_completion:	signaled when the outstanding command completes
+ * @uc_command:		pending microcontroller command opcode
+ * @uc_status:		status of the last command
+ * @uc_faulted:		microcontroller command channel timed out
+ * @wdi2:		WLAN offload state for eligible IPA instances
  * @reg_virt:		Virtual address used for IPA register access
  * @regs:		IPA register definitions
  * @mem_addr:		DMA address of IPA-local memory space
@@ -89,6 +98,12 @@ struct ipa {
 	struct ipa_interrupt *interrupt;
 	bool uc_powered;
 	bool uc_loaded;
+	struct mutex uc_lock;
+	struct completion uc_completion;
+	u8 uc_command;
+	u8 uc_status;
+	bool uc_faulted;
+	struct ipa_wdi2 *wdi2;
 
 	void __iomem *reg_virt;
 	const struct regs *regs;

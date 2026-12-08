@@ -81,6 +81,7 @@ enum ipa_reg_id {
 	DST_RSRC_GRP_45_RSRC_TYPE,	/* Not IPA v3.5+; IPA v4.5, IPA v5.0 */
 	DST_RSRC_GRP_67_RSRC_TYPE,		/* Not IPA v3.5+; IPA v5.0 */
 	ENDP_INIT_CTRL,		/* Not IPA v4.2+ for TX, not IPA v4.0+ for RX */
+	ENDP_INIT_CTRL_SCND,	/* IPA v4.1 WLAN producer only */
 	ENDP_INIT_CFG,
 	ENDP_INIT_NAT,			/* TX only */
 	ENDP_INIT_HDR,

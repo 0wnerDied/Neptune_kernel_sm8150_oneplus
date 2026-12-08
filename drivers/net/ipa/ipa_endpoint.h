@@ -35,6 +35,8 @@ enum ipa_endpoint_name {
 	IPA_ENDPOINT_MODEM_AP_TX,
 	IPA_ENDPOINT_MODEM_AP_RX,
 	IPA_ENDPOINT_MODEM_DL_NLO_TX,
+	IPA_ENDPOINT_UC_WLAN_TX,
+	IPA_ENDPOINT_UC_WLAN_RX,
 	IPA_ENDPOINT_COUNT,	/* Number of names (not an index) */
 };
 
@@ -194,6 +196,10 @@ void ipa_endpoint_deconfig(struct ipa *ipa);
 
 void ipa_endpoint_default_route_set(struct ipa *ipa, u32 endpoint_id);
 void ipa_endpoint_default_route_clear(struct ipa *ipa);
+
+void ipa_endpoint_wdi2_configure(struct ipa_endpoint *endpoint, u8 header_length);
+void ipa_endpoint_wdi2_gate(struct ipa_endpoint *endpoint, bool gate);
+void ipa_endpoint_wdi2_clear_secondary_delay(struct ipa_endpoint *endpoint);
 
 int ipa_endpoint_init(struct ipa *ipa, u32 count,
 		      const struct ipa_gsi_endpoint_data *data);

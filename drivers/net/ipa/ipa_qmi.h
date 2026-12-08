@@ -56,6 +56,7 @@ struct ipa_qmi {
  * modem's QMI server is started again.
  */
 int ipa_qmi_setup(struct ipa *ipa);
+int ipa_qmi_wdi2_force_clear(struct ipa *ipa, u32 endpoint, bool enable);
 
 /**
  * ipa_qmi_teardown() - Tear down IPA QMI handles

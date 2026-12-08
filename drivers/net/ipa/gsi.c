@@ -2320,6 +2320,8 @@ static int gsi_channel_init(struct gsi *gsi, u32 count,
 						BIT(data[i].channel_id);
 			continue;
 		}
+		if (data[i].ee_id != GSI_EE_AP)
+			continue;
 
 		ret = gsi_channel_init_one(gsi, &data[i], command);
 		if (ret)
@@ -2336,7 +2338,8 @@ err_unwind:
 			gsi->modem_channel_bitmap &= ~BIT(data[i].channel_id);
 			continue;
 		}
-		gsi_channel_exit_one(&gsi->channel[data->channel_id]);
+		if (data[i].ee_id == GSI_EE_AP)
+			gsi_channel_exit_one(&gsi->channel[data->channel_id]);
 	}
 
 	return ret;

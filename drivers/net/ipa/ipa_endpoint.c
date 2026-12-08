@@ -25,6 +25,7 @@
 #include "ipa_reg.h"
 #include "ipa_table.h"
 #include "ipa_version.h"
+#include "ipa_wdi.h"
 
 /* Hardware is told about receive buffers once a "batch" has been queued */
 #define IPA_REPLENISH_BATCH	16		/* Must be non-zero */
@@ -1572,7 +1573,19 @@ static void ipa_endpoint_status_parse(struct ipa_endpoint *endpoint,
 		if (endpoint->config.checksum)
 			len += sizeof(struct rmnet_map_dl_csum_trailer);
 
-		if (!ipa_endpoint_status_drop(endpoint, data)) {
+		if (len > resid) {
+			dev_err_ratelimited(dev, "IPA packet exceeds receive buffer\n");
+			break;
+		}
+
+		if (endpoint == ipa->name_map[IPA_ENDPOINT_AP_LAN_RX] &&
+		    ipa_wdi2_rx_is_source(ipa, ipa_status_extract(ipa, data,
+							       STATUS_SRC_ENDPOINT))) {
+			if (ipa_status_extract(ipa, data, STATUS_EXCEPTION) !=
+			    IPA_STATUS_EXCEPTION_DEAGGR)
+				ipa_wdi2_rx(ipa, data + IPA_STATUS_SIZE, length,
+					    ipa_status_extract(ipa, data, STATUS_METADATA));
+		} else if (!ipa_endpoint_status_drop(endpoint, data)) {
 			void *data2;
 			u32 extra;
 
@@ -1809,6 +1822,60 @@ static void ipa_endpoint_program(struct ipa_endpoint *endpoint)
 	ipa_endpoint_init_rsrc_grp(endpoint);
 	ipa_endpoint_init_seq(endpoint);
 	ipa_endpoint_status(endpoint);
+}
+
+void ipa_endpoint_wdi2_configure(struct ipa_endpoint *endpoint, u8 header_length)
+{
+	struct ipa *ipa = endpoint->ipa;
+	u32 endpoint_id = endpoint->endpoint_id;
+	const struct reg *reg;
+	u32 val;
+
+	ipa_endpoint_program(endpoint);
+
+	reg = ipa_reg(ipa, ENDP_INIT_HDR);
+	val = reg_encode(reg, HDR_LEN, header_length);
+	val |= reg_bit(reg, HDR_OFST_PKT_SIZE_VALID);
+	val |= reg_encode(reg, HDR_ADDITIONAL_CONST_LEN, ETH_HLEN);
+	if (endpoint->toward_ipa)
+		val |= reg_bit(reg, HDR_METADATA_REG_VALID);
+	iowrite32(val, ipa->reg_virt + reg_n_offset(reg, endpoint_id));
+
+	if (endpoint->toward_ipa)
+		return;
+
+	reg = ipa_reg(ipa, ENDP_INIT_AGGR);
+	val = reg_encode(reg, AGGR_EN, IPA_ENABLE_AGGR);
+	val |= reg_encode(reg, AGGR_TYPE, IPA_GENERIC);
+	val |= reg_encode(reg, BYTE_LIMIT, 2);
+	val |= reg_encode(reg, PKT_LIMIT, 1);
+	val |= reg_bit(reg, HARD_BYTE_LIMIT_EN);
+	iowrite32(val, ipa->reg_virt + reg_n_offset(reg, endpoint_id));
+}
+
+void ipa_endpoint_wdi2_gate(struct ipa_endpoint *endpoint, bool gate)
+{
+	if (endpoint->toward_ipa) {
+		ipa_endpoint_program_delay(endpoint, gate);
+		return;
+	}
+
+	if (gate) {
+		ipa_endpoint_init_hol_block_enable(endpoint, 0);
+		if (ipa_endpoint_aggr_active(endpoint))
+			ipa_endpoint_force_close(endpoint);
+	} else {
+		ipa_endpoint_init_hol_block_disable(endpoint);
+	}
+}
+
+void ipa_endpoint_wdi2_clear_secondary_delay(struct ipa_endpoint *endpoint)
+{
+	struct ipa *ipa = endpoint->ipa;
+	const struct reg *reg = ipa_reg(ipa, ENDP_INIT_CTRL_SCND);
+	void __iomem *addr = ipa->reg_virt + reg_n_offset(reg, endpoint->endpoint_id);
+
+	iowrite32(ioread32(addr) & ~reg_bit(reg, ENDP_DELAY), addr);
 }
 
 int ipa_endpoint_enable_one(struct ipa_endpoint *endpoint)
@@ -2167,6 +2234,8 @@ int ipa_endpoint_init(struct ipa *ipa, u32 count,
 	for (name = 0; name < count; name++, data++) {
 		if (ipa_gsi_endpoint_data_empty(data))
 			continue;	/* Skip over empty slots */
+		if (data->ee_id == GSI_EE_UC && !ipa->wdi2)
+			continue;
 
 		ipa_endpoint_init_one(ipa, name, data);
 

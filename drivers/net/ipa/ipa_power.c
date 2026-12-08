@@ -91,6 +91,22 @@ static void ipa_interconnect_exit(struct ipa_power *power)
 	icc_bulk_put(power->interconnect_count, power->interconnect);
 }
 
+int ipa_power_set_memory_bandwidth(struct ipa *ipa, u32 bandwidth)
+{
+	struct ipa_power *power = ipa->power;
+	u32 i;
+
+	for (i = 0; i < power->interconnect_count; i++) {
+		const struct icc_bulk_data *icc = &power->interconnect[i];
+
+		if (!strcmp(icc->name, "memory"))
+			return icc_set_bw(icc->path, max(icc->avg_bw, bandwidth),
+					  max(icc->peak_bw, bandwidth));
+	}
+
+	return -ENODEV;
+}
+
 /* Enable IPA power, enabling interconnects and the core clock */
 static int ipa_power_enable(struct ipa *ipa)
 {
