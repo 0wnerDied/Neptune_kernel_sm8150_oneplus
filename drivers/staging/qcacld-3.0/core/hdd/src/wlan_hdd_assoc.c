@@ -4190,7 +4190,7 @@ roam_roam_connect_status_update_handler(struct hdd_adapter *adapter,
 		stainfo->filled = 0;
 		stainfo->generation = sta_ctx->ibss_sta_generation;
 
-		cfg80211_new_sta(adapter->dev,
+		cfg80211_new_sta(&adapter->wdev,
 				 (const u8 *)roam_info->peerMac.bytes,
 				 stainfo, GFP_KERNEL);
 		qdf_mem_free(stainfo);
@@ -4248,7 +4248,7 @@ roam_roam_connect_status_update_handler(struct hdd_adapter *adapter,
 
 		sta_ctx->ibss_sta_generation++;
 
-		cfg80211_del_sta(adapter->dev,
+		cfg80211_del_sta(&adapter->wdev,
 				 (const u8 *)&roam_info->peerMac.bytes,
 				 GFP_KERNEL);
 		break;
