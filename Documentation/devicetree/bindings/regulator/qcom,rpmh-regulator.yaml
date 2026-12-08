@@ -141,7 +141,14 @@ properties:
         description:
           Additional nominal voltage vote accepted by the firmware for the
           PM8150L bobc1 resource. This value is encoded as a millivolt vote.
+      qcom,pwm-load-threshold-microamp:
+        minimum: 1
+        maximum: 2147483647
+        description:
+          Aggregate active consumer load at which the PM8150L bobc1 resource
+          switches from automatic mode to forced PWM.
     dependencies:
+      qcom,pwm-load-threshold-microamp: [ regulator-allow-set-load ]
       regulator-allow-set-load: [ regulator-allowed-modes ]
 
 patternProperties:
@@ -170,6 +177,7 @@ allOf:
         bob:
           properties:
             qcom,extra-vrm-vote-microvolt: false
+            qcom,pwm-load-threshold-microamp: false
 
   - if:
       properties:
