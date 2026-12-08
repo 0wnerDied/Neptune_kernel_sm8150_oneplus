@@ -465,6 +465,11 @@ static int camx_ife_add_port(struct camx_ife_acquire *acquire,
 		if (out->format == CAM_FORMAT_MIPI_RAW_10) {
 			if (!image || out->width != in->left_width || out->height != in->height)
 				return -EOPNOTSUPP;
+		} else if (out->format == CAM_FORMAT_PLAIN16_10) {
+			if (in->format != CAM_FORMAT_MIPI_RAW_10 || out->width > 8191 ||
+			    out->height > 8191 ||
+			    (image && (out->width != in->left_width || out->height != in->height)))
+				return -EOPNOTSUPP;
 		} else if (out->format != CAM_FORMAT_PLAIN128) {
 			return -EOPNOTSUPP;
 		}
@@ -472,6 +477,10 @@ static int camx_ife_add_port(struct camx_ife_acquire *acquire,
 			.out = *out,
 			.filter = { .vc = in->vc, .dt = in->dt },
 		};
+		if (out->format == CAM_FORMAT_PLAIN16_10) {
+			acquire->rdi[rdi].filter.unpack_width = out->width;
+			acquire->rdi[rdi].filter.unpack_height = out->height;
+		}
 		if (!acquire->paths || (image && !(acquire->paths & BIT(VFE_LINE_PIX)))) {
 			acquire->in = *in;
 			acquire->in.data[0] = *out;
@@ -620,6 +629,7 @@ static int camx_ife_validate_source(const struct camss_camx_ife *ife)
 {
 	struct v4l2_subdev_format format = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
 	const struct v4l2_mbus_framefmt *sink = &ife->phy->fmt[MSM_CSIPHY_PAD_SINK];
+	const struct vfe_line *line = container_of(ife->video, struct vfe_line, video_out);
 	struct media_pad *source;
 	int ret;
 
@@ -629,7 +639,7 @@ static int camx_ife_validate_source(const struct camss_camx_ife *ife)
 		return -ENOLINK;
 	if (!camss_camx_sensor_mode_ready(ife->camx, ife->session, ife->phy->id))
 		return -EPIPE;
-	if (ife->out.format == CAM_FORMAT_PLAIN128 && camss_camx_ife_rdi(ife->out.res_type) >= 0)
+	if (line->id < VFE_LINE_PIX && ife->rdi[line->id].filter.dt != MIPI_CSI2_DT_RAW10)
 		return 0;
 
 	format.pad = source->index;
@@ -685,6 +695,12 @@ static int camx_ife_set_formats(struct csiphy_device *phy, struct csid_device *c
 			pix->pixelformat = V4L2_PIX_FMT_GREY;
 			pix->plane_fmt[0].bytesperline = out->width;
 			pix->plane_fmt[0].sizeimage = out->width * out->height;
+		} else if (out->format == CAM_FORMAT_PLAIN16_10) {
+			pix->width = out->width;
+			pix->height = out->height;
+			pix->pixelformat = V4L2_PIX_FMT_Y10;
+			pix->plane_fmt[0].bytesperline = ALIGN(pix->width, 16) * 2;
+			pix->plane_fmt[0].sizeimage = pix->plane_fmt[0].bytesperline * pix->height;
 		} else if (pix->width != out->width || pix->height != out->height) {
 			return -ERANGE;
 		}
@@ -766,6 +782,7 @@ static void camx_ife_restore_formats(struct camss_camx_ife *ife, struct csiphy_d
 
 		memcpy(line->fmt, old->pad, sizeof(old->pad));
 		line->camx_rdi_payload = 0;
+		line->camx_rdi_unpack = false;
 		line->camif_output = VFE_175_CAMIF_RAW;
 		memset(&line->camif_ubwc, 0, sizeof(line->camif_ubwc));
 		line->num_aux = 0;
@@ -917,6 +934,8 @@ static int camx_ife_pin_route(struct camss_camx_ife *ife, struct csiphy_device *
 			goto stop_pipeline;
 		}
 		member->camx_reserved = true;
+		if (i < VFE_LINE_PIX)
+			vfe->line[i].camx_rdi_unpack = acquire->rdi[i].filter.unpack_width;
 	}
 	ife->video = video;
 	ife->phy = phy;
@@ -1135,6 +1154,18 @@ static int camx_ife_validate_rdi(struct camss_camx_ife *ife, struct vfe_line *li
 			if (entry->flags & V4L2_MBUS_FRAME_DESC_FL_BLOB)
 				return -EPIPE;
 			payload = ALIGN(DIV_ROUND_UP(out->width * 10, 8), 16) * out->height;
+		} else if (out->format == CAM_FORMAT_PLAIN16_10) {
+			const struct v4l2_pix_format_mplane *pix = &line->video_out.active_fmt.fmt.pix_mp;
+
+			if (entry->flags & V4L2_MBUS_FRAME_DESC_FL_BLOB) {
+				struct camx_sensor_pdaf pdaf;
+
+				pdaf = camss_camx_sensor_pdaf(ife->camx, ife->session, ife->phy->id);
+				if (pdaf.vc != rdi->filter.vc || pdaf.dt != rdi->filter.dt ||
+				    pdaf.width != out->width || pdaf.height != out->height)
+					return -EPIPE;
+			}
+			payload = pix->plane_fmt[0].sizeimage;
 		} else if (entry->flags & V4L2_MBUS_FRAME_DESC_FL_BLOB && entry->length) {
 			payload = ALIGN(entry->length, 16);
 		}

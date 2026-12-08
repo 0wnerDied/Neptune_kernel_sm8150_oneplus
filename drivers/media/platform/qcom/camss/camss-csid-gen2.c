@@ -121,6 +121,8 @@
 #define CSID_RDI_CFG1(rdi)			((csid_is_lite(csid) ? 0x204 : 0x304)\
 						+ 0x100 * (rdi))
 #define		RDI_CFG1_TIMESTAMP_STB_SEL	0
+#define CSID_RDI_RPP_HCROP(rdi)			(CSID_RDI_CFG0(rdi) + 0x1c)
+#define CSID_RDI_RPP_VCROP(rdi)			(CSID_RDI_CFG0(rdi) + 0x20)
 
 #define CSID_RDI_CTRL(rdi)			((csid_is_lite(csid) ? 0x208 : 0x308)\
 						+ 0x100 * (rdi))
@@ -304,10 +306,10 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	 */
 	u8 dt_id = port & 0x03;
 	u8 dt = format->data_type;
+	const struct csid_rdi_filter *filter = NULL;
 
 	if (port < ARRAY_SIZE(csid->rdi_filter) && csid->rdi_filter[port].dt) {
-		const struct csid_rdi_filter *filter = &csid->rdi_filter[port];
-
+		filter = &csid->rdi_filter[port];
 		dt = filter->dt;
 		vc = filter->vc;
 		dt_id = filter->dt_id;
@@ -316,8 +318,16 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	val = 1 << RDI_CFG0_BYTE_CNTR_EN;
 	val |= 1 << RDI_CFG0_FORMAT_MEASURE_EN;
 	val |= 1 << RDI_CFG0_TIMESTAMP_EN;
-	/* note: for non-RDI path, this should be format->decode_format */
-	val |= DECODE_FORMAT_PAYLOAD_ONLY << RDI_CFG0_DECODE_FORMAT;
+	if (filter && filter->unpack_width) {
+		val |= DECODE_FORMAT_UNCOMPRESSED_10_BIT << RDI_CFG0_DECODE_FORMAT;
+		val |= BIT(RDI_CFG0_PLAIN_FORMAT) | BIT(RDI_CFG0_CROP_H_EN) | BIT(RDI_CFG0_CROP_V_EN);
+		writel_relaxed((u32)(filter->unpack_width - 1) << 16,
+			       csid->base + CSID_RDI_RPP_HCROP(port));
+		writel_relaxed((u32)(filter->unpack_height - 1) << 16,
+			       csid->base + CSID_RDI_RPP_VCROP(port));
+	} else {
+		val |= DECODE_FORMAT_PAYLOAD_ONLY << RDI_CFG0_DECODE_FORMAT;
+	}
 	val |= dt << RDI_CFG0_DATA_TYPE;
 	val |= vc << RDI_CFG0_VIRTUAL_CHANNEL;
 	val |= dt_id << RDI_CFG0_DT_ID;
