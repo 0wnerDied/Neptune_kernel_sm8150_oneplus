@@ -1400,7 +1400,7 @@ static void fastrpc_complete_invoke(struct fastrpc_invoke_ctx *ctx, int retval)
 	queue_work(fastrpc_workqueue, &ctx->put_work);
 }
 
-static int fastrpc_invoke_send(struct fastrpc_invoke_ctx *ctx, u32 kernel, u32 handle)
+static int fastrpc_invoke_send(struct fastrpc_invoke_ctx *ctx, u32 kernel, u32 handle, int pd)
 {
 	struct fastrpc_channel_ctx *cctx = ctx->cctx;
 	struct fastrpc_user *fl = ctx->fl;
@@ -1414,7 +1414,7 @@ static int fastrpc_invoke_send(struct fastrpc_invoke_ctx *ctx, u32 kernel, u32 h
 	if (kernel)
 		msg->client_id = 0;
 
-	msg->ctx = ctx->ctxid | fl->pd;
+	msg->ctx = ctx->ctxid | pd;
 	msg->handle = handle;
 	msg->sc = ctx->sc;
 	msg->addr = ctx->buf ? ctx->buf->dma_addr : 0;
@@ -1516,7 +1516,7 @@ static int fastrpc_wait_for_completion(struct fastrpc_invoke_ctx *ctx,
 	return fastrpc_wait_for_response(ctx, kernel);
 }
 
-static int fastrpc_do_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle, u32 sc,
+static int fastrpc_do_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle, u32 sc, int pd,
 			     const struct fastrpc_invoke_args *args, u32 __user *crc)
 {
 	struct fastrpc_invoke_ctx *ctx = NULL;
@@ -1545,7 +1545,7 @@ static int fastrpc_do_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle, u3
 	/* make sure that all CPU memory writes are seen by DSP */
 	dma_wmb();
 	/* Send invoke buffer to remote dsp */
-	err = fastrpc_invoke_send(ctx, kernel, handle);
+	err = fastrpc_invoke_send(ctx, kernel, handle, pd);
 	if (err)
 		goto bail;
 
@@ -1553,7 +1553,7 @@ static int fastrpc_do_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle, u3
 	 * Set message context as polled if the call is for a user PD
 	 * dynamic module and user has enabled poll mode.
 	 */
-	if (ctx->buf && handle > FASTRPC_MAX_STATIC_HANDLE && fl->pd == USER_PD && fl->poll_mode)
+	if (ctx->buf && handle > FASTRPC_MAX_STATIC_HANDLE && pd == USER_PD && fl->poll_mode)
 		ctx->is_polled = true;
 
 	err = fastrpc_wait_for_completion(ctx, kernel);
@@ -1588,7 +1588,7 @@ bail:
 static int fastrpc_internal_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle, u32 sc,
 				   const struct fastrpc_invoke_args *args)
 {
-	return fastrpc_do_invoke(fl, kernel, handle, sc, args, NULL);
+	return fastrpc_do_invoke(fl, kernel, handle, sc, fl->pd, args, NULL);
 }
 
 static bool is_session_rejected(struct fastrpc_user *fl, bool unsigned_pd_request)
@@ -1974,6 +1974,7 @@ static int fastrpc_get_info_from_dsp(struct fastrpc_user *fl, uint32_t *dsp_attr
 				     uint32_t dsp_attr_buf_len)
 {
 	struct fastrpc_invoke_args args[2] = { 0 };
+	int pd = fl->legacy ? USER_PD : fl->pd;
 
 	/*
 	 * Capability filled in userspace. This carries the information
@@ -1990,8 +1991,8 @@ static int fastrpc_get_info_from_dsp(struct fastrpc_user *fl, uint32_t *dsp_attr
 	args[1].length = dsp_attr_buf_len * sizeof(u32);
 	args[1].fd = -1;
 
-	return fastrpc_internal_invoke(fl, true, FASTRPC_DSP_UTILITIES_HANDLE,
-				       FASTRPC_SCALARS(0, 1, 1), args);
+	return fastrpc_do_invoke(fl, true, FASTRPC_DSP_UTILITIES_HANDLE,
+				 FASTRPC_SCALARS(0, 1, 1), pd, args, NULL);
 }
 
 static int fastrpc_get_info_from_kernel(struct fastrpc_ioctl_capability *cap,
@@ -2759,7 +2760,7 @@ static int fastrpc_legacy_invoke(struct fastrpc_user *fl, unsigned int cmd, void
 			goto free;
 		}
 	}
-	err = fastrpc_do_invoke(fl, false, inv.handle, inv.sc, args, (u32 __user *)inv.crc);
+	err = fastrpc_do_invoke(fl, false, inv.handle, inv.sc, fl->pd, args, (u32 __user *)inv.crc);
 
 free:
 	kfree(args);
@@ -2775,6 +2776,31 @@ static int fastrpc_legacy_control(struct fastrpc_legacy_control __user *argp)
 	if (req == FASTRPC_LEGACY_CONTROL_KALLOC)
 		return put_user(1, &argp->value[0]);
 	return -EBADRQC;
+}
+
+static int fastrpc_legacy_get_dsp_info(struct fastrpc_user *fl, void __user *argp)
+{
+	struct fastrpc_legacy_dsp_capabilities cap = {};
+	int err;
+
+	if (get_user(cap.domain, (u32 __user *)argp))
+		return -EFAULT;
+
+	mutex_lock(&fl->mutex);
+	if (!fl->cctx)
+		err = -EBADR;
+	else if (fl->cctx->domain_id != cap.domain)
+		err = -ECHRNG;
+	else
+		err = fastrpc_get_info_from_dsp(fl, cap.attrs, ARRAY_SIZE(cap.attrs));
+	mutex_unlock(&fl->mutex);
+
+	if (err == DSP_UNSUPPORTED_API)
+		return -EOPNOTSUPP;
+	if (err)
+		return err;
+	cap.attrs[0] = 1;
+	return copy_to_user(argp, &cap, sizeof(cap)) ? -EFAULT : 0;
 }
 
 static int fastrpc_legacy_map(struct fastrpc_user *fl, struct fastrpc_req_mmap *req)
@@ -2972,6 +2998,8 @@ static long fastrpc_legacy_ioctl(struct file *file, unsigned int cmd,
 		return fastrpc_legacy_setmode(fl, arg);
 	if (cmd == FASTRPC_LEGACY_IOCTL_CONTROL)
 		return fastrpc_legacy_control((void __user *)arg);
+	if (cmd == FASTRPC_LEGACY_IOCTL_GET_DSP_INFO)
+		return fastrpc_legacy_get_dsp_info(fl, (void __user *)arg);
 
 	switch (_IOC_NR(cmd)) {
 	case FASTRPC_LEGACY_INVOKE:

@@ -16,6 +16,7 @@
 #define FASTRPC_LEGACY_IOCTL_CONTROL	_IOWR('R', 12, struct fastrpc_legacy_control)
 #define FASTRPC_LEGACY_IOCTL_MMAP_64	_IOWR('R', 14, struct fastrpc_req_mmap)
 #define FASTRPC_LEGACY_IOCTL_MUNMAP_64	_IOWR('R', 15, struct fastrpc_req_munmap)
+#define FASTRPC_LEGACY_IOCTL_GET_DSP_INFO _IOWR('R', 16, struct fastrpc_legacy_dsp_capabilities)
 #define FASTRPC_LEGACY_COMPAT_IOCTL_MMAP	_IOWR('R', 2, struct fastrpc_compat_mmap)
 #define FASTRPC_LEGACY_COMPAT_IOCTL_MUNMAP _IOWR('R', 3, struct fastrpc_compat_munmap)
 #define FASTRPC_LEGACY_COMPAT_IOCTL_INIT	_IOWR('R', 6, struct fastrpc_compat_init)
@@ -37,6 +38,7 @@
 #define FASTRPC_LEGACY_MODE_SESSION	4
 #define FASTRPC_LEGACY_SESSION_BIT	BIT(30)
 #define FASTRPC_LEGACY_CONTROL_KALLOC	3
+#define FASTRPC_LEGACY_MAX_DSP_ATTRIBUTES 7
 
 enum fastrpc_legacy_init_flags {
 	FASTRPC_LEGACY_INIT_ATTACH,
@@ -80,6 +82,11 @@ struct fastrpc_compat_init_attrs {
 struct fastrpc_legacy_control {
 	u32 request;
 	u32 value[2];
+};
+
+struct fastrpc_legacy_dsp_capabilities {
+	u32 domain;
+	u32 attrs[FASTRPC_LEGACY_MAX_DSP_ATTRIBUTES];
 };
 
 struct fastrpc_compat_mmap {
