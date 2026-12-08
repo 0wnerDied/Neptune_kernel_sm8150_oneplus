@@ -36,12 +36,12 @@
 #define PKTLOG_PROC_SYSTEM "system"
 #ifdef WIN32
 #pragma pack(push, pktlog_fmt, 1)
-#define __ATTRIB_PACK
+#define PKTLOG_ATTR_PACKED
 #elif defined(__EFI__)
-#define __ATTRIB_PACK
+#define PKTLOG_ATTR_PACKED
 #else
-#ifndef __ATTRIB_PACK
-#define __ATTRIB_PACK __attribute__ ((packed))
+#ifndef PKTLOG_ATTR_PACKED
+#define PKTLOG_ATTR_PACKED __attribute__ ((packed))
 #endif
 #endif
 #include <a_types.h>
@@ -64,7 +64,7 @@ struct ath_pktlog_hdr {
 #ifdef PKTLOG_HAS_SPECIFIC_DATA
 	uint32_t type_specific_data;
 #endif
-} __ATTRIB_PACK;
+} PKTLOG_ATTR_PACKED;
 
 #define ATH_PKTLOG_HDR_FLAGS_MASK 0xffff
 #define ATH_PKTLOG_HDR_FLAGS_SHIFT 0
@@ -183,7 +183,7 @@ struct msdu_id_info {
 	*  Reduces computation in the driver code
 	*/
 	uint16_t id[MAX_PKT_INFO_MSDU_ID];
-} __ATTRIB_PACK;
+} PKTLOG_ATTR_PACKED;
 #define MSDU_ID_INFO_NUM_MSDU_OFFSET 0 /* char offset */
 #define MSDU_ID_INFO_BOUND_BM_OFFSET offsetof(struct msdu_id_info, bound_bmap)
 #define MSDU_ID_INFO_ID_OFFSET  offsetof(struct msdu_id_info, id)
@@ -199,13 +199,13 @@ struct ath_pktlog_txctl {
 		/* uint32_t *proto_hdr;   / * protocol header (variable length!) * / */
 		/* uint32_t *misc; / * Can be used for HT specific or other misc info * / */
 	} priv;
-} __ATTRIB_PACK;
+} PKTLOG_ATTR_PACKED;
 
 struct ath_pktlog_tx_status {
 	struct ath_pktlog_hdr pl_hdr;
 	void *ds_status;
 	int32_t misc[0];        /* Can be used for HT specific or other misc info */
-} __ATTRIB_PACK;
+} PKTLOG_ATTR_PACKED;
 
 struct ath_pktlog_msdu_info {
 	struct ath_pktlog_hdr pl_hdr;
@@ -228,34 +228,34 @@ struct ath_pktlog_msdu_info {
 	} priv;
 	size_t priv_size;
 
-} __ATTRIB_PACK;
+} PKTLOG_ATTR_PACKED;
 
 struct ath_pktlog_rx_info {
 	struct ath_pktlog_hdr pl_hdr;
 	void *rx_desc;
-} __ATTRIB_PACK;
+} PKTLOG_ATTR_PACKED;
 
 struct ath_pktlog_rc_find {
 	struct ath_pktlog_hdr pl_hdr;
 	void *rcFind;
-} __ATTRIB_PACK;
+} PKTLOG_ATTR_PACKED;
 
 struct ath_pktlog_sw_event {
 	struct ath_pktlog_hdr pl_hdr;
 	void *sw_event;
-} __ATTRIB_PACK;
+} PKTLOG_ATTR_PACKED;
 
 struct ath_pktlog_rc_update {
 	struct ath_pktlog_hdr pl_hdr;
 	void *txRateCtrl;       /* rate control state proper */
-} __ATTRIB_PACK;
+} PKTLOG_ATTR_PACKED;
 
 #ifdef WIN32
 #pragma pack(pop, pktlog_fmt)
 #endif
-#ifdef __ATTRIB_PACK
-#undef __ATTRIB_PACK
-#endif /* __ATTRIB_PACK */
+#ifdef PKTLOG_ATTR_PACKED
+#undef PKTLOG_ATTR_PACKED
+#endif /* PKTLOG_ATTR_PACKED */
 
 /*
  * The following header is included in the beginning of the file,
