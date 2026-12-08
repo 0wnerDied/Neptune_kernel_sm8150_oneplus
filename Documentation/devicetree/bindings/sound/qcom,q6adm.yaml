@@ -18,6 +18,11 @@ properties:
     enum:
       - qcom,q6adm
 
+  qcom,dma-device:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Audio DMA device whose IOMMU mapping outlives the APR endpoint.
+
   routing:
     type: object
     $ref: /schemas/sound/qcom,q6adm-routing.yaml#
