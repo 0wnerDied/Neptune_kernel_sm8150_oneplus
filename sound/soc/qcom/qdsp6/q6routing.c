@@ -4,6 +4,7 @@
 
 #include <dt-bindings/sound/qcom,q6asm.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
+#include <linux/bitmap.h>
 #include <linux/init.h>
 #include <linux/err.h>
 #include <linux/module.h>
@@ -369,9 +370,13 @@
 		msm_routing_put_audio_mixer),
 
 struct session_data {
-	int port_id;
-	int stream_id;
-	struct q6copp *copp;
+	DECLARE_BITMAP(ports, AFE_MAX_PORTS);
+	struct snd_soc_pcm_runtime *fe;
+	struct route_payload map;
+	struct q6copp *copps[ADM_MAX_ROUTE_COPPS];
+	const struct q6routing_app_config *app_configs;
+	struct mutex *app_lock;
+	int perf_mode;
 };
 
 struct port_data {
@@ -390,6 +395,7 @@ struct msm_routing_data {
 	struct port_data port_data[AFE_MAX_PORTS];
 	struct device *dev;
 	struct mutex lock;
+	struct mutex mixer_lock; /* Serializes DAPM changes and their ADM updates. */
 	unsigned int slim7_adm_channels;
 	struct device *vi_afe;
 	enum q6routing_vi_feedback vi_feedback;
@@ -442,31 +448,125 @@ int q6routing_legacy_port_index(int port_id)
 }
 EXPORT_SYMBOL_GPL(q6routing_legacy_port_index);
 
+static struct q6copp *q6routing_open_copp(struct msm_routing_data *data,
+					const struct session_data *session,
+					int port_id, int path)
+{
+	const struct port_data *port = &data->port_data[port_id];
+	struct q6adm_audproc_key key = {};
+	int channels = port->channels;
+	int index = q6routing_legacy_port_index(port_id);
+
+	if (!channels || !port->sample_rate)
+		return ERR_PTR(-EINVAL);
+	if (port_id == SLIMBUS_7_RX && data->slim7_adm_channels)
+		channels = data->slim7_adm_channels;
+	if (session->app_configs && index >= 0) {
+		const struct q6routing_app_config *config = &session->app_configs[index];
+
+		guard(mutex)(session->app_lock);
+		key.acdb_id = config->acdb_id;
+		key.app_type = config->app_type;
+		key.sample_rate = config->sample_rate;
+		key.path = path == ADM_PATH_PLAYBACK ? Q6ADM_CAL_RX : Q6ADM_CAL_TX;
+	}
+
+	return q6adm_open(data->dev, port_id, path, port->sample_rate, channels,
+			  NULL_COPP_TOPOLOGY, session->perf_mode, port->bits_per_sample,
+			  key.app_type && key.acdb_id ? &key : NULL);
+}
+
+static int q6routing_apply(struct msm_routing_data *data, struct session_data *session,
+			   int stream_type, bool initial, int required_port)
+{
+	struct route_payload payload = { .session_id = session->map.session_id };
+	struct q6copp *copps[ADM_MAX_ROUTE_COPPS] = {};
+	DECLARE_BITMAP(ports, AFE_MAX_PORTS);
+	struct snd_soc_dpcm *dpcm;
+	unsigned int port_id;
+	int path, ret, i;
+
+	snd_soc_dpcm_mutex_assert_held(session->fe);
+	lockdep_assert_held(&data->lock);
+
+	path = stream_type == SNDRV_PCM_STREAM_PLAYBACK ?
+		ADM_PATH_PLAYBACK : ADM_PATH_LIVE_REC;
+	if (session->fe->dai_link->dynamic) {
+		bitmap_zero(ports, AFE_MAX_PORTS);
+		for_each_dpcm_be(session->fe, stream_type, dpcm) {
+			port_id = snd_soc_rtd_to_cpu(dpcm->be, 0)->id;
+			if (port_id < AFE_MAX_PORTS && test_bit(port_id, session->ports))
+				__set_bit(port_id, ports);
+		}
+	} else {
+		bitmap_copy(ports, session->ports, AFE_MAX_PORTS);
+	}
+
+	if (initial && bitmap_empty(ports, AFE_MAX_PORTS))
+		return -EINVAL;
+	if (required_port >= 0 && !test_bit(required_port, ports))
+		return -ENODEV;
+	if (bitmap_weight(ports, AFE_MAX_PORTS) > ARRAY_SIZE(copps))
+		return -ENOSPC;
+
+	for_each_set_bit(port_id, ports, AFE_MAX_PORTS) {
+		int index = payload.num_copps;
+		struct q6copp *copp;
+
+		copp = q6routing_open_copp(data, session, port_id, path);
+		if (IS_ERR(copp)) {
+			ret = PTR_ERR(copp);
+			goto close_new;
+		}
+
+		copps[index] = copp;
+		payload.port_id[index] = port_id;
+		payload.copp_idx[index] = q6adm_get_copp_id(copp);
+		payload.num_copps++;
+	}
+
+	if (payload.num_copps) {
+		ret = q6adm_matrix_map(data->dev, path, payload, session->perf_mode);
+		if (ret < 0) {
+			if (session->map.num_copps)
+				q6adm_matrix_map(data->dev, path, session->map, session->perf_mode);
+			goto close_new;
+		}
+	}
+
+	for (i = 0; i < session->map.num_copps; i++)
+		q6adm_close(data->dev, session->copps[i]);
+	session->map = payload;
+	memcpy(session->copps, copps, sizeof(copps));
+	return 0;
+
+close_new:
+	for (i = 0; i < payload.num_copps; i++)
+		q6adm_close(data->dev, copps[i]);
+	return ret;
+}
+
 /**
  * q6routing_stream_open() - Register a new stream for route setup
  *
+ * @fe: Frontend runtime with the DPCM mutex held.
  * @fedai_id: Frontend dai id.
  * @perf_mode: Performance mode.
  * @stream_id: ASM stream id to map.
  * @stream_type: Direction of stream
  * @app_configs: optional Android application configurations for each backend
+ * @app_lock: protects the application configurations during route changes
  *
  * Return: A negative error code or zero on success.
  */
-int q6routing_stream_open(int fedai_id, int perf_mode,
+int q6routing_stream_open(struct snd_soc_pcm_runtime *fe, int fedai_id, int perf_mode,
 			  int stream_id, int stream_type,
-			  const struct q6routing_app_config *app_configs)
+			  const struct q6routing_app_config *app_configs,
+			  struct mutex *app_lock)
 {
 	struct msm_routing_data *data = routing_data;
-	struct route_payload payload = {
-		.num_copps = 1,
-		.session_id = stream_id,
-	};
 	struct session_data *session;
-	const struct port_data *port;
-	struct q6adm_audproc_key key = {};
-	struct q6copp *copp;
-	int channels, path, ret, i;
+	int ret;
 
 	if (!data)
 		return -ENODEV;
@@ -477,47 +577,23 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 
 	guard(mutex)(&data->lock);
 	session = &data->sessions[stream_type][fedai_id];
-	if (session->port_id < 0) {
-		dev_err(data->dev, "No backend for MultiMedia%d stream %d\n",
-			fedai_id + 1, stream_type);
-		return -EINVAL;
-	}
-	if (session->copp)
+	if (session->fe)
 		return -EBUSY;
 
-	path = stream_type == SNDRV_PCM_STREAM_PLAYBACK ?
-		ADM_PATH_PLAYBACK : ADM_PATH_LIVE_REC;
-	port = &data->port_data[session->port_id];
-	channels = port->channels;
-	if (session->port_id == SLIMBUS_7_RX && data->slim7_adm_channels)
-		channels = data->slim7_adm_channels;
-
-	for (i = 0; app_configs && i < ARRAY_SIZE(q6routing_legacy_ports); i++) {
-		if (q6routing_legacy_ports[i].port_id != session->port_id)
-			continue;
-		key.acdb_id = app_configs[i].acdb_id;
-		key.app_type = app_configs[i].app_type;
-		key.sample_rate = app_configs[i].sample_rate;
-		key.path = path == ADM_PATH_PLAYBACK ? Q6ADM_CAL_RX : Q6ADM_CAL_TX;
-		break;
-	}
-	copp = q6adm_open(data->dev, session->port_id, path, port->sample_rate,
-			  channels, NULL_COPP_TOPOLOGY, perf_mode,
-			  port->bits_per_sample, key.app_type && key.acdb_id ? &key : NULL);
-	if (IS_ERR(copp))
-		return PTR_ERR(copp);
-
-	payload.port_id[0] = session->port_id;
-	payload.copp_idx[0] = q6adm_get_copp_id(copp);
-	ret = q6adm_matrix_map(data->dev, path, payload, perf_mode);
+	session->fe = fe;
+	session->map.session_id = stream_id;
+	session->perf_mode = perf_mode;
+	session->app_configs = app_configs;
+	session->app_lock = app_lock;
+	ret = q6routing_apply(data, session, stream_type, true, -1);
 	if (ret < 0) {
-		q6adm_close(data->dev, copp);
-		return ret;
+		session->fe = NULL;
+		session->map.session_id = 0;
+		session->app_configs = NULL;
+		session->app_lock = NULL;
 	}
 
-	session->copp = copp;
-	session->stream_id = stream_id;
-	return 0;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(q6routing_stream_open);
 
@@ -532,6 +608,7 @@ void q6routing_stream_close(int fedai_id, int stream_id, int stream_type)
 {
 	struct msm_routing_data *data = routing_data;
 	struct session_data *session;
+	int i;
 
 	if (!data || fedai_id < 0 || fedai_id >= Q6ASM_NUM_FRONTENDS ||
 	    stream_type < 0 || stream_type > SNDRV_PCM_STREAM_LAST)
@@ -539,21 +616,23 @@ void q6routing_stream_close(int fedai_id, int stream_id, int stream_type)
 
 	guard(mutex)(&data->lock);
 	session = &data->sessions[stream_type][fedai_id];
-	if (session->copp && session->stream_id == stream_id) {
-		q6adm_close(data->dev, session->copp);
-		session->copp = NULL;
-	}
+	if (!session->fe || session->map.session_id != stream_id)
+		return;
+
+	for (i = 0; i < session->map.num_copps; i++)
+		q6adm_close(data->dev, session->copps[i]);
+	session->map.num_copps = 0;
+	session->map.session_id = 0;
+	session->fe = NULL;
+	session->app_configs = NULL;
+	session->app_lock = NULL;
 }
 EXPORT_SYMBOL_GPL(q6routing_stream_close);
 
-static struct session_data *
-msm_routing_mixer_session(struct msm_routing_data *data,
-			  const struct soc_mixer_control *mc)
+static int msm_routing_mixer_stream(const struct soc_mixer_control *mc)
 {
-	int stream_type = q6afe_port_is_playback(mc->reg) ?
-			  SNDRV_PCM_STREAM_PLAYBACK : SNDRV_PCM_STREAM_CAPTURE;
-
-	return &data->sessions[stream_type][mc->shift];
+	return q6afe_port_is_playback(mc->reg) ?
+		SNDRV_PCM_STREAM_PLAYBACK : SNDRV_PCM_STREAM_CAPTURE;
 }
 
 static int msm_routing_get_audio_mixer(struct snd_kcontrol *kcontrol,
@@ -564,10 +643,11 @@ static int msm_routing_get_audio_mixer(struct snd_kcontrol *kcontrol,
 	    (struct soc_mixer_control *)kcontrol->private_value;
 	struct snd_soc_component *c = snd_soc_dapm_to_component(dapm);
 	struct msm_routing_data *data = dev_get_drvdata(c->dev);
-	struct session_data *session = msm_routing_mixer_session(data, mc);
+	int stream_type = msm_routing_mixer_stream(mc);
+	struct session_data *session = &data->sessions[stream_type][mc->shift];
 
 	guard(mutex)(&data->lock);
-	ucontrol->value.integer.value[0] = session->port_id == mc->reg;
+	ucontrol->value.integer.value[0] = test_bit(mc->reg, session->ports);
 
 	return 0;
 }
@@ -576,22 +656,40 @@ static int msm_routing_put_audio_mixer(struct snd_kcontrol *kcontrol,
 				       struct snd_ctl_elem_value *ucontrol)
 {
 	struct snd_soc_dapm_context *dapm = snd_soc_dapm_kcontrol_to_dapm(kcontrol);
+	struct snd_soc_card *card = snd_soc_dapm_to_card(dapm);
 	struct snd_soc_component *c = snd_soc_dapm_to_component(dapm);
 	struct msm_routing_data *data = dev_get_drvdata(c->dev);
 	struct soc_mixer_control *mc =
 		    (struct soc_mixer_control *)kcontrol->private_value;
-	struct session_data *session = msm_routing_mixer_session(data, mc);
-	bool connect = ucontrol->value.integer.value[0];
+	int stream_type = msm_routing_mixer_stream(mc);
+	struct session_data *session = &data->sessions[stream_type][mc->shift];
+	long connect = ucontrol->value.integer.value[0];
+	int ret;
 
+	if (connect < 0 || connect > 1)
+		return -EINVAL;
+
+	guard(mutex)(&data->mixer_lock);
 	scoped_guard(mutex, &data->lock) {
-		bool connected = session->port_id == mc->reg;
-
-		if (connected == connect)
+		if (test_bit(mc->reg, session->ports) == connect)
 			return 0;
-
-		session->port_id = connect ? mc->reg : -1;
+		__assign_bit(mc->reg, session->ports, connect);
 	}
 	snd_soc_dapm_mixer_update_power(dapm, kcontrol, connect, NULL);
+
+	snd_soc_dpcm_mutex_lock(card);
+	scoped_guard(mutex, &data->lock) {
+		ret = session->fe ? q6routing_apply(data, session, stream_type, false,
+						  connect ? mc->reg : -1) : 0;
+		if (ret < 0)
+			__assign_bit(mc->reg, session->ports, !connect);
+	}
+	snd_soc_dpcm_mutex_unlock(card);
+
+	if (ret < 0) {
+		snd_soc_dapm_mixer_update_power(dapm, kcontrol, !connect, NULL);
+		return ret;
+	}
 
 	return 1;
 }
@@ -1461,7 +1559,7 @@ static int msm_routing_probe(struct snd_soc_component *c)
 
 	for (stream_type = 0; stream_type <= SNDRV_PCM_STREAM_LAST; stream_type++)
 		for (i = 0; i < Q6ASM_NUM_FRONTENDS; i++)
-			data->sessions[stream_type][i].port_id = -1;
+			bitmap_zero(data->sessions[stream_type][i].ports, AFE_MAX_PORTS);
 
 	if (q6routing_is_guacamole(c)) {
 		ret = snd_soc_add_component_controls(c, q6routing_guacamole_controls,
@@ -1526,6 +1624,7 @@ static int q6pcm_routing_probe(struct platform_device *pdev)
 	routing_data->dev = dev;
 
 	mutex_init(&routing_data->lock);
+	mutex_init(&routing_data->mixer_lock);
 	dev_set_drvdata(dev, routing_data);
 
 	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) &&

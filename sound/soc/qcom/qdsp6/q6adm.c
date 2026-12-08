@@ -1137,7 +1137,7 @@ int q6adm_matrix_map(struct device *dev, int path,
 	struct apr_pkt *pkt;
 	uint16_t *copps_list;
 	void *matrix_map __free(kfree) = NULL;
-	struct q6copp *copps[MAX_COPPS_PER_PORT];
+	struct q6copp *copps[ADM_MAX_ROUTE_COPPS];
 	enum q6adm_cal_path cal_path;
 	int ret, i, pkt_size;
 	int num_held = 0;
@@ -1145,7 +1145,7 @@ int q6adm_matrix_map(struct device *dev, int path,
 	if (payload_map.num_copps <= 0 || payload_map.num_copps > ARRAY_SIZE(copps))
 		return -EINVAL;
 	pkt_size = APR_HDR_SIZE + sizeof(*route) + sizeof(*node) +
-		   sizeof(u32) * payload_map.num_copps;
+		   ALIGN(sizeof(*copps_list) * payload_map.num_copps, sizeof(u32));
 	matrix_map = kzalloc(pkt_size, GFP_KERNEL);
 	if (!matrix_map)
 		return -ENOMEM;

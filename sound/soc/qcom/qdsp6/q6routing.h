@@ -13,11 +13,15 @@ struct q6routing_app_config {
 	u32 legacy_be;
 };
 
+struct mutex;
+struct snd_soc_pcm_runtime;
+
 int q6routing_legacy_backend_index(int legacy_be, int stream_type);
 int q6routing_legacy_port_index(int port_id);
-int q6routing_stream_open(int fedai_id, int perf_mode,
+int q6routing_stream_open(struct snd_soc_pcm_runtime *fe, int fedai_id, int perf_mode,
 			  int stream_id, int stream_type,
-			  const struct q6routing_app_config *app_configs);
+			  const struct q6routing_app_config *app_configs,
+			  struct mutex *app_lock);
 void q6routing_stream_close(int fedai_id, int stream_id, int stream_type);
 
 #endif /*_Q6_PCM_ROUTING_H */
