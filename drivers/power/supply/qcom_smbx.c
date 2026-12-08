@@ -474,17 +474,10 @@ static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
  * Qualcomm "automatic power source detection" aka APSD
  * tells us what type of charger we're connected to.
  */
-static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
+static int smb_read_apsd_result(struct smb_chip *chip, unsigned int *result)
 {
-	unsigned int apsd_stat, stat;
-	int usb_online = 0;
+	unsigned int apsd_stat;
 	int rc;
-
-	rc = smb_get_prop_usb_online(chip, &usb_online);
-	if (!usb_online) {
-		*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
-		return rc;
-	}
 
 	rc = regmap_read(chip->regmap, chip->base + APSD_STATUS, &apsd_stat);
 	if (rc < 0) {
@@ -496,13 +489,31 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 		return -EAGAIN;
 	}
 
-	rc = regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &stat);
+	rc = regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, result);
 	if (rc < 0) {
 		dev_err(chip->dev, "Failed to read apsd result, rc = %d", rc);
 		return rc;
 	}
 
-	stat &= APSD_RESULT_STATUS_MASK;
+	*result &= APSD_RESULT_STATUS_MASK;
+	return 0;
+}
+
+static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
+{
+	unsigned int stat;
+	int usb_online = 0;
+	int rc;
+
+	rc = smb_get_prop_usb_online(chip, &usb_online);
+	if (!usb_online) {
+		*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		return rc;
+	}
+
+	rc = smb_read_apsd_result(chip, &stat);
+	if (rc)
+		return rc;
 
 	if (stat & CDP_CHARGER_BIT)
 		*val = POWER_SUPPLY_USB_TYPE_CDP;
@@ -1046,7 +1057,40 @@ static enum power_supply_property smb5_usb_properties[] = {
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_USB_TYPE,
 };
+
+static int smb5_get_usb_type(struct smb_chip *chip, int *val)
+{
+	unsigned int stat;
+	int present, ret;
+
+	*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	ret = smb5_get_usb_present(chip, &present);
+	if (ret || !present)
+		return ret;
+
+	ret = smb_read_apsd_result(chip, &stat);
+	if (ret)
+		return ret == -EAGAIN ? 0 : ret;
+
+	switch (stat) {
+	case SDP_CHARGER_BIT:
+		*val = POWER_SUPPLY_USB_TYPE_SDP;
+		break;
+	case CDP_CHARGER_BIT:
+		*val = POWER_SUPPLY_USB_TYPE_CDP;
+		break;
+	case DCP_CHARGER_BIT:
+	case OCP_CHARGER_BIT:
+	case FLOAT_CHARGER_BIT:
+	case DCP_CHARGER_BIT | QC_2P0_BIT:
+	case DCP_CHARGER_BIT | QC_3P0_BIT:
+		*val = POWER_SUPPLY_USB_TYPE_DCP;
+		break;
+	}
+	return 0;
+}
 
 static int smb5_get_usb_property(struct power_supply *psy,
 				 enum power_supply_property prop,
@@ -1065,6 +1109,8 @@ static int smb5_get_usb_property(struct power_supply *psy,
 		return smb5_get_usb_current(chip, &val->intval);
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		return smb5_get_usb_voltage(chip, &val->intval);
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		return smb5_get_usb_type(chip, &val->intval);
 	default:
 		return -EINVAL;
 	}
@@ -1073,6 +1119,10 @@ static int smb5_get_usb_property(struct power_supply *psy,
 static const struct power_supply_desc smb5_usb_desc = {
 	.name = "usb",
 	.type = POWER_SUPPLY_TYPE_USB,
+	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_SDP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
 	.properties = smb5_usb_properties,
 	.num_properties = ARRAY_SIZE(smb5_usb_properties),
 	.get_property = smb5_get_usb_property,
