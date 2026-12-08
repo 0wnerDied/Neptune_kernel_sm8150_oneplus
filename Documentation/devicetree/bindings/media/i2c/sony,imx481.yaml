@@ -33,6 +33,7 @@ allOf:
         - power-domains
     else:
       properties:
+        focus-actuator: false
         nvmem: false
         nvmem-names: false
         port:
@@ -78,6 +79,10 @@ properties:
   vana-enable-gpios:
     description: Enable GPIO of the module analogue supply gate.
     maxItems: 1
+
+  focus-actuator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Focus motor controller for the OnePlus 7 Pro module.
 
   nvmem:
     description: Module calibration EEPROM on OnePlus 7 Pro

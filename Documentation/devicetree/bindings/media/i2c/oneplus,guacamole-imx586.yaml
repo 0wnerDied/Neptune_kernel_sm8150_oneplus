@@ -76,6 +76,10 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: Optical image stabilization controller for this module
 
+  focus-actuator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Focus motor controller for this module
+
   port:
     $ref: /schemas/graph.yaml#/$defs/port-base
     unevaluatedProperties: false
