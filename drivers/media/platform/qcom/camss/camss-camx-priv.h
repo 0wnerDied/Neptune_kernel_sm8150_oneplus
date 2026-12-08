@@ -149,6 +149,12 @@ struct camss_camx_jpeg {
 	struct list_head devices;
 };
 
+struct camss_camx_fd {
+	struct camss_fd *hw;
+	struct video_device *node;
+	struct list_head devices;
+};
+
 struct camss_camx {
 	struct media_device media;
 	struct v4l2_device v4l2;
@@ -157,6 +163,7 @@ struct camss_camx {
 	struct camss_camx_ife ife;
 	struct camss_camx_icp icp;
 	struct camss_camx_jpeg jpeg;
+	struct camss_camx_fd fd;
 	/* Serialize ownership of file handles and detachment of hardware. */
 	struct mutex lock;
 	struct camss_camx_file *owner;
@@ -213,6 +220,10 @@ int camss_camx_jpeg_register(struct camss *camss, struct camss_camx *camx);
 void camss_camx_jpeg_unregister(struct camss_camx *camx);
 void camss_camx_jpeg_release(struct camss_camx *camx);
 struct device *camss_camx_jpeg_dma_dev(struct camss_camx *camx);
+int camss_camx_fd_register(struct camss *camss, struct camss_camx *camx);
+void camss_camx_fd_unregister(struct camss_camx *camx);
+void camss_camx_fd_release(struct camss_camx *camx);
+struct device *camss_camx_fd_dma_dev(struct camss_camx *camx);
 
 #if IS_BUILTIN(CONFIG_LEDS_QCOM_FLASH)
 int camss_camx_flash_register(struct camss *camss, struct camss_camx *camx);

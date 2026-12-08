@@ -12,6 +12,7 @@ struct vfe_line;
 #define CAM_CRM_DMA_TOKEN	1
 #define CAM_CRM_ICP_DMA_TOKEN	2
 #define CAM_CRM_JPEG_DMA_TOKEN	3
+#define CAM_CRM_FD_DMA_TOKEN	4
 
 struct camss_camx_cpas {
 	struct v4l2_subdev subdev;
