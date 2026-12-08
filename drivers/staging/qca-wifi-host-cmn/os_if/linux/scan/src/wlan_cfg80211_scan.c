@@ -1993,7 +1993,8 @@ void wlan_cfg80211_inform_bss_frame(struct wlan_objmgr_pdev *pdev,
 	 * Android does not want the timestamp from the frame.
 	 * Instead it wants a monotonic increasing value
 	 */
-	bss_data.mgmt->u.probe_resp.timestamp = qdf_get_monotonic_boottime();
+	bss_data.mgmt->u.probe_resp.timestamp =
+		cpu_to_le64(qdf_get_monotonic_boottime());
 	wlan_add_age_ie((uint8_t *)bss_data.mgmt, scan_params);
 	/*
 	 * Based on .ini configuration, raw rssi can be reported for bss.
