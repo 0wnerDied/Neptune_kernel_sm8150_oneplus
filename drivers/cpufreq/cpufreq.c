@@ -1579,6 +1579,7 @@ static int cpufreq_policy_online(struct cpufreq_policy *policy,
 			cpufreq_driver->register_em(policy);
 	}
 
+	cpufreq_uid_times_create_policy(policy);
 	ret = cpufreq_init_policy(policy);
 	if (ret) {
 		pr_err("%s: Failed to initialize policy for cpu: %d (%d)\n",

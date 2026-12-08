@@ -1251,6 +1251,20 @@ void cpufreq_generic_init(struct cpufreq_policy *policy,
 		struct cpufreq_frequency_table *table,
 		unsigned int transition_latency);
 
+#ifdef CONFIG_CPU_FREQ_UID_TIMES
+void cpufreq_uid_times_create_policy(struct cpufreq_policy *policy);
+void cpufreq_uid_times_transition(struct cpufreq_policy *policy,
+				  unsigned int frequency);
+void cpufreq_account_uid_time(struct task_struct *task, u64 delta);
+void cpufreq_remove_uid_times(uid_t start, uid_t end);
+#else
+static inline void cpufreq_uid_times_create_policy(struct cpufreq_policy *policy) {}
+static inline void cpufreq_uid_times_transition(struct cpufreq_policy *policy,
+						unsigned int frequency) {}
+static inline void cpufreq_account_uid_time(struct task_struct *task, u64 delta) {}
+static inline void cpufreq_remove_uid_times(uid_t start, uid_t end) {}
+#endif
+
 bool cpufreq_ready_for_eas(const struct cpumask *cpu_mask);
 
 static inline void cpufreq_register_em_with_opp(struct cpufreq_policy *policy)
