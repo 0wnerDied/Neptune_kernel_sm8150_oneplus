@@ -31,10 +31,6 @@
 /* Context independent hrtimer object */
 typedef __qdf_hrtimer_data_t qdf_hrtimer_data_t;
 
-/* Platform independent timer callback function */
-typedef enum qdf_hrtimer_restart_status(*qdf_hrtimer_func_t)
-					(qdf_hrtimer_data_t *timer);
-
 /**
  * qdf_hrtimer_start() - Starts hrtimer in given context
  * @timer: pointer to the qdf_hrtimer_data_t object
@@ -126,20 +122,6 @@ static inline qdf_ktime_t qdf_hrtimer_get_remaining(qdf_hrtimer_data_t *timer)
 static inline bool qdf_hrtimer_is_queued(qdf_hrtimer_data_t *timer)
 {
 	return __qdf_hrtimer_is_queued(timer);
-}
-
-/**
- * qdf_hrtimer_callback_running() - check if callback is running
- * @timer: pointer to the qdf_hrtimer_data_t object
- *
- * check whether the timer is running the callback function
- *
- * Return: false when callback is not running
- *         true when callback is running
- */
-static inline bool qdf_hrtimer_callback_running(qdf_hrtimer_data_t *timer)
-{
-	return __qdf_hrtimer_callback_running(timer);
 }
 
 /**
