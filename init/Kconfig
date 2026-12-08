@@ -1244,6 +1244,24 @@ config UCLAMP_TASK_GROUP
 
 	  If in doubt, say N.
 
+config SCHEDTUNE_COMPAT
+	bool "Legacy Android schedtune cgroup compatibility"
+	depends on UCLAMP_TASK_GROUP
+	help
+	  Provide the schedtune v1 controller used by older Android task
+	  profiles. Interpret boost as a minimum utilization percentage.
+	  Retain the legacy placement controls as readable and writable
+	  compatibility attributes.
+
+config SCHEDTUNE_COMPAT_TOP_APP_BOOST
+	int "Initial top-app utilization percentage"
+	depends on SCHEDTUNE_COMPAT
+	range 0 100
+	default 0
+	help
+	  Set the starting boost value of the legacy top-app group. Userspace
+	  can update this value through schedtune.boost.
+
 config CGROUP_PIDS
 	bool "PIDs controller"
 	help

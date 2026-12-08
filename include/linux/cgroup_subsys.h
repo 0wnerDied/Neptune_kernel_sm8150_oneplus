@@ -72,6 +72,10 @@ SUBSYS(dmem)
 /*
  * The following subsystems are not supported on the default hierarchy.
  */
+#if IS_ENABLED(CONFIG_SCHEDTUNE_COMPAT)
+SUBSYS(schedtune)
+#endif
+
 #if IS_ENABLED(CONFIG_CGROUP_DEBUG)
 SUBSYS(debug)
 #endif

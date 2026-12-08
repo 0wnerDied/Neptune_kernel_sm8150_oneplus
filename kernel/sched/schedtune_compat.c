@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include <linux/cgroup.h>
+#include <linux/slab.h>
+
+#include "sched.h"
+
+enum schedtune_compat_flag {
+	SCHEDTUNE_PREFER_IDLE,
+	SCHEDTUNE_NO_OVERRIDE,
+	SCHEDTUNE_COLOCATE,
+	SCHEDTUNE_NUM_FLAGS,
+};
+
+struct schedtune_compat {
+	struct cgroup_subsys_state css;
+	unsigned int boost;
+	bool flags[SCHEDTUNE_NUM_FLAGS];
+};
+
+static DEFINE_STATIC_KEY_FALSE(schedtune_compat_used);
+
+static struct schedtune_compat *css_schedtune(struct cgroup_subsys_state *css)
+{
+	return container_of(css, struct schedtune_compat, css);
+}
+
+unsigned int schedtune_compat_min(struct task_struct *p)
+{
+	struct cgroup_subsys_state *css;
+	unsigned int boost;
+
+	if (!static_branch_unlikely(&schedtune_compat_used))
+		return 0;
+
+	guard(rcu)();
+	css = task_css(p, schedtune_cgrp_id);
+	boost = READ_ONCE(css_schedtune(css)->boost);
+
+	return DIV_ROUND_CLOSEST(boost * SCHED_CAPACITY_SCALE, 100);
+}
+
+static void schedtune_enable_boost(void)
+{
+	if (!static_branch_unlikely(&schedtune_compat_used))
+		static_branch_enable(&schedtune_compat_used);
+	sched_uclamp_enable();
+}
+
+static struct cgroup_subsys_state *schedtune_css_alloc(struct cgroup_subsys_state *parent)
+{
+	struct schedtune_compat *st;
+
+	if (parent && parent->parent)
+		return ERR_PTR(-EINVAL);
+
+	st = kzalloc_obj(*st);
+	if (!st)
+		return ERR_PTR(-ENOMEM);
+
+	return &st->css;
+}
+
+static int schedtune_css_online(struct cgroup_subsys_state *css)
+{
+	struct schedtune_compat *st = css_schedtune(css);
+	char name[sizeof("foreground")];
+
+	if (!css->parent || cgroup_name(css->cgroup, name, sizeof(name)) >= sizeof(name))
+		return 0;
+
+	if (!strcmp(name, "top-app")) {
+		st->flags[SCHEDTUNE_PREFER_IDLE] = true;
+		if (CONFIG_SCHEDTUNE_COMPAT_TOP_APP_BOOST) {
+			st->boost = CONFIG_SCHEDTUNE_COMPAT_TOP_APP_BOOST;
+			schedtune_enable_boost();
+		}
+	} else if (!strcmp(name, "foreground")) {
+		st->flags[SCHEDTUNE_PREFER_IDLE] = true;
+	}
+
+	return 0;
+}
+
+static void schedtune_css_free(struct cgroup_subsys_state *css)
+{
+	kfree(css_schedtune(css));
+}
+
+static void schedtune_attach(struct cgroup_taskset *tset)
+{
+	struct cgroup_subsys_state *css;
+	struct task_struct *task;
+
+	if (!static_branch_unlikely(&schedtune_compat_used))
+		return;
+
+	cgroup_taskset_for_each(task, css, tset)
+		uclamp_update_active(task);
+}
+
+static u64 schedtune_boost_read(struct cgroup_subsys_state *css, struct cftype *cft)
+{
+	return READ_ONCE(css_schedtune(css)->boost);
+}
+
+static int schedtune_boost_write(struct cgroup_subsys_state *css, struct cftype *cft, u64 boost)
+{
+	struct css_task_iter it;
+	struct task_struct *task;
+
+	if (boost > 100)
+		return -EINVAL;
+	if (boost)
+		schedtune_enable_boost();
+
+	WRITE_ONCE(css_schedtune(css)->boost, boost);
+	css_task_iter_start(css, 0, &it);
+	while ((task = css_task_iter_next(&it)))
+		uclamp_update_active(task);
+	css_task_iter_end(&it);
+
+	return 0;
+}
+
+static u64 schedtune_flag_read(struct cgroup_subsys_state *css, struct cftype *cft)
+{
+	return READ_ONCE(css_schedtune(css)->flags[cft->private]);
+}
+
+static int schedtune_flag_write(struct cgroup_subsys_state *css, struct cftype *cft, u64 value)
+{
+	if (value > 1)
+		return -EINVAL;
+
+	WRITE_ONCE(css_schedtune(css)->flags[cft->private], value);
+	return 0;
+}
+
+static struct cftype schedtune_files[] = {
+	{
+		.name = "boost",
+		.read_u64 = schedtune_boost_read,
+		.write_u64 = schedtune_boost_write,
+	}, {
+		.name = "prefer_idle",
+		.private = SCHEDTUNE_PREFER_IDLE,
+		.read_u64 = schedtune_flag_read,
+		.write_u64 = schedtune_flag_write,
+	}, {
+		.name = "sched_boost_no_override",
+		.private = SCHEDTUNE_NO_OVERRIDE,
+		.read_u64 = schedtune_flag_read,
+		.write_u64 = schedtune_flag_write,
+	}, {
+		.name = "colocate",
+		.private = SCHEDTUNE_COLOCATE,
+		.read_u64 = schedtune_flag_read,
+		.write_u64 = schedtune_flag_write,
+	},
+	{ }
+};
+
+struct cgroup_subsys schedtune_cgrp_subsys = {
+	.css_alloc = schedtune_css_alloc,
+	.css_online = schedtune_css_online,
+	.css_free = schedtune_css_free,
+	.attach = schedtune_attach,
+	.legacy_cftypes = schedtune_files,
+};
