@@ -15085,7 +15085,6 @@ void sme_enable_roaming_on_connected_sta(mac_handle_t mac_handle,
 int16_t sme_get_oper_chan_freq(struct wlan_objmgr_vdev *vdev)
 {
 	uint8_t vdev_id;
-	struct csr_roam_session *session;
 	struct mac_context *mac_ctx;
 	mac_handle_t mac_handle;
 
@@ -15105,8 +15104,6 @@ int16_t sme_get_oper_chan_freq(struct wlan_objmgr_vdev *vdev)
 		sme_err("Invalid vdev id is passed");
 		return 0;
 	}
-
-	session = CSR_GET_SESSION(mac_ctx, vdev_id);
 
 	return csr_get_infra_operation_chan_freq(mac_ctx, vdev_id);
 }
@@ -15147,9 +15144,6 @@ enum phy_ch_width sme_get_oper_ch_width(struct wlan_objmgr_vdev *vdev)
 int sme_get_sec20chan_freq_mhz(struct wlan_objmgr_vdev *vdev,
 						uint16_t *sec20chan_freq)
 {
-	uint8_t vdev_id;
-
-	vdev_id = wlan_vdev_get_id(vdev);
 	/* Need to extend */
 	return 0;
 }
