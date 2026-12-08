@@ -5,6 +5,7 @@
  * Copyright (C) 2015-2017 The Linux Foundation
  */
 
+#include <linux/clk.h>
 #include <linux/compat.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
@@ -19,6 +20,7 @@
 #include <linux/oneplus/boot_mode.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/poll.h>
+#include <linux/regulator/consumer.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
@@ -258,8 +260,9 @@ static const struct file_operations pn553_fops = {
 static int pn553_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
-	struct gpio_desc *enable, *download, *ese_enable;
+	struct gpio_desc *enable, *download, *ese_enable, *clock_request;
 	struct pn8xt_nfc *nfc;
+	struct clk *ref_clk;
 	int ret;
 
 	if (get_second_board_absent() == 1)
@@ -268,6 +271,19 @@ static int pn553_probe(struct i2c_client *client)
 		return -EOPNOTSUPP;
 	if (client->irq <= 0)
 		return dev_err_probe(dev, -EINVAL, "missing NFC interrupt\n");
+
+	ret = devm_regulator_get_enable_optional(dev, "vdd");
+	if (ret && ret != -ENODEV)
+		return dev_err_probe(dev, ret, "failed to enable I/O supply\n");
+
+	ref_clk = devm_clk_get_optional_enabled(dev, NULL);
+	if (IS_ERR(ref_clk))
+		return dev_err_probe(dev, PTR_ERR(ref_clk), "failed to enable reference clock\n");
+
+	clock_request = devm_gpiod_get_optional(dev, "clock-request", GPIOD_IN);
+	if (IS_ERR(clock_request))
+		return dev_err_probe(dev, PTR_ERR(clock_request),
+				     "failed to get clock request GPIO\n");
 
 	enable = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
 	if (IS_ERR(enable))
