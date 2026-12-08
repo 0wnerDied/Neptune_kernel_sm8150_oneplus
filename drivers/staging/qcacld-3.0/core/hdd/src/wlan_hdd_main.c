@@ -34,6 +34,7 @@
 #include <linux/etherdevice.h>
 #include <linux/firmware.h>
 #include <linux/kernel.h>
+#include <linux/mutex.h>
 #include <wlan_hdd_tx_rx.h>
 #include <wni_api.h>
 #include <wlan_hdd_cfg.h>
@@ -223,7 +224,7 @@
 #define TSO_FEATURE_FLAGS 0
 #endif
 
-int wlan_start_ret_val;
+static int wlan_start_ret_val;
 static DECLARE_COMPLETION(wlan_start_comp);
 static qdf_atomic_t wlan_hdd_state_fops_ref;
 static unsigned int dev_num = 1;
@@ -231,12 +232,14 @@ static struct cdev wlan_hdd_state_cdev;
 static struct class *class;
 static dev_t device;
 #ifndef MODULE
+static DEFINE_MUTEX(hdd_load_lock);
+static bool hdd_loaded;
+static int hdd_driver_load_once(void);
 static struct gwlan_loader *wlan_loader;
 static ssize_t wlan_boot_cb(struct kobject *kobj,
 			    struct kobj_attribute *attr,
 			    const char *buf, size_t count);
 struct gwlan_loader {
-	bool loaded_state;
 	struct kobject *boot_wlan_obj;
 	struct attribute_group *attr_group;
 };
@@ -248,8 +251,6 @@ static struct attribute *attrs[] = {
 	&wlan_boot_attribute.attr,
 	NULL,
 };
-#define MODULE_INITIALIZED 1
-
 #ifdef MULTI_IF_NAME
 #define WLAN_LOADER_NAME "boot_" MULTI_IF_NAME
 #else
@@ -604,9 +605,9 @@ hdd_mic_init_work(struct hdd_adapter *adapter)
 
 void hdd_start_complete(int ret)
 {
-	wlan_start_ret_val = ret;
+	WRITE_ONCE(wlan_start_ret_val, ret);
 
-	complete(&wlan_start_comp);
+	complete_all(&wlan_start_comp);
 }
 
 /**
@@ -15664,6 +15665,7 @@ static ssize_t wlan_hdd_state_ctrl_param_write(struct file *filp,
 	enum hdd_wlan_ctrl_command command;
 	struct hdd_context *hdd_ctx;
 	unsigned long rc;
+	int ret;
 
 	if (!count || count > sizeof(buf))
 		return -EINVAL;
@@ -15678,10 +15680,21 @@ static ssize_t wlan_hdd_state_ctrl_param_write(struct file *filp,
 		return -EINVAL;
 
 	if (command == HDD_WLAN_CTRL_OFF) {
+#ifndef MODULE
+		/* Observe the initialized driver before notifying it. */
+		if (!smp_load_acquire(&hdd_loaded))
+			return count;
+#endif
 		hdd_info("Wifi turning off from UI\n");
 		hdd_inform_wifi_off();
 		return count;
 	}
+
+#ifndef MODULE
+	ret = hdd_driver_load_once();
+	if (ret && ret != -EALREADY)
+		return ret;
+#endif
 
 	hdd_info("Wifi Turning On from UI\n");
 	if (!cds_is_driver_loaded() || cds_is_driver_recovering()) {
@@ -15691,6 +15704,9 @@ static ssize_t wlan_hdd_state_ctrl_param_write(struct file *filp,
 			pr_err("Timed-out!!\n");
 			return -EINVAL;
 		}
+		ret = READ_ONCE(wlan_start_ret_val);
+		if (ret)
+			return ret;
 	}
 
 	/*
@@ -16537,16 +16553,18 @@ static int hdd_driver_load(void)
 
 	hdd_set_conparam(con_mode);
 
+#ifdef MODULE
 	errno = wlan_hdd_state_ctrl_param_create();
 	if (errno) {
 		hdd_err("Failed to create ctrl param; errno:%d", errno);
 		goto wakelock_destroy;
 	}
+#endif
 
 	errno = pld_init();
 	if (errno) {
 		hdd_err("Failed to init PLD; errno:%d", errno);
-		goto param_destroy;
+		goto unregister_control;
 	}
 
 	hdd_driver_mode_change_register();
@@ -16576,12 +16594,14 @@ pld_deinit:
 	pld_deinit();
 
 	hdd_start_complete(errno);
+unregister_control:
+#ifdef MODULE
 	/* Wait for any ref taken on /dev/wlan to be released */
 	while (qdf_atomic_read(&wlan_hdd_state_fops_ref))
 		;
-param_destroy:
 	wlan_hdd_state_ctrl_param_destroy();
 wakelock_destroy:
+#endif
 	qdf_wake_lock_destroy(&wlan_wake_lock);
 comp_deinit:
 	hdd_component_deinit();
@@ -16672,7 +16692,9 @@ static void hdd_driver_unload(void)
 
 	hdd_driver_mode_change_unregister();
 	pld_deinit();
+#ifdef MODULE
 	wlan_hdd_state_ctrl_param_destroy();
+#endif
 	hdd_set_conparam(0);
 	qdf_wake_lock_destroy(&wlan_wake_lock);
 	hdd_component_deinit();
@@ -16687,6 +16709,24 @@ static void hdd_driver_unload(void)
 }
 
 #ifndef MODULE
+static int hdd_driver_load_once(void)
+{
+	int ret = -EALREADY;
+
+	mutex_lock(&hdd_load_lock);
+	if (!hdd_loaded) {
+		hdd_init_start_completion();
+		ret = hdd_driver_load();
+		if (!ret) {
+			/* Publish the initialized driver to WLAN writers. */
+			smp_store_release(&hdd_loaded, true);
+		}
+	}
+	mutex_unlock(&hdd_load_lock);
+
+	return ret;
+}
+
 /**
  * wlan_boot_cb() - Wlan boot callback
  * @kobj:      object whose directory we're creating the link in.
@@ -16704,18 +16744,12 @@ static ssize_t wlan_boot_cb(struct kobject *kobj,
 			    const char *buf,
 			    size_t count)
 {
+	int ret = hdd_driver_load_once();
 
-	if (wlan_loader->loaded_state) {
-		hdd_err("wlan driver already initialized");
-		return -EALREADY;
-	}
+	if (ret == -EALREADY)
+		return ret;
 
-	if (hdd_driver_load())
-		return -EIO;
-
-	wlan_loader->loaded_state = MODULE_INITIALIZED;
-
-	return count;
+	return ret ? -EIO : count;
 }
 
 /**
@@ -16769,7 +16803,6 @@ static int wlan_init_sysfs(void)
 	if (!wlan_loader->attr_group)
 		goto error_return;
 
-	wlan_loader->loaded_state = 0;
 	wlan_loader->attr_group->attrs = attrs;
 
 	wlan_loader->boot_wlan_obj = kobject_create_and_add(WLAN_LOADER_NAME,
@@ -16830,11 +16863,17 @@ static int hdd_module_init(void)
 #else
 static int __init hdd_module_init(void)
 {
-	int ret = -EINVAL;
+	int ret;
+
+	ret = wlan_hdd_state_ctrl_param_create();
+	if (ret)
+		return ret;
 
 	ret = wlan_init_sysfs();
-	if (ret)
+	if (ret) {
 		hdd_err("Failed to create sysfs entry");
+		wlan_hdd_state_ctrl_param_destroy();
+	}
 
 	return ret;
 }
@@ -16856,8 +16895,10 @@ static void __exit hdd_module_exit(void)
 #else
 static void __exit hdd_module_exit(void)
 {
-	hdd_driver_unload();
 	wlan_deinit_sysfs();
+	wlan_hdd_state_ctrl_param_destroy();
+	if (hdd_loaded)
+		hdd_driver_unload();
 }
 #endif
 
