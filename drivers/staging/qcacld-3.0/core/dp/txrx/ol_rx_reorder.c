@@ -61,9 +61,6 @@ static char g_log2ceil[] = {
 
 #define QCA_SUPPORT_RX_REORDER_RELEASE_CHECK 0
 #define OL_RX_REORDER_IDX_START_SELF_SELECT(peer, tid, idx_start)  /* no-op */
-#define OL_RX_REORDER_IDX_WRAP(idx, win_sz, win_sz_mask) { idx &= win_sz_mask; }
-#define OL_RX_REORDER_IDX_MAX(win_sz, win_sz_mask) win_sz_mask
-#define OL_RX_REORDER_IDX_INIT(seq_num, win_sz, win_sz_mask) 0  /* n/a */
 #define OL_RX_REORDER_NO_HOLES(rx_reorder) 0
 #define OL_RX_REORDER_MPDU_CNT_INCR(rx_reorder, incr)   /* n/a */
 #define OL_RX_REORDER_MPDU_CNT_DECR(rx_reorder, decr)   /* n/a */
@@ -237,7 +234,7 @@ ol_rx_reorder_release(struct ol_txrx_vdev_t *vdev,
 		      unsigned int idx_end)
 {
 	unsigned int idx;
-	unsigned int win_sz, win_sz_mask;
+	unsigned int win_sz_mask;
 	struct ol_rx_reorder_array_elem_t *rx_reorder_array_elem;
 	qdf_nbuf_t head_msdu;
 	qdf_nbuf_t tail_msdu;
@@ -246,7 +243,6 @@ ol_rx_reorder_release(struct ol_txrx_vdev_t *vdev,
 	/* may get reset below */
 	peer->tids_next_rel_idx[tid] = (uint16_t) idx_end;
 
-	win_sz = peer->tids_rx_reorder[tid].win_sz;
 	win_sz_mask = peer->tids_rx_reorder[tid].win_sz_mask;
 	idx_start &= win_sz_mask;
 	idx_end &= win_sz_mask;
@@ -258,8 +254,7 @@ ol_rx_reorder_release(struct ol_txrx_vdev_t *vdev,
 	if (head_msdu)
 		OL_RX_REORDER_MPDU_CNT_DECR(&peer->tids_rx_reorder[tid], 1);
 
-	idx = (idx_start + 1);
-	OL_RX_REORDER_IDX_WRAP(idx, win_sz, win_sz_mask);
+	idx = (idx_start + 1) & win_sz_mask;
 	while (idx != idx_end) {
 		rx_reorder_array_elem = &peer->tids_rx_reorder[tid].array[idx];
 		if (rx_reorder_array_elem->head) {
@@ -271,8 +266,7 @@ ol_rx_reorder_release(struct ol_txrx_vdev_t *vdev,
 		}
 		rx_reorder_array_elem->head = rx_reorder_array_elem->tail =
 						      NULL;
-		idx++;
-		OL_RX_REORDER_IDX_WRAP(idx, win_sz, win_sz_mask);
+		idx = (idx + 1) & win_sz_mask;
 	}
 	if (head_msdu) {
 		uint16_t seq_num;
@@ -316,14 +310,12 @@ ol_rx_reorder_flush(struct ol_txrx_vdev_t *vdev,
 		    unsigned int idx_end, enum htt_rx_flush_action action)
 {
 	struct ol_txrx_pdev_t *pdev;
-	unsigned int win_sz;
 	uint8_t win_sz_mask;
 	struct ol_rx_reorder_array_elem_t *rx_reorder_array_elem;
 	qdf_nbuf_t head_msdu = NULL;
 	qdf_nbuf_t tail_msdu = NULL;
 
 	pdev = vdev->pdev;
-	win_sz = peer->tids_rx_reorder[tid].win_sz;
 	win_sz_mask = peer->tids_rx_reorder[tid].win_sz_mask;
 
 	OL_RX_REORDER_IDX_START_SELF_SELECT(peer, tid, &idx_start);
@@ -338,8 +330,7 @@ ol_rx_reorder_flush(struct ol_txrx_vdev_t *vdev,
 		 * Thus, since the block ack window is essentially being reset,
 		 * reset the "next release index".
 		 */
-		peer->tids_next_rel_idx[tid] =
-			OL_RX_REORDER_IDX_INIT(0 /*n/a */, win_sz, win_sz_mask);
+		peer->tids_next_rel_idx[tid] = 0;
 	} else {
 		peer->tids_next_rel_idx[tid] = (uint16_t) idx_end;
 	}
@@ -350,8 +341,7 @@ ol_rx_reorder_flush(struct ol_txrx_vdev_t *vdev,
 	do {
 		rx_reorder_array_elem =
 			&peer->tids_rx_reorder[tid].array[idx_start];
-		idx_start = (idx_start + 1);
-		OL_RX_REORDER_IDX_WRAP(idx_start, win_sz, win_sz_mask);
+		idx_start = (idx_start + 1) & win_sz_mask;
 
 		if (rx_reorder_array_elem->head) {
 			OL_RX_REORDER_MPDU_CNT_DECR(&peer->tids_rx_reorder[tid],
@@ -411,26 +401,22 @@ void
 ol_rx_reorder_first_hole(struct ol_txrx_peer_t *peer,
 			 unsigned int tid, unsigned int *idx_end)
 {
-	unsigned int win_sz, win_sz_mask;
+	unsigned int win_sz_mask;
 	unsigned int idx_start = 0, tmp_idx = 0;
 
-	win_sz = peer->tids_rx_reorder[tid].win_sz;
 	win_sz_mask = peer->tids_rx_reorder[tid].win_sz_mask;
 
 	OL_RX_REORDER_IDX_START_SELF_SELECT(peer, tid, &idx_start);
-	tmp_idx++;
-	OL_RX_REORDER_IDX_WRAP(tmp_idx, win_sz, win_sz_mask);
+	tmp_idx = (tmp_idx + 1) & win_sz_mask;
 	/* bypass the initial hole */
 	while (tmp_idx != idx_start &&
 	       !peer->tids_rx_reorder[tid].array[tmp_idx].head) {
-		tmp_idx++;
-		OL_RX_REORDER_IDX_WRAP(tmp_idx, win_sz, win_sz_mask);
+		tmp_idx = (tmp_idx + 1) & win_sz_mask;
 	}
 	/* bypass the present frames following the initial hole */
 	while (tmp_idx != idx_start &&
 	       peer->tids_rx_reorder[tid].array[tmp_idx].head) {
-		tmp_idx++;
-		OL_RX_REORDER_IDX_WRAP(tmp_idx, win_sz, win_sz_mask);
+		tmp_idx = (tmp_idx + 1) & win_sz_mask;
 	}
 	/*
 	 * idx_end is exclusive rather than inclusive.
@@ -573,9 +559,7 @@ ol_rx_addba_handler(ol_txrx_pdev_handle pdev,
 	rx_reorder->win_sz_mask = round_pwr2_win_sz - 1;
 	rx_reorder->num_mpdus = 0;
 
-	peer->tids_next_rel_idx[tid] =
-		OL_RX_REORDER_IDX_INIT(start_seq_num, rx_reorder->win_sz,
-				       rx_reorder->win_sz_mask);
+	peer->tids_next_rel_idx[tid] = 0;
 }
 
 void
