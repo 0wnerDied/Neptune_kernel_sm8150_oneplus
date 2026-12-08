@@ -202,6 +202,40 @@ static int camx_ife_parse_stats(const struct camx_io_config *io,
 	return 0;
 }
 
+static int camx_ife_parse_fd(const struct camx_io_config *io,
+			    const struct cam_isp_out_port_info *port,
+			    struct camx_ife_output *out)
+{
+	unsigned int num_planes = port->format == CAM_FORMAT_Y_ONLY ? 1 : 2;
+	unsigned int i;
+
+	if (io->format != port->format && (num_planes != 1 || io->format != CAM_FORMAT_PLAIN8))
+		return -EINVAL;
+	if (num_planes == 1 && io->handles[1])
+		return -EINVAL;
+	for (i = 0; i < num_planes; i++) {
+		const struct camx_io_plane *plane = &io->planes[i];
+		struct camx_ife_buffer_plane *buf = &out->planes[i];
+		u32 height = i ? port->height / 2 : port->height;
+
+		if (!io->handles[i] || (plane->width != port->width &&
+		    (!i || plane->width != port->width / 2)) || plane->height != height ||
+		    plane->slice_height < height || plane->stride < port->width ||
+		    plane->stride > U16_MAX || !IS_ALIGNED(plane->stride, 16) ||
+		    plane->meta_stride || plane->meta_size || plane->meta_offset ||
+		    plane->h_init || plane->v_init ||
+		    check_mul_overflow(plane->stride, plane->slice_height, &buf->length))
+			return -EINVAL;
+		buf->handle = io->handles[i];
+		buf->offset = io->offsets[i];
+		buf->stride = plane->stride;
+	}
+	out->num_planes = num_planes;
+	out->fence = io->fence;
+
+	return 0;
+}
+
 static int camx_ife_parse_io(const struct camx_io_config *io, const struct camss_camx_ife *ife,
 			     const struct vfe_175_ubwc_config *ubwc, struct camx_ife_config *config)
 {
@@ -229,6 +263,8 @@ static int camx_ife_parse_io(const struct camx_io_config *io, const struct camss
 
 		if (stats)
 			return camx_ife_parse_stats(io, stats, out);
+		if (io->resource_type == CAM_ISP_IFE_OUT_RES_FD)
+			return camx_ife_parse_fd(io, &ife->aux[slot - 1], out);
 		return camx_ife_parse_downscale(io, &ife->aux[slot - 1], out);
 	}
 	if (io->format != ife->out.format || (pix->num_planes == 1 && io->handles[1]))

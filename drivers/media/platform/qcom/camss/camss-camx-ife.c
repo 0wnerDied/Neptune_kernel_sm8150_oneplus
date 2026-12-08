@@ -43,7 +43,7 @@ struct camx_ife_frame {
 
 struct camx_ife_acquire {
 	struct cam_isp_in_port_info in;
-	struct cam_isp_out_port_info aux[VFE_175_AUX_COUNT];
+	struct cam_isp_out_port_info aux[CAMX_IFE_MAX_AUX_PORTS];
 };
 
 const struct camx_ife_stats_port *camss_camx_ife_stats_port(u32 resource)
@@ -396,6 +396,13 @@ static int camx_ife_parse_port(const struct cam_acquire_hw_cmd_v1 *cmd,
 		if (stats) {
 			if (aux->format != stats->format || aux->width != stats->bytes || aux->height != 1)
 				return -EOPNOTSUPP;
+		} else if (aux->res_type == CAM_ISP_IFE_OUT_RES_FD) {
+			if ((aux->format != CAM_FORMAT_Y_ONLY && aux->format != CAM_FORMAT_NV12 &&
+			     aux->format != CAM_FORMAT_NV21) || !aux->width || !aux->height ||
+			    (aux->width | aux->height) & 1 ||
+			    aux->width > min(port->left_width, 1920U) ||
+			    aux->height > min(port->height, 1080U))
+				return -EOPNOTSUPP;
 		} else if (aux->res_type <= out->res_type || aux->res_type > out->res_type + 2 ||
 			   aux->format != CAM_FORMAT_PD10 || !aux->width || !aux->height ||
 			   (aux->width | aux->height) & 1 || aux->width > min(out->width, 1920U) ||
@@ -559,7 +566,7 @@ static int camx_ife_pin_route(struct camss_camx_ife *ife, struct csiphy_device *
 	struct camss_video *video = &line->video_out;
 	struct v4l2_mbus_framefmt frame;
 	struct media_link *links[2];
-	unsigned int i;
+	unsigned int i, aux_wm = 0;
 	int ret;
 
 	guard(mutex)(&video->lock);
@@ -605,9 +612,9 @@ static int camx_ife_pin_route(struct camss_camx_ife *ife, struct csiphy_device *
 	ife->sensor = sensor;
 	ife->out = port->data[0];
 	ife->num_aux = port->num_out_res - 1;
-	line->num_aux = ife->num_aux;
 	ife->downscale_mask = 0;
 	ife->stats_mask = 0;
+	ife->face_detection = false;
 	for (i = 0; i < ife->num_aux; i++) {
 		const struct cam_isp_out_port_info *out = &acquire->aux[i];
 		const struct camx_ife_stats_port *stats = camss_camx_ife_stats_port(out->res_type);
@@ -617,7 +624,7 @@ static int camx_ife_pin_route(struct camss_camx_ife *ife, struct csiphy_device *
 		ife->aux[i] = *out;
 		if (stats) {
 			ife->stats_mask |= stats->enable;
-			line->aux[i] = (struct vfe_175_aux_output) {
+			line->aux[aux_wm++] = (struct vfe_175_aux_output) {
 				.type = stats->format == CAM_FORMAT_PLAIN64 ?
 					VFE_175_AUX_STATS64 : VFE_175_AUX_STATS16,
 				.wm = VFE_175_STATS_WM_BASE + out->res_type -
@@ -625,13 +632,32 @@ static int camx_ife_pin_route(struct camss_camx_ife *ife, struct csiphy_device *
 			};
 			continue;
 		}
+		if (out->res_type == CAM_ISP_IFE_OUT_RES_FD) {
+			ife->face_detection = true;
+			line->aux[aux_wm++] = (struct vfe_175_aux_output) {
+				.type = VFE_175_AUX_FD_YUV,
+				.width = out->width,
+				.height = out->height,
+				.wm = VFE_175_FD_LUMA_WM,
+			};
+			if (out->format != CAM_FORMAT_Y_ONLY)
+				line->aux[aux_wm++] = (struct vfe_175_aux_output) {
+					.type = out->format == CAM_FORMAT_NV21 ?
+						VFE_175_AUX_FD_VU : VFE_175_AUX_FD_YUV,
+					.width = out->width,
+					.height = out->height / 2,
+					.wm = VFE_175_FD_CHROMA_WM,
+				};
+			continue;
+		}
 		ife->downscale_mask |= BIT(which);
-		line->aux[i] = (struct vfe_175_aux_output) {
+		line->aux[aux_wm++] = (struct vfe_175_aux_output) {
 			.width = out->width,
 			.height = out->height,
 			.wm = wm_base + which,
 		};
 	}
+	line->num_aux = aux_wm;
 	if (ife->out.res_type == CAM_ISP_IFE_OUT_RES_FULL)
 		line->camif_output = VFE_175_CAMIF_FULL;
 	else if (ife->out.res_type == CAM_ISP_IFE_OUT_RES_FULL_DISP)
@@ -662,6 +688,9 @@ static int camx_ife_check_bandwidth(const struct camss_camx_ife *ife,
 
 		if (camss_camx_ife_stats_port(out->res_type))
 			size += out->width;
+		else if (out->res_type == CAM_ISP_IFE_OUT_RES_FD)
+			size += (u64)ALIGN(out->width, 16) * (out->height +
+						 (out->format == CAM_FORMAT_Y_ONLY ? 0 : out->height / 2));
 		else
 			size += (u64)ALIGN(out->width * 4, 16) * (out->height / 2);
 	}
