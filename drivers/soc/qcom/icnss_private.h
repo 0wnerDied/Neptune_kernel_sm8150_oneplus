@@ -14,6 +14,7 @@
 #define __ICNSS_PRIVATE_H__
 
 #include <linux/kobject.h>
+#include "icnss_dump.h"
 #include "icnss_msa.h"
 #include "icnss_pdr.h"
 #include "icnss_smmu.h"
@@ -25,16 +26,12 @@
 #define icnss_pr_dbg	pr_debug
 #define icnss_pr_vdbg	pr_debug
 
-#ifdef CONFIG_ICNSS_DEBUG
 #define ICNSS_ASSERT(_condition) do {					\
-		if (!(_condition)) {					\
+		if (IS_ENABLED(CONFIG_ICNSS_DEBUG) && !(_condition)) {	\
 			icnss_pr_err("ASSERT at line %d\n", __LINE__);	\
 			BUG();						\
 		}							\
 	} while (0)
-#else
-#define ICNSS_ASSERT(_condition) do { } while (0)
-#endif
 
 #define icnss_fatal_err(_fmt, ...)					\
 	icnss_pr_err("fatal: "_fmt, ##__VA_ARGS__)
@@ -110,6 +107,7 @@ enum icnss_driver_state {
 	ICNSS_MODEM_SHUTDOWN,
 	ICNSS_PDR_ONLINE,
 	ICNSS_PDR_STOPPING,
+	ICNSS_MODEM_FATAL,
 };
 
 struct ce_irq_list {
@@ -261,7 +259,7 @@ struct icnss_priv {
 	uint32_t diag_reg_read_len;
 	uint8_t *diag_reg_read_buf;
 	struct icnss_wake wake;
-	struct ramdump_device *msa0_dump_dev;
+	struct icnss_dump *msa0_dump;
 	bool force_err_fatal;
 	bool allow_recursive_recovery;
 	bool early_crash_ind;
