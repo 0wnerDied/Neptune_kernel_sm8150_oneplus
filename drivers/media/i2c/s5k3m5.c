@@ -97,14 +97,6 @@ struct s5k3m5_profile {
 	s64 pixel_rate;
 };
 
-enum s5k3m5_camx_state {
-	S5K3M5_CAMX_IDLE,
-	S5K3M5_CAMX_LEASED,
-	S5K3M5_CAMX_INITIALIZED,
-	S5K3M5_CAMX_CONFIGURED,
-	S5K3M5_CAMX_STREAMING,
-};
-
 static const u8 s5k3m5_guacamole_fw_hash[SHA256_DIGEST_SIZE] = {
 	0xa8, 0x24, 0x8c, 0xb3, 0x0f, 0x37, 0xa4, 0x09,
 	0x86, 0x45, 0xfb, 0x38, 0x83, 0x21, 0x30, 0xa3,
@@ -166,7 +158,7 @@ struct s5k3m5 {
 	const struct s5k3m5_profile *profile;
 	const struct firmware *init_firmware;
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
-	enum s5k3m5_camx_state camx_state;
+	enum camx_sensor_state camx_state;
 	u32 camx_saved_code;
 	u8 camx_stream_commands;
 #endif
@@ -863,7 +855,7 @@ static int s5k3m5_set_ctrl(struct v4l2_ctrl *ctrl)
 	int ret;
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
-	if (s5k3m5->camx_state != S5K3M5_CAMX_IDLE)
+	if (s5k3m5->camx_state != CAMX_SENSOR_IDLE)
 		return -EBUSY;
 #endif
 
@@ -1005,7 +997,7 @@ static int s5k3m5_validate_firmware(const struct firmware *fw)
 	u8 digest[SHA256_DIGEST_SIZE];
 
 	if (fw->size != S5K3M5_GUACAMOLE_INIT_WRITES *
-			sizeof(struct s5k3m5_init_write))
+			sizeof(struct camx_sensor_write))
 		return -EINVAL;
 
 	sha256(fw->data, fw->size, digest);
@@ -1048,7 +1040,7 @@ static int s5k3m5_load_firmware(struct s5k3m5 *s5k3m5)
 
 static int s5k3m5_write_fw(struct s5k3m5 *s5k3m5)
 {
-	const struct s5k3m5_init_write *entry =
+	const struct camx_sensor_write *entry =
 		(const void *)s5k3m5->init_firmware->data;
 	unsigned int i;
 	int ret;
@@ -1113,7 +1105,7 @@ static int s5k3m5_enable_streams(struct v4l2_subdev *sd,
 	int ret;
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
-	if (s5k3m5->camx_state != S5K3M5_CAMX_IDLE)
+	if (s5k3m5->camx_state != CAMX_SENSOR_IDLE)
 		return -EBUSY;
 #endif
 
@@ -1200,7 +1192,7 @@ static int s5k3m5_set_pad_format(struct v4l2_subdev *sd,
 	const struct s5k3m5_mode *mode;
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
-	if (s5k3m5->camx_state != S5K3M5_CAMX_IDLE &&
+	if (s5k3m5->camx_state != CAMX_SENSOR_IDLE &&
 	    fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE)
 		return -EBUSY;
 #endif
@@ -1377,7 +1369,7 @@ int s5k3m5_camx_acquire(struct v4l2_subdev *sd)
 	guard(mutex)(sd->state_lock);
 	if (s5k3m5->profile != &s5k3m5_guacamole_profile)
 		return -EOPNOTSUPP;
-	if (s5k3m5->camx_state != S5K3M5_CAMX_IDLE || v4l2_subdev_is_streaming(sd))
+	if (s5k3m5->camx_state != CAMX_SENSOR_IDLE || v4l2_subdev_is_streaming(sd))
 		return -EBUSY;
 
 	ret = pm_runtime_resume_and_get(sd->dev);
@@ -1387,7 +1379,7 @@ int s5k3m5_camx_acquire(struct v4l2_subdev *sd)
 	format = v4l2_subdev_state_get_format(v4l2_subdev_get_locked_active_state(sd), 0);
 	s5k3m5->camx_saved_code = format->code;
 	format->code = s5k3m5_mbus_formats[0];
-	s5k3m5->camx_state = S5K3M5_CAMX_LEASED;
+	s5k3m5->camx_state = CAMX_SENSOR_LEASED;
 
 	return 0;
 }
@@ -1399,11 +1391,11 @@ void s5k3m5_camx_release(struct v4l2_subdev *sd)
 	int ret = 0;
 
 	guard(mutex)(sd->state_lock);
-	if (s5k3m5->camx_state == S5K3M5_CAMX_STREAMING)
+	if (s5k3m5->camx_state == CAMX_SENSOR_STREAMING)
 		ret = cci_write(s5k3m5->regmap, S5K3M5_REG_STREAM_MODE, 0, NULL);
 	format = v4l2_subdev_state_get_format(v4l2_subdev_get_locked_active_state(sd), 0);
 	format->code = s5k3m5->camx_saved_code;
-	s5k3m5->camx_state = S5K3M5_CAMX_IDLE;
+	s5k3m5->camx_state = CAMX_SENSOR_IDLE;
 	s5k3m5->camx_stream_commands = 0;
 	if (ret) {
 		dev_warn(sd->dev, "failed to stop CamX stream: %d\n", ret);
@@ -1429,7 +1421,7 @@ static void s5k3m5_hash_guacamole_mode(u8 digest[SHA256_DIGEST_SIZE])
 	sha256_init(&hash);
 	for (i = 0; i < ARRAY_SIZE(s5k3m5_guacamole_regs); i++) {
 		const struct cci_reg_sequence *reg = &s5k3m5_guacamole_regs[i];
-		const struct s5k3m5_init_write write = {
+		const struct camx_sensor_write write = {
 			.addr = cpu_to_be16(CCI_REG_ADDR(reg->reg)),
 			.value = cpu_to_be16(reg->val),
 			.value_size = CCI_REG_WIDTH_BYTES(reg->reg),
@@ -1440,7 +1432,7 @@ static void s5k3m5_hash_guacamole_mode(u8 digest[SHA256_DIGEST_SIZE])
 	sha256_final(&hash, digest);
 }
 
-int s5k3m5_camx_configure(struct v4l2_subdev *sd, enum s5k3m5_camx_config config,
+int s5k3m5_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config,
 			  const u8 digest[SHA256_DIGEST_SIZE])
 {
 	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
@@ -1448,52 +1440,44 @@ int s5k3m5_camx_configure(struct v4l2_subdev *sd, enum s5k3m5_camx_config config
 	int ret;
 
 	guard(mutex)(sd->state_lock);
-	if (s5k3m5->camx_state == S5K3M5_CAMX_IDLE)
+	if (s5k3m5->camx_state == CAMX_SENSOR_IDLE)
 		return -EACCES;
-	if (s5k3m5->camx_state == S5K3M5_CAMX_STREAMING)
+	if (s5k3m5->camx_state == CAMX_SENSOR_STREAMING)
 		return -EBUSY;
 
 	switch (config) {
-	case S5K3M5_CAMX_CONFIG_INIT:
+	case CAMX_SENSOR_CONFIG_INIT:
 		if (memcmp(digest, s5k3m5_guacamole_fw_hash, sizeof(expected)))
 			return -EOPNOTSUPP;
 
-		s5k3m5->camx_state = S5K3M5_CAMX_LEASED;
+		s5k3m5->camx_state = CAMX_SENSOR_LEASED;
 		ret = s5k3m5_load_firmware(s5k3m5);
 		if (ret)
 			return ret;
 		ret = s5k3m5_write_init(s5k3m5);
 		if (!ret)
-			s5k3m5->camx_state = S5K3M5_CAMX_INITIALIZED;
+			s5k3m5->camx_state = CAMX_SENSOR_INITIALIZED;
 		return ret;
-	case S5K3M5_CAMX_CONFIG_MODE:
-		if (s5k3m5->camx_state < S5K3M5_CAMX_INITIALIZED)
+	case CAMX_SENSOR_CONFIG_MODE:
+		if (s5k3m5->camx_state < CAMX_SENSOR_INITIALIZED)
 			return -EINVAL;
 		s5k3m5_hash_guacamole_mode(expected);
 		if (memcmp(digest, expected, sizeof(expected)))
 			return -EOPNOTSUPP;
 
-		s5k3m5->camx_state = S5K3M5_CAMX_INITIALIZED;
+		s5k3m5->camx_state = CAMX_SENSOR_INITIALIZED;
 		ret = cci_multi_reg_write(s5k3m5->regmap, s5k3m5_guacamole_regs,
 					  ARRAY_SIZE(s5k3m5_guacamole_regs), NULL);
 		if (!ret)
-			s5k3m5->camx_state = S5K3M5_CAMX_CONFIGURED;
+			s5k3m5->camx_state = CAMX_SENSOR_CONFIGURED;
 		return ret;
-	case S5K3M5_CAMX_CONFIG_STREAM_ON:
-	case S5K3M5_CAMX_CONFIG_STREAM_OFF: {
-		const struct s5k3m5_init_write write = {
-			.addr = cpu_to_be16(CCI_REG_ADDR(S5K3M5_REG_STREAM_MODE)),
-			.value = cpu_to_be16(config == S5K3M5_CAMX_CONFIG_STREAM_ON),
-			.value_size = 1,
-		};
-
-		sha256((const u8 *)&write, sizeof(write), expected);
-		if (memcmp(digest, expected, sizeof(expected)))
+	case CAMX_SENSOR_CONFIG_STREAM_ON:
+	case CAMX_SENSOR_CONFIG_STREAM_OFF:
+		if (!camx_sensor_stream_matches(config, digest))
 			return -EOPNOTSUPP;
 
 		s5k3m5->camx_stream_commands |= BIT(config);
 		return 0;
-	}
 	}
 
 	return -EINVAL;
@@ -1502,26 +1486,10 @@ int s5k3m5_camx_configure(struct v4l2_subdev *sd, enum s5k3m5_camx_config config
 int s5k3m5_camx_set_stream(struct v4l2_subdev *sd, bool enable)
 {
 	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
-	const u8 commands = BIT(S5K3M5_CAMX_CONFIG_STREAM_ON) |
-			    BIT(S5K3M5_CAMX_CONFIG_STREAM_OFF);
-	int ret;
 
 	guard(mutex)(sd->state_lock);
-	if (enable) {
-		if (s5k3m5->camx_state != S5K3M5_CAMX_CONFIGURED ||
-		    s5k3m5->camx_stream_commands != commands)
-			return -EINVAL;
-	} else if (s5k3m5->camx_state != S5K3M5_CAMX_STREAMING) {
-		return -EINVAL;
-	}
-
-	ret = cci_write(s5k3m5->regmap, S5K3M5_REG_STREAM_MODE, enable, NULL);
-	if (!ret)
-		s5k3m5->camx_state = enable ? S5K3M5_CAMX_STREAMING : S5K3M5_CAMX_CONFIGURED;
-	else if (enable && cci_write(s5k3m5->regmap, S5K3M5_REG_STREAM_MODE, 0, NULL))
-		s5k3m5->camx_state = S5K3M5_CAMX_STREAMING;
-
-	return ret;
+	return camx_sensor_write_stream(s5k3m5->regmap, S5K3M5_REG_STREAM_MODE, enable,
+					&s5k3m5->camx_state, s5k3m5->camx_stream_commands);
 }
 #endif
 
