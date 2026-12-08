@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/opp/qcom,sm8150-adreno-opp-table.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SM8150 Adreno OPP table
+
+maintainers:
+  - Rob Clark <robdclark@gmail.com>
+
+select:
+  properties:
+    compatible:
+      contains:
+        const: qcom,sm8150-adreno-opp-table
+  required:
+    - compatible
+
+allOf:
+  - $ref: opp-v2-base.yaml#
+
+properties:
+  compatible:
+    items:
+      - const: qcom,sm8150-adreno-opp-table
+      - const: operating-points-v2
+
+patternProperties:
+  '^opp(-[0-9]+){1,2}$':
+    type: object
+    additionalProperties: false
+
+    properties:
+      opp-hz: true
+      opp-level: true
+      opp-peak-kBps: true
+      opp-supported-hw: true
+
+      qcom,bus-freq:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 11
+        description:
+          Nominal index into the GPU node's qcom,bus-table-ddr array.
+          The referenced vote also appears in opp-peak-kBps.
+
+      qcom,bus-min:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 11
+        description:
+          Lowest index into the GPU node's qcom,bus-table-ddr array
+          that the GPU bandwidth governor may request at this OPP.
+
+      qcom,bus-max:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 11
+        description:
+          Highest index into the GPU node's qcom,bus-table-ddr array
+          that the GPU bandwidth governor may request at this OPP.
+
+    required:
+      - opp-hz
+      - opp-level
+      - opp-peak-kBps
+      - opp-supported-hw
+      - qcom,bus-freq
+      - qcom,bus-min
+      - qcom,bus-max
+
+additionalProperties: false
+
+...
