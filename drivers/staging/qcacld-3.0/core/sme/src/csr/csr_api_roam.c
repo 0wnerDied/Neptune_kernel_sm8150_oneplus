@@ -386,13 +386,6 @@ enum mgmt_bss_type diag_persona_from_csr_type(enum QDF_OPMODE persona)
 #endif /* #ifdef FEATURE_WLAN_DIAG_SUPPORT_CSR */
 
 static const uint32_t
-csr_start_ibss_channels50[CSR_NUM_IBSS_START_CHAN_50] =
-					{ 5180, 5220, 5260, 5280, 5700 };
-static const uint32_t
-csr_start_ibss_channels24[CSR_NUM_IBSS_START_CHANNELS_24] =
-							{ 2412, 2437, 2462 };
-
-static const uint32_t
 social_channel_freq[MAX_SOCIAL_CHANNELS] = { 2412, 2437, 2462 };
 
 static void init_config_param(struct mac_context *mac);
@@ -596,6 +589,14 @@ csr_roam_issue_disassociate(struct mac_context *mac, uint32_t sessionId,
  * the bssid changes.
  */
 #ifdef QCA_IBSS_SUPPORT
+static const u32 csr_start_ibss_channels50[CSR_NUM_IBSS_START_CHAN_50] = {
+	5180, 5220, 5260, 5280, 5700,
+};
+
+static const u32 csr_start_ibss_channels24[CSR_NUM_IBSS_START_CHANNELS_24] = {
+	2412, 2437, 2462,
+};
+
 static uint32_t csr_find_ibss_session(struct mac_context *mac)
 {
 	uint32_t i, nRet = WLAN_UMAC_VDEV_ID_MAX;
