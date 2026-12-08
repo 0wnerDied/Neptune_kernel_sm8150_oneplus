@@ -15,6 +15,7 @@
 #include "ipa.h"
 #include "ipa_cmd.h"
 #include "ipa_ipacm_header.h"
+#include "ipa_ipacm_rmnet.h"
 
 #define IPA_IPACM_HDR_BANK_SIZE	0x800
 #define IPA_IPACM_HDR_WORDS	(IPA_IPACM_HDR_BANK_SIZE / sizeof(u32))
@@ -30,8 +31,10 @@ static_assert(sizeof(struct ipa_ipacm_header_handle) == 36);
 struct ipa_ipacm_hdr_record {
 	struct ipa_ipacm_header header;
 	u32 references;
+	u32 rule_references;
 	u16 word;
 	bool deleted;
+	bool published;
 };
 
 struct ipa_ipacm_headers {
@@ -54,6 +57,8 @@ static int ipa_ipacm_header_init(struct ipa *ipa)
 	if (!headers)
 		return -ENOMEM;
 	xa_init_flags(&headers->records, XA_FLAGS_ALLOC1);
+	/* The exception route reads header offset zero. */
+	__set_bit(0, headers->words);
 	ipa->ipacm_headers = headers;
 	return 0;
 }
@@ -112,6 +117,42 @@ const struct ipa_ipacm_header *ipa_ipacm_header_find(struct ipa *ipa, const char
 	return record ? &record->header : NULL;
 }
 
+int ipa_ipacm_header_pin(struct ipa *ipa, u32 handle, u16 *word)
+{
+	struct ipa_ipacm_headers *headers = ipa->ipacm_headers;
+	struct ipa_ipacm_hdr_record *record;
+
+	*word = 0;
+	if (!handle)
+		return 0;
+	if (!headers || headers->faulted)
+		return -ENODEV;
+	record = xa_load(&headers->records, handle);
+	if (!record || !record->published || record->deleted)
+		return -ENOENT;
+	if (record->rule_references == U32_MAX)
+		return -EOVERFLOW;
+
+	record->rule_references++;
+	*word = record->word;
+	return 0;
+}
+
+void ipa_ipacm_header_unpin(struct ipa *ipa, u32 handle)
+{
+	struct ipa_ipacm_hdr_record *record;
+
+	if (!handle)
+		return;
+	record = xa_load(&ipa->ipacm_headers->records, handle);
+	record->rule_references--;
+}
+
+static bool ipa_ipacm_header_live(const struct ipa_ipacm_hdr_record *record)
+{
+	return !record->deleted || record->references || record->rule_references;
+}
+
 static int ipa_ipacm_header_publish(struct ipa *ipa)
 {
 	struct ipa_ipacm_headers *headers = ipa->ipacm_headers;
@@ -146,7 +187,7 @@ static int ipa_ipacm_header_publish(struct ipa *ipa)
 	next = headers->banks + bank;
 	memset(next, 0, IPA_IPACM_HDR_BANK_SIZE);
 	xa_for_each(&headers->records, handle, record)
-		if (!record->deleted || record->references)
+		if (ipa_ipacm_header_live(record))
 			memcpy(next + record->word * sizeof(u32), record->header.data,
 			       record->header.length);
 	dma_wmb();
@@ -164,9 +205,12 @@ static int ipa_ipacm_header_publish(struct ipa *ipa)
 	}
 
 	headers->active ^= 1;
-	xa_for_each(&headers->records, handle, record)
-		if (record->deleted && !record->references)
+	xa_for_each(&headers->records, handle, record) {
+		if (ipa_ipacm_header_live(record))
+			record->published = true;
+		else
 			ipa_ipacm_header_erase(headers, handle);
+	}
 	return 0;
 }
 
@@ -294,18 +338,54 @@ static int ipa_ipacm_del_headers(struct ipa *ipa, void __user *arg)
 	return ret;
 }
 
+static int ipa_ipacm_header_import_rmnet(struct ipa *ipa,
+					struct ipa_ipacm_header_handle *query)
+{
+	struct ipa_ipacm_header header = {};
+	struct ipa_ipacm_header_add add = {};
+	int ret;
+
+	ret = ipa_ipacm_rmnet_header(ipa, query->name, &header);
+	if (ret)
+		return ret;
+	ret = ipa_ipacm_header_init(ipa);
+	if (ret)
+		return ret;
+	if (ipa->ipacm_headers->faulted)
+		return -EIO;
+	strscpy(add.name, header.name);
+	memcpy(add.data, header.data, header.length);
+	add.length = header.length;
+	add.type = header.type;
+	ret = ipa_ipacm_header_insert(ipa->ipacm_headers, &add);
+	if (ret)
+		return ret;
+	ret = ipa_ipacm_header_publish(ipa);
+	if (ret) {
+		ipa_ipacm_header_erase(ipa->ipacm_headers, add.handle);
+		return ret;
+	}
+	query->handle = add.handle;
+	return 0;
+}
+
 static int ipa_ipacm_get_header(struct ipa *ipa, void __user *arg)
 {
 	struct ipa_ipacm_header_handle query = {};
 	struct ipa_ipacm_hdr_record *record;
+	int ret;
 
 	if (copy_from_user(query.name, arg, sizeof(query.name)))
 		return -EFAULT;
 	if (!memchr(query.name, '\0', sizeof(query.name)))
 		return -EINVAL;
 	record = ipa_ipacm_header_named(ipa->ipacm_headers, query.name, &query.handle);
-	if (!record)
-		return -ENOENT;
+	if (!record) {
+		ret = ipa_ipacm_header_import_rmnet(ipa, &query);
+		if (ret)
+			return ret;
+		record = xa_load(&ipa->ipacm_headers->records, query.handle);
+	}
 	if (record->references == U32_MAX)
 		return -EOVERFLOW;
 	if (copy_to_user(arg, &query, sizeof(query)))
