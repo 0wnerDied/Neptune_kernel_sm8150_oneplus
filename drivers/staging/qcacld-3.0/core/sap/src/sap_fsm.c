@@ -893,7 +893,6 @@ QDF_STATUS sap_channel_sel(struct sap_context *sap_context)
 	uint32_t *freq_list = NULL;
 	uint8_t num_of_channels = 0;
 	mac_handle_t mac_handle;
-	uint32_t con_ch_freq;
 	uint8_t vdev_id;
 	uint32_t scan_id;
 
@@ -914,6 +913,7 @@ QDF_STATUS sap_channel_sel(struct sap_context *sap_context)
 	if (sap_context->chan_freq)
 		return sap_validate_chan(sap_context, true, false);
 
+#ifdef FEATURE_WLAN_STA_AP_MODE_DFS_DISABLE
 	if (policy_mgr_concurrent_beaconing_sessions_running(mac_ctx->psoc) ||
 	    ((sap_context->cc_switch_mode ==
 	      QDF_MCC_TO_SCC_SWITCH_FORCE_PREFERRED_WITHOUT_DISCONNECTION) &&
@@ -922,12 +922,9 @@ QDF_STATUS sap_channel_sel(struct sap_context *sap_context)
 	     policy_mgr_mode_specific_connection_count(mac_ctx->psoc,
 						       PM_P2P_GO_MODE,
 						       NULL)))) {
-		con_ch_freq = sme_get_beaconing_concurrent_operation_channel(
-					mac_handle, sap_context->sessionId);
-#ifdef FEATURE_WLAN_STA_AP_MODE_DFS_DISABLE
-		if (con_ch_freq)
+		if (sme_get_beaconing_concurrent_operation_channel(
+					mac_handle, sap_context->sessionId))
 			sap_context->dfs_ch_disable = true;
-#endif
 	}
 
 	if ((policy_mgr_get_concurrency_mode(mac_ctx->psoc) ==
@@ -936,10 +933,9 @@ QDF_STATUS sap_channel_sel(struct sap_context *sap_context)
 		QDF_MCC_TO_SCC_SWITCH_FORCE_PREFERRED_WITHOUT_DISCONNECTION) &&
 		(policy_mgr_get_concurrency_mode(mac_ctx->psoc) ==
 		(QDF_STA_MASK | QDF_P2P_GO_MASK)))) {
-#ifdef FEATURE_WLAN_STA_AP_MODE_DFS_DISABLE
 		sap_context->dfs_ch_disable = true;
-#endif
 	}
+#endif
 #ifdef FEATURE_WLAN_AP_AP_ACS_OPTIMIZE
 	QDF_TRACE(QDF_MODULE_ID_SAP, QDF_TRACE_LEVEL_INFO_HIGH,
 		  FL("%s skip_acs_status = %d "), __func__,

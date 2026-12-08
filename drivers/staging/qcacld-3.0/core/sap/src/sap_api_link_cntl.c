@@ -723,7 +723,7 @@ wlansap_roam_process_dfs_radar_found(struct mac_context *mac_ctx,
 		}
 
 		sap_event.event = eSAP_DFS_CHANNEL_CAC_RADAR_FOUND;
-		sap_event.params = 0;
+		sap_event.params = NULL;
 		sap_event.u1 = 0;
 		sap_event.u2 = 0;
 		qdf_status = sap_fsm(sap_ctx, &sap_event);
@@ -741,7 +741,7 @@ wlansap_roam_process_dfs_radar_found(struct mac_context *mac_ctx,
 		 * request to SME-->PE for sending CSA IE
 		 */
 		sap_event.event = eSAP_DFS_CHNL_SWITCH_ANNOUNCEMENT_START;
-		sap_event.params = 0;
+		sap_event.params = NULL;
 		sap_event.u1 = 0;
 		sap_event.u2 = 0;
 		qdf_status = sap_fsm(sap_ctx, &sap_event);
