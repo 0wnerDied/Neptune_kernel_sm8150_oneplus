@@ -10,6 +10,7 @@
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/property.h>
 #include <linux/unaligned.h>
 
 #include <linux/power/bq27xxx_battery.h>
@@ -153,27 +154,47 @@ static void bq27xxx_battery_i2c_devm_ida_free(void *data)
 	ida_free(&battery_id, num);
 }
 
-static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
+static const char *bq27xxx_battery_i2c_name(struct device *dev, const char *model)
 {
-	const struct i2c_device_id *id = i2c_client_get_device_id(client);
-	struct bq27xxx_device_info *di;
+	const char *name;
 	int ret;
-	char *name;
 	long num;
+
+	if (device_property_present(dev, "label")) {
+		ret = device_property_read_string(dev, "label", &name);
+		if (ret)
+			return ERR_PTR(ret);
+		if (!name[0] || strchr(name, '/'))
+			return ERR_PTR(-EINVAL);
+
+		name = devm_kstrdup(dev, name, GFP_KERNEL);
+		return name ?: ERR_PTR(-ENOMEM);
+	}
 
 	/* Get new ID for the new battery device */
 	num = ida_alloc(&battery_id, GFP_KERNEL);
 	if (num < 0)
-		return num;
-	ret = devm_add_action_or_reset(&client->dev,
+		return ERR_PTR(num);
+	ret = devm_add_action_or_reset(dev,
 				       bq27xxx_battery_i2c_devm_ida_free,
 				       (void *)num);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 
-	name = devm_kasprintf(&client->dev, GFP_KERNEL, "%s-%ld", id->name, num);
-	if (!name)
-		return -ENOMEM;
+	name = devm_kasprintf(dev, GFP_KERNEL, "%s-%ld", model, num);
+	return name ?: ERR_PTR(-ENOMEM);
+}
+
+static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
+{
+	const struct i2c_device_id *id = i2c_client_get_device_id(client);
+	struct bq27xxx_device_info *di;
+	const char *name;
+	int ret;
+
+	name = bq27xxx_battery_i2c_name(&client->dev, id->name);
+	if (IS_ERR(name))
+		return dev_err_probe(&client->dev, PTR_ERR(name), "Failed to name battery\n");
 
 	di = devm_kzalloc(&client->dev, sizeof(*di), GFP_KERNEL);
 	if (!di)
@@ -293,7 +314,7 @@ static const struct of_device_id bq27xxx_battery_i2c_of_match_table[] = {
 	{ .compatible = "ti,bq28z610" },
 	{ .compatible = "ti,bq34z100" },
 	{ .compatible = "ti,bq78z100" },
-	{},
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, bq27xxx_battery_i2c_of_match_table);
 #endif
