@@ -1318,9 +1318,11 @@ static void venc_buf_cleanup(struct vb2_buffer *vb)
 	struct venus_buffer *buf = to_venus_buffer(vbuf);
 
 	mutex_lock(&inst->lock);
-	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		guard(spinlock)(&inst->registeredbufs_lock);
 		if (!list_empty(&inst->registeredbufs))
 			list_del_init(&buf->reg_list);
+	}
 	mutex_unlock(&inst->lock);
 
 	inst->buf_count--;
@@ -1599,6 +1601,7 @@ static int venc_open(struct file *file)
 
 	INIT_LIST_HEAD(&inst->dpbbufs);
 	INIT_LIST_HEAD(&inst->registeredbufs);
+	spin_lock_init(&inst->registeredbufs_lock);
 	INIT_LIST_HEAD(&inst->internalbufs);
 	INIT_LIST_HEAD(&inst->list);
 	mutex_init(&inst->lock);

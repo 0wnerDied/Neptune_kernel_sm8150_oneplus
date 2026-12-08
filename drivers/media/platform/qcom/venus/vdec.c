@@ -1494,9 +1494,11 @@ static void vdec_buf_cleanup(struct vb2_buffer *vb)
 	struct venus_buffer *buf = to_venus_buffer(vbuf);
 
 	mutex_lock(&inst->lock);
-	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
-		if (!list_empty(&inst->registeredbufs))
-			list_del_init(&buf->reg_list);
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		guard(spinlock)(&inst->registeredbufs_lock);
+		list_del_init(&buf->reg_list);
+		list_del_init(&buf->ref_list);
+	}
 	mutex_unlock(&inst->lock);
 
 	inst->buf_count--;
@@ -1794,20 +1796,7 @@ static void vdec_event_notify(struct venus_inst *inst, u32 event,
 			vdec_event_change(inst, data, false);
 			break;
 		case HFI_EVENT_RELEASE_BUFFER_REFERENCE:
-			if (core->msm_vidc) {
-				struct vb2_v4l2_buffer *vbuf;
-
-				vbuf = venus_helper_find_buf(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
-							    data->tag);
-				if (vbuf) {
-					const struct vb2_plane *p = &vbuf->vb2_buf.planes[0];
-					u32 payload[] = { p->m.fd, p->data_offset, data->tag };
-
-					venus_msm_event(inst, VIDC_MSM_EVENT_RELEASE_BUFFER,
-							payload, sizeof(payload));
-				}
-			}
-			venus_helper_release_buf_ref(inst, data->tag);
+			venus_helper_release_buf_ref(inst, data->tag, data->packet_buffer);
 			break;
 		default:
 			break;
@@ -1919,6 +1908,7 @@ static int vdec_open(struct file *file)
 
 	INIT_LIST_HEAD(&inst->dpbbufs);
 	INIT_LIST_HEAD(&inst->registeredbufs);
+	spin_lock_init(&inst->registeredbufs_lock);
 	INIT_LIST_HEAD(&inst->internalbufs);
 	INIT_LIST_HEAD(&inst->list);
 	mutex_init(&inst->lock);

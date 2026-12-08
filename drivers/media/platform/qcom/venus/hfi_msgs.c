@@ -184,6 +184,9 @@ static void event_release_buffer_ref(struct venus_core *core,
 	struct hfi_event_data event = {0};
 	struct hfi_msg_event_release_buffer_ref_pkt *data;
 
+	if (pkt->shdr.hdr.size < sizeof(*pkt) + sizeof(*data))
+		return;
+
 	data = (struct hfi_msg_event_release_buffer_ref_pkt *)
 		pkt->ext_event_data;
 

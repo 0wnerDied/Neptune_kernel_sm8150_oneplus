@@ -10,6 +10,7 @@
 #include <linux/bitops.h>
 #include <linux/dma-mapping.h>
 #include <linux/list.h>
+#include <linux/spinlock.h>
 #include <media/videobuf2-v4l2.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -434,6 +435,7 @@ enum venus_inst_modes {
  * @dpbbufs:	a list of decoded picture buffers
  * @internalbufs:	a list of internal bufferes
  * @registeredbufs:	a list of registered capture bufferes
+ * @registeredbufs_lock:	protects buffer registration and reference release
  * @delayed_process:	a list of delayed buffers
  * @delayed_process_work:	a work_struct for process delayed buffers
  * @nonblock:		nonblocking flag
@@ -505,6 +507,7 @@ struct venus_inst {
 	struct list_head dpbbufs;
 	struct list_head internalbufs;
 	struct list_head registeredbufs;
+	spinlock_t registeredbufs_lock;
 	struct list_head delayed_process;
 	struct work_struct delayed_process_work;
 	bool nonblock;
