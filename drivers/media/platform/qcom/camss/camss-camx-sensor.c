@@ -305,7 +305,6 @@ static int camx_sensor_query(struct camss_camx_sensor *sensor, void __user *arg,
 		.actuator_slot_id = U32_MAX,
 		.eeprom_slot_id = U32_MAX,
 		.ois_slot_id = U32_MAX,
-		.flash_slot_id = U32_MAX,
 		.csiphy_slot_id = sensor->type->phy,
 		.ir_led_slot_id = U32_MAX,
 	};
@@ -316,6 +315,7 @@ static int camx_sensor_query(struct camss_camx_sensor *sensor, void __user *arg,
 		return -ENODEV;
 
 	caps.pos_roll = v4l2_ctrl_g_ctrl(rotation);
+	caps.flash_slot_id = camss_camx_flash_sensor_slot(sensor->camx, caps.slot_info);
 
 	return copy_to_user(arg, &caps, sizeof(caps)) ? -EFAULT : 0;
 }
