@@ -396,5 +396,7 @@ int vfe_enable_output_v2(struct vfe_line *line);
  */
 int vfe_queue_buffer_v2(struct camss_video *vid,
 			struct camss_buffer *buf);
+void vfe_queue_camx_frame(struct vfe_device *vfe,
+			 struct camss_buffer * const buffers[VFE_LINE_NUM_MAX], unsigned long paths);
 
 #endif /* QC_MSM_CAMSS_VFE_H */

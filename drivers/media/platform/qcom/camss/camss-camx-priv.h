@@ -12,6 +12,7 @@
 #include <media/v4l2-async.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-fh.h>
+#include <uapi/linux/qcom-cam-isp.h>
 
 #include "camss-camx.h"
 #include "camss.h"
@@ -32,7 +33,9 @@ struct pid;
 
 #define CAMX_CMD_BUF_I2C	7
 #define CAMX_IFE_MAX_AUX_PORTS	(3 + VFE_175_STATS_COUNT)
-#define CAMX_IFE_MAX_OUTPUTS	(1 + CAMX_IFE_MAX_AUX_PORTS)
+#define CAMX_IFE_CAMIF_OUTPUTS	(1 + CAMX_IFE_MAX_AUX_PORTS)
+#define CAMX_IFE_RDI_OUTPUT(n)	(CAMX_IFE_CAMIF_OUTPUTS + (n))
+#define CAMX_IFE_MAX_OUTPUTS	CAMX_IFE_RDI_OUTPUT(VFE_LINE_PIX)
 #define CAMX_IO_MAX_PLANES	3
 #define CAMX_IO_OUTPUT		2
 
@@ -94,6 +97,16 @@ struct camx_ife_sof {
 
 #define CAMX_FULL_IFES	2
 
+struct camx_ife_rdi {
+	struct cam_isp_out_port_info out;
+	struct csid_rdi_filter filter;
+};
+
+struct camx_ife_line_format {
+	struct v4l2_mbus_framefmt pad[MSM_VFE_PADS_NUM];
+	struct v4l2_format video;
+};
+
 struct camss_camx_ife {
 	struct camss_camx *camx;
 	struct camss *camss;
@@ -102,16 +115,17 @@ struct camss_camx_ife {
 	struct v4l2_subdev *sensor;
 	struct cam_isp_out_port_info out;
 	struct cam_isp_out_port_info aux[CAMX_IFE_MAX_AUX_PORTS];
+	struct camx_ife_rdi rdi[VFE_LINE_PIX];
+	unsigned long paths;
 	u8 num_aux;
 	u8 downscale_mask;
 	u16 stats_mask;
 	bool face_detection;
 	struct vfe_175_ubwc_config ubwc;
-	struct media_link *added_links[2];
+	struct media_link *added_links[1 + VFE_LINE_NUM_MAX];
 	struct v4l2_mbus_framefmt old_phy_fmt[MSM_CSIPHY_PADS_NUM];
 	struct v4l2_mbus_framefmt old_csid_fmt[MSM_CSID_PADS_NUM];
-	struct v4l2_mbus_framefmt old_vfe_fmt[MSM_VFE_PADS_NUM];
-	struct v4l2_format old_video_fmt;
+	struct camx_ife_line_format old_line_fmt[VFE_LINE_NUM_MAX];
 	struct file *lease;
 	struct camx_ife_frame *init_frame;
 	struct camx_ife_iq *init_iq;
