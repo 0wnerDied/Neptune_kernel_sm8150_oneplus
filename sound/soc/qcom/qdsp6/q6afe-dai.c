@@ -7,15 +7,19 @@
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/device.h>
+#include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/unaligned.h>
+#include <sound/control.h>
 #include <sound/pcm.h>
 #include <sound/soc.h>
 #include <sound/pcm_params.h>
 #include "q6dsp-lpass-ports.h"
 #include "q6dsp-common.h"
 #include "q6afe.h"
+#include "q6afe-a2dp.h"
 #include "q6asm.h"
 #include "q6elliptic.h"
 #include "q6voice.h"
@@ -37,6 +41,246 @@ struct q6afe_dai_data {
 	struct q6afe_port_config port_config[AFE_PORT_MAX];
 	bool is_port_started[AFE_PORT_MAX];
 	struct q6afe_dai_priv_data priv[AFE_PORT_MAX];
+	struct mutex bt_lock; /* Serializes SLIM7 configuration and port state. */
+	struct q6afe_a2dp_config bt_rx;
+	struct q6afe_a2dp_config bt_tx;
+	enum q6afe_a2dp_format bt_rx_active;
+};
+
+static bool q6afe_is_guacamole_bt(const struct snd_soc_dai *dai)
+{
+	return (dai->id == SLIMBUS_7_RX || dai->id == SLIMBUS_7_TX) &&
+	       of_machine_is_compatible("oneplus,guacamole");
+}
+
+static int q6afe_a2dp_encoder_size(enum q6afe_a2dp_format format)
+{
+	const union q6afe_a2dp_encoder *encoder;
+
+	switch (format) {
+	case Q6AFE_A2DP_PCM:
+		return 0;
+	case Q6AFE_A2DP_SBC:
+		return sizeof(encoder->sbc);
+	case Q6AFE_A2DP_AAC:
+		return sizeof(encoder->aac);
+	case Q6AFE_A2DP_APTX:
+		return sizeof(encoder->aptx);
+	case Q6AFE_A2DP_APTX_HD:
+		return sizeof(encoder->aptx_hd);
+	case Q6AFE_A2DP_APTX_ADAPTIVE:
+		return sizeof(encoder->aptx_adaptive);
+	case Q6AFE_A2DP_CELT:
+		return sizeof(encoder->celt);
+	case Q6AFE_A2DP_LDAC:
+		return sizeof(encoder->ldac);
+	default:
+		return -EINVAL;
+	}
+}
+
+static int q6afe_a2dp_control_info(struct snd_kcontrol *control, struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_BYTES;
+	info->count = control->private_value;
+	return 0;
+}
+
+static int q6afe_a2dp_config_get(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_dai *dai = snd_kcontrol_chip(control);
+	struct q6afe_dai_data *data = dev_get_drvdata(dai->dev);
+	u8 *bytes = value->value.bytes.data;
+
+	guard(mutex)(&data->bt_lock);
+	memset(bytes, 0, control->private_value);
+	if (dai->id == SLIMBUS_7_RX) {
+		int size = q6afe_a2dp_encoder_size(data->bt_rx.format);
+
+		if (size < 0)
+			return size;
+		put_unaligned_le32(data->bt_rx.format, bytes);
+		memcpy(bytes + sizeof(__le32), &data->bt_rx.encoder, size);
+	} else {
+		put_unaligned_le32(data->bt_tx.format, bytes);
+		memcpy(bytes + sizeof(__le32), &data->bt_tx.feedback, sizeof(data->bt_tx.feedback));
+	}
+	return 0;
+}
+
+static int q6afe_a2dp_config_put(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_dai *dai = snd_kcontrol_chip(control);
+	struct q6afe_dai_data *data = dev_get_drvdata(dai->dev);
+	const u8 *bytes = value->value.bytes.data;
+	enum q6afe_a2dp_format format = get_unaligned_le32(bytes);
+	bool changed;
+
+	bytes += sizeof(__le32);
+	guard(mutex)(&data->bt_lock);
+	if (dai->id == SLIMBUS_7_RX) {
+		union q6afe_a2dp_encoder encoder = {};
+		const struct q6afe_a2dp_abr *abr = NULL;
+		int size = q6afe_a2dp_encoder_size(format);
+
+		if (size < 0)
+			return size;
+		memcpy(&encoder, bytes, size);
+		switch (format) {
+		case Q6AFE_A2DP_LDAC:
+			if (encoder.ldac.abr.enabled)
+				abr = &encoder.ldac.abr;
+			break;
+		case Q6AFE_A2DP_APTX_ADAPTIVE:
+			abr = &encoder.aptx_adaptive.abr;
+			break;
+		default:
+			break;
+		}
+		if (abr && le32_to_cpu(abr->levels) > ARRAY_SIZE(abr->bitrate_map))
+			return -EINVAL;
+		changed = data->bt_rx.format != format ||
+			  memcmp(&data->bt_rx.encoder, &encoder, sizeof(encoder));
+		data->bt_rx.format = format;
+		memcpy(&data->bt_rx.encoder, &encoder, sizeof(encoder));
+	} else {
+		struct q6afe_a2dp_imc feedback = {};
+
+		if (format != Q6AFE_A2DP_PCM && format != Q6AFE_A2DP_LDAC_FEEDBACK &&
+		    format != Q6AFE_A2DP_APTX_ADAPTIVE)
+			return -EINVAL;
+		if (format != Q6AFE_A2DP_PCM)
+			memcpy(&feedback, bytes, sizeof(feedback));
+		changed = data->bt_tx.format != format ||
+			  memcmp(&data->bt_tx.feedback, &feedback, sizeof(feedback));
+		data->bt_tx.format = format;
+		data->bt_tx.feedback = feedback;
+	}
+	return changed;
+}
+
+enum q6afe_a2dp_control {
+	Q6AFE_A2DP_CHANNELS,
+	Q6AFE_A2DP_WIDTH,
+	Q6AFE_A2DP_TWS_MODE,
+};
+
+static const char * const q6afe_a2dp_channel_names[] = { "Zero", "One", "Two" };
+static const char * const q6afe_a2dp_width_names[] = { "S16_LE", "S24_LE", "S32_LE" };
+static SOC_ENUM_SINGLE_DECL(q6afe_a2dp_channels, SND_SOC_NOPM,
+			    Q6AFE_A2DP_CHANNELS, q6afe_a2dp_channel_names);
+static SOC_ENUM_SINGLE_DECL(q6afe_a2dp_width, SND_SOC_NOPM,
+			    Q6AFE_A2DP_WIDTH, q6afe_a2dp_width_names);
+static SOC_ENUM_SINGLE_DECL(q6afe_a2dp_tws_mode, SND_SOC_NOPM,
+			    Q6AFE_A2DP_TWS_MODE, q6afe_a2dp_channel_names);
+
+static int q6afe_a2dp_enum_get(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_dai *dai = snd_kcontrol_chip(control);
+	struct q6afe_dai_data *data = dev_get_drvdata(dai->dev);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	unsigned int item;
+
+	guard(mutex)(&data->bt_lock);
+	switch (e->shift_l) {
+	case Q6AFE_A2DP_CHANNELS:
+		item = data->bt_rx.channels;
+		break;
+	case Q6AFE_A2DP_WIDTH:
+		item = (data->bt_rx.bit_width - 16) / 8;
+		break;
+	default:
+		item = data->bt_rx.channel_mode;
+		break;
+	}
+	value->value.enumerated.item[0] = item;
+	return 0;
+}
+
+static int q6afe_a2dp_enum_put(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_dai *dai = snd_kcontrol_chip(control);
+	struct q6afe_dai_data *data = dev_get_drvdata(dai->dev);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	unsigned int item = value->value.enumerated.item[0];
+	u8 *field;
+	int ret;
+
+	if (item >= e->items)
+		return -EINVAL;
+
+	guard(mutex)(&data->bt_lock);
+	switch (e->shift_l) {
+	case Q6AFE_A2DP_CHANNELS:
+		field = &data->bt_rx.channels;
+		break;
+	case Q6AFE_A2DP_WIDTH:
+		item = 16 + item * 8;
+		field = &data->bt_rx.bit_width;
+		break;
+	default:
+		field = &data->bt_rx.channel_mode;
+		if (*field != item && data->bt_rx_active == Q6AFE_A2DP_APTX) {
+			ret = q6afe_a2dp_set_tws_mode(data->port[dai->id], item);
+			if (ret)
+				return ret;
+		}
+		break;
+	}
+	if (*field == item)
+		return 0;
+	*field = item;
+	return 1;
+}
+
+static int q6afe_a2dp_scrambler_get(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_dai *dai = snd_kcontrol_chip(control);
+	struct q6afe_dai_data *data = dev_get_drvdata(dai->dev);
+
+	guard(mutex)(&data->bt_lock);
+	value->value.integer.value[0] = data->bt_rx.scrambler;
+	return 0;
+}
+
+static int q6afe_a2dp_scrambler_put(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_dai *dai = snd_kcontrol_chip(control);
+	struct q6afe_dai_data *data = dev_get_drvdata(dai->dev);
+	bool enable = value->value.integer.value[0];
+	bool changed;
+
+	guard(mutex)(&data->bt_lock);
+	changed = data->bt_rx.scrambler != enable;
+	data->bt_rx.scrambler = enable;
+	return changed;
+}
+
+static const struct snd_kcontrol_new q6afe_a2dp_rx_controls[] = {
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_PCM,
+		.name = "SLIM_7_RX Encoder Config",
+		.info = q6afe_a2dp_control_info,
+		.get = q6afe_a2dp_config_get,
+		.put = q6afe_a2dp_config_put,
+		.private_value = 3 * sizeof(__le32) + sizeof(union q6afe_a2dp_encoder),
+	},
+	SOC_ENUM_EXT("AFE Input Channels", q6afe_a2dp_channels,
+		     q6afe_a2dp_enum_get, q6afe_a2dp_enum_put),
+	SOC_ENUM_EXT("AFE Input Bit Format", q6afe_a2dp_width,
+		     q6afe_a2dp_enum_get, q6afe_a2dp_enum_put),
+	SOC_SINGLE_BOOL_EXT("AFE Scrambler Mode", 0, q6afe_a2dp_scrambler_get, q6afe_a2dp_scrambler_put),
+	SOC_ENUM_EXT("TWS Channel Mode", q6afe_a2dp_tws_mode,
+		     q6afe_a2dp_enum_get, q6afe_a2dp_enum_put),
+};
+
+static const struct snd_kcontrol_new q6afe_a2dp_tx_control = {
+	.iface = SNDRV_CTL_ELEM_IFACE_PCM,
+	.name = "SLIM_7_TX Decoder Config",
+	.info = q6afe_a2dp_control_info,
+	.get = q6afe_a2dp_config_get,
+	.put = q6afe_a2dp_config_put,
+	.private_value = sizeof(__le32) + sizeof(struct q6afe_a2dp_imc) + 12,
 };
 
 static int q6slim_hw_params(struct snd_pcm_substream *substream,
@@ -386,21 +630,61 @@ static int q6dma_hw_params(struct snd_pcm_substream *substream,
 
 	return 0;
 }
-static void q6afe_dai_shutdown(struct snd_pcm_substream *substream,
-				struct snd_soc_dai *dai)
+static int q6afe_dai_stop(struct snd_soc_dai *dai)
 {
 	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
 	int rc;
 
 	if (!dai_data->is_port_started[dai->id])
-		return;
+		return 0;
 
 	rc = q6afe_port_stop(dai_data->port[dai->id]);
 	if (rc < 0)
-		dev_err(dai->dev, "fail to close AFE port (%d)\n", rc);
+		return rc;
 
 	dai_data->is_port_started[dai->id] = false;
+	if (dai->id == SLIMBUS_7_RX)
+		dai_data->bt_rx_active = Q6AFE_A2DP_PCM;
+	return 0;
+}
 
+static void q6afe_dai_shutdown(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
+{
+	struct q6afe_dai_data *data = dev_get_drvdata(dai->dev);
+	int ret;
+
+	if (q6afe_is_guacamole_bt(dai)) {
+		guard(mutex)(&data->bt_lock);
+		ret = q6afe_dai_stop(dai);
+	} else {
+		ret = q6afe_dai_stop(dai);
+	}
+	if (ret)
+		dev_err(dai->dev, "fail to close AFE port (%d)\n", ret);
+}
+
+static int q6afe_bt_dai_prepare(struct snd_soc_dai *dai)
+{
+	struct q6afe_dai_data *data = dev_get_drvdata(dai->dev);
+	struct q6afe_port *port = data->port[dai->id];
+	bool playback = dai->id == SLIMBUS_7_RX;
+	const struct q6afe_a2dp_config *config = playback ? &data->bt_rx : &data->bt_tx;
+	int ret;
+
+	guard(mutex)(&data->bt_lock);
+	ret = q6afe_dai_stop(dai);
+	if (ret)
+		return ret;
+
+	q6afe_slim_port_prepare(port, &data->port_config[dai->id].slim);
+	ret = q6afe_port_start(port, config->format != Q6AFE_A2DP_PCM ? config : NULL);
+	if (ret)
+		return ret;
+
+	data->is_port_started[dai->id] = true;
+	if (playback)
+		data->bt_rx_active = config->format;
+	return 0;
 }
 
 static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
@@ -412,16 +696,12 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 	u32 receiver_mohms, speaker_mohms;
 	int rc;
 
-	if (dai_data->is_port_started[dai->id]) {
-		/* stop the port and restart with new port config */
-		rc = q6afe_port_stop(port);
-		if (rc < 0) {
-			dev_err(dai->dev, "fail to close AFE port (%d)\n", rc);
-			return rc;
-		}
-		dai_data->is_port_started[dai->id] = false;
-	}
+	if (q6afe_is_guacamole_bt(dai))
+		return q6afe_bt_dai_prepare(dai);
 
+	rc = q6afe_dai_stop(dai);
+	if (rc)
+		return rc;
 	switch (dai->id) {
 	case HDMI_RX:
 	case DISPLAY_PORT_RX:
@@ -500,7 +780,7 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 				return rc;
 		}
 	}
-	rc = q6afe_port_start(port);
+	rc = q6afe_port_start(port, NULL);
 	if (rc < 0) {
 		dev_err(dai->dev, "fail to start AFE port %x\n", dai->id);
 		return rc;
@@ -763,6 +1043,7 @@ static int msm_dai_q6_dai_probe(struct snd_soc_dai *dai)
 {
 	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
 	struct q6afe_port *port;
+	int ret = 0;
 
 	port = q6afe_port_get_from_id(dai->dev, dai->id);
 	if (IS_ERR(port)) {
@@ -771,7 +1052,18 @@ static int msm_dai_q6_dai_probe(struct snd_soc_dai *dai)
 	}
 	dai_data->port[dai->id] = port;
 
-	return 0;
+	if (q6afe_is_guacamole_bt(dai)) {
+		if (dai->id == SLIMBUS_7_RX)
+			ret = snd_soc_add_dai_controls(dai, q6afe_a2dp_rx_controls,
+						      ARRAY_SIZE(q6afe_a2dp_rx_controls));
+		else
+			ret = snd_soc_add_dai_controls(dai, &q6afe_a2dp_tx_control, 1);
+	}
+	if (ret) {
+		q6afe_port_put(port);
+		dai_data->port[dai->id] = NULL;
+	}
+	return ret;
 }
 
 static int msm_dai_q6_dai_remove(struct snd_soc_dai *dai)
@@ -1243,6 +1535,9 @@ static int q6afe_dai_dev_probe(struct platform_device *pdev)
 	dai_data = devm_kzalloc(dev, sizeof(*dai_data), GFP_KERNEL);
 	if (!dai_data)
 		return -ENOMEM;
+
+	mutex_init(&dai_data->bt_lock);
+	dai_data->bt_rx.bit_width = 16;
 
 	dev_set_drvdata(dev, dai_data);
 	of_q6afe_parse_dai_data(dev, dai_data);
