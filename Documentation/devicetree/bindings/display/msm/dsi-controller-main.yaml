@@ -185,6 +185,12 @@ properties:
                 items:
                   enum: [ 0, 1, 2, 3 ]
 
+              link-frequencies:
+                maxItems: 1
+                description:
+                  Fixed D-PHY clock lane frequency in Hz for a standalone
+                  command mode link. The lane bit rate is twice this value.
+
               qcom,te-source:
                 $ref: /schemas/types.yaml#/definitions/string
                 description:
