@@ -11365,6 +11365,8 @@ csr_roam_chk_lnk_set_ctx_rsp(struct mac_context *mac_ctx, tSirSmeRsp *msg_ptr)
 				qdf_copy_macaddr(&msg->mac_addr,
 					&session->connectedProfile.bssid);
 				status = umac_send_mb_message_to_mac(msg);
+				if (QDF_IS_STATUS_ERROR(status))
+					sme_err("Failed to post OBSS scan: %d", status);
 			}
 			result = eCSR_ROAM_RESULT_AUTHENTICATED;
 		} else {
