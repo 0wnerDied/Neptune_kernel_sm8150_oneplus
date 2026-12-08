@@ -14,6 +14,7 @@
 #include <linux/kernel.h>
 #include <linux/extcon.h>
 #include <linux/interconnect.h>
+#include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/phy/phy.h>
@@ -700,11 +701,18 @@ static int dwc3_qcom_clk_init(struct dwc3_qcom *qcom, int count)
 	return 0;
 }
 
+static const struct of_dev_auxdata guacamole_dwc3_auxdata[] = {
+	OF_DEV_AUXDATA("snps,dwc3", 0xa600000, "a600000.dwc3", NULL),
+	{},
+};
+
 static int dwc3_qcom_of_register_core(struct platform_device *pdev)
 {
 	struct dwc3_qcom	*qcom = platform_get_drvdata(pdev);
 	struct device_node	*np = pdev->dev.of_node;
 	struct device		*dev = &pdev->dev;
+	const struct of_dev_auxdata *auxdata = NULL;
+	struct resource		res;
 	int			ret;
 
 	struct device_node *dwc3_np __free(device_node) = of_get_compatible_child(np,
@@ -714,7 +722,12 @@ static int dwc3_qcom_of_register_core(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
-	ret = of_platform_populate(np, NULL, NULL, dev);
+	/* The Guacamole Android USB HAL selects the controller by name. */
+	if (of_machine_is_compatible("oneplus,guacamole") &&
+	    !of_address_to_resource(dwc3_np, 0, &res))
+		auxdata = guacamole_dwc3_auxdata;
+
+	ret = of_platform_populate(np, NULL, auxdata, dev);
 	if (ret) {
 		dev_err(dev, "failed to register dwc3 core - %d\n", ret);
 		return ret;
@@ -915,7 +928,7 @@ static const struct dev_pm_ops dwc3_qcom_dev_pm_ops = {
 
 static const struct of_device_id dwc3_qcom_of_match[] = {
 	{ .compatible = "qcom,dwc3" },
-	{ }
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, dwc3_qcom_of_match);
 
