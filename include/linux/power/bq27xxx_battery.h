@@ -80,8 +80,16 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di);
 void bq27xxx_battery_teardown(struct bq27xxx_device_info *di);
 int bq27541_read_remaining_charge(struct power_supply *psy,
 				  union power_supply_propval *val);
+
+enum bq27541_bus_release {
+	BQ27541_BUS_RETURN,
+	BQ27541_BUS_KEEP_CACHED,
+};
+
 int bq27541_hold_bus(struct power_supply *psy, struct device *owner);
-void bq27541_release_bus(struct power_supply *psy, struct device *owner);
+int bq27541_refresh_bus(struct power_supply *psy, struct device *owner);
+void bq27541_release_bus(struct power_supply *psy, struct device *owner,
+			 enum bq27541_bus_release release);
 extern const struct dev_pm_ops bq27xxx_battery_battery_pm_ops;
 
 #endif
