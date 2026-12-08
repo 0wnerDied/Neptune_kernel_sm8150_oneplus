@@ -5061,7 +5061,12 @@ static int camss_parse_ports(struct camss *camss)
 	int ret;
 
 	fwnode_graph_for_each_endpoint(fwnode, ep) {
+		struct fwnode_handle *remote __free(fwnode_handle) =
+			fwnode_graph_get_remote_port_parent(ep);
 		struct camss_async_subdev *csd;
+
+		if (remote && !fwnode_device_is_available(remote))
+			continue;
 
 		csd = v4l2_async_nf_add_fwnode_remote(&camss->notifier, ep,
 						      typeof(*csd));
