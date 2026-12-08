@@ -89,6 +89,21 @@
 	status = "okay";
 };
 
+&i2c4 {
+	clock-frequency = <100000>;
+	status = "okay";
+
+	amplifier@34 {
+		compatible = "nxp,tfa9874";
+		reg = <0x34>;
+	};
+
+	amplifier@35 {
+		compatible = "nxp,tfa9874";
+		reg = <0x35>;
+	};
+};
+
 &i2c8 {
 	clock-frequency = <100000>;
 	status = "okay";
