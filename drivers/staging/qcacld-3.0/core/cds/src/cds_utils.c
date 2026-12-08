@@ -46,6 +46,7 @@
 #include <linux/scatterlist.h>
 #include <linux/completion.h>
 #include <linux/ieee80211.h>
+#include <linux/unaligned.h>
 #include <crypto/hash.h>
 #include <crypto/aes-cbc-macs.h>
 
@@ -56,9 +57,7 @@
  * Preprocessor Definitions and Constants
  * -------------------------------------------------------------------------*/
 #define AAD_LEN 20
-#define CMAC_IPN_LEN 6
 #define CMAC_TLEN 8             /* CMAC TLen = 64 bits (8 octets) */
-#define GMAC_NONCE_LEN 12
 
 /*----------------------------------------------------------------------------
  * Type Declarations
@@ -104,24 +103,22 @@ uint8_t cds_get_mmie_size(void)
 	return sizeof(struct ieee80211_mmie);
 }
 
-/*--------------------------------------------------------------------------
-
-   \brief cds_increase_seq() - Increase the IPN aka Sequence number by one unit
-
-   The cds_increase_seq() function increases the IPN by one unit.
-
-   \param ipn - pointer to the IPN aka Sequence number [6 bytes]
-
-   --------------------------------------------------------------------------*/
-static void cds_increase_seq(uint8_t *ipn)
+static u64 cds_ipn_value(const u8 *ipn)
 {
-	uint64_t value = 0;
+	return get_unaligned_le32(ipn) |
+	       (u64)get_unaligned_le16(ipn + sizeof(u32)) << 32;
+}
 
-	if (ipn) {
-		value = (0xffffffffffff) & (*((uint64_t *) ipn));
-		value = value + 1;
-		qdf_mem_copy(ipn, &value, IEEE80211_MMIE_IPNLEN);
-	}
+static bool cds_advance_ipn(u8 *ipn)
+{
+	u64 next = cds_ipn_value(ipn) + 1;
+
+	if (next > GENMASK_ULL(47, 0))
+		return false;
+
+	put_unaligned_le32(lower_32_bits(next), ipn);
+	put_unaligned_le16(upper_32_bits(next), ipn + sizeof(u32));
+	return true;
 }
 
 /**
@@ -133,7 +130,8 @@ static void cds_increase_seq(uint8_t *ipn)
  * @efrm: End of the management frame
  * @frame_len: Total frame length including the MMIE
  *
- * Return: true when the MMIE was added or false for an invalid frame size.
+ * Return: true when the MMIE was added. False indicates an invalid frame
+ * size or exhaustion of the packet number.
  */
 bool cds_attach_mmie(u8 *igtk, u8 *ipn, u16 key_id, u8 *frm, u8 *efrm,
 		     u16 frame_len)
@@ -146,6 +144,11 @@ bool cds_attach_mmie(u8 *igtk, u8 *ipn, u16 key_id, u8 *frm, u8 *efrm,
 		cds_err("Invalid frame length");
 		return false;
 	}
+	if (!cds_advance_ipn(ipn)) {
+		cds_err("BIP packet number exhausted");
+		return false;
+	}
+
 	mmie = (struct ieee80211_mmie *)(efrm - sizeof(*mmie));
 
 	/* Copy Element id */
@@ -157,7 +160,6 @@ bool cds_attach_mmie(u8 *igtk, u8 *ipn, u16 key_id, u8 *frm, u8 *efrm,
 	/* Copy Key id */
 	mmie->key_id = key_id;
 
-	cds_increase_seq(ipn);
 	qdf_mem_copy(mmie->sequence_number, ipn, IEEE80211_MMIE_IPNLEN);
 	cds_cmac_calc_mic(igtk, wh, efrm, mic);
 
@@ -194,7 +196,7 @@ cds_is_mmie_valid(uint8_t *igtk, uint8_t *ipn, uint8_t *frm, uint8_t *efrm)
 
 	/* Validate IPN */
 	rx_ipn = mmie->sequence_number;
-	if (qdf_mem_cmp(rx_ipn, ipn, CMAC_IPN_LEN) <= 0) {
+	if (cds_ipn_value(rx_ipn) <= cds_ipn_value(ipn)) {
 		/* Replay error */
 		cds_err("Replay error mmie ipn %02X %02X %02X %02X %02X %02X"
 			  " drvr ipn %02X %02X %02X %02X %02X %02X",
@@ -223,7 +225,7 @@ cds_is_mmie_valid(uint8_t *igtk, uint8_t *ipn, uint8_t *frm, uint8_t *efrm)
 	}
 
 	/* Update IPN */
-	qdf_mem_copy(ipn, rx_ipn, CMAC_IPN_LEN);
+	qdf_mem_copy(ipn, rx_ipn, IEEE80211_MMIE_IPNLEN);
 
 	return true;
 }
@@ -263,15 +265,15 @@ bool cds_is_gmac_mmie_valid(uint8_t *igtk, uint8_t *ipn, uint8_t *frm,
 {
 	struct ieee80211_mmie_16 *mmie;
 	struct ieee80211_frame *wh;
-	uint8_t rx_ipn[6], aad[AAD_LEN];
+	const u8 *rx_ipn;
+	u8 aad[AAD_LEN];
 	uint8_t mic[IEEE80211_MMIE_GMAC_MICLEN] = {0};
 	uint16_t data_len;
-	uint8_t gmac_nonce[GMAC_NONCE_LEN];
 	uint8_t iv[AES_BLOCK_SIZE] = {0};
 	int ret;
 
 	/* Check if frame is invalid length */
-	if ((efrm < frm) || ((efrm - frm) < sizeof(*wh))) {
+	if (efrm < frm || efrm - frm < sizeof(*wh) + sizeof(*mmie)) {
 		cds_err("Invalid frame length");
 		return false;
 	}
@@ -287,8 +289,8 @@ bool cds_is_gmac_mmie_valid(uint8_t *igtk, uint8_t *ipn, uint8_t *frm,
 	}
 
 	/* Validate IPN */
-	ipn_swap(rx_ipn, mmie->sequence_number);
-	if (qdf_mem_cmp(rx_ipn, ipn, IEEE80211_MMIE_IPNLEN) <= 0) {
+	rx_ipn = mmie->sequence_number;
+	if (cds_ipn_value(rx_ipn) <= cds_ipn_value(ipn)) {
 		/* Replay error */
 		cds_debug("Replay error mmie ipn %02X %02X %02X %02X %02X %02X"
 			  " drvr ipn %02X %02X %02X %02X %02X %02X",
@@ -312,11 +314,9 @@ bool cds_is_gmac_mmie_valid(uint8_t *igtk, uint8_t *ipn, uint8_t *frm,
 
 	data_len = efrm - (uint8_t *) (wh + 1) - IEEE80211_MMIE_GMAC_MICLEN;
 
-	/* IV */
-	qdf_mem_copy(gmac_nonce, wh->i_addr2, QDF_MAC_ADDR_SIZE);
-	qdf_mem_copy(gmac_nonce + QDF_MAC_ADDR_SIZE, rx_ipn,
-		     IEEE80211_MMIE_IPNLEN);
-	qdf_mem_copy(iv, gmac_nonce, GMAC_NONCE_LEN);
+	/* The nonce uses the transmitter address and IPN in big-endian order. */
+	qdf_mem_copy(iv, wh->i_addr2, QDF_MAC_ADDR_SIZE);
+	ipn_swap(iv + QDF_MAC_ADDR_SIZE, rx_ipn);
 	iv[AES_BLOCK_SIZE - 1] = 0x01;
 
 	ret = qdf_crypto_aes_gmac(igtk, key_length, iv, aad,
