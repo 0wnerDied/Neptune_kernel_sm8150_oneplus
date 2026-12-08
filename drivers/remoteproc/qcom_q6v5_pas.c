@@ -7,13 +7,20 @@
  * Copyright (c) 2012-2013, The Linux Foundation. All rights reserved.
  */
 
+#include <clocksource/arm_arch_timer.h>
 #include <linux/clk.h>
+#include <linux/compat.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
+#include <linux/fs.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
 #include <linux/kernel.h>
+#include <linux/kobject.h>
+#include <linux/math64.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
@@ -28,6 +35,9 @@
 #include <linux/soc/qcom/mdt_loader.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/smem_state.h>
+#include <linux/sysfs.h>
+#include <linux/uaccess.h>
+#include <linux/workqueue.h>
 
 #include "qcom_common.h"
 #include "qcom_pil_info.h"
@@ -38,6 +48,23 @@
 #define QCOM_PAS_DECRYPT_SHUTDOWN_DELAY_MS	100
 
 #define MAX_ASSIGN_COUNT 3
+
+#define DSPS_IOCTL_READ_SLOW_TIMER	_IOR('d', 3, u32 *)
+#define DSPS_IOCTL_READ_SLOW_TIMER32	_IOR('d', 3, u32)
+
+struct qcom_slpi_boot {
+	struct rproc *rproc;
+	struct kobject *kobj;
+	struct kobj_attribute boot;
+	struct kobj_attribute ssr;
+	const struct attribute *attrs[3];
+	struct miscdevice timer;
+	struct work_struct work;
+	/* Serialize the user-space boot reference and restart requests. */
+	struct mutex lock;
+	bool requested;
+	bool started;
+};
 
 struct qcom_pas_data {
 	int crash_reason_smem;
@@ -71,6 +98,7 @@ struct qcom_pas {
 	struct device *dev;
 	struct rproc *rproc;
 	struct qcom_subsys_modem *subsys_modem;
+	struct qcom_slpi_boot *slpi;
 
 	struct qcom_q6v5 q6v5;
 
@@ -820,6 +848,152 @@ static void qcom_pas_unassign_memory_region(struct qcom_pas *pas)
 	}
 }
 
+static void qcom_slpi_boot_work(struct work_struct *work)
+{
+	struct qcom_slpi_boot *slpi = container_of(work, typeof(*slpi), work);
+	int ret;
+
+	guard(mutex)(&slpi->lock);
+	if (slpi->started == slpi->requested)
+		return;
+
+	ret = slpi->requested ? rproc_boot(slpi->rproc) :
+			       rproc_shutdown(slpi->rproc);
+	if (ret) {
+		dev_err(&slpi->rproc->dev, "Failed to change SLPI state: %pe\n",
+			ERR_PTR(ret));
+		return;
+	}
+
+	slpi->started = slpi->requested;
+}
+
+static ssize_t qcom_slpi_boot_store(struct kobject *kobj,
+				    struct kobj_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct qcom_slpi_boot *slpi = container_of(attr, typeof(*slpi), boot);
+	unsigned int enable;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &enable);
+	if (ret)
+		return ret;
+	if (enable > 1)
+		return -EINVAL;
+
+	guard(mutex)(&slpi->lock);
+	slpi->requested = enable;
+	schedule_work(&slpi->work);
+
+	return count;
+}
+
+static ssize_t qcom_slpi_ssr_store(struct kobject *kobj,
+				   struct kobj_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct qcom_slpi_boot *slpi = container_of(attr, typeof(*slpi), ssr);
+	unsigned int restart;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &restart);
+	if (ret)
+		return ret;
+	if (restart != 1)
+		return -EINVAL;
+
+	guard(mutex)(&slpi->lock);
+	if (!slpi->started || !slpi->requested)
+		return -ENODEV;
+
+	rproc_report_crash(slpi->rproc, RPROC_FATAL_ERROR);
+	return count;
+}
+
+static long qcom_slpi_timer_ioctl(struct file *file, unsigned int cmd,
+				 unsigned long arg)
+{
+	u32 rate = arch_timer_get_rate();
+	u32 ticks;
+
+	if (cmd != DSPS_IOCTL_READ_SLOW_TIMER &&
+	    (!IS_ENABLED(CONFIG_COMPAT) || cmd != DSPS_IOCTL_READ_SLOW_TIMER32))
+		return -EINVAL;
+	if (!rate)
+		return -ENODATA;
+
+	ticks = mul_u64_u32_div(arch_timer_read_counter(), 32768, rate);
+	return put_user(ticks, (u32 __user *)arg);
+}
+
+static const struct file_operations qcom_slpi_timer_fops = {
+	.owner = THIS_MODULE,
+	.unlocked_ioctl = qcom_slpi_timer_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = compat_ptr_ioctl,
+#endif
+};
+
+static void qcom_slpi_unregister(struct qcom_slpi_boot *slpi)
+{
+	if (!slpi)
+		return;
+
+	sysfs_remove_files(slpi->kobj, slpi->attrs);
+	cancel_work_sync(&slpi->work);
+	if (slpi->started)
+		rproc_shutdown(slpi->rproc);
+	misc_deregister(&slpi->timer);
+	kobject_put(slpi->kobj);
+	mutex_destroy(&slpi->lock);
+}
+
+static int qcom_slpi_register(struct qcom_pas *pas)
+{
+	struct qcom_slpi_boot *slpi;
+	int ret;
+
+	slpi = devm_kzalloc(pas->dev, sizeof(*slpi), GFP_KERNEL);
+	if (!slpi)
+		return -ENOMEM;
+
+	slpi->rproc = pas->rproc;
+	slpi->boot = (struct kobj_attribute)__ATTR(boot, 0220, NULL, qcom_slpi_boot_store);
+	slpi->ssr = (struct kobj_attribute)__ATTR(ssr, 0220, NULL, qcom_slpi_ssr_store);
+	sysfs_attr_init(&slpi->boot.attr);
+	sysfs_attr_init(&slpi->ssr.attr);
+	slpi->attrs[0] = &slpi->boot.attr;
+	slpi->attrs[1] = &slpi->ssr.attr;
+	slpi->timer.minor = MISC_DYNAMIC_MINOR;
+	slpi->timer.name = "sensors";
+	slpi->timer.fops = &qcom_slpi_timer_fops;
+	slpi->timer.parent = pas->dev;
+
+	slpi->kobj = kobject_create_and_add("boot_slpi", kernel_kobj);
+	if (!slpi->kobj)
+		return -ENOMEM;
+
+	mutex_init(&slpi->lock);
+	INIT_WORK(&slpi->work, qcom_slpi_boot_work);
+	ret = misc_register(&slpi->timer);
+	if (ret)
+		goto put_kobj;
+	ret = sysfs_create_files(slpi->kobj, slpi->attrs);
+	if (ret) {
+		qcom_slpi_unregister(slpi);
+		return ret;
+	}
+
+	pas->slpi = slpi;
+	return 0;
+
+put_kobj:
+	kobject_put(slpi->kobj);
+	mutex_destroy(&slpi->lock);
+	return ret;
+}
+
 static int qcom_pas_probe(struct platform_device *pdev)
 {
 	const struct qcom_pas_data *desc;
@@ -828,6 +1002,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	struct device_node *node;
 	const char *fw_name, *dtb_fw_name = NULL;
 	const struct rproc_ops *ops = &qcom_pas_ops;
+	bool legacy_slpi;
 	int ret;
 
 	desc = of_device_get_match_data(&pdev->dev);
@@ -862,7 +1037,10 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	}
 
 	rproc->has_iommu = of_property_present(pdev->dev.of_node, "iommus");
-	rproc->auto_boot = desc->auto_boot;
+	legacy_slpi = IS_ENABLED(CONFIG_SYSFS) && IS_ENABLED(CONFIG_ARM_ARCH_TIMER) &&
+		of_machine_is_compatible("oneplus,guacamole") &&
+		of_device_is_compatible(pdev->dev.of_node, "qcom,sm8150-slpi-pas");
+	rproc->auto_boot = desc->auto_boot && !legacy_slpi;
 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
 
 	pas = rproc->priv;
@@ -943,6 +1121,12 @@ static int qcom_pas_probe(struct platform_device *pdev)
 		goto del_rproc;
 	}
 
+	if (legacy_slpi) {
+		ret = qcom_slpi_register(pas);
+		if (ret)
+			goto del_rproc;
+	}
+
 	node = of_get_compatible_child(pdev->dev.of_node, "qcom,bam-dmux");
 	pas->bam_dmux = of_platform_device_create(node, NULL, &pdev->dev);
 	of_node_put(node);
@@ -977,6 +1161,7 @@ static void qcom_pas_remove(struct platform_device *pdev)
 		of_platform_device_destroy(&pas->bam_dmux->dev, NULL);
 
 	qcom_subsys_modem_unregister(pas->subsys_modem);
+	qcom_slpi_unregister(pas->slpi);
 	rproc_del(pas->rproc);
 
 	qcom_q6v5_deinit(&pas->q6v5);
