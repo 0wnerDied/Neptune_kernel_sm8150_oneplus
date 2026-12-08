@@ -20428,6 +20428,11 @@ S:	Maintained
 F:	drivers/misc/oneplus-boot-mode.c
 F:	include/linux/oneplus/boot_mode.h
 
+ONEPLUS GUACAMOLE IR PROXIMITY POWER
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/misc/oneplus,guacamole-ir-proximity.yaml
+
 ONEPLUS PN8XT NFC AND SECURE ELEMENT
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
