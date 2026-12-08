@@ -9,6 +9,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <sound/control.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
 #include <sound/pcm.h>
@@ -34,6 +35,19 @@
 #define CAPTURE_MAX_PERIOD_SIZE     4096
 #define CAPTURE_MIN_PERIOD_SIZE     320
 #define SID_MASK_DEFAULT	0xF
+
+#define LEGACY_APP_CTL_VALUES	128
+#define LEGACY_APP_CAL_RATE	48000
+
+struct q6asm_app_stream {
+	struct q6routing_app_config backends[Q6ROUTING_LEGACY_BACKENDS];
+	unsigned int latest;
+};
+
+struct q6asm_legacy_app {
+	struct mutex lock; /* Protects the mixer values and the PCM route snapshot. */
+	struct q6asm_app_stream streams[SNDRV_PCM_STREAM_LAST + 1][MAX_SESSIONS];
+};
 
 /* Default values used if user space does not set */
 #define COMPR_PLAYBACK_MIN_FRAGMENT_SIZE (8 * 1024)
@@ -85,6 +99,7 @@ struct q6asm_dai_rtd {
 
 struct q6asm_dai_data {
 	struct device *dma_dev;
+	struct q6asm_legacy_app *legacy_app;
 	struct snd_soc_dai_driver *dais;
 	int num_dais;
 	long long int sid;
@@ -276,6 +291,25 @@ static int q6asm_dai_pcm_hw_free(struct snd_soc_component *component,
 	return ret;
 }
 
+static int q6asm_route_pcm(struct q6asm_legacy_app *legacy, int fe_id, int session_id, int dir)
+{
+	struct q6routing_app_config app_configs[Q6ROUTING_LEGACY_BACKENDS];
+	const struct q6routing_app_config *configs = NULL;
+
+	if (legacy) {
+		const struct q6asm_app_stream *stream;
+
+		if (dir < 0 || dir > SNDRV_PCM_STREAM_LAST || fe_id < 0 || fe_id >= MAX_SESSIONS)
+			return -EINVAL;
+		stream = &legacy->streams[dir][fe_id];
+		guard(mutex)(&legacy->lock);
+		memcpy(app_configs, stream->backends, sizeof(app_configs));
+		configs = app_configs;
+	}
+
+	return q6routing_stream_open(fe_id, LEGACY_PCM_MODE, session_id, dir, configs);
+}
+
 static int q6asm_dai_prepare(struct snd_soc_component *component,
 			     struct snd_pcm_substream *substream)
 {
@@ -368,8 +402,7 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 		goto open_err;
 	}
 
-	ret = q6routing_stream_open(prtd->fe_id, LEGACY_PCM_MODE,
-				    prtd->session_id, substream->stream);
+	ret = q6asm_route_pcm(pdata->legacy_app, prtd->fe_id, prtd->session_id, substream->stream);
 	if (ret) {
 		dev_err(dev, "%s: stream reg failed ret:%d\n", __func__, ret);
 		goto routing_err;
@@ -1095,7 +1128,7 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 	}
 
 	ret = q6routing_stream_open(prtd->fe_id, LEGACY_PCM_MODE,
-				    prtd->session_id, dir);
+				    prtd->session_id, dir, NULL);
 	if (ret) {
 		dev_err(dev, "Stream reg failed ret:%d\n", ret);
 		goto routing_err;
@@ -1377,12 +1410,114 @@ static const struct snd_compress_ops q6asm_dai_compress_ops = {
 	.copy		= q6asm_compr_copy,
 };
 
+static int q6asm_app_ctl_info(struct snd_kcontrol *ctl, struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	info->count = LEGACY_APP_CTL_VALUES;
+	info->value.integer.min = 0;
+	info->value.integer.max = INT_MAX;
+	return 0;
+}
+
+static int q6asm_app_ctl_get(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *value)
+{
+	struct q6asm_legacy_app *legacy = snd_kcontrol_chip(ctl);
+	unsigned int direction = ctl->private_value % (SNDRV_PCM_STREAM_LAST + 1);
+	unsigned int fe_id = ctl->private_value / (SNDRV_PCM_STREAM_LAST + 1);
+	const struct q6asm_app_stream *stream = &legacy->streams[direction][fe_id];
+	const struct q6routing_app_config *app;
+
+	guard(mutex)(&legacy->lock);
+	app = &stream->backends[stream->latest];
+	memset(value->value.integer.value, 0, sizeof(value->value.integer.value));
+	value->value.integer.value[0] = app->app_type;
+	value->value.integer.value[1] = app->acdb_id;
+	value->value.integer.value[2] = app->sample_rate;
+	value->value.integer.value[3] = app->legacy_be;
+	return 0;
+}
+
+static int q6asm_app_ctl_put(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *value)
+{
+	struct q6asm_legacy_app *legacy = snd_kcontrol_chip(ctl);
+	unsigned int direction = ctl->private_value % (SNDRV_PCM_STREAM_LAST + 1);
+	unsigned int fe_id = ctl->private_value / (SNDRV_PCM_STREAM_LAST + 1);
+	struct q6asm_app_stream *stream = &legacy->streams[direction][fe_id];
+	const long *values = value->value.integer.value;
+	struct q6routing_app_config app;
+	int index, i;
+
+	for (i = 0; i < 4; i++)
+		if (values[i] < 0 || values[i] > INT_MAX)
+			return -EINVAL;
+	index = q6routing_legacy_backend_index(values[3], direction);
+	if (index < 0)
+		return index;
+
+	app.app_type = values[0];
+	app.acdb_id = values[1];
+	app.sample_rate = values[2] ?: LEGACY_APP_CAL_RATE;
+	app.legacy_be = values[3];
+	guard(mutex)(&legacy->lock);
+	if (stream->latest == index && !memcmp(&stream->backends[index], &app, sizeof(app)))
+		return 0;
+	stream->latest = index;
+	stream->backends[index] = app;
+	return 1;
+}
+
+static int q6asm_add_legacy_app_controls(struct snd_pcm *pcm, struct q6asm_legacy_app *legacy,
+					int fe_id)
+{
+	unsigned int stream;
+
+	if (fe_id < 0 || fe_id >= MAX_SESSIONS)
+		return -EINVAL;
+	for (stream = 0; stream <= SNDRV_PCM_STREAM_LAST; stream++) {
+		const struct snd_pcm_str *pcm_stream = &pcm->streams[stream];
+		struct snd_kcontrol_new control = {
+			.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+			.access = SNDRV_CTL_ELEM_ACCESS_READWRITE,
+			.device = pcm->device,
+			.count = pcm_stream->substream_count,
+			.private_value = fe_id * (SNDRV_PCM_STREAM_LAST + 1) + stream,
+			.info = q6asm_app_ctl_info,
+			.get = q6asm_app_ctl_get,
+			.put = q6asm_app_ctl_put,
+		};
+		char name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
+		struct snd_kcontrol *kctl;
+		int ret;
+
+		if (!pcm_stream->substream)
+			continue;
+		snprintf(name, sizeof(name), "Audio Stream%s %d App Type Cfg",
+			 stream == SNDRV_PCM_STREAM_CAPTURE ? " Capture" : "", pcm->device);
+		control.name = name;
+		kctl = snd_ctl_new1(&control, legacy);
+		if (!kctl)
+			return -ENOMEM;
+		ret = snd_ctl_add(pcm->card, kctl);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 static int q6asm_dai_pcm_new(struct snd_soc_component *component,
 			     struct snd_soc_pcm_runtime *rtd)
 {
 	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(component);
 	struct snd_pcm *pcm = rtd->pcm;
 	size_t size = q6asm_dai_hardware_playback.buffer_bytes_max;
+	int ret;
+
+	if (pdata->legacy_app) {
+		ret = q6asm_add_legacy_app_controls(pcm, pdata->legacy_app,
+						   snd_soc_rtd_to_cpu(rtd, 0)->driver->id);
+		if (ret)
+			return ret;
+	}
 
 	if (pdata->dma_dev != component->dev) {
 		snd_pcm_lib_preallocate_pages_for_all(pcm, SNDRV_DMA_TYPE_DEV, pdata->dma_dev,
@@ -1507,6 +1642,12 @@ static int q6asm_dai_probe(struct platform_device *pdev)
 
 	pdata->dma_dev = dev;
 	pdata->sid = -1;
+	if (of_machine_is_compatible("oneplus,guacamole")) {
+		pdata->legacy_app = devm_kzalloc(dev, sizeof(*pdata->legacy_app), GFP_KERNEL);
+		if (!pdata->legacy_app)
+			return -ENOMEM;
+		mutex_init(&pdata->legacy_app->lock);
+	}
 	if (of_property_present(node, "qcom,dma-device")) {
 		if (of_property_present(node, "iommus"))
 			return dev_err_probe(dev, -EINVAL, "conflicting audio DMA owners\n");
