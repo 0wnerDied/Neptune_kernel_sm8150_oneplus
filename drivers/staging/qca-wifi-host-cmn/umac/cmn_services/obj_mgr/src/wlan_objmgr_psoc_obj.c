@@ -247,7 +247,6 @@ static QDF_STATUS wlan_objmgr_psoc_obj_destroy(struct wlan_objmgr_psoc *psoc)
 
 QDF_STATUS wlan_objmgr_psoc_obj_delete(struct wlan_objmgr_psoc *psoc)
 {
-	uint8_t print_idx;
 
 	if (!psoc) {
 		obj_mgr_err("psoc is NULL");
@@ -256,7 +255,6 @@ QDF_STATUS wlan_objmgr_psoc_obj_delete(struct wlan_objmgr_psoc *psoc)
 
 	obj_mgr_info("Logically deleting psoc %d", psoc->soc_objmgr.psoc_id);
 
-	print_idx = qdf_get_pidx();
 	wlan_objmgr_print_ref_ids(psoc->soc_objmgr.ref_id_dbg,
 				  QDF_TRACE_LEVEL_DEBUG);
 	/*
