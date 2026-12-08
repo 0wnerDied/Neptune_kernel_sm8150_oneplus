@@ -8,6 +8,7 @@
 #define __DPU_ENCODER_PHYS_H__
 
 #include <drm/drm_writeback.h>
+#include <linux/completion.h>
 #include <linux/jiffies.h>
 
 #include "dpu_kms.h"
@@ -239,6 +240,11 @@ struct dpu_encoder_phys_wb {
  * @pending_vblank_cnt: Atomic counter tracking pending wait for VBLANK
  * @pending_vblank_wq: Wait queue for blocking until VBLANK received
  */
+struct dpu_cmd_transfer {
+	struct completion done;
+	int result;
+};
+
 struct dpu_encoder_phys_cmd {
 	struct dpu_encoder_phys base;
 	int stream_sel;
@@ -246,6 +252,14 @@ struct dpu_encoder_phys_cmd {
 	int pp_timeout_report_cnt;
 	atomic_t pending_vblank_cnt;
 	wait_queue_head_t pending_vblank_wq;
+	ktime_t last_rd_ptr;
+	struct dma_fence *retire_fence;
+	bool track_retire;
+	bool retire_wait_rd_ptr;
+	/* Protected by base.enc_spinlock. */
+	struct dpu_cmd_transfer *transfer;
+	bool transfer_started;
+	bool transfer_discontinuous;
 };
 
 /**
@@ -289,6 +303,12 @@ struct dpu_encoder_phys *dpu_encoder_phys_wb_init(struct drm_device *dev,
 		struct dpu_enc_phys_init_params *p);
 
 void dpu_encoder_helper_trigger_start(struct dpu_encoder_phys *phys_enc);
+
+int dpu_encoder_phys_cmd_arm_transfer(struct dpu_encoder_phys *phys_enc,
+				      struct dpu_cmd_transfer *transfer);
+int dpu_encoder_phys_cmd_wait_transfer(struct dpu_encoder_phys *phys_enc,
+				       struct dpu_cmd_transfer *transfer);
+void dpu_encoder_phys_cmd_update_tearcheck(struct dpu_encoder_phys *phys_enc);
 
 static inline enum dpu_3d_blend_mode dpu_encoder_helper_get_3d_blend_mode(
 		struct dpu_encoder_phys *phys_enc)

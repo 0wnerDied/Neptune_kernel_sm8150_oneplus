@@ -16,6 +16,7 @@
 #define DPU_ENCODER_FRAME_EVENT_ERROR			BIT(1)
 #define DPU_ENCODER_FRAME_EVENT_PANEL_DEAD		BIT(2)
 #define DPU_ENCODER_FRAME_EVENT_IDLE			BIT(3)
+#define DPU_ENCODER_FRAME_EVENT_PANEL_TX		BIT(4)
 
 #define IDLE_TIMEOUT	(66 - 16/2)
 
@@ -49,6 +50,7 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *encoder);
 void dpu_encoder_trigger_kickoff_pending(struct drm_encoder *encoder);
 
 void dpu_encoder_kickoff(struct drm_encoder *encoder);
+int dpu_encoder_kickoff_and_wait_for_transfer(struct drm_encoder *encoder);
 
 int dpu_encoder_vsync_time(struct drm_encoder *drm_enc, ktime_t *wakeup_time);
 
@@ -98,4 +100,9 @@ void dpu_encoder_cleanup_wb_job(struct drm_encoder *drm_enc,
 bool dpu_encoder_is_valid_for_commit(struct drm_encoder *drm_enc);
 
 void dpu_encoder_start_frame_done_timer(struct drm_encoder *drm_enc);
+
+void dpu_encoder_seamless_mode_switch(struct drm_encoder *drm_enc,
+				      const struct drm_display_mode *adj_mode);
+
+void dpu_encoder_set_dither(struct drm_encoder *drm_enc, bool enable, bool temporal);
 #endif /* __DPU_ENCODER_H__ */

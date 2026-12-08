@@ -9,6 +9,9 @@
 
 #include <linux/debugfs.h>
 #include <linux/dma-buf.h>
+#include <linux/dma-fence.h>
+#include <linux/seq_buf.h>
+#include <linux/sync_file.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_uapi.h>
@@ -16,6 +19,7 @@
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_atomic_helper.h>
+#include <drm/drm_property.h>
 
 #include <linux/soc/qcom/ubwc.h>
 
@@ -62,7 +66,9 @@ static const uint32_t qcom_compressed_supported_formats[] = {
 	DRM_FORMAT_ARGB8888,
 	DRM_FORMAT_XBGR8888,
 	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_ABGR2101010,
 	DRM_FORMAT_ARGB2101010,
+	DRM_FORMAT_XBGR2101010,
 	DRM_FORMAT_XRGB2101010,
 	DRM_FORMAT_BGR565,
 
@@ -86,6 +92,8 @@ struct dpu_plane {
 	bool is_error;
 	bool is_rt_pipe;
 	const struct dpu_mdss_cfg *catalog;
+	struct drm_property *legacy_scaler_v2;
+	struct drm_property *legacy_csc_v1;
 };
 
 static const uint64_t supported_format_modifiers[] = {
@@ -109,14 +117,14 @@ static struct dpu_kms *_dpu_plane_get_kms(struct drm_plane *plane)
  * @fmt: Pointer to source buffer format
  * @mode: Pointer to drm display mode
  * @pipe_cfg: Pointer to pipe configuration
- * Result: Updates calculated bandwidth in the plane state.
+ * Return: bandwidth in bytes per second
  * BW Equation: src_w * src_h * bpp * fps * (v_total / v_dest)
  * Prefill BW Equation: line src bytes * line_time
  */
 static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
 	const struct msm_format *fmt,
 	const struct drm_display_mode *mode,
-	struct dpu_sw_pipe_cfg *pipe_cfg)
+	const struct dpu_sw_pipe_cfg *pipe_cfg)
 {
 	int src_width, src_height, dst_height, fps;
 	u64 plane_pixel_rate, plane_bit_rate;
@@ -137,8 +145,12 @@ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
 	scale_factor = src_height > dst_height ?
 		mult_frac(src_height, 1, dst_height) : 1;
 
-	plane_pixel_rate = src_width * mode->vtotal * fps;
+	plane_pixel_rate = (u64)src_width * mode->vtotal * fps;
 	plane_bit_rate = plane_pixel_rate * fmt->bpp;
+	/* P010 stores three bytes per pixel across luma and chroma. */
+	if (fmt->pixel_format == DRM_FORMAT_NV12 && MSM_FORMAT_IS_DX(fmt) &&
+	    !(fmt->flags & MSM_FORMAT_FLAG_UNPACK_TIGHT))
+		plane_bit_rate += plane_pixel_rate;
 
 	plane_bw = plane_bit_rate * scale_factor;
 
@@ -159,11 +171,11 @@ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
  * _dpu_plane_calc_clk - calculate clock required for a plane
  * @mode: Pointer to drm display mode
  * @pipe_cfg: Pointer to pipe configuration
- * Result: Updates calculated clock in the plane state.
+ * Return: clock rate in Hertz
  * Clock equation: dst_w * v_total * fps * (src_h / dst_h)
  */
 static u64 _dpu_plane_calc_clk(const struct drm_display_mode *mode,
-		struct dpu_sw_pipe_cfg *pipe_cfg)
+		const struct dpu_sw_pipe_cfg *pipe_cfg)
 {
 	int dst_width, src_height, dst_height, fps;
 	u64 plane_clk;
@@ -173,8 +185,7 @@ static u64 _dpu_plane_calc_clk(const struct drm_display_mode *mode,
 	dst_height = drm_rect_height(&pipe_cfg->dst_rect);
 	fps = drm_mode_vrefresh(mode);
 
-	plane_clk =
-		dst_width * mode->vtotal * fps;
+	plane_clk = (u64)dst_width * mode->vtotal * fps;
 
 	if (src_height > dst_height) {
 		plane_clk *= src_height;
@@ -182,6 +193,31 @@ static u64 _dpu_plane_calc_clk(const struct drm_display_mode *mode,
 	}
 
 	return plane_clk;
+}
+
+void dpu_plane_calc_perf(const struct drm_plane_state *state,
+			 const struct drm_display_mode *mode,
+			 struct dpu_core_perf_params *perf)
+{
+	const struct dpu_plane_state *pstate = to_dpu_plane_state(state);
+	const struct dpu_plane *pdpu = to_dpu_plane(state->plane);
+	const struct msm_format *fmt;
+	int i;
+
+	if (!state->visible)
+		return;
+
+	fmt = msm_framebuffer_format(state->fb);
+	for (i = 0; i < PIPES_PER_PLANE; i++) {
+		const struct dpu_sw_pipe_cfg *cfg = &pstate->pipe_cfg[i];
+
+		if (!drm_rect_width(&cfg->src_rect))
+			continue;
+
+		perf->bw_ctl += _dpu_plane_calc_bw(pdpu->catalog, fmt, mode, cfg);
+		perf->core_clk_rate = max(perf->core_clk_rate,
+					  _dpu_plane_calc_clk(mode, cfg));
+	}
 }
 
 /**
@@ -274,10 +310,9 @@ static void _dpu_plane_set_qos_lut(struct drm_plane *plane,
 	cfg.danger_lut = pdpu->catalog->perf->danger_lut_tbl[lut_usage];
 	cfg.safe_lut = pdpu->catalog->perf->safe_lut_tbl[lut_usage];
 
-	if (pipe->sspp->idx != SSPP_CURSOR0 &&
-	    pipe->sspp->idx != SSPP_CURSOR1 &&
-	    pdpu->is_rt_pipe)
-		cfg.danger_safe_en = true;
+	cfg.danger_safe_en = pipe->sspp->idx != SSPP_CURSOR0 &&
+			     pipe->sspp->idx != SSPP_CURSOR1 &&
+			     pdpu->is_rt_pipe;
 
 	DPU_DEBUG_PLANE(pdpu, "pnum:%d ds:%d is_rt:%d\n",
 		pdpu->pipe - SSPP_VIG0,
@@ -578,7 +613,10 @@ static void _dpu_plane_color_fill_pipe(struct dpu_plane_state *pstate,
 				       u32 fill_color,
 				       const struct msm_format *fmt)
 {
-	struct dpu_sw_pipe_cfg pipe_cfg;
+	struct dpu_sw_pipe_cfg pipe_cfg = {
+		.dst_rect = *dst_rect,
+		.rotation = DRM_MODE_ROTATE_0,
+	};
 
 	/* update sspp */
 	if (!pipe->sspp->ops.setup_solidfill)
@@ -587,10 +625,6 @@ static void _dpu_plane_color_fill_pipe(struct dpu_plane_state *pstate,
 	pipe->sspp->ops.setup_solidfill(pipe, fill_color);
 
 	/* override scaler/decimation if solid fill */
-	pipe_cfg.dst_rect = *dst_rect;
-
-	pipe_cfg.src_rect.x1 = 0;
-	pipe_cfg.src_rect.y1 = 0;
 	pipe_cfg.src_rect.x2 =
 		drm_rect_width(&pipe_cfg.dst_rect);
 	pipe_cfg.src_rect.y2 =
@@ -646,6 +680,7 @@ static int dpu_plane_prepare_fb(struct drm_plane *plane,
 		struct drm_plane_state *new_state)
 {
 	struct drm_framebuffer *fb = new_state->fb;
+	struct dpu_plane_state *old = to_dpu_plane_state(plane->state);
 	struct dpu_plane *pdpu = to_dpu_plane(plane);
 	struct dpu_plane_state *pstate = to_dpu_plane_state(new_state);
 	int ret;
@@ -655,12 +690,20 @@ static int dpu_plane_prepare_fb(struct drm_plane *plane,
 
 	DPU_DEBUG_PLANE(pdpu, "FB[%u]\n", fb->base.id);
 
+	/* A property-only update must not expose a timed-out buffer. */
+	if (old->legacy_input_fence && fb == old->base.fb && !new_state->fence &&
+	    !pstate->legacy_input_fence &&
+	    dma_fence_get_status(old->legacy_input_fence) <= 0)
+		pstate->legacy_input_fence = dma_fence_get(old->legacy_input_fence);
+
 	/*
 	 * TODO: Need to sort out the msm_framebuffer_prepare() call below so
 	 *       we can use msm_atomic_prepare_fb() instead of doing the
 	 *       implicit fence and fb prepare by hand here.
 	 */
-	drm_gem_plane_helper_prepare_fb(plane, new_state);
+	ret = drm_gem_plane_helper_prepare_fb(plane, new_state);
+	if (ret)
+		return ret;
 
 	ret = msm_framebuffer_prepare(new_state->fb, pstate->needs_dirtyfb);
 	if (ret) {
@@ -1176,11 +1219,17 @@ static int dpu_plane_atomic_check(struct drm_plane *plane,
 		drm_atomic_get_plane_state(state, plane);
 	struct drm_plane_state *old_plane_state =
 		drm_atomic_get_old_plane_state(state, plane);
+	const struct dpu_plane_state *pstate;
 	int ret = 0;
 	struct drm_crtc_state *crtc_state = NULL;
 
 	if (IS_ERR(plane_state))
 		return PTR_ERR(plane_state);
+
+	pstate = to_dpu_plane_state(plane_state);
+	if (plane_state->fb &&
+	    pstate->protected_scanout != msm_framebuffer_is_protected(plane_state->fb))
+		return -EACCES;
 
 	if (plane_state->crtc)
 		crtc_state = drm_atomic_get_new_crtc_state(state,
@@ -1553,6 +1602,7 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
 	pdpu->is_rt_pipe = is_rt_pipe;
 
 	dpu_format_populate_addrs(new_state->fb, &pstate->layout);
+	pstate->layout.protected_scanout = pstate->protected_scanout;
 
 	DPU_DEBUG_PLANE(pdpu, "FB[%u] " DRM_RECT_FP_FMT "->crtc%u " DRM_RECT_FMT
 			", %p4cc ubwc %d\n", fb->base.id, DRM_RECT_FP_ARG(&state->src),
@@ -1570,19 +1620,6 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
 
 	if (pstate->needs_qos_remap)
 		pstate->needs_qos_remap = false;
-
-	pstate->plane_fetch_bw = 0;
-	pstate->plane_clk = 0;
-	for (i = 0; i < PIPES_PER_PLANE; i++) {
-		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
-			continue;
-		pstate->plane_fetch_bw += _dpu_plane_calc_bw(pdpu->catalog, fmt,
-							     &crtc->mode, &pstate->pipe_cfg[i]);
-
-		pstate->plane_clk = max(pstate->plane_clk,
-					_dpu_plane_calc_clk(&crtc->mode,
-							    &pstate->pipe_cfg[i]));
-	}
 }
 
 static void _dpu_plane_atomic_disable(struct drm_plane *plane)
@@ -1616,10 +1653,40 @@ static void _dpu_plane_atomic_disable(struct drm_plane *plane)
 	pstate->pending = true;
 }
 
+static bool dpu_plane_input_ready(struct drm_plane_state *state,
+				  struct drm_plane_state *old)
+{
+	struct dma_fence *fence = to_dpu_plane_state(state)->legacy_input_fence;
+	unsigned long now, deadline;
+	long ret;
+
+	if (!fence)
+		return true;
+
+	/* Retry the same buffer without restarting its wait budget. */
+	if (old->visible && state->fb == old->fb &&
+	    fence == to_dpu_plane_state(old)->legacy_input_fence)
+		return dma_fence_get_status(fence) > 0;
+
+	deadline = to_dpu_crtc_state(state->crtc->state)->input_fence_deadline;
+	now = jiffies;
+	WRITE_ONCE(to_dpu_crtc(state->crtc)->input_wait_plane, state->plane->base.id);
+	ret = dma_fence_wait_timeout(fence, false, time_after(deadline, now) ? deadline - now : 0);
+	WRITE_ONCE(to_dpu_crtc(state->crtc)->input_wait_plane, 0);
+	if (ret <= 0)
+		drm_err_ratelimited(state->plane->dev,
+				    "[PLANE:%u] SDE fence %llu:%llu wait failed: %ld\n",
+				    state->plane->base.id, fence->context, fence->seqno,
+				    ret ?: -ETIMEDOUT);
+
+	return ret > 0 && dma_fence_get_status(fence) > 0;
+}
+
 static void dpu_plane_atomic_update(struct drm_plane *plane,
 				struct drm_atomic_commit *state)
 {
 	struct dpu_plane *pdpu = to_dpu_plane(plane);
+	struct drm_plane_state *old_state = drm_atomic_get_old_plane_state(state, plane);
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state,
 									   plane);
 
@@ -1629,6 +1696,9 @@ static void dpu_plane_atomic_update(struct drm_plane *plane,
 
 	if (!new_state->visible) {
 		_dpu_plane_atomic_disable(plane);
+	} else if (!dpu_plane_input_ready(new_state, old_state)) {
+		/* Flush a solid fill without programming an unfinished source. */
+		pdpu->is_error = true;
 	} else {
 		dpu_plane_sspp_atomic_update(plane, new_state);
 	}
@@ -1637,8 +1707,14 @@ static void dpu_plane_atomic_update(struct drm_plane *plane,
 static void dpu_plane_destroy_state(struct drm_plane *plane,
 		struct drm_plane_state *state)
 {
+	struct dpu_plane_state *pstate = to_dpu_plane_state(state);
+
+	dma_fence_put(pstate->legacy_input_fence);
 	__drm_atomic_helper_plane_destroy_state(state);
-	kfree(to_dpu_plane_state(state));
+	if (dpu_plane_state_cache)
+		kmem_cache_free(dpu_plane_state_cache, pstate);
+	else
+		kfree(pstate);
 }
 
 static struct drm_plane_state *
@@ -1658,7 +1734,13 @@ dpu_plane_duplicate_state(struct drm_plane *plane)
 
 	old_state = to_dpu_plane_state(plane->state);
 	pdpu = to_dpu_plane(plane);
-	pstate = kmemdup(old_state, sizeof(*old_state), GFP_KERNEL);
+	if (dpu_plane_state_cache) {
+		pstate = kmem_cache_alloc(dpu_plane_state_cache, GFP_KERNEL);
+		if (pstate)
+			memcpy(pstate, old_state, sizeof(*old_state));
+	} else {
+		pstate = kmemdup(old_state, sizeof(*old_state), GFP_KERNEL);
+	}
 	if (!pstate) {
 		DPU_ERROR_PLANE(pdpu, "failed to allocate state\n");
 		return NULL;
@@ -1667,6 +1749,7 @@ dpu_plane_duplicate_state(struct drm_plane *plane)
 	DPU_DEBUG_PLANE(pdpu, "\n");
 
 	pstate->pending = false;
+	pstate->legacy_input_fence = NULL;
 
 	__drm_atomic_helper_plane_duplicate_state(plane, &pstate->base);
 
@@ -1710,6 +1793,8 @@ static void dpu_plane_atomic_print_state(struct drm_printer *p,
 	int i;
 
 	drm_printf(p, "\tstage=%d\n", pstate->stage);
+	if (_dpu_plane_get_kms(state->plane)->plane_cust)
+		drm_printf(p, "\tPLANE_CUST=%u\n", pstate->custom_role);
 
 	for (i = 0; i < PIPES_PER_PLANE; i++) {
 		pipe = &pstate->pipe[i];
@@ -1747,7 +1832,10 @@ static void dpu_plane_reset(struct drm_plane *plane)
 		plane->state = NULL;
 	}
 
-	pstate = kzalloc_obj(*pstate);
+	if (dpu_plane_state_cache)
+		pstate = kmem_cache_zalloc(dpu_plane_state_cache, GFP_KERNEL);
+	else
+		pstate = kzalloc_obj(*pstate);
 	if (!pstate) {
 		DPU_ERROR_PLANE(pdpu, "failed to allocate state\n");
 		return;
@@ -1790,7 +1878,157 @@ static bool dpu_plane_format_mod_supported(struct drm_plane *plane,
 		return dpu_find_format(format, qcom_compressed_supported_formats,
 				ARRAY_SIZE(qcom_compressed_supported_formats));
 
+	if (dpu_kms->legacy_capabilities && format == DRM_FORMAT_NV12)
+		return modifier == MSM_SDE_P010 ||
+		       (!has_no_ubwc && (modifier == MSM_SDE_P010_UBWC ||
+					 modifier == MSM_SDE_TP10_UBWC));
+
 	return false;
+}
+
+enum dpu_legacy_blend_op {
+	DPU_LEGACY_BLEND_UNDEFINED,
+	DPU_LEGACY_BLEND_OPAQUE,
+	DPU_LEGACY_BLEND_PREMULTIPLIED,
+	DPU_LEGACY_BLEND_COVERAGE,
+};
+
+#define DPU_LEGACY_ALPHA_SCALE (DRM_BLEND_ALPHA_OPAQUE / U8_MAX)
+
+static struct drm_property *dpu_plane_find_property(struct drm_device *dev,
+						    const char *name)
+{
+	struct drm_property *prop;
+
+	list_for_each_entry(prop, &dev->mode_config.property_list, head) {
+		if (!strcmp(prop->name, name))
+			return prop;
+	}
+
+	return NULL;
+}
+
+static bool dpu_plane_is_vig(struct drm_plane *plane, struct dpu_kms *kms)
+{
+	struct dpu_plane *pdpu = to_dpu_plane(plane);
+
+	if (pdpu->pipe != SSPP_NONE) {
+		struct dpu_hw_sspp *pipe_hw = dpu_rm_get_sspp(&kms->rm, pdpu->pipe);
+
+		return pipe_hw && pipe_hw->cap &&
+		       pipe_hw->cap->type == SSPP_TYPE_VIG;
+	}
+
+	return plane->index < kms->catalog->sspp_count &&
+	       kms->catalog->sspp[plane->index].type == SSPP_TYPE_VIG;
+}
+
+int dpu_plane_create_legacy_properties(struct dpu_kms *kms)
+{
+	static const struct drm_prop_enum_list blend_ops[] = {
+		{ DPU_LEGACY_BLEND_UNDEFINED, "not_defined" },
+		{ DPU_LEGACY_BLEND_OPAQUE, "opaque" },
+		{ DPU_LEGACY_BLEND_PREMULTIPLIED, "premultiplied" },
+		{ DPU_LEGACY_BLEND_COVERAGE, "coverage" },
+	};
+	struct drm_device *dev = kms->dev;
+	struct drm_property *scaler_v2;
+	struct drm_property *csc_v1;
+
+	kms->legacy_alpha = drm_property_create_range(dev, 0, "alpha", 0, U8_MAX);
+	kms->legacy_blend_op =
+		drm_property_create_enum(dev, 0, "blend_op", blend_ops,
+					 ARRAY_SIZE(blend_ops));
+	kms->legacy_input_fence =
+		drm_property_create_range(dev, DRM_MODE_PROP_ATOMIC,
+					  "input_fence", 0, INR_OPEN_MAX);
+	scaler_v2 = drm_property_create_range(dev, 0, "scaler_v2", 0, U64_MAX);
+	csc_v1 = drm_property_create_range(dev, 0, "csc_v1", 0, U64_MAX);
+	if (!kms->legacy_alpha || !kms->legacy_blend_op ||
+	    !kms->legacy_input_fence || !scaler_v2 || !csc_v1)
+		return -ENOMEM;
+
+	return 0;
+}
+
+static int dpu_plane_atomic_set_property(struct drm_plane *plane,
+					 struct drm_plane_state *state,
+					 struct drm_property *property, u64 val)
+{
+	static const unsigned int blend_mode[] = {
+		[DPU_LEGACY_BLEND_UNDEFINED] = DRM_MODE_BLEND_PIXEL_NONE,
+		[DPU_LEGACY_BLEND_OPAQUE] = DRM_MODE_BLEND_PIXEL_NONE,
+		[DPU_LEGACY_BLEND_PREMULTIPLIED] = DRM_MODE_BLEND_PREMULTI,
+		[DPU_LEGACY_BLEND_COVERAGE] = DRM_MODE_BLEND_COVERAGE,
+	};
+	struct dpu_plane *pdpu = to_dpu_plane(plane);
+	struct dpu_kms *kms = _dpu_plane_get_kms(plane);
+	struct dpu_plane_state *pstate = to_dpu_plane_state(state);
+
+	if (property == kms->legacy_input_fence) {
+		if (state->fence)
+			return -EINVAL;
+
+		/* SDE uses zero for a layer without an acquire fence. */
+		if (!val)
+			return 0;
+
+		pstate->legacy_input_fence = sync_file_get_fence(val);
+		if (!pstate->legacy_input_fence)
+			return -EINVAL;
+
+		/* Keep GEM's explicit-sync rules and wait for SDE in atomic_update. */
+		state->fence = dma_fence_get_stub();
+		return 0;
+	}
+
+	if (property == kms->legacy_alpha)
+		state->alpha = val * DPU_LEGACY_ALPHA_SCALE;
+	else if (property == kms->legacy_blend_op)
+		state->pixel_blend_mode = blend_mode[val];
+	else if (property == kms->fb_translation_mode && val <= 3)
+		pstate->protected_scanout = (val & 1) != 0;
+	else if (property == kms->plane_cust && val <= DPU_PLANE_CUSTOM_AOD)
+		pstate->custom_role = val;
+	else if ((pdpu->legacy_scaler_v2 && property == pdpu->legacy_scaler_v2) ||
+		 (pdpu->legacy_csc_v1 && property == pdpu->legacy_csc_v1))
+		return 0;
+	else
+		return -EINVAL;
+
+	return 0;
+}
+
+static int dpu_plane_atomic_get_property(struct drm_plane *plane,
+					 const struct drm_plane_state *state,
+					 struct drm_property *property, u64 *val)
+{
+	static const unsigned int blend_op[] = {
+		[DRM_MODE_BLEND_PIXEL_NONE] = DPU_LEGACY_BLEND_OPAQUE,
+		[DRM_MODE_BLEND_PREMULTI] = DPU_LEGACY_BLEND_PREMULTIPLIED,
+		[DRM_MODE_BLEND_COVERAGE] = DPU_LEGACY_BLEND_COVERAGE,
+	};
+	const struct dpu_plane *pdpu = to_dpu_plane(plane);
+	struct dpu_kms *kms = _dpu_plane_get_kms(plane);
+	const struct dpu_plane_state *pstate = to_dpu_plane_state(state);
+
+	if (property == kms->legacy_alpha)
+		*val = state->alpha / DPU_LEGACY_ALPHA_SCALE;
+	else if (property == kms->legacy_blend_op)
+		*val = blend_op[state->pixel_blend_mode];
+	else if (property == kms->legacy_input_fence)
+		*val = 0;
+	else if (property == kms->fb_translation_mode)
+		*val = pstate->protected_scanout ? 1 : 0;
+	else if (property == kms->plane_cust)
+		*val = pstate->custom_role;
+	else if ((pdpu->legacy_scaler_v2 && property == pdpu->legacy_scaler_v2) ||
+		 (pdpu->legacy_csc_v1 && property == pdpu->legacy_csc_v1))
+		*val = 0;
+	else
+		return -EINVAL;
+
+	return 0;
 }
 
 static const struct drm_plane_funcs dpu_plane_funcs = {
@@ -1799,6 +2037,8 @@ static const struct drm_plane_funcs dpu_plane_funcs = {
 		.reset = dpu_plane_reset,
 		.atomic_duplicate_state = dpu_plane_duplicate_state,
 		.atomic_destroy_state = dpu_plane_destroy_state,
+		.atomic_set_property = dpu_plane_atomic_set_property,
+		.atomic_get_property = dpu_plane_atomic_get_property,
 		.atomic_print_state = dpu_plane_atomic_print_state,
 		.format_mod_supported = dpu_plane_format_mod_supported,
 };
@@ -1817,6 +2057,84 @@ static const struct drm_plane_helper_funcs dpu_plane_virtual_helper_funcs = {
 	.atomic_update = dpu_plane_atomic_update,
 };
 
+static int dpu_plane_attach_legacy_caps(struct drm_plane *plane, struct dpu_kms *kms,
+					bool inline_rotation)
+{
+	/* Keep the SDE modifier values out of the standard IN_FORMATS blob. */
+	static const u64 sde_modifiers[] = {
+		DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED,
+		MSM_SDE_P010, MSM_SDE_P010_UBWC, MSM_SDE_TP10_UBWC,
+	};
+	struct drm_property_blob *blob;
+	char *data __free(kfree) = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	bool is_vig = dpu_plane_is_vig(plane, kms);
+	bool first = true;
+	struct seq_buf info;
+	unsigned int i, j;
+
+	if (!data)
+		return -ENOMEM;
+
+	seq_buf_init(&info, data, PAGE_SIZE);
+	seq_buf_puts(&info, "pixel_formats=");
+	for (i = 0; i < plane->format_count; i++) {
+		u32 format = plane->format_types[i];
+
+		if (format == DRM_FORMAT_P010 || (!is_vig && drm_format_info(format)->is_yuv))
+			continue;
+		for (j = 0; j < ARRAY_SIZE(sde_modifiers); j++) {
+			u64 mod = sde_modifiers[j];
+
+			/*
+			 * Legacy SDM can send a landscape camera buffer to a
+			 * portrait plane without rotating it if its offline
+			 * rotator is absent. Leave linear NV12 to the client
+			 * on pipes without inline rotation.
+			 */
+			if (format == DRM_FORMAT_NV12 && mod == DRM_FORMAT_MOD_LINEAR &&
+			    !inline_rotation)
+				continue;
+			if (!dpu_plane_format_mod_supported(plane, format, mod))
+				continue;
+			if (mod == DRM_FORMAT_MOD_QCOM_COMPRESSED &&
+			    (format == DRM_FORMAT_ARGB8888 || format == DRM_FORMAT_XRGB8888 ||
+			     format == DRM_FORMAT_ARGB2101010 || format == DRM_FORMAT_XRGB2101010))
+				continue;
+			if (!first)
+				seq_buf_putc(&info, ' ');
+			seq_buf_printf(&info, "%c%c%c%c", format & 0xff,
+				       (format >> 8) & 0xff, (format >> 16) & 0xff,
+				       format >> 24);
+			if (mod != DRM_FORMAT_MOD_LINEAR)
+				seq_buf_printf(&info, "/%llX/%llX", mod >> 56,
+					       mod & GENMASK_ULL(55, 0));
+			first = false;
+		}
+	}
+	seq_buf_printf(&info,
+		       "\nmax_linewidth=%u\n"
+		       "max_upscale=%u\n"
+		       "max_downscale=%u\n"
+		       "max_horizontal_deci=%u\n"
+		       "max_vertical_deci=%u\n"
+		       "max_per_pipe_bw=4500000000\n"
+		       "max_per_pipe_bw_high=4500000000\n",
+		       kms->catalog->caps->max_linewidth,
+		       is_vig ? MAX_UPSCALE_RATIO : 1,
+		       is_vig ? MAX_DOWNSCALE_RATIO : 1,
+		       kms->catalog->caps->max_hdeci_exp,
+		       kms->catalog->caps->max_vdeci_exp);
+	if (first || seq_buf_has_overflowed(&info))
+		return -EINVAL;
+
+	blob = drm_property_create_blob(plane->dev, seq_buf_used(&info) + 1, data);
+	if (IS_ERR(blob))
+		return PTR_ERR(blob);
+
+	drm_object_attach_property(&plane->base, kms->legacy_capabilities, blob->base.id);
+	return 0;
+}
+
 /* initialize plane */
 static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 					       enum drm_plane_type type,
@@ -1826,12 +2144,29 @@ static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 					       uint32_t num_formats,
 					       enum dpu_sspp pipe)
 {
+	static const u32 sde_rgb10[] = {
+		DRM_FORMAT_ABGR2101010, DRM_FORMAT_XBGR2101010,
+		DRM_FORMAT_BGRA1010102, DRM_FORMAT_BGRX1010102,
+		DRM_FORMAT_RGBA1010102, DRM_FORMAT_RGBX1010102,
+	};
+	u32 *formats __free(kfree) = NULL;
 	struct drm_plane *plane = NULL;
 	struct dpu_plane *pdpu;
 	struct msm_drm_private *priv = dev->dev_private;
 	struct dpu_kms *kms = to_dpu_kms(priv->kms);
 	uint32_t supported_rotations;
 	int ret;
+
+	if (kms->legacy_capabilities) {
+		formats = kmalloc_array(num_formats + ARRAY_SIZE(sde_rgb10),
+					sizeof(*formats), GFP_KERNEL);
+		if (!formats)
+			return ERR_PTR(-ENOMEM);
+		memcpy(formats, format_list, num_formats * sizeof(*formats));
+		memcpy(formats + num_formats, sde_rgb10, sizeof(sde_rgb10));
+		num_formats += ARRAY_SIZE(sde_rgb10);
+		format_list = formats;
+	}
 
 	pdpu = drmm_universal_plane_alloc(dev, struct dpu_plane, base,
 				0xff, &dpu_plane_funcs,
@@ -1850,7 +2185,14 @@ static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 	if (ret)
 		DPU_ERROR("failed to install zpos property, rc = %d\n", ret);
 
-	drm_plane_create_alpha_property(plane);
+	if (kms->legacy_alpha) {
+		drm_object_attach_property(&plane->base, kms->legacy_alpha, U8_MAX);
+		drm_object_attach_property(&plane->base, kms->legacy_blend_op,
+					   DPU_LEGACY_BLEND_PREMULTIPLIED);
+		drm_object_attach_property(&plane->base, kms->legacy_input_fence, 0);
+	} else {
+		drm_plane_create_alpha_property(plane);
+	}
 	drm_plane_create_blend_mode_property(plane,
 			BIT(DRM_MODE_BLEND_PIXEL_NONE) |
 			BIT(DRM_MODE_BLEND_PREMULTI) |
@@ -1865,6 +2207,28 @@ static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 		    DRM_MODE_ROTATE_0, supported_rotations);
 
 	drm_plane_enable_fb_damage_clips(plane);
+
+	if (kms->plane_cust)
+		drm_object_attach_property(&plane->base, kms->plane_cust,
+					   DPU_PLANE_CUSTOM_NONE);
+	if (kms->fb_translation_mode)
+		drm_object_attach_property(&plane->base, kms->fb_translation_mode, 0);
+	if (kms->legacy_capabilities) {
+		if (dpu_plane_is_vig(plane, kms)) {
+			pdpu->legacy_scaler_v2 = dpu_plane_find_property(dev, "scaler_v2");
+			pdpu->legacy_csc_v1 = dpu_plane_find_property(dev, "csc_v1");
+			if (pdpu->legacy_scaler_v2)
+				drm_object_attach_property(&plane->base,
+							   pdpu->legacy_scaler_v2, 0);
+			if (pdpu->legacy_csc_v1)
+				drm_object_attach_property(&plane->base,
+							   pdpu->legacy_csc_v1, 0);
+		}
+
+		ret = dpu_plane_attach_legacy_caps(plane, kms, inline_rotation);
+		if (ret)
+			return ERR_PTR(ret);
+	}
 
 	DPU_DEBUG("%s created for pipe:%u id:%u\n", plane->name,
 					pipe, plane->base.id);

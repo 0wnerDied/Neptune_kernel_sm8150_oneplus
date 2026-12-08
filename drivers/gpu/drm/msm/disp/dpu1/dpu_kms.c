@@ -11,12 +11,18 @@
 
 #include <linux/debugfs.h>
 #include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
+#include <linux/iommu/qcom-video.h>
+#include <linux/of.h>
 #include <linux/of_irq.h>
+#include <linux/of_platform.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/pm_opp.h>
 
 #include <drm/drm_crtc.h>
 #include <drm/drm_file.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_property.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_writeback.h>
 
@@ -31,7 +37,10 @@
 #include "dpu_crtc.h"
 #include "dpu_encoder.h"
 #include "dpu_formats.h"
+#include "dpu_hw_ctl.h"
 #include "dpu_hw_vbif.h"
+#include <drm/msm_dpu.h>
+
 #include "dpu_kms.h"
 #include "dpu_plane.h"
 #include "dpu_vbif.h"
@@ -54,6 +63,9 @@
 
 bool dpu_use_virtual_planes = true;
 module_param(dpu_use_virtual_planes, bool, 0);
+
+struct kmem_cache *dpu_plane_state_cache;
+struct kmem_cache *dpu_crtc_state_cache;
 
 static int dpu_kms_hw_init(struct msm_kms *kms);
 static void _dpu_kms_mmu_destroy(struct dpu_kms *dpu_kms);
@@ -362,9 +374,8 @@ dpu_kms_global_duplicate_state(struct drm_private_obj *obj)
 static void dpu_kms_global_destroy_state(struct drm_private_obj *obj,
 				      struct drm_private_state *state)
 {
-	struct dpu_global_state *dpu_state = to_dpu_global_state(state);
-
-	kfree(dpu_state);
+	if (state)
+		kfree(to_dpu_global_state(state));
 }
 
 static struct drm_private_state *
@@ -402,7 +413,11 @@ static const struct drm_private_state_funcs dpu_kms_global_state_funcs = {
 
 static void dpu_kms_global_obj_fini(struct dpu_kms *dpu_kms)
 {
+	if (!dpu_kms->global_state.dev)
+		return;
+
 	drm_atomic_private_obj_fini(&dpu_kms->global_state);
+	dpu_kms->global_state.dev = NULL;
 }
 
 static int dpu_kms_parse_data_bus_icc_path(struct dpu_kms *dpu_kms)
@@ -410,17 +425,23 @@ static int dpu_kms_parse_data_bus_icc_path(struct dpu_kms *dpu_kms)
 	struct icc_path *path0;
 	struct icc_path *path1;
 	struct device *dpu_dev = &dpu_kms->pdev->dev;
+	struct device_node *np = dpu_dev->of_node;
 
 	path0 = msm_icc_get(dpu_dev, "mdp0-mem");
-	path1 = msm_icc_get(dpu_dev, "mdp1-mem");
-
 	if (IS_ERR_OR_NULL(path0))
 		return PTR_ERR_OR_ZERO(path0);
 
 	dpu_kms->path[0] = path0;
 	dpu_kms->num_paths = 1;
 
-	if (!IS_ERR_OR_NULL(path1)) {
+	if (!of_property_present(np, "interconnects"))
+		np = dpu_dev->parent->of_node;
+
+	if (of_property_match_string(np, "interconnect-names", "mdp1-mem") >= 0) {
+		path1 = msm_icc_get(dpu_dev, "mdp1-mem");
+		if (IS_ERR(path1))
+			return PTR_ERR(path1);
+
 		dpu_kms->path[1] = path1;
 		dpu_kms->num_paths++;
 	}
@@ -437,10 +458,11 @@ static void dpu_kms_disable_vblank(struct msm_kms *kms, struct drm_crtc *crtc)
 	dpu_crtc_vblank(crtc, false);
 }
 
-static void dpu_kms_enable_commit(struct msm_kms *kms)
+static int dpu_kms_enable_commit(struct msm_kms *kms)
 {
 	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
-	pm_runtime_get_sync(&dpu_kms->pdev->dev);
+
+	return pm_runtime_resume_and_get(&dpu_kms->pdev->dev);
 }
 
 static void dpu_kms_disable_commit(struct msm_kms *kms)
@@ -449,17 +471,21 @@ static void dpu_kms_disable_commit(struct msm_kms *kms)
 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
 }
 
-static int dpu_kms_check_mode_changed(struct msm_kms *kms, struct drm_atomic_commit *state)
+static int dpu_kms_atomic_check(struct msm_kms *kms, struct drm_atomic_commit *state)
 {
 	struct drm_crtc_state *new_crtc_state;
 	struct drm_crtc_state *old_crtc_state;
 	struct drm_crtc *crtc;
-	int i;
+	int i, ret;
 
 	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i)
 		dpu_crtc_check_mode_changed(old_crtc_state, new_crtc_state);
 
-	return 0;
+	ret = drm_atomic_helper_check(state->dev, state);
+	if (ret)
+		return ret;
+
+	return dpu_core_perf_atomic_check(to_dpu_kms(kms), state);
 }
 
 static void dpu_kms_flush_commit(struct msm_kms *kms, unsigned crtc_mask)
@@ -487,6 +513,38 @@ static void dpu_kms_complete_commit(struct msm_kms *kms, unsigned crtc_mask)
 		dpu_crtc_complete_commit(crtc);
 
 	DPU_ATRACE_END("kms_complete_commit");
+}
+
+static int dpu_kms_wait_for_encoder(struct drm_crtc *crtc,
+				    struct drm_encoder *encoder)
+{
+	struct drm_pending_vblank_event *event;
+	struct dma_fence *release = NULL;
+	int ret;
+
+	if (crtc->legacy_output_fence_property &&
+	    dpu_encoder_get_intf_mode(encoder) == INTF_MODE_CMD) {
+		scoped_guard(spinlock_irq, &crtc->dev->event_lock) {
+			event = to_dpu_crtc(crtc)->event;
+			if (event && event->legacy_output_fence)
+				release = dma_fence_get(event->base.fence);
+		}
+	}
+
+	if (!release)
+		return dpu_encoder_wait_for_commit_done(encoder);
+
+	/* The command engine can still read the buffer after CTL_START. */
+	ret = dpu_encoder_wait_for_tx_complete(encoder);
+	if (ret) {
+		guard(spinlock_irq)(&crtc->dev->event_lock);
+		event = to_dpu_crtc(crtc)->event;
+		if (event && event->base.fence == release)
+			dma_fence_set_error(release, ret);
+	}
+	dma_fence_put(release);
+
+	return ret;
 }
 
 static void dpu_kms_wait_for_commit_done(struct msm_kms *kms,
@@ -522,7 +580,7 @@ static void dpu_kms_wait_for_commit_done(struct msm_kms *kms,
 		 * mode panels. This may be a no-op for command mode panels.
 		 */
 		trace_dpu_kms_wait_for_commit_done(DRMID(crtc));
-		ret = dpu_encoder_wait_for_commit_done(encoder);
+		ret = dpu_kms_wait_for_encoder(crtc, encoder);
 		if (ret && ret != -EWOULDBLOCK) {
 			DPU_ERROR("wait for commit done returned %d\n", ret);
 			break;
@@ -799,10 +857,81 @@ static int _dpu_kms_setup_displays(struct drm_device *dev,
 	return rc;
 }
 
-#define MAX_PLANES 20
-static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
+static struct drm_property_blob *dpu_kms_legacy_crtc_caps(struct dpu_kms *kms,
+							 u32 hw_version)
 {
+	const struct dpu_caps *caps = kms->catalog->caps;
+	const struct dpu_perf_cfg *perf = kms->catalog->perf;
+	bool v2 = IS_ENABLED(CONFIG_ARCH_QCOM) && oneplus_sm8150_revision() == 2;
+	char *info __free(kfree) = NULL;
+
+	info = kasprintf(GFP_KERNEL,
+			"hw_version=%u\n"
+			"max_linewidth=%u\n"
+			"max_blendstages=%u\n"
+			"qseed_type=qseed3\n"
+			"UBWC version=768\n"
+			"UBWC macrotile_mode=0\n"
+			"UBWC highest banking bit=2\n"
+			"UBWC swizzle=0\n"
+			"has_src_split=%u\n"
+			"max_bandwidth_low=%llu\n"
+			"max_bandwidth_high=%llu\n"
+			"min_core_ib=%llu\n"
+			"min_llcc_ib=%llu\n"
+			"min_dram_ib=%llu\n"
+			"max_mdp_clk=%llu\n"
+			"core_ib_ff=6.0\n"
+			"core_clk_ff=1.0\n"
+			"comp_ratio_rt=NV12/5/1/1.23 AB24/5/1/1.23 XB24/5/1/1.23\n"
+			"comp_ratio_nrt=NV12/5/1/1.25 AB24/5/1/1.25 XB24/5/1/1.25\n"
+			"dest_scale_prefill_lines=3\n"
+			"undersized_prefill_lines=2\n"
+			"macrotile_prefill_lines=4\n"
+			"yuv_nv12_prefill_lines=8\n"
+			"linear_prefill_lines=1\n"
+			"downscaling_prefill_lines=1\n"
+			"xtra_prefill_lines=2\n"
+			"amortizable_threshold=25\n"
+			"min_prefill_lines=%u\n"
+			"num_mnoc_ports=2\n"
+			"axi_bus_width=32\n"
+			"sec_ui_blendstage=10\n"
+			"ubwc_bw_calc_ver=1\n"
+			"use_baselayer_for_stage=0\n",
+			hw_version, caps->max_mixer_width,
+			caps->max_mixer_blendstages - DPU_STAGE_0,
+			caps->has_src_split,
+			1000ULL * perf->max_bw_low, 1000ULL * perf->max_bw_high,
+			v2 ? 0 : 1000ULL * perf->min_core_ib,
+			v2 ? 0 : 1000ULL * perf->min_llcc_ib,
+			1000ULL * perf->min_dram_ib,
+			kms->perf.max_core_clk_rate, perf->min_prefill_lines);
+	if (!info)
+		return ERR_PTR(-ENOMEM);
+
+	return drm_property_create_blob(kms->dev, strlen(info) + 1, info);
+}
+
+static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms, u32 hw_version)
+{
+	static const char * const perf_names[DPU_SDE_PERF_COUNT] = {
+		[DPU_SDE_CORE_CLK] = "core_clk",
+		[DPU_SDE_CORE_AB] = "core_ab",
+		[DPU_SDE_CORE_IB] = "core_ib",
+		[DPU_SDE_LLCC_AB] = "llcc_ab",
+		[DPU_SDE_LLCC_IB] = "llcc_ib",
+		[DPU_SDE_DRAM_AB] = "dram_ab",
+		[DPU_SDE_DRAM_IB] = "dram_ib",
+	};
+	static const struct drm_prop_enum_list fb_translation_modes[] = {
+		{ 0, "non_sec" },
+		{ 1, "sec" },
+		{ 2, "non_sec_direct_translation" },
+		{ 3, "sec_direct_translation" },
+	};
 	struct drm_device *dev;
+	struct drm_property_blob *crtc_caps = NULL;
 	struct drm_plane *primary_planes[MAX_PLANES], *plane;
 	struct drm_plane *cursor_planes[MAX_PLANES] = { NULL };
 	struct drm_crtc *crtc;
@@ -834,6 +963,46 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
 	}
 
 	max_crtc_count = min(catalog->mixer_count, num_encoders);
+
+	if (dpu_kms->base.protected_scanout) {
+		dpu_kms->fb_translation_mode =
+			drm_property_create_enum(dev, 0, "fb_translation_mode",
+						 fb_translation_modes,
+						 ARRAY_SIZE(fb_translation_modes));
+		if (!dpu_kms->fb_translation_mode)
+			return -ENOMEM;
+	}
+
+	if (oneplus_sm8150_machine()) {
+		dev->mode_config.extra_mode_flags |= DRM_MODE_FLAG_CMD_MODE_PANEL;
+		dpu_kms->legacy_capabilities =
+			drm_property_create(dev, DRM_MODE_PROP_IMMUTABLE |
+					    DRM_MODE_PROP_BLOB, "capabilities", 0);
+		if (!dpu_kms->legacy_capabilities)
+			return -ENOMEM;
+
+		for (i = 0; i < DPU_SDE_PERF_COUNT; i++) {
+			dpu_kms->legacy_perf[i] =
+				drm_property_create_range(dev, 0, perf_names[i], 0, U64_MAX);
+			if (!dpu_kms->legacy_perf[i])
+				return -ENOMEM;
+		}
+
+		crtc_caps = dpu_kms_legacy_crtc_caps(dpu_kms, hw_version);
+		if (IS_ERR(crtc_caps))
+			return PTR_ERR(crtc_caps);
+
+		ret = dpu_plane_create_legacy_properties(dpu_kms);
+		if (ret)
+			return ret;
+
+		dpu_kms->plane_cust =
+			drm_property_create_range(dev, 0, "PLANE_CUST",
+						  DPU_PLANE_CUSTOM_NONE,
+						  DPU_PLANE_CUSTOM_AOD);
+		if (!dpu_kms->plane_cust)
+			return -ENOMEM;
+	}
 
 	/* Create the planes, keeping track of one primary/cursor per crtc */
 	for (i = 0; i < catalog->sspp_count; i++) {
@@ -877,6 +1046,9 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
 			ret = PTR_ERR(crtc);
 			return ret;
 		}
+		if (crtc_caps)
+			drm_object_attach_property(&crtc->base, dpu_kms->legacy_capabilities,
+						   crtc_caps->base.id);
 	}
 
 	/* All CRTCs are compatible with all encoders */
@@ -890,7 +1062,6 @@ static void _dpu_kms_hw_destroy(struct dpu_kms *dpu_kms)
 {
 	dpu_kms->hw_intr = NULL;
 
-	/* safe to call these more than once during shutdown */
 	_dpu_kms_mmu_destroy(dpu_kms);
 
 	dpu_kms->hw_vbif = NULL;
@@ -913,12 +1084,27 @@ static void dpu_kms_destroy(struct msm_kms *kms)
 
 	dpu_kms = to_dpu_kms(kms);
 
+	scoped_guard(mutex, &dpu_kms->fingerprint_lock) {
+		WRITE_ONCE(dpu_kms->fingerprint_connector, NULL);
+		dpu_kms->fingerprint_owner = NULL;
+		dpu_kms->fingerprint_ready = false;
+		WRITE_ONCE(dpu_kms->fingerprint_dim_active, false);
+		WRITE_ONCE(dpu_kms->fingerprint_doze_active, false);
+		WRITE_ONCE(dpu_kms->fingerprint_press_active, false);
+		dpu_kms->fingerprint_ops = NULL;
+		dpu_kms->fingerprint_data = NULL;
+		dpu_kms->dc_connector = NULL;
+		dpu_kms->dc_ops = NULL;
+		dpu_kms->dc_data = NULL;
+	}
 	_dpu_kms_hw_destroy(dpu_kms);
 
 	msm_kms_destroy(&dpu_kms->base);
 
-	if (dpu_kms->rpm_enabled)
+	if (dpu_kms->rpm_enabled) {
 		pm_runtime_disable(&dpu_kms->pdev->dev);
+		dpu_kms->rpm_enabled = false;
+	}
 }
 
 static int dpu_irq_postinstall(struct msm_kms *kms)
@@ -1074,7 +1260,7 @@ static const struct msm_kms_funcs kms_funcs = {
 	.irq             = dpu_core_irq,
 	.enable_commit   = dpu_kms_enable_commit,
 	.disable_commit  = dpu_kms_disable_commit,
-	.check_mode_changed = dpu_kms_check_mode_changed,
+	.atomic_check    = dpu_kms_atomic_check,
 	.flush_commit    = dpu_kms_flush_commit,
 	.wait_flush      = dpu_kms_wait_flush,
 	.complete_commit = dpu_kms_complete_commit,
@@ -1135,6 +1321,59 @@ unsigned long dpu_kms_get_clk_rate(struct dpu_kms *dpu_kms, char *clock_name)
 
 #define	DPU_PERF_DEFAULT_MAX_CORE_CLK_RATE	412500000
 
+static int dpu_kms_set_max_core_rate(struct device *dev)
+{
+	unsigned long max_freq = ULONG_MAX;
+	struct dev_pm_opp *opp;
+
+	opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
+	if (!IS_ERR(opp))
+		dev_pm_opp_put(opp);
+
+	return dev_pm_opp_set_rate(dev, max_freq);
+}
+
+static int dpu_kms_drain_boot_display(struct dpu_kms *dpu_kms)
+{
+	struct dpu_rm *rm = &dpu_kms->rm;
+	struct dpu_hw_intf *intf = dpu_rm_get_intf(rm, INTF_1);
+	bool reset_any = false;
+	int i, drain_ret, ret;
+
+	if (!intf)
+		return -ENODEV;
+
+	drain_ret = dpu_hw_intf_drain_boot_stream(intf);
+
+	for (i = 0; i < ARRAY_SIZE(rm->ctl_blks); i++) {
+		struct dpu_hw_blk *blk = rm->ctl_blks[i];
+		struct dpu_hw_ctl *ctl;
+
+		if (!blk)
+			continue;
+
+		ctl = to_dpu_hw_ctl(blk);
+		if (!dpu_hw_ctl_has_intf(ctl, intf->idx))
+			continue;
+
+		ret = ctl->ops.reset(ctl);
+		if (ret)
+			return ret;
+
+		if (ctl->ops.reset_intf_cfg)
+			ctl->ops.reset_intf_cfg(ctl, NULL);
+		else if (ctl->ops.clear_all_blendstages)
+			ctl->ops.clear_all_blendstages(ctl);
+
+		reset_any = true;
+	}
+
+	if (drain_ret && !reset_any)
+		return drain_ret;
+
+	return 0;
+}
+
 static int dpu_kms_hw_init(struct msm_kms *kms)
 {
 	struct dpu_kms *dpu_kms;
@@ -1154,14 +1393,16 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 	dev->mode_config.cursor_width = 512;
 	dev->mode_config.cursor_height = 512;
 
-	drm_atomic_private_obj_init(dpu_kms->dev, &dpu_kms->global_state,
-				    &dpu_kms_global_state_funcs);
+	rc = drm_atomic_private_obj_init(dev, &dpu_kms->global_state,
+					 &dpu_kms_global_state_funcs);
+	if (rc)
+		return rc;
 
 	atomic_set(&dpu_kms->bandwidth_ref, 0);
 
 	rc = pm_runtime_resume_and_get(&dpu_kms->pdev->dev);
 	if (rc < 0)
-		goto error;
+		return rc;
 
 	core_rev = readl_relaxed(dpu_kms->mmio + 0x0);
 
@@ -1171,16 +1412,6 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 	if (!dpu_kms->catalog) {
 		DPU_ERROR("device config not known!\n");
 		rc = -EINVAL;
-		goto err_pm_put;
-	}
-
-	/*
-	 * Now we need to read the HW catalog and initialize resources such as
-	 * clocks, regulators, GDSC/MMAGIC, ioremap the register ranges etc
-	 */
-	rc = _dpu_kms_mmu_init(dpu_kms);
-	if (rc) {
-		DPU_ERROR("dpu_kms_mmu_init failed: %d\n", rc);
 		goto err_pm_put;
 	}
 
@@ -1200,6 +1431,26 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 	rc = dpu_rm_init(dev, &dpu_kms->rm, dpu_kms->catalog, dpu_kms->mdss, dpu_kms->mmio);
 	if (rc) {
 		DPU_ERROR("rm init failed: %d\n", rc);
+		goto err_pm_put;
+	}
+
+	if (oneplus_sm8150_machine()) {
+		rc = dpu_kms_drain_boot_display(dpu_kms);
+		if (rc) {
+			DPU_ERROR("failed to stop firmware scanout: %d\n", rc);
+			goto err_pm_put;
+		}
+
+		rc = dpu_kms_set_max_core_rate(dev->dev);
+		if (rc) {
+			DPU_ERROR("failed to set the initial core rate: %d\n", rc);
+			goto err_pm_put;
+		}
+	}
+
+	rc = _dpu_kms_mmu_init(dpu_kms);
+	if (rc) {
+		DPU_ERROR("dpu_kms_mmu_init failed: %d\n", rc);
 		goto err_pm_put;
 	}
 
@@ -1271,7 +1522,7 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 	 * _dpu_kms_drm_obj_init should create the DRM related objects
 	 * i.e. CRTCs, planes, encoders, connectors and so forth
 	 */
-	rc = _dpu_kms_drm_obj_init(dpu_kms);
+	rc = _dpu_kms_drm_obj_init(dpu_kms, core_rev);
 	if (rc) {
 		DPU_ERROR("modeset init failed: %d\n", rc);
 		goto err_pm_put;
@@ -1285,11 +1536,166 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 
 err_pm_put:
 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
-error:
-	_dpu_kms_hw_destroy(dpu_kms);
-
 	return rc;
 }
+
+struct dpu_kms *dpu_kms_oneplus_connector(struct drm_connector *connector)
+{
+	struct drm_device *dev = connector->dev;
+	struct msm_drm_private *priv;
+	struct dpu_kms *kms;
+
+	if (connector->connector_type != DRM_MODE_CONNECTOR_DSI ||
+	    !connector->legacy_lp_property ||
+	    dev->mode_config.funcs->atomic_check != msm_atomic_check)
+		return NULL;
+
+	priv = dev->dev_private;
+	if (!priv || !priv->kms || priv->kms->funcs != &kms_funcs)
+		return NULL;
+
+	kms = to_dpu_kms(priv->kms);
+	return kms->plane_cust && kms->catalog ? kms : NULL;
+}
+
+int msm_dpu_register_fingerprint_panel(struct drm_connector *connector,
+				       const struct msm_dpu_fingerprint_panel_ops *ops,
+				       void *data)
+{
+	struct dpu_kms *kms = dpu_kms_oneplus_connector(connector);
+
+	if (!kms)
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	if (kms->fingerprint_connector)
+		return -EBUSY;
+
+	WRITE_ONCE(kms->fingerprint_connector, connector);
+	kms->fingerprint_ops = ops;
+	kms->fingerprint_data = data;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_register_fingerprint_panel);
+
+void msm_dpu_unregister_fingerprint_panel(struct drm_connector *connector)
+{
+	struct dpu_kms *kms = dpu_kms_oneplus_connector(connector);
+
+	if (!kms)
+		return;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	if (kms->fingerprint_connector != connector)
+		return;
+
+	if (kms->fingerprint_owner) {
+		kms->fingerprint_ops->set_hbm(kms->fingerprint_data,
+					     MSM_DPU_FINGERPRINT_NORMAL, false);
+		kms->fingerprint_ops->report_ready(kms->fingerprint_data, false);
+	}
+	kms->fingerprint_ready = false;
+	WRITE_ONCE(kms->fingerprint_dim_active, false);
+	WRITE_ONCE(kms->fingerprint_doze_active, false);
+	WRITE_ONCE(kms->fingerprint_press_active, false);
+	WRITE_ONCE(kms->fingerprint_connector, NULL);
+	kms->fingerprint_owner = NULL;
+	kms->fingerprint_ops = NULL;
+	kms->fingerprint_data = NULL;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_unregister_fingerprint_panel);
+
+int msm_dpu_register_dc_dimming_panel(struct drm_connector *connector,
+				      const struct msm_dpu_dc_dimming_ops *ops,
+				      void *data)
+{
+	struct dpu_kms *kms = dpu_kms_oneplus_connector(connector);
+
+	if (!kms || !kms->catalog->dspp_count ||
+	    !kms->catalog->dspp[0].sblk || !kms->catalog->dspp[0].sblk->pcc.base)
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	if (kms->dc_connector)
+		return -EBUSY;
+
+	kms->dc_connector = connector;
+	kms->dc_ops = ops;
+	kms->dc_data = data;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_register_dc_dimming_panel);
+
+void msm_dpu_unregister_dc_dimming_panel(struct drm_connector *connector)
+{
+	struct dpu_kms *kms = dpu_kms_oneplus_connector(connector);
+
+	if (!kms)
+		return;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	if (kms->dc_connector != connector)
+		return;
+
+	if (kms->dc_ops->prepare(kms->dc_data, (struct msm_dpu_dc_dimming){}) > 0)
+		kms->dc_ops->finish(kms->dc_data, (struct msm_dpu_dc_dimming){});
+	kms->dc_connector = NULL;
+	kms->dc_ops = NULL;
+	kms->dc_data = NULL;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_unregister_dc_dimming_panel);
+
+int msm_dpu_register_panel_ops(struct drm_connector *connector,
+			       const struct msm_dpu_panel_ops *ops,
+			       void *data)
+{
+	struct dpu_kms *kms = dpu_kms_oneplus_connector(connector);
+
+	if (!kms)
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	if (kms->panel_connector)
+		return -EBUSY;
+
+	kms->panel_connector = connector;
+	kms->panel_ops = ops;
+	kms->panel_data = data;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_register_panel_ops);
+
+void msm_dpu_unregister_panel_ops(struct drm_connector *connector)
+{
+	struct dpu_kms *kms = dpu_kms_oneplus_connector(connector);
+
+	if (!kms)
+		return;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	if (kms->panel_connector != connector)
+		return;
+
+	kms->panel_connector = NULL;
+	kms->panel_ops = NULL;
+	kms->panel_data = NULL;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_unregister_panel_ops);
+
+bool msm_dpu_report_panel_dead(struct drm_connector *connector)
+{
+	u8 dead = 1;
+
+	if (!dpu_kms_oneplus_connector(connector))
+		return false;
+
+	return msm_legacy_event_send(connector->dev, &connector->base,
+				     DRM_EVENT_PANEL_DEAD, &dead, sizeof(dead));
+}
+EXPORT_SYMBOL_GPL(msm_dpu_report_panel_dead);
 
 static int dpu_kms_init(struct drm_device *ddev)
 {
@@ -1297,22 +1703,27 @@ static int dpu_kms_init(struct drm_device *ddev)
 	struct device *dev = ddev->dev;
 	struct platform_device *pdev = to_platform_device(dev);
 	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
-	struct dev_pm_opp *opp;
-	int ret = 0;
-	unsigned long max_freq = ULONG_MAX;
+	int ret;
 
-	opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
-	if (!IS_ERR(opp))
-		dev_pm_opp_put(opp);
+	if (!oneplus_sm8150_machine())
+		dpu_kms_set_max_core_rate(dev);
 
-	dev_pm_opp_set_rate(dev, max_freq);
-
+	mutex_init(&dpu_kms->fingerprint_lock);
 	ret = msm_kms_init(&dpu_kms->base, &kms_funcs);
 	if (ret) {
 		DPU_ERROR("failed to init kms, ret=%d\n", ret);
 		return ret;
 	}
 	dpu_kms->dev = ddev;
+
+	if (oneplus_sm8150_machine() &&
+	    dev->parent &&
+	    of_device_is_compatible(dev->parent->of_node, "qcom,sm8150-mdss") &&
+	    !strcmp(dev_name(dev->parent), "ae00000.qcom,mdss_mdp")) {
+		ret = drm_dev_set_primary_sysfs_parent(ddev, dev->parent);
+		if (ret)
+			return ret;
+	}
 
 	pm_runtime_enable(&pdev->dev);
 	dpu_kms->rpm_enabled = true;
@@ -1376,6 +1787,88 @@ static int dpu_kms_mmap_dpu(struct dpu_kms *dpu_kms)
 	return 0;
 }
 
+static void dpu_put_protected_scanout(void *data)
+{
+	put_device(data);
+}
+
+static int dpu_init_protected_scanout(struct dpu_kms *dpu_kms)
+{
+	struct device *dev = &dpu_kms->pdev->dev;
+	struct platform_device *pdev;
+	struct device *supplier;
+	struct device_node *np;
+	int ret;
+
+	np = of_parse_phandle(dev->of_node, "qcom,secure-context", 0);
+	if (!np)
+		return 0;
+
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		goto wait_for_supplier;
+
+	supplier = &pdev->dev;
+	if (!device_trylock(supplier))
+		goto put_supplier;
+	if (!device_is_bound(supplier)) {
+		device_unlock(supplier);
+		goto put_supplier;
+	}
+
+	if (!qcom_video_secure_context(supplier, QCOM_SECURE_BUFFER_PIXEL))
+		goto unavailable;
+
+	ret = devm_add_action(dev, dpu_put_protected_scanout, supplier);
+	if (ret)
+		goto unavailable;
+	if (!device_link_add(dev, supplier, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+		devm_remove_action(dev, dpu_put_protected_scanout, supplier);
+		goto unavailable;
+	}
+
+	dpu_kms->base.protected_scanout = supplier;
+	device_unlock(supplier);
+	return 0;
+
+unavailable:
+	dev_warn(dev, "protected scanout IOMMU context unavailable\n");
+	device_unlock(supplier);
+	put_device(supplier);
+	return 0;
+
+put_supplier:
+	put_device(supplier);
+wait_for_supplier:
+	/* Preserve probe ordering while the optional context can still bind. */
+	ret = driver_deferred_probe_check_state(dev);
+	if (ret == -EPROBE_DEFER)
+		return dev_err_probe(dev, ret, "waiting for protected scanout context\n");
+
+	return 0;
+}
+
+static void dpu_remove_mdss_compat_link(void *data)
+{
+	struct kobject *soc_kobj = data;
+
+	sysfs_remove_link(soc_kobj, "ae00000.qcom,mdss_mdp");
+}
+
+static void dpu_create_mdss_compat_link(struct device *dev)
+{
+	struct device *mdss = dev->parent;
+	struct device *soc = mdss ? mdss->parent : NULL;
+
+	if (!soc || !oneplus_sm8150_machine() ||
+	    !strcmp(dev_name(mdss), "ae00000.qcom,mdss_mdp"))
+		return;
+
+	if (!sysfs_create_link(&soc->kobj, &mdss->kobj, "ae00000.qcom,mdss_mdp"))
+		devm_add_action_or_reset(dev, dpu_remove_mdss_compat_link, &soc->kobj);
+}
+
 static int dpu_dev_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1391,6 +1884,11 @@ static int dpu_dev_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	dpu_kms->pdev = pdev;
+	dpu_create_mdss_compat_link(dev);
+
+	ret = dpu_init_protected_scanout(dpu_kms);
+	if (ret)
+		return ret;
 
 	ret = devm_pm_opp_set_clkname(dev, "core");
 	if (ret)
@@ -1514,7 +2012,7 @@ static const struct of_device_id dpu_dt_match[] = {
 	{ .compatible = "qcom,sm8650-dpu", .data = &dpu_sm8650_cfg, },
 	{ .compatible = "qcom,sm8750-dpu", .data = &dpu_sm8750_cfg, },
 	{ .compatible = "qcom,x1e80100-dpu", .data = &dpu_x1e80100_cfg, },
-	{}
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, dpu_dt_match);
 
@@ -1529,12 +2027,40 @@ static struct platform_driver dpu_driver = {
 	},
 };
 
+static int dpu_protected_probe(struct platform_device *pdev)
+{
+	return dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+}
+
+static const struct of_device_id dpu_protected_dt_match[] = {
+	{ .compatible = "qcom,sm8150-dpu-protected" },
+	{ .compatible = "" },
+};
+MODULE_DEVICE_TABLE(of, dpu_protected_dt_match);
+
+static struct platform_driver dpu_protected_driver = {
+	.probe = dpu_protected_probe,
+	.driver = {
+		.name = "msm_dpu_protected",
+		.of_match_table = dpu_protected_dt_match,
+		.suppress_bind_attrs = true,
+	},
+};
+
 void __init msm_dpu_register(void)
 {
+	dpu_plane_state_cache = KMEM_CACHE(dpu_plane_state, SLAB_HWCACHE_ALIGN);
+	dpu_crtc_state_cache = KMEM_CACHE(dpu_crtc_state, SLAB_HWCACHE_ALIGN);
+	platform_driver_register(&dpu_protected_driver);
 	platform_driver_register(&dpu_driver);
 }
 
 void __exit msm_dpu_unregister(void)
 {
 	platform_driver_unregister(&dpu_driver);
+	platform_driver_unregister(&dpu_protected_driver);
+	kmem_cache_destroy(dpu_crtc_state_cache);
+	kmem_cache_destroy(dpu_plane_state_cache);
+	dpu_crtc_state_cache = NULL;
+	dpu_plane_state_cache = NULL;
 }

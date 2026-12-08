@@ -10,9 +10,12 @@
 #define _DPU_CRTC_H_
 
 #include <linux/kthread.h>
+#include <linux/workqueue.h>
+#include <drm/msm_dpu.h>
 #include <drm/drm_crtc.h>
 #include "dpu_kms.h"
 #include "dpu_core_perf.h"
+#include "dpu_hw_dspp.h"
 
 #define DPU_CRTC_NAME_SIZE	12
 
@@ -130,6 +133,9 @@ struct dpu_crtc_frame_event {
  * @drm_requested_vblank : Whether vblanks have been enabled in the encoder
  * @property_info : Opaque structure for generic property support
  * @property_defaults : Array of default values for generic property support
+ * @boot_report   : early scanout samples for the OnePlus boot console
+ * @input_wait_plane: Plane ID during an SDE acquire fence wait, zero when idle
+ * @pp_done_count : completed OnePlus command mode transfers
  * @vblank_cb_count : count of vblank callback since last reset
  * @play_count    : frame count between crtc enable and disable
  * @vblank_cb_time  : ktime at vblank count reset
@@ -150,7 +156,10 @@ struct dpu_crtc_frame_event {
  * @event_worker  : Event worker queue
  * @event_lock    : Spinlock around event handling code
  * @phandle: Pointer to power handler
- * @cur_perf      : current performance committed to clock/bandwidth driver
+ * @cur_perf      : current clock request and upper bound of applied bandwidth votes
+ * @bus_vote_failed: retry all paths after a partial bandwidth update
+ * @handoff_ready: scanout has acquired its clock and bandwidth votes
+ * @last_sf_commit_ns: monotonic timestamp of last non-DC atomic commit
  * @crc_source    : CRC source
  */
 struct dpu_crtc {
@@ -160,9 +169,15 @@ struct dpu_crtc {
 	struct drm_pending_vblank_event *event;
 	u32 vsync_count;
 
+	struct delayed_work boot_report;
+	u32 input_wait_plane;
+	u32 pp_done_count;
 	u32 vblank_cb_count;
 	u64 play_count;
 	ktime_t vblank_cb_time;
+	ktime_t vblank_last_cb_time;
+	struct device *sde_kdev;
+	struct kernfs_node *vsync_event_sf;
 	bool enabled;
 
 	struct list_head feature_list;
@@ -181,8 +196,15 @@ struct dpu_crtc {
 	spinlock_t event_lock;
 
 	struct dpu_core_perf_params cur_perf;
+	bool bus_vote_failed;
+	bool handoff_ready;
 
 	struct dpu_crtc_smmu_state_data smmu_state;
+	atomic64_t last_sf_commit_ns;
+	struct msm_dpu_dc_dimming applied_dc_pcc;
+	struct msm_dpu_dc_dimming applied_dc_gc;
+	struct dpu_hw_gc_lut gc_lut;
+	u8 applied_dc_dither;
 };
 
 #define to_dpu_crtc(x) container_of(x, struct dpu_crtc, base)
@@ -190,13 +212,14 @@ struct dpu_crtc {
 /**
  * struct dpu_crtc_state - dpu container for atomic crtc state
  * @base: Base drm crtc state structure
- * @bw_control    : true if bw/clk controlled by core bw/clk properties
- * @bw_split_vote : true if bw controlled by llcc/dram bw properties
+ * @legacy_perf: SDE clock in Hz and bandwidth requests in bytes per second
+ * @legacy_color: References to the active OnePlus SDE color blobs
+ * @legacy_split_bw: the composer supplied separate LLCC or DRAM votes
  * @lm_bounds     : LM boundaries based on current mode full resolution, no ROI.
  *                  Origin top left of CRTC.
  * @property_state: Local storage for msm_prop properties
  * @property_values: Current crtc property values
- * @input_fence_timeout_ns : Cached input fence timeout, in ns
+ * @input_fence_deadline: Shared deadline in jiffies for SDE acquire fences
  * @new_perf: new performance state being requested
  * @num_mixers    : Number of mixers in use
  * @mixers        : List of active mixers
@@ -204,15 +227,24 @@ struct dpu_crtc {
  * @hw_ctls       : List of active ctl paths
  * @crc_source    : CRC source
  * @crc_frame_skip_count: Number of frames skipped before getting CRC
+ * @fingerprint_dim_alpha: Requested opacity of the optical dim layer
+ * @fingerprint_dim_stage: Validated blend stage for the optical dim layer
  */
+enum dpu_fingerprint_dim_request {
+	DPU_FINGERPRINT_OFF,
+	DPU_FINGERPRINT_DIM_NORMAL,
+	DPU_FINGERPRINT_DIM_DOZE,
+	DPU_FINGERPRINT_AUTH_DONE,
+};
+
 struct dpu_crtc_state {
 	struct drm_crtc_state base;
 
-	bool bw_control;
-	bool bw_split_vote;
+	u64 legacy_perf[DPU_SDE_PERF_COUNT];
+	struct drm_property_blob *legacy_color[DPU_SDE_COLOR_COUNT];
 	struct drm_rect lm_bounds[CRTC_DUAL_MIXERS];
 
-	uint64_t input_fence_timeout_ns;
+	unsigned long input_fence_deadline;
 
 	struct dpu_core_perf_params new_perf;
 
@@ -225,6 +257,19 @@ struct dpu_crtc_state {
 
 	enum dpu_crtc_crc_source crc_source;
 	int crc_frame_skip_count;
+
+	enum dpu_fingerprint_dim_request fingerprint_request;
+	bool fingerprint_doze;
+	bool fingerprint_press_requested;
+	bool fingerprint_press_visible;
+	u8 fingerprint_dim_alpha;
+	int fingerprint_result;
+	enum dpu_stage fingerprint_dim_stage;
+	struct msm_dpu_dc_dimming dc_dimming;
+	int dc_result;
+	bool dc_internal_commit;
+	bool seamless_mode_switch;
+	bool legacy_split_bw;
 };
 
 #define to_dpu_crtc_state(x) \
@@ -243,6 +288,8 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 				struct drm_crtc_state *new_crtc_state);
 
 int dpu_crtc_vblank(struct drm_crtc *crtc, bool en);
+
+u8 dpu_crtc_get_dither_mode(struct drm_crtc *crtc);
 
 void dpu_crtc_vblank_callback(struct drm_crtc *crtc);
 

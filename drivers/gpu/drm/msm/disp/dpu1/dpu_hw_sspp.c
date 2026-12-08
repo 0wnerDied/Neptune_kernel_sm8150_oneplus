@@ -473,11 +473,31 @@ static void dpu_hw_sspp_setup_sourceaddress(struct dpu_sw_pipe *pipe,
 		struct dpu_hw_fmt_layout *layout)
 {
 	struct dpu_hw_sspp *ctx = pipe->sspp;
-	u32 ystride0, ystride1;
+	u32 mask, ystride0, ystride1;
 	int i;
 
 	if (!ctx)
 		return;
+
+	if (pipe->multirect_index == DPU_SSPP_RECT_SOLO)
+		mask = 0xf;
+	else if (pipe->multirect_index == DPU_SSPP_RECT_0)
+		mask = 0x5;
+	else
+		mask = 0xa;
+
+	if (layout->protected_scanout || (ctx->protected_mask & mask)) {
+		u32 status = DPU_REG_READ(&ctx->hw, SSPP_SRC_ADDR_SW_STATUS);
+
+		status &= ~mask;
+		if (layout->protected_scanout)
+			status |= mask;
+
+		DPU_REG_WRITE(&ctx->hw, SSPP_SRC_ADDR_SW_STATUS, status);
+		ctx->protected_mask = status & 0xf;
+		/* Both rectangles use this status register. */
+		wmb();
+	}
 
 	if (pipe->multirect_index == DPU_SSPP_RECT_SOLO) {
 		for (i = 0; i < ARRAY_SIZE(layout->plane_addr); i++)

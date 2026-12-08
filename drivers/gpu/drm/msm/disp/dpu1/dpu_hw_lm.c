@@ -26,6 +26,7 @@
 #define LM_FG_COLOR_FILL_COLOR_1         0x0C
 #define LM_FG_COLOR_FILL_SIZE            0x10
 #define LM_FG_COLOR_FILL_XY              0x14
+#define LM_BLEND_COLOR_FILL_EN           BIT(16)
 
 /* >= v12 DPU */
 #define LM_BG_SRC_SEL_V12                0x14
@@ -144,6 +145,41 @@ static void dpu_hw_lm_setup_blend_config_combined_alpha(struct dpu_hw_mixer *ctx
 	const_alpha = (bg_alpha >> 8) | ((fg_alpha >> 8) << 16);
 	DPU_REG_WRITE(c, LM_BLEND0_CONST_ALPHA + stage_off, const_alpha);
 	DPU_REG_WRITE(c, LM_BLEND0_OP + stage_off, blend_op);
+}
+
+static void dpu_hw_lm_clear_dim_layer(struct dpu_hw_mixer *ctx)
+{
+	struct dpu_hw_blk_reg_map *hw = &ctx->hw;
+	int offset;
+	u32 operation;
+
+	if (ctx->dim_stage == DPU_STAGE_BASE)
+		return;
+
+	offset = _stage_offset(ctx, ctx->dim_stage);
+	operation = DPU_REG_READ(hw, LM_BLEND0_OP + offset);
+	DPU_REG_WRITE(hw, LM_BLEND0_OP + offset, operation & ~LM_BLEND_COLOR_FILL_EN);
+	ctx->dim_stage = DPU_STAGE_BASE;
+}
+
+static void dpu_hw_lm_setup_dim_layer(struct dpu_hw_mixer *ctx,
+				      enum dpu_stage stage,
+				      u16 width, u16 height, u8 alpha)
+{
+	struct dpu_hw_blk_reg_map *hw = &ctx->hw;
+	int offset = _stage_offset(ctx, stage);
+
+	if (WARN_ON(offset < 0))
+		return;
+
+	DPU_REG_WRITE(hw, LM_FG_COLOR_FILL_COLOR_0 + offset, 0);
+	DPU_REG_WRITE(hw, LM_FG_COLOR_FILL_COLOR_1 + offset, (u32)alpha << 20);
+	DPU_REG_WRITE(hw, LM_FG_COLOR_FILL_SIZE + offset, (u32)height << 16 | width);
+	DPU_REG_WRITE(hw, LM_FG_COLOR_FILL_XY + offset, 0);
+	DPU_REG_WRITE(hw, LM_BLEND0_CONST_ALPHA + offset, (u32)alpha << 16 | (0xff - alpha));
+	DPU_REG_WRITE(hw, LM_BLEND0_OP + offset, LM_BLEND_COLOR_FILL_EN |
+		      DPU_BLEND_FG_ALPHA_FG_CONST | DPU_BLEND_BG_ALPHA_BG_CONST);
+	ctx->dim_stage = stage;
 }
 
 static void
@@ -381,6 +417,10 @@ struct dpu_hw_mixer *dpu_hw_lm_init(struct drm_device *dev,
 		c->ops.setup_blend_config = dpu_hw_lm_setup_blend_config_combined_alpha;
 	else
 		c->ops.setup_blend_config = dpu_hw_lm_setup_blend_config;
+	if (mdss_ver->core_major_ver == 5 && mdss_ver->core_minor_ver == 0) {
+		c->ops.setup_dim_layer = dpu_hw_lm_setup_dim_layer;
+		c->ops.clear_dim_layer = dpu_hw_lm_clear_dim_layer;
+	}
 	if (mdss_ver->core_major_ver < 12) {
 		c->ops.setup_alpha_out = dpu_hw_lm_setup_color3;
 		c->ops.setup_border_color = dpu_hw_lm_setup_border_color;

@@ -14,18 +14,25 @@
 #include "dpu_hw_mdss.h"
 #include "dpu_hw_sspp.h"
 
+enum dpu_plane_custom_role {
+	DPU_PLANE_CUSTOM_NONE,
+	DPU_PLANE_CUSTOM_FINGERPRINT_ICON,
+	DPU_PLANE_CUSTOM_FINGERPRINT_PRESSED,
+	DPU_PLANE_CUSTOM_AOD,
+};
+
 /**
  * struct dpu_plane_state: Define dpu extension of drm plane state object
  * @base:	base drm plane state object
  * @pipe:	software pipe description array
  * @pipe_cfg:	software pipe configuration array
  * @stage:	assigned by crtc blender
+ * @custom_role: OnePlus layer role supplied by the compositor
  * @needs_qos_remap: qos remap settings need to be updated
  * @multirect_index: index of the rectangle of SSPP
  * @multirect_mode: parallel or time multiplex multirect mode
  * @pending:	whether the current update is still pending
- * @plane_fetch_bw: calculated BW per plane
- * @plane_clk: calculated clk per plane
+ * @legacy_input_fence: SDE acquire fence for this framebuffer
  * @needs_dirtyfb: whether attached CRTC needs pixel data explicitly flushed
  * @layout:     framebuffer memory layout
  */
@@ -34,14 +41,14 @@ struct dpu_plane_state {
 	struct dpu_sw_pipe pipe[PIPES_PER_PLANE];
 	struct dpu_sw_pipe_cfg pipe_cfg[PIPES_PER_PLANE];
 	enum dpu_stage stage;
+	enum dpu_plane_custom_role custom_role;
+	bool protected_scanout;
 	bool needs_qos_remap;
 	bool pending;
 
-	u64 plane_fetch_bw;
-	u64 plane_clk;
-
 	bool needs_dirtyfb;
 
+	struct dma_fence *legacy_input_fence;
 	struct dpu_hw_fmt_layout layout;
 };
 
@@ -50,7 +57,13 @@ struct dpu_plane_state {
 
 void dpu_plane_flush(struct drm_plane *plane);
 
+void dpu_plane_calc_perf(const struct drm_plane_state *state,
+			 const struct drm_display_mode *mode,
+			 struct dpu_core_perf_params *perf);
+
 void dpu_plane_set_error(struct drm_plane *plane, bool error);
+
+int dpu_plane_create_legacy_properties(struct dpu_kms *kms);
 
 struct drm_plane *dpu_plane_init(struct drm_device *dev,
 		uint32_t pipe, enum drm_plane_type type,

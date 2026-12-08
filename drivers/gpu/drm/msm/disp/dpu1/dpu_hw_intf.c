@@ -543,42 +543,51 @@ static void dpu_hw_intf_vsync_sel_v8(struct dpu_hw_intf *intf,
 	dpu_hw_intf_vsync_sel(intf, cfg);
 }
 
+static int dpu_hw_intf_wait_autorefresh(struct dpu_hw_intf *intf, u16 vdisplay)
+{
+	u32 line;
+
+	return read_poll_timeout_atomic(DPU_REG_READ, line,
+					!(u16)line || (vdisplay && (u16)line >= vdisplay),
+					DPU_ENC_MAX_POLL_TIMEOUT_US,
+					KICKOFF_TIMEOUT_MS * USEC_PER_MSEC, true,
+					&intf->hw, INTF_TEAR_LINE_COUNT);
+}
+
+int dpu_hw_intf_drain_boot_stream(struct dpu_hw_intf *intf)
+{
+	struct dpu_hw_pp_vsync_info info;
+	int ret = 0;
+
+	dpu_hw_intf_get_vsync_info(intf, &info);
+
+	/* A previous probe may have cleared the bit while a transfer was active. */
+	if (dpu_hw_intf_get_autorefresh_config(intf, NULL) ||
+	    (info.wr_ptr_line_count &&
+	     (!info.rd_ptr_init_val || info.wr_ptr_line_count < info.rd_ptr_init_val))) {
+		dpu_hw_intf_connect_external_te(intf, false);
+		dpu_hw_intf_setup_autorefresh_config(intf, 0, false);
+		ret = dpu_hw_intf_wait_autorefresh(intf, info.rd_ptr_init_val);
+	}
+
+	if (intf->mdss_ver->core_major_ver >= 5)
+		DPU_REG_WRITE(&intf->hw, INTF_CONFIG2, 0);
+
+	return ret;
+}
+
 static void dpu_hw_intf_disable_autorefresh(struct dpu_hw_intf *intf,
 					    uint32_t encoder_id, u16 vdisplay)
 {
-	struct dpu_hw_pp_vsync_info info;
-	int trial = 0;
-
-	/* If autorefresh is already disabled, we have nothing to do */
 	if (!dpu_hw_intf_get_autorefresh_config(intf, NULL))
 		return;
-
-	/*
-	 * If autorefresh is enabled, disable it and make sure it is safe to
-	 * proceed with current frame commit/push. Sequence followed is,
-	 * 1. Disable TE
-	 * 2. Disable autorefresh config
-	 * 4. Poll for frame transfer ongoing to be false
-	 * 5. Enable TE back
-	 */
 
 	dpu_hw_intf_connect_external_te(intf, false);
 	dpu_hw_intf_setup_autorefresh_config(intf, 0, false);
 
-	do {
-		udelay(DPU_ENC_MAX_POLL_TIMEOUT_US);
-		if ((trial * DPU_ENC_MAX_POLL_TIMEOUT_US)
-				> (KICKOFF_TIMEOUT_MS * USEC_PER_MSEC)) {
-			DPU_ERROR("enc%d intf%d disable autorefresh failed\n",
-				  encoder_id, intf->idx - INTF_0);
-			break;
-		}
-
-		trial++;
-
-		dpu_hw_intf_get_vsync_info(intf, &info);
-	} while (info.wr_ptr_line_count > 0 &&
-		 info.wr_ptr_line_count < vdisplay);
+	if (dpu_hw_intf_wait_autorefresh(intf, vdisplay))
+		DPU_ERROR("enc%d intf%d disable autorefresh failed\n",
+			  encoder_id, intf->idx - INTF_0);
 
 	dpu_hw_intf_connect_external_te(intf, true);
 

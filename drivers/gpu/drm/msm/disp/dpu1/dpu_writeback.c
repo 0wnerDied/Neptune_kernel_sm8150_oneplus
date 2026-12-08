@@ -60,6 +60,9 @@ static int dpu_wb_conn_atomic_check(struct drm_connector *connector,
 
 	fb = conn_state->writeback_job->fb;
 
+	if (msm_framebuffer_is_protected(fb))
+		return -EACCES;
+
 	DPU_DEBUG("[fb_id:%u][fb:%u,%u][mode:\"%s\":%ux%u]\n", fb->base.id, fb->width, fb->height,
 		  mode->name, mode->hdisplay, mode->vdisplay);
 
@@ -91,11 +94,15 @@ static const struct drm_connector_funcs dpu_wb_conn_funcs = {
 static int dpu_wb_conn_prepare_job(struct drm_writeback_connector *connector,
 		struct drm_writeback_job *job)
 {
-
 	struct dpu_wb_connector *dpu_wb_conn = to_dpu_wb_conn(connector);
+	int ret;
 
 	if (!job->fb)
 		return 0;
+
+	ret = msm_framebuffer_prepare(job->fb, false);
+	if (ret)
+		return ret;
 
 	dpu_encoder_prepare_wb_job(dpu_wb_conn->wb_enc, job);
 
@@ -110,6 +117,7 @@ static void dpu_wb_conn_cleanup_job(struct drm_writeback_connector *connector,
 	if (!job->fb)
 		return;
 
+	msm_framebuffer_cleanup(job->fb, false);
 	dpu_encoder_cleanup_wb_job(dpu_wb_conn->wb_enc, job);
 }
 

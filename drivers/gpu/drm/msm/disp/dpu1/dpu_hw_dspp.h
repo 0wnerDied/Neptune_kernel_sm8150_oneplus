@@ -26,11 +26,15 @@ struct dpu_hw_pcc_coeff {
  * @r: red coefficients.
  * @g: green coefficients.
  * @b: blue coefficients.
+ * @extended: program the additional PCC v4 coefficients
+ * @extra: constant, mixed and squared terms in register order
  */
 struct dpu_hw_pcc_cfg {
 	struct dpu_hw_pcc_coeff r;
 	struct dpu_hw_pcc_coeff g;
 	struct dpu_hw_pcc_coeff b;
+	bool extended;
+	u32 extra[8][3];
 };
 
 #define DPU_GAMMA_LUT_SIZE 1024
@@ -51,6 +55,41 @@ struct dpu_hw_gc_lut {
 	__u32 c1[PGC_TBL_LEN];
 	__u32 c2[PGC_TBL_LEN];
 };
+
+#define DPU_SDE_IGC_DITHER_ENABLE	BIT_ULL(0)
+
+struct dpu_sde_igc {
+	u64 flags;
+	u32 c0[256];
+	u32 c1[256];
+	u32 c2[256];
+	u32 strength;
+	u32 c0_last;
+	u32 c1_last;
+	u32 c2_last;
+};
+
+void dpu_sm8150_setup_igc(struct dpu_hw_dspp *dspp, void __iomem *mdp,
+			  const struct dpu_sde_igc *lut);
+
+#define DPU_SDE_GAMUT_MAP_ENABLE	BIT_ULL(0)
+#define DPU_SDE_GAMUT_MODE_17		1
+#define DPU_SDE_GAMUT_MODE_5		2
+#define DPU_SDE_GAMUT_MODE_13		3
+
+struct dpu_sde_gamut {
+	u64 flags;
+	u32 mode;
+	u32 scale_off[3][16];
+	struct {
+		u32 c2_c1;
+		u32 c0;
+	} col[4][1229];
+	u32 padding;
+};
+
+int dpu_sde_gamut_validate(const struct dpu_sde_gamut *lut);
+void dpu_sm8150_setup_gamut(struct dpu_hw_dspp *dspp, const struct dpu_sde_gamut *lut);
 
 /**
  * struct dpu_hw_dspp_ops - interface to the dspp hardware driver functions
@@ -107,6 +146,25 @@ static inline struct dpu_hw_dspp *to_dpu_hw_dspp(struct dpu_hw_blk *hw)
 struct dpu_hw_dspp *dpu_hw_dspp_init(struct drm_device *dev,
 				     const struct dpu_dspp_cfg *cfg,
 				     void __iomem *addr);
+
+struct dpu_hw_ctl;
+
+struct dpu_sde_pa_dither {
+	u64 flags;
+	u32 strength;
+	u32 offset_en;
+	u32 matrix[16];
+};
+
+struct dpu_sde_vlut {
+	u64 flags;
+	u32 val[256];
+};
+
+void dpu_sm8150_setup_pa_dither(struct dpu_hw_dspp *dspp,
+				const struct dpu_sde_pa_dither *cfg);
+void dpu_sm8150_setup_vlut(struct dpu_hw_dspp *dspp, struct dpu_hw_ctl *ctl,
+			   const struct dpu_sde_vlut *lut);
 
 #endif /*_DPU_HW_DSPP_H */
 

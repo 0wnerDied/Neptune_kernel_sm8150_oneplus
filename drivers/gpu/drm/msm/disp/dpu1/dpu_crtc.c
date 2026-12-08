@@ -7,21 +7,37 @@
  */
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
+#include <linux/device.h>
+#include <linux/kernfs.h>
 #include <linux/sort.h>
+#include <linux/sysfs.h>
 #include <linux/debugfs.h>
+#include <linux/dma-fence.h>
 #include <linux/ktime.h>
 #include <linux/bits.h>
+#include <linux/math64.h>
+#include <linux/of.h>
+#include <linux/oneplus/sm8150.h>
+#include <linux/pstore_ram.h>
+#include <linux/uaccess.h>
 
 #include <drm/drm_atomic.h>
+#include <drm/drm_atomic_uapi.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_color_mgmt.h>
+#include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_flip_work.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_mode.h>
+#include <drm/drm_modeset_lock.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_property.h>
 #include <drm/drm_rect.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_self_refresh_helper.h>
+#include <drm/msm_dpu.h>
 
 #include "dpu_kms.h"
 #include "dpu_hw_lm.h"
@@ -40,9 +56,8 @@
 
 /* timeout in ms waiting for frame done */
 #define DPU_CRTC_FRAME_DONE_TIMEOUT_MS	60
-
-#define	CONVERT_S3_15(val) \
-	(((((u64)val) & ~BIT_ULL(63)) >> 17) & GENMASK_ULL(17, 0))
+#define DPU_SDE_INPUT_FENCE_TIMEOUT	(10 * HZ)
+#define DPU_BOOT_REPORT_SECONDS		60
 
 static struct dpu_kms *_dpu_crtc_get_kms(struct drm_crtc *crtc)
 {
@@ -322,16 +337,16 @@ static bool dpu_crtc_get_scanout_position(struct drm_crtc *crtc,
 static void _dpu_crtc_setup_blend_cfg(struct dpu_crtc_mixer *mixer,
 				      struct dpu_plane_state *pstate,
 				      const struct msm_format *format,
-				      const struct dpu_mdss_version *mdss_ver)
+				      enum dpu_stage stage, u16 alpha)
 {
 	struct dpu_hw_mixer *lm = mixer->hw_lm;
 	u32 blend_op;
 	u32 fg_alpha, bg_alpha;
 
-	fg_alpha = pstate->base.alpha;
+	fg_alpha = alpha;
 
 	/* default to opaque blending */
-	if (pstate->base.pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE ||
+	if (!fg_alpha || pstate->base.pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE ||
 	    !format->alpha_enable) {
 		blend_op = DPU_BLEND_FG_ALPHA_FG_CONST |
 			DPU_BLEND_BG_ALPHA_BG_CONST;
@@ -363,7 +378,7 @@ static void _dpu_crtc_setup_blend_cfg(struct dpu_crtc_mixer *mixer,
 		}
 	}
 
-	lm->ops.setup_blend_config(lm, pstate->stage,
+	lm->ops.setup_blend_config(lm, stage,
 				fg_alpha, bg_alpha, blend_op);
 
 	DRM_DEBUG_ATOMIC("format:%p4cc, alpha_en:%u blend_op:0x%x\n",
@@ -436,7 +451,7 @@ static void _dpu_crtc_blend_setup_pipe(struct drm_crtc *crtc,
 
 static void _dpu_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 	struct dpu_crtc *dpu_crtc, struct dpu_crtc_mixer *mixer,
-	struct dpu_hw_stage_cfg *stage_cfg)
+	struct dpu_hw_stage_cfg *stage_cfg, enum dpu_stage dim_stage, bool optical)
 {
 	struct drm_plane *plane;
 	struct drm_framebuffer *fb;
@@ -453,6 +468,9 @@ static void _dpu_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 	memset(active_fetch, 0, sizeof(active_fetch));
 	memset(active_pipes, 0, sizeof(active_pipes));
 	drm_atomic_crtc_for_each_plane(plane, crtc) {
+		enum dpu_stage plane_stage;
+		u16 plane_alpha;
+
 		state = plane->state;
 		if (!state)
 			continue;
@@ -462,10 +480,22 @@ static void _dpu_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 
 		pstate = to_dpu_plane_state(state);
 		fb = state->fb;
+		plane_stage = pstate->stage;
+		plane_alpha = state->alpha;
+		/* HWC can keep both halves of the old spot until its next frame. */
+		if (cstate->fingerprint_request == DPU_FINGERPRINT_AUTH_DONE &&
+		    pstate->custom_role == DPU_PLANE_CUSTOM_FINGERPRINT_PRESSED)
+			plane_alpha = 0;
+		if (dim_stage != DPU_STAGE_BASE) {
+			if (plane_stage >= dim_stage)
+				plane_stage++;
+			if (optical && pstate->custom_role == DPU_PLANE_CUSTOM_FINGERPRINT_ICON)
+				plane_alpha = 0;
+		}
 
 		format = msm_framebuffer_format(pstate->base.fb);
 
-		if (pstate->stage == DPU_STAGE_BASE && format->alpha_enable)
+		if (plane_stage == DPU_STAGE_BASE && format->alpha_enable)
 			bg_alpha_enable = true;
 
 		/* loop pipe per mixer pair with config in stage structure */
@@ -482,7 +512,7 @@ static void _dpu_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 				_dpu_crtc_blend_setup_pipe(crtc, plane,
 							   &mixer[head_pipe_in_stage],
 							   lms_in_pair,
-							   pstate->stage,
+							   plane_stage,
 							   format, fb ? fb->modifier : 0,
 							   &pstate->pipe[pipe_idx], i,
 							   &stage_cfg[stage]);
@@ -492,13 +522,13 @@ static void _dpu_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 		/* blend config update */
 		for (lm_idx = 0; lm_idx < cstate->num_mixers; lm_idx++) {
 			_dpu_crtc_setup_blend_cfg(mixer + lm_idx, pstate, format,
-						  ctl->mdss_ver);
+						  plane_stage, plane_alpha);
 
 			if (bg_alpha_enable && !format->alpha_enable)
 				mixer[lm_idx].mixer_op_mode = 0;
 			else
 				mixer[lm_idx].mixer_op_mode |=
-						1 << pstate->stage;
+						BIT(plane_stage);
 		}
 	}
 
@@ -514,8 +544,12 @@ static void _dpu_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 /**
  * _dpu_crtc_blend_setup - configure crtc mixers
  * @crtc: Pointer to drm crtc structure
+ * @dim_stage: Validated stage for the dim layer
+ * @dim_alpha: Constant alpha of the dim layer
+ * @optical: Hide the fingerprint icon in the optical composition
  */
-static void _dpu_crtc_blend_setup(struct drm_crtc *crtc)
+static void _dpu_crtc_blend_setup(struct drm_crtc *crtc, enum dpu_stage dim_stage,
+				  u8 dim_alpha, bool optical)
 {
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
@@ -540,17 +574,28 @@ static void _dpu_crtc_blend_setup(struct drm_crtc *crtc)
 
 		if (mixer[i].hw_lm->ops.clear_all_blendstages)
 			mixer[i].hw_lm->ops.clear_all_blendstages(mixer[i].hw_lm);
+		if (mixer[i].hw_lm->ops.clear_dim_layer)
+			mixer[i].hw_lm->ops.clear_dim_layer(mixer[i].hw_lm);
 	}
 
 	/* initialize stage cfg */
 	memset(&stage_cfg, 0, sizeof(stage_cfg));
 	memset(active_lms, 0, sizeof(active_lms));
 
-	_dpu_crtc_blend_setup_mixer(crtc, dpu_crtc, mixer, stage_cfg);
+	_dpu_crtc_blend_setup_mixer(crtc, dpu_crtc, mixer, stage_cfg, dim_stage, optical);
 
 	for (i = 0; i < cstate->num_mixers; i++) {
 		ctl = mixer[i].lm_ctl;
 		lm = mixer[i].hw_lm;
+
+		if (dim_stage != DPU_STAGE_BASE) {
+			const struct drm_rect *bounds = &cstate->lm_bounds[i];
+
+			lm->ops.setup_dim_layer(lm, dim_stage, drm_rect_width(bounds),
+						drm_rect_height(bounds),
+						dim_alpha);
+			mixer[i].mixer_op_mode |= BIT(dim_stage);
+		}
 
 		lm->ops.setup_alpha_out(lm, mixer[i].mixer_op_mode);
 
@@ -589,8 +634,9 @@ static void _dpu_crtc_blend_setup(struct drm_crtc *crtc)
  * This API signals any pending PAGE_FLIP events requested through
  * DRM_IOCTL_MODE_PAGE_FLIP and are cached in the dpu_crtc->event.
  * @crtc: Pointer to drm crtc structure
+ * @error: Completion status for the pending out-fence
  */
-static void _dpu_crtc_complete_flip(struct drm_crtc *crtc)
+static void _dpu_crtc_complete_flip(struct drm_crtc *crtc, int error)
 {
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct drm_device *dev = crtc->dev;
@@ -598,6 +644,8 @@ static void _dpu_crtc_complete_flip(struct drm_crtc *crtc)
 
 	spin_lock_irqsave(&dev->event_lock, flags);
 	if (dpu_crtc->event) {
+		if (error && dpu_crtc->event->base.fence)
+			dma_fence_set_error(dpu_crtc->event->base.fence, error);
 		DRM_DEBUG_VBL("%s: send event: %p\n", dpu_crtc->name,
 			      dpu_crtc->event);
 		trace_dpu_crtc_complete_flip(DRMID(crtc));
@@ -640,12 +688,21 @@ enum dpu_intf_mode dpu_crtc_get_intf_mode(struct drm_crtc *crtc)
 void dpu_crtc_vblank_callback(struct drm_crtc *crtc)
 {
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	ktime_t now = ktime_get();
+	unsigned long flags;
+
+	WRITE_ONCE(dpu_crtc->vblank_last_cb_time, now);
 
 	/* keep statistics on vblank callback - with auto reset via debugfs */
 	if (ktime_compare(dpu_crtc->vblank_cb_time, ktime_set(0, 0)) == 0)
-		dpu_crtc->vblank_cb_time = ktime_get();
+		dpu_crtc->vblank_cb_time = now;
 	else
 		dpu_crtc->vblank_cb_count++;
+
+	spin_lock_irqsave(&dpu_crtc->event_lock, flags);
+	if (dpu_crtc->vsync_event_sf)
+		sysfs_notify_dirent(dpu_crtc->vsync_event_sf);
+	spin_unlock_irqrestore(&dpu_crtc->event_lock, flags);
 
 	dpu_crtc_get_crc(crtc);
 
@@ -670,15 +727,20 @@ static void dpu_crtc_frame_event_work(struct kthread_work *work)
 	if (fevent->event & (DPU_ENCODER_FRAME_EVENT_DONE
 				| DPU_ENCODER_FRAME_EVENT_ERROR
 				| DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)) {
+		int pending = atomic_dec_if_positive(&dpu_crtc->frame_pending);
 
-		if (atomic_read(&dpu_crtc->frame_pending) < 1) {
-			/* ignore vblank when not pending */
-		} else if (atomic_dec_return(&dpu_crtc->frame_pending) == 0) {
+		/* Writeback and external displays cannot retire the panel splash. */
+		if (pending >= 0 && fevent->event == (DPU_ENCODER_FRAME_EVENT_DONE |
+						    DPU_ENCODER_FRAME_EVENT_PANEL_TX) &&
+		    READ_ONCE(dpu_crtc->handoff_ready))
+			msm_mdss_release_boot_handoff(crtc->dev->dev);
+
+		if (!pending) {
 			/* release bandwidth and other resources */
 			trace_dpu_crtc_frame_event_done(DRMID(crtc),
 							fevent->event);
 			dpu_core_perf_crtc_release_bw(crtc);
-		} else {
+		} else if (pending > 0) {
 			trace_dpu_crtc_frame_event_more_pending(DRMID(crtc),
 								fevent->event);
 		}
@@ -755,7 +817,7 @@ void dpu_crtc_complete_commit(struct drm_crtc *crtc)
 {
 	trace_dpu_crtc_complete_commit(DRMID(crtc));
 	dpu_core_perf_crtc_update(crtc, 0);
-	_dpu_crtc_complete_flip(crtc);
+	_dpu_crtc_complete_flip(crtc, 0);
 }
 
 static int _dpu_crtc_check_and_setup_lm_bounds(struct drm_crtc *crtc,
@@ -790,29 +852,179 @@ static int _dpu_crtc_check_and_setup_lm_bounds(struct drm_crtc *crtc,
 	return 0;
 }
 
-static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
-		struct dpu_hw_pcc_cfg *cfg)
-{
-	struct drm_color_ctm *ctm;
+/* SDE_DSPP_PCC_V4 uses the arm64 drm_msm_pcc layout, including tail padding. */
+struct dpu_sde_pcc {
+	u64 flags;
+	struct {
+		u32 c, r, g, b, rg, gb, rb, rgb;
+	} channel[3];
+	struct {
+		u32 rr, gg, bb;
+	} square[3];
+	u32 padding;
+};
 
-	memset(cfg, 0, sizeof(struct dpu_hw_pcc_cfg));
+static_assert(sizeof(struct dpu_sde_pcc) == 144);
+
+static_assert(sizeof(struct dpu_hw_gc_lut) == 6152);
+
+static const struct {
+	const char *name;
+	size_t size;
+} dpu_sde_colors[DPU_SDE_COLOR_COUNT] = {
+	[DPU_SDE_PCC] = { "SDE_DSPP_PCC_V4", sizeof(struct dpu_sde_pcc) },
+	[DPU_SDE_GC] = { "SDE_DSPP_GC_V1", sizeof(struct dpu_hw_gc_lut) },
+	[DPU_SDE_IGC] = { "SDE_DSPP_IGC_V3", sizeof(struct dpu_sde_igc) },
+	[DPU_SDE_GAMUT] = { "SDE_DSPP_GAMUT_V4", sizeof(struct dpu_sde_gamut) },
+	[DPU_SDE_PA_BASE + DPU_SDE_PA_HSIC] = {
+		"SDE_DSPP_PA_HSIC_V1", sizeof(struct dpu_sde_hsic)
+	},
+	[DPU_SDE_PA_BASE + DPU_SDE_PA_SKIN] = {
+		"SDE_DSPP_PA_MEMCOL_SKIN_V1", sizeof(struct dpu_sde_memcol)
+	},
+	[DPU_SDE_PA_BASE + DPU_SDE_PA_SKY] = {
+		"SDE_DSPP_PA_MEMCOL_SKY_V1", sizeof(struct dpu_sde_memcol)
+	},
+	[DPU_SDE_PA_BASE + DPU_SDE_PA_FOLIAGE] = {
+		"SDE_DSPP_PA_MEMCOL_FOLIAGE_V1", sizeof(struct dpu_sde_memcol)
+	},
+	[DPU_SDE_PA_BASE + DPU_SDE_PA_PROT] = {
+		"SDE_DSPP_PA_MEMCOL_PROT_V1", sizeof(struct dpu_sde_memcol)
+	},
+	[DPU_SDE_PA_BASE + DPU_SDE_PA_SIXZONE] = {
+		"SDE_DSPP_PA_SIXZONE_V1", sizeof(struct dpu_sde_sixzone)
+	},
+	[DPU_SDE_DITHER] = { "SDE_DSPP_PA_DITHER_V1", sizeof(struct dpu_sde_pa_dither) },
+	[DPU_SDE_VLUT] = { "SDE_DSPP_VLUT_V1", sizeof(struct dpu_sde_vlut) },
+};
+
+static void *dpu_crtc_sde_data(const struct dpu_crtc_state *cstate,
+			       enum dpu_sde_color index)
+{
+	const struct drm_property_blob *blob = cstate->legacy_color[index];
+
+	return blob ? blob->data : NULL;
+}
+
+static bool dpu_crtc_has_sde_color(const struct dpu_crtc_state *cstate)
+{
+	for (unsigned int i = 0; i < DPU_SDE_COLOR_COUNT; i++)
+		if (cstate->legacy_color[i])
+			return true;
+
+	return false;
+}
+
+static int dpu_crtc_check_sde_color(const struct dpu_crtc_state *cstate)
+{
+	const struct dpu_sde_pcc *pcc = dpu_crtc_sde_data(cstate, DPU_SDE_PCC);
+	const struct dpu_hw_gc_lut *gc = dpu_crtc_sde_data(cstate, DPU_SDE_GC);
+	const struct dpu_sde_igc *igc = dpu_crtc_sde_data(cstate, DPU_SDE_IGC);
+
+	if ((pcc && cstate->base.ctm) || (gc && cstate->base.gamma_lut))
+		return -EINVAL;
+	if ((pcc && pcc->flags) || (gc && gc->flags & ~(u64)PGC_8B_ROUND) ||
+	    (igc && igc->flags & ~DPU_SDE_IGC_DITHER_ENABLE))
+		return -EOPNOTSUPP;
+
+	for (unsigned int i = 0; i < DPU_SDE_PA_COUNT; i++) {
+		const void *data = dpu_crtc_sde_data(cstate, DPU_SDE_PA_BASE + i);
+		int ret;
+
+		if (!data)
+			continue;
+		ret = dpu_sm8150_pa_validate(i, data);
+		if (ret)
+			return ret;
+	}
+
+	return dpu_sde_gamut_validate(dpu_crtc_sde_data(cstate, DPU_SDE_GAMUT));
+}
+
+static u32 dpu_crtc_scale_sde_pcc(u32 value, u16 gain)
+{
+	s64 coefficient = sign_extend32(value, 17);
+
+	return div_s64(coefficient * gain, MSM_DPU_PCC_IDENTITY) & GENMASK(17, 0);
+}
+
+static void dpu_crtc_load_sde_pcc(const struct dpu_sde_pcc *pcc,
+				  struct msm_dpu_dc_dimming dc, struct dpu_hw_pcc_cfg *cfg)
+{
+	struct dpu_hw_pcc_coeff *linear[] = { &cfg->r, &cfg->g, &cfg->b };
+	const u16 gains[] = { dc.r_pcc, dc.g_pcc, dc.b_pcc };
+	unsigned int i;
+
+	/* Scale all terms of each output polynomial by the same DC gain. */
+	for (i = 0; i < ARRAY_SIZE(linear); i++) {
+		u16 gain = dc.enable ? gains[i] : MSM_DPU_PCC_IDENTITY;
+
+		linear[i]->r = dpu_crtc_scale_sde_pcc(pcc->channel[i].r, gain);
+		linear[i]->g = dpu_crtc_scale_sde_pcc(pcc->channel[i].g, gain);
+		linear[i]->b = dpu_crtc_scale_sde_pcc(pcc->channel[i].b, gain);
+		cfg->extra[0][i] = dpu_crtc_scale_sde_pcc(pcc->channel[i].c, gain);
+		cfg->extra[1][i] = dpu_crtc_scale_sde_pcc(pcc->channel[i].rg, gain);
+		cfg->extra[2][i] = dpu_crtc_scale_sde_pcc(pcc->channel[i].rb, gain);
+		cfg->extra[3][i] = dpu_crtc_scale_sde_pcc(pcc->channel[i].gb, gain);
+		cfg->extra[4][i] = dpu_crtc_scale_sde_pcc(pcc->channel[i].rgb, gain);
+		cfg->extra[5][i] = dpu_crtc_scale_sde_pcc(pcc->square[i].rr, gain);
+		cfg->extra[6][i] = dpu_crtc_scale_sde_pcc(pcc->square[i].gg, gain);
+		cfg->extra[7][i] = dpu_crtc_scale_sde_pcc(pcc->square[i].bb, gain);
+	}
+}
+
+static u32 _dpu_crtc_scale_ctm_pcc(u64 ctm_val, u16 gain)
+{
+	u64 sign = ctm_val & BIT_ULL(63);
+	u64 mag = ctm_val & ~BIT_ULL(63);
+
+	/* Apply DC gain before saturating to the signed 18-bit PCC field. */
+	mag = mul_u64_u32_shr(mag, gain, 15);
+
+	return drm_color_ctm_s31_32_to_qm_n(sign | mag, 3, 15) & GENMASK(17, 0);
+}
+
+static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
+				    struct msm_dpu_dc_dimming dc,
+				    struct dpu_hw_pcc_cfg *cfg)
+{
+	const struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
+	const struct dpu_sde_pcc *pcc = dpu_crtc_sde_data(cstate, DPU_SDE_PCC);
+	struct drm_color_ctm *ctm;
+	u16 r_gain = dc.enable ? dc.r_pcc : MSM_DPU_PCC_IDENTITY;
+	u16 g_gain = dc.enable ? dc.g_pcc : MSM_DPU_PCC_IDENTITY;
+	u16 b_gain = dc.enable ? dc.b_pcc : MSM_DPU_PCC_IDENTITY;
+
+	memset(cfg, 0, sizeof(*cfg));
+	cfg->extended = !!_dpu_crtc_get_kms(state->crtc)->legacy_color[DPU_SDE_PCC];
+	if (pcc) {
+		dpu_crtc_load_sde_pcc(pcc, dc, cfg);
+		return;
+	}
+
+	if (!state->ctm) {
+		cfg->r.r = r_gain;
+		cfg->g.g = g_gain;
+		cfg->b.b = b_gain;
+		return;
+	}
 
 	ctm = (struct drm_color_ctm *)state->ctm->data;
-
 	if (!ctm)
 		return;
 
-	cfg->r.r = CONVERT_S3_15(ctm->matrix[0]);
-	cfg->g.r = CONVERT_S3_15(ctm->matrix[1]);
-	cfg->b.r = CONVERT_S3_15(ctm->matrix[2]);
+	/* Each CTM row drives one output channel and its DC gain. */
+	cfg->r.r = _dpu_crtc_scale_ctm_pcc(ctm->matrix[0], r_gain);
+	cfg->r.g = _dpu_crtc_scale_ctm_pcc(ctm->matrix[1], r_gain);
+	cfg->r.b = _dpu_crtc_scale_ctm_pcc(ctm->matrix[2], r_gain);
 
-	cfg->r.g = CONVERT_S3_15(ctm->matrix[3]);
-	cfg->g.g = CONVERT_S3_15(ctm->matrix[4]);
-	cfg->b.g = CONVERT_S3_15(ctm->matrix[5]);
+	cfg->g.r = _dpu_crtc_scale_ctm_pcc(ctm->matrix[3], g_gain);
+	cfg->g.g = _dpu_crtc_scale_ctm_pcc(ctm->matrix[4], g_gain);
+	cfg->g.b = _dpu_crtc_scale_ctm_pcc(ctm->matrix[5], g_gain);
 
-	cfg->r.b = CONVERT_S3_15(ctm->matrix[6]);
-	cfg->g.b = CONVERT_S3_15(ctm->matrix[7]);
-	cfg->b.b = CONVERT_S3_15(ctm->matrix[8]);
+	cfg->b.r = _dpu_crtc_scale_ctm_pcc(ctm->matrix[6], b_gain);
+	cfg->b.g = _dpu_crtc_scale_ctm_pcc(ctm->matrix[7], b_gain);
+	cfg->b.b = _dpu_crtc_scale_ctm_pcc(ctm->matrix[8], b_gain);
 }
 
 static void _dpu_crtc_get_gc_lut(struct drm_crtc_state *state,
@@ -844,20 +1056,192 @@ static void _dpu_crtc_get_gc_lut(struct drm_crtc_state *state,
 	gc_lut->flags = 0;
 }
 
-static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
+static void dpu_crtc_program_pcc(struct drm_crtc *crtc,
+				 struct msm_dpu_dc_dimming dc)
 {
 	struct drm_crtc_state *state = crtc->state;
-	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
 	struct dpu_crtc_mixer *mixer = cstate->mixers;
 	struct dpu_hw_pcc_cfg cfg;
-	struct dpu_hw_gc_lut *gc_lut;
-	struct dpu_hw_ctl *ctl;
-	struct dpu_hw_dspp *dspp;
+	bool enable_pcc = state->ctm || cstate->legacy_color[DPU_SDE_PCC] || dc.enable;
 	int i;
 
+	if (enable_pcc)
+		_dpu_crtc_get_pcc_coeff(state, dc, &cfg);
 
-	if (!state->color_mgmt_changed && !drm_atomic_crtc_needs_modeset(state))
+	for (i = 0; i < cstate->num_mixers; i++) {
+		struct dpu_hw_ctl *ctl = mixer[i].lm_ctl;
+		struct dpu_hw_dspp *dspp = mixer[i].hw_dspp;
+
+		if (!dspp || !dspp->ops.setup_pcc)
+			continue;
+
+		dspp->ops.setup_pcc(dspp, enable_pcc ? &cfg : NULL);
+
+		/* stage config flush mask */
+		ctl->ops.update_pending_flush_dspp(ctl,
+			mixer[i].hw_dspp->idx, DPU_DSPP_PCC);
+	}
+
+	dpu_crtc->applied_dc_pcc = dc;
+}
+
+static void dpu_crtc_program_pa(struct dpu_hw_dspp *dspp, struct dpu_hw_ctl *ctl,
+				const struct dpu_crtc_state *old,
+				const struct dpu_crtc_state *cstate, bool modeset)
+{
+	for (unsigned int i = DPU_SDE_PA_BASE; i < DPU_SDE_COLOR_COUNT; i++) {
+		const void *data = dpu_crtc_sde_data(cstate, i);
+
+		if (old->legacy_color[i] == cstate->legacy_color[i] && (!modeset || !data))
+			continue;
+
+		if (i == DPU_SDE_DITHER)
+			dpu_sm8150_setup_pa_dither(dspp, data);
+		else if (i == DPU_SDE_VLUT)
+			dpu_sm8150_setup_vlut(dspp, ctl, data);
+		else
+			dpu_sm8150_setup_pa(dspp, i - DPU_SDE_PA_BASE, data);
+	}
+}
+
+static u32 dpu_crtc_scale_gc_entry(u32 packed, u16 gain)
+{
+	u32 even = packed & GENMASK(9, 0);
+	u32 odd = (packed >> 16) & GENMASK(9, 0);
+
+	even = min_t(u32, (even * gain + (MSM_DPU_PCC_IDENTITY >> 1)) >> 15,
+		     GENMASK(9, 0));
+	odd = min_t(u32, (odd * gain + (MSM_DPU_PCC_IDENTITY >> 1)) >> 15,
+		    GENMASK(9, 0));
+
+	return even | (odd << 16);
+}
+
+static void dpu_crtc_scale_gc_lut(struct dpu_hw_gc_lut *dst,
+				  const struct dpu_hw_gc_lut *src,
+				  struct msm_dpu_dc_dimming dc)
+{
+	unsigned int i;
+
+	/*
+	 * DSPP GC channel order matches hardware ports: c0=green, c1=blue,
+	 * c2=red. Clear 8-bit rounding so PingPong dither keeps 10-bit input.
+	 */
+	dst->flags = src->flags & ~(u64)PGC_8B_ROUND;
+	for (i = 0; i < PGC_TBL_LEN; i++) {
+		dst->c0[i] = dpu_crtc_scale_gc_entry(src->c0[i], dc.g_pcc);
+		dst->c1[i] = dpu_crtc_scale_gc_entry(src->c1[i], dc.b_pcc);
+		dst->c2[i] = dpu_crtc_scale_gc_entry(src->c2[i], dc.r_pcc);
+	}
+}
+
+static bool dpu_crtc_dc_uses_gc(const struct drm_crtc_state *state)
+{
+	const struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
+
+	if (!state->gamma_lut && !cstate->legacy_color[DPU_SDE_GC])
+		return false;
+	if (!cstate->num_mixers || !cstate->mixers[0].hw_dspp ||
+	    !cstate->mixers[0].hw_dspp->ops.setup_gc)
+		return false;
+
+	return true;
+}
+
+u8 dpu_crtc_get_dither_mode(struct drm_crtc *crtc)
+{
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+	struct drm_crtc_state *state = crtc->state;
+	const struct dpu_crtc_state *cstate;
+	bool pa_dither, want;
+	u16 min_pcc;
+
+	if (!state)
+		return READ_ONCE(kms->dither_enabled) ? 1 : 0;
+
+	cstate = to_dpu_crtc_state(state);
+	pa_dither = !!dpu_crtc_sde_data(cstate, DPU_SDE_DITHER);
+	want = (READ_ONCE(kms->dither_enabled) ||
+		cstate->dc_dimming.enable) && !pa_dither;
+	if (!want)
+		return 0;
+
+	if (cstate->dc_dimming.enable &&
+	    drm_mode_vrefresh(&state->adjusted_mode) >= 90) {
+		min_pcc = min3(cstate->dc_dimming.r_pcc,
+			       cstate->dc_dimming.g_pcc,
+			       cstate->dc_dimming.b_pcc);
+		if (min_pcc < (MSM_DPU_PCC_IDENTITY >> 2))
+			return 2;
+	}
+
+	return 1;
+}
+
+static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc,
+				      struct drm_crtc_state *old_state)
+{
+	const struct dpu_crtc_state *old = to_dpu_crtc_state(old_state);
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+	struct drm_crtc_state *state = crtc->state;
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	struct dpu_crtc_mixer *mixer = cstate->mixers;
+	const struct dpu_hw_gc_lut *sde_gc;
+	struct dpu_hw_gc_lut *gc_lut = NULL;
+	struct dpu_hw_ctl *ctl;
+	struct dpu_hw_dspp *dspp;
+	bool modeset = drm_atomic_crtc_needs_modeset(state);
+	bool cp_changed = state->color_mgmt_changed || modeset;
+	bool dc_on_gc = cstate->dc_dimming.enable && dpu_crtc_dc_uses_gc(state);
+	struct msm_dpu_dc_dimming pcc_dc = dc_on_gc ?
+		(struct msm_dpu_dc_dimming){} : cstate->dc_dimming;
+	struct msm_dpu_dc_dimming gc_dc = dc_on_gc ?
+		cstate->dc_dimming : (struct msm_dpu_dc_dimming){};
+	bool pcc_changed = cp_changed ||
+			   !msm_dpu_dc_dimming_equal(dpu_crtc->applied_dc_pcc,
+						     pcc_dc);
+	bool gc_dc_changed = !msm_dpu_dc_dimming_equal(dpu_crtc->applied_dc_gc,
+						       gc_dc);
+	bool set_igc, set_gamut, set_gc;
+	int i;
+
+	if (pcc_changed)
+		dpu_crtc_program_pcc(crtc, pcc_dc);
+
+	if (!cp_changed && !gc_dc_changed)
 		return;
+
+	/* Avoid reloading thousands of LUT entries on a matrix update. */
+	set_igc = cp_changed &&
+		  (modeset || old->legacy_color[DPU_SDE_IGC] != cstate->legacy_color[DPU_SDE_IGC]);
+	set_gamut = cp_changed &&
+		    (modeset ||
+		     old->legacy_color[DPU_SDE_GAMUT] != cstate->legacy_color[DPU_SDE_GAMUT]);
+	set_gc = (!kms->legacy_color[DPU_SDE_GC] && cp_changed) || modeset ||
+		 old_state->gamma_lut != state->gamma_lut ||
+		 old->legacy_color[DPU_SDE_GC] != cstate->legacy_color[DPU_SDE_GC] ||
+		 gc_dc_changed;
+
+	sde_gc = dpu_crtc_sde_data(cstate, DPU_SDE_GC);
+	if (set_gc) {
+		if (state->gamma_lut) {
+			gc_lut = &dpu_crtc->gc_lut;
+			memset(gc_lut, 0, sizeof(*gc_lut));
+			_dpu_crtc_get_gc_lut(state, gc_lut);
+			if (gc_dc.enable)
+				dpu_crtc_scale_gc_lut(gc_lut, gc_lut, gc_dc);
+		} else if (sde_gc) {
+			if (gc_dc.enable) {
+				gc_lut = &dpu_crtc->gc_lut;
+				dpu_crtc_scale_gc_lut(gc_lut, sde_gc, gc_dc);
+			} else {
+				gc_lut = (struct dpu_hw_gc_lut *)sde_gc;
+			}
+		}
+	}
 
 	for (i = 0; i < cstate->num_mixers; i++) {
 		ctl = mixer[i].lm_ctl;
@@ -866,42 +1250,48 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 		if (!dspp)
 			continue;
 
-		if (dspp->ops.setup_pcc) {
-			if (!state->ctm) {
-				dspp->ops.setup_pcc(dspp, NULL);
-			} else {
-				_dpu_crtc_get_pcc_coeff(state, &cfg);
-				dspp->ops.setup_pcc(dspp, &cfg);
-			}
+		/* SM8150 latches all DSPP sub-blocks with the PCC flush above. */
+		if (kms->legacy_color[DPU_SDE_IGC] && set_igc)
+			dpu_sm8150_setup_igc(dspp, kms->mmio,
+					     dpu_crtc_sde_data(cstate, DPU_SDE_IGC));
+		if (kms->legacy_color[DPU_SDE_GAMUT] && set_gamut)
+			dpu_sm8150_setup_gamut(dspp, dpu_crtc_sde_data(cstate, DPU_SDE_GAMUT));
 
-			/* stage config flush mask */
-			ctl->ops.update_pending_flush_dspp(ctl,
-				mixer[i].hw_dspp->idx, DPU_DSPP_PCC);
-		}
+		if (cp_changed && kms->legacy_color[DPU_SDE_PA_BASE])
+			dpu_crtc_program_pa(dspp, ctl, old, cstate, modeset);
 
-		if (dspp->ops.setup_gc) {
-			if (!state->gamma_lut) {
-				dspp->ops.setup_gc(dspp, NULL);
-			} else {
-				gc_lut = kzalloc_obj(*gc_lut);
-				if (!gc_lut)
-					continue;
-				_dpu_crtc_get_gc_lut(state, gc_lut);
-				dspp->ops.setup_gc(dspp, gc_lut);
-				kfree(gc_lut);
-			}
+		if (dspp->ops.setup_gc && set_gc) {
+			dspp->ops.setup_gc(dspp, gc_lut);
 
 			/* stage config flush mask */
 			ctl->ops.update_pending_flush_dspp(ctl,
 				mixer[i].hw_dspp->idx, DPU_DSPP_GC);
 		}
 	}
+
+	if (set_gc)
+		dpu_crtc->applied_dc_gc = gc_dc;
+}
+
+static void dpu_crtc_sync_fingerprint_active(struct dpu_kms *kms,
+					     const struct dpu_crtc_state *cstate)
+{
+	bool dim = cstate->fingerprint_request == DPU_FINGERPRINT_DIM_NORMAL ||
+		   cstate->fingerprint_request == DPU_FINGERPRINT_DIM_DOZE;
+
+	WRITE_ONCE(kms->fingerprint_dim_active, dim);
+	WRITE_ONCE(kms->fingerprint_doze_active,
+		   cstate->fingerprint_request == DPU_FINGERPRINT_DIM_DOZE);
+	WRITE_ONCE(kms->fingerprint_press_active,
+		   cstate->fingerprint_press_requested);
 }
 
 static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
 	struct drm_encoder *encoder;
 
 	if (!crtc->state->enable) {
@@ -913,6 +1303,9 @@ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 	DRM_DEBUG_ATOMIC("crtc%d\n", crtc->base.id);
 
 	_dpu_crtc_check_and_setup_lm_bounds(crtc, crtc->state);
+
+	if (kms->legacy_input_fence)
+		cstate->input_fence_deadline = jiffies + DPU_SDE_INPUT_FENCE_TIMEOUT;
 
 	/* encoder will trigger pending mask now */
 	drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask)
@@ -926,9 +1319,34 @@ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 	if (unlikely(!cstate->num_mixers))
 		return;
 
-	_dpu_crtc_blend_setup(crtc);
+	if (kms->plane_cust) {
+		struct drm_connector *fp_conn = READ_ONCE(kms->fingerprint_connector);
 
-	_dpu_crtc_setup_cp_blocks(crtc);
+		if (fp_conn &&
+		    (crtc->state->connector_mask & drm_connector_mask(fp_conn)))
+			dpu_crtc_sync_fingerprint_active(kms, cstate);
+	}
+
+	if (cstate->fingerprint_dim_stage != DPU_STAGE_BASE)
+		_dpu_crtc_blend_setup(crtc, cstate->fingerprint_dim_stage,
+				      cstate->fingerprint_dim_alpha, true);
+	else
+		_dpu_crtc_blend_setup(crtc, DPU_STAGE_BASE, 0, false);
+
+	_dpu_crtc_setup_cp_blocks(crtc, drm_atomic_get_old_crtc_state(state, crtc));
+
+	{
+		u8 dither_mode = dpu_crtc_get_dither_mode(crtc);
+
+		if (drm_atomic_crtc_needs_modeset(crtc->state) ||
+		    dpu_crtc->applied_dc_dither != dither_mode) {
+			dpu_crtc->applied_dc_dither = dither_mode;
+			drm_for_each_encoder_mask(encoder, crtc->dev,
+						  crtc->state->encoder_mask)
+				dpu_encoder_set_dither(encoder, dither_mode > 0,
+						       dither_mode > 1);
+		}
+	}
 
 	/*
 	 * PP_DONE irq is only used by command mode for now.
@@ -948,6 +1366,7 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct msm_drm_private *priv;
 	unsigned long flags;
 	struct dpu_crtc_state *cstate;
+	int ret;
 
 	if (!crtc->state->enable) {
 		DRM_DEBUG_ATOMIC("crtc%d -> enable %d, skip atomic_flush\n",
@@ -982,7 +1401,8 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 		return;
 
 	/* update performance setting before crtc kickoff */
-	dpu_core_perf_crtc_update(crtc, 1);
+	ret = dpu_core_perf_crtc_update(crtc, 1);
+	WRITE_ONCE(dpu_crtc->handoff_ready, !ret && crtc->legacy_output_fence_property);
 
 	/*
 	 * Final plane updates: Give each plane a chance to complete all
@@ -1010,9 +1430,14 @@ static void dpu_crtc_destroy_state(struct drm_crtc *crtc,
 
 	DRM_DEBUG_ATOMIC("crtc%d\n", crtc->base.id);
 
+	for (unsigned int i = 0; i < DPU_SDE_COLOR_COUNT; i++)
+		drm_property_blob_put(cstate->legacy_color[i]);
 	__drm_atomic_helper_crtc_destroy_state(state);
 
-	kfree(cstate);
+	if (dpu_crtc_state_cache)
+		kmem_cache_free(dpu_crtc_state_cache, cstate);
+	else
+		kfree(cstate);
 }
 
 static int _dpu_crtc_wait_for_frame_done(struct drm_crtc *crtc)
@@ -1035,6 +1460,57 @@ static int _dpu_crtc_wait_for_frame_done(struct drm_crtc *crtc)
 	DPU_ATRACE_END("frame done completion wait");
 
 	return rc;
+}
+
+static enum msm_dpu_panel_power_state
+dpu_crtc_legacy_lp_to_panel_power(enum drm_connector_legacy_lp_mode lp_mode)
+{
+	switch (lp_mode) {
+	case DRM_CONNECTOR_LEGACY_LP_DOZE:
+		return MSM_DPU_PANEL_DOZE_LP1;
+	case DRM_CONNECTOR_LEGACY_LP_DOZE_SUSPEND:
+		return MSM_DPU_PANEL_DOZE_LP2;
+	case DRM_CONNECTOR_LEGACY_LP_OFF:
+		return MSM_DPU_PANEL_OFF;
+	default:
+		return MSM_DPU_PANEL_ON;
+	}
+}
+
+static int dpu_crtc_prepare_dc_dimming(struct drm_crtc *crtc)
+{
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+	int ret;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	if (!kms->dc_connector || kms->dc_connector->state->crtc != crtc)
+		return 0;
+
+	ret = kms->dc_ops->prepare(kms->dc_data, cstate->dc_dimming);
+	if (ret < 0) {
+		WRITE_ONCE(cstate->dc_result, ret);
+		dpu_crtc_program_pcc(crtc, (struct msm_dpu_dc_dimming){ .enable = true });
+	}
+
+	return ret;
+}
+
+static void dpu_crtc_begin_frame(struct dpu_crtc *dpu_crtc, int events)
+{
+	struct drm_crtc *crtc = &dpu_crtc->base;
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+
+	reinit_completion(&dpu_crtc->frame_done_comp);
+	/* Keep a vote across completion of the previous in-flight frame. */
+	atomic_inc(&kms->bandwidth_ref);
+	if (atomic_add_return(events, &dpu_crtc->frame_pending) == events) {
+		DRM_DEBUG_ATOMIC("crtc%d first commit\n", crtc->base.id);
+	} else {
+		atomic_dec(&kms->bandwidth_ref);
+		DRM_DEBUG_ATOMIC("crtc%d commit\n", crtc->base.id);
+	}
+	dpu_crtc->play_count++;
 }
 
 static int dpu_crtc_kickoff_clone_mode(struct drm_crtc *crtc)
@@ -1060,8 +1536,11 @@ static int dpu_crtc_kickoff_clone_mode(struct drm_crtc *crtc)
 	dpu_encoder_prepare_for_kickoff(wb_encoder);
 	dpu_encoder_prepare_for_kickoff(rt_encoder);
 
+	if (dpu_kms->plane_cust)
+		dpu_crtc_prepare_dc_dimming(crtc);
 	dpu_vbif_clear_errors(dpu_kms);
 
+	dpu_crtc_begin_frame(to_dpu_crtc(crtc), 2);
 	/*
 	 * Kickoff real time encoder last as it's the encoder that
 	 * will do the flush
@@ -1076,6 +1555,153 @@ static int dpu_crtc_kickoff_clone_mode(struct drm_crtc *crtc)
 	return 0;
 }
 
+static int dpu_crtc_fingerprint_hbm_off(struct dpu_kms *kms, struct drm_crtc *crtc,
+					enum msm_dpu_fingerprint_scene scene, bool wait)
+{
+	int ret;
+
+	lockdep_assert_held(&kms->fingerprint_lock);
+	if (kms->fingerprint_owner != crtc)
+		return 0;
+
+	ret = kms->fingerprint_ops->set_hbm(kms->fingerprint_data, scene, false);
+	if (!wait || ret) {
+		kms->fingerprint_ops->report_ready(kms->fingerprint_data, false);
+		kms->fingerprint_ready = false;
+	}
+	if (!ret)
+		kms->fingerprint_owner = NULL;
+	return ret;
+}
+
+/* A true return indicates that the tracked transfer already started scanout. */
+static bool dpu_crtc_kickoff_fingerprint(struct drm_crtc *crtc,
+					 struct drm_encoder *encoder)
+{
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+	enum msm_dpu_fingerprint_scene scene = cstate->fingerprint_doze ?
+		MSM_DPU_FINGERPRINT_DOZE : MSM_DPU_FINGERPRINT_NORMAL;
+	struct drm_connector *connector;
+	int ret;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	connector = kms->fingerprint_connector;
+	if (connector && connector->state->crtc == crtc &&
+	    encoder->encoder_type == DRM_MODE_ENCODER_DSI) {
+		kms->fingerprint_owner = crtc;
+		ret = kms->fingerprint_ops->set_hbm(kms->fingerprint_data, scene, true);
+	} else {
+		ret = -ENODEV;
+	}
+	if (ret) {
+		dpu_crtc_fingerprint_hbm_off(kms, crtc, scene, false);
+		WRITE_ONCE(cstate->fingerprint_result, ret);
+		_dpu_crtc_blend_setup(crtc, DPU_STAGE_BASE, 0, false);
+		return false;
+	}
+
+	if (cstate->fingerprint_press_visible == kms->fingerprint_ready) {
+		/* Retry delivery to a new listener without stalling scanout. */
+		if (kms->fingerprint_ready)
+			kms->fingerprint_ops->report_ready(kms->fingerprint_data, true);
+		return false;
+	}
+
+	dpu_crtc_begin_frame(to_dpu_crtc(crtc), 1);
+	ret = dpu_encoder_kickoff_and_wait_for_transfer(encoder);
+	if (ret) {
+		dpu_crtc_fingerprint_hbm_off(kms, crtc, scene, false);
+		WRITE_ONCE(cstate->fingerprint_result, ret);
+	} else {
+		kms->fingerprint_ready = cstate->fingerprint_press_visible;
+		kms->fingerprint_ops->report_ready(kms->fingerprint_data, kms->fingerprint_ready);
+	}
+
+	return true;
+}
+
+static bool dpu_crtc_kickoff_fingerprint_release(struct drm_crtc *crtc,
+						 struct drm_encoder *encoder)
+{
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+	enum msm_dpu_fingerprint_scene scene = MSM_DPU_FINGERPRINT_NORMAL;
+	struct drm_connector *connector;
+	bool wait;
+	int ret;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	if (kms->fingerprint_owner != crtc)
+		return false;
+
+	if (cstate->fingerprint_doze && cstate->fingerprint_request != DPU_FINGERPRINT_AUTH_DONE)
+		scene = MSM_DPU_FINGERPRINT_DOZE;
+	/* Withdraw readiness after the replacement frame reaches the panel. */
+	connector = kms->fingerprint_connector;
+	wait = kms->fingerprint_ready && connector && connector->state->crtc == crtc &&
+	       encoder->encoder_type == DRM_MODE_ENCODER_DSI &&
+	       dpu_encoder_get_intf_mode(encoder) == INTF_MODE_CMD;
+	ret = dpu_crtc_fingerprint_hbm_off(kms, crtc, scene, wait);
+	WRITE_ONCE(cstate->fingerprint_result, ret);
+	if (!wait || ret)
+		return false;
+
+	dpu_crtc_begin_frame(to_dpu_crtc(crtc), 1);
+	ret = dpu_encoder_kickoff_and_wait_for_transfer(encoder);
+	kms->fingerprint_ops->report_ready(kms->fingerprint_data, false);
+	kms->fingerprint_ready = false;
+	WRITE_ONCE(cstate->fingerprint_result, ret);
+	return true;
+}
+
+static void dpu_crtc_kickoff_dc_dimming(struct drm_crtc *crtc, struct drm_encoder *encoder)
+{
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+	int ret;
+
+	dpu_crtc_begin_frame(to_dpu_crtc(crtc), 1);
+	ret = dpu_encoder_kickoff_and_wait_for_transfer(encoder);
+	if (!ret) {
+		scoped_guard(mutex, &kms->fingerprint_lock) {
+			if (kms->dc_connector && kms->dc_connector->state->crtc == crtc)
+				ret = kms->dc_ops->finish(kms->dc_data, cstate->dc_dimming);
+			else
+				ret = -ENODEV;
+		}
+	}
+	WRITE_ONCE(cstate->dc_result, ret);
+}
+
+static int dpu_crtc_seamless_switch(struct drm_crtc *crtc)
+{
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+	struct drm_crtc_state *state = crtc->state;
+	struct drm_encoder *encoder;
+	int ret;
+
+	scoped_guard(mutex, &kms->fingerprint_lock) {
+		struct drm_connector *connector = kms->panel_connector;
+		const struct msm_dpu_panel_ops *ops = kms->panel_ops;
+
+		if (!connector || !(state->connector_mask & drm_connector_mask(connector)) ||
+		    !ops || !ops->seamless_switch)
+			return -ENODEV;
+
+		ret = ops->seamless_switch(kms->panel_data, &state->adjusted_mode);
+		if (ret) {
+			msm_dpu_report_panel_dead(connector);
+			return ret;
+		}
+	}
+
+	drm_for_each_encoder_mask(encoder, crtc->dev, state->encoder_mask)
+		dpu_encoder_seamless_mode_switch(encoder, &state->adjusted_mode);
+
+	return 0;
+}
+
 /**
  * dpu_crtc_commit_kickoff - trigger kickoff of the commit for this crtc
  * @crtc: Pointer to drm crtc object
@@ -1086,6 +1712,18 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	bool optical_dim = cstate->fingerprint_dim_stage != DPU_STAGE_BASE;
+	int dc_transition = 0;
+
+	if (dpu_kms->plane_cust &&
+	    (!cstate->num_mixers || drm_crtc_in_clone_mode(crtc->state))) {
+		scoped_guard(mutex, &dpu_kms->fingerprint_lock) {
+			int ret = dpu_crtc_fingerprint_hbm_off(dpu_kms, crtc,
+							      MSM_DPU_FINGERPRINT_NORMAL, false);
+
+			WRITE_ONCE(cstate->fingerprint_result, ret);
+		}
+	}
 
 	/*
 	 * If no mixers has been allocated in dpu_crtc_atomic_check(),
@@ -1109,6 +1747,18 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 		if (dpu_crtc_kickoff_clone_mode(crtc))
 			goto end;
 	} else {
+		if (cstate->seamless_mode_switch) {
+			int ret = dpu_crtc_seamless_switch(crtc);
+
+			cstate->seamless_mode_switch = false;
+			if (ret) {
+				DPU_ERROR("crtc%d refresh switch failed: %d\n",
+					  crtc->base.id, ret);
+				_dpu_crtc_complete_flip(crtc, ret);
+				goto end;
+			}
+		}
+
 		/*
 		 * Encoder will flush/start now, unless it has a tx pending.
 		 * If so, it may delay and flush at an irq event (e.g. ppdone)
@@ -1119,22 +1769,58 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 
 		dpu_vbif_clear_errors(dpu_kms);
 
+		if (dpu_kms->panel_connector && dpu_kms->panel_ops &&
+		    dpu_kms->panel_ops->lp_mode_changed) {
+			struct drm_connector *panel_conn;
+			const struct msm_dpu_panel_ops *panel_ops;
+			void *panel_data;
+			enum msm_dpu_panel_power_state pwr;
+
+			scoped_guard(mutex, &dpu_kms->fingerprint_lock) {
+				panel_conn = dpu_kms->panel_connector;
+				panel_ops = dpu_kms->panel_ops;
+				panel_data = dpu_kms->panel_data;
+			}
+			if (panel_conn && panel_conn->state &&
+			    panel_conn->state->crtc == crtc &&
+			    panel_ops && panel_ops->lp_mode_changed) {
+				enum drm_connector_legacy_lp_mode lp_mode;
+
+				lp_mode = panel_conn->state->legacy_lp_mode;
+				pwr = dpu_crtc_legacy_lp_to_panel_power(lp_mode);
+				panel_ops->lp_mode_changed(panel_data, pwr);
+			}
+		}
+
+		if (!cstate->dc_internal_commit) {
+			u64 now_ns = ktime_get_mono_fast_ns();
+
+			atomic64_set(&dpu_crtc->last_sf_commit_ns, now_ns);
+			atomic64_set(&dpu_kms->last_sf_commit_ns, now_ns);
+		}
+
+		if (dpu_kms->plane_cust)
+			dc_transition = dpu_crtc_prepare_dc_dimming(crtc);
+
 		drm_for_each_encoder_mask(encoder, crtc->dev,
 				crtc->state->encoder_mask) {
+			if (dc_transition > 0 && !optical_dim) {
+				dpu_crtc_kickoff_dc_dimming(crtc, encoder);
+				goto end;
+			}
+			if (dpu_kms->plane_cust && dc_transition >= 0) {
+				bool submitted = optical_dim ?
+					dpu_crtc_kickoff_fingerprint(crtc, encoder) :
+					dpu_crtc_kickoff_fingerprint_release(crtc, encoder);
+
+				if (submitted)
+					goto end;
+			}
+			dpu_crtc_begin_frame(dpu_crtc, 1);
 			dpu_encoder_kickoff(encoder);
 			dpu_encoder_start_frame_done_timer(encoder);
 		}
 	}
-
-	if (atomic_inc_return(&dpu_crtc->frame_pending) == 1) {
-		/* acquire bandwidth and other resources */
-		DRM_DEBUG_ATOMIC("crtc%d first commit\n", crtc->base.id);
-	} else
-		DRM_DEBUG_ATOMIC("crtc%d commit\n", crtc->base.id);
-
-	dpu_crtc->play_count++;
-
-	reinit_completion(&dpu_crtc->frame_done_comp);
 
 end:
 	DPU_ATRACE_END("crtc_commit");
@@ -1142,7 +1828,12 @@ end:
 
 static void dpu_crtc_reset(struct drm_crtc *crtc)
 {
-	struct dpu_crtc_state *cstate = kzalloc_obj(*cstate);
+	struct dpu_crtc_state *cstate;
+
+	if (dpu_crtc_state_cache)
+		cstate = kmem_cache_zalloc(dpu_crtc_state_cache, GFP_KERNEL);
+	else
+		cstate = kzalloc_obj(*cstate);
 
 	if (crtc->state)
 		dpu_crtc_destroy_state(crtc, crtc->state);
@@ -1161,7 +1852,13 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 {
 	struct dpu_crtc_state *cstate, *old_cstate = to_dpu_crtc_state(crtc->state);
 
-	cstate = kmemdup(old_cstate, sizeof(*old_cstate), GFP_KERNEL);
+	if (dpu_crtc_state_cache) {
+		cstate = kmem_cache_alloc(dpu_crtc_state_cache, GFP_KERNEL);
+		if (cstate)
+			memcpy(cstate, old_cstate, sizeof(*old_cstate));
+	} else {
+		cstate = kmemdup(old_cstate, sizeof(*old_cstate), GFP_KERNEL);
+	}
 	if (!cstate) {
 		DPU_ERROR("failed to allocate state\n");
 		return NULL;
@@ -1169,6 +1866,11 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 
 	/* duplicate base helper */
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
+	for (unsigned int i = 0; i < DPU_SDE_COLOR_COUNT; i++)
+		if (cstate->legacy_color[i])
+			drm_property_blob_get(cstate->legacy_color[i]);
+	cstate->seamless_mode_switch = false;
+	cstate->dc_internal_commit = false;
 
 	return &cstate->base;
 }
@@ -1193,12 +1895,37 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	struct drm_crtc_state *old_crtc_state = drm_atomic_get_old_crtc_state(state,
 									      crtc);
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
-	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
 	struct drm_encoder *encoder;
 	unsigned long flags;
 	bool release_bandwidth = false;
+	int pending;
 
 	DRM_DEBUG_KMS("crtc%d\n", crtc->base.id);
+
+	if (kms->plane_cust) {
+		struct drm_connector *fp_conn = READ_ONCE(kms->fingerprint_connector);
+
+		if (fp_conn &&
+		    (old_crtc_state->connector_mask & drm_connector_mask(fp_conn))) {
+			WRITE_ONCE(kms->fingerprint_dim_active, false);
+			WRITE_ONCE(kms->fingerprint_doze_active, false);
+			WRITE_ONCE(kms->fingerprint_press_active, false);
+		}
+		scoped_guard(mutex, &kms->fingerprint_lock)
+			dpu_crtc_fingerprint_hbm_off(kms, crtc, MSM_DPU_FINGERPRINT_NORMAL, false);
+	}
+	if (kms->plane_cust) {
+		const struct msm_dpu_panel_ops *panel_ops;
+		struct drm_connector *panel_conn;
+
+		guard(mutex)(&kms->fingerprint_lock);
+		panel_conn = kms->panel_connector;
+		panel_ops = kms->panel_ops;
+		if (panel_conn && panel_ops && panel_ops->lp_mode_changed &&
+		    (old_crtc_state->connector_mask & drm_connector_mask(panel_conn)))
+			panel_ops->lp_mode_changed(kms->panel_data, MSM_DPU_PANEL_OFF);
+	}
 
 	/* If disable is triggered while in self refresh mode,
 	 * reset the encoder software state so that in enable
@@ -1214,6 +1941,10 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 
 	/* Disable/save vblank irq handling */
 	drm_crtc_vblank_off(crtc);
+
+	/* The queued vblank disable still needs the encoder's CRTC. */
+	if (crtc->legacy_output_fence_property)
+		flush_workqueue(kms->base.wq);
 
 	drm_for_each_encoder_mask(encoder, crtc->dev,
 				  old_crtc_state->encoder_mask) {
@@ -1241,20 +1972,19 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 
 	trace_dpu_crtc_disable(DRMID(crtc), false, dpu_crtc);
 	dpu_crtc->enabled = false;
+	dpu_crtc->applied_dc_pcc = (struct msm_dpu_dc_dimming){};
+	dpu_crtc->applied_dc_gc = (struct msm_dpu_dc_dimming){};
+	dpu_crtc->applied_dc_dither = 0;
 
-	if (atomic_read(&dpu_crtc->frame_pending)) {
-		trace_dpu_crtc_disable_frame_pending(DRMID(crtc),
-				     atomic_read(&dpu_crtc->frame_pending));
-		if (release_bandwidth)
-			dpu_core_perf_crtc_release_bw(crtc);
-		atomic_set(&dpu_crtc->frame_pending, 0);
+	pending = atomic_xchg(&dpu_crtc->frame_pending, 0);
+	if (pending) {
+		trace_dpu_crtc_disable_frame_pending(DRMID(crtc), pending);
+		dpu_core_perf_crtc_release_bw(crtc);
 	}
+	if (release_bandwidth)
+		dpu_core_perf_crtc_release_bw(crtc);
 
 	dpu_core_perf_crtc_update(crtc, 0);
-
-	/* disable clk & bw control until clk & bw properties are set */
-	cstate->bw_control = false;
-	cstate->bw_split_vote = false;
 
 	if (crtc->state->event && !crtc->state->active) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
@@ -1294,6 +2024,9 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
 
 	trace_dpu_crtc_enable(DRMID(crtc), true, dpu_crtc);
 	dpu_crtc->enabled = true;
+	dpu_crtc->applied_dc_pcc = (struct msm_dpu_dc_dimming){};
+	dpu_crtc->applied_dc_gc = (struct msm_dpu_dc_dimming){};
+	dpu_crtc->applied_dc_dither = 0;
 
 	if (!old_crtc_state->self_refresh_active) {
 		drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask)
@@ -1326,7 +2059,8 @@ static int dpu_crtc_assign_planes(struct drm_crtc *crtc, struct drm_crtc_state *
 	int total_planes = crtc->dev->mode_config.num_total_plane;
 	struct drm_atomic_commit *state = crtc_state->state;
 	struct dpu_global_state *global_state;
-	struct drm_plane_state **states;
+	struct drm_plane_state *stack_states[MAX_PLANES] = {};
+	struct drm_plane_state **states = stack_states;
 	struct drm_plane *plane;
 	int ret;
 
@@ -1337,9 +2071,11 @@ static int dpu_crtc_assign_planes(struct drm_crtc *crtc, struct drm_crtc_state *
 	if (!crtc_state->enable)
 		return 0;
 
-	states = kzalloc_objs(*states, total_planes);
-	if (!states)
-		return -ENOMEM;
+	if (total_planes > ARRAY_SIZE(stack_states)) {
+		states = kzalloc_objs(*states, total_planes);
+		if (!states)
+			return -ENOMEM;
+	}
 
 	drm_atomic_crtc_state_for_each_plane(plane, crtc_state) {
 		struct drm_plane_state *plane_state =
@@ -1356,7 +2092,8 @@ static int dpu_crtc_assign_planes(struct drm_crtc *crtc, struct drm_crtc_state *
 	ret = dpu_assign_plane_resources(global_state, state, crtc, states, total_planes);
 
 done:
-	kfree(states);
+	if (states != stack_states)
+		kfree(states);
 	return ret;
 }
 
@@ -1384,10 +2121,14 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	struct drm_display_mode *mode = &crtc_state->adjusted_mode;
 	struct msm_display_topology topology = {0};
 	struct drm_encoder *drm_enc;
+	bool has_dsi = false;
 
-	drm_for_each_encoder_mask(drm_enc, crtc->dev, crtc_state->encoder_mask)
+	drm_for_each_encoder_mask(drm_enc, crtc->dev, crtc_state->encoder_mask) {
+		if (drm_enc->encoder_type == DRM_MODE_ENCODER_DSI)
+			has_dsi = true;
 		dpu_encoder_update_topology(drm_enc, &topology, crtc_state->state,
 					    &crtc_state->adjusted_mode);
+	}
 
 	topology.cwb_enabled = drm_crtc_in_clone_mode(crtc_state);
 
@@ -1423,7 +2164,10 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm || crtc_state->gamma_lut)
+	if (crtc_state->ctm || crtc_state->gamma_lut ||
+	    dpu_crtc_has_sde_color(to_dpu_crtc_state(crtc_state)) ||
+	    (dpu_kms->plane_cust && has_dsi &&
+	     dpu_kms->catalog->dspp_count >= topology.num_lm))
 		topology.num_dspp = topology.num_lm;
 
 	return topology;
@@ -1519,6 +2263,206 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 	return 0;
 }
 
+static int dpu_crtc_check_fingerprint_dim(struct dpu_crtc_state *cstate)
+{
+	struct drm_crtc_state *state = &cstate->base;
+	const struct drm_plane_state *pstate;
+	enum dpu_stage icon = DPU_STAGE_BASE, pressed = DPU_STAGE_BASE;
+	enum dpu_stage icon_top = DPU_STAGE_BASE, last = DPU_STAGE_BASE;
+	struct dpu_kms *kms = _dpu_crtc_get_kms(state->crtc);
+	struct drm_connector_state *connector_state;
+	struct drm_connector *connector;
+	struct drm_encoder *encoder;
+	struct drm_plane *plane;
+	enum msm_dpu_fingerprint_scene scene = MSM_DPU_FINGERPRINT_NORMAL;
+	bool command_display = false;
+	int alpha;
+
+	cstate->fingerprint_dim_stage = DPU_STAGE_BASE;
+	cstate->fingerprint_dim_alpha = 0;
+	cstate->fingerprint_result = 0;
+	cstate->fingerprint_press_visible = false;
+	cstate->fingerprint_doze = false;
+	if (!kms->plane_cust)
+		return 0;
+
+	drm_for_each_encoder_mask(encoder, state->crtc->dev, state->encoder_mask) {
+		command_display = encoder->encoder_type == DRM_MODE_ENCODER_DSI &&
+				  dpu_encoder_get_intf_mode(encoder) == INTF_MODE_CMD;
+	}
+	if (!command_display || hweight32(state->encoder_mask) != 1)
+		goto reset;
+
+	scoped_guard(mutex, &kms->fingerprint_lock) {
+		connector = kms->fingerprint_connector;
+		if (!connector || !(state->connector_mask & drm_connector_mask(connector)))
+			goto reset;
+		connector_state = drm_atomic_get_new_connector_state(state->state, connector);
+		if (!connector_state)
+			connector_state = connector->state;
+		cstate->fingerprint_doze =
+			connector_state->legacy_lp_mode == DRM_CONNECTOR_LEGACY_LP_DOZE ||
+			connector_state->legacy_lp_mode == DRM_CONNECTOR_LEGACY_LP_DOZE_SUSPEND;
+
+		switch (cstate->fingerprint_request) {
+		case DPU_FINGERPRINT_OFF:
+		case DPU_FINGERPRINT_AUTH_DONE:
+			return 0;
+		case DPU_FINGERPRINT_DIM_DOZE:
+			if (!cstate->fingerprint_doze)
+				goto reset;
+			scene = MSM_DPU_FINGERPRINT_DOZE;
+			break;
+		case DPU_FINGERPRINT_DIM_NORMAL:
+			if (connector_state->legacy_lp_mode != DRM_CONNECTOR_LEGACY_LP_ON)
+				goto reset;
+			break;
+		}
+		alpha = kms->fingerprint_ops->read_dim_alpha(kms->fingerprint_data, scene);
+	}
+	if (alpha <= 0)
+		goto reset;
+
+	cstate->fingerprint_dim_alpha = alpha;
+	if (!cstate->num_mixers)
+		return -EINVAL;
+	for (u32 i = 0; i < cstate->num_mixers; i++) {
+		const struct dpu_hw_mixer *lm = cstate->mixers[i].hw_lm;
+
+		if (!lm->ops.setup_dim_layer || !drm_rect_visible(&cstate->lm_bounds[i]))
+			return -EINVAL;
+	}
+
+	drm_atomic_crtc_state_for_each_plane_state(plane, pstate, state) {
+		const struct dpu_plane_state *dpu_pstate = to_dpu_plane_state(pstate);
+
+		if (!pstate->visible)
+			continue;
+
+		/* HWC splits one optical layer across both mixer halves. */
+		last = max(last, dpu_pstate->stage);
+		switch (dpu_pstate->custom_role) {
+		case DPU_PLANE_CUSTOM_FINGERPRINT_ICON:
+			icon = min_not_zero(icon, dpu_pstate->stage);
+			icon_top = max(icon_top, dpu_pstate->stage);
+			break;
+		case DPU_PLANE_CUSTOM_FINGERPRINT_PRESSED:
+			pressed = min_not_zero(pressed, dpu_pstate->stage);
+			break;
+		default:
+			break;
+		}
+	}
+
+	if (last == DPU_STAGE_BASE) {
+		if (cstate->fingerprint_doze)
+			return 0;
+		goto reset;
+	}
+	/* A normal-screen press layer can precede the HAL press notification. */
+	cstate->fingerprint_press_visible = pressed != DPU_STAGE_BASE &&
+					   (!cstate->fingerprint_doze ||
+					    cstate->fingerprint_press_requested);
+	if (cstate->fingerprint_doze && !cstate->fingerprint_press_visible)
+		return 0;
+	if (pressed != DPU_STAGE_BASE && icon_top >= pressed)
+		return -EINVAL;
+	if (last + 1 >= _dpu_crtc_get_kms(state->crtc)->catalog->caps->max_mixer_blendstages)
+		return -EINVAL;
+
+	cstate->fingerprint_dim_stage = icon ?: pressed ?: last + 1;
+	return 0;
+
+reset:
+	cstate->fingerprint_request = DPU_FINGERPRINT_OFF;
+	cstate->fingerprint_press_requested = false;
+	return 0;
+}
+
+static void dpu_crtc_check_dc_dimming(struct dpu_crtc_state *cstate)
+{
+	struct drm_crtc_state *state = &cstate->base;
+	struct dpu_kms *kms = _dpu_crtc_get_kms(state->crtc);
+	const struct drm_plane_state *plane_state;
+	struct drm_connector_state *conn_state;
+	struct drm_connector *connector;
+	struct drm_encoder *encoder;
+	struct drm_plane *plane;
+	bool has_command_dsi = false;
+	bool has_visible_plane = false;
+
+	cstate->dc_dimming = (struct msm_dpu_dc_dimming){};
+	cstate->dc_result = 0;
+	if (!kms->plane_cust || !cstate->num_mixers)
+		return;
+
+	drm_for_each_encoder_mask(encoder, state->crtc->dev, state->encoder_mask) {
+		if (encoder->encoder_type == DRM_MODE_ENCODER_DSI &&
+		    dpu_encoder_get_intf_mode(encoder) == INTF_MODE_CMD)
+			has_command_dsi = true;
+	}
+	if (!has_command_dsi)
+		return;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	connector = kms->dc_connector;
+	if (!connector || !(state->connector_mask & drm_connector_mask(connector)))
+		return;
+
+	for (u32 i = 0; i < cstate->num_mixers; i++) {
+		const struct dpu_hw_dspp *dspp = cstate->mixers[i].hw_dspp;
+
+		if (!dspp || !dspp->ops.setup_pcc ||
+		    !drm_rect_visible(&cstate->lm_bounds[i]))
+			return;
+	}
+
+	drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, state) {
+		if (plane_state->visible) {
+			has_visible_plane = true;
+			break;
+		}
+	}
+
+	conn_state = drm_atomic_get_new_connector_state(state->state, connector);
+	if (!conn_state)
+		conn_state = connector->state;
+	if (hweight32(state->encoder_mask) != 1 || !has_visible_plane ||
+	    cstate->fingerprint_dim_stage != DPU_STAGE_BASE ||
+	    kms->fingerprint_owner == state->crtc || state->self_refresh_active ||
+	    !conn_state || conn_state->legacy_lp_mode == DRM_CONNECTOR_LEGACY_LP_OFF)
+		return;
+
+	cstate->dc_dimming =
+		kms->dc_ops->read(kms->dc_data,
+				  drm_mode_vrefresh(&state->adjusted_mode),
+				  dpu_crtc_legacy_lp_to_panel_power(conn_state->legacy_lp_mode));
+}
+
+static bool dpu_crtc_has_only_internal_output(struct drm_crtc_state *crtc_state)
+{
+	struct drm_connector_list_iter iter;
+	struct drm_connector *connector;
+	u32 pending = crtc_state->connector_mask;
+
+	if (!pending)
+		return false;
+
+	drm_connector_list_iter_begin(crtc_state->crtc->dev, &iter);
+	drm_for_each_connector_iter(connector, &iter) {
+		u32 mask = drm_connector_mask(connector);
+
+		if (!(pending & mask))
+			continue;
+		if (connector->connector_type != DRM_MODE_CONNECTOR_DSI)
+			break;
+		pending &= ~mask;
+	}
+	drm_connector_list_iter_end(&iter);
+
+	return !pending;
+}
+
 static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
@@ -1529,10 +2473,40 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 
 	const struct drm_plane_state *pstate;
 	struct drm_plane *plane;
+	bool protected_scanout = false;
 
 	int rc = 0;
 
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
+	struct drm_crtc_state *old_crtc_state =
+		drm_atomic_get_old_crtc_state(state, crtc);
+	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
+
+	rc = dpu_crtc_check_sde_color(cstate);
+	if (rc)
+		return rc;
+
+	if (old_crtc_state && old_crtc_state->active && crtc_state->active &&
+	    !crtc_state->active_changed && !crtc_state->connectors_changed &&
+	    !crtc_state->color_mgmt_changed && crtc_state->mode_changed) {
+		bool seamless = false;
+
+		scoped_guard(mutex, &dpu_kms->fingerprint_lock) {
+			if (dpu_kms->panel_connector &&
+			    (crtc_state->connector_mask &
+			     drm_connector_mask(dpu_kms->panel_connector)) &&
+			    dpu_kms->panel_ops &&
+			    dpu_kms->panel_ops->can_seamless_switch)
+				seamless = dpu_kms->panel_ops->can_seamless_switch(
+					dpu_kms->panel_data,
+					&old_crtc_state->mode,
+					&crtc_state->mode);
+		}
+		if (seamless) {
+			crtc_state->mode_changed = false;
+			cstate->seamless_mode_switch = true;
+		}
+	}
 
 	/* don't reallocate resources if only ACTIVE has beeen changed */
 	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
@@ -1540,6 +2514,19 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		rc = dpu_crtc_assign_resources(crtc, crtc_state);
 		if (rc < 0)
 			return rc;
+	}
+
+	if (crtc_state->enable && dpu_crtc_has_sde_color(cstate)) {
+		if (!cstate->num_mixers)
+			return -EOPNOTSUPP;
+		for (unsigned int i = 0; i < cstate->num_mixers; i++) {
+			struct dpu_hw_dspp *dspp = cstate->mixers[i].hw_dspp;
+
+			if (!dspp || !dspp->ops.setup_pcc || !dspp->ops.setup_gc ||
+			    dspp->cap->sblk->pcc.version != 0x40000 ||
+			    dspp->idx < DSPP_0 || dspp->idx > DSPP_3)
+				return -EOPNOTSUPP;
+		}
 	}
 
 	if (crtc_state->planes_changed || crtc_state->zpos_changed) {
@@ -1556,6 +2543,16 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 				crtc->base.id, crtc_state->enable,
 				crtc_state->active);
 		memset(&cstate->new_perf, 0, sizeof(cstate->new_perf));
+		cstate->legacy_split_bw = false;
+		cstate->fingerprint_request = DPU_FINGERPRINT_OFF;
+		cstate->fingerprint_doze = false;
+		cstate->fingerprint_press_requested = false;
+		cstate->fingerprint_press_visible = false;
+		cstate->fingerprint_dim_alpha = 0;
+		cstate->fingerprint_dim_stage = DPU_STAGE_BASE;
+		cstate->fingerprint_result = 0;
+		cstate->dc_dimming = (struct msm_dpu_dc_dimming){};
+		cstate->dc_result = 0;
 		return 0;
 	}
 
@@ -1566,6 +2563,17 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		if (rc)
 			return rc;
 	}
+
+	rc = dpu_crtc_check_fingerprint_dim(cstate);
+	if (rc)
+		return rc;
+	if (!cstate->dc_internal_commit) {
+		u64 now_ns = ktime_get_mono_fast_ns();
+
+		atomic64_set(&dpu_crtc->last_sf_commit_ns, now_ns);
+		atomic64_set(&dpu_kms->last_sf_commit_ns, now_ns);
+	}
+	dpu_crtc_check_dc_dimming(cstate);
 
 	/* FIXME: move this to dpu_plane_atomic_check? */
 	drm_atomic_crtc_state_for_each_plane_state(plane, pstate, crtc_state) {
@@ -1581,17 +2589,12 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		if (!pstate->visible)
 			continue;
 
+		protected_scanout |= dpu_pstate->protected_scanout;
 		dpu_pstate->needs_dirtyfb = needs_dirtyfb;
 	}
 
-	atomic_inc(&_dpu_crtc_get_kms(crtc)->bandwidth_ref);
-
-	rc = dpu_core_perf_crtc_check(crtc, crtc_state);
-	if (rc) {
-		DPU_ERROR("crtc%d failed performance check %d\n",
-				crtc->base.id, rc);
-		return rc;
-	}
+	if (protected_scanout && !dpu_crtc_has_only_internal_output(crtc_state))
+		return -EACCES;
 
 	return 0;
 }
@@ -1835,12 +2838,248 @@ static int _dpu_crtc_init_debugfs(struct drm_crtc *crtc)
 }
 #endif /* CONFIG_DEBUG_FS */
 
+static void dpu_crtc_boot_report(struct work_struct *work)
+{
+	static const char fmt[] =
+		"CRTC %u on=%u kickoff=%llu pending=%d done=%u vblank=%u wait_plane=%u level=%d\n";
+	struct dpu_crtc *dpu_crtc = container_of(to_delayed_work(work),
+						 struct dpu_crtc, boot_report);
+	struct drm_crtc *crtc = &dpu_crtc->base;
+	u64 frames = READ_ONCE(dpu_crtc->play_count);
+
+	/* Sample software counters even when no further commit can run. */
+	if (!drm_crtc_index(crtc) || frames)
+		ramoops_boot_progress(fmt, crtc->base.id, READ_ONCE(dpu_crtc->enabled), frames,
+				      atomic_read(&dpu_crtc->frame_pending),
+				      READ_ONCE(dpu_crtc->pp_done_count),
+				      READ_ONCE(dpu_crtc->vblank_cb_count),
+				      READ_ONCE(dpu_crtc->input_wait_plane),
+				      READ_ONCE(console_loglevel));
+
+	if (ktime_get_boottime_seconds() < DPU_BOOT_REPORT_SECONDS)
+		schedule_delayed_work(&dpu_crtc->boot_report, HZ);
+}
+
+static void dpu_crtc_stop_boot_report(struct drm_device *dev, void *data)
+{
+	cancel_delayed_work_sync(data);
+}
+
+static ssize_t vsync_event_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct dpu_crtc *dpu_crtc = dev_get_drvdata(dev);
+	ktime_t ts = READ_ONCE(dpu_crtc->vblank_last_cb_time);
+
+	return sysfs_emit(buf, "VSYNC=%llu\n", (u64)ktime_to_ns(ts));
+}
+static DEVICE_ATTR_RO(vsync_event);
+
+static struct attribute *dpu_crtc_sde_attrs[] = {
+	&dev_attr_vsync_event.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(dpu_crtc_sde);
+
+static void dpu_crtc_sde_register(struct drm_crtc *crtc)
+{
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct device *parent;
+	struct device *kdev;
+	struct kernfs_node *sf;
+	unsigned long flags;
+
+	if (!oneplus_sm8150_machine() || !crtc->dev->primary ||
+	    !crtc->dev->primary->kdev || dpu_crtc->sde_kdev)
+		return;
+
+	parent = crtc->dev->primary->kdev;
+	kdev = device_create_with_groups(parent->class, parent, MKDEV(0, 0),
+					 dpu_crtc, dpu_crtc_sde_groups,
+					 "sde-crtc-%d", crtc->index);
+	if (IS_ERR(kdev)) {
+		DPU_ERROR("failed to create sde-crtc-%d sysfs: %ld\n",
+			  crtc->index, PTR_ERR(kdev));
+		return;
+	}
+
+	sf = sysfs_get_dirent(kdev->kobj.sd, "vsync_event");
+	if (!sf) {
+		DPU_ERROR("failed to get sde-crtc-%d vsync_event dirent\n",
+			  crtc->index);
+		device_unregister(kdev);
+		return;
+	}
+
+	dpu_crtc->sde_kdev = kdev;
+	spin_lock_irqsave(&dpu_crtc->event_lock, flags);
+	dpu_crtc->vsync_event_sf = sf;
+	spin_unlock_irqrestore(&dpu_crtc->event_lock, flags);
+}
+
+static void dpu_crtc_early_unregister(struct drm_crtc *crtc)
+{
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct kernfs_node *sf;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dpu_crtc->event_lock, flags);
+	sf = dpu_crtc->vsync_event_sf;
+	dpu_crtc->vsync_event_sf = NULL;
+	spin_unlock_irqrestore(&dpu_crtc->event_lock, flags);
+
+	if (sf)
+		sysfs_put(sf);
+	if (dpu_crtc->sde_kdev) {
+		device_unregister(dpu_crtc->sde_kdev);
+		dpu_crtc->sde_kdev = NULL;
+	}
+}
+
 static int dpu_crtc_late_register(struct drm_crtc *crtc)
 {
+	dpu_crtc_sde_register(crtc);
+
+	if (crtc->legacy_output_fence_property &&
+	    ktime_get_boottime_seconds() < DPU_BOOT_REPORT_SECONDS) {
+		struct delayed_work *report = &to_dpu_crtc(crtc)->boot_report;
+
+		INIT_DELAYED_WORK(report, dpu_crtc_boot_report);
+		if (!drmm_add_action(crtc->dev, dpu_crtc_stop_boot_report, report))
+			schedule_delayed_work(report, HZ);
+	}
+
 	return _dpu_crtc_init_debugfs(crtc);
 }
 
+static int dpu_crtc_attach_sde_colors(struct drm_crtc *crtc)
+{
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+	struct drm_device *dev = crtc->dev;
+
+	for (int i = 0; i < DPU_SDE_COLOR_COUNT; i++) {
+		struct drm_property **prop = &kms->legacy_color[i];
+		const char *name = dpu_sde_colors[i].name;
+
+		if (!*prop) {
+			if (i == DPU_SDE_VLUT)
+				*prop = drm_property_create_range(dev, 0, name, 0, U64_MAX);
+			else
+				*prop = drm_property_create(dev, DRM_MODE_PROP_BLOB, name, 0);
+			if (!*prop)
+				return -ENOMEM;
+		}
+		drm_object_attach_property(&crtc->base, *prop, 0);
+	}
+	return 0;
+}
+
+static int dpu_crtc_color_index(struct drm_crtc *crtc, struct drm_property *property)
+{
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+
+	for (int i = 0; i < DPU_SDE_COLOR_COUNT; i++)
+		if (kms->legacy_color[i] == property)
+			return i;
+
+	return -ENOENT;
+}
+
+static int dpu_crtc_perf_index(struct drm_crtc *crtc, struct drm_property *property)
+{
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+
+	for (int i = 0; i < DPU_SDE_PERF_COUNT; i++)
+		if (kms->legacy_perf[i] == property)
+			return i;
+
+	return -EINVAL;
+}
+
+/*
+ * SDE VLUT v1 takes a userspace pointer instead of a blob ID. Snapshot
+ * the table during property assignment, including when the same address
+ * is reused for a later frame. Never carry a pointer into the commit.
+ */
+static int dpu_crtc_set_vlut(struct drm_crtc *crtc, struct drm_crtc_state *state, u64 val)
+{
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
+	struct drm_property_blob **dst = &cstate->legacy_color[DPU_SDE_VLUT];
+	struct drm_property_blob *blob = NULL;
+
+	if (val) {
+		size_t len = dpu_sde_colors[DPU_SDE_VLUT].size;
+		void *data = memdup_user(u64_to_user_ptr(val), len);
+
+		if (IS_ERR(data))
+			return PTR_ERR(data);
+		blob = drm_property_create_blob(crtc->dev, len, data);
+		kfree(data);
+		if (IS_ERR(blob))
+			return PTR_ERR(blob);
+	}
+
+	state->color_mgmt_changed |= drm_property_replace_blob(dst, blob);
+	drm_property_blob_put(blob);
+	return 0;
+}
+
+static int dpu_crtc_atomic_set_property(struct drm_crtc *crtc, struct drm_crtc_state *state,
+					struct drm_property *property, u64 val)
+{
+	int idx = dpu_crtc_color_index(crtc, property);
+
+	if (idx >= 0) {
+		struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
+		bool replaced = false;
+		int ret;
+
+		if (idx == DPU_SDE_VLUT)
+			return dpu_crtc_set_vlut(crtc, state, val);
+		if (val > U32_MAX)
+			return -EINVAL;
+		ret = drm_property_replace_blob_from_id(crtc->dev, &cstate->legacy_color[idx],
+							val, -1, dpu_sde_colors[idx].size, -1,
+							&replaced);
+		state->color_mgmt_changed |= replaced;
+		return ret;
+	}
+
+	idx = dpu_crtc_perf_index(crtc, property);
+	if (idx < 0)
+		return idx;
+
+	if (idx >= DPU_SDE_LLCC_AB)
+		to_dpu_crtc_state(state)->legacy_split_bw = true;
+	to_dpu_crtc_state(state)->legacy_perf[idx] = val;
+	return 0;
+}
+
+static int dpu_crtc_atomic_get_property(struct drm_crtc *crtc, const struct drm_crtc_state *state,
+					struct drm_property *property, u64 *val)
+{
+	int idx = dpu_crtc_color_index(crtc, property);
+
+	if (idx >= 0) {
+		const struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
+		const struct drm_property_blob *blob = cstate->legacy_color[idx];
+
+		/* Pointer properties are write-only. */
+		*val = blob && idx != DPU_SDE_VLUT ? blob->base.id : 0;
+		return 0;
+	}
+
+	idx = dpu_crtc_perf_index(crtc, property);
+	if (idx < 0)
+		return idx;
+
+	*val = to_dpu_crtc_state(state)->legacy_perf[idx];
+	return 0;
+}
+
 static const struct drm_crtc_funcs dpu_crtc_funcs = {
+	.atomic_set_property = dpu_crtc_atomic_set_property,
+	.atomic_get_property = dpu_crtc_atomic_get_property,
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
 	.reset = dpu_crtc_reset,
@@ -1848,6 +3087,7 @@ static const struct drm_crtc_funcs dpu_crtc_funcs = {
 	.atomic_destroy_state = dpu_crtc_destroy_state,
 	.atomic_print_state = dpu_crtc_atomic_print_state,
 	.late_register = dpu_crtc_late_register,
+	.early_unregister = dpu_crtc_early_unregister,
 	.verify_crc_source = dpu_crtc_verify_crc_source,
 	.set_crc_source = dpu_crtc_set_crc_source,
 	.enable_vblank  = msm_crtc_enable_vblank,
@@ -1855,6 +3095,212 @@ static const struct drm_crtc_funcs dpu_crtc_funcs = {
 	.get_vblank_timestamp = drm_crtc_vblank_helper_get_vblank_timestamp,
 	.get_vblank_counter = dpu_crtc_get_vblank_counter,
 };
+
+int msm_dpu_set_fingerprint_request(struct drm_connector *connector,
+				    enum msm_dpu_fingerprint_request request, bool enable)
+{
+	struct drm_device *dev = connector->dev;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_crtc_state *crtc_state;
+	struct drm_atomic_commit *state;
+	struct drm_crtc *crtc;
+	struct dpu_crtc_state *cstate;
+	struct dpu_kms *kms;
+	int ret;
+
+	if (connector->connector_type != DRM_MODE_CONNECTOR_DSI)
+		return -EOPNOTSUPP;
+
+	kms = dpu_kms_oneplus_connector(connector);
+	if (kms && READ_ONCE(kms->fingerprint_connector) == connector) {
+		bool *slot = NULL;
+
+		switch (request) {
+		case MSM_DPU_FINGERPRINT_DIM:
+			if (!enable && !READ_ONCE(kms->fingerprint_press_active))
+				slot = &kms->fingerprint_dim_active;
+			break;
+		case MSM_DPU_FINGERPRINT_PRESS:
+			slot = &kms->fingerprint_press_active;
+			break;
+		default:
+			break;
+		}
+		if (slot && READ_ONCE(*slot) == enable)
+			return 0;
+	}
+
+	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, DRM_MODESET_ACQUIRE_INTERRUPTIBLE, ret);
+	crtc = connector->state ? connector->state->crtc : NULL;
+	if (!crtc || !crtc->state->active) {
+		ret = enable ? -EPIPE : 0;
+		goto unlock;
+	}
+	if (crtc->funcs != &dpu_crtc_funcs || !_dpu_crtc_get_kms(crtc)->plane_cust) {
+		ret = -EOPNOTSUPP;
+		goto unlock;
+	}
+	kms = _dpu_crtc_get_kms(crtc);
+	scoped_guard(mutex, &kms->fingerprint_lock) {
+		if (kms->fingerprint_connector != connector) {
+			ret = -ENODEV;
+			goto unlock;
+		}
+	}
+
+	/* The Goodix HAL also writes 2 during normal-screen authentication. */
+	if (request == MSM_DPU_FINGERPRINT_DIM_DOZE &&
+	    connector->state->legacy_lp_mode == DRM_CONNECTOR_LEGACY_LP_ON)
+		goto unlock;
+
+	state = drm_atomic_commit_alloc(dev);
+	if (!state) {
+		ret = -ENOMEM;
+		goto unlock;
+	}
+	state->acquire_ctx = &ctx;
+	state->allow_modeset = false;
+	crtc_state = drm_atomic_get_crtc_state(state, crtc);
+	if (IS_ERR(crtc_state)) {
+		ret = PTR_ERR(crtc_state);
+		goto put;
+	}
+	cstate = to_dpu_crtc_state(crtc_state);
+	switch (request) {
+	case MSM_DPU_FINGERPRINT_DIM:
+		cstate->fingerprint_request = enable ? DPU_FINGERPRINT_DIM_NORMAL :
+						       DPU_FINGERPRINT_OFF;
+		if (!enable)
+			cstate->fingerprint_press_requested = false;
+		break;
+	case MSM_DPU_FINGERPRINT_DIM_DOZE:
+		cstate->fingerprint_request = DPU_FINGERPRINT_DIM_DOZE;
+		cstate->fingerprint_press_requested = true;
+		break;
+	case MSM_DPU_FINGERPRINT_AUTH_DONE:
+		cstate->fingerprint_request = DPU_FINGERPRINT_AUTH_DONE;
+		cstate->fingerprint_press_requested = false;
+		break;
+	case MSM_DPU_FINGERPRINT_PRESS:
+		cstate->fingerprint_press_requested = enable;
+		break;
+	default:
+		ret = -EINVAL;
+		goto put;
+	}
+
+	ret = drm_atomic_add_affected_planes(state, crtc);
+	if (!ret)
+		ret = drm_atomic_commit(state);
+	if (!ret) {
+		dpu_crtc_sync_fingerprint_active(kms, cstate);
+		ret = READ_ONCE(cstate->fingerprint_result);
+		if (!ret && enable &&
+		    (request == MSM_DPU_FINGERPRINT_DIM ||
+		     request == MSM_DPU_FINGERPRINT_DIM_DOZE) &&
+		    cstate->fingerprint_request == DPU_FINGERPRINT_OFF)
+			ret = -EPIPE;
+	}
+put:
+	drm_atomic_commit_put(state);
+unlock:
+	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_set_fingerprint_request);
+
+int msm_dpu_update_dc_dimming(struct drm_connector *connector)
+{
+	struct drm_device *dev = connector->dev;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_crtc_state *crtc_state;
+	struct drm_atomic_commit *state;
+	struct drm_crtc *crtc;
+	int ret;
+
+	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, DRM_MODESET_ACQUIRE_INTERRUPTIBLE, ret);
+	crtc = connector->state ? connector->state->crtc : NULL;
+	if (!crtc || !crtc->state->active)
+		goto unlock;
+	if (crtc->funcs != &dpu_crtc_funcs || !_dpu_crtc_get_kms(crtc)->plane_cust) {
+		ret = -EOPNOTSUPP;
+		goto unlock;
+	}
+
+	state = drm_atomic_commit_alloc(dev);
+	if (!state) {
+		ret = -ENOMEM;
+		goto unlock;
+	}
+	state->acquire_ctx = &ctx;
+	state->allow_modeset = false;
+	crtc_state = drm_atomic_get_crtc_state(state, crtc);
+	if (IS_ERR(crtc_state)) {
+		ret = PTR_ERR(crtc_state);
+		goto put;
+	}
+	to_dpu_crtc_state(crtc_state)->dc_internal_commit = true;
+	ret = drm_atomic_add_affected_planes(state, crtc);
+	if (!ret)
+		ret = drm_atomic_commit(state);
+	if (!ret)
+		ret = READ_ONCE(to_dpu_crtc_state(crtc_state)->dc_result);
+put:
+	drm_atomic_commit_put(state);
+unlock:
+	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_update_dc_dimming);
+
+bool msm_dpu_dc_dimming_commit_active(struct drm_connector *connector)
+{
+	struct dpu_kms *kms = dpu_kms_oneplus_connector(connector);
+	u64 last_ns, now_ns;
+
+	if (!kms)
+		return false;
+
+	last_ns = atomic64_read(&kms->last_sf_commit_ns);
+	if (!last_ns)
+		return false;
+
+	now_ns = ktime_get_mono_fast_ns();
+	return now_ns >= last_ns && (now_ns - last_ns) < 35 * NSEC_PER_MSEC;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_dc_dimming_commit_active);
+
+int msm_dpu_set_dither(struct drm_connector *connector, bool enable)
+{
+	struct drm_device *dev = connector->dev;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_encoder *encoder;
+	struct drm_crtc *crtc;
+	struct dpu_kms *kms;
+	int ret;
+
+	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, DRM_MODESET_ACQUIRE_INTERRUPTIBLE, ret);
+	crtc = connector->state ? connector->state->crtc : NULL;
+	if (!crtc || crtc->funcs != &dpu_crtc_funcs) {
+		ret = 0;
+		goto unlock;
+	}
+	kms = _dpu_crtc_get_kms(crtc);
+	WRITE_ONCE(kms->dither_enabled, enable);
+	if (crtc->state && crtc->state->active) {
+		u8 dither_mode = dpu_crtc_get_dither_mode(crtc);
+
+		to_dpu_crtc(crtc)->applied_dc_dither = dither_mode;
+		drm_for_each_encoder_mask(encoder, dev, crtc->state->encoder_mask)
+			dpu_encoder_set_dither(encoder, dither_mode > 0,
+					       dither_mode > 1);
+	}
+	ret = 0;
+unlock:
+	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_set_dither);
 
 static const struct drm_crtc_helper_funcs dpu_crtc_helper_funcs = {
 	.atomic_disable = dpu_crtc_disable,
@@ -1894,6 +3340,21 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 
 	crtc = &dpu_crtc->base;
 	crtc->dev = dev;
+
+	if (oneplus_sm8150_machine()) {
+		ret = drm_crtc_attach_legacy_output_fence(crtc);
+		if (ret)
+			return ERR_PTR(ret);
+
+		for (i = 0; i < DPU_SDE_PERF_COUNT; i++)
+			drm_object_attach_property(&crtc->base, dpu_kms->legacy_perf[i], 0);
+
+		if (dpu_kms->catalog == &dpu_sm8150_cfg) {
+			ret = dpu_crtc_attach_sde_colors(crtc);
+			if (ret)
+				return ERR_PTR(ret);
+		}
+	}
 
 	spin_lock_init(&dpu_crtc->spin_lock);
 	atomic_set(&dpu_crtc->frame_pending, 0);

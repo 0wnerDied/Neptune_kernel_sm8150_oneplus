@@ -12,6 +12,19 @@
 
 #include "dpu_hw_catalog.h"
 
+struct dpu_kms;
+
+enum dpu_sde_perf_property {
+	DPU_SDE_CORE_CLK,
+	DPU_SDE_CORE_AB,
+	DPU_SDE_CORE_IB,
+	DPU_SDE_LLCC_AB,
+	DPU_SDE_LLCC_IB,
+	DPU_SDE_DRAM_AB,
+	DPU_SDE_DRAM_IB,
+	DPU_SDE_PERF_COUNT,
+};
+
 /**
  * struct dpu_core_perf_params - definition of performance parameters
  * @max_per_pipe_ib: maximum instantaneous bandwidth request
@@ -34,6 +47,7 @@ struct dpu_core_perf_tune {
 
 /**
  * struct dpu_core_perf - definition of core performance context
+ * @lock: serialize shared interconnect and clock requests across CRTCs
  * @perf_cfg: Platform-specific performance configuration
  * @core_clk_rate: current core clock rate
  * @max_core_clk_rate: maximum allowable core clock rate
@@ -44,6 +58,7 @@ struct dpu_core_perf_tune {
  * @fix_core_ab_vote: fixed core ab vote in KBps used in mode 2
  */
 struct dpu_core_perf {
+	struct mutex lock; /* Nested inside per-CRTC commit locks. */
 	const struct dpu_perf_cfg *perf_cfg;
 	u64 core_clk_rate;
 	u64 max_core_clk_rate;
@@ -57,8 +72,8 @@ struct dpu_core_perf {
 u64 dpu_core_perf_adjusted_mode_clk(u64 clk_rate,
 				    const struct dpu_perf_cfg *perf_cfg);
 
-int dpu_core_perf_crtc_check(struct drm_crtc *crtc,
-		struct drm_crtc_state *state);
+int dpu_core_perf_atomic_check(struct dpu_kms *kms,
+			       struct drm_atomic_commit *commit);
 
 int dpu_core_perf_crtc_update(struct drm_crtc *crtc,
 			      int params_changed);
@@ -68,8 +83,6 @@ void dpu_core_perf_crtc_release_bw(struct drm_crtc *crtc);
 int dpu_core_perf_init(struct dpu_core_perf *perf,
 		const struct dpu_perf_cfg *perf_cfg,
 		unsigned long max_core_clk_rate);
-
-struct dpu_kms;
 
 int dpu_core_perf_debugfs_init(struct dpu_kms *dpu_kms, struct dentry *parent);
 
