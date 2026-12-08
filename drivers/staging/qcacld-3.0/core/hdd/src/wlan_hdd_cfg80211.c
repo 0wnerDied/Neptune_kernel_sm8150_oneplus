@@ -17758,13 +17758,16 @@ static int __wlan_hdd_cfg80211_add_key(struct wiphy *wiphy,
 }
 
 static int wlan_hdd_cfg80211_add_key(struct wiphy *wiphy,
-				     struct net_device *ndev,
-				     u8 key_index, bool pairwise,
-				     const u8 *mac_addr,
-				     struct key_params *params)
+				    struct wireless_dev *wdev, int link_id,
+				    u8 key_index, bool pairwise,
+				    const u8 *mac_addr, struct key_params *params)
 {
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+	struct net_device *ndev = wdev->netdev;
+
+	if (link_id != -1 || !ndev)
+		return -EOPNOTSUPP;
 
 	errno = osif_vdev_sync_op_start(ndev, &vdev_sync);
 	if (errno)
@@ -17878,15 +17881,18 @@ static int __wlan_hdd_cfg80211_get_key(struct wiphy *wiphy,
 }
 
 static int wlan_hdd_cfg80211_get_key(struct wiphy *wiphy,
-				     struct net_device *ndev,
-				     u8 key_index, bool pairwise,
-				     const u8 *mac_addr, void *cookie,
-				     void (*callback)(void *cookie,
-						      struct key_params *)
-				     )
+				    struct wireless_dev *wdev, int link_id,
+				    u8 key_index, bool pairwise,
+				    const u8 *mac_addr, void *cookie,
+				    void (*callback)(void *cookie,
+						     struct key_params *))
 {
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+	struct net_device *ndev = wdev->netdev;
+
+	if (link_id != -1 || !ndev)
+		return -EOPNOTSUPP;
 
 	errno = osif_vdev_sync_op_start(ndev, &vdev_sync);
 	if (errno)
@@ -17932,7 +17938,8 @@ static int __wlan_hdd_cfg80211_del_key(struct wiphy *wiphy,
 /**
  * wlan_hdd_cfg80211_del_key() - cfg80211 delete key handler function
  * @wiphy: Pointer to wiphy structure.
- * @dev: Pointer to net_device structure.
+ * @wdev: wireless device
+ * @link_id: link index or -1 for the non-MLO interface
  * @key_index: key index
  * @pairwise: pairwise
  * @mac_addr: mac address
@@ -17944,12 +17951,15 @@ static int __wlan_hdd_cfg80211_del_key(struct wiphy *wiphy,
  * Return: 0 for success, error number on failure.
  */
 static int wlan_hdd_cfg80211_del_key(struct wiphy *wiphy,
-					struct net_device *dev,
-					u8 key_index,
-					bool pairwise, const u8 *mac_addr)
+				    struct wireless_dev *wdev, int link_id,
+				    u8 key_index, bool pairwise, const u8 *mac_addr)
 {
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+	struct net_device *dev = wdev->netdev;
+
+	if (link_id != -1 || !dev)
+		return -EOPNOTSUPP;
 
 	errno = osif_vdev_sync_op_start(dev, &vdev_sync);
 	if (errno)
@@ -18037,12 +18047,14 @@ static int __wlan_hdd_cfg80211_set_default_key(struct wiphy *wiphy,
 }
 
 static int wlan_hdd_cfg80211_set_default_key(struct wiphy *wiphy,
-					     struct net_device *ndev,
-					     u8 key_index,
-					     bool unicast, bool multicast)
+					    struct net_device *ndev, int link_id,
+					    u8 key_index, bool unicast, bool multicast)
 {
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+
+	if (link_id != -1)
+		return -EOPNOTSUPP;
 
 	errno = osif_vdev_sync_op_start(ndev, &vdev_sync);
 	if (errno)
@@ -21890,17 +21902,22 @@ static int __wlan_hdd_set_default_mgmt_key(struct wiphy *wiphy,
  * wlan_hdd_set_default_mgmt_key() - SSR wrapper for
  *				wlan_hdd_set_default_mgmt_key
  * @wiphy: pointer to wiphy
- * @netdev: pointer to net_device structure
+ * @wdev: wireless device
+ * @link_id: link index or -1 for the non-MLO interface
  * @key_index: key index
  *
  * Return: 0 on success, error number on failure
  */
 static int wlan_hdd_set_default_mgmt_key(struct wiphy *wiphy,
-					   struct net_device *netdev,
-					   u8 key_index)
+					struct wireless_dev *wdev, int link_id,
+					u8 key_index)
 {
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+	struct net_device *netdev = wdev->netdev;
+
+	if (link_id != -1 || !netdev)
+		return -EOPNOTSUPP;
 
 	errno = osif_vdev_sync_op_start(netdev, &vdev_sync);
 	if (errno)
