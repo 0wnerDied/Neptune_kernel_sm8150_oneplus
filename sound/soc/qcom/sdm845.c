@@ -34,6 +34,7 @@
 #define WCD934X_DEFAULT_MCLK_RATE	9600000
 #define GUACAMOLE_BT_RX_CHANNEL		157
 #define GUACAMOLE_BT_TX_CHANNEL		161
+#define GUACAMOLE_QUAT_MI2S_BCLK	(DEFAULT_SAMPLE_RATE_48K * 2 * 32)
 
 enum guacamole_bt_rate_scope {
 	GUACAMOLE_BT_RATE_BOTH,
@@ -475,6 +476,30 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 }
 
 
+static bool guacamole_is_quat_mi2s(struct snd_soc_card *card, int id)
+{
+	return sdm845_is_guacamole_card(card) &&
+	       (id == QUATERNARY_MI2S_RX || id == QUATERNARY_MI2S_TX);
+}
+
+static int guacamole_quat_mi2s_startup(struct snd_soc_pcm_runtime *rtd)
+{
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
+	int ret;
+
+	snd_soc_dpcm_mutex_assert_held(rtd);
+	if (!data->quat_mi2s_clk_count) {
+		ret = snd_soc_dai_set_sysclk(cpu, Q6AFE_LPASS_CLK_ID_QUAD_MI2S_IBIT,
+					     GUACAMOLE_QUAT_MI2S_BCLK, SND_SOC_CLOCK_OUT);
+		if (ret)
+			return ret;
+	}
+
+	data->quat_mi2s_clk_count++;
+	return 0;
+}
+
 static int sdm845_snd_startup(struct snd_pcm_substream *substream)
 {
 	unsigned int fmt = SND_SOC_DAIFMT_BP_FP;
@@ -486,6 +511,9 @@ static int sdm845_snd_startup(struct snd_pcm_substream *substream)
 	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
 	int j;
 	int ret;
+
+	if (guacamole_is_quat_mi2s(card, cpu_dai->id))
+		return guacamole_quat_mi2s_startup(rtd);
 
 	switch (cpu_dai->id) {
 	case PRIMARY_MI2S_RX:
@@ -578,6 +606,14 @@ static void  sdm845_snd_shutdown(struct snd_pcm_substream *substream)
 	struct snd_soc_card *card = rtd->card;
 	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+
+	if (guacamole_is_quat_mi2s(card, cpu_dai->id)) {
+		snd_soc_dpcm_mutex_assert_held(rtd);
+		if (--data->quat_mi2s_clk_count == 0)
+			snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_QUAD_MI2S_IBIT,
+					       0, SND_SOC_CLOCK_OUT);
+		return;
+	}
 
 	switch (cpu_dai->id) {
 	case PRIMARY_MI2S_RX:
@@ -683,6 +719,12 @@ static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 		snd_mask_none(fmt);
 	} else if (sdm845_is_guacamole_card(rtd->card)) {
 		switch (port_id) {
+		case QUATERNARY_MI2S_RX:
+		case QUATERNARY_MI2S_TX:
+			/* The amps and feedback port share two 32-bit I2S slots. */
+			format = SNDRV_PCM_FORMAT_S24_LE;
+			snd_mask_none(fmt);
+			break;
 		case SLIMBUS_6_RX:
 			/* AIF4_PB drives RX2 and RX3 for the headphone DACs. */
 			format = SNDRV_PCM_FORMAT_S24_LE;
@@ -723,6 +765,9 @@ static void sdm845_add_ops(struct snd_soc_card *card)
 		if (link->no_pcm == 1) {
 			link->ops = &sdm845_be_ops;
 			link->be_hw_params_fixup = sdm845_be_hw_params_fixup;
+			if (guacamole_is_quat_mi2s(card, link->id))
+				link->dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
+						SND_SOC_DAIFMT_BC_FC;
 		}
 		link->init = sdm845_dai_init;
 	}
