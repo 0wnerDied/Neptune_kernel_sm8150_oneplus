@@ -24,6 +24,17 @@ properties:
   interrupts:
     maxItems: 1
 
+  clocks:
+    maxItems: 1
+    description: Host reference clock when the controller lacks a local crystal.
+
+  vdd-supply:
+    description: I/O supply for the NFC controller.
+
+  clock-request-gpios:
+    maxItems: 1
+    description: Clock request signal from the NFC controller to the host.
+
   irq-gpios:
     maxItems: 1
     description: Data-ready level on the interrupt line.
