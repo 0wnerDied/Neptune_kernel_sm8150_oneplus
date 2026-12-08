@@ -7,6 +7,8 @@
 struct device;
 struct qcom_tzmem_pool;
 
+int qcom_scm_qseecom_get_version(u32 *version);
+
 enum qcom_scm_convention {
 	SMC_CONVENTION_UNKNOWN,
 	SMC_CONVENTION_LEGACY,

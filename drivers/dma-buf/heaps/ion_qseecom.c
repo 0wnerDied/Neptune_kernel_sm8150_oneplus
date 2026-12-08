@@ -9,6 +9,7 @@
 
 #include <linux/dma-buf.h>
 #include <linux/dma-direct.h>
+#include <linux/dma-heap.h>
 #include <linux/dma-mapping.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -101,6 +102,11 @@ static const struct dma_buf_ops ion_qseecom_buf_ops = {
 	.mmap = ion_qseecom_mmap,
 	.release = ion_qseecom_release,
 };
+
+bool qcom_ion_buffer_is_qseecom(const struct dma_buf *dmabuf)
+{
+	return dmabuf->ops == &ion_qseecom_buf_ops;
+}
 
 struct dma_buf *ion_qseecom_alloc(struct device *dev, size_t len)
 {

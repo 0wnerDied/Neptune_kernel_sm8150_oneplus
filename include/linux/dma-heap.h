@@ -116,6 +116,9 @@ int dma_heap_bufferfd_alloc(struct dma_heap *heap, size_t len,
 			    u32 fd_flags,
 			    u64 heap_flags);
 
+/* True for buffers allocated from the SM8150 QSEECOM ION carveout. */
+bool qcom_ion_buffer_is_qseecom(const struct dma_buf *dmabuf);
+
 extern bool mem_accounting;
 
 #endif /* _DMA_HEAPS_H */

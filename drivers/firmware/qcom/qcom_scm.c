@@ -2333,7 +2333,7 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
  *
  * Return: Zero on success, nonzero on failure.
  */
-static int qcom_scm_qseecom_get_version(u32 *version)
+int qcom_scm_qseecom_get_version(u32 *version)
 {
 	struct qcom_scm_desc desc = {};
 	struct qcom_scm_qseecom_resp res = {};
@@ -2349,6 +2349,8 @@ static int qcom_scm_qseecom_get_version(u32 *version)
 	ret = qcom_scm_qseecom_call(&desc, &res);
 	if (ret)
 		return ret;
+	if (res.result < 0 || res.result > U32_MAX)
+		return -EPROTO;
 
 	*version = res.result;
 	return 0;
@@ -2403,8 +2405,8 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
 	if (res.result != QSEECOM_RESULT_SUCCESS)
 		return -EINVAL;
 
-	if (res.resp_type != QSEECOM_SCM_RES_APP_ID)
-		return -EINVAL;
+	if (res.resp_type != QSEECOM_SCM_RES_APP_ID || res.data > U32_MAX)
+		return -EPROTO;
 
 	*app_id = res.data;
 	return 0;
