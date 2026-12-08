@@ -18,6 +18,7 @@
 #include <linux/pinctrl/consumer.h>
 #include <linux/pm_wakeup.h>
 #include <linux/power/bq27xxx_battery.h>
+#include <linux/power/qcom_smb5.h>
 #include <linux/proc_fs.h>
 #include <linux/property.h>
 #include <linux/slab.h>
@@ -42,6 +43,7 @@
 #define DASH_NOTIFY_REQUEST_IRQ		_IO(0xff, 13)
 #define DASH_MCU_RX_SETTLE_US		25000
 #define DASH_GAUGE_WATCHDOG_MS		15000
+#define DASH_INPUT_RECHECK_MS		500
 
 #define DASH_SOC_MIN			1
 #define DASH_SOC_MIN_AT_LOW_VOLTAGE	3
@@ -77,6 +79,7 @@ struct oneplus_dash {
 	struct pinctrl_state *rx_pins;
 	struct pinctrl_state *tx_pins;
 	struct power_supply *gauge;
+	struct power_supply *input_supply;
 	struct file *gauge_file;
 	struct wakeup_source *gauge_ws;
 	struct delayed_work gauge_watchdog;
@@ -190,6 +193,8 @@ static void dash_release_gauge(struct oneplus_dash *dash)
 		return;
 
 	cancel_delayed_work(&dash->gauge_watchdog);
+	if (dash->input_supply)
+		qcom_smb5_release_dash_input(dash->input_supply, dash->misc.parent);
 	bq27541_release_bus(dash->gauge, dash->misc.parent);
 	dash->gauge_file = NULL;
 	__pm_relax(dash->gauge_ws);
@@ -199,12 +204,23 @@ static void dash_gauge_watchdog(struct work_struct *work)
 {
 	struct oneplus_dash *dash = container_of(to_delayed_work(work),
 					       struct oneplus_dash, gauge_watchdog);
+	unsigned long now;
 
 	guard(mutex)(&dash->lock);
-	if (dash->gauge_file && time_after_eq(jiffies, dash->gauge_deadline)) {
+	if (!dash->gauge_file)
+		return;
+	now = jiffies;
+	if (time_after_eq(now, dash->gauge_deadline) ||
+	    (dash->input_supply &&
+	     qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent))) {
 		dash->pending_event = 0;
 		dash_release_gauge(dash);
+		return;
 	}
+	if (dash->input_supply)
+		mod_delayed_work(system_percpu_wq, &dash->gauge_watchdog,
+				 min(dash->gauge_deadline - now,
+				     msecs_to_jiffies(DASH_INPUT_RECHECK_MS)));
 }
 
 static int dash_open(struct inode *inode, struct file *file)
@@ -309,12 +325,18 @@ static int dash_prepare_gauge(struct oneplus_dash *dash, struct file *file)
 		ret = -ERANGE;
 		goto release;
 	}
+	if (dash->input_supply) {
+		ret = qcom_smb5_hold_dash_input(dash->input_supply, dash->misc.parent);
+		if (ret)
+			goto release;
+	}
 
 	dash->gauge_file = file;
 	__pm_stay_awake(dash->gauge_ws);
 	dash->gauge_deadline = jiffies + msecs_to_jiffies(DASH_GAUGE_WATCHDOG_MS);
 	mod_delayed_work(system_percpu_wq, &dash->gauge_watchdog,
-			 msecs_to_jiffies(DASH_GAUGE_WATCHDOG_MS));
+			 msecs_to_jiffies(dash->input_supply ? DASH_INPUT_RECHECK_MS :
+						       DASH_GAUGE_WATCHDOG_MS));
 	return 0;
 
 release:
@@ -576,6 +598,17 @@ static int dash_probe(struct i2c_client *client)
 			if (ret)
 				return ret;
 		}
+	}
+	if (device_property_present(dev, "oneplus,smb5-input")) {
+		dash->input_supply =
+			devm_power_supply_get_by_reference(dev, "oneplus,smb5-input");
+		if (IS_ERR(dash->input_supply))
+			return dev_err_probe(dev, PTR_ERR(dash->input_supply), "SMB5 input\n");
+		if (!dash->input_supply)
+			return -EPROBE_DEFER;
+		if (!device_link_add(dev, dash->input_supply->dev.parent,
+				     DL_FLAG_AUTOREMOVE_CONSUMER))
+			return -EINVAL;
 	}
 
 	/* Leave the USB switch in its normal position. */

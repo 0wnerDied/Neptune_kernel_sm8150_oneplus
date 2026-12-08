@@ -6,6 +6,10 @@
 	power-supplies = <&pm8150b_typec>;
 };
 
+&dash_mcu {
+	oneplus,smb5-input = <&guacamole_charger>;
+};
+
 &i2c4 {
 	typec-mux@42 {
 		compatible = "fcs,fsa4480";
