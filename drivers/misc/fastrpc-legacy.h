@@ -14,6 +14,7 @@
 #define FASTRPC_LEGACY_IOCTL_GETINFO	_IOWR('R', 8, u32)
 #define FASTRPC_LEGACY_IOCTL_INIT_ATTRS	_IOWR('R', 10, struct fastrpc_legacy_init_attrs)
 #define FASTRPC_LEGACY_IOCTL_CONTROL	_IOWR('R', 12, struct fastrpc_legacy_control)
+#define FASTRPC_LEGACY_IOCTL_MUNMAP_FD	_IOWR('R', 13, struct fastrpc_legacy_munmap_fd)
 #define FASTRPC_LEGACY_IOCTL_MMAP_64	_IOWR('R', 14, struct fastrpc_req_mmap)
 #define FASTRPC_LEGACY_IOCTL_MUNMAP_64	_IOWR('R', 15, struct fastrpc_req_munmap)
 #define FASTRPC_LEGACY_IOCTL_GET_DSP_INFO _IOWR('R', 16, struct fastrpc_legacy_dsp_capabilities)
@@ -21,6 +22,7 @@
 #define FASTRPC_LEGACY_COMPAT_IOCTL_MUNMAP _IOWR('R', 3, struct fastrpc_compat_munmap)
 #define FASTRPC_LEGACY_COMPAT_IOCTL_INIT	_IOWR('R', 6, struct fastrpc_compat_init)
 #define FASTRPC_LEGACY_COMPAT_IOCTL_INIT_ATTRS _IOWR('R', 10, struct fastrpc_compat_init_attrs)
+#define FASTRPC_LEGACY_COMPAT_IOCTL_MUNMAP_FD _IOWR('R', 13, struct fastrpc_compat_munmap_fd)
 #define FASTRPC_LEGACY_COMPAT_IOCTL_MMAP_64 _IOWR('R', 14, struct fastrpc_compat_mmap64)
 #define FASTRPC_LEGACY_COMPAT_IOCTL_MUNMAP_64 _IOWR('R', 15, struct fastrpc_compat_munmap64)
 
@@ -32,6 +34,7 @@
 #define FASTRPC_LEGACY_ATTR_NOVA	BIT(0)
 #define FASTRPC_LEGACY_ATTR_NON_COHERENT	BIT(1)
 #define FASTRPC_LEGACY_ATTR_COHERENT	BIT(2)
+#define FASTRPC_LEGACY_ATTR_KEEP_MAP	BIT(3)
 
 #define FASTRPC_LEGACY_MODE_PARALLEL	0
 #define FASTRPC_LEGACY_MODE_SERIAL	1
@@ -113,6 +116,20 @@ struct fastrpc_compat_munmap {
 struct fastrpc_compat_munmap64 {
 	__aligned_u64 vaddrout;
 	u32 size;
+};
+
+struct fastrpc_legacy_munmap_fd {
+	s32 fd;
+	u32 flags;
+	u64 va;
+	s64 len;
+};
+
+struct fastrpc_compat_munmap_fd {
+	s32 fd;
+	u32 flags;
+	u32 va;
+	s32 len;
 };
 
 struct fastrpc_legacy_invoke {
