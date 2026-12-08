@@ -161,7 +161,7 @@ static int cam_sync_insert(struct cam_sync_session *session,
 	return id;
 }
 
-struct dma_fence *cam_sync_output_fence_get(int id)
+static struct dma_fence *cam_sync_fence_get(int id, bool output)
 {
 	struct cam_sync_session *session;
 	struct cam_sync_handle *handle;
@@ -175,12 +175,22 @@ struct dma_fence *cam_sync_output_fence_get(int id)
 
 	guard(mutex)(&session->mutex);
 	handle = cam_sync_lookup(session, id);
-	if (!handle || dma_fence_is_array(handle->fence))
+	if (!handle || (output && dma_fence_is_array(handle->fence)))
 		return ERR_PTR(-EINVAL);
-	if (dma_fence_is_signaled(handle->fence))
+	if (output && dma_fence_is_signaled(handle->fence))
 		return ERR_PTR(-EALREADY);
 
 	return dma_fence_get(handle->fence);
+}
+
+struct dma_fence *cam_sync_input_fence_get(int id)
+{
+	return cam_sync_fence_get(id, false);
+}
+
+struct dma_fence *cam_sync_output_fence_get(int id)
+{
+	return cam_sync_fence_get(id, true);
 }
 
 int cam_sync_fence_signal(struct dma_fence *fence, int error)

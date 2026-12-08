@@ -5,6 +5,7 @@
 struct dma_fence;
 
 struct dma_fence *cam_sync_output_fence_get(int id);
+struct dma_fence *cam_sync_input_fence_get(int id);
 int cam_sync_fence_signal(struct dma_fence *fence, int error);
 
 #endif
