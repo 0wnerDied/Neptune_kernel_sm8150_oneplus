@@ -6,6 +6,7 @@
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/nvmem-provider.h>
 #include <linux/of.h>
@@ -20,10 +21,13 @@
 #define TFA9874_AMPE		BIT(3)
 #define TFA9874_DCA		BIT(4)
 #define TFA9874_POWER_MASK	(TFA9874_PWDN | TFA9874_AMPE | TFA9874_DCA)
+#define TFA9874_SYS_CTRL1_REG	0x01
+#define TFA9874_MANSCONF	BIT(2)
 #define TFA9874_REVISION_REG	0x03
 #define TFA9874_PART_MASK	0x00ff
 #define TFA9874_PART_ID		0x74
 #define TFA9874_STATUS1_REG	0x11
+#define TFA9874_CLKS		BIT(7)
 #define TFA9874_MTP_BUSY	BIT(12)
 #define TFA9874_MTP_FLAGS_REG	0xf0
 #define TFA9874_MTP_CALIBRATED	BIT(1)
@@ -87,6 +91,12 @@ enum tfa9874_selection {
 	TFA9874_RECEIVER_ONLY,
 };
 
+enum tfa9874_playback_state {
+	TFA9874_IDLE,
+	TFA9874_CONFIGURED,
+	TFA9874_CLOCK_REQUESTED,
+};
+
 static const u8 tfa9874_chip_masks[] = {
 	[TFA9874_STEREO] = BIT(0) | BIT(1),
 	[TFA9874_UPPER_ONLY] = BIT(0),
@@ -99,6 +109,7 @@ struct tfa9874 {
 	const struct tfa9874_pm3_device *part;
 	enum tfa9874_profile profile;
 	enum tfa9874_selection selection;
+	enum tfa9874_playback_state playback_state;
 	bool playback_enabled;
 	int probe_error;
 };
@@ -188,6 +199,78 @@ tfa9874_guac_match_device(const struct firmware *fw, unsigned int address)
 	return part;
 }
 
+static int tfa9874_set_clocked(struct snd_soc_dai *dai, bool clocked)
+{
+	struct tfa9874 *tfa = snd_soc_dai_get_drvdata(dai);
+	struct i2c_client *client = to_i2c_client(dai->dev);
+	struct device *dev = &client->dev;
+	int control0, control1, ret, status;
+
+	if (tfa->playback_state == TFA9874_IDLE ||
+	    (!clocked && tfa->playback_state != TFA9874_CLOCK_REQUESTED))
+		return 0;
+
+	ACQUIRE(device_try, lock)(dev);
+	ret = ACQUIRE_ERR(device_try, &lock);
+	if (ret)
+		return ret;
+	if (dev->driver != &tfa9874_driver.driver || !device_is_bound(dev))
+		return -ENODEV;
+
+	if (!clocked) {
+		ret = tfa9874_powerdown(client);
+		if (!ret)
+			tfa->playback_state = TFA9874_CONFIGURED;
+		return ret;
+	}
+
+	control0 = i2c_smbus_read_word_swapped(client, TFA9874_SYS_CTRL0_REG);
+	if (control0 < 0)
+		return control0;
+	if (control0 & TFA9874_I2CR)
+		return -EBUSY;
+	if (control0 & (TFA9874_AMPE | TFA9874_DCA)) {
+		tfa->playback_state = TFA9874_CLOCK_REQUESTED;
+		return -EIO;
+	}
+
+	control1 = i2c_smbus_read_word_swapped(client, TFA9874_SYS_CTRL1_REG);
+	if (control1 < 0)
+		return control1;
+	if (!(control1 & TFA9874_MANSCONF)) {
+		ret = i2c_smbus_write_word_swapped(client, TFA9874_SYS_CTRL1_REG,
+						   control1 | TFA9874_MANSCONF);
+		if (ret)
+			return ret;
+	}
+
+	tfa->playback_state = TFA9874_CLOCK_REQUESTED;
+	if (control0 & TFA9874_PWDN) {
+		ret = i2c_smbus_write_word_swapped(client, TFA9874_SYS_CTRL0_REG,
+						   control0 & ~TFA9874_POWER_MASK);
+		if (ret)
+			return ret;
+	}
+
+	ret = read_poll_timeout(i2c_smbus_read_word_swapped, status,
+				status < 0 || (status & TFA9874_CLKS),
+				1000, 50000, false, client, TFA9874_STATUS1_REG);
+	return ret ?: min(status, 0);
+}
+
+static int tfa9874_release_playback(struct snd_soc_dai *dai)
+{
+	struct tfa9874 *tfa = snd_soc_dai_get_drvdata(dai);
+	int ret = tfa9874_set_clocked(dai, false);
+
+	if (ret)
+		dev_err(dai->dev, "Failed to power down amplifier: %d\n", ret);
+	else
+		tfa->playback_state = TFA9874_IDLE;
+
+	return ret;
+}
+
 static int tfa9874_dai_startup(struct snd_pcm_substream *substream,
 			       struct snd_soc_dai *dai)
 {
@@ -223,6 +306,9 @@ static void tfa9874_dai_shutdown(struct snd_pcm_substream *substream,
 				 struct snd_soc_dai *dai)
 {
 	struct tfa9874 *tfa = snd_soc_dai_get_drvdata(dai);
+
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		tfa9874_release_playback(dai);
 
 	if (snd_soc_dai_active(dai))
 		return;
@@ -402,7 +488,7 @@ static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
 	struct tfa9874 *tfa = snd_soc_dai_get_drvdata(dai);
 	struct i2c_client *client = to_i2c_client(dai->dev);
 	const struct tfa9874_pm3_profile *profile;
-	struct snd_soc_dai *receiver;
+	struct snd_soc_dai *receiver, *speaker;
 	struct tfa9874 *primary;
 	const char *expected, *name;
 	unsigned int i, slot;
@@ -417,12 +503,19 @@ static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
 		return 0;
 
+	ret = tfa9874_release_playback(dai);
+	if (ret)
+		return ret;
+
 	if (rtd->dai_link->num_codecs != 2)
 		return -EINVAL;
 
 	receiver = snd_soc_rtd_to_codec(rtd, 0);
+	speaker = snd_soc_rtd_to_codec(rtd, 1);
 	if (receiver->component->driver != &tfa9874_component ||
-	    to_i2c_client(receiver->dev)->addr != TFA9874_GUAC_RECEIVER_ADDR)
+	    to_i2c_client(receiver->dev)->addr != TFA9874_GUAC_RECEIVER_ADDR ||
+	    speaker->component->driver != &tfa9874_component ||
+	    to_i2c_client(speaker->dev)->addr != TFA9874_GUAC_SPEAKER_ADDR)
 		return -EINVAL;
 
 	primary = snd_soc_dai_get_drvdata(receiver);
@@ -462,11 +555,46 @@ static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
 		if (ret)
 			return ret;
 
+		tfa->playback_state = TFA9874_CONFIGURED;
 		dev_dbg(dai->dev, "Selected TFA9874 %s profile\n", name);
 		return 0;
 	}
 
 	return -EINVAL;
+}
+
+static int tfa9874_dai_prepare(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_dai *codec;
+	int i, ret, stop;
+
+	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK || dai != snd_soc_rtd_to_codec(rtd, 0))
+		return 0;
+
+	for_each_rtd_codec_dais(rtd, i, codec) {
+		ret = tfa9874_set_clocked(codec, true);
+		if (ret)
+			goto powerdown;
+	}
+
+	return 0;
+
+powerdown:
+	for_each_rtd_codec_dais(rtd, i, codec) {
+		stop = tfa9874_set_clocked(codec, false);
+		if (stop)
+			dev_err(codec->dev, "Failed to roll back amplifier clock: %d\n", stop);
+	}
+	return ret;
+}
+
+static int tfa9874_dai_hw_free(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
+{
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		return tfa9874_release_playback(dai);
+
+	return 0;
 }
 
 static const char * const tfa9874_profiles[] = {
@@ -622,6 +750,8 @@ static const struct snd_soc_dai_ops tfa9874_dai_ops = {
 	.startup = tfa9874_dai_startup,
 	.shutdown = tfa9874_dai_shutdown,
 	.hw_params = tfa9874_dai_hw_params,
+	.prepare = tfa9874_dai_prepare,
+	.hw_free = tfa9874_dai_hw_free,
 };
 
 static struct snd_soc_dai_driver tfa9874_dai = {
