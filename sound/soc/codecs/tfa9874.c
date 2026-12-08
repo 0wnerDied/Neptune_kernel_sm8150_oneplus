@@ -28,6 +28,9 @@
 #define TFA9874_MTP_FLAGS_REG	0xf0
 #define TFA9874_MTP_CALIBRATED	BIT(1)
 #define TFA9874_MTP_RE25_REG	0xf5
+#define TFA9874_TDM_FIRST_REG	0x20
+#define TFA9874_TDM_LAST_REG	0x27
+#define TFA9874_TDM_SENSE_REG	0x68
 
 #define TFA9874_GUAC_FIRMWARE		"tfa98xx.cnt"
 #define TFA9874_GUAC_FW_SIZE		3575
@@ -40,6 +43,8 @@ enum tfa9874_pm3_type {
 	TFA9874_PM3_DEVICE = 0,
 	TFA9874_PM3_PROFILE = 1,
 	TFA9874_PM3_STRING = 3,
+	TFA9874_PM3_BITFIELD = 16,
+	TFA9874_PM3_DEFAULT = 17,
 };
 
 struct tfa9874_pm3_ref {
@@ -62,6 +67,7 @@ struct tfa9874_pm3_profile {
 	u8 group;
 	u8 id[2];
 	struct tfa9874_pm3_ref name;
+	struct tfa9874_pm3_ref items[];
 };
 
 enum tfa9874_profile {
@@ -69,10 +75,26 @@ enum tfa9874_profile {
 	TFA9874_PROFILE_RECEIVER,
 };
 
+enum tfa9874_selection {
+	TFA9874_STEREO,
+	TFA9874_UPPER_ONLY,
+	TFA9874_LOWER_ONLY,
+	TFA9874_RECEIVER_ONLY,
+};
+
+static const u8 tfa9874_chip_masks[] = {
+	[TFA9874_STEREO] = BIT(0) | BIT(1),
+	[TFA9874_UPPER_ONLY] = BIT(0),
+	[TFA9874_LOWER_ONLY] = BIT(1),
+	[TFA9874_RECEIVER_ONLY] = BIT(0),
+};
+
 struct tfa9874 {
 	const struct firmware *firmware;
 	const struct tfa9874_pm3_device *part;
 	enum tfa9874_profile profile;
+	enum tfa9874_selection selection;
+	bool playback_enabled;
 	int probe_error;
 };
 
@@ -86,6 +108,7 @@ static const u8 tfa9874_guac_fw_digest[SHA256_DIGEST_SIZE] = {
 
 static struct i2c_driver tfa9874_driver;
 static const struct snd_soc_component_driver tfa9874_component;
+static int tfa9874_powerdown(struct i2c_client *client);
 
 static const void *tfa9874_pm3_item(const struct firmware *fw,
 				  const struct tfa9874_pm3_ref *ref,
@@ -177,18 +200,69 @@ static void tfa9874_dai_shutdown(struct snd_pcm_substream *substream,
 	tfa->part = NULL;
 }
 
+static int tfa9874_setup_tdm(struct i2c_client *client, const struct firmware *fw,
+			     const struct tfa9874_pm3_ref *items, unsigned int count)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++) {
+		const struct tfa9874_pm3_ref *ref = &items[i];
+		unsigned int reg, shift, width;
+		unsigned int field, mask, value;
+		const u8 *data;
+		int prev, ret;
+
+		if (ref->type == TFA9874_PM3_DEFAULT)
+			break;
+		if (ref->type != TFA9874_PM3_BITFIELD)
+			continue;
+
+		data = tfa9874_pm3_item(fw, ref, TFA9874_PM3_BITFIELD, 4);
+		if (!data)
+			return -EINVAL;
+
+		field = get_unaligned_le16(data + 2);
+		reg = field >> 8;
+		if ((reg < TFA9874_TDM_FIRST_REG || reg > TFA9874_TDM_LAST_REG) &&
+		    reg != TFA9874_TDM_SENSE_REG)
+			continue;
+
+		shift = (field >> 4) & 0xf;
+		width = (field & 0xf) + 1;
+		value = get_unaligned_le16(data);
+		if (shift + width > 16 || value >> width)
+			return -EINVAL;
+
+		mask = GENMASK(shift + width - 1, shift);
+		value <<= shift;
+		prev = i2c_smbus_read_word_swapped(client, reg);
+		if (prev < 0)
+			return prev;
+		if ((prev & mask) == value)
+			continue;
+		ret = i2c_smbus_write_word_swapped(client, reg, (prev & ~mask) | value);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
 				struct snd_pcm_hw_params *params,
 				struct snd_soc_dai *dai)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct tfa9874 *tfa = snd_soc_dai_get_drvdata(dai);
+	struct i2c_client *client = to_i2c_client(dai->dev);
 	const struct tfa9874_pm3_profile *profile;
 	struct snd_soc_dai *receiver;
 	struct tfa9874 *primary;
 	const char *expected, *name;
 	unsigned int i, slot;
+	bool receive;
 	size_t length;
+	int ret;
 
 	if (params_rate(params) != 48000 || params_channels(params) != 2 ||
 	    params_format(params) != SNDRV_PCM_FORMAT_S24_LE)
@@ -206,10 +280,17 @@ static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
 		return -EINVAL;
 
 	primary = snd_soc_dai_get_drvdata(receiver);
-	if (primary->profile == TFA9874_PROFILE_RECEIVER && dai != receiver)
+	if (!primary->playback_enabled ||
+	    !(tfa9874_chip_masks[primary->selection] &
+	      BIT(client->addr - TFA9874_GUAC_RECEIVER_ADDR)))
 		return 0;
 
-	slot = primary->profile == TFA9874_PROFILE_RECEIVER ? 0 : 1;
+	receive = primary->profile == TFA9874_PROFILE_RECEIVER ||
+		  primary->selection == TFA9874_RECEIVER_ONLY;
+	if (receive && dai != receiver)
+		return 0;
+
+	slot = receive ? 0 : 1;
 	expected = slot ? "speaker" : "receiver";
 	length = strlen(expected) + 1;
 	for (i = 0; i < tfa->part->count; i++) {
@@ -220,13 +301,26 @@ static int tfa9874_dai_hw_params(struct snd_pcm_substream *substream,
 
 		profile = tfa9874_pm3_item(tfa->firmware, ref, TFA9874_PM3_PROFILE,
 					   sizeof(*profile));
-		if (!profile || get_unaligned_le16(profile->id) != TFA9874_PM3_PROFILE_ID)
+		if (!profile || !profile->count ||
+		    get_unaligned_le16(profile->id) != TFA9874_PM3_PROFILE_ID ||
+		    !tfa9874_pm3_item(tfa->firmware, ref, TFA9874_PM3_PROFILE,
+				      struct_size(profile, items, profile->count - 1)))
 			return -EINVAL;
 
 		name = tfa9874_pm3_item(tfa->firmware, &profile->name, TFA9874_PM3_STRING,
 					length);
 		if (!name || memcmp(name, expected, length))
 			return -EINVAL;
+
+		ret = tfa9874_powerdown(client);
+		if (ret)
+			return ret;
+		ret = tfa9874_setup_tdm(client, tfa->firmware, tfa->part->items, tfa->part->count);
+		if (ret)
+			return ret;
+		ret = tfa9874_setup_tdm(client, tfa->firmware, profile->items, profile->count - 1);
+		if (ret)
+			return ret;
 
 		dev_dbg(dai->dev, "Selected TFA9874 %s profile\n", name);
 		return 0;
@@ -272,9 +366,89 @@ static int tfa9874_profile_put(struct snd_kcontrol *kcontrol,
 	return changed;
 }
 
+static int tfa9874_control_info(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	info->count = 1;
+	info->value.integer.min = 0;
+	info->value.integer.max = kcontrol->private_value;
+	return 0;
+}
+
+static int tfa9874_selection_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tfa9874 *tfa = snd_soc_component_get_drvdata(component);
+
+	snd_soc_dpcm_mutex_lock(component->card);
+	value->value.integer.value[0] = tfa9874_chip_masks[tfa->selection];
+	snd_soc_dpcm_mutex_unlock(component->card);
+	return 0;
+}
+
+static int tfa9874_selection_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tfa9874 *tfa = snd_soc_component_get_drvdata(component);
+	long selection = value->value.integer.value[0];
+	bool changed;
+
+	if (selection < 0 || selection >= ARRAY_SIZE(tfa9874_chip_masks))
+		return -EINVAL;
+
+	snd_soc_dpcm_mutex_lock(component->card);
+	changed = tfa->selection != selection;
+	tfa->selection = selection;
+	snd_soc_dpcm_mutex_unlock(component->card);
+	return changed;
+}
+
+static int tfa9874_enable_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tfa9874 *tfa = snd_soc_component_get_drvdata(component);
+
+	snd_soc_dpcm_mutex_lock(component->card);
+	value->value.integer.value[0] = tfa->playback_enabled;
+	snd_soc_dpcm_mutex_unlock(component->card);
+	return 0;
+}
+
+static int tfa9874_enable_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tfa9874 *tfa = snd_soc_component_get_drvdata(component);
+	long enabled = value->value.integer.value[0];
+	bool changed;
+
+	if (enabled < 0 || enabled > 1)
+		return -EINVAL;
+
+	snd_soc_dpcm_mutex_lock(component->card);
+	changed = tfa->playback_enabled != enabled;
+	tfa->playback_enabled = enabled;
+	snd_soc_dpcm_mutex_unlock(component->card);
+	return changed;
+}
+
 static const struct snd_kcontrol_new tfa9874_controls[] = {
 	SOC_ENUM_EXT("stereo Profile", tfa9874_profile_enum,
 		     tfa9874_profile_get, tfa9874_profile_put),
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "TFA_CHIP_SELECTOR",
+		.info = tfa9874_control_info,
+		.get = tfa9874_selection_get,
+		.put = tfa9874_selection_put,
+		.private_value = ARRAY_SIZE(tfa9874_chip_masks) - 1,
+	}, {
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Tfa Enable",
+		.info = tfa9874_control_info,
+		.get = tfa9874_enable_get,
+		.put = tfa9874_enable_put,
+		.private_value = 1,
+	},
 };
 
 static int tfa9874_component_probe(struct snd_soc_component *component)
@@ -471,6 +645,7 @@ static int tfa9874_probe(struct i2c_client *client)
 
 	/* Keep the other links on the Tavil card available on amplifier faults. */
 	tfa->probe_error = ret;
+	tfa->playback_enabled = true;
 	i2c_set_clientdata(client, tfa);
 	return devm_snd_soc_register_component(dev, &tfa9874_component, &tfa9874_dai, 1);
 }
