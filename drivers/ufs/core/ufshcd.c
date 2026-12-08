@@ -31,6 +31,7 @@
 #include <scsi/scsi_driver.h>
 #include <scsi/scsi_eh.h>
 #include <scsi/scsi_tcq.h>
+#include <uapi/scsi/ufs/ioctl.h>
 #include <ufs/ufs.h>
 #include "ufshcd-priv.h"
 #include <ufs/ufs_quirks.h>
@@ -41,6 +42,7 @@
 #include "ufs_bsg.h"
 #include "ufshcd-crypto.h"
 #include <linux/unaligned.h>
+#include <linux/uaccess.h>
 
 #define CREATE_TRACE_POINTS
 #include "ufs_trace.h"
@@ -9724,6 +9726,84 @@ static struct ufs_hba_variant_params ufs_hba_vps = {
 	.ondemand_data.downdifferential	= 5,
 };
 
+/*
+ * Qualcomm's SM8150 RPMB listener discovers its device through SCSI SG.
+ * It reads three descriptor prefixes through the legacy UFS query ABI.
+ */
+static int ufshcd_rpmb_query_ioctl(struct scsi_device *sdev, unsigned int cmd,
+				   void __user *arg)
+{
+	struct ufs_ioctl_query_data __user *data = arg;
+	struct ufs_hba *hba = shost_priv(sdev->host);
+	struct ufs_ioctl_query_data query;
+	u8 desc[32] = {};
+	int len = sizeof(desc);
+	int min_len;
+	u8 index = 0;
+	int ret;
+
+	if (cmd != UFS_IOCTL_QUERY ||
+	    !of_device_is_compatible(hba->dev->of_node, "qcom,sm8150-ufshc"))
+		return -ENOIOCTLCMD;
+
+	if (sdev->lun != ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN))
+		return -EINVAL;
+
+	if (copy_from_user(&query, data, sizeof(query)))
+		return -EFAULT;
+	if (query.opcode != UPIU_QUERY_OPCODE_READ_DESC ||
+	    query.buf_size != sizeof(desc))
+		return -EINVAL;
+
+	switch (query.idn) {
+	case QUERY_DESC_IDN_DEVICE:
+		min_len = DEVICE_DESC_PARAM_DEVICE_SUB_CLASS + 1;
+		break;
+	case QUERY_DESC_IDN_GEOMETRY:
+		min_len = GEOMETRY_DESC_PARAM_RPMB_RW_SIZE + 1;
+		break;
+	case QUERY_DESC_IDN_UNIT:
+		min_len = RPMB_UNIT_DESC_PARAM_LOGICAL_BLK_COUNT + sizeof(__be64);
+		index = UFS_UPIU_RPMB_WLUN;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	down(&hba->host_sem);
+	if (!ufshcd_is_user_access_allowed(hba)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
+	ret = ufshcd_rpm_resume_and_get(hba);
+	if (ret)
+		goto unlock;
+
+	ret = ufshcd_query_descriptor_retry(hba, UPIU_QUERY_OPCODE_READ_DESC,
+					    query.idn, index, 0, desc, &len);
+	ufshcd_rpm_put_sync(hba);
+
+unlock:
+	up(&hba->host_sem);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+	if (len < min_len || len > sizeof(desc) ||
+	    desc[QUERY_DESC_DESC_TYPE_OFFSET] != query.idn)
+		return -EIO;
+
+	len = min_t(int, len, desc[QUERY_DESC_LENGTH_OFFSET]);
+	if (len < min_len)
+		return -EIO;
+
+	query.reserved = 0;
+	query.buf_size = len;
+	if (copy_to_user(data->buffer, desc, len) ||
+	    copy_to_user(data, &query, sizeof(query)))
+		return -EFAULT;
+	return 0;
+}
+
 static const struct scsi_host_template ufshcd_driver_template = {
 	.module			= THIS_MODULE,
 	.name			= UFSHCD,
@@ -9743,6 +9823,10 @@ static const struct scsi_host_template ufshcd_driver_template = {
 	.eh_device_reset_handler = ufshcd_eh_device_reset_handler,
 	.eh_host_reset_handler   = ufshcd_eh_host_reset_handler,
 	.eh_timed_out		= ufshcd_eh_timed_out,
+	.ioctl			= ufshcd_rpmb_query_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl		= ufshcd_rpmb_query_ioctl,
+#endif
 	.this_id		= -1,
 	.sg_tablesize		= SG_ALL,
 	.max_segment_size	= PRDT_DATA_BYTE_COUNT_MAX,
