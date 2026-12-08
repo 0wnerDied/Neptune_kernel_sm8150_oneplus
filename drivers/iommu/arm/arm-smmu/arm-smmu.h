@@ -375,6 +375,8 @@ enum arm_smmu_domain_stage {
 	ARM_SMMU_DOMAIN_NESTED,
 };
 
+struct qcom_video_pgtable;
+
 struct arm_smmu_domain {
 	struct arm_smmu_device		*smmu;
 	struct io_pgtable_ops		*pgtbl_ops;
@@ -384,8 +386,33 @@ struct arm_smmu_domain {
 	enum arm_smmu_domain_stage	stage;
 	struct mutex			init_mutex; /* Protects smmu pointer */
 	spinlock_t			cb_lock; /* Serialises ATS1* ops and TLB syncs */
+	struct qcom_video_pgtable	*video_pgtable;
 	struct iommu_domain		domain;
 };
+
+#if IS_ENABLED(CONFIG_ARM_SMMU_QCOM)
+struct arm_smmu_domain *arm_smmu_get_video_domain(struct device *dev);
+int qcom_video_domain_init(struct arm_smmu_domain *domain,
+			   struct io_pgtable_cfg *cfg, struct device *dev);
+void qcom_video_domain_free(struct arm_smmu_domain *domain);
+bool qcom_video_domain_matches(struct arm_smmu_domain *domain,
+			       struct device *dev);
+#else
+static inline int qcom_video_domain_init(struct arm_smmu_domain *domain,
+					struct io_pgtable_cfg *cfg,
+					struct device *dev)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void qcom_video_domain_free(struct arm_smmu_domain *domain) {}
+
+static inline bool qcom_video_domain_matches(struct arm_smmu_domain *domain,
+					     struct device *dev)
+{
+	return false;
+}
+#endif
 
 struct arm_smmu_master_cfg {
 	struct arm_smmu_device		*smmu;
