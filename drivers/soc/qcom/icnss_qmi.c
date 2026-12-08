@@ -96,7 +96,7 @@ int wlfw_msa_mem_info_send_sync_msg(struct icnss_priv *priv)
 	priv->stats.msa_info_req++;
 
 	ret = qmi_txn_init(&priv->qmi, &txn,
-			   wlfw_msa_info_resp_msg_v01_ei, resp);
+			   icnss_wlfw_msa_info_resp_msg_v01_ei, resp);
 	if (ret < 0) {
 		icnss_qmi_fatal_err("Fail to init txn for MSA Mem info resp %d\n",
 			     ret);
@@ -106,7 +106,7 @@ int wlfw_msa_mem_info_send_sync_msg(struct icnss_priv *priv)
 	ret = qmi_send_request(&priv->qmi, NULL, &txn,
 			       QMI_WLFW_MSA_INFO_REQ_V01,
 			       WLFW_MSA_INFO_REQ_MSG_V01_MAX_MSG_LEN,
-			       wlfw_msa_info_req_msg_v01_ei, req);
+			       icnss_wlfw_msa_info_req_msg_v01_ei, req);
 	if (ret < 0) {
 		qmi_txn_cancel(&txn);
 		icnss_qmi_fatal_err("Fail to send MSA Mem info req %d\n", ret);
@@ -203,7 +203,7 @@ int wlfw_msa_ready_send_sync_msg(struct icnss_priv *priv)
 	priv->stats.msa_ready_req++;
 
 	ret = qmi_txn_init(&priv->qmi, &txn,
-			   wlfw_msa_ready_resp_msg_v01_ei, resp);
+			   icnss_wlfw_msa_ready_resp_msg_v01_ei, resp);
 	if (ret < 0) {
 		icnss_qmi_fatal_err("Fail to init txn for MSA Mem Ready resp %d\n",
 			     ret);
@@ -213,7 +213,7 @@ int wlfw_msa_ready_send_sync_msg(struct icnss_priv *priv)
 	ret = qmi_send_request(&priv->qmi, NULL, &txn,
 			       QMI_WLFW_MSA_READY_REQ_V01,
 			       WLFW_MSA_READY_REQ_MSG_V01_MAX_MSG_LEN,
-			       wlfw_msa_ready_req_msg_v01_ei, req);
+			       icnss_wlfw_msa_ready_req_msg_v01_ei, req);
 	if (ret < 0) {
 		qmi_txn_cancel(&txn);
 		icnss_qmi_fatal_err("Fail to send MSA Mem Ready req %d\n", ret);
@@ -284,7 +284,7 @@ int wlfw_ind_register_send_sync_msg(struct icnss_priv *priv)
 	priv->stats.ind_register_req++;
 
 	ret = qmi_txn_init(&priv->qmi, &txn,
-			   wlfw_ind_register_resp_msg_v01_ei, resp);
+			   icnss_wlfw_ind_register_resp_msg_v01_ei, resp);
 	if (ret < 0) {
 		icnss_qmi_fatal_err("Fail to init txn for Ind Register resp %d\n",
 			     ret);
@@ -294,7 +294,7 @@ int wlfw_ind_register_send_sync_msg(struct icnss_priv *priv)
 	ret = qmi_send_request(&priv->qmi, NULL, &txn,
 			       QMI_WLFW_IND_REGISTER_REQ_V01,
 			       WLFW_IND_REGISTER_REQ_MSG_V01_MAX_MSG_LEN,
-			       wlfw_ind_register_req_msg_v01_ei, req);
+			       icnss_wlfw_ind_register_req_msg_v01_ei, req);
 	if (ret < 0) {
 		qmi_txn_cancel(&txn);
 		icnss_qmi_fatal_err("Fail to send Ind Register req %d\n", ret);
@@ -359,7 +359,7 @@ int wlfw_cap_send_sync_msg(struct icnss_priv *priv)
 
 	priv->stats.cap_req++;
 
-	ret = qmi_txn_init(&priv->qmi, &txn, wlfw_cap_resp_msg_v01_ei, resp);
+	ret = qmi_txn_init(&priv->qmi, &txn, icnss_wlfw_cap_resp_msg_v01_ei, resp);
 	if (ret < 0) {
 		icnss_qmi_fatal_err("Fail to init txn for Capability resp %d\n",
 				    ret);
@@ -369,7 +369,7 @@ int wlfw_cap_send_sync_msg(struct icnss_priv *priv)
 	ret = qmi_send_request(&priv->qmi, NULL, &txn,
 			       QMI_WLFW_CAP_REQ_V01,
 			       WLFW_CAP_REQ_MSG_V01_MAX_MSG_LEN,
-			       wlfw_cap_req_msg_v01_ei, req);
+			       icnss_wlfw_cap_req_msg_v01_ei, req);
 	if (ret < 0) {
 		qmi_txn_cancel(&txn);
 		icnss_qmi_fatal_err("Fail to send Capability req %d\n", ret);
@@ -472,7 +472,7 @@ int wlfw_wlan_mode_send_sync_msg(struct icnss_priv *priv,
 	priv->stats.mode_req++;
 
 	ret = qmi_txn_init(&priv->qmi, &txn,
-			   wlfw_wlan_mode_resp_msg_v01_ei, resp);
+			   icnss_wlfw_wlan_mode_resp_msg_v01_ei, resp);
 	if (ret < 0) {
 		icnss_qmi_fatal_err("Fail to init txn for Mode resp %d\n", ret);
 		goto out;
@@ -481,7 +481,7 @@ int wlfw_wlan_mode_send_sync_msg(struct icnss_priv *priv,
 	ret = qmi_send_request(&priv->qmi, NULL, &txn,
 			       QMI_WLFW_WLAN_MODE_REQ_V01,
 			       WLFW_WLAN_MODE_REQ_MSG_V01_MAX_MSG_LEN,
-			       wlfw_wlan_mode_req_msg_v01_ei, req);
+			       icnss_wlfw_wlan_mode_req_msg_v01_ei, req);
 	if (ret < 0) {
 		qmi_txn_cancel(&txn);
 		icnss_qmi_fatal_err("Fail to send Mode req %d\n", ret);
@@ -555,7 +555,7 @@ int wlfw_wlan_cfg_send_sync_msg(struct icnss_priv *priv,
 	priv->stats.cfg_req++;
 
 	ret = qmi_txn_init(&priv->qmi, &txn,
-			   wlfw_wlan_cfg_resp_msg_v01_ei, resp);
+			   icnss_wlfw_wlan_cfg_resp_msg_v01_ei, resp);
 	if (ret < 0) {
 		icnss_qmi_fatal_err("Fail to init txn for Config resp %d\n",
 				    ret);
@@ -565,7 +565,7 @@ int wlfw_wlan_cfg_send_sync_msg(struct icnss_priv *priv,
 	ret = qmi_send_request(&priv->qmi, NULL, &txn,
 			       QMI_WLFW_WLAN_CFG_REQ_V01,
 			       WLFW_WLAN_CFG_REQ_MSG_V01_MAX_MSG_LEN,
-			       wlfw_wlan_cfg_req_msg_v01_ei, req);
+			       icnss_wlfw_wlan_cfg_req_msg_v01_ei, req);
 	if (ret < 0) {
 		qmi_txn_cancel(&txn);
 		icnss_qmi_fatal_err("Fail to send Config req %d\n", ret);
@@ -624,7 +624,7 @@ int wlfw_send_modem_shutdown_msg(struct icnss_priv *priv)
 	req->shutdown = 1;
 
 	ret = qmi_txn_init(&priv->qmi, &txn,
-			   wlfw_shutdown_resp_msg_v01_ei, resp);
+			   icnss_wlfw_shutdown_resp_msg_v01_ei, resp);
 
 	if (ret < 0) {
 		icnss_pr_err("Fail to init txn for shutdown resp %d\n",
@@ -635,7 +635,7 @@ int wlfw_send_modem_shutdown_msg(struct icnss_priv *priv)
 	ret = qmi_send_request(&priv->qmi, NULL, &txn,
 			       QMI_WLFW_SHUTDOWN_REQ_V01,
 			       WLFW_SHUTDOWN_REQ_MSG_V01_MAX_MSG_LEN,
-			       wlfw_shutdown_req_msg_v01_ei, req);
+			       icnss_wlfw_shutdown_req_msg_v01_ei, req);
 	if (ret < 0) {
 		qmi_txn_cancel(&txn);
 		icnss_pr_err("Fail to send Shutdown req %d\n", ret);
@@ -688,7 +688,7 @@ int wlfw_ini_send_sync_msg(struct icnss_priv *priv, uint8_t fw_log_mode)
 
 	priv->stats.ini_req++;
 
-	ret = qmi_txn_init(&priv->qmi, &txn, wlfw_ini_resp_msg_v01_ei, resp);
+	ret = qmi_txn_init(&priv->qmi, &txn, icnss_wlfw_ini_resp_msg_v01_ei, resp);
 	if (ret < 0) {
 		icnss_qmi_fatal_err("Fail to init txn for INI resp %d\n", ret);
 		goto out;
@@ -697,7 +697,7 @@ int wlfw_ini_send_sync_msg(struct icnss_priv *priv, uint8_t fw_log_mode)
 	ret = qmi_send_request(&priv->qmi, NULL, &txn,
 			       QMI_WLFW_INI_REQ_V01,
 			       WLFW_INI_REQ_MSG_V01_MAX_MSG_LEN,
-			       wlfw_ini_req_msg_v01_ei, req);
+			       icnss_wlfw_ini_req_msg_v01_ei, req);
 	if (ret < 0) {
 		qmi_txn_cancel(&txn);
 		icnss_qmi_fatal_err("Fail to send INI req %d\n", ret);
@@ -758,7 +758,7 @@ int wlfw_athdiag_read_send_sync_msg(struct icnss_priv *priv,
 	req->data_len = data_len;
 
 	ret = qmi_txn_init(&priv->qmi, &txn,
-			   wlfw_athdiag_read_resp_msg_v01_ei, resp);
+			   icnss_wlfw_athdiag_read_resp_msg_v01_ei, resp);
 	if (ret < 0) {
 		icnss_pr_err("Fail to init txn for Athdiag Read resp %d\n",
 			     ret);
@@ -768,7 +768,7 @@ int wlfw_athdiag_read_send_sync_msg(struct icnss_priv *priv,
 	ret = qmi_send_request(&priv->qmi, NULL, &txn,
 			       QMI_WLFW_ATHDIAG_READ_REQ_V01,
 			       WLFW_ATHDIAG_READ_REQ_MSG_V01_MAX_MSG_LEN,
-			       wlfw_athdiag_read_req_msg_v01_ei, req);
+			       icnss_wlfw_athdiag_read_req_msg_v01_ei, req);
 	if (ret < 0) {
 		qmi_txn_cancel(&txn);
 		icnss_pr_err("Fail to send Athdiag Read req %d\n", ret);
@@ -835,7 +835,7 @@ int wlfw_athdiag_write_send_sync_msg(struct icnss_priv *priv,
 	memcpy(req->data, data, data_len);
 
 	ret = qmi_txn_init(&priv->qmi, &txn,
-			   wlfw_athdiag_write_resp_msg_v01_ei, resp);
+			   icnss_wlfw_athdiag_write_resp_msg_v01_ei, resp);
 	if (ret < 0) {
 		icnss_pr_err("Fail to init txn for Athdiag Write resp %d\n",
 			     ret);
@@ -845,7 +845,7 @@ int wlfw_athdiag_write_send_sync_msg(struct icnss_priv *priv,
 	ret = qmi_send_request(&priv->qmi, NULL, &txn,
 			       QMI_WLFW_ATHDIAG_WRITE_REQ_V01,
 			       WLFW_ATHDIAG_WRITE_REQ_MSG_V01_MAX_MSG_LEN,
-			       wlfw_athdiag_write_req_msg_v01_ei, req);
+			       icnss_wlfw_athdiag_write_req_msg_v01_ei, req);
 	if (ret < 0) {
 		qmi_txn_cancel(&txn);
 		icnss_pr_err("Fail to send Athdiag Write req %d\n", ret);
@@ -896,7 +896,7 @@ int wlfw_rejuvenate_ack_send_sync_msg(struct icnss_priv *priv)
 	priv->stats.rejuvenate_ack_req++;
 
 	ret = qmi_txn_init(&priv->qmi, &txn,
-			   wlfw_rejuvenate_ack_resp_msg_v01_ei, resp);
+			   icnss_wlfw_rejuvenate_ack_resp_msg_v01_ei, resp);
 	if (ret < 0) {
 		icnss_qmi_fatal_err("Fail to init txn for Rejuvenate Ack resp %d\n",
 			     ret);
@@ -906,7 +906,7 @@ int wlfw_rejuvenate_ack_send_sync_msg(struct icnss_priv *priv)
 	ret = qmi_send_request(&priv->qmi, NULL, &txn,
 			       QMI_WLFW_REJUVENATE_ACK_REQ_V01,
 			       WLFW_REJUVENATE_ACK_REQ_MSG_V01_MAX_MSG_LEN,
-			       wlfw_rejuvenate_ack_req_msg_v01_ei, req);
+			       icnss_wlfw_rejuvenate_ack_req_msg_v01_ei, req);
 	if (ret < 0) {
 		qmi_txn_cancel(&txn);
 		icnss_qmi_fatal_err("Fail to send Rejuvenate Ack req %d\n",
@@ -978,7 +978,7 @@ int wlfw_dynamic_feature_mask_send_sync_msg(struct icnss_priv *priv,
 	req->mask = dynamic_feature_mask;
 
 	ret = qmi_txn_init(&priv->qmi, &txn,
-			   wlfw_dynamic_feature_mask_resp_msg_v01_ei, resp);
+			   icnss_wlfw_dynamic_feature_mask_resp_msg_v01_ei, resp);
 	if (ret < 0) {
 		icnss_pr_err("Fail to init txn for Dynamic Feature Mask resp %d\n",
 			     ret);
@@ -988,7 +988,7 @@ int wlfw_dynamic_feature_mask_send_sync_msg(struct icnss_priv *priv,
 	ret = qmi_send_request(&priv->qmi, NULL, &txn,
 		       QMI_WLFW_DYNAMIC_FEATURE_MASK_REQ_V01,
 		       WLFW_DYNAMIC_FEATURE_MASK_REQ_MSG_V01_MAX_MSG_LEN,
-		       wlfw_dynamic_feature_mask_req_msg_v01_ei, req);
+		       icnss_wlfw_dynamic_feature_mask_req_msg_v01_ei, req);
 	if (ret < 0) {
 		qmi_txn_cancel(&txn);
 		icnss_pr_err("Fail to send Dynamic Feature Mask req %d\n", ret);
@@ -1142,21 +1142,21 @@ static struct qmi_msg_handler wlfw_msg_handlers[] = {
 	{
 		.type = QMI_INDICATION,
 		.msg_id = QMI_WLFW_FW_READY_IND_V01,
-		.ei = wlfw_fw_ready_ind_msg_v01_ei,
+		.ei = icnss_wlfw_fw_ready_ind_msg_v01_ei,
 		.decoded_size = sizeof(struct wlfw_fw_ready_ind_msg_v01),
 		.fn = fw_ready_ind_cb
 	},
 	{
 		.type = QMI_INDICATION,
 		.msg_id = QMI_WLFW_MSA_READY_IND_V01,
-		.ei = wlfw_msa_ready_ind_msg_v01_ei,
+		.ei = icnss_wlfw_msa_ready_ind_msg_v01_ei,
 		.decoded_size = sizeof(struct wlfw_msa_ready_ind_msg_v01),
 		.fn = msa_ready_ind_cb
 	},
 	{
 		.type = QMI_INDICATION,
 		.msg_id = QMI_WLFW_PIN_CONNECT_RESULT_IND_V01,
-		.ei = wlfw_pin_connect_result_ind_msg_v01_ei,
+		.ei = icnss_wlfw_pin_connect_result_ind_msg_v01_ei,
 		.decoded_size =
 		sizeof(struct wlfw_pin_connect_result_ind_msg_v01),
 		.fn = pin_connect_result_ind_cb
@@ -1164,7 +1164,7 @@ static struct qmi_msg_handler wlfw_msg_handlers[] = {
 	{
 		.type = QMI_INDICATION,
 		.msg_id = QMI_WLFW_REJUVENATE_IND_V01,
-		.ei = wlfw_rejuvenate_ind_msg_v01_ei,
+		.ei = icnss_wlfw_rejuvenate_ind_msg_v01_ei,
 		.decoded_size = sizeof(struct wlfw_rejuvenate_ind_msg_v01),
 		.fn = rejuvenate_ind_cb
 	},
@@ -1393,7 +1393,7 @@ int icnss_send_vbatt_update(struct icnss_priv *priv, uint64_t voltage_uv)
 
 	req->voltage_uv = voltage_uv;
 
-	ret = qmi_txn_init(&priv->qmi, &txn, wlfw_vbatt_resp_msg_v01_ei, resp);
+	ret = qmi_txn_init(&priv->qmi, &txn, icnss_wlfw_vbatt_resp_msg_v01_ei, resp);
 	if (ret < 0) {
 		icnss_pr_err("Fail to init txn for Vbatt message resp %d\n",
 			     ret);
@@ -1403,7 +1403,7 @@ int icnss_send_vbatt_update(struct icnss_priv *priv, uint64_t voltage_uv)
 	ret = qmi_send_request(&priv->qmi, NULL, &txn,
 			       QMI_WLFW_VBATT_REQ_V01,
 			       WLFW_VBATT_REQ_MSG_V01_MAX_MSG_LEN,
-			       wlfw_vbatt_req_msg_v01_ei, req);
+			       icnss_wlfw_vbatt_req_msg_v01_ei, req);
 	if (ret < 0) {
 		qmi_txn_cancel(&txn);
 		icnss_pr_err("Fail to send Vbatt message req %d\n", ret);
