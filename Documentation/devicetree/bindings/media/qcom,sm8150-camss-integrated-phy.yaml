@@ -121,11 +121,33 @@ properties:
                 const: 7
 
               bus-type:
-                const: 4
+                enum: [1, 4]
 
             required:
-              - clock-lanes
               - data-lanes
+
+            allOf:
+              - if:
+                  properties:
+                    bus-type:
+                      const: 1
+                  required:
+                    - bus-type
+                then:
+                  properties:
+                    clock-lanes: false
+                    data-lanes:
+                      maxItems: 3
+                      items:
+                        maximum: 2
+                    lane-polarities: false
+                    line-orders:
+                      maxItems: 3
+                      items:
+                        const: 0
+                else:
+                  required:
+                    - clock-lanes
 
   reg:
     maxItems: 12
