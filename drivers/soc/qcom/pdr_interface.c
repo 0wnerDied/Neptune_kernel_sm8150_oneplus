@@ -22,7 +22,6 @@ struct pdr_service {
 	unsigned int service;
 	u8 service_data_valid;
 	u32 service_data;
-	int state;
 
 	bool need_notifier_register;
 	bool need_notifier_remove;
@@ -51,6 +50,7 @@ struct pdr_handle {
 	struct mutex lock;
 
 	bool locator_init_complete;
+	bool stopping;
 
 	struct work_struct locator_work;
 	struct work_struct notifier_work;
@@ -112,7 +112,7 @@ static const struct qmi_ops pdr_locator_ops = {
 
 static int pdr_register_listener(struct pdr_handle *pdr,
 				 struct pdr_service *pds,
-				 bool enable)
+				 int *state)
 {
 	struct servreg_register_listener_resp resp;
 	struct servreg_register_listener_req req;
@@ -125,7 +125,7 @@ static int pdr_register_listener(struct pdr_handle *pdr,
 	if (ret < 0)
 		return ret;
 
-	req.enable = enable;
+	req.enable = 1;
 	strscpy(req.service_path, pds->service_path, sizeof(req.service_path));
 
 	ret = qmi_send_request(&pdr->notifier_hdl, &pds->addr,
@@ -151,9 +151,16 @@ static int pdr_register_listener(struct pdr_handle *pdr,
 		return -EREMOTEIO;
 	}
 
-	pds->state = resp.curr_state;
+	*state = resp.curr_state;
 
 	return 0;
+}
+
+static void pdr_report_status(struct pdr_handle *pdr, int state, char *path)
+{
+	lockdep_assert_not_held(&pdr->list_lock);
+	guard(mutex)(&pdr->status_lock);
+	pdr->status(state, path, pdr->priv);
 }
 
 static void pdr_notifier_work(struct work_struct *work)
@@ -161,31 +168,36 @@ static void pdr_notifier_work(struct work_struct *work)
 	struct pdr_handle *pdr = container_of(work, struct pdr_handle,
 					      notifier_work);
 	struct pdr_service *pds;
-	int ret;
+	char path[SERVREG_NAME_LENGTH + 1];
+	int state;
 
-	mutex_lock(&pdr->list_lock);
-	list_for_each_entry(pds, &pdr->lookups, node) {
-		if (pds->service_connected) {
-			if (!pds->need_notifier_register)
-				continue;
+	while (!READ_ONCE(pdr->stopping)) {
+		path[0] = '\0';
+		state = SERVREG_SERVICE_STATE_DOWN;
 
-			pds->need_notifier_register = false;
-			ret = pdr_register_listener(pdr, pds, true);
-			if (ret < 0)
-				pds->state = SERVREG_SERVICE_STATE_DOWN;
-		} else {
-			if (!pds->need_notifier_remove)
-				continue;
+		mutex_lock(&pdr->list_lock);
+		list_for_each_entry(pds, &pdr->lookups, node) {
+			if (pds->service_connected) {
+				if (!pds->need_notifier_register)
+					continue;
 
-			pds->need_notifier_remove = false;
-			pds->state = SERVREG_SERVICE_STATE_DOWN;
+				pds->need_notifier_register = false;
+				pdr_register_listener(pdr, pds, &state);
+			} else {
+				if (!pds->need_notifier_remove)
+					continue;
+
+				pds->need_notifier_remove = false;
+			}
+			strscpy(path, pds->service_path);
+			break;
 		}
+		mutex_unlock(&pdr->list_lock);
 
-		mutex_lock(&pdr->status_lock);
-		pdr->status(pds->state, pds->service_path, pdr->priv);
-		mutex_unlock(&pdr->status_lock);
+		if (!path[0])
+			return;
+		pdr_report_status(pdr, state, path);
 	}
-	mutex_unlock(&pdr->list_lock);
 }
 
 static int pdr_notifier_new_server(struct qmi_handle *qmi,
@@ -272,13 +284,13 @@ static void pdr_indack_work(struct work_struct *work)
 	struct pdr_list_node *ind, *tmp;
 	struct pdr_service *pds;
 
+	if (READ_ONCE(pdr->stopping))
+		return;
+
 	list_for_each_entry_safe(ind, tmp, &pdr->indack_list, node) {
 		pds = ind->pds;
 
-		mutex_lock(&pdr->status_lock);
-		pds->state = ind->curr_state;
-		pdr->status(pds->state, pds->service_path, pdr->priv);
-		mutex_unlock(&pdr->status_lock);
+		pdr_report_status(pdr, ind->curr_state, pds->service_path);
 
 		/* Ack the indication after clients release the PD resources */
 		pdr_send_indack_msg(pdr, pds, ind->transaction_id);
@@ -438,22 +450,14 @@ static int pdr_locate_service(struct pdr_handle *pdr, struct pdr_service *pds)
 	return ret;
 }
 
-static void pdr_notify_lookup_failure(struct pdr_handle *pdr,
-				      struct pdr_service *pds,
-				      int err)
+static void pdr_record_lookup_failure(struct pdr_service *pds,
+				      struct list_head *failed, int err)
 {
 	pr_err("PDR: service lookup for %s failed: %d\n",
 	       pds->service_name, err);
 
-	if (err == -ENXIO)
-		return;
-
-	list_del(&pds->node);
-	pds->state = SERVREG_LOCATOR_ERR;
-	mutex_lock(&pdr->status_lock);
-	pdr->status(pds->state, pds->service_path, pdr->priv);
-	mutex_unlock(&pdr->status_lock);
-	kfree(pds);
+	if (err != -ENXIO)
+		list_move_tail(&pds->node, failed);
 }
 
 static void pdr_locator_work(struct work_struct *work)
@@ -461,7 +465,11 @@ static void pdr_locator_work(struct work_struct *work)
 	struct pdr_handle *pdr = container_of(work, struct pdr_handle,
 					      locator_work);
 	struct pdr_service *pds, *tmp;
+	LIST_HEAD(failed);
 	int ret = 0;
+
+	if (READ_ONCE(pdr->stopping))
+		return;
 
 	/* Bail out early if the SERVREG LOCATOR QMI service is not up */
 	mutex_lock(&pdr->lock);
@@ -479,20 +487,26 @@ static void pdr_locator_work(struct work_struct *work)
 
 		ret = pdr_locate_service(pdr, pds);
 		if (ret < 0) {
-			pdr_notify_lookup_failure(pdr, pds, ret);
+			pdr_record_lookup_failure(pds, &failed, ret);
 			continue;
 		}
 
 		ret = qmi_add_lookup(&pdr->notifier_hdl, pds->service, 1,
 				     pds->instance);
 		if (ret < 0) {
-			pdr_notify_lookup_failure(pdr, pds, ret);
+			pdr_record_lookup_failure(pds, &failed, ret);
 			continue;
 		}
 
 		pds->need_locator_lookup = false;
 	}
 	mutex_unlock(&pdr->list_lock);
+
+	list_for_each_entry_safe(pds, tmp, &failed, node) {
+		pdr_report_status(pdr, SERVREG_LOCATOR_ERR, pds->service_path);
+		list_del(&pds->node);
+		kfree(pds);
+	}
 }
 
 /**
@@ -711,26 +725,31 @@ EXPORT_SYMBOL_GPL(pdr_handle_alloc);
 void pdr_handle_release(struct pdr_handle *pdr)
 {
 	struct pdr_service *pds, *tmp;
+	struct pdr_list_node *ind, *next;
 
 	if (IS_ERR_OR_NULL(pdr))
 		return;
 
-	mutex_lock(&pdr->list_lock);
-	list_for_each_entry_safe(pds, tmp, &pdr->lookups, node) {
-		list_del(&pds->node);
-		kfree(pds);
-	}
-	mutex_unlock(&pdr->list_lock);
-
+	/* Drain in-flight transactions while both QMI handles remain live. */
+	WRITE_ONCE(pdr->stopping, true);
 	cancel_work_sync(&pdr->locator_work);
 	cancel_work_sync(&pdr->notifier_work);
 	cancel_work_sync(&pdr->indack_work);
 
+	qmi_handle_release(&pdr->locator_hdl);
+	qmi_handle_release(&pdr->notifier_hdl);
+
 	destroy_workqueue(pdr->notifier_wq);
 	destroy_workqueue(pdr->indack_wq);
 
-	qmi_handle_release(&pdr->locator_hdl);
-	qmi_handle_release(&pdr->notifier_hdl);
+	list_for_each_entry_safe(ind, next, &pdr->indack_list, node) {
+		list_del(&ind->node);
+		kfree(ind);
+	}
+	list_for_each_entry_safe(pds, tmp, &pdr->lookups, node) {
+		list_del(&pds->node);
+		kfree(pds);
+	}
 
 	kfree(pdr);
 }
