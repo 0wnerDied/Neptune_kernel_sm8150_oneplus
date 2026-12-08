@@ -265,79 +265,34 @@ error:
 	return status;
 }
 
-static bool
-is_duplicate_channel(uint8_t *arr, int index, uint8_t match)
-{
-	int i;
-
-	for (i = 0; i < index; i++) {
-		if (arr[i] == match)
-			return true;
-	}
-	return false;
-}
-
 static void
 tdls_calc_channels_from_staparams(struct tdls_update_peer_params *req_info,
-				  struct station_parameters *params)
+				  const struct station_parameters *params)
 {
-	int i = 0, j = 0, k = 0, no_of_channels = 0;
-	int num_unique_channels;
-	int next;
-	uint8_t *dest_chans;
-	const uint8_t *src_chans;
+	const u8 *channels = params->supported_channels;
+	u8 *dest = req_info->supported_channels;
+	const int limit = min_t(int, ARRAY_SIZE(req_info->supported_channels),
+				NUM_CHANNELS);
+	int count = 0;
+	int i;
 
-	dest_chans = req_info->supported_channels;
-	src_chans = params->supported_channels;
+	/* Each tuple gives the first channel and the total channel count. */
+	for (i = 0; i + 1 < params->supported_channels_len; i += 2) {
+		int channel = channels[i];
+		int spacing = channel <= WLAN_CHANNEL_14 ? 1 : 4;
+		int remaining = channels[i + 1];
 
-	/* Convert (first channel , number of channels) tuple to
-	 * the total list of channels. This goes with the assumption
-	 * that if the first channel is < 14, then the next channels
-	 * are an incremental of 1 else an incremental of 4 till the number
-	 * of channels.
-	 */
-	for (i = 0; i < params->supported_channels_len &&
-	     j < WLAN_MAC_MAX_SUPP_CHANNELS; i += 2) {
-		int wifi_chan_index;
-
-		if (!is_duplicate_channel(dest_chans, j, src_chans[i]))
-			dest_chans[j] = src_chans[i];
-		else
+		if (!channel)
 			continue;
 
-		wifi_chan_index = ((dest_chans[j] <= WLAN_CHANNEL_14) ? 1 : 4);
-		no_of_channels = src_chans[i + 1];
-
-		osif_debug("i:%d,j:%d,k:%d,[%d]:%d,index:%d,chans_num: %d",
-			   i, j, k, j,
-			   dest_chans[j],
-			   wifi_chan_index,
-			   no_of_channels);
-
-		for (k = 1; k <= no_of_channels &&
-		     j < WLAN_MAC_MAX_SUPP_CHANNELS - 1; k++) {
-			next = dest_chans[j] + wifi_chan_index;
-
-			if (!is_duplicate_channel(dest_chans, j + 1, next))
-				dest_chans[j + 1] = next;
-			else
-				continue;
-
-			osif_debug("i: %d, j: %d, k: %d, [%d]: %d",
-				   i, j, k, j + 1, dest_chans[j + 1]);
-			j += 1;
+		while (remaining-- && channel <= U8_MAX && count < limit) {
+			if (!memchr(dest, channel, count))
+				dest[count++] = channel;
+			channel += spacing;
 		}
 	}
-	num_unique_channels = j + 1;
-	osif_debug("Unique Channel List: supported_channels ");
-	for (i = 0; i < num_unique_channels; i++)
-		osif_debug("[%d]: %d,", i, dest_chans[i]);
 
-	if (num_unique_channels > NUM_CHANNELS)
-		num_unique_channels = NUM_CHANNELS;
-	req_info->supported_channels_len = num_unique_channels;
-	osif_debug("After removing duplcates supported_channels_len: %d",
-		   req_info->supported_channels_len);
+	req_info->supported_channels_len = count;
 }
 
 static void
