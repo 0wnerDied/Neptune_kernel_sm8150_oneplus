@@ -730,6 +730,10 @@
 	vdda-pll-supply = <&vreg_l3c_1p2>;
 };
 
+&vreg_bob {
+	qcom,extra-vrm-vote-microvolt = <3300000>;
+};
+
 &vreg_l17a_3p0 {
 	regulator-min-microvolt = <3008000>;
 };
