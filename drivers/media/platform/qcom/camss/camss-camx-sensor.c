@@ -45,6 +45,7 @@ struct camx_sensor_type {
 	int (*verify_vendor)(struct v4l2_subdev *sd, const struct camx_probe_info *probe);
 	int (*configure)(struct v4l2_subdev *sd, enum camx_sensor_config config,
 			 const u8 digest[SHA256_DIGEST_SIZE]);
+	int (*apply)(struct v4l2_subdev *sd, const struct camx_sensor_update *update);
 	int (*set_stream)(struct v4l2_subdev *sd, bool enable);
 	struct camx_vendor_match vendors[3];
 	u16 yaw;
@@ -67,7 +68,9 @@ struct camss_camx_sensor {
 	const struct camx_sensor_type *type;
 	enum camx_sensor_slot slot;
 	struct camss_camx_sensor_file *lease;
+	struct xarray pending;
 	u64 probed_generation;
+	u8 pipeline_delay;
 };
 
 #if IS_BUILTIN(CONFIG_VIDEO_S5K3M5) || IS_BUILTIN(CONFIG_VIDEO_IMX481)
@@ -182,6 +185,7 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.identify = imx586_camx_identify,
 		.verify_vendor = camx_main_vendor,
 		.configure = imx586_camx_configure,
+		.apply = imx586_camx_apply,
 		.set_stream = imx586_camx_set_stream,
 		.vendors = {
 			{ GUAC_MAIN_VENDOR_REG, 3 },
@@ -202,6 +206,7 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.identify = s5k3m5_camx_identify,
 		.verify_vendor = camx_telephoto_vendor,
 		.configure = s5k3m5_camx_configure,
+		.apply = s5k3m5_camx_apply,
 		.set_stream = s5k3m5_camx_set_stream,
 		.vendors = {
 			{ GUAC_TELE_VENDOR_REG, 3 },
@@ -220,6 +225,7 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.release = imx471_camx_release,
 		.identify = imx471_camx_identify,
 		.configure = imx471_camx_configure,
+		.apply = imx471_camx_apply,
 		.set_stream = imx471_camx_set_stream,
 		.phy = 2,
 		.data_type = 1,
@@ -234,6 +240,7 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.identify = imx481_camx_identify,
 		.verify_vendor = camx_ultrawide_vendor,
 		.configure = imx481_camx_configure,
+		.apply = imx481_camx_apply,
 		.set_stream = imx481_camx_set_stream,
 		.vendors = {
 			{ GUAC_ULTRA_VENDOR_REG, 3 },
@@ -297,8 +304,10 @@ static int camx_probe_sensor(struct camss_camx_sensor *sensor,
 	if (!ret && type->verify_vendor)
 		ret = type->verify_vendor(sensor->sd, &probe);
 	type->release(sensor->sd);
-	if (!ret)
+	if (!ret) {
 		sensor->probed_generation = owner->generation;
+		sensor->pipeline_delay = probe.pipeline_delay;
+	}
 
 	return ret;
 }
@@ -329,6 +338,60 @@ static int camx_sensor_query(struct camss_camx_sensor *sensor, void __user *arg,
 
 	return copy_to_user(arg, &caps, sizeof(caps)) ? -EFAULT : 0;
 }
+
+static struct camss_camx_sensor *
+camx_sensor_by_device(struct camss_camx *camx, s32 device)
+{
+	lockdep_assert_held(&camx->lock);
+	for (unsigned int i = 0; i < ARRAY_SIZE(camx->sensors); i++) {
+		struct camss_camx_sensor *sensor = camx->sensors[i];
+
+		if (sensor && sensor->lease && sensor->lease->device == device)
+			return sensor;
+	}
+
+	return NULL;
+}
+
+static int camx_sensor_apply(struct camss_camx *camx, s32 device, u64 request_id)
+{
+	struct camss_camx_sensor *sensor = camx_sensor_by_device(camx, device);
+	struct camx_sensor_update *update __free(kfree) = NULL;
+
+	if (!sensor)
+		return -ENODEV;
+	update = xa_erase(&sensor->pending, request_id);
+	if (!update)
+		return -ENOENT;
+	if (!update->count)
+		return 0;
+
+	return sensor->type->apply(sensor->sd, update);
+}
+
+static void camx_sensor_cancel(struct camss_camx *camx, s32 device, u64 request_id)
+{
+	struct camss_camx_sensor *sensor = camx_sensor_by_device(camx, device);
+	struct camx_sensor_update *update;
+	unsigned long index;
+
+	if (!sensor)
+		return;
+	if (request_id) {
+		kfree(xa_erase(&sensor->pending, request_id));
+		return;
+	}
+
+	xa_for_each(&sensor->pending, index, update) {
+		xa_erase(&sensor->pending, index);
+		kfree(update);
+	}
+}
+
+static const struct camss_camx_timing_ops camx_sensor_timing_ops = {
+	.apply = camx_sensor_apply,
+	.cancel = camx_sensor_cancel,
+};
 
 static int camx_sensor_acquire(struct camss_camx_sensor *sensor,
 			       struct camss_camx_sensor_file *ctx,
@@ -368,6 +431,7 @@ static int camx_sensor_acquire(struct camss_camx_sensor *sensor,
 	ctx->session = acquire.session_handle;
 	ctx->device = handle;
 	sensor->lease = ctx;
+	camss_camx_handle_timing(owner, handle, sensor->pipeline_delay, &camx_sensor_timing_ops);
 
 	return 0;
 
@@ -449,7 +513,7 @@ static int camx_sensor_configure(struct camss_camx_sensor *sensor,
 				 struct cam_crm_memory *mem, void __user *arg, u32 size)
 {
 	struct cam_config_dev_cmd config;
-	struct camx_sensor_settings settings;
+	struct camx_sensor_settings settings = {};
 	u16 addr = to_i2c_client(sensor->sd->dev)->addr;
 	int ret;
 
@@ -465,6 +529,29 @@ static int camx_sensor_configure(struct camss_camx_sensor *sensor,
 	ret = camss_camx_parse_sensor_config(mem, &config, addr, &settings);
 	if (ret)
 		return ret;
+
+	if (settings.request_id) {
+		struct camx_sensor_update *update;
+
+		if (settings.request_id > ULONG_MAX)
+			return -EINVAL;
+		update = kzalloc_obj(*update, GFP_KERNEL_ACCOUNT);
+		if (!update)
+			return -ENOMEM;
+		if (settings.operation == CAMX_SENSOR_CONFIG_UPDATE)
+			*update = settings.update;
+		ret = xa_insert(&sensor->pending, settings.request_id, update, GFP_KERNEL_ACCOUNT);
+		if (ret) {
+			kfree(update);
+			return ret == -EBUSY ? -EALREADY : ret;
+		}
+		ret = camss_camx_stage_device_request(sensor->camx, ctx->device, settings.request_id);
+		if (ret)
+			kfree(xa_erase(&sensor->pending, settings.request_id));
+		return ret;
+	}
+	if (settings.operation == CAMX_SENSOR_CONFIG_UPDATE)
+		return sensor->type->apply(sensor->sd, &settings.update);
 
 	return sensor->type->configure(sensor->sd, settings.operation, settings.digest);
 }
@@ -593,7 +680,10 @@ static const struct v4l2_file_operations camx_sensor_fops = {
 
 static void camx_sensor_free(struct video_device *video)
 {
-	kfree(video_get_drvdata(video));
+	struct camss_camx_sensor *sensor = video_get_drvdata(video);
+
+	xa_destroy(&sensor->pending);
+	kfree(sensor);
 	video_device_release(video);
 }
 
@@ -621,6 +711,7 @@ static int camx_sensor_register(struct camss_camx *camx, struct v4l2_subdev *sd,
 	sensor->video = video;
 	sensor->slot = slot;
 	sensor->type = &camx_sensor_types[slot];
+	xa_init(&sensor->pending);
 	strscpy(video->name, sd->name);
 	video->dev_parent = sd->dev;
 	video->fops = &camx_sensor_fops;

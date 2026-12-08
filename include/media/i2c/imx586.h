@@ -15,6 +15,7 @@ int imx586_camx_identify(struct v4l2_subdev *sd, u32 reg, u32 expected);
 int imx586_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config,
 			  const u8 digest[SHA256_DIGEST_SIZE]);
 int imx586_camx_set_stream(struct v4l2_subdev *sd, bool enable);
+int imx586_camx_apply(struct v4l2_subdev *sd, const struct camx_sensor_update *update);
 int imx586_camx_read_otp(struct v4l2_subdev *sd, unsigned int offset,
 			 void *data, size_t len);
 

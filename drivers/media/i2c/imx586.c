@@ -234,6 +234,14 @@ int imx586_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 					  config, digest, &sensor->camx_state);
 }
 
+int imx586_camx_apply(struct v4l2_subdev *sd, const struct camx_sensor_update *update)
+{
+	struct imx586 *sensor = to_imx586(sd);
+
+	guard(mutex)(sd->state_lock);
+	return camx_sensor_write_update(sensor->regmap, sensor->camx_state, CAMX_EXPOSURE_IMX586, update);
+}
+
 int imx586_camx_set_stream(struct v4l2_subdev *sd, bool enable)
 {
 	struct imx586 *sensor = to_imx586(sd);

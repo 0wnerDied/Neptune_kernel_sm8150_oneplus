@@ -12,5 +12,6 @@ int s5k3m5_camx_identify(struct v4l2_subdev *sd, u32 reg, u32 expected);
 int s5k3m5_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config,
 			  const u8 digest[SHA256_DIGEST_SIZE]);
 int s5k3m5_camx_set_stream(struct v4l2_subdev *sd, bool enable);
+int s5k3m5_camx_apply(struct v4l2_subdev *sd, const struct camx_sensor_update *update);
 
 #endif

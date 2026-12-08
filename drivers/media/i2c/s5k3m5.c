@@ -1483,6 +1483,14 @@ int s5k3m5_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 	return -EINVAL;
 }
 
+int s5k3m5_camx_apply(struct v4l2_subdev *sd, const struct camx_sensor_update *update)
+{
+	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
+
+	guard(mutex)(sd->state_lock);
+	return camx_sensor_write_update(s5k3m5->regmap, s5k3m5->camx_state, CAMX_EXPOSURE_S5K3M5, update);
+}
+
 int s5k3m5_camx_set_stream(struct v4l2_subdev *sd, bool enable)
 {
 	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
