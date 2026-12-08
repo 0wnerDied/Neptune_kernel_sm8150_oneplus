@@ -1,24 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/compat.h>
+#include <linux/overflow.h>
+#include <linux/sched/signal.h>
 #include <linux/uaccess.h>
+#include <media/mipi-csi2.h>
 #include <media/v4l2-device.h>
+#include <uapi/linux/qcom-cam-isp.h>
 
-#include "camss-camx.h"
+#include "camss-camx-priv.h"
 #include "camss.h"
 
 #define CAM_IFE_DEVICE_TYPE	(MEDIA_ENT_F_OLD_BASE + 2)
 
-static long camss_camx_ife_ioctl(struct v4l2_subdev *sd, unsigned int cmd,
-				 void *arg)
+static int camx_ife_query(const struct camss_camx_ife *ife,
+			  const struct cam_control *control)
 {
-	struct camss_camx_ife *ife = container_of(sd, typeof(*ife), subdev);
-	const struct cam_control *control = arg;
 	struct cam_query_cap_cmd query;
 
-	if (cmd != VIDIOC_CAM_CONTROL || control->op_code != CAM_QUERY_CAP)
-		return -ENOIOCTLCMD;
-	if (control->size != sizeof(query) ||
-	    control->handle_type != CAM_HANDLE_USER_POINTER || control->reserved)
+	if (control->size != sizeof(query))
 		return -EINVAL;
 	if (copy_from_user(&query, u64_to_user_ptr(control->handle), sizeof(query)))
 		return -EFAULT;
@@ -30,22 +30,373 @@ static long camss_camx_ife_ioctl(struct v4l2_subdev *sd, unsigned int cmd,
 	return 0;
 }
 
-static const struct v4l2_subdev_core_ops camss_camx_ife_core_ops = {
-	.ioctl = camss_camx_ife_ioctl,
+static int camx_ife_parse_port(const struct cam_acquire_hw_cmd_v1 *cmd,
+			       struct cam_isp_in_port_info *port)
+{
+	const size_t prefix = offsetof(struct cam_isp_acquire_hw_info, data);
+	struct cam_isp_acquire_hw_info info;
+	const struct cam_isp_out_port_info *out = &port->data[0];
+	u64 address;
+	size_t available;
+
+	if (cmd->data_size < sizeof(info))
+		return -EINVAL;
+	if (copy_from_user(&info, u64_to_user_ptr(cmd->resource_hdl), prefix))
+		return -EFAULT;
+	available = cmd->data_size - prefix;
+	if (info.input_info_size > available ||
+	    info.input_info_offset > available - info.input_info_size)
+		return -EINVAL;
+	if (info.common_info_version != CAM_ISP_ACQUIRE_COMMON_VER0 ||
+	    info.common_info_size || info.common_info_offset || info.num_inputs != 1 ||
+	    info.input_info_version != CAM_ISP_ACQUIRE_INPUT_VER0)
+		return -EOPNOTSUPP;
+	if (info.input_info_size < sizeof(*port) ||
+	    check_add_overflow(cmd->resource_hdl, prefix + info.input_info_offset, &address))
+		return -EINVAL;
+	if (copy_from_user(port, u64_to_user_ptr(address), sizeof(*port)))
+		return -EFAULT;
+
+	if (port->num_out_res != 1 || port->res_type != CAM_ISP_IFE_IN_RES_PHY_0 ||
+	    port->lane_type != CAM_ISP_LANE_TYPE_DPHY || port->vc ||
+	    port->dt != MIPI_CSI2_DT_RAW10 || port->format != CAM_FORMAT_MIPI_RAW_10 ||
+	    port->usage_type != CAM_ISP_RES_USAGE_SINGLE || port->batch_size > 1 ||
+	    port->dsp_mode || out->res_type != CAM_ISP_IFE_OUT_RES_RAW_DUMP ||
+	    out->format != CAM_FORMAT_PLAIN16_10 || out->split_point || out->secure_mode)
+		return -EOPNOTSUPP;
+	if (port->reserved || out->reserved || info.input_info_size != sizeof(*port) ||
+	    port->left_start || port->line_start || !port->left_width || !port->height ||
+	    port->left_stop != port->left_width - 1 || port->line_stop != port->height - 1 ||
+	    out->width != port->left_width || out->height != port->height)
+		return -EINVAL;
+
+	return 0;
+}
+
+static int camx_ife_check_source(struct csiphy_device *phy, struct v4l2_subdev *sensor,
+				 const struct cam_isp_in_port_info *port)
+{
+	static const u32 codes[] = {
+		[CAM_ISP_PATTERN_BAYER_RGRGRG] = MEDIA_BUS_FMT_SRGGB10_1X10,
+		[CAM_ISP_PATTERN_BAYER_GRGRGR] = MEDIA_BUS_FMT_SGRBG10_1X10,
+		[CAM_ISP_PATTERN_BAYER_BGBGBG] = MEDIA_BUS_FMT_SBGGR10_1X10,
+		[CAM_ISP_PATTERN_BAYER_GBGBGB] = MEDIA_BUS_FMT_SGBRG10_1X10,
+	};
+	struct v4l2_subdev_format format = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
+	const struct csiphy_lanes_cfg *lanes;
+	struct media_pad *remote;
+	u32 lane_cfg = 0;
+	unsigned int i;
+	int ret;
+
+	remote = media_pad_remote_pad_first(&phy->pads[MSM_CSIPHY_PAD_SINK]);
+	if (!remote || remote->entity != &sensor->entity || !phy->cfg.csi2)
+		return -ENOLINK;
+	lanes = &phy->cfg.csi2->lane_cfg;
+	if (lanes->bus_type != V4L2_MBUS_CSI2_DPHY || lanes->num_data < 1 ||
+	    lanes->num_data > 4 || lanes->num_data != port->lane_num)
+		return -EINVAL;
+	for (i = 0; i < lanes->num_data; i++)
+		lane_cfg |= (u32)lanes->data[i].pos << (4 * i);
+	if (lane_cfg != port->lane_cfg || port->test_pattern >= ARRAY_SIZE(codes))
+		return -EINVAL;
+
+	format.pad = remote->index;
+	ret = v4l2_subdev_call_state_active(sensor, pad, get_fmt, &format);
+	if (ret)
+		return ret;
+	if (format.format.width != port->left_width || format.format.height != port->height ||
+	    format.format.code != codes[port->test_pattern])
+		return -EPIPE;
+
+	return 0;
+}
+
+static void camx_ife_restore_links(struct camss_camx_ife *ife)
+{
+	int i;
+
+	for (i = ARRAY_SIZE(ife->added_links) - 1; i >= 0; i--) {
+		struct media_link *link = ife->added_links[i];
+		int ret;
+
+		if (!link)
+			continue;
+		ret = __media_entity_setup_link(link, link->flags & ~MEDIA_LNK_FL_ENABLED);
+		if (ret)
+			dev_err(ife->camss->dev, "Failed to release IFE link: %d\n", ret);
+		ife->added_links[i] = NULL;
+	}
+}
+
+static int camx_ife_pin_route(struct camss_camx_ife *ife, struct v4l2_subdev *sensor,
+			      const struct cam_isp_in_port_info *port)
+{
+	struct camss *camss = ife->camss;
+	struct csiphy_device *phy = &camss->csiphy[0];
+	struct csid_device *csid = &camss->csid[0];
+	struct vfe_line *line = &camss->vfe[0].line[VFE_LINE_PIX];
+	struct camss_video *video = &line->video_out;
+	struct media_link *links[2];
+	unsigned int i;
+	int ret;
+
+	guard(mutex)(&video->q_lock);
+	guard(mutex)(&camss->media_dev.graph_mutex);
+	if (vb2_is_busy(&video->vb2_q) || media_pad_pipeline(&video->pad))
+		return -EBUSY;
+	if (!vfe_line_is_camif_raw(line) || !csid->res->has_ipp)
+		return -ENODEV;
+	ret = camx_ife_check_source(phy, sensor, port);
+	if (ret)
+		return ret;
+
+	links[0] = media_entity_find_link(&phy->pads[MSM_CSIPHY_PAD_SRC],
+					  &csid->pads[MSM_CSID_PAD_SINK]);
+	links[1] = media_entity_find_link(&csid->pads[MSM_CSID_PAD_FIRST_SRC + MSM_CSID_IPP],
+					  &line->pads[MSM_VFE_PAD_SINK]);
+	if (!links[0] || !links[1])
+		return -ENOLINK;
+	for (i = 0; i < ARRAY_SIZE(links); i++) {
+		struct media_link *link = links[i];
+
+		if (link->flags & MEDIA_LNK_FL_ENABLED)
+			continue;
+		ret = __media_entity_setup_link(link, link->flags | MEDIA_LNK_FL_ENABLED);
+		if (ret)
+			goto restore_links;
+		ife->added_links[i] = link;
+	}
+
+	/* shortcut: require native pad formats until CamX can negotiate them. */
+	ret = __media_pipeline_start(&video->pad, &video->pipe);
+	if (ret)
+		goto restore_links;
+	ife->video = video;
+	ife->sensor = sensor;
+
+	return 0;
+
+restore_links:
+	camx_ife_restore_links(ife);
+	return ret;
+}
+
+void camss_camx_ife_release_route(struct camss_camx *camx)
+{
+	struct camss_camx_ife *ife = &camx->ife;
+	struct camss_video *video = ife->video;
+
+	lockdep_assert_held(&camx->lock);
+	if (!video)
+		return;
+
+	guard(mutex)(&video->q_lock);
+	guard(mutex)(&ife->camss->media_dev.graph_mutex);
+	__media_pipeline_stop(&video->pad);
+	camx_ife_restore_links(ife);
+	ife->video = NULL;
+	ife->sensor = NULL;
+}
+
+void camss_camx_ife_release(struct camss_camx *camx)
+{
+	struct camss_camx_ife *ife = &camx->ife;
+
+	lockdep_assert_held(&camx->lock);
+	if (!ife->device)
+		return;
+
+	camss_camx_ife_release_route(camx);
+	camss_camx_handle_drop(camx->owner, ife->device);
+	ife->lease = NULL;
+	ife->device = 0;
+	ife->session = 0;
+}
+
+static int camx_ife_acquire_dev(struct camss_camx *camx, struct file *file,
+				void __user *arg, u32 size)
+{
+	struct cam_acquire_dev_cmd cmd;
+	s32 handle;
+
+	if (size != sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(&cmd, arg, sizeof(cmd)))
+		return -EFAULT;
+	if (cmd.handle_type != CAM_HANDLE_USER_POINTER ||
+	    cmd.num_resources != CAM_API_COMPAT_CONSTANT ||
+	    cmd.resource_hdl)
+		return -EINVAL;
+	if (!camss_camx_handle_is_live(camx->owner, cmd.session_handle, CAMX_SESSION_HANDLE))
+		return -ENOENT;
+	if (camx->ife.device)
+		return -EBUSY;
+
+	handle = camss_camx_handle_alloc(camx->owner, CAMX_DEVICE_HANDLE);
+	if (handle < 0)
+		return handle;
+	cmd.dev_handle = handle;
+	if (copy_to_user(arg, &cmd, sizeof(cmd))) {
+		camss_camx_handle_drop(camx->owner, handle);
+		return -EFAULT;
+	}
+	camx->ife.session = cmd.session_handle;
+	camx->ife.device = handle;
+	camx->ife.lease = file;
+
+	return 0;
+}
+
+static bool camx_ife_matches(const struct camss_camx_ife *ife, s32 session, s32 device)
+{
+	return ife->device && ife->device == device && ife->session == session;
+}
+
+static int camx_ife_acquire_hw(struct camss_camx *camx, void __user *arg, u32 size)
+{
+	struct cam_acquire_hw_cmd_v1 cmd;
+	struct cam_isp_in_port_info port;
+	struct v4l2_subdev *sensor;
+	int ret;
+
+	if (size != sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(&cmd, arg, sizeof(cmd)))
+		return -EFAULT;
+	if (cmd.struct_version != CAM_ACQUIRE_HW_STRUCT_VERSION_1 || cmd.reserved ||
+	    cmd.handle_type != CAM_HANDLE_USER_POINTER)
+		return -EINVAL;
+	if (!camx_ife_matches(&camx->ife, cmd.session_handle, cmd.dev_handle))
+		return -ENOENT;
+	if (camx->ife.video)
+		return -EBUSY;
+
+	ret = camx_ife_parse_port(&cmd, &port);
+	if (ret)
+		return ret;
+	sensor = camss_camx_sensor_for_session(camx, cmd.session_handle,
+					     port.res_type - CAM_ISP_IFE_IN_RES_PHY_0);
+	if (!sensor)
+		return -ENOLINK;
+
+	return camx_ife_pin_route(&camx->ife, sensor, &port);
+}
+
+static int camx_ife_release_hw(struct camss_camx *camx, void __user *arg, u32 size)
+{
+	struct cam_release_hw_cmd_v1 cmd;
+
+	if (size != sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(&cmd, arg, sizeof(cmd)))
+		return -EFAULT;
+	if (cmd.struct_version != CAM_RELEASE_HW_STRUCT_VERSION_1 || cmd.reserved)
+		return -EINVAL;
+	if (!camx_ife_matches(&camx->ife, cmd.session_handle, cmd.dev_handle) || !camx->ife.video)
+		return -ENOENT;
+
+	camss_camx_ife_release_route(camx);
+	return 0;
+}
+
+static int camx_ife_release_dev(struct camss_camx *camx, void __user *arg, u32 size)
+{
+	struct cam_release_dev_cmd cmd;
+
+	if (size != sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(&cmd, arg, sizeof(cmd)))
+		return -EFAULT;
+	if (!camx_ife_matches(&camx->ife, cmd.session_handle, cmd.dev_handle))
+		return -ENOENT;
+
+	camss_camx_ife_release(camx);
+	return 0;
+}
+
+static long camss_camx_ife_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct camss_camx *camx = video_drvdata(file);
+	struct cam_control control;
+	void __user *data;
+
+	if (cmd != VIDIOC_CAM_CONTROL)
+		return -ENOTTY;
+	if (copy_from_user(&control, (void __user *)arg, sizeof(control)))
+		return -EFAULT;
+	if (control.handle_type != CAM_HANDLE_USER_POINTER || control.reserved)
+		return -EINVAL;
+
+	guard(mutex)(&camx->lock);
+	if (!camx->online)
+		return -ENODEV;
+	if (control.op_code == CAM_QUERY_CAP)
+		return camx_ife_query(&camx->ife, &control);
+	if (!camx->owner || camx->owner->tgid != task_tgid(current))
+		return -EACCES;
+	data = u64_to_user_ptr(control.handle);
+	if (control.op_code == CAM_ACQUIRE_DEV)
+		return camx_ife_acquire_dev(camx, file, data, control.size);
+	if (camx->ife.lease != file)
+		return -ENOENT;
+	/* The legacy ioctl writes the result payload through control.handle. */
+	switch (control.op_code) {
+	case CAM_ACQUIRE_HW:
+		return camx_ife_acquire_hw(camx, data, control.size);
+	case CAM_RELEASE_HW:
+		return camx_ife_release_hw(camx, data, control.size);
+	case CAM_RELEASE_DEV:
+		return camx_ife_release_dev(camx, data, control.size);
+	default:
+		return -ENOTTY;
+	}
+}
+
+static int camss_camx_ife_open(struct file *file)
+{
+	struct camss_camx *camx = video_drvdata(file);
+
+	guard(mutex)(&camx->lock);
+	if (!camx->online)
+		return -ENODEV;
+	return v4l2_fh_open(file);
+}
+
+static int camss_camx_ife_close(struct file *file)
+{
+	struct camss_camx *camx = video_drvdata(file);
+
+	scoped_guard(mutex, &camx->lock) {
+		if (camx->ife.lease == file)
+			camss_camx_ife_release(camx);
+	}
+	return v4l2_fh_release(file);
+}
+
 #ifdef CONFIG_COMPAT
-	.compat_ioctl32 = camss_camx_subdev_compat_ioctl,
+static long camss_camx_ife_compat_ioctl(struct file *file, unsigned int cmd,
+					unsigned long arg)
+{
+	return camss_camx_ife_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
+}
+#endif
+
+static const struct v4l2_file_operations camss_camx_ife_fops = {
+	.owner = THIS_MODULE,
+	.open = camss_camx_ife_open,
+	.release = camss_camx_ife_close,
+	.unlocked_ioctl = camss_camx_ife_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl32 = camss_camx_ife_compat_ioctl,
 #endif
 };
 
-static const struct v4l2_subdev_ops camss_camx_ife_ops = {
-	.core = &camss_camx_ife_core_ops,
-};
-
-int camss_camx_ife_register(struct camss *camss, struct v4l2_device *v4l2,
-			    struct camss_camx_ife *ife)
+int camss_camx_ife_register(struct camss *camss, struct camss_camx *camx)
 {
+	struct camss_camx_ife *ife = &camx->ife;
 	struct cam_isp_query_cap_cmd *caps = &ife->caps;
-	struct v4l2_subdev *sd = &ife->subdev;
+	struct video_device *node;
 	unsigned int i;
 	int ret;
 
@@ -70,22 +421,18 @@ int camss_camx_ife_register(struct camss *camss, struct v4l2_device *v4l2,
 	if (!caps->num_dev)
 		return -ENODEV;
 
-	v4l2_subdev_init(sd, &camss_camx_ife_ops);
-	strscpy(sd->name, "cam-isp");
-	sd->owner = THIS_MODULE;
-	sd->dev = camss->dev;
-	sd->flags = V4L2_SUBDEV_FL_HAS_DEVNODE;
-	sd->entity.function = CAM_IFE_DEVICE_TYPE;
-	ret = v4l2_device_register_subdev(v4l2, sd);
+	ife->camss = camss;
+	node = video_device_alloc();
+	if (!node)
+		return -ENOMEM;
+	strscpy(node->name, "cam-isp");
+	node->dev_parent = camss->dev;
+	node->fops = &camss_camx_ife_fops;
+	node->release = video_device_release;
+	video_set_drvdata(node, camx);
+	ret = camss_camx_register_devnode(camx, node, CAM_IFE_DEVICE_TYPE);
 	if (ret)
 		return ret;
-
-	ret = v4l2_device_register_subdev_node(sd);
-	if (ret) {
-		v4l2_device_unregister_subdev(sd);
-		return ret;
-	}
-
-	sd->entity.name = video_device_node_name(sd->devnode);
+	ife->node = node;
 	return 0;
 }

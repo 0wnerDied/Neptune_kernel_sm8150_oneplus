@@ -54,15 +54,27 @@ s32 camss_camx_handle_alloc(struct camss_camx_file *ctx,
 bool camss_camx_handle_is_live(struct camss_camx_file *ctx, s32 handle,
 			       enum camss_camx_handle_type type);
 void camss_camx_handle_drop(struct camss_camx_file *ctx, s32 handle);
+int camss_camx_register_devnode(struct camss_camx *camx, struct video_device *video,
+				u32 function);
+void camss_camx_ife_release_route(struct camss_camx *camx);
+void camss_camx_ife_release(struct camss_camx *camx);
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS)
 void camss_camx_sensors_release(struct camss_camx *camx);
 bool camss_camx_sensor_session_busy(struct camss_camx *camx, s32 session_handle);
+struct v4l2_subdev *camss_camx_sensor_for_session(struct camss_camx *camx,
+						  s32 session_handle, u8 phy);
 #else
 static inline void camss_camx_sensors_release(struct camss_camx *camx) { }
 static inline bool camss_camx_sensor_session_busy(struct camss_camx *camx, s32 handle)
 {
 	return false;
+}
+
+static inline struct v4l2_subdev *camss_camx_sensor_for_session(struct camss_camx *camx,
+								s32 handle, u8 phy)
+{
+	return NULL;
 }
 #endif
 

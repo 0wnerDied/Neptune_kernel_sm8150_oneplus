@@ -22658,6 +22658,7 @@ F:	include/media/i2c/imx471.h
 F:	include/media/i2c/imx481.h
 F:	include/media/i2c/imx586.h
 F:	include/media/i2c/s5k3m5.h
+F:	include/uapi/linux/qcom-cam-isp.h
 F:	include/uapi/linux/qcom-cam-req-mgr.h
 F:	include/uapi/linux/qcom-cam-sensor.h
 
