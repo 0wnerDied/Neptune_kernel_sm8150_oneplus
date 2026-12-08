@@ -12542,6 +12542,7 @@ void hdd_free_mac_address_lists(struct hdd_context *hdd_ctx)
 	hdd_ctx->num_derived_addr = 0;
 	hdd_ctx->provisioned_intf_addr_mask = 0;
 	hdd_ctx->derived_intf_addr_mask = 0;
+	hdd_ctx->dms_mac_only = false;
 }
 
 /**
@@ -12726,6 +12727,7 @@ static int hdd_update_mac_addr_to_fw(struct hdd_context *hdd_ctx)
  */
 static int hdd_initialize_mac_address(struct hdd_context *hdd_ctx)
 {
+	struct qdf_mac_addr dms_addr;
 	QDF_STATUS status;
 	int ret;
 	bool update_mac_addr_to_fw = true;
@@ -12743,6 +12745,25 @@ static int hdd_initialize_mac_address(struct hdd_context *hdd_ctx)
 	if (QDF_IS_STATUS_SUCCESS(status)) {
 		hdd_info("using MAC address from wlan_mac.bin");
 		return 0;
+	}
+
+	ret = pld_get_dms_mac_addr(hdd_ctx->parent_dev, dms_addr.bytes);
+	if (!ret) {
+		hdd_free_mac_address_lists(hdd_ctx);
+		hdd_ctx->provisioned_mac_addr[0] = dms_addr;
+		hdd_ctx->num_provisioned_addr = 1;
+		ret = hdd_update_mac_addr_to_fw(hdd_ctx);
+		if (ret) {
+			hdd_free_mac_address_lists(hdd_ctx);
+			return ret;
+		}
+		hdd_ctx->dms_mac_only = true;
+		hdd_info("using a single WLAN station address from modem DMS");
+		return 0;
+	}
+	if (ret != -EOPNOTSUPP) {
+		hdd_err("failed to acquire WLAN address from modem DMS: %d", ret);
+		return ret;
 	}
 
 	hdd_info("using default MAC address");
@@ -14255,6 +14276,8 @@ hdd_open_adapters_for_mission_mode(struct hdd_context *hdd_ctx)
 		wlan_hdd_release_intf_addr(hdd_ctx, mac_addr);
 		return status;
 	}
+	if (hdd_ctx->dms_mac_only)
+		return QDF_STATUS_SUCCESS;
 
 	/* opening concurrent STA is best effort, continue on error */
 	hdd_open_concurrent_interface(hdd_ctx);
