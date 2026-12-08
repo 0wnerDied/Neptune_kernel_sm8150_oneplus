@@ -498,26 +498,48 @@ static const struct of_device_id reserved_mem_matches[] = {
 	{ .compatible = "" },
 };
 
-static const struct of_dev_auxdata guacamole_spmi_auxdata[] __initconst = {
-	OF_DEV_AUXDATA("qcom,spmi-pmic-arb", 0xc440000, "c440000.qcom,spmi",
-		       NULL),
-	{},
+struct guacamole_legacy_device {
+	const char *path;
+	struct of_dev_auxdata match;
 };
 
-static const struct of_dev_auxdata * __init of_guacamole_spmi_auxdata(void)
+static const struct guacamole_legacy_device guacamole_legacy_devices[] __initconst = {
+	{
+		.path = "/soc/spmi@c440000",
+		.match = OF_DEV_AUXDATA("qcom,spmi-pmic-arb", 0xc440000,
+					"c440000.qcom,spmi", NULL),
+	},
+	{
+		.path = "/soc/display-subsystem@ae00000",
+		.match = OF_DEV_AUXDATA("qcom,sm8150-mdss", 0xae00000,
+					"ae00000.qcom,mdss_mdp", NULL),
+	},
+};
+
+static const struct of_dev_auxdata * __init of_guacamole_auxdata(void)
 {
-	struct device_node *spmi __free(device_node) = NULL;
+	static struct of_dev_auxdata matches[ARRAY_SIZE(guacamole_legacy_devices) + 1]
+		__initdata;
+	unsigned int i, count = 0;
 	struct resource res;
 
 	if (!of_machine_is_compatible("oneplus,guacamole"))
 		return NULL;
 
-	spmi = of_find_node_by_path("/soc/spmi@c440000");
-	if (!spmi || of_address_to_resource(spmi, 0, &res) ||
-	    res.start != guacamole_spmi_auxdata[0].phys_addr)
-		return NULL;
+	for (i = 0; i < ARRAY_SIZE(guacamole_legacy_devices); i++) {
+		const struct of_dev_auxdata *match = &guacamole_legacy_devices[i].match;
+		struct device_node *node __free(device_node) =
+			of_find_node_by_path(guacamole_legacy_devices[i].path);
 
-	return guacamole_spmi_auxdata;
+		if (!node || !of_device_is_compatible(node, match->compatible) ||
+		    of_address_to_resource(node, 0, &res) ||
+		    res.start != match->phys_addr)
+			continue;
+
+		matches[count++] = *match;
+	}
+
+	return count ? matches : NULL;
 }
 
 static int __init of_platform_default_populate_init(void)
@@ -618,7 +640,7 @@ static int __init of_platform_default_populate_init(void)
 		}
 
 		/* Populate everything else. */
-		of_platform_default_populate(NULL, of_guacamole_spmi_auxdata(),
+		of_platform_default_populate(NULL, of_guacamole_auxdata(),
 					     NULL);
 	}
 

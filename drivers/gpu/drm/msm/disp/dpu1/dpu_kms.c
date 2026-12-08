@@ -1399,6 +1399,15 @@ static int dpu_kms_init(struct drm_device *ddev)
 	}
 	dpu_kms->dev = ddev;
 
+	if (of_machine_is_compatible("oneplus,guacamole") &&
+	    dev->parent &&
+	    of_device_is_compatible(dev->parent->of_node, "qcom,sm8150-mdss") &&
+	    !strcmp(dev_name(dev->parent), "ae00000.qcom,mdss_mdp")) {
+		ret = drm_dev_set_primary_sysfs_parent(ddev, dev->parent);
+		if (ret)
+			return ret;
+	}
+
 	pm_runtime_enable(&pdev->dev);
 	dpu_kms->rpm_enabled = true;
 

@@ -80,6 +80,7 @@ struct drm_minor {
 	int index;			/* Minor device number */
 	int type;                       /* Control or render or accel */
 	struct device *kdev;		/* Linux device */
+	struct device *sysfs_parent;	/* Optional primary device parent reference */
 	struct drm_device *dev;
 
 	struct dentry *debugfs_symlink;
