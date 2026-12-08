@@ -36,6 +36,13 @@ properties:
   reg:
     maxItems: 1
 
+  power-supplies:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Provider of the battery power supply used to limit PM8150L flash and
+      torch current. The supply reports presence, open-circuit voltage,
+      internal resistance and signed battery current.
+
 patternProperties:
   "^led-[0-3]$":
     type: object
@@ -86,6 +93,17 @@ patternProperties:
 required:
   - compatible
   - reg
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: qcom,pm8150l-flash-led
+    then:
+      properties:
+        power-supplies: false
 
 additionalProperties: false
 
