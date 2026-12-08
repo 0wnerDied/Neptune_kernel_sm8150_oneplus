@@ -1176,11 +1176,17 @@ static int dpu_plane_atomic_check(struct drm_plane *plane,
 		drm_atomic_get_plane_state(state, plane);
 	struct drm_plane_state *old_plane_state =
 		drm_atomic_get_old_plane_state(state, plane);
+	const struct dpu_plane_state *pstate;
 	int ret = 0;
 	struct drm_crtc_state *crtc_state = NULL;
 
 	if (IS_ERR(plane_state))
 		return PTR_ERR(plane_state);
+
+	pstate = to_dpu_plane_state(plane_state);
+	if (plane_state->fb &&
+	    pstate->protected_scanout != msm_framebuffer_is_protected(plane_state->fb))
+		return -EACCES;
 
 	if (plane_state->crtc)
 		crtc_state = drm_atomic_get_new_crtc_state(state,
@@ -1553,6 +1559,7 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
 	pdpu->is_rt_pipe = is_rt_pipe;
 
 	dpu_format_populate_addrs(new_state->fb, &pstate->layout);
+	pstate->layout.protected_scanout = pstate->protected_scanout;
 
 	DPU_DEBUG_PLANE(pdpu, "FB[%u] " DRM_RECT_FP_FMT "->crtc%u " DRM_RECT_FMT
 			", %p4cc ubwc %d\n", fb->base.id, DRM_RECT_FP_ARG(&state->src),
@@ -1799,11 +1806,16 @@ static int dpu_plane_atomic_set_property(struct drm_plane *plane,
 					 struct drm_plane_state *state,
 					 struct drm_property *property, u64 val)
 {
-	if (property != _dpu_plane_get_kms(plane)->plane_cust ||
-	    val > DPU_PLANE_CUSTOM_AOD)
+	struct dpu_kms *kms = _dpu_plane_get_kms(plane);
+	struct dpu_plane_state *pstate = to_dpu_plane_state(state);
+
+	if (property == kms->fb_translation_mode && val <= 1)
+		pstate->protected_scanout = val;
+	else if (property == kms->plane_cust && val <= DPU_PLANE_CUSTOM_AOD)
+		pstate->custom_role = val;
+	else
 		return -EINVAL;
 
-	to_dpu_plane_state(state)->custom_role = val;
 	return 0;
 }
 
@@ -1811,10 +1823,16 @@ static int dpu_plane_atomic_get_property(struct drm_plane *plane,
 					 const struct drm_plane_state *state,
 					 struct drm_property *property, u64 *val)
 {
-	if (property != _dpu_plane_get_kms(plane)->plane_cust)
+	struct dpu_kms *kms = _dpu_plane_get_kms(plane);
+	const struct dpu_plane_state *pstate = to_dpu_plane_state(state);
+
+	if (property == kms->fb_translation_mode)
+		*val = pstate->protected_scanout;
+	else if (property == kms->plane_cust)
+		*val = pstate->custom_role;
+	else
 		return -EINVAL;
 
-	*val = to_dpu_plane_state(state)->custom_role;
 	return 0;
 }
 
@@ -1896,6 +1914,8 @@ static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 	if (kms->plane_cust)
 		drm_object_attach_property(&plane->base, kms->plane_cust,
 					   DPU_PLANE_CUSTOM_NONE);
+	if (kms->fb_translation_mode)
+		drm_object_attach_property(&plane->base, kms->fb_translation_mode, 0);
 
 	DPU_DEBUG("%s created for pipe:%u id:%u\n", plane->name,
 					pipe, plane->base.id);

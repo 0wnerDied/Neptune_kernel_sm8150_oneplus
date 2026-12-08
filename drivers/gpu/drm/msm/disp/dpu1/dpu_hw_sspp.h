@@ -316,6 +316,7 @@ struct dpu_hw_sspp {
 	const struct dpu_sspp_cfg *cap;
 
 	const struct dpu_mdss_version *mdss_ver;
+	u32 protected_mask;
 
 	/* Ops */
 	struct dpu_hw_sspp_ops ops;

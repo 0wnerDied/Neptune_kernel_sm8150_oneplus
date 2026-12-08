@@ -5,12 +5,14 @@
  */
 
 #include <linux/dma-buf.h>
+#include <linux/dma-buf/qcom_secure_buffer.h>
 
 #include <drm/drm_drv.h>
 #include <drm/drm_prime.h>
 
 #include "msm_drv.h"
 #include "msm_gem.h"
+#include "msm_kms.h"
 
 struct sg_table *msm_gem_prime_get_sg_table(struct drm_gem_object *obj)
 {
@@ -65,6 +67,16 @@ static const struct dma_buf_ops msm_gem_prime_dmabuf_ops =  {
 struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
 					    struct dma_buf *buf)
 {
+	struct msm_drm_private *priv = dev->dev_private;
+
+	if (qcom_secure_buffer_owned(buf, QCOM_SECURE_BUFFER_PIXEL)) {
+		if (!priv->kms || !priv->kms->protected_scanout)
+			return ERR_PTR(-EACCES);
+
+		return drm_gem_prime_import_dev(dev, buf,
+					       priv->kms->protected_scanout);
+	}
+
 	if (buf->ops == &msm_gem_prime_dmabuf_ops) {
 		struct drm_gem_object *obj = buf->priv;
 		if (obj->dev == dev) {
