@@ -10,8 +10,8 @@ config VIDEO_QCOM_GUACAMOLE_POPUP
 	tristate "OnePlus 7 Pro pop-up camera motor"
 	depends on OF && GPIOLIB && IIO && PINCTRL && PWM
 	help
-	  Prepare the front camera motor in standby and read the two Hall
-	  sensors that report the position of the mechanism.
+	  Control the front camera motor and use two Hall sensors to
+	  confirm endpoints after the factory calibration is loaded.
 
 	  To compile this driver as a module, choose M here. The module
 	  will be called guacamole-camera-popup.
