@@ -382,7 +382,7 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 			   struct camx_ife_config *config)
 {
 	bool raw = ife->out.res_type == CAM_ISP_IFE_OUT_RES_RAW_DUMP;
-	bool processed = !raw && camss_camx_ife_rdi(ife->out.res_type) < 0;
+	bool processed = !raw && (ife->paths & BIT(VFE_LINE_PIX));
 	struct camx_ife_camif camif = {
 		.crop_width = ife->out.width - 1,
 		.crop_height = ife->out.height - 1,

@@ -36,8 +36,10 @@
 								  VFE_ISP_FLUSH_HALT_ALTERNATE))
 
 struct vfe_line;
+struct vfe_device;
 
 void vfe_175_raw_flush_halt(struct vfe_line *line, bool enable);
 void vfe_175_sof_irq(struct vfe_line *line, bool enable);
+void vfe_175_reg_update_paths(struct vfe_device *vfe, unsigned long paths);
 
 #endif

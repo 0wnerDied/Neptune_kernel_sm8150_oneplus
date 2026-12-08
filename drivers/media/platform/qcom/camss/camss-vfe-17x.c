@@ -479,9 +479,12 @@ static u32 vfe_reg_update_mask(struct vfe_device *vfe, enum vfe_line_id line_id)
 	return REG_UPDATE_RDI(line_id);
 }
 
-static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
+void vfe_175_reg_update_paths(struct vfe_device *vfe, unsigned long paths)
 {
-	vfe->reg_update |= vfe_reg_update_mask(vfe, line_id);
+	unsigned int i;
+
+	for_each_set_bit(i, &paths, VFE_LINE_NUM_MAX)
+		vfe->reg_update |= vfe_reg_update_mask(vfe, i);
 
 	/* Enforce ordering between previous reg writes and reg update */
 	wmb();
@@ -490,6 +493,11 @@ static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 
 	/* Enforce ordering between reg update and subsequent reg writes */
 	wmb();
+}
+
+static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
+{
+	vfe_175_reg_update_paths(vfe, BIT(line_id));
 }
 
 static inline void vfe_reg_update_clear(struct vfe_device *vfe,

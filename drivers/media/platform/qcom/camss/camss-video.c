@@ -126,7 +126,7 @@ static int video_queue_setup(struct vb2_queue *q,
 						&video->active_fmt.fmt.pix_mp;
 	unsigned int i;
 
-	if (media_pad_pipeline(&video->pad) == &video->pipe)
+	if (video->camx_reserved || media_pad_pipeline(&video->pad) == &video->pipe)
 		return -EBUSY;
 
 	if (*num_planes) {
@@ -239,7 +239,7 @@ static int video_prepare_streaming(struct vb2_queue *q)
 	struct video_device *vdev = &video->vdev;
 	int ret;
 
-	if (media_pad_pipeline(&video->pad) == &video->pipe)
+	if (video->camx_reserved || media_pad_pipeline(&video->pad) == &video->pipe)
 		return -EBUSY;
 
 	ret = v4l2_pipeline_pm_get(&vdev->entity);
@@ -556,7 +556,7 @@ static int video_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	int ret;
 
 	guard(mutex)(&video->q_lock);
-	if (vb2_is_busy(&video->vb2_q) ||
+	if (vb2_is_busy(&video->vb2_q) || video->camx_reserved ||
 	    media_pad_pipeline(&video->pad) == &video->pipe)
 		return -EBUSY;
 

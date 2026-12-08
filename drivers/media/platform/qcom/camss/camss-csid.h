@@ -77,6 +77,7 @@ struct csid_phy_config {
 struct csid_rdi_filter {
 	u8 vc;
 	u8 dt;
+	u8 dt_id;
 };
 
 struct csid_device;
@@ -172,6 +173,7 @@ struct csid_device {
 	bool tpg_linked;
 	struct csid_phy_config phy;
 	struct csid_rdi_filter rdi_filter[MSM_CSID_IPP];
+	unsigned long camx_paths;
 	struct v4l2_mbus_framefmt fmt[MSM_CSID_PADS_NUM];
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *testgen_mode;

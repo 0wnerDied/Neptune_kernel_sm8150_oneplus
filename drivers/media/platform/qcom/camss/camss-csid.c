@@ -1298,9 +1298,12 @@ static int csid_link_setup(struct media_entity *entity,
 		u32 channel = BIT(local->index - MSM_CSID_PAD_FIRST_SRC);
 
 		if (flags & MEDIA_LNK_FL_ENABLED) {
-			/* shortcut: one link with IPP until per-stream start/stop */
+			u32 channels = csid->phy.en_vc | channel;
+
+			/* CamX starts and stops its CSI-2 paths as a group. */
 			if (csid->res->has_ipp && csid->phy.en_vc &&
-			    ((csid->phy.en_vc | channel) & BIT(MSM_CSID_IPP)))
+			    (channels & BIT(MSM_CSID_IPP)) &&
+			    (channels & ~csid->camx_paths))
 				return -EBUSY;
 
 			csid->phy.en_vc |= channel;

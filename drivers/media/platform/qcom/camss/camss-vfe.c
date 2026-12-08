@@ -23,6 +23,7 @@
 #include <media/v4l2-subdev.h>
 
 #include "camss-vfe.h"
+#include "camss-vfe-17x.h"
 #include "camss.h"
 
 #define MSM_VFE_NAME "msm_vfe"
@@ -467,8 +468,8 @@ static void camss_buffer_done(struct camss_buffer *buf, enum vb2_buffer_state st
 		vb2_buffer_done(&buf->vb.vb2_buf, state);
 }
 
-static void vfe_update_buffer_v2(struct vfe_device *vfe, struct vfe_line *line,
-				 const struct camss_buffer *buf)
+static void vfe_program_buffer_v2(struct vfe_device *vfe, struct vfe_line *line,
+				  const struct camss_buffer *buf)
 {
 	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
 	const struct vfe_output *output = &line->output;
@@ -485,7 +486,13 @@ static void vfe_update_buffer_v2(struct vfe_device *vfe, struct vfe_line *line,
 		ops->vfe_select_wms(vfe, line, mask, buf->stats_mask);
 	for_each_set_bit(i, &mask, count)
 		ops->vfe_wm_update(vfe, output->wm_idx[i], addresses[i], line);
-	ops->reg_update(vfe, line->id);
+}
+
+static void vfe_update_buffer_v2(struct vfe_device *vfe, struct vfe_line *line,
+				 const struct camss_buffer *buf)
+{
+	vfe_program_buffer_v2(vfe, line, buf);
+	vfe->res->hw_ops->reg_update(vfe, line->id);
 }
 
 /*
@@ -614,6 +621,22 @@ int vfe_enable_output_v2(struct vfe_line *line)
 	return 0;
 }
 
+static bool vfe_queue_buffer_locked(struct vfe_device *vfe, struct vfe_line *line,
+				    struct camss_buffer *buf)
+{
+	struct vfe_output *output = &line->output;
+
+	if (output->state == VFE_OUTPUT_ON &&
+	    output->gen2.active_num < 2) {
+		output->buf[output->gen2.active_num++] = buf;
+		vfe_program_buffer_v2(vfe, line, buf);
+		return true;
+	}
+	vfe_buf_add_pending(output, buf);
+
+	return false;
+}
+
 /*
  * vfe_queue_buffer_v2 - Add empty buffer
  * @vid: Video device structure
@@ -624,29 +647,30 @@ int vfe_enable_output_v2(struct vfe_line *line)
  *
  * Return 0 on success or a negative error code otherwise
  */
-int vfe_queue_buffer_v2(struct camss_video *vid,
-			struct camss_buffer *buf)
+int vfe_queue_buffer_v2(struct camss_video *vid, struct camss_buffer *buf)
 {
 	struct vfe_line *line = container_of(vid, struct vfe_line, video_out);
 	struct vfe_device *vfe = to_vfe(line);
-	struct vfe_output *output;
-	unsigned long flags;
 
-	output = &line->output;
-
-	spin_lock_irqsave(&vfe->output_lock, flags);
-
-	if (output->state == VFE_OUTPUT_ON &&
-	    output->gen2.active_num < 2) {
-		output->buf[output->gen2.active_num++] = buf;
-		vfe_update_buffer_v2(vfe, line, buf);
-	} else {
-		vfe_buf_add_pending(output, buf);
-	}
-
-	spin_unlock_irqrestore(&vfe->output_lock, flags);
+	guard(spinlock_irqsave)(&vfe->output_lock);
+	if (vfe_queue_buffer_locked(vfe, line, buf))
+		vfe->res->hw_ops->reg_update(vfe, line->id);
 
 	return 0;
+}
+
+void vfe_queue_camx_frame(struct vfe_device *vfe,
+			 struct camss_buffer * const buffers[VFE_LINE_NUM_MAX], unsigned long paths)
+{
+	unsigned long update = 0;
+	unsigned int i;
+
+	guard(spinlock_irqsave)(&vfe->output_lock);
+	for_each_set_bit(i, &paths, VFE_LINE_NUM_MAX)
+		if (vfe_queue_buffer_locked(vfe, &vfe->line[i], buffers[i]))
+			update |= BIT(i);
+	if (update)
+		vfe_175_reg_update_paths(vfe, update);
 }
 
 /*
@@ -1679,7 +1703,7 @@ static int vfe_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_s
 {
 	struct vfe_line *line = v4l2_get_subdevdata(sd);
 
-	if (!vfe_line_is_camif_raw(line))
+	if (!to_vfe(line)->res->camif_wm)
 		return camss_vfe_set_format(sd, sd_state, fmt);
 	return camss_set_user_pad_format(sd, sd_state, fmt, camss_vfe_set_format);
 }

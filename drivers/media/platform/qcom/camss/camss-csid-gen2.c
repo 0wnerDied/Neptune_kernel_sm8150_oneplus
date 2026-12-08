@@ -310,6 +310,7 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 
 		dt = filter->dt;
 		vc = filter->vc;
+		dt_id = filter->dt_id;
 	}
 
 	val = 1 << RDI_CFG0_BYTE_CNTR_EN;
