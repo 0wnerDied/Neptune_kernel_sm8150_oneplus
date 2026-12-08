@@ -22654,6 +22654,7 @@ M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
 F:	drivers/media/platform/qcom/cam-req-mgr-mem.*
 F:	drivers/media/platform/qcom/camss/camss-camx*
+F:	include/media/i2c/imx471.h
 F:	include/media/i2c/imx586.h
 F:	include/media/i2c/s5k3m5.h
 F:	include/uapi/linux/qcom-cam-req-mgr.h

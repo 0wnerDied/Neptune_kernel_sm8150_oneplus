@@ -17,6 +17,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/unaligned.h>
+#include <media/i2c/imx471.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-subdev.h>
@@ -174,6 +175,9 @@ struct imx471 {
 	struct device *dev;
 	struct regmap *regmap;
 	const struct imx471_mode *mode;
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	bool camx_owned;
+#endif
 };
 
 static const struct cci_reg_sequence imx471_global_regs[] = {
@@ -384,6 +388,11 @@ static int imx471_set_ctrl(struct v4l2_ctrl *ctrl)
 			v4l2_subdev_state_get_format(state, 0);
 	int ret;
 
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (sensor->camx_owned)
+		return -EBUSY;
+#endif
+
 	if (ctrl->id == V4L2_CID_VBLANK) {
 		s64 exposure_max = format->height + ctrl->val -
 				   IMX471_EXPOSURE_MARGIN;
@@ -500,6 +509,11 @@ static int imx471_set_pad_format(struct v4l2_subdev *sd,
 	struct imx471 *sensor = to_imx471(sd);
 	const struct imx471_mode *mode = sensor->mode;
 	int h_blank, ret;
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (sensor->camx_owned && fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EBUSY;
+#endif
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
 	    media_entity_is_streaming(&sensor->sd.entity))
@@ -715,6 +729,41 @@ static int imx471_power_on(struct device *dev)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX) && IS_BUILTIN(CONFIG_VIDEO_IMX471)
+int imx471_camx_acquire(struct v4l2_subdev *sd)
+{
+	struct imx471 *sensor = to_imx471(sd);
+	int ret;
+
+	guard(mutex)(sd->state_lock);
+	if (sensor->camx_owned || v4l2_subdev_is_streaming(sd))
+		return -EBUSY;
+
+	ret = pm_runtime_resume_and_get(sd->dev);
+	if (!ret)
+		sensor->camx_owned = true;
+
+	return ret;
+}
+
+void imx471_camx_release(struct v4l2_subdev *sd)
+{
+	struct imx471 *sensor = to_imx471(sd);
+
+	guard(mutex)(sd->state_lock);
+	sensor->camx_owned = false;
+	pm_runtime_put(sd->dev);
+}
+
+int imx471_camx_identify(struct v4l2_subdev *sd, u32 reg, u32 expected)
+{
+	if (reg != CCI_REG_ADDR(IMX471_REG_CHIP_ID) || expected != IMX471_CHIP_ID)
+		return -ENODEV;
+
+	return imx471_identify_module(to_imx471(sd));
+}
+#endif
+
 static int imx471_enable_stream(struct v4l2_subdev *sd,
 				struct v4l2_subdev_state *state,
 				u32 pad, u64 streams_mask)
@@ -722,6 +771,11 @@ static int imx471_enable_stream(struct v4l2_subdev *sd,
 	struct imx471 *sensor = to_imx471(sd);
 	const struct imx471_mode *mode = sensor->mode;
 	int ret;
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (sensor->camx_owned)
+		return -EBUSY;
+#endif
 
 	ret = pm_runtime_resume_and_get(sensor->dev);
 	if (ret)
