@@ -549,6 +549,10 @@
 	regulator-min-microvolt = <3008000>;
 };
 
+&vreg_l2f_1p2 {
+	regulator-min-microvolt = <1000000>;
+};
+
 &wifi {
 	compatible = "qcom,sm8150-icnss", "qcom,icnss";
 
