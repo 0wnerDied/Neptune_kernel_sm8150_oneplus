@@ -7,7 +7,7 @@
 
 #include <sound/soc.h>
 
-#if IS_ENABLED(CONFIG_SND_SOC_QCOM_OFFLOAD_UTILS)
+#if IS_REACHABLE(CONFIG_SND_SOC_QCOM_OFFLOAD_UTILS)
 int qcom_snd_usb_offload_jack_setup(struct snd_soc_pcm_runtime *rtd,
 				    struct snd_soc_jack *jack, bool *jack_setup);
 
@@ -26,5 +26,5 @@ static inline int qcom_snd_usb_offload_jack_remove(struct snd_soc_pcm_runtime *r
 {
 	return -ENODEV;
 }
-#endif /* IS_ENABLED(CONFIG_SND_SOC_QCOM_OFFLOAD_UTILS) */
+#endif /* IS_REACHABLE(CONFIG_SND_SOC_QCOM_OFFLOAD_UTILS) */
 #endif /* __QCOM_SND_USB_OFFLOAD_UTILS_H__ */

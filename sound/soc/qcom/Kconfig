@@ -99,6 +99,17 @@ config SND_SOC_QDSP6_ASM_DAI
 	select SND_SOC_COMPRESS
 	tristate
 
+config SND_SOC_QDSP6_NOIRQ_PCM
+	bool "Qualcomm QDSP6 shared-buffer PCM support"
+	depends on SND_SOC_QDSP6_ASM=y && SND_SOC_QDSP6_ASM_DAI=y
+	depends on DMABUF_HEAPS_SYSTEM && SND_DYNAMIC_MINORS
+	select SND_HWDEP
+	help
+	  Support the OnePlus SM8150 Android PCM interface where the DSP reads
+	  or writes a shared ring and publishes the position without period
+	  interrupts. It provides the legacy PCM ring file descriptor via
+	  the Android hardware-dependent audio device.
+
 config SND_SOC_QDSP6_APM_DAI
 	tristate
 	select SND_SOC_COMPRESS
@@ -123,7 +134,7 @@ config SND_SOC_QCOM_OFFLOAD_UTILS
 
 config SND_SOC_QDSP6_USB
     tristate "SoC ALSA USB offloading backing for QDSP6"
-    depends on SND_SOC_USB
+    depends on SND_SOC_USB && SND_SOC_QDSP6_AFE
     select AUXILIARY_BUS
     select SND_SOC_QCOM_OFFLOAD_UTILS
 
@@ -138,6 +149,7 @@ config SND_SOC_QDSP6
 	tristate "SoC ALSA audio driver for QDSP6"
 	depends on QCOM_APR
 	depends on COMMON_CLK
+	select DMA_SHARED_BUFFER
 	select SND_SOC_QDSP6_COMMON
 	select SND_SOC_QDSP6_CORE
 	select SND_SOC_QDSP6_AFE
@@ -156,6 +168,43 @@ config SND_SOC_QDSP6
 	 audio drivers. This includes q6asm, q6adm,
 	 q6afe interfaces to DSP using apr.
 
+config SND_SOC_QDSP6_ANDROID_CAL
+	bool "Legacy Android audio calibration loader on SM8150"
+	depends on SND_SOC_QDSP6=y
+	help
+	  Support the Qualcomm Android audio calibration loader on OnePlus 7 Pro.
+	  The device accepts legacy allocation and topology records and routes
+	  them to the native QDSP6 services and persistent audio DMA supplier.
+	  Enable this when the board runs the stock Qualcomm audio loader.
+
+config SND_SOC_QDSP6_VOICE
+	bool "Modem call audio on Qualcomm QDSP6"
+	depends on SND_SOC_QDSP6=y
+	help
+	  Expose the OnePlus SM8150 hostless voice PCMs and connect them to
+	  the integrated modem with the ADSP voice services.
+
+	  The driver supports incoming and outgoing circuit-switched
+	  and IMS modem calls on the stock Android audio card.
+
+config SND_SOC_QDSP6_LSM
+	bool "Qualcomm QDSP6 Listen capture on the OnePlus 7 Pro"
+	depends on SND_SOC_QDSP6_ANDROID_CAL && SND_DYNAMIC_MINORS && SLIMBUS=y
+	help
+	  Expose the Listen capture sessions used by the Android SoundTrigger
+	  HAL to run sound models and capture keyword audio on the ADSP.
+	  The driver uses the legacy PCM interface for model parameters and
+	  routes microphone data through the SlimBus and Listen services.
+
+config SND_SOC_QDSP6_ELLIPTIC
+	bool "Elliptic ultrasound on the OnePlus 7 Pro"
+	depends on SND_SOC_QDSP6_ANDROID_CAL && INPUT_EVDEV=y && PROC_FS
+	help
+	  Support the OnePlus 7 Pro ultrasound firmware on the Qualcomm DSP.
+	  Expose the mixer controls, capture buffers and proximity input used
+	  by the OnePlus SM8150 audio and sensors HALs. Keep the interfaces available
+	  while the DSP restarts.
+
 config SND_SOC_MSM8996
 	tristate "SoC Machine driver for MSM8996 and APQ8096 boards"
 	depends on QCOM_APR
@@ -168,25 +217,26 @@ config SND_SOC_MSM8996
 	  Say Y if you want to use audio device on this SoCs
 
 config SND_SOC_SDM845
-	tristate "SoC Machine driver for SDM845 boards"
+	tristate "ASoC machine driver for SDM845 boards and OnePlus 7 Pro"
 	depends on QCOM_APR && I2C && SOUNDWIRE
 	depends on COMMON_CLK
+	select SND_PROC_CARD_STATE if SND_PROC_FS && SND=y
 	select SND_SOC_QDSP6
 	select SND_SOC_QCOM_COMMON
 	select SND_SOC_QCOM_SDW
+	select SND_SOC_HDMI_CODEC
 	select SND_SOC_RT5663
 	select SND_SOC_MAX98927
 	imply SND_SOC_CROS_EC_CODEC
 	help
-	  To add support for audio on Qualcomm Technologies Inc.
-	  SDM845 SoC-based systems.
-	  Say Y if you want to use audio device on this SoCs.
+	  Enable audio on Qualcomm SDM845 boards and the OnePlus 7 Pro
+	  with its SM8150 audio DSP and SlimBus codecs.
+	  Say Y to build this driver into the kernel.
 
 config SND_SOC_SM8250
 	tristate "SoC Machine driver for SM8250 boards"
 	depends on QCOM_APR && SOUNDWIRE
 	depends on COMMON_CLK
-	depends on SND_SOC_QCOM_OFFLOAD_UTILS || !SND_SOC_QCOM_OFFLOAD_UTILS
 	select SND_SOC_QDSP6
 	select SND_SOC_QCOM_COMMON
 	select SND_SOC_QCOM_SDW

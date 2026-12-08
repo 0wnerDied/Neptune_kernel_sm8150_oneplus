@@ -7,7 +7,7 @@
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <sound/soc.h>
 
-#define LPASS_MAX_PORT			(LPI_MI2S_TX_6 + 1)
+#define LPASS_MAX_PORT			(SLIMBUS_8_TX + 1)
 
 struct qcom_snd_tdm_slot_cfg {
 	unsigned int tx_mask;
@@ -29,5 +29,13 @@ int qcom_snd_wcd_jack_setup(struct snd_soc_pcm_runtime *rtd,
 int qcom_snd_dp_jack_setup(struct snd_soc_pcm_runtime *rtd,
 			   struct snd_soc_jack *dp_jack, int id);
 
+#if IS_REACHABLE(CONFIG_SND_SOC_SDM845)
+bool sdm845_oneplus_receiver_powered(struct snd_soc_card *card);
+#else
+static inline bool sdm845_oneplus_receiver_powered(struct snd_soc_card *card)
+{
+	return false;
+}
+#endif
 
 #endif
