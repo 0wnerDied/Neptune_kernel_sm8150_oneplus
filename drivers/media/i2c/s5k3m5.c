@@ -13,6 +13,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/string.h>
 #include <linux/units.h>
+#include <media/i2c/s5k3m5.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -163,6 +164,9 @@ struct s5k3m5 {
 	const struct s5k3m5_mode *mode;
 	const struct s5k3m5_profile *profile;
 	const struct firmware *init_firmware;
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	bool camx_owned;
+#endif
 };
 
 static const struct cci_reg_sequence burst_array_setting[] = {
@@ -855,6 +859,11 @@ static int s5k3m5_set_ctrl(struct v4l2_ctrl *ctrl)
 	s64 exposure_max;
 	int ret;
 
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (s5k3m5->camx_owned)
+		return -EBUSY;
+#endif
+
 	/* Propagate change of current control to all related controls */
 	switch (ctrl->id) {
 	case V4L2_CID_HFLIP:
@@ -1097,6 +1106,11 @@ static int s5k3m5_enable_streams(struct v4l2_subdev *sd,
 	const struct s5k3m5_reg_list *reg_list = &s5k3m5->mode->reg_list;
 	int ret;
 
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (s5k3m5->camx_owned)
+		return -EBUSY;
+#endif
+
 	if (s5k3m5->profile == &s5k3m5_guacamole_profile &&
 	    !s5k3m5->init_firmware) {
 		ret = s5k3m5_load_firmware(s5k3m5);
@@ -1181,6 +1195,11 @@ static int s5k3m5_set_pad_format(struct v4l2_subdev *sd,
 	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
 	s64 hblank, vblank, exposure_max;
 	const struct s5k3m5_mode *mode;
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (s5k3m5->camx_owned && fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EBUSY;
+#endif
 
 	mode = v4l2_find_nearest_size(s5k3m5->profile->modes,
 				      s5k3m5->profile->num_modes,
@@ -1343,6 +1362,41 @@ static int s5k3m5_identify_sensor(struct s5k3m5 *s5k3m5)
 
 	return 0;
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX) && IS_BUILTIN(CONFIG_VIDEO_S5K3M5)
+int s5k3m5_camx_acquire(struct v4l2_subdev *sd)
+{
+	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
+	int ret;
+
+	guard(mutex)(sd->state_lock);
+	if (s5k3m5->camx_owned || v4l2_subdev_is_streaming(sd))
+		return -EBUSY;
+
+	ret = pm_runtime_resume_and_get(sd->dev);
+	if (!ret)
+		s5k3m5->camx_owned = true;
+
+	return ret;
+}
+
+void s5k3m5_camx_release(struct v4l2_subdev *sd)
+{
+	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
+
+	guard(mutex)(sd->state_lock);
+	s5k3m5->camx_owned = false;
+	pm_runtime_put_autosuspend(sd->dev);
+}
+
+int s5k3m5_camx_identify(struct v4l2_subdev *sd, u32 reg, u32 expected)
+{
+	if (reg != CCI_REG_ADDR(S5K3M5_REG_CHIP_ID) || expected != S5K3M5_CHIP_ID)
+		return -ENODEV;
+
+	return s5k3m5_identify_sensor(to_s5k3m5(sd));
+}
+#endif
 
 static int s5k3m5_check_hwcfg(struct s5k3m5 *s5k3m5)
 {

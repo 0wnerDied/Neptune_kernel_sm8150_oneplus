@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Qualcomm SM8150 CamX request manager ABI. */
 
+#include <linux/bitfield.h>
 #include <linux/compat.h>
 #include <linux/iommu.h>
 #include <linux/module.h>
+#include <linux/pid.h>
 #include <linux/random.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -16,42 +18,54 @@
 #include <uapi/linux/qcom-cam-req-mgr.h>
 
 #include "../cam-req-mgr-mem.h"
-#include "camss-camx.h"
 #include "camss.h"
+#include "camss-camx-priv.h"
 
 #define CAM_CRM_MAX_EVENTS	30
-#define CAM_CRM_MAX_SESSIONS	128
-#define CAM_CRM_SESSION_SLOT	GENMASK(7, 0)
-#define CAM_CRM_SESSION_TYPE	(2U << 8)
-#define CAM_CRM_SESSION_RANDOM	16
+#define CAM_CRM_MAX_HANDLES	128
+#define CAM_CRM_HANDLE_SLOT	GENMASK(7, 0)
+#define CAM_CRM_HANDLE_TYPE	GENMASK(11, 8)
+#define CAM_CRM_HANDLE_RANDOM	16
 
-struct camss_camx_file {
-	struct v4l2_fh fh;
-	struct cam_crm_memory *mem;
-	struct xarray sessions;
-	u32 next_slot;
-};
+s32 camss_camx_handle_alloc(struct camss_camx_file *ctx,
+			    enum camss_camx_handle_type type)
+{
+	u32 handle = FIELD_PREP(CAM_CRM_HANDLE_TYPE, type) |
+		     (u32)get_random_u8() << CAM_CRM_HANDLE_RANDOM;
+	u32 slot;
+	int ret;
 
-struct camss_camx {
-	struct media_device media;
-	struct v4l2_device v4l2;
-	struct video_device *video;
-	struct camss_camx_cpas cpas;
-	struct camss_camx_ife ife;
-	/* Serialize open, ioctl and detachment of the native DMA device. */
-	struct mutex lock;
-	struct camss_camx_file *owner;
-	bool online;
-};
+	ret = xa_alloc_cyclic(&ctx->handles, &slot, xa_mk_value(handle),
+			      XA_LIMIT(0, CAM_CRM_MAX_HANDLES - 1),
+			      &ctx->next_slot, GFP_KERNEL_ACCOUNT);
+	if (ret < 0)
+		return ret == -EBUSY ? -ENOSPC : ret;
 
-static int camss_camx_session(struct camss_camx_file *ctx,
+	return handle | slot;
+}
+
+bool camss_camx_handle_is_live(struct camss_camx_file *ctx, s32 handle,
+			       enum camss_camx_handle_type type)
+{
+	u32 slot = handle & CAM_CRM_HANDLE_SLOT;
+	u32 value = (u32)handle & ~CAM_CRM_HANDLE_SLOT;
+
+	return FIELD_GET(CAM_CRM_HANDLE_TYPE, value) == type &&
+	       xa_load(&ctx->handles, slot) == xa_mk_value(value);
+}
+
+void camss_camx_handle_drop(struct camss_camx_file *ctx, s32 handle)
+{
+	xa_erase(&ctx->handles, handle & CAM_CRM_HANDLE_SLOT);
+}
+
+static int camss_camx_session(struct camss_camx *camx,
+			      struct camss_camx_file *ctx,
 			      const struct cam_control *ctl)
 {
 	void __user *arg = u64_to_user_ptr(ctl->handle);
 	struct cam_req_mgr_session_info info;
-	u32 handle;
-	u32 slot;
-	int ret;
+	s32 handle;
 
 	if (ctl->size != sizeof(info))
 		return -EINVAL;
@@ -59,26 +73,22 @@ static int camss_camx_session(struct camss_camx_file *ctx,
 		return -EFAULT;
 
 	if (ctl->op_code == CAM_REQ_MGR_DESTROY_SESSION) {
-		slot = info.session_hdl & CAM_CRM_SESSION_SLOT;
-		handle = (u32)info.session_hdl & ~CAM_CRM_SESSION_SLOT;
-		if (xa_load(&ctx->sessions, slot) != xa_mk_value(handle))
+		if (!camss_camx_handle_is_live(ctx, info.session_hdl, CAMX_SESSION_HANDLE))
 			return -ENOENT;
-		xa_erase(&ctx->sessions, slot);
+		if (camss_camx_sensor_session_busy(camx, info.session_hdl))
+			return -EBUSY;
+		camss_camx_handle_drop(ctx, info.session_hdl);
 		return 0;
 	}
 
-	handle = (u32)get_random_u8() << CAM_CRM_SESSION_RANDOM |
-		 CAM_CRM_SESSION_TYPE;
-	ret = xa_alloc_cyclic(&ctx->sessions, &slot, xa_mk_value(handle),
-			      XA_LIMIT(0, CAM_CRM_MAX_SESSIONS - 1),
-			      &ctx->next_slot, GFP_KERNEL_ACCOUNT);
-	if (ret < 0)
-		return ret == -EBUSY ? -ENOSPC : ret;
+	handle = camss_camx_handle_alloc(ctx, CAMX_SESSION_HANDLE);
+	if (handle < 0)
+		return handle;
 
-	info.session_hdl = handle | slot;
+	info.session_hdl = handle;
 	info.reserved = 0;
 	if (copy_to_user(arg, &info, sizeof(info))) {
-		xa_erase(&ctx->sessions, slot);
+		camss_camx_handle_drop(ctx, handle);
 		return -EFAULT;
 	}
 
@@ -121,7 +131,9 @@ static int camss_camx_open(struct file *file)
 		goto unlock;
 	}
 
-	xa_init_flags(&ctx->sessions, XA_FLAGS_ALLOC);
+	xa_init_flags(&ctx->handles, XA_FLAGS_ALLOC);
+	ctx->tgid = get_task_pid(current, PIDTYPE_TGID);
+	ctx->generation = ++camx->generation;
 	v4l2_fh_init(&ctx->fh, video);
 	v4l2_fh_add(&ctx->fh, file);
 	camx->owner = ctx;
@@ -139,12 +151,14 @@ static int camss_camx_release(struct file *file)
 	struct camss_camx_file *ctx = container_of(fh, typeof(*ctx), fh);
 
 	mutex_lock(&camx->lock);
+	camss_camx_sensor_release(camx);
 	if (ctx->mem)
 		cam_crm_mem_close(ctx->mem);
 	camx->owner = NULL;
 	mutex_unlock(&camx->lock);
 
-	xa_destroy(&ctx->sessions);
+	put_pid(ctx->tgid);
+	xa_destroy(&ctx->handles);
 	v4l2_fh_del(fh, file);
 	v4l2_fh_exit(fh);
 	kfree(ctx);
@@ -174,7 +188,7 @@ static long camss_camx_ioctl(struct file *file, unsigned int cmd,
 		ret = -ENODEV;
 	} else if (ctl.op_code == CAM_REQ_MGR_CREATE_SESSION ||
 		   ctl.op_code == CAM_REQ_MGR_DESTROY_SESSION) {
-		ret = camss_camx_session(ctx, &ctl);
+		ret = camss_camx_session(camx, ctx, &ctl);
 	} else {
 		ret = cam_crm_mem_ioctl(ctx->mem, &ctl);
 		if (ret == -ENOIOCTLCMD)
@@ -358,6 +372,7 @@ void camss_camx_unregister(struct camss *camss)
 	if (!camx)
 		return;
 
+	camss_camx_unbind_sensor(camss, NULL);
 	camss->camx = NULL;
 	mutex_lock(&camx->lock);
 	camx->online = false;

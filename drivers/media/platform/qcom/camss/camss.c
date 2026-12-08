@@ -5472,7 +5472,11 @@ static int camss_subdev_notifier_bound(struct v4l2_async_notifier *async,
 		return ret;
 	}
 
-	return v4l2_device_register_subdev_node(subdev);
+	ret = v4l2_device_register_subdev_node(subdev);
+	if (!ret)
+		camss_camx_bind_sensor(camss, subdev, id);
+
+	return ret;
 }
 
 static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
@@ -5483,9 +5487,19 @@ static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
 	return v4l2_device_register_subdev_nodes(&camss->v4l2_dev);
 }
 
+static void camss_subdev_notifier_unbind(struct v4l2_async_notifier *async,
+					 struct v4l2_subdev *subdev,
+					 struct v4l2_async_connection *asd)
+{
+	struct camss *camss = container_of(async, struct camss, notifier);
+
+	camss_camx_unbind_sensor(camss, subdev);
+}
+
 static const struct v4l2_async_notifier_operations camss_subdev_notifier_ops = {
 	.bound = camss_subdev_notifier_bound,
 	.complete = camss_subdev_notifier_complete,
+	.unbind = camss_subdev_notifier_unbind,
 };
 
 static const struct media_device_ops camss_media_ops = {
@@ -5719,6 +5733,7 @@ static int camss_probe(struct platform_device *pdev)
 		goto err_register_subdevs;
 	}
 
+	camss_camx_register(camss);
 	camss->notifier.ops = &camss_subdev_notifier_ops;
 	ret = v4l2_async_nf_register(&camss->notifier);
 	if (ret) {
@@ -5727,11 +5742,10 @@ static int camss_probe(struct platform_device *pdev)
 		goto err_media_device_unregister;
 	}
 
-	camss_camx_register(camss);
-
 	return 0;
 
 err_media_device_unregister:
+	camss_camx_unregister(camss);
 	media_device_unregister(&camss->media_dev);
 err_register_subdevs:
 	camss_unregister_entities(camss);
@@ -5766,8 +5780,8 @@ static void camss_remove(struct platform_device *pdev)
 {
 	struct camss *camss = platform_get_drvdata(pdev);
 
-	camss_camx_unregister(camss);
 	v4l2_async_nf_unregister(&camss->notifier);
+	camss_camx_unregister(camss);
 	v4l2_async_nf_cleanup(&camss->notifier);
 	camss_unregister_entities(camss);
 
