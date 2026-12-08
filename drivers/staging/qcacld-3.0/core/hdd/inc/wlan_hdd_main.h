@@ -1512,12 +1512,12 @@ struct hdd_adapter {
 
 /*
  * struct hdd_priv_data - driver ioctl private data payload
- * @buf: pointer to command buffer (may be in userspace)
+ * @buf: userspace command buffer
  * @used_len: length of the command/data currently in @buf
  * @total_len: total length of the @buf memory allocation
  */
 struct hdd_priv_data {
-	uint8_t *buf;
+	u8 __user *buf;
 	int used_len;
 	int total_len;
 };
