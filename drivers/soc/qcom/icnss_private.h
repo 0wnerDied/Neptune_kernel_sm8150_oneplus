@@ -279,7 +279,8 @@ struct icnss_priv {
 
 int icnss_call_driver_uevent(struct icnss_priv *priv,
 				    enum icnss_uevent uevent, void *data);
-int icnss_driver_event_post(enum icnss_driver_event_type type,
-				   u32 flags, void *data);
+int icnss_driver_event_post(struct icnss_priv *priv,
+			    enum icnss_driver_event_type type,
+			    u32 flags, void *data);
 #endif
 
