@@ -162,6 +162,17 @@ config MMC5983
 	  To compile this driver as a module, choose M here: the module
 	  will be called mmc5983
 
+config MXM1120
+	tristate "MagnaChip MXM1120 Hall effect sensor"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Say yes here to build support for the MagnaChip MXM1120
+	  single-axis Hall effect magnetic position sensor.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mxm1120.
+
 config IIO_ST_MAGN_3AXIS
 	tristate "STMicroelectronics magnetometers 3-Axis Driver"
 	depends on (I2C || SPI_MASTER) && SYSFS
