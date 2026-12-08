@@ -15,6 +15,7 @@
 #include <linux/kernel.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/of.h>
@@ -304,6 +305,8 @@
 #define ZIN_ICL_ENABLE_BIT				BIT(0)
 
 #define ICL_STATUS					0x607
+#define SMB5_AICL_ICL_STATUS				0x108
+#define SMB5_POWER_PATH_STATUS				0x10B
 #define INPUT_CURRENT_LIMIT_MASK			GENMASK(7, 0)
 
 #define POWER_PATH_STATUS				0x60B
@@ -352,6 +355,10 @@
 
 /* pmi8998 registers represent current in increments of 1/40th of an amp */
 #define CURRENT_SCALE_FACTOR				25000
+#define SMB5_ICL_STEP_UA				50000
+/* The voltage on the SMB5 USBIN current-sense channel is 0.2 V/A. */
+#define SMB5_USBIN_UV_TO_UA				5
+#define SMB5_MID_VALID_MIN_UV				1000000
 #define SMB2_FLOAT_VOLTAGE_MIN_UV			3487500
 #define SMB2_FLOAT_VOLTAGE_MAX_UV			4920000
 #define SMB2_FLOAT_VOLTAGE_STEP_UV			7500
@@ -374,12 +381,21 @@ struct smb_init_register {
 	u8 val;
 };
 
+struct smb_match_data {
+	const char *name;
+	unsigned int power_path_status;
+	unsigned int icl_status;
+	unsigned int icl_step_ua;
+	bool monitor_input;
+};
+
 /**
  * struct smb_chip - smb chip structure
  * @dev:		Device reference for power_supply
  * @name:		The platform device name
  * @base:		Base address for smb registers
  * @regmap:		Register map
+ * @match:		PMIC-specific register layout and capabilities
  * @batt_info:		Battery data from DT
  * @initial_charge_enable: Charging enable state before hardware setup
  * @status_change_work: Worker to handle plug/unplug events
@@ -387,6 +403,7 @@ struct smb_init_register {
  * @wakeup_enabled:	If the cable IRQ will cause a wakeup
  * @usb_in_i_chan:	USB_IN current measurement channel
  * @usb_in_v_chan:	USB_IN voltage measurement channel
+ * @mid_v_chan:		SMB5 intermediate charge voltage measurement channel
  * @chg_psy:		Charger power supply instance
  */
 struct smb_chip {
@@ -394,6 +411,7 @@ struct smb_chip {
 	const char *name;
 	unsigned int base;
 	struct regmap *regmap;
+	const struct smb_match_data *match;
 	struct power_supply_battery_info *batt_info;
 	u8 initial_charge_enable;
 
@@ -403,6 +421,7 @@ struct smb_chip {
 
 	struct iio_channel *usb_in_i_chan;
 	struct iio_channel *usb_in_v_chan;
+	struct iio_channel *mid_v_chan;
 
 	struct power_supply *chg_psy;
 };
@@ -424,7 +443,8 @@ static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
 	unsigned int stat;
 	int rc;
 
-	rc = regmap_read(chip->regmap, chip->base + POWER_PATH_STATUS, &stat);
+	rc = regmap_read(chip->regmap, chip->base + chip->match->power_path_status,
+			 &stat);
 	if (rc < 0) {
 		dev_err(chip->dev, "Couldn't read power path status: %d\n", rc);
 		return rc;
@@ -530,10 +550,11 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
 static inline int smb_get_current_limit(struct smb_chip *chip,
 					 unsigned int *val)
 {
-	int rc = regmap_read(chip->regmap, chip->base + ICL_STATUS, val);
+	int rc;
 
+	rc = regmap_read(chip->regmap, chip->base + chip->match->icl_status, val);
 	if (rc >= 0)
-		*val *= CURRENT_SCALE_FACTOR;
+		*val *= chip->match->icl_step_ua;
 	return rc;
 }
 
@@ -951,6 +972,130 @@ static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
 	return 0;
 }
 
+static int smb5_get_usb_present(struct smb_chip *chip, int *present)
+{
+	unsigned int status;
+	int ret;
+
+	ret = regmap_read(chip->regmap, chip->base + INT_RT_STS, &status);
+	if (ret)
+		return ret;
+
+	*present = !!(status & USBIN_PLUGIN_RT_STS_BIT);
+	return 0;
+}
+
+static int smb5_get_usb_current(struct smb_chip *chip, int *ua)
+{
+	int online, sense_uv, ret;
+
+	ret = smb_get_prop_usb_online(chip, &online);
+	if (ret)
+		return ret;
+	if (!online) {
+		*ua = 0;
+		return 0;
+	}
+
+	ret = iio_read_channel_processed(chip->usb_in_i_chan, &sense_uv);
+	if (ret < 0)
+		return ret;
+	if (check_mul_overflow(sense_uv, SMB5_USBIN_UV_TO_UA, ua))
+		return -ERANGE;
+	return 0;
+}
+
+static int smb5_get_usb_voltage(struct smb_chip *chip, int *uv)
+{
+	int present, ret;
+
+	ret = smb5_get_usb_present(chip, &present);
+	if (ret)
+		return ret;
+	if (!present || !chip->mid_v_chan)
+		return iio_read_channel_processed(chip->usb_in_v_chan, uv);
+
+	/* Use the MID channel while attached to avoid spurious USBIN readings. */
+	ret = iio_read_channel_processed(chip->mid_v_chan, uv);
+	if (ret < 0)
+		return ret;
+	if (*uv < SMB5_MID_VALID_MIN_UV)
+		return -ENODATA;
+
+	return 0;
+}
+
+static enum power_supply_property smb5_usb_properties[] = {
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+};
+
+static int smb5_get_usb_property(struct power_supply *psy,
+				 enum power_supply_property prop,
+				 union power_supply_propval *val)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(psy);
+
+	switch (prop) {
+	case POWER_SUPPLY_PROP_PRESENT:
+		return smb5_get_usb_present(chip, &val->intval);
+	case POWER_SUPPLY_PROP_ONLINE:
+		return smb_get_prop_usb_online(chip, &val->intval);
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		return smb_get_current_limit(chip, &val->intval);
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		return smb5_get_usb_current(chip, &val->intval);
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		return smb5_get_usb_voltage(chip, &val->intval);
+	default:
+		return -EINVAL;
+	}
+}
+
+static const struct power_supply_desc smb5_usb_desc = {
+	.name = "usb",
+	.type = POWER_SUPPLY_TYPE_USB,
+	.properties = smb5_usb_properties,
+	.num_properties = ARRAY_SIZE(smb5_usb_properties),
+	.get_property = smb5_get_usb_property,
+};
+
+static int smb5_register_usb_supply(struct smb_chip *chip)
+{
+	struct power_supply_config config = {
+		.drv_data = chip,
+		.fwnode = dev_fwnode(chip->dev),
+	};
+	int ret;
+
+	if (device_property_match_string(chip->dev, "io-channel-names", "mid_voltage") >= 0) {
+		chip->mid_v_chan = devm_iio_channel_get(chip->dev, "mid_voltage");
+		if (IS_ERR(chip->mid_v_chan))
+			return dev_err_probe(chip->dev, PTR_ERR(chip->mid_v_chan),
+					     "Failed to get mid_voltage channel\n");
+	}
+
+	chip->chg_psy = devm_power_supply_register(chip->dev, &smb5_usb_desc, &config);
+	if (IS_ERR(chip->chg_psy))
+		return dev_err_probe(chip->dev, PTR_ERR(chip->chg_psy),
+				     "Failed to register USB power supply\n");
+
+	ret = smb_init_irq(chip, &chip->cable_irq, "usb-plugin", smb_handle_usb_icl_change);
+	if (ret)
+		return ret;
+	ret = smb_init_irq(chip, NULL, "usbin-icl-change", smb_handle_usb_icl_change);
+	if (ret)
+		return ret;
+	ret = devm_device_init_wakeup(chip->dev);
+	if (ret)
+		return ret;
+
+	return devm_pm_set_wake_irq(chip->dev, chip->cable_irq);
+}
+
 static int smb_probe(struct platform_device *pdev)
 {
 	struct power_supply_config supply_config = {};
@@ -967,6 +1112,9 @@ static int smb_probe(struct platform_device *pdev)
 
 	chip->dev = &pdev->dev;
 	chip->name = pdev->name;
+	chip->match = device_get_match_data(chip->dev);
+	if (!chip->match)
+		return -ENODEV;
 
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chip->regmap)
@@ -988,6 +1136,9 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, PTR_ERR(chip->usb_in_i_chan),
 				     "Couldn't get usbin_i IIO channel\n");
 	}
+
+	if (chip->match->monitor_input)
+		return smb5_register_usb_supply(chip);
 
 	rc = regmap_read(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
 			 &charge_enable);
@@ -1014,7 +1165,7 @@ static int smb_probe(struct platform_device *pdev)
 	memcpy(desc, &smb_psy_desc, sizeof(smb_psy_desc));
 	desc->name =
 		devm_kasprintf(chip->dev, GFP_KERNEL, "%s-charger",
-			       (const char *)device_get_match_data(chip->dev));
+			       chip->match->name);
 	if (!desc->name)
 		return -ENOMEM;
 
@@ -1097,10 +1248,32 @@ skip_float_voltage:
 	return 0;
 }
 
+static const struct smb_match_data pmi8998_match_data = {
+	.name = "pmi8998",
+	.power_path_status = POWER_PATH_STATUS,
+	.icl_status = ICL_STATUS,
+	.icl_step_ua = CURRENT_SCALE_FACTOR,
+};
+
+static const struct smb_match_data pm660_match_data = {
+	.name = "pm660",
+	.power_path_status = POWER_PATH_STATUS,
+	.icl_status = ICL_STATUS,
+	.icl_step_ua = CURRENT_SCALE_FACTOR,
+};
+
+static const struct smb_match_data pm8150b_match_data = {
+	.power_path_status = SMB5_POWER_PATH_STATUS,
+	.icl_status = SMB5_AICL_ICL_STATUS,
+	.icl_step_ua = SMB5_ICL_STEP_UA,
+	.monitor_input = true,
+};
+
 static const struct of_device_id smb_match_id_table[] = {
-	{ .compatible = "qcom,pmi8998-charger", .data = "pmi8998" },
-	{ .compatible = "qcom,pm660-charger", .data = "pm660" },
-	{ /* sentinal */ }
+	{ .compatible = "qcom,pmi8998-charger", .data = &pmi8998_match_data },
+	{ .compatible = "qcom,pm660-charger", .data = &pm660_match_data },
+	{ .compatible = "qcom,pm8150b-charger", .data = &pm8150b_match_data },
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, smb_match_id_table);
 
@@ -1115,6 +1288,6 @@ static struct platform_driver qcom_spmi_smb = {
 module_platform_driver(qcom_spmi_smb);
 
 MODULE_AUTHOR("Casey Connolly <casey.connolly@linaro.org>");
-MODULE_DESCRIPTION("Qualcomm SMB2 Charger Driver");
+MODULE_DESCRIPTION("Qualcomm SMB2 and SMB5 Charger Driver");
 MODULE_LICENSE("GPL");
 MODULE_IMPORT_NS("IIO_CONSUMER");
