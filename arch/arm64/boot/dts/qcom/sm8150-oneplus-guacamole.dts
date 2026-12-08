@@ -75,8 +75,43 @@
 	status = "disabled";
 };
 
+&gpi_dma0 {
+	status = "okay";
+};
+
+&gpi_dma1 {
+	status = "okay";
+};
+
 &gpi_dma2 {
 	status = "okay";
+};
+
+&i2c9 {
+	status = "okay";
+
+	nfc: nfc@28 {
+		compatible = "nxp,pn80t";
+		reg = <0x28>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <47 IRQ_TYPE_LEVEL_HIGH>;
+
+		clocks = <&rpmhcc RPMH_LN_BB_CLK3>;
+		vdd-supply = <&vreg_s4a_1p8>;
+
+		irq-gpios = <&tlmm 47 GPIO_ACTIVE_HIGH>;
+		enable-gpios = <&tlmm 41 GPIO_ACTIVE_HIGH>;
+		firmware-gpios = <&tlmm 48 GPIO_ACTIVE_HIGH>;
+		ese-enable-gpios = <&tlmm 49 GPIO_ACTIVE_HIGH>;
+		clock-request-gpios = <&tlmm 113 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-0 = <&nfc_irq_state>, <&nfc_default_state>;
+		pinctrl-1 = <&nfc_irq_state>, <&nfc_sleep_state>;
+		pinctrl-names = "default", "sleep";
+
+		wakeup-source;
+	};
 };
 
 &i2c17 {
@@ -101,13 +136,56 @@
 	};
 };
 
+&qupv3_id_0 {
+	status = "okay";
+};
+
+&qupv3_id_1 {
+	status = "okay";
+};
+
 &qupv3_id_2 {
 	status = "okay";
+};
+
+&spi0 {
+	/delete-property/ reg-names;
+	/delete-property/ spi-max-frequency;
+	status = "okay";
+
+	secure-element@0 {
+		compatible = "nxp,p73";
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		nxp,nfcc = <&nfc>;
+
+	};
 };
 
 &tlmm {
 	alert_slider_state: alert-slider-state {
 		pins = "gpio125", "gpio134", "gpio27";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	nfc_default_state: nfc-default-state {
+		pins = "gpio41", "gpio48", "gpio113";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	nfc_irq_state: nfc-irq-state {
+		pins = "gpio47";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	nfc_sleep_state: nfc-sleep-state {
+		pins = "gpio41", "gpio48", "gpio113";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
