@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/nxp,tfa9874.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: NXP TFA9874 speaker amplifier
+
+maintainers:
+  - Robin Snyders <robin@snyders.xyz>
+
+description:
+  The TFA9874 is an I2C-controlled class-D speaker amplifier. The handset's
+  external DSP supplies speaker protection and calibration.
+
+allOf:
+  - $ref: dai-common.yaml#
+
+properties:
+  compatible:
+    oneOf:
+      - const: nxp,tfa9874
+      - items:
+          - const: oneplus,sm8150-tfa9874
+          - const: nxp,tfa9874
+
+  reg:
+    maxItems: 1
+
+  '#sound-dai-cells':
+    const: 0
+
+  sound-name-prefix: true
+
+  reset-gpios:
+    maxItems: 1
+
+  nvmem-layout:
+    $ref: /schemas/nvmem/layouts/fixed-layout.yaml#
+    description:
+      The two bytes at offset zero contain the calibrated speaker coil
+      resistance in milliohms as an unsigned little-endian value.
+
+required:
+  - compatible
+  - reg
+
+if:
+  properties:
+    compatible:
+      contains:
+        const: oneplus,sm8150-tfa9874
+then:
+  required:
+    - '#sound-dai-cells'
+else:
+  properties:
+    '#sound-dai-cells': false
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        audio-codec@34 {
+            compatible = "nxp,tfa9874";
+            reg = <0x34>;
+
+            nvmem-layout {
+                compatible = "fixed-layout";
+                #address-cells = <1>;
+                #size-cells = <1>;
+
+                speaker-resistance@0 {
+                    reg = <0x0 0x2>;
+                };
+            };
+        };
+    };
