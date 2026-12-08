@@ -129,6 +129,15 @@ properties:
       For GMU attached devices a phandle to the GMU device that will
       control the power for the GPU.
 
+  qcom,bus-table-ddr:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 12
+    maxItems: 12
+    description:
+      Increasing DDR peak bandwidth votes in kB/s for Adreno 640 on
+      SM8150. Entry zero is the zero bandwidth vote. The SM8150 Adreno
+      OPP table specifies indices into this array.
+
 required:
   - compatible
   - reg
@@ -137,6 +146,16 @@ required:
 additionalProperties: false
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: qcom,adreno-640.1
+    then:
+      properties:
+        qcom,bus-table-ddr: false
+
   - if:
       properties:
         compatible:
