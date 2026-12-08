@@ -1,0 +1,109 @@
+/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+/* Copyright (c) 2013-2020, The Linux Foundation. All rights reserved. */
+#ifndef __UAPI_QCOM_IPA_IPACM_H__
+#define __UAPI_QCOM_IPA_IPACM_H__
+
+#include <linux/if_ether.h>
+#include <linux/types.h>
+
+#define IPA_IPACM_IOCTL_MAGIC		0xcf
+#define IPA_IPACM_COPY_HEADER		15
+#define IPA_IPACM_QUERY_INTERFACE	16
+#define IPA_IPACM_QUERY_TX		17
+#define IPA_IPACM_QUERY_RX		18
+#define IPA_IPACM_GET_HW_VERSION	45
+#define IPA_IPACM_NAME_MAX		32
+#define IPA_IPACM_HEADER_MAX		128
+#define IPA_IPACM_FILTER_METADATA	(1U << 14)
+
+struct ipa_ipacm_event {
+	__u8 type;
+	__u8 reserved;
+	__u16 length;
+};
+
+struct ipa_ipacm_rule_attrib {
+	__u32 attrib_mask;
+	__u16 src_port_lo;
+	__u16 src_port_hi;
+	__u16 dst_port_lo;
+	__u16 dst_port_hi;
+	__u8 type;
+	__u8 code;
+	__u8 tos_value;
+	__u8 tos_mask;
+	__u32 spi;
+	__u16 src_port;
+	__u16 dst_port;
+	__be32 metadata;
+	__be32 metadata_mask;
+	__u8 src_mac_addr[ETH_ALEN];
+	__u8 src_mac_addr_mask[ETH_ALEN];
+	__u8 dst_mac_addr[ETH_ALEN];
+	__u8 dst_mac_addr_mask[ETH_ALEN];
+	__u16 ether_type;
+	union {
+		struct {
+			__u8 tos;
+			__u8 protocol;
+			__u32 src_addr;
+			__u32 src_addr_mask;
+			__u32 dst_addr;
+			__u32 dst_addr_mask;
+		} v4;
+		struct {
+			__u8 tc;
+			__u32 flow_label;
+			__u8 next_hdr;
+			__u32 src_addr[4];
+			__u32 src_addr_mask[4];
+			__u32 dst_addr[4];
+			__u32 dst_addr_mask[4];
+		} v6;
+	} u;
+	__u16 vlan_id;
+	__u16 payload_length;
+	__u32 ext_attrib_mask;
+	__u8 l2tp_udp_next_hdr;
+};
+
+struct ipa_ipacm_query_interface {
+	char name[IPA_IPACM_NAME_MAX];
+	__u32 tx_count;
+	__u32 rx_count;
+	__u32 ext_count;
+	__u32 exception_pipe;
+};
+
+struct ipa_ipacm_query_props {
+	char name[IPA_IPACM_NAME_MAX];
+	__u32 count;
+};
+
+struct ipa_ipacm_tx_prop {
+	__u32 ip;
+	struct ipa_ipacm_rule_attrib attrib;
+	__u32 dst_pipe;
+	__u32 alt_dst_pipe;
+	char header[IPA_IPACM_NAME_MAX];
+	__u32 type;
+};
+
+struct ipa_ipacm_rx_prop {
+	__u32 ip;
+	struct ipa_ipacm_rule_attrib attrib;
+	__u32 src_pipe;
+	__u32 type;
+};
+
+struct ipa_ipacm_header {
+	char name[IPA_IPACM_NAME_MAX];
+	__u8 data[IPA_IPACM_HEADER_MAX];
+	__u8 length;
+	__u32 type;
+	__u8 partial;
+	__u8 eth_offset_valid;
+	__u16 eth_offset;
+};
+
+#endif /* __UAPI_QCOM_IPA_IPACM_H__ */

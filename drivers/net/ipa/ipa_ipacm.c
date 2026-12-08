@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (c) 2013-2020, The Linux Foundation. All rights reserved. */
+
+#include <linux/cleanup.h>
+#include <linux/compat.h>
+#include <linux/device.h>
+#include <linux/fs.h>
+#include <linux/if.h>
+#include <linux/kref.h>
+#include <linux/miscdevice.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/poll.h>
+#include <linux/rcupdate.h>
+#include <linux/skbuff.h>
+#include <linux/soc/qcom/ipa-legacy.h>
+#include <linux/uaccess.h>
+#include <uapi/linux/qcom-ipa-ipacm.h>
+
+#include "ipa.h"
+#include "ipa_ipacm.h"
+
+#define IPA_IPACM_WLAN_PRODUCER	10
+#define IPA_IPACM_WLAN_CONSUMER	11
+#define IPA_IPACM_AP_LAN_CONSUMER	33
+#define IPA_IPACM_HW_V4_1	15
+#define IPA_IPACM_EVENT_LIMIT	128
+
+static_assert(sizeof(struct ipa_ipacm_event) == 4);
+static_assert(sizeof(struct ipa_ipacm_query_interface) == 48);
+static_assert(sizeof(struct ipa_ipacm_query_props) == 36);
+static_assert(sizeof(struct ipa_ipacm_tx_prop) == 196);
+static_assert(sizeof(struct ipa_ipacm_rx_prop) == 160);
+static_assert(offsetof(struct ipa_ipacm_rx_prop, attrib.metadata) == 28);
+static_assert(sizeof(struct ipa_ipacm_header) == 172);
+
+struct ipa_ipacm_interface {
+	struct list_head node;
+	char name[IPA_IPACM_NAME_MAX];
+	struct ipa_ipacm_tx_prop tx[2];
+	struct ipa_ipacm_rx_prop rx[2];
+	struct ipa_ipacm_header headers[2];
+};
+
+struct ipa_ipacm {
+	struct miscdevice misc;
+	struct kref ref;
+	struct mutex lock;
+	struct mutex read_lock;
+	struct list_head interfaces;
+	struct sk_buff_head events;
+	wait_queue_head_t wait;
+	bool closed;
+};
+
+static struct ipa_ipacm __rcu *ipa_ipacm_device;
+static DEFINE_MUTEX(ipa_ipacm_device_lock);
+
+static void ipa_ipacm_free(struct kref *ref)
+{
+	struct ipa_ipacm *ctx = container_of(ref, struct ipa_ipacm, ref);
+	struct ipa_ipacm_interface *iface, *next;
+
+	list_for_each_entry_safe(iface, next, &ctx->interfaces, node) {
+		list_del(&iface->node);
+		kfree(iface);
+	}
+	skb_queue_purge(&ctx->events);
+	put_device(ctx->misc.parent);
+	kfree(ctx);
+}
+
+DEFINE_FREE(ipa_ipacm_put, struct ipa_ipacm *, if (_T) kref_put(&_T->ref, ipa_ipacm_free));
+
+static struct ipa_ipacm *ipa_ipacm_get(struct device *dev)
+{
+	struct ipa_ipacm *ctx;
+
+	guard(rcu)();
+	ctx = rcu_dereference(ipa_ipacm_device);
+	if (!ctx || ctx->misc.parent != dev || !kref_get_unless_zero(&ctx->ref))
+		return NULL;
+
+	return ctx;
+}
+
+static struct ipa_ipacm_interface *ipa_ipacm_find(struct ipa_ipacm *ctx, const char *name)
+{
+	struct ipa_ipacm_interface *iface;
+
+	lockdep_assert_held(&ctx->lock);
+	list_for_each_entry(iface, &ctx->interfaces, node)
+		if (!strcmp(name, iface->name))
+			return iface;
+	return NULL;
+}
+
+int ipa_legacy_wlan_event(struct device *ipa_dev, u8 type, const void *data, u16 len)
+{
+	const struct ipa_ipacm_event event = { .type = type, .length = len };
+	struct ipa_ipacm *ctx;
+	struct sk_buff *skb;
+	int ret = 0;
+
+	guard(rcu)();
+	ctx = rcu_dereference(ipa_ipacm_device);
+	if (!ctx || ctx->misc.parent != ipa_dev)
+		return -ENODEV;
+	if (len && !data)
+		return -EINVAL;
+	skb = alloc_skb(sizeof(event) + len, GFP_ATOMIC);
+	if (!skb)
+		return -ENOMEM;
+	skb_put_data(skb, &event, sizeof(event));
+	if (len)
+		skb_put_data(skb, data, len);
+
+	scoped_guard(spinlock_irqsave, &ctx->events.lock) {
+		if (READ_ONCE(ctx->closed))
+			ret = -ENODEV;
+		else if (skb_queue_len(&ctx->events) >= IPA_IPACM_EVENT_LIMIT)
+			ret = -ENOSPC;
+		else
+			__skb_queue_tail(&ctx->events, skb);
+	}
+	if (ret)
+		kfree_skb(skb);
+	else
+		wake_up_interruptible(&ctx->wait);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(ipa_legacy_wlan_event);
+
+int ipa_legacy_wlan_register(struct device *ipa_dev, const struct ipa_legacy_wlan_iface *wlan)
+{
+	struct ipa_ipacm *ctx __free(ipa_ipacm_put) = ipa_ipacm_get(ipa_dev);
+	struct ipa_ipacm_interface *iface __free(kfree) = NULL;
+	struct ipa_ipacm_interface *old;
+	unsigned int i;
+
+	if (!ctx)
+		return -ENODEV;
+	if (!wlan || !wlan->name || !wlan->name[0] || strnlen(wlan->name, IFNAMSIZ) == IFNAMSIZ)
+		return -EINVAL;
+	iface = kzalloc_obj(*iface);
+	if (!iface)
+		return -ENOMEM;
+	strscpy(iface->name, wlan->name);
+
+	for (i = 0; i < ARRAY_SIZE(iface->headers); i++) {
+		const struct ipa_legacy_wlan_header *src = &wlan->headers[i];
+		struct ipa_ipacm_header *hdr = &iface->headers[i];
+		struct ipa_ipacm_tx_prop *tx = &iface->tx[i];
+		struct ipa_ipacm_rx_prop *rx = &iface->rx[i];
+
+		if (!src->data || src->len > sizeof(hdr->data) ||
+		    src->len < ETH_ALEN || src->dst_mac_offset > src->len - ETH_ALEN)
+			return -EINVAL;
+		snprintf(hdr->name, sizeof(hdr->name), "%s_ipv%d", iface->name, i ? 6 : 4);
+		memcpy(hdr->data, src->data, src->len);
+		hdr->length = src->len;
+		hdr->type = src->type;
+		hdr->partial = 1;
+		hdr->eth_offset_valid = 1;
+		hdr->eth_offset = src->dst_mac_offset;
+
+		tx->ip = rx->ip = i;
+		tx->type = rx->type = src->type;
+		tx->dst_pipe = IPA_IPACM_WLAN_CONSUMER;
+		tx->alt_dst_pipe = wlan->alt_dst_pipe;
+		strscpy(tx->header, hdr->name);
+		rx->src_pipe = IPA_IPACM_WLAN_PRODUCER;
+		if (wlan->metadata_valid) {
+			rx->attrib.attrib_mask = IPA_IPACM_FILTER_METADATA;
+			rx->attrib.metadata = wlan->metadata;
+			rx->attrib.metadata_mask = wlan->metadata_mask;
+		}
+	}
+
+	guard(mutex)(&ctx->lock);
+	if (READ_ONCE(ctx->closed))
+		return -ENODEV;
+	old = ipa_ipacm_find(ctx, iface->name);
+	if (old) {
+		list_replace(&old->node, &iface->node);
+		kfree(old);
+	} else {
+		list_add_tail(&iface->node, &ctx->interfaces);
+	}
+	retain_and_null_ptr(iface);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ipa_legacy_wlan_register);
+
+int ipa_legacy_wlan_unregister(struct device *ipa_dev, const char *name)
+{
+	struct ipa_ipacm *ctx __free(ipa_ipacm_put) = ipa_ipacm_get(ipa_dev);
+	struct ipa_ipacm_interface *iface;
+
+	if (!ctx)
+		return -ENODEV;
+	if (!name)
+		return -EINVAL;
+	guard(mutex)(&ctx->lock);
+	iface = ipa_ipacm_find(ctx, name);
+	if (!iface)
+		return -ENOENT;
+	list_del(&iface->node);
+	kfree(iface);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ipa_legacy_wlan_unregister);
+
+static int ipa_ipacm_open(struct inode *inode, struct file *file)
+{
+	struct ipa_ipacm *ctx = container_of(file->private_data, struct ipa_ipacm, misc);
+
+	if (READ_ONCE(ctx->closed))
+		return -ENODEV;
+	kref_get(&ctx->ref);
+	file->private_data = ctx;
+	return nonseekable_open(inode, file);
+}
+
+static int ipa_ipacm_release(struct inode *inode, struct file *file)
+{
+	struct ipa_ipacm *ctx = file->private_data;
+
+	kref_put(&ctx->ref, ipa_ipacm_free);
+	return 0;
+}
+
+static ssize_t ipa_ipacm_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
+{
+	struct ipa_ipacm *ctx = file->private_data;
+	struct sk_buff *skb;
+	ssize_t ret;
+
+	if (!count)
+		return 0;
+	for (;;) {
+		scoped_guard(mutex, &ctx->read_lock) {
+			if (READ_ONCE(ctx->closed))
+				return -ENODEV;
+			skb = skb_dequeue(&ctx->events);
+			if (skb) {
+				ret = skb->len;
+				if (count < skb->len)
+					ret = -EMSGSIZE;
+				else if (copy_to_user(buf, skb->data, skb->len))
+					ret = -EFAULT;
+				if (ret < 0) {
+					skb_queue_head(&ctx->events, skb);
+					wake_up_interruptible(&ctx->wait);
+				} else {
+					consume_skb(skb);
+				}
+				return ret;
+			}
+		}
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+		ret = wait_event_interruptible(ctx->wait, READ_ONCE(ctx->closed) ||
+					       !skb_queue_empty_lockless(&ctx->events));
+		if (ret)
+			return ret;
+	}
+}
+
+static __poll_t ipa_ipacm_poll(struct file *file, poll_table *wait)
+{
+	struct ipa_ipacm *ctx = file->private_data;
+
+	poll_wait(file, &ctx->wait, wait);
+	if (READ_ONCE(ctx->closed))
+		return EPOLLHUP;
+	return skb_queue_empty_lockless(&ctx->events) ? 0 : EPOLLIN | EPOLLRDNORM;
+}
+
+static ssize_t ipa_ipacm_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
+{
+	struct ipa_ipacm *ctx = file->private_data;
+	char command[4];
+
+	if (!count)
+		return 0;
+	if (count >= sizeof(command))
+		return -EINVAL;
+	if (copy_from_user(command, buf, count))
+		return -EFAULT;
+	command[count] = '\0';
+	if (strcmp(strim(command), "1"))
+		return -EINVAL;
+	/* The native IPA driver publishes the device after firmware setup. */
+	if (READ_ONCE(ctx->closed))
+		return -ENODEV;
+	return count;
+}
+
+static long ipa_ipacm_copy_header(struct ipa_ipacm *ctx, void __user *arg)
+{
+	struct ipa_ipacm_interface *iface;
+	char name[IPA_IPACM_NAME_MAX];
+	unsigned int i;
+
+	if (copy_from_user(name, arg, sizeof(name)))
+		return -EFAULT;
+	if (!memchr(name, '\0', sizeof(name)))
+		return -EINVAL;
+	guard(mutex)(&ctx->lock);
+	list_for_each_entry(iface, &ctx->interfaces, node)
+		for (i = 0; i < ARRAY_SIZE(iface->headers); i++)
+			if (!strcmp(name, iface->headers[i].name))
+				return copy_to_user(arg, &iface->headers[i], sizeof(iface->headers[i])) ?
+					-EFAULT : 0;
+	return -ENOENT;
+}
+
+static long ipa_ipacm_query_interface(struct ipa_ipacm *ctx, void __user *arg)
+{
+	struct ipa_ipacm_query_interface query = {};
+	struct ipa_ipacm_interface *iface;
+
+	if (copy_from_user(query.name, arg, sizeof(query.name)))
+		return -EFAULT;
+	if (!memchr(query.name, '\0', sizeof(query.name)))
+		return -EINVAL;
+	scoped_guard(mutex, &ctx->lock) {
+		iface = ipa_ipacm_find(ctx, query.name);
+		if (!iface)
+			return -ENOENT;
+		query.tx_count = ARRAY_SIZE(iface->tx);
+		query.rx_count = ARRAY_SIZE(iface->rx);
+		query.exception_pipe = IPA_IPACM_AP_LAN_CONSUMER;
+	}
+	return copy_to_user(arg, &query, sizeof(query)) ? -EFAULT : 0;
+}
+
+static long ipa_ipacm_query_props(struct ipa_ipacm *ctx, void __user *arg, bool tx)
+{
+	struct ipa_ipacm_query_props query;
+	struct ipa_ipacm_interface *iface;
+	const void *props;
+	size_t size;
+
+	if (copy_from_user(&query, arg, sizeof(query)))
+		return -EFAULT;
+	if (!memchr(query.name, '\0', sizeof(query.name)))
+		return -EINVAL;
+	guard(mutex)(&ctx->lock);
+	iface = ipa_ipacm_find(ctx, query.name);
+	if (!iface)
+		return -ENOENT;
+	if (query.count != (tx ? ARRAY_SIZE(iface->tx) : ARRAY_SIZE(iface->rx)))
+		return -EINVAL;
+	props = tx ? (const void *)iface->tx : iface->rx;
+	size = tx ? sizeof(iface->tx) : sizeof(iface->rx);
+	return copy_to_user(arg + sizeof(query), props, size) ? -EFAULT : 0;
+}
+
+static long ipa_ipacm_ioctl_arg(struct file *file, unsigned int cmd, void __user *arg,
+			       unsigned int ptr_size)
+{
+	struct ipa_ipacm *ctx = file->private_data;
+	const u32 version = IPA_IPACM_HW_V4_1;
+
+	if (READ_ONCE(ctx->closed))
+		return -ENODEV;
+	if (_IOC_TYPE(cmd) != IPA_IPACM_IOCTL_MAGIC)
+		return -ENOTTY;
+	if (_IOC_DIR(cmd) != (_IOC_READ | _IOC_WRITE) || _IOC_SIZE(cmd) != ptr_size)
+		return -EOPNOTSUPP;
+	/* The legacy commands encode pointer width, while their payloads are fixed. */
+	switch (_IOC_NR(cmd)) {
+	case IPA_IPACM_GET_HW_VERSION:
+		return copy_to_user(arg, &version, sizeof(version)) ? -EFAULT : 0;
+	case IPA_IPACM_COPY_HEADER:
+		return ipa_ipacm_copy_header(ctx, arg);
+	case IPA_IPACM_QUERY_INTERFACE:
+		return ipa_ipacm_query_interface(ctx, arg);
+	case IPA_IPACM_QUERY_TX:
+	case IPA_IPACM_QUERY_RX:
+		return ipa_ipacm_query_props(ctx, arg, _IOC_NR(cmd) == IPA_IPACM_QUERY_TX);
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static long ipa_ipacm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	return ipa_ipacm_ioctl_arg(file, cmd, (void __user *)arg, sizeof(void *));
+}
+
+#ifdef CONFIG_COMPAT
+static long ipa_ipacm_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	return ipa_ipacm_ioctl_arg(file, cmd, compat_ptr(arg), sizeof(compat_uptr_t));
+}
+#endif
+
+static const struct file_operations ipa_ipacm_fops = {
+	.owner = THIS_MODULE,
+	.open = ipa_ipacm_open,
+	.release = ipa_ipacm_release,
+	.read = ipa_ipacm_read,
+	.write = ipa_ipacm_write,
+	.poll = ipa_ipacm_poll,
+	.unlocked_ioctl = ipa_ipacm_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = ipa_ipacm_compat_ioctl,
+#endif
+};
+
+int ipa_ipacm_start(struct ipa *ipa)
+{
+	struct ipa_ipacm *ctx __free(ipa_ipacm_put) = NULL;
+	int ret;
+
+	if (!ipa->wdi2 || !of_machine_is_compatible("oneplus,guacamole"))
+		return 0;
+	guard(mutex)(&ipa_ipacm_device_lock);
+	if (rcu_access_pointer(ipa_ipacm_device))
+		return -EBUSY;
+	ctx = kzalloc_obj(*ctx);
+	if (!ctx)
+		return -ENOMEM;
+
+	kref_init(&ctx->ref);
+	mutex_init(&ctx->lock);
+	mutex_init(&ctx->read_lock);
+	INIT_LIST_HEAD(&ctx->interfaces);
+	skb_queue_head_init(&ctx->events);
+	init_waitqueue_head(&ctx->wait);
+	ctx->misc.minor = MISC_DYNAMIC_MINOR;
+	ctx->misc.name = "ipa";
+	ctx->misc.fops = &ipa_ipacm_fops;
+	ctx->misc.parent = get_device(ipa->dev);
+	ctx->misc.mode = 0660;
+	ret = misc_register(&ctx->misc);
+	if (ret)
+		return ret;
+	rcu_assign_pointer(ipa_ipacm_device, no_free_ptr(ctx));
+	return 0;
+}
+
+void ipa_ipacm_stop(struct ipa *ipa)
+{
+	struct ipa_ipacm *ctx __free(ipa_ipacm_put) = NULL;
+	struct ipa_ipacm *active;
+
+	guard(mutex)(&ipa_ipacm_device_lock);
+	active = rcu_dereference_protected(ipa_ipacm_device, lockdep_is_held(&ipa_ipacm_device_lock));
+	if (!active || active->misc.parent != ipa->dev)
+		return;
+	ctx = active;
+	RCU_INIT_POINTER(ipa_ipacm_device, NULL);
+	WRITE_ONCE(ctx->closed, true);
+	wake_up_interruptible(&ctx->wait);
+	misc_deregister(&ctx->misc);
+	synchronize_rcu();
+}
