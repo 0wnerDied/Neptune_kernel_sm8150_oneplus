@@ -7,6 +7,7 @@
 
 #include <dt-bindings/clock/qcom,sm8150-camcc.h>
 #include <dt-bindings/iio/qcom,spmi-vadc.h>
+#include <dt-bindings/input/input.h>
 #include <dt-bindings/media/video-interfaces.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
@@ -78,6 +79,31 @@
 		compatible = "qcom,sm8150-smp2p-sleepstate";
 		interrupts-extended = <&slpi_sleepstate_in 0 IRQ_TYPE_EDGE_RISING>;
 		qcom,smem-states = <&slpi_sleepstate_out 12>;
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		label = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&volume_keys_default>;
+
+		key-vol-down {
+			label = "volume_down";
+			linux,code = <KEY_VOLUMEDOWN>;
+			gpios = <&pm8150_gpios 7 GPIO_ACTIVE_LOW>;
+			debounce-interval = <15>;
+			linux,can-disable;
+			wakeup-source;
+		};
+
+		key-vol-up {
+			label = "volume_up";
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&pm8150_gpios 6 GPIO_ACTIVE_LOW>;
+			debounce-interval = <15>;
+			linux,can-disable;
+			wakeup-source;
+		};
 	};
 
 	s5k3m5_vana: regulator-s5k3m5-vana {
@@ -732,6 +758,14 @@
 		bias-disable;
 		output-low;
 	};
+
+	volume_keys_default: volume-keys-state {
+		pins = "gpio6", "gpio7";
+		function = "normal";
+		power-source = <1>;
+		bias-pull-up;
+		input-enable;
+	};
 };
 
 &pm8150b_adc {
@@ -1258,6 +1292,10 @@
 		#interrupt-cells = <2>;
 	};
 };
+	dai@8 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
+	};
+
 			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
 			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
 			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
@@ -1266,6 +1304,8 @@
 
 &gpucc {
 	qcom,qmp = <&aoss_qmp>;
+};
+
 &slpi_smp2p {
 	wakeup-source;
 
@@ -1280,12 +1320,6 @@
 		#address-cells = <0>;
 		#interrupt-cells = <2>;
 	};
-};
-
-	dai@8 {
-		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
-	};
-
 };
 
 &q6routing {
