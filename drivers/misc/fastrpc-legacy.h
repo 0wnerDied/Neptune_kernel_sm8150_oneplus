@@ -7,13 +7,21 @@
 #include <linux/ioctl.h>
 #include <linux/types.h>
 
+#define FASTRPC_LEGACY_IOCTL_MMAP	_IOWR('R', 2, struct fastrpc_req_mmap)
+#define FASTRPC_LEGACY_IOCTL_MUNMAP	_IOWR('R', 3, struct fastrpc_req_munmap)
 #define FASTRPC_LEGACY_IOCTL_SETMODE	_IOWR('R', 5, u32)
 #define FASTRPC_LEGACY_IOCTL_INIT	_IOWR('R', 6, struct fastrpc_legacy_init)
 #define FASTRPC_LEGACY_IOCTL_GETINFO	_IOWR('R', 8, u32)
 #define FASTRPC_LEGACY_IOCTL_INIT_ATTRS	_IOWR('R', 10, struct fastrpc_legacy_init_attrs)
 #define FASTRPC_LEGACY_IOCTL_CONTROL	_IOWR('R', 12, struct fastrpc_legacy_control)
+#define FASTRPC_LEGACY_IOCTL_MMAP_64	_IOWR('R', 14, struct fastrpc_req_mmap)
+#define FASTRPC_LEGACY_IOCTL_MUNMAP_64	_IOWR('R', 15, struct fastrpc_req_munmap)
+#define FASTRPC_LEGACY_COMPAT_IOCTL_MMAP	_IOWR('R', 2, struct fastrpc_compat_mmap)
+#define FASTRPC_LEGACY_COMPAT_IOCTL_MUNMAP _IOWR('R', 3, struct fastrpc_compat_munmap)
 #define FASTRPC_LEGACY_COMPAT_IOCTL_INIT	_IOWR('R', 6, struct fastrpc_compat_init)
 #define FASTRPC_LEGACY_COMPAT_IOCTL_INIT_ATTRS _IOWR('R', 10, struct fastrpc_compat_init_attrs)
+#define FASTRPC_LEGACY_COMPAT_IOCTL_MMAP_64 _IOWR('R', 14, struct fastrpc_compat_mmap64)
+#define FASTRPC_LEGACY_COMPAT_IOCTL_MUNMAP_64 _IOWR('R', 15, struct fastrpc_compat_munmap64)
 
 #define FASTRPC_LEGACY_INVOKE		1
 #define FASTRPC_LEGACY_INVOKE_FD		4
@@ -72,6 +80,32 @@ struct fastrpc_compat_init_attrs {
 struct fastrpc_legacy_control {
 	u32 request;
 	u32 value[2];
+};
+
+struct fastrpc_compat_mmap {
+	s32 fd;
+	u32 flags;
+	u32 vaddrin;
+	u32 size;
+	u32 vaddrout;
+};
+
+struct fastrpc_compat_mmap64 {
+	s32 fd;
+	u32 flags;
+	__aligned_u64 vaddrin;
+	u32 size;
+	__aligned_u64 vaddrout;
+};
+
+struct fastrpc_compat_munmap {
+	u32 vaddrout;
+	u32 size;
+};
+
+struct fastrpc_compat_munmap64 {
+	__aligned_u64 vaddrout;
+	u32 size;
 };
 
 struct fastrpc_legacy_invoke {
