@@ -1329,6 +1329,7 @@ static void __hdd_tx_timeout(struct net_device *dev)
 /**
  * hdd_tx_timeout() - Wrapper function to protect __hdd_tx_timeout from SSR
  * @net_dev: pointer to net_device structure
+ * @txqueue: queue reported by the network watchdog
  *
  * Function called by OS if there is any timeout during transmission.
  * Since HDD simply enqueues packet and returns control to OS right away,
@@ -1336,7 +1337,7 @@ static void __hdd_tx_timeout(struct net_device *dev)
  *
  * Return: none
  */
-void hdd_tx_timeout(struct net_device *net_dev)
+void hdd_tx_timeout(struct net_device *net_dev, unsigned int txqueue)
 {
 	struct osif_vdev_sync *vdev_sync;
 

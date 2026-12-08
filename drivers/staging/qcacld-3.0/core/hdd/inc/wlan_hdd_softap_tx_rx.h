@@ -58,6 +58,7 @@ QDF_STATUS hdd_softap_ipa_start_xmit(qdf_nbuf_t nbuf, qdf_netdev_t dev);
 /**
  * hdd_softap_tx_timeout() - TX timeout handler
  * @dev: pointer to network device
+ * @txqueue: queue reported by the network watchdog
  *
  * Function registered as a net_device .ndo_tx_timeout() method for
  * master mode interfaces (SoftAP/P2P GO), called by the OS if the
@@ -65,7 +66,7 @@ QDF_STATUS hdd_softap_ipa_start_xmit(qdf_nbuf_t nbuf, qdf_netdev_t dev);
  *
  * Return: None
  */
-void hdd_softap_tx_timeout(struct net_device *dev);
+void hdd_softap_tx_timeout(struct net_device *dev, unsigned int txqueue);
 
 /**
  * hdd_softap_init_tx_rx() - Initialize Tx/Rx module
