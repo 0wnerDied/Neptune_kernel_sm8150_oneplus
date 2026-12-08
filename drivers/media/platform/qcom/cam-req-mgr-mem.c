@@ -526,6 +526,42 @@ static int cam_crm_release(struct cam_crm_memory *mem, void __user *arg)
 	return 0;
 }
 
+static int cam_crm_cache_ops(struct cam_crm_memory *mem, void __user *arg)
+{
+	struct cam_mem_cache_ops_cmd cmd;
+	enum dma_data_direction direction;
+	struct cam_crm_buffer *buffer;
+	int ret;
+
+	if (copy_from_user(&cmd, arg, sizeof(cmd)))
+		return -EFAULT;
+
+	switch (cmd.mem_cache_ops) {
+	case CAM_MEM_CLEAN_CACHE:
+		direction = DMA_TO_DEVICE;
+		break;
+	case CAM_MEM_INV_CACHE:
+		direction = DMA_FROM_DEVICE;
+		break;
+	case CAM_MEM_CLEAN_INV_CACHE:
+		direction = DMA_BIDIRECTIONAL;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	buffer = cam_crm_mem_get(mem, cmd.buf_handle);
+	if (!buffer)
+		return -EINVAL;
+
+	ret = dma_buf_begin_cpu_access(buffer->dmabuf, direction);
+	if (!ret)
+		ret = dma_buf_end_cpu_access(buffer->dmabuf, direction);
+	cam_crm_mem_put(buffer);
+
+	return ret;
+}
+
 int cam_crm_mem_ioctl(struct cam_crm_memory *mem, const struct cam_control *ctl)
 {
 	void __user *arg = u64_to_user_ptr(ctl->handle);
@@ -546,6 +582,10 @@ int cam_crm_mem_ioctl(struct cam_crm_memory *mem, const struct cam_control *ctl)
 		if (ctl->size != sizeof(struct cam_mem_mgr_release_cmd))
 			return -EINVAL;
 		return cam_crm_release(mem, arg);
+	case CAM_REQ_MGR_CACHE_OPS:
+		if (ctl->size != sizeof(struct cam_mem_cache_ops_cmd))
+			return -EINVAL;
+		return cam_crm_cache_ops(mem, arg);
 	default:
 		return -ENOIOCTLCMD;
 	}
