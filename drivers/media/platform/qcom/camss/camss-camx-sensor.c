@@ -11,6 +11,7 @@
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 
+#include <media/i2c/imx471.h>
 #include <media/i2c/imx586.h>
 #include <media/i2c/s5k3m5.h>
 #include <media/v4l2-ctrls.h>
@@ -23,6 +24,7 @@
 
 #define CAMX_SENSOR_ENTITY	(MEDIA_ENT_F_OLD_BASE + 1)
 #define GUAC_EEPROM_MASTER	1
+#define GUAC_FRONT_EEPROM_ADDR	0x54
 #define GUAC_MAIN_EEPROM_ADDR	0x51
 #define GUAC_MAIN_VENDOR_REG	0x0000
 #define GUAC_MAIN_LENS_REG	0x0008
@@ -171,6 +173,17 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.phy = 0,
 		.data_type = 2,
 		.eeprom_addr = GUAC_MAIN_EEPROM_ADDR,
+	},
+#endif
+#if IS_BUILTIN(CONFIG_VIDEO_IMX471)
+	[CAMX_FRONT_SLOT] = {
+		.compatible = "oneplus,guacamole-imx471",
+		.acquire = imx471_camx_acquire,
+		.release = imx471_camx_release,
+		.identify = imx471_camx_identify,
+		.phy = 2,
+		.data_type = 1,
+		.eeprom_addr = GUAC_FRONT_EEPROM_ADDR,
 	},
 #endif
 };
