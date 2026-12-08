@@ -14,6 +14,7 @@
 struct cam_config_dev_cmd;
 struct cam_crm_memory;
 struct camss_camx_flash;
+struct camx_ife_frame;
 struct camss_camx_sensor;
 struct pid;
 
@@ -39,6 +40,12 @@ struct camss_camx_file {
 	u32 next_slot;
 };
 
+enum camx_ife_state {
+	CAMX_IFE_RESERVED,
+	CAMX_IFE_CONFIGURED,
+	CAMX_IFE_STREAMING,
+};
+
 struct camss_camx_ife {
 	struct cam_isp_query_cap_cmd caps;
 	struct video_device *node;
@@ -51,6 +58,8 @@ struct camss_camx_ife {
 	struct v4l2_mbus_framefmt old_vfe_fmt[MSM_VFE_PADS_NUM];
 	struct v4l2_format old_video_fmt;
 	struct file *lease;
+	struct camx_ife_frame *frame;
+	enum camx_ife_state state;
 	s32 session;
 	s32 device;
 };
@@ -79,6 +88,8 @@ int camss_camx_register_devnode(struct camss_camx *camx, struct video_device *vi
 				u32 function);
 void camss_camx_ife_release_route(struct camss_camx *camx);
 void camss_camx_ife_release(struct camss_camx *camx);
+struct camss_video *camss_camx_ife_phy_ready(struct camss_camx *camx, s32 session,
+					     const struct csiphy_device *phy);
 
 #if IS_BUILTIN(CONFIG_LEDS_QCOM_FLASH)
 int camss_camx_flash_register(struct camss *camss, struct camss_camx *camx);
@@ -126,6 +137,18 @@ struct camx_cmd_buf {
 
 int camss_camx_read(struct cam_crm_memory *mem, u32 handle, size_t offset,
 		    size_t span, size_t bytes, void *dest);
+
+struct camx_ife_output {
+	u32 handle;
+	u32 offset;
+	u32 length;
+	s32 fence;
+};
+
+int camss_camx_parse_ife_init(struct cam_crm_memory *mem,
+			      const struct cam_config_dev_cmd *cmd,
+			      const struct v4l2_pix_format_mplane *pix,
+			      struct camx_ife_output *output);
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS)
 void camss_camx_sensors_release(struct camss_camx *camx);

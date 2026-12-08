@@ -14,6 +14,7 @@
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/xarray.h>
@@ -26,6 +27,8 @@
 
 #include <uapi/linux/qcom-cam-sync.h>
 
+#include "cam-sync.h"
+
 #define CAM_SYNC_MAX_OBJS	2048
 #define CAM_SYNC_MAX_EVENTS	50
 
@@ -34,6 +37,7 @@ struct cam_sync_session {
 	/* Serialize the handle table and hide partially copied results. */
 	struct mutex mutex;
 	struct xarray handles;
+	struct pid *tgid;
 };
 
 struct cam_sync_handle {
@@ -53,7 +57,8 @@ struct cam_sync_payload {
 	u64 data[CAM_SYNC_USER_PAYLOAD_SIZE];
 };
 
-static atomic_t cam_sync_busy = ATOMIC_INIT(0);
+static DEFINE_MUTEX(cam_sync_session_lock);
+static struct cam_sync_session *cam_sync_active;
 static struct media_device cam_sync_media;
 static struct v4l2_device cam_sync_v4l2;
 
@@ -156,7 +161,29 @@ static int cam_sync_insert(struct cam_sync_session *session,
 	return id;
 }
 
-static int cam_sync_signal(struct dma_fence *fence, int error)
+struct dma_fence *cam_sync_output_fence_get(int id)
+{
+	struct cam_sync_session *session;
+	struct cam_sync_handle *handle;
+
+	guard(mutex)(&cam_sync_session_lock);
+	session = cam_sync_active;
+	if (!session)
+		return ERR_PTR(-ENODEV);
+	if (session->tgid != task_tgid(current))
+		return ERR_PTR(-EACCES);
+
+	guard(mutex)(&session->mutex);
+	handle = cam_sync_lookup(session, id);
+	if (!handle || dma_fence_is_array(handle->fence))
+		return ERR_PTR(-EINVAL);
+	if (dma_fence_is_signaled(handle->fence))
+		return ERR_PTR(-EALREADY);
+
+	return dma_fence_get(handle->fence);
+}
+
+int cam_sync_fence_signal(struct dma_fence *fence, int error)
 {
 	unsigned long flags;
 	int ret = -EALREADY;
@@ -201,7 +228,7 @@ static int cam_sync_remove(struct cam_sync_session *session, int id)
 
 	/* Release any waiter or fence array holding this fence alive. */
 	if (!dma_fence_is_array(handle->fence))
-		cam_sync_signal(handle->fence, -ECANCELED);
+		cam_sync_fence_signal(handle->fence, -ECANCELED);
 
 	cam_sync_free(handle);
 
@@ -411,9 +438,9 @@ static long cam_sync_ioctl(struct file *file, void *priv, bool valid_prio,
 		if (!handle || dma_fence_is_array(handle->fence))
 			goto unlock;
 		if (data.signal.sync_state == CAM_SYNC_STATE_SIGNALED_SUCCESS)
-			ret = cam_sync_signal(handle->fence, 0);
+			ret = cam_sync_fence_signal(handle->fence, 0);
 		else if (data.signal.sync_state == CAM_SYNC_STATE_SIGNALED_ERROR)
-			ret = cam_sync_signal(handle->fence, -EIO);
+			ret = cam_sync_fence_signal(handle->fence, -EIO);
 		goto unlock;
 	case CAM_SYNC_MERGE:
 		ret = cam_sync_merge(session, &data.merge);
@@ -446,19 +473,20 @@ static int cam_sync_open(struct file *file)
 {
 	struct cam_sync_session *session;
 
-	if (atomic_xchg(&cam_sync_busy, 1))
+	guard(mutex)(&cam_sync_session_lock);
+	if (cam_sync_active)
 		return -EALREADY;
 
 	session = kzalloc_obj(*session);
-	if (!session) {
-		atomic_set(&cam_sync_busy, 0);
+	if (!session)
 		return -ENOMEM;
-	}
 
 	xa_init_flags(&session->handles, XA_FLAGS_ALLOC1);
 	mutex_init(&session->mutex);
 	v4l2_fh_init(&session->fh, video_devdata(file));
 	v4l2_fh_add(&session->fh, file);
+	session->tgid = get_task_pid(current, PIDTYPE_TGID);
+	cam_sync_active = session;
 
 	return 0;
 }
@@ -471,19 +499,21 @@ static int cam_sync_release(struct file *file)
 	struct cam_sync_handle *handle;
 	unsigned long id;
 
+	guard(mutex)(&cam_sync_session_lock);
+	cam_sync_active = NULL;
 	xa_for_each(&session->handles, id, handle) {
 		xa_erase(&session->handles, id);
 		if (!handle->retired)
 			cam_sync_drop_events(handle);
 		if (!dma_fence_is_array(handle->fence))
-			cam_sync_signal(handle->fence, -ECANCELED);
+			cam_sync_fence_signal(handle->fence, -ECANCELED);
 		cam_sync_free(handle);
 	}
 	xa_destroy(&session->handles);
 	v4l2_fh_del(fh, file);
 	v4l2_fh_exit(fh);
+	put_pid(session->tgid);
 	kfree(session);
-	atomic_set(&cam_sync_busy, 0);
 
 	return 0;
 }

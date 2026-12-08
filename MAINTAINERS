@@ -22648,7 +22648,7 @@ F:	drivers/mtd/nand/raw/qcom_nandc.c
 QUALCOMM LEGACY CAMERA FENCE SYNCHRONIZATION
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
-F:	drivers/media/platform/qcom/cam-sync.c
+F:	drivers/media/platform/qcom/cam-sync.[ch]
 F:	include/uapi/linux/qcom-cam-sync.h
 
 QUALCOMM LEGACY CAMERA REQUEST MANAGEMENT
