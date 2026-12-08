@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/overflow.h>
+#include <linux/pm_runtime.h>
 #include <linux/version.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
@@ -57,6 +58,58 @@ int venus_msm_reqbufs(struct file *file, void *fh, struct v4l2_requestbuffers *r
 	return ret;
 }
 EXPORT_SYMBOL_GPL(venus_msm_reqbufs);
+
+int venus_msm_prepare_format(struct file *file, struct vb2_queue *q)
+{
+	struct venus_inst *inst = to_inst(file);
+	struct v4l2_requestbuffers release = {
+		.type = q->type,
+		.memory = V4L2_MEMORY_DMABUF,
+	};
+	struct device *dev = inst->core->dev;
+	unsigned int i;
+	int ret;
+
+	if (!inst->core->msm_vidc)
+		return vb2_is_busy(q) ? -EBUSY : 0;
+
+	if (vb2_is_streaming(q) || q->queued_count)
+		return -EBUSY;
+
+	if (vb2_is_busy(q)) {
+		if (q->memory != V4L2_MEMORY_DMABUF)
+			return -EBUSY;
+
+		for (i = 0; i < q->max_num_buffers; i++) {
+			struct vb2_buffer *vb = vb2_get_buffer(q, i);
+
+			if (vb && (vb->prepared || vb->planes[0].dbuf))
+				return -EBUSY;
+		}
+	}
+
+	/* OMX reserves empty slots before deciding on the final format. */
+	if (inst->state == INST_INIT &&
+	    !vb2_is_streaming(v4l2_m2m_get_src_vq(inst->m2m_ctx)) &&
+	    !vb2_is_streaming(v4l2_m2m_get_dst_vq(inst->m2m_ctx))) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret)
+			return ret;
+
+		mutex_lock(&inst->lock);
+		ret = hfi_session_deinit(inst);
+		mutex_unlock(&inst->lock);
+		pm_runtime_put_autosuspend(dev);
+		if (ret)
+			return ret;
+	}
+
+	if (vb2_is_busy(q))
+		return v4l2_m2m_ioctl_reqbufs(file, NULL, &release);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(venus_msm_prepare_format);
 
 int venus_msm_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 {

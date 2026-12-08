@@ -268,11 +268,14 @@ static int venc_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	struct v4l2_format format;
 	u32 pixfmt_out = 0, pixfmt_cap = 0;
 	struct vb2_queue *q;
+	int ret;
 
+	guard(mutex)(&inst->ctx_q_lock);
 	q = v4l2_m2m_get_vq(inst->m2m_ctx, f->type);
 
-	if (vb2_is_busy(q))
-		return -EBUSY;
+	ret = venus_msm_prepare_format(file, q);
+	if (ret)
+		return ret;
 
 	orig_pixmp = *pixmp;
 
