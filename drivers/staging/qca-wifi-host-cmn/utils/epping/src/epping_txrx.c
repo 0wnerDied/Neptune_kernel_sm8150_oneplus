@@ -215,7 +215,7 @@ static int epping_set_mac_address(struct net_device *dev, void *addr)
 	struct sockaddr *psta_mac_addr = addr;
 	qdf_mem_copy(&adapter->macAddressCurrent,
 		     psta_mac_addr->sa_data, ETH_ALEN);
-	qdf_mem_copy(dev->dev_addr, psta_mac_addr->sa_data, ETH_ALEN);
+	eth_hw_addr_set(dev, psta_mac_addr->sa_data);
 	return 0;
 }
 
@@ -351,7 +351,7 @@ static struct net_device_ops epping_drv_ops = {
 #define EPPING_TX_QUEUE_MAX_LEN 128     /* need to be power of 2 */
 
 epping_adapter_t *epping_add_adapter(epping_context_t *pEpping_ctx,
-				     tSirMacAddr macAddr,
+				     tSirMacAddr mac_addr,
 				     enum QDF_OPMODE device_mode,
 				     bool rtnl_held)
 {
@@ -374,9 +374,9 @@ epping_adapter_t *epping_add_adapter(epping_context_t *pEpping_ctx,
 	adapter->dev = dev;
 	adapter->pEpping_ctx = pEpping_ctx;
 	adapter->device_mode = device_mode;    /* station, SAP, etc */
-	qdf_mem_copy(dev->dev_addr, (void *)macAddr, sizeof(tSirMacAddr));
+	eth_hw_addr_set(dev, mac_addr);
 	qdf_mem_copy(adapter->macAddressCurrent.bytes,
-		     macAddr, sizeof(tSirMacAddr));
+		     mac_addr, sizeof(tSirMacAddr));
 	qdf_spinlock_create(&adapter->data_lock);
 	qdf_nbuf_queue_init(&adapter->nodrop_queue);
 	adapter->epping_timer_state = EPPING_TX_TIMER_STOPPED;

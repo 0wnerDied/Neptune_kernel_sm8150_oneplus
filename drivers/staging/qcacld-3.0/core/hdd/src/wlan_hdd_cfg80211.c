@@ -17159,17 +17159,16 @@ static int __wlan_hdd_cfg80211_change_iface(struct wiphy *wiphy,
 
 			if (adapter->device_mode == QDF_SAP_MODE &&
 			    ap_random_bssid_enabled) {
+				u8 bssid[ETH_ALEN] = { 0x02, 0x1a, 0x11 };
+
 				/* To meet Android requirements create
 				 * a randomized MAC address of the
 				 * form 02:1A:11:Fx:xx:xx
 				 */
-				get_random_bytes(&ndev->dev_addr[3], 3);
-				ndev->dev_addr[0] = 0x02;
-				ndev->dev_addr[1] = 0x1A;
-				ndev->dev_addr[2] = 0x11;
-				ndev->dev_addr[3] |= 0xF0;
-				memcpy(adapter->mac_addr.bytes, ndev->dev_addr,
-				       QDF_MAC_ADDR_SIZE);
+				get_random_bytes(&bssid[3], ETH_ALEN - 3);
+				bssid[3] |= 0xf0;
+				eth_hw_addr_set(ndev, bssid);
+				memcpy(adapter->mac_addr.bytes, bssid, sizeof(bssid));
 				pr_info("wlan: Generated HotSpot BSSID "
 					QDF_MAC_ADDR_FMT "\n",
 					QDF_MAC_ADDR_REF(ndev->dev_addr));
