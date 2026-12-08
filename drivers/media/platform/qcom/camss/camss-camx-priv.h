@@ -76,6 +76,7 @@ struct camss_camx_ife {
 	struct video_device *node;
 	struct camss *camss;
 	struct camss_video *video;
+	struct csiphy_device *phy;
 	struct v4l2_subdev *sensor;
 	struct media_link *added_links[2];
 	struct v4l2_mbus_framefmt old_phy_fmt[MSM_CSIPHY_PADS_NUM];
