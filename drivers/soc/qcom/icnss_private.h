@@ -15,6 +15,7 @@
 
 #include <linux/kobject.h>
 #include "icnss_msa.h"
+#include "icnss_pdr.h"
 #include "icnss_smmu.h"
 #include "icnss_wake.h"
 
@@ -107,6 +108,8 @@ enum icnss_driver_state {
 	ICNSS_PDR,
 	ICNSS_MODEM_CRASHED,
 	ICNSS_MODEM_SHUTDOWN,
+	ICNSS_PDR_ONLINE,
+	ICNSS_PDR_STOPPING,
 };
 
 struct ce_irq_list {
@@ -201,8 +204,6 @@ struct icnss_stats {
 #define WLFW_MAX_NUM_SVC 24
 #define WLFW_MAX_NUM_SHADOW_REG 24
 
-struct service_notifier_context;
-
 struct wlfw_rf_chip_info {
 	uint32_t chip_id;
 	uint32_t chip_family;
@@ -252,11 +253,7 @@ struct icnss_priv {
 	struct dentry *root_dentry;
 	spinlock_t on_off_lock;
 	struct icnss_stats stats;
-	struct work_struct service_notifier_work;
-	struct service_notifier_context *service_notifier;
-	struct notifier_block service_notifier_nb;
-	int total_domains;
-	struct notifier_block get_service_nb;
+	struct icnss_pdr pdr;
 	void *modem_notify_handler;
 	struct notifier_block modem_ssr_nb;
 	uint32_t diag_reg_read_addr;
