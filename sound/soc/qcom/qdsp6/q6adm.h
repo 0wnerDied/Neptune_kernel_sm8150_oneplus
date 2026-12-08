@@ -5,14 +5,15 @@
 #define ADM_PATH_PLAYBACK	0x1
 #define ADM_PATH_LIVE_REC	0x2
 #define MAX_COPPS_PER_PORT	8
+#define ADM_MAX_ROUTE_COPPS	5
 #define NULL_COPP_TOPOLOGY	0x00010312
 
 /* multiple copp per stream. */
 struct route_payload {
 	int num_copps;
 	int session_id;
-	int copp_idx[MAX_COPPS_PER_PORT];
-	int port_id[MAX_COPPS_PER_PORT];
+	int copp_idx[ADM_MAX_ROUTE_COPPS];
+	int port_id[ADM_MAX_ROUTE_COPPS];
 };
 
 struct q6copp;

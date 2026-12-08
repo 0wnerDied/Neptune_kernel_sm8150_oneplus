@@ -365,26 +365,29 @@ static int q6asm_dai_pcm_hw_free(struct snd_soc_component *component,
 	return ret;
 }
 
-static int q6asm_route_pcm(struct q6asm_legacy_app *legacy,
-			   const struct q6asm_dai_rtd *prtd, int dir)
+static int q6asm_route_stream(struct q6asm_legacy_app *legacy,
+			      const struct q6asm_dai_rtd *prtd, int dir)
 {
-	struct q6routing_app_config app_configs[Q6ROUTING_LEGACY_BACKENDS];
+	struct snd_soc_pcm_runtime *fe;
 	const struct q6routing_app_config *configs = NULL;
+	struct mutex *lock = NULL;
 	int fe_id = prtd->fe_id;
 
 	if (legacy) {
-		const struct q6asm_app_stream *stream;
-
 		if (dir < 0 || dir > SNDRV_PCM_STREAM_LAST ||
 		    fe_id < 0 || fe_id >= Q6ASM_NUM_FRONTENDS)
 			return -EINVAL;
-		stream = &legacy->streams[dir][fe_id];
-		guard(mutex)(&legacy->lock);
-		memcpy(app_configs, stream->backends, sizeof(app_configs));
-		configs = app_configs;
+		configs = legacy->streams[dir][fe_id].backends;
+		lock = &legacy->lock;
 	}
 
-	return q6routing_stream_open(fe_id, prtd->perf_mode, prtd->session_id, dir, configs);
+	if (prtd->substream)
+		fe = snd_soc_substream_to_rtd(prtd->substream);
+	else
+		fe = prtd->cstream->private_data;
+
+	return q6routing_stream_open(fe, fe_id, prtd->perf_mode,
+				     prtd->session_id, dir, configs, lock);
 }
 
 static int q6asm_noirq_alloc_region(struct dma_heap *heap, struct device *dev, size_t bytes,
@@ -464,7 +467,7 @@ static int q6asm_noirq_hw_params(struct q6asm_dai_rtd *prtd,
 	if (ret)
 		goto free_buffers;
 
-	ret = q6asm_route_pcm(pdata->legacy_app, prtd, dir);
+	ret = q6asm_route_stream(pdata->legacy_app, prtd, dir);
 	if (ret)
 		goto free_buffers;
 	noirq->routed = true;
@@ -636,7 +639,7 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 		goto open_err;
 	}
 
-	ret = q6asm_route_pcm(pdata->legacy_app, prtd, substream->stream);
+	ret = q6asm_route_stream(pdata->legacy_app, prtd, substream->stream);
 	if (ret) {
 		dev_err(dev, "%s: stream reg failed ret:%d\n", __func__, ret);
 		goto routing_err;
@@ -1391,6 +1394,7 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 				      struct snd_compr_stream *stream,
 				      struct snd_compr_params *params)
 {
+	struct snd_soc_pcm_runtime *fe = stream->private_data;
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 	int dir = stream->direction;
@@ -1429,8 +1433,11 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 		}
 	}
 
-	ret = q6routing_stream_open(prtd->fe_id, LEGACY_PCM_MODE,
-				    prtd->session_id, dir, NULL);
+	if (fe->dai_link->dynamic)
+		snd_soc_dpcm_mutex_lock(fe);
+	ret = q6asm_route_stream(pdata->legacy_app, prtd, dir);
+	if (fe->dai_link->dynamic)
+		snd_soc_dpcm_mutex_unlock(fe);
 	if (ret) {
 		dev_err(dev, "Stream reg failed ret:%d\n", ret);
 		goto routing_err;
