@@ -351,9 +351,12 @@
 };
 
 &cci0_i2c1 {
+	clock-frequency = <400000>;
+
 	camera@1a {
 		compatible = "oneplus,guacamole-imx586";
-		reg = <0x1a>;
+		reg = <0x1a>, <0x51>;
+		reg-names = "sensor", "eeprom";
 
 		clocks = <&camcc CAM_CC_MCLK1_CLK>;
 		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
