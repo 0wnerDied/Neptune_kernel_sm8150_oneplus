@@ -33,6 +33,7 @@ enum q6cal_ioctl_number {
 enum q6cal_target {
 	Q6CAL_UNSUPPORTED,
 	Q6CAL_DMA_ONLY,
+	Q6CAL_VOICE,
 	Q6CAL_CORE,
 	Q6CAL_ADM_CUSTOM,
 	Q6CAL_ADM,
@@ -44,12 +45,15 @@ struct q6cal_route {
 	u8 type;
 };
 
+#define Q6CAL_VOICE_ROUTE(type) \
+	{ IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE) ? Q6CAL_VOICE : Q6CAL_DMA_ONLY, type }
+
 /* The stock loader imports these buffers before its first CORE SET. */
 static const struct q6cal_route q6cal_routes[MAX_CAL_TYPES] = {
-	[CVP_VOCPROC_STATIC_CAL_TYPE] = { Q6CAL_DMA_ONLY },
-	[CVP_VOCPROC_DYNAMIC_CAL_TYPE] = { Q6CAL_DMA_ONLY },
-	[CVS_VOCSTRM_STATIC_CAL_TYPE] = { Q6CAL_DMA_ONLY },
-	[CVP_VOCDEV_CFG_CAL_TYPE] = { Q6CAL_DMA_ONLY },
+	[CVP_VOCPROC_STATIC_CAL_TYPE] = Q6CAL_VOICE_ROUTE(Q6VOICE_CAL_STATIC),
+	[CVP_VOCPROC_DYNAMIC_CAL_TYPE] = Q6CAL_VOICE_ROUTE(Q6VOICE_CAL_DYNAMIC),
+	[CVS_VOCSTRM_STATIC_CAL_TYPE] = Q6CAL_VOICE_ROUTE(Q6VOICE_CAL_STREAM),
+	[CVP_VOCDEV_CFG_CAL_TYPE] = Q6CAL_VOICE_ROUTE(Q6VOICE_CAL_DEVICE),
 	[ADM_CUST_TOPOLOGY_CAL_TYPE] = { Q6CAL_ADM_CUSTOM },
 	[ADM_AUDPROC_CAL_TYPE] = { Q6CAL_ADM, Q6ADM_CAL_AUDPROC },
 	[ADM_AUDVOL_CAL_TYPE] = { Q6CAL_ADM, Q6ADM_CAL_AUDVOL },
@@ -126,6 +130,9 @@ static int q6cal_drop_slot(struct q6cal_slot *slot)
 	case Q6CAL_DMA_ONLY:
 		q6dsp_dma_release_buffer(slot->lease, false);
 		break;
+	case Q6CAL_VOICE:
+		ret = q6voice_cal_set_table(route->type, NULL, NULL, 0, false);
+		break;
 	case Q6CAL_CORE:
 		ret = q6core_legacy_topology(slot->service, Q6CORE_TOPOLOGY_DEALLOC,
 					     alloc, sizeof(*alloc), slot->buffer);
@@ -161,6 +168,10 @@ static int q6cal_alloc(struct q6cal *cal, const struct audio_cal_basic *request,
 	int ret;
 
 	switch (route->target) {
+	case Q6CAL_VOICE:
+		if (number)
+			return -EINVAL;
+		fallthrough;
 	case Q6CAL_DMA_ONLY:
 		compatible = NULL;
 		break;
@@ -190,6 +201,9 @@ static int q6cal_alloc(struct q6cal *cal, const struct audio_cal_basic *request,
 	if (!slot)
 		return -ENOMEM;
 	switch (route->target) {
+	case Q6CAL_VOICE:
+		ret = 0;
+		break;
 	case Q6CAL_DMA_ONLY:
 		/* These 4.14 clients defer their first DSP command until SET or use. */
 		slot->lease = q6dsp_dma_import_buffer(cal->supplier, buffer, &address);
@@ -222,6 +236,45 @@ static int q6cal_alloc(struct q6cal *cal, const struct audio_cal_basic *request,
 	return 0;
 }
 
+static int q6cal_set_voice_table(struct q6cal_slot *slot, const struct audio_cal_basic *request)
+{
+	const struct q6cal_route *route = &q6cal_routes[request->hdr.cal_type];
+	struct q6voice_cal_key key = {};
+	u32 bytes = request->cal_type.cal_data.cal_size;
+	bool per_vocoder = request->cal_type.cal_hdr.version & PER_VOCODER_CAL_BIT_MASK;
+
+	switch (route->type) {
+	case Q6VOICE_CAL_STATIC: {
+		const struct audio_cal_vocproc *cal = (const void *)request;
+		const struct audio_cal_info_vocproc *info = &cal->cal_type.cal_info;
+
+		key.rx_acdb = info->rx_acdb_id;
+		key.tx_acdb = info->tx_acdb_id;
+		break;
+	}
+	case Q6VOICE_CAL_DEVICE: {
+		const struct audio_cal_vocdev_cfg *cal = (const void *)request;
+		const struct audio_cal_info_vocdev_cfg *info = &cal->cal_type.cal_info;
+
+		key.rx_acdb = info->rx_acdb_id;
+		key.tx_acdb = info->tx_acdb_id;
+		break;
+	}
+	case Q6VOICE_CAL_DYNAMIC: {
+		const struct audio_cal_vocvol *cal = (const void *)request;
+		const struct audio_cal_info_vocvol *info = &cal->cal_type.cal_info;
+
+		key.rx_acdb = info->rx_acdb_id;
+		key.tx_acdb = info->tx_acdb_id;
+		break;
+	}
+	}
+	if (bytes && route->type != Q6VOICE_CAL_STREAM &&
+	    (!key.rx_acdb || key.rx_acdb > INT_MAX || !key.tx_acdb || key.tx_acdb > INT_MAX))
+		return -EINVAL;
+	return q6voice_cal_set_table(route->type, &key, slot->buffer, bytes, per_vocoder);
+}
+
 static int q6cal_set(struct q6cal *cal, struct q6cal_slot *slot,
 		     const struct audio_cal_basic *request, size_t size)
 {
@@ -231,6 +284,8 @@ static int q6cal_set(struct q6cal *cal, struct q6cal_slot *slot,
 
 	if (bytes > slot->buffer->size || !IS_ALIGNED(bytes, sizeof(u32)))
 		return -EINVAL;
+	if (q6cal_routes[request->hdr.cal_type].target == Q6CAL_VOICE)
+		return q6cal_set_voice_table(slot, request);
 	if (request->hdr.cal_type == CORE_CUSTOM_TOPOLOGIES_CAL_TYPE)
 		return q6core_legacy_topology(dev, Q6CORE_TOPOLOGY_SET, request, size,
 					     slot->buffer);
@@ -336,11 +391,53 @@ static int q6cal_voice_topology(enum q6cal_ioctl_number nr,
 	return 0;
 }
 
+static enum q6voice_cal_type q6cal_voice_column_type(int type)
+{
+	if (!IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE))
+		return Q6VOICE_CAL_TYPES;
+
+	switch (type) {
+	case CVS_VOCSTRM_STATIC_COL_CAL_TYPE:
+		return Q6VOICE_CAL_STREAM;
+	case CVP_VOCPROC_STATIC_COL_CAL_TYPE:
+		return Q6VOICE_CAL_STATIC;
+	case CVP_VOCPROC_DYNAMIC_COL_CAL_TYPE:
+		return Q6VOICE_CAL_DYNAMIC;
+	default:
+		return Q6VOICE_CAL_TYPES;
+	}
+}
+
+static int q6cal_voice_columns(enum q6cal_ioctl_number nr, enum q6voice_cal_type type,
+			       const struct audio_cal_basic *request)
+{
+	const struct audio_cal_voc_col *record = (const void *)request;
+	const struct audio_cal_type_basic *body = &request->cal_type;
+	const struct audio_cal_info_voc_col *info = &record->cal_type.cal_info;
+	struct q6voice_cal_key key = {};
+	u32 bytes = body->cal_data.cal_size;
+
+	if (body->cal_data.mem_handle > 0 || body->cal_hdr.buffer_number ||
+	    (nr != Q6CAL_SET_NR && bytes))
+		return -EINVAL;
+	if (nr == Q6CAL_ALLOC_NR)
+		return 0;
+	if (nr == Q6CAL_SET_NR) {
+		if (info->rx_acdb_id < 0 || info->tx_acdb_id < 0 ||
+		    (bytes && (bytes < sizeof(u32) || info->data.num_columns > MAX_VOICE_COLUMNS)))
+			return -EINVAL;
+		key.rx_acdb = info->rx_acdb_id;
+		key.tx_acdb = info->tx_acdb_id;
+	}
+	return q6voice_cal_set_columns(type, &key, bytes ? &info->data : NULL, bytes);
+}
+
 static int q6cal_execute(struct q6cal *cal, enum q6cal_ioctl_number nr,
 			 const struct audio_cal_basic *request,
 			 size_t size)
 {
 	const struct audio_cal_type_basic *body = &request->cal_type;
+	enum q6voice_cal_type column_type = q6cal_voice_column_type(request->hdr.cal_type);
 	struct dma_buf *buffer __free(q6cal_dma_buf_put) = NULL;
 	struct device *adm __free(put_device) = NULL;
 	struct q6cal_slot *slot;
@@ -351,6 +448,8 @@ static int q6cal_execute(struct q6cal *cal, enum q6cal_ioctl_number nr,
 		return -ENODEV;
 	if (q6cal_is_voice_topology(request->hdr.cal_type))
 		return q6cal_voice_topology(nr, request);
+	if (column_type != Q6VOICE_CAL_TYPES)
+		return q6cal_voice_columns(nr, column_type, request);
 	if (nr == Q6CAL_SET_NR && request->hdr.cal_type == ADM_TOPOLOGY_CAL_TYPE) {
 		adm = q6cal_find_service(cal, "qcom,q6adm");
 		return adm ? q6adm_set_legacy_topology(adm, request, size) : -ENODEV;
@@ -396,6 +495,7 @@ static long q6cal_ioctl_common(struct file *file, unsigned int cmd, void __user 
 {
 	struct audio_cal_basic *request __free(kfree) = NULL;
 	enum q6cal_ioctl_number nr = _IOC_NR(cmd);
+	enum q6voice_cal_type column_type;
 	size_t expected = sizeof(*request);
 	s32 size;
 
@@ -422,7 +522,15 @@ static long q6cal_ioctl_common(struct file *file, unsigned int cmd, void __user 
 	    request->cal_type.cal_data.cal_size < 0 ||
 	    request->cal_type.cal_hdr.version & ~PER_VOCODER_CAL_BIT_MASK)
 		return -EINVAL;
-	if (nr == Q6CAL_SET_NR && request->hdr.cal_type == ADM_TOPOLOGY_CAL_TYPE)
+	column_type = q6cal_voice_column_type(request->hdr.cal_type);
+	if (nr == Q6CAL_SET_NR && column_type != Q6VOICE_CAL_TYPES) {
+		u32 bytes = request->cal_type.cal_data.cal_size;
+
+		if (bytes > Q6VOICE_CAL_COLUMNS_MAX)
+			return -EINVAL;
+		expected = bytes ? offsetof(struct audio_cal_voc_col, cal_type.cal_info.data) + bytes :
+				   sizeof(struct audio_cal_voc_col);
+	} else if (nr == Q6CAL_SET_NR && request->hdr.cal_type == ADM_TOPOLOGY_CAL_TYPE)
 		expected = sizeof(struct audio_cal_adm_top);
 	else if (nr == Q6CAL_SET_NR && q6cal_is_voice_topology(request->hdr.cal_type))
 		expected = sizeof(struct audio_cal_voc_top);
@@ -433,7 +541,19 @@ static long q6cal_ioctl_common(struct file *file, unsigned int cmd, void __user 
 	else if (nr == Q6CAL_SET_NR && (request->hdr.cal_type == AFE_COMMON_RX_CAL_TYPE ||
 				       request->hdr.cal_type == AFE_COMMON_TX_CAL_TYPE))
 		expected = sizeof(struct audio_cal_afe);
-	else if (nr == Q6CAL_SET_NR && request->hdr.cal_type != CORE_CUSTOM_TOPOLOGIES_CAL_TYPE &&
+	else if (nr == Q6CAL_SET_NR && q6cal_routes[request->hdr.cal_type].target == Q6CAL_VOICE) {
+		switch (q6cal_routes[request->hdr.cal_type].type) {
+		case Q6VOICE_CAL_STATIC:
+			expected = sizeof(struct audio_cal_vocproc);
+			break;
+		case Q6VOICE_CAL_DYNAMIC:
+			expected = sizeof(struct audio_cal_vocvol);
+			break;
+		case Q6VOICE_CAL_DEVICE:
+			expected = sizeof(struct audio_cal_vocdev_cfg);
+			break;
+		}
+	} else if (nr == Q6CAL_SET_NR && request->hdr.cal_type != CORE_CUSTOM_TOPOLOGIES_CAL_TYPE &&
 		 request->hdr.cal_type != ADM_CUST_TOPOLOGY_CAL_TYPE)
 		return -EOPNOTSUPP;
 	if (size != expected)

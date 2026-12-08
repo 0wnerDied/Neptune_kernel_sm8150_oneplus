@@ -104,6 +104,7 @@
 				compatible = "qcom,q6voice-mvm";
 				reg = <APR_SVC_ADSP_MVM>;
 				#sound-dai-cells = <1>;
+				qcom,dma-device = <&audio_dma>;
 				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
 			};
 		};

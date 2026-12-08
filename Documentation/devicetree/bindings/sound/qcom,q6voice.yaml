@@ -23,6 +23,10 @@ properties:
     const: 1
     description: Voice PCM identifier from qcom,q6voice.h
 
+  qcom,dma-device:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Persistent audio DMA supplier for shared calibration
+
 required:
   - compatible
 
@@ -41,6 +45,7 @@ allOf:
     else:
       properties:
         '#sound-dai-cells': false
+        qcom,dma-device: false
   - if:
       properties:
         compatible:
