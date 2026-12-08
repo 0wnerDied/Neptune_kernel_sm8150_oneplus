@@ -17,6 +17,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spinlock.h>
+#include <linux/unaligned.h>
 
 #include <video/mipi_display.h>
 
@@ -1478,14 +1479,14 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 static int dsi_cmd_dma_rx(struct msm_dsi_host *msm_host,
 			u8 *buf, int rx_byte, int pkt_size)
 {
-	u32 *temp, data;
+	u32 data;
 	int i, j = 0, cnt;
 	u32 read_cnt;
-	u8 reg[16];
+	u8 reg[16] = {};
+	u8 *temp = reg;
 	int repeated_bytes = 0;
 	int buf_offset = buf - msm_host->rx_buf;
 
-	temp = (u32 *)reg;
 	cnt = (rx_byte + 3) >> 2;
 	if (cnt > 4)
 		cnt = 4; /* 4 x 32 bits registers only */
@@ -1514,8 +1515,9 @@ static int dsi_cmd_dma_rx(struct msm_dsi_host *msm_host,
 
 	for (i = cnt - 1; i >= 0; i--) {
 		data = dsi_read(msm_host, REG_DSI_RDBK_DATA(i));
-		*temp++ = ntohl(data); /* to host byte order */
-		DBG("data = 0x%x and ntohl(data) = 0x%x", data, ntohl(data));
+		put_unaligned_be32(data, temp);
+		temp += sizeof(data);
+		DBG("readback data = 0x%x", data);
 	}
 
 	for (i = repeated_bytes; i < 16; i++)
