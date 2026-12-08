@@ -4,13 +4,16 @@
  * Copyright (C) 2018-2024 Linaro Ltd.
  */
 
+#include <linux/capability.h>
 #include <linux/errno.h>
 #include <linux/etherdevice.h>
 #include <linux/if_arp.h>
 #include <linux/if_rmnet.h>
 #include <linux/netdevice.h>
+#include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/skbuff.h>
+#include <linux/uaccess.h>
 #include <net/pkt_sched.h>
 
 #include <linux/remoteproc/qcom_rproc.h>
@@ -26,6 +29,25 @@
 #define IPA_NETDEV_NAME		"rmnet_ipa%d"
 #define IPA_NETDEV_TAILROOM	0	/* for padding by mux layer */
 #define IPA_NETDEV_TIMEOUT	10	/* seconds */
+
+#define RMNET_IOCTL_EXTENDED	0x89fd
+#define RMNET_IOCTL_GET_EPID	0x0003
+#define RMNET_IOCTL_GET_EP_PAIR	0x0010
+
+/* Qualcomm msm_rmnet.h has a 20-byte payload shared by all subcommands. */
+struct ipa_rmnet_ioctl {
+	u32 command;
+	union {
+		u32 endpoint;
+		struct {
+			u32 consumer;
+			u32 producer;
+		} pipes;
+		u8 payload[20];
+	};
+};
+
+static_assert(sizeof(struct ipa_rmnet_ioctl) == 24);
 
 enum ipa_modem_state {
 	IPA_MODEM_STATE_STOPPED	= 0,
@@ -209,10 +231,44 @@ void ipa_modem_skb_rx(struct net_device *netdev, struct sk_buff *skb)
 	}
 }
 
+static int ipa_modem_ioctl(struct net_device *netdev, struct ifreq *ifr,
+			   void __user *data, int cmd)
+{
+	struct ipa_priv *priv = netdev_priv(netdev);
+	struct ipa_rmnet_ioctl reply = {};
+
+	if (cmd != RMNET_IOCTL_EXTENDED || priv->ipa->version != IPA_VERSION_4_1 ||
+	    !of_machine_is_compatible("oneplus,guacamole"))
+		return -EOPNOTSUPP;
+
+	if (!ns_capable(dev_net(netdev)->user_ns, CAP_NET_ADMIN))
+		return -EPERM;
+
+	if (get_user(reply.command, (u32 __user *)data))
+		return -EFAULT;
+
+	switch (reply.command) {
+	case RMNET_IOCTL_GET_EPID:
+		/* QMI DPM identifies the embedded IPA peripheral as instance 1. */
+		reply.endpoint = 1;
+		break;
+	case RMNET_IOCTL_GET_EP_PAIR:
+		/* The QMI client names the pipes from the modem's perspective. */
+		reply.pipes.consumer = priv->tx->endpoint_id;
+		reply.pipes.producer = priv->rx->endpoint_id;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	return copy_to_user(data, &reply, sizeof(reply)) ? -EFAULT : 0;
+}
+
 static const struct net_device_ops ipa_modem_ops = {
 	.ndo_open	= ipa_open,
 	.ndo_stop	= ipa_stop,
 	.ndo_start_xmit	= ipa_start_xmit,
+	.ndo_siocdevprivate = ipa_modem_ioctl,
 };
 
 /** ipa_modem_netdev_setup() - netdev setup function for the modem */
