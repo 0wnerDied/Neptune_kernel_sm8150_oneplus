@@ -561,6 +561,55 @@
 		function = "gpio";
 		drive-strength = <8>;
 		bias-pull-up;
+	};
+
+	qup_uart13_default: qup-uart13-default-state {
+		cts-rx-pins {
+			pins = "gpio43", "gpio46";
+			function = "qup13";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		rts-pins {
+			pins = "gpio44";
+			function = "qup13";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		tx-pins {
+			pins = "gpio45";
+			function = "qup13";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+
+	qup_uart13_sleep: qup-uart13-sleep-state {
+		cts-rx-pins {
+			pins = "gpio43", "gpio46";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		rts-pins {
+			pins = "gpio44";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		tx-pins {
+			pins = "gpio45";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+};
+
 &uart2 {
 	pinctrl-0 = <&debug_uart_active>;
 	pinctrl-1 = <&debug_uart_idle>;
@@ -569,6 +618,21 @@
 	status = "okay";
 };
 
+&uart13 {
+	pinctrl-0 = <&qup_uart13_default>;
+	pinctrl-1 = <&qup_uart13_sleep>;
+	pinctrl-names = "default", "sleep";
+	uart-has-rtscts;
+
+	bluetooth {
+		compatible = "qcom,wcn3990-bt";
+		firmware-name = "crnv21.bin", "crbtfw21.tlv";
+		max-speed = <3200000>;
+		vddch0-supply = <&vreg_l11c_3p3>;
+		vddio-supply = <&vreg_l1a_0p75>;
+		vddrf-supply = <&vreg_l2c_1p3>;
+		vddxo-supply = <&vreg_l7a_1p8>;
+		status = "disabled";
 	};
 };
 
@@ -588,10 +652,6 @@
 &vreg_l17a_3p0 {
 	regulator-min-microvolt = <3008000>;
 };
-	dai@8 {
-		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
-	};
-
 			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
 			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
 			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
@@ -600,8 +660,6 @@
 
 &gpucc {
 	qcom,qmp = <&aoss_qmp>;
-};
-
 &slpi_smp2p {
 	wakeup-source;
 
@@ -616,6 +674,12 @@
 		#address-cells = <0>;
 		#interrupt-cells = <2>;
 	};
+};
+
+	dai@8 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
+	};
+
 };
 
 &q6routing {
