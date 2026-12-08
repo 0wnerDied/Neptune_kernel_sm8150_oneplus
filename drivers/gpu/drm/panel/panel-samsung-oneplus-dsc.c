@@ -23,6 +23,7 @@
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
+#include <drm/msm_dpu.h>
 
 enum samsung_oneplus_hbm_state {
 	SAMSUNG_ONEPLUS_HBM_OFF,
@@ -71,8 +72,10 @@ struct samsung_oneplus_dsc {
 	struct device_attribute hbm_brightness_attr;
 	struct device_attribute aod_attr;
 	struct device_attribute notify_aod_attr;
+	struct device_attribute notify_dim_attr;
+	struct device_attribute notify_fppress_attr;
 	struct samsung_oneplus_seed_attr seed_attrs[SAMSUNG_ONEPLUS_SEED_COUNT - 1];
-	struct attribute *connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 5];
+	struct attribute *connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 7];
 	struct attribute_group connector_group;
 	struct drm_connector *sysfs_connector;
 	enum samsung_oneplus_hbm_state hbm_state;
@@ -87,6 +90,8 @@ struct samsung_oneplus_dsc {
 	u8 control_display;
 	bool shutting_down;
 	bool prepared;
+	bool fingerprint_registered;
+	bool optical_hbm;
 	bool loading_effect;
 	bool loading_effect_applied;
 	bool loading_effect_requested;
@@ -480,6 +485,126 @@ static int samsung_oneplus_dsc_hbm_off(struct samsung_oneplus_dsc *ctx)
 	return 0;
 }
 
+/*
+ * The S6E3HC2 optical gain table is calibrated against the normal
+ * backlight level. The final HBM packet programs a separate level.
+ */
+static const struct {
+	u16 level;
+	u8 alpha;
+} samsung_oneplus_optical_alpha[] = {
+	{ 0, 255 }, { 1, 241 }, { 2, 240 }, { 3, 238 }, { 4, 236 },
+	{ 6, 235 }, { 10, 231 }, { 20, 223 }, { 30, 216 }, { 45, 208 },
+	{ 70, 197 }, { 100, 185 }, { 150, 175 }, { 227, 153 }, { 300, 136 },
+	{ 400, 118 }, { 500, 102 }, { 600, 89 }, { 800, 66 }, { 1023, 42 },
+};
+
+static int samsung_oneplus_fingerprint_alpha(void *data)
+{
+	struct samsung_oneplus_dsc *ctx = data;
+	unsigned int i;
+	int x, xa, xb, ya, yb, delta, fraction;
+
+	guard(mutex)(&ctx->io_lock);
+	if (!ctx->prepared || !ctx->brightness)
+		return -EPIPE;
+
+	x = ctx->brightness;
+	for (i = 1; i < ARRAY_SIZE(samsung_oneplus_optical_alpha); i++) {
+		xb = samsung_oneplus_optical_alpha[i].level;
+		if (x > xb)
+			continue;
+		xa = samsung_oneplus_optical_alpha[i - 1].level;
+		ya = samsung_oneplus_optical_alpha[i - 1].alpha;
+		yb = samsung_oneplus_optical_alpha[i].alpha;
+		delta = yb - ya;
+		fraction = 2 * delta * (x - xa) / (xb - xa);
+		return ya + fraction / 2 + fraction % 2 +
+		       2 * (x - xa) * (x - xb) / delta / (xa - xb);
+	}
+
+	return samsung_oneplus_optical_alpha[ARRAY_SIZE(samsung_oneplus_optical_alpha) - 1].alpha;
+}
+
+static int samsung_oneplus_fingerprint_hbm(void *data, bool enable)
+{
+	struct samsung_oneplus_dsc *ctx = data;
+	int ret;
+
+	guard(mutex)(&ctx->io_lock);
+	if (!enable) {
+		if (!ctx->optical_hbm)
+			return 0;
+
+		ret = samsung_oneplus_dsc_hbm_off(ctx);
+		if (ret)
+			samsung_oneplus_dsc_write_brightness(ctx, 0);
+		else
+			ctx->optical_hbm = false;
+		return ret;
+	}
+
+	if (!ctx->prepared || !ctx->brightness)
+		return -EPIPE;
+	if (ctx->optical_hbm && ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_ON)
+		return 0;
+	if (!ctx->optical_hbm && ctx->hbm_state != SAMSUNG_ONEPLUS_HBM_OFF)
+		return -EBUSY;
+	if (ctx->optical_hbm) {
+		ret = samsung_oneplus_dsc_hbm_off(ctx);
+		if (ret)
+			return ret;
+	}
+
+	ctx->optical_hbm = true;
+	ret = samsung_oneplus_dsc_program_hbm(ctx, true);
+	if (ret) {
+		if (samsung_oneplus_dsc_hbm_off(ctx))
+			samsung_oneplus_dsc_write_brightness(ctx, 0);
+		else
+			ctx->optical_hbm = false;
+		return ret;
+	}
+
+	ctx->hbm_state = SAMSUNG_ONEPLUS_HBM_ON;
+	return 0;
+}
+
+static const struct msm_dpu_fingerprint_panel_ops samsung_oneplus_fingerprint_ops = {
+	.read_dim_alpha = samsung_oneplus_fingerprint_alpha,
+	.set_hbm = samsung_oneplus_fingerprint_hbm,
+};
+
+static ssize_t samsung_oneplus_notify_fingerprint(struct device *dev,
+						  const char *buf, size_t count,
+						  enum msm_dpu_fingerprint_request request)
+{
+	struct drm_connector *connector = dev_get_drvdata(dev);
+	unsigned int enable;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &enable);
+	if (ret)
+		return ret;
+	if (enable > 1)
+		return -EOPNOTSUPP;
+
+	ret = msm_dpu_set_fingerprint_request(connector, request, enable);
+	return ret ? ret : count;
+}
+
+static ssize_t notify_dim_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	return samsung_oneplus_notify_fingerprint(dev, buf, count, MSM_DPU_FINGERPRINT_DIM);
+}
+
+static ssize_t notify_fppress_store(struct device *dev, struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	return samsung_oneplus_notify_fingerprint(dev, buf, count, MSM_DPU_FINGERPRINT_PRESS);
+}
+
 static ssize_t hbm_show(struct device *dev, struct device_attribute *attr,
 			char *buf)
 {
@@ -506,6 +631,8 @@ static ssize_t hbm_store(struct device *dev, struct device_attribute *attr,
 		return -EOPNOTSUPP;
 
 	guard(mutex)(&ctx->io_lock);
+	if (ctx->optical_hbm)
+		return -EBUSY;
 	if (!level) {
 		ret = ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_OFF ? 0 :
 			samsung_oneplus_dsc_hbm_off(ctx);
@@ -603,6 +730,8 @@ static ssize_t hbm_brightness_store(struct device *dev, struct device_attribute 
 	guard(mutex)(&ctx->io_lock);
 	/* The Android attribute reports the last request, even with HBM idle. */
 	ctx->hbm_brightness = level;
+	if (ctx->optical_hbm)
+		return count;
 	if (!ctx->prepared || ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_ON)
 		return count;
 
@@ -716,6 +845,12 @@ static void samsung_oneplus_dsc_remove_connector_attrs(struct samsung_oneplus_ds
 		if (connector->kdev)
 			sysfs_remove_group(&connector->kdev->kobj, &ctx->connector_group);
 	}
+	if (ctx->fingerprint_registered) {
+		msm_dpu_unregister_fingerprint_panel(connector);
+		ctx->fingerprint_registered = false;
+		ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 4] = NULL;
+		ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 5] = NULL;
+	}
 	ctx->sysfs_connector = NULL;
 	drm_connector_put(connector);
 	drm_dev_put(drm);
@@ -744,9 +879,23 @@ static void samsung_oneplus_dsc_connector_attrs(struct samsung_oneplus_dsc *ctx,
 	if (!connector->kdev)
 		return;
 
+	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_FOD) &&
+	    !msm_dpu_register_fingerprint_panel(connector, &samsung_oneplus_fingerprint_ops, ctx)) {
+		ctx->fingerprint_registered = true;
+		ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 4] = &ctx->notify_dim_attr.attr;
+		ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 5] =
+			&ctx->notify_fppress_attr.attr;
+	}
+
 	ret = sysfs_create_group(&connector->kdev->kobj, &ctx->connector_group);
 	if (ret) {
 		dev_warn(&ctx->dsi->dev, "failed to add connector attributes: %d\n", ret);
+		if (ctx->fingerprint_registered) {
+			msm_dpu_unregister_fingerprint_panel(connector);
+			ctx->fingerprint_registered = false;
+			ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 4] = NULL;
+			ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 5] = NULL;
+		}
 		return;
 	}
 
@@ -965,6 +1114,7 @@ static int samsung_oneplus_dsc_unprepare(struct drm_panel *panel)
 	regulator_bulk_disable(ARRAY_SIZE(samsung_oneplus_dsc_supplies),
 			       ctx->supplies);
 	ctx->hbm_state = SAMSUNG_ONEPLUS_HBM_OFF;
+	ctx->optical_hbm = false;
 
 	return 0;
 }
@@ -1047,6 +1197,7 @@ static const struct drm_panel_funcs samsung_oneplus_dsc_panel_funcs = {
 static int samsung_oneplus_dsc_bl_update_status(struct backlight_device *bl)
 {
 	struct samsung_oneplus_dsc *ctx = bl_get_data(bl);
+	int ret;
 
 	guard(mutex)(&ctx->io_lock);
 	ctx->brightness = backlight_get_brightness(bl);
@@ -1055,8 +1206,12 @@ static int samsung_oneplus_dsc_bl_update_status(struct backlight_device *bl)
 
 	if (ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_ON && ctx->brightness)
 		return 0;
-	if (ctx->hbm_state != SAMSUNG_ONEPLUS_HBM_OFF)
-		return samsung_oneplus_dsc_hbm_off(ctx);
+	if (ctx->hbm_state != SAMSUNG_ONEPLUS_HBM_OFF) {
+		ret = samsung_oneplus_dsc_hbm_off(ctx);
+		if (!ret)
+			ctx->optical_hbm = false;
+		return ret;
+	}
 	return samsung_oneplus_dsc_write_brightness(ctx, ctx->brightness);
 }
 
@@ -1142,6 +1297,12 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 	sysfs_attr_init(&ctx->notify_aod_attr.attr);
 	ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 2] = &ctx->aod_attr.attr;
 	ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 3] = &ctx->notify_aod_attr.attr;
+	ctx->notify_dim_attr = (struct device_attribute)
+		__ATTR(notify_dim, 0644, NULL, notify_dim_store);
+	ctx->notify_fppress_attr = (struct device_attribute)
+		__ATTR(notify_fppress, 0644, NULL, notify_fppress_store);
+	sysfs_attr_init(&ctx->notify_dim_attr.attr);
+	sysfs_attr_init(&ctx->notify_fppress_attr.attr);
 	ctx->connector_group.attrs = ctx->connector_attrs;
 
 	dsi->lanes = 4;

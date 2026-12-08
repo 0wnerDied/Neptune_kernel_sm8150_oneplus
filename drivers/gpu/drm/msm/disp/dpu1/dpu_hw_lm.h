@@ -44,6 +44,14 @@ struct dpu_hw_lm_ops {
 		u16 fg_alpha, u16 bg_alpha, uint32_t blend_op);
 
 	/**
+	 * @setup_dim_layer: Program an inclusive black layer for one mixer
+	 * @clear_dim_layer: Clear the previously programmed dim stage
+	 */
+	void (*setup_dim_layer)(struct dpu_hw_mixer *ctx, enum dpu_stage stage,
+				u16 width, u16 height, u8 alpha);
+	void (*clear_dim_layer)(struct dpu_hw_mixer *ctx);
+
+	/**
 	 * @setup_alpha_out: Alpha color component selection from either fg or bg
 	 */
 	void (*setup_alpha_out)(struct dpu_hw_mixer *ctx, uint32_t mixer_op);
@@ -98,6 +106,7 @@ struct dpu_hw_mixer {
 
 	/* store mixer info specific to display */
 	struct dpu_hw_mixer_cfg cfg;
+	enum dpu_stage dim_stage;
 };
 
 /**

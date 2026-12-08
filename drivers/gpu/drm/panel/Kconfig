@@ -977,6 +977,15 @@ config DRM_PANEL_SAMSUNG_ONEPLUS_DSC
 	  The driver supports the native resolution at 60 and 90 Hz and
 	  controls brightness through DSI commands.
 
+config DRM_PANEL_SAMSUNG_ONEPLUS_FOD
+	bool "OnePlus 7 Pro optical fingerprint display control"
+	depends on DRM_PANEL_SAMSUNG_ONEPLUS_DSC=y && DRM_MSM=y && DRM_MSM_DPU
+	help
+	  Enable the normal-screen optical fingerprint display sequence and the
+	  vendor connector attributes that request it on the OnePlus 7 Pro.
+	  A matching Guacamole MSM DPU connector supplies the dim layer and
+	  confirms a normal-screen pressed overlay with its frame interrupt.
+
 config DRM_PANEL_SAMSUNG_S6E3FA7
 	tristate "Samsung S6E3FA7 panel driver"
 	depends on OF

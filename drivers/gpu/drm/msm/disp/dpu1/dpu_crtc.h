@@ -204,6 +204,8 @@ struct dpu_crtc {
  * @hw_ctls       : List of active ctl paths
  * @crc_source    : CRC source
  * @crc_frame_skip_count: Number of frames skipped before getting CRC
+ * @fingerprint_dim_alpha: Requested opacity of the optical dim layer
+ * @fingerprint_dim_stage: Validated blend stage for the optical dim layer
  */
 struct dpu_crtc_state {
 	struct drm_crtc_state base;
@@ -225,6 +227,13 @@ struct dpu_crtc_state {
 
 	enum dpu_crtc_crc_source crc_source;
 	int crc_frame_skip_count;
+
+	bool fingerprint_dim_enabled;
+	bool fingerprint_press_requested;
+	bool fingerprint_press_visible;
+	u8 fingerprint_dim_alpha;
+	int fingerprint_result;
+	enum dpu_stage fingerprint_dim_stage;
 };
 
 #define to_dpu_crtc_state(x) \

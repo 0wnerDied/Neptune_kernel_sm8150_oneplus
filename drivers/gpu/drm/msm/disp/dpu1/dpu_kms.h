@@ -56,12 +56,20 @@
 
 extern bool dpu_use_virtual_planes;
 
+struct msm_dpu_fingerprint_panel_ops;
+
 struct dpu_kms {
 	struct msm_kms base;
 	struct drm_device *dev;
 	const struct dpu_mdss_cfg *catalog;
 	const struct qcom_ubwc_cfg_data *mdss;
 	struct drm_property *plane_cust;
+
+	struct mutex fingerprint_lock; /* Serialize operations on the attached panel. */
+	struct drm_connector *fingerprint_connector;
+	struct drm_crtc *fingerprint_owner;
+	const struct msm_dpu_fingerprint_panel_ops *fingerprint_ops;
+	void *fingerprint_data;
 
 	/* io/register spaces: */
 	void __iomem *mmio, *vbif;
