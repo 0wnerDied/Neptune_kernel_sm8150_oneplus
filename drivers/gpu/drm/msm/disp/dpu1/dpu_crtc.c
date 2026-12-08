@@ -1183,6 +1183,7 @@ static bool dpu_crtc_kickoff_fingerprint_release(struct drm_crtc *crtc,
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
 	enum msm_dpu_fingerprint_scene scene = MSM_DPU_FINGERPRINT_NORMAL;
+	struct drm_connector *connector;
 	bool wait;
 	int ret;
 
@@ -1192,7 +1193,11 @@ static bool dpu_crtc_kickoff_fingerprint_release(struct drm_crtc *crtc,
 
 	if (cstate->fingerprint_doze && cstate->fingerprint_request != DPU_FINGERPRINT_AUTH_DONE)
 		scene = MSM_DPU_FINGERPRINT_DOZE;
-	wait = scene == MSM_DPU_FINGERPRINT_DOZE && kms->fingerprint_ready;
+	/* Withdraw readiness after the replacement frame reaches the panel. */
+	connector = kms->fingerprint_connector;
+	wait = kms->fingerprint_ready && connector && connector->state->crtc == crtc &&
+	       encoder->encoder_type == DRM_MODE_ENCODER_DSI &&
+	       dpu_encoder_get_intf_mode(encoder) == INTF_MODE_CMD;
 	ret = dpu_crtc_fingerprint_hbm_off(kms, crtc, scene, wait);
 	WRITE_ONCE(cstate->fingerprint_result, ret);
 	if (!wait || ret)
