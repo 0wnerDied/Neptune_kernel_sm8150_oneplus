@@ -13,6 +13,22 @@
 			size = <0x0 0x200000>;
 			no-map;
 		};
+
+		/* Reserve everything outside each SLPI bank's 34-bit window. */
+		sdsp_rpc_cb1_iova: sdsp-rpc-cb1-iova {
+			iommu-addresses = <&sdsp_rpc_cb1 0 0 1 0x80000000>,
+					  <&sdsp_rpc_cb1 1 0xf8000000 2 0x08000000>;
+		};
+
+		sdsp_rpc_cb2_iova: sdsp-rpc-cb2-iova {
+			iommu-addresses = <&sdsp_rpc_cb2 0 0 2 0x80000000>,
+					  <&sdsp_rpc_cb2 2 0xf8000000 1 0x08000000>;
+		};
+
+		sdsp_rpc_cb3_iova: sdsp-rpc-cb3-iova {
+			iommu-addresses = <&sdsp_rpc_cb3 0 0 3 0x80000000>,
+					  <&sdsp_rpc_cb3 3 0xf8000000 0 0x08000000>;
+		};
 	};
 };
 
@@ -39,4 +55,31 @@
 
 &remoteproc_slpi {
 	status = "okay";
+
+	glink-edge {
+		fastrpc {
+			compatible = "qcom,sm8150-sdsp-fastrpc", "qcom,fastrpc";
+			#address-cells = <2>;
+			#size-cells = <2>;
+
+			sdsp_rpc_cb1: compute-cb@1 {
+				reg = <0 1 0 0>;
+				memory-region = <&sdsp_rpc_cb1_iova>;
+				dma-coherent;
+			};
+
+			sdsp_rpc_cb2: compute-cb@2 {
+				reg = <0 2 0 0>;
+				memory-region = <&sdsp_rpc_cb2_iova>;
+				dma-coherent;
+			};
+
+			sdsp_rpc_cb3: compute-cb@3 {
+				reg = <0 3 0 0>;
+				memory-region = <&sdsp_rpc_cb3_iova>;
+				qcom,nsessions = <4>;
+				dma-coherent;
+			};
+		};
+	};
 };

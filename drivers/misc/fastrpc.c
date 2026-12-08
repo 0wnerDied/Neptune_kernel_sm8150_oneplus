@@ -304,6 +304,7 @@ struct fastrpc_soc_data {
 	u32 dma_addr_bits_cdsp;
 	u32 dma_addr_bits_default;
 	bool poll_mode_supported;
+	bool iova_has_sid;
 };
 
 struct fastrpc_channel_ctx {
@@ -378,6 +379,8 @@ static struct workqueue_struct *fastrpc_workqueue;
 /* Extract SMMU PA from consolidated IOVA */
 static inline dma_addr_t fastrpc_ipa_to_dma_addr(struct fastrpc_channel_ctx *cctx, dma_addr_t iova)
 {
+	if (cctx->soc_data->iova_has_sid)
+		return iova;
 	if (!cctx->soc_data->sid_pos)
 		return 0;
 	return iova & GENMASK_ULL(cctx->soc_data->sid_pos - 1, 0);
@@ -390,7 +393,16 @@ static inline dma_addr_t fastrpc_ipa_to_dma_addr(struct fastrpc_channel_ctx *cct
 static inline u64 fastrpc_sid_offset(struct fastrpc_channel_ctx *cctx,
 				     struct fastrpc_session_ctx *sctx)
 {
+	if (cctx->soc_data->iova_has_sid)
+		return 0;
 	return (u64)sctx->sid << cctx->soc_data->sid_pos;
+}
+
+static bool fastrpc_valid_iova(struct fastrpc_user *fl, dma_addr_t addr)
+{
+	const struct fastrpc_soc_data *soc = fl->cctx->soc_data;
+
+	return !soc->iova_has_sid || (u64)addr >> soc->sid_pos == fl->sctx->sid;
 }
 
 static void fastrpc_free_map(struct kref *ref)
@@ -561,6 +573,11 @@ static int fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 
 	buf = *obuf;
 
+	if (!fastrpc_valid_iova(fl, buf->dma_addr)) {
+		fastrpc_buf_free(buf);
+		*obuf = NULL;
+		return -ERANGE;
+	}
 	if (fl->sctx && fl->sctx->sid)
 		buf->dma_addr += fastrpc_sid_offset(fl->cctx, fl->sctx);
 
@@ -972,6 +989,11 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd, u64 len, u32 attr
 	}
 	map->table = table;
 
+	if (!(attr & FASTRPC_ATTR_SECUREMAP) &&
+	    !fastrpc_valid_iova(fl, sg_dma_address(table->sgl))) {
+		err = -ERANGE;
+		goto get_err;
+	}
 	if (attr & FASTRPC_ATTR_SECUREMAP)
 		map->dma_addr = sg_phys(map->table->sgl);
 	else
@@ -2811,7 +2833,7 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
 	int i, sessions = 0;
 	unsigned long flags;
 	u32 dma_bits;
-	u32 sid = 0;
+	u64 sid = 0;
 	int rc;
 
 	cctx = dev_get_drvdata(dev->parent);
@@ -2819,19 +2841,28 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
 		return -EINVAL;
 
 	of_property_read_u32(dev->of_node, "qcom,nsessions", &sessions);
-	if (of_property_read_u32(dev->of_node, "reg", &sid))
+	if (of_property_read_reg(dev->of_node, 0, &sid, NULL))
 		dev_info(dev, "FastRPC Session ID not specified in DT\n");
+	if (sid > INT_MAX)
+		return -EINVAL;
 
 	dma_bits = cctx->soc_data->dma_addr_bits_default;
 	if (cctx->domain_id == CDSP_DOMAIN_ID)
 		dma_bits = cctx->soc_data->dma_addr_bits_cdsp;
 
-	rc = dma_set_mask(dev, DMA_BIT_MASK(dma_bits));
+	domain = iommu_get_domain_for_dev(dev);
+	if (cctx->soc_data->iova_has_sid) {
+		if (!sid || sid >= BIT(dma_bits - cctx->soc_data->sid_pos) ||
+		    !domain || !iommu_is_dma_domain(domain))
+			return -EINVAL;
+		rc = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(dma_bits));
+	} else {
+		rc = dma_set_mask(dev, DMA_BIT_MASK(dma_bits));
+	}
 	if (rc) {
 		dev_err(dev, "%u-bit DMA enable failed\n", dma_bits);
 		return rc;
 	}
-	domain = iommu_get_domain_for_dev(dev);
 
 	spin_lock_irqsave(&cctx->lock, flags);
 	if (cctx->sesscount >= FASTRPC_MAX_SESSIONS) {
@@ -2951,6 +2982,12 @@ static const struct fastrpc_soc_data default_soc_data = {
 	.sid_pos = 32,
 	.dma_addr_bits_cdsp = 32,
 	.dma_addr_bits_default = 32,
+};
+
+static const struct fastrpc_soc_data sm8150_sdsp_soc_data = {
+	.sid_pos = 32,
+	.dma_addr_bits_default = 34,
+	.iova_has_sid = true,
 };
 
 /*
@@ -3262,6 +3299,7 @@ unlock:
 
 static const struct of_device_id fastrpc_rpmsg_of_match[] = {
 	{ .compatible = "qcom,kaanapali-fastrpc", .data = &kaanapali_soc_data },
+	{ .compatible = "qcom,sm8150-sdsp-fastrpc", .data = &sm8150_sdsp_soc_data },
 	{ .compatible = "qcom,fastrpc", .data = &default_soc_data },
 	{ }
 };
