@@ -32,6 +32,32 @@ fscrypt_get_devices(struct super_block *sb,
 	return 1;
 }
 
+bool fscrypt_legacy_ice_supported(struct super_block *sb)
+{
+	const struct blk_crypto_config cfg = {
+		.crypto_mode = BLK_ENCRYPTION_MODE_AES_256_XTS,
+		.data_unit_size = 4096,
+		.dun_bytes = sizeof(__le64),
+		.key_type = BLK_CRYPTO_KEY_TYPE_RAW,
+		.flags = BLK_CRYPTO_CFG_ALLOW_HW,
+	};
+	struct block_device *devs[FSCRYPT_MAX_DEVICES];
+	unsigned int num_devs;
+
+	if (!(sb->s_flags & SB_INLINECRYPT) || sb->s_blocksize != 4096 ||
+	    !sb->s_cop->has_32bit_inodes || !sb->s_cop->has_stable_inodes ||
+	    !sb->s_cop->has_stable_inodes(sb) ||
+	    fscrypt_max_file_dun_bits(sb, sb->s_blocksize_bits) > 32)
+		return false;
+
+	num_devs = fscrypt_get_devices(sb, devs);
+	for (unsigned int i = 0; i < num_devs; i++)
+		if (!blk_crypto_config_supported_natively(devs[i], &cfg))
+			return false;
+
+	return true;
+}
+
 static unsigned int fscrypt_get_dun_bytes(const struct fscrypt_inode_info *ci)
 {
 	const struct super_block *sb = ci->ci_inode->i_sb;
@@ -41,7 +67,8 @@ static unsigned int fscrypt_get_dun_bytes(const struct fscrypt_inode_info *ci)
 	if (flags & FSCRYPT_POLICY_FLAG_DIRECT_KEY)
 		return offsetofend(union fscrypt_iv, nonce);
 
-	if (flags & FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64)
+	if ((flags & FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64) ||
+	    ci->ci_mode == &fscrypt_modes[FSCRYPT_MODE_PRIVATE])
 		return sizeof(__le64);
 
 	if (flags & FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32)
