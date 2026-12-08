@@ -1,0 +1,445 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Guacamole STM8S Dash transport.
+ * Based on the OnePlus SM8150 fast-charge driver.
+ */
+
+#include <crypto/sha2.h>
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
+#include <linux/i2c.h>
+#include <linux/interrupt.h>
+#include <linux/kref.h>
+#include <linux/miscdevice.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/proc_fs.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+#include <linux/unaligned.h>
+
+#define DASH_FLASH_ADDRESS		0x01
+#define DASH_FLASH_READ			0x03
+#define DASH_FLASH_START		0x8800
+#define DASH_FLASH_END			0xa000
+#define DASH_FLASH_BLOCK_SIZE		16
+#define DASH_FLASH_ROW_SIZE		(2 * DASH_FLASH_BLOCK_SIZE)
+#define DASH_FLASH_RECORD_SIZE		(DASH_FLASH_ROW_SIZE + sizeof(u16))
+#define DASH_FLASH_RECORDS		((DASH_FLASH_END - DASH_FLASH_START) / \
+					 DASH_FLASH_ROW_SIZE)
+#define DASH_IMAGE_SIZE			(DASH_FLASH_RECORD_SIZE * DASH_FLASH_RECORDS)
+
+#define DASH_NOTIFY_FIRMWARE_UPDATE	_IO(0xff, 1)
+#define DASH_NOTIFY_REQUEST_IRQ		_IO(0xff, 13)
+
+enum dash_irq_state {
+	DASH_IRQ_MASKED,
+	DASH_IRQ_ARMED,
+	DASH_IRQ_PENDING,
+};
+
+/* SHA-256 of the STM8S MCL image carried by Guacamole Ice-umaru dashd. */
+static const u8 dash_image_digest[SHA256_DIGEST_SIZE] = {
+	0x48, 0x19, 0x5c, 0x4a, 0x2a, 0x4e, 0xd4, 0x60,
+	0x6a, 0xe1, 0x6a, 0xd7, 0x5d, 0x0c, 0xf9, 0x1f,
+	0x32, 0x6d, 0xbe, 0x00, 0x41, 0x65, 0x65, 0xff,
+	0xa1, 0x3e, 0x4e, 0xfb, 0x07, 0xf4, 0x80, 0x3b,
+};
+
+struct oneplus_dash {
+	struct gpio_desc *reset;
+	struct gpio_desc *clock;
+	struct gpio_desc *data;
+	struct miscdevice misc;
+	struct proc_dir_entry *warp_node;
+	/* Serialize GPIO transactions and changes to the application state. */
+	struct mutex lock;
+	struct kref ref;
+	wait_queue_head_t wait;
+	atomic_t irq_state;
+	int irq;
+	bool firmware_seen;
+	bool running;
+	bool removed;
+};
+
+static int dash_reset(struct oneplus_dash *dash, bool application)
+{
+	int ret;
+
+	ret = gpiod_set_value_cansleep(dash->clock, application);
+	if (ret)
+		return ret;
+	if (application)
+		usleep_range(10000, 11000);
+	else
+		usleep_range(1000, 1100);
+
+	ret = gpiod_set_value_cansleep(dash->reset, 1);
+	if (ret)
+		return ret;
+	if (application)
+		usleep_range(10000, 11000);
+	else
+		usleep_range(1000, 1100);
+
+	ret = gpiod_set_value_cansleep(dash->reset, 0);
+	if (ret)
+		return ret;
+	if (application)
+		usleep_range(5000, 5500);
+
+	return 0;
+}
+
+static int dash_verify_flash(struct i2c_client *client)
+{
+	u8 address[] = { DASH_FLASH_START >> 8, DASH_FLASH_START & 0xff };
+	u8 record[DASH_FLASH_RECORD_SIZE], digest[SHA256_DIGEST_SIZE];
+	struct sha256_ctx sha;
+	unsigned int addr;
+	int ret;
+
+	/* Set the bootloader read pointer. This command does not write flash. */
+	ret = i2c_smbus_write_i2c_block_data(client, DASH_FLASH_ADDRESS,
+					     sizeof(address), address);
+	if (ret)
+		return ret;
+
+	sha256_init(&sha);
+	for (addr = DASH_FLASH_START; addr < DASH_FLASH_END;
+	     addr += DASH_FLASH_ROW_SIZE) {
+		put_unaligned_le16(addr, record);
+		usleep_range(2000, 2100);
+		ret = i2c_smbus_read_i2c_block_data(client, DASH_FLASH_READ,
+						    DASH_FLASH_BLOCK_SIZE,
+						    record + sizeof(u16));
+		if (ret != DASH_FLASH_BLOCK_SIZE)
+			return ret < 0 ? ret : -EIO;
+
+		usleep_range(2000, 2100);
+		ret = i2c_smbus_read_i2c_block_data(client, DASH_FLASH_READ,
+						    DASH_FLASH_BLOCK_SIZE,
+						    record + sizeof(u16) +
+						    DASH_FLASH_BLOCK_SIZE);
+		if (ret != DASH_FLASH_BLOCK_SIZE)
+			return ret < 0 ? ret : -EIO;
+
+		sha256_update(&sha, record, sizeof(record));
+	}
+	sha256_final(&sha, digest);
+	if (memcmp(digest, dash_image_digest, sizeof(digest))) {
+		dev_err(&client->dev, "unexpected STM8S flash digest: %*phN\n",
+			(int)sizeof(digest), digest);
+		return -EKEYREJECTED;
+	}
+
+	return 0;
+}
+
+static void dash_free(struct kref *ref)
+{
+	struct oneplus_dash *dash = container_of(ref, struct oneplus_dash, ref);
+
+	kfree(dash);
+}
+
+static void dash_put(void *data)
+{
+	struct oneplus_dash *dash = data;
+
+	kref_put(&dash->ref, dash_free);
+}
+
+static int dash_open(struct inode *inode, struct file *file)
+{
+	struct oneplus_dash *dash = container_of(file->private_data,
+					       struct oneplus_dash, misc);
+
+	kref_get(&dash->ref);
+	file->private_data = dash;
+	return stream_open(inode, file);
+}
+
+static int dash_release(struct inode *inode, struct file *file)
+{
+	dash_put(file->private_data);
+	return 0;
+}
+
+static ssize_t dash_write(struct file *file, const char __user *buf,
+			  size_t size, loff_t *pos)
+{
+	struct oneplus_dash *dash = file->private_data;
+	u8 digest[SHA256_DIGEST_SIZE];
+	u8 *image;
+
+	if (size != DASH_IMAGE_SIZE)
+		return -EINVAL;
+
+	image = memdup_user(buf, size);
+	if (IS_ERR(image))
+		return PTR_ERR(image);
+
+	sha256(image, size, digest);
+	kfree(image);
+	if (memcmp(digest, dash_image_digest, sizeof(digest)))
+		return -EKEYREJECTED;
+
+	guard(mutex)(&dash->lock);
+	if (dash->removed)
+		return -ENODEV;
+
+	dash->firmware_seen = true;
+	return size;
+}
+
+static irqreturn_t dash_irq(int irq, void *data)
+{
+	struct oneplus_dash *dash = data;
+
+	if (atomic_cmpxchg(&dash->irq_state, DASH_IRQ_ARMED, DASH_IRQ_PENDING) ==
+	    DASH_IRQ_ARMED) {
+		disable_irq_nosync(irq);
+		wake_up_interruptible(&dash->wait);
+	}
+
+	return IRQ_HANDLED;
+}
+
+static void dash_arm_irq(struct oneplus_dash *dash)
+{
+	atomic_set(&dash->irq_state, DASH_IRQ_ARMED);
+	enable_irq(dash->irq);
+}
+
+static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct oneplus_dash *dash = file->private_data;
+	int ret;
+
+	guard(mutex)(&dash->lock);
+	if (dash->removed)
+		return -ENODEV;
+
+	switch (cmd) {
+	case DASH_NOTIFY_FIRMWARE_UPDATE:
+		if (!dash->firmware_seen)
+			return -ENODATA;
+		if (!dash->running) {
+			ret = dash_reset(dash, true);
+			if (ret)
+				return ret;
+			dash->running = true;
+			dash_arm_irq(dash);
+		}
+		return 0;
+	case DASH_NOTIFY_REQUEST_IRQ:
+		if (!dash->running)
+			return -EAGAIN;
+		switch (atomic_read(&dash->irq_state)) {
+		case DASH_IRQ_PENDING:
+			return -EBUSY;
+		case DASH_IRQ_ARMED:
+			return 0;
+		default:
+			break;
+		}
+
+		ret = gpiod_set_value_cansleep(dash->clock, 0);
+		if (ret)
+			return ret;
+		usleep_range(10000, 11000);
+		ret = gpiod_set_value_cansleep(dash->clock, 1);
+		if (ret)
+			return ret;
+		dash_arm_irq(dash);
+		return 0;
+	default:
+		return -ENOTTY;
+	}
+}
+
+static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
+			 loff_t *pos)
+{
+	struct oneplus_dash *dash = file->private_data;
+	int i, bit, ret;
+	u8 frame = 0;
+
+	if (!size)
+		return 0;
+
+	for (;;) {
+		if (!(file->f_flags & O_NONBLOCK)) {
+			ret = wait_event_interruptible(dash->wait,
+						       READ_ONCE(dash->removed) ||
+						       atomic_read(&dash->irq_state) ==
+						       DASH_IRQ_PENDING);
+			if (ret)
+				return ret;
+		}
+
+		mutex_lock(&dash->lock);
+		if (dash->removed) {
+			mutex_unlock(&dash->lock);
+			return -ENODEV;
+		}
+		if (atomic_cmpxchg(&dash->irq_state, DASH_IRQ_PENDING,
+				   DASH_IRQ_MASKED) == DASH_IRQ_PENDING)
+			break;
+		mutex_unlock(&dash->lock);
+
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+	}
+
+	/* A reader can observe PENDING before the handler masks the IRQ. */
+	synchronize_irq(dash->irq);
+	for (i = 0; i < 7; i++) {
+		ret = gpiod_set_value_cansleep(dash->clock, 0);
+		if (ret)
+			goto out;
+		usleep_range(1000, 1100);
+		ret = gpiod_set_value_cansleep(dash->clock, 1);
+		if (ret)
+			goto out;
+		usleep_range(19000, 20000);
+		bit = gpiod_get_value_cansleep(dash->data);
+		if (bit < 0) {
+			ret = bit;
+			goto out;
+		}
+		frame = (frame << 1) | bit;
+	}
+
+	ret = put_user(frame, buf) ? -EFAULT : sizeof(frame);
+out:
+	mutex_unlock(&dash->lock);
+	return ret;
+}
+
+static const struct file_operations dash_fops = {
+	.owner = THIS_MODULE,
+	.open = dash_open,
+	.release = dash_release,
+	.read = dash_read,
+	.write = dash_write,
+	.unlocked_ioctl = dash_ioctl,
+	.compat_ioctl = dash_ioctl,
+};
+
+static int dash_warp_present(struct seq_file *seq, void *unused)
+{
+	/* dashd uses the existence of this file to select the MCL image. */
+	return 0;
+}
+
+static int dash_probe(struct i2c_client *client)
+{
+	struct device *dev = &client->dev;
+	struct gpio_descs *switches;
+	struct oneplus_dash *dash;
+	int ret, restore_ret;
+
+	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_I2C_BLOCK))
+		return -EOPNOTSUPP;
+
+	dash = kzalloc_obj(*dash);
+	if (!dash)
+		return -ENOMEM;
+	kref_init(&dash->ref);
+	mutex_init(&dash->lock);
+	init_waitqueue_head(&dash->wait);
+	atomic_set(&dash->irq_state, DASH_IRQ_MASKED);
+
+	ret = devm_add_action_or_reset(dev, dash_put, dash);
+	if (ret)
+		return ret;
+
+	/* Leave the USB switch in its normal position. */
+	switches = devm_gpiod_get_array(dev, "usb-switch", GPIOD_OUT_LOW);
+	if (IS_ERR(switches))
+		return dev_err_probe(dev, PTR_ERR(switches), "USB switch GPIOs\n");
+	if (switches->ndescs != 2)
+		return -EINVAL;
+
+	dash->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR(dash->reset))
+		return dev_err_probe(dev, PTR_ERR(dash->reset), "MCU reset GPIO\n");
+	dash->clock = devm_gpiod_get(dev, "clock", GPIOD_OUT_LOW);
+	if (IS_ERR(dash->clock))
+		return dev_err_probe(dev, PTR_ERR(dash->clock), "MCU clock GPIO\n");
+	dash->data = devm_gpiod_get(dev, "data", GPIOD_IN);
+	if (IS_ERR(dash->data))
+		return dev_err_probe(dev, PTR_ERR(dash->data), "MCU data GPIO\n");
+
+	dash->irq = gpiod_to_irq(dash->data);
+	if (dash->irq < 0)
+		return dev_err_probe(dev, dash->irq, "MCU IRQ mapping\n");
+	ret = devm_request_irq(dev, dash->irq, dash_irq,
+			       IRQF_TRIGGER_RISING | IRQF_NO_AUTOEN, "dash-mcu",
+			       dash);
+	if (ret)
+		return dev_err_probe(dev, ret, "MCU interrupt\n");
+
+	ret = dash_reset(dash, false);
+	if (!ret)
+		ret = dash_verify_flash(client);
+	restore_ret = dash_reset(dash, true);
+	if (ret || restore_ret)
+		return dev_err_probe(dev, ret ?: restore_ret,
+				     "MCU firmware verification/start\n");
+
+	dash->warp_node = proc_create_single("warp_chg_exit", 0444, NULL,
+					     dash_warp_present);
+	if (!dash->warp_node)
+		return -ENOMEM;
+
+	dash->misc.minor = MISC_DYNAMIC_MINOR;
+	dash->misc.name = "dash";
+	dash->misc.parent = dev;
+	dash->misc.fops = &dash_fops;
+	ret = misc_register(&dash->misc);
+	if (ret) {
+		proc_remove(dash->warp_node);
+		return ret;
+	}
+
+	i2c_set_clientdata(client, dash);
+	return 0;
+}
+
+static void dash_remove(struct i2c_client *client)
+{
+	struct oneplus_dash *dash = i2c_get_clientdata(client);
+
+	misc_deregister(&dash->misc);
+	proc_remove(dash->warp_node);
+
+	scoped_guard(mutex, &dash->lock) {
+		WRITE_ONCE(dash->removed, true);
+		if (atomic_xchg(&dash->irq_state, DASH_IRQ_MASKED) == DASH_IRQ_ARMED)
+			disable_irq(dash->irq);
+	}
+	wake_up_interruptible(&dash->wait);
+}
+
+static const struct of_device_id dash_match[] = {
+	{ .compatible = "oneplus,guacamole-dash" },
+	{ .compatible = "" },
+};
+MODULE_DEVICE_TABLE(of, dash_match);
+
+static struct i2c_driver dash_driver = {
+	.driver = {
+		.name = "oneplus-dash",
+		.of_match_table = dash_match,
+	},
+	.probe = dash_probe,
+	.remove = dash_remove,
+};
+module_i2c_driver(dash_driver);
+
+MODULE_DESCRIPTION("OnePlus Guacamole Dash MCU transport");
+MODULE_LICENSE("GPL");

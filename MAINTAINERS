@@ -20432,6 +20432,12 @@ F:	drivers/usb/gadget/function/f_cdev.c
 F:	include/linux/oneplus/guacamole.h
 F:	scripts/oneplus/ice-vintf/
 
+ONEPLUS GUACAMOLE DASH CONTROLLER
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/power/supply/oneplus,guacamole-dash.yaml
+F:	drivers/power/supply/oneplus_dash.c
+
 ONEPLUS GUACAMOLE NPU
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
