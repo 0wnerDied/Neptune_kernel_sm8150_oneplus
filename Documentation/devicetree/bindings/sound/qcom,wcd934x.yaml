@@ -56,6 +56,9 @@ properties:
   vdd-io-supply:
     description: A reference to the 1.8V I/O supply
 
+  vdd-3v3-supply:
+    description: A reference to the board's 3.3 V codec supply, if present
+
   vdd-micbias-supply:
     description: A reference to the micbias supply
 
