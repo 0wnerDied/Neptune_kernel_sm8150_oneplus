@@ -55,6 +55,10 @@ properties:
 
   monitored-battery: true
 
+  qcom,fuel-gauge:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: External battery fuel gauge providing SMB5 battery telemetry.
+
   qcom,usb-data-controller:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: USB gadget controller attached to the SMB5 USB input port.
