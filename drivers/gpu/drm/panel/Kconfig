@@ -996,6 +996,15 @@ config DRM_PANEL_SAMSUNG_ONEPLUS_FOD
 	  A matching Guacamole MSM DPU connector supplies the dim layer and
 	  confirms a normal-screen pressed overlay with its frame interrupt.
 
+config DRM_PANEL_SAMSUNG_ONEPLUS_GAMMA
+	bool "OnePlus 7 Pro panel refresh gamma calibration"
+	depends on DRM_PANEL_SAMSUNG_ONEPLUS_DSC=y && ONEPLUS_BOOT_MODE
+	help
+	  Capture the Guacamole Samsung panel's factory 60 and 90 Hz gamma
+	  calibration and restore the table for the selected mode after reset.
+	  A panel production revision check limits capture to supported units.
+	  The driver uses the panel startup settings if calibration fails.
+
 config DRM_PANEL_SAMSUNG_S6E3FA7
 	tristate "Samsung S6E3FA7 panel driver"
 	depends on OF
