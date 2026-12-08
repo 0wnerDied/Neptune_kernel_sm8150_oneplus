@@ -197,7 +197,7 @@ int icnss_driver_event_post(enum icnss_driver_event_type type,
 {
 	struct icnss_driver_event *event;
 	unsigned long irq_flags;
-	int gfp = GFP_KERNEL;
+	gfp_t gfp = GFP_KERNEL;
 	int ret = 0;
 
 	if (!penv)

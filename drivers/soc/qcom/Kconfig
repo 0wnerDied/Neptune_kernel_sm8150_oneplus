@@ -261,6 +261,28 @@ config QCOM_WCNSS_CTRL
 	  Client driver for the WCNSS_CTRL SMD channel, used to download nv
 	  firmware to a newly booted WCNSS chip.
 
+config ICNSS
+	tristate "Qualcomm SM8150 integrated WLAN platform"
+	depends on ARM64 && ARCH_QCOM && NET
+	depends on ARM_SMMU && IOMMU_DMA && QCOM_Q6V5_PAS && QCOM_SMP2P
+	select QRTR
+	select QCOM_PDR_HELPERS
+	help
+	  Manage firmware memory, power and recovery for the WCN3990 WLAN
+	  block on SM8150 when using the Qualcomm SNOC host driver.
+	  The platform uses MPSS for firmware startup and recovery and
+	  reserves a translated DMA aperture for WLAN and IPA.
+	  The module is named icnss.
+
+config ICNSS_DEBUG
+	bool "Qualcomm SM8150 WLAN firmware debug support"
+	depends on ICNSS && DEBUG_FS
+	help
+	  Expose firmware counters, register diagnostics and firmware test
+	  commands under the icnss debugfs directory. Enable assertion
+	  checks for unexpected firmware state during platform development.
+	  Debug commands use the same WLFW connection as the platform.
+
 config QCOM_APR
 	tristate "Qualcomm APR/GPR Bus (Asynchronous/Generic Packet Router)"
 	depends on RPMSG
