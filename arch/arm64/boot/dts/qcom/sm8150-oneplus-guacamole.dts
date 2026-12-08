@@ -515,6 +515,10 @@
 	qcom,dma-device = <&audio_dma>;
 };
 
+&q6core {
+	qcom,dma-device = <&audio_dma>;
+};
+
 &soc {
 	goodix_fp {
 		compatible = "goodix,gf9508";
