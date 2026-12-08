@@ -980,6 +980,15 @@ config VIDEO_DW9807_VCM
 	  capability. This is designed for linear control of
 	  voice coil motors, controlled via I2C serial interface.
 
+config VIDEO_GUACAMOLE_VCM
+	tristate "OnePlus 7 Pro camera lens voice coils"
+	depends on GPIOLIB && OF && REGULATOR
+	select V4L2_ASYNC
+	select V4L2_CCI_I2C
+	help
+	  Control the AK7374 and LC898217XC rear camera focus motors on
+	  the OnePlus 7 Pro using the factory module variant.
+
 config VIDEO_LC898217XC
 	tristate "LC898217XC lens voice coil support"
 	select V4L2_CCI_I2C
