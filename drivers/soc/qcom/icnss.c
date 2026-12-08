@@ -3664,14 +3664,10 @@ static int icnss_probe(struct platform_device *pdev)
 		     priv->mem_base_va);
 
 	for (i = 0; i < ICNSS_MAX_IRQ_REGISTRATIONS; i++) {
-		res = platform_get_resource(priv->pdev, IORESOURCE_IRQ, i);
-		if (!res) {
-			icnss_pr_err("Fail to get IRQ-%d\n", i);
-			ret = -ENODEV;
+		ret = platform_get_irq(pdev, i);
+		if (ret < 0)
 			goto out;
-		} else {
-			priv->ce_irqs[i] = res->start;
-		}
+		priv->ce_irqs[i] = ret;
 	}
 
 	if (of_property_present(dev->of_node, "qcom,wlan-msa-fixed-region")) {
