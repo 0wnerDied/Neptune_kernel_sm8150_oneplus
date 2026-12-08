@@ -4,19 +4,22 @@
 $id: http://devicetree.org/schemas/media/i2c/oneplus,guacamole-lc898124ep3.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: OnePlus 7 Pro main camera onsemi LC898124EP3 OIS controller
+title: OnePlus 7 Pro onsemi LC898124EP3 camera OIS controller
 
 maintainers:
   - 0wnerDied <l7z@0b1t.tech>
 
 description:
   The main camera modules use an LC898124EP3 configured as an SPI master
-  with an LSM6DSM gyroscope. The module EEPROM identifies the actuator
-  fitted to the camera and selects the corresponding controller firmware.
+  with an LSM6DSM gyroscope. The telephoto module's controller receives
+  gyroscope data from the master. The shared module EEPROM identifies
+  the actuators and selects the corresponding controller firmware.
 
 properties:
   compatible:
-    const: oneplus,guacamole-lc898124ep3
+    enum:
+      - oneplus,guacamole-lc898124ep3
+      - oneplus,guacamole-lc898124ep3-telephoto
 
   reg:
     maxItems: 1
@@ -25,10 +28,10 @@ properties:
     description: 1.8 V digital interface supply
 
   vdda-supply:
-    description: 2.8 V actuator supply
+    description: Analogue actuator supply
 
   vddd-supply:
-    description: 2.856 V controller supply
+    description: Digital controller supply
 
   nvmem:
     description: Main camera module EEPROM
@@ -37,14 +40,34 @@ properties:
   nvmem-names:
     const: module
 
+  oneplus,gyro-master:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Main camera OIS controller supplying gyroscope samples
+
 required:
   - compatible
   - reg
   - vddio-supply
   - vdda-supply
   - vddd-supply
-  - nvmem
-  - nvmem-names
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: oneplus,guacamole-lc898124ep3-telephoto
+    then:
+      required:
+        - oneplus,gyro-master
+      properties:
+        nvmem: false
+        nvmem-names: false
+    else:
+      required:
+        - nvmem
+        - nvmem-names
+      properties:
+        oneplus,gyro-master: false
 
 additionalProperties: false
 

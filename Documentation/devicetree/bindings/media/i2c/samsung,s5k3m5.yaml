@@ -43,6 +43,7 @@ allOf:
       properties:
         vdda-input-supply: false
         focus-actuator: false
+        ois-controller: false
 
 properties:
   compatible:
@@ -72,6 +73,10 @@ properties:
   focus-actuator:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: Focus motor controller for the OnePlus 7 Pro module.
+
+  ois-controller:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optical image stabilization controller for the OnePlus 7 Pro module.
 
   vdda-supply:
     description: Sensor analogue supply, switched on the OnePlus 7 Pro.
