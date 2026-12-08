@@ -25,6 +25,7 @@
 #include <linux/err.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iommu-dma.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -110,6 +111,31 @@ static struct arm_smmu_domain *to_smmu_domain(struct iommu_domain *dom)
 
 static struct platform_driver arm_smmu_driver;
 static const struct iommu_ops arm_smmu_ops;
+
+static bool arm_smmu_video_secure_device(struct device *dev)
+{
+	return of_device_is_compatible(dev->of_node,
+				       "qcom,sm8150-venus-secure-context") ||
+	       of_device_is_compatible(dev->of_node, "qcom,sm8150-dpu-protected");
+}
+
+#if IS_ENABLED(CONFIG_ARM_SMMU_QCOM)
+struct arm_smmu_domain *arm_smmu_get_video_domain(struct device *dev)
+{
+	struct iommu_domain *domain;
+
+	if (!dev || !arm_smmu_video_secure_device(dev) || !device_is_bound(dev) ||
+	    !use_dma_iommu(dev))
+		return NULL;
+
+	domain = iommu_get_domain_for_dev(dev);
+	if (!domain || domain->owner != &arm_smmu_ops ||
+	    domain->type != IOMMU_DOMAIN_DMA || domain != iommu_get_dma_domain(dev))
+		return NULL;
+
+	return to_smmu_domain(domain);
+}
+#endif
 
 #ifdef CONFIG_ARM_SMMU_LEGACY_DT_BINDINGS
 static struct device_node *dev_get_dev_node(struct device *dev)
@@ -686,8 +712,11 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 	irqreturn_t (*context_fault)(int irq, void *dev);
 
 	mutex_lock(&smmu_domain->init_mutex);
-	if (smmu_domain->smmu)
+	if (smmu_domain->smmu) {
+		if (arm_smmu_video_secure_device(dev) || smmu_domain->video_pgtable)
+			ret = qcom_video_domain_matches(smmu_domain, dev) ? 0 : -EINVAL;
 		goto out_unlock;
+	}
 
 	/*
 	 * Mapping the requested stage onto what we support is surprisingly
@@ -822,6 +851,12 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 	if (smmu_domain->pgtbl_quirks)
 		pgtbl_cfg.quirks |= smmu_domain->pgtbl_quirks;
 
+	if (arm_smmu_video_secure_device(dev)) {
+		ret = qcom_video_domain_init(smmu_domain, &pgtbl_cfg, dev);
+		if (ret)
+			goto out_clear_smmu;
+	}
+
 	pgtbl_ops = alloc_io_pgtable_ops(fmt, &pgtbl_cfg, smmu_domain);
 	if (!pgtbl_ops) {
 		ret = -ENOMEM;
@@ -831,11 +866,13 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 	/* Update the domain's page sizes to reflect the page table format */
 	domain->pgsize_bitmap = pgtbl_cfg.pgsize_bitmap;
 
-	if (pgtbl_cfg.quirks & IO_PGTABLE_QUIRK_ARM_TTBR1) {
-		domain->geometry.aperture_start = ~0UL << ias;
-		domain->geometry.aperture_end = ~0UL;
-	} else {
-		domain->geometry.aperture_end = (1UL << ias) - 1;
+	if (!smmu_domain->video_pgtable) {
+		if (pgtbl_cfg.quirks & IO_PGTABLE_QUIRK_ARM_TTBR1) {
+			domain->geometry.aperture_start = ~0UL << ias;
+			domain->geometry.aperture_end = ~0UL;
+		} else {
+			domain->geometry.aperture_end = (1UL << ias) - 1;
+		}
 	}
 
 	domain->geometry.force_aperture = true;
@@ -875,6 +912,7 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 	return 0;
 
 out_clear_smmu:
+	qcom_video_domain_free(smmu_domain);
 	__arm_smmu_free_bitmap(smmu->context_map, cfg->cbndx);
 	smmu_domain->smmu = NULL;
 out_unlock:
@@ -908,6 +946,7 @@ static void arm_smmu_destroy_domain_context(struct arm_smmu_domain *smmu_domain)
 	}
 
 	free_io_pgtable_ops(smmu_domain->pgtbl_ops);
+	qcom_video_domain_free(smmu_domain);
 	__arm_smmu_free_bitmap(smmu->context_map, cfg->cbndx);
 
 	arm_smmu_rpm_put(smmu);
@@ -1235,6 +1274,9 @@ static int arm_smmu_attach_dev_identity(struct iommu_domain *domain,
 					struct device *dev,
 					struct iommu_domain *old)
 {
+	if (arm_smmu_video_secure_device(dev))
+		return -EPERM;
+
 	return arm_smmu_attach_dev_type(dev, S2CR_TYPE_BYPASS);
 }
 
@@ -1606,6 +1648,9 @@ static void arm_smmu_get_resv_regions(struct device *dev,
 	struct iommu_resv_region *region;
 	int prot = IOMMU_WRITE | IOMMU_NOEXEC | IOMMU_MMIO;
 
+	if (arm_smmu_video_secure_device(dev))
+		return;
+
 	region = iommu_alloc_resv_region(MSI_IOVA_BASE, MSI_IOVA_LENGTH,
 					 prot, IOMMU_RESV_SW_MSI, GFP_KERNEL);
 	if (!region)
@@ -1620,6 +1665,9 @@ static int arm_smmu_def_domain_type(struct device *dev)
 {
 	struct arm_smmu_master_cfg *cfg = dev_iommu_priv_get(dev);
 	const struct arm_smmu_impl *impl = cfg->smmu->impl;
+
+	if (arm_smmu_video_secure_device(dev))
+		return IOMMU_DOMAIN_DMA;
 
 	if (using_legacy_binding)
 		return IOMMU_DOMAIN_IDENTITY;
