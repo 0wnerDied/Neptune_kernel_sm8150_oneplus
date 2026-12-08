@@ -1920,6 +1920,9 @@ static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 	struct bq27xxx_reg_cache cache = {0, };
 	bool has_singe_flag = di->opts & BQ27XXX_O_ZERO;
 
+	if (di->bus_lease)
+		return;
+
 	cache.flags = bq27xxx_read(di, BQ27XXX_REG_FLAGS, has_singe_flag);
 	if (di->chip == BQ27000 && (cache.flags & 0xff) == 0xff)
 		cache.flags = -ENODEV; /* bq27000 hdq read error */
@@ -2120,16 +2123,11 @@ static int bq27xxx_simple_value(int value,
 	return 0;
 }
 
-static int bq27xxx_battery_get_property(struct power_supply *psy,
+static int bq27xxx_battery_read_property(struct bq27xxx_device_info *di,
 					enum power_supply_property psp,
 					union power_supply_propval *val)
 {
 	int ret = 0;
-	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
-
-	guard(mutex)(&di->lock);
-	if (time_is_before_jiffies(di->last_update + 5 * HZ))
-		bq27xxx_battery_update_unlocked(di);
 
 	if (psp != POWER_SUPPLY_PROP_PRESENT && di->cache.flags < 0)
 		return di->cache.flags;
@@ -2218,6 +2216,99 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 	return ret;
 }
 
+struct bq27541_property_sample {
+	union power_supply_propval value;
+	int error;
+};
+
+struct bq27541_bus_lease {
+	struct device *owner;
+	struct bq27541_property_sample samples[];
+};
+
+static int bq27xxx_battery_get_property(struct power_supply *psy,
+					       enum power_supply_property psp,
+					       union power_supply_propval *val)
+{
+	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
+	unsigned int i;
+
+	guard(mutex)(&di->lock);
+	if (di->bus_lease) {
+		for (i = 0; i < psy->desc->num_properties; i++) {
+			if (psy->desc->properties[i] != psp)
+				continue;
+			*val = di->bus_lease->samples[i].value;
+			return di->bus_lease->samples[i].error;
+		}
+		return -EINVAL;
+	}
+
+	if (time_is_before_jiffies(di->last_update + 5 * HZ))
+		bq27xxx_battery_update_unlocked(di);
+	return bq27xxx_battery_read_property(di, psp, val);
+}
+
+/**
+ * bq27541_hold_bus() - quiesce AP transfers before an external MCU takes over
+ * @psy: BQ27541 supply linked as a supplier of @owner
+ * @owner: consumer responsible for returning bus ownership to the AP
+ *
+ * Cache the available gauge properties while the AP still owns the bus.
+ * The consumer must stop the MCU from using the bus before releasing it.
+ */
+int bq27541_hold_bus(struct power_supply *psy, struct device *owner)
+{
+	struct bq27xxx_device_info *di;
+	struct bq27541_bus_lease *lease;
+	unsigned int i;
+
+	if (!psy || !owner || psy->desc->get_property != bq27xxx_battery_get_property)
+		return -EINVAL;
+	di = power_supply_get_drvdata(psy);
+	if (di->chip != BQ27541)
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&di->lock);
+	if (di->removed)
+		return -ENODEV;
+	if (di->bus_lease)
+		return -EBUSY;
+
+	lease = kzalloc_flex(*lease, samples, psy->desc->num_properties);
+	if (!lease)
+		return -ENOMEM;
+	lease->owner = owner;
+	bq27xxx_battery_update_unlocked(di);
+	for (i = 0; i < psy->desc->num_properties; i++)
+		lease->samples[i].error = bq27xxx_battery_read_property(di,
+						psy->desc->properties[i],
+						&lease->samples[i].value);
+	di->bus_lease = lease;
+	cancel_delayed_work(&di->work);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(bq27541_hold_bus);
+
+void bq27541_release_bus(struct power_supply *psy, struct device *owner)
+{
+	struct bq27xxx_device_info *di;
+
+	if (!psy || !owner || psy->desc->get_property != bq27xxx_battery_get_property)
+		return;
+	di = power_supply_get_drvdata(psy);
+
+	guard(mutex)(&di->lock);
+	if (!di->bus_lease || di->bus_lease->owner != owner)
+		return;
+
+	kfree(di->bus_lease);
+	di->bus_lease = NULL;
+	if (!di->removed)
+		mod_delayed_work(system_percpu_wq, &di->work, 0);
+}
+EXPORT_SYMBOL_GPL(bq27541_release_bus);
+
 static void bq27xxx_external_power_changed(struct power_supply *psy)
 {
 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
@@ -2287,6 +2378,8 @@ void bq27xxx_battery_teardown(struct bq27xxx_device_info *di)
 	/* Set removed to avoid bq27xxx_battery_update() re-queuing the work */
 	mutex_lock(&di->lock);
 	di->removed = true;
+	kfree(di->bus_lease);
+	di->bus_lease = NULL;
 	mutex_unlock(&di->lock);
 }
 EXPORT_SYMBOL_GPL(bq27xxx_battery_teardown);

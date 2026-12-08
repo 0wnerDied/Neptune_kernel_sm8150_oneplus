@@ -9,17 +9,21 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
 #include <linux/kref.h>
 #include <linux/ktime.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pinctrl/consumer.h>
+#include <linux/pm_wakeup.h>
+#include <linux/power/bq27xxx_battery.h>
 #include <linux/proc_fs.h>
 #include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 #define DASH_FLASH_ADDRESS		0x01
 #define DASH_FLASH_READ			0x03
@@ -37,6 +41,14 @@
 #define DASH_NOTIFY_FAST_ABSENT		_IOW(0xff, 3, int)
 #define DASH_NOTIFY_REQUEST_IRQ		_IO(0xff, 13)
 #define DASH_MCU_RX_SETTLE_US		25000
+#define DASH_GAUGE_WATCHDOG_MS		15000
+
+#define DASH_SOC_MIN			1
+#define DASH_SOC_MIN_AT_LOW_VOLTAGE	3
+#define DASH_SOC_MAX			85
+#define DASH_MIN_VOLTAGE_UV		3450000
+#define DASH_MIN_TEMP_DECIC		125
+#define DASH_MAX_TEMP_DECIC		430
 
 enum dash_mcu_event {
 	DASH_MCU_FAST_PRESENT = 0x52,
@@ -64,6 +76,11 @@ struct oneplus_dash {
 	struct pinctrl *pins;
 	struct pinctrl_state *rx_pins;
 	struct pinctrl_state *tx_pins;
+	struct power_supply *gauge;
+	struct file *gauge_file;
+	struct wakeup_source *gauge_ws;
+	struct delayed_work gauge_watchdog;
+	unsigned long gauge_deadline;
 	struct miscdevice misc;
 	struct proc_dir_entry *warp_node;
 	/* Serialize GPIO transactions and changes to the application state. */
@@ -167,6 +184,29 @@ static void dash_put(void *data)
 	kref_put(&dash->ref, dash_free);
 }
 
+static void dash_release_gauge(struct oneplus_dash *dash)
+{
+	if (!dash->gauge_file)
+		return;
+
+	cancel_delayed_work(&dash->gauge_watchdog);
+	bq27541_release_bus(dash->gauge, dash->misc.parent);
+	dash->gauge_file = NULL;
+	__pm_relax(dash->gauge_ws);
+}
+
+static void dash_gauge_watchdog(struct work_struct *work)
+{
+	struct oneplus_dash *dash = container_of(to_delayed_work(work),
+					       struct oneplus_dash, gauge_watchdog);
+
+	guard(mutex)(&dash->lock);
+	if (dash->gauge_file && time_after_eq(jiffies, dash->gauge_deadline)) {
+		dash->pending_event = 0;
+		dash_release_gauge(dash);
+	}
+}
+
 static int dash_open(struct inode *inode, struct file *file)
 {
 	struct oneplus_dash *dash = container_of(file->private_data,
@@ -179,7 +219,13 @@ static int dash_open(struct inode *inode, struct file *file)
 
 static int dash_release(struct inode *inode, struct file *file)
 {
-	dash_put(file->private_data);
+	struct oneplus_dash *dash = file->private_data;
+
+	scoped_guard(mutex, &dash->lock) {
+		if (dash->gauge_file == file)
+			dash_release_gauge(dash);
+	}
+	dash_put(dash);
 	return 0;
 }
 
@@ -228,6 +274,52 @@ static void dash_arm_irq(struct oneplus_dash *dash)
 {
 	atomic_set(&dash->irq_state, DASH_IRQ_ARMED);
 	enable_irq(dash->irq);
+}
+
+static int dash_prepare_gauge(struct oneplus_dash *dash, struct file *file)
+{
+	union power_supply_propval temp, capacity, voltage;
+	int ret;
+
+	if (dash->pending_event != DASH_MCU_FAST_PRESENT)
+		return -ENODATA;
+	if (!dash->gauge || !dash->tx_pins)
+		return -EOPNOTSUPP;
+	if (dash->gauge_file)
+		return -EBUSY;
+
+	ret = bq27541_hold_bus(dash->gauge, dash->misc.parent);
+	if (ret)
+		return ret;
+	ret = power_supply_get_property(dash->gauge, POWER_SUPPLY_PROP_TEMP, &temp);
+	if (ret)
+		goto release;
+	ret = power_supply_get_property(dash->gauge, POWER_SUPPLY_PROP_CAPACITY,
+					&capacity);
+	if (ret)
+		goto release;
+	ret = power_supply_get_property(dash->gauge, POWER_SUPPLY_PROP_VOLTAGE_NOW,
+					&voltage);
+	if (ret)
+		goto release;
+	if (temp.intval < DASH_MIN_TEMP_DECIC || temp.intval > DASH_MAX_TEMP_DECIC ||
+	    capacity.intval < DASH_SOC_MIN || capacity.intval > DASH_SOC_MAX ||
+	    (voltage.intval < DASH_MIN_VOLTAGE_UV &&
+	     capacity.intval < DASH_SOC_MIN_AT_LOW_VOLTAGE)) {
+		ret = -ERANGE;
+		goto release;
+	}
+
+	dash->gauge_file = file;
+	__pm_stay_awake(dash->gauge_ws);
+	dash->gauge_deadline = jiffies + msecs_to_jiffies(DASH_GAUGE_WATCHDOG_MS);
+	mod_delayed_work(system_percpu_wq, &dash->gauge_watchdog,
+			 msecs_to_jiffies(DASH_GAUGE_WATCHDOG_MS));
+	return 0;
+
+release:
+	bq27541_release_bus(dash->gauge, dash->misc.parent);
+	return ret;
 }
 
 static int dash_restore_rx(struct oneplus_dash *dash)
@@ -303,10 +395,11 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case DASH_NOTIFY_FAST_PRESENT:
 		/* dashd passes a scalar command offset despite the _IOW encoding. */
 		if (arg == cmd + 1)
-			return -EOPNOTSUPP;
+			return dash_prepare_gauge(dash, file);
 		if (arg != cmd + 2 && arg != cmd + 3)
 			return -EINVAL;
 		ret = dash_reject_fast_charge(dash, DASH_MCU_FAST_PRESENT);
+		dash_release_gauge(dash);
 		return ret ?: (arg == cmd + 3 ? -EOPNOTSUPP : 0);
 	case DASH_NOTIFY_FAST_ABSENT:
 		if (arg == cmd + 2)
@@ -327,6 +420,7 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		}
 
 		dash->pending_event = 0;
+		dash_release_gauge(dash);
 		if (dash->tx_pins) {
 			ret = dash_restore_rx(dash);
 			if (ret)
@@ -406,6 +500,8 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 		frame = (frame << 1) | bit;
 	}
 
+	if (frame == DASH_MCU_FAST_ABSENT)
+		dash_release_gauge(dash);
 	if (put_user(frame, buf)) {
 		ret = -EFAULT;
 		goto out;
@@ -433,6 +529,11 @@ static int dash_warp_present(struct seq_file *seq, void *unused)
 	return 0;
 }
 
+static void dash_unregister_wakeup_source(void *data)
+{
+	wakeup_source_unregister(data);
+}
+
 static int dash_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -449,11 +550,33 @@ static int dash_probe(struct i2c_client *client)
 	kref_init(&dash->ref);
 	mutex_init(&dash->lock);
 	init_waitqueue_head(&dash->wait);
+	INIT_DELAYED_WORK(&dash->gauge_watchdog, dash_gauge_watchdog);
 	atomic_set(&dash->irq_state, DASH_IRQ_MASKED);
 
 	ret = devm_add_action_or_reset(dev, dash_put, dash);
 	if (ret)
 		return ret;
+
+	if (device_property_present(dev, "oneplus,fuel-gauge")) {
+		dash->gauge = devm_power_supply_get_by_reference(dev,
+								 "oneplus,fuel-gauge");
+		if (IS_ERR(dash->gauge))
+			return dev_err_probe(dev, PTR_ERR(dash->gauge), "fuel gauge\n");
+		if (!dash->gauge)
+			return -EPROBE_DEFER;
+		if (!device_link_add(dev, dash->gauge->dev.parent,
+				     DL_FLAG_AUTOREMOVE_CONSUMER))
+			return -EINVAL;
+		if (IS_ENABLED(CONFIG_PM_SLEEP)) {
+			dash->gauge_ws = wakeup_source_register(dev, "dash-gauge");
+			if (!dash->gauge_ws)
+				return -ENOMEM;
+			ret = devm_add_action_or_reset(dev, dash_unregister_wakeup_source,
+						       dash->gauge_ws);
+			if (ret)
+				return ret;
+		}
+	}
 
 	/* Leave the USB switch in its normal position. */
 	switches = devm_gpiod_get_array(dev, "usb-switch", GPIOD_OUT_LOW);
@@ -520,19 +643,30 @@ static int dash_probe(struct i2c_client *client)
 	return 0;
 }
 
+static void dash_stop(struct oneplus_dash *dash)
+{
+	scoped_guard(mutex, &dash->lock) {
+		WRITE_ONCE(dash->removed, true);
+		dash_release_gauge(dash);
+		if (atomic_xchg(&dash->irq_state, DASH_IRQ_MASKED) == DASH_IRQ_ARMED)
+			disable_irq(dash->irq);
+	}
+	cancel_delayed_work_sync(&dash->gauge_watchdog);
+	wake_up_interruptible(&dash->wait);
+}
+
 static void dash_remove(struct i2c_client *client)
 {
 	struct oneplus_dash *dash = i2c_get_clientdata(client);
 
 	misc_deregister(&dash->misc);
 	proc_remove(dash->warp_node);
+	dash_stop(dash);
+}
 
-	scoped_guard(mutex, &dash->lock) {
-		WRITE_ONCE(dash->removed, true);
-		if (atomic_xchg(&dash->irq_state, DASH_IRQ_MASKED) == DASH_IRQ_ARMED)
-			disable_irq(dash->irq);
-	}
-	wake_up_interruptible(&dash->wait);
+static void dash_shutdown(struct i2c_client *client)
+{
+	dash_stop(i2c_get_clientdata(client));
 }
 
 static const struct of_device_id dash_match[] = {
@@ -548,6 +682,7 @@ static struct i2c_driver dash_driver = {
 	},
 	.probe = dash_probe,
 	.remove = dash_remove,
+	.shutdown = dash_shutdown,
 };
 module_i2c_driver(dash_driver);
 
