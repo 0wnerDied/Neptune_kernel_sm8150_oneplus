@@ -21,6 +21,7 @@ struct cam_control {
 #define VIDIOC_CAM_CONTROL \
 	_IOWR('V', BASE_VIDIOC_PRIVATE, struct cam_control)
 
+#define CAM_QUERY_CAP			0x101
 #define CAM_REQ_MGR_CREATE_SESSION	0x10b
 #define CAM_REQ_MGR_DESTROY_SESSION	0x10c
 #define CAM_REQ_MGR_ALLOC_BUF		0x112
@@ -52,6 +53,20 @@ struct cam_control {
 #define CAM_MEM_FLAG_CDSP_OUTPUT	(1U << 12)
 
 #define CAM_MEM_MMU_MAX_HANDLE		16
+
+struct cam_hw_version {
+	__u32 major;
+	__u32 minor;
+	__u32 incr;
+	__u32 reserved;
+};
+
+struct cam_cpas_query_cap {
+	__u32 camera_family;
+	__u32 reserved;	/* Camera capabilities in the legacy ABI. */
+	struct cam_hw_version camera_version;
+	struct cam_hw_version cpas_version;
+};
 
 struct cam_req_mgr_session_info {
 	__s32 session_hdl;
