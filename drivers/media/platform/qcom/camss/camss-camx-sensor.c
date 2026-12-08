@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* CamX access to the OnePlus 7 Pro telephoto sensor. */
+/* CamX access to the OnePlus 7 Pro sensors. */
 
 #include <linux/compat.h>
 #include <linux/i2c.h>
@@ -11,6 +11,7 @@
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 
+#include <media/i2c/imx586.h>
 #include <media/i2c/s5k3m5.h>
 #include <media/v4l2-ctrls.h>
 
@@ -21,9 +22,30 @@
 #include "camss-camx-priv.h"
 
 #define CAMX_SENSOR_ENTITY	(MEDIA_ENT_F_OLD_BASE + 1)
-#define GUAC_TELEPHOTO_SLOT	1
-#define GUAC_TELEPHOTO_PHY	0
 #define GUAC_EEPROM_MASTER	1
+#define GUAC_MAIN_EEPROM_ADDR	0x51
+#define GUAC_MAIN_VENDOR_REG	0x0000
+#define GUAC_MAIN_LENS_REG	0x0008
+#define GUAC_TELE_VENDOR_REG	0x1000
+#define GUAC_SEMCO_LENS_ID	0x00e2
+
+struct camx_vendor_match {
+	u16 reg;
+	u16 id;
+};
+
+struct camx_sensor_type {
+	const char *compatible;
+	int (*acquire)(struct v4l2_subdev *sd);
+	void (*release)(struct v4l2_subdev *sd);
+	int (*identify)(struct v4l2_subdev *sd, u32 reg, u32 expected);
+	int (*verify_vendor)(struct v4l2_subdev *sd, const struct camx_probe_info *probe);
+	struct camx_vendor_match vendors[3];
+	u16 yaw;
+	u8 phy;
+	u8 data_type;
+	u8 eeprom_addr;
+};
 
 struct camss_camx_sensor_file {
 	struct v4l2_fh fh;
@@ -36,10 +58,13 @@ struct camss_camx_sensor {
 	struct camss_camx *camx;
 	struct v4l2_subdev *sd;
 	struct video_device *video;
+	const struct camx_sensor_type *type;
+	enum camx_sensor_slot slot;
 	struct camss_camx_sensor_file *lease;
 	u64 probed_generation;
 };
 
+#if IS_BUILTIN(CONFIG_VIDEO_S5K3M5)
 static struct i2c_adapter *camx_eeprom_adapter(struct i2c_client *sensor)
 {
 	struct device_node *cci = dev_of_node(sensor->adapter->dev.parent);
@@ -57,13 +82,14 @@ static struct i2c_adapter *camx_eeprom_adapter(struct i2c_client *sensor)
 	return NULL;
 }
 
-static int camx_read_vendor(struct i2c_client *sensor, u32 expected)
+static int camx_telephoto_vendor(struct v4l2_subdev *sd,
+				 const struct camx_probe_info *probe)
 {
-	struct i2c_adapter *adapter = camx_eeprom_adapter(sensor);
+	struct i2c_adapter *adapter = camx_eeprom_adapter(to_i2c_client(sd->dev));
 	u8 address[2], vendor[2];
 	struct i2c_msg msgs[] = {
-		{ .addr = CAMX_TELEPHOTO_EEPROM_ADDR, .len = sizeof(address), .buf = address },
-		{ .addr = CAMX_TELEPHOTO_EEPROM_ADDR, .flags = I2C_M_RD,
+		{ .addr = GUAC_MAIN_EEPROM_ADDR, .len = sizeof(address), .buf = address },
+		{ .addr = GUAC_MAIN_EEPROM_ADDR, .flags = I2C_M_RD,
 		  .len = sizeof(vendor), .buf = vendor },
 	};
 	int ret;
@@ -72,10 +98,10 @@ static int camx_read_vendor(struct i2c_client *sensor, u32 expected)
 		return -ENODEV;
 
 	/* This record shares the IMX586 module EEPROM on the same adapter. */
-	put_unaligned_be16(CAMX_TELEPHOTO_VENDOR_REG, address);
+	put_unaligned_be16(GUAC_TELE_VENDOR_REG, address);
 	ret = i2c_transfer(adapter, msgs, ARRAY_SIZE(msgs));
 	if (ret == ARRAY_SIZE(msgs))
-		ret = get_unaligned_le16(vendor) == expected ? 0 : -ENODEV;
+		ret = get_unaligned_le16(vendor) == probe->vendor_id ? 0 : -ENODEV;
 	else if (ret >= 0)
 		ret = -EIO;
 	i2c_put_adapter(adapter);
@@ -83,11 +109,100 @@ static int camx_read_vendor(struct i2c_client *sensor, u32 expected)
 	return ret;
 }
 
+#endif
+
+#if IS_BUILTIN(CONFIG_VIDEO_IMX586)
+static int camx_main_vendor(struct v4l2_subdev *sd,
+			    const struct camx_probe_info *probe)
+{
+	u8 vendor[2];
+	int ret;
+
+	ret = imx586_camx_read_otp(sd, (u16)probe->vendor_reg, vendor, sizeof(vendor));
+	if (ret)
+		return ret;
+	if (get_unaligned_le16(vendor) != probe->vendor_id)
+		return -ENODEV;
+
+	/* The generic Semco entry excludes the second lens revision. */
+	if (probe->vendor_id == 3) {
+		ret = imx586_camx_read_otp(sd, GUAC_MAIN_LENS_REG, vendor, sizeof(vendor));
+		if (ret)
+			return ret;
+		if (get_unaligned_le16(vendor) == GUAC_SEMCO_LENS_ID)
+			return -ENODEV;
+	}
+
+	return 0;
+}
+#endif
+
+static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
+#if IS_BUILTIN(CONFIG_VIDEO_IMX586)
+	[CAMX_MAIN_SLOT] = {
+		.compatible = "oneplus,guacamole-imx586",
+		.acquire = imx586_camx_acquire,
+		.release = imx586_camx_release,
+		.identify = imx586_camx_identify,
+		.verify_vendor = camx_main_vendor,
+		.vendors = {
+			{ GUAC_MAIN_VENDOR_REG, 3 },
+			{ GUAC_MAIN_VENDOR_REG, 6 },
+			{ GUAC_MAIN_LENS_REG, GUAC_SEMCO_LENS_ID },
+		},
+		.yaw = 180,
+		.phy = 1,
+		.data_type = 2,
+		.eeprom_addr = GUAC_MAIN_EEPROM_ADDR,
+	},
+#endif
+#if IS_BUILTIN(CONFIG_VIDEO_S5K3M5)
+	[CAMX_TELEPHOTO_SLOT] = {
+		.compatible = "oneplus,guacamole-s5k3m5",
+		.acquire = s5k3m5_camx_acquire,
+		.release = s5k3m5_camx_release,
+		.identify = s5k3m5_camx_identify,
+		.verify_vendor = camx_telephoto_vendor,
+		.vendors = {
+			{ GUAC_TELE_VENDOR_REG, 3 },
+			{ GUAC_TELE_VENDOR_REG, 6 },
+		},
+		.yaw = 180,
+		.phy = 0,
+		.data_type = 2,
+		.eeprom_addr = GUAC_MAIN_EEPROM_ADDR,
+	},
+#endif
+};
+
+static bool camx_valid_vendor(const struct camx_sensor_type *type,
+			      const struct camx_probe_info *probe)
+{
+	unsigned int i;
+
+	if (probe->vendor_addr != type->eeprom_addr << 1)
+		return false;
+	if (!type->verify_vendor)
+		return !probe->vendor_reg && !probe->vendor_id;
+
+	for (i = 0; i < ARRAY_SIZE(type->vendors); i++) {
+		const struct camx_vendor_match *vendor = &type->vendors[i];
+		u32 pair = (u32)(vendor->reg + 1) << 16 | vendor->reg;
+
+		if (vendor->id && pair == probe->vendor_reg &&
+		    vendor->id == probe->vendor_id)
+			return true;
+	}
+
+	return false;
+}
+
 static int camx_probe_sensor(struct camss_camx_sensor *sensor,
 			     struct camss_camx_file *owner,
 			     const struct cam_control *ctl)
 {
 	struct i2c_client *client = to_i2c_client(sensor->sd->dev);
+	const struct camx_sensor_type *type = sensor->type;
 	struct camx_probe_info probe;
 	u32 handle = ctl->handle;
 	int ret;
@@ -96,19 +211,21 @@ static int camx_probe_sensor(struct camss_camx_sensor *sensor,
 	    (ctl->handle != handle && ctl->handle != (u64)(s64)(s32)handle))
 		return -EINVAL;
 
-	ret = camss_camx_parse_probe(owner->mem, handle, client->addr,
-				     GUAC_TELEPHOTO_SLOT, &probe);
+	ret = camss_camx_parse_probe(owner->mem, handle, client->addr, sensor->slot,
+				     type->data_type, &probe);
+	if (ret)
+		return ret;
+	if (!camx_valid_vendor(type, &probe))
+		return -EOPNOTSUPP;
+
+	ret = type->acquire(sensor->sd);
 	if (ret)
 		return ret;
 
-	ret = s5k3m5_camx_acquire(sensor->sd);
-	if (ret)
-		return ret;
-
-	ret = s5k3m5_camx_identify(sensor->sd, probe.chip_reg, probe.chip_id);
-	if (!ret)
-		ret = camx_read_vendor(client, probe.vendor_id);
-	s5k3m5_camx_release(sensor->sd);
+	ret = type->identify(sensor->sd, probe.chip_reg, probe.chip_id);
+	if (!ret && type->verify_vendor)
+		ret = type->verify_vendor(sensor->sd, &probe);
+	type->release(sensor->sd);
 	if (!ret)
 		sensor->probed_generation = owner->generation;
 
@@ -121,13 +238,13 @@ static int camx_sensor_query(struct camss_camx_sensor *sensor, void __user *arg,
 	struct v4l2_ctrl *rotation = v4l2_ctrl_find(sensor->sd->ctrl_handler,
 						    V4L2_CID_CAMERA_SENSOR_ROTATION);
 	struct cam_sensor_query_cap caps = {
-		.slot_info = GUAC_TELEPHOTO_SLOT,
-		.pos_yaw = 180,
+		.slot_info = sensor->slot,
+		.pos_yaw = sensor->type->yaw,
 		.actuator_slot_id = U32_MAX,
 		.eeprom_slot_id = U32_MAX,
 		.ois_slot_id = U32_MAX,
 		.flash_slot_id = U32_MAX,
-		.csiphy_slot_id = GUAC_TELEPHOTO_PHY,
+		.csiphy_slot_id = sensor->type->phy,
 		.ir_led_slot_id = U32_MAX,
 	};
 
@@ -166,13 +283,13 @@ static int camx_sensor_acquire(struct camss_camx_sensor *sensor,
 	handle = camss_camx_handle_alloc(owner, CAMX_DEVICE_HANDLE);
 	if (handle < 0)
 		return handle;
-	ret = s5k3m5_camx_acquire(sensor->sd);
+	ret = sensor->type->acquire(sensor->sd);
 	if (ret)
 		goto drop;
 
 	acquire.device_handle = handle;
 	if (copy_to_user(arg, &acquire, sizeof(acquire))) {
-		s5k3m5_camx_release(sensor->sd);
+		sensor->type->release(sensor->sd);
 		ret = -EFAULT;
 		goto drop;
 	}
@@ -188,25 +305,42 @@ drop:
 	return ret;
 }
 
-void camss_camx_sensor_release(struct camss_camx *camx)
+static void camx_sensor_drop_lease(struct camss_camx_sensor *sensor)
 {
-	struct camss_camx_sensor *sensor = camx->sensor;
+	struct camss_camx *camx = sensor->camx;
 
 	lockdep_assert_held(&camx->lock);
-	if (!sensor || !sensor->lease)
+	if (!sensor->lease)
 		return;
 
-	s5k3m5_camx_release(sensor->sd);
+	sensor->type->release(sensor->sd);
 	camss_camx_handle_drop(camx->owner, sensor->lease->device);
 	sensor->lease = NULL;
 }
 
-bool camss_camx_sensor_session_busy(struct camss_camx *camx, s32 session_handle)
+void camss_camx_sensors_release(struct camss_camx *camx)
 {
-	struct camss_camx_sensor *sensor = camx->sensor;
+	unsigned int i;
 
 	lockdep_assert_held(&camx->lock);
-	return sensor && sensor->lease && sensor->lease->session == session_handle;
+	for (i = 0; i < ARRAY_SIZE(camx->sensors); i++)
+		if (camx->sensors[i])
+			camx_sensor_drop_lease(camx->sensors[i]);
+}
+
+bool camss_camx_sensor_session_busy(struct camss_camx *camx, s32 session_handle)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&camx->lock);
+	for (i = 0; i < ARRAY_SIZE(camx->sensors); i++) {
+		struct camss_camx_sensor *sensor = camx->sensors[i];
+
+		if (sensor && sensor->lease && sensor->lease->session == session_handle)
+			return true;
+	}
+
+	return false;
 }
 
 static int camx_sensor_release(struct camss_camx_sensor *sensor,
@@ -223,7 +357,7 @@ static int camx_sensor_release(struct camss_camx_sensor *sensor,
 	    release.session_handle != ctx->session)
 		return -ENOENT;
 
-	camss_camx_sensor_release(sensor->camx);
+	camx_sensor_drop_lease(sensor);
 
 	return 0;
 }
@@ -236,7 +370,7 @@ static int camx_sensor_open(struct file *file)
 	struct camss_camx_sensor_file *ctx;
 
 	guard(mutex)(&camx->lock);
-	if (camx->sensor != sensor || !camx->online)
+	if (camx->sensors[sensor->slot] != sensor || !camx->online)
 		return -ENODEV;
 	if (!camx->owner || camx->owner->tgid != task_tgid(current))
 		return -EACCES;
@@ -259,7 +393,7 @@ static int camx_sensor_close(struct file *file)
 
 	scoped_guard(mutex, &sensor->camx->lock) {
 		if (sensor->lease == ctx)
-			camss_camx_sensor_release(sensor->camx);
+			camx_sensor_drop_lease(sensor);
 	}
 	v4l2_fh_del(fh, file);
 	v4l2_fh_exit(fh);
@@ -286,7 +420,7 @@ static long camx_sensor_ioctl(struct file *file, unsigned int cmd, unsigned long
 		return -EINVAL;
 
 	guard(mutex)(&camx->lock);
-	if (camx->sensor != sensor || !camx->online)
+	if (camx->sensors[sensor->slot] != sensor || !camx->online)
 		return -ENODEV;
 	owner = camx->owner;
 	if (!owner || owner->generation != ctx->generation || owner->tgid != task_tgid(current))
@@ -332,7 +466,8 @@ static void camx_sensor_free(struct video_device *video)
 	video_device_release(video);
 }
 
-static int camx_sensor_register(struct camss_camx *camx, struct v4l2_subdev *sd)
+static int camx_sensor_register(struct camss_camx *camx, struct v4l2_subdev *sd,
+				enum camx_sensor_slot slot)
 {
 	struct camss_camx_sensor *sensor;
 	struct video_device *video;
@@ -340,7 +475,7 @@ static int camx_sensor_register(struct camss_camx *camx, struct v4l2_subdev *sd)
 	int ret;
 
 	guard(mutex)(&camx->lock);
-	if (camx->sensor)
+	if (camx->sensors[slot])
 		return -EBUSY;
 
 	sensor = kzalloc_obj(*sensor);
@@ -354,6 +489,8 @@ static int camx_sensor_register(struct camss_camx *camx, struct v4l2_subdev *sd)
 	sensor->camx = camx;
 	sensor->sd = sd;
 	sensor->video = video;
+	sensor->slot = slot;
+	sensor->type = &camx_sensor_types[slot];
 	strscpy(video->name, sd->name);
 	video->dev_parent = sd->dev;
 	video->v4l2_dev = &camx->v4l2;
@@ -384,7 +521,7 @@ static int camx_sensor_register(struct camss_camx *camx, struct v4l2_subdev *sd)
 		ret = -ENOMEM;
 		goto unregister_entity;
 	}
-	camx->sensor = sensor;
+	camx->sensors[slot] = sensor;
 
 	return 0;
 
@@ -398,33 +535,51 @@ unregister_video:
 
 void camss_camx_bind_sensor(struct camss *camss, struct v4l2_subdev *sd, u8 phy)
 {
+	struct device_node *node;
+	unsigned int slot;
 	int ret;
 
-	if (!camss->camx || phy != GUAC_TELEPHOTO_PHY || !sd->dev ||
-	    !of_device_is_compatible(dev_of_node(sd->dev), "oneplus,guacamole-s5k3m5"))
+	if (!camss->camx || !sd->dev)
 		return;
+	node = dev_of_node(sd->dev);
+	for (slot = 0; slot < ARRAY_SIZE(camx_sensor_types); slot++) {
+		const struct camx_sensor_type *type = &camx_sensor_types[slot];
 
-	ret = camx_sensor_register(camss->camx, sd);
-	if (ret)
-		dev_warn(sd->dev, "CamX sensor unavailable: %pe\n", ERR_PTR(ret));
+		if (!type->compatible || phy != type->phy ||
+		    !of_device_is_compatible(node, type->compatible))
+			continue;
+
+		ret = camx_sensor_register(camss->camx, sd, slot);
+		if (ret)
+			dev_warn(sd->dev, "CamX sensor unavailable: %pe\n", ERR_PTR(ret));
+		return;
+	}
 }
 
 void camss_camx_unbind_sensor(struct camss *camss, struct v4l2_subdev *sd)
 {
 	struct camss_camx *camx = camss->camx;
-	struct camss_camx_sensor *sensor;
+	unsigned int i;
 
 	if (!camx)
 		return;
 
-	scoped_guard(mutex, &camx->lock) {
-		sensor = camx->sensor;
-		if (!sensor || (sd && sensor->sd != sd))
-			return;
+	for (i = 0; i < ARRAY_SIZE(camx->sensors); i++) {
+		struct camss_camx_sensor *sensor;
 
-		camss_camx_sensor_release(camx);
-		camx->sensor = NULL;
+		scoped_guard(mutex, &camx->lock) {
+			sensor = camx->sensors[i];
+			if (sensor && (!sd || sensor->sd == sd)) {
+				camx_sensor_drop_lease(sensor);
+				camx->sensors[i] = NULL;
+			} else {
+				sensor = NULL;
+			}
+		}
+		if (!sensor)
+			continue;
+
+		media_device_unregister_entity(&sensor->video->entity);
+		video_unregister_device(sensor->video);
 	}
-	media_device_unregister_entity(&sensor->video->entity);
-	video_unregister_device(sensor->video);
 }

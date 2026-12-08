@@ -13,8 +13,13 @@ struct cam_crm_memory;
 struct camss_camx_sensor;
 struct pid;
 
-#define CAMX_TELEPHOTO_EEPROM_ADDR	0x51
-#define CAMX_TELEPHOTO_VENDOR_REG	0x1000
+enum camx_sensor_slot {
+	CAMX_MAIN_SLOT,
+	CAMX_TELEPHOTO_SLOT,
+	CAMX_FRONT_SLOT,
+	CAMX_ULTRAWIDE_SLOT,
+	CAMX_SENSOR_SLOTS,
+};
 
 enum camss_camx_handle_type {
 	CAMX_DEVICE_HANDLE = 1,
@@ -39,7 +44,7 @@ struct camss_camx {
 	/* Serialize ownership of file handles and detachment of hardware. */
 	struct mutex lock;
 	struct camss_camx_file *owner;
-	struct camss_camx_sensor *sensor;
+	struct camss_camx_sensor *sensors[CAMX_SENSOR_SLOTS];
 	u64 generation;
 	bool online;
 };
@@ -50,11 +55,11 @@ bool camss_camx_handle_is_live(struct camss_camx_file *ctx, s32 handle,
 			       enum camss_camx_handle_type type);
 void camss_camx_handle_drop(struct camss_camx_file *ctx, s32 handle);
 
-#if IS_BUILTIN(CONFIG_VIDEO_S5K3M5)
-void camss_camx_sensor_release(struct camss_camx *camx);
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS)
+void camss_camx_sensors_release(struct camss_camx *camx);
 bool camss_camx_sensor_session_busy(struct camss_camx *camx, s32 session_handle);
 #else
-static inline void camss_camx_sensor_release(struct camss_camx *camx) { }
+static inline void camss_camx_sensors_release(struct camss_camx *camx) { }
 static inline bool camss_camx_sensor_session_busy(struct camss_camx *camx, s32 handle)
 {
 	return false;
@@ -64,10 +69,13 @@ static inline bool camss_camx_sensor_session_busy(struct camss_camx *camx, s32 h
 struct camx_probe_info {
 	u32 chip_reg;
 	u32 chip_id;
+	u32 vendor_reg;
 	u32 vendor_id;
+	u16 vendor_addr;
 };
 
 int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
-			   unsigned int addr, u16 slot, struct camx_probe_info *out);
+			   u16 addr, enum camx_sensor_slot slot, u8 data_type,
+			   struct camx_probe_info *out);
 
 #endif

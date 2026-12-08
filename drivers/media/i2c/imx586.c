@@ -16,6 +16,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/nvmem-provider.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
@@ -24,6 +25,7 @@
 #include <linux/sizes.h>
 #include <linux/unaligned.h>
 
+#include <media/i2c/imx586.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-fwnode.h>
@@ -97,6 +99,9 @@ struct imx586 {
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *gain;
 	bool streaming;
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	bool camx_owned;
+#endif
 };
 
 static inline struct imx586 *to_imx586(struct v4l2_subdev *sd)
@@ -174,6 +179,54 @@ static int imx586_identify_module(struct imx586 *sensor)
 		return dev_err_probe(sensor->dev, -ENODEV, "unexpected chip ID %#llx\n", id);
 	return 0;
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX) && IS_BUILTIN(CONFIG_VIDEO_IMX586)
+int imx586_camx_acquire(struct v4l2_subdev *sd)
+{
+	struct imx586 *sensor = to_imx586(sd);
+	int ret;
+
+	guard(mutex)(sd->state_lock);
+	if (sensor->camx_owned || sensor->streaming)
+		return -EBUSY;
+
+	ret = pm_runtime_resume_and_get(sd->dev);
+	if (!ret)
+		sensor->camx_owned = true;
+
+	return ret;
+}
+
+void imx586_camx_release(struct v4l2_subdev *sd)
+{
+	struct imx586 *sensor = to_imx586(sd);
+
+	guard(mutex)(sd->state_lock);
+	sensor->camx_owned = false;
+	pm_runtime_put_sync_suspend(sd->dev);
+}
+
+int imx586_camx_identify(struct v4l2_subdev *sd, u32 reg, u32 expected)
+{
+	if (reg != CCI_REG_ADDR(IMX586_REG_CHIP_ID) || expected != IMX586_CHIP_ID)
+		return -ENODEV;
+
+	return imx586_identify_module(to_imx586(sd));
+}
+
+int imx586_camx_read_otp(struct v4l2_subdev *sd, unsigned int offset,
+			 void *data, size_t len)
+{
+	struct imx586 *sensor = to_imx586(sd);
+	int ret;
+
+	if (!sensor->otp)
+		return -ENODEV;
+
+	ret = nvmem_device_read(sensor->otp, offset, len, data);
+	return ret < 0 ? ret : 0;
+}
+#endif
 
 static int imx586_read_otp(void *priv, unsigned int offset, void *val, size_t bytes)
 {
@@ -281,6 +334,11 @@ static int imx586_set_ctrl(struct v4l2_ctrl *ctrl)
 	unsigned int frame_length = IMX586_HEIGHT + sensor->vblank->val;
 	unsigned int exposure_max = frame_length - IMX586_EXPOSURE_MARGIN;
 	int ret;
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (sensor->camx_owned)
+		return -EBUSY;
+#endif
 
 	if (ctrl->id == V4L2_CID_VBLANK) {
 		ret = __v4l2_ctrl_modify_range(sensor->exposure, 1, exposure_max, 1,
@@ -446,6 +504,11 @@ static int imx586_enable_streams(struct v4l2_subdev *sd,
 {
 	struct imx586 *sensor = to_imx586(sd);
 	int ret;
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (sensor->camx_owned)
+		return -EBUSY;
+#endif
 
 	if (!sensor->firmware) {
 		ret = imx586_load_firmware(sensor);
@@ -681,16 +744,16 @@ static int imx586_probe(struct i2c_client *client)
 	if (ret)
 		goto disable_pm;
 
-	ret = v4l2_async_register_subdev_sensor(&sensor->sd);
-	if (ret)
-		goto disable_pm;
-
 	ret = imx586_register_otp(sensor, client);
 	if (ret)
 		dev_warn(dev, "module OTP unavailable: %pe\n", ERR_PTR(ret));
 
-	return 0;
+	ret = v4l2_async_register_subdev_sensor(&sensor->sd);
+	if (!ret)
+		return 0;
 
+	if (IS_REACHABLE(CONFIG_NVMEM))
+		nvmem_unregister(sensor->otp);
 disable_pm:
 	pm_runtime_disable(dev);
 	v4l2_subdev_cleanup(&sensor->sd);
@@ -706,9 +769,9 @@ static void imx586_remove(struct i2c_client *client)
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct imx586 *sensor = to_imx586(sd);
 
+	v4l2_async_unregister_subdev(sd);
 	if (IS_REACHABLE(CONFIG_NVMEM))
 		nvmem_unregister(sensor->otp);
-	v4l2_async_unregister_subdev(sd);
 	if (sensor->streaming)
 		imx586_disable_streams(sd, NULL, 0, BIT_ULL(0));
 	pm_runtime_disable(sensor->dev);
@@ -723,7 +786,7 @@ static const struct dev_pm_ops imx586_pm_ops = {
 
 static const struct of_device_id imx586_of_match[] = {
 	{ .compatible = "oneplus,guacamole-imx586" },
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, imx586_of_match);
 
