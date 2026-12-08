@@ -1735,13 +1735,19 @@ static __iw_softap_getassoc_stamacaddr(struct net_device *dev,
 	hdd_for_each_sta_ref(adapter->sta_info_list, sta_info,
 			     STA_INFO_SAP_GETASSOC_STAMACADDR) {
 		if (!qdf_is_macaddr_broadcast(&sta_info->sta_mac)) {
-			memcpy(&buf[maclist_index], &sta_info->sta_mac,
-			       QDF_MAC_ADDR_SIZE);
-			maclist_index += QDF_MAC_ADDR_SIZE;
-			left -= QDF_MAC_ADDR_SIZE;
+			if (left < QDF_MAC_ADDR_SIZE) {
+				ret = -E2BIG;
+			} else {
+				memcpy(&buf[maclist_index], &sta_info->sta_mac,
+				       QDF_MAC_ADDR_SIZE);
+				maclist_index += QDF_MAC_ADDR_SIZE;
+				left -= QDF_MAC_ADDR_SIZE;
+			}
 		}
 		hdd_put_sta_info_ref(&adapter->sta_info_list, &sta_info, true,
 				     STA_INFO_SAP_GETASSOC_STAMACADDR);
+		if (ret)
+			goto out;
 	}
 
 	*((u32 *) buf) = maclist_index;
@@ -1750,6 +1756,7 @@ static __iw_softap_getassoc_stamacaddr(struct net_device *dev,
 		hdd_err("failed to copy response to user buffer");
 		ret = -EFAULT;
 	}
+out:
 	qdf_mem_free(buf);
 	hdd_exit();
 	return ret;
