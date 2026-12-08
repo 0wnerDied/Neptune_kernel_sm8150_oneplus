@@ -11,6 +11,7 @@
 #define FASTRPC_LEGACY_IOCTL_INIT	_IOWR('R', 6, struct fastrpc_legacy_init)
 #define FASTRPC_LEGACY_IOCTL_GETINFO	_IOWR('R', 8, u32)
 #define FASTRPC_LEGACY_IOCTL_INIT_ATTRS	_IOWR('R', 10, struct fastrpc_legacy_init_attrs)
+#define FASTRPC_LEGACY_IOCTL_CONTROL	_IOWR('R', 12, struct fastrpc_legacy_control)
 #define FASTRPC_LEGACY_COMPAT_IOCTL_INIT	_IOWR('R', 6, struct fastrpc_compat_init)
 #define FASTRPC_LEGACY_COMPAT_IOCTL_INIT_ATTRS _IOWR('R', 10, struct fastrpc_compat_init_attrs)
 
@@ -27,6 +28,7 @@
 #define FASTRPC_LEGACY_MODE_SERIAL	1
 #define FASTRPC_LEGACY_MODE_SESSION	4
 #define FASTRPC_LEGACY_SESSION_BIT	BIT(30)
+#define FASTRPC_LEGACY_CONTROL_KALLOC	3
 
 enum fastrpc_legacy_init_flags {
 	FASTRPC_LEGACY_INIT_ATTACH,
@@ -65,6 +67,11 @@ struct fastrpc_compat_init_attrs {
 	struct fastrpc_compat_init init;
 	u32 attrs;
 	u32 siglen;
+};
+
+struct fastrpc_legacy_control {
+	u32 request;
+	u32 value[2];
 };
 
 struct fastrpc_legacy_invoke {

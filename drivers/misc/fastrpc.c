@@ -20,6 +20,7 @@
 #include <linux/of_platform.h>
 #include <linux/rpmsg.h>
 #include <linux/scatterlist.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <uapi/misc/fastrpc.h>
@@ -317,6 +318,7 @@ struct fastrpc_channel_ctx {
 	struct fastrpc_session_ctx session[FASTRPC_MAX_SESSIONS];
 	spinlock_t lock;
 	struct idr ctx_idr;
+	struct list_head orphaned_users;
 	struct kref refcount;
 	/* Flag if dsp attributes are cached */
 	bool valid_attributes;
@@ -343,6 +345,7 @@ struct fastrpc_device {
 };
 
 struct fastrpc_user {
+	struct list_head orphan;
 	struct list_head maps;
 	struct list_head mmaps;
 
@@ -1686,11 +1689,9 @@ err:
 	return err;
 }
 
-static int fastrpc_init_create_process(struct fastrpc_user *fl,
-					char __user *argp)
+static int fastrpc_create_process(struct fastrpc_user *fl, const struct fastrpc_init_create *init)
 {
-	struct fastrpc_init_create init;
-	struct fastrpc_invoke_args *args;
+	struct fastrpc_invoke_args args[FASTRPC_CREATE_PROCESS_NARGS];
 	struct fastrpc_phy_page pages[1];
 	struct fastrpc_map *map = NULL;
 	struct fastrpc_buf *imem = NULL;
@@ -1705,101 +1706,81 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 		u32 siglen;
 	} inbuf;
 	u32 sc;
-	bool unsigned_module = false;
+	bool unsigned_module = init->attrs & FASTRPC_MODE_UNSIGNED_MODULE;
 
-	args = kzalloc_objs(*args, FASTRPC_CREATE_PROCESS_NARGS);
-	if (!args)
-		return -ENOMEM;
-
-	if (copy_from_user(&init, argp, sizeof(init))) {
-		err = -EFAULT;
-		goto err;
-	}
-
-	if (init.attrs & FASTRPC_MODE_UNSIGNED_MODULE)
-		unsigned_module = true;
-
-	if (is_session_rejected(fl, unsigned_module)) {
-		err = -ECONNREFUSED;
-		goto err;
-	}
-
-	if (init.filelen > INIT_FILELEN_MAX) {
-		err = -EINVAL;
-		goto err;
-	}
+	if (is_session_rejected(fl, unsigned_module))
+		return -ECONNREFUSED;
+	if (init->filelen > INIT_FILELEN_MAX)
+		return -EINVAL;
 
 	inbuf.client_id = fl->client_id;
 	inbuf.namelen = strlen(current->comm) + 1;
-	inbuf.filelen = init.filelen;
+	inbuf.filelen = init->filelen;
 	inbuf.pageslen = 1;
-	inbuf.attrs = init.attrs;
-	inbuf.siglen = init.siglen;
+	inbuf.attrs = init->attrs;
+	inbuf.siglen = init->siglen;
 	fl->pd = USER_PD;
 
-	if (init.filelen && init.filefd) {
-		err = fastrpc_map_create(fl, init.filefd, init.filelen, 0, &map);
+	if (!fl->legacy && init->filelen && init->filefd) {
+		err = fastrpc_map_create(fl, init->filefd, init->filelen, 0, &map);
 		if (err)
-			goto err;
+			return err;
 	}
 
-	memlen = ALIGN(max(INIT_FILELEN_MAX, (int)init.filelen * 4),
-		       1024 * 1024);
+	memlen = fl->legacy ? 3 * SZ_1M : INIT_FILELEN_MAX;
+	memlen = ALIGN(max(memlen, (int)init->filelen * 4), SZ_1M);
 	err = fastrpc_buf_alloc(fl, fl->sctx->dev, memlen,
 				&imem);
 	if (err)
 		goto err_alloc;
 
 	fl->init_mem = imem;
-	args[0].ptr = (u64)(uintptr_t)&inbuf;
-	args[0].length = sizeof(inbuf);
-	args[0].fd = -1;
-
-	args[1].ptr = (u64)(uintptr_t)current->comm;
-	args[1].length = inbuf.namelen;
-	args[1].fd = -1;
-
-	args[2].ptr = (u64) init.file;
-	args[2].length = inbuf.filelen;
-	args[2].fd = init.filefd;
-
 	pages[0].addr = imem->dma_addr;
 	pages[0].size = imem->size;
 
-	args[3].ptr = (u64)(uintptr_t) pages;
-	args[3].length = 1 * sizeof(*pages);
-	args[3].fd = -1;
-
-	args[4].ptr = (u64)(uintptr_t)&inbuf.attrs;
-	args[4].length = sizeof(inbuf.attrs);
-	args[4].fd = -1;
-
-	args[5].ptr = (u64)(uintptr_t) &inbuf.siglen;
-	args[5].length = sizeof(inbuf.siglen);
-	args[5].fd = -1;
+	args[0] = (struct fastrpc_invoke_args) {
+		.ptr = (uintptr_t)&inbuf, .length = sizeof(inbuf), .fd = -1,
+	};
+	args[1] = (struct fastrpc_invoke_args) {
+		.ptr = (uintptr_t)current->comm, .length = inbuf.namelen, .fd = -1,
+	};
+	args[2] = (struct fastrpc_invoke_args) {
+		.ptr = init->file, .length = inbuf.filelen, .fd = init->filefd,
+	};
+	args[3] = (struct fastrpc_invoke_args) {
+		.ptr = (uintptr_t)pages, .length = sizeof(pages), .fd = -1,
+	};
+	args[4] = (struct fastrpc_invoke_args) {
+		.ptr = (uintptr_t)&inbuf.attrs, .length = sizeof(inbuf.attrs), .fd = -1,
+	};
+	args[5] = (struct fastrpc_invoke_args) {
+		.ptr = (uintptr_t)&inbuf.siglen, .length = sizeof(inbuf.siglen), .fd = -1,
+	};
 
 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_CREATE, 4, 0);
-	if (init.attrs)
-		sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_CREATE_ATTR, 4, 0);
+	if (init->attrs)
+		sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_CREATE_ATTR, fl->legacy ? 6 : 4, 0);
 
 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
 				      sc, args);
-	if (err)
-		goto err_invoke;
+	if (!err || (fl->legacy && err == -ETIMEDOUT))
+		return err;
 
-	kfree(args);
-
-	return 0;
-
-err_invoke:
 	fl->init_mem = NULL;
 	fastrpc_buf_free(imem);
 err_alloc:
 	fastrpc_map_put(map);
-err:
-	kfree(args);
 
 	return err;
+}
+
+static int fastrpc_init_create_process(struct fastrpc_user *fl, void __user *argp)
+{
+	struct fastrpc_init_create init;
+
+	if (copy_from_user(&init, argp, sizeof(init)))
+		return -EFAULT;
+	return fastrpc_create_process(fl, &init);
 }
 
 static int fastrpc_user_bind(struct fastrpc_user *fl,
@@ -2464,10 +2445,23 @@ static int fastrpc_legacy_open(struct inode *inode, struct file *file)
 static int fastrpc_legacy_release(struct inode *inode, struct file *file)
 {
 	struct fastrpc_user *fl = file->private_data;
+	struct fastrpc_channel_ctx *cctx = fl->cctx;
+	unsigned long flags;
+	int err = 0;
 
-	if (fl->dsp_initialized)
-		fastrpc_release_current_dsp_process(fl);
-	fastrpc_user_put(fl);
+	if (fl->dsp_initialized || fl->init_mem)
+		err = fastrpc_release_current_dsp_process(fl);
+	if (err && fl->init_mem) {
+		spin_lock_irqsave(&cctx->lock, flags);
+		if (cctx->rpdev) {
+			/* Keep donated pages until the DSP stops using this channel. */
+			list_add_tail(&fl->orphan, &cctx->orphaned_users);
+			fl = NULL;
+		}
+		spin_unlock_irqrestore(&cctx->lock, flags);
+	}
+	if (fl)
+		fastrpc_user_put(fl);
 
 	return 0;
 }
@@ -2537,6 +2531,30 @@ static int fastrpc_legacy_read_init(unsigned int cmd, void __user *argp,
 	return copy_from_user(init, argp, _IOC_SIZE(cmd)) ? -EFAULT : 0;
 }
 
+static int fastrpc_legacy_create_process(struct fastrpc_user *fl,
+					 const struct fastrpc_legacy_init_attrs *legacy)
+{
+	struct fastrpc_init_create init = {
+		.file = legacy->init.file,
+		.filelen = legacy->init.filelen,
+		.filefd = legacy->init.filefd,
+		.attrs = legacy->attrs,
+		.siglen = legacy->siglen,
+	};
+	bool unsigned_module = init.attrs & FASTRPC_MODE_UNSIGNED_MODULE;
+
+	if (!fl->is_secure_dev && (!fl->cctx->unsigned_support || !unsigned_module))
+		return -ECONNREFUSED;
+	if (unsigned_module && !fl->cctx->unsigned_support)
+		return -EOPNOTSUPP;
+	if (legacy->init.mem || init.siglen > init.filelen)
+		return -EINVAL;
+	if (init.filelen && (init.filefd < 0 ||
+	    !access_ok(u64_to_user_ptr(init.file), init.filelen)))
+		return -EFAULT;
+	return fastrpc_create_process(fl, &init);
+}
+
 static int fastrpc_legacy_init_process(struct fastrpc_user *fl, unsigned int cmd,
 				       void __user *argp)
 {
@@ -2549,29 +2567,33 @@ static int fastrpc_legacy_init_process(struct fastrpc_user *fl, unsigned int cmd
 	if (init.init.filelen >= INIT_FILELEN_MAX || init.init.memlen >= INIT_LEGACY_MEMLEN_MAX)
 		return -EINVAL;
 
-	switch (init.init.flags) {
-	case FASTRPC_LEGACY_INIT_ATTACH:
-		pd = ROOT_PD;
-		break;
-	case FASTRPC_LEGACY_INIT_ATTACH_SENSORS:
-		pd = SENSORS_PD;
-		break;
-	default:
-		return -ENOTTY;
+	mutex_lock(&fl->mutex);
+	if (!fl->cctx) {
+		err = -EBADR;
+		goto unlock;
+	}
+	if (fl->dsp_initialized || fl->init_mem) {
+		err = -EALREADY;
+		goto unlock;
 	}
 
-	mutex_lock(&fl->mutex);
-	if (!fl->cctx)
-		err = -EBADR;
-	else if (!fl->is_secure_dev)
-		err = -ECONNREFUSED;
-	else if (fl->dsp_initialized)
-		err = -EALREADY;
-	else {
-		err = fastrpc_init_attach(fl, pd);
-		if (!err)
-			fl->dsp_initialized = true;
+	switch (init.init.flags) {
+	case FASTRPC_LEGACY_INIT_ATTACH:
+	case FASTRPC_LEGACY_INIT_ATTACH_SENSORS:
+		pd = init.init.flags == FASTRPC_LEGACY_INIT_ATTACH ? ROOT_PD : SENSORS_PD;
+		err = fl->is_secure_dev ? fastrpc_init_attach(fl, pd) : -ECONNREFUSED;
+		break;
+	case FASTRPC_LEGACY_INIT_CREATE:
+		err = fastrpc_legacy_create_process(fl, &init);
+		break;
+	default:
+		err = -ENOTTY;
+		break;
 	}
+	if (!err)
+		fl->dsp_initialized = true;
+
+unlock:
 	mutex_unlock(&fl->mutex);
 
 	return err;
@@ -2590,7 +2612,7 @@ static int fastrpc_legacy_setmode(struct fastrpc_user *fl, u32 mode)
 	mutex_lock(&fl->mutex);
 	if (!fl->cctx)
 		err = -EBADR;
-	else if (fl->dsp_initialized)
+	else if (fl->dsp_initialized || fl->init_mem)
 		err = -EALREADY;
 	else
 		fl->client_id |= FASTRPC_LEGACY_SESSION_BIT;
@@ -2725,6 +2747,17 @@ free:
 	return err;
 }
 
+static int fastrpc_legacy_control(struct fastrpc_legacy_control __user *argp)
+{
+	u32 req;
+
+	if (get_user(req, &argp->request))
+		return -EFAULT;
+	if (req == FASTRPC_LEGACY_CONTROL_KALLOC)
+		return put_user(1, &argp->value[0]);
+	return -EBADRQC;
+}
+
 static long fastrpc_legacy_ioctl(struct file *file, unsigned int cmd,
 				unsigned long arg)
 {
@@ -2734,6 +2767,8 @@ static long fastrpc_legacy_ioctl(struct file *file, unsigned int cmd,
 		return fastrpc_legacy_getinfo(fl, (u32 __user *)arg);
 	if (cmd == FASTRPC_LEGACY_IOCTL_SETMODE)
 		return fastrpc_legacy_setmode(fl, arg);
+	if (cmd == FASTRPC_LEGACY_IOCTL_CONTROL)
+		return fastrpc_legacy_control((void __user *)arg);
 
 	switch (_IOC_NR(cmd)) {
 	case FASTRPC_LEGACY_INVOKE:
@@ -3047,6 +3082,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	spin_lock_init(&data->lock);
 	mutex_init(&data->rpmsg_lock);
 	idr_init(&data->ctx_idr);
+	INIT_LIST_HEAD(&data->orphaned_users);
 	data->domain_id = domain_id;
 	data->dev = get_device(rdev);
 	/* The RPMsg core destroys its endpoint before releasing devres. */
@@ -3119,7 +3155,9 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 {
 	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(&rpdev->dev);
 	struct fastrpc_invoke_ctx *ctx;
+	struct fastrpc_user *fl, *next;
 	unsigned long flags;
+	LIST_HEAD(orphaned_users);
 	int id;
 
 	if (fastrpc_legacy_enabled && cctx->domain_id < ARRAY_SIZE(fastrpc_legacy_channels)) {
@@ -3133,10 +3171,15 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	mutex_lock(&cctx->rpmsg_lock);
 	spin_lock_irqsave(&cctx->lock, flags);
 	WRITE_ONCE(cctx->rpdev, NULL);
+	list_splice_init(&cctx->orphaned_users, &orphaned_users);
 	idr_for_each_entry(&cctx->ctx_idr, ctx, id)
 		fastrpc_complete_invoke(ctx, -EPIPE);
 	spin_unlock_irqrestore(&cctx->lock, flags);
 	mutex_unlock(&cctx->rpmsg_lock);
+	list_for_each_entry_safe(fl, next, &orphaned_users, orphan) {
+		list_del(&fl->orphan);
+		fastrpc_user_put(fl);
+	}
 
 	if (cctx->fdevice)
 		misc_deregister(&cctx->fdevice->miscdev);
