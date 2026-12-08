@@ -19,6 +19,9 @@ TABLES = {
     "s5k3m5": ((0x4c8b0, 919),),
 }
 
+# IHDR entry and exit followed by the iZoom crop entry and exit.
+IMX586_SEAMLESS = ((0xfb258, 387), (0x104378, 41), (0x1052f8, 47), (0x106498, 47))
+
 # Module name, table offset relative to the first variant, and exact source hash.
 MODULES = {
     "imx586": (
@@ -71,7 +74,7 @@ def pack_table(raw, offset, count, byte_values):
     return bytes(packed)
 
 
-def extract_tables(module_dir, sensor):
+def extract_tables(module_dir, sensor, tables):
     variants = []
     for variant, delta, expected_hash in MODULES[sensor]:
         path = module_dir / f"com.qti.sensormodule.{variant}_{sensor}.bin"
@@ -80,7 +83,7 @@ def extract_tables(module_dir, sensor):
             raise ValueError(f"unexpected SHA-256 for {path}")
         variants.append([
             pack_table(raw, offset + delta, count, sensor != "s5k3m5")
-            for offset, count in TABLES[sensor]
+            for offset, count in tables
         ])
 
     if any(tables != variants[0] for tables in variants[1:]):
@@ -94,12 +97,17 @@ def main():
     parser.add_argument("firmware_dir", type=Path, help="output firmware root")
     args = parser.parse_args()
     for sensor, name in FIRMWARE.items():
-        tables = extract_tables(args.module_dir, sensor)
+        sizes = TABLES[sensor]
+        tables = extract_tables(
+            args.module_dir, sensor, sizes + IMX586_SEAMLESS if sensor == "imx586" else sizes,
+        )
         path = args.firmware_dir / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.with_suffix(".bin").write_bytes(b"".join(tables[:2]))
-        if len(tables) > 2:
-            path.with_name(path.name + "-modes.bin").write_bytes(b"".join(tables[2:]))
+        if len(sizes) > 2:
+            path.with_name(path.name + "-modes.bin").write_bytes(b"".join(tables[2:len(sizes)]))
+        if sensor == "imx586":
+            path.with_name(path.name + "-seamless.bin").write_bytes(b"".join(tables[len(sizes):]))
 
 
 if __name__ == "__main__":

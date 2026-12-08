@@ -42,10 +42,13 @@ struct camx_sensor_write {
 
 #define CAMX_SENSOR_FW_BYTE_WRITE_SIZE 3
 #define CAMX_SENSOR_MAX_UPDATE 50
+#define CAMX_SENSOR_MAX_TRANSITIONS 2
 
 struct camx_sensor_update {
 	struct camx_sensor_write writes[CAMX_SENSOR_MAX_UPDATE];
 	unsigned int count;
+	u8 transition_digest[CAMX_SENSOR_MAX_TRANSITIONS][SHA256_DIGEST_SIZE];
+	u8 num_transitions;
 };
 
 enum camx_sensor_exposure_layout {
@@ -64,25 +67,31 @@ camx_sensor_update_word(const struct camx_sensor_write *write, u16 addr, u16 *va
 	return true;
 }
 
+static const u16 camx_sensor_hdr_regs[] = {
+	0x0202, 0x0204, 0x020e, 0x0224, 0x0216, 0x0218, 0x3fe0, 0x3fe2, 0x3fe4,
+};
+
+struct camx_sensor_exposure {
+	u16 frame;
+	u16 lines;
+	u16 analogue;
+	u16 digital;
+	u16 hdr[ARRAY_SIZE(camx_sensor_hdr_regs)];
+	u8 num_hdr;
+	u8 shift;
+};
+
 static inline int
-camx_sensor_write_update(struct regmap *regmap, enum camx_sensor_state state,
-			 enum camx_sensor_exposure_layout layout,
-			 const struct camx_sensor_update *update)
+camx_sensor_parse_exposure(enum camx_sensor_exposure_layout layout,
+			    const struct camx_sensor_update *update,
+			    struct camx_sensor_exposure *exposure)
 {
-	static const u16 hdr_regs[] = {
-		0x0202, 0x0204, 0x020e, 0x0224, 0x0216, 0x0218, 0x3fe0, 0x3fe2, 0x3fe4,
-	};
 	const struct camx_sensor_write *write = update->writes;
 	const struct camx_sensor_write *last;
-	u16 frame, exposure, analogue, digital, hdr[ARRAY_SIZE(hdr_regs)];
 	unsigned int prefix = layout == CAMX_EXPOSURE_S5K3M5 ? 1 : 2;
 	unsigned int num_hdr;
 	u16 digital_reg = 0x020e;
-	int ret = 0, release;
-	u8 shift = 0;
 
-	if (state < CAMX_SENSOR_CONFIGURED)
-		return -EPIPE;
 	if (update->count < prefix + 9 || update->count > CAMX_SENSOR_MAX_UPDATE)
 		return -EINVAL;
 
@@ -90,21 +99,23 @@ camx_sensor_write_update(struct regmap *regmap, enum camx_sensor_state state,
 	if (be16_to_cpu(write->addr) != 0x0104 || be16_to_cpu(write->value) != 1 ||
 	    be16_to_cpu(last->addr) != 0x0104 || be16_to_cpu(last->value))
 		return -EINVAL;
+	exposure->shift = 0;
 	if (layout != CAMX_EXPOSURE_S5K3M5) {
 		if (be16_to_cpu(write[1].addr) != 0x3100 || be16_to_cpu(write[1].value) > 7)
 			return -ERANGE;
-		shift = be16_to_cpu(write[1].value);
+		exposure->shift = be16_to_cpu(write[1].value);
 	}
 	write += prefix;
 	if (layout == CAMX_EXPOSURE_S5K3M5 && !be16_to_cpu(write[6].addr))
 		digital_reg = 0;
-	if (!camx_sensor_update_word(write, 0x0340, &frame) ||
-	    !camx_sensor_update_word(write + 2, 0x0202, &exposure) ||
-	    !camx_sensor_update_word(write + 4, 0x0204, &analogue) ||
-	    !camx_sensor_update_word(write + 6, digital_reg, &digital))
+	if (!camx_sensor_update_word(write, 0x0340, &exposure->frame) ||
+	    !camx_sensor_update_word(write + 2, 0x0202, &exposure->lines) ||
+	    !camx_sensor_update_word(write + 4, 0x0204, &exposure->analogue) ||
+	    !camx_sensor_update_word(write + 6, digital_reg, &exposure->digital))
 		return -EINVAL;
-	if (!frame || !exposure || analogue > (layout == CAMX_EXPOSURE_S5K3M5 ? 512 : 1023) ||
-	    digital > 4095)
+	if (!exposure->frame || !exposure->lines ||
+	    exposure->analogue > (layout == CAMX_EXPOSURE_S5K3M5 ? 512 : 1023) ||
+	    exposure->digital > 4095)
 		return -ERANGE;
 	write += 8;
 
@@ -112,33 +123,63 @@ camx_sensor_write_update(struct regmap *regmap, enum camx_sensor_state state,
 	if (write + 2 * num_hdr != last)
 		return -EINVAL;
 	if (num_hdr) {
-		const u16 *regs = hdr_regs;
+		const u16 *regs = camx_sensor_hdr_regs;
 
 		if (num_hdr == 2 && layout == CAMX_EXPOSURE_IMX586)
-			regs = hdr_regs + 3;
-		else if (num_hdr != ARRAY_SIZE(hdr_regs) || layout != CAMX_EXPOSURE_IMX586)
+			regs += 3;
+		else if (num_hdr != ARRAY_SIZE(camx_sensor_hdr_regs) || layout != CAMX_EXPOSURE_IMX586)
 			return -EOPNOTSUPP;
 		for (unsigned int i = 0; i < num_hdr; i++)
-			if (!camx_sensor_update_word(write + i * 2, regs[i], &hdr[i]))
+			if (!camx_sensor_update_word(write + i * 2, regs[i], &exposure->hdr[i]))
 				return -EINVAL;
 	}
+	exposure->num_hdr = num_hdr;
+	return 0;
+}
+
+static inline int camx_sensor_write_exposure(struct regmap *regmap,
+					     enum camx_sensor_exposure_layout layout,
+					     const struct camx_sensor_exposure *exposure)
+{
+	const u16 *hdr_regs = camx_sensor_hdr_regs + (exposure->num_hdr == 2 ? 3 : 0);
+	int ret = 0, release;
 
 	cci_write(regmap, CCI_REG8(0x0104), 1, &ret);
 	if (layout != CAMX_EXPOSURE_S5K3M5)
-		cci_write(regmap, CCI_REG8(0x3100), shift, &ret);
-	cci_write(regmap, CCI_REG16(0x0340), frame, &ret);
-	cci_write(regmap, CCI_REG16(0x0202), exposure, &ret);
-	cci_write(regmap, CCI_REG16(0x0204), analogue, &ret);
-	cci_write(regmap, CCI_REG16(0x020e), digital, &ret);
+		cci_write(regmap, CCI_REG8(0x3100), exposure->shift, &ret);
+	cci_write(regmap, CCI_REG16(0x0340), exposure->frame, &ret);
+	cci_write(regmap, CCI_REG16(0x0202), exposure->lines, &ret);
+	cci_write(regmap, CCI_REG16(0x0204), exposure->analogue, &ret);
+	cci_write(regmap, CCI_REG16(0x020e), exposure->digital, &ret);
 	if (layout == CAMX_EXPOSURE_S5K3M5) {
 		/* The Samsung part uses a separate digital gain for each color. */
 		for (u16 reg = 0x0210; reg <= 0x0214; reg += 2)
-			cci_write(regmap, CCI_REG16(reg), digital, &ret);
+			cci_write(regmap, CCI_REG16(reg), exposure->digital, &ret);
 	}
-	for (unsigned int i = 0; i < num_hdr; i++)
-		cci_write(regmap, CCI_REG16(hdr_regs[i + (num_hdr == 2 ? 3 : 0)]), hdr[i], &ret);
+	for (unsigned int i = 0; i < exposure->num_hdr; i++)
+		cci_write(regmap, CCI_REG16(hdr_regs[i]), exposure->hdr[i], &ret);
 	release = cci_write(regmap, CCI_REG8(0x0104), 0, NULL);
 	return ret ?: release;
+}
+
+static inline int
+camx_sensor_write_update(struct regmap *regmap, enum camx_sensor_state state,
+			 enum camx_sensor_exposure_layout layout,
+			 const struct camx_sensor_update *update)
+{
+	struct camx_sensor_exposure exposure;
+	int ret;
+
+	if (state < CAMX_SENSOR_CONFIGURED)
+		return -EPIPE;
+	if (update->num_transitions)
+		return -EOPNOTSUPP;
+
+	ret = camx_sensor_parse_exposure(layout, update, &exposure);
+	if (ret)
+		return ret;
+
+	return camx_sensor_write_exposure(regmap, layout, &exposure);
 }
 
 struct camx_sensor_mode {

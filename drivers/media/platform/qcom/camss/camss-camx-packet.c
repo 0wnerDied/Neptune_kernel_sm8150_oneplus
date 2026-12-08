@@ -232,6 +232,7 @@ static int camx_sensor_decode_settings(const u8 *cur, size_t remaining, u16 addr
 		u32 delay = 0;
 		u16 count;
 		u8 width;
+		bool transition = false;
 
 		if (remaining < 8 || cur[2] != CAMX_I2C_WRITE_OP ||
 		    cur[3] != CAMX_I2C_RANDOM_WRITE || cur[5] != CAMX_I2C_WORD)
@@ -242,9 +243,22 @@ static int camx_sensor_decode_settings(const u8 *cur, size_t remaining, u16 addr
 		len = 8 + (size_t)count * 8;
 		if (!count || len > remaining || (width != CAMX_I2C_BYTE && width != CAMX_I2C_WORD))
 			return -EINVAL;
-		if (frame && (width != CAMX_I2C_BYTE ||
-			      count > CAMX_SENSOR_MAX_UPDATE - settings->update.count))
-			return -EINVAL;
+		if (frame) {
+			struct camx_sensor_update *update = &settings->update;
+
+			if (width != CAMX_I2C_BYTE)
+				return -EINVAL;
+
+			/* CamX appends each switch before the exposure group hold. */
+			transition = !update->count && get_unaligned_le32(cur + 8) != 0x0104;
+			if (transition) {
+				if (update->num_transitions == CAMX_SENSOR_MAX_TRANSITIONS)
+					return -EINVAL;
+				sha256_init(&hash);
+			} else if (count > CAMX_SENSOR_MAX_UPDATE - update->count) {
+				return -EINVAL;
+			}
+		}
 
 		if (remaining - len >= 4 && cur[len + 3] == CAMX_POWER_WAIT) {
 			if (frame)
@@ -273,10 +287,15 @@ static int camx_sensor_decode_settings(const u8 *cur, size_t remaining, u16 addr
 			if (reg_addr > U16_MAX ||
 			    value > (width == CAMX_I2C_BYTE ? U8_MAX : U16_MAX))
 				return -EINVAL;
-			if (frame)
+			if (frame && !transition)
 				settings->update.writes[settings->update.count++] = write;
 			else
 				sha256_update(&hash, (const u8 *)&write, sizeof(write));
+		}
+		if (transition) {
+			struct camx_sensor_update *update = &settings->update;
+
+			sha256_final(&hash, update->transition_digest[update->num_transitions++]);
 		}
 		cur += len;
 		remaining -= len;
@@ -284,7 +303,7 @@ static int camx_sensor_decode_settings(const u8 *cur, size_t remaining, u16 addr
 	if (!frame)
 		sha256_final(&hash, settings->digest);
 
-	return 0;
+	return frame && !settings->update.count ? -EINVAL : 0;
 }
 
 int camss_camx_parse_sensor_config(struct cam_crm_memory *mem,
@@ -315,7 +334,7 @@ int camss_camx_parse_sensor_config(struct cam_crm_memory *mem,
 	switch (pkt.op_code) {
 	case CAMX_SENSOR_UPDATE:
 		out->operation = CAMX_SENSOR_CONFIG_UPDATE;
-		out->update.count = 0;
+		out->update = (struct camx_sensor_update) {};
 		break;
 	case CAMX_SENSOR_NOP:
 		out->operation = CAMX_SENSOR_CONFIG_NOP;

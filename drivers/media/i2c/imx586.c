@@ -58,6 +58,9 @@
 
 #define IMX586_FIRMWARE		"sony/imx586-guacamole.bin"
 #define IMX586_MODE_FIRMWARE	"sony/imx586-guacamole-modes.bin"
+#define IMX586_SEAMLESS_FIRMWARE	"sony/imx586-guacamole-seamless.bin"
+#define IMX586_SEAMLESS_VT	725760000
+#define IMX586_SEAMLESS_LINK	698400000
 #define IMX586_INIT_WRITES	1710
 #define IMX586_MODE_WRITES	100
 #define IMX586_INIT_BYTES	(IMX586_INIT_WRITES * CAMX_SENSOR_FW_BYTE_WRITE_SIZE)
@@ -92,6 +95,7 @@ static const s64 imx586_link_freq_menu[] = {
 	1312000000,
 	2332800000,
 	840000000,
+	IMX586_SEAMLESS_LINK,
 };
 
 static const struct camx_sensor_mode imx586_modes[] = {
@@ -285,8 +289,14 @@ struct imx586 {
 	bool streaming;
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
 	const struct camx_sensor_mode *camx_mode;
+	const struct firmware *seamless_firmware;
 	enum camx_sensor_state camx_state;
+	int seamless_error;
+	u16 camx_hts;
 	u8 camx_stream_commands;
+	bool camx_retimed;
+	bool camx_hdr_stats;
+	bool camx_needs_mode;
 #endif
 };
 
@@ -313,6 +323,10 @@ static void imx586_release_firmware(void *data)
 
 	release_firmware(sensor->firmware);
 	sensor->firmware = NULL;
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	release_firmware(sensor->seamless_firmware);
+	sensor->seamless_firmware = NULL;
+#endif
 }
 
 static int imx586_load_firmware(struct imx586 *sensor)
@@ -361,6 +375,115 @@ static int imx586_identify_module(struct imx586 *sensor)
 }
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX) && IS_BUILTIN(CONFIG_VIDEO_IMX586)
+enum imx586_transition_id {
+	IMX586_IHDR_ON,
+	IMX586_IHDR_OFF,
+	IMX586_IZOOM_ON,
+	IMX586_IZOOM_OFF,
+};
+
+static const struct imx586_transition {
+	u16 hts;
+	u16 offset;
+	u16 size;
+	u8 digest[SHA256_DIGEST_SIZE];
+} imx586_transitions[] = {
+	[IMX586_IHDR_ON] = {
+		.hts = 9440,
+		.offset = 0,
+		.size = 1161,
+		.digest = {
+			0x0a, 0x94, 0x78, 0x7f, 0x1d, 0xce, 0x0a, 0x82,
+			0x20, 0xc2, 0x64, 0x23, 0xa5, 0x0b, 0x50, 0xf9,
+			0xc3, 0xd0, 0x28, 0xbc, 0xd1, 0x30, 0x35, 0x9a,
+			0x85, 0x5a, 0xc0, 0xc8, 0x9f, 0x6a, 0x7c, 0x11,
+		},
+	},
+	[IMX586_IHDR_OFF] = {
+		.hts = 7872,
+		.offset = 1161,
+		.size = 123,
+		.digest = {
+			0x88, 0xaf, 0x18, 0x23, 0x2c, 0xd8, 0x64, 0x16,
+			0x6d, 0xfb, 0x26, 0x38, 0xb3, 0x47, 0x82, 0xfe,
+			0xee, 0xb3, 0x87, 0x64, 0x36, 0xfd, 0x78, 0x08,
+			0x6a, 0xb8, 0xe7, 0x26, 0x54, 0xbe, 0x53, 0xd1,
+		},
+	},
+	[IMX586_IZOOM_ON] = {
+		.hts = 9440,
+		.offset = 1284,
+		.size = 141,
+		.digest = {
+			0x31, 0x9d, 0xc4, 0x5b, 0x7e, 0x61, 0xaa, 0xf6,
+			0xbd, 0xe3, 0xbc, 0xad, 0xcc, 0xa9, 0xdb, 0x0e,
+			0x42, 0x58, 0x7a, 0x0d, 0x6f, 0x9d, 0xb8, 0xc1,
+			0x02, 0xea, 0xab, 0x43, 0x50, 0x1c, 0x64, 0x55,
+		},
+	},
+	[IMX586_IZOOM_OFF] = {
+		.hts = 7872,
+		.offset = 1425,
+		.size = 141,
+		.digest = {
+			0x0d, 0x40, 0x4c, 0x16, 0x23, 0x7a, 0x33, 0x80,
+			0xcd, 0xdf, 0x15, 0x55, 0xec, 0x8e, 0xd1, 0x96,
+			0x5b, 0xf4, 0x3d, 0xeb, 0x97, 0xbb, 0xfa, 0xd6,
+			0x7d, 0xf6, 0xee, 0x7a, 0xe4, 0x8c, 0xed, 0x65,
+		},
+	},
+};
+
+#define IMX586_SEAMLESS_FW_SIZE	1566
+
+static bool imx586_can_switch(const struct camx_sensor_mode *mode)
+{
+	return mode == &imx586_modes[IMX586_MODE_BINNED] ||
+	       mode == &imx586_modes[IMX586_MODE_BINNED_840MHZ];
+}
+
+static int imx586_load_seamless_firmware(struct imx586 *sensor)
+{
+	const struct firmware *fw;
+	unsigned int i;
+	int ret;
+
+	if (sensor->seamless_firmware)
+		return 0;
+
+	ret = request_firmware_direct(&fw, IMX586_SEAMLESS_FIRMWARE, sensor->dev);
+	if (ret)
+		return ret;
+	if (fw->size != IMX586_SEAMLESS_FW_SIZE)
+		goto invalid;
+
+	for (i = 0; i < ARRAY_SIZE(imx586_transitions); i++) {
+		const struct imx586_transition *transition = &imx586_transitions[i];
+
+		if (!camx_sensor_byte_settings_match(fw->data + transition->offset, transition->size,
+						     transition->digest))
+			goto invalid;
+	}
+
+	sensor->seamless_firmware = fw;
+	return 0;
+
+invalid:
+	release_firmware(fw);
+	return -EKEYREJECTED;
+}
+
+static const struct imx586_transition *imx586_match_transition(const u8 *digest)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(imx586_transitions); i++) {
+		if (!memcmp(imx586_transitions[i].digest, digest, SHA256_DIGEST_SIZE))
+			return &imx586_transitions[i];
+	}
+	return NULL;
+}
+
 int imx586_camx_acquire(struct v4l2_subdev *sd)
 {
 	struct imx586 *sensor = to_imx586(sd);
@@ -396,6 +519,9 @@ void imx586_camx_release(struct v4l2_subdev *sd)
 	sensor->camx_state = CAMX_SENSOR_IDLE;
 	sensor->camx_stream_commands = 0;
 	WRITE_ONCE(sensor->camx_mode, NULL);
+	WRITE_ONCE(sensor->camx_retimed, false);
+	sensor->camx_hdr_stats = false;
+	sensor->camx_needs_mode = false;
 	camx_sensor_set_pad_mode(v4l2_subdev_get_locked_active_state(sd), sensor->mode,
 				 IMX586_RAW_CODE);
 	pm_runtime_put_sync_suspend(sd->dev);
@@ -462,7 +588,13 @@ int imx586_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 	if (ret)
 		return ret;
 
+	if (imx586_can_switch(mode))
+		sensor->seamless_error = imx586_load_seamless_firmware(sensor);
 	WRITE_ONCE(sensor->camx_mode, mode);
+	WRITE_ONCE(sensor->camx_retimed, false);
+	sensor->camx_hts = mode->hts;
+	sensor->camx_hdr_stats = false;
+	sensor->camx_needs_mode = false;
 	camx_sensor_set_pad_mode(v4l2_subdev_get_locked_active_state(sd), mode, IMX586_RAW_CODE);
 	sensor->camx_state = CAMX_SENSOR_CONFIGURED;
 	return 0;
@@ -470,19 +602,100 @@ int imx586_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 
 int imx586_camx_apply(struct v4l2_subdev *sd, const struct camx_sensor_update *update)
 {
+	const struct imx586_transition *transitions[CAMX_SENSOR_MAX_TRANSITIONS];
 	struct imx586 *sensor = to_imx586(sd);
+	struct camx_sensor_exposure exposure;
+	struct v4l2_subdev_state *state;
+	struct v4l2_fract *interval;
+	unsigned int count = update->num_transitions;
+	unsigned int i;
+	u32 pixel_rate;
+	int ret;
 
 	guard(mutex)(sd->state_lock);
-	return camx_sensor_write_update(sensor->regmap, sensor->camx_state, CAMX_EXPOSURE_IMX586, update);
+	if (sensor->camx_state < CAMX_SENSOR_CONFIGURED || sensor->camx_needs_mode)
+		return -EPIPE;
+	if (count > ARRAY_SIZE(transitions))
+		return -EINVAL;
+
+	ret = camx_sensor_parse_exposure(CAMX_EXPOSURE_IMX586, update, &exposure);
+	if (ret)
+		return ret;
+
+	if (count) {
+		if (!imx586_can_switch(sensor->camx_mode))
+			return -EOPNOTSUPP;
+		for (i = 0; i < count; i++) {
+			transitions[i] = imx586_match_transition(update->transition_digest[i]);
+			if (!transitions[i])
+				return -EOPNOTSUPP;
+		}
+		if (!sensor->seamless_firmware)
+			return sensor->seamless_error ?: -ENOENT;
+	}
+
+	for (i = 0; i < count; i++) {
+		const struct imx586_transition *transition = transitions[i];
+
+		ret = camx_sensor_write_byte_settings(sensor->regmap,
+						     sensor->seamless_firmware->data +
+						     transition->offset, transition->size);
+		if (ret)
+			goto standby;
+	}
+
+	ret = camx_sensor_write_exposure(sensor->regmap, CAMX_EXPOSURE_IMX586, &exposure);
+	if (ret) {
+		if (count)
+			goto standby;
+		return ret;
+	}
+
+	state = v4l2_subdev_get_locked_active_state(sd);
+	for (i = 0; i < count; i++) {
+		enum imx586_transition_id id = transitions[i] - imx586_transitions;
+
+		sensor->camx_hts = transitions[i]->hts;
+		if (id == IMX586_IHDR_ON || id == IMX586_IHDR_OFF) {
+			WRITE_ONCE(sensor->camx_retimed, true);
+			sensor->camx_hdr_stats = id == IMX586_IHDR_ON;
+		} else {
+			*v4l2_subdev_state_get_crop(state, 0) =
+				imx586_modes[id == IMX586_IZOOM_ON ?
+					     IMX586_MODE_CROP : IMX586_MODE_BINNED].crop;
+		}
+	}
+
+	interval = v4l2_subdev_state_get_interval(state, 0);
+	pixel_rate = sensor->camx_retimed ? IMX586_SEAMLESS_VT : sensor->camx_mode->pixel_rate;
+	interval->numerator = sensor->camx_hts * exposure.frame;
+	interval->denominator = pixel_rate >> exposure.shift;
+	return 0;
+
+standby:
+	/* A partial switch requires reapplying the complete mode in standby. */
+	sensor->camx_needs_mode = true;
+	if (!cci_write(sensor->regmap, IMX586_REG_STREAM, 0, NULL))
+		sensor->camx_state = CAMX_SENSOR_INITIALIZED;
+
+	return ret;
 }
 
 int imx586_camx_set_stream(struct v4l2_subdev *sd, bool enable)
 {
 	struct imx586 *sensor = to_imx586(sd);
+	int ret;
 
 	guard(mutex)(sd->state_lock);
-	return camx_sensor_write_stream(sensor->regmap, IMX586_REG_STREAM, enable,
-					&sensor->camx_state, sensor->camx_stream_commands);
+	if (enable && sensor->camx_needs_mode)
+		return -EPIPE;
+
+	ret = camx_sensor_write_stream(sensor->regmap, IMX586_REG_STREAM, enable,
+				       &sensor->camx_state, sensor->camx_stream_commands);
+	if (!ret && !enable && sensor->camx_needs_mode)
+		sensor->camx_state = CAMX_SENSOR_INITIALIZED;
+
+	return ret;
 }
 
 int imx586_camx_read_otp(struct v4l2_subdev *sd, unsigned int offset,
@@ -1008,6 +1221,7 @@ static int imx586_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
 	struct imx586 *sensor = to_imx586(sd);
 	const struct camx_sensor_mode *mode;
 	enum imx586_mode_id id;
+	bool hdr_stats;
 
 	if (pad)
 		return -EINVAL;
@@ -1022,7 +1236,11 @@ static int imx586_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
 		.bus.csi2.dt = MIPI_CSI2_DT_RAW10,
 	};
 
-	if (id == IMX586_MODE_QHDR) {
+	hdr_stats = id == IMX586_MODE_QHDR;
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	hdr_stats |= sensor->camx_hdr_stats;
+#endif
+	if (hdr_stats) {
 		fd->entry[fd->num_entries++] = (struct v4l2_mbus_frame_desc_entry) {
 			.flags = V4L2_MBUS_FRAME_DESC_FL_BLOB | V4L2_MBUS_FRAME_DESC_FL_LEN_MAX,
 			.stream = 1,
@@ -1054,6 +1272,10 @@ static int imx586_get_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
 
 	config->type = V4L2_MBUS_CSI2_CPHY;
 	config->link_freq = imx586_link_freq_menu[mode->link_freq_index];
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (READ_ONCE(sensor->camx_retimed))
+		config->link_freq = IMX586_SEAMLESS_LINK;
+#endif
 	config->bus.mipi_csi2 = sensor->bus;
 	return 0;
 }
@@ -1269,4 +1491,5 @@ module_i2c_driver(imx586_driver);
 MODULE_DESCRIPTION("Sony IMX586 camera sensor on the OnePlus 7 Pro");
 MODULE_FIRMWARE(IMX586_FIRMWARE);
 MODULE_FIRMWARE(IMX586_MODE_FIRMWARE);
+MODULE_FIRMWARE(IMX586_SEAMLESS_FIRMWARE);
 MODULE_LICENSE("GPL");
