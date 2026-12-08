@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/panel/samsung,oneplus-dsc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung S6E3HC2 AMOLED panel for the OnePlus 7 Pro
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  The panel is driven by a four-lane MIPI DSI link in command mode with DSC.
+
+allOf:
+  - $ref: panel-common.yaml#
+
+properties:
+  compatible:
+    const: samsung,oneplus-dsc
+
+  reg:
+    maxItems: 1
+
+  vddio-supply:
+    description: I/O power supply
+
+  avdd-supply:
+    description: Panel power supply
+
+  reset-gpios: true
+  port: true
+
+required:
+  - compatible
+  - reg
+  - vddio-supply
+  - avdd-supply
+  - reset-gpios
+  - port
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    dsi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        panel@0 {
+            compatible = "samsung,oneplus-dsc";
+            reg = <0>;
+            vddio-supply = <&vreg_l14a_1p8>;
+            avdd-supply = <&panel_avdd_1p8>;
+            reset-gpios = <&tlmm 6 GPIO_ACTIVE_LOW>;
+
+            port {
+                panel_in: endpoint {
+                    remote-endpoint = <&mdss_dsi0_out>;
+                };
+            };
+        };
+    };
