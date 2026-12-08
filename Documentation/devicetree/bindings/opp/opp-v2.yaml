@@ -9,6 +9,13 @@ title: Generic OPP (Operating Performance Points)
 maintainers:
   - Viresh Kumar <viresh.kumar@linaro.org>
 
+select:
+  properties:
+    compatible:
+      const: operating-points-v2
+  required:
+    - compatible
+
 allOf:
   - $ref: opp-v2-base.yaml#
 
