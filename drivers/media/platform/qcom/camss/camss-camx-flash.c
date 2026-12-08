@@ -11,7 +11,6 @@
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
-#include <linux/unaligned.h>
 #include <linux/units.h>
 
 #include <uapi/linux/qcom-cam-flash.h>
@@ -23,23 +22,60 @@
 
 #define CAMX_FLASH_ENTITY	(MEDIA_ENT_F_OLD_BASE + 11)
 #define CAMX_FLASH_INIT_PACKET	0x07000000
+#define CAMX_FLASH_RT_PACKET	0x07000001
 #define CAMX_FLASH_NRT_PACKET	0x07000002
+#define CAMX_FLASH_NOP_PACKET	0x0700007f
 #define CAMX_FLASH_INIT_INFO	10
+#define CAMX_FLASH_FIRE		11
 #define CAMX_FLASH_QUERY_CURR	13
 #define CAMX_FLASH_WIDGET	14
 #define CAMX_FLASH_INIT_FIRE	16
-#define CAMX_FLASH_OFF		1
-#define CAMX_FLASH_LOW		2
-#define CAMX_FLASH_HIGH		3
 #define CAMX_FLASH_PMIC		0
-#define CAMX_FLASH_QUERY_BYTES	8
-#define CAMX_FLASH_OP_BYTES	16
+#define CAMX_FLASH_DELAY	1
 
 /* Signed Guacamole rear sensor slots and their aliases on one flash pair. */
 static const s8 rear_flash_slots[] = { 7, 8, -1, 9 };
 
+enum camx_flash_operation {
+	CAMX_FLASH_NOP,
+	CAMX_FLASH_OFF = 1,
+	CAMX_FLASH_LOW,
+	CAMX_FLASH_HIGH,
+};
+
+struct camx_flash_cmd_header {
+	__le16 count;
+	u8 operation;
+	u8 type;
+};
+
+struct camx_flash_query_cmd {
+	struct camx_flash_cmd_header header;
+	__le32 current_ma;
+};
+
+union camx_flash_cmd {
+	struct camx_flash_cmd_header header;
+	struct {
+		u8 flash_type;
+		u8 reserved[2];
+		u8 type;
+	} init;
+	struct camx_flash_query_cmd query;
+	struct {
+		struct camx_flash_cmd_header header;
+		__le32 current_ma[CAM_FLASH_MAX_LED_TRIGGERS];
+	} fire;
+};
+
+struct camx_flash_frame {
+	enum camx_flash_operation operation;
+	u32 current_ma[2];
+};
+
 struct camx_flash_file {
 	struct v4l2_fh fh;
+	struct xarray pending;
 	s32 session;
 	s32 handle;
 	bool started;
@@ -56,6 +92,7 @@ struct camss_camx_flash {
 	struct cam_flash_query_cap_info caps;
 	struct camx_flash_file *leases[ARRAY_SIZE(rear_flash_slots)];
 	struct camx_flash_file *active;
+	u64 active_request;
 	s32 session;
 	struct video_device *nodes[ARRAY_SIZE(rear_flash_slots)];
 };
@@ -63,6 +100,11 @@ struct camss_camx_flash {
 static_assert(sizeof(struct cam_flash_query_cap_info) == 40);
 static_assert(sizeof(struct cam_sensor_acquire_dev) == 24);
 static_assert(sizeof(struct cam_config_dev_cmd) == 24);
+static_assert(sizeof_field(union camx_flash_cmd, init) == 4);
+static_assert(sizeof_field(union camx_flash_cmd, query) == 8);
+static_assert(sizeof_field(union camx_flash_cmd, fire) == 16);
+
+static const struct camss_camx_timing_ops camx_flash_timing_ops;
 
 u32 camss_camx_flash_sensor_slot(struct camss_camx *camx, unsigned int slot)
 {
@@ -155,6 +197,7 @@ static int camx_flash_acquire(struct camss_camx *camx, struct camx_flash_file *c
 	ctx->started = false;
 	flash->session = ctx->session;
 	flash->leases[slot] = ctx;
+	camss_camx_handle_timing(camx->owner, handle, CAMX_FLASH_DELAY, &camx_flash_timing_ops);
 	return 0;
 
 drop_handle:
@@ -167,10 +210,89 @@ static int camx_flash_off(struct camss_camx_flash *flash)
 	const u32 current_ma[ARRAY_SIZE(flash->pair.leds)] = {};
 	int ret = qcom_flash_pair_set(&flash->pair, false, current_ma);
 
-	if (!ret)
+	if (!ret) {
 		flash->active = NULL;
+		flash->active_request = 0;
+	}
 	return ret;
 }
+
+static int camx_flash_fire(struct camss_camx_flash *flash, struct camx_flash_file *ctx,
+			  u64 request_id, const struct camx_flash_frame *frame)
+{
+	if (frame->operation == CAMX_FLASH_OFF)
+		return camx_flash_off(flash);
+
+	flash->active = ctx;
+	flash->active_request = request_id;
+	return qcom_flash_pair_set(&flash->pair, frame->operation == CAMX_FLASH_HIGH,
+				   frame->current_ma);
+}
+
+static void camx_flash_clear_pending(struct camx_flash_file *ctx)
+{
+	struct camx_flash_frame *frame;
+	unsigned long index;
+
+	xa_for_each(&ctx->pending, index, frame) {
+		xa_erase(&ctx->pending, index);
+		kfree(frame);
+	}
+}
+
+static struct camx_flash_file *camx_flash_by_device(struct camss_camx_flash *flash, s32 device)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(flash->leases); i++)
+		if (flash->leases[i] && flash->leases[i]->handle == device)
+			return flash->leases[i];
+
+	return NULL;
+}
+
+static int camx_flash_apply(struct camss_camx *camx, s32 device, u64 request_id)
+{
+	struct camx_flash_file *ctx = camx_flash_by_device(camx->flash, device);
+	struct camx_flash_frame *frame __free(kfree) = NULL;
+
+	if (!ctx)
+		return -ENODEV;
+	frame = xa_erase(&ctx->pending, request_id);
+	if (!frame)
+		return -ENOENT;
+	if (frame->operation == CAMX_FLASH_NOP ||
+	    (!ctx->started && frame->operation != CAMX_FLASH_OFF))
+		return 0;
+
+	return camx_flash_fire(camx->flash, ctx, request_id, frame);
+}
+
+static void camx_flash_cancel(struct camss_camx *camx, s32 device, u64 request_id)
+{
+	struct camss_camx_flash *flash = camx->flash;
+	struct camx_flash_file *ctx = camx_flash_by_device(flash, device);
+	int ret;
+
+	if (!ctx)
+		return;
+	if (request_id)
+		kfree(xa_erase(&ctx->pending, request_id));
+	else
+		camx_flash_clear_pending(ctx);
+
+	if (flash->active != ctx || !flash->active_request ||
+	    (request_id && flash->active_request != request_id))
+		return;
+
+	ret = camx_flash_off(flash);
+	if (ret)
+		dev_err(camx->media.dev, "Could not switch off the camera flash: %pe\n",
+			ERR_PTR(ret));
+}
+
+static const struct camss_camx_timing_ops camx_flash_timing_ops = {
+	.apply = camx_flash_apply,
+	.cancel = camx_flash_cancel,
+};
 
 static int camx_flash_release(struct camss_camx *camx, unsigned int slot)
 {
@@ -180,11 +302,13 @@ static int camx_flash_release(struct camss_camx *camx, unsigned int slot)
 	int ret = 0;
 
 	lockdep_assert_held(&camx->lock);
+	camss_camx_handle_drop(camx->owner, ctx->handle);
+	camx_flash_clear_pending(ctx);
 	if (flash->active == ctx) {
 		ret = camx_flash_off(flash);
 		flash->active = NULL;
+		flash->active_request = 0;
 	}
-	camss_camx_handle_drop(camx->owner, ctx->handle);
 	flash->leases[slot] = NULL;
 	for (i = 0; i < ARRAY_SIZE(flash->leases); i++)
 		if (flash->leases[i])
@@ -243,8 +367,10 @@ static int camx_flash_request(struct camss_camx *camx, struct camx_flash_file *c
 		if (!ctx->started)
 			return -EINVAL;
 		ret = camx_flash_off(flash);
-		if (!ret)
+		if (!ret) {
+			camx_flash_clear_pending(ctx);
 			ctx->started = false;
+		}
 		return ret;
 	default:
 		return -ENOTTY;
@@ -252,54 +378,66 @@ static int camx_flash_request(struct camss_camx *camx, struct camx_flash_file *c
 }
 
 static int camx_flash_read_packet(struct cam_crm_memory *mem, const struct cam_config_dev_cmd *cfg,
-				  u32 *opcode, struct camx_cmd_buf *cmd)
+				  struct camx_packet *pkt, struct camx_cmd_buf *cmd)
 {
 	u32 handle = cfg->packet_handle;
-	struct camx_packet pkt;
 	size_t pos, cmd_offset;
+	bool nop;
 	int ret;
 
 	if ((cfg->packet_handle != handle && cfg->packet_handle != (u64)(s64)(s32)handle) ||
 	    cfg->offset > SIZE_MAX || !IS_ALIGNED(cfg->offset, sizeof(u32)))
 		return -EINVAL;
 
-	ret = camss_camx_read(mem, handle, cfg->offset, sizeof(pkt), sizeof(pkt), &pkt);
+	ret = camss_camx_read(mem, handle, cfg->offset, sizeof(*pkt), sizeof(*pkt), pkt);
 	if (ret)
 		return ret;
-	if (pkt.op_code != CAMX_FLASH_INIT_PACKET && pkt.op_code != CAMX_FLASH_NRT_PACKET)
+	if (pkt->size < sizeof(*pkt) || pkt->num_io_configs || pkt->num_patches)
+		return -EINVAL;
+
+	nop = pkt->op_code == CAMX_FLASH_NOP_PACKET;
+	switch (pkt->op_code) {
+	case CAMX_FLASH_RT_PACKET:
+	case CAMX_FLASH_NOP_PACKET:
+		if (!pkt->request_id || pkt->request_id > min_t(u64, S64_MAX, ULONG_MAX))
+			return -EINVAL;
+		break;
+	case CAMX_FLASH_INIT_PACKET:
+	case CAMX_FLASH_NRT_PACKET:
+		break;
+	default:
 		return -EOPNOTSUPP;
-	if (pkt.num_cmd_buf != 1 || pkt.num_io_configs || pkt.num_patches ||
-	    !IS_ALIGNED(pkt.cmd_buf_offset, sizeof(u32)) ||
-	    check_add_overflow(sizeof(pkt), pkt.cmd_buf_offset, &cmd_offset) ||
-	    cmd_offset > pkt.size || sizeof(*cmd) > pkt.size - cmd_offset ||
+	}
+
+	if (nop && !pkt->num_cmd_buf)
+		return 0;
+	if (pkt->num_cmd_buf != 1 || !IS_ALIGNED(pkt->cmd_buf_offset, sizeof(u32)) ||
+	    check_add_overflow(sizeof(*pkt), pkt->cmd_buf_offset, &cmd_offset) ||
+	    cmd_offset > pkt->size || sizeof(*cmd) > pkt->size - cmd_offset ||
 	    check_add_overflow((size_t)cfg->offset, cmd_offset, &pos))
 		return -EINVAL;
 
-	ret = camss_camx_read(mem, handle, pos, pkt.size - cmd_offset, sizeof(*cmd), cmd);
+	ret = camss_camx_read(mem, handle, pos, pkt->size - cmd_offset, sizeof(*cmd), cmd);
 	if (ret)
 		return ret;
-	if (cmd->length < 4 || cmd->length > CAMX_FLASH_OP_BYTES || cmd->length > cmd->size ||
+	if (nop)
+		return cmd->length ? -EINVAL : 0;
+	if (cmd->length < sizeof(struct camx_flash_cmd_header) ||
+	    cmd->length > sizeof(union camx_flash_cmd) || cmd->length > cmd->size ||
 	    !IS_ALIGNED(cmd->offset, sizeof(u32)))
 		return -EINVAL;
 
-	*opcode = pkt.op_code;
 	return 0;
 }
 
-static int camx_flash_command(struct camss_camx_flash *flash, struct camx_flash_file *ctx,
-			      struct cam_crm_memory *mem, const struct camx_cmd_buf *cmd,
-			      u32 opcode)
+static int camx_flash_read_command(struct camss_camx_flash *flash, struct cam_crm_memory *mem,
+				  const struct camx_cmd_buf *cmd, u32 opcode,
+				  union camx_flash_cmd *data)
 {
-	u32 current_ma[ARRAY_SIZE(flash->pair.leds)] = {};
 	struct cam_crm_buffer *buffer;
-	u8 data[CAMX_FLASH_OP_BYTES];
 	struct iosys_map map;
-	bool turn_on, strobe;
 	u32 available;
-	__le32 result;
-	u16 count;
 	int ret, sync;
-	unsigned int i;
 
 	buffer = cam_crm_mem_get(mem, cmd->handle);
 	if (!buffer)
@@ -309,67 +447,89 @@ static int camx_flash_command(struct camss_camx_flash *flash, struct camx_flash_
 		goto put;
 
 	iosys_map_memcpy_from(data, &map, 0, cmd->length);
-	if (opcode == CAMX_FLASH_NRT_PACKET && data[3] == CAMX_FLASH_QUERY_CURR) {
+	if (opcode == CAMX_FLASH_NRT_PACKET && data->header.type == CAMX_FLASH_QUERY_CURR) {
 		ret = -EINVAL;
-		if (cmd->length == CAMX_FLASH_QUERY_BYTES) {
+		if (cmd->length == sizeof(data->query)) {
 			ret = qcom_flash_pair_available(&flash->pair, &available);
 			if (!ret) {
-				result = cpu_to_le32(available / MILLI);
-				iosys_map_memcpy_to(&map, 4, &result, sizeof(result));
+				data->query.current_ma = cpu_to_le32(available / MILLI);
+				iosys_map_memcpy_to(&map, offsetof(struct camx_flash_query_cmd, current_ma),
+						    &data->query.current_ma,
+						    sizeof(data->query.current_ma));
 			}
 		}
 	}
 	sync = cam_crm_mem_cpu_end(buffer, DMA_BIDIRECTIONAL);
+	ret = ret ?: sync;
 
 put:
 	cam_crm_mem_put(buffer);
+	return ret;
+}
+
+static int camx_flash_decode_fire(const union camx_flash_cmd *data, u32 length,
+				  struct camx_flash_frame *frame)
+{
+	u16 count = le16_to_cpu(data->fire.header.count);
+
+	if (length != sizeof(data->fire) || count > ARRAY_SIZE(frame->current_ma))
+		return -EINVAL;
+
+	switch (data->fire.header.operation) {
+	case CAMX_FLASH_OFF:
+		break;
+	case CAMX_FLASH_LOW:
+	case CAMX_FLASH_HIGH:
+		if (!count)
+			return -EINVAL;
+		for (unsigned int i = 0; i < count; i++)
+			frame->current_ma[i] = le32_to_cpu(data->fire.current_ma[i]);
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	frame->operation = data->fire.header.operation;
+	return 0;
+}
+
+static int camx_flash_stage(struct camss_camx *camx, struct camx_flash_file *ctx,
+			   u64 request_id, const struct camx_flash_frame *frame)
+{
+	enum camss_camx_frame_timing timing = CAMX_FRAME_TIMING_NORMAL;
+	struct camx_flash_frame *pending;
+	int ret;
+
+	if (frame->operation == CAMX_FLASH_OFF)
+		timing = CAMX_FRAME_TIMING_FLASH_OFF;
+	else if (frame->operation != CAMX_FLASH_NOP)
+		timing = CAMX_FRAME_TIMING_FLASH_FIRE;
+
+	pending = kmemdup(frame, sizeof(*frame), GFP_KERNEL_ACCOUNT);
+	if (!pending)
+		return -ENOMEM;
+	ret = xa_insert(&ctx->pending, request_id, pending, GFP_KERNEL_ACCOUNT);
+	if (ret) {
+		kfree(pending);
+		return ret == -EBUSY ? -EALREADY : ret;
+	}
+	ret = camss_camx_stage_device_request(camx, ctx->handle, request_id, timing);
 	if (ret)
-		return ret;
-	if (sync)
-		return sync;
+		kfree(xa_erase(&ctx->pending, request_id));
 
-	if (opcode == CAMX_FLASH_NRT_PACKET && data[3] == CAMX_FLASH_QUERY_CURR)
-		return 0;
-
-	/* The signed PM8150L switch has no separate enable regulator. */
-	if (opcode == CAMX_FLASH_INIT_PACKET && data[3] == CAMX_FLASH_INIT_INFO)
-		return cmd->length == 4 && data[0] == CAMX_FLASH_PMIC ? 0 : -EINVAL;
-
-	if ((opcode != CAMX_FLASH_NRT_PACKET || data[3] != CAMX_FLASH_WIDGET) &&
-	    (opcode != CAMX_FLASH_INIT_PACKET || data[3] != CAMX_FLASH_INIT_FIRE))
-		return -EOPNOTSUPP;
-	if (cmd->length != CAMX_FLASH_OP_BYTES)
-		return -EINVAL;
-
-	turn_on = data[2] != CAMX_FLASH_OFF;
-	strobe = data[2] == CAMX_FLASH_HIGH;
-	count = get_unaligned_le16(data);
-	if (count > ARRAY_SIZE(current_ma))
-		return -EINVAL;
-	if ((strobe && data[3] != CAMX_FLASH_INIT_FIRE) ||
-	    (turn_on && data[3] == CAMX_FLASH_INIT_FIRE && ctx->started))
-		return -EOPNOTSUPP;
-	if (turn_on && data[2] != CAMX_FLASH_LOW && !strobe)
-		return -EINVAL;
-	if (turn_on && !count)
-		return -EINVAL;
-	for (i = 0; turn_on && i < count; i++)
-		current_ma[i] = get_unaligned_le32(&data[4 + sizeof(u32) * i]);
-
-	if (!turn_on)
-		return camx_flash_off(flash);
-
-	flash->active = ctx;
-	return qcom_flash_pair_set(&flash->pair, strobe, current_ma);
+	return ret;
 }
 
 static int camx_flash_configure(struct camss_camx *camx, struct camx_flash_file *ctx,
 				void __user *arg, u32 size)
 {
 	struct camss_camx_flash *flash = camx->flash;
+	struct cam_crm_memory *mem = camx->owner->mem;
 	struct cam_config_dev_cmd cfg;
+	struct camx_flash_frame frame = {};
 	struct camx_cmd_buf cmd;
-	u32 opcode;
+	union camx_flash_cmd data;
+	struct camx_packet pkt;
 	int ret;
 
 	if (size != sizeof(cfg))
@@ -379,10 +539,50 @@ static int camx_flash_configure(struct camss_camx *camx, struct camx_flash_file 
 	if (cfg.dev_handle != ctx->handle || cfg.session_handle != ctx->session)
 		return -ENOENT;
 
-	ret = camx_flash_read_packet(camx->owner->mem, &cfg, &opcode, &cmd);
+	ret = camx_flash_read_packet(mem, &cfg, &pkt, &cmd);
 	if (ret)
 		return ret;
-	return camx_flash_command(flash, ctx, camx->owner->mem, &cmd, opcode);
+	if (pkt.op_code == CAMX_FLASH_NOP_PACKET)
+		return camx_flash_stage(camx, ctx, pkt.request_id, &frame);
+
+	ret = camx_flash_read_command(flash, mem, &cmd, pkt.op_code, &data);
+	if (ret)
+		return ret;
+
+	switch (pkt.op_code) {
+	case CAMX_FLASH_INIT_PACKET:
+		/* The signed PM8150L switch has no separate enable regulator. */
+		if (data.header.type == CAMX_FLASH_INIT_INFO) {
+			if (cmd.length != sizeof(data.init) || data.init.flash_type != CAMX_FLASH_PMIC)
+				return -EINVAL;
+			return 0;
+		}
+		if (data.header.type != CAMX_FLASH_INIT_FIRE)
+			return -EOPNOTSUPP;
+		break;
+	case CAMX_FLASH_NRT_PACKET:
+		if (data.header.type == CAMX_FLASH_QUERY_CURR)
+			return 0;
+		if (data.header.type != CAMX_FLASH_WIDGET)
+			return -EOPNOTSUPP;
+		break;
+	case CAMX_FLASH_RT_PACKET:
+		if (data.header.type != CAMX_FLASH_FIRE)
+			return -EOPNOTSUPP;
+		break;
+	}
+
+	ret = camx_flash_decode_fire(&data, cmd.length, &frame);
+	if (ret)
+		return ret;
+	if (pkt.op_code == CAMX_FLASH_RT_PACKET)
+		return camx_flash_stage(camx, ctx, pkt.request_id, &frame);
+	if ((pkt.op_code == CAMX_FLASH_NRT_PACKET && frame.operation == CAMX_FLASH_HIGH) ||
+	    (pkt.op_code == CAMX_FLASH_INIT_PACKET && frame.operation != CAMX_FLASH_OFF &&
+	     ctx->started))
+		return -EOPNOTSUPP;
+
+	return camx_flash_fire(flash, ctx, 0, &frame);
 }
 
 static int camx_flash_open(struct file *file)
@@ -398,6 +598,7 @@ static int camx_flash_open(struct file *file)
 	if (!ctx)
 		return -ENOMEM;
 
+	xa_init(&ctx->pending);
 	v4l2_fh_init(&ctx->fh, &node->video);
 	v4l2_fh_add(&ctx->fh, file);
 	return 0;
@@ -417,6 +618,7 @@ static int camx_flash_close(struct file *file)
 
 	v4l2_fh_del(fh, file);
 	v4l2_fh_exit(fh);
+	xa_destroy(&ctx->pending);
 	kfree(ctx);
 	return 0;
 }
