@@ -21,12 +21,18 @@
 		serial0 = &uart2;
 	};
 
+	guacamole_battery: battery {
+		compatible = "simple-battery";
+		alert-celsius = <(-2) 50>;
+		over-voltage-threshold-microvolt = <4500000>;
+	};
+
+	};
+
 	smp2p-sleepstate {
 		compatible = "qcom,sm8150-smp2p-sleepstate";
 		interrupts-extended = <&slpi_sleepstate_in 0 IRQ_TYPE_EDGE_RISING>;
 		qcom,smem-states = <&slpi_sleepstate_out 12>;
-	};
-
 	chosen {
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -94,6 +100,7 @@
 	};
 
 	fuel_gauge: fuel-gauge@55 {
+			monitored-battery = <&guacamole_battery>;
 			qcom,fuel-gauge = <&fuel_gauge>;
 			qcom,usb-data-controller = <&usb_1_dwc3>;
 				     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>,

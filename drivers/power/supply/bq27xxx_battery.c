@@ -2319,6 +2319,45 @@ int bq27541_read_live_current(struct power_supply *psy,
 }
 EXPORT_SYMBOL_GPL(bq27541_read_live_current);
 
+/**
+ * bq27541_read_charge_sample - read live battery limits while the AP owns I2C
+ * @psy: BQ27541 power supply
+ * @sample: battery temperature and voltage from the same AP ownership period
+ *
+ * Return: 0 on success, -EBUSY during an MCU lease, or another negative error.
+ */
+int bq27541_read_charge_sample(struct power_supply *psy,
+			       struct bq27541_charge_sample *sample)
+{
+	struct bq27xxx_device_info *di;
+	union power_supply_propval temp, volt;
+	int ret;
+
+	if (!psy || psy->desc->get_property != bq27xxx_battery_get_property)
+		return -EINVAL;
+	di = power_supply_get_drvdata(psy);
+	if (di->chip != BQ27541)
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&di->lock);
+	if (di->removed)
+		return -ENODEV;
+	if (di->bus_lease)
+		return di->bus_lease->owner ? -EBUSY : -ENODATA;
+
+	ret = bq27xxx_battery_read_temperature(di, &temp);
+	if (ret)
+		return ret;
+	ret = bq27xxx_battery_voltage(di, &volt);
+	if (ret)
+		return ret;
+
+	sample->temperature_decic = temp.intval;
+	sample->voltage_uv = volt.intval;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(bq27541_read_charge_sample);
+
 static void bq27541_sample_bus(struct bq27xxx_device_info *di,
 			       struct bq27541_bus_lease *lease,
 			       const struct power_supply_desc *desc)
