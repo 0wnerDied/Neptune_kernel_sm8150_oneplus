@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/iio/proximity/st,stmvl53l1.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: STMicroelectronics VL53L1 camera time-of-flight module
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+properties:
+  compatible:
+    const: st,stmvl53l1
+
+  reg:
+    maxItems: 1
+
+  vdd-supply:
+    description: Module I/O supply
+
+  reset-gpios:
+    description: Active-low XSHUT input
+    maxItems: 1
+
+  enable-gpios:
+    description: Active-high module power enable
+    maxItems: 1
+
+  interrupts:
+    description: Data-ready interrupt from GPIO1
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - vdd-supply
+  - reset-gpios
+  - enable-gpios
+  - interrupts
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        proximity@29 {
+            compatible = "st,stmvl53l1";
+            reg = <0x29>;
+            vdd-supply = <&vreg_l1c_1p8>;
+            reset-gpios = <&pm8150_gpios 4 GPIO_ACTIVE_LOW>;
+            enable-gpios = <&tlmm 26 GPIO_ACTIVE_HIGH>;
+            interrupts-extended = <&pm8150b_gpios 10 IRQ_TYPE_EDGE_FALLING>;
+        };
+    };
