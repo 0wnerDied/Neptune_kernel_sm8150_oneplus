@@ -4,13 +4,19 @@
  * Copyright (C) 2018-2024 Linaro Ltd.
  */
 
+#include <linux/capability.h>
+#include <linux/cleanup.h>
 #include <linux/errno.h>
 #include <linux/etherdevice.h>
 #include <linux/if_arp.h>
 #include <linux/if_rmnet.h>
 #include <linux/netdevice.h>
+#include <linux/of.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/pm_runtime.h>
 #include <linux/skbuff.h>
+#include <linux/spinlock.h>
+#include <linux/uaccess.h>
 #include <net/pkt_sched.h>
 
 #include <linux/remoteproc/qcom_rproc.h>
@@ -19,13 +25,38 @@
 #include "ipa_endpoint.h"
 #include "ipa_mem.h"
 #include "ipa_modem.h"
+#include "ipa_odl.h"
 #include "ipa_smp2p.h"
 #include "ipa_table.h"
 #include "ipa_uc.h"
+#include "ipa_usb.h"
 
 #define IPA_NETDEV_NAME		"rmnet_ipa%d"
 #define IPA_NETDEV_TAILROOM	0	/* for padding by mux layer */
 #define IPA_NETDEV_TIMEOUT	10	/* seconds */
+#define IPA_NETDEV_DEFAULT_MTU	2000
+#define IPA_NETDEV_MAX_MTU	16384
+
+#define RMNET_IOCTL_SET_LLP_IP	0x89f2
+#define RMNET_IOCTL_OPEN	0x89f8
+#define RMNET_IOCTL_EXTENDED	0x89fd
+#define RMNET_IOCTL_GET_EPID	0x0003
+#define RMNET_IOCTL_GET_EP_PAIR	0x0010
+
+/* Qualcomm msm_rmnet.h has a 20-byte payload shared by all subcommands. */
+struct ipa_rmnet_ioctl {
+	u32 command;
+	union {
+		u32 endpoint;
+		struct {
+			u32 consumer;
+			u32 producer;
+		} pipes;
+		u8 payload[20];
+	};
+};
+
+static_assert(sizeof(struct ipa_rmnet_ioctl) == 24);
 
 enum ipa_modem_state {
 	IPA_MODEM_STATE_STOPPED	= 0,
@@ -71,6 +102,7 @@ static int ipa_open(struct net_device *netdev)
 
 	netif_start_queue(netdev);
 
+	pm_runtime_mark_last_busy(dev);
 	(void)pm_runtime_put_autosuspend(dev);
 
 	return 0;
@@ -101,6 +133,7 @@ static int ipa_stop(struct net_device *netdev)
 	ipa_endpoint_disable_one(priv->rx);
 	ipa_endpoint_disable_one(priv->tx);
 out_power_put:
+	pm_runtime_mark_last_busy(dev);
 	(void)pm_runtime_put_autosuspend(dev);
 
 	return 0;
@@ -128,7 +161,7 @@ ipa_start_xmit(struct sk_buff *skb, struct net_device *netdev)
 	struct device *dev;
 	int ret;
 
-	if (!skb_len)
+	if (!skb_len || !READ_ONCE(ipa->qmi.modem_ready))
 		goto err_drop_skb;
 
 	endpoint = ipa->name_map[IPA_ENDPOINT_AP_MODEM_TX];
@@ -159,20 +192,31 @@ ipa_start_xmit(struct sk_buff *skb, struct net_device *netdev)
 	if (ret < 1) {
 		/* If a resume won't happen, just drop the packet */
 		if (ret < 0 && ret != -EINPROGRESS) {
-			netif_wake_queue(netdev);
+			if (READ_ONCE(ipa->qmi.modem_ready))
+				netif_wake_queue(netdev);
 			pm_runtime_put_noidle(dev);
 			goto err_drop_skb;
 		}
 
 		pm_runtime_put_noidle(dev);
 
+		if (!READ_ONCE(ipa->qmi.modem_ready))
+			goto err_drop_skb;
+
 		return NETDEV_TX_BUSY;
+	}
+
+	if (!READ_ONCE(ipa->qmi.modem_ready)) {
+		pm_runtime_mark_last_busy(dev);
+		(void)pm_runtime_put_autosuspend(dev);
+		goto err_drop_skb;
 	}
 
 	netif_wake_queue(netdev);
 
 	ret = ipa_endpoint_skb_tx(endpoint, skb);
 
+	pm_runtime_mark_last_busy(dev);
 	(void)pm_runtime_put_autosuspend(dev);
 
 	if (ret) {
@@ -209,10 +253,62 @@ void ipa_modem_skb_rx(struct net_device *netdev, struct sk_buff *skb)
 	}
 }
 
+static int ipa_modem_ioctl(struct net_device *netdev, struct ifreq *ifr,
+			   void __user *data, int cmd)
+{
+	struct ipa_priv *priv = netdev_priv(netdev);
+	struct ipa_rmnet_ioctl reply = {};
+
+	if (cmd != RMNET_IOCTL_SET_LLP_IP && cmd != RMNET_IOCTL_OPEN &&
+	    cmd != RMNET_IOCTL_EXTENDED)
+		return -EOPNOTSUPP;
+
+	if (priv->ipa->version != IPA_VERSION_4_1 ||
+	    !oneplus_sm8150_machine())
+		return -EOPNOTSUPP;
+
+	if (!ns_capable(dev_net(netdev)->user_ns, CAP_NET_ADMIN))
+		return -EPERM;
+
+	if (cmd == RMNET_IOCTL_SET_LLP_IP)
+		return netdev->type == ARPHRD_RAWIP ? 0 : -EOPNOTSUPP;
+
+	if (cmd == RMNET_IOCTL_OPEN) {
+		enum ipa_modem_state state = atomic_read(&priv->ipa->modem_state);
+
+		/* The netdev is registered after the IPA QMI handshake. */
+		if (state == IPA_MODEM_STATE_STARTING ||
+		    state == IPA_MODEM_STATE_RUNNING)
+			return 0;
+
+		return -ENETDOWN;
+	}
+
+	if (get_user(reply.command, (u32 __user *)data))
+		return -EFAULT;
+
+	switch (reply.command) {
+	case RMNET_IOCTL_GET_EPID:
+		/* QMI DPM identifies the embedded IPA peripheral as instance 1. */
+		reply.endpoint = 1;
+		break;
+	case RMNET_IOCTL_GET_EP_PAIR:
+		/* The QMI client names the pipes from the modem's perspective. */
+		reply.pipes.consumer = priv->tx->endpoint_id;
+		reply.pipes.producer = priv->rx->endpoint_id;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	return copy_to_user(data, &reply, sizeof(reply)) ? -EFAULT : 0;
+}
+
 static const struct net_device_ops ipa_modem_ops = {
 	.ndo_open	= ipa_open,
 	.ndo_stop	= ipa_stop,
 	.ndo_start_xmit	= ipa_start_xmit,
+	.ndo_siocdevprivate = ipa_modem_ioctl,
 };
 
 /** ipa_modem_netdev_setup() - netdev setup function for the modem */
@@ -225,8 +321,8 @@ static void ipa_modem_netdev_setup(struct net_device *netdev)
 	netdev->hard_header_len = 0;
 	netdev->min_header_len = ETH_HLEN;
 	netdev->min_mtu = ETH_MIN_MTU;
-	netdev->max_mtu = IPA_MTU;
-	netdev->mtu = netdev->max_mtu;
+	netdev->max_mtu = IPA_NETDEV_MAX_MTU;
+	netdev->mtu = IPA_NETDEV_DEFAULT_MTU;
 	netdev->addr_len = 0;
 	netdev->tx_queue_len = DEFAULT_TX_QUEUE_LEN;
 	netdev->flags &= ~(IFF_BROADCAST | IFF_MULTICAST);
@@ -274,7 +370,8 @@ void ipa_modem_suspend(struct net_device *netdev)
 static void ipa_modem_wake_queue_work(struct work_struct *work)
 {
 	struct ipa_priv *priv = container_of(work, struct ipa_priv, work);
-	struct device *dev = priv->ipa->dev;
+	struct ipa *ipa = priv->ipa;
+	struct device *dev = ipa->dev;
 	int ret;
 
 	ret = pm_runtime_get_sync(dev);
@@ -283,12 +380,15 @@ static void ipa_modem_wake_queue_work(struct work_struct *work)
 	 * that pending packets are dropped by the transmit path rather
 	 * than stranded behind a stopped queue.
 	 */
-	netif_wake_queue(priv->tx->netdev);
+	if (READ_ONCE(ipa->qmi.modem_ready))
+		netif_wake_queue(priv->tx->netdev);
 
-	if (ret < 0)
+	if (ret < 0) {
 		pm_runtime_put_noidle(dev);
-	else
+	} else {
+		pm_runtime_mark_last_busy(dev);
 		(void)pm_runtime_put_autosuspend(dev);
+	}
 }
 
 /** ipa_modem_resume() - resume callback for runtime_pm
@@ -308,7 +408,8 @@ void ipa_modem_resume(struct net_device *netdev)
 	ipa_endpoint_resume_one(priv->rx);
 
 	/* Arrange for the TX queue to be restarted */
-	(void)queue_pm_work(&priv->work);
+	if (READ_ONCE(priv->ipa->qmi.modem_ready))
+		(void)queue_pm_work(&priv->work);
 }
 
 int ipa_modem_start(struct ipa *ipa)
@@ -325,6 +426,9 @@ int ipa_modem_start(struct ipa *ipa)
 	/* Silently ignore attempts when running, or when changing state */
 	if (state != IPA_MODEM_STATE_STOPPED)
 		return 0;
+
+	if (oneplus_sm8150_ipa_has_counter(ipa->dev->of_node))
+		ipa_uc_notify_counter(ipa);
 
 	netdev = alloc_netdev(sizeof(struct ipa_priv), IPA_NETDEV_NAME,
 			      NET_NAME_UNKNOWN, ipa_modem_netdev_setup);
@@ -343,15 +447,20 @@ int ipa_modem_start(struct ipa *ipa)
 	priv->tx->netdev = netdev;
 	priv->rx->netdev = netdev;
 
-	ipa->modem_netdev = netdev;
+	scoped_guard(spinlock, &ipa->qmi.modem_lock)
+		WRITE_ONCE(ipa->modem_netdev, netdev);
 
 	ret = register_netdev(netdev);
 	if (ret) {
-		ipa->modem_netdev = NULL;
+		scoped_guard(spinlock, &ipa->qmi.modem_lock)
+			WRITE_ONCE(ipa->modem_netdev, NULL);
 		priv->rx->netdev = NULL;
 		priv->tx->netdev = NULL;
 
 		free_netdev(netdev);
+	} else {
+		ipa_odl_modem(ipa, true);
+		ipa_usb_modem(ipa, true);
 	}
 
 out_set_state:
@@ -366,8 +475,8 @@ out_set_state:
 
 int ipa_modem_stop(struct ipa *ipa)
 {
-	struct net_device *netdev = ipa->modem_netdev;
 	enum ipa_modem_state state;
+	struct net_device *netdev;
 
 	/* Only attempt to stop the modem if it's running */
 	state = atomic_cmpxchg(&ipa->modem_state, IPA_MODEM_STATE_RUNNING,
@@ -381,7 +490,11 @@ int ipa_modem_stop(struct ipa *ipa)
 	if (state != IPA_MODEM_STATE_RUNNING)
 		return -EBUSY;
 
+	ipa_usb_modem(ipa, false);
+	ipa_odl_modem(ipa, false);
+
 	/* Clean up the netdev and endpoints if it was started */
+	netdev = READ_ONCE(ipa->modem_netdev);
 	if (netdev) {
 		struct ipa_priv *priv = netdev_priv(netdev);
 
@@ -391,7 +504,8 @@ int ipa_modem_stop(struct ipa *ipa)
 			(void)ipa_stop(netdev);
 		unregister_netdev(netdev);
 
-		ipa->modem_netdev = NULL;
+		scoped_guard(spinlock, &ipa->qmi.modem_lock)
+			WRITE_ONCE(ipa->modem_netdev, NULL);
 		priv->rx->netdev = NULL;
 		priv->tx->netdev = NULL;
 
@@ -404,6 +518,18 @@ int ipa_modem_stop(struct ipa *ipa)
 	return 0;
 }
 
+static void ipa_modem_ssr_power_put(struct ipa *ipa)
+{
+	struct device *dev = ipa->dev;
+
+	if (!ipa->modem_ssr_power)
+		return;
+
+	ipa->modem_ssr_power = false;
+	pm_runtime_mark_last_busy(dev);
+	(void)pm_runtime_put_autosuspend(dev);
+}
+
 /* Treat a "clean" modem stop the same as a crash */
 static void ipa_modem_crashed(struct ipa *ipa)
 {
@@ -413,15 +539,29 @@ static void ipa_modem_crashed(struct ipa *ipa)
 	/* Prevent the modem from triggering a call to ipa_setup() */
 	ipa_smp2p_irq_disable_setup(ipa);
 
-	ret = pm_runtime_get_sync(dev);
-	if (ret < 0) {
-		dev_err(dev, "error %d getting power to handle crash\n", ret);
-		goto out_power_put;
+	/* Stop new modem QMI requests and TX before tearing down endpoints */
+	scoped_guard(spinlock_bh, &ipa->qmi.modem_lock) {
+		WRITE_ONCE(ipa->qmi.modem_ready, false);
+		if (ipa->modem_netdev)
+			netif_tx_disable(ipa->modem_netdev);
+	}
+
+	if (!ipa->modem_ssr_power) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			dev_err(dev, "error %d getting power to handle crash\n",
+				ret);
+			pm_runtime_put_noidle(dev);
+			return;
+		}
+		ipa->modem_ssr_power = true;
 	}
 
 	ipa_endpoint_modem_pause_all(ipa, true);
 
 	ipa_endpoint_modem_hol_block_clear_all(ipa);
+
+	ipa_endpoint_clear_secondary_delay_all(ipa);
 
 	ipa_table_reset(ipa, true);
 
@@ -435,16 +575,38 @@ static void ipa_modem_crashed(struct ipa *ipa)
 
 	ipa_endpoint_modem_pause_all(ipa, false);
 
+	ipa_endpoint_modem_hol_block_clear_all(ipa);
+
+	ipa_endpoint_modem_halt_all(ipa);
+
 	ret = ipa_modem_stop(ipa);
 	if (ret)
 		dev_err(dev, "error %d stopping modem\n", ret);
+}
+
+static void ipa_modem_offline(struct ipa *ipa)
+{
+	struct device *dev = ipa->dev;
+	int ret;
+
+	if (!ipa->modem_ssr_power) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			dev_err(dev,
+				"error %d getting power to zero modem memory\n",
+				ret);
+			pm_runtime_put_noidle(dev);
+			return;
+		}
+	}
 
 	/* Now prepare for the next modem boot */
 	ret = ipa_mem_zero_modem(ipa);
 	if (ret)
 		dev_err(dev, "error %d zeroing modem memory regions\n", ret);
 
-out_power_put:
+	ipa->modem_ssr_power = false;
+	pm_runtime_mark_last_busy(dev);
 	(void)pm_runtime_put_autosuspend(dev);
 }
 
@@ -458,6 +620,7 @@ static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
 	switch (action) {
 	case QCOM_SSR_BEFORE_POWERUP:
 		dev_info(dev, "received modem starting event\n");
+		ipa_modem_ssr_power_put(ipa);
 		ipa_uc_power(ipa);
 		ipa_smp2p_notify_reset(ipa);
 		break;
@@ -475,6 +638,10 @@ static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
 
 	case QCOM_SSR_AFTER_SHUTDOWN:
 		dev_info(dev, "received modem offline event\n");
+		if (ipa->setup_complete)
+			ipa_modem_offline(ipa);
+		else
+			ipa_modem_ssr_power_put(ipa);
 		break;
 
 	default:
@@ -490,6 +657,7 @@ int ipa_modem_config(struct ipa *ipa)
 	void *notifier;
 
 	ipa->nb.notifier_call = ipa_modem_notify;
+	ipa->nb.priority = 1;
 
 	notifier = qcom_register_ssr_notifier("mpss", &ipa->nb);
 	if (IS_ERR(notifier))
@@ -509,6 +677,7 @@ void ipa_modem_deconfig(struct ipa *ipa)
 	if (ret)
 		dev_err(dev, "error %d unregistering notifier", ret);
 
+	ipa_modem_ssr_power_put(ipa);
 	ipa->notifier = NULL;
 	memset(&ipa->nb, 0, sizeof(ipa->nb));
 }

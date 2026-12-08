@@ -21,10 +21,13 @@
 #include "ipa_interrupt.h"
 #include "ipa_mem.h"
 #include "ipa_modem.h"
+#include "ipa_odl.h"
 #include "ipa_power.h"
 #include "ipa_reg.h"
 #include "ipa_table.h"
+#include "ipa_usb.h"
 #include "ipa_version.h"
+#include "ipa_wdi.h"
 
 /* Hardware is told about receive buffers once a "batch" has been queued */
 #define IPA_REPLENISH_BATCH	16		/* Must be non-zero */
@@ -214,8 +217,10 @@ static u32 ipa_status_extract(struct ipa *ipa, const void *data,
 }
 
 /* Compute the aggregation size value to use for a given buffer size */
-static u32 ipa_aggr_size_kb(u32 rx_buffer_size, bool aggr_hard_limit)
+u32 ipa_endpoint_aggr_size_kb(const struct ipa_endpoint_rx *rx)
 {
+	u32 rx_buffer_size = rx->buffer_size - NET_SKB_PAD;
+
 	/* A hard aggregation limit will not be crossed; aggregation closes
 	 * if saving incoming data would cross the hard byte limit boundary.
 	 *
@@ -223,7 +228,7 @@ static u32 ipa_aggr_size_kb(u32 rx_buffer_size, bool aggr_hard_limit)
 	 * has been crossed.  In that case the limit must leave enough space
 	 * after that limit to receive a full MTU of data plus overhead.
 	 */
-	if (!aggr_hard_limit)
+	if (!rx->aggr_hard_limit)
 		rx_buffer_size -= IPA_MTU + IPA_RX_BUFFER_OVERHEAD;
 
 	/* The byte limit is encoded as a number of kilobytes */
@@ -303,8 +308,7 @@ static bool ipa_endpoint_data_valid_one(struct ipa *ipa, u32 count,
 		 * limit that exceeds what's representable in the aggregation
 		 * byte limit field.
 		 */
-		aggr_size = ipa_aggr_size_kb(buffer_size - NET_SKB_PAD,
-					     rx_config->aggr_hard_limit);
+		aggr_size = ipa_endpoint_aggr_size_kb(rx_config);
 		reg = ipa_reg(ipa, ENDP_INIT_AGGR);
 
 		limit = reg_field_max(reg, BYTE_LIMIT);
@@ -596,6 +600,27 @@ void ipa_endpoint_modem_pause_all(struct ipa *ipa, bool enable)
 	}
 }
 
+/* Halt all modem GSI channels prior to modem reset.  Starting with IPA v4.0,
+ * both TX (toward IPA) and RX (from IPA) modem channels must be halted so no
+ * stale descriptors are injected while the modem subsystem restarts.
+ */
+void ipa_endpoint_modem_halt_all(struct ipa *ipa)
+{
+	u32 endpoint_id = 0;
+
+	while (endpoint_id < ipa->endpoint_count) {
+		struct ipa_endpoint *endpoint = &ipa->endpoint[endpoint_id++];
+
+		if (endpoint->ee_id != GSI_EE_MODEM)
+			continue;
+
+		if (endpoint->toward_ipa && ipa->version < IPA_VERSION_4_0)
+			continue;
+
+		gsi_modem_channel_halt(&ipa->gsi, endpoint->channel_id);
+	}
+}
+
 /* Reset all modem endpoints to use the default exception endpoint */
 int ipa_endpoint_modem_exception_reset_all(struct ipa *ipa)
 {
@@ -813,6 +838,15 @@ static void ipa_endpoint_init_hdr(struct ipa_endpoint *endpoint)
 
 			val |= reg_bit(reg, HDR_OFST_PKT_SIZE_VALID);
 			val |= reg_encode(reg, HDR_OFST_PKT_SIZE, off);
+		} else if (endpoint->config.aggregation) {
+			u32 off = offsetof(struct rmnet_map_header, pkt_len);
+
+			if (version >= IPA_VERSION_4_5)
+				off &= reg_field_max(reg, HDR_OFST_PKT_SIZE);
+
+			/* QMAP uplink deaggregation reads packet size from header */
+			val |= reg_bit(reg, HDR_OFST_PKT_SIZE_VALID);
+			val |= reg_encode(reg, HDR_OFST_PKT_SIZE, off);
 		}
 		/* For QMAP TX, metadata offset is 0 (modem assumes this) */
 		val |= reg_bit(reg, HDR_OFST_METADATA_VALID);
@@ -840,13 +874,10 @@ static void ipa_endpoint_init_hdr_ext(struct ipa_endpoint *endpoint)
 		val |= reg_bit(reg, HDR_ENDIANNESS);	/* big endian */
 
 		/* A QMAP header contains a 6 bit pad field at offset 0.
-		 * The RMNet driver assumes this field is meaningful in
-		 * packets it receives, and assumes the header's payload
-		 * length includes that padding.  The RMNet driver does
-		 * *not* pad packets it sends, however, so the pad field
-		 * (although 0) should be ignored.
+		 * RX endpoints and aggregated QMAP TX endpoints use the pad
+		 * field and include padding in the header's payload length.
 		 */
-		if (!endpoint->toward_ipa) {
+		if (!endpoint->toward_ipa || endpoint->config.aggregation) {
 			val |= reg_bit(reg, HDR_TOTAL_LEN_OR_PAD_VALID);
 			/* HDR_TOTAL_LEN_OR_PAD is 0 (pad, not total_len) */
 			val |= reg_bit(reg, HDR_PAYLOAD_LEN_INC_PADDING);
@@ -857,13 +888,17 @@ static void ipa_endpoint_init_hdr_ext(struct ipa_endpoint *endpoint)
 	/* HDR_PAYLOAD_LEN_INC_PADDING is 0 */
 	if (!endpoint->toward_ipa)
 		val |= reg_encode(reg, HDR_PAD_TO_ALIGNMENT, pad_align);
+	else if (endpoint->config.qmap && endpoint->config.aggregation)
+		val |= reg_encode(reg, HDR_PAD_TO_ALIGNMENT,
+				  ilog2(sizeof(u32)));
 
 	/* IPA v4.5 adds some most-significant bits to a few fields,
 	 * two of which are defined in the HDR (not HDR_EXT) register.
 	 */
 	if (ipa->version >= IPA_VERSION_4_5) {
 		/* HDR_TOTAL_LEN_OR_PAD_OFFSET is 0, so MSB is 0 */
-		if (endpoint->config.qmap && !endpoint->toward_ipa) {
+		if (endpoint->config.qmap &&
+		    (!endpoint->toward_ipa || endpoint->config.aggregation)) {
 			u32 mask = reg_field_max(reg, HDR_OFST_PKT_SIZE);
 			u32 off;     /* Field offset within header */
 
@@ -1004,16 +1039,13 @@ static void ipa_endpoint_init_aggr(struct ipa_endpoint *endpoint)
 	if (endpoint->config.aggregation) {
 		if (!endpoint->toward_ipa) {
 			const struct ipa_endpoint_rx *rx_config;
-			u32 buffer_size;
 			u32 limit;
 
 			rx_config = &endpoint->config.rx;
 			val |= reg_encode(reg, AGGR_EN, IPA_ENABLE_AGGR);
 			val |= reg_encode(reg, AGGR_TYPE, IPA_GENERIC);
 
-			buffer_size = rx_config->buffer_size;
-			limit = ipa_aggr_size_kb(buffer_size - NET_SKB_PAD,
-						 rx_config->aggr_hard_limit);
+			limit = ipa_endpoint_aggr_size_kb(rx_config);
 			val |= reg_encode(reg, BYTE_LIMIT, limit);
 
 			limit = rx_config->aggr_time_limit;
@@ -1021,6 +1053,8 @@ static void ipa_endpoint_init_aggr(struct ipa_endpoint *endpoint)
 
 			/* AGGR_PKT_LIMIT is 0 (unlimited) */
 
+			if (rx_config->aggr_hard_limit)
+				val |= reg_bit(reg, HARD_BYTE_LIMIT_EN);
 			if (rx_config->aggr_close_eof)
 				val |= reg_bit(reg, SW_EOF_ACTIVE);
 		} else {
@@ -1137,8 +1171,8 @@ ipa_endpoint_init_hol_block_en(struct ipa_endpoint *endpoint, bool enable)
 
 	iowrite32(val, ipa->reg_virt + offset);
 
-	/* When enabling, the register must be written twice for IPA v4.5+ */
-	if (enable && ipa->version >= IPA_VERSION_4_5)
+	/* When enabling, the register must be written twice for IPA v4.0+ */
+	if (enable && ipa->version >= IPA_VERSION_4_0)
 		iowrite32(val, ipa->reg_virt + offset);
 }
 
@@ -1259,7 +1293,7 @@ int ipa_endpoint_skb_tx(struct ipa_endpoint *endpoint, struct sk_buff *skb)
 		goto err_trans_free;
 	trans->data = skb;	/* transaction owns skb now */
 
-	gsi_trans_commit(trans, !netdev_xmit_more());
+	gsi_trans_commit(trans, endpoint->config.usb || !netdev_xmit_more());
 
 	return 0;
 
@@ -1314,6 +1348,9 @@ static int ipa_endpoint_replenish_one(struct ipa_endpoint *endpoint,
 	/* Offset the buffer to make space for skb headroom */
 	offset = NET_SKB_PAD;
 	len = buffer_size - offset;
+	if (endpoint->config.usb)
+		len = endpoint == endpoint->ipa->name_map[IPA_ENDPOINT_USB_DPL_RX] ?
+			IPA_USB_DPL_SIZE : IPA_USB_RMNET_SIZE;
 
 	ret = gsi_trans_page_add(trans, page, len, offset);
 	if (ret)
@@ -1426,11 +1463,11 @@ static bool ipa_endpoint_skb_build(struct ipa_endpoint *endpoint,
 	u32 buffer_size = endpoint->config.rx.buffer_size;
 	struct sk_buff *skb;
 
-	/* Nothing to do if there's no netdev */
-	if (!endpoint->netdev)
+	if (!endpoint->netdev && !endpoint->config.rx.odl && !endpoint->config.usb)
 		return false;
 
-	WARN_ON(len > SKB_WITH_OVERHEAD(buffer_size - NET_SKB_PAD));
+	if (WARN_ON_ONCE(len > SKB_WITH_OVERHEAD(buffer_size - NET_SKB_PAD)))
+		return false;
 
 	skb = build_skb(page_address(page), buffer_size);
 	if (skb) {
@@ -1439,8 +1476,12 @@ static bool ipa_endpoint_skb_build(struct ipa_endpoint *endpoint,
 		skb_put(skb, len);
 	}
 
-	/* Receive the buffer (or record drop if unable to build it) */
-	ipa_modem_skb_rx(endpoint->netdev, skb);
+	if (endpoint->config.usb)
+		ipa_usb_receive(endpoint, skb);
+	else if (endpoint->config.rx.odl)
+		ipa_odl_rx(endpoint->ipa, skb);
+	else
+		ipa_modem_skb_rx(endpoint->netdev, skb);
 
 	return skb != NULL;
 }
@@ -1572,7 +1613,19 @@ static void ipa_endpoint_status_parse(struct ipa_endpoint *endpoint,
 		if (endpoint->config.checksum)
 			len += sizeof(struct rmnet_map_dl_csum_trailer);
 
-		if (!ipa_endpoint_status_drop(endpoint, data)) {
+		if (len > resid) {
+			dev_err_ratelimited(dev, "IPA packet exceeds receive buffer\n");
+			break;
+		}
+
+		if (endpoint == ipa->name_map[IPA_ENDPOINT_AP_LAN_RX] &&
+		    ipa_wdi2_rx_is_source(ipa, ipa_status_extract(ipa, data,
+							       STATUS_SRC_ENDPOINT))) {
+			if (ipa_status_extract(ipa, data, STATUS_EXCEPTION) !=
+			    IPA_STATUS_EXCEPTION_DEAGGR)
+				ipa_wdi2_rx(ipa, data + IPA_STATUS_SIZE, length,
+					    ipa_status_extract(ipa, data, STATUS_METADATA));
+		} else if (!ipa_endpoint_status_drop(endpoint, data)) {
 			void *data2;
 			u32 extra;
 
@@ -1605,9 +1658,9 @@ void ipa_endpoint_trans_complete(struct ipa_endpoint *endpoint,
 	if (trans->cancelled)
 		goto done;
 
-	/* Parse or build a socket buffer using the actual received length */
 	page = trans->data;
-	if (endpoint->config.status_enable)
+	/* DPLv2 delivers the entire aggregate, including IPA status records. */
+	if (endpoint->config.status_enable && !endpoint->config.rx.odl)
 		ipa_endpoint_status_parse(endpoint, page, trans->len);
 	else if (ipa_endpoint_skb_build(endpoint, page, trans->len))
 		trans->data = NULL;	/* Pages have been consumed */
@@ -1811,12 +1864,97 @@ static void ipa_endpoint_program(struct ipa_endpoint *endpoint)
 	ipa_endpoint_status(endpoint);
 }
 
+void ipa_endpoint_wdi2_configure(struct ipa_endpoint *endpoint, u8 header_length)
+{
+	struct ipa *ipa = endpoint->ipa;
+	u32 endpoint_id = endpoint->endpoint_id;
+	const struct reg *reg;
+	u32 val;
+
+	ipa_endpoint_program(endpoint);
+
+	reg = ipa_reg(ipa, ENDP_INIT_HDR);
+	val = reg_encode(reg, HDR_LEN, header_length);
+	val |= reg_bit(reg, HDR_OFST_PKT_SIZE_VALID);
+	val |= reg_encode(reg, HDR_ADDITIONAL_CONST_LEN, ETH_HLEN);
+	if (endpoint->toward_ipa)
+		val |= reg_bit(reg, HDR_METADATA_REG_VALID);
+	iowrite32(val, ipa->reg_virt + reg_n_offset(reg, endpoint_id));
+
+	if (endpoint->toward_ipa)
+		return;
+
+	reg = ipa_reg(ipa, ENDP_INIT_AGGR);
+	val = reg_encode(reg, AGGR_EN, IPA_ENABLE_AGGR);
+	val |= reg_encode(reg, AGGR_TYPE, IPA_GENERIC);
+	val |= reg_encode(reg, BYTE_LIMIT, 2);
+	val |= reg_encode(reg, PKT_LIMIT, 1);
+	val |= reg_bit(reg, HARD_BYTE_LIMIT_EN);
+	iowrite32(val, ipa->reg_virt + reg_n_offset(reg, endpoint_id));
+}
+
+void ipa_endpoint_wdi2_gate(struct ipa_endpoint *endpoint, bool gate)
+{
+	if (endpoint->toward_ipa) {
+		ipa_endpoint_program_delay(endpoint, gate);
+		return;
+	}
+
+	if (gate) {
+		ipa_endpoint_init_hol_block_enable(endpoint, 0);
+		if (ipa_endpoint_aggr_active(endpoint))
+			ipa_endpoint_force_close(endpoint);
+	} else {
+		ipa_endpoint_init_hol_block_disable(endpoint);
+	}
+}
+
+void ipa_endpoint_wdi2_clear_secondary_delay(struct ipa_endpoint *endpoint)
+{
+	struct ipa *ipa = endpoint->ipa;
+	const struct reg *reg = ipa_reg(ipa, ENDP_INIT_CTRL_SCND);
+	void __iomem *addr = ipa->reg_virt + reg_n_offset(reg, endpoint->endpoint_id);
+
+	iowrite32(ioread32(addr) & ~reg_bit(reg, ENDP_DELAY), addr);
+}
+
+void ipa_endpoint_clear_secondary_delay_all(struct ipa *ipa)
+{
+	u32 endpoint_id;
+
+	if (ipa->version != IPA_VERSION_4_1)
+		return;
+
+	for_each_set_bit(endpoint_id, ipa->defined, ipa->endpoint_count) {
+		struct ipa_endpoint *endpoint = &ipa->endpoint[endpoint_id];
+
+		if (!endpoint->toward_ipa || endpoint->ee_id == GSI_EE_MODEM)
+			continue;
+
+		ipa_endpoint_wdi2_clear_secondary_delay(endpoint);
+	}
+}
+
 int ipa_endpoint_enable_one(struct ipa_endpoint *endpoint)
 {
 	u32 endpoint_id = endpoint->endpoint_id;
 	struct ipa *ipa = endpoint->ipa;
 	struct gsi *gsi = &ipa->gsi;
 	int ret;
+
+	/* DPM programs USB packet processing after QTI receives the pipe IDs. */
+	if (endpoint->config.usb) {
+		ipa_endpoint_init_rsrc_grp(endpoint);
+		if (endpoint->toward_ipa) {
+			ipa_endpoint_init_seq(endpoint);
+		} else {
+			ipa_endpoint_init_cfg(endpoint);
+			if (endpoint->config.rx.holb_drop)
+				ipa_endpoint_init_hol_block_enable(endpoint, 0);
+			else
+				ipa_endpoint_init_hol_block_disable(endpoint);
+		}
+	}
 
 	ret = gsi_channel_start(gsi, endpoint->channel_id);
 	if (ret) {
@@ -1851,6 +1989,11 @@ void ipa_endpoint_disable_one(struct ipa_endpoint *endpoint)
 
 	if (!endpoint->toward_ipa) {
 		ipa_endpoint_replenish_disable(endpoint);
+		if (endpoint->config.usb)
+			ipa_endpoint_init_hol_block_enable(endpoint, 0);
+		if ((endpoint->config.usb || endpoint->config.rx.odl) &&
+		    ipa_endpoint_aggr_active(endpoint))
+			ipa_endpoint_force_close(endpoint);
 		ipa_interrupt_suspend_disable(ipa->interrupt, endpoint_id);
 	}
 
@@ -1909,6 +2052,13 @@ void ipa_endpoint_suspend(struct ipa *ipa)
 	if (ipa->modem_netdev)
 		ipa_modem_suspend(ipa->modem_netdev);
 
+	if (ipa->name_map[IPA_ENDPOINT_USB_TX]) {
+		ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_USB_DPL_RX]);
+		ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_USB_RX]);
+		ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_USB_TX]);
+	}
+	if (ipa->name_map[IPA_ENDPOINT_AP_ODL_RX])
+		ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_ODL_RX]);
 	ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_LAN_RX]);
 	ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_COMMAND_TX]);
 }
@@ -1920,6 +2070,13 @@ void ipa_endpoint_resume(struct ipa *ipa)
 
 	ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_AP_COMMAND_TX]);
 	ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_AP_LAN_RX]);
+	if (ipa->name_map[IPA_ENDPOINT_AP_ODL_RX])
+		ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_AP_ODL_RX]);
+	if (ipa->name_map[IPA_ENDPOINT_USB_TX]) {
+		ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_USB_TX]);
+		ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_USB_RX]);
+		ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_USB_DPL_RX]);
+	}
 
 	if (ipa->modem_netdev)
 		ipa_modem_resume(ipa->modem_netdev);
@@ -1945,7 +2102,8 @@ static void ipa_endpoint_setup_one(struct ipa_endpoint *endpoint)
 				  ipa_endpoint_replenish_work);
 	}
 
-	ipa_endpoint_program(endpoint);
+	if (!endpoint->config.usb)
+		ipa_endpoint_program(endpoint);
 
 	__set_bit(endpoint->endpoint_id, endpoint->ipa->set_up);
 }
@@ -2167,6 +2325,8 @@ int ipa_endpoint_init(struct ipa *ipa, u32 count,
 	for (name = 0; name < count; name++, data++) {
 		if (ipa_gsi_endpoint_data_empty(data))
 			continue;	/* Skip over empty slots */
+		if (data->ee_id == GSI_EE_UC && !ipa->wdi2)
+			continue;
 
 		ipa_endpoint_init_one(ipa, name, data);
 

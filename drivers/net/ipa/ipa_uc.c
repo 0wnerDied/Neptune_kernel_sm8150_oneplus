@@ -4,8 +4,12 @@
  * Copyright (C) 2018-2024 Linaro Ltd.
  */
 
+#include <linux/bitfield.h>
+#include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/pm_runtime.h>
 #include <linux/types.h>
 
@@ -14,14 +18,14 @@
 #include "ipa_power.h"
 #include "ipa_reg.h"
 #include "ipa_uc.h"
+#include "ipa_wdi.h"
 
 /**
  * DOC:  The IPA embedded microcontroller
  *
  * The IPA incorporates a microcontroller that is able to do some additional
- * handling/offloading of network activity.  The current code makes
- * essentially no use of the microcontroller, but it still requires some
- * initialization.  It needs to be notified in the event the AP crashes.
+ * handling/offloading of network activity.  The driver uses the
+ * microcontroller for WLAN offload and notifies it if the AP crashes.
  *
  * The microcontroller can generate two interrupts to the AP.  One interrupt
  * is used to indicate that a response to a request from the AP is available.
@@ -144,6 +148,8 @@ static void ipa_uc_response_hdlr(struct ipa *ipa)
 {
 	struct ipa_uc_mem_area *shared = ipa_uc_shared(ipa);
 	struct device *dev = ipa->dev;
+	u32 param;
+	u8 command;
 
 	/* An INIT_COMPLETED response message is sent to the AP by the
 	 * microcontroller when it is operational.  Other than this, the AP
@@ -153,15 +159,27 @@ static void ipa_uc_response_hdlr(struct ipa *ipa)
 	 * We can drop the power reference taken in ipa_uc_power() once we
 	 * know the microcontroller has finished its initialization.
 	 */
-	switch (shared->response) {
+	switch (READ_ONCE(shared->response)) {
 	case IPA_UC_RESPONSE_INIT_COMPLETED:
 		if (ipa->uc_powered) {
-			ipa->uc_loaded = true;
 			ipa_power_retention(ipa, true);
+			WRITE_ONCE(ipa->uc_loaded, true);
+			complete_all(&ipa->uc_online);
+			pm_runtime_mark_last_busy(dev);
 			(void)pm_runtime_put_autosuspend(dev);
 			ipa->uc_powered = false;
+			ipa_wdi2_notify_ready(ipa);
 		} else {
 			dev_warn(dev, "unexpected init_completed response\n");
+		}
+		break;
+	case IPA_UC_RESPONSE_CMD_COMPLETED:
+		rmb();
+		param = le32_to_cpu(READ_ONCE(shared->response_param));
+		command = FIELD_GET(GENMASK(7, 0), param);
+		if (command == READ_ONCE(ipa->uc_command)) {
+			ipa->uc_status = FIELD_GET(GENMASK(15, 8), param);
+			complete(&ipa->uc_completion);
 		}
 		break;
 	default:
@@ -185,6 +203,9 @@ void ipa_uc_config(struct ipa *ipa)
 {
 	ipa->uc_powered = false;
 	ipa->uc_loaded = false;
+	mutex_init(&ipa->uc_lock);
+	init_completion(&ipa->uc_online);
+	init_completion(&ipa->uc_completion);
 	ipa_interrupt_enable(ipa, IPA_IRQ_UC_0);
 	ipa_interrupt_enable(ipa, IPA_IRQ_UC_1);
 }
@@ -202,6 +223,7 @@ void ipa_uc_deconfig(struct ipa *ipa)
 	if (!ipa->uc_powered)
 		return;
 
+	pm_runtime_mark_last_busy(dev);
 	(void)pm_runtime_put_autosuspend(dev);
 }
 
@@ -241,10 +263,76 @@ static void send_uc_command(struct ipa *ipa, u32 command, u32 command_param)
 	shared->response_param = 0;
 
 	/* Use an interrupt to tell the microcontroller the command is ready */
+	wmb();
 	reg = ipa_reg(ipa, IPA_IRQ_UC);
 	val = reg_bit(reg, UC_INTR);
 
 	iowrite32(val, ipa->reg_virt + reg_offset(reg));
+}
+
+/* Call with an IPA runtime PM reference held. */
+int ipa_uc_command(struct ipa *ipa, u8 command, u32 parameter, u8 success)
+{
+	guard(mutex)(&ipa->uc_lock);
+
+	if (!READ_ONCE(ipa->uc_loaded) || READ_ONCE(ipa->uc_faulted))
+		return -EIO;
+
+	reinit_completion(&ipa->uc_completion);
+	WRITE_ONCE(ipa->uc_command, command);
+	send_uc_command(ipa, command, parameter);
+	if (!wait_for_completion_timeout(&ipa->uc_completion, 10 * HZ)) {
+		WRITE_ONCE(ipa->uc_faulted, true);
+		WRITE_ONCE(ipa->uc_command, 0);
+		dev_err(ipa->dev, "microcontroller command %#x timed out\n",
+			command);
+		return -ETIMEDOUT;
+	}
+	WRITE_ONCE(ipa->uc_command, 0);
+	if (ipa->uc_status != success) {
+		dev_err(ipa->dev, "microcontroller command %#x returned %#x\n",
+			command, ipa->uc_status);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+/* IPA 4.1 uses DEBUG_GET_INFO to acknowledge the G_RD_CNTR mapping. */
+void ipa_uc_notify_counter(struct ipa *ipa)
+{
+	struct device *dev = ipa->dev;
+	struct iommu_domain *domain;
+	unsigned long addr;
+	int ret;
+
+	domain = iommu_get_domain_for_dev(dev);
+	if (!domain || !iommu_is_dma_domain(domain))
+		return;
+
+	for (addr = ONEPLUS_SM8150_IPA_COUNTER;
+	     addr < ONEPLUS_SM8150_IPA_COUNTER + ONEPLUS_SM8150_IPA_COUNTER_SIZE;
+	     addr += PAGE_SIZE) {
+		if (iommu_iova_to_phys(domain, addr) != addr) {
+			dev_warn(dev, "missing IPA counter mapping at %#lx\n", addr);
+			return;
+		}
+	}
+
+	/* The modem QMI handshake can race the local INIT_COMPLETED IRQ. */
+	if (!wait_for_completion_timeout(&ipa->uc_online, HZ)) {
+		dev_warn(dev, "microcontroller startup interrupt missing\n");
+		return;
+	}
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret >= 0) {
+		ret = ipa_uc_command(ipa, IPA_UC_COMMAND_DEBUG_GET_INFO, 0, 0);
+		pm_runtime_mark_last_busy(dev);
+		pm_runtime_put_autosuspend(dev);
+	}
+	if (ret)
+		dev_warn(dev, "IPA counter notification failed: %d\n", ret);
 }
 
 /* Tell the microcontroller the AP is shutting down */

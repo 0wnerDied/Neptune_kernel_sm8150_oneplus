@@ -11,6 +11,8 @@
 struct device;
 
 struct ipa;
+
+int ipa_power_set_memory_bandwidth(struct ipa *ipa, u32 bandwidth);
 struct ipa_power_data;
 
 /* IPA device power management function block */

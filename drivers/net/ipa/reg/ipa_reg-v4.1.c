@@ -244,6 +244,12 @@ static const u32 reg_endp_init_ctrl_fmask[] = {
 
 REG_STRIDE_FIELDS(ENDP_INIT_CTRL, endp_init_ctrl, 0x00000800, 0x0070);
 
+static const u32 reg_endp_init_ctrl_scnd_fmask[] = {
+	[ENDP_DELAY]					= BIT(1),
+};
+
+REG_STRIDE_FIELDS(ENDP_INIT_CTRL_SCND, endp_init_ctrl_scnd, 0x00000804, 0x0070);
+
 static const u32 reg_endp_init_cfg_fmask[] = {
 	[FRAG_OFFLOAD_EN]				= BIT(0),
 	[CS_OFFLOAD_EN]					= GENMASK(2, 1),
@@ -448,6 +454,7 @@ static const struct reg *reg_array[] = {
 	[DST_RSRC_GRP_01_RSRC_TYPE]	= &reg_dst_rsrc_grp_01_rsrc_type,
 	[DST_RSRC_GRP_23_RSRC_TYPE]	= &reg_dst_rsrc_grp_23_rsrc_type,
 	[ENDP_INIT_CTRL]		= &reg_endp_init_ctrl,
+	[ENDP_INIT_CTRL_SCND]		= &reg_endp_init_ctrl_scnd,
 	[ENDP_INIT_CFG]			= &reg_endp_init_cfg,
 	[ENDP_INIT_NAT]			= &reg_endp_init_nat,
 	[ENDP_INIT_HDR]			= &reg_endp_init_hdr,

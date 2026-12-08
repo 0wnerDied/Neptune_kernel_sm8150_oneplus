@@ -35,6 +35,13 @@ enum ipa_endpoint_name {
 	IPA_ENDPOINT_MODEM_AP_TX,
 	IPA_ENDPOINT_MODEM_AP_RX,
 	IPA_ENDPOINT_MODEM_DL_NLO_TX,
+	IPA_ENDPOINT_MODEM_DL_NLO_RX,
+	IPA_ENDPOINT_UC_WLAN_TX,
+	IPA_ENDPOINT_UC_WLAN_RX,
+	IPA_ENDPOINT_AP_ODL_RX,
+	IPA_ENDPOINT_USB_TX,
+	IPA_ENDPOINT_USB_RX,
+	IPA_ENDPOINT_USB_DPL_RX,
 	IPA_ENDPOINT_COUNT,	/* Number of names (not an index) */
 };
 
@@ -62,6 +69,7 @@ struct ipa_endpoint_tx {
  * @aggr_time_limit:	time before aggregation closes (microseconds)
  * @aggr_hard_limit:	whether aggregation closes before or after boundary
  * @aggr_close_eof:	whether aggregation closes on end-of-frame
+ * @odl:		Keep DPLv2 status headers for on-device logging
  * @holb_drop:		whether to drop packets to avoid head-of-line blocking
  *
  * The actual size of the receive buffer is rounded up if necessary
@@ -92,6 +100,7 @@ struct ipa_endpoint_rx {
 	u32 aggr_time_limit;
 	bool aggr_hard_limit;
 	bool aggr_close_eof;
+	bool odl;
 	bool holb_drop;
 };
 
@@ -102,6 +111,7 @@ struct ipa_endpoint_rx {
  * @qmap:		whether endpoint uses QMAP protocol
  * @aggregation:	whether endpoint supports aggregation
  * @status_enable:	whether endpoint uses status elements
+ * @usb:		Modem-configured USB tethering or logging endpoint
  * @dma_mode:		whether endpoint operates in DMA mode
  * @dma_endpoint:	peer endpoint, if operating in DMA mode
  * @tx:			TX-specific endpoint information (see above)
@@ -113,6 +123,7 @@ struct ipa_endpoint_config {
 	bool qmap;
 	bool aggregation;
 	bool status_enable;
+	bool usb;
 	bool dma_mode;
 	enum ipa_endpoint_name dma_endpoint;
 	union {
@@ -144,6 +155,7 @@ enum ipa_replenish_flag {
  * @config:		Default endpoint configuration
  * @skb_frag_max:	Maximum allowed number of TX SKB fragments
  * @evt_ring_id:	GSI event ring used by the endpoint
+ * @usb:		Attached gadget port for USB RX endpoints
  * @netdev:		Network device pointer, if endpoint uses one
  * @replenish_flags:	Replenishing state flags
  * @replenish_count:	Total number of replenish transactions committed
@@ -162,6 +174,7 @@ struct ipa_endpoint {
 
 	/* Net device this endpoint is associated with, if any */
 	struct net_device *netdev;
+	struct ipa_usb_port __rcu *usb;
 
 	/* Receive buffer replenishing for RX endpoints */
 	DECLARE_BITMAP(replenish_flags, IPA_REPLENISH_COUNT);
@@ -173,9 +186,13 @@ void ipa_endpoint_modem_hol_block_clear_all(struct ipa *ipa);
 
 void ipa_endpoint_modem_pause_all(struct ipa *ipa, bool enable);
 
+void ipa_endpoint_modem_halt_all(struct ipa *ipa);
+
 int ipa_endpoint_modem_exception_reset_all(struct ipa *ipa);
 
 int ipa_endpoint_skb_tx(struct ipa_endpoint *endpoint, struct sk_buff *skb);
+
+u32 ipa_endpoint_aggr_size_kb(const struct ipa_endpoint_rx *rx);
 
 int ipa_endpoint_enable_one(struct ipa_endpoint *endpoint);
 void ipa_endpoint_disable_one(struct ipa_endpoint *endpoint);
@@ -194,6 +211,11 @@ void ipa_endpoint_deconfig(struct ipa *ipa);
 
 void ipa_endpoint_default_route_set(struct ipa *ipa, u32 endpoint_id);
 void ipa_endpoint_default_route_clear(struct ipa *ipa);
+
+void ipa_endpoint_wdi2_configure(struct ipa_endpoint *endpoint, u8 header_length);
+void ipa_endpoint_wdi2_gate(struct ipa_endpoint *endpoint, bool gate);
+void ipa_endpoint_wdi2_clear_secondary_delay(struct ipa_endpoint *endpoint);
+void ipa_endpoint_clear_secondary_delay_all(struct ipa *ipa);
 
 int ipa_endpoint_init(struct ipa *ipa, u32 count,
 		      const struct ipa_gsi_endpoint_data *data);

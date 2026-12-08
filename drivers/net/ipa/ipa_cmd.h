@@ -18,13 +18,17 @@ struct ipa_mem;
  *
  * @IPA_CMD_IP_V4_FILTER_INIT:	Initialize IPv4 filter table
  * @IPA_CMD_IP_V6_FILTER_INIT:	Initialize IPv6 filter table
+ * @IPA_CMD_IP_V4_NAT_INIT:	Initialize IPv4 NAT table
  * @IPA_CMD_IP_V4_ROUTING_INIT:	Initialize IPv4 routing table
  * @IPA_CMD_IP_V6_ROUTING_INIT:	Initialize IPv6 routing table
  * @IPA_CMD_HDR_INIT_LOCAL:	Initialize IPA-local header memory
+ * @IPA_CMD_HDR_INIT_SYSTEM:	Set the system memory header table address
  * @IPA_CMD_REGISTER_WRITE:	Register write performed by IPA
+ * @IPA_CMD_TABLE_DMA:		Update a connection table field
  * @IPA_CMD_IP_PACKET_INIT:	Set up next packet's destination endpoint
  * @IPA_CMD_DMA_SHARED_MEM:	DMA command performed by IPA
  * @IPA_CMD_IP_PACKET_TAG_STATUS: Have next packet generate tag * status
+ * @IPA_CMD_IP_V6_CT_INIT:	Initialize IPv6 connection tracking table
  * @IPA_CMD_NONE:		Special (invalid) "not a command" value
  *
  * All immediate commands are issued using the AP command TX endpoint.
@@ -33,14 +37,65 @@ enum ipa_cmd_opcode {
 	IPA_CMD_NONE			= 0x0,
 	IPA_CMD_IP_V4_FILTER_INIT	= 0x3,
 	IPA_CMD_IP_V6_FILTER_INIT	= 0x4,
+	IPA_CMD_IP_V4_NAT_INIT		= 0x5,
 	IPA_CMD_IP_V4_ROUTING_INIT	= 0x7,
 	IPA_CMD_IP_V6_ROUTING_INIT	= 0x8,
 	IPA_CMD_HDR_INIT_LOCAL		= 0x9,
+	IPA_CMD_HDR_INIT_SYSTEM		= 0xa,
 	IPA_CMD_REGISTER_WRITE		= 0xc,
+	IPA_CMD_TABLE_DMA		= 0xe,
 	IPA_CMD_IP_PACKET_INIT		= 0x10,
 	IPA_CMD_DMA_SHARED_MEM		= 0x13,
 	IPA_CMD_IP_PACKET_TAG_STATUS	= 0x14,
+	IPA_CMD_IP_V6_CT_INIT		= 0x17,
 };
+
+enum ipa_ipv4_nat_table {
+	IPA_NAT_RULES,
+	IPA_NAT_RULES_EXPANSION,
+	IPA_NAT_INDEX,
+	IPA_NAT_INDEX_EXPANSION,
+	IPA_NAT_TABLE_COUNT,
+};
+
+enum ipa_ipv6ct_table {
+	IPA_IPV6CT_RULES,
+	IPA_IPV6CT_RULES_EXPANSION,
+	IPA_IPV6CT_TABLE_COUNT,
+};
+
+enum ipa_table_dma_base {
+	IPA_TABLE_DMA_NAT_RULES		= 0,
+	IPA_TABLE_DMA_NAT_RULES_EXPN	= 1,
+	IPA_TABLE_DMA_NAT_INDEX		= 2,
+	IPA_TABLE_DMA_NAT_INDEX_EXPN	= 3,
+	IPA_TABLE_DMA_IPV6CT_RULES	= 4,
+	IPA_TABLE_DMA_IPV6CT_RULES_EXPN	= 5,
+	IPA_TABLE_DMA_COUNT,
+};
+
+#define IPA_NAT_BASE_ENTRIES_MAX	0xfff
+#define IPA_NAT_EXPANSION_ENTRIES_MAX	0x3ff
+
+struct ipa_ipv4_nat_config {
+	dma_addr_t table[IPA_NAT_TABLE_COUNT];
+	u16 base_entries;
+	u16 expansion_entries;
+	u16 pdn_offset;
+};
+
+struct ipa_ipv6ct_config {
+	dma_addr_t table[IPA_IPV6CT_TABLE_COUNT];
+	u16 base_entries;
+	u16 expansion_entries;
+};
+
+void ipa_cmd_ipv4_nat_init_add(struct gsi_trans *trans,
+			       const struct ipa_ipv4_nat_config *config);
+void ipa_cmd_ipv6ct_init_add(struct gsi_trans *trans,
+			     const struct ipa_ipv6ct_config *config);
+void ipa_cmd_nat_table_dma_add(struct gsi_trans *trans,
+			       enum ipa_table_dma_base table, u32 offset, u16 data);
 
 /**
  * ipa_cmd_table_init_valid() - Validate a memory region holding a table
@@ -97,6 +152,7 @@ void ipa_cmd_table_init_add(struct gsi_trans *trans, enum ipa_cmd_opcode opcode,
  */
 void ipa_cmd_hdr_init_local_add(struct gsi_trans *trans, u32 offset, u16 size,
 				dma_addr_t addr);
+void ipa_cmd_hdr_init_system_add(struct gsi_trans *trans, dma_addr_t addr);
 
 /**
  * ipa_cmd_register_write_add() - Add a register write command to a transaction

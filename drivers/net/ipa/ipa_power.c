@@ -7,6 +7,7 @@
 #include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/interconnect.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
 
@@ -39,6 +40,7 @@
  * @dev:		IPA device pointer
  * @core:		IPA core clock
  * @qmp:		QMP handle for AOSS communication
+ * @qos_pending:	Program the IPA master on the next clocked resume
  * @interconnect_count:	Number of elements in interconnect[]
  * @interconnect:	Interconnect array
  */
@@ -46,6 +48,7 @@ struct ipa_power {
 	struct device *dev;
 	struct clk *core;
 	struct qmp *qmp;
+	bool qos_pending;
 	u32 interconnect_count;
 	struct icc_bulk_data interconnect[] __counted_by(interconnect_count);
 };
@@ -91,6 +94,22 @@ static void ipa_interconnect_exit(struct ipa_power *power)
 	icc_bulk_put(power->interconnect_count, power->interconnect);
 }
 
+int ipa_power_set_memory_bandwidth(struct ipa *ipa, u32 bandwidth)
+{
+	struct ipa_power *power = ipa->power;
+	u32 i;
+
+	for (i = 0; i < power->interconnect_count; i++) {
+		const struct icc_bulk_data *icc = &power->interconnect[i];
+
+		if (!strcmp(icc->name, "memory"))
+			return icc_set_bw(icc->path, max(icc->avg_bw, bandwidth),
+					  max(icc->peak_bw, bandwidth));
+	}
+
+	return -ENODEV;
+}
+
 /* Enable IPA power, enabling interconnects and the core clock */
 static int ipa_power_enable(struct ipa *ipa)
 {
@@ -104,11 +123,20 @@ static int ipa_power_enable(struct ipa *ipa)
 	ret = clk_prepare_enable(power->core);
 	if (ret) {
 		dev_err(power->dev, "error %d enabling core clock\n", ret);
-		icc_bulk_disable(power->interconnect_count,
-				 power->interconnect);
+		icc_bulk_disable(power->interconnect_count, power->interconnect);
+		return ret;
 	}
 
-	return ret;
+	/* Keep CCF clock preparation outside the interconnect bandwidth lock. */
+	if (IS_REACHABLE(CONFIG_INTERCONNECT_QCOM_RPMH) && power->qos_pending) {
+		ret = oneplus_sm8150_ipa_set_qos(power->dev, power->core);
+		if (ret)
+			dev_warn_ratelimited(power->dev, "IPA QoS setup failed: %d\n", ret);
+		else
+			power->qos_pending = false;
+	}
+
+	return 0;
 }
 
 /* Inverse of ipa_power_enable() */
@@ -150,6 +178,8 @@ static int ipa_runtime_resume(struct device *dev)
 		gsi_resume(&ipa->gsi);
 		ipa_endpoint_resume(ipa);
 	}
+
+	pm_runtime_mark_last_busy(dev);
 
 	return 0;
 }
@@ -260,6 +290,7 @@ ipa_power_init(struct device *dev, const struct ipa_power_data *data)
 	}
 	power->dev = dev;
 	power->core = clk;
+	power->qos_pending = oneplus_sm8150_machine();
 	power->interconnect_count = data->interconnect_count;
 
 	ret = ipa_interconnect_init(power, data->interconnect_data);

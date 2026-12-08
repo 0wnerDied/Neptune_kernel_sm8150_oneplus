@@ -12,13 +12,280 @@
 
 #include <linux/soc/qcom/qmi.h>
 
+#include <uapi/linux/qcom-ipa-ipacm.h>
+
 /* Request/response/indication QMI message ids used for IPA.  Receiving
  * end issues a response for requests; indications require no response.
  */
 #define IPA_QMI_INDICATION_REGISTER	0x20	/* modem -> AP request */
 #define IPA_QMI_INIT_DRIVER		0x21	/* AP -> modem request */
 #define IPA_QMI_INIT_COMPLETE		0x22	/* AP -> modem indication */
+#define IPA_QMI_INSTALL_FILTER_RULE	0x23	/* modem -> AP request */
+#define IPA_QMI_FILTER_INSTALLED	0x24	/* AP -> modem request */
+#define IPA_QMI_GET_DATA_STATS		0x30	/* AP -> modem request */
+#define IPA_QMI_SET_DATA_USAGE_QUOTA	0x32	/* AP -> modem request */
+#define IPA_QMI_STOP_DATA_USAGE_QUOTA	0x34	/* AP -> modem request */
 #define IPA_QMI_DRIVER_INIT_COMPLETE	0x35	/* modem -> AP request */
+#define IPA_QMI_INSTALL_FILTER_RULE_EX	0x37	/* AP -> modem request */
+#define IPA_QMI_ADD_OFFLOAD_CONNECTION	0x41	/* AP -> modem request */
+#define IPA_QMI_RMV_OFFLOAD_CONNECTION	0x42	/* AP -> modem request */
+
+#define IPA_QMI_INSTALL_FILTER_REQ_SZ		33705
+#define IPA_QMI_INSTALL_FILTER_RSP_SZ		783
+#define IPA_QMI_FILTER_INSTALLED_REQ_SZ		1899
+#define IPA_QMI_FILTER_INSTALLED_RSP_SZ		7
+#define IPA_QMI_GET_DATA_STATS_REQ_SZ		11
+#define IPA_QMI_GET_DATA_STATS_RSP_SZ		2234
+#define IPA_QMI_SET_DATA_USAGE_QUOTA_REQ_SZ	100
+#define IPA_QMI_SET_DATA_USAGE_QUOTA_RSP_SZ	7
+#define IPA_QMI_STOP_DATA_USAGE_QUOTA_REQ_SZ	0
+#define IPA_QMI_STOP_DATA_USAGE_QUOTA_RSP_SZ	7
+#define IPA_QMI_INSTALL_FILTER_EX_REQ_SZ	34021
+#define IPA_QMI_INSTALL_FILTER_EX_RSP_SZ	523
+#define IPA_QMI_ADD_OFFLOAD_CONN_REQ_SZ		11361
+#define IPA_QMI_ADD_OFFLOAD_CONN_RSP_SZ		523
+#define IPA_QMI_RMV_OFFLOAD_CONN_REQ_SZ		520
+#define IPA_QMI_RMV_OFFLOAD_CONN_RSP_SZ		7
+
+#define IPA_QMI_FILTER_MAX		64
+#define IPA_QMI_FILTER_EX_MAX		128
+#define IPA_QMI_FILTER_ID_EX_MAX	256
+#define IPA_QMI_FILTER_PIPE_MAX		8
+#define IPA_QMI_PIPE_MAX		20
+#define IPA_QMI_APN_MAX			8
+
+/* Field layout is shared with the WAN ioctl used by Android IPACM. */
+enum ipa_qmi_filter_ip {
+	IPA_QMI_FILTER_IPV4 = 1,
+	IPA_QMI_FILTER_IPV6 = 2,
+};
+
+enum ipa_qmi_filter_action {
+	IPA_QMI_FILTER_SRC_NAT = 1,
+	IPA_QMI_FILTER_DST_NAT = 2,
+	IPA_QMI_FILTER_ROUTE = 3,
+	IPA_QMI_FILTER_EXCEPTION = 4,
+};
+
+struct ipa_qmi_filter_match {
+	s32 ip;
+	struct ipa_ipacm_rule_eq eq;
+	s32 action;
+	u8 route_index_valid;
+	u32 route_index;
+	u8 mux_id_valid;
+	u32 mux_id;
+};
+
+struct ipa_qmi_filter_spec {
+	u32 identifier;
+	struct ipa_qmi_filter_match match;
+};
+
+/* EX2 gives eq.tos_present the TCP pure-ACK interpretation. */
+struct ipa_qmi_filter_spec_ex {
+	struct ipa_qmi_filter_match match;
+	u32 rule_id;
+	u8 hashable;
+};
+
+struct ipa_qmi_install_filter_req {
+	u8 rule_valid;
+	u32 rule_count;
+	struct ipa_qmi_filter_spec rule[IPA_QMI_FILTER_MAX];
+	u8 source_pipe_valid;
+	u32 source_pipe;
+	u8 ipv4_count_valid;
+	u32 ipv4_count;
+	u8 ipv6_count_valid;
+	u32 ipv6_count;
+	u8 xlat_valid;
+	u32 xlat_count;
+	u32 xlat[IPA_QMI_FILTER_MAX];
+	u8 rule_ex_valid;
+	u32 rule_ex_count;
+	struct ipa_qmi_filter_spec_ex rule_ex[IPA_QMI_FILTER_MAX];
+	u8 rule_ex2_valid;
+	u32 rule_ex2_count;
+	struct ipa_qmi_filter_spec_ex rule_ex2[IPA_QMI_FILTER_MAX];
+	u8 firewall_valid;
+	u32 firewall_count;
+	u32 firewall[IPA_QMI_FILTER_MAX];
+};
+
+struct ipa_qmi_filter_mapping {
+	u32 identifier;
+	u32 handle;
+};
+
+struct ipa_qmi_install_filter_rsp {
+	struct qmi_response_type_v01 rsp;
+	u8 mapping_valid;
+	u32 mapping_count;
+	struct ipa_qmi_filter_mapping mapping[IPA_QMI_FILTER_MAX];
+	u8 rule_id_valid;
+	u32 rule_id_count;
+	u32 rule_id[IPA_QMI_FILTER_MAX];
+};
+
+struct ipa_qmi_install_filter_ex_req {
+	u8 rule_ex_valid;
+	u32 rule_ex_count;
+	struct ipa_qmi_filter_spec_ex rule_ex[IPA_QMI_FILTER_EX_MAX];
+	u8 source_pipe_valid;
+	u32 source_pipe;
+	u8 ipv4_count_valid;
+	u32 ipv4_count;
+	u8 ipv6_count_valid;
+	u32 ipv6_count;
+	u8 xlat_valid;
+	u32 xlat_count;
+	u32 xlat[IPA_QMI_FILTER_EX_MAX];
+	u8 rule_ex2_valid;
+	u32 rule_ex2_count;
+	struct ipa_qmi_filter_spec_ex rule_ex2[IPA_QMI_FILTER_MAX];
+	u8 firewall_valid;
+	u32 firewall_count;
+	u32 firewall[IPA_QMI_FILTER_MAX];
+};
+
+struct ipa_qmi_install_filter_ex_rsp {
+	struct qmi_response_type_v01 rsp;
+	u8 rule_id_valid;
+	u32 rule_id_count;
+	u32 rule_id[IPA_QMI_FILTER_EX_MAX];
+};
+
+struct ipa_qmi_filter_index {
+	u32 handle;
+	u32 index;
+};
+
+struct ipa_qmi_filter_installed_req {
+	u32 source_pipe;
+	s32 status;
+	u32 filter_index_count;
+	struct ipa_qmi_filter_index filter_index[IPA_QMI_FILTER_MAX];
+	u8 embedded_pipe_valid;
+	u32 embedded_pipe;
+	u8 retain_header_valid;
+	u8 retain_header;
+	u8 embedded_mux_valid;
+	u32 embedded_mux;
+	u8 ipv4_count_valid;
+	u32 ipv4_count;
+	u8 ipv6_count_valid;
+	u32 ipv6_count;
+	u8 ipv4_start_valid;
+	u32 ipv4_start;
+	u8 ipv6_start_valid;
+	u32 ipv6_start;
+	u8 rule_id_valid;
+	u32 rule_id_count;
+	u32 rule_id[IPA_QMI_FILTER_MAX];
+	u8 dst_pipe_valid;
+	u32 dst_pipe_count;
+	u32 dst_pipe[IPA_QMI_FILTER_PIPE_MAX];
+	u8 rule_id_ex_valid;
+	u32 rule_id_ex_count;
+	u32 rule_id_ex[IPA_QMI_FILTER_ID_EX_MAX];
+};
+
+enum ipa_qmi_stats_type {
+	IPA_QMI_STATS_TYPE_PIPE = 1,
+	IPA_QMI_STATS_TYPE_FILTER_RULES = 2,
+};
+
+struct ipa_qmi_pipe_stats {
+	u32 pipe_index;
+	u64 num_ipv4_packets;
+	u64 num_ipv4_bytes;
+	u64 num_ipv6_packets;
+	u64 num_ipv6_bytes;
+};
+
+struct ipa_qmi_filter_rule_stats {
+	u32 filter_rule_index;
+	u64 num_packets;
+};
+
+struct ipa_qmi_get_data_stats_req {
+	s32 ipa_stats_type;
+	u8 reset_stats_valid;
+	u8 reset_stats;
+};
+
+struct ipa_qmi_get_data_stats_rsp {
+	struct qmi_response_type_v01 rsp;
+	u8 ipa_stats_type_valid;
+	s32 ipa_stats_type;
+	u8 ul_src_pipe_stats_valid;
+	u32 ul_src_pipe_stats_count;
+	struct ipa_qmi_pipe_stats ul_src_pipe_stats[IPA_QMI_PIPE_MAX];
+	u8 dl_dst_pipe_stats_valid;
+	u32 dl_dst_pipe_stats_count;
+	struct ipa_qmi_pipe_stats dl_dst_pipe_stats[IPA_QMI_PIPE_MAX];
+	u8 dl_filter_rule_stats_valid;
+	u32 dl_filter_rule_stats_count;
+	struct ipa_qmi_filter_rule_stats dl_filter_rule_stats[IPA_QMI_FILTER_MAX];
+};
+
+struct ipa_qmi_apn_quota {
+	u32 mux_id;
+	u64 num_mbytes;
+};
+
+struct ipa_qmi_set_data_quota_req {
+	u8 apn_quota_valid;
+	u32 apn_quota_count;
+	struct ipa_qmi_apn_quota apn_quota[IPA_QMI_APN_MAX];
+};
+
+struct ipa_qmi_add_offload_conn_req {
+	u8 ipv4_count_valid;
+	u32 ipv4_count;
+	u8 ipv6_count_valid;
+	u32 ipv6_count;
+	u8 xlat_valid;
+	u32 xlat_count;
+	u32 xlat[IPA_QMI_FILTER_MAX];
+	u8 rule_ex2_valid;
+	u32 rule_ex2_count;
+	struct ipa_qmi_filter_spec_ex rule_ex2[IPA_QMI_FILTER_MAX];
+	u8 embedded_mux_valid;
+	u32 embedded_mux;
+	u8 default_mhi_path_valid;
+	u8 default_mhi_path;
+};
+
+struct ipa_qmi_add_offload_conn_rsp {
+	struct qmi_response_type_v01 rsp;
+	u8 mapping_valid;
+	u32 mapping_count;
+	struct ipa_qmi_filter_mapping mapping[IPA_QMI_FILTER_MAX];
+};
+
+struct ipa_qmi_rmv_offload_conn_req {
+	u8 mapping_valid;
+	u32 mapping_count;
+	struct ipa_qmi_filter_mapping mapping[IPA_QMI_FILTER_MAX];
+	u8 clean_all_valid;
+	u8 clean_all;
+};
+
+extern const struct qmi_elem_info ipa_qmi_install_filter_req_ei[];
+extern const struct qmi_elem_info ipa_qmi_install_filter_rsp_ei[];
+extern const struct qmi_elem_info ipa_qmi_install_filter_ex_req_ei[];
+extern const struct qmi_elem_info ipa_qmi_install_filter_ex_rsp_ei[];
+extern const struct qmi_elem_info ipa_qmi_filter_installed_req_ei[];
+extern const struct qmi_elem_info ipa_qmi_get_data_stats_req_ei[];
+extern const struct qmi_elem_info ipa_qmi_get_data_stats_rsp_ei[];
+extern const struct qmi_elem_info ipa_qmi_set_data_quota_req_ei[];
+extern const struct qmi_elem_info ipa_qmi_stop_data_quota_req_ei[];
+extern const struct qmi_elem_info ipa_qmi_add_offload_conn_req_ei[];
+extern const struct qmi_elem_info ipa_qmi_add_offload_conn_rsp_ei[];
+extern const struct qmi_elem_info ipa_qmi_rmv_offload_conn_req_ei[];
+
 
 /* The maximum size required for message types.  These sizes include
  * the message data, along with type (1 byte) and length (2 byte)

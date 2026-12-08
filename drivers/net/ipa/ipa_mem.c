@@ -84,6 +84,7 @@ int ipa_mem_setup(struct ipa *ipa)
 	u32 offset;
 	u16 size;
 	u32 val;
+	int ret;
 
 	/* Get a transaction to define the header memory region and to zero
 	 * the processing context and modem memory regions.
@@ -111,7 +112,9 @@ int ipa_mem_setup(struct ipa *ipa)
 	ipa_mem_zero_region_add(trans, IPA_MEM_AP_PROC_CTX);
 	ipa_mem_zero_region_add(trans, IPA_MEM_MODEM);
 
-	gsi_trans_commit_wait(trans);
+	ret = ipa->wdi2 ? gsi_setup_command(trans) : gsi_trans_commit_wait(trans);
+	if (ret)
+		return ret;
 
 	/* Tell the hardware where the processing context area is located */
 	mem = ipa_mem_find(ipa, IPA_MEM_MODEM_PROC_CTX);

@@ -5,6 +5,7 @@
  */
 
 #include <linux/bug.h>
+#include <linux/cleanup.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -24,13 +25,19 @@
 #include "ipa_interrupt.h"
 #include "ipa_mem.h"
 #include "ipa_modem.h"
+#include "ipa_odl.h"
 #include "ipa_power.h"
 #include "ipa_reg.h"
 #include "ipa_resource.h"
 #include "ipa_smp2p.h"
 #include "ipa_sysfs.h"
+#include "ipa_ipacm.h"
+#include "ipa_ipacm_header.h"
+#include "ipa_ipacm_nat.h"
+#include "ipa_ipacm_table.h"
 #include "ipa_table.h"
 #include "ipa_uc.h"
+#include "ipa_wdi.h"
 #include "ipa_version.h"
 
 /**
@@ -113,6 +120,7 @@ int ipa_setup(struct ipa *ipa)
 	struct ipa_endpoint *exception_endpoint;
 	struct ipa_endpoint *command_endpoint;
 	struct device *dev = ipa->dev;
+	int err;
 	int ret;
 
 	ret = gsi_setup(&ipa->gsi);
@@ -147,18 +155,33 @@ int ipa_setup(struct ipa *ipa)
 
 	ipa_endpoint_default_route_set(ipa, exception_endpoint->endpoint_id);
 
-	/* We're all set.  Now prepare for communication with the modem */
+	ipa_odl_init(ipa);
+	WRITE_ONCE(ipa->setup_complete, true);
+	ret = ipa_ipacm_start(ipa);
+	if (ret)
+		dev_warn(dev, "Unable to publish the IPA control device: %pe\n", ERR_PTR(ret));
+
+	/* The modem's first request can install application uplink filters. */
 	ret = ipa_qmi_setup(ipa);
 	if (ret)
-		goto err_default_route_clear;
-
-	ipa->setup_complete = true;
+		goto err_ipacm_stop;
+	ipa_wdi2_notify_ready(ipa);
+	ipa_ipacm_setup_done(ipa, 0);
 
 	dev_info(dev, "IPA driver setup completed successfully\n");
 
 	return 0;
 
-err_default_route_clear:
+err_ipacm_stop:
+	ipa_ipacm_stop(ipa);
+	ipa_odl_exit(ipa);
+	err = ipa_ipacm_table_quiesce(ipa);
+	if (err)
+		dev_err(dev, "Unable to detach IPA forwarding tables: %pe\n", ERR_PTR(err));
+	if (ipa_ipacm_table_exit(ipa))
+		ipa_ipacm_header_exit(ipa);
+	ipa_ipacm_nat_exit(ipa);
+	WRITE_ONCE(ipa->setup_complete, false);
 	ipa_endpoint_default_route_clear(ipa);
 	ipa_endpoint_disable_one(exception_endpoint);
 err_command_disable:
@@ -178,11 +201,13 @@ static void ipa_teardown(struct ipa *ipa)
 {
 	struct ipa_endpoint *exception_endpoint;
 	struct ipa_endpoint *command_endpoint;
-
-	/* We're going to tear everything down, as if setup never completed */
-	ipa->setup_complete = false;
+	int ret;
 
 	ipa_qmi_teardown(ipa);
+	ret = ipa_ipacm_table_quiesce(ipa);
+	if (ret)
+		dev_err(ipa->dev, "Unable to detach IPA forwarding tables: %pe\n", ERR_PTR(ret));
+	WRITE_ONCE(ipa->setup_complete, false);
 	ipa_endpoint_default_route_clear(ipa);
 	exception_endpoint = ipa->name_map[IPA_ENDPOINT_AP_LAN_RX];
 	ipa_endpoint_disable_one(exception_endpoint);
@@ -317,7 +342,7 @@ ipa_hardware_config_qsb(struct ipa *ipa, const struct ipa_data *data)
 		val |= reg_encode(reg, GEN_QMB_0_MAX_READS_BEATS,
 				  data0->max_reads_beats);
 	if (data->qsb_count > 1) {
-		val = reg_encode(reg, GEN_QMB_1_MAX_READS, data1->max_reads);
+		val |= reg_encode(reg, GEN_QMB_1_MAX_READS, data1->max_reads);
 		if (ipa->version >= IPA_VERSION_4_0)
 			val |= reg_encode(reg, GEN_QMB_1_MAX_READS_BEATS,
 					  data1->max_reads_beats);
@@ -583,8 +608,11 @@ static void ipa_deconfig(struct ipa *ipa)
 	ipa_hardware_deconfig(ipa);
 }
 
-static int ipa_firmware_load(struct device *dev)
+#define IPA_FW_LOAD_MAX_RETRIES		90
+
+static int ipa_firmware_load(struct device *dev, bool allow_retry)
 {
+	char *fallback __free(kfree) = NULL;
 	const struct firmware *fw;
 	struct resource res;
 	phys_addr_t phys;
@@ -608,15 +636,48 @@ static int ipa_firmware_load(struct device *dev)
 		path = IPA_FW_PATH_DEFAULT;
 	}
 
-	ret = request_firmware(&fw, path, dev);
+	ret = request_firmware_direct(&fw, path, dev);
 	if (ret) {
+		size_t len = strlen(path);
+		const char *alt_ext = NULL;
+
+		if (len > 4 && !strcmp(path + len - 4, ".elf"))
+			alt_ext = ".mdt";
+		else if (len > 4 && !strcmp(path + len - 4, ".mdt"))
+			alt_ext = ".elf";
+
+		if (alt_ext) {
+			fallback = kasprintf(GFP_KERNEL, "%.*s%s",
+					     (int)(len - 4), path, alt_ext);
+			if (fallback) {
+				ret = request_firmware_direct(&fw, fallback, dev);
+				if (!ret)
+					path = fallback;
+			}
+		}
+		if (ret && strcmp(path, IPA_FW_PATH_DEFAULT)) {
+			ret = request_firmware_direct(&fw, IPA_FW_PATH_DEFAULT, dev);
+			if (!ret)
+				path = IPA_FW_PATH_DEFAULT;
+		}
+	}
+	if (ret) {
+		if (allow_retry)
+			return -EAGAIN;
 		dev_err(dev, "error %d requesting \"%s\"\n", ret, path);
 		return ret;
 	}
 
+	/* The caller holds a usage reference while the firmware is loaded. */
+	ret = pm_runtime_resume(dev);
+	if (ret < 0) {
+		dev_err(dev, "error %d powering IPA for firmware load\n", ret);
+		goto out_release_firmware;
+	}
+
 	phys = res.start;
 	size = (size_t)resource_size(&res);
-	virt = memremap(phys, size, MEMREMAP_WC);
+	virt = memremap(phys, size, MEMREMAP_WB | MEMREMAP_WC);
 	if (!virt) {
 		dev_err(dev, "unable to remap firmware memory\n");
 		ret = -ENOMEM;
@@ -637,6 +698,42 @@ out_release_firmware:
 	release_firmware(fw);
 
 	return ret;
+}
+
+static void ipa_fw_load_work(struct work_struct *work)
+{
+	struct ipa *ipa = container_of(to_delayed_work(work), struct ipa,
+				       fw_load_work);
+	struct device *dev = ipa->dev;
+	bool allow_retry = ipa->fw_load_retries < IPA_FW_LOAD_MAX_RETRIES;
+	int ret;
+
+	if (READ_ONCE(ipa->setup_complete) || READ_ONCE(ipa->fw_load_finished))
+		return;
+
+	pm_runtime_get_noresume(dev);
+	ret = ipa_firmware_load(dev, allow_retry);
+	if (ret == -EAGAIN && allow_retry) {
+		ipa->fw_load_retries++;
+		schedule_delayed_work(&ipa->fw_load_work, HZ);
+		goto out_power_put;
+	}
+	/* A write can race the automatic attempt. Never reload a live GSI. */
+	WRITE_ONCE(ipa->fw_load_finished, ret != -ENOENT);
+	if (ret) {
+		ipa_ipacm_setup_done(ipa, ret);
+		goto out_power_put;
+	}
+
+	ret = ipa_setup(ipa);
+	if (ret) {
+		ipa_ipacm_setup_done(ipa, ret);
+		dev_err(dev, "error %d setting up IPA after firmware load\n", ret);
+	}
+
+out_power_put:
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
 }
 
 static const struct of_device_id ipa_match[] = {
@@ -854,14 +951,19 @@ static int ipa_probe(struct platform_device *pdev)
 	ipa->version = data->version;
 	ipa->modem_route_count = data->modem_route_count;
 	init_completion(&ipa->completion);
+	INIT_DELAYED_WORK(&ipa->fw_load_work, ipa_fw_load_work);
 
 	ret = ipa_reg_init(ipa, pdev);
 	if (ret)
 		goto err_kfree_ipa;
 
-	ret = ipa_mem_init(ipa, pdev, data->mem_data);
+	ret = ipa_wdi2_init(ipa, pdev);
 	if (ret)
 		goto err_reg_exit;
+
+	ret = ipa_mem_init(ipa, pdev, data->mem_data);
+	if (ret)
+		goto err_wdi_exit;
 
 	ret = ipa_cmd_init(ipa);
 	if (ret)
@@ -903,8 +1005,27 @@ static int ipa_probe(struct platform_device *pdev)
 		goto done;
 
 	if (loader == IPA_LOADER_SELF) {
-		/* The AP is loading GSI firmware; do so now */
-		ret = ipa_firmware_load(dev);
+		/*
+		 * WDI2 boards expose /dev/ipa before starting the GSI worker.
+		 * Keep probe independent of firmware and command completions
+		 * even if the Android firmware partition is already mounted.
+		 */
+		if (ipa->wdi2) {
+			ret = ipa_ipacm_start(ipa);
+			if (ret)
+				dev_warn(dev, "Unable to publish the IPA control device: %pe\n",
+					 ERR_PTR(ret));
+			schedule_delayed_work(&ipa->fw_load_work, HZ);
+			goto done;
+		}
+
+		ret = ipa_firmware_load(dev, true);
+		if (ret == -EAGAIN) {
+			dev_info(dev,
+				 "deferring IPA firmware load until filesystem is ready\n");
+			schedule_delayed_work(&ipa->fw_load_work, HZ);
+			goto done;
+		}
 		if (ret)
 			goto err_deconfig;
 	} /* Otherwise loader == IPA_LOADER_SKIP */
@@ -914,6 +1035,7 @@ static int ipa_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_deconfig;
 done:
+	pm_runtime_mark_last_busy(dev);
 	(void)pm_runtime_put_autosuspend(dev);
 
 	return 0;
@@ -931,6 +1053,8 @@ err_gsi_exit:
 	gsi_exit(&ipa->gsi);
 err_mem_exit:
 	ipa_mem_exit(ipa);
+err_wdi_exit:
+	ipa_wdi2_exit(ipa);
 err_reg_exit:
 	ipa_reg_exit(ipa);
 err_kfree_ipa:
@@ -958,10 +1082,15 @@ static void ipa_remove(struct platform_device *pdev)
 	power = ipa->power;
 	interrupt = ipa->interrupt;
 
+	/* Stop any deferred self-init firmware load before teardown. */
+	disable_delayed_work_sync(&ipa->fw_load_work);
+
 	/* Prevent the modem from triggering a call to ipa_setup().  This
 	 * also ensures a modem-initiated setup that's underway completes.
 	 */
 	ipa_smp2p_irq_disable_setup(ipa);
+	ipa_ipacm_stop(ipa);
+	ipa_qmi_ipacm_stop(ipa);
 
 	ret = pm_runtime_get_sync(dev);
 	if (WARN_ON(ret < 0))
@@ -992,9 +1121,14 @@ static void ipa_remove(struct platform_device *pdev)
 out_power_put:
 	pm_runtime_put_noidle(dev);
 	ipa_smp2p_exit(ipa);
+	ipa_wdi2_exit(ipa);
 	ipa_table_exit(ipa);
+	ipa_odl_exit(ipa);
 	ipa_endpoint_exit(ipa);
 	gsi_exit(&ipa->gsi);
+	if (ipa_ipacm_table_exit(ipa))
+		ipa_ipacm_header_exit(ipa);
+	ipa_ipacm_nat_exit(ipa);
 	ipa_mem_exit(ipa);
 	ipa_reg_exit(ipa);
 	kfree(ipa);

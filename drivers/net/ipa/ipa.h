@@ -6,8 +6,11 @@
 #ifndef _IPA_H_
 #define _IPA_H_
 
+#include <linux/completion.h>
+#include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 
 #include "gsi.h"
 #include "ipa_endpoint.h"
@@ -20,6 +23,7 @@ struct net_device;
 struct ipa_interrupt;
 struct ipa_power;
 struct ipa_smp2p;
+struct ipa_wdi2;
 
 /**
  * struct ipa - IPA information
@@ -38,7 +42,15 @@ struct ipa_smp2p;
  * @filter_count:	Maximum number of entries in a filter table
  * @interrupt:		IPA Interrupt information
  * @uc_powered:		true if power is active by proxy for microcontroller
+ * @uc_online:		signaled after the microcontroller startup interrupt
  * @uc_loaded:		true after microcontroller has reported it's ready
+ * @uc_lock:		serializes microcontroller commands
+ * @uc_completion:	signaled when the outstanding command completes
+ * @uc_command:		pending microcontroller command opcode
+ * @uc_status:		status of the last command
+ * @uc_faulted:		microcontroller command channel timed out
+ * @odl:		On-device logging control and receive queue
+ * @wdi2:		WLAN offload state for eligible IPA instances
  * @reg_virt:		Virtual address used for IPA register access
  * @regs:		IPA register definitions
  * @mem_addr:		DMA address of IPA-local memory space
@@ -66,9 +78,13 @@ struct ipa_smp2p;
  * @channel_map:	Mapping of GSI channel to IPA endpoint
  * @name_map:		Mapping of IPA endpoint name to IPA endpoint
  * @setup_complete:	Flag indicating whether setup stage has completed
+ * @ipacm_misc_registered: true while the /dev/ipa misc device is registered
  * @modem_state:	State of modem (stopped, running)
  * @modem_netdev:	Network device structure used for modem
  * @qmi:		QMI information
+ * @fw_load_work:	Delayed work for async self-init firmware loading
+ * @fw_load_retries:	Number of firmware retries already scheduled
+ * @fw_load_finished:	No further firmware attempts after load or fatal error
  */
 struct ipa {
 	struct gsi gsi;
@@ -88,7 +104,19 @@ struct ipa {
 
 	struct ipa_interrupt *interrupt;
 	bool uc_powered;
+	struct completion uc_online;
 	bool uc_loaded;
+	struct mutex uc_lock;
+	struct completion uc_completion;
+	u8 uc_command;
+	u8 uc_status;
+	bool uc_faulted;
+	struct ipa_odl *odl;
+	struct ipa_wdi2 *wdi2;
+	struct ipa_ipacm_headers *ipacm_headers;
+	struct ipa_ipacm_tables *ipacm_tables;
+	struct ipa_ipacm_nat *ipacm_nat;
+	struct ipa_ipacm_proc_contexts *ipacm_proc;
 
 	void __iomem *reg_virt;
 	const struct regs *regs;
@@ -125,10 +153,15 @@ struct ipa {
 	struct ipa_endpoint *name_map[IPA_ENDPOINT_COUNT];
 
 	bool setup_complete;
+	bool ipacm_misc_registered;
 
 	atomic_t modem_state;		/* enum ipa_modem_state */
+	bool modem_ssr_power;
 	struct net_device *modem_netdev;
 	struct ipa_qmi qmi;
+	struct delayed_work fw_load_work;
+	unsigned int fw_load_retries;
+	bool fw_load_finished;
 };
 
 /**

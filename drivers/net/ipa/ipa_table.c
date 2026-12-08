@@ -226,6 +226,59 @@ static void ipa_table_reset_add(struct gsi_trans *trans, bool filter,
 	ipa_cmd_dma_shared_mem_add(trans, offset, size, addr, true);
 }
 
+static u32 ipa_filter_slot(const struct ipa *ipa, u32 endpoint_id)
+{
+	return hweight64(ipa->filtered & (BIT_ULL(endpoint_id) - 1));
+}
+
+int ipa_table_clear_ipacm(struct ipa *ipa)
+{
+	const struct ipa_endpoint *wlan = ipa->name_map[IPA_ENDPOINT_UC_WLAN_TX];
+	const struct ipa_endpoint *wan = ipa->name_map[IPA_ENDPOINT_AP_MODEM_TX];
+	u16 routes = ipa->route_count - ipa->modem_route_count;
+	struct gsi_trans *trans;
+	unsigned int ipv6;
+
+	if (!wlan || !wan)
+		return -ENODEV;
+	trans = ipa_cmd_trans_alloc(ipa, 8);
+	if (!trans)
+		return -EBUSY;
+
+	ipa_cmd_register_write_add(trans, 0, 0, 0, true);
+	for (ipv6 = 0; ipv6 < 2; ipv6++) {
+		ipa_table_reset_add(trans, true, false, ipv6,
+				    ipa_filter_slot(ipa, wlan->endpoint_id), 1);
+		ipa_table_reset_add(trans, true, false, ipv6,
+				    ipa_filter_slot(ipa, wan->endpoint_id), 1);
+		ipa_table_reset_add(trans, false, false, ipv6, ipa->modem_route_count, routes);
+	}
+	ipa_cmd_register_write_add(trans, 0, 0, 0, true);
+
+	return gsi_trans_commit_wait(trans);
+}
+
+int ipa_table_rule_offset(struct ipa *ipa, bool filter, bool ipv6, u32 id, u32 count)
+{
+	const struct ipa_mem *mem = ipa_table_mem(ipa, filter, false, ipv6);
+	unsigned int slots;
+
+	if (!mem || !mem->size)
+		return -ENODEV;
+	if (filter) {
+		if (id >= BITS_PER_TYPE(ipa->filtered) || !(ipa->filtered & BIT_ULL(id)))
+			return -EINVAL;
+		id = 1 + ipa_filter_slot(ipa, id);
+	} else if (id < ipa->modem_route_count || id >= ipa->route_count) {
+		return -EINVAL;
+	}
+	slots = mem->size / sizeof(__le64);
+	if (!count || id >= slots || count > slots - id)
+		return -EINVAL;
+
+	return mem->offset + id * sizeof(__le64);
+}
+
 /* Reset entries in a single filter table belonging to either the AP or
  * modem to refer to the zero entry.  The memory region supplied will be
  * for the IPv4 and IPv6 non-hashed and hashed filter tables.
@@ -252,10 +305,11 @@ ipa_filter_reset_table(struct ipa *ipa, bool hashed, bool ipv6, bool modem)
 		ep_mask ^= BIT(endpoint_id);
 
 		endpoint = &ipa->endpoint[endpoint_id];
-		if (endpoint->ee_id != ee_id)
+		/* The modem owns USB filtering even with AP transport rings. */
+		if (endpoint->config.usb ? !modem : endpoint->ee_id != ee_id)
 			continue;
 
-		ipa_table_reset_add(trans, true, hashed, ipv6, endpoint_id, 1);
+		ipa_table_reset_add(trans, true, hashed, ipv6, ipa_filter_slot(ipa, endpoint_id), 1);
 	}
 
 	gsi_trans_commit_wait(trans);
@@ -479,9 +533,7 @@ int ipa_table_setup(struct ipa *ipa)
 	ipa_table_init_add(trans, true, false);
 	ipa_table_init_add(trans, true, true);
 
-	gsi_trans_commit_wait(trans);
-
-	return 0;
+	return ipa->wdi2 ? gsi_setup_command(trans) : gsi_trans_commit_wait(trans);
 }
 
 /**

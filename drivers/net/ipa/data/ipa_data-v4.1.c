@@ -62,6 +62,32 @@ static const struct ipa_qsb_data ipa_qsb_data[] = {
 
 /* Endpoint data for an SoC having IPA v4.1 */
 static const struct ipa_gsi_endpoint_data ipa_gsi_endpoint_data[] = {
+	[IPA_ENDPOINT_UC_WLAN_TX] = {
+		.ee_id		= GSI_EE_UC,
+		.channel_id	= 2,
+		.endpoint_id	= 6,
+		.toward_ipa	= true,
+		.endpoint = {
+			.filter_support = true,
+			.config = {
+				.resource_group = IPA_RSRC_GROUP_SRC_UL_DL,
+				.tx = {
+					.seq_type = IPA_SEQ_2_PASS_SKIP_LAST_UC,
+					.seq_rep_type = IPA_SEQ_REP_DMA_PARSER,
+				},
+			},
+		},
+	},
+	[IPA_ENDPOINT_UC_WLAN_RX] = {
+		.ee_id		= GSI_EE_UC,
+		.channel_id	= 3,
+		.endpoint_id	= 18,
+		.endpoint = {
+			.config = {
+				.resource_group = IPA_RSRC_GROUP_DST_UL_DL_DPL,
+			},
+		},
+	},
 	[IPA_ENDPOINT_AP_COMMAND_TX] = {
 		.ee_id		= GSI_EE_AP,
 		.channel_id	= 4,
@@ -122,6 +148,7 @@ static const struct ipa_gsi_endpoint_data ipa_gsi_endpoint_data[] = {
 				.resource_group	= IPA_RSRC_GROUP_SRC_UL_DL,
 				.checksum	= true,
 				.qmap		= true,
+				.aggregation	= true,
 				.status_enable	= true,
 				.tx = {
 					.seq_type = IPA_SEQ_2_PASS_SKIP_LAST_UC,
@@ -156,6 +183,88 @@ static const struct ipa_gsi_endpoint_data ipa_gsi_endpoint_data[] = {
 			},
 		},
 	},
+	[IPA_ENDPOINT_AP_ODL_RX] = {
+		.ee_id		= GSI_EE_AP,
+		.channel_id	= 2,
+		.endpoint_id	= 12,
+		.channel = {
+			.tre_count	= 256,
+			.event_count	= 256,
+			.tlv_count	= 9,
+		},
+		.endpoint = {
+			.config = {
+				.resource_group	= IPA_RSRC_GROUP_DST_UL_DL_DPL,
+				.checksum	= true,
+				.qmap		= true,
+				.aggregation	= true,
+				.status_enable	= true,
+				.rx = {
+					.buffer_size	= 16384,
+					.aggr_hard_limit = true,
+					.holb_drop	= true,
+					.odl		= true,
+				},
+			},
+		},
+	},
+	[IPA_ENDPOINT_USB_TX] = {
+		.ee_id		= GSI_EE_AP,
+		.channel_id	= 8,
+		.endpoint_id	= 0,
+		.toward_ipa	= true,
+		.channel = {
+			.tre_count	= 128,
+			.event_count	= 128,
+			.tlv_count	= 8,
+		},
+		.endpoint = {
+			.filter_support = true,
+			.config = {
+				.usb		= true,
+				.resource_group	= IPA_RSRC_GROUP_SRC_UL_DL,
+				.tx = {
+					.seq_type = IPA_SEQ_2_PASS_SKIP_LAST_UC,
+					.seq_rep_type = IPA_SEQ_REP_DMA_PARSER,
+				},
+			},
+		},
+	},
+	[IPA_ENDPOINT_USB_RX] = {
+		.ee_id		= GSI_EE_AP,
+		.channel_id	= 12,
+		.endpoint_id	= 19,
+		.channel = {
+			.tre_count	= 64,
+			.event_count	= 64,
+			.tlv_count	= 9,
+		},
+		.endpoint = {
+			.config = {
+				.usb		= true,
+				.resource_group	= IPA_RSRC_GROUP_DST_UL_DL_DPL,
+				.rx.buffer_size	= 32768,
+			},
+		},
+	},
+	[IPA_ENDPOINT_USB_DPL_RX] = {
+		.ee_id		= GSI_EE_AP,
+		.channel_id	= 7,
+		.endpoint_id	= 15,
+		.channel = {
+			.tre_count	= 32,
+			.event_count	= 32,
+			.tlv_count	= 5,
+		},
+		.endpoint = {
+			.config = {
+				.usb		= true,
+				.resource_group	= IPA_RSRC_GROUP_DST_UL_DL_DPL,
+				.rx.buffer_size	= 32768,
+				.rx.holb_drop	= true,
+			},
+		},
+	},
 	[IPA_ENDPOINT_MODEM_COMMAND_TX] = {
 		.ee_id		= GSI_EE_MODEM,
 		.channel_id	= 1,
@@ -181,6 +290,12 @@ static const struct ipa_gsi_endpoint_data ipa_gsi_endpoint_data[] = {
 		.ee_id		= GSI_EE_MODEM,
 		.channel_id	= 3,
 		.endpoint_id	= 13,
+		.toward_ipa	= false,
+	},
+	[IPA_ENDPOINT_MODEM_DL_NLO_RX] = {
+		.ee_id		= GSI_EE_MODEM,
+		.channel_id	= 5,
+		.endpoint_id	= 16,
 		.toward_ipa	= false,
 	},
 };
