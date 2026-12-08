@@ -263,6 +263,26 @@ int imx586_camx_read_otp(struct v4l2_subdev *sd, unsigned int offset,
 	ret = nvmem_device_read(sensor->otp, offset, len, data);
 	return ret < 0 ? ret : 0;
 }
+
+int imx586_camx_read_telephoto_otp(struct v4l2_subdev *sd, void *data, size_t len)
+{
+	struct imx586 *sensor = to_imx586(sd);
+	int ret, disable_ret;
+
+	if (!sensor->otp)
+		return -ENODEV;
+	if (!len || len > SZ_8K)
+		return -EINVAL;
+
+	/* The shared EEPROM's telephoto range only needs the I/O rail. */
+	ret = regulator_enable(sensor->vif);
+	if (ret)
+		return ret;
+	ret = regmap_bulk_read(sensor->eeprom, 0, data, len);
+	disable_ret = regulator_disable(sensor->vif);
+
+	return ret ?: disable_ret;
+}
 #endif
 
 static int imx586_read_otp(void *priv, unsigned int offset, void *val, size_t bytes)

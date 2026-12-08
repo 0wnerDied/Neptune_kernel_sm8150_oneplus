@@ -13,48 +13,6 @@
 #define CAMX_IFE_MAX_BLOB_BYTES		512
 #define CAMX_IFE_MAX_RDI		4
 #define CAMX_IFE_MAX_PATCHES		32
-#define CAMX_IO_OUTPUT			2
-#define CAMX_IO_MAX_PLANES		3
-
-struct camx_ife_io_plane {
-	u32 width;
-	u32 height;
-	u32 stride;
-	u32 slice_height;
-	u32 meta_stride;
-	u32 meta_size;
-	u32 meta_offset;
-	u32 packer_config;
-	u32 mode_config;
-	u32 tile_config;
-	u32 h_init;
-	u32 v_init;
-};
-
-struct camx_ife_io {
-	u32 handles[CAMX_IO_MAX_PLANES];
-	u32 offsets[CAMX_IO_MAX_PLANES];
-	struct camx_ife_io_plane planes[CAMX_IO_MAX_PLANES];
-	u32 format;
-	u32 color_space;
-	u32 color_pattern;
-	u32 bpp;
-	u32 rotation;
-	u32 resource_type;
-	s32 fence;
-	s32 early_fence;
-	struct camx_cmd_buf aux;
-	u32 direction;
-	u32 batch_size;
-	u32 subsample_pattern;
-	u32 subsample_period;
-	u32 framedrop_pattern;
-	u32 framedrop_period;
-	u32 flags;
-	u32 padding;
-};
-
-static_assert(sizeof(struct camx_ife_io) == 256);
 
 enum camx_ife_blob_type {
 	CAMX_IFE_BLOB_HFR = 0,
@@ -98,28 +56,11 @@ struct camx_ife_bandwidth {
 	struct camx_ife_bw_path rdi[CAMX_IFE_MAX_RDI];
 };
 
-static int camx_ife_read_section(struct cam_crm_memory *mem,
-				 const struct cam_config_dev_cmd *cmd,
-				 const struct camx_packet *pkt, u32 section,
-				 size_t bytes, void *dst)
-{
-	size_t start, offset;
-
-	if (!IS_ALIGNED(section, sizeof(u32)) ||
-	    check_add_overflow(sizeof(*pkt), section, &start) ||
-	    start > pkt->size || bytes > pkt->size - start ||
-	    check_add_overflow((size_t)cmd->offset, start, &offset))
-		return -EINVAL;
-
-	return camss_camx_read(mem, cmd->packet_handle, offset, pkt->size - start,
-			      bytes, dst);
-}
-
-static int camx_ife_parse_io(const struct camx_ife_io *io,
+static int camx_ife_parse_io(const struct camx_io_config *io,
 			     const struct v4l2_pix_format_mplane *pix,
 			     struct camx_ife_output *out)
 {
-	const struct camx_ife_io_plane *plane = &io->planes[0];
+	const struct camx_io_plane *plane = &io->planes[0];
 
 	if (io->resource_type != CAM_ISP_IFE_OUT_RES_RAW_DUMP ||
 	    io->format != CAM_FORMAT_PLAIN16_10 || io->direction != CAMX_IO_OUTPUT ||
@@ -279,7 +220,7 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 	struct camx_packet pkt;
 	struct camx_cmd_buf buffers[2];
 	struct camx_packet_patch patches[CAMX_IFE_MAX_PATCHES];
-	struct camx_ife_io io;
+	struct camx_io_config io;
 	size_t cmds_size, sections_end;
 	int ret;
 
@@ -311,7 +252,7 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 	}
 	config->request_id = pkt.request_id;
 	cmds_size = pkt.num_cmd_buf * sizeof(buffers[0]);
-	ret = camx_ife_read_section(mem, cmd, &pkt, pkt.cmd_buf_offset,
+	ret = camss_camx_read_packet_section(mem, cmd, &pkt, pkt.cmd_buf_offset,
 				    cmds_size, buffers);
 	if (ret)
 		return ret;
@@ -319,7 +260,7 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 	if (pkt.num_io_configs) {
 		if (pkt.io_configs_offset < sections_end)
 			return -EINVAL;
-		ret = camx_ife_read_section(mem, cmd, &pkt, pkt.io_configs_offset,
+		ret = camss_camx_read_packet_section(mem, cmd, &pkt, pkt.io_configs_offset,
 					    sizeof(io), &io);
 		if (ret)
 			return ret;
@@ -328,7 +269,7 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 	if (pkt.num_patches) {
 		if (pkt.patch_offset < sections_end)
 			return -EINVAL;
-		ret = camx_ife_read_section(mem, cmd, &pkt, pkt.patch_offset,
+		ret = camss_camx_read_packet_section(mem, cmd, &pkt, pkt.patch_offset,
 					    pkt.num_patches * sizeof(patches[0]), patches);
 		if (ret)
 			return ret;

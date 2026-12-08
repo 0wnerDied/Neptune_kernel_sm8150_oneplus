@@ -29,6 +29,12 @@ struct cam_sensor_acquire_dev {
 	__u64 info_handle;
 };
 
+struct cam_eeprom_query_cap {
+	__u32 slot_info;
+	__u16 eeprom_kernel_probe;
+	__u16 reserved;
+};
+
 struct cam_csiphy_query_cap {
 	__u32 slot_info;
 	__u32 version;

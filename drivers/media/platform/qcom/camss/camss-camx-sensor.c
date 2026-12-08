@@ -136,7 +136,16 @@ static int camx_ultrawide_vendor(struct v4l2_subdev *sd,
 {
 	struct i2c_adapter *adapter = to_i2c_client(sd->dev)->adapter;
 	struct i2c_client *eeprom;
+	u8 vendor[2];
 	int ret;
+
+	if (of_property_present(dev_of_node(sd->dev), "nvmem")) {
+		ret = camss_camx_eeprom_read_nvmem(sd->dev, GUAC_ULTRA_VENDOR_REG,
+						 vendor, sizeof(vendor), 0);
+		if (ret)
+			return ret;
+		return get_unaligned_le16(vendor) == probe->vendor_id ? 0 : -ENODEV;
+	}
 
 	eeprom = i2c_new_dummy_device(adapter, GUAC_ULTRA_EEPROM_ADDR);
 	if (IS_ERR(eeprom))
@@ -321,7 +330,7 @@ static int camx_sensor_query(struct camss_camx_sensor *sensor, void __user *arg,
 		.slot_info = sensor->slot,
 		.pos_yaw = sensor->type->yaw,
 		.actuator_slot_id = U32_MAX,
-		.eeprom_slot_id = U32_MAX,
+		.eeprom_slot_id = camss_camx_eeprom_slot(sensor->camx, sensor->slot),
 		.ois_slot_id = sensor->slot == CAMX_MAIN_SLOT ?
 			       camss_camx_ois_slot(sensor->camx) : U32_MAX,
 		.csiphy_slot_id = sensor->type->phy,
@@ -721,6 +730,9 @@ static int camx_sensor_register(struct camss_camx *camx, struct v4l2_subdev *sd,
 	if (ret)
 		return ret;
 	camx->sensors[slot] = sensor;
+	ret = camss_camx_eeprom_register(camx, sd, slot, sensor->type->eeprom_addr);
+	if (ret)
+		dev_warn(sd->dev, "CamX EEPROM unavailable: %pe\n", ERR_PTR(ret));
 
 	return 0;
 }
@@ -773,6 +785,7 @@ void camss_camx_unbind_sensor(struct camss *camss, struct v4l2_subdev *sd)
 		if (!sensor)
 			continue;
 
+		camss_camx_eeprom_unregister(camx, i);
 		media_device_unregister_entity(&sensor->video->entity);
 		video_unregister_device(sensor->video);
 	}

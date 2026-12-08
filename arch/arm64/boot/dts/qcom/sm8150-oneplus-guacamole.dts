@@ -99,7 +99,25 @@
 	memory-region-names = "firmware", "iova";
 	status = "okay";
 	qcom,icp = <&cam_icp>;
+	imx471_eeprom: eeprom@54 {
+		compatible = "st,24c64", "atmel,24c64";
+		reg = <0x54>;
+		read-only;
+		vcc-supply = <&vreg_l1c_1p8>;
+	};
+
+		nvmem = <&imx471_eeprom>;
+		nvmem-names = "module";
 				link-frequencies = /bits/ 64 <250000000>;
+	imx481_eeprom: eeprom@50 {
+		compatible = "catalyst,24c64", "atmel,24c64";
+		reg = <0x50>;
+		read-only;
+		vcc-supply = <&vreg_l1c_1p8>;
+	};
+
+		nvmem = <&imx481_eeprom>;
+		nvmem-names = "module";
 	};
 };
 
@@ -148,15 +166,20 @@
 	qcom,dma-device = <&audio_dma>;
 };
 
-&pon {
-	qcom,s3-src = "kpdpwr-and-resin";
-};
-
 &q6core {
-	pinctrl-0 = <&stm6620_ship_mode_default>;
+		};
 			pinctrl-names = "default";
 			pinctrl-0 = <&usb_vbus_cutoff>;
 			usb-vbus-cutoff-gpios = <&pm8150_gpios 9 GPIO_ACTIVE_HIGH>;
+				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
+				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
+					  "chg-state-change", "usbin-src-change";
+	};
+};
+
+&pon {
+	qcom,disable-key-s2-reset;
+	qcom,s3-src = "kpdpwr-and-resin";
 	usb_vbus_cutoff: usb-vbus-cutoff-state {
 		pins = "gpio9";
 		function = "normal";
@@ -164,14 +187,13 @@
 		output-low;
 	};
 
+	pinctrl-0 = <&stm6620_ship_mode_default>;
 
 	debug_uart_active: debug-uart-active-state {
 		pins = "gpio85", "gpio86";
 		function = "qup12";
 		drive-strength = <2>;
 		bias-disable;
-	};
-		};
 	};
 
 	dash_mcu_default: dash-mcu-default-state {
@@ -201,22 +223,6 @@
 	pinctrl-1 = <&debug_uart_idle>;
 	pinctrl-2 = <&debug_uart_idle>;
 	pinctrl-names = "default", "sleep", "init";
-&slpi_smp2p {
-	wakeup-source;
-
-	slpi_sleepstate_out: sleepstate-out {
-		qcom,entry-name = "sleepstate";
-		#qcom,smem-state-cells = <1>;
-	};
-
-	slpi_sleepstate_in: sleepstate-in {
-		qcom,entry-name = "sleepstate_see";
-		interrupt-controller;
-		#address-cells = <0>;
-		#interrupt-cells = <2>;
-	};
-};
-
 	status = "okay";
 			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
 			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
@@ -239,7 +245,19 @@
 
 &gpucc {
 	qcom,qmp = <&aoss_qmp>;
-				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
-				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
-					  "chg-state-change", "usbin-src-change";
-	qcom,disable-key-s2-reset;
+};
+
+&slpi_smp2p {
+	wakeup-source;
+
+	slpi_sleepstate_out: sleepstate-out {
+		qcom,entry-name = "sleepstate";
+		#qcom,smem-state-cells = <1>;
+	};
+
+	slpi_sleepstate_in: sleepstate-in {
+		qcom,entry-name = "sleepstate_see";
+		interrupt-controller;
+		#address-cells = <0>;
+		#interrupt-cells = <2>;
+	};

@@ -679,6 +679,7 @@ static int camss_camx_release(struct file *file)
 	camss_camx_icp_release(camx);
 	camss_camx_flash_release(camx);
 	camss_camx_ois_release(camx);
+	camss_camx_eeproms_release(camx);
 	camss_camx_sensors_release(camx);
 	camss_camx_csiphy_release_all(camx);
 	xa_for_each(&ctx->handles, slot, entry)
