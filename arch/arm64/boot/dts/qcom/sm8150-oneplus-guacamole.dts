@@ -575,7 +575,7 @@
 				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
 				clock-lanes = <0>;
 				data-lanes = <1 2 3 4>;
-				link-frequencies = /bits/ 64 <659200000>;
+				link-frequencies = /bits/ 64 <360960000 659200000>;
 				remote-endpoint = <&csiphy3_ep>;
 			};
 		};

@@ -18,6 +18,7 @@
 #include <linux/unaligned.h>
 
 #include <media/i2c/imx481.h>
+#include <media/mipi-csi2.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-fwnode.h>
@@ -41,6 +42,7 @@
 #define IMX481_GAIN_MAX		960
 
 #define IMX481_GUACAMOLE_FW	"sony/imx481-guacamole.bin"
+#define IMX481_GUACAMOLE_MODES	"sony/imx481-guacamole-modes.bin"
 #define IMX481_INIT_BYTES	(205 * CAMX_SENSOR_FW_BYTE_WRITE_SIZE)
 #define IMX481_MODE_BYTES	(147 * CAMX_SENSOR_FW_BYTE_WRITE_SIZE)
 #define IMX481_GUACAMOLE_FW_SIZE	(IMX481_INIT_BYTES + IMX481_MODE_BYTES)
@@ -57,22 +59,68 @@ struct imx481_config {
 	int vana_max_uv;
 	int vdig_uv;
 	int vdig_load_ua;
-	s64 link_freq;
-	unsigned int pixel_rate;
-	unsigned int vts;
-	unsigned int vts_min;
+	const struct camx_sensor_mode *modes;
+	unsigned int num_modes;
+	const s64 *link_freqs;
 	u32 raw_code;
 	const char *firmware_name;
+};
+
+static const s64 imx481_hotdog_link_freqs[] = { 654075000 };
+static const s64 imx481_guacamole_link_freqs[] = { 659200000, 360960000 };
+
+static const struct camx_sensor_mode imx481_hotdog_mode = {
+	.width = IMX481_WIDTH,
+	.height = IMX481_HEIGHT,
+	.hts = IMX481_HTS,
+	.vts = 3550,
+	.vts_min = 3535,
+	.pixel_rate = 523260000,
+	.crop = { 0, 0, IMX481_WIDTH, IMX481_HEIGHT },
+};
+
+static const struct camx_sensor_mode imx481_guacamole_modes[] = {
+	{
+		.width = IMX481_WIDTH,
+		.height = IMX481_HEIGHT,
+		.hts = IMX481_HTS,
+		.vts = 3566,
+		.vts_min = 3566,
+		.pixel_rate = 550400000,
+		.crop = { 0, 0, IMX481_WIDTH, IMX481_HEIGHT },
+		.digest = {
+			0x9a, 0xe1, 0x29, 0xae, 0xeb, 0xe5, 0x48, 0xfb,
+			0x35, 0x59, 0xf6, 0x29, 0xf2, 0x16, 0x5a, 0xe9,
+			0x58, 0x72, 0xb7, 0x62, 0x2f, 0x39, 0x31, 0x36,
+			0xca, 0xfc, 0x0d, 0x5d, 0x67, 0x72, 0x02, 0x0c,
+		},
+	},
+	{
+		.width = 3456,
+		.height = 2592,
+		.hts = IMX481_HTS,
+		.vts = 2654,
+		.vts_min = 2654,
+		.pixel_rate = 409600000,
+		.crop = { 600, 452, 3456, 2592 },
+		.link_freq_index = 1,
+		.size = IMX481_MODE_BYTES,
+		.digest = {
+			0x07, 0x08, 0x9d, 0xdb, 0x79, 0xdf, 0xd7, 0x5d,
+			0xc7, 0x89, 0x4d, 0x66, 0x4f, 0xa6, 0x11, 0x11,
+			0xcb, 0x96, 0x58, 0x6f, 0xa7, 0xe3, 0x33, 0xd8,
+			0x2a, 0x55, 0xcd, 0x2c, 0x11, 0x9e, 0x0f, 0x2a,
+		},
+	},
 };
 
 static const struct imx481_config imx481_hotdog_config = {
 	.vana_min_uv = 3300000,
 	.vana_max_uv = 3320000,
 	.vdig_load_ua = 1100000,
-	.link_freq = 654075000,
-	.pixel_rate = 523260000,
-	.vts = 3550,
-	.vts_min = 3535,
+	.modes = &imx481_hotdog_mode,
+	.num_modes = 1,
+	.link_freqs = imx481_hotdog_link_freqs,
 	.raw_code = MEDIA_BUS_FMT_SRGGB10_1X10,
 };
 
@@ -81,10 +129,9 @@ static const struct imx481_config imx481_guacamole_config = {
 	.vana_max_uv = 3300000,
 	.vdig_uv = 1056000,
 	.vdig_load_ua = 1050000,
-	.link_freq = 659200000,
-	.pixel_rate = 550400000,
-	.vts = 3566,
-	.vts_min = 3566,
+	.modes = imx481_guacamole_modes,
+	.num_modes = ARRAY_SIZE(imx481_guacamole_modes),
+	.link_freqs = imx481_guacamole_link_freqs,
 	.raw_code = MEDIA_BUS_FMT_SBGGR10_1X10,
 	.firmware_name = IMX481_GUACAMOLE_FW,
 };
@@ -93,6 +140,7 @@ struct imx481 {
 	struct device *dev;
 	struct regmap *regmap;
 	const struct imx481_config *config;
+	const struct camx_sensor_mode *mode;
 	struct clk *xclk;
 	struct regulator *vana;
 	struct regulator *vdig;
@@ -103,10 +151,14 @@ struct imx481 {
 	struct media_pad pad;
 	struct v4l2_mbus_config_mipi_csi2 bus;
 	struct v4l2_ctrl_handler ctrls;
+	struct v4l2_ctrl *link_freq;
+	struct v4l2_ctrl *pixel_rate;
+	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *gain;
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	const struct camx_sensor_mode *camx_mode;
 	enum camx_sensor_state camx_state;
 	u8 camx_stream_commands;
 #endif
@@ -418,7 +470,7 @@ static inline struct imx481 *to_imx481(struct v4l2_subdev *sd)
 
 static int imx481_update_timing(struct imx481 *sensor)
 {
-	unsigned int frame_length = IMX481_HEIGHT + sensor->vblank->val;
+	unsigned int frame_length = sensor->mode->height + sensor->vblank->val;
 	int ret = 0, release;
 
 	cci_write(sensor->regmap, IMX481_REG_GROUP_HOLD, 1, &ret);
@@ -433,9 +485,9 @@ static int imx481_update_timing(struct imx481 *sensor)
 static int imx481_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct imx481 *sensor = container_of(ctrl->handler, struct imx481, ctrls);
-	unsigned int exposure_max = IMX481_HEIGHT + sensor->vblank->val -
+	unsigned int exposure_max = sensor->mode->height + sensor->vblank->val -
 				    IMX481_EXPOSURE_MARGIN;
-	unsigned int exposure_default = sensor->config->vts - IMX481_EXPOSURE_MARGIN;
+	unsigned int exposure_default = sensor->mode->vts - IMX481_EXPOSURE_MARGIN;
 	int ret;
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
@@ -466,10 +518,11 @@ static const struct v4l2_ctrl_ops imx481_ctrl_ops = {
 static int imx481_init_ctrls(struct imx481 *sensor)
 {
 	const struct imx481_config *cfg = sensor->config;
-	unsigned int exposure_default = cfg->vts - IMX481_EXPOSURE_MARGIN;
 	struct v4l2_ctrl_handler *ctrls = &sensor->ctrls;
 	struct v4l2_fwnode_device_properties props;
-	struct v4l2_ctrl *ctrl;
+	const struct camx_sensor_mode *mode = sensor->mode;
+	unsigned int exposure_default = mode->vts - IMX481_EXPOSURE_MARGIN;
+	s64 hblank = mode->hts - mode->width;
 	int ret;
 
 	ret = v4l2_fwnode_device_parse(sensor->dev, &props);
@@ -481,21 +534,22 @@ static int imx481_init_ctrls(struct imx481 *sensor)
 		return ret;
 
 	v4l2_ctrl_new_fwnode_properties(ctrls, NULL, &props);
-	ctrl = v4l2_ctrl_new_int_menu(ctrls, NULL, V4L2_CID_LINK_FREQ, 0, 0,
-				      &cfg->link_freq);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	v4l2_ctrl_new_std(ctrls, NULL, V4L2_CID_PIXEL_RATE, cfg->pixel_rate,
-			  cfg->pixel_rate, 1, cfg->pixel_rate);
-	ctrl = v4l2_ctrl_new_std(ctrls, NULL, V4L2_CID_HBLANK,
-				 IMX481_HTS - IMX481_WIDTH, IMX481_HTS - IMX481_WIDTH,
-				 1, IMX481_HTS - IMX481_WIDTH);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	sensor->link_freq = v4l2_ctrl_new_int_menu(ctrls, NULL, V4L2_CID_LINK_FREQ,
+						 cfg->num_modes - 1, mode->link_freq_index,
+						 cfg->link_freqs);
+	if (sensor->link_freq)
+		sensor->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	sensor->pixel_rate = v4l2_ctrl_new_std(ctrls, NULL, V4L2_CID_PIXEL_RATE,
+					      mode->pixel_rate, mode->pixel_rate, 1,
+					      mode->pixel_rate);
+	sensor->hblank = v4l2_ctrl_new_std(ctrls, NULL, V4L2_CID_HBLANK,
+					   hblank, hblank, 1, hblank);
+	if (sensor->hblank)
+		sensor->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 	sensor->vblank = v4l2_ctrl_new_std(ctrls, &imx481_ctrl_ops, V4L2_CID_VBLANK,
-					   cfg->vts_min - IMX481_HEIGHT,
-					   IMX481_VTS_MAX - IMX481_HEIGHT, 1,
-					   cfg->vts - IMX481_HEIGHT);
+					   mode->vts_min - mode->height,
+					   IMX481_VTS_MAX - mode->height, 1,
+					   mode->vts - mode->height);
 	sensor->exposure = v4l2_ctrl_new_std(ctrls, &imx481_ctrl_ops, V4L2_CID_EXPOSURE,
 					     1, exposure_default, 1, exposure_default);
 	sensor->gain = v4l2_ctrl_new_std(ctrls, &imx481_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
@@ -626,7 +680,9 @@ static int imx481_enable_streams(struct v4l2_subdev *sd,
 				 u32 pad, u64 streams_mask)
 {
 	struct imx481 *sensor = to_imx481(sd);
+	const struct camx_sensor_mode *mode = sensor->mode;
 	const struct firmware *fw __free(firmware) = NULL;
+	const struct firmware *mode_fw __free(firmware) = NULL;
 	int ret;
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
@@ -640,12 +696,23 @@ static int imx481_enable_streams(struct v4l2_subdev *sd,
 			return ret;
 	}
 
+	if (mode->size) {
+		ret = camx_sensor_request_mode(sensor->dev, IMX481_GUACAMOLE_MODES, mode, &mode_fw);
+		if (ret)
+			return ret;
+	}
+
 	ret = pm_runtime_resume_and_get(sensor->dev);
 	if (ret)
 		return ret;
 
 	if (fw) {
-		ret = camx_sensor_write_byte_settings(sensor->regmap, fw->data, fw->size);
+		ret = camx_sensor_write_byte_settings(sensor->regmap, fw->data,
+						     mode_fw ? IMX481_INIT_BYTES : fw->size);
+		if (!ret && mode_fw)
+			ret = camx_sensor_write_byte_settings(sensor->regmap,
+							     mode_fw->data + mode->offset,
+							     mode->size);
 	} else {
 		cci_multi_reg_write(sensor->regmap, imx481_init_regs,
 				    ARRAY_SIZE(imx481_init_regs), &ret);
@@ -690,20 +757,107 @@ static int imx481_enum_mbus_code(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static const struct camx_sensor_mode *imx481_active_mode(struct imx481 *sensor)
+{
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	const struct camx_sensor_mode *mode = READ_ONCE(sensor->camx_mode);
+
+	if (mode)
+		return mode;
+#endif
+
+	return READ_ONCE(sensor->mode);
+}
+
 static int imx481_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_frame_size_enum *size)
 {
 	struct imx481 *sensor = to_imx481(sd);
+	const struct camx_sensor_mode *mode;
 
-	if (size->index || size->code != sensor->config->raw_code)
+	if (size->index >= sensor->config->num_modes || size->code != sensor->config->raw_code)
 		return -EINVAL;
 
-	size->min_width = IMX481_WIDTH;
-	size->max_width = IMX481_WIDTH;
-	size->min_height = IMX481_HEIGHT;
-	size->max_height = IMX481_HEIGHT;
+	mode = &sensor->config->modes[size->index];
+	size->min_width = size->max_width = mode->width;
+	size->min_height = size->max_height = mode->height;
+	return 0;
+}
 
+static int imx481_enum_frame_interval(struct v4l2_subdev *sd,
+				      struct v4l2_subdev_state *state,
+				      struct v4l2_subdev_frame_interval_enum *fie)
+{
+	const struct imx481_config *cfg = to_imx481(sd)->config;
+
+	if (fie->code != cfg->raw_code)
+		return -EINVAL;
+
+	return camx_sensor_enum_intervals(cfg->modes, cfg->num_modes, fie);
+}
+
+static int imx481_get_frame_interval(struct v4l2_subdev *sd,
+				     struct v4l2_subdev_state *state,
+				     struct v4l2_subdev_frame_interval *fi)
+{
+	struct imx481 *sensor = to_imx481(sd);
+
+	if (fi->which == V4L2_SUBDEV_FORMAT_TRY)
+		return v4l2_subdev_get_frame_interval(sd, state, fi);
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (sensor->camx_mode)
+		return v4l2_subdev_get_frame_interval(sd, state, fi);
+#endif
+
+	fi->interval = camx_sensor_mode_interval(sensor->mode,
+						sensor->mode->height + sensor->vblank->val);
+	return 0;
+}
+
+static void imx481_set_mode(struct imx481 *sensor, const struct camx_sensor_mode *mode)
+{
+	s64 hblank = mode->hts - mode->width;
+	s64 vblank = mode->vts - mode->height;
+	s64 exposure = mode->vts - IMX481_EXPOSURE_MARGIN;
+
+	if (sensor->mode == mode)
+		return;
+
+	WRITE_ONCE(sensor->mode, mode);
+	__v4l2_ctrl_s_ctrl(sensor->link_freq, mode->link_freq_index);
+	__v4l2_ctrl_modify_range(sensor->pixel_rate, mode->pixel_rate, mode->pixel_rate, 1,
+				 mode->pixel_rate);
+	__v4l2_ctrl_modify_range(sensor->hblank, hblank, hblank, 1, hblank);
+	__v4l2_ctrl_modify_range(sensor->vblank, mode->vts_min - mode->height,
+				 IMX481_VTS_MAX - mode->height, 1, vblank);
+	__v4l2_ctrl_s_ctrl(sensor->vblank, vblank);
+	__v4l2_ctrl_modify_range(sensor->exposure, 1, exposure, 1, exposure);
+}
+
+static int imx481_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
+			      struct v4l2_subdev_format *fmt)
+{
+	struct imx481 *sensor = to_imx481(sd);
+	const struct imx481_config *cfg = sensor->config;
+	const struct camx_sensor_mode *mode;
+
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+		if (sensor->camx_state != CAMX_SENSOR_IDLE)
+			return -EBUSY;
+#endif
+		if (v4l2_subdev_is_streaming(sd))
+			return -EBUSY;
+	}
+
+	mode = v4l2_find_nearest_size(cfg->modes, cfg->num_modes, width, height,
+				     fmt->format.width, fmt->format.height);
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE)
+		imx481_set_mode(sensor, mode);
+	camx_sensor_set_pad_mode(state, mode, cfg->raw_code);
+	fmt->format = *v4l2_subdev_state_get_format(state, fmt->pad);
 	return 0;
 }
 
@@ -712,24 +866,59 @@ static int imx481_get_selection(struct v4l2_subdev *sd,
 				struct v4l2_subdev_selection *sel)
 {
 	switch (sel->target) {
+	case V4L2_SEL_TGT_CROP:
+		sel->r = *v4l2_subdev_state_get_crop(state, sel->pad);
+		return 0;
 	case V4L2_SEL_TGT_NATIVE_SIZE:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
 	case V4L2_SEL_TGT_CROP_DEFAULT:
-	case V4L2_SEL_TGT_CROP:
-		sel->r = (struct v4l2_rect) { .width = IMX481_WIDTH, .height = IMX481_HEIGHT };
+		sel->r = imx481_hotdog_mode.crop;
 		return 0;
 	default:
 		return -EINVAL;
 	}
 }
 
+static int imx481_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				 struct v4l2_mbus_frame_desc *fd)
+{
+	struct imx481 *sensor = to_imx481(sd);
+	const struct camx_sensor_mode *mode;
+
+	if (pad)
+		return -EINVAL;
+
+	guard(mutex)(sd->state_lock);
+	mode = imx481_active_mode(sensor);
+	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	fd->num_entries = 1;
+	fd->entry[0] = (struct v4l2_mbus_frame_desc_entry) {
+		.pixelcode = sensor->config->raw_code,
+		.bus.csi2.dt = MIPI_CSI2_DT_RAW10,
+	};
+	if (sensor->config == &imx481_guacamole_config) {
+		fd->entry[fd->num_entries++] = (struct v4l2_mbus_frame_desc_entry) {
+			.flags = V4L2_MBUS_FRAME_DESC_FL_BLOB | V4L2_MBUS_FRAME_DESC_FL_LEN_MAX,
+			.stream = 1,
+			.length = mode->width * 10 / 8,
+			.bus.csi2.dt = 0x36,
+		};
+	}
+
+	return 0;
+}
+
 static int imx481_get_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
 				  struct v4l2_mbus_config *config)
 {
 	struct imx481 *sensor = to_imx481(sd);
+	const struct camx_sensor_mode *mode = imx481_active_mode(sensor);
+
+	if (pad)
+		return -EINVAL;
 
 	config->type = V4L2_MBUS_CSI2_DPHY;
-	config->link_freq = sensor->config->link_freq;
+	config->link_freq = sensor->config->link_freqs[mode->link_freq_index];
 	config->bus.mipi_csi2 = sensor->bus;
 
 	return 0;
@@ -739,16 +928,8 @@ static int imx481_init_state(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_state *state)
 {
 	struct imx481 *sensor = to_imx481(sd);
-	struct v4l2_mbus_framefmt *format = v4l2_subdev_state_get_format(state, 0);
 
-	*format = (struct v4l2_mbus_framefmt) {
-		.width = IMX481_WIDTH,
-		.height = IMX481_HEIGHT,
-		.code = sensor->config->raw_code,
-		.field = V4L2_FIELD_NONE,
-		.colorspace = V4L2_COLORSPACE_RAW,
-	};
-
+	camx_sensor_set_pad_mode(state, sensor->config->modes, sensor->config->raw_code);
 	return 0;
 }
 
@@ -759,8 +940,11 @@ static const struct v4l2_subdev_video_ops imx481_video_ops = {
 static const struct v4l2_subdev_pad_ops imx481_pad_ops = {
 	.enum_mbus_code = imx481_enum_mbus_code,
 	.enum_frame_size = imx481_enum_frame_size,
+	.enum_frame_interval = imx481_enum_frame_interval,
+	.get_frame_interval = imx481_get_frame_interval,
 	.get_fmt = v4l2_subdev_get_fmt,
-	.set_fmt = v4l2_subdev_get_fmt,
+	.set_fmt = imx481_set_format,
+	.get_frame_desc = imx481_get_frame_desc,
 	.get_selection = imx481_get_selection,
 	.get_mbus_config = imx481_get_mbus_config,
 	.enable_streams = imx481_enable_streams,
@@ -780,6 +964,7 @@ static int imx481_parse_endpoint(struct imx481 *sensor)
 {
 	struct v4l2_fwnode_endpoint ep = { .bus_type = V4L2_MBUS_CSI2_DPHY };
 	struct fwnode_handle *fwnode;
+	unsigned long link_freqs;
 	int ret;
 
 	fwnode = fwnode_graph_get_next_endpoint(dev_fwnode(sensor->dev), NULL);
@@ -790,11 +975,18 @@ static int imx481_parse_endpoint(struct imx481 *sensor)
 	if (ret)
 		return ret;
 
-	if (ep.bus.mipi_csi2.num_data_lanes != IMX481_DATA_LANES ||
-	    ep.nr_of_link_frequencies != 1 || ep.link_frequencies[0] != sensor->config->link_freq)
+	if (ep.bus.mipi_csi2.num_data_lanes != IMX481_DATA_LANES) {
 		ret = -EINVAL;
-	else
+		goto free_endpoint;
+	}
+
+	ret = v4l2_link_freq_to_bitmap(sensor->dev, ep.link_frequencies, ep.nr_of_link_frequencies,
+				       sensor->config->link_freqs, sensor->config->num_modes,
+				       &link_freqs);
+	if (!ret)
 		sensor->bus = ep.bus.mipi_csi2;
+
+free_endpoint:
 	v4l2_fwnode_endpoint_free(&ep);
 
 	return ret;
@@ -857,10 +1049,15 @@ int imx481_camx_acquire(struct v4l2_subdev *sd)
 		return -EBUSY;
 
 	ret = pm_runtime_resume_and_get(sd->dev);
-	if (!ret)
-		sensor->camx_state = CAMX_SENSOR_LEASED;
+	if (ret)
+		return ret;
 
-	return ret;
+	WRITE_ONCE(sensor->camx_mode, imx481_guacamole_modes);
+	camx_sensor_set_pad_mode(v4l2_subdev_get_locked_active_state(sd), sensor->camx_mode,
+				 sensor->config->raw_code);
+	sensor->camx_state = CAMX_SENSOR_LEASED;
+
+	return 0;
 }
 
 void imx481_camx_release(struct v4l2_subdev *sd)
@@ -876,6 +1073,9 @@ void imx481_camx_release(struct v4l2_subdev *sd)
 	}
 	sensor->camx_state = CAMX_SENSOR_IDLE;
 	sensor->camx_stream_commands = 0;
+	WRITE_ONCE(sensor->camx_mode, NULL);
+	camx_sensor_set_pad_mode(v4l2_subdev_get_locked_active_state(sd), sensor->mode,
+				 sensor->config->raw_code);
 	pm_runtime_put_sync_suspend(sd->dev);
 }
 
@@ -892,6 +1092,9 @@ int imx481_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 {
 	struct imx481 *sensor = to_imx481(sd);
 	const struct firmware *fw __free(firmware) = NULL;
+	const struct camx_sensor_mode *mode;
+	const u8 *data;
+	size_t size;
 	int ret;
 
 	guard(mutex)(sd->state_lock);
@@ -909,12 +1112,43 @@ int imx481_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 	if (config == CAMX_SENSOR_CONFIG_MODE && sensor->camx_state < CAMX_SENSOR_INITIALIZED)
 		return -EINVAL;
 
-	ret = imx481_get_firmware(sensor, &fw);
+	if (config == CAMX_SENSOR_CONFIG_INIT) {
+		ret = imx481_get_firmware(sensor, &fw);
+		if (ret)
+			return ret;
+		return camx_sensor_configure_bytes(sensor->regmap, fw, IMX481_INIT_BYTES,
+						  config, digest, &sensor->camx_state);
+	}
+
+	mode = camx_sensor_match_mode(imx481_guacamole_modes, ARRAY_SIZE(imx481_guacamole_modes),
+				      digest);
+	if (!mode)
+		return -EOPNOTSUPP;
+
+	if (mode->size) {
+		ret = camx_sensor_request_mode(sensor->dev, IMX481_GUACAMOLE_MODES, mode, &fw);
+		if (ret)
+			return ret;
+		data = fw->data + mode->offset;
+		size = mode->size;
+	} else {
+		ret = imx481_get_firmware(sensor, &fw);
+		if (ret)
+			return ret;
+		data = fw->data + IMX481_INIT_BYTES;
+		size = IMX481_MODE_BYTES;
+	}
+
+	sensor->camx_state = CAMX_SENSOR_INITIALIZED;
+	ret = camx_sensor_write_byte_settings(sensor->regmap, data, size);
 	if (ret)
 		return ret;
 
-	return camx_sensor_configure_bytes(sensor->regmap, fw, IMX481_INIT_BYTES,
-					  config, digest, &sensor->camx_state);
+	WRITE_ONCE(sensor->camx_mode, mode);
+	camx_sensor_set_pad_mode(v4l2_subdev_get_locked_active_state(sd), mode,
+				 sensor->config->raw_code);
+	sensor->camx_state = CAMX_SENSOR_CONFIGURED;
+	return 0;
 }
 
 int imx481_camx_apply(struct v4l2_subdev *sd, const struct camx_sensor_update *update)
@@ -948,6 +1182,7 @@ static int imx481_probe(struct i2c_client *client)
 	sensor->config = device_get_match_data(dev);
 	if (!sensor->config)
 		return -ENODEV;
+	sensor->mode = sensor->config->modes;
 
 	ret = imx481_parse_endpoint(sensor);
 	if (ret)
@@ -1040,4 +1275,5 @@ module_i2c_driver(imx481_driver);
 MODULE_AUTHOR("Robin Snyders <robin@snyders.xyz>");
 MODULE_DESCRIPTION("Sony IMX481 sensor driver");
 MODULE_FIRMWARE(IMX481_GUACAMOLE_FW);
+MODULE_FIRMWARE(IMX481_GUACAMOLE_MODES);
 MODULE_LICENSE("GPL");

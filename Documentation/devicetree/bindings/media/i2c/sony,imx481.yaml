@@ -27,8 +27,9 @@ allOf:
             endpoint:
               properties:
                 link-frequencies:
+                  maxItems: 2
                   items:
-                    - const: 659200000
+                    enum: [360960000, 659200000]
       required:
         - power-domains
     else:
@@ -111,7 +112,7 @@ properties:
               maximum: 4
 
           link-frequencies:
-            maxItems: 1
+            maxItems: 2
 
         required:
           - data-lanes
