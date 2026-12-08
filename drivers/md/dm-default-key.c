@@ -27,7 +27,7 @@ static const struct dm_default_key_cipher {
 };
 
 /**
- * struct dm_default_c - private data of a default-key target
+ * struct default_key_c - private data of a default-key target
  * @dev: the underlying device
  * @start: starting sector of the range of @dev which this target actually maps.
  *	   For this purpose a "sector" is 512 bytes.
@@ -37,7 +37,9 @@ static const struct dm_default_key_cipher {
  * @sector_size: crypto sector size in bytes (usually 4096)
  * @sector_bits: log2(sector_size)
  * @key: the encryption key to use
+ * @key_type: raw or hardware-wrapped encryption key type
  * @max_dun: the maximum DUN that may be used (computed from other params)
+ * @legacy_set_dun: use one-based, target-relative DUNs
  */
 struct default_key_c {
 	struct dm_dev *dev;
@@ -49,6 +51,7 @@ struct default_key_c {
 	struct blk_crypto_key key;
 	enum blk_crypto_key_type key_type;
 	u64 max_dun;
+	bool legacy_set_dun;
 };
 
 static const struct dm_default_key_cipher *
@@ -140,17 +143,43 @@ static int default_key_ctr_optional(struct dm_target *ti,
  * This syntax matches dm-crypt's, but lots of unneeded functionality has been
  * removed.  Also, dm-default-key requires that the "iv_large_sectors" option be
  * given whenever a non-default sector size is used.
+ *
+ * Qualcomm's legacy format for raw UFS metadata encryption is:
+ * AES-256-XTS <key> <dev_path> <start> [1 set_dun]
  */
 static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 {
 	struct default_key_c *dkc;
 	const struct dm_default_key_cipher *cipher;
-	u8 key_bytes[BLK_CRYPTO_MAX_ANY_KEY_SIZE];
+	union {
+		u8 bytes[BLK_CRYPTO_MAX_ANY_KEY_SIZE];
+		u32 words[BLK_CRYPTO_MAX_ANY_KEY_SIZE / sizeof(u32)];
+	} key;
+	char *legacy_argv[5];
+	bool legacy = argc && !strcmp(argv[0], "AES-256-XTS");
+	bool legacy_set_dun = false;
 	unsigned int key_size;
 	unsigned int dun_bytes;
 	unsigned long long tmpll;
 	char dummy;
 	int err;
+
+	if (legacy) {
+		if (argc == 6 && !strcmp(argv[4], "1") &&
+		    !strcmp(argv[5], "set_dun")) {
+			legacy_set_dun = true;
+		} else if (argc != 4) {
+			ti->error = "Invalid legacy default-key arguments";
+			return -EINVAL;
+		}
+		legacy_argv[0] = "aes-xts-plain64";
+		legacy_argv[1] = argv[1];
+		legacy_argv[2] = "0";
+		legacy_argv[3] = argv[2];
+		legacy_argv[4] = argv[3];
+		argv = legacy_argv;
+		argc = ARRAY_SIZE(legacy_argv);
+	}
 
 	if (argc < 5) {
 		ti->error = "Not enough arguments";
@@ -164,6 +193,7 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	}
 	ti->private = dkc;
 	dkc->key_type = BLK_CRYPTO_KEY_TYPE_RAW;
+	dkc->legacy_set_dun = legacy_set_dun;
 
 	/* <cipher> */
 	dkc->cipher_string = kstrdup(argv[0], GFP_KERNEL);
@@ -187,7 +217,7 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		goto bad;
 	}
 	key_size /= 2;
-	if (hex2bin(key_bytes, argv[1], key_size) != 0) {
+	if (hex2bin(key.bytes, argv[1], key_size) != 0) {
 		ti->error = "Malformed key string";
 		err = -EINVAL;
 		goto bad;
@@ -235,7 +265,29 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 
 	/* optional arguments */
 	dkc->sector_size = SECTOR_SIZE;
-	if (argc > 5) {
+	if (legacy) {
+		if (key_size != cipher->key_size) {
+			ti->error = "Invalid legacy key size";
+			err = -EINVAL;
+			goto bad;
+		}
+
+		/*
+		 * Preserve the on-disk key byte order established by legacy
+		 * Qualcomm dm-default-key before programming UFS ICE.
+		 */
+		for (unsigned int i = 0; i < key_size / sizeof(u32); i++)
+			cpu_to_be32s(&key.words[i]);
+
+		/*
+		 * Legacy UFS DUN includes the physical partition offset unless
+		 * userspace explicitly requested sector-relative DUNs (set_dun).
+		 */
+		if (!legacy_set_dun)
+			dkc->iv_offset = get_start_sect(dkc->dev->bdev);
+		dkc->sector_size = 4096;
+		ti->num_discard_bios = 1;
+	} else if (argc > 5) {
 		err = default_key_ctr_optional(ti, argc - 5, &argv[5]);
 		if (err)
 			goto bad;
@@ -249,9 +301,11 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 
 	dkc->max_dun = (dkc->iv_offset + ti->len - 1) >>
 		       (dkc->sector_bits - SECTOR_SHIFT);
+	if (dkc->legacy_set_dun)
+		dkc->max_dun++;
 	dun_bytes = DIV_ROUND_UP(fls64(dkc->max_dun), 8);
 
-	err = blk_crypto_init_key(&dkc->key, key_bytes, key_size,
+	err = blk_crypto_init_key(&dkc->key, key.bytes, key_size,
 				  dkc->key_type, cipher->mode_num,
 				  dun_bytes, dkc->sector_size,
 				  BLK_CRYPTO_CFG_ALLOW_HW);
@@ -274,13 +328,14 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 bad:
 	default_key_dtr(ti);
 out:
-	memzero_explicit(key_bytes, sizeof(key_bytes));
+	memzero_explicit(&key, sizeof(key));
 	return err;
 }
 
 static int default_key_map(struct dm_target *ti, struct bio *bio)
 {
 	const struct default_key_c *dkc = ti->private;
+	struct bio_crypt_ctx *bc = bio_crypt_ctx(bio);
 	sector_t sector_in_target;
 	u64 dun[BLK_CRYPTO_DUN_ARRAY_SIZE] = { 0 };
 
@@ -298,18 +353,14 @@ static int default_key_map(struct dm_target *ti, struct bio *bio)
 	bio->bi_iter.bi_sector = dkc->start + sector_in_target;
 
 	/*
-	 * If the bio should skip dm-default-key (i.e. if it's for an encrypted
-	 * file's contents), or if it doesn't have any data (e.g. if it's a
-	 * DISCARD request), there's nothing more to do.
+	 * Legacy set_dun also handles encrypted file contents to adjust
+	 * their DUNs or add the default key when there is no inline key.
 	 */
-	if (bio_should_skip_dm_default_key(bio) || !bio_has_data(bio))
+	if (!bio_has_data(bio) ||
+	    (bio_should_skip_dm_default_key(bio) && !dkc->legacy_set_dun))
 		return DM_MAPIO_REMAPPED;
 
-	/*
-	 * Else, dm-default-key needs to set this bio's encryption context.
-	 * It must not already have one.
-	 */
-	if (WARN_ON_ONCE(bio_has_crypt_ctx(bio)))
+	if (WARN_ON_ONCE(bc && !dkc->legacy_set_dun))
 		return DM_MAPIO_KILL;
 
 	/* Calculate the DUN and enforce data-unit (crypto sector) alignment. */
@@ -317,6 +368,8 @@ static int default_key_map(struct dm_target *ti, struct bio *bio)
 	if (dun[0] & ((dkc->sector_size >> SECTOR_SHIFT) - 1))
 		return DM_MAPIO_KILL;
 	dun[0] >>= dkc->sector_bits - SECTOR_SHIFT; /* crypto sectors */
+	if (dkc->legacy_set_dun)
+		dun[0]++;
 
 	/*
 	 * This check isn't necessary as we should have calculated max_dun
@@ -324,6 +377,15 @@ static int default_key_map(struct dm_target *ti, struct bio *bio)
 	 */
 	if (WARN_ON_ONCE(dun[0] > dkc->max_dun))
 		return DM_MAPIO_KILL;
+
+	if (bc) {
+		if ((bc->bc_key->crypto_cfg.flags & BLK_CRYPTO_CFG_DUN_FROM_SECTOR) &&
+		    !bc->bc_dun_override) {
+			memcpy(bc->bc_dun, dun, sizeof(bc->bc_dun));
+			bc->bc_dun_override = true;
+		}
+		return DM_MAPIO_REMAPPED;
+	}
 
 	bio_crypt_set_ctx(bio, &dkc->key, dun, GFP_NOIO);
 
@@ -359,6 +421,12 @@ static void default_key_status(struct dm_target *ti, status_type_t type,
 		break;
 
 	case STATUSTYPE_TABLE:
+		if (dkc->legacy_set_dun) {
+			DMEMIT("AES-256-XTS - %s %llu 1 set_dun", dkc->dev->name,
+			       (unsigned long long)dkc->start);
+			break;
+		}
+
 		/* Omit the key for now. */
 		DMEMIT("%s - %llu %s %llu", dkc->cipher_string, dkc->iv_offset,
 		       dkc->dev->name, (unsigned long long)dkc->start);
