@@ -385,6 +385,7 @@
 
 		orientation = <1>;
 		rotation = <90>;
+		ois-controller = <&imx586_ois>;
 
 		status = "okay";
 
@@ -398,7 +399,7 @@
 		};
 	};
 
-	ois@3e {
+	imx586_ois: ois@3e {
 		compatible = "oneplus,guacamole-lc898124ep3";
 		reg = <0x3e>;
 
