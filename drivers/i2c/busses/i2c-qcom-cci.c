@@ -12,6 +12,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/unaligned.h>
 
 #define CCI_HW_VERSION				0x0
 #define CCI_RESET_CMD				0x004
@@ -80,6 +81,9 @@
 #define CCI_I2C_READ		10
 #define CCI_I2C_WRITE_NO_STOP	11
 
+#define CCI_I2C_WRITE_CONTINUE	0xf0
+#define CCI_WRITE_CMD_WORDS	3
+#define CCI_WRITE_MAX_PAYLOAD	(CCI_WRITE_CMD_WORDS * sizeof(u32) - 1)
 #define CCI_COMBINED_MAX_PREFIX	3
 
 #define CCI_I2C_REPORT_IRQ_EN	BIT(8)
@@ -412,41 +416,45 @@ static int cci_i2c_read(struct cci *cci, u16 master,
 }
 
 static int cci_i2c_write(struct cci *cci, u16 master,
-			 u16 addr, u8 *buf, u16 len)
+			 u16 addr, const u8 *buf, u16 len)
 {
-	u8 queue = QUEUE_0;
-	u8 load[12] = { 0 };
-	int i = 0, j, ret;
+	void __iomem *load_data = cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, QUEUE_0);
 	u32 val;
+	int ret;
 
 	/*
 	 * Call validate queue to make sure queue is empty before starting.
 	 * This is to avoid overflow / underflow of queue.
 	 */
-	ret = cci_validate_queue(cci, master, queue);
+	ret = cci_validate_queue(cci, master, QUEUE_0);
 	if (ret < 0)
 		return ret;
 
 	val = CCI_I2C_SET_PARAM | (addr & 0x7f) << 4;
-	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
+	writel(val, load_data);
 
-	load[i++] = CCI_I2C_WRITE | len << 4;
+	do {
+		u8 load[CCI_WRITE_CMD_WORDS * sizeof(u32)] = {};
+		u16 count = min_t(u16, len, CCI_WRITE_MAX_PAYLOAD);
+		unsigned int i;
 
-	for (j = 0; j < len; j++)
-		load[i++] = buf[j];
+		/* Keep the bus active between packets of a single message. */
+		load[0] = CCI_I2C_WRITE |
+			  (len > count ? CCI_I2C_WRITE_CONTINUE : count << 4);
 
-	for (j = 0; j < i; j += 4) {
-		val = load[j];
-		val |= load[j + 1] << 8;
-		val |= load[j + 2] << 16;
-		val |= load[j + 3] << 24;
-		writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
-	}
+		for (i = 0; i < count; i++)
+			load[i + 1] = *buf++;
+
+		for (i = 0; i <= count; i += sizeof(u32))
+			writel(get_unaligned_le32(load + i), load_data);
+
+		len -= count;
+	} while (len);
 
 	val = CCI_I2C_REPORT | CCI_I2C_REPORT_IRQ_EN;
-	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
+	writel(val, load_data);
 
-	return cci_run_queue(cci, master, queue, true);
+	return cci_run_queue(cci, master, QUEUE_0, true);
 }
 
 static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
@@ -579,6 +587,11 @@ static int cci_probe(struct platform_device *pdev)
 		cci->quirks.flags |= I2C_AQ_COMB_WRITE_THEN_READ | I2C_AQ_NO_ZERO_LEN;
 		cci->quirks.max_comb_1st_msg_len = CCI_COMBINED_MAX_PREFIX;
 		cci->quirks.max_comb_2nd_msg_len = cci->quirks.max_read_len;
+
+		/* Reserve one word each for SET_PARAM and REPORT. */
+		cci->quirks.max_write_len =
+			((cci->data->queue_size[QUEUE_0] - 2) /
+			 CCI_WRITE_CMD_WORDS) * CCI_WRITE_MAX_PAYLOAD;
 	}
 
 	init_completion(&cci->reset_complete);
@@ -780,7 +793,7 @@ static const struct cci_data cci_v2_data = {
 	.num_masters = 2,
 	.queue_size = { 64, 16 },
 	.quirks = {
-		.max_write_len = 11,
+		.max_write_len = CCI_WRITE_MAX_PAYLOAD,
 		.max_read_len = 12,
 	},
 	.params[I2C_MODE_STANDARD] = {
@@ -825,7 +838,7 @@ static const struct cci_data cci_msm8953_data = {
 	.num_masters = 2,
 	.queue_size = { 64, 16 },
 	.quirks = {
-		.max_write_len = 11,
+		.max_write_len = CCI_WRITE_MAX_PAYLOAD,
 		.max_read_len = 12,
 	},
 	.params[I2C_MODE_STANDARD] = {
