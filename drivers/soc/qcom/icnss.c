@@ -36,6 +36,8 @@
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/soc/qcom/qmi.h>
+#include <linux/soc/qcom/smem.h>
+#include <linux/soc/qcom/socinfo.h>
 #include <linux/sysfs.h>
 #include <soc/qcom/memory_dump.h>
 #include <soc/qcom/icnss.h>
@@ -43,7 +45,6 @@
 #include <soc/qcom/subsystem_restart.h>
 #include <soc/qcom/service-locator.h>
 #include <soc/qcom/service-notifier.h>
-#include <soc/qcom/socinfo.h>
 #include <soc/qcom/ramdump.h>
 #include "icnss_private.h"
 #include "icnss_qmi.h"
@@ -2080,7 +2081,16 @@ EXPORT_SYMBOL(icnss_smmu_map);
 
 unsigned int icnss_socinfo_get_serial_number(struct device *dev)
 {
-	return socinfo_get_serial_number();
+	const struct socinfo *info;
+	size_t size;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
+	if (IS_ERR(info) || size < offsetofend(struct socinfo, serial_num))
+		return 0;
+	if (le32_to_cpu(info->fmt) < SOCINFO_VERSION(0, 10))
+		return 0;
+
+	return le32_to_cpu(info->serial_num);
 }
 EXPORT_SYMBOL(icnss_socinfo_get_serial_number);
 
