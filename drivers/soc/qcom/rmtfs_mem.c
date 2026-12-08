@@ -13,10 +13,12 @@
 #include <linux/dma-mapping.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/uio_driver.h>
 #include <linux/io.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 
 #define QCOM_RMTFS_MEM_DEV_MAX	(MINORMASK + 1)
+#define QCOM_RMTFS_MODEM_CLIENT	1
 #define NUM_MAX_VMIDS		2
 
 static dev_t qcom_rmtfs_mem_major;
@@ -25,6 +27,9 @@ struct qcom_rmtfs_mem {
 	struct device dev;
 	struct cdev cdev;
 
+#ifdef CONFIG_QCOM_RMTFS_MEM_ANDROID_UIO
+	struct uio_info uio;
+#endif
 	void *base;
 	phys_addr_t addr;
 	phys_addr_t size;
@@ -33,6 +38,58 @@ struct qcom_rmtfs_mem {
 
 	u64 perms;
 };
+
+#ifdef CONFIG_QCOM_RMTFS_MEM_ANDROID_UIO
+static int qcom_rmtfs_uio_mmap_prepare(struct uio_info *info,
+				      struct vm_area_desc *desc)
+{
+	const struct uio_mem *mem = &info->mem[0];
+
+	if (desc->pgoff || vma_desc_size(desc) > mem->size)
+		return -EINVAL;
+
+	desc->page_prot = pgprot_writecombine(desc->page_prot);
+	mmap_action_remap_full(desc, PHYS_PFN(mem->addr));
+	return 0;
+}
+
+static int qcom_rmtfs_uio_register(struct qcom_rmtfs_mem *mem, bool guard_pages)
+{
+	if (mem->client_id != QCOM_RMTFS_MODEM_CLIENT ||
+	    !of_machine_is_compatible("qcom,sm8150"))
+		return 0;
+
+	if (!guard_pages || !(mem->perms & BIT_ULL(QCOM_SCM_VMID_MSS_MSA)) ||
+	    !PAGE_ALIGNED(mem->addr) || !PAGE_ALIGNED(mem->size) ||
+	    !mem->size || upper_32_bits(mem->addr | mem->size) ||
+	    upper_32_bits(mem->addr + mem->size - 1))
+		return -EINVAL;
+
+	mem->uio.name = "rmtfs";
+	mem->uio.version = "1.0";
+	mem->uio.irq = UIO_IRQ_NONE;
+	mem->uio.mmap_prepare = qcom_rmtfs_uio_mmap_prepare;
+	mem->uio.mem[0].addr = mem->addr;
+	mem->uio.mem[0].size = mem->size;
+	mem->uio.mem[0].memtype = UIO_MEM_PHYS;
+
+	return uio_register_device(&mem->dev, &mem->uio);
+}
+
+static void qcom_rmtfs_uio_unregister(struct qcom_rmtfs_mem *mem)
+{
+	uio_unregister_device(&mem->uio);
+}
+#else
+static int qcom_rmtfs_uio_register(struct qcom_rmtfs_mem *mem, bool guard_pages)
+{
+	return 0;
+}
+
+static void qcom_rmtfs_uio_unregister(struct qcom_rmtfs_mem *mem)
+{
+}
+#endif
 
 static ssize_t qcom_rmtfs_mem_show(struct device *dev,
 			      struct device_attribute *attr,
@@ -168,6 +225,17 @@ static void qcom_rmtfs_mem_release_device(struct device *dev)
 	kfree(rmtfs_mem);
 }
 
+static void qcom_rmtfs_mem_revoke(struct qcom_rmtfs_mem *mem)
+{
+	struct qcom_scm_vmperm perm = {
+		.vmid = QCOM_SCM_VMID_HLOS,
+		.perm = QCOM_SCM_PERM_RW,
+	};
+
+	if (mem->perms & ~BIT_ULL(QCOM_SCM_VMID_HLOS))
+		qcom_scm_assign_mem(mem->addr, mem->size, &mem->perms, &perm, 1);
+}
+
 static int qcom_rmtfs_mem_probe(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node;
@@ -176,6 +244,7 @@ static int qcom_rmtfs_mem_probe(struct platform_device *pdev)
 	struct qcom_rmtfs_mem *rmtfs_mem;
 	u32 client_id;
 	u32 vmid[NUM_MAX_VMIDS];
+	bool guard_pages;
 	int num_vmids;
 	int ret, i;
 
@@ -184,6 +253,10 @@ static int qcom_rmtfs_mem_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "failed to acquire memory region\n");
 		return -EINVAL;
 	}
+
+	guard_pages = of_property_read_bool(node, "qcom,use-guard-pages");
+	if (guard_pages && rmem->size <= 2 * SZ_4K)
+		return -EINVAL;
 
 	ret = of_property_read_u32(node, "qcom,client-id", &client_id);
 	if (ret) {
@@ -204,7 +277,7 @@ static int qcom_rmtfs_mem_probe(struct platform_device *pdev)
 	 * If requested, discard the first and last 4k block in order to ensure
 	 * that the rmtfs region isn't adjacent to other protected regions.
 	 */
-	if (of_property_read_bool(node, "qcom,use-guard-pages")) {
+	if (guard_pages) {
 		rmtfs_mem->addr += SZ_4K;
 		rmtfs_mem->size -= 2 * SZ_4K;
 	}
@@ -230,12 +303,6 @@ static int qcom_rmtfs_mem_probe(struct platform_device *pdev)
 	rmtfs_mem->dev.class = &rmtfs_class;
 	rmtfs_mem->dev.devt = MKDEV(MAJOR(qcom_rmtfs_mem_major), client_id);
 
-	ret = cdev_device_add(&rmtfs_mem->cdev, &rmtfs_mem->dev);
-	if (ret) {
-		dev_err(&pdev->dev, "failed to add cdev: %d\n", ret);
-		goto put_device;
-	}
-
 	num_vmids = of_property_count_u32_elems(node, "qcom,vmid");
 	if (num_vmids == -EINVAL) {
 		/* qcom,vmid is optional */
@@ -243,7 +310,7 @@ static int qcom_rmtfs_mem_probe(struct platform_device *pdev)
 	} else if (num_vmids < 0) {
 		dev_err(&pdev->dev, "failed to count qcom,vmid elements: %d\n", num_vmids);
 		ret = num_vmids;
-		goto remove_cdev;
+		goto put_device;
 	} else if (num_vmids > NUM_MAX_VMIDS) {
 		dev_warn(&pdev->dev,
 			 "too many VMIDs (%d) specified! Only mapping first %d entries\n",
@@ -254,11 +321,11 @@ static int qcom_rmtfs_mem_probe(struct platform_device *pdev)
 	ret = of_property_read_u32_array(node, "qcom,vmid", vmid, num_vmids);
 	if (ret < 0 && ret != -EINVAL) {
 		dev_err(&pdev->dev, "failed to parse qcom,vmid\n");
-		goto remove_cdev;
+		goto put_device;
 	} else if (!ret) {
 		if (!qcom_scm_is_available()) {
 			ret = -EPROBE_DEFER;
-			goto remove_cdev;
+			goto put_device;
 		}
 
 		perms[0].vmid = QCOM_SCM_VMID_HLOS;
@@ -274,8 +341,20 @@ static int qcom_rmtfs_mem_probe(struct platform_device *pdev)
 					  &rmtfs_mem->perms, perms, num_vmids + 1);
 		if (ret < 0) {
 			dev_err(&pdev->dev, "assign memory failed\n");
-			goto remove_cdev;
+			goto put_device;
 		}
+	}
+
+	ret = cdev_device_add(&rmtfs_mem->cdev, &rmtfs_mem->dev);
+	if (ret) {
+		dev_err(&pdev->dev, "failed to add cdev: %d\n", ret);
+		goto revoke_memory;
+	}
+
+	ret = qcom_rmtfs_uio_register(rmtfs_mem, guard_pages);
+	if (ret) {
+		dev_err_probe(&pdev->dev, ret, "failed to register rmtfs UIO\n");
+		goto remove_cdev;
 	}
 
 	dev_set_drvdata(&pdev->dev, rmtfs_mem);
@@ -284,6 +363,8 @@ static int qcom_rmtfs_mem_probe(struct platform_device *pdev)
 
 remove_cdev:
 	cdev_device_del(&rmtfs_mem->cdev, &rmtfs_mem->dev);
+revoke_memory:
+	qcom_rmtfs_mem_revoke(rmtfs_mem);
 put_device:
 	put_device(&rmtfs_mem->dev);
 
@@ -293,23 +374,16 @@ put_device:
 static void qcom_rmtfs_mem_remove(struct platform_device *pdev)
 {
 	struct qcom_rmtfs_mem *rmtfs_mem = dev_get_drvdata(&pdev->dev);
-	struct qcom_scm_vmperm perm;
 
-	if (rmtfs_mem->perms) {
-		perm.vmid = QCOM_SCM_VMID_HLOS;
-		perm.perm = QCOM_SCM_PERM_RW;
-
-		qcom_scm_assign_mem(rmtfs_mem->addr, rmtfs_mem->size,
-				    &rmtfs_mem->perms, &perm, 1);
-	}
-
+	qcom_rmtfs_uio_unregister(rmtfs_mem);
 	cdev_device_del(&rmtfs_mem->cdev, &rmtfs_mem->dev);
+	qcom_rmtfs_mem_revoke(rmtfs_mem);
 	put_device(&rmtfs_mem->dev);
 }
 
 static const struct of_device_id qcom_rmtfs_mem_of_match[] = {
 	{ .compatible = "qcom,rmtfs-mem" },
-	{}
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, qcom_rmtfs_mem_of_match);
 

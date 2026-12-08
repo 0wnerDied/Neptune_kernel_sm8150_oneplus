@@ -142,6 +142,16 @@ config QCOM_RMTFS_MEM
 
 	  Say y here if you intend to boot the modem remoteproc.
 
+config QCOM_RMTFS_MEM_ANDROID_UIO
+	bool "Android UIO ABI for the SM8150 modem remote filesystem"
+	depends on QCOM_RMTFS_MEM && UIO=y && ARM64_4K_PAGES
+	help
+	  Expose the guarded modem remote filesystem region through UIO
+	  for legacy Android rmt_storage daemons on SM8150.
+
+	  The daemons discover the region by its rmtfs name and map its
+	  contents to exchange file data with the modem.
+
 config QCOM_RPM_MASTER_STATS
 	tristate "Qualcomm RPM Master stats"
 	help
