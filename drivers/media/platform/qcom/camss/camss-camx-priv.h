@@ -77,6 +77,7 @@ struct camss_camx_ife {
 	struct clk *vfe_vote;
 	struct clk *csid_vote;
 	enum camx_ife_state state;
+	bool flush_halt;
 	s32 session;
 	s32 device;
 };
@@ -184,11 +185,16 @@ struct camx_ife_output {
 	s32 fence;
 };
 
+struct camx_ife_init {
+	struct camx_ife_votes votes;
+	struct camx_ife_output output;
+	bool flush_halt;
+};
+
 int camss_camx_parse_ife_init(struct cam_crm_memory *mem,
 			      const struct cam_config_dev_cmd *cmd,
 			      const struct v4l2_pix_format_mplane *pix,
-			      struct camx_ife_votes *votes,
-			      struct camx_ife_output *output);
+			      struct camx_ife_init *init);
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_OIS)
 void camss_camx_ois_register(struct camss *camss);

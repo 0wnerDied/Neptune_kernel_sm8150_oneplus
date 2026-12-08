@@ -17,6 +17,7 @@
 #include "../cam-sync.h"
 #include "camss-camx-priv.h"
 #include "camss.h"
+#include "camss-vfe-17x.h"
 
 #define CAM_IFE_DEVICE_TYPE	(MEDIA_ENT_F_OLD_BASE + 2)
 
@@ -434,6 +435,8 @@ static int camx_ife_stop(struct camss_camx_ife *ife)
 	vfe_ret = v4l2_subdev_call(&line->subdev, video, s_stream, 0);
 	vfe_flush_buffers(video, VB2_BUF_STATE_ERROR);
 	camx_ife_drop_frame(ife);
+	if (ife->flush_halt)
+		vfe_175_raw_flush_halt(line, false);
 	camx_ife_put_clock_votes(ife);
 	v4l2_pipeline_pm_put(&video->vdev.entity);
 	ife->state = CAMX_IFE_RESERVED;
@@ -462,6 +465,8 @@ static int camx_ife_start(struct camss_camx_ife *ife)
 		frame->started = true;
 		vfe_queue_buffer_v2(video, &frame->capture);
 	}
+	if (ife->flush_halt)
+		vfe_175_raw_flush_halt(line, true);
 	ret = v4l2_subdev_call(&line->subdev, video, s_stream, 1);
 	if (ret)
 		goto flush;
@@ -477,6 +482,8 @@ static int camx_ife_start(struct camss_camx_ife *ife)
 flush:
 	vfe_flush_buffers(video, VB2_BUF_STATE_ERROR);
 	camx_ife_drop_frame(ife);
+	if (ife->flush_halt)
+		vfe_175_raw_flush_halt(line, false);
 	camx_ife_put_clock_votes(ife);
 	ife->state = CAMX_IFE_RESERVED;
 power_put:
@@ -583,8 +590,7 @@ static int camx_ife_config(struct camss_camx *camx, void __user *arg, u32 size)
 {
 	struct camss_camx_ife *ife = &camx->ife;
 	struct cam_config_dev_cmd cmd;
-	struct camx_ife_votes votes = {};
-	struct camx_ife_output output = {};
+	struct camx_ife_init init = {};
 	int ret;
 
 	if (size != sizeof(cmd))
@@ -597,18 +603,19 @@ static int camx_ife_config(struct camss_camx *camx, void __user *arg, u32 size)
 		return -EBUSY;
 
 	ret = camss_camx_parse_ife_init(camx->owner->mem, &cmd,
-					&ife->video->active_fmt.fmt.pix_mp, &votes, &output);
+					&ife->video->active_fmt.fmt.pix_mp, &init);
 	if (ret)
 		return ret;
-	ret = camx_ife_check_bandwidth(ife, &votes);
+	ret = camx_ife_check_bandwidth(ife, &init.votes);
 	if (ret)
 		return ret;
-	if (output.handle) {
-		ret = camx_ife_get_frame(ife, camx->owner->mem, &output);
+	if (init.output.handle) {
+		ret = camx_ife_get_frame(ife, camx->owner->mem, &init.output);
 		if (ret)
 			return ret;
 	}
-	ife->votes = votes;
+	ife->votes = init.votes;
+	ife->flush_halt = init.flush_halt;
 	ife->state = CAMX_IFE_CONFIGURED;
 
 	return 0;

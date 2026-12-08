@@ -13,6 +13,7 @@
 
 #include "camss.h"
 #include "camss-vfe.h"
+#include "camss-vfe-17x.h"
 
 #define VFE_GLOBAL_RESET_CMD			(0x018)
 #define		GLOBAL_RESET_CMD_CORE		BIT(0)
@@ -81,10 +82,6 @@
 
 #define VFE_VIOLATION_STATUS			(0x07c)
 
-#define VFE_CAMIF_CMD				(0x478)
-#define		CMD_CLEAR_CAMIF_STATUS		BIT(2)
-
-#define VFE_CAMIF_CFG				(0x47c)
 #define		CFG_VSYNC_SYNC_EDGE		(0)
 #define			VSYNC_ACTIVE_HIGH	(0)
 #define			VSYNC_ACTIVE_LOW	(1)
@@ -93,23 +90,13 @@
 #define			HSYNC_ACTIVE_LOW	(1)
 #define		CFG_VFE_SUBSAMPLE_ENABLE	BIT(4)
 #define		CFG_BUS_SUBSAMPLE_ENABLE	BIT(5)
-#define		CFG_VFE_OUTPUT_EN		BIT(6)
-#define		CFG_BUS_OUTPUT_EN		BIT(7)
 #define		CFG_BINNING_EN			BIT(9)
 #define		CFG_FRAME_BASED_EN		BIT(10)
-#define		CFG_RAW_CROP_EN			BIT(22)
-
-#define VFE_CAMIF_IRQ_SUBSAMPLE_PATTERN		(0x49c)
 #define VFE_CAMIF_EPOCH_IRQ			(0x4a0)
 
 #define VFE_REG_UPDATE_CMD			(0x4ac)
 #define		REG_UPDATE_CAMIF		BIT(0)
 #define		REG_UPDATE_RDI(n)		BIT(1 + (n))
-
-#define VFE_CAMIF_RAW_CROP_WIDTH			(0xce4)
-#define VFE_CAMIF_RAW_CROP_HEIGHT		(0xce8)
-#define VFE_RAW_DUMP_CFG			(0xf04)
-#define		RAW_DUMP_CAMIF			(0)
 
 #define VFE_BUS_IRQ_MASK(n)		(0x2044 + (n) * 4)
 #define VFE_BUS_IRQ_CLEAR(n)		(0x2050 + (n) * 4)
@@ -244,15 +231,25 @@ static void vfe_camif_raw_start(struct vfe_device *vfe, struct vfe_line *line)
 	}
 
 	writel_relaxed(pattern, vfe->base + VFE_CORE_CFG);
-	writel_relaxed(RAW_DUMP_CAMIF, vfe->base + VFE_RAW_DUMP_CFG);
+	writel_relaxed(VFE_RAW_DUMP_CAMIF, vfe->base + VFE_RAW_DUMP_CFG);
+	vfe_reg_set(vfe, VFE_MODULE_ZOOM_EN, VFE_ZOOM_PIXEL_RAW_DUMP_EN);
 	writel_relaxed(sink->width - 1, vfe->base + VFE_CAMIF_RAW_CROP_WIDTH);
 	writel_relaxed(last_line, vfe->base + VFE_CAMIF_RAW_CROP_HEIGHT);
 	writel_relaxed(1, vfe->base + VFE_CAMIF_IRQ_SUBSAMPLE_PATTERN);
 	writel_relaxed((last_line * 2 / 3) << 16 | min(last_line, 20U),
 		       vfe->base + VFE_CAMIF_EPOCH_IRQ);
-	writel_relaxed(CMD_CLEAR_CAMIF_STATUS, vfe->base + VFE_CAMIF_CMD);
-	writel_relaxed(CFG_RAW_CROP_EN | CFG_VFE_OUTPUT_EN | CFG_BUS_OUTPUT_EN,
+	writel_relaxed(VFE_CAMIF_CLEAR_STATUS, vfe->base + VFE_CAMIF_CMD);
+	writel_relaxed(VFE_CAMIF_CFG_RAW_CROP_EN | VFE_CAMIF_CFG_VFE_OUTPUT_EN |
+		       VFE_CAMIF_CFG_BUS_OUTPUT_EN,
 		       vfe->base + VFE_CAMIF_CFG);
+}
+
+void vfe_175_raw_flush_halt(struct vfe_line *line, bool enable)
+{
+	struct vfe_device *vfe = to_vfe(line);
+
+	writel_relaxed(enable ? VFE_ISP_FLUSH_HALT_CAMIF : 0,
+		       vfe->base + VFE_ISP_FLUSH_HALT_CFG);
 }
 
 static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
@@ -492,6 +489,12 @@ static int vfe_disable_17x(struct vfe_line *line)
 
 	/* A completion may have dropped output_lock before returning its buffer. */
 	synchronize_irq(vfe->irq);
+	if (vfe_line_is_camif_raw(line)) {
+		u32 zoom = readl_relaxed(vfe->base + VFE_MODULE_ZOOM_EN);
+
+		writel_relaxed(zoom & ~VFE_ZOOM_PIXEL_RAW_DUMP_EN,
+			       vfe->base + VFE_MODULE_ZOOM_EN);
+	}
 
 	return ret;
 }
