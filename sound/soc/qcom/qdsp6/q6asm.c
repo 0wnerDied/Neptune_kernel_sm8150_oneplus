@@ -282,6 +282,7 @@ struct audio_client {
 	uint32_t io_mode;
 	struct apr_device *adev;
 	struct mutex cmd_lock;
+	struct mutex callback_lock; /* Serializes callbacks with client teardown. */
 	spinlock_t lock;
 	struct kref refcount;
 	/* idx:1 out port, 0: in port */
@@ -385,11 +386,14 @@ static void q6asm_audio_client_free_buf(struct audio_client *ac,
 {
 	unsigned long flags;
 
+	struct audio_buffer *buf;
+
 	spin_lock_irqsave(&ac->lock, flags);
+	buf = port->buf;
+	port->buf = NULL;
 	port->num_periods = 0;
 	spin_unlock_irqrestore(&ac->lock, flags);
-	kfree(port->buf);
-	port->buf = NULL;
+	kfree(buf);
 }
 
 /**
@@ -573,9 +577,28 @@ static void q6asm_audio_client_release(struct kref *ref)
  */
 void q6asm_audio_client_free(struct audio_client *ac)
 {
+	scoped_guard(mutex, &ac->callback_lock)
+		ac->cb = NULL;
 	kref_put(&ac->refcount, q6asm_audio_client_release);
 }
 EXPORT_SYMBOL_GPL(q6asm_audio_client_free);
+
+/**
+ * q6asm_audio_client_sync() - Wait for a running event callback
+ * @ac: audio client
+ */
+void q6asm_audio_client_sync(struct audio_client *ac)
+{
+	guard(mutex)(&ac->callback_lock);
+}
+EXPORT_SYMBOL_GPL(q6asm_audio_client_sync);
+
+static void q6asm_report_event(struct audio_client *ac, u32 event, u32 token, void *payload)
+{
+	guard(mutex)(&ac->callback_lock);
+	if (ac->cb)
+		ac->cb(event, token, payload, ac->priv);
+}
 
 static struct audio_client *q6asm_get_audio_client(struct q6asm *a,
 						   int session_id)
@@ -678,9 +701,7 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 		ac->result = *result;
 		wake_up(&ac->cmd_wait);
 
-		if (ac->cb)
-			ac->cb(client_event, hdr->token,
-			       data->payload, ac->priv);
+		q6asm_report_event(ac, client_event, hdr->token, data->payload);
 
 		ret = 0;
 		goto done;
@@ -745,8 +766,7 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 		break;
 	}
 
-	if (ac->cb)
-		ac->cb(client_event, hdr->token, data->payload, ac->priv);
+	q6asm_report_event(ac, client_event, hdr->token, data->payload);
 
 done:
 	kref_put(&ac->refcount, q6asm_audio_client_release);
@@ -835,9 +855,9 @@ static int q6asm_srvc_callback(struct apr_device *adev,
 		return 0;
 
 	dir = FIELD_GET(ASM_MEMORY_TOKEN_DIRECTION, hdr->token);
-	if (dir < ARRAY_SIZE(ac->port) && q6asm_memory_response(ac, data, dir) && ac->cb)
-		ac->cb(hdr->opcode, hdr->token, data->payload_size ? data->payload : NULL,
-		       ac->priv);
+	if (dir < ARRAY_SIZE(ac->port) && q6asm_memory_response(ac, data, dir))
+		q6asm_report_event(ac, hdr->opcode, hdr->token,
+				   data->payload_size ? data->payload : NULL);
 
 	kref_put(&ac->refcount, q6asm_audio_client_release);
 
@@ -897,6 +917,7 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev, q6asm_cb cb,
 	init_waitqueue_head(&ac->cmd_wait);
 	init_completion(&ac->memory_reply.done);
 	mutex_init(&ac->cmd_lock);
+	mutex_init(&ac->callback_lock);
 	spin_lock_init(&ac->lock);
 
 	spin_lock_irqsave(&a->slock, flags);
@@ -1483,6 +1504,10 @@ int q6asm_read(struct audio_client *ac, uint32_t stream_id)
 
 	spin_lock_irqsave(&ac->lock, flags);
 	port = &ac->port[SNDRV_PCM_STREAM_CAPTURE];
+	if (!port->buf || !port->mem_map_handle) {
+		spin_unlock_irqrestore(&ac->lock, flags);
+		return -ESHUTDOWN;
+	}
 	q6asm_add_hdr(ac, &pkt->hdr, pkt_size, false, stream_id);
 	ab = &port->buf[port->dsp_buf];
 	pkt->hdr.opcode = ASM_DATA_CMD_READ_V2;
@@ -1599,6 +1624,10 @@ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
 
 	spin_lock_irqsave(&ac->lock, flags);
 	port = &ac->port[SNDRV_PCM_STREAM_PLAYBACK];
+	if (!port->buf || !port->mem_map_handle) {
+		spin_unlock_irqrestore(&ac->lock, flags);
+		return -ESHUTDOWN;
+	}
 	q6asm_add_hdr(ac, &pkt->hdr, pkt_size, false, stream_id);
 
 	ab = &port->buf[port->dsp_buf];

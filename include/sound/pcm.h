@@ -1316,6 +1316,8 @@ void snd_pcm_lib_preallocate_pages_for_all(struct snd_pcm *pcm,
 					  size_t size, size_t max);
 int snd_pcm_lib_malloc_pages(struct snd_pcm_substream *substream, size_t size);
 int snd_pcm_lib_free_pages(struct snd_pcm_substream *substream);
+int snd_pcm_lib_detach_pages(struct snd_pcm_substream *substream,
+			     struct snd_dma_buffer *buffer);
 
 int snd_pcm_set_managed_buffer(struct snd_pcm_substream *substream, int type,
 			       struct device *data, size_t size, size_t max);

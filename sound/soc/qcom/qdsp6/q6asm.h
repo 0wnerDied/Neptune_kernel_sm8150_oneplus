@@ -95,6 +95,7 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev,
 					      q6asm_cb cb, void *priv,
 					      int preferred_id, int perf_mode);
 void q6asm_audio_client_free(struct audio_client *ac);
+void q6asm_audio_client_sync(struct audio_client *ac);
 int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
 		      uint32_t msw_ts, uint32_t lsw_ts, uint32_t wflags);
 int q6asm_open_write(struct audio_client *ac, u32 stream_id,
