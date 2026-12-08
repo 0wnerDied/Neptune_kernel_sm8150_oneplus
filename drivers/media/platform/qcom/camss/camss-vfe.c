@@ -484,6 +484,9 @@ void vfe_buf_done(struct vfe_device *vfe, int wm)
 	line = &vfe->line[vfe->wm_output_map[wm]];
 	output = &line->output;
 
+	if (output->state != VFE_OUTPUT_ON)
+		goto out_unlock;
+
 	ready_buf = output->buf[0];
 	if (!ready_buf) {
 		dev_err_ratelimited(vfe->camss->dev,
@@ -834,6 +837,7 @@ static void vfe_disable_output(struct vfe_line *line)
 	unsigned int i;
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
+	output->state = VFE_OUTPUT_STOPPING;
 	for (i = 0; i < output->wm_num; i++)
 		vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
 	output->gen2.active_num = 0;
@@ -1188,6 +1192,7 @@ int vfe_flush_buffers(struct camss_video *vid,
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe_output *output;
 	unsigned long flags;
+	unsigned int i;
 
 	output = &line->output;
 
@@ -1195,11 +1200,12 @@ int vfe_flush_buffers(struct camss_video *vid,
 
 	vfe_buf_flush_pending(output, state);
 
-	if (output->buf[0])
-		vb2_buffer_done(&output->buf[0]->vb.vb2_buf, state);
-
-	if (output->buf[1])
-		vb2_buffer_done(&output->buf[1]->vb.vb2_buf, state);
+	for (i = 0; i < ARRAY_SIZE(output->buf); i++) {
+		if (output->buf[i]) {
+			vb2_buffer_done(&output->buf[i]->vb.vb2_buf, state);
+			output->buf[i] = NULL;
+		}
+	}
 
 	if (output->last_buffer) {
 		vb2_buffer_done(&output->last_buffer->vb.vb2_buf, state);
