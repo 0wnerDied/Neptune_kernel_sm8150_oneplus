@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * SM8150 legacy QSEECOM session ABI for the preloaded Keymaster app.
+ * SM8150 legacy QSEECOM session ABI for Keymaster and Widevine.
  *
  * The UAPI follows the Qualcomm Android QSEECOM driver.
  * Copyright (c) 2012-2020, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/bits.h>
 #include <linux/dma-buf.h>
+#include <linux/dma-buf/qcom_secure_buffer.h>
 #include <linux/dma-heap.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/fs.h>
+#include <linux/iosys-map.h>
 #include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
@@ -23,6 +26,7 @@
 #include <linux/sched/mm.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/unaligned.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <uapi/linux/qseecom.h>
@@ -31,7 +35,14 @@
 
 #define QSEOS_ABI_VERSION	0x14
 #define KEYMASTER_NAME		"keymaster64"
+#define WIDEVINE_NAME		"widevine"
 #define QSEECOM_DEREGISTER_RETRIES	10
+#define QSEECOM_SG_MAX_SEGMENTS	4096
+#define QSEECOM_SG_OFFSET_MASK	GENMASK(29, 0)
+#define QSEECOM_SG_CONTIGUOUS	BIT(31)
+
+static_assert(offsetof(struct qseecom_send_modfd_cmd, ifd_data) == 28);
+static_assert(sizeof(struct qseecom_send_modfd_cmd) == 64);
 
 static struct device *qseecom_dev;
 static bool qseecom_active;
@@ -50,6 +61,22 @@ struct qseecom_buffer {
 	unsigned long user_base;
 	u32 size;
 };
+
+struct qseecom_modfd_buffer {
+	struct qseecom_buffer buffer;
+	u32 offset;
+	u32 size;
+};
+
+struct qseecom_modfd_call {
+	struct qseecom_modfd_buffer buffers[QSEECOM_MAX_ION_FD];
+	struct qcom_qseecom_sg_info sg_info[QSEECOM_MAX_ION_FD];
+	void *data;
+	dma_addr_t dma;
+	size_t size;
+};
+
+static struct qseecom_modfd_call *qseecom_stalled_modfd;
 
 enum qseecom_listener_state {
 	QSEECOM_LISTENER_IDLE,
@@ -76,6 +103,7 @@ struct qseecom_session {
 	struct qseecom_buffer buffer;
 	struct qseecom_listener *listener;
 	u32 app_id;
+	bool widevine;
 	bool closed;
 };
 
@@ -83,7 +111,8 @@ static bool qseecom_transport_ready(void)
 {
 	lockdep_assert_held(&qseecom_transport_lock);
 
-	return READ_ONCE(qseecom_active) && !qseecom_stalled_buffer;
+	return READ_ONCE(qseecom_active) && !qseecom_stalled_buffer &&
+	       !qseecom_stalled_modfd;
 }
 
 static void qseecom_put_buffer(struct qseecom_buffer *buffer)
@@ -91,16 +120,18 @@ static void qseecom_put_buffer(struct qseecom_buffer *buffer)
 	if (!buffer->dmabuf)
 		return;
 
-	dma_buf_unmap_attachment_unlocked(buffer->attachment, buffer->sgt,
-					  DMA_BIDIRECTIONAL);
-	dma_buf_detach(buffer->dmabuf, buffer->attachment);
+	if (buffer->attachment) {
+		dma_buf_unmap_attachment_unlocked(buffer->attachment, buffer->sgt,
+						  DMA_BIDIRECTIONAL);
+		dma_buf_detach(buffer->dmabuf, buffer->attachment);
+	}
 	dma_buf_put(buffer->dmabuf);
 	buffer->dmabuf = NULL;
 }
 
 static void qseecom_close_app(struct qseecom_session *session)
 {
-	/* Keymaster belongs to the bootloader and remains loaded in QSEE. */
+	/* Preloaded trusted apps remain owned by the secure OS. */
 	qseecom_put_buffer(&session->buffer);
 	session->closed = true;
 }
@@ -108,6 +139,7 @@ static void qseecom_close_app(struct qseecom_session *session)
 static int qseecom_query_app(struct qseecom_session *session, void __user *arg)
 {
 	struct qseecom_load_query query;
+	const char *name;
 	u32 app_id;
 	int ret;
 
@@ -115,14 +147,18 @@ static int qseecom_query_app(struct qseecom_session *session, void __user *arg)
 		return -EBUSY;
 	if (copy_from_user(&query, arg, sizeof(query)))
 		return -EFAULT;
-	if (strncmp(query.app_name, KEYMASTER_NAME, sizeof(KEYMASTER_NAME)))
+	if (!strncmp(query.app_name, KEYMASTER_NAME, sizeof(KEYMASTER_NAME)))
+		name = KEYMASTER_NAME;
+	else if (!strncmp(query.app_name, WIDEVINE_NAME, sizeof(WIDEVINE_NAME)))
+		name = WIDEVINE_NAME;
+	else
 		return -EOPNOTSUPP;
 
 	guard(mutex)(&qseecom_transport_lock);
 	if (!qseecom_transport_ready())
 		return -ESHUTDOWN;
 
-	ret = qcom_scm_qseecom_app_get_id(KEYMASTER_NAME, &app_id);
+	ret = qcom_scm_qseecom_app_get_id(name, &app_id);
 	if (ret == -ENOENT)
 		return 0;
 	if (ret)
@@ -137,6 +173,7 @@ static int qseecom_query_app(struct qseecom_session *session, void __user *arg)
 		return -EFAULT;
 
 	session->app_id = app_id;
+	session->widevine = !strcmp(name, WIDEVINE_NAME);
 	return -EEXIST;
 }
 
@@ -155,31 +192,15 @@ static bool qseecom_buffer_mapped(struct mm_struct *mm, struct dma_buf *dmabuf,
 	return matches;
 }
 
-static int qseecom_get_buffer(struct mm_struct *mm, int fd,
-			      unsigned long base, u32 size, struct qseecom_buffer *buffer)
+static int qseecom_attach_buffer(struct dma_buf *dmabuf, struct qseecom_buffer *buffer)
 {
 	struct dma_buf_attachment *attachment;
-	struct dma_buf *dmabuf;
 	struct sg_table *sgt;
 	int ret;
 
-	if (!base || !size || !access_ok((void __user *)base, size))
-		return -EFAULT;
-
-	dmabuf = dma_buf_get(fd);
-	if (IS_ERR(dmabuf))
-		return PTR_ERR(dmabuf);
-	if (!qcom_ion_buffer_is_qseecom(dmabuf) || size > dmabuf->size ||
-	    !qseecom_buffer_mapped(mm, dmabuf, base, size)) {
-		ret = -EINVAL;
-		goto put_buffer;
-	}
-
 	attachment = dma_buf_attach(dmabuf, qseecom_dev);
-	if (IS_ERR(attachment)) {
-		ret = PTR_ERR(attachment);
-		goto put_buffer;
-	}
+	if (IS_ERR(attachment))
+		return PTR_ERR(attachment);
 	sgt = dma_buf_map_attachment_unlocked(attachment, DMA_BIDIRECTIONAL);
 	if (IS_ERR(sgt)) {
 		ret = PTR_ERR(sgt);
@@ -196,17 +217,38 @@ static int qseecom_get_buffer(struct mm_struct *mm, int fd,
 	buffer->dmabuf = dmabuf;
 	buffer->attachment = attachment;
 	buffer->sgt = sgt;
-	buffer->user_base = base;
-	buffer->size = size;
 	return 0;
 
 unmap:
 	dma_buf_unmap_attachment_unlocked(attachment, sgt, DMA_BIDIRECTIONAL);
 detach:
 	dma_buf_detach(dmabuf, attachment);
-put_buffer:
-	dma_buf_put(dmabuf);
 	return ret;
+}
+
+static int qseecom_get_buffer(struct mm_struct *mm, int fd,
+			      unsigned long base, u32 size, struct qseecom_buffer *buffer)
+{
+	struct dma_buf *dmabuf;
+	int ret = -EINVAL;
+
+	if (!base || !size || !access_ok((void __user *)base, size))
+		return -EFAULT;
+
+	dmabuf = dma_buf_get(fd);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
+	if (qcom_ion_buffer_is_qseecom(dmabuf) && size <= dmabuf->size &&
+	    qseecom_buffer_mapped(mm, dmabuf, base, size))
+		ret = qseecom_attach_buffer(dmabuf, buffer);
+	if (ret) {
+		dma_buf_put(dmabuf);
+		return ret;
+	}
+
+	buffer->user_base = base;
+	buffer->size = size;
+	return 0;
 }
 
 static int qseecom_bind_buffer(struct qseecom_session *session, void __user *arg)
@@ -502,14 +544,200 @@ static int qseecom_send_cmd(struct qseecom_session *session, void __user *arg)
 	phys = sg_dma_address(buffer->sgt->sgl);
 	ret = qcom_scm_qseecom_legacy_send(session->app_id, phys + cmd_offset,
 					   req.cmd_req_len, phys + rsp_offset, req.resp_len,
-					   qseecom_whitelist, qseecom_dispatch_listener,
+					   qseecom_whitelist, NULL, qseecom_dispatch_listener,
 					   &pending);
 	if (pending) {
 		/* An unfinished call may still access this shared allocation. */
 		get_dma_buf(buffer->dmabuf);
 		qseecom_stalled_buffer = buffer->dmabuf;
-		dev_err(qseecom_dev, "unfinished Keymaster command: %pe\n", ERR_PTR(ret));
+		dev_err(qseecom_dev, "unfinished app %u command: %pe\n",
+			session->app_id, ERR_PTR(ret));
 	}
+	return ret;
+}
+
+static const struct sg_table *qseecom_get_modfd_buffer(int fd, struct qseecom_buffer *buffer)
+{
+	const struct sg_table *sgt;
+	struct dma_buf *dmabuf;
+	int ret;
+
+	dmabuf = dma_buf_get(fd);
+	if (IS_ERR(dmabuf))
+		return ERR_CAST(dmabuf);
+
+	sgt = qcom_secure_bitstream_sg_table(dmabuf);
+	if (sgt) {
+		buffer->dmabuf = dmabuf;
+		return sgt;
+	}
+
+	if (qcom_ion_buffer_is_qseecom(dmabuf)) {
+		ret = qseecom_attach_buffer(dmabuf, buffer);
+		if (!ret)
+			return buffer->sgt;
+	} else {
+		ret = -EINVAL;
+	}
+	dma_buf_put(dmabuf);
+	return ERR_PTR(ret);
+}
+
+static int qseecom_patch_modfd(const struct qseecom_send_modfd_cmd *req,
+			       struct qseecom_modfd_call *call, unsigned int index)
+{
+	const struct qseecom_ion_fd_info *fd = &req->ifd_data[index];
+	struct qseecom_modfd_buffer *modfd = &call->buffers[index];
+	struct qcom_qseecom_sg_info *info = &call->sg_info[index];
+	unsigned int i, segments;
+	const struct sg_table *sgt;
+	struct scatterlist *sg;
+	u32 offset, size;
+	u8 *field;
+
+	/* The legacy library leaves absent descriptor slots at zero. */
+	if (fd->fd <= 0)
+		return 0;
+
+	offset = fd->cmd_buf_offset;
+	if (offset > QSEECOM_SG_OFFSET_MASK || !IS_ALIGNED(offset, sizeof(u32)) ||
+	    offset >= req->cmd_req_len)
+		return -EINVAL;
+
+	sgt = qseecom_get_modfd_buffer(fd->fd, &modfd->buffer);
+	if (IS_ERR(sgt))
+		return PTR_ERR(sgt);
+
+	segments = sgt->orig_nents;
+	if (!segments || segments > QSEECOM_SG_MAX_SEGMENTS)
+		return -EINVAL;
+
+	size = segments == 1 ? sizeof(u32) : segments * 2 * sizeof(u32);
+	if (size > req->cmd_req_len - offset)
+		return -EINVAL;
+
+	for (i = 0; i < index; i++) {
+		const struct qseecom_modfd_buffer *prev = &call->buffers[i];
+
+		if (prev->size && offset < prev->offset + prev->size &&
+		    prev->offset < offset + size)
+			return -EINVAL;
+	}
+
+	modfd->offset = offset;
+	modfd->size = size;
+	field = call->data + offset;
+	for_each_sgtable_sg(sgt, sg, i) {
+		phys_addr_t phys = sg_phys(sg);
+
+		if (!sg->length || phys > U32_MAX - (sg->length - 1))
+			return -ERANGE;
+
+		put_unaligned_le32(phys, field);
+		if (segments > 1) {
+			put_unaligned_le32(sg->length, field + sizeof(u32));
+			field += 2 * sizeof(u32);
+		}
+	}
+
+	info->index_flags = offset;
+	info->size_count = segments;
+	if (segments == 1) {
+		info->index_flags |= QSEECOM_SG_CONTIGUOUS;
+		info->size_count = sgt->sgl->length;
+	}
+
+	return 0;
+}
+
+static int qseecom_send_modfd_cmd(struct qseecom_session *session, void __user *arg)
+{
+	struct qseecom_buffer *buffer = &session->buffer;
+	unsigned long cmd_offset, rsp_offset;
+	struct qseecom_modfd_call *call;
+	struct qseecom_send_modfd_cmd req;
+	struct qseecom_send_cmd cmd;
+	struct iosys_map shared;
+	unsigned int i;
+	bool pending;
+	int ret;
+
+	if (!session->widevine || !buffer->dmabuf)
+		return -EINVAL;
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+
+	cmd = (struct qseecom_send_cmd) {
+		.cmd_req_buf = req.cmd_req_buf,
+		.cmd_req_len = req.cmd_req_len,
+		.resp_buf = req.resp_buf,
+		.resp_len = req.resp_len,
+	};
+	ret = qseecom_command_offsets(buffer, &cmd, &cmd_offset, &rsp_offset);
+	if (ret)
+		return ret;
+	if (!qseecom_buffer_mapped(session->mm, buffer->dmabuf,
+				   buffer->user_base, buffer->size))
+		return -EFAULT;
+
+	guard(mutex)(&qseecom_transport_lock);
+	if (!qseecom_transport_ready())
+		return -ESHUTDOWN;
+
+	call = kzalloc_obj(*call);
+	if (!call)
+		return -ENOMEM;
+
+	call->size = req.cmd_req_len + req.resp_len;
+	call->data = dma_alloc_coherent(qseecom_dev, call->size, &call->dma, GFP_KERNEL);
+	if (!call->data) {
+		ret = -ENOMEM;
+		goto free_call;
+	}
+
+	ret = dma_buf_vmap_unlocked(buffer->dmabuf, &shared);
+	if (ret)
+		goto free_data;
+
+	/* Stage the command privately so its physical fixups stay immutable. */
+	iosys_map_memcpy_from(call->data, &shared, cmd_offset, req.cmd_req_len);
+	iosys_map_memcpy_from(call->data + req.cmd_req_len, &shared, rsp_offset, req.resp_len);
+	for (i = 0; i < QSEECOM_MAX_ION_FD; i++) {
+		ret = qseecom_patch_modfd(&req, call, i);
+		if (ret)
+			goto unmap_shared;
+	}
+
+	ret = qcom_scm_qseecom_legacy_send(session->app_id, call->dma, req.cmd_req_len,
+					   call->dma + req.cmd_req_len, req.resp_len,
+					   qseecom_whitelist, call->sg_info,
+					   qseecom_dispatch_listener, &pending);
+	if (pending) {
+		/* Firmware still owns the staging memory and its payload references. */
+		qseecom_stalled_modfd = call;
+		dma_buf_vunmap_unlocked(buffer->dmabuf, &shared);
+		dev_err(qseecom_dev, "unfinished Widevine command: %pe\n", ERR_PTR(ret));
+		return ret;
+	}
+	if (ret)
+		goto unmap_shared;
+
+	for (i = 0; i < QSEECOM_MAX_ION_FD; i++) {
+		struct qseecom_modfd_buffer *modfd = &call->buffers[i];
+
+		memset(call->data + modfd->offset, 0, modfd->size);
+	}
+	iosys_map_memcpy_to(&shared, rsp_offset, call->data + req.cmd_req_len, req.resp_len);
+	iosys_map_memcpy_to(&shared, cmd_offset, call->data, req.cmd_req_len);
+
+unmap_shared:
+	dma_buf_vunmap_unlocked(buffer->dmabuf, &shared);
+	for (i = 0; i < QSEECOM_MAX_ION_FD; i++)
+		qseecom_put_buffer(&call->buffers[i].buffer);
+free_data:
+	dma_free_coherent(qseecom_dev, call->size, call->data, call->dma);
+free_call:
+	kfree(call);
 	return ret;
 }
 
@@ -536,6 +764,8 @@ static long qseecom_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		return qseecom_close_listener(session);
 	case QSEECOM_IOCTL_SEND_CMD_REQ:
 		return qseecom_send_cmd(session, argp);
+	case QSEECOM_IOCTL_SEND_MODFD_CMD_REQ:
+		return qseecom_send_modfd_cmd(session, argp);
 	case QSEECOM_IOCTL_SEND_RESP_REQ:
 		return qseecom_reply_listener(session);
 	case QSEECOM_IOCTL_GET_QSEOS_VERSION_REQ:

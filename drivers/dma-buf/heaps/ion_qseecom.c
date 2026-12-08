@@ -11,6 +11,7 @@
 #include <linux/dma-direct.h>
 #include <linux/dma-heap.h>
 #include <linux/dma-mapping.h>
+#include <linux/iosys-map.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -87,6 +88,14 @@ static int ion_qseecom_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
 			   dmabuf->size);
 }
 
+static int ion_qseecom_vmap(struct dma_buf *dmabuf, struct iosys_map *map)
+{
+	struct ion_qseecom_buffer *buffer = dmabuf->priv;
+
+	iosys_map_set_vaddr(map, buffer->vaddr);
+	return 0;
+}
+
 static void ion_qseecom_release(struct dma_buf *dmabuf)
 {
 	struct ion_qseecom_buffer *buffer = dmabuf->priv;
@@ -100,6 +109,7 @@ static const struct dma_buf_ops ion_qseecom_buf_ops = {
 	.map_dma_buf = ion_qseecom_map,
 	.unmap_dma_buf = ion_qseecom_unmap,
 	.mmap = ion_qseecom_mmap,
+	.vmap = ion_qseecom_vmap,
 	.release = ion_qseecom_release,
 };
 

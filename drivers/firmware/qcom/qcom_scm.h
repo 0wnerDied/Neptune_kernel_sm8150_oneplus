@@ -7,12 +7,18 @@
 struct device;
 struct qcom_tzmem_pool;
 
+struct qcom_qseecom_sg_info {
+	u32 index_flags;
+	u32 size_count;
+};
+
 int qcom_scm_qseecom_get_version(u32 *version);
 bool qcom_scm_qseecom_legacy_whitelist(void);
 int qcom_scm_qseecom_legacy_register(u32 id, phys_addr_t phys, u32 size, bool *pending);
 int qcom_scm_qseecom_legacy_deregister(u32 id);
 int qcom_scm_qseecom_legacy_send(u32 app_id, phys_addr_t req, u32 req_len,
 				 phys_addr_t rsp, u32 rsp_len, bool whitelist,
+				 const struct qcom_qseecom_sg_info *sg_info,
 				 int (*listener)(u32 id), bool *pending);
 
 enum qcom_scm_convention {

@@ -7,6 +7,7 @@
 
 #define QSEECOM_IOC_MAGIC	0x97
 #define QSEECOM_MAX_APP_NAME	64
+#define QSEECOM_MAX_ION_FD	4
 
 struct qseecom_load_query {
 	char app_name[QSEECOM_MAX_APP_NAME];
@@ -34,12 +35,27 @@ struct qseecom_send_cmd {
 	__u32 resp_len;
 };
 
+struct qseecom_ion_fd_info {
+	__s32 fd;
+	__u32 cmd_buf_offset;
+};
+
+struct qseecom_send_modfd_cmd {
+	__kernel_ulong_t cmd_req_buf;
+	__u32 cmd_req_len;
+	__kernel_ulong_t resp_buf;
+	__u32 resp_len;
+	struct qseecom_ion_fd_info ifd_data[QSEECOM_MAX_ION_FD];
+};
+
 #define QSEECOM_IOCTL_REGISTER_LISTENER_REQ \
 	_IOWR(QSEECOM_IOC_MAGIC, 1, struct qseecom_register_listener)
 #define QSEECOM_IOCTL_UNREGISTER_LISTENER_REQ \
 	_IO(QSEECOM_IOC_MAGIC, 2)
 #define QSEECOM_IOCTL_SEND_CMD_REQ \
 	_IOWR(QSEECOM_IOC_MAGIC, 3, struct qseecom_send_cmd)
+#define QSEECOM_IOCTL_SEND_MODFD_CMD_REQ \
+	_IOWR(QSEECOM_IOC_MAGIC, 4, struct qseecom_send_modfd_cmd)
 #define QSEECOM_IOCTL_RECEIVE_REQ \
 	_IO(QSEECOM_IOC_MAGIC, 5)
 #define QSEECOM_IOCTL_SEND_RESP_REQ \
