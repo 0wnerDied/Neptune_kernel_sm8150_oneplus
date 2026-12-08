@@ -346,8 +346,7 @@ static int camx_sensor_query(struct camss_camx_sensor *sensor, void __user *arg,
 		.pos_yaw = sensor->type->yaw,
 		.actuator_slot_id = camss_camx_actuator_slot(sensor->camx, sensor->slot),
 		.eeprom_slot_id = camss_camx_eeprom_slot(sensor->camx, sensor->slot),
-		.ois_slot_id = sensor->slot == CAMX_MAIN_SLOT ?
-			       camss_camx_ois_slot(sensor->camx) : U32_MAX,
+		.ois_slot_id = camss_camx_ois_slot(sensor->camx, sensor->slot),
 		.csiphy_slot_id = sensor->type->phy,
 		.ir_led_slot_id = U32_MAX,
 	};
@@ -792,8 +791,7 @@ void camss_camx_unbind_sensor(struct camss *camss, struct v4l2_subdev *sd)
 			sensor = camx->sensors[i];
 			if (sensor && (!sd || sensor->sd == sd)) {
 				camss_camx_actuator_release_slot(camx, i);
-				if (i == CAMX_MAIN_SLOT)
-					camss_camx_ois_release(camx);
+				camss_camx_ois_release_slot(camx, i);
 				camx_sensor_drop_lease(sensor);
 				camx->sensors[i] = NULL;
 			} else {
