@@ -172,12 +172,37 @@
 	};
 };
 
+&soc {
+	fingerprint {
+		compatible = "goodix,gf9508";
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <118 IRQ_TYPE_EDGE_RISING>;
+		enable-gpios = <&tlmm 101 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 131 GPIO_ACTIVE_LOW>;
+
+		pinctrl-0 = <&fingerprint_irq_state>;
+		pinctrl-names = "default";
+
+		wakeup-source;
+		status = "disabled";
+	};
+};
+
 &tlmm {
 	alert_slider_state: alert-slider-state {
 		pins = "gpio125", "gpio134", "gpio27";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
+	};
+
+	fingerprint_irq_state: fingerprint-irq-state {
+		pins = "gpio118";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-disable;
 	};
 
 	nfc_default_state: nfc-default-state {
