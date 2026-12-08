@@ -169,6 +169,15 @@ config SND_PROC_FS
 	  9KB on x86_64 platform.
 	  If unsure say Y.
 
+config SND_PROC_CARD_STATE
+	bool "Pollable ALSA card state"
+	depends on SND_PROC_FS && SND=y
+	help
+	  Expose the card's online state in /proc/asound/cardN/state.
+	  Userspace can poll this file for priority events when a driver
+	  reports a state change. The poll queue requires built-in ALSA
+	  because it can outlive open proc entries after card removal.
+
 config SND_VERBOSE_PROCFS
 	bool "Verbose procfs contents"
 	depends on SND_PROC_FS

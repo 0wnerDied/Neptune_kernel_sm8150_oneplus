@@ -16,6 +16,7 @@
 #include <linux/debugfs.h>
 #include <linux/completion.h>
 #include <linux/interrupt.h>
+#include <linux/poll.h>
 
 #include <sound/core.h>
 #include <sound/control.h>
@@ -43,6 +44,84 @@ static DEFINE_MUTEX(snd_card_mutex);
 static char *slots[SNDRV_CARDS];
 module_param_array(slots, charp, NULL, 0444);
 MODULE_PARM_DESC(slots, "Module names assigned to the slots.");
+
+#ifdef CONFIG_SND_PROC_CARD_STATE
+/* Pollers may retain the queue after procfs removes a card entry. */
+static DECLARE_WAIT_QUEUE_HEAD(snd_card_state_wait);
+
+static ssize_t snd_card_state_read(struct snd_info_entry *entry,
+				   void *private_data, struct file *file,
+				   char __user *buf, size_t count, loff_t pos)
+{
+	struct snd_card *card = entry->private_data;
+	const char *state = snd_card_is_online_state(card) ? "ONLINE\n" : "OFFLINE\n";
+
+	return simple_read_from_buffer(buf, count, &pos, state, strlen(state));
+}
+
+static __poll_t snd_card_state_poll(struct snd_info_entry *entry,
+				    void *private_data, struct file *file,
+				    poll_table *wait)
+{
+	struct snd_card *card = entry->private_data;
+
+	poll_wait(file, &snd_card_state_wait, wait);
+	if (atomic_xchg(&card->state_change, 0))
+		return EPOLLIN | EPOLLPRI | EPOLLRDNORM;
+
+	return 0;
+}
+
+static const struct snd_info_entry_ops snd_card_state_ops = {
+	.read = snd_card_state_read,
+	.poll = snd_card_state_poll,
+};
+
+static int snd_card_state_create(struct snd_card *card)
+{
+	struct snd_info_entry *entry;
+	int err;
+
+	err = snd_card_proc_new(card, "state", &entry);
+	if (err < 0)
+		return err;
+
+	entry->size = 16;
+	entry->content = SNDRV_INFO_CONTENT_DATA;
+	entry->c.ops = &snd_card_state_ops;
+	entry->private_data = card;
+
+	return 0;
+}
+#endif
+
+/**
+ * snd_card_change_online_state() - Publish a sound card's online state.
+ * @card: Sound card.
+ * @online: Whether the card is online.
+ */
+void snd_card_change_online_state(struct snd_card *card, bool online)
+{
+	WRITE_ONCE(card->offline, !online);
+#ifdef CONFIG_SND_PROC_CARD_STATE
+	atomic_xchg(&card->state_change, 1);
+	wake_up_interruptible_poll(&snd_card_state_wait,
+				   EPOLLIN | EPOLLPRI | EPOLLRDNORM);
+#endif
+}
+EXPORT_SYMBOL_GPL(snd_card_change_online_state);
+
+/**
+ * snd_card_is_online_state() - Read the driver's last reported state.
+ * @card: Sound card.
+ *
+ * Return: Whether the card is online.
+ */
+bool snd_card_is_online_state(struct snd_card *card)
+{
+	return !READ_ONCE(card->offline);
+}
+EXPORT_SYMBOL_GPL(snd_card_is_online_state);
 
 /* return non-zero if the given index is reserved for the given
  * module via slots option
@@ -374,6 +453,12 @@ static int snd_card_init(struct snd_card *card, struct device *parent,
 		dev_err(parent, "unable to create card info\n");
 		goto __error;
 	}
+
+#ifdef CONFIG_SND_PROC_CARD_STATE
+	err = snd_card_state_create(card);
+	if (err < 0)
+		goto __error;
+#endif
 
 #ifdef CONFIG_SND_DEBUG
 	card->debugfs_root = debugfs_create_dir(dev_name(&card->card_dev),
