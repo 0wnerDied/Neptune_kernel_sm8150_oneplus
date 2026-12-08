@@ -6457,7 +6457,6 @@ static QDF_STATUS wma_update_hw_mode_list(t_wma_handle *wma_handle,
 	struct mac_ss_bw_info mac1_ss_bw_info = {0};
 	WMI_PHY_CAPABILITY new_supported_band = 0;
 	bool supported_band_update_failure = false;
-	struct wlan_psoc_target_capability_info *tgt_cap_info;
 	int num_hw_modes;
 
 	if (!wma_handle) {
@@ -6467,7 +6466,6 @@ static QDF_STATUS wma_update_hw_mode_list(t_wma_handle *wma_handle,
 
 	num_hw_modes = target_psoc_get_num_hw_modes(tgt_hdl);
 	mac_phy_cap = target_psoc_get_mac_phy_cap(tgt_hdl);
-	tgt_cap_info = target_psoc_get_target_caps(tgt_hdl);
 
 	if (!mac_phy_cap) {
 		WMA_LOGE("mac_phy_cap Null");
