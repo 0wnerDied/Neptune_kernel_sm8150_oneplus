@@ -12,6 +12,16 @@ Description:
 		maximum value of 102300000. Refer to the UFS Host Controller
 		Interface specification for more details.
 
+What:		/sys/bus/platform/devices/1d84000.ufshc/hibern8_on_idle_enable
+Date:		December 2026
+Contact:	linux-scsi@vger.kernel.org
+Description:
+		Boolean compatibility control for OnePlus 7 Pro Android init.
+		On hosts with hardware auto-hibernate, writing zero disables
+		the idle timer. A nonzero unsigned value restores the last
+		enabled timer, or the stock 1 ms timeout if no timer was saved.
+		Writing a nonzero value to an enabled host keeps its timer.
+
 What:		/sys/bus/platform/drivers/ufshcd/*/device_descriptor/device_type
 What:		/sys/bus/platform/devices/*.ufs/device_descriptor/device_type
 Date:		February 2018
