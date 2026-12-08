@@ -1263,7 +1263,6 @@ lim_handle80211_frames(struct mac_context *mac, struct scheduler_msg *limMsg,
 	tpSirMacMgmtHdr pHdr = NULL;
 	struct pe_session *pe_session = NULL;
 	uint8_t sessionId;
-	bool isFrmFt = false;
 	uint32_t frequency;
 	bool is_hw_sbs_capable = false;
 
@@ -1272,7 +1271,6 @@ lim_handle80211_frames(struct mac_context *mac, struct scheduler_msg *limMsg,
 				  (uint32_t **) &pRxPacketInfo);
 
 	pHdr = WMA_GET_RX_MAC_HEADER(pRxPacketInfo);
-	isFrmFt = WMA_GET_RX_FT_DONE(pRxPacketInfo);
 	frequency = WMA_GET_RX_FREQ(pRxPacketInfo);
 	fc = pHdr->fc;
 

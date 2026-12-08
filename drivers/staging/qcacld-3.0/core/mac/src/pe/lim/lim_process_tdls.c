@@ -498,7 +498,6 @@ static QDF_STATUS lim_send_tdls_dis_req_frame(struct mac_context *mac,
 	tDot11fTDLSDisReq tdlsDisReq;
 	uint32_t status = 0;
 	uint32_t nPayload = 0;
-	uint32_t size = 0;
 	uint32_t nBytes = 0;
 	uint32_t header_offset = 0;
 	uint8_t *pFrame;
@@ -527,8 +526,6 @@ static QDF_STATUS lim_send_tdls_dis_req_frame(struct mac_context *mac,
 	tdlsDisReq.Category.category = ACTION_CATEGORY_TDLS;
 	tdlsDisReq.Action.action = TDLS_DISCOVERY_REQUEST;
 	tdlsDisReq.DialogToken.token = dialog;
-
-	size = sizeof(tSirMacAddr);
 
 	populate_dot11f_link_iden(mac, pe_session, &tdlsDisReq.LinkIdentifier,
 				  peer_mac, TDLS_INITIATOR);
