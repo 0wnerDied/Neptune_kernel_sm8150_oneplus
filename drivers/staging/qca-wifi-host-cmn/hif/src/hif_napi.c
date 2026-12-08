@@ -46,7 +46,6 @@
 #include <hif_irq_affinity.h>
 #include "qdf_cpuhp.h"
 #include "qdf_module.h"
-#include "qdf_net_if.h"
 #include "qdf_dev.h"
 
 enum napi_decision_vector {
@@ -79,9 +78,8 @@ static int hif_rxthread_napi_poll(struct napi_struct *napi, int budget)
  */
 static void hif_init_rx_thread_napi(struct qca_napi_info *napii)
 {
-	init_dummy_netdev(&napii->rx_thread_netdev);
-	netif_napi_add(&napii->rx_thread_netdev, &napii->rx_thread_napi,
-		       hif_rxthread_napi_poll, 64);
+	netif_napi_add(napii->rx_thread_netdev, &napii->rx_thread_napi,
+		       hif_rxthread_napi_poll);
 	napi_enable(&napii->rx_thread_napi);
 }
 
@@ -93,7 +91,9 @@ static void hif_init_rx_thread_napi(struct qca_napi_info *napii)
  */
 static void hif_deinit_rx_thread_napi(struct qca_napi_info *napii)
 {
+	napi_disable(&napii->rx_thread_napi);
 	netif_napi_del(&napii->rx_thread_napi);
+	free_netdev(napii->rx_thread_netdev);
 }
 #else /* RECEIVE_OFFLOAD */
 static void hif_init_rx_thread_napi(struct qca_napi_info *napii)
@@ -157,7 +157,8 @@ int hif_napi_create(struct hif_opaque_softc   *hif_ctx,
 		rc = hif_napi_cpu_init(hif_ctx);
 		if (rc != 0 && rc != -EALREADY) {
 			HIF_ERROR("NAPI_initialization failed,. %d", rc);
-			rc = napid->ce_map;
+			qdf_spinlock_destroy(&napid->lock);
+			napid->state = 0;
 			goto hnc_err;
 		} else
 			rc = 0;
@@ -173,7 +174,7 @@ int hif_napi_create(struct hif_opaque_softc   *hif_ctx,
 		if (ce_srng_based(hif))
 			continue;
 
-		if (!ce_state->htt_rx_data)
+		if (!ce_state->htt_rx_data || napid->napis[i])
 			continue;
 
 		/* Now this is a CE where we need NAPI on */
@@ -184,15 +185,28 @@ int hif_napi_create(struct hif_opaque_softc   *hif_ctx,
 			rc = -ENOMEM;
 			goto napii_free;
 		}
+
+		memset(napii, 0, sizeof(*napii));
+		napii->netdev = alloc_netdev_dummy(0);
+		if (!napii->netdev) {
+			rc = -ENOMEM;
+			goto napii_free;
+		}
+#ifdef RECEIVE_OFFLOAD
+		napii->rx_thread_netdev = alloc_netdev_dummy(0);
+		if (!napii->rx_thread_netdev) {
+			rc = -ENOMEM;
+			goto napii_free;
+		}
+#endif
 	}
 
 	for (i = 0; i < hif->ce_count; i++) {
 		napii = napid->napis[i];
-		if (!napii)
+		if (!napii || (napid->ce_map & BIT(i)))
 			continue;
 
 		NAPI_DEBUG("initializing NAPI for pipe %d", i);
-		memset(napii, 0, sizeof(struct qca_napi_info));
 		napii->scale = scale;
 		napii->id    = NAPI_PIPE2ID(i);
 		napii->hif_ctx = hif_ctx;
@@ -202,21 +216,19 @@ int hif_napi_create(struct hif_opaque_softc   *hif_ctx,
 			HIF_WARN("%s: bad IRQ value for CE %d: %d",
 				 __func__, i, napii->irq);
 
-		init_dummy_netdev(&(napii->netdev));
-
 		NAPI_DEBUG("adding napi=%pK to netdev=%pK (poll=%pK, bdgt=%d)",
-			   &(napii->napi), &(napii->netdev), poll, budget);
-		netif_napi_add(&(napii->netdev), &(napii->napi), poll, budget);
+			   &napii->napi, napii->netdev, poll, budget);
+		netif_napi_add_weight(napii->netdev, &napii->napi, poll, budget);
 
 		NAPI_DEBUG("after napi_add");
 		NAPI_DEBUG("napi=0x%pK, netdev=0x%pK",
-			   &(napii->napi), &(napii->netdev));
+			   &napii->napi, napii->netdev);
 		NAPI_DEBUG("napi.dev_list.prev=0x%pK, next=0x%pK",
 			   napii->napi.dev_list.prev,
 			   napii->napi.dev_list.next);
 		NAPI_DEBUG("dev.napi_list.prev=0x%pK, next=0x%pK",
-			   napii->netdev.napi_list.prev,
-			   napii->netdev.napi_list.next);
+			   napii->netdev->napi_list.prev,
+			   napii->netdev->napi_list.next);
 
 		hif_init_rx_thread_napi(napii);
 		napii->lro_ctx = qdf_lro_init();
@@ -245,9 +257,23 @@ int hif_napi_create(struct hif_opaque_softc   *hif_ctx,
 napii_free:
 	for (i = 0; i < hif->ce_count; i++) {
 		napii = napid->napis[i];
+		if (!napii || (napid->ce_map & BIT(i)))
+			continue;
+
+#ifdef RECEIVE_OFFLOAD
+		if (napii->rx_thread_netdev)
+			free_netdev(napii->rx_thread_netdev);
+#endif
+		if (napii->netdev)
+			free_netdev(napii->netdev);
+		qdf_mem_free(napii);
 		napid->napis[i] = NULL;
-		if (napii)
-			qdf_mem_free(napii);
+	}
+
+	if (!napid->ce_map) {
+		hif_napi_cpu_deinit(hif_ctx);
+		qdf_spinlock_destroy(&napid->lock);
+		napid->state = 0;
 	}
 
 hnc_err:
@@ -384,12 +410,13 @@ int hif_napi_destroy(struct hif_opaque_softc *hif_ctx,
 				  napii->napi.dev_list.prev,
 				  napii->napi.dev_list.next);
 			NAPI_DEBUG("dev.napi_l.prv=0x%pK, next=0x%pK",
-				   napii->netdev.napi_list.prev,
-				   napii->netdev.napi_list.next);
+				   napii->netdev->napi_list.prev,
+				   napii->netdev->napi_list.next);
 
 			qdf_lro_deinit(napii->lro_ctx);
 			netif_napi_del(&(napii->napi));
 			hif_deinit_rx_thread_napi(napii);
+			free_netdev(napii->netdev);
 
 			napid->ce_map &= ~(0x01 << ce);
 			napid->napis[ce] = NULL;
@@ -587,7 +614,7 @@ int hif_napi_event(struct hif_opaque_softc *hif_ctx, enum qca_napi_event event,
 	}
 
 	case NAPI_EVT_TPUT_STATE: {
-		tput_mode = (enum qca_napi_tput_state)data;
+		tput_mode = (enum qca_napi_tput_state)(uintptr_t)data;
 		if (tput_mode == QCA_NAPI_TPUT_LO) {
 			/* from TPUT_HI -> TPUT_LO */
 			NAPI_DEBUG("%s: Moving to napi_tput_LO state",
@@ -1145,7 +1172,6 @@ static int hnc_link_clusters(struct qca_napi_data *napid)
 	int rc = 0;
 
 	int i;
-	int it = 0;
 	uint32_t cl_done = 0x0;
 	int cl, curcl, curclhead = 0;
 	int more;
@@ -1159,7 +1185,7 @@ static int hnc_link_clusters(struct qca_napi_data *napid)
 
 	do {
 		more = 0;
-		it++; curcl = -1;
+		curcl = -1;
 		for (i = 0; i < NR_CPUS; i++) {
 			cl = cpus[i].cluster_id;
 			NAPI_DEBUG("Processing cpu[%d], cluster=%d\n",
