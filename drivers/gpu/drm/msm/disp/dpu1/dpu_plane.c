@@ -274,10 +274,9 @@ static void _dpu_plane_set_qos_lut(struct drm_plane *plane,
 	cfg.danger_lut = pdpu->catalog->perf->danger_lut_tbl[lut_usage];
 	cfg.safe_lut = pdpu->catalog->perf->safe_lut_tbl[lut_usage];
 
-	if (pipe->sspp->idx != SSPP_CURSOR0 &&
-	    pipe->sspp->idx != SSPP_CURSOR1 &&
-	    pdpu->is_rt_pipe)
-		cfg.danger_safe_en = true;
+	cfg.danger_safe_en = pipe->sspp->idx != SSPP_CURSOR0 &&
+			     pipe->sspp->idx != SSPP_CURSOR1 &&
+			     pdpu->is_rt_pipe;
 
 	DPU_DEBUG_PLANE(pdpu, "pnum:%d ds:%d is_rt:%d\n",
 		pdpu->pipe - SSPP_VIG0,
