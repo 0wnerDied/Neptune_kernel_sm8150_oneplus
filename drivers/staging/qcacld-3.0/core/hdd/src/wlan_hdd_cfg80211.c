@@ -23606,17 +23606,21 @@ __wlan_hdd_cfg80211_set_ap_channel_width(struct wiphy *wiphy,
  * wlan_hdd_cfg80211_set_ap_channel_width() - set ap channel bandwidth
  * @wiphy: Pointer to wiphy
  * @dev: Pointer to network device
+ * @link_id: cfg80211 AP link index
  * @chandef: Pointer to channel definition parameter
  *
  * Return: 0 for success, non-zero for failure
  */
 static int
 wlan_hdd_cfg80211_set_ap_channel_width(struct wiphy *wiphy,
-				       struct net_device *dev,
+				       struct net_device *dev, unsigned int link_id,
 				       struct cfg80211_chan_def *chandef)
 {
 	int errno;
 	struct osif_vdev_sync *vdev_sync;
+
+	if (link_id)
+		return -EOPNOTSUPP;
 
 	errno = osif_vdev_sync_op_start(dev, &vdev_sync);
 	if (errno)
@@ -23809,8 +23813,9 @@ int wlan_hdd_change_hw_mode_for_given_chnl(struct hdd_adapter *adapter,
 
 #ifdef FEATURE_MONITOR_MODE_SUPPORT
 /**
- * wlan_hdd_cfg80211_set_mon_ch() - Set monitor mode capture channel
+ * __wlan_hdd_cfg80211_set_mon_ch() - Set monitor mode capture channel
  * @wiphy: Handle to struct wiphy to get handle to module context.
+ * @dev: monitor network device
  * @chandef: Contains information about the capture channel to be set.
  *
  * This interface is called if and only if monitor mode interface alone is
@@ -23819,6 +23824,7 @@ int wlan_hdd_change_hw_mode_for_given_chnl(struct hdd_adapter *adapter,
  * Return: 0 success or error code on failure.
  */
 static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
+				       struct net_device *dev,
 				       struct cfg80211_chan_def *chandef)
 {
 	struct hdd_context *hdd_ctx = wiphy_priv(wiphy);
@@ -23843,9 +23849,9 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
 
 	mac_handle = hdd_ctx->mac_handle;
 
-	adapter = hdd_get_adapter(hdd_ctx, QDF_MONITOR_MODE);
-	if (!adapter)
-		return -EIO;
+	adapter = WLAN_HDD_GET_PRIV_PTR(dev);
+	if (adapter->device_mode != QDF_MONITOR_MODE)
+		return -EOPNOTSUPP;
 
 	hdd_debug("%s: set monitor mode freq %d",
 		  adapter->dev->name, chandef->chan->center_freq);
@@ -23957,6 +23963,7 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
 /**
  * wlan_hdd_cfg80211_set_mon_ch() - Set monitor mode capture channel
  * @wiphy: Handle to struct wiphy to get handle to module context.
+ * @dev: monitor network device
  * @chandef: Contains information about the capture channel to be set.
  *
  * This interface is called if and only if monitor mode interface alone is
@@ -23965,16 +23972,20 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
  * Return: 0 success or error code on failure.
  */
 static int wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
-				       struct cfg80211_chan_def *chandef)
+				       struct net_device *dev,
+				      struct cfg80211_chan_def *chandef)
 {
 	struct osif_psoc_sync *psoc_sync;
 	int errno;
+
+	if (!dev)
+		return -EINVAL;
 
 	errno = osif_psoc_sync_op_start(wiphy_dev(wiphy), &psoc_sync);
 	if (errno)
 		return errno;
 
-	errno = __wlan_hdd_cfg80211_set_mon_ch(wiphy, chandef);
+	errno = __wlan_hdd_cfg80211_set_mon_ch(wiphy, dev, chandef);
 
 	osif_psoc_sync_op_stop(psoc_sync);
 
