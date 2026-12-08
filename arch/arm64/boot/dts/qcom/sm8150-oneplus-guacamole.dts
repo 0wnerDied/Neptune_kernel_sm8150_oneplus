@@ -39,6 +39,15 @@
 		pinctrl-names = "default";
 	};
 
+	vendor {
+		compatible = "simple-mfd";
+
+		infrared_pl {
+			compatible = "oneplus,guacamole-ir-proximity";
+			vdd-supply = <&vreg_l9c_2p9>;
+		};
+	};
+
 	chosen {
 		#address-cells = <2>;
 		#size-cells = <2>;
