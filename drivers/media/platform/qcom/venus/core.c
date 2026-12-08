@@ -1419,7 +1419,52 @@ static struct platform_driver qcom_venus_driver = {
 	},
 	.shutdown = venus_core_shutdown,
 };
-module_platform_driver(qcom_venus_driver);
+
+static int venus_protected_context_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	int ret;
+
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+
+	dma_set_max_seg_size(dev, U32_MAX);
+	dma_set_seg_boundary(dev, U32_MAX);
+	return 0;
+}
+
+static const struct of_device_id venus_protected_context_match[] = {
+	{ .compatible = "qcom,sm8150-venus-secure-context" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, venus_protected_context_match);
+
+static struct platform_driver venus_protected_context_driver = {
+	.probe = venus_protected_context_probe,
+	.driver = {
+		.name = "qcom-venus-protected-context",
+		.of_match_table = venus_protected_context_match,
+		.suppress_bind_attrs = true,
+	},
+};
+
+static struct platform_driver * const venus_drivers[] = {
+	&venus_protected_context_driver,
+	&qcom_venus_driver,
+};
+
+static int __init venus_init(void)
+{
+	return platform_register_drivers(venus_drivers, ARRAY_SIZE(venus_drivers));
+}
+module_init(venus_init);
+
+static void __exit venus_exit(void)
+{
+	platform_unregister_drivers(venus_drivers, ARRAY_SIZE(venus_drivers));
+}
+module_exit(venus_exit);
 
 MODULE_DESCRIPTION("Qualcomm Venus video encoder and decoder driver");
 MODULE_IMPORT_NS("DMA_BUF");
