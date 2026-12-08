@@ -30,6 +30,24 @@ enum samsung_oneplus_hbm_state {
 	SAMSUNG_ONEPLUS_HBM_UNKNOWN,
 };
 
+enum samsung_oneplus_seed_mode {
+	SAMSUNG_ONEPLUS_SEED_NONE,
+	SAMSUNG_ONEPLUS_SEED_SRGB,
+	SAMSUNG_ONEPLUS_SEED_P3,
+	SAMSUNG_ONEPLUS_SEED_WIDE,
+	SAMSUNG_ONEPLUS_SEED_CUSTOM_SRGB,
+	SAMSUNG_ONEPLUS_SEED_CUSTOM_P3,
+	SAMSUNG_ONEPLUS_SEED_COUNT,
+};
+
+struct samsung_oneplus_dsc;
+
+struct samsung_oneplus_seed_attr {
+	struct device_attribute attr;
+	struct samsung_oneplus_dsc *ctx;
+	enum samsung_oneplus_seed_mode mode;
+};
+
 struct samsung_oneplus_dsc {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
@@ -42,10 +60,14 @@ struct samsung_oneplus_dsc {
 	struct mutex sysfs_lock; /* Protect connector attribute lifetime. */
 	struct device_attribute loading_effect_attr;
 	struct device_attribute hbm_attr;
-	struct attribute *connector_attrs[3];
+	struct samsung_oneplus_seed_attr seed_attrs[SAMSUNG_ONEPLUS_SEED_COUNT - 1];
+	struct attribute *connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 2];
 	struct attribute_group connector_group;
 	struct drm_connector *sysfs_connector;
 	enum samsung_oneplus_hbm_state hbm_state;
+	enum samsung_oneplus_seed_mode selected_seed;
+	unsigned long requested_seeds;
+	bool seed_applied;
 	u16 brightness;
 	u8 control_display;
 	bool shutting_down;
@@ -103,6 +125,136 @@ static int samsung_oneplus_dsc_loading_write(struct mipi_dsi_device *dsi,
 	/* Keep the vendor's long packet type for two-byte payloads. */
 	return samsung_oneplus_dsc_write(dsi, MIPI_DSI_GENERIC_LONG_WRITE,
 					MIPI_DSI_MSG_USE_LPM, payload, len);
+}
+
+static const struct {
+	const char *name;
+	u16 flags;
+	u8 offset_wait_ms;
+	u8 matrix[22];
+} samsung_oneplus_seeds[] = {
+	[SAMSUNG_ONEPLUS_SEED_SRGB] = {
+		.name = "native_display_srgb_color_mode",
+		.flags = MIPI_DSI_MSG_USE_LPM,
+		.matrix = { 0x67, 0xcb, 0x06, 0x02, 0x35, 0xea, 0x12, 0x04,
+			    0x02, 0xbe, 0x36, 0xe7, 0xca, 0xc3, 0x0c, 0xc6,
+			    0xf6, 0xf6, 0x12, 0xf9, 0xfd, 0xdb },
+	},
+	[SAMSUNG_ONEPLUS_SEED_P3] = {
+		.name = "native_display_p3_mode",
+		.flags = MIPI_DSI_MSG_USE_LPM,
+		.matrix = { 0x67, 0xd0, 0x02, 0x00, 0x08, 0xe2, 0x01, 0x04,
+			    0x00, 0xee, 0x0e, 0xf2, 0xea, 0xea, 0x01, 0xef,
+			    0xed, 0xe8, 0x00, 0xfe, 0xff, 0xf2 },
+	},
+	[SAMSUNG_ONEPLUS_SEED_WIDE] = {
+		.name = "native_display_wide_color_mode",
+		.flags = MIPI_DSI_MSG_USE_LPM,
+		.matrix = { 0x67, 0xff, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00,
+			    0x00, 0xff, 0x00, 0xff, 0xff, 0xff, 0x00, 0xff,
+			    0xff, 0xff, 0x00, 0xff, 0xff, 0xff },
+	},
+	[SAMSUNG_ONEPLUS_SEED_CUSTOM_SRGB] = {
+		.name = "native_display_customer_srgb_mode",
+		.offset_wait_ms = 16,
+		.matrix = { 0x67, 0xcb, 0x06, 0x02, 0x35, 0xea, 0x12, 0x04,
+			    0x02, 0xbe, 0x36, 0xe7, 0xca, 0xc3, 0x0c, 0xc6,
+			    0xf6, 0xf6, 0x12, 0xff, 0xff, 0xff },
+	},
+	[SAMSUNG_ONEPLUS_SEED_CUSTOM_P3] = {
+		.name = "native_display_customer_p3_mode",
+		.offset_wait_ms = 16,
+		.matrix = { 0x67, 0xd0, 0x02, 0x00, 0x08, 0xe2, 0x01, 0x04,
+			    0x00, 0xee, 0x0e, 0xf2, 0xea, 0xea, 0x01, 0xef,
+			    0xed, 0xe8, 0x00, 0xff, 0xff, 0xff },
+	},
+};
+
+static int samsung_oneplus_dsc_set_seed(struct samsung_oneplus_dsc *ctx,
+					enum samsung_oneplus_seed_mode mode)
+{
+	static const u8 select[] = { 0x81, 0x80 };
+	static const u8 unlock[] = { 0xf0, 0x5a, 0x5a };
+	static const u8 offset[] = { 0xb0, 0x02 };
+	static const u8 update[] = { 0x67, 0x00, 0x00 };
+	static const u8 lock[] = { 0xf0, 0xa5, 0xa5 };
+	const typeof(*samsung_oneplus_seeds) *seed = &samsung_oneplus_seeds[mode];
+	const struct {
+		const u8 *data;
+		size_t size;
+		unsigned int wait_ms;
+	} commands[] = {
+		{ select, sizeof(select), 0 },
+		{ unlock, sizeof(unlock), 0 },
+		{ offset, sizeof(offset), seed->offset_wait_ms },
+		{ seed->matrix, sizeof(seed->matrix), 0 },
+		{ update, sizeof(update), 0 },
+	};
+	int ret, lock_ret;
+	unsigned int i;
+
+	lockdep_assert_held(&ctx->io_lock);
+
+	for (i = 0; i < ARRAY_SIZE(commands); i++) {
+		ret = samsung_oneplus_dsc_write(ctx->dsi, MIPI_DSI_GENERIC_LONG_WRITE,
+						seed->flags, commands[i].data,
+						commands[i].size);
+		if (ret)
+			break;
+		if (commands[i].wait_ms)
+			fsleep(commands[i].wait_ms * USEC_PER_MSEC);
+	}
+
+	lock_ret = samsung_oneplus_dsc_write(ctx->dsi, MIPI_DSI_GENERIC_LONG_WRITE,
+					     seed->flags, lock, sizeof(lock));
+	return ret ?: lock_ret;
+}
+
+static ssize_t seed_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	struct samsung_oneplus_seed_attr *seed = container_of(attr, typeof(*seed), attr);
+	struct samsung_oneplus_dsc *ctx = seed->ctx;
+	bool enabled;
+
+	guard(mutex)(&ctx->io_lock);
+	enabled = ctx->requested_seeds & BIT(seed->mode);
+	if (enabled && ctx->prepared && seed->mode == ctx->selected_seed &&
+	    !ctx->seed_applied)
+		return -EIO;
+
+	return sysfs_emit(buf, "%d\n", enabled);
+}
+
+static ssize_t seed_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct samsung_oneplus_seed_attr *seed = container_of(attr, typeof(*seed), attr);
+	struct samsung_oneplus_dsc *ctx = seed->ctx;
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&ctx->io_lock);
+	if (!enable) {
+		/* The vendor's per-mode off command sets are empty. */
+		ctx->requested_seeds &= ~BIT(seed->mode);
+		return count;
+	}
+
+	if (ctx->prepared) {
+		ret = samsung_oneplus_dsc_set_seed(ctx, seed->mode);
+		ctx->seed_applied = !ret;
+		if (ret)
+			return ret;
+	}
+
+	ctx->selected_seed = seed->mode;
+	ctx->requested_seeds |= BIT(seed->mode);
+	return count;
 }
 
 struct samsung_oneplus_hbm_cmd {
@@ -566,6 +718,13 @@ static int samsung_oneplus_dsc_prepare(struct drm_panel *panel)
 		goto disable_supplies;
 	}
 
+	if (ctx->requested_seeds & BIT(ctx->selected_seed)) {
+		ret = samsung_oneplus_dsc_set_seed(ctx, ctx->selected_seed);
+		ctx->seed_applied = !ret;
+		if (ret)
+			dev_warn(dev, "Failed to restore color profile: %d\n", ret);
+	}
+
 	ctx->loading_effect_applied = true;
 	if (ctx->loading_effect_requested) {
 		ret = samsung_oneplus_dsc_set_loading_effect(ctx, ctx->loading_effect);
@@ -722,6 +881,7 @@ samsung_oneplus_dsc_create_backlight(struct samsung_oneplus_dsc *ctx)
 static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 {
 	struct device *dev = &dsi->dev;
+	enum samsung_oneplus_seed_mode mode;
 	struct samsung_oneplus_dsc *ctx;
 	int ret;
 
@@ -754,6 +914,23 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 	sysfs_attr_init(&ctx->hbm_attr.attr);
 	ctx->connector_attrs[0] = &ctx->loading_effect_attr.attr;
 	ctx->connector_attrs[1] = &ctx->hbm_attr.attr;
+	for (mode = SAMSUNG_ONEPLUS_SEED_SRGB; mode < SAMSUNG_ONEPLUS_SEED_COUNT;
+	     mode++) {
+		struct samsung_oneplus_seed_attr *seed = &ctx->seed_attrs[mode - 1];
+
+		seed->ctx = ctx;
+		seed->mode = mode;
+		seed->attr = (struct device_attribute){
+			.attr = {
+				.name = samsung_oneplus_seeds[mode].name,
+				.mode = 0644,
+			},
+			.show = seed_show,
+			.store = seed_store,
+		};
+		sysfs_attr_init(&seed->attr.attr);
+		ctx->connector_attrs[mode + 1] = &seed->attr.attr;
+	}
 	ctx->connector_group.attrs = ctx->connector_attrs;
 
 	dsi->lanes = 4;
