@@ -1242,6 +1242,7 @@ int qdf_get_pidx(void);
  * Return : Nothing
  *
  */
+__printf(4, 5)
 void QDF_PRINT_INFO(unsigned int idx, QDF_MODULE_ID module,
 		    QDF_TRACE_LEVEL level,
 		    char *str_format, ...);
@@ -1279,11 +1280,12 @@ struct category_name_info {
  * Return: nothing
  *
  */
+__printf(4, 0)
 void qdf_trace_msg_cmn(unsigned int idx,
-			QDF_MODULE_ID category,
-			QDF_TRACE_LEVEL verbose,
-			const char *str_format,
-			va_list val);
+		       QDF_MODULE_ID category,
+		       QDF_TRACE_LEVEL verbose,
+		       const char *str_format,
+		       va_list val);
 
 /**
  * struct qdf_print_ctrl: QDF Print Control structure
