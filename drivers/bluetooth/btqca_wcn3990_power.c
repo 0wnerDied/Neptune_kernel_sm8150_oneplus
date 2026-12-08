@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Qualcomm WCN3990 power control for the Guacamole Android HAL. */
+#include <linux/btqca_wcn3990_power.h>
 #include <linux/compat.h>
 #include <linux/fs.h>
 #include <linux/gpio/consumer.h>
@@ -8,6 +9,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -62,6 +64,33 @@ struct qca_btpower {
 	u32 chipset_version;
 	bool present;
 };
+
+bool qca_wcn3990_is_powered(struct device_node *np)
+{
+	struct platform_device *pdev __free(platform_device_put) = NULL;
+	struct qca_btpower *power;
+	unsigned int i;
+
+	if (!of_device_is_compatible(np, "oneplus,guacamole-btpower"))
+		return false;
+
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return false;
+
+	guard(device)(&pdev->dev);
+	if (!device_is_bound(&pdev->dev))
+		return false;
+
+	power = platform_get_drvdata(pdev);
+	guard(mutex)(&power->lock);
+	for (i = 0; i < ARRAY_SIZE(power->rails); i++) {
+		if (!power->rails[i].enabled)
+			return false;
+	}
+	return true;
+}
+EXPORT_SYMBOL_GPL(qca_wcn3990_is_powered);
 
 static int qca_btpower_disable(struct qca_btpower *power)
 {

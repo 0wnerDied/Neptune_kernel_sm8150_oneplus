@@ -55,7 +55,7 @@
 		over-voltage-threshold-microvolt = <4500000>;
 	};
 
-	bluetooth-power {
+	bluetooth_power: bluetooth-power {
 		compatible = "oneplus,guacamole-btpower";
 		oneplus,uart = <&uart13>;
 		sw-ctrl-gpios = <&tlmm 50 GPIO_ACTIVE_HIGH>;

@@ -30,6 +30,10 @@ properties:
     const: 1
     description: 0 selects SCO and A2DP playback, 1 selects SCO capture.
 
+  qcom,bt-power:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Bluetooth power controller used to report radio power state.
+
 required:
   - compatible
   - reg

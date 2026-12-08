@@ -41,7 +41,75 @@
 	status = "okay";
 };
 
+&soc {
+	bt_bam: dma-controller@17204000 {
+		compatible = "qcom,bam-v1.7.4", "qcom,bam-v1.7.0";
+		reg = <0 0x17204000 0 0x20000>;
+		interrupts = <GIC_SPI 292 IRQ_TYPE_LEVEL_HIGH>;
+		#dma-cells = <1>;
+		iommus = <&apps_smmu 0x1b53 0>;
+		num-channels = <31>;
+		qcom,controlled-remotely;
+		qcom,ee = <1>;
+		qcom,num-ees = <2>;
+	};
+
+	slim-ngd@17240000 {
+		compatible = "qcom,sm8150-bt-slim-ngd";
+		reg = <0 0x17240000 0 0x2c000>;
+		interrupts = <GIC_SPI 291 IRQ_TYPE_LEVEL_HIGH>;
+		qcom,bam-dma = <&bt_bam>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		slim@3 {
+			reg = <3>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+
+			wcn3990: codec@1,0 {
+				compatible = "slim217,220";
+				reg = <1 0>;
+				qcom,bt-power = <&bluetooth_power>;
+				#sound-dai-cells = <1>;
+			};
+		};
+	};
+};
+
 &tavil_sound {
+	slim7-rx-dai-link {
+		link-name = "SLIMBUS_7_RX";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_7_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&wcn3990 0>;
+		};
+	};
+
+	slim7-tx-dai-link {
+		link-name = "SLIMBUS_7_TX";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_7_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&wcn3990 1>;
+		};
+	};
+
 	ultrasound-rx-dai-link {
 		link-name = "Quaternary MI2S_RX Hostless Playback";
 
