@@ -18,6 +18,16 @@
 		display0 = &framebuffer0;
 	};
 
+
+	touch_vdd: regulator-touch-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "touch-vdd-1p8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		pinctrl-0 = <&touch_vdd_state>;
+		pinctrl-names = "default";
+	};
+
 	chosen {
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -45,4 +55,62 @@
 
 &dispcc {
 	status = "disabled";
+};
+
+&gpi_dma2 {
+	status = "okay";
+};
+
+&i2c17 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	touchscreen@48 {
+		compatible = "samsung,s6sy761";
+		reg = <0x48>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <122 IRQ_TYPE_LEVEL_LOW>;
+
+		avdd-supply = <&vreg_l17a_3p0>;
+		vdd-supply = <&touch_vdd>;
+
+		pinctrl-0 = <&touch_irq_state>, <&touch_reset_state>;
+		pinctrl-names = "default";
+
+		touchscreen-size-x = <1440>;
+		touchscreen-size-y = <3120>;
+	};
+};
+
+&qupv3_id_2 {
+	status = "okay";
+};
+
+&tlmm {
+	touch_irq_state: touch-irq-state {
+		pins = "gpio122";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	touch_reset_state: touch-reset-state {
+		pins = "gpio54";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+		output-high;
+	};
+
+	touch_vdd_state: touch-vdd-state {
+		pins = "gpio119";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+};
+
+&vreg_l17a_3p0 {
+	regulator-min-microvolt = <3008000>;
 };
