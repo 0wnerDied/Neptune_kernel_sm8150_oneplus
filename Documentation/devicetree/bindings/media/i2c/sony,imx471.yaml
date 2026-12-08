@@ -18,10 +18,27 @@ description:
 
 allOf:
   - $ref: /schemas/media/video-interface-devices.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: oneplus,guacamole-imx471
+    then:
+      required:
+        - power-domains
+        - reset-gpios
+        - vana-enable-gpios
+    else:
+      properties:
+        vana-enable-gpios: false
 
 properties:
   compatible:
-    const: sony,imx471
+    oneOf:
+      - const: sony,imx471
+      - items:
+          - const: oneplus,guacamole-imx471
+          - const: sony,imx471
 
   reg:
     maxItems: 1
@@ -31,7 +48,7 @@ properties:
     maxItems: 1
 
   vana-supply:
-    description: Analog power supply (2.8 V)
+    description: Analog power supply or source upstream of an external gate
 
   vdig-supply:
     description: Digital core power supply (1.05 V)
@@ -39,8 +56,16 @@ properties:
   vif-supply:
     description: I/O interface power supply (1.8 V)
 
+  power-domains:
+    description: Power domain supplying the external clock on OnePlus 7 Pro
+    maxItems: 1
+
   reset-gpios:
     description: Sensor reset (XCLR) GPIO
+    maxItems: 1
+
+  vana-enable-gpios:
+    description: Active-high enable of the external analogue supply gate.
     maxItems: 1
 
   port:
