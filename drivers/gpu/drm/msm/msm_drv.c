@@ -9,6 +9,7 @@
 #include <linux/fault-inject.h>
 #include <linux/debugfs.h>
 #include <linux/of_address.h>
+#include <linux/soc/qcom/kgsl.h>
 #include <linux/uaccess.h>
 
 #include <drm/drm_drv.h>
@@ -867,24 +868,35 @@ static const struct drm_driver msm_driver = {
 	.patchlevel         = MSM_VERSION_PATCHLEVEL,
 };
 
+#define MSM_KMS_DRIVER_OPS						\
+	.driver_features    = DRIVER_FEATURES_KMS,			\
+	.open               = msm_open,				\
+	.postclose          = msm_postclose,				\
+	.dumb_create        = msm_gem_dumb_create,			\
+	.dumb_map_offset    = drm_gem_dumb_map_offset,			\
+	.gem_prime_import_sg_table = msm_gem_prime_import_sg_table,	\
+	MSM_FBDEV_DRIVER_OPS,						\
+	.show_fdinfo        = msm_show_fdinfo,				\
+	.fops               = &fops,					\
+	.desc               = "MSM Snapdragon DRM",			\
+	.major              = MSM_VERSION_MAJOR,			\
+	.minor              = MSM_VERSION_MINOR,			\
+	.patchlevel         = MSM_VERSION_PATCHLEVEL
+
 static const struct drm_driver msm_kms_driver = {
-	.driver_features    = DRIVER_FEATURES_KMS,
-	.open               = msm_open,
-	.postclose          = msm_postclose,
-	.dumb_create        = msm_gem_dumb_create,
-	.dumb_map_offset    = drm_gem_dumb_map_offset,
-	.gem_prime_import_sg_table = msm_gem_prime_import_sg_table,
+	MSM_KMS_DRIVER_OPS,
 #ifdef CONFIG_DEBUG_FS
 	.debugfs_init       = msm_debugfs_init,
 #endif
-	MSM_FBDEV_DRIVER_OPS,
-	.show_fdinfo        = msm_show_fdinfo,
-	.fops               = &fops,
 	.name               = "msm-kms",
-	.desc               = "MSM Snapdragon DRM",
-	.major              = MSM_VERSION_MAJOR,
-	.minor              = MSM_VERSION_MINOR,
-	.patchlevel         = MSM_VERSION_PATCHLEVEL,
+};
+
+static const struct drm_driver msm_guacamole_kms_driver = {
+	MSM_KMS_DRIVER_OPS,
+#ifdef CONFIG_DEBUG_FS
+	.debugfs_init       = msm_debugfs_init,
+#endif
+	.name               = "msm_drm",
 };
 
 static const struct drm_driver msm_gpu_driver = {
@@ -1040,11 +1052,14 @@ static int add_gpu_components(struct device *dev,
 
 static int msm_drm_bind(struct device *dev)
 {
-	return msm_drm_init(dev,
-			    msm_gpu_no_components() ?
-				    &msm_kms_driver :
-				    &msm_driver,
-			    NULL);
+	const struct drm_driver *driver = &msm_driver;
+
+	if (qcom_kgsl_enabled_for_board())
+		driver = &msm_guacamole_kms_driver;
+	else if (msm_gpu_no_components())
+		driver = &msm_kms_driver;
+
+	return msm_drm_init(dev, driver, NULL);
 }
 
 static void msm_drm_unbind(struct device *dev)
