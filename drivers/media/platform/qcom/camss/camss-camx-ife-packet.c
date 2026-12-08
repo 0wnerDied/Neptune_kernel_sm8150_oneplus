@@ -5,18 +5,14 @@
 #include <uapi/linux/qcom-cam-isp.h>
 
 #include "camss-camx-priv.h"
-#include "camss-vfe-17x.h"
 
 #define CAMX_IFE_PACKET_INIT		0x0f000000
 #define CAMX_IFE_PACKET_UPDATE		0x0f000001
-#define CAMX_IFE_CMD_DIRECT		5
 #define CAMX_IFE_CMD_GENERIC		9
-#define CAMX_IFE_META_COMMON		3
 #define CAMX_IFE_META_GENERIC_COMMON	12
 #define CAMX_IFE_MAX_BLOB_BYTES		512
 #define CAMX_IFE_MAX_RDI		4
-#define CAMX_IFE_MAX_IQ_BYTES		512
-#define CAMX_CDM_REG_CONT		3
+#define CAMX_IFE_MAX_PATCHES		32
 #define CAMX_IO_OUTPUT			2
 #define CAMX_IO_MAX_PLANES		3
 
@@ -101,122 +97,6 @@ struct camx_ife_bandwidth {
 	struct camx_ife_bw_path right;
 	struct camx_ife_bw_path rdi[CAMX_IFE_MAX_RDI];
 };
-
-struct camx_ife_camif {
-	u32 crop_width;
-	u32 crop_height;
-	bool flush_halt;
-};
-
-static int camx_ife_raw_register(struct camx_ife_camif *camif, u32 reg, u32 value)
-{
-	const u32 camif_cfg = VFE_CAMIF_CFG_RAW_CROP_EN | VFE_CAMIF_CFG_VFE_OUTPUT_EN |
-			      VFE_CAMIF_CFG_BUS_OUTPUT_EN;
-
-	switch (reg) {
-	case VFE_CAMIF_CMD:
-		return value == VFE_CAMIF_CLEAR_STATUS ? 0 : -EOPNOTSUPP;
-	case VFE_CAMIF_CFG:
-		return value == camif_cfg ? 0 : -EOPNOTSUPP;
-	case VFE_CAMIF_IRQ_SUBSAMPLE_PATTERN:
-		return value == 1 ? 0 : -EOPNOTSUPP;
-	case VFE_CAMIF_RAW_CROP_WIDTH:
-		camif->crop_width = value;
-		return 0;
-	case VFE_CAMIF_RAW_CROP_HEIGHT:
-		camif->crop_height = value;
-		return 0;
-	case VFE_MODULE_ZOOM_EN:
-		return value & VFE_ZOOM_PIXEL_RAW_DUMP_EN ? 0 : -EOPNOTSUPP;
-	case VFE_RAW_DUMP_CFG:
-		return value == VFE_RAW_DUMP_CAMIF ? 0 : -EOPNOTSUPP;
-	case VFE_DSP_TO_SEL:
-		return value ? -EOPNOTSUPP : 0;
-	case VFE_ISP_FLUSH_HALT_CFG:
-		if (value != VFE_ISP_FLUSH_HALT_CAMIF)
-			return -EOPNOTSUPP;
-		camif->flush_halt = true;
-		return 0;
-	case VFE_CAMIF_LINE_SKIP:
-	case VFE_CAMIF_PIXEL_SKIP:
-	case VFE_CAMIF_SKIP_PERIOD:
-		/* CAMIF subsampling is disabled on this route. */
-		return 0;
-	case 0x040: /* Lens module enable. */
-	case 0x044: /* Statistics module enable. */
-	case 0x048: /* Color module enable. */
-	case 0xaac: /* Statistics configuration. */
-	case 0xd8c: /* DS4 luma crop, round and clamp. */
-	case 0xdac: /* DS4 chroma crop, round and clamp. */
-	case 0xdcc: /* DS16 luma crop, round and clamp. */
-	case 0xdec: /* DS16 chroma crop, round and clamp. */
-	case 0xe0c: /* Full luma crop, round and clamp. */
-	case 0xe2c: /* Full chroma crop, round and clamp. */
-	case 0xe4c: /* Face-detection luma crop, round and clamp. */
-	case 0xe6c: /* Face-detection chroma crop, round and clamp. */
-	case 0xfb0: /* Display module enable. */
-	case 0x10cc: /* Display DS4 luma crop, round and clamp. */
-	case 0x10e8: /* Display DS4 chroma crop, round and clamp. */
-	case 0x1104: /* Display DS16 luma crop, round and clamp. */
-	case 0x1120: /* Display DS16 chroma crop, round and clamp. */
-	case 0x1134: /* Display full luma crop, round and clamp. */
-	case 0x1148: /* Display full chroma crop, round and clamp. */
-		/* The CAMIF tap bypasses these image-processing stages. */
-		return 0;
-	default:
-		return -EOPNOTSUPP;
-	}
-}
-
-static int camx_ife_parse_direct(struct cam_crm_memory *mem, const struct camx_cmd_buf *desc,
-				 const struct v4l2_pix_format_mplane *pix, bool *flush_halt)
-{
-	struct camx_ife_camif camif = {
-		.crop_width = pix->width - 1,
-		.crop_height = pix->height - 1,
-	};
-	u32 data[CAMX_IFE_MAX_IQ_BYTES / sizeof(u32)];
-	unsigned int words = desc->length / sizeof(u32);
-	unsigned int idx = 0;
-	int ret;
-
-	if (desc->type != CAMX_IFE_CMD_DIRECT || desc->metadata != CAMX_IFE_META_COMMON)
-		return -EOPNOTSUPP;
-	if (desc->size < sizeof(u32) || desc->length > desc->size || desc->length > sizeof(data) ||
-	    !IS_ALIGNED(desc->offset | desc->length, sizeof(u32)))
-		return -EINVAL;
-	ret = camss_camx_read(mem, desc->handle, desc->offset, desc->size,
-			      max_t(size_t, desc->length, sizeof(u32)), data);
-	if (ret)
-		return ret;
-
-	while (idx < words) {
-		u32 header, reg, count;
-		unsigned int i;
-
-		if (words - idx < 2)
-			return -EINVAL;
-		header = data[idx++];
-		reg = data[idx++];
-		if (header >> 24 != CAMX_CDM_REG_CONT)
-			return -EOPNOTSUPP;
-		count = header & 0xffff;
-		if (header & GENMASK(23, 16) || !count || count > words - idx ||
-		    reg > GENMASK(23, 0) || !IS_ALIGNED(reg, sizeof(u32)))
-			return -EINVAL;
-		for (i = 0; i < count; i++) {
-			ret = camx_ife_raw_register(&camif, reg + i * sizeof(u32), data[idx++]);
-			if (ret)
-				return ret;
-		}
-	}
-
-	if (camif.crop_width != pix->width - 1 || camif.crop_height != pix->height - 1)
-		return -EOPNOTSUPP;
-	*flush_halt = camif.flush_halt;
-
-	return 0;
-}
 
 static int camx_ife_read_section(struct cam_crm_memory *mem,
 				 const struct cam_config_dev_cmd *cmd,
@@ -398,8 +278,9 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 {
 	struct camx_packet pkt;
 	struct camx_cmd_buf buffers[2];
+	struct camx_packet_patch patches[CAMX_IFE_MAX_PATCHES];
 	struct camx_ife_io io;
-	size_t cmds_size;
+	size_t cmds_size, sections_end;
 	int ret;
 
 	if (cmd->packet_handle > U32_MAX || cmd->offset > SIZE_MAX ||
@@ -411,7 +292,7 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 	if (ret)
 		return ret;
 	/* shortcut: one native RAW route until additional IFE outputs are supported. */
-	if (pkt.flags || pkt.num_patches || !pkt.num_cmd_buf ||
+	if (pkt.flags || pkt.num_patches > ARRAY_SIZE(patches) || !pkt.num_cmd_buf ||
 	    pkt.num_cmd_buf > ARRAY_SIZE(buffers) || pkt.num_io_configs > 1)
 		return -EOPNOTSUPP;
 	if (pkt.padding)
@@ -434,9 +315,28 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 				    cmds_size, buffers);
 	if (ret)
 		return ret;
+	sections_end = (size_t)pkt.cmd_buf_offset + cmds_size;
+	if (pkt.num_io_configs) {
+		if (pkt.io_configs_offset < sections_end)
+			return -EINVAL;
+		ret = camx_ife_read_section(mem, cmd, &pkt, pkt.io_configs_offset,
+					    sizeof(io), &io);
+		if (ret)
+			return ret;
+		sections_end = (size_t)pkt.io_configs_offset + sizeof(io);
+	}
+	if (pkt.num_patches) {
+		if (pkt.patch_offset < sections_end)
+			return -EINVAL;
+		ret = camx_ife_read_section(mem, cmd, &pkt, pkt.patch_offset,
+					    pkt.num_patches * sizeof(patches[0]), patches);
+		if (ret)
+			return ret;
+	}
 	if (pkt.kmd_cmd_buf_index || pkt.kmd_cmd_buf_offset != buffers[0].length)
 		return -EINVAL;
-	ret = camx_ife_parse_direct(mem, &buffers[0], pix, &config->flush_halt);
+	ret = camss_camx_parse_ife_iq(mem, &buffers[0], pix, patches, pkt.num_patches,
+				      &config->flush_halt);
 	if (ret)
 		return ret;
 	if (pkt.num_cmd_buf == ARRAY_SIZE(buffers)) {
@@ -446,12 +346,6 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 	}
 	if (!pkt.num_io_configs)
 		return 0;
-
-	if (pkt.io_configs_offset < pkt.cmd_buf_offset + cmds_size)
-		return -EINVAL;
-	ret = camx_ife_read_section(mem, cmd, &pkt, pkt.io_configs_offset, sizeof(io), &io);
-	if (ret)
-		return ret;
 
 	return camx_ife_parse_io(&io, pix, &config->output);
 }

@@ -193,8 +193,7 @@ struct cam_crm_buffer *cam_crm_mem_get(struct cam_crm_memory *mem, u32 handle)
 	return buffer;
 }
 
-static bool cam_crm_in_range(const struct cam_crm_buffer *buffer,
-			     size_t offset, size_t len)
+bool cam_crm_mem_in_range(const struct cam_crm_buffer *buffer, size_t offset, size_t len)
 {
 	return len && offset < buffer->len && len <= buffer->len - offset;
 }
@@ -209,7 +208,7 @@ int cam_crm_mem_dma_view(const struct cam_crm_buffer *buffer, int token,
 {
 	unsigned int i;
 
-	if (!cam_crm_in_range(buffer, offset, len))
+	if (!cam_crm_mem_in_range(buffer, offset, len))
 		return -EINVAL;
 	if (direction == DMA_NONE ||
 	    (buffer->direction != DMA_BIDIRECTIONAL &&
@@ -240,7 +239,7 @@ int cam_crm_mem_cpu_begin(const struct cam_crm_buffer *buffer,
 
 	if (!iosys_map_is_set(&buffer->cpu_map))
 		return -EACCES;
-	if (!cam_crm_in_range(buffer, offset, len) || direction == DMA_NONE)
+	if (!cam_crm_mem_in_range(buffer, offset, len) || direction == DMA_NONE)
 		return -EINVAL;
 
 	ret = dma_buf_begin_cpu_access(buffer->dmabuf, direction);

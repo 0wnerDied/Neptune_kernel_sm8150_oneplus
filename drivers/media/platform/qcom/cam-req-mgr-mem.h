@@ -35,6 +35,7 @@ void cam_crm_mem_close(struct cam_crm_memory *mem);
 int cam_crm_mem_ioctl(struct cam_crm_memory *mem, const struct cam_control *ctl);
 struct cam_crm_buffer *cam_crm_mem_get(struct cam_crm_memory *mem, u32 handle);
 void cam_crm_mem_put(struct cam_crm_buffer *buffer);
+bool cam_crm_mem_in_range(const struct cam_crm_buffer *buffer, size_t offset, size_t len);
 int cam_crm_mem_dma_view(const struct cam_crm_buffer *buffer, int token,
 			 enum dma_data_direction direction, size_t offset,
 			 size_t len, struct cam_crm_dma_view *view);
