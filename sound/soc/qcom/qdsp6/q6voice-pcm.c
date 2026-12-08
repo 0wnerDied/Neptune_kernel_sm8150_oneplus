@@ -4,6 +4,7 @@
 #include <dt-bindings/sound/qcom,q6voice.h>
 #include <linux/device.h>
 #include <linux/of.h>
+#include <linux/uaccess.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 
@@ -13,11 +14,18 @@
 #define VOICE1 "VoiceMMode1"
 #define VOICE2 "VoiceMMode2"
 #define VOICE_BOTH_STREAMS (BIT(SNDRV_PCM_STREAM_PLAYBACK) | BIT(SNDRV_PCM_STREAM_CAPTURE))
+#define Q6VOICE_IOCTL_LOCAL_HOLD	_IOW('U', 0x00, __u32)
+
+enum q6voice_hold_command {
+	Q6VOICE_HOLD_ENTER = 1,
+	Q6VOICE_HOLD_LEAVE,
+};
 
 static DEFINE_MUTEX(q6voice_pcm_lock); /* Protects duplex prepare and standby state. */
 static DEFINE_MUTEX(q6voice_route_lock); /* Orders mixer updates across DPCM graph changes. */
 static unsigned int q6voice_prepared[Q6VOICE_MODES];
 static unsigned int q6voice_paused[Q6VOICE_MODES];
+static bool q6voice_held[Q6VOICE_MODES];
 static bool q6voice_external_ec;
 static const struct snd_soc_component_driver q6voice_component;
 
@@ -142,7 +150,7 @@ static int q6voice_pcm_prepare(struct snd_soc_component *component,
 	int ret;
 
 	guard(mutex)(&q6voice_pcm_lock);
-	if ((q6voice_prepared[mode] | stream) == VOICE_BOTH_STREAMS) {
+	if (!q6voice_held[mode] && (q6voice_prepared[mode] | stream) == VOICE_BOTH_STREAMS) {
 		ret = q6voice_pcm_apply(fe, mode, false);
 		if (ret)
 			return ret;
@@ -160,7 +168,53 @@ static int q6voice_pcm_hw_free(struct snd_soc_component *component,
 	guard(mutex)(&q6voice_pcm_lock);
 	q6voice_prepared[mode] &= ~BIT(substream->stream);
 	q6voice_paused[mode] &= ~BIT(substream->stream);
+	if (!q6voice_prepared[mode])
+		q6voice_held[mode] = false;
 	return q6voice_stop(mode);
+}
+
+static int q6voice_pcm_user_ioctl(struct snd_soc_component *component,
+				    struct snd_pcm_substream *substream,
+				    unsigned int cmd, void __user *arg)
+{
+	struct snd_soc_pcm_runtime *fe = snd_soc_substream_to_rtd(substream);
+	enum q6voice_mode mode = q6voice_pcm_mode(fe);
+	u32 command;
+	bool hold;
+	int ret = 0;
+
+	if (cmd != Q6VOICE_IOCTL_LOCAL_HOLD)
+		return -ENOTTY;
+	if (get_user(command, (u32 __user *)arg))
+		return -EFAULT;
+	if (command != Q6VOICE_HOLD_ENTER && command != Q6VOICE_HOLD_LEAVE)
+		return -EINVAL;
+
+	hold = command == Q6VOICE_HOLD_ENTER;
+	snd_soc_dpcm_mutex_lock(fe);
+	scoped_guard(mutex, &q6voice_pcm_lock) {
+		if (hold == q6voice_held[mode])
+			goto unlock;
+		if (q6voice_prepared[mode] != VOICE_BOTH_STREAMS) {
+			ret = -EBADFD;
+			goto unlock;
+		}
+		if (hold) {
+			ret = q6voice_stop(mode);
+		} else {
+			ret = q6voice_pcm_apply(fe, mode, false);
+			if (!ret && q6voice_paused[mode]) {
+				ret = q6voice_standby(mode, true);
+				if (ret)
+					q6voice_stop(mode);
+			}
+		}
+		if (!ret)
+			q6voice_held[mode] = hold;
+	}
+unlock:
+	snd_soc_dpcm_mutex_unlock(fe);
+	return ret;
 }
 
 static int q6voice_pcm_trigger(struct snd_soc_component *component,
@@ -505,6 +559,7 @@ static void q6voice_pcm_remove(struct snd_soc_component *component)
 	guard(mutex)(&q6voice_pcm_lock);
 	memset(q6voice_prepared, 0, sizeof(q6voice_prepared));
 	memset(q6voice_paused, 0, sizeof(q6voice_paused));
+	memset(q6voice_held, 0, sizeof(q6voice_held));
 	q6voice_external_ec = false;
 }
 
@@ -526,6 +581,7 @@ static const struct snd_soc_component_driver q6voice_component = {
 	.prepare = q6voice_pcm_prepare,
 	.hw_free = q6voice_pcm_hw_free,
 	.trigger = q6voice_pcm_trigger,
+	.user_ioctl = q6voice_pcm_user_ioctl,
 };
 
 #define Q6VOICE_STREAM(name) { \
