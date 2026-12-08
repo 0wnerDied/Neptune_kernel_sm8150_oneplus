@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/goodix,gf9508.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Goodix GF9508 optical fingerprint sensor
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description: |
+  The host controls sensor power and reset and receives a data-ready
+  interrupt. The secure processor owns the sensor SPI bus.
+
+properties:
+  compatible:
+    const: goodix,gf9508
+
+  interrupts:
+    maxItems: 1
+
+  enable-gpios:
+    maxItems: 1
+    description: Sensor power enable.
+
+  reset-gpios:
+    maxItems: 1
+
+  wakeup-source: true
+
+required:
+  - compatible
+  - interrupts
+  - enable-gpios
+  - reset-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    fingerprint {
+        compatible = "goodix,gf9508";
+        interrupt-parent = <&tlmm>;
+        interrupts = <118 IRQ_TYPE_EDGE_RISING>;
+        enable-gpios = <&tlmm 101 GPIO_ACTIVE_HIGH>;
+        reset-gpios = <&tlmm 131 GPIO_ACTIVE_LOW>;
+        wakeup-source;
+    };
