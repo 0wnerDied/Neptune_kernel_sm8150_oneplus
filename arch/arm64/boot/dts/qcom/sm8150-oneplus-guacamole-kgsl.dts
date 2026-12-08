@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "sm8150-oneplus-guacamole.dts"
+
+&{/chosen} {
+	bootargs = "firmware_class.path=/vendor/firmware";
+};
+
+&gmu {
+	status = "okay";
+};
+
+&gpu {
+	interconnects = <&gem_noc MASTER_GRAPHICS_3D &mc_virt SLAVE_EBI_CH0>;
+	interconnect-names = "gfx-mem";
+
+	status = "okay";
+};
+
+&gpu_opp_table {
+	opp-675000000 {
+		opp-peak-kBps = <8363000>;
+	};
+
+	opp-585000000 {
+		opp-peak-kBps = <8363000>;
+		opp-supported-hw = <0x1>;
+	};
+
+	opp-585000000-1 {
+		opp-hz = /bits/ 64 <585000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_NOM>;
+		opp-peak-kBps = <7211000>;
+		opp-supported-hw = <0x2>;
+	};
+
+	opp-499200000 {
+		opp-peak-kBps = <6215000>;
+	};
+
+	opp-427000000 {
+		opp-peak-kBps = <3067000>;
+	};
+
+	opp-345000000 {
+		opp-peak-kBps = <1799000>;
+		opp-supported-hw = <0x1>;
+	};
+
+	opp-345000000-1 {
+		opp-hz = /bits/ 64 <345000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_SVS>;
+		opp-peak-kBps = <2183000>;
+		opp-supported-hw = <0x2>;
+	};
+
+	opp-257000000 {
+		opp-peak-kBps = <1799000>;
+	};
+};
+
+&gpu_zap_shader {
+	firmware-name = "a640_zap.mdt";
+};
