@@ -274,8 +274,9 @@
 		data-gpios = <&tlmm 93 GPIO_ACTIVE_HIGH>;
 		usb-switch-gpios = <&tlmm 94 GPIO_ACTIVE_HIGH>,
 				   <&tlmm 59 GPIO_ACTIVE_HIGH>;
-		pinctrl-names = "default";
+		pinctrl-names = "default", "tx";
 		pinctrl-0 = <&dash_mcu_default>;
+		pinctrl-1 = <&dash_mcu_tx>;
 
 		status = "disabled";
 	};
@@ -558,6 +559,13 @@
 			drive-strength = <16>;
 			bias-pull-down;
 		};
+	};
+
+	dash_mcu_tx: dash-mcu-tx-state {
+		pins = "gpio93";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
 	};
 
 	alert_slider_state: alert-slider-state {

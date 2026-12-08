@@ -38,6 +38,12 @@ properties:
     maxItems: 2
     description: GPIOs selecting the USB data path. Low selects the normal path.
 
+  pinctrl-names:
+    minItems: 1
+    items:
+      - const: default
+      - const: tx
+
 required:
   - compatible
   - reg
