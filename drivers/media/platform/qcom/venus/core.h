@@ -170,6 +170,7 @@ struct venus_format {
  * @fw:		structure of firmware parameters
  * @fw_lock: serializes the first firmware load
  * @fw_loaded: the firmware and HFI have been initialized
+ * @msm_vidc: expose the Guacamole Android V4L2 interface
  * @lock:	a lock for this strucure
  * @instances:	a list_head of all instances
  * @insts_count:	num of instances
@@ -239,6 +240,7 @@ struct venus_core {
 	} fw;
 	struct mutex fw_lock;
 	bool fw_loaded;
+	bool msm_vidc;
 	struct mutex lock;
 	struct list_head instances;
 	atomic_t insts_count;

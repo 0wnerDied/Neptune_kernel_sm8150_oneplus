@@ -535,6 +535,8 @@ static int venus_probe(struct platform_device *pdev)
 	if (!core->res)
 		return -ENODEV;
 
+	core->msm_vidc = of_device_is_compatible(dev->of_node, "oneplus,guacamole-venus");
+
 	if (IS_IRIS1(core)) {
 		core->firmware_path = devm_of_icc_get(dev, "firmware-mem");
 		if (IS_ERR(core->firmware_path))
