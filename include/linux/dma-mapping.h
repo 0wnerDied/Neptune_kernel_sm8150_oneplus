@@ -111,6 +111,9 @@
  */
 #define __DMA_ATTR_ALLOC_CC_SHARED	(1UL << 14)
 
+/* Use the upstream interconnect's cacheability hint for the IOMMU mapping. */
+#define DMA_ATTR_IOMMU_USE_UPSTREAM_HINT	(1UL << 15)
+
 /*
  * A dma_addr_t can hold any valid DMA or bus address for the platform.  It can
  * be given to a device to use as a DMA source or target.  It is specific to a
