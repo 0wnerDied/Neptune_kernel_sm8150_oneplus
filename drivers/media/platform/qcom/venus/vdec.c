@@ -1683,6 +1683,10 @@ static int vdec_open(struct file *file)
 	struct venus_inst *inst;
 	int ret;
 
+	ret = venus_load_firmware(core);
+	if (ret)
+		return ret;
+
 	inst = kzalloc_obj(*inst);
 	if (!inst)
 		return -ENOMEM;
