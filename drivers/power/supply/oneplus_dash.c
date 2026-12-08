@@ -309,6 +309,8 @@ static int dash_start_application(struct oneplus_dash *dash)
 	ret = dash_reset(dash, true);
 	if (ret)
 		return ret;
+	dash->event = (struct dash_event){};
+	dash_release_gauge(dash);
 	dash->running = true;
 	dash_arm_irq(dash);
 	return 0;
@@ -368,32 +370,25 @@ release:
 
 static int dash_restore_rx(struct oneplus_dash *dash)
 {
-	int ret, pins_ret;
+	int ret, pins_ret = 0;
 
 	ret = gpiod_direction_input(dash->data);
-	pins_ret = pinctrl_select_state(dash->pins, dash->rx_pins);
+	if (dash->rx_pins)
+		pins_ret = pinctrl_select_state(dash->pins, dash->rx_pins);
 	return ret ?: pins_ret;
 }
 
-static int dash_resync_gauge_window(struct oneplus_dash *dash)
+static int dash_resync_mcu(struct oneplus_dash *dash)
 {
 	int ret;
 
-	/*
-	 * The MCU expects a charging reply after its gauge grant. Reset the
-	 * application before sending another clock sequence in normal mode.
-	 */
-	if (dash->gauge_file)
-		return -EBUSY;
-
 	dash->running = false;
-	ret = dash_restore_rx(dash);
+	/* Hold the MCU in reset before raising a clock left low by a fault. */
+	ret = gpiod_set_value_cansleep(dash->reset, 1);
 	if (ret)
 		return ret;
-	ret = dash_start_application(dash);
-	if (!ret)
-		dash->event = (struct dash_event){};
-	return ret;
+	ret = dash_restore_rx(dash);
+	return ret ?: dash_start_application(dash);
 }
 
 static int dash_reject_fast_charge(struct oneplus_dash *dash,
@@ -408,7 +403,7 @@ static int dash_reject_fast_charge(struct oneplus_dash *dash,
 	if (!dash->tx_pins)
 		return -EOPNOTSUPP;
 
-	dash->event = (struct dash_event){};
+	dash->event.code = 0;
 	usleep_range(2000, 2100);
 	ret = gpiod_direction_output(dash->data, 0);
 	if (ret)
@@ -433,7 +428,11 @@ static int dash_reject_fast_charge(struct oneplus_dash *dash,
 
 restore:
 	restore_ret = dash_restore_rx(dash);
-	return ret ?: restore_ret;
+	if (ret || restore_ret)
+		return ret ?: restore_ret;
+	dash->event = (struct dash_event){};
+	atomic_set(&dash->irq_state, DASH_IRQ_MASKED);
+	return 0;
 }
 
 static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -453,7 +452,7 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (!dash->firmware_seen)
 			return -ENODATA;
 		if (atomic_read(&dash->irq_state) == DASH_IRQ_RESYNC)
-			return dash_resync_gauge_window(dash);
+			return dash_resync_mcu(dash);
 		return dash->running ? 0 : dash_start_application(dash);
 	case DASH_NOTIFY_FAST_PRESENT:
 		/* dashd passes a scalar command offset despite the _IOW encoding. */
@@ -462,8 +461,10 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (arg != cmd + 2 && arg != cmd + 3)
 			return -EINVAL;
 		ret = dash_reject_fast_charge(dash, DASH_MCU_FAST_PRESENT);
+		if (ret)
+			return ret;
 		dash_release_gauge(dash);
-		return ret ?: (arg == cmd + 3 ? -EOPNOTSUPP : 0);
+		return arg == cmd + 3 ? -EOPNOTSUPP : 0;
 	case DASH_NOTIFY_FAST_ABSENT:
 		if (arg == cmd + 2)
 			return -EOPNOTSUPP;
@@ -475,11 +476,11 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			return -EINVAL;
 		if (dash->event.code != DASH_MCU_GAUGE_READY)
 			return -ENODATA;
-		ret = dash_resync_gauge_window(dash);
+		ret = dash_resync_mcu(dash);
 		return ret ?: -EOPNOTSUPP;
 	case DASH_NOTIFY_REQUEST_IRQ:
 		if (atomic_read(&dash->irq_state) == DASH_IRQ_RESYNC)
-			return dash_resync_gauge_window(dash);
+			return dash_resync_mcu(dash);
 		if (!dash->running)
 			return -EAGAIN;
 		switch (atomic_read(&dash->irq_state)) {
@@ -550,6 +551,8 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 	/* A reader can observe PENDING before the handler masks the IRQ. */
 	synchronize_irq(dash->irq);
 	dash->event = (struct dash_event){};
+	/* Recover a partial transfer or an outstanding reply before rearming. */
+	atomic_set(&dash->irq_state, DASH_IRQ_RESYNC);
 	settle_us = DASH_MCU_RX_SETTLE_US -
 		    ktime_us_delta(ktime_get(), dash->irq_masked_at);
 	if (settle_us > 0)
@@ -572,10 +575,17 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 		frame = (frame << 1) | bit;
 	}
 
-	if (frame == DASH_MCU_FAST_ABSENT)
+	switch (frame) {
+	case DASH_MCU_FAST_ABSENT:
 		dash_release_gauge(dash);
-	else if (frame == DASH_MCU_GAUGE_READY)
-		atomic_set(&dash->irq_state, DASH_IRQ_RESYNC);
+		fallthrough;
+	case DASH_MCU_FAST_PRESENT:
+	case DASH_MCU_GAUGE_READY:
+		break;
+	default:
+		atomic_set(&dash->irq_state, DASH_IRQ_MASKED);
+		break;
+	}
 	if (put_user(frame, buf)) {
 		ret = -EFAULT;
 		goto out;
