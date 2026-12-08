@@ -2,6 +2,10 @@
 #include <dt-bindings/usb/pd.h>
 #include "sm8150-oneplus-guacamole-kgsl.dts"
 
+&guacamole_charger {
+	power-supplies = <&pm8150b_typec>;
+};
+
 &i2c4 {
 	typec-mux@42 {
 		compatible = "fcs,fsa4480";
