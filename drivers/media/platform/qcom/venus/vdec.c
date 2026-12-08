@@ -18,6 +18,7 @@
 #include "hfi_parser.h"
 #include "core.h"
 #include "helpers.h"
+#include "msm_vidc.h"
 #include "vdec.h"
 #include "pm_helpers.h"
 
@@ -191,6 +192,9 @@ vdec_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 	memset(pfmt[0].reserved, 0, sizeof(pfmt[0].reserved));
 	memset(pixmp->reserved, 0, sizeof(pixmp->reserved));
 
+	if (inst->core->msm_vidc)
+		pixmp->pixelformat = venus_msm_pixel_format(pixmp->pixelformat, true);
+
 	fmt = find_format(inst, pixmp->pixelformat, f->type);
 	if (!fmt) {
 		if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
@@ -233,6 +237,9 @@ vdec_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 		pfmt[0].sizeimage = max(pfmt[0].sizeimage, szimage);
 		pfmt[0].bytesperline = 0;
 	}
+
+	if (inst->core->msm_vidc)
+		pixmp->pixelformat = venus_msm_pixel_format(pixmp->pixelformat, false);
 
 	return fmt;
 }
@@ -435,6 +442,11 @@ vdec_querycap(struct file *file, void *fh, struct v4l2_capability *cap)
 	struct venus_inst *inst = to_inst(file);
 	struct venus_core *core = inst->core;
 
+	if (core->msm_vidc) {
+		venus_msm_querycap(cap, false);
+		return 0;
+	}
+
 	strscpy(cap->driver, "qcom-venus", sizeof(cap->driver));
 	strscpy(cap->card, "Qualcomm Venus video decoder", sizeof(cap->card));
 	snprintf(cap->bus_info, sizeof(cap->bus_info),
@@ -455,6 +467,8 @@ static int vdec_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 		return -EINVAL;
 
 	f->pixelformat = fmt->pixfmt;
+	if (inst->core->msm_vidc)
+		f->pixelformat = venus_msm_pixel_format(f->pixelformat, false);
 	f->flags = fmt->flags;
 
 	return 0;
@@ -540,7 +554,7 @@ static int vdec_subscribe_event(struct v4l2_fh *fh,
 	case V4L2_EVENT_CTRL:
 		return v4l2_ctrl_subscribe_event(fh, sub);
 	default:
-		return -EINVAL;
+		return venus_msm_subscribe(fh, sub);
 	}
 }
 
@@ -551,6 +565,16 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 	struct vb2_queue *dst_vq;
 	struct hfi_frame_data fdata = {0};
 	int ret;
+
+	if (inst->core->msm_vidc && cmd->cmd == VIDC_MSM_CMD_FLUSH)
+		return venus_msm_flush(inst, cmd->flags);
+
+	if (inst->core->msm_vidc && cmd->cmd == VIDC_MSM_CMD_SESSION_CONTINUE) {
+		mutex_lock(&inst->lock);
+		ret = hfi_session_continue(inst);
+		mutex_unlock(&inst->lock);
+		return ret;
+	}
 
 	ret = v4l2_m2m_ioctl_try_decoder_cmd(file, fh, cmd);
 	if (ret)
@@ -610,13 +634,13 @@ static const struct v4l2_ioctl_ops vdec_ioctl_ops = {
 	.vidioc_try_fmt_vid_cap_mplane = vdec_try_fmt,
 	.vidioc_try_fmt_vid_out_mplane = vdec_try_fmt,
 	.vidioc_g_selection = vdec_g_selection,
-	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
+	.vidioc_reqbufs = venus_msm_reqbufs,
 	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
 	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
 	.vidioc_prepare_buf = v4l2_m2m_ioctl_prepare_buf,
-	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
+	.vidioc_qbuf = venus_msm_qbuf,
 	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
-	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
+	.vidioc_dqbuf = venus_msm_dqbuf,
 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
 	.vidioc_s_parm = vdec_s_parm,
@@ -1431,16 +1455,20 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 	}
 
 	vbuf->flags = flags;
+	if (inst->core->msm_vidc)
+		vbuf->flags = venus_msm_buffer_flags(flags, hfi_flags);
 	vbuf->field = V4L2_FIELD_NONE;
 	vb = &vbuf->vb2_buf;
 
 	if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		if (inst->core->msm_vidc)
+			bytesused += data_offset;
 		vb2_set_plane_payload(vb, 0, bytesused);
 		vb->planes[0].data_offset = data_offset;
 		vb->timestamp = timestamp_us * NSEC_PER_USEC;
 		vbuf->sequence = inst->sequence_cap++;
 
-		if (vbuf->flags & V4L2_BUF_FLAG_LAST) {
+		if (flags & V4L2_BUF_FLAG_LAST) {
 			const struct v4l2_event ev = { .type = V4L2_EVENT_EOS };
 
 			v4l2_event_queue_fh(&inst->fh, &ev);
@@ -1482,6 +1510,13 @@ static void vdec_event_change(struct venus_inst *inst,
 		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION };
 	struct device *dev = inst->core->dev_dec;
 	struct v4l2_format format = {};
+	u32 settings[14] = {
+		ev_data->height, ev_data->width, ev_data->bit_depth,
+		ev_data->pic_struct, ev_data->colour_space,
+		ev_data->input_crop.top, ev_data->input_crop.left,
+		ev_data->input_crop.height, ev_data->input_crop.width,
+		ev_data->profile, ev_data->level, ev_data->buf_count,
+	};
 
 	mutex_lock(&inst->lock);
 
@@ -1553,16 +1588,18 @@ static void vdec_event_change(struct venus_inst *inst,
 	if (inst->codec_state == VENUS_DEC_STATE_DRC) {
 		int ret;
 
-		inst->next_buf_last = true;
+		inst->next_buf_last = !inst->core->msm_vidc;
 
 		ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT, false);
 		if (ret)
 			dev_dbg(dev, VDBGH "flush output error %d\n", ret);
 	}
 
-	inst->next_buf_last = true;
+	inst->next_buf_last = !inst->core->msm_vidc;
 	inst->reconfig = true;
 	v4l2_event_queue_fh(&inst->fh, &ev);
+	venus_msm_event(inst, sufficient ? VIDC_MSM_EVENT_SETTINGS_OK :
+			VIDC_MSM_EVENT_SETTINGS_CHANGE, settings, sizeof(settings));
 	wake_up(&inst->reconf_wait);
 
 	mutex_unlock(&inst->lock);
@@ -1580,6 +1617,7 @@ static void vdec_event_notify(struct venus_inst *inst, u32 event,
 	case EVT_SESSION_ERROR:
 		inst->session_error = true;
 		venus_helper_vb2_queue_error(inst);
+		venus_msm_event(inst, VIDC_MSM_EVENT_SYS_ERROR, NULL, 0);
 		dev_err(dev, "dec: event session error %x\n", inst->error);
 		break;
 	case EVT_SYS_EVENT_CHANGE:
@@ -1591,6 +1629,19 @@ static void vdec_event_notify(struct venus_inst *inst, u32 event,
 			vdec_event_change(inst, data, false);
 			break;
 		case HFI_EVENT_RELEASE_BUFFER_REFERENCE:
+			if (core->msm_vidc) {
+				struct vb2_v4l2_buffer *vbuf;
+
+				vbuf = venus_helper_find_buf(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+							    data->tag);
+				if (vbuf) {
+					const struct vb2_plane *p = &vbuf->vb2_buf.planes[0];
+					u32 payload[] = { p->m.fd, p->data_offset, data->tag };
+
+					venus_msm_event(inst, VIDC_MSM_EVENT_RELEASE_BUFFER,
+							payload, sizeof(payload));
+				}
+			}
 			venus_helper_release_buf_ref(inst, data->tag);
 			break;
 		default:
@@ -1813,14 +1864,17 @@ static int vdec_probe(struct platform_device *pdev)
 	vdev->v4l2_dev = &core->v4l2_dev;
 	vdev->device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
 
-	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
+	video_set_drvdata(vdev, core);
+	if (core->msm_vidc)
+		ret = venus_msm_register_device(vdev, false);
+	else
+		ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
 	if (ret)
 		goto err_vdev_release;
 
 	core->vdev_dec = vdev;
 	core->dev_dec = dev;
 
-	video_set_drvdata(vdev, core);
 	pm_runtime_set_autosuspend_delay(dev, 2000);
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_enable(dev);

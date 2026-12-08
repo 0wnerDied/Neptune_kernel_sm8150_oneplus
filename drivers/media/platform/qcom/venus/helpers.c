@@ -13,6 +13,7 @@
 #include <asm/div64.h>
 
 #include "core.h"
+#include "msm_vidc.h"
 #include "helpers.h"
 #include "hfi_helper.h"
 #include "pm_helpers.h"
@@ -518,6 +519,14 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 
 		if (vbuf->flags & V4L2_BUF_FLAG_LAST || !fdata.filled_len)
 			fdata.flags |= HFI_BUFFERFLAG_EOS;
+
+		if (inst->core->msm_vidc) {
+			fdata.filled_len -= min(fdata.filled_len, fdata.offset);
+			if (vbuf->flags & VIDC_MSM_BUF_FLAG_EOS)
+				fdata.flags |= HFI_BUFFERFLAG_EOS;
+			if (vbuf->flags & VIDC_MSM_BUF_FLAG_CODECCONFIG)
+				fdata.flags |= HFI_BUFFERFLAG_CODECCONFIG;
+		}
 
 		if (inst->session_type == VIDC_SESSION_TYPE_DEC)
 			put_ts_metadata(inst, vbuf);

@@ -10,6 +10,7 @@
 #include <media/videobuf2-v4l2.h>
 
 #include "core.h"
+#include "msm_vidc.h"
 #include "hfi.h"
 #include "hfi_helper.h"
 #include "hfi_msgs.h"
@@ -599,6 +600,9 @@ static void hfi_session_ftb_done(struct venus_core *core,
 
 	switch (pic_type) {
 	case HFI_PICTURE_IDR:
+		if (core->msm_vidc)
+			flags |= VIDC_MSM_BUF_FLAG_IDRFRAME;
+		fallthrough;
 	case HFI_PICTURE_I:
 		flags |= V4L2_BUF_FLAG_KEYFRAME;
 		break;
