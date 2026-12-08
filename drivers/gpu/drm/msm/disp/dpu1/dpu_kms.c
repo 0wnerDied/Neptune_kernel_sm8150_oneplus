@@ -929,6 +929,7 @@ static void dpu_kms_destroy(struct msm_kms *kms)
 	scoped_guard(mutex, &dpu_kms->fingerprint_lock) {
 		dpu_kms->fingerprint_connector = NULL;
 		dpu_kms->fingerprint_owner = NULL;
+		dpu_kms->fingerprint_ready = false;
 		dpu_kms->fingerprint_ops = NULL;
 		dpu_kms->fingerprint_data = NULL;
 	}
@@ -1361,8 +1362,11 @@ void msm_dpu_unregister_fingerprint_panel(struct drm_connector *connector)
 	if (kms->fingerprint_connector != connector)
 		return;
 
-	if (kms->fingerprint_owner)
+	if (kms->fingerprint_owner) {
 		kms->fingerprint_ops->set_hbm(kms->fingerprint_data, false);
+		kms->fingerprint_ops->report_ready(kms->fingerprint_data, false);
+	}
+	kms->fingerprint_ready = false;
 	kms->fingerprint_connector = NULL;
 	kms->fingerprint_owner = NULL;
 	kms->fingerprint_ops = NULL;

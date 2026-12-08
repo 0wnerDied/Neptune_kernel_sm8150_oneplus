@@ -7,6 +7,7 @@
 #include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/input/goodix-gf9508.h>
 #include <linux/kstrtox.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
@@ -531,6 +532,10 @@ static int samsung_oneplus_fingerprint_hbm(void *data, bool enable)
 	struct samsung_oneplus_dsc *ctx = data;
 	int ret;
 
+	guard(mutex)(&ctx->panel.follower_lock);
+	if (enable && !gf9508_panel_sensor_available_locked(&ctx->panel))
+		return -ENODEV;
+
 	guard(mutex)(&ctx->io_lock);
 	if (!enable) {
 		if (!ctx->optical_hbm)
@@ -570,9 +575,21 @@ static int samsung_oneplus_fingerprint_hbm(void *data, bool enable)
 	return 0;
 }
 
+static void samsung_oneplus_fingerprint_ready(void *data, bool ready)
+{
+	struct samsung_oneplus_dsc *ctx = data;
+
+	guard(mutex)(&ctx->panel.follower_lock);
+	guard(mutex)(&ctx->io_lock);
+	ready = ready && ctx->prepared && ctx->brightness && ctx->optical_hbm &&
+		ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_ON;
+	gf9508_report_display_ready_locked(&ctx->panel, ready);
+}
+
 static const struct msm_dpu_fingerprint_panel_ops samsung_oneplus_fingerprint_ops = {
 	.read_dim_alpha = samsung_oneplus_fingerprint_alpha,
 	.set_hbm = samsung_oneplus_fingerprint_hbm,
+	.report_ready = samsung_oneplus_fingerprint_ready,
 };
 
 static ssize_t samsung_oneplus_notify_fingerprint(struct device *dev,

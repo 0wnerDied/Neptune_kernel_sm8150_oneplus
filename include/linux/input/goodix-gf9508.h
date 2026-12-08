@@ -8,11 +8,14 @@
 #include <linux/types.h>
 
 struct device;
+struct drm_panel;
 struct gf9508;
 
 #if IS_ENABLED(CONFIG_INPUT_GOODIX_GF9508)
 struct gf9508 *devm_gf9508_get(struct device *dev);
 void gf9508_report_touch(struct gf9508 *sensor, bool down);
+bool gf9508_panel_sensor_available_locked(struct drm_panel *panel);
+void gf9508_report_display_ready_locked(struct drm_panel *panel, bool ready);
 #else
 static inline struct gf9508 *devm_gf9508_get(struct device *dev)
 {
@@ -20,6 +23,13 @@ static inline struct gf9508 *devm_gf9508_get(struct device *dev)
 }
 
 static inline void gf9508_report_touch(struct gf9508 *sensor, bool down) {}
+
+static inline bool gf9508_panel_sensor_available_locked(struct drm_panel *panel)
+{
+	return false;
+}
+
+static inline void gf9508_report_display_ready_locked(struct drm_panel *panel, bool ready) {}
 #endif
 
 #endif

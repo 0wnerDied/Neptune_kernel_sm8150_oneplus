@@ -42,6 +42,8 @@
 #define GF_NETLINK_FB_UNBLACK	3
 #define GF_NETLINK_TOUCH_DOWN	4
 #define GF_NETLINK_TOUCH_UP	5
+#define GF_NETLINK_UI_READY	6
+#define GF_NETLINK_UI_DISAPPEAR	7
 #define GF_NETLINK_PAYLOAD_LEN	32
 #define GF_WAKEUP_MS		500
 
@@ -59,6 +61,7 @@ struct gf9508 {
 	bool screen_on;
 	bool touch_down;
 	bool reported_down;
+	u32 optical_ready_port;
 	struct drm_panel_follower panel_follower;
 
 	struct sock *sock;
@@ -82,10 +85,12 @@ static void gf9508_put(void *data)
 
 static void gf9508_forget_listener(struct gf9508 *sensor, struct file *file)
 {
+	lockdep_assert_held(&sensor->lock);
 	guard(spinlock)(&sensor->listener_lock);
 	if (sensor->listener == file) {
 		sensor->listener = NULL;
 		sensor->listener_port = 0;
+		sensor->optical_ready_port = 0;
 	}
 }
 
@@ -102,7 +107,8 @@ static int gf9508_release(struct inode *inode, struct file *file)
 {
 	struct gf9508 *sensor = file->private_data;
 
-	gf9508_forget_listener(sensor, file);
+	scoped_guard(mutex, &sensor->lock)
+		gf9508_forget_listener(sensor, file);
 	gf9508_put(sensor);
 	return 0;
 }
@@ -135,31 +141,59 @@ static void gf9508_netlink_close(void *data)
 	synchronize_rcu();
 }
 
-static void gf9508_notify(struct gf9508 *sensor, u8 event)
+static int gf9508_notify_port(struct gf9508 *sensor, u32 port, u8 event)
 {
 	struct nlmsghdr *header;
 	struct sk_buff *skb;
 	u8 *payload;
-	u32 port;
 
-	scoped_guard(spinlock, &sensor->listener_lock)
-		port = sensor->listener_port;
 	if (!port)
-		return;
+		return -ENOTCONN;
 
 	skb = nlmsg_new(GF_NETLINK_PAYLOAD_LEN, GFP_KERNEL);
 	if (!skb)
-		return;
+		return -ENOMEM;
 
 	header = nlmsg_put(skb, 0, 0, 0, GF_NETLINK_PAYLOAD_LEN, 0);
 	if (!header) {
 		nlmsg_free(skb);
-		return;
+		return -EMSGSIZE;
 	}
 	payload = nlmsg_data(header);
 	memset(payload, 0, GF_NETLINK_PAYLOAD_LEN);
 	payload[0] = event;
-	nlmsg_unicast(sensor->sock, skb, port);
+	return nlmsg_unicast(sensor->sock, skb, port);
+}
+
+static void gf9508_notify(struct gf9508 *sensor, u8 event)
+{
+	u32 port;
+
+	scoped_guard(spinlock, &sensor->listener_lock)
+		port = sensor->listener_port;
+	gf9508_notify_port(sensor, port, event);
+}
+
+static void gf9508_publish_optical_state(struct gf9508 *sensor, bool ready)
+{
+	u32 port;
+
+	lockdep_assert_held(&sensor->lock);
+	scoped_guard(spinlock, &sensor->listener_lock)
+		port = sensor->listener_port;
+
+	if (!ready) {
+		if (port && port == sensor->optical_ready_port)
+			gf9508_notify_port(sensor, port, GF_NETLINK_UI_DISAPPEAR);
+		sensor->optical_ready_port = 0;
+		return;
+	}
+	if (!sensor->powered || !sensor->screen_on ||
+	    !port || port == sensor->optical_ready_port)
+		return;
+
+	if (gf9508_notify_port(sensor, port, GF_NETLINK_UI_READY) >= 0)
+		sensor->optical_ready_port = port;
 }
 
 static irqreturn_t gf9508_irq(int irq, void *data)
@@ -229,8 +263,10 @@ static int gf9508_panel_screen(struct drm_panel_follower *follower, bool on)
 		return 0;
 
 	sensor->screen_on = on;
-	if (!on)
+	if (!on) {
+		gf9508_publish_optical_state(sensor, false);
 		gf9508_irq_enable(sensor, false);
+	}
 	if (sensor->powered)
 		gf9508_notify(sensor, on ? GF_NETLINK_FB_UNBLACK :
 					  GF_NETLINK_FB_BLACK);
@@ -254,12 +290,54 @@ static const struct drm_panel_follower_funcs gf9508_panel_funcs = {
 	.panel_disabling = gf9508_panel_disabling,
 };
 
+static struct gf9508 *gf9508_panel_sensor(struct drm_panel *panel)
+{
+	struct drm_panel_follower *follower;
+
+	lockdep_assert_held(&panel->follower_lock);
+	list_for_each_entry(follower, &panel->followers, list) {
+		if (follower->funcs == &gf9508_panel_funcs)
+			return container_of(follower, struct gf9508, panel_follower);
+	}
+	return NULL;
+}
+
+bool gf9508_panel_sensor_available_locked(struct drm_panel *panel)
+{
+	struct gf9508 *sensor = gf9508_panel_sensor(panel);
+
+	if (!sensor)
+		return false;
+
+	guard(mutex)(&sensor->lock);
+	return !sensor->removed && sensor->screen_on && sensor->powered;
+}
+EXPORT_SYMBOL_GPL(gf9508_panel_sensor_available_locked);
+
+/*
+ * The panel owns the follower list and serializes follower removal.
+ * Calling from the panel avoids adding a reverse device link to the sensor.
+ */
+void gf9508_report_display_ready_locked(struct drm_panel *panel, bool ready)
+{
+	struct gf9508 *sensor = gf9508_panel_sensor(panel);
+
+	if (!sensor)
+		return;
+
+	guard(mutex)(&sensor->lock);
+	if (!sensor->removed)
+		gf9508_publish_optical_state(sensor, ready);
+}
+EXPORT_SYMBOL_GPL(gf9508_report_display_ready_locked);
+
 static void gf9508_set_power(struct gf9508 *sensor, bool enable)
 {
 	if (sensor->powered == enable)
 		return;
 
 	if (!enable) {
+		gf9508_publish_optical_state(sensor, false);
 		gf9508_irq_enable(sensor, false);
 		gpiod_set_value_cansleep(sensor->reset, 1);
 	}
@@ -310,6 +388,7 @@ static long gf9508_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			sensor->listener = file;
 			sensor->listener_uid = current_uid();
 			sensor->listener_port = 0;
+			sensor->optical_ready_port = 0;
 		}
 		return 0;
 	case GF_IOC_EXIT:

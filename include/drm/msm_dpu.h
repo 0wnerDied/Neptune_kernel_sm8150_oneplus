@@ -16,6 +16,7 @@ enum msm_dpu_fingerprint_request {
 struct msm_dpu_fingerprint_panel_ops {
 	int (*read_dim_alpha)(void *data);
 	int (*set_hbm)(void *data, bool enable);
+	void (*report_ready)(void *data, bool ready);
 };
 
 #if IS_REACHABLE(CONFIG_DRM_MSM) && IS_ENABLED(CONFIG_DRM_MSM_DPU)
