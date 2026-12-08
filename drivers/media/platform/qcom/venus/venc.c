@@ -236,7 +236,7 @@ venc_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 	pixmp->num_planes = fmt->num_planes;
 	pixmp->flags = 0;
 
-	sizeimage = venus_helper_get_framesz(pixmp->pixelformat,
+	sizeimage = venus_helper_get_framesz(inst, pixmp->pixelformat,
 					     pixmp->width,
 					     pixmp->height);
 	pfmt[0].sizeimage = max(ALIGN(pfmt[0].sizeimage, SZ_4K), sizeimage);
@@ -246,8 +246,10 @@ venc_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 	else
 		pfmt[0].bytesperline = 0;
 
-	if (inst->core->msm_vidc)
+	if (inst->core->msm_vidc) {
+		venus_msm_raw_layout(pixmp);
 		pixmp->pixelformat = venus_msm_pixel_format(pixmp->pixelformat, false);
+	}
 
 	return fmt;
 }
@@ -326,9 +328,12 @@ static int venc_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		inst->fmt_cap = fmt;
 		if (inst->core->msm_vidc) {
-			ret = venc_msm_capture_size(inst, &pixmp->plane_fmt[0].sizeimage);
+			u32 size = pixmp->plane_fmt[0].sizeimage;
+
+			ret = venc_msm_capture_size(inst, &size);
 			if (ret)
 				return ret;
+			pixmp->plane_fmt[0].sizeimage = size;
 		}
 		inst->output_buf_size = pixmp->plane_fmt[0].sizeimage;
 	}
@@ -1241,7 +1246,7 @@ static int venc_queue_setup(struct vb2_queue *q,
 		*num_buffers = max(*num_buffers, num);
 		inst->num_input_bufs = *num_buffers;
 
-		sizes[0] = venus_helper_get_framesz(inst->fmt_out->pixfmt,
+		sizes[0] = venus_helper_get_framesz(inst, inst->fmt_out->pixfmt,
 						    inst->out_width,
 						    inst->out_height);
 		inst->input_buf_size = sizes[0];
@@ -1261,7 +1266,7 @@ static int venc_queue_setup(struct vb2_queue *q,
 		inst->num_output_bufs = *num_buffers;
 		sizes[0] = inst->output_buf_size;
 		if (!core->msm_vidc || !sizes[0])
-			sizes[0] = max(sizes[0], venus_helper_get_framesz(inst->fmt_cap->pixfmt,
+			sizes[0] = max(sizes[0], venus_helper_get_framesz(inst, inst->fmt_cap->pixfmt,
 									inst->width, inst->height));
 		inst->output_buf_size = sizes[0];
 		break;

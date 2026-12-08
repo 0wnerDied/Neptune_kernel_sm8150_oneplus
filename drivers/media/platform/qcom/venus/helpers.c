@@ -966,7 +966,7 @@ int venus_helper_set_profile_level(struct venus_inst *inst, u32 profile, u32 lev
 }
 EXPORT_SYMBOL_GPL(venus_helper_set_profile_level);
 
-static u32 get_framesize_raw_nv12(u32 width, u32 height)
+static u32 get_framesize_raw_nv12(u32 width, u32 height, bool msm_vidc)
 {
 	u32 y_stride, uv_stride, y_plane;
 	u32 y_sclines, uv_sclines, uv_plane;
@@ -979,18 +979,23 @@ static u32 get_framesize_raw_nv12(u32 width, u32 height)
 
 	y_plane = y_stride * y_sclines;
 	uv_plane = uv_stride * uv_sclines;
-	size = y_plane + uv_plane;
+	size = y_plane + uv_plane + (msm_vidc ? SZ_4K : 0);
 
 	return ALIGN(size, SZ_4K);
 }
 
-static u32 get_framesize_raw_nv12_ubwc(u32 width, u32 height)
+static u32 get_framesize_raw_nv12_ubwc(u32 width, u32 height, bool msm_vidc)
 {
 	u32 y_meta_stride, y_meta_plane;
 	u32 y_stride, y_plane;
 	u32 uv_meta_stride, uv_meta_plane;
 	u32 uv_stride, uv_plane;
-	u32 extradata = SZ_16K;
+	u32 chroma_width, chroma_height, size;
+
+	if (msm_vidc)
+		height = DIV_ROUND_UP(height, 2);
+	chroma_width = msm_vidc ? DIV_ROUND_UP(width, 2) : width / 2;
+	chroma_height = msm_vidc ? DIV_ROUND_UP(height, 2) : height / 2;
 
 	y_meta_stride = ALIGN(DIV_ROUND_UP(width, 32), 64);
 	y_meta_plane = y_meta_stride * ALIGN(DIV_ROUND_UP(height, 8), 16);
@@ -999,29 +1004,32 @@ static u32 get_framesize_raw_nv12_ubwc(u32 width, u32 height)
 	y_stride = ALIGN(width, 128);
 	y_plane = ALIGN(y_stride * ALIGN(height, 32), SZ_4K);
 
-	uv_meta_stride = ALIGN(DIV_ROUND_UP(width / 2, 16), 64);
-	uv_meta_plane = uv_meta_stride * ALIGN(DIV_ROUND_UP(height / 2, 8), 16);
+	uv_meta_stride = ALIGN(DIV_ROUND_UP(chroma_width, 16), 64);
+	uv_meta_plane = uv_meta_stride * ALIGN(DIV_ROUND_UP(chroma_height, 8), 16);
 	uv_meta_plane = ALIGN(uv_meta_plane, SZ_4K);
 
 	uv_stride = ALIGN(width, 128);
-	uv_plane = ALIGN(uv_stride * ALIGN(height / 2, 32), SZ_4K);
+	uv_plane = ALIGN(uv_stride * ALIGN(chroma_height, 32), SZ_4K);
 
-	return ALIGN(y_meta_plane + y_plane + uv_meta_plane + uv_plane +
-		     max(extradata, y_stride * 48), SZ_4K);
+	size = y_meta_plane + y_plane + uv_meta_plane + uv_plane;
+	if (msm_vidc)
+		return 2 * size;
+	return ALIGN(size + max_t(u32, SZ_16K, y_stride * 48), SZ_4K);
 }
 
-static u32 get_framesize_raw_p010(u32 width, u32 height)
+static u32 get_framesize_raw_p010(u32 width, u32 height, bool msm_vidc)
 {
 	u32 y_plane, uv_plane, y_stride, uv_stride, y_sclines, uv_sclines;
+	u32 alignment = msm_vidc ? 256 : 128;
 
-	y_stride = ALIGN(width * 2, 128);
-	uv_stride = ALIGN(width * 2, 128);
+	y_stride = ALIGN(width * 2, alignment);
+	uv_stride = y_stride;
 	y_sclines = ALIGN(height, 32);
 	uv_sclines = ALIGN((height + 1) >> 1, 16);
 	y_plane = y_stride * y_sclines;
 	uv_plane = uv_stride * uv_sclines;
 
-	return ALIGN((y_plane + uv_plane), SZ_4K);
+	return ALIGN(y_plane + uv_plane + (msm_vidc ? SZ_4K : 0), SZ_4K);
 }
 
 static u32 get_framesize_raw_p010_ubwc(u32 width, u32 height)
@@ -1052,7 +1060,7 @@ static u32 get_framesize_raw_p010_ubwc(u32 width, u32 height)
 	return ALIGN(size, SZ_4K);
 }
 
-static u32 get_framesize_raw_yuv420_tp10_ubwc(u32 width, u32 height)
+static u32 get_framesize_raw_yuv420_tp10_ubwc(u32 width, u32 height, bool msm_vidc)
 {
 	u32 y_stride, uv_stride, y_sclines, uv_sclines;
 	u32 y_ubwc_plane, uv_ubwc_plane;
@@ -1062,8 +1070,12 @@ static u32 get_framesize_raw_yuv420_tp10_ubwc(u32 width, u32 height)
 	u32 extradata = SZ_16K;
 	u32 size;
 
-	y_stride = ALIGN(width * 4 / 3, 256);
-	uv_stride = ALIGN(width * 4 / 3, 256);
+	if (msm_vidc)
+		y_stride = roundup(width, 192) * 4 / 3;
+	else
+		y_stride = width * 4 / 3;
+	y_stride = ALIGN(y_stride, 256);
+	uv_stride = y_stride;
 	y_sclines = ALIGN(height, 16);
 	uv_sclines = ALIGN((height + 1) >> 1, 16);
 
@@ -1077,32 +1089,44 @@ static u32 get_framesize_raw_yuv420_tp10_ubwc(u32 width, u32 height)
 	uv_meta_plane = ALIGN(uv_meta_stride * uv_meta_scanlines, SZ_4K);
 
 	size = y_ubwc_plane + uv_ubwc_plane + y_meta_plane + uv_meta_plane;
-	size += max(extradata + SZ_8K, y_stride * 48);
+	if (!msm_vidc)
+		size += max(extradata + SZ_8K, y_stride * 48);
 
 	return ALIGN(size, SZ_4K);
 }
 
-u32 venus_helper_get_framesz_raw(u32 hfi_fmt, u32 width, u32 height)
+static u32 get_framesize_raw(u32 hfi_fmt, u32 width, u32 height, bool msm_vidc)
 {
 	switch (hfi_fmt) {
 	case HFI_COLOR_FORMAT_NV12:
 	case HFI_COLOR_FORMAT_NV21:
-		return get_framesize_raw_nv12(width, height);
+		return get_framesize_raw_nv12(width, height, msm_vidc);
 	case HFI_COLOR_FORMAT_NV12_UBWC:
-		return get_framesize_raw_nv12_ubwc(width, height);
+		return get_framesize_raw_nv12_ubwc(width, height, msm_vidc);
 	case HFI_COLOR_FORMAT_P010:
-		return get_framesize_raw_p010(width, height);
+		return get_framesize_raw_p010(width, height, msm_vidc);
 	case HFI_COLOR_FORMAT_P010_UBWC:
 		return get_framesize_raw_p010_ubwc(width, height);
 	case HFI_COLOR_FORMAT_YUV420_TP10_UBWC:
-		return get_framesize_raw_yuv420_tp10_ubwc(width, height);
+		return get_framesize_raw_yuv420_tp10_ubwc(width, height, msm_vidc);
 	default:
 		return 0;
 	}
 }
+
+u32 venus_helper_get_framesz_raw(u32 hfi_fmt, u32 width, u32 height)
+{
+	return get_framesize_raw(hfi_fmt, width, height, false);
+}
 EXPORT_SYMBOL_GPL(venus_helper_get_framesz_raw);
 
-u32 venus_helper_get_framesz(u32 v4l2_fmt, u32 width, u32 height)
+u32 venus_helper_msm_framesz_raw(u32 hfi_fmt, u32 width, u32 height)
+{
+	return get_framesize_raw(hfi_fmt, width, height, true);
+}
+EXPORT_SYMBOL_GPL(venus_helper_msm_framesz_raw);
+
+u32 venus_helper_get_framesz(struct venus_inst *inst, u32 v4l2_fmt, u32 width, u32 height)
 {
 	u32 hfi_fmt, sz;
 	bool compressed;
@@ -1140,7 +1164,7 @@ u32 venus_helper_get_framesz(u32 v4l2_fmt, u32 width, u32 height)
 	if (!hfi_fmt)
 		return 0;
 
-	return venus_helper_get_framesz_raw(hfi_fmt, width, height);
+	return get_framesize_raw(hfi_fmt, width, height, inst->core->msm_vidc);
 }
 EXPORT_SYMBOL_GPL(venus_helper_get_framesz);
 
@@ -1248,23 +1272,26 @@ EXPORT_SYMBOL_GPL(venus_helper_set_work_mode);
 int venus_helper_set_format_constraints(struct venus_inst *inst)
 {
 	const u32 ptype = HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO;
-	struct hfi_uncompressed_plane_actual_constraints_info pconstraint;
+	struct hfi_uncompressed_plane_actual_constraints_info pconstraint = {};
+	u32 stride_multiple = 128;
 
-	if (!IS_V6(inst->core))
+	if (inst->core->msm_vidc && inst->opb_fmt == HFI_COLOR_FORMAT_P010)
+		stride_multiple = 256;
+	else if (!IS_V6(inst->core))
 		return 0;
 
 	if (inst->opb_fmt == HFI_COLOR_FORMAT_NV12_UBWC ||
 	    inst->opb_fmt == HFI_COLOR_FORMAT_YUV420_TP10_UBWC)
 		return 0;
 
-	pconstraint.buffer_type = HFI_BUFFER_OUTPUT2;
+	pconstraint.buffer_type = inst->core->msm_vidc ? inst->opb_buftype : HFI_BUFFER_OUTPUT2;
 	pconstraint.num_planes = 2;
-	pconstraint.plane_format[0].stride_multiples = 128;
+	pconstraint.plane_format[0].stride_multiples = stride_multiple;
 	pconstraint.plane_format[0].max_stride = 8192;
 	pconstraint.plane_format[0].min_plane_buffer_height_multiple = 32;
 	pconstraint.plane_format[0].buffer_alignment = 256;
 
-	pconstraint.plane_format[1].stride_multiples = 128;
+	pconstraint.plane_format[1].stride_multiples = stride_multiple;
 	pconstraint.plane_format[1].max_stride = 8192;
 	pconstraint.plane_format[1].min_plane_buffer_height_multiple = 16;
 	pconstraint.plane_format[1].buffer_alignment = 256;

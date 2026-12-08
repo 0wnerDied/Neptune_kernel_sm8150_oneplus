@@ -7,6 +7,7 @@ struct v4l2_buffer;
 struct v4l2_capability;
 struct v4l2_event_subscription;
 struct v4l2_fh;
+struct v4l2_pix_format_mplane;
 struct v4l2_requestbuffers;
 struct venus_inst;
 struct video_device;
@@ -70,6 +71,7 @@ int venus_msm_subscribe(struct v4l2_fh *fh, const struct v4l2_event_subscription
 void venus_msm_event(struct venus_inst *inst, u32 type, const u32 *data, size_t size);
 int venus_msm_flush(struct venus_inst *inst, u32 flags);
 u32 venus_msm_pixel_format(u32 pixfmt, bool to_native);
+void venus_msm_raw_layout(struct v4l2_pix_format_mplane *pixmp);
 u32 venus_msm_buffer_flags(u32 flags, u32 hfi_flags);
 int venus_msm_session_properties(struct venus_inst *inst);
 int venus_msm_session_control(struct venus_inst *inst, u32 id, u32 value);
