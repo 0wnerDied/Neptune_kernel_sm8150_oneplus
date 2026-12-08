@@ -135,6 +135,12 @@ properties:
     $ref: regulator.yaml#
     unevaluatedProperties: false
     description: BOB regulator node.
+    properties:
+      qcom,extra-vrm-vote-microvolt:
+        const: 3300000
+        description:
+          Additional nominal voltage vote accepted by the firmware for the
+          PM8150L bobc1 resource. This value is encoded as a millivolt vote.
     dependencies:
       regulator-allow-set-load: [ regulator-allowed-modes ]
 
@@ -152,6 +158,19 @@ required:
   - qcom,pmic-id
 
 allOf:
+  - if:
+      not:
+        properties:
+          compatible:
+            const: qcom,pm8150l-rpmh-regulators
+          qcom,pmic-id:
+            const: c
+    then:
+      properties:
+        bob:
+          properties:
+            qcom,extra-vrm-vote-microvolt: false
+
   - if:
       properties:
         compatible:
