@@ -6,6 +6,7 @@
 #include <linux/backlight.h>
 #include <linux/cleanup.h>
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input/goodix-gf9508.h>
 #include <linux/kstrtox.h>
@@ -93,6 +94,8 @@ struct samsung_oneplus_dsc {
 	bool prepared;
 	bool fingerprint_registered;
 	bool optical_hbm;
+	bool optical_withdrawal_pending;
+	struct work_struct optical_withdraw_work;
 	enum msm_dpu_fingerprint_scene optical_scene;
 	bool loading_effect;
 	bool loading_effect_applied;
@@ -596,7 +599,21 @@ static void samsung_oneplus_fingerprint_ready(void *data, bool ready)
 		ready = ready && READ_ONCE(ctx->aod_requested_mode) == 2;
 	else
 		ready = ready && ctx->brightness;
+	ctx->optical_withdrawal_pending = false;
 	gf9508_report_display_ready_locked(&ctx->panel, ready);
+}
+
+static void samsung_oneplus_fingerprint_withdraw_work(struct work_struct *work)
+{
+	struct samsung_oneplus_dsc *ctx =
+		container_of(work, struct samsung_oneplus_dsc, optical_withdraw_work);
+
+	guard(mutex)(&ctx->panel.follower_lock);
+	guard(mutex)(&ctx->io_lock);
+	if (ctx->optical_withdrawal_pending) {
+		ctx->optical_withdrawal_pending = false;
+		gf9508_report_display_ready_locked(&ctx->panel, false);
+	}
 }
 
 static const struct msm_dpu_fingerprint_panel_ops samsung_oneplus_fingerprint_ops = {
@@ -1246,6 +1263,14 @@ static int samsung_oneplus_dsc_bl_update_status(struct backlight_device *bl)
 	if (!ctx->prepared)
 		return 0;
 
+	/* Panel enable and disable can already hold the follower lock. */
+	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_FOD) &&
+	    !ctx->brightness && ctx->optical_hbm &&
+	    ctx->optical_scene == MSM_DPU_FINGERPRINT_NORMAL) {
+		ctx->optical_withdrawal_pending = true;
+		schedule_work(&ctx->optical_withdraw_work);
+	}
+
 	if (ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_ON &&
 	    (ctx->brightness || (ctx->optical_hbm &&
 				ctx->optical_scene == MSM_DPU_FINGERPRINT_DOZE)))
@@ -1357,6 +1382,13 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 			  MIPI_DSI_MODE_LPM;
 
 	ctx->panel.prepare_prev_first = true;
+
+	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_FOD)) {
+		ret = devm_work_autocancel(dev, &ctx->optical_withdraw_work,
+					   samsung_oneplus_fingerprint_withdraw_work);
+		if (ret)
+			return ret;
+	}
 
 	ctx->panel.backlight = samsung_oneplus_dsc_create_backlight(ctx);
 	if (IS_ERR(ctx->panel.backlight))
