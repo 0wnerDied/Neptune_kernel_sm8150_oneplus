@@ -1,0 +1,7 @@
+What:		/sys/devices/platform/vendor/vendor:motor_pl/hall_data
+Date:		December 2026
+Contact:	0wnerDied <l7z@0b1t.tech>
+Description:
+		Read the magnitudes of the raw Hall samples at the retracted
+		and extended ends of travel. The values are returned in that
+		order as comma-separated decimal numbers.

@@ -20466,6 +20466,8 @@ S:	Maintained
 F:	Documentation/devicetree/bindings/clock/qcom,sm8150-npucc.yaml
 F:	drivers/clk/qcom/npucc-sm8150.c
 F:	include/dt-bindings/clock/qcom,sm8150-npucc.h
+F:	Documentation/ABI/testing/sysfs-platform-guacamole-popup
+F:	drivers/media/platform/qcom/guacamole-camera-popup.c
 ONEXPLAYER HID DRIVER
 M:	Derek J. Clark <derekjohn.clark@gmail.com>
 L:	linux-input@vger.kernel.org
