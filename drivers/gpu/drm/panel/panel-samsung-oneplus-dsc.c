@@ -35,6 +35,12 @@ enum samsung_oneplus_hbm_state {
 	SAMSUNG_ONEPLUS_HBM_BRIGHTNESS_UNKNOWN,
 };
 
+enum samsung_oneplus_dc_floor {
+	SAMSUNG_ONEPLUS_DC_PWM,
+	SAMSUNG_ONEPLUS_DC_APPLIED,
+	SAMSUNG_ONEPLUS_DC_UNKNOWN,
+};
+
 enum samsung_oneplus_oscillator {
 	SAMSUNG_ONEPLUS_OSC_UNREAD,
 	SAMSUNG_ONEPLUS_OSC_STANDARD,
@@ -69,6 +75,7 @@ struct samsung_oneplus_dsc {
 	struct drm_connector *connector;
 	struct mutex io_lock; /* Serialize panel lifecycle and DSI commands. */
 	struct mutex sysfs_lock; /* Protect connector attribute lifetime. */
+	struct mutex dc_request_lock; /* Serialize DC dimming switch requests. */
 	struct device_attribute loading_effect_attr;
 	struct device_attribute hbm_attr;
 	struct device_attribute hbm_brightness_attr;
@@ -76,8 +83,9 @@ struct samsung_oneplus_dsc {
 	struct device_attribute notify_aod_attr;
 	struct device_attribute notify_dim_attr;
 	struct device_attribute notify_fppress_attr;
+	struct device_attribute dimlayer_bl_en_attr;
 	struct samsung_oneplus_seed_attr seed_attrs[SAMSUNG_ONEPLUS_SEED_COUNT - 1];
-	struct attribute *connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 7];
+	struct attribute *connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 8];
 	struct attribute_group connector_group;
 	struct drm_connector *sysfs_connector;
 	enum samsung_oneplus_hbm_state hbm_state;
@@ -93,6 +101,10 @@ struct samsung_oneplus_dsc {
 	bool shutting_down;
 	bool prepared;
 	bool fingerprint_registered;
+	bool dc_registered;
+	bool dc_enabled;
+	enum samsung_oneplus_dc_floor dc_floor;
+	struct work_struct dc_update_work;
 	bool optical_hbm;
 	bool optical_withdrawal_pending;
 	struct work_struct optical_withdraw_work;
@@ -450,6 +462,8 @@ static int samsung_oneplus_dsc_write_brightness(struct samsung_oneplus_dsc *ctx,
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, level);
 	dsi->mode_flags = saved_flags;
+	if (!ret)
+		ctx->dc_floor = SAMSUNG_ONEPLUS_DC_PWM;
 	return ret;
 }
 
@@ -486,22 +500,43 @@ static int samsung_oneplus_dsc_hbm_off(struct samsung_oneplus_dsc *ctx)
  * The S6E3HC2 optical gain table is calibrated against the normal
  * backlight level. The final HBM packet programs a separate level.
  */
-static const struct {
+struct samsung_oneplus_brightness_alpha {
 	u16 level;
 	u8 alpha;
-} samsung_oneplus_optical_alpha[] = {
+};
+
+static const struct samsung_oneplus_brightness_alpha samsung_oneplus_optical_alpha[] = {
 	{ 0, 255 }, { 1, 241 }, { 2, 240 }, { 3, 238 }, { 4, 236 },
 	{ 6, 235 }, { 10, 231 }, { 20, 223 }, { 30, 216 }, { 45, 208 },
 	{ 70, 197 }, { 100, 185 }, { 150, 175 }, { 227, 153 }, { 300, 136 },
 	{ 400, 118 }, { 500, 102 }, { 600, 89 }, { 800, 66 }, { 1023, 42 },
 };
 
+static u8 samsung_oneplus_brightness_alpha(const struct samsung_oneplus_brightness_alpha *curve,
+					   unsigned int count, int x)
+{
+	for (unsigned int i = 1; i < count; i++) {
+		int xb = curve[i].level;
+		int xa = curve[i - 1].level;
+		int ya = curve[i - 1].alpha;
+		int delta = curve[i].alpha - ya;
+		int fraction;
+
+		if (x > xb)
+			continue;
+
+		fraction = 2 * delta * (x - xa) / (xb - xa);
+		return ya + fraction / 2 + fraction % 2 +
+		       2 * (x - xa) * (x - xb) / delta / (xa - xb);
+	}
+
+	return curve[count - 1].alpha;
+}
+
 static int samsung_oneplus_fingerprint_alpha(void *data,
 					     enum msm_dpu_fingerprint_scene scene)
 {
 	struct samsung_oneplus_dsc *ctx = data;
-	unsigned int i;
-	int x, xa, xb, ya, yb, delta, fraction;
 
 	guard(mutex)(&ctx->io_lock);
 	if (!ctx->prepared)
@@ -509,27 +544,157 @@ static int samsung_oneplus_fingerprint_alpha(void *data,
 	if (scene == MSM_DPU_FINGERPRINT_DOZE) {
 		if (READ_ONCE(ctx->aod_requested_mode) != 2)
 			return -EOPNOTSUPP;
-		if (!ctx->brightness)
-			return samsung_oneplus_optical_alpha[0].alpha;
 	} else if (!ctx->brightness) {
 		return -EPIPE;
 	}
 
-	x = ctx->brightness;
-	for (i = 1; i < ARRAY_SIZE(samsung_oneplus_optical_alpha); i++) {
-		xb = samsung_oneplus_optical_alpha[i].level;
-		if (x > xb)
-			continue;
-		xa = samsung_oneplus_optical_alpha[i - 1].level;
-		ya = samsung_oneplus_optical_alpha[i - 1].alpha;
-		yb = samsung_oneplus_optical_alpha[i].alpha;
-		delta = yb - ya;
-		fraction = 2 * delta * (x - xa) / (xb - xa);
-		return ya + fraction / 2 + fraction % 2 +
-		       2 * (x - xa) * (x - xb) / delta / (xa - xb);
+	return samsung_oneplus_brightness_alpha(samsung_oneplus_optical_alpha,
+						ARRAY_SIZE(samsung_oneplus_optical_alpha),
+						ctx->brightness);
+}
+
+#define SAMSUNG_ONEPLUS_DC_FLOOR	260
+
+static const struct samsung_oneplus_brightness_alpha samsung_oneplus_dc_alpha[] = {
+	{ 0, 255 }, { 1, 224 }, { 2, 213 }, { 3, 211 }, { 4, 208 },
+	{ 5, 206 }, { 6, 203 }, { 8, 200 }, { 10, 196 }, { 15, 186 },
+	{ 20, 176 }, { 30, 160 }, { 45, 139 }, { 70, 114 }, { 100, 90 },
+	{ 150, 56 }, { 227, 14 }, { SAMSUNG_ONEPLUS_DC_FLOOR, 0 },
+};
+
+static struct msm_dpu_dc_dimming samsung_oneplus_dc_target(struct samsung_oneplus_dsc *ctx)
+{
+	lockdep_assert_held(&ctx->io_lock);
+
+	if (!ctx->dc_enabled || !ctx->prepared || !ctx->brightness ||
+	    ctx->brightness >= SAMSUNG_ONEPLUS_DC_FLOOR ||
+	    ctx->hbm_state != SAMSUNG_ONEPLUS_HBM_OFF)
+		return (struct msm_dpu_dc_dimming){};
+
+	return (struct msm_dpu_dc_dimming) {
+		.enable = true,
+		.alpha = samsung_oneplus_brightness_alpha(samsung_oneplus_dc_alpha,
+							   ARRAY_SIZE(samsung_oneplus_dc_alpha),
+							   ctx->brightness),
+	};
+}
+
+static struct msm_dpu_dc_dimming samsung_oneplus_read_dc(void *data)
+{
+	struct samsung_oneplus_dsc *ctx = data;
+
+	guard(mutex)(&ctx->io_lock);
+	return samsung_oneplus_dc_target(ctx);
+}
+
+static int samsung_oneplus_prepare_dc(void *data, struct msm_dpu_dc_dimming dimming)
+{
+	struct samsung_oneplus_dsc *ctx = data;
+	int ret;
+
+	guard(mutex)(&ctx->io_lock);
+	if (ctx->dc_floor != SAMSUNG_ONEPLUS_DC_PWM) {
+		if (ctx->dc_floor == SAMSUNG_ONEPLUS_DC_APPLIED && dimming.enable)
+			return 0;
+		ret = samsung_oneplus_dsc_write_brightness(ctx, ctx->brightness);
+		if (ret)
+			return ret;
 	}
 
-	return samsung_oneplus_optical_alpha[ARRAY_SIZE(samsung_oneplus_optical_alpha) - 1].alpha;
+	return dimming.enable;
+}
+
+static int samsung_oneplus_finish_dc(void *data, struct msm_dpu_dc_dimming dimming)
+{
+	struct samsung_oneplus_dsc *ctx = data;
+	struct msm_dpu_dc_dimming target;
+	int ret;
+
+	guard(mutex)(&ctx->io_lock);
+	target = samsung_oneplus_dc_target(ctx);
+	if (!target.enable || target.alpha != dimming.alpha)
+		return -EAGAIN;
+
+	ret = samsung_oneplus_dsc_write_brightness(ctx, SAMSUNG_ONEPLUS_DC_FLOOR);
+	if (ret) {
+		ctx->dc_floor = SAMSUNG_ONEPLUS_DC_UNKNOWN;
+		samsung_oneplus_dsc_write_brightness(ctx, ctx->brightness);
+	} else {
+		ctx->dc_floor = SAMSUNG_ONEPLUS_DC_APPLIED;
+	}
+
+	return ret;
+}
+
+static const struct msm_dpu_dc_dimming_ops samsung_oneplus_dc_ops = {
+	.read = samsung_oneplus_read_dc,
+	.prepare = samsung_oneplus_prepare_dc,
+	.finish = samsung_oneplus_finish_dc,
+};
+
+static void samsung_oneplus_dc_update_work(struct work_struct *work)
+{
+	struct samsung_oneplus_dsc *ctx = container_of(work, struct samsung_oneplus_dsc,
+						      dc_update_work);
+	struct drm_connector *connector;
+	struct drm_device *dev;
+	int ret;
+
+	scoped_guard(mutex, &ctx->sysfs_lock) {
+		connector = ctx->sysfs_connector;
+		if (!connector || !ctx->dc_registered)
+			return;
+		dev = connector->dev;
+		drm_dev_get(dev);
+		drm_connector_get(connector);
+	}
+
+	ret = msm_dpu_update_dc_dimming(connector);
+	if (ret && ret != -EAGAIN)
+		dev_err_ratelimited(&ctx->dsi->dev, "failed to update DC dimming: %d\n", ret);
+	drm_connector_put(connector);
+	drm_dev_put(dev);
+}
+
+static ssize_t dimlayer_bl_en_show(struct device *dev, struct device_attribute *attr,
+				   char *buf)
+{
+	struct samsung_oneplus_dsc *ctx =
+		container_of(attr, struct samsung_oneplus_dsc, dimlayer_bl_en_attr);
+
+	guard(mutex)(&ctx->io_lock);
+	return sysfs_emit(buf, "%u\n", ctx->dc_enabled);
+}
+
+static ssize_t dimlayer_bl_en_store(struct device *dev, struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct samsung_oneplus_dsc *ctx =
+		container_of(attr, struct samsung_oneplus_dsc, dimlayer_bl_en_attr);
+	struct drm_connector *connector = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&ctx->dc_request_lock);
+	scoped_guard(mutex, &ctx->io_lock) {
+		if (ctx->dc_enabled == enable)
+			return count;
+		ctx->dc_enabled = enable;
+	}
+
+	ret = msm_dpu_update_dc_dimming(connector);
+	if (ret) {
+		scoped_guard(mutex, &ctx->io_lock)
+			ctx->dc_enabled = !enable;
+		schedule_work(&ctx->dc_update_work);
+		return ret;
+	}
+
+	return count;
 }
 
 static int samsung_oneplus_fingerprint_hbm(void *data, enum msm_dpu_fingerprint_scene scene,
@@ -546,14 +711,20 @@ static int samsung_oneplus_fingerprint_hbm(void *data, enum msm_dpu_fingerprint_
 	guard(mutex)(&ctx->io_lock);
 	if (!enable) {
 		doze = doze && READ_ONCE(ctx->aod_requested_mode) == 2;
-		if (!ctx->optical_hbm)
+		if (!ctx->optical_hbm) {
+			if (ctx->dc_enabled && ctx->prepared)
+				schedule_work(&ctx->dc_update_work);
 			return 0;
+		}
 
 		ret = samsung_oneplus_dsc_hbm_restore(ctx, doze);
-		if (ret)
+		if (ret) {
 			samsung_oneplus_dsc_write_brightness(ctx, 0);
-		else
+		} else {
 			ctx->optical_hbm = false;
+			if (ctx->dc_enabled)
+				schedule_work(&ctx->dc_update_work);
+		}
 		return ret;
 	}
 
@@ -696,6 +867,8 @@ static ssize_t hbm_store(struct device *dev, struct device_attribute *attr,
 			samsung_oneplus_dsc_hbm_off(ctx);
 		if (ret)
 			return ret;
+		if (ctx->dc_enabled)
+			schedule_work(&ctx->dc_update_work);
 		return count;
 	}
 
@@ -716,6 +889,9 @@ static ssize_t hbm_store(struct device *dev, struct device_attribute *attr,
 	}
 
 	ctx->hbm_state = SAMSUNG_ONEPLUS_HBM_ON;
+	ctx->dc_floor = SAMSUNG_ONEPLUS_DC_PWM;
+	if (ctx->dc_enabled)
+		schedule_work(&ctx->dc_update_work);
 	return count;
 }
 
@@ -812,6 +988,8 @@ static ssize_t hbm_brightness_store(struct device *dev, struct device_attribute 
 		goto restore_brightness;
 
 	ctx->hbm_state = SAMSUNG_ONEPLUS_HBM_BRIGHTNESS;
+	if (ctx->dc_enabled)
+		schedule_work(&ctx->dc_update_work);
 	return count;
 
 restore_brightness:
@@ -903,12 +1081,14 @@ static void samsung_oneplus_dsc_remove_connector_attrs(struct samsung_oneplus_ds
 		if (connector->kdev)
 			sysfs_remove_group(&connector->kdev->kobj, &ctx->connector_group);
 	}
-	if (ctx->fingerprint_registered) {
+	if (ctx->fingerprint_registered)
 		msm_dpu_unregister_fingerprint_panel(connector);
-		ctx->fingerprint_registered = false;
-		ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 4] = NULL;
-		ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 5] = NULL;
-	}
+	if (ctx->dc_registered)
+		msm_dpu_unregister_dc_dimming_panel(connector);
+	ctx->fingerprint_registered = false;
+	ctx->dc_registered = false;
+	memset(&ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 4], 0,
+	       4 * sizeof(*ctx->connector_attrs));
 	ctx->sysfs_connector = NULL;
 	drm_connector_put(connector);
 	drm_dev_put(drm);
@@ -926,6 +1106,7 @@ static void samsung_oneplus_dsc_stop_connector_attrs(void *data)
 static void samsung_oneplus_dsc_connector_attrs(struct samsung_oneplus_dsc *ctx,
 						struct drm_connector *connector)
 {
+	unsigned int attrs = SAMSUNG_ONEPLUS_SEED_COUNT + 4;
 	int ret;
 
 	guard(mutex)(&ctx->sysfs_lock);
@@ -940,20 +1121,26 @@ static void samsung_oneplus_dsc_connector_attrs(struct samsung_oneplus_dsc *ctx,
 	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_FOD) &&
 	    !msm_dpu_register_fingerprint_panel(connector, &samsung_oneplus_fingerprint_ops, ctx)) {
 		ctx->fingerprint_registered = true;
-		ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 4] = &ctx->notify_dim_attr.attr;
-		ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 5] =
-			&ctx->notify_fppress_attr.attr;
+		ctx->connector_attrs[attrs++] = &ctx->notify_dim_attr.attr;
+		ctx->connector_attrs[attrs++] = &ctx->notify_fppress_attr.attr;
+	}
+	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DC_DIMMING) &&
+	    !msm_dpu_register_dc_dimming_panel(connector, &samsung_oneplus_dc_ops, ctx)) {
+		ctx->dc_registered = true;
+		ctx->connector_attrs[attrs++] = &ctx->dimlayer_bl_en_attr.attr;
 	}
 
 	ret = sysfs_create_group(&connector->kdev->kobj, &ctx->connector_group);
 	if (ret) {
 		dev_warn(&ctx->dsi->dev, "failed to add connector attributes: %d\n", ret);
-		if (ctx->fingerprint_registered) {
+		if (ctx->fingerprint_registered)
 			msm_dpu_unregister_fingerprint_panel(connector);
-			ctx->fingerprint_registered = false;
-			ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 4] = NULL;
-			ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 5] = NULL;
-		}
+		if (ctx->dc_registered)
+			msm_dpu_unregister_dc_dimming_panel(connector);
+		ctx->fingerprint_registered = false;
+		ctx->dc_registered = false;
+		memset(&ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 4], 0,
+		       4 * sizeof(*ctx->connector_attrs));
 		return;
 	}
 
@@ -1174,6 +1361,7 @@ static int samsung_oneplus_dsc_unprepare(struct drm_panel *panel)
 			       ctx->supplies);
 	ctx->hbm_state = SAMSUNG_ONEPLUS_HBM_OFF;
 	ctx->optical_hbm = false;
+	ctx->dc_floor = SAMSUNG_ONEPLUS_DC_PWM;
 
 	return 0;
 }
@@ -1256,10 +1444,20 @@ static const struct drm_panel_funcs samsung_oneplus_dsc_panel_funcs = {
 static int samsung_oneplus_dsc_bl_update_status(struct backlight_device *bl)
 {
 	struct samsung_oneplus_dsc *ctx = bl_get_data(bl);
+	u16 brightness = backlight_get_brightness(bl);
 	int ret;
 
 	guard(mutex)(&ctx->io_lock);
-	ctx->brightness = backlight_get_brightness(bl);
+	if (ctx->dc_floor == SAMSUNG_ONEPLUS_DC_APPLIED && ctx->dc_enabled &&
+	    brightness && brightness < SAMSUNG_ONEPLUS_DC_FLOOR &&
+	    ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_OFF) {
+		if (ctx->brightness != brightness) {
+			ctx->brightness = brightness;
+			schedule_work(&ctx->dc_update_work);
+		}
+		return 0;
+	}
+	ctx->brightness = brightness;
 	if (!ctx->prepared)
 		return 0;
 
@@ -1279,9 +1477,13 @@ static int samsung_oneplus_dsc_bl_update_status(struct backlight_device *bl)
 		ret = samsung_oneplus_dsc_hbm_off(ctx);
 		if (!ret)
 			ctx->optical_hbm = false;
-		return ret;
+	} else {
+		ret = samsung_oneplus_dsc_write_brightness(ctx, ctx->brightness);
 	}
-	return samsung_oneplus_dsc_write_brightness(ctx, ctx->brightness);
+	if (ctx->dc_enabled)
+		schedule_work(&ctx->dc_update_work);
+
+	return ret;
 }
 
 static const struct backlight_ops samsung_oneplus_dsc_bl_ops = {
@@ -1330,6 +1532,7 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 	ctx->dsi = dsi;
 	mutex_init(&ctx->io_lock);
 	mutex_init(&ctx->sysfs_lock);
+	mutex_init(&ctx->dc_request_lock);
 	ctx->loading_effect = true;
 	ctx->loading_effect_attr = (struct device_attribute)
 		__ATTR_RW(native_display_loading_effect_mode);
@@ -1372,6 +1575,8 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 		__ATTR(notify_fppress, 0644, NULL, notify_fppress_store);
 	sysfs_attr_init(&ctx->notify_dim_attr.attr);
 	sysfs_attr_init(&ctx->notify_fppress_attr.attr);
+	ctx->dimlayer_bl_en_attr = (struct device_attribute)__ATTR_RW(dimlayer_bl_en);
+	sysfs_attr_init(&ctx->dimlayer_bl_en_attr.attr);
 	ctx->connector_group.attrs = ctx->connector_attrs;
 
 	dsi->lanes = 4;
@@ -1386,6 +1591,13 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_FOD)) {
 		ret = devm_work_autocancel(dev, &ctx->optical_withdraw_work,
 					   samsung_oneplus_fingerprint_withdraw_work);
+		if (ret)
+			return ret;
+	}
+
+	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DC_DIMMING)) {
+		ret = devm_work_autocancel(dev, &ctx->dc_update_work,
+					   samsung_oneplus_dc_update_work);
 		if (ret)
 			return ret;
 	}

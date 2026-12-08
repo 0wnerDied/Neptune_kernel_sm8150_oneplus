@@ -26,6 +26,21 @@ struct msm_dpu_fingerprint_panel_ops {
 	void (*report_ready)(void *data, bool ready);
 };
 
+struct msm_dpu_dc_dimming {
+	bool enable;
+	u8 alpha;
+};
+
+/*
+ * prepare() returns one if finish() needs a confirmed transfer, zero if
+ * no backlight change is pending, or a negative error from panel I/O.
+ */
+struct msm_dpu_dc_dimming_ops {
+	struct msm_dpu_dc_dimming (*read)(void *data);
+	int (*prepare)(void *data, struct msm_dpu_dc_dimming dimming);
+	int (*finish)(void *data, struct msm_dpu_dc_dimming dimming);
+};
+
 #if IS_REACHABLE(CONFIG_DRM_MSM) && IS_ENABLED(CONFIG_DRM_MSM_DPU)
 int msm_dpu_register_fingerprint_panel(struct drm_connector *connector,
 				       const struct msm_dpu_fingerprint_panel_ops *ops,
@@ -33,6 +48,11 @@ int msm_dpu_register_fingerprint_panel(struct drm_connector *connector,
 void msm_dpu_unregister_fingerprint_panel(struct drm_connector *connector);
 int msm_dpu_set_fingerprint_request(struct drm_connector *connector,
 				    enum msm_dpu_fingerprint_request request, bool enable);
+int msm_dpu_register_dc_dimming_panel(struct drm_connector *connector,
+				      const struct msm_dpu_dc_dimming_ops *ops,
+				      void *data);
+void msm_dpu_unregister_dc_dimming_panel(struct drm_connector *connector);
+int msm_dpu_update_dc_dimming(struct drm_connector *connector);
 #else
 static inline int
 msm_dpu_register_fingerprint_panel(struct drm_connector *connector,
@@ -48,6 +68,22 @@ msm_dpu_unregister_fingerprint_panel(struct drm_connector *connector) {}
 static inline int
 msm_dpu_set_fingerprint_request(struct drm_connector *connector,
 				enum msm_dpu_fingerprint_request request, bool enable)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+msm_dpu_register_dc_dimming_panel(struct drm_connector *connector,
+				  const struct msm_dpu_dc_dimming_ops *ops,
+				  void *data)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void
+msm_dpu_unregister_dc_dimming_panel(struct drm_connector *connector) {}
+
+static inline int msm_dpu_update_dc_dimming(struct drm_connector *connector)
 {
 	return -EOPNOTSUPP;
 }

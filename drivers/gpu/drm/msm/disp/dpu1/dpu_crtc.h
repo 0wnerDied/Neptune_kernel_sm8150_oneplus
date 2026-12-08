@@ -10,6 +10,7 @@
 #define _DPU_CRTC_H_
 
 #include <linux/kthread.h>
+#include <drm/msm_dpu.h>
 #include <drm/drm_crtc.h>
 #include "dpu_kms.h"
 #include "dpu_core_perf.h"
@@ -242,6 +243,9 @@ struct dpu_crtc_state {
 	u8 fingerprint_dim_alpha;
 	int fingerprint_result;
 	enum dpu_stage fingerprint_dim_stage;
+	enum dpu_stage dc_stage;
+	struct msm_dpu_dc_dimming dc_dimming;
+	int dc_result;
 };
 
 #define to_dpu_crtc_state(x) \

@@ -977,6 +977,15 @@ config DRM_PANEL_SAMSUNG_ONEPLUS_DSC
 	  The driver supports the native resolution at 60 and 90 Hz and
 	  controls brightness through DSI commands.
 
+config DRM_PANEL_SAMSUNG_ONEPLUS_DC_DIMMING
+	bool "OnePlus 7 Pro low-brightness DC dimming"
+	depends on DRM_PANEL_SAMSUNG_ONEPLUS_DSC=y && DRM_MSM=y && DRM_MSM_DPU
+	help
+	  Restore the Guacamole Android DC dimming switch. At low brightness
+	  combine the calibrated panel backlight floor with an MSM DPU layer
+	  covering the normal-screen composition. The panel returns to its
+	  standard brightness controls for always-on and fingerprint modes.
+
 config DRM_PANEL_SAMSUNG_ONEPLUS_FOD
 	bool "OnePlus 7 Pro optical fingerprint display control"
 	depends on DRM_PANEL_SAMSUNG_ONEPLUS_DSC=y && DRM_MSM=y && DRM_MSM_DPU
