@@ -250,8 +250,6 @@
 			regulator-allow-set-load;
 			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
 						   RPMH_REGULATOR_MODE_HPM>;
-			/* Keep LDO1 off until its input supply is identified. */
-			status = "disabled";
 		};
 
 		vreg_l3f_1p056: ldo3 {
@@ -383,7 +381,7 @@
 		orientation = <1>;
 		rotation = <90>;
 
-		status = "disabled";
+		status = "okay";
 
 		port {
 			imx586_ep: endpoint {
