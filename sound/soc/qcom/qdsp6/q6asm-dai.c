@@ -20,6 +20,7 @@
 #include <sound/pcm_params.h>
 #include "q6asm.h"
 #include "q6routing.h"
+#include "q6dsp-dma.h"
 #include "q6dsp-errno.h"
 
 #define DRV_NAME	"q6asm-fe-dai"
@@ -78,6 +79,7 @@ struct q6asm_dai_rtd {
 };
 
 struct q6asm_dai_data {
+	struct device *dma_dev;
 	struct snd_soc_dai_driver *dais;
 	int num_dais;
 	long long int sid;
@@ -370,6 +372,21 @@ static int q6asm_dai_trigger(struct snd_soc_component *component,
 	return ret;
 }
 
+static int q6asm_dai_dma_address(const struct snd_soc_component *component,
+				 const struct q6asm_dai_data *pdata,
+				 const struct snd_dma_buffer *buffer,
+				 phys_addr_t *addr)
+{
+	if (pdata->dma_dev != component->dev)
+		return q6dsp_dma_encode_address(buffer->addr, buffer->bytes, addr);
+
+	*addr = buffer->addr;
+	if (pdata->sid >= 0)
+		*addr |= pdata->sid << 32;
+
+	return 0;
+}
+
 static int q6asm_dai_open(struct snd_soc_component *component,
 			  struct snd_pcm_substream *substream)
 {
@@ -393,6 +410,13 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 	prtd = kzalloc_obj(*prtd);
 	if (prtd == NULL)
 		return -ENOMEM;
+
+	ret = q6asm_dai_dma_address(component, pdata, &substream->dma_buffer,
+				    &prtd->phys);
+	if (ret) {
+		kfree(prtd);
+		return ret;
+	}
 
 	prtd->substream = substream;
 	prtd->fe_id = stream_id;
@@ -454,11 +478,6 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 		snd_soc_set_runtime_hwparams(substream, &q6asm_dai_hardware_capture);
 		runtime->dma_bytes = q6asm_dai_hardware_capture.buffer_bytes_max;
 	}
-
-	if (pdata->sid < 0)
-		prtd->phys = substream->dma_buffer.addr;
-	else
-		prtd->phys = substream->dma_buffer.addr | (pdata->sid << 32);
 
 	return 0;
 }
@@ -653,17 +672,17 @@ static int q6asm_dai_compr_open(struct snd_soc_component *component,
 
 	size = COMPR_PLAYBACK_MAX_FRAGMENT_SIZE *
 			COMPR_PLAYBACK_MAX_NUM_FRAGMENTS;
-	ret = snd_dma_alloc_pages(SNDRV_DMA_TYPE_DEV, dev, size,
+	ret = snd_dma_alloc_pages(SNDRV_DMA_TYPE_DEV, pdata->dma_dev, size,
 				  &prtd->dma_buffer);
 	if (ret) {
 		dev_err(dev, "Cannot allocate buffer(s)\n");
 		goto free_client;
 	}
 
-	if (pdata->sid < 0)
-		prtd->phys = prtd->dma_buffer.addr;
-	else
-		prtd->phys = prtd->dma_buffer.addr | (pdata->sid << 32);
+	ret = q6asm_dai_dma_address(component, pdata, &prtd->dma_buffer,
+				    &prtd->phys);
+	if (ret)
+		goto free_dma;
 
 	snd_compr_set_runtime_buffer(stream, &prtd->dma_buffer);
 	spin_lock_init(&prtd->lock);
@@ -671,6 +690,8 @@ static int q6asm_dai_compr_open(struct snd_soc_component *component,
 
 	return 0;
 
+free_dma:
+	snd_dma_free_pages(&prtd->dma_buffer);
 free_client:
 	q6asm_audio_client_free(prtd->audio_client);
 free_prtd:
@@ -1145,7 +1166,7 @@ static int q6asm_dai_compr_mmap(struct snd_soc_component *component,
 {
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
-	struct device *dev = component->dev;
+	struct device *dev = prtd->dma_buffer.dev.dev;
 
 	return dma_mmap_coherent(dev, vma,
 			prtd->dma_buffer.area, prtd->dma_buffer.addr,
@@ -1202,11 +1223,12 @@ static const struct snd_compress_ops q6asm_dai_compress_ops = {
 static int q6asm_dai_pcm_new(struct snd_soc_component *component,
 			     struct snd_soc_pcm_runtime *rtd)
 {
+	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(component);
 	struct snd_pcm *pcm = rtd->pcm;
 	size_t size = q6asm_dai_hardware_playback.buffer_bytes_max;
 
 	return snd_pcm_set_fixed_buffer_all(pcm, SNDRV_DMA_TYPE_DEV,
-					    component->dev, size);
+					    pdata->dma_dev, size);
 }
 
 static const struct snd_soc_dapm_widget q6asm_dapm_widgets[] = {
@@ -1319,11 +1341,20 @@ static int q6asm_dai_probe(struct platform_device *pdev)
 	if (!pdata)
 		return -ENOMEM;
 
-	rc = of_parse_phandle_with_fixed_args(node, "iommus", 1, 0, &args);
-	if (rc < 0)
-		pdata->sid = -1;
-	else
+	pdata->dma_dev = dev;
+	pdata->sid = -1;
+	if (of_property_present(node, "qcom,dma-device")) {
+		if (of_property_present(node, "iommus"))
+			return dev_err_probe(dev, -EINVAL, "conflicting audio DMA owners\n");
+
+		pdata->dma_dev = q6dsp_dma_get_device(dev);
+		if (IS_ERR(pdata->dma_dev))
+			return dev_err_probe(dev, PTR_ERR(pdata->dma_dev),
+					     "failed to get audio DMA device\n");
+	} else if (!of_parse_phandle_with_fixed_args(node, "iommus", 1, 0, &args)) {
 		pdata->sid = args.args[0] & SID_MASK_DEFAULT;
+		of_node_put(args.np);
+	}
 
 	dev_set_drvdata(dev, pdata);
 
