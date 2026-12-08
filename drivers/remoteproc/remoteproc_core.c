@@ -1887,8 +1887,15 @@ static void rproc_crash_handler_work(struct work_struct *work)
 {
 	struct rproc *rproc = container_of(work, struct rproc, crash_handler);
 	struct device *dev = &rproc->dev;
+	enum rproc_crash_type type;
+	unsigned long flags;
 
 	dev_dbg(dev, "enter %s\n", __func__);
+
+	spin_lock_irqsave(&rproc->crash_handler_lock, flags);
+	type = rproc->pending_crash_type;
+	rproc->crash_pending = false;
+	spin_unlock_irqrestore(&rproc->crash_handler_lock, flags);
 
 	mutex_lock(&rproc->lock);
 
@@ -1909,6 +1916,7 @@ static void rproc_crash_handler_work(struct work_struct *work)
 		goto out;
 	}
 
+	rproc->crash_type = type;
 	rproc->state = RPROC_CRASHED;
 	dev_err(dev, "handling crash #%u in %s\n", ++rproc->crash_cnt,
 		rproc->name);
@@ -2761,7 +2769,11 @@ void rproc_report_crash(struct rproc *rproc, enum rproc_crash_type type)
 
 	/* Prevent suspend while the remoteproc is being recovered */
 	pm_stay_awake(rproc->dev.parent);
-	queue_work(rproc_recovery_wq, &rproc->crash_handler);
+	if (!rproc->crash_pending) {
+		rproc->pending_crash_type = type;
+		rproc->crash_pending = true;
+		queue_work(rproc_recovery_wq, &rproc->crash_handler);
+	}
 	spin_unlock_irqrestore(&rproc->crash_handler_lock, flags);
 
 	dev_err(&rproc->dev, "crash detected in %s: type %s\n",

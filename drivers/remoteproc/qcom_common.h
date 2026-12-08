@@ -32,6 +32,7 @@ struct qcom_ssr_subsystem;
 struct qcom_rproc_ssr {
 	struct rproc_subdev subdev;
 	struct qcom_ssr_subsystem *info;
+	const struct rproc *rproc;
 };
 
 struct qcom_rproc_pdm {
