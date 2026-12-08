@@ -528,7 +528,7 @@ static const struct dev_pm_ops s6sy761_pm_ops = {
 #ifdef CONFIG_OF
 static const struct of_device_id s6sy761_of_match[] = {
 	{ .compatible = "samsung,s6sy761", },
-	{ },
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, s6sy761_of_match);
 #endif
