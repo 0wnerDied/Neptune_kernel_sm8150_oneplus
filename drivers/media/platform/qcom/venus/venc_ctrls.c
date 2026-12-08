@@ -3,6 +3,7 @@
  * Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.
  * Copyright (C) 2017 Linaro Ltd.
  */
+#include <linux/pm_runtime.h>
 #include <linux/types.h>
 #include <media/v4l2-ctrls.h>
 
@@ -123,6 +124,49 @@ static int dynamic_bitrate_update(struct venus_inst *inst, u32 bitrate,
 	mutex_unlock(&inst->lock);
 
 	return ret;
+}
+
+static int venc_set_signal_control(struct venus_inst *inst, u32 id, u32 value)
+{
+	struct hfi_video_signal_metadata *metadata = &inst->controls.enc.msm_signal;
+	struct device *dev = inst->core->dev_enc;
+	struct hfi_video_signal_metadata signal;
+	int ret;
+
+	guard(mutex)(&inst->lock);
+	signal = *metadata;
+
+	switch (id) {
+	case VIDC_MSM_CID_COLOR_SPACE:
+		signal.color_primaries = value;
+		break;
+	case VIDC_MSM_CID_FULL_RANGE:
+		signal.video_full_range = value;
+		break;
+	case VIDC_MSM_CID_TRANSFER_CHARS:
+		signal.transfer_characteristics = value;
+		break;
+	case VIDC_MSM_CID_MATRIX_COEFFS:
+		signal.matrix_coeffs = value;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (inst->state == INST_START) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret)
+			return ret;
+
+		ret = hfi_session_set_property(inst, HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO,
+					       &signal);
+		pm_runtime_put_autosuspend(dev);
+		if (ret)
+			return ret;
+	}
+
+	*metadata = signal;
+	return 0;
 }
 
 static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
@@ -390,6 +434,11 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	case VIDC_MSM_CID_BITRATE_SAVINGS:
 		ctr->msm_bitrate_savings = ctrl->val;
 		break;
+	case VIDC_MSM_CID_COLOR_SPACE:
+	case VIDC_MSM_CID_FULL_RANGE:
+	case VIDC_MSM_CID_TRANSFER_CHARS:
+	case VIDC_MSM_CID_MATRIX_COEFFS:
+		return venc_set_signal_control(inst, ctrl->id, ctrl->val);
 	case VIDC_MSM_CID_PRIORITY:
 	case VIDC_MSM_CID_OPERATING_RATE:
 	case VIDC_MSM_CID_LOW_LATENCY:
@@ -576,11 +625,23 @@ static void venc_msm_ctrl_init(struct venus_inst *inst)
 			      V4L2_CTRL_TYPE_INTEGER, 0, INT_MAX, 0),
 		VIDC_MSM_CTRL(VIDC_MSM_CID_LOW_LATENCY, "Low Latency Mode",
 			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 0),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_COLOR_SPACE, "Set Color space",
+			      V4L2_CTRL_TYPE_INTEGER, 1, 9, 5),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_FULL_RANGE, "Set Color space range",
+			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 0),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_TRANSFER_CHARS, "Set Color space transfer characteristics",
+			      V4L2_CTRL_TYPE_INTEGER, 1, 18, 6),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_MATRIX_COEFFS, "Set Color space matrix coefficients",
+			      V4L2_CTRL_TYPE_INTEGER, 1, 10, 5),
 		VIDC_MSM_CTRL(VIDC_MSM_CID_BITRATE_SAVINGS, "Enable/Disable bitrate savings",
 			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 1),
 	};
 	struct v4l2_ctrl *ctrl;
 	unsigned int i;
+
+	inst->controls.enc.msm_signal.enable = 1;
+	inst->controls.enc.msm_signal.video_format = HFI_VIDEO_FORMAT_NTSC;
+	inst->controls.enc.msm_signal.color_description = 1;
 
 	for (i = 0; i < ARRAY_SIZE(controls); i++) {
 		struct v4l2_ctrl_config config = controls[i];
