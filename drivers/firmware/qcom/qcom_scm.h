@@ -14,6 +14,11 @@ struct qcom_qseecom_sg_info {
 
 int qcom_scm_qseecom_get_version(u32 *version);
 bool qcom_scm_qseecom_legacy_whitelist(void);
+int qcom_scm_qseecom_legacy_load(phys_addr_t image, u32 mdt_len, u32 image_len,
+				 u32 *app_id, bool whitelist, int (*listener)(u32 id),
+				 bool *pending);
+int qcom_scm_qseecom_legacy_unload(u32 app_id, bool whitelist,
+				   int (*listener)(u32 id), bool *pending);
 int qcom_scm_qseecom_legacy_register(u32 id, phys_addr_t phys, u32 size, bool *pending);
 int qcom_scm_qseecom_legacy_deregister(u32 id);
 int qcom_scm_qseecom_legacy_send(u32 app_id, phys_addr_t req, u32 req_len,

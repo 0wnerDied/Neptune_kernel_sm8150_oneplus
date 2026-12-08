@@ -80,10 +80,10 @@ config QCOM_QSEECOM
 
 config QCOM_QSEECOM_LEGACY
 	bool "OnePlus 7 Pro legacy QSEECOM transport"
-	depends on QCOM_QSEECOM && ARM64 && DMABUF_HEAPS_QCOM_ION
+	depends on QCOM_QSEECOM && ARM64 && DMABUF_HEAPS_QCOM_ION && FW_LOADER=y
 	help
 	  Expose the legacy QSEECOM session, command and listener ioctls
-	  for the Keymaster app loaded by the OnePlus 7 Pro bootloader.
+	  for the preloaded Keymaster app and the signed Widevine app.
 	  The transport exchanges data with the device's registered
 	  QSEECOM listeners using their dedicated shared memory pool.
 
