@@ -18,6 +18,7 @@
 #include "q6afe.h"
 #include "q6asm.h"
 
+#define GUACAMOLE_VI_ACDB_ID	102
 
 struct q6afe_dai_priv_data {
 	uint32_t sd_line_mask;
@@ -451,15 +452,22 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 	}
 
 	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ANDROID_CAL) &&
-	    of_machine_is_compatible("oneplus,guacamole") && dai->id == QUATERNARY_MI2S_RX) {
+	    of_machine_is_compatible("oneplus,guacamole") &&
+	    (dai->id == QUATERNARY_MI2S_RX || dai->id == QUATERNARY_MI2S_TX)) {
 		struct snd_soc_pcm_runtime *be = snd_soc_substream_to_rtd(substream);
 		u32 rate = dai_data->port_config[dai->id].i2s_cfg.sample_rate;
+		u32 expected_topology = 0;
 		int acdb_id;
 
-		acdb_id = q6asm_legacy_acdb_id(be, dai->id, substream->stream);
-		if (acdb_id < 0)
-			return acdb_id;
-		rc = q6afe_apply_port_calibration(port, acdb_id, rate, &calibration);
+		if (dai->id == QUATERNARY_MI2S_TX) {
+			acdb_id = GUACAMOLE_VI_ACDB_ID;
+			expected_topology = Q6AFE_TOPOLOGY_NXP_FEEDBACK;
+		} else {
+			acdb_id = q6asm_legacy_acdb_id(be, dai->id, substream->stream);
+			if (acdb_id < 0)
+				return acdb_id;
+		}
+		rc = q6afe_apply_port_calibration(port, acdb_id, rate, expected_topology, &calibration);
 		if (rc)
 			return rc;
 		if (calibration.topology == Q6AFE_TOPOLOGY_NXP_SPEAKER) {
