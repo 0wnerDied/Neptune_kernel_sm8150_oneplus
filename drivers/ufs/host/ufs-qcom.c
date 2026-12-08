@@ -12,6 +12,7 @@
 #include <linux/interconnect.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -61,7 +62,7 @@ enum {
 #define QCOM_UFS_MAX_GEAR 5
 #define QCOM_UFS_MAX_LANE 2
 
-enum {
+enum ufs_qcom_bw_mode {
 	MODE_MIN,
 	MODE_PWM,
 	MODE_HS_RA,
@@ -157,10 +158,12 @@ static void ufs_qcom_config_ice_allocator(struct ufs_qcom_host *host)
 	ufshcd_writel(hba, config, REG_UFS_MEM_ICE_NUM_CORE);
 }
 
-static inline void ufs_qcom_ice_enable(struct ufs_qcom_host *host)
+static inline int ufs_qcom_ice_enable(struct ufs_qcom_host *host)
 {
 	if (host->hba->caps & UFSHCD_CAP_CRYPTO)
-		qcom_ice_enable(host->ice);
+		return qcom_ice_enable(host->ice);
+
+	return 0;
 }
 
 static const struct blk_crypto_ll_ops ufs_qcom_crypto_ops; /* forward decl */
@@ -199,6 +202,8 @@ static int ufs_qcom_ice_init(struct ufs_qcom_host *host)
 	profile->ll_ops = ufs_qcom_crypto_ops;
 	profile->max_dun_bytes_supported = 8;
 	profile->key_types_supported = qcom_ice_get_supported_key_type(ice);
+	profile->supports_dun_from_sector =
+		of_device_is_compatible(dev->of_node, "qcom,sm8150-ufshc");
 	profile->dev = dev;
 
 	/*
@@ -317,8 +322,9 @@ static const struct blk_crypto_ll_ops ufs_qcom_crypto_ops = {
 
 #else
 
-static inline void ufs_qcom_ice_enable(struct ufs_qcom_host *host)
+static inline int ufs_qcom_ice_enable(struct ufs_qcom_host *host)
 {
+	return 0;
 }
 
 static int ufs_qcom_ice_init(struct ufs_qcom_host *host)
@@ -355,6 +361,9 @@ static void ufs_qcom_disable_lane_clks(struct ufs_qcom_host *host)
 static int ufs_qcom_enable_lane_clks(struct ufs_qcom_host *host)
 {
 	int err;
+
+	if (host->is_lane_clks_enabled)
+		return 0;
 
 	err = clk_bulk_prepare_enable(host->num_clks, host->clks);
 	if (err)
@@ -414,12 +423,12 @@ static int ufs_qcom_check_hibern8(struct ufs_hba *hba)
 		dev_err(hba->dev, "%s: unable to get TX_FSM_STATE, err %d\n",
 				__func__, err);
 	} else if (tx_fsm_val != TX_FSM_HIBERN8) {
-		err = tx_fsm_val;
+		err = -ETIMEDOUT;
 		dev_err(hba->dev, "%s: invalid TX_FSM_STATE = %d\n",
-				__func__, err);
+				__func__, tx_fsm_val);
 	}
 
-	return err;
+	return err > 0 ? -EIO : err;
 }
 
 static void ufs_qcom_select_unipro_mode(struct ufs_qcom_host *host)
@@ -485,6 +494,22 @@ static u32 ufs_qcom_get_hs_gear(struct ufs_hba *hba)
 	return UFS_HS_G3;
 }
 
+static int ufs_qcom_phy_set_power(struct ufs_qcom_host *host, bool on)
+{
+	int ret;
+
+	if (host->phy_powered == on)
+		return 0;
+
+	ret = on ? phy_power_on(host->generic_phy) :
+		   phy_power_off(host->generic_phy);
+	if (ret)
+		return ret;
+
+	host->phy_powered = on;
+	return 0;
+}
+
 static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
@@ -508,44 +533,33 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 	if (ret)
 		return ret;
 
-	if (phy->power_count)
-		phy_power_off(phy);
-
-
-	/* phy initialization - calibrate the phy */
-	ret = phy_init(phy);
-	if (ret) {
-		dev_err(hba->dev, "%s: phy init failed, ret = %d\n",
-			__func__, ret);
+	ufs_qcom_disable_lane_clks(host);
+	ret = ufs_qcom_phy_set_power(host, false);
+	if (ret)
 		return ret;
-	}
 
 	ret = phy_set_mode_ext(phy, mode, host->phy_gear);
 	if (ret)
-		goto out_disable_phy;
+		return ret;
 
 	/* power on phy - start serdes and phy's power and clocks */
-	ret = phy_power_on(phy);
+	ret = ufs_qcom_phy_set_power(host, true);
 	if (ret) {
 		dev_err(hba->dev, "%s: phy power on failed, ret = %d\n",
 			__func__, ret);
-		goto out_disable_phy;
+		return ret;
 	}
 
 	ret = phy_calibrate(phy);
 	if (ret) {
 		dev_err(hba->dev, "Failed to calibrate PHY: %d\n", ret);
-		goto out_disable_phy;
+		ufs_qcom_phy_set_power(host, false);
+		return ret;
 	}
 
 	ufs_qcom_select_unipro_mode(host);
 
 	return 0;
-
-out_disable_phy:
-	phy_exit(phy);
-
-	return ret;
 }
 
 /*
@@ -558,6 +572,7 @@ out_disable_phy:
  */
 static void ufs_qcom_enable_hw_clk_gating(struct ufs_hba *hba)
 {
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	int err;
 
 	/* Enable UTP internal clock gating */
@@ -577,6 +592,10 @@ static void ufs_qcom_enable_hw_clk_gating(struct ufs_hba *hba)
 			     PA_VS_CLK_CFG_REG_MASK, PA_VS_CLK_CFG_REG);
 	if (err)
 		goto out;
+
+	/* UFS host v4.0.0 requires the default DME clock gating state. */
+	if (host->hw_ver.major == 4 && !host->hw_ver.minor && !host->hw_ver.step)
+		return;
 
 	err = ufshcd_dme_rmw(hba, DME_VS_CORE_CLK_CTRL_DME_HW_CGC_EN,
 			     DME_VS_CORE_CLK_CTRL_DME_HW_CGC_EN,
@@ -604,12 +623,21 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 		 * is initialized.
 		 */
 		err = ufs_qcom_enable_lane_clks(host);
+		if (err)
+			ufs_qcom_phy_set_power(host, false);
 		break;
 	case POST_CHANGE:
 		/* check if UFS PHY moved from DISABLED to HIBERN8 */
 		err = ufs_qcom_check_hibern8(hba);
+		if (err)
+			return err;
+		/* Reset can change the device reference clock gate. */
+		host->is_dev_ref_clk_enabled =
+			ufshcd_readl(hba, REG_UFS_CFG1) & host->dev_ref_clk_en_mask;
 		ufs_qcom_enable_hw_clk_gating(hba);
-		ufs_qcom_ice_enable(host);
+		err = ufs_qcom_ice_enable(host);
+		if (err)
+			return err;
 		ufs_qcom_config_ice_allocator(host);
 		break;
 	default:
@@ -631,8 +659,7 @@ static int ufs_qcom_fw_managed_hce_enable_notify(struct ufs_hba *hba,
 		break;
 	case POST_CHANGE:
 		ufs_qcom_enable_hw_clk_gating(hba);
-		ufs_qcom_ice_enable(host);
-		break;
+		return ufs_qcom_ice_enable(host);
 	default:
 		dev_err(hba->dev, "Invalid status %d\n", status);
 		return -EINVAL;
@@ -726,9 +753,16 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
 			return -EINVAL;
 		}
 
+		/* Older hosts lack both QUniPro and PA_LOCAL_TX_LCC_ENABLE. */
+		if (host->hw_ver.major < 2)
+			break;
+
 		err = ufs_qcom_set_core_clk_ctrl(hba, true, ULONG_MAX);
-		if (err)
-			dev_err(hba->dev, "cfg core clk ctrl failed\n");
+		if (err) {
+			dev_err(hba->dev, "failed to configure UniPro clock: %d\n",
+				err);
+			return err;
+		}
 		/*
 		 * Some UFS devices (and may be host) have issues if LCC is
 		 * enabled. So we are setting PA_Local_TX_LCC_Enable to 0
@@ -803,6 +837,7 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	bool lane_clks_were_enabled = host->is_lane_clks_enabled;
 	int err;
 	u32 reg_val;
 
@@ -827,7 +862,11 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		ufshcd_readl(hba, UFS_MEM_ICE_CFG);
 	}
 
-	return ufs_qcom_ice_resume(host);
+	err = ufs_qcom_ice_resume(host);
+	if (err && !lane_clks_were_enabled)
+		ufs_qcom_disable_lane_clks(host);
+
+	return err;
 }
 
 static int ufs_qcom_fw_managed_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
@@ -913,18 +952,36 @@ static void ufs_qcom_dev_ref_clk_ctrl(struct ufs_qcom_host *host, bool enable)
 	}
 }
 
-static int ufs_qcom_icc_set_bw(struct ufs_qcom_host *host, u32 mem_bw, u32 cfg_bw)
+static int ufs_qcom_icc_set_bw(struct ufs_qcom_host *host, enum ufs_qcom_bw_mode mode,
+			       unsigned int gear, unsigned int lane)
 {
+	const struct __ufs_qcom_bw_table *bw = &ufs_qcom_bw_table[mode][gear][lane];
 	struct device *dev = host->hba->dev;
+	u32 mem_peak = bw->mem_bw, cfg_peak = bw->cfg_bw;
+	u32 mem_avg = 0, cfg_avg = 0;
 	int ret;
 
-	ret = icc_set_bw(host->icc_ddr, 0, mem_bw);
+	if (gear <= UFS_HS_G4 && of_device_is_compatible(dev->of_node, "qcom,sm8150-ufshc") &&
+	    oneplus_sm8150_machine()) {
+		/* SM8150 raises the memory and configuration buses with average votes. */
+		mem_avg = bw->mem_bw;
+		cfg_avg = mode == MODE_MAX ? 307200 : bw->cfg_bw;
+		mem_peak = 0;
+		cfg_peak = 0;
+		if ((mode == MODE_HS_RA || mode == MODE_HS_RB) && gear >= UFS_HS_G3) {
+			mem_avg = (gear == UFS_HS_G3 ? 2097152 : 4194304) * lane;
+			if (mode == MODE_HS_RB && lane == UFS_LANE_2)
+				cfg_peak = 409600;
+		}
+	}
+
+	ret = icc_set_bw(host->icc_ddr, mem_avg, mem_peak);
 	if (ret < 0) {
 		dev_err(dev, "failed to set bandwidth request: %d\n", ret);
 		return ret;
 	}
 
-	ret = icc_set_bw(host->icc_cpu, 0, cfg_bw);
+	ret = icc_set_bw(host->icc_cpu, cfg_avg, cfg_peak);
 	if (ret < 0) {
 		dev_err(dev, "failed to set bandwidth request: %d\n", ret);
 		return ret;
@@ -933,8 +990,9 @@ static int ufs_qcom_icc_set_bw(struct ufs_qcom_host *host, u32 mem_bw, u32 cfg_b
 	return 0;
 }
 
-static struct __ufs_qcom_bw_table ufs_qcom_get_bw_table(struct ufs_qcom_host *host)
+static int ufs_qcom_icc_update_bw(struct ufs_qcom_host *host)
 {
+	enum ufs_qcom_bw_mode mode = MODE_PWM;
 	struct ufs_pa_layer_attr *p = &host->dev_req_params;
 	int gear = max_t(u32, p->gear_rx, p->gear_tx);
 	int lane = max_t(u32, p->lane_rx, p->lane_tx);
@@ -949,23 +1007,10 @@ static struct __ufs_qcom_bw_table ufs_qcom_get_bw_table(struct ufs_qcom_host *ho
 		      lane, QCOM_UFS_MAX_LANE))
 		lane = QCOM_UFS_MAX_LANE;
 
-	if (ufshcd_is_hs_mode(p)) {
-		if (p->hs_rate == PA_HS_MODE_B)
-			return ufs_qcom_bw_table[MODE_HS_RB][gear][lane];
-		else
-			return ufs_qcom_bw_table[MODE_HS_RA][gear][lane];
-	} else {
-		return ufs_qcom_bw_table[MODE_PWM][gear][lane];
-	}
-}
+	if (ufshcd_is_hs_mode(p))
+		mode = p->hs_rate == PA_HS_MODE_B ? MODE_HS_RB : MODE_HS_RA;
 
-static int ufs_qcom_icc_update_bw(struct ufs_qcom_host *host)
-{
-	struct __ufs_qcom_bw_table bw_table;
-
-	bw_table = ufs_qcom_get_bw_table(host);
-
-	return ufs_qcom_icc_set_bw(host, bw_table.mem_bw, bw_table.cfg_bw);
+	return ufs_qcom_icc_set_bw(host, mode, gear, lane);
 }
 
 static void ufs_qcom_set_tx_hs_equalizer(struct ufs_hba *hba, u32 gear, u32 tx_lanes)
@@ -1049,6 +1094,15 @@ static int ufs_qcom_pwr_change_notify(struct ufs_hba *hba,
 				dev_req_params, sizeof(*dev_req_params));
 
 		ufs_qcom_icc_update_bw(host);
+
+		/* Downstream PHY tuning depends on the UFS host revision. */
+		if (system_state < SYSTEM_RUNNING && oneplus_sm8150_machine() &&
+		    of_device_is_compatible(hba->dev->of_node, "qcom,sm8150-ufshc"))
+			dev_info(hba->dev, "host %u.%u.%u gear %u/%u lanes %u/%u rate %u\n",
+				 host->hw_ver.major, host->hw_ver.minor, host->hw_ver.step,
+				 dev_req_params->gear_rx, dev_req_params->gear_tx,
+				 dev_req_params->lane_rx, dev_req_params->lane_tx,
+				 dev_req_params->hs_rate);
 
 		/* disable the device ref clock if entered PWM mode */
 		if (ufshcd_is_hs_mode(&hba->pwr_info) &&
@@ -1439,7 +1493,6 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 				 enum ufs_notify_change_status status)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
-	struct phy *phy;
 	int err;
 
 	/*
@@ -1449,8 +1502,6 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 	 */
 	if (!host)
 		return 0;
-
-	phy = host->generic_phy;
 
 	switch (status) {
 	case PRE_CHANGE:
@@ -1463,13 +1514,10 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 					return err;
 				}
 			}
-		} else {
-			if (!ufs_qcom_is_link_active(hba)) {
-				/* disable device ref_clk */
-				ufs_qcom_dev_ref_clk_ctrl(host, false);
-			}
+		} else if (!ufs_qcom_is_link_active(hba)) {
+			ufs_qcom_dev_ref_clk_ctrl(host, false);
 
-			err = phy_power_off(phy);
+			err = ufs_qcom_phy_set_power(host, false);
 			if (err) {
 				dev_err(hba->dev, "phy power off failed, ret=%d\n", err);
 				return err;
@@ -1478,7 +1526,7 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 		break;
 	case POST_CHANGE:
 		if (on) {
-			err = phy_power_on(phy);
+			err = ufs_qcom_phy_set_power(host, true);
 			if (err) {
 				dev_err(hba->dev, "phy power on failed, ret = %d\n", err);
 				return err;
@@ -1491,8 +1539,7 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 			if (ufs_qcom_is_link_hibern8(hba))
 				ufs_qcom_disable_lane_clks(host);
 
-			ufs_qcom_icc_set_bw(host, ufs_qcom_bw_table[MODE_MIN][0][0].mem_bw,
-					    ufs_qcom_bw_table[MODE_MIN][0][0].cfg_bw);
+			ufs_qcom_icc_set_bw(host, MODE_MIN, 0, 0);
 		}
 		break;
 	}
@@ -1551,8 +1598,7 @@ static int ufs_qcom_icc_init(struct ufs_qcom_host *host)
 	 * device. Ideally, a minimal interconnect vote would suffice for the
 	 * initialization, but a max vote would allow faster initialization.
 	 */
-	ret = ufs_qcom_icc_set_bw(host, ufs_qcom_bw_table[MODE_MAX][0][0].mem_bw,
-				  ufs_qcom_bw_table[MODE_MAX][0][0].cfg_bw);
+	ret = ufs_qcom_icc_set_bw(host, MODE_MAX, 0, 0);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to set bandwidth request\n");
 
@@ -1647,7 +1693,22 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	if (err)
 		goto out_variant_clear;
 
-	ufs_qcom_setup_clocks(hba, true, POST_CHANGE);
+	err = phy_init(host->generic_phy);
+	if (err)
+		goto out_variant_clear;
+
+	if (oneplus_sm8150_machine() &&
+	    of_device_is_compatible(dev->of_node, "qcom,sm8150-ufshc")) {
+		union phy_configure_opts opts = { .ufs = host->hw_ver };
+
+		err = phy_configure(host->generic_phy, &opts);
+		if (err && err != -EOPNOTSUPP)
+			goto out_phy_exit;
+	}
+
+	err = ufs_qcom_setup_clocks(hba, true, POST_CHANGE);
+	if (err)
+		goto out_phy_exit;
 
 	ufs_qcom_get_default_testbus_cfg(host);
 	err = ufs_qcom_testbus_config(host);
@@ -1661,6 +1722,8 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 
 	return 0;
 
+out_phy_exit:
+	phy_exit(host->generic_phy);
 out_variant_clear:
 	ufshcd_set_variant(hba, NULL);
 
@@ -1672,7 +1735,7 @@ static void ufs_qcom_exit(struct ufs_hba *hba)
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
 	ufs_qcom_disable_lane_clks(host);
-	phy_power_off(host->generic_phy);
+	ufs_qcom_phy_set_power(host, false);
 	phy_exit(host->generic_phy);
 }
 
@@ -3020,7 +3083,7 @@ static const struct of_device_id ufs_qcom_of_match[] __maybe_unused = {
 	{ .compatible = "qcom,sm8550-ufshc", .data = &ufs_qcom_sm8550_drvdata },
 	{ .compatible = "qcom,sm8650-ufshc", .data = &ufs_qcom_sm8550_drvdata },
 	{ .compatible = "qcom,sa8255p-ufshc", .data = &ufs_qcom_sa8255p_drvdata },
-	{},
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, ufs_qcom_of_match);
 
