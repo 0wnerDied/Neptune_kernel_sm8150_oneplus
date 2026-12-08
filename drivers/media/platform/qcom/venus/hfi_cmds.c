@@ -795,6 +795,7 @@ static int pkt_session_set_property_1x(struct hfi_session_set_property_pkt *pkt,
 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*color);
 		break;
 	}
+	case HFI_PROPERTY_PARAM_VPE_ROTATION:
 	case HFI_PROPERTY_CONFIG_VPE_OPERATIONS: {
 		struct hfi_operations_type *in = pdata, *ops = prop_data;
 

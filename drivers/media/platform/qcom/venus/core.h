@@ -296,6 +296,7 @@ struct venc_controls {
 	u32 msm_rate_control;
 	u32 msm_nal_format;
 	u32 msm_hevc_tier_level;
+	u32 msm_rotation;
 	bool msm_vui_timing;
 	bool msm_bitrate_savings;
 	u16 gop_size;
