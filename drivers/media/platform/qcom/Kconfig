@@ -8,7 +8,7 @@ source "drivers/media/platform/qcom/venus/Kconfig"
 
 config VIDEO_QCOM_GUACAMOLE_POPUP
 	tristate "OnePlus 7 Pro pop-up camera motor"
-	depends on OF && GPIOLIB && IIO && PINCTRL && PWM
+	depends on OF && GPIOLIB && IIO && INPUT && PINCTRL && PWM
 	help
 	  Control the front camera motor and use two Hall sensors to
 	  confirm endpoints after the factory calibration is loaded.
