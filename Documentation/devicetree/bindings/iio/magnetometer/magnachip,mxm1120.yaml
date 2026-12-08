@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/iio/magnetometer/magnachip,mxm1120.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MagnaChip MXM1120 Hall effect magnetic position sensor
+
+maintainers:
+  - Robin Snyders <robin@snyders.xyz>
+
+properties:
+  compatible:
+    const: magnachip,mxm1120
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  "#io-channel-cells":
+    const: 0
+
+  label:
+    description: Human-readable sensor position
+
+  vdd-supply:
+    description: Analog sensor supply
+
+  vio-supply:
+    description: I/O supply
+
+required:
+  - compatible
+  - reg
+  - vdd-supply
+  - vio-supply
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        magnetometer@c {
+            compatible = "magnachip,mxm1120";
+            reg = <0x0c>;
+            label = "camera-popup-up";
+            vdd-supply = <&vreg_hall_3p0>;
+            vio-supply = <&vreg_hall_1p8>;
+        };
+    };
