@@ -291,6 +291,8 @@ config VIDEO_IMX415
 
 config VIDEO_IMX471
 	tristate "Sony IMX471 sensor support"
+	select CRYPTO_LIB_SHA256
+	select FW_LOADER
 	select V4L2_CCI_I2C
 	help
 	  This is a Video4Linux2 sensor driver for the Sony
