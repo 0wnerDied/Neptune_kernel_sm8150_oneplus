@@ -5,6 +5,7 @@
 
 #include <linux/spinlock.h>
 #include <linux/device.h>
+#include <linux/mutex.h>
 #include <linux/device-id/apr.h>
 #include <dt-bindings/soc/qcom,apr.h>
 #include <dt-bindings/soc/qcom,gpr.h>
@@ -143,6 +144,8 @@ struct apr_device {
 	char name[APR_NAME_SIZE];
 	const char *service_path;
 	struct pkt_router_svc svc;
+	struct mutex rx_lock; /* Serializes APR callbacks with driver removal. */
+	bool rx_enabled;
 	struct list_head node;
 };
 
