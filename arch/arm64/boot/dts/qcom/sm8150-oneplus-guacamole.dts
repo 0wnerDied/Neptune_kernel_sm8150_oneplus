@@ -13,6 +13,7 @@
 #define SM8150_ANDROID_SOC_PATH
 #include "sm8150-oneplus-common.dtsi"
 #undef SM8150_ANDROID_SOC_PATH
+#include "sm8150-oneplus-guacamole-usb-therm.dtsi"
 
 / {
 	model = "OnePlus 7 Pro";
