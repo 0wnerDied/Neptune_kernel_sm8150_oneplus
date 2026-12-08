@@ -977,10 +977,10 @@ wma_data_tx_ack_comp_hdlr(void *wma_context, qdf_nbuf_t netbuf, int32_t status)
 			ack_work->sub_type = 0;
 			ack_work->status = status;
 
-			qdf_create_work(0, &ack_work->ack_cmp_work,
+			qdf_create_work(NULL, &ack_work->ack_cmp_work,
 					wma_data_tx_ack_work_handler,
 					ack_work);
-			qdf_sched_work(0, &ack_work->ack_cmp_work);
+			qdf_sched_work(NULL, &ack_work->ack_cmp_work);
 		}
 	}
 
