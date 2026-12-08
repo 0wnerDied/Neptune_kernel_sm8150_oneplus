@@ -279,9 +279,22 @@ void vfe_175_raw_sof_irq(struct vfe_line *line, bool enable)
 	writel_relaxed(mask, vfe->base + VFE_IRQ_MASK_0);
 }
 
+static const struct vfe_175_downscale_output *vfe_175_downscale_wm(const struct vfe_line *line,
+								u8 wm)
+{
+	unsigned int i;
+
+	for (i = 0; i < line->num_downscale; i++)
+		if (line->downscale[i].wm == wm)
+			return &line->downscale[i];
+
+	return NULL;
+}
+
 static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 {
 	const struct v4l2_pix_format_mplane *pix = &line->video_out.active_fmt.fmt.pix_mp;
+	const struct vfe_175_downscale_output *ds = vfe_175_downscale_wm(line, wm);
 	u32 val;
 
 	/*Set Debug Registers*/
@@ -304,15 +317,22 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 
 	writel_relaxed(0xf, vfe->base + VFE_BUS_WM_BURST_LIMIT(wm));
 
-	if (vfe_175_camif_has_chroma(line)) {
+	if (ds) {
+		writel_relaxed(ALIGN(ds->width * 4, 16), vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+		writel_relaxed(ds->height / 2, vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
+		writel_relaxed(0, vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
+	} else if (vfe_175_camif_has_chroma(line)) {
 		bool chroma = wm == line->output.wm_idx[1];
 		u32 width = pix->width;
 		u32 packer = WM_PACKER_YUV420;
 
 		if (!chroma) {
-			u32 wms = BIT(line->output.wm_idx[0]) | BIT(line->output.wm_idx[1]);
+			u32 wms = 0;
+			unsigned int i;
 
 			vfe_camif_start(vfe, line);
+			for (i = 0; i < line->output.wm_num; i++)
+				wms |= BIT(line->output.wm_idx[i]);
 			writel_relaxed(wms, vfe->base + VFE_BUS_FULL_COMPOSITE_MASK);
 			vfe_reg_set(vfe, VFE_BUS_IRQ_MASK(0), STATUS0_COMP0_BUF_DONE);
 		} else if (pix->pixelformat == V4L2_PIX_FMT_NV21M) {
@@ -381,13 +401,17 @@ static void vfe_wm_write_ubwc(struct vfe_device *vfe, u8 wm, u32 addr,
 static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 			  struct vfe_line *line)
 {
+	const struct vfe_175_downscale_output *ds = vfe_175_downscale_wm(line, wm);
 	struct v4l2_pix_format_mplane *pix =
 		&line->video_out.active_fmt.fmt.pix_mp;
 	u32 stride = pix->plane_fmt[0].bytesperline;
 	u32 frame_size = stride * pix->height;
 	u32 cfg = BIT(WM_CFG_EN);
 
-	if (vfe_175_camif_has_chroma(line)) {
+	if (ds) {
+		writel_relaxed(ds->plane.stride, vfe->base + VFE_BUS_WM_STRIDE(wm));
+		frame_size = ds->plane.size;
+	} else if (vfe_175_camif_has_chroma(line)) {
 		unsigned int i = wm == line->output.wm_idx[1];
 		const struct vfe_175_plane_layout *plane = &line->camif_planes[i];
 

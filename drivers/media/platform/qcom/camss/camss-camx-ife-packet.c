@@ -25,15 +25,19 @@ enum camx_ife_blob_type {
 	CAMX_IFE_BLOB_FPS = 6,
 };
 
-struct camx_ife_hfr {
-	u32 ports;
-	u32 reserved;
+struct camx_ife_hfr_port {
 	u32 resource;
 	u32 subsample_pattern;
 	u32 subsample_period;
 	u32 framedrop_pattern;
 	u32 framedrop_period;
 	u32 port_reserved;
+};
+
+struct camx_ife_hfr {
+	u32 ports;
+	u32 reserved;
+	struct camx_ife_hfr_port port[CAMX_IFE_MAX_OUTPUTS];
 };
 
 struct camx_ife_blob_clock {
@@ -137,22 +141,69 @@ static int camx_ife_parse_ubwc(const void *data, size_t size, const struct camss
 	return 0;
 }
 
-static int camx_ife_parse_io(const struct camx_io_config *io,
-			     const struct camss_camx_ife *ife,
-			     const struct vfe_175_ubwc_config *ubwc,
-			     struct camx_ife_output *out)
+static int camx_ife_find_output(const struct camss_camx_ife *ife, u32 resource)
 {
-	const struct v4l2_pix_format_mplane *pix = &ife->video->active_fmt.fmt.pix_mp;
 	unsigned int i;
 
-	if (io->resource_type != ife->out.res_type || io->format != ife->out.format ||
-	    io->direction != CAMX_IO_OUTPUT || io->rotation || io->aux.length ||
+	if (resource == ife->out.res_type)
+		return 0;
+	for (i = 0; i < ife->num_downscale; i++)
+		if (resource == ife->downscale[i].res_type)
+			return i + 1;
+
+	return -EOPNOTSUPP;
+}
+
+static int camx_ife_parse_downscale(const struct camx_io_config *io,
+				    const struct cam_isp_out_port_info *port,
+				    struct camx_ife_output *out)
+{
+	const struct camx_io_plane *plane = &io->planes[0];
+	struct camx_ife_buffer_plane *buf = &out->planes[0];
+	u32 width = port->width * 4;
+	u32 height = ALIGN(port->height / 2, 2);
+
+	if (io->format != port->format || !io->handles[0] || io->handles[1] || io->handles[2] ||
+	    plane->width != width || plane->height != height || plane->slice_height < height ||
+	    plane->stride < ALIGN(width, 16) || plane->stride > U16_MAX ||
+	    !IS_ALIGNED(plane->stride, 16) || plane->meta_size || plane->meta_stride ||
+	    plane->meta_offset || plane->h_init || plane->v_init ||
+	    check_mul_overflow(plane->stride, plane->slice_height, &buf->length))
+		return -EINVAL;
+	buf->handle = io->handles[0];
+	buf->offset = io->offsets[0];
+	buf->stride = plane->stride;
+	out->num_planes = 1;
+	out->fence = io->fence;
+
+	return 0;
+}
+
+static int camx_ife_parse_io(const struct camx_io_config *io, const struct camss_camx_ife *ife,
+			     const struct vfe_175_ubwc_config *ubwc, struct camx_ife_config *config)
+{
+	const struct v4l2_pix_format_mplane *pix = &ife->video->active_fmt.fmt.pix_mp;
+	struct camx_ife_output *out;
+	unsigned int i;
+	int slot;
+
+	if (io->direction != CAMX_IO_OUTPUT || io->rotation || io->aux.length ||
 	    io->early_fence > 0 || io->batch_size > 1 ||
 	    io->subsample_period || io->subsample_pattern > 1 ||
 	    io->framedrop_period || io->framedrop_pattern > 1 ||
-	    io->flags || io->handles[2] || (pix->num_planes == 1 && io->handles[1]))
+	    io->flags || io->handles[2])
 		return -EOPNOTSUPP;
 	if (io->padding || io->fence <= 0)
+		return -EINVAL;
+	slot = camx_ife_find_output(ife, io->resource_type);
+	if (slot < 0)
+		return slot;
+	out = &config->outputs[slot];
+	if (out->num_planes)
+		return -EINVAL;
+	if (slot)
+		return camx_ife_parse_downscale(io, &ife->downscale[slot - 1], out);
+	if (io->format != ife->out.format || (pix->num_planes == 1 && io->handles[1]))
 		return -EINVAL;
 	for (i = 0; i < pix->num_planes; i++) {
 		const struct camx_io_plane *plane = &io->planes[i];
@@ -215,19 +266,32 @@ static int camx_ife_parse_io(const struct camx_io_config *io,
 	return 0;
 }
 
-static int camx_ife_parse_hfr(const void *data, size_t size, u32 resource)
+static int camx_ife_parse_hfr(const void *data, size_t size, const struct camss_camx_ife *ife)
 {
+	const size_t prefix = offsetof(struct camx_ife_hfr, port);
 	struct camx_ife_hfr hfr;
+	unsigned int i;
+	u32 seen = 0;
 
-	if (size != sizeof(hfr))
+	if (size < prefix || size > sizeof(hfr))
 		return -EINVAL;
-	memcpy(&hfr, data, sizeof(hfr));
-	if (hfr.reserved || hfr.port_reserved)
+	memcpy(&hfr, data, size);
+	if (hfr.reserved || !hfr.ports || hfr.ports > CAMX_IFE_MAX_OUTPUTS ||
+	    size != prefix + hfr.ports * sizeof(hfr.port[0]))
 		return -EINVAL;
-	if (hfr.ports != 1 || hfr.resource != resource ||
-	    hfr.subsample_pattern != 1 || hfr.framedrop_pattern != 1 ||
-	    hfr.subsample_period || hfr.framedrop_period)
-		return -EOPNOTSUPP;
+	for (i = 0; i < hfr.ports; i++) {
+		const struct camx_ife_hfr_port *port = &hfr.port[i];
+		int slot = camx_ife_find_output(ife, port->resource);
+
+		if (slot < 0)
+			return slot;
+		if (seen & BIT(slot) || port->port_reserved)
+			return -EINVAL;
+		seen |= BIT(slot);
+		if (port->subsample_pattern != 1 || port->framedrop_pattern != 1 ||
+		    port->subsample_period || port->framedrop_period)
+			return -EOPNOTSUPP;
+	}
 
 	return 0;
 }
@@ -284,7 +348,7 @@ static int camx_ife_handle_blob(u32 type, const u8 *data, size_t size,
 
 	switch (type) {
 	case CAMX_IFE_BLOB_HFR:
-		return camx_ife_parse_hfr(data, size, ife->out.res_type);
+		return camx_ife_parse_hfr(data, size, ife);
 	case CAMX_IFE_BLOB_CLOCK:
 		return camx_ife_parse_clock(data, size, &votes->vfe_hz);
 	case CAMX_IFE_BLOB_BANDWIDTH:
@@ -357,7 +421,8 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 	struct camx_cmd_buf buffers[2];
 	struct camx_packet_patch patches[CAMX_IFE_MAX_PATCHES];
 	struct camx_io_config io;
-	size_t cmds_size, sections_end;
+	size_t cmds_size, io_size, sections_end;
+	unsigned int i;
 	int ret;
 
 	if (cmd->packet_handle > U32_MAX || cmd->offset > SIZE_MAX ||
@@ -368,9 +433,9 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 			      sizeof(pkt), sizeof(pkt), &pkt);
 	if (ret)
 		return ret;
-	/* shortcut: one native output per exclusive IFE lease. */
 	if (pkt.flags || pkt.num_patches > ARRAY_SIZE(patches) || !pkt.num_cmd_buf ||
-	    pkt.num_cmd_buf > ARRAY_SIZE(buffers) || pkt.num_io_configs > 1)
+	    pkt.num_cmd_buf > ARRAY_SIZE(buffers) ||
+	    (pkt.num_io_configs && pkt.num_io_configs != 1 + ife->num_downscale))
 		return -EOPNOTSUPP;
 	if (pkt.padding)
 		return -EINVAL;
@@ -379,7 +444,7 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 		config->type = CAMX_IFE_INIT;
 		break;
 	case CAMX_IFE_PACKET_UPDATE:
-		if (!pkt.request_id || pkt.request_id > S64_MAX || pkt.num_io_configs != 1)
+		if (!pkt.request_id || pkt.request_id > S64_MAX || !pkt.num_io_configs)
 			return -EINVAL;
 		config->type = CAMX_IFE_UPDATE;
 		break;
@@ -394,13 +459,11 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 		return ret;
 	sections_end = (size_t)pkt.cmd_buf_offset + cmds_size;
 	if (pkt.num_io_configs) {
-		if (pkt.io_configs_offset < sections_end)
+		io_size = pkt.num_io_configs * sizeof(io);
+		if (pkt.io_configs_offset < sections_end ||
+		    pkt.io_configs_offset > U32_MAX - io_size)
 			return -EINVAL;
-		ret = camss_camx_read_packet_section(mem, cmd, &pkt, pkt.io_configs_offset,
-					    sizeof(io), &io);
-		if (ret)
-			return ret;
-		sections_end = (size_t)pkt.io_configs_offset + sizeof(io);
+		sections_end = (size_t)pkt.io_configs_offset + io_size;
 	}
 	if (pkt.num_patches) {
 		if (pkt.patch_offset < sections_end)
@@ -421,8 +484,13 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 		ubwc = &config->ubwc;
 	if (camss_camx_ubwc_format(ife->out.format) != ubwc->format)
 		return -EINVAL;
-	if (pkt.num_io_configs) {
-		ret = camx_ife_parse_io(&io, ife, ubwc, &config->output);
+	for (i = 0; i < pkt.num_io_configs; i++) {
+		u32 offset = pkt.io_configs_offset + i * sizeof(io);
+
+		ret = camss_camx_read_packet_section(mem, cmd, &pkt, offset, sizeof(io), &io);
+		if (ret)
+			return ret;
+		ret = camx_ife_parse_io(&io, ife, ubwc, config);
 		if (ret)
 			return ret;
 	}

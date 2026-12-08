@@ -28,32 +28,49 @@ struct camx_ife_frame {
 	struct camss_buffer capture;
 	struct work_struct finish;
 	struct camss_camx_ife *ife;
-	struct cam_crm_buffer *memory[2];
-	struct cam_crm_dma_view dma[2];
-	struct vfe_175_plane_layout planes[2];
+	struct cam_crm_buffer *memory[VFE_175_DOWNSCALE_PLANES];
+	struct cam_crm_dma_view dma[VFE_175_DOWNSCALE_PLANES];
+	struct vfe_175_plane_layout planes[VFE_175_DOWNSCALE_PLANES];
+	dma_addr_t addresses[VFE_175_DOWNSCALE_PLANES];
+	u32 offsets[VFE_175_DOWNSCALE_PLANES];
 	unsigned int num_planes;
 	struct camx_ife_iq *iq;
-	struct dma_fence *fence;
+	struct dma_fence *fences[CAMX_IFE_MAX_OUTPUTS];
+	unsigned int num_fences;
 	u64 request_id;
 	enum vb2_buffer_state result;
+};
+
+struct camx_ife_acquire {
+	struct cam_isp_in_port_info in;
+	struct cam_isp_out_port_info downscale[VFE_175_DOWNSCALE_COUNT];
 };
 
 static void camx_ife_frame_put(struct camx_ife_frame *frame)
 {
 	unsigned int i;
 
-	dma_fence_put(frame->fence);
+	for (i = 0; i < frame->num_fences; i++)
+		dma_fence_put(frame->fences[i]);
 	for (i = 0; i < frame->num_planes; i++)
 		cam_crm_mem_put(frame->memory[i]);
 	kvfree(frame->iq);
 	kfree(frame);
 }
 
+static void camx_ife_signal_frame(struct camx_ife_frame *frame, int error)
+{
+	unsigned int i;
+
+	for (i = 0; i < frame->num_fences; i++)
+		cam_sync_fence_signal(frame->fences[i], error);
+}
+
 void camss_camx_ife_discard_request(struct camx_ife_frame *frame)
 {
 	if (!frame)
 		return;
-	cam_sync_fence_signal(frame->fence, -ECANCELED);
+	camx_ife_signal_frame(frame, -ECANCELED);
 	camx_ife_frame_put(frame);
 }
 
@@ -79,7 +96,7 @@ static void camx_ife_finish_frame(struct work_struct *work)
 
 		dma_sync_sgtable_for_cpu(dma->dev, dma->sgt, dma->direction);
 	}
-	cam_sync_fence_signal(frame->fence, error);
+	camx_ife_signal_frame(frame, error);
 	camx_ife_frame_put(frame);
 	atomic_dec(&ife->queued_frames);
 	if (!error)
@@ -156,6 +173,8 @@ static void camx_ife_queue_frame(struct camss_camx_ife *ife, struct camx_ife_fra
 
 		guard(spinlock_irqsave)(&vfe->output_lock);
 		memcpy(line->camif_planes, frame->planes, sizeof(line->camif_planes));
+		for (i = 0; i < line->num_downscale; i++)
+			line->downscale[i].plane = frame->planes[i + ARRAY_SIZE(line->camif_planes)];
 	}
 	camss_camx_apply_ife_iq(line, frame->iq);
 	frame->ife = ife;
@@ -178,66 +197,77 @@ int camss_camx_ife_arm_request(struct camss_camx *camx, struct camx_ife_frame *f
 	return 0;
 }
 
-static struct camx_ife_frame *camx_ife_get_frame(struct cam_crm_memory *mem,
-						 const struct camx_ife_config *config, bool ubwc)
+static int camx_ife_map_output(struct cam_crm_memory *mem, const struct camx_ife_output *out,
+			      bool ubwc, struct camx_ife_frame *frame)
 {
-	const struct camx_ife_output *output = &config->output;
+	struct dma_fence *fence;
+	unsigned int i;
+
+	for (i = 0; i < out->num_planes; i++) {
+		const struct camx_ife_buffer_plane *plane = &out->planes[i];
+		unsigned int index = frame->num_planes;
+		struct cam_crm_dma_view *dma = &frame->dma[index];
+		unsigned int j;
+		int ret;
+
+		frame->memory[index] = cam_crm_mem_get(mem, plane->handle);
+		if (!frame->memory[index])
+			return -ENOENT;
+		frame->num_planes++;
+		ret = cam_crm_mem_dma_view(frame->memory[index], CAM_CRM_DMA_TOKEN,
+					   DMA_FROM_DEVICE, plane->offset, plane->length, dma);
+		if (ret)
+			return ret;
+		if (!IS_ALIGNED(dma->iova, ubwc ? SZ_4K : 16) || dma->iova > U32_MAX ||
+		    plane->length - 1 > U32_MAX - dma->iova)
+			return -ERANGE;
+		for (j = 0; j < index; j++) {
+			u32 offset = frame->offsets[j];
+
+			if (frame->dma[j].dmabuf == dma->dmabuf &&
+			    (u64)offset + frame->planes[j].size > plane->offset &&
+			    (u64)plane->offset + plane->length > offset)
+				return -EINVAL;
+		}
+		frame->offsets[index] = plane->offset;
+		frame->addresses[index] = dma->iova;
+		frame->planes[index].stride = plane->stride;
+		frame->planes[index].size = plane->length;
+	}
+
+	fence = cam_sync_output_fence_get(out->fence);
+	if (IS_ERR(fence))
+		return PTR_ERR(fence);
+	frame->fences[frame->num_fences++] = fence;
+
+	return 0;
+}
+
+static struct camx_ife_frame *camx_ife_get_frame(struct cam_crm_memory *mem,
+						 const struct camx_ife_config *config,
+						 unsigned int num_outputs, bool ubwc)
+{
 	struct camx_ife_frame *frame;
 	unsigned int i;
-	struct dma_fence *fence;
 	int ret;
 
 	frame = kzalloc_obj(*frame, GFP_KERNEL_ACCOUNT);
 	if (!frame)
 		return ERR_PTR(-ENOMEM);
-	for (i = 0; i < output->num_planes; i++) {
-		const struct camx_ife_buffer_plane *plane = &output->planes[i];
-		struct cam_crm_dma_view *dma = &frame->dma[i];
-
-		frame->memory[i] = cam_crm_mem_get(mem, plane->handle);
-		if (!frame->memory[i]) {
-			ret = -ENOENT;
-			goto put_frame;
-		}
-		frame->num_planes++;
-		ret = cam_crm_mem_dma_view(frame->memory[i], CAM_CRM_DMA_TOKEN, DMA_FROM_DEVICE,
-					   plane->offset, plane->length, dma);
-		if (ret)
-			goto put_frame;
-		if (!IS_ALIGNED(dma->iova, ubwc ? SZ_4K : 16) || dma->iova > U32_MAX ||
-		    plane->length - 1 > U32_MAX - dma->iova) {
-			ret = -ERANGE;
-			goto put_frame;
-		}
-		frame->capture.addr[i] = dma->iova;
-		frame->planes[i].stride = plane->stride;
-		frame->planes[i].size = plane->length;
-	}
-	if (frame->num_planes == 2 && frame->dma[0].dmabuf == frame->dma[1].dmabuf) {
-		const struct camx_ife_buffer_plane *p = output->planes;
-
-		if ((u64)p[0].offset + p[0].length > p[1].offset &&
-		    (u64)p[1].offset + p[1].length > p[0].offset) {
-			ret = -EINVAL;
-			goto put_frame;
+	for (i = 0; i < num_outputs; i++) {
+		ret = camx_ife_map_output(mem, &config->outputs[i], ubwc && !i, frame);
+		if (ret) {
+			camx_ife_frame_put(frame);
+			return ERR_PTR(ret);
 		}
 	}
-	fence = cam_sync_output_fence_get(output->fence);
-	if (IS_ERR(fence)) {
-		ret = PTR_ERR(fence);
-		goto put_frame;
-	}
-	frame->fence = fence;
 
+	frame->capture.extended_addr = frame->addresses;
 	frame->capture.done = camx_ife_done;
 	frame->request_id = config->request_id;
 	INIT_WORK(&frame->finish, camx_ife_finish_frame);
 
 	return frame;
-
-put_frame:
-	camx_ife_frame_put(frame);
-	return ERR_PTR(ret);
 }
 
 static int camx_ife_query(const struct camss_camx_ife *ife,
@@ -258,13 +288,15 @@ static int camx_ife_query(const struct camss_camx_ife *ife,
 }
 
 static int camx_ife_parse_port(const struct cam_acquire_hw_cmd_v1 *cmd,
-			       struct cam_isp_in_port_info *port)
+			       struct camx_ife_acquire *acquire)
 {
 	const size_t prefix = offsetof(struct cam_isp_acquire_hw_info, data);
 	struct cam_isp_acquire_hw_info info;
+	struct cam_isp_in_port_info *port = &acquire->in;
 	const struct cam_isp_out_port_info *out = &port->data[0];
+	unsigned int i;
 	u64 address;
-	size_t available;
+	size_t available, downscale_size;
 
 	if (cmd->data_size < sizeof(info))
 		return -EINVAL;
@@ -284,20 +316,40 @@ static int camx_ife_parse_port(const struct cam_acquire_hw_cmd_v1 *cmd,
 	if (copy_from_user(port, u64_to_user_ptr(address), sizeof(*port)))
 		return -EFAULT;
 
-	if (port->num_out_res != 1 || port->res_type < CAM_ISP_IFE_IN_RES_PHY_0 ||
+	if (!port->num_out_res || port->num_out_res > CAMX_IFE_MAX_OUTPUTS ||
+	    port->res_type < CAM_ISP_IFE_IN_RES_PHY_0 ||
 	    port->res_type > CAM_ISP_IFE_IN_RES_PHY_3 ||
 	    port->lane_type > CAM_ISP_LANE_TYPE_CPHY || port->vc ||
 	    port->dt != MIPI_CSI2_DT_RAW10 || port->format != CAM_FORMAT_MIPI_RAW_10 ||
-	    port->usage_type != CAM_ISP_RES_USAGE_SINGLE || port->batch_size > 1 ||
-	    port->dsp_mode || out->split_point || out->secure_mode)
+	    port->usage_type != CAM_ISP_RES_USAGE_SINGLE || port->batch_size > 1 || port->dsp_mode)
 		return -EOPNOTSUPP;
-	if (port->reserved || out->reserved || info.input_info_size != sizeof(*port) ||
+	downscale_size = (port->num_out_res - 1) * sizeof(*out);
+	if (port->reserved || info.input_info_size != sizeof(*port) + downscale_size ||
 	    port->left_start || port->line_start || !port->left_width || !port->height ||
 	    port->left_stop != port->left_width - 1 || port->line_stop != port->height - 1)
 		return -EINVAL;
+	if (downscale_size) {
+		if (check_add_overflow(address, sizeof(*port), &address))
+			return -EINVAL;
+		if (copy_from_user(acquire->downscale, u64_to_user_ptr(address), downscale_size))
+			return -EFAULT;
+		for (i = 0; i < port->num_out_res - 1; i++) {
+			u32 id = acquire->downscale[i].res_type;
+
+			if (id == CAM_ISP_IFE_OUT_RES_FULL || id == CAM_ISP_IFE_OUT_RES_FULL_DISP) {
+				if (out->res_type == CAM_ISP_IFE_OUT_RES_FULL ||
+				    out->res_type == CAM_ISP_IFE_OUT_RES_FULL_DISP)
+					return -EOPNOTSUPP;
+				swap(port->data[0], acquire->downscale[i]);
+			}
+		}
+	}
+	if (out->reserved || out->split_point || out->secure_mode)
+		return -EOPNOTSUPP;
 	switch (out->res_type) {
 	case CAM_ISP_IFE_OUT_RES_RAW_DUMP:
-		if (out->format != CAM_FORMAT_PLAIN16_10 || out->width != port->left_width ||
+		if (downscale_size || out->format != CAM_FORMAT_PLAIN16_10 ||
+		    out->width != port->left_width ||
 		    out->height != port->height)
 			return -EOPNOTSUPP;
 		break;
@@ -312,6 +364,17 @@ static int camx_ife_parse_port(const struct cam_acquire_hw_cmd_v1 *cmd,
 		break;
 	default:
 		return -EOPNOTSUPP;
+	}
+	for (i = 0; i < port->num_out_res - 1; i++) {
+		const struct cam_isp_out_port_info *ds = &acquire->downscale[i];
+
+		if (ds->res_type <= out->res_type || ds->res_type > out->res_type + 2 ||
+		    ds->format != CAM_FORMAT_PD10 || ds->reserved || ds->split_point ||
+		    ds->secure_mode || !ds->width || !ds->height || (ds->width | ds->height) & 1 ||
+		    ds->width > min(out->width, 1920U) || ds->height > min(out->height, 1080U))
+			return -EOPNOTSUPP;
+		if (i && ds->res_type == acquire->downscale[0].res_type)
+			return -EINVAL;
 	}
 
 	return 0;
@@ -437,6 +500,7 @@ static void camx_ife_restore_formats(struct camss_camx_ife *ife, struct csiphy_d
 	memcpy(line->fmt, ife->old_vfe_fmt, sizeof(ife->old_vfe_fmt));
 	line->camif_output = VFE_175_CAMIF_RAW;
 	memset(&line->camif_ubwc, 0, sizeof(line->camif_ubwc));
+	line->num_downscale = 0;
 	line->video_out.active_fmt = ife->old_video_fmt;
 }
 
@@ -459,8 +523,9 @@ static void camx_ife_restore_links(struct camss_camx_ife *ife)
 
 static int camx_ife_pin_route(struct camss_camx_ife *ife, struct csiphy_device *phy,
 			      struct v4l2_subdev *sensor,
-			      const struct cam_isp_in_port_info *port)
+			      const struct camx_ife_acquire *acquire)
 {
+	const struct cam_isp_in_port_info *port = &acquire->in;
 	struct camss *camss = ife->camss;
 	struct csid_device *csid = &camss->csid[0];
 	struct vfe_line *line = &camss->vfe[0].line[VFE_LINE_PIX];
@@ -512,6 +577,22 @@ static int camx_ife_pin_route(struct camss_camx_ife *ife, struct csiphy_device *
 	ife->phy = phy;
 	ife->sensor = sensor;
 	ife->out = port->data[0];
+	ife->num_downscale = port->num_out_res - 1;
+	line->num_downscale = ife->num_downscale;
+	ife->downscale_mask = 0;
+	for (i = 0; i < ife->num_downscale; i++) {
+		const struct cam_isp_out_port_info *out = &acquire->downscale[i];
+		unsigned int which = out->res_type - ife->out.res_type - 1;
+		u8 wm_base = ife->out.res_type == CAM_ISP_IFE_OUT_RES_FULL ? 5 : 22;
+
+		ife->downscale[i] = *out;
+		ife->downscale_mask |= BIT(which);
+		line->downscale[i] = (struct vfe_175_downscale_output) {
+			.width = out->width,
+			.height = out->height,
+			.wm = wm_base + which,
+		};
+	}
 	if (ife->out.res_type == CAM_ISP_IFE_OUT_RES_FULL)
 		line->camif_output = VFE_175_CAMIF_FULL;
 	else if (ife->out.res_type == CAM_ISP_IFE_OUT_RES_FULL_DISP)
@@ -537,6 +618,11 @@ static int camx_ife_check_bandwidth(const struct camss_camx_ife *ife,
 
 	if (pix->num_planes == 2)
 		size += pix->plane_fmt[1].sizeimage;
+	for (i = 0; i < ife->num_downscale; i++) {
+		const struct cam_isp_out_port_info *out = &ife->downscale[i];
+
+		size += (u64)ALIGN(out->width * 4, 16) * (out->height / 2);
+	}
 	required = max3(votes->camnoc_bps, votes->memory_bps, size * votes->fps);
 	if (!required)
 		return 0;
@@ -847,10 +933,10 @@ static int camx_ife_config(struct camss_camx *camx, void __user *arg, u32 size)
 	ret = camx_ife_check_bandwidth(ife, &config.votes);
 	if (ret)
 		return ret;
-	if (config.output.num_planes) {
+	if (config.outputs[0].num_planes) {
 		bool ubwc = camss_camx_ubwc_format(ife->out.format);
 
-		frame = camx_ife_get_frame(camx->owner->mem, &config, ubwc);
+		frame = camx_ife_get_frame(camx->owner->mem, &config, 1 + ife->num_downscale, ubwc);
 		if (IS_ERR(frame))
 			return PTR_ERR(frame);
 	}
@@ -900,7 +986,7 @@ static int camx_ife_acquire_hw(struct camss_camx *camx, void __user *arg, u32 si
 {
 	struct camss_camx_ife *ife = &camx->ife;
 	struct cam_acquire_hw_cmd_v1 cmd;
-	struct cam_isp_in_port_info port;
+	struct camx_ife_acquire acquire;
 	struct v4l2_subdev *sensor;
 	unsigned int phy_id;
 	int ret;
@@ -917,17 +1003,17 @@ static int camx_ife_acquire_hw(struct camss_camx *camx, void __user *arg, u32 si
 	if (ife->video)
 		return -EBUSY;
 
-	ret = camx_ife_parse_port(&cmd, &port);
+	ret = camx_ife_parse_port(&cmd, &acquire);
 	if (ret)
 		return ret;
-	phy_id = port.res_type - CAM_ISP_IFE_IN_RES_PHY_0;
+	phy_id = acquire.in.res_type - CAM_ISP_IFE_IN_RES_PHY_0;
 	if (phy_id >= ife->camss->res->csiphy_num)
 		return -ENODEV;
 	sensor = camss_camx_sensor_for_session(camx, cmd.session_handle, phy_id);
 	if (!sensor)
 		return -ENOLINK;
 
-	return camx_ife_pin_route(ife, &ife->camss->csiphy[phy_id], sensor, &port);
+	return camx_ife_pin_route(ife, &ife->camss->csiphy[phy_id], sensor, &acquire);
 }
 
 static int camx_ife_release_hw(struct camss_camx *camx, void __user *arg, u32 size)

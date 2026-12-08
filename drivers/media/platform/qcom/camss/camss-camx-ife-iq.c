@@ -31,6 +31,10 @@
 #define CAMX_COLOR_MODULES		GENMASK(3, 1)
 #define CAMX_ZOOM_CST_EN		BIT(0)
 #define CAMX_ZOOM_FULL			GENMASK(4, 3)
+#define CAMX_ZOOM_DS4			(GENMASK(8, 7) | BIT(10) | BIT(12) | BIT(14))
+#define CAMX_ZOOM_DS16			(GENMASK(6, 5) | BIT(11) | BIT(13) | BIT(15))
+#define CAMX_ZOOM_R2PD4_EN		BIT(14)
+#define CAMX_ZOOM_R2PD16_EN		BIT(15)
 #define CAMX_DISPLAY_EN			0xfb0
 
 struct camx_ife_iq_op {
@@ -44,6 +48,7 @@ struct camx_ife_iq_op {
 struct camx_ife_iq {
 	u32 lens_modules;
 	u32 zoom_modules;
+	u32 scale_modules;
 	u32 count;
 	u32 words;
 	struct camx_ife_iq_op ops[CAMX_IFE_MAX_IQ_OPS];
@@ -140,10 +145,17 @@ static int camx_ife_check_reg(struct camx_ife_camif *camif, bool processed, u32 
 	}
 }
 
-static int camx_ife_iq_add_register(struct camx_ife_iq *iq, u32 resource, u32 reg, u32 value)
+static int camx_ife_iq_add_register(struct camx_ife_iq *iq, const struct camss_camx_ife *ife,
+				    u32 reg, u32 value)
 {
 	struct camx_ife_iq_op *op;
-	bool display = resource == CAM_ISP_IFE_OUT_RES_FULL_DISP;
+	bool display = ife->out.res_type == CAM_ISP_IFE_OUT_RES_FULL_DISP;
+	u32 scale_mask = CAMX_ZOOM_FULL;
+
+	if (ife->downscale_mask)
+		scale_mask |= CAMX_ZOOM_DS4;
+	if (ife->downscale_mask & BIT(1))
+		scale_mask |= CAMX_ZOOM_DS16;
 
 	switch (reg) {
 	case CAMX_LENS_EN:
@@ -154,11 +166,15 @@ static int camx_ife_iq_add_register(struct camx_ife_iq *iq, u32 resource, u32 re
 		value &= CAMX_COLOR_MODULES;
 		break;
 	case VFE_MODULE_ZOOM_EN:
-		value &= display ? CAMX_ZOOM_CST_EN : CAMX_ZOOM_CST_EN | CAMX_ZOOM_FULL;
+		value &= display ? CAMX_ZOOM_CST_EN : CAMX_ZOOM_CST_EN | scale_mask;
 		iq->zoom_modules = value;
+		if (!display)
+			iq->scale_modules = value;
 		break;
 	case CAMX_DISPLAY_EN:
-		value = display ? value & CAMX_ZOOM_FULL : 0;
+		value = display ? value & scale_mask : 0;
+		if (display)
+			iq->scale_modules = value;
 		break;
 	case 0x4b0 ... 0x648: /* Qualified lens and defect correction ranges. */
 	case 0x6b0 ... 0x720: /* Black level, lens shading, demosaic and white balance. */
@@ -173,10 +189,18 @@ static int camx_ife_iq_add_register(struct camx_ife_iq *iq, u32 resource, u32 re
 		if (display)
 			return 0;
 		break;
+	case 0xd60 ... 0xdf4: /* Video downsampling and crop. */
+		if (display || !ife->downscale_mask)
+			return 0;
+		break;
 	case 0x1040 ... 0x1094: /* Display scaler. */
 	case 0x1134 ... 0x113c: /* Display full luma crop, round and clamp. */
 	case 0x1148 ... 0x1150: /* Display full chroma crop, round and clamp. */
 		if (!display)
+			return 0;
+		break;
+	case 0x10a4 ... 0x1128: /* Display downsampling and crop. */
+		if (!display || !ife->downscale_mask)
 			return 0;
 		break;
 	default:
@@ -310,6 +334,7 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 		iq->words = 0;
 		iq->lens_modules = 0;
 		iq->zoom_modules = 0;
+		iq->scale_modules = 0;
 	}
 
 	while (idx < words) {
@@ -338,7 +363,7 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 				if (ret)
 					return ret;
 				if (iq) {
-					ret = camx_ife_iq_add_register(iq, ife->out.res_type,
+					ret = camx_ife_iq_add_register(iq, ife,
 								       address, value);
 					if (ret)
 						return ret;
@@ -388,6 +413,10 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 		return -EOPNOTSUPP;
 	if (iq && config->type == CAMX_IFE_INIT &&
 	    (!(iq->lens_modules & CAMX_LENS_DEMOSAIC_EN) || !(iq->zoom_modules & CAMX_ZOOM_CST_EN)))
+		return -EOPNOTSUPP;
+	if (iq && config->type == CAMX_IFE_INIT &&
+	    (((ife->downscale_mask & BIT(0)) && !(iq->scale_modules & CAMX_ZOOM_R2PD4_EN)) ||
+	     ((ife->downscale_mask & BIT(1)) && !(iq->scale_modules & CAMX_ZOOM_R2PD16_EN))))
 		return -EOPNOTSUPP;
 	config->flush_halt = camif.flush_halt;
 	config->iq = no_free_ptr(iq);
