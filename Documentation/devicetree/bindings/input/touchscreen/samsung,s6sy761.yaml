@@ -25,6 +25,13 @@ properties:
   avdd-supply: true
   vdd-supply: true
 
+  oneplus,fingerprint:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optical fingerprint sensor served by the touch-hold detector.
+
+dependentRequired:
+  oneplus,fingerprint: [panel]
+
 unevaluatedProperties: false
 
 required:
