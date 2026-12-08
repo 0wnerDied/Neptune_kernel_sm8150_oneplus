@@ -79,6 +79,7 @@ struct icnss_smmu *icnss_smmu_init(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	const struct resource *dma, *ipa;
+	struct resource dma_range, ipa_range;
 	struct iommu_domain *domain;
 	struct icnss_smmu *smmu;
 	size_t page_size;
@@ -92,8 +93,30 @@ struct icnss_smmu *icnss_smmu_init(struct platform_device *pdev)
 		return ERR_PTR(-ENODEV);
 	page_size = BIT(__ffs(domain->pgsize_bitmap));
 
-	dma = platform_get_resource_byname(pdev, IORESOURCE_MEM, "smmu_iova_base");
-	ipa = platform_get_resource_byname(pdev, IORESOURCE_MEM, "smmu_iova_ipa");
+	if (of_property_present(dev->of_node, "qcom,wlan-iova-ranges")) {
+		u32 ranges[4];
+
+		ret = of_property_read_variable_u32_array(dev->of_node,
+							  "qcom,wlan-iova-ranges",
+							  ranges, 4, 4);
+		if (ret < 0)
+			return ERR_PTR(ret);
+		if (!ranges[1] || !ranges[3])
+			return ERR_PTR(-EINVAL);
+
+		dma_range.start = ranges[0];
+		dma_range.end = dma_range.start + ranges[1] - 1;
+		ipa_range.start = ranges[2];
+		ipa_range.end = ipa_range.start + ranges[3] - 1;
+		dma = &dma_range;
+		ipa = &ipa_range;
+	} else {
+		dma = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+						   "smmu_iova_base");
+		ipa = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+						   "smmu_iova_ipa");
+	}
+
 	if (!dma || !ipa || dma->start < page_size || dma->end < dma->start ||
 	    ipa->start <= dma->end || ipa->end < ipa->start ||
 	    ipa->end > DMA_BIT_MASK(32) ||
