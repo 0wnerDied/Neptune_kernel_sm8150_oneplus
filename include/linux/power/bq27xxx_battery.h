@@ -39,6 +39,7 @@ enum bq27xxx_chip {
 };
 
 struct bq27xxx_device_info;
+struct bq27541_bus_lease;
 struct bq27xxx_access_methods {
 	int (*read)(struct bq27xxx_device_info *di, u8 reg, bool single);
 	int (*write)(struct bq27xxx_device_info *di, u8 reg, int value, bool single);
@@ -64,18 +65,44 @@ struct bq27xxx_device_info {
 	int voltage_min_design;
 	int voltage_max_design;
 	bool removed;
+	bool oneplus_dual_gauge;
+	bool suspended;
 	unsigned long last_update;
 	union power_supply_propval last_status;
 	struct delayed_work work;
 	struct power_supply *bat;
 	struct list_head list;
 	struct mutex lock;
+	struct bq27541_bus_lease *bus_lease;
 	u8 *regs;
 };
 
 void bq27xxx_battery_update(struct bq27xxx_device_info *di);
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di);
 void bq27xxx_battery_teardown(struct bq27xxx_device_info *di);
+int bq27xxx_dash_device_type(struct power_supply *psy);
+int bq27541_read_remaining_charge(struct power_supply *psy,
+				  union power_supply_propval *val);
+int bq27541_read_live_current(struct power_supply *psy,
+			      union power_supply_propval *val);
+
+struct bq27541_charge_sample {
+	int temperature_decic;
+	int voltage_uv;
+};
+
+int bq27541_read_charge_sample(struct power_supply *psy,
+			       struct bq27541_charge_sample *sample);
+
+enum bq27541_bus_release {
+	BQ27541_BUS_RETURN,
+	BQ27541_BUS_KEEP_CACHED,
+};
+
+int bq27541_hold_bus(struct power_supply *psy, struct device *owner);
+int bq27541_refresh_bus(struct power_supply *psy, struct device *owner);
+void bq27541_release_bus(struct power_supply *psy, struct device *owner,
+			 enum bq27541_bus_release release);
 extern const struct dev_pm_ops bq27xxx_battery_battery_pm_ops;
 
 #endif

@@ -10,9 +10,17 @@
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/of.h>
+#include <linux/oneplus/sm8150.h>
+#include <linux/property.h>
 #include <linux/unaligned.h>
 
 #include <linux/power/bq27xxx_battery.h>
+
+#define BQ27XXX_CONTROL_REG		0x00
+#define BQ27XXX_CMD_DEVICE_TYPE		0x0001
+#define BQ27411_DEVICE_TYPE		0x0421
+#define BQ27541_DEVICE_TYPE		0x0541
 
 static DEFINE_IDA(battery_id);
 
@@ -61,6 +69,8 @@ static int bq27xxx_battery_i2c_read(struct bq27xxx_device_info *di, u8 reg,
 
 	if (ret < 0)
 		return ret;
+	if (ret != ARRAY_SIZE(msg))
+		return -EIO;
 
 	if (!single)
 		ret = get_unaligned_le16(data);
@@ -153,27 +163,90 @@ static void bq27xxx_battery_i2c_devm_ida_free(void *data)
 	ida_free(&battery_id, num);
 }
 
-static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
+static const char *bq27xxx_battery_i2c_name(struct device *dev, const char *model)
 {
-	const struct i2c_device_id *id = i2c_client_get_device_id(client);
-	struct bq27xxx_device_info *di;
+	const char *name;
 	int ret;
-	char *name;
 	long num;
+
+	if (device_property_present(dev, "label")) {
+		ret = device_property_read_string(dev, "label", &name);
+		if (ret)
+			return ERR_PTR(ret);
+		if (!name[0] || strchr(name, '/'))
+			return ERR_PTR(-EINVAL);
+
+		name = devm_kstrdup(dev, name, GFP_KERNEL);
+		return name ?: ERR_PTR(-ENOMEM);
+	}
 
 	/* Get new ID for the new battery device */
 	num = ida_alloc(&battery_id, GFP_KERNEL);
 	if (num < 0)
-		return num;
-	ret = devm_add_action_or_reset(&client->dev,
+		return ERR_PTR(num);
+	ret = devm_add_action_or_reset(dev,
 				       bq27xxx_battery_i2c_devm_ida_free,
 				       (void *)num);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 
-	name = devm_kasprintf(&client->dev, GFP_KERNEL, "%s-%ld", id->name, num);
-	if (!name)
-		return -ENOMEM;
+	name = devm_kasprintf(dev, GFP_KERNEL, "%s-%ld", model, num);
+	return name ?: ERR_PTR(-ENOMEM);
+}
+
+static int bq27xxx_read_oneplus_gauge_id(struct bq27xxx_device_info *di)
+{
+	int ret, type;
+
+	ret = di->bus.write(di, BQ27XXX_CONTROL_REG, BQ27XXX_CMD_DEVICE_TYPE,
+			    false);
+	if (ret < 0)
+		return dev_err_probe(di->dev, -EPROBE_DEFER,
+				     "failed to request fuel gauge ID: %d\n", ret);
+
+	usleep_range(1000, 1500);
+	type = di->bus.read(di, BQ27XXX_CONTROL_REG, false);
+	if (type < 0)
+		return dev_err_probe(di->dev, -EPROBE_DEFER,
+				     "failed to read fuel gauge ID: %d\n", type);
+
+	return type;
+}
+
+static int bq27xxx_detect_oneplus_gauge(struct bq27xxx_device_info *di)
+{
+	int type = bq27xxx_read_oneplus_gauge_id(di);
+
+	/* Give an empty reply the same settling interval as the 4.14 gauge. */
+	if (!type || type == U16_MAX) {
+		msleep(1000);
+		type = bq27xxx_read_oneplus_gauge_id(di);
+	}
+	if (type < 0)
+		return type;
+
+	switch (type) {
+	case BQ27411_DEVICE_TYPE:
+		di->chip = BQ27411;
+		return 0;
+	case BQ27541_DEVICE_TYPE:
+		return 0;
+	default:
+		return dev_err_probe(di->dev, -ENODEV,
+				     "unknown fuel gauge ID %#04x\n", type);
+	}
+}
+
+static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
+{
+	const struct i2c_device_id *id = i2c_client_get_device_id(client);
+	struct bq27xxx_device_info *di;
+	const char *name;
+	int ret;
+
+	name = bq27xxx_battery_i2c_name(&client->dev, id->name);
+	if (IS_ERR(name))
+		return dev_err_probe(&client->dev, PTR_ERR(name), "Failed to name battery\n");
 
 	di = devm_kzalloc(&client->dev, sizeof(*di), GFP_KERNEL);
 	if (!di)
@@ -187,6 +260,16 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 	di->bus.write = bq27xxx_battery_i2c_write;
 	di->bus.read_bulk = bq27xxx_battery_i2c_bulk_read;
 	di->bus.write_bulk = bq27xxx_battery_i2c_bulk_write;
+
+	/* The two OnePlus SM8150 gauges share one DT node and I2C address. */
+	if (di->chip == BQ27541 && oneplus_sm8150_machine() &&
+	    of_device_is_compatible(dev_of_node(di->dev), "ti,bq27541")) {
+		ret = bq27xxx_detect_oneplus_gauge(di);
+		if (ret)
+			return ret;
+		di->oneplus_dual_gauge = true;
+		di->cache.flags = -ENODATA;
+	}
 
 	ret = bq27xxx_battery_setup(di);
 	if (ret)
@@ -222,6 +305,21 @@ static void bq27xxx_battery_i2c_remove(struct i2c_client *client)
 		free_irq(client->irq, di);
 
 	bq27xxx_battery_teardown(di);
+}
+
+static void bq27xxx_battery_i2c_shutdown(struct i2c_client *client)
+{
+	struct bq27xxx_device_info *di = i2c_get_clientdata(client);
+
+	/* Preserve the I2C core's default shutdown handling. */
+	if (client->irq > 0)
+		disable_irq(client->irq);
+	if (!di->oneplus_dual_gauge)
+		return;
+
+	scoped_guard(mutex, &di->lock)
+		di->suspended = true;
+	disable_delayed_work_sync(&di->work);
 }
 
 static const struct i2c_device_id bq27xxx_i2c_id_table[] = {
@@ -293,7 +391,7 @@ static const struct of_device_id bq27xxx_battery_i2c_of_match_table[] = {
 	{ .compatible = "ti,bq28z610" },
 	{ .compatible = "ti,bq34z100" },
 	{ .compatible = "ti,bq78z100" },
-	{},
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, bq27xxx_battery_i2c_of_match_table);
 #endif
@@ -306,6 +404,7 @@ static struct i2c_driver bq27xxx_battery_i2c_driver = {
 	},
 	.probe = bq27xxx_battery_i2c_probe,
 	.remove = bq27xxx_battery_i2c_remove,
+	.shutdown = bq27xxx_battery_i2c_shutdown,
 	.id_table = bq27xxx_i2c_id_table,
 };
 module_i2c_driver(bq27xxx_battery_i2c_driver);
