@@ -2462,7 +2462,7 @@ QDF_STATUS wlansap_acs_chselect(struct sap_context *sap_context,
 
 		return sap_signal_hdd_event(sap_context, NULL,
 				eSAP_ACS_CHANNEL_SELECTED,
-				(void *) eSAP_STATUS_SUCCESS);
+				eSAP_STATUS_SUCCESS);
 	}
 
 	return qdf_status;

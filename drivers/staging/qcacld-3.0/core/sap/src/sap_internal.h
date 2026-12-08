@@ -300,7 +300,7 @@ uint32_t sap_select_channel(mac_handle_t mac_handle, struct sap_context *sap_ctx
 QDF_STATUS
 sap_signal_hdd_event(struct sap_context *sap_ctx,
 		  struct csr_roam_info *pCsrRoamInfo,
-		  eSapHddEvent sapHddevent, void *);
+		  eSapHddEvent sapHddevent, eSapStatus status);
 
 QDF_STATUS sap_fsm(struct sap_context *sap_ctx, struct sap_sm_event *sap_event);
 
