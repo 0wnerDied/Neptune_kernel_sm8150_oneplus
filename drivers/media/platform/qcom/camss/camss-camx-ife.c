@@ -41,6 +41,7 @@ struct camx_ife_frame {
 	struct vfe_175_plane_layout planes[CAMX_IFE_FRAME_PLANES];
 	dma_addr_t addresses[CAMX_IFE_FRAME_PLANES];
 	u32 offsets[CAMX_IFE_FRAME_PLANES];
+	u32 spans[CAMX_IFE_FRAME_PLANES];
 	unsigned long mapped_planes;
 	unsigned long paths;
 	struct camx_ife_iq *iq;
@@ -181,6 +182,8 @@ void camss_camx_ife_capture_sof(struct vfe_line *line)
 
 	sof.sequence = ife->sof_sequence + 1;
 	WRITE_ONCE(ife->sof_sequence, sof.sequence);
+	if (ife->hfr.period && sof.sequence == READ_ONCE(ife->hfr_boundary))
+		schedule_work(&ife->rearm);
 	sof.qtimer_ns = camss_csid_gen2_sof_ns(&ife->camss->csid[ife->hw_index], line->id);
 	sof.boot_ns = ktime_get_boottime_ns();
 	if (!sof.qtimer_ns)
@@ -267,6 +270,12 @@ static void camx_ife_queue_frame(struct camss_camx_ife *ife, struct camx_ife_fra
 	frame->ife = ife;
 	atomic_set(&frame->remaining, hweight_long(paths) + right_active);
 	atomic_inc(&ife->queued_frames);
+	if (ife->hfr.period) {
+		u32 sequence = ife->state == CAMX_IFE_STREAMING ? READ_ONCE(ife->sof_sequence) : 0;
+
+		/* Keep first-frame writers in the same group as the batched writers. */
+		WRITE_ONCE(ife->hfr_boundary, sequence + ife->hfr.period + 1);
+	}
 	for_each_set_bit(i, &paths, VFE_LINE_NUM_MAX)
 		buffers[i] = &frame->captures[i].buffer;
 	if (ife->peer) {
@@ -290,12 +299,14 @@ static void camx_ife_queue_frame(struct camss_camx_ife *ife, struct camx_ife_fra
 
 bool camss_camx_ife_can_arm_request(const struct camss_camx_ife *ife)
 {
-	unsigned int limit = (!ife->peer && hweight_long(ife->paths) == 1 &&
+	unsigned int limit = (!ife->peer && !ife->hfr.period && hweight_long(ife->paths) == 1 &&
 			      (ife->out.res_type == CAM_ISP_IFE_OUT_RES_RAW_DUMP ||
 			       !(ife->paths & BIT(VFE_LINE_PIX)))) ?
 			     CAMSS_INIT_BUF_COUNT : 1;
 
 	lockdep_assert_held(&ife->camx->lock);
+	if (ife->hfr.period && (s32)(READ_ONCE(ife->sof_sequence) - READ_ONCE(ife->hfr_boundary)) < 0)
+		return false;
 	return ife->state == CAMX_IFE_STREAMING && atomic_read(&ife->queued_frames) < limit;
 }
 
@@ -332,28 +343,34 @@ static int camx_ife_map_output(struct cam_crm_memory *mem, const struct camx_ife
 		unsigned int index = first + i;
 		struct cam_crm_dma_view *dma = &frame->dma[index];
 		unsigned int j;
+		u32 span;
 		int ret;
 
+		if (check_mul_overflow(plane->length, (u32)out->frames, &span))
+			return -ERANGE;
+		if (out->frames > 1 && !IS_ALIGNED(plane->length, ubwc ? SZ_4K : 16))
+			return -ERANGE;
 		frame->memory[index] = cam_crm_mem_get(mem, plane->handle);
 		if (!frame->memory[index])
 			return -ENOENT;
 		__set_bit(index, &frame->mapped_planes);
 		ret = cam_crm_mem_dma_view(frame->memory[index], CAM_CRM_DMA_TOKEN,
-					   DMA_FROM_DEVICE, plane->offset, plane->length, dma);
+					   DMA_FROM_DEVICE, plane->offset, span, dma);
 		if (ret)
 			return ret;
 		if (!IS_ALIGNED(dma->iova, ubwc ? SZ_4K : 16) || dma->iova > U32_MAX ||
-		    plane->length - 1 > U32_MAX - dma->iova)
+		    span - 1 > U32_MAX - dma->iova)
 			return -ERANGE;
 		for_each_set_bit(j, &frame->mapped_planes, index) {
 			u32 offset = frame->offsets[j];
 
 			if (frame->dma[j].dmabuf == dma->dmabuf &&
-			    (u64)offset + frame->planes[j].size > plane->offset &&
-			    (u64)plane->offset + plane->length > offset)
+			    (u64)offset + frame->spans[j] > plane->offset &&
+			    (u64)plane->offset + span > offset)
 				return -EINVAL;
 		}
 		frame->offsets[index] = plane->offset;
+		frame->spans[index] = span;
 		frame->addresses[index] = dma->iova;
 		frame->planes[index].stride = plane->stride;
 		frame->planes[index].size = plane->length;
@@ -373,6 +390,7 @@ static struct camx_ife_frame *camx_ife_get_frame(struct cam_crm_memory *mem,
 {
 	unsigned int num_planes = ife->video->active_fmt.fmt.pix_mp.num_planes;
 	bool ubwc = camss_camx_ubwc_format(ife->out.format);
+	unsigned long batch_mask = 0;
 	struct camx_ife_frame *frame;
 	unsigned int i, first = 0;
 	int ret;
@@ -391,6 +409,8 @@ static struct camx_ife_frame *camx_ife_get_frame(struct cam_crm_memory *mem,
 			ret = camx_ife_map_output(mem, &config->outputs[i], first, ubwc && !i, frame);
 			if (ret)
 				goto put_frame;
+			if (config->outputs[i].frames > 1)
+				batch_mask |= GENMASK(first + num_planes - 1, first);
 		}
 		first += num_planes;
 	}
@@ -400,6 +420,8 @@ static struct camx_ife_frame *camx_ife_get_frame(struct cam_crm_memory *mem,
 		buf->extended_addr = frame->addresses;
 		buf->stats_mask = config->stats_mask;
 		buf->write_mask = frame->mapped_planes;
+		buf->hfr_period = config->hfr.period;
+		buf->batch_mask = batch_mask;
 		frame->paths |= BIT(VFE_LINE_PIX);
 		if (config->stripes) {
 			struct camss_buffer *peer = &frame->peer_capture.buffer;
@@ -415,6 +437,8 @@ static struct camx_ife_frame *camx_ife_get_frame(struct cam_crm_memory *mem,
 			buf->stats_mask = config->stripes->stats_mask[0];
 			peer->extended_addr = frame->addresses;
 			peer->stats_mask = config->stripes->stats_mask[1];
+			peer->hfr_period = config->hfr.period;
+			peer->batch_mask = batch_mask;
 			peer->done = camx_ife_done;
 			frame->peer_capture.frame = frame;
 		}
@@ -431,6 +455,10 @@ static struct camx_ife_frame *camx_ife_get_frame(struct cam_crm_memory *mem,
 			goto put_frame;
 		buf->extended_addr = &frame->addresses[plane];
 		buf->write_mask = BIT(0);
+		buf->hfr_period = config->hfr.period;
+		buf->batch_mask = port->frames > 1 ? BIT(0) : 0;
+		if (buf->hfr_period)
+			buf->frame_inc = port->planes[0].length;
 		frame->paths |= BIT(i);
 	}
 	for_each_set_bit(i, &frame->paths, VFE_LINE_NUM_MAX) {
@@ -899,6 +927,8 @@ static void camx_ife_restore_formats(struct camss_camx_ife *ife, struct csiphy_d
 		memcpy(line->fmt, old->pad, sizeof(old->pad));
 		line->camx_rdi_payload = 0;
 		line->camx_rdi_unpack = false;
+		line->rdi_frame_inc = 0;
+		line->rdi_batch_addresses = 0;
 		line->camx_sync_mask = 0;
 		memset(line->camx_stripes, 0, sizeof(line->camx_stripes));
 		line->camif_output = VFE_175_CAMIF_RAW;
@@ -1661,6 +1691,7 @@ static void camx_ife_release_route(struct camss_camx_ife *ife)
 	}
 	camx_ife_unpin_hardware(ife);
 	memset(&ife->ubwc, 0, sizeof(ife->ubwc));
+	ife->hfr = (struct camx_ife_hfr_config) {};
 }
 
 void camss_camx_ife_disconnect_sensor(struct camss_camx *camx, struct v4l2_subdev *sd)
@@ -1783,6 +1814,8 @@ static int camx_ife_config(struct camss_camx *camx, struct file *file,
 		if (config.votes.vfe_hz > ife->votes.vfe_hz ||
 		    config.votes.peer_vfe_hz > ife->votes.peer_vfe_hz ||
 		    config.votes.csid_hz > ife->votes.csid_hz ||
+		    config.hfr.period != ife->hfr.period ||
+		    config.hfr.batch_outputs != ife->hfr.batch_outputs ||
 		    (config.ubwc.format && memcmp(&config.ubwc, &ife->ubwc, sizeof(ife->ubwc))) ||
 		    (config.flush_halt && !ife->flush_halt))
 			return -EOPNOTSUPP;
@@ -1809,6 +1842,8 @@ static int camx_ife_config(struct camss_camx *camx, struct file *file,
 	ife->init_iq = no_free_ptr(iq);
 	ife->peer_init_iq = no_free_ptr(peer_iq);
 	ife->ubwc = config.ubwc;
+	ife->hfr = config.hfr;
+	WRITE_ONCE(ife->hfr_boundary, 0);
 	ife->votes = config.votes;
 	ife->flush_halt = config.flush_halt;
 	ife->state = CAMX_IFE_CONFIGURED;

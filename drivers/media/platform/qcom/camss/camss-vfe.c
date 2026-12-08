@@ -483,7 +483,7 @@ static void vfe_program_buffer_v2(struct vfe_device *vfe, struct vfe_line *line,
 	mask = buf->write_mask ?: GENMASK(count - 1, 0);
 
 	if (ops->vfe_select_wms)
-		ops->vfe_select_wms(vfe, line, mask, buf->stats_mask);
+		ops->vfe_select_wms(vfe, line, mask, buf);
 	for_each_set_bit(i, &mask, count)
 		ops->vfe_wm_update(vfe, output->wm_idx[i], addresses[i], line);
 }
@@ -496,11 +496,12 @@ static void vfe_update_buffer_v2(struct vfe_device *vfe, struct vfe_line *line,
 }
 
 /*
- * vfe_buf_done - Process write master done interrupt
+ * vfe_buf_complete - Retire a write master or a set of composite groups
  * @vfe: VFE Device
  * @wm: Write master id
+ * @groups: Completed hardware composite groups, or zero for one write master
  */
-void vfe_buf_done(struct vfe_device *vfe, int wm)
+static void vfe_buf_complete(struct vfe_device *vfe, int wm, u8 groups)
 {
 	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
 	struct camss_buffer *ready_buf;
@@ -523,6 +524,13 @@ void vfe_buf_done(struct vfe_device *vfe, int wm)
 
 	if (output->state != VFE_OUTPUT_ON)
 		goto out_unlock;
+	if (groups) {
+		if (!(output->comp_pending & groups))
+			goto out_unlock;
+		output->comp_pending &= ~groups;
+		if (output->comp_pending)
+			goto out_unlock;
+	}
 
 	ready_buf = output->buf[0];
 	if (!ready_buf) {
@@ -560,6 +568,16 @@ void vfe_buf_done(struct vfe_device *vfe, int wm)
 
 out_unlock:
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+}
+
+void vfe_buf_done(struct vfe_device *vfe, int wm)
+{
+	vfe_buf_complete(vfe, wm, 0);
+}
+
+void vfe_buf_comp_done(struct vfe_device *vfe, int wm, u8 groups)
+{
+	vfe_buf_complete(vfe, wm, groups);
 }
 
 int vfe_enable_output_v2(struct vfe_line *line)
@@ -600,6 +618,7 @@ int vfe_enable_output_v2(struct vfe_line *line)
 	output->state = VFE_OUTPUT_ON;
 
 	output->sequence = 0;
+	output->comp_pending = 0;
 	output->wait_reg_update = 0;
 	reinit_completion(&output->reg_update);
 
