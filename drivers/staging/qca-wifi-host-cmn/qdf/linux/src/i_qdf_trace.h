@@ -311,6 +311,7 @@ void __printf(3, 4) qdf_trace_msg(QDF_MODULE_ID module, QDF_TRACE_LEVEL level,
  *
  * Return: None
  */
+__printf(3, 0)
 void qdf_vtrace_msg(QDF_MODULE_ID module, QDF_TRACE_LEVEL level,
 		    const char *str_format, va_list val);
 
@@ -328,12 +329,12 @@ static inline void qdf_trace_msg(QDF_MODULE_ID module, QDF_TRACE_LEVEL level,
 #endif
 
 #ifdef QDF_TRACE_PRINT_ENABLE
-static inline void qdf_vprint(const char *fmt, va_list args)
+static inline __printf(1, 0) void qdf_vprint(const char *fmt, va_list args)
 {
 	QDF_VTRACE_INFO(QDF_MODULE_ID_ANY, fmt, args);
 }
 #else /* QDF_TRACE_PRINT_ENABLE */
-static inline void qdf_vprint(const char *fmt, va_list args)
+static inline __printf(1, 0) void qdf_vprint(const char *fmt, va_list args)
 {
 	QDF_VTRACE_ERROR(QDF_MODULE_ID_QDF, fmt, args);
 }
