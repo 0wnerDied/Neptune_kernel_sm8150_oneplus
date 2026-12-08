@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config CNSS_GENL
+	tristate "Qualcomm CNSS generic netlink transport"
+	depends on ARCH_QCOM || COMPILE_TEST
+	help
+	  Register the cld80211 generic netlink family used by Qualcomm
+	  WLAN firmware diagnostics and vendor applications. The transport
+	  validates messages and forwards requests to command handlers
+	  registered by the vendor WLAN driver.
