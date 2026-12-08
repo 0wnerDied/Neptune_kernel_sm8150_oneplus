@@ -32,6 +32,12 @@ enum samsung_oneplus_hbm_state {
 	SAMSUNG_ONEPLUS_HBM_BRIGHTNESS_UNKNOWN,
 };
 
+enum samsung_oneplus_oscillator {
+	SAMSUNG_ONEPLUS_OSC_UNREAD,
+	SAMSUNG_ONEPLUS_OSC_STANDARD,
+	SAMSUNG_ONEPLUS_OSC_113MHZ,
+};
+
 enum samsung_oneplus_seed_mode {
 	SAMSUNG_ONEPLUS_SEED_NONE,
 	SAMSUNG_ONEPLUS_SEED_SRGB,
@@ -70,6 +76,7 @@ struct samsung_oneplus_dsc {
 	struct attribute_group connector_group;
 	struct drm_connector *sysfs_connector;
 	enum samsung_oneplus_hbm_state hbm_state;
+	enum samsung_oneplus_oscillator oscillator;
 	enum samsung_oneplus_seed_mode selected_seed;
 	unsigned long requested_seeds;
 	int aod_requested_mode;
@@ -748,11 +755,50 @@ static void samsung_oneplus_dsc_connector_attrs(struct samsung_oneplus_dsc *ctx,
 	ctx->sysfs_connector = connector;
 }
 
+static int samsung_oneplus_dsc_read_stage(struct samsung_oneplus_dsc *ctx)
+{
+	struct mipi_dsi_multi_context read_ctx = { .dsi = ctx->dsi };
+	struct mipi_dsi_multi_context lock_ctx = { .dsi = ctx->dsi };
+	ssize_t ret;
+	u8 stage;
+
+	lockdep_assert_held(&ctx->io_lock);
+
+	/* The stock LCD information sequence reads the panel stage under F0. */
+	mipi_dsi_dcs_write_seq_multi(&read_ctx, 0xf0, 0x5a, 0x5a);
+	mipi_dsi_msleep(&read_ctx, 5);
+	ret = read_ctx.accum_err ?: mipi_dsi_dcs_read(ctx->dsi, 0xdb, &stage, 1);
+	mipi_dsi_dcs_write_seq_multi(&lock_ctx, 0xf0, 0xa5, 0xa5);
+	if (lock_ctx.accum_err)
+		return lock_ctx.accum_err;
+	if (ret != 1) {
+		dev_dbg(&ctx->dsi->dev, "Panel stage read returned %zd\n", ret);
+		return 0;
+	}
+
+	switch (stage) {
+	case 0x99: /* EVT2 */
+	case 0x10: /* PVT */
+	case 0x11: /* PVT with crosstalk improvement */
+		ctx->oscillator = SAMSUNG_ONEPLUS_OSC_113MHZ;
+		break;
+	default:
+		ctx->oscillator = SAMSUNG_ONEPLUS_OSC_STANDARD;
+		break;
+	}
+
+	return 0;
+}
+
 static int samsung_oneplus_dsc_on(struct samsung_oneplus_dsc *ctx)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 	u8 control_display[] = { MIPI_DCS_WRITE_CONTROL_DISPLAY,
 				 ctx->control_display };
+	u8 oscillator_config[] = {
+		0xc5, ctx->oscillator == SAMSUNG_ONEPLUS_OSC_113MHZ ? 0x08 : 0x09,
+		0x10, 0xb4, 0x24, 0xfb,
+	};
 
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
@@ -789,8 +835,8 @@ static int samsung_oneplus_dsc_on(struct samsung_oneplus_dsc *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfc, 0x5a, 0x5a);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x1e);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc5,
-				     0x09, 0x10, 0xb4, 0x24, 0xfb);
+	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, oscillator_config,
+					sizeof(oscillator_config));
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfc, 0xa5, 0xa5);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
@@ -863,6 +909,13 @@ static int samsung_oneplus_dsc_prepare(struct drm_panel *panel)
 	if (ret < 0) {
 		dev_err(dev, "Failed to transmit DSC PPS: %d\n", ret);
 		goto disable_supplies;
+	}
+
+	/* Use the stock default until this panel has completed one startup. */
+	if (ctx->oscillator == SAMSUNG_ONEPLUS_OSC_UNREAD) {
+		ret = samsung_oneplus_dsc_read_stage(ctx);
+		if (ret)
+			goto disable_supplies;
 	}
 
 	if (ctx->requested_seeds & BIT(ctx->selected_seed)) {
