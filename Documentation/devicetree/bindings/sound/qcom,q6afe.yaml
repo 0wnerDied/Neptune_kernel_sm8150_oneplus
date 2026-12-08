@@ -18,6 +18,11 @@ properties:
     enum:
       - qcom,q6afe
 
+  qcom,dma-device:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Audio DMA device whose IOMMU mapping outlives the APR endpoint.
+
   clock-controller:
     $ref: /schemas/sound/qcom,q6dsp-lpass-clocks.yaml#
     unevaluatedProperties: false
