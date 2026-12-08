@@ -3982,6 +3982,26 @@
 			};
 		};
 
+		cam_jpeg: jpeg-codec@ac4e000 {
+			compatible = "qcom,sm8150-cam-jpeg";
+			reg = <0 0x0ac4e000 0 0x4000>,
+			      <0 0x0ac52000 0 0x4000>;
+			reg-names = "encoder", "dma";
+			interrupts = <GIC_SPI 474 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 475 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "encoder", "dma";
+			clocks = <&camcc CAM_CC_JPEG_CLK>, <&camcc CAM_CC_CPAS_AHB_CLK>;
+			clock-names = "jpeg", "ahb";
+			assigned-clocks = <&camcc CAM_CC_JPEG_CLK_SRC>;
+			assigned-clock-rates = <600000000>;
+			interconnects = <&mmss_noc MASTER_CAMNOC_SF 0 &mc_virt SLAVE_EBI_CH0 0>;
+			interconnect-names = "axi";
+			iommus = <&apps_smmu 0x2180 0x20>;
+			power-domains = <&camcc TITAN_TOP_GDSC>;
+			resets = <&camcc CAM_CC_JPEG_BCR>;
+			status = "disabled";
+		};
+
 		cam_icp: camera-processor@ac10000 {
 			compatible = "qcom,sm8150-cam-icp";
 			reg = <0 0x0ac10000 0 0x8000>;
