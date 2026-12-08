@@ -216,6 +216,7 @@ void android_device_destroy(struct android_uevent_opts *opts)
 	spin_unlock_irqrestore(&opts_lock, flags);
 
 	flush_work(&opts->work);
+	device_unregister(dev);
 
 	spin_lock_irqsave(&opts_lock, flags);
 	if (opts->device_id >= 0)
@@ -223,7 +224,6 @@ void android_device_destroy(struct android_uevent_opts *opts)
 
 	android_opts = NULL;
 	ida_destroy(&opts->function_ida);
-	device_destroy(dev->class, dev->devt);
 	spin_unlock_irqrestore(&opts_lock, flags);
 }
 EXPORT_SYMBOL_GPL(android_device_destroy);
