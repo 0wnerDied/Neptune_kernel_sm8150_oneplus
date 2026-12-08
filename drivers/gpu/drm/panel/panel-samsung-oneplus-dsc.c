@@ -63,13 +63,17 @@ struct samsung_oneplus_dsc {
 	struct device_attribute loading_effect_attr;
 	struct device_attribute hbm_attr;
 	struct device_attribute hbm_brightness_attr;
+	struct device_attribute aod_attr;
+	struct device_attribute notify_aod_attr;
 	struct samsung_oneplus_seed_attr seed_attrs[SAMSUNG_ONEPLUS_SEED_COUNT - 1];
-	struct attribute *connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 3];
+	struct attribute *connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 5];
 	struct attribute_group connector_group;
 	struct drm_connector *sysfs_connector;
 	enum samsung_oneplus_hbm_state hbm_state;
 	enum samsung_oneplus_seed_mode selected_seed;
 	unsigned long requested_seeds;
+	int aod_requested_mode;
+	int aod_notification;
 	bool seed_applied;
 	u16 brightness;
 	u16 hbm_brightness;
@@ -527,6 +531,48 @@ static ssize_t hbm_brightness_show(struct device *dev, struct device_attribute *
 
 	guard(mutex)(&ctx->io_lock);
 	return sysfs_emit(buf, "%u\n", ctx->hbm_brightness);
+}
+
+/*
+ * The stock Samsung panel has empty AOD entry and exit command sets.
+ * Keep the OEM requests here and let the connector LP property control
+ * the display controller's idle policy.
+ */
+static ssize_t aod_show(struct device *dev, struct device_attribute *attr,
+			char *buf)
+{
+	struct samsung_oneplus_dsc *ctx = container_of(attr, struct samsung_oneplus_dsc, aod_attr);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(ctx->aod_requested_mode));
+}
+
+static ssize_t aod_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct samsung_oneplus_dsc *ctx = container_of(attr, struct samsung_oneplus_dsc, aod_attr);
+	int mode, ret;
+
+	ret = kstrtoint(buf, 10, &mode);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(ctx->aod_requested_mode, mode);
+	return count;
+}
+
+static ssize_t notify_aod_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct samsung_oneplus_dsc *ctx = container_of(attr, struct samsung_oneplus_dsc,
+						      notify_aod_attr);
+	int value, ret;
+
+	ret = kstrtoint(buf, 10, &value);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(ctx->aod_notification, value);
+	return count;
 }
 
 static ssize_t hbm_brightness_store(struct device *dev, struct device_attribute *attr,
@@ -1031,6 +1077,14 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 		sysfs_attr_init(&seed->attr.attr);
 		ctx->connector_attrs[mode + 2] = &seed->attr.attr;
 	}
+	ctx->aod_attr = (struct device_attribute)__ATTR_RW(aod);
+	sysfs_attr_init(&ctx->aod_attr.attr);
+	/* The OEM HAL opens the notification with O_RDWR. */
+	ctx->notify_aod_attr = (struct device_attribute)
+		__ATTR(notify_aod, 0644, NULL, notify_aod_store);
+	sysfs_attr_init(&ctx->notify_aod_attr.attr);
+	ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 2] = &ctx->aod_attr.attr;
+	ctx->connector_attrs[SAMSUNG_ONEPLUS_SEED_COUNT + 3] = &ctx->notify_aod_attr.attr;
 	ctx->connector_group.attrs = ctx->connector_attrs;
 
 	dsi->lanes = 4;
