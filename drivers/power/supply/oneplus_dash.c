@@ -10,6 +10,7 @@
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/kref.h>
+#include <linux/ktime.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -31,6 +32,7 @@
 
 #define DASH_NOTIFY_FIRMWARE_UPDATE	_IO(0xff, 1)
 #define DASH_NOTIFY_REQUEST_IRQ		_IO(0xff, 13)
+#define DASH_MCU_RX_SETTLE_US		25000
 
 enum dash_irq_state {
 	DASH_IRQ_MASKED,
@@ -57,6 +59,7 @@ struct oneplus_dash {
 	struct kref ref;
 	wait_queue_head_t wait;
 	atomic_t irq_state;
+	ktime_t irq_masked_at;
 	int irq;
 	bool firmware_seen;
 	bool running;
@@ -201,6 +204,7 @@ static irqreturn_t dash_irq(int irq, void *data)
 	if (atomic_cmpxchg(&dash->irq_state, DASH_IRQ_ARMED, DASH_IRQ_PENDING) ==
 	    DASH_IRQ_ARMED) {
 		disable_irq_nosync(irq);
+		dash->irq_masked_at = ktime_get();
 		wake_up_interruptible(&dash->wait);
 	}
 
@@ -264,6 +268,7 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 			 loff_t *pos)
 {
 	struct oneplus_dash *dash = file->private_data;
+	s64 settle_us;
 	int i, bit, ret;
 	u8 frame = 0;
 
@@ -296,6 +301,11 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 
 	/* A reader can observe PENDING before the handler masks the IRQ. */
 	synchronize_irq(dash->irq);
+	settle_us = DASH_MCU_RX_SETTLE_US -
+		    ktime_us_delta(ktime_get(), dash->irq_masked_at);
+	if (settle_us > 0)
+		usleep_range(settle_us, settle_us + 1000);
+
 	for (i = 0; i < 7; i++) {
 		ret = gpiod_set_value_cansleep(dash->clock, 0);
 		if (ret)
