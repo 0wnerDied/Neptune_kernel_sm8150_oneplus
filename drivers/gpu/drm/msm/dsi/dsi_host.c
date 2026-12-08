@@ -3,6 +3,7 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -2286,7 +2287,8 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 				const struct mipi_dsi_msg *msg)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
-	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+	bool has_readback_ctrl = msm_dsi_host_version_geq(msm_host, MSM_DSI_VER_MAJOR_6G,
+							MSM_DSI_6G_VER_MINOR_V1_1);
 	int data_byte, rx_byte, dlen, end;
 	int short_response, diff, pkt_size, ret = 0;
 	char cmd;
@@ -2328,8 +2330,7 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 			return -EINVAL;
 		}
 
-		if ((cfg_hnd->major == MSM_DSI_VER_MAJOR_6G) &&
-			(cfg_hnd->minor >= MSM_DSI_6G_VER_MINOR_V1_1)) {
+		if (has_readback_ctrl) {
 			/* Clear the RDBK_DATA registers */
 			dsi_write(msm_host, REG_DSI_RDBK_DATA_CTRL,
 					DSI_RDBK_DATA_CTRL_CLR);
@@ -2345,6 +2346,16 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 		} else if (ret < msg->tx_len) {
 			pr_err("%s: Read cmd Tx failed, too short: %d\n", __func__, ret);
 			return -ECOMM;
+		}
+
+		/* Count includes the long packet header and CRC, plus any ACK. */
+		if (has_readback_ctrl && !short_response &&
+		    pkt_size + 10 <= FIELD_MAX(DSI_RDBK_DATA_CTRL_COUNT__MASK)) {
+			u32 count = FIELD_GET(DSI_RDBK_DATA_CTRL_COUNT__MASK,
+					      dsi_read(msm_host, REG_DSI_RDBK_DATA_CTRL));
+
+			if (count != pkt_size + 6 && count != pkt_size + 10)
+				return -EMSGSIZE;
 		}
 
 		/*
