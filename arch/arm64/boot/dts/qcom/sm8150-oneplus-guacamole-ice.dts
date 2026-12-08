@@ -90,6 +90,14 @@
 		};
 	};
 
+	compress1-dai-link {
+		link-name = "Compress1";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA4>;
+		};
+	};
+
 	multimedia10-dai-link {
 		link-name = "MultiMedia10";
 
@@ -162,6 +170,12 @@
 &q6asmdai {
 	dai@1 {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
+	};
+
+	dai@3 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA4>;
+		direction = <Q6ASM_DAI_RX>;
+		is-compress-dai;
 	};
 
 	dai@9 {

@@ -30,9 +30,18 @@
 #define ASM_STREAM_CMD_CLOSE			0x00010BCD
 #define ASM_STREAM_CMD_FLUSH			0x00010BCE
 #define ASM_SESSION_CMD_PAUSE			0x00010BD3
+#define ASM_SESSION_CMD_GET_MTMX_PARAMS		0x00010DCF
+#define ASM_SESSION_CMDRSP_GET_MTMX_PARAMS	0x00010DD0
+#define ASM_MTMX_MODULE_AVSYNC			0x00010DC6
+#define ASM_MTMX_PARAM_SESSION_TIME		0x00012F0B
 #define ASM_DATA_CMD_EOS			0x00010BDB
 #define ASM_DATA_EVENT_RENDERED_EOS		0x00010C1C
 #define ASM_NULL_POPP_TOPOLOGY			0x00010C68
+#define ASM_DEFAULT_POPP_TOPOLOGY		0x00010BE4
+#define ASM_STREAM_CMD_SET_PP_PARAMS		0x00010DA1
+#define ASM_MODULE_VOLUME			0x00010BFE
+#define ASM_PARAM_MASTER_GAIN			0x00010BFF
+#define ASM_PARAM_CHANNEL_GAIN			0x00010713
 #define ASM_STREAM_CMD_FLUSH_READBUFS		0x00010C09
 #define ASM_STREAM_CMD_SET_ENCDEC_PARAM		0x00010C10
 #define ASM_STREAM_POSTPROC_TOPO_ID_NONE	0x00010C68
@@ -47,8 +56,10 @@
 #define ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2	0x00010DA3
 #define ASM_SESSION_CMD_RUN_V2			0x00010DAA
 #define ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2	0x00010DA5
+#define ASM_MEDIA_FMT_AAC			0x00010DA6
 #define ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V4	0x0001320C
 #define ASM_MEDIA_FMT_MP3			0x00010BE9
+#define ASM_MEDIA_FMT_VORBIS			0x00010C15
 #define ASM_MEDIA_FMT_FLAC			0x00010C16
 #define ASM_MEDIA_FMT_WMA_V9			0x00010DA8
 #define ASM_MEDIA_FMT_WMA_V10			0x00010DA7
@@ -79,6 +90,10 @@
 #define ASM_TUN_WRITE_IO_MODE		0x0008	/* tunnel read write mode */
 #define ASM_SHIFT_GAPLESS_MODE_FLAG	31
 #define ADSP_MEMORY_MAP_SHMEM8_4K_POOL	3
+#define ASM_AAC_ADTS	0
+#define ASM_AAC_RAW	3
+#define ASM_AAC_LATM	4
+#define ASM_AAC_AOT_HE_V2	29
 
 struct avs_cmd_shared_mem_map_regions {
 	u16 mem_pool_id;
@@ -98,6 +113,31 @@ struct avs_cmd_shared_mem_unmap_regions {
 
 struct asm_data_cmd_media_fmt_update_v2 {
 	u32 fmt_blk_size;
+} __packed;
+
+struct asm_aac_format {
+	u16 format;
+	u16 audio_object_type;
+	u16 channels;
+	u16 pce_bits;
+	u32 rate;
+} __packed;
+
+struct asm_session_time {
+	u32 time_lsw;
+	u32 time_msw;
+	u32 absolute_time_lsw;
+	u32 absolute_time_msw;
+	u32 timestamp_lsw;
+	u32 timestamp_msw;
+	u32 flags;
+} __packed;
+
+struct asm_param_header {
+	u32 module;
+	u32 param;
+	u16 size;
+	u16 reserved;
 } __packed;
 
 struct asm_pcm_format {
@@ -323,6 +363,7 @@ struct audio_client {
 	wait_queue_head_t cmd_wait;
 	struct q6asm_memory_reply memory_reply;
 	struct aprv2_ibasic_rsp_result_t result;
+	u64 session_time;
 	int perf_mode;
 	struct q6asm *q6asm;
 	struct device *dev;
@@ -731,10 +772,15 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 		case ASM_STREAM_CMD_FLUSH_READBUFS:
 			client_event = ASM_CLIENT_EVENT_CMD_OUT_FLUSH_DONE;
 			break;
+		case ASM_SESSION_CMD_GET_MTMX_PARAMS:
+			if (!result->status)
+				goto done;
+			fallthrough;
 		case ASM_STREAM_CMD_OPEN_WRITE_V3:
 		case ASM_STREAM_CMD_OPEN_READ_V3:
 		case ASM_STREAM_CMD_OPEN_READWRITE_V2:
 		case ASM_STREAM_CMD_SET_ENCDEC_PARAM:
+		case ASM_STREAM_CMD_SET_PP_PARAMS:
 		case ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2:
 		case ASM_DATA_CMD_REMOVE_INITIAL_SILENCE:
 		case ASM_DATA_CMD_REMOVE_TRAILING_SILENCE:
@@ -766,6 +812,27 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 
 		ret = 0;
 		goto done;
+
+	case ASM_SESSION_CMDRSP_GET_MTMX_PARAMS: {
+		const struct {
+			u32 status;
+			struct asm_param_header param;
+			struct asm_session_time time;
+		} __packed *reply = data->payload;
+		u64 time;
+
+		if (data->payload_size < (int)sizeof(*reply) ||
+		    reply->param.module != ASM_MTMX_MODULE_AVSYNC ||
+		    reply->param.param != ASM_MTMX_PARAM_SESSION_TIME)
+			goto done;
+
+		time = (u64)reply->time.time_msw << 32 | reply->time.time_lsw;
+		WRITE_ONCE(ac->session_time, max_t(s64, 0, time));
+		ac->result.status = reply->status;
+		ac->result.opcode = ASM_SESSION_CMD_GET_MTMX_PARAMS;
+		wake_up(&ac->cmd_wait);
+		goto done;
+	}
 
 	case ASM_DATA_EVENT_WRITE_DONE_V2:
 		client_event = ASM_CLIENT_EVENT_DATA_WRITE_DONE;
@@ -1003,40 +1070,122 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev, q6asm_cb cb,
 }
 EXPORT_SYMBOL_GPL(q6asm_audio_client_alloc);
 
-static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
+static int q6asm_ac_send_cmd_locked(struct audio_client *ac, struct apr_pkt *pkt)
 {
 	struct apr_hdr *hdr = &pkt->hdr;
 	int rc;
 
-	mutex_lock(&ac->cmd_lock);
+	lockdep_assert_held(&ac->cmd_lock);
 	ac->result.opcode = 0;
 	ac->result.status = 0;
 
 	rc = apr_send_pkt(ac->adev, pkt);
 	if (rc < 0)
-		goto err;
+		return rc;
 
 	rc = wait_event_timeout(ac->cmd_wait,
 				(ac->result.opcode == hdr->opcode), 5 * HZ);
 	if (!rc) {
 		dev_err(ac->dev, "CMD %x timeout\n", hdr->opcode);
-		rc =  -ETIMEDOUT;
-		goto err;
+		return -ETIMEDOUT;
 	}
 
 	if (ac->result.status > 0) {
 		dev_err(ac->dev, "DSP returned error[%x]\n",
 			ac->result.status);
-		rc = -EINVAL;
-	} else {
-		rc = 0;
+		return -EINVAL;
 	}
 
-
-err:
-	mutex_unlock(&ac->cmd_lock);
-	return rc;
+	return 0;
 }
+
+static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
+{
+	guard(mutex)(&ac->cmd_lock);
+	return q6asm_ac_send_cmd_locked(ac, pkt);
+}
+
+int q6asm_get_session_time(struct audio_client *ac, u32 stream_id, u64 *time)
+{
+	struct {
+		struct apr_hdr hdr;
+		u32 addr_lsw;
+		u32 addr_msw;
+		u32 map_handle;
+		u32 direction;
+		u32 module;
+		u32 param;
+		u32 max_size;
+	} __packed pkt = {
+		.module = ASM_MTMX_MODULE_AVSYNC,
+		.param = ASM_MTMX_PARAM_SESSION_TIME,
+		.max_size = sizeof(struct asm_param_header) + sizeof(struct asm_session_time),
+	};
+	int ret;
+
+	q6asm_add_hdr(ac, &pkt.hdr, sizeof(pkt), true, stream_id);
+	pkt.hdr.opcode = ASM_SESSION_CMD_GET_MTMX_PARAMS;
+
+	guard(mutex)(&ac->cmd_lock);
+	ret = q6asm_ac_send_cmd_locked(ac, (struct apr_pkt *)&pkt);
+	if (!ret)
+		*time = READ_ONCE(ac->session_time);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6asm_get_session_time);
+
+int q6asm_set_playback_gain(struct audio_client *ac, u32 stream_id, u32 channels,
+			  u16 left, u16 right)
+{
+	struct {
+		struct apr_hdr hdr;
+		u32 addr_lsw;
+		u32 addr_msw;
+		u32 map_handle;
+		u32 payload_size;
+		struct asm_param_header param;
+		union {
+			struct {
+				u16 gain;
+				u16 reserved;
+			} master;
+			struct {
+				u32 num_channels;
+				struct {
+					u8 channel;
+					u8 reserved[3];
+					u32 gain;
+				} data[PCM_MAX_NUM_CHANNEL];
+			} gain;
+		};
+	} __packed pkt = {
+		.param.module = ASM_MODULE_VOLUME,
+	};
+	size_t size;
+
+	if (channels > 2) {
+		pkt.param.param = ASM_PARAM_MASTER_GAIN;
+		pkt.param.size = sizeof(pkt.master);
+		pkt.master.gain = (left + right) / 2;
+	} else {
+		pkt.param.param = ASM_PARAM_CHANNEL_GAIN;
+		pkt.param.size = sizeof(pkt.gain);
+		pkt.gain.num_channels = 3;
+		pkt.gain.data[0].channel = PCM_CHANNEL_FL;
+		pkt.gain.data[0].gain = (u32)left << 15;
+		pkt.gain.data[1].channel = PCM_CHANNEL_FR;
+		pkt.gain.data[1].gain = (u32)right << 15;
+		pkt.gain.data[2].channel = PCM_CHANNEL_FC;
+		pkt.gain.data[2].gain = (u32)left << 15;
+	}
+
+	pkt.payload_size = sizeof(pkt.param) + pkt.param.size;
+	size = offsetof(typeof(pkt), param) + pkt.payload_size;
+	q6asm_add_hdr(ac, &pkt.hdr, size, true, stream_id);
+	pkt.hdr.opcode = ASM_STREAM_CMD_SET_PP_PARAMS;
+	return q6asm_ac_send_cmd_sync(ac, (struct apr_pkt *)&pkt);
+}
+EXPORT_SYMBOL_GPL(q6asm_set_playback_gain);
 
 static u32 q6asm_pcm_format_id(bool pcm_v4)
 {
@@ -1179,11 +1328,20 @@ int q6asm_open_write(struct audio_client *ac, u32 stream_id,
 	open->sink_endpointype = ASM_END_POINT_DEVICE_MATRIX;
 	open->bits_per_sample = bits_per_sample;
 	open->postprocopo_id = ASM_NULL_POPP_TOPOLOGY;
+	if (format != FORMAT_LINEAR_PCM && of_machine_is_compatible("oneplus,guacamole"))
+		open->postprocopo_id = ASM_DEFAULT_POPP_TOPOLOGY;
 
 	switch (format) {
 	case SND_AUDIOCODEC_MP3:
 		open->dec_fmt_id = ASM_MEDIA_FMT_MP3;
 		break;
+	case SND_AUDIOCODEC_AAC:
+		open->dec_fmt_id = ASM_MEDIA_FMT_AAC;
+		break;
+	case SND_AUDIOCODEC_VORBIS:
+		open->dec_fmt_id = ASM_MEDIA_FMT_VORBIS;
+		break;
+	case SND_AUDIOCODEC_PCM:
 	case FORMAT_LINEAR_PCM:
 		open->dec_fmt_id = q6asm_pcm_format_id(pcm_v4);
 		break;
@@ -1356,6 +1514,55 @@ int q6asm_media_format_block_multi_ch_pcm(struct audio_client *ac,
 	return q6asm_ac_send_cmd_sync(ac, pkt);
 }
 EXPORT_SYMBOL_GPL(q6asm_media_format_block_multi_ch_pcm);
+
+int q6asm_media_format_block_compr(struct audio_client *ac, u32 stream_id,
+				   const struct snd_codec *codec)
+{
+	struct {
+		struct apr_hdr hdr;
+		struct asm_data_cmd_media_fmt_update_v2 fmt;
+		union {
+			struct asm_aac_format aac;
+			u32 vorbis;
+		};
+	} __packed pkt = {};
+	int size;
+
+	switch (codec->id) {
+	case SND_AUDIOCODEC_AAC:
+		switch (codec->format) {
+		case SND_AUDIOSTREAMFORMAT_MP2ADTS:
+		case SND_AUDIOSTREAMFORMAT_MP4ADTS:
+			pkt.aac.format = ASM_AAC_ADTS;
+			break;
+		case SND_AUDIOSTREAMFORMAT_MP4LATM:
+			pkt.aac.format = ASM_AAC_LATM;
+			break;
+		default:
+			pkt.aac.format = ASM_AAC_RAW;
+			break;
+		}
+		pkt.aac.audio_object_type = ASM_AAC_AOT_HE_V2;
+		pkt.aac.channels = codec->ch_in;
+		pkt.aac.rate = codec->sample_rate;
+		pkt.fmt.fmt_blk_size = sizeof(pkt.aac);
+		break;
+	case SND_AUDIOCODEC_VORBIS:
+		if (codec->format > 1)
+			return -EINVAL;
+		pkt.vorbis = codec->format;
+		pkt.fmt.fmt_blk_size = sizeof(pkt.vorbis);
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	size = APR_HDR_SIZE + sizeof(pkt.fmt) + pkt.fmt.fmt_blk_size;
+	q6asm_add_hdr(ac, &pkt.hdr, size, true, stream_id);
+	pkt.hdr.opcode = ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2;
+	return q6asm_ac_send_cmd_sync(ac, (struct apr_pkt *)&pkt);
+}
+EXPORT_SYMBOL_GPL(q6asm_media_format_block_compr);
 
 int q6asm_stream_media_format_block_flac(struct audio_client *ac,
 					 uint32_t stream_id,
