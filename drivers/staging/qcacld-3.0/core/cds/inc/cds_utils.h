@@ -103,8 +103,8 @@ enum cds_band_type cds_chan_to_band(uint32_t chan);
 #ifdef WLAN_FEATURE_11W
 bool cds_is_mmie_valid(uint8_t *key, uint8_t *ipn,
 		       uint8_t *frm, uint8_t *efrm);
-bool cds_attach_mmie(uint8_t *igtk, uint8_t *ipn, uint16_t key_id,
-		     uint8_t *frm, uint8_t *efrm, uint16_t frmLen);
+bool cds_attach_mmie(u8 *igtk, u8 *ipn, u16 key_id, u8 *frm, u8 *efrm,
+		     u16 frame_len);
 uint8_t cds_get_mmie_size(void);
 /**
  * cds_is_gmac_mmie_valid: Validates GMAC MIC
