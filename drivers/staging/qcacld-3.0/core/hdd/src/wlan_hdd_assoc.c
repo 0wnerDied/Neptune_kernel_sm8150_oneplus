@@ -28,6 +28,7 @@
 #include "dot11f.h"
 #include "wlan_hdd_power.h"
 #include "wlan_hdd_trace.h"
+#include <qdf_str.h>
 #include <linux/ieee80211.h>
 #include <linux/wireless.h>
 #include <linux/etherdevice.h>
@@ -1442,7 +1443,7 @@ hdd_send_update_beacon_ies_event(struct hdd_adapter *adapter,
 	if (!buff)
 		return;
 
-	strLen = strlcpy(buff, "BEACONIEs=", IW_CUSTOM_MAX);
+	strLen = qdf_str_lcopy(buff, "BEACONIEs=", IW_CUSTOM_MAX);
 	currentLen = strLen + 1;
 
 	totalIeLen = roam_info->nBeaconLength - BEACON_FRAME_IES_OFFSET;
