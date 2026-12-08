@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/qcom,sm8150-cam-icp.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SM8150 Camera Image Control Processor
+
+maintainers:
+  - Andrew Gigena <mail@andrewgigena.dev>
+
+description:
+  The Cortex-A5 processor runs camera firmware and controls the Bayer
+  Processing Segment (BPS) and the two Image Processing Engines (IPEs).
+  These engines and the A5 share a translated DMA address space.
+
+properties:
+  compatible:
+    const: qcom,sm8150-cam-icp
+
+  reg:
+    maxItems: 1
+    description: Host-visible A5 register window
+
+  interrupts:
+    maxItems: 1
+
+  resets:
+    maxItems: 1
+
+  clocks:
+    maxItems: 18
+
+  clock-names:
+    items:
+      - const: camnoc-axi
+      - const: cpas-ahb
+      - const: fast-ahb
+      - const: sf-axi
+      - const: a5-ahb
+      - const: a5
+      - const: bps-ahb
+      - const: bps-areg
+      - const: bps-axi
+      - const: bps
+      - const: ipe0-ahb
+      - const: ipe0-areg
+      - const: ipe0-axi
+      - const: ipe0
+      - const: ipe1-ahb
+      - const: ipe1-areg
+      - const: ipe1-axi
+      - const: ipe1
+
+  assigned-clocks:
+    maxItems: 5
+
+  assigned-clock-rates:
+    maxItems: 5
+
+  power-domains:
+    items:
+      - description: Titan top domain
+      - description: BPS domain
+      - description: IPE0 domain
+      - description: IPE1 domain
+      - description: Multimedia CX domain
+
+  power-domain-names:
+    items:
+      - const: top
+      - const: bps
+      - const: ipe0
+      - const: ipe1
+      - const: mmcx
+
+  interconnects:
+    maxItems: 2
+
+  interconnect-names:
+    items:
+      - const: ahb
+      - const: axi
+
+  iommus:
+    minItems: 5
+    maxItems: 7
+
+  memory-region:
+    items:
+      - description: A5 program memory mapped at firmware IOVA zero
+      - description: Reserved IOVA ranges for firmware memory and MMIO
+
+  memory-region-names:
+    items:
+      - const: firmware
+      - const: iova
+
+  firmware-name:
+    const: CAMERA_ICP.elf
+
+  qcom,ubwc-config:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: Firmware UBWC fetch and write configuration words
+    items:
+      - description: UBWC fetch configuration
+      - description: UBWC write configuration
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - resets
+  - clocks
+  - clock-names
+  - assigned-clocks
+  - assigned-clock-rates
+  - power-domains
+  - power-domain-names
+  - interconnects
+  - interconnect-names
+  - iommus
+  - memory-region
+  - memory-region-names
+  - firmware-name
+  - qcom,ubwc-config
+
+additionalProperties: false
