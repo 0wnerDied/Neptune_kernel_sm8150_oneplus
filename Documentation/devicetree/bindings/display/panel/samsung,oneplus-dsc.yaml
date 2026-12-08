@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/panel/samsung,oneplus-dsc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung S6E3HC2 AMOLED panel for the OnePlus 7 Pro
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  The panel is driven by a four-lane MIPI DSI link in command mode with DSC.
+
+allOf:
+  - $ref: panel-common.yaml#
+
+properties:
+  compatible:
+    const: samsung,oneplus-dsc
+
+  reg:
+    maxItems: 1
+
+  "#cooling-cells":
+    const: 2
+    description: Lower and upper limits for reducing display brightness.
+
+  vddio-supply:
+    description: I/O power supply
+
+  avdd-supply:
+    description: Panel power supply
+
+  reset-gpios: true
+  port: true
+
+  samsung,dc-floor-dbv:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 260
+    maximum: 1023
+    default: 480
+    description:
+      Default panel DBV floor for hybrid DC dimming mode. Hardware DBV is
+      held at this floor below the threshold while DSPP PCC or GC attenuates
+      luminance.
+
+  samsung,dc-min-pcc:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 256
+    maximum: 32768
+    default: 5161
+    description:
+      Reference 15-bit DSPP PCC gain (32768 = 1.0) applied at DBV 1 when
+      panel DBV is held at the 260-DBV minimum floor; scaled iso-luminantly
+      for higher DC floors.
+
+  samsung,dc-rgb-offset-ppm:
+    $ref: /schemas/types.yaml#/definitions/int32-array
+    minItems: 3
+    maxItems: 3
+    items:
+      minimum: -250000
+      maximum: 250000
+    description:
+      Per-channel R, G and B gain offset in parts per million at DBV 0 for
+      90 Hz scanout, tapered linearly to zero at the 260-DBV droop knee.
+
+  samsung,dc-rgb-offset-60hz-ppm:
+    $ref: /schemas/types.yaml#/definitions/int32-array
+    minItems: 3
+    maxItems: 3
+    items:
+      minimum: -250000
+      maximum: 250000
+    description:
+      Per-channel R, G and B gain offset in parts per million at DBV 0 for
+      60 Hz scanout, tapered linearly to zero at the 260-DBV droop knee.
+      Defaults to two thirds of samsung,dc-rgb-offset-ppm when omitted.
+
+required:
+  - compatible
+  - reg
+  - vddio-supply
+  - avdd-supply
+  - reset-gpios
+  - port
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    dsi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        panel@0 {
+            compatible = "samsung,oneplus-dsc";
+            reg = <0>;
+            vddio-supply = <&vreg_l14a_1p8>;
+            avdd-supply = <&panel_avdd_1p8>;
+            reset-gpios = <&tlmm 6 GPIO_ACTIVE_LOW>;
+
+            port {
+                panel_in: endpoint {
+                    remote-endpoint = <&mdss_dsi0_out>;
+                };
+            };
+        };
+    };
