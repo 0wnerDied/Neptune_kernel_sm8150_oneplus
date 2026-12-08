@@ -333,6 +333,13 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 		case VFE_175_AUX_STATS64:
 			packer = WM_PACKER_PLAIN64;
 			break;
+		case VFE_175_AUX_FD_YUV:
+		case VFE_175_AUX_FD_VU:
+			packer = aux->type == VFE_175_AUX_FD_VU ?
+				 WM_PACKER_YUV420_SWAP : WM_PACKER_YUV420;
+			width = aux->width;
+			height = aux->height;
+			break;
 		}
 		writel_relaxed(width, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
 		writel_relaxed(height, vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
@@ -425,7 +432,7 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 	u32 cfg = BIT(WM_CFG_EN);
 
 	if (aux) {
-		if (aux->type != VFE_175_AUX_DOWNSCALE)
+		if (aux->type == VFE_175_AUX_STATS16 || aux->type == VFE_175_AUX_STATS64)
 			cfg |= MODE_MIPI_RAW << WM_CFG_MODE;
 		writel_relaxed(aux->plane.stride, vfe->base + VFE_BUS_WM_STRIDE(wm));
 		frame_size = aux->plane.size;

@@ -30,6 +30,7 @@
 #define CAMX_COLOR_EN			0x048
 #define CAMX_COLOR_MODULES		GENMASK(3, 1)
 #define CAMX_ZOOM_CST_EN		BIT(0)
+#define CAMX_ZOOM_FD			GENMASK(2, 1)
 #define CAMX_ZOOM_FULL			GENMASK(4, 3)
 #define CAMX_ZOOM_DS4			(GENMASK(8, 7) | BIT(10) | BIT(12) | BIT(14))
 #define CAMX_ZOOM_DS16			(GENMASK(6, 5) | BIT(11) | BIT(13) | BIT(15))
@@ -211,11 +212,14 @@ static int camx_ife_iq_add_register(struct camx_ife_iq *iq, const struct camss_c
 	struct camx_ife_iq_op *op;
 	bool display = ife->out.res_type == CAM_ISP_IFE_OUT_RES_FULL_DISP;
 	u32 scale_mask = CAMX_ZOOM_FULL;
+	u32 zoom_mask = CAMX_ZOOM_CST_EN;
 
 	if (ife->downscale_mask)
 		scale_mask |= CAMX_ZOOM_DS4;
 	if (ife->downscale_mask & BIT(1))
 		scale_mask |= CAMX_ZOOM_DS16;
+	if (ife->face_detection)
+		zoom_mask |= CAMX_ZOOM_FD;
 
 	switch (reg) {
 	case CAMX_LENS_EN:
@@ -232,7 +236,7 @@ static int camx_ife_iq_add_register(struct camx_ife_iq *iq, const struct camss_c
 		iq->stats_modules = value;
 		break;
 	case VFE_MODULE_ZOOM_EN:
-		value &= display ? CAMX_ZOOM_CST_EN : CAMX_ZOOM_CST_EN | scale_mask;
+		value &= display ? zoom_mask : zoom_mask | scale_mask;
 		iq->zoom_modules = value;
 		if (!display)
 			iq->scale_modules = value;
@@ -257,6 +261,12 @@ static int camx_ife_iq_add_register(struct camx_ife_iq *iq, const struct camss_c
 		break;
 	case 0xd60 ... 0xdf4: /* Video downsampling and crop. */
 		if (display || !ife->downscale_mask)
+			return 0;
+		break;
+	case 0x9ac ... 0xa00: /* Face-detection scaler. */
+	case 0xe4c ... 0xe54: /* Face-detection luma crop, round and clamp. */
+	case 0xe6c ... 0xe74: /* Face-detection chroma crop, round and clamp. */
+		if (!ife->face_detection)
 			return 0;
 		break;
 	case 0x1040 ... 0x1094: /* Display scaler. */
@@ -486,6 +496,9 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 	    (!(iq->lens_modules & CAMX_LENS_DEMOSAIC_EN) || !(iq->zoom_modules & CAMX_ZOOM_CST_EN)))
 		return -EOPNOTSUPP;
 	if (iq && config->type == CAMX_IFE_INIT && iq->stats_modules != ife->stats_mask)
+		return -EOPNOTSUPP;
+	if (iq && config->type == CAMX_IFE_INIT && ife->face_detection &&
+	    (iq->zoom_modules & CAMX_ZOOM_FD) != CAMX_ZOOM_FD)
 		return -EOPNOTSUPP;
 	if (iq && config->type == CAMX_IFE_INIT &&
 	    (((ife->downscale_mask & BIT(0)) && !(iq->scale_modules & CAMX_ZOOM_R2PD4_EN)) ||

@@ -31,7 +31,8 @@ struct csiphy_device;
 struct pid;
 
 #define CAMX_CMD_BUF_I2C	7
-#define CAMX_IFE_MAX_OUTPUTS	(1 + VFE_175_AUX_COUNT)
+#define CAMX_IFE_MAX_AUX_PORTS	(3 + VFE_175_STATS_COUNT)
+#define CAMX_IFE_MAX_OUTPUTS	(1 + CAMX_IFE_MAX_AUX_PORTS)
 #define CAMX_IO_MAX_PLANES	3
 #define CAMX_IO_OUTPUT		2
 
@@ -99,10 +100,11 @@ struct camss_camx_ife {
 	struct csiphy_device *phy;
 	struct v4l2_subdev *sensor;
 	struct cam_isp_out_port_info out;
-	struct cam_isp_out_port_info aux[VFE_175_AUX_COUNT];
+	struct cam_isp_out_port_info aux[CAMX_IFE_MAX_AUX_PORTS];
 	u8 num_aux;
 	u8 downscale_mask;
 	u16 stats_mask;
+	bool face_detection;
 	struct vfe_175_ubwc_config ubwc;
 	struct media_link *added_links[2];
 	struct v4l2_mbus_framefmt old_phy_fmt[MSM_CSIPHY_PADS_NUM];
