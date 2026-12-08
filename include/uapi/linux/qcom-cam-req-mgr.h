@@ -22,6 +22,11 @@ struct cam_control {
 #define CAM_REQ_MGR_ALLOC_BUF		0x112
 #define CAM_REQ_MGR_MAP_BUF		0x113
 #define CAM_REQ_MGR_RELEASE_BUF		0x114
+#define CAM_REQ_MGR_CACHE_OPS		0x115
+
+#define CAM_MEM_CLEAN_CACHE		1
+#define CAM_MEM_INV_CACHE		2
+#define CAM_MEM_CLEAN_INV_CACHE		3
 
 #define CAM_MEM_FLAG_HW_READ_WRITE	(1U << 0)
 #define CAM_MEM_FLAG_HW_READ_ONLY	(1U << 1)
@@ -72,6 +77,11 @@ struct cam_mem_mgr_map_cmd {
 struct cam_mem_mgr_release_cmd {
 	__s32 buf_handle;
 	__u32 reserved;
+};
+
+struct cam_mem_cache_ops_cmd {
+	__s32 buf_handle;
+	__u32 mem_cache_ops;
 };
 
 #endif
