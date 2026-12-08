@@ -16,12 +16,14 @@
 #include "camss-camx-priv.h"
 #include "camss-camx-icp-priv.h"
 
-#define CAMX_ICP_MAX_BUFFERS	64
+#define CAMX_ICP_MAX_BUFFERS	(CAMSS_ICP_MAX_BATCH * 12 + 64)
 #define CAMX_ICP_SHADOW_SIZE	SZ_512K
 #define CAMX_ICP_MAX_PROGRAMS	64
 #define CAMX_ICP_MAX_STRIPES	64
 #define CAMX_ICP_WAIT_MS		5000
 #define CAMX_ICP_MAX_VOTE_PATHS	32
+#define CAMX_ICP_COMMON_CDM_ARRAYS	10
+#define CAMX_ICP_IPE_CDM_ARRAYS	(CAMX_ICP_COMMON_CDM_ARRAYS + 2 * CAMSS_ICP_MAX_BATCH)
 
 #define CDM_WRITE_DMI		1
 #define CDM_WRITE_CONTINUOUS	3
@@ -48,6 +50,7 @@ struct camx_icp_job {
 	u64 request_id;
 	u64 config_generation;
 	unsigned int num_buffers;
+	unsigned int frames;
 	bool bps;
 	struct camss_icp_vote vote;
 	union camss_icp_config *reconfigure;
@@ -62,6 +65,13 @@ struct camx_icp_job_context {
 	struct cam_crm_memory *memory;
 	const struct camx_icp_packet *packet;
 	DECLARE_BITMAP(applied, CAMX_ICP_MAX_PATCHES);
+};
+
+struct camx_icp_image_port {
+	const struct camx_icp_plane_config *io;
+	u64 end[CAMSS_ICP_FRAME_PLANES];
+	u32 handle[CAMSS_ICP_FRAME_PLANES];
+	bool populated;
 };
 
 struct camx_icp_registers {
@@ -422,7 +432,7 @@ static int camx_icp_copy_cdm(struct camx_icp_job_context *ctx,
 			    const struct camx_icp_patch *patch, const u32 *offsets,
 			    size_t count, __le32 *address)
 {
-	size_t lengths[12];
+	size_t lengths[CAMX_ICP_IPE_CDM_ARRAYS];
 	size_t size = 0;
 	void *shadow;
 	unsigned int i, j;
@@ -435,7 +445,7 @@ static int camx_icp_copy_cdm(struct camx_icp_job_context *ctx,
 		size_t bytes;
 		u32 offset;
 
-		if (!IS_ALIGNED(offsets[i], sizeof(u32)) || offsets[i] >= SZ_16K ||
+		if (!IS_ALIGNED(offsets[i], sizeof(u32)) || offsets[i] >= SZ_64K ||
 		    check_add_overflow(patch->src_offset, offsets[i], &offset))
 			return -EINVAL;
 
@@ -546,12 +556,13 @@ static int camx_icp_frame_patch(struct camx_icp_job_context *ctx, size_t member,
 
 static int camx_icp_image_plane(struct camx_icp_job_context *ctx,
 				const struct camss_icp_image_desc *format,
-				const struct camx_icp_plane_config *io,
+				struct camx_icp_image_port *port,
 				struct camss_icp_frame_buffer *frame, size_t offset,
 				unsigned int plane, enum dma_data_direction direction)
 {
 	const struct camss_icp_buffer_layout *layout = &format->buffers[plane];
 	const struct camss_icp_buffer_layout *metadata = &format->metadata[plane];
+	const struct camx_icp_plane_config *io = port->io;
 	const struct camx_icp_patch *pixel, *meta;
 	size_t size, meta_size;
 	u32 expected;
@@ -569,7 +580,7 @@ static int camx_icp_image_plane(struct camx_icp_job_context *ctx,
 
 	if (!layout->stride)
 		return pixel || meta || frame->planes[plane] || frame->metadata[plane] ? -EINVAL : 0;
-	if (!io && !pixel && !meta && !frame->planes[plane] && !frame->metadata[plane])
+	if (!pixel && !meta && !frame->planes[plane] && !frame->metadata[plane])
 		return 0;
 
 	size = array_size(le32_to_cpu(layout->stride), le32_to_cpu(layout->height));
@@ -579,17 +590,28 @@ static int camx_icp_image_plane(struct camx_icp_job_context *ctx,
 
 	if (io) {
 		const struct camx_icp_plane *p = &io->planes[plane];
+		bool first_buffer = io->handles[plane] == pixel->src_handle;
+		u32 frame_offset;
 
-		if (io->handles[plane] != pixel->src_handle ||
-		    p->stride < le32_to_cpu(layout->stride) ||
+		if (p->stride < le32_to_cpu(layout->stride) ||
 		    p->slice_height < le32_to_cpu(layout->height) ||
 		    check_add_overflow(io->offsets[plane], p->meta_size, &expected) ||
-		    expected != pixel->src_offset)
+		    pixel->src_offset < p->meta_size)
 			return -EINVAL;
+		if ((!port->populated && (!first_buffer || pixel->src_offset != expected)) ||
+		    (direction == DMA_TO_DEVICE && !first_buffer) ||
+		    (first_buffer && pixel->src_offset < expected))
+			return -EINVAL;
+		frame_offset = pixel->src_offset - p->meta_size;
 		if (meta && (meta->src_handle != pixel->src_handle ||
-			     meta->src_offset != io->offsets[plane] ||
+			     meta->src_offset != frame_offset ||
 			     p->meta_size < meta_size))
 			return -EINVAL;
+		if (direction == DMA_FROM_DEVICE && port->handle[plane] == pixel->src_handle &&
+		    frame_offset < port->end[plane])
+			return -EINVAL;
+		port->handle[plane] = pixel->src_handle;
+		port->end[plane] = (u64)pixel->src_offset + size;
 	}
 
 	ret = camx_icp_set_dma(ctx, pixel, direction, size, &frame->planes[plane]);
@@ -599,55 +621,92 @@ static int camx_icp_image_plane(struct camx_icp_job_context *ctx,
 	return camx_icp_set_dma(ctx, meta, direction, meta_size, &frame->metadata[plane]);
 }
 
-static int camx_icp_job_images(struct camx_icp_job_context *ctx,
-			       const union camss_icp_config *config)
+static int camx_icp_image_set(struct camx_icp_job_context *ctx,
+			      const struct camss_icp_image_desc *formats,
+			      struct camx_icp_image_port *ports,
+			      unsigned int frame_id, unsigned int count,
+			      unsigned int first_out)
 {
 	struct camx_icp_job *job = ctx->job;
-	const struct camx_icp_plane_config *io;
-	const struct camx_icp_plane_config *ports[CAMSS_ICP_IPE_PORTS] = {};
-	const struct camss_icp_image_desc *formats = job->bps ? config->bps.images : config->ipe.images;
-	struct camss_icp_frame_buffer *buffers = job->bps ? job->frame.bps.buffers :
-							 job->frame.ipe.frame[0].buffers;
-	unsigned int count = job->bps ? CAMSS_ICP_BPS_PORTS : CAMSS_ICP_IPE_PORTS;
-	unsigned int first_out = job->bps ? 1 : 8;
-	unsigned int i, j, output = 0;
+	struct camss_icp_frame_buffer *buffers;
+	size_t offset;
+	unsigned int i, plane;
 
-	for (i = 0; i < ctx->packet->header.num_io_configs; i++) {
-		io = &ctx->packet->io[i];
-		if (io->port >= count || ports[io->port] || !formats[io->port].format ||
-		    io->direction != (io->port < first_out ? 1 : 2) ||
-		    io->handles[2] || io->batch_size > 1)
-			return -EINVAL;
-
-		ports[io->port] = io;
+	if (job->bps) {
+		buffers = job->frame.bps.buffers;
+		offset = offsetof(struct camss_icp_bps_frame, buffers);
+	} else {
+		buffers = job->frame.ipe.frame[frame_id].buffers;
+		offset = offsetof(struct camss_icp_ipe_frame, frame[frame_id].buffers);
 	}
 
-	if (!ports[0])
-		return -EINVAL;
-
 	for (i = 0; i < count; i++) {
-		struct camss_icp_frame_buffer *frame = &buffers[i];
-		size_t offset = job->bps ? offsetof(struct camss_icp_bps_frame, buffers[i]) :
-					   offsetof(struct camss_icp_ipe_frame, frame[0].buffers[i]);
+		struct camss_icp_frame_buffer *buffer = &buffers[i];
 		enum dma_data_direction dir = i < first_out ? DMA_TO_DEVICE : DMA_FROM_DEVICE;
-		struct dma_fence **fence = i < first_out ? &job->inputs[i] : &job->outputs[i];
 
-		io = ports[i];
 		if (!formats[i].format) {
-			if (memchr_inv(frame, 0, sizeof(*frame)))
+			if (memchr_inv(buffer, 0, sizeof(*buffer)))
 				return -EINVAL;
 			continue;
 		}
 
-		for (j = 0; j < CAMSS_ICP_FRAME_PLANES; j++) {
-			int ret;
+		for (plane = 0; plane < CAMSS_ICP_FRAME_PLANES; plane++) {
+			int ret = camx_icp_image_plane(ctx, &formats[i], &ports[i], buffer,
+						      offset + i * sizeof(*buffer), plane, dir);
 
-			ret = camx_icp_image_plane(ctx, &formats[i], io, frame, offset, j, dir);
 			if (ret)
 				return ret;
 		}
+		if (!buffer->planes[0] && (!i || buffer->planes[1]))
+			return -EINVAL;
+		if (buffer->planes[0] && formats[i].buffers[1].stride && !buffer->planes[1])
+			return -EINVAL;
+		ports[i].populated |= buffer->planes[0] != 0;
+	}
 
-		if (!io || io->fence <= 0)
+	return 0;
+}
+
+static int camx_icp_job_images(struct camx_icp_job_context *ctx,
+			      const union camss_icp_config *config)
+{
+	struct camx_icp_job *job = ctx->job;
+	const struct camx_icp_plane_config *io;
+	struct camx_icp_image_port ports[CAMSS_ICP_IPE_PORTS] = {};
+	const struct camss_icp_image_desc *formats = job->bps ? config->bps.images : config->ipe.images;
+	unsigned int count = job->bps ? CAMSS_ICP_BPS_PORTS : CAMSS_ICP_IPE_PORTS;
+	unsigned int first_out = job->bps ? 1 : 8;
+	unsigned int i, j, output = 0;
+	int ret;
+
+	for (i = 0; i < ctx->packet->header.num_io_configs; i++) {
+		io = &ctx->packet->io[i];
+		if (io->port >= count || ports[io->port].io || !formats[io->port].format ||
+		    io->direction != (io->port < first_out ? 1 : 2) ||
+		    io->handles[2] || io->batch_size > job->frames)
+			return -EINVAL;
+
+		ports[io->port].io = io;
+	}
+
+	if (!ports[0].io)
+		return -EINVAL;
+
+	for (i = 0; i < job->frames; i++) {
+		ret = camx_icp_image_set(ctx, formats, ports, i, count, first_out);
+		if (ret)
+			return ret;
+	}
+
+	for (i = 0; i < count; i++) {
+		struct dma_fence **fence = i < first_out ? &job->inputs[i] : &job->outputs[i];
+
+		io = ports[i].io;
+		if (!io)
+			continue;
+		if (!ports[i].populated)
+			return -EINVAL;
+		if (io->fence <= 0)
 			continue;
 		if (i < first_out) {
 			*fence = cam_sync_input_fence_get(io->fence);
@@ -656,8 +715,7 @@ static int camx_icp_job_images(struct camx_icp_job_context *ctx,
 			output++;
 		}
 		if (IS_ERR(*fence)) {
-			int ret = PTR_ERR(*fence);
-
+			ret = PTR_ERR(*fence);
 			*fence = NULL;
 			return ret;
 		}
@@ -735,19 +793,20 @@ static int camx_icp_prepare_ipe(struct camx_icp_job_context *ctx)
 {
 	struct camss_icp_ipe_frame *frame = &ctx->job->frame.ipe;
 	const struct camx_icp_patch *patch;
-	u32 offsets[] = {
+	u32 offsets[CAMX_ICP_IPE_CDM_ARRAYS] = {
 		le32_to_cpu(frame->cdm_pre_ltm), le32_to_cpu(frame->cdm_post_ltm),
 		le32_to_cpu(frame->cdm_anr[0]), le32_to_cpu(frame->cdm_anr[1]),
 		le32_to_cpu(frame->cdm_anr[2]), le32_to_cpu(frame->cdm_anr[3]),
 		le32_to_cpu(frame->cdm_tf[0]), le32_to_cpu(frame->cdm_tf[1]),
 		le32_to_cpu(frame->cdm_tf[2]), le32_to_cpu(frame->cdm_tf[3]),
-		le32_to_cpu(frame->frame[0].cdm_ica1), le32_to_cpu(frame->frame[0].cdm_ica2),
 	};
+	unsigned int i, num_offsets = CAMX_ICP_COMMON_CDM_ARRAYS;
 	int ret;
 
-	/* shortcut: one frame per IPE command, extend for HFR streams. */
-	if (le32_to_cpu(frame->frames) != 1)
-		return -EOPNOTSUPP;
+	for (i = 0; i < ctx->job->frames; i++) {
+		offsets[num_offsets++] = le32_to_cpu(frame->frame[i].cdm_ica1);
+		offsets[num_offsets++] = le32_to_cpu(frame->frame[i].cdm_ica2);
+	}
 
 	ret = camx_icp_frame_patch(ctx, offsetof(struct camss_icp_ipe_frame, iq_settings), &patch);
 	if (ret)
@@ -766,7 +825,7 @@ static int camx_icp_prepare_ipe(struct camx_icp_job_context *ctx)
 	ret = camx_icp_frame_patch(ctx, offsetof(struct camss_icp_ipe_frame, cdm_program_base), &patch);
 	if (ret)
 		return ret;
-	ret = camx_icp_copy_cdm(ctx, patch, offsets, ARRAY_SIZE(offsets), &frame->cdm_program_base);
+	ret = camx_icp_copy_cdm(ctx, patch, offsets, num_offsets, &frame->cdm_program_base);
 	if (ret)
 		return ret;
 
@@ -785,7 +844,8 @@ static int camx_icp_prepare_ipe(struct camx_icp_job_context *ctx)
 	frame->request_id = cpu_to_le32(ctx->job->request_id);
 	frame->user_arg = 0;
 	frame->reserved = 0;
-	memset(frame->frame + 1, 0, sizeof(frame->frame) - sizeof(frame->frame[0]));
+	memset(frame->frame + ctx->job->frames, 0,
+	       (ARRAY_SIZE(frame->frame) - ctx->job->frames) * sizeof(*frame->frame));
 
 	return camx_icp_resize_span(ctx, offsetof(struct camss_icp_ipe_frame, ubwc_stats),
 				     &frame->ubwc_stats, le32_to_cpu(frame->ubwc_stats_size),
@@ -1060,6 +1120,7 @@ int camx_icp_queue_frame(struct camx_icp_device *dev, struct cam_crm_memory *mem
 	const struct camx_cmd_buf *cmd = packet->firmware;
 	struct camx_icp_job_context ctx = { .packet = packet, .memory = mem };
 	struct camx_icp_job *job;
+	const union camss_icp_config *config;
 	size_t size;
 	int ret;
 
@@ -1088,6 +1149,13 @@ int camx_icp_queue_frame(struct camx_icp_device *dev, struct cam_crm_memory *mem
 	ret = camx_icp_read_frame_controls(&ctx, dev->session.engine);
 	if (ret)
 		goto fail;
+	config = job->reconfigure ?: &dev->config;
+	job->frames = job->bps ? 1 : le32_to_cpu(job->frame.ipe.frames);
+	if (!job->frames || job->frames > CAMSS_ICP_MAX_BATCH ||
+	    (!job->bps && job->frames > max_t(u32, le32_to_cpu(config->ipe.max_batch_size), 1))) {
+		ret = -EINVAL;
+		goto fail;
+	}
 	job->shadow = dma_alloc_coherent(job->dma_device, CAMX_ICP_SHADOW_SIZE,
 					 &job->shadow_dma, GFP_KERNEL);
 	if (!job->shadow) {
@@ -1106,7 +1174,7 @@ int camx_icp_queue_frame(struct camx_icp_device *dev, struct cam_crm_memory *mem
 	if (ret)
 		goto fail;
 
-	ret = camx_icp_job_images(&ctx, job->reconfigure ?: &dev->config);
+	ret = camx_icp_job_images(&ctx, config);
 	if (ret)
 		goto fail;
 	if (bitmap_weight(ctx.applied, packet->header.num_patches) != packet->header.num_patches) {
