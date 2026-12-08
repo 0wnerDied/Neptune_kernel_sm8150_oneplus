@@ -16,6 +16,7 @@
 #include <uapi/linux/qcom-cam-req-mgr.h>
 
 #include "../cam-req-mgr-mem.h"
+#include "camss-camx.h"
 #include "camss.h"
 
 #define CAM_CRM_MAX_EVENTS	30
@@ -36,6 +37,7 @@ struct camss_camx {
 	struct media_device media;
 	struct v4l2_device v4l2;
 	struct video_device *video;
+	struct camss_camx_cpas cpas;
 	/* Serialize open, ioctl and detachment of the native DMA device. */
 	struct mutex lock;
 	struct camss_camx_file *owner;
@@ -289,6 +291,10 @@ static int camss_camx_init(struct camss *camss)
 	/* The HAL enumerates entity 1 and opens the reported name in /dev. */
 	video->entity.name = video_device_node_name(video);
 	video->entity.function = MEDIA_ENT_F_OLD_BASE;
+	ret = camss_camx_cpas_register(dev, &camx->v4l2, &camx->cpas);
+	if (ret)
+		goto unregister_video;
+
 	camx->video = video;
 	mutex_lock(&camx->lock);
 	ret = media_device_register(&camx->media);
