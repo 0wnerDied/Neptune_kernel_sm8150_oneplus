@@ -2,6 +2,7 @@
 // Copyright (C) 2018 Western Digital Corporation
 
 #include <linux/err.h>
+#include <linux/of.h>
 #include <linux/string.h>
 #include <linux/bitfield.h>
 #include <linux/unaligned.h>
@@ -289,6 +290,15 @@ static ssize_t auto_hibern8_show(struct device *dev,
 	return sysfs_emit(buf, "%d\n", ufshcd_ahit_to_us(ahit));
 }
 
+static void ufshcd_sysfs_update_ahit(struct ufs_hba *hba, u32 ahit)
+{
+	u32 old_ahit = READ_ONCE(hba->ahit);
+
+	if (!ahit && old_ahit)
+		hba->ahit_before_disable = old_ahit;
+	ufshcd_auto_hibern8_update(hba, ahit);
+}
+
 static ssize_t auto_hibern8_store(struct device *dev,
 				  struct device_attribute *attr,
 				  const char *buf, size_t count)
@@ -312,12 +322,86 @@ static ssize_t auto_hibern8_store(struct device *dev,
 		goto out;
 	}
 
-	ufshcd_auto_hibern8_update(hba, ufshcd_us_to_ahit(timer));
+	ufshcd_sysfs_update_ahit(hba, ufshcd_us_to_ahit(timer));
 
 out:
 	up(&hba->host_sem);
 	return ret ? ret : count;
 }
+
+static ssize_t hibern8_on_idle_enable_show(struct device *dev,
+					  struct device_attribute *attr, char *buf)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	u32 ahit = READ_ONCE(hba->ahit);
+
+	return sysfs_emit(buf, "%d\n", !!FIELD_GET(UFSHCI_AHIBERN8_TIMER_MASK, ahit));
+}
+
+static ssize_t hibern8_on_idle_enable_store(struct device *dev,
+					   struct device_attribute *attr,
+					   const char *buf, size_t count)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	u32 value, ahit;
+	int ret = 0;
+
+	if (kstrtou32(buf, 0, &value))
+		return -EINVAL;
+
+	down(&hba->host_sem);
+	if (!ufshcd_is_user_access_allowed(hba)) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!hba->ufs_device_wlun) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (!!value == ufshcd_is_auto_hibern8_enabled(hba))
+		goto out;
+
+	ret = ufshcd_rpm_resume_and_get(hba);
+	if (ret)
+		goto out;
+
+	ahit = 0;
+	if (value) {
+		ahit = hba->ahit_before_disable;
+		if (!ahit)
+			ahit = ufshcd_us_to_ahit(1000); /* OnePlus stock timeout */
+	}
+	ufshcd_sysfs_update_ahit(hba, ahit);
+	ufshcd_rpm_put_sync(hba);
+
+out:
+	up(&hba->host_sem);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(hibern8_on_idle_enable);
+
+static umode_t ufs_legacy_ahit_is_visible(struct kobject *kobj,
+					 struct attribute *attr, int index)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+
+	if (!of_machine_is_compatible("oneplus,guacamole") ||
+	    !of_device_is_compatible(dev->of_node, "qcom,sm8150-ufshc") ||
+	    !ufshcd_is_auto_hibern8_supported(hba))
+		return 0;
+	return attr->mode;
+}
+
+static struct attribute *ufs_sysfs_legacy_ahit_attrs[] = {
+	&dev_attr_hibern8_on_idle_enable.attr,
+	NULL,
+};
+
+static const struct attribute_group ufs_sysfs_legacy_ahit_group = {
+	.attrs = ufs_sysfs_legacy_ahit_attrs,
+	.is_visible = ufs_legacy_ahit_is_visible,
+};
 
 static ssize_t wb_on_show(struct device *dev, struct device_attribute *attr,
 			  char *buf)
@@ -2052,6 +2136,7 @@ static const struct attribute_group ufs_sysfs_hid_group = {
 
 static const struct attribute_group *ufs_sysfs_groups[] = {
 	&ufs_sysfs_default_group,
+	&ufs_sysfs_legacy_ahit_group,
 	&ufs_sysfs_capabilities_group,
 	&ufs_sysfs_ufshci_group,
 	&ufs_sysfs_monitor_group,
