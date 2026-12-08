@@ -26,7 +26,11 @@ properties:
     maxItems: 1
 
   resets:
-    maxItems: 1
+    items:
+      - description: Cortex-A5 reset
+      - description: BPS reset
+      - description: IPE0 reset
+      - description: IPE1 reset
 
   clocks:
     maxItems: 18
