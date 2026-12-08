@@ -9,7 +9,7 @@ ifeq ($(KERNEL_BUILD), y)
 	# These are provided in external module based builds
 	# Need to explicitly define for Kernel-based builds
 	MODNAME := wlan
-	WLAN_ROOT := drivers/staging/qcacld-3.0
+	WLAN_ROOT := $(srctree)/drivers/staging/qcacld-3.0
 	WLAN_COMMON_ROOT := ../qca-wifi-host-cmn
 	WLAN_COMMON_INC := $(WLAN_ROOT)/$(WLAN_COMMON_ROOT)
 	WLAN_FW_API := $(WLAN_ROOT)/../fw-api/
@@ -58,9 +58,6 @@ UAPI_DIR :=	uapi
 UAPI_INC :=	-I$(WLAN_ROOT)/$(UAPI_DIR)/linux
 
 ############ COMMON ############
-COMMON_DIR :=	core/common
-COMMON_INC :=	-I$(WLAN_ROOT)/$(COMMON_DIR)
-
 ############ HDD ############
 HDD_DIR :=	core/hdd
 HDD_INC_DIR :=	$(HDD_DIR)/inc
@@ -468,24 +465,20 @@ CFG_REL_DIR := $(WLAN_COMMON_ROOT)/cfg
 CFG_DIR := $(WLAN_ROOT)/$(CFG_REL_DIR)
 CFG_INC := \
 	-I$(CFG_DIR)/inc \
-	-I$(CFG_DIR)/dispatcher/inc \
 	-I$(WLAN_ROOT)/components/cfg
 CFG_OBJS := \
 	$(CFG_REL_DIR)/src/cfg.o
 
 ############ DFS ############
 DFS_DIR :=     $(WLAN_COMMON_ROOT)/umac/dfs
-DFS_CORE_INC_DIR := $(DFS_DIR)/core/inc
 DFS_CORE_SRC_DIR := $(DFS_DIR)/core/src
 
 DFS_DISP_INC_DIR := $(DFS_DIR)/dispatcher/inc
 DFS_DISP_SRC_DIR := $(DFS_DIR)/dispatcher/src
 DFS_TARGET_INC_DIR := $(WLAN_COMMON_ROOT)/target_if/dfs/inc
-DFS_CMN_SERVICES_INC_DIR := $(WLAN_COMMON_ROOT)/umac/cmn_services/dfs/inc
 
 DFS_INC :=	-I$(WLAN_ROOT)/$(DFS_DISP_INC_DIR) \
-		-I$(WLAN_ROOT)/$(DFS_TARGET_INC_DIR) \
-		-I$(WLAN_ROOT)/$(DFS_CMN_SERVICES_INC_DIR)
+		-I$(WLAN_ROOT)/$(DFS_TARGET_INC_DIR)
 
 DFS_OBJS :=	$(DFS_CORE_SRC_DIR)/misc/dfs.o \
 		$(DFS_CORE_SRC_DIR)/misc/dfs_cac.o \
@@ -825,8 +818,7 @@ UMAC_GPIO_DISP_DIR := $(WLAN_COMMON_ROOT)/$(UMAC_GPIO_DIR)/dispatcher/src
 UMAC_TARGET_GPIO_INC := -I$(WLAN_COMMON_INC)/target_if/gpio
 
 UMAC_GPIO_INC := -I$(WLAN_COMMON_INC)/$(UMAC_GPIO_DISP_INC_DIR) \
-			-I$(WLAN_COMMON_INC)/$(UMAC_GPIO_CORE_INC_DIR) \
-			-I$(WLAN_COMMON_INC)/$(UMAC_TARGET_GPIO_INC)
+			-I$(WLAN_COMMON_INC)/$(UMAC_GPIO_CORE_INC_DIR)
 ifeq ($(CONFIG_FEATURE_GPIO_CFG),y)
 UMAC_GPIO_OBJS := $(UMAC_GPIO_DISP_DIR)/wlan_gpio_tgt_api.o \
 		$(UMAC_GPIO_DISP_DIR)/wlan_gpio_ucfg_api.o \
@@ -1590,14 +1582,12 @@ INIT_DEINIT_OBJS := $(INIT_DEINIT_OBJ_DIR)/dispatcher_init_deinit.o
 
 ############## REGULATORY ###########
 REGULATORY_DIR := umac/regulatory
-REGULATORY_CORE_INC_DIR := $(REGULATORY_DIR)/core/inc
 REGULATORY_CORE_SRC_DIR := $(REGULATORY_DIR)/core/src
 REG_DISPATCHER_INC_DIR := $(REGULATORY_DIR)/dispatcher/inc
 REG_DISPATCHER_SRC_DIR := $(REGULATORY_DIR)/dispatcher/src
 REG_CORE_OBJ_DIR := $(WLAN_COMMON_ROOT)/$(REGULATORY_CORE_SRC_DIR)
 REG_DISPATCHER_OBJ_DIR := $(WLAN_COMMON_ROOT)/$(REG_DISPATCHER_SRC_DIR)
-REGULATORY_INC := -I$(WLAN_COMMON_INC)/$(REGULATORY_CORE_INC_DIR)
-REGULATORY_INC += -I$(WLAN_COMMON_INC)/$(REG_DISPATCHER_INC_DIR)
+REGULATORY_INC := -I$(WLAN_COMMON_INC)/$(REG_DISPATCHER_INC_DIR)
 REGULATORY_OBJS := $(REG_CORE_OBJ_DIR)/reg_build_chan_list.o \
 		    $(REG_CORE_OBJ_DIR)/reg_callbacks.o \
 		    $(REG_CORE_OBJ_DIR)/reg_db.o \
@@ -2044,13 +2034,10 @@ ifeq ($(CONFIG_CNSS_QCA6750), y)
 TARGET_INC +=	-I$(WLAN_FW_API)/hw/qca6750/v1
 endif
 
-LINUX_INC :=	-Iinclude
-
 INCS :=		$(HDD_INC) \
 		$(SYNC_INC) \
 		$(DSC_INC) \
 		$(EPPING_INC) \
-		$(LINUX_INC) \
 		$(MAC_INC) \
 		$(SAP_INC) \
 		$(SME_INC) \
@@ -2060,7 +2047,6 @@ INCS :=		$(HDD_INC) \
 		$(WBUFF_INC) \
 		$(CDS_INC) \
 		$(CFG_INC) \
-		$(DFS_INC) \
 		$(TARGET_IF_INC) \
 		$(CLD_TARGET_IF_INC) \
 		$(OS_IF_INC) \
@@ -2069,7 +2055,6 @@ INCS :=		$(HDD_INC) \
 
 INCS +=		$(WMA_INC) \
 		$(UAPI_INC) \
-		$(COMMON_INC) \
 		$(WMI_INC) \
 		$(FWLOG_INC) \
 		$(TXRX_INC) \
