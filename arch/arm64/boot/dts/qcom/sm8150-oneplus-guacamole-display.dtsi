@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+/ {
+	aliases {
+		/delete-property/ display0;
+	};
+
+	chosen {
+		/delete-property/ stdout-path;
+	};
+
+	panel_avdd: regulator-panel-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "panel-avdd-1p8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&tlmm 130 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+
+		pinctrl-0 = <&panel_avdd_state>;
+		pinctrl-names = "default";
+	};
+};
+
+&dispcc {
+	status = "okay";
+};
+
+/* The native pipeline owns scanout. Keep the ABL framebuffer reserved. */
+&framebuffer0 {
+	status = "disabled";
+};
+
+&mdss {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	vdda-supply = <&vreg_l3c_1p2>;
+	status = "okay";
+
+	guacamole_panel: panel@0 {
+		compatible = "samsung,oneplus-dsc";
+		reg = <0>;
+
+		vddio-supply = <&vreg_l14a_1p8>;
+		avdd-supply = <&panel_avdd>;
+		reset-gpios = <&tlmm 6 GPIO_ACTIVE_LOW>;
+
+		pinctrl-0 = <&panel_te_state>;
+		pinctrl-names = "default";
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&goodix_fp {
+	panel = <&guacamole_panel>;
+};
+
+&mdss_dsi0_out {
+	data-lanes = <0 1 2 3>;
+	link-frequencies = /bits/ 64 <550000000>;
+	qcom,te-source = "mdp_vsync_p";
+	remote-endpoint = <&panel_in>;
+};
+
+&mdss_dsi0_phy {
+	vdds-supply = <&vreg_l5a_0p875>;
+	status = "okay";
+};
+
+&tlmm {
+	panel_avdd_state: panel-avdd-state {
+		pins = "gpio130";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	panel_te_state: panel-te-state {
+		pins = "gpio8";
+		function = "mdp_vsync";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+};

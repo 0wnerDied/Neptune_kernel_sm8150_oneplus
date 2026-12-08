@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+&ipa {
+	firmware-name = "ipa_fws.elf";
+	status = "okay";
+};
+
+&remoteproc_mpss {
+	status = "okay";
+};
