@@ -1234,6 +1234,8 @@ v4l2_async_nf_parse_fwnode_sensor(struct device *dev,
 		{ "flash-leds", led_props, ARRAY_SIZE(led_props) },
 		{ "mipi-img-flash-leds", },
 		{ "lens-focus", },
+		{ "focus-actuator", },
+		{ "ois-controller", },
 		{ "mipi-img-lens-focus", },
 	};
 	unsigned int i;

@@ -317,7 +317,11 @@ static int v4l2_async_create_ancillary_links(struct v4l2_async_notifier *n,
 					     struct v4l2_subdev *sd)
 {
 #if IS_ENABLED(CONFIG_MEDIA_CONTROLLER)
+	struct media_device *mdev = sd->entity.graph_obj.mdev;
 	struct media_link *link;
+
+	if (!mdev)
+		return 0;
 
 	if (sd->entity.function != MEDIA_ENT_F_LENS &&
 	    sd->entity.function != MEDIA_ENT_F_FLASH)
@@ -330,6 +334,7 @@ static int v4l2_async_create_ancillary_links(struct v4l2_async_notifier *n,
 		return 0;
 	}
 
+	guard(mutex)(&mdev->graph_mutex);
 	link = media_create_ancillary_link(&n->sd->entity, &sd->entity);
 
 	return IS_ERR(link) ? PTR_ERR(link) : 0;
