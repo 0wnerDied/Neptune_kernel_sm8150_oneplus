@@ -229,6 +229,16 @@ int pld_get_dms_mac_addr(struct device *dev, uint8_t *addr)
 	return -EOPNOTSUPP;
 }
 
+int pld_get_oem_wlan_secondary_addr(struct device *dev, const uint8_t *primary,
+				    uint8_t *secondary)
+{
+#ifdef CONFIG_PLD_SNOC_ICNSS
+	if (pld_get_bus_type(dev) == PLD_BUS_TYPE_SNOC)
+		return icnss_get_oem_wlan_secondary_addr(dev, primary, secondary);
+#endif
+	return -EOPNOTSUPP;
+}
+
 /**
  * pld_get_if_dev() - Bus interface/pipe dev of the device
  * @dev: device

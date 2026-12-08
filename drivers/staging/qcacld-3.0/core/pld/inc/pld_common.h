@@ -893,6 +893,8 @@ static inline int pld_nbuf_pre_alloc_free(struct sk_buff *skb)
  */
 enum pld_bus_type pld_get_bus_type(struct device *dev);
 int pld_get_dms_mac_addr(struct device *dev, uint8_t *addr);
+int pld_get_oem_wlan_secondary_addr(struct device *dev, const uint8_t *primary,
+				    uint8_t *secondary);
 
 static inline int pfrm_request_irq(struct device *dev, unsigned int ce_id,
 				   irqreturn_t (*handler)(int, void *),
