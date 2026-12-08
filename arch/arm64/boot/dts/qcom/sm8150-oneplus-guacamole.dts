@@ -221,6 +221,16 @@
 			/* Keep LDO3 off until its input supply is identified. */
 			status = "disabled";
 		};
+
+		vreg_l4f_1p056: ldo4 {
+			regulator-min-microvolt = <1000000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
+			/* Keep LDO4 off until its input supply is identified. */
+			status = "disabled";
+		};
 	};
 };
 
@@ -240,6 +250,15 @@
 				clock-lanes = <7>;
 				data-lanes = <0 1 2 3>;
 				remote-endpoint = <&imx471_ep>;
+			};
+		};
+
+		port@3 {
+			csiphy3_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+				clock-lanes = <7>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&imx481_ep>;
 			};
 		};
 	};
@@ -315,6 +334,43 @@
 				data-lanes = <1 2 3 4>;
 				link-frequencies = /bits/ 64 <200000000>;
 				remote-endpoint = <&csiphy2_ep>;
+			};
+		};
+	};
+};
+
+&cci1_i2c1 {
+	camera@1a {
+		compatible = "oneplus,guacamole-imx481", "sony,imx481";
+		reg = <0x1a>;
+
+		clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clock-rates = <19200000>;
+		power-domains = <&camcc TITAN_TOP_GDSC>;
+
+		vana-supply = <&vreg_bob>;
+		vdig-supply = <&vreg_l4f_1p056>;
+		vio-supply = <&vreg_l1c_1p8>;
+
+		reset-gpios = <&tlmm 23 GPIO_ACTIVE_LOW>;
+		vana-enable-gpios = <&pm8150l_gpios 2 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-0 = <&imx481_mclk>, <&imx481_reset>, <&imx481_vana>;
+		pinctrl-names = "default";
+
+		orientation = <1>;
+		rotation = <270>;
+
+		status = "disabled";
+
+		port {
+			imx481_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+				clock-lanes = <0>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <654075000>;
+				remote-endpoint = <&csiphy3_ep>;
 			};
 		};
 	};
@@ -560,6 +616,14 @@
 		output-low;
 	};
 
+	imx481_vana: imx481-vana-state {
+		pins = "gpio2";
+		function = "normal";
+		power-source = <0>;
+		input-disable;
+		output-low;
+	};
+
 	imx586_pvdd: imx586-pvdd-state {
 		pins = "gpio1";
 		function = "normal";
@@ -737,6 +801,20 @@
 
 	imx471_reset: imx471-reset-state {
 		pins = "gpio12";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	imx481_mclk: imx481-mclk-state {
+		pins = "gpio16";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	imx481_reset: imx481-reset-state {
+		pins = "gpio23";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
