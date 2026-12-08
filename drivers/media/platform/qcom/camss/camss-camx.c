@@ -43,6 +43,12 @@ struct camss_camx_handle {
 	u8 delay;
 };
 
+enum camss_camx_request_mode {
+	CAMX_REQUEST_UNSCHEDULED,
+	CAMX_REQUEST_INDEPENDENT,
+	CAMX_REQUEST_SYNCHRONIZED,
+};
+
 struct camss_camx_request {
 	struct list_head node;
 	struct camx_ife_frame *frame;
@@ -52,19 +58,21 @@ struct camss_camx_request {
 	DECLARE_BITMAP(ready, CAM_CRM_MAX_HANDLES);
 	DECLARE_BITMAP(applied, CAM_CRM_MAX_HANDLES);
 	DECLARE_BITMAP(apply_early, CAM_CRM_MAX_HANDLES);
+	enum camss_camx_request_mode mode;
 	u8 extra_sofs;
-	bool scheduled;
 };
 
 struct camss_camx_link {
 	struct camss_camx_handle handle;
 	struct camss_camx_ife *ife;
+	struct camss_camx_link *peer;
 	struct list_head requests;
 	unsigned int num_requests;
 	unsigned int num_devices;
 	u64 request_floor;
 	DECLARE_BITMAP(timing, CAM_CRM_MAX_HANDLES);
 	u32 sof;
+	u32 paired_sof;
 	u8 delay;
 	bool paused;
 	struct camss_camx_handle *devices[];
@@ -73,6 +81,7 @@ struct camss_camx_link {
 static_assert(sizeof(struct cam_req_mgr_link_info) == 524);
 static_assert(sizeof(struct cam_req_mgr_unlink_info) == 8);
 static_assert(sizeof(struct cam_req_mgr_sched_request) == 24);
+static_assert(sizeof(struct cam_req_mgr_sync_mode) == 28);
 static_assert(sizeof(struct cam_req_mgr_flush_info) == 24);
 static_assert(sizeof(struct cam_req_mgr_link_control) == 24);
 static_assert(sizeof(struct cam_req_mgr_frame_event) == 40);
@@ -155,18 +164,51 @@ static void camss_camx_cancel_timing(struct camss_camx_file *ctx,
 	}
 }
 
+static void camss_camx_remove_request(struct camss_camx_link *link, struct camss_camx_request *req)
+{
+	list_del(&req->node);
+	link->num_requests--;
+	kfree(req);
+}
+
+static void camss_camx_cancel_request(struct camss_camx_file *ctx, struct camss_camx_link *link,
+				     struct camss_camx_request *req)
+{
+	camss_camx_cancel_timing(ctx, link, req->id);
+	camss_camx_ife_discard_request(req->frame);
+	camss_camx_remove_request(link, req);
+}
+
 static void camss_camx_discard_pending(struct camss_camx_file *ctx, struct camss_camx_link *link)
 {
 	struct camss_camx_request *req, *tmp;
 
 	camss_camx_cancel_timing(ctx, link, 0);
 	list_for_each_entry_safe(req, tmp, &link->requests, node) {
-		if (req->frame)
-			camss_camx_ife_discard_request(req->frame);
-		list_del(&req->node);
-		kfree(req);
+		camss_camx_ife_discard_request(req->frame);
+		camss_camx_remove_request(link, req);
 	}
-	link->num_requests = 0;
+}
+
+static void camss_camx_discard_synchronized(struct camss_camx_file *ctx, struct camss_camx_link *link)
+{
+	struct camss_camx_request *req, *tmp;
+
+	list_for_each_entry_safe(req, tmp, &link->requests, node)
+		if (req->mode == CAMX_REQUEST_SYNCHRONIZED)
+			camss_camx_cancel_request(ctx, link, req);
+}
+
+static void camss_camx_unpair(struct camss_camx_file *ctx, struct camss_camx_link *link)
+{
+	struct camss_camx_link *peer = link->peer;
+
+	if (!peer)
+		return;
+	link->peer = NULL;
+	peer->peer = NULL;
+	camss_camx_discard_synchronized(ctx, link);
+	camss_camx_discard_synchronized(ctx, peer);
 }
 
 static void camss_camx_drop_link(struct camss_camx_file *ctx,
@@ -174,6 +216,7 @@ static void camss_camx_drop_link(struct camss_camx_file *ctx,
 {
 	unsigned int i;
 
+	camss_camx_unpair(ctx, link);
 	camss_camx_discard_pending(ctx, link);
 	for (i = 0; i < link->num_devices; i++)
 		link->devices[i]->link = NULL;
@@ -355,6 +398,21 @@ static struct camss_camx_link *camss_camx_device_link(struct camss_camx *camx, s
 }
 
 static struct camss_camx_request *
+camss_camx_find_request(const struct camss_camx_link *link, u64 request_id)
+{
+	struct camss_camx_request *req;
+
+	list_for_each_entry(req, &link->requests, node) {
+		if (req->id == request_id)
+			return req;
+		if (req->id > request_id)
+			break;
+	}
+
+	return NULL;
+}
+
+static struct camss_camx_request *
 camss_camx_get_request(struct camss_camx_link *link, u64 request_id)
 {
 	struct list_head *before = &link->requests;
@@ -404,6 +462,72 @@ static void camss_camx_notify_request_error(struct camss_camx_file *ctx,
 	v4l2_event_queue_fh(&ctx->fh, &event);
 }
 
+static void camss_camx_finish_request(struct camss_camx_file *ctx, struct camss_camx_link *link,
+				     struct camss_camx_request *req, int error)
+{
+	link->request_floor = req->id;
+	if (error) {
+		camss_camx_notify_request_error(ctx, link, req->fault_device ?: link->ife->device,
+					       req->id);
+		camss_camx_cancel_request(ctx, link, req);
+	} else {
+		camss_camx_remove_request(link, req);
+	}
+}
+
+static int camss_camx_arm_status(const struct camss_camx_link *link,
+				const struct camss_camx_request *req)
+{
+	if (req->mode == CAMX_REQUEST_UNSCHEDULED || !req->frame)
+		return -EAGAIN;
+	if (link->delay || req->mode == CAMX_REQUEST_SYNCHRONIZED) {
+		if (!req->capture_sof || req->capture_sof > (u64)link->sof + 1)
+			return -EAGAIN;
+		if (req->capture_sof <= link->sof ||
+		    (req->mode == CAMX_REQUEST_SYNCHRONIZED &&
+		     req->capture_sof <= READ_ONCE(link->ife->sof_sequence)) ||
+		    !bitmap_equal(req->applied, link->timing, CAM_CRM_MAX_HANDLES))
+			return -ETIME;
+	}
+	return req->fault_device ? -ETIME : 0;
+}
+
+static bool camss_camx_arm_pair(struct camss_camx *camx, struct camss_camx_link *link,
+			       struct camss_camx_request *req)
+{
+	struct camss_camx_link *peer = link->peer;
+	struct camss_camx_request *other;
+	int ret, peer_ret;
+
+	if (!peer || peer->paused)
+		return false;
+	if (req->id <= peer->request_floor) {
+		camss_camx_finish_request(camx->owner, link, req, -ETIME);
+		return true;
+	}
+	other = list_first_entry_or_null(&peer->requests, struct camss_camx_request, node);
+	if (!other || other->id != req->id || other->mode != CAMX_REQUEST_SYNCHRONIZED)
+		return false;
+
+	ret = camss_camx_arm_status(link, req);
+	peer_ret = camss_camx_arm_status(peer, other);
+	if (ret == -ETIME || peer_ret == -ETIME) {
+		camss_camx_finish_request(camx->owner, link, req, -ETIME);
+		camss_camx_finish_request(camx->owner, peer, other, -ETIME);
+		return true;
+	}
+	if (ret || peer_ret || !camss_camx_ife_can_arm_request(link->ife) ||
+	    !camss_camx_ife_can_arm_request(peer->ife))
+		return false;
+
+	camss_camx_ife_arm_request(link->ife, req->frame);
+	camss_camx_ife_arm_request(peer->ife, other->frame);
+	camss_camx_finish_request(camx->owner, link, req, 0);
+	camss_camx_finish_request(camx->owner, peer, other, 0);
+
+	return true;
+}
+
 static void camss_camx_arm_link(struct camss_camx *camx, struct camss_camx_link *link)
 {
 	struct camss_camx_request *req, *tmp;
@@ -413,27 +537,20 @@ static void camss_camx_arm_link(struct camss_camx *camx, struct camss_camx_link 
 	list_for_each_entry_safe(req, tmp, &link->requests, node) {
 		int ret;
 
-		if (!req->scheduled || !req->frame)
-			break;
-		if (link->delay && (!req->capture_sof || req->capture_sof > (u64)link->sof + 1))
-			break;
-		if (req->fault_device || (link->delay && (req->capture_sof <= link->sof ||
-		    !bitmap_equal(req->applied, link->timing, CAM_CRM_MAX_HANDLES))))
-			ret = -ETIME;
-		else
-			ret = camss_camx_ife_arm_request(link->ife, req->frame);
+		if (req->mode == CAMX_REQUEST_SYNCHRONIZED) {
+			if (!camss_camx_arm_pair(camx, link, req))
+				break;
+			continue;
+		}
+		ret = camss_camx_arm_status(link, req);
 		if (ret == -EAGAIN)
 			break;
-		if (ret) {
-			camss_camx_notify_request_error(camx->owner, link,
-						       req->fault_device ?: link->ife->device, req->id);
-			camss_camx_cancel_timing(camx->owner, link, req->id);
-			camss_camx_ife_discard_request(req->frame);
+		if (!ret) {
+			if (!camss_camx_ife_can_arm_request(link->ife))
+				break;
+			camss_camx_ife_arm_request(link->ife, req->frame);
 		}
-		link->request_floor = req->id;
-		list_del(&req->node);
-		link->num_requests--;
-		kfree(req);
+		camss_camx_finish_request(camx->owner, link, req, ret);
 	}
 }
 
@@ -449,9 +566,14 @@ void camss_camx_cancel_pending(struct camss_camx *camx, s32 device)
 	struct camss_camx_link *link = camss_camx_device_link(camx, device);
 
 	if (link) {
+		if (link->peer) {
+			camss_camx_discard_synchronized(camx->owner, link->peer);
+			link->peer->paired_sof = link->peer->sof;
+		}
 		camss_camx_discard_pending(camx->owner, link);
 		link->request_floor = 0;
 		link->sof = 0;
+		link->paired_sof = 0;
 	}
 }
 
@@ -505,6 +627,7 @@ static int camss_camx_schedule(struct camss_camx *camx, void __user *arg, u32 si
 	struct cam_req_mgr_sched_request info;
 	struct camss_camx_request *req;
 	struct camss_camx_link *link;
+	enum camss_camx_request_mode mode;
 
 	if (size != sizeof(info))
 		return -EINVAL;
@@ -512,21 +635,35 @@ static int camss_camx_schedule(struct camss_camx *camx, void __user *arg, u32 si
 		return -EFAULT;
 	if (info.req_id <= 0 || info.bubble_enable < 0 || info.bubble_enable > 1)
 		return -EINVAL;
-	if (info.sync_mode)
-		return -EOPNOTSUPP;
+	if (info.sync_mode != CAM_REQ_MGR_SYNC_MODE_NO_SYNC &&
+	    info.sync_mode != CAM_REQ_MGR_SYNC_MODE_SYNC)
+		return -EINVAL;
 	link = camss_camx_find_link(camx->owner, info.session_hdl, info.link_hdl);
 	if (!link)
 		return -ENOENT;
 	if (!link->ife)
 		return -ENOLINK;
 
+	mode = info.sync_mode == CAM_REQ_MGR_SYNC_MODE_SYNC ?
+	       CAMX_REQUEST_SYNCHRONIZED : CAMX_REQUEST_INDEPENDENT;
+	if (mode == CAMX_REQUEST_SYNCHRONIZED && !link->peer)
+		return -ENOLINK;
+	if (link->peer) {
+		const struct camss_camx_request *other;
+
+		if (mode == CAMX_REQUEST_SYNCHRONIZED && (u64)info.req_id <= link->peer->request_floor)
+			return -ESTALE;
+		other = camss_camx_find_request(link->peer, info.req_id);
+		if (other && other->mode != CAMX_REQUEST_UNSCHEDULED && other->mode != mode)
+			return -EINVAL;
+	}
 	req = camss_camx_get_request(link, info.req_id);
 	if (IS_ERR(req))
 		return PTR_ERR(req);
-	if (req->scheduled)
+	if (req->mode != CAMX_REQUEST_UNSCHEDULED)
 		return -EALREADY;
 	/* shortcut: report native fence errors until hardware bubble replay is wired. */
-	req->scheduled = true;
+	req->mode = mode;
 	camss_camx_arm_link(camx, link);
 
 	return 0;
@@ -536,7 +673,7 @@ static int camss_camx_flush(struct camss_camx *camx, void __user *arg, u32 size)
 {
 	struct cam_req_mgr_flush_info info;
 	struct camss_camx_link *link;
-	struct camss_camx_request *req;
+	struct camss_camx_request *req, *other = NULL;
 
 	if (size != sizeof(info))
 		return -EINVAL;
@@ -549,6 +686,8 @@ static int camss_camx_flush(struct camss_camx *camx, void __user *arg, u32 size)
 		return -ENOENT;
 
 	if (info.flush_type == CAM_REQ_MGR_FLUSH_TYPE_ALL) {
+		if (link->peer)
+			camss_camx_discard_synchronized(camx->owner, link->peer);
 		camss_camx_discard_pending(camx->owner, link);
 		if (info.req_id > 0)
 			link->request_floor = max(link->request_floor, (u64)info.req_id);
@@ -558,20 +697,63 @@ static int camss_camx_flush(struct camss_camx *camx, void __user *arg, u32 size)
 		return -EINVAL;
 	if ((u64)info.req_id <= link->request_floor)
 		return -EBUSY;
-	list_for_each_entry(req, &link->requests, node) {
-		if (req->id != info.req_id)
-			continue;
-		camss_camx_cancel_timing(camx->owner, link, req->id);
-		if (req->frame)
-			camss_camx_ife_discard_request(req->frame);
-		list_del(&req->node);
-		link->num_requests--;
-		kfree(req);
+	req = camss_camx_find_request(link, info.req_id);
+	if (link->peer)
+		other = camss_camx_find_request(link->peer, info.req_id);
+	if (other && (other->mode == CAMX_REQUEST_SYNCHRONIZED ||
+		      (req && req->mode == CAMX_REQUEST_SYNCHRONIZED)))
+		camss_camx_cancel_request(camx->owner, link->peer, other);
+	else if (!req)
+		return -ENOENT;
+
+	if (req)
+		camss_camx_cancel_request(camx->owner, link, req);
+	camss_camx_arm_link(camx, link);
+	camss_camx_arm_link(camx, link->peer);
+
+	return 0;
+}
+
+static int camss_camx_sync_config(struct camss_camx *camx, void __user *arg, u32 size)
+{
+	struct cam_req_mgr_sync_mode info;
+	struct camss_camx_link *link, *peer;
+
+	if (size != sizeof(info))
+		return -EINVAL;
+	if (copy_from_user(&info, arg, sizeof(info)))
+		return -EFAULT;
+	/* The legacy ioctl always reads both link handles. */
+	if (info.num_links < 0 || info.num_links > CAM_REQ_MGR_MAX_SYNC_LINKS ||
+	    (info.sync_mode != CAM_REQ_MGR_SYNC_MODE_NO_SYNC &&
+	     info.sync_mode != CAM_REQ_MGR_SYNC_MODE_SYNC) ||
+	    !info.link_hdls[0] || !info.link_hdls[1] ||
+	    info.link_hdls[0] == info.link_hdls[1])
+		return -EINVAL;
+	link = camss_camx_find_link(camx->owner, info.session_hdl, info.link_hdls[0]);
+	peer = camss_camx_find_link(camx->owner, info.session_hdl, info.link_hdls[1]);
+	if (!link || !peer)
+		return -ENOENT;
+	if (!link->ife || !peer->ife)
+		return -ENOLINK;
+
+	if (info.sync_mode == CAM_REQ_MGR_SYNC_MODE_NO_SYNC) {
+		camss_camx_unpair(camx->owner, link);
 		camss_camx_arm_link(camx, link);
+		camss_camx_arm_link(camx, peer);
 		return 0;
 	}
+	if (link->peer == peer)
+		return 0;
+	if (link->peer || peer->peer)
+		return -EBUSY;
 
-	return -ENOENT;
+	link->peer = peer;
+	peer->peer = link;
+	link->paired_sof = link->sof;
+	peer->paired_sof = peer->sof;
+
+	return 0;
 }
 
 static int camss_camx_control_links(struct camss_camx *camx, void __user *arg, u32 size)
@@ -596,24 +778,75 @@ static int camss_camx_control_links(struct camss_camx *camx, void __user *arg, u
 	}
 	for (i = 0; i < info.num_links; i++) {
 		links[i]->paused = info.ops == CAM_REQ_MGR_LINK_DEACTIVATE;
+		if (links[i]->paused)
+			links[i]->paired_sof = links[i]->sof;
 		camss_camx_arm_link(camx, links[i]);
 	}
 
 	return 0;
 }
 
-static void camss_camx_apply_timing(struct camss_camx *camx, struct camss_camx_link *link)
+static bool camss_camx_request_ready(const struct camss_camx_link *link,
+				     const struct camss_camx_request *req)
+{
+	return req->mode != CAMX_REQUEST_UNSCHEDULED && req->frame &&
+	       bitmap_equal(req->ready, link->timing, CAM_CRM_MAX_HANDLES);
+}
+
+static u64 camss_camx_next_sof(const struct camss_camx_link *link)
+{
+	return (u64)link->sof + max_t(u8, link->delay, 1);
+}
+
+static bool camss_camx_assign_pair(struct camss_camx_link *link,
+				  struct camss_camx_request *req, u64 next_sof)
+{
+	struct camss_camx_link *peer = link->peer;
+	u64 peer_sof = camss_camx_next_sof(peer);
+	struct camss_camx_request *other;
+	u64 lead;
+
+	list_for_each_entry(other, &peer->requests, node) {
+		if (other->id == req->id) {
+			if (other->mode != CAMX_REQUEST_SYNCHRONIZED ||
+			    !camss_camx_request_ready(peer, other))
+				return false;
+
+			/* Use the longer pipeline lead from the two observed SOFs. */
+			lead = max(next_sof - link->sof + req->extra_sofs,
+				   peer_sof - peer->sof + other->extra_sofs);
+			req->capture_sof = link->sof + lead;
+			other->capture_sof = peer->sof + lead;
+			return true;
+		}
+		if (other->id > req->id || !other->capture_sof)
+			break;
+		peer_sof = max(peer_sof, other->capture_sof + 1);
+	}
+
+	return false;
+}
+
+static void camss_camx_apply_timing(struct camss_camx *camx, struct camss_camx_link *link,
+				    bool assign_pairs)
 {
 	/* Apply the longest sensor pipeline first and arm IFE one frame ahead. */
-	u64 next_sof = (u64)link->sof + link->delay;
+	u64 next_sof = camss_camx_next_sof(link);
 	struct camss_camx_request *req;
 
 	list_for_each_entry(req, &link->requests, node) {
-		if (!req->scheduled || !req->frame ||
-		    !bitmap_equal(req->ready, link->timing, CAM_CRM_MAX_HANDLES))
+		if (!camss_camx_request_ready(link, req))
 			break;
-		if (!req->capture_sof)
-			req->capture_sof = next_sof + req->extra_sofs;
+		if (!req->capture_sof) {
+			if (req->mode == CAMX_REQUEST_SYNCHRONIZED) {
+				if (!assign_pairs || !camss_camx_assign_pair(link, req, next_sof))
+					break;
+			} else if (link->delay) {
+				req->capture_sof = next_sof + req->extra_sofs;
+			} else {
+				break;
+			}
+		}
 		next_sof = max(next_sof, req->capture_sof + 1);
 		if (req->fault_device || req->capture_sof <= link->sof)
 			continue;
@@ -624,7 +857,8 @@ static void camss_camx_apply_timing(struct camss_camx *camx, struct camss_camx_l
 			unsigned int delay = dev->delay + test_bit(slot, req->apply_early);
 			int ret;
 
-			if (!dev->timing || req->capture_sof != (u64)link->sof + delay)
+			if (!dev->timing || test_bit(slot, req->applied) ||
+			    req->capture_sof != (u64)link->sof + delay)
 				continue;
 			ret = dev->timing->apply(camx, dev->id, req->id);
 			if (ret) {
@@ -634,6 +868,25 @@ static void camss_camx_apply_timing(struct camss_camx *camx, struct camss_camx_l
 			__set_bit(slot, req->applied);
 		}
 	}
+}
+
+static void camss_camx_update_sof(struct camss_camx *camx, struct camss_camx_link *link)
+{
+	struct camss_camx_link *peer = link->peer;
+	bool pair = peer && !peer->paused && peer->ife->state == CAMX_IFE_STREAMING &&
+		    peer->sof != peer->paired_sof && link->sof != link->paired_sof &&
+		    peer->sof == READ_ONCE(peer->ife->sof_sequence);
+
+	camss_camx_apply_timing(camx, link, pair);
+	if (pair) {
+		link->paired_sof = link->sof;
+		peer->paired_sof = peer->sof;
+		camss_camx_apply_timing(camx, peer, true);
+		camss_camx_apply_timing(camx, link, false);
+	}
+	camss_camx_arm_link(camx, link);
+	if (pair)
+		camss_camx_arm_link(camx, peer);
 }
 
 void camss_camx_request_sof(struct camss_camx_ife *ife, const struct camx_ife_sof *sof)
@@ -652,10 +905,10 @@ void camss_camx_request_sof(struct camss_camx_ife *ife, const struct camx_ife_so
 
 	if (!link || link->paused)
 		return;
-	if (link->delay && sof->sequence == READ_ONCE(ife->sof_sequence)) {
+	if (sof->sequence == READ_ONCE(ife->sof_sequence)) {
 		link->sof = sof->sequence;
-		camss_camx_apply_timing(camx, link);
-		camss_camx_arm_link(camx, link);
+		if (link->delay || link->peer)
+			camss_camx_update_sof(camx, link);
 	}
 	msg.session_hdl = link->handle.session;
 	msg.link_hdl = link->handle.id;
@@ -796,6 +1049,8 @@ static long camss_camx_ioctl(struct file *file, unsigned int cmd,
 		ret = camss_camx_schedule(camx, u64_to_user_ptr(ctl.handle), ctl.size);
 	} else if (ctl.op_code == CAM_REQ_MGR_FLUSH_REQ) {
 		ret = camss_camx_flush(camx, u64_to_user_ptr(ctl.handle), ctl.size);
+	} else if (ctl.op_code == CAM_REQ_MGR_SYNC_MODE) {
+		ret = camss_camx_sync_config(camx, u64_to_user_ptr(ctl.handle), ctl.size);
 	} else if (ctl.op_code == CAM_REQ_MGR_LINK_CONTROL) {
 		ret = camss_camx_control_links(camx, u64_to_user_ptr(ctl.handle), ctl.size);
 	} else {

@@ -34,6 +34,7 @@ struct cam_control {
 #define CAM_REQ_MGR_UNLINK		0x10e
 #define CAM_REQ_MGR_SCHED_REQ		0x10f
 #define CAM_REQ_MGR_FLUSH_REQ		0x110
+#define CAM_REQ_MGR_SYNC_MODE		0x111
 #define CAM_REQ_MGR_ALLOC_BUF		0x112
 #define CAM_REQ_MGR_MAP_BUF		0x113
 #define CAM_REQ_MGR_RELEASE_BUF		0x114
@@ -43,6 +44,9 @@ struct cam_control {
 
 #define CAM_REQ_MGR_MAX_DEVICES		128
 #define CAM_REQ_MGR_MAX_CONTROL_LINKS	2
+#define CAM_REQ_MGR_MAX_SYNC_LINKS	2
+#define CAM_REQ_MGR_SYNC_MODE_NO_SYNC	0
+#define CAM_REQ_MGR_SYNC_MODE_SYNC	1
 #define CAM_REQ_MGR_LINK_ACTIVATE	0
 #define CAM_REQ_MGR_LINK_DEACTIVATE	1
 #define CAM_REQ_MGR_FLUSH_TYPE_ALL	0
@@ -139,6 +143,15 @@ struct cam_req_mgr_sched_request {
 	__s32 bubble_enable;
 	__s32 sync_mode;
 	__s64 req_id;
+};
+
+struct cam_req_mgr_sync_mode {
+	__s32 session_hdl;
+	__s32 sync_mode;
+	__s32 num_links;
+	__s32 link_hdls[CAM_REQ_MGR_MAX_SYNC_LINKS];
+	__s32 master_link_hdl;
+	__s32 reserved;
 };
 
 struct cam_req_mgr_flush_info {
