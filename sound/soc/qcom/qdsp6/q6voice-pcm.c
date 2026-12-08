@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6voice.h>
+#include <linux/device.h>
+#include <linux/of.h>
+#include <sound/pcm_params.h>
+#include <sound/soc.h>
+
+#include "q6afe.h"
+#include "q6voice.h"
+
+#define VOICE1 "VoiceMMode1"
+#define VOICE2 "VoiceMMode2"
+#define VOICE_BOTH_STREAMS (BIT(SNDRV_PCM_STREAM_PLAYBACK) | BIT(SNDRV_PCM_STREAM_CAPTURE))
+
+static DEFINE_MUTEX(q6voice_pcm_lock); /* Protects duplex prepare and standby state. */
+static unsigned int q6voice_prepared[Q6VOICE_MODES];
+static unsigned int q6voice_paused[Q6VOICE_MODES];
+static bool q6voice_external_ec;
+static const struct snd_soc_component_driver q6voice_component;
+
+static enum q6voice_mode q6voice_pcm_mode(struct snd_soc_pcm_runtime *rtd)
+{
+	return snd_soc_rtd_to_cpu(rtd, 0)->id == Q6VOICE_PCM_MMODE1 ?
+		Q6VOICE_MMODE1 : Q6VOICE_MMODE2;
+}
+
+bool q6voice_is_backend(struct snd_soc_pcm_runtime *be, int stream)
+{
+	struct snd_soc_dpcm *dpcm;
+
+	snd_soc_dpcm_mutex_assert_held(be);
+	for_each_dpcm_fe(be, stream, dpcm)
+		if (snd_soc_rtd_to_cpu(dpcm->fe, 0)->component->driver == &q6voice_component)
+			return true;
+	return false;
+}
+EXPORT_SYMBOL_GPL(q6voice_is_backend);
+
+static const struct snd_pcm_hardware q6voice_hardware = {
+	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000,
+	.rate_min = 8000,
+	.rate_max = 16000,
+	.channels_min = 1,
+	.channels_max = 1,
+	.buffer_bytes_max = 8192,
+	.period_bytes_min = 2048,
+	.period_bytes_max = 4096,
+	.periods_min = 2,
+	.periods_max = 4,
+};
+
+static int q6voice_pcm_open(struct snd_soc_component *component,
+			    struct snd_pcm_substream *substream)
+{
+	snd_soc_set_runtime_hwparams(substream, &q6voice_hardware);
+	return 0;
+}
+
+static int q6voice_pcm_new(struct snd_soc_component *component,
+			    struct snd_soc_pcm_runtime *rtd)
+{
+	int stream;
+
+	for (stream = 0; stream <= SNDRV_PCM_STREAM_LAST; stream++) {
+		rtd->pcm->streams[stream].substream->hw_no_buffer = 1;
+		rtd->dai_link->trigger[stream] = SND_SOC_DPCM_TRIGGER_POST;
+	}
+	rtd->dai_link->ignore_pmdown_time = 1;
+	return 0;
+}
+
+static int q6voice_pcm_endpoint(struct snd_soc_pcm_runtime *fe, int stream,
+				 struct q6voice_endpoint *endpoint)
+{
+	struct snd_soc_dpcm *dpcm;
+	int port;
+
+	snd_soc_dpcm_mutex_assert_held(fe);
+	for_each_dpcm_be(fe, stream, dpcm) {
+		struct snd_soc_pcm_runtime *be = dpcm->be;
+		const struct snd_pcm_hw_params *params = &be->dpcm[stream].hw_params;
+
+		if (endpoint->rate)
+			return -EBUSY;
+		port = q6afe_get_port_id(snd_soc_rtd_to_cpu(be, 0)->id);
+		if (port < 0)
+			return port;
+
+		*endpoint = (struct q6voice_endpoint) {
+			.port = port,
+			.channels = params_channels(params),
+			.bits = params_width(params),
+			.rate = params_rate(params),
+		};
+	}
+	return endpoint->rate ? 0 : -ENOLINK;
+}
+
+static int q6voice_pcm_start(struct snd_soc_pcm_runtime *fe, enum q6voice_mode mode)
+{
+	struct q6voice_route route = {};
+	int ret;
+
+	ret = q6voice_pcm_endpoint(fe, SNDRV_PCM_STREAM_PLAYBACK, &route.rx);
+	if (ret)
+		return ret;
+	ret = q6voice_pcm_endpoint(fe, SNDRV_PCM_STREAM_CAPTURE, &route.tx);
+	if (ret)
+		return ret;
+
+	route.external_ec = q6voice_external_ec &&
+			    route.rx.port == q6afe_get_port_id(QUATERNARY_MI2S_RX);
+	return q6voice_start(mode, &route);
+}
+
+static int q6voice_pcm_prepare(struct snd_soc_component *component,
+				struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *fe = snd_soc_substream_to_rtd(substream);
+	enum q6voice_mode mode = q6voice_pcm_mode(fe);
+	unsigned int stream = BIT(substream->stream);
+	int ret;
+
+	guard(mutex)(&q6voice_pcm_lock);
+	if ((q6voice_prepared[mode] | stream) == VOICE_BOTH_STREAMS) {
+		ret = q6voice_pcm_start(fe, mode);
+		if (ret)
+			return ret;
+	}
+	q6voice_prepared[mode] |= stream;
+	return 0;
+}
+
+static int q6voice_pcm_hw_free(struct snd_soc_component *component,
+				struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	enum q6voice_mode mode = q6voice_pcm_mode(rtd);
+
+	guard(mutex)(&q6voice_pcm_lock);
+	q6voice_prepared[mode] &= ~BIT(substream->stream);
+	q6voice_paused[mode] &= ~BIT(substream->stream);
+	return q6voice_stop(mode);
+}
+
+static int q6voice_pcm_trigger(struct snd_soc_component *component,
+				struct snd_pcm_substream *substream, int cmd)
+{
+	enum q6voice_mode mode = q6voice_pcm_mode(snd_soc_substream_to_rtd(substream));
+	unsigned int stream = BIT(substream->stream);
+	unsigned int paused;
+	int ret = 0;
+
+	guard(mutex)(&q6voice_pcm_lock);
+	paused = q6voice_paused[mode];
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_STOP:
+		return 0;
+	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+		if (!paused)
+			ret = q6voice_standby(mode, true);
+		if (!ret)
+			q6voice_paused[mode] |= stream;
+		return ret;
+	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+	case SNDRV_PCM_TRIGGER_RESUME:
+		if (paused == stream)
+			ret = q6voice_standby(mode, false);
+		if (!ret)
+			q6voice_paused[mode] &= ~stream;
+		return ret;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int q6voice_control_info(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	info->count = 3;
+	info->value.integer.min = -1;
+	info->value.integer.max = U32_MAX;
+	return 0;
+}
+
+static int q6voice_control_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *value)
+{
+	return q6voice_get_control(kcontrol->private_value, value->value.integer.value);
+}
+
+static int q6voice_control_put(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *value)
+{
+	enum q6voice_control control = kcontrol->private_value;
+	const long *args = value->value.integer.value;
+
+	if (args[0] < 0 || args[0] > (control == Q6VOICE_RX_GAIN ? U16_MAX : 1) ||
+	    args[1] < -1 || args[1] > U32_MAX || args[2] < 0 || args[2] > Q6VOICE_MAX_RAMP_MS)
+		return -EINVAL;
+	return q6voice_set_control(control, args[1], args[0], args[2]);
+}
+
+static int q6voice_version_info(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_BYTES;
+	info->count = Q6VOICE_VERSION_SIZE;
+	return 0;
+}
+
+static int q6voice_version_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *value)
+{
+	return q6voice_get_version(value->value.bytes.data);
+}
+
+static int q6voice_tty_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *value)
+{
+	const struct soc_enum *e = (const void *)kcontrol->private_value;
+
+	value->value.enumerated.item[0] = snd_soc_enum_val_to_item(e, q6voice_get_tty());
+	return 0;
+}
+
+static int q6voice_tty_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *value)
+{
+	const struct soc_enum *e = (const void *)kcontrol->private_value;
+	unsigned int item = value->value.enumerated.item[0];
+
+	if (item >= e->items)
+		return -EINVAL;
+	return q6voice_set_tty(snd_soc_enum_item_to_val(e, item));
+}
+
+static int q6voice_ec_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *value)
+{
+	guard(mutex)(&q6voice_pcm_lock);
+	value->value.enumerated.item[0] = q6voice_external_ec;
+	return 0;
+}
+
+static int q6voice_ec_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *value)
+{
+	unsigned int item = value->value.enumerated.item[0];
+	bool changed;
+
+	if (item > 1)
+		return -EINVAL;
+	guard(mutex)(&q6voice_pcm_lock);
+	changed = q6voice_external_ec != item;
+	q6voice_external_ec = item;
+	return changed;
+}
+
+static const char * const q6voice_tty_modes[] = { "OFF", "HCO", "VCO", "FULL" };
+static const char * const q6voice_ec_sources[] = { "NONE", "QUAT_MI2S_RX" };
+
+static SOC_ENUM_SINGLE_EXT_DECL(q6voice_tty_enum, q6voice_tty_modes);
+static SOC_ENUM_SINGLE_EXT_DECL(q6voice_ec_enum, q6voice_ec_sources);
+
+#define Q6VOICE_CONTROL(xname, id) \
+	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = xname, \
+	  .info = q6voice_control_info, .get = q6voice_control_get, .put = q6voice_control_put, \
+	  .private_value = id }
+
+static const struct snd_kcontrol_new q6voice_controls[] = {
+	Q6VOICE_CONTROL("Voice Tx Mute", Q6VOICE_TX_MUTE),
+	Q6VOICE_CONTROL("Voice Rx Device Mute", Q6VOICE_RX_DEVICE_MUTE),
+	Q6VOICE_CONTROL("Voice Tx Device Mute", Q6VOICE_TX_DEVICE_MUTE),
+	Q6VOICE_CONTROL("Voice Rx Gain", Q6VOICE_RX_GAIN),
+	SOC_ENUM_EXT("TTY Mode", q6voice_tty_enum, q6voice_tty_get, q6voice_tty_put),
+	SOC_ENUM_EXT("VOC_EXT_EC MUX", q6voice_ec_enum, q6voice_ec_get, q6voice_ec_put),
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.access = SNDRV_CTL_ELEM_ACCESS_READ,
+		.name = "CVD Version",
+		.info = q6voice_version_info,
+		.get = q6voice_version_get,
+	},
+};
+
+#define Q6VOICE_RX_CONTROLS { \
+	SOC_DAPM_SINGLE_VIRT(VOICE1, 1), \
+	SOC_DAPM_SINGLE_VIRT(VOICE2, 1), \
+}
+
+static const struct snd_kcontrol_new q6voice_quat_rx[] = Q6VOICE_RX_CONTROLS;
+static const struct snd_kcontrol_new q6voice_slim0_rx[] = Q6VOICE_RX_CONTROLS;
+static const struct snd_kcontrol_new q6voice_slim6_rx[] = Q6VOICE_RX_CONTROLS;
+
+static const struct snd_kcontrol_new q6voice1_tx_mixer[] = {
+	SOC_DAPM_SINGLE_VIRT("SLIM_0_TX_MMode1", 1),
+	SOC_DAPM_SINGLE_VIRT("SLIM_1_TX_MMode1", 1),
+};
+
+static const struct snd_kcontrol_new q6voice2_tx_mixer[] = {
+	SOC_DAPM_SINGLE_VIRT("SLIM_0_TX_MMode2", 1),
+	SOC_DAPM_SINGLE_VIRT("SLIM_1_TX_MMode2", 1),
+};
+
+#define Q6VOICE_MIXER(name, controls) \
+	SND_SOC_DAPM_MIXER(name, SND_SOC_NOPM, 0, 0, controls, ARRAY_SIZE(controls))
+
+static const struct snd_soc_dapm_widget q6voice_widgets[] = {
+	Q6VOICE_MIXER("QUAT_MI2S_RX_Voice Mixer", q6voice_quat_rx),
+	Q6VOICE_MIXER("SLIM_0_RX_Voice Mixer", q6voice_slim0_rx),
+	Q6VOICE_MIXER("SLIM_6_RX_Voice Mixer", q6voice_slim6_rx),
+	Q6VOICE_MIXER(VOICE1 "_Tx Mixer", q6voice1_tx_mixer),
+	Q6VOICE_MIXER(VOICE2 "_Tx Mixer", q6voice2_tx_mixer),
+};
+
+static const struct snd_soc_dapm_route q6voice_routes[] = {
+	{ "QUAT_MI2S_RX_Voice Mixer", VOICE1, VOICE1 " Playback" },
+	{ "QUAT_MI2S_RX_Voice Mixer", VOICE2, VOICE2 " Playback" },
+	{ "QUAT_MI2S_RX", NULL, "QUAT_MI2S_RX_Voice Mixer" },
+	{ "SLIM_0_RX_Voice Mixer", VOICE1, VOICE1 " Playback" },
+	{ "SLIM_0_RX_Voice Mixer", VOICE2, VOICE2 " Playback" },
+	{ "SLIMBUS_0_RX", NULL, "SLIM_0_RX_Voice Mixer" },
+	{ "SLIM_6_RX_Voice Mixer", VOICE1, VOICE1 " Playback" },
+	{ "SLIM_6_RX_Voice Mixer", VOICE2, VOICE2 " Playback" },
+	{ "SLIMBUS_6_RX", NULL, "SLIM_6_RX_Voice Mixer" },
+	{ VOICE1 "_Tx Mixer", "SLIM_0_TX_MMode1", "SLIMBUS_0_TX" },
+	{ VOICE1 "_Tx Mixer", "SLIM_1_TX_MMode1", "SLIMBUS_1_TX" },
+	{ VOICE1 " Capture", NULL, VOICE1 "_Tx Mixer" },
+	{ VOICE2 "_Tx Mixer", "SLIM_0_TX_MMode2", "SLIMBUS_0_TX" },
+	{ VOICE2 "_Tx Mixer", "SLIM_1_TX_MMode2", "SLIMBUS_1_TX" },
+	{ VOICE2 " Capture", NULL, VOICE2 "_Tx Mixer" },
+};
+
+static int q6voice_xlate_dai_name(struct snd_soc_component *component,
+				  const struct of_phandle_args *args, const char **name)
+{
+	struct snd_soc_dai *dai;
+
+	if (args->args_count != 1)
+		return -EINVAL;
+	for_each_component_dais(component, dai) {
+		if (dai->id != args->args[0])
+			continue;
+		*name = snd_soc_dai_name_get(dai);
+		return 0;
+	}
+	return -EINVAL;
+}
+
+static void q6voice_pcm_remove(struct snd_soc_component *component)
+{
+	guard(mutex)(&q6voice_pcm_lock);
+	memset(q6voice_prepared, 0, sizeof(q6voice_prepared));
+	memset(q6voice_paused, 0, sizeof(q6voice_paused));
+	q6voice_external_ec = false;
+}
+
+static const struct snd_soc_component_driver q6voice_component = {
+	.name = "q6voice-pcm",
+	.probe_order = SND_SOC_COMP_ORDER_LATE,
+	.remove = q6voice_pcm_remove,
+	.controls = q6voice_controls,
+	.num_controls = ARRAY_SIZE(q6voice_controls),
+	.dapm_widgets = q6voice_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(q6voice_widgets),
+	.dapm_routes = q6voice_routes,
+	.num_dapm_routes = ARRAY_SIZE(q6voice_routes),
+	.of_xlate_dai_name = q6voice_xlate_dai_name,
+	.use_dai_pcm_id = 1,
+	.pcm_new = q6voice_pcm_new,
+	.open = q6voice_pcm_open,
+	.prepare = q6voice_pcm_prepare,
+	.hw_free = q6voice_pcm_hw_free,
+	.trigger = q6voice_pcm_trigger,
+};
+
+#define Q6VOICE_STREAM(name) { \
+	.stream_name = name, \
+	.channels_min = 1, \
+	.channels_max = 1, \
+	.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000, \
+	.formats = SNDRV_PCM_FMTBIT_S16_LE, \
+}
+
+static struct snd_soc_dai_driver q6voice_dais[] = {
+	{
+		.name = VOICE1,
+		.id = Q6VOICE_PCM_MMODE1,
+		.playback = Q6VOICE_STREAM(VOICE1 " Playback"),
+		.capture = Q6VOICE_STREAM(VOICE1 " Capture"),
+	},
+	{
+		.name = VOICE2,
+		.id = Q6VOICE_PCM_MMODE2,
+		.playback = Q6VOICE_STREAM(VOICE2 " Playback"),
+		.capture = Q6VOICE_STREAM(VOICE2 " Capture"),
+	},
+};
+
+int q6voice_pcm_register(struct device *dev)
+{
+	return devm_snd_soc_register_component(dev, &q6voice_component,
+					       q6voice_dais, ARRAY_SIZE(q6voice_dais));
+}
