@@ -1391,7 +1391,7 @@ static char *dbglog_get_msg(uint32_t moduleid, uint32_t debugid)
 	return unknown_str;
 }
 
-static
+static __printf(3, 4)
 void dbglog_printf(uint32_t timestamp, uint16_t vap_id, const char *fmt, ...)
 {
 	char buf[128];
@@ -1413,7 +1413,7 @@ void dbglog_printf(uint32_t timestamp, uint16_t vap_id, const char *fmt, ...)
 	AR_DEBUG_PRINTF(ATH_DEBUG_INFO, ("%s\n", buf));
 }
 
-static void
+static __printf(3, 4) void
 dbglog_printf_no_line_break(uint32_t timestamp,
 			    uint16_t vap_id, const char *fmt, ...)
 {
@@ -2489,7 +2489,7 @@ dbglog_ibss_powersave_print_handler(uint32_t mod_id,
 	case IBSS_PS_DBGID_VDEV_CREATE:
 		if (numargs == 1) {
 			dbglog_printf(timestamp, vap_id,
-				      "IBSS PS: vdev alloc failed", args[0]);
+				      "IBSS PS: vdev alloc failed");
 		} else if (numargs == 0) {
 			dbglog_printf(timestamp, vap_id,
 				      "IBSS PS: vdev created");
@@ -2603,8 +2603,7 @@ dbglog_ibss_powersave_print_handler(uint32_t mod_id,
 				      "IBSS PS: Send ATIM to peer:%d", args[1]);
 		} else if (numargs == 1) {
 			dbglog_printf(timestamp, vap_id,
-				      "IBSS PS: no peers to send UC ATIM",
-				      args[1]);
+				      "IBSS PS: no peers to send UC ATIM");
 		}
 		break;
 
@@ -2843,10 +2842,12 @@ A_BOOL dbglog_ani_print_handler(uint32_t mod_id,
 			      args[0], args[1], args[2], args[3]);
 		break;
 	case ANI_DBGID_CONTROL:
-		dbglog_printf(timestamp, vap_id,
-			      "ANI CONTROL ofdmlevel %d ccklevel %d\n",
-			      args[0]);
+		if (numargs != 2)
+			return false;
 
+		dbglog_printf(timestamp, vap_id,
+			      "ANI CONTROL ofdmlevel %d ccklevel %d",
+			      args[0], args[1]);
 		break;
 	case ANI_DBGID_OFDM_PARAMS:
 		dbglog_printf(timestamp, vap_id,
@@ -4288,18 +4289,22 @@ int cnss_diag_deactivate_service(void)
  */
 static int cnss_diag_msg_callback(struct sk_buff *skb)
 {
-	struct nlmsghdr *nlh;
-	uint8_t *msg;
+	struct nlmsghdr *nlh = nlmsg_hdr(skb);
+	struct dbglog_slot *slot;
+	int len;
 
-	nlh = (struct nlmsghdr *)skb->data;
-	if (!nlh) {
-		AR_DEBUG_PRINTF(ATH_DEBUG_ERR,
-				("%s: Netlink header null\n", __func__));
-		return A_ERROR;
-	}
+	if (!nlmsg_ok(nlh, skb->len))
+		return -EINVAL;
 
-	msg = NLMSG_DATA(nlh);
-	cnss_diag_handle_crash_inject((struct dbglog_slot *)msg);
+	len = nlmsg_len(nlh);
+	if (len < sizeof(*slot))
+		return -EINVAL;
+
+	slot = nlmsg_data(nlh);
+	if (slot->length != len - sizeof(*slot))
+		return -EINVAL;
+
+	cnss_diag_handle_crash_inject(slot);
 
 	return 0;
 }

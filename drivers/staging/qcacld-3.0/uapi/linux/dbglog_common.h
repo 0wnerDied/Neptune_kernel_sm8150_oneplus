@@ -19,6 +19,8 @@
 #ifndef _DBGLOG_COMMON_H_
 #define _DBGLOG_COMMON_H_
 
+#include <linux/types.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -101,7 +103,7 @@ struct dbglog_slot {
 	unsigned int length;
 	unsigned int dropped;
 	/* max ATH6KL_FWLOG_PAYLOAD_SIZE bytes */
-	uint8_t payload[0];
+	__u8 payload[];
 } __packed;
 
 typedef struct event_report_s {
