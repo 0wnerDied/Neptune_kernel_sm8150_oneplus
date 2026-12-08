@@ -946,6 +946,15 @@ int venus_helper_set_profile_level(struct venus_inst *inst, u32 profile, u32 lev
 	struct hfi_profile_level pl;
 
 	hfi_id_profile_level(inst->hfi_codec, profile, level, &pl);
+	if (inst->core->msm_vidc && inst->hfi_codec == HFI_VIDEO_CODEC_HEVC) {
+		u32 tier_level = inst->controls.enc.msm_hevc_tier_level;
+		u32 tier = tier_level & 1 ? HFI_HEVC_TIER_HIGH0 : HFI_HEVC_TIER_MAIN;
+
+		if (tier_level == VIDC_MSM_HEVC_LEVEL_UNKNOWN)
+			pl.level = 0;
+		else
+			pl.level |= tier << 28;
+	}
 
 	return hfi_session_set_property(inst, ptype, &pl);
 }

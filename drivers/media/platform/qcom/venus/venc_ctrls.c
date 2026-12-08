@@ -9,6 +9,7 @@
 #include "core.h"
 #include "venc.h"
 #include "helpers.h"
+#include "msm_vidc.h"
 
 #define BITRATE_MIN		32000
 #define BITRATE_MAX		160000000
@@ -21,6 +22,46 @@
 #define AT_SLICE_BOUNDARY	\
 	V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_DISABLED_AT_SLICE_BOUNDARY
 #define MAX_LTR_FRAME_COUNT 4
+
+static const char * const msm_rate_control_menu[] = {
+	"VBR CFR", "CBR CFR", "MBR CFR", "RC OFF", "CBR VFR", "MBR VFR", "CQ", NULL,
+};
+
+static const u32 msm_rate_control_hfi[] = {
+	HFI_RATE_CONTROL_VBR_CFR,
+	HFI_RATE_CONTROL_CBR_CFR,
+	HFI_RATE_CONTROL_MBR_CFR,
+	HFI_RATE_CONTROL_OFF,
+	HFI_RATE_CONTROL_CBR_VFR,
+	HFI_RATE_CONTROL_MBR_VFR,
+	HFI_RATE_CONTROL_CQ,
+};
+
+static const char * const msm_nal_menu[] = {
+	"NAL Format Start Codes", "NAL Format One NAL Per Buffer",
+	"NAL Format One Byte Length", "NAL Format Two Byte Length",
+	"NAL Format Four Byte Length", NULL,
+};
+
+static const char * const msm_hevc_profile_menu[] = {
+	"Main", "Main10", "Main Still Pic", NULL,
+};
+
+static const char * const msm_hevc_level_menu[] = {
+	"Main Tier Level 1", "Main Tier Level 2",
+	"Main Tier Level 2.1", "Main Tier Level 3",
+	"Main Tier Level 3.1", "Main Tier Level 4",
+	"Main Tier Level 4.1", "Main Tier Level 5",
+	"Main Tier Level 5.1", "Main Tier Level 5.2",
+	"Main Tier Level 6", "Main Tier Level 6.1", "Main Tier Level 6.2",
+	"High Tier Level 1", "High Tier Level 2",
+	"High Tier Level 2.1", "High Tier Level 3",
+	"High Tier Level 3.1", "High Tier Level 4",
+	"High Tier Level 4.1", "High Tier Level 5",
+	"High Tier Level 5.1", "High Tier Level 5.2",
+	"High Tier Level 6", "High Tier Level 6.1", "High Tier Level 6.2",
+	"Level unknown", NULL,
+};
 
 static int venc_calc_bpframes(u32 gop_size, u32 conseq_b, u32 *bf, u32 *pf)
 {
@@ -97,7 +138,18 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 
 	switch (ctrl->id) {
 	case V4L2_CID_MPEG_VIDEO_BITRATE_MODE:
-		ctr->bitrate_mode = ctrl->val;
+		if (inst->core->msm_vidc) {
+			ctr->msm_rate_control = msm_rate_control_hfi[ctrl->val];
+			if (ctr->msm_rate_control == HFI_RATE_CONTROL_CBR_CFR ||
+			    ctr->msm_rate_control == HFI_RATE_CONTROL_CBR_VFR)
+				ctr->bitrate_mode = V4L2_MPEG_VIDEO_BITRATE_MODE_CBR;
+			else if (ctr->msm_rate_control == HFI_RATE_CONTROL_CQ)
+				ctr->bitrate_mode = V4L2_MPEG_VIDEO_BITRATE_MODE_CQ;
+			else
+				ctr->bitrate_mode = V4L2_MPEG_VIDEO_BITRATE_MODE_VBR;
+		} else {
+			ctr->bitrate_mode = ctrl->val;
+		}
 		break;
 	case V4L2_CID_MPEG_VIDEO_BITRATE:
 		ctr->bitrate = ctrl->val;
@@ -120,6 +172,14 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_HEVC_PROFILE:
 		ctr->profile.hevc = ctrl->val;
 		break;
+	case VIDC_MSM_CID_HEVC_PROFILE:
+		if (ctrl->val == 1)
+			ctr->profile.hevc = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10;
+		else if (ctrl->val == 2)
+			ctr->profile.hevc = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE;
+		else
+			ctr->profile.hevc = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN;
+		break;
 	case V4L2_CID_MPEG_VIDEO_VP8_PROFILE:
 		ctr->profile.vp8 = ctrl->val;
 		break;
@@ -131,6 +191,10 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case V4L2_CID_MPEG_VIDEO_HEVC_LEVEL:
 		ctr->level.hevc = ctrl->val;
+		break;
+	case VIDC_MSM_CID_HEVC_TIER_LEVEL:
+		ctr->msm_hevc_tier_level = ctrl->val;
+		ctr->level.hevc = min(ctrl->val / 2, V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2);
 		break;
 	case V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP:
 		ctr->h264_i_qp = ctrl->val;
@@ -258,6 +322,36 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 
 		ctr->num_b_frames = bframes;
 		break;
+	case VIDC_MSM_CID_IDR_PERIOD:
+	case VIDC_MSM_CID_P_FRAMES:
+	case VIDC_MSM_CID_B_FRAMES: {
+		struct hfi_intra_period intra;
+		struct hfi_idr_period idr;
+		void *data;
+
+		mutex_lock(&inst->lock);
+		if (ctrl->id == VIDC_MSM_CID_IDR_PERIOD) {
+			ctr->msm_idr_period = ctrl->val;
+			idr.idr_period = ctrl->val;
+			ptype = HFI_PROPERTY_CONFIG_VENC_IDR_PERIOD;
+			data = &idr;
+		} else {
+			if (ctrl->id == VIDC_MSM_CID_P_FRAMES)
+				ctr->num_p_frames = ctrl->val;
+			else
+				ctr->num_b_frames = ctrl->val;
+			intra.pframes = ctr->num_p_frames;
+			intra.bframes = ctr->num_b_frames;
+			ptype = HFI_PROPERTY_CONFIG_VENC_INTRA_PERIOD;
+			data = &intra;
+		}
+		ret = 0;
+		if (inst->state == INST_START)
+			ret = hfi_session_set_property(inst, ptype, data);
+		mutex_unlock(&inst->lock);
+		return ret;
+	}
+	case VIDC_MSM_CID_REQUEST_IFRAME:
 	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
 		mutex_lock(&inst->lock);
 		if (inst->streamon_out && inst->streamon_cap) {
@@ -283,9 +377,23 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_BASELAYER_PRIORITY_ID:
 		ctr->base_priority_id = ctrl->val;
 		break;
+	case VIDC_MSM_CID_AUD:
 	case V4L2_CID_MPEG_VIDEO_AU_DELIMITER:
 		ctr->aud_enable = ctrl->val;
 		break;
+	case VIDC_MSM_CID_NAL_FORMAT:
+		ctr->msm_nal_format = BIT(ctrl->val);
+		break;
+	case VIDC_MSM_CID_VUI_TIMING:
+		ctr->msm_vui_timing = ctrl->val;
+		break;
+	case VIDC_MSM_CID_BITRATE_SAVINGS:
+		ctr->msm_bitrate_savings = ctrl->val;
+		break;
+	case VIDC_MSM_CID_PRIORITY:
+	case VIDC_MSM_CID_OPERATING_RATE:
+	case VIDC_MSM_CID_LOW_LATENCY:
+		return venus_msm_session_control(inst, ctrl->id, ctrl->val);
 	case V4L2_CID_MPEG_VIDEO_LTR_COUNT:
 		ctr->ltr_count = ctrl->val;
 		break;
@@ -415,6 +523,14 @@ static int venc_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 		if (!ret)
 			ctrl->val = hfi_bufreq_get_count_min(&bufreq, ver);
 		break;
+	case V4L2_CID_MIN_BUFFERS_FOR_CAPTURE:
+		ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &bufreq);
+		if (!ret)
+			ctrl->val = hfi_bufreq_get_count_min(&bufreq, ver);
+		break;
+	case VIDC_MSM_CID_NAL_FORMAT:
+		ctrl->val = HFI_NAL_FORMAT_STARTCODES | HFI_NAL_FORMAT_FOUR_BYTE_LENGTH;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -426,6 +542,58 @@ static const struct v4l2_ctrl_ops venc_ctrl_ops = {
 	.s_ctrl = venc_op_s_ctrl,
 	.g_volatile_ctrl = venc_op_g_volatile_ctrl,
 };
+
+static void venc_msm_ctrl_init(struct venus_inst *inst)
+{
+	static const struct v4l2_ctrl_config controls[] = {
+		{ .id = V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+		  .name = "Video Framerate and Bitrate Control", .type = V4L2_CTRL_TYPE_MENU,
+		  .max = 6, .def = 3, .qmenu = msm_rate_control_menu },
+		{ .id = VIDC_MSM_CID_NAL_FORMAT, .name = "NAL Format",
+		  .type = V4L2_CTRL_TYPE_MENU, .max = 4, .qmenu = msm_nal_menu,
+		  .menu_skip_mask = BIT(1) | BIT(2) | BIT(3),
+		  .flags = V4L2_CTRL_FLAG_VOLATILE },
+		VIDC_MSM_CTRL(VIDC_MSM_CID_IDR_PERIOD, "IDR Period",
+			      V4L2_CTRL_TYPE_INTEGER, 1, INT_MAX, 15),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_P_FRAMES, "Intra Period for P frames",
+			      V4L2_CTRL_TYPE_INTEGER, 0, INT_MAX, 29),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_B_FRAMES, "Intra Period for B frames",
+			      V4L2_CTRL_TYPE_INTEGER, 0, INT_MAX, 0),
+		{ .id = VIDC_MSM_CID_REQUEST_IFRAME, .name = "Request I Frame",
+		  .type = V4L2_CTRL_TYPE_BUTTON },
+		VIDC_MSM_CTRL(VIDC_MSM_CID_AUD, "AU Delimiter",
+			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 0),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_VUI_TIMING, "H264 VUI Timing Info",
+			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 0),
+		{ .id = VIDC_MSM_CID_HEVC_PROFILE, .name = "HEVC Profile",
+		  .type = V4L2_CTRL_TYPE_MENU, .max = 2, .qmenu = msm_hevc_profile_menu },
+		{ .id = VIDC_MSM_CID_HEVC_TIER_LEVEL, .name = "HEVC Tier and Level",
+		  .type = V4L2_CTRL_TYPE_MENU, .max = VIDC_MSM_HEVC_LEVEL_UNKNOWN,
+		  .def = VIDC_MSM_HEVC_LEVEL_UNKNOWN, .qmenu = msm_hevc_level_menu },
+		VIDC_MSM_CTRL(VIDC_MSM_CID_PRIORITY, "Session Priority",
+			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 0),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_OPERATING_RATE, "Set Encoder Operating rate",
+			      V4L2_CTRL_TYPE_INTEGER, 0, INT_MAX, 0),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_LOW_LATENCY, "Low Latency Mode",
+			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 0),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_BITRATE_SAVINGS, "Enable/Disable bitrate savings",
+			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 1),
+	};
+	struct v4l2_ctrl *ctrl;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(controls); i++) {
+		struct v4l2_ctrl_config config = controls[i];
+
+		config.ops = &venc_ctrl_ops;
+		v4l2_ctrl_new_custom(&inst->ctrl_handler, &config, NULL);
+	}
+
+	ctrl = v4l2_ctrl_new_std(&inst->ctrl_handler, &venc_ctrl_ops,
+				V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, 1, VIDEO_MAX_FRAME, 1, 5);
+	if (ctrl)
+		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE;
+}
 
 int venc_ctrl_init(struct venus_inst *inst)
 {
@@ -440,13 +608,14 @@ int venc_ctrl_init(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
-	v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &venc_ctrl_ops,
-		V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
-		V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
-		~((1 << V4L2_MPEG_VIDEO_BITRATE_MODE_VBR) |
-		  (1 << V4L2_MPEG_VIDEO_BITRATE_MODE_CBR) |
-		  (1 << V4L2_MPEG_VIDEO_BITRATE_MODE_CQ)),
-		V4L2_MPEG_VIDEO_BITRATE_MODE_VBR);
+	if (!inst->core->msm_vidc)
+		v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &venc_ctrl_ops,
+			V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+			V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
+			~((1 << V4L2_MPEG_VIDEO_BITRATE_MODE_VBR) |
+			  (1 << V4L2_MPEG_VIDEO_BITRATE_MODE_CBR) |
+			  (1 << V4L2_MPEG_VIDEO_BITRATE_MODE_CQ)),
+			V4L2_MPEG_VIDEO_BITRATE_MODE_VBR);
 
 	v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &venc_ctrl_ops,
 		V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE,
@@ -724,6 +893,9 @@ int venc_ctrl_init(struct venus_inst *inst)
 				  BITRATE_MIN, BITRATE_MAX,
 				  BITRATE_STEP, BITRATE_DEFAULT);
 	}
+
+	if (inst->core->msm_vidc)
+		venc_msm_ctrl_init(inst);
 
 	ret = inst->ctrl_handler.error;
 	if (ret)

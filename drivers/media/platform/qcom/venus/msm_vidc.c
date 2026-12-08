@@ -221,3 +221,61 @@ u32 venus_msm_buffer_flags(u32 flags, u32 hfi_flags)
 	return flags;
 }
 EXPORT_SYMBOL_GPL(venus_msm_buffer_flags);
+
+int venus_msm_session_properties(struct venus_inst *inst)
+{
+	struct hfi_enable enable = { .enable = inst->msm_realtime };
+	int ret;
+
+	if (!inst->core->msm_vidc)
+		return 0;
+
+	ret = hfi_session_set_property(inst, HFI_PROPERTY_CONFIG_REALTIME, &enable);
+	if (ret)
+		return ret;
+
+	if (inst->msm_operating_rate)
+		ret = hfi_session_set_property(inst, HFI_PROPERTY_CONFIG_OPERATING_RATE,
+					       &inst->msm_operating_rate);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(venus_msm_session_properties);
+
+int venus_msm_session_control(struct venus_inst *inst, u32 id, u32 value)
+{
+	struct hfi_enable enable = { .enable = value };
+	u32 property;
+	void *data;
+	int ret = 0;
+
+	mutex_lock(&inst->lock);
+	switch (id) {
+	case VIDC_MSM_CID_PRIORITY:
+		inst->msm_realtime = value;
+		property = HFI_PROPERTY_CONFIG_REALTIME;
+		data = &enable;
+		break;
+	case VIDC_MSM_CID_OPERATING_RATE:
+		inst->msm_operating_rate = value;
+		property = HFI_PROPERTY_CONFIG_OPERATING_RATE;
+		data = &value;
+		break;
+	case VIDC_MSM_CID_LOW_LATENCY:
+		inst->msm_low_latency = value;
+		property = HFI_PROPERTY_PARAM_VENC_LOW_LATENCY_MODE;
+		data = &enable;
+		if (inst->session_type == VIDC_SESSION_TYPE_DEC)
+			goto out;
+		break;
+	default:
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (inst->state == INST_START)
+		ret = hfi_session_set_property(inst, property, data);
+out:
+	mutex_unlock(&inst->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(venus_msm_session_control);
