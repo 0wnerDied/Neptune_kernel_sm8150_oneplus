@@ -90,13 +90,15 @@ static snd_pcm_uframes_t snd_usb_pcm_pointer(struct snd_pcm_substream *substream
 static const struct audioformat *
 find_format(struct list_head *fmt_list_head, snd_pcm_format_t format,
 	    unsigned int rate, unsigned int channels, bool strict_match,
-	    struct snd_usb_substream *subs)
+	    struct snd_usb_substream *subs, int datainterval)
 {
 	const struct audioformat *fp;
 	const struct audioformat *found = NULL;
 	int cur_attr = 0, attr;
 
 	list_for_each_entry(fp, fmt_list_head, list) {
+		if (datainterval >= 0 && fp->datainterval != datainterval)
+			continue;
 		if (strict_match) {
 			if (!(fp->formats & pcm_format_to_bits(format)))
 				continue;
@@ -154,24 +156,24 @@ snd_usb_find_format(struct list_head *fmt_list_head, snd_pcm_format_t format,
 		    struct snd_usb_substream *subs)
 {
 	return find_format(fmt_list_head, format, rate, channels, strict_match,
-			subs);
+			subs, -1);
 }
 EXPORT_SYMBOL_GPL(snd_usb_find_format);
 
 static const struct audioformat *
 find_substream_format(struct snd_usb_substream *subs,
-		      const struct snd_pcm_hw_params *params)
+		      const struct snd_pcm_hw_params *params, int datainterval)
 {
 	return find_format(&subs->fmt_list, params_format(params),
 			   params_rate(params), params_channels(params),
-			   true, subs);
+			   true, subs, datainterval);
 }
 
 const struct audioformat *
 snd_usb_find_substream_format(struct snd_usb_substream *subs,
 			      const struct snd_pcm_hw_params *params)
 {
-	return find_substream_format(subs, params);
+	return find_substream_format(subs, params, -1);
 }
 EXPORT_SYMBOL_GPL(snd_usb_find_substream_format);
 
@@ -480,7 +482,7 @@ static void close_endpoints(struct snd_usb_audio *chip,
 }
 
 int snd_usb_hw_params(struct snd_usb_substream *subs,
-		      struct snd_pcm_hw_params *hw_params)
+		      struct snd_pcm_hw_params *hw_params, int datainterval)
 {
 	struct snd_usb_audio *chip = subs->stream->chip;
 	const struct audioformat *fmt;
@@ -493,7 +495,7 @@ int snd_usb_hw_params(struct snd_usb_substream *subs,
 		return ret;
 
 	fixed_rate = snd_usb_pcm_has_fixed_rate(subs);
-	fmt = find_substream_format(subs, hw_params);
+	fmt = find_substream_format(subs, hw_params, datainterval);
 	if (!fmt) {
 		usb_audio_dbg(chip,
 			      "cannot find format: format=%s, rate=%d, channels=%d\n",
@@ -603,7 +605,7 @@ static int snd_usb_pcm_hw_params(struct snd_pcm_substream *substream,
 {
 	struct snd_usb_substream *subs = substream->runtime->private_data;
 
-	return snd_usb_hw_params(subs, hw_params);
+	return snd_usb_hw_params(subs, hw_params, -1);
 }
 
 int snd_usb_hw_free(struct snd_usb_substream *subs)

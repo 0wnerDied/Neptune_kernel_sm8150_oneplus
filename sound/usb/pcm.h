@@ -24,6 +24,6 @@ snd_usb_find_substream_format(struct snd_usb_substream *subs,
 			      const struct snd_pcm_hw_params *params);
 
 int snd_usb_hw_params(struct snd_usb_substream *subs,
-		      struct snd_pcm_hw_params *hw_params);
+		      struct snd_pcm_hw_params *hw_params, int datainterval);
 int snd_usb_hw_free(struct snd_usb_substream *subs);
 #endif /* __USBAUDIO_PCM_H */

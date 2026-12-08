@@ -22,8 +22,11 @@ allOf:
 
 properties:
   compatible:
-    enum:
-      - qcom,q6usb
+    oneOf:
+      - const: qcom,q6usb
+      - items:
+          - const: qcom,sm8150-q6usb
+          - const: qcom,q6usb
 
   iommus:
     maxItems: 1

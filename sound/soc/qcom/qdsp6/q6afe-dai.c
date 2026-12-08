@@ -115,10 +115,15 @@ static int q6afe_usb_hw_params(struct snd_pcm_substream *substream,
 
 	switch (params_format(params)) {
 	case SNDRV_PCM_FORMAT_U16_LE:
+	case SNDRV_PCM_FORMAT_U16_BE:
 	case SNDRV_PCM_FORMAT_S16_LE:
+	case SNDRV_PCM_FORMAT_S16_BE:
 		usb->bit_width = 16;
 		break;
 	case SNDRV_PCM_FORMAT_S24_LE:
+	case SNDRV_PCM_FORMAT_S24_BE:
+	case SNDRV_PCM_FORMAT_U24_LE:
+	case SNDRV_PCM_FORMAT_U24_BE:
 	case SNDRV_PCM_FORMAT_S24_3LE:
 		usb->bit_width = 24;
 		break;
@@ -451,8 +456,10 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 					   &dai_data->port_config[dai->id].dma_cfg);
 		break;
 	case USB_RX:
-		q6afe_usb_port_prepare(dai_data->port[dai->id],
-				       &dai_data->port_config[dai->id].usb_audio);
+	case USB_TX:
+		rc = q6afe_usb_port_prepare(port, &dai_data->port_config[dai->id].usb_audio);
+		if (rc)
+			return rc;
 		break;
 	default:
 		return -EINVAL;
@@ -734,6 +741,7 @@ static const struct snd_soc_dapm_route q6afe_dapm_routes[] = {
 
 	/* USB playback AFE port receives data for playback, hence use the RX port */
 	{"USB Playback", NULL, "USB_RX"},
+	{"USB_TX", NULL, "USB Capture"},
 
 	{"LPI RX0 MI2S Playback", NULL, "LPI_MI2S_RX_0"},
 	{"LPI_MI2S_TX_0", NULL, "LPI TX0 MI2S Capture"},
@@ -1097,6 +1105,7 @@ static const struct snd_soc_dapm_widget q6afe_dai_widgets[] = {
 		0, SND_SOC_NOPM, 0, 0),
 
 	SND_SOC_DAPM_AIF_IN("USB_RX", NULL, 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_OUT("USB_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
 
 	SND_SOC_DAPM_AIF_IN("LPI_MI2S_RX_0", NULL,
 		0, SND_SOC_NOPM, 0, 0),

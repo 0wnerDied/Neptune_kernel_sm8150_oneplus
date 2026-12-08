@@ -201,8 +201,8 @@ EXPORT_SYMBOL_GPL(snd_usb_rediscover_devices);
  * USB audio device.
  */
 struct snd_usb_stream *
-snd_usb_find_suppported_substream(int card_idx, struct snd_pcm_hw_params *params,
-				  int direction)
+snd_usb_find_suppported_substream(int chip_idx, int pcm_idx,
+				  struct snd_pcm_hw_params *params, int direction)
 {
 	struct snd_usb_audio *chip;
 	struct snd_usb_substream *subs;
@@ -213,12 +213,15 @@ snd_usb_find_suppported_substream(int card_idx, struct snd_pcm_hw_params *params
 	 * array.
 	 */
 	guard(mutex)(&register_mutex);
-	chip = usb_chip[card_idx];
+	if (chip_idx < 0 || chip_idx >= SNDRV_CARDS)
+		return NULL;
+	chip = usb_chip[chip_idx];
 
-	if (chip && enable[card_idx]) {
+	if (chip && enable[chip_idx] && !atomic_read(&chip->shutdown)) {
 		list_for_each_entry(as, &chip->pcm_list, list) {
 			subs = &as->substream[direction];
-			if (snd_usb_find_substream_format(subs, params))
+			if (as->pcm->device == pcm_idx && subs->ep_num &&
+			    snd_usb_find_substream_format(subs, params))
 				return as;
 		}
 	}
