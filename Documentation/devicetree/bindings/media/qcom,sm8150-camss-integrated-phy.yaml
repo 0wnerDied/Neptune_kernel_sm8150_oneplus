@@ -76,13 +76,46 @@ properties:
     maxItems: 8
 
   interconnects:
-    maxItems: 3
+    minItems: 3
+    items:
+      - description: Camera register access
+      - description: First high frequency memory path
+      - description: Second high frequency memory path
+      - description: First uncompressed camera path
+      - description: Second uncompressed camera path
 
   interconnect-names:
+    minItems: 3
     items:
       - const: ahb
       - const: hf_0_mnoc
       - const: hf_1_mnoc
+      - const: hf_0_camnoc
+      - const: hf_1_camnoc
+
+  leds:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - description: First rear flash LED
+        maxItems: 1
+      - description: Second rear flash LED
+        maxItems: 1
+
+  qcom,fd:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: FD501 face detection engine
+
+  qcom,icp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Image Control Processor for BPS and IPE processing
+
+  qcom,jpeg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: JPEG encoder and DMA scaler
+
+  qcom,lrme:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Low-resolution motion estimator for video stabilization
 
   power-domains:
     items:
@@ -121,16 +154,40 @@ properties:
                 const: 7
 
               bus-type:
-                const: 4
+                enum: [1, 4]
 
             required:
-              - clock-lanes
               - data-lanes
 
+            allOf:
+              - if:
+                  properties:
+                    bus-type:
+                      const: 1
+                  required:
+                    - bus-type
+                then:
+                  properties:
+                    clock-lanes: false
+                    data-lanes:
+                      maxItems: 3
+                      items:
+                        maximum: 2
+                    lane-polarities: false
+                    line-orders:
+                      maxItems: 3
+                      items:
+                        const: 0
+                else:
+                  required:
+                    - clock-lanes
+
   reg:
-    maxItems: 12
+    minItems: 12
+    maxItems: 13
 
   reg-names:
+    minItems: 12
     items:
       - const: csiphy0
       - const: csiphy1
@@ -144,6 +201,7 @@ properties:
       - const: csid1
       - const: csid_lite0
       - const: csid_lite1
+      - const: cpas
 
   vdda-0p9-supply:
     description: CSI PHY analog supply at 0.9 V.
@@ -305,10 +363,16 @@ examples:
 
             interconnects = <&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_CAMERA_CFG 0>,
                     <&mmss_noc MASTER_CAMNOC_HF0 0 &mc_virt SLAVE_EBI_CH0 0>,
-                    <&mmss_noc MASTER_CAMNOC_HF1 0 &mc_virt SLAVE_EBI_CH0 0>;
+                    <&mmss_noc MASTER_CAMNOC_HF1 0 &mc_virt SLAVE_EBI_CH0 0>,
+                    <&camnoc_virt MASTER_CAMNOC_HF0_UNCOMP 0
+                     &camnoc_virt SLAVE_CAMNOC_UNCOMP 0>,
+                    <&camnoc_virt MASTER_CAMNOC_HF1_UNCOMP 0
+                     &camnoc_virt SLAVE_CAMNOC_UNCOMP 0>;
             interconnect-names = "ahb",
                          "hf_0_mnoc",
-                         "hf_1_mnoc";
+                         "hf_1_mnoc",
+                         "hf_0_camnoc",
+                         "hf_1_camnoc";
 
             vdda-0p9-supply = <&vreg_l5a_0p88>;
             vdda-1p2-supply = <&vreg_l3c_1p2>;
