@@ -77,7 +77,7 @@ properties:
     minItems: 1
     items:
       - const: gfx-mem
-      - const: ocmem
+      - enum: [ocmem, cpu-cfg]
 
   iommus:
     minItems: 1
@@ -129,6 +129,38 @@ properties:
       For GMU attached devices a phandle to the GMU device that will
       control the power for the GPU.
 
+  qcom,gpu-quirk-secvid-set-once:
+    type: boolean
+    description:
+      The SM8150 GPU retains the protected SECVID configuration across
+      power cycles. Program the trusted memory range once at startup.
+
+  qcom,tzone-names:
+    $ref: /schemas/types.yaml#/definitions/string-array
+    description:
+      GPU thermal zones on SM8150. KGSL reports the higher temperature.
+    items:
+      - const: gpuss-0-usr
+      - const: gpuss-1-usr
+
+  qcom,bus-table-ddr:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 12
+    maxItems: 12
+    description:
+      Increasing DDR peak bandwidth votes in kB/s for Adreno 640 on
+      SM8150. Entry zero is the zero bandwidth vote. The SM8150 Adreno
+      OPP table specifies indices into this array.
+
+  qcom,bus-table-ddr-v1:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 13
+    maxItems: 13
+    description:
+      DDR peak bandwidth votes in kB/s for revision 1 of SM8150.
+      These replace qcom,bus-table-ddr on that revision. The first
+      entry is the zero bandwidth vote.
+
 required:
   - compatible
   - reg
@@ -137,6 +169,19 @@ required:
 additionalProperties: false
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: qcom,adreno-640.1
+    then:
+      properties:
+        qcom,bus-table-ddr: false
+        qcom,bus-table-ddr-v1: false
+        qcom,gpu-quirk-secvid-set-once: false
+        qcom,tzone-names: false
+
   - if:
       properties:
         compatible:
