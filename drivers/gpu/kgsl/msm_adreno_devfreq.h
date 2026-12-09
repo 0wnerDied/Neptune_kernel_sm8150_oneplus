@@ -15,6 +15,8 @@
 #define BUSMON_FLAG_SUPER_FAST_HINT	BIT(1)
 #define BUSMON_FLAG_SLOW_HINT		BIT(2)
 
+#define GPUBW_MAX_BUSLEVELS		32
+
 struct device;
 
 struct xstats {
@@ -22,6 +24,11 @@ struct xstats {
 	u64 ram_wait;
 	int buslevel;
 	unsigned long gpu_minfreq;
+};
+
+struct adreno_tz_gov_state {
+	u32 ewma_util_permil;
+	u8 down_stay_cnt;
 };
 
 struct devfreq_msm_adreno_tz_data {
@@ -32,6 +39,7 @@ struct devfreq_msm_adreno_tz_data {
 		u32 ctxt_aware_target_pwrlevel;
 		u32 ctxt_aware_busy_penalty;
 	} bin;
+	struct adreno_tz_gov_state gov;
 	struct {
 		u64 total_time;
 		u64 ram_time;
@@ -40,11 +48,12 @@ struct devfreq_msm_adreno_tz_data {
 		u32 num;
 		u32 max;
 		u32 width;
-		u32 *up;
-		u32 *down;
-		s32 *p_up;
-		s32 *p_down;
+		u32 up[GPUBW_MAX_BUSLEVELS];
+		u32 down[GPUBW_MAX_BUSLEVELS];
+		s32 p_up[GPUBW_MAX_BUSLEVELS];
+		s32 p_down[GPUBW_MAX_BUSLEVELS];
 		u32 *ib_kbps;
+		int norm_ab_max;
 		bool floating;
 	} bus;
 	unsigned int device_id;

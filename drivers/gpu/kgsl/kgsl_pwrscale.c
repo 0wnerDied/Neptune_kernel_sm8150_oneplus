@@ -6,7 +6,6 @@
 
 #include <linux/devfreq.h>
 #include <linux/devfreq_cooling.h>
-#include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/slab.h>
 
 #include "kgsl_bus.h"
@@ -18,9 +17,11 @@
 static struct devfreq_msm_adreno_tz_data adreno_tz_data = {
 	.bus = {
 		.max = 350,
+		.norm_ab_max = 300,
 		.floating = true,
 	},
 	.mod_percent = 100,
+	.fast_bus_hint = true,
 };
 
 static void do_devfreq_suspend(struct work_struct *work);
@@ -84,6 +85,9 @@ void kgsl_pwrscale_wake(struct kgsl_device *device)
 	/* clear old stats before waking */
 	memset(&psc->accum_stats, 0, sizeof(psc->accum_stats));
 	memset(&last_xstats, 0, sizeof(last_xstats));
+	psc->bus_profile.ab_mbytes = 0;
+	psc->bus_profile.percent_ab = 0;
+	psc->bus_profile.flag = 0;
 
 	/* and any hw activity from waking up*/
 	device->ftbl->power_stats(device, &stats);
@@ -467,7 +471,7 @@ static int kgsl_busmon_target(struct device *dev, unsigned long *freq, u32 flags
 	struct kgsl_pwrlevel *pwr_level;
 	int  level, b;
 	u32 bus_flag;
-	unsigned long ab_mbytes;
+	unsigned long ab_mbytes, target_ab;
 
 	if (device == NULL)
 		return -ENODEV;
@@ -490,42 +494,39 @@ static int kgsl_busmon_target(struct device *dev, unsigned long *freq, u32 flags
 	device->pwrscale.bus_profile.flag = 0;
 	ab_mbytes = device->pwrscale.bus_profile.ab_mbytes;
 
+	b = pwr->bus_mod;
 	/*
-	 * Bus devfreq governor has calculated its recomendations
-	 * when gpu was running with *freq frequency.
-	 * If the gpu frequency is different now it's better to
-	 * ignore the call
+	 * Relative IB bus_mod hints only apply when the GPU is still at the
+	 * OPP sampled by gpubw_mon; never discard the absolute AB vote.
 	 */
-	if (pwr_level->gpu_freq != *freq) {
-		kgsl_mutex_unlock(&device->mutex);
-		return 0;
+	if (pwr_level->gpu_freq == *freq) {
+		pwr->bus_mod += _read_hint(bus_flag);
+
+		/* trim calculated change to fit range */
+		if (pwr_level->bus_freq + pwr->bus_mod < pwr_level->bus_min)
+			pwr->bus_mod = -(pwr_level->bus_freq - pwr_level->bus_min);
+		else if (pwr_level->bus_freq + pwr->bus_mod > pwr_level->bus_max)
+			pwr->bus_mod = pwr_level->bus_max - pwr_level->bus_freq;
 	}
 
-	b = pwr->bus_mod;
-	pwr->bus_mod += _read_hint(bus_flag);
-
-	/* trim calculated change to fit range */
-	if (pwr_level->bus_freq + pwr->bus_mod < pwr_level->bus_min)
-		pwr->bus_mod = -(pwr_level->bus_freq - pwr_level->bus_min);
-	else if (pwr_level->bus_freq + pwr->bus_mod > pwr_level->bus_max)
-		pwr->bus_mod = pwr_level->bus_max - pwr_level->bus_freq;
+	/*
+	 * When gpu is thermally throttled to its lowest power level,
+	 * drop GPU's AB vote as a last resort to lower CX voltage and
+	 * to prevent thermal reset.
+	 * Ignore this check when only single power level in use to
+	 * avoid setting default AB vote in normal situations too.
+	 */
+	if ((pwr->thermal_pwrlevel != pwr->num_pwrlevels - 1 &&
+	     pwr->pmqos_max_pwrlevel != pwr->num_pwrlevels - 1) ||
+	    pwr->num_pwrlevels == 1)
+		target_ab = ab_mbytes;
+	else
+		target_ab = 0;
 
 	/* Update bus vote if AB or IB is modified */
-	if ((pwr->bus_mod != b) || (pwr->bus_ab_mbytes != ab_mbytes)) {
+	if ((pwr->bus_mod != b) || (pwr->bus_ab_mbytes != target_ab)) {
 		pwr->bus_percent_ab = device->pwrscale.bus_profile.percent_ab;
-		/*
-		 * When gpu is thermally throttled to its lowest power level,
-		 * drop GPU's AB vote as a last resort to lower CX voltage and
-		 * to prevent thermal reset.
-		 * Ignore this check when only single power level in use to
-		 * avoid setting default AB vote in normal situations too.
-		 */
-		if ((pwr->thermal_pwrlevel != pwr->num_pwrlevels - 1 &&
-			pwr->pmqos_max_pwrlevel != pwr->num_pwrlevels - 1) ||
-			pwr->num_pwrlevels == 1)
-			pwr->bus_ab_mbytes = ab_mbytes;
-		else
-			pwr->bus_ab_mbytes = 0;
+		pwr->bus_ab_mbytes = target_ab;
 		kgsl_bus_update(device, KGSL_BUS_VOTE_ON);
 	}
 
@@ -535,6 +536,7 @@ static int kgsl_busmon_target(struct device *dev, unsigned long *freq, u32 flags
 
 static int kgsl_busmon_get_cur_freq(struct device *dev, unsigned long *freq)
 {
+	*freq = 0;
 	return 0;
 }
 
@@ -798,8 +800,7 @@ static int kgsl_pwrscale_governor_init(struct kgsl_device *device,
 		return ret;
 	}
 
-	if (!strcmp(CONFIG_QCOM_ADRENO_DEFAULT_GOVERNOR, "msm-adreno-tz") &&
-	    qcom_scm_dcvs_core_available()) {
+	if (!strcmp(CONFIG_QCOM_ADRENO_DEFAULT_GOVERNOR, "msm-adreno-tz")) {
 		kgsl_pwrscale_adreno_tz_prepare(device, pdev);
 		profile->polling_ms = 10;
 		devfreq = devfreq_add_device(&pdev->dev, profile,

@@ -6,7 +6,6 @@
 #include <linux/devfreq.h>
 #include <linux/devfreq-governor.h>
 #include <linux/errno.h>
-#include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/spinlock.h>
@@ -17,23 +16,19 @@
 static DEFINE_SPINLOCK(sample_lock);
 static DEFINE_SPINLOCK(suspend_lock);
 /*
- * FLOOR is 5msec to capture up to 3 re-draws
- * per frame for 60fps content.
+ * FLOOR is 5msec (two samples per 90Hz frame).
  */
 #define FLOOR		        5000
 /*
- * MIN_BUSY is 1 msec for the sample to be sent
+ * MIN_BUSY is 1 msec for the sample to be evaluated.
  */
 #define MIN_BUSY		1000
-#define MAX_TZ_VERSION		0
 
 /*
  * CEILING is 50msec, larger than any standard
  * frame length, but less than the idle timer.
  */
 #define CEILING			50000
-/* SM8150 firmware takes a count followed by ten frequency slots. */
-#define TZ_PWRLEVELS		10
 
 #define TAG "msm_adreno_tz: "
 
@@ -180,77 +175,140 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	int result = 0;
 	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
 	struct devfreq_dev_status *stats = &devfreq->last_status;
-	int val, level = 0;
+	const unsigned long *table = devfreq->profile->freq_table;
+	int level, new_level, max_level;
 	int context_count = 0;
-	u64 busy_time;
+	unsigned long cur_freq;
+	u64 total_time, busy_time, raw_permil;
+	u32 eff, ewma, target, up, urgent;
 
 	if (!priv)
 		return 0;
 
-	/* keeps stats.private_data == NULL   */
+	/* keeps stats.private_data == NULL */
 	result = devfreq_update_stats(devfreq);
 	if (result) {
 		pr_err(TAG "get_status failed %d\n", result);
 		return result;
 	}
 
-	*freq = stats->current_frequency;
+	cur_freq = stats->current_frequency;
+	*freq = cur_freq;
+
+	/* Compute gpu_load on raw unmodified busy_time for 90Hz accuracy */
+	compute_work_load(stats, devfreq);
+
 	priv->bin.total_time += stats->total_time;
-
-	/* Update gpu busy time as per mod_percent and panel refresh rate */
-	busy_time = mult_frac((u64)stats->busy_time * priv->mod_percent,
-			      oneplus_panel_get_refresh_rate(), 6000);
-
-	/* busy_time should not go over total_time */
-	stats->busy_time = min_t(u64, busy_time, stats->total_time);
-
-	priv->bin.busy_time += stats->busy_time;
+	priv->bin.busy_time += min_t(u64, stats->busy_time, stats->total_time);
 
 	if (stats->private_data)
-		context_count =  *((int *)stats->private_data);
+		context_count = *((int *)stats->private_data);
 
-	/* Update the GPU load statistics */
-	compute_work_load(stats, devfreq);
 	/*
 	 * Do not waste CPU cycles running this algorithm if
 	 * the GPU just started, or if less than FLOOR time
-	 * has passed since the last run or the gpu hasn't been
-	 * busier than MIN_BUSY or there is only 1 power level
+	 * has passed since the last run, or the GPU hasn't been
+	 * busier than MIN_BUSY (unless CEILING elapsed), or there
+	 * is only 1 power level.
 	 */
-	if ((stats->total_time == 0) ||
-		(priv->bin.total_time < FLOOR) ||
-		(unsigned int) priv->bin.busy_time < MIN_BUSY ||
-		devfreq->profile->max_state == 1) {
+	if (stats->total_time == 0 ||
+	    priv->bin.total_time < FLOOR ||
+	    ((u64)priv->bin.busy_time < MIN_BUSY &&
+	     priv->bin.total_time < CEILING) ||
+	    devfreq->profile->max_state <= 1) {
 		return 0;
 	}
 
-	level = devfreq_get_freq_level(devfreq, stats->current_frequency);
+	level = devfreq_get_freq_level(devfreq, cur_freq);
 	if (level < 0) {
-		pr_err(TAG "bad freq %ld\n", stats->current_frequency);
+		pr_err(TAG "bad freq %ld\n", cur_freq);
 		return level;
 	}
 
-	if (!priv->disable_busy_time_burst &&
-	    priv->bin.busy_time > CEILING) {
-		val = -level;
-	} else if (priv->ctxt_aware_enable) {
-		result = qcom_scm_dcvs_update_ca_v2(level,
-						    priv->bin.total_time, priv->bin.busy_time,
-						    context_count, &val);
-	} else {
-		result = qcom_scm_dcvs_update_v2(level, priv->bin.total_time,
-						 priv->bin.busy_time, &val);
-	}
+	total_time = priv->bin.total_time;
+	busy_time = priv->bin.busy_time;
 	priv->bin.total_time = 0;
 	priv->bin.busy_time = 0;
-	if (result)
-		return result;
 
-	/* The firmware returns a signed power-level delta. */
-	level = clamp_t(s64, (s64)level + val, 0,
-			devfreq->profile->max_state - 1);
+	raw_permil = min_t(u64, div64_u64(busy_time * 1000ULL, total_time),
+			   1000ULL);
+	eff = min_t(u32, (u32)div_u64(raw_permil * priv->mod_percent, 100),
+		    1000U);
 
-	*freq = devfreq->profile->freq_table[level];
+	/* Fast-attack / slow-decay EWMA */
+	ewma = priv->gov.ewma_util_permil;
+	if (eff > ewma)
+		ewma = (eff * 3 + ewma) >> 2;
+	else
+		ewma = (eff + ewma * 3) >> 2;
+	priv->gov.ewma_util_permil = ewma;
+
+	if (oneplus_panel_get_refresh_rate() >= 90) {
+		target = 650;
+		up = 760;
+		urgent = 880;
+	} else {
+		target = 720;
+		up = 820;
+		urgent = 920;
+	}
+
+	max_level = devfreq->profile->max_state - 1;
+	new_level = level;
+
+	if (!priv->disable_busy_time_burst && busy_time > CEILING) {
+		new_level = 0;
+		priv->gov.down_stay_cnt = 0;
+	} else if (eff >= urgent) {
+		u64 req_freq = div_u64((u64)cur_freq * eff, target);
+		int cap_level = level;
+
+		while (cap_level > 0 && table[cap_level] < req_freq)
+			cap_level--;
+		new_level = min(max(level - 2, 0), cap_level);
+		priv->gov.down_stay_cnt = 0;
+	} else if (eff >= up && ewma >= target) {
+		u64 req_freq = div_u64((u64)cur_freq * max(eff, ewma), target);
+		int cap_level = level;
+
+		while (cap_level > 0 && table[cap_level] < req_freq)
+			cap_level--;
+		new_level = min(max(level - 1, 0), cap_level);
+		priv->gov.down_stay_cnt = 0;
+	} else if (eff < target && ewma < target) {
+		if (++priv->gov.down_stay_cnt >= 2) {
+			int cand;
+			int limit = min(level + 2, max_level);
+
+			priv->gov.down_stay_cnt = 0;
+			for (cand = limit; cand > level; cand--) {
+				unsigned long cand_freq = table[cand];
+
+				if (cand_freq &&
+				    div_u64((u64)cur_freq * ewma, cand_freq) <=
+				    target - 80) {
+					new_level = cand;
+					break;
+				}
+			}
+		}
+	} else {
+		priv->gov.down_stay_cnt = 0;
+	}
+
+	if (priv->ctxt_aware_enable && context_count > 1 &&
+	    busy_time >= priv->bin.ctxt_aware_busy_penalty) {
+		int ca_level = clamp_t(int, priv->bin.ctxt_aware_target_pwrlevel,
+				       0, max_level);
+
+		if (new_level > ca_level) {
+			new_level = ca_level;
+			priv->gov.down_stay_cnt = 0;
+		}
+	}
+
+	new_level = clamp_t(int, new_level, 0, max_level);
+	*freq = table[new_level];
 	return 0;
 }
 
@@ -260,37 +318,14 @@ static int __tz_init(struct devfreq *devfreq)
 		container_of(devfreq->profile, struct msm_adreno_extended_profile,
 			     profile);
 	struct devfreq_msm_adreno_tz_data *priv = gpu_profile->private_data;
-	const struct devfreq_dev_profile *profile = devfreq->profile;
-	u32 levels[TZ_PWRLEVELS + 1] = { profile->max_state };
-	u32 version;
-	int i, ret;
 
-	if (!profile->max_state || profile->max_state > TZ_PWRLEVELS)
+	if (!devfreq->profile->max_state)
 		return -EINVAL;
 
-	for (i = 0; i < profile->max_state; i++)
-		levels[i + 1] = profile->freq_table[i];
-
-	ret = qcom_scm_dcvs_init_v2(levels, sizeof(levels), &version);
-	if (ret)
-		return ret;
-	if (version > MAX_TZ_VERSION)
-		return -EPROTONOSUPPORT;
-
-	if (priv->ctxt_aware_enable) {
-		const u32 params[] = { priv->bin.ctxt_aware_target_pwrlevel,
-				       priv->bin.ctxt_aware_busy_penalty };
-
-		ret = -EOPNOTSUPP;
-		if (qcom_scm_dcvs_ca_available())
-			ret = qcom_scm_dcvs_init_ca_v2(params, sizeof(params));
-		if (ret) {
-			dev_warn(&devfreq->dev, "context-aware DCVS failed: %d\n",
-				 ret);
-			priv->ctxt_aware_enable = false;
-		}
-	}
-
+	priv->bin.total_time = 0;
+	priv->bin.busy_time = 0;
+	priv->gov.ewma_util_permil = 0;
+	priv->gov.down_stay_cnt = 0;
 	devfreq->data = priv;
 	return 0;
 }
@@ -332,19 +367,15 @@ static int tz_stop(struct devfreq *devfreq)
 static int tz_suspend(struct devfreq *devfreq)
 {
 	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
-	int ret;
 
 	if (!priv)
 		return 0;
 
 	mutex_lock(&devfreq->lock);
-	ret = qcom_scm_dcvs_reset();
-	if (ret)
-		dev_warn_ratelimited(&devfreq->dev, "DCVS reset failed: %d\n",
-				     ret);
-
 	priv->bin.total_time = 0;
 	priv->bin.busy_time = 0;
+	priv->gov.ewma_util_permil = 0;
+	priv->gov.down_stay_cnt = 0;
 	mutex_unlock(&devfreq->lock);
 	return 0;
 }
@@ -408,7 +439,7 @@ static struct devfreq_governor msm_adreno_tz = {
 
 int msm_adreno_tz_reinit(struct devfreq *devfreq)
 {
-	return __tz_init(devfreq);
+	return 0;
 }
 
 int msm_adreno_tz_init(void)
