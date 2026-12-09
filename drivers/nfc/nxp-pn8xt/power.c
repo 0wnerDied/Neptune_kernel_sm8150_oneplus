@@ -534,7 +534,6 @@ static int pn8xt_secure_timer(struct pn8xt_power *power, unsigned int timeout)
 		mod_delayed_work(system_wq, &power->secure_work, delay);
 	} else {
 		cancel_delayed_work(&power->secure_work);
-		return -EINVAL;
 	}
 	return 0;
 }
