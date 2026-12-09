@@ -604,7 +604,9 @@ static void ipa_deconfig(struct ipa *ipa)
 	ipa_hardware_deconfig(ipa);
 }
 
-static int ipa_firmware_load(struct device *dev)
+#define IPA_FW_LOAD_MAX_RETRIES		90
+
+static int ipa_firmware_load(struct device *dev, bool allow_retry)
 {
 	char *fallback __free(kfree) = NULL;
 	const struct firmware *fw;
@@ -630,33 +632,41 @@ static int ipa_firmware_load(struct device *dev)
 		path = IPA_FW_PATH_DEFAULT;
 	}
 
-	ret = request_firmware(&fw, path, dev);
-	if (ret == -ENOENT) {
+	ret = request_firmware_direct(&fw, path, dev);
+	if (ret) {
 		size_t len = strlen(path);
+		const char *alt_ext = NULL;
 
-		if (len > 4 && !strcmp(path + len - 4, ".elf")) {
-			fallback = kasprintf(GFP_KERNEL, "%.*s.mdt",
-					     (int)(len - 4), path);
+		if (len > 4 && !strcmp(path + len - 4, ".elf"))
+			alt_ext = ".mdt";
+		else if (len > 4 && !strcmp(path + len - 4, ".mdt"))
+			alt_ext = ".elf";
+
+		if (alt_ext) {
+			fallback = kasprintf(GFP_KERNEL, "%.*s%s",
+					     (int)(len - 4), path, alt_ext);
 			if (fallback) {
-				ret = request_firmware(&fw, fallback, dev);
+				ret = request_firmware_direct(&fw, fallback, dev);
 				if (!ret)
 					path = fallback;
 			}
 		}
-		if (ret == -ENOENT && strcmp(path, IPA_FW_PATH_DEFAULT)) {
-			ret = request_firmware(&fw, IPA_FW_PATH_DEFAULT, dev);
+		if (ret && strcmp(path, IPA_FW_PATH_DEFAULT)) {
+			ret = request_firmware_direct(&fw, IPA_FW_PATH_DEFAULT, dev);
 			if (!ret)
 				path = IPA_FW_PATH_DEFAULT;
 		}
 	}
 	if (ret) {
+		if (allow_retry)
+			return -EAGAIN;
 		dev_err(dev, "error %d requesting \"%s\"\n", ret, path);
 		return ret;
 	}
 
 	phys = res.start;
 	size = (size_t)resource_size(&res);
-	virt = memremap(phys, size, MEMREMAP_WC);
+	virt = memremap(phys, size, MEMREMAP_WB | MEMREMAP_WC);
 	if (!virt) {
 		dev_err(dev, "unable to remap firmware memory\n");
 		ret = -ENOMEM;
@@ -677,6 +687,36 @@ out_release_firmware:
 	release_firmware(fw);
 
 	return ret;
+}
+
+static void ipa_fw_load_work(struct work_struct *work)
+{
+	struct ipa *ipa = container_of(to_delayed_work(work), struct ipa,
+				       fw_load_work);
+	struct device *dev = ipa->dev;
+	bool allow_retry = ipa->fw_load_retries < IPA_FW_LOAD_MAX_RETRIES;
+	int ret;
+
+	ret = ipa_firmware_load(dev, allow_retry);
+	if (ret == -EAGAIN && allow_retry) {
+		ipa->fw_load_retries++;
+		schedule_delayed_work(&ipa->fw_load_work, HZ);
+		return;
+	}
+	if (ret)
+		return;
+
+	ret = pm_runtime_get_sync(dev);
+	if (WARN_ON(ret < 0)) {
+		pm_runtime_put_noidle(dev);
+		return;
+	}
+
+	ret = ipa_setup(ipa);
+	if (ret)
+		dev_err(dev, "error %d setting up IPA after firmware load\n", ret);
+
+	(void)pm_runtime_put_autosuspend(dev);
 }
 
 static const struct of_device_id ipa_match[] = {
@@ -894,6 +934,7 @@ static int ipa_probe(struct platform_device *pdev)
 	ipa->version = data->version;
 	ipa->modem_route_count = data->modem_route_count;
 	init_completion(&ipa->completion);
+	INIT_DELAYED_WORK(&ipa->fw_load_work, ipa_fw_load_work);
 
 	ret = ipa_reg_init(ipa, pdev);
 	if (ret)
@@ -947,8 +988,18 @@ static int ipa_probe(struct platform_device *pdev)
 		goto done;
 
 	if (loader == IPA_LOADER_SELF) {
-		/* The AP is loading GSI firmware; do so now */
-		ret = ipa_firmware_load(dev);
+		/*
+		 * Try a non-blocking direct load first. On Android, vendor
+		 * firmware partitions are not mounted until userspace init
+		 * runs, so retry asynchronously instead of stalling boot.
+		 */
+		ret = ipa_firmware_load(dev, true);
+		if (ret == -EAGAIN) {
+			dev_info(dev,
+				 "deferring IPA firmware load until filesystem is ready\n");
+			schedule_delayed_work(&ipa->fw_load_work, HZ);
+			goto done;
+		}
 		if (ret)
 			goto err_deconfig;
 	} /* Otherwise loader == IPA_LOADER_SKIP */
@@ -1003,6 +1054,9 @@ static void ipa_remove(struct platform_device *pdev)
 
 	power = ipa->power;
 	interrupt = ipa->interrupt;
+
+	/* Stop any deferred self-init firmware load before teardown. */
+	disable_delayed_work_sync(&ipa->fw_load_work);
 
 	/* Prevent the modem from triggering a call to ipa_setup().  This
 	 * also ensures a modem-initiated setup that's underway completes.

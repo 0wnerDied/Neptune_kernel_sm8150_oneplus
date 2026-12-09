@@ -10,6 +10,7 @@
 #include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 
 #include "gsi.h"
 #include "ipa_endpoint.h"
@@ -78,6 +79,8 @@ struct ipa_wdi2;
  * @modem_state:	State of modem (stopped, running)
  * @modem_netdev:	Network device structure used for modem
  * @qmi:		QMI information
+ * @fw_load_work:	Delayed work for async self-init firmware loading
+ * @fw_load_retries:	Remaining retry count for async firmware loading
  */
 struct ipa {
 	struct gsi gsi;
@@ -148,6 +151,8 @@ struct ipa {
 	atomic_t modem_state;		/* enum ipa_modem_state */
 	struct net_device *modem_netdev;
 	struct ipa_qmi qmi;
+	struct delayed_work fw_load_work;
+	unsigned int fw_load_retries;
 };
 
 /**
