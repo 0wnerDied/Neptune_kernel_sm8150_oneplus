@@ -6,6 +6,7 @@
 #include <linux/module.h>
 #include <linux/netlink.h>
 #include <linux/qrtr.h>
+#include <linux/rcupdate.h>
 #include <linux/termios.h>	/* For TIOCINQ/OUTQ */
 #include <linux/spinlock.h>
 #include <linux/wait.h>
@@ -127,6 +128,7 @@ static DEFINE_XARRAY_ALLOC(qrtr_ports);
  * @rx_queue: receive queue
  * @item: list item for broadcast list
  * @say_hello: delayed work for sending hello packet
+ * @rcu: RCU head for deferred node freeing
  */
 struct qrtr_node {
 	struct mutex ep_lock;
@@ -143,6 +145,7 @@ struct qrtr_node {
 	struct sk_buff_head rx_queue;
 	struct list_head item;
 	struct delayed_work say_hello;
+	struct rcu_head rcu;
 };
 
 /**
@@ -204,15 +207,7 @@ static void __qrtr_node_release(struct kref *kref)
 	xa_for_each(&node->qrtr_tx_flow, index, flow)
 		kfree(flow);
 	xa_destroy(&node->qrtr_tx_flow);
-	kfree(node);
-}
-
-/* Increment reference to node. */
-static struct qrtr_node *qrtr_node_acquire(struct qrtr_node *node)
-{
-	if (node)
-		kref_get(&node->ref);
-	return node;
+	kfree_rcu(node, rcu);
 }
 
 /* Decrement reference to node and release as necessary. */
@@ -276,20 +271,23 @@ static int qrtr_tx_wait(struct qrtr_node *node, int dest_node, int dest_port,
 	if (type != QRTR_TYPE_DATA)
 		return 0;
 
-	mutex_lock(&node->qrtr_tx_lock);
 	flow = xa_load(&node->qrtr_tx_flow, key);
 	if (!flow) {
-		flow = kzalloc_obj(*flow);
-		if (flow) {
-			init_waitqueue_head(&flow->resume_tx);
-			if (xa_err(xa_store(&node->qrtr_tx_flow, key, flow,
-					    GFP_KERNEL))) {
-				kfree(flow);
-				flow = NULL;
+		mutex_lock(&node->qrtr_tx_lock);
+		flow = xa_load(&node->qrtr_tx_flow, key);
+		if (!flow) {
+			flow = kzalloc_obj(*flow);
+			if (flow) {
+				init_waitqueue_head(&flow->resume_tx);
+				if (xa_err(xa_store(&node->qrtr_tx_flow, key, flow,
+						    GFP_KERNEL))) {
+					kfree(flow);
+					flow = NULL;
+				}
 			}
 		}
+		mutex_unlock(&node->qrtr_tx_lock);
 	}
-	mutex_unlock(&node->qrtr_tx_lock);
 
 	/* Set confirm_rx if we where unable to find and allocate a flow */
 	if (!flow)
@@ -352,13 +350,15 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 	size_t len = skb->len;
 	int rc, confirm_rx;
 
-	mutex_lock(&node->ep_lock);
-	if (!node->hello_sent && type != QRTR_TYPE_HELLO) {
+	if (unlikely(!READ_ONCE(node->hello_sent) && type != QRTR_TYPE_HELLO)) {
+		mutex_lock(&node->ep_lock);
+		if (!node->hello_sent) {
+			mutex_unlock(&node->ep_lock);
+			kfree_skb(skb);
+			return -EAGAIN;
+		}
 		mutex_unlock(&node->ep_lock);
-		kfree_skb(skb);
-		return -EAGAIN;
 	}
-	mutex_unlock(&node->ep_lock);
 
 	confirm_rx = qrtr_tx_wait(node, to->sq_node, to->sq_port, type);
 	if (confirm_rx < 0) {
@@ -392,7 +392,7 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 		else
 			kfree_skb(skb);
 		if (!rc && type == QRTR_TYPE_HELLO)
-			node->hello_sent = true;
+			WRITE_ONCE(node->hello_sent, true);
 		mutex_unlock(&node->ep_lock);
 	}
 	/* Need to ensure that a subsequent message carries the otherwise lost
@@ -413,14 +413,12 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 static struct qrtr_node *qrtr_node_lookup(unsigned int nid)
 {
 	struct qrtr_node *node;
-	unsigned long flags;
 
-	mutex_lock(&qrtr_node_lock);
-	spin_lock_irqsave(&qrtr_nodes_lock, flags);
+	rcu_read_lock();
 	node = radix_tree_lookup(&qrtr_nodes, nid);
-	node = qrtr_node_acquire(node);
-	spin_unlock_irqrestore(&qrtr_nodes_lock, flags);
-	mutex_unlock(&qrtr_node_lock);
+	if (node && !kref_get_unless_zero(&node->ref))
+		node = NULL;
+	rcu_read_unlock();
 
 	return node;
 }
@@ -435,6 +433,9 @@ static void qrtr_node_assign(struct qrtr_node *node, unsigned int nid)
 	unsigned long flags;
 
 	if (nid == QRTR_EP_NID_AUTO)
+		return;
+
+	if (likely(READ_ONCE(node->nid) == nid))
 		return;
 
 	spin_lock_irqsave(&qrtr_nodes_lock, flags);
@@ -667,7 +668,7 @@ void qrtr_endpoint_hello(struct qrtr_endpoint *ep)
 	struct qrtr_node *node = ep->node;
 
 	mutex_lock(&node->ep_lock);
-	node->hello_sent = false;
+	WRITE_ONCE(node->hello_sent, false);
 	mutex_unlock(&node->ep_lock);
 
 	schedule_delayed_work(&node->say_hello, 0);

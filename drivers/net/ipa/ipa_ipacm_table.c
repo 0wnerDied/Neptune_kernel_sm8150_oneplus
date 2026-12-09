@@ -473,7 +473,6 @@ static int ipa_ipacm_group_prepare(struct ipa *ipa, struct ipa_ipacm_table_group
 	if (ret)
 		return ret;
 	data = group->next.addr;
-	memset(data, 0, size);
 
 	list_for_each_entry(entry, &group->rules, list)
 		if (entry->next && !entry->after_modem)

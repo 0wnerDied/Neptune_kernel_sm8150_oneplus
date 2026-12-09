@@ -45,6 +45,7 @@
 #define QSEECOM_MAX_FW_SIZE	SZ_16M
 #define QSEECOM_DEREGISTER_RETRIES	10
 #define QSEECOM_SG_MAX_SEGMENTS	4096
+#define QSEECOM_MODFD_CACHE_MAX	SZ_64K
 #define QSEECOM_SG_OFFSET_MASK	GENMASK(29, 0)
 #define QSEECOM_SG_64BIT	BIT(30)
 #define QSEECOM_SG_CONTIGUOUS	BIT(31)
@@ -100,6 +101,7 @@ struct qseecom_modfd_call {
 	size_t size;
 };
 
+static struct qseecom_modfd_call *qseecom_modfd_cache;
 static struct qseecom_modfd_call *qseecom_stalled_modfd;
 
 enum qseecom_listener_state {
@@ -265,17 +267,31 @@ static int qseecom_query_app(struct qseecom_session *session, void __user *arg)
 	return -EEXIST;
 }
 
+static bool qseecom_vma_matches(const struct vm_area_struct *vma,
+				const struct dma_buf *dmabuf,
+				unsigned long base, u32 size)
+{
+	return vma && vma->vm_start == base && vma->vm_file == dmabuf->file &&
+	       !vma->vm_pgoff && (vma->vm_flags & VM_SHARED) &&
+	       (vma->vm_flags & VM_WRITE) && vma->vm_end - vma->vm_start >= size;
+}
+
 static bool qseecom_buffer_mapped(struct mm_struct *mm, struct dma_buf *dmabuf,
 				  unsigned long base, u32 size)
 {
 	struct vm_area_struct *vma;
 	bool matches;
 
+	vma = lock_vma_under_rcu(mm, base);
+	if (vma) {
+		matches = qseecom_vma_matches(vma, dmabuf, base, size);
+		vma_end_read(vma);
+		return matches;
+	}
+
 	mmap_read_lock(mm);
 	vma = vma_lookup(mm, base);
-	matches = vma && vma->vm_start == base && vma->vm_file == dmabuf->file &&
-		  !vma->vm_pgoff && (vma->vm_flags & VM_SHARED) &&
-		  (vma->vm_flags & VM_WRITE) && vma->vm_end - vma->vm_start >= size;
+	matches = qseecom_vma_matches(vma, dmabuf, base, size);
 	mmap_read_unlock(mm);
 	return matches;
 }
@@ -1147,6 +1163,71 @@ static int qseecom_patch_modfd_entry(const struct qseecom_ion_fd_info *fd,
 	return 0;
 }
 
+static struct qseecom_modfd_call *qseecom_acquire_modfd_call(size_t call_size)
+{
+	struct qseecom_modfd_call *call;
+
+	lockdep_assert_held(&qseecom_transport_lock);
+
+	if (call_size <= QSEECOM_MODFD_CACHE_MAX) {
+		size_t alloc_size = PAGE_ALIGN(call_size);
+
+		call = qseecom_modfd_cache;
+		if (!call) {
+			call = kzalloc_obj(*call);
+			if (!call)
+				return NULL;
+			call->data = dma_alloc_coherent(qseecom_dev, alloc_size,
+							&call->dma, GFP_KERNEL);
+			if (!call->data) {
+				kfree(call);
+				return NULL;
+			}
+			call->size = alloc_size;
+			qseecom_modfd_cache = call;
+		} else {
+			if (call->size < call_size) {
+				dma_addr_t dma;
+				void *data;
+
+				data = dma_alloc_coherent(qseecom_dev, alloc_size,
+							  &dma, GFP_KERNEL);
+				if (!data)
+					return NULL;
+				dma_free_coherent(qseecom_dev, call->size,
+						  call->data, call->dma);
+				call->data = data;
+				call->dma = dma;
+				call->size = alloc_size;
+			}
+			memset(call->buffers, 0, sizeof(call->buffers));
+			memset(call->sg_info, 0, sizeof(call->sg_info));
+		}
+		return call;
+	}
+
+	call = kzalloc_obj(*call);
+	if (!call)
+		return NULL;
+	call->data = dma_alloc_coherent(qseecom_dev, call_size, &call->dma, GFP_KERNEL);
+	if (!call->data) {
+		kfree(call);
+		return NULL;
+	}
+	call->size = call_size;
+	return call;
+}
+
+static void qseecom_release_modfd_call(struct qseecom_modfd_call *call)
+{
+	lockdep_assert_held(&qseecom_transport_lock);
+
+	if (call == qseecom_modfd_cache)
+		return;
+	dma_free_coherent(qseecom_dev, call->size, call->data, call->dma);
+	kfree(call);
+}
+
 static int qseecom_send_modfd_cmd(struct qseecom_session *session,
 				  void __user *arg, bool is_64bit)
 {
@@ -1182,20 +1263,13 @@ static int qseecom_send_modfd_cmd(struct qseecom_session *session,
 	if (!qseecom_transport_ready())
 		return -ESHUTDOWN;
 
-	call = kzalloc_obj(*call);
+	call = qseecom_acquire_modfd_call((size_t)req.cmd_req_len + req.resp_len);
 	if (!call)
 		return -ENOMEM;
 
-	call->size = req.cmd_req_len + req.resp_len;
-	call->data = dma_alloc_coherent(qseecom_dev, call->size, &call->dma, GFP_KERNEL);
-	if (!call->data) {
-		ret = -ENOMEM;
-		goto free_call;
-	}
-
 	ret = dma_buf_vmap_unlocked(buffer->dmabuf, &shared);
 	if (ret)
-		goto free_data;
+		goto release_call;
 
 	/* Stage the command privately so its physical fixups stay immutable. */
 	iosys_map_memcpy_from(call->data, &shared, cmd_offset, req.cmd_req_len);
@@ -1215,6 +1289,8 @@ static int qseecom_send_modfd_cmd(struct qseecom_session *session,
 					   qseecom_dispatch_listener, &pending);
 	if (pending) {
 		/* Firmware still owns the staging memory and its payload references. */
+		if (call == qseecom_modfd_cache)
+			qseecom_modfd_cache = NULL;
 		qseecom_stalled_modfd = call;
 		dma_buf_vunmap_unlocked(buffer->dmabuf, &shared);
 		dev_err(qseecom_dev, "unfinished app %u modfd command: %pe\n",
@@ -1236,10 +1312,8 @@ unmap_shared:
 	dma_buf_vunmap_unlocked(buffer->dmabuf, &shared);
 	for (i = 0; i < QSEECOM_MAX_ION_FD; i++)
 		qseecom_put_buffer(&call->buffers[i].buffer);
-free_data:
-	dma_free_coherent(qseecom_dev, call->size, call->data, call->dma);
-free_call:
-	kfree(call);
+release_call:
+	qseecom_release_modfd_call(call);
 	return ret;
 }
 
@@ -1474,8 +1548,16 @@ static void qseecom_legacy_remove(struct platform_device *pdev)
 	 * Drain in-flight SCM calls. The device and unreleased firmware
 	 * allocations stay pinned until reboot.
 	 */
-	scoped_guard(mutex, &qseecom_transport_lock)
+	scoped_guard(mutex, &qseecom_transport_lock) {
+		if (qseecom_modfd_cache) {
+			dma_free_coherent(qseecom_dev, qseecom_modfd_cache->size,
+					  qseecom_modfd_cache->data,
+					  qseecom_modfd_cache->dma);
+			kfree(qseecom_modfd_cache);
+			qseecom_modfd_cache = NULL;
+		}
 		qseecom_misc.parent = NULL;
+	}
 }
 
 static const struct of_device_id qseecom_legacy_of_match[2] = {

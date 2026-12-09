@@ -17,7 +17,6 @@
 #include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
-#include <linux/refcount.h>
 #include <linux/scatterlist.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
@@ -102,11 +101,6 @@ struct ipa_wdi2_channel {
 	bool companion_pointer_mapped;
 	bool active_vote;
 	bool force_clear;
-};
-
-struct ipa_wdi2_buffer_page {
-	refcount_t refs;
-	phys_addr_t phys;
 };
 
 struct ipa_wdi2_rx_handler {
@@ -458,16 +452,34 @@ static int ipa_wdi2_buffer_range(struct ipa_wdi2 *wdi, dma_addr_t iova,
 	return 0;
 }
 
+static inline void *ipa_wdi2_encode_page(phys_addr_t phys, unsigned int refs)
+{
+	return xa_mk_value((unsigned long)(phys & PAGE_MASK) | ((unsigned long)refs << 1));
+}
+
+static inline phys_addr_t ipa_wdi2_entry_phys(const void *entry)
+{
+	return (phys_addr_t)(xa_to_value(entry) & PAGE_MASK);
+}
+
+static inline unsigned int ipa_wdi2_entry_refs(const void *entry)
+{
+	return (xa_to_value(entry) & ~PAGE_MASK) >> 1;
+}
+
 static void ipa_wdi2_put_buffer_page(struct ipa_wdi2 *wdi, dma_addr_t iova)
 {
 	struct xarray *pages = &wdi->buffer_pages;
 	unsigned long pfn = iova >> PAGE_SHIFT;
-	struct ipa_wdi2_buffer_page *page = xa_load(pages, pfn);
+	void *entry = xa_load(pages, pfn);
+	phys_addr_t pa = ipa_wdi2_entry_phys(entry);
+	unsigned int refs = ipa_wdi2_entry_refs(entry);
 
-	if (refcount_dec_and_test(&page->refs)) {
+	if (refs <= 1) {
 		__xa_erase(pages, pfn);
 		WARN_ON_ONCE(iommu_unmap(wdi->domain, iova, PAGE_SIZE) != PAGE_SIZE);
-		kfree(page);
+	} else {
+		__xa_store(pages, pfn, ipa_wdi2_encode_page(pa, refs - 1), GFP_ATOMIC);
 	}
 }
 
@@ -475,7 +487,6 @@ int ipa_wdi2_map_buffer(struct ipa_wdi2 *wdi, dma_addr_t wlan_iova, phys_addr_t 
 			size_t len)
 {
 	struct xarray *pages = &wdi->buffer_pages;
-	struct ipa_wdi2_buffer_page *page;
 	dma_addr_t iova, last;
 	unsigned long flags;
 	phys_addr_t pa;
@@ -494,38 +505,41 @@ int ipa_wdi2_map_buffer(struct ipa_wdi2 *wdi, dma_addr_t wlan_iova, phys_addr_t 
 	for (iova = wlan_iova, pa = phys; iova <= last;
 	     iova += PAGE_SIZE, pa += PAGE_SIZE) {
 		unsigned long pfn = iova >> PAGE_SHIFT;
+		void *entry;
 
 		if (iommu_iova_to_phys(wdi->wlan_domain, iova) != pa) {
 			ret = -EINVAL;
 			goto unwind;
 		}
-		page = xa_load(pages, pfn);
-		if (page) {
-			if (page->phys != pa) {
+		entry = xa_load(pages, pfn);
+		if (entry) {
+			unsigned int refs;
+
+			if (ipa_wdi2_entry_phys(entry) != pa) {
 				ret = -EBUSY;
 				goto unwind;
 			}
-			refcount_inc(&page->refs);
+			refs = ipa_wdi2_entry_refs(entry);
+			if (refs + 1 >= (PAGE_SIZE >> 1)) {
+				ret = -EOVERFLOW;
+				goto unwind;
+			}
+			__xa_store(pages, pfn, ipa_wdi2_encode_page(pa, refs + 1),
+				   GFP_ATOMIC);
 			continue;
 		}
 
-		page = kmalloc_obj(*page, GFP_ATOMIC);
-		if (!page) {
-			ret = -ENOMEM;
+		if (pa > (phys_addr_t)(LONG_MAX & PAGE_MASK)) {
+			ret = -ERANGE;
 			goto unwind;
 		}
-		page->phys = pa;
-		refcount_set(&page->refs, 1);
-		ret = __xa_insert(pages, pfn, page, GFP_ATOMIC);
-		if (ret) {
-			kfree(page);
+		ret = __xa_insert(pages, pfn, ipa_wdi2_encode_page(pa, 1), GFP_ATOMIC);
+		if (ret)
 			goto unwind;
-		}
 		ret = iommu_map(wdi->domain, iova, pa, PAGE_SIZE,
 				IOMMU_READ | IOMMU_WRITE, GFP_ATOMIC);
 		if (ret) {
 			__xa_erase(pages, pfn);
-			kfree(page);
 			goto unwind;
 		}
 	}
@@ -546,7 +560,6 @@ int ipa_wdi2_unmap_buffer(struct ipa_wdi2 *wdi, dma_addr_t wlan_iova, phys_addr_
 			  size_t len)
 {
 	struct xarray *pages = &wdi->buffer_pages;
-	const struct ipa_wdi2_buffer_page *page;
 	dma_addr_t iova, last;
 	unsigned long flags;
 	phys_addr_t pa;
@@ -563,8 +576,9 @@ int ipa_wdi2_unmap_buffer(struct ipa_wdi2 *wdi, dma_addr_t wlan_iova, phys_addr_
 	xa_lock_irqsave(pages, flags);
 	for (iova = wlan_iova, pa = phys; iova <= last;
 	     iova += PAGE_SIZE, pa += PAGE_SIZE) {
-		page = xa_load(pages, iova >> PAGE_SHIFT);
-		if (!page || page->phys != pa) {
+		const void *entry = xa_load(pages, iova >> PAGE_SHIFT);
+
+		if (!entry || ipa_wdi2_entry_phys(entry) != pa) {
 			ret = -ENOENT;
 			goto unlock;
 		}

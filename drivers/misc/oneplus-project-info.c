@@ -105,6 +105,72 @@ static const struct project_info_name_entry cpu_names[] = {
 	{ 361, "SM8150P_SDX55M" },
 };
 
+struct project_info_board_rev {
+	u32 prj_version;
+	u32 hw_version;
+	const char *name;
+};
+
+static const struct project_info_board_rev mainboard_revs[] = {
+	{ 1, 11, "T0" },
+	{ 1, 12, "EVT1" },
+	{ 1, 13, "EVT2" },
+	{ 1, 55, "AM EVT2" },
+	{ 1, 54, "EU EVT2" },
+	{ 1, 14, "EVT3" },
+	{ 1, 53, "AM EVT3" },
+	{ 1, 52, "EU EVT3" },
+	{ 1, 15, "DVT" },
+	{ 1, 21, "PVT" },
+	{ 1, 22, "MP" },
+	{ 2, 11, "T0" },
+	{ 2, 13, "CS EVT1" },
+	{ 2, 14, "EVT2" },
+	{ 2, 15, "DVT" },
+	{ 2, 21, "PVT" },
+	{ 2, 22, "MP" },
+	{ 2, 24, "USS EVT" },
+	{ 2, 25, "USS DVT" },
+	{ 2, 31, "USS PVT" },
+	{ 2, 42, "T0" },
+	{ 2, 43, "EVT1" },
+	{ 2, 44, "EVT2" },
+	{ 2, 45, "EVT2" },
+	{ 2, 51, "DVT1" },
+	{ 2, 52, "DVT2" },
+	{ 2, 53, "PVT" },
+	{ 2, 54, "MP" },
+	{ 3, 11, "T0" },
+	{ 3, 12, "EVT1" },
+	{ 3, 13, "DVT" },
+	{ 3, 14, "PVT" },
+	{ 3, 15, "MP" },
+	{ 4, 11, "T0" },
+	{ 4, 12, "EVT1" },
+	{ 4, 52, "EVT SEC" },
+	{ 4, 13, "DVT" },
+	{ 4, 14, "PVT" },
+	{ 4, 15, "MP" },
+	{ 5, 11, "T0" },
+	{ 5, 12, "EVT1" },
+	{ 5, 13, "DVT" },
+	{ 5, 14, "PVT" },
+	{ 5, 15, "MP" },
+};
+
+static const char *lookup_board_rev(u32 prj_version, u32 hw_version)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(mainboard_revs); i++) {
+		if (mainboard_revs[i].prj_version == prj_version &&
+		    mainboard_revs[i].hw_version == hw_version)
+			return mainboard_revs[i].name;
+	}
+
+	return "Unknown";
+}
+
 static struct project_info_state pinfo = {
 	.lock = __MUTEX_INITIALIZER(pinfo.lock),
 };
@@ -335,24 +401,22 @@ static const struct attribute_group project_info_group = {
 static ssize_t comp_ddr_show(struct kobject *kobj,
 			     struct kobj_attribute *attr, char *buf)
 {
-	const char *vendor;
+	const char *vendor, *node;
+	u32 reserve, fw;
 
 	project_info_ensure_smem(&pinfo);
 	vendor = lookup_name(ddr_vendors, ARRAY_SIZE(ddr_vendors),
 			     READ_ONCE(pinfo.smem.ddr_manufacture_info));
-	return sysfs_emit(buf, "VER:\tsize_%luG_r_%u_c_%u\nMANU:\t%s\n",
+	reserve = READ_ONCE(pinfo.smem.ddr_reserve_info);
+	fw = READ_ONCE(pinfo.smem.ddr_fw_version);
+	node = reserve == 0x05 ? "20nm" : (reserve == 0x06 ? "18nm" : "");
+	return sysfs_emit(buf, "VER:\tsize_%luG_r_%u_c_%u\nMANU:\t%s %s %u.%u\n",
 			  project_info_ddr_size_gb(),
 			  READ_ONCE(pinfo.smem.ddr_row),
-			  READ_ONCE(pinfo.smem.ddr_column), vendor);
+			  READ_ONCE(pinfo.smem.ddr_column), vendor, node,
+			  fw >> 16, fw & 0xffff);
 }
 static struct kobj_attribute comp_attr_ddr = __ATTR(ddr, 0444, comp_ddr_show, NULL);
-
-static ssize_t comp_ufs_show(struct kobject *kobj,
-			     struct kobj_attribute *attr, char *buf)
-{
-	return sysfs_emit(buf, "VER:\tUFS 3.0\nMANU:\tN/A\n");
-}
-static struct kobj_attribute comp_attr_ufs = __ATTR(ufs, 0444, comp_ufs_show, NULL);
 
 static ssize_t comp_cpu_show(struct kobject *kobj,
 			     struct kobj_attribute *attr, char *buf)
@@ -369,14 +433,27 @@ static struct kobj_attribute comp_attr_cpu = __ATTR(cpu, 0444, comp_cpu_show, NU
 static ssize_t comp_mainboard_show(struct kobject *kobj,
 				   struct kobj_attribute *attr, char *buf)
 {
+	u32 prj, hw;
+
 	project_info_ensure_smem(&pinfo);
-	return sysfs_emit(buf, "VER:\t%u %u %s\nMANU:\tONEPLUS\n",
-			  READ_ONCE(pinfo.smem.prj_version),
-			  READ_ONCE(pinfo.smem.hw_version),
-			  pinfo.project_name);
+	prj = READ_ONCE(pinfo.smem.prj_version);
+	hw = READ_ONCE(pinfo.smem.hw_version);
+	return sysfs_emit(buf, "VER:\t%u %u %s %s\nMANU:\tONEPLUS\n",
+			  prj, hw, pinfo.project_name,
+			  lookup_board_rev(prj, hw));
 }
 static struct kobj_attribute comp_attr_mainboard =
 	__ATTR(mainboard, 0444, comp_mainboard_show, NULL);
+
+static ssize_t comp_aboard_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	project_info_ensure_smem(&pinfo);
+	return sysfs_emit(buf, "VER:\t%u\nMANU:\tONEPLUS\n",
+			  READ_ONCE(pinfo.smem.a_board_version));
+}
+static struct kobj_attribute comp_attr_Aboard =
+	__ATTR(Aboard, 0444, comp_aboard_show, NULL);
 
 static ssize_t comp_rf_version_show(struct kobject *kobj,
 				    struct kobj_attribute *attr, char *buf)
@@ -388,11 +465,66 @@ static ssize_t comp_rf_version_show(struct kobject *kobj,
 static struct kobj_attribute comp_attr_rf_version =
 	__ATTR(rf_version, 0444, comp_rf_version_show, NULL);
 
+#define PROJECT_INFO_COMP_STATIC(_name, _ver, _manu)			\
+static ssize_t comp_##_name##_show(struct kobject *kobj,		\
+				   struct kobj_attribute *attr,		\
+				   char *buf)				\
+{									\
+	return sysfs_emit(buf, "VER:\t%s\nMANU:\t%s\n", _ver, _manu);	\
+}									\
+static struct kobj_attribute comp_attr_##_name =			\
+	__ATTR(_name, 0444, comp_##_name##_show, NULL)
+
+PROJECT_INFO_COMP_STATIC(emmc, "N/A", "N/A");
+PROJECT_INFO_COMP_STATIC(f_camera, "imx471", "Sony");
+PROJECT_INFO_COMP_STATIC(r_camera, "imx586", "Sony");
+PROJECT_INFO_COMP_STATIC(second_r_camera, "s5k3m5", "Samsung");
+PROJECT_INFO_COMP_STATIC(third_r_camera, "imx481", "Sony");
+PROJECT_INFO_COMP_STATIC(r_ois, "N/A", "N/A");
+PROJECT_INFO_COMP_STATIC(second_r_ois, "N/A", "N/A");
+PROJECT_INFO_COMP_STATIC(r_module, "N/A", "N/A");
+PROJECT_INFO_COMP_STATIC(f_module, "N/A", "N/A");
+PROJECT_INFO_COMP_STATIC(tp, "SY761", "SY761");
+PROJECT_INFO_COMP_STATIC(lcd, "DSC", "SAMSUNG");
+PROJECT_INFO_COMP_STATIC(wcn, "WCN3998", "QualComm");
+PROJECT_INFO_COMP_STATIC(l_sensor, "N/A", "N/A");
+PROJECT_INFO_COMP_STATIC(g_sensor, "N/A", "N/A");
+PROJECT_INFO_COMP_STATIC(m_sensor, "N/A", "N/A");
+PROJECT_INFO_COMP_STATIC(gyro, "N/A", "N/A");
+PROJECT_INFO_COMP_STATIC(backlight, "SAMSUNG", "SAMSUNG");
+PROJECT_INFO_COMP_STATIC(fingerprints, "goodix9508", "goodix");
+PROJECT_INFO_COMP_STATIC(touch_key, "SY761", "SY761");
+PROJECT_INFO_COMP_STATIC(ufs, "UFS 3.0", "N/A");
+PROJECT_INFO_COMP_STATIC(nfc, "NQ330", "NXP");
+PROJECT_INFO_COMP_STATIC(fast_charge, "N/A", "ONEPLUS");
+
 static struct attribute *component_info_attrs[] = {
 	&comp_attr_ddr.attr,
-	&comp_attr_ufs.attr,
-	&comp_attr_cpu.attr,
+	&comp_attr_emmc.attr,
+	&comp_attr_f_camera.attr,
+	&comp_attr_r_camera.attr,
+	&comp_attr_second_r_camera.attr,
+	&comp_attr_third_r_camera.attr,
+	&comp_attr_r_ois.attr,
+	&comp_attr_second_r_ois.attr,
+	&comp_attr_r_module.attr,
+	&comp_attr_f_module.attr,
+	&comp_attr_tp.attr,
+	&comp_attr_lcd.attr,
+	&comp_attr_wcn.attr,
+	&comp_attr_l_sensor.attr,
+	&comp_attr_g_sensor.attr,
+	&comp_attr_m_sensor.attr,
+	&comp_attr_gyro.attr,
+	&comp_attr_backlight.attr,
 	&comp_attr_mainboard.attr,
+	&comp_attr_fingerprints.attr,
+	&comp_attr_touch_key.attr,
+	&comp_attr_ufs.attr,
+	&comp_attr_Aboard.attr,
+	&comp_attr_nfc.attr,
+	&comp_attr_fast_charge.attr,
+	&comp_attr_cpu.attr,
 	&comp_attr_rf_version.attr,
 	NULL,
 };
@@ -426,6 +558,13 @@ static int devinfo_ufs_show(struct seq_file *m, void *v)
 static int devinfo_ufs_version_show(struct seq_file *m, void *v)
 {
 	seq_puts(m, "3.0\n");
+	return 0;
+}
+
+static int devinfo_tp_show(struct seq_file *m, void *v)
+{
+	seq_puts(m, "Device version:\t\tSY761\n");
+	seq_puts(m, "Device manufacture:\tSY761\n");
 	return 0;
 }
 
@@ -490,6 +629,7 @@ static void __init project_info_init_procfs(struct project_info_state *st)
 	proc_create_single("ufs", 0444, st->devinfo_dir, devinfo_ufs_show);
 	proc_create_single("ufs_version", 0444, st->devinfo_dir,
 			   devinfo_ufs_version_show);
+	proc_create_single("tp", 0444, st->devinfo_dir, devinfo_tp_show);
 }
 
 static int __init oneplus_project_info_init(void)

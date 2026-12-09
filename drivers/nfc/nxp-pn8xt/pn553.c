@@ -263,11 +263,25 @@ static const struct file_operations pn553_fops = {
 #endif
 };
 
+#if defined(DEBUG) || defined(CONFIG_DYNAMIC_DEBUG)
+static bool pn553_rom_debug_enabled(void)
+{
+#ifdef DEBUG
+	return true;
+#else
+	DEFINE_DYNAMIC_DEBUG_METADATA(descriptor, "boot ROM hardware version probe");
+	return DYNAMIC_DEBUG_BRANCH(descriptor);
+#endif
+}
+
 static int pn553_read_rom_version(struct pn8xt_nfc *nfc)
 {
 	/* Boot ROM Get Version frame, including its CRC. */
 	static const u8 get_version[] = { 0x00, 0x04, 0xf1, 0x00, 0x00, 0x00, 0x6e, 0xef };
 	int level, ret;
+
+	if (!pn553_rom_debug_enabled())
+		return 0;
 
 	ret = pn8xt_power_ioctl(nfc->power, PN8XT_SET_PWR, PN553_DOWNLOAD_RESET);
 	if (ret)
@@ -301,6 +315,12 @@ power_off:
 	pn8xt_power_ioctl(nfc->power, PN8XT_SET_PWR, PN553_POWER_OFF);
 	return ret;
 }
+#else
+static inline int pn553_read_rom_version(struct pn8xt_nfc *nfc)
+{
+	return 0;
+}
+#endif
 
 static int pn553_probe(struct i2c_client *client)
 {
