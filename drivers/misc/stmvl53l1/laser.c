@@ -12,7 +12,6 @@
 #include <linux/limits.h>
 #include <linux/module.h>
 #include <linux/pm.h>
-#include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -28,8 +27,24 @@
 #define STMVL53L1_TIMING_BUDGET_US	30000
 #define STMVL53L1_DEFAULT_POLL_DELAY_MS	30
 #define STMVL53L1_SAMPLE_TIMEOUT_MS	1000
-#define STMVL53L1_PRESET_PARAM		6
 #define STMVL53L1_INPUT_NAME		"STM VL53L1 proximity sensor"
+
+enum stmvl53l1_param_name {
+	STMVL53L1_XTALKENABLE_PAR = 2,
+	STMVL53L1_DEVICEMODE_PAR = 6,
+	STMVL53L1_POLLDELAY_PAR = 10,
+	STMVL53L1_TIMINGBUDGET_PAR = 11,
+	STMVL53L1_DISTANCEMODE_PAR = 12,
+	STMVL53L1_OUTPUTMODE_PAR = 13,
+	STMVL53L1_FORCEDEVICEONEN_PAR = 14,
+	STMVL53L1_LASTERROR_PAR = 15,
+	STMVL53L1_OFFSETCORRECTIONMODE_PAR = 16,
+	STMVL53L1_OPTICALCENTER_PAR = 17,
+	STMVL53L1_DMAXREFLECTANCE_PAR = 18,
+	STMVL53L1_DMAXMODE_PAR = 19,
+	STMVL53L1_SMUDGECORRECTIONMODE_PAR = 21,
+	STMVL53L1_ISXTALKVALUECHANGED_PAR = 22,
+};
 
 struct stmvl53l1_param {
 	u32 is_read;
@@ -37,6 +52,19 @@ struct stmvl53l1_param {
 	s32 value;
 	s32 value2;
 	s32 status;
+};
+
+struct stmvl53l1_roi_t {
+	s32 is_read;
+	struct {
+		u8 NumberOfRoi;
+		VL53L1_UserRoi_t UserRois[1];
+	} roi_cfg;
+};
+
+struct stmvl53l1_roi_full {
+	s32 is_read;
+	VL53L1_RoiConfig_t roi_cfg;
 };
 
 struct stmvl53l1_calibration {
@@ -48,26 +76,41 @@ struct stmvl53l1_calibration {
 #define STMVL53L1_START		_IO('p', 0x01)
 #define STMVL53L1_STOP		_IO('p', 0x05)
 #define STMVL53L1_PARAM		_IOWR('p', 0x0d, struct stmvl53l1_param)
+#define STMVL53L1_ROI		_IOWR('p', 0x0e, struct stmvl53l1_roi_t)
 #define STMVL53L1_SINGLE		_IOWR('p', 0x10, VL53L1_RangingMeasurementData_t)
 #define STMVL53L1_MULTI		_IOR('p', 0x11, VL53L1_MultiRangingData_t)
 #define STMVL53L1_CALIBRATION	_IOWR('p', 0x12, struct stmvl53l1_calibration)
 
 static_assert(sizeof(struct stmvl53l1_param) == 20);
+static_assert(sizeof(struct stmvl53l1_roi_t) == 12);
+static_assert(offsetof(struct stmvl53l1_roi_full, roi_cfg.UserRois[0]) == 5);
 static_assert(sizeof(VL53L1_RangingMeasurementData_t) == 28);
 static_assert(sizeof(VL53L1_MultiRangingData_t) == 112);
 static_assert(sizeof(struct stmvl53l1_calibration) == 376);
+
+static const VL53L1_RoiConfig_t stmvl53l1_default_roi = {
+	.NumberOfRoi = 4,
+	.UserRois = {
+		{ .TopLeftX = 0, .TopLeftY = 15, .BotRightX = 7, .BotRightY = 8 },
+		{ .TopLeftX = 8, .TopLeftY = 15, .BotRightX = 15, .BotRightY = 8 },
+		{ .TopLeftX = 0, .TopLeftY = 7, .BotRightX = 7, .BotRightY = 0 },
+		{ .TopLeftX = 8, .TopLeftY = 7, .BotRightX = 15, .BotRightY = 0 },
+	},
+};
 
 struct stmvl53l1_file {
 	struct stmvl53l1 *data;
 	u32 sequence;
 };
 
-static const struct regmap_config stmvl53l1_regmap = {
-	.reg_bits = 16,
-	.val_bits = 8,
-	.reg_format_endian = REGMAP_ENDIAN_BIG,
-	.max_register = U16_MAX,
-};
+static int stmvl53l1_check_status(struct stmvl53l1 *data, VL53L1_Error status)
+{
+	if (!status)
+		return 0;
+
+	data->last_error = status;
+	return -EIO;
+}
 
 static bool stmvl53l1_histogram_mode(VL53L1_PresetModes mode)
 {
@@ -86,6 +129,7 @@ static int stmvl53l1_power_off(struct stmvl53l1 *data)
 		if (!vdd_ret)
 			data->vdd_enabled = false;
 	}
+	data->powered_on = false;
 
 	return ret ?: enable_ret ?: vdd_ret;
 }
@@ -97,8 +141,12 @@ static void stmvl53l1_power_off_action(void *priv)
 
 static int stmvl53l1_power_on(struct stmvl53l1 *data)
 {
-	unsigned int model;
+	VL53L1_Error status;
+	u8 model;
 	int ret;
+
+	if (data->powered_on)
+		return 0;
 
 	ret = gpiod_set_value_cansleep(data->reset, 1);
 	if (ret)
@@ -120,25 +168,29 @@ static int stmvl53l1_power_on(struct stmvl53l1 *data)
 	if (ret)
 		goto power_off;
 
-	fsleep(1200);
-	if (VL53L1_WaitDeviceBooted(&data->sensor)) {
-		ret = -EIO;
+	status = VL53L1_WaitDeviceBooted(&data->sensor);
+	if (status) {
+		ret = stmvl53l1_check_status(data, status);
 		goto power_off;
 	}
 
-	ret = regmap_read(data->regmap, VL53L1_IDENTIFICATION__MODEL_ID, &model);
-	if (ret)
+	status = VL53L1_RdByte(&data->sensor, VL53L1_IDENTIFICATION__MODEL_ID, &model);
+	if (status) {
+		ret = stmvl53l1_check_status(data, status);
 		goto power_off;
+	}
 	if (model != STMVL53L1_MODEL_ID) {
 		ret = -ENODEV;
 		goto power_off;
 	}
 
-	if (VL53L1_DataInit(&data->sensor)) {
-		ret = -EIO;
+	status = VL53L1_DataInit(&data->sensor);
+	if (status) {
+		ret = stmvl53l1_check_status(data, status);
 		goto power_off;
 	}
 
+	data->powered_on = true;
 	return 0;
 
 power_off:
@@ -148,38 +200,42 @@ power_off:
 
 static int stmvl53l1_configure(struct stmvl53l1 *data)
 {
-	VL53L1_RoiConfig_t roi = {
-		.NumberOfRoi = 4,
-		.UserRois = {
-			{ .TopLeftX = 0, .TopLeftY = 15, .BotRightX = 7, .BotRightY = 8 },
-			{ .TopLeftX = 8, .TopLeftY = 15, .BotRightX = 15, .BotRightY = 8 },
-			{ .TopLeftX = 0, .TopLeftY = 7, .BotRightX = 7, .BotRightY = 0 },
-			{ .TopLeftX = 8, .TopLeftY = 7, .BotRightX = 15, .BotRightY = 0 },
-		},
-	};
 	VL53L1_DEV sensor = &data->sensor;
+	VL53L1_Error status;
 
-	if (VL53L1_StaticInit(sensor))
-		return -EIO;
-	if (data->calibration.struct_version &&
-	    VL53L1_SetCalibrationData(sensor, &data->calibration))
-		return -EIO;
+	status = VL53L1_StaticInit(sensor);
+	if (status)
+		return stmvl53l1_check_status(data, status);
 
-	if (VL53L1_SetPresetMode(sensor, data->mode) ||
-	    VL53L1_SetXTalkCompensationEnable(sensor, 0) ||
-	    VL53L1_SetDistanceMode(sensor, VL53L1_DISTANCEMODE_LONG) ||
-	    VL53L1_SetMeasurementTimingBudgetMicroSeconds(sensor,
-							 STMVL53L1_TIMING_BUDGET_US) ||
-	    VL53L1_SetOffsetCorrectionMode(sensor, VL53L1_OFFSETCORRECTIONMODE_STANDARD) ||
-	    VL53L1_SetDmaxMode(sensor, VL53L1_DMAXMODE_CUSTCAL_DATA) ||
-	    VL53L1_SmudgeCorrectionEnable(sensor, VL53L1_SMUDGE_CORRECTION_NONE))
-		return -EIO;
+	if (data->calibration.struct_version) {
+		status = VL53L1_SetCalibrationData(sensor, &data->calibration);
+		if (status)
+			return stmvl53l1_check_status(data, status);
+	}
 
-	if (data->mode == VL53L1_PRESETMODE_MULTIZONES_SCANNING &&
-	    VL53L1_SetROI(sensor, &roi))
-		return -EIO;
+	status = VL53L1_SetPresetMode(sensor, data->mode);
+	if (!status)
+		status = VL53L1_SetXTalkCompensationEnable(sensor, data->xtalk_enable);
+	if (!status)
+		status = VL53L1_SetDistanceMode(sensor, data->distance_mode);
+	if (!status)
+		status = VL53L1_SetOutputMode(sensor, data->output_mode);
+	if (!status)
+		status = VL53L1_SetMeasurementTimingBudgetMicroSeconds(sensor,
+								       data->timing_budget_us);
+	if (!status)
+		status = VL53L1_SetOffsetCorrectionMode(sensor, data->offset_correction_mode);
+	if (!status)
+		status = VL53L1_SetDmaxReflectance(sensor, data->dmax_reflectance);
+	if (!status)
+		status = VL53L1_SetDmaxMode(sensor, data->dmax_mode);
+	if (!status)
+		status = VL53L1_SmudgeCorrectionEnable(sensor, data->smudge_correction_mode);
+	if (!status && (data->custom_roi ||
+			data->mode == VL53L1_PRESETMODE_MULTIZONES_SCANNING))
+		status = VL53L1_SetROI(sensor, &data->roi);
 
-	return 0;
+	return stmvl53l1_check_status(data, status);
 }
 
 static int stmvl53l1_start(struct stmvl53l1 *data, struct file *file)
@@ -205,9 +261,9 @@ static int stmvl53l1_start(struct stmvl53l1 *data, struct file *file)
 		goto power_off;
 
 	enable_irq(data->irq);
-	if (VL53L1_StartMeasurement(&data->sensor)) {
+	ret = stmvl53l1_check_status(data, VL53L1_StartMeasurement(&data->sensor));
+	if (ret) {
 		disable_irq_nosync(data->irq);
-		ret = -EIO;
 		goto power_off;
 	}
 
@@ -215,6 +271,7 @@ static int stmvl53l1_start(struct stmvl53l1 *data, struct file *file)
 	data->started = ktime_get();
 	data->first_sample = true;
 	data->sample_ready = false;
+	data->xtalk_changed = false;
 	data->state = STMVL53L1_RANGING;
 	return 0;
 
@@ -225,14 +282,15 @@ power_off:
 
 static int stmvl53l1_stop_hw(struct stmvl53l1 *data)
 {
-	int ret, power_ret;
+	int ret, power_ret = 0;
 
 	if (data->state != STMVL53L1_RANGING)
 		return data->state == STMVL53L1_IDLE ? -EBUSY : -ENODEV;
 
 	disable_irq_nosync(data->irq);
-	ret = VL53L1_StopMeasurement(&data->sensor) ? -EIO : 0;
-	power_ret = stmvl53l1_power_off(data);
+	ret = stmvl53l1_check_status(data, VL53L1_StopMeasurement(&data->sensor));
+	if (!data->force_device_on || ret)
+		power_ret = stmvl53l1_power_off(data);
 	data->owner = NULL;
 	data->input_enabled = false;
 	data->state = STMVL53L1_IDLE;
@@ -568,6 +626,8 @@ static irqreturn_t stmvl53l1_interrupt(int irq, void *priv)
 	if (stmvl53l1_histogram_mode(data->mode)) {
 		status = VL53L1_GetMultiRangingData(sensor, &data->sample.multi);
 		data->sample.multi.TimeStamp = timestamp;
+		if (!status && data->sample.multi.HasXtalkValueChanged)
+			data->xtalk_changed = true;
 		if (data->sample.multi.RoiStatus == VL53L1_ROISTATUS_NOT_VALID ||
 		    !data->sample.multi.NumberOfObjectsFound)
 			data->sample.multi.RangeData[0].RangeStatus = VL53L1_RANGESTATUS_NONE;
@@ -579,7 +639,7 @@ static irqreturn_t stmvl53l1_interrupt(int irq, void *priv)
 	if (VL53L1_ClearInterruptAndStartMeasurement(sensor))
 		goto stop;
 
-	data->sample_error = status ? -EIO : 0;
+	data->sample_error = stmvl53l1_check_status(data, status);
 	data->sample_ready = true;
 	data->sequence++;
 	if (!status && data->input_enabled)
@@ -634,34 +694,262 @@ static int stmvl53l1_get_sample(struct stmvl53l1_file *reader, bool multi,
 	}
 }
 
+static int stmvl53l1_parameter_get(struct stmvl53l1 *data,
+				   struct stmvl53l1_param *param)
+{
+	param->value2 = 0;
+	param->status = 0;
+
+	switch (param->name) {
+	case STMVL53L1_XTALKENABLE_PAR:
+		param->value = data->xtalk_enable;
+		return 0;
+	case STMVL53L1_DEVICEMODE_PAR:
+		param->value = data->mode;
+		return 0;
+	case STMVL53L1_POLLDELAY_PAR:
+		param->value = data->poll_delay_ms;
+		return 0;
+	case STMVL53L1_TIMINGBUDGET_PAR:
+		param->value = data->timing_budget_us;
+		return 0;
+	case STMVL53L1_DISTANCEMODE_PAR:
+		param->value = data->distance_mode;
+		return 0;
+	case STMVL53L1_OUTPUTMODE_PAR:
+		param->value = data->output_mode;
+		return 0;
+	case STMVL53L1_FORCEDEVICEONEN_PAR:
+		param->value = data->force_device_on;
+		return 0;
+	case STMVL53L1_LASTERROR_PAR:
+		param->value = data->last_error;
+		return 0;
+	case STMVL53L1_OFFSETCORRECTIONMODE_PAR:
+		param->value = data->offset_correction_mode;
+		return 0;
+	case STMVL53L1_OPTICALCENTER_PAR:
+		param->value = data->optical_center_x;
+		param->value2 = data->optical_center_y;
+		return 0;
+	case STMVL53L1_DMAXREFLECTANCE_PAR:
+		param->value = data->dmax_reflectance;
+		return 0;
+	case STMVL53L1_DMAXMODE_PAR:
+		param->value = data->dmax_mode;
+		return 0;
+	case STMVL53L1_SMUDGECORRECTIONMODE_PAR:
+		param->value = data->smudge_correction_mode;
+		return 0;
+	case STMVL53L1_ISXTALKVALUECHANGED_PAR:
+		param->value = data->xtalk_changed;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int stmvl53l1_parameter_set(struct stmvl53l1 *data,
+				   const struct stmvl53l1_param *param)
+{
+	bool ranging = data->state == STMVL53L1_RANGING;
+	int ret;
+
+	switch (param->name) {
+	case STMVL53L1_XTALKENABLE_PAR:
+		if (ranging)
+			return -EBUSY;
+		if (param->value != 0 && param->value != 1)
+			return -EINVAL;
+		data->xtalk_enable = param->value;
+		return 0;
+	case STMVL53L1_DEVICEMODE_PAR:
+		if (ranging)
+			return -EBUSY;
+		switch (param->value) {
+		case VL53L1_PRESETMODE_RANGING:
+		case VL53L1_PRESETMODE_MULTIZONES_SCANNING:
+		case VL53L1_PRESETMODE_AUTONOMOUS:
+		case VL53L1_PRESETMODE_LITE_RANGING:
+		case VL53L1_PRESETMODE_LOWPOWER_AUTONOMOUS:
+			data->mode = param->value;
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	case STMVL53L1_POLLDELAY_PAR:
+		if (param->value <= 0)
+			return -EINVAL;
+		data->poll_delay_ms = param->value;
+		return 0;
+	case STMVL53L1_TIMINGBUDGET_PAR:
+		if (param->value <= 0)
+			return -EINVAL;
+		if (ranging) {
+			ret = stmvl53l1_check_status(data,
+				VL53L1_SetMeasurementTimingBudgetMicroSeconds(&data->sensor,
+									      param->value));
+			if (ret)
+				return ret;
+		}
+		data->timing_budget_us = param->value;
+		return 0;
+	case STMVL53L1_DISTANCEMODE_PAR:
+		if (ranging)
+			return -EBUSY;
+		switch (param->value) {
+		case VL53L1_DISTANCEMODE_SHORT:
+		case VL53L1_DISTANCEMODE_MEDIUM:
+		case VL53L1_DISTANCEMODE_LONG:
+			data->distance_mode = param->value;
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	case STMVL53L1_OUTPUTMODE_PAR:
+		if (ranging)
+			return -EBUSY;
+		switch (param->value) {
+		case VL53L1_OUTPUTMODE_NEAREST:
+		case VL53L1_OUTPUTMODE_STRONGEST:
+			data->output_mode = param->value;
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	case STMVL53L1_FORCEDEVICEONEN_PAR:
+		if (param->value != 0 && param->value != 1)
+			return -EINVAL;
+		if (data->state == STMVL53L1_IDLE) {
+			ret = param->value ? stmvl53l1_power_on(data) :
+					     stmvl53l1_power_off(data);
+			if (ret)
+				return ret;
+		}
+		data->force_device_on = param->value;
+		return 0;
+	case STMVL53L1_OFFSETCORRECTIONMODE_PAR:
+		if (ranging)
+			return -EBUSY;
+		switch (param->value) {
+		case VL53L1_OFFSETCORRECTIONMODE_STANDARD:
+		case VL53L1_OFFSETCORRECTIONMODE_PERZONE:
+			data->offset_correction_mode = param->value;
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	case STMVL53L1_DMAXREFLECTANCE_PAR:
+		if (ranging)
+			return -EBUSY;
+		if ((u32)param->value > 100U * 65536U)
+			return -EINVAL;
+		data->dmax_reflectance = param->value;
+		return 0;
+	case STMVL53L1_DMAXMODE_PAR:
+		if (ranging)
+			return -EBUSY;
+		switch (param->value) {
+		case VL53L1_DMAXMODE_FMT_CAL_DATA:
+		case VL53L1_DMAXMODE_CUSTCAL_DATA:
+		case VL53L1_DMAXMODE_PER_ZONE_CAL_DATA:
+			data->dmax_mode = param->value;
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	case STMVL53L1_SMUDGECORRECTIONMODE_PAR:
+		if (ranging)
+			return -EBUSY;
+		switch (param->value) {
+		case VL53L1_SMUDGE_CORRECTION_NONE:
+		case VL53L1_SMUDGE_CORRECTION_CONTINUOUS:
+		case VL53L1_SMUDGE_CORRECTION_SINGLE:
+		case VL53L1_SMUDGE_CORRECTION_DEBUG:
+			data->smudge_correction_mode = param->value;
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	case STMVL53L1_LASTERROR_PAR:
+	case STMVL53L1_OPTICALCENTER_PAR:
+	case STMVL53L1_ISXTALKVALUECHANGED_PAR:
+	default:
+		return -EINVAL;
+	}
+}
+
 static int stmvl53l1_parameter(struct stmvl53l1 *data, void __user *user)
 {
 	struct stmvl53l1_param param;
+	int ret;
 
 	if (copy_from_user(&param, user, sizeof(param)))
 		return -EFAULT;
-	if (param.name != STMVL53L1_PRESET_PARAM || param.is_read > 1)
+	if (param.is_read > 1)
 		return -EINVAL;
 
 	scoped_guard(mutex, &data->lock) {
 		if (data->state == STMVL53L1_REMOVED)
 			return -ENODEV;
-		if (param.is_read) {
-			param.value = data->mode;
-			param.value2 = 0;
-			param.status = 0;
-		} else {
-			if (data->state == STMVL53L1_RANGING)
-				return -EBUSY;
-			if (param.value != VL53L1_PRESETMODE_RANGING &&
-			    param.value != VL53L1_PRESETMODE_MULTIZONES_SCANNING &&
-			    param.value != VL53L1_PRESETMODE_LITE_RANGING)
-				return -EINVAL;
-			data->mode = param.value;
-		}
+		ret = param.is_read ? stmvl53l1_parameter_get(data, &param) :
+				      stmvl53l1_parameter_set(data, &param);
+		if (ret)
+			return ret;
 	}
 
 	if (param.is_read && copy_to_user(user, &param, sizeof(param)))
+		return -EFAULT;
+
+	return 0;
+}
+
+static int stmvl53l1_roi(struct stmvl53l1 *data, void __user *user)
+{
+	struct stmvl53l1_roi_full __user *uarg = user;
+	struct stmvl53l1_roi_full req = {};
+	VL53L1_RoiConfig_t roi;
+	u8 count;
+
+	if (copy_from_user(&req, uarg,
+			   offsetof(struct stmvl53l1_roi_full, roi_cfg.UserRois[0])))
+		return -EFAULT;
+
+	if (req.is_read != 0 && req.is_read != 1)
+		return -EINVAL;
+
+	count = req.roi_cfg.NumberOfRoi;
+	if (!req.is_read) {
+		if (count > VL53L1_MAX_USER_ZONES)
+			return -EINVAL;
+		if (count &&
+		    copy_from_user(req.roi_cfg.UserRois, uarg->roi_cfg.UserRois,
+				   count * sizeof(req.roi_cfg.UserRois[0])))
+			return -EFAULT;
+	}
+
+	scoped_guard(mutex, &data->lock) {
+		if (data->state == STMVL53L1_REMOVED)
+			return -ENODEV;
+		if (req.is_read) {
+			roi = data->roi;
+		} else {
+			if (data->state == STMVL53L1_RANGING)
+				return -EBUSY;
+			if (!count) {
+				data->roi = stmvl53l1_default_roi;
+				data->custom_roi = false;
+			} else {
+				data->roi = req.roi_cfg;
+				data->custom_roi = true;
+			}
+			return 0;
+		}
+	}
+
+	count = min_t(u8, roi.NumberOfRoi, VL53L1_MAX_USER_ZONES);
+	if (copy_to_user(&uarg->roi_cfg, &roi,
+			 offsetof(VL53L1_RoiConfig_t, UserRois[count])))
 		return -EFAULT;
 
 	return 0;
@@ -719,6 +1007,8 @@ static long stmvl53l1_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	}
 	case STMVL53L1_PARAM:
 		return stmvl53l1_parameter(data, user);
+	case STMVL53L1_ROI:
+		return stmvl53l1_roi(data, user);
 	case STMVL53L1_SINGLE:
 		return stmvl53l1_get_sample(reader, false, user);
 	case STMVL53L1_MULTI:
@@ -808,14 +1098,18 @@ static int stmvl53l1_probe(struct i2c_client *client)
 
 	mutex_init(&data->lock);
 	init_waitqueue_head(&data->wait);
+	data->client = client;
 	data->irq = client->irq;
 	data->mode = VL53L1_PRESETMODE_RANGING;
+	data->distance_mode = VL53L1_DISTANCEMODE_LONG;
+	data->output_mode = VL53L1_OUTPUTMODE_NEAREST;
+	data->offset_correction_mode = VL53L1_OFFSETCORRECTIONMODE_STANDARD;
+	data->dmax_mode = VL53L1_DMAXMODE_CUSTCAL_DATA;
+	data->smudge_correction_mode = VL53L1_SMUDGE_CORRECTION_NONE;
+	data->timing_budget_us = STMVL53L1_TIMING_BUDGET_US;
 	data->poll_delay_ms = STMVL53L1_DEFAULT_POLL_DELAY_MS;
+	data->roi = stmvl53l1_default_roi;
 	data->misc.parent = dev;
-
-	data->regmap = devm_regmap_init_i2c(client, &stmvl53l1_regmap);
-	if (IS_ERR(data->regmap))
-		return dev_err_probe(dev, PTR_ERR(data->regmap), "regmap setup failed\n");
 
 	data->vdd = devm_regulator_get_optional(dev, "vdd");
 	if (IS_ERR(data->vdd))
@@ -839,6 +1133,13 @@ static int stmvl53l1_probe(struct i2c_client *client)
 
 	if (VL53L1_GetCalibrationData(&data->sensor, &data->factory_calibration))
 		return dev_err_probe(dev, -EIO, "cannot read factory calibration\n");
+
+	if (VL53L1_GetDmaxReflectance(&data->sensor, &data->dmax_reflectance))
+		return dev_err_probe(dev, -EIO, "cannot read DMAX reflectance\n");
+
+	if (VL53L1_GetOpticalCenter(&data->sensor, &data->optical_center_x,
+				    &data->optical_center_y))
+		return dev_err_probe(dev, -EIO, "cannot read optical center\n");
 
 	ret = stmvl53l1_power_off(data);
 	if (ret)
@@ -871,6 +1172,8 @@ static void stmvl53l1_remove(struct i2c_client *client)
 	guard(mutex)(&data->lock);
 	if (data->state == STMVL53L1_RANGING)
 		stmvl53l1_stop_hw(data);
+	if (data->powered_on)
+		stmvl53l1_power_off(data);
 	data->state = STMVL53L1_REMOVED;
 }
 
@@ -881,6 +1184,8 @@ static int stmvl53l1_suspend(struct device *dev)
 	guard(mutex)(&data->lock);
 	if (data->state == STMVL53L1_RANGING)
 		stmvl53l1_stop_hw(data);
+	if (data->powered_on)
+		stmvl53l1_power_off(data);
 	data->state = STMVL53L1_SUSPENDED;
 	return 0;
 }
