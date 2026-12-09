@@ -253,10 +253,9 @@ static struct binder_transaction_log_entry *binder_transaction_log_add(
 	/*
 	 * write-barrier to synchronize access to e->debug_id_done.
 	 * We make sure the initialized 0 value is seen before
-	 * memset() other fields are zeroed by memset.
+	 * callers overwrite the remaining fields.
 	 */
 	smp_wmb();
-	memset(e, 0, sizeof(*e));
 	return e;
 }
 
@@ -3295,8 +3294,14 @@ static void binder_transaction(struct binder_proc *proc,
 	e->from_proc = proc->pid;
 	e->from_thread = thread->pid;
 	e->target_handle = tr->target.handle;
+	e->to_proc = 0;
+	e->to_thread = 0;
+	e->to_node = 0;
 	e->data_size = tr->data_size;
 	e->offsets_size = tr->offsets_size;
+	e->return_error = 0;
+	e->return_error_param = 0;
+	e->return_error_line = 0;
 	strscpy(e->context_name, proc->context->name, BINDERFS_MAX_NAME);
 
 	binder_inner_proc_lock(proc);
