@@ -125,16 +125,20 @@
 
 
 #include "vl53l1_api.h"
-#include "vl53l1_api_strings.h"
 #include "vl53l1_register_settings.h"
 #include "vl53l1_register_funcs.h"
 #include "vl53l1_core.h"
-#include "vl53l1_api_calibration.h"
 #include "vl53l1_wait.h"
 #include "vl53l1_preset_setup.h"
-#include "vl53l1_api_debug.h"
 #include "vl53l1_api_core.h"
+#include "vl53l1_nvm_structs.h"
 #include "vl53l1_nvm.h"
+
+#ifndef VL53L1_USE_EMPTY_STRING
+#define VL53L1_STRING_DEVICE_INFO_NAME0		"VL53L1 cut1.0"
+#define VL53L1_STRING_DEVICE_INFO_NAME1		"VL53L1 cut1.1"
+#define VL53L1_STRING_DEVICE_INFO_TYPE		"VL53L1"
+#endif
 
 
 

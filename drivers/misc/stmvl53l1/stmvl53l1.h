@@ -2,6 +2,7 @@
 #ifndef STMVL53L1_H
 #define STMVL53L1_H
 
+#include <linux/cache.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
 #include <linux/kref.h>
@@ -71,7 +72,7 @@ struct stmvl53l1 {
 	int sample_error;
 	VL53L1_CalibrationData_t calibration;
 	VL53L1_CalibrationData_t factory_calibration;
-	u8 i2c_buf[STMVL53L1_I2C_BUF_SIZE];
+	u8 i2c_buf[STMVL53L1_I2C_BUF_SIZE] ____cacheline_aligned;
 };
 
 int stmvl53l1_ipp_init(void);

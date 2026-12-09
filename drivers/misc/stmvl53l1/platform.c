@@ -14,7 +14,7 @@ VL53L1_Error VL53L1_ReadMulti(VL53L1_DEV dev, u16 reg, u8 *buf, u32 count)
 {
 	struct stmvl53l1 *data = container_of(dev, struct stmvl53l1, sensor);
 	const struct i2c_adapter_quirks *quirks = data->client->adapter->quirks;
-	u32 max_read = sizeof(data->i2c_buf);
+	u32 max_read = sizeof(data->i2c_buf) - 2;
 
 	if (!count || (u32)reg + count > U16_MAX + 1U)
 		return VL53L1_ERROR_INVALID_PARAMS;
@@ -35,14 +35,15 @@ VL53L1_Error VL53L1_ReadMulti(VL53L1_DEV dev, u16 reg, u8 *buf, u32 count)
 		put_unaligned_be16(reg, data->i2c_buf);
 		msgs[0] = (struct i2c_msg){
 			.addr = data->client->addr,
+			.flags = I2C_M_DMA_SAFE,
 			.len = 2,
 			.buf = data->i2c_buf,
 		};
 		msgs[1] = (struct i2c_msg){
 			.addr = data->client->addr,
-			.flags = I2C_M_RD,
+			.flags = I2C_M_RD | I2C_M_DMA_SAFE,
 			.len = chunk,
-			.buf = buf,
+			.buf = data->i2c_buf + 2,
 		};
 
 		ret = i2c_transfer(data->client->adapter, msgs,
@@ -50,6 +51,7 @@ VL53L1_Error VL53L1_ReadMulti(VL53L1_DEV dev, u16 reg, u8 *buf, u32 count)
 		if (ret != ARRAY_SIZE(msgs))
 			return VL53L1_ERROR_CONTROL_INTERFACE;
 
+		memcpy(buf, data->i2c_buf + 2, chunk);
 		reg += chunk;
 		buf += chunk;
 		count -= chunk;
@@ -81,6 +83,7 @@ VL53L1_Error VL53L1_WriteMulti(VL53L1_DEV dev, u16 reg, u8 *buf, u32 count)
 
 		msg = (struct i2c_msg){
 			.addr = data->client->addr,
+			.flags = I2C_M_DMA_SAFE,
 			.len = chunk + 2,
 			.buf = data->i2c_buf,
 		};
