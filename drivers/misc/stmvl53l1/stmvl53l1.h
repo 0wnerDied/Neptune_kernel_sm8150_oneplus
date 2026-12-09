@@ -2,6 +2,7 @@
 #ifndef STMVL53L1_H
 #define STMVL53L1_H
 
+#include <linux/input.h>
 #include <linux/kref.h>
 #include <linux/ktime.h>
 #include <linux/miscdevice.h>
@@ -28,6 +29,7 @@ struct stmvl53l1 {
 	struct regulator *vdd;
 	struct gpio_desc *reset;
 	struct gpio_desc *enable;
+	struct input_dev *input;
 	struct miscdevice misc;
 	struct mutex lock;
 	struct kref ref;
@@ -39,6 +41,10 @@ struct stmvl53l1 {
 	bool first_sample;
 	bool sample_ready;
 	bool vdd_enabled;
+	bool input_enabled;
+	u32 poll_delay_ms;
+	u32 flush_todo;
+	u32 flush_count;
 	u32 generation;
 	u32 sequence;
 	ktime_t started;

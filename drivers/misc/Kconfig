@@ -599,7 +599,7 @@ config PKVM_IOMMU_TEMPLATE
 
 config STMVL53L1
 	bool "STMicroelectronics VL53L1 camera ranging sensor"
-	depends on I2C && GPIOLIB && REGULATOR && NET && SYSFS
+	depends on I2C && GPIOLIB && REGULATOR && NET && SYSFS && INPUT
 	select REGMAP_I2C
 	help
 	  Enable the I2C time-of-flight sensor and the camera ranging ABI
