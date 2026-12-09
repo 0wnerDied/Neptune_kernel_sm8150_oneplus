@@ -9,8 +9,8 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
-#include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/rcupdate.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -56,6 +56,7 @@ struct qca_btpower_rail {
 
 struct qca_btpower {
 	struct miscdevice misc;
+	struct device_node *of_node;
 	struct kref ref;
 	struct mutex lock;
 	struct gpio_desc *sw_ctrl;
@@ -63,32 +64,24 @@ struct qca_btpower {
 	s32 initial[BT_POWER_SOURCE_COUNT];
 	u32 chipset_version;
 	bool present;
+	bool powered;
 };
+
+static struct qca_btpower *wcn3990_singleton;
 
 bool qca_wcn3990_is_powered(struct device_node *np)
 {
-	struct platform_device *pdev __free(platform_device_put) = NULL;
 	struct qca_btpower *power;
-	unsigned int i;
 
-	if (!of_device_is_compatible(np, "oneplus,guacamole-btpower"))
+	if (!np)
 		return false;
 
-	pdev = of_find_device_by_node(np);
-	if (!pdev)
+	guard(rcu)();
+	power = smp_load_acquire(&wcn3990_singleton);
+	if (!power || power->of_node != np)
 		return false;
 
-	guard(device)(&pdev->dev);
-	if (!device_is_bound(&pdev->dev))
-		return false;
-
-	power = platform_get_drvdata(pdev);
-	guard(mutex)(&power->lock);
-	for (i = 0; i < ARRAY_SIZE(power->rails); i++) {
-		if (!power->rails[i].enabled)
-			return false;
-	}
-	return true;
+	return READ_ONCE(power->powered);
 }
 EXPORT_SYMBOL_GPL(qca_wcn3990_is_powered);
 
@@ -97,6 +90,7 @@ static int qca_btpower_disable(struct qca_btpower *power)
 	int first_error = 0;
 	unsigned int i;
 
+	WRITE_ONCE(power->powered, false);
 	for (i = 0; i < ARRAY_SIZE(power->rails); i++) {
 		struct qca_btpower_rail *rail = &power->rails[i];
 		int ret = 0;
@@ -143,6 +137,7 @@ static int qca_btpower_enable(struct qca_btpower *power)
 		rail->enabled = true;
 		power->initial[source] = regulator_get_voltage(rail->regulator);
 	}
+	WRITE_ONCE(power->powered, true);
 	return 0;
 
 disable:
@@ -305,9 +300,15 @@ static int qca_btpower_probe(struct platform_device *pdev)
 	power->misc.name = "btpower";
 	power->misc.fops = &qca_btpower_fops;
 	power->misc.parent = dev;
+	power->of_node = dev->of_node;
 	power->present = true;
 	platform_set_drvdata(pdev, power);
-	return misc_register(&power->misc);
+	ret = misc_register(&power->misc);
+	if (ret)
+		return ret;
+
+	smp_store_release(&wcn3990_singleton, power);
+	return 0;
 }
 
 static void qca_btpower_remove(struct platform_device *pdev)
@@ -315,6 +316,10 @@ static void qca_btpower_remove(struct platform_device *pdev)
 	struct qca_btpower *power = platform_get_drvdata(pdev);
 	int ret;
 
+	if (READ_ONCE(wcn3990_singleton) == power) {
+		WRITE_ONCE(wcn3990_singleton, NULL);
+		synchronize_rcu();
+	}
 	misc_deregister(&power->misc);
 	guard(mutex)(&power->lock);
 	power->present = false;
@@ -335,6 +340,7 @@ static struct platform_driver qca_btpower_driver = {
 	.driver = {
 		.name = "qca-wcn3990-power",
 		.of_match_table = qca_btpower_of_match,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 module_platform_driver(qca_btpower_driver);

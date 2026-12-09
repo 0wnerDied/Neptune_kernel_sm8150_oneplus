@@ -6,6 +6,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/hrtimer.h>
 #include <linux/i2c.h>
+#include <linux/jiffies.h>
 #include <linux/leds.h>
 #include <linux/mutex.h>
 #include <linux/workqueue.h>
@@ -15,6 +16,8 @@
 #define AW_I2C_NAME				"haptic_hv"
 #define AW_READ_CHIPID_RETRIES			(5)
 #define AW_SEQUENCER_SIZE			(8)
+#define AW_SEQUENCER_LOOP_SIZE			(AW_SEQUENCER_SIZE / 2)
+#define AW_I2C_BUF_INIT_SIZE			(513)
 #define AW_I2C_BYTE_ONE				(1)
 #define AW_I2C_BYTE_TWO				(2)
 #define AW_I2C_BYTE_THREE			(3)
@@ -102,6 +105,11 @@ struct aw_haptic {
 
 	/* Serializes chip access and mutable playback and firmware state. */
 	struct mutex lock;
+	/* Serializes reusable I2C TX buffer for multi-byte transfers. */
+	struct mutex i2c_lock;
+	u8 *i2c_buf;
+	size_t i2c_buf_size;
+
 	struct hrtimer timer;
 	struct delayed_work ram_work;
 	struct work_struct rtp_work;
@@ -115,6 +123,9 @@ struct aw_haptic {
 	bool ignore_sync;
 	bool stopping;
 	bool suspended;
+	bool chip_active;
+	bool rtp_aei_enabled;
+	bool vmax_dirty;
 
 	struct {
 		unsigned int base_addr;
@@ -139,8 +150,12 @@ struct aw_haptic {
 	bool feedback_disabled;
 	u8 seq[AW_SEQUENCER_SIZE];
 	u8 loop[AW_SEQUENCER_SIZE];
+	u8 wavseq_cache[AW_SEQUENCER_SIZE];
+	u8 wavloop_cache[AW_SEQUENCER_LOOP_SIZE];
+	bool wav_cache_valid;
 
 	u32 vbat;
+	unsigned long last_vbat_jiffies;
 	u32 f0;
 	u32 pre_f0;
 	u32 f0_cali_data;
@@ -163,8 +178,8 @@ struct aw_haptic_func {
 	void (*play_mode)(struct aw_haptic *aw_haptic, u8 play_mode);
 	void (*auto_bst_enable)(struct aw_haptic *aw_haptic, u8 flag);
 	void (*vbat_mode_config)(struct aw_haptic *aw_haptic, u8 flag);
-	void (*set_wav_seq)(struct aw_haptic *aw_haptic, u8 wav, u8 seq);
-	void (*set_wav_loop)(struct aw_haptic *aw_haptic, u8 wav, u8 loop);
+	void (*set_wav_seq_loop)(struct aw_haptic *aw_haptic, const u8 *seq,
+				 const u8 *loop);
 	void (*irq_clear)(struct aw_haptic *aw_haptic);
 	void (*misc_para_init)(struct aw_haptic *aw_haptic);
 	void (*interrupt_setup)(struct aw_haptic *aw_haptic);

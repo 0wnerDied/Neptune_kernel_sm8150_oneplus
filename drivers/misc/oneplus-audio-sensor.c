@@ -6,8 +6,8 @@
 #include <linux/kstrtox.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
-#include <linux/mutex.h>
 #include <linux/poll.h>
+#include <linux/spinlock.h>
 #include <linux/uaccess.h>
 
 #define ULTRASOUND_SEND_ACK		_IOW('S', 0, int)
@@ -15,8 +15,7 @@
 
 struct ultrasound_channel {
 	struct miscdevice miscdev;
-	/* Serializes the notification and acknowledgment slots. */
-	struct mutex lock;
+	/* wait.lock serializes ready, state, and ack slots. */
 	wait_queue_head_t wait;
 	bool ready;
 	int state;
@@ -41,11 +40,11 @@ static ssize_t ultrasound_write(struct file *file, const char __user *buf,
 	if (ret)
 		return ret;
 
-	scoped_guard(mutex, &channel->lock) {
-		channel->state = state;
-		WRITE_ONCE(channel->ready, true);
-	}
-	wake_up_interruptible_poll(&channel->wait, EPOLLIN | EPOLLRDNORM);
+	spin_lock_irq(&channel->wait.lock);
+	channel->state = state;
+	WRITE_ONCE(channel->ready, true);
+	wake_up_locked_poll(&channel->wait, EPOLLIN | EPOLLRDNORM);
+	spin_unlock_irq(&channel->wait.lock);
 	return count;
 }
 
@@ -53,17 +52,26 @@ static ssize_t ultrasound_read(struct file *file, char __user *buf,
 			       size_t count, loff_t *pos)
 {
 	struct ultrasound_channel *channel = ultrasound_channel(file);
+	int state;
+	bool ready;
 
 	if (!count)
 		return 0;
 
-	guard(mutex)(&channel->lock);
-	if (!channel->ready)
+	spin_lock_irq(&channel->wait.lock);
+	ready = channel->ready;
+	if (ready) {
+		state = channel->state;
+		WRITE_ONCE(channel->ready, false);
+	}
+	spin_unlock_irq(&channel->wait.lock);
+
+	if (!ready)
 		return channel->empty_read;
-	count = min(count, sizeof(channel->state));
-	if (copy_to_user(buf, &channel->state, count))
+
+	count = min(count, sizeof(state));
+	if (copy_to_user(buf, &state, count))
 		return -EFAULT;
-	WRITE_ONCE(channel->ready, false);
 	return count;
 }
 
@@ -79,16 +87,21 @@ static long ultrasound_ioctl(struct file *file, unsigned int cmd,
 			     unsigned long arg)
 {
 	struct ultrasound_channel *channel = ultrasound_channel(file);
+	int ack;
 
-	guard(mutex)(&channel->lock);
 	switch (cmd) {
 	case ULTRASOUND_SEND_ACK:
+		spin_lock_irq(&channel->wait.lock);
 		channel->ack = arg == 1;
+		spin_unlock_irq(&channel->wait.lock);
 		return 0;
 	case ULTRASOUND_RECEIVE_ACK:
-		if (put_user(channel->ack, (int __user *)arg))
-			return -EFAULT;
+		spin_lock_irq(&channel->wait.lock);
+		ack = channel->ack;
 		channel->ack = -1;
+		spin_unlock_irq(&channel->wait.lock);
+		if (put_user(ack, (int __user *)arg))
+			return -EFAULT;
 		return 0;
 	default:
 		return -ENOTTY;
@@ -126,7 +139,6 @@ static struct ultrasound_channel audio_ultrasound = {
 		.minor = MISC_DYNAMIC_MINOR,
 		.fops = &ultrasound_fops,
 	},
-	.lock = __MUTEX_INITIALIZER(audio_ultrasound.lock),
 	.wait = __WAIT_QUEUE_HEAD_INITIALIZER(audio_ultrasound.wait),
 	.ack = -1,
 };
@@ -137,7 +149,6 @@ static struct ultrasound_channel sensor_ultrasound = {
 		.minor = MISC_DYNAMIC_MINOR,
 		.fops = &ultrasound_fops,
 	},
-	.lock = __MUTEX_INITIALIZER(sensor_ultrasound.lock),
 	.wait = __WAIT_QUEUE_HEAD_INITIALIZER(sensor_ultrasound.wait),
 	.ack = -1,
 	.empty_read = -EAGAIN,

@@ -7,6 +7,7 @@
 #include <drm/drm_panel.h>
 #include <drm/panel-samsung-oneplus.h>
 #include <linux/bitfield.h>
+#include <linux/cache.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/input/goodix-gf9508.h>
@@ -221,14 +222,14 @@ struct s6sy761_data {
 	struct input_dev *input;
 	struct touchscreen_properties prop;
 
-	u8 data[S6SY761_EVENT_SIZE * S6SY761_EVENT_COUNT];
-
 	u16 devid;
 	u8 tx_channel;
 	bool powered;
 	bool suspended;
 	bool lpwg_active;
+	bool sleep_active;
 	bool irq_wake_enabled;
+	bool panel_nb_registered;
 	struct gf9508 *fingerprint;
 	struct drm_panel_follower panel_follower;
 	struct notifier_block panel_notifier;
@@ -247,30 +248,35 @@ struct s6sy761_data {
 	u16 last_tap_y;
 	bool has_last_tap;
 	struct s6sy761_gesture_node gesture_nodes[S6SY761_GESTURE_NODE_COUNT];
+
+	/* DMA-safe buffers isolated on separate cachelines. */
+	u8 i2c_cmd ____cacheline_aligned;
+	u8 event_buf[S6SY761_EVENT_SIZE * S6SY761_EVENT_COUNT] ____cacheline_aligned;
 };
 
 /*
- * We can't simply use i2c_smbus_read_i2c_block_data because we
- * need to read more than 255 bytes
+ * Direct i2c_transfer into cacheline-aligned DMA-safe buffers avoids
+ * SMBus block length limits (>255 bytes) and per-IRQ bounce allocations.
  */
-static int s6sy761_read_events(struct s6sy761_data *sdata, u16 n_events)
+static int s6sy761_read_block(struct s6sy761_data *sdata, u8 reg,
+			      u8 *buf, u16 len)
 {
-	u8 cmd = S6SY761_READ_ALL_EVENT;
 	struct i2c_msg msgs[2] = {
 		{
 			.addr	= sdata->client->addr,
 			.len	= 1,
-			.buf	= &cmd,
+			.buf	= &sdata->i2c_cmd,
 		},
 		{
 			.addr	= sdata->client->addr,
 			.flags	= I2C_M_RD,
-			.len	= (n_events * S6SY761_EVENT_SIZE),
-			.buf	= sdata->data + S6SY761_EVENT_SIZE,
+			.len	= len,
+			.buf	= buf,
 		},
 	};
 	int ret;
 
+	sdata->i2c_cmd = reg;
 	ret = i2c_transfer(sdata->client->adapter, msgs, ARRAY_SIZE(msgs));
 	if (ret < 0)
 		return ret;
@@ -295,9 +301,6 @@ static void s6sy761_report_coordinates(struct s6sy761_data *sdata,
 	input_report_abs(sdata->input, ABS_MT_TOUCH_MAJOR, major);
 	input_report_abs(sdata->input, ABS_MT_TOUCH_MINOR, minor);
 	input_report_abs(sdata->input, ABS_MT_PRESSURE, z);
-
-	input_mt_sync_frame(sdata->input);
-	input_sync(sdata->input);
 }
 
 static void s6sy761_report_release(struct s6sy761_data *sdata,
@@ -305,18 +308,15 @@ static void s6sy761_report_release(struct s6sy761_data *sdata,
 {
 	input_mt_slot(sdata->input, tid);
 	input_mt_report_slot_state(sdata->input, MT_TOOL_FINGER, false);
-
-	input_mt_sync_frame(sdata->input);
-	input_sync(sdata->input);
 }
 
-static void s6sy761_handle_coordinates(struct s6sy761_data *sdata, u8 *event)
+static bool s6sy761_handle_coordinates(struct s6sy761_data *sdata, u8 *event)
 {
 	u8 tid;
 	u8 touch_state;
 
 	if (unlikely(!(event[0] & S6SY761_MASK_TID)))
-		return;
+		return false;
 
 	tid = ((event[0] & S6SY761_MASK_TID) >> 2) - 1;
 	touch_state = (event[0] & S6SY761_MASK_TOUCH_STATE) >> 6;
@@ -324,15 +324,17 @@ static void s6sy761_handle_coordinates(struct s6sy761_data *sdata, u8 *event)
 	switch (touch_state) {
 
 	case S6SY761_TS_NONE:
-		break;
+		return false;
 	case S6SY761_TS_RELEASE:
 		s6sy761_report_release(sdata, event, tid);
-		break;
+		return true;
 	case S6SY761_TS_PRESS:
 	case S6SY761_TS_MOVE:
 		s6sy761_report_coordinates(sdata, event, tid);
-		break;
+		return true;
 	}
+
+	return false;
 }
 
 static void s6sy761_release_contacts(struct s6sy761_data *sdata)
@@ -579,20 +581,22 @@ static void s6sy761_handle_gesture(struct s6sy761_data *sdata, const u8 *event)
 
 static void s6sy761_handle_events(struct s6sy761_data *sdata, u8 n_events)
 {
+	bool sync_mt = false;
 	int i;
 
 	for (i = 0; i < n_events; i++) {
-		u8 *event = &sdata->data[i * S6SY761_EVENT_SIZE];
+		u8 *event = &sdata->event_buf[i * S6SY761_EVENT_SIZE];
 		u8 event_id = event[0] & S6SY761_MASK_EID;
 
 		if (!event[0])
-			return;
+			break;
 
 		switch (event_id) {
 
 		case S6SY761_EVENT_ID_COORDINATE:
-			if (!READ_ONCE(sdata->panel_blanked))
-				s6sy761_handle_coordinates(sdata, event);
+			if (!READ_ONCE(sdata->panel_blanked) &&
+			    s6sy761_handle_coordinates(sdata, event))
+				sync_mt = true;
 			break;
 
 		case S6SY761_EVENT_ID_STATUS: {
@@ -609,6 +613,7 @@ static void s6sy761_handle_events(struct s6sy761_data *sdata, u8 n_events)
 			if (type == S6SY761_EVENT_ERROR &&
 			    event[1] == S6SY761_ERROR_QUEUE_FULL) {
 				s6sy761_release_contacts(sdata);
+				sync_mt = false;
 				if (sdata->fingerprint)
 					gf9508_report_touch(sdata->fingerprint, false);
 			}
@@ -634,6 +639,11 @@ static void s6sy761_handle_events(struct s6sy761_data *sdata, u8 n_events)
 			break;
 		}
 	}
+
+	if (sync_mt) {
+		input_mt_sync_frame(sdata->input);
+		input_sync(sdata->input);
+	}
 }
 
 static irqreturn_t s6sy761_irq_handler(int irq, void *dev)
@@ -642,31 +652,31 @@ static irqreturn_t s6sy761_irq_handler(int irq, void *dev)
 	int ret;
 	u8 n_events;
 
-	ret = i2c_smbus_read_i2c_block_data(sdata->client,
-					    S6SY761_READ_ONE_EVENT,
-					    S6SY761_EVENT_SIZE,
-					    sdata->data);
-	if (ret != S6SY761_EVENT_SIZE) {
+	ret = s6sy761_read_block(sdata, S6SY761_READ_ONE_EVENT,
+				 sdata->event_buf, S6SY761_EVENT_SIZE);
+	if (ret < 0) {
 		dev_err(&sdata->client->dev, "failed to read events\n");
 		return IRQ_HANDLED;
 	}
 
-	if (!sdata->data[0])
+	if (!sdata->event_buf[0])
 		return IRQ_HANDLED;
 
-	n_events = sdata->data[7] & S6SY761_MASK_LEFT_EVENTS;
+	n_events = sdata->event_buf[7] & S6SY761_MASK_LEFT_EVENTS;
 	if (unlikely(n_events > S6SY761_EVENT_COUNT - 1))
 		return IRQ_HANDLED;
 
 	if (n_events) {
-		ret = s6sy761_read_events(sdata, n_events);
+		ret = s6sy761_read_block(sdata, S6SY761_READ_ALL_EVENT,
+					 sdata->event_buf + S6SY761_EVENT_SIZE,
+					 n_events * S6SY761_EVENT_SIZE);
 		if (ret < 0) {
 			dev_err(&sdata->client->dev, "failed to read events\n");
 			return IRQ_HANDLED;
 		}
 	}
 
-	s6sy761_handle_events(sdata, n_events +  1);
+	s6sy761_handle_events(sdata, n_events + 1);
 
 	return IRQ_HANDLED;
 }
@@ -815,7 +825,7 @@ static int s6sy761_program_hold(struct s6sy761_data *sdata, bool enable)
 	ret = read_poll_timeout(i2c_smbus_read_byte_data, status,
 				status < 0 ||
 				!!(status & S6SY761_TOUCH_HOLD_ENABLE) == enable,
-				10000, 100000, true, client,
+				1000, 100000, false, client,
 				S6SY761_TOUCH_HOLD_SWITCH);
 	if (ret)
 		return ret;
@@ -828,24 +838,48 @@ static int s6sy761_program_hold(struct s6sy761_data *sdata, bool enable)
 	return 0;
 }
 
-static int s6sy761_gesture_mode(struct s6sy761_data *sdata, bool enable)
+static int s6sy761_set_app_mode(struct s6sy761_data *sdata, u8 mode)
 {
 	struct i2c_client *client = sdata->client;
-	u8 mode = enable ? S6SY761_APP_LOW_POWER : S6SY761_APP_NORMAL;
 	int ret, status;
 
-	ret = i2c_smbus_write_word_data(client, S6SY761_WAKEUP_GESTURE_MODE,
-					enable ? 0xffff : 0);
-	if (ret)
-		return ret;
 	ret = i2c_smbus_write_byte_data(client, S6SY761_APPLICATION_MODE, mode);
 	if (ret)
 		return ret;
 
 	ret = read_poll_timeout(i2c_smbus_read_byte_data, status,
-				status < 0 || status == mode, 10000, 100000,
-				true, client, S6SY761_APPLICATION_MODE);
+				status < 0 || status == mode, 1000, 100000,
+				false, client, S6SY761_APPLICATION_MODE);
 	return ret ?: min(status, 0);
+}
+
+static int s6sy761_gesture_mode(struct s6sy761_data *sdata, bool enable)
+{
+	struct i2c_client *client = sdata->client;
+	u8 mode = enable ? S6SY761_APP_LOW_POWER : S6SY761_APP_NORMAL;
+	int ret;
+
+	ret = i2c_smbus_write_word_data(client, S6SY761_WAKEUP_GESTURE_MODE,
+					enable ? 0xffff : 0);
+	if (ret)
+		return ret;
+
+	return s6sy761_set_app_mode(sdata, mode);
+}
+
+static int s6sy761_soft_reset_locked(struct s6sy761_data *sdata)
+{
+	int ret;
+
+	WRITE_ONCE(sdata->hold_armed, false);
+	WRITE_ONCE(sdata->lpwg_active, false);
+	sdata->sleep_active = false;
+	if (sdata->fingerprint)
+		gf9508_report_touch(sdata->fingerprint, false);
+	ret = i2c_smbus_write_byte(sdata->client, S6SY761_SOFT_RESET);
+	if (!ret)
+		ret = s6sy761_reinit(sdata);
+	return ret;
 }
 
 static bool s6sy761_need_lpwg(const struct s6sy761_data *sdata)
@@ -874,7 +908,12 @@ static int s6sy761_sync_idle_locked(struct s6sy761_data *sdata)
 		return 0;
 
 	disable_irq(client->irq);
-	if (READ_ONCE(sdata->hold_armed) != sdata->hold_enabled)
+	if (need_lpwg && sdata->sleep_active) {
+		ret = s6sy761_set_app_mode(sdata, S6SY761_APP_NORMAL);
+		if (!ret)
+			sdata->sleep_active = false;
+	}
+	if (!ret && READ_ONCE(sdata->hold_armed) != sdata->hold_enabled)
 		ret = s6sy761_program_hold(sdata, sdata->hold_enabled);
 
 	if (!ret && need_lpwg) {
@@ -891,8 +930,15 @@ static int s6sy761_sync_idle_locked(struct s6sy761_data *sdata)
 			if (!ret)
 				WRITE_ONCE(sdata->lpwg_active, false);
 		}
-		if (!ret)
+		if (!ret && !sdata->sleep_active) {
 			ret = i2c_smbus_write_byte(client, S6SY761_SENSE_OFF);
+			if (!ret)
+				ret = i2c_smbus_write_byte_data(client,
+								S6SY761_APPLICATION_MODE,
+								S6SY761_APP_SLEEP);
+			if (!ret)
+				sdata->sleep_active = true;
+		}
 	}
 	enable_irq(client->irq);
 	return ret;
@@ -914,18 +960,22 @@ static int s6sy761_panel_resume_locked(struct s6sy761_data *sdata, bool from_doz
 	}
 
 	disable_irq(client->irq);
-	if (!sdata->skip_reset && !from_doze) {
-		WRITE_ONCE(sdata->hold_armed, false);
-		WRITE_ONCE(sdata->lpwg_active, false);
-		if (sdata->fingerprint)
-			gf9508_report_touch(sdata->fingerprint, false);
-		ret = i2c_smbus_write_byte(client, S6SY761_SOFT_RESET);
-		if (!ret)
-			ret = s6sy761_reinit(sdata);
-	} else if (READ_ONCE(sdata->lpwg_active)) {
+	if (READ_ONCE(sdata->lpwg_active)) {
 		ret = s6sy761_gesture_mode(sdata, false);
-		if (!ret)
+		if (!ret) {
 			WRITE_ONCE(sdata->lpwg_active, false);
+			sdata->sleep_active = false;
+		} else {
+			ret = s6sy761_soft_reset_locked(sdata);
+		}
+	} else if (sdata->sleep_active) {
+		ret = s6sy761_set_app_mode(sdata, S6SY761_APP_NORMAL);
+		if (!ret)
+			sdata->sleep_active = false;
+		else
+			ret = s6sy761_soft_reset_locked(sdata);
+	} else if (!sdata->skip_reset && !from_doze) {
+		ret = s6sy761_soft_reset_locked(sdata);
 	}
 
 	if (!ret && READ_ONCE(sdata->hold_armed) != sdata->hold_enabled)
@@ -1458,6 +1508,7 @@ static int s6sy761_probe(struct i2c_client *client)
 	strscpy(sdata->coord_buf, "0,0:0,0:0,0:0,0:0,0:0,0:0,0\n",
 		sizeof(sdata->coord_buf));
 	sdata->panel_state = samsung_oneplus_panel_get_power_state();
+	sdata->panel_blanked = sdata->panel_state != MSM_DPU_PANEL_ON;
 
 	if (device_property_present(&client->dev, "oneplus,fingerprint")) {
 		sdata->fingerprint = devm_gf9508_get(&client->dev);
@@ -1546,7 +1597,21 @@ static int s6sy761_probe(struct i2c_client *client)
 	if (err)
 		return err;
 
-	if (device_property_present(&client->dev, "panel")) {
+	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)) {
+		sdata->panel_notifier.notifier_call = s6sy761_panel_notify;
+		err = samsung_oneplus_panel_register_notifier(&sdata->panel_notifier);
+		if (err)
+			return err;
+		err = devm_add_action_or_reset(&client->dev,
+					       s6sy761_panel_notifier_unregister,
+					       sdata);
+		if (err)
+			return err;
+		sdata->panel_nb_registered = true;
+	}
+
+	if (!sdata->panel_nb_registered &&
+	    device_property_present(&client->dev, "panel")) {
 		sdata->panel_follower.funcs = &s6sy761_panel_funcs;
 		err = devm_drm_panel_add_follower(&client->dev,
 						  &sdata->panel_follower);
@@ -1554,15 +1619,6 @@ static int s6sy761_probe(struct i2c_client *client)
 			return dev_err_probe(&client->dev, err,
 					     "failed to follow touch panel\n");
 	}
-
-	sdata->panel_notifier.notifier_call = s6sy761_panel_notify;
-	err = samsung_oneplus_panel_register_notifier(&sdata->panel_notifier);
-	if (err)
-		return err;
-	err = devm_add_action_or_reset(&client->dev,
-				       s6sy761_panel_notifier_unregister, sdata);
-	if (err)
-		return err;
 
 	err = s6sy761_init_proc(sdata);
 	if (err)
@@ -1619,7 +1675,12 @@ static int s6sy761_suspend(struct device *dev)
 	sdata->has_last_tap = false;
 
 	if (s6sy761_need_lpwg(sdata)) {
-		if (sdata->hold_enabled && !READ_ONCE(sdata->hold_armed))
+		if (sdata->sleep_active) {
+			ret = s6sy761_set_app_mode(sdata, S6SY761_APP_NORMAL);
+			if (!ret)
+				sdata->sleep_active = false;
+		}
+		if (!ret && sdata->hold_enabled && !READ_ONCE(sdata->hold_armed))
 			ret = s6sy761_program_hold(sdata, true);
 		if (!ret && !READ_ONCE(sdata->lpwg_active)) {
 			ret = s6sy761_gesture_mode(sdata, true);
@@ -1644,13 +1705,22 @@ static int s6sy761_suspend(struct device *dev)
 		dev_warn(dev, "failed to enter LPWG before suspend: %d\n", ret);
 	}
 
+	if (sdata->powered && !sdata->sleep_active) {
+		i2c_smbus_write_byte(client, S6SY761_SENSE_OFF);
+		i2c_smbus_write_byte_data(client, S6SY761_APPLICATION_MODE,
+					  S6SY761_APP_SLEEP);
+	}
 	ret = s6sy761_disable_supplies(sdata);
 	if (ret) {
+		if (sdata->powered && !sdata->sleep_active)
+			i2c_smbus_write_byte_data(client, S6SY761_APPLICATION_MODE,
+						  S6SY761_APP_NORMAL);
 		enable_irq(client->irq);
 		return ret;
 	}
 	WRITE_ONCE(sdata->hold_armed, false);
 	WRITE_ONCE(sdata->lpwg_active, false);
+	sdata->sleep_active = false;
 	if (sdata->fingerprint)
 		gf9508_report_touch(sdata->fingerprint, false);
 	sdata->suspended = true;
@@ -1678,8 +1748,18 @@ static int s6sy761_resume(struct device *dev)
 		if (!READ_ONCE(sdata->panel_blanked)) {
 			if (READ_ONCE(sdata->lpwg_active)) {
 				ret = s6sy761_gesture_mode(sdata, false);
-				if (!ret)
+				if (!ret) {
 					WRITE_ONCE(sdata->lpwg_active, false);
+					sdata->sleep_active = false;
+				} else {
+					ret = s6sy761_soft_reset_locked(sdata);
+				}
+			} else if (sdata->sleep_active) {
+				ret = s6sy761_set_app_mode(sdata, S6SY761_APP_NORMAL);
+				if (!ret)
+					sdata->sleep_active = false;
+				else
+					ret = s6sy761_soft_reset_locked(sdata);
 			}
 			if (!ret && READ_ONCE(sdata->hold_armed) != sdata->hold_enabled)
 				ret = s6sy761_program_hold(sdata, sdata->hold_enabled);
@@ -1695,14 +1775,25 @@ static int s6sy761_resume(struct device *dev)
 	}
 
 	ret = s6sy761_power_on(sdata);
+	sdata->sleep_active = false;
 	if (!ret && sdata->hold_enabled)
 		ret = s6sy761_program_hold(sdata, true);
 	if (!ret)
 		s6sy761_restore_runtime_modes(sdata);
-	if (!ret && READ_ONCE(sdata->panel_blanked) && s6sy761_need_lpwg(sdata)) {
-		ret = s6sy761_gesture_mode(sdata, true);
-		if (!ret)
-			WRITE_ONCE(sdata->lpwg_active, true);
+	if (!ret && READ_ONCE(sdata->panel_blanked)) {
+		if (s6sy761_need_lpwg(sdata)) {
+			ret = s6sy761_gesture_mode(sdata, true);
+			if (!ret)
+				WRITE_ONCE(sdata->lpwg_active, true);
+		} else {
+			ret = i2c_smbus_write_byte(client, S6SY761_SENSE_OFF);
+			if (!ret)
+				ret = i2c_smbus_write_byte_data(client,
+								S6SY761_APPLICATION_MODE,
+								S6SY761_APP_SLEEP);
+			if (!ret)
+				sdata->sleep_active = true;
+		}
 	}
 	if (!ret && (READ_ONCE(sdata->lpwg_active) || READ_ONCE(sdata->hold_armed) ||
 		     (!READ_ONCE(sdata->panel_blanked) &&
@@ -1713,6 +1804,7 @@ static int s6sy761_resume(struct device *dev)
 		s6sy761_power_off(sdata);
 		WRITE_ONCE(sdata->hold_armed, false);
 		WRITE_ONCE(sdata->lpwg_active, false);
+		sdata->sleep_active = false;
 		sdata->suspended = false;
 		enable_irq(client->irq);
 		return ret;
@@ -1749,6 +1841,7 @@ static struct i2c_driver s6sy761_driver = {
 		.dev_groups = s6sy761_sysfs_groups,
 		.of_match_table = of_match_ptr(s6sy761_of_match),
 		.pm = pm_ptr(&s6sy761_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = s6sy761_probe,
 	.remove = s6sy761_remove,
