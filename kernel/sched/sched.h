@@ -3896,6 +3896,15 @@ static inline bool uclamp_rq_is_idle(struct rq *rq)
 
 #endif /* !CONFIG_UCLAMP_TASK */
 
+#ifdef CONFIG_SCHEDTUNE_COMPAT
+bool schedtune_compat_prefer_idle(struct task_struct *p);
+#else
+static inline bool schedtune_compat_prefer_idle(struct task_struct *p)
+{
+	return false;
+}
+#endif
+
 #ifdef CONFIG_HAVE_SCHED_AVG_IRQ
 
 static inline unsigned long cpu_util_irq(struct rq *rq)
