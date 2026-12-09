@@ -42,17 +42,33 @@ struct msm_dpu_fingerprint_panel_ops {
 	void (*report_ready)(void *data, bool ready);
 };
 
+#define MSM_DPU_PCC_IDENTITY	0x8000U
+
 struct msm_dpu_dc_dimming {
 	bool enable;
-	u8 alpha;
+	u16 r_pcc;
+	u16 g_pcc;
+	u16 b_pcc;
 };
+
+static inline bool msm_dpu_dc_dimming_equal(struct msm_dpu_dc_dimming a,
+					    struct msm_dpu_dc_dimming b)
+{
+	if (!a.enable && !b.enable)
+		return true;
+
+	return a.enable == b.enable &&
+	       a.r_pcc == b.r_pcc &&
+	       a.g_pcc == b.g_pcc &&
+	       a.b_pcc == b.b_pcc;
+}
 
 /*
  * prepare() returns one if finish() needs a confirmed transfer, zero if
  * no backlight change is pending, or a negative error from panel I/O.
  */
 struct msm_dpu_dc_dimming_ops {
-	struct msm_dpu_dc_dimming (*read)(void *data);
+	struct msm_dpu_dc_dimming (*read)(void *data, unsigned int vrefresh);
 	int (*prepare)(void *data, struct msm_dpu_dc_dimming dimming);
 	int (*finish)(void *data, struct msm_dpu_dc_dimming dimming);
 };

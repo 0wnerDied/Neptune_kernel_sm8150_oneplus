@@ -184,6 +184,8 @@ struct dpu_crtc {
 	struct dpu_core_perf_params cur_perf;
 
 	struct dpu_crtc_smmu_state_data smmu_state;
+	struct msm_dpu_dc_dimming applied_dc_pcc;
+	bool applied_dc_dither;
 };
 
 #define to_dpu_crtc(x) container_of(x, struct dpu_crtc, base)
@@ -243,7 +245,6 @@ struct dpu_crtc_state {
 	u8 fingerprint_dim_alpha;
 	int fingerprint_result;
 	enum dpu_stage fingerprint_dim_stage;
-	enum dpu_stage dc_stage;
 	struct msm_dpu_dc_dimming dc_dimming;
 	int dc_result;
 	bool seamless_mode_switch;
