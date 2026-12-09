@@ -4,18 +4,24 @@
 #include <linux/cleanup.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/component.h>
+#include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/mfd/wcd934x/registers.h>
 #include <linux/mfd/wcd934x/wcd934x.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of_clk.h>
 #include <linux/of.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/slimbus.h>
+#include <linux/spi/spi.h>
+#include <linux/usb/typec_fsa4480.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
@@ -23,6 +29,8 @@
 #include "wcd-clsh-v2.h"
 #include "wcd-common.h"
 #include "wcd-mbhc-v2.h"
+#include "wcd934x-mad.h"
+#include "wcd934x-wdsp.h"
 
 #include <dt-bindings/sound/qcom,wcd934x.h>
 
@@ -45,9 +53,10 @@
 #define SLAVE_PORT_WATER_MARK_SHIFT	1
 #define SLAVE_PORT_ENABLE		1
 #define SLAVE_PORT_DISABLE		0
+#define WCD934X_SLIM_WATER_MARK_CFG \
+	(SLAVE_PORT_WATER_MARK_12BYTES << SLAVE_PORT_WATER_MARK_SHIFT)
 #define WCD934X_SLIM_WATER_MARK_VAL \
-	((SLAVE_PORT_WATER_MARK_12BYTES << SLAVE_PORT_WATER_MARK_SHIFT) | \
-	 (SLAVE_PORT_ENABLE))
+	(WCD934X_SLIM_WATER_MARK_CFG | SLAVE_PORT_ENABLE)
 
 #define WCD934X_SLIM_NUM_PORT_REG	3
 #define WCD934X_SLIM_PGD_PORT_INT_TX_EN0 (WCD934X_SLIM_PGD_PORT_INT_EN0 + 2)
@@ -202,6 +211,8 @@
 	{"RX INT" #id " SEC MIX", NULL, "RX INT" #id "_1 INTERP"}
 
 #define WCD934X_INTERPOLATOR_MIX2(id)			\
+	{"RX INT" #id " MIX2 INP", "SRC0", "SRC0"}, \
+	{"RX INT" #id " MIX2 INP", "SRC1", "SRC1"}, \
 	{"RX INT" #id " MIX2", NULL, "RX INT" #id " SEC MIX"}, \
 	{"RX INT" #id " MIX2", NULL, "RX INT" #id " MIX2 INP"}
 
@@ -225,6 +236,32 @@
 	{"AMIC MUX" #id, "ADC2", "ADC2"},		\
 	{"AMIC MUX" #id, "ADC3", "ADC3"},		\
 	{"AMIC MUX" #id, "ADC4", "ADC4"}
+
+#define WCD934X_RX_MIX_TX_PATH(id)					\
+	{ "RX MIX TX" #id " MUX", "RX_MIX0", "RX INT0 SEC MIX" },	\
+	{ "RX MIX TX" #id " MUX", "RX_MIX1", "RX INT1 SEC MIX" },	\
+	{ "RX MIX TX" #id " MUX", "RX_MIX2", "RX INT2 SEC MIX" },	\
+	{ "RX MIX TX" #id " MUX", "RX_MIX3", "RX INT3 SEC MIX" },	\
+	{ "RX MIX TX" #id " MUX", "RX_MIX4", "RX INT4 SEC MIX" },	\
+	{ "RX MIX TX" #id " MUX", "RX_MIX7", "RX INT7 SEC MIX" },	\
+	{ "RX MIX TX" #id " MUX", "RX_MIX8", "RX INT8 SEC MIX" },	\
+	{ "CDC_IF TX" #id " MUX", "RX_MIX_TX" #id, "RX MIX TX" #id " MUX" }
+
+#define WCD934X_WDMA3_PORT_PATH(id)					\
+	{ "WDMA3 PORT" #id " MUX", "DEC" #id, "ADC MUX" #id },		\
+	{ "WDMA3 PORT" #id " MUX", "RX_MIX_TX" #id, "RX MIX TX" #id " MUX" }
+
+#define WCD934X_WDMA3_CH_PATH(id)					\
+	{ "WDMA3 CH" #id " MUX", "PORT_0", "WDMA3 PORT0 MUX" },		\
+	{ "WDMA3 CH" #id " MUX", "PORT_1", "WDMA3 PORT1 MUX" },		\
+	{ "WDMA3 CH" #id " MUX", "PORT_2", "WDMA3 PORT2 MUX" },		\
+	{ "WDMA3 CH" #id " MUX", "PORT_3", "WDMA3 PORT3 MUX" },		\
+	{ "WDMA3 CH" #id " MUX", "PORT_4", "WDMA3 PORT4 MUX" },		\
+	{ "WDMA3 CH" #id " MUX", "PORT_5", "WDMA3 PORT5 MUX" },		\
+	{ "WDMA3 CH" #id " MUX", "PORT_6", "WDMA3 PORT6 MUX" },		\
+	{ "WDMA3 CH" #id " MUX", "PORT_7", "ADC MUX7" },			\
+	{ "WDMA3 CH" #id " MUX", "PORT_8", "ADC MUX8" },			\
+	{ "WDMA3 Channel Mixer", NULL, "WDMA3 CH" #id " MUX" }
 
 #define WCD934X_IIR_INP_MUX(id) \
 	{"IIR" #id, NULL, "IIR" #id " INP0 MUX"},	\
@@ -308,10 +345,18 @@
 
 #define WCD934X_MAX_MICBIAS	MIC_BIAS_4
 #define NUM_CODEC_DAIS          9
+#define WCD934X_HEADSET_HIGH_Z_OHMS	50
+#define WCD934X_HEADSET_Z_HYSTERESIS_OHMS	3
 
-enum {
+enum wcd934x_sido_source {
 	SIDO_SOURCE_INTERNAL,
 	SIDO_SOURCE_RCO_BG,
+};
+
+enum wcd934x_tx_clk_mode {
+	WCD934X_TX_CLK_EXTERNAL,
+	WCD934X_TX_CLK_INTERNAL,
+	WCD934X_TX_CLK_OFF,
 };
 
 enum {
@@ -496,6 +541,7 @@ struct wcd_slim_codec_dai_data {
 	struct list_head slim_ch_list;
 	struct slim_stream_config sconfig;
 	struct slim_stream_runtime *sruntime;
+	bool stream_enabled;
 };
 
 static const struct regmap_range_cfg wcd934x_ifc_ranges[] = {
@@ -519,7 +565,14 @@ static const struct regmap_config wcd934x_ifc_regmap_config = {
 	.num_ranges = ARRAY_SIZE(wcd934x_ifc_ranges),
 };
 
+enum wcd934x_headset_impedance {
+	WCD934X_HEADSET_IMPEDANCE_UNKNOWN,
+	WCD934X_HEADSET_IMPEDANCE_LOW,
+	WCD934X_HEADSET_IMPEDANCE_HIGH,
+};
+
 struct wcd934x_codec {
+	struct wcd934x_mad *mad;
 	struct device *dev;
 	struct clk_hw hw;
 	struct clk *extclk;
@@ -538,22 +591,42 @@ struct wcd934x_codec {
 	u32 hph_mode;
 	u32 tx_port_value[WCD934X_TX_MAX];
 	u32 rx_port_value[WCD934X_RX_MAX];
-	int sido_input_src;
+	enum wcd934x_sido_source sido_input_src;
 	int dmic_0_1_clk_cnt;
 	int dmic_2_3_clk_cnt;
 	int dmic_4_5_clk_cnt;
-	int dmic_sample_rate;
+	u32 dmic_sample_rate;
+	u32 mad_dmic_rate;
 	int comp_enabled[COMPANDER_MAX];
-	int sysclk_users;
+	unsigned int sysclk_users;
+	unsigned int rco_users;
+	bool mclk_voted;
+	enum wcd934x_tx_clk_mode tx_clk_mode;
+	enum wcd934x_tx_clk_mode tx_clk_active;
+	unsigned int mad_on_off;
+	unsigned int ec_buf_mux;
+	struct wcd934x_wdsp *wdsp;
 	struct mutex sysclk_mutex;
 	/* mbhc module */
 	struct wcd_mbhc *mbhc;
 	struct wcd_mbhc_config mbhc_cfg;
 	struct wcd_mbhc_intr intr_ids;
+	struct snd_soc_jack *mbhc_jack;
+	enum wcd934x_headset_impedance headset_impedance;
+	bool adapt_headset_gain;
 	bool mbhc_started;
+	struct device_node *typec_mux_np;
+	struct notifier_block typec_nb;
+	struct mutex typec_lock;
+	bool typec_nb_registered;
+	bool typec_attached;
 	struct mutex micb_lock;
 	u32 micb_ref[WCD934X_MAX_MICBIAS];
 	u32 pullup_ref[WCD934X_MAX_MICBIAS];
+	struct notifier_block ssr_nb;
+	bool ssr_mclk_held;
+	unsigned int ssr_saved_sysclk;
+	unsigned int ssr_saved_rco;
 };
 
 #define to_wcd934x_codec(_hw) container_of(_hw, struct wcd934x_codec, hw)
@@ -582,6 +655,10 @@ static const char * const rx_cf_text[] = {
 static const char * const rx_hph_mode_mux_text[] = {
 	"Class H Invalid", "Class-H Hi-Fi", "Class-H Low Power", "Class-AB",
 	"Class-H Hi-Fi Low Power"
+};
+
+static const char * const rx_hph_mode_oneplus_text[] = {
+	"CLS_H_INVALID", "CLS_H_HIFI", "CLS_H_LP", "CLS_AB", "CLS_H_LOHIFI"
 };
 
 static const char *const slim_rx_mux_text[] = {
@@ -749,6 +826,107 @@ static const char * const cdc_if_tx13_inp1_mux_text[] = {
 	"ZERO", "DEC5", "DEC5_192"
 };
 
+static const char * const rx_mix_tx_text[] = {
+	"ZERO", "RX_MIX0", "RX_MIX1", "RX_MIX2", "RX_MIX3",
+	"RX_MIX4", "RX_MIX5", "RX_MIX6", "RX_MIX7", "RX_MIX8",
+};
+
+static const struct soc_enum rx_mix_tx_enums[] = {
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG0,
+			0, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG0,
+			4, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG1,
+			0, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG1,
+			4, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG2,
+			0, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG2,
+			4, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG3,
+			0, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG3,
+			4, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG4,
+			0, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+};
+
+static const struct snd_kcontrol_new rx_mix_tx_mux[] = {
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[0]),
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[1]),
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[2]),
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[3]),
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[4]),
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[5]),
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[6]),
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[7]),
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[8]),
+};
+
+static const char * const wdma3_port_text[][2] = {
+	{ "RX_MIX_TX0", "DEC0" },
+	{ "RX_MIX_TX1", "DEC1" },
+	{ "RX_MIX_TX2", "DEC2" },
+	{ "RX_MIX_TX3", "DEC3" },
+	{ "RX_MIX_TX4", "DEC4" },
+	{ "RX_MIX_TX5", "DEC5" },
+	{ "RX_MIX_TX6", "DEC6" },
+};
+
+static const char * const wdma3_channel_text[] = {
+	"PORT_0", "PORT_1", "PORT_2", "PORT_3", "PORT_4",
+	"PORT_5", "PORT_6", "PORT_7", "PORT_8",
+};
+
+static const struct soc_enum wdma3_port_enums[] = {
+	SOC_ENUM_SINGLE(WCD934X_DMA_WDMA3_PRT_CFG, 0,
+			 ARRAY_SIZE(wdma3_port_text[0]), wdma3_port_text[0]),
+	SOC_ENUM_SINGLE(WCD934X_DMA_WDMA3_PRT_CFG, 1,
+			 ARRAY_SIZE(wdma3_port_text[1]), wdma3_port_text[1]),
+	SOC_ENUM_SINGLE(WCD934X_DMA_WDMA3_PRT_CFG, 2,
+			 ARRAY_SIZE(wdma3_port_text[2]), wdma3_port_text[2]),
+	SOC_ENUM_SINGLE(WCD934X_DMA_WDMA3_PRT_CFG, 3,
+			 ARRAY_SIZE(wdma3_port_text[3]), wdma3_port_text[3]),
+	SOC_ENUM_SINGLE(WCD934X_DMA_WDMA3_PRT_CFG, 4,
+			 ARRAY_SIZE(wdma3_port_text[4]), wdma3_port_text[4]),
+	SOC_ENUM_SINGLE(WCD934X_DMA_WDMA3_PRT_CFG, 5,
+			 ARRAY_SIZE(wdma3_port_text[5]), wdma3_port_text[5]),
+	SOC_ENUM_SINGLE(WCD934X_DMA_WDMA3_PRT_CFG, 6,
+			 ARRAY_SIZE(wdma3_port_text[6]), wdma3_port_text[6]),
+};
+
+static const struct soc_enum wdma3_ch_enums[] = {
+	SOC_ENUM_SINGLE(WCD934X_DMA_CH_0_1_CFG_WDMA_3, 0,
+			 ARRAY_SIZE(wdma3_channel_text), wdma3_channel_text),
+	SOC_ENUM_SINGLE(WCD934X_DMA_CH_0_1_CFG_WDMA_3, 4,
+			 ARRAY_SIZE(wdma3_channel_text), wdma3_channel_text),
+	SOC_ENUM_SINGLE(WCD934X_DMA_CH_2_3_CFG_WDMA_3, 0,
+			 ARRAY_SIZE(wdma3_channel_text), wdma3_channel_text),
+	SOC_ENUM_SINGLE(WCD934X_DMA_CH_2_3_CFG_WDMA_3, 4,
+			 ARRAY_SIZE(wdma3_channel_text), wdma3_channel_text),
+};
+
+static const struct snd_kcontrol_new wdma3_port_mux[] = {
+	SOC_DAPM_ENUM("Mux", wdma3_port_enums[0]),
+	SOC_DAPM_ENUM("Mux", wdma3_port_enums[1]),
+	SOC_DAPM_ENUM("Mux", wdma3_port_enums[2]),
+	SOC_DAPM_ENUM("Mux", wdma3_port_enums[3]),
+	SOC_DAPM_ENUM("Mux", wdma3_port_enums[4]),
+	SOC_DAPM_ENUM("Mux", wdma3_port_enums[5]),
+	SOC_DAPM_ENUM("Mux", wdma3_port_enums[6]),
+};
+
+static const struct snd_kcontrol_new wdma3_ch_mux[] = {
+	SOC_DAPM_ENUM("Mux", wdma3_ch_enums[0]),
+	SOC_DAPM_ENUM("Mux", wdma3_ch_enums[1]),
+	SOC_DAPM_ENUM("Mux", wdma3_ch_enums[2]),
+	SOC_DAPM_ENUM("Mux", wdma3_ch_enums[3]),
+};
+
+static const struct snd_kcontrol_new wdma3_onoff_switch =
+	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
+
 static const struct soc_enum cf_dec0_enum =
 	SOC_ENUM_SINGLE(WCD934X_CDC_TX0_TX_PATH_CFG0, 5, 3, cf_text);
 
@@ -821,6 +999,10 @@ static SOC_ENUM_SINGLE_DECL(cf_int8_2_enum, WCD934X_CDC_RX8_RX_PATH_MIX_CFG, 2,
 static const struct soc_enum rx_hph_mode_mux_enum =
 	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(rx_hph_mode_mux_text),
 			    rx_hph_mode_mux_text);
+
+static const struct soc_enum rx_hph_mode_oneplus_enum =
+	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(rx_hph_mode_oneplus_text),
+			    rx_hph_mode_oneplus_text);
 
 static const struct soc_enum slim_rx_mux_enum =
 	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(slim_rx_mux_text), slim_rx_mux_text);
@@ -1247,128 +1429,357 @@ static const struct wcd_mbhc_field wcd_mbhc_fields[WCD_MBHC_REG_FUNC_MAX] = {
 	WCD_MBHC_FIELD(WCD_MBHC_ELECT_ISRC_EN, WCD934X_ANA_MBHC_ZDET, 0x02),
 };
 
-static int wcd934x_set_sido_input_src(struct wcd934x_codec *wcd, int sido_src)
+static int wcd934x_set_sido_input_src(struct wcd934x_codec *wcd,
+				      enum wcd934x_sido_source sido_src)
 {
-	if (sido_src == wcd->sido_input_src)
-		return 0;
+	struct regmap *map = wcd->regmap;
+	int ret;
 
+	lockdep_assert_held(&wcd->sysclk_mutex);
 	if (sido_src == SIDO_SOURCE_RCO_BG) {
-		regmap_update_bits(wcd->regmap, WCD934X_ANA_RCO,
-				   WCD934X_ANA_RCO_BG_EN_MASK,
-				   WCD934X_ANA_RCO_BG_ENABLE);
+		if (wcd->sido_input_src == SIDO_SOURCE_RCO_BG)
+			return 0;
+		ret = regmap_set_bits(map, WCD934X_ANA_RCO, WCD934X_ANA_RCO_BG_EN_MASK);
+		if (ret)
+			return ret;
 		usleep_range(100, 110);
+		ret = regmap_set_bits(map, WCD934X_ANA_BUCK_CTL,
+				      WCD934X_ANA_BUCK_PRE_EN1_MASK);
+		if (ret)
+			return ret;
+		usleep_range(100, 110);
+		ret = regmap_set_bits(map, WCD934X_ANA_BUCK_CTL,
+				      WCD934X_ANA_BUCK_PRE_EN2_MASK);
+		if (ret)
+			return ret;
+		usleep_range(100, 110);
+		ret = regmap_set_bits(map, WCD934X_ANA_BUCK_CTL,
+				      WCD934X_ANA_BUCK_HI_ACCU_EN_MASK);
+	} else {
+		ret = regmap_clear_bits(map, WCD934X_ANA_BUCK_CTL,
+					WCD934X_ANA_BUCK_HI_ACCU_EN_MASK);
+		if (ret)
+			return ret;
+		usleep_range(100, 110);
+		ret = regmap_clear_bits(map, WCD934X_ANA_BUCK_CTL,
+					WCD934X_ANA_BUCK_HI_ACCU_PRE_ENX_MASK);
+		if (ret)
+			return ret;
+		usleep_range(100, 110);
+		ret = regmap_clear_bits(map, WCD934X_ANA_RCO, WCD934X_ANA_RCO_BG_EN_MASK);
 	}
-	wcd->sido_input_src = sido_src;
+	if (ret)
+		return ret;
+	usleep_range(100, 110);
 
+	wcd->sido_input_src = sido_src;
 	return 0;
 }
 
-static int wcd934x_enable_ana_bias_and_sysclk(struct wcd934x_codec *wcd)
+static void wcd934x_disable_ana_bias_and_sysclk(struct wcd934x_codec *wcd)
 {
-	scoped_guard(mutex, &wcd->sysclk_mutex) {
-		if (++wcd->sysclk_users != 1)
-			return 0;
+	struct regmap *map = wcd->regmap;
+
+	lockdep_assert_held(&wcd->sysclk_mutex);
+	if (wcd->rco_users) {
+		regmap_update_bits(map, WCD934X_CLK_SYS_MCLK_PRG,
+				   WCD934X_MCLK_SRC_MASK, WCD934X_MCLK_SRC_RCO);
+		regmap_clear_bits(map, WCD934X_CLK_SYS_MCLK_PRG, WCD934X_EXT_CLK_BUF_EN_MASK);
+		return;
 	}
 
-	regmap_update_bits(wcd->regmap, WCD934X_ANA_BIAS,
-			   WCD934X_ANA_BIAS_EN_MASK,
-			   WCD934X_ANA_BIAS_EN);
-	regmap_update_bits(wcd->regmap, WCD934X_ANA_BIAS,
-			   WCD934X_ANA_PRECHRG_EN_MASK,
-			   WCD934X_ANA_PRECHRG_EN);
-	/*
-	 * 1ms delay is required after pre-charge is enabled
-	 * as per HW requirement
-	 */
-	usleep_range(1000, 1100);
-	regmap_update_bits(wcd->regmap, WCD934X_ANA_BIAS,
-			   WCD934X_ANA_PRECHRG_EN_MASK, 0);
-	regmap_update_bits(wcd->regmap, WCD934X_ANA_BIAS,
-			   WCD934X_ANA_PRECHRG_MODE_MASK, 0);
+	regmap_clear_bits(map, WCD934X_CLK_SYS_MCLK_PRG,
+			  WCD934X_EXT_CLK_BUF_EN_MASK | WCD934X_MCLK_EN_MASK |
+			  WCD934X_MCLK_SRC_MASK);
+	regmap_clear_bits(map, WCD934X_ANA_RCO, WCD934X_ANA_RCO_EN);
+	wcd934x_set_sido_input_src(wcd, SIDO_SOURCE_INTERNAL);
+	regmap_clear_bits(map, WCD934X_ANA_BIAS,
+			  WCD934X_ANA_BIAS_EN_MASK | WCD934X_ANA_PRECHRG_EN_MASK);
+}
 
-	/*
-	 * In data clock contrl register is changed
-	 * to CLK_SYS_MCLK_PRG
-	 */
+static int wcd934x_enable_ana_bias_and_sysclk(struct wcd934x_codec *wcd,
+					      enum wcd934x_sido_source source)
+{
+	struct regmap *map = wcd->regmap;
+	int ret;
 
-	regmap_update_bits(wcd->regmap, WCD934X_CLK_SYS_MCLK_PRG,
-			   WCD934X_EXT_CLK_BUF_EN_MASK,
-			   WCD934X_EXT_CLK_BUF_EN);
-	regmap_update_bits(wcd->regmap, WCD934X_CLK_SYS_MCLK_PRG,
-			   WCD934X_EXT_CLK_DIV_RATIO_MASK,
-			   WCD934X_EXT_CLK_DIV_BY_2);
-	regmap_update_bits(wcd->regmap, WCD934X_CLK_SYS_MCLK_PRG,
-			   WCD934X_MCLK_SRC_MASK,
-			   WCD934X_MCLK_SRC_EXT_CLK);
-	regmap_update_bits(wcd->regmap, WCD934X_CLK_SYS_MCLK_PRG,
-			   WCD934X_MCLK_EN_MASK, WCD934X_MCLK_EN);
-	regmap_update_bits(wcd->regmap,
-			   WCD934X_CDC_CLK_RST_CTRL_FS_CNT_CONTROL,
-			   WCD934X_CDC_FS_MCLK_CNT_EN_MASK,
-			   WCD934X_CDC_FS_MCLK_CNT_ENABLE);
-	regmap_update_bits(wcd->regmap,
-			   WCD934X_CDC_CLK_RST_CTRL_MCLK_CONTROL,
-			   WCD934X_MCLK_EN_MASK,
-			   WCD934X_MCLK_EN);
-	regmap_update_bits(wcd->regmap, WCD934X_CODEC_RPM_CLK_GATE,
-			   WCD934X_CODEC_RPM_CLK_GATE_MASK, 0x0);
-	/*
-	 * 10us sleep is required after clock is enabled
-	 * as per HW requirement
-	 */
+	guard(mutex)(&wcd->sysclk_mutex);
+	if (wcd->sysclk_users) {
+		wcd->sysclk_users++;
+		return 0;
+	}
+
+	if (!wcd->rco_users) {
+		ret = regmap_set_bits(map, WCD934X_ANA_BIAS, WCD934X_ANA_BIAS_EN_MASK);
+		if (ret)
+			goto err_disable;
+		ret = regmap_set_bits(map, WCD934X_ANA_BIAS, WCD934X_ANA_PRECHRG_EN_MASK);
+		if (ret)
+			goto err_disable;
+		/* Allow the analog bias precharge to settle. */
+		usleep_range(1000, 1100);
+		ret = regmap_clear_bits(map, WCD934X_ANA_BIAS,
+					WCD934X_ANA_PRECHRG_EN_MASK |
+					WCD934X_ANA_PRECHRG_MODE_MASK);
+		if (ret)
+			goto err_disable;
+	}
+
+	ret = regmap_update_bits(map, WCD934X_CLK_SYS_MCLK_PRG,
+				 WCD934X_EXT_CLK_BUF_EN_MASK | WCD934X_EXT_CLK_DIV_RATIO_MASK,
+				 WCD934X_EXT_CLK_BUF_EN | WCD934X_EXT_CLK_DIV_BY_2);
+	if (ret)
+		goto err_disable;
+	ret = regmap_update_bits(map, WCD934X_CLK_SYS_MCLK_PRG,
+				 WCD934X_MCLK_SRC_MASK | WCD934X_MCLK_EN_MASK, WCD934X_MCLK_EN);
+	if (ret)
+		goto err_disable;
+	ret = regmap_set_bits(map, WCD934X_CDC_CLK_RST_CTRL_FS_CNT_CONTROL,
+			      WCD934X_CDC_FS_MCLK_CNT_EN_MASK);
+	if (ret)
+		goto err_disable;
+	ret = regmap_set_bits(map, WCD934X_CDC_CLK_RST_CTRL_MCLK_CONTROL, WCD934X_MCLK_EN_MASK);
+	if (ret)
+		goto err_disable;
+	ret = regmap_clear_bits(map, WCD934X_CODEC_RPM_CLK_GATE, WCD934X_CODEC_RPM_CLK_GATE_MASK);
+	if (ret)
+		goto err_disable;
+	/* Allow the system clock to settle before enabling its consumers. */
 	usleep_range(10, 15);
 
-	wcd934x_set_sido_input_src(wcd, SIDO_SOURCE_RCO_BG);
-
-	return 0;
-}
-
-static int wcd934x_disable_ana_bias_and_syclk(struct wcd934x_codec *wcd)
-{
-	scoped_guard(mutex, &wcd->sysclk_mutex) {
-		if (--wcd->sysclk_users != 0)
-			return 0;
+	if (source != wcd->sido_input_src) {
+		ret = wcd934x_set_sido_input_src(wcd, source);
+		if (ret)
+			goto err_disable;
 	}
 
-	regmap_update_bits(wcd->regmap, WCD934X_CLK_SYS_MCLK_PRG,
-			   WCD934X_EXT_CLK_BUF_EN_MASK |
-			   WCD934X_MCLK_EN_MASK, 0x0);
-	regmap_update_bits(wcd->regmap, WCD934X_ANA_BIAS,
-			   WCD934X_ANA_BIAS_EN_MASK, 0);
-	regmap_update_bits(wcd->regmap, WCD934X_ANA_BIAS,
-			   WCD934X_ANA_PRECHRG_EN_MASK, 0);
-
+	wcd->sysclk_users++;
 	return 0;
+
+err_disable:
+	wcd934x_disable_ana_bias_and_sysclk(wcd);
+	return ret;
+}
+
+static int wcd934x_mclk_get(struct wcd934x_codec *wcd, enum wcd934x_sido_source source)
+{
+	int ret;
+
+	ret = clk_prepare_enable(wcd->extclk);
+	if (ret)
+		return ret;
+
+	ret = wcd934x_enable_ana_bias_and_sysclk(wcd, source);
+	if (ret)
+		clk_disable_unprepare(wcd->extclk);
+	return ret;
 }
 
 static int __wcd934x_cdc_mclk_enable(struct wcd934x_codec *wcd, bool enable)
 {
-	int ret = 0;
+	if (enable)
+		return wcd934x_mclk_get(wcd, SIDO_SOURCE_RCO_BG);
 
-	if (enable) {
-		ret = clk_prepare_enable(wcd->extclk);
+	scoped_guard(mutex, &wcd->sysclk_mutex) {
+		if (!wcd->sysclk_users)
+			return -EINVAL;
+		if (!--wcd->sysclk_users)
+			wcd934x_disable_ana_bias_and_sysclk(wcd);
+	}
+	clk_disable_unprepare(wcd->extclk);
+	return 0;
+}
 
-		if (ret) {
-			dev_err(wcd->dev, "%s: ext clk enable failed\n",
-				__func__);
-			return ret;
-		}
-		ret = wcd934x_enable_ana_bias_and_sysclk(wcd);
-	} else {
-		int val;
+static int wcd934x_calibrate_rco(struct wcd934x_codec *wcd)
+{
+	struct regmap *map = wcd->regmap;
+	unsigned int status;
+	int ret;
 
-		regmap_read(wcd->regmap, WCD934X_CDC_CLK_RST_CTRL_SWR_CONTROL,
-			    &val);
+	lockdep_assert_held(&wcd->sysclk_mutex);
+	if (wcd->rco_users)
+		return 0;
 
-		/* Don't disable clock if soundwire using it.*/
-		if (val & WCD934X_CDC_SWR_CLK_EN_MASK)
+	ret = regmap_set_bits(map, WCD934X_ANA_RCO, WCD934X_ANA_RCO_EN);
+	if (ret)
+		goto err_rco;
+	usleep_range(20, 25);
+	ret = regmap_set_bits(map, WCD934X_ANA_RCO, WCD934X_ANA_RCO_CALIBRATE);
+	if (ret)
+		goto err_rco;
+	usleep_range(20, 25);
+	ret = regmap_clear_bits(map, WCD934X_ANA_RCO, WCD934X_ANA_RCO_CALIBRATE);
+	if (ret)
+		goto err_rco;
+
+	/* The calibration requires a stable external reference for 5 ms. */
+	usleep_range(5020, 5150);
+	ret = regmap_read(map, WCD934X_ANA_RCO, &status);
+	if (ret)
+		goto err_rco;
+	if (status & WCD934X_ANA_RCO_CAL_FAILED) {
+		ret = -EIO;
+		goto err_rco;
+	}
+	return 0;
+
+err_rco:
+	regmap_clear_bits(map, WCD934X_ANA_RCO,
+			  WCD934X_ANA_RCO_EN | WCD934X_ANA_RCO_CALIBRATE);
+	return ret;
+}
+
+static int wcd934x_rco_get(struct wcd934x_codec *wcd)
+{
+	int ret;
+
+	scoped_guard(mutex, &wcd->sysclk_mutex) {
+		if (wcd->rco_users) {
+			wcd->rco_users++;
 			return 0;
-
-		wcd934x_disable_ana_bias_and_syclk(wcd);
-		clk_disable_unprepare(wcd->extclk);
+		}
 	}
 
+	ret = __wcd934x_cdc_mclk_enable(wcd, true);
+	if (ret)
+		return ret;
+
+	scoped_guard(mutex, &wcd->sysclk_mutex) {
+		ret = wcd934x_calibrate_rco(wcd);
+		if (!ret)
+			wcd->rco_users++;
+	}
+
+	__wcd934x_cdc_mclk_enable(wcd, false);
 	return ret;
+}
+
+static void wcd934x_rco_put(struct wcd934x_codec *wcd)
+{
+	guard(mutex)(&wcd->sysclk_mutex);
+	if (--wcd->rco_users)
+		return;
+
+	if (wcd->sysclk_users)
+		regmap_clear_bits(wcd->regmap, WCD934X_ANA_RCO, WCD934X_ANA_RCO_EN);
+	else
+		wcd934x_disable_ana_bias_and_sysclk(wcd);
+}
+
+int wcd934x_wdsp_rco_get(struct device *dev)
+{
+	struct wcd934x_codec *wcd = dev_get_drvdata(dev);
+
+	if (READ_ONCE(wcd->rate) != WCD934X_MCLK_CLK_9P6MHZ)
+		return -EINVAL;
+	return wcd934x_rco_get(wcd);
+}
+
+void wcd934x_wdsp_rco_put(struct device *dev)
+{
+	wcd934x_rco_put(dev_get_drvdata(dev));
+}
+
+static int wcd934x_tx_clk_event(struct snd_soc_dapm_widget *w,
+				struct snd_kcontrol *kc, int event)
+{
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+	enum wcd934x_tx_clk_mode mode;
+	int ret = 0;
+
+	if (event == SND_SOC_DAPM_PRE_PMU) {
+		mode = READ_ONCE(wcd->tx_clk_mode);
+		if (mode == WCD934X_TX_CLK_INTERNAL)
+			ret = wcd934x_rco_get(wcd);
+		else
+			ret = __wcd934x_cdc_mclk_enable(wcd, true);
+		if (!ret)
+			wcd->tx_clk_active = mode;
+		return ret;
+	}
+
+	if (wcd->tx_clk_active == WCD934X_TX_CLK_INTERNAL)
+		wcd934x_rco_put(wcd);
+	else if (wcd->tx_clk_active == WCD934X_TX_CLK_EXTERNAL)
+		ret = __wcd934x_cdc_mclk_enable(wcd, false);
+	wcd->tx_clk_active = WCD934X_TX_CLK_OFF;
+	return ret;
+}
+
+static const char *const wcd934x_clk_mode_text[] = { "EXTERNAL", "INTERNAL" };
+static SOC_ENUM_SINGLE_EXT_DECL(wcd934x_clk_mode, wcd934x_clk_mode_text);
+
+static int wcd934x_clk_mode_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+
+	value->value.enumerated.item[0] = READ_ONCE(wcd->tx_clk_mode);
+	return 0;
+}
+
+static int wcd934x_clk_mode_put(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+	unsigned int mode = value->value.enumerated.item[0];
+
+	if (mode >= ARRAY_SIZE(wcd934x_clk_mode_text))
+		return -EINVAL;
+	return xchg(&wcd->tx_clk_mode, mode) != mode;
+}
+
+static const char *const wcd934x_ec_buf_mux_text[] = {
+	"ZERO", "RXMIXEC", "SB_RX0", "SB_RX1", "SB_RX2", "SB_RX3",
+	"I2S_RX_SD0_L", "I2S_RX_SD0_R", "I2S_RX_SD1_L", "I2S_RX_SD1_R", "DEC1",
+};
+static SOC_ENUM_SINGLE_EXT_DECL(wcd934x_ec_buf_mux, wcd934x_ec_buf_mux_text);
+
+static int wcd934x_mad_on_off_get(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+
+	value->value.integer.value[0] = READ_ONCE(wcd->mad_on_off);
+	return 0;
+}
+
+static int wcd934x_mad_on_off_put(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+	long enable = value->value.integer.value[0];
+
+	if (enable < 0 || enable > 1)
+		return -EINVAL;
+	return xchg(&wcd->mad_on_off, (unsigned int)enable) != (unsigned int)enable;
+}
+
+static int wcd934x_ec_buf_mux_get(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+
+	value->value.enumerated.item[0] = READ_ONCE(wcd->ec_buf_mux);
+	return 0;
+}
+
+static int wcd934x_ec_buf_mux_put(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+	unsigned int item = value->value.enumerated.item[0];
+
+	if (item >= ARRAY_SIZE(wcd934x_ec_buf_mux_text))
+		return -EINVAL;
+	return xchg(&wcd->ec_buf_mux, item) != item;
 }
 
 static int wcd934x_codec_enable_mclk(struct snd_soc_dapm_widget *w,
@@ -1376,11 +1787,18 @@ static int wcd934x_codec_enable_mclk(struct snd_soc_dapm_widget *w,
 {
 	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
 	struct wcd934x_codec *wcd = dev_get_drvdata(comp->dev);
+	int ret;
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		return __wcd934x_cdc_mclk_enable(wcd, true);
+		ret = __wcd934x_cdc_mclk_enable(wcd, true);
+		if (!ret)
+			wcd->mclk_voted = true;
+		return ret;
 	case SND_SOC_DAPM_POST_PMD:
+		if (!wcd->mclk_voted)
+			break;
+		wcd->mclk_voted = false;
 		return __wcd934x_cdc_mclk_enable(wcd, false);
 	}
 
@@ -1403,8 +1821,12 @@ static int wcd934x_get_version(struct wcd934x_codec *wcd)
 	if (ret)
 		return ret;
 
-	regmap_read(regmap, WCD934X_CHIP_TIER_CTRL_EFUSE_VAL_OUT14, &val1);
-	regmap_read(regmap, WCD934X_CHIP_TIER_CTRL_EFUSE_VAL_OUT15, &val2);
+	ret = regmap_read(regmap, WCD934X_CHIP_TIER_CTRL_EFUSE_VAL_OUT14, &val1);
+	if (ret)
+		return ret;
+	ret = regmap_read(regmap, WCD934X_CHIP_TIER_CTRL_EFUSE_VAL_OUT15, &val2);
+	if (ret)
+		return ret;
 
 	version_mask |= (!!((u8)val1 & 0x80)) << DSD_DISABLED_MASK;
 	version_mask |= (!!((u8)val2 & 0x01)) << SLNQ_DISABLED_MASK;
@@ -1430,44 +1852,54 @@ static int wcd934x_get_version(struct wcd934x_codec *wcd)
 	return 0;
 }
 
-static void wcd934x_enable_efuse_sensing(struct wcd934x_codec *wcd)
+static int wcd934x_enable_efuse_sensing(struct wcd934x_codec *wcd)
 {
-	int rc, val;
+	struct regmap *map = wcd->regmap;
+	unsigned int val;
+	int ret;
 
-	__wcd934x_cdc_mclk_enable(wcd, true);
+	/* Tavil senses its trims on the internal supply before switching to RCO. */
+	ret = wcd934x_mclk_get(wcd, SIDO_SOURCE_INTERNAL);
+	if (ret)
+		return ret;
 
-	regmap_update_bits(wcd->regmap,
-			   WCD934X_CHIP_TIER_CTRL_EFUSE_CTL,
-			   WCD934X_EFUSE_SENSE_STATE_MASK,
-			   WCD934X_EFUSE_SENSE_STATE_DEF);
-	regmap_update_bits(wcd->regmap,
-			   WCD934X_CHIP_TIER_CTRL_EFUSE_CTL,
-			   WCD934X_EFUSE_SENSE_EN_MASK,
-			   WCD934X_EFUSE_SENSE_ENABLE);
-	/*
-	 * 5ms sleep required after enabling efuse control
-	 * before checking the status.
-	 */
+	ret = regmap_update_bits(map, WCD934X_CHIP_TIER_CTRL_EFUSE_CTL,
+				 WCD934X_EFUSE_SENSE_STATE_MASK,
+				 WCD934X_EFUSE_SENSE_STATE_DEF);
+	if (ret)
+		goto disable;
+
+	ret = regmap_set_bits(map, WCD934X_CHIP_TIER_CTRL_EFUSE_CTL,
+			      WCD934X_EFUSE_SENSE_EN_MASK);
+	if (ret)
+		goto disable;
+
 	usleep_range(5000, 5500);
-	wcd934x_set_sido_input_src(wcd, SIDO_SOURCE_RCO_BG);
-
-	rc = regmap_read(wcd->regmap,
-			 WCD934X_CHIP_TIER_CTRL_EFUSE_STATUS, &val);
-	if (rc || (!(val & 0x01)))
-		WARN(1, "%s: Efuse sense is not complete val=%x, ret=%d\n",
-		     __func__, val, rc);
-
+	scoped_guard(mutex, &wcd->sysclk_mutex)
+		ret = wcd934x_set_sido_input_src(wcd, SIDO_SOURCE_RCO_BG);
+	if (!ret)
+		ret = regmap_read_poll_timeout(map, WCD934X_CHIP_TIER_CTRL_EFUSE_STATUS,
+					       val, val & BIT(0), 100, 5000);
+disable:
 	__wcd934x_cdc_mclk_enable(wcd, false);
+	return ret;
 }
 
 static int wcd934x_swrm_clock(struct wcd934x_codec *wcd, bool enable)
 {
+	int ret;
+
 	if (enable) {
-		__wcd934x_cdc_mclk_enable(wcd, true);
-		regmap_update_bits(wcd->regmap,
-				   WCD934X_CDC_CLK_RST_CTRL_SWR_CONTROL,
-				   WCD934X_CDC_SWR_CLK_EN_MASK,
-				   WCD934X_CDC_SWR_CLK_ENABLE);
+		ret = __wcd934x_cdc_mclk_enable(wcd, true);
+		if (ret)
+			return ret;
+		ret = regmap_update_bits(wcd->regmap,
+					 WCD934X_CDC_CLK_RST_CTRL_SWR_CONTROL,
+					 WCD934X_CDC_SWR_CLK_EN_MASK,
+					 WCD934X_CDC_SWR_CLK_ENABLE);
+		if (ret)
+			__wcd934x_cdc_mclk_enable(wcd, false);
+		return ret;
 	} else {
 		regmap_update_bits(wcd->regmap,
 				   WCD934X_CDC_CLK_RST_CTRL_SWR_CONTROL,
@@ -1604,17 +2036,19 @@ static int wcd934x_set_interpolator_rate(struct snd_soc_dai *dai,
 	return ret;
 }
 
-static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai,
-				      u8 rate_val, u32 rate)
+static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai, u8 rate_val)
 {
 	struct snd_soc_component *comp = dai->component;
 	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
 	u8 shift = 0, shift_val = 0, tx_mux_sel;
 	struct wcd934x_slim_ch *ch;
 	int tx_port, tx_port_reg;
-	int decimator = -1;
 
 	list_for_each_entry(ch, &wcd->dai[dai->id].slim_ch_list, list) {
+		unsigned int val;
+		int decimator = -1;
+		int ret;
+
 		tx_port = ch->port;
 		/* Find the SB TX MUX input - which decimator is connected */
 		switch (tx_port) {
@@ -1649,10 +2083,11 @@ static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai,
 			return -EINVAL;
 		}
 
-		tx_mux_sel = snd_soc_component_read(comp, tx_port_reg) &
-						      (shift_val << shift);
+		ret = regmap_read(wcd->regmap, tx_port_reg, &val);
+		if (ret)
+			return ret;
 
-		tx_mux_sel = tx_mux_sel >> shift;
+		tx_mux_sel = (val >> shift) & shift_val;
 		switch (tx_port) {
 		case 0 ... 8:
 			if ((tx_mux_sel == 0x2) || (tx_mux_sel == 0x3))
@@ -1676,13 +2111,88 @@ static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai,
 			return -EINVAL;
 		}
 
-		snd_soc_component_update_bits(comp,
-				      WCD934X_CDC_TX_PATH_CTL(decimator),
-				      WCD934X_CDC_TX_PATH_CTL_PCM_RATE_MASK,
-				      rate_val);
+		if (decimator < 0)
+			continue;
+
+		ret = regmap_update_bits(wcd->regmap,
+					 WCD934X_CDC_TX_PATH_CTL(decimator),
+					 WCD934X_CDC_TX_PATH_CTL_PCM_RATE_MASK,
+					 rate_val);
+		if (ret)
+			return ret;
 	}
 
 	return 0;
+}
+
+static void wcd934x_slim_set_port_int(struct wcd934x_codec *wcd,
+				      unsigned long ports, bool enable)
+{
+	unsigned short en_reg, clr_reg;
+	int port, port_num;
+
+	for_each_set_bit(port, &ports, SLIM_DEVICE_MAX_PORTS) {
+		if (port >= WCD934X_RX_START) {
+			port_num = port - WCD934X_RX_START;
+			en_reg = WCD934X_SLIM_PGD_PORT_INT_EN0 + (port_num / 8);
+			clr_reg = WCD934X_SLIM_PGD_PORT_INT_CLR_RX_0 + (port_num / 8);
+		} else {
+			port_num = port;
+			en_reg = WCD934X_SLIM_PGD_PORT_INT_TX_EN0 + (port_num / 8);
+			clr_reg = WCD934X_SLIM_PGD_PORT_INT_CLR_TX_0 + (port_num / 8);
+		}
+
+		if (enable) {
+			regmap_write(wcd->if_regmap, clr_reg, BIT(port_num % 8));
+			regmap_update_bits(wcd->if_regmap, en_reg,
+					   BIT(port_num % 8), BIT(port_num % 8));
+		} else {
+			regmap_update_bits(wcd->if_regmap, en_reg,
+					   BIT(port_num % 8), 0);
+			regmap_write(wcd->if_regmap, clr_reg, BIT(port_num % 8));
+		}
+	}
+}
+
+static int wcd934x_slim_enable_ports(struct wcd934x_codec *wcd,
+				     unsigned long ports, int direction)
+{
+	unsigned int reg;
+	int port, ret;
+
+	for_each_set_bit(port, &ports, SLIM_DEVICE_MAX_PORTS) {
+		if (direction == SNDRV_PCM_STREAM_PLAYBACK)
+			reg = WCD934X_SLIM_PGD_RX_PORT_CFG(port);
+		else
+			reg = WCD934X_SLIM_PGD_TX_PORT_CFG(port);
+
+		ret = regmap_write(wcd->if_regmap, reg,
+				   WCD934X_SLIM_WATER_MARK_VAL);
+		if (ret < 0)
+			return ret;
+	}
+
+	return 0;
+}
+
+static int wcd934x_slim_disable_ports(struct wcd934x_codec *wcd,
+				      unsigned long ports, int direction)
+{
+	unsigned int reg;
+	int port, err, ret = 0;
+
+	for_each_set_bit(port, &ports, SLIM_DEVICE_MAX_PORTS) {
+		if (direction == SNDRV_PCM_STREAM_PLAYBACK)
+			reg = WCD934X_SLIM_PGD_RX_PORT_CFG(port);
+		else
+			reg = WCD934X_SLIM_PGD_TX_PORT_CFG(port);
+
+		err = regmap_update_bits(wcd->if_regmap, reg, SLAVE_PORT_ENABLE, 0);
+		if (err && !ret)
+			ret = err;
+	}
+
+	return ret;
 }
 
 static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
@@ -1692,8 +2202,12 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 	struct list_head *slim_ch_list = &dai_data->slim_ch_list;
 	struct slim_stream_config *cfg = &dai_data->sconfig;
 	struct wcd934x_slim_ch *ch;
+	unsigned long enabled_ports = 0;
 	u16 payload = 0;
 	int ret, i;
+
+	if (dai_data->sruntime)
+		return -EBUSY;
 
 	cfg->ch_count = 0;
 	cfg->direction = direction;
@@ -1706,13 +2220,16 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 		cfg->port_mask |= BIT(ch->port);
 	}
 
+	if (!cfg->ch_count || hweight_long(cfg->port_mask) != cfg->ch_count)
+		return -EINVAL;
+
 	cfg->chs = kcalloc(cfg->ch_count, sizeof(unsigned int), GFP_KERNEL);
 	if (!cfg->chs)
 		return -ENOMEM;
 
-	i = 0;
 	list_for_each_entry(ch, slim_ch_list, list) {
-		cfg->chs[i++] = ch->ch_num;
+		i = hweight_long(cfg->port_mask & (BIT(ch->port) - 1));
+		cfg->chs[i] = ch->ch_num;
 		if (direction == SNDRV_PCM_STREAM_PLAYBACK) {
 			/* write to interface device */
 			ret = regmap_write(wcd->if_regmap,
@@ -1722,10 +2239,10 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 			if (ret < 0)
 				goto err;
 
-			/* configure the slave port for water mark and enable*/
+			/* configure slave port watermark; enable on trigger */
 			ret = regmap_write(wcd->if_regmap,
 					WCD934X_SLIM_PGD_RX_PORT_CFG(ch->port),
-					WCD934X_SLIM_WATER_MARK_VAL);
+					WCD934X_SLIM_WATER_MARK_CFG);
 			if (ret < 0)
 				goto err;
 		} else {
@@ -1742,22 +2259,30 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 			if (ret < 0)
 				goto err;
 
-			/* configure the slave port for water mark and enable*/
+			/* configure slave port watermark; enable on trigger */
 			ret = regmap_write(wcd->if_regmap,
 					WCD934X_SLIM_PGD_TX_PORT_CFG(ch->port),
-					WCD934X_SLIM_WATER_MARK_VAL);
+					WCD934X_SLIM_WATER_MARK_CFG);
 
 			if (ret < 0)
 				goto err;
 		}
+
+		enabled_ports |= BIT(ch->port);
 	}
 
 	dai_data->sruntime = slim_stream_allocate(wcd->sdev, "WCD934x-SLIM");
+	if (IS_ERR(dai_data->sruntime)) {
+		ret = PTR_ERR(dai_data->sruntime);
+		dai_data->sruntime = NULL;
+		goto err;
+	}
 
 	return 0;
 
 err:
 	dev_err(wcd->dev, "Error Setting slim hw params\n");
+	wcd934x_slim_disable_ports(wcd, enabled_ports, direction);
 	kfree(cfg->chs);
 	cfg->chs = NULL;
 
@@ -1822,11 +2347,12 @@ static int wcd934x_hw_params(struct snd_pcm_substream *substream,
 
 		}
 
-		ret = wcd934x_set_decimator_rate(dai, tx_fs_rate,
-						 params_rate(params));
-		if (ret < 0) {
-			dev_err(wcd->dev, "Cannot set TX Decimator rate\n");
-			return ret;
+		if (dai->id != AIF4_MAD_TX) {
+			ret = wcd934x_set_decimator_rate(dai, tx_fs_rate);
+			if (ret) {
+				dev_err(wcd->dev, "Cannot set TX Decimator rate\n");
+				return ret;
+			}
 		}
 		switch (params_width(params)) {
 		case 16 ... 32:
@@ -1849,19 +2375,47 @@ static int wcd934x_hw_params(struct snd_pcm_substream *substream,
 	return wcd934x_slim_set_hw_params(wcd, &wcd->dai[dai->id], substream->stream);
 }
 
+static int wcd934x_slim_stop(struct wcd934x_codec *wcd,
+			     struct wcd_slim_codec_dai_data *dai_data)
+{
+	struct slim_stream_config *cfg = &dai_data->sconfig;
+	int ret, port_ret;
+
+	if (!dai_data->stream_enabled)
+		return 0;
+
+	wcd934x_slim_set_port_int(wcd, cfg->port_mask, false);
+	port_ret = wcd934x_slim_disable_ports(wcd, cfg->port_mask,
+					      cfg->direction);
+	ret = slim_stream_disable(dai_data->sruntime);
+	slim_stream_unprepare(dai_data->sruntime);
+	wcd934x_slim_set_port_int(wcd, cfg->port_mask, false);
+	dai_data->stream_enabled = false;
+	return ret ?: port_ret;
+}
+
 static int wcd934x_hw_free(struct snd_pcm_substream *substream,
 			   struct snd_soc_dai *dai)
 {
 	struct wcd_slim_codec_dai_data *dai_data;
 	struct wcd934x_codec *wcd;
+	int ret, port_ret;
 
 	wcd = snd_soc_component_get_drvdata(dai->component);
 
 	dai_data = &wcd->dai[dai->id];
+	if (!dai_data->sruntime)
+		return 0;
 
+	ret = wcd934x_slim_stop(wcd, dai_data);
+	port_ret = wcd934x_slim_disable_ports(wcd, dai_data->sconfig.port_mask,
+					      substream->stream);
+	slim_stream_free(dai_data->sruntime);
+	dai_data->sruntime = NULL;
 	kfree(dai_data->sconfig.chs);
+	dai_data->sconfig.chs = NULL;
 
-	return 0;
+	return ret ?: port_ret;
 }
 
 static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
@@ -1870,6 +2424,7 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 	struct wcd_slim_codec_dai_data *dai_data;
 	struct wcd934x_codec *wcd;
 	struct slim_stream_config *cfg;
+	int ret;
 
 	wcd = snd_soc_component_get_drvdata(dai->component);
 
@@ -1879,16 +2434,41 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		if (dai_data->stream_enabled)
+			return 0;
+
 		cfg = &dai_data->sconfig;
-		slim_stream_prepare(dai_data->sruntime, cfg);
-		slim_stream_enable(dai_data->sruntime);
+		if (!dai_data->sruntime || cfg->direction != substream->stream)
+			return -EINVAL;
+
+		ret = wcd934x_slim_enable_ports(wcd, cfg->port_mask,
+						cfg->direction);
+		if (ret)
+			return ret;
+
+		ret = slim_stream_prepare(dai_data->sruntime, cfg);
+		if (ret) {
+			wcd934x_slim_disable_ports(wcd, cfg->port_mask,
+						   cfg->direction);
+			return ret;
+		}
+
+		ret = slim_stream_enable(dai_data->sruntime);
+		if (ret) {
+			wcd934x_slim_disable_ports(wcd, cfg->port_mask,
+						   cfg->direction);
+			slim_stream_disable(dai_data->sruntime);
+			slim_stream_unprepare(dai_data->sruntime);
+			return ret;
+		}
+
+		wcd934x_slim_set_port_int(wcd, cfg->port_mask, true);
+		dai_data->stream_enabled = true;
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		slim_stream_disable(dai_data->sruntime);
-		slim_stream_unprepare(dai_data->sruntime);
-		break;
+		return wcd934x_slim_stop(wcd, dai_data);
 	default:
 		break;
 	}
@@ -1961,6 +2541,7 @@ static int wcd934x_get_channel_map(const struct snd_soc_dai *dai,
 	case AIF1_CAP:
 	case AIF2_CAP:
 	case AIF3_CAP:
+	case AIF4_MAD_TX:
 		if (!tx_slot || !tx_num) {
 			dev_err(wcd->dev, "Invalid tx_slot %p or tx_num %p\n",
 				tx_slot, tx_num);
@@ -2087,6 +2668,18 @@ static struct snd_soc_dai_driver wcd934x_slim_dais[] = {
 		},
 		.ops = &wcd934x_dai_ops,
 	},
+	[7] = {
+		.name = "wcd934x_mad1",
+		.id = AIF4_MAD_TX,
+		.capture = {
+			.stream_name = "AIF4 MAD TX",
+			.rates = SNDRV_PCM_RATE_16000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+			.channels_min = 1,
+			.channels_max = 1,
+		},
+		.ops = &wcd934x_dai_ops,
+	},
 };
 
 static int swclk_gate_enable(struct clk_hw *hw)
@@ -2161,10 +2754,14 @@ static struct clk *wcd934x_register_mclk_output(struct wcd934x_codec *wcd)
 	return NULL;
 }
 
+static u8 wcd934x_get_dmic_clk_val(struct snd_soc_component *comp,
+				  u32 mclk_rate, u32 dmic_clk_rate);
+
 static int wcd934x_init_dmic(struct snd_soc_component *comp)
 {
 	struct wcd934x_codec *wcd = dev_get_drvdata(comp->dev);
-	u32 def_dmic_rate, dmic_clk_drv;
+	unsigned int reg;
+	u8 mad_div;
 	int ret;
 
 	ret = wcd_dt_parse_micbias_info(&wcd->common);
@@ -2180,16 +2777,27 @@ static int wcd934x_init_dmic(struct snd_soc_component *comp)
 	snd_soc_component_update_bits(comp, WCD934X_ANA_MICB4,
 				      WCD934X_MICB_VAL_MASK, wcd->common.micb_vout[3]);
 
-	if (wcd->rate == WCD934X_MCLK_CLK_9P6MHZ)
-		def_dmic_rate = WCD9XXX_DMIC_SAMPLE_RATE_4P8MHZ;
-	else
-		def_dmic_rate = WCD9XXX_DMIC_SAMPLE_RATE_4P096MHZ;
+	if (!wcd->dmic_sample_rate) {
+		if (wcd->rate == WCD934X_MCLK_CLK_9P6MHZ)
+			wcd->dmic_sample_rate = WCD9XXX_DMIC_SAMPLE_RATE_4P8MHZ;
+		else
+			wcd->dmic_sample_rate = WCD9XXX_DMIC_SAMPLE_RATE_4P096MHZ;
+	}
 
-	wcd->dmic_sample_rate = def_dmic_rate;
-
-	dmic_clk_drv = 0;
 	snd_soc_component_update_bits(comp, WCD934X_TEST_DEBUG_PAD_DRVCTL_0,
-				      0x0C, dmic_clk_drv << 2);
+				      0x0C, 0);
+
+	if (!wcd->mad_dmic_rate)
+		return 0;
+
+	mad_div = wcd934x_get_dmic_clk_val(comp, wcd->rate, wcd->mad_dmic_rate);
+	for (reg = WCD934X_CPE_SS_DMIC0_CTL; reg <= WCD934X_CPE_SS_DMIC2_CTL; reg++) {
+		ret = snd_soc_component_update_bits(comp, reg,
+						    WCD934X_DMIC_RATE_MASK,
+						    mad_div << 1);
+		if (ret < 0)
+			return ret;
+	}
 
 	return 0;
 }
@@ -2209,12 +2817,14 @@ static void wcd934x_hw_init(struct wcd934x_codec *wcd)
 static int wcd934x_comp_init(struct snd_soc_component *component)
 {
 	struct wcd934x_codec *wcd = dev_get_drvdata(component->dev);
+	int ret;
 
 	wcd934x_hw_init(wcd);
-	wcd934x_enable_efuse_sensing(wcd);
-	wcd934x_get_version(wcd);
+	ret = wcd934x_enable_efuse_sensing(wcd);
+	if (ret)
+		return ret;
 
-	return 0;
+	return wcd934x_get_version(wcd);
 }
 
 static irqreturn_t wcd934x_slim_irq_handler(int irq, void *data)
@@ -2252,6 +2862,8 @@ static irqreturn_t wcd934x_slim_irq_handler(int irq, void *data)
 				reg = WCD934X_SLIM_PGD_PORT_INT_TX_EN0 +
 					(port_id / 8);
 			regmap_read(wcd->if_regmap, reg, &int_val);
+			if (!(int_val & BIT(j % 8)))
+				continue;
 		}
 
 		if (val & WCD934X_SLIM_IRQ_OVERFLOW)
@@ -2282,7 +2894,7 @@ static irqreturn_t wcd934x_slim_irq_handler(int irq, void *data)
 		}
 
 		if (val & WCD934X_SLIM_IRQ_PORT_CLOSED)
-			dev_err_ratelimited(wcd->dev,
+			dev_dbg_ratelimited(wcd->dev,
 					    "Port Closed %s port %d, value %x\n",
 					    (tx ? "TX" : "RX"), port_id, val);
 
@@ -2450,12 +3062,15 @@ static int wcd934x_mbhc_request_micbias(struct snd_soc_component *component,
 	struct wcd934x_codec *wcd = dev_get_drvdata(component->dev);
 	int ret;
 
-	if (req == MICB_ENABLE)
-		__wcd934x_cdc_mclk_enable(wcd, true);
+	if (req == MICB_ENABLE) {
+		ret = __wcd934x_cdc_mclk_enable(wcd, true);
+		if (ret)
+			return ret;
+	}
 
 	ret = wcd934x_micbias_control(component, micb_num, req, false);
 
-	if (req == MICB_DISABLE)
+	if ((!ret && req == MICB_DISABLE) || (ret && req == MICB_ENABLE))
 		__wcd934x_cdc_mclk_enable(wcd, false);
 
 	return ret;
@@ -2684,6 +3299,44 @@ static void wcd934x_wcd_mbhc_qfuse_cal(struct snd_soc_component *component,
 		*z_val = ((*z_val) * 10000) / q1_cal;
 }
 
+static int wcd934x_write_headset_gain(struct wcd934x_codec *wcd, u8 gain)
+{
+	const struct reg_sequence volume[] = {
+		{ WCD934X_CDC_RX1_RX_VOL_MIX_CTL, gain },
+		{ WCD934X_CDC_RX2_RX_VOL_MIX_CTL, gain },
+		{ WCD934X_CDC_RX1_RX_VOL_CTL, gain },
+		{ WCD934X_CDC_RX2_RX_VOL_CTL, gain },
+	};
+
+	return regmap_multi_reg_write(wcd->regmap, volume, ARRAY_SIZE(volume));
+}
+
+static void wcd934x_update_headset_gain(struct wcd934x_codec *wcd, u32 left, u32 right)
+{
+	enum wcd934x_headset_impedance impedance = wcd->headset_impedance;
+	u32 lower = min(left, right), higher = max(left, right);
+	u32 threshold = WCD934X_HEADSET_HIGH_Z_OHMS;
+	u32 hysteresis = WCD934X_HEADSET_Z_HYSTERESIS_OHMS;
+	s8 gain;
+	int ret;
+
+	if (!READ_ONCE(wcd->adapt_headset_gain))
+		return;
+
+	/* Retain the previous class around 50 ohms and on a missed reading. */
+	if (impedance == WCD934X_HEADSET_IMPEDANCE_UNKNOWN ||
+	    (lower && (lower <= threshold - hysteresis || higher >= threshold + hysteresis)))
+		impedance = lower < threshold ? WCD934X_HEADSET_IMPEDANCE_LOW :
+						WCD934X_HEADSET_IMPEDANCE_HIGH;
+
+	gain = impedance == WCD934X_HEADSET_IMPEDANCE_HIGH ? 1 : -4;
+	ret = wcd934x_write_headset_gain(wcd, (u8)gain);
+	if (ret)
+		dev_err_ratelimited(wcd->dev, "Failed to apply headset gain: %pe\n", ERR_PTR(ret));
+	else
+		wcd->headset_impedance = impedance;
+}
+
 static void wcd934x_wcd_mbhc_calc_impedance(struct snd_soc_component *component,
 					    uint32_t *zl, uint32_t *zr)
 {
@@ -2853,6 +3506,7 @@ zdet_complete:
 	snd_soc_component_write(component, WCD934X_MBHC_CTL_CLK, reg3);
 	if (is_fsm_disable)
 		regmap_update_bits(wcd934x->regmap, WCD934X_ANA_MBHC_ELECT, 0x80, 0x80);
+	wcd934x_update_headset_gain(wcd934x, *zl, *zr);
 }
 
 static void wcd934x_mbhc_gnd_det_ctrl(struct snd_soc_component *component,
@@ -2934,6 +3588,35 @@ static const struct snd_kcontrol_new impedance_detect_controls[] = {
 		       wcd934x_hph_impedance_get, NULL),
 };
 
+static int wcd934x_headset_impedance_get(struct snd_kcontrol *kcontrol,
+					 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = READ_ONCE(wcd->adapt_headset_gain);
+	return 0;
+}
+
+static int wcd934x_headset_impedance_put(struct snd_kcontrol *kcontrol,
+					 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
+	long enable = ucontrol->value.integer.value[0];
+
+	if (enable < 0 || enable > 1)
+		return -EINVAL;
+	if (READ_ONCE(wcd->adapt_headset_gain) == enable)
+		return 0;
+	WRITE_ONCE(wcd->adapt_headset_gain, enable);
+	return 1;
+}
+
+static const struct snd_kcontrol_new wcd934x_oneplus_headset_control =
+	SOC_SINGLE_BOOL_EXT("headset_imp_feature", 0, wcd934x_headset_impedance_get,
+			    wcd934x_headset_impedance_put);
+
 static int wcd934x_mbhc_init(struct snd_soc_component *component)
 {
 	struct wcd934x_ddata *data = dev_get_drvdata(component->dev->parent);
@@ -2965,50 +3648,132 @@ static int wcd934x_mbhc_init(struct snd_soc_component *component)
 				       ARRAY_SIZE(impedance_detect_controls));
 	snd_soc_add_component_controls(component, hph_type_detect_controls,
 				       ARRAY_SIZE(hph_type_detect_controls));
+	if (oneplus_sm8150_machine())
+		return snd_soc_add_component_controls(component,
+						      &wcd934x_oneplus_headset_control, 1);
 
 	return 0;
+}
+
+static bool wcd934x_mbhc_swap_gnd_mic(struct snd_soc_component *component)
+{
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
+
+	if (!wcd->typec_mux_np)
+		return false;
+
+	return fsa4480_swap_gnd_mic(wcd->typec_mux_np) == 0;
+}
+
+static int wcd934x_typec_audio_notify(struct notifier_block *nb,
+				      unsigned long event, void *data)
+{
+	struct wcd934x_codec *wcd =
+		container_of(nb, struct wcd934x_codec, typec_nb);
+
+	guard(mutex)(&wcd->typec_lock);
+	if (event == FSA4480_AUDIO_ATTACH) {
+		wcd->typec_attached = true;
+		if (wcd->mbhc && wcd->mbhc_started)
+			wcd_mbhc_typec_report_plug(wcd->mbhc);
+	} else if (event == FSA4480_AUDIO_DETACH) {
+		wcd->typec_attached = false;
+		if (wcd->mbhc && wcd->mbhc_started)
+			wcd_mbhc_typec_report_unplug(wcd->mbhc);
+	}
+
+	return NOTIFY_OK;
 }
 
 static void wcd934x_mbhc_deinit(struct snd_soc_component *component)
 {
 	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
 
+	if (wcd->typec_nb_registered) {
+		fsa4480_unregister_audio_notifier(wcd->typec_mux_np,
+						  &wcd->typec_nb);
+		wcd->typec_nb_registered = false;
+	}
+
 	if (!wcd->mbhc)
 		return;
 
 	wcd_mbhc_deinit(wcd->mbhc);
+	wcd->mbhc = NULL;
 }
+
+static int wcd934x_add_board_controls(struct snd_soc_component *component);
 
 static int wcd934x_comp_probe(struct snd_soc_component *component)
 {
+	static const char * const wake_pins[] = {
+		"WDMA3_OUT", "DMIC0 Pin", "DMIC1 Pin", "DMIC2 Pin",
+		"DMIC3 Pin", "DMIC4 Pin", "DMIC5 Pin", "AIF4 MAD",
+		"MAD_CPE_OUT1", "MAD_CPE_OUT2",
+	};
+	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
 	struct wcd934x_codec *wcd = dev_get_drvdata(component->dev);
 	int i, ret;
 
 	snd_soc_component_init_regmap(component, wcd->regmap);
 	wcd->component = component;
+	if (IS_ENABLED(CONFIG_SND_DYNAMIC_MINORS) &&
+	    oneplus_sm8150_machine()) {
+		wcd->mad = wcd934x_mad_new(component->card->snd_card);
+		if (IS_ERR(wcd->mad))
+			return PTR_ERR(wcd->mad);
+	}
 
-	/* Class-H Init*/
-	wcd->clsh_ctrl = wcd_clsh_ctrl_alloc(component, wcd->version);
+	ret = wcd934x_comp_init(component);
+	if (ret)
+		dev_warn(wcd->dev, "codec trim discovery failed: %d\n", ret);
+
+	wcd->clsh_ctrl = wcd_clsh_ctrl_alloc(component, WCD934X);
 	if (IS_ERR(wcd->clsh_ctrl))
 		return PTR_ERR(wcd->clsh_ctrl);
 
 	/* Default HPH Mode to Class-H Low HiFi */
 	wcd->hph_mode = CLS_H_LOHIFI;
 
-	wcd934x_comp_init(component);
-
 	for (i = 0; i < NUM_CODEC_DAIS; i++)
 		INIT_LIST_HEAD(&wcd->dai[i].slim_ch_list);
 
 
-	ret = wcd934x_init_dmic(component);
+	ret = wcd934x_add_board_controls(component);
 	if (ret) {
-		dev_err(component->dev, "Failed to Initialize micbias\n");
+		wcd_clsh_ctrl_free(wcd->clsh_ctrl);
 		return ret;
 	}
 
-	if (wcd934x_mbhc_init(component))
+	ret = wcd934x_init_dmic(component);
+	if (ret) {
+		wcd_clsh_ctrl_free(wcd->clsh_ctrl);
+		return dev_err_probe(component->dev, ret,
+				     "Failed to initialize microphone clocks or bias\n");
+	}
+
+	if (oneplus_sm8150_machine())
+		for (i = 0; i < ARRAY_SIZE(wake_pins); i++)
+			snd_soc_dapm_ignore_suspend(dapm, wake_pins[i]);
+
+	if (wcd934x_mbhc_init(component)) {
 		dev_err(component->dev, "Failed to Initialize MBHC\n");
+	} else if (wcd->typec_mux_np) {
+		wcd->typec_nb.notifier_call = wcd934x_typec_audio_notify;
+		ret = fsa4480_register_audio_notifier(wcd->typec_mux_np,
+						      &wcd->typec_nb);
+		if (ret == -EPROBE_DEFER) {
+			wcd934x_mbhc_deinit(component);
+			wcd_clsh_ctrl_free(wcd->clsh_ctrl);
+			return ret;
+		}
+		if (ret)
+			dev_warn(component->dev,
+				 "Failed to register Type-C analog mux notifier: %d\n",
+				 ret);
+		else
+			wcd->typec_nb_registered = true;
+	}
 
 	return 0;
 }
@@ -3754,17 +4519,101 @@ static const struct snd_kcontrol_new cdc_if_tx13_mux =
 static const struct snd_kcontrol_new cdc_if_tx13_inp1_mux =
 	SOC_DAPM_ENUM("CDC_IF TX13 INP1 MUX Mux", cdc_if_tx13_inp1_mux_enum);
 
+static const char * const mad_input_text[] = {
+	"NOTUSED1", "ADC1", "ADC2", "ADC3", "ADC4", "NOTUSED5",
+	"NOTUSED6", "NOTUSED2", "DMIC0", "DMIC1", "DMIC2", "DMIC3",
+	"DMIC4", "DMIC5", "NOTUSED3", "NOTUSED4",
+};
+static const char * const mad_select_text[] = { "SPE", "MSM" };
+static const char * const mad_path_text[] = { "MAD", "DEC1" };
+
+static SOC_ENUM_SINGLE_DECL(mad_input_enum, WCD934X_SOC_MAD_INP_SEL, 0,
+			    mad_input_text);
+static SOC_ENUM_SINGLE_DECL(mad_select_enum, WCD934X_CPE_SS_SVA_CFG, 0,
+			    mad_select_text);
+static SOC_ENUM_SINGLE_DECL(mad_path_enum, WCD934X_CPE_SS_SVA_CFG, 2,
+			    mad_path_text);
+
+static int wcd934x_mad_input_put(struct snd_kcontrol *kc,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	static const u8 bias[ARRAY_SIZE(mad_input_text)] = {
+		[1] = 1, [2] = 2, [3] = 4, [4] = 1,
+		[8] = 1, [9] = 1, [10] = 3, [11] = 3, [12] = 4, [13] = 4,
+	};
+	struct snd_soc_dapm_context *dapm = snd_soc_dapm_kcontrol_to_dapm(kc);
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(dapm);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+	struct soc_enum *e = (struct soc_enum *)kc->private_value;
+	unsigned int input = ucontrol->value.enumerated.item[0];
+	struct snd_soc_dapm_update update = {
+		.kcontrol = kc,
+		.reg = WCD934X_SOC_MAD_INP_SEL,
+		.mask = GENMASK(3, 0),
+		.val = input,
+		.reg2 = WCD934X_ANA_MAD_SETUP,
+		.mask2 = BIT(7) | GENMASK(3, 0),
+		.has_second_set = true,
+	};
+	unsigned int old;
+	int ret;
+
+	if (input >= ARRAY_SIZE(bias) || !bias[input])
+		return -EINVAL;
+
+	update.val2 = bias[input];
+	if (input <= 4)
+		update.val2 |= BIT(7) | BIT(3);
+
+	ret = regmap_read(wcd->regmap, update.reg, &old);
+	if (ret)
+		return ret;
+	if ((old & update.mask) == input)
+		return 0;
+
+	ret = snd_soc_dapm_mux_update_power(dapm, kc, input, e, &update);
+	return ret < 0 ? ret : 1;
+}
+
+static const struct snd_kcontrol_new mad_input_mux =
+	SOC_DAPM_ENUM_EXT("Mux", mad_input_enum, snd_soc_dapm_get_enum_double,
+			  wcd934x_mad_input_put);
+static const struct snd_kcontrol_new mad_select_mux =
+	SOC_DAPM_ENUM("Mux", mad_select_enum);
+static const struct snd_kcontrol_new mad_path_mux =
+	SOC_DAPM_ENUM("Mux", mad_path_enum);
+static const struct snd_kcontrol_new mad_broadcast =
+	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
+static const struct snd_kcontrol_new mad_cpe1 =
+	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
+static const struct snd_kcontrol_new mad_cpe2 =
+	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
+
+static int wcd934x_mad_power(struct snd_soc_dapm_widget *widget,
+			      struct snd_kcontrol *kc, int event)
+{
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(widget->dapm);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+
+	if (event == SND_SOC_DAPM_PRE_PMU)
+		return wcd934x_mad_enable(wcd->mad, wcd->dev, wcd->regmap);
+
+	return wcd934x_mad_disable(wcd->regmap);
+}
+
 static int slim_tx_mixer_get(struct snd_kcontrol *kc,
 			     struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_dapm_context *dapm = snd_soc_dapm_kcontrol_to_dapm(kc);
-	struct device *dev = snd_soc_dapm_to_dev(dapm);
+	struct snd_soc_dapm_widget *widget = snd_soc_dapm_kcontrol_to_widget(kc);
+	struct device *dev = snd_soc_dapm_to_dev(widget->dapm);
 	struct wcd934x_codec *wcd = dev_get_drvdata(dev);
 	struct soc_mixer_control *mixer =
 			(struct soc_mixer_control *)kc->private_value;
+	int dai_id = widget->shift;
 	int port_id = mixer->shift;
 
-	ucontrol->value.integer.value[0] = wcd->tx_port_value[port_id];
+	ucontrol->value.integer.value[0] =
+		!!(wcd->tx_port_value[port_id] & BIT(dai_id));
 
 	return 0;
 }
@@ -3778,24 +4627,25 @@ static int slim_tx_mixer_put(struct snd_kcontrol *kc,
 	struct snd_soc_dapm_update *update = NULL;
 	struct soc_mixer_control *mixer =
 			(struct soc_mixer_control *)kc->private_value;
-	int enable = ucontrol->value.integer.value[0];
+	bool enable = !!ucontrol->value.integer.value[0];
 	struct wcd934x_slim_ch *ch, *c;
 	int dai_id = widget->shift;
 	int port_id = mixer->shift;
 
 	/* only add to the list if value not set */
-	if (enable == wcd->tx_port_value[port_id])
+	if (enable == !!(wcd->tx_port_value[port_id] & BIT(dai_id)))
 		return 0;
 
 	if (enable) {
 		if (list_empty(&wcd->tx_chs[port_id].list)) {
 			list_add_tail(&wcd->tx_chs[port_id].list,
 				      &wcd->dai[dai_id].slim_ch_list);
+			wcd->tx_port_value[port_id] |= BIT(dai_id);
 		} else {
-			dev_err(wcd->dev ,"SLIM_TX%d PORT is busy\n", port_id);
+			dev_err(wcd->dev, "SLIM_TX%d PORT is busy\n", port_id);
 			return 0;
 		}
-	 } else {
+	} else {
 		bool found = false;
 
 		list_for_each_entry_safe(ch, c, &wcd->dai[dai_id].slim_ch_list, list) {
@@ -3807,9 +4657,9 @@ static int slim_tx_mixer_put(struct snd_kcontrol *kc,
 		}
 		if (!found)
 			return 0;
-	 }
+		wcd->tx_port_value[port_id] &= ~BIT(dai_id);
+	}
 
-	wcd->tx_port_value[port_id] = enable;
 	snd_soc_dapm_mixer_update_power(widget->dapm, kc, enable, update);
 
 	return 1;
@@ -3902,7 +4752,18 @@ static const struct snd_kcontrol_new aif3_slim_cap_mixer[] = {
 		       slim_tx_mixer_get, slim_tx_mixer_put),
 };
 
+static const struct snd_kcontrol_new aif4_mad_mixer[] = {
+	SOC_SINGLE_EXT("SLIM TX13", SND_SOC_NOPM, WCD934X_TX13, 1, 0,
+		       slim_tx_mixer_get, slim_tx_mixer_put),
+};
+
 static const struct snd_kcontrol_new wcd934x_snd_controls[] = {
+	SOC_ENUM_EXT("CLK MODE", wcd934x_clk_mode, wcd934x_clk_mode_get,
+		     wcd934x_clk_mode_put),
+	SOC_SINGLE_BOOL_EXT("MADONOFF Switch", 0, wcd934x_mad_on_off_get,
+			    wcd934x_mad_on_off_put),
+	SOC_ENUM_EXT("EC BUF MUX INP", wcd934x_ec_buf_mux,
+		     wcd934x_ec_buf_mux_get, wcd934x_ec_buf_mux_put),
 	/* Gain Controls */
 	SOC_SINGLE_TLV("EAR PA Volume", WCD934X_ANA_EAR, 4, 4, 1, ear_pa_gain),
 	SOC_SINGLE_TLV("HPHL Volume", WCD934X_HPH_L_EN, 0, 24, 1, line_gain),
@@ -4022,9 +4883,6 @@ static const struct snd_kcontrol_new wcd934x_snd_controls[] = {
 	SOC_ENUM("RX INT8_1 HPF cut off", cf_int8_1_enum),
 	SOC_ENUM("RX INT8_2 HPF cut off", cf_int8_2_enum),
 
-	SOC_ENUM_EXT("RX HPH Mode", rx_hph_mode_mux_enum,
-		     wcd934x_rx_hph_mode_get, wcd934x_rx_hph_mode_put),
-
 	SOC_SINGLE("IIR1 Band1 Switch", WCD934X_CDC_SIDETONE_IIR0_IIR_CTL,
 		   0, 1, 0),
 	SOC_SINGLE("IIR1 Band2 Switch", WCD934X_CDC_SIDETONE_IIR0_IIR_CTL,
@@ -4071,29 +4929,50 @@ static const struct snd_kcontrol_new wcd934x_snd_controls[] = {
 		       wcd934x_compander_get, wcd934x_compander_set),
 };
 
-static void wcd934x_codec_enable_int_port(struct wcd_slim_codec_dai_data *dai,
-					  struct snd_soc_component *component)
+static const struct snd_kcontrol_new wcd934x_default_hph_controls[] = {
+	SOC_ENUM_EXT("RX HPH Mode", rx_hph_mode_mux_enum,
+		     wcd934x_rx_hph_mode_get, wcd934x_rx_hph_mode_put),
+};
+
+static const struct snd_kcontrol_new wcd934x_oneplus_controls[] = {
+	SOC_ENUM_EXT("RX HPH Mode", rx_hph_mode_oneplus_enum,
+		     wcd934x_rx_hph_mode_get, wcd934x_rx_hph_mode_put),
+	SOC_SINGLE("IIR0 Enable Band1", WCD934X_CDC_SIDETONE_IIR0_IIR_CTL,
+		   0, 1, 0),
+	SOC_SINGLE("IIR0 Enable Band2", WCD934X_CDC_SIDETONE_IIR0_IIR_CTL,
+		   1, 1, 0),
+	SOC_SINGLE("IIR0 Enable Band3", WCD934X_CDC_SIDETONE_IIR0_IIR_CTL,
+		   2, 1, 0),
+	SOC_SINGLE("IIR0 Enable Band4", WCD934X_CDC_SIDETONE_IIR0_IIR_CTL,
+		   3, 1, 0),
+	SOC_SINGLE("IIR0 Enable Band5", WCD934X_CDC_SIDETONE_IIR0_IIR_CTL,
+		   4, 1, 0),
+};
+
+static int wcd934x_add_board_controls(struct snd_soc_component *component)
 {
-	int port_num = 0;
-	unsigned short reg = 0;
-	unsigned int val = 0;
+	if (oneplus_sm8150_machine())
+		return snd_soc_add_component_controls(component,
+						      wcd934x_oneplus_controls,
+						      ARRAY_SIZE(wcd934x_oneplus_controls));
+
+	return snd_soc_add_component_controls(component,
+					      wcd934x_default_hph_controls,
+					      ARRAY_SIZE(wcd934x_default_hph_controls));
+}
+
+static void wcd934x_codec_set_int_port(struct wcd_slim_codec_dai_data *dai,
+				       struct snd_soc_component *component,
+				       bool enable)
+{
 	struct wcd934x_codec *wcd = dev_get_drvdata(component->dev);
 	struct wcd934x_slim_ch *ch;
+	unsigned long ports = 0;
 
-	list_for_each_entry(ch, &dai->slim_ch_list, list) {
-		if (ch->port >= WCD934X_RX_START) {
-			port_num = ch->port - WCD934X_RX_START;
-			reg = WCD934X_SLIM_PGD_PORT_INT_EN0 + (port_num / 8);
-		} else {
-			port_num = ch->port;
-			reg = WCD934X_SLIM_PGD_PORT_INT_TX_EN0 + (port_num / 8);
-		}
+	list_for_each_entry(ch, &dai->slim_ch_list, list)
+		ports |= BIT(ch->port);
 
-		regmap_read(wcd->if_regmap, reg, &val);
-		if (!(val & BIT(port_num % 8)))
-			regmap_write(wcd->if_regmap, reg,
-				     val | BIT(port_num % 8));
-	}
+	wcd934x_slim_set_port_int(wcd, ports, enable);
 }
 
 static int wcd934x_codec_enable_slim(struct snd_soc_dapm_widget *w,
@@ -4105,7 +4984,10 @@ static int wcd934x_codec_enable_slim(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
-		wcd934x_codec_enable_int_port(dai, comp);
+		wcd934x_codec_set_int_port(dai, comp, true);
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		wcd934x_codec_set_int_port(dai, comp, false);
 		break;
 	}
 
@@ -4809,9 +5691,22 @@ static int wcd934x_codec_enable_dmic(struct snd_soc_dapm_widget *w,
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		(*dmic_clk_cnt)--;
-		if (*dmic_clk_cnt == 0)
-			snd_soc_component_update_bits(comp, dmic_clk_reg,
-						      dmic_clk_en, 0);
+		if (*dmic_clk_cnt)
+			break;
+
+		ret = snd_soc_component_update_bits(comp, dmic_clk_reg,
+						    dmic_clk_en, 0);
+		if (ret < 0)
+			return ret;
+		if (wcd->mad_dmic_rate) {
+			dmic_rate_val = wcd934x_get_dmic_clk_val(comp, wcd->rate,
+							       wcd->mad_dmic_rate);
+			ret = snd_soc_component_update_bits(comp, dmic_clk_reg,
+							    WCD934X_DMIC_RATE_MASK,
+							    dmic_rate_val << dmic_rate_shift);
+			if (ret < 0)
+				return ret;
+		}
 		break;
 	}
 
@@ -5106,6 +6001,29 @@ static int wcd934x_codec_enable_micbias(struct snd_soc_dapm_widget *w,
 	}
 
 	return 0;
+}
+
+static int wcd934x_wdma3_event(struct snd_soc_dapm_widget *w,
+			       struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	bool enable = event == SND_SOC_DAPM_PRE_PMU;
+	int ret;
+
+	if (enable) {
+		/* Select MCLK_1 and 16 kHz before starting the writer. */
+		ret = snd_soc_component_update_bits(component, WCD934X_DMA_WDMA_CTL_3,
+						    WCD934X_DMA_WDMA3_RATE |
+						    WCD934X_DMA_WDMA3_MCLK_SELECT,
+						    WCD934X_DMA_WDMA3_RATE_16KHZ);
+		if (ret < 0)
+			return ret;
+	}
+
+	ret = snd_soc_component_update_bits(component, WCD934X_DMA_WDMA_CTL_3,
+					    WCD934X_DMA_WDMA3_ENABLE,
+					    enable ? WCD934X_DMA_WDMA3_ENABLE : 0);
+	return min(ret, 0);
 }
 
 static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
@@ -5446,6 +6364,52 @@ static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
 			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 
 	/* TX */
+	SND_SOC_DAPM_MUX("WDMA3 PORT0 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_port_mux[0]),
+	SND_SOC_DAPM_MUX("WDMA3 PORT1 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_port_mux[1]),
+	SND_SOC_DAPM_MUX("WDMA3 PORT2 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_port_mux[2]),
+	SND_SOC_DAPM_MUX("WDMA3 PORT3 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_port_mux[3]),
+	SND_SOC_DAPM_MUX("WDMA3 PORT4 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_port_mux[4]),
+	SND_SOC_DAPM_MUX("WDMA3 PORT5 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_port_mux[5]),
+	SND_SOC_DAPM_MUX("WDMA3 PORT6 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_port_mux[6]),
+	SND_SOC_DAPM_MUX("WDMA3 CH0 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_ch_mux[0]),
+	SND_SOC_DAPM_MUX("WDMA3 CH1 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_ch_mux[1]),
+	SND_SOC_DAPM_MUX("WDMA3 CH2 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_ch_mux[2]),
+	SND_SOC_DAPM_MUX("WDMA3 CH3 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_ch_mux[3]),
+	SND_SOC_DAPM_MIXER("WDMA3 Channel Mixer", SND_SOC_NOPM, 0, 0, NULL, 0),
+	SND_SOC_DAPM_SWITCH_E("WDMA3_ON_OFF", SND_SOC_NOPM, 0, 0,
+			      &wdma3_onoff_switch, wcd934x_wdma3_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_MUX("RX MIX TX0 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[0]),
+	SND_SOC_DAPM_MUX("RX MIX TX1 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[1]),
+	SND_SOC_DAPM_MUX("RX MIX TX2 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[2]),
+	SND_SOC_DAPM_MUX("RX MIX TX3 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[3]),
+	SND_SOC_DAPM_MUX("RX MIX TX4 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[4]),
+	SND_SOC_DAPM_MUX("RX MIX TX5 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[5]),
+	SND_SOC_DAPM_MUX("RX MIX TX6 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[6]),
+	SND_SOC_DAPM_MUX("RX MIX TX7 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[7]),
+	SND_SOC_DAPM_MUX("RX MIX TX8 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[8]),
+	SND_SOC_DAPM_SUPPLY("TX MCLK", SND_SOC_NOPM, 0, 0, wcd934x_tx_clk_event,
+			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_INPUT("AMIC1"),
 	SND_SOC_DAPM_INPUT("AMIC2"),
 	SND_SOC_DAPM_INPUT("AMIC3"),
@@ -5467,6 +6431,22 @@ static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
 	SND_SOC_DAPM_AIF_OUT_E("AIF3 CAP", "AIF3 Capture", 0, SND_SOC_NOPM,
 			       AIF3_CAP, 0, wcd934x_codec_enable_slim,
 			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_AIF_OUT_E("AIF4 MAD", "AIF4 MAD TX", 0, SND_SOC_NOPM,
+			       AIF4_MAD_TX, 0, wcd934x_codec_enable_slim,
+			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_MIXER("AIF4_MAD Mixer", SND_SOC_NOPM, AIF4_MAD_TX, 0,
+			   aif4_mad_mixer, ARRAY_SIZE(aif4_mad_mixer)),
+
+	SND_SOC_DAPM_SUPPLY_S("MAD Core", 1, SND_SOC_NOPM, 0, 0,
+			      wcd934x_mad_power,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_MUX("MAD Input", SND_SOC_NOPM, 0, 0, &mad_input_mux),
+	SND_SOC_DAPM_MUX("MAD_SEL MUX", SND_SOC_NOPM, 0, 0, &mad_select_mux),
+	SND_SOC_DAPM_MUX("MAD_INP MUX", SND_SOC_NOPM, 0, 0, &mad_path_mux),
+	SND_SOC_DAPM_SWITCH("MAD_BROADCAST", WCD934X_CPE_SS_SVA_CFG, 6, 0,
+			    &mad_broadcast),
+	SND_SOC_DAPM_SWITCH("MAD_CPE1", SND_SOC_NOPM, 0, 0, &mad_cpe1),
+	SND_SOC_DAPM_SWITCH("MAD_CPE2", SND_SOC_NOPM, 0, 0, &mad_cpe2),
 
 	SND_SOC_DAPM_MIXER("SLIM TX0", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("SLIM TX1", SND_SOC_NOPM, 0, 0, NULL, 0),
@@ -5563,18 +6543,22 @@ static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
 			   wcd934x_codec_enable_adc, SND_SOC_DAPM_PRE_PMU),
 	SND_SOC_DAPM_ADC_E("ADC4", NULL, WCD934X_ANA_AMIC4, 7, 0,
 			   wcd934x_codec_enable_adc, SND_SOC_DAPM_PRE_PMU),
-	SND_SOC_DAPM_SUPPLY("MIC BIAS1", SND_SOC_NOPM, MIC_BIAS_1, 0,
-			    wcd934x_codec_enable_micbias, SND_SOC_DAPM_PRE_PMU |
-			    SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_SUPPLY("MIC BIAS2", SND_SOC_NOPM, MIC_BIAS_2, 0,
-			    wcd934x_codec_enable_micbias, SND_SOC_DAPM_PRE_PMU |
-			    SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_SUPPLY("MIC BIAS3", SND_SOC_NOPM, MIC_BIAS_3, 0,
-			    wcd934x_codec_enable_micbias, SND_SOC_DAPM_PRE_PMU |
-			    SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_SUPPLY("MIC BIAS4", SND_SOC_NOPM, MIC_BIAS_4, 0,
-			    wcd934x_codec_enable_micbias, SND_SOC_DAPM_PRE_PMU |
-			    SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("MIC BIAS1", 1, SND_SOC_NOPM, MIC_BIAS_1, 0,
+			      wcd934x_codec_enable_micbias,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+			      SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("MIC BIAS2", 1, SND_SOC_NOPM, MIC_BIAS_2, 0,
+			      wcd934x_codec_enable_micbias,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+			      SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("MIC BIAS3", 1, SND_SOC_NOPM, MIC_BIAS_3, 0,
+			      wcd934x_codec_enable_micbias,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+			      SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("MIC BIAS4", 1, SND_SOC_NOPM, MIC_BIAS_4, 0,
+			      wcd934x_codec_enable_micbias,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+			      SND_SOC_DAPM_POST_PMD),
 
 	SND_SOC_DAPM_MUX("AMIC4_5 SEL", SND_SOC_NOPM, 0, 0, &tx_amic4_5),
 	SND_SOC_DAPM_MUX("CDC_IF TX0 MUX", SND_SOC_NOPM, WCD934X_TX0, 0,
@@ -5695,8 +6679,17 @@ static const struct snd_soc_dapm_route wcd934x_audio_map[] = {
 
 	/* Tx */
 	{"AIF1 CAP", NULL, "AIF1_CAP Mixer"},
+	{"AIF1 CAP", NULL, "MCLK"},
 	{"AIF2 CAP", NULL, "AIF2_CAP Mixer"},
+	{"AIF2 CAP", NULL, "MCLK"},
 	{"AIF3 CAP", NULL, "AIF3_CAP Mixer"},
+	{"AIF3 CAP", NULL, "MCLK"},
+	{"AIF4 MAD", NULL, "AIF4_MAD Mixer"},
+	{"AIF4_MAD Mixer", "SLIM TX13", "SLIM TX13"},
+	{"MIC BIAS1", NULL, "MCLK"},
+	{"MIC BIAS2", NULL, "MCLK"},
+	{"MIC BIAS3", NULL, "MCLK"},
+	{"MIC BIAS4", NULL, "MCLK"},
 
 	WCD934X_SLIM_TX_AIF_PATH(0),
 	WCD934X_SLIM_TX_AIF_PATH(1),
@@ -5707,6 +6700,35 @@ static const struct snd_soc_dapm_route wcd934x_audio_map[] = {
 	WCD934X_SLIM_TX_AIF_PATH(6),
 	WCD934X_SLIM_TX_AIF_PATH(7),
 	WCD934X_SLIM_TX_AIF_PATH(8),
+	WCD934X_SLIM_TX_AIF_PATH(9),
+	WCD934X_SLIM_TX_AIF_PATH(10),
+	WCD934X_SLIM_TX_AIF_PATH(11),
+	WCD934X_SLIM_TX_AIF_PATH(13),
+
+	{"MAD Core", NULL, "TX MCLK"},
+	{"MAD Input", NULL, "MAD Core"},
+	{"MAD Input", "ADC1", "AMIC1"},
+	{"MAD Input", "ADC2", "AMIC2"},
+	{"MAD Input", "ADC3", "AMIC3"},
+	{"MAD Input", "ADC4", "AMIC4_5 SEL"},
+	{"MAD Input", "DMIC0", "DMIC0 Pin"},
+	{"MAD Input", "DMIC1", "DMIC1 Pin"},
+	{"MAD Input", "DMIC2", "DMIC2 Pin"},
+	{"MAD Input", "DMIC3", "DMIC3 Pin"},
+	{"MAD Input", "DMIC4", "DMIC4 Pin"},
+	{"MAD Input", "DMIC5", "DMIC5 Pin"},
+	{"MAD_SEL MUX", "SPE", "MAD Input"},
+	{"MAD_SEL MUX", "MSM", "MAD Input"},
+	{"MAD_INP MUX", "MAD", "MAD_SEL MUX"},
+	{"MAD_INP MUX", "DEC1", "ADC MUX1"},
+	{"MAD_BROADCAST", "Switch", "MAD_INP MUX"},
+	{"MAD_CPE1", "Switch", "MAD_INP MUX"},
+	{"MAD_CPE2", "Switch", "MAD_INP MUX"},
+	{"MAD_CPE_OUT1", NULL, "MAD_CPE1"},
+	{"MAD_CPE_OUT2", NULL, "MAD_CPE2"},
+	{"CDC_IF TX13 MUX", "MAD_BRDCST", "MAD_BROADCAST"},
+	{"CDC_IF TX13 MUX", "CDC_DEC_5", "CDC_IF TX13 INP1 MUX"},
+	{"CDC_IF TX13 INP1 MUX", "DEC5", "ADC MUX5"},
 
 	WCD934X_ADC_MUX(0),
 	WCD934X_ADC_MUX(1),
@@ -5718,6 +6740,31 @@ static const struct snd_soc_dapm_route wcd934x_audio_map[] = {
 	WCD934X_ADC_MUX(7),
 	WCD934X_ADC_MUX(8),
 
+	WCD934X_RX_MIX_TX_PATH(0),
+	WCD934X_RX_MIX_TX_PATH(1),
+	WCD934X_RX_MIX_TX_PATH(2),
+	WCD934X_RX_MIX_TX_PATH(3),
+	WCD934X_RX_MIX_TX_PATH(4),
+	WCD934X_RX_MIX_TX_PATH(5),
+	WCD934X_RX_MIX_TX_PATH(6),
+	WCD934X_RX_MIX_TX_PATH(7),
+	WCD934X_RX_MIX_TX_PATH(8),
+
+	WCD934X_WDMA3_PORT_PATH(0),
+	WCD934X_WDMA3_PORT_PATH(1),
+	WCD934X_WDMA3_PORT_PATH(2),
+	WCD934X_WDMA3_PORT_PATH(3),
+	WCD934X_WDMA3_PORT_PATH(4),
+	WCD934X_WDMA3_PORT_PATH(5),
+	WCD934X_WDMA3_PORT_PATH(6),
+	WCD934X_WDMA3_CH_PATH(0),
+	WCD934X_WDMA3_CH_PATH(1),
+	WCD934X_WDMA3_CH_PATH(2),
+	WCD934X_WDMA3_CH_PATH(3),
+	{ "WDMA3_ON_OFF", "Switch", "WDMA3 Channel Mixer" },
+	{ "WDMA3_ON_OFF", NULL, "TX MCLK" },
+	{ "WDMA3_OUT", NULL, "WDMA3_ON_OFF" },
+
 	{"CDC_IF TX0 MUX", "DEC0", "ADC MUX0"},
 	{"CDC_IF TX1 MUX", "DEC1", "ADC MUX1"},
 	{"CDC_IF TX2 MUX", "DEC2", "ADC MUX2"},
@@ -5727,6 +6774,17 @@ static const struct snd_soc_dapm_route wcd934x_audio_map[] = {
 	{"CDC_IF TX6 MUX", "DEC6", "ADC MUX6"},
 	{"CDC_IF TX7 MUX", "DEC7", "ADC MUX7"},
 	{"CDC_IF TX8 MUX", "DEC8", "ADC MUX8"},
+	{"CDC_IF TX9 MUX", "DEC7", "ADC MUX7"},
+	{"CDC_IF TX10 MUX", "DEC6", "ADC MUX6"},
+	{"CDC_IF TX11 MUX", "DEC_0_5", "CDC_IF TX11 INP1 MUX"},
+	{"CDC_IF TX11 MUX", "DEC_9_12", "CDC_IF TX11 INP1 MUX"},
+	{"CDC_IF TX11 INP1 MUX", "DEC0", "ADC MUX0"},
+	{"CDC_IF TX11 INP1 MUX", "DEC1", "ADC MUX1"},
+	{"CDC_IF TX11 INP1 MUX", "DEC2", "ADC MUX2"},
+	{"CDC_IF TX11 INP1 MUX", "DEC3", "ADC MUX3"},
+	{"CDC_IF TX11 INP1 MUX", "DEC4", "ADC MUX4"},
+	{"CDC_IF TX11 INP1 MUX", "DEC5", "ADC MUX5"},
+	{"CDC_IF TX11 INP1 MUX", "RX_MIX_TX5", "RX MIX TX5 MUX"},
 
 	{"AMIC4_5 SEL", "AMIC4", "AMIC4"},
 	{"AMIC4_5 SEL", "AMIC5", "AMIC5"},
@@ -5759,18 +6817,47 @@ static int wcd934x_codec_set_jack(struct snd_soc_component *comp,
 	if (!wcd->mbhc)
 		return -ENOTSUPP;
 
+	guard(mutex)(&wcd->typec_lock);
 	if (jack && !wcd->mbhc_started) {
 		ret = wcd_mbhc_start(wcd->mbhc, &wcd->mbhc_cfg, jack);
-		wcd->mbhc_started = true;
-	} else if (wcd->mbhc_started) {
-		wcd_mbhc_stop(wcd->mbhc);
+		if (!ret) {
+			wcd->mbhc_jack = jack;
+			wcd->mbhc_started = true;
+			if (wcd->typec_attached)
+				wcd_mbhc_typec_report_plug(wcd->mbhc);
+		}
+	} else if (!jack && wcd->mbhc_started) {
 		wcd->mbhc_started = false;
+		wcd->mbhc_jack = NULL;
+		wcd_mbhc_stop(wcd->mbhc);
 	}
 
 	return ret;
 }
 
+static int wcd934x_of_xlate_dai_name(struct snd_soc_component *component,
+				     const struct of_phandle_args *args,
+				     const char **name)
+{
+	struct snd_soc_dai *dai;
+
+	if (args->args_count != 1)
+		return -EINVAL;
+
+	/* The binding reserves AIF4_VIFEED between playback and MAD. */
+	for_each_component_dais(component, dai) {
+		if (dai->driver->id != args->args[0])
+			continue;
+
+		*name = snd_soc_dai_name_get(dai);
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
 static const struct snd_soc_component_driver wcd934x_component_drv = {
+	.of_xlate_dai_name = wcd934x_of_xlate_dai_name,
 	.probe = wcd934x_comp_probe,
 	.remove = wcd934x_comp_remove,
 	.set_sysclk = wcd934x_comp_set_sysclk,
@@ -5789,6 +6876,11 @@ static void wcd934x_put_device_action(void *data)
 	struct device *dev = data;
 
 	put_device(dev);
+}
+
+static void wcd934x_put_of_node_action(void *data)
+{
+	of_node_put(data);
 }
 
 static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
@@ -5817,6 +6909,8 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 
 	of_property_read_u32(dev->parent->of_node, "qcom,dmic-sample-rate",
 			     &wcd->dmic_sample_rate);
+	of_property_read_u32(dev->parent->of_node, "qcom,mad-dmic-rate-hz",
+			     &wcd->mad_dmic_rate);
 
 	cfg->mbhc_micbias = MIC_BIAS_2;
 	cfg->anc_micbias = MIC_BIAS_2;
@@ -5829,7 +6923,246 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 
 	wcd_dt_parse_mbhc_data(dev, cfg);
 
+	wcd->typec_mux_np = of_parse_phandle(dev->of_node,
+					     "qcom,typec-analog-mux", 0);
+	if (wcd->typec_mux_np) {
+		int ret;
+
+		ret = devm_add_action_or_reset(wcd->dev,
+					       wcd934x_put_of_node_action,
+					       wcd->typec_mux_np);
+		if (ret)
+			return ret;
+		cfg->typec_analog_mux = true;
+		cfg->swap_gnd_mic = wcd934x_mbhc_swap_gnd_mic;
+	}
+
 	return 0;
+}
+
+static int wcd934x_link_typec_mux(struct wcd934x_codec *wcd)
+{
+	struct i2c_client *client;
+	struct device *mux;
+	int ret = -EPROBE_DEFER;
+
+	if (!IS_REACHABLE(CONFIG_TYPEC_MUX_FSA4480) || !wcd->typec_mux_np)
+		return 0;
+
+	client = of_find_i2c_device_by_node(wcd->typec_mux_np);
+	if (!client)
+		return ret;
+
+	mux = &client->dev;
+	if (!device_trylock(mux))
+		goto put_mux;
+
+	if (device_is_bound(mux))
+		ret = device_link_add(wcd->dev, mux, DL_FLAG_AUTOPROBE_CONSUMER) ?
+			0 : -EINVAL;
+	device_unlock(mux);
+
+put_mux:
+	put_device(mux);
+	return ret;
+}
+
+#if IS_ENABLED(CONFIG_SND_SOC_WCD934X_WDSP)
+static int wcd934x_wdsp_master_bind(struct device *dev)
+{
+	struct wcd934x_codec *wcd = dev_get_drvdata(dev);
+
+	return wcd934x_wdsp_bind(dev, &wcd->wdsp);
+}
+
+static void wcd934x_wdsp_master_unbind(struct device *dev)
+{
+	struct wcd934x_codec *wcd = dev_get_drvdata(dev);
+
+	wcd934x_wdsp_unbind(wcd->wdsp);
+	wcd->wdsp = NULL;
+}
+
+static const struct component_master_ops wcd934x_wdsp_master_ops = {
+	.bind = wcd934x_wdsp_master_bind,
+	.unbind = wcd934x_wdsp_master_unbind,
+};
+
+static void wcd934x_remove_wdsp(void *data)
+{
+	component_master_del(data, &wcd934x_wdsp_master_ops);
+}
+
+static int wcd934x_add_wdsp(struct device *dev)
+{
+	struct component_match *match = NULL;
+	struct device_node *np;
+	int ret;
+
+	np = of_parse_phandle(dev->parent->of_node, "qcom,wdsp-spi", 0);
+	if (!np)
+		return 0;
+	if (!of_device_is_available(np)) {
+		of_node_put(np);
+		return 0;
+	}
+
+	component_match_add_release(dev, &match, component_release_of,
+				    component_compare_of, np);
+	ret = component_master_add_with_match(dev, &wcd934x_wdsp_master_ops,
+					      match);
+	if (ret)
+		return ret;
+
+	return devm_add_action_or_reset(dev, wcd934x_remove_wdsp, dev);
+}
+#else
+static inline int wcd934x_add_wdsp(struct device *dev)
+{
+	return 0;
+}
+#endif
+
+static void wcd934x_unregister_ssr(void *arg)
+{
+	struct wcd934x_codec *wcd = arg;
+	struct wcd934x_ddata *data = dev_get_drvdata(wcd->dev->parent);
+
+	blocking_notifier_chain_unregister(&data->ssr_notifier, &wcd->ssr_nb);
+	if (wcd->ssr_mclk_held) {
+		__wcd934x_cdc_mclk_enable(wcd, false);
+		wcd->ssr_mclk_held = false;
+	}
+}
+
+static void wcd934x_ssr_sync_mclk_cache(struct wcd934x_codec *wcd)
+{
+	struct regmap *map = wcd->regmap;
+
+	regmap_set_bits(map, WCD934X_ANA_BUCK_CTL,
+			WCD934X_ANA_BUCK_PRE_EN1_MASK |
+			WCD934X_ANA_BUCK_PRE_EN2_MASK |
+			WCD934X_ANA_BUCK_HI_ACCU_EN_MASK);
+	regmap_update_bits(map, WCD934X_CLK_SYS_MCLK_PRG,
+			   WCD934X_EXT_CLK_BUF_EN_MASK |
+			   WCD934X_EXT_CLK_DIV_RATIO_MASK |
+			   WCD934X_MCLK_SRC_MASK | WCD934X_MCLK_EN_MASK,
+			   WCD934X_EXT_CLK_BUF_EN | WCD934X_EXT_CLK_DIV_BY_2 |
+			   WCD934X_MCLK_EN);
+	regmap_set_bits(map, WCD934X_CDC_CLK_RST_CTRL_FS_CNT_CONTROL,
+			WCD934X_CDC_FS_MCLK_CNT_EN_MASK);
+	regmap_set_bits(map, WCD934X_CDC_CLK_RST_CTRL_MCLK_CONTROL,
+			WCD934X_MCLK_EN_MASK);
+	regmap_clear_bits(map, WCD934X_CODEC_RPM_CLK_GATE,
+			  WCD934X_CODEC_RPM_CLK_GATE_MASK);
+}
+
+static void wcd934x_ssr_restore_micb2(struct wcd934x_codec *wcd)
+{
+	u8 val = wcd->common.micb_vout[1] & WCD934X_MICB_VAL_MASK;
+
+	if (!wcd->component)
+		return;
+
+	guard(mutex)(&wcd->micb_lock);
+	if (wcd->micb_ref[1])
+		val |= WCD934X_ANA_MICB_ENABLE;
+	else if (wcd->pullup_ref[1])
+		val |= WCD934X_ANA_MICB_PULL_UP;
+
+	regmap_update_bits(wcd->regmap, WCD934X_ANA_MICB2,
+			   WCD934X_ANA_MICB_EN_MASK | WCD934X_MICB_VAL_MASK,
+			   val);
+}
+
+static int wcd934x_ssr_notify(struct notifier_block *nb, unsigned long action,
+			      void *arg)
+{
+	struct wcd934x_codec *wcd = container_of(nb, struct wcd934x_codec, ssr_nb);
+	int val = WCD934X_CODEC_RPM_CLK_MCLK_CFG_9P6MHZ;
+	int ret;
+
+	switch (action) {
+	case WCD934X_SSR_DOWN:
+		scoped_guard(mutex, &wcd->sysclk_mutex)
+			wcd->sido_input_src = SIDO_SOURCE_INTERNAL;
+		if (wcd->ssr_mclk_held) {
+			__wcd934x_cdc_mclk_enable(wcd, false);
+			wcd->ssr_mclk_held = false;
+		}
+		break;
+	case WCD934X_SSR_PRE_SYNC:
+		ret = slim_get_logical_addr(wcd->sidev);
+		if (ret)
+			dev_warn(wcd->dev, "Failed to re-acquire interface laddr: %d\n", ret);
+		if (wcd->rate == WCD934X_MCLK_CLK_12P288MHZ)
+			val = WCD934X_CODEC_RPM_CLK_MCLK_CFG_12P288MHZ;
+		/*
+		 * After a hardware reset, cached clock gates and MCLK enables
+		 * still hold their pre-SSR state. Bypass the cache while
+		 * re-sensing factory trims and enabling MCLK, then mirror the
+		 * enabled clock state into regcache so regcache_sync() keeps
+		 * MCLK active across the entire register restore.
+		 */
+		regcache_cache_bypass(wcd->regmap, true);
+		regmap_update_bits(wcd->regmap, WCD934X_CODEC_RPM_CLK_MCLK_CFG,
+				   WCD934X_CODEC_RPM_CLK_MCLK_CFG_MCLK_MASK, val);
+		if (oneplus_sm8150_machine())
+			regmap_set_bits(wcd->regmap, WCD934X_CODEC_RPM_CLK_MCLK_CFG,
+					BIT(2));
+		wcd934x_hw_init(wcd);
+		scoped_guard(mutex, &wcd->sysclk_mutex) {
+			wcd->ssr_saved_sysclk += wcd->sysclk_users;
+			wcd->ssr_saved_rco += wcd->rco_users;
+			wcd->sysclk_users = 0;
+			wcd->rco_users = 0;
+			wcd->sido_input_src = SIDO_SOURCE_INTERNAL;
+		}
+		ret = wcd934x_enable_efuse_sensing(wcd);
+		if (ret)
+			dev_warn(wcd->dev, "Failed to re-sense WCD934X trims: %d\n", ret);
+		if (!__wcd934x_cdc_mclk_enable(wcd, true))
+			wcd->ssr_mclk_held = true;
+		regcache_cache_bypass(wcd->regmap, false);
+		if (wcd->ssr_mclk_held)
+			wcd934x_ssr_sync_mclk_cache(wcd);
+		break;
+	case WCD934X_SSR_UP:
+		wcd934x_ssr_restore_micb2(wcd);
+		scoped_guard(mutex, &wcd->sysclk_mutex) {
+			if (wcd->ssr_saved_rco) {
+				ret = wcd934x_calibrate_rco(wcd);
+				if (ret)
+					dev_warn(wcd->dev,
+						 "Failed to re-calibrate RCO: %d\n",
+						 ret);
+				wcd->rco_users += wcd->ssr_saved_rco;
+				wcd->ssr_saved_rco = 0;
+			}
+			wcd->sysclk_users += wcd->ssr_saved_sysclk;
+			wcd->ssr_saved_sysclk = 0;
+		}
+		if (wcd->ssr_mclk_held) {
+			__wcd934x_cdc_mclk_enable(wcd, false);
+			wcd->ssr_mclk_held = false;
+		}
+		if (wcd->mbhc) {
+			guard(mutex)(&wcd->typec_lock);
+			if (wcd->mbhc_started && wcd->mbhc_jack) {
+				ret = wcd_mbhc_start(wcd->mbhc, &wcd->mbhc_cfg,
+						     wcd->mbhc_jack);
+				if (ret)
+					dev_warn(wcd->dev,
+						 "Failed to restore MBHC: %d\n",
+						 ret);
+			}
+		}
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_OK;
 }
 
 static int wcd934x_codec_probe(struct platform_device *pdev)
@@ -5846,9 +7179,11 @@ static int wcd934x_codec_probe(struct platform_device *pdev)
 	wcd->dev = dev;
 	wcd->regmap = data->regmap;
 	wcd->extclk = data->extclk;
+	wcd->tx_clk_active = WCD934X_TX_CLK_OFF;
 	wcd->sdev = to_slim_device(data->dev);
 	mutex_init(&wcd->sysclk_mutex);
 	mutex_init(&wcd->micb_lock);
+	mutex_init(&wcd->typec_lock);
 	wcd->common.dev = dev->parent;
 	wcd->common.max_bias = 4;
 
@@ -5860,10 +7195,23 @@ static int wcd934x_codec_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	/* set default rate 9P6MHz */
-	regmap_update_bits(wcd->regmap, WCD934X_CODEC_RPM_CLK_MCLK_CFG,
-			   WCD934X_CODEC_RPM_CLK_MCLK_CFG_MCLK_MASK,
-			   WCD934X_CODEC_RPM_CLK_MCLK_CFG_9P6MHZ);
+	ret = wcd934x_link_typec_mux(wcd);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to link the Type-C analog mux\n");
+
+	ret = regmap_update_bits(wcd->regmap, WCD934X_CODEC_RPM_CLK_MCLK_CFG,
+				 WCD934X_CODEC_RPM_CLK_MCLK_CFG_MCLK_MASK,
+				 WCD934X_CODEC_RPM_CLK_MCLK_CFG_9P6MHZ);
+	if (ret)
+		return ret;
+
+	if (oneplus_sm8150_machine()) {
+		/* The OnePlus 9.6 MHz clock setup uses the Tavil 0x05 preset. */
+		ret = regmap_set_bits(wcd->regmap, WCD934X_CODEC_RPM_CLK_MCLK_CFG, BIT(2));
+		if (ret)
+			return ret;
+	}
+
 	memcpy(wcd->rx_chs, wcd934x_rx_chs, sizeof(wcd934x_rx_chs));
 	memcpy(wcd->tx_chs, wcd934x_tx_chs, sizeof(wcd934x_tx_chs));
 
@@ -5881,9 +7229,24 @@ static int wcd934x_codec_probe(struct platform_device *pdev)
 	wcd934x_register_mclk_output(wcd);
 	platform_set_drvdata(pdev, wcd);
 
-	return devm_snd_soc_register_component(dev, &wcd934x_component_drv,
-					       wcd934x_slim_dais,
-					       ARRAY_SIZE(wcd934x_slim_dais));
+	wcd->ssr_nb.notifier_call = wcd934x_ssr_notify;
+	ret = blocking_notifier_chain_register(&data->ssr_notifier, &wcd->ssr_nb);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, wcd934x_unregister_ssr, wcd);
+	if (ret)
+		return ret;
+
+	ret = devm_snd_soc_register_component(dev, &wcd934x_component_drv,
+					      wcd934x_slim_dais,
+					      ARRAY_SIZE(wcd934x_slim_dais));
+	if (ret)
+		return ret;
+
+	ret = wcd934x_add_wdsp(dev);
+	if (ret)
+		dev_warn(dev, "Failed to register WDSP: %d\n", ret);
+	return 0;
 }
 
 static const struct platform_device_id wcd934x_driver_id[] = {
@@ -5900,6 +7263,30 @@ static struct platform_driver wcd934x_codec_driver = {
 	}
 };
 
-module_platform_driver(wcd934x_codec_driver);
+static int __init wcd934x_init(void)
+{
+	int ret;
+
+	if (IS_ENABLED(CONFIG_SND_SOC_WCD934X_WDSP)) {
+		ret = spi_register_driver(&wcd934x_wdsp_spi_driver);
+		if (ret)
+			return ret;
+	}
+
+	ret = platform_driver_register(&wcd934x_codec_driver);
+	if (ret && IS_ENABLED(CONFIG_SND_SOC_WCD934X_WDSP))
+		spi_unregister_driver(&wcd934x_wdsp_spi_driver);
+	return ret;
+}
+module_init(wcd934x_init);
+
+static void __exit wcd934x_exit(void)
+{
+	platform_driver_unregister(&wcd934x_codec_driver);
+	if (IS_ENABLED(CONFIG_SND_SOC_WCD934X_WDSP))
+		spi_unregister_driver(&wcd934x_wdsp_spi_driver);
+}
+module_exit(wcd934x_exit);
+
 MODULE_DESCRIPTION("WCD934x codec driver");
 MODULE_LICENSE("GPL v2");
