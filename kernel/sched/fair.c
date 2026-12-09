@@ -9832,9 +9832,11 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	unsigned long prev_delta = ULONG_MAX, best_delta = ULONG_MAX;
 	unsigned long p_util_min = uclamp_is_used() ? uclamp_eff_value(p, UCLAMP_MIN) : 0;
 	unsigned long p_util_max = uclamp_is_used() ? uclamp_eff_value(p, UCLAMP_MAX) : 1024;
+	bool prefer_idle = schedtune_compat_prefer_idle(p);
 	struct root_domain *rd = this_rq()->rd;
-	int cpu, best_energy_cpu, target = -1;
+	int cpu, best_energy_cpu = -1, target = -1;
 	int prev_fits = -1, best_fits = -1;
+	bool prev_idle = false, best_idle = false;
 	unsigned long best_actual_cap = 0;
 	unsigned long prev_actual_cap = 0;
 	struct sched_domain *sd;
@@ -9866,7 +9868,6 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 	target = prev_cpu;
 
-	sync_entity_load_avg(&p->se);
 	if (!task_util_est(p) && p_util_min == 0)
 		return target;
 
@@ -9880,6 +9881,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		unsigned long cur_delta, base_energy;
 		int max_spare_cap_cpu = -1;
 		int fits, max_fits = -1;
+		bool max_idle = false;
 
 		if (!cpumask_and(cpus, perf_domain_span(pd), cpu_online_mask))
 			continue;
@@ -9893,6 +9895,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 		for_each_cpu(cpu, cpus) {
 			struct rq *rq = cpu_rq(cpu);
+			bool cpu_idle;
 
 			eenv.pd_cap += cpu_actual_cap;
 
@@ -9932,13 +9935,18 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 				continue;
 
 			lsub_positive(&cpu_cap, util);
+			cpu_idle = prefer_idle && available_idle_cpu(cpu);
 
 			if (cpu == prev_cpu) {
 				/* Always use prev_cpu as a candidate. */
 				prev_spare_cap = cpu_cap;
 				prev_fits = fits;
+				prev_idle = cpu_idle;
 			} else if ((fits > max_fits) ||
-				   ((fits == max_fits) && ((long)cpu_cap > max_spare_cap))) {
+				   ((fits == max_fits) &&
+				    ((cpu_idle > max_idle) ||
+				     ((cpu_idle == max_idle) &&
+				      ((long)cpu_cap > max_spare_cap))))) {
 				/*
 				 * Find the CPU with the maximum spare capacity
 				 * among the remaining CPUs in the performance
@@ -9947,6 +9955,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 				max_spare_cap = cpu_cap;
 				max_spare_cap_cpu = cpu;
 				max_fits = fits;
+				max_idle = cpu_idle;
 			}
 		}
 
@@ -9970,7 +9979,9 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		}
 
 		/* Evaluate the energy impact of using max_spare_cap_cpu. */
-		if (max_spare_cap_cpu >= 0 && max_spare_cap > prev_spare_cap) {
+		if (max_spare_cap_cpu >= 0 &&
+		    (prev_spare_cap < 0 || max_idle > prev_idle ||
+		     (max_idle == prev_idle && max_spare_cap > prev_spare_cap))) {
 			/* Current best energy cpu fits better */
 			if (max_fits < best_fits)
 				continue;
@@ -9979,7 +9990,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 			 * Both don't fit performance hint (i.e. uclamp_min)
 			 * but best energy cpu has better capacity.
 			 */
-			if ((max_fits < 0) &&
+			if ((max_fits < 0) && (max_idle == best_idle) &&
 			    (cpu_actual_cap <= best_actual_cap))
 				continue;
 
@@ -9991,24 +10002,53 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 			cur_delta -= base_energy;
 
 			/*
-			 * Both fit for the task but best energy cpu has lower
-			 * energy impact.
+			 * Both fit for the task: prefer an idle CPU only when
+			 * boosted (uclamp_min > 0) or within 25% energy margin,
+			 * avoiding waking Big/Prime cores for tiny tasks.
 			 */
-			if ((max_fits > 0) && (best_fits > 0) &&
-			    (cur_delta >= best_delta))
-				continue;
+			if ((max_fits > 0) && (best_fits > 0)) {
+				bool allow_idle_margin = p_util_min > 0 ||
+					best_delta == ULONG_MAX ||
+					cur_delta <= best_delta + (best_delta >> 2);
+
+				if (max_idle > best_idle) {
+					if (!allow_idle_margin)
+						continue;
+				} else if (max_idle < best_idle) {
+					if (p_util_min > 0 ||
+					    best_delta <= cur_delta + (cur_delta >> 2))
+						continue;
+				} else if (cur_delta >= best_delta) {
+					continue;
+				}
+			}
 
 			best_delta = cur_delta;
 			best_energy_cpu = max_spare_cap_cpu;
 			best_fits = max_fits;
+			best_idle = max_idle;
 			best_actual_cap = cpu_actual_cap;
 		}
 	}
 
-	if ((best_fits > prev_fits) ||
-	    ((best_fits > 0) && (best_delta < prev_delta)) ||
-	    ((best_fits < 0) && (best_actual_cap > prev_actual_cap)))
-		target = best_energy_cpu;
+	if (best_energy_cpu >= 0) {
+		if (best_fits > prev_fits) {
+			target = best_energy_cpu;
+		} else if (best_fits == prev_fits) {
+			if (best_idle > prev_idle &&
+			    (p_util_min > 0 || prev_delta == ULONG_MAX ||
+			     best_delta <= prev_delta + (prev_delta >> 2))) {
+				target = best_energy_cpu;
+			} else if (best_idle == prev_idle ||
+				   (best_idle < prev_idle && p_util_min == 0 &&
+				    prev_delta != ULONG_MAX &&
+				    prev_delta > best_delta + (best_delta >> 2))) {
+				if ((best_fits > 0 && best_delta < prev_delta) ||
+				    (best_fits < 0 && best_actual_cap > prev_actual_cap))
+					target = best_energy_cpu;
+			}
+		}
+	}
 
 	return target;
 }
@@ -11911,11 +11951,6 @@ void update_group_capacity(struct sched_domain *sd, int cpu)
 	struct sched_domain *child = sd->child;
 	struct sched_group *group, *sdg = sd->groups;
 	unsigned long capacity, min_capacity, max_capacity;
-	unsigned long interval;
-
-	interval = msecs_to_jiffies(sd->balance_interval);
-	interval = clamp(interval, 1UL, max_load_balance_interval);
-	sdg->sgc->next_update = jiffies + interval;
 
 	if (!child) {
 		update_cpu_capacity(sd, cpu);
