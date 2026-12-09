@@ -1317,6 +1317,56 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 
 		dpu_vbif_clear_errors(dpu_kms);
 
+		if (cstate->seamless_mode_switch) {
+			struct drm_connector *panel_conn;
+			const struct msm_dpu_panel_ops *panel_ops;
+			void *panel_data;
+
+			drm_for_each_encoder_mask(encoder, crtc->dev,
+						  crtc->state->encoder_mask)
+				dpu_encoder_seamless_mode_switch(encoder,
+								 &crtc->state->adjusted_mode);
+
+			scoped_guard(mutex, &dpu_kms->fingerprint_lock) {
+				panel_conn = dpu_kms->panel_connector;
+				panel_ops = dpu_kms->panel_ops;
+				panel_data = dpu_kms->panel_data;
+			}
+			if (panel_conn && panel_ops && panel_ops->seamless_switch)
+				panel_ops->seamless_switch(panel_data,
+							   &crtc->state->adjusted_mode);
+			cstate->seamless_mode_switch = false;
+		}
+
+		if (dpu_kms->panel_connector && dpu_kms->panel_ops &&
+		    dpu_kms->panel_ops->lp_mode_changed) {
+			struct drm_connector *panel_conn;
+			const struct msm_dpu_panel_ops *panel_ops;
+			void *panel_data;
+			enum drm_connector_legacy_lp_mode lp_mode;
+			enum msm_dpu_panel_power_state pwr;
+
+			scoped_guard(mutex, &dpu_kms->fingerprint_lock) {
+				panel_conn = dpu_kms->panel_connector;
+				panel_ops = dpu_kms->panel_ops;
+				panel_data = dpu_kms->panel_data;
+			}
+			if (panel_conn && panel_conn->state &&
+			    panel_conn->state->crtc == crtc &&
+			    panel_ops && panel_ops->lp_mode_changed) {
+				lp_mode = panel_conn->state->legacy_lp_mode;
+				if (lp_mode == DRM_CONNECTOR_LEGACY_LP_DOZE)
+					pwr = MSM_DPU_PANEL_DOZE_LP1;
+				else if (lp_mode == DRM_CONNECTOR_LEGACY_LP_DOZE_SUSPEND)
+					pwr = MSM_DPU_PANEL_DOZE_LP2;
+				else if (lp_mode == DRM_CONNECTOR_LEGACY_LP_OFF)
+					pwr = MSM_DPU_PANEL_OFF;
+				else
+					pwr = MSM_DPU_PANEL_ON;
+				panel_ops->lp_mode_changed(panel_data, pwr);
+			}
+		}
+
 		if (dpu_kms->plane_cust)
 			dc_transition = dpu_crtc_prepare_dc_dimming(crtc);
 
@@ -1374,6 +1424,7 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 
 	/* duplicate base helper */
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
+	cstate->seamless_mode_switch = false;
 
 	return &cstate->base;
 }
@@ -1409,6 +1460,17 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	if (kms->plane_cust) {
 		scoped_guard(mutex, &kms->fingerprint_lock)
 			dpu_crtc_fingerprint_hbm_off(kms, crtc, MSM_DPU_FINGERPRINT_NORMAL, false);
+	}
+	if (kms->plane_cust) {
+		const struct msm_dpu_panel_ops *panel_ops;
+		struct drm_connector *panel_conn;
+
+		guard(mutex)(&kms->fingerprint_lock);
+		panel_conn = kms->panel_connector;
+		panel_ops = kms->panel_ops;
+		if (panel_conn && panel_ops && panel_ops->lp_mode_changed &&
+		    (old_crtc_state->connector_mask & drm_connector_mask(panel_conn)))
+			panel_ops->lp_mode_changed(kms->panel_data, MSM_DPU_PANEL_OFF);
 	}
 
 	/* If disable is triggered while in self refresh mode,
@@ -1943,6 +2005,31 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	int rc = 0;
 
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
+	struct drm_crtc_state *old_crtc_state =
+		drm_atomic_get_old_crtc_state(state, crtc);
+	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
+
+	if (old_crtc_state && old_crtc_state->active && crtc_state->active &&
+	    !crtc_state->active_changed && !crtc_state->connectors_changed &&
+	    !crtc_state->color_mgmt_changed && crtc_state->mode_changed) {
+		bool seamless = false;
+
+		scoped_guard(mutex, &dpu_kms->fingerprint_lock) {
+			if (dpu_kms->panel_connector &&
+			    (crtc_state->connector_mask &
+			     drm_connector_mask(dpu_kms->panel_connector)) &&
+			    dpu_kms->panel_ops &&
+			    dpu_kms->panel_ops->can_seamless_switch)
+				seamless = dpu_kms->panel_ops->can_seamless_switch(
+					dpu_kms->panel_data,
+					&old_crtc_state->mode,
+					&crtc_state->mode);
+		}
+		if (seamless) {
+			crtc_state->mode_changed = false;
+			cstate->seamless_mode_switch = true;
+		}
+	}
 
 	/* don't reallocate resources if only ACTIVE has beeen changed */
 	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
@@ -2420,6 +2507,34 @@ unlock:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(msm_dpu_update_dc_dimming);
+
+int msm_dpu_set_dither(struct drm_connector *connector, bool enable)
+{
+	struct drm_device *dev = connector->dev;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_encoder *encoder;
+	struct drm_crtc *crtc;
+	struct dpu_kms *kms;
+	int ret;
+
+	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, DRM_MODESET_ACQUIRE_INTERRUPTIBLE, ret);
+	crtc = connector->state ? connector->state->crtc : NULL;
+	if (!crtc || crtc->funcs != &dpu_crtc_funcs) {
+		ret = 0;
+		goto unlock;
+	}
+	kms = _dpu_crtc_get_kms(crtc);
+	WRITE_ONCE(kms->dither_enabled, enable);
+	if (crtc->state && crtc->state->active) {
+		drm_for_each_encoder_mask(encoder, dev, crtc->state->encoder_mask)
+			dpu_encoder_set_dither(encoder, enable);
+	}
+	ret = 0;
+unlock:
+	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_set_dither);
 
 static const struct drm_crtc_helper_funcs dpu_crtc_helper_funcs = {
 	.atomic_disable = dpu_crtc_disable,

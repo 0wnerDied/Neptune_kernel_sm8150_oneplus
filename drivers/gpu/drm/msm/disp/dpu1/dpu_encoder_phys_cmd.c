@@ -584,6 +584,14 @@ static void dpu_encoder_phys_cmd_tearcheck_config(
 		phys_enc->hw_pp->ops.enable_tearcheck(phys_enc->hw_pp, &tc_cfg);
 }
 
+void dpu_encoder_phys_cmd_update_tearcheck(struct dpu_encoder_phys *phys_enc)
+{
+	if (!phys_enc || phys_enc->intf_mode != INTF_MODE_CMD)
+		return;
+
+	dpu_encoder_phys_cmd_tearcheck_config(phys_enc);
+}
+
 static void _dpu_encoder_phys_cmd_pingpong_config(
 		struct dpu_encoder_phys *phys_enc)
 {

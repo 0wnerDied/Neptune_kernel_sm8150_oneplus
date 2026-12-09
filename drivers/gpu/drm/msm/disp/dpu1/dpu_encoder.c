@@ -388,22 +388,27 @@ int dpu_encoder_get_crc(const struct drm_encoder *drm_enc, u32 *crcs, int pos)
 	return entries_added;
 }
 
-static void _dpu_encoder_setup_dither(struct dpu_hw_pingpong *hw_pp, unsigned bpc)
+static void _dpu_encoder_setup_dither(struct dpu_hw_pingpong *hw_pp,
+				      unsigned int bpc, bool force_enable)
 {
 	struct dpu_hw_dither_cfg dither_cfg = { 0 };
 
 	if (!hw_pp->ops.setup_dither)
 		return;
 
-	switch (bpc) {
-	case 6:
+	if (bpc == 6) {
 		dither_cfg.c0_bitdepth = 6;
 		dither_cfg.c1_bitdepth = 6;
 		dither_cfg.c2_bitdepth = 6;
 		dither_cfg.c3_bitdepth = 6;
 		dither_cfg.temporal_en = 0;
-		break;
-	default:
+	} else if (force_enable) {
+		dither_cfg.c0_bitdepth = 8;
+		dither_cfg.c1_bitdepth = 8;
+		dither_cfg.c2_bitdepth = 8;
+		dither_cfg.c3_bitdepth = 8;
+		dither_cfg.temporal_en = 0;
+	} else {
 		hw_pp->ops.setup_dither(hw_pp, NULL);
 		return;
 	}
@@ -412,6 +417,26 @@ static void _dpu_encoder_setup_dither(struct dpu_hw_pingpong *hw_pp, unsigned bp
 			sizeof(u32) * DITHER_MATRIX_SZ);
 
 	hw_pp->ops.setup_dither(hw_pp, &dither_cfg);
+}
+
+void dpu_encoder_set_dither(struct drm_encoder *drm_enc, bool enable)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	unsigned int bpc;
+	int i;
+
+	mutex_lock(&dpu_enc->enc_lock);
+	if (!dpu_enc->enabled || !dpu_enc->connector)
+		goto out;
+
+	bpc = dpu_enc->connector->display_info.bpc;
+	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
+		if (!dpu_enc->hw_pp[i])
+			continue;
+		_dpu_encoder_setup_dither(dpu_enc->hw_pp[i], bpc, enable);
+	}
+out:
+	mutex_unlock(&dpu_enc->enc_lock);
 }
 
 static char *dpu_encoder_helper_get_intf_type(enum dpu_intf_mode intf_mode)
@@ -1304,11 +1329,16 @@ static void _dpu_encoder_virt_enable_helper(struct drm_encoder *drm_enc)
 
 	if (dpu_enc->disp_info.intf_type == INTF_DSI &&
 			!WARN_ON(dpu_enc->num_phys_encs == 0)) {
-		unsigned bpc = dpu_enc->connector->display_info.bpc;
+		struct msm_drm_private *priv = drm_enc->dev->dev_private;
+		struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
+		unsigned int bpc = dpu_enc->connector->display_info.bpc;
+		bool force_dither = READ_ONCE(dpu_kms->dither_enabled);
+
 		for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
 			if (!dpu_enc->hw_pp[i])
 				continue;
-			_dpu_encoder_setup_dither(dpu_enc->hw_pp[i], bpc);
+			_dpu_encoder_setup_dither(dpu_enc->hw_pp[i], bpc,
+						  force_dither);
 		}
 	}
 }
@@ -1333,6 +1363,29 @@ void dpu_encoder_virt_runtime_resume(struct drm_encoder *drm_enc)
 
 	_dpu_encoder_virt_enable_helper(drm_enc);
 
+out:
+	mutex_unlock(&dpu_enc->enc_lock);
+}
+
+void dpu_encoder_seamless_mode_switch(struct drm_encoder *drm_enc,
+				      const struct drm_display_mode *adj_mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	int i;
+
+	mutex_lock(&dpu_enc->enc_lock);
+	if (!dpu_enc->enabled)
+		goto out;
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		phys->cached_mode = *adj_mode;
+		if (phys->intf_mode == INTF_MODE_CMD)
+			dpu_encoder_phys_cmd_update_tearcheck(phys);
+	}
+	if (dpu_enc->disp_info.is_cmd_mode)
+		_dpu_encoder_update_vsync_source(dpu_enc, &dpu_enc->disp_info);
 out:
 	mutex_unlock(&dpu_enc->enc_lock);
 }
