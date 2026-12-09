@@ -627,6 +627,10 @@ enum smb5_charge_guard_state {
  * @user_input_suspend:	Userspace USB input suspend flag
  * @otg_switch:		Userspace USB OTG switch flag
  * @usb_therm_hot:	Active USB connector overtemp cutoff state
+ * @is_guacamole:	Cached machine compatibility for OnePlus Guacamole
+ * @last_fcc_raw:	Cached raw FCC register value (-1 if uncached)
+ * @last_fv_raw:	Cached raw float-voltage register value (-1 if uncached)
+ * @last_icl_raw:	Cached raw USBIN ICL register value (-1 if uncached)
  */
 struct smb_chip {
 	struct device *dev;
@@ -666,13 +670,24 @@ struct smb_chip {
 	int fastchg_thd;
 	int fastchg_lcdoff_thd;
 	int cool_down;
+	int last_fcc_raw;
+	int last_fv_raw;
+	int last_icl_raw;
 	bool charging_enabled;
 	bool mmi_charging_enable;
 	bool op_disable_charge;
 	bool user_input_suspend;
 	bool otg_switch;
 	bool usb_therm_hot;
+	bool is_guacamole;
 };
+
+static void smb5_kick_usb_therm_work(struct smb_chip *chip)
+{
+	if (chip->is_guacamole)
+		mod_delayed_work(system_power_efficient_wq,
+				 &chip->usb_therm_work, 0);
+}
 
 static void smb5_dash_input_changed(struct smb_chip *chip, bool cable_edge);
 static int smb5_get_battery_health(struct smb_chip *chip, int *val);
@@ -873,6 +888,7 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 		return -EINVAL;
 	}
 	val_raw = val / CURRENT_SCALE_FACTOR;
+	WRITE_ONCE(chip->last_icl_raw, -1);
 
 	return regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
 			    val_raw);
@@ -1084,10 +1100,19 @@ static irqreturn_t smb_handle_supply_change(int irq, void *data)
 	struct smb_chip *chip = data;
 
 	if (chip->match->monitor_input) {
+		bool cable_edge = irq == chip->cable_irq;
+
 		smb5_pd_input_changed(chip);
-		smb5_dash_input_changed(chip, irq == chip->cable_irq);
-		scoped_guard(mutex, &chip->dash_icl.lock)
+		smb5_dash_input_changed(chip, cable_edge);
+		scoped_guard(mutex, &chip->dash_icl.lock) {
+			if (cable_edge) {
+				chip->last_fcc_raw = -1;
+				chip->last_fv_raw = -1;
+				chip->last_icl_raw = -1;
+			}
 			smb5_update_charge_limits_locked(chip);
+		}
+		smb5_kick_usb_therm_work(chip);
 	}
 	power_supply_changed(chip->chg_psy);
 
@@ -1460,13 +1485,28 @@ static int smb5_pd_write_icl(struct smb_chip *chip, unsigned int value)
 	unsigned int actual;
 	int ret;
 
+	lockdep_assert_held(&chip->dash_icl.lock);
+	if (READ_ONCE(chip->last_icl_raw) == (int)value) {
+		ret = smb5_read_icl_config(chip, &actual);
+		if (!ret && actual == value)
+			return 0;
+		WRITE_ONCE(chip->last_icl_raw, -1);
+	}
+
 	ret = regmap_update_bits(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
 				 USBIN_CURRENT_LIMIT_MASK, value);
-	if (ret)
+	if (ret) {
+		chip->last_icl_raw = -1;
 		return ret;
+	}
 
 	ret = smb5_read_icl_config(chip, &actual);
-	return ret ?: (actual == value ? 0 : -EIO);
+	if (ret || actual != value) {
+		chip->last_icl_raw = -1;
+		return ret ?: -EIO;
+	}
+	chip->last_icl_raw = value;
+	return 0;
 }
 
 static u8 smb5_cont_aicl_raw(unsigned int mv)
@@ -1555,10 +1595,17 @@ static int smb5_write_fcc_locked(struct smb_chip *chip, unsigned int ua)
 {
 	unsigned int clamped = min(ua, chip->max_fcc_ua);
 	unsigned int raw = clamped / SMB5_FCC_STEP_UA;
+	int ret;
 
 	lockdep_assert_held(&chip->dash_icl.lock);
-	return regmap_update_bits(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
-				  FAST_CHARGE_CURRENT_SETTING_MASK, raw);
+	if (chip->last_fcc_raw == (int)raw)
+		return 0;
+
+	ret = regmap_update_bits(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
+				 FAST_CHARGE_CURRENT_SETTING_MASK, raw);
+	if (!ret)
+		chip->last_fcc_raw = raw;
+	return ret;
 }
 
 static int smb5_write_fv_locked(struct smb_chip *chip, unsigned int uv)
@@ -1567,10 +1614,17 @@ static int smb5_write_fv_locked(struct smb_chip *chip, unsigned int uv)
 				     chip->max_fv_uv);
 	unsigned int raw = (clamped - SMB5_FLOAT_VOLTAGE_MIN_UV) /
 			   SMB5_FLOAT_VOLTAGE_STEP_UV;
+	int ret;
 
 	lockdep_assert_held(&chip->dash_icl.lock);
-	return regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
-				  FLOAT_VOLTAGE_SETTING_MASK, raw);
+	if (chip->last_fv_raw == (int)raw)
+		return 0;
+
+	ret = regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
+				 FLOAT_VOLTAGE_SETTING_MASK, raw);
+	if (!ret)
+		chip->last_fv_raw = raw;
+	return ret;
 }
 
 static enum smb5_therm_band smb5_select_therm_band(enum smb5_therm_band prev,
@@ -2203,6 +2257,10 @@ static int smb5_apply_pd_contract(void *data,
 	if (ret)
 		goto restore;
 
+	ret = smb5_sync_input_suspend_locked(chip);
+	if (ret)
+		goto restore;
+
 	raw = contract->ma / (SMB5_ICL_STEP_UA / 1000U);
 	ret = smb5_pd_write_icl(chip, raw);
 	if (ret)
@@ -2220,17 +2278,16 @@ static int smb5_apply_pd_contract(void *data,
 	if (ret)
 		goto restore;
 
-	smb5_sync_input_suspend_locked(chip);
 	if (!pd->pps_disabled && chip->pd_supply &&
 	    !power_supply_get_property_direct(chip->pd_supply,
 					      POWER_SUPPLY_PROP_PD_ACTIVE,
 					      &pd_active) &&
 	    pd_active.intval == POWER_SUPPLY_PD_PPS_ACTIVE) {
 		if (!pd->pps_active && !was_pps)
-			mod_delayed_work(system_percpu_wq, &pd->pps_work,
+			mod_delayed_work(system_power_efficient_wq, &pd->pps_work,
 					 msecs_to_jiffies(SMB5_PPS_START_DELAY_MS));
 		else if (pd->pps_active && !was_pps)
-			mod_delayed_work(system_percpu_wq, &pd->pps_work,
+			mod_delayed_work(system_power_efficient_wq, &pd->pps_work,
 					 msecs_to_jiffies(SMB5_PPS_ACTIVATE_NEXT_MS));
 	}
 
@@ -2309,7 +2366,7 @@ static void smb5_pps_work(struct work_struct *work)
 		ret = power_supply_set_property(chip->pd_supply,
 						POWER_SUPPLY_PROP_ONLINE, &prop);
 		if (ret == -EAGAIN || ret == -EBUSY)
-			mod_delayed_work(system_percpu_wq, &pd->pps_work,
+			mod_delayed_work(system_power_efficient_wq, &pd->pps_work,
 					 msecs_to_jiffies(SMB5_PPS_RETRY_MS));
 		return;
 	}
@@ -2327,7 +2384,7 @@ static void smb5_pps_work(struct work_struct *work)
 		ret = power_supply_set_property(chip->pd_supply,
 						POWER_SUPPLY_PROP_ONLINE, &prop);
 		if (ret == -EAGAIN || ret == -EBUSY) {
-			mod_delayed_work(system_percpu_wq, &pd->pps_work,
+			mod_delayed_work(system_power_efficient_wq, &pd->pps_work,
 					 msecs_to_jiffies(SMB5_PPS_RETRY_MS));
 			return;
 		}
@@ -2336,7 +2393,7 @@ static void smb5_pps_work(struct work_struct *work)
 				pd->pps_disabled = true;
 			return;
 		}
-		mod_delayed_work(system_percpu_wq, &pd->pps_work,
+		mod_delayed_work(system_power_efficient_wq, &pd->pps_work,
 				 msecs_to_jiffies(SMB5_PPS_ACTIVATE_NEXT_MS));
 		return;
 	}
@@ -2376,7 +2433,7 @@ static void smb5_pps_work(struct work_struct *work)
 						POWER_SUPPLY_PROP_CURRENT_NOW,
 						&prop);
 		if (ret == -EAGAIN || ret == -EBUSY) {
-			mod_delayed_work(system_percpu_wq, &pd->pps_work,
+			mod_delayed_work(system_power_efficient_wq, &pd->pps_work,
 					 msecs_to_jiffies(SMB5_PPS_RETRY_MS));
 			return;
 		}
@@ -2439,7 +2496,7 @@ static void smb5_pps_work(struct work_struct *work)
 	ret = power_supply_set_property(chip->pd_supply,
 					POWER_SUPPLY_PROP_VOLTAGE_NOW, &prop);
 	if (ret == -EAGAIN || ret == -EBUSY) {
-		mod_delayed_work(system_percpu_wq, &pd->pps_work,
+		mod_delayed_work(system_power_efficient_wq, &pd->pps_work,
 				 msecs_to_jiffies(SMB5_PPS_RETRY_MS));
 		return;
 	}
@@ -2447,7 +2504,7 @@ static void smb5_pps_work(struct work_struct *work)
 		return;
 
 	if (!ret && step_mv != target_mv) {
-		mod_delayed_work(system_percpu_wq, &pd->pps_work,
+		mod_delayed_work(system_power_efficient_wq, &pd->pps_work,
 				 msecs_to_jiffies(SMB5_PPS_RAMP_INTERVAL_MS));
 		return;
 	}
@@ -2455,7 +2512,7 @@ static void smb5_pps_work(struct work_struct *work)
 keepalive:
 	if (READ_ONCE(pd->state) == SMB5_PD_ICL_ACTIVE &&
 	    READ_ONCE(pd->pps_active))
-		mod_delayed_work(system_percpu_wq, &pd->pps_work,
+		mod_delayed_work(system_power_efficient_wq, &pd->pps_work,
 				 msecs_to_jiffies(SMB5_PPS_KEEPALIVE_MS));
 }
 
@@ -2590,7 +2647,8 @@ static int smb5_write_charge_reg(struct smb_chip *chip, unsigned int addr,
 static void smb5_schedule_charge_guard(struct smb_chip *chip)
 {
 	if (chip->batt_info)
-		mod_delayed_work(system_percpu_wq, &chip->charge_guard_work, 0);
+		mod_delayed_work(system_power_efficient_wq,
+				 &chip->charge_guard_work, 0);
 }
 
 static int smb5_restore_dash_charge(struct smb_chip *chip)
@@ -2664,6 +2722,7 @@ static void smb5_try_restore_dash_icl(struct smb_chip *chip)
 		limit->source_changed = true;
 		return;
 	}
+	chip->last_icl_raw = -1;
 	ret = regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
 			   limit->previous);
 	if (!ret)
@@ -2757,6 +2816,7 @@ int qcom_smb5_hold_dash_input(struct power_supply *psy, struct device *owner)
 		if (ret)
 			return ret;
 		limit->restore_pending = true;
+		chip->last_icl_raw = -1;
 		ret = regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
 				   limit->applied);
 		if (!ret)
@@ -2997,7 +3057,7 @@ static int smb5_register_boot_provider(struct smb_chip *chip)
 {
 	int ret;
 
-	if (!chip->data_controller || !of_machine_is_compatible("oneplus,guacamole"))
+	if (!chip->data_controller || !chip->is_guacamole)
 		return 0;
 
 	ret = devm_add_action_or_reset(chip->dev, smb5_unregister_boot_provider, chip);
@@ -3516,27 +3576,38 @@ static void smb5_charge_guard_work(struct work_struct *work)
 
 	allow = !ret && (!sampled || !chip->therm.inhibit);
 	old_state = chip->charge_guard_state;
+	if (allow) {
+		if (old_state != SMB5_CHARGE_GUARD_IDLE &&
+		    (chip->pd_icl.state == SMB5_PD_ICL_PREPARE ||
+		     chip->pd_icl.state == SMB5_PD_ICL_RESTORE))
+			goto recheck;
+
+		ret = smb5_update_charge_limits_locked(chip);
+		if (ret) {
+			dev_err_ratelimited(chip->dev, "Failed to apply charge limits: %pe\n",
+					    ERR_PTR(ret));
+			allow = false;
+		}
+	}
+
 	ret = smb5_update_charge_guard(chip, allow);
 	if (ret) {
 		dev_err_ratelimited(chip->dev, "Failed to apply charge protection: %pe\n",
 				    ERR_PTR(ret));
 	} else {
-		if (allow) {
-			smb5_update_charge_limits_locked(chip);
-			if (old_state != SMB5_CHARGE_GUARD_IDLE &&
-			    chip->pd_icl.state == SMB5_PD_ICL_ACTIVE &&
-			    !chip->pd_icl.pps_active && !chip->pd_icl.pps_disabled)
-				mod_delayed_work(system_percpu_wq,
-						 &chip->pd_icl.pps_work,
-						 msecs_to_jiffies(SMB5_PPS_START_DELAY_MS));
-		}
+		if (allow && old_state != SMB5_CHARGE_GUARD_IDLE &&
+		    chip->pd_icl.state == SMB5_PD_ICL_ACTIVE &&
+		    !chip->pd_icl.pps_active && !chip->pd_icl.pps_disabled)
+			mod_delayed_work(system_power_efficient_wq,
+					 &chip->pd_icl.pps_work,
+					 msecs_to_jiffies(SMB5_PPS_START_DELAY_MS));
 		if (old_state != chip->charge_guard_state)
 			power_supply_changed(chip->batt_psy);
 	}
 
 recheck:
-	schedule_delayed_work(&chip->charge_guard_work,
-			      msecs_to_jiffies(SMB5_CHARGE_GUARD_INTERVAL_MS));
+	queue_delayed_work(system_power_efficient_wq, &chip->charge_guard_work,
+			   msecs_to_jiffies(SMB5_CHARGE_GUARD_INTERVAL_MS));
 }
 
 static void smb5_put_guard_info(void *data)
@@ -3622,9 +3693,25 @@ static void smb5_usb_therm_work(struct work_struct *work)
 {
 	struct smb_chip *chip = container_of(to_delayed_work(work),
 					     struct smb_chip, usb_therm_work);
-	int temp_mc, ret;
-	unsigned int delay_ms = SMB5_USB_THERM_POLL_MS;
+	unsigned int otg_reg = 0;
+	int present = 0, temp_mc = 0, ret;
+	unsigned long delay;
+	bool otg_active, keep_polling = false;
 	bool changed = false;
+
+	if (smb5_get_usb_present(chip, &present))
+		present = 1;
+	otg_active = !regmap_read(chip->regmap, chip->base + SMB5_DCDC_CMD_OTG,
+				  &otg_reg) &&
+		     !!(otg_reg & SMB5_OTG_EN_BIT);
+
+	if (!present && !otg_active) {
+		scoped_guard(mutex, &chip->dash_icl.lock) {
+			if (!chip->usb_therm_hot &&
+			    chip->usb_conn_fcc_ua == UINT_MAX)
+				return;
+		}
+	}
 
 	ret = smb5_read_usb_conn_temp_mc(chip, &temp_mc);
 	if (!ret) {
@@ -3679,10 +3766,20 @@ static void smb5_usb_therm_work(struct work_struct *work)
 				if (!chip->usb_therm_hot)
 					smb5_update_charge_limits_locked(chip);
 			}
+			keep_polling = present || otg_active ||
+				       chip->usb_therm_hot ||
+				       chip->usb_conn_fcc_ua != UINT_MAX;
 			if (chip->usb_therm_hot ||
 			    temp_mc >= SMB5_USB_CONN_DERATE_START_MC)
-				delay_ms = SMB5_USB_THERM_HOT_POLL_MS;
+				delay = msecs_to_jiffies(SMB5_USB_THERM_HOT_POLL_MS);
+			else if (chip->usb_conn_fcc_ua != UINT_MAX)
+				delay = msecs_to_jiffies(SMB5_USB_THERM_POLL_MS);
+			else
+				delay = round_jiffies_relative(10 * HZ);
 		}
+	} else {
+		keep_polling = present || otg_active;
+		delay = round_jiffies_relative(10 * HZ);
 	}
 
 	if (changed) {
@@ -3691,7 +3788,16 @@ static void smb5_usb_therm_work(struct work_struct *work)
 			power_supply_changed(chip->batt_psy);
 	}
 
-	schedule_delayed_work(&chip->usb_therm_work, msecs_to_jiffies(delay_ms));
+	if (keep_polling)
+		queue_delayed_work(system_power_efficient_wq,
+				   &chip->usb_therm_work, delay);
+}
+
+static void smb5_disable_delayed_work(void *data)
+{
+	struct delayed_work *work = data;
+
+	disable_delayed_work_sync(work);
 }
 
 static ssize_t fastchg_status_show(struct device *dev,
@@ -3949,6 +4055,8 @@ static ssize_t otg_switch_store(struct device *dev,
 	}
 	if (ret)
 		return ret;
+	if (enable)
+		smb5_kick_usb_therm_work(chip);
 
 	return count;
 }
@@ -4048,8 +4156,7 @@ static int smb5_register_skin_temp_proc(struct smb_chip *chip)
 {
 	struct proc_dir_entry *dir;
 
-	if (!IS_ENABLED(CONFIG_PROC_FS) ||
-	    !of_machine_is_compatible("oneplus,guacamole"))
+	if (!IS_ENABLED(CONFIG_PROC_FS) || !chip->is_guacamole)
 		return 0;
 
 	dir = proc_mkdir("skin_temp_thrd", NULL);
@@ -4073,6 +4180,7 @@ static int smb5_battery_changed(struct notifier_block *notifier,
 				unsigned long event, void *data)
 {
 	struct smb_chip *chip = container_of(notifier, struct smb_chip, battery_nb);
+	int present = 0;
 
 	if (event != PSY_EVENT_PROP_CHANGED)
 		return NOTIFY_DONE;
@@ -4081,12 +4189,15 @@ static int smb5_battery_changed(struct notifier_block *notifier,
 		smb5_dash_input_changed(chip, false);
 		scoped_guard(mutex, &chip->dash_icl.lock)
 			smb5_update_charge_limits_locked(chip);
+		smb5_kick_usb_therm_work(chip);
 		return NOTIFY_OK;
 	}
 	if (data != chip->fuel_gauge && data != chip->chg_psy)
 		return NOTIFY_DONE;
 
-	smb5_schedule_charge_guard(chip);
+	if (data == chip->chg_psy ||
+	    (!smb5_get_usb_present(chip, &present) && present))
+		smb5_schedule_charge_guard(chip);
 	power_supply_changed(chip->batt_psy);
 	if (chip->bms_psy && data == chip->fuel_gauge)
 		power_supply_changed(chip->bms_psy);
@@ -4119,7 +4230,7 @@ static int smb5_register_battery_supply(struct smb_chip *chip)
 			     DL_FLAG_AUTOREMOVE_CONSUMER))
 		return -EINVAL;
 
-	if (of_machine_is_compatible("oneplus,guacamole") &&
+	if (chip->is_guacamole &&
 	    of_device_is_compatible(dev_of_node(chip->fuel_gauge->dev.parent),
 				    "ti,bq27541"))
 		config.attr_grp = smb5_guacamole_battery_groups;
@@ -4129,7 +4240,7 @@ static int smb5_register_battery_supply(struct smb_chip *chip)
 	if (IS_ERR(chip->batt_psy))
 		return PTR_ERR(chip->batt_psy);
 
-	if (of_machine_is_compatible("oneplus,guacamole")) {
+	if (chip->is_guacamole) {
 		struct power_supply_config bms_config = { .drv_data = chip };
 
 		chip->bms_psy = devm_power_supply_register(chip->dev,
@@ -4201,7 +4312,7 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 					     "Failed to get mid_voltage channel\n");
 	}
 
-	if (of_machine_is_compatible("oneplus,guacamole"))
+	if (chip->is_guacamole)
 		config.attr_grp = smb5_guacamole_usb_groups;
 
 	chip->chg_psy = devm_power_supply_register(chip->dev, &smb5_usb_desc, &config);
@@ -4232,11 +4343,6 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 	if (ret)
 		return ret;
 
-	ret = devm_delayed_work_autocancel(chip->dev, &chip->pd_icl.pps_work,
-					   smb5_pps_work);
-	if (ret)
-		return ret;
-
 	ret = smb_init_irq(chip, &chip->cable_irq, "usb-plugin", smb_handle_supply_change);
 	if (ret)
 		return ret;
@@ -4259,22 +4365,6 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 	ret = devm_pm_set_wake_irq(chip->dev, chip->cable_irq);
 	if (ret)
 		return ret;
-
-	if (pd_supply && of_machine_is_compatible("oneplus,guacamole")) {
-		ret = devm_tcpm_register_sink_contract_ops(chip->dev, pd_supply,
-							   &smb5_pd_contract_ops,
-							   chip);
-		if (ret)
-			return dev_err_probe(chip->dev, ret,
-					     "Failed to attach the USB PD input controller\n");
-	}
-
-	if (of_machine_is_compatible("oneplus,guacamole")) {
-		ret = devm_delayed_work_autocancel(chip->dev, &chip->usb_therm_work,
-						   smb5_usb_therm_work);
-		if (ret)
-			return ret;
-	}
 
 	return smb5_register_boot_provider(chip);
 }
@@ -4302,6 +4392,10 @@ static int smb_probe(struct platform_device *pdev)
 	chip->charging_enabled = true;
 	chip->mmi_charging_enable = true;
 	chip->otg_switch = true;
+	chip->is_guacamole = of_machine_is_compatible("oneplus,guacamole");
+	chip->last_fcc_raw = -1;
+	chip->last_fv_raw = -1;
+	chip->last_icl_raw = -1;
 	chip->max_fcc_ua = SMB5_FCC_DEFAULT_MAX_UA;
 	chip->max_fv_uv = SMB5_FLOAT_VOLTAGE_DEFAULT_UV;
 	chip->usb_conn_fcc_ua = UINT_MAX;
@@ -4335,17 +4429,44 @@ static int smb_probe(struct platform_device *pdev)
 	}
 
 	if (chip->match->monitor_input) {
+		if (chip->is_guacamole) {
+			/* IRQs and sysfs can queue work while probing. */
+			INIT_DELAYED_WORK(&chip->usb_therm_work, smb5_usb_therm_work);
+			disable_delayed_work(&chip->usb_therm_work);
+		}
 		rc = smb5_register_usb_supply(chip);
 		if (rc)
 			return rc;
 		rc = smb5_register_battery_supply(chip);
 		if (rc)
 			return rc;
+		if (chip->pd_supply && chip->is_guacamole) {
+			INIT_DELAYED_WORK(&chip->pd_icl.pps_work, smb5_pps_work);
+			rc = devm_tcpm_register_sink_contract_ops(chip->dev,
+								  chip->pd_supply,
+								  &smb5_pd_contract_ops,
+								  chip);
+			if (rc)
+				return dev_err_probe(chip->dev, rc,
+						     "Failed to attach the USB PD input controller\n");
+			rc = devm_add_action_or_reset(chip->dev,
+						      smb5_disable_delayed_work,
+						      &chip->pd_icl.pps_work);
+			if (rc)
+				return rc;
+		}
 		scoped_guard(mutex, &chip->dash_icl.lock)
 			smb5_update_charge_limits_locked(chip);
-		if (of_machine_is_compatible("oneplus,guacamole"))
-			schedule_delayed_work(&chip->usb_therm_work,
-					      msecs_to_jiffies(SMB5_USB_THERM_POLL_MS));
+		if (chip->is_guacamole) {
+			rc = devm_add_action(chip->dev, smb5_disable_delayed_work,
+					     &chip->usb_therm_work);
+			if (rc)
+				return rc;
+			enable_delayed_work(&chip->usb_therm_work);
+			queue_delayed_work(system_power_efficient_wq,
+					   &chip->usb_therm_work,
+					   msecs_to_jiffies(SMB5_USB_THERM_POLL_MS));
+		}
 		return 0;
 	}
 

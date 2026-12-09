@@ -1652,6 +1652,7 @@ static struct i2c_driver dash_driver = {
 	.driver = {
 		.name = "oneplus-dash",
 		.of_match_table = dash_match,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = dash_probe,
 	.remove = dash_remove,
