@@ -3,11 +3,24 @@
  * Copyright (c) 2015, Sony Mobile Communications Inc.
  * Copyright (c) 2013, The Linux Foundation. All rights reserved.
  */
+#include <linux/cred.h>
+#include <linux/delay.h>
+#include <linux/kobject.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/netlink.h>
+#include <linux/oneplus/sm8150.h>
+#include <linux/pstore_ram.h>
 #include <linux/qrtr.h>
+#include <linux/soc/qcom/qmi.h>
+#include <linux/rcupdate.h>
+#include <linux/refcount.h>
+#include <linux/sock_diag.h>
+#include <linux/suspend.h>
+#include <linux/sysfs.h>
 #include <linux/termios.h>	/* For TIOCINQ/OUTQ */
 #include <linux/spinlock.h>
+#include <linux/unaligned.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
@@ -25,6 +38,8 @@
 		XA_LIMIT(QRTR_MIN_EPH_SOCKET, QRTR_MAX_EPH_SOCKET)
 
 #define QRTR_PORT_CTRL_LEGACY 0xffff
+
+#define AID_VENDOR_QRTR KGIDT_INIT(2906)
 
 /**
  * struct qrtr_hdr_v1 - (I|R)PCrouter packet header version 1
@@ -82,17 +97,93 @@ struct qrtr_cb {
 
 	u8 type;
 	u8 confirm_rx;
+	bool nonblock;
+	u32 cookie[2];
 };
 
 #define QRTR_HDR_MAX_SIZE max_t(size_t, sizeof(struct qrtr_hdr_v1), \
 					sizeof(struct qrtr_hdr_v2))
+
+enum qrtr_del_scope {
+	QRTR_DEL_LOCAL,
+	QRTR_DEL_NODE,
+	QRTR_DEL_ALL,
+};
 
 struct qrtr_sock {
 	/* WARNING: sk must be the first member */
 	struct sock sk;
 	struct sockaddr_qrtr us;
 	struct sockaddr_qrtr peer;
+	bool passive_ctrl;
+	enum qrtr_del_scope del_scope;
+	unsigned int del_node;
 };
+
+#define QRTR_WAKEUP_RING_SIZE	32
+
+struct qrtr_wakeup_event {
+	u64 ts_ns;
+	u32 src_node;
+	u32 src_port;
+	u32 dst_port;
+	u32 type;
+};
+
+static struct qrtr_wakeup_event qrtr_wakeup_ring[QRTR_WAKEUP_RING_SIZE];
+static atomic_t qrtr_wakeup_seq = ATOMIC_INIT(0);
+#ifdef CONFIG_SYSFS
+static bool qrtr_wakeup_sysfs_created;
+#endif
+
+static void qrtr_record_wakeup(const struct qrtr_cb *cb)
+{
+	struct qrtr_wakeup_event *ev;
+	unsigned int idx;
+
+	if (likely(pm_suspend_target_state == PM_SUSPEND_ON))
+		return;
+
+	idx = (unsigned int)atomic_fetch_inc_relaxed(&qrtr_wakeup_seq) &
+	      (QRTR_WAKEUP_RING_SIZE - 1);
+	ev = &qrtr_wakeup_ring[idx];
+	WRITE_ONCE(ev->ts_ns, ktime_get_boottime_ns());
+	WRITE_ONCE(ev->src_node, cb->src_node);
+	WRITE_ONCE(ev->src_port, cb->src_port);
+	WRITE_ONCE(ev->dst_port, cb->dst_port);
+	WRITE_ONCE(ev->type, cb->type);
+}
+
+#ifdef CONFIG_SYSFS
+static ssize_t qrtr_wakeup_stats_show(struct kobject *kobj,
+				      struct kobj_attribute *attr, char *buf)
+{
+	unsigned int total = (unsigned int)atomic_read(&qrtr_wakeup_seq);
+	unsigned int count = min_t(unsigned int, total, QRTR_WAKEUP_RING_SIZE);
+	unsigned int start = total - count;
+	unsigned int i;
+	int len = 0;
+
+	len += sysfs_emit_at(buf, len, "total_wakeups: %u\n", total);
+	for (i = 0; i < count; i++) {
+		unsigned int idx = (start + i) & (QRTR_WAKEUP_RING_SIZE - 1);
+		const struct qrtr_wakeup_event *ev = &qrtr_wakeup_ring[idx];
+
+		len += sysfs_emit_at(buf, len,
+				     "ts_ns=%llu src_node=%u src_port=%u dst_port=%u type=%u\n",
+				     READ_ONCE(ev->ts_ns),
+				     READ_ONCE(ev->src_node),
+				     READ_ONCE(ev->src_port),
+				     READ_ONCE(ev->dst_port),
+				     READ_ONCE(ev->type));
+	}
+
+	return len;
+}
+
+static struct kobj_attribute qrtr_wakeup_stats_attr =
+	__ATTR_RO(qrtr_wakeup_stats);
+#endif
 
 static inline struct qrtr_sock *qrtr_sk(struct sock *sk)
 {
@@ -110,6 +201,14 @@ static LIST_HEAD(qrtr_all_nodes);
 /* lock for qrtr_all_nodes and node reference */
 static DEFINE_MUTEX(qrtr_node_lock);
 
+static unsigned int boot_trace_service;
+module_param(boot_trace_service, uint, 0444);
+MODULE_PARM_DESC(boot_trace_service, "Record early QMI headers for this service in ramoops");
+
+static ushort boot_pause_request;
+module_param(boot_pause_request, ushort, 0444);
+MODULE_PARM_DESC(boot_pause_request, "Pause once before a traced QMI request for one second");
+
 /* local port allocation management */
 static DEFINE_XARRAY_ALLOC(qrtr_ports);
 
@@ -121,11 +220,13 @@ static DEFINE_XARRAY_ALLOC(qrtr_ports);
  * @nid: node id
  * @qrtr_tx_flow: xarray of qrtr_tx_flow, keyed by node << 32 | port
  * @qrtr_tx_lock: lock for qrtr_tx_flow inserts
+ * @trace_addr: last remote address announcing the selected boot service
  * @hello_sent: hello packet send successful
  * @hello_rcvd: remote has sent a hello packet
  * @rx_queue: receive queue
  * @item: list item for broadcast list
  * @say_hello: delayed work for sending hello packet
+ * @rcu: RCU head for deferred node freeing
  */
 struct qrtr_node {
 	struct mutex ep_lock;
@@ -136,24 +237,36 @@ struct qrtr_node {
 	struct xarray qrtr_tx_flow;
 	struct mutex qrtr_tx_lock; /* for qrtr_tx_flow */
 
+	atomic64_t trace_addr;
 	bool hello_sent;
 	bool hello_rcvd;
 
 	struct sk_buff_head rx_queue;
 	struct list_head item;
 	struct delayed_work say_hello;
+	struct rcu_head rcu;
 };
 
 /**
  * struct qrtr_tx_flow - tx flow control
  * @resume_tx: waiters for a resume tx from the remote
- * @pending: number of waiting senders
+ * @notify: Android datagrams to deliver on resume, lock protects flow state
+ * @pending: number of packets sent since the last resume
+ * @generation: changes when the remote port goes away
  * @tx_failed: indicates that a message with confirm_rx flag was lost
  */
 struct qrtr_tx_flow {
 	struct wait_queue_head resume_tx;
+	struct sk_buff_head notify;
 	int pending;
-	int tx_failed;
+	u32 generation;
+	bool tx_failed;
+};
+
+enum qrtr_tx_event {
+	QRTR_TX_RESUME,
+	QRTR_TX_RETRY,
+	QRTR_TX_CLOSE,
 };
 
 #define QRTR_TX_FLOW_HIGH	10
@@ -187,7 +300,7 @@ static void __qrtr_node_release(struct kref *kref)
 	 * multiple entries pointing to our released node, delete them all.
 	 */
 	radix_tree_for_each_slot(slot, &qrtr_nodes, &iter, 0) {
-		if (*slot == node)
+		if (rcu_access_pointer(*slot) == node)
 			radix_tree_iter_delete(&qrtr_nodes, &iter, slot);
 	}
 	spin_unlock_irqrestore(&qrtr_nodes_lock, flags);
@@ -200,18 +313,12 @@ static void __qrtr_node_release(struct kref *kref)
 	skb_queue_purge(&node->rx_queue);
 
 	/* Free tx flow counters */
-	xa_for_each(&node->qrtr_tx_flow, index, flow)
+	xa_for_each(&node->qrtr_tx_flow, index, flow) {
+		skb_queue_purge(&flow->notify);
 		kfree(flow);
+	}
 	xa_destroy(&node->qrtr_tx_flow);
-	kfree(node);
-}
-
-/* Increment reference to node. */
-static struct qrtr_node *qrtr_node_acquire(struct qrtr_node *node)
-{
-	if (node)
-		kref_get(&node->ref);
-	return node;
+	kfree_rcu(node, rcu);
 }
 
 /* Decrement reference to node and release as necessary. */
@@ -222,37 +329,84 @@ static void qrtr_node_release(struct qrtr_node *node)
 	kref_put_mutex(&node->ref, __qrtr_node_release, &qrtr_node_lock);
 }
 
-/**
- * qrtr_tx_resume() - reset flow control counter
- * @node:	qrtr_node that the QRTR_TYPE_RESUME_TX packet arrived on
- * @skb:	resume_tx packet
- */
-static void qrtr_tx_resume(struct qrtr_node *node, struct sk_buff *skb)
+static void qrtr_tx_update(struct qrtr_node *node, u32 dest_node, u32 dest_port,
+			   enum qrtr_tx_event event)
 {
-	struct qrtr_ctrl_pkt *pkt = (struct qrtr_ctrl_pkt *)skb->data;
-	u64 remote_node = le32_to_cpu(pkt->client.node);
-	u32 remote_port = le32_to_cpu(pkt->client.port);
-	struct qrtr_tx_flow *flow;
-	unsigned long key;
+	unsigned long key = (u64)dest_node << 32 | dest_port;
+	struct qrtr_tx_flow *flow = xa_load(&node->qrtr_tx_flow, key);
+	struct sk_buff_head notify;
+	struct sk_buff *skb;
+	unsigned long flags;
 
-	key = remote_node << 32 | remote_port;
+	if (!flow)
+		return;
 
-	flow = xa_load(&node->qrtr_tx_flow, key);
-	if (flow) {
-		spin_lock(&flow->resume_tx.lock);
+	__skb_queue_head_init(&notify);
+	spin_lock_irqsave(&flow->notify.lock, flags);
+	if (event == QRTR_TX_CLOSE)
+		flow->generation++;
+	if (event != QRTR_TX_RETRY)
 		flow->pending = 0;
-		spin_unlock(&flow->resume_tx.lock);
-		wake_up_interruptible_all(&flow->resume_tx);
+	flow->tx_failed = event == QRTR_TX_RETRY;
+	skb_queue_splice_init(&flow->notify, &notify);
+	spin_unlock_irqrestore(&flow->notify.lock, flags);
+	wake_up_interruptible_all(&flow->resume_tx);
+
+	if (event == QRTR_TX_CLOSE) {
+		__skb_queue_purge(&notify);
+		return;
 	}
 
-	consume_skb(skb);
+	while ((skb = __skb_dequeue(&notify))) {
+		struct qrtr_cb *cb = (void *)skb->cb;
+		struct qrtr_sock *ipc = qrtr_port_lookup(cb->dst_port);
+
+		if (!ipc || sock_diag_check_cookie(&ipc->sk, cb->cookie) ||
+		    sock_queue_rcv_skb(&ipc->sk, skb))
+			kfree_skb(skb);
+		if (ipc)
+			qrtr_port_put(ipc);
+	}
+}
+
+/* Android QMI retries on an empty datagram from the congested peer. */
+static int qrtr_tx_notify(struct qrtr_tx_flow *flow, struct sock *sk,
+			  const struct sockaddr_qrtr *to)
+{
+	u32 port = qrtr_sk(sk)->us.sq_port;
+	struct sk_buff *skb;
+	struct qrtr_cb *cb;
+
+	if (sk->sk_kern_sock || !oneplus_sm8150_machine())
+		return -EAGAIN;
+
+	/* Keep one notification per port without pinning a closed socket. */
+	skb_queue_walk(&flow->notify, skb) {
+		cb = (void *)skb->cb;
+		if (cb->dst_port == port) {
+			sock_diag_save_cookie(sk, cb->cookie);
+			return -EAGAIN;
+		}
+	}
+
+	skb = alloc_skb(0, GFP_ATOMIC);
+	if (!skb)
+		return -ENOMEM;
+
+	cb = (void *)skb->cb;
+	cb->src_node = to->sq_node;
+	cb->src_port = to->sq_port;
+	cb->dst_port = port;
+	sock_diag_save_cookie(sk, cb->cookie);
+	__skb_queue_tail(&flow->notify, skb);
+	return -EAGAIN;
 }
 
 /**
  * qrtr_tx_wait() - flow control for outgoing packets
  * @node:	qrtr_node that the packet is to be send to
- * @dest_node:	node id of the destination
- * @dest_port:	port number of the destination
+ * @to:		destination address
+ * @skb:	outgoing packet
  * @type:	type of message
  *
  * The flow control scheme is based around the low and high "watermarks". When
@@ -263,46 +417,57 @@ static void qrtr_tx_resume(struct qrtr_node *node, struct sk_buff *skb)
  *
  * Return: 1 if confirm_rx should be set, 0 otherwise or errno failure
  */
-static int qrtr_tx_wait(struct qrtr_node *node, int dest_node, int dest_port,
-			int type)
+static int qrtr_tx_wait(struct qrtr_node *node, const struct sockaddr_qrtr *to,
+			struct sk_buff *skb, int type)
 {
-	unsigned long key = (u64)dest_node << 32 | dest_port;
+	unsigned long key = (u64)to->sq_node << 32 | to->sq_port;
+	const struct qrtr_cb *cb = (void *)skb->cb;
 	struct qrtr_tx_flow *flow;
 	int confirm_rx = 0;
-	int ret;
+	u32 generation;
+	long timeout;
 
 	/* Never set confirm_rx on non-data packets */
 	if (type != QRTR_TYPE_DATA)
 		return 0;
 
-	mutex_lock(&node->qrtr_tx_lock);
 	flow = xa_load(&node->qrtr_tx_flow, key);
 	if (!flow) {
-		flow = kzalloc_obj(*flow);
-		if (flow) {
-			init_waitqueue_head(&flow->resume_tx);
-			if (xa_err(xa_store(&node->qrtr_tx_flow, key, flow,
-					    GFP_KERNEL))) {
-				kfree(flow);
-				flow = NULL;
+		mutex_lock(&node->qrtr_tx_lock);
+		flow = xa_load(&node->qrtr_tx_flow, key);
+		if (!flow) {
+			flow = kzalloc_obj(*flow);
+			if (flow) {
+				init_waitqueue_head(&flow->resume_tx);
+				skb_queue_head_init(&flow->notify);
+				if (xa_err(xa_store(&node->qrtr_tx_flow, key, flow,
+						    GFP_KERNEL))) {
+					kfree(flow);
+					flow = NULL;
+				}
 			}
 		}
+		mutex_unlock(&node->qrtr_tx_lock);
 	}
-	mutex_unlock(&node->qrtr_tx_lock);
 
 	/* Set confirm_rx if we where unable to find and allocate a flow */
 	if (!flow)
 		return 1;
 
-	spin_lock_irq(&flow->resume_tx.lock);
-	ret = wait_event_interruptible_locked_irq(flow->resume_tx,
-						  flow->pending < QRTR_TX_FLOW_HIGH ||
-						  flow->tx_failed ||
-						  !node->ep);
-	if (ret < 0) {
-		confirm_rx = ret;
-	} else if (!node->ep) {
+	timeout = sock_sndtimeo(skb->sk, cb->nonblock);
+	spin_lock_irq(&flow->notify.lock);
+	generation = flow->generation;
+	timeout = wait_event_interruptible_lock_irq_timeout(flow->resume_tx,
+							    flow->pending < QRTR_TX_FLOW_HIGH ||
+							    flow->generation != generation ||
+							    flow->tx_failed || !READ_ONCE(node->ep),
+							    flow->notify.lock, timeout);
+	if (timeout < 0) {
+		confirm_rx = timeout;
+	} else if (flow->generation != generation || !READ_ONCE(node->ep)) {
 		confirm_rx = -EPIPE;
+	} else if (!timeout) {
+		confirm_rx = qrtr_tx_notify(flow, skb->sk, to);
 	} else if (flow->tx_failed) {
 		flow->tx_failed = 0;
 		confirm_rx = 1;
@@ -310,36 +475,98 @@ static int qrtr_tx_wait(struct qrtr_node *node, int dest_node, int dest_port,
 		flow->pending++;
 		confirm_rx = flow->pending == QRTR_TX_FLOW_LOW;
 	}
-	spin_unlock_irq(&flow->resume_tx.lock);
+	spin_unlock_irq(&flow->notify.lock);
 
 	return confirm_rx;
 }
 
-/**
- * qrtr_tx_flow_failed() - flag that tx of confirm_rx flagged messages failed
- * @node:	qrtr_node that the packet is to be send to
- * @dest_node:	node id of the destination
- * @dest_port:	port number of the destination
- *
- * Signal that the transmission of a message with confirm_rx flag failed. The
- * flow's "pending" counter will keep incrementing towards QRTR_TX_FLOW_HIGH,
- * at which point transmission would stall forever waiting for the resume TX
- * message associated with the dropped confirm_rx message.
- * Work around this by marking the flow as having a failed transmission and
- * cause the next transmission attempt to be sent with the confirm_rx.
- */
-static void qrtr_tx_flow_failed(struct qrtr_node *node, int dest_node,
-				int dest_port)
+static u64 qrtr_trace_addr(u32 nid, u32 port)
 {
-	unsigned long key = (u64)dest_node << 32 | dest_port;
-	struct qrtr_tx_flow *flow;
+	return (u64)nid << 32 | port;
+}
 
-	flow = xa_load(&node->qrtr_tx_flow, key);
-	if (flow) {
-		spin_lock_irq(&flow->resume_tx.lock);
-		flow->tx_failed = 1;
-		spin_unlock_irq(&flow->resume_tx.lock);
+static void qrtr_pause_request(struct qrtr_node *node, const struct sk_buff *skb,
+			       const struct sockaddr_qrtr *addr)
+{
+	static atomic_t paused = ATOMIC_INIT(0);
+	struct qmi_header hdr;
+
+	if (!node || !addr->sq_port ||
+	    atomic64_read(&node->trace_addr) != qrtr_trace_addr(addr->sq_node, addr->sq_port))
+		return;
+	if (skb_copy_bits(skb, 0, &hdr, sizeof(hdr)) || hdr.type != QMI_REQUEST ||
+	    le16_to_cpu(hdr.msg_id) != boot_pause_request ||
+	    skb->len != sizeof(hdr) + le16_to_cpu(hdr.msg_len))
+		return;
+	if (atomic_xchg(&paused, 1))
+		return;
+
+	ramoops_boot_progress("QRTR pause id=%#x\n", boot_pause_request);
+	msleep(1000);
+	ramoops_boot_progress("QRTR resume id=%#x\n", boot_pause_request);
+}
+
+/* Only record the shape of the calibration report, never its values. */
+static void qrtr_trace_wlfw_cal(const struct sk_buff *skb, unsigned int len)
+{
+	u8 report[28];
+	unsigned int off = 0;
+	int count = -1;
+	bool xo = false;
+
+	if (len > sizeof(report) || skb_copy_bits(skb, sizeof(struct qmi_header), report, len))
+		return;
+	while (len - off >= 3) {
+		u8 type = report[off];
+		u16 size = get_unaligned_le16(report + off + 1);
+
+		off += 3;
+		if (size > len - off)
+			return;
+		if (type == 1 && size && size == 1 + 4 * report[off])
+			count = report[off];
+		if (type == 0x10 && size == 1)
+			xo = true;
+		if (type != 1 && type != 0x10)
+			ramoops_boot_progress("WLFW CAL_REPORT tag=%#x size=%u\n", type, size);
+		off += size;
 	}
+
+	if (off == len && count >= 0)
+		ramoops_boot_progress("WLFW CAL_REPORT count=%d xo_present=%u\n", count, xo);
+}
+
+static bool qrtr_trace_qmi(struct qrtr_node *node, const struct sk_buff *skb,
+			   u32 nid, u32 port, const char *direction)
+{
+	struct qmi_header hdr;
+	u8 status[7];
+
+	if (!port || atomic64_read(&node->trace_addr) != qrtr_trace_addr(nid, port))
+		return false;
+	if (skb_copy_bits(skb, 0, &hdr, sizeof(hdr)) ||
+	    skb->len != sizeof(hdr) + le16_to_cpu(hdr.msg_len))
+		return false;
+
+	if (boot_trace_service == 69 && hdr.type == QMI_REQUEST &&
+	    le16_to_cpu(hdr.msg_id) == 0x26)
+		qrtr_trace_wlfw_cal(skb, le16_to_cpu(hdr.msg_len));
+
+	/* A standalone QMI result TLV contains two little-endian words. */
+	if (hdr.type == QMI_RESPONSE && le16_to_cpu(hdr.msg_len) == sizeof(status) &&
+	    !skb_copy_bits(skb, sizeof(hdr), status, sizeof(status)) &&
+	    status[0] == 2 && get_unaligned_le16(status + 1) == 4) {
+		ramoops_boot_progress("QRTR %s txn=%u id=%#x result=%u error=%u\n", direction,
+				      le16_to_cpu(hdr.txn_id), le16_to_cpu(hdr.msg_id),
+				      get_unaligned_le16(status + 3),
+				      get_unaligned_le16(status + 5));
+		return true;
+	}
+
+	ramoops_boot_progress("QRTR %s type=%u txn=%u id=%#x len=%u\n", direction, hdr.type,
+			      le16_to_cpu(hdr.txn_id), le16_to_cpu(hdr.msg_id),
+			      le16_to_cpu(hdr.msg_len));
+	return true;
 }
 
 /* Pass an outgoing packet socket buffer to the endpoint driver. */
@@ -350,16 +577,22 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 	struct qrtr_hdr_v1 *hdr;
 	size_t len = skb->len;
 	int rc, confirm_rx;
+	bool trace = false;
 
-	mutex_lock(&node->ep_lock);
-	if (!node->hello_sent && type != QRTR_TYPE_HELLO) {
+	if (unlikely(!READ_ONCE(node->hello_sent) && type != QRTR_TYPE_HELLO)) {
+		mutex_lock(&node->ep_lock);
+		if (!node->hello_sent) {
+			mutex_unlock(&node->ep_lock);
+			kfree_skb(skb);
+			return -EAGAIN;
+		}
 		mutex_unlock(&node->ep_lock);
-		kfree_skb(skb);
-		return -EAGAIN;
 	}
-	mutex_unlock(&node->ep_lock);
 
-	confirm_rx = qrtr_tx_wait(node, to->sq_node, to->sq_port, type);
+	if (unlikely(boot_trace_service) && type == QRTR_TYPE_DATA)
+		trace = qrtr_trace_qmi(node, skb, to->sq_node, to->sq_port, "tx");
+
+	confirm_rx = qrtr_tx_wait(node, to, skb, type);
 	if (confirm_rx < 0) {
 		kfree_skb(skb);
 		return confirm_rx;
@@ -391,13 +624,16 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 		else
 			kfree_skb(skb);
 		if (!rc && type == QRTR_TYPE_HELLO)
-			node->hello_sent = true;
+			WRITE_ONCE(node->hello_sent, true);
 		mutex_unlock(&node->ep_lock);
 	}
+	if (trace)
+		ramoops_boot_progress("QRTR sent len=%zu rc=%d\n", len, rc);
+
 	/* Need to ensure that a subsequent message carries the otherwise lost
 	 * confirm_rx flag if we dropped this one */
 	if (rc && confirm_rx)
-		qrtr_tx_flow_failed(node, to->sq_node, to->sq_port);
+		qrtr_tx_update(node, to->sq_node, to->sq_port, QRTR_TX_RETRY);
 
 	if (rc == -EAGAIN && type == QRTR_TYPE_HELLO)
 		schedule_delayed_work(&node->say_hello, msecs_to_jiffies(100));
@@ -412,14 +648,12 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 static struct qrtr_node *qrtr_node_lookup(unsigned int nid)
 {
 	struct qrtr_node *node;
-	unsigned long flags;
 
-	mutex_lock(&qrtr_node_lock);
-	spin_lock_irqsave(&qrtr_nodes_lock, flags);
+	rcu_read_lock();
 	node = radix_tree_lookup(&qrtr_nodes, nid);
-	node = qrtr_node_acquire(node);
-	spin_unlock_irqrestore(&qrtr_nodes_lock, flags);
-	mutex_unlock(&qrtr_node_lock);
+	if (node && !kref_get_unless_zero(&node->ref))
+		node = NULL;
+	rcu_read_unlock();
 
 	return node;
 }
@@ -434,6 +668,9 @@ static void qrtr_node_assign(struct qrtr_node *node, unsigned int nid)
 	unsigned long flags;
 
 	if (nid == QRTR_EP_NID_AUTO)
+		return;
+
+	if (likely(READ_ONCE(node->nid) == nid))
 		return;
 
 	spin_lock_irqsave(&qrtr_nodes_lock, flags);
@@ -531,6 +768,8 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 	    cb->type != QRTR_TYPE_RESUME_TX)
 		goto err;
 
+	qrtr_record_wakeup(cb);
+
 	skb_put_data(skb, data + hdrlen, size);
 
 	qrtr_node_assign(node, cb->src_node);
@@ -541,15 +780,58 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 
 		pkt = data + hdrlen;
 		qrtr_node_assign(node, le32_to_cpu(pkt->server.node));
+		if (unlikely(boot_trace_service) &&
+		    le32_to_cpu(pkt->server.service) == boot_trace_service) {
+			u32 nid = le32_to_cpu(pkt->server.node);
+			u32 port = le32_to_cpu(pkt->server.port);
+
+			atomic64_set(&node->trace_addr, qrtr_trace_addr(nid, port));
+		}
+	} else if (unlikely(boot_trace_service) && cb->type == QRTR_TYPE_DATA) {
+		qrtr_trace_qmi(node, skb, cb->src_node, cb->src_port, "rx");
 	}
 
 	if (cb->type == QRTR_TYPE_HELLO) {
+		const struct qrtr_ctrl_pkt *pkt = (void *)skb->data;
+
 		/* Pairs with smp_load_acquire() in qrtr_hello_work() */
 		smp_store_release(&node->hello_rcvd, true);
+
+		/*
+		 * The name service cannot announce anything on this link
+		 * until our HELLO succeeds. Let the existing replay deliver
+		 * a direct peer's greeting once the transport is ready.
+		 * Keep bridged packets and RX confirmations on the normal path.
+		 */
+		if (!READ_ONCE(node->hello_sent) && !cb->confirm_rx &&
+		    cb->src_node == READ_ONCE(node->nid) && cb->src_port == QRTR_PORT_CTRL &&
+		    size >= sizeof(pkt->cmd) && pkt->cmd == cpu_to_le32(QRTR_TYPE_HELLO)) {
+			mod_delayed_work(system_percpu_wq, &node->say_hello, 0);
+			consume_skb(skb);
+			return 0;
+		}
+	}
+
+	if (cb->type == QRTR_TYPE_DEL_SERVER || cb->type == QRTR_TYPE_DEL_CLIENT) {
+		const struct qrtr_ctrl_pkt *pkt = (void *)skb->data;
+		bool server = cb->type == QRTR_TYPE_DEL_SERVER;
+		u32 nid, port;
+
+		if (size < (server ? sizeof(*pkt) : offsetofend(struct qrtr_ctrl_pkt, client)) ||
+		    pkt->cmd != cpu_to_le32(cb->type))
+			goto err;
+		nid = le32_to_cpu(server ? pkt->server.node : pkt->client.node);
+		port = le32_to_cpu(server ? pkt->server.port : pkt->client.port);
+		if (nid == cb->src_node)
+			qrtr_tx_update(node, nid, port, QRTR_TX_CLOSE);
 	}
 
 	if (cb->type == QRTR_TYPE_RESUME_TX) {
-		qrtr_tx_resume(node, skb);
+		const struct qrtr_ctrl_pkt *pkt = (void *)skb->data;
+
+		qrtr_tx_update(node, le32_to_cpu(pkt->client.node),
+			       le32_to_cpu(pkt->client.port), QRTR_TX_RESUME);
+		consume_skb(skb);
 	} else {
 		ipc = qrtr_port_lookup(cb->dst_port);
 		if (!ipc)
@@ -666,7 +948,7 @@ void qrtr_endpoint_hello(struct qrtr_endpoint *ep)
 	struct qrtr_node *node = ep->node;
 
 	mutex_lock(&node->ep_lock);
-	node->hello_sent = false;
+	WRITE_ONCE(node->hello_sent, false);
 	mutex_unlock(&node->ep_lock);
 
 	schedule_delayed_work(&node->say_hello, 0);
@@ -736,13 +1018,13 @@ void qrtr_endpoint_unregister(struct qrtr_endpoint *ep)
 	void __rcu **slot;
 
 	mutex_lock(&node->ep_lock);
-	node->ep = NULL;
+	WRITE_ONCE(node->ep, NULL);
 	mutex_unlock(&node->ep_lock);
 
 	/* Notify the local controller about the event */
 	spin_lock_irqsave(&qrtr_nodes_lock, flags);
 	radix_tree_for_each_slot(slot, &qrtr_nodes, &iter, 0) {
-		if (*slot != node)
+		if (rcu_access_pointer(*slot) != node)
 			continue;
 		src.sq_node = iter.index;
 		skb = qrtr_alloc_ctrl_packet(&pkt, GFP_ATOMIC);
@@ -764,6 +1046,13 @@ void qrtr_endpoint_unregister(struct qrtr_endpoint *ep)
 }
 EXPORT_SYMBOL_GPL(qrtr_endpoint_unregister);
 
+/* RCU keeps the socket storage alive while we try to pin the port. */
+static bool qrtr_port_try_get(struct qrtr_sock *ipc)
+{
+	return !sock_flag(&ipc->sk, SOCK_DEAD) &&
+	       refcount_inc_not_zero(&ipc->sk.sk_refcnt);
+}
+
 /* Lookup socket by port.
  *
  * Callers must release with qrtr_port_put()
@@ -777,8 +1066,8 @@ static struct qrtr_sock *qrtr_port_lookup(int port)
 
 	rcu_read_lock();
 	ipc = xa_load(&qrtr_ports, port);
-	if (ipc)
-		sock_hold(&ipc->sk);
+	if (ipc && !qrtr_port_try_get(ipc))
+		ipc = NULL;
 	rcu_read_unlock();
 
 	return ipc;
@@ -790,6 +1079,63 @@ static void qrtr_port_put(struct qrtr_sock *ipc)
 	sock_put(&ipc->sk);
 }
 
+/* The socket lock serializes sends, rebind and port removal. */
+static void qrtr_note_peer(struct qrtr_sock *ipc, struct qrtr_node *node,
+			   const struct sockaddr_qrtr *to, const struct sk_buff *skb)
+{
+	__le32 cmd;
+	unsigned int nid;
+
+	if (ipc->del_scope == QRTR_DEL_ALL)
+		return;
+
+	/* A local server announcement can be forwarded to every edge. */
+	if (to->sq_node == QRTR_NODE_BCAST ||
+	    (to->sq_port == QRTR_PORT_CTRL &&
+	     !skb_copy_bits(skb, 0, &cmd, sizeof(cmd)) &&
+	     le32_to_cpu(cmd) == QRTR_TYPE_NEW_SERVER)) {
+		ipc->del_scope = QRTR_DEL_ALL;
+		return;
+	}
+
+	if (!node)
+		return;
+
+	nid = READ_ONCE(node->nid);
+	if (ipc->del_scope == QRTR_DEL_LOCAL) {
+		ipc->del_node = nid;
+		ipc->del_scope = QRTR_DEL_NODE;
+	} else if (ipc->del_node != nid) {
+		ipc->del_scope = QRTR_DEL_ALL;
+	}
+}
+
+static void qrtr_send_del_client(struct qrtr_sock *ipc, struct sk_buff *skb,
+				 struct sockaddr_qrtr *to)
+{
+	struct qrtr_node *node;
+	struct sk_buff *copy;
+
+	if (ipc->del_scope == QRTR_DEL_ALL) {
+		qrtr_bcast_enqueue(NULL, skb, QRTR_TYPE_DEL_CLIENT, &ipc->us, to);
+		return;
+	}
+
+	if (ipc->del_scope == QRTR_DEL_NODE) {
+		node = qrtr_node_lookup(ipc->del_node);
+		if (node) {
+			copy = pskb_copy(skb, GFP_KERNEL);
+			if (copy) {
+				skb_set_owner_w(copy, &ipc->sk);
+				qrtr_node_enqueue(node, copy, QRTR_TYPE_DEL_CLIENT, &ipc->us, to);
+			}
+			qrtr_node_release(node);
+		}
+	}
+
+	qrtr_local_enqueue(NULL, skb, QRTR_TYPE_DEL_CLIENT, &ipc->us, to);
+}
+
 /* Remove port assignment. */
 static void qrtr_port_remove(struct qrtr_sock *ipc)
 {
@@ -797,6 +1143,9 @@ static void qrtr_port_remove(struct qrtr_sock *ipc)
 	struct sk_buff *skb;
 	int port = ipc->us.sq_port;
 	struct sockaddr_qrtr to;
+
+	if (ipc->passive_ctrl)
+		return;
 
 	to.sq_family = AF_QIPCRTR;
 	to.sq_node = QRTR_NODE_BCAST;
@@ -809,19 +1158,13 @@ static void qrtr_port_remove(struct qrtr_sock *ipc)
 		pkt->client.port = cpu_to_le32(ipc->us.sq_port);
 
 		skb_set_owner_w(skb, &ipc->sk);
-		qrtr_bcast_enqueue(NULL, skb, QRTR_TYPE_DEL_CLIENT, &ipc->us,
-				   &to);
+		qrtr_send_del_client(ipc, skb, &to);
 	}
 
 	if (port == QRTR_PORT_CTRL)
 		port = 0;
 
 	xa_erase(&qrtr_ports, port);
-
-	/* Ensure that if qrtr_port_lookup() did enter the RCU read section we
-	 * wait for it to up increment the refcount */
-	synchronize_rcu();
-
 	__sock_put(&ipc->sk);
 }
 
@@ -835,17 +1178,28 @@ static void qrtr_port_remove(struct qrtr_sock *ipc)
  *   <QRTR_MIN_EPH_SOCKET: Specified; requires CAP_NET_ADMIN
  *   >QRTR_MIN_EPH_SOCKET: Specified; available to all
  */
-static int qrtr_port_assign(struct qrtr_sock *ipc, int *port)
+static int qrtr_port_assign(struct qrtr_sock *ipc, int *port, bool *passive)
 {
 	int rc;
+
+	*passive = false;
 
 	if (!*port) {
 		rc = xa_alloc(&qrtr_ports, port, ipc, QRTR_EPH_PORT_RANGE,
 				GFP_KERNEL);
+	} else if (*port == QRTR_PORT_CTRL && in_egroup_p(AID_VENDOR_QRTR) &&
+		   xa_load(&qrtr_ports, 0)) {
+		*passive = true;
+		return 0;
 	} else if (*port < QRTR_MIN_EPH_SOCKET && !capable(CAP_NET_ADMIN)) {
 		rc = -EACCES;
 	} else if (*port == QRTR_PORT_CTRL) {
 		rc = xa_insert(&qrtr_ports, 0, ipc, GFP_KERNEL);
+		if (rc == -EBUSY) {
+			pr_info_once("qrtr: control port active, binding passive standby socket\n");
+			*passive = true;
+			return 0;
+		}
 	} else {
 		rc = xa_insert(&qrtr_ports, *port, ipc, GFP_KERNEL);
 	}
@@ -868,10 +1222,11 @@ static void qrtr_reset_ports(void)
 
 	rcu_read_lock();
 	xa_for_each_start(&qrtr_ports, index, ipc, 1) {
-		sock_hold(&ipc->sk);
+		if (!qrtr_port_try_get(ipc))
+			continue;
 		ipc->sk.sk_err = ENETRESET;
 		sk_error_report(&ipc->sk);
-		sock_put(&ipc->sk);
+		qrtr_port_put(ipc);
 	}
 	rcu_read_unlock();
 }
@@ -885,6 +1240,7 @@ static int __qrtr_bind(struct socket *sock,
 {
 	struct qrtr_sock *ipc = qrtr_sk(sock->sk);
 	struct sock *sk = sock->sk;
+	bool passive;
 	int port;
 	int rc;
 
@@ -893,7 +1249,7 @@ static int __qrtr_bind(struct socket *sock,
 		return 0;
 
 	port = addr->sq_port;
-	rc = qrtr_port_assign(ipc, &port);
+	rc = qrtr_port_assign(ipc, &port, &passive);
 	if (rc)
 		return rc;
 
@@ -901,11 +1257,14 @@ static int __qrtr_bind(struct socket *sock,
 	if (!zapped)
 		qrtr_port_remove(ipc);
 	ipc->us.sq_port = port;
+	ipc->passive_ctrl = passive;
+	ipc->del_scope = oneplus_sm8150_machine() && port != QRTR_PORT_CTRL ?
+			 QRTR_DEL_LOCAL : QRTR_DEL_ALL;
 
 	sock_reset_flag(sk, SOCK_ZAPPED);
 
 	/* Notify all open ports about the new controller */
-	if (port == QRTR_PORT_CTRL)
+	if (port == QRTR_PORT_CTRL && !passive)
 		qrtr_reset_ports();
 
 	return 0;
@@ -979,6 +1338,28 @@ static int qrtr_local_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 	return 0;
 }
 
+/*
+ * A reference pins both the node and its list entry. Take the next
+ * reference before dropping the cursor, so a sleeping transport never
+ * holds up endpoint registration or teardown on a different link.
+ */
+static struct qrtr_node *qrtr_bcast_next(struct qrtr_node *cursor)
+{
+	struct list_head *pos;
+	struct qrtr_node *next = NULL;
+
+	mutex_lock(&qrtr_node_lock);
+	pos = cursor ? cursor->item.next : qrtr_all_nodes.next;
+	if (pos != &qrtr_all_nodes) {
+		next = list_entry(pos, struct qrtr_node, item);
+		kref_get(&next->ref);
+	}
+	mutex_unlock(&qrtr_node_lock);
+	qrtr_node_release(cursor);
+
+	return next;
+}
+
 /* Queue packet for broadcast. */
 static int qrtr_bcast_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 			      int type, struct sockaddr_qrtr *from,
@@ -986,18 +1367,18 @@ static int qrtr_bcast_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 {
 	struct sk_buff *skbn;
 
-	mutex_lock(&qrtr_node_lock);
-	list_for_each_entry(node, &qrtr_all_nodes, item) {
+	for (node = qrtr_bcast_next(NULL); node; node = qrtr_bcast_next(node)) {
 		/* Skip nodes with no assigned node ID yet. */
 		if (READ_ONCE(node->nid) == QRTR_EP_NID_AUTO)
 			continue;
 		skbn = pskb_copy(skb, GFP_KERNEL);
-		if (!skbn)
+		if (!skbn) {
+			qrtr_node_release(node);
 			break;
+		}
 		skb_set_owner_w(skbn, skb->sk);
 		qrtr_node_enqueue(node, skbn, type, from, to);
 	}
-	mutex_unlock(&qrtr_node_lock);
 
 	qrtr_local_enqueue(NULL, skb, type, from, to);
 
@@ -1049,6 +1430,12 @@ static int qrtr_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 		return -ENOTCONN;
 	}
 
+	if (ipc->passive_ctrl) {
+		rc = len < 4 ? -EINVAL : (int)len;
+		release_sock(sk);
+		return rc;
+	}
+
 	node = NULL;
 	if (addr->sq_node == QRTR_NODE_BCAST) {
 		if (addr->sq_port != QRTR_PORT_CTRL &&
@@ -1095,7 +1482,12 @@ static int qrtr_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 		skb_copy_bits(skb, 0, &qrtr_type, 4);
 	}
 
+	((struct qrtr_cb *)skb->cb)->nonblock = msg->msg_flags & MSG_DONTWAIT;
 	type = le32_to_cpu(qrtr_type);
+	/* Keep the endpoint and its receive path available during the pause. */
+	if (unlikely(boot_pause_request && boot_trace_service) && type == QRTR_TYPE_DATA)
+		qrtr_pause_request(node, skb, addr);
+	qrtr_note_peer(ipc, node, addr, skb);
 	rc = enqueue_fn(node, skb, type, &ipc->us, addr);
 	if (rc >= 0)
 		rc = len;
@@ -1311,6 +1703,12 @@ static int qrtr_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
 	return rc;
 }
 
+static void qrtr_sock_destruct(struct sock *sk)
+{
+	/* A receiver holding a port reference can enqueue during close. */
+	skb_queue_purge(&sk->sk_receive_queue);
+}
+
 static int qrtr_release(struct socket *sock)
 {
 	struct sock *sk = sock->sk;
@@ -1390,6 +1788,8 @@ static int qrtr_create(struct net *net, struct socket *sock,
 	sock_set_flag(sk, SOCK_ZAPPED);
 
 	sock_init_data(sock, sk);
+	sock_set_flag(sk, SOCK_RCU_FREE);
+	sk->sk_destruct = qrtr_sock_destruct;
 	sock->ops = &qrtr_proto_ops;
 
 	ipc = qrtr_sk(sk);
@@ -1405,6 +1805,13 @@ static const struct net_proto_family qrtr_family = {
 	.family	= AF_QIPCRTR,
 	.create	= qrtr_create,
 };
+
+static void qrtr_unregister_family(void)
+{
+	sock_unregister(qrtr_family.family);
+	/* Drain the name service socket destructor before freeing the slab. */
+	rcu_barrier();
+}
 
 static int __init qrtr_proto_init(void)
 {
@@ -1422,10 +1829,15 @@ static int __init qrtr_proto_init(void)
 	if (rc)
 		goto err_sock;
 
+#ifdef CONFIG_SYSFS
+	if (!sysfs_create_file(kernel_kobj, &qrtr_wakeup_stats_attr.attr))
+		qrtr_wakeup_sysfs_created = true;
+#endif
+
 	return 0;
 
 err_sock:
-	sock_unregister(qrtr_family.family);
+	qrtr_unregister_family();
 err_proto:
 	proto_unregister(&qrtr_proto);
 	return rc;
@@ -1434,8 +1846,14 @@ postcore_initcall(qrtr_proto_init);
 
 static void __exit qrtr_proto_fini(void)
 {
+#ifdef CONFIG_SYSFS
+	if (qrtr_wakeup_sysfs_created) {
+		sysfs_remove_file(kernel_kobj, &qrtr_wakeup_stats_attr.attr);
+		qrtr_wakeup_sysfs_created = false;
+	}
+#endif
 	qrtr_ns_remove();
-	sock_unregister(qrtr_family.family);
+	qrtr_unregister_family();
 	proto_unregister(&qrtr_proto);
 }
 module_exit(qrtr_proto_fini);
