@@ -280,33 +280,6 @@ VL53L1_Error VL53L1_ipp_hist_ambient_dmax(VL53L1_DEV dev, u16 reflectance,
 				 output, ARRAY_SIZE(output));
 }
 
-VL53L1_Error VL53L1_ipp_xtalk_calibration_process_data(VL53L1_DEV dev,
-		VL53L1_xtalk_range_results_t *ranges, VL53L1_xtalk_histogram_data_t *shape,
-		VL53L1_xtalk_calibration_results_t *calibration)
-{
-	const struct stmvl53l1_ipp_arg input[] = { STMVL53L1_IPP_BLOB(ranges) };
-	const struct stmvl53l1_ipp_arg output[] = {
-		STMVL53L1_IPP_BLOB(shape), STMVL53L1_IPP_BLOB(calibration),
-	};
-
-	return stmvl53l1_ipp_call(STMVL53L1_IPP_XTALK, input, ARRAY_SIZE(input),
-				 output, ARRAY_SIZE(output));
-}
-
-VL53L1_Error VL53L1_ipp_generate_dual_reflectance_xtalk_samples(VL53L1_DEV dev,
-		VL53L1_xtalk_range_results_t *ranges, u16 distance, u8 reflectance,
-		VL53L1_histogram_bin_data_t *result)
-{
-	const struct stmvl53l1_ipp_arg input[] = {
-		STMVL53L1_IPP_BLOB(ranges), STMVL53L1_IPP_SCALAR(distance),
-		STMVL53L1_IPP_SCALAR(reflectance),
-	};
-	const struct stmvl53l1_ipp_arg output[] = { STMVL53L1_IPP_BLOB(result) };
-
-	return stmvl53l1_ipp_call(STMVL53L1_IPP_DUAL_REFLECTANCE, input, ARRAY_SIZE(input),
-				 output, ARRAY_SIZE(output));
-}
-
 int stmvl53l1_ipp_init(void)
 {
 	struct netlink_kernel_cfg cfg = {

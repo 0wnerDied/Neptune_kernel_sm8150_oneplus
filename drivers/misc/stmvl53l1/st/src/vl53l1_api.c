@@ -198,183 +198,6 @@ static int32_t BDTable[VL53L1_TUNING_MAX_TUNABLE_KEY] = {
 		TUNING_SIMPLE_OFFSET_CALIBRATION_REPEAT
 };
 
-
-
-static VL53L1_Error SingleTargetXTalkCalibration(VL53L1_DEV Dev)
-{
-	VL53L1_Error Status = VL53L1_ERROR_NONE;
-
-	uint32_t sum_ranging = 0;
-	uint32_t sum_spads = 0;
-	FixPoint1616_t sum_signalRate = 0;
-	FixPoint1616_t total_count = 0;
-	uint8_t xtalk_meas = 0;
-	uint8_t xtalk_measmax =
-		BDTable[VL53L1_TUNING_SINGLE_TARGET_XTALK_SAMPLE_NUMBER];
-	VL53L1_RangingMeasurementData_t RMData;
-	FixPoint1616_t xTalkStoredMeanSignalRate;
-	FixPoint1616_t xTalkStoredMeanRange;
-	FixPoint1616_t xTalkStoredMeanRtnSpads;
-	uint32_t xTalkStoredMeanRtnSpadsAsInt;
-	uint32_t xTalkCalDistanceAsInt;
-	FixPoint1616_t XTalkCompensationRateMegaCps;
-	uint32_t signalXTalkTotalPerSpad;
-	VL53L1_PresetModes PresetMode;
-	VL53L1_CalibrationData_t  CalibrationData;
-	VL53L1_CustomerNvmManaged_t *pC;
-
-
-	LOG_FUNCTION_START("");
-
-
-
-
-
-
-
-	PresetMode = VL53L1DevDataGet(Dev, CurrentParameters.PresetMode);
-
-	if ((PresetMode != VL53L1_PRESETMODE_AUTONOMOUS) &&
-		(PresetMode != VL53L1_PRESETMODE_LOWPOWER_AUTONOMOUS) &&
-		(PresetMode != VL53L1_PRESETMODE_LITE_RANGING)) {
-		Status = VL53L1_ERROR_MODE_NOT_SUPPORTED;
-		goto ENDFUNC;
-	}
-
-
-
-	Status = VL53L1_disable_xtalk_compensation(Dev);
-
-	if (Status != VL53L1_ERROR_NONE)
-		goto ENDFUNC;
-
-	Status = VL53L1_StartMeasurement(Dev);
-
-	if (Status != VL53L1_ERROR_NONE)
-		goto ENDFUNC;
-
-
-
-	VL53L1_WaitMeasurementDataReady(Dev);
-	VL53L1_GetRangingMeasurementData(Dev, &RMData);
-	VL53L1_ClearInterruptAndStartMeasurement(Dev);
-
-	sum_ranging = 0;
-	sum_spads = 0;
-	sum_signalRate = 0;
-	total_count = 0;
-	for (xtalk_meas = 0; xtalk_meas < xtalk_measmax; xtalk_meas++) {
-		VL53L1_WaitMeasurementDataReady(Dev);
-		VL53L1_GetRangingMeasurementData(Dev, &RMData);
-		VL53L1_ClearInterruptAndStartMeasurement(Dev);
-		if (RMData.RangeStatus == VL53L1_RANGESTATUS_RANGE_VALID) {
-			sum_ranging += RMData.RangeMilliMeter;
-			sum_signalRate += RMData.SignalRateRtnMegaCps;
-			sum_spads += RMData.EffectiveSpadRtnCount / 256;
-			total_count++;
-		}
-	}
-	Status = VL53L1_StopMeasurement(Dev);
-
-	if (total_count > 0) {
-
-
-		xTalkStoredMeanSignalRate = sum_signalRate / total_count;
-		xTalkStoredMeanRange = (FixPoint1616_t)(sum_ranging << 16);
-		xTalkStoredMeanRange /= total_count;
-		xTalkStoredMeanRtnSpads = (FixPoint1616_t)(sum_spads << 16);
-		xTalkStoredMeanRtnSpads /= total_count;
-
-
-
-
-
-
-
-
-
-
-
-
-
-		xTalkStoredMeanRtnSpadsAsInt = (xTalkStoredMeanRtnSpads +
-			0x8000) >> 16;
-
-
-
-
-
-
-		 xTalkCalDistanceAsInt = ((uint32_t)BDTable[
-			VL53L1_TUNING_SINGLE_TARGET_XTALK_TARGET_DISTANCE_MM]);
-		if (xTalkStoredMeanRtnSpadsAsInt == 0 ||
-		xTalkCalDistanceAsInt == 0 ||
-		xTalkStoredMeanRange >= (xTalkCalDistanceAsInt << 16)) {
-			XTalkCompensationRateMegaCps = 0;
-		} else {
-
-
-
-
-
-
-			signalXTalkTotalPerSpad = (xTalkStoredMeanSignalRate) /
-				xTalkStoredMeanRtnSpadsAsInt;
-
-
-
-
-
-
-
-			signalXTalkTotalPerSpad *= (((uint32_t)1 << 16) -
-				(xTalkStoredMeanRange / xTalkCalDistanceAsInt));
-
-
-
-			XTalkCompensationRateMegaCps = (signalXTalkTotalPerSpad
-				+ 0x8000) >> 16;
-		}
-
-
-		Status = VL53L1_GetCalibrationData(Dev, &CalibrationData);
-
-		if (Status != VL53L1_ERROR_NONE)
-			goto ENDFUNC;
-
-		pC = &CalibrationData.customer;
-
-		pC->algo__crosstalk_compensation_plane_offset_kcps =
-			(uint32_t)(1000 * ((XTalkCompensationRateMegaCps  +
-				((uint32_t)1<<6)) >> (16-9)));
-
-		Status = VL53L1_SetCalibrationData(Dev, &CalibrationData);
-
-		if (Status != VL53L1_ERROR_NONE)
-			goto ENDFUNC;
-
-		Status = VL53L1_enable_xtalk_compensation(Dev);
-
-	} else
-
-
-		Status = VL53L1_ERROR_XTALK_EXTRACTION_NO_SAMPLE_FAIL;
-
-ENDFUNC:
-	LOG_FUNCTION_END(Status);
-	return Status;
-
-}
-
-
-
-
-
-
-
-
-
-
 static VL53L1_Error CheckValidRectRoi(VL53L1_UserRoi_t ROI)
 {
 	VL53L1_Error Status = VL53L1_ERROR_NONE;
@@ -516,47 +339,6 @@ VL53L1_Error VL53L1_GetDeviceInfo(VL53L1_DEV Dev,
 	pVL53L1_DeviceInfo->Name[0] = 0;
 	pVL53L1_DeviceInfo->Type[0] = 0;
 #endif
-
-	LOG_FUNCTION_END(Status);
-	return Status;
-}
-
-
-VL53L1_Error VL53L1_GetRangeStatusString(uint8_t RangeStatus,
-	char *pRangeStatusString)
-{
-	VL53L1_Error Status = VL53L1_ERROR_NONE;
-
-	LOG_FUNCTION_START("");
-
-	Status = VL53L1_get_range_status_string(RangeStatus,
-		pRangeStatusString);
-
-	LOG_FUNCTION_END(Status);
-	return Status;
-}
-
-VL53L1_Error VL53L1_GetPalErrorString(VL53L1_Error PalErrorCode,
-	char *pPalErrorString)
-{
-	VL53L1_Error Status = VL53L1_ERROR_NONE;
-
-	LOG_FUNCTION_START("");
-
-	Status = VL53L1_get_pal_error_string(PalErrorCode, pPalErrorString);
-
-	LOG_FUNCTION_END(Status);
-	return Status;
-}
-
-VL53L1_Error VL53L1_GetPalStateString(VL53L1_State PalStateCode,
-	char *pPalStateString)
-{
-	VL53L1_Error Status = VL53L1_ERROR_NONE;
-
-	LOG_FUNCTION_START("");
-
-	Status = VL53L1_get_pal_state_string(PalStateCode, pPalStateString);
 
 	LOG_FUNCTION_END(Status);
 	return Status;
@@ -1387,20 +1169,6 @@ VL53L1_Error VL53L1_GetNumberOfLimitCheck(uint16_t *pNumberOfLimitCheck)
 	return Status;
 }
 
-VL53L1_Error VL53L1_GetLimitCheckInfo(uint16_t LimitCheckId,
-	char *pLimitCheckString)
-{
-	VL53L1_Error Status = VL53L1_ERROR_NONE;
-
-	LOG_FUNCTION_START("");
-
-	Status = VL53L1_get_limit_check_info(LimitCheckId,
-		pLimitCheckString);
-
-	LOG_FUNCTION_END(Status);
-	return Status;
-}
-
 VL53L1_Error VL53L1_GetLimitCheckStatus(VL53L1_DEV Dev, uint16_t LimitCheckId,
 	uint8_t *pLimitCheckStatus)
 {
@@ -1772,22 +1540,6 @@ VL53L1_Error VL53L1_GetNumberOfSequenceSteps(VL53L1_DEV Dev,
 	*pNumberOfSequenceSteps = VL53L1_SEQUENCESTEP_NUMBER_OF_ITEMS;
 
 	LOG_FUNCTION_END(Status);
-	return Status;
-}
-
-VL53L1_Error VL53L1_GetSequenceStepsInfo(VL53L1_SequenceStepId SequenceStepId,
-	char *pSequenceStepsString)
-{
-	VL53L1_Error Status = VL53L1_ERROR_NONE;
-
-	LOG_FUNCTION_START("");
-
-	Status = VL53L1_get_sequence_steps_info(
-			SequenceStepId,
-			pSequenceStepsString);
-
-	LOG_FUNCTION_END(Status);
-
 	return Status;
 }
 
@@ -2706,26 +2458,6 @@ VL53L1_Error VL53L1_GetMultiRangingData(VL53L1_DEV Dev,
 	return Status;
 }
 
-VL53L1_Error VL53L1_GetAdditionalData(VL53L1_DEV Dev,
-		VL53L1_AdditionalData_t *pAdditionalData)
-{
-	VL53L1_Error Status = VL53L1_ERROR_NONE;
-
-	LOG_FUNCTION_START("");
-
-	Status = VL53L1_get_additional_data(Dev, pAdditionalData);
-
-	LOG_FUNCTION_END(Status);
-	return Status;
-}
-
-
-
-
-
-
-
-
 VL53L1_Error VL53L1_SetTuningParameter(VL53L1_DEV Dev,
 		uint16_t TuningParameterId, int32_t TuningParameterValue)
 {
@@ -2771,93 +2503,6 @@ VL53L1_Error VL53L1_GetTuningParameter(VL53L1_DEV Dev,
 		else
 			Status = VL53L1_ERROR_INVALID_PARAMS;
 	}
-
-	LOG_FUNCTION_END(Status);
-	return Status;
-}
-
-
-VL53L1_Error VL53L1_PerformRefSpadManagement(VL53L1_DEV Dev)
-{
-#ifdef VL53L1_NOCALIB
-	VL53L1_Error Status = VL53L1_ERROR_NOT_SUPPORTED;
-
-	SUPPRESS_UNUSED_WARNING(Dev);
-
-	LOG_FUNCTION_START("");
-#else
-	VL53L1_Error Status = VL53L1_ERROR_NONE;
-	VL53L1_Error RawStatus;
-	uint8_t dcrbuffer[24];
-	uint8_t *commbuf;
-	uint8_t numloc[2] = {5, 3};
-	VL53L1_LLDriverData_t *pdev;
-	VL53L1_customer_nvm_managed_t *pc;
-	VL53L1_PresetModes PresetMode;
-
-	LOG_FUNCTION_START("");
-
-	pdev = VL53L1DevStructGetLLDriverHandle(Dev);
-	pc = &pdev->customer;
-
-	if (Status == VL53L1_ERROR_NONE) {
-		PresetMode = VL53L1DevDataGet(Dev,
-				CurrentParameters.PresetMode);
-		Status = VL53L1_run_ref_spad_char(Dev, &RawStatus);
-
-
-
-
-		if (Status == VL53L1_ERROR_NONE)
-			Status = VL53L1_SetPresetMode(Dev, PresetMode);
-	}
-
-	if (Status == VL53L1_WARNING_REF_SPAD_CHAR_RATE_TOO_HIGH) {
-
-
-
-
-		Status = VL53L1_read_nvm_raw_data(Dev,
-				(uint8_t)(0xA0 >> 2),
-				(uint8_t)(24 >> 2),
-				dcrbuffer);
-
-		if (Status == VL53L1_ERROR_NONE)
-			Status = VL53L1_WriteMulti(Dev,
-				VL53L1_REF_SPAD_MAN__NUM_REQUESTED_REF_SPADS,
-				numloc, 2);
-
-		if (Status == VL53L1_ERROR_NONE) {
-			pc->ref_spad_man__num_requested_ref_spads = numloc[0];
-			pc->ref_spad_man__ref_location = numloc[1];
-		}
-
-		if (Status == VL53L1_ERROR_NONE)
-			commbuf = &dcrbuffer[16];
-
-
-
-
-
-
-		if (Status == VL53L1_ERROR_NONE)
-			Status = VL53L1_WriteMulti(Dev,
-				VL53L1_GLOBAL_CONFIG__SPAD_ENABLES_REF_0,
-				commbuf, 6);
-
-		if (Status == VL53L1_ERROR_NONE) {
-			pc->global_config__spad_enables_ref_0 = commbuf[0];
-			pc->global_config__spad_enables_ref_1 = commbuf[1];
-			pc->global_config__spad_enables_ref_2 = commbuf[2];
-			pc->global_config__spad_enables_ref_3 = commbuf[3];
-			pc->global_config__spad_enables_ref_4 = commbuf[4];
-			pc->global_config__spad_enables_ref_5 = commbuf[5];
-		}
-
-
-	}
-
-#endif
 
 	LOG_FUNCTION_END(Status);
 	return Status;
@@ -2943,51 +2588,6 @@ VL53L1_Error VL53L1_GetXTalkCompensationEnable(VL53L1_DEV Dev,
 	return Status;
 }
 
-
-VL53L1_Error VL53L1_PerformXTalkCalibration(VL53L1_DEV Dev,
-		uint8_t CalibrationOption)
-{
-	VL53L1_Error Status = VL53L1_ERROR_NONE;
-	VL53L1_Error UnfilteredStatus;
-	int16_t CalDistanceMm;
-	VL53L1_xtalk_calibration_results_t xtalk;
-
-	LOG_FUNCTION_START("");
-
-	switch (CalibrationOption) {
-	case VL53L1_XTALKCALIBRATIONMODE_NO_TARGET:
-		Status = VL53L1_run_xtalk_extraction(Dev, &UnfilteredStatus);
-
-
-		if (Status == VL53L1_ERROR_XTALK_EXTRACTION_NO_SAMPLE_FAIL)
-			VL53L1_xtalk_cal_data_init(Dev);
-		break;
-	case VL53L1_XTALKCALIBRATIONMODE_SINGLE_TARGET:
-		Status = SingleTargetXTalkCalibration(Dev);
-		break;
-	case VL53L1_XTALKCALIBRATIONMODE_FULL_ROI:
-		CalDistanceMm = (int16_t)
-		BDTable[VL53L1_TUNING_XTALK_FULL_ROI_TARGET_DISTANCE_MM];
-		Status = VL53L1_run_hist_xtalk_extraction(Dev, CalDistanceMm,
-				&UnfilteredStatus);
-		break;
-	default:
-		Status = VL53L1_ERROR_INVALID_PARAMS;
-	}
-
-
-	if (Status == VL53L1_ERROR_NONE) {
-		Status = VL53L1_get_current_xtalk_settings(Dev, &xtalk);
-		Status = VL53L1_set_tuning_parm(Dev,
-			VL53L1_TUNINGPARM_DYNXTALK_NODETECT_XTALK_OFFSET_KCPS,
-			xtalk.algo__crosstalk_compensation_plane_offset_kcps);
-	}
-
-
-	LOG_FUNCTION_END(Status);
-	return Status;
-}
-
 VL53L1_Error VL53L1_SetOffsetCalibrationMode(VL53L1_DEV Dev,
 		VL53L1_OffsetCalibrationModes OffsetCalibrationMode)
 {
@@ -3042,70 +2642,6 @@ VL53L1_Error VL53L1_SetOffsetCorrectionMode(VL53L1_DEV Dev,
 		Status =  VL53L1_set_offset_correction_mode(Dev,
 				offset_cor_mode);
 
-	LOG_FUNCTION_END(Status);
-	return Status;
-}
-
-VL53L1_Error VL53L1_PerformOffsetCalibration(VL53L1_DEV Dev,
-	int32_t CalDistanceMilliMeter, FixPoint1616_t CalReflectancePercent)
-{
-	VL53L1_Error Status = VL53L1_ERROR_NONE;
-	VL53L1_Error UnfilteredStatus;
-	VL53L1_OffsetCalibrationMode   offset_cal_mode;
-	uint16_t CalReflectancePercent_int;
-
-
-	VL53L1_DevicePresetModes      device_preset_mode;
-	VL53L1_DeviceZonePreset       zone_preset;
-	VL53L1_zone_config_t         zone_cfg;
-
-	LOG_FUNCTION_START("");
-
-	CalReflectancePercent_int =
-			VL53L1_FIXPOINT1616TOFIXPOINT72(CalReflectancePercent);
-
-	if (Status == VL53L1_ERROR_NONE)
-		Status =  VL53L1_get_offset_calibration_mode(Dev,
-				&offset_cal_mode);
-
-	if (Status != VL53L1_ERROR_NONE) {
-		LOG_FUNCTION_END(Status);
-		return Status;
-	}
-
-
-	if ((offset_cal_mode ==
-		VL53L1_OFFSETCALIBRATIONMODE__MM1_MM2__STANDARD) ||
-		(offset_cal_mode ==
-		VL53L1_OFFSETCALIBRATIONMODE__MM1_MM2__STANDARD_PRE_RANGE_ONLY
-		)) {
-		if (Status == VL53L1_ERROR_NONE)
-			Status = VL53L1_run_offset_calibration(
-					Dev,
-					(int16_t)CalDistanceMilliMeter,
-					CalReflectancePercent_int,
-					&UnfilteredStatus);
-
-	} else if (offset_cal_mode ==
-			VL53L1_OFFSETCALIBRATIONMODE__PER_ZONE) {
-		device_preset_mode =
-			VL53L1_DEVICEPRESETMODE_HISTOGRAM_MULTIZONE_LONG_RANGE;
-		zone_preset = VL53L1_DEVICEZONEPRESET_CUSTOM;
-
-		Status = VL53L1_get_zone_config(Dev, &zone_cfg);
-		if (Status == VL53L1_ERROR_NONE)
-			Status = VL53L1_run_zone_calibration(
-					Dev,
-					device_preset_mode,
-					zone_preset,
-					&zone_cfg,
-					(int16_t)CalDistanceMilliMeter,
-					CalReflectancePercent_int,
-					&UnfilteredStatus);
-
-	} else {
-		Status = VL53L1_ERROR_INVALID_PARAMS;
-	}
 	LOG_FUNCTION_END(Status);
 	return Status;
 }

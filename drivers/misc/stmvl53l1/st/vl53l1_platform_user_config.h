@@ -102,7 +102,7 @@
 	 */
 
 
-#define VL53L1_MAX_USER_ZONES                169
+#define VL53L1_MAX_USER_ZONES                16
 	/*!< Max number of user Zones - maximal limitation from
 	 * FW stream divide - value of 254
 	 */
