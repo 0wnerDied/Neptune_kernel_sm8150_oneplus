@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RAW_OUT_DIR="${OUT_DIR:-out}"
+RAW_DIST_DIR="${DIST_DIR:-dist}"
+
+if [[ "${RAW_OUT_DIR}" == /* ]]; then
+    OUT_DIR="${RAW_OUT_DIR}"
+else
+    OUT_DIR="${ROOT_DIR}/${RAW_OUT_DIR}"
+fi
+
+if [[ "${RAW_DIST_DIR}" == /* ]]; then
+    DIST_DIR="${RAW_DIST_DIR}"
+else
+    DIST_DIR="${ROOT_DIR}/${RAW_DIST_DIR}"
+fi
+
+SKIP_BUILD=0
+for arg in "$@"; do
+    case "${arg}" in
+        skip|--skip-build)
+            SKIP_BUILD=1
+            ;;
+        -h|--help)
+            echo "Usage: $0 [skip|--skip-build]"
+            exit 0
+            ;;
+        *)
+            echo "error: unknown argument '${arg}'" >&2
+            exit 1
+            ;;
+    esac
+done
+
+START_TS="$(date +%s)"
+
+if [[ "${SKIP_BUILD}" -eq 0 ]]; then
+    OUT_DIR="${OUT_DIR}" "${ROOT_DIR}/build.sh"
+fi
+
+IMAGE_PATH="${OUT_DIR}/arch/arm64/boot/Image"
+IMAGE_GZ_PATH="${OUT_DIR}/arch/arm64/boot/Image.gz"
+DTB_PATH="${OUT_DIR}/arch/arm64/boot/dts/qcom/sm8150-oneplus-guacamole.dtb"
+AK3_SRC="${ROOT_DIR}/scripts/AnyKernel3"
+PAIR_SCRIPT="${ROOT_DIR}/scripts/make_guacamole_boot_pair.py"
+
+for req in "${IMAGE_PATH}" "${IMAGE_GZ_PATH}" "${DTB_PATH}" "${AK3_SRC}/anykernel.sh" "${PAIR_SCRIPT}"; do
+    if [[ ! -f "${req}" ]]; then
+        echo "error: missing required input ${req}" >&2
+        exit 1
+    fi
+done
+
+python3 - "${IMAGE_PATH}" "${IMAGE_GZ_PATH}" <<'PY'
+import gzip
+import struct
+import sys
+from pathlib import Path
+
+max_size = 0x03400000
+raw = Path(sys.argv[1]).read_bytes()
+gz_raw = gzip.decompress(Path(sys.argv[2]).read_bytes())
+
+if raw != gz_raw:
+    sys.exit("error: Image.gz payload does not match uncompressed Image")
+if len(raw) < 64 or raw[56:60] != b"ARMd":
+    sys.exit("error: invalid ARM64 Image header")
+
+(hdr_image_size,) = struct.unpack_from("<Q", raw, 16)
+if hdr_image_size == 0 or hdr_image_size >= max_size:
+    sys.exit(
+        f"error: ABL hdr.image_size guard tripped: "
+        f"0x{hdr_image_size:08x} >= 0x{max_size:08x}"
+    )
+
+print(
+    f"Verified Image.gz matches Image: "
+    f"hdr.image_size=0x{hdr_image_size:08x} < 0x{max_size:08x}"
+)
+PY
+
+VERSION_STR="$(tr -d '[:space:]' < "${ROOT_DIR}/version")"
+SHORT_SHA="$(git -C "${ROOT_DIR}" rev-parse --short=8 HEAD)"
+KNAME="${KNAME:-NeptuneKernel}"
+ZIPNAME="${KNAME}-${VERSION_STR}-${SHORT_SHA}.zip"
+DEFAULT_ZIP_OUT="${DIST_DIR}/${ZIPNAME}"
+ZIP_OUT="${ZIP_OUT:-${DEFAULT_ZIP_OUT}}"
+
+mkdir -p "${OUT_DIR}" "${DIST_DIR}"
+STAGE_DIR="$(mktemp -d "${OUT_DIR}/.ak3-stage.XXXXXX")"
+TMP_ZIP="${STAGE_DIR}.zip"
+cleanup() {
+    rm -rf -- "${STAGE_DIR}" "${TMP_ZIP}"
+}
+trap cleanup EXIT
+
+cp -a "${AK3_SRC}/." "${STAGE_DIR}/"
+cp -f "${IMAGE_GZ_PATH}" "${STAGE_DIR}/Image.gz"
+cp -f "${DTB_PATH}" "${STAGE_DIR}/dtb"
+cp -f "${ROOT_DIR}/version" "${STAGE_DIR}/version"
+
+AK3_DTBO_CMD=(
+    python3 "${PAIR_SCRIPT}"
+    --dtbo-only
+    --dtb "${DTB_PATH}"
+    --out-dir "${STAGE_DIR}"
+)
+if [[ -n "${STOCK_DTBO:-}" ]]; then
+    AK3_DTBO_CMD+=(--stock-dtbo "${STOCK_DTBO}")
+fi
+if [[ -n "${UFDT_APPLY:-}" ]]; then
+    AK3_DTBO_CMD+=(--ufdt-apply "${UFDT_APPLY}")
+fi
+"${AK3_DTBO_CMD[@]}"
+
+mkdir -p "$(dirname "${ZIP_OUT}")"
+if [[ "${ZIP_OUT}" == "${DEFAULT_ZIP_OUT}" ]]; then
+    rm -f -- "${DIST_DIR}/${KNAME}-${VERSION_STR}-"*.zip
+fi
+rm -f -- "${TMP_ZIP}" "${ZIP_OUT}"
+
+(
+    cd "${STAGE_DIR}"
+    if command -v zip >/dev/null 2>&1; then
+        zip -r9q "${TMP_ZIP}" . -x Image.gz
+        zip -0q "${TMP_ZIP}" Image.gz
+    elif command -v 7z >/dev/null 2>&1; then
+        7z a -tzip -mx=9 "${TMP_ZIP}" . -x!Image.gz >/dev/null
+        7z a -tzip -mx=0 "${TMP_ZIP}" Image.gz >/dev/null
+    else
+        echo "error: neither zip nor 7z is installed" >&2
+        exit 1
+    fi
+)
+
+if command -v zipalign >/dev/null 2>&1; then
+    zipalign -f 4 "${TMP_ZIP}" "${ZIP_OUT}"
+    rm -f -- "${TMP_ZIP}"
+else
+    mv -f "${TMP_ZIP}" "${ZIP_OUT}"
+fi
+
+cp -f "${IMAGE_PATH}" "${DIST_DIR}/Image"
+cp -f "${IMAGE_GZ_PATH}" "${DIST_DIR}/Image.gz"
+cp -f "${DTB_PATH}" "${DIST_DIR}/sm8150-oneplus-guacamole.dtb"
+
+if [[ -n "${STOCK_BOOT:-}" ]]; then
+    PAIR_CMD=(
+        python3 "${PAIR_SCRIPT}"
+        --stock-boot "${STOCK_BOOT}"
+        --image "${IMAGE_PATH}"
+        --image-gz "${IMAGE_GZ_PATH}"
+        --dtb "${DTB_PATH}"
+        --out-dir "${DIST_DIR}"
+    )
+    if [[ -n "${STOCK_DTBO:-}" ]]; then
+        PAIR_CMD+=(--stock-dtbo "${STOCK_DTBO}")
+    fi
+    if [[ -n "${SYSTEM_IMAGE:-}" ]]; then
+        PAIR_CMD+=(--system-image "${SYSTEM_IMAGE}")
+    fi
+    if [[ -n "${PLAT_SEPOLICY_CIL:-}" ]]; then
+        PAIR_CMD+=(--plat-sepolicy-cil "${PLAT_SEPOLICY_CIL}")
+    fi
+    if [[ -n "${UFDT_APPLY:-}" ]]; then
+        PAIR_CMD+=(--ufdt-apply "${UFDT_APPLY}")
+    fi
+    if [[ -n "${AVBTOOL:-}" ]]; then
+        PAIR_CMD+=(--avbtool "${AVBTOOL}")
+    fi
+    "${PAIR_CMD[@]}"
+else
+    DIST_DTBO_CMD=(
+        python3 "${PAIR_SCRIPT}"
+        --dtbo-only
+        --dtb "${DTB_PATH}"
+        --out-dir "${DIST_DIR}"
+    )
+    if [[ -n "${STOCK_DTBO:-}" ]]; then
+        DIST_DTBO_CMD+=(--stock-dtbo "${STOCK_DTBO}")
+    fi
+    if [[ -n "${UFDT_APPLY:-}" ]]; then
+        DIST_DTBO_CMD+=(--ufdt-apply "${UFDT_APPLY}")
+    fi
+    if [[ -n "${AVBTOOL:-}" ]]; then
+        DIST_DTBO_CMD+=(--avbtool "${AVBTOOL}")
+    fi
+    "${DIST_DTBO_CMD[@]}"
+fi
+
+(
+    cd "${DIST_DIR}"
+    rm -f SHA256SUMS
+    sha256sum -- * > SHA256SUMS
+)
+
+END_TS="$(date +%s)"
+ELAPSED="$((END_TS - START_TS))"
+
+echo "Release artifacts assembled in ${ELAPSED}s under ${DIST_DIR}:"
+ls -lh "${DIST_DIR}"
