@@ -1,40 +1,49 @@
-/* Copyright (c) 2017-2020, The Linux Foundation. All rights reserved.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 and
- * only version 2 as published by the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Copyright (c) 2017-2020, The Linux Foundation. All rights reserved.
  */
 
 #ifndef __ICNSS_PRIVATE_H__
 #define __ICNSS_PRIVATE_H__
 
+#include <linux/atomic.h>
+#include <linux/completion.h>
 #include <linux/kobject.h>
+#include <linux/kref.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
+#include <linux/notifier.h>
+#include <linux/soc/qcom/qmi.h>
+#include <linux/spinlock.h>
+#include <linux/types.h>
+#include <linux/workqueue.h>
+#include <soc/qcom/icnss.h>
+
 #include "icnss_dump.h"
 #include "icnss_msa.h"
 #include "icnss_pdr.h"
 #include "icnss_smmu.h"
 #include "icnss_wake.h"
 
-#define icnss_pr_err	pr_err
-#define icnss_pr_warn	pr_warn
-#define icnss_pr_info	pr_info
-#define icnss_pr_dbg	pr_debug
-#define icnss_pr_vdbg	pr_debug
+struct clk;
+struct platform_device;
+struct regulator;
 
-#define ICNSS_ASSERT(_condition) do {					\
-		if (IS_ENABLED(CONFIG_ICNSS_DEBUG) && !(_condition)) {	\
-			icnss_pr_err("ASSERT at line %d\n", __LINE__);	\
-			BUG();						\
-		}							\
-	} while (0)
+#define ICNSS_VREG_COUNT		5
+#define ICNSS_CLK_COUNT			1
 
-#define icnss_fatal_err(_fmt, ...)					\
-	icnss_pr_err("fatal: "_fmt, ##__VA_ARGS__)
+#define ICNSS_EVENT_SYNC		BIT(0)
+#define ICNSS_EVENT_UNINTERRUPTIBLE	BIT(1)
+#define ICNSS_EVENT_SYNC_UNINTERRUPTIBLE \
+	(ICNSS_EVENT_SYNC | ICNSS_EVENT_UNINTERRUPTIBLE)
+
+#define WLFW_MAX_TIMESTAMP_LEN		32
+#define WLFW_MAX_NUM_MEMORY_REGIONS	2
+#define WLFW_MAX_DATA_SIZE		6144
+#define WLFW_MAX_STR_LEN		16
+#define WLFW_MAX_NUM_CE			12
+#define WLFW_MAX_NUM_SVC		24
+#define WLFW_MAX_NUM_SHADOW_REG		24
 
 enum icnss_debug_quirks {
 	HW_ALWAYS_ON,
@@ -73,13 +82,20 @@ struct icnss_event_pd_service_down_data {
 	bool fw_rejuvenate;
 };
 
+union icnss_event_data {
+	struct icnss_event_server_arrive_data server_arrive;
+	struct icnss_event_pd_service_down_data pd_down;
+	void *ptr;
+};
+
 struct icnss_driver_event {
 	struct list_head list;
+	struct kref refcount;
+	struct completion complete;
 	enum icnss_driver_event_type type;
 	bool sync;
-	struct completion complete;
 	int ret;
-	void *data;
+	union icnss_event_data data;
 };
 
 enum icnss_driver_state {
@@ -87,7 +103,6 @@ enum icnss_driver_state {
 	ICNSS_POWER_ON,
 	ICNSS_FW_READY,
 	ICNSS_DRIVER_PROBED,
-	ICNSS_FW_TEST_MODE,
 	ICNSS_PM_SUSPEND,
 	ICNSS_PM_SUSPEND_NOIRQ,
 	ICNSS_SSR_REGISTERED,
@@ -132,97 +147,22 @@ struct icnss_clk_info {
 	bool required;
 };
 
-struct icnss_stats {
-	struct {
-		uint32_t posted;
-		uint32_t processed;
-	} events[ICNSS_DRIVER_EVENT_MAX];
-
-	struct {
-		uint32_t request;
-		uint32_t free;
-		uint32_t enable;
-		uint32_t disable;
-	} ce_irqs[ICNSS_MAX_IRQ_REGISTRATIONS];
-
-	struct {
-		uint32_t pdr_fw_crash;
-		uint32_t pdr_host_error;
-		uint32_t root_pd_crash;
-		uint32_t root_pd_shutdown;
-	} recovery;
-
-	uint32_t pm_suspend;
-	uint32_t pm_suspend_err;
-	uint32_t pm_resume;
-	uint32_t pm_resume_err;
-	uint32_t pm_suspend_noirq;
-	uint32_t pm_suspend_noirq_err;
-	uint32_t pm_resume_noirq;
-	uint32_t pm_resume_noirq_err;
-	uint32_t pm_stay_awake;
-	uint32_t pm_relax;
-
-	uint32_t ind_register_req;
-	uint32_t ind_register_resp;
-	uint32_t ind_register_err;
-	uint32_t msa_info_req;
-	uint32_t msa_info_resp;
-	uint32_t msa_info_err;
-	uint32_t msa_ready_req;
-	uint32_t msa_ready_resp;
-	uint32_t msa_ready_err;
-	uint32_t msa_ready_ind;
-	uint32_t cap_req;
-	uint32_t cap_resp;
-	uint32_t cap_err;
-	uint32_t pin_connect_result;
-	uint32_t cfg_req;
-	uint32_t cfg_resp;
-	uint32_t cfg_req_err;
-	uint32_t mode_req;
-	uint32_t mode_resp;
-	uint32_t mode_req_err;
-	uint32_t ini_req;
-	uint32_t ini_resp;
-	uint32_t ini_req_err;
-	u32 rejuvenate_ind;
-	uint32_t rejuvenate_ack_req;
-	uint32_t rejuvenate_ack_resp;
-	uint32_t rejuvenate_ack_err;
-};
-
-#define WLFW_MAX_TIMESTAMP_LEN 32
-#define WLFW_MAX_BUILD_ID_LEN 128
-#define WLFW_MAX_NUM_MEMORY_REGIONS 2
-#define WLFW_FUNCTION_NAME_LEN 129
-#define WLFW_MAX_DATA_SIZE 6144
-#define WLFW_MAX_STR_LEN 16
-#define WLFW_MAX_NUM_CE 12
-#define WLFW_MAX_NUM_SVC 24
-#define WLFW_MAX_NUM_SHADOW_REG 24
-
 struct wlfw_rf_chip_info {
-	uint32_t chip_id;
-	uint32_t chip_family;
-};
-
-struct wlfw_rf_board_info {
-	uint32_t board_id;
+	u32 chip_id;
+	u32 chip_family;
 };
 
 struct wlfw_fw_version_info {
-	uint32_t fw_version;
+	u32 fw_version;
 	char fw_build_timestamp[WLFW_MAX_TIMESTAMP_LEN + 1];
 };
 
 struct icnss_priv {
-	uint32_t magic;
 	struct platform_device *pdev;
 	struct icnss_driver_ops *ops;
 	struct ce_irq_list ce_irq_list[ICNSS_MAX_IRQ_REGISTRATIONS];
-	struct icnss_vreg_info *vreg_info;
-	struct icnss_clk_info *clk_info;
+	struct icnss_vreg_info vregs[ICNSS_VREG_COUNT];
+	struct icnss_clk_info clks[ICNSS_CLK_COUNT];
 	u32 ce_irqs[ICNSS_MAX_IRQ_REGISTRATIONS];
 	phys_addr_t mem_base_pa;
 	void __iomem *mem_base_va;
@@ -231,56 +171,37 @@ struct icnss_priv {
 	struct list_head event_list;
 	spinlock_t event_lock;
 	struct work_struct event_work;
-	struct work_struct fw_recv_msg_work;
 	struct workqueue_struct *event_wq;
 	phys_addr_t msa_pa;
-	uint32_t msa_mem_size;
+	u32 msa_mem_size;
 	void *msa_va;
 	unsigned long state;
 	struct wlfw_rf_chip_info chip_info;
-	uint32_t board_id;
-	uint32_t soc_id;
+	u32 board_id;
+	u32 soc_id;
 	struct wlfw_fw_version_info fw_version_info;
-	char fw_build_id[WLFW_MAX_BUILD_ID_LEN + 1];
-	u32 pwr_pin_result;
-	u32 phy_io_pin_result;
-	u32 rf_pin_result;
-	uint32_t nr_mem_region;
-	struct icnss_mem_region_info
-		mem_region[WLFW_MAX_NUM_MEMORY_REGIONS];
-	struct dentry *root_dentry;
-	spinlock_t on_off_lock;
-	struct icnss_stats stats;
+	u32 nr_mem_region;
+	struct icnss_mem_region_info mem_region[WLFW_MAX_NUM_MEMORY_REGIONS];
+	struct mutex on_off_lock;
 	struct icnss_pdr pdr;
 	void *modem_notify_handler;
 	struct notifier_block modem_ssr_nb;
-	uint32_t diag_reg_read_addr;
-	uint32_t diag_reg_read_mem_type;
-	uint32_t diag_reg_read_len;
-	uint8_t *diag_reg_read_buf;
 	struct icnss_wake wake;
 	struct icnss_dump *msa0_dump;
-	bool force_err_fatal;
-	bool allow_recursive_recovery;
 	bool early_crash_ind;
-	u8 cause_for_rejuvenation;
-	u8 requesting_sub_system;
-	u16 line_number;
-	struct mutex dev_lock;
 	bool is_hyp_disabled;
-	uint32_t fw_error_fatal_irq;
-	uint32_t fw_early_crash_irq;
+	u32 fw_error_fatal_irq;
+	u32 fw_early_crash_irq;
 	struct completion unblock_shutdown;
-	char function_name[WLFW_FUNCTION_NAME_LEN + 1];
 	struct kobject *icnss_kobject;
 	atomic_t is_shutdown;
 	bool is_ssr;
 };
 
 int icnss_call_driver_uevent(struct icnss_priv *priv,
-				    enum icnss_uevent uevent, void *data);
+			     enum icnss_uevent uevent, void *data);
 int icnss_driver_event_post(struct icnss_priv *priv,
 			    enum icnss_driver_event_type type,
-			    u32 flags, void *data);
-#endif
+			    u32 flags, const union icnss_event_data *data);
 
+#endif /* __ICNSS_PRIVATE_H__ */
