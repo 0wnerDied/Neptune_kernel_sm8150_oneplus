@@ -30,8 +30,7 @@
 #define CAM_MEM_FD_MAX		GENMASK(15, 0)
 
 #define CAM_MEM_KNOWN_FLAGS	GENMASK(12, 0)
-#define CAM_MEM_UNSUPPORTED	(CAM_MEM_FLAG_PROTECTED_MODE | \
-				 CAM_MEM_FLAG_CDSP_OUTPUT)
+#define CAM_MEM_UNSUPPORTED	CAM_MEM_FLAG_PROTECTED_MODE
 
 struct cam_crm_attachment {
 	struct dma_buf_attachment *attach;

@@ -163,6 +163,7 @@ struct camss_camx_ife {
 	struct clk *csid_vote;
 	enum camx_ife_state state;
 	bool flush_halt;
+	bool is_lite;
 	u8 hw_index;
 	s32 session;
 	s32 device;
@@ -210,8 +211,9 @@ struct camss_camx {
 	struct video_device *ife_node;
 	struct camss_camx_cpas cpas;
 	struct cam_isp_query_cap_cmd ife_caps;
-	struct camss_camx_ife ifes[CAMX_FULL_IFES];
+	struct camss_camx_ife ifes[CAM_ISP_HW_MAX];
 	unsigned int num_ifes;
+	unsigned int num_full_ifes;
 	struct camss_camx_icp icp;
 	struct camss_camx_jpeg jpeg;
 	struct camss_camx_fd fd;

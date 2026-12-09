@@ -92,6 +92,7 @@ struct cam_cpas_query_cap {
 };
 
 #define CAM_ISP_HW_IFE			3
+#define CAM_ISP_HW_IFE_LITE		4
 #define CAM_ISP_HW_MAX			5
 
 struct cam_iommu_handle {
