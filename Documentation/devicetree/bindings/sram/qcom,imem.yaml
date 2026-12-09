@@ -122,8 +122,17 @@ allOf:
             # part of lookahead group to work, instead of trailing outside of ().
             "^mode-(?!(bootloader$|normal$|recovery$))": false
     else:
-      properties:
-        reboot-mode: false
+      if:
+        properties:
+          compatible:
+            contains:
+              const: qcom,sm8150-imem
+      then:
+        properties:
+          reboot-mode: true
+      else:
+        properties:
+          reboot-mode: false
 
 additionalProperties: false
 
