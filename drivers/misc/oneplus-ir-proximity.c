@@ -22,6 +22,7 @@ struct oneplus_ir {
 	struct regulator *vdd;
 	struct mutex lock; /* Serialize regulator votes and state reads. */
 	bool enabled;
+	unsigned int shut_down_state2;
 };
 
 static int oneplus_ir_set_power(struct oneplus_ir *ir, bool enable)
@@ -71,8 +72,36 @@ static ssize_t infrared_power_enable_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(infrared_power_enable);
 
+static ssize_t infrared_shut_down_state2_show(struct device *dev,
+					      struct device_attribute *attr, char *buf)
+{
+	struct oneplus_ir *ir = dev_get_drvdata(dev);
+
+	guard(mutex)(&ir->lock);
+	return sysfs_emit(buf, "%u\n", ir->shut_down_state2);
+}
+
+static ssize_t infrared_shut_down_state2_store(struct device *dev,
+					       struct device_attribute *attr,
+					       const char *buf, size_t count)
+{
+	struct oneplus_ir *ir = dev_get_drvdata(dev);
+	unsigned int state;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &state);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&ir->lock);
+	ir->shut_down_state2 = state;
+	return count;
+}
+static DEVICE_ATTR_RW(infrared_shut_down_state2);
+
 static struct attribute *oneplus_ir_attrs[] = {
 	&dev_attr_infrared_power_enable.attr,
+	&dev_attr_infrared_shut_down_state2.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(oneplus_ir);
@@ -98,6 +127,7 @@ static int oneplus_ir_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	ir->dev = dev;
+	ir->shut_down_state2 = 1;
 	ret = devm_mutex_init(dev, &ir->lock);
 	if (ret)
 		return ret;
