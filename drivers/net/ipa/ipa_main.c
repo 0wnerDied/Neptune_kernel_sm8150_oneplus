@@ -5,6 +5,7 @@
  */
 
 #include <linux/bug.h>
+#include <linux/cleanup.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -605,6 +606,7 @@ static void ipa_deconfig(struct ipa *ipa)
 
 static int ipa_firmware_load(struct device *dev)
 {
+	char *fallback __free(kfree) = NULL;
 	const struct firmware *fw;
 	struct resource res;
 	phys_addr_t phys;
@@ -629,6 +631,24 @@ static int ipa_firmware_load(struct device *dev)
 	}
 
 	ret = request_firmware(&fw, path, dev);
+	if (ret == -ENOENT) {
+		size_t len = strlen(path);
+
+		if (len > 4 && !strcmp(path + len - 4, ".elf")) {
+			fallback = kasprintf(GFP_KERNEL, "%.*s.mdt",
+					     (int)(len - 4), path);
+			if (fallback) {
+				ret = request_firmware(&fw, fallback, dev);
+				if (!ret)
+					path = fallback;
+			}
+		}
+		if (ret == -ENOENT && strcmp(path, IPA_FW_PATH_DEFAULT)) {
+			ret = request_firmware(&fw, IPA_FW_PATH_DEFAULT, dev);
+			if (!ret)
+				path = IPA_FW_PATH_DEFAULT;
+		}
+	}
 	if (ret) {
 		dev_err(dev, "error %d requesting \"%s\"\n", ret, path);
 		return ret;

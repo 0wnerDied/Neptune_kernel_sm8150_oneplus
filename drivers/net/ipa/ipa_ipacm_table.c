@@ -1307,6 +1307,30 @@ static void ipa_ipacm_set_reset(struct ipa *ipa, struct ipa_ipacm_table_set *set
 	}
 }
 
+int ipa_ipacm_table_cleanup(struct ipa *ipa)
+{
+	unsigned int family;
+	int ret;
+
+	if (!ipa->ipacm_tables)
+		return 0;
+	if (ipa->ipacm_tables->faulted)
+		return -EIO;
+
+	for (family = 0; family < IPA_IPACM_FAMILY_COUNT; family++) {
+		ipa_ipacm_set_reset(ipa, &ipa->ipacm_tables->route[family]);
+		ipa_ipacm_set_reset(ipa, &ipa->ipacm_tables->filter[family]);
+	}
+
+	ret = ipa_ipacm_publish(ipa, true,
+				BIT(IPA_IPACM_IPV4) | BIT(IPA_IPACM_IPV6));
+	if (ret)
+		return ret;
+
+	return ipa_ipacm_publish(ipa, false,
+				 BIT(IPA_IPACM_IPV4) | BIT(IPA_IPACM_IPV6));
+}
+
 long ipa_ipacm_table_ioctl(struct ipa *ipa, unsigned int cmd, unsigned long arg,
 			   void __user *argp, unsigned int ptr_size)
 {

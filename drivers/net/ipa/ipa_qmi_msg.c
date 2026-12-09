@@ -739,13 +739,20 @@ const struct qmi_elem_info ipa_init_modem_driver_rsp_ei[] = {
 	IPA_QMI_FIELD(QMI_UNSIGNED_2_BYTE, _struct, _member, _tlv, NULL)
 #define IPA_QMI_U32(_struct, _member, _tlv) \
 	IPA_QMI_FIELD(QMI_UNSIGNED_4_BYTE, _struct, _member, _tlv, NULL)
+#define IPA_QMI_U64(_struct, _member, _tlv) \
+	IPA_QMI_FIELD(QMI_UNSIGNED_8_BYTE, _struct, _member, _tlv, NULL)
 #define IPA_QMI_ENUM(_struct, _member) \
 	IPA_QMI_FIELD(QMI_SIGNED_4_BYTE_ENUM, _struct, _member, 0, NULL)
+#define IPA_QMI_ENUM_TLV(_struct, _member, _tlv) \
+	IPA_QMI_FIELD(QMI_SIGNED_4_BYTE_ENUM, _struct, _member, _tlv, NULL)
 #define IPA_QMI_STRUCT(_struct, _member, _tlv, _ei) \
 	IPA_QMI_FIELD(QMI_STRUCT, _struct, _member, _tlv, _ei)
 
 #define IPA_QMI_OPT(_struct, _member, _tlv) \
 	IPA_QMI_FIELD(QMI_OPT_FLAG, _struct, _member##_valid, _tlv, NULL)
+#define IPA_QMI_OPT_U8(_struct, _member, _tlv) \
+	IPA_QMI_OPT(_struct, _member, _tlv), \
+	IPA_QMI_U8(_struct, _member, _tlv)
 #define IPA_QMI_OPT_U32(_struct, _member, _tlv) \
 	IPA_QMI_OPT(_struct, _member, _tlv), \
 	IPA_QMI_U32(_struct, _member, _tlv)
@@ -944,5 +951,84 @@ const struct qmi_elem_info ipa_qmi_filter_installed_req_ei[] = {
 			  dst_pipe, 0x18, 1, NULL),
 	IPA_QMI_OPT_ARRAY(QMI_UNSIGNED_4_BYTE, ipa_qmi_filter_installed_req,
 			  rule_id_ex, 0x19, 4, NULL),
+	{ .data_type = QMI_EOTI },
+};
+
+static const struct qmi_elem_info ipa_qmi_pipe_stats_ei[] = {
+	IPA_QMI_U32(ipa_qmi_pipe_stats, pipe_index, 0),
+	IPA_QMI_U64(ipa_qmi_pipe_stats, num_ipv4_packets, 0),
+	IPA_QMI_U64(ipa_qmi_pipe_stats, num_ipv4_bytes, 0),
+	IPA_QMI_U64(ipa_qmi_pipe_stats, num_ipv6_packets, 0),
+	IPA_QMI_U64(ipa_qmi_pipe_stats, num_ipv6_bytes, 0),
+	{ .data_type = QMI_EOTI },
+};
+
+static const struct qmi_elem_info ipa_qmi_filter_rule_stats_ei[] = {
+	IPA_QMI_U32(ipa_qmi_filter_rule_stats, filter_rule_index, 0),
+	IPA_QMI_U64(ipa_qmi_filter_rule_stats, num_packets, 0),
+	{ .data_type = QMI_EOTI },
+};
+
+const struct qmi_elem_info ipa_qmi_get_data_stats_req_ei[] = {
+	IPA_QMI_ENUM_TLV(ipa_qmi_get_data_stats_req, ipa_stats_type, 0x01),
+	IPA_QMI_OPT_U8(ipa_qmi_get_data_stats_req, reset_stats, 0x10),
+	{ .data_type = QMI_EOTI },
+};
+
+const struct qmi_elem_info ipa_qmi_get_data_stats_rsp_ei[] = {
+	IPA_QMI_STRUCT(ipa_qmi_get_data_stats_rsp, rsp, 0x02,
+		       qmi_response_type_v01_ei),
+	IPA_QMI_OPT(ipa_qmi_get_data_stats_rsp, ipa_stats_type, 0x10),
+	IPA_QMI_ENUM_TLV(ipa_qmi_get_data_stats_rsp, ipa_stats_type, 0x10),
+	IPA_QMI_OPT_ARRAY(QMI_STRUCT, ipa_qmi_get_data_stats_rsp,
+			  ul_src_pipe_stats, 0x11, 1, ipa_qmi_pipe_stats_ei),
+	IPA_QMI_OPT_ARRAY(QMI_STRUCT, ipa_qmi_get_data_stats_rsp,
+			  dl_dst_pipe_stats, 0x12, 1, ipa_qmi_pipe_stats_ei),
+	IPA_QMI_OPT_ARRAY(QMI_STRUCT, ipa_qmi_get_data_stats_rsp,
+			  dl_filter_rule_stats, 0x13, 1,
+			  ipa_qmi_filter_rule_stats_ei),
+	{ .data_type = QMI_EOTI },
+};
+
+static const struct qmi_elem_info ipa_qmi_apn_quota_ei[] = {
+	IPA_QMI_U32(ipa_qmi_apn_quota, mux_id, 0),
+	IPA_QMI_U64(ipa_qmi_apn_quota, num_mbytes, 0),
+	{ .data_type = QMI_EOTI },
+};
+
+const struct qmi_elem_info ipa_qmi_set_data_quota_req_ei[] = {
+	IPA_QMI_OPT_ARRAY(QMI_STRUCT, ipa_qmi_set_data_quota_req, apn_quota,
+			  0x10, 1, ipa_qmi_apn_quota_ei),
+	{ .data_type = QMI_EOTI },
+};
+
+const struct qmi_elem_info ipa_qmi_stop_data_quota_req_ei[] = {
+	{ .data_type = QMI_EOTI },
+};
+
+const struct qmi_elem_info ipa_qmi_add_offload_conn_req_ei[] = {
+	IPA_QMI_OPT_U32(ipa_qmi_add_offload_conn_req, ipv4_count, 0x10),
+	IPA_QMI_OPT_U32(ipa_qmi_add_offload_conn_req, ipv6_count, 0x11),
+	IPA_QMI_OPT_ARRAY(QMI_UNSIGNED_4_BYTE, ipa_qmi_add_offload_conn_req,
+			  xlat, 0x12, 1, NULL),
+	IPA_QMI_OPT_ARRAY(QMI_STRUCT, ipa_qmi_add_offload_conn_req, rule_ex2,
+			  0x13, 1, ipa_qmi_filter_spec_ex_ei),
+	IPA_QMI_OPT_U32(ipa_qmi_add_offload_conn_req, embedded_mux, 0x14),
+	IPA_QMI_OPT_U8(ipa_qmi_add_offload_conn_req, default_mhi_path, 0x15),
+	{ .data_type = QMI_EOTI },
+};
+
+const struct qmi_elem_info ipa_qmi_add_offload_conn_rsp_ei[] = {
+	IPA_QMI_STRUCT(ipa_qmi_add_offload_conn_rsp, rsp, 0x02,
+		       qmi_response_type_v01_ei),
+	IPA_QMI_OPT_ARRAY(QMI_STRUCT, ipa_qmi_add_offload_conn_rsp, mapping,
+			  0x10, 1, ipa_qmi_filter_mapping_ei),
+	{ .data_type = QMI_EOTI },
+};
+
+const struct qmi_elem_info ipa_qmi_rmv_offload_conn_req_ei[] = {
+	IPA_QMI_OPT_ARRAY(QMI_STRUCT, ipa_qmi_rmv_offload_conn_req, mapping,
+			  0x10, 1, ipa_qmi_filter_mapping_ei),
+	IPA_QMI_OPT_U8(ipa_qmi_rmv_offload_conn_req, clean_all, 0x11),
 	{ .data_type = QMI_EOTI },
 };

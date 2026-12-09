@@ -9,6 +9,7 @@
 #include <linux/module.h>
 #include <linux/netlink.h>
 #include <linux/netdevice.h>
+#include <linux/rtnetlink.h>
 #include "rmnet_config.h"
 #include "rmnet_handlers.h"
 #include "rmnet_vnd.h"
@@ -19,7 +20,14 @@
 
 static const struct nla_policy rmnet_policy[IFLA_RMNET_MAX + 1] = {
 	[IFLA_RMNET_MUX_ID]	= { .type = NLA_U16 },
-	[IFLA_RMNET_FLAGS]	= { .len = sizeof(struct ifla_rmnet_flags) },
+	[IFLA_RMNET_FLAGS]	= {
+		.type = NLA_UNSPEC,
+		.len = sizeof(struct ifla_rmnet_flags),
+	},
+	[IFLA_RMNET_DFC_QOS]	= {
+		.type = NLA_UNSPEC,
+		.len = sizeof(struct tcmsg),
+	},
 	[IFLA_RMNET_UL_AGG_PARAMS] =
 		NLA_POLICY_EXACT_LEN(sizeof(struct ifla_rmnet_ul_agg_params)),
 	[IFLA_RMNET_UL_AGG_STATE_ID] = NLA_POLICY_MAX(NLA_U8, 0),
@@ -305,8 +313,10 @@ static int rmnet_rtnl_validate(struct nlattr *tb[], struct nlattr *data[],
 	const struct ifla_rmnet_ul_agg_params *params;
 
 	if (!data || (!data[IFLA_RMNET_MUX_ID] &&
+		      !data[IFLA_RMNET_FLAGS] &&
+		      !data[IFLA_RMNET_DFC_QOS] &&
 		      !data[IFLA_RMNET_UL_AGG_PARAMS])) {
-		NL_SET_ERR_MSG_MOD(extack, "MUX ID or uplink aggregation required");
+		NL_SET_ERR_MSG_MOD(extack, "no rmnet link attributes specified");
 		return -EINVAL;
 	}
 
@@ -396,6 +406,9 @@ static int rmnet_changelink(struct net_device *dev, struct nlattr *tb[],
 			return -EINVAL;
 		}
 	}
+
+	if (data[IFLA_RMNET_DFC_QOS])
+		netdev_dbg(dev, "ignoring vendor DFC QoS attribute\n");
 
 	rmnet_update_ul_agg(port, data[IFLA_RMNET_UL_AGG_PARAMS]);
 	return 0;
