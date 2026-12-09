@@ -211,6 +211,7 @@ config SND_SOC_SDM845
 	tristate "ASoC machine driver for SDM845 boards and OnePlus 7 Pro"
 	depends on QCOM_APR && I2C && SOUNDWIRE
 	depends on COMMON_CLK
+	select SND_PROC_CARD_STATE if SND_PROC_FS && SND=y
 	select SND_SOC_QDSP6
 	select SND_SOC_QCOM_COMMON
 	select SND_SOC_QCOM_SDW
