@@ -1,21 +1,33 @@
 # SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 %YAML 1.2
 ---
-$id: http://devicetree.org/schemas/misc/oneplus,sm8150-alert-slider.yaml#
+$id: http://devicetree.org/schemas/misc/oneplus,op7-pro-alert-slider.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: OnePlus 7 Pro alert slider
+title: OnePlus 7 series alert slider
 
 maintainers:
   - 0wnerDied <l7z@0b1t.tech>
 
 description:
-  Three-position mechanical switch with an active-low contact for each
-  position and external GPIO pull-ups.
+  Three-position switch using active-low contacts on the Pro and two
+  MXM1120 magnetic position sensors on the OnePlus 7.
 
 properties:
   compatible:
-    const: oneplus,sm8150-alert-slider
+    enum:
+      - oneplus,op7-pro-alert-slider
+      - oneplus,op7-alert-slider
+
+  io-channels:
+    items:
+      - description: Lower MXM1120 sensor
+      - description: Upper MXM1120 sensor
+
+  io-channel-names:
+    items:
+      - const: hall-down
+      - const: hall-up
 
   slider-gpios:
     items:
@@ -23,11 +35,31 @@ properties:
       - description: Vibrate contact at the middle position
       - description: Ring contact at the bottom position
 
+  oneplus,haptics:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Haptic actuator stopped when changing to silent or vibrate.
+
   wakeup-source: true
 
 required:
   - compatible
-  - slider-gpios
+
+if:
+  properties:
+    compatible:
+      const: oneplus,op7-alert-slider
+then:
+  properties:
+    slider-gpios: false
+  required:
+    - io-channels
+    - io-channel-names
+else:
+  properties:
+    io-channels: false
+    io-channel-names: false
+  required:
+    - slider-gpios
 
 additionalProperties: false
 
@@ -36,7 +68,7 @@ examples:
     #include <dt-bindings/gpio/gpio.h>
 
     alert-slider {
-        compatible = "oneplus,sm8150-alert-slider";
+        compatible = "oneplus,op7-pro-alert-slider";
         slider-gpios = <&tlmm 125 GPIO_ACTIVE_LOW>,
                        <&tlmm 134 GPIO_ACTIVE_LOW>,
                        <&tlmm 27 GPIO_ACTIVE_LOW>;
