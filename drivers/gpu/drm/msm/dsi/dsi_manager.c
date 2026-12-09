@@ -532,6 +532,7 @@ static void dsi_mgr_update_panel_topology(struct drm_connector *connector,
 	struct list_head *modes = &connector->modes;
 	const struct drm_display_mode *mode;
 	char link_rate[sizeof("bit_clk_rate=18446744073709551615\n")] = {};
+	char stack_info[256];
 	size_t size, len = 0;
 	char *info = NULL;
 	int ret = 0;
@@ -548,7 +549,12 @@ static void dsi_mgr_update_panel_topology(struct drm_connector *connector,
 
 		size = array_size(list_count_nodes(modes),
 				  sizeof(format) + DRM_DISPLAY_MODE_LEN + strlen(link_rate));
-		info = kmalloc(size, GFP_KERNEL);
+		if (size <= sizeof(stack_info)) {
+			info = stack_info;
+			size = sizeof(stack_info);
+		} else {
+			info = kmalloc(size, GFP_KERNEL);
+		}
 		if (info)
 			list_for_each_entry(mode, modes, head)
 				len += scnprintf(info + len, size - len, format,
@@ -567,7 +573,8 @@ static void dsi_mgr_update_panel_topology(struct drm_connector *connector,
 						 &connector->base, topology->property);
 	}
 	drm_modeset_unlock(&dev->mode_config.connection_mutex);
-	kfree(info);
+	if (info != stack_info)
+		kfree(info);
 }
 
 static int dsi_mgr_attach_panel_topology(struct msm_dsi *msm_dsi,

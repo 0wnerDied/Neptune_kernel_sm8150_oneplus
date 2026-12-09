@@ -9,6 +9,7 @@
 #define __DPU_KMS_H__
 
 #include <linux/interconnect.h>
+#include <linux/slab.h>
 
 #include <drm/drm_drv.h>
 
@@ -25,6 +26,7 @@
 #include "dpu_core_perf.h"
 
 #define DRMID(x) ((x) ? (x)->base.id : -1)
+#define MAX_PLANES 20
 
 /**
  * DPU_DEBUG - macro for kms/plane/crtc/encoder/connector logs
@@ -72,6 +74,9 @@ struct dpu_kms {
 	struct drm_connector *fingerprint_connector;
 	struct drm_crtc *fingerprint_owner;
 	bool fingerprint_ready;
+	bool fingerprint_dim_active;
+	bool fingerprint_doze_active;
+	bool fingerprint_press_active;
 	const struct msm_dpu_fingerprint_panel_ops *fingerprint_ops;
 	void *fingerprint_data;
 
@@ -190,5 +195,10 @@ int dpu_enable_vblank(struct msm_kms *kms, struct drm_crtc *crtc);
 void dpu_disable_vblank(struct msm_kms *kms, struct drm_crtc *crtc);
 
 unsigned long dpu_kms_get_clk_rate(struct dpu_kms *dpu_kms, char *clock_name);
+
+struct dpu_kms *dpu_kms_guacamole_connector(struct drm_connector *connector);
+
+extern struct kmem_cache *dpu_plane_state_cache;
+extern struct kmem_cache *dpu_crtc_state_cache;
 
 #endif /* __dpu_kms_H__ */
