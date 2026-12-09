@@ -13,11 +13,11 @@
 #include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
+#include <linux/mmap_lock.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
-#include <linux/pm_qos.h>
 #include <linux/sort.h>
 #include <linux/of_platform.h>
 #include <linux/rpmsg.h>
@@ -75,8 +75,9 @@
 #define INIT_FILE_NAMELEN_MAX (128)
 #define INIT_LEGACY_MEMLEN_MAX (8 * 1024 * 1024)
 #define FASTRPC_LEGACY_MAX_MAP_SIZE 0x78000000
-#define FASTRPC_LEGACY_CPU_LATENCY_US 235
 #define FASTRPC_LEGACY_PERF_NUM_KEYS 12
+#define FASTRPC_STACK_ARGS	16
+#define FASTRPC_CACHED_BUF_SIZE	SZ_4K
 #define FASTRPC_DEVICE_NAME	"fastrpc"
 
 /* Add memory to static PD pool, protection thru XPU */
@@ -304,6 +305,8 @@ struct fastrpc_invoke_ctx {
 	bool is_polled;
 	/* Protected by cctx->lock, owns a reference until DSP completion. */
 	bool response_pending;
+	bool response_done;
+	bool interrupted;
 	bool sent;
 	struct kref refcount;
 	struct completion work;
@@ -382,7 +385,8 @@ struct fastrpc_user {
 	struct fastrpc_channel_ctx *cctx;
 	struct fastrpc_session_ctx *sctx;
 	struct fastrpc_buf *init_mem;
-	struct pm_qos_request latency_req;
+	struct fastrpc_buf *cached_buf;
+	atomic_t cached_buf_in_use;
 	struct wakeup_source *wake_source;
 	unsigned int wake_users;
 	struct xarray perf;
@@ -656,6 +660,7 @@ static void fastrpc_user_free(struct kref *ref)
 	unsigned long flags;
 
 	fastrpc_buf_free(fl->init_mem);
+	fastrpc_buf_free(fl->cached_buf);
 
 	list_for_each_entry_safe(map, m, &fl->maps, node) {
 		if (map->legacy_mmap && map->keep_map)
@@ -725,6 +730,49 @@ static void fastrpc_perf_add(struct fastrpc_invoke_ctx *ctx, enum fastrpc_legacy
 		ctx->perf->values[key] += ktime_get_ns() - start;
 }
 
+static void fastrpc_payload_buf_put(struct fastrpc_user *fl, struct fastrpc_buf *buf)
+{
+	if (!buf)
+		return;
+	if (buf == READ_ONCE(fl->cached_buf)) {
+		atomic_set_release(&fl->cached_buf_in_use, 0);
+		return;
+	}
+	fastrpc_buf_free(buf);
+}
+
+static int fastrpc_payload_buf_get(struct fastrpc_invoke_ctx *ctx, u64 pkt_size)
+{
+	struct fastrpc_user *fl = ctx->fl;
+	struct device *dev = fl->sctx->sid ? fl->sctx->dev : ctx->cctx->dev;
+	struct fastrpc_buf *buf;
+	int err;
+
+	if (pkt_size <= FASTRPC_CACHED_BUF_SIZE &&
+	    atomic_cmpxchg(&fl->cached_buf_in_use, 0, 1) == 0) {
+		buf = fl->cached_buf;
+		if (!buf) {
+			if (fl->sctx->sid)
+				err = fastrpc_buf_alloc(fl, dev, FASTRPC_CACHED_BUF_SIZE, &buf);
+			else
+				err = __fastrpc_buf_alloc(fl, dev, FASTRPC_CACHED_BUF_SIZE, &buf);
+			if (err) {
+				atomic_set_release(&fl->cached_buf_in_use, 0);
+				return err;
+			}
+			WRITE_ONCE(fl->cached_buf, buf);
+		} else {
+			memset(buf->virt, 0, pkt_size);
+		}
+		ctx->buf = buf;
+		return 0;
+	}
+
+	if (fl->sctx->sid)
+		return fastrpc_buf_alloc(fl, dev, pkt_size, &ctx->buf);
+	return __fastrpc_buf_alloc(fl, dev, pkt_size, &ctx->buf);
+}
+
 static void fastrpc_context_free(struct kref *ref)
 {
 	struct fastrpc_invoke_ctx *ctx;
@@ -758,14 +806,12 @@ static void fastrpc_context_free(struct kref *ref)
 		fastrpc_map_put(map);
 	}
 
-	fastrpc_buf_free(ctx->buf);
+	fastrpc_payload_buf_put(fl, ctx->buf);
 
 	spin_lock_irqsave(&cctx->lock, flags);
 	idr_remove(&cctx->ctx_idr, FIELD_GET(FASTRPC_CTXID_MASK, ctx->ctxid));
 	spin_unlock_irqrestore(&cctx->lock, flags);
 
-	kfree(ctx->maps);
-	kfree(ctx->olaps);
 	kfree(ctx);
 
 	/* Release the reference taken in fastrpc_context_alloc() */
@@ -852,31 +898,27 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 {
 	struct fastrpc_channel_ctx *cctx = user->cctx;
 	struct fastrpc_invoke_ctx *ctx = NULL;
+	u32 nscalars = REMOTE_SCALARS_LENGTH(sc);
+	size_t maps_off = ALIGN(sizeof(*ctx), __alignof__(*ctx->maps));
+	size_t olaps_off = ALIGN(maps_off + nscalars * sizeof(*ctx->maps),
+				 __alignof__(*ctx->olaps));
+	size_t total = nscalars ? olaps_off + nscalars * sizeof(*ctx->olaps) : sizeof(*ctx);
 	unsigned long flags;
 	int ret;
 
-	ctx = kzalloc_obj(*ctx);
+	ctx = kzalloc(total, GFP_KERNEL);
 	if (!ctx)
 		return ERR_PTR(-ENOMEM);
 
 	ctx->fl = user;
 	ctx->perf = fastrpc_legacy_perf_current(user);
-	ctx->nscalars = REMOTE_SCALARS_LENGTH(sc);
+	ctx->nscalars = nscalars;
 	ctx->nbufs = REMOTE_SCALARS_INBUFS(sc) +
 		     REMOTE_SCALARS_OUTBUFS(sc);
 
-	if (ctx->nscalars) {
-		ctx->maps = kzalloc_objs(*ctx->maps, ctx->nscalars);
-		if (!ctx->maps) {
-			kfree(ctx);
-			return ERR_PTR(-ENOMEM);
-		}
-		ctx->olaps = kzalloc_objs(*ctx->olaps, ctx->nscalars);
-		if (!ctx->olaps) {
-			kfree(ctx->maps);
-			kfree(ctx);
-			return ERR_PTR(-ENOMEM);
-		}
+	if (nscalars) {
+		ctx->maps = (struct fastrpc_map **)((u8 *)ctx + maps_off);
+		ctx->olaps = (struct fastrpc_buf_overlap *)((u8 *)ctx + olaps_off);
 		ctx->args = args;
 	}
 
@@ -908,8 +950,6 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 err_idr:
 	fastrpc_user_put(user);
 	fastrpc_channel_ctx_put(cctx);
-	kfree(ctx->maps);
-	kfree(ctx->olaps);
 	kfree(ctx);
 
 	return ERR_PTR(ret);
@@ -1250,14 +1290,27 @@ static int fastrpc_get_mapped_page(struct fastrpc_invoke_ctx *ctx, int i,
 	if (arg->length > map->size || check_add_overflow(arg->ptr, arg->length - 1, &end))
 		return -EINVAL;
 	if (!legacy || !(arg->attr & FASTRPC_LEGACY_ATTR_NOVA)) {
-		mmap_read_lock(current->mm);
-		vma = vma_lookup(current->mm, arg->ptr);
-		if (legacy && (!vma || vma->vm_file != map->buf->file || end >= vma->vm_end))
-			err = -EFAULT;
-		else if (vma)
-			offset = (arg->ptr & PAGE_MASK) - vma->vm_start +
-				 ((u64)vma->vm_pgoff << PAGE_SHIFT);
-		mmap_read_unlock(current->mm);
+#ifndef MODULE
+		vma = lock_vma_under_rcu(current->mm, arg->ptr);
+		if (vma) {
+			if (legacy && (vma->vm_file != map->buf->file || end >= vma->vm_end))
+				err = -EFAULT;
+			else
+				offset = (arg->ptr & PAGE_MASK) - vma->vm_start +
+					 ((u64)vma->vm_pgoff << PAGE_SHIFT);
+			vma_end_read(vma);
+		} else
+#endif
+		{
+			mmap_read_lock(current->mm);
+			vma = vma_lookup(current->mm, arg->ptr);
+			if (legacy && (!vma || vma->vm_file != map->buf->file || end >= vma->vm_end))
+				err = -EFAULT;
+			else if (vma)
+				offset = (arg->ptr & PAGE_MASK) - vma->vm_start +
+					 ((u64)vma->vm_pgoff << PAGE_SHIFT);
+			mmap_read_unlock(current->mm);
+		}
 		if (err)
 			return err;
 	}
@@ -1309,14 +1362,10 @@ static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
 
 	ctx->msg_sz = pkt_size;
 
-	if (ctx->fl->sctx->sid)
-		err = fastrpc_buf_alloc(ctx->fl, dev, pkt_size, &ctx->buf);
-	else
-		err = __fastrpc_buf_alloc(ctx->fl, ctx->cctx->dev, pkt_size, &ctx->buf);
+	err = fastrpc_payload_buf_get(ctx, pkt_size);
 	if (err)
 		return err;
 
-	memset(ctx->buf->virt, 0, pkt_size);
 	rpra = ctx->buf->virt;
 	list = fastrpc_invoke_buf_start(rpra, ctx->nscalars);
 	pages = fastrpc_phy_page_start(list, ctx->nscalars);
@@ -1483,10 +1532,14 @@ static void fastrpc_complete_invoke(struct fastrpc_invoke_ctx *ctx, int retval)
 
 	ctx->response_pending = false;
 	ctx->retval = retval;
-	complete(&ctx->work);
-
-	/* DMA buffers must be released in process context. */
-	queue_work(fastrpc_workqueue, &ctx->put_work);
+	if (ctx->interrupted) {
+		complete(&ctx->work);
+		/* DMA buffers must be released in process context. */
+		queue_work(fastrpc_workqueue, &ctx->put_work);
+	} else {
+		ctx->response_done = true;
+		complete(&ctx->work);
+	}
 }
 
 static int fastrpc_invoke_send(struct fastrpc_invoke_ctx *ctx, u32 kernel, u32 handle, int pd)
@@ -1648,7 +1701,8 @@ static int fastrpc_do_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle, u3
 			     const struct fastrpc_invoke_args *args, u32 __user *crc)
 {
 	struct fastrpc_invoke_ctx *ctx = NULL;
-	bool awake;
+	bool awake, drop_completion_ref = false;
+	unsigned long flags;
 	u64 started, stage;
 	int err = 0;
 
@@ -1724,6 +1778,16 @@ bail:
 		if (handle > FASTRPC_MAX_STATIC_HANDLE)
 			ctx->perf->values[FASTRPC_PERF_COUNT]++;
 	}
+	spin_lock_irqsave(&fl->cctx->lock, flags);
+	if (ctx->response_pending) {
+		ctx->interrupted = true;
+	} else if (ctx->response_done) {
+		ctx->response_done = false;
+		drop_completion_ref = true;
+	}
+	spin_unlock_irqrestore(&fl->cctx->lock, flags);
+	if (drop_completion_ref)
+		fastrpc_context_put(ctx);
 	fastrpc_context_put(ctx);
 
 	if (err)
@@ -2090,6 +2154,7 @@ static int fastrpc_init_attach(struct fastrpc_user *fl, int pd)
 
 static int fastrpc_invoke(struct fastrpc_user *fl, char __user *argp)
 {
+	struct fastrpc_invoke_args stack_args[FASTRPC_STACK_ARGS];
 	struct fastrpc_invoke_args *args = NULL;
 	struct fastrpc_invoke inv;
 	u32 nscalars;
@@ -2101,19 +2166,25 @@ static int fastrpc_invoke(struct fastrpc_user *fl, char __user *argp)
 	/* nscalars is truncated here to max supported value */
 	nscalars = REMOTE_SCALARS_LENGTH(inv.sc);
 	if (nscalars) {
-		args = kzalloc_objs(*args, nscalars);
-		if (!args)
-			return -ENOMEM;
+		if (nscalars <= ARRAY_SIZE(stack_args)) {
+			args = stack_args;
+		} else {
+			args = kzalloc_objs(*args, nscalars);
+			if (!args)
+				return -ENOMEM;
+		}
 
 		if (copy_from_user(args, (void __user *)(uintptr_t)inv.args,
 				   nscalars * sizeof(*args))) {
-			kfree(args);
+			if (args != stack_args)
+				kfree(args);
 			return -EFAULT;
 		}
 	}
 
 	err = fastrpc_internal_invoke(fl, false, inv.handle, inv.sc, args);
-	kfree(args);
+	if (args != stack_args)
+		kfree(args);
 
 	return err;
 }
@@ -2603,8 +2674,6 @@ static int fastrpc_legacy_release(struct inode *inode, struct file *file)
 		err = fastrpc_release_current_dsp_process(fl);
 	if (fl->wake_source)
 		wakeup_source_unregister(fl->wake_source);
-	if (cpu_latency_qos_request_active(&fl->latency_req))
-		cpu_latency_qos_remove_request(&fl->latency_req);
 	if (err) {
 		spin_lock_irqsave(&cctx->lock, flags);
 		spin_lock(&fl->lock);
@@ -2846,46 +2915,79 @@ static int fastrpc_legacy_read_invoke(unsigned int cmd, void __user *argp,
 	return copy_from_user(inv, argp, size) ? -EFAULT : 0;
 }
 
-static int fastrpc_legacy_read_arg(const struct fastrpc_legacy_invoke *inv, unsigned int i,
-				   struct fastrpc_invoke_args *arg)
+static noinline int fastrpc_legacy_copy_args(const struct fastrpc_legacy_invoke *inv,
+					     unsigned int nscalars, unsigned int nbufs,
+					     struct fastrpc_invoke_args *args)
 {
-	s32 __user *fds = (s32 __user *)inv->fds;
-	u32 __user *attrs = (u32 __user *)inv->attrs;
+	union {
+		struct fastrpc_legacy_arg native[FASTRPC_STACK_ARGS];
+		struct fastrpc_compat_arg compat[FASTRPC_STACK_ARGS];
+	} ra;
+	s32 fds[FASTRPC_STACK_ARGS];
+	u32 attrs[FASTRPC_STACK_ARGS];
+	s32 __user *ufds = (s32 __user *)inv->fds;
+	u32 __user *uattrs = (u32 __user *)inv->attrs;
+	bool compat = in_compat_syscall();
+	unsigned int done = 0;
 
-	if (in_compat_syscall()) {
-		struct fastrpc_compat_arg __user *argp = (void __user *)inv->args;
-		struct fastrpc_compat_arg compat;
+	while (done < nscalars) {
+		unsigned int chunk = min_t(unsigned int, nscalars - done, FASTRPC_STACK_ARGS);
+		unsigned int j;
 
-		if (copy_from_user(&compat, &argp[i], sizeof(compat)))
+		if (compat) {
+			struct fastrpc_compat_arg __user *uargs = (void __user *)inv->args;
+
+			if (copy_from_user(ra.compat, &uargs[done], chunk * sizeof(ra.compat[0])))
+				return -EFAULT;
+		} else {
+			struct fastrpc_legacy_arg __user *uargs = (void __user *)inv->args;
+
+			if (copy_from_user(ra.native, &uargs[done], chunk * sizeof(ra.native[0])))
+				return -EFAULT;
+		}
+
+		if (ufds && copy_from_user(fds, &ufds[done], chunk * sizeof(fds[0])))
 			return -EFAULT;
-		arg->ptr = compat.ptr;
-		arg->length = compat.length;
-	} else {
-		struct fastrpc_legacy_arg __user *argp = (void __user *)inv->args;
-		struct fastrpc_legacy_arg buf;
-
-		if (copy_from_user(&buf, &argp[i], sizeof(buf)))
+		if (uattrs && copy_from_user(attrs, &uattrs[done], chunk * sizeof(attrs[0])))
 			return -EFAULT;
-		arg->ptr = buf.ptr;
-		arg->length = buf.length;
+
+		for (j = 0; j < chunk; j++) {
+			unsigned int i = done + j;
+			struct fastrpc_invoke_args *arg = &args[i];
+
+			if (compat) {
+				arg->ptr = ra.compat[j].ptr;
+				arg->length = ra.compat[j].length;
+			} else {
+				arg->ptr = ra.native[j].ptr;
+				arg->length = ra.native[j].length;
+			}
+			arg->fd = ufds ? fds[j] : -1;
+			arg->attr = uattrs ? attrs[j] : 0;
+
+			if (arg->fd < -1)
+				return -EBADF;
+			if (arg->attr & ~(FASTRPC_LEGACY_ATTR_NOVA |
+					  FASTRPC_LEGACY_ATTR_NON_COHERENT |
+					  FASTRPC_LEGACY_ATTR_COHERENT |
+					  FASTRPC_LEGACY_ATTR_KEEP_MAP))
+				return -EOPNOTSUPP;
+			if (i >= nbufs && (!arg->fd || arg->ptr > U32_MAX ||
+					   arg->length > U32_MAX))
+				return -EINVAL;
+		}
+		done += chunk;
 	}
 
-	arg->fd = -1;
-	if ((fds && get_user(arg->fd, &fds[i])) || (attrs && get_user(arg->attr, &attrs[i])))
-		return -EFAULT;
-	if (arg->fd < -1)
-		return -EBADF;
-	if (arg->attr & ~(FASTRPC_LEGACY_ATTR_NOVA | FASTRPC_LEGACY_ATTR_NON_COHERENT |
-			  FASTRPC_LEGACY_ATTR_COHERENT | FASTRPC_LEGACY_ATTR_KEEP_MAP))
-		return -EOPNOTSUPP;
 	return 0;
 }
 
 static int fastrpc_legacy_invoke(struct fastrpc_user *fl, unsigned int cmd, void __user *argp)
 {
+	struct fastrpc_invoke_args stack_args[FASTRPC_STACK_ARGS];
 	struct fastrpc_legacy_invoke inv = {};
 	struct fastrpc_invoke_args *args = NULL;
-	unsigned int i, nscalars, nbufs;
+	unsigned int nscalars, nbufs;
 	bool ready;
 	int err;
 
@@ -2902,24 +3004,22 @@ static int fastrpc_legacy_invoke(struct fastrpc_user *fl, unsigned int cmd, void
 	nscalars = REMOTE_SCALARS_LENGTH(inv.sc);
 	nbufs = REMOTE_SCALARS_INBUFS(inv.sc) + REMOTE_SCALARS_OUTBUFS(inv.sc);
 	if (nscalars) {
-		args = kzalloc_objs(*args, nscalars);
-		if (!args)
-			return -ENOMEM;
-	}
-	for (i = 0; i < nscalars; i++) {
-		err = fastrpc_legacy_read_arg(&inv, i, &args[i]);
+		if (nscalars <= ARRAY_SIZE(stack_args)) {
+			args = stack_args;
+		} else {
+			args = kzalloc_objs(*args, nscalars);
+			if (!args)
+				return -ENOMEM;
+		}
+		err = fastrpc_legacy_copy_args(&inv, nscalars, nbufs, args);
 		if (err)
 			goto free;
-		if (i >= nbufs && (!args[i].fd || args[i].ptr > U32_MAX ||
-				   args[i].length > U32_MAX)) {
-			err = -EINVAL;
-			goto free;
-		}
 	}
 	err = fastrpc_do_invoke(fl, false, inv.handle, inv.sc, fl->pd, args, (u32 __user *)inv.crc);
 
 free:
-	kfree(args);
+	if (args != stack_args)
+		kfree(args);
 	return err;
 }
 
@@ -2927,27 +3027,17 @@ static int fastrpc_legacy_control(struct fastrpc_user *fl,
 				   struct fastrpc_legacy_control __user *argp)
 {
 	struct fastrpc_legacy_control req;
-	s32 latency;
 	int err = 0;
 
 	if (copy_from_user(&req, argp, sizeof(req)))
 		return -EFAULT;
 	if (req.request == FASTRPC_LEGACY_CONTROL_KALLOC)
 		return put_user(1, &argp->value[0]);
+	if (req.request == FASTRPC_LEGACY_CONTROL_LATENCY)
+		return req.value[0] <= 1 ? 0 : -EINVAL;
 
 	mutex_lock(&fl->mutex);
 	switch (req.request) {
-	case FASTRPC_LEGACY_CONTROL_LATENCY:
-		if (!IS_ENABLED(CONFIG_CPU_IDLE)) {
-			err = -EOPNOTSUPP;
-			break;
-		}
-		latency = req.value[0] == 1 ? FASTRPC_LEGACY_CPU_LATENCY_US : PM_QOS_DEFAULT_VALUE;
-		if (cpu_latency_qos_request_active(&fl->latency_req))
-			cpu_latency_qos_update_request(&fl->latency_req, latency);
-		else
-			cpu_latency_qos_add_request(&fl->latency_req, latency);
-		break;
 	case FASTRPC_LEGACY_CONTROL_WAKELOCK:
 		if (!IS_ENABLED(CONFIG_PM_SLEEP)) {
 			err = -EOPNOTSUPP;
