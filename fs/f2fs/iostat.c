@@ -17,6 +17,32 @@
 static struct kmem_cache *bio_iostat_ctx_cache;
 static mempool_t *bio_iostat_ctx_pool;
 
+/*
+ * Per-mount, per-CPU scratch contexts used when iostat_enable is false and no
+ * post_read_ctx is attached, avoiding mempool_alloc/free while staying safe
+ * with the inline bi_private dereferences in iostat.h.
+ */
+#define MAX_DUMMY_IOSTAT_SBI 16
+
+struct bio_iostat_dummy_entry {
+	struct bio_iostat_ctx ctx;
+} ____cacheline_aligned_in_smp;
+
+static struct bio_iostat_dummy_entry *dummy_iostat_base;
+static struct bio_iostat_dummy_entry *dummy_iostat_end;
+static struct f2fs_sb_info *dummy_iostat_sbis[MAX_DUMMY_IOSTAT_SBI];
+static unsigned int dummy_iostat_stride;
+static DEFINE_SPINLOCK(dummy_iostat_lock);
+
+static inline bool is_dummy_iostat_ctx(const struct bio_iostat_ctx *ctx)
+{
+	unsigned long addr = (unsigned long)ctx;
+
+	return dummy_iostat_base &&
+	       addr >= (unsigned long)dummy_iostat_base &&
+	       addr < (unsigned long)dummy_iostat_end;
+}
+
 static inline unsigned long long iostat_get_avg_bytes(struct f2fs_sb_info *sbi,
 	enum iostat_type type)
 {
@@ -188,7 +214,7 @@ void f2fs_update_read_folio_count(struct f2fs_sb_info *sbi, struct folio *folio)
 	unsigned int order = folio_order(folio);
 	unsigned long flags;
 
-	if (!sbi->iostat_enable)
+	if (likely(!READ_ONCE(sbi->iostat_enable)))
 		return;
 
 	if (order >= NR_PAGE_ORDERS)
@@ -206,7 +232,7 @@ void f2fs_update_iostat(struct f2fs_sb_info *sbi, struct inode *inode,
 {
 	unsigned long flags;
 
-	if (!sbi->iostat_enable)
+	if (likely(!READ_ONCE(sbi->iostat_enable)))
 		return;
 
 	spin_lock_irqsave(&sbi->iostat_lock, flags);
@@ -278,6 +304,14 @@ void iostat_update_and_unbind_ctx(struct bio *bio)
 	struct bio_iostat_ctx *iostat_ctx = bio->bi_private;
 	enum iostat_lat_type lat_type;
 
+	if (likely(is_dummy_iostat_ctx(iostat_ctx))) {
+		if (op_is_write(bio_op(bio)))
+			bio->bi_private = iostat_ctx->sbi;
+		else
+			bio->bi_private = NULL;
+		return;
+	}
+
 	if (op_is_write(bio_op(bio))) {
 		lat_type = bio->bi_opf & REQ_SYNC ?
 				WRITE_SYNC_IO : WRITE_ASYNC_IO;
@@ -295,6 +329,24 @@ void iostat_alloc_and_bind_ctx(struct f2fs_sb_info *sbi,
 		struct bio *bio, struct bio_post_read_ctx *ctx)
 {
 	struct bio_iostat_ctx *iostat_ctx;
+
+	if (likely(!READ_ONCE(sbi->iostat_enable) && !ctx && dummy_iostat_base)) {
+		unsigned int i;
+
+		for (i = 0; i < MAX_DUMMY_IOSTAT_SBI; i++) {
+			if (smp_load_acquire(&dummy_iostat_sbis[i]) == sbi) {
+				unsigned int cpu = raw_smp_processor_id();
+
+				if (likely(cpu < dummy_iostat_stride)) {
+					bio->bi_private =
+						&dummy_iostat_base[i * dummy_iostat_stride + cpu].ctx;
+					return;
+				}
+				break;
+			}
+		}
+	}
+
 	/* Due to the mempool, this never fails. */
 	iostat_ctx = mempool_alloc(bio_iostat_ctx_pool, GFP_NOFS);
 	iostat_ctx->sbi = sbi;
@@ -316,6 +368,14 @@ int __init f2fs_init_iostat_processing(void)
 					 bio_iostat_ctx_cache);
 	if (!bio_iostat_ctx_pool)
 		goto fail_free_cache;
+
+	dummy_iostat_stride = nr_cpu_ids;
+	dummy_iostat_base = kvcalloc((size_t)MAX_DUMMY_IOSTAT_SBI *
+				     dummy_iostat_stride,
+				     sizeof(*dummy_iostat_base), GFP_KERNEL);
+	if (dummy_iostat_base)
+		dummy_iostat_end = dummy_iostat_base +
+			(size_t)MAX_DUMMY_IOSTAT_SBI * dummy_iostat_stride;
 	return 0;
 
 fail_free_cache:
@@ -326,6 +386,9 @@ fail:
 
 void f2fs_destroy_iostat_processing(void)
 {
+	kvfree(dummy_iostat_base);
+	dummy_iostat_base = NULL;
+	dummy_iostat_end = NULL;
 	mempool_destroy(bio_iostat_ctx_pool);
 	kmem_cache_destroy(bio_iostat_ctx_cache);
 }
@@ -348,10 +411,44 @@ int f2fs_init_iostat(struct f2fs_sb_info *sbi)
 	if (!sbi->iostat_io_lat)
 		return -ENOMEM;
 
+	if (dummy_iostat_base) {
+		unsigned long flags;
+		unsigned int i, cpu;
+
+		spin_lock_irqsave(&dummy_iostat_lock, flags);
+		for (i = 0; i < MAX_DUMMY_IOSTAT_SBI; i++) {
+			if (!dummy_iostat_sbis[i]) {
+				for (cpu = 0; cpu < dummy_iostat_stride; cpu++) {
+					struct bio_iostat_ctx *c =
+						&dummy_iostat_base[i * dummy_iostat_stride + cpu].ctx;
+
+					c->sbi = sbi;
+					c->post_read_ctx = NULL;
+				}
+				smp_store_release(&dummy_iostat_sbis[i], sbi);
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&dummy_iostat_lock, flags);
+	}
+
 	return 0;
 }
 
 void f2fs_destroy_iostat(struct f2fs_sb_info *sbi)
 {
+	if (dummy_iostat_base) {
+		unsigned long flags;
+		unsigned int i;
+
+		spin_lock_irqsave(&dummy_iostat_lock, flags);
+		for (i = 0; i < MAX_DUMMY_IOSTAT_SBI; i++) {
+			if (dummy_iostat_sbis[i] == sbi) {
+				WRITE_ONCE(dummy_iostat_sbis[i], NULL);
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&dummy_iostat_lock, flags);
+	}
 	kfree(sbi->iostat_io_lat);
 }
