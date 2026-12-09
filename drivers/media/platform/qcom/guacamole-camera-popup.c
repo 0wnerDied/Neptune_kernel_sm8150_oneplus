@@ -31,6 +31,7 @@
 #define GUACAMOLE_POPUP_BOOST_US		10000
 #define GUACAMOLE_POPUP_WAKE_US		1000
 #define GUACAMOLE_POPUP_STEP_MIN_NS	1900
+#define GUACAMOLE_POPUP_PUSH_POLL_MS	100
 
 enum guacamole_popup_calibration_field {
 	POPUP_DOWN_LIMIT,
@@ -56,6 +57,7 @@ enum guacamole_popup_position {
 
 struct guacamole_popup {
 	struct device *dev;
+	struct device *class_dev;
 	struct gpio_desc *sleep;
 	struct gpio_desc *boost;
 	struct gpio_desc *direction;
@@ -73,12 +75,14 @@ struct guacamole_popup {
 	struct work_struct move_work;
 	struct work_struct cutoff_work;
 	struct delayed_work free_fall_work;
+	struct delayed_work push_down_work;
 	struct hrtimer watchdog;
 	atomic_t stop_error;
 	atomic_t hardware_fault;
 	atomic_t free_fall_edges;
 	int free_fall_irq;
 	bool extend;
+	bool extended;
 	bool moving;
 	bool blocked;
 	bool recover;
@@ -182,6 +186,9 @@ static void guacamole_popup_request_stop(struct guacamole_popup *motor, int erro
 
 static void guacamole_popup_queue_motion(struct guacamole_popup *motor)
 {
+	cancel_delayed_work(&motor->push_down_work);
+	if (!motor->extend)
+		motor->extended = false;
 	atomic_set(&motor->stop_error, 0);
 	motor->moving = true;
 	queue_work(system_wq, &motor->move_work);
@@ -315,6 +322,44 @@ static void guacamole_popup_report_key(struct guacamole_popup *motor, unsigned i
 	input_sync(motor->input);
 }
 
+static void guacamole_popup_push_down_worker(struct work_struct *work)
+{
+	struct guacamole_popup *motor = container_of(to_delayed_work(work),
+						     struct guacamole_popup,
+						     push_down_work);
+	u16 cal[POPUP_CALIBRATION_FIELDS];
+	int down, up, ret;
+
+	mutex_lock(&motor->calibration_lock);
+	if (motor->blocked || motor->moving || !motor->extended ||
+	    !motor->calibration[POPUP_TRAVEL] || atomic_read(&motor->hardware_fault)) {
+		mutex_unlock(&motor->calibration_lock);
+		return;
+	}
+	memcpy(cal, motor->calibration, sizeof(cal));
+	mutex_unlock(&motor->calibration_lock);
+
+	ret = guacamole_popup_read_halls(motor, &down, &up);
+
+	mutex_lock(&motor->calibration_lock);
+	if (motor->blocked || motor->moving || !motor->extended ||
+	    !motor->calibration[POPUP_TRAVEL] || atomic_read(&motor->hardware_fault)) {
+		mutex_unlock(&motor->calibration_lock);
+		return;
+	}
+
+	if (!ret && up <= cal[POPUP_UP_LIMIT]) {
+		motor->extended = false;
+		guacamole_popup_report_key(motor, KEY_F14);
+		WRITE_ONCE(motor->extend, false);
+		guacamole_popup_queue_motion(motor);
+	} else {
+		schedule_delayed_work(&motor->push_down_work,
+				      msecs_to_jiffies(GUACAMOLE_POPUP_PUSH_POLL_MS));
+	}
+	mutex_unlock(&motor->calibration_lock);
+}
+
 static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, bool extend,
 				bool *started)
 {
@@ -428,8 +473,15 @@ static void guacamole_popup_move_worker(struct work_struct *work)
 	ret = ret ?: atomic_read(&motor->hardware_fault);
 	motor->moving = false;
 	if (motor->recover && !motor->blocked && !atomic_read(&motor->hardware_fault)) {
+		motor->extended = false;
 		WRITE_ONCE(motor->extend, false);
 		guacamole_popup_queue_motion(motor);
+	} else if (extend && !ret && !motor->blocked && !atomic_read(&motor->hardware_fault)) {
+		motor->extended = true;
+		schedule_delayed_work(&motor->push_down_work,
+				      msecs_to_jiffies(GUACAMOLE_POPUP_PUSH_POLL_MS));
+	} else if (!extend) {
+		motor->extended = false;
 	}
 	motor->recover = false;
 
@@ -450,6 +502,10 @@ static void guacamole_popup_unblock(struct guacamole_popup *motor)
 {
 	mutex_lock(&motor->calibration_lock);
 	WRITE_ONCE(motor->blocked, false);
+	if (motor->extended && !motor->moving && motor->calibration[POPUP_TRAVEL] &&
+	    !atomic_read(&motor->hardware_fault))
+		schedule_delayed_work(&motor->push_down_work,
+				      msecs_to_jiffies(GUACAMOLE_POPUP_PUSH_POLL_MS));
 	mutex_unlock(&motor->calibration_lock);
 }
 
@@ -469,6 +525,7 @@ static int guacamole_popup_quiesce(struct guacamole_popup *motor, bool suspendin
 	mutex_unlock(&motor->calibration_lock);
 	synchronize_irq(motor->free_fall_irq);
 	cancel_delayed_work_sync(&motor->free_fall_work);
+	cancel_delayed_work_sync(&motor->push_down_work);
 	atomic_set(&motor->free_fall_edges, 0);
 	if (moving)
 		guacamole_popup_request_stop(motor, -ECANCELED);
@@ -693,6 +750,15 @@ static struct attribute *guacamole_popup_attrs[] = {
 };
 ATTRIBUTE_GROUPS(guacamole_popup);
 
+static const struct class guacamole_popup_class = {
+	.name = "motor",
+};
+
+static void guacamole_popup_unregister_class_dev(void *data)
+{
+	device_unregister(data);
+}
+
 static int guacamole_popup_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -709,6 +775,7 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 	INIT_WORK(&motor->move_work, guacamole_popup_move_worker);
 	INIT_WORK(&motor->cutoff_work, guacamole_popup_cutoff);
 	INIT_DELAYED_WORK(&motor->free_fall_work, guacamole_popup_free_fall_worker);
+	INIT_DELAYED_WORK(&motor->push_down_work, guacamole_popup_push_down_worker);
 	hrtimer_setup(&motor->watchdog, guacamole_popup_watchdog, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL);
 	motor->extend = true;
@@ -767,6 +834,7 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	motor->input->name = "motor";
 	motor->input->id.bustype = BUS_I2C;
+	input_set_capability(motor->input, EV_KEY, KEY_F14);
 	input_set_capability(motor->input, EV_KEY, KEY_F15);
 	input_set_capability(motor->input, EV_KEY, KEY_F16);
 	input_set_capability(motor->input, EV_KEY, KEY_F17);
@@ -786,6 +854,19 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to request free-fall IRQ\n");
 
 	ret = devm_add_action_or_reset(dev, guacamole_popup_stop_all, motor);
+	if (ret)
+		return ret;
+
+	motor->class_dev = device_create_with_groups(&guacamole_popup_class, dev,
+						     MKDEV(0, 0), motor,
+						     guacamole_popup_groups,
+						     "motor");
+	if (IS_ERR(motor->class_dev))
+		return dev_err_probe(dev, PTR_ERR(motor->class_dev),
+				     "failed to register motor class device\n");
+
+	ret = devm_add_action_or_reset(dev, guacamole_popup_unregister_class_dev,
+				       motor->class_dev);
 	if (ret)
 		return ret;
 
@@ -829,7 +910,28 @@ static struct platform_driver guacamole_popup_driver = {
 		.pm = pm_sleep_ptr(&guacamole_popup_pm_ops),
 	},
 };
-module_platform_driver(guacamole_popup_driver);
+static int __init guacamole_popup_init(void)
+{
+	int ret;
+
+	ret = class_register(&guacamole_popup_class);
+	if (ret)
+		return ret;
+
+	ret = platform_driver_register(&guacamole_popup_driver);
+	if (ret)
+		class_unregister(&guacamole_popup_class);
+
+	return ret;
+}
+module_init(guacamole_popup_init);
+
+static void __exit guacamole_popup_exit(void)
+{
+	platform_driver_unregister(&guacamole_popup_driver);
+	class_unregister(&guacamole_popup_class);
+}
+module_exit(guacamole_popup_exit);
 
 MODULE_DESCRIPTION("OnePlus 7 Pro pop-up camera motor and Hall feedback");
 MODULE_LICENSE("GPL");
