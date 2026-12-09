@@ -180,15 +180,46 @@ struct power_supply;
 
 typedef int (*tcpm_sink_contract_fn)(void *data, u32 mv, u32 ma);
 
+enum tcpm_sink_contract_mode {
+	TCPM_SINK_CONTRACT_FIXED = 0,
+	TCPM_SINK_CONTRACT_PPS,
+};
+
+struct tcpm_sink_contract {
+	enum tcpm_sink_contract_mode mode;
+	u32 mv;
+	u32 ma;
+	u32 standby_ma;
+};
+
+struct tcpm_sink_contract_ops {
+	int (*prepare)(void *data, const struct tcpm_sink_contract *contract);
+	int (*apply)(void *data, const struct tcpm_sink_contract *contract);
+	void (*release)(void *data);
+};
+
 #if IS_REACHABLE(CONFIG_TYPEC_TCPM)
 int devm_tcpm_register_sink_contract(struct device *dev,
 				     struct power_supply *supplier,
 				     tcpm_sink_contract_fn set, void *data);
+int devm_tcpm_register_sink_contract_ops(struct device *dev,
+					 struct power_supply *supplier,
+					 const struct tcpm_sink_contract_ops *ops,
+					 void *data);
 #else
 static inline int devm_tcpm_register_sink_contract(struct device *dev,
 						   struct power_supply *supplier,
 						   tcpm_sink_contract_fn set,
 						   void *data)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+devm_tcpm_register_sink_contract_ops(struct device *dev,
+				     struct power_supply *supplier,
+				     const struct tcpm_sink_contract_ops *ops,
+				     void *data)
 {
 	return -EOPNOTSUPP;
 }
