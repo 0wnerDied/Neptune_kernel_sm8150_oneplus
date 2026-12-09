@@ -54,6 +54,7 @@ struct wcn3990_path {
 struct wcn3990_slim {
 	struct slim_device *fmd;
 	struct slim_device *ifd;
+	struct device_node *bt_power;
 	struct mutex lock; /* Serializes stream state and port programming. */
 	struct wcn3990_path paths[2];
 	bool feedback;
@@ -312,11 +313,9 @@ static int wcn3990_get_status(struct snd_kcontrol *control, struct snd_ctl_elem_
 {
 	struct snd_soc_component *comp = snd_kcontrol_chip(control);
 	struct wcn3990_slim *wcn = snd_soc_component_get_drvdata(comp);
-	struct device_node *power __free(device_node) =
-		of_parse_phandle(comp->dev->of_node, "qcom,bt-power", 0);
 
-	if (power) {
-		value->value.integer.value[0] = qca_wcn3990_is_powered(power);
+	if (wcn->bt_power) {
+		value->value.integer.value[0] = qca_wcn3990_is_powered(wcn->bt_power);
 		return 0;
 	}
 
@@ -420,6 +419,11 @@ static void wcn3990_put_ifd(void *data)
 	put_device(&ifd->dev);
 }
 
+static void wcn3990_put_bt_power(void *data)
+{
+	of_node_put(data);
+}
+
 static int wcn3990_probe(struct slim_device *sdev)
 {
 	struct slim_eaddr ifd_addr = sdev->e_addr;
@@ -444,6 +448,13 @@ static int wcn3990_probe(struct slim_device *sdev)
 	ret = devm_add_action_or_reset(dev, wcn3990_put_ifd, wcn->ifd);
 	if (ret)
 		return ret;
+
+	wcn->bt_power = of_parse_phandle(dev->of_node, "qcom,bt-power", 0);
+	if (wcn->bt_power) {
+		ret = devm_add_action_or_reset(dev, wcn3990_put_bt_power, wcn->bt_power);
+		if (ret)
+			return ret;
+	}
 
 	slim_set_devicedata(sdev, wcn);
 

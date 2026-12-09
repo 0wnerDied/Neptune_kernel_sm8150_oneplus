@@ -355,7 +355,7 @@ static int tfa9874_setup_registers(struct i2c_client *client, const struct firmw
 
 	for (i = 0; i < count; i++) {
 		const struct tfa9874_pm3_ref *ref = &items[i];
-		unsigned int reg, mask, value;
+		unsigned int reg, mask, value, next;
 		const u8 *data;
 		int prev, ret;
 
@@ -403,12 +403,17 @@ static int tfa9874_setup_registers(struct i2c_client *client, const struct firmw
 			continue;
 		}
 
-		prev = i2c_smbus_read_word_swapped(client, reg);
-		if (prev < 0)
-			return prev;
-		if (ref->type == TFA9874_PM3_BITFIELD && (prev & mask) == value)
-			continue;
-		ret = i2c_smbus_write_word_swapped(client, reg, (prev & ~mask) | value);
+		if (mask == 0xffff) {
+			next = value;
+		} else {
+			prev = i2c_smbus_read_word_swapped(client, reg);
+			if (prev < 0)
+				return prev;
+			next = (prev & ~mask) | value;
+			if (next == prev)
+				continue;
+		}
+		ret = i2c_smbus_write_word_swapped(client, reg, next);
 		if (ret)
 			return ret;
 	}
@@ -1149,6 +1154,7 @@ static struct i2c_driver tfa9874_driver = {
 	.driver = {
 		.name = "tfa9874",
 		.of_match_table = tfa9874_of_match,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = tfa9874_probe,
 };
