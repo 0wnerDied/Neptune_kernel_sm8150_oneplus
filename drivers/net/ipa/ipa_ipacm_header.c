@@ -450,6 +450,26 @@ static int ipa_ipacm_get_header(struct ipa *ipa, void __user *arg)
 	return 0;
 }
 
+int ipa_ipacm_header_cleanup(struct ipa *ipa)
+{
+	struct ipa_ipacm_headers *headers = ipa->ipacm_headers;
+	struct ipa_ipacm_hdr_record *record;
+	unsigned long handle;
+	int ret;
+
+	ipa_ipacm_proc_reset(ipa);
+	if (headers) {
+		xa_for_each(&headers->records, handle, record) {
+			record->deleted = true;
+			record->references = 0;
+		}
+	}
+	ret = ipa_ipacm_header_publish(ipa);
+	if (ret)
+		return ret;
+	return ipa_ipacm_proc_publish(ipa);
+}
+
 long ipa_ipacm_header_ioctl(struct ipa *ipa, unsigned int cmd, unsigned long arg,
 			    void __user *argp, unsigned int ptr_size)
 {

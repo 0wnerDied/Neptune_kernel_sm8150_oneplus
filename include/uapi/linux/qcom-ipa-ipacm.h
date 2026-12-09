@@ -32,12 +32,15 @@
 #define IPA_IPACM_QUERY_EXT		32
 #define IPA_IPACM_QUERY_ENDPOINT	_IOR(IPA_IPACM_IOCTL_MAGIC, 33, __u32)
 #define IPA_IPACM_QUERY_ROUTE_INDEX	34
+#define IPA_IPACM_WRITE_QMAPID		35
 #define IPA_IPACM_MODIFY_FILTER		36
 #define IPA_IPACM_ADD_PROC_CTX		40
 #define IPA_IPACM_DEL_PROC_CTX		41
 #define IPA_IPACM_MODIFY_ROUTE		42
 #define IPA_IPACM_ADD_FILTER_AFTER	44
 #define IPA_IPACM_GET_HW_VERSION	45
+#define IPA_IPACM_CLEANUP		_IO(IPA_IPACM_IOCTL_MAGIC, 56)
+#define IPA_IPACM_QUERY_WLAN_CLIENT	_IO(IPA_IPACM_IOCTL_MAGIC, 57)
 #define IPA_IPACM_NAME_MAX		32
 #define IPA_IPACM_HEADER_MAX		128
 #define IPA_IPACM_FILTER_METADATA	(1U << 14)
@@ -350,6 +353,11 @@ struct ipa_ipacm_proc_add {
 	__u32 handle;
 	__s32 status;
 	__u32 params[5];
+};
+
+struct ipa_ipacm_write_qmapid {
+	__u32 client;
+	__u8 qmap_id;
 };
 
 #endif /* __UAPI_QCOM_IPA_IPACM_H__ */

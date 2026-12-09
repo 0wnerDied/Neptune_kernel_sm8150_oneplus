@@ -4,9 +4,12 @@
  * Copyright (C) 2018-2024 Linaro Ltd.
  */
 
+#include <linux/cleanup.h>
 #include <linux/compat.h>
 #include <linux/fs.h>
+#include <linux/if.h>
 #include <linux/kref.h>
+#include <linux/minmax.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -19,6 +22,7 @@
 
 #include "ipa.h"
 #include "ipa_ipacm.h"
+#include "ipa_ipacm_rmnet.h"
 #include "ipa_mem.h"
 #include "ipa_modem.h"
 #include "ipa_qmi_msg.h"
@@ -88,11 +92,52 @@
 
 #define IPA_QMI_FILTER_TIMEOUT		5000
 #define IPA_WAN_IOC_MAGIC		0x69
-#define IPA_WAN_IOC_FILTER_INDEX		1
+#define IPA_WAN_IOC_FILTER_INDEX	1
+#define IPA_WAN_IOC_SET_DATA_QUOTA	4
+#define IPA_WAN_IOC_SET_TETHER_PIPE	5
+#define IPA_WAN_IOC_RESET_TETHER_STATS	7
 #define IPA_WAN_IOC_INSTALL_FILTER_EX	9
+#define IPA_WAN_IOC_QUERY_TETHER_ALL	10
+#define IPA_WAN_IOC_NOTIFY_WAN_STATE	11
+#define IPA_WAN_IOC_ADD_OFFLOAD_CONN	18
+#define IPA_WAN_IOC_RMV_OFFLOAD_CONN	19
+
+#define IPA_QMI_TETHER_PIPE_MAX		32
 
 /* Fixed wire size of an EX or EX2 match, with all equation slots. */
 #define IPA_QMI_FILTER_SPEC_EX_SZ	173
+
+struct ipa_wan_set_data_quota {
+	char interface_name[IFNAMSIZ];
+	u64 quota_mbytes;
+	u8 set_quota;
+};
+
+struct ipa_wan_set_tether_client_pipe {
+	u32 ipa_client;
+	u8 reset_client;
+	u32 ul_src_pipe_len;
+	u32 ul_src_pipe_list[IPA_QMI_PIPE_MAX];
+	u32 dl_dst_pipe_len;
+	u32 dl_dst_pipe_list[IPA_QMI_PIPE_MAX];
+};
+
+struct ipa_wan_reset_tether_stats {
+	char upstream_iface[IFNAMSIZ];
+	u8 reset_stats;
+};
+
+struct ipa_wan_query_tether_stats_all {
+	char upstream_iface[IFNAMSIZ];
+	u32 ipa_client;
+	u8 reset_stats;
+	u64 tx_bytes;
+	u64 rx_bytes;
+};
+
+struct ipa_wan_notify_wan_state {
+	u8 up;
+};
 
 static_assert(sizeof(struct ipa_ipacm_ext_prop) == 216);
 static_assert(offsetof(struct ipa_ipacm_ext_prop, mux_id) == 196);
@@ -101,12 +146,36 @@ static_assert(offsetof(struct ipa_qmi_install_filter_ex_req, rule_ex2) ==
 	      28208);
 static_assert(sizeof(struct ipa_qmi_filter_installed_req) == 1908);
 static_assert(offsetof(struct ipa_qmi_filter_installed_req, rule_id) == 580);
+static_assert(sizeof(struct ipa_wan_set_data_quota) == 32);
+static_assert(sizeof(struct ipa_wan_set_tether_client_pipe) == 176);
+static_assert(sizeof(struct ipa_wan_reset_tether_stats) == 17);
+static_assert(sizeof(struct ipa_wan_query_tether_stats_all) == 40);
+static_assert(sizeof(struct ipa_wan_notify_wan_state) == 1);
+static_assert(sizeof(struct ipa_qmi_add_offload_conn_req) == 14124);
+static_assert(sizeof(struct ipa_qmi_rmv_offload_conn_req) == 524);
+
+struct ipa_qmi_tether_pipe {
+	u32 client;
+	bool valid;
+	bool uplink;
+};
+
+struct ipa_qmi_offload_entry {
+	u32 rule_id;
+	u32 handle;
+	bool valid;
+};
 
 struct ipa_qmi_ipacm {
 	struct miscdevice misc;
 	struct kref ref;
 	struct mutex ioctl_lock;
+	spinlock_t cache_lock;
 	struct ipa *ipa;
+	struct ipa_qmi_tether_pipe tether_pipes[IPA_QMI_TETHER_PIPE_MAX];
+	struct ipa_qmi_offload_entry offload_cache[IPA_QMI_FILTER_MAX];
+	u32 offload_count;
+	bool wan_up;
 };
 
 struct ipa_qmi_ipacm_rules {
@@ -255,6 +324,342 @@ static int ipa_qmi_ipacm_notify(struct ipa *ipa, struct sockaddr_qrtr *sq,
 	return ipa_qmi_notify_filter(&ipa->qmi, sq, req);
 }
 
+static bool ipa_qmi_offload_ex2_valid(const struct ipa_qmi_filter_spec_ex *rule,
+				      u32 count)
+{
+	for (u32 i = 0; i < count; i++) {
+		const struct ipa_qmi_filter_match *match = &rule[i].match;
+
+		if (match->ip != IPA_QMI_FILTER_IPV4 &&
+		    match->ip != IPA_QMI_FILTER_IPV6)
+			return false;
+		if (match->action < IPA_QMI_FILTER_SRC_NAT ||
+		    match->action > IPA_QMI_FILTER_EXCEPTION ||
+		    match->route_index_valid > 1 || match->mux_id_valid != 1 ||
+		    match->mux_id > U8_MAX || rule[i].hashable > 1 ||
+		    !ipa_qmi_filter_eq_valid(&match->eq))
+			return false;
+	}
+
+	return true;
+}
+
+static int ipa_qmi_ipacm_set_data_quota(struct ipa *ipa,
+					struct sockaddr_qrtr *sq,
+					struct ipa_wan_set_data_quota *data)
+{
+	struct ipa_driver_init_complete_rsp rsp = {};
+	struct ipa_qmi_set_data_quota_req qmi_req = {};
+	u8 mux_id;
+
+	data->interface_name[IFNAMSIZ - 1] = '\0';
+	if (!ipa_ipacm_rmnet_mux(ipa, data->interface_name, &mux_id)) {
+		if (!str_has_prefix(data->interface_name, "rmnet"))
+			return 0;
+		return -ENODEV;
+	}
+
+	if (!data->set_quota)
+		return ipa_qmi_request(&ipa->qmi, sq,
+				       IPA_QMI_STOP_DATA_USAGE_QUOTA,
+				       IPA_QMI_STOP_DATA_USAGE_QUOTA_REQ_SZ,
+				       ipa_qmi_stop_data_quota_req_ei, NULL,
+				       ipa_driver_init_complete_rsp_ei, &rsp);
+
+	qmi_req.apn_quota_valid = 1;
+	qmi_req.apn_quota_count = 1;
+	qmi_req.apn_quota[0].mux_id = mux_id;
+	qmi_req.apn_quota[0].num_mbytes = data->quota_mbytes;
+
+	return ipa_qmi_request(&ipa->qmi, sq, IPA_QMI_SET_DATA_USAGE_QUOTA,
+			       IPA_QMI_SET_DATA_USAGE_QUOTA_REQ_SZ,
+			       ipa_qmi_set_data_quota_req_ei, &qmi_req,
+			       ipa_driver_init_complete_rsp_ei, &rsp);
+}
+
+static int
+ipa_qmi_ipacm_set_tether_pipe(struct ipa_qmi_ipacm *ctx, struct ipa *ipa,
+			      const struct ipa_wan_set_tether_client_pipe *data)
+{
+	u32 pipe;
+
+	if (data->ul_src_pipe_len > ARRAY_SIZE(data->ul_src_pipe_list) ||
+	    data->dl_dst_pipe_len > ARRAY_SIZE(data->dl_dst_pipe_list))
+		return -EINVAL;
+
+	for (u32 i = 0; i < data->ul_src_pipe_len; i++) {
+		pipe = data->ul_src_pipe_list[i];
+		if (pipe >= ARRAY_SIZE(ctx->tether_pipes) ||
+		    pipe >= ipa->endpoint_count)
+			continue;
+		if (data->reset_client) {
+			ctx->tether_pipes[pipe] = (struct ipa_qmi_tether_pipe){};
+		} else {
+			ctx->tether_pipes[pipe].client = data->ipa_client;
+			ctx->tether_pipes[pipe].valid = true;
+			ctx->tether_pipes[pipe].uplink = true;
+		}
+	}
+
+	for (u32 i = 0; i < data->dl_dst_pipe_len; i++) {
+		pipe = data->dl_dst_pipe_list[i];
+		if (pipe >= ARRAY_SIZE(ctx->tether_pipes) ||
+		    pipe >= ipa->endpoint_count)
+			continue;
+		if (data->reset_client) {
+			ctx->tether_pipes[pipe] = (struct ipa_qmi_tether_pipe){};
+		} else {
+			ctx->tether_pipes[pipe].client = data->ipa_client;
+			ctx->tether_pipes[pipe].valid = true;
+			ctx->tether_pipes[pipe].uplink = false;
+		}
+	}
+
+	return 0;
+}
+
+static int ipa_qmi_get_pipe_stats(struct ipa *ipa, struct sockaddr_qrtr *sq,
+				  bool reset,
+				  struct ipa_qmi_get_data_stats_rsp *rsp)
+{
+	struct ipa_qmi_get_data_stats_req qmi_req = {
+		.ipa_stats_type = IPA_QMI_STATS_TYPE_PIPE,
+		.reset_stats_valid = reset ? 1 : 0,
+		.reset_stats = reset ? 1 : 0,
+	};
+
+	return ipa_qmi_request(&ipa->qmi, sq, IPA_QMI_GET_DATA_STATS,
+			       IPA_QMI_GET_DATA_STATS_REQ_SZ,
+			       ipa_qmi_get_data_stats_req_ei, &qmi_req,
+			       ipa_qmi_get_data_stats_rsp_ei, rsp);
+}
+
+static int
+ipa_qmi_ipacm_reset_tether_stats(struct ipa *ipa, struct sockaddr_qrtr *sq,
+				 struct ipa_wan_reset_tether_stats *data)
+{
+	struct ipa_qmi_get_data_stats_rsp *rsp __free(kfree) = NULL;
+	u8 mux_id;
+
+	data->upstream_iface[IFNAMSIZ - 1] = '\0';
+	if (data->upstream_iface[0] &&
+	    !ipa_ipacm_rmnet_mux(ipa, data->upstream_iface, &mux_id))
+		return 0;
+
+	rsp = kzalloc_obj(*rsp);
+	if (!rsp)
+		return -ENOMEM;
+
+	return ipa_qmi_get_pipe_stats(ipa, sq, true, rsp);
+}
+
+static int
+ipa_qmi_ipacm_query_tether_all(struct ipa_qmi_ipacm *ctx, struct ipa *ipa,
+			       struct sockaddr_qrtr *sq,
+			       struct ipa_wan_query_tether_stats_all *data)
+{
+	struct ipa_qmi_get_data_stats_rsp *rsp __free(kfree) = NULL;
+	u32 count;
+	u8 mux_id;
+	int ret;
+
+	data->tx_bytes = 0;
+	data->rx_bytes = 0;
+	data->upstream_iface[IFNAMSIZ - 1] = '\0';
+	if (!ipa_ipacm_rmnet_mux(ipa, data->upstream_iface, &mux_id))
+		return 0;
+
+	rsp = kzalloc_obj(*rsp);
+	if (!rsp)
+		return -ENOMEM;
+
+	ret = ipa_qmi_get_pipe_stats(ipa, sq, !!data->reset_stats, rsp);
+	if (ret)
+		return ret;
+
+	if (rsp->ul_src_pipe_stats_valid) {
+		count = min_t(u32, rsp->ul_src_pipe_stats_count,
+			      ARRAY_SIZE(rsp->ul_src_pipe_stats));
+		for (u32 i = 0; i < count; i++) {
+			const struct ipa_qmi_pipe_stats *st =
+				&rsp->ul_src_pipe_stats[i];
+
+			if (st->pipe_index < ARRAY_SIZE(ctx->tether_pipes) &&
+			    ctx->tether_pipes[st->pipe_index].valid &&
+			    ctx->tether_pipes[st->pipe_index].uplink &&
+			    ctx->tether_pipes[st->pipe_index].client ==
+			    data->ipa_client)
+				data->tx_bytes += st->num_ipv4_bytes +
+						  st->num_ipv6_bytes;
+		}
+	}
+
+	if (rsp->dl_dst_pipe_stats_valid) {
+		count = min_t(u32, rsp->dl_dst_pipe_stats_count,
+			      ARRAY_SIZE(rsp->dl_dst_pipe_stats));
+		for (u32 i = 0; i < count; i++) {
+			const struct ipa_qmi_pipe_stats *st =
+				&rsp->dl_dst_pipe_stats[i];
+
+			if (st->pipe_index < ARRAY_SIZE(ctx->tether_pipes) &&
+			    ctx->tether_pipes[st->pipe_index].valid &&
+			    !ctx->tether_pipes[st->pipe_index].uplink &&
+			    ctx->tether_pipes[st->pipe_index].client ==
+			    data->ipa_client)
+				data->rx_bytes += st->num_ipv4_bytes +
+						  st->num_ipv6_bytes;
+		}
+	}
+
+	return 0;
+}
+
+static void ipa_qmi_clear_offload_cache(struct ipa_qmi_ipacm *ctx)
+{
+	guard(spinlock)(&ctx->cache_lock);
+	memset(ctx->offload_cache, 0, sizeof(ctx->offload_cache));
+	ctx->offload_count = 0;
+}
+
+static int
+ipa_qmi_ipacm_add_offload(struct ipa_qmi_ipacm *ctx, struct ipa *ipa,
+			  struct sockaddr_qrtr *sq,
+			  const struct ipa_qmi_add_offload_conn_req *req)
+{
+	struct ipa_qmi_add_offload_conn_rsp *rsp __free(kfree) = NULL;
+	u32 rule_count = req->rule_ex2_valid ? req->rule_ex2_count : 0;
+	size_t len = 0;
+	int ret;
+
+	if (req->rule_ex2_count > ARRAY_SIZE(req->rule_ex2) ||
+	    req->xlat_count > ARRAY_SIZE(req->xlat))
+		return -EINVAL;
+
+	scoped_guard(spinlock, &ctx->cache_lock) {
+		if (rule_count > IPA_QMI_FILTER_MAX - ctx->offload_count)
+			return -EINVAL;
+	}
+
+	if (req->rule_ex2_valid) {
+		if (!ipa_qmi_offload_ex2_valid(req->rule_ex2,
+					       req->rule_ex2_count))
+			return -EINVAL;
+		len += 4 + IPA_QMI_FILTER_SPEC_EX_SZ * req->rule_ex2_count;
+	}
+	if (req->ipv4_count_valid)
+		len += 7;
+	if (req->ipv6_count_valid)
+		len += 7;
+	if (req->xlat_valid)
+		len += 4 + sizeof(req->xlat[0]) * req->xlat_count;
+	if (req->embedded_mux_valid)
+		len += 7;
+	if (req->default_mhi_path_valid)
+		len += 4;
+
+	rsp = kzalloc_obj(*rsp);
+	if (!rsp)
+		return -ENOMEM;
+
+	ret = ipa_qmi_request(&ipa->qmi, sq, IPA_QMI_ADD_OFFLOAD_CONNECTION,
+			      len, ipa_qmi_add_offload_conn_req_ei,
+			      len ? req : NULL,
+			      ipa_qmi_add_offload_conn_rsp_ei, rsp);
+	if (ret)
+		return ret;
+
+	if (!rule_count)
+		return 0;
+
+	if (!rsp->mapping_valid || rsp->mapping_count != rule_count)
+		return -ERANGE;
+
+	for (u32 i = 0; i < rule_count; i++) {
+		if (rsp->mapping[i].identifier != req->rule_ex2[i].rule_id)
+			return -EINVAL;
+	}
+
+	guard(spinlock)(&ctx->cache_lock);
+	if (rule_count > IPA_QMI_FILTER_MAX - ctx->offload_count)
+		return -EINVAL;
+	for (u32 i = 0; i < rule_count; i++) {
+		u32 slot;
+
+		for (slot = 0; slot < ARRAY_SIZE(ctx->offload_cache); slot++) {
+			if (!ctx->offload_cache[slot].valid)
+				break;
+		}
+		if (slot == ARRAY_SIZE(ctx->offload_cache))
+			return -EINVAL;
+
+		ctx->offload_cache[slot].rule_id = rsp->mapping[i].identifier;
+		ctx->offload_cache[slot].handle = rsp->mapping[i].handle;
+		ctx->offload_cache[slot].valid = true;
+		ctx->offload_count++;
+	}
+
+	return 0;
+}
+
+static int
+ipa_qmi_ipacm_rmv_offload(struct ipa_qmi_ipacm *ctx, struct ipa *ipa,
+			  struct sockaddr_qrtr *sq,
+			  struct ipa_qmi_rmv_offload_conn_req *req)
+{
+	struct ipa_driver_init_complete_rsp rsp = {};
+	u32 slots[IPA_QMI_FILTER_MAX];
+	u32 count = req->mapping_valid ? req->mapping_count : 0;
+	size_t len = 0;
+
+	if ((!req->clean_all_valid && !count) ||
+	    req->mapping_count > ARRAY_SIZE(req->mapping))
+		return -EINVAL;
+
+	scoped_guard(spinlock, &ctx->cache_lock) {
+		if (count > ctx->offload_count)
+			return -EINVAL;
+
+		for (u32 i = 0; i < count; i++) {
+			u32 id = req->mapping[i].identifier;
+			u32 slot;
+
+			for (slot = 0; slot < ARRAY_SIZE(ctx->offload_cache);
+			     slot++) {
+				if (ctx->offload_cache[slot].valid &&
+				    ctx->offload_cache[slot].rule_id == id)
+					break;
+			}
+			if (slot == ARRAY_SIZE(ctx->offload_cache))
+				return -EINVAL;
+			slots[i] = slot;
+		}
+
+		for (u32 i = 0; i < count; i++) {
+			u32 slot = slots[i];
+
+			req->mapping[i].handle = ctx->offload_cache[slot].handle;
+			ctx->offload_cache[slot].valid = false;
+			ctx->offload_count--;
+		}
+
+		if (req->clean_all_valid && req->clean_all) {
+			memset(ctx->offload_cache, 0,
+			       sizeof(ctx->offload_cache));
+			ctx->offload_count = 0;
+		}
+	}
+
+	if (req->mapping_valid)
+		len += 4 + sizeof(req->mapping[0]) * req->mapping_count;
+	if (req->clean_all_valid)
+		len += 4;
+
+	return ipa_qmi_request(&ipa->qmi, sq, IPA_QMI_RMV_OFFLOAD_CONNECTION,
+			       len, ipa_qmi_rmv_offload_conn_req_ei,
+			       len ? req : NULL,
+			       ipa_driver_init_complete_rsp_ei, &rsp);
+}
+
 static void ipa_qmi_ipacm_free(struct kref *ref)
 {
 	struct ipa_qmi_ipacm *ctx = container_of(ref, struct ipa_qmi_ipacm, ref);
@@ -290,18 +695,55 @@ static long ipa_qmi_ipacm_ioctl_arg(struct file *file, unsigned int cmd,
 	struct ipa_qmi_ipacm *ctx = file->private_data;
 	struct sockaddr_qrtr sq;
 	struct ipa *ipa;
+	bool need_modem = true;
+	bool copy_back = true;
+	unsigned int nr;
 	void *req;
 	size_t size;
 	int ret;
 
-	if (cmd == _IOC(_IOC_READ | _IOC_WRITE, IPA_WAN_IOC_MAGIC,
-			IPA_WAN_IOC_INSTALL_FILTER_EX, ptr_size))
-		size = sizeof(struct ipa_qmi_install_filter_ex_req);
-	else if (cmd == _IOC(_IOC_READ | _IOC_WRITE, IPA_WAN_IOC_MAGIC,
-			     IPA_WAN_IOC_FILTER_INDEX, ptr_size))
-		size = sizeof(struct ipa_qmi_filter_installed_req);
-	else
+	if (_IOC_DIR(cmd) != (_IOC_READ | _IOC_WRITE) ||
+	    _IOC_TYPE(cmd) != IPA_WAN_IOC_MAGIC ||
+	    _IOC_SIZE(cmd) != ptr_size)
 		return -ENOTTY;
+
+	nr = _IOC_NR(cmd);
+	switch (nr) {
+	case IPA_WAN_IOC_FILTER_INDEX:
+		size = sizeof(struct ipa_qmi_filter_installed_req);
+		break;
+	case IPA_WAN_IOC_SET_DATA_QUOTA:
+		size = sizeof(struct ipa_wan_set_data_quota);
+		break;
+	case IPA_WAN_IOC_SET_TETHER_PIPE:
+		size = sizeof(struct ipa_wan_set_tether_client_pipe);
+		need_modem = false;
+		copy_back = false;
+		break;
+	case IPA_WAN_IOC_RESET_TETHER_STATS:
+		size = sizeof(struct ipa_wan_reset_tether_stats);
+		copy_back = false;
+		break;
+	case IPA_WAN_IOC_INSTALL_FILTER_EX:
+		size = sizeof(struct ipa_qmi_install_filter_ex_req);
+		break;
+	case IPA_WAN_IOC_QUERY_TETHER_ALL:
+		size = sizeof(struct ipa_wan_query_tether_stats_all);
+		break;
+	case IPA_WAN_IOC_NOTIFY_WAN_STATE:
+		size = sizeof(struct ipa_wan_notify_wan_state);
+		need_modem = false;
+		copy_back = false;
+		break;
+	case IPA_WAN_IOC_ADD_OFFLOAD_CONN:
+		size = sizeof(struct ipa_qmi_add_offload_conn_req);
+		break;
+	case IPA_WAN_IOC_RMV_OFFLOAD_CONN:
+		size = sizeof(struct ipa_qmi_rmv_offload_conn_req);
+		break;
+	default:
+		return -ENOTTY;
+	}
 
 	req = vmemdup_user(arg, size);
 	if (IS_ERR(req))
@@ -309,16 +751,55 @@ static long ipa_qmi_ipacm_ioctl_arg(struct file *file, unsigned int cmd,
 
 	scoped_guard(mutex, &ctx->ioctl_lock) {
 		ipa = ctx->ipa;
-		if (!ipa)
+		if (!ipa) {
 			ret = -ENODEV;
-		else if (!ipa_qmi_get_modem(&ipa->qmi, &sq, true))
+		} else if (need_modem &&
+			   !ipa_qmi_get_modem(&ipa->qmi, &sq, true)) {
 			ret = -EAGAIN;
-		else if (_IOC_NR(cmd) == IPA_WAN_IOC_INSTALL_FILTER_EX)
-			ret = ipa_qmi_install_filter_ex(ipa, &sq, req);
-		else
-			ret = ipa_qmi_ipacm_notify(ipa, &sq, req);
+		} else {
+			switch (nr) {
+			case IPA_WAN_IOC_FILTER_INDEX:
+				ret = ipa_qmi_ipacm_notify(ipa, &sq, req);
+				break;
+			case IPA_WAN_IOC_SET_DATA_QUOTA:
+				ret = ipa_qmi_ipacm_set_data_quota(ipa, &sq,
+								   req);
+				break;
+			case IPA_WAN_IOC_SET_TETHER_PIPE:
+				ret = ipa_qmi_ipacm_set_tether_pipe(ctx, ipa,
+								    req);
+				break;
+			case IPA_WAN_IOC_RESET_TETHER_STATS:
+				ret = ipa_qmi_ipacm_reset_tether_stats(ipa, &sq,
+								       req);
+				break;
+			case IPA_WAN_IOC_INSTALL_FILTER_EX:
+				ret = ipa_qmi_install_filter_ex(ipa, &sq, req);
+				break;
+			case IPA_WAN_IOC_QUERY_TETHER_ALL:
+				ret = ipa_qmi_ipacm_query_tether_all(ctx, ipa,
+								     &sq, req);
+				break;
+			case IPA_WAN_IOC_NOTIFY_WAN_STATE:
+				ctx->wan_up =
+					!!((const struct ipa_wan_notify_wan_state *)req)->up;
+				ret = 0;
+				break;
+			case IPA_WAN_IOC_ADD_OFFLOAD_CONN:
+				ret = ipa_qmi_ipacm_add_offload(ctx, ipa, &sq,
+								req);
+				break;
+			case IPA_WAN_IOC_RMV_OFFLOAD_CONN:
+				ret = ipa_qmi_ipacm_rmv_offload(ctx, ipa, &sq,
+								req);
+				break;
+			default:
+				ret = -ENOTTY;
+				break;
+			}
+		}
 	}
-	if (!ret && copy_to_user(arg, req, size))
+	if (!ret && copy_back && copy_to_user(arg, req, size))
 		ret = -EFAULT;
 	kvfree(req);
 
@@ -362,6 +843,7 @@ static int ipa_qmi_ipacm_start(struct ipa *ipa)
 
 	kref_init(&ctx->ref);
 	mutex_init(&ctx->ioctl_lock);
+	spin_lock_init(&ctx->cache_lock);
 	ctx->ipa = ipa;
 	ctx->misc.minor = MISC_DYNAMIC_MINOR;
 	ctx->misc.name = "wwan_ioctl";
@@ -606,6 +1088,12 @@ static void ipa_server_bye(struct qmi_handle *qmi, unsigned int node)
 	/* The modem client and server go away at the same time. */
 	ipa_qmi->indication_requested = false;
 	ipa_qmi->indication_sent = false;
+	{
+		struct ipa_qmi_ipacm *ctx = READ_ONCE(ipa_qmi->ipacm);
+
+		if (ctx)
+			ipa_qmi_clear_offload_cache(ctx);
+	}
 	if (rcu_access_pointer(ipa_qmi->rules)) {
 		ret = ipa_ipacm_install_modem_rules(ipa, NULL, 0);
 		if (ret)
@@ -1101,8 +1589,9 @@ int ipa_qmi_setup(struct ipa *ipa)
 	ipa_qmi->initial_boot = true;
 	ipa_qmi->stopping = false;
 
-	client_size = ipacm ? IPA_QMI_INSTALL_FILTER_EX_RSP_SZ :
-			     IPA_QMI_CLIENT_MAX_RCV_SZ;
+	client_size = ipacm ? max_t(size_t, IPA_QMI_INSTALL_FILTER_EX_RSP_SZ,
+				    IPA_QMI_GET_DATA_STATS_RSP_SZ) :
+			      IPA_QMI_CLIENT_MAX_RCV_SZ;
 	server_size = ipacm ? IPA_QMI_INSTALL_FILTER_REQ_SZ :
 			     IPA_QMI_SERVER_MAX_RCV_SZ;
 	server_handlers = &ipa_server_msg_handlers[ipacm ?

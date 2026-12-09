@@ -34,6 +34,7 @@
 enum ipa_wdi2_command {
 	IPA_WDI2_TX_SETUP	= 0x60,
 	IPA_WDI2_RX_SETUP	= 0x61,
+	IPA_WDI2_RX_EXT_CFG	= 0x62,
 	IPA_WDI2_ENABLE		= 0x63,
 	IPA_WDI2_DISABLE	= 0x64,
 	IPA_WDI2_SUSPEND	= 0x65,
@@ -225,6 +226,36 @@ bool ipa_wdi2_rx_is_source(struct ipa *ipa, u32 endpoint)
 	const struct ipa_endpoint *source = ipa->name_map[IPA_ENDPOINT_UC_WLAN_TX];
 
 	return source && source->endpoint_id == endpoint;
+}
+
+int ipa_wdi2_write_qmap_id(struct ipa *ipa, u32 endpoint, u8 qmap_id)
+{
+	struct ipa_wdi2 *wdi = ipa->wdi2;
+	struct ipa_wdi2_channel *channel;
+	u32 param;
+	int ret;
+
+	if (!wdi || !ipa_wdi2_rx_is_source(ipa, endpoint))
+		return -EINVAL;
+
+	guard(mutex)(&wdi->lock);
+	channel = &wdi->channels[IPA_WDI2_RX];
+	if (channel->state == IPA_WDI2_DISCONNECTED ||
+	    channel->state == IPA_WDI2_FAULTED)
+		return 0;
+
+	ret = pm_runtime_resume_and_get(ipa->dev);
+	if (ret < 0)
+		return ret;
+
+	param = (endpoint & 0xff) | ((u32)qmap_id << 8);
+	ret = ipa_uc_command(ipa, IPA_WDI2_RX_EXT_CFG, param, IPA_WDI2_SUCCESS);
+	pm_runtime_put_autosuspend(ipa->dev);
+	if (ret)
+		dev_warn_ratelimited(ipa->dev,
+				     "failed to write WDI2 QMAP ID %u on ep %u: %d\n",
+				     qmap_id, endpoint, ret);
+	return 0;
 }
 
 void ipa_wdi2_rx(struct ipa *ipa, const void *data, u32 len, u32 metadata)
