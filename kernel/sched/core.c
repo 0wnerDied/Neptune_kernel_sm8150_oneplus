@@ -1846,15 +1846,22 @@ uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
 	int ret = 0;
 
 	if (clamp_id == UCLAMP_MIN) {
-		unsigned int compat_min = schedtune_compat_min(p);
+		struct uclamp_se compat_min = schedtune_compat_min(p);
 
-		if (compat_min > uc_req.value) {
+		if (compat_min.value > uc_req.value) {
 			struct uclamp_se limit = uclamp_tg_restrict(p, UCLAMP_MAX);
-			unsigned int value = min3(compat_min, (unsigned int)limit.value,
-						  (unsigned int)uclamp_default[UCLAMP_MAX].value);
+			struct uclamp_se max_limit = uclamp_default[UCLAMP_MAX];
 
-			if (value > uc_req.value)
-				uclamp_se_set(&uc_req, value, false);
+			if (max_limit.value < limit.value)
+				limit = max_limit;
+
+			if (compat_min.value <= limit.value) {
+				uc_req = compat_min;
+			} else if (limit.value > uc_req.value) {
+				uc_req = limit;
+				uc_req.user_defined = false;
+				uc_req.active = false;
+			}
 		}
 	}
 

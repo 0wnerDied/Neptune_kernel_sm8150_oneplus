@@ -3761,11 +3761,11 @@ unsigned long uclamp_eff_value(struct task_struct *p, enum uclamp_id clamp_id);
 void uclamp_update_active(struct task_struct *p);
 
 #ifdef CONFIG_SCHEDTUNE_COMPAT
-unsigned int schedtune_compat_min(struct task_struct *p);
+struct uclamp_se schedtune_compat_min(struct task_struct *p);
 #else
-static inline unsigned int schedtune_compat_min(struct task_struct *p)
+static inline struct uclamp_se schedtune_compat_min(struct task_struct *p)
 {
-	return 0;
+	return (struct uclamp_se){};
 }
 #endif
 
