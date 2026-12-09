@@ -427,12 +427,21 @@ static int cam_sync_wait(struct cam_sync_session *session,
 	unsigned long timeout;
 	long ret;
 
-	mutex_lock(&session->mutex);
-	handle = cam_sync_lookup(session, wait->sync_obj);
-	fence = dma_fence_get(handle ? handle->fence : NULL);
-	mutex_unlock(&session->mutex);
-	if (!fence)
+	if (wait->sync_obj <= 0)
 		return -EINVAL;
+
+	scoped_guard(rcu) {
+		handle = xa_load(&session->handles, wait->sync_obj);
+		if (!handle || READ_ONCE(handle->retired))
+			return -EINVAL;
+		fence = dma_fence_get_rcu(handle->fence);
+		if (!fence)
+			return -EINVAL;
+		if (READ_ONCE(handle->retired)) {
+			dma_fence_put(fence);
+			return -EINVAL;
+		}
+	}
 
 	timeout = msecs_to_jiffies(min_t(u64, wait->timeout_ms, UINT_MAX));
 	ret = dma_fence_wait_timeout(fence, true, timeout);
