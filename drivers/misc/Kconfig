@@ -606,7 +606,7 @@ config ONEPLUS_BOOT_MODE
 
 config ONEPLUS_ALERT_SLIDER
 	tristate "OnePlus 7 Pro alert slider"
-	depends on OF && GPIOLIB
+	depends on OF && GPIOLIB && INPUT
 	help
 	  Report the position of the OnePlus 7 Pro mechanical alert slider
 	  using the uevents expected by the Android tri-state key daemon.

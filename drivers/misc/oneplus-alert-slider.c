@@ -1,22 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/bitops.h>
+#include <linux/cleanup.h>
 #include <linux/device.h>
 #include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
+#include <linux/input.h>
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/kobject.h>
 #include <linux/log2.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
+#include <linux/proc_fs.h>
 #include <linux/property.h>
+#include <linux/seq_file.h>
+#include <linux/sysfs.h>
 #include <linux/workqueue.h>
 
-#define SLIDER_DEBOUNCE_MS	15
-#define SLIDER_INITIAL_DELAY	(5 * HZ)
+#define SLIDER_DEBOUNCE_MS		15
+#define SLIDER_BOOT_SYNC_FIRST_S	5
+#define SLIDER_BOOT_SYNC_SECOND_S	15
 
 enum oneplus_slider_contact {
 	SLIDER_SILENT,
@@ -25,36 +32,70 @@ enum oneplus_slider_contact {
 	SLIDER_NUM_CONTACTS,
 };
 
+enum oneplus_slider_state {
+	SLIDER_STATE_UNKNOWN = 0,
+	SLIDER_STATE_SILENT = 1,
+	SLIDER_STATE_VIBRATE = 2,
+	SLIDER_STATE_RING = 3,
+};
+
 struct oneplus_slider {
 	struct device *dev;
 	struct gpio_descs *contacts;
+	struct input_dev *input;
+	struct proc_dir_entry *proc_dir;
+	struct mutex lock;
 	struct delayed_work work;
+	struct delayed_work boot_sync_work;
 	int irqs[SLIDER_NUM_CONTACTS];
 	unsigned long reported;
-	bool initial_pending;
+	unsigned int state;
+	unsigned int boot_sync_stage;
 	bool wake_armed;
 };
 
-static void oneplus_slider_debounce(struct oneplus_slider *slider)
+static unsigned int oneplus_slider_active_to_state(unsigned long active)
 {
-	/* An early edge must not advance the initial Android report. */
-	if (!READ_ONCE(slider->initial_pending))
-		mod_delayed_work(system_freezable_wq, &slider->work,
-				 msecs_to_jiffies(SLIDER_DEBOUNCE_MS));
+	if (active & BIT(SLIDER_SILENT))
+		return SLIDER_STATE_SILENT;
+	if (active & BIT(SLIDER_VIBRATE))
+		return SLIDER_STATE_VIBRATE;
+	if (active & BIT(SLIDER_RING))
+		return SLIDER_STATE_RING;
+	return SLIDER_STATE_UNKNOWN;
 }
 
-static void oneplus_slider_sample(struct work_struct *work)
+static unsigned int oneplus_slider_state_to_key(unsigned int state)
 {
-	struct oneplus_slider *slider =
-		container_of(to_delayed_work(work), struct oneplus_slider, work);
+	switch (state) {
+	case SLIDER_STATE_SILENT:
+		return KEY_F1;
+	case SLIDER_STATE_VIBRATE:
+		return KEY_F2;
+	case SLIDER_STATE_RING:
+		return KEY_F3;
+	default:
+		return KEY_RESERVED;
+	}
+}
+
+static void oneplus_slider_debounce(struct oneplus_slider *slider)
+{
+	mod_delayed_work(system_freezable_wq, &slider->work,
+			 msecs_to_jiffies(SLIDER_DEBOUNCE_MS));
+}
+
+static void oneplus_slider_report(struct oneplus_slider *slider, bool force)
+{
 	struct gpio_descs *contacts = slider->contacts;
 	char name[] = "NAME=soc:tri_state_key";
-	char state[sizeof("STATE=USB=0\nUSB-HOST=0\n(null)=0")];
-	char *envp[3] = { name, state, NULL };
+	char state_env[sizeof("STATE=USB=0\nUSB-HOST=0\n(null)=0")];
+	char *envp[3] = { name, state_env, NULL };
 	unsigned long active = 0;
+	unsigned int pos, key;
 	int ret;
 
-	WRITE_ONCE(slider->initial_pending, false);
+	guard(mutex)(&slider->lock);
 	ret = gpiod_get_array_value_cansleep(contacts->ndescs, contacts->desc,
 					     contacts->info, &active);
 	if (ret) {
@@ -62,11 +103,17 @@ static void oneplus_slider_sample(struct work_struct *work)
 		return;
 	}
 
-	if (!is_power_of_2(active) || active == slider->reported)
+	if (!is_power_of_2(active))
+		return;
+
+	pos = oneplus_slider_active_to_state(active);
+	WRITE_ONCE(slider->state, pos);
+
+	if (!force && active == slider->reported)
 		return;
 
 	/* The Android daemon expects the original extcon field names. */
-	snprintf(state, sizeof(state), "STATE=USB=%d\nUSB-HOST=%d\n(null)=%d",
+	snprintf(state_env, sizeof(state_env), "STATE=USB=%d\nUSB-HOST=%d\n(null)=%d",
 		 !(active & BIT(SLIDER_RING)), !(active & BIT(SLIDER_VIBRATE)),
 		 !(active & BIT(SLIDER_SILENT)));
 	ret = kobject_uevent_env(&slider->dev->kobj, KOBJ_CHANGE, envp);
@@ -75,7 +122,120 @@ static void oneplus_slider_sample(struct work_struct *work)
 		return;
 	}
 
+	key = oneplus_slider_state_to_key(pos);
+	if (slider->input && key != KEY_RESERVED) {
+		input_report_key(slider->input, key, 1);
+		input_sync(slider->input);
+		input_report_key(slider->input, key, 0);
+		input_sync(slider->input);
+	}
+
 	slider->reported = active;
+}
+
+static void oneplus_slider_sample(struct work_struct *work)
+{
+	struct oneplus_slider *slider =
+		container_of(to_delayed_work(work), struct oneplus_slider, work);
+
+	oneplus_slider_report(slider, false);
+}
+
+static void oneplus_slider_boot_sync(struct work_struct *work)
+{
+	struct oneplus_slider *slider =
+		container_of(to_delayed_work(work), struct oneplus_slider,
+			     boot_sync_work);
+
+	oneplus_slider_report(slider, true);
+
+	if (slider->boot_sync_stage == 0) {
+		slider->boot_sync_stage = 1;
+		queue_delayed_work(system_freezable_wq, &slider->boot_sync_work,
+				   (SLIDER_BOOT_SYNC_SECOND_S - SLIDER_BOOT_SYNC_FIRST_S) * HZ);
+	} else {
+		slider->boot_sync_stage = 2;
+	}
+}
+
+static ssize_t state_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	struct oneplus_slider *slider = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(slider->state));
+}
+static DEVICE_ATTR_RO(state);
+
+static struct attribute *oneplus_slider_attrs[] = {
+	&dev_attr_state.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(oneplus_slider);
+
+static int oneplus_slider_proc_show(struct seq_file *m, void *v)
+{
+	struct oneplus_slider *slider = m->private;
+
+	seq_printf(m, "%u\n", READ_ONCE(slider->state));
+	return 0;
+}
+
+static void oneplus_slider_remove_proc(void *data)
+{
+	struct oneplus_slider *slider = data;
+
+	proc_remove(slider->proc_dir);
+}
+
+static int oneplus_slider_setup_proc(struct device *dev,
+				     struct oneplus_slider *slider)
+{
+	struct proc_dir_entry *entry;
+
+	slider->proc_dir = proc_mkdir("tristatekey", NULL);
+	if (!slider->proc_dir)
+		return 0;
+
+	entry = proc_create_single_data("tri_state", 0444, slider->proc_dir,
+					oneplus_slider_proc_show, slider);
+	if (!entry) {
+		proc_remove(slider->proc_dir);
+		slider->proc_dir = NULL;
+		return -ENOMEM;
+	}
+
+	return devm_add_action_or_reset(dev, oneplus_slider_remove_proc, slider);
+}
+
+static int oneplus_slider_setup_input(struct device *dev,
+				      struct oneplus_slider *slider)
+{
+	struct input_dev *input;
+
+	input = devm_input_allocate_device(dev);
+	if (!input)
+		return -ENOMEM;
+
+	input->name = "oplus,tri-state-key";
+	input->id.bustype = BUS_HOST;
+	input_set_capability(input, EV_KEY, KEY_F1);
+	input_set_capability(input, EV_KEY, KEY_F2);
+	input_set_capability(input, EV_KEY, KEY_F3);
+
+	slider->input = input;
+	return input_register_device(input);
+}
+
+static void oneplus_slider_read_initial(struct oneplus_slider *slider)
+{
+	struct gpio_descs *contacts = slider->contacts;
+	unsigned long active = 0;
+
+	if (!gpiod_get_array_value_cansleep(contacts->ndescs, contacts->desc,
+					    contacts->info, &active) &&
+	    is_power_of_2(active))
+		WRITE_ONCE(slider->state, oneplus_slider_active_to_state(active));
 }
 
 static irqreturn_t oneplus_slider_irq(int irq, void *data)
@@ -98,6 +258,10 @@ static int oneplus_slider_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	slider->dev = dev;
+	ret = devm_mutex_init(dev, &slider->lock);
+	if (ret)
+		return ret;
+
 	slider->contacts = devm_gpiod_get_array(dev, "slider", GPIOD_IN);
 	if (IS_ERR(slider->contacts))
 		return dev_err_probe(dev, PTR_ERR(slider->contacts),
@@ -111,11 +275,25 @@ static int oneplus_slider_probe(struct platform_device *pdev)
 			return ret;
 	}
 
+	ret = oneplus_slider_setup_input(dev, slider);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to register slider input device\n");
+
+	ret = oneplus_slider_setup_proc(dev, slider);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to create slider procfs entry\n");
+
 	ret = devm_delayed_work_autocancel(dev, &slider->work, oneplus_slider_sample);
 	if (ret)
 		return ret;
 
-	slider->initial_pending = true;
+	ret = devm_delayed_work_autocancel(dev, &slider->boot_sync_work,
+					   oneplus_slider_boot_sync);
+	if (ret)
+		return ret;
+
+	oneplus_slider_read_initial(slider);
+
 	for (i = 0; i < SLIDER_NUM_CONTACTS; i++) {
 		ret = gpiod_to_irq(slider->contacts->desc[i]);
 		if (ret < 0)
@@ -130,9 +308,9 @@ static int oneplus_slider_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, slider);
-	/* Give the Android daemon time to subscribe before the first report. */
-	queue_delayed_work(system_freezable_wq, &slider->work,
-			   SLIDER_INITIAL_DELAY);
+	/* Re-emit the slider position at 5s and 15s for late Android listeners. */
+	queue_delayed_work(system_freezable_wq, &slider->boot_sync_work,
+			   SLIDER_BOOT_SYNC_FIRST_S * HZ);
 	return 0;
 }
 
@@ -186,6 +364,7 @@ static struct platform_driver oneplus_slider_driver = {
 	.driver = {
 		.name = "oneplus-alert-slider",
 		.of_match_table = oneplus_slider_of_match,
+		.dev_groups = oneplus_slider_groups,
 		.pm = pm_sleep_ptr(&oneplus_slider_pm),
 	},
 };
