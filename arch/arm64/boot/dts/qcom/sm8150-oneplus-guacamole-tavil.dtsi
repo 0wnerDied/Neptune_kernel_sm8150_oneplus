@@ -48,7 +48,7 @@
 			};
 
 			platform {
-				sound-dai = <&q6routing>;
+				sound-dai = <&q6routing 0>;
 			};
 
 			codec {
@@ -64,7 +64,7 @@
 			};
 
 			platform {
-				sound-dai = <&q6routing>;
+				sound-dai = <&q6routing 0>;
 			};
 
 			codec {

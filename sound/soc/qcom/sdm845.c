@@ -42,6 +42,7 @@
 #define GUACAMOLE_BT_RX_CHANNEL		157
 #define GUACAMOLE_BT_TX_CHANNEL		161
 #define GUACAMOLE_QUAT_MI2S_BCLK	(DEFAULT_SAMPLE_RATE_48K * 2 * 32)
+#define GUACAMOLE_SLIM0_HOSTLESS_PCM	5
 #define GUACAMOLE_VI_PCM_DEVICE		35
 #define GUACAMOLE_A2DP_ABR_PCM		40
 #define GUACAMOLE_ULTRASOUND_RX_PCM	37
@@ -78,6 +79,8 @@ struct sdm845_snd_data {
 	bool slim_port_setup;
 	struct mutex bt_rate_lock; /* Protects paired RX and TX rate updates. */
 	unsigned int bt_rate[SNDRV_PCM_STREAM_LAST + 1];
+	struct mutex slim_tx_lock; /* Protects SLIM TX channel count updates. */
+	unsigned int slim_tx_channels[2];
 	bool stream_prepared[AFE_PORT_MAX];
 	struct pinctrl *quat_pinctrl;
 	struct pinctrl_state *quat_mi2s_active;
@@ -165,6 +168,58 @@ static const struct snd_kcontrol_new guacamole_bt_controls[] = {
 		     guacamole_bt_rate_get, guacamole_bt_rate_put),
 	SOC_ENUM_EXT("BT SampleRate TX", guacamole_bt_rate_tx,
 		     guacamole_bt_rate_get, guacamole_bt_rate_put),
+};
+
+static const char * const guacamole_slim_tx_ch_names[] = {
+	"One", "Two", "Three", "Four",
+};
+
+static SOC_ENUM_SINGLE_DECL(guacamole_slim0_tx_chs, SND_SOC_NOPM, 0,
+			    guacamole_slim_tx_ch_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim1_tx_chs, SND_SOC_NOPM, 1,
+			    guacamole_slim_tx_ch_names);
+
+static int guacamole_slim_tx_ch_get(struct snd_kcontrol *control,
+				    struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(control);
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	unsigned int idx = e->shift_l;
+
+	if (idx >= ARRAY_SIZE(data->slim_tx_channels))
+		return -EINVAL;
+
+	guard(mutex)(&data->slim_tx_lock);
+	value->value.enumerated.item[0] = data->slim_tx_channels[idx] - 1;
+	return 0;
+}
+
+static int guacamole_slim_tx_ch_put(struct snd_kcontrol *control,
+				    struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(control);
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	unsigned int idx = e->shift_l;
+	unsigned int item = value->value.enumerated.item[0];
+
+	if (idx >= ARRAY_SIZE(data->slim_tx_channels) || item >= e->items)
+		return -EINVAL;
+
+	guard(mutex)(&data->slim_tx_lock);
+	if (data->slim_tx_channels[idx] == item + 1)
+		return 0;
+
+	data->slim_tx_channels[idx] = item + 1;
+	return 1;
+}
+
+static const struct snd_kcontrol_new guacamole_slim_tx_controls[] = {
+	SOC_ENUM_EXT("SLIM_0_TX Channels", guacamole_slim0_tx_chs,
+		     guacamole_slim_tx_ch_get, guacamole_slim_tx_ch_put),
+	SOC_ENUM_EXT("SLIM_1_TX Channels", guacamole_slim1_tx_chs,
+		     guacamole_slim_tx_ch_get, guacamole_slim_tx_ch_put),
 };
 
 static int guacamole_receiver_power_off(struct guacamole_receiver_power *power)
@@ -366,6 +421,12 @@ static bool guacamole_is_a2dp_abr(struct snd_soc_card *card, struct snd_soc_dai_
 	       !strcmp(link->name, Q6ROUTING_BT_ABR_LINK);
 }
 
+static bool guacamole_is_slim0_hostless(struct snd_soc_card *card, struct snd_soc_dai_link *link)
+{
+	return sdm845_is_guacamole_card(card) && link->dynamic &&
+	       !strcmp(link->name, Q6ROUTING_SLIM0_HL_LINK);
+}
+
 static bool guacamole_is_ultrasound_tx(struct snd_soc_card *card, struct snd_soc_dai_link *link)
 {
 	return IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) && sdm845_is_guacamole_card(card) &&
@@ -441,6 +502,7 @@ static int guacamole_snd_late_probe(struct snd_soc_card *card)
 {
 	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
 	struct snd_soc_pcm_runtime *rtd;
+	bool has_bt = false;
 	int ret;
 
 	if (data->receiver_power.bob) {
@@ -449,11 +511,21 @@ static int guacamole_snd_late_probe(struct snd_soc_card *card)
 			return ret;
 	}
 
+	ret = snd_soc_add_card_controls(card, guacamole_slim_tx_controls,
+					ARRAY_SIZE(guacamole_slim_tx_controls));
+	if (ret)
+		return ret;
+
 	for_each_card_rtds(card, rtd) {
-		if (sdm845_is_guacamole_bt_link(rtd))
-			return snd_soc_add_card_controls(card, guacamole_bt_controls,
-							 ARRAY_SIZE(guacamole_bt_controls));
+		if (sdm845_is_guacamole_bt_link(rtd)) {
+			has_bt = true;
+			break;
+		}
 	}
+
+	if (has_bt)
+		return snd_soc_add_card_controls(card, guacamole_bt_controls,
+						 ARRAY_SIZE(guacamole_bt_controls));
 
 	return 0;
 }
@@ -483,6 +555,7 @@ static int sdm845_slim_snd_hw_params(struct snd_pcm_substream *substream,
 
 		if (sdm845_is_guacamole_card(rtd->card) &&
 		    (cpu_dai->id == SLIMBUS_6_RX || cpu_dai->id == SLIMBUS_0_TX ||
+		     cpu_dai->id == SLIMBUS_1_TX ||
 		     guacamole_is_ultrasound_tx(rtd->card, rtd->dai_link)) &&
 		    (playback ? rx_ch_cnt : tx_ch_cnt) != params_channels(params))
 			return -EINVAL;
@@ -684,6 +757,11 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 		return 0;
 	}
 
+	if (guacamole_is_slim0_hostless(card, link)) {
+		rtd->id = GUACAMOLE_SLIM0_HOSTLESS_PCM;
+		return 0;
+	}
+
 	if (link->no_pcm && cpu_dai->id == DISPLAY_PORT_RX && sdm845_is_guacamole_card(card))
 		return guacamole_dp_audio_init(rtd, &pdata->dp);
 
@@ -712,6 +790,9 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 			break;
 		case MSM_FRONTEND_DAI_MULTIMEDIA8:
 			rtd->id = 17;
+			break;
+		case MSM_FRONTEND_DAI_MULTIMEDIA9:
+			rtd->id = 27;
 			break;
 		case MSM_FRONTEND_DAI_MULTIMEDIA10:
 			rtd->id = 16;
@@ -1166,14 +1247,21 @@ static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 			snd_mask_none(fmt);
 			break;
 		case SLIMBUS_0_TX:
-		case SLIMBUS_1_TX:
-			channels->min = 1;
-			channels->max = 1;
+		case SLIMBUS_1_TX: {
+			struct sdm845_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+			struct snd_soc_dai *codec = snd_soc_rtd_to_codec(rtd, 0);
+			unsigned int idx = port_id == SLIMBUS_1_TX ? 1 : 0;
+			unsigned int count;
+
+			scoped_guard(mutex, &data->slim_tx_lock)
+				count = data->slim_tx_channels[idx];
+			if (count > codec->driver->capture.channels_max)
+				count = codec->driver->capture.channels_max;
+			channels->min = count;
+			channels->max = count;
 			snd_mask_none(fmt);
 			if (q6voice_is_backend(rtd, SNDRV_PCM_STREAM_CAPTURE)) {
-				struct snd_soc_dai *codec = snd_soc_rtd_to_codec(rtd, 0);
 				unsigned int slots[SLIM_MAX_TX_PORTS];
-				unsigned int count;
 				int ret;
 
 				ret = snd_soc_dai_get_channel_map(codec, &count, slots, NULL, NULL);
@@ -1185,6 +1273,7 @@ static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 				channels->max = count;
 			}
 			break;
+		}
 		}
 	}
 	snd_mask_set_format(fmt, format);
@@ -1253,8 +1342,6 @@ static void sdm845_add_ops(struct snd_soc_card *card)
 			link->ops = &sdm845_ultrasound_rx_ops;
 			link->playback_only = 1;
 		}
-		if (guacamole_is_a2dp_abr(card, link))
-			link->capture_only = 1;
 		if ((link->no_pcm || vi_pcm) && guacamole_is_quat_mi2s(card, link->id))
 			link->dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
 					SND_SOC_DAIFMT_BC_FC;
@@ -1324,6 +1411,12 @@ static int sdm845_snd_platform_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(dev, &data->bt_rate_lock);
 	if (ret)
 		return ret;
+
+	ret = devm_mutex_init(dev, &data->slim_tx_lock);
+	if (ret)
+		return ret;
+	data->slim_tx_channels[0] = 1;
+	data->slim_tx_channels[1] = 1;
 
 	card->driver_name = of_device_get_match_data(dev) ?: DRIVER_NAME;
 	card->dapm_widgets = sdm845_snd_widgets;

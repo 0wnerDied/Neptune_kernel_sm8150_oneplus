@@ -315,6 +315,16 @@ static inline int wcd_mbhc_get_hph_type(struct wcd_mbhc *mbhc)
 	return -ENOTSUPP;
 }
 
+static inline int wcd_mbhc_typec_report_plug(struct wcd_mbhc *mbhc)
+{
+	return -ENOTSUPP;
+}
+
+static inline int wcd_mbhc_typec_report_unplug(struct wcd_mbhc *mbhc)
+{
+	return -ENOTSUPP;
+}
+
 static inline int wcd_mbhc_event_notify(struct wcd_mbhc *mbhc, unsigned long event)
 {
 	return -ENOTSUPP;

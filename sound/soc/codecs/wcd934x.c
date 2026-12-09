@@ -10,12 +10,14 @@
 #include <linux/mfd/wcd934x/wcd934x.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of_clk.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/slimbus.h>
+#include <linux/usb/typec_fsa4480.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
@@ -552,6 +554,11 @@ struct wcd934x_codec {
 	struct wcd_mbhc_config mbhc_cfg;
 	struct wcd_mbhc_intr intr_ids;
 	bool mbhc_started;
+	struct device_node *typec_mux_np;
+	struct notifier_block typec_nb;
+	struct mutex typec_lock;
+	bool typec_nb_registered;
+	bool typec_attached;
 	struct mutex micb_lock;
 	u32 micb_ref[WCD934X_MAX_MICBIAS];
 	u32 pullup_ref[WCD934X_MAX_MICBIAS];
@@ -3042,14 +3049,51 @@ static int wcd934x_mbhc_init(struct snd_soc_component *component)
 	return 0;
 }
 
+static bool wcd934x_mbhc_swap_gnd_mic(struct snd_soc_component *component)
+{
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
+
+	if (!wcd->typec_mux_np)
+		return false;
+
+	return fsa4480_swap_gnd_mic(wcd->typec_mux_np) == 0;
+}
+
+static int wcd934x_typec_audio_notify(struct notifier_block *nb,
+				      unsigned long event, void *data)
+{
+	struct wcd934x_codec *wcd =
+		container_of(nb, struct wcd934x_codec, typec_nb);
+
+	guard(mutex)(&wcd->typec_lock);
+	if (event == FSA4480_AUDIO_ATTACH) {
+		wcd->typec_attached = true;
+		if (wcd->mbhc && wcd->mbhc_started)
+			wcd_mbhc_typec_report_plug(wcd->mbhc);
+	} else if (event == FSA4480_AUDIO_DETACH) {
+		wcd->typec_attached = false;
+		if (wcd->mbhc && wcd->mbhc_started)
+			wcd_mbhc_typec_report_unplug(wcd->mbhc);
+	}
+
+	return NOTIFY_OK;
+}
+
 static void wcd934x_mbhc_deinit(struct snd_soc_component *component)
 {
 	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
+
+	if (wcd->typec_nb_registered) {
+		fsa4480_unregister_audio_notifier(wcd->typec_mux_np,
+						  &wcd->typec_nb);
+		wcd->typec_nb_registered = false;
+	}
 
 	if (!wcd->mbhc)
 		return;
 
 	wcd_mbhc_deinit(wcd->mbhc);
+	wcd->mbhc = NULL;
 }
 
 static int wcd934x_comp_probe(struct snd_soc_component *component)
@@ -3080,8 +3124,24 @@ static int wcd934x_comp_probe(struct snd_soc_component *component)
 		return ret;
 	}
 
-	if (wcd934x_mbhc_init(component))
+	if (wcd934x_mbhc_init(component)) {
 		dev_err(component->dev, "Failed to Initialize MBHC\n");
+	} else if (wcd->typec_mux_np) {
+		wcd->typec_nb.notifier_call = wcd934x_typec_audio_notify;
+		ret = fsa4480_register_audio_notifier(wcd->typec_mux_np,
+						      &wcd->typec_nb);
+		if (ret == -EPROBE_DEFER) {
+			wcd934x_mbhc_deinit(component);
+			wcd_clsh_ctrl_free(wcd->clsh_ctrl);
+			return ret;
+		}
+		if (ret)
+			dev_warn(component->dev,
+				 "Failed to register Type-C analog mux notifier: %d\n",
+				 ret);
+		else
+			wcd->typec_nb_registered = true;
+	}
 
 	return 0;
 }
@@ -5832,12 +5892,17 @@ static int wcd934x_codec_set_jack(struct snd_soc_component *comp,
 	if (!wcd->mbhc)
 		return -ENOTSUPP;
 
+	guard(mutex)(&wcd->typec_lock);
 	if (jack && !wcd->mbhc_started) {
 		ret = wcd_mbhc_start(wcd->mbhc, &wcd->mbhc_cfg, jack);
-		wcd->mbhc_started = true;
-	} else if (wcd->mbhc_started) {
-		wcd_mbhc_stop(wcd->mbhc);
+		if (!ret) {
+			wcd->mbhc_started = true;
+			if (wcd->typec_attached)
+				wcd_mbhc_typec_report_plug(wcd->mbhc);
+		}
+	} else if (!jack && wcd->mbhc_started) {
 		wcd->mbhc_started = false;
+		wcd_mbhc_stop(wcd->mbhc);
 	}
 
 	return ret;
@@ -5862,6 +5927,11 @@ static void wcd934x_put_device_action(void *data)
 	struct device *dev = data;
 
 	put_device(dev);
+}
+
+static void wcd934x_put_of_node_action(void *data)
+{
+	of_node_put(data);
 }
 
 static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
@@ -5902,6 +5972,20 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 
 	wcd_dt_parse_mbhc_data(dev, cfg);
 
+	wcd->typec_mux_np = of_parse_phandle(dev->of_node,
+					     "qcom,typec-analog-mux", 0);
+	if (wcd->typec_mux_np) {
+		int ret;
+
+		ret = devm_add_action_or_reset(wcd->dev,
+					       wcd934x_put_of_node_action,
+					       wcd->typec_mux_np);
+		if (ret)
+			return ret;
+		cfg->typec_analog_mux = true;
+		cfg->swap_gnd_mic = wcd934x_mbhc_swap_gnd_mic;
+	}
+
 	return 0;
 }
 
@@ -5922,6 +6006,7 @@ static int wcd934x_codec_probe(struct platform_device *pdev)
 	wcd->sdev = to_slim_device(data->dev);
 	mutex_init(&wcd->sysclk_mutex);
 	mutex_init(&wcd->micb_lock);
+	mutex_init(&wcd->typec_lock);
 	wcd->common.dev = dev->parent;
 	wcd->common.max_bias = 4;
 
