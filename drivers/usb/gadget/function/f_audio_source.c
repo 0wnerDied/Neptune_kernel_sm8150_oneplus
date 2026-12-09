@@ -5,6 +5,9 @@
  * Copyright (C) 2012 Google, Inc.
  */
 
+#include <linux/bitops.h>
+#include <linux/cache.h>
+#include <linux/cleanup.h>
 #include <linux/configfs.h>
 #include <linux/device.h>
 #include <linux/kref.h>
@@ -12,6 +15,7 @@
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/ratelimit.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -19,6 +23,7 @@
 #include <linux/usb/audio.h>
 #include <linux/usb/ch9.h>
 #include <linux/usb/composite.h>
+#include <linux/wait.h>
 #include <sound/core.h>
 #include <sound/initval.h>
 #include <sound/pcm.h>
@@ -28,14 +33,15 @@
 #define FRAMES_PER_MSEC		(SAMPLE_RATE / 1000)
 
 #define IN_EP_MAX_PACKET_SIZE	256
-
-/* Number of requests to allocate */
 #define IN_EP_REQ_COUNT		4
 
 #define AUDIO_AC_INTERFACE	0
 #define AUDIO_AS_INTERFACE	1
 #define AUDIO_NUM_INTERFACES	2
 #define MAX_INST_NAME_LEN	40
+
+static_assert(IN_EP_MAX_PACKET_SIZE % ARCH_DMA_MINALIGN == 0);
+static_assert(IN_EP_REQ_COUNT <= BITS_PER_LONG);
 
 static DEFINE_MUTEX(audio_desc_lock);
 
@@ -205,17 +211,13 @@ static struct uac_iso_endpoint_descriptor as_iso_in_desc = {
 static struct usb_descriptor_header *fs_audio_desc[] = {
 	(struct usb_descriptor_header *)&ac_interface_desc,
 	(struct usb_descriptor_header *)&ac_header_desc,
-
 	(struct usb_descriptor_header *)&input_terminal_desc,
 	(struct usb_descriptor_header *)&output_terminal_desc,
 	(struct usb_descriptor_header *)&feature_unit_desc,
-
 	(struct usb_descriptor_header *)&as_interface_alt_0_desc,
 	(struct usb_descriptor_header *)&as_interface_alt_1_desc,
 	(struct usb_descriptor_header *)&as_header_desc,
-
 	(struct usb_descriptor_header *)&as_type_i_desc,
-
 	(struct usb_descriptor_header *)&fs_as_in_ep_desc,
 	(struct usb_descriptor_header *)&as_iso_in_desc,
 	NULL,
@@ -224,17 +226,13 @@ static struct usb_descriptor_header *fs_audio_desc[] = {
 static struct usb_descriptor_header *hs_audio_desc[] = {
 	(struct usb_descriptor_header *)&ac_interface_desc,
 	(struct usb_descriptor_header *)&ac_header_desc,
-
 	(struct usb_descriptor_header *)&input_terminal_desc,
 	(struct usb_descriptor_header *)&output_terminal_desc,
 	(struct usb_descriptor_header *)&feature_unit_desc,
-
 	(struct usb_descriptor_header *)&as_interface_alt_0_desc,
 	(struct usb_descriptor_header *)&as_interface_alt_1_desc,
 	(struct usb_descriptor_header *)&as_header_desc,
-
 	(struct usb_descriptor_header *)&as_type_i_desc,
-
 	(struct usb_descriptor_header *)&hs_as_in_ep_desc,
 	(struct usb_descriptor_header *)&as_iso_in_desc,
 	NULL,
@@ -243,17 +241,13 @@ static struct usb_descriptor_header *hs_audio_desc[] = {
 static struct usb_descriptor_header *ss_audio_desc[] = {
 	(struct usb_descriptor_header *)&ac_interface_desc,
 	(struct usb_descriptor_header *)&ac_header_desc,
-
 	(struct usb_descriptor_header *)&input_terminal_desc,
 	(struct usb_descriptor_header *)&output_terminal_desc,
 	(struct usb_descriptor_header *)&feature_unit_desc,
-
 	(struct usb_descriptor_header *)&as_interface_alt_0_desc,
 	(struct usb_descriptor_header *)&as_interface_alt_1_desc,
 	(struct usb_descriptor_header *)&as_header_desc,
-
 	(struct usb_descriptor_header *)&as_type_i_desc,
-
 	(struct usb_descriptor_header *)&ss_as_in_ep_desc,
 	(struct usb_descriptor_header *)&ss_as_in_ep_comp_desc,
 	(struct usb_descriptor_header *)&as_iso_in_desc,
@@ -283,7 +277,6 @@ static const struct snd_pcm_hardware audio_hw_info = {
 struct audio_source_instance {
 	struct usb_function_instance func_inst;
 	struct mutex lock;
-	char *name;
 	int card;
 	int device;
 	struct device *audio_device;
@@ -296,11 +289,17 @@ struct audio_dev {
 	struct snd_pcm *pcm;
 	struct snd_pcm_substream *substream;
 
-	struct list_head idle_reqs;
 	struct usb_ep *in_ep;
+	struct usb_request *reqs[IN_EP_REQ_COUNT];
+	unsigned long free_mask;
+	unsigned int in_flight;
+	unsigned int active_senders;
+	wait_queue_head_t drain_wait;
+
 	u8 ac_intf;
 	u8 as_intf;
 	bool ep_enabled;
+	bool streaming;
 
 	spinlock_t lock;
 
@@ -316,6 +315,10 @@ struct audio_dev {
 	/* Stream start timestamp and total frames sent since start */
 	ktime_t start_time;
 	s64 frames_sent;
+
+	/* DMA-safe request payload buffers (must remain last for alignment) */
+	u8 req_bufs[IN_EP_REQ_COUNT][IN_EP_MAX_PACKET_SIZE]
+		____cacheline_aligned __aligned(ARCH_DMA_MINALIGN);
 };
 
 static inline struct audio_dev *func_to_audio(struct usb_function *f)
@@ -351,53 +354,34 @@ static void audio_card_free(struct snd_card *card)
 		kref_put(&audio->ref, audio_dev_release);
 }
 
-static struct usb_request *audio_request_new(struct usb_ep *ep, int buffer_size)
+static inline unsigned int audio_req_slot(const struct audio_dev *audio,
+					  const struct usb_request *req)
 {
-	struct usb_request *req = usb_ep_alloc_request(ep, GFP_KERNEL);
-
-	if (!req)
-		return NULL;
-
-	req->buf = kmalloc(buffer_size, GFP_KERNEL);
-	if (!req->buf) {
-		usb_ep_free_request(ep, req);
-		return NULL;
-	}
-	req->length = buffer_size;
-	return req;
+	return ((uintptr_t)req->buf - (uintptr_t)audio->req_bufs) /
+	       IN_EP_MAX_PACKET_SIZE;
 }
 
-static void audio_request_free(struct usb_request *req, struct usb_ep *ep)
+static inline void audio_maybe_wake_drain(struct audio_dev *audio)
 {
-	if (!req)
-		return;
+	lockdep_assert_held(&audio->lock);
 
-	kfree(req->buf);
-	usb_ep_free_request(ep, req);
+	if (!audio->active_senders &&
+	    (!audio->substream || (!audio->ep_enabled && !audio->in_flight)))
+		wake_up_all(&audio->drain_wait);
 }
 
-static void audio_req_put(struct audio_dev *audio, struct usb_request *req)
+static bool audio_is_drained(struct audio_dev *audio)
 {
-	unsigned long flags;
+	guard(spinlock_irqsave)(&audio->lock);
 
-	spin_lock_irqsave(&audio->lock, flags);
-	list_add_tail(&req->list, &audio->idle_reqs);
-	spin_unlock_irqrestore(&audio->lock, flags);
+	return !audio->active_senders && !audio->in_flight;
 }
 
-static struct usb_request *audio_req_get(struct audio_dev *audio)
+static bool audio_has_active_senders(struct audio_dev *audio)
 {
-	struct usb_request *req = NULL;
-	unsigned long flags;
+	guard(spinlock_irqsave)(&audio->lock);
 
-	spin_lock_irqsave(&audio->lock, flags);
-	if (!list_empty(&audio->idle_reqs)) {
-		req = list_first_entry(&audio->idle_reqs, struct usb_request,
-				       list);
-		list_del(&req->list);
-	}
-	spin_unlock_irqrestore(&audio->lock, flags);
-	return req;
+	return audio->active_senders != 0;
 }
 
 /* Send the appropriate number of packets to match the stream bitrate */
@@ -408,49 +392,57 @@ static void audio_send(struct audio_dev *audio)
 		struct usb_request *req;
 		struct usb_ep *ep;
 		unsigned long flags;
-		unsigned int length, length1, length2;
-		ktime_t now;
-		s64 elapsed_ns, frames, sent_frames;
+		unsigned int buf_size, length, length1, length2, slot;
+		s64 elapsed_ns, target_frames, frames, sent_frames;
 		bool more;
 		int ret;
 
 		spin_lock_irqsave(&audio->lock, flags);
-		if (!audio->substream || !audio->buffer_pos ||
-		    !audio->in_ep || !audio->ep_enabled) {
+		if (!audio->ep_enabled || !audio->streaming ||
+		    !audio->substream || !audio->buffer_pos ||
+		    audio->buffer_end <= audio->buffer_start || !audio->in_ep) {
 			spin_unlock_irqrestore(&audio->lock, flags);
 			return;
 		}
 
 		runtime = audio->substream->runtime;
-		now = ktime_get();
-		elapsed_ns = ktime_to_ns(ktime_sub(now, audio->start_time));
-		frames = elapsed_ns > 0 ?
-			 mul_u64_u32_div((u64)elapsed_ns, SAMPLE_RATE,
-					 NSEC_PER_SEC) : 0;
+		elapsed_ns = ktime_to_ns(ktime_sub(ktime_get(),
+						   audio->start_time));
+		target_frames = elapsed_ns > 0 ?
+				mul_u64_u32_div((u64)elapsed_ns, SAMPLE_RATE,
+						NSEC_PER_SEC) : 0;
 
 		/*
 		 * Drop stale frames if playback falls far behind rather than
 		 * bursting packets faster than the nominal stream rate.
 		 */
-		if (frames - audio->frames_sent > 10 * FRAMES_PER_MSEC)
-			audio->frames_sent = frames - FRAMES_PER_MSEC;
+		if (target_frames - audio->frames_sent > 10 * FRAMES_PER_MSEC)
+			audio->frames_sent = target_frames - FRAMES_PER_MSEC;
 
-		frames -= audio->frames_sent;
-		if (frames <= 0)
+		frames = target_frames - audio->frames_sent;
+		if (frames <= 0) {
+			if (audio->in_flight > 0) {
+				spin_unlock_irqrestore(&audio->lock, flags);
+				return;
+			}
 			frames = FRAMES_PER_MSEC;
+		}
 
-		if (list_empty(&audio->idle_reqs)) {
+		if (!audio->free_mask) {
 			spin_unlock_irqrestore(&audio->lock, flags);
 			return;
 		}
 
-		req = list_first_entry(&audio->idle_reqs, struct usb_request,
-				       list);
-		list_del(&req->list);
+		slot = __ffs(audio->free_mask);
+		__clear_bit(slot, &audio->free_mask);
+		req = audio->reqs[slot];
+		audio->in_flight++;
+		audio->active_senders++;
 
+		buf_size = audio->buffer_end - audio->buffer_start;
 		length = frames_to_bytes(runtime, frames);
-		if (length > IN_EP_MAX_PACKET_SIZE)
-			length = IN_EP_MAX_PACKET_SIZE;
+		length = min_t(unsigned int, length, IN_EP_MAX_PACKET_SIZE);
+		length = min(length, buf_size);
 
 		if (audio->buffer_pos + length > audio->buffer_end)
 			length1 = audio->buffer_end - audio->buffer_pos;
@@ -476,13 +468,28 @@ static void audio_send(struct audio_dev *audio)
 		ep = audio->in_ep;
 		spin_unlock_irqrestore(&audio->lock, flags);
 
-		ret = usb_ep_queue(ep, req, GFP_ATOMIC);
+		if (READ_ONCE(audio->ep_enabled))
+			ret = usb_ep_queue(ep, req, GFP_ATOMIC);
+		else
+			ret = -ESHUTDOWN;
+
+		spin_lock_irqsave(&audio->lock, flags);
 		if (ret < 0) {
-			pr_err("audio_source: usb_ep_queue failed: %d\n", ret);
-			spin_lock_irqsave(&audio->lock, flags);
-			audio->frames_sent -= sent_frames;
-			list_add_tail(&req->list, &audio->idle_reqs);
-			spin_unlock_irqrestore(&audio->lock, flags);
+			if (audio->frames_sent >= sent_frames)
+				audio->frames_sent -= sent_frames;
+			__set_bit(slot, &audio->free_mask);
+			audio->in_flight--;
+		}
+		audio->active_senders--;
+		audio_maybe_wake_drain(audio);
+		spin_unlock_irqrestore(&audio->lock, flags);
+
+		if (ret < 0) {
+			if (ret == -ESHUTDOWN)
+				pr_debug("audio_source: ep disabled during queue\n");
+			else
+				pr_err_ratelimited("audio_source: usb_ep_queue failed: %d\n",
+						   ret);
 			return;
 		}
 
@@ -500,37 +507,59 @@ static void audio_data_complete(struct usb_ep *ep, struct usb_request *req)
 	struct audio_dev *audio = req->context;
 	struct snd_pcm_substream *substream = NULL;
 	unsigned long flags;
-	bool active;
+	unsigned int slot = audio_req_slot(audio, req);
+	bool active, requeue;
 
 	pr_debug("audio_source: complete status %d actual %u\n",
 		 req->status, req->actual);
 
 	spin_lock_irqsave(&audio->lock, flags);
-	list_add_tail(&req->list, &audio->idle_reqs);
-	active = audio->buffer_start && audio->substream && !req->status;
-	if (active) {
-		audio->period_offset += req->actual;
-		if (audio->period_offset >= audio->period) {
-			substream = audio->substream;
-			audio->period_offset = 0;
-		}
+	if (!WARN_ON_ONCE(slot >= IN_EP_REQ_COUNT)) {
+		__set_bit(slot, &audio->free_mask);
+		audio->in_flight--;
 	}
+
+	active = audio->streaming && audio->buffer_start &&
+		 audio->substream && !req->status;
+	if (active && audio->period) {
+		bool elapsed = false;
+
+		audio->period_offset += req->actual;
+		while (audio->period_offset >= audio->period) {
+			audio->period_offset -= audio->period;
+			elapsed = true;
+		}
+		if (elapsed)
+			substream = audio->substream;
+	}
+
+	requeue = active && audio->ep_enabled;
+	if (substream || requeue)
+		audio->active_senders++;
+	else
+		audio_maybe_wake_drain(audio);
 	spin_unlock_irqrestore(&audio->lock, flags);
 
 	if (substream)
 		snd_pcm_period_elapsed(substream);
-	if (active)
+	if (requeue)
 		audio_send(audio);
+
+	if (substream || requeue) {
+		guard(spinlock_irqsave)(&audio->lock);
+
+		audio->active_senders--;
+		audio_maybe_wake_drain(audio);
+	}
 }
 
-static int audio_set_endpoint_req(struct usb_function *f,
-				  const struct usb_ctrlrequest *ctrl)
+static int audio_set_endpoint_req(const struct usb_ctrlrequest *ctrl)
 {
-	u16 ep = le16_to_cpu(ctrl->wIndex);
+	u8 ep = le16_to_cpu(ctrl->wIndex) & 0xff;
 	u16 len = le16_to_cpu(ctrl->wLength);
 	u16 w_value = le16_to_cpu(ctrl->wValue);
 
-	pr_debug("audio_source: set ep req 0x%x val 0x%04x len %u ep %u\n",
+	pr_debug("audio_source: set ep req 0x%x val 0x%04x len %u ep 0x%02x\n",
 		 ctrl->bRequest, w_value, len, ep);
 
 	if (len > USB_COMP_EP0_BUFSIZ)
@@ -547,16 +576,15 @@ static int audio_set_endpoint_req(struct usb_function *f,
 	}
 }
 
-static int audio_get_endpoint_req(struct usb_function *f,
+static int audio_get_endpoint_req(struct usb_composite_dev *cdev,
 				  const struct usb_ctrlrequest *ctrl)
 {
-	struct usb_composite_dev *cdev = f->config->cdev;
-	u8 ep = (le16_to_cpu(ctrl->wIndex) >> 8) & 0xff;
+	u8 ep = le16_to_cpu(ctrl->wIndex) & 0xff;
 	u16 len = le16_to_cpu(ctrl->wLength);
 	u16 w_value = le16_to_cpu(ctrl->wValue);
 	u8 *buf = cdev->req->buf;
 
-	pr_debug("audio_source: get ep req 0x%x val 0x%04x len %u ep %u\n",
+	pr_debug("audio_source: get ep req 0x%x val 0x%04x len %u ep 0x%02x\n",
 		 ctrl->bRequest, w_value, len, ep);
 
 	if (w_value != (UAC_EP_CS_ATTR_SAMPLE_RATE << 8))
@@ -579,8 +607,11 @@ static int audio_get_endpoint_req(struct usb_function *f,
 static int audio_setup(struct usb_function *f,
 		       const struct usb_ctrlrequest *ctrl)
 {
+	struct audio_dev *audio = func_to_audio(f);
 	struct usb_composite_dev *cdev;
 	struct usb_request *req;
+	struct usb_ep *ep;
+	u16 w_index = le16_to_cpu(ctrl->wIndex);
 	int value = -EOPNOTSUPP;
 
 	if (!f->config || !f->config->cdev)
@@ -591,10 +622,16 @@ static int audio_setup(struct usb_function *f,
 
 	switch (ctrl->bRequestType) {
 	case USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_ENDPOINT:
-		value = audio_set_endpoint_req(f, ctrl);
+		ep = READ_ONCE(audio->in_ep);
+		if (!ep || (w_index & 0xff) != ep->address)
+			return -EOPNOTSUPP;
+		value = audio_set_endpoint_req(ctrl);
 		break;
 	case USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_ENDPOINT:
-		value = audio_get_endpoint_req(f, ctrl);
+		ep = READ_ONCE(audio->in_ep);
+		if (!ep || (w_index & 0xff) != ep->address)
+			return -EOPNOTSUPP;
+		value = audio_get_endpoint_req(cdev, ctrl);
 		break;
 	default:
 		break;
@@ -603,18 +640,33 @@ static int audio_setup(struct usb_function *f,
 	if (value >= 0) {
 		pr_debug("audio_source: req %02x.%02x v%04x i%04x l%u\n",
 			 ctrl->bRequestType, ctrl->bRequest,
-			 le16_to_cpu(ctrl->wValue),
-			 le16_to_cpu(ctrl->wIndex),
+			 le16_to_cpu(ctrl->wValue), w_index,
 			 le16_to_cpu(ctrl->wLength));
 		req->zero = 0;
 		req->length = value;
 		req->complete = audio_control_complete;
 		value = usb_ep_queue(cdev->gadget->ep0, req, GFP_ATOMIC);
 		if (value < 0)
-			pr_err("audio_source: ep0 response error: %d\n", value);
+			pr_err_ratelimited("audio_source: ep0 response error: %d\n",
+					   value);
 	}
 
 	return value;
+}
+
+static void audio_ep_disable(struct audio_dev *audio)
+{
+	struct usb_ep *ep;
+	bool was_enabled;
+
+	scoped_guard(spinlock_irqsave, &audio->lock) {
+		was_enabled = audio->ep_enabled;
+		WRITE_ONCE(audio->ep_enabled, false);
+		ep = audio->in_ep;
+	}
+
+	if (was_enabled && ep)
+		usb_ep_disable(ep);
 }
 
 static int audio_set_alt(struct usb_function *f, unsigned int intf,
@@ -622,8 +674,7 @@ static int audio_set_alt(struct usb_function *f, unsigned int intf,
 {
 	struct audio_dev *audio = func_to_audio(f);
 	struct usb_composite_dev *cdev = f->config->cdev;
-	unsigned long flags;
-	bool start_stream = false;
+	bool start_stream;
 	int ret;
 
 	pr_debug("audio_source: set_alt intf %u alt %u\n", intf, alt);
@@ -635,46 +686,43 @@ static int audio_set_alt(struct usb_function *f, unsigned int intf,
 		return -EINVAL;
 
 	if (!alt) {
-		spin_lock_irqsave(&audio->lock, flags);
-		audio->ep_enabled = false;
-		spin_unlock_irqrestore(&audio->lock, flags);
-		if (audio->in_ep && audio->in_ep->enabled)
-			usb_ep_disable(audio->in_ep);
+		audio_ep_disable(audio);
 		return 0;
 	}
 
 	if (alt != 1)
 		return -EINVAL;
 
-	if (audio->in_ep->enabled) {
-		spin_lock_irqsave(&audio->lock, flags);
-		audio->ep_enabled = false;
-		spin_unlock_irqrestore(&audio->lock, flags);
-		usb_ep_disable(audio->in_ep);
-	}
+	if (!audio->in_ep)
+		return -ENODEV;
+
+	audio_ep_disable(audio);
 
 	ret = config_ep_by_speed(cdev->gadget, f, audio->in_ep);
 	if (ret) {
 		audio->in_ep->desc = NULL;
-		pr_err("audio_source: config_ep_by_speed failed: %d\n", ret);
+		pr_err_ratelimited("audio_source: config_ep_by_speed failed: %d\n",
+				   ret);
 		return ret;
 	}
 
 	ret = usb_ep_enable(audio->in_ep);
 	if (ret) {
 		audio->in_ep->desc = NULL;
-		pr_err("audio_source: usb_ep_enable failed: %d\n", ret);
+		pr_err_ratelimited("audio_source: usb_ep_enable failed: %d\n",
+				   ret);
 		return ret;
 	}
 
-	spin_lock_irqsave(&audio->lock, flags);
-	audio->ep_enabled = true;
-	start_stream = audio->substream && audio->buffer_pos;
-	if (start_stream) {
-		audio->start_time = ktime_get();
-		audio->frames_sent = 0;
+	scoped_guard(spinlock_irqsave, &audio->lock) {
+		WRITE_ONCE(audio->ep_enabled, true);
+		start_stream = audio->streaming && audio->substream &&
+			       audio->buffer_pos;
+		if (start_stream) {
+			audio->start_time = ktime_get();
+			audio->frames_sent = 0;
+		}
 	}
-	spin_unlock_irqrestore(&audio->lock, flags);
 
 	if (start_stream)
 		audio_send(audio);
@@ -689,40 +737,31 @@ static int audio_get_alt(struct usb_function *f, unsigned int intf)
 	if (intf == audio->ac_intf)
 		return 0;
 
-	if (intf == audio->as_intf)
-		return (audio->in_ep && audio->in_ep->enabled) ? 1 : 0;
+	if (intf != audio->as_intf)
+		return -EINVAL;
 
-	return -EINVAL;
+	guard(spinlock_irqsave)(&audio->lock);
+
+	return audio->ep_enabled ? 1 : 0;
 }
 
 static void audio_disable(struct usb_function *f)
 {
-	struct audio_dev *audio = func_to_audio(f);
-	unsigned long flags;
-
 	pr_debug("audio_source: disable\n");
-
-	spin_lock_irqsave(&audio->lock, flags);
-	audio->ep_enabled = false;
-	spin_unlock_irqrestore(&audio->lock, flags);
-
-	if (audio->in_ep && audio->in_ep->enabled)
-		usb_ep_disable(audio->in_ep);
+	audio_ep_disable(func_to_audio(f));
 }
 
 static int audio_pcm_open(struct snd_pcm_substream *substream)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct audio_dev *audio = substream->private_data;
-	unsigned long flags;
 
 	runtime->private_data = audio;
 	runtime->hw = audio_hw_info;
 	snd_pcm_limit_hw_rates(runtime);
 
-	spin_lock_irqsave(&audio->lock, flags);
+	guard(spinlock_irqsave)(&audio->lock);
 	audio->substream = substream;
-	spin_unlock_irqrestore(&audio->lock, flags);
 
 	return 0;
 }
@@ -730,14 +769,16 @@ static int audio_pcm_open(struct snd_pcm_substream *substream)
 static int audio_pcm_close(struct snd_pcm_substream *substream)
 {
 	struct audio_dev *audio = substream->private_data;
-	unsigned long flags;
 
-	spin_lock_irqsave(&audio->lock, flags);
-	audio->substream = NULL;
-	audio->buffer_start = NULL;
-	audio->buffer_end = NULL;
-	audio->buffer_pos = NULL;
-	spin_unlock_irqrestore(&audio->lock, flags);
+	scoped_guard(spinlock_irqsave, &audio->lock) {
+		audio->streaming = false;
+		audio->substream = NULL;
+		audio->buffer_start = NULL;
+		audio->buffer_end = NULL;
+		audio->buffer_pos = NULL;
+	}
+
+	wait_event(audio->drain_wait, !audio_has_active_senders(audio));
 
 	return 0;
 }
@@ -745,9 +786,7 @@ static int audio_pcm_close(struct snd_pcm_substream *substream)
 static int audio_pcm_hw_params(struct snd_pcm_substream *substream,
 			       struct snd_pcm_hw_params *params)
 {
-	if (params_rate(params) != SAMPLE_RATE)
-		return -EINVAL;
-	if (params_channels(params) != 2)
+	if (params_rate(params) != SAMPLE_RATE || params_channels(params) != 2)
 		return -EINVAL;
 
 	return 0;
@@ -757,16 +796,14 @@ static int audio_pcm_prepare(struct snd_pcm_substream *substream)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct audio_dev *audio = runtime->private_data;
-	unsigned long flags;
 
-	spin_lock_irqsave(&audio->lock, flags);
+	guard(spinlock_irqsave)(&audio->lock);
 	audio->period = snd_pcm_lib_period_bytes(substream);
 	audio->period_offset = 0;
 	audio->buffer_start = runtime->dma_area;
 	audio->buffer_end = audio->buffer_start +
 			    snd_pcm_lib_buffer_bytes(substream);
 	audio->buffer_pos = audio->buffer_start;
-	spin_unlock_irqrestore(&audio->lock, flags);
 
 	return 0;
 }
@@ -775,38 +812,14 @@ static snd_pcm_uframes_t audio_pcm_pointer(struct snd_pcm_substream *substream)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct audio_dev *audio = runtime->private_data;
-	unsigned long flags;
 	ssize_t bytes = 0;
 
-	spin_lock_irqsave(&audio->lock, flags);
-	if (audio->buffer_start && audio->buffer_pos)
-		bytes = audio->buffer_pos - audio->buffer_start;
-	spin_unlock_irqrestore(&audio->lock, flags);
+	scoped_guard(spinlock_irqsave, &audio->lock) {
+		if (audio->buffer_start && audio->buffer_pos)
+			bytes = audio->buffer_pos - audio->buffer_start;
+	}
 
 	return bytes_to_frames(runtime, bytes);
-}
-
-static void audio_pcm_playback_start(struct audio_dev *audio)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&audio->lock, flags);
-	audio->start_time = ktime_get();
-	audio->frames_sent = 0;
-	spin_unlock_irqrestore(&audio->lock, flags);
-
-	audio_send(audio);
-}
-
-static void audio_pcm_playback_stop(struct audio_dev *audio)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&audio->lock, flags);
-	audio->buffer_start = NULL;
-	audio->buffer_end = NULL;
-	audio->buffer_pos = NULL;
-	spin_unlock_irqrestore(&audio->lock, flags);
 }
 
 static int audio_pcm_playback_trigger(struct snd_pcm_substream *substream,
@@ -817,11 +830,17 @@ static int audio_pcm_playback_trigger(struct snd_pcm_substream *substream,
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
-		audio_pcm_playback_start(audio);
+		scoped_guard(spinlock_irqsave, &audio->lock) {
+			audio->streaming = true;
+			audio->start_time = ktime_get();
+			audio->frames_sent = 0;
+		}
+		audio_send(audio);
 		return 0;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
-		audio_pcm_playback_stop(audio);
+		scoped_guard(spinlock_irqsave, &audio->lock)
+			audio->streaming = false;
 		return 0;
 	default:
 		return -EINVAL;
@@ -877,10 +896,10 @@ static int snd_card_setup(struct usb_configuration *c, struct audio_dev *audio,
 		goto err_card;
 
 	audio->card = card;
-	mutex_lock(&fi_audio->lock);
-	fi_audio->card = card->number;
-	fi_audio->device = pcm->device;
-	mutex_unlock(&fi_audio->lock);
+	scoped_guard(mutex, &fi_audio->lock) {
+		fi_audio->card = card->number;
+		fi_audio->device = pcm->device;
+	}
 
 	return 0;
 
@@ -900,80 +919,76 @@ static int audio_bind(struct usb_configuration *c, struct usb_function *f)
 	int ac_intf, as_intf;
 	int status, i;
 
-	status = snd_card_setup(c, audio, fi_audio);
-	if (status)
-		return status;
-
 	ac_intf = usb_interface_id(c, f);
-	if (ac_intf < 0) {
-		status = ac_intf;
-		goto err_card;
-	}
+	if (ac_intf < 0)
+		return ac_intf;
 
 	as_intf = usb_interface_id(c, f);
-	if (as_intf < 0) {
-		status = as_intf;
-		goto err_card;
-	}
+	if (as_intf < 0)
+		return as_intf;
 
 	audio->ac_intf = ac_intf;
 	audio->as_intf = as_intf;
 
-	mutex_lock(&audio_desc_lock);
-	ac_interface_desc.bInterfaceNumber = ac_intf;
-	ac_header_desc.baInterfaceNr[0] = ac_intf;
-	as_interface_alt_0_desc.bInterfaceNumber = as_intf;
-	as_interface_alt_1_desc.bInterfaceNumber = as_intf;
-	ac_header_desc.baInterfaceNr[1] = as_intf;
+	scoped_guard(mutex, &audio_desc_lock) {
+		ac_interface_desc.bInterfaceNumber = ac_intf;
+		ac_header_desc.baInterfaceNr[0] = ac_intf;
+		as_interface_alt_0_desc.bInterfaceNumber = as_intf;
+		as_interface_alt_1_desc.bInterfaceNumber = as_intf;
+		ac_header_desc.baInterfaceNr[1] = as_intf;
 
-	fs_as_in_ep_desc.bEndpointAddress = USB_DIR_IN;
-	ep = usb_ep_autoconfig(cdev->gadget, &fs_as_in_ep_desc);
-	if (!ep) {
-		mutex_unlock(&audio_desc_lock);
-		status = -ENODEV;
-		goto err_card;
+		fs_as_in_ep_desc.bEndpointAddress = USB_DIR_IN;
+		ep = usb_ep_autoconfig(cdev->gadget, &fs_as_in_ep_desc);
+		if (!ep)
+			return -ENODEV;
+
+		hs_as_in_ep_desc.bEndpointAddress =
+			fs_as_in_ep_desc.bEndpointAddress;
+		ss_as_in_ep_desc.bEndpointAddress =
+			fs_as_in_ep_desc.bEndpointAddress;
+
+		status = usb_assign_descriptors(f, fs_audio_desc, hs_audio_desc,
+						ss_audio_desc, ss_audio_desc);
 	}
-
-	hs_as_in_ep_desc.bEndpointAddress = fs_as_in_ep_desc.bEndpointAddress;
-	ss_as_in_ep_desc.bEndpointAddress = fs_as_in_ep_desc.bEndpointAddress;
-
-	status = usb_assign_descriptors(f, fs_audio_desc, hs_audio_desc,
-					ss_audio_desc, ss_audio_desc);
-	mutex_unlock(&audio_desc_lock);
 	if (status)
 		goto err_ep;
 
-	audio->in_ep = ep;
+	WRITE_ONCE(audio->in_ep, ep);
 	ep->driver_data = audio;
+	audio->free_mask = 0;
 
 	for (i = 0; i < IN_EP_REQ_COUNT; i++) {
-		req = audio_request_new(ep, IN_EP_MAX_PACKET_SIZE);
+		req = usb_ep_alloc_request(ep, GFP_KERNEL);
 		if (!req) {
 			status = -ENOMEM;
 			goto err_reqs;
 		}
+		req->buf = audio->req_bufs[i];
+		req->length = IN_EP_MAX_PACKET_SIZE;
 		req->context = audio;
 		req->complete = audio_data_complete;
-		audio_req_put(audio, req);
+		audio->reqs[i] = req;
+		__set_bit(i, &audio->free_mask);
 	}
+
+	status = snd_card_setup(c, audio, fi_audio);
+	if (status)
+		goto err_reqs;
 
 	return 0;
 
 err_reqs:
-	while ((req = audio_req_get(audio)))
-		audio_request_free(req, ep);
+	for (i = 0; i < IN_EP_REQ_COUNT; i++) {
+		if (audio->reqs[i]) {
+			usb_ep_free_request(ep, audio->reqs[i]);
+			audio->reqs[i] = NULL;
+		}
+	}
+	audio->free_mask = 0;
 	usb_free_all_descriptors(f);
-	audio->in_ep = NULL;
+	WRITE_ONCE(audio->in_ep, NULL);
 err_ep:
 	usb_ep_autoconfig_release(ep);
-err_card:
-	mutex_lock(&fi_audio->lock);
-	fi_audio->card = -1;
-	fi_audio->device = -1;
-	mutex_unlock(&fi_audio->lock);
-	snd_card_free(audio->card);
-	audio->card = NULL;
-	audio->pcm = NULL;
 	return status;
 }
 
@@ -981,63 +996,73 @@ static void audio_unbind(struct usb_configuration *c, struct usb_function *f)
 {
 	struct audio_dev *audio = func_to_audio(f);
 	struct audio_source_instance *fi_audio = to_fi_audio_source(f->fi);
-	struct usb_request *req;
 	struct snd_card *card;
 	struct usb_ep *ep;
-	unsigned long flags;
+	bool was_enabled;
+	int i;
 
-	spin_lock_irqsave(&audio->lock, flags);
-	audio->ep_enabled = false;
-	audio->buffer_start = NULL;
-	audio->buffer_end = NULL;
-	audio->buffer_pos = NULL;
-	ep = audio->in_ep;
-	spin_unlock_irqrestore(&audio->lock, flags);
+	scoped_guard(spinlock_irqsave, &audio->lock) {
+		was_enabled = audio->ep_enabled;
+		WRITE_ONCE(audio->ep_enabled, false);
+		audio->streaming = false;
+		audio->buffer_start = NULL;
+		audio->buffer_end = NULL;
+		audio->buffer_pos = NULL;
+		ep = audio->in_ep;
+		WRITE_ONCE(audio->in_ep, NULL);
+	}
 
-	if (ep && ep->enabled)
+	if (was_enabled && ep)
 		usb_ep_disable(ep);
 
-	spin_lock_irqsave(&audio->lock, flags);
-	audio->in_ep = NULL;
-	spin_unlock_irqrestore(&audio->lock, flags);
+	wait_event(audio->drain_wait, audio_is_drained(audio));
 
 	if (ep) {
-		while ((req = audio_req_get(audio)))
-			audio_request_free(req, ep);
+		for (i = 0; i < IN_EP_REQ_COUNT; i++) {
+			if (audio->reqs[i]) {
+				usb_ep_free_request(ep, audio->reqs[i]);
+				audio->reqs[i] = NULL;
+			}
+		}
 	}
+	audio->free_mask = 0;
 
 	usb_free_all_descriptors(f);
 
 	card = audio->card;
 	audio->card = NULL;
 	audio->pcm = NULL;
-	snd_card_free_when_closed(card);
+	if (card)
+		snd_card_free_when_closed(card);
 
-	mutex_lock(&fi_audio->lock);
-	fi_audio->card = -1;
-	fi_audio->device = -1;
-	mutex_unlock(&fi_audio->lock);
+	scoped_guard(mutex, &fi_audio->lock) {
+		fi_audio->card = -1;
+		fi_audio->device = -1;
+	}
 }
 
 static void audio_free_func(struct usb_function *f)
 {
-	struct audio_dev *audio = func_to_audio(f);
+	kref_put(&func_to_audio(f)->ref, audio_dev_release);
+}
 
-	kref_put(&audio->ref, audio_dev_release);
+static ssize_t audio_source_pcm_emit(struct audio_source_instance *fi_audio,
+				     char *buf)
+{
+	int card, device;
+
+	scoped_guard(mutex, &fi_audio->lock) {
+		card = fi_audio->card;
+		device = fi_audio->device;
+	}
+
+	return sysfs_emit(buf, "%d %d\n", card, device);
 }
 
 static ssize_t pcm_show(struct device *dev, struct device_attribute *attr,
 			char *buf)
 {
-	struct audio_source_instance *fi_audio = dev_get_drvdata(dev);
-	int card, device;
-
-	mutex_lock(&fi_audio->lock);
-	card = fi_audio->card;
-	device = fi_audio->device;
-	mutex_unlock(&fi_audio->lock);
-
-	return sysfs_emit(buf, "%d %d\n", card, device);
+	return audio_source_pcm_emit(dev_get_drvdata(dev), buf);
 }
 static DEVICE_ATTR_RO(pcm);
 
@@ -1050,15 +1075,7 @@ ATTRIBUTE_GROUPS(audio_source);
 static ssize_t f_audio_source_opts_pcm_show(struct config_item *item,
 					    char *page)
 {
-	struct audio_source_instance *fi_audio = to_audio_source_instance(item);
-	int card, device;
-
-	mutex_lock(&fi_audio->lock);
-	card = fi_audio->card;
-	device = fi_audio->device;
-	mutex_unlock(&fi_audio->lock);
-
-	return sysfs_emit(page, "%d %d\n", card, device);
+	return audio_source_pcm_emit(to_audio_source_instance(item), page);
 }
 CONFIGFS_ATTR_RO(f_audio_source_opts_, pcm);
 
@@ -1087,18 +1104,8 @@ static const struct config_item_type audio_source_func_type = {
 static int audio_source_set_inst_name(struct usb_function_instance *fi,
 				      const char *name)
 {
-	struct audio_source_instance *fi_audio = to_fi_audio_source(fi);
-	char *ptr;
-
 	if (strlen(name) >= MAX_INST_NAME_LEN)
 		return -ENAMETOOLONG;
-
-	ptr = kstrdup(name, GFP_KERNEL);
-	if (!ptr)
-		return -ENOMEM;
-
-	kfree(fi_audio->name);
-	fi_audio->name = ptr;
 
 	return 0;
 }
@@ -1109,7 +1116,6 @@ static void audio_source_free_inst(struct usb_function_instance *fi)
 
 	if (fi_audio->audio_device)
 		android_remove_function_device(fi_audio->audio_device);
-	kfree(fi_audio->name);
 	kfree(fi_audio);
 }
 
@@ -1118,7 +1124,7 @@ static struct usb_function_instance *audio_source_alloc_inst(void)
 	struct audio_source_instance *fi_audio;
 	struct device *dev;
 
-	fi_audio = kzalloc(sizeof(*fi_audio), GFP_KERNEL);
+	fi_audio = kzalloc_obj(*fi_audio);
 	if (!fi_audio)
 		return ERR_PTR(-ENOMEM);
 
@@ -1150,13 +1156,13 @@ static struct usb_function *audio_source_alloc(struct usb_function_instance *fi)
 {
 	struct audio_dev *audio;
 
-	audio = kzalloc(sizeof(*audio), GFP_KERNEL);
+	audio = kzalloc_obj(*audio);
 	if (!audio)
 		return ERR_PTR(-ENOMEM);
 
 	kref_init(&audio->ref);
 	spin_lock_init(&audio->lock);
-	INIT_LIST_HEAD(&audio->idle_reqs);
+	init_waitqueue_head(&audio->drain_wait);
 
 	audio->func.name = "audio_source";
 	audio->func.bind = audio_bind;

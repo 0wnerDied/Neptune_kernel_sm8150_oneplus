@@ -12,6 +12,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/kref.h>
+#include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -51,6 +52,7 @@ struct mtp_instance {
 struct mtp_function {
 	struct usb_function func;
 	struct kref ref;
+	struct list_head bulk_node;
 	/* Serializes bulk I/O and request teardown. */
 	struct mutex bulk_lock;
 	/* Serializes event writers and interrupt request teardown. */
@@ -84,6 +86,7 @@ struct mtp_transfer {
 static DEFINE_MUTEX(mtp_desc_lock);
 static DEFINE_SPINLOCK(mtp_state_lock);
 static DECLARE_WAIT_QUEUE_HEAD(mtp_link_wait);
+static LIST_HEAD(mtp_bulk_list);
 static struct mtp_function *mtp_active;
 static atomic_t mtp_opened = ATOMIC_INIT(0);
 
@@ -281,10 +284,14 @@ static int mtp_alloc_request(struct mtp_function *mtp, struct mtp_request *reque
 	if (!req)
 		return -ENOMEM;
 
-	req->buf = kmalloc(size, GFP_KERNEL);
-	if (!req->buf) {
-		usb_ep_free_request(request->ep, req);
-		return -ENOMEM;
+	if (size) {
+		req->buf = kmalloc(size, GFP_KERNEL);
+		if (!req->buf) {
+			usb_ep_free_request(request->ep, req);
+			return -ENOMEM;
+		}
+	} else {
+		req->buf = NULL;
 	}
 
 	init_completion(&request->done);
@@ -294,6 +301,71 @@ static int mtp_alloc_request(struct mtp_function *mtp, struct mtp_request *reque
 	request->mtp = mtp;
 
 	return 0;
+}
+
+static void mtp_free_bulk_buffers(struct mtp_function *mtp)
+{
+	unsigned long flags;
+	bool put_ref = false;
+	int i;
+
+	lockdep_assert_held(&mtp->bulk_lock);
+
+	for (i = 0; i < MTP_BULK_REQS; i++) {
+		if (mtp->in[i].req) {
+			kfree(mtp->in[i].req->buf);
+			mtp->in[i].req->buf = NULL;
+		}
+		if (mtp->out[i].req) {
+			kfree(mtp->out[i].req->buf);
+			mtp->out[i].req->buf = NULL;
+		}
+	}
+
+	spin_lock_irqsave(&mtp_state_lock, flags);
+	if (!list_empty(&mtp->bulk_node)) {
+		list_del_init(&mtp->bulk_node);
+		put_ref = true;
+	}
+	spin_unlock_irqrestore(&mtp_state_lock, flags);
+
+	if (put_ref)
+		kref_put(&mtp->ref, mtp_destroy);
+}
+
+static int mtp_alloc_bulk_buffers(struct mtp_function *mtp)
+{
+	unsigned long flags;
+	int i;
+
+	lockdep_assert_held(&mtp->bulk_lock);
+
+	if (!mtp->in[0].req)
+		return -ENODEV;
+	if (mtp->in[0].req->buf)
+		return 0;
+
+	for (i = 0; i < MTP_BULK_REQS; i++) {
+		mtp->in[i].req->buf = kmalloc(MTP_BUFFER_SIZE, GFP_KERNEL);
+		if (!mtp->in[i].req->buf)
+			goto err;
+		mtp->out[i].req->buf = kmalloc(MTP_BUFFER_SIZE, GFP_KERNEL);
+		if (!mtp->out[i].req->buf)
+			goto err;
+	}
+
+	spin_lock_irqsave(&mtp_state_lock, flags);
+	if (list_empty(&mtp->bulk_node)) {
+		kref_get(&mtp->ref);
+		list_add_tail(&mtp->bulk_node, &mtp_bulk_list);
+	}
+	spin_unlock_irqrestore(&mtp_state_lock, flags);
+
+	return 0;
+
+err:
+	mtp_free_bulk_buffers(mtp);
+	return -ENOMEM;
 }
 
 static void mtp_free_request(struct mtp_request *request)
@@ -357,6 +429,16 @@ static int mtp_start(struct mtp_transfer *transfer, bool bulk, bool wait)
 	if (bulk && !ret)
 		mtp->bulk_busy = true;
 	spin_unlock_irqrestore(&mtp_state_lock, flags);
+
+	if (!ret && bulk && !mtp->in[0].req->buf) {
+		ret = mtp_alloc_bulk_buffers(mtp);
+		if (ret) {
+			spin_lock_irqsave(&mtp_state_lock, flags);
+			mtp->bulk_busy = false;
+			mtp->cancelled = false;
+			spin_unlock_irqrestore(&mtp_state_lock, flags);
+		}
+	}
 
 	if (ret) {
 		mutex_unlock(bulk ? &mtp->bulk_lock : &mtp->event_lock);
@@ -811,7 +893,28 @@ static int mtp_open(struct inode *inode, struct file *file)
 
 static int mtp_release(struct inode *inode, struct file *file)
 {
-	atomic_set(&mtp_opened, 0);
+	for (;;) {
+		struct mtp_function *mtp = NULL;
+		unsigned long flags;
+
+		spin_lock_irqsave(&mtp_state_lock, flags);
+		if (!list_empty(&mtp_bulk_list)) {
+			mtp = list_first_entry(&mtp_bulk_list,
+					       struct mtp_function, bulk_node);
+			list_del_init(&mtp->bulk_node);
+		}
+		spin_unlock_irqrestore(&mtp_state_lock, flags);
+
+		if (!mtp)
+			break;
+
+		mutex_lock(&mtp->bulk_lock);
+		mtp_free_bulk_buffers(mtp);
+		mutex_unlock(&mtp->bulk_lock);
+		kref_put(&mtp->ref, mtp_destroy);
+	}
+
+	atomic_set_release(&mtp_opened, 0);
 	return 0;
 }
 
@@ -965,11 +1068,11 @@ static int mtp_bind(struct usb_configuration *c, struct usb_function *f)
 
 	for (i = 0; i < MTP_BULK_REQS; i++) {
 		mtp->in[i].ep = in_ep;
-		ret = mtp_alloc_request(mtp, &mtp->in[i], MTP_BUFFER_SIZE);
+		ret = mtp_alloc_request(mtp, &mtp->in[i], 0);
 		if (ret)
 			goto free_reqs;
 		mtp->out[i].ep = out_ep;
-		ret = mtp_alloc_request(mtp, &mtp->out[i], MTP_BUFFER_SIZE);
+		ret = mtp_alloc_request(mtp, &mtp->out[i], 0);
 		if (ret)
 			goto free_reqs;
 	}
@@ -1097,6 +1200,7 @@ static void mtp_unbind(struct usb_configuration *c, struct usb_function *f)
 		wait_for_completion(&mtp->event.done);
 		mtp->event_pending = false;
 	}
+	mtp_free_bulk_buffers(mtp);
 	mtp_free_request(&mtp->event);
 	for (i = 0; i < MTP_BULK_REQS; i++) {
 		mtp_free_request(&mtp->out[i]);
@@ -1122,6 +1226,7 @@ static struct usb_function *mtp_alloc(struct usb_function_instance *fi)
 	if (!mtp)
 		return ERR_PTR(-ENOMEM);
 
+	INIT_LIST_HEAD(&mtp->bulk_node);
 	mutex_init(&mtp->bulk_lock);
 	mutex_init(&mtp->event_lock);
 	init_waitqueue_head(&mtp->wait);
