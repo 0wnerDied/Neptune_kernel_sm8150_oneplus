@@ -323,9 +323,17 @@ static void apr_rxwq(struct work_struct *work)
 	struct packet_router *apr = container_of(work, struct packet_router, rx_work);
 	struct apr_rx_buf *abuf, *b;
 	unsigned long flags;
+	LIST_HEAD(list);
 
-	if (!list_empty(&apr->rx_list)) {
-		list_for_each_entry_safe(abuf, b, &apr->rx_list, node) {
+	for (;;) {
+		spin_lock_irqsave(&apr->rx_lock, flags);
+		list_splice_tail_init(&apr->rx_list, &list);
+		spin_unlock_irqrestore(&apr->rx_lock, flags);
+
+		if (list_empty(&list))
+			break;
+
+		list_for_each_entry_safe(abuf, b, &list, node) {
 			switch (apr->type) {
 			case PR_TYPE_APR:
 				apr_do_rx_callback(apr, abuf);
@@ -336,9 +344,7 @@ static void apr_rxwq(struct work_struct *work)
 			default:
 				break;
 			}
-			spin_lock_irqsave(&apr->rx_lock, flags);
 			list_del(&abuf->node);
-			spin_unlock_irqrestore(&apr->rx_lock, flags);
 			kfree(abuf);
 		}
 	}
@@ -645,7 +651,7 @@ static int apr_probe(struct rpmsg_device *rpdev)
 	dev_set_drvdata(dev, apr);
 	apr->ch = rpdev->ept;
 	apr->dev = dev;
-	apr->rxwq = create_singlethread_workqueue("qcom_apr_rx");
+	apr->rxwq = alloc_ordered_workqueue("qcom_apr_rx", WQ_HIGHPRI);
 	if (!apr->rxwq) {
 		dev_err(apr->dev, "Failed to start Rx WQ\n");
 		return -ENOMEM;
