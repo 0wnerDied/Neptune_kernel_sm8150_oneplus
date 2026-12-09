@@ -10,8 +10,10 @@
 #include <linux/limits.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/string.h>
+#include <linux/unaligned.h>
 #include <linux/units.h>
 #include <media/i2c/s5k3m5.h>
 #include <media/mipi-csi2.h>
@@ -160,7 +162,6 @@ struct s5k3m5 {
 
 	const struct s5k3m5_mode *mode;
 	const struct s5k3m5_profile *profile;
-	const struct firmware *init_firmware;
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
 	enum camx_sensor_state camx_state;
 	const struct s5k3m5_mode *camx_mode;
@@ -1224,52 +1225,50 @@ static int s5k3m5_validate_firmware(const struct firmware *fw)
 	return 0;
 }
 
-static void s5k3m5_release_firmware(void *data)
+static int s5k3m5_get_firmware(struct s5k3m5 *s5k3m5, const struct firmware **fw)
 {
-	struct s5k3m5 *s5k3m5 = data;
-
-	release_firmware(s5k3m5->init_firmware);
-	s5k3m5->init_firmware = NULL;
-}
-
-static int s5k3m5_load_firmware(struct s5k3m5 *s5k3m5)
-{
-	const struct firmware *fw;
 	int ret;
 
-	if (s5k3m5->profile != &s5k3m5_guacamole_profile || s5k3m5->init_firmware)
-		return 0;
-
-	ret = request_firmware_direct(&fw, S5K3M5_GUACAMOLE_FW, s5k3m5->dev);
+	ret = request_firmware_direct(fw, S5K3M5_GUACAMOLE_FW, s5k3m5->dev);
 	if (ret)
 		return ret;
 
-	ret = s5k3m5_validate_firmware(fw);
-	if (ret) {
-		release_firmware(fw);
-		return ret;
-	}
-
-	s5k3m5->init_firmware = fw;
-	return devm_add_action_or_reset(s5k3m5->dev, s5k3m5_release_firmware,
-					s5k3m5);
+	return s5k3m5_validate_firmware(*fw);
 }
 
-static int s5k3m5_write_fw(struct s5k3m5 *s5k3m5)
+static int s5k3m5_write_fw(struct s5k3m5 *s5k3m5, const struct firmware *fw)
 {
-	const struct camx_sensor_write *entry =
-		(const void *)s5k3m5->init_firmware->data;
-	unsigned int i;
-	int ret;
+	const struct camx_sensor_write *entries = (const void *)fw->data;
+	u8 buf[64];
+	unsigned int i = 0;
 
-	for (i = 0; i < S5K3M5_GUACAMOLE_INIT_WRITES; i++, entry++) {
-		u16 addr = be16_to_cpu(entry->addr);
-		u16 delay = be16_to_cpu(entry->delay_us);
-		u32 reg;
+	while (i < S5K3M5_GUACAMOLE_INIT_WRITES) {
+		u16 start = be16_to_cpu(entries[i].addr);
+		u16 delay = 0;
+		size_t len = 0;
+		int ret;
 
-		reg = entry->value_size == 1 ? CCI_REG8(addr) : CCI_REG16(addr);
-		ret = cci_write(s5k3m5->regmap, reg,
-				be16_to_cpu(entry->value), NULL);
+		do {
+			const struct camx_sensor_write *entry = &entries[i];
+			u16 addr = be16_to_cpu(entry->addr);
+			u16 val = be16_to_cpu(entry->value);
+			size_t width = entry->value_size == 1 ? 1 : 2;
+
+			if (len && (start == 0x6f12 || addr == 0x6f12 ||
+				    (u32)addr != (u32)start + len ||
+				    len + width > sizeof(buf)))
+				break;
+
+			if (width == 1)
+				buf[len] = val;
+			else
+				put_unaligned_be16(val, buf + len);
+			len += width;
+			delay = be16_to_cpu(entry->delay_us);
+			i++;
+		} while (i < S5K3M5_GUACAMOLE_INIT_WRITES && !delay);
+
+		ret = regmap_bulk_write(s5k3m5->regmap, start, buf, len);
 		if (ret)
 			return ret;
 
@@ -1280,12 +1279,12 @@ static int s5k3m5_write_fw(struct s5k3m5 *s5k3m5)
 	return 0;
 }
 
-static int s5k3m5_write_init(struct s5k3m5 *s5k3m5)
+static int s5k3m5_write_init(struct s5k3m5 *s5k3m5, const struct firmware *fw)
 {
 	int ret = 0;
 
-	if (s5k3m5->init_firmware)
-		return s5k3m5_write_fw(s5k3m5);
+	if (fw)
+		return s5k3m5_write_fw(s5k3m5, fw);
 
 	/* Page pointer */
 	cci_write(s5k3m5->regmap, CCI_REG16(0x6028), 0x4000, &ret);
@@ -1319,6 +1318,7 @@ static int s5k3m5_enable_streams(struct v4l2_subdev *sd,
 {
 	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
 	const struct s5k3m5_reg_list *reg_list = &s5k3m5->mode->reg_list;
+	const struct firmware *fw __free(firmware) = NULL;
 	int ret;
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
@@ -1326,15 +1326,17 @@ static int s5k3m5_enable_streams(struct v4l2_subdev *sd,
 		return -EBUSY;
 #endif
 
-	ret = s5k3m5_load_firmware(s5k3m5);
-	if (ret)
-		return ret;
+	if (s5k3m5->profile == &s5k3m5_guacamole_profile) {
+		ret = s5k3m5_get_firmware(s5k3m5, &fw);
+		if (ret)
+			return ret;
+	}
 
 	ret = pm_runtime_resume_and_get(s5k3m5->dev);
 	if (ret)
 		return ret;
 
-	ret = s5k3m5_write_init(s5k3m5);
+	ret = s5k3m5_write_init(s5k3m5, fw);
 	if (ret)
 		goto error;
 
@@ -1356,6 +1358,7 @@ static int s5k3m5_enable_streams(struct v4l2_subdev *sd,
 
 error:
 	dev_err(s5k3m5->dev, "failed to start streaming: %d\n", ret);
+	pm_runtime_mark_last_busy(s5k3m5->dev);
 	pm_runtime_put_autosuspend(s5k3m5->dev);
 
 	return ret;
@@ -1372,6 +1375,7 @@ static int s5k3m5_disable_streams(struct v4l2_subdev *sd,
 	if (ret)
 		dev_err(s5k3m5->dev, "failed to stop streaming: %d\n", ret);
 
+	pm_runtime_mark_last_busy(s5k3m5->dev);
 	pm_runtime_put_autosuspend(s5k3m5->dev);
 
 	return ret;
@@ -1739,6 +1743,7 @@ void s5k3m5_camx_release(struct v4l2_subdev *sd)
 		dev_warn(sd->dev, "failed to stop CamX stream: %d\n", ret);
 		pm_runtime_put_sync_suspend(sd->dev);
 	} else {
+		pm_runtime_mark_last_busy(sd->dev);
 		pm_runtime_put_autosuspend(sd->dev);
 	}
 }
@@ -1797,18 +1802,21 @@ int s5k3m5_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 		return -EBUSY;
 
 	switch (config) {
-	case CAMX_SENSOR_CONFIG_INIT:
+	case CAMX_SENSOR_CONFIG_INIT: {
+		const struct firmware *fw __free(firmware) = NULL;
+
 		if (memcmp(digest, s5k3m5_guacamole_fw_hash, sizeof(expected)))
 			return -EOPNOTSUPP;
 
 		s5k3m5->camx_state = CAMX_SENSOR_LEASED;
-		ret = s5k3m5_load_firmware(s5k3m5);
+		ret = s5k3m5_get_firmware(s5k3m5, &fw);
 		if (ret)
 			return ret;
-		ret = s5k3m5_write_init(s5k3m5);
+		ret = s5k3m5_write_init(s5k3m5, fw);
 		if (!ret)
 			s5k3m5->camx_state = CAMX_SENSOR_INITIALIZED;
 		return ret;
+	}
 	case CAMX_SENSOR_CONFIG_MODE:
 		if (s5k3m5->camx_state < CAMX_SENSOR_INITIALIZED)
 			return -EINVAL;
@@ -2247,6 +2255,7 @@ static struct i2c_driver s5k3m5_i2c_driver = {
 		.name = "s5k3m5",
 		.pm = &s5k3m5_pm_ops,
 		.of_match_table = s5k3m5_of_match,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = s5k3m5_probe,
 	.remove = s5k3m5_remove,
