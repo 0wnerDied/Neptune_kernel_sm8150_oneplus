@@ -22,8 +22,11 @@
 #include <linux/list.h>
 #include <linux/llist.h>
 #include <linux/mm.h>
+#include <linux/mutex.h>
 #include <linux/proc_fs.h>
 #include <linux/profile.h>
+#include <linux/rculist.h>
+#include <linux/rcupdate.h>
 #include <linux/sched/cputime.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -32,10 +35,12 @@
 #include <trace/events/sched.h>
 
 #define UID_HASH_BITS	10
-#define UID_HASH_NUMS	(1 << UID_HASH_BITS)
-DECLARE_HASHTABLE(hash_table, UID_HASH_BITS);
-/* uid_lock[bkt] ensure consistency of hash_table[bkt] */
-spinlock_t uid_lock[UID_HASH_NUMS];
+static DECLARE_HASHTABLE(hash_table, UID_HASH_BITS);
+/* uid_lock serializes hash_table updates and O(T) task scans vs do_exit() */
+static DEFINE_SPINLOCK(uid_lock);
+static unsigned int uid_entry_count;
+static DEFINE_MUTEX(uid_cputime_read_lock);
+static DEFINE_MUTEX(uid_io_read_lock);
 
 #define for_each_bkt(bkt) \
 	for (bkt = 0; bkt < HASH_SIZE(hash_table); bkt++)
@@ -66,31 +71,36 @@ struct io_stats {
 #define UID_STATE_DEAD_TASKS	3
 #define UID_STATE_SIZE		4
 
-#define MAX_TASK_COMM_LEN 256
-
-struct task_entry {
-	char comm[MAX_TASK_COMM_LEN];
-	pid_t pid;
-	struct io_stats io[UID_STATE_SIZE];
-	struct hlist_node hash;
-};
-
 struct uid_entry {
 	uid_t uid;
 	u64 utime;
 	u64 stime;
+	u64 reported_utime;
+	u64 reported_stime;
+	u64 live_utime;
+	u64 live_stime;
 	int state;
 	struct io_stats io[UID_STATE_SIZE];
+	struct io_stats live_io;
 	struct hlist_node hash;
+	struct rcu_head rcu;
+};
+
+struct uid_cputime_snap {
+	uid_t uid;
+	u64 utime;
+	u64 stime;
+};
+
+struct uid_io_snap {
+	uid_t uid;
+	struct io_stats fg;
+	struct io_stats bg;
 };
 
 static void init_hash_table_and_lock(void)
 {
-	int i;
-
 	hash_init(hash_table);
-	for (i = 0; i < UID_HASH_NUMS; i++)
-		spin_lock_init(&uid_lock[i]);
 }
 
 static inline int uid_to_bkt(uid_t uid)
@@ -100,27 +110,17 @@ static inline int uid_to_bkt(uid_t uid)
 
 static inline int trylock_uid(uid_t uid)
 {
-	return spin_trylock(&uid_lock[uid_to_bkt(uid)]);
+	return spin_trylock(&uid_lock);
 }
 
 static inline void lock_uid(uid_t uid)
 {
-	spin_lock(&uid_lock[uid_to_bkt(uid)]);
+	spin_lock(&uid_lock);
 }
 
 static inline void unlock_uid(uid_t uid)
 {
-	spin_unlock(&uid_lock[uid_to_bkt(uid)]);
-}
-
-static inline void lock_uid_by_bkt(u32 bkt)
-{
-	spin_lock(&uid_lock[bkt]);
-}
-
-static inline void unlock_uid_by_bkt(u32 bkt)
-{
-	spin_unlock(&uid_lock[bkt]);
+	spin_unlock(&uid_lock);
 }
 
 static u64 compute_write_bytes(struct task_io_accounting *ioac)
@@ -176,6 +176,18 @@ static struct uid_entry *find_uid_entry(uid_t uid)
 	return NULL;
 }
 
+static struct uid_entry *find_uid_entry_rcu(uid_t uid)
+{
+	struct uid_entry *uid_entry;
+	u32 bkt = uid_to_bkt(uid);
+
+	hlist_for_each_entry_rcu(uid_entry, &hash_table[bkt], hash) {
+		if (uid_entry->uid == uid)
+			return uid_entry;
+	}
+	return NULL;
+}
+
 static struct uid_entry *find_or_register_uid(uid_t uid)
 {
 	struct uid_entry *uid_entry;
@@ -189,55 +201,98 @@ static struct uid_entry *find_or_register_uid(uid_t uid)
 		return NULL;
 
 	uid_entry->uid = uid;
-	hash_add(hash_table, &uid_entry->hash, uid);
+	hash_add_rcu(hash_table, &uid_entry->hash, uid);
+	uid_entry_count++;
 
 	return uid_entry;
 }
 
-static void calc_uid_cputime(struct uid_entry *uid_entry,
-			u64 *total_utime, u64 *total_stime)
+static int uid_cputime_show(struct seq_file *m, void *v)
 {
 	struct user_namespace *user_ns = current_user_ns();
+	struct uid_cputime_snap *snaps = NULL;
+	struct uid_entry *uid_entry = NULL;
 	struct task_struct *p, *t;
+	unsigned int cap, count = 0, i;
 	u64 utime, stime;
-	uid_t uid;
+	u32 bkt;
+
+	mutex_lock(&uid_cputime_read_lock);
+
+	for (;;) {
+		cap = max_t(unsigned int, READ_ONCE(uid_entry_count) + 32, 64);
+		snaps = kvmalloc_array(cap, sizeof(*snaps), GFP_KERNEL);
+		if (!snaps) {
+			mutex_unlock(&uid_cputime_read_lock);
+			return -ENOMEM;
+		}
+
+		spin_lock(&uid_lock);
+		if (uid_entry_count <= cap)
+			break;
+		spin_unlock(&uid_lock);
+		kvfree(snaps);
+	}
+
+	for_each_bkt(bkt) {
+		for_each_uid_entry(uid_entry, bkt) {
+			uid_entry->live_utime = 0;
+			uid_entry->live_stime = 0;
+		}
+	}
 
 	rcu_read_lock();
 	for_each_process(p) {
-		uid = from_kuid_munged(user_ns, task_uid(p));
+		uid_t uid = from_kuid_munged(user_ns, task_uid(p));
 
-		if (uid != uid_entry->uid)
+		uid_entry = find_uid_entry(uid);
+		if (!uid_entry)
 			continue;
 
 		for_each_thread(p, t) {
 			/* avoid double accounting of dying threads */
 			if (!(t->flags & PF_EXITING)) {
 				task_cputime_adjusted(t, &utime, &stime);
-				*total_utime += utime;
-				*total_stime += stime;
+				uid_entry->live_utime += utime;
+				uid_entry->live_stime += stime;
 			}
 		}
 	}
 	rcu_read_unlock();
-}
-
-static int uid_cputime_show(struct seq_file *m, void *v)
-{
-	struct uid_entry *uid_entry = NULL;
-	u32 bkt;
 
 	for_each_bkt(bkt) {
-		lock_uid_by_bkt(bkt);
 		for_each_uid_entry(uid_entry, bkt) {
-			u64 total_utime = uid_entry->utime;
-			u64 total_stime = uid_entry->stime;
+			u64 total_utime = uid_entry->utime +
+					  uid_entry->live_utime;
+			u64 total_stime = uid_entry->stime +
+					  uid_entry->live_stime;
 
-			calc_uid_cputime(uid_entry, &total_utime, &total_stime);
-			seq_printf(m, "%d: %llu %llu\n", uid_entry->uid,
-				ktime_to_us(total_utime), ktime_to_us(total_stime));
+			if (total_utime < uid_entry->reported_utime)
+				total_utime = uid_entry->reported_utime;
+			else
+				uid_entry->reported_utime = total_utime;
+
+			if (total_stime < uid_entry->reported_stime)
+				total_stime = uid_entry->reported_stime;
+			else
+				uid_entry->reported_stime = total_stime;
+
+			snaps[count].uid = uid_entry->uid;
+			snaps[count].utime = total_utime;
+			snaps[count].stime = total_stime;
+			count++;
 		}
-		unlock_uid_by_bkt(bkt);
 	}
+	spin_unlock(&uid_lock);
+
+	for (i = 0; i < count; i++) {
+		seq_printf(m, "%d: %llu %llu\n", snaps[i].uid,
+			   ktime_to_us(snaps[i].utime),
+			   ktime_to_us(snaps[i].stime));
+	}
+
+	kvfree(snaps);
+	mutex_unlock(&uid_cputime_read_lock);
 
 	return 0;
 }
@@ -296,8 +351,9 @@ static ssize_t uid_remove_write(struct file *file,
 		lock_uid(uid_start);
 		for_each_uid_entry_safe(uid_entry, tmp, bkt) {
 			if (uid_start == uid_entry->uid) {
-				hash_del(&uid_entry->hash);
-				kfree(uid_entry);
+				hash_del_rcu(&uid_entry->hash);
+				uid_entry_count--;
+				kfree_rcu(uid_entry, rcu);
 			}
 		}
 		unlock_uid(uid_start);
@@ -327,8 +383,6 @@ static void __add_uid_io_stats(struct uid_entry *uid_entry,
 static void add_uid_io_stats(struct uid_entry *uid_entry,
 			struct task_struct *task, int slot)
 {
-	struct task_entry *task_entry __maybe_unused;
-
 	/* avoid double accounting of dying threads */
 	if (slot != UID_STATE_DEAD_TASKS && (task->flags & PF_EXITING))
 		return;
@@ -336,66 +390,117 @@ static void add_uid_io_stats(struct uid_entry *uid_entry,
 	__add_uid_io_stats(uid_entry, &task->ioac, slot);
 }
 
-static void update_io_stats_uid(struct uid_entry *uid_entry)
+static void collect_live_io_uid(uid_t target_uid, struct io_stats *io)
 {
 	struct user_namespace *user_ns = current_user_ns();
 	struct task_struct *p, *t;
-	struct io_stats io;
 
-	memset(&io, 0, sizeof(struct io_stats));
+	memset(io, 0, sizeof(*io));
 
 	rcu_read_lock();
 	for_each_process(p) {
 		uid_t uid = from_kuid_munged(user_ns, task_uid(p));
 
-		if (uid != uid_entry->uid)
+		if (uid != target_uid)
 			continue;
 
 		for_each_thread(p, t) {
 			/* avoid double accounting of dying threads */
 			if (!(t->flags & PF_EXITING)) {
-				io.read_bytes += t->ioac.read_bytes;
-				io.write_bytes += compute_write_bytes(&t->ioac);
-				io.rchar += t->ioac.rchar;
-				io.wchar += t->ioac.wchar;
-				io.fsync += READ_ONCE(t->ioac.syscfs);
+				io->read_bytes += t->ioac.read_bytes;
+				io->write_bytes += compute_write_bytes(&t->ioac);
+				io->rchar += t->ioac.rchar;
+				io->wchar += t->ioac.wchar;
+				io->fsync += READ_ONCE(t->ioac.syscfs);
+			}
+		}
+	}
+	rcu_read_unlock();
+}
+
+static int uid_io_show(struct seq_file *m, void *v)
+{
+	struct user_namespace *user_ns = current_user_ns();
+	struct uid_io_snap *snaps = NULL;
+	struct uid_entry *uid_entry = NULL;
+	struct task_struct *p, *t;
+	unsigned int cap, count = 0, i;
+	u32 bkt;
+
+	mutex_lock(&uid_io_read_lock);
+
+	for (;;) {
+		cap = max_t(unsigned int, READ_ONCE(uid_entry_count) + 32, 64);
+		snaps = kvmalloc_array(cap, sizeof(*snaps), GFP_KERNEL);
+		if (!snaps) {
+			mutex_unlock(&uid_io_read_lock);
+			return -ENOMEM;
+		}
+
+		spin_lock(&uid_lock);
+		if (uid_entry_count <= cap)
+			break;
+		spin_unlock(&uid_lock);
+		kvfree(snaps);
+	}
+
+	for_each_bkt(bkt) {
+		for_each_uid_entry(uid_entry, bkt)
+			memset(&uid_entry->live_io, 0,
+			       sizeof(uid_entry->live_io));
+	}
+
+	rcu_read_lock();
+	for_each_process(p) {
+		uid_t uid = from_kuid_munged(user_ns, task_uid(p));
+
+		uid_entry = find_uid_entry(uid);
+		if (!uid_entry)
+			continue;
+
+		for_each_thread(p, t) {
+			/* avoid double accounting of dying threads */
+			if (!(t->flags & PF_EXITING)) {
+				uid_entry->live_io.read_bytes +=
+					t->ioac.read_bytes;
+				uid_entry->live_io.write_bytes +=
+					compute_write_bytes(&t->ioac);
+				uid_entry->live_io.rchar += t->ioac.rchar;
+				uid_entry->live_io.wchar += t->ioac.wchar;
+				uid_entry->live_io.fsync +=
+					READ_ONCE(t->ioac.syscfs);
 			}
 		}
 	}
 	rcu_read_unlock();
 
-	compute_io_bucket_stats(&uid_entry->io[uid_entry->state], &io,
-					&uid_entry->io[UID_STATE_TOTAL_LAST],
-					&uid_entry->io[UID_STATE_DEAD_TASKS]);
-}
-
-static int uid_io_show(struct seq_file *m, void *v)
-{
-
-	struct uid_entry *uid_entry = NULL;
-	u32 bkt;
-
 	for_each_bkt(bkt) {
-		lock_uid_by_bkt(bkt);
 		for_each_uid_entry(uid_entry, bkt) {
+			compute_io_bucket_stats(&uid_entry->io[uid_entry->state],
+						&uid_entry->live_io,
+						&uid_entry->io[UID_STATE_TOTAL_LAST],
+						&uid_entry->io[UID_STATE_DEAD_TASKS]);
 
-			update_io_stats_uid(uid_entry);
-
-			seq_printf(m, "%d %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
-				uid_entry->uid,
-				uid_entry->io[UID_STATE_FOREGROUND].rchar,
-				uid_entry->io[UID_STATE_FOREGROUND].wchar,
-				uid_entry->io[UID_STATE_FOREGROUND].read_bytes,
-				uid_entry->io[UID_STATE_FOREGROUND].write_bytes,
-				uid_entry->io[UID_STATE_BACKGROUND].rchar,
-				uid_entry->io[UID_STATE_BACKGROUND].wchar,
-				uid_entry->io[UID_STATE_BACKGROUND].read_bytes,
-				uid_entry->io[UID_STATE_BACKGROUND].write_bytes,
-				uid_entry->io[UID_STATE_FOREGROUND].fsync,
-				uid_entry->io[UID_STATE_BACKGROUND].fsync);
+			snaps[count].uid = uid_entry->uid;
+			snaps[count].fg = uid_entry->io[UID_STATE_FOREGROUND];
+			snaps[count].bg = uid_entry->io[UID_STATE_BACKGROUND];
+			count++;
 		}
-		unlock_uid_by_bkt(bkt);
 	}
+	spin_unlock(&uid_lock);
+
+	for (i = 0; i < count; i++) {
+		seq_printf(m, "%d %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+			   snaps[i].uid,
+			   snaps[i].fg.rchar, snaps[i].fg.wchar,
+			   snaps[i].fg.read_bytes, snaps[i].fg.write_bytes,
+			   snaps[i].bg.rchar, snaps[i].bg.wchar,
+			   snaps[i].bg.read_bytes, snaps[i].bg.write_bytes,
+			   snaps[i].fg.fsync, snaps[i].bg.fsync);
+	}
+
+	kvfree(snaps);
+	mutex_unlock(&uid_io_read_lock);
 
 	return 0;
 }
@@ -421,6 +526,7 @@ static ssize_t uid_procstat_write(struct file *file,
 			const char __user *buffer, size_t count, loff_t *ppos)
 {
 	struct uid_entry *uid_entry;
+	struct io_stats io;
 	uid_t uid;
 	int argc, state;
 	char input[128];
@@ -440,21 +546,36 @@ static ssize_t uid_procstat_write(struct file *file,
 	if (state != UID_STATE_BACKGROUND && state != UID_STATE_FOREGROUND)
 		return -EINVAL;
 
+	rcu_read_lock();
+	uid_entry = find_uid_entry_rcu(uid);
+	if (uid_entry && READ_ONCE(uid_entry->state) == state) {
+		rcu_read_unlock();
+		return count;
+	}
+	rcu_read_unlock();
+
+	mutex_lock(&uid_io_read_lock);
 	lock_uid(uid);
 	uid_entry = find_or_register_uid(uid);
 	if (!uid_entry) {
 		unlock_uid(uid);
+		mutex_unlock(&uid_io_read_lock);
 		return -EINVAL;
 	}
 
 	if (uid_entry->state == state) {
 		unlock_uid(uid);
+		mutex_unlock(&uid_io_read_lock);
 		return count;
 	}
 
-	update_io_stats_uid(uid_entry);
-	uid_entry->state = state;
+	collect_live_io_uid(uid, &io);
+	compute_io_bucket_stats(&uid_entry->io[uid_entry->state], &io,
+				&uid_entry->io[UID_STATE_TOTAL_LAST],
+				&uid_entry->io[UID_STATE_DEAD_TASKS]);
+	WRITE_ONCE(uid_entry->state, state);
 	unlock_uid(uid);
+	mutex_unlock(&uid_io_read_lock);
 
 	return count;
 }
@@ -479,13 +600,12 @@ static void update_stats_workfn(struct work_struct *work)
 {
 	struct update_stats_work *usw, *t;
 	struct uid_entry *uid_entry;
-	struct task_entry *task_entry __maybe_unused;
 	struct llist_node *node;
 
 	node = llist_del_all(&work_usw);
 	llist_for_each_entry_safe(usw, t, node, node) {
 		lock_uid(usw->uid);
-		uid_entry = find_uid_entry(usw->uid);
+		uid_entry = find_or_register_uid(usw->uid);
 		if (!uid_entry)
 			goto next;
 
@@ -497,7 +617,6 @@ next:
 		unlock_uid(usw->uid);
 		kfree(usw);
 	}
-
 }
 static DECLARE_WORK(update_stats_work, update_stats_workfn);
 
