@@ -13,6 +13,7 @@
  *
  */
 
+#include <linux/bsearch.h>
 #include <linux/cpufreq.h>
 #include <linux/cpufreq_times.h>
 #include <linux/jiffies.h>
@@ -39,12 +40,14 @@ struct task_time_in_state {
  * @offset: start of these freqs' stats in task time_in_state array
  * @max_state: number of entries in freq_table
  * @last_index: index in freq_table of last frequency switched to
+ * @ascending: valid frequency entries are in increasing order
  * @freq_table: list of available frequencies
  */
 struct cpu_freqs {
 	unsigned int offset;
 	unsigned int max_state;
 	unsigned int last_index;
+	bool ascending;
 	unsigned int freq_table[];
 };
 
@@ -206,13 +209,29 @@ void cpufreq_acct_update_power(struct task_struct *p, u64 cputime)
 	u64_stats_update_end(&to_task_tis(time)->sync);
 }
 
+static int compare_freq(const void *key, const void *item)
+{
+	unsigned int freq = *(const unsigned int *)key;
+	unsigned int entry = *(const unsigned int *)item;
+
+	return (freq > entry) - (freq < entry);
+}
+
 static int cpufreq_times_get_index(struct cpu_freqs *freqs, unsigned int freq)
 {
-	int index;
-        for (index = 0; index < freqs->max_state; ++index) {
-		if (freqs->freq_table[index] == freq)
+	unsigned int index;
+	unsigned int *table = freqs->freq_table;
+	unsigned int *match;
+
+	if (freqs->ascending) {
+		match = __inline_bsearch(&freq, table, freqs->max_state,
+					 sizeof(*table), compare_freq);
+		return match ? match - table : -1;
+	}
+
+	for (index = 0; index < freqs->max_state; index++)
+		if (table[index] == freq)
 			return index;
-        }
 	return -1;
 }
 
@@ -242,6 +261,7 @@ void cpufreq_times_create_policy(struct cpufreq_policy *policy)
 
 	freqs = tmp;
 	freqs->max_state = count;
+	freqs->ascending = policy->freq_table_sorted == CPUFREQ_TABLE_SORTED_ASCENDING;
 
 	cpufreq_for_each_valid_entry(pos, table)
 		freqs->freq_table[index++] = pos->frequency;
