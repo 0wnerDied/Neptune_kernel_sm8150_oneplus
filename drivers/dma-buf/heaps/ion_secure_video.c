@@ -7,6 +7,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/highmem.h>
+#include <linux/list_sort.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -36,6 +37,7 @@ static const struct {
 };
 
 static struct cma *secure_video_cma __ro_after_init;
+static bool secure_video_dt_available __ro_after_init;
 static bool secure_video_return_failed;
 
 void __init ion_secure_video_init(void)
@@ -44,6 +46,14 @@ void __init ion_secure_video_init(void)
 	struct reserved_mem *rmem;
 	struct cma *cma;
 	unsigned int i;
+
+	for_each_compatible_node_scoped(ctx, NULL,
+					"qcom,sm8150-venus-secure-context") {
+		if (of_device_is_available(ctx)) {
+			secure_video_dt_available = true;
+			break;
+		}
+	}
 
 	node = of_find_compatible_node(NULL, NULL,
 				       "qcom,sm8150-secure-video-pool");
@@ -66,23 +76,33 @@ void __init ion_secure_video_init(void)
 
 bool ion_secure_video_available(unsigned int heap_id)
 {
+	if (!secure_video_dt_available)
+		return false;
+
 	if (heap_id == ION_SECURE_DISPLAY_HEAP_ID && !secure_video_cma)
 		return false;
 
-	if (!qcom_scm_is_available())
-		return false;
+	return qcom_scm_is_available();
+}
 
-	for_each_compatible_node_scoped(node, NULL,
-					"qcom,sm8150-venus-secure-context") {
-		if (of_device_is_available(node))
-			return true;
-	}
-	return false;
+static int qcom_secure_page_cmp(void *priv, const struct list_head *a,
+				const struct list_head *b)
+{
+	const struct page *pa = list_entry(a, struct page, lru);
+	const struct page *pb = list_entry(b, struct page, lru);
+	unsigned long pfna = page_to_pfn(pa);
+	unsigned long pfnb = page_to_pfn(pb);
+
+	if (pfna < pfnb)
+		return -1;
+	if (pfna > pfnb)
+		return 1;
+	return 0;
 }
 
 static int qcom_secure_alloc_system_pages(struct sg_table *sgt, size_t len)
 {
-	static const unsigned int orders[] = { 8, 4, 0 };
+	static const unsigned int orders[] = { 9, 4, 0 };
 	const gfp_t base_gfp = GFP_HIGHUSER | __GFP_ZERO | __GFP_ACCOUNT;
 	unsigned int order_index = 0, nents = 0;
 	struct page *page, *next;
@@ -125,6 +145,9 @@ static int qcom_secure_alloc_system_pages(struct sg_table *sgt, size_t len)
 	if (ret)
 		goto free_pages;
 
+	if (nents > 1)
+		list_sort(NULL, &pages, qcom_secure_page_cmp);
+
 	sg = sgt->sgl;
 	list_for_each_entry_safe(page, next, &pages, lru) {
 		list_del(&page->lru);
@@ -166,6 +189,70 @@ static int qcom_secure_alloc_cma_pages(struct qcom_secure_buffer *buffer,
 	return 0;
 }
 
+#define ION_SECURE_SCM_BATCH_MAX	32
+
+static void qcom_secure_scrub_and_free_sg(struct qcom_secure_buffer *buffer,
+					  struct scatterlist *sg)
+{
+	struct page *page = sg_page(sg);
+	unsigned int count = sg->length >> PAGE_SHIFT;
+
+	/* Scrub protected contents after restoring HLOS access. */
+	arch_sync_dma_for_cpu(sg_phys(sg), sg->length, DMA_FROM_DEVICE);
+	mb();
+	clear_pages(page_address(page), count);
+	arch_dma_prep_coherent(page, sg->length);
+
+	if (buffer->cma)
+		cma_release(buffer->cma, page, count);
+	else
+		__free_pages(page, compound_order(page));
+}
+
+static int ion_secure_video_hyp_assign_sg(struct qcom_secure_buffer *buffer,
+					  const struct qcom_scm_vmperm *dest,
+					  unsigned int *assigned)
+{
+	struct scatterlist *sg = buffer->pages.sgl;
+	unsigned int nents = buffer->pages.orig_nents;
+	unsigned int idx = 0;
+
+	*assigned = 0;
+
+	while (idx < nents) {
+		phys_addr_t run_phys = sg_phys(sg);
+		size_t run_len = sg->length;
+		unsigned int run_count = 1;
+		u64 src = BIT_ULL(QCOM_SCM_VMID_HLOS);
+		int ret;
+
+		arch_dma_prep_coherent(sg_page(sg), sg->length);
+		sg = sg_next(sg);
+
+		while (idx + run_count < nents &&
+		       run_count < ION_SECURE_SCM_BATCH_MAX &&
+		       sg_phys(sg) == run_phys + run_len &&
+		       run_len <= SIZE_MAX - sg->length) {
+			arch_dma_prep_coherent(sg_page(sg), sg->length);
+			run_len += sg->length;
+			run_count++;
+			sg = sg_next(sg);
+		}
+
+		ret = qcom_scm_assign_mem(run_phys, run_len, &src, dest, 1);
+		if (ret) {
+			/* Include the range touched by the failed transaction. */
+			*assigned = idx + run_count;
+			return ret < 0 ? ret : -EIO;
+		}
+
+		idx += run_count;
+		*assigned = idx;
+	}
+
+	return 0;
+}
+
 static void qcom_secure_return_pages(struct qcom_secure_buffer *buffer,
 				    unsigned int transferred)
 {
@@ -173,39 +260,88 @@ static void qcom_secure_return_pages(struct qcom_secure_buffer *buffer,
 		.vmid = QCOM_SCM_VMID_HLOS,
 		.perm = QCOM_SCM_PERM_RWX,
 	};
-	struct scatterlist *sg;
-	unsigned int i;
+	struct scatterlist *sg = buffer->pages.sgl;
+	unsigned int nents = buffer->pages.orig_nents;
+	unsigned int idx = 0;
 
-	for_each_sgtable_sg(&buffer->pages, sg, i) {
-		struct page *page = sg_page(sg);
-		unsigned int count = sg->length >> PAGE_SHIFT;
-
-		if (i < transferred) {
+	while (idx < nents) {
+		if (idx < transferred) {
+			struct scatterlist *run_start = sg;
+			struct scatterlist *cur;
+			phys_addr_t run_phys = sg_phys(sg);
+			size_t run_len = sg->length;
+			unsigned int run_count = 1;
+			unsigned int j;
 			u64 src = BIT_ULL(buffer->type);
 			int ret;
 
-			ret = qcom_scm_assign_mem(sg_phys(sg), sg->length,
+			sg = sg_next(sg);
+			while (idx + run_count < transferred &&
+			       idx + run_count < nents &&
+			       run_count < ION_SECURE_SCM_BATCH_MAX &&
+			       sg_phys(sg) == run_phys + run_len &&
+			       run_len <= SIZE_MAX - sg->length) {
+				run_len += sg->length;
+				run_count++;
+				sg = sg_next(sg);
+			}
+
+			ret = qcom_scm_assign_mem(run_phys, run_len,
 						  &src, &host, 1);
-			if (ret) {
+			if (!ret) {
+				cur = run_start;
+				for (j = 0; j < run_count; j++) {
+					qcom_secure_scrub_and_free_sg(buffer,
+								      cur);
+					cur = sg_next(cur);
+				}
+			} else if (run_count > 1) {
+				/*
+				 * Retry individually in case only part of a
+				 * coalesced run had been transferred.
+				 */
+				cur = run_start;
+				for (j = 0; j < run_count; j++) {
+					u64 entry_src = BIT_ULL(buffer->type);
+					int entry_ret;
+
+					entry_ret = qcom_scm_assign_mem(
+						sg_phys(cur), cur->length,
+						&entry_src, &host, 1);
+					if (entry_ret) {
+						WRITE_ONCE(secure_video_return_failed,
+							   true);
+						pr_err_ratelimited(
+							"ion: retaining %u protected video pages: %d\n",
+							cur->length >> PAGE_SHIFT,
+							entry_ret);
+					} else {
+						qcom_secure_scrub_and_free_sg(
+							buffer, cur);
+					}
+					cur = sg_next(cur);
+				}
+			} else {
 				/* Keep pages with unconfirmed ownership. */
 				WRITE_ONCE(secure_video_return_failed, true);
 				pr_err_ratelimited("ion: retaining %u protected video pages: %d\n",
-						   count, ret);
-				continue;
+						   run_start->length >> PAGE_SHIFT,
+						   ret);
 			}
 
-			/* Scrub protected contents after restoring HLOS access. */
-			arch_sync_dma_for_cpu(sg_phys(sg), sg->length,
-					      DMA_FROM_DEVICE);
-			mb();
-			clear_pages(page_address(page), count);
-			arch_dma_prep_coherent(page, sg->length);
-		}
+			idx += run_count;
+		} else {
+			struct page *page = sg_page(sg);
+			unsigned int count = sg->length >> PAGE_SHIFT;
 
-		if (buffer->cma)
-			cma_release(buffer->cma, page, count);
-		else
-			__free_pages(page, compound_order(page));
+			if (buffer->cma)
+				cma_release(buffer->cma, page, count);
+			else
+				__free_pages(page, compound_order(page));
+
+			sg = sg_next(sg);
+			idx++;
+		}
 	}
 	sg_free_table(&buffer->pages);
 	kfree(buffer);
@@ -359,9 +495,8 @@ qcom_secure_buffer_create(size_t len, enum qcom_secure_buffer_type type,
 	};
 	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
 	struct qcom_secure_buffer *buffer;
-	struct scatterlist *sg;
 	struct dma_buf *dmabuf;
-	unsigned int i;
+	unsigned int assigned;
 	int ret;
 
 	if (!ion_secure_video_available(heap_id))
@@ -393,17 +528,10 @@ qcom_secure_buffer_create(size_t len, enum qcom_secure_buffer_type type,
 		return ERR_PTR(ret);
 	}
 
-	for_each_sgtable_sg(&buffer->pages, sg, i) {
-		u64 src = BIT_ULL(QCOM_SCM_VMID_HLOS);
-
-		arch_dma_prep_coherent(sg_page(sg), sg->length);
-		ret = qcom_scm_assign_mem(sg_phys(sg), sg->length, &src,
-					  &dest, 1);
-		if (ret) {
-			/* Include the range touched by the failed transaction. */
-			qcom_secure_return_pages(buffer, i + 1);
-			return ERR_PTR(ret < 0 ? ret : -EIO);
-		}
+	ret = ion_secure_video_hyp_assign_sg(buffer, &dest, &assigned);
+	if (ret) {
+		qcom_secure_return_pages(buffer, assigned);
+		return ERR_PTR(ret);
 	}
 
 	exp_info.ops = &qcom_secure_buffer_ops;

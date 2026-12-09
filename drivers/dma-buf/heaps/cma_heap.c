@@ -40,7 +40,6 @@ struct cma_heap_buffer {
 	struct mutex lock;
 	unsigned long len;
 	struct page *cma_pages;
-	struct page **pages;
 	pgoff_t pagecount;
 	int vmap_cnt;
 	void *vaddr;
@@ -64,14 +63,12 @@ static int cma_heap_attach(struct dma_buf *dmabuf,
 	if (!a)
 		return -ENOMEM;
 
-	ret = sg_alloc_table_from_pages(&a->table, buffer->pages,
-					buffer->pagecount, 0,
-					buffer->pagecount << PAGE_SHIFT,
-					GFP_KERNEL);
+	ret = sg_alloc_table(&a->table, 1, GFP_KERNEL);
 	if (ret) {
 		kfree(a);
 		return ret;
 	}
+	sg_set_page(a->table.sgl, buffer->cma_pages, buffer->len, 0);
 
 	a->dev = attachment->dev;
 	INIT_LIST_HEAD(&a->list);
@@ -176,7 +173,8 @@ static vm_fault_t cma_heap_vm_fault(struct vm_fault *vmf)
 	if (vmf->pgoff >= buffer->pagecount)
 		return VM_FAULT_SIGBUS;
 
-	return vmf_insert_pfn(vma, vmf->address, page_to_pfn(buffer->pages[vmf->pgoff]));
+	return vmf_insert_pfn(vma, vmf->address,
+			      page_to_pfn(&buffer->cma_pages[vmf->pgoff]));
 }
 
 static const struct vm_operations_struct dma_heap_vm_ops = {
@@ -200,9 +198,19 @@ static int cma_heap_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
 
 static void *cma_heap_do_vmap(struct cma_heap_buffer *buffer)
 {
+	struct page **pages;
+	pgoff_t pg;
 	void *vaddr;
 
-	vaddr = vmap(buffer->pages, buffer->pagecount, VM_MAP, PAGE_KERNEL);
+	pages = kvmalloc_array(buffer->pagecount, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return ERR_PTR(-ENOMEM);
+
+	for (pg = 0; pg < buffer->pagecount; pg++)
+		pages[pg] = &buffer->cma_pages[pg];
+
+	vaddr = vmap(pages, buffer->pagecount, VM_MAP, PAGE_KERNEL);
+	kvfree(pages);
 	if (!vaddr)
 		return ERR_PTR(-ENOMEM);
 
@@ -260,8 +268,6 @@ static void cma_heap_dma_buf_release(struct dma_buf *dmabuf)
 		buffer->vaddr = NULL;
 	}
 
-	/* free page list */
-	kfree(buffer->pages);
 	/* release memory */
 	cma_release(cma_heap->cma, buffer->cma_pages, buffer->pagecount);
 	kfree(buffer);
@@ -294,7 +300,9 @@ static struct dma_buf *cma_heap_allocate(struct dma_heap *heap,
 	struct page *cma_pages;
 	struct dma_buf *dmabuf;
 	int ret = -ENOMEM;
-	pgoff_t pg;
+
+	if (size > UINT_MAX)
+		return ERR_PTR(-ENOMEM);
 
 	buffer = kzalloc_obj(*buffer);
 	if (!buffer)
@@ -331,15 +339,6 @@ static struct dma_buf *cma_heap_allocate(struct dma_heap *heap,
 		clear_pages(page_address(cma_pages), pagecount);
 	}
 
-	buffer->pages = kmalloc_objs(*buffer->pages, pagecount);
-	if (!buffer->pages) {
-		ret = -ENOMEM;
-		goto free_cma;
-	}
-
-	for (pg = 0; pg < pagecount; pg++)
-		buffer->pages[pg] = &cma_pages[pg];
-
 	buffer->cma_pages = cma_pages;
 	buffer->heap = cma_heap;
 	buffer->pagecount = pagecount;
@@ -353,12 +352,10 @@ static struct dma_buf *cma_heap_allocate(struct dma_heap *heap,
 	dmabuf = dma_buf_export(&exp_info);
 	if (IS_ERR(dmabuf)) {
 		ret = PTR_ERR(dmabuf);
-		goto free_pages;
+		goto free_cma;
 	}
 	return dmabuf;
 
-free_pages:
-	kfree(buffer->pages);
 free_cma:
 	cma_release(cma_heap->cma, cma_pages, pagecount);
 free_buffer:
