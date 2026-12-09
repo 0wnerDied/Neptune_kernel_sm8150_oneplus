@@ -3736,7 +3736,11 @@
 			qcom,bcm-voters = <&apps_bcm_voter>;
 		};
 
+#ifdef SM8150_ANDROID_SOC_PATH
+		usb_1: ssusb@a6f8800 {
+#else
 		usb_1: usb@a6f8800 {
+#endif
 			compatible = "qcom,sm8150-dwc3", "qcom,dwc3";
 			reg = <0 0x0a6f8800 0 0x400>;
 			status = "disabled";
