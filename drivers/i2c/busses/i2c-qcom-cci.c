@@ -500,6 +500,7 @@ out:
 		ret = num;
 
 err:
+	pm_runtime_mark_last_busy(cci->dev);
 	pm_runtime_put_autosuspend(cci->dev);
 	if (cci->combined_reads)
 		mutex_unlock(&cci->xfer_lock);

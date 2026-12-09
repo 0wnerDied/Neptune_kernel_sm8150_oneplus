@@ -1436,6 +1436,7 @@ static struct i2c_driver imx471_i2c_driver = {
 		.acpi_match_table = ACPI_PTR(imx471_acpi_ids),
 		.of_match_table = imx471_of_match,
 		.pm = pm_sleep_ptr(&imx471_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = imx471_probe,
 	.remove = imx471_remove,
