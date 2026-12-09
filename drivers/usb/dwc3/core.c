@@ -2482,6 +2482,11 @@ static int dwc3_probe(struct platform_device *pdev)
 
 	dwc->dev = &pdev->dev;
 	dwc->glue_ops = NULL;
+#if IS_BUILTIN(CONFIG_USB_DWC3_QCOM)
+	if (pdev->dev.parent && pdev->dev.parent->of_node &&
+	    of_device_is_compatible(pdev->dev.parent->of_node, "qcom,dwc3"))
+		dwc->glue_ops = &dwc3_qcom_legacy_glue_ops;
+#endif
 
 	probe_data.dwc = dwc;
 	probe_data.res = res;

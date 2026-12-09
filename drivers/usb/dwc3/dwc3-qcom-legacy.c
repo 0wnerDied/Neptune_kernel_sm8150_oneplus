@@ -89,7 +89,9 @@ struct dwc3_qcom {
 	struct notifier_block	host_nb;
 
 	enum usb_dr_mode	mode;
+	enum usb_role		current_role;
 	struct mutex		lock;
+	bool			use_role_switch;
 	bool			is_suspended;
 	bool			pm_suspended;
 	bool			vbus_active;
@@ -185,6 +187,53 @@ static int dwc3_qcom_interconnect_disable(struct dwc3_qcom *qcom)
 	qcom->icc_enabled = false;
 	return 0;
 }
+
+static void dwc3_qcom_legacy_pre_set_role(struct dwc3 *dwc, enum usb_role role)
+{
+	struct dwc3_qcom *qcom;
+	bool active;
+
+	if (!dwc->dev->parent)
+		return;
+	qcom = dev_get_drvdata(dwc->dev->parent);
+	if (!qcom || !qcom->use_role_switch)
+		return;
+
+	active = role == USB_ROLE_DEVICE;
+	guard(mutex)(&qcom->lock);
+	qcom->current_role = role;
+	qcom->vbus_active = active;
+	qcom->mode = (role == USB_ROLE_HOST) ? USB_DR_MODE_HOST :
+		     USB_DR_MODE_PERIPHERAL;
+
+	if (qcom->is_suspended) {
+		qcom->vbus_override_pending = true;
+		qcom->vbus_override_state = active;
+	} else {
+		dwc3_qcom_vbus_override_enable(qcom, active);
+		qcom->vbus_override_pending = false;
+	}
+}
+
+static void dwc3_qcom_legacy_pre_run_stop(struct dwc3 *dwc, bool is_on)
+{
+	struct dwc3_qcom *qcom;
+
+	if (!is_on || !dwc->dev->parent)
+		return;
+	qcom = dev_get_drvdata(dwc->dev->parent);
+	if (!qcom || !qcom->use_role_switch)
+		return;
+
+	guard(mutex)(&qcom->lock);
+	if (qcom->vbus_active && !qcom->is_suspended)
+		dwc3_qcom_vbus_override_enable(qcom, true);
+}
+
+const struct dwc3_glue_ops dwc3_qcom_legacy_glue_ops = {
+	.pre_set_role	= dwc3_qcom_legacy_pre_set_role,
+	.pre_run_stop	= dwc3_qcom_legacy_pre_run_stop,
+};
 
 static int dwc3_qcom_vbus_notifier(struct notifier_block *nb,
 				   unsigned long event, void *ptr)
@@ -815,6 +864,8 @@ static int dwc3_qcom_of_register_core(struct platform_device *pdev)
 	    !of_address_to_resource(dwc3_np, 0, &res))
 		auxdata = guacamole_dwc3_auxdata;
 
+	qcom->use_role_switch = of_property_read_bool(dwc3_np, "usb-role-switch");
+
 	ret = of_platform_populate(np, NULL, auxdata, dev);
 	if (ret) {
 		dev_err(dev, "failed to register dwc3 core - %d\n", ret);
@@ -913,8 +964,9 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	qcom->mode = usb_get_dr_mode(&qcom->dwc3->dev);
 
-	/* enable vbus override for device mode */
-	if (qcom->mode != USB_DR_MODE_HOST)
+	/* enable vbus override for fixed device mode or legacy non-role-switch OTG */
+	if (qcom->mode == USB_DR_MODE_PERIPHERAL ||
+	    (qcom->mode == USB_DR_MODE_OTG && !qcom->use_role_switch))
 		dwc3_qcom_vbus_override_enable(qcom, true);
 
 	/* register extcon to override sw_vbus on Vbus change later */
