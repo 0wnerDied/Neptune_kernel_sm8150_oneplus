@@ -7,9 +7,13 @@
  * Author: Ethan <renzhiqiang@awinic.com>
  */
 
+#include <linux/cleanup.h>
 #include <linux/firmware.h>
+#include <linux/interrupt.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/sched.h>
 #include <linux/sizes.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
@@ -26,6 +30,15 @@
 #define AW8697_RAM_RETRIES	30
 #define AW8697_RAM_MAX_ADDR	0x1fff
 #define AW8697_RAM_WAVE_MAX	127
+#define AW8697_LEVEL_DEFAULT	3
+#define AW8697_LEVEL_MAX	10
+#define AW8697_VMAX_RAW_DEFAULT	0x11
+#define AW8697_VMAX_RAW_MAX	0x1f
+#define AW8697_VMAX_MIN_MV	6000U
+#define AW8697_VMAX_STEP_MV	142U
+#define AW8697_VMAX_MAX_MV	10500U
+#define AW8697_QTI_VMAX_MAX_MV	3596U
+#define AW8697_OSC_TIMEOUT_US	5000000U
 
 static const char aw8697_ram_name[] = "aw8697_haptic_170.bin";
 
@@ -350,6 +363,32 @@ static enum hrtimer_restart aw8697_timer(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
+static u8 aw8697_scale_gain(const struct aw_haptic *haptic, unsigned int gain)
+{
+	unsigned int scaled = (unsigned int)haptic->level * gain / AW8697_LEVEL_DEFAULT;
+
+	return min(scaled, 0xffU);
+}
+
+static u32 aw8697_vmax_raw_to_mv(u8 raw)
+{
+	return AW8697_VMAX_MIN_MV + (u32)raw * AW8697_VMAX_STEP_MV;
+}
+
+static u8 aw8697_vmax_mv_to_raw(u32 mv)
+{
+	if (mv >= AW8697_VMAX_MIN_MV)
+		return clamp_t(u32,
+			       DIV_ROUND_CLOSEST(mv - AW8697_VMAX_MIN_MV,
+						 AW8697_VMAX_STEP_MV),
+			       0, AW8697_VMAX_RAW_MAX);
+
+	return clamp_t(u32,
+		       DIV_ROUND_CLOSEST(mv * AW8697_VMAX_RAW_DEFAULT,
+					 AW8697_QTI_VMAX_MAX_MV),
+		       0, AW8697_VMAX_RAW_DEFAULT);
+}
+
 static int aw8697_play_ram(struct aw_haptic *haptic, bool loop)
 {
 	unsigned int gain = haptic->gain;
@@ -357,6 +396,8 @@ static int aw8697_play_ram(struct aw_haptic *haptic, bool loop)
 
 	if (haptic->suspended || haptic->stopping)
 		return -EBUSY;
+	if (haptic->feedback_disabled)
+		return 0;
 	if (!haptic->ram_init)
 		return -EAGAIN;
 	if (haptic->rtp_file_num)
@@ -369,12 +410,14 @@ static int aw8697_play_ram(struct aw_haptic *haptic, bool loop)
 	for (i = 0; !loop && i < AW_SEQUENCER_SIZE; i++)
 		if (haptic->seq[i] > haptic->ram.ram_num)
 			return -ERANGE;
+	if (loop && haptic->index > haptic->ram.ram_num)
+		return -ERANGE;
 	for (i = 0; i < AW_SEQUENCER_SIZE; i++) {
 		u8 seq = haptic->seq[i];
 		u8 repeat = haptic->loop[i];
 
 		if (loop) {
-			seq = i ? 0 : AW8697_LONG_WAVE;
+			seq = i ? 0 : (haptic->index ?: AW8697_LONG_WAVE);
 			repeat = i ? 0 : AW8697_LONG_LOOP;
 		}
 		haptic->func->set_wav_seq(haptic, i, seq);
@@ -385,7 +428,7 @@ static int aw8697_play_ram(struct aw_haptic *haptic, bool loop)
 		gain = gain * AW_VBAT_REFER / haptic->vbat;
 		gain = min(gain, 128U * AW_VBAT_REFER / AW_VBAT_MIN);
 	}
-	haptic->func->set_gain(haptic, gain);
+	haptic->func->set_gain(haptic, aw8697_scale_gain(haptic, gain));
 	haptic->func->play_mode(haptic, loop ? AW_RAM_LOOP_MODE : AW_RAM_MODE);
 	haptic->func->play_go(haptic, true);
 	if (loop) {
@@ -395,6 +438,137 @@ static int aw8697_play_ram(struct aw_haptic *haptic, bool loop)
 		hrtimer_start(&haptic->timer, haptic->deadline, HRTIMER_MODE_ABS);
 	}
 	return 0;
+}
+
+static int aw8697_play_cont(struct aw_haptic *haptic)
+{
+	if (haptic->suspended || haptic->stopping)
+		return -EBUSY;
+	if (haptic->feedback_disabled)
+		return 0;
+	if (haptic->rtp_file_num)
+		return 0;
+	if (!haptic->duration)
+		return -EINVAL;
+
+	aw8697_stop(haptic);
+	haptic->func->upload_lra(haptic, AW_F0_CALI_LRA);
+	haptic->func->set_gain(haptic, aw8697_scale_gain(haptic, haptic->gain));
+	haptic->func->play_mode(haptic, AW_CONT_MODE);
+	haptic->func->play_go(haptic, true);
+	pm_stay_awake(haptic->dev);
+	haptic->state = 1;
+	haptic->deadline = ktime_add_ms(ktime_get(), haptic->duration);
+	hrtimer_start(&haptic->timer, haptic->deadline, HRTIMER_MODE_ABS);
+	return 0;
+}
+
+static unsigned int aw8697_calc_osc_trim(u64 theory_us, u64 real_us)
+{
+	u64 diff;
+	unsigned int code, raw;
+
+	if (!theory_us || !real_us || theory_us == real_us)
+		return 0;
+
+	diff = real_us > theory_us ? real_us - theory_us : theory_us - real_us;
+	if (diff > div_u64(theory_us, 50) || diff < div_u64(theory_us, 1000))
+		return 0;
+
+	code = div64_u64(diff * 4000, theory_us);
+	code = code / 10 + (code % 10 >= 5 ? 1 : 0);
+	if (code > 31)
+		code = 31;
+
+	raw = real_us > theory_us ? 32 + code : 32 - code;
+	return raw > 31 ? raw - 32 : raw + 32;
+}
+
+static int aw8697_osc_calibrate(struct aw_haptic *haptic, bool trim)
+{
+	const struct firmware *fw __free(firmware) = NULL;
+	ktime_t start = 0, now;
+	u64 elapsed_us = 0, theory_us;
+	size_t offset = 0;
+	unsigned int chunk_limit;
+	u8 status, dbg, pwm_reg;
+	int ret;
+
+	ret = firmware_request_nowarn(&fw, aw8697_rtp_name[0], haptic->dev);
+	if (ret)
+		return ret;
+	if (!fw->size || fw->size > SZ_4M)
+		return -EINVAL;
+
+	guard(mutex)(&haptic->lock);
+	if (haptic->suspended || haptic->stopping)
+		return -EBUSY;
+	if (!haptic->ram_init || !haptic->ram.base_addr)
+		return -EAGAIN;
+
+	aw8697_stop(haptic);
+	if (trim)
+		haptic->func->upload_lra(haptic, AW_WRITE_ZERO);
+	haptic->func->set_gain(haptic, aw8697_scale_gain(haptic, haptic->gain));
+	haptic->func->play_mode(haptic, AW_RTP_MODE);
+	haptic->func->irq_clear(haptic);
+	disable_irq(haptic->i2c->irq);
+	haptic->func->play_go(haptic, true);
+
+	chunk_limit = max_t(unsigned int, haptic->ram.base_addr >> 2, 1);
+	for (;;) {
+		ret = haptic_hv_i2c_reads(haptic, AW869X_REG_SYSST, &status, 1);
+		if (ret)
+			break;
+		if (!(status & AW869X_BIT_SYSST_FF_AFS) && offset < fw->size) {
+			size_t bytes = min_t(size_t, fw->size - offset, chunk_limit);
+
+			if (!start)
+				start = ktime_get();
+			ret = haptic_hv_i2c_writes(haptic, AW869X_REG_RTP_DATA,
+						   fw->data + offset, bytes);
+			if (ret)
+				break;
+			offset += bytes;
+		}
+
+		ret = haptic_hv_i2c_reads(haptic, AW869X_REG_DBGSTAT, &dbg, 1);
+		if (ret)
+			break;
+		now = ktime_get();
+		if (start)
+			elapsed_us = ktime_us_delta(now, start);
+		if (dbg & AW869X_BIT_SYSINT_DONEI)
+			break;
+		if (elapsed_us > AW8697_OSC_TIMEOUT_US) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		cond_resched();
+	}
+
+	enable_irq(haptic->i2c->irq);
+	haptic->func->play_stop(haptic);
+	haptic->osc_microsecond = (unsigned long)elapsed_us;
+
+	if (!ret && trim && elapsed_us) {
+		ret = haptic_hv_i2c_reads(haptic, AW869X_REG_PWMDBG, &pwm_reg, 1);
+		if (!ret) {
+			unsigned int mode = (pwm_reg >> 5) & 0x3;
+			unsigned int rate = mode == 3 ? 12000 :
+					    mode == 2 ? 24000 : 48000;
+			unsigned int trim_code;
+
+			theory_us = div_u64((u64)fw->size * USEC_PER_SEC, rate);
+			trim_code = aw8697_calc_osc_trim(theory_us, elapsed_us);
+			if (trim_code) {
+				haptic->osc_cali_data = trim_code & 0x3f;
+				haptic->func->upload_lra(haptic, AW_OSC_CALI_LRA);
+			}
+		}
+	}
+
+	return ret;
 }
 
 static int aw8697_feed_rtp(struct aw_haptic *haptic)
@@ -455,7 +629,7 @@ static void aw8697_rtp_work(struct work_struct *work)
 
 	haptic->func->irq_clear(haptic);
 	haptic->func->upload_lra(haptic, AW_OSC_CALI_LRA);
-	haptic->func->set_gain(haptic, haptic->gain);
+	haptic->func->set_gain(haptic, aw8697_scale_gain(haptic, haptic->gain));
 	haptic->func->play_mode(haptic, AW_RTP_MODE);
 	haptic->func->play_go(haptic, true);
 	for (i = 0; i < 200; i++) {
@@ -587,14 +761,266 @@ static ssize_t activate_store(struct device *dev, struct device_attribute *attr,
 		return ret;
 
 	mutex_lock(&haptic->lock);
-	if (activate)
-		ret = aw8697_play_ram(haptic, true);
-	else if (!haptic->rtp_file_num && !haptic->suspended)
+	if (activate) {
+		if (haptic->activate_mode == AW_HAPTIC_ACTIVATE_CONT_MODE)
+			ret = aw8697_play_cont(haptic);
+		else
+			ret = aw8697_play_ram(haptic, true);
+	} else if (!haptic->rtp_file_num && !haptic->suspended) {
 		aw8697_stop(haptic);
+	}
 	mutex_unlock(&haptic->lock);
 	return ret ?: count;
 }
 static DEVICE_ATTR_RW(activate);
+
+static ssize_t state_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(haptic->state));
+}
+
+static ssize_t state_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	return count;
+}
+static DEVICE_ATTR_RW(state);
+
+static ssize_t activate_mode_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+
+	return sysfs_emit(buf, "activate_mode=%u\n", READ_ONCE(haptic->activate_mode));
+}
+
+static ssize_t activate_mode_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+	unsigned int mode;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &mode);
+	if (ret)
+		return ret;
+	if (mode > AW_HAPTIC_ACTIVATE_CONT_MODE)
+		return -EINVAL;
+
+	mutex_lock(&haptic->lock);
+	haptic->activate_mode = mode;
+	mutex_unlock(&haptic->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(activate_mode);
+
+static ssize_t index_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(haptic->index));
+}
+
+static ssize_t index_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+	unsigned int index;
+	int ret = 0;
+
+	ret = kstrtouint(buf, 0, &index);
+	if (ret)
+		return ret;
+	if (index > AW8697_RAM_WAVE_MAX)
+		return -ERANGE;
+
+	mutex_lock(&haptic->lock);
+	if (haptic->ram_init && index > haptic->ram.ram_num) {
+		ret = -ERANGE;
+	} else {
+		haptic->index = index;
+		haptic->seq[0] = index;
+		haptic->loop[0] = AW8697_LONG_LOOP;
+		if (!haptic->suspended) {
+			haptic->func->set_wav_seq(haptic, 0, index);
+			haptic->func->set_wav_loop(haptic, 0, AW8697_LONG_LOOP);
+		}
+	}
+	mutex_unlock(&haptic->lock);
+	return ret ?: count;
+}
+static DEVICE_ATTR_RW(index);
+
+static ssize_t level_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(haptic->level));
+}
+
+static ssize_t level_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+	unsigned int level;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &level);
+	if (ret)
+		return ret;
+	if (level > AW8697_LEVEL_MAX)
+		level = AW8697_LEVEL_DEFAULT;
+
+	mutex_lock(&haptic->lock);
+	haptic->level = level;
+	if (!haptic->suspended)
+		haptic->func->set_gain(haptic,
+				       aw8697_scale_gain(haptic, haptic->gain));
+	mutex_unlock(&haptic->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(level);
+
+static ssize_t haptic_feedback_disable_show(struct device *dev,
+					    struct device_attribute *attr,
+					    char *buf)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(haptic->feedback_disabled) ? 1U : 0U);
+}
+
+static ssize_t haptic_feedback_disable_store(struct device *dev,
+					     struct device_attribute *attr,
+					     const char *buf, size_t count)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+	bool disable;
+	int ret;
+
+	ret = kstrtobool(buf, &disable);
+	if (ret)
+		return ret;
+
+	mutex_lock(&haptic->lock);
+	haptic->feedback_disabled = disable;
+	if (disable && !haptic->suspended)
+		aw8697_stop(haptic);
+	mutex_unlock(&haptic->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(haptic_feedback_disable);
+
+static ssize_t cali_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+	u32 f0;
+
+	mutex_lock(&haptic->lock);
+	if (!haptic->suspended && !haptic->stopping) {
+		aw8697_stop(haptic);
+		haptic->func->upload_lra(haptic, AW_F0_CALI_LRA);
+		haptic->func->get_f0(haptic);
+		haptic->func->play_stop(haptic);
+	}
+	f0 = haptic->f0;
+	mutex_unlock(&haptic->lock);
+
+	return sysfs_emit(buf, "aw8697 cali f0 = %u\n", f0);
+}
+
+static ssize_t cali_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+	unsigned int val;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &val);
+	if (ret)
+		return ret;
+	if (!val)
+		return count;
+
+	mutex_lock(&haptic->lock);
+	if (haptic->suspended || haptic->stopping) {
+		mutex_unlock(&haptic->lock);
+		return -EBUSY;
+	}
+	aw8697_stop(haptic);
+	aw8697_calibrate(haptic);
+	mutex_unlock(&haptic->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(cali);
+
+static ssize_t f0_cali_data_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+
+	return sysfs_emit(buf, "0x%02x\n", READ_ONCE(haptic->f0_cali_data));
+}
+
+static ssize_t f0_cali_data_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+	u8 cali;
+	int ret;
+
+	ret = kstrtou8(buf, 0, &cali);
+	if (ret)
+		return ret;
+	if (cali > 0x3f)
+		return -ERANGE;
+
+	mutex_lock(&haptic->lock);
+	haptic->f0_cali_data = cali;
+	if (!haptic->suspended)
+		haptic->func->upload_lra(haptic, AW_F0_CALI_LRA);
+	mutex_unlock(&haptic->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(f0_cali_data);
+
+static ssize_t osc_cali_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+
+	return sysfs_emit(buf, "%lu\n", READ_ONCE(haptic->osc_microsecond));
+}
+
+static ssize_t osc_cali_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+	unsigned int mode;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &mode);
+	if (ret)
+		return ret;
+
+	if (mode == 1)
+		ret = aw8697_osc_calibrate(haptic, false);
+	else if (mode == 2 || mode == 3)
+		ret = aw8697_osc_calibrate(haptic, true);
+	else
+		return -EINVAL;
+
+	return ret ?: count;
+}
+static DEVICE_ATTR_RW(osc_cali);
 
 static ssize_t gain_show(struct device *dev, struct device_attribute *attr,
 			 char *buf)
@@ -618,7 +1044,7 @@ static ssize_t gain_store(struct device *dev, struct device_attribute *attr,
 	mutex_lock(&haptic->lock);
 	haptic->gain = gain;
 	if (!haptic->suspended)
-		haptic->func->set_gain(haptic, gain);
+		haptic->func->set_gain(haptic, aw8697_scale_gain(haptic, gain));
 	mutex_unlock(&haptic->lock);
 	return count;
 }
@@ -644,23 +1070,60 @@ static ssize_t vmax_store(struct device *dev, struct device_attribute *attr,
 {
 	struct aw_haptic *haptic = aw8697_from_led(dev);
 	u8 raw;
-	int ret;
+	int ret = 0;
 
 	ret = kstrtou8(buf, 0, &raw);
 	if (ret)
 		return ret;
-	if (raw > 0x1f)
+	if (raw > AW8697_VMAX_RAW_MAX)
 		return -ERANGE;
 
 	mutex_lock(&haptic->lock);
 	if (!haptic->suspended)
 		ret = aw8697_set_vmax(haptic, raw);
-	if (!ret)
+	if (!ret) {
 		haptic->vmax_raw = raw;
+		haptic->vmax_mv = aw8697_vmax_raw_to_mv(raw);
+	}
 	mutex_unlock(&haptic->lock);
 	return ret ?: count;
 }
 static DEVICE_ATTR_RW(vmax);
+
+static ssize_t vmax_mv_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(haptic->vmax_mv));
+}
+
+static ssize_t vmax_mv_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct aw_haptic *haptic = aw8697_from_led(dev);
+	unsigned int mv;
+	u8 raw;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &mv);
+	if (ret)
+		return ret;
+	if (!mv || mv > AW8697_VMAX_MAX_MV)
+		return -ERANGE;
+
+	raw = aw8697_vmax_mv_to_raw(mv);
+	mutex_lock(&haptic->lock);
+	if (!haptic->suspended)
+		ret = aw8697_set_vmax(haptic, raw);
+	if (!ret) {
+		haptic->vmax_raw = raw;
+		haptic->vmax_mv = mv;
+	}
+	mutex_unlock(&haptic->lock);
+	return ret ?: count;
+}
+static DEVICE_ATTR_RW(vmax_mv);
 
 static ssize_t seq_show(struct device *dev, struct device_attribute *attr,
 			char *buf)
@@ -782,6 +1245,8 @@ static ssize_t rtp_store(struct device *dev, struct device_attribute *attr,
 		return -ERANGE;
 
 	mutex_lock(&haptic->lock);
+	if (haptic->feedback_disabled)
+		goto out;
 	if (haptic->suspended || !haptic->ram_init) {
 		ret = -EAGAIN;
 		goto out;
@@ -812,13 +1277,22 @@ static DEVICE_ATTR_RW(rtp);
 
 static struct attribute *aw8697_attrs[] = {
 	&dev_attr_activate.attr,
+	&dev_attr_activate_mode.attr,
+	&dev_attr_cali.attr,
 	&dev_attr_duration.attr,
+	&dev_attr_f0_cali_data.attr,
 	&dev_attr_gain.attr,
+	&dev_attr_haptic_feedback_disable.attr,
 	&dev_attr_ignore_store.attr,
+	&dev_attr_index.attr,
+	&dev_attr_level.attr,
 	&dev_attr_loop.attr,
+	&dev_attr_osc_cali.attr,
 	&dev_attr_rtp.attr,
 	&dev_attr_seq.attr,
+	&dev_attr_state.attr,
 	&dev_attr_vmax.attr,
+	&dev_attr_vmax_mv.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(aw8697);
@@ -895,12 +1369,16 @@ static int aw8697_probe(struct i2c_client *i2c)
 	haptic->func->set_pwm(haptic, AW_PWM_24K);
 	haptic->func->misc_para_init(haptic);
 	haptic->seq[0] = 1;
+	haptic->index = AW8697_LONG_WAVE;
+	haptic->activate_mode = AW_HAPTIC_ACTIVATE_RAM_MODE;
+	haptic->level = AW8697_LEVEL_DEFAULT;
 	haptic->func->set_bst_peak_cur(haptic);
 	haptic->func->auto_bst_enable(haptic, false);
 	haptic->func->vbat_mode_config(haptic, AW_CONT_VBAT_HW_COMP_MODE);
 	haptic->gain = 0x80;
-	haptic->vmax_raw = 0x11;
-	haptic->func->set_gain(haptic, haptic->gain);
+	haptic->vmax_raw = AW8697_VMAX_RAW_DEFAULT;
+	haptic->vmax_mv = aw8697_vmax_raw_to_mv(haptic->vmax_raw);
+	haptic->func->set_gain(haptic, aw8697_scale_gain(haptic, haptic->gain));
 	ret = aw8697_set_vmax(haptic, haptic->vmax_raw);
 	if (ret)
 		return ret;

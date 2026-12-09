@@ -75,6 +75,11 @@ enum aw_haptic_cali_lra {
 	AW_OSC_CALI_LRA,
 };
 
+enum aw_haptic_activate_mode {
+	AW_HAPTIC_ACTIVATE_RAM_MODE = 0,
+	AW_HAPTIC_ACTIVATE_CONT_MODE = 1,
+};
+
 struct aw_haptic_dts_info {
 	u32 f0_pre;
 	u32 f0_coeff;
@@ -123,10 +128,15 @@ struct aw_haptic {
 	unsigned int duration;
 	int state;
 	u8 gain;
+	u8 level;
+	u8 index;
+	u8 activate_mode;
 	u8 vmax_raw;
+	u32 vmax_mv;
 	u8 bst_pc;
 	u8 play_mode;
 	u8 auto_boost;
+	bool feedback_disabled;
 	u8 seq[AW_SEQUENCER_SIZE];
 	u8 loop[AW_SEQUENCER_SIZE];
 
@@ -135,6 +145,7 @@ struct aw_haptic {
 	u32 pre_f0;
 	u32 f0_cali_data;
 	u32 osc_cali_data;
+	unsigned long osc_microsecond;
 };
 
 struct aw_haptic_func {
