@@ -6,15 +6,19 @@
  */
 
 #include <drm/drm_panel.h>
+#include <drm/panel-samsung-oneplus.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/gpio/consumer.h>
+#include <linux/input.h>
 #include <linux/input/goodix-gf9508.h>
 #include <linux/interrupt.h>
+#include <linux/kobject.h>
 #include <linux/kref.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/oneplus/boot_mode.h>
 #include <linux/platform_device.h>
@@ -23,17 +27,64 @@
 #include <linux/property.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/sysfs.h>
 #include <linux/uaccess.h>
 #include <net/netlink.h>
 #include <net/sock.h>
+
+enum gf9508_key_event {
+	GF_KEY_NONE = 0,
+	GF_KEY_HOME,
+	GF_KEY_POWER,
+	GF_KEY_MENU,
+	GF_KEY_BACK,
+	GF_KEY_CAMERA,
+	GF_KEY_LONGPRESS,
+};
+
+struct gf9508_key {
+	enum gf9508_key_event key;
+	__u32 value;
+};
+
+enum gf9508_nav_event {
+	GF_NAV_NONE = 0,
+	GF_NAV_FINGER_UP,
+	GF_NAV_FINGER_DOWN,
+	GF_NAV_UP,
+	GF_NAV_DOWN,
+	GF_NAV_LEFT,
+	GF_NAV_RIGHT,
+	GF_NAV_CLICK,
+	GF_NAV_HEAVY,
+	GF_NAV_LONG_PRESS,
+	GF_NAV_DOUBLE_CLICK,
+	GF_NAV_F2,
+};
+
+struct gf9508_ioc_chip_info {
+	__u8 vendor_id;
+	__u8 mode;
+	__u8 operation;
+	__u8 reserved[5];
+};
 
 #define GF_IOC_INIT		_IOR('g', 0, __u8)
 #define GF_IOC_EXIT		_IO('g', 1)
 #define GF_IOC_RESET		_IO('g', 2)
 #define GF_IOC_ENABLE_IRQ	_IO('g', 3)
 #define GF_IOC_DISABLE_IRQ	_IO('g', 4)
+#define GF_IOC_ENABLE_SPI_CLK	_IOW('g', 5, __u32)
+#define GF_IOC_DISABLE_SPI_CLK	_IO('g', 6)
 #define GF_IOC_ENABLE_POWER	_IO('g', 7)
 #define GF_IOC_DISABLE_POWER	_IO('g', 8)
+#define GF_IOC_INPUT_KEY_EVENT	_IOW('g', 9, struct gf9508_key)
+#define GF_IOC_ENTER_SLEEP_MODE	_IO('g', 10)
+#define GF_IOC_GET_FW_INFO	_IOR('g', 11, __u8)
+#define GF_IOC_REMOVE		_IO('g', 12)
+#define GF_IOC_CHIP_INFO	_IOW('g', 13, struct gf9508_ioc_chip_info)
+#define GF_IOC_NAV_EVENT	_IOW('g', 14, enum gf9508_nav_event)
 #define GF_IOC_POWER_RESET	_IO('g', 17)
 
 #define GF_NETLINK_PROTOCOL	25
@@ -50,6 +101,7 @@
 struct gf9508 {
 	struct kref ref;
 	struct device *dev;
+	struct input_dev *input;
 	struct miscdevice miscdev;
 	struct gpio_desc *enable;
 	struct gpio_desc *reset;
@@ -59,10 +111,12 @@ struct gf9508 {
 	bool irq_enabled;
 	bool removed;
 	bool screen_on;
+	enum msm_dpu_panel_power_state panel_state;
 	bool touch_down;
 	bool reported_down;
 	u32 optical_ready_port;
 	struct drm_panel_follower panel_follower;
+	struct notifier_block panel_notifier;
 
 	struct sock *sock;
 	spinlock_t listener_lock; /* HAL file, credentials and netlink port. */
@@ -188,8 +242,7 @@ static void gf9508_publish_optical_state(struct gf9508 *sensor, bool ready)
 		sensor->optical_ready_port = 0;
 		return;
 	}
-	if (!sensor->powered || !sensor->screen_on ||
-	    !port || port == sensor->optical_ready_port)
+	if (!sensor->powered || !port || port == sensor->optical_ready_port)
 		return;
 
 	if (gf9508_notify_port(sensor, port, GF_NETLINK_UI_READY) >= 0)
@@ -214,11 +267,43 @@ static ssize_t fp_state_show(struct device *dev,
 }
 static DEVICE_ATTR_ADMIN_RO(fp_state);
 
+static ssize_t screen_state_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct gf9508 *sensor = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(sensor->screen_on));
+}
+static DEVICE_ATTR_RO(screen_state);
+
 static struct attribute *gf9508_attrs[] = {
 	&dev_attr_fp_state.attr,
+	&dev_attr_screen_state.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(gf9508);
+
+static ssize_t sensor_version_show(struct kobject *kobj,
+				   struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "3\n");
+}
+static struct kobj_attribute gf9508_sensor_version_attr = __ATTR_RO(sensor_version);
+
+static void gf9508_remove_compat_link(void *data)
+{
+	struct kobject *parent_kobj = data;
+
+	sysfs_remove_link(parent_kobj, "soc:goodix_fp");
+}
+
+static void gf9508_remove_detect_kobj(void *data)
+{
+	struct kobject *kobj = data;
+
+	sysfs_remove_file(kobj, &gf9508_sensor_version_attr.attr);
+	kobject_put(kobj);
+}
 
 static void gf9508_publish_touch(struct gf9508 *sensor)
 {
@@ -236,8 +321,14 @@ void gf9508_report_touch(struct gf9508 *sensor, bool down)
 		return;
 
 	sensor->touch_down = down;
-	if (sensor->screen_on)
+	if (sensor->powered) {
+		if (down)
+			pm_wakeup_event(sensor->dev, GF_WAKEUP_MS);
 		gf9508_publish_touch(sensor);
+	} else if (!down && sensor->reported_down) {
+		WRITE_ONCE(sensor->reported_down, false);
+		sysfs_notify(&sensor->dev->kobj, NULL, "fp_state");
+	}
 }
 EXPORT_SYMBOL_GPL(gf9508_report_touch);
 
@@ -253,42 +344,73 @@ static void gf9508_irq_enable(struct gf9508 *sensor, bool enable)
 	sensor->irq_enabled = enable;
 }
 
-static int gf9508_panel_screen(struct drm_panel_follower *follower, bool on)
+static void gf9508_update_panel_state(struct gf9508 *sensor,
+				      enum msm_dpu_panel_power_state state)
 {
-	struct gf9508 *sensor = container_of(follower, struct gf9508,
-					    panel_follower);
+	bool prev_on, on = state == MSM_DPU_PANEL_ON;
 
 	guard(mutex)(&sensor->lock);
-	if (sensor->removed || sensor->screen_on == on)
-		return 0;
+	if (sensor->removed)
+		return;
 
-	sensor->screen_on = on;
-	if (!on) {
+	prev_on = sensor->screen_on;
+	if (sensor->panel_state == state && prev_on == on)
+		return;
+
+	WRITE_ONCE(sensor->panel_state, state);
+	WRITE_ONCE(sensor->screen_on, on);
+	if (state == MSM_DPU_PANEL_OFF)
 		gf9508_publish_optical_state(sensor, false);
-		gf9508_irq_enable(sensor, false);
+
+	if (prev_on != on) {
+		if (sensor->powered)
+			gf9508_notify(sensor, on ? GF_NETLINK_FB_UNBLACK :
+						  GF_NETLINK_FB_BLACK);
+		sysfs_notify(&sensor->dev->kobj, NULL, "screen_state");
+		if (on && sensor->powered &&
+		    (sensor->touch_down || sensor->reported_down))
+			gf9508_publish_touch(sensor);
 	}
-	if (sensor->powered)
-		gf9508_notify(sensor, on ? GF_NETLINK_FB_UNBLACK :
-					  GF_NETLINK_FB_BLACK);
-	if (on && (sensor->touch_down || sensor->reported_down))
-		gf9508_publish_touch(sensor);
-	return 0;
 }
 
 static int gf9508_panel_enabled(struct drm_panel_follower *follower)
 {
-	return gf9508_panel_screen(follower, true);
+	struct gf9508 *sensor = container_of(follower, struct gf9508,
+					    panel_follower);
+
+	gf9508_update_panel_state(sensor, MSM_DPU_PANEL_ON);
+	return 0;
 }
 
 static int gf9508_panel_disabling(struct drm_panel_follower *follower)
 {
-	return gf9508_panel_screen(follower, false);
+	struct gf9508 *sensor = container_of(follower, struct gf9508,
+					    panel_follower);
+
+	gf9508_update_panel_state(sensor, MSM_DPU_PANEL_OFF);
+	return 0;
 }
 
 static const struct drm_panel_follower_funcs gf9508_panel_funcs = {
 	.panel_enabled = gf9508_panel_enabled,
 	.panel_disabling = gf9508_panel_disabling,
 };
+
+static int gf9508_panel_notify(struct notifier_block *nb, unsigned long action,
+			       void *data)
+{
+	struct gf9508 *sensor = container_of(nb, struct gf9508, panel_notifier);
+
+	gf9508_update_panel_state(sensor, action);
+	return NOTIFY_OK;
+}
+
+static void gf9508_panel_notifier_unregister(void *data)
+{
+	struct gf9508 *sensor = data;
+
+	samsung_oneplus_panel_unregister_notifier(&sensor->panel_notifier);
+}
 
 static struct gf9508 *gf9508_panel_sensor(struct drm_panel *panel)
 {
@@ -310,7 +432,7 @@ bool gf9508_panel_sensor_available_locked(struct drm_panel *panel)
 		return false;
 
 	guard(mutex)(&sensor->lock);
-	return !sensor->removed && sensor->screen_on && sensor->powered;
+	return !sensor->removed && sensor->powered;
 }
 EXPORT_SYMBOL_GPL(gf9508_panel_sensor_available_locked);
 
@@ -371,9 +493,105 @@ static void gf9508_power_reset(struct gf9508 *sensor)
 	gf9508_irq_enable(sensor, irq_enabled);
 }
 
+static void gf9508_input_key(struct gf9508 *sensor, const struct gf9508_key *key)
+{
+	unsigned int code;
+
+	if (!sensor->input)
+		return;
+
+	switch (key->key) {
+	case GF_KEY_HOME:
+		input_report_key(sensor->input, KEY_HOME, !!key->value);
+		input_sync(sensor->input);
+		return;
+	case GF_KEY_POWER:
+		code = KEY_POWER;
+		break;
+	case GF_KEY_LONGPRESS:
+		code = BTN_B;
+		break;
+	case GF_KEY_MENU:
+		code = KEY_MENU;
+		break;
+	case GF_KEY_BACK:
+		code = KEY_BACK;
+		break;
+	case GF_KEY_CAMERA:
+		code = KEY_CAMERA;
+		break;
+	default:
+		return;
+	}
+
+	if (key->key == GF_KEY_POWER || key->key == GF_KEY_LONGPRESS) {
+		if (!key->value)
+			return;
+		input_report_key(sensor->input, code, 1);
+		input_sync(sensor->input);
+		input_report_key(sensor->input, code, 0);
+		input_sync(sensor->input);
+		return;
+	}
+
+	input_report_key(sensor->input, code, !!key->value);
+	input_sync(sensor->input);
+}
+
+static void gf9508_nav_event(struct gf9508 *sensor, enum gf9508_nav_event event)
+{
+	unsigned int code;
+
+	if (!sensor->input)
+		return;
+
+	switch (event) {
+	case GF_NAV_UP:
+		code = KEY_UP;
+		break;
+	case GF_NAV_DOWN:
+		code = KEY_DOWN;
+		break;
+	case GF_NAV_LEFT:
+		code = KEY_LEFT;
+		break;
+	case GF_NAV_RIGHT:
+		code = KEY_RIGHT;
+		break;
+	case GF_NAV_CLICK:
+		code = KEY_VOLUMEDOWN;
+		break;
+	case GF_NAV_HEAVY:
+		code = KEY_CHAT;
+		break;
+	case GF_NAV_LONG_PRESS:
+		code = BTN_B;
+		break;
+	case GF_NAV_DOUBLE_CLICK:
+		code = KEY_VOLUMEUP;
+		break;
+	case GF_NAV_F2:
+		code = KEY_F2;
+		break;
+	case GF_NAV_NONE:
+	case GF_NAV_FINGER_UP:
+	case GF_NAV_FINGER_DOWN:
+	default:
+		return;
+	}
+
+	input_report_key(sensor->input, code, 1);
+	input_sync(sensor->input);
+	input_report_key(sensor->input, code, 0);
+	input_sync(sensor->input);
+}
+
 static long gf9508_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct gf9508 *sensor = file->private_data;
+	struct gf9508_ioc_chip_info chip_info;
+	enum gf9508_nav_event nav_event;
+	struct gf9508_key key;
 
 	guard(mutex)(&sensor->lock);
 	if (sensor->removed)
@@ -399,17 +617,41 @@ static long gf9508_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case GF_IOC_ENABLE_IRQ:
 		if (!sensor->powered)
 			return -EHOSTDOWN;
-		if (sensor->screen_on)
-			gf9508_irq_enable(sensor, true);
+		gf9508_irq_enable(sensor, true);
 		return 0;
 	case GF_IOC_DISABLE_IRQ:
 		gf9508_irq_enable(sensor, false);
+		return 0;
+	case GF_IOC_ENABLE_SPI_CLK:
+	case GF_IOC_DISABLE_SPI_CLK:
+	case GF_IOC_ENTER_SLEEP_MODE:
+	case GF_IOC_REMOVE:
 		return 0;
 	case GF_IOC_ENABLE_POWER:
 		gf9508_set_power(sensor, true);
 		return 0;
 	case GF_IOC_DISABLE_POWER:
 		gf9508_set_power(sensor, false);
+		return 0;
+	case GF_IOC_INPUT_KEY_EVENT:
+		if (copy_from_user(&key, (const void __user *)arg, sizeof(key)))
+			return -EFAULT;
+		gf9508_input_key(sensor, &key);
+		return 0;
+	case GF_IOC_GET_FW_INFO:
+		if (arg && put_user(0, (__u8 __user *)arg))
+			return -EFAULT;
+		return 0;
+	case GF_IOC_CHIP_INFO:
+		if (copy_from_user(&chip_info, (const void __user *)arg,
+				   sizeof(chip_info)))
+			return -EFAULT;
+		return 0;
+	case GF_IOC_NAV_EVENT:
+		if (copy_from_user(&nav_event, (const void __user *)arg,
+				   sizeof(nav_event)))
+			return -EFAULT;
+		gf9508_nav_event(sensor, nav_event);
 		return 0;
 	case GF_IOC_POWER_RESET:
 		gf9508_power_reset(sensor);
@@ -447,6 +689,7 @@ static int gf9508_probe(struct platform_device *pdev)
 	kref_init(&sensor->ref);
 	mutex_init(&sensor->lock);
 	spin_lock_init(&sensor->listener_lock);
+	platform_set_drvdata(pdev, sensor);
 	ret = devm_add_action_or_reset(dev, gf9508_put, sensor);
 	if (ret)
 		return ret;
@@ -490,13 +733,80 @@ static int gf9508_probe(struct platform_device *pdev)
 			return ret;
 	}
 
+	sensor->input = devm_input_allocate_device(dev);
+	if (!sensor->input)
+		return -ENOMEM;
+
+	sensor->input->name = "gf_input";
+	input_set_capability(sensor->input, EV_KEY, KEY_HOME);
+	input_set_capability(sensor->input, EV_KEY, KEY_MENU);
+	input_set_capability(sensor->input, EV_KEY, KEY_BACK);
+	input_set_capability(sensor->input, EV_KEY, KEY_POWER);
+	input_set_capability(sensor->input, EV_KEY, KEY_CAMERA);
+	input_set_capability(sensor->input, EV_KEY, KEY_UP);
+	input_set_capability(sensor->input, EV_KEY, KEY_DOWN);
+	input_set_capability(sensor->input, EV_KEY, KEY_LEFT);
+	input_set_capability(sensor->input, EV_KEY, KEY_RIGHT);
+	input_set_capability(sensor->input, EV_KEY, KEY_VOLUMEDOWN);
+	input_set_capability(sensor->input, EV_KEY, KEY_VOLUMEUP);
+	input_set_capability(sensor->input, EV_KEY, BTN_B);
+	input_set_capability(sensor->input, EV_KEY, KEY_F2);
+	input_set_capability(sensor->input, EV_KEY, KEY_CHAT);
+
+	ret = input_register_device(sensor->input);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to register input device\n");
+
+	sensor->panel_state = samsung_oneplus_panel_get_power_state();
+	sensor->screen_on = sensor->panel_state == MSM_DPU_PANEL_ON;
+
 	if (device_property_present(dev, "panel")) {
 		sensor->panel_follower.funcs = &gf9508_panel_funcs;
 		ret = devm_drm_panel_add_follower(dev, &sensor->panel_follower);
 		if (ret)
 			return dev_err_probe(dev, ret, "failed to follow panel\n");
 	} else {
+		sensor->panel_state = MSM_DPU_PANEL_ON;
 		sensor->screen_on = true;
+	}
+
+	sensor->panel_notifier.notifier_call = gf9508_panel_notify;
+	ret = samsung_oneplus_panel_register_notifier(&sensor->panel_notifier);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, gf9508_panel_notifier_unregister,
+				       sensor);
+	if (ret)
+		return ret;
+
+	if (dev->parent) {
+		struct kobject *detect_kobj;
+
+		if (strcmp(dev_name(dev), "soc:goodix_fp") &&
+		    !sysfs_create_link(&dev->parent->kobj, &dev->kobj,
+				       "soc:goodix_fp")) {
+			ret = devm_add_action_or_reset(dev,
+						       gf9508_remove_compat_link,
+						       &dev->parent->kobj);
+			if (ret)
+				return ret;
+		}
+
+		detect_kobj = kobject_create_and_add("soc:fingerprint_detect",
+						     &dev->parent->kobj);
+		if (detect_kobj) {
+			ret = sysfs_create_file(detect_kobj,
+						&gf9508_sensor_version_attr.attr);
+			if (ret) {
+				kobject_put(detect_kobj);
+			} else {
+				ret = devm_add_action_or_reset(dev,
+							       gf9508_remove_detect_kobj,
+							       detect_kobj);
+				if (ret)
+					return ret;
+			}
+		}
 	}
 
 	sensor->miscdev = (struct miscdevice){
@@ -517,7 +827,6 @@ static int gf9508_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	platform_set_drvdata(pdev, sensor);
 	return 0;
 }
 
