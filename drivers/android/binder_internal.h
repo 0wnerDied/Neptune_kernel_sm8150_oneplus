@@ -341,10 +341,17 @@ struct binder_ref {
 	struct binder_ref_freeze *freeze;
 };
 
+#ifdef CONFIG_UCLAMP_TASK
+extern unsigned long uclamp_eff_value(struct task_struct *p,
+				      enum uclamp_id clamp_id);
+#endif
+
 /**
  * struct binder_priority - scheduler policy and priority
  * @sched_policy:           scheduler policy
  * @prio:                   [100..139] for SCHED_NORMAL, [0..99] for FIFO/RT
+ * @uclamp_min:             inherited or saved binder UCLAMP_MIN floor
+ * @uclamp_valid:           true when uclamp_min should be applied/restored
  *
  * The binder driver supports inheriting the following scheduler policies:
  * SCHED_NORMAL
@@ -355,6 +362,10 @@ struct binder_ref {
 struct binder_priority {
 	unsigned int sched_policy;
 	int prio;
+#ifdef CONFIG_UCLAMP_TASK
+	u16 uclamp_min;
+	bool uclamp_valid;
+#endif
 };
 
 enum binder_prio_state {

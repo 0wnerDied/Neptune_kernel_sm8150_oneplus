@@ -51,6 +51,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nsproxy.h>
+#include <linux/percpu.h>
 #include <linux/poll.h>
 #include <linux/debugfs.h>
 #include <linux/rbtree.h>
@@ -197,22 +198,33 @@ static __printf(1, 2) void binder_user_error(const char *format, ...)
 #define to_binder_fd_array_object(hdr) \
 	container_of(hdr, struct binder_fd_array_object, hdr)
 
-static struct binder_stats binder_stats;
+static struct kmem_cache *binder_transaction_cache;
+static struct kmem_cache *binder_work_cache;
+
+struct binder_global_stats {
+	int br[_IOC_NR(BR_CLEAR_FREEZE_NOTIFICATION_DONE) + 1];
+	int bc[_IOC_NR(BC_FREEZE_NOTIFICATION_DONE) + 1];
+	int obj_created[BINDER_STAT_COUNT];
+	int obj_deleted[BINDER_STAT_COUNT];
+};
+
+static DEFINE_PER_CPU(struct binder_global_stats, binder_stats);
 
 static inline void binder_stats_deleted(enum binder_stat_types type)
 {
-	atomic_inc(&binder_stats.obj_deleted[type]);
+	this_cpu_inc(binder_stats.obj_deleted[type]);
 }
 
 static inline void binder_stats_created(enum binder_stat_types type)
 {
-	atomic_inc(&binder_stats.obj_created[type]);
+	this_cpu_inc(binder_stats.obj_created[type]);
 }
+
+#define BINDER_LOG_CTX_NAME_LEN 13
 
 struct binder_transaction_log_entry {
 	int debug_id;
 	int debug_id_done;
-	int call_type;
 	int from_proc;
 	int from_thread;
 	int target_handle;
@@ -221,10 +233,11 @@ struct binder_transaction_log_entry {
 	int to_node;
 	int data_size;
 	int offsets_size;
-	int return_error_line;
 	uint32_t return_error;
 	uint32_t return_error_param;
-	char context_name[BINDERFS_MAX_NAME + 1];
+	u16 return_error_line;
+	u8 call_type;
+	char context_name[BINDER_LOG_CTX_NAME_LEN];
 };
 
 struct binder_transaction_log {
@@ -249,10 +262,9 @@ static struct binder_transaction_log_entry *binder_transaction_log_add(
 	/*
 	 * write-barrier to synchronize access to e->debug_id_done.
 	 * We make sure the initialized 0 value is seen before
-	 * memset() other fields are zeroed by memset.
+	 * callers overwrite the remaining fields.
 	 */
 	smp_wmb();
-	memset(e, 0, sizeof(*e));
 	return e;
 }
 
@@ -714,6 +726,34 @@ static int to_kernel_prio(int policy, int user_priority)
 		return MAX_RT_PRIO - 1 - user_priority;
 }
 
+#ifdef CONFIG_UCLAMP_TASK
+static inline unsigned int binder_uclamp_eff_min(struct task_struct *p)
+{
+	unsigned long val;
+
+	rcu_read_lock();
+	val = uclamp_eff_value(p, UCLAMP_MIN);
+	rcu_read_unlock();
+	return (unsigned int)val;
+}
+
+static void binder_do_set_uclamp(struct task_struct *task,
+				 const struct binder_priority *desired)
+{
+	if (!desired->uclamp_valid)
+		return;
+
+	sched_set_binder_uclamp_min(task,
+				    is_fair_policy(task->policy) ?
+				    desired->uclamp_min : 0);
+}
+#else
+static inline void binder_do_set_uclamp(struct task_struct *task,
+					const struct binder_priority *desired)
+{
+}
+#endif
+
 static void binder_do_set_priority(struct binder_thread *thread,
 				   const struct binder_priority *desired,
 				   bool verify)
@@ -725,6 +765,12 @@ static void binder_do_set_priority(struct binder_thread *thread,
 
 	if (task->policy == policy && task->prio == desired->prio) {
 		spin_lock(&thread->prio_lock);
+		if (!verify && thread->prio_state == BINDER_PRIO_ABORT) {
+			thread->prio_state = BINDER_PRIO_SET;
+			spin_unlock(&thread->prio_lock);
+			return;
+		}
+		binder_do_set_uclamp(task, desired);
 		if (thread->prio_state == BINDER_PRIO_PENDING)
 			thread->prio_state = BINDER_PRIO_SET;
 		spin_unlock(&thread->prio_lock);
@@ -796,6 +842,8 @@ static void binder_do_set_priority(struct binder_thread *thread,
 	if (is_fair_policy(policy))
 		set_user_nice(task, priority);
 
+	binder_do_set_uclamp(task, desired);
+
 	thread->prio_state = BINDER_PRIO_SET;
 	spin_unlock(&thread->prio_lock);
 }
@@ -822,6 +870,13 @@ static void binder_transaction_priority(struct binder_thread *thread,
 		.sched_policy = node->sched_policy,
 		.prio = node->min_priority,
 	};
+#ifdef CONFIG_UCLAMP_TASK
+	unsigned int desired_uclamp_min = 0;
+	bool inherit_uclamp = desired.uclamp_valid;
+
+	if (inherit_uclamp)
+		desired_uclamp_min = desired.uclamp_min;
+#endif
 
 	if (t->set_priority_called)
 		return;
@@ -846,6 +901,19 @@ static void binder_transaction_priority(struct binder_thread *thread,
 		desired = node_prio;
 	}
 
+#ifdef CONFIG_UCLAMP_TASK
+	if (!is_fair_policy(desired.sched_policy)) {
+		desired.uclamp_min = 0;
+		desired.uclamp_valid = true;
+	} else if (inherit_uclamp &&
+		   desired_uclamp_min > binder_uclamp_eff_min(task)) {
+		desired.uclamp_min = desired_uclamp_min;
+		desired.uclamp_valid = true;
+	} else {
+		desired.uclamp_valid = false;
+	}
+#endif
+
 	spin_lock(&thread->prio_lock);
 	if (thread->prio_state == BINDER_PRIO_PENDING) {
 		/*
@@ -862,6 +930,11 @@ static void binder_transaction_priority(struct binder_thread *thread,
 	} else {
 		t->saved_priority.sched_policy = task->policy;
 		t->saved_priority.prio = task->normal_prio;
+#ifdef CONFIG_UCLAMP_TASK
+		t->saved_priority.uclamp_min =
+			READ_ONCE(task->binder_uclamp_min);
+		t->saved_priority.uclamp_valid = true;
+#endif
 	}
 	spin_unlock(&thread->prio_lock);
 
@@ -1874,7 +1947,7 @@ static void binder_free_transaction(struct binder_transaction *t)
 	 * t->buffer->transaction has already been cleared.
 	 */
 	binder_free_txn_fixups(t);
-	kfree(t);
+	kmem_cache_free(binder_transaction_cache, t);
 	binder_stats_deleted(BINDER_STAT_TRANSACTION);
 }
 
@@ -3113,7 +3186,7 @@ static int binder_proc_transaction(struct binder_transaction *t,
 		binder_release_entire_buffer(proc, NULL, buffer, true);
 		binder_alloc_free_buf(&proc->alloc, buffer);
 		binder_free_txn_fixups(t_outdated);
-		kfree(t_outdated);
+		kmem_cache_free(binder_transaction_cache, t_outdated);
 		binder_stats_deleted(BINDER_STAT_TRANSACTION);
 	}
 
@@ -3276,7 +3349,7 @@ static void binder_transaction(struct binder_proc *proc,
 	binder_size_t last_fixup_min_off = 0;
 	struct binder_context *context = proc->context;
 	int t_debug_id = atomic_inc_return(&binder_last_id);
-	ktime_t t_start_time = ktime_get();
+	ktime_t t_start_time = ktime_get_coarse();
 	struct lsm_context lsmctx = { };
 	size_t lsmctx_aligned_size = 0;
 	LIST_HEAD(sgc_head);
@@ -3291,15 +3364,21 @@ static void binder_transaction(struct binder_proc *proc,
 	e->from_proc = proc->pid;
 	e->from_thread = thread->pid;
 	e->target_handle = tr->target.handle;
+	e->to_proc = 0;
+	e->to_thread = 0;
+	e->to_node = 0;
 	e->data_size = tr->data_size;
 	e->offsets_size = tr->offsets_size;
-	strscpy(e->context_name, proc->context->name, BINDERFS_MAX_NAME);
+	e->return_error = 0;
+	e->return_error_param = 0;
+	e->return_error_line = 0;
+	strscpy(e->context_name, proc->context->name, sizeof(e->context_name));
 
 	binder_inner_proc_lock(proc);
 	binder_set_extended_error(&thread->ee, t_debug_id, BR_OK, 0);
 	binder_inner_proc_unlock(proc);
 
-	t = kzalloc_obj(*t);
+	t = kmem_cache_zalloc(binder_transaction_cache, GFP_KERNEL);
 	if (!t) {
 		binder_txn_error("%d:%d cannot allocate transaction\n",
 				 thread->pid, proc->pid);
@@ -3517,7 +3596,7 @@ static void binder_transaction(struct binder_proc *proc,
 		e->to_thread = target_thread->pid;
 	e->to_proc = target_proc->pid;
 
-	tcomplete = kzalloc_obj(*tcomplete);
+	tcomplete = kmem_cache_zalloc(binder_work_cache, GFP_KERNEL);
 	if (tcomplete == NULL) {
 		binder_txn_error("%d:%d cannot allocate work for transaction\n",
 			thread->pid, proc->pid);
@@ -3553,6 +3632,17 @@ static void binder_transaction(struct binder_proc *proc,
 		/* Otherwise, fall back to the default priority */
 		t->priority = target_proc->default_priority;
 	}
+#ifdef CONFIG_UCLAMP_TASK
+	t->priority.uclamp_valid = false;
+	if (!reply && !(t->flags & TF_ONE_WAY)) {
+		unsigned int caller_uclamp_min = binder_uclamp_eff_min(current);
+
+		if (caller_uclamp_min > 0) {
+			t->priority.uclamp_min = caller_uclamp_min;
+			t->priority.uclamp_valid = true;
+		}
+	}
+#endif
 
 	if (target_node && target_node->txn_security_ctx) {
 		u32 secid;
@@ -4063,7 +4153,7 @@ err_bad_extra_size:
 	if (lsmctx.context)
 		security_release_secctx(&lsmctx);
 err_get_secctx_failed:
-	kfree(tcomplete);
+	kmem_cache_free(binder_work_cache, tcomplete);
 	binder_stats_deleted(BINDER_STAT_TRANSACTION_COMPLETE);
 err_alloc_tcomplete_failed:
 	if (trace_binder_txn_latency_free_enabled())
@@ -4079,7 +4169,7 @@ err_invalid_target_handle:
 	}
 
 	binder_netlink_report(proc, t, tr->data_size, return_error);
-	kfree(t);
+	kmem_cache_free(binder_transaction_cache, t);
 	binder_stats_deleted(BINDER_STAT_TRANSACTION);
 err_alloc_t_failed:
 
@@ -4345,8 +4435,8 @@ static int binder_thread_write(struct binder_proc *proc,
 			return -EFAULT;
 		ptr += sizeof(uint32_t);
 		trace_binder_command(cmd);
-		if (_IOC_NR(cmd) < ARRAY_SIZE(binder_stats.bc)) {
-			atomic_inc(&binder_stats.bc[_IOC_NR(cmd)]);
+		if (_IOC_NR(cmd) < ARRAY_SIZE(proc->stats.bc)) {
+			this_cpu_inc(binder_stats.bc[_IOC_NR(cmd)]);
 			atomic_inc(&proc->stats.bc[_IOC_NR(cmd)]);
 			atomic_inc(&thread->stats.bc[_IOC_NR(cmd)]);
 		}
@@ -4817,8 +4907,8 @@ static void binder_stat_br(struct binder_proc *proc,
 			   struct binder_thread *thread, uint32_t cmd)
 {
 	trace_binder_return(cmd);
-	if (_IOC_NR(cmd) < ARRAY_SIZE(binder_stats.br)) {
-		atomic_inc(&binder_stats.br[_IOC_NR(cmd)]);
+	if (_IOC_NR(cmd) < ARRAY_SIZE(proc->stats.br)) {
+		this_cpu_inc(binder_stats.br[_IOC_NR(cmd)]);
 		atomic_inc(&proc->stats.br[_IOC_NR(cmd)]);
 		atomic_inc(&thread->stats.br[_IOC_NR(cmd)]);
 	}
@@ -4977,7 +5067,18 @@ retry:
 			wait_event_interruptible(binder_user_error_wait,
 						 binder_stop_on_user_error < 2);
 		}
+#ifdef CONFIG_UCLAMP_TASK
+		{
+			struct binder_priority default_prio =
+				proc->default_priority;
+
+			default_prio.uclamp_min = 0;
+			default_prio.uclamp_valid = true;
+			binder_restore_priority(thread, &default_prio);
+		}
+#else
 		binder_restore_priority(thread, &proc->default_priority);
+#endif
 	}
 
 	if (non_block) {
@@ -4989,8 +5090,11 @@ retry:
 
 	thread->looper &= ~BINDER_LOOPER_STATE_WAITING;
 
-	if (ret)
+	if (ret) {
+		if (wait_for_proc_work)
+			sched_set_binder_uclamp_min(thread->task, 0);
 		return ret;
+	}
 
 	while (1) {
 		uint32_t cmd;
@@ -5055,7 +5159,7 @@ retry:
 			else
 				cmd = BR_TRANSACTION_COMPLETE;
 			binder_inner_proc_unlock(proc);
-			kfree(w);
+			kmem_cache_free(binder_work_cache, w);
 			binder_stats_deleted(BINDER_STAT_TRANSACTION_COMPLETE);
 			if (put_user(cmd, (uint32_t __user *)ptr))
 				return -EFAULT;
@@ -5278,6 +5382,9 @@ retry:
 			bool oneway = !!(t->flags & TF_ONE_WAY);
 			int tid = t->debug_id;
 
+			if (cmd == BR_TRANSACTION)
+				binder_restore_priority(thread,
+							&t->saved_priority);
 			if (t_from)
 				binder_thread_dec_tmpref(t_from);
 			buffer->transaction = NULL;
@@ -5313,6 +5420,10 @@ retry:
 			trsize = sizeof(tr);
 		}
 		if (put_user(cmd, (uint32_t __user *)ptr)) {
+			if (cmd == BR_TRANSACTION ||
+			    cmd == BR_TRANSACTION_SEC_CTX)
+				binder_restore_priority(thread,
+							&t->saved_priority);
 			if (t_from)
 				binder_thread_dec_tmpref(t_from);
 
@@ -5323,6 +5434,10 @@ retry:
 		}
 		ptr += sizeof(uint32_t);
 		if (copy_to_user(ptr, &tr, trsize)) {
+			if (cmd == BR_TRANSACTION ||
+			    cmd == BR_TRANSACTION_SEC_CTX)
+				binder_restore_priority(thread,
+							&t->saved_priority);
 			if (t_from)
 				binder_thread_dec_tmpref(t_from);
 
@@ -5419,7 +5534,7 @@ static void binder_release_work(struct binder_proc *proc,
 		case BINDER_WORK_TRANSACTION_COMPLETE: {
 			binder_debug(BINDER_DEBUG_DEAD_TRANSACTION,
 				"undelivered TRANSACTION_COMPLETE\n");
-			kfree(w);
+			kmem_cache_free(binder_work_cache, w);
 			binder_stats_deleted(BINDER_STAT_TRANSACTION_COMPLETE);
 		} break;
 		case BINDER_WORK_DEAD_BINDER_AND_CLEAR:
@@ -5558,6 +5673,7 @@ static int binder_thread_release(struct binder_proc *proc,
 	int active_transactions = 0;
 	struct binder_transaction *last_t = NULL;
 
+	sched_set_binder_uclamp_min(thread->task, 0);
 	binder_inner_proc_lock(thread->proc);
 	/*
 	 * take a ref on the proc so it survives
@@ -7115,13 +7231,59 @@ static int state_hashed_show(struct seq_file *m, void *unused)
 	return 0;
 }
 
+static void print_binder_global_stats(struct seq_file *m)
+{
+	int i, cpu;
+
+	BUILD_BUG_ON(ARRAY_SIZE(per_cpu(binder_stats, 0).bc) !=
+		     ARRAY_SIZE(binder_command_strings));
+	for (i = 0; i < ARRAY_SIZE(binder_command_strings); i++) {
+		int temp = 0;
+
+		for_each_possible_cpu(cpu)
+			temp += READ_ONCE(per_cpu(binder_stats, cpu).bc[i]);
+		if (temp)
+			seq_printf(m, "%s: %d\n", binder_command_strings[i],
+				   temp);
+	}
+
+	BUILD_BUG_ON(ARRAY_SIZE(per_cpu(binder_stats, 0).br) !=
+		     ARRAY_SIZE(binder_return_strings));
+	for (i = 0; i < ARRAY_SIZE(binder_return_strings); i++) {
+		int temp = 0;
+
+		for_each_possible_cpu(cpu)
+			temp += READ_ONCE(per_cpu(binder_stats, cpu).br[i]);
+		if (temp)
+			seq_printf(m, "%s: %d\n", binder_return_strings[i],
+				   temp);
+	}
+
+	BUILD_BUG_ON(ARRAY_SIZE(per_cpu(binder_stats, 0).obj_created) !=
+		     ARRAY_SIZE(binder_objstat_strings));
+	BUILD_BUG_ON(ARRAY_SIZE(per_cpu(binder_stats, 0).obj_created) !=
+		     ARRAY_SIZE(per_cpu(binder_stats, 0).obj_deleted));
+	for (i = 0; i < ARRAY_SIZE(binder_objstat_strings); i++) {
+		int created = 0, deleted = 0;
+
+		for_each_possible_cpu(cpu) {
+			created += READ_ONCE(per_cpu(binder_stats, cpu).obj_created[i]);
+			deleted += READ_ONCE(per_cpu(binder_stats, cpu).obj_deleted[i]);
+		}
+		if (created || deleted)
+			seq_printf(m, "%s: active %d total %d\n",
+				   binder_objstat_strings[i],
+				   created - deleted, created);
+	}
+}
+
 static int stats_show(struct seq_file *m, void *unused)
 {
 	struct binder_proc *proc;
 
 	seq_puts(m, "binder stats:\n");
 
-	print_binder_stats(m, "", &binder_stats);
+	print_binder_global_stats(m);
 
 	mutex_lock(&binder_procs_lock);
 	hlist_for_each_entry(proc, &binder_procs, proc_node)
@@ -7320,9 +7482,40 @@ static int __init binder_init(void)
 	char *device_names = NULL;
 	const struct binder_debugfs_entry *db_entry;
 
+	BUILD_BUG_ON(sizeof(struct binder_transaction_log_entry) > 64);
+
+	binder_transaction_cache = KMEM_CACHE(binder_transaction, 0);
+	if (!binder_transaction_cache)
+		return -ENOMEM;
+
+	binder_work_cache = KMEM_CACHE(binder_work, 0);
+	if (!binder_work_cache) {
+		ret = -ENOMEM;
+		goto err_alloc_work_cache_failed;
+	}
+
 	ret = binder_alloc_shrinker_init();
 	if (ret)
-		return ret;
+		goto err_alloc_shrinker_failed;
+
+#ifdef CONFIG_UCLAMP_TASK
+	/*
+	 * Enable the sched_uclamp_used static branch once in sleepable init
+	 * context so uclamp inheritance never sleeps under binder spinlocks.
+	 */
+	if (is_fair_policy(current->policy)) {
+		struct sched_attr attr = {
+			.size = sizeof(attr),
+			.sched_policy = (u32)-1,
+			.sched_flags = SCHED_FLAG_KEEP_PARAMS |
+				       SCHED_FLAG_UTIL_CLAMP_MIN,
+			.sched_nice = task_nice(current),
+			.sched_util_min = (u32)-1,
+		};
+
+		sched_setattr_nocheck(current, &attr);
+	}
+#endif
 
 	atomic_set(&binder_transaction_log.cur, ~0U);
 	atomic_set(&binder_transaction_log_failed.cur, ~0U);
@@ -7384,6 +7577,12 @@ err_init_binder_device_failed:
 err_alloc_device_names_failed:
 	debugfs_remove_recursive(binder_debugfs_dir_entry_root);
 	binder_alloc_shrinker_exit();
+err_alloc_shrinker_failed:
+	kmem_cache_destroy(binder_work_cache);
+	binder_work_cache = NULL;
+err_alloc_work_cache_failed:
+	kmem_cache_destroy(binder_transaction_cache);
+	binder_transaction_cache = NULL;
 
 	return ret;
 }

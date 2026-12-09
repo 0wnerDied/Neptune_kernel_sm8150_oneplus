@@ -1847,6 +1847,10 @@ uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
 
 	if (clamp_id == UCLAMP_MIN) {
 		unsigned int compat_min = schedtune_compat_min(p);
+		u16 binder_min = READ_ONCE(p->binder_uclamp_min);
+
+		if (unlikely(binder_min > compat_min))
+			compat_min = binder_min;
 
 		if (compat_min > uc_req.value) {
 			struct uclamp_se limit = uclamp_tg_restrict(p, UCLAMP_MAX);
@@ -2093,6 +2097,19 @@ void uclamp_update_active(struct task_struct *p)
 	task_rq_unlock(rq, p, &rf);
 }
 
+void sched_set_binder_uclamp_min(struct task_struct *p, u16 uclamp_min)
+{
+	if (uclamp_min > SCHED_CAPACITY_SCALE)
+		uclamp_min = SCHED_CAPACITY_SCALE;
+
+	if (READ_ONCE(p->binder_uclamp_min) == uclamp_min)
+		return;
+
+	WRITE_ONCE(p->binder_uclamp_min, uclamp_min);
+	if (uclamp_is_used())
+		uclamp_update_active(p);
+}
+
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 static inline void
 uclamp_update_active_tasks(struct cgroup_subsys_state *css)
@@ -2226,6 +2243,7 @@ static void uclamp_fork(struct task_struct *p)
 	 */
 	for_each_clamp_id(clamp_id)
 		p->uclamp[clamp_id].active = false;
+	p->binder_uclamp_min = 0;
 
 	if (likely(!p->sched_reset_on_fork))
 		return;

@@ -28,6 +28,8 @@
 #include "binder_trace.h"
 
 static struct list_lru binder_freelist;
+static struct kmem_cache *binder_buffer_cache;
+static struct kmem_cache *binder_shrinker_mdata_cache;
 
 static DEFINE_MUTEX(binder_alloc_mmap_lock);
 
@@ -289,7 +291,7 @@ static struct page *binder_page_alloc(struct binder_alloc *alloc,
 		return NULL;
 
 	/* allocate and install shrinker metadata under page->private */
-	mdata = kzalloc_obj(*mdata);
+	mdata = kmem_cache_zalloc(binder_shrinker_mdata_cache, GFP_KERNEL);
 	if (!mdata) {
 		__free_page(page);
 		return NULL;
@@ -305,7 +307,8 @@ static struct page *binder_page_alloc(struct binder_alloc *alloc,
 
 static void binder_free_page(struct page *page)
 {
-	kfree((struct binder_shrinker_mdata *)page_private(page));
+	kmem_cache_free(binder_shrinker_mdata_cache,
+			(struct binder_shrinker_mdata *)page_private(page));
 	__free_page(page);
 }
 
@@ -511,26 +514,23 @@ static bool debug_low_async_space_locked(struct binder_alloc *alloc)
 	return false;
 }
 
-/* Callers preallocate @new_buffer, it is freed by this function if unused */
 static struct binder_buffer *binder_alloc_new_buf_locked(
 				struct binder_alloc *alloc,
-				struct binder_buffer *new_buffer,
 				size_t size,
 				int is_async)
 {
 	struct rb_node *n = alloc->free_buffers.rb_node;
 	struct rb_node *best_fit = NULL;
-	struct binder_buffer *buffer;
+	struct binder_buffer *buffer, *new_buffer;
 	unsigned long next_used_page;
 	unsigned long curr_last_page;
-	size_t buffer_size;
+	size_t buffer_size = 0;
 
 	if (is_async && alloc->free_async_space < size) {
 		binder_alloc_debug(BINDER_DEBUG_BUFFER_ALLOC,
 			     "%d: binder_alloc_buf size %zd failed, no async space left\n",
 			      alloc->pid, size);
-		buffer = ERR_PTR(-ENOSPC);
-		goto out;
+		return ERR_PTR(-ENOSPC);
 	}
 
 	while (n) {
@@ -554,12 +554,15 @@ static struct binder_buffer *binder_alloc_new_buf_locked(
 				   "%d: binder_alloc_buf size %zd failed, no address space\n",
 				   alloc->pid, size);
 		debug_no_space_locked(alloc);
-		buffer = ERR_PTR(-ENOSPC);
-		goto out;
+		return ERR_PTR(-ENOSPC);
 	}
 
 	if (buffer_size != size) {
 		/* Found an oversized buffer and needs to be split */
+		new_buffer = kmem_cache_zalloc(binder_buffer_cache, GFP_KERNEL);
+		if (!new_buffer)
+			return ERR_PTR(-ENOMEM);
+
 		buffer = rb_entry(best_fit, struct binder_buffer, rb_node);
 		buffer_size = binder_alloc_buffer_size(alloc, buffer);
 
@@ -568,7 +571,6 @@ static struct binder_buffer *binder_alloc_new_buf_locked(
 		list_add(&new_buffer->entry, &buffer->entry);
 		new_buffer->free = 1;
 		binder_insert_free_buffer(alloc, new_buffer);
-		new_buffer = NULL;
 	}
 
 	binder_alloc_debug(BINDER_DEBUG_BUFFER_ALLOC,
@@ -601,9 +603,6 @@ static struct binder_buffer *binder_alloc_new_buf_locked(
 			buffer->oneway_spam_suspect = true;
 	}
 
-out:
-	/* Discard possibly unused new_buffer */
-	kfree(new_buffer);
 	return buffer;
 }
 
@@ -650,7 +649,7 @@ struct binder_buffer *binder_alloc_new_buf(struct binder_alloc *alloc,
 					   size_t extra_buffers_size,
 					   int is_async)
 {
-	struct binder_buffer *buffer, *next;
+	struct binder_buffer *buffer;
 	size_t size;
 	int ret;
 
@@ -671,13 +670,8 @@ struct binder_buffer *binder_alloc_new_buf(struct binder_alloc *alloc,
 		return ERR_PTR(-EINVAL);
 	}
 
-	/* Preallocate the next buffer */
-	next = kzalloc_obj(*next);
-	if (!next)
-		return ERR_PTR(-ENOMEM);
-
 	mutex_lock(&alloc->mutex);
-	buffer = binder_alloc_new_buf_locked(alloc, next, size, is_async);
+	buffer = binder_alloc_new_buf_locked(alloc, size, is_async);
 	if (IS_ERR(buffer)) {
 		mutex_unlock(&alloc->mutex);
 		goto out;
@@ -733,7 +727,7 @@ static void binder_delete_free_buffer(struct binder_alloc *alloc,
 				buffer_start_page(buffer) + PAGE_SIZE);
 skip_freelist:
 	list_del(&buffer->entry);
-	kfree(buffer);
+	kmem_cache_free(binder_buffer_cache, buffer);
 }
 
 static void binder_free_buf_locked(struct binder_alloc *alloc,
@@ -924,7 +918,7 @@ int binder_alloc_mmap_handler(struct binder_alloc *alloc,
 		goto err_alloc_pages_failed;
 	}
 
-	buffer = kzalloc_obj(*buffer);
+	buffer = kmem_cache_zalloc(binder_buffer_cache, GFP_KERNEL);
 	if (!buffer) {
 		ret = -ENOMEM;
 		failure_string = "alloc buffer struct";
@@ -991,7 +985,7 @@ void binder_alloc_deferred_release(struct binder_alloc *alloc)
 
 		list_del(&buffer->entry);
 		WARN_ON_ONCE(!list_empty(&alloc->buffers));
-		kfree(buffer);
+		kmem_cache_free(binder_buffer_cache, buffer);
 	}
 
 	page_count = 0;
@@ -1257,14 +1251,26 @@ int binder_alloc_shrinker_init(void)
 {
 	int ret;
 
+	binder_buffer_cache = KMEM_CACHE(binder_buffer, 0);
+	if (!binder_buffer_cache)
+		return -ENOMEM;
+
+	binder_shrinker_mdata_cache = KMEM_CACHE(binder_shrinker_mdata, 0);
+	if (!binder_shrinker_mdata_cache) {
+		kmem_cache_destroy(binder_buffer_cache);
+		binder_buffer_cache = NULL;
+		return -ENOMEM;
+	}
+
 	ret = list_lru_init(&binder_freelist);
 	if (ret)
-		return ret;
+		goto err_destroy_caches;
 
 	binder_shrinker = shrinker_alloc(0, "android-binder");
 	if (!binder_shrinker) {
 		list_lru_destroy(&binder_freelist);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_destroy_caches;
 	}
 
 	binder_shrinker->count_objects = binder_shrink_count;
@@ -1273,12 +1279,23 @@ int binder_alloc_shrinker_init(void)
 	shrinker_register(binder_shrinker);
 
 	return 0;
+
+err_destroy_caches:
+	kmem_cache_destroy(binder_shrinker_mdata_cache);
+	binder_shrinker_mdata_cache = NULL;
+	kmem_cache_destroy(binder_buffer_cache);
+	binder_buffer_cache = NULL;
+	return ret;
 }
 
 void binder_alloc_shrinker_exit(void)
 {
 	shrinker_free(binder_shrinker);
 	list_lru_destroy(&binder_freelist);
+	kmem_cache_destroy(binder_shrinker_mdata_cache);
+	binder_shrinker_mdata_cache = NULL;
+	kmem_cache_destroy(binder_buffer_cache);
+	binder_buffer_cache = NULL;
 }
 
 /**

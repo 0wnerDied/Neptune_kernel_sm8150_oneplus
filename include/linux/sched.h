@@ -937,6 +937,8 @@ struct task_struct {
 	 * Must be updated with task_rq_lock() held.
 	 */
 	struct uclamp_se		uclamp[UCLAMP_CNT];
+	/* Temporary UCLAMP_MIN floor inherited across synchronous Binder IPC. */
+	u16				binder_uclamp_min;
 #endif
 
 	struct sched_statistics         stats;
@@ -2582,5 +2584,14 @@ extern void migrate_enable(void);
 #endif /* MODULE */
 
 DEFINE_LOCK_GUARD_0(migrate, migrate_disable(), migrate_enable())
+
+#ifdef CONFIG_UCLAMP_TASK
+extern void sched_set_binder_uclamp_min(struct task_struct *p, u16 uclamp_min);
+#else
+static inline void sched_set_binder_uclamp_min(struct task_struct *p,
+					       u16 uclamp_min)
+{
+}
+#endif
 
 #endif
