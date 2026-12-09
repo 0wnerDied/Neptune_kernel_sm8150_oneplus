@@ -77,8 +77,10 @@ struct camss_lrme {
 	struct completion reset_done;
 	wait_queue_head_t wait;
 	atomic_t events;
+	u32 versions[CAMSS_LRME_VERSIONS];
 	int num_clocks;
 	int irq;
+	bool versions_valid;
 };
 
 struct camss_lrme *camss_lrme_get(struct device *consumer)
@@ -245,13 +247,25 @@ int camss_lrme_read_versions(struct camss_lrme *lrme, u32 versions[CAMSS_LRME_VE
 	unsigned int i;
 	int ret;
 
+	scoped_guard(mutex, &lrme->lock) {
+		if (lrme->versions_valid) {
+			memcpy(versions, lrme->versions, sizeof(lrme->versions));
+			return 0;
+		}
+	}
+
 	ret = camss_lrme_power_get(lrme);
 	if (ret)
 		return ret;
 
-	scoped_guard(mutex, &lrme->lock)
-		for (i = 0; i < ARRAY_SIZE(offsets); i++)
-			versions[i] = readl_relaxed(lrme->base + offsets[i]);
+	scoped_guard(mutex, &lrme->lock) {
+		if (!lrme->versions_valid) {
+			for (i = 0; i < ARRAY_SIZE(offsets); i++)
+				lrme->versions[i] = readl_relaxed(lrme->base + offsets[i]);
+			lrme->versions_valid = true;
+		}
+		memcpy(versions, lrme->versions, sizeof(lrme->versions));
+	}
 
 	camss_lrme_power_put(lrme);
 	return 0;
@@ -303,8 +317,6 @@ int camss_lrme_run(struct camss_lrme *lrme, const struct camss_lrme_frame *frame
 	if (READ_ONCE(*cancelled))
 		return -ECANCELED;
 
-	disable_irq(lrme->irq);
-	camss_lrme_ack(lrme);
 	atomic_set(&lrme->events, 0);
 
 	camss_lrme_read_port(base + LRME_RD_CLIENT(0), &ports[CAMSS_LRME_TARGET]);
@@ -319,7 +331,6 @@ int camss_lrme_run(struct camss_lrme *lrme, const struct camss_lrme_frame *frame
 	for (i = 0; i < frame->num_regs; i++)
 		writel_relaxed(frame->regs[i].value, base + frame->regs[i].offset);
 
-	enable_irq(lrme->irq);
 	writel(1, base + LRME_RD_GO);
 
 	ret = wait_event_timeout(lrme->wait,

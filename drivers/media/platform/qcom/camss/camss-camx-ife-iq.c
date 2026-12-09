@@ -53,6 +53,8 @@ struct camx_ife_iq_op {
 };
 
 struct camx_ife_iq {
+	struct camss_camx_ife *pool_owner;
+	u8 pool_slot;
 	u32 lens_modules;
 	u32 zoom_modules;
 	u32 scale_modules;
@@ -63,6 +65,89 @@ struct camx_ife_iq {
 	struct camx_ife_iq_op ops[CAMX_IFE_MAX_IQ_OPS];
 	u32 data[CAMX_IFE_MAX_IQ_BYTES / sizeof(u32)];
 };
+
+static struct camx_ife_iq *camx_ife_iq_alloc(struct camss_camx_ife *ife)
+{
+	struct camx_ife_iq *iq = NULL;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ife->iq_pool); i++) {
+		if (!test_and_set_bit(i, &ife->iq_pool_in_use)) {
+			iq = ife->iq_pool[i];
+			if (!iq) {
+				iq = kvmalloc(sizeof(*iq), GFP_KERNEL_ACCOUNT);
+				if (!iq) {
+					clear_bit_unlock(i, &ife->iq_pool_in_use);
+					return NULL;
+				}
+				iq->pool_owner = ife;
+				iq->pool_slot = i;
+				ife->iq_pool[i] = iq;
+			}
+			break;
+		}
+	}
+
+	if (!iq) {
+		iq = kvmalloc(sizeof(*iq), GFP_KERNEL_ACCOUNT);
+		if (!iq)
+			return NULL;
+		iq->pool_owner = NULL;
+	}
+
+	iq->lens_modules = 0;
+	iq->zoom_modules = 0;
+	iq->scale_modules = 0;
+	iq->stats_modules = 0;
+	iq->stats_programmed = false;
+	iq->count = 0;
+	iq->words = 0;
+	return iq;
+}
+
+static struct camx_ife_iq *camx_ife_iq_dup(struct camss_camx_ife *ife,
+					   const struct camx_ife_iq *src)
+{
+	struct camx_ife_iq *dst = camx_ife_iq_alloc(ife);
+
+	if (!dst)
+		return NULL;
+
+	dst->lens_modules = src->lens_modules;
+	dst->zoom_modules = src->zoom_modules;
+	dst->scale_modules = src->scale_modules;
+	dst->stats_modules = src->stats_modules;
+	dst->stats_programmed = src->stats_programmed;
+	dst->count = src->count;
+	dst->words = src->words;
+	memcpy(dst->ops, src->ops, src->count * sizeof(src->ops[0]));
+	memcpy(dst->data, src->data, src->words * sizeof(src->data[0]));
+	return dst;
+}
+
+void camss_camx_free_ife_iq(struct camx_ife_iq *iq)
+{
+	if (!iq)
+		return;
+	if (iq->pool_owner) {
+		clear_bit_unlock(iq->pool_slot, &iq->pool_owner->iq_pool_in_use);
+		return;
+	}
+	kvfree(iq);
+}
+
+void camss_camx_release_ife_iq_pool(struct camss_camx_ife *ife)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ife->iq_pool); i++) {
+		kvfree(ife->iq_pool[i]);
+		ife->iq_pool[i] = NULL;
+	}
+	ife->iq_pool_in_use = 0;
+}
+
+DEFINE_FREE(camx_ife_iq, struct camx_ife_iq *, camss_camx_free_ife_iq(_T))
 
 struct camx_ife_camif {
 	u32 crop_width;
@@ -505,7 +590,7 @@ static int camx_ife_check_iq(const struct camss_camx_ife *ife, const struct camx
 
 int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_buf *common,
 			   const struct camx_cmd_buf *left, const struct camx_cmd_buf *right,
-			   const struct camss_camx_ife *ife,
+			   struct camss_camx_ife *ife,
 			   const struct camx_packet_patch *patches, unsigned int num_patches,
 			   struct camx_ife_config *config)
 {
@@ -516,12 +601,12 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 		.crop_height = ife->out.height - 1,
 	};
 	DECLARE_BITMAP(matched, CAMX_IFE_MAX_PATCHES) = {};
-	struct camx_ife_iq *iq __free(kvfree) = NULL;
-	struct camx_ife_iq *peer __free(kvfree) = NULL;
+	struct camx_ife_iq *iq __free(camx_ife_iq) = NULL;
+	struct camx_ife_iq *peer __free(camx_ife_iq) = NULL;
 	int ret;
 
 	if (processed) {
-		iq = kvzalloc(sizeof(*iq), GFP_KERNEL_ACCOUNT);
+		iq = camx_ife_iq_alloc(ife);
 		if (!iq)
 			return -ENOMEM;
 	}
@@ -533,7 +618,7 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 
 		if (!iq)
 			return -EINVAL;
-		peer = kvmemdup(iq, sizeof(*iq), GFP_KERNEL_ACCOUNT);
+		peer = camx_ife_iq_dup(ife, iq);
 		if (!peer)
 			return -ENOMEM;
 		ret = camx_ife_append_iq(mem, left, ife, iq, &camif, patches, num_patches, matched);

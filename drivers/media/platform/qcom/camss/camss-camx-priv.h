@@ -150,6 +150,8 @@ struct camss_camx_ife {
 	struct camx_ife_frame *init_frame;
 	struct camx_ife_iq *init_iq;
 	struct camx_ife_iq *peer_init_iq;
+	struct camx_ife_iq *iq_pool[2];
+	unsigned long iq_pool_in_use;
 	struct workqueue_struct *complete_wq;
 	struct work_struct rearm;
 	struct work_struct report_sof;
@@ -450,13 +452,15 @@ static inline int camss_camx_ife_rdi(u32 resource)
 
 int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 				const struct cam_config_dev_cmd *cmd,
-				const struct camss_camx_ife *ife,
+				struct camss_camx_ife *ife,
 				struct camx_ife_config *config);
 int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_buf *common,
 			   const struct camx_cmd_buf *left, const struct camx_cmd_buf *right,
-			   const struct camss_camx_ife *ife,
+			   struct camss_camx_ife *ife,
 			   const struct camx_packet_patch *patches, unsigned int num_patches,
 			   struct camx_ife_config *config);
+void camss_camx_free_ife_iq(struct camx_ife_iq *iq);
+void camss_camx_release_ife_iq_pool(struct camss_camx_ife *ife);
 void camss_camx_apply_ife_iq(struct vfe_line *line, const struct camx_ife_iq *iq);
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_OIS)

@@ -6,6 +6,7 @@
  */
 
 #include <linux/bitmap.h>
+#include <linux/cleanup.h>
 #include <linux/device.h>
 #include <linux/dma-fence-array.h>
 #include <linux/dma-fence.h>
@@ -14,6 +15,7 @@
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/rcupdate.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -31,6 +33,7 @@
 
 #define CAM_SYNC_MAX_OBJS	2048
 #define CAM_SYNC_MAX_EVENTS	50
+#define CAM_SYNC_RETIRED	XA_MARK_0
 
 struct cam_sync_session {
 	struct v4l2_fh fh;
@@ -41,14 +44,17 @@ struct cam_sync_session {
 };
 
 struct cam_sync_handle {
+	struct rcu_head rcu;
 	struct dma_fence *fence;
 	struct dma_fence_cb signaled;
 	struct v4l2_fh *fh;
 	struct list_head payload_list;
 	/* Protect payloads and status against the fence callback. */
 	spinlock_t payload_lock;
+	u64 inline_payload[CAM_SYNC_USER_PAYLOAD_SIZE];
 	int id;
 	int status;
+	bool has_inline_payload;
 	bool retired;
 };
 
@@ -58,7 +64,7 @@ struct cam_sync_payload {
 };
 
 static DEFINE_MUTEX(cam_sync_session_lock);
-static struct cam_sync_session *cam_sync_active;
+static struct cam_sync_session __rcu *cam_sync_active;
 static struct media_device cam_sync_media;
 static struct v4l2_device cam_sync_v4l2;
 
@@ -99,6 +105,10 @@ static void cam_sync_signaled(struct dma_fence *fence, struct dma_fence_cb *cb)
 
 	spin_lock_irqsave(&handle->payload_lock, flags);
 	handle->status = fence->error ?: 1;
+	if (handle->has_inline_payload) {
+		cam_sync_event(handle, handle->inline_payload);
+		handle->has_inline_payload = false;
+	}
 	list_for_each_entry_safe(payload, next, &handle->payload_list, node) {
 		cam_sync_event(handle, payload->data);
 		list_del(&payload->node);
@@ -110,7 +120,7 @@ static void cam_sync_signaled(struct dma_fence *fence, struct dma_fence_cb *cb)
 static void cam_sync_free(struct cam_sync_handle *handle)
 {
 	dma_fence_put(handle->fence);
-	kfree(handle);
+	kfree_rcu(handle, rcu);
 }
 
 static struct cam_sync_handle *
@@ -131,8 +141,8 @@ static int cam_sync_insert(struct cam_sync_session *session,
 	int ret;
 
 	/* A destroyed array holds its children until they all complete. */
-	xa_for_each(&session->handles, index, handle) {
-		if (handle->retired && dma_fence_is_signaled(handle->fence)) {
+	xa_for_each_marked(&session->handles, index, handle, CAM_SYNC_RETIRED) {
+		if (dma_fence_is_signaled(handle->fence)) {
 			xa_erase(&session->handles, index);
 			cam_sync_free(handle);
 		}
@@ -142,7 +152,7 @@ static int cam_sync_insert(struct cam_sync_session *session,
 	if (!handle)
 		return -ENOMEM;
 
-	ret = xa_alloc(&session->handles, &id, handle,
+	ret = xa_alloc(&session->handles, &id, XA_ZERO_ENTRY,
 		       XA_LIMIT(1, CAM_SYNC_MAX_OBJS - 1), GFP_KERNEL_ACCOUNT);
 	if (ret) {
 		kfree(handle);
@@ -158,6 +168,8 @@ static int cam_sync_insert(struct cam_sync_session *session,
 	if (dma_fence_add_callback(fence, &handle->signaled, cam_sync_signaled))
 		handle->status = dma_fence_get_status(fence);
 
+	xa_store(&session->handles, id, handle, GFP_KERNEL_ACCOUNT);
+
 	return id;
 }
 
@@ -165,22 +177,36 @@ static struct dma_fence *cam_sync_fence_get(int id, bool output)
 {
 	struct cam_sync_session *session;
 	struct cam_sync_handle *handle;
+	struct dma_fence *fence;
 
-	guard(mutex)(&cam_sync_session_lock);
-	session = cam_sync_active;
+	if (id <= 0)
+		return ERR_PTR(-EINVAL);
+
+	guard(rcu)();
+	session = rcu_dereference(cam_sync_active);
 	if (!session)
 		return ERR_PTR(-ENODEV);
 	if (session->tgid != task_tgid(current))
 		return ERR_PTR(-EACCES);
 
-	guard(mutex)(&session->mutex);
-	handle = cam_sync_lookup(session, id);
-	if (!handle || (output && dma_fence_is_array(handle->fence)))
+	handle = xa_load(&session->handles, id);
+	if (!handle || READ_ONCE(handle->retired))
 		return ERR_PTR(-EINVAL);
-	if (output && dma_fence_is_signaled(handle->fence))
-		return ERR_PTR(-EALREADY);
 
-	return dma_fence_get(handle->fence);
+	fence = dma_fence_get_rcu(handle->fence);
+	if (!fence)
+		return ERR_PTR(-EINVAL);
+	if (READ_ONCE(handle->retired) ||
+	    (output && dma_fence_is_array(fence))) {
+		dma_fence_put(fence);
+		return ERR_PTR(-EINVAL);
+	}
+	if (output && dma_fence_is_signaled(fence)) {
+		dma_fence_put(fence);
+		return ERR_PTR(-EALREADY);
+	}
+
+	return fence;
 }
 
 struct dma_fence *cam_sync_input_fence_get(int id)
@@ -213,12 +239,16 @@ int cam_sync_fence_signal(struct dma_fence *fence, int error)
 static void cam_sync_drop_events(struct cam_sync_handle *handle)
 {
 	struct cam_sync_payload *payload, *next;
+	unsigned long flags;
 
 	dma_fence_remove_callback(handle->fence, &handle->signaled);
+	spin_lock_irqsave(&handle->payload_lock, flags);
+	handle->has_inline_payload = false;
 	list_for_each_entry_safe(payload, next, &handle->payload_list, node) {
 		list_del(&payload->node);
 		kfree(payload);
 	}
+	spin_unlock_irqrestore(&handle->payload_lock, flags);
 }
 
 static int cam_sync_remove(struct cam_sync_session *session, int id)
@@ -231,7 +261,8 @@ static int cam_sync_remove(struct cam_sync_session *session, int id)
 	cam_sync_drop_events(handle);
 	if (dma_fence_is_array(handle->fence) &&
 	    !dma_fence_is_signaled(handle->fence)) {
-		handle->retired = true;
+		WRITE_ONCE(handle->retired, true);
+		xa_set_mark(&session->handles, id, CAM_SYNC_RETIRED);
 		return 0;
 	}
 	xa_erase(&session->handles, id);
@@ -266,19 +297,26 @@ static int cam_sync_merge(struct cam_sync_session *session,
 			  const struct cam_sync_merge *merge)
 {
 	DECLARE_BITMAP(seen, CAM_SYNC_MAX_OBJS) = { 0 };
+	int stack_ids[16];
 	struct dma_fence_array *array;
 	struct dma_fence **fences;
 	unsigned int i = 0;
-	int *ids;
+	int *ids = stack_ids;
 	int ret = -EINVAL;
 
 	if (merge->num_objs < 2 || merge->num_objs >= CAM_SYNC_MAX_OBJS)
 		return -EINVAL;
 
-	ids = memdup_array_user(u64_to_user_ptr(merge->sync_objs),
-				merge->num_objs, sizeof(*ids));
-	if (IS_ERR(ids))
-		return PTR_ERR(ids);
+	if (merge->num_objs <= ARRAY_SIZE(stack_ids)) {
+		if (copy_from_user(stack_ids, u64_to_user_ptr(merge->sync_objs),
+				   merge->num_objs * sizeof(*stack_ids)))
+			return -EFAULT;
+	} else {
+		ids = memdup_array_user(u64_to_user_ptr(merge->sync_objs),
+					merge->num_objs, sizeof(*ids));
+		if (IS_ERR(ids))
+			return PTR_ERR(ids);
+	}
 	fences = kmalloc_array(merge->num_objs, sizeof(*fences), GFP_KERNEL);
 	if (!fences) {
 		ret = -ENOMEM;
@@ -314,7 +352,8 @@ free_fences:
 		dma_fence_put(fences[--i]);
 	kfree(fences);
 free_ids:
-	kfree(ids);
+	if (ids != stack_ids)
+		kfree(ids);
 
 	return ret;
 }
@@ -327,16 +366,19 @@ static int cam_sync_payload(struct cam_sync_handle *handle, const u64 *data,
 	unsigned long flags;
 	int ret = 0;
 
-	if (add) {
-		payload = kmalloc_obj(*payload, GFP_KERNEL_ACCOUNT);
-		if (!payload)
-			return -ENOMEM;
-		memcpy(payload->data, data, sizeof(payload->data));
-	}
-
+retry:
 	spin_lock_irqsave(&handle->payload_lock, flags);
 	if (add && handle->status) {
 		cam_sync_event(handle, data);
+		goto unlock;
+	}
+
+	if (handle->has_inline_payload &&
+	    !memcmp(handle->inline_payload, data, sizeof(handle->inline_payload))) {
+		if (add)
+			ret = -EALREADY;
+		else
+			handle->has_inline_payload = false;
 		goto unlock;
 	}
 
@@ -352,9 +394,22 @@ static int cam_sync_payload(struct cam_sync_handle *handle, const u64 *data,
 		goto unlock;
 	}
 
-	if (payload) {
-		list_add_tail(&payload->node, &handle->payload_list);
-		payload = NULL;
+	if (add) {
+		if (!handle->has_inline_payload) {
+			memcpy(handle->inline_payload, data,
+			       sizeof(handle->inline_payload));
+			handle->has_inline_payload = true;
+		} else if (payload) {
+			list_add_tail(&payload->node, &handle->payload_list);
+			payload = NULL;
+		} else {
+			spin_unlock_irqrestore(&handle->payload_lock, flags);
+			payload = kmalloc_obj(*payload, GFP_KERNEL_ACCOUNT);
+			if (!payload)
+				return -ENOMEM;
+			memcpy(payload->data, data, sizeof(payload->data));
+			goto retry;
+		}
 	}
 
 unlock:
@@ -484,7 +539,8 @@ static int cam_sync_open(struct file *file)
 	struct cam_sync_session *session;
 
 	guard(mutex)(&cam_sync_session_lock);
-	if (cam_sync_active)
+	if (rcu_dereference_protected(cam_sync_active,
+				      lockdep_is_held(&cam_sync_session_lock)))
 		return -EALREADY;
 
 	session = kzalloc_obj(*session);
@@ -496,7 +552,7 @@ static int cam_sync_open(struct file *file)
 	v4l2_fh_init(&session->fh, video_devdata(file));
 	v4l2_fh_add(&session->fh, file);
 	session->tgid = get_task_pid(current, PIDTYPE_TGID);
-	cam_sync_active = session;
+	rcu_assign_pointer(cam_sync_active, session);
 
 	return 0;
 }
@@ -510,7 +566,8 @@ static int cam_sync_release(struct file *file)
 	unsigned long id;
 
 	guard(mutex)(&cam_sync_session_lock);
-	cam_sync_active = NULL;
+	rcu_assign_pointer(cam_sync_active, NULL);
+	synchronize_rcu();
 	xa_for_each(&session->handles, id, handle) {
 		xa_erase(&session->handles, id);
 		if (!handle->retired)
