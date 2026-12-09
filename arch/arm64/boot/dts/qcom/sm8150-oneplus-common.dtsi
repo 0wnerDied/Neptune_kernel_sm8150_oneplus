@@ -418,6 +418,9 @@
 };
 
 &pon {
+	mode-bootloader = <0x2>;
+	mode-recovery = <0x1>;
+
 	pwrkey {
 		status = "okay";
 	};
@@ -428,6 +431,32 @@
 		debounce = <15625>;
 		bias-pull-up;
 		linux,code = <KEY_VOLUMEDOWN>;
+	};
+};
+
+&soc {
+	sram@146bd000 {
+		reg = <0 0x146bd000 0 0x3000>;
+		ranges = <0 0 0x146bd000 0x3000>;
+
+		reboot-mode {
+			compatible = "syscon-reboot-mode";
+			offset = <0x265c>;
+			mode-normal = <0x77665501>;
+			mode-bootloader = <0x77665500>;
+			mode-recovery = <0x77665502>;
+			mode-rtc = <0x77665503>;
+			mode-ftm = <0x77665504>;
+			mode-wlan = <0x77665505>;
+			mode-rf = <0x77665506>;
+			mode-mos = <0x77665507>;
+			mode-dm-verity-device-corrupted = <0x77665508>;
+			mode-dm-verity-enforcing = <0x77665509>;
+			mode-keys-clear = <0x7766550a>;
+			mode-sbllowmemtest = <0x7766550b>;
+			mode-sblmemtest = <0x7766550b>;
+			mode-usermemaging = <0x7766550b>;
+		};
 	};
 };
 
