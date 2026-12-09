@@ -669,6 +669,17 @@ static int oneplus_slider_resume(struct device *dev)
 		slider->wake_armed = false;
 	}
 
+	/* The Hall variant must refresh its interrupt windows on resume. */
+	if (slider->contacts) {
+		unsigned long active = 0;
+
+		guard(mutex)(&slider->lock);
+		if (!oneplus_slider_read(slider, &active) && is_power_of_2(active) &&
+		    active == slider->reported &&
+		    oneplus_slider_active_to_state(active) == slider->state)
+			return 0;
+	}
+
 	oneplus_slider_debounce(slider);
 	return 0;
 }
