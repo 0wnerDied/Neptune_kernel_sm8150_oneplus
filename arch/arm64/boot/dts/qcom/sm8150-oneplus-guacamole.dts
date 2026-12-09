@@ -12,6 +12,8 @@
 #include <dt-bindings/media/video-interfaces.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+#include <dt-bindings/sound/qcom,q6voice.h>
+#include <dt-bindings/usb/pd.h>
 
 /* Keep the Android boot device under /devices/platform/soc. */
 #define SM8150_ANDROID_SOC_PATH
@@ -24,13 +26,14 @@
 	model = "OnePlus 7 Pro";
 	compatible = "oneplus,guacamole", "qcom,sm8150";
 
-	qcom,msm-id = <339 0x20000>, <361 0x20000>;
-	qcom,board-id = <8 0>;
+	qcom,msm-id = <339 0x20000>;
+	qcom,board-id = <0 0>;
 
 	aliases {
 		display0 = &framebuffer0;
 		i2c2 = &aw8697_bus;
 		serial0 = &uart13;
+		usb0 = &usb_1_dwc3;
 	};
 
 	audio_dma: audio-dma {
@@ -152,6 +155,7 @@
 		#size-cells = <2>;
 		ranges;
 
+		bootargs = "firmware_class.path=/vendor/firmware:/vendor/firmware_mnt/image";
 		stdout-path = "display0";
 
 		framebuffer0: framebuffer@9c000000 {
@@ -182,7 +186,7 @@
 					"/dev/block/platform/soc/1d84000.ufshc/by-name/vendor";
 					type = "ext4";
 					mnt_flags = "ro,barrier=1,discard";
-					fsmgr_flags = "wait,slotselect,avb";
+					fsmgr_flags = "wait,slotselect";
 				};
 
 				odm {
@@ -190,7 +194,7 @@
 					dev = "/dev/block/platform/soc/1d84000.ufshc/by-name/odm";
 					type = "ext4";
 					mnt_flags = "ro,barrier=1,discard";
-					fsmgr_flags = "wait,slotselect,avb";
+					fsmgr_flags = "wait,slotselect";
 				};
 			};
 		};
@@ -202,6 +206,48 @@
 	};
 
 	reserved-memory {
+		adsp_rpc_remote_heap_mem: adsp-rpc-remote-heap {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x0 0x80000000 0x0 0x80000000>;
+			alignment = <0x0 0x400000>;
+			size = <0x0 0x200000>;
+			no-map;
+		};
+
+		secure-video-pool {
+			compatible = "qcom,sm8150-secure-video-pool",
+				     "shared-dma-pool";
+			alloc-ranges = <0x0 0x0 0x0 0xffffffff>;
+			reusable;
+			alignment = <0x0 0x400000>;
+			size = <0x0 0x0a000000>;
+		};
+
+		ipa_wlan_iova: ipa-wlan-iova {
+			iommu-addresses = <&ipa 0 0xa0000000 0 0x10000000>;
+		};
+
+		ipa_wlan_sram: ipa-wlan-sram@1e60000 {
+			reg = <0 0x01e60000 0 0x00080000>;
+			iommu-addresses = <&ipa 0 0x01e60000 0 0x00080000>;
+		};
+
+		/* Reserve everything outside each SLPI bank's 34-bit window. */
+		sdsp_rpc_cb1_iova: sdsp-rpc-cb1-iova {
+			iommu-addresses = <&sdsp_rpc_cb1 0 0 1 0x80000000>,
+					  <&sdsp_rpc_cb1 1 0xf8000000 2 0x08000000>;
+		};
+
+		sdsp_rpc_cb2_iova: sdsp-rpc-cb2-iova {
+			iommu-addresses = <&sdsp_rpc_cb2 0 0 2 0x80000000>,
+					  <&sdsp_rpc_cb2 2 0xf8000000 1 0x08000000>;
+		};
+
+		sdsp_rpc_cb3_iova: sdsp-rpc-cb3-iova {
+			iommu-addresses = <&sdsp_rpc_cb3 0 0 3 0x80000000>,
+					  <&sdsp_rpc_cb3 3 0xf8000000 0 0x08000000>;
+		};
+
 		audio_dsp_iova: audio-dsp-iova {
 			iommu-addresses = <&audio_dma 0 0 0 0x10000000>,
 					  <&audio_dma 0 0x1ffff000 0 0xe0001000>;
@@ -654,13 +700,50 @@
 	status = "okay";
 
 	tfa_receiver: amplifier@34 {
-		compatible = "nxp,tfa9874";
+		compatible = "oneplus,guacamole-tfa9874", "nxp,tfa9874";
 		reg = <0x34>;
+		reset-gpios = <&tlmm 37 GPIO_ACTIVE_HIGH>;
+		#sound-dai-cells = <0>;
+
+		nvmem-layout {
+			compatible = "fixed-layout";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			receiver_re25: speaker-resistance@0 {
+				reg = <0x0 0x2>;
+			};
+		};
 	};
 
 	tfa_speaker: amplifier@35 {
-		compatible = "nxp,tfa9874";
+		compatible = "oneplus,guacamole-tfa9874", "nxp,tfa9874";
 		reg = <0x35>;
+		reset-gpios = <&tlmm 100 GPIO_ACTIVE_HIGH>;
+		#sound-dai-cells = <0>;
+
+		nvmem-layout {
+			compatible = "fixed-layout";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			speaker_re25: speaker-resistance@0 {
+				reg = <0x0 0x2>;
+			};
+		};
+	};
+
+	fsa4480: typec-mux@42 {
+		compatible = "fcs,fsa4480";
+		reg = <0x42>;
+		mode-switch;
+		orientation-switch;
+
+		port {
+			fsa4480_sbu: endpoint {
+				remote-endpoint = <&typec_sbu>;
+			};
+		};
 	};
 };
 
@@ -681,8 +764,11 @@
 		pinctrl-0 = <&dash_mcu_default>;
 		pinctrl-1 = <&dash_mcu_tx>;
 		oneplus,fuel-gauge = <&fuel_gauge>;
+		oneplus,smb5-input = <&guacamole_charger>;
+		io-channels = <&usb_connector_therm>;
+		io-channel-names = "usb-connector";
 
-		status = "disabled";
+		status = "okay";
 	};
 
 	fuel_gauge: fuel-gauge@55 {
@@ -722,7 +808,7 @@
 	clock-frequency = <400000>;
 	status = "okay";
 
-	touchscreen@48 {
+	touchscreen: touchscreen@48 {
 		compatible = "samsung,s6sy761";
 		reg = <0x48>;
 
@@ -776,6 +862,7 @@
 			compatible = "qcom,pm8150b-charger";
 			reg = <0x1000>;
 			monitored-battery = <&guacamole_battery>;
+			power-supplies = <&pm8150b_typec>;
 			qcom,fuel-gauge = <&fuel_gauge>;
 			qcom,fg-profile-prefix = [
 				09 00 c7 ea c4 dc 8e e2
@@ -1029,7 +1116,7 @@
 		pinctrl-names = "default";
 
 		wakeup-source;
-		status = "disabled";
+		status = "okay";
 	};
 };
 
@@ -1364,8 +1451,9 @@
 	vdd-1.3-rfa-supply = <&vreg_l2c_1p3>;
 	vdd-3.3-ch0-supply = <&vreg_l11c_3p3>;
 	qcom,vdd-3.3-ch0-config = <3104000 3312000>;
+	qcom,ipa = <&ipa>;
 
-	status = "disabled";
+	status = "okay";
 };
 
 &{/smp2p-mpss} {
@@ -1376,3 +1464,684 @@
 		#interrupt-cells = <2>;
 	};
 };
+
+&gmu {
+	status = "okay";
+};
+
+&gpu {
+	interconnects = <&gem_noc MASTER_GRAPHICS_3D &mc_virt SLAVE_EBI_CH0>;
+	interconnect-names = "gfx-mem";
+
+	qcom,bus-table-ddr = <0 795000 1195000 1799000 2183000 2719000
+			      3067000 4063000 5407000 6215000 7211000 8363000>;
+
+	status = "okay";
+};
+
+&gpu_opp_table {
+	compatible = "qcom,sm8150-adreno-opp-table", "operating-points-v2";
+
+	opp-675000000 {
+		opp-peak-kBps = <8363000>;
+		qcom,bus-freq = <11>;
+		qcom,bus-min = <11>;
+		qcom,bus-max = <11>;
+	};
+
+	opp-585000000 {
+		opp-peak-kBps = <7211000>;
+		qcom,bus-freq = <10>;
+		qcom,bus-min = <9>;
+		qcom,bus-max = <11>;
+	};
+
+	opp-499200000 {
+		opp-peak-kBps = <6215000>;
+		qcom,bus-freq = <9>;
+		qcom,bus-min = <8>;
+		qcom,bus-max = <11>;
+	};
+
+	opp-427000000 {
+		opp-peak-kBps = <3067000>;
+		qcom,bus-freq = <6>;
+		qcom,bus-min = <5>;
+		qcom,bus-max = <9>;
+	};
+
+	opp-345000000 {
+		opp-peak-kBps = <1799000>;
+		opp-supported-hw = <0x1>;
+		qcom,bus-freq = <3>;
+		qcom,bus-min = <3>;
+		qcom,bus-max = <5>;
+	};
+
+	opp-345000000-1 {
+		opp-hz = /bits/ 64 <345000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_SVS>;
+		opp-peak-kBps = <2183000>;
+		opp-supported-hw = <0x2>;
+		qcom,bus-freq = <4>;
+		qcom,bus-min = <3>;
+		qcom,bus-max = <5>;
+	};
+
+	opp-257000000 {
+		opp-peak-kBps = <1799000>;
+		qcom,bus-freq = <3>;
+		qcom,bus-min = <2>;
+		qcom,bus-max = <4>;
+	};
+};
+
+&gpu_zap_shader {
+	firmware-name = "a640_zap.mdt";
+};
+
+&ipa {
+	iommus = <&apps_smmu 0x520 0x0>,
+		 <&apps_smmu 0x521 0x0>,
+		 <&apps_smmu 0x522 0x0>;
+	memory-region = <&ipa_fw_mem>, <&ipa_wlan_iova>, <&ipa_wlan_sram>;
+	qcom,ipa-wdi2;
+};
+
+&pm8150b_typec {
+	vdd-pdphy-supply = <&vdd_pdphy>;
+	status = "okay";
+
+	connector {
+		compatible = "usb-c-connector";
+		power-role = "dual";
+		data-role = "dual";
+		try-power-role = "sink";
+		accessory-mode-audio;
+		vbus-supply = <&pm8150b_vbus>;
+
+		source-pdos = <PDO_FIXED(5000, 1000, PDO_FIXED_DUAL_ROLE |
+					 PDO_FIXED_USB_COMM |
+					 PDO_FIXED_DATA_SWAP)>;
+		sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_DUAL_ROLE |
+				       PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)
+			     PDO_FIXED(9000, 2000, 0)>;
+		op-sink-microwatt = <10000000>;
+
+		altmodes {
+			displayport {
+				svid = /bits/ 16 <0xff01>;
+				vdo = <0x00001c46>;
+			};
+		};
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				typec_hs: endpoint {
+					remote-endpoint = <&usb_1_dwc3_hs>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				typec_ss: endpoint {
+					remote-endpoint = <&usb_1_qmpphy_out>;
+				};
+			};
+
+			port@2 {
+				reg = <2>;
+
+				typec_sbu: endpoint {
+					remote-endpoint = <&fsa4480_sbu>;
+				};
+			};
+		};
+	};
+};
+
+&pm8150b_vbus {
+	regulator-min-microamp = <1000000>;
+	regulator-max-microamp = <1000000>;
+	status = "okay";
+};
+
+&usb_1_dwc3 {
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+	num-hc-interrupters = /bits/ 16 <3>;
+};
+
+&usb_1_dwc3_hs {
+	remote-endpoint = <&typec_hs>;
+};
+
+&usb_1_qmpphy {
+	orientation-switch;
+	mode-switch;
+};
+
+&usb_1_qmpphy_out {
+	remote-endpoint = <&typec_ss>;
+};
+
+&venus {
+	compatible = "oneplus,guacamole-venus", "qcom,sm8150-venus";
+	firmware-name = "venus.mdt";
+	status = "okay";
+
+	video-protected-bitstream {
+		compatible = "qcom,sm8150-venus-secure-context";
+		iommus = <&apps_smmu 0x2301 0x4>;
+	};
+
+	video-protected-nonpixel {
+		compatible = "qcom,sm8150-venus-secure-context";
+		iommus = <&apps_smmu 0x2304 0x60>;
+	};
+
+	video-protected-pixel {
+		compatible = "qcom,sm8150-venus-secure-context";
+		iommus = <&apps_smmu 0x2303 0x20>;
+	};
+};
+
+&mdss_dp {
+	status = "okay";
+};
+
+&mdss_dp_out {
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
+};
+
+&soc {
+	bt_bam: dma-controller@17204000 {
+		compatible = "qcom,bam-v1.7.4", "qcom,bam-v1.7.0";
+		reg = <0 0x17204000 0 0x20000>;
+		interrupts = <GIC_SPI 292 IRQ_TYPE_LEVEL_HIGH>;
+		#dma-cells = <1>;
+		iommus = <&apps_smmu 0x1b53 0>;
+		num-channels = <31>;
+		qcom,controlled-remotely;
+		qcom,ee = <1>;
+		qcom,num-ees = <2>;
+	};
+
+	slim-ngd@17240000 {
+		compatible = "qcom,sm8150-bt-slim-ngd";
+		reg = <0 0x17240000 0 0x2c000>;
+		interrupts = <GIC_SPI 291 IRQ_TYPE_LEVEL_HIGH>;
+		qcom,bam-dma = <&bt_bam>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		slim@3 {
+			reg = <3>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+
+			wcn3990: codec@1,0 {
+				compatible = "slim217,220";
+				reg = <1 0>;
+				qcom,bt-power = <&bluetooth_power>;
+				#sound-dai-cells = <1>;
+			};
+		};
+	};
+};
+
+&remoteproc_adsp {
+	status = "okay";
+
+	glink-edge {
+		fastrpc {
+			memory-region = <&adsp_rpc_remote_heap_mem>;
+			qcom,vmids = <QCOM_SCM_VMID_HLOS QCOM_SCM_VMID_ADSP_Q6>;
+		};
+
+		apr {
+			service@a {
+				compatible = "qcom,q6voice-cvs";
+				reg = <APR_SVC_ADSP_CVS>;
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+			};
+
+			service@b {
+				compatible = "qcom,q6voice-cvp";
+				reg = <APR_SVC_ADSP_CVP>;
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+			};
+
+			q6voice: service@9 {
+				compatible = "qcom,q6voice-mvm";
+				reg = <APR_SVC_ADSP_MVM>;
+				#sound-dai-cells = <1>;
+				qcom,dma-device = <&audio_dma>;
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+			};
+		};
+	};
+};
+
+&remoteproc_cdsp {
+	status = "okay";
+};
+
+&remoteproc_slpi {
+	status = "okay";
+
+	glink-edge {
+		fastrpc {
+			compatible = "qcom,sm8150-sdsp-fastrpc", "qcom,fastrpc";
+			#address-cells = <2>;
+			#size-cells = <2>;
+
+			sdsp_rpc_cb1: compute-cb@1 {
+				reg = <0 1 0 0>;
+				memory-region = <&sdsp_rpc_cb1_iova>;
+				dma-coherent;
+			};
+
+			sdsp_rpc_cb2: compute-cb@2 {
+				reg = <0 2 0 0>;
+				memory-region = <&sdsp_rpc_cb2_iova>;
+				dma-coherent;
+			};
+
+			sdsp_rpc_cb3: compute-cb@3 {
+				reg = <0 3 0 0>;
+				memory-region = <&sdsp_rpc_cb3_iova>;
+				qcom,nsessions = <4>;
+				dma-coherent;
+			};
+		};
+	};
+};
+
+&slimbam {
+	status = "okay";
+};
+
+&slim {
+	status = "okay";
+};
+
+&q6afe {
+	q6afe_proxy: proxy {
+		compatible = "qcom,q6afe-proxy";
+		#sound-dai-cells = <1>;
+		qcom,dma-device = <&audio_dma>;
+	};
+
+	q6usbdai: usbd {
+		compatible = "qcom,sm8150-q6usb", "qcom,q6usb";
+		iommus = <&apps_smmu 0x1b2f 0>;
+		#sound-dai-cells = <1>;
+		qcom,usb-audio-intr-idx = /bits/ 16 <2>;
+	};
+};
+
+&q6asmdai {
+	dai@1 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
+	};
+
+	dai@3 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA4>;
+		direction = <Q6ASM_DAI_RX>;
+		is-compress-dai;
+	};
+
+	dai@6 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA7>;
+		direction = <Q6ASM_DAI_RX>;
+		is-compress-dai;
+	};
+
+	dai@7 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA8>;
+	};
+
+	dai@9 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA10>;
+	};
+
+	dai@f {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA16>;
+	};
+
+	dai@10 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA17>;
+		direction = <Q6ASM_DAI_TX>;
+		is-compress-dai;
+	};
+};
+
+&tavil_sound {
+	pinctrl-names = "default", "quat-mi2s";
+	pinctrl-0 = <&quat_mi2s_sleep>;
+	pinctrl-1 = <&quat_mi2s_active>;
+	receiver-bob-supply = <&vreg_bob>;
+	receiver-ldo-supply = <&vreg_l10c_3p3>;
+	nvmem-cells = <&receiver_re25>, <&speaker_re25>;
+	nvmem-cell-names = "receiver-re25", "speaker-re25";
+	status = "okay";
+
+	quat-rx-dai-link {
+		link-name = "QUAT_MI2S_RX";
+
+		cpu {
+			sound-dai = <&q6afedai QUATERNARY_MI2S_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&tfa_receiver>, <&tfa_speaker>;
+		};
+	};
+
+	quat-tx-dai-link {
+		link-name = "QUAT_MI2S_TX";
+
+		cpu {
+			sound-dai = <&q6afedai QUATERNARY_MI2S_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&tfa_receiver>, <&tfa_speaker>;
+		};
+	};
+
+	quat-vi-dai-link {
+		link-name = "Quaternary MI2S TX_Hostless";
+
+		cpu {
+			sound-dai = <&q6afedai QUATERNARY_MI2S_TX>;
+		};
+
+		codec {
+			sound-dai = <&tfa_receiver>, <&tfa_speaker>;
+		};
+	};
+
+	multimedia2-dai-link {
+		link-name = "MultiMedia2";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
+		};
+	};
+
+	compress1-dai-link {
+		link-name = "Compress1";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA4>;
+		};
+	};
+
+	compress2-dai-link {
+		link-name = "Compress2";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA7>;
+		};
+	};
+
+	multimedia8-dai-link {
+		link-name = "MultiMedia8";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA8>;
+		};
+	};
+
+	multimedia10-dai-link {
+		link-name = "MultiMedia10";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA10>;
+		};
+	};
+
+	multimedia16-dai-link {
+		link-name = "MultiMedia16";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA16>;
+		};
+	};
+
+	compress-capture-dai-link {
+		link-name = "Compress9";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA17>;
+		};
+	};
+
+	slim7-rx-dai-link {
+		link-name = "SLIMBUS_7_RX";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_7_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&wcn3990 0>;
+		};
+	};
+
+	slim7-tx-dai-link {
+		link-name = "SLIMBUS_7_TX";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_7_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&wcn3990 1>;
+		};
+	};
+
+	a2dp-feedback-dai-link {
+		link-name = "SLIMBUS_7 Hostless";
+
+		cpu {
+			sound-dai = <&q6routing>;
+		};
+	};
+
+	ultrasound-rx-dai-link {
+		link-name = "Quaternary MI2S_RX Hostless Playback";
+
+		cpu {
+			sound-dai = <&q6routing>;
+		};
+	};
+
+	ultrasound-tx-dai-link {
+		link-name = "SLIMBUS_2 Hostless Capture";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_2_TX>;
+		};
+
+		codec {
+			sound-dai = <&tavil AIF2_CAP>;
+		};
+	};
+
+	afe-proxy-playback-dai-link {
+		link-name = "MSM AFE-PCM RX";
+
+		cpu {
+			sound-dai = <&q6afe_proxy AFE_PROXY_PLAYBACK>;
+		};
+	};
+
+	afe-proxy-capture-dai-link {
+		link-name = "MSM AFE-PCM TX";
+
+		cpu {
+			sound-dai = <&q6afe_proxy AFE_PROXY_CAPTURE>;
+		};
+	};
+
+	afe-proxy-rx-dai-link {
+		link-name = "AFE_PCM_RX";
+
+		cpu {
+			sound-dai = <&q6afe_proxy AFE_PCM_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+	};
+
+	afe-proxy-tx-dai-link {
+		link-name = "AFE_PCM_TX";
+
+		cpu {
+			sound-dai = <&q6afe_proxy AFE_PCM_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+	};
+
+	voice-mmode1-dai-link {
+		link-name = "VoiceMMode1";
+
+		cpu {
+			sound-dai = <&q6voice Q6VOICE_PCM_MMODE1>;
+		};
+	};
+
+	voice-mmode2-dai-link {
+		link-name = "VoiceMMode2";
+
+		cpu {
+			sound-dai = <&q6voice Q6VOICE_PCM_MMODE2>;
+		};
+	};
+
+	slim0-rx-dai-link {
+		link-name = "SLIMBUS_0_RX";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_0_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&tavil AIF1_PB>;
+		};
+	};
+
+	slim1-tx-dai-link {
+		link-name = "SLIMBUS_1_TX";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_1_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&tavil AIF3_CAP>;
+		};
+	};
+
+	usb-rx-dai-link {
+		link-name = "USB_RX";
+
+		cpu {
+			sound-dai = <&q6afedai USB_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&q6usbdai USB_RX>;
+		};
+	};
+
+	usb-tx-dai-link {
+		link-name = "USB_TX";
+
+		cpu {
+			sound-dai = <&q6afedai USB_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&q6usbdai USB_TX>;
+		};
+	};
+
+	displayport-rx-dai-link {
+		link-name = "DisplayPort Playback";
+
+		cpu {
+			sound-dai = <&q6afedai DISPLAY_PORT_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&mdss_dp>;
+		};
+	};
+};
+
+&vreg_bob {
+	qcom,pwm-load-threshold-microamp = <2000000>;
+	regulator-allow-set-load;
+	regulator-allowed-modes = <RPMH_REGULATOR_MODE_AUTO RPMH_REGULATOR_MODE_HPM>;
+};
+
+&vreg_l10c_3p3 {
+	qcom,always-wait-for-ack;
+	regulator-initial-mode = <RPMH_REGULATOR_MODE_LPM>;
+};
+
+#include "sm8150-oneplus-guacamole-display.dtsi"
+#include "sm8150-oneplus-guacamole-modem.dtsi"
+#include "sm8150-oneplus-guacamole-bluetooth.dtsi"

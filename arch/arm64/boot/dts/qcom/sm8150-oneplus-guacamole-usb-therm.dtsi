@@ -76,7 +76,23 @@
 
 	thermal-zones {
 		usb-conn-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
 			thermal-sensors = <&usb_connector_therm>;
+
+			trips {
+				usb_conn_alert: trip-alert {
+					temperature = <45000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				usb_conn_crit: trip-crit {
+					temperature = <60000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+			};
 		};
 	};
 };
