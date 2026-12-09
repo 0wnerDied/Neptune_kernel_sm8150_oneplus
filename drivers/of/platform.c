@@ -510,6 +510,11 @@ static const struct guacamole_legacy_device guacamole_legacy_devices[] __initcon
 					"c440000.qcom,spmi", NULL),
 	},
 	{
+		.path = "/soc/qcom,spmi@c440000",
+		.match = OF_DEV_AUXDATA("qcom,spmi-pmic-arb", 0xc440000,
+					"c440000.qcom,spmi", NULL),
+	},
+	{
 		.path = "/soc/display-subsystem@ae00000",
 		.match = OF_DEV_AUXDATA("qcom,sm8150-mdss", 0xae00000,
 					"ae00000.qcom,mdss_mdp", NULL),

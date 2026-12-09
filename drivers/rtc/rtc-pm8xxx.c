@@ -625,11 +625,11 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 		rc = pm8xxx_rtc_probe_offset(rtc_dd);
 		if (rc)
 			return rc;
+	} else {
+		rc = pm8xxx_rtc_enable(rtc_dd);
+		if (rc)
+			return rc;
 	}
-
-	rc = pm8xxx_rtc_enable(rtc_dd);
-	if (rc)
-		return rc;
 
 	platform_set_drvdata(pdev, rtc_dd);
 
