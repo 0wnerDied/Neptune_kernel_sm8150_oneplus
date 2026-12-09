@@ -5,6 +5,7 @@
 #include <linux/netlink.h>
 #include <linux/skbuff.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/uidgid.h>
 #include <linux/user_namespace.h>
 #include <net/netlink.h>
@@ -66,6 +67,7 @@ static DEFINE_SPINLOCK(ipp_peer_lock);
 static struct sock *ipp_socket;
 static u32 ipp_portid;
 static u32 ipp_sequence;
+static bool ipp_suspending;
 static struct stmvl53l1_ipp_transfer *ipp_pending;
 
 static size_t stmvl53l1_ipp_size(const struct stmvl53l1_ipp_arg *args, size_t count)
@@ -184,6 +186,35 @@ static struct notifier_block stmvl53l1_ipp_notifier = {
 	.notifier_call = stmvl53l1_ipp_notify,
 };
 
+static int stmvl53l1_ipp_pm_notify(struct notifier_block *nb,
+				   unsigned long action, void *data)
+{
+	guard(spinlock_bh)(&ipp_peer_lock);
+	switch (action) {
+	case PM_HIBERNATION_PREPARE:
+	case PM_SUSPEND_PREPARE:
+		ipp_suspending = true;
+		if (ipp_pending) {
+			ipp_pending->result = -EAGAIN;
+			complete(&ipp_pending->done);
+			ipp_pending = NULL;
+		}
+		break;
+	case PM_POST_HIBERNATION:
+	case PM_POST_SUSPEND:
+		ipp_suspending = false;
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block stmvl53l1_ipp_pm_notifier = {
+	.notifier_call = stmvl53l1_ipp_pm_notify,
+};
+
 static VL53L1_Error stmvl53l1_ipp_call(u8 operation,
 		const struct stmvl53l1_ipp_arg *input, size_t num_input,
 		const struct stmvl53l1_ipp_arg *output, size_t num_output)
@@ -219,7 +250,7 @@ static VL53L1_Error stmvl53l1_ipp_call(u8 operation,
 
 	init_completion(&transfer.done);
 	scoped_guard(spinlock_bh, &ipp_peer_lock) {
-		if (!ipp_portid) {
+		if (!ipp_portid || ipp_suspending) {
 			nlmsg_free(skb);
 			return STMVL53L1_IPP_ERROR;
 		}
@@ -291,10 +322,17 @@ int stmvl53l1_ipp_init(void)
 	if (ret)
 		return ret;
 
+	ret = register_pm_notifier(&stmvl53l1_ipp_pm_notifier);
+	if (ret) {
+		netlink_unregister_notifier(&stmvl53l1_ipp_notifier);
+		return ret;
+	}
+
 	ipp_socket = netlink_kernel_create(&init_net, netlink_protocol_type, &cfg);
 	if (ipp_socket)
 		return 0;
 
+	unregister_pm_notifier(&stmvl53l1_ipp_pm_notifier);
 	netlink_unregister_notifier(&stmvl53l1_ipp_notifier);
 	return -EADDRINUSE;
 }
@@ -302,5 +340,6 @@ int stmvl53l1_ipp_init(void)
 void stmvl53l1_ipp_exit(void)
 {
 	netlink_kernel_release(ipp_socket);
+	unregister_pm_notifier(&stmvl53l1_ipp_pm_notifier);
 	netlink_unregister_notifier(&stmvl53l1_ipp_notifier);
 }
