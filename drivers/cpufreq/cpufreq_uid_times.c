@@ -61,7 +61,8 @@ void cpufreq_uid_times_create_policy(struct cpufreq_policy *policy)
 	unsigned int count, cpu, i = 0;
 	unsigned long flags;
 
-	record = per_cpu(uid_freq_cpu_policy, first_cpu);
+	/* Synchronize lockless per-CPU uid_freq_cpu_policy publication */
+	record = smp_load_acquire(&per_cpu(uid_freq_cpu_policy, first_cpu));
 	if (record) {
 		cpufreq_uid_times_transition(policy, policy->cur);
 		return;
@@ -95,7 +96,8 @@ void cpufreq_uid_times_create_policy(struct cpufreq_policy *policy)
 	list_add_tail(&record->node, &other->node);
 
 	for_each_cpu(cpu, policy->related_cpus)
-		WRITE_ONCE(per_cpu(uid_freq_cpu_policy, cpu), record);
+		/* Synchronize lockless per-CPU uid_freq_cpu_policy publication */
+		smp_store_release(&per_cpu(uid_freq_cpu_policy, cpu), record);
 	raw_spin_unlock_irqrestore(&uid_freq_lock, flags);
 }
 
@@ -105,7 +107,8 @@ void cpufreq_uid_times_transition(struct cpufreq_policy *policy,
 	struct uid_freq_policy *record;
 	unsigned int index;
 
-	record = READ_ONCE(per_cpu(uid_freq_cpu_policy, policy->cpu));
+	/* Synchronize lockless per-CPU uid_freq_cpu_policy publication */
+	record = smp_load_acquire(&per_cpu(uid_freq_cpu_policy, policy->cpu));
 	if (!record)
 		return;
 
@@ -157,7 +160,8 @@ void cpufreq_account_uid_time(struct task_struct *task, u64 delta)
 	if (!delta || (task->flags & (PF_IDLE | PF_EXITING)))
 		return;
 
-	policy = READ_ONCE(per_cpu(uid_freq_cpu_policy, task_cpu(task)));
+	/* Synchronize lockless per-CPU uid_freq_cpu_policy publication */
+	policy = smp_load_acquire(&per_cpu(uid_freq_cpu_policy, task_cpu(task)));
 	if (!policy)
 		return;
 
