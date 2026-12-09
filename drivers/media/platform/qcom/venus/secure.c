@@ -264,6 +264,88 @@ int venus_secure_configure(struct venus_inst *inst)
 }
 EXPORT_SYMBOL_GPL(venus_secure_configure);
 
+struct venus_secure_cache {
+	struct list_head node;
+	struct venus_core *core;
+	struct device *devices[VENUS_SECURE_DOMAINS];
+};
+
+static DEFINE_MUTEX(venus_secure_cache_lock);
+static LIST_HEAD(venus_secure_caches);
+
+static void venus_secure_cache_drop(void *data)
+{
+	struct venus_secure_cache *cache = data;
+	unsigned int i;
+
+	scoped_guard(mutex, &venus_secure_cache_lock)
+		list_del(&cache->node);
+
+	for (i = 0; i < ARRAY_SIZE(cache->devices); i++)
+		put_device(cache->devices[i]);
+	kfree(cache);
+}
+
+static struct venus_secure_cache *venus_secure_cache_get(struct venus_core *core)
+{
+	struct venus_secure_cache *cache;
+	unsigned int i;
+	int ret;
+
+	lockdep_assert_held(&venus_secure_cache_lock);
+	list_for_each_entry(cache, &venus_secure_caches, node) {
+		if (cache->core == core)
+			return cache;
+	}
+
+	cache = kzalloc_obj(*cache);
+	if (!cache)
+		return ERR_PTR(-ENOMEM);
+	cache->core = core;
+
+	for_each_available_child_of_node_scoped(core->dev->of_node, child) {
+		struct platform_device *pdev;
+
+		if (!of_device_is_compatible(child, "qcom,sm8150-venus-secure-context"))
+			continue;
+
+		pdev = of_find_device_by_node(child);
+		if (!pdev)
+			continue;
+
+		for (i = 0; i < ARRAY_SIZE(cache->devices); i++) {
+			enum qcom_secure_buffer_type type = QCOM_SECURE_BUFFER_BITSTREAM + i;
+
+			if (cache->devices[i] || !qcom_video_secure_context(&pdev->dev, type))
+				continue;
+
+			cache->devices[i] = get_device(&pdev->dev);
+			break;
+		}
+		put_device(&pdev->dev);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(cache->devices); i++) {
+		if (!cache->devices[i]) {
+			ret = -ENODEV;
+			goto err_put;
+		}
+	}
+
+	ret = devm_add_action(core->dev, venus_secure_cache_drop, cache);
+	if (ret)
+		goto err_put;
+
+	list_add(&cache->node, &venus_secure_caches);
+	return cache;
+
+err_put:
+	for (i = 0; i < ARRAY_SIZE(cache->devices); i++)
+		put_device(cache->devices[i]);
+	kfree(cache);
+	return ERR_PTR(ret);
+}
+
 static void venus_secure_put_devices(struct venus_secure_session *secure)
 {
 	unsigned int i;
@@ -276,33 +358,16 @@ static void venus_secure_put_devices(struct venus_secure_session *secure)
 static int venus_secure_get_devices(struct venus_core *core,
 				    struct venus_secure_session *secure)
 {
+	struct venus_secure_cache *cache;
 	unsigned int i;
 
-	for_each_available_child_of_node_scoped(core->dev->of_node, child) {
-		struct platform_device *pdev;
-
-		if (!of_device_is_compatible(child, "qcom,sm8150-venus-secure-context"))
-			continue;
-
-		pdev = of_find_device_by_node(child);
-		if (!pdev)
-			continue;
-
-		for (i = 0; i < ARRAY_SIZE(secure->devices); i++) {
-			enum qcom_secure_buffer_type type = QCOM_SECURE_BUFFER_BITSTREAM + i;
-
-			if (secure->devices[i] || !qcom_video_secure_context(&pdev->dev, type))
-				continue;
-
-			secure->devices[i] = get_device(&pdev->dev);
-			break;
-		}
-		put_device(&pdev->dev);
-	}
+	guard(mutex)(&venus_secure_cache_lock);
+	cache = venus_secure_cache_get(core);
+	if (IS_ERR(cache))
+		return PTR_ERR(cache);
 
 	for (i = 0; i < ARRAY_SIZE(secure->devices); i++)
-		if (!secure->devices[i])
-			return -ENODEV;
+		secure->devices[i] = get_device(cache->devices[i]);
 
 	return 0;
 }

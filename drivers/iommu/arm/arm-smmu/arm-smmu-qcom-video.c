@@ -2,6 +2,8 @@
 #include <linux/dma-mapping.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/iommu/qcom-video.h>
+#include <linux/list_sort.h>
+#include <linux/log2.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -71,8 +73,21 @@ static void qcom_video_pgtable_put(struct qcom_video_pgtable *pool,
 	spin_unlock_irqrestore(&pool->pool_lock, flags);
 }
 
-static void qcom_video_pgtable_reclaim(struct qcom_video_pgtable *pool,
-				      struct page *page)
+static int qcom_video_page_cmp(void *priv, const struct list_head *a,
+			       const struct list_head *b)
+{
+	unsigned long pfna = page_to_pfn(list_entry(a, struct page, lru));
+	unsigned long pfnb = page_to_pfn(list_entry(b, struct page, lru));
+
+	if (pfna < pfnb)
+		return -1;
+	if (pfna > pfnb)
+		return 1;
+	return 0;
+}
+
+static void qcom_video_pgtable_reclaim_one(struct qcom_video_pgtable *pool,
+					   struct page *page)
 {
 	struct qcom_scm_vmperm vmperm = { QCOM_SCM_VMID_HLOS, QCOM_SCM_PERM_RWX };
 	u64 src = BIT_ULL(QCOM_SCM_VMID_HLOS) | BIT_ULL(pool->profile->type);
@@ -85,6 +100,53 @@ static void qcom_video_pgtable_reclaim(struct qcom_video_pgtable *pool,
 		__free_page(page);
 }
 
+static void qcom_video_pgtable_reclaim_list(struct qcom_video_pgtable *pool,
+					    struct list_head *pages)
+{
+	struct qcom_scm_vmperm vmperm = { QCOM_SCM_VMID_HLOS, QCOM_SCM_PERM_RWX };
+
+	if (list_empty(pages))
+		return;
+
+	list_sort(NULL, pages, qcom_video_page_cmp);
+
+	while (!list_empty(pages)) {
+		struct page *first = list_first_entry(pages, struct page, lru);
+		struct page *page, *next;
+		unsigned long run_pfn = page_to_pfn(first);
+		unsigned int run_pages = 0;
+		u64 src = BIT_ULL(QCOM_SCM_VMID_HLOS) | BIT_ULL(pool->profile->type);
+		LIST_HEAD(run);
+		int ret;
+
+		list_for_each_entry_safe(page, next, pages, lru) {
+			if (page_to_pfn(page) != run_pfn + run_pages)
+				break;
+			list_move_tail(&page->lru, &run);
+			run_pages++;
+		}
+
+		ret = qcom_scm_assign_mem(PFN_PHYS(run_pfn),
+					  (size_t)run_pages * PAGE_SIZE,
+					  &src, &vmperm, 1);
+		if (!ret) {
+			list_for_each_entry_safe(page, next, &run, lru) {
+				list_del(&page->lru);
+				__free_page(page);
+			}
+		} else if (run_pages > 1) {
+			list_for_each_entry_safe(page, next, &run, lru) {
+				list_del(&page->lru);
+				qcom_video_pgtable_reclaim_one(pool, page);
+			}
+		} else {
+			dev_err_ratelimited(pool->dev,
+					    "cannot reclaim protected page table: %d\n", ret);
+			list_del(&first->lru);
+		}
+	}
+}
+
 static int qcom_video_pgtable_reserve(struct qcom_video_pgtable *pool,
 				     unsigned int count)
 {
@@ -92,31 +154,92 @@ static int qcom_video_pgtable_reserve(struct qcom_video_pgtable *pool,
 		{ QCOM_SCM_VMID_HLOS, QCOM_SCM_PERM_RW },
 		{ pool->profile->type, QCOM_SCM_PERM_READ },
 	};
-	struct page *page;
-	u64 src;
+	struct page *page, *next;
+	unsigned int reserved, need;
+	LIST_HEAD(pending);
 	int ret;
 
 	if (pool->share_error)
 		return pool->share_error;
 
-	while (READ_ONCE(pool->nr_reserved) < count) {
-		page = alloc_page(GFP_KERNEL | __GFP_ZERO);
-		if (!page)
-			return -ENOMEM;
+	while ((reserved = READ_ONCE(pool->nr_reserved)) < count) {
+		need = count - reserved;
 
-		src = BIT_ULL(QCOM_SCM_VMID_HLOS);
-		ret = qcom_scm_assign_mem(page_to_phys(page), PAGE_SIZE, &src,
-					  vmperm, ARRAY_SIZE(vmperm));
-		if (ret) {
-			pool->share_error = ret;
-			qcom_video_pgtable_reclaim(pool, page);
-			return ret;
+		while (need) {
+			unsigned int order = min_t(unsigned int, ilog2(need), MAX_PAGE_ORDER);
+			unsigned int i, nr;
+
+			page = NULL;
+			for (; order > 0; order--) {
+				page = alloc_pages(GFP_KERNEL | __GFP_ZERO |
+						   __GFP_NOWARN | __GFP_NORETRY,
+						   order);
+				if (page)
+					break;
+			}
+			if (!page) {
+				order = 0;
+				page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+				if (!page) {
+					ret = -ENOMEM;
+					goto free_pending;
+				}
+			}
+
+			if (order)
+				split_page(page, order);
+			nr = 1U << order;
+			for (i = 0; i < nr; i++)
+				list_add_tail(&page[i].lru, &pending);
+			need -= nr;
 		}
 
-		qcom_video_pgtable_put(pool, page);
+		list_sort(NULL, &pending, qcom_video_page_cmp);
+
+		while (!list_empty(&pending)) {
+			struct page *first = list_first_entry(&pending, struct page, lru);
+			unsigned long run_pfn = page_to_pfn(first);
+			unsigned int run_pages = 0;
+			unsigned long flags;
+			u64 src = BIT_ULL(QCOM_SCM_VMID_HLOS);
+			LIST_HEAD(run);
+
+			list_for_each_entry_safe(page, next, &pending, lru) {
+				if (page_to_pfn(page) != run_pfn + run_pages)
+					break;
+				list_move_tail(&page->lru, &run);
+				run_pages++;
+			}
+
+			ret = qcom_scm_assign_mem(PFN_PHYS(run_pfn),
+						  (size_t)run_pages * PAGE_SIZE,
+						  &src, vmperm, ARRAY_SIZE(vmperm));
+			if (ret) {
+				if (ret == -ENOMEM) {
+					list_splice(&run, &pending);
+				} else {
+					ret = ret < 0 ? ret : -EIO;
+					pool->share_error = ret;
+					qcom_video_pgtable_reclaim_list(pool, &run);
+				}
+				goto free_pending;
+			}
+
+			spin_lock_irqsave(&pool->pool_lock, flags);
+			list_splice(&run, &pool->reserve);
+			pool->nr_reserved += run_pages;
+			spin_unlock_irqrestore(&pool->pool_lock, flags);
+		}
 	}
 
 	return 0;
+
+free_pending:
+	list_for_each_entry_safe(page, next, &pending, lru) {
+		list_del(&page->lru);
+		__free_page(page);
+	}
+	return ret;
 }
 
 static void *qcom_video_pgtable_alloc(void *cookie, size_t size, gfp_t gfp)
@@ -225,15 +348,12 @@ int qcom_video_domain_init(struct arm_smmu_domain *domain,
 void qcom_video_domain_free(struct arm_smmu_domain *domain)
 {
 	struct qcom_video_pgtable *pool = domain->video_pgtable;
-	struct page *page, *next;
 
 	if (!pool)
 		return;
 
-	list_for_each_entry_safe(page, next, &pool->reserve, lru) {
-		list_del(&page->lru);
-		qcom_video_pgtable_reclaim(pool, page);
-	}
+	qcom_video_pgtable_reclaim_list(pool, &pool->reserve);
+	pool->nr_reserved = 0;
 
 	domain->video_pgtable = NULL;
 	put_device(pool->dev);
