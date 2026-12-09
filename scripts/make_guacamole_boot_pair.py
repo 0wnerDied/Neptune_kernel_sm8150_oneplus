@@ -1,0 +1,1251 @@
+#!/usr/bin/env python3
+"""Build and verify OnePlus 7 Pro (guacamole) Boot Header v2 + identity DTBO pair."""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from enum import Enum
+import gzip
+import hashlib
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+from typing import Iterable, Sequence
+import zlib
+
+MAX_ARM64_IMAGE_SIZE = 0x03400000  # 52 MiB (54,525,952 bytes) ABL image_size guard
+OOS11_EFI_RESERVATION_LIMIT = 0x05600000
+OOS11_KERNEL_LOAD_OFFSET = 0x00080000
+OOS11_DTB_MARGIN = 0x00200000
+
+BOOT_MAGIC = b"ANDROID!"
+BOOT_HEADER_V2_SIZE = 1660
+DEFAULT_PAGE_SIZE = 4096
+DEFAULT_BOOT_PARTITION_SIZE = 100_663_296  # 96 MiB
+DEFAULT_DTBO_PARTITION_SIZE = 25_165_824   # 24 MiB
+
+DTBO_TABLE_MAGIC = 0xD7B7AB1E
+DTBO_HEADER_SIZE = 32
+DTBO_ENTRY_SIZE = 32
+EXPECTED_DTBO_COUNT = 58
+GUACAMOLE_PROJECT_IDS = frozenset({18821, 18831})
+
+FDT_MAGIC = 0xD00DFEED
+FDT_BEGIN_NODE = 1
+FDT_END_NODE = 2
+FDT_PROP = 3
+FDT_NOP = 4
+FDT_END = 9
+FDT_VERSION = 17
+FDT_LAST_COMP_VERSION = 16
+
+SELECTOR_PROPS = (
+    "model",
+    "compatible",
+    "qcom,msm-id",
+    "qcom,board-id",
+    "qcom,pmic-id",
+    "oem,project-id",
+    "oem,hw-id",
+    "oem,project-codename",
+)
+OVERLAY_PASSTHROUGH_PROPS = ("qcom,board-id", "oem,project-id", "oem,hw-id")
+REQUIRED_NATIVE_DTB_NODES = (
+    "/__symbols__",
+    "/chosen",
+    "/chosen/framebuffer@9c000000",
+    "/firmware/android/fstab",
+    "/soc/ufshc@1d84000",
+)
+
+SELINUX_FIRMWARE_LOAD_RULES = (
+    "(allow kernel file_type (system (firmware_load)))",
+    "(allow kernel self (system (firmware_load)))",
+    "(allow ueventd file_type (system (firmware_load)))",
+    "(allow ueventd self (system (firmware_load)))",
+)
+SELINUX_CIL_TARGETS = frozenset({
+    "userdebug_plat_sepolicy.cil",
+    "debug_ramdisk/userdebug_plat_sepolicy.cil",
+})
+FORBIDDEN_CREATED_PATHS = frozenset({
+    "adb_debug.prop",
+    "debug_ramdisk/adb_debug.prop",
+})
+CLASS_SYSTEM_RE = re.compile(r"\(class\s+system\s+\(([^)]*)\)\)")
+
+CPIO_NEWC_MAGIC = b"070701"
+CPIO_HEADER_LEN = 110
+CPIO_TRAILER_NAME = b"TRAILER!!!"
+
+
+class RamdiskPatchStatus(Enum):
+    PRESERVED_USER_RAMDISK = "preserved_user_ramdisk"
+    ALREADY_PATCHED = "already_patched"
+    PATCHED_CIL = "patched_cil"
+
+
+@dataclass(frozen=True)
+class FdtNode:
+    name: str
+    properties: tuple[tuple[str, bytes], ...]
+    children: tuple[FdtNode, ...] = ()
+
+
+@dataclass(frozen=True)
+class DtboBoardSpec:
+    model: str
+    compatible: tuple[str, ...]
+    board_id: tuple[int, ...]
+    project_id: tuple[int, ...]
+    hw_id: tuple[int, ...]
+    entry_meta: tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
+
+
+@dataclass(frozen=True)
+class DtboEntryRecord:
+    index: int
+    entry_meta: tuple[int, int, int, int, int, int]
+    root_props: dict[str, bytes]
+    payload: bytes
+
+
+@dataclass(frozen=True)
+class BootImageV2:
+    header: bytes
+    page_size: int
+    kernel: bytes
+    ramdisk: bytes
+    second: bytes
+    recovery_dtbo: bytes
+    dtb: bytes
+    dtb_addr: int
+
+    @property
+    def parts(self) -> tuple[bytes, bytes, bytes, bytes, bytes]:
+        return (self.kernel, self.ramdisk, self.second, self.recovery_dtbo, self.dtb)
+
+
+@dataclass(frozen=True)
+class CpioEntry:
+    header: bytes
+    name: bytes
+    data: bytes
+
+    @property
+    def normalized_path(self) -> str:
+        raw = self.name.decode("utf-8", errors="surrogateescape")
+        while raw.startswith("./"):
+            raw = raw[2:]
+        return raw.lstrip("/")
+
+
+@dataclass(frozen=True)
+class RamdiskPatchResult:
+    ramdisk_gz: bytes
+    status: RamdiskPatchStatus
+    patched_paths: tuple[str, ...]
+    has_force_debuggable: bool
+    has_adb_debug_prop: bool
+
+
+# Exact 58-entry SM8150/OnePlus DTBO selector table matching Project-1CE and OOS11.
+STOCK_SM8150_DTBO_ENTRIES: tuple[DtboBoardSpec, ...] = (
+    DtboBoardSpec("MARMOT CDP", ("qcom,sm8150-cdp", "qcom,sm8150", "qcom,cdp"), (83951617, 5), (), ()),
+    DtboBoardSpec("QRD DVT", ("qcom,sm8150-qrd", "qcom,sm8150", "qcom,qrd"), (65547, 0), (), ()),
+    DtboBoardSpec("SDX55M MTP 19861 51 52", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (19861,), (51, 52)),
+    DtboBoardSpec("SDX55M MTP 18961 43", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (19861,), (43,)),
+    DtboBoardSpec("MTP 18821 18831 21 22", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (21, 22)),
+    DtboBoardSpec("SDX50M MTP 18825 25", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18825,), (25,)),
+    DtboBoardSpec("SDX50M MTP 18827 12 13", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18827,), (12, 13)),
+    DtboBoardSpec("MTP 19081 DVT 13", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (19801,), (13,)),
+    DtboBoardSpec("MTP 18821 18831 T0 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (11,)),
+    DtboBoardSpec("MTP 18857 T0 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18857,), (11,)),
+    DtboBoardSpec("MTP 18865 19863 14 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (14, 15)),
+    DtboBoardSpec("SDX50M MTP 18827 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18827,), (11,)),
+    DtboBoardSpec("SDX50M CDP", ("qcom,sm8150-cdp", "qcom,sm8150", "qcom,cdp"), (1, 1), (), ()),
+    DtboBoardSpec("RUMI", ("qcom,sm8150-rumi", "qcom,sm8150", "qcom,rumi"), (15, 0), (), ()),
+    DtboBoardSpec("MTP 18865 19863 43 53", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (43, 53)),
+    DtboBoardSpec("SDXPRAIRIE V2 CDP", ("qcom,sm8150-cdp", "qcom,sm8150", "qcom,cdp"), (1, 4), (), ()),
+    DtboBoardSpec("MTP 18865 19863 44 54", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (44, 54)),
+    DtboBoardSpec("ADP-AIR", ("qcom,sa8155-v2-adp-air", "qcom,sa8155", "qcom,adp-air"), (16777241, 0), (), ()),
+    DtboBoardSpec("MTP 18821 18831 second 55", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (55,)),
+    DtboBoardSpec("MTP 18821 18831 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (15,)),
+    DtboBoardSpec("QRD", ("qcom,sm8150-qrd", "qcom,sm8150", "qcom,qrd"), (11, 0), (), ()),
+    DtboBoardSpec("MTP 19801 T0 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (19801,), (11,)),
+    DtboBoardSpec("SDX50M 2.5k panel MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16843016, 1), (), ()),
+    DtboBoardSpec("SDXPRAIRIE V3 MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 3), (), ()),
+    DtboBoardSpec("ADP-AIR", ("qcom,sa8155p-v2-adp-air", "qcom,sa8155p", "qcom,adp-air"), (16777241, 0), (), ()),
+    DtboBoardSpec("CDP", ("qcom,sm8150-cdp", "qcom,sm8150", "qcom,cdp"), (1, 0), (), ()),
+    DtboBoardSpec("SDX55M MTP 19861 44 45", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (19861,), (44, 45)),
+    DtboBoardSpec("SDX50M MTP 18827 21 22", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18827,), (21, 22)),
+    DtboBoardSpec("SDXPRAIRIE CDP", ("qcom,sm8150-cdp", "qcom,sm8150", "qcom,cdp"), (1, 2), (), ()),
+    DtboBoardSpec("SDXPRAIRIE MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (), ()),
+    DtboBoardSpec("MTP 19801 EVT 12", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (19801,), (12,)),
+    DtboBoardSpec("MTP 18857 14 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18857,), (14, 15)),
+    DtboBoardSpec("MTP 18821 18831 13 54 evt2", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (13, 54)),
+    DtboBoardSpec("SDX50M MTP 18825 31", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18825,), (31,)),
+    DtboBoardSpec("MTP 18821 18831 12", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (12,)),
+    DtboBoardSpec("MTP 18857 12 ", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18857,), (12,)),
+    DtboBoardSpec("MTP 18865 19863 13", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (13,)),
+    DtboBoardSpec("HDK", ("qcom,sm8150-hdk", "qcom,sm8150", "qcom,hdk"), (31, 0), (), ()),
+    DtboBoardSpec("MTP 18865 19863 52", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (52,)),
+    DtboBoardSpec("MTP 18865 19863 12", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (12,)),
+    DtboBoardSpec("SDX50M MTP 18825 24", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18825,), (24,)),
+    DtboBoardSpec("SDX50M MTP 18827 14", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18827,), (14,)),
+    DtboBoardSpec("ADP-ALCOR", ("qcom,sa8155-adp-alcor", "qcom,sa8155", "qcom,adp-alcor"), (33554457, 0), (), ()),
+    DtboBoardSpec("MTP 19801 MP 14 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (19801,), (14, 15)),
+    DtboBoardSpec("ADP-ALCOR", ("qcom,sa8155p-adp-alcor", "qcom,sa8155p", "qcom,adp-alcor"), (33554457, 0), (), ()),
+    DtboBoardSpec("MTP 18865 19863 T0 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (11,)),
+    DtboBoardSpec("ADP-STAR", ("qcom,sa8155-adp-star", "qcom,sa8155", "qcom,adp-star"), (25, 0), (), ()),
+    DtboBoardSpec("MARMOT MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (83951624, 5), (), ()),
+    DtboBoardSpec("SDX55M MTP 18961 41 42", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (19861,), (41, 42)),
+    DtboBoardSpec("SDX50M QRD", ("qcom,sm8150-qrd", "qcom,sm8150", "qcom,qrd"), (11, 1), (), ()),
+    DtboBoardSpec("SDX50M MTP 18827 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18827,), (15,)),
+    DtboBoardSpec("MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (), ()),
+    DtboBoardSpec("SDXPRAIRIE V2 MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 4), (), ()),
+    DtboBoardSpec("SDX50M MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (), ()),
+    DtboBoardSpec("MTP 18821 18831 14 52 53", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (14, 52, 53)),
+    DtboBoardSpec("MTP 18857 13", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18857,), (13,)),
+    DtboBoardSpec("ADP-STAR", ("qcom,sa8155p-adp-star", "qcom,sa8155p", "qcom,adp-star"), (25, 0), (), ()),
+    DtboBoardSpec("SDX55M MTP 19861 53 54", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (19861,), (53, 54)),
+)
+
+
+def align_up(value: int, alignment: int) -> int:
+    return (value + alignment - 1) // alignment * alignment
+
+
+def encode_u32_cells(values: Sequence[int]) -> bytes:
+    return struct.pack(f">{len(values)}I", *values)
+
+
+def decode_u32_cells(raw: bytes | None) -> list[int]:
+    if not raw:
+        return []
+    if len(raw) % 4 != 0:
+        raise ValueError(f"FDT cell property length {len(raw)} is not a multiple of 4")
+    return list(struct.unpack(f">{len(raw) // 4}I", raw))
+
+
+def encode_stringlist(values: Sequence[str]) -> bytes:
+    return b"".join(item.encode("ascii") + b"\0" for item in values)
+
+
+def decode_stringlist(raw: bytes | None) -> list[str]:
+    if not raw:
+        return []
+    return [part.decode("ascii") for part in raw.split(b"\0") if part]
+
+
+def parse_fdt(blob: bytes) -> tuple[dict[str, bytes], set[str]]:
+    if len(blob) < 40:
+        raise ValueError(f"Truncated FDT blob ({len(blob)} bytes)")
+    (
+        magic,
+        totalsize,
+        off_struct,
+        off_strings,
+        _off_rsvmap,
+        _version,
+        _last_comp,
+        _boot_cpuid,
+        size_strings,
+        size_struct,
+    ) = struct.unpack_from(">10I", blob, 0)
+    if magic != FDT_MAGIC:
+        raise ValueError(f"Invalid FDT magic 0x{magic:08x}")
+    if totalsize > len(blob):
+        raise ValueError(f"FDT totalsize {totalsize} exceeds buffer length {len(blob)}")
+    if off_struct + size_struct > totalsize or off_strings + size_strings > totalsize:
+        raise ValueError("FDT section offsets exceed totalsize")
+
+    pos = off_struct
+    end_struct = off_struct + size_struct
+    depth = 0
+    root_props: dict[str, bytes] = {}
+    paths: set[str] = set()
+    stack: list[str] = []
+
+    while pos < end_struct:
+        (token,) = struct.unpack_from(">I", blob, pos)
+        pos += 4
+        if token == FDT_BEGIN_NODE:
+            nul = blob.index(b"\0", pos)
+            node_name = blob[pos:nul].decode("ascii")
+            pos = align_up(nul + 1, 4)
+            stack.append(node_name)
+            path = "/" + "/".join(seg for seg in stack if seg)
+            paths.add(path)
+            depth += 1
+        elif token == FDT_END_NODE:
+            if not stack:
+                raise ValueError("Malformed FDT: unmatched FDT_END_NODE")
+            stack.pop()
+            depth -= 1
+        elif token == FDT_PROP:
+            prop_len, name_off = struct.unpack_from(">II", blob, pos)
+            pos += 8
+            prop_val = blob[pos : pos + prop_len]
+            pos = align_up(pos + prop_len, 4)
+            if depth == 1:
+                str_start = off_strings + name_off
+                str_end = blob.index(b"\0", str_start)
+                prop_name = blob[str_start:str_end].decode("ascii")
+                root_props[prop_name] = prop_val
+        elif token == FDT_NOP:
+            continue
+        elif token == FDT_END:
+            break
+        else:
+            raise ValueError(f"Unknown FDT token 0x{token:08x} at offset {pos - 4}")
+
+    return root_props, paths
+
+
+def build_fdt(root: FdtNode) -> bytes:
+    strings = bytearray()
+    string_offsets: dict[str, int] = {}
+
+    def intern_string(name: str) -> int:
+        offset = string_offsets.get(name)
+        if offset is None:
+            offset = len(strings)
+            string_offsets[name] = offset
+            strings.extend(name.encode("ascii") + b"\0")
+        return offset
+
+    dt_struct = bytearray()
+
+    def emit(node: FdtNode) -> None:
+        dt_struct.extend(struct.pack(">I", FDT_BEGIN_NODE))
+        name_bytes = node.name.encode("ascii") + b"\0"
+        dt_struct.extend(name_bytes)
+        dt_struct.extend(bytes((-len(name_bytes)) % 4))
+
+        for prop_name, prop_val in node.properties:
+            name_off = intern_string(prop_name)
+            dt_struct.extend(struct.pack(">III", FDT_PROP, len(prop_val), name_off))
+            dt_struct.extend(prop_val)
+            dt_struct.extend(bytes((-len(prop_val)) % 4))
+
+        for child in node.children:
+            emit(child)
+
+        dt_struct.extend(struct.pack(">I", FDT_END_NODE))
+
+    emit(root)
+    dt_struct.extend(struct.pack(">I", FDT_END))
+
+    off_rsvmap = 40
+    rsvmap = bytes(16)
+    off_struct = off_rsvmap + len(rsvmap)
+    off_strings = off_struct + len(dt_struct)
+    unpadded_total = off_strings + len(strings)
+    pad_len = (-unpadded_total) % 8
+    totalsize = unpadded_total + pad_len
+
+    header = struct.pack(
+        ">10I",
+        FDT_MAGIC,
+        totalsize,
+        off_struct,
+        off_strings,
+        off_rsvmap,
+        FDT_VERSION,
+        FDT_LAST_COMP_VERSION,
+        0,
+        len(strings),
+        len(dt_struct),
+    )
+    return bytes(header + rsvmap + dt_struct + strings + bytes(pad_len))
+
+
+def verify_arm64_image_pair(image_path: Path, image_gz_path: Path) -> tuple[bytes, bytes, int]:
+    raw_image = image_path.read_bytes()
+    if len(raw_image) < 64:
+        raise ValueError(f"Truncated ARM64 Image ({len(raw_image)} bytes): {image_path}")
+    if raw_image[56:60] != b"ARMd":
+        raise ValueError(f"Invalid ARM64 Image magic {raw_image[56:60]!r}: {image_path}")
+
+    (hdr_image_size,) = struct.unpack_from("<Q", raw_image, 16)
+    if hdr_image_size == 0 or hdr_image_size >= MAX_ARM64_IMAGE_SIZE:
+        raise ValueError(
+            f"ABL hdr.image_size guard tripped: 0x{hdr_image_size:08x} "
+            f"({hdr_image_size} bytes) >= limit 0x{MAX_ARM64_IMAGE_SIZE:08x} "
+            f"({MAX_ARM64_IMAGE_SIZE} bytes)"
+        )
+    if len(raw_image) >= MAX_ARM64_IMAGE_SIZE:
+        raise ValueError(
+            f"Raw Image size 0x{len(raw_image):08x} >= limit 0x{MAX_ARM64_IMAGE_SIZE:08x}"
+        )
+
+    image_gz = image_gz_path.read_bytes()
+    if not image_gz.startswith(b"\x1f\x8b"):
+        raise ValueError(f"Image.gz does not start with gzip magic: {image_gz_path}")
+
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    decompressed = decompressor.decompress(image_gz) + decompressor.flush()
+    if decompressor.unused_data:
+        raise ValueError(
+            f"Refusing Image.gz with {len(decompressor.unused_data)} trailing bytes "
+            f"(possible concatenated Image.gz-dtb): {image_gz_path}"
+        )
+    if decompressed != raw_image:
+        raise ValueError(
+            f"Decompressed Image.gz ({len(decompressed)} bytes) does not match "
+            f"uncompressed Image ({len(raw_image)} bytes)"
+        )
+    return raw_image, image_gz, hdr_image_size
+
+
+def verify_native_guacamole_dtb(dtb_bytes: bytes) -> dict[str, bytes]:
+    root_props, paths = parse_fdt(dtb_bytes)
+    missing_nodes = [node for node in REQUIRED_NATIVE_DTB_NODES if node not in paths]
+    if missing_nodes:
+        raise ValueError(f"Native guacamole DTB missing required nodes: {', '.join(missing_nodes)}")
+
+    compat = decode_stringlist(root_props.get("compatible"))
+    if compat != ["oneplus,guacamole", "qcom,sm8150"]:
+        raise ValueError(f"Unexpected native DTB compatible list: {compat!r}")
+
+    msm_id = decode_u32_cells(root_props.get("qcom,msm-id"))
+    if msm_id[:2] != [339, 0x20000]:
+        raise ValueError(f"Unexpected native DTB qcom,msm-id: {msm_id!r}")
+
+    if "qcom,board-id" not in root_props or "model" not in root_props:
+        raise ValueError("Native guacamole DTB missing model or qcom,board-id")
+
+    return root_props
+
+
+def legacy_boot_id(parts: Sequence[bytes]) -> bytes:
+    sha1 = hashlib.sha1()
+    for part in parts:
+        sha1.update(part)
+        sha1.update(struct.pack("<I", len(part)))
+    return sha1.digest() + bytes(12)
+
+
+def parse_boot_v2(image: bytes) -> BootImageV2:
+    if len(image) < DEFAULT_PAGE_SIZE or image[:8] != BOOT_MAGIC:
+        raise ValueError("Input boot image does not start with ANDROID! magic")
+
+    kernel_sz, _k_addr, ramdisk_sz, _r_addr, second_sz = struct.unpack_from("<5I", image, 8)
+    page_size, hdr_ver = struct.unpack_from("<II", image, 36)
+    if hdr_ver != 2:
+        raise ValueError(f"Expected Boot Header v2, got header_version={hdr_ver}")
+    if page_size != DEFAULT_PAGE_SIZE:
+        raise ValueError(f"Expected page_size={DEFAULT_PAGE_SIZE}, got {page_size}")
+
+    rec_dtbo_sz, _rec_dtbo_off, hdr_sz, dtb_sz, dtb_addr = struct.unpack_from("<IQIIQ", image, 1632)
+    if hdr_sz != BOOT_HEADER_V2_SIZE:
+        raise ValueError(f"Unexpected Boot Header v2 header_size={hdr_sz}")
+    if dtb_sz == 0:
+        raise ValueError("Stock Boot Header v2 image has empty standalone DTB section")
+
+    offset = page_size
+    sections: list[bytes] = []
+    for size in (kernel_sz, ramdisk_sz, second_sz, rec_dtbo_sz, dtb_sz):
+        end = offset + size
+        if end > len(image):
+            raise ValueError(f"Boot image truncated reading section at offset {offset} size {size}")
+        sections.append(image[offset:end])
+        offset += align_up(size, page_size)
+
+    return BootImageV2(
+        header=image[:page_size],
+        page_size=page_size,
+        kernel=sections[0],
+        ramdisk=sections[1],
+        second=sections[2],
+        recovery_dtbo=sections[3],
+        dtb=sections[4],
+        dtb_addr=dtb_addr,
+    )
+
+
+def repack_boot_v2(stock: BootImageV2, image_gz: bytes, ramdisk_gz: bytes, dtb: bytes) -> bytes:
+    page_size = stock.page_size
+    new_parts = (image_gz, ramdisk_gz, stock.second, stock.recovery_dtbo, dtb)
+    header = bytearray(stock.header)
+    struct.pack_into("<I", header, 8, len(new_parts[0]))
+    struct.pack_into("<I", header, 16, len(new_parts[1]))
+    struct.pack_into("<I", header, 24, len(new_parts[2]))
+    struct.pack_into("<I", header, 1632, len(new_parts[3]))
+    if len(new_parts[3]) > 0:
+        rec_off = (
+            page_size
+            + align_up(len(new_parts[0]), page_size)
+            + align_up(len(new_parts[1]), page_size)
+            + align_up(len(new_parts[2]), page_size)
+        )
+        struct.pack_into("<Q", header, 1636, rec_off)
+    else:
+        struct.pack_into("<Q", header, 1636, 0)
+    struct.pack_into("<I", header, 1648, len(new_parts[4]))
+    header[576:608] = legacy_boot_id(new_parts)
+
+    mutable_offsets = (
+        set(range(8, 12))
+        | set(range(16, 20))
+        | set(range(24, 28))
+        | set(range(576, 608))
+        | set(range(1632, 1644))
+        | set(range(1648, 1652))
+    )
+    for idx in range(page_size):
+        if idx not in mutable_offsets and header[idx] != stock.header[idx]:
+            raise AssertionError(f"Unexpected Boot Header v2 mutation at offset {idx}")
+
+    packed = bytearray(header)
+    for part in new_parts:
+        packed.extend(part)
+        packed.extend(bytes((-len(part)) % page_size))
+
+    reparsed = parse_boot_v2(bytes(packed))
+    if reparsed.parts != new_parts:
+        raise AssertionError("Repacked Boot Header v2 failed section round-trip verification")
+    if reparsed.dtb_addr != stock.dtb_addr:
+        raise AssertionError("Repacked Boot Header v2 altered dtb_addr")
+    return bytes(packed)
+
+
+def parse_cpio_newc(stream: bytes) -> tuple[list[CpioEntry], bytes]:
+    entries: list[CpioEntry] = []
+    pos = 0
+    total = len(stream)
+    while pos + CPIO_HEADER_LEN <= total:
+        magic = stream[pos : pos + 6]
+        if magic != CPIO_NEWC_MAGIC:
+            raise ValueError(f"Unsupported CPIO entry magic {magic!r} at offset {pos}")
+        header = stream[pos : pos + CPIO_HEADER_LEN]
+        filesize = int(header[54:62], 16)
+        namesize = int(header[94:102], 16)
+        name_start = pos + CPIO_HEADER_LEN
+        name_end = name_start + namesize
+        if name_end > total:
+            raise ValueError(f"Truncated CPIO filename at offset {pos}")
+        raw_name = stream[name_start : name_end - 1]
+        data_start = align_up(name_end, 4)
+        data_end = data_start + filesize
+        if data_end > total:
+            raise ValueError(f"Truncated CPIO file payload for {raw_name!r}")
+        data = stream[data_start:data_end]
+        pos = align_up(data_end, 4)
+        entries.append(CpioEntry(header=header, name=raw_name, data=data))
+        if raw_name == CPIO_TRAILER_NAME:
+            return entries, stream[pos:]
+    raise ValueError("CPIO archive missing TRAILER!!! record")
+
+
+def serialize_cpio_newc(entries: Sequence[CpioEntry], trailing: bytes) -> bytes:
+    out = bytearray()
+    for entry in entries:
+        header = bytearray(entry.header)
+        header[54:62] = f"{len(entry.data):08x}".encode("ascii")
+        name_with_nul = entry.name + b"\0"
+        header[94:102] = f"{len(name_with_nul):08x}".encode("ascii")
+        out.extend(header)
+        out.extend(name_with_nul)
+        out.extend(bytes((-len(out)) % 4))
+        out.extend(entry.data)
+        out.extend(bytes((-len(out)) % 4))
+    out.extend(trailing)
+    return bytes(out)
+
+
+def make_cpio_regular_entry(name: bytes, data: bytes, ino: int, mode: int = 0o100644) -> CpioEntry:
+    namesize = len(name) + 1
+    header = (
+        f"070701"
+        f"{ino:08x}"
+        f"{mode:08x}"
+        f"{0:08x}"
+        f"{0:08x}"
+        f"{1:08x}"
+        f"{0:08x}"
+        f"{len(data):08x}"
+        f"{0:08x}"
+        f"{0:08x}"
+        f"{0:08x}"
+        f"{0:08x}"
+        f"{namesize:08x}"
+        f"{0:08x}"
+    ).encode("ascii")
+    return CpioEntry(header=header, name=name, data=data)
+
+
+def extract_plat_sepolicy_cil(
+    plat_cil_path: Path | None,
+    system_image: Path | None,
+) -> bytes | None:
+    if plat_cil_path is not None:
+        raw = plat_cil_path.read_bytes()
+        if not raw:
+            raise ValueError(f"Empty plat_sepolicy.cil: {plat_cil_path}")
+        return raw
+    if system_image is not None:
+        proc = subprocess.run(
+            ["debugfs", "-R", "cat system/etc/selinux/plat_sepolicy.cil", str(system_image)],
+            capture_output=True,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            raise RuntimeError(
+                f"Failed to extract system/etc/selinux/plat_sepolicy.cil from {system_image}: "
+                f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+            )
+        return proc.stdout
+    return None
+
+
+def patch_cil_content(raw_bytes: bytes) -> tuple[bytes, bool]:
+    text = raw_bytes.decode("utf-8")
+    changed = False
+
+    def _add_firmware_load_perm(match: re.Match[str]) -> str:
+        nonlocal changed
+        perms = match.group(1).split()
+        if "firmware_load" in perms:
+            return match.group(0)
+        changed = True
+        return f"(class system ({' '.join(perms)} firmware_load ))"
+
+    text = CLASS_SYSTEM_RE.sub(_add_firmware_load_perm, text, count=1)
+
+    existing_lines = {line.strip() for line in text.splitlines()}
+    missing = [rule for rule in SELINUX_FIRMWARE_LOAD_RULES if rule not in existing_lines]
+    if missing:
+        suffix = "\n".join(missing) + "\n"
+        if text and not text.endswith("\n"):
+            text = text + "\n"
+        text = text + suffix
+        changed = True
+
+    if not changed:
+        return raw_bytes, False
+    return text.encode("utf-8"), True
+
+
+def patch_ramdisk_sepolicy(
+    ramdisk_gz: bytes,
+    seed_plat_cil: bytes | None = None,
+) -> RamdiskPatchResult:
+    if not ramdisk_gz.startswith(b"\x1f\x8b"):
+        raise ValueError("Stock ramdisk is not gzip-compressed")
+
+    cpio_stream = gzip.decompress(ramdisk_gz)
+    entries, trailing = parse_cpio_newc(cpio_stream)
+
+    entry_paths = {entry.normalized_path for entry in entries}
+    has_force_debuggable = "force_debuggable" in entry_paths
+    has_adb_debug_prop = bool({"adb_debug.prop", "debug_ramdisk/adb_debug.prop"} & entry_paths)
+
+    cil_indices = [
+        idx
+        for idx, entry in enumerate(entries)
+        if entry.normalized_path in SELINUX_CIL_TARGETS and len(entry.data) > 0
+    ]
+    updated_entries = list(entries)
+    changed_paths: list[str] = []
+    allowed_created: set[str] = set()
+
+    if not cil_indices:
+        if seed_plat_cil is None:
+            return RamdiskPatchResult(
+                ramdisk_gz=ramdisk_gz,
+                status=RamdiskPatchStatus.PRESERVED_USER_RAMDISK,
+                patched_paths=(),
+                has_force_debuggable=has_force_debuggable,
+                has_adb_debug_prop=has_adb_debug_prop,
+            )
+        patched_cil, _ = patch_cil_content(seed_plat_cil)
+        trailer_idx = len(updated_entries) - 1
+        if updated_entries[trailer_idx].name != CPIO_TRAILER_NAME:
+            raise AssertionError("CPIO trailer record is not at end of archive")
+        next_ino = max((int(e.header[6:14], 16) for e in updated_entries), default=1) + 1
+        new_items: list[CpioEntry] = [
+            make_cpio_regular_entry(b"userdebug_plat_sepolicy.cil", patched_cil, next_ino)
+        ]
+        allowed_created.add("userdebug_plat_sepolicy.cil")
+        changed_paths.append("userdebug_plat_sepolicy.cil")
+        if not has_force_debuggable:
+            new_items.append(make_cpio_regular_entry(b"force_debuggable", b"", next_ino + 1))
+            allowed_created.add("force_debuggable")
+            has_force_debuggable = True
+        updated_entries[trailer_idx:trailer_idx] = new_items
+    else:
+        for idx in cil_indices:
+            entry = entries[idx]
+            new_data, changed = patch_cil_content(entry.data)
+            if changed:
+                updated_entries[idx] = CpioEntry(header=entry.header, name=entry.name, data=new_data)
+                changed_paths.append(entry.normalized_path)
+
+        if not changed_paths:
+            return RamdiskPatchResult(
+                ramdisk_gz=ramdisk_gz,
+                status=RamdiskPatchStatus.ALREADY_PATCHED,
+                patched_paths=tuple(entries[idx].normalized_path for idx in cil_indices),
+                has_force_debuggable=has_force_debuggable,
+                has_adb_debug_prop=has_adb_debug_prop,
+            )
+
+    new_paths = {entry.normalized_path for entry in updated_entries}
+    created_paths = new_paths - entry_paths
+    if created_paths & FORBIDDEN_CREATED_PATHS or (created_paths - allowed_created):
+        raise AssertionError(f"Ramdisk patch unexpectedly created entries: {sorted(created_paths)}")
+
+    repacked_cpio = serialize_cpio_newc(updated_entries, trailing)
+    repacked_gz = gzip.compress(repacked_cpio, compresslevel=9, mtime=0)
+
+    # Round-trip check every patched CIL entry.
+    checked_entries, _ = parse_cpio_newc(gzip.decompress(repacked_gz))
+    checked_map = {entry.normalized_path: entry.data for entry in checked_entries}
+    for path in changed_paths:
+        text = checked_map[path].decode("utf-8")
+        lines = {line.strip() for line in text.splitlines()}
+        class_match = CLASS_SYSTEM_RE.search(text)
+        if class_match is not None and "firmware_load" not in class_match.group(1).split():
+            raise AssertionError(f"Missing firmware_load in class system after patching {path}")
+        for rule in SELINUX_FIRMWARE_LOAD_RULES:
+            if rule not in lines:
+                raise AssertionError(f"Missing SELinux rule {rule!r} after patching {path}")
+
+    return RamdiskPatchResult(
+        ramdisk_gz=repacked_gz,
+        status=RamdiskPatchStatus.PATCHED_CIL,
+        patched_paths=tuple(changed_paths),
+        has_force_debuggable=has_force_debuggable,
+        has_adb_debug_prop=has_adb_debug_prop,
+    )
+
+
+def parse_dtbo_table(raw: bytes) -> tuple[tuple[int, ...], list[DtboEntryRecord]]:
+    if len(raw) < DTBO_HEADER_SIZE:
+        raise ValueError(f"Truncated DTBO image ({len(raw)} bytes)")
+    header = struct.unpack_from(">8I", raw, 0)
+    magic, total_size, hdr_size, entry_size, count, table_off, _page_size, _version = header
+    if magic != DTBO_TABLE_MAGIC:
+        raise ValueError(f"Invalid DTBO table magic 0x{magic:08x}")
+    if hdr_size != DTBO_HEADER_SIZE or entry_size != DTBO_ENTRY_SIZE or table_off != DTBO_HEADER_SIZE:
+        raise ValueError(f"Unexpected DTBO header layout: {header}")
+    if total_size > len(raw):
+        raise ValueError(f"DTBO total_size {total_size} exceeds file length {len(raw)}")
+
+    records: list[DtboEntryRecord] = []
+    for index in range(count):
+        off = table_off + index * entry_size
+        size, start, id_, rev, c0, c1, c2, c3 = struct.unpack_from(">8I", raw, off)
+        if start + size > total_size:
+            raise ValueError(f"DTBO entry {index} exceeds table bounds")
+        payload = raw[start : start + size]
+        root_props, _ = parse_fdt(payload)
+        records.append(
+            DtboEntryRecord(
+                index=index,
+                entry_meta=(id_, rev, c0, c1, c2, c3),
+                root_props=root_props,
+                payload=payload,
+            )
+        )
+    return header, records
+
+
+def default_dtbo_records() -> tuple[tuple[int, ...], list[DtboEntryRecord]]:
+    header = (
+        DTBO_TABLE_MAGIC,
+        0,
+        DTBO_HEADER_SIZE,
+        DTBO_ENTRY_SIZE,
+        len(STOCK_SM8150_DTBO_ENTRIES),
+        DTBO_HEADER_SIZE,
+        DEFAULT_PAGE_SIZE,
+        0,
+    )
+    records: list[DtboEntryRecord] = []
+    for index, spec in enumerate(STOCK_SM8150_DTBO_ENTRIES):
+        root_props: dict[str, bytes] = {
+            "model": spec.model.encode("ascii") + b"\0",
+            "compatible": encode_stringlist(spec.compatible),
+            "qcom,board-id": encode_u32_cells(spec.board_id),
+        }
+        if spec.project_id:
+            root_props["oem,project-id"] = encode_u32_cells(spec.project_id)
+        if spec.hw_id:
+            root_props["oem,hw-id"] = encode_u32_cells(spec.hw_id)
+        records.append(
+            DtboEntryRecord(
+                index=index,
+                entry_meta=spec.entry_meta,
+                root_props=root_props,
+                payload=b"",
+            )
+        )
+    return header, records
+
+
+def build_identity_overlay(
+    entry_root_props: dict[str, bytes],
+    native_props: dict[str, bytes],
+) -> bytes:
+    root_items = tuple(
+        (key, entry_root_props[key])
+        for key in SELECTOR_PROPS
+        if key in entry_root_props
+    )
+    overlay_items: list[tuple[str, bytes]] = [
+        ("model", native_props["model"]),
+        ("compatible", native_props["compatible"]),
+    ]
+    for key in OVERLAY_PASSTHROUGH_PROPS:
+        if key in entry_root_props:
+            overlay_items.append((key, entry_root_props[key]))
+
+    overlay_tree = FdtNode(
+        name="",
+        properties=root_items,
+        children=(
+            FdtNode(name="__fixups__", properties=()),
+            FdtNode(
+                name="fragment@0",
+                properties=(("target-path", b"/\0"),),
+                children=(FdtNode(name="__overlay__", properties=tuple(overlay_items)),),
+            ),
+        ),
+    )
+    blob = build_fdt(overlay_tree)
+    parsed_props, _ = parse_fdt(blob)
+    for key in SELECTOR_PROPS:
+        if parsed_props.get(key) != entry_root_props.get(key):
+            raise AssertionError(f"Identity overlay altered root selector property {key!r}")
+    return blob
+
+
+def pack_dtbo_table(
+    header: tuple[int, ...],
+    records: Sequence[DtboEntryRecord],
+    overlays: Sequence[bytes],
+) -> bytes:
+    if len(records) != len(overlays):
+        raise ValueError("DTBO metadata and overlay count mismatch")
+    page_size = header[6]
+    packed = bytearray(header[2] + header[3] * len(overlays))
+    for idx, (record, blob) in enumerate(zip(records, overlays)):
+        entry_off = header[5] + idx * header[3]
+        struct.pack_into(">8I", packed, entry_off, len(blob), len(packed), *record.entry_meta)
+        packed.extend(blob)
+    total_size = len(packed)
+    struct.pack_into(
+        ">8I",
+        packed,
+        0,
+        header[0],
+        total_size,
+        header[2],
+        header[3],
+        len(overlays),
+        header[5],
+        page_size,
+        header[7],
+    )
+    packed.extend(bytes((-len(packed)) % page_size))
+    return bytes(packed)
+
+
+def is_guacamole_entry(root_props: dict[str, bytes]) -> bool:
+    projects = set(decode_u32_cells(root_props.get("oem,project-id")))
+    return bool(projects & GUACAMOLE_PROJECT_IDS)
+
+
+def oos11_get_board_dtb(
+    entries_props: Sequence[dict[str, bytes]],
+    project: int,
+    pcb: int,
+    major: int,
+    minor: int,
+    ddr: int,
+) -> tuple[tuple[int, int, int], int] | None:
+    """OxygenOS 11 ABL GetBoardDtb board-matching model for SM8150 MTP <8, 0>."""
+    best: tuple[tuple[int, int, int], int] | None = None
+    for index, props in enumerate(entries_props):
+        if decode_u32_cells(props.get("qcom,msm-id")) or decode_u32_cells(props.get("qcom,pmic-id")):
+            continue
+        board_id = decode_u32_cells(props.get("qcom,board-id"))
+        if len(board_id) < 2:
+            continue
+        variant, subtype = board_id[0], board_id[1]
+        subtype = subtype or (variant >> 24)
+        if (variant & 0xFF) != 8 or (subtype & 0xFF) != 0:
+            continue
+
+        score = (1 << 30) | (1 << 28)
+        if (subtype & 0x700) == (ddr << 8):
+            score |= 1 << 29
+        dt_major = (variant >> 16) & 0xFF
+        dt_minor = (variant >> 8) & 0xFF
+        if dt_major <= major:
+            score |= 1 << (14 if dt_major == major else 13)
+        if dt_minor <= minor:
+            score |= 1 << (12 if dt_minor == minor else 11)
+        if project in decode_u32_cells(props.get("oem,project-id")):
+            score |= 1 << 2
+        if pcb in decode_u32_cells(props.get("oem,hw-id")):
+            score |= 1 << 1
+
+        rank = (score, dt_major, dt_minor)
+        if best is None or rank > best[0]:
+            best = (rank, index)
+    return best
+
+
+def verify_guacamole_board_selection(
+    candidate_records: Sequence[DtboEntryRecord],
+    stock_records: Sequence[DtboEntryRecord] | None,
+) -> tuple[list[int], int]:
+    guac_indices = [rec.index for rec in candidate_records if is_guacamole_entry(rec.root_props)]
+    if len(guac_indices) < 7:
+        raise ValueError(f"Expected >= 7 Guacamole DTBO entries, found {len(guac_indices)}")
+
+    board_pairs = sorted(
+        {
+            (project, pcb)
+            for idx in guac_indices
+            for project in decode_u32_cells(candidate_records[idx].root_props.get("oem,project-id"))
+            for pcb in decode_u32_cells(candidate_records[idx].root_props.get("oem,hw-id"))
+        }
+    )
+    cand_props = [rec.root_props for rec in candidate_records]
+    stock_props = [rec.root_props for rec in stock_records] if stock_records is not None else None
+
+    checks = 0
+    for project, pcb in board_pairs:
+        for major in (0, 1, 255):
+            for minor in (0, 1, 255):
+                for ddr in range(8):
+                    matched = oos11_get_board_dtb(cand_props, project, pcb, major, minor, ddr)
+                    if matched is None or (matched[0][0] & 6) != 6 or matched[1] not in guac_indices:
+                        raise AssertionError(
+                            f"Board selection failed for project={project} pcb={pcb}: {matched}"
+                        )
+                    if stock_props is not None:
+                        stock_matched = oos11_get_board_dtb(stock_props, project, pcb, major, minor, ddr)
+                        if matched != stock_matched:
+                            raise AssertionError(
+                                f"Board selection drift for project={project} pcb={pcb}: "
+                                f"{matched} != {stock_matched}"
+                            )
+                    checks += 1
+    return guac_indices, checks
+
+
+def verify_ufdt_overlays(
+    ufdt_apply: Path,
+    dtb_path: Path,
+    native_props: dict[str, bytes],
+    records: Sequence[DtboEntryRecord],
+    overlays: Sequence[bytes],
+    guac_indices: Iterable[int],
+) -> tuple[int, int]:
+    guac_set = set(guac_indices)
+    guac_ok = 0
+    total_ok = 0
+    with tempfile.TemporaryDirectory(prefix="neptune-ufdt-") as tmp:
+        tmp_dir = Path(tmp)
+        for rec, overlay in zip(records, overlays):
+            ov_path = tmp_dir / f"overlay-{rec.index:02d}.dtbo"
+            merged_path = tmp_dir / f"merged-{rec.index:02d}.dtb"
+            ov_path.write_bytes(overlay)
+            proc = subprocess.run(
+                [str(ufdt_apply), str(dtb_path), str(ov_path), str(merged_path)],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"clo-ufdt-apply failed on DTBO entry {rec.index}: "
+                    f"{proc.stderr.strip() or proc.stdout.strip()}"
+                )
+            merged_props, merged_paths = parse_fdt(merged_path.read_bytes())
+            if merged_props.get("compatible") != native_props["compatible"]:
+                raise AssertionError(f"Merged DTB {rec.index} corrupted root compatible")
+            if merged_props.get("model") != native_props["model"]:
+                raise AssertionError(f"Merged DTB {rec.index} corrupted root model")
+            for key in OVERLAY_PASSTHROUGH_PROPS:
+                if key in rec.root_props and merged_props.get(key) != rec.root_props[key]:
+                    raise AssertionError(f"Merged DTB {rec.index} mismatch for {key}")
+            for node in REQUIRED_NATIVE_DTB_NODES:
+                if node != "/__symbols__" and node not in merged_paths:
+                    raise AssertionError(f"Merged DTB {rec.index} lost node {node}")
+            total_ok += 1
+            if rec.index in guac_set:
+                guac_ok += 1
+    return total_ok, guac_ok
+
+
+def add_and_verify_avb_footer(
+    avbtool: Path,
+    image_path: Path,
+    partition_name: str,
+    partition_size: int,
+) -> str:
+    raw_size = image_path.stat().st_size
+    if raw_size >= partition_size:
+        raise ValueError(
+            f"{partition_name} payload ({raw_size} bytes) does not fit "
+            f"partition_size ({partition_size} bytes)"
+        )
+
+    add_cmd = [
+        sys.executable,
+        str(avbtool),
+        "add_hash_footer",
+        "--image",
+        str(image_path),
+        "--partition_name",
+        partition_name,
+        "--partition_size",
+        str(partition_size),
+        "--hash_algorithm",
+        "sha256",
+    ]
+    subprocess.run(add_cmd, check=True)
+
+    final_size = image_path.stat().st_size
+    if final_size != partition_size:
+        raise AssertionError(
+            f"{partition_name} AVB image size {final_size} != expected {partition_size}"
+        )
+
+    with image_path.open("rb") as fh:
+        fh.seek(-64, 2)
+        footer_magic = fh.read(4)
+    if footer_magic != b"AVBf":
+        raise AssertionError(f"{partition_name} missing trailing AVBf footer magic: {footer_magic!r}")
+
+    info_proc = subprocess.run(
+        [sys.executable, str(avbtool), "info_image", "--image", str(image_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    info = info_proc.stdout
+    if f"Partition Name:        {partition_name}" not in info:
+        raise AssertionError(f"avbtool info_image missing partition {partition_name} descriptor")
+    if "Hash Algorithm:        sha256" not in info:
+        raise AssertionError(f"avbtool info_image missing sha256 descriptor for {partition_name}")
+    return info
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Build verified Boot Header v2 boot.img and 58-entry identity dtbo.img for guacamole."
+    )
+    parser.add_argument("--stock-boot", type=Path, help="Input stock Boot Header v2 boot.img")
+    parser.add_argument(
+        "--stock-dtbo",
+        type=Path,
+        help="Optional input stock dtbo.img (uses built-in 58-entry SM8150 table if omitted)",
+    )
+    parser.add_argument("--image", type=Path, help="Uncompressed ARM64 kernel Image")
+    parser.add_argument("--image-gz", type=Path, help="Gzip-compressed ARM64 kernel Image.gz")
+    parser.add_argument("--dtb", type=Path, required=True, help="Standalone sm8150-oneplus-guacamole.dtb")
+    parser.add_argument("--out-dir", type=Path, required=True, help="Output directory")
+    parser.add_argument("--ufdt-apply", type=Path, help="Optional clo-ufdt-apply binary for overlay checks")
+    parser.add_argument("--avbtool", type=Path, help="Optional avbtool.py for AVB v2 hash footers")
+    parser.add_argument(
+        "--plat-sepolicy-cil",
+        type=Path,
+        help="Optional plat_sepolicy.cil to seed /userdebug_plat_sepolicy.cil on user ramdisks",
+    )
+    parser.add_argument(
+        "--system-image",
+        type=Path,
+        help="Optional ext4 system.img to extract plat_sepolicy.cil for firmware_load policy",
+    )
+    parser.add_argument(
+        "--boot-partition-size",
+        type=int,
+        default=DEFAULT_BOOT_PARTITION_SIZE,
+        help=f"Boot partition size in bytes (default: {DEFAULT_BOOT_PARTITION_SIZE})",
+    )
+    parser.add_argument(
+        "--dtbo-partition-size",
+        type=int,
+        default=DEFAULT_DTBO_PARTITION_SIZE,
+        help=f"DTBO partition size in bytes (default: {DEFAULT_DTBO_PARTITION_SIZE})",
+    )
+    parser.add_argument(
+        "--dtbo-only",
+        action="store_true",
+        help="Generate and verify only the 58-entry identity dtbo.img",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+
+    if not args.dtbo_only:
+        missing = [
+            flag
+            for flag, val in (
+                ("--stock-boot", args.stock_boot),
+                ("--image", args.image),
+                ("--image-gz", args.image_gz),
+            )
+            if val is None
+        ]
+        if missing:
+            raise SystemExit(f"error: missing required arguments: {', '.join(missing)}")
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    dtb_bytes = args.dtb.read_bytes()
+    native_props = verify_native_guacamole_dtb(dtb_bytes)
+    print(f"Native DTB verified: {args.dtb} ({len(dtb_bytes)} bytes, /__symbols__ present)")
+
+    stock_dtbo_records: list[DtboEntryRecord] | None = None
+    if args.stock_dtbo is not None:
+        dtbo_header, dtbo_records = parse_dtbo_table(args.stock_dtbo.read_bytes())
+        stock_dtbo_records = dtbo_records
+        print(f"Loaded stock DTBO table: {args.stock_dtbo} ({len(dtbo_records)} entries)")
+    else:
+        dtbo_header, dtbo_records = default_dtbo_records()
+        print(f"Using built-in SM8150 DTBO selector table ({len(dtbo_records)} entries)")
+
+    if len(dtbo_records) != EXPECTED_DTBO_COUNT:
+        raise ValueError(
+            f"Expected {EXPECTED_DTBO_COUNT} DTBO entries, found {len(dtbo_records)}"
+        )
+
+    identity_overlays = [
+        build_identity_overlay(record.root_props, native_props)
+        for record in dtbo_records
+    ]
+    dtbo_raw = pack_dtbo_table(dtbo_header, dtbo_records, identity_overlays)
+
+    reparsed_header, reparsed_records = parse_dtbo_table(dtbo_raw)
+    if reparsed_header[4] != EXPECTED_DTBO_COUNT:
+        raise AssertionError("Reparsed DTBO table count mismatch")
+    for orig, cand in zip(dtbo_records, reparsed_records):
+        if orig.entry_meta != cand.entry_meta:
+            raise AssertionError(f"DTBO entry {orig.index} metadata mismatch")
+        for key in SELECTOR_PROPS:
+            if orig.root_props.get(key) != cand.root_props.get(key):
+                raise AssertionError(f"DTBO entry {orig.index} selector {key!r} mismatch")
+
+    guac_indices, selection_checks = verify_guacamole_board_selection(
+        reparsed_records,
+        stock_dtbo_records,
+    )
+    print(
+        f"Identity DTBO verified: {len(reparsed_records)} entries "
+        f"(Guacamole indices {guac_indices}), "
+        f"{selection_checks} OOS11 GetBoardDtb checks passed, "
+        f"payload={len(dtbo_raw)} bytes"
+    )
+
+    if args.ufdt_apply is not None:
+        total_ok, guac_ok = verify_ufdt_overlays(
+            args.ufdt_apply,
+            args.dtb,
+            native_props,
+            reparsed_records,
+            identity_overlays,
+            guac_indices,
+        )
+        print(
+            f"UFDT overlay merge verified via {args.ufdt_apply}: "
+            f"{total_ok}/{EXPECTED_DTBO_COUNT} total overlays merged "
+            f"({guac_ok}/{len(guac_indices)} Guacamole board/project entries)"
+        )
+
+    dtbo_out = args.out_dir / "dtbo.img"
+    dtbo_out.write_bytes(dtbo_raw)
+
+    boot_out: Path | None = None
+    if not args.dtbo_only:
+        raw_image, image_gz, hdr_image_size = verify_arm64_image_pair(args.image, args.image_gz)
+        print(
+            f"ARM64 Image guard OK: raw={len(raw_image)} bytes, "
+            f"hdr.image_size=0x{hdr_image_size:08x} ({hdr_image_size} bytes) "
+            f"< 0x{MAX_ARM64_IMAGE_SIZE:08x} ({MAX_ARM64_IMAGE_SIZE} bytes), "
+            f"Image.gz={len(image_gz)} bytes (standalone, no appended DTB)"
+        )
+
+        stock_boot = parse_boot_v2(args.stock_boot.read_bytes())
+        seed_plat_cil = extract_plat_sepolicy_cil(args.plat_sepolicy_cil, args.system_image)
+        ramdisk_res = patch_ramdisk_sepolicy(stock_boot.ramdisk, seed_plat_cil=seed_plat_cil)
+        print(
+            f"Ramdisk SELinux check: status={ramdisk_res.status.value}, "
+            f"patched_paths={list(ramdisk_res.patched_paths)}, "
+            f"force_debuggable={ramdisk_res.has_force_debuggable}, "
+            f"adb_debug_prop={ramdisk_res.has_adb_debug_prop}, "
+            f"ramdisk={len(ramdisk_res.ramdisk_gz)} bytes"
+        )
+
+        ramdisk_padded = align_up(len(ramdisk_res.ramdisk_gz), stock_boot.page_size)
+        efi_required = (
+            OOS11_KERNEL_LOAD_OFFSET
+            + max(len(raw_image), hdr_image_size)
+            + ramdisk_padded
+            + 2 * stock_boot.page_size
+            + OOS11_DTB_MARGIN
+        )
+        if efi_required > OOS11_EFI_RESERVATION_LIMIT:
+            raise ValueError(
+                f"EFI fallback memory reservation 0x{efi_required:08x} exceeds "
+                f"OOS11 limit 0x{OOS11_EFI_RESERVATION_LIMIT:08x}"
+            )
+        print(
+            f"OOS11 EFI memory budget OK: required=0x{efi_required:08x} "
+            f"({efi_required} bytes) <= 0x{OOS11_EFI_RESERVATION_LIMIT:08x}"
+        )
+
+        boot_raw = repack_boot_v2(stock_boot, image_gz, ramdisk_res.ramdisk_gz, dtb_bytes)
+        boot_out = args.out_dir / "boot.img"
+        boot_out.write_bytes(boot_raw)
+        print(
+            f"Boot Header v2 repacked: {boot_out} ({len(boot_raw)} bytes unsigned, "
+            f"dtb_addr=0x{stock_boot.dtb_addr:08x}, page_size={stock_boot.page_size})"
+        )
+
+    if args.avbtool is not None:
+        if boot_out is not None:
+            boot_info = add_and_verify_avb_footer(
+                args.avbtool,
+                boot_out,
+                "boot",
+                args.boot_partition_size,
+            )
+            print(
+                f"AVB boot.img verified: size={boot_out.stat().st_size} bytes, "
+                f"SHA256={hashlib.sha256(boot_out.read_bytes()).hexdigest()}"
+            )
+            for line in boot_info.splitlines():
+                if any(k in line for k in ("Image size:", "Original image size:", "Partition Name:", "Hash Algorithm:", "Digest:")):
+                    print(f"  {line.strip()}")
+
+        dtbo_info = add_and_verify_avb_footer(
+            args.avbtool,
+            dtbo_out,
+            "dtbo",
+            args.dtbo_partition_size,
+        )
+        print(
+            f"AVB dtbo.img verified: size={dtbo_out.stat().st_size} bytes, "
+            f"SHA256={hashlib.sha256(dtbo_out.read_bytes()).hexdigest()}"
+        )
+        for line in dtbo_info.splitlines():
+            if any(k in line for k in ("Image size:", "Original image size:", "Partition Name:", "Hash Algorithm:", "Digest:")):
+                print(f"  {line.strip()}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

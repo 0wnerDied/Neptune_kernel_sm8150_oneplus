@@ -193,3 +193,8 @@ sphinx_*/
 
 # bc language scripts (not LLVM bitcode)
 !kernel/time/timeconst.bc
+
+# Local build and packaging outputs
+/dist/
+/kernelzip/
+/out/
