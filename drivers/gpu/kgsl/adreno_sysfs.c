@@ -5,12 +5,6 @@
  */
 
 #include <linux/sysfs.h>
-#include <linux/version.h>
-#if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
-#include <linux/firmware/qcom/qcom_scm.h>
-#else
-#include <linux/qcom_scm.h>
-#endif
 
 #include "adreno.h"
 #include "adreno_sysfs.h"
@@ -138,7 +132,6 @@ static u32 _rt_pwrlevel_hint_show(struct adreno_device *adreno_dev)
 
 /* Tuning values can be set to 0/1/2/3 */
 #define DCVS_TUNING_MAX 3
-#define DCVS_TUNING_EN_BIT BIT(5)
 
 /*
  * GPU DCVS Tuning allows for small adjustments to the DCVS
@@ -155,30 +148,19 @@ static u32 _rt_pwrlevel_hint_show(struct adreno_device *adreno_dev)
 /* Numbusy is the backoff from mingap to transition power level more quickly. */
 #define DCVS_TUNING_NUMBUSY 2
 
-#if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
-static inline int qcom_scm_kgsl_dcvs_tuning(u32 mingap, u32 penalty, u32 numbusy)
-{
-	return -EINVAL;
-}
-
-static int __dcvs_tuning_scm_entry(struct adreno_device *adreno_dev,
+static int __dcvs_tuning_entry(struct adreno_device *adreno_dev,
 		u32 param, u32 val)
 {
-	int ret;
-	u32 mingap = 0, penalty = 0, numbusy = 0;
 	u32 *save;
 
 	switch (param) {
 	case DCVS_TUNING_MINGAP:
-		mingap = DCVS_TUNING_EN_BIT | FIELD_PREP(GENMASK(4, 0), val);
 		save = &adreno_dev->dcvs_tuning_mingap_lvl;
 		break;
 	case DCVS_TUNING_PENALTY:
-		penalty = DCVS_TUNING_EN_BIT | FIELD_PREP(GENMASK(4, 0), val);
 		save = &adreno_dev->dcvs_tuning_penalty_lvl;
 		break;
 	case DCVS_TUNING_NUMBUSY:
-		numbusy = DCVS_TUNING_EN_BIT | FIELD_PREP(GENMASK(4, 0), val);
 		save = &adreno_dev->dcvs_tuning_numbusy_lvl;
 		break;
 	default:
@@ -188,24 +170,15 @@ static int __dcvs_tuning_scm_entry(struct adreno_device *adreno_dev,
 	if (!mutex_trylock(&adreno_dev->dcvs_tuning_mutex))
 		return -EDEADLK;
 
-	ret = qcom_scm_kgsl_dcvs_tuning(mingap, penalty, numbusy);
-	if (ret == 0) {
-		*save = val;
-		trace_adreno_dcvs_tuning(param,
-				adreno_dev->dcvs_tuning_mingap_lvl,
-				adreno_dev->dcvs_tuning_penalty_lvl,
-				adreno_dev->dcvs_tuning_numbusy_lvl);
-	}
+	*save = val;
+	trace_adreno_dcvs_tuning(param,
+			adreno_dev->dcvs_tuning_mingap_lvl,
+			adreno_dev->dcvs_tuning_penalty_lvl,
+			adreno_dev->dcvs_tuning_numbusy_lvl);
 	mutex_unlock(&adreno_dev->dcvs_tuning_mutex);
 
-	return ret;
+	return 0;
 }
-#else
-static int __dcvs_tuning_scm_entry(struct adreno_device *adreno_dev, u32 param, u32 val)
-{
-	return -EOPNOTSUPP;
-}
-#endif
 
 static int _dcvs_tuning_mingap_store(struct adreno_device *adreno_dev,
 		unsigned int val)
@@ -218,7 +191,7 @@ static int _dcvs_tuning_mingap_store(struct adreno_device *adreno_dev,
 	if (val > DCVS_TUNING_MAX)
 		return -EINVAL;
 
-	return __dcvs_tuning_scm_entry(adreno_dev, DCVS_TUNING_MINGAP, val);
+	return __dcvs_tuning_entry(adreno_dev, DCVS_TUNING_MINGAP, val);
 }
 
 static u32 _dcvs_tuning_mingap_show(struct adreno_device *adreno_dev)
@@ -242,7 +215,7 @@ static int _dcvs_tuning_penalty_store(struct adreno_device *adreno_dev,
 	if (val > DCVS_TUNING_MAX)
 		return -EINVAL;
 
-	return __dcvs_tuning_scm_entry(adreno_dev, DCVS_TUNING_PENALTY, val);
+	return __dcvs_tuning_entry(adreno_dev, DCVS_TUNING_PENALTY, val);
 }
 
 static u32 _dcvs_tuning_penalty_show(struct adreno_device *adreno_dev)
@@ -266,7 +239,7 @@ static int _dcvs_tuning_numbusy_store(struct adreno_device *adreno_dev,
 	if (val > DCVS_TUNING_MAX)
 		return -EINVAL;
 
-	return __dcvs_tuning_scm_entry(adreno_dev, DCVS_TUNING_NUMBUSY, val);
+	return __dcvs_tuning_entry(adreno_dev, DCVS_TUNING_NUMBUSY, val);
 }
 
 static u32 _dcvs_tuning_numbusy_show(struct adreno_device *adreno_dev)
