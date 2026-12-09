@@ -1274,6 +1274,7 @@ static struct i2c_driver imx481_driver = {
 		.name = "imx481",
 		.of_match_table = imx481_of_match,
 		.pm = pm_ptr(&imx481_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = imx481_probe,
 	.remove = imx481_remove,

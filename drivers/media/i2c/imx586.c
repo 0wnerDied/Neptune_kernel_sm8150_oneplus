@@ -274,7 +274,6 @@ struct imx586 {
 	struct gpio_desc *vana_enable;
 	struct gpio_desc *vana2_enable;
 	struct gpio_desc *power_enable;
-	const struct firmware *firmware;
 	const struct camx_sensor_mode *mode;
 	struct v4l2_mbus_config_mipi_csi2 bus;
 	struct v4l2_subdev sd;
@@ -317,36 +316,15 @@ static int imx586_validate_firmware(const struct firmware *fw)
 		-EKEYREJECTED : 0;
 }
 
-static void imx586_release_firmware(void *data)
+static int imx586_get_firmware(struct imx586 *sensor, const struct firmware **fw)
 {
-	struct imx586 *sensor = data;
-
-	release_firmware(sensor->firmware);
-	sensor->firmware = NULL;
-#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
-	release_firmware(sensor->seamless_firmware);
-	sensor->seamless_firmware = NULL;
-#endif
-}
-
-static int imx586_load_firmware(struct imx586 *sensor)
-{
-	const struct firmware *fw;
 	int ret;
 
-	ret = request_firmware_direct(&fw, IMX586_FIRMWARE, sensor->dev);
+	ret = request_firmware_direct(fw, IMX586_FIRMWARE, sensor->dev);
 	if (ret)
 		return ret;
 
-	ret = imx586_validate_firmware(fw);
-	if (ret) {
-		release_firmware(fw);
-		return ret;
-	}
-
-	sensor->firmware = fw;
-	return devm_add_action_or_reset(sensor->dev, imx586_release_firmware,
-					sensor);
+	return imx586_validate_firmware(*fw);
 }
 
 static const struct camx_sensor_mode *imx586_active_mode(struct imx586 *sensor)
@@ -522,6 +500,9 @@ void imx586_camx_release(struct v4l2_subdev *sd)
 	WRITE_ONCE(sensor->camx_retimed, false);
 	sensor->camx_hdr_stats = false;
 	sensor->camx_needs_mode = false;
+	release_firmware(sensor->seamless_firmware);
+	sensor->seamless_firmware = NULL;
+	sensor->seamless_error = 0;
 	camx_sensor_set_pad_mode(v4l2_subdev_get_locked_active_state(sd), sensor->mode,
 				 IMX586_RAW_CODE);
 	pm_runtime_put_sync_suspend(sd->dev);
@@ -567,14 +548,13 @@ int imx586_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 	}
 	if (config == CAMX_SENSOR_CONFIG_MODE && sensor->camx_state < CAMX_SENSOR_INITIALIZED)
 		return -EINVAL;
-	if (!sensor->firmware) {
-		ret = imx586_load_firmware(sensor);
+	if (config == CAMX_SENSOR_CONFIG_INIT) {
+		ret = imx586_get_firmware(sensor, &fw);
 		if (ret)
 			return ret;
-	}
-	if (config == CAMX_SENSOR_CONFIG_INIT)
-		return camx_sensor_configure_bytes(sensor->regmap, sensor->firmware, IMX586_INIT_BYTES,
+		return camx_sensor_configure_bytes(sensor->regmap, fw, IMX586_INIT_BYTES,
 						  config, digest, &sensor->camx_state);
+	}
 
 	mode = camx_sensor_match_mode(imx586_modes, ARRAY_SIZE(imx586_modes), digest);
 	if (!mode)
@@ -587,7 +567,10 @@ int imx586_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 		data = fw->data + mode->offset;
 		size = mode->size;
 	} else {
-		data = sensor->firmware->data + IMX586_INIT_BYTES;
+		ret = imx586_get_firmware(sensor, &fw);
+		if (ret)
+			return ret;
+		data = fw->data + IMX586_INIT_BYTES;
 		size = IMX586_MODE_BYTES;
 	}
 
@@ -1018,6 +1001,7 @@ static int imx586_enable_streams(struct v4l2_subdev *sd,
 	struct imx586 *sensor = to_imx586(sd);
 	const struct camx_sensor_mode *mode = sensor->mode;
 	const struct firmware *fw __free(firmware) = NULL;
+	const struct firmware *mode_fw __free(firmware) = NULL;
 	int ret;
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
@@ -1025,14 +1009,12 @@ static int imx586_enable_streams(struct v4l2_subdev *sd,
 		return -EBUSY;
 #endif
 
-	if (!sensor->firmware) {
-		ret = imx586_load_firmware(sensor);
-		if (ret)
-			return ret;
-	}
+	ret = imx586_get_firmware(sensor, &fw);
+	if (ret)
+		return ret;
 
 	if (mode->size) {
-		ret = camx_sensor_request_mode(sensor->dev, IMX586_MODE_FIRMWARE, mode, &fw);
+		ret = camx_sensor_request_mode(sensor->dev, IMX586_MODE_FIRMWARE, mode, &mode_fw);
 		if (ret)
 			return ret;
 	}
@@ -1041,10 +1023,10 @@ static int imx586_enable_streams(struct v4l2_subdev *sd,
 	if (ret)
 		return ret;
 
-	ret = camx_sensor_write_byte_settings(sensor->regmap, sensor->firmware->data,
-					     fw ? IMX586_INIT_BYTES : sensor->firmware->size);
-	if (!ret && fw)
-		ret = camx_sensor_write_byte_settings(sensor->regmap, fw->data + mode->offset,
+	ret = camx_sensor_write_byte_settings(sensor->regmap, fw->data,
+					     mode_fw ? IMX586_INIT_BYTES : fw->size);
+	if (!ret && mode_fw)
+		ret = camx_sensor_write_byte_settings(sensor->regmap, mode_fw->data + mode->offset,
 						     mode->size);
 	if (!ret)
 		ret = imx586_update_timing(sensor, mode->height + sensor->vblank->val);
@@ -1492,6 +1474,10 @@ static void imx586_remove(struct i2c_client *client)
 		nvmem_unregister(sensor->otp);
 	if (sensor->streaming)
 		imx586_disable_streams(sd, NULL, 0, BIT_ULL(0));
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	release_firmware(sensor->seamless_firmware);
+	sensor->seamless_firmware = NULL;
+#endif
 	pm_runtime_disable(sensor->dev);
 	v4l2_subdev_cleanup(sd);
 	media_entity_cleanup(&sd->entity);
@@ -1513,6 +1499,7 @@ static struct i2c_driver imx586_driver = {
 		.name = "imx586",
 		.of_match_table = imx586_of_match,
 		.pm = pm_ptr(&imx586_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = imx586_probe,
 	.remove = imx586_remove,

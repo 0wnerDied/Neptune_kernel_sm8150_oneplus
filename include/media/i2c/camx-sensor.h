@@ -8,6 +8,7 @@
 #include <linux/firmware.h>
 #include <linux/math.h>
 #include <linux/math64.h>
+#include <linux/regmap.h>
 #include <linux/string.h>
 #include <linux/time64.h>
 #include <linux/unaligned.h>
@@ -148,16 +149,39 @@ static inline int camx_sensor_write_exposure(struct regmap *regmap,
 	if (layout != CAMX_EXPOSURE_S5K3M5)
 		cci_write(regmap, CCI_REG8(0x3100), exposure->shift, &ret);
 	cci_write(regmap, CCI_REG16(0x0340), exposure->frame, &ret);
-	cci_write(regmap, CCI_REG16(0x0202), exposure->lines, &ret);
-	cci_write(regmap, CCI_REG16(0x0204), exposure->analogue, &ret);
-	cci_write(regmap, CCI_REG16(0x020e), exposure->digital, &ret);
-	if (layout == CAMX_EXPOSURE_S5K3M5) {
-		/* The Samsung part uses a separate digital gain for each color. */
-		for (u16 reg = 0x0210; reg <= 0x0214; reg += 2)
-			cci_write(regmap, CCI_REG16(reg), exposure->digital, &ret);
+	if (!ret) {
+		u8 exp_gain[4];
+
+		put_unaligned_be16(exposure->lines, exp_gain);
+		put_unaligned_be16(exposure->analogue, exp_gain + 2);
+		ret = regmap_bulk_write(regmap, 0x0202, exp_gain, sizeof(exp_gain));
 	}
-	for (unsigned int i = 0; i < exposure->num_hdr; i++)
-		cci_write(regmap, CCI_REG16(hdr_regs[i]), exposure->hdr[i], &ret);
+	if (!ret) {
+		if (layout == CAMX_EXPOSURE_S5K3M5) {
+			/* The Samsung part uses a separate digital gain for each color. */
+			u8 dgain[8];
+
+			for (unsigned int i = 0; i < sizeof(dgain); i += 2)
+				put_unaligned_be16(exposure->digital, dgain + i);
+			ret = regmap_bulk_write(regmap, 0x020e, dgain, sizeof(dgain));
+		} else {
+			cci_write(regmap, CCI_REG16(0x020e), exposure->digital, &ret);
+		}
+	}
+	for (unsigned int i = 0; i < exposure->num_hdr && !ret; ) {
+		u8 hdr_buf[6];
+		u16 start = hdr_regs[i];
+		unsigned int len = 0;
+
+		do {
+			put_unaligned_be16(exposure->hdr[i], hdr_buf + len);
+			len += 2;
+			i++;
+		} while (i < exposure->num_hdr && len < sizeof(hdr_buf) &&
+			 hdr_regs[i] == start + len);
+
+		ret = regmap_bulk_write(regmap, start, hdr_buf, len);
+	}
 	release = cci_write(regmap, CCI_REG8(0x0104), 0, NULL);
 	return ret ?: release;
 }
@@ -277,15 +301,35 @@ static inline void camx_sensor_set_pad_mode(struct v4l2_subdev_state *state,
 static inline int camx_sensor_write_byte_settings(struct regmap *regmap, const u8 *data,
 						  size_t size)
 {
-	int ret = 0;
+	u8 buf[128];
+	size_t i = 0;
 
 	if (size % CAMX_SENSOR_FW_BYTE_WRITE_SIZE)
 		return -EINVAL;
 
-	for (size_t i = 0; i < size && !ret; i += CAMX_SENSOR_FW_BYTE_WRITE_SIZE)
-		cci_write(regmap, CCI_REG8(get_unaligned_be16(data + i)), data[i + 2], &ret);
+	while (i < size) {
+		u16 start = get_unaligned_be16(data + i);
+		size_t len = 1;
+		int ret;
 
-	return ret;
+		buf[0] = data[i + 2];
+		i += CAMX_SENSOR_FW_BYTE_WRITE_SIZE;
+
+		while (i < size && len < sizeof(buf)) {
+			u16 next = get_unaligned_be16(data + i);
+
+			if ((u32)next != (u32)start + len)
+				break;
+			buf[len++] = data[i + 2];
+			i += CAMX_SENSOR_FW_BYTE_WRITE_SIZE;
+		}
+
+		ret = regmap_bulk_write(regmap, start, buf, len);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
 }
 
 static inline bool camx_sensor_byte_settings_match(const u8 *data, size_t size,

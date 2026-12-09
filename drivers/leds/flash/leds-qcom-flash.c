@@ -196,6 +196,7 @@ static const struct reg_field mvflash_4ch_regs[REG_MAX_COUNT] = {
 };
 
 struct qcom_flash_data {
+	struct regmap		*regmap;
 	struct v4l2_flash	**v4l2_flash;
 	struct power_supply	*battery;
 	const struct qcom_flash_pair *pair;
@@ -203,6 +204,8 @@ struct qcom_flash_data {
 	struct mutex		lock;
 	enum hw_type		hw_type;
 	u32			total_ua;
+	u32			therm_thrsh_reg;
+	u8			therm_thrsh[3];
 	u8			leds_count;
 	u8			max_channels;
 	u8			chan_en_bits;
@@ -248,37 +251,47 @@ static int set_flash_module_en(struct qcom_flash_led *led, bool en)
 static int qcom_flash_thermal_limit(struct qcom_flash_data *flash_data, u32 *limit_ua)
 {
 	bool three_chan = flash_data->hw_type == QCOM_MVFLASH_3CH;
-	u32 thrsh[3], min_thrsh, sts;
-	int count = three_chan ? 3 : 2;
+	u32 sts;
 	int i, rc, restore;
 
 	/* Sample the thermal status at the lowest supported thresholds. */
-	for (i = 0; i < count; i++) {
-		rc = regmap_field_read(flash_data->r_fields[REG_THERM_THRSH1 + i], &thrsh[i]);
-		if (rc)
-			return rc;
-	}
+	if (three_chan) {
+		u8 min_thrsh[3];
 
-	for (i = 0; i < count; i++) {
-		if (three_chan)
-			min_thrsh = OTST_3CH_MIN_VAL;
-		else if (i == 0 && flash_data->revision == FLASH_4CH_REVISION_V0P1)
-			min_thrsh = OTST1_4CH_V0P1_MIN_VAL;
-		else
-			min_thrsh = 0;
+		for (i = 0; i < ARRAY_SIZE(min_thrsh); i++)
+			min_thrsh[i] = (flash_data->therm_thrsh[i] & ~GENMASK(2, 0)) |
+				       OTST_3CH_MIN_VAL;
 
-		rc = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH1 + i], min_thrsh);
-		if (rc)
-			break;
-	}
+		rc = regmap_bulk_write(flash_data->regmap, flash_data->therm_thrsh_reg,
+				       min_thrsh, sizeof(min_thrsh));
+		if (!rc)
+			rc = regmap_field_read(flash_data->r_fields[REG_STATUS2], &sts);
 
-	if (!rc)
-		rc = regmap_field_read(flash_data->r_fields[REG_STATUS2], &sts);
-
-	for (i = 0; i < count; i++) {
-		restore = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH1 + i], thrsh[i]);
+		restore = regmap_bulk_write(flash_data->regmap, flash_data->therm_thrsh_reg,
+					    flash_data->therm_thrsh,
+					    sizeof(flash_data->therm_thrsh));
 		if (!rc)
 			rc = restore;
+	} else {
+		for (i = 0; i < 2; i++) {
+			u32 min_thrsh = (i == 0 && flash_data->revision == FLASH_4CH_REVISION_V0P1) ?
+					OTST1_4CH_V0P1_MIN_VAL : 0;
+
+			rc = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH1 + i],
+						min_thrsh);
+			if (rc)
+				break;
+		}
+
+		if (!rc)
+			rc = regmap_field_read(flash_data->r_fields[REG_STATUS2], &sts);
+
+		for (i = 0; i < 2; i++) {
+			restore = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH1 + i],
+						     flash_data->therm_thrsh[i]);
+			if (!rc)
+				rc = restore;
+		}
 	}
 	if (rc)
 		return rc;
@@ -376,6 +389,10 @@ static int qcom_flash_disable(struct qcom_flash_led *led)
 {
 	struct qcom_flash_data *flash_data = led->flash_data;
 	int rc;
+
+	if (!led->enabled && !led->current_in_use_ua &&
+	    !(flash_data->chan_en_bits & led->chan_mask))
+		return 0;
 
 	rc = regmap_field_update_bits(flash_data->r_fields[REG_CHAN_EN], led->chan_mask, 0);
 	if (rc)
@@ -1064,7 +1081,8 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 	struct qcom_flash_led *led;
 	struct device *dev = &pdev->dev;
 	struct regmap *regmap;
-	struct reg_field *regs;
+	struct reg_field regs[REG_MAX_COUNT];
+	const struct reg_field *reg_template;
 	int count, i, rc;
 	u32 val, reg_base;
 
@@ -1077,6 +1095,7 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 		dev_err(dev, "Failed to get parent regmap\n");
 		return -EINVAL;
 	}
+	flash_data->regmap = regmap;
 
 	rc = fwnode_property_read_u32(dev->fwnode, "reg", &reg_base);
 	if (rc < 0) {
@@ -1115,24 +1134,15 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 	if (val == FLASH_SUBTYPE_3CH_PM8150_VAL) {
 		flash_data->hw_type = QCOM_MVFLASH_3CH;
 		flash_data->max_channels = 3;
-		regs = devm_kmemdup(dev, mvflash_3ch_regs, sizeof(mvflash_3ch_regs),
-				    GFP_KERNEL);
-		if (!regs)
-			return -ENOMEM;
+		reg_template = mvflash_3ch_regs;
 	} else if (val == FLASH_SUBTYPE_3CH_PMI8998_VAL) {
 		flash_data->hw_type = QCOM_MVFLASH_3CH;
 		flash_data->max_channels = 3;
-		regs = devm_kmemdup(dev, mvflash_3ch_pmi8998_regs,
-				    sizeof(mvflash_3ch_pmi8998_regs), GFP_KERNEL);
-		if (!regs)
-			return -ENOMEM;
+		reg_template = mvflash_3ch_pmi8998_regs;
 	} else if (val == FLASH_SUBTYPE_4CH_VAL) {
 		flash_data->hw_type = QCOM_MVFLASH_4CH;
 		flash_data->max_channels = 4;
-		regs = devm_kmemdup(dev, mvflash_4ch_regs, sizeof(mvflash_4ch_regs),
-				    GFP_KERNEL);
-		if (!regs)
-			return -ENOMEM;
+		reg_template = mvflash_4ch_regs;
 
 		rc = regmap_read(regmap, reg_base + FLASH_REVISION_REG, &val);
 		if (rc < 0) {
@@ -1146,6 +1156,7 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
+	memcpy(regs, reg_template, sizeof(regs));
 	for (i = 0; i < REG_MAX_COUNT; i++)
 		regs[i].reg += reg_base;
 
@@ -1154,7 +1165,6 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 		dev_err(dev, "Failed to allocate regmap field, rc=%d\n", rc);
 		return rc;
 	}
-	devm_kfree(dev, regs); /* devm_regmap_field_bulk_alloc() makes copies */
 
 	if (flash_data->battery) {
 		rc = regmap_field_write(flash_data->r_fields[REG_CHAN_EN], 0);
@@ -1166,6 +1176,21 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 		rc = pm8150l_flash_init(regmap, reg_base);
 		if (rc)
 			return dev_err_probe(dev, rc, "Cannot set PM8150L flash protections\n");
+	}
+
+	if (flash_data->hw_type == QCOM_MVFLASH_3CH) {
+		flash_data->therm_thrsh_reg = regs[REG_THERM_THRSH1].reg;
+		rc = regmap_bulk_read(regmap, flash_data->therm_thrsh_reg,
+				      flash_data->therm_thrsh, sizeof(flash_data->therm_thrsh));
+		if (rc < 0)
+			return dev_err_probe(dev, rc, "Failed to read thermal thresholds\n");
+	} else {
+		for (i = 0; i < 2; i++) {
+			rc = regmap_field_read(flash_data->r_fields[REG_THERM_THRSH1 + i], &val);
+			if (rc < 0)
+				return dev_err_probe(dev, rc, "Failed to read thermal threshold\n");
+			flash_data->therm_thrsh[i] = val;
+		}
 	}
 
 	platform_set_drvdata(pdev, flash_data);
@@ -1227,6 +1252,7 @@ static struct platform_driver qcom_flash_led_driver = {
 	.driver = {
 		.name = "leds-qcom-flash",
 		.of_match_table = qcom_flash_led_match_table,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = qcom_flash_led_probe,
 	.remove = qcom_flash_led_remove,
