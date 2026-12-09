@@ -115,13 +115,8 @@
 #include "vl53l1_wait.h"
 #include "vl53l1_zone_presets.h"
 #include "vl53l1_api_preset_modes.h"
-#include "vl53l1_silicon_core.h"
 #include "vl53l1_api_core.h"
 #include "vl53l1_tuning_parm_defaults.h"
-
-#ifdef VL53L1_LOG_ENABLE
-#include "vl53l1_api_debug.h"
-#endif
 
 #define LOG_FUNCTION_START(fmt, ...) \
 	_LOG_FUNCTION_START(VL53L1_TRACE_MODULE_CORE, fmt, ##__VA_ARGS__)
