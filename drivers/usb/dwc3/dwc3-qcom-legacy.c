@@ -18,6 +18,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/phy/phy.h>
+#include <linux/sysfs.h>
 #include <linux/usb/of.h>
 #include <linux/reset.h>
 #include <linux/iopoll.h>
@@ -706,6 +707,30 @@ static const struct of_dev_auxdata guacamole_dwc3_auxdata[] = {
 	{},
 };
 
+static void dwc3_qcom_remove_ssusb_link(void *data)
+{
+	struct device *dev = data;
+
+	sysfs_remove_link(&dev->parent->kobj, "a600000.ssusb");
+}
+
+static int dwc3_qcom_create_ssusb_link(struct dwc3_qcom *qcom)
+{
+	struct device *dev = qcom->dev;
+	int ret;
+
+	if (!of_machine_is_compatible("oneplus,guacamole") || !dev->parent ||
+	    strcmp(dev_name(&qcom->dwc3->dev), "a600000.dwc3") ||
+	    !strcmp(dev_name(dev), "a600000.ssusb"))
+		return 0;
+
+	ret = sysfs_create_link(&dev->parent->kobj, &dev->kobj, "a600000.ssusb");
+	if (ret)
+		return ret;
+
+	return devm_add_action_or_reset(dev, dwc3_qcom_remove_ssusb_link, dev);
+}
+
 static int dwc3_qcom_of_register_core(struct platform_device *pdev)
 {
 	struct dwc3_qcom	*qcom = platform_get_drvdata(pdev);
@@ -810,6 +835,12 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	if (ret) {
 		dev_err(dev, "failed to register DWC3 Core, err=%d\n", ret);
 		goto clk_disable;
+	}
+
+	ret = dwc3_qcom_create_ssusb_link(qcom);
+	if (ret) {
+		dev_err(dev, "failed to create legacy ssusb symlink, err=%d\n", ret);
+		goto depopulate;
 	}
 
 	ret = dwc3_qcom_interconnect_init(qcom);
