@@ -29,6 +29,7 @@
 #include <linux/sched/mm.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 #include <linux/wait.h>
@@ -61,9 +62,9 @@ static bool qseecom_whitelist;
 
 /* Serialize complete firmware calls and protect listeners and apps. */
 static DEFINE_MUTEX(qseecom_transport_lock);
+static DEFINE_SPINLOCK(qseecom_listeners_lock);
 static LIST_HEAD(qseecom_listeners);
 static LIST_HEAD(qseecom_apps);
-static DECLARE_WAIT_QUEUE_HEAD(qseecom_listener_wait);
 static struct dma_buf *qseecom_stalled_buffer;
 static void *qseecom_stalled_image;
 static bool qseecom_stalled_teardown;
@@ -83,8 +84,10 @@ struct qseecom_buffer {
 	struct dma_buf *dmabuf;
 	struct dma_buf_attachment *attachment;
 	struct sg_table *sgt;
+	struct iosys_map vmap;
 	unsigned long user_base;
 	u32 size;
+	bool vmapped;
 };
 
 struct qseecom_modfd_buffer {
@@ -118,6 +121,7 @@ struct qseecom_listener {
 	struct qseecom_buffer buffer;
 	struct qseecom_buffer reply_buffers[QSEECOM_MAX_ION_FD];
 	struct mutex lock; /* Protects the listener request state. */
+	wait_queue_head_t wait;
 	struct delayed_work deregister;
 	enum qseecom_listener_state state;
 	unsigned int retries;
@@ -143,15 +147,34 @@ static bool qseecom_transport_ready(void)
 	       !qseecom_stalled_teardown;
 }
 
+static int qseecom_buffer_vmap(struct qseecom_buffer *buffer)
+{
+	int ret;
+
+	if (buffer->vmapped)
+		return 0;
+
+	ret = dma_buf_vmap_unlocked(buffer->dmabuf, &buffer->vmap);
+	if (!ret)
+		buffer->vmapped = true;
+	return ret;
+}
+
 static void qseecom_put_buffer(struct qseecom_buffer *buffer)
 {
 	if (!buffer->dmabuf)
 		return;
 
+	if (buffer->vmapped) {
+		dma_buf_vunmap_unlocked(buffer->dmabuf, &buffer->vmap);
+		buffer->vmapped = false;
+	}
 	if (buffer->attachment) {
 		dma_buf_unmap_attachment_unlocked(buffer->attachment, buffer->sgt,
 						  DMA_BIDIRECTIONAL);
 		dma_buf_detach(buffer->dmabuf, buffer->attachment);
+		buffer->attachment = NULL;
+		buffer->sgt = NULL;
 	}
 	dma_buf_put(buffer->dmabuf);
 	buffer->dmabuf = NULL;
@@ -357,19 +380,31 @@ static int qseecom_get_buffer(struct mm_struct *mm, int fd,
 
 static int qseecom_bind_buffer(struct qseecom_session *session, void __user *arg)
 {
+	struct qseecom_buffer buffer = {};
 	struct qseecom_set_mem req;
+	int ret;
 
 	if (!session->app_id || session->buffer.dmabuf)
 		return -EINVAL;
 	if (copy_from_user(&req, arg, sizeof(req)))
 		return -EFAULT;
-
-	guard(mutex)(&qseecom_transport_lock);
-	if (!qseecom_transport_ready())
+	if (!READ_ONCE(qseecom_active))
 		return -ESHUTDOWN;
 
-	return qseecom_get_buffer(session->mm, req.ifd_data_fd, req.virt_sb_base,
-				  req.sb_len, &session->buffer);
+	ret = qseecom_get_buffer(session->mm, req.ifd_data_fd, req.virt_sb_base,
+				 req.sb_len, &buffer);
+	if (ret)
+		return ret;
+
+	scoped_guard(mutex, &qseecom_transport_lock) {
+		if (qseecom_transport_ready()) {
+			session->buffer = buffer;
+			return 0;
+		}
+	}
+
+	qseecom_put_buffer(&buffer);
+	return -ESHUTDOWN;
 }
 
 static struct qseecom_listener *qseecom_find_listener(u32 id)
@@ -432,7 +467,8 @@ static void qseecom_deregister_listener(struct work_struct *work)
 
 	ret = qcom_scm_qseecom_legacy_deregister(listener->id);
 	if (!ret) {
-		list_del(&listener->node);
+		scoped_guard(spinlock, &qseecom_listeners_lock)
+			list_del(&listener->node);
 		kref_put(&listener->refcount, qseecom_free_listener);
 		return;
 	}
@@ -476,6 +512,7 @@ static int qseecom_register_listener(struct qseecom_session *session, void __use
 	listener->id = req.listener_id;
 	kref_init(&listener->refcount);
 	mutex_init(&listener->lock);
+	init_waitqueue_head(&listener->wait);
 	INIT_DELAYED_WORK(&listener->deregister, qseecom_deregister_listener);
 	ret = qseecom_get_buffer(session->mm, req.ifd_data_fd, req.virt_sb_base,
 				 req.sb_size, &listener->buffer);
@@ -495,7 +532,8 @@ static int qseecom_register_listener(struct qseecom_session *session, void __use
 		goto put_listener;
 
 	kref_get(&listener->refcount);
-	list_add_tail(&listener->node, &qseecom_listeners);
+	scoped_guard(spinlock, &qseecom_listeners_lock)
+		list_add_tail(&listener->node, &qseecom_listeners);
 	session->listener = listener;
 	return 0;
 
@@ -513,7 +551,7 @@ static int qseecom_close_listener(struct qseecom_session *session)
 
 	scoped_guard(mutex, &listener->lock)
 		WRITE_ONCE(listener->state, QSEECOM_LISTENER_CLOSED);
-	wake_up_all(&qseecom_listener_wait);
+	wake_up_all(&listener->wait);
 
 	/* The registry holds the buffer until secure deregistration completes. */
 	mod_delayed_work(system_wq, &listener->deregister, 0);
@@ -536,9 +574,9 @@ static int qseecom_dispatch_listener(u32 id)
 			return -ESHUTDOWN;
 		WRITE_ONCE(listener->state, QSEECOM_LISTENER_READY);
 	}
-	wake_up_all(&qseecom_listener_wait);
+	wake_up_all(&listener->wait);
 
-	ret = wait_event_killable(qseecom_listener_wait,
+	ret = wait_event_killable(listener->wait,
 				  !READ_ONCE(qseecom_active) ||
 				  READ_ONCE(listener->state) == QSEECOM_LISTENER_REPLIED ||
 				  READ_ONCE(listener->state) == QSEECOM_LISTENER_CLOSED);
@@ -550,7 +588,7 @@ static int qseecom_dispatch_listener(u32 id)
 	}
 
 	WRITE_ONCE(listener->state, QSEECOM_LISTENER_CLOSED);
-	wake_up_all(&qseecom_listener_wait);
+	wake_up_all(&listener->wait);
 	return ret ? -EINTR : -ESHUTDOWN;
 }
 
@@ -956,7 +994,7 @@ static int qseecom_receive_request(struct qseecom_session *session)
 	}
 
 	for (;;) {
-		ret = wait_event_interruptible(qseecom_listener_wait,
+		ret = wait_event_interruptible(listener->wait,
 					       !READ_ONCE(qseecom_active) ||
 					       qseecom_listener_ready(listener));
 		if (ret)
@@ -990,7 +1028,7 @@ static int qseecom_reply_listener(struct qseecom_session *session)
 
 	dma_wmb();
 	WRITE_ONCE(listener->state, QSEECOM_LISTENER_REPLIED);
-	wake_up_all(&qseecom_listener_wait);
+	wake_up_all(&listener->wait);
 	return 0;
 }
 
@@ -1236,7 +1274,6 @@ static int qseecom_send_modfd_cmd(struct qseecom_session *session,
 	struct qseecom_modfd_call *call;
 	struct qseecom_send_modfd_cmd req;
 	struct qseecom_send_cmd cmd;
-	struct iosys_map shared;
 	unsigned int i;
 	bool pending;
 	int ret;
@@ -1267,20 +1304,21 @@ static int qseecom_send_modfd_cmd(struct qseecom_session *session,
 	if (!call)
 		return -ENOMEM;
 
-	ret = dma_buf_vmap_unlocked(buffer->dmabuf, &shared);
+	ret = qseecom_buffer_vmap(buffer);
 	if (ret)
 		goto release_call;
 
 	/* Stage the command privately so its physical fixups stay immutable. */
-	iosys_map_memcpy_from(call->data, &shared, cmd_offset, req.cmd_req_len);
-	iosys_map_memcpy_from(call->data + req.cmd_req_len, &shared, rsp_offset, req.resp_len);
+	iosys_map_memcpy_from(call->data, &buffer->vmap, cmd_offset, req.cmd_req_len);
+	iosys_map_memcpy_from(call->data + req.cmd_req_len, &buffer->vmap,
+			      rsp_offset, req.resp_len);
 	for (i = 0; i < QSEECOM_MAX_ION_FD; i++) {
 		ret = qseecom_patch_modfd_entry(&req.ifd_data[i], req.cmd_req_len,
 						call->data, &call->buffers[i],
 						&call->sg_info[i], call->buffers,
 						i, is_64bit);
 		if (ret)
-			goto unmap_shared;
+			goto put_buffers;
 	}
 
 	ret = qcom_scm_qseecom_legacy_send(session->app_id, call->dma, req.cmd_req_len,
@@ -1292,24 +1330,23 @@ static int qseecom_send_modfd_cmd(struct qseecom_session *session,
 		if (call == qseecom_modfd_cache)
 			qseecom_modfd_cache = NULL;
 		qseecom_stalled_modfd = call;
-		dma_buf_vunmap_unlocked(buffer->dmabuf, &shared);
 		dev_err(qseecom_dev, "unfinished app %u modfd command: %pe\n",
 			session->app_id, ERR_PTR(ret));
 		return ret;
 	}
 	if (ret)
-		goto unmap_shared;
+		goto put_buffers;
 
 	for (i = 0; i < QSEECOM_MAX_ION_FD; i++) {
 		struct qseecom_modfd_buffer *modfd = &call->buffers[i];
 
 		memset(call->data + modfd->offset, 0, modfd->size);
 	}
-	iosys_map_memcpy_to(&shared, rsp_offset, call->data + req.cmd_req_len, req.resp_len);
-	iosys_map_memcpy_to(&shared, cmd_offset, call->data, req.cmd_req_len);
+	iosys_map_memcpy_to(&buffer->vmap, rsp_offset,
+			    call->data + req.cmd_req_len, req.resp_len);
+	iosys_map_memcpy_to(&buffer->vmap, cmd_offset, call->data, req.cmd_req_len);
 
-unmap_shared:
-	dma_buf_vunmap_unlocked(buffer->dmabuf, &shared);
+put_buffers:
 	for (i = 0; i < QSEECOM_MAX_ION_FD; i++)
 		qseecom_put_buffer(&call->buffers[i].buffer);
 release_call:
@@ -1323,7 +1360,6 @@ static int qseecom_reply_modfd_listener(struct qseecom_session *session,
 	struct qseecom_listener *listener = session->listener;
 	struct qseecom_send_modfd_listener_resp req;
 	struct qseecom_modfd_buffer modfds[QSEECOM_MAX_ION_FD] = {};
-	struct iosys_map shared;
 	unsigned long resp_offset;
 	unsigned int i;
 	int ret;
@@ -1348,27 +1384,23 @@ static int qseecom_reply_modfd_listener(struct qseecom_session *session,
 	if (listener->state != QSEECOM_LISTENER_RECEIVED)
 		return -EINVAL;
 
-	ret = dma_buf_vmap_unlocked(listener->buffer.dmabuf, &shared);
+	ret = qseecom_buffer_vmap(&listener->buffer);
 	if (ret)
 		return ret;
-	if (shared.is_iomem) {
-		dma_buf_vunmap_unlocked(listener->buffer.dmabuf, &shared);
+	if (listener->buffer.vmap.is_iomem)
 		return -EINVAL;
-	}
 
 	for (i = 0; i < QSEECOM_MAX_ION_FD; i++) {
 		ret = qseecom_patch_modfd_entry(&req.ifd_data[i], req.resp_len,
-						(u8 *)shared.vaddr + resp_offset,
+						(u8 *)listener->buffer.vmap.vaddr + resp_offset,
 						&modfds[i], NULL, modfds, i,
 						is_64bit);
 		if (ret) {
-			dma_buf_vunmap_unlocked(listener->buffer.dmabuf, &shared);
 			for (i = 0; i < QSEECOM_MAX_ION_FD; i++)
 				qseecom_put_buffer(&modfds[i].buffer);
 			return ret;
 		}
 	}
-	dma_buf_vunmap_unlocked(listener->buffer.dmabuf, &shared);
 
 	qseecom_put_listener_reply_buffers(listener);
 	for (i = 0; i < QSEECOM_MAX_ION_FD; i++)
@@ -1376,7 +1408,7 @@ static int qseecom_reply_modfd_listener(struct qseecom_session *session,
 
 	dma_wmb();
 	WRITE_ONCE(listener->state, QSEECOM_LISTENER_REPLIED);
-	wake_up_all(&qseecom_listener_wait);
+	wake_up_all(&listener->wait);
 	return 0;
 }
 
@@ -1540,8 +1572,13 @@ static int qseecom_legacy_probe(struct platform_device *pdev)
 
 static void qseecom_legacy_remove(struct platform_device *pdev)
 {
+	struct qseecom_listener *listener;
+
 	WRITE_ONCE(qseecom_active, false);
-	wake_up_all(&qseecom_listener_wait);
+	scoped_guard(spinlock, &qseecom_listeners_lock) {
+		list_for_each_entry(listener, &qseecom_listeners, node)
+			wake_up_all(&listener->wait);
+	}
 	misc_deregister(&qseecom_misc);
 
 	/*
