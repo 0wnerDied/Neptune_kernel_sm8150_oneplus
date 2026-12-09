@@ -28,6 +28,7 @@
 #include "binder_trace.h"
 
 static struct list_lru binder_freelist;
+static struct kmem_cache *binder_buffer_cache __ro_after_init;
 
 static DEFINE_MUTEX(binder_alloc_mmap_lock);
 
@@ -511,6 +512,13 @@ static bool debug_low_async_space_locked(struct binder_alloc *alloc)
 	return false;
 }
 
+static struct binder_buffer *binder_buffer_alloc(void)
+{
+	if (likely(binder_buffer_cache))
+		return kmem_cache_zalloc(binder_buffer_cache, GFP_KERNEL);
+	return kzalloc_obj(struct binder_buffer);
+}
+
 /* Callers preallocate @new_buffer, it is freed by this function if unused */
 static struct binder_buffer *binder_alloc_new_buf_locked(
 				struct binder_alloc *alloc,
@@ -672,7 +680,7 @@ struct binder_buffer *binder_alloc_new_buf(struct binder_alloc *alloc,
 	}
 
 	/* Preallocate the next buffer */
-	next = kzalloc_obj(*next);
+	next = binder_buffer_alloc();
 	if (!next)
 		return ERR_PTR(-ENOMEM);
 
@@ -924,7 +932,7 @@ int binder_alloc_mmap_handler(struct binder_alloc *alloc,
 		goto err_alloc_pages_failed;
 	}
 
-	buffer = kzalloc_obj(*buffer);
+	buffer = binder_buffer_alloc();
 	if (!buffer) {
 		ret = -ENOMEM;
 		failure_string = "alloc buffer struct";
@@ -1270,6 +1278,7 @@ int binder_alloc_shrinker_init(void)
 	binder_shrinker->count_objects = binder_shrink_count;
 	binder_shrinker->scan_objects = binder_shrink_scan;
 
+	binder_buffer_cache = KMEM_CACHE(binder_buffer, 0);
 	shrinker_register(binder_shrinker);
 
 	return 0;
@@ -1277,6 +1286,8 @@ int binder_alloc_shrinker_init(void)
 
 void binder_alloc_shrinker_exit(void)
 {
+	kmem_cache_destroy(binder_buffer_cache);
+	binder_buffer_cache = NULL;
 	shrinker_free(binder_shrinker);
 	list_lru_destroy(&binder_freelist);
 }
