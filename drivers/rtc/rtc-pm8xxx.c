@@ -7,6 +7,7 @@
  */
 #include <linux/efi.h>
 #include <linux/of.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/module.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/init.h>
@@ -24,9 +25,18 @@
 /* RTC_CTRL register bit fields */
 #define PM8xxx_RTC_ENABLE		BIT(7)
 #define PM8xxx_RTC_ALARM_CLEAR		BIT(0)
-#define PM8xxx_RTC_ALARM_ENABLE		BIT(7)
 
 #define NUM_8_BIT_RTC_REGS		0x4
+
+static bool poweron_alarm;
+#ifdef MODULE
+module_param(poweron_alarm, bool, 0644);
+#else
+/* OnePlus SM8150 Android init uses the original built-in driver name. */
+__module_param_call("qpnp_rtc.", poweron_alarm, &param_ops_bool,
+		    &poweron_alarm, 0644, -1, 0);
+#endif
+MODULE_PARM_DESC(poweron_alarm, "Keep OnePlus SM8150 RTC alarms armed at shutdown");
 
 /**
  * struct pm8xxx_rtc_regs - describe RTC registers per PMIC versions
@@ -437,7 +447,7 @@ static int pm8xxx_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alarm)
 	if (rc)
 		return rc;
 
-	alarm->enabled = !!(ctrl_reg & PM8xxx_RTC_ALARM_ENABLE);
+	alarm->enabled = !!(ctrl_reg & regs->alarm_en);
 
 	dev_dbg(dev, "read alarm: %ptRd %ptRt\n", &alarm->time, &alarm->time);
 
@@ -487,20 +497,20 @@ static irqreturn_t pm8xxx_alarm_trigger(int irq, void *dev_id)
 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
 	int rc;
 
-	rtc_update_irq(rtc_dd->rtc, 1, RTC_IRQF | RTC_AF);
-
-	/* Disable alarm */
+	/* Complete the old alarm before irqwork can arm its successor. */
 	rc = regmap_update_bits(rtc_dd->regmap, regs->alarm_ctrl,
 				regs->alarm_en, 0);
 	if (rc)
-		return IRQ_NONE;
+		dev_err_ratelimited(rtc_dd->rtc->dev.parent,
+				    "Failed to disable RTC alarm: %d\n", rc);
 
-	/* Clear alarm status */
-	rc = regmap_update_bits(rtc_dd->regmap, regs->alarm_ctrl2,
-				PM8xxx_RTC_ALARM_CLEAR, 0);
+	rc = regmap_write_bits(rtc_dd->regmap, regs->alarm_ctrl2,
+			       PM8xxx_RTC_ALARM_CLEAR, PM8xxx_RTC_ALARM_CLEAR);
 	if (rc)
-		return IRQ_NONE;
+		dev_err_ratelimited(rtc_dd->rtc->dev.parent,
+				    "Failed to acknowledge RTC alarm: %d\n", rc);
 
+	rtc_update_irq(rtc_dd->rtc, 1, RTC_IRQF | RTC_AF);
 	return IRQ_HANDLED;
 }
 
@@ -557,7 +567,7 @@ static const struct of_device_id pm8xxx_id_table[] = {
 	{ .compatible = "qcom,pm8058-rtc", .data = &pm8058_regs },
 	{ .compatible = "qcom,pm8941-rtc", .data = &pm8941_regs },
 	{ .compatible = "qcom,pmk8350-rtc", .data = &pmk8350_regs },
-	{ },
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, pm8xxx_id_table);
 
@@ -625,11 +635,11 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 		rc = pm8xxx_rtc_probe_offset(rtc_dd);
 		if (rc)
 			return rc;
+	} else {
+		rc = pm8xxx_rtc_enable(rtc_dd);
+		if (rc)
+			return rc;
 	}
-
-	rc = pm8xxx_rtc_enable(rtc_dd);
-	if (rc)
-		return rc;
 
 	platform_set_drvdata(pdev, rtc_dd);
 
@@ -663,6 +673,8 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 static void pm8xxx_shutdown(struct platform_device *pdev)
 {
 	struct pm8xxx_rtc *rtc_dd = platform_get_drvdata(pdev);
+	bool keep_alarm;
+	int rc;
 
 	if (rtc_dd->offset_dirty) {
 		if (rtc_dd->nvmem_cell)
@@ -670,6 +682,21 @@ static void pm8xxx_shutdown(struct platform_device *pdev)
 		else
 			pm8xxx_rtc_write_uefi_offset(rtc_dd, rtc_dd->offset);
 	}
+
+	if (!rtc_dd->alarm_irq || !oneplus_sm8150_machine())
+		return;
+
+	kernel_param_lock(THIS_MODULE);
+	keep_alarm = poweron_alarm;
+	kernel_param_unlock(THIS_MODULE);
+	if (keep_alarm)
+		return;
+
+	rtc_lock(rtc_dd->rtc);
+	rc = pm8xxx_rtc_alarm_irq_enable(&pdev->dev, 0);
+	rtc_unlock(rtc_dd->rtc);
+	if (rc)
+		dev_err(&pdev->dev, "failed to clear RTC alarm: %d\n", rc);
 }
 
 static struct platform_driver pm8xxx_rtc_driver = {
