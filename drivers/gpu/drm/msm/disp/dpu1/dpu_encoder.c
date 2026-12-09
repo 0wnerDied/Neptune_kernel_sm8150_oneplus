@@ -1332,7 +1332,9 @@ static void _dpu_encoder_virt_enable_helper(struct drm_encoder *drm_enc)
 		struct msm_drm_private *priv = drm_enc->dev->dev_private;
 		struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
 		unsigned int bpc = dpu_enc->connector->display_info.bpc;
-		bool force_dither = READ_ONCE(dpu_kms->dither_enabled);
+		bool dc_dither = drm_enc->crtc && drm_enc->crtc->state &&
+				 to_dpu_crtc_state(drm_enc->crtc->state)->dc_dimming.enable;
+		bool force_dither = READ_ONCE(dpu_kms->dither_enabled) || dc_dither;
 
 		for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
 			if (!dpu_enc->hw_pp[i])

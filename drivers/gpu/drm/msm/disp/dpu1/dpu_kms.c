@@ -1400,14 +1400,8 @@ int msm_dpu_register_dc_dimming_panel(struct drm_connector *connector,
 {
 	struct dpu_kms *kms = dpu_kms_guacamole_connector(connector);
 
-	if (!kms || !kms->catalog->caps->has_dim_layer)
-		return -EOPNOTSUPP;
-
-	/*
-	 * Native planes use stage DPU_STAGE_0 + normalized_zpos. Keep a
-	 * fill stage above all of them, including a restore-failure frame.
-	 */
-	if (DPU_STAGE_0 + kms->catalog->sspp_count >= kms->catalog->caps->max_mixer_blendstages)
+	if (!kms || !kms->catalog->dspp_count ||
+	    !kms->catalog->dspp[0].sblk || !kms->catalog->dspp[0].sblk->pcc.base)
 		return -EOPNOTSUPP;
 
 	guard(mutex)(&kms->fingerprint_lock);
