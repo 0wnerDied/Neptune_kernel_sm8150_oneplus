@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/cgroup.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 
 #include "sched.h"
@@ -14,6 +15,8 @@ enum schedtune_compat_flag {
 
 struct schedtune_compat {
 	struct cgroup_subsys_state css;
+	struct mutex boost_lock;
+	struct uclamp_se uc_min;
 	unsigned int boost;
 	bool flags[SCHEDTUNE_NUM_FLAGS];
 };
@@ -25,25 +28,48 @@ static struct schedtune_compat *css_schedtune(struct cgroup_subsys_state *css)
 	return container_of(css, struct schedtune_compat, css);
 }
 
-unsigned int schedtune_compat_min(struct task_struct *p)
+static struct uclamp_se schedtune_boost_to_uclamp(unsigned int boost)
+{
+	struct uclamp_se uc_min = {};
+	unsigned int util = DIV_ROUND_CLOSEST(boost * SCHED_CAPACITY_SCALE, 100);
+
+	uclamp_se_set(&uc_min, util, false);
+	return uc_min;
+}
+
+struct uclamp_se schedtune_compat_min(struct task_struct *p)
 {
 	struct cgroup_subsys_state *css;
-	unsigned int boost;
 
 	if (!static_branch_unlikely(&schedtune_compat_used))
-		return 0;
+		return (struct uclamp_se){};
 
 	guard(rcu)();
 	css = task_css(p, schedtune_cgrp_id);
-	boost = READ_ONCE(css_schedtune(css)->boost);
+	return READ_ONCE(css_schedtune(css)->uc_min);
+}
 
-	return DIV_ROUND_CLOSEST(boost * SCHED_CAPACITY_SCALE, 100);
+bool schedtune_compat_prefer_idle(struct task_struct *p)
+{
+	struct cgroup_subsys_state *css;
+
+	if (!static_branch_unlikely(&schedtune_compat_used))
+		return false;
+
+	guard(rcu)();
+	css = task_css(p, schedtune_cgrp_id);
+	return READ_ONCE(css_schedtune(css)->flags[SCHEDTUNE_PREFER_IDLE]);
+}
+
+static void schedtune_enable_used(void)
+{
+	if (!static_branch_unlikely(&schedtune_compat_used))
+		static_branch_enable(&schedtune_compat_used);
 }
 
 static void schedtune_enable_boost(void)
 {
-	if (!static_branch_unlikely(&schedtune_compat_used))
-		static_branch_enable(&schedtune_compat_used);
+	schedtune_enable_used();
 	sched_uclamp_enable();
 }
 
@@ -58,6 +84,8 @@ static struct cgroup_subsys_state *schedtune_css_alloc(struct cgroup_subsys_stat
 	if (!st)
 		return ERR_PTR(-ENOMEM);
 
+	mutex_init(&st->boost_lock);
+
 	return &st->css;
 }
 
@@ -71,12 +99,12 @@ static int schedtune_css_online(struct cgroup_subsys_state *css)
 
 	if (!strcmp(name, "top-app")) {
 		st->flags[SCHEDTUNE_PREFER_IDLE] = true;
+		schedtune_enable_used();
 		if (CONFIG_SCHEDTUNE_COMPAT_TOP_APP_BOOST) {
 			st->boost = CONFIG_SCHEDTUNE_COMPAT_TOP_APP_BOOST;
+			st->uc_min = schedtune_boost_to_uclamp(st->boost);
 			schedtune_enable_boost();
 		}
-	} else if (!strcmp(name, "foreground")) {
-		st->flags[SCHEDTUNE_PREFER_IDLE] = true;
 	}
 
 	return 0;
@@ -92,7 +120,7 @@ static void schedtune_attach(struct cgroup_taskset *tset)
 	struct cgroup_subsys_state *css;
 	struct task_struct *task;
 
-	if (!static_branch_unlikely(&schedtune_compat_used))
+	if (!static_branch_unlikely(&schedtune_compat_used) || !uclamp_is_used())
 		return;
 
 	cgroup_taskset_for_each(task, css, tset)
@@ -106,15 +134,22 @@ static u64 schedtune_boost_read(struct cgroup_subsys_state *css, struct cftype *
 
 static int schedtune_boost_write(struct cgroup_subsys_state *css, struct cftype *cft, u64 boost)
 {
+	struct schedtune_compat *st = css_schedtune(css);
 	struct css_task_iter it;
 	struct task_struct *task;
 
 	if (boost > 100)
 		return -EINVAL;
+
+	guard(mutex)(&st->boost_lock);
+	if (st->boost == boost)
+		return 0;
+
 	if (boost)
 		schedtune_enable_boost();
 
-	WRITE_ONCE(css_schedtune(css)->boost, boost);
+	WRITE_ONCE(st->boost, boost);
+	WRITE_ONCE(st->uc_min, schedtune_boost_to_uclamp(boost));
 	css_task_iter_start(css, 0, &it);
 	while ((task = css_task_iter_next(&it)))
 		uclamp_update_active(task);
@@ -132,6 +167,9 @@ static int schedtune_flag_write(struct cgroup_subsys_state *css, struct cftype *
 {
 	if (value > 1)
 		return -EINVAL;
+
+	if (cft->private == SCHEDTUNE_PREFER_IDLE && value)
+		schedtune_enable_used();
 
 	WRITE_ONCE(css_schedtune(css)->flags[cft->private], value);
 	return 0;

@@ -3729,11 +3729,11 @@ unsigned long uclamp_eff_value(struct task_struct *p, enum uclamp_id clamp_id);
 void uclamp_update_active(struct task_struct *p);
 
 #ifdef CONFIG_SCHEDTUNE_COMPAT
-unsigned int schedtune_compat_min(struct task_struct *p);
+struct uclamp_se schedtune_compat_min(struct task_struct *p);
 #else
-static inline unsigned int schedtune_compat_min(struct task_struct *p)
+static inline struct uclamp_se schedtune_compat_min(struct task_struct *p)
 {
-	return 0;
+	return (struct uclamp_se){};
 }
 #endif
 
@@ -3863,6 +3863,15 @@ static inline bool uclamp_rq_is_idle(struct rq *rq)
 }
 
 #endif /* !CONFIG_UCLAMP_TASK */
+
+#ifdef CONFIG_SCHEDTUNE_COMPAT
+bool schedtune_compat_prefer_idle(struct task_struct *p);
+#else
+static inline bool schedtune_compat_prefer_idle(struct task_struct *p)
+{
+	return false;
+}
+#endif
 
 #ifdef CONFIG_HAVE_SCHED_AVG_IRQ
 
