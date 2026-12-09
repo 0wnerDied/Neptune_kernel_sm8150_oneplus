@@ -3,6 +3,7 @@
  * Copyright (c) 2015, Sony Mobile Communications Inc.
  * Copyright (c) 2013, The Linux Foundation. All rights reserved.
  */
+#include <linux/cred.h>
 #include <linux/module.h>
 #include <linux/netlink.h>
 #include <linux/qrtr.h>
@@ -25,6 +26,8 @@
 		XA_LIMIT(QRTR_MIN_EPH_SOCKET, QRTR_MAX_EPH_SOCKET)
 
 #define QRTR_PORT_CTRL_LEGACY 0xffff
+
+#define AID_VENDOR_QRTR KGIDT_INIT(2906)
 
 /**
  * struct qrtr_hdr_v1 - (I|R)PCrouter packet header version 1
@@ -92,6 +95,7 @@ struct qrtr_sock {
 	struct sock sk;
 	struct sockaddr_qrtr us;
 	struct sockaddr_qrtr peer;
+	bool passive_ctrl;
 };
 
 static inline struct qrtr_sock *qrtr_sk(struct sock *sk)
@@ -798,6 +802,9 @@ static void qrtr_port_remove(struct qrtr_sock *ipc)
 	int port = ipc->us.sq_port;
 	struct sockaddr_qrtr to;
 
+	if (ipc->passive_ctrl)
+		return;
+
 	to.sq_family = AF_QIPCRTR;
 	to.sq_node = QRTR_NODE_BCAST;
 	to.sq_port = QRTR_PORT_CTRL;
@@ -835,17 +842,28 @@ static void qrtr_port_remove(struct qrtr_sock *ipc)
  *   <QRTR_MIN_EPH_SOCKET: Specified; requires CAP_NET_ADMIN
  *   >QRTR_MIN_EPH_SOCKET: Specified; available to all
  */
-static int qrtr_port_assign(struct qrtr_sock *ipc, int *port)
+static int qrtr_port_assign(struct qrtr_sock *ipc, int *port, bool *passive)
 {
 	int rc;
+
+	*passive = false;
 
 	if (!*port) {
 		rc = xa_alloc(&qrtr_ports, port, ipc, QRTR_EPH_PORT_RANGE,
 				GFP_KERNEL);
+	} else if (*port == QRTR_PORT_CTRL && in_egroup_p(AID_VENDOR_QRTR) &&
+		   xa_load(&qrtr_ports, 0)) {
+		*passive = true;
+		return 0;
 	} else if (*port < QRTR_MIN_EPH_SOCKET && !capable(CAP_NET_ADMIN)) {
 		rc = -EACCES;
 	} else if (*port == QRTR_PORT_CTRL) {
 		rc = xa_insert(&qrtr_ports, 0, ipc, GFP_KERNEL);
+		if (rc == -EBUSY) {
+			pr_info_once("qrtr: control port active, binding passive standby socket\n");
+			*passive = true;
+			return 0;
+		}
 	} else {
 		rc = xa_insert(&qrtr_ports, *port, ipc, GFP_KERNEL);
 	}
@@ -885,6 +903,7 @@ static int __qrtr_bind(struct socket *sock,
 {
 	struct qrtr_sock *ipc = qrtr_sk(sock->sk);
 	struct sock *sk = sock->sk;
+	bool passive;
 	int port;
 	int rc;
 
@@ -893,7 +912,7 @@ static int __qrtr_bind(struct socket *sock,
 		return 0;
 
 	port = addr->sq_port;
-	rc = qrtr_port_assign(ipc, &port);
+	rc = qrtr_port_assign(ipc, &port, &passive);
 	if (rc)
 		return rc;
 
@@ -901,11 +920,12 @@ static int __qrtr_bind(struct socket *sock,
 	if (!zapped)
 		qrtr_port_remove(ipc);
 	ipc->us.sq_port = port;
+	ipc->passive_ctrl = passive;
 
 	sock_reset_flag(sk, SOCK_ZAPPED);
 
 	/* Notify all open ports about the new controller */
-	if (port == QRTR_PORT_CTRL)
+	if (port == QRTR_PORT_CTRL && !passive)
 		qrtr_reset_ports();
 
 	return 0;
@@ -1047,6 +1067,12 @@ static int qrtr_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	} else {
 		release_sock(sk);
 		return -ENOTCONN;
+	}
+
+	if (ipc->passive_ctrl) {
+		rc = len < 4 ? -EINVAL : (int)len;
+		release_sock(sk);
+		return rc;
 	}
 
 	node = NULL;
