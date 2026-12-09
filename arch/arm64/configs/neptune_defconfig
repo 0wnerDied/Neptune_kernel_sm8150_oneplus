@@ -2042,6 +2042,7 @@ CONFIG_FW_LOADER=y
 CONFIG_FW_LOADER_PAGED_BUF=y
 CONFIG_FW_LOADER_SYSFS=y
 CONFIG_EXTRA_FIRMWARE=""
+CONFIG_EXTRA_FIRMWARE="regulatory.db regulatory.db.p7s onsemi/lc898124ep3-guacamole-ofilm.bin onsemi/lc898124ep3-guacamole-semco.bin onsemi/lc898124ep3-guacamole-semco-bmi160.bin onsemi/lc898124ep3-guacamole-telephoto-ofilm.bin onsemi/lc898124ep3-guacamole-telephoto-semco.bin onsemi/lc898124ep3-guacamole-telephoto-semco-bmi160.bin samsung/s5k3m5-guacamole-v103.bin sony/imx586-guacamole.bin sony/imx586-guacamole-modes.bin sony/imx586-guacamole-seamless.bin sony/imx481-guacamole.bin sony/imx481-guacamole-modes.bin sony/imx471-guacamole-sunny.bin sony/imx471-guacamole-sunny-modes.bin"
 CONFIG_FW_LOADER_USER_HELPER=y
 # CONFIG_FW_LOADER_USER_HELPER_FALLBACK is not set
 # CONFIG_FW_LOADER_COMPRESS is not set
