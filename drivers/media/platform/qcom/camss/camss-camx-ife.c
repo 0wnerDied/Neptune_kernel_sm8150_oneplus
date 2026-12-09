@@ -1019,8 +1019,12 @@ static int camx_ife_setup_hardware(struct camss_camx_ife *ife, struct csiphy_dev
 	unsigned int i, aux_wm = 0;
 	int ret;
 
-	if (!vfe->res->camif_wm || !csid->res->has_ipp)
+	if (ife->is_lite) {
+		if ((paths & BIT(VFE_LINE_PIX)) || acquire->num_aux)
+			return -EOPNOTSUPP;
+	} else if (!vfe->res->camif_wm || !csid->res->has_ipp) {
 		return -ENODEV;
+	}
 	if ((csid->phy.en_vc & ~paths) || media_entity_is_streaming(&csid->subdev.entity))
 		return -EBUSY;
 	for_each_set_bit(i, &paths, VFE_LINE_NUM_MAX) {
@@ -1179,10 +1183,11 @@ static int camx_ife_pin_route(struct camss_camx_ife *ife, struct csiphy_device *
 	int ret;
 
 	if (in->usage_type == CAM_ISP_RES_USAGE_DUAL) {
-		if (ife->camx->num_ifes != CAMX_FULL_IFES || phy->base_clk_mux)
+		if (ife->is_lite || ife->camx->num_full_ifes != CAMX_FULL_IFES ||
+		    phy->base_clk_mux)
 			return -EOPNOTSUPP;
 		peer = &ife->camx->ifes[ife->hw_index ^ 1];
-		if (peer->device || peer->split_reserved)
+		if (peer->is_lite || peer->device || peer->split_reserved)
 			return -EBUSY;
 		crop_width = in->left_width;
 	}
@@ -1258,7 +1263,7 @@ static int camx_ife_check_path_bandwidth(const struct camss_camx_ife *ife, u64 b
 					u32 fps, u64 camnoc, u64 memory)
 {
 	const struct camss_resources *res = ife->camss->res;
-	const char *name = ife->hw_index ? "hf_1_mnoc" : "hf_0_mnoc";
+	const char *name = (ife->hw_index & 1) ? "hf_1_mnoc" : "hf_0_mnoc";
 	u64 required;
 	unsigned int i;
 
@@ -1372,8 +1377,8 @@ static int camx_ife_take_clock_votes(struct camss_camx_ife *ife)
 	struct camss *camss = ife->camss;
 	struct vfe_device *vfe = &camss->vfe[ife->hw_index];
 	struct csid_device *csid = &camss->csid[ife->hw_index];
-	const char *vfe_name = ife->hw_index ? "vfe1" : "vfe0";
-	const char *csid_name = ife->hw_index ? "vfe1_csid" : "vfe0_csid";
+	const char *vfe_name = camss->res->vfe_res[ife->hw_index].reg[0];
+	const char *csid_name = camss->res->csid_res[ife->hw_index].clock[0];
 	struct clk *vote;
 
 	vote = camx_ife_clock_vote(camss->dev, vfe->clock, vfe->nclocks, vfe_name,
@@ -2046,9 +2051,14 @@ int camss_camx_ife_register(struct camss *camss, struct camss_camx *camx)
 	for (i = 0; i < min(camss->res->vfe_num, camss->res->csid_num); i++) {
 		struct vfe_device *vfe = &camss->vfe[i];
 		struct camss_camx_ife *ife;
+		bool lite = vfe_is_lite(vfe);
 
-		if (!vfe->res->camif_wm || vfe_is_lite(vfe) || !camss->csid[i].res->has_ipp)
+		if (lite) {
+			if (!csid_is_lite(&camss->csid[i]))
+				continue;
+		} else if (!vfe->res->camif_wm || !camss->csid[i].res->has_ipp) {
 			continue;
+		}
 		if (camx->num_ifes == ARRAY_SIZE(camx->ifes))
 			return -EOVERFLOW;
 
@@ -2056,6 +2066,9 @@ int camss_camx_ife_register(struct camss *camss, struct camss_camx *camx)
 		ife->camx = camx;
 		ife->camss = camss;
 		ife->hw_index = i;
+		ife->is_lite = lite;
+		if (!lite)
+			camx->num_full_ifes++;
 		INIT_WORK(&ife->rearm, camx_ife_rearm);
 		INIT_WORK(&ife->report_sof, camx_ife_report_sof);
 		INIT_KFIFO(ife->sof);
@@ -2063,7 +2076,7 @@ int camss_camx_ife_register(struct camss *camss, struct camss_camx *camx)
 
 		/* The legacy IFE ABI reports the v17x family on Titan 175. */
 		caps->dev_caps[camx->num_ifes++] = (struct cam_isp_dev_cap_info) {
-			.hw_type = CAM_ISP_HW_IFE,
+			.hw_type = lite ? CAM_ISP_HW_IFE_LITE : CAM_ISP_HW_IFE,
 			.hw_version = { .major = 1, .minor = 7 },
 		};
 	}
