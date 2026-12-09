@@ -40,6 +40,7 @@ struct pn8xt_nfc {
 	struct i2c_client *client;
 	struct pn8xt_power *power;
 	struct miscdevice miscdev;
+	struct miscdevice nq_miscdev;
 	struct gpio_desc *irq_gpio;
 	struct rw_semaphore access;
 	struct mutex read_lock; /* Serialize use of rx_buf. */
@@ -119,7 +120,8 @@ struct pn8xt_nfc *pn8xt_nfc_get_peer(struct device *dev)
 
 static int pn553_open(struct inode *inode, struct file *file)
 {
-	struct pn8xt_nfc *nfc = container_of(file->private_data, struct pn8xt_nfc, miscdev);
+	struct miscdevice *misc = file->private_data;
+	struct pn8xt_nfc *nfc = dev_get_drvdata(misc->parent);
 
 	kref_get(&nfc->ref);
 	file->private_data = nfc;
@@ -389,6 +391,7 @@ static int pn553_probe(struct i2c_client *client)
 			goto disable_wakeup;
 	}
 
+	i2c_set_clientdata(client, nfc);
 	nfc->miscdev = (struct miscdevice){
 		.minor = MISC_DYNAMIC_MINOR,
 		.name = "pn553",
@@ -398,9 +401,20 @@ static int pn553_probe(struct i2c_client *client)
 	ret = misc_register(&nfc->miscdev);
 	if (ret)
 		goto clear_wake_irq;
-	i2c_set_clientdata(client, nfc);
+
+	nfc->nq_miscdev = (struct miscdevice){
+		.minor = MISC_DYNAMIC_MINOR,
+		.name = "nq-nci",
+		.fops = &pn553_fops,
+		.parent = dev,
+	};
+	ret = misc_register(&nfc->nq_miscdev);
+	if (ret)
+		goto deregister_misc;
 	return 0;
 
+deregister_misc:
+	misc_deregister(&nfc->miscdev);
 clear_wake_irq:
 	dev_pm_clear_wake_irq(dev);
 disable_wakeup:
@@ -418,6 +432,7 @@ static void pn553_remove(struct i2c_client *client)
 {
 	struct pn8xt_nfc *nfc = i2c_get_clientdata(client);
 
+	misc_deregister(&nfc->nq_miscdev);
 	misc_deregister(&nfc->miscdev);
 	WRITE_ONCE(nfc->removed, true);
 	pn8xt_power_stop(nfc->power);
