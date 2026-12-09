@@ -1809,6 +1809,10 @@
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA8>;
 	};
 
+	dai@8 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
+	};
+
 	dai@9 {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA10>;
 	};
@@ -1822,6 +1826,10 @@
 		direction = <Q6ASM_DAI_TX>;
 		is-compress-dai;
 	};
+};
+
+&q6routing {
+	#sound-dai-cells = <1>;
 };
 
 &tavil_sound {
@@ -1842,7 +1850,7 @@
 		};
 
 		platform {
-			sound-dai = <&q6routing>;
+			sound-dai = <&q6routing 0>;
 		};
 
 		codec {
@@ -1858,7 +1866,7 @@
 		};
 
 		platform {
-			sound-dai = <&q6routing>;
+			sound-dai = <&q6routing 0>;
 		};
 
 		codec {
@@ -1910,6 +1918,14 @@
 		};
 	};
 
+	multimedia9-dai-link {
+		link-name = "MultiMedia9";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA9>;
+		};
+	};
+
 	multimedia10-dai-link {
 		link-name = "MultiMedia10";
 
@@ -1942,7 +1958,7 @@
 		};
 
 		platform {
-			sound-dai = <&q6routing>;
+			sound-dai = <&q6routing 0>;
 		};
 
 		codec {
@@ -1958,7 +1974,7 @@
 		};
 
 		platform {
-			sound-dai = <&q6routing>;
+			sound-dai = <&q6routing 0>;
 		};
 
 		codec {
@@ -1970,7 +1986,15 @@
 		link-name = "SLIMBUS_7 Hostless";
 
 		cpu {
-			sound-dai = <&q6routing>;
+			sound-dai = <&q6routing 1>;
+		};
+	};
+
+	slim0-hostless-dai-link {
+		link-name = "SLIMBUS_0 Hostless";
+
+		cpu {
+			sound-dai = <&q6routing 2>;
 		};
 	};
 
@@ -1978,7 +2002,7 @@
 		link-name = "Quaternary MI2S_RX Hostless Playback";
 
 		cpu {
-			sound-dai = <&q6routing>;
+			sound-dai = <&q6routing 0>;
 		};
 	};
 
@@ -2018,7 +2042,7 @@
 		};
 
 		platform {
-			sound-dai = <&q6routing>;
+			sound-dai = <&q6routing 0>;
 		};
 	};
 
@@ -2030,7 +2054,7 @@
 		};
 
 		platform {
-			sound-dai = <&q6routing>;
+			sound-dai = <&q6routing 0>;
 		};
 	};
 
@@ -2058,7 +2082,7 @@
 		};
 
 		platform {
-			sound-dai = <&q6routing>;
+			sound-dai = <&q6routing 0>;
 		};
 
 		codec {
@@ -2074,7 +2098,7 @@
 		};
 
 		platform {
-			sound-dai = <&q6routing>;
+			sound-dai = <&q6routing 0>;
 		};
 
 		codec {
@@ -2090,7 +2114,7 @@
 		};
 
 		platform {
-			sound-dai = <&q6routing>;
+			sound-dai = <&q6routing 0>;
 		};
 
 		codec {
@@ -2106,7 +2130,7 @@
 		};
 
 		platform {
-			sound-dai = <&q6routing>;
+			sound-dai = <&q6routing 0>;
 		};
 
 		codec {
@@ -2122,7 +2146,7 @@
 		};
 
 		platform {
-			sound-dai = <&q6routing>;
+			sound-dai = <&q6routing 0>;
 		};
 
 		codec {
