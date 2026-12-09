@@ -2149,11 +2149,19 @@ static int q6afe_set_param(struct q6afe *afe, struct q6afe_port *port,
 	struct afe_port_param_data_v2 *pdata;
 	struct apr_pkt *pkt;
 	int ret, pkt_size = APR_HDR_SIZE + sizeof(*param) + sizeof(*pdata) + psize;
-	void *pl;
+	u8 stack_buf[128] __aligned(8);
+	void *heap_buf __free(kfree) = NULL;
+	void *p, *pl;
 
-	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
-	if (!p)
-		return -ENOMEM;
+	if (pkt_size <= sizeof(stack_buf)) {
+		memset(stack_buf, 0, pkt_size);
+		p = stack_buf;
+	} else {
+		heap_buf = kzalloc(pkt_size, GFP_KERNEL);
+		if (!heap_buf)
+			return -ENOMEM;
+		p = heap_buf;
+	}
 
 	pkt = p;
 	param = p + APR_HDR_SIZE;
@@ -2201,11 +2209,19 @@ static int q6afe_port_set_param_v2(struct q6afe_port *port, const void *data,
 	struct apr_pkt *pkt;
 	u16 port_id = port->id;
 	int ret, pkt_size = APR_HDR_SIZE + sizeof(*param) + sizeof(*pdata) + psize;
-	void *pl;
+	u8 stack_buf[128] __aligned(8);
+	void *heap_buf __free(kfree) = NULL;
+	void *p, *pl;
 
-	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
-	if (!p)
-		return -ENOMEM;
+	if (pkt_size <= sizeof(stack_buf)) {
+		memset(stack_buf, 0, pkt_size);
+		p = stack_buf;
+	} else {
+		heap_buf = kzalloc(pkt_size, GFP_KERNEL);
+		if (!heap_buf)
+			return -ENOMEM;
+		p = heap_buf;
+	}
 
 	pkt = p;
 	param = p + APR_HDR_SIZE;
@@ -2346,12 +2362,14 @@ EXPORT_SYMBOL_GPL(q6afe_port_set_sysclk);
  */
 int q6afe_port_stop(struct q6afe_port *port)
 {
-	struct afe_port_cmd_device_stop *stop;
+	struct {
+		struct apr_hdr hdr;
+		struct afe_port_cmd_device_stop stop;
+	} __packed pkt = {};
 	struct q6afe *afe = port->afe;
-	struct apr_pkt *pkt;
 	int port_id = port->id;
 	int ret = 0;
-	int index, pkt_size;
+	int index;
 
 	if (port_id == AFE_PORT_ID_QUATERNARY_MI2S_RX ||
 	    port_id == AFE_PORT_ID_QUATERNARY_MI2S_TX) {
@@ -2370,26 +2388,18 @@ int q6afe_port_stop(struct q6afe_port *port)
 		return -EINVAL;
 	}
 
-	pkt_size = APR_HDR_SIZE + sizeof(*stop);
-	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
-	if (!p)
-		return -ENOMEM;
+	pkt.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					  APR_HDR_LEN(APR_HDR_SIZE),
+					  APR_PKT_VER);
+	pkt.hdr.pkt_size = sizeof(pkt);
+	pkt.hdr.src_port = 0;
+	pkt.hdr.dest_port = 0;
+	pkt.hdr.token = index;
+	pkt.hdr.opcode = AFE_PORT_CMD_DEVICE_STOP;
+	pkt.stop.port_id = port_id;
+	pkt.stop.reserved = 0;
 
-	pkt = p;
-	stop = p + APR_HDR_SIZE;
-
-	pkt->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
-					   APR_HDR_LEN(APR_HDR_SIZE),
-					   APR_PKT_VER);
-	pkt->hdr.pkt_size = pkt_size;
-	pkt->hdr.src_port = 0;
-	pkt->hdr.dest_port = 0;
-	pkt->hdr.token = index;
-	pkt->hdr.opcode = AFE_PORT_CMD_DEVICE_STOP;
-	stop->port_id = port_id;
-	stop->reserved = 0;
-
-	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_STOP);
+	ret = afe_apr_send_pkt(afe, (struct apr_pkt *)&pkt, port, AFE_PORT_CMD_DEVICE_STOP);
 	if (ret)
 		dev_err(afe->dev, "AFE close failed %d\n", ret);
 
@@ -2892,13 +2902,14 @@ static int q6afe_a2dp_configure(struct q6afe_port *port, const struct q6afe_a2dp
  */
 int q6afe_port_start(struct q6afe_port *port, const struct q6afe_a2dp_config *a2dp)
 {
-	struct afe_port_cmd_device_start *start;
+	struct {
+		struct apr_hdr hdr;
+		struct afe_port_cmd_device_start start;
+	} __packed start_pkt = {};
 	struct q6afe *afe = port->afe;
 	union afe_port_config config = port->port_cfg;
 	int port_id = port->id;
 	int ret, param_id = port->cfg_type;
-	struct apr_pkt *pkt;
-	int pkt_size;
 
 	if (a2dp)
 		config.slim_cfg.data_format = AFE_SB_FORMAT_COMPRESSED;
@@ -2928,26 +2939,18 @@ int q6afe_port_start(struct q6afe_port *port, const struct q6afe_a2dp_config *a2
 		}
 	}
 
-	pkt_size = APR_HDR_SIZE + sizeof(*start);
-	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
-	if (!p)
-		return -ENOMEM;
+	start_pkt.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+						APR_HDR_LEN(APR_HDR_SIZE),
+						APR_PKT_VER);
+	start_pkt.hdr.pkt_size = sizeof(start_pkt);
+	start_pkt.hdr.src_port = 0;
+	start_pkt.hdr.dest_port = 0;
+	start_pkt.hdr.token = port->token;
+	start_pkt.hdr.opcode = AFE_PORT_CMD_DEVICE_START;
+	start_pkt.start.port_id = port_id;
 
-	pkt = p;
-	start = p + APR_HDR_SIZE;
-
-	pkt->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
-					    APR_HDR_LEN(APR_HDR_SIZE),
-					    APR_PKT_VER);
-	pkt->hdr.pkt_size = pkt_size;
-	pkt->hdr.src_port = 0;
-	pkt->hdr.dest_port = 0;
-	pkt->hdr.token = port->token;
-	pkt->hdr.opcode = AFE_PORT_CMD_DEVICE_START;
-
-	start->port_id = port_id;
-
-	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_START);
+	ret = afe_apr_send_pkt(afe, (struct apr_pkt *)&start_pkt, port,
+			       AFE_PORT_CMD_DEVICE_START);
 	if (ret)
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
@@ -3100,30 +3103,24 @@ int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 			       uint32_t client_handle)
 {
 	struct q6afe *afe = dev_get_drvdata(dev->parent);
-	struct afe_cmd_remote_lpass_core_hw_devote_request *vote_cfg;
-	struct apr_pkt *pkt;
-	int ret = 0;
-	int pkt_size = APR_HDR_SIZE + sizeof(*vote_cfg);
+	struct {
+		struct apr_hdr hdr;
+		struct afe_cmd_remote_lpass_core_hw_devote_request vote_cfg;
+	} __packed pkt = {};
+	int ret;
 
-	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
-	if (!p)
-		return -ENOMEM;
+	pkt.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					  APR_HDR_LEN(APR_HDR_SIZE),
+					  APR_PKT_VER);
+	pkt.hdr.pkt_size = sizeof(pkt);
+	pkt.hdr.src_port = 0;
+	pkt.hdr.dest_port = 0;
+	pkt.hdr.token = hw_block_id;
+	pkt.hdr.opcode = AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST;
+	pkt.vote_cfg.hw_block_id = hw_block_id;
+	pkt.vote_cfg.client_handle = client_handle;
 
-	pkt = p;
-	vote_cfg = p + APR_HDR_SIZE;
-
-	pkt->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
-					   APR_HDR_LEN(APR_HDR_SIZE),
-					   APR_PKT_VER);
-	pkt->hdr.pkt_size = pkt_size;
-	pkt->hdr.src_port = 0;
-	pkt->hdr.dest_port = 0;
-	pkt->hdr.token = hw_block_id;
-	pkt->hdr.opcode = AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST;
-	vote_cfg->hw_block_id = hw_block_id;
-	vote_cfg->client_handle = client_handle;
-
-	ret = apr_send_pkt(afe->apr, pkt);
+	ret = apr_send_pkt(afe->apr, (struct apr_pkt *)&pkt);
 	if (ret < 0)
 		dev_err(afe->dev, "AFE failed to unvote (%d)\n", hw_block_id);
 
@@ -3135,31 +3132,25 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 			     const char *client_name, uint32_t *client_handle)
 {
 	struct q6afe *afe = dev_get_drvdata(dev->parent);
-	struct afe_cmd_remote_lpass_core_hw_vote_request *vote_cfg;
-	struct apr_pkt *pkt;
-	int ret = 0;
-	int pkt_size = APR_HDR_SIZE + sizeof(*vote_cfg);
+	struct {
+		struct apr_hdr hdr;
+		struct afe_cmd_remote_lpass_core_hw_vote_request vote_cfg;
+	} __packed pkt = {};
+	int ret;
 
-	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
-	if (!p)
-		return -ENOMEM;
+	pkt.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					  APR_HDR_LEN(APR_HDR_SIZE),
+					  APR_PKT_VER);
+	pkt.hdr.pkt_size = sizeof(pkt);
+	pkt.hdr.src_port = 0;
+	pkt.hdr.dest_port = 0;
+	pkt.hdr.token = hw_block_id;
+	pkt.hdr.opcode = AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
+	pkt.vote_cfg.hw_block_id = hw_block_id;
+	strscpy(pkt.vote_cfg.client_name, client_name,
+		sizeof(pkt.vote_cfg.client_name));
 
-	pkt = p;
-	vote_cfg = p + APR_HDR_SIZE;
-
-	pkt->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
-					   APR_HDR_LEN(APR_HDR_SIZE),
-					   APR_PKT_VER);
-	pkt->hdr.pkt_size = pkt_size;
-	pkt->hdr.src_port = 0;
-	pkt->hdr.dest_port = 0;
-	pkt->hdr.token = hw_block_id;
-	pkt->hdr.opcode = AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
-	vote_cfg->hw_block_id = hw_block_id;
-	strscpy(vote_cfg->client_name, client_name,
-			sizeof(vote_cfg->client_name));
-
-	ret = afe_apr_send_pkt(afe, pkt, NULL,
+	ret = afe_apr_send_pkt(afe, (struct apr_pkt *)&pkt, NULL,
 			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
 	if (ret)
 		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);

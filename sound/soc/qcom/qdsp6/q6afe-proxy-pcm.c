@@ -144,7 +144,7 @@ static enum hrtimer_restart q6afe_proxy_tick(struct hrtimer *timer)
 
 	if (!READ_ONCE(pcm->running))
 		return HRTIMER_NORESTART;
-	schedule_work(&pcm->transfer_work);
+	queue_work(system_highpri_wq, &pcm->transfer_work);
 	hrtimer_forward_now(timer, pcm->interval);
 	return HRTIMER_RESTART;
 }
