@@ -29,6 +29,8 @@
 #define IPA_NETDEV_NAME		"rmnet_ipa%d"
 #define IPA_NETDEV_TAILROOM	0	/* for padding by mux layer */
 #define IPA_NETDEV_TIMEOUT	10	/* seconds */
+#define IPA_NETDEV_DEFAULT_MTU	2000
+#define IPA_NETDEV_MAX_MTU	16384
 
 #define RMNET_IOCTL_EXTENDED	0x89fd
 #define RMNET_IOCTL_GET_EPID	0x0003
@@ -281,8 +283,8 @@ static void ipa_modem_netdev_setup(struct net_device *netdev)
 	netdev->hard_header_len = 0;
 	netdev->min_header_len = ETH_HLEN;
 	netdev->min_mtu = ETH_MIN_MTU;
-	netdev->max_mtu = IPA_MTU;
-	netdev->mtu = netdev->max_mtu;
+	netdev->max_mtu = IPA_NETDEV_MAX_MTU;
+	netdev->mtu = IPA_NETDEV_DEFAULT_MTU;
 	netdev->addr_len = 0;
 	netdev->tx_queue_len = DEFAULT_TX_QUEUE_LEN;
 	netdev->flags &= ~(IFF_BROADCAST | IFF_MULTICAST);

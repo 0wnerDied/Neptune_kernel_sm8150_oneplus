@@ -814,6 +814,15 @@ static void ipa_endpoint_init_hdr(struct ipa_endpoint *endpoint)
 
 			val |= reg_bit(reg, HDR_OFST_PKT_SIZE_VALID);
 			val |= reg_encode(reg, HDR_OFST_PKT_SIZE, off);
+		} else if (endpoint->config.aggregation) {
+			u32 off = offsetof(struct rmnet_map_header, pkt_len);
+
+			if (version >= IPA_VERSION_4_5)
+				off &= reg_field_max(reg, HDR_OFST_PKT_SIZE);
+
+			/* QMAP uplink deaggregation reads packet size from header */
+			val |= reg_bit(reg, HDR_OFST_PKT_SIZE_VALID);
+			val |= reg_encode(reg, HDR_OFST_PKT_SIZE, off);
 		}
 		/* For QMAP TX, metadata offset is 0 (modem assumes this) */
 		val |= reg_bit(reg, HDR_OFST_METADATA_VALID);
@@ -841,13 +850,10 @@ static void ipa_endpoint_init_hdr_ext(struct ipa_endpoint *endpoint)
 		val |= reg_bit(reg, HDR_ENDIANNESS);	/* big endian */
 
 		/* A QMAP header contains a 6 bit pad field at offset 0.
-		 * The RMNet driver assumes this field is meaningful in
-		 * packets it receives, and assumes the header's payload
-		 * length includes that padding.  The RMNet driver does
-		 * *not* pad packets it sends, however, so the pad field
-		 * (although 0) should be ignored.
+		 * RX endpoints and aggregated QMAP TX endpoints use the pad
+		 * field and include padding in the header's payload length.
 		 */
-		if (!endpoint->toward_ipa) {
+		if (!endpoint->toward_ipa || endpoint->config.aggregation) {
 			val |= reg_bit(reg, HDR_TOTAL_LEN_OR_PAD_VALID);
 			/* HDR_TOTAL_LEN_OR_PAD is 0 (pad, not total_len) */
 			val |= reg_bit(reg, HDR_PAYLOAD_LEN_INC_PADDING);
@@ -858,13 +864,17 @@ static void ipa_endpoint_init_hdr_ext(struct ipa_endpoint *endpoint)
 	/* HDR_PAYLOAD_LEN_INC_PADDING is 0 */
 	if (!endpoint->toward_ipa)
 		val |= reg_encode(reg, HDR_PAD_TO_ALIGNMENT, pad_align);
+	else if (endpoint->config.qmap && endpoint->config.aggregation)
+		val |= reg_encode(reg, HDR_PAD_TO_ALIGNMENT,
+				  ilog2(sizeof(u32)));
 
 	/* IPA v4.5 adds some most-significant bits to a few fields,
 	 * two of which are defined in the HDR (not HDR_EXT) register.
 	 */
 	if (ipa->version >= IPA_VERSION_4_5) {
 		/* HDR_TOTAL_LEN_OR_PAD_OFFSET is 0, so MSB is 0 */
-		if (endpoint->config.qmap && !endpoint->toward_ipa) {
+		if (endpoint->config.qmap &&
+		    (!endpoint->toward_ipa || endpoint->config.aggregation)) {
 			u32 mask = reg_field_max(reg, HDR_OFST_PKT_SIZE);
 			u32 off;     /* Field offset within header */
 

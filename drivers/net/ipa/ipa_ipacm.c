@@ -26,9 +26,47 @@
 #include "ipa_ipacm_rule.h"
 #include "ipa_ipacm_table.h"
 #include "ipa_qmi.h"
+#include "ipa_wdi.h"
 
 #define IPA_IPACM_HW_V4_1	15
 #define IPA_IPACM_EVENT_LIMIT	128
+#define IPA_IPACM_WLAN_CACHE_MAX	64
+
+#define IPA_WLAN_EVT_CLIENT_CONNECT	0
+#define IPA_WLAN_EVT_CLIENT_DISCONNECT	1
+#define IPA_WLAN_EVT_AP_CONNECT		6
+#define IPA_WLAN_EVT_AP_DISCONNECT	7
+#define IPA_WLAN_EVT_STA_CONNECT	8
+#define IPA_WLAN_EVT_STA_DISCONNECT	9
+#define IPA_WLAN_EVT_CLIENT_CONNECT_EX	10
+#define IPA_WLAN_HDR_ATTRIB_MAC_ADDR	0
+
+struct ipa_ipacm_wlan_msg {
+	char name[IPA_IPACM_NAME_MAX];
+	u8 mac_addr[ETH_ALEN];
+};
+
+struct ipa_ipacm_wlan_hdr_attrib {
+	u32 attrib_type;
+	u8 offset;
+	union {
+		u8 mac_addr[ETH_ALEN];
+		u8 sta_id;
+	} u;
+};
+
+struct ipa_ipacm_wlan_msg_ex {
+	char name[IPA_IPACM_NAME_MAX];
+	u8 num_of_attribs;
+	struct ipa_ipacm_wlan_hdr_attrib attribs[];
+};
+
+struct ipa_ipacm_wlan_cache_entry {
+	struct list_head node;
+	u8 type;
+	u16 len;
+	u8 data[];
+};
 
 static_assert(sizeof(struct ipa_ipacm_event) == 4);
 static_assert(sizeof(struct ipa_ipacm_query_interface) == 48);
@@ -37,6 +75,10 @@ static_assert(sizeof(struct ipa_ipacm_tx_prop) == 196);
 static_assert(sizeof(struct ipa_ipacm_rx_prop) == 160);
 static_assert(offsetof(struct ipa_ipacm_rx_prop, attrib.metadata) == 28);
 static_assert(sizeof(struct ipa_ipacm_header) == 172);
+static_assert(sizeof(struct ipa_ipacm_write_qmapid) == 8);
+static_assert(sizeof(struct ipa_ipacm_wlan_msg) == 38);
+static_assert(sizeof(struct ipa_ipacm_wlan_hdr_attrib) == 12);
+static_assert(offsetof(struct ipa_ipacm_wlan_msg_ex, attribs) == 36);
 
 struct ipa_ipacm_interface {
 	struct list_head node;
@@ -53,6 +95,8 @@ struct ipa_ipacm {
 	struct ipa *ipa;
 	struct mutex read_lock;
 	struct list_head interfaces;
+	struct list_head wlan_clients;
+	unsigned int wlan_client_count;
 	struct sk_buff_head events;
 	wait_queue_head_t wait;
 	bool closed;
@@ -64,11 +108,16 @@ static DEFINE_MUTEX(ipa_ipacm_device_lock);
 static void ipa_ipacm_free(struct kref *ref)
 {
 	struct ipa_ipacm *ctx = container_of(ref, struct ipa_ipacm, ref);
+	struct ipa_ipacm_wlan_cache_entry *entry, *next_entry;
 	struct ipa_ipacm_interface *iface, *next;
 
 	list_for_each_entry_safe(iface, next, &ctx->interfaces, node) {
 		list_del(&iface->node);
 		kfree(iface);
+	}
+	list_for_each_entry_safe(entry, next_entry, &ctx->wlan_clients, node) {
+		list_del(&entry->node);
+		kfree(entry);
 	}
 	skb_queue_purge(&ctx->events);
 	put_device(ctx->misc.parent);
@@ -113,9 +162,94 @@ static struct ipa_ipacm_interface *ipa_ipacm_find(struct ipa_ipacm *ctx, const c
 	return NULL;
 }
 
+static bool ipa_ipacm_wlan_is_connect(u8 type)
+{
+	return type == IPA_WLAN_EVT_CLIENT_CONNECT ||
+	       type == IPA_WLAN_EVT_AP_CONNECT ||
+	       type == IPA_WLAN_EVT_STA_CONNECT ||
+	       type == IPA_WLAN_EVT_CLIENT_CONNECT_EX;
+}
+
+static bool ipa_ipacm_wlan_is_disconnect(u8 type)
+{
+	return type == IPA_WLAN_EVT_CLIENT_DISCONNECT ||
+	       type == IPA_WLAN_EVT_AP_DISCONNECT ||
+	       type == IPA_WLAN_EVT_STA_DISCONNECT;
+}
+
+static bool ipa_ipacm_wlan_entry_matches_mac(const struct ipa_ipacm_wlan_cache_entry *entry,
+					     const u8 mac[ETH_ALEN])
+{
+	if (entry->type == IPA_WLAN_EVT_CLIENT_CONNECT_EX) {
+		const struct ipa_ipacm_wlan_msg_ex *msg_ex;
+		unsigned int i, max_attribs;
+
+		if (entry->len < sizeof(*msg_ex))
+			return false;
+		msg_ex = (const struct ipa_ipacm_wlan_msg_ex *)entry->data;
+		max_attribs = (entry->len - sizeof(*msg_ex)) /
+			      sizeof(struct ipa_ipacm_wlan_hdr_attrib);
+		if (msg_ex->num_of_attribs < max_attribs)
+			max_attribs = msg_ex->num_of_attribs;
+		for (i = 0; i < max_attribs; i++) {
+			if (msg_ex->attribs[i].attrib_type ==
+			    IPA_WLAN_HDR_ATTRIB_MAC_ADDR &&
+			    !memcmp(msg_ex->attribs[i].u.mac_addr, mac, ETH_ALEN))
+				return true;
+		}
+		return false;
+	}
+
+	if (entry->len >= sizeof(struct ipa_ipacm_wlan_msg)) {
+		const struct ipa_ipacm_wlan_msg *msg =
+			(const struct ipa_ipacm_wlan_msg *)entry->data;
+
+		return !memcmp(msg->mac_addr, mac, ETH_ALEN);
+	}
+
+	return false;
+}
+
+static void ipa_ipacm_wlan_cache_update(struct ipa_ipacm *ctx, u8 type,
+					const void *data, u16 len,
+					struct ipa_ipacm_wlan_cache_entry *new_entry)
+{
+	struct ipa_ipacm_wlan_cache_entry *entry, *next;
+
+	lockdep_assert_held(&ctx->events.lock);
+
+	if (new_entry) {
+		if (ctx->wlan_client_count >= IPA_IPACM_WLAN_CACHE_MAX) {
+			entry = list_first_entry(&ctx->wlan_clients,
+						 struct ipa_ipacm_wlan_cache_entry, node);
+			list_del(&entry->node);
+			kfree(entry);
+			ctx->wlan_client_count--;
+		}
+		list_add_tail(&new_entry->node, &ctx->wlan_clients);
+		ctx->wlan_client_count++;
+		return;
+	}
+
+	if (!ipa_ipacm_wlan_is_disconnect(type) ||
+	    len < sizeof(struct ipa_ipacm_wlan_msg))
+		return;
+
+	const struct ipa_ipacm_wlan_msg *discon = data;
+
+	list_for_each_entry_safe(entry, next, &ctx->wlan_clients, node) {
+		if (ipa_ipacm_wlan_entry_matches_mac(entry, discon->mac_addr)) {
+			list_del(&entry->node);
+			kfree(entry);
+			ctx->wlan_client_count--;
+		}
+	}
+}
+
 int ipa_legacy_wlan_event(struct device *ipa_dev, u8 type, const void *data, u16 len)
 {
 	const struct ipa_ipacm_event event = { .msg_type = type, .msg_len = len };
+	struct ipa_ipacm_wlan_cache_entry *cache_entry = NULL;
 	struct ipa_ipacm *ctx;
 	struct sk_buff *skb;
 	int ret = 0;
@@ -133,14 +267,28 @@ int ipa_legacy_wlan_event(struct device *ipa_dev, u8 type, const void *data, u16
 	if (len)
 		skb_put_data(skb, data, len);
 
-	scoped_guard(spinlock_irqsave, &ctx->events.lock) {
-		if (READ_ONCE(ctx->closed))
-			ret = -ENODEV;
-		else if (skb_queue_len(&ctx->events) >= IPA_IPACM_EVENT_LIMIT)
-			ret = -ENOSPC;
-		else
-			__skb_queue_tail(&ctx->events, skb);
+	if (len && ipa_ipacm_wlan_is_connect(type)) {
+		cache_entry = kmalloc(struct_size(cache_entry, data, len), GFP_ATOMIC);
+		if (cache_entry) {
+			cache_entry->type = type;
+			cache_entry->len = len;
+			memcpy(cache_entry->data, data, len);
+		}
 	}
+
+	scoped_guard(spinlock_irqsave, &ctx->events.lock) {
+		if (READ_ONCE(ctx->closed)) {
+			ret = -ENODEV;
+		} else {
+			ipa_ipacm_wlan_cache_update(ctx, type, data, len, cache_entry);
+			cache_entry = NULL;
+			if (skb_queue_len(&ctx->events) >= IPA_IPACM_EVENT_LIMIT)
+				ret = -ENOSPC;
+			else
+				__skb_queue_tail(&ctx->events, skb);
+		}
+	}
+	kfree(cache_entry);
 	if (ret)
 		kfree_skb(skb);
 	else
@@ -487,6 +635,89 @@ static int ipa_ipacm_query_endpoint(struct ipa_ipacm *ctx, unsigned long client)
 	return endpoint ? endpoint->endpoint_id : -ENODEV;
 }
 
+static long ipa_ipacm_write_qmapid(struct ipa_ipacm *ctx, void __user *arg)
+{
+	struct ipa_ipacm_write_qmapid req;
+	const struct ipa_endpoint *endpoint;
+	int ret;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+
+	endpoint = ipa_ipacm_client_endpoint(ctx->ipa, req.client);
+	if (IS_ERR(endpoint) || !endpoint || !endpoint->toward_ipa)
+		return -EINVAL;
+
+	if (req.client == IPA_IPACM_WLAN_PRODUCER) {
+		ret = ipa_wdi2_write_qmap_id(ctx->ipa, endpoint->endpoint_id,
+					     req.qmap_id);
+		if (ret)
+			return ret;
+	}
+
+	return copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;
+}
+
+static long ipa_ipacm_cleanup(struct ipa_ipacm *ctx)
+{
+	int ret;
+
+	ret = ipa_ipacm_table_cleanup(ctx->ipa);
+	if (ret)
+		return ret;
+	ret = ipa_ipacm_header_cleanup(ctx->ipa);
+	if (ret)
+		return ret;
+	return ipa_ipacm_nat_reset(ctx->ipa);
+}
+
+static long ipa_ipacm_query_wlan_client(struct ipa_ipacm *ctx)
+{
+	struct ipa_ipacm_wlan_cache_entry *entry;
+	struct sk_buff_head batch;
+	struct sk_buff *skb;
+	bool queued = false;
+	int ret = 0;
+
+	skb_queue_head_init(&batch);
+
+	scoped_guard(spinlock_irqsave, &ctx->events.lock) {
+		if (READ_ONCE(ctx->closed))
+			return -ENODEV;
+		list_for_each_entry(entry, &ctx->wlan_clients, node) {
+			const struct ipa_ipacm_event event = {
+				.msg_type = entry->type,
+				.msg_len = entry->len,
+			};
+
+			skb = alloc_skb(sizeof(event) + entry->len, GFP_ATOMIC);
+			if (!skb) {
+				ret = -ENOMEM;
+				break;
+			}
+			skb_put_data(skb, &event, sizeof(event));
+			skb_put_data(skb, entry->data, entry->len);
+			__skb_queue_tail(&batch, skb);
+		}
+		if (!ret) {
+			while ((skb = __skb_dequeue(&batch)) != NULL) {
+				if (skb_queue_len(&ctx->events) >= IPA_IPACM_EVENT_LIMIT) {
+					kfree_skb(skb);
+					break;
+				}
+				__skb_queue_tail(&ctx->events, skb);
+				queued = true;
+			}
+		}
+	}
+
+	__skb_queue_purge(&batch);
+	if (queued)
+		wake_up_interruptible(&ctx->wait);
+
+	return ret;
+}
+
 static long ipa_ipacm_ioctl_arg(struct file *file, unsigned int cmd, void __user *arg,
 			       unsigned int ptr_size)
 {
@@ -501,6 +732,8 @@ static long ipa_ipacm_ioctl_arg(struct file *file, unsigned int cmd, void __user
 	/* The endpoint query takes a client ID by value and returns its pipe. */
 	if (cmd == IPA_IPACM_QUERY_ENDPOINT)
 		return ipa_ipacm_query_endpoint(ctx, (unsigned long)arg);
+	if (cmd == IPA_IPACM_QUERY_WLAN_CLIENT)
+		return ipa_ipacm_query_wlan_client(ctx);
 	/* The legacy commands encode pointer width, while their payloads are fixed. */
 	if (_IOC_DIR(cmd) == (_IOC_READ | _IOC_WRITE) && _IOC_SIZE(cmd) == ptr_size) {
 		switch (_IOC_NR(cmd)) {
@@ -524,6 +757,12 @@ static long ipa_ipacm_ioctl_arg(struct file *file, unsigned int cmd, void __user
 	guard(mutex)(&ctx->lock);
 	if (!ctx->ipa)
 		return -ENODEV;
+	if (cmd == IPA_IPACM_CLEANUP)
+		return ipa_ipacm_cleanup(ctx);
+	if (_IOC_DIR(cmd) == (_IOC_READ | _IOC_WRITE) &&
+	    _IOC_SIZE(cmd) == ptr_size &&
+	    _IOC_NR(cmd) == IPA_IPACM_WRITE_QMAPID)
+		return ipa_ipacm_write_qmapid(ctx, arg);
 	ret = ipa_ipacm_header_ioctl(ctx->ipa, cmd, (unsigned long)arg, arg, ptr_size);
 	if (ret == -ENOIOCTLCMD)
 		ret = ipa_ipacm_table_ioctl(ctx->ipa, cmd, (unsigned long)arg, arg, ptr_size);
@@ -576,6 +815,7 @@ int ipa_ipacm_start(struct ipa *ipa)
 	ctx->ipa = ipa;
 	mutex_init(&ctx->read_lock);
 	INIT_LIST_HEAD(&ctx->interfaces);
+	INIT_LIST_HEAD(&ctx->wlan_clients);
 	skb_queue_head_init(&ctx->events);
 	init_waitqueue_head(&ctx->wait);
 	ctx->misc.minor = MISC_DYNAMIC_MINOR;
