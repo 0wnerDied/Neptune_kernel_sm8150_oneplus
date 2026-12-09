@@ -31,6 +31,47 @@ properties:
   reset-gpios: true
   port: true
 
+  samsung,dc-floor-dbv:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 2
+    maximum: 1023
+    default: 260
+    description:
+      Panel DBV threshold at and above which native current and ELVSS drive
+      operates without low-frequency PWM.
+
+  samsung,dc-min-pcc:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 256
+    maximum: 32768
+    default: 5161
+    description:
+      Minimum 15-bit DSPP PCC linear gain (32768 = 1.0) applied at DBV 1 when
+      panel DBV is held at samsung,dc-floor-dbv.
+
+  samsung,dc-rgb-offset-ppm:
+    $ref: /schemas/types.yaml#/definitions/int32-array
+    minItems: 3
+    maxItems: 3
+    items:
+      minimum: -250000
+      maximum: 250000
+    description:
+      Per-channel R, G and B gain offset in parts per million at DBV 0 for
+      90 Hz scanout, tapered linearly to zero at samsung,dc-floor-dbv.
+
+  samsung,dc-rgb-offset-60hz-ppm:
+    $ref: /schemas/types.yaml#/definitions/int32-array
+    minItems: 3
+    maxItems: 3
+    items:
+      minimum: -250000
+      maximum: 250000
+    description:
+      Per-channel R, G and B gain offset in parts per million at DBV 0 for
+      60 Hz scanout, tapered linearly to zero at samsung,dc-floor-dbv.
+      Defaults to two thirds of samsung,dc-rgb-offset-ppm when omitted.
+
 required:
   - compatible
   - reg
