@@ -130,6 +130,14 @@
 			qcom,dmic-sample-rate = <4800000>;
 			qcom,mad-dmic-rate-hz = <600000>;
 
+			qcom,hphl-jack-type-normally-closed;
+			qcom,mbhc-headset-vthreshold-microvolt = <2550000>;
+			qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
+			qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000
+								  500000 500000 500000
+								  500000 500000>;
+			qcom,typec-analog-mux = <&fsa4480>;
+
 			pinctrl-names = "default";
 			pinctrl-0 = <&tavil_irq>;
 			#sound-dai-cells = <1>;

@@ -1,3 +1,0 @@
-// SPDX-License-Identifier: BSD-3-Clause
-#include "sm8150-oneplus-guacamole-kgsl.dts"
-#include "sm8150-oneplus-guacamole-bluetooth.dtsi"

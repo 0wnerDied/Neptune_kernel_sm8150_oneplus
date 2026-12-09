@@ -56,6 +56,11 @@
 		avdd-supply = <&panel_avdd>;
 		reset-gpios = <&tlmm 6 GPIO_ACTIVE_LOW>;
 
+		samsung,dc-floor-dbv = <260>;
+		samsung,dc-min-pcc = <5161>;
+		samsung,dc-rgb-offset-ppm = <47000 (-2000) 35300>;
+		samsung,dc-rgb-offset-60hz-ppm = <31300 (-1300) 23500>;
+
 		pinctrl-0 = <&panel_te_state>;
 		pinctrl-names = "default";
 
@@ -69,6 +74,11 @@
 
 &goodix_fp {
 	panel = <&guacamole_panel>;
+};
+
+&touchscreen {
+	panel = <&guacamole_panel>;
+	oneplus,fingerprint = <&goodix_fp>;
 };
 
 &mdss_dsi0_out {
