@@ -607,6 +607,7 @@ struct tcpm_port {
 	struct power_supply_desc psy_desc;
 	enum power_supply_usb_type usb_type;
 	tcpm_sink_contract_fn set_sink_contract;
+	const struct tcpm_sink_contract_ops *sink_contract_ops;
 	void *sink_contract_data;
 
 	u32 bist_request;
@@ -3775,16 +3776,79 @@ static void tcpm_aug_supply_req_complete(struct tcpm_port *port, int result)
 
 static inline enum tcpm_state hard_reset_state(struct tcpm_port *port);
 
-static bool tcpm_apply_sink_contract(struct tcpm_port *port)
+static bool tcpm_has_sink_contract_handler(const struct tcpm_port *port)
 {
+	return port->sink_contract_ops || port->set_sink_contract;
+}
+
+static void tcpm_build_sink_contract(const struct tcpm_port *port,
+				     struct tcpm_sink_contract *contract)
+{
+	u32 cur_mv, diff_mv, max_mv, cur_ma;
+
+	contract->mode = port->pps_data.active ? TCPM_SINK_CONTRACT_PPS :
+						 TCPM_SINK_CONTRACT_FIXED;
+	contract->mv = port->req_supply_voltage;
+	contract->ma = port->req_current_limit;
+
+	cur_mv = max(port->supply_voltage, (u32)VSAFE5V);
+	diff_mv = cur_mv > port->req_supply_voltage ?
+		  cur_mv - port->req_supply_voltage :
+		  port->req_supply_voltage - cur_mv;
+
+	if (!port->pps_data.active &&
+	    port->supply_voltage != port->req_supply_voltage) {
+		max_mv = max(cur_mv, port->req_supply_voltage);
+		contract->standby_ma =
+			min(port->req_current_limit,
+			    (u32)(PD_P_SNK_STDBY_MW * 1000 / max_mv));
+	} else if (port->pps_data.active && diff_mv > 500) {
+		contract->standby_ma =
+			min(port->req_current_limit,
+			    (u32)(PD_P_SNK_STDBY_MW * 1000 / VSAFE5V));
+	} else {
+		cur_ma = port->current_limit ?: port->req_current_limit;
+		contract->standby_ma = min(cur_ma, port->req_current_limit);
+	}
+}
+
+static bool tcpm_prepare_sink_contract(struct tcpm_port *port)
+{
+	struct tcpm_sink_contract contract;
 	int ret;
 
-	if (!port->set_sink_contract)
+	if (!port->sink_contract_ops || !port->sink_contract_ops->prepare)
 		return true;
 
-	ret = port->set_sink_contract(port->sink_contract_data,
-				      port->req_supply_voltage,
-				      port->req_current_limit);
+	tcpm_build_sink_contract(port, &contract);
+	ret = port->sink_contract_ops->prepare(port->sink_contract_data,
+					       &contract);
+	if (!ret)
+		return true;
+
+	tcpm_log(port, "Failed to prepare sink contract: %d", ret);
+	tcpm_set_state(port, hard_reset_state(port), 0);
+	return false;
+}
+
+static bool tcpm_apply_sink_contract(struct tcpm_port *port)
+{
+	struct tcpm_sink_contract contract;
+	int ret;
+
+	if (!tcpm_has_sink_contract_handler(port))
+		return true;
+
+	if (port->sink_contract_ops) {
+		tcpm_build_sink_contract(port, &contract);
+		contract.standby_ma = contract.ma;
+		ret = port->sink_contract_ops->apply(port->sink_contract_data,
+						     &contract);
+	} else {
+		ret = port->set_sink_contract(port->sink_contract_data,
+					      port->req_supply_voltage,
+					      port->req_current_limit);
+	}
 	if (!ret) {
 		port->hard_reset_count = 0;
 		return true;
@@ -3799,6 +3863,10 @@ static void tcpm_release_sink_contract(struct tcpm_port *port)
 {
 	int ret;
 
+	if (port->sink_contract_ops) {
+		port->sink_contract_ops->release(port->sink_contract_data);
+		return;
+	}
 	if (!port->set_sink_contract)
 		return;
 
@@ -4499,6 +4567,78 @@ static int tcpm_pd_check_request(struct tcpm_port *port)
 #define min_power(x, y) min(pdo_max_power(x), pdo_max_power(y))
 #define min_current(x, y) min(pdo_max_current(x), pdo_max_current(y))
 
+static bool tcpm_pps_apdo_overlap(u32 src_pdo, u32 snk_pdo,
+				  u32 *min_mv, u32 *max_mv, u32 *max_ma)
+{
+	u32 lo, hi, ma;
+
+	if (pdo_type(src_pdo) != PDO_TYPE_APDO ||
+	    pdo_apdo_type(src_pdo) != APDO_TYPE_PPS ||
+	    pdo_type(snk_pdo) != PDO_TYPE_APDO ||
+	    pdo_apdo_type(snk_pdo) != APDO_TYPE_PPS)
+		return false;
+
+	lo = max(pdo_pps_apdo_min_voltage(src_pdo),
+		 pdo_pps_apdo_min_voltage(snk_pdo));
+	hi = min(pdo_pps_apdo_max_voltage(src_pdo),
+		 pdo_pps_apdo_max_voltage(snk_pdo));
+	ma = min(pdo_pps_apdo_max_current(src_pdo),
+		 pdo_pps_apdo_max_current(snk_pdo));
+	if (lo > hi || !ma)
+		return false;
+
+	if (min_mv)
+		*min_mv = lo;
+	if (max_mv)
+		*max_mv = hi;
+	if (max_ma)
+		*max_ma = ma;
+	return true;
+}
+
+static bool tcpm_find_best_pps_apdo(const struct tcpm_port *port,
+				    u32 *min_mv, u32 *max_mv, u32 *max_ma)
+{
+	unsigned int i, j;
+	u64 best_uw = 0;
+	u32 best_lo = 0, best_hi = 0, best_ma = 0;
+
+	for (i = 1; i < port->nr_source_caps; i++) {
+		u32 src_pdo = port->source_caps[i];
+
+		for (j = 0; j < port->nr_snk_pdo; j++) {
+			u32 lo, hi, ma;
+			u64 uw;
+
+			if (!tcpm_pps_apdo_overlap(src_pdo, port->snk_pdo[j],
+						   &lo, &hi, &ma))
+				continue;
+
+			uw = (u64)hi * ma;
+			if (uw / 1000 < port->operating_snk_mw)
+				continue;
+
+			if (uw > best_uw) {
+				best_uw = uw;
+				best_lo = lo;
+				best_hi = hi;
+				best_ma = ma;
+			}
+		}
+	}
+
+	if (!best_uw)
+		return false;
+
+	if (min_mv)
+		*min_mv = best_lo;
+	if (max_mv)
+		*max_mv = best_hi;
+	if (max_ma)
+		*max_ma = best_ma;
+	return true;
+}
+
 static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
 			      int *src_pdo)
 {
@@ -4530,9 +4670,7 @@ static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
 			min_src_mv = pdo_min_voltage(pdo);
 			break;
 		case PDO_TYPE_APDO:
-			if (pdo_apdo_type(pdo) == APDO_TYPE_PPS) {
-				port->pps_data.supported = true;
-			} else if (pdo_apdo_type(pdo) == APDO_TYPE_SPR_AVS) {
+			if (pdo_apdo_type(pdo) == APDO_TYPE_SPR_AVS) {
 				port->spr_avs_data.port_partner_src_status = SPR_AVS_SUPPORTED;
 				port->spr_avs_data.port_partner_src_pdo_index = i;
 			}
@@ -4597,6 +4735,8 @@ static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
 		}
 	}
 
+	port->pps_data.supported = tcpm_find_best_pps_apdo(port, NULL, NULL, NULL);
+
 	if (port->spr_avs_data.port_snk_status == SPR_AVS_UNKNOWN)
 		port->spr_avs_data.port_snk_status = SPR_AVS_NOT_SUPPORTED;
 
@@ -4619,45 +4759,55 @@ static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
 
 static unsigned int tcpm_pd_select_pps_apdo(struct tcpm_port *port)
 {
-	unsigned int i, src_ma, max_temp_mw = 0, max_op_ma, op_mw;
+	unsigned int i, j, max_temp_mw = 0, max_op_ma, op_mw;
 	unsigned int src_pdo = 0;
-	u32 pdo, src;
+	u64 best_cap_uw = 0;
+	u32 best_lo = 0, best_hi = 0, best_ma = 0;
 
 	for (i = 1; i < port->nr_source_caps; ++i) {
-		pdo = port->source_caps[i];
+		u32 pdo = port->source_caps[i];
 
-		switch (pdo_type(pdo)) {
-		case PDO_TYPE_APDO:
-			if (pdo_apdo_type(pdo) != APDO_TYPE_PPS) {
-				tcpm_log(port, "Not PPS APDO (source), ignoring");
-				continue;
-			}
-
-			if (port->pps_data.req_out_volt > pdo_pps_apdo_max_voltage(pdo) ||
-			    port->pps_data.req_out_volt < pdo_pps_apdo_min_voltage(pdo))
-				continue;
-
-			src_ma = pdo_pps_apdo_max_current(pdo);
-			max_op_ma = min(src_ma, port->pps_data.req_op_curr);
-			op_mw = max_op_ma * port->pps_data.req_out_volt / 1000;
-			if (op_mw > max_temp_mw) {
-				src_pdo = i;
-				max_temp_mw = op_mw;
-			}
-			break;
-		default:
+		if (pdo_type(pdo) != PDO_TYPE_APDO) {
 			tcpm_log(port, "Not APDO type (source), ignoring");
 			continue;
+		}
+		if (pdo_apdo_type(pdo) != APDO_TYPE_PPS) {
+			tcpm_log(port, "Not PPS APDO (source), ignoring");
+			continue;
+		}
+
+		for (j = 0; j < port->nr_snk_pdo; ++j) {
+			u32 lo, hi, ma;
+			u64 cap_uw;
+
+			if (!tcpm_pps_apdo_overlap(pdo, port->snk_pdo[j],
+						   &lo, &hi, &ma))
+				continue;
+
+			if (port->pps_data.req_out_volt > hi ||
+			    port->pps_data.req_out_volt < lo)
+				continue;
+
+			max_op_ma = min(ma, port->pps_data.req_op_curr);
+			op_mw = max_op_ma * port->pps_data.req_out_volt / 1000;
+			cap_uw = (u64)hi * ma;
+			if (op_mw > max_temp_mw ||
+			    (op_mw == max_temp_mw && cap_uw > best_cap_uw)) {
+				src_pdo = i;
+				max_temp_mw = op_mw;
+				best_cap_uw = cap_uw;
+				best_lo = lo;
+				best_hi = hi;
+				best_ma = ma;
+			}
 		}
 	}
 
 	if (src_pdo) {
-		src = port->source_caps[src_pdo];
-
-		port->pps_data.req_min_volt = pdo_pps_apdo_min_voltage(src);
-		port->pps_data.req_max_volt = pdo_pps_apdo_max_voltage(src);
-		port->pps_data.req_max_curr = pdo_pps_apdo_max_current(src);
-		port->pps_data.req_op_curr = min(port->pps_data.req_max_curr,
+		port->pps_data.req_min_volt = best_lo;
+		port->pps_data.req_max_volt = best_hi;
+		port->pps_data.req_max_curr = best_ma;
+		port->pps_data.req_op_curr = min(best_ma,
 						 port->pps_data.req_op_curr);
 	}
 
@@ -5962,7 +6112,7 @@ static void run_state_machine(struct tcpm_port *port)
 		tcpm_set_pd_capable(port, true);
 		tcpm_set_partner_usb_comm_capable(port,
 						  !!(port->source_caps[0] & PDO_FIXED_USB_COMM));
-		if (!port->set_sink_contract)
+		if (!tcpm_has_sink_contract_handler(port))
 			port->hard_reset_count = 0;
 		ret = tcpm_pd_send_request(port);
 		if (ret < 0) {
@@ -6003,6 +6153,8 @@ static void run_state_machine(struct tcpm_port *port)
 		}
 		break;
 	case SNK_TRANSITION_SINK:
+		if (!tcpm_prepare_sink_contract(port))
+			break;
 		if (port->spr_avs_data.active) {
 			if (abs(port->req_supply_voltage - port->supply_voltage) >
 			    SPR_AVS_AVS_SMALL_STEP_V * 1000) {
@@ -6040,17 +6192,20 @@ static void run_state_machine(struct tcpm_port *port)
 			 * continue to draw negotiated power without switching
 			 * to standby.
 			 */
-		} else if (port->supply_voltage != port->req_supply_voltage &&
-			   !port->pps_data.active &&
-			   (port->current_limit * port->supply_voltage / 1000 >
-			   PD_P_SNK_STDBY_MW)) {
-			u32 stdby_ma = PD_P_SNK_STDBY_MW * 1000 /
-				port->supply_voltage;
+		} else {
+			if (port->supply_voltage != port->req_supply_voltage &&
+			    !port->pps_data.active &&
+			    (port->current_limit * port->supply_voltage / 1000 >
+			     PD_P_SNK_STDBY_MW)) {
+				u32 stdby_ma = PD_P_SNK_STDBY_MW * 1000 /
+					port->supply_voltage;
 
-			tcpm_log(port, "Setting standby current %u mV @ %u mA",
-				 port->supply_voltage, stdby_ma);
-			tcpm_set_current_limit(port, stdby_ma,
-					       port->supply_voltage);
+				tcpm_log(port,
+					 "Setting standby current %u mV @ %u mA",
+					 port->supply_voltage, stdby_ma);
+				tcpm_set_current_limit(port, stdby_ma,
+						       port->supply_voltage);
+			}
 			tcpm_set_state(port, hard_reset_state(port),
 				       PD_T_PS_TRANSITION);
 		}
@@ -6887,7 +7042,7 @@ static void _tcpm_pd_vbus_on(struct tcpm_port *port)
 	case SNK_TRANSITION_SINK_VBUS:
 		if (!tcpm_apply_sink_contract(port))
 			break;
-		if (port->set_sink_contract)
+		if (tcpm_has_sink_contract_handler(port))
 			tcpm_set_current_limit(port, port->req_current_limit,
 					       port->req_supply_voltage);
 		port->explicit_contract = true;
@@ -7695,6 +7850,13 @@ static int tcpm_try_role(struct typec_port *p, int role)
 	return ret;
 }
 
+static bool tcpm_snk_ready_for_aug_req(const struct tcpm_port *port)
+{
+	return port->state == SNK_READY && !port->vdm_sm_running &&
+	       (!port->explicit_contract ||
+		port->vdm_discovery_state == VDM_DISCOVERY_COMPLETE);
+}
+
 static int tcpm_aug_set_op_curr(struct tcpm_port *port, u16 req_op_curr_ma)
 {
 	unsigned int target_mw;
@@ -7720,7 +7882,7 @@ static int tcpm_aug_set_op_curr(struct tcpm_port *port, u16 req_op_curr_ma)
 		goto port_unlock;
 	}
 
-	if (port->state != SNK_READY) {
+	if (!tcpm_snk_ready_for_aug_req(port)) {
 		ret = -EAGAIN;
 		goto port_unlock;
 	}
@@ -7783,7 +7945,7 @@ static int tcpm_aug_set_out_volt(struct tcpm_port *port, u16 req_out_volt_mv)
 		goto port_unlock;
 	}
 
-	if (port->state != SNK_READY) {
+	if (!tcpm_snk_ready_for_aug_req(port)) {
 		ret = -EAGAIN;
 		goto port_unlock;
 	}
@@ -7826,6 +7988,7 @@ swap_unlock:
 
 static int tcpm_pps_activate(struct tcpm_port *port, bool activate)
 {
+	u32 pps_min_mv = 0, pps_max_mv = 0, pps_max_ma = 0;
 	int ret = 0;
 
 	mutex_lock(&port->swap_lock);
@@ -7840,8 +8003,14 @@ static int tcpm_pps_activate(struct tcpm_port *port, bool activate)
 	if (!port->pps_data.active && !activate)
 		goto port_unlock;
 
-	if (port->state != SNK_READY) {
+	if (!tcpm_snk_ready_for_aug_req(port)) {
 		ret = -EAGAIN;
+		goto port_unlock;
+	}
+
+	if (activate && !tcpm_find_best_pps_apdo(port, &pps_min_mv, &pps_max_mv,
+						 &pps_max_ma)) {
+		ret = -EOPNOTSUPP;
 		goto port_unlock;
 	}
 
@@ -7861,8 +8030,14 @@ static int tcpm_pps_activate(struct tcpm_port *port, bool activate)
 
 	/* Trigger PPS request or move back to standard PDO contract */
 	if (activate) {
-		port->pps_data.req_out_volt = port->supply_voltage;
-		port->pps_data.req_op_curr = port->current_limit;
+		u32 seed_mv = clamp(port->supply_voltage, pps_min_mv, pps_max_mv);
+
+		seed_mv = rounddown(seed_mv, RDO_PROG_VOLT_MV_STEP);
+		if (seed_mv < pps_min_mv)
+			seed_mv = roundup(pps_min_mv, RDO_PROG_VOLT_MV_STEP);
+		port->pps_data.req_out_volt = seed_mv;
+		port->pps_data.req_op_curr = rounddown(pps_max_ma,
+						       RDO_PROG_CURR_MA_STEP);
 	}
 	mutex_unlock(&port->lock);
 
@@ -9132,6 +9307,7 @@ static void tcpm_unregister_sink_contract(void *data)
 	guard(mutex)(&port->lock);
 	tcpm_release_sink_contract(port);
 	port->set_sink_contract = NULL;
+	port->sink_contract_ops = NULL;
 	port->sink_contract_data = NULL;
 }
 
@@ -9162,7 +9338,7 @@ int devm_tcpm_register_sink_contract(struct device *dev,
 	guard(mutex)(&port->lock);
 	if (!port->registered)
 		return -EPROBE_DEFER;
-	if (port->set_sink_contract)
+	if (tcpm_has_sink_contract_handler(port))
 		return -EBUSY;
 
 	ret = devm_add_action(dev, tcpm_unregister_sink_contract, port);
@@ -9178,6 +9354,52 @@ int devm_tcpm_register_sink_contract(struct device *dev,
 	return 0;
 }
 EXPORT_SYMBOL_GPL(devm_tcpm_register_sink_contract);
+
+/**
+ * devm_tcpm_register_sink_contract_ops - Register sink contract transition ops
+ * @dev: charger consuming the port power supply
+ * @supplier: TCPM power supply linked as a supplier of @dev
+ * @ops: prepare, apply, and release callbacks for sink contracts
+ * @data: context for @ops
+ *
+ * TCPM serializes @ops with role and policy changes. Callbacks may sleep and
+ * must not reenter the port's policy engine. The supplier must outlive the
+ * registration.
+ *
+ * Return: 0 on success or a negative errno.
+ */
+int devm_tcpm_register_sink_contract_ops(struct device *dev,
+					 struct power_supply *supplier,
+					 const struct tcpm_sink_contract_ops *ops,
+					 void *data)
+{
+	struct tcpm_port *port;
+	int ret;
+
+	if (!supplier || supplier->desc->get_property != tcpm_psy_get_prop ||
+	    !ops || !ops->apply || !ops->release)
+		return -EINVAL;
+
+	port = power_supply_get_drvdata(supplier);
+	guard(mutex)(&port->lock);
+	if (!port->registered)
+		return -EPROBE_DEFER;
+	if (tcpm_has_sink_contract_handler(port))
+		return -EBUSY;
+
+	ret = devm_add_action(dev, tcpm_unregister_sink_contract, port);
+	if (ret)
+		return ret;
+
+	port->sink_contract_ops = ops;
+	port->sink_contract_data = data;
+	if (port->pwr_role == TYPEC_SINK && port->explicit_contract &&
+	    port->vbus_charge && port->vbus_present)
+		tcpm_apply_sink_contract(port);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(devm_tcpm_register_sink_contract_ops);
 
 static int devm_tcpm_psy_register(struct tcpm_port *port)
 {
