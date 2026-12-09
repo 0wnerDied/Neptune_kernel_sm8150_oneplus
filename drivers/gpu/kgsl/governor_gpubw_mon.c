@@ -7,12 +7,13 @@
 #include <linux/devfreq.h>
 #include <linux/devfreq-governor.h>
 #include <linux/math64.h>
-#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/time.h>
 
 #include "msm_adreno_devfreq.h"
 
 #define MIN_BUSY                1000
-#define LONG_FLOOR              50000
+#define LONG_FLOOR              20000
 #define HIST                    5
 #define TARGET                  80
 #define CAP                     75
@@ -23,7 +24,7 @@
 static void _update_cutoff(struct devfreq_msm_adreno_tz_data *priv,
 					unsigned int norm_max)
 {
-	int i;
+	u32 i;
 
 	priv->bus.max = norm_max;
 	for (i = 0; i < priv->bus.num; i++) {
@@ -156,11 +157,6 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 	int result;
 	int norm_ab;
 	unsigned long ab_mbytes = 0;
-	/*
-	 * Normalized AB should at max usage be the gpu_bimc frequency in MHz.
-	 * Start with a reasonable value and let the system push it up to max.
-	 */
-	static int norm_ab_max = 300;
 
 	if (priv == NULL)
 		return 0;
@@ -180,7 +176,8 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 	priv->bus.ram_time += b.ram_time;
 	priv->bus.ram_wait += b.ram_wait;
 
-	if (priv->bus.total_time < READ_ONCE(bus_profile->sampling_ms))
+	if (priv->bus.total_time <
+	    (u64)READ_ONCE(bus_profile->sampling_ms) * USEC_PER_MSEC)
 		return result;
 
 	bus_profile->flag = generate_hint(priv, b.buslevel, *freq,
@@ -195,9 +192,9 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 	} else if (bus_profile->flag) {
 		/* Re-calculate the AB percentage for a new IB vote */
 		norm_ab = div64_u64(priv->bus.ram_time, priv->bus.total_time);
-		if (norm_ab > norm_ab_max)
-			norm_ab_max = norm_ab;
-		bus_profile->percent_ab = (100 * norm_ab) / norm_ab_max;
+		if (norm_ab > priv->bus.norm_ab_max)
+			priv->bus.norm_ab_max = norm_ab;
+		bus_profile->percent_ab = (100 * norm_ab) / priv->bus.norm_ab_max;
 	}
 
 	priv->bus.total_time = 0;
@@ -206,14 +203,6 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 	priv->bus.ram_wait = 0;
 
 	return result;
-}
-
-static void gpubw_free_cutoffs(struct devfreq_msm_adreno_tz_data *priv)
-{
-	kfree(priv->bus.up);
-	kfree(priv->bus.down);
-	kfree(priv->bus.p_up);
-	kfree(priv->bus.p_down);
 }
 
 static int gpubw_start(struct devfreq *devfreq)
@@ -225,21 +214,20 @@ static int gpubw_start(struct devfreq *devfreq)
 					struct msm_busmon_extended_profile,
 					profile);
 	unsigned int t1, t2 = 2 * HIST;
-	int i, bus_size, ret;
+	u32 i;
+	int attr_idx, ret;
 
 	priv = bus_profile->private_data;
-	if (!priv->bus.num || !priv->bus.ib_kbps[priv->bus.num - 1])
+	if (!priv->bus.num || priv->bus.num > GPUBW_MAX_BUSLEVELS ||
+	    !priv->bus.ib_kbps[priv->bus.num - 1])
 		return -EINVAL;
-	bus_size = sizeof(u32) * priv->bus.num;
-	priv->bus.up = kzalloc(bus_size, GFP_KERNEL);
-	priv->bus.down = kzalloc(bus_size, GFP_KERNEL);
-	priv->bus.p_up = kzalloc(bus_size, GFP_KERNEL);
-	priv->bus.p_down = kzalloc(bus_size, GFP_KERNEL);
-	if (!priv->bus.up || !priv->bus.down ||
-	    !priv->bus.p_up || !priv->bus.p_down) {
-		ret = -ENOMEM;
-		goto free_cutoffs;
-	}
+
+	memset(priv->bus.up, 0, sizeof(priv->bus.up));
+	memset(priv->bus.down, 0, sizeof(priv->bus.down));
+	memset(priv->bus.p_up, 0, sizeof(priv->bus.p_up));
+	memset(priv->bus.p_down, 0, sizeof(priv->bus.p_down));
+	if (!priv->bus.norm_ab_max)
+		priv->bus.norm_ab_max = 300;
 
 	/* Set up the cut-over percentages for the bus calculation. */
 	for (i = 0; i < priv->bus.num; i++) {
@@ -260,10 +248,10 @@ static int gpubw_start(struct devfreq *devfreq)
 	priv->bus.p_up[priv->bus.num - 1] = 100;
 	_update_cutoff(priv, priv->bus.max);
 
-	bus_profile->sampling_ms = LONG_FLOOR;
+	bus_profile->sampling_ms = LONG_FLOOR / USEC_PER_MSEC;
 
-	for (i = 0; gpubw_attr_list[i]; i++) {
-		ret = device_create_file(&devfreq->dev, gpubw_attr_list[i]);
+	for (attr_idx = 0; gpubw_attr_list[attr_idx]; attr_idx++) {
+		ret = device_create_file(&devfreq->dev, gpubw_attr_list[attr_idx]);
 		if (ret)
 			goto remove_files;
 	}
@@ -272,23 +260,18 @@ static int gpubw_start(struct devfreq *devfreq)
 	return 0;
 
 remove_files:
-	while (i--)
-		device_remove_file(&devfreq->dev, gpubw_attr_list[i]);
-free_cutoffs:
-	gpubw_free_cutoffs(priv);
+	while (attr_idx--)
+		device_remove_file(&devfreq->dev, gpubw_attr_list[attr_idx]);
 	return ret;
 }
 
 static int gpubw_stop(struct devfreq *devfreq)
 {
-	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
 	int i;
 
 	for (i = 0; gpubw_attr_list[i] != NULL; i++)
 		device_remove_file(&devfreq->dev, gpubw_attr_list[i]);
 
-	if (priv)
-		gpubw_free_cutoffs(priv);
 	devfreq->data = NULL;
 	return 0;
 }
@@ -321,6 +304,7 @@ static int devfreq_gpubw_event_handler(struct devfreq *devfreq,
 				priv->bus.total_time = 0;
 				priv->bus.gpu_time = 0;
 				priv->bus.ram_time = 0;
+				priv->bus.ram_wait = 0;
 			}
 		}
 		break;
