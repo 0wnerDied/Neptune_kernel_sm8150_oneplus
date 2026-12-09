@@ -33,7 +33,7 @@ struct android_uevent_opts {
  * Returns: a pointer to the newly created device upon success, or an ERR_PTR
  * for the encountered error.
  */
-struct device *android_create_function_device(char *name, void *drvdata,
+struct device *android_create_function_device(const char *name, void *drvdata,
 		const struct attribute_group **groups);
 
 /**
@@ -43,10 +43,14 @@ struct device *android_create_function_device(char *name, void *drvdata,
  */
 void android_remove_function_device(struct device *dev);
 #else
+#include <linux/err.h>
 
+struct attribute_group;
+struct device;
 struct android_uevent_opts {};
 
-static inline struct device *android_create_function_device(char *name)
+static inline struct device *android_create_function_device(const char *name,
+		void *drvdata, const struct attribute_group **groups)
 {
 	return ERR_PTR(-ENODEV);
 }

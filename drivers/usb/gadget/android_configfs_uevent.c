@@ -280,7 +280,7 @@ void android_set_unconfigured(struct android_uevent_opts *opts)
 }
 EXPORT_SYMBOL_GPL(android_set_unconfigured);
 
-struct device *android_create_function_device(char *name, void *drvdata,
+struct device *android_create_function_device(const char *name, void *drvdata,
 	       const struct attribute_group **groups)
 {
 	struct android_uevent_opts *opts;
@@ -303,7 +303,13 @@ struct device *android_create_function_device(char *name, void *drvdata,
 	// device_create_with_groups can sleep, so we must unlock first
 	spin_unlock_irqrestore(&opts_lock, flags);
 	dev = device_create_with_groups(&android_usb_class, opts->dev,
-	       MKDEV(0, id), drvdata, groups, name);
+	       MKDEV(0, id), drvdata, groups, "%s", name);
+	if (IS_ERR(dev)) {
+		spin_lock_irqsave(&opts_lock, flags);
+		if (android_opts == opts)
+			ida_free(&opts->function_ida, id);
+		spin_unlock_irqrestore(&opts_lock, flags);
+	}
 	return dev;
 }
 EXPORT_SYMBOL_GPL(android_create_function_device);
@@ -312,8 +318,13 @@ void android_remove_function_device(struct device *dev)
 {
 	struct android_uevent_opts *opts;
 	unsigned long flags;
+	unsigned int id;
 
-	device_destroy(&android_usb_class, dev->devt);
+	if (IS_ERR_OR_NULL(dev))
+		return;
+
+	id = MINOR(dev->devt);
+	device_unregister(dev);
 
 	spin_lock_irqsave(&opts_lock, flags);
 	opts = android_opts;
@@ -322,7 +333,7 @@ void android_remove_function_device(struct device *dev)
 		return;
 	}
 
-	ida_free(&opts->function_ida, MINOR(dev->devt));
+	ida_free(&opts->function_ida, id);
 	spin_unlock_irqrestore(&opts_lock, flags);
 }
 EXPORT_SYMBOL_GPL(android_remove_function_device);
