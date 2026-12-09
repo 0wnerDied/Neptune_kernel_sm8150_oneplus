@@ -632,6 +632,33 @@ config ONEPLUS_AUDIO_SENSOR
 	  Enable this option with the OnePlus 7 Pro Android vendor image.
 	  The module is named oneplus-audio-sensor.
 
+config ONEPLUS_PROJECT_INFO
+	bool "OnePlus 7 Pro project_info and devinfo compatibility"
+	depends on ARCH_QCOM || COMPILE_TEST
+	depends on SYSFS
+	help
+	  Expose the legacy /sys/project_info, /proc/devinfo, and
+	  /proc/rf_cable_config interfaces expected by OnePlus 7 Pro Android
+	  userspace services. Hardware metadata is read from Qualcomm SMEM
+	  when available and falls back to command-line and guacamole
+	  defaults otherwise.
+
+config ONEPLUS_PARAM
+	bool "OnePlus 7 Pro /dev/param compatibility driver"
+	depends on ARCH_QCOM || COMPILE_TEST
+	help
+	  Expose the legacy /dev/param misc device backed by the param
+	  partition with an in-memory cache fallback for OnePlus vendor
+	  param HAL services.
+
+config ONEPLUS_HOUSTON
+	bool "OnePlus Houston and Control Center compatibility"
+	depends on ARCH_QCOM || COMPILE_TEST
+	help
+	  Expose the legacy /dev/ht_ctl, /dev/cc_ctl, Houston module
+	  parameters, and /proc/oneplus_brain_service interfaces expected
+	  by OnePlus Android performance services.
+
 config STMVL53L1
 	bool "STMicroelectronics VL53L1 camera ranging sensor"
 	depends on I2C && GPIOLIB && REGULATOR && NET && SYSFS && INPUT
