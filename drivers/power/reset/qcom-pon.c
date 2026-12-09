@@ -12,7 +12,15 @@
 #include <linux/reboot-mode.h>
 #include <linux/regmap.h>
 
+#define PON_PS_HOLD_RST_CTL		0x5a
+#define PON_PS_HOLD_RST_CTL2		0x5b
 #define PON_SOFT_RB_SPARE		0x8f
+
+#define PON_RESET_EN			BIT(7)
+#define PON_POWER_OFF_MASK		0x0f
+#define PON_POWER_OFF_WARM_RESET	0x01
+#define PON_POWER_OFF_SHUTDOWN		0x04
+#define PON_POWER_OFF_HARD_RESET	0x07
 
 #define GEN1_REASON_SHIFT		2
 #define GEN2_REASON_SHIFT		1
@@ -24,8 +32,47 @@ struct qcom_pon {
 	struct regmap *regmap;
 	u32 baseaddr;
 	struct reboot_mode_driver reboot_mode;
+	struct notifier_block reboot_nb;
 	long reason_shift;
 };
+
+static int qcom_pon_set_ps_hold_type(struct qcom_pon *pon, u8 type)
+{
+	int ret;
+
+	ret = regmap_update_bits(pon->regmap,
+				 pon->baseaddr + PON_PS_HOLD_RST_CTL2,
+				 PON_RESET_EN, 0);
+	if (ret)
+		return ret;
+
+	/* Wait 10 PMIC sleep clock cycles (~305 us) plus 50% margin. */
+	udelay(500);
+
+	ret = regmap_update_bits(pon->regmap,
+				 pon->baseaddr + PON_PS_HOLD_RST_CTL,
+				 PON_POWER_OFF_MASK, type);
+	if (ret)
+		return ret;
+
+	return regmap_update_bits(pon->regmap,
+				  pon->baseaddr + PON_PS_HOLD_RST_CTL2,
+				  PON_RESET_EN, PON_RESET_EN);
+}
+
+static int qcom_pon_reboot_notify(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct qcom_pon *pon = container_of(nb, struct qcom_pon, reboot_nb);
+
+	if (action == SYS_HALT || action == SYS_POWER_OFF)
+		qcom_pon_set_ps_hold_type(pon, PON_POWER_OFF_SHUTDOWN);
+	else if (action == SYS_RESTART &&
+		 reboot_mode != REBOOT_WARM && !oops_in_progress)
+		qcom_pon_set_ps_hold_type(pon, PON_POWER_OFF_HARD_RESET);
+
+	return NOTIFY_DONE;
+}
 
 static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 				    unsigned int magic)
@@ -78,6 +125,25 @@ static int qcom_pon_probe(struct platform_device *pdev)
 			dev_err(&pdev->dev, "can't register reboot mode\n");
 			return error;
 		}
+	}
+
+	if (reason_shift == GEN2_REASON_SHIFT) {
+		error = qcom_pon_set_ps_hold_type(pon,
+						  PON_POWER_OFF_WARM_RESET);
+		if (error)
+			dev_warn(&pdev->dev,
+				 "failed to arm PS_HOLD warm reset: %d\n",
+				 error);
+		if (panic_reboot_mode == REBOOT_UNDEFINED)
+			panic_reboot_mode = REBOOT_WARM;
+
+		pon->reboot_nb.notifier_call = qcom_pon_reboot_notify;
+		error = devm_register_reboot_notifier(&pdev->dev,
+						      &pon->reboot_nb);
+		if (error)
+			dev_warn(&pdev->dev,
+				 "failed to register PON reboot notifier: %d\n",
+				 error);
 	}
 
 	platform_set_drvdata(pdev, pon);
