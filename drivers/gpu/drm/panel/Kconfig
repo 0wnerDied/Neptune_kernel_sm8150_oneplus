@@ -982,9 +982,10 @@ config DRM_PANEL_SAMSUNG_ONEPLUS_DC_DIMMING
 	depends on DRM_PANEL_SAMSUNG_ONEPLUS_DSC=y && DRM_MSM=y && DRM_MSM_DPU
 	help
 	  Restore the Guacamole Android DC dimming switch. At low brightness
-	  combine the calibrated panel backlight floor with an MSM DPU layer
-	  covering the normal-screen composition. The panel returns to its
-	  standard brightness controls for always-on and fingerprint modes.
+	  clamp the S6E3HC2 panel DBV at the flicker-free hardware floor and
+	  scale linear exposure through 15-bit MSM DPU DSPP PCC coefficients
+	  with PingPong spatial dithering. The panel returns to its standard
+	  brightness controls for always-on and fingerprint modes.
 
 config DRM_PANEL_SAMSUNG_ONEPLUS_FOD
 	bool "OnePlus 7 Pro optical fingerprint display control"
