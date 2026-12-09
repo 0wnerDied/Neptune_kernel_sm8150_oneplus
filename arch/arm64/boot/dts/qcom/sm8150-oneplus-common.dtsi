@@ -418,6 +418,7 @@
 };
 
 &pon {
+	qcom,system-reset;
 	mode-bootloader = <0x2>;
 	mode-recovery = <0x1>;
 

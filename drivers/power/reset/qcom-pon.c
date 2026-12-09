@@ -5,6 +5,7 @@
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -12,7 +13,15 @@
 #include <linux/reboot-mode.h>
 #include <linux/regmap.h>
 
+#define PON_PS_HOLD_RST_CTL		0x5a
+#define PON_PS_HOLD_RST_CTL2		0x5b
 #define PON_SOFT_RB_SPARE		0x8f
+
+#define PON_RESET_EN			BIT(7)
+#define PON_POWER_OFF_MASK		0x0f
+#define PON_POWER_OFF_WARM_RESET	0x01
+#define PON_POWER_OFF_SHUTDOWN		0x04
+#define PON_POWER_OFF_HARD_RESET	0x07
 
 #define GEN1_REASON_SHIFT		2
 #define GEN2_REASON_SHIFT		1
@@ -24,8 +33,53 @@ struct qcom_pon {
 	struct regmap *regmap;
 	u32 baseaddr;
 	struct reboot_mode_driver reboot_mode;
+	struct notifier_block reboot_nb;
+	/* Serialize probe and reboot writes to PS_HOLD. */
+	struct mutex ps_hold_lock;
 	long reason_shift;
 };
+
+static int qcom_pon_set_ps_hold_type(struct qcom_pon *pon, u8 type)
+{
+	int ret, enable_ret;
+
+	ret = regmap_update_bits(pon->regmap,
+				 pon->baseaddr + PON_PS_HOLD_RST_CTL2,
+				 PON_RESET_EN, 0);
+	if (ret)
+		return ret;
+
+	/* Wait 10 PMIC sleep clock cycles (~305 us) plus 50% margin. */
+	udelay(500);
+
+	ret = regmap_update_bits(pon->regmap,
+				 pon->baseaddr + PON_PS_HOLD_RST_CTL,
+				 PON_POWER_OFF_MASK, type);
+	enable_ret = regmap_update_bits(pon->regmap,
+					pon->baseaddr + PON_PS_HOLD_RST_CTL2,
+					PON_RESET_EN, PON_RESET_EN);
+
+	return ret ?: enable_ret;
+}
+
+static int qcom_pon_reboot_notify(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct qcom_pon *pon = container_of(nb, struct qcom_pon, reboot_nb);
+	int ret = 0;
+
+	guard(mutex)(&pon->ps_hold_lock);
+
+	if (action == SYS_HALT || action == SYS_POWER_OFF)
+		ret = qcom_pon_set_ps_hold_type(pon, PON_POWER_OFF_SHUTDOWN);
+	else if (action == SYS_RESTART &&
+		 reboot_mode != REBOOT_WARM && !oops_in_progress)
+		ret = qcom_pon_set_ps_hold_type(pon, PON_POWER_OFF_HARD_RESET);
+
+	if (ret)
+		dev_err(pon->dev, "failed to configure PS_HOLD reset: %d\n", ret);
+	return NOTIFY_DONE;
+}
 
 static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 				    unsigned int magic)
@@ -81,8 +135,34 @@ static int qcom_pon_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, pon);
+	error = devm_of_platform_populate(&pdev->dev);
+	if (error)
+		return error;
 
-	return devm_of_platform_populate(&pdev->dev);
+	if (of_device_is_compatible(pdev->dev.of_node, "qcom,pm8998-pon") &&
+	    of_property_read_bool(pdev->dev.of_node, "qcom,system-reset")) {
+		mutex_init(&pon->ps_hold_lock);
+		guard(mutex)(&pon->ps_hold_lock);
+
+		pon->reboot_nb.notifier_call = qcom_pon_reboot_notify;
+		error = devm_register_reboot_notifier(&pdev->dev,
+						      &pon->reboot_nb);
+		if (error) {
+			dev_warn(&pdev->dev,
+				 "failed to register PON reboot notifier: %d\n",
+				 error);
+			return 0;
+		}
+
+		error = qcom_pon_set_ps_hold_type(pon,
+						  PON_POWER_OFF_WARM_RESET);
+		if (error)
+			dev_warn(&pdev->dev,
+				 "failed to arm PS_HOLD warm reset: %d\n",
+				 error);
+	}
+
+	return 0;
 }
 
 static const struct of_device_id qcom_pon_id_table[] = {
@@ -91,7 +171,7 @@ static const struct of_device_id qcom_pon_id_table[] = {
 	{ .compatible = "qcom,pms405-pon", .data = (void *)GEN1_REASON_SHIFT },
 	{ .compatible = "qcom,pm8998-pon", .data = (void *)GEN2_REASON_SHIFT },
 	{ .compatible = "qcom,pmk8350-pon", .data = (void *)GEN2_REASON_SHIFT },
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, qcom_pon_id_table);
 
