@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/cgroup.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 
 #include "sched.h"
@@ -14,6 +15,7 @@ enum schedtune_compat_flag {
 
 struct schedtune_compat {
 	struct cgroup_subsys_state css;
+	struct mutex boost_lock;
 	unsigned int boost;
 	bool flags[SCHEDTUNE_NUM_FLAGS];
 };
@@ -58,6 +60,8 @@ static struct cgroup_subsys_state *schedtune_css_alloc(struct cgroup_subsys_stat
 	if (!st)
 		return ERR_PTR(-ENOMEM);
 
+	mutex_init(&st->boost_lock);
+
 	return &st->css;
 }
 
@@ -92,7 +96,7 @@ static void schedtune_attach(struct cgroup_taskset *tset)
 	struct cgroup_subsys_state *css;
 	struct task_struct *task;
 
-	if (!static_branch_unlikely(&schedtune_compat_used))
+	if (!static_branch_unlikely(&schedtune_compat_used) || !uclamp_is_used())
 		return;
 
 	cgroup_taskset_for_each(task, css, tset)
@@ -106,15 +110,21 @@ static u64 schedtune_boost_read(struct cgroup_subsys_state *css, struct cftype *
 
 static int schedtune_boost_write(struct cgroup_subsys_state *css, struct cftype *cft, u64 boost)
 {
+	struct schedtune_compat *st = css_schedtune(css);
 	struct css_task_iter it;
 	struct task_struct *task;
 
 	if (boost > 100)
 		return -EINVAL;
+
+	guard(mutex)(&st->boost_lock);
+	if (st->boost == boost)
+		return 0;
+
 	if (boost)
 		schedtune_enable_boost();
 
-	WRITE_ONCE(css_schedtune(css)->boost, boost);
+	WRITE_ONCE(st->boost, boost);
 	css_task_iter_start(css, 0, &it);
 	while ((task = css_task_iter_next(&it)))
 		uclamp_update_active(task);
