@@ -302,17 +302,9 @@ int camss_jpeg_run(struct camss_jpeg *jpeg, enum camss_jpeg_engine kind,
 	if (READ_ONCE(*cancelled))
 		return -ECANCELED;
 
-	ret = icc_set_bw(jpeg->axi, JPEG_AXI_BW, JPEG_AXI_BW);
-	if (ret)
-		return ret;
-
 	ret = pm_runtime_resume_and_get(jpeg->dev);
 	if (ret < 0)
-		goto clear_bw;
-
-	ret = clk_bulk_prepare_enable(ARRAY_SIZE(jpeg->clocks), jpeg->clocks);
-	if (ret)
-		goto put_pm;
+		return ret;
 
 	enable_irq(hw->irq);
 	ret = camss_jpeg_hw_reset(hw);
@@ -328,13 +320,37 @@ int camss_jpeg_run(struct camss_jpeg *jpeg, enum camss_jpeg_engine kind,
 	writel(0, hw->base + hw->regs->irq_mask);
 	writel(U32_MAX, hw->base + hw->regs->irq_clear);
 	disable_irq(hw->irq);
-	clk_bulk_disable_unprepare(ARRAY_SIZE(jpeg->clocks), jpeg->clocks);
-put_pm:
-	pm_runtime_put_sync_suspend(jpeg->dev);
-clear_bw:
-	icc_set_bw(jpeg->axi, 0, 0);
+
+	pm_runtime_mark_last_busy(jpeg->dev);
+	pm_runtime_put_autosuspend(jpeg->dev);
 
 	return ret;
+}
+
+static int camss_jpeg_runtime_resume(struct device *dev)
+{
+	struct camss_jpeg *jpeg = dev_get_drvdata(dev);
+	int ret;
+
+	ret = icc_set_bw(jpeg->axi, JPEG_AXI_BW, JPEG_AXI_BW);
+	if (ret)
+		return ret;
+
+	ret = clk_bulk_prepare_enable(ARRAY_SIZE(jpeg->clocks), jpeg->clocks);
+	if (ret)
+		icc_set_bw(jpeg->axi, 0, 0);
+
+	return ret;
+}
+
+static int camss_jpeg_runtime_suspend(struct device *dev)
+{
+	struct camss_jpeg *jpeg = dev_get_drvdata(dev);
+
+	clk_bulk_disable_unprepare(ARRAY_SIZE(jpeg->clocks), jpeg->clocks);
+	icc_set_bw(jpeg->axi, 0, 0);
+
+	return 0;
 }
 
 struct camss_jpeg *camss_jpeg_get(struct device *consumer)
@@ -427,8 +443,15 @@ static int camss_jpeg_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, ret, "cannot request JPEG interrupt\n");
 	}
 
+	pm_runtime_set_autosuspend_delay(dev, 100);
+	pm_runtime_use_autosuspend(dev);
 	return devm_pm_runtime_enable(dev);
 }
+
+static const struct dev_pm_ops camss_jpeg_pm_ops = {
+	RUNTIME_PM_OPS(camss_jpeg_runtime_suspend, camss_jpeg_runtime_resume, NULL)
+	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+};
 
 static const struct of_device_id camss_jpeg_of_match[] = {
 	{ .compatible = "qcom,sm8150-cam-jpeg" },
@@ -440,6 +463,7 @@ static struct platform_driver camss_jpeg_driver = {
 	.driver = {
 		.name = "qcom-sm8150-cam-jpeg",
 		.of_match_table = camss_jpeg_of_match,
+		.pm = pm_ptr(&camss_jpeg_pm_ops),
 	},
 };
 builtin_platform_driver(camss_jpeg_driver);

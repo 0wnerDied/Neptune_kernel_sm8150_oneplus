@@ -202,13 +202,28 @@ static void camss_icp_hfi_fault(struct camss_icp_hfi *hfi, int error)
 	}
 }
 
+static u32 camss_icp_hfi_ring_copy(__le32 *ring, u32 write,
+				   const void *src, size_t len)
+{
+	u32 words = len / sizeof(*ring);
+	u32 first = min_t(u32, words, ICP_HFI_RING_WORDS - write);
+
+	memcpy(ring + write, src, first * sizeof(*ring));
+	if (words > first)
+		memcpy(ring, (const u8 *)src + first * sizeof(*ring),
+		       (words - first) * sizeof(*ring));
+
+	return (write + words) & (ICP_HFI_RING_WORDS - 1);
+}
+
 static int camss_icp_hfi_send(struct camss_icp_hfi *hfi,
-			      const struct icp_hfi_packet *cmd, size_t len)
+			      const struct icp_hfi_packet *cmd, size_t len,
+			      const void *payload, size_t payload_len)
 {
 	struct icp_hfi_queue *queue = &hfi->mem->table.queue[ICP_HFI_COMMAND];
 	__le32 *ring = hfi->mem->cmd;
-	u32 words = len / sizeof(*ring);
-	u32 read, write, first;
+	u32 words = (len + payload_len) / sizeof(*ring);
+	u32 read, write;
 
 	read = le32_to_cpu(READ_ONCE(queue->read.value));
 	write = le32_to_cpu(READ_ONCE(queue->write.value));
@@ -219,27 +234,27 @@ static int camss_icp_hfi_send(struct camss_icp_hfi *hfi,
 		return -ENOSPC;
 
 	dma_mb();
-	first = min_t(u32, words, ICP_HFI_RING_WORDS - write);
-	memcpy(ring + write, cmd, first * sizeof(*ring));
-	memcpy(ring, (const u8 *)cmd + first * sizeof(*ring),
-	       (words - first) * sizeof(*ring));
+	write = camss_icp_hfi_ring_copy(ring, write, cmd, len);
+	if (payload_len)
+		write = camss_icp_hfi_ring_copy(ring, write, payload, payload_len);
 	dma_wmb();
-	WRITE_ONCE(queue->write.value,
-		   cpu_to_le32((write + words) & (ICP_HFI_RING_WORDS - 1)));
+	WRITE_ONCE(queue->write.value, cpu_to_le32(write));
 	writel(1, hfi->base + ICP_A5_DOORBELL);
 
 	return 0;
 }
 
-static int camss_icp_hfi_xfer(struct camss_icp_hfi *hfi,
-			      const struct icp_hfi_packet *cmd, size_t len,
-			      u32 type, void *reply, size_t reply_size)
+static int camss_icp_hfi_xfer_parts(struct camss_icp_hfi *hfi,
+				    const struct icp_hfi_packet *cmd, size_t len,
+				    const void *payload, size_t payload_len,
+				    u32 type, void *reply, size_t reply_size)
 {
 	unsigned long flags;
+	size_t total = len + payload_len;
 	int ret;
 
 	if (len < sizeof(*cmd) || len % sizeof(__le32) ||
-	    le32_to_cpu(cmd->size) != len)
+	    payload_len % sizeof(__le32) || le32_to_cpu(cmd->size) != total)
 		return -EINVAL;
 
 	mutex_lock(&hfi->tx_lock);
@@ -253,7 +268,7 @@ static int camss_icp_hfi_xfer(struct camss_icp_hfi *hfi,
 	hfi->reply = reply;
 	hfi->reply_size = reply_size;
 	hfi->reply_type = type;
-	ret = camss_icp_hfi_send(hfi, cmd, len);
+	ret = camss_icp_hfi_send(hfi, cmd, len, payload, payload_len);
 	if (ret) {
 		camss_icp_hfi_fault(hfi, ret);
 		goto unlock_rx;
@@ -278,6 +293,14 @@ unlock_rx:
 	spin_unlock_irqrestore(&hfi->rx_lock, flags);
 	mutex_unlock(&hfi->tx_lock);
 	return ret;
+}
+
+static int camss_icp_hfi_xfer(struct camss_icp_hfi *hfi,
+			      const struct icp_hfi_packet *cmd, size_t len,
+			      u32 type, void *reply, size_t reply_size)
+{
+	return camss_icp_hfi_xfer_parts(hfi, cmd, len, NULL, 0,
+					type, reply, reply_size);
 }
 
 static int camss_icp_hfi_read(struct camss_icp_hfi *hfi)
@@ -608,41 +631,34 @@ static int camss_icp_hfi_async(struct camss_icp_hfi *hfi,
 			      const void *payload, size_t len,
 			      struct icp_hfi_async_ack *reply, u32 reply_words)
 {
-	size_t size = sizeof(struct icp_hfi_async) + len;
-	struct icp_hfi_async *cmd;
+	struct icp_hfi_async cmd = {
+		.header.size = cpu_to_le32(sizeof(cmd) + len),
+		.header.type = cpu_to_le32(ICP_HFI_CMD_ASYNC_DIRECT),
+		.opcode = cpu_to_le32(opcode),
+		.request_id = cpu_to_le64(request_id),
+		.num_handles = cpu_to_le32(1),
+		.firmware_handle = cpu_to_le32(session->firmware_handle),
+	};
 	int ret;
 
 	if (!session->firmware_handle)
 		return -EINVAL;
 
-	cmd = kzalloc(size, GFP_KERNEL);
-	if (!cmd)
-		return -ENOMEM;
-
-	cmd->header.size = cpu_to_le32(size);
-	cmd->header.type = cpu_to_le32(ICP_HFI_CMD_ASYNC_DIRECT);
-	cmd->opcode = cpu_to_le32(opcode);
-	cmd->cookie = cpu_to_le64(++hfi->sequence);
-	cmd->request_id = cpu_to_le64(request_id);
-	cmd->num_handles = cpu_to_le32(1);
-	cmd->firmware_handle = cpu_to_le32(session->firmware_handle);
-	memcpy(cmd->payload, payload, len);
-	ret = camss_icp_hfi_xfer(hfi, (const struct icp_hfi_packet *)cmd, size,
-				 ICP_HFI_MSG_ASYNC_DIRECT_ACK, reply,
-				 offsetof(struct icp_hfi_async_ack, payload[reply_words]));
+	cmd.cookie = cpu_to_le64(++hfi->sequence);
+	ret = camss_icp_hfi_xfer_parts(hfi, &cmd.header, sizeof(cmd), payload, len,
+				       ICP_HFI_MSG_ASYNC_DIRECT_ACK, reply,
+				       offsetof(struct icp_hfi_async_ack, payload[reply_words]));
 	if (ret)
-		goto free_cmd;
+		return ret;
 
-	if (reply->opcode != cmd->opcode || reply->cookie != cmd->cookie ||
-	    reply->request_id != cmd->request_id) {
+	if (reply->opcode != cmd.opcode || reply->cookie != cmd.cookie ||
+	    reply->request_id != cmd.request_id) {
 		ret = -EPROTO;
 		camss_icp_hfi_invalidate(hfi, ret);
 	} else if (le32_to_cpu(reply->error) || le32_to_cpu(reply->payload[0])) {
 		ret = -EREMOTEIO;
 	}
 
-free_cmd:
-	kfree(cmd);
 	return ret;
 }
 

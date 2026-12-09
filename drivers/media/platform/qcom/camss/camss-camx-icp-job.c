@@ -46,6 +46,7 @@ struct camx_icp_job {
 	struct device *dma_device;
 	void *shadow;
 	dma_addr_t shadow_dma;
+	int shadow_slot;
 	size_t used;
 	u64 request_id;
 	u64 config_generation;
@@ -960,7 +961,87 @@ static int camx_icp_read_frame_controls(struct camx_icp_job_context *ctx,
 	return remaining ? -EINVAL : 0;
 }
 
-static void camx_icp_job_free(struct camx_icp_job *job, bool signal, int error)
+static struct camx_icp_job *camx_icp_job_alloc(struct camx_icp_device *dev)
+{
+	struct camx_icp_job *job;
+
+	scoped_guard(spinlock, &dev->jobs_lock) {
+		job = list_first_entry_or_null(&dev->free_jobs, struct camx_icp_job, entry);
+		if (job) {
+			list_del(&job->entry);
+			dev->free_jobs_count--;
+		}
+	}
+	if (job)
+		memset(job, 0, sizeof(*job));
+	else
+		job = kzalloc(sizeof(*job), GFP_KERNEL_ACCOUNT);
+	if (job)
+		job->shadow_slot = -1;
+
+	return job;
+}
+
+static int camx_icp_shadow_acquire(struct camx_icp_device *dev, struct camx_icp_job *job)
+{
+	int slot_idx = -1, empty_idx = -1;
+	void *cpu = NULL;
+	dma_addr_t dma = 0;
+
+	scoped_guard(spinlock, &dev->jobs_lock) {
+		for (unsigned int i = 0; i < CAMX_ICP_SHADOW_SLOTS; i++) {
+			if (dev->shadow_slots[i].in_use)
+				continue;
+			if (dev->shadow_slots[i].cpu) {
+				slot_idx = i;
+				break;
+			}
+			if (empty_idx < 0)
+				empty_idx = i;
+		}
+		if (slot_idx < 0)
+			slot_idx = empty_idx;
+		if (slot_idx >= 0) {
+			dev->shadow_slots[slot_idx].in_use = true;
+			cpu = dev->shadow_slots[slot_idx].cpu;
+			dma = dev->shadow_slots[slot_idx].dma;
+		}
+	}
+
+	if (!cpu) {
+		cpu = dma_alloc_coherent(job->dma_device, CAMX_ICP_SHADOW_SIZE,
+					 &dma, GFP_KERNEL);
+		if (!cpu) {
+			if (slot_idx >= 0) {
+				scoped_guard(spinlock, &dev->jobs_lock)
+					dev->shadow_slots[slot_idx].in_use = false;
+			}
+			return -ENOMEM;
+		}
+		if (upper_32_bits(dma) || CAMX_ICP_SHADOW_SIZE - 1 > U32_MAX - dma) {
+			dma_free_coherent(job->dma_device, CAMX_ICP_SHADOW_SIZE, cpu, dma);
+			if (slot_idx >= 0) {
+				scoped_guard(spinlock, &dev->jobs_lock)
+					dev->shadow_slots[slot_idx].in_use = false;
+			}
+			return -ERANGE;
+		}
+		if (slot_idx >= 0) {
+			scoped_guard(spinlock, &dev->jobs_lock) {
+				dev->shadow_slots[slot_idx].cpu = cpu;
+				dev->shadow_slots[slot_idx].dma = dma;
+			}
+		}
+	}
+
+	job->shadow_slot = slot_idx;
+	job->shadow = cpu;
+	job->shadow_dma = dma;
+	return 0;
+}
+
+static void camx_icp_job_free(struct camx_icp_device *dev, struct camx_icp_job *job,
+			      bool signal, int error)
 {
 	unsigned int i;
 
@@ -973,10 +1054,19 @@ static void camx_icp_job_free(struct camx_icp_job *job, bool signal, int error)
 	}
 	for (i = 0; i < job->num_buffers; i++)
 		cam_crm_mem_put(job->buffers[i].buffer);
-	if (job->shadow)
+	if (job->shadow_slot < 0 && job->shadow)
 		dma_free_coherent(job->dma_device, CAMX_ICP_SHADOW_SIZE, job->shadow, job->shadow_dma);
 
 	kfree(job->reconfigure);
+	scoped_guard(spinlock, &dev->jobs_lock) {
+		if (job->shadow_slot >= 0)
+			dev->shadow_slots[job->shadow_slot].in_use = false;
+		if (dev->free_jobs_count < CAMX_ICP_SHADOW_SLOTS) {
+			list_add(&job->entry, &dev->free_jobs);
+			dev->free_jobs_count++;
+			job = NULL;
+		}
+	}
 	kfree(job);
 }
 
@@ -1034,6 +1124,20 @@ static int camx_icp_run_job(struct camx_icp_device *dev, const struct camx_icp_j
 	}
 
 	dma_wmb();
+	if (job->shadow_slot >= 0) {
+		struct camx_icp_shadow_slot *slot = &dev->shadow_slots[job->shadow_slot];
+
+		if (!slot->mapped) {
+			ret = camss_icp_session_map(dev->hw, &dev->session, slot->dma,
+						    CAMX_ICP_SHADOW_SIZE, true);
+			if (ret)
+				return ret;
+			slot->mapped = true;
+		}
+		return camss_icp_session_process(dev->hw, &dev->session, &job->frame,
+						 job->request_id, &job->vote);
+	}
+
 	ret = camss_icp_session_map(dev->hw, &dev->session, job->shadow_dma, used, true);
 	if (ret)
 		return ret;
@@ -1063,7 +1167,7 @@ static void camx_icp_job_worker(struct work_struct *work)
 			return;
 
 		ret = camx_icp_run_job(dev, job);
-		camx_icp_job_free(job, true, ret);
+		camx_icp_job_free(dev, job, true, ret);
 		spin_lock(&dev->jobs_lock);
 		dev->active_request = 0;
 		spin_unlock(&dev->jobs_lock);
@@ -1074,6 +1178,7 @@ static void camx_icp_job_worker(struct work_struct *work)
 void camx_icp_jobs_init(struct camx_icp_device *dev)
 {
 	INIT_LIST_HEAD(&dev->jobs);
+	INIT_LIST_HEAD(&dev->free_jobs);
 	spin_lock_init(&dev->jobs_lock);
 	atomic_set(&dev->pending, 0);
 	INIT_WORK(&dev->work, camx_icp_job_worker);
@@ -1085,6 +1190,33 @@ void camx_icp_jobs_stop(struct camx_icp_device *dev)
 	flush_work(&dev->work);
 	dev->config = dev->active_config;
 	dev->config_generation = dev->active_generation;
+}
+
+void camx_icp_jobs_release(struct camx_icp_device *dev)
+{
+	struct device *dma_dev = camss_icp_dma_device(dev->hw);
+	struct camx_icp_job *job, *next;
+
+	for (unsigned int i = 0; i < CAMX_ICP_SHADOW_SLOTS; i++) {
+		struct camx_icp_shadow_slot *slot = &dev->shadow_slots[i];
+
+		if (slot->mapped) {
+			camss_icp_session_map(dev->hw, &dev->session, slot->dma,
+					      CAMX_ICP_SHADOW_SIZE, false);
+			slot->mapped = false;
+		}
+		if (slot->cpu) {
+			dma_free_coherent(dma_dev, CAMX_ICP_SHADOW_SIZE, slot->cpu, slot->dma);
+			slot->cpu = NULL;
+		}
+		slot->in_use = false;
+	}
+
+	list_for_each_entry_safe(job, next, &dev->free_jobs, entry) {
+		list_del(&job->entry);
+		kfree(job);
+	}
+	dev->free_jobs_count = 0;
 }
 
 int camx_icp_job_cancel(struct camx_icp_device *dev, u64 request_id)
@@ -1105,7 +1237,7 @@ int camx_icp_job_cancel(struct camx_icp_device *dev, u64 request_id)
 		}
 		list_del(&job->entry);
 		spin_unlock(&dev->jobs_lock);
-		camx_icp_job_free(job, true, -ECANCELED);
+		camx_icp_job_free(dev, job, true, -ECANCELED);
 		atomic_dec(&dev->pending);
 		return 0;
 	}
@@ -1129,7 +1261,7 @@ int camx_icp_queue_frame(struct camx_icp_device *dev, struct cam_crm_memory *mem
 	if (atomic_read(&dev->pending) >= CAMX_ICP_MAX_REQUESTS)
 		return -ENOSPC;
 
-	job = kzalloc(sizeof(*job), GFP_KERNEL_ACCOUNT);
+	job = camx_icp_job_alloc(dev);
 	if (!job)
 		return -ENOMEM;
 
@@ -1156,16 +1288,9 @@ int camx_icp_queue_frame(struct camx_icp_device *dev, struct cam_crm_memory *mem
 		ret = -EINVAL;
 		goto fail;
 	}
-	job->shadow = dma_alloc_coherent(job->dma_device, CAMX_ICP_SHADOW_SIZE,
-					 &job->shadow_dma, GFP_KERNEL);
-	if (!job->shadow) {
-		ret = -ENOMEM;
+	ret = camx_icp_shadow_acquire(dev, job);
+	if (ret)
 		goto fail;
-	}
-	if (upper_32_bits(job->shadow_dma) || CAMX_ICP_SHADOW_SIZE - 1 > U32_MAX - job->shadow_dma) {
-		ret = -ERANGE;
-		goto fail;
-	}
 
 	if (job->bps)
 		ret = camx_icp_prepare_bps(&ctx);
@@ -1196,6 +1321,6 @@ int camx_icp_queue_frame(struct camx_icp_device *dev, struct cam_crm_memory *mem
 	return 0;
 
 fail:
-	camx_icp_job_free(job, false, 0);
+	camx_icp_job_free(dev, job, false, 0);
 	return ret;
 }

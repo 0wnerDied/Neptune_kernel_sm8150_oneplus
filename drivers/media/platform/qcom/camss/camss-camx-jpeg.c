@@ -118,10 +118,16 @@ static int camx_jpeg_wait_input(const struct camx_jpeg_job *job)
 
 static void camx_jpeg_sync_planes(const struct camx_jpeg_plane *planes, bool for_device)
 {
-	unsigned int i;
+	unsigned int i, j;
 
 	for (i = 0; i < CAMSS_JPEG_MAX_PLANES && planes[i].buffer; i++) {
 		const struct cam_crm_dma_view *dma = &planes[i].dma;
+
+		for (j = 0; j < i; j++)
+			if (planes[j].dma.sgt == dma->sgt)
+				break;
+		if (j != i)
+			continue;
 
 		if (for_device)
 			dma_sync_sgtable_for_device(dma->dev, dma->sgt, dma->direction);

@@ -384,26 +384,56 @@ camx_sensor_by_device(struct camss_camx *camx, s32 device)
 	return NULL;
 }
 
+struct camx_sensor_pending {
+	unsigned int count;
+	u8 num_transitions;
+	u8 transition_digest[CAMX_SENSOR_MAX_TRANSITIONS][SHA256_DIGEST_SIZE];
+	struct camx_sensor_write writes[] __counted_by(count);
+};
+
+static void *camx_sensor_pop(struct xarray *xa, unsigned long index)
+{
+	XA_STATE(xas, xa, index);
+	void *entry;
+
+	xa_lock(xa);
+	entry = xas_store(&xas, NULL);
+	xa_unlock(xa);
+
+	return entry;
+}
+
 static int camx_sensor_apply(struct camss_camx *camx, s32 device, u64 request_id)
 {
 	struct camss_camx_sensor *sensor = camx_sensor_by_device(camx, device);
-	struct camx_sensor_update *update __free(kfree) = NULL;
+	struct camx_sensor_update update = {};
+	struct camx_sensor_pending *pending;
+	void *entry;
 
 	if (!sensor)
 		return -ENODEV;
-	update = xa_erase(&sensor->pending, request_id);
-	if (!update)
+	entry = camx_sensor_pop(&sensor->pending, request_id);
+	if (!entry)
 		return -ENOENT;
-	if (!update->count)
+	if (xa_is_zero(entry))
 		return 0;
 
-	return sensor->type->apply(sensor->sd, update);
+	pending = entry;
+	update.count = pending->count;
+	update.num_transitions = pending->num_transitions;
+	memcpy(update.transition_digest, pending->transition_digest,
+	       pending->num_transitions * sizeof(update.transition_digest[0]));
+	memcpy(update.writes, pending->writes,
+	       pending->count * sizeof(update.writes[0]));
+	kfree(pending);
+
+	return sensor->type->apply(sensor->sd, &update);
 }
 
 static void camx_sensor_cancel(struct camss_camx *camx, s32 device, u64 request_id)
 {
 	struct camss_camx_sensor *sensor = camx_sensor_by_device(camx, device);
-	struct camx_sensor_update *update;
+	struct camx_sensor_pending *pending;
 	unsigned long index;
 
 	if (!sensor)
@@ -413,10 +443,9 @@ static void camx_sensor_cancel(struct camss_camx *camx, s32 device, u64 request_
 		return;
 	}
 
-	xa_for_each(&sensor->pending, index, update) {
-		xa_erase(&sensor->pending, index);
-		kfree(update);
-	}
+	xa_for_each(&sensor->pending, index, pending)
+		kfree(pending);
+	xa_destroy(&sensor->pending);
 }
 
 static const struct camss_camx_timing_ops camx_sensor_timing_ops = {
@@ -593,18 +622,27 @@ static int camx_sensor_configure(struct camss_camx_sensor *sensor,
 		return ret;
 
 	if (settings.request_id) {
-		struct camx_sensor_update *update;
+		struct camx_sensor_pending *pending = NULL;
+		void *entry = XA_ZERO_ENTRY;
 
 		if (settings.request_id > ULONG_MAX)
 			return -EINVAL;
-		update = kzalloc_obj(*update, GFP_KERNEL_ACCOUNT);
-		if (!update)
-			return -ENOMEM;
-		if (settings.operation == CAMX_SENSOR_CONFIG_UPDATE)
-			*update = settings.update;
-		ret = xa_insert(&sensor->pending, settings.request_id, update, GFP_KERNEL_ACCOUNT);
+		if (settings.operation == CAMX_SENSOR_CONFIG_UPDATE) {
+			pending = kmalloc(struct_size(pending, writes, settings.update.count),
+					  GFP_KERNEL_ACCOUNT);
+			if (!pending)
+				return -ENOMEM;
+			pending->count = settings.update.count;
+			pending->num_transitions = settings.update.num_transitions;
+			memcpy(pending->transition_digest, settings.update.transition_digest,
+			       pending->num_transitions * sizeof(pending->transition_digest[0]));
+			memcpy(pending->writes, settings.update.writes,
+			       pending->count * sizeof(pending->writes[0]));
+			entry = pending;
+		}
+		ret = xa_insert(&sensor->pending, settings.request_id, entry, GFP_KERNEL_ACCOUNT);
 		if (ret) {
-			kfree(update);
+			kfree(pending);
 			return ret == -EBUSY ? -EALREADY : ret;
 		}
 		ret = camss_camx_stage_device_request(sensor->camx, ctx->device,

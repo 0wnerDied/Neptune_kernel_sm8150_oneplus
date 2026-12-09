@@ -81,6 +81,30 @@ const struct camx_ife_stats_port *camss_camx_ife_stats_port(u32 resource)
 	return index < ARRAY_SIZE(ports) ? &ports[index] : NULL;
 }
 
+DEFINE_FREE(camx_ife_iq, struct camx_ife_iq *, camss_camx_free_ife_iq(_T))
+
+static void camx_ife_sync_frame(const struct camx_ife_frame *frame, bool for_device)
+{
+	struct sg_table *synced[CAMX_IFE_FRAME_PLANES];
+	unsigned int i, j, count = 0;
+
+	for_each_set_bit(i, &frame->mapped_planes, ARRAY_SIZE(frame->dma)) {
+		const struct cam_crm_dma_view *dma = &frame->dma[i];
+
+		for (j = 0; j < count; j++)
+			if (synced[j] == dma->sgt)
+				break;
+		if (j != count)
+			continue;
+
+		synced[count++] = dma->sgt;
+		if (for_device)
+			dma_sync_sgtable_for_device(dma->dev, dma->sgt, dma->direction);
+		else
+			dma_sync_sgtable_for_cpu(dma->dev, dma->sgt, dma->direction);
+	}
+}
+
 static void camx_ife_frame_put(struct camx_ife_frame *frame)
 {
 	unsigned int i;
@@ -89,8 +113,8 @@ static void camx_ife_frame_put(struct camx_ife_frame *frame)
 		dma_fence_put(frame->fences[i]);
 	for_each_set_bit(i, &frame->mapped_planes, ARRAY_SIZE(frame->memory))
 		cam_crm_mem_put(frame->memory[i]);
-	kvfree(frame->iq);
-	kvfree(frame->peer_iq);
+	camss_camx_free_ife_iq(frame->iq);
+	camss_camx_free_ife_iq(frame->peer_iq);
 	kfree(frame->stripes);
 	kfree(frame);
 }
@@ -133,13 +157,8 @@ static void camx_ife_finish_frame(struct work_struct *work)
 	struct camx_ife_frame *frame = container_of(work, struct camx_ife_frame, finish);
 	struct camss_camx_ife *ife = frame->ife;
 	int error = READ_ONCE(frame->canceled) ? -ECANCELED : 0;
-	unsigned int i;
 
-	for_each_set_bit(i, &frame->mapped_planes, ARRAY_SIZE(frame->dma)) {
-		const struct cam_crm_dma_view *dma = &frame->dma[i];
-
-		dma_sync_sgtable_for_cpu(dma->dev, dma->sgt, dma->direction);
-	}
+	camx_ife_sync_frame(frame, false);
 	camx_ife_signal_frame(frame, error);
 	camx_ife_frame_put(frame);
 	atomic_dec(&ife->queued_frames);
@@ -257,11 +276,7 @@ static void camx_ife_queue_frame(struct camss_camx_ife *ife, struct camx_ife_fra
 	bool right_active = right->write_mask;
 	unsigned int i;
 
-	for_each_set_bit(i, &frame->mapped_planes, ARRAY_SIZE(frame->dma)) {
-		const struct cam_crm_dma_view *dma = &frame->dma[i];
-
-		dma_sync_sgtable_for_device(dma->dev, dma->sgt, dma->direction);
-	}
+	camx_ife_sync_frame(frame, true);
 	if ((paths & BIT(VFE_LINE_PIX)) && vfe_175_camif_has_chroma(line))
 		camx_ife_write_camif(line, frame, frame->stripes ? frame->stripes->path[0] : NULL,
 				     shared);
@@ -1570,12 +1585,12 @@ static int camx_ife_start(struct camss_camx_ife *ife)
 		line->camif_ubwc = ife->ubwc;
 		camss_camx_apply_ife_iq(line, ife->init_iq);
 	}
-	kvfree(ife->init_iq);
+	camss_camx_free_ife_iq(ife->init_iq);
 	ife->init_iq = NULL;
 	if (peer_line) {
 		peer_line->camif_ubwc = ife->ubwc;
 		camss_camx_apply_ife_iq(peer_line, ife->peer_init_iq);
-		kvfree(ife->peer_init_iq);
+		camss_camx_free_ife_iq(ife->peer_init_iq);
 		ife->peer_init_iq = NULL;
 	}
 	if (init_frame) {
@@ -1680,10 +1695,11 @@ static void camx_ife_release_route(struct camss_camx_ife *ife)
 		camss_camx_cancel_pending(camx, ife->device);
 	camss_camx_ife_discard_request(ife->init_frame);
 	ife->init_frame = NULL;
-	kvfree(ife->init_iq);
+	camss_camx_free_ife_iq(ife->init_iq);
 	ife->init_iq = NULL;
-	kvfree(ife->peer_init_iq);
+	camss_camx_free_ife_iq(ife->peer_init_iq);
 	ife->peer_init_iq = NULL;
+	camss_camx_release_ife_iq_pool(ife);
 	ife->state = CAMX_IFE_RESERVED;
 	camss_camx_csiphy_release_route(camx, video);
 
@@ -1792,8 +1808,8 @@ static int camx_ife_config(struct camss_camx *camx, struct file *file,
 	struct cam_config_dev_cmd cmd;
 	struct camx_ife_config config = {};
 	struct camx_ife_frame *frame = NULL;
-	struct camx_ife_iq *iq __free(kvfree) = NULL;
-	struct camx_ife_iq *peer_iq __free(kvfree) = NULL;
+	struct camx_ife_iq *iq __free(camx_ife_iq) = NULL;
+	struct camx_ife_iq *peer_iq __free(camx_ife_iq) = NULL;
 	struct camx_ife_stripes *stripes __free(kfree) = NULL;
 	int ret;
 

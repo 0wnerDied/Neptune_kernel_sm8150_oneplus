@@ -199,13 +199,11 @@ static int camx_fd_run(struct camx_fd_device *dev, struct camx_fd_job *job)
 		return ret;
 
 	camx_fd_sync_for_device(&buf[CAMX_FD_INPUT]);
-	camx_fd_sync_for_device(&buf[CAMX_FD_RESULTS]);
-	camx_fd_sync_for_device(&buf[CAMX_FD_WORK]);
+	if (buf[CAMX_FD_RESULTS].dma.sgt != buf[CAMX_FD_INPUT].dma.sgt)
+		camx_fd_sync_for_device(&buf[CAMX_FD_RESULTS]);
 	ret = camss_fd_process(dev->hw, &job->req.frame, &job->cancelled, &job->results,
 				job->req.raw ? job->raw : NULL);
-	camx_fd_sync_for_cpu(&buf[CAMX_FD_INPUT]);
 	camx_fd_sync_for_cpu(&buf[CAMX_FD_RESULTS]);
-	camx_fd_sync_for_cpu(&buf[CAMX_FD_WORK]);
 	if (ret)
 		return ret;
 

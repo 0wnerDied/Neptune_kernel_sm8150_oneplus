@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Guacamole CamX access to the two PM8150L flash outputs. */
 
+#include <linux/bitfield.h>
 #include <linux/compat.h>
 #include <linux/iosys-map.h>
 #include <linux/led-class-flash.h>
@@ -229,15 +230,39 @@ static int camx_flash_fire(struct camss_camx_flash *flash, struct camx_flash_fil
 				   frame->current_ma);
 }
 
+#define CAMX_FLASH_PACK_OP	GENMASK(1, 0)
+#define CAMX_FLASH_PACK_LED0	GENMASK(15, 2)
+#define CAMX_FLASH_PACK_LED1	GENMASK(29, 16)
+#define CAMX_FLASH_PACK_MAX_MA	FIELD_MAX(CAMX_FLASH_PACK_LED0)
+
+static void *camx_flash_pack_frame(const struct camx_flash_frame *frame)
+{
+	unsigned long packed;
+
+	packed = FIELD_PREP(CAMX_FLASH_PACK_OP, frame->operation) |
+		 FIELD_PREP(CAMX_FLASH_PACK_LED0,
+			    min_t(u32, frame->current_ma[0], CAMX_FLASH_PACK_MAX_MA)) |
+		 FIELD_PREP(CAMX_FLASH_PACK_LED1,
+			    min_t(u32, frame->current_ma[1], CAMX_FLASH_PACK_MAX_MA));
+	return xa_mk_value(packed);
+}
+
+static struct camx_flash_frame camx_flash_unpack_frame(void *entry)
+{
+	unsigned long packed = xa_to_value(entry);
+
+	return (struct camx_flash_frame) {
+		.operation = FIELD_GET(CAMX_FLASH_PACK_OP, packed),
+		.current_ma = {
+			FIELD_GET(CAMX_FLASH_PACK_LED0, packed),
+			FIELD_GET(CAMX_FLASH_PACK_LED1, packed),
+		},
+	};
+}
+
 static void camx_flash_clear_pending(struct camx_flash_file *ctx)
 {
-	struct camx_flash_frame *frame;
-	unsigned long index;
-
-	xa_for_each(&ctx->pending, index, frame) {
-		xa_erase(&ctx->pending, index);
-		kfree(frame);
-	}
+	xa_destroy(&ctx->pending);
 }
 
 static struct camx_flash_file *camx_flash_by_device(struct camss_camx_flash *flash, s32 device)
@@ -252,18 +277,20 @@ static struct camx_flash_file *camx_flash_by_device(struct camss_camx_flash *fla
 static int camx_flash_apply(struct camss_camx *camx, s32 device, u64 request_id)
 {
 	struct camx_flash_file *ctx = camx_flash_by_device(camx->flash, device);
-	struct camx_flash_frame *frame __free(kfree) = NULL;
+	struct camx_flash_frame frame;
+	void *entry;
 
 	if (!ctx)
 		return -ENODEV;
-	frame = xa_erase(&ctx->pending, request_id);
-	if (!frame)
+	entry = xa_erase(&ctx->pending, request_id);
+	if (!entry)
 		return -ENOENT;
-	if (frame->operation == CAMX_FLASH_NOP ||
-	    (!ctx->started && frame->operation != CAMX_FLASH_OFF))
+	frame = camx_flash_unpack_frame(entry);
+	if (frame.operation == CAMX_FLASH_NOP ||
+	    (!ctx->started && frame.operation != CAMX_FLASH_OFF))
 		return 0;
 
-	return camx_flash_fire(camx->flash, ctx, request_id, frame);
+	return camx_flash_fire(camx->flash, ctx, request_id, &frame);
 }
 
 static void camx_flash_cancel(struct camss_camx *camx, s32 device, u64 request_id)
@@ -275,7 +302,7 @@ static void camx_flash_cancel(struct camss_camx *camx, s32 device, u64 request_i
 	if (!ctx)
 		return;
 	if (request_id)
-		kfree(xa_erase(&ctx->pending, request_id));
+		xa_erase(&ctx->pending, request_id);
 	else
 		camx_flash_clear_pending(ctx);
 
@@ -497,7 +524,6 @@ static int camx_flash_stage(struct camss_camx *camx, struct camx_flash_file *ctx
 			   u64 request_id, const struct camx_flash_frame *frame)
 {
 	enum camss_camx_frame_timing timing = CAMX_FRAME_TIMING_NORMAL;
-	struct camx_flash_frame *pending;
 	int ret;
 
 	if (frame->operation == CAMX_FLASH_OFF)
@@ -505,17 +531,13 @@ static int camx_flash_stage(struct camss_camx *camx, struct camx_flash_file *ctx
 	else if (frame->operation != CAMX_FLASH_NOP)
 		timing = CAMX_FRAME_TIMING_FLASH_FIRE;
 
-	pending = kmemdup(frame, sizeof(*frame), GFP_KERNEL_ACCOUNT);
-	if (!pending)
-		return -ENOMEM;
-	ret = xa_insert(&ctx->pending, request_id, pending, GFP_KERNEL_ACCOUNT);
-	if (ret) {
-		kfree(pending);
+	ret = xa_insert(&ctx->pending, request_id, camx_flash_pack_frame(frame),
+			GFP_KERNEL_ACCOUNT);
+	if (ret)
 		return ret == -EBUSY ? -EALREADY : ret;
-	}
 	ret = camss_camx_stage_device_request(camx, ctx->handle, request_id, timing);
 	if (ret)
-		kfree(xa_erase(&ctx->pending, request_id));
+		xa_erase(&ctx->pending, request_id);
 
 	return ret;
 }
