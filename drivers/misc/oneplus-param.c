@@ -31,6 +31,7 @@ struct param_staged_sid {
 
 static DEFINE_MUTEX(param_lock);
 static DEFINE_XARRAY(param_staging_xa);
+static u8 param_bounce_buf[PARAM_BOUNCE_SIZE];
 
 static bool param_partition_deferred_err(long err)
 {
@@ -283,9 +284,7 @@ static ssize_t param_dev_read(struct file *file, char __user *buff,
 			      size_t count, loff_t *pos)
 {
 	struct file *filp;
-	size_t bounce_len;
 	ssize_t done = 0;
-	u8 *bounce;
 
 	if (*pos < 0 || *pos >= PARAM_ZONE_SIZE)
 		return 0;
@@ -294,33 +293,31 @@ static ssize_t param_dev_read(struct file *file, char __user *buff,
 	if (!count)
 		return 0;
 
-	bounce_len = min_t(size_t, count, PARAM_BOUNCE_SIZE);
-	bounce = kmalloc(bounce_len, GFP_KERNEL);
-	if (!bounce)
-		return -ENOMEM;
-
 	guard(mutex)(&param_lock);
 	filp = param_open_for_read_locked();
 
 	while (count) {
-		size_t step = min_t(size_t, count, bounce_len);
+		size_t step = min_t(size_t, count, sizeof(param_bounce_buf));
 		loff_t file_pos = *pos;
 
 		if (!IS_ERR(filp)) {
-			ssize_t nread = kernel_read(filp, bounce, step, &file_pos);
+			ssize_t nread = kernel_read(filp, param_bounce_buf, step,
+						    &file_pos);
 
 			if (nread == (ssize_t)step) {
-				param_overlay_staging_locked(*pos, bounce, step);
+				param_overlay_staging_locked(*pos, param_bounce_buf,
+							     step);
 			} else {
-				memset(bounce, 0, step);
-				param_overlay_staging_locked(*pos, bounce, step);
+				memset(param_bounce_buf, 0, step);
+				param_overlay_staging_locked(*pos, param_bounce_buf,
+							     step);
 			}
 		} else {
-			memset(bounce, 0, step);
-			param_overlay_staging_locked(*pos, bounce, step);
+			memset(param_bounce_buf, 0, step);
+			param_overlay_staging_locked(*pos, param_bounce_buf, step);
 		}
 
-		if (copy_to_user(buff + done, bounce, step)) {
+		if (copy_to_user(buff + done, param_bounce_buf, step)) {
 			done = -EFAULT;
 			break;
 		}
@@ -331,7 +328,6 @@ static ssize_t param_dev_read(struct file *file, char __user *buff,
 
 	if (!IS_ERR(filp))
 		filp_close(filp, NULL);
-	kfree(bounce);
 	return done;
 }
 
@@ -339,9 +335,7 @@ static ssize_t param_dev_write(struct file *file, const char __user *buff,
 			       size_t count, loff_t *pos)
 {
 	struct file *filp;
-	size_t bounce_len;
 	ssize_t done = 0;
-	u8 *bounce;
 
 	if (*pos < 0 || *pos >= PARAM_ZONE_SIZE)
 		return -ENOSPC;
@@ -350,35 +344,32 @@ static ssize_t param_dev_write(struct file *file, const char __user *buff,
 	if (!count)
 		return 0;
 
-	bounce_len = min_t(size_t, count, PARAM_BOUNCE_SIZE);
-	bounce = kmalloc(bounce_len, GFP_KERNEL);
-	if (!bounce)
-		return -ENOMEM;
-
 	guard(mutex)(&param_lock);
 	filp = filp_open(PARAM_PARTITION_PATH, O_RDWR | O_SYNC, 0);
 	if (!IS_ERR(filp)) {
 		param_flush_staging_with_file_locked(filp);
 	} else if (!param_partition_deferred_err(PTR_ERR(filp))) {
-		kfree(bounce);
 		return PTR_ERR(filp);
 	}
 
 	while (count) {
-		size_t step = min_t(size_t, count, bounce_len);
+		size_t step = min_t(size_t, count, sizeof(param_bounce_buf));
 		loff_t file_pos = *pos;
 
-		if (copy_from_user(bounce, buff + done, step)) {
+		if (copy_from_user(param_bounce_buf, buff + done, step)) {
 			done = -EFAULT;
 			break;
 		}
 
 		if (!IS_ERR(filp)) {
-			ssize_t written = kernel_write(filp, bounce, step, &file_pos);
+			ssize_t written = kernel_write(filp, param_bounce_buf,
+						       step, &file_pos);
 
 			if (written < 0) {
 				if (param_partition_deferred_err(written)) {
-					int ret = param_stage_range_locked(*pos, bounce, step);
+					int ret = param_stage_range_locked(*pos,
+									   param_bounce_buf,
+									   step);
 
 					if (ret) {
 						done = done ?: ret;
@@ -393,7 +384,8 @@ static ssize_t param_dev_write(struct file *file, const char __user *buff,
 				break;
 			}
 		} else {
-			int ret = param_stage_range_locked(*pos, bounce, step);
+			int ret = param_stage_range_locked(*pos, param_bounce_buf,
+							   step);
 
 			if (ret) {
 				done = done ?: ret;
@@ -408,7 +400,6 @@ static ssize_t param_dev_write(struct file *file, const char __user *buff,
 
 	if (!IS_ERR(filp))
 		filp_close(filp, NULL);
-	kfree(bounce);
 	return done;
 }
 
