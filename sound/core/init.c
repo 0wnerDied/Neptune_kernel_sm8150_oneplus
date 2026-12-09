@@ -640,6 +640,7 @@ void snd_card_disconnect(struct snd_card *card)
 	if (card->sync_irq > 0)
 		synchronize_irq(card->sync_irq);
 
+	snd_card_change_online_state(card, false);
 	snd_info_card_disconnect(card);
 #ifdef CONFIG_SND_DEBUG
 	debugfs_remove(card->debugfs_root);
