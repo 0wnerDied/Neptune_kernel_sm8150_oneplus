@@ -57,6 +57,12 @@ struct qseecom_send_modfd_cmd {
 	struct qseecom_ion_fd_info ifd_data[QSEECOM_MAX_ION_FD];
 };
 
+struct qseecom_send_modfd_listener_resp {
+	__kernel_ulong_t resp_buf_ptr;
+	__u32 resp_len;
+	struct qseecom_ion_fd_info ifd_data[QSEECOM_MAX_ION_FD];
+};
+
 #define QSEECOM_IOCTL_REGISTER_LISTENER_REQ \
 	_IOWR(QSEECOM_IOC_MAGIC, 1, struct qseecom_register_listener)
 #define QSEECOM_IOCTL_UNREGISTER_LISTENER_REQ \
@@ -77,7 +83,19 @@ struct qseecom_send_modfd_cmd {
 	_IO(QSEECOM_IOC_MAGIC, 9)
 #define QSEECOM_IOCTL_GET_QSEOS_VERSION_REQ \
 	_IOWR(QSEECOM_IOC_MAGIC, 10, __u32)
+#define QSEECOM_IOCTL_PERF_ENABLE_REQ \
+	_IO(QSEECOM_IOC_MAGIC, 11)
+#define QSEECOM_IOCTL_PERF_DISABLE_REQ \
+	_IO(QSEECOM_IOC_MAGIC, 12)
 #define QSEECOM_IOCTL_APP_LOADED_QUERY_REQ \
 	_IOWR(QSEECOM_IOC_MAGIC, 15, struct qseecom_load_query)
+#define QSEECOM_IOCTL_SEND_MODFD_RESP \
+	_IOWR(QSEECOM_IOC_MAGIC, 21, struct qseecom_send_modfd_listener_resp)
+#define QSEECOM_IOCTL_SET_BUS_SCALING_REQ \
+	_IOWR(QSEECOM_IOC_MAGIC, 23, int)
+#define QSEECOM_IOCTL_SEND_MODFD_CMD_64_REQ \
+	_IOWR(QSEECOM_IOC_MAGIC, 35, struct qseecom_send_modfd_cmd)
+#define QSEECOM_IOCTL_SEND_MODFD_RESP_64 \
+	_IOWR(QSEECOM_IOC_MAGIC, 36, struct qseecom_send_modfd_listener_resp)
 
 #endif /* _UAPI_LINUX_QSEECOM_H */
