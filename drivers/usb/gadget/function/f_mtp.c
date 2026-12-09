@@ -23,7 +23,8 @@
 
 #include "configfs.h"
 
-#define MTP_BUFFER_SIZE SZ_16K
+#define MTP_BUFFER_SIZE SZ_128K
+#define MTP_BULK_REQS 2
 #define MTP_EVENT_SIZE 28
 #define INTERFACE_STRING_INDEX 0
 #define MTP_REQ_CANCEL 0x64
@@ -55,8 +56,8 @@ struct mtp_function {
 	/* Serializes event writers and interrupt request teardown. */
 	struct mutex event_lock;
 	wait_queue_head_t wait;
-	struct mtp_request in;
-	struct mtp_request out;
+	struct mtp_request in[MTP_BULK_REQS];
+	struct mtp_request out[MTP_BULK_REQS];
 	struct mtp_request event;
 	unsigned int generation;
 	unsigned int interface;
@@ -338,7 +339,7 @@ static int mtp_start(struct mtp_transfer *transfer, bool bulk, bool wait)
 		if (mtp) {
 			kref_get(&mtp->ref);
 			transfer->generation = mtp->generation;
-			transfer->out_maxpacket = mtp->out.ep->maxpacket;
+			transfer->out_maxpacket = mtp->out[0].ep->maxpacket;
 		}
 		spin_unlock_irqrestore(&mtp_state_lock, flags);
 	} while (!mtp && wait);
@@ -422,15 +423,18 @@ static bool mtp_stopped(struct mtp_transfer *transfer)
 	return ret;
 }
 
-static int mtp_xfer(struct mtp_transfer *transfer, struct mtp_request *request,
-		    unsigned int length, bool zlp)
+static void mtp_cancel_req(struct mtp_request *request)
+{
+	if (!try_wait_for_completion(&request->done)) {
+		usb_ep_dequeue(request->ep, request->req);
+		wait_for_completion(&request->done);
+	}
+}
+
+static int mtp_wait(struct mtp_transfer *transfer, struct mtp_request *request)
 {
 	struct usb_request *req = request->req;
 	int ret;
-
-	ret = mtp_queue(transfer, request, length, zlp);
-	if (ret)
-		return ret;
 
 	/*
 	 * The completion callback may still run after dequeue returns.
@@ -439,12 +443,21 @@ static int mtp_xfer(struct mtp_transfer *transfer, struct mtp_request *request,
 	ret = wait_event_interruptible(transfer->mtp->wait,
 				       completion_done(&request->done) ||
 				       mtp_stopped(transfer));
-	if (!try_wait_for_completion(&request->done)) {
-		usb_ep_dequeue(request->ep, req);
-		wait_for_completion(&request->done);
-	}
+	mtp_cancel_req(request);
 
 	return ret ?: req->status ?: req->actual;
+}
+
+static int mtp_xfer(struct mtp_transfer *transfer, struct mtp_request *request,
+		    unsigned int length, bool zlp)
+{
+	int ret;
+
+	ret = mtp_queue(transfer, request, length, zlp);
+	if (ret)
+		return ret;
+
+	return mtp_wait(transfer, request);
 }
 
 static ssize_t mtp_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
@@ -461,7 +474,7 @@ static ssize_t mtp_read(struct file *file, char __user *buf, size_t count, loff_
 	if (ret)
 		return ret;
 
-	out = &transfer.mtp->out;
+	out = &transfer.mtp->out[0];
 	length = min_t(size_t, count, MTP_BUFFER_SIZE);
 	do {
 		ret = mtp_xfer(&transfer, out, round_up(length, transfer.out_maxpacket),
@@ -489,7 +502,7 @@ static ssize_t mtp_write(struct file *file, const char __user *buf, size_t count
 	if (ret)
 		return ret;
 
-	in = &transfer.mtp->in;
+	in = &transfer.mtp->in[0];
 	do {
 		unsigned int length = min_t(size_t, count - written, MTP_BUFFER_SIZE);
 
@@ -513,14 +526,16 @@ static ssize_t mtp_write(struct file *file, const char __user *buf, size_t count
 static int mtp_send_file(struct mtp_transfer *transfer, struct file *file,
 			 const struct mtp_file_range *range, bool header)
 {
-	struct mtp_request *in = &transfer->mtp->in;
+	struct mtp_request *in = transfer->mtp->in;
 	loff_t offset = range->offset;
 	u64 remaining = range->length;
 	unsigned int prefix = 0;
+	unsigned int pending_len = 0;
+	int cur = 0, pending = -1;
 	int ret;
 
 	if (header) {
-		struct mtp_data_header *data = in->req->buf;
+		struct mtp_data_header *data = in[0].req->buf;
 
 		prefix = sizeof(*data);
 		data->length = cpu_to_le32(min_t(u64, remaining + prefix, U32_MAX));
@@ -534,56 +549,110 @@ static int mtp_send_file(struct mtp_transfer *transfer, struct file *file,
 		unsigned int filled = 0;
 
 		while (filled < size) {
-			ret = kernel_read(file, in->req->buf + prefix + filled,
+			ret = kernel_read(file, in[cur].req->buf + prefix + filled,
 					  size - filled, &offset);
-			if (ret <= 0)
-				return ret ?: -EIO;
+			if (ret <= 0) {
+				ret = ret ?: -EIO;
+				goto abort;
+			}
 			filled += ret;
 		}
 
 		remaining -= filled;
-		ret = mtp_xfer(transfer, in, filled + prefix, !remaining);
-		if (ret != filled + prefix)
-			return ret < 0 ? ret : -EIO;
+		ret = mtp_queue(transfer, &in[cur], filled + prefix, !remaining);
+		if (ret)
+			goto abort;
 
+		if (pending >= 0) {
+			ret = mtp_wait(transfer, &in[pending]);
+			if (ret != pending_len) {
+				mtp_cancel_req(&in[cur]);
+				return ret < 0 ? ret : -EIO;
+			}
+		}
+
+		pending = cur;
+		pending_len = filled + prefix;
+		cur ^= 1;
 		prefix = 0;
 	} while (remaining);
 
+	ret = mtp_wait(transfer, &in[pending]);
+	if (ret != pending_len)
+		return ret < 0 ? ret : -EIO;
+
 	return 0;
+
+abort:
+	if (pending >= 0)
+		mtp_cancel_req(&in[pending]);
+	return ret;
 }
 
 static int mtp_receive_file(struct mtp_transfer *transfer, struct file *file,
 			    const struct mtp_file_range *range)
 {
-	struct mtp_request *out = &transfer->mtp->out;
+	struct mtp_request *out = transfer->mtp->out;
 	loff_t offset = range->offset;
 	u64 remaining = range->length;
 	bool unknown = remaining == U32_MAX;
+	unsigned int length, next_length = 0;
+	int cur = 0, pending = -1;
 	int ret;
 
-	while (remaining) {
-		unsigned int written = 0;
-		unsigned int size, length;
+	if (!remaining)
+		return 0;
 
-		size = min_t(u64, remaining, MTP_BUFFER_SIZE);
-		length = round_up(size, transfer->out_maxpacket);
-		ret = mtp_xfer(transfer, out, length, false);
+	length = round_up(min_t(u64, remaining, MTP_BUFFER_SIZE),
+			  transfer->out_maxpacket);
+	ret = mtp_queue(transfer, &out[cur], length, false);
+	if (ret)
+		return ret;
+	pending = cur;
+	next_length = length;
+
+	while (pending >= 0) {
+		unsigned int written = 0;
+		unsigned int size;
+		bool more;
+
+		cur = pending;
+		length = next_length;
+		pending = -1;
+
+		ret = mtp_wait(transfer, &out[cur]);
 		if (ret < 0)
 			return ret;
 		if (!unknown && ret > remaining)
 			return -EOVERFLOW;
 
 		size = ret;
+		if (!unknown)
+			remaining -= size;
+
+		more = size == length && remaining > 0;
+		if (more) {
+			int next = cur ^ 1;
+
+			next_length = round_up(min_t(u64, remaining, MTP_BUFFER_SIZE),
+					       transfer->out_maxpacket);
+			ret = mtp_queue(transfer, &out[next], next_length, false);
+			if (ret)
+				return ret;
+			pending = next;
+		}
+
 		while (written < size) {
-			ret = kernel_write(file, out->req->buf + written,
+			ret = kernel_write(file, out[cur].req->buf + written,
 					   size - written, &offset);
-			if (ret <= 0)
+			if (ret <= 0) {
+				if (pending >= 0)
+					mtp_cancel_req(&out[pending]);
 				return ret ?: -EIO;
+			}
 			written += ret;
 		}
 
-		if (!unknown)
-			remaining -= size;
 		if (size < length)
 			return unknown || !remaining ? 0 : -EIO;
 	}
@@ -863,7 +932,8 @@ static int mtp_bind(struct usb_configuration *c, struct usb_function *f)
 	struct usb_interface_descriptor *interface;
 	struct usb_os_desc_table *os_table __free(kfree) = NULL;
 	struct usb_string *strings;
-	int ret;
+	struct usb_ep *in_ep, *out_ep;
+	int i, ret;
 
 	guard(mutex)(&mtp_desc_lock);
 	ret = usb_interface_id(c, f);
@@ -887,21 +957,25 @@ static int mtp_bind(struct usb_configuration *c, struct usb_function *f)
 		os_table->os_desc = &instance->os_desc;
 	}
 
-	mtp->in.ep = usb_ep_autoconfig(cdev->gadget, &mtp_fullspeed_in_desc);
-	mtp->out.ep = usb_ep_autoconfig(cdev->gadget, &mtp_fullspeed_out_desc);
+	in_ep = usb_ep_autoconfig(cdev->gadget, &mtp_fullspeed_in_desc);
+	out_ep = usb_ep_autoconfig(cdev->gadget, &mtp_fullspeed_out_desc);
 	mtp->event.ep = usb_ep_autoconfig(cdev->gadget, &mtp_intr_desc);
-	if (!mtp->in.ep || !mtp->out.ep || !mtp->event.ep)
+	if (!in_ep || !out_ep || !mtp->event.ep)
 		return -ENODEV;
 
-	ret = mtp_alloc_request(mtp, &mtp->in, MTP_BUFFER_SIZE);
-	if (ret)
-		return ret;
-	ret = mtp_alloc_request(mtp, &mtp->out, MTP_BUFFER_SIZE);
-	if (ret)
-		goto free_in;
+	for (i = 0; i < MTP_BULK_REQS; i++) {
+		mtp->in[i].ep = in_ep;
+		ret = mtp_alloc_request(mtp, &mtp->in[i], MTP_BUFFER_SIZE);
+		if (ret)
+			goto free_reqs;
+		mtp->out[i].ep = out_ep;
+		ret = mtp_alloc_request(mtp, &mtp->out[i], MTP_BUFFER_SIZE);
+		if (ret)
+			goto free_reqs;
+	}
 	ret = mtp_alloc_request(mtp, &mtp->event, MTP_EVENT_SIZE);
 	if (ret)
-		goto free_out;
+		goto free_reqs;
 
 	mtp_highspeed_in_desc.bEndpointAddress = mtp_fullspeed_in_desc.bEndpointAddress;
 	mtp_highspeed_out_desc.bEndpointAddress = mtp_fullspeed_out_desc.bEndpointAddress;
@@ -916,7 +990,7 @@ static int mtp_bind(struct usb_configuration *c, struct usb_function *f)
 				     instance->ptp ? ss_ptp_descs : ss_mtp_descs,
 				     instance->ptp ? ss_ptp_descs : ss_mtp_descs);
 	if (ret)
-		goto free_event;
+		goto free_reqs;
 
 	if (os_table) {
 		f->os_desc_table = no_free_ptr(os_table);
@@ -925,12 +999,12 @@ static int mtp_bind(struct usb_configuration *c, struct usb_function *f)
 
 	return 0;
 
-free_event:
+free_reqs:
 	mtp_free_request(&mtp->event);
-free_out:
-	mtp_free_request(&mtp->out);
-free_in:
-	mtp_free_request(&mtp->in);
+	for (i = 0; i < MTP_BULK_REQS; i++) {
+		mtp_free_request(&mtp->out[i]);
+		mtp_free_request(&mtp->in[i]);
+	}
 	return ret;
 }
 
@@ -951,8 +1025,8 @@ static void mtp_disable(struct usb_function *f)
 	spin_unlock_irqrestore(&mtp_state_lock, flags);
 
 	usb_ep_disable(mtp->event.ep);
-	usb_ep_disable(mtp->out.ep);
-	usb_ep_disable(mtp->in.ep);
+	usb_ep_disable(mtp->out[0].ep);
+	usb_ep_disable(mtp->in[0].ep);
 	wake_up_all(&mtp->wait);
 }
 
@@ -977,10 +1051,10 @@ static int mtp_set_alt(struct usb_function *f, unsigned int interface, unsigned 
 		return -EINVAL;
 
 	mtp_disable(f);
-	ret = mtp_enable_ep(f, mtp->in.ep);
+	ret = mtp_enable_ep(f, mtp->in[0].ep);
 	if (ret)
 		return ret;
-	ret = mtp_enable_ep(f, mtp->out.ep);
+	ret = mtp_enable_ep(f, mtp->out[0].ep);
 	if (ret)
 		goto disable_in;
 	ret = mtp_enable_ep(f, mtp->event.ep);
@@ -1004,15 +1078,16 @@ static int mtp_set_alt(struct usb_function *f, unsigned int interface, unsigned 
 disable_event:
 	usb_ep_disable(mtp->event.ep);
 disable_out:
-	usb_ep_disable(mtp->out.ep);
+	usb_ep_disable(mtp->out[0].ep);
 disable_in:
-	usb_ep_disable(mtp->in.ep);
+	usb_ep_disable(mtp->in[0].ep);
 	return ret;
 }
 
 static void mtp_unbind(struct usb_configuration *c, struct usb_function *f)
 {
 	struct mtp_function *mtp = func_to_mtp(f);
+	int i;
 
 	mtp_disable(f);
 
@@ -1023,8 +1098,10 @@ static void mtp_unbind(struct usb_configuration *c, struct usb_function *f)
 		mtp->event_pending = false;
 	}
 	mtp_free_request(&mtp->event);
-	mtp_free_request(&mtp->out);
-	mtp_free_request(&mtp->in);
+	for (i = 0; i < MTP_BULK_REQS; i++) {
+		mtp_free_request(&mtp->out[i]);
+		mtp_free_request(&mtp->in[i]);
+	}
 	kfree(f->os_desc_table);
 	f->os_desc_table = NULL;
 	f->os_desc_n = 0;

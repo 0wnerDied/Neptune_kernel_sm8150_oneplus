@@ -501,6 +501,7 @@ static struct i2c_driver fsa4480_driver = {
 	.driver = {
 		.name = "fsa4480",
 		.of_match_table = fsa4480_of_table,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe		= fsa4480_probe,
 	.remove		= fsa4480_remove,
