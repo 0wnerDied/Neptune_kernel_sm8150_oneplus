@@ -16,6 +16,7 @@
 #include <linux/pm_wakeup.h>
 #include <linux/poll.h>
 #include <linux/proc_fs.h>
+#include <linux/slab.h>
 #include <linux/soc/qcom/apr.h>
 #include <linux/sysfs.h>
 #include <linux/uaccess.h>
@@ -55,13 +56,16 @@ enum elliptic_setting {
 	ELLIPTIC_SETTING_COUNT,
 };
 
-struct elliptic_frame {
-	u8 data[ELLIPTIC_FRAME_SIZE];
+enum elliptic_blob_index {
+	ELLIPTIC_BLOB_CALIBRATION,
+	ELLIPTIC_BLOB_CALIBRATION_V2,
+	ELLIPTIC_BLOB_ML_DATA,
 };
 
 struct elliptic_endpoint {
 	struct miscdevice device;
-	DECLARE_KFIFO(frames, struct elliptic_frame, ELLIPTIC_QUEUE_DEPTH);
+	struct kfifo frames;
+	u8 *read_buf;
 	wait_queue_head_t wait;
 	/* Serialize reads from dup()ed descriptors. */
 	struct mutex read_lock;
@@ -78,16 +82,43 @@ struct elliptic_response {
 } __packed;
 
 struct elliptic_blob {
+	u8 *data;
 	size_t size;
-	u8 data[448];
 	bool ready;
 };
 
+static u8 elliptic_cal_data[64];
+static u8 elliptic_cal_v2_data[448];
+static u8 elliptic_ml_data[432];
+
 static struct elliptic_blob elliptic_blobs[] = {
-	[ELLIPTIC_CALIBRATION] = { .size = 64 },
-	[ELLIPTIC_CALIBRATION_V2] = { .size = 448 },
-	[ELLIPTIC_ML_DATA] = { .size = 432 },
+	[ELLIPTIC_BLOB_CALIBRATION] = {
+		.data = elliptic_cal_data,
+		.size = sizeof(elliptic_cal_data),
+	},
+	[ELLIPTIC_BLOB_CALIBRATION_V2] = {
+		.data = elliptic_cal_v2_data,
+		.size = sizeof(elliptic_cal_v2_data),
+	},
+	[ELLIPTIC_BLOB_ML_DATA] = {
+		.data = elliptic_ml_data,
+		.size = sizeof(elliptic_ml_data),
+	},
 };
+
+static struct elliptic_blob *elliptic_find_blob(u32 id)
+{
+	switch (id) {
+	case ELLIPTIC_CALIBRATION:
+		return &elliptic_blobs[ELLIPTIC_BLOB_CALIBRATION];
+	case ELLIPTIC_CALIBRATION_V2:
+		return &elliptic_blobs[ELLIPTIC_BLOB_CALIBRATION_V2];
+	case ELLIPTIC_ML_DATA:
+		return &elliptic_blobs[ELLIPTIC_BLOB_ML_DATA];
+	default:
+		return NULL;
+	}
+}
 
 /* Commands hold the AFE binding for the duration of the APR transaction. */
 static DEFINE_MUTEX(elliptic_command_lock);
@@ -149,15 +180,41 @@ static int elliptic_open(struct inode *inode, struct file *file)
 {
 	struct elliptic_endpoint *endpoint =
 		container_of(file->private_data, struct elliptic_endpoint, device);
+	struct kfifo fifo;
+	u8 *read_buf;
+	int ret;
 
-	guard(spinlock_irqsave)(&elliptic_data_lock);
 	if (!smp_load_acquire(&elliptic_ready))
 		return -ENODEV;
-	if (endpoint->opened)
-		return -EBUSY;
-	endpoint->opened = true;
-	endpoint->cancelled = false;
-	kfifo_reset(&endpoint->frames);
+
+	ret = kfifo_alloc(&fifo, ELLIPTIC_QUEUE_DEPTH * ELLIPTIC_FRAME_SIZE, GFP_KERNEL);
+	if (ret)
+		return ret;
+	read_buf = kmalloc(ELLIPTIC_FRAME_SIZE, GFP_KERNEL);
+	if (!read_buf) {
+		kfifo_free(&fifo);
+		return -ENOMEM;
+	}
+
+	scoped_guard(spinlock_irqsave, &elliptic_data_lock) {
+		if (!smp_load_acquire(&elliptic_ready)) {
+			ret = -ENODEV;
+		} else if (endpoint->opened) {
+			ret = -EBUSY;
+		} else {
+			endpoint->frames = fifo;
+			endpoint->read_buf = read_buf;
+			endpoint->opened = true;
+			endpoint->cancelled = false;
+			ret = 0;
+		}
+	}
+	if (ret) {
+		kfree(read_buf);
+		kfifo_free(&fifo);
+		return ret;
+	}
+
 	return stream_open(inode, file);
 }
 
@@ -165,26 +222,34 @@ static int elliptic_release(struct inode *inode, struct file *file)
 {
 	struct elliptic_endpoint *endpoint =
 		container_of(file->private_data, struct elliptic_endpoint, device);
+	struct kfifo fifo;
+	u8 *read_buf;
 
-	guard(spinlock_irqsave)(&elliptic_data_lock);
-	endpoint->opened = false;
+	scoped_guard(spinlock_irqsave, &elliptic_data_lock) {
+		endpoint->opened = false;
+		fifo = endpoint->frames;
+		memset(&endpoint->frames, 0, sizeof(endpoint->frames));
+		read_buf = endpoint->read_buf;
+		endpoint->read_buf = NULL;
+	}
+	kfifo_free(&fifo);
+	kfree(read_buf);
 	return 0;
 }
 
 static bool elliptic_has_frame(struct elliptic_endpoint *endpoint)
 {
 	guard(spinlock_irqsave)(&elliptic_data_lock);
-	return !kfifo_is_empty(&endpoint->frames) || endpoint->cancelled;
+	return kfifo_len(&endpoint->frames) >= ELLIPTIC_FRAME_SIZE || endpoint->cancelled;
 }
 
 static ssize_t elliptic_read(struct file *file, char __user *data, size_t size, loff_t *pos)
 {
 	struct elliptic_endpoint *endpoint =
 		container_of(file->private_data, struct elliptic_endpoint, device);
-	struct elliptic_frame frame;
 	int ret;
 
-	if (size < sizeof(frame))
+	if (size < ELLIPTIC_FRAME_SIZE)
 		return 0;
 	if (file->f_flags & O_NONBLOCK) {
 		if (!mutex_trylock(&endpoint->read_lock))
@@ -204,12 +269,14 @@ static ssize_t elliptic_read(struct file *file, char __user *data, size_t size, 
 			ret = 0;
 			goto unlock;
 		}
-		if (!kfifo_get(&endpoint->frames, &frame)) {
+		if (kfifo_out(&endpoint->frames, endpoint->read_buf,
+			      ELLIPTIC_FRAME_SIZE) != ELLIPTIC_FRAME_SIZE) {
 			ret = -EAGAIN;
 			goto unlock;
 		}
 	}
-	ret = copy_to_user(data, &frame, sizeof(frame)) ? -EFAULT : (int)sizeof(frame);
+	ret = copy_to_user(data, endpoint->read_buf, ELLIPTIC_FRAME_SIZE) ?
+	      -EFAULT : ELLIPTIC_FRAME_SIZE;
 unlock:
 	mutex_unlock(&endpoint->read_lock);
 	return ret;
@@ -289,22 +356,29 @@ static struct elliptic_endpoint elliptic_endpoints[] = {
 
 static void elliptic_record(const void *data, size_t size)
 {
-	struct elliptic_frame frame = {};
+	static const u8 zero[64];
 	struct elliptic_endpoint *endpoint;
 	bool delivered = false;
 	int i;
 
 	lockdep_assert_held(&elliptic_data_lock);
-	if (size > sizeof(frame))
+	if (size > ELLIPTIC_FRAME_SIZE)
 		return;
-	memcpy(frame.data, data, size);
 	for (i = 0; i < ARRAY_SIZE(elliptic_endpoints); i++) {
+		size_t pad = ELLIPTIC_FRAME_SIZE - size;
+
 		endpoint = &elliptic_endpoints[i];
 		if (!endpoint->opened)
 			continue;
-		if (kfifo_is_full(&endpoint->frames))
-			kfifo_skip(&endpoint->frames);
-		kfifo_put(&endpoint->frames, frame);
+		if (kfifo_avail(&endpoint->frames) < ELLIPTIC_FRAME_SIZE)
+			kfifo_skip_count(&endpoint->frames, ELLIPTIC_FRAME_SIZE);
+		kfifo_in(&endpoint->frames, data, size);
+		while (pad) {
+			size_t chunk = min(pad, sizeof(zero));
+
+			kfifo_in(&endpoint->frames, zero, chunk);
+			pad -= chunk;
+		}
 		wake_up_interruptible_poll(&endpoint->wait, EPOLLIN | EPOLLRDNORM);
 		delivered = true;
 	}
@@ -342,8 +416,8 @@ void q6elliptic_receive(struct device *dev, const struct apr_resp_pkt *pkt)
 	case ELLIPTIC_CALIBRATION:
 	case ELLIPTIC_CALIBRATION_V2:
 	case ELLIPTIC_ML_DATA:
-		blob = &elliptic_blobs[id];
-		if (size < blob->size)
+		blob = elliptic_find_blob(id);
+		if (!blob || size < blob->size)
 			return;
 		memcpy(blob->data, response->data, blob->size);
 		blob->ready = true;
@@ -500,9 +574,9 @@ static const struct snd_kcontrol_new elliptic_controls[] = {
 	ELLIPTIC_CTL("Microphone Index", ELLIPTIC_MICROPHONE_INDEX, 20),
 	ELLIPTIC_CTL("Mode", ELLIPTIC_MODE, 1023),
 	ELLIPTIC_CTL("Suspend", ELLIPTIC_SUSPEND, 1),
-	ELLIPTIC_BLOB("Calibration Data", ELLIPTIC_CALIBRATION),
-	ELLIPTIC_BLOB("Calibration Ext Data", ELLIPTIC_CALIBRATION_V2),
-	ELLIPTIC_BLOB("ML", ELLIPTIC_ML_DATA),
+	ELLIPTIC_BLOB("Calibration Data", ELLIPTIC_BLOB_CALIBRATION),
+	ELLIPTIC_BLOB("Calibration Ext Data", ELLIPTIC_BLOB_CALIBRATION_V2),
+	ELLIPTIC_BLOB("ML", ELLIPTIC_BLOB_ML_DATA),
 };
 
 int q6elliptic_add_controls(struct snd_soc_component *component)
@@ -528,8 +602,8 @@ EXPORT_SYMBOL_GPL(q6elliptic_rx_only);
 
 static ssize_t calibration_v2_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	const struct elliptic_blob *blob = &elliptic_blobs[ELLIPTIC_CALIBRATION_V2];
-	u8 calibration[sizeof(blob->data)];
+	const struct elliptic_blob *blob = &elliptic_blobs[ELLIPTIC_BLOB_CALIBRATION_V2];
+	u8 calibration[sizeof(elliptic_cal_v2_data)];
 	int len = 0, i;
 
 	scoped_guard(spinlock_irqsave, &elliptic_data_lock) {
@@ -585,7 +659,6 @@ static int __init q6elliptic_init(void)
 	for (i = 0; i < ARRAY_SIZE(elliptic_endpoints); i++) {
 		struct elliptic_endpoint *endpoint = &elliptic_endpoints[i];
 
-		INIT_KFIFO(endpoint->frames);
 		init_waitqueue_head(&endpoint->wait);
 		mutex_init(&endpoint->read_lock);
 		ret = misc_register(&endpoint->device);

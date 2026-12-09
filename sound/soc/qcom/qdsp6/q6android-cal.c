@@ -86,6 +86,10 @@ struct q6cal_slot {
 struct q6cal {
 	struct miscdevice misc;
 	struct device *supplier;
+	struct device *q6core;
+	struct device *q6adm;
+	struct device *q6afe;
+	int adm_instance_id;
 	struct list_head slots;
 	struct mutex lock; /* Serializes loader requests, last close and removal. */
 	struct kref refs;
@@ -117,6 +121,42 @@ static struct device *q6cal_find_service(struct q6cal *cal, const char *compatib
 	};
 
 	return bus_find_device(&aprbus, NULL, &match, q6cal_match_service);
+}
+
+static struct device *q6cal_get_service(struct q6cal *cal, struct device **cache,
+					const char *compatible)
+{
+	struct device *dev = *cache;
+
+	lockdep_assert_held(&cal->lock);
+	if (dev && device_is_bound(dev))
+		return dev;
+
+	if (dev) {
+		put_device(dev);
+		*cache = NULL;
+		if (cache == &cal->q6adm)
+			cal->adm_instance_id = -1;
+	}
+
+	dev = q6cal_find_service(cal, compatible);
+	if (dev)
+		*cache = dev;
+	return dev;
+}
+
+static int q6cal_adm_instance_id(struct q6cal *cal, struct device *adm)
+{
+	int ret;
+
+	lockdep_assert_held(&cal->lock);
+	if (cal->adm_instance_id >= 0 && adm == cal->q6adm && device_is_bound(adm))
+		return cal->adm_instance_id;
+
+	ret = q6adm_get_instance_id_support(adm);
+	if (ret >= 0 && adm == cal->q6adm)
+		cal->adm_instance_id = ret;
+	return ret;
 }
 
 static int q6cal_drop_slot(struct q6cal_slot *slot)
@@ -162,7 +202,8 @@ static int q6cal_alloc(struct q6cal *cal, const struct audio_cal_basic *request,
 	const struct q6cal_route *route = &q6cal_routes[request->hdr.cal_type];
 	u32 number = request->cal_type.cal_hdr.buffer_number;
 	struct q6cal_slot *slot __free(kfree) = NULL;
-	struct device *service __free(put_device) = NULL;
+	struct device *service = NULL;
+	struct device **cache = NULL;
 	const char *compatible;
 	phys_addr_t address;
 	int ret;
@@ -177,6 +218,7 @@ static int q6cal_alloc(struct q6cal *cal, const struct audio_cal_basic *request,
 		break;
 	case Q6CAL_CORE:
 		compatible = "qcom,q6core";
+		cache = &cal->q6core;
 		break;
 	case Q6CAL_ADM_CUSTOM:
 		if (number)
@@ -184,15 +226,17 @@ static int q6cal_alloc(struct q6cal *cal, const struct audio_cal_basic *request,
 		fallthrough;
 	case Q6CAL_ADM:
 		compatible = "qcom,q6adm";
+		cache = &cal->q6adm;
 		break;
 	case Q6CAL_AFE:
 		compatible = "qcom,q6afe";
+		cache = &cal->q6afe;
 		break;
 	default:
 		return -EOPNOTSUPP;
 	}
 	if (compatible) {
-		service = q6cal_find_service(cal, compatible);
+		service = q6cal_get_service(cal, cache, compatible);
 		if (!service)
 			return -ENODEV;
 	}
@@ -230,7 +274,7 @@ static int q6cal_alloc(struct q6cal *cal, const struct audio_cal_basic *request,
 	get_dma_buf(buffer);
 	slot->buffer = buffer;
 	slot->allocation = *request;
-	slot->service = no_free_ptr(service);
+	slot->service = service ? get_device(service) : NULL;
 	list_add_tail(&slot->node, &cal->slots);
 	retain_and_null_ptr(slot);
 	return 0;
@@ -310,14 +354,14 @@ static int q6cal_set(struct q6cal *cal, struct q6cal_slot *slot,
 		const struct audio_cal_afe *afe = (const void *)request;
 		const struct audio_cal_info_afe *info = &afe->cal_type.cal_info;
 		const struct q6cal_route *route = &q6cal_routes[request->hdr.cal_type];
-		struct device *adm __free(put_device) = q6cal_find_service(cal, "qcom,q6adm");
+		struct device *adm = q6cal_get_service(cal, &cal->q6adm, "qcom,q6adm");
 		int path = route->type == Q6AFE_CAL_COMMON_TX ? TX_DEVICE : RX_DEVICE;
 
 		if (!adm)
 			return -ENODEV;
 		if (bytes && (info->path != path || info->acdb_id <= 0 || info->sample_rate <= 0))
 			return -EINVAL;
-		ret = q6adm_get_instance_id_support(adm);
+		ret = q6cal_adm_instance_id(cal, adm);
 		if (ret < 0)
 			return ret;
 		return q6afe_set_common_calibration(dev, route->type,
@@ -336,7 +380,7 @@ static int q6cal_set(struct q6cal *cal, struct q6cal_slot *slot,
 
 	if (bytes && (info->acdb_id <= 0 || info->app_type <= 0 || info->sample_rate <= 0))
 		return -EINVAL;
-	ret = q6adm_get_instance_id_support(dev);
+	ret = q6cal_adm_instance_id(cal, dev);
 	if (ret < 0)
 		return ret;
 	return q6adm_set_audproc(dev, request->cal_type.cal_hdr.buffer_number, &key,
@@ -439,7 +483,7 @@ static int q6cal_execute(struct q6cal *cal, enum q6cal_ioctl_number nr,
 	const struct audio_cal_type_basic *body = &request->cal_type;
 	enum q6voice_cal_type column_type = q6cal_voice_column_type(request->hdr.cal_type);
 	struct dma_buf *buffer __free(q6cal_dma_buf_put) = NULL;
-	struct device *adm __free(put_device) = NULL;
+	struct device *adm;
 	struct q6cal_slot *slot;
 	int ret;
 
@@ -451,13 +495,13 @@ static int q6cal_execute(struct q6cal *cal, enum q6cal_ioctl_number nr,
 	if (column_type != Q6VOICE_CAL_TYPES)
 		return q6cal_voice_columns(nr, column_type, request);
 	if (nr == Q6CAL_SET_NR && request->hdr.cal_type == ADM_TOPOLOGY_CAL_TYPE) {
-		adm = q6cal_find_service(cal, "qcom,q6adm");
+		adm = q6cal_get_service(cal, &cal->q6adm, "qcom,q6adm");
 		return adm ? q6adm_set_legacy_topology(adm, request, size) : -ENODEV;
 	}
 	if (nr == Q6CAL_SET_NR && request->hdr.cal_type == AFE_TOPOLOGY_CAL_TYPE) {
 		const struct audio_cal_afe_top *afe_top = (const void *)request;
 		const struct audio_cal_info_afe_top *info = &afe_top->cal_type.cal_info;
-		struct device *afe __free(put_device) = q6cal_find_service(cal, "qcom,q6afe");
+		struct device *afe = q6cal_get_service(cal, &cal->q6afe, "qcom,q6afe");
 
 		if (body->cal_data.cal_size || body->cal_data.mem_handle > 0 ||
 		    info->acdb_id <= 0 ||
@@ -599,9 +643,11 @@ static int q6cal_release(struct inode *inode, struct file *file)
 	struct q6cal_slot *slot, *next;
 
 	scoped_guard(mutex, &cal->lock) {
-		if (!--cal->open_count)
+		if (!--cal->open_count) {
 			list_for_each_entry_safe(slot, next, &cal->slots, node)
 				q6cal_drop_slot(slot);
+			cal->adm_instance_id = -1;
+		}
 	}
 	kref_put(&cal->refs, q6cal_free);
 	return 0;
@@ -629,6 +675,7 @@ static int q6cal_probe(struct platform_device *pdev)
 	if (!cal)
 		return -ENOMEM;
 	cal->supplier = pdev->dev.parent;
+	cal->adm_instance_id = -1;
 	cal->misc = (struct miscdevice) {
 		.name = "msm_audio_cal",
 		.minor = MISC_DYNAMIC_MINOR,
@@ -657,6 +704,13 @@ static void q6cal_remove(struct platform_device *pdev)
 		cal->removed = true;
 		list_for_each_entry_safe(slot, next, &cal->slots, node)
 			q6cal_drop_slot(slot);
+		put_device(cal->q6core);
+		cal->q6core = NULL;
+		put_device(cal->q6adm);
+		cal->q6adm = NULL;
+		put_device(cal->q6afe);
+		cal->q6afe = NULL;
+		cal->adm_instance_id = -1;
 	}
 	kref_put(&cal->refs, q6cal_free);
 }
