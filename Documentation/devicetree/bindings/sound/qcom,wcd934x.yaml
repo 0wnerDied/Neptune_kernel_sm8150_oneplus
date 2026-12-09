@@ -107,6 +107,11 @@ properties:
     minItems: 8
     maxItems: 8
 
+  qcom,typec-analog-mux:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Phandle to the USB Type-C analog audio switch such as FSA4480.
+
   clock-output-names:
     const: mclk
 
