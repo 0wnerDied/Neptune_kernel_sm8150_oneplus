@@ -1770,4 +1770,8 @@ static inline void dwc3_ulpi_exit(struct dwc3 *dwc)
 { }
 #endif
 
+#if IS_BUILTIN(CONFIG_USB_DWC3_QCOM)
+extern const struct dwc3_glue_ops dwc3_qcom_legacy_glue_ops;
+#endif
+
 #endif /* __DRIVERS_USB_DWC3_CORE_H */
