@@ -250,9 +250,16 @@ bool qcom_video_secure_context(struct device *dev,
 			       enum qcom_secure_buffer_type type)
 {
 	struct arm_smmu_domain *domain = arm_smmu_get_video_domain(dev);
+	const struct qcom_video_profile *profile;
 
-	return domain && qcom_video_domain_matches(domain, dev) &&
-	       domain->video_pgtable->profile->type == type;
+	if (!domain || !qcom_video_domain_matches(domain, dev))
+		return false;
+
+	profile = domain->video_pgtable->profile;
+	if (profile->type == type)
+		return true;
+
+	return type == QCOM_SECURE_BUFFER_DISPLAY && profile->sid == 0x801;
 }
 EXPORT_SYMBOL_GPL(qcom_video_secure_context);
 

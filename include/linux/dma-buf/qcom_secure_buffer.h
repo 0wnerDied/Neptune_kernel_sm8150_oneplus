@@ -16,6 +16,7 @@ struct dma_buf *qcom_secure_buffer_alloc(size_t len,
 					enum qcom_secure_buffer_type type);
 /* The caller holds the DMA-BUF reference while borrowing this table. */
 const struct sg_table *qcom_secure_bitstream_sg_table(struct dma_buf *dmabuf);
+const struct sg_table *qcom_secure_buffer_sg_table(struct dma_buf *dmabuf);
 #else
 static inline bool
 qcom_secure_buffer_owned(struct dma_buf *dmabuf,
@@ -32,6 +33,12 @@ qcom_secure_buffer_alloc(size_t len, enum qcom_secure_buffer_type type)
 
 static inline const struct sg_table *
 qcom_secure_bitstream_sg_table(struct dma_buf *dmabuf)
+{
+	return NULL;
+}
+
+static inline const struct sg_table *
+qcom_secure_buffer_sg_table(struct dma_buf *dmabuf)
 {
 	return NULL;
 }

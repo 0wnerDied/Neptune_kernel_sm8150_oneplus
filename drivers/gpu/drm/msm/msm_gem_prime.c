@@ -69,7 +69,8 @@ struct drm_gem_object *msm_gem_prime_import(struct drm_device *dev,
 {
 	struct msm_drm_private *priv = dev->dev_private;
 
-	if (qcom_secure_buffer_owned(buf, QCOM_SECURE_BUFFER_PIXEL)) {
+	if (qcom_secure_buffer_owned(buf, QCOM_SECURE_BUFFER_PIXEL) ||
+	    qcom_secure_buffer_owned(buf, QCOM_SECURE_BUFFER_DISPLAY)) {
 		if (!priv->kms || !priv->kms->protected_scanout)
 			return ERR_PTR(-EACCES);
 
