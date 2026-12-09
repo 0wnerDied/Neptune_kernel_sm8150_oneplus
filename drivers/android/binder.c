@@ -193,6 +193,9 @@ static __printf(1, 2) void binder_user_error(const char *format, ...)
 #define to_binder_fd_array_object(hdr) \
 	container_of(hdr, struct binder_fd_array_object, hdr)
 
+static struct kmem_cache *binder_transaction_cache __ro_after_init;
+static struct kmem_cache *binder_work_cache __ro_after_init;
+
 /* Fold per-CPU command totals only when the statistics are read. */
 struct binder_global_stats {
 	int br[_IOC_NR(BR_CLEAR_FREEZE_NOTIFICATION_DONE) + 1];
@@ -3308,7 +3311,10 @@ static void binder_transaction(struct binder_proc *proc,
 	binder_set_extended_error(&thread->ee, t_debug_id, BR_OK, 0);
 	binder_inner_proc_unlock(proc);
 
-	t = kzalloc_obj(*t);
+	if (likely(binder_transaction_cache))
+		t = kmem_cache_zalloc(binder_transaction_cache, GFP_KERNEL);
+	else
+		t = kzalloc_obj(*t);
 	if (!t) {
 		binder_txn_error("%d:%d cannot allocate transaction\n",
 				 thread->pid, proc->pid);
@@ -3526,7 +3532,10 @@ static void binder_transaction(struct binder_proc *proc,
 		e->to_thread = target_thread->pid;
 	e->to_proc = target_proc->pid;
 
-	tcomplete = kzalloc_obj(*tcomplete);
+	if (likely(binder_work_cache))
+		tcomplete = kmem_cache_zalloc(binder_work_cache, GFP_KERNEL);
+	else
+		tcomplete = kzalloc_obj(*tcomplete);
 	if (tcomplete == NULL) {
 		binder_txn_error("%d:%d cannot allocate work for transaction\n",
 			thread->pid, proc->pid);
@@ -7379,6 +7388,10 @@ static int __init binder_init(void)
 	if (ret)
 		return ret;
 
+	/* Cache creation failures leave the ordinary allocators available. */
+	binder_transaction_cache = KMEM_CACHE(binder_transaction, 0);
+	binder_work_cache = KMEM_CACHE(binder_work, 0);
+
 	atomic_set(&binder_transaction_log.cur, ~0U);
 	atomic_set(&binder_transaction_log_failed.cur, ~0U);
 
@@ -7438,6 +7451,8 @@ err_init_binder_device_failed:
 
 err_alloc_device_names_failed:
 	debugfs_remove_recursive(binder_debugfs_dir_entry_root);
+	kmem_cache_destroy(binder_work_cache);
+	kmem_cache_destroy(binder_transaction_cache);
 	binder_alloc_shrinker_exit();
 
 	return ret;
