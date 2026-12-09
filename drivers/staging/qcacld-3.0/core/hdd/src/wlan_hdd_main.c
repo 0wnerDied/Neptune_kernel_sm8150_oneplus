@@ -1076,7 +1076,9 @@ static struct notifier_block hdd_netdev_notifier = {
 static int con_mode;
 
 static int con_mode_ftm;
+#ifdef WLAN_FEATURE_EPPING
 static int con_mode_epping;
+#endif
 
 /* Variable to hold connection mode including module parameter con_mode */
 static int curr_con_mode;
@@ -8759,32 +8761,6 @@ out:
 }
 
 /**
- * hdd_rx_wake_lock_destroy() - Destroy RX wakelock
- * @hdd_ctx:	HDD context.
- *
- * Destroy RX wakelock.
- *
- * Return: None.
- */
-static void hdd_rx_wake_lock_destroy(struct hdd_context *hdd_ctx)
-{
-	qdf_wake_lock_destroy(&hdd_ctx->rx_wake_lock);
-}
-
-/**
- * hdd_rx_wake_lock_create() - Create RX wakelock
- * @hdd_ctx:	HDD context.
- *
- * Create RX wakelock.
- *
- * Return: None.
- */
-static void hdd_rx_wake_lock_create(struct hdd_context *hdd_ctx)
-{
-	qdf_wake_lock_create(&hdd_ctx->rx_wake_lock, "qcom_rx_wakelock");
-}
-
-/**
  * hdd_context_deinit() - Deinitialize HDD context
  * @hdd_ctx:    HDD context.
  *
@@ -8801,8 +8777,6 @@ static int hdd_context_deinit(struct hdd_context *hdd_ctx)
 	wlan_hdd_cfg80211_deinit(hdd_ctx->wiphy);
 
 	hdd_sap_context_destroy(hdd_ctx);
-
-	hdd_rx_wake_lock_destroy(hdd_ctx);
 
 	hdd_scan_context_destroy(hdd_ctx);
 
@@ -11319,8 +11293,6 @@ static int hdd_context_init(struct hdd_context *hdd_ctx)
 	if (ret)
 		goto list_destroy;
 
-	hdd_rx_wake_lock_create(hdd_ctx);
-
 	ret = hdd_sap_context_init(hdd_ctx);
 	if (ret)
 		goto scan_destroy;
@@ -11344,7 +11316,6 @@ sap_destroy:
 
 scan_destroy:
 	hdd_scan_context_destroy(hdd_ctx);
-	hdd_rx_wake_lock_destroy(hdd_ctx);
 list_destroy:
 	qdf_list_destroy(&hdd_ctx->hdd_adapters);
 
@@ -12460,7 +12431,6 @@ void hdd_free_mac_address_lists(struct hdd_context *hdd_ctx)
 	hdd_ctx->num_derived_addr = 0;
 	hdd_ctx->provisioned_intf_addr_mask = 0;
 	hdd_ctx->derived_intf_addr_mask = 0;
-	hdd_ctx->modem_mac_only = false;
 }
 
 /**
@@ -12672,23 +12642,27 @@ static int hdd_initialize_mac_address(struct hdd_context *hdd_ctx)
 		hdd_free_mac_address_lists(hdd_ctx);
 		hdd_ctx->provisioned_mac_addr[0] = dms_addr;
 		hdd_ctx->num_provisioned_addr = 1;
+		ret = pld_get_oem_wlan_secondary_addr(hdd_ctx->parent_dev,
+						      dms_addr.bytes, secondary->bytes);
+		if (!ret)
+			hdd_ctx->num_provisioned_addr++;
+		if (hdd_ctx->num_provisioned_addr < QDF_MAX_CONCURRENCY_PERSONA)
+			hdd_populate_random_mac_addr(hdd_ctx,
+						     QDF_MAX_CONCURRENCY_PERSONA -
+						     hdd_ctx->num_provisioned_addr);
 		ret = hdd_update_mac_addr_to_fw(hdd_ctx);
 		if (ret) {
 			hdd_free_mac_address_lists(hdd_ctx);
 			return ret;
 		}
-		ret = pld_get_oem_wlan_secondary_addr(hdd_ctx->parent_dev,
-						      dms_addr.bytes, secondary->bytes);
-		if (!ret)
-			hdd_ctx->num_provisioned_addr++;
-		hdd_ctx->modem_mac_only = true;
-		hdd_info("using %u WLAN addresses from modem", hdd_ctx->num_provisioned_addr);
+		hdd_info("using %u provisioned and %u derived WLAN addresses from modem",
+			 hdd_ctx->num_provisioned_addr, hdd_ctx->num_derived_addr);
 		return 0;
 	}
-	if (ret != -EOPNOTSUPP) {
-		hdd_err("failed to acquire WLAN address from modem DMS: %d", ret);
-		return ret;
-	}
+	if (ret != -EOPNOTSUPP)
+		hdd_warn("failed to acquire WLAN address from modem DMS: %d, falling back",
+			 ret);
+	ret = 0;
 
 	hdd_info("using default MAC address");
 
@@ -14080,7 +14054,7 @@ static QDF_STATUS hdd_open_p2p_interface(struct hdd_context *hdd_ctx)
 
 	cfg_p2p_get_device_addr_admin(hdd_ctx->psoc, &p2p_dev_addr_admin);
 
-	if (p2p_dev_addr_admin && !hdd_ctx->modem_mac_only) {
+	if (p2p_dev_addr_admin) {
 		if (hdd_ctx->num_provisioned_addr &&
 		    !(hdd_ctx->provisioned_mac_addr[0].bytes[0] & 0x02)) {
 			hdd_ctx->p2p_device_address =
@@ -14206,17 +14180,12 @@ hdd_open_adapters_for_mission_mode(struct hdd_context *hdd_ctx)
 		wlan_hdd_release_intf_addr(hdd_ctx, mac_addr);
 		return status;
 	}
-	if (hdd_ctx->modem_mac_only && hdd_ctx->num_provisioned_addr == 1)
-		return QDF_STATUS_SUCCESS;
-
-	if (!hdd_ctx->modem_mac_only)
-		hdd_open_concurrent_interface(hdd_ctx);
+	/* opening concurrent STA is best effort, continue on error */
+	hdd_open_concurrent_interface(hdd_ctx);
 
 	status = hdd_open_p2p_interface(hdd_ctx);
 	if (status)
 		goto err_close_adapters;
-	if (hdd_ctx->modem_mac_only)
-		return QDF_STATUS_SUCCESS;
 
 	/*
 	 * Create separate interface (wifi-aware0) for NAN. All NAN commands
