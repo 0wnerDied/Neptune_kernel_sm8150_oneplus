@@ -81,6 +81,9 @@ struct guacamole_popup {
 	atomic_t hardware_fault;
 	atomic_t free_fall_edges;
 	int free_fall_irq;
+	u64 slow_period;
+	u64 fast_period;
+	bool period_measured;
 	bool extend;
 	bool extended;
 	bool moving;
@@ -237,26 +240,31 @@ static enum hrtimer_restart guacamole_popup_watchdog(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
+static int guacamole_popup_read_hall(struct iio_channel *chan, int *val)
+{
+	int ret;
+
+	ret = iio_read_channel_raw(chan, val);
+	if (ret < 0)
+		return ret;
+
+	if (*val < -GUACAMOLE_POPUP_HALL_MAX || *val >= GUACAMOLE_POPUP_HALL_MAX)
+		return -ERANGE;
+
+	*val = abs(*val);
+	return 0;
+}
+
 static int guacamole_popup_read_halls(struct guacamole_popup *motor, int *down,
 				      int *up)
 {
 	int ret;
 
-	ret = iio_read_channel_raw(motor->hall_down, down);
-	if (ret < 0)
+	ret = guacamole_popup_read_hall(motor->hall_down, down);
+	if (ret)
 		return ret;
 
-	ret = iio_read_channel_raw(motor->hall_up, up);
-	if (ret < 0)
-		return ret;
-
-	if (*down < -GUACAMOLE_POPUP_HALL_MAX || *down >= GUACAMOLE_POPUP_HALL_MAX ||
-	    *up < -GUACAMOLE_POPUP_HALL_MAX || *up >= GUACAMOLE_POPUP_HALL_MAX)
-		return -ERANGE;
-
-	*down = abs(*down);
-	*up = abs(*up);
-	return 0;
+	return guacamole_popup_read_hall(motor->hall_up, up);
 }
 
 static enum guacamole_popup_position guacamole_popup_get_position(const u16 *cal,
@@ -295,7 +303,10 @@ static int guacamole_popup_prepare(struct guacamole_popup *motor, bool extend,
 static int guacamole_popup_wait_endpoint(struct guacamole_popup *motor, const u16 *cal,
 					 enum guacamole_popup_position target, u64 end)
 {
-	int down, up, ret;
+	bool open = target == POPUP_POSITION_OPEN;
+	struct iio_channel *chan = open ? motor->hall_up : motor->hall_down;
+	u16 limit = cal[open ? POPUP_UP_LIMIT : POPUP_DOWN_LIMIT];
+	int val, ret;
 
 	for (;;) {
 		ret = atomic_read(&motor->stop_error);
@@ -304,13 +315,12 @@ static int guacamole_popup_wait_endpoint(struct guacamole_popup *motor, const u1
 		if (end && ktime_get_ns() >= end)
 			return 0;
 
-		ret = guacamole_popup_read_halls(motor, &down, &up);
+		ret = guacamole_popup_read_hall(chan, &val);
 		if (ret)
 			return ret;
-		if (guacamole_popup_get_position(cal, down, up) == target)
+		if (val > limit)
 			return 1;
-		if (down > cal[POPUP_DOWN_LIMIT] && up > cal[POPUP_UP_LIMIT])
-			return -ERANGE;
+		usleep_range(2000, 3000);
 	}
 }
 
@@ -328,7 +338,7 @@ static void guacamole_popup_push_down_worker(struct work_struct *work)
 						     struct guacamole_popup,
 						     push_down_work);
 	u16 cal[POPUP_CALIBRATION_FIELDS];
-	int down, up, ret;
+	int up, ret;
 
 	mutex_lock(&motor->calibration_lock);
 	if (motor->blocked || motor->moving || !motor->extended ||
@@ -339,7 +349,7 @@ static void guacamole_popup_push_down_worker(struct work_struct *work)
 	memcpy(cal, motor->calibration, sizeof(cal));
 	mutex_unlock(&motor->calibration_lock);
 
-	ret = guacamole_popup_read_halls(motor, &down, &up);
+	ret = guacamole_popup_read_hall(motor->hall_up, &up);
 
 	mutex_lock(&motor->calibration_lock);
 	if (motor->blocked || motor->moving || !motor->extended ||
@@ -354,8 +364,9 @@ static void guacamole_popup_push_down_worker(struct work_struct *work)
 		WRITE_ONCE(motor->extend, false);
 		guacamole_popup_queue_motion(motor);
 	} else {
-		schedule_delayed_work(&motor->push_down_work,
-				      msecs_to_jiffies(GUACAMOLE_POPUP_PUSH_POLL_MS));
+		queue_delayed_work(system_freezable_power_efficient_wq,
+				   &motor->push_down_work,
+				   msecs_to_jiffies(GUACAMOLE_POPUP_PUSH_POLL_MS));
 	}
 	mutex_unlock(&motor->calibration_lock);
 }
@@ -389,13 +400,20 @@ static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, b
 
 	mutex_lock(&motor->hardware_lock);
 	ret = atomic_read(&motor->stop_error);
-	if (!ret)
-		ret = guacamole_popup_measure_period(motor, GUACAMOLE_POPUP_SLOW_NS, &slow);
-	if (!ret)
-		ret = guacamole_popup_measure_period(motor, GUACAMOLE_POPUP_FAST_NS, &fast);
+	if (!ret && !motor->period_measured) {
+		ret = guacamole_popup_measure_period(motor, GUACAMOLE_POPUP_SLOW_NS,
+						     &motor->slow_period);
+		if (!ret)
+			ret = guacamole_popup_measure_period(motor, GUACAMOLE_POPUP_FAST_NS,
+							     &motor->fast_period);
+		if (!ret)
+			motor->period_measured = true;
+	}
 	if (!ret)
 		ret = atomic_read(&motor->stop_error);
 	if (!ret) {
+		slow = motor->slow_period;
+		fast = motor->fast_period;
 		duration = slow * ramp + fast * (travel - ramp);
 		duration += (GUACAMOLE_POPUP_BOOST_US + GUACAMOLE_POPUP_WAKE_US) * NSEC_PER_USEC;
 		ret = guacamole_popup_prepare(motor, extend, duration);
@@ -478,8 +496,9 @@ static void guacamole_popup_move_worker(struct work_struct *work)
 		guacamole_popup_queue_motion(motor);
 	} else if (extend && !ret && !motor->blocked && !atomic_read(&motor->hardware_fault)) {
 		motor->extended = true;
-		schedule_delayed_work(&motor->push_down_work,
-				      msecs_to_jiffies(GUACAMOLE_POPUP_PUSH_POLL_MS));
+		queue_delayed_work(system_freezable_power_efficient_wq,
+				   &motor->push_down_work,
+				   msecs_to_jiffies(GUACAMOLE_POPUP_PUSH_POLL_MS));
 	} else if (!extend) {
 		motor->extended = false;
 	}
@@ -504,8 +523,9 @@ static void guacamole_popup_unblock(struct guacamole_popup *motor)
 	WRITE_ONCE(motor->blocked, false);
 	if (motor->extended && !motor->moving && motor->calibration[POPUP_TRAVEL] &&
 	    !atomic_read(&motor->hardware_fault))
-		schedule_delayed_work(&motor->push_down_work,
-				      msecs_to_jiffies(GUACAMOLE_POPUP_PUSH_POLL_MS));
+		queue_delayed_work(system_freezable_power_efficient_wq,
+				   &motor->push_down_work,
+				   msecs_to_jiffies(GUACAMOLE_POPUP_PUSH_POLL_MS));
 	mutex_unlock(&motor->calibration_lock);
 }
 
@@ -908,6 +928,7 @@ static struct platform_driver guacamole_popup_driver = {
 		.of_match_table = guacamole_popup_of_match,
 		.dev_groups = guacamole_popup_groups,
 		.pm = pm_sleep_ptr(&guacamole_popup_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 static int __init guacamole_popup_init(void)

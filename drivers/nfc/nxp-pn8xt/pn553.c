@@ -44,11 +44,13 @@ struct pn8xt_nfc {
 	struct gpio_desc *irq_gpio;
 	struct rw_semaphore access;
 	struct mutex read_lock; /* Serialize use of rx_buf. */
+	struct mutex write_lock; /* Serialize use of tx_buf. */
 	wait_queue_head_t read_wait;
 	spinlock_t irq_lock; /* Keep the IRQ enable depth balanced. */
 	bool irq_enabled;
 	bool removed;
 	u8 *rx_buf;
+	u8 *tx_buf;
 };
 
 static struct i2c_driver pn8xt_nfc_driver;
@@ -187,21 +189,19 @@ static ssize_t pn553_write(struct file *file, const char __user *buf, size_t cou
 	struct pn8xt_nfc *nfc = file->private_data;
 	int ret;
 
-	void *data __free(kfree) = NULL;
-
 	if (!count)
 		return 0;
-
-	count = min_t(size_t, count, PN553_MAX_TRANSFER);
-	data = memdup_user(buf, count);
-	if (IS_ERR(data))
-		return PTR_ERR(data);
 
 	guard(rwsem_read)(&nfc->access);
 	if (READ_ONCE(nfc->removed))
 		return -ENODEV;
 
-	ret = i2c_master_send(nfc->client, data, count);
+	count = min_t(size_t, count, PN553_MAX_TRANSFER);
+	guard(mutex)(&nfc->write_lock);
+	if (copy_from_user(nfc->tx_buf, buf, count))
+		return -EFAULT;
+
+	ret = i2c_master_send(nfc->client, nfc->tx_buf, count);
 	usleep_range(1000, 1100);
 	if (ret != count)
 		return -EIO;
@@ -363,9 +363,15 @@ static int pn553_probe(struct i2c_client *client)
 		ret = -ENOMEM;
 		goto put;
 	}
+	nfc->tx_buf = devm_kmalloc(dev, PN553_MAX_TRANSFER, GFP_KERNEL);
+	if (!nfc->tx_buf) {
+		ret = -ENOMEM;
+		goto put;
+	}
 
 	init_rwsem(&nfc->access);
 	mutex_init(&nfc->read_lock);
+	mutex_init(&nfc->write_lock);
 	init_waitqueue_head(&nfc->read_wait);
 	spin_lock_init(&nfc->irq_lock);
 	nfc->power = pn8xt_power_create(enable, download, ese_enable);
@@ -488,6 +494,7 @@ static struct i2c_driver pn8xt_nfc_driver = {
 		.name = "pn553-legacy",
 		.of_match_table = pn553_of_match,
 		.pm = pm_sleep_ptr(&pn553_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = pn553_probe,
 	.remove = pn553_remove,

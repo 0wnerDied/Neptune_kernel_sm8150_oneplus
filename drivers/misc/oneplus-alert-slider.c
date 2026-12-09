@@ -338,7 +338,9 @@ static int oneplus_slider_suspend(struct device *dev)
 static int oneplus_slider_resume(struct device *dev)
 {
 	struct oneplus_slider *slider = dev_get_drvdata(dev);
-	int i;
+	struct gpio_descs *contacts = slider->contacts;
+	unsigned long active = 0;
+	int i, ret;
 
 	if (slider->wake_armed) {
 		for (i = 0; i < SLIDER_NUM_CONTACTS; i++)
@@ -346,7 +348,11 @@ static int oneplus_slider_resume(struct device *dev)
 		slider->wake_armed = false;
 	}
 
-	oneplus_slider_debounce(slider);
+	ret = gpiod_get_array_value_cansleep(contacts->ndescs, contacts->desc,
+					     contacts->info, &active);
+	if (ret || !is_power_of_2(active) ||
+	    oneplus_slider_active_to_state(active) != READ_ONCE(slider->state))
+		oneplus_slider_debounce(slider);
 	return 0;
 }
 
@@ -366,6 +372,7 @@ static struct platform_driver oneplus_slider_driver = {
 		.of_match_table = oneplus_slider_of_match,
 		.dev_groups = oneplus_slider_groups,
 		.pm = pm_sleep_ptr(&oneplus_slider_pm),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 module_platform_driver(oneplus_slider_driver);

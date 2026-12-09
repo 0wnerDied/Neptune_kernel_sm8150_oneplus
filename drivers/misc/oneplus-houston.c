@@ -21,10 +21,10 @@
 #include <linux/sched.h>
 #include <linux/sched/cputime.h>
 #include <linux/sched/task.h>
-#include <linux/seq_file.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/uaccess.h>
+#include <linux/wait.h>
 
 #ifdef MODULE_PARAM_PREFIX
 #undef MODULE_PARAM_PREFIX
@@ -103,21 +103,18 @@ module_param_cb(ht_registed, &houston_ro_zero_ops, NULL, 0444);
 static DEFINE_MUTEX(brain_lock);
 static int brain_enable;
 static char brain_config[BRAIN_CONFIG_MAX];
+static DECLARE_WAIT_QUEUE_HEAD(ht_poll_wq);
 
-static int ht_ctl_show(struct seq_file *m, void *v)
+static ssize_t ht_ctl_read(struct file *file, char __user *buf, size_t count,
+			   loff_t *pos)
 {
-	seq_puts(m, "\n");
-	return 0;
-}
-
-static int ht_ctl_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, ht_ctl_show, NULL);
+	return simple_read_from_buffer(buf, count, pos, "\n", 1);
 }
 
 static __poll_t ht_ctl_poll(struct file *file, poll_table *wait)
 {
-	return EPOLLIN | EPOLLRDNORM;
+	poll_wait(file, &ht_poll_wq, wait);
+	return 0;
 }
 
 static long ht_ctl_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -165,10 +162,8 @@ static long ht_ctl_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 static const struct file_operations ht_ctl_fops = {
 	.owner = THIS_MODULE,
-	.open = ht_ctl_open,
-	.release = single_release,
-	.read = seq_read,
-	.llseek = seq_lseek,
+	.read = ht_ctl_read,
+	.llseek = default_llseek,
 	.poll = ht_ctl_poll,
 	.unlocked_ioctl = ht_ctl_ioctl,
 	.compat_ioctl = compat_ptr_ioctl,
@@ -180,15 +175,12 @@ static struct miscdevice ht_ctl_miscdev = {
 	.fops = &ht_ctl_fops,
 };
 
-static int cc_ctl_show(struct seq_file *m, void *v)
+static ssize_t cc_ctl_read(struct file *file, char __user *buf, size_t count,
+			   loff_t *pos)
 {
-	seq_printf(m, "control center version: %s\n", CC_CTL_VERSION);
-	return 0;
-}
+	static const char ver[] = "control center version: " CC_CTL_VERSION "\n";
 
-static int cc_ctl_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, cc_ctl_show, NULL);
+	return simple_read_from_buffer(buf, count, pos, ver, sizeof(ver) - 1);
 }
 
 static long cc_ctl_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -201,10 +193,8 @@ static long cc_ctl_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 static const struct file_operations cc_ctl_fops = {
 	.owner = THIS_MODULE,
-	.open = cc_ctl_open,
-	.release = single_release,
-	.read = seq_read,
-	.llseek = seq_lseek,
+	.read = cc_ctl_read,
+	.llseek = default_llseek,
 	.unlocked_ioctl = cc_ctl_ioctl,
 	.compat_ioctl = compat_ptr_ioctl,
 };
@@ -215,16 +205,14 @@ static struct miscdevice cc_ctl_miscdev = {
 	.fops = &cc_ctl_fops,
 };
 
-static int brain_enable_show(struct seq_file *m, void *v)
+static ssize_t brain_enable_read(struct file *file, char __user *buf,
+				 size_t count, loff_t *pos)
 {
-	guard(mutex)(&brain_lock);
-	seq_printf(m, "%d\n", brain_enable);
-	return 0;
-}
+	char kbuf[32];
+	int len;
 
-static int brain_enable_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, brain_enable_show, NULL);
+	len = scnprintf(kbuf, sizeof(kbuf), "%d\n", READ_ONCE(brain_enable));
+	return simple_read_from_buffer(buf, count, pos, kbuf, len);
 }
 
 static ssize_t brain_enable_write(struct file *file, const char __user *buf,
@@ -240,29 +228,26 @@ static ssize_t brain_enable_write(struct file *file, const char __user *buf,
 	if (ret)
 		return ret;
 
-	guard(mutex)(&brain_lock);
-	brain_enable = val ? 1 : 0;
+	WRITE_ONCE(brain_enable, val ? 1 : 0);
 	return count;
 }
 
 static const struct proc_ops brain_enable_proc_ops = {
-	.proc_open = brain_enable_open,
-	.proc_read = seq_read,
+	.proc_read = brain_enable_read,
 	.proc_write = brain_enable_write,
-	.proc_lseek = seq_lseek,
-	.proc_release = single_release,
+	.proc_lseek = default_llseek,
 };
 
-static int brain_config_show(struct seq_file *m, void *v)
+static ssize_t brain_config_read(struct file *file, char __user *buf,
+				 size_t count, loff_t *pos)
 {
-	guard(mutex)(&brain_lock);
-	seq_printf(m, "%s\n", brain_config);
-	return 0;
-}
+	char kbuf[BRAIN_CONFIG_MAX + 1];
+	int len;
 
-static int brain_config_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, brain_config_show, NULL);
+	scoped_guard(mutex, &brain_lock)
+		len = scnprintf(kbuf, sizeof(kbuf), "%s\n", brain_config);
+
+	return simple_read_from_buffer(buf, count, pos, kbuf, len);
 }
 
 static ssize_t brain_config_write(struct file *file, const char __user *buf,
@@ -284,22 +269,15 @@ static ssize_t brain_config_write(struct file *file, const char __user *buf,
 }
 
 static const struct proc_ops brain_config_proc_ops = {
-	.proc_open = brain_config_open,
-	.proc_read = seq_read,
+	.proc_read = brain_config_read,
 	.proc_write = brain_config_write,
-	.proc_lseek = seq_lseek,
-	.proc_release = single_release,
+	.proc_lseek = default_llseek,
 };
 
-static int brain_zero_show(struct seq_file *m, void *v)
+static ssize_t brain_zero_read(struct file *file, char __user *buf,
+			       size_t count, loff_t *pos)
 {
-	seq_puts(m, "0\n");
-	return 0;
-}
-
-static int brain_stub_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, brain_zero_show, NULL);
+	return simple_read_from_buffer(buf, count, pos, "0\n", 2);
 }
 
 static ssize_t brain_stub_write(struct file *file, const char __user *buf,
@@ -308,25 +286,26 @@ static ssize_t brain_stub_write(struct file *file, const char __user *buf,
 	return count;
 }
 
-static const struct proc_ops brain_stub_proc_ops = {
-	.proc_open = brain_stub_open,
-	.proc_read = seq_read,
-	.proc_write = brain_stub_write,
-	.proc_lseek = seq_lseek,
-	.proc_release = single_release,
+static const struct proc_ops brain_zero_proc_ops = {
+	.proc_read = brain_zero_read,
+	.proc_lseek = default_llseek,
 };
 
-static int cc_ctl_proc_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, cc_ctl_show, NULL);
-}
+static const struct proc_ops brain_stub_proc_ops = {
+	.proc_read = brain_zero_read,
+	.proc_write = brain_stub_write,
+	.proc_lseek = default_llseek,
+};
+
+static const struct proc_ops ht_report_proc_ops = {
+	.proc_read = ht_ctl_read,
+	.proc_lseek = default_llseek,
+};
 
 static const struct proc_ops cc_ctl_proc_ops = {
-	.proc_open = cc_ctl_proc_open,
-	.proc_read = seq_read,
+	.proc_read = cc_ctl_read,
 	.proc_write = brain_stub_write,
-	.proc_lseek = seq_lseek,
-	.proc_release = single_release,
+	.proc_lseek = default_llseek,
 };
 
 static void __init oneplus_houston_init_procfs(void)
@@ -336,13 +315,13 @@ static void __init oneplus_houston_init_procfs(void)
 	dir = proc_mkdir("oneplus_brain_service", NULL);
 	if (dir) {
 		proc_create("enable", 0664, dir, &brain_enable_proc_ops);
-		proc_create_single("status", 0444, dir, brain_zero_show);
+		proc_create("status", 0444, dir, &brain_zero_proc_ops);
 		proc_create("config", 0664, dir, &brain_config_proc_ops);
 		proc_create("fps_data", 0664, dir, &brain_stub_proc_ops);
 		proc_create("notify", 0664, dir, &brain_stub_proc_ops);
 	}
 
-	proc_create_single("ht_report", 0444, NULL, ht_ctl_show);
+	proc_create("ht_report", 0444, NULL, &ht_report_proc_ops);
 	proc_create(CC_CTL_NODE, 0660, NULL, &cc_ctl_proc_ops);
 }
 

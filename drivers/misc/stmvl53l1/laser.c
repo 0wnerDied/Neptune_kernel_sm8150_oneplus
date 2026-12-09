@@ -541,7 +541,6 @@ static int stmvl53l1_input_register(struct device *dev, struct stmvl53l1 *data)
 static irqreturn_t stmvl53l1_interrupt(int irq, void *priv)
 {
 	struct stmvl53l1 *data = priv;
-	union stmvl53l1_sample sample = {};
 	VL53L1_DEV sensor = &data->sensor;
 	VL53L1_Error status;
 	u32 timestamp;
@@ -565,26 +564,26 @@ static irqreturn_t stmvl53l1_interrupt(int irq, void *priv)
 	}
 
 	timestamp = ktime_ms_delta(ktime_get(), data->started);
+	memset(&data->sample, 0, sizeof(data->sample));
 	if (stmvl53l1_histogram_mode(data->mode)) {
-		status = VL53L1_GetMultiRangingData(sensor, &sample.multi);
-		sample.multi.TimeStamp = timestamp;
-		if (sample.multi.RoiStatus == VL53L1_ROISTATUS_NOT_VALID ||
-		    !sample.multi.NumberOfObjectsFound)
-			sample.multi.RangeData[0].RangeStatus = VL53L1_RANGESTATUS_NONE;
+		status = VL53L1_GetMultiRangingData(sensor, &data->sample.multi);
+		data->sample.multi.TimeStamp = timestamp;
+		if (data->sample.multi.RoiStatus == VL53L1_ROISTATUS_NOT_VALID ||
+		    !data->sample.multi.NumberOfObjectsFound)
+			data->sample.multi.RangeData[0].RangeStatus = VL53L1_RANGESTATUS_NONE;
 	} else {
-		status = VL53L1_GetRangingMeasurementData(sensor, &sample.single);
-		sample.single.TimeStamp = timestamp;
+		status = VL53L1_GetRangingMeasurementData(sensor, &data->sample.single);
+		data->sample.single.TimeStamp = timestamp;
 	}
 
 	if (VL53L1_ClearInterruptAndStartMeasurement(sensor))
 		goto stop;
 
-	data->sample = sample;
 	data->sample_error = status ? -EIO : 0;
 	data->sample_ready = true;
 	data->sequence++;
 	if (!status && data->input_enabled)
-		stmvl53l1_input_report_sample(data, &sample);
+		stmvl53l1_input_report_sample(data, &data->sample);
 	wake_up_interruptible_all(&data->wait);
 	return IRQ_HANDLED;
 
@@ -598,10 +597,8 @@ static int stmvl53l1_get_sample(struct stmvl53l1_file *reader, bool multi,
 				void __user *user)
 {
 	struct stmvl53l1 *data = reader->data;
-	union stmvl53l1_sample sample;
 	long remaining = msecs_to_jiffies(STMVL53L1_SAMPLE_TIMEOUT_MS);
 	u32 generation = READ_ONCE(data->generation);
-	int ret;
 
 	for (;;) {
 		mutex_lock(&data->lock);
@@ -614,11 +611,15 @@ static int stmvl53l1_get_sample(struct stmvl53l1_file *reader, bool multi,
 			return -EINVAL;
 		}
 		if (data->sample_ready && reader->sequence != data->sequence) {
+			int ret = data->sample_error;
+
 			reader->sequence = data->sequence;
-			sample = data->sample;
-			ret = data->sample_error;
+			if (!ret && copy_to_user(user, &data->sample,
+						 multi ? sizeof(data->sample.multi) :
+							 sizeof(data->sample.single)))
+				ret = -EFAULT;
 			mutex_unlock(&data->lock);
-			break;
+			return ret;
 		}
 		mutex_unlock(&data->lock);
 
@@ -631,12 +632,6 @@ static int stmvl53l1_get_sample(struct stmvl53l1_file *reader, bool multi,
 		if (remaining <= 0)
 			return remaining ?: -ETIMEDOUT;
 	}
-
-	if (ret)
-		return ret;
-
-	return copy_to_user(user, &sample, multi ? sizeof(sample.multi) :
-			    sizeof(sample.single)) ? -EFAULT : 0;
 }
 
 static int stmvl53l1_parameter(struct stmvl53l1 *data, void __user *user)
@@ -675,38 +670,37 @@ static int stmvl53l1_parameter(struct stmvl53l1 *data, void __user *user)
 static int stmvl53l1_calibrate(struct stmvl53l1 *data, void __user *user)
 {
 	struct stmvl53l1_calibration __user *arg = user;
-	VL53L1_CalibrationData_t cal = {};
+	VL53L1_CalibrationData_t *cal __free(kfree) = NULL;
 	s32 is_read;
 
 	if (get_user(is_read, &arg->is_read))
 		return -EFAULT;
 	if (is_read != 0 && is_read != 1)
 		return -EINVAL;
-	if (!is_read && copy_from_user(&cal, &arg->data, sizeof(cal)))
-		return -EFAULT;
-
-	scoped_guard(mutex, &data->lock) {
-		if (data->state == STMVL53L1_REMOVED)
-			return -ENODEV;
-		if (is_read) {
-			if (data->calibration.struct_version)
-				cal = data->calibration;
-			else
-				cal = data->factory_calibration;
-		} else {
-			if (data->state == STMVL53L1_RANGING)
-				return -EBUSY;
-			/* The HAL sends an empty blob when the persist file is absent. */
-			if (cal.struct_version != VL53L1_CALIBRATION_DATA_STRUCT_VERSION &&
-			    memchr_inv(&cal, 0, sizeof(cal)))
-				return -EINVAL;
-			data->calibration = cal;
-		}
+	if (!is_read) {
+		cal = memdup_user(&arg->data, sizeof(*cal));
+		if (IS_ERR(cal))
+			return PTR_ERR(cal);
 	}
 
-	if (is_read && copy_to_user(&arg->data, &cal, sizeof(cal)))
-		return -EFAULT;
+	guard(mutex)(&data->lock);
+	if (data->state == STMVL53L1_REMOVED)
+		return -ENODEV;
+	if (is_read) {
+		const VL53L1_CalibrationData_t *src =
+			data->calibration.struct_version ?
+			&data->calibration : &data->factory_calibration;
 
+		return copy_to_user(&arg->data, src, sizeof(*src)) ? -EFAULT : 0;
+	}
+
+	if (data->state == STMVL53L1_RANGING)
+		return -EBUSY;
+	/* The HAL sends an empty blob when the persist file is absent. */
+	if (cal->struct_version != VL53L1_CALIBRATION_DATA_STRUCT_VERSION &&
+	    memchr_inv(cal, 0, sizeof(*cal)))
+		return -EINVAL;
+	data->calibration = *cal;
 	return 0;
 }
 
@@ -919,6 +913,7 @@ static struct i2c_driver stmvl53l1_driver = {
 		.name = "stmvl53l1",
 		.of_match_table = stmvl53l1_of_match,
 		.pm = pm_sleep_ptr(&stmvl53l1_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = stmvl53l1_probe,
 	.remove = stmvl53l1_remove,

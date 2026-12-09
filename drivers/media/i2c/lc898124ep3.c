@@ -209,7 +209,6 @@ struct lc898124ep3 {
 	struct regmap *regmap;
 	struct mutex lock;
 	const struct lc898124ep3_program *program;
-	const struct firmware *fw;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(lc898124ep3_supply_names)];
 	unsigned int supplies_on;
 	struct {
@@ -217,7 +216,6 @@ struct lc898124ep3 {
 		s32 max;
 	} shift[2];
 	u8 gyro;
-	bool fw_loaded;
 	bool shift_valid;
 	bool telephoto;
 };
@@ -331,10 +329,11 @@ static int lc898124ep3_verify_checksum(struct lc898124ep3 *ois, u32 reg,
 	return value == checksum ? 0 : -EBADMSG;
 }
 
-static int lc898124ep3_download(struct lc898124ep3 *ois)
+static int lc898124ep3_download(struct lc898124ep3 *ois,
+				const struct lc898124ep3_program *program,
+				const struct firmware *fw)
 {
-	const struct lc898124ep3_program *program = ois->program;
-	const u8 *data = ois->fw->data;
+	const u8 *data = fw->data;
 	size_t dma_size = program->dma_words * LC898124EP3_DM_RECORD_SIZE;
 	size_t dmb_size = program->dmb_words * LC898124EP3_DM_RECORD_SIZE;
 	int ret;
@@ -464,10 +463,10 @@ put_eeprom:
 	return ret;
 }
 
-static int lc898124ep3_load_firmware(struct lc898124ep3 *ois)
+static int lc898124ep3_load_firmware(struct device *dev,
+				     const struct lc898124ep3_program *program,
+				     const struct firmware **out_fw)
 {
-	struct device *dev = &ois->client->dev;
-	const struct lc898124ep3_program *program = ois->program;
 	const struct firmware *fw __free(firmware) = NULL;
 	u8 digest[SHA256_DIGEST_SIZE];
 	size_t size;
@@ -486,28 +485,23 @@ static int lc898124ep3_load_firmware(struct lc898124ep3 *ois)
 	if (memcmp(digest, program->digest, sizeof(digest)))
 		return -EKEYREJECTED;
 
-	ois->fw = no_free_ptr(fw);
+	*out_fw = no_free_ptr(fw);
 	return 0;
 }
 
-static int lc898124ep3_ensure_firmware(struct lc898124ep3 *ois,
-				       const struct lc898124ep3_program *program)
+static int lc898124ep3_select_module_program(struct lc898124ep3 *ois,
+					     const struct lc898124ep3_program *program)
 {
-	int ret;
-
 	guard(mutex)(&ois->lock);
 	if (!program)
 		program = ois->program;
 	if (!program)
 		return -ENODEV;
-	if (ois->fw_loaded)
-		return ois->program == program ? 0 : -ENODEV;
+	if (ois->program && ois->program != program)
+		return -ENODEV;
 
 	ois->program = program;
-	ret = lc898124ep3_load_firmware(ois);
-	if (!ret)
-		ois->fw_loaded = true;
-	return ret;
+	return 0;
 }
 
 static int lc898124ep3_power_off(struct lc898124ep3 *ois)
@@ -614,7 +608,7 @@ int lc898124ep3_resume(struct v4l2_subdev *sd, bool ofilm)
 	const struct lc898124ep3_program *program = lc898124ep3_module_program(ois, ofilm);
 	int ret;
 
-	ret = lc898124ep3_ensure_firmware(ois, program);
+	ret = lc898124ep3_select_module_program(ois, program);
 	if (ret)
 		return ret;
 
@@ -679,9 +673,16 @@ int lc898124ep3_set_shift(struct v4l2_subdev *sd, s32 x, s32 y)
 static int lc898124ep3_runtime_resume(struct device *dev)
 {
 	struct lc898124ep3 *ois = to_lc898124ep3(dev_get_drvdata(dev));
+	const struct lc898124ep3_program *program;
+	const struct firmware *fw __free(firmware) = NULL;
 	int ret;
 
-	ret = lc898124ep3_ensure_firmware(ois, ois->program);
+	scoped_guard(mutex, &ois->lock)
+		program = ois->program;
+	if (!program)
+		return -ENODEV;
+
+	ret = lc898124ep3_load_firmware(dev, program, &fw);
 	if (ret)
 		return ret;
 
@@ -693,7 +694,7 @@ static int lc898124ep3_runtime_resume(struct device *dev)
 	}
 
 	fsleep(10000);
-	ret = lc898124ep3_download(ois);
+	ret = lc898124ep3_download(ois, program, fw);
 	if (!ret)
 		ret = lc898124ep3_boot(ois);
 	if (!ret)
@@ -841,11 +842,6 @@ static void lc898124ep3_remove(struct i2c_client *client)
 	pm_runtime_disable(dev);
 	if (!lc898124ep3_power_off(ois))
 		pm_runtime_set_suspended(dev);
-	scoped_guard(mutex, &ois->lock) {
-		release_firmware(ois->fw);
-		ois->fw = NULL;
-		ois->fw_loaded = false;
-	}
 }
 
 static DEFINE_RUNTIME_DEV_PM_OPS(lc898124ep3_pm_ops, lc898124ep3_runtime_suspend,
@@ -863,6 +859,7 @@ static struct i2c_driver lc898124ep3_driver = {
 		.name = "lc898124ep3",
 		.of_match_table = lc898124ep3_of_match,
 		.pm = pm_ptr(&lc898124ep3_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = lc898124ep3_probe,
 	.remove = lc898124ep3_remove,

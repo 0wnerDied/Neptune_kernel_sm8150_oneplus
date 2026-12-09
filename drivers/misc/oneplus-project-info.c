@@ -135,7 +135,7 @@ static const char *lookup_name(const struct project_info_name_entry *table,
 	return "Unknown";
 }
 
-static bool cmdline_get_param(const char *key, char *out, size_t out_len)
+static bool __init cmdline_get_param(const char *key, char *out, size_t out_len)
 {
 	const char *p = saved_command_line;
 	size_t key_len = strlen(key);
@@ -170,7 +170,7 @@ static bool cmdline_get_param(const char *key, char *out, size_t out_len)
 	return false;
 }
 
-static void project_info_parse_cmdline(struct project_info_state *st)
+static void __init project_info_parse_cmdline(struct project_info_state *st)
 {
 	char val[32];
 	u32 num;
@@ -209,7 +209,7 @@ static void project_info_load_smem_locked(struct project_info_state *st)
 	size_t size = 0;
 	size_t name_len;
 
-	if (st->smem_loaded || !qcom_smem_is_available())
+	if (smp_load_acquire(&st->smem_loaded) || !qcom_smem_is_available())
 		return;
 
 	raw = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_PROJECT_INFO, &size);
@@ -225,24 +225,32 @@ static void project_info_load_smem_locked(struct project_info_state *st)
 		memcpy(st->project_name, st->smem.project_name, name_len);
 		st->project_name[name_len] = '\0';
 	}
-	st->smem_loaded = true;
+	smp_store_release(&st->smem_loaded, true);
 #endif
 }
 
-static u32 project_info_read_secboot_locked(const struct project_info_state *st)
+static void project_info_ensure_smem(struct project_info_state *st)
 {
-	if (st->smem_loaded && of_machine_is_compatible("qcom,sm8150")) {
-		void __iomem *base = ioremap(SECURE_BOOT1_PHYS, 1);
+	if (likely(smp_load_acquire(&st->smem_loaded)))
+		return;
 
-		if (base) {
-			u32 val = readb(base);
+	guard(mutex)(&st->lock);
+	project_info_load_smem_locked(st);
+}
 
-			iounmap(base);
-			return val;
-		}
-	}
+static void __init project_info_init_secboot(struct project_info_state *st)
+{
+	void __iomem *base;
 
-	return st->secboot_status;
+	if (!st->smem_loaded || !of_machine_is_compatible("qcom,sm8150"))
+		return;
+
+	base = ioremap(SECURE_BOOT1_PHYS, sizeof(u32));
+	if (!base)
+		return;
+
+	st->secboot_status = readl(base) & 0xff;
+	iounmap(base);
 }
 
 static unsigned long project_info_ddr_size_gb(void)
@@ -256,17 +264,15 @@ static unsigned long project_info_ddr_size_gb(void)
 static ssize_t _name##_show(struct kobject *kobj,			\
 			    struct kobj_attribute *attr, char *buf)	\
 {									\
-	guard(mutex)(&pinfo.lock);					\
-	project_info_load_smem_locked(&pinfo);				\
-	return sysfs_emit(buf, "%u\n", pinfo.smem._field);		\
+	project_info_ensure_smem(&pinfo);				\
+	return sysfs_emit(buf, "%u\n", READ_ONCE(pinfo.smem._field));	\
 }									\
 static struct kobj_attribute pinfo_attr_##_name = __ATTR_RO(_name)
 
 static ssize_t project_name_show(struct kobject *kobj,
 				 struct kobj_attribute *attr, char *buf)
 {
-	guard(mutex)(&pinfo.lock);
-	project_info_load_smem_locked(&pinfo);
+	project_info_ensure_smem(&pinfo);
 	return sysfs_emit(buf, "%s\n", pinfo.project_name);
 }
 static struct kobj_attribute pinfo_attr_project_name = __ATTR_RO(project_name);
@@ -274,16 +280,14 @@ static struct kobj_attribute pinfo_attr_project_name = __ATTR_RO(project_name);
 static ssize_t secboot_status_show(struct kobject *kobj,
 				   struct kobj_attribute *attr, char *buf)
 {
-	guard(mutex)(&pinfo.lock);
-	project_info_load_smem_locked(&pinfo);
-	return sysfs_emit(buf, "%u\n", project_info_read_secboot_locked(&pinfo));
+	project_info_ensure_smem(&pinfo);
+	return sysfs_emit(buf, "%u\n", READ_ONCE(pinfo.secboot_status));
 }
 static struct kobj_attribute pinfo_attr_secboot_status = __ATTR_RO(secboot_status);
 
 static ssize_t serialno_show(struct kobject *kobj,
 			     struct kobj_attribute *attr, char *buf)
 {
-	guard(mutex)(&pinfo.lock);
 	return sysfs_emit(buf, "%s\n", pinfo.serialno);
 }
 static struct kobj_attribute pinfo_attr_serialno = __ATTR_RO(serialno);
@@ -333,13 +337,13 @@ static ssize_t comp_ddr_show(struct kobject *kobj,
 {
 	const char *vendor;
 
-	guard(mutex)(&pinfo.lock);
-	project_info_load_smem_locked(&pinfo);
+	project_info_ensure_smem(&pinfo);
 	vendor = lookup_name(ddr_vendors, ARRAY_SIZE(ddr_vendors),
-			     pinfo.smem.ddr_manufacture_info);
+			     READ_ONCE(pinfo.smem.ddr_manufacture_info));
 	return sysfs_emit(buf, "VER:\tsize_%luG_r_%u_c_%u\nMANU:\t%s\n",
 			  project_info_ddr_size_gb(),
-			  pinfo.smem.ddr_row, pinfo.smem.ddr_column, vendor);
+			  READ_ONCE(pinfo.smem.ddr_row),
+			  READ_ONCE(pinfo.smem.ddr_column), vendor);
 }
 static struct kobj_attribute comp_attr_ddr = __ATTR(ddr, 0444, comp_ddr_show, NULL);
 
@@ -355,10 +359,9 @@ static ssize_t comp_cpu_show(struct kobject *kobj,
 {
 	const char *cpu;
 
-	guard(mutex)(&pinfo.lock);
-	project_info_load_smem_locked(&pinfo);
+	project_info_ensure_smem(&pinfo);
 	cpu = lookup_name(cpu_names, ARRAY_SIZE(cpu_names),
-			  pinfo.smem.platform_id);
+			  READ_ONCE(pinfo.smem.platform_id));
 	return sysfs_emit(buf, "VER:\t%s\nMANU:\tQualcomm\n", cpu);
 }
 static struct kobj_attribute comp_attr_cpu = __ATTR(cpu, 0444, comp_cpu_show, NULL);
@@ -366,10 +369,10 @@ static struct kobj_attribute comp_attr_cpu = __ATTR(cpu, 0444, comp_cpu_show, NU
 static ssize_t comp_mainboard_show(struct kobject *kobj,
 				   struct kobj_attribute *attr, char *buf)
 {
-	guard(mutex)(&pinfo.lock);
-	project_info_load_smem_locked(&pinfo);
+	project_info_ensure_smem(&pinfo);
 	return sysfs_emit(buf, "VER:\t%u %u %s\nMANU:\tONEPLUS\n",
-			  pinfo.smem.prj_version, pinfo.smem.hw_version,
+			  READ_ONCE(pinfo.smem.prj_version),
+			  READ_ONCE(pinfo.smem.hw_version),
 			  pinfo.project_name);
 }
 static struct kobj_attribute comp_attr_mainboard =
@@ -378,9 +381,9 @@ static struct kobj_attribute comp_attr_mainboard =
 static ssize_t comp_rf_version_show(struct kobject *kobj,
 				    struct kobj_attribute *attr, char *buf)
 {
-	guard(mutex)(&pinfo.lock);
-	project_info_load_smem_locked(&pinfo);
-	return sysfs_emit(buf, "VER:\t%u\nMANU:\tONEPLUS\n", pinfo.smem.rf_v1);
+	project_info_ensure_smem(&pinfo);
+	return sysfs_emit(buf, "VER:\t%u\nMANU:\tONEPLUS\n",
+			  READ_ONCE(pinfo.smem.rf_v1));
 }
 static struct kobj_attribute comp_attr_rf_version =
 	__ATTR(rf_version, 0444, comp_rf_version_show, NULL);
@@ -402,13 +405,13 @@ static int devinfo_ddr_show(struct seq_file *m, void *v)
 {
 	const char *vendor;
 
-	guard(mutex)(&pinfo.lock);
-	project_info_load_smem_locked(&pinfo);
+	project_info_ensure_smem(&pinfo);
 	vendor = lookup_name(ddr_vendors, ARRAY_SIZE(ddr_vendors),
-			     pinfo.smem.ddr_manufacture_info);
+			     READ_ONCE(pinfo.smem.ddr_manufacture_info));
 	seq_printf(m, "Device version:\t\tsize_%luG_r_%u_c_%u\n",
 		   project_info_ddr_size_gb(),
-		   pinfo.smem.ddr_row, pinfo.smem.ddr_column);
+		   READ_ONCE(pinfo.smem.ddr_row),
+		   READ_ONCE(pinfo.smem.ddr_column));
 	seq_printf(m, "Device manufacture:\t%s\n", vendor);
 	return 0;
 }
@@ -428,9 +431,8 @@ static int devinfo_ufs_version_show(struct seq_file *m, void *v)
 
 static int rf_cable_config_show(struct seq_file *m, void *v)
 {
-	guard(mutex)(&pinfo.lock);
-	project_info_load_smem_locked(&pinfo);
-	seq_printf(m, "%u\n", pinfo.smem.rf_v3);
+	project_info_ensure_smem(&pinfo);
+	seq_printf(m, "%u\n", READ_ONCE(pinfo.smem.rf_v3));
 	return 0;
 }
 
@@ -461,7 +463,7 @@ static ssize_t rf_cable_config_write(struct file *file,
 
 	guard(mutex)(&pinfo.lock);
 	project_info_load_smem_locked(&pinfo);
-	pinfo.smem.rf_v3 = val;
+	WRITE_ONCE(pinfo.smem.rf_v3, val);
 	live = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_PROJECT_INFO, &sz);
 	if (!IS_ERR_OR_NULL(live) && sz >= sizeof(*live))
 		live->rf_v3 = val;
@@ -498,6 +500,7 @@ static int __init oneplus_project_info_init(void)
 		project_info_init_defaults(&pinfo);
 		project_info_parse_cmdline(&pinfo);
 		project_info_load_smem_locked(&pinfo);
+		project_info_init_secboot(&pinfo);
 	}
 
 	pinfo.root_kobj = kobject_create_and_add("project_info", NULL);

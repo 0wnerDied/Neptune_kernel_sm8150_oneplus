@@ -20,7 +20,7 @@
 struct oneplus_ir {
 	struct device *dev;
 	struct regulator *vdd;
-	struct mutex lock; /* Serialize regulator votes and state reads. */
+	struct mutex lock; /* Serialize regulator votes. */
 	bool enabled;
 	unsigned int shut_down_state2;
 };
@@ -40,7 +40,7 @@ static int oneplus_ir_set_power(struct oneplus_ir *ir, bool enable)
 	if (ret)
 		return ret;
 
-	ir->enabled = enable;
+	WRITE_ONCE(ir->enabled, enable);
 	return 0;
 }
 
@@ -49,8 +49,7 @@ static ssize_t infrared_power_enable_show(struct device *dev,
 {
 	struct oneplus_ir *ir = dev_get_drvdata(dev);
 
-	guard(mutex)(&ir->lock);
-	return sysfs_emit(buf, "%d\n", ir->enabled);
+	return sysfs_emit(buf, "%d\n", READ_ONCE(ir->enabled));
 }
 
 static ssize_t infrared_power_enable_store(struct device *dev,
@@ -77,8 +76,7 @@ static ssize_t infrared_shut_down_state2_show(struct device *dev,
 {
 	struct oneplus_ir *ir = dev_get_drvdata(dev);
 
-	guard(mutex)(&ir->lock);
-	return sysfs_emit(buf, "%u\n", ir->shut_down_state2);
+	return sysfs_emit(buf, "%u\n", READ_ONCE(ir->shut_down_state2));
 }
 
 static ssize_t infrared_shut_down_state2_store(struct device *dev,
@@ -93,8 +91,7 @@ static ssize_t infrared_shut_down_state2_store(struct device *dev,
 	if (ret)
 		return ret;
 
-	guard(mutex)(&ir->lock);
-	ir->shut_down_state2 = state;
+	WRITE_ONCE(ir->shut_down_state2, state);
 	return count;
 }
 static DEVICE_ATTR_RW(infrared_shut_down_state2);
@@ -167,6 +164,7 @@ static struct platform_driver oneplus_ir_driver = {
 		.name = "oneplus-ir-proximity",
 		.of_match_table = oneplus_ir_of_match,
 		.dev_groups = oneplus_ir_groups,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = oneplus_ir_probe,
 	.shutdown = oneplus_ir_shutdown,

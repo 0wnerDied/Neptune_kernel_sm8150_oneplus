@@ -90,6 +90,7 @@ struct guacamole_vcm {
 	struct regmap *primary;
 	struct regmap *secondary;
 	struct regmap *regmap;
+	int hw_pos;
 	bool powered;
 };
 
@@ -118,6 +119,7 @@ static int guacamole_vcm_power_off(struct guacamole_vcm *vcm)
 		standby = cci_write(vcm->regmap, CCI_REG8(GUACAMOLE_AK7374_CONTROL),
 				    GUACAMOLE_AK7374_STANDBY, NULL);
 	vcm->active = NULL;
+	vcm->hw_pos = -1;
 	ret = gpiod_set_value_cansleep(vcm->enable_gpio, 0);
 	if (ret)
 		return ret;
@@ -197,11 +199,18 @@ static int guacamole_vcm_set_focus(struct v4l2_ctrl *ctrl)
 {
 	struct guacamole_vcm *vcm = container_of(ctrl->handler, struct guacamole_vcm, ctrls);
 	const struct guacamole_vcm_profile *profile = vcm->active;
+	int ret;
 
 	if (!profile)
 		return -EPIPE;
-	return cci_write(vcm->regmap, CCI_REG16(profile->position_reg),
-			 ctrl->val << profile->position_shift, NULL);
+	if (vcm->hw_pos == ctrl->val)
+		return 0;
+
+	ret = cci_write(vcm->regmap, CCI_REG16(profile->position_reg),
+			ctrl->val << profile->position_shift, NULL);
+	if (!ret)
+		vcm->hw_pos = ctrl->val;
+	return ret;
 }
 
 static const struct v4l2_ctrl_ops guacamole_vcm_ctrl_ops = {
@@ -218,6 +227,7 @@ static int guacamole_vcm_probe(struct i2c_client *client)
 	vcm = devm_kzalloc(dev, sizeof(*vcm), GFP_KERNEL);
 	if (!vcm)
 		return -ENOMEM;
+	vcm->hw_pos = -1;
 	vcm->board = device_get_match_data(dev);
 	if (client->addr != vcm->board->ofilm.address)
 		return -EINVAL;
@@ -299,6 +309,7 @@ static struct i2c_driver guacamole_vcm_driver = {
 	.driver = {
 		.name = "guacamole-vcm",
 		.of_match_table = guacamole_vcm_of_match,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = guacamole_vcm_probe,
 	.remove = guacamole_vcm_remove,

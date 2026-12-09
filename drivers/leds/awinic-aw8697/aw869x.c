@@ -29,6 +29,7 @@ static void aw869x_play_go(struct aw_haptic *aw_haptic, bool flag)
 {
 	aw_info("enter, flag = %d", flag);
 	if (flag) {
+		aw_haptic->chip_active = true;
 		haptic_hv_i2c_write_bits(aw_haptic, AW869X_REG_GO, AW869X_BIT_GO_MASK,
 					 AW869X_BIT_GO_ENABLE);
 		aw_haptic->kpre_enter_time = ktime_get();
@@ -126,6 +127,7 @@ static void aw869x_irq_clear(struct aw_haptic *aw_haptic)
 
 static void aw869x_active(struct aw_haptic *aw_haptic)
 {
+	aw_haptic->chip_active = true;
 	haptic_hv_i2c_write_bits(aw_haptic, AW869X_REG_SYSCTRL, AW869X_BIT_SYSCTRL_WORK_MODE_MASK,
 				 AW869X_BIT_SYSCTRL_ACTIVE);
 	aw869x_irq_clear(aw_haptic);
@@ -139,6 +141,7 @@ static void aw869x_play_mode(struct aw_haptic *aw_haptic, u8 play_mode)
 	case AW_STANDBY_MODE:
 		aw_info("enter standby mode");
 		aw_haptic->play_mode = AW_STANDBY_MODE;
+		aw_haptic->chip_active = false;
 		haptic_hv_i2c_write_bits(aw_haptic, AW869X_REG_SYSINTM,
 					 AW869X_BIT_SYSINTM_UVLO_MASK,
 					 AW869X_BIT_SYSINTM_UVLO_OFF);
@@ -305,6 +308,8 @@ static int aw869x_wait_enter_standby(struct aw_haptic *aw_haptic)
 static void aw869x_stop(struct aw_haptic *aw_haptic)
 {
 	aw_haptic->play_mode = AW_STANDBY_MODE;
+	if (!aw_haptic->chip_active)
+		return;
 	aw869x_play_go(aw_haptic, false);
 	aw869x_wait_enter_standby(aw_haptic);
 	aw869x_play_mode(aw_haptic, AW_STANDBY_MODE);
@@ -325,23 +330,30 @@ static int aw869x_judge_rtp_going(struct aw_haptic *aw_haptic)
 	return rtp_state;
 }
 
-static void aw869x_set_wav_seq(struct aw_haptic *aw_haptic, u8 wav, u8 seq)
+static void aw869x_set_wav_seq_loop(struct aw_haptic *aw_haptic,
+				    const u8 *seq, const u8 *loop)
 {
-	haptic_hv_i2c_writes(aw_haptic, AW869X_REG_WAVSEQ1 + wav, &seq, AW_I2C_BYTE_ONE);
-}
+	u8 regs[AW_SEQUENCER_SIZE + AW_SEQUENCER_LOOP_SIZE];
+	u8 packed_loop[AW_SEQUENCER_LOOP_SIZE];
+	unsigned int i;
 
-static void aw869x_set_wav_loop(struct aw_haptic *aw_haptic, u8 wav, u8 loop)
-{
-	u8 tmp = 0;
+	for (i = 0; i < AW_SEQUENCER_LOOP_SIZE; i++)
+		packed_loop[i] = ((loop[2 * i] & 0x0f) << 4) |
+				 (loop[2 * i + 1] & 0x0f);
 
-	if (wav % 2) {
-		tmp = loop << 0;
-		haptic_hv_i2c_write_bits(aw_haptic, AW869X_REG_WAVLOOP1 + (wav / 2),
-					 AW869X_BIT_WAVLOOP_SEQNP1_MASK, tmp);
-	} else {
-		tmp = loop << 4;
-		haptic_hv_i2c_write_bits(aw_haptic, AW869X_REG_WAVLOOP1 + (wav / 2),
-					 AW869X_BIT_WAVLOOP_SEQN_MASK, tmp);
+	if (aw_haptic->wav_cache_valid &&
+	    !memcmp(aw_haptic->wavseq_cache, seq, AW_SEQUENCER_SIZE) &&
+	    !memcmp(aw_haptic->wavloop_cache, packed_loop, AW_SEQUENCER_LOOP_SIZE))
+		return;
+
+	memcpy(regs, seq, AW_SEQUENCER_SIZE);
+	memcpy(regs + AW_SEQUENCER_SIZE, packed_loop, AW_SEQUENCER_LOOP_SIZE);
+	if (!haptic_hv_i2c_writes(aw_haptic, AW869X_REG_WAVSEQ1, regs,
+				  sizeof(regs))) {
+		memcpy(aw_haptic->wavseq_cache, seq, AW_SEQUENCER_SIZE);
+		memcpy(aw_haptic->wavloop_cache, packed_loop,
+		       AW_SEQUENCER_LOOP_SIZE);
+		aw_haptic->wav_cache_valid = true;
 	}
 }
 
@@ -430,7 +442,7 @@ static void aw869x_protect_config(struct aw_haptic *aw_haptic, u8 prtime, u8 prl
 static int aw869x_offset_cali(struct aw_haptic *aw_haptic)
 {
 	u8 reg_val = 0;
-	u32 cnt = 2000;
+	u32 cnt = 200;
 
 	aw869x_ram_init(aw_haptic, true);
 	haptic_hv_i2c_write_bits(aw_haptic, AW869X_REG_DETCTRL, AW869X_BIT_DETCTRL_DIAG_GO_MASK,
@@ -441,6 +453,7 @@ static int aw869x_offset_cali(struct aw_haptic *aw_haptic)
 			aw869x_ram_init(aw_haptic, false);
 			return 0;
 		}
+		usleep_range(200, 400);
 	}
 	aw_err("calibration offset failed!");
 	aw869x_ram_init(aw_haptic, false);
@@ -489,18 +502,22 @@ static void aw869x_vbat_mode_config(struct aw_haptic *aw_haptic, u8 flag)
 static void aw869x_get_vbat(struct aw_haptic *aw_haptic)
 {
 	u8 reg_val = 0;
-	u32 cont = 2000;
+	u32 cont = 200;
+
+	if (aw_haptic->vbat &&
+	    time_before(jiffies, aw_haptic->last_vbat_jiffies + 30 * HZ))
+		return;
 
 	aw869x_stop(aw_haptic);
 	aw869x_ram_init(aw_haptic, true);
 	haptic_hv_i2c_write_bits(aw_haptic, AW869X_REG_DETCTRL, AW869X_BIT_DETCTRL_VBAT_GO_MASK,
 				 AW869X_BIT_DETCTRL_VABT_GO_ENABLE);
 
-	while (1) {
+	while (cont--) {
 		haptic_hv_i2c_reads(aw_haptic, AW869X_REG_DETCTRL, &reg_val, AW_I2C_BYTE_ONE);
-		if ((reg_val & 0x02) == 0 || cont == 0)
+		if ((reg_val & 0x02) == 0)
 			break;
-		cont--;
+		usleep_range(200, 400);
 	}
 
 	haptic_hv_i2c_reads(aw_haptic, AW869X_REG_VBATDET, &reg_val, AW_I2C_BYTE_ONE);
@@ -513,6 +530,7 @@ static void aw869x_get_vbat(struct aw_haptic *aw_haptic)
 		aw_haptic->vbat = AW_VBAT_MIN;
 		aw_dbg("vbat min limit = %d", aw_haptic->vbat);
 	}
+	aw_haptic->last_vbat_jiffies = jiffies;
 	aw_info("aw_haptic->vbat=%dmV", aw_haptic->vbat);
 	aw869x_ram_init(aw_haptic, false);
 }
@@ -543,6 +561,9 @@ static int aw869x_read_f0(struct aw_haptic *aw_haptic)
 
 static void aw869x_set_rtp_aei(struct aw_haptic *aw_haptic, bool flag)
 {
+	if (aw_haptic->rtp_aei_enabled == flag)
+		return;
+
 	if (flag) {
 		haptic_hv_i2c_write_bits(aw_haptic, AW869X_REG_SYSINTM,
 					 AW869X_BIT_SYSINTM_FF_AE_MASK,
@@ -552,6 +573,7 @@ static void aw869x_set_rtp_aei(struct aw_haptic *aw_haptic, bool flag)
 					 AW869X_BIT_SYSINTM_FF_AE_MASK,
 					 AW869X_BIT_SYSINTM_FF_AE_OFF);
 	}
+	aw_haptic->rtp_aei_enabled = flag;
 }
 
 static void aw869x_upload_lra(struct aw_haptic *aw_haptic, u32 flag)
@@ -720,8 +742,7 @@ const struct aw_haptic_func aw869x_func_list = {
 	.interrupt_setup = aw869x_interrupt_setup,
 	.auto_bst_enable = aw869x_auto_bst_enable,
 	.vbat_mode_config = aw869x_vbat_mode_config,
-	.set_wav_seq = aw869x_set_wav_seq,
-	.set_wav_loop = aw869x_set_wav_loop,
+	.set_wav_seq_loop = aw869x_set_wav_seq_loop,
 	.container_update = aw869x_container_update,
 
 	.irq_clear = aw869x_irq_clear,
