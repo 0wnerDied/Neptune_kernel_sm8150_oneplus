@@ -76,6 +76,8 @@
 
 	thermal-zones {
 		usb-conn-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
 			thermal-sensors = <&usb_connector_therm>;
 		};
 	};
