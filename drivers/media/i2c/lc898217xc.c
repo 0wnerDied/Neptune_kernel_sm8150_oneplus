@@ -114,6 +114,7 @@ static int lc898217xc_set_ctrl(struct v4l2_ctrl *ctrl)
 		return ret;
 
 	ret = lc898217xc_set_dac(lc898217xc, ctrl->val);
+	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
 
 	return ret;
@@ -130,6 +131,7 @@ static int lc898217xc_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 
 static int lc898217xc_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
+	pm_runtime_mark_last_busy(sd->dev);
 	pm_runtime_put_autosuspend(sd->dev);
 
 	return 0;
@@ -238,6 +240,7 @@ static int lc898217xc_probe(struct i2c_client *client)
 	 */
 	pm_runtime_set_autosuspend_delay(dev, 1000);
 	pm_runtime_use_autosuspend(dev);
+	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
 
 	return 0;
@@ -288,6 +291,7 @@ static struct i2c_driver lc898217xc_i2c_driver = {
 		.name = LC898217XC_NAME,
 		.pm = &lc898217xc_pm_ops,
 		.of_match_table = lc898217xc_of_table,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = lc898217xc_probe,
 	.remove = lc898217xc_remove,
