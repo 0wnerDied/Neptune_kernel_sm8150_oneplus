@@ -561,6 +561,8 @@ static int msm_gpio_direction_input(struct gpio_chip *chip, unsigned offset)
 	u32 val;
 
 	g = &pctrl->soc->groups[offset];
+	if (g->oe_bit < 0)
+		return -EINVAL;
 
 	raw_spin_lock_irqsave(&pctrl->lock, flags);
 
@@ -584,16 +586,20 @@ static int msm_gpio_direction_output(struct gpio_chip *chip, unsigned offset, in
 
 	raw_spin_lock_irqsave(&pctrl->lock, flags);
 
-	val = msm_readl_io(pctrl, g);
-	if (value)
-		val |= BIT(g->out_bit);
-	else
-		val &= ~BIT(g->out_bit);
-	msm_writel_io(val, pctrl, g);
+	if (g->out_bit >= 0) {
+		val = msm_readl_io(pctrl, g);
+		if (value)
+			val |= BIT(g->out_bit);
+		else
+			val &= ~BIT(g->out_bit);
+		msm_writel_io(val, pctrl, g);
+	}
 
-	val = msm_readl_ctl(pctrl, g);
-	val |= BIT(g->oe_bit);
-	msm_writel_ctl(val, pctrl, g);
+	if (g->oe_bit >= 0) {
+		val = msm_readl_ctl(pctrl, g);
+		val |= BIT(g->oe_bit);
+		msm_writel_ctl(val, pctrl, g);
+	}
 
 	raw_spin_unlock_irqrestore(&pctrl->lock, flags);
 
@@ -607,6 +613,9 @@ static int msm_gpio_get_direction(struct gpio_chip *chip, unsigned int offset)
 	u32 val;
 
 	g = &pctrl->soc->groups[offset];
+	if (g->oe_bit < 0)
+		return g->out_bit >= 0 ? GPIO_LINE_DIRECTION_OUT :
+					 GPIO_LINE_DIRECTION_IN;
 
 	val = msm_readl_ctl(pctrl, g);
 
@@ -688,14 +697,17 @@ static void msm_gpio_dbg_show_one(struct seq_file *s,
 	io_reg = msm_readl_io(pctrl, g);
 
 	is_out = !!(ctl_reg & BIT(g->oe_bit));
-	func = (ctl_reg >> g->mux_bit) & 7;
+	func = pctrl->soc->gpio_func;
+	if (g->nfuncs > 1)
+		func = (ctl_reg >> g->mux_bit) & (BIT(order_base_2(g->nfuncs)) - 1);
 	drive = (ctl_reg >> g->drv_bit) & 7;
 	pull = (ctl_reg >> g->pull_bit) & 3;
 	egpio_enable = 0;
 	if (pctrl->soc->egpio_func && ctl_reg & BIT(g->egpio_present))
 		egpio_enable = !(ctl_reg & BIT(g->egpio_enable));
 
-	if (is_out)
+	/* The GPIO output latch does not track a peripheral driving the pad. */
+	if (is_out && func == pctrl->soc->gpio_func)
 		val = !!(io_reg & BIT(g->out_bit));
 	else
 		val = !!(io_reg & BIT(g->in_bit));
