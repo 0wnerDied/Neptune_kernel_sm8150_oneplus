@@ -11,6 +11,7 @@
 #include <linux/irq.h>
 #include <linux/of_clk.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/kernel.h>
 #include <linux/extcon.h>
 #include <linux/interconnect.h>
@@ -88,8 +89,14 @@ struct dwc3_qcom {
 	struct notifier_block	host_nb;
 
 	enum usb_dr_mode	mode;
+	struct mutex		lock;
 	bool			is_suspended;
 	bool			pm_suspended;
+	bool			vbus_active;
+	bool			host_active;
+	bool			icc_enabled;
+	bool			vbus_override_pending;
+	bool			vbus_override_state;
 	struct icc_path		*icc_path_ddr;
 	struct icc_path		*icc_path_apps;
 };
@@ -133,14 +140,70 @@ static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
 	}
 }
 
+static int dwc3_qcom_interconnect_enable(struct dwc3_qcom *qcom)
+{
+	int ret;
+
+	lockdep_assert_held(&qcom->lock);
+
+	if (qcom->icc_enabled)
+		return 0;
+
+	ret = icc_enable(qcom->icc_path_ddr);
+	if (ret)
+		return ret;
+
+	ret = icc_enable(qcom->icc_path_apps);
+	if (ret) {
+		icc_disable(qcom->icc_path_ddr);
+		return ret;
+	}
+
+	qcom->icc_enabled = true;
+	return 0;
+}
+
+static int dwc3_qcom_interconnect_disable(struct dwc3_qcom *qcom)
+{
+	int ret;
+
+	lockdep_assert_held(&qcom->lock);
+
+	if (!qcom->icc_enabled)
+		return 0;
+
+	ret = icc_disable(qcom->icc_path_ddr);
+	if (ret)
+		return ret;
+
+	ret = icc_disable(qcom->icc_path_apps);
+	if (ret) {
+		icc_enable(qcom->icc_path_ddr);
+		return ret;
+	}
+
+	qcom->icc_enabled = false;
+	return 0;
+}
+
 static int dwc3_qcom_vbus_notifier(struct notifier_block *nb,
 				   unsigned long event, void *ptr)
 {
 	struct dwc3_qcom *qcom = container_of(nb, struct dwc3_qcom, vbus_nb);
+	bool active = !!event;
 
-	/* enable vbus override for device mode */
-	dwc3_qcom_vbus_override_enable(qcom, event);
-	qcom->mode = event ? USB_DR_MODE_PERIPHERAL : USB_DR_MODE_HOST;
+	guard(mutex)(&qcom->lock);
+	qcom->vbus_active = active;
+	qcom->mode = active ? USB_DR_MODE_PERIPHERAL : USB_DR_MODE_HOST;
+
+	if (qcom->is_suspended) {
+		qcom->vbus_override_pending = true;
+		qcom->vbus_override_state = active;
+	} else {
+		/* enable vbus override for device mode */
+		dwc3_qcom_vbus_override_enable(qcom, active);
+		qcom->vbus_override_pending = false;
+	}
 
 	return NOTIFY_DONE;
 }
@@ -149,10 +212,20 @@ static int dwc3_qcom_host_notifier(struct notifier_block *nb,
 				   unsigned long event, void *ptr)
 {
 	struct dwc3_qcom *qcom = container_of(nb, struct dwc3_qcom, host_nb);
+	bool active = !!event;
 
-	/* disable vbus override in host mode */
-	dwc3_qcom_vbus_override_enable(qcom, !event);
-	qcom->mode = event ? USB_DR_MODE_HOST : USB_DR_MODE_PERIPHERAL;
+	guard(mutex)(&qcom->lock);
+	qcom->host_active = active;
+	qcom->mode = active ? USB_DR_MODE_HOST : USB_DR_MODE_PERIPHERAL;
+
+	if (qcom->is_suspended) {
+		qcom->vbus_override_pending = true;
+		qcom->vbus_override_state = !active;
+	} else {
+		/* disable vbus override in host mode */
+		dwc3_qcom_vbus_override_enable(qcom, !active);
+		qcom->vbus_override_pending = false;
+	}
 
 	return NOTIFY_DONE;
 }
@@ -161,6 +234,7 @@ static int dwc3_qcom_register_extcon(struct dwc3_qcom *qcom)
 {
 	struct device		*dev = qcom->dev;
 	struct extcon_dev	*host_edev;
+	bool			vbus, host;
 	int			ret;
 
 	if (!of_property_present(dev->of_node, "extcon"))
@@ -197,44 +271,22 @@ static int dwc3_qcom_register_extcon(struct dwc3_qcom *qcom)
 		return ret;
 	}
 
-	/* Update initial VBUS override based on extcon state */
-	if (extcon_get_state(qcom->edev, EXTCON_USB) ||
-	    !extcon_get_state(host_edev, EXTCON_USB_HOST))
-		dwc3_qcom_vbus_notifier(&qcom->vbus_nb, true, qcom->edev);
-	else
-		dwc3_qcom_vbus_notifier(&qcom->vbus_nb, false, qcom->edev);
+	/* Update initial VBUS override and ICC votes based on extcon state */
+	guard(mutex)(&qcom->lock);
+	vbus = extcon_get_state(qcom->edev, EXTCON_USB) > 0;
+	host = extcon_get_state(host_edev, EXTCON_USB_HOST) > 0;
+
+	qcom->vbus_active = vbus;
+	qcom->host_active = host;
+	if (vbus || !host) {
+		dwc3_qcom_vbus_override_enable(qcom, true);
+		qcom->mode = USB_DR_MODE_PERIPHERAL;
+	} else {
+		dwc3_qcom_vbus_override_enable(qcom, false);
+		qcom->mode = USB_DR_MODE_HOST;
+	}
 
 	return 0;
-}
-
-static int dwc3_qcom_interconnect_enable(struct dwc3_qcom *qcom)
-{
-	int ret;
-
-	ret = icc_enable(qcom->icc_path_ddr);
-	if (ret)
-		return ret;
-
-	ret = icc_enable(qcom->icc_path_apps);
-	if (ret)
-		icc_disable(qcom->icc_path_ddr);
-
-	return ret;
-}
-
-static int dwc3_qcom_interconnect_disable(struct dwc3_qcom *qcom)
-{
-	int ret;
-
-	ret = icc_disable(qcom->icc_path_ddr);
-	if (ret)
-		return ret;
-
-	ret = icc_disable(qcom->icc_path_apps);
-	if (ret)
-		icc_enable(qcom->icc_path_ddr);
-
-	return ret;
 }
 
 /**
@@ -280,6 +332,8 @@ static int dwc3_qcom_interconnect_init(struct dwc3_qcom *qcom)
 		dev_err(dev, "failed to set bandwidth for apps-usb path: %d\n", ret);
 		goto put_path_apps;
 	}
+
+	qcom->icc_enabled = true;
 
 	return 0;
 
@@ -430,6 +484,8 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 	u32 val;
 	int i, ret;
 
+	guard(mutex)(&qcom->lock);
+
 	if (qcom->is_suspended)
 		return 0;
 
@@ -438,13 +494,6 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 		if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
 			dev_err(qcom->dev, "port-%d HS-PHY not in L2\n", i + 1);
 	}
-
-	for (i = qcom->num_clocks - 1; i >= 0; i--)
-		clk_disable_unprepare(qcom->clks[i]);
-
-	ret = dwc3_qcom_interconnect_disable(qcom);
-	if (ret)
-		dev_warn(qcom->dev, "failed to disable interconnect: %d\n", ret);
 
 	/*
 	 * The role is stable during suspend as role switching is done from a
@@ -456,6 +505,13 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 		dwc3_qcom_enable_interrupts(qcom);
 	}
 
+	for (i = qcom->num_clocks - 1; i >= 0; i--)
+		clk_disable_unprepare(qcom->clks[i]);
+
+	ret = dwc3_qcom_interconnect_disable(qcom);
+	if (ret)
+		dev_warn(qcom->dev, "failed to disable interconnect: %d\n", ret);
+
 	qcom->is_suspended = true;
 
 	return 0;
@@ -465,6 +521,8 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 {
 	int ret;
 	int i;
+
+	guard(mutex)(&qcom->lock);
 
 	if (!qcom->is_suspended)
 		return 0;
@@ -490,6 +548,11 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 		dwc3_qcom_setbits(qcom->qscratch_base,
 				  pwr_evnt_irq_stat_reg[i],
 				  PWR_EVNT_LPM_IN_L2_MASK | PWR_EVNT_LPM_OUT_L2_MASK);
+	}
+
+	if (qcom->vbus_override_pending) {
+		dwc3_qcom_vbus_override_enable(qcom, qcom->vbus_override_state);
+		qcom->vbus_override_pending = false;
 	}
 
 	qcom->is_suspended = false;
@@ -783,6 +846,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, qcom);
 	qcom->dev = &pdev->dev;
+	mutex_init(&qcom->lock);
 
 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
 	if (IS_ERR(qcom->resets)) {
@@ -970,6 +1034,7 @@ static struct platform_driver dwc3_qcom_driver = {
 		.name	= "dwc3-qcom-legacy",
 		.pm	= &dwc3_qcom_dev_pm_ops,
 		.of_match_table	= dwc3_qcom_of_match,
+		.probe_type	= PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 

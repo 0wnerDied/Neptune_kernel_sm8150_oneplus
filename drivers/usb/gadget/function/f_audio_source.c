@@ -12,7 +12,6 @@
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
-#include <linux/pm_qos.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -317,8 +316,6 @@ struct audio_dev {
 	/* Stream start timestamp and total frames sent since start */
 	ktime_t start_time;
 	s64 frames_sent;
-
-	struct pm_qos_request pm_qos;
 };
 
 static inline struct audio_dev *func_to_audio(struct usb_function *f)
@@ -412,7 +409,8 @@ static void audio_send(struct audio_dev *audio)
 		struct usb_ep *ep;
 		unsigned long flags;
 		unsigned int length, length1, length2;
-		s64 msecs, frames, sent_frames;
+		ktime_t now;
+		s64 elapsed_ns, frames, sent_frames;
 		bool more;
 		int ret;
 
@@ -424,10 +422,11 @@ static void audio_send(struct audio_dev *audio)
 		}
 
 		runtime = audio->substream->runtime;
-		msecs = div_s64(ktime_to_ns(ktime_sub(ktime_get(),
-						      audio->start_time)),
-				NSEC_PER_MSEC);
-		frames = div_s64(msecs * SAMPLE_RATE, MSEC_PER_SEC);
+		now = ktime_get();
+		elapsed_ns = ktime_to_ns(ktime_sub(now, audio->start_time));
+		frames = elapsed_ns > 0 ?
+			 mul_u64_u32_div((u64)elapsed_ns, SAMPLE_RATE,
+					 NSEC_PER_SEC) : 0;
 
 		/*
 		 * Drop stale frames if playback falls far behind rather than
@@ -725,9 +724,6 @@ static int audio_pcm_open(struct snd_pcm_substream *substream)
 	audio->substream = substream;
 	spin_unlock_irqrestore(&audio->lock, flags);
 
-	if (!cpu_latency_qos_request_active(&audio->pm_qos))
-		cpu_latency_qos_add_request(&audio->pm_qos, 0);
-
 	return 0;
 }
 
@@ -742,9 +738,6 @@ static int audio_pcm_close(struct snd_pcm_substream *substream)
 	audio->buffer_end = NULL;
 	audio->buffer_pos = NULL;
 	spin_unlock_irqrestore(&audio->lock, flags);
-
-	if (cpu_latency_qos_request_active(&audio->pm_qos))
-		cpu_latency_qos_remove_request(&audio->pm_qos);
 
 	return 0;
 }

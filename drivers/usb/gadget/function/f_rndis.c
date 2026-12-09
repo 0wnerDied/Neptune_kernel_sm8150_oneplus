@@ -362,16 +362,16 @@ static struct usb_gadget_strings *rndis_strings[] = {
 static struct sk_buff *rndis_add_header(struct gether *port,
 					struct sk_buff *skb)
 {
-	struct sk_buff *skb2;
-
 	if (!skb)
 		return NULL;
 
-	skb2 = skb_realloc_headroom(skb, sizeof(struct rndis_packet_msg_type));
-	rndis_add_hdr(skb2);
+	if (skb_cow_head(skb, sizeof(struct rndis_packet_msg_type))) {
+		dev_kfree_skb_any(skb);
+		return NULL;
+	}
 
-	dev_kfree_skb(skb);
-	return skb2;
+	rndis_add_hdr(skb);
+	return skb;
 }
 
 static void rndis_response_available(void *_rndis)
@@ -694,6 +694,9 @@ rndis_bind(struct usb_configuration *c, struct usb_function *f)
 		rndis_control_intf.bInterfaceProtocol = rndis_opts->gsi_rndis ?
 			rndis_opts->protocol : USB_CDC_ACM_PROTO_VENDOR;
 
+		rndis_opts->net->needed_headroom = max_t(unsigned short,
+							 rndis_opts->net->needed_headroom,
+							 sizeof(struct rndis_packet_msg_type));
 		if (rndis_opts->bind_count == 0 && !rndis_opts->borrowed_net) {
 			if (!device_is_registered(&rndis_opts->net->dev)) {
 				gether_set_gadget(rndis_opts->net, cdev->gadget);
