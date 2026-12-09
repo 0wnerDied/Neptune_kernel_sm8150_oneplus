@@ -19,7 +19,9 @@
 #include <linux/pinctrl/consumer.h>
 #include <linux/pm_wakeup.h>
 #include <linux/power/bq27xxx_battery.h>
+#include <linux/power/oneplus_dash.h>
 #include <linux/power/qcom_smb5.h>
+#include <linux/power_supply.h>
 #include <linux/proc_fs.h>
 #include <linux/property.h>
 #include <linux/slab.h>
@@ -28,15 +30,23 @@
 #include <linux/workqueue.h>
 
 #define DASH_FLASH_ADDRESS		0x01
+#define DASH_FLASH_WRITE		0x02
 #define DASH_FLASH_READ			0x03
+#define DASH_FLASH_ERASE		0x04
+#define DASH_FLASH_COMMIT		0x05
+#define DASH_FLASH_JUMP			0x06
 #define DASH_FLASH_START		0x8800
 #define DASH_FLASH_END			0xa000
+#define DASH_FLASH_ERASE_STEP		0x10
+#define DASH_FLASH_ERASE_COUNT		((DASH_FLASH_END - DASH_FLASH_START) / \
+					 DASH_FLASH_ERASE_STEP)
 #define DASH_FLASH_BLOCK_SIZE		16
 #define DASH_FLASH_ROW_SIZE		(2 * DASH_FLASH_BLOCK_SIZE)
 #define DASH_FLASH_RECORD_SIZE		(DASH_FLASH_ROW_SIZE + sizeof(u16))
 #define DASH_FLASH_RECORDS		((DASH_FLASH_END - DASH_FLASH_START) / \
 					 DASH_FLASH_ROW_SIZE)
 #define DASH_IMAGE_SIZE			(DASH_FLASH_RECORD_SIZE * DASH_FLASH_RECORDS)
+#define DASH_FLASH_UPDATE_RETRIES	3
 
 #define DASH_NOTIFY_FIRMWARE_UPDATE	_IO(0xff, 1)
 #define DASH_NOTIFY_FAST_PRESENT	_IOW(0xff, 2, int)
@@ -91,6 +101,7 @@ enum dash_mcu_event {
 
 /* Two reply bits followed by the zero device bit for BQ27541. */
 enum dash_mcu_reply {
+	DASH_MCU_CURRENT_LIMIT = 0x2,
 	DASH_MCU_ALLOW = 0x4,
 	DASH_MCU_REJECT = 0x6,
 };
@@ -124,7 +135,12 @@ static const u8 dash_image_digest[SHA256_DIGEST_SIZE] = {
 	0xa1, 0x3e, 0x4e, 0xfb, 0x07, 0xf4, 0x80, 0x3b,
 };
 
+static atomic_t dash_state_active = ATOMIC_INIT(0);
+static atomic_t dash_state_starting = ATOMIC_INIT(0);
+static atomic_t dash_cool_down = ATOMIC_INIT(0);
+
 struct oneplus_dash {
+	struct i2c_client *client;
 	struct gpio_desc *reset;
 	struct gpio_desc *clock;
 	struct gpio_desc *data;
@@ -155,11 +171,56 @@ struct oneplus_dash {
 	ktime_t irq_masked_at;
 	int irq;
 	struct dash_event event;
+	u8 flash_digest[SHA256_DIGEST_SIZE];
+	bool flash_verified;
 	bool firmware_seen;
+	bool adapter_update_pending;
 	bool running;
 	bool removed;
 	bool gauge_held;
 };
+
+static void dash_notify_battery_changed(void)
+{
+	struct power_supply *batt;
+
+	batt = power_supply_get_by_name("battery");
+	if (!batt)
+		return;
+	power_supply_changed(batt);
+	power_supply_put(batt);
+}
+
+static void dash_set_state(bool starting, bool active)
+{
+	int old_starting = atomic_xchg(&dash_state_starting, starting ? 1 : 0);
+	int old_active = atomic_xchg(&dash_state_active, active ? 1 : 0);
+
+	if (old_starting != (starting ? 1 : 0) || old_active != (active ? 1 : 0))
+		dash_notify_battery_changed();
+}
+
+bool oneplus_dash_is_active(void)
+{
+	return atomic_read(&dash_state_active) != 0;
+}
+EXPORT_SYMBOL_GPL(oneplus_dash_is_active);
+
+bool oneplus_dash_is_starting(void)
+{
+	return atomic_read(&dash_state_starting) != 0;
+}
+EXPORT_SYMBOL_GPL(oneplus_dash_is_starting);
+
+int oneplus_dash_set_cool_down(int level)
+{
+	if (level < 0)
+		return -EINVAL;
+
+	atomic_set(&dash_cool_down, level);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(oneplus_dash_set_cool_down);
 
 static int dash_reset(struct oneplus_dash *dash, bool application)
 {
@@ -190,10 +251,31 @@ static int dash_reset(struct oneplus_dash *dash, bool application)
 	return 0;
 }
 
-static int dash_verify_flash(struct i2c_client *client)
+static int dash_flash_read_row(struct i2c_client *client, u8 *row)
+{
+	int ret;
+
+	usleep_range(2000, 2100);
+	ret = i2c_smbus_read_i2c_block_data(client, DASH_FLASH_READ,
+					    DASH_FLASH_BLOCK_SIZE, row);
+	if (ret != DASH_FLASH_BLOCK_SIZE)
+		return ret < 0 ? ret : -EIO;
+
+	usleep_range(2000, 2100);
+	ret = i2c_smbus_read_i2c_block_data(client, DASH_FLASH_READ,
+					    DASH_FLASH_BLOCK_SIZE,
+					    row + DASH_FLASH_BLOCK_SIZE);
+	if (ret != DASH_FLASH_BLOCK_SIZE)
+		return ret < 0 ? ret : -EIO;
+
+	return 0;
+}
+
+static int dash_verify_flash(struct i2c_client *client,
+			     u8 digest[SHA256_DIGEST_SIZE])
 {
 	u8 address[] = { DASH_FLASH_START >> 8, DASH_FLASH_START & 0xff };
-	u8 record[DASH_FLASH_RECORD_SIZE], digest[SHA256_DIGEST_SIZE];
+	u8 record[DASH_FLASH_RECORD_SIZE];
 	struct sha256_ctx sha;
 	unsigned int addr;
 	int ret;
@@ -208,31 +290,175 @@ static int dash_verify_flash(struct i2c_client *client)
 	for (addr = DASH_FLASH_START; addr < DASH_FLASH_END;
 	     addr += DASH_FLASH_ROW_SIZE) {
 		put_unaligned_le16(addr, record);
-		usleep_range(2000, 2100);
-		ret = i2c_smbus_read_i2c_block_data(client, DASH_FLASH_READ,
-						    DASH_FLASH_BLOCK_SIZE,
-						    record + sizeof(u16));
-		if (ret != DASH_FLASH_BLOCK_SIZE)
-			return ret < 0 ? ret : -EIO;
-
-		usleep_range(2000, 2100);
-		ret = i2c_smbus_read_i2c_block_data(client, DASH_FLASH_READ,
-						    DASH_FLASH_BLOCK_SIZE,
-						    record + sizeof(u16) +
-						    DASH_FLASH_BLOCK_SIZE);
-		if (ret != DASH_FLASH_BLOCK_SIZE)
-			return ret < 0 ? ret : -EIO;
+		ret = dash_flash_read_row(client, record + sizeof(u16));
+		if (ret)
+			return ret;
 
 		sha256_update(&sha, record, sizeof(record));
 	}
 	sha256_final(&sha, digest);
-	if (memcmp(digest, dash_image_digest, sizeof(digest))) {
-		dev_err(&client->dev, "unexpected STM8S flash digest: %*phN\n",
-			(int)sizeof(digest), digest);
+	if (memcmp(digest, dash_image_digest, SHA256_DIGEST_SIZE)) {
+		dev_warn(&client->dev, "unexpected STM8S flash digest: %*phN\n",
+			 SHA256_DIGEST_SIZE, digest);
 		return -EKEYREJECTED;
 	}
 
 	return 0;
+}
+
+static int dash_validate_image(const u8 *image, size_t size)
+{
+	unsigned int prev_addr = 0;
+	size_t offset;
+
+	if (!size || size > DASH_IMAGE_SIZE || size % DASH_FLASH_RECORD_SIZE)
+		return -EINVAL;
+
+	for (offset = 0; offset < size; offset += DASH_FLASH_RECORD_SIZE) {
+		unsigned int addr = get_unaligned_le16(image + offset);
+
+		if (addr < DASH_FLASH_START || addr >= DASH_FLASH_END ||
+		    (addr - DASH_FLASH_START) % DASH_FLASH_ROW_SIZE)
+			return -EINVAL;
+		if (offset && addr <= prev_addr)
+			return -EINVAL;
+		prev_addr = addr;
+	}
+
+	return 0;
+}
+
+static int dash_flash_check_image(struct i2c_client *client,
+				  const u8 *image, size_t size)
+{
+	u8 address[] = { DASH_FLASH_START >> 8, DASH_FLASH_START & 0xff };
+	u8 row[DASH_FLASH_ROW_SIZE];
+	size_t nrecords = size / DASH_FLASH_RECORD_SIZE;
+	size_t record_idx = 0;
+	unsigned int addr;
+	int ret;
+
+	ret = i2c_smbus_write_i2c_block_data(client, DASH_FLASH_ADDRESS,
+					     sizeof(address), address);
+	if (ret)
+		return ret;
+
+	for (addr = DASH_FLASH_START; addr < DASH_FLASH_END;
+	     addr += DASH_FLASH_ROW_SIZE) {
+		ret = dash_flash_read_row(client, row);
+		if (ret)
+			return ret;
+
+		if (record_idx < nrecords) {
+			const u8 *rec = image + record_idx * DASH_FLASH_RECORD_SIZE;
+
+			if (get_unaligned_le16(rec) == addr) {
+				if (memcmp(row, rec + sizeof(u16), sizeof(row)))
+					return -EKEYREJECTED;
+				record_idx++;
+			}
+		}
+	}
+
+	return record_idx == nrecords ? 0 : -EKEYREJECTED;
+}
+
+static int dash_flash_erase(struct i2c_client *client)
+{
+	u8 zero = 0, ack = 0;
+	unsigned int i, addr = DASH_FLASH_START;
+	int ret;
+
+	for (i = 0; i < DASH_FLASH_ERASE_COUNT; i++) {
+		u8 address[] = { addr >> 8, addr & 0xff };
+
+		ret = i2c_smbus_write_i2c_block_data(client, DASH_FLASH_ADDRESS,
+						     sizeof(address), address);
+		if (ret)
+			return ret;
+
+		ret = i2c_smbus_write_i2c_block_data(client, DASH_FLASH_ERASE,
+						     sizeof(zero), &zero);
+		if (ret)
+			return ret;
+
+		usleep_range(1000, 1100);
+		ret = i2c_smbus_read_i2c_block_data(client, DASH_FLASH_ERASE,
+						    sizeof(ack), &ack);
+		if (ret != sizeof(ack))
+			return ret < 0 ? ret : -EIO;
+
+		addr += DASH_FLASH_ERASE_STEP;
+	}
+
+	usleep_range(10000, 11000);
+	return 0;
+}
+
+static int dash_flash_write_block(struct i2c_client *client, const u8 *block)
+{
+	u8 zero = 0, ack = 0;
+	int ret;
+
+	ret = i2c_smbus_write_i2c_block_data(client, DASH_FLASH_WRITE,
+					     DASH_FLASH_BLOCK_SIZE, block);
+	if (ret)
+		return ret;
+
+	ret = i2c_smbus_write_i2c_block_data(client, DASH_FLASH_COMMIT,
+					     sizeof(zero), &zero);
+	if (ret)
+		return ret;
+
+	ret = i2c_smbus_read_i2c_block_data(client, DASH_FLASH_COMMIT,
+					    sizeof(ack), &ack);
+	return ret == sizeof(ack) ? 0 : (ret < 0 ? ret : -EIO);
+}
+
+static int dash_flash_write_image(struct i2c_client *client,
+				  const u8 *image, size_t size)
+{
+	size_t offset;
+	int ret;
+
+	for (offset = 0; offset < size; offset += DASH_FLASH_RECORD_SIZE) {
+		unsigned int addr = get_unaligned_le16(image + offset);
+		u8 address[] = { addr >> 8, addr & 0xff };
+
+		ret = i2c_smbus_write_i2c_block_data(client, DASH_FLASH_ADDRESS,
+						     sizeof(address), address);
+		if (ret)
+			return ret;
+
+		ret = dash_flash_write_block(client, image + offset + sizeof(u16));
+		if (ret)
+			return ret;
+
+		ret = dash_flash_write_block(client, image + offset + sizeof(u16) +
+					     DASH_FLASH_BLOCK_SIZE);
+		if (ret)
+			return ret;
+
+		usleep_range(2000, 2100);
+	}
+
+	return 0;
+}
+
+static int dash_flash_jump_app(struct i2c_client *client)
+{
+	u8 zero = 0, ack = 0;
+	int ret;
+
+	usleep_range(2000, 2100);
+	ret = i2c_smbus_write_i2c_block_data(client, DASH_FLASH_JUMP,
+					     sizeof(zero), &zero);
+	if (ret)
+		return ret;
+
+	ret = i2c_smbus_read_i2c_block_data(client, DASH_FLASH_JUMP,
+					    sizeof(ack), &ack);
+	return ret == sizeof(ack) ? 0 : (ret < 0 ? ret : -EIO);
 }
 
 static void dash_free(struct kref *ref)
@@ -318,13 +544,85 @@ static int dash_release(struct inode *inode, struct file *file)
 	scoped_guard(mutex, &dash->lock) {
 		if (!dash->removed && dash->event.file == file && dash_holds_route(dash))
 			dash_resync_mcu(dash);
-		if (dash->event.file == file)
+		if (dash->event.file == file) {
 			dash->event = (struct dash_event){};
+			dash->adapter_update_pending = false;
+		}
 		if (dash->gauge_file == file)
 			dash_release_gauge(dash, BQ27541_BUS_RETURN);
 	}
 	dash_put(dash);
 	return 0;
+}
+
+static void dash_mask_irq(struct oneplus_dash *dash);
+
+static int dash_isp_update(struct oneplus_dash *dash, const u8 *image,
+			   size_t size, const u8 digest[SHA256_DIGEST_SIZE])
+{
+	unsigned int attempt;
+	int ret, restore_ret;
+
+	if (dash_holds_route(dash) || dash->gauge_held)
+		return -EBUSY;
+
+	if (dash->flash_verified && size == DASH_IMAGE_SIZE &&
+	    !memcmp(digest, dash->flash_digest, SHA256_DIGEST_SIZE))
+		return 0;
+
+	if (dash->gauge_ws)
+		__pm_stay_awake(dash->gauge_ws);
+
+	dash->running = false;
+	dash_mask_irq(dash);
+	dash->event = (struct dash_event){};
+	dash_set_state(false, false);
+
+	ret = dash_reset(dash, false);
+	if (!ret)
+		ret = dash_flash_check_image(dash->client, image, size);
+
+	if (ret == -EKEYREJECTED) {
+		dev_info(dash->misc.parent,
+			 "updating STM8S firmware (%zu bytes)\n", size);
+		for (attempt = 0; attempt <= DASH_FLASH_UPDATE_RETRIES; attempt++) {
+			if (attempt > 0) {
+				ret = dash_reset(dash, false);
+				if (ret)
+					break;
+				msleep(1000);
+			}
+			ret = dash_flash_erase(dash->client);
+			if (ret)
+				continue;
+			ret = dash_flash_write_image(dash->client, image, size);
+			if (ret)
+				continue;
+			ret = dash_flash_check_image(dash->client, image, size);
+			if (!ret)
+				break;
+			dev_warn(dash->misc.parent,
+				 "STM8S flash verify attempt %u failed (%d)\n",
+				 attempt + 1, ret);
+		}
+		if (!ret)
+			ret = dash_flash_jump_app(dash->client);
+	}
+
+	restore_ret = dash_reset(dash, true);
+	if (!ret && !restore_ret) {
+		if (size == DASH_IMAGE_SIZE) {
+			memcpy(dash->flash_digest, digest, SHA256_DIGEST_SIZE);
+			dash->flash_verified = true;
+		} else {
+			dash->flash_verified = false;
+		}
+	}
+
+	if (dash->gauge_ws)
+		__pm_relax(dash->gauge_ws);
+
+	return ret ?: restore_ret;
 }
 
 static ssize_t dash_write(struct file *file, const char __user *buf,
@@ -333,24 +631,37 @@ static ssize_t dash_write(struct file *file, const char __user *buf,
 	struct oneplus_dash *dash = file->private_data;
 	u8 digest[SHA256_DIGEST_SIZE];
 	u8 *image;
+	int ret;
 
-	if (size != DASH_IMAGE_SIZE)
+	if (!size || size > DASH_IMAGE_SIZE || size % DASH_FLASH_RECORD_SIZE)
 		return -EINVAL;
 
 	image = memdup_user(buf, size);
 	if (IS_ERR(image))
 		return PTR_ERR(image);
 
+	ret = dash_validate_image(image, size);
+	if (ret) {
+		kfree(image);
+		return ret;
+	}
+
 	sha256(image, size, digest);
+
+	scoped_guard(mutex, &dash->lock) {
+		if (dash->removed) {
+			ret = -ENODEV;
+		} else {
+			ret = dash_isp_update(dash, image, size, digest);
+			if (!ret)
+				dash->firmware_seen = true;
+		}
+	}
+
 	kfree(image);
-	if (memcmp(digest, dash_image_digest, sizeof(digest)))
-		return -EKEYREJECTED;
+	if (ret)
+		return ret;
 
-	guard(mutex)(&dash->lock);
-	if (dash->removed)
-		return -ENODEV;
-
-	dash->firmware_seen = true;
 	return size;
 }
 
@@ -508,13 +819,19 @@ static int dash_prepare_gauge(struct oneplus_dash *dash, struct file *file)
 
 	if (dash->event.code != DASH_MCU_FAST_PRESENT)
 		return -ENODATA;
-	if (dash->route != DASH_ROUTE_VERSION)
-		return dash_hold_gauge(dash, file);
+	if (dash->route != DASH_ROUTE_VERSION) {
+		ret = dash_hold_gauge(dash, file);
+		if (!ret)
+			dash_set_state(true, false);
+		return ret;
+	}
 	if (!dash->gauge_held || dash->gauge_file)
 		return -EBUSY;
 	ret = dash_check_battery(dash, true);
-	if (!ret)
+	if (!ret) {
 		dash->gauge_file = file;
+		dash_set_state(true, false);
+	}
 	return ret;
 }
 
@@ -548,6 +865,8 @@ static int dash_restore_route(struct oneplus_dash *dash, bool restart)
 {
 	int reset_ret, ret, switch_ret;
 
+	dash_set_state(false, false);
+	dash->adapter_update_pending = false;
 	dash->route = DASH_ROUTE_RESTORE;
 	dash->running = false;
 	dash_mask_irq(dash);
@@ -599,6 +918,8 @@ static int dash_resync_mcu(struct oneplus_dash *dash)
 	if (dash_holds_route(dash))
 		return dash_restore_route(dash, true);
 
+	dash_set_state(false, false);
+	dash->adapter_update_pending = false;
 	dash->running = false;
 	/* Hold the MCU in reset before raising a clock left low by a fault. */
 	ret = gpiod_set_value_cansleep(dash->reset, 1);
@@ -760,6 +1081,7 @@ static int dash_reject_fast_charge(struct oneplus_dash *dash, enum dash_mcu_even
 {
 	int ret;
 
+	dash_set_state(false, false);
 	ret = dash_reply(dash, event, DASH_MCU_REJECT);
 	if (!ret && dash_holds_route(dash))
 		ret = dash_restore_route(dash, true);
@@ -807,6 +1129,7 @@ static int dash_request_adapter_id(struct oneplus_dash *dash, struct file *file)
 	ret = dash_reply(dash, DASH_MCU_ADAPTER_VERSION, DASH_MCU_ALLOW);
 	if (ret)
 		goto restore;
+	dash_set_state(true, false);
 	mod_delayed_work(system_percpu_wq, &dash->route_work, delay);
 	return 0;
 
@@ -833,8 +1156,10 @@ static int dash_allow_fast_charge(struct oneplus_dash *dash, struct file *file)
 	dash->route = DASH_ROUTE_CHARGING;
 	dash->gauge_file = NULL;
 	ret = dash_reply(dash, DASH_MCU_FAST_PRESENT, DASH_MCU_ALLOW);
-	if (!ret)
+	if (!ret) {
+		dash_set_state(false, true);
 		dash_refresh_deadline(dash, delay);
+	}
 	return ret;
 }
 
@@ -868,7 +1193,9 @@ static int dash_gauge_grant(struct oneplus_dash *dash)
 	ret = qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent);
 	if (ret)
 		goto restore;
-	ret = dash_reply(dash, DASH_MCU_GAUGE_READY, DASH_MCU_ALLOW);
+	ret = dash_reply(dash, DASH_MCU_GAUGE_READY,
+			 atomic_read(&dash_cool_down) > 0 ?
+			 DASH_MCU_CURRENT_LIMIT : DASH_MCU_ALLOW);
 	if (ret)
 		goto restore;
 	qcom_smb5_dash_charge_sampled(dash->input_supply, dash->misc.parent);
@@ -953,8 +1280,20 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case DASH_NOTIFY_ADAPTER_FW_UPDATE:
 		if (arg != cmd + 1 && arg != cmd + 2)
 			return -EINVAL;
-		ret = dash->event.code == DASH_MCU_ADAPTER_UPDATE ? dash_resync_mcu(dash) : 0;
-		return ret ?: -EOPNOTSUPP;
+		if (dash->event.code != DASH_MCU_ADAPTER_UPDATE)
+			return -ENODATA;
+		if (arg == cmd + 1) {
+			dash->adapter_update_pending = true;
+			return 0;
+		}
+		if (!dash->adapter_update_pending)
+			return -ENODATA;
+		dash->adapter_update_pending = false;
+		ret = dash_reject_fast_charge(dash, DASH_MCU_ADAPTER_UPDATE);
+		if (ret)
+			return ret;
+		dash_release_gauge(dash, BQ27541_BUS_RETURN);
+		return 0;
 	case DASH_NOTIFY_ALLOW_READING_IIC:
 		if (arg != cmd + 1)
 			return -EINVAL;
@@ -1136,6 +1475,7 @@ static int dash_probe(struct i2c_client *client)
 	dash = kzalloc_obj(*dash);
 	if (!dash)
 		return -ENOMEM;
+	dash->client = client;
 	kref_init(&dash->ref);
 	mutex_init(&dash->lock);
 	init_waitqueue_head(&dash->wait);
@@ -1228,12 +1568,19 @@ static int dash_probe(struct i2c_client *client)
 		return dev_err_probe(dev, ret, "MCU interrupt\n");
 
 	ret = dash_reset(dash, false);
-	if (!ret)
-		ret = dash_verify_flash(client);
+	if (ret)
+		return dev_err_probe(dev, ret, "MCU bootloader reset\n");
+	ret = dash_verify_flash(client, dash->flash_digest);
+	if (ret == -EKEYREJECTED)
+		dev_warn(dev, "MCU firmware digest mismatch; deferring update to userspace\n");
+	else if (ret)
+		dev_warn(dev, "MCU flash verification failed (%pe); continuing registration\n",
+			 ERR_PTR(ret));
+	else
+		dash->flash_verified = true;
 	restore_ret = dash_reset(dash, true);
-	if (ret || restore_ret)
-		return dev_err_probe(dev, ret ?: restore_ret,
-				     "MCU firmware verification/start\n");
+	if (restore_ret)
+		return dev_err_probe(dev, restore_ret, "MCU application start\n");
 
 	if (dash->input_supply && dash->tx_pins) {
 		dash->input_nb.notifier_call = dash_input_changed;
@@ -1269,6 +1616,7 @@ static void dash_stop(struct oneplus_dash *dash)
 {
 	scoped_guard(mutex, &dash->lock) {
 		WRITE_ONCE(dash->removed, true);
+		dash_set_state(false, false);
 		dash->event = (struct dash_event){};
 		if (dash_holds_route(dash) && dash_restore_route(dash, false))
 			dev_err(dash->misc.parent, "failed to restore normal USB route\n");
