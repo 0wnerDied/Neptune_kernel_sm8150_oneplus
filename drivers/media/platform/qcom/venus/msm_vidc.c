@@ -219,15 +219,16 @@ int venus_msm_subscribe(struct v4l2_fh *fh, const struct v4l2_event_subscription
 		return -EINVAL;
 
 	switch (sub->type) {
+	case VIDC_MSM_EVENT_RELEASE_BUFFER:
+	case VIDC_MSM_EVENT_RELEASE_UNQUEUED:
+		return v4l2_event_subscribe(fh, sub, VIDEO_MAX_FRAME, NULL);
 	case VIDC_MSM_EVENT_FLUSH_DONE:
 	case VIDC_MSM_EVENT_SETTINGS_OK:
 	case VIDC_MSM_EVENT_SETTINGS_CHANGE:
 	case VIDC_MSM_EVENT_SYS_ERROR:
-	case VIDC_MSM_EVENT_RELEASE_BUFFER:
-	case VIDC_MSM_EVENT_RELEASE_UNQUEUED:
 	case VIDC_MSM_EVENT_OVERLOAD:
 	case VIDC_MSM_EVENT_UNSUPPORTED:
-		return v4l2_event_subscribe(fh, sub, VIDEO_MAX_FRAME, NULL);
+		return v4l2_event_subscribe(fh, sub, 4, NULL);
 	default:
 		return -EINVAL;
 	}

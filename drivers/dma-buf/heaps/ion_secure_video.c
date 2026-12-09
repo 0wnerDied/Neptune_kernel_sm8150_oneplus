@@ -189,8 +189,6 @@ static int qcom_secure_alloc_cma_pages(struct qcom_secure_buffer *buffer,
 	return 0;
 }
 
-#define ION_SECURE_SCM_BATCH_MAX	32
-
 static void qcom_secure_scrub_and_free_sg(struct qcom_secure_buffer *buffer,
 					  struct scatterlist *sg)
 {
@@ -230,7 +228,6 @@ static int ion_secure_video_hyp_assign_sg(struct qcom_secure_buffer *buffer,
 		sg = sg_next(sg);
 
 		while (idx + run_count < nents &&
-		       run_count < ION_SECURE_SCM_BATCH_MAX &&
 		       sg_phys(sg) == run_phys + run_len &&
 		       run_len <= SIZE_MAX - sg->length) {
 			arch_dma_prep_coherent(sg_page(sg), sg->length);
@@ -278,7 +275,6 @@ static void qcom_secure_return_pages(struct qcom_secure_buffer *buffer,
 			sg = sg_next(sg);
 			while (idx + run_count < transferred &&
 			       idx + run_count < nents &&
-			       run_count < ION_SECURE_SCM_BATCH_MAX &&
 			       sg_phys(sg) == run_phys + run_len &&
 			       run_len <= SIZE_MAX - sg->length) {
 				run_len += sg->length;

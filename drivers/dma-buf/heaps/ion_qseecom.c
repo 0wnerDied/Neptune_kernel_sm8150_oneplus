@@ -27,6 +27,8 @@ struct ion_qseecom_buffer {
 	struct device *dev;
 	void *vaddr;
 	dma_addr_t dma;
+	struct sg_table table;
+	struct scatterlist sgl;
 };
 
 static int ion_qseecom_attach(struct dma_buf *dmabuf,
@@ -41,38 +43,19 @@ static int ion_qseecom_attach(struct dma_buf *dmabuf,
 static struct sg_table *ion_qseecom_map(struct dma_buf_attachment *attachment,
 					enum dma_data_direction direction)
 {
-	struct dma_buf *dmabuf = attachment->dmabuf;
-	struct ion_qseecom_buffer *buffer = dmabuf->priv;
-	unsigned long pfn = PHYS_PFN(dma_to_phys(buffer->dev, buffer->dma));
-	struct sg_table *table;
-	int ret;
+	struct ion_qseecom_buffer *buffer = attachment->dmabuf->priv;
 
-	if (!pfn_valid(pfn))
+	if (!buffer->table.sgl)
 		return ERR_PTR(-ENXIO);
 
-	table = kmalloc_obj(*table);
-	if (!table)
-		return ERR_PTR(-ENOMEM);
-
-	ret = sg_alloc_table(table, 1, GFP_KERNEL);
-	if (ret) {
-		kfree(table);
-		return ERR_PTR(ret);
-	}
-
 	/* Reuse the coherent mapping without creating a cached alias. */
-	sg_set_page(table->sgl, pfn_to_page(pfn), dmabuf->size, 0);
-	sg_dma_address(table->sgl) = buffer->dma;
-	sg_dma_len(table->sgl) = dmabuf->size;
-	return table;
+	return &buffer->table;
 }
 
 static void ion_qseecom_unmap(struct dma_buf_attachment *attachment,
 			      struct sg_table *table,
 			      enum dma_data_direction direction)
 {
-	sg_free_table(table);
-	kfree(table);
 }
 
 static int ion_qseecom_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
@@ -123,8 +106,9 @@ struct dma_buf *ion_qseecom_alloc(struct device *dev, size_t len)
 	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
 	struct ion_qseecom_buffer *buffer;
 	struct dma_buf *dmabuf;
+	unsigned long pfn;
 
-	buffer = kmalloc_obj(*buffer);
+	buffer = kzalloc_obj(*buffer);
 	if (!buffer)
 		return ERR_PTR(-ENOMEM);
 
@@ -133,6 +117,17 @@ struct dma_buf *ion_qseecom_alloc(struct device *dev, size_t len)
 	if (!buffer->vaddr) {
 		kfree(buffer);
 		return ERR_PTR(-ENOMEM);
+	}
+
+	pfn = PHYS_PFN(dma_to_phys(dev, buffer->dma));
+	if (pfn_valid(pfn)) {
+		sg_init_table(&buffer->sgl, 1);
+		sg_set_page(&buffer->sgl, pfn_to_page(pfn), len, 0);
+		sg_dma_address(&buffer->sgl) = buffer->dma;
+		sg_dma_len(&buffer->sgl) = len;
+		buffer->table.sgl = &buffer->sgl;
+		buffer->table.nents = 1;
+		buffer->table.orig_nents = 1;
 	}
 
 	exp_info.exp_name = "qsecom";
