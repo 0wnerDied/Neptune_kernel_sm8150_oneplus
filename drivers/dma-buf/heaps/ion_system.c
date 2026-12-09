@@ -13,6 +13,7 @@
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/uaccess.h>
 #include <uapi/linux/ion.h>
 
@@ -27,6 +28,10 @@ static struct device *ion_qseecom_dev __ro_after_init;
 static struct dma_heap *ion_qsecom_ta_heap __ro_after_init;
 static struct dma_heap *ion_system_heap __ro_after_init;
 static struct dma_heap *ion_system_uncached_heap __ro_after_init;
+static struct ion_heap_data ion_heaps[5];
+static unsigned int ion_nr_heaps;
+static bool ion_heaps_secure_added;
+static DEFINE_MUTEX(ion_heaps_lock);
 
 static struct file *ion_system_alloc_file(struct dma_heap *heap,
 					 unsigned int secure_heap_id,
@@ -96,42 +101,72 @@ static long ion_system_alloc(struct ion_allocation_data __user *arg)
 	return 0;
 }
 
-static long ion_system_query(struct ion_heap_query __user *arg)
+static void ion_system_populate_secure_heaps(void)
 {
-	struct ion_heap_data heaps[5] = {
-		{
-			.name = "system",
-			.type = ION_HEAP_TYPE_SYSTEM,
-			.heap_id = ION_SYSTEM_HEAP_ID,
-		},
-	};
-	struct ion_heap_query query;
-	unsigned int count = 1;
+	unsigned int count;
 
+	if (!IS_ENABLED(CONFIG_DMABUF_HEAPS_QCOM_SECURE_VIDEO))
+		return;
+
+	if (likely(smp_load_acquire(&ion_heaps_secure_added)))
+		return;
+
+	if (!ion_secure_video_available(ION_SECURE_HEAP_ID))
+		return;
+
+	mutex_lock(&ion_heaps_lock);
+	if (!ion_heaps_secure_added) {
+		count = ion_nr_heaps;
+		ion_heaps[count++] = (struct ion_heap_data) {
+			.name = ION_SECURE_HEAP_NAME,
+			.type = ION_HEAP_TYPE_SYSTEM_SECURE,
+			.heap_id = ION_SECURE_HEAP_ID,
+		};
+		if (ion_secure_video_available(ION_SECURE_DISPLAY_HEAP_ID))
+			ion_heaps[count++] = (struct ion_heap_data) {
+				.name = ION_SECURE_DISPLAY_HEAP_NAME,
+				.type = ION_HEAP_TYPE_HYP_CMA,
+				.heap_id = ION_SECURE_DISPLAY_HEAP_ID,
+			};
+		smp_store_release(&ion_nr_heaps, count);
+		smp_store_release(&ion_heaps_secure_added, true);
+	}
+	mutex_unlock(&ion_heaps_lock);
+}
+
+static void __init ion_system_init_heaps(void)
+{
+	unsigned int count = 0;
+
+	ion_heaps[count++] = (struct ion_heap_data) {
+		.name = "system",
+		.type = ION_HEAP_TYPE_SYSTEM,
+		.heap_id = ION_SYSTEM_HEAP_ID,
+	};
 	if (ion_qsecom_ta_heap)
-		heaps[count++] = (struct ion_heap_data) {
+		ion_heaps[count++] = (struct ion_heap_data) {
 			.name = "qsecom_ta",
 			.type = ION_HEAP_TYPE_DMA,
 			.heap_id = ION_QSECOM_TA_HEAP_ID,
 		};
 	if (ion_qseecom_dev)
-		heaps[count++] = (struct ion_heap_data) {
+		ion_heaps[count++] = (struct ion_heap_data) {
 			.name = "qsecom",
 			.type = ION_HEAP_TYPE_DMA,
 			.heap_id = ION_QSECOM_HEAP_ID,
 		};
-	if (ion_secure_video_available(ION_SECURE_HEAP_ID))
-		heaps[count++] = (struct ion_heap_data) {
-			.name = ION_SECURE_HEAP_NAME,
-			.type = ION_HEAP_TYPE_SYSTEM_SECURE,
-			.heap_id = ION_SECURE_HEAP_ID,
-		};
-	if (ion_secure_video_available(ION_SECURE_DISPLAY_HEAP_ID))
-		heaps[count++] = (struct ion_heap_data) {
-			.name = ION_SECURE_DISPLAY_HEAP_NAME,
-			.type = ION_HEAP_TYPE_HYP_CMA,
-			.heap_id = ION_SECURE_DISPLAY_HEAP_ID,
-		};
+
+	ion_nr_heaps = count;
+	ion_system_populate_secure_heaps();
+}
+
+static long ion_system_query(struct ion_heap_query __user *arg)
+{
+	struct ion_heap_query query;
+	unsigned int count;
+
+	ion_system_populate_secure_heaps();
+	count = smp_load_acquire(&ion_nr_heaps);
 
 	if (copy_from_user(&query, arg, offsetofend(struct ion_heap_query, heaps)))
 		return -EFAULT;
@@ -141,8 +176,8 @@ static long ion_system_query(struct ion_heap_query __user *arg)
 		return -EINVAL;
 
 	count = min(count, query.cnt);
-	if (copy_to_user(u64_to_user_ptr(query.heaps), heaps,
-			 count * sizeof(heaps[0])))
+	if (copy_to_user(u64_to_user_ptr(query.heaps), ion_heaps,
+			 count * sizeof(ion_heaps[0])))
 		return -EFAULT;
 	return put_user(count, &arg->cnt);
 }
@@ -195,6 +230,7 @@ static int __init ion_system_init(void)
 		ion_qseecom_dev = NULL;
 	}
 	ion_secure_video_init();
+	ion_system_init_heaps();
 
 	ret = misc_register(&ion_system_dev);
 	if (!ret)
