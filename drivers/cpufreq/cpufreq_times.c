@@ -16,13 +16,23 @@
 #include <linux/cpufreq.h>
 #include <linux/cpufreq_times.h>
 #include <linux/jiffies.h>
+#include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/threads.h>
+#include <linux/u64_stats_sync.h>
 
-static DEFINE_SPINLOCK(task_time_in_state_lock); /* task->time_in_state */
+/* Only serializes rare cold-path reallocations of task->time_in_state. */
+static DEFINE_SPINLOCK(cpufreq_times_realloc_lock);
+
+struct task_time_in_state {
+	struct rcu_head rcu;
+	struct u64_stats_sync sync;
+	unsigned int max_state;
+	u64 time[] __counted_by(max_state);
+};
 
 /**
  * struct cpu_freqs - per-cpu frequency information
@@ -42,76 +52,116 @@ static struct cpu_freqs *all_freqs[NR_CPUS];
 
 static unsigned int next_offset;
 
+static inline struct task_time_in_state *to_task_tis(u64 *time)
+{
+	return container_of_const(time, struct task_time_in_state, time[0]);
+}
+
+static struct task_time_in_state *alloc_task_tis(unsigned int max_state,
+						 gfp_t gfp)
+{
+	struct task_time_in_state *tis;
+
+	tis = kzalloc_flex(*tis, time, max_state, gfp);
+	if (tis) {
+		tis->max_state = max_state;
+		u64_stats_init(&tis->sync);
+	}
+	return tis;
+}
+
 void cpufreq_task_times_init(struct task_struct *p)
 {
-	unsigned long flags;
-
-	spin_lock_irqsave(&task_time_in_state_lock, flags);
 	p->time_in_state = NULL;
-	spin_unlock_irqrestore(&task_time_in_state_lock, flags);
 	p->max_state = 0;
 }
 
 void cpufreq_task_times_alloc(struct task_struct *p)
 {
-	void *temp;
-	unsigned long flags;
+	struct task_time_in_state *tis;
 	unsigned int max_state = READ_ONCE(next_offset);
 
-	/* We use one array to avoid multiple allocs per task */
-	temp = kcalloc(max_state, sizeof(p->time_in_state[0]), GFP_ATOMIC);
-	if (!temp)
+	if (!max_state)
 		return;
 
-	spin_lock_irqsave(&task_time_in_state_lock, flags);
-	p->time_in_state = temp;
-	spin_unlock_irqrestore(&task_time_in_state_lock, flags);
-	p->max_state = max_state;
+	/* Policies discovered after fork can extend the array on demand. */
+	tis = alloc_task_tis(max_state, GFP_KERNEL);
+	if (!tis)
+		return;
+
+	WRITE_ONCE(p->max_state, max_state);
+	smp_store_release(&p->time_in_state, tis->time);
 }
 
-/* Caller must hold task_time_in_state_lock */
-static int cpufreq_task_times_realloc_locked(struct task_struct *p)
+static noinline u64 *cpufreq_task_times_realloc(struct task_struct *p,
+						unsigned int state)
 {
-	void *temp;
-	unsigned int max_state = READ_ONCE(next_offset);
+	unsigned long flags;
+	struct task_time_in_state *old_tis = NULL, *new_tis;
+	unsigned int max_state;
+	u64 *old_time;
 
-	temp = krealloc(p->time_in_state, max_state * sizeof(u64), GFP_ATOMIC);
-	if (!temp)
-		return -ENOMEM;
-	p->time_in_state = temp;
-	memset(p->time_in_state + p->max_state, 0,
-	       (max_state - p->max_state) * sizeof(u64));
-	p->max_state = max_state;
-	return 0;
+	spin_lock_irqsave(&cpufreq_times_realloc_lock, flags);
+	old_time = smp_load_acquire(&p->time_in_state);
+	if (old_time) {
+		old_tis = to_task_tis(old_time);
+		if (state < old_tis->max_state) {
+			spin_unlock_irqrestore(&cpufreq_times_realloc_lock,
+					       flags);
+			return old_time;
+		}
+	}
+
+	max_state = max(READ_ONCE(next_offset), state + 1);
+	new_tis = alloc_task_tis(max_state, GFP_ATOMIC);
+	if (!new_tis) {
+		spin_unlock_irqrestore(&cpufreq_times_realloc_lock, flags);
+		return NULL;
+	}
+
+	if (old_tis)
+		memcpy(new_tis->time, old_tis->time,
+		       old_tis->max_state * sizeof(u64));
+
+	WRITE_ONCE(p->max_state, max_state);
+	smp_store_release(&p->time_in_state, new_tis->time);
+	spin_unlock_irqrestore(&cpufreq_times_realloc_lock, flags);
+
+	if (old_tis)
+		kfree_rcu(old_tis, rcu);
+
+	return new_tis->time;
 }
 
 void cpufreq_task_times_exit(struct task_struct *p)
 {
-	unsigned long flags;
-	void *temp;
+	u64 *time = p->time_in_state;
 
-	if (!p->time_in_state)
+	if (!time)
 		return;
 
-	spin_lock_irqsave(&task_time_in_state_lock, flags);
-	temp = p->time_in_state;
 	p->time_in_state = NULL;
-	spin_unlock_irqrestore(&task_time_in_state_lock, flags);
-	kfree(temp);
+	p->max_state = 0;
+	kfree(to_task_tis(time));
 }
 
 int proc_time_in_state_show(struct seq_file *m, struct pid_namespace *ns,
 	struct pid *pid, struct task_struct *p)
 {
 	unsigned int cpu, i;
+	struct task_time_in_state *tis;
+	unsigned int start;
 	u64 cputime;
-	unsigned long flags;
+	u64 *time;
 	struct cpu_freqs *freqs;
 	struct cpu_freqs *last_freqs = NULL;
 
-	spin_lock_irqsave(&task_time_in_state_lock, flags);
+	rcu_read_lock();
+	time = smp_load_acquire(&p->time_in_state);
+	tis = time ? to_task_tis(time) : NULL;
+
 	for_each_possible_cpu(cpu) {
-		freqs = all_freqs[cpu];
+		freqs = smp_load_acquire(&all_freqs[cpu]);
 		if (!freqs || freqs == last_freqs)
 			continue;
 		last_freqs = freqs;
@@ -119,33 +169,41 @@ int proc_time_in_state_show(struct seq_file *m, struct pid_namespace *ns,
 		seq_printf(m, "cpu%u\n", cpu);
 		for (i = 0; i < freqs->max_state; i++) {
 			cputime = 0;
-			if (freqs->offset + i < p->max_state &&
-			    p->time_in_state)
-				cputime = p->time_in_state[freqs->offset + i];
+			if (tis && freqs->offset + i < tis->max_state) {
+				do {
+					start = u64_stats_fetch_begin(&tis->sync);
+					cputime = READ_ONCE(time[freqs->offset + i]);
+				} while (u64_stats_fetch_retry(&tis->sync, start));
+			}
 			seq_printf(m, "%u %lu\n", freqs->freq_table[i],
 				   (unsigned long)nsec_to_clock_t(cputime));
 		}
 	}
-	spin_unlock_irqrestore(&task_time_in_state_lock, flags);
+	rcu_read_unlock();
 	return 0;
 }
 
 void cpufreq_acct_update_power(struct task_struct *p, u64 cputime)
 {
-	unsigned long flags;
 	unsigned int state;
-	struct cpu_freqs *freqs = all_freqs[task_cpu(p)];
+	struct cpu_freqs *freqs = smp_load_acquire(&all_freqs[task_cpu(p)]);
+	u64 *time;
 
-	if (!freqs || is_idle_task(p) || p->flags & PF_EXITING)
+	if (!freqs || is_idle_task(p) || (p->flags & PF_EXITING))
 		return;
 
 	state = freqs->offset + READ_ONCE(freqs->last_index);
+	time = smp_load_acquire(&p->time_in_state);
+	if (unlikely(!time || state >= to_task_tis(time)->max_state)) {
+		time = cpufreq_task_times_realloc(p, state);
+		if (!time)
+			return;
+	}
 
-	spin_lock_irqsave(&task_time_in_state_lock, flags);
-	if ((state < p->max_state || !cpufreq_task_times_realloc_locked(p)) &&
-	    p->time_in_state)
-		p->time_in_state[state] += cputime;
-	spin_unlock_irqrestore(&task_time_in_state_lock, flags);
+	/* CPU time accounting serializes writers for each task. */
+	u64_stats_update_begin(&to_task_tis(time)->sync);
+	WRITE_ONCE(time[state], READ_ONCE(time[state]) + cputime);
+	u64_stats_update_end(&to_task_tis(time)->sync);
 }
 
 static int cpufreq_times_get_index(struct cpu_freqs *freqs, unsigned int freq)
@@ -166,7 +224,7 @@ void cpufreq_times_create_policy(struct cpufreq_policy *policy)
 	struct cpu_freqs *freqs;
 	void *tmp;
 
-	if (all_freqs[policy->cpu])
+	if (READ_ONCE(all_freqs[policy->cpu]))
 		return;
 
 	table = policy->freq_table;
@@ -175,6 +233,8 @@ void cpufreq_times_create_policy(struct cpufreq_policy *policy)
 
 	cpufreq_for_each_valid_entry(pos, table)
 		count++;
+	if (!count)
+		return;
 
 	tmp = kzalloc(struct_size(freqs, freq_table, count), GFP_KERNEL);
 	if (!tmp)
@@ -193,14 +253,15 @@ void cpufreq_times_create_policy(struct cpufreq_policy *policy)
 	freqs->offset = next_offset;
 	WRITE_ONCE(next_offset, freqs->offset + count);
 	for_each_cpu(cpu, policy->related_cpus)
-		all_freqs[cpu] = freqs;
+		smp_store_release(&all_freqs[cpu], freqs);
 }
 
 void cpufreq_times_record_transition(struct cpufreq_policy *policy,
 	unsigned int new_freq)
 {
 	int index;
-	struct cpu_freqs *freqs = all_freqs[policy->cpu];
+	struct cpu_freqs *freqs = smp_load_acquire(&all_freqs[policy->cpu]);
+
 	if (!freqs)
 		return;
 
