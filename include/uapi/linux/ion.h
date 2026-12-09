@@ -22,6 +22,7 @@
 #define ION_FLAG_CP_BITSTREAM		(1U << 18)
 #define ION_FLAG_CP_PIXEL		(1U << 19)
 #define ION_FLAG_CP_NON_PIXEL		(1U << 20)
+#define ION_FLAG_CP_SEC_DISPLAY		(1U << 25)
 #define ION_FLAG_ALLOW_NON_CONTIG	(1U << 28)
 #define ION_FLAG_SECURE			(1U << 31)
 

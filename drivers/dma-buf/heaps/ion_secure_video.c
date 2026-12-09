@@ -29,6 +29,7 @@ static const struct {
 	enum qcom_secure_buffer_type type;
 	u32 ion_flag;
 } secure_video_domains[] = {
+	{ QCOM_SECURE_BUFFER_DISPLAY, ION_FLAG_CP_SEC_DISPLAY },
 	{ QCOM_SECURE_BUFFER_BITSTREAM, ION_FLAG_CP_BITSTREAM },
 	{ QCOM_SECURE_BUFFER_PIXEL, ION_FLAG_CP_PIXEL },
 	{ QCOM_SECURE_BUFFER_NONPIXEL, ION_FLAG_CP_NON_PIXEL },
@@ -335,13 +336,26 @@ const struct sg_table *qcom_secure_bitstream_sg_table(struct dma_buf *dmabuf)
 }
 EXPORT_SYMBOL_GPL(qcom_secure_bitstream_sg_table);
 
+const struct sg_table *qcom_secure_buffer_sg_table(struct dma_buf *dmabuf)
+{
+	struct qcom_secure_buffer *buffer;
+
+	if (IS_ERR_OR_NULL(dmabuf) || dmabuf->ops != &qcom_secure_buffer_ops)
+		return NULL;
+
+	buffer = dmabuf->priv;
+	return &buffer->pages;
+}
+EXPORT_SYMBOL_GPL(qcom_secure_buffer_sg_table);
+
 static struct dma_buf *
 qcom_secure_buffer_create(size_t len, enum qcom_secure_buffer_type type,
 			  unsigned int heap_id, u32 flags)
 {
 	const struct qcom_scm_vmperm dest = {
 		.vmid = type,
-		.perm = QCOM_SCM_PERM_RW,
+		.perm = type == QCOM_SECURE_BUFFER_DISPLAY ?
+			QCOM_SCM_PERM_READ : QCOM_SCM_PERM_RW,
 	};
 	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
 	struct qcom_secure_buffer *buffer;
