@@ -52,7 +52,7 @@ static int camx_icp_query(struct camss_icp *hw, const struct cam_control *ctl)
 	if (query.handle_type != CAM_HANDLE_USER_POINTER || query.size != sizeof(caps))
 		return -EINVAL;
 
-	ret = camss_icp_open(hw, &actual);
+	ret = camss_icp_query_caps(hw, &actual);
 	if (ret)
 		return ret;
 
@@ -75,7 +75,6 @@ static int camx_icp_query(struct camss_icp *hw, const struct cam_control *ctl)
 	caps.devices[4] = (struct camx_icp_dev_version) {
 		.type = CAMX_ICP_DEV_BPS_CDM, .version = camx_icp_version(actual.cdm),
 	};
-	camss_icp_close(hw);
 
 	return copy_to_user(u64_to_user_ptr(query.caps_handle), &caps, sizeof(caps)) ?
 		-EFAULT : 0;
@@ -167,6 +166,7 @@ int camx_icp_read_config(struct cam_crm_memory *mem, enum camss_icp_engine engin
 static void camx_icp_destroy_device(struct camss_camx *camx, struct camx_icp_device *dev)
 {
 	camx_icp_jobs_stop(dev);
+	camx_icp_jobs_release(dev);
 	camx_icp_release_mappings(dev);
 	camss_icp_session_destroy(camx->icp.hw, &dev->session);
 	camss_icp_close(camx->icp.hw);

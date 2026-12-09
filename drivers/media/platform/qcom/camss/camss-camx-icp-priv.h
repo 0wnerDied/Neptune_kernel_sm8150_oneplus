@@ -14,6 +14,14 @@
 #define ICP_MAX_STRIDE		SZ_128K
 #define CAMX_ICP_MAX_REQUESTS	32
 #define CAMX_ICP_MAX_PATCHES	1024
+#define CAMX_ICP_SHADOW_SLOTS	4
+
+struct camx_icp_shadow_slot {
+	void *cpu;
+	dma_addr_t dma;
+	bool in_use;
+	bool mapped;
+};
 
 enum camx_icp_state {
 	CAMX_ICP_ACQUIRED,
@@ -40,6 +48,9 @@ struct camx_icp_device {
 	/* Protect frame queue insertion, removal and the dispatch order. */
 	spinlock_t jobs_lock;
 	struct list_head jobs;
+	struct list_head free_jobs;
+	unsigned int free_jobs_count;
+	struct camx_icp_shadow_slot shadow_slots[CAMX_ICP_SHADOW_SLOTS];
 	struct work_struct work;
 	atomic_t pending;
 	u64 active_request;
@@ -119,6 +130,7 @@ int camx_icp_configure(struct camx_icp_device *dev, struct cam_crm_memory *mem,
 void camx_icp_release_mappings(struct camx_icp_device *dev);
 void camx_icp_jobs_init(struct camx_icp_device *dev);
 void camx_icp_jobs_stop(struct camx_icp_device *dev);
+void camx_icp_jobs_release(struct camx_icp_device *dev);
 int camx_icp_job_cancel(struct camx_icp_device *dev, u64 request_id);
 int camx_icp_queue_frame(struct camx_icp_device *dev, struct cam_crm_memory *mem,
 			 const struct camx_icp_packet *packet);

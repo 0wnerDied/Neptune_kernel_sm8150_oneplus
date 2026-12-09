@@ -71,8 +71,10 @@ struct camss_fd {
 	/* Serialize frame programming and IRQ completion ownership. */
 	struct mutex lock;
 	unsigned long default_clock;
+	struct camss_fd_caps hw_version;
 	int num_clocks;
 	int irq;
+	bool hw_version_valid;
 	bool failed;
 };
 
@@ -202,14 +204,21 @@ int camss_fd_get_caps(struct camss_fd *fd, struct camss_fd_caps *caps)
 	guard(mutex)(&fd->lock);
 	if (fd->failed)
 		return -EIO;
+	if (fd->hw_version_valid) {
+		*caps = fd->hw_version;
+		return 0;
+	}
 
 	ret = pm_runtime_resume_and_get(fd->dev);
 	if (ret < 0)
 		return ret;
 
-	caps->core = readl(fd->core + FD_CORE_VERSION);
-	caps->wrapper = readl(fd->wrapper + FD_WRAPPER_VERSION);
-	pm_runtime_put_sync_suspend(fd->dev);
+	fd->hw_version.core = readl(fd->core + FD_CORE_VERSION);
+	fd->hw_version.wrapper = readl(fd->wrapper + FD_WRAPPER_VERSION);
+	fd->hw_version_valid = true;
+	*caps = fd->hw_version;
+	pm_runtime_mark_last_busy(fd->dev);
+	pm_runtime_put_autosuspend(fd->dev);
 
 	return 0;
 }
@@ -262,7 +271,8 @@ int camss_fd_process(struct camss_fd *fd, const struct camss_fd_frame *frame,
 	}
 
 suspend:
-	pm_runtime_put_sync_suspend(fd->dev);
+	pm_runtime_mark_last_busy(fd->dev);
+	pm_runtime_put_autosuspend(fd->dev);
 
 	return ret;
 }
@@ -366,6 +376,8 @@ static int camss_fd_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	pm_runtime_set_autosuspend_delay(dev, 100);
+	pm_runtime_use_autosuspend(dev);
 	return devm_pm_runtime_enable(dev);
 }
 

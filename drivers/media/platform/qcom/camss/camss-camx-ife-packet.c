@@ -569,7 +569,7 @@ static int camx_ife_parse_generic(struct cam_crm_memory *mem, const struct camx_
 
 int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 				const struct cam_config_dev_cmd *cmd,
-				const struct camss_camx_ife *ife,
+				struct camss_camx_ife *ife,
 				struct camx_ife_config *config)
 {
 	const struct vfe_175_ubwc_config *ubwc = &ife->ubwc;

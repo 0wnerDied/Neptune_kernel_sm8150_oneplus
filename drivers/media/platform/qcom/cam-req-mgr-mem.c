@@ -3,6 +3,7 @@
  * DMA-BUF ownership for the Qualcomm SM8150 CamX memory ABI.
  */
 
+#include <linux/cleanup.h>
 #include <linux/device.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
@@ -15,6 +16,7 @@
 #include <linux/kref.h>
 #include <linux/mutex.h>
 #include <linux/overflow.h>
+#include <linux/rcupdate.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -42,6 +44,7 @@ struct cam_crm_attachment {
 
 struct cam_crm_buffer {
 	struct kref ref;
+	struct rcu_head rcu;
 	struct dma_buf *dmabuf;
 	struct iosys_map cpu_map;
 	size_t len;
@@ -142,7 +145,7 @@ static void cam_crm_mem_free(struct kref *ref)
 	}
 
 	dma_buf_put(buffer->dmabuf);
-	kfree(buffer);
+	kfree_rcu(buffer, rcu);
 }
 
 void cam_crm_mem_put(struct cam_crm_buffer *buffer)
@@ -183,11 +186,11 @@ struct cam_crm_buffer *cam_crm_mem_get(struct cam_crm_memory *mem, u32 handle)
 {
 	struct cam_crm_buffer *buffer;
 
-	mutex_lock(&mem->lock);
-	buffer = cam_crm_lookup(mem, handle);
-	if (buffer)
-		kref_get(&buffer->ref);
-	mutex_unlock(&mem->lock);
+	guard(rcu)();
+	buffer = xa_load(&mem->buffers, handle & CAM_MEM_SLOT_MASK);
+	if (!buffer || buffer->handle != handle ||
+	    !kref_get_unless_zero(&buffer->ref))
+		return NULL;
 
 	return buffer;
 }
@@ -434,19 +437,18 @@ free_buffer:
 	return ERR_PTR(ret);
 }
 
-static int cam_crm_publish(struct cam_crm_memory *mem,
-			   struct cam_crm_buffer *buffer, int fd)
+static int cam_crm_reserve_slot(struct cam_crm_memory *mem,
+				struct cam_crm_buffer *buffer, int fd, u32 *slot)
 {
 	int ret;
-	u32 slot;
 
-	ret = xa_alloc_cyclic(&mem->buffers, &slot, buffer,
+	ret = xa_alloc_cyclic(&mem->buffers, slot, XA_ZERO_ENTRY,
 			      XA_LIMIT(1, CAM_MEM_SLOT_LIMIT), &mem->next_slot,
 			      GFP_KERNEL_ACCOUNT);
 	if (ret < 0)
 		return ret == -EBUSY ? -ENOMEM : ret;
 
-	buffer->handle = (u32)fd << CAM_MEM_FD_SHIFT | slot;
+	buffer->handle = (u32)fd << CAM_MEM_FD_SHIFT | *slot;
 
 	return 0;
 }
@@ -457,6 +459,7 @@ static int cam_crm_alloc(struct cam_crm_memory *mem, void __user *arg)
 	struct cam_crm_buffer *buffer;
 	struct dma_heap *heap;
 	struct dma_buf *dmabuf;
+	u32 slot;
 	int fd, ret;
 
 	if (copy_from_user(&cmd, arg, sizeof(cmd)))
@@ -490,15 +493,16 @@ static int cam_crm_alloc(struct cam_crm_memory *mem, void __user *arg)
 	}
 
 	mutex_lock(&mem->lock);
-	ret = cam_crm_publish(mem, buffer, fd);
+	ret = cam_crm_reserve_slot(mem, buffer, fd, &slot);
 	if (!ret) {
 		cmd.out.buf_handle = buffer->handle;
 		cmd.out.fd = fd;
 		cmd.out.vaddr = 0;
 		if (copy_to_user(arg, &cmd, sizeof(cmd))) {
-			xa_erase(&mem->buffers, buffer->handle & CAM_MEM_SLOT_MASK);
+			xa_erase(&mem->buffers, slot);
 			ret = -EFAULT;
 		} else {
+			xa_store(&mem->buffers, slot, buffer, GFP_KERNEL_ACCOUNT);
 			dma_buf_fd_install(dmabuf, fd);
 		}
 	}
@@ -520,6 +524,7 @@ static int cam_crm_map(struct cam_crm_memory *mem, void __user *arg)
 	struct cam_mem_mgr_map_cmd cmd;
 	struct cam_crm_buffer *buffer;
 	struct dma_buf *dmabuf;
+	u32 slot;
 	int ret;
 
 	if (copy_from_user(&cmd, arg, sizeof(cmd)))
@@ -542,14 +547,16 @@ static int cam_crm_map(struct cam_crm_memory *mem, void __user *arg)
 		return PTR_ERR(buffer);
 
 	mutex_lock(&mem->lock);
-	ret = cam_crm_publish(mem, buffer, cmd.fd);
+	ret = cam_crm_reserve_slot(mem, buffer, cmd.fd, &slot);
 	if (!ret) {
 		cmd.out = (struct cam_mem_map_out_params) {
 			.buf_handle = buffer->handle,
 		};
 		if (copy_to_user(arg, &cmd, sizeof(cmd))) {
-			xa_erase(&mem->buffers, buffer->handle & CAM_MEM_SLOT_MASK);
+			xa_erase(&mem->buffers, slot);
 			ret = -EFAULT;
+		} else {
+			xa_store(&mem->buffers, slot, buffer, GFP_KERNEL_ACCOUNT);
 		}
 	}
 	mutex_unlock(&mem->lock);

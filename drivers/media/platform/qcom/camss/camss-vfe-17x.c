@@ -670,26 +670,31 @@ static void vfe_violation_read(struct vfe_device *vfe)
 static irqreturn_t vfe_isr(int irq, void *dev)
 {
 	struct vfe_device *vfe = dev;
-	u32 vfe_bus_status[3];
+	u32 vfe_bus_status[3] = {};
 	u32 status0, status1;
+	bool bus_irq;
 	int i, wm;
 
 	status0 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_0);
 	status1 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_1);
+	bus_irq = status0 & MASK_0_BUS_IRQ;
 
 	writel_relaxed(status0, vfe->base + VFE_IRQ_CLEAR_0);
 	writel_relaxed(status1, vfe->base + VFE_IRQ_CLEAR_1);
 
-	for (i = 0; i < ARRAY_SIZE(vfe_bus_status); i++) {
-		vfe_bus_status[i] = readl_relaxed(vfe->base + VFE_BUS_IRQ_STATUS(i));
-		writel_relaxed(vfe_bus_status[i], vfe->base + VFE_BUS_IRQ_CLEAR(i));
+	if (bus_irq) {
+		for (i = 0; i < ARRAY_SIZE(vfe_bus_status); i++) {
+			vfe_bus_status[i] = readl_relaxed(vfe->base + VFE_BUS_IRQ_STATUS(i));
+			writel_relaxed(vfe_bus_status[i], vfe->base + VFE_BUS_IRQ_CLEAR(i));
+		}
 	}
 
 	/* Enforce ordering between IRQ reading and interpretation */
 	wmb();
 
 	writel_relaxed(CMD_GLOBAL_CLEAR, vfe->base + VFE_IRQ_CMD);
-	writel_relaxed(1, vfe->base + VFE_BUS_IRQ_CLEAR_GLOBAL);
+	if (bus_irq)
+		writel_relaxed(1, vfe->base + VFE_BUS_IRQ_CLEAR_GLOBAL);
 
 	if (status0 & STATUS_0_RESET_ACK)
 		vfe->isr_ops.reset_ack(vfe);
@@ -709,7 +714,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 				vfe->isr_ops.reg_update(vfe, i);
 		}
 
-		if (!(status0 & MASK_0_BUS_IRQ))
+		if (!bus_irq)
 			return IRQ_HANDLED;
 
 		if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(vfe->res->camif_wm))
@@ -736,6 +741,9 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++)
 		if (status1 & STATUS_1_RDI_SOF(i))
 			vfe->isr_ops.sof(vfe, i);
+
+	if (!bus_irq)
+		return IRQ_HANDLED;
 
 	for (i = 0; i < MSM_VFE_COMPOSITE_IRQ_NUM; i++)
 		if (vfe_bus_status[0] & STATUS0_COMP_BUF_DONE(i))
