@@ -5,12 +5,16 @@
  */
 
 #include <linux/bits.h>
+#include <linux/cleanup.h>
 #include <linux/i2c.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
+#include <linux/of.h>
 #include <linux/regmap.h>
 #include <linux/usb/typec_dp.h>
+#include <linux/usb/typec_fsa4480.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/regulator/consumer.h>
 
@@ -40,12 +44,17 @@
 #define FSA4480_ENABLE_SENSE	BIT(2)
 #define FSA4480_ENABLE_MIC	BIT(1)
 #define FSA4480_ENABLE_AGND	BIT(0)
+#define FSA4480_ENABLE_AUDIO	(FSA4480_ENABLE_DEVICE | FSA4480_ENABLE_USB | \
+				 FSA4480_ENABLE_SENSE | FSA4480_ENABLE_MIC | \
+				 FSA4480_ENABLE_AGND)
 
 #define FSA4480_SEL_SBU_REVERSE	GENMASK(6, 5)
 #define FSA4480_SEL_USB		GENMASK(4, 3)
 #define FSA4480_SEL_SENSE	BIT(2)
 #define FSA4480_SEL_MIC		BIT(1)
 #define FSA4480_SEL_AGND	BIT(0)
+#define FSA4480_SEL_AUDIO_SWAP	(FSA4480_SEL_SENSE | FSA4480_SEL_MIC | \
+				 FSA4480_SEL_AGND)
 
 #define FSA4480_ENABLE_AUTO_JACK_DETECT	BIT(0)
 
@@ -54,6 +63,9 @@ struct fsa4480 {
 
 	/* used to serialize concurrent change requests */
 	struct mutex lock;
+	/* serializes audio accessory attach and detach notifications */
+	struct mutex notify_lock;
+	struct blocking_notifier_head audio_notifier;
 
 	struct typec_switch_dev *sw;
 	struct typec_mux_dev *mux;
@@ -66,6 +78,7 @@ struct fsa4480 {
 
 	u8 cur_enable;
 	bool swap_sbu_lanes;
+	bool audio_attached;
 };
 
 static const struct regmap_config fsa4480_regmap_config = {
@@ -161,25 +174,153 @@ static int fsa4480_switch_set(struct typec_switch_dev *sw,
 static int fsa4480_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
 {
 	struct fsa4480 *fsa = typec_mux_get_drvdata(mux);
+	unsigned int svid = state->alt ? state->alt->svid : 0;
+	bool was_audio, is_audio;
 	int ret = 0;
 
-	mutex_lock(&fsa->lock);
-
-	if (fsa->mode != state->mode) {
-		fsa->mode = state->mode;
-
-		if (state->alt)
-			fsa->svid = state->alt->svid;
-		else
-			fsa->svid = 0; // No SVID
-
-		ret = fsa4480_set(fsa);
+	guard(mutex)(&fsa->notify_lock);
+	scoped_guard(mutex, &fsa->lock) {
+		if (fsa->mode == state->mode && fsa->svid == svid)
+			return 0;
+		was_audio = fsa->audio_attached;
+		is_audio = !svid && state->mode == TYPEC_MODE_AUDIO;
 	}
 
-	mutex_unlock(&fsa->lock);
+	if (was_audio && !is_audio)
+		blocking_notifier_call_chain(&fsa->audio_notifier,
+					     FSA4480_AUDIO_DETACH, NULL);
+
+	scoped_guard(mutex, &fsa->lock) {
+		fsa->mode = state->mode;
+		fsa->svid = svid;
+		ret = fsa4480_set(fsa);
+		if (!ret)
+			fsa->audio_attached = is_audio;
+	}
+
+	if (!ret && !was_audio && is_audio)
+		blocking_notifier_call_chain(&fsa->audio_notifier,
+					     FSA4480_AUDIO_ATTACH, NULL);
 
 	return ret;
 }
+
+static struct i2c_client *fsa4480_find_client(struct device_node *np,
+					      struct fsa4480 **fsa_out)
+{
+	struct i2c_client *client;
+	struct fsa4480 *fsa;
+
+	if (!np)
+		return ERR_PTR(-EINVAL);
+
+	client = of_find_i2c_device_by_node(np);
+	if (!client)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	fsa = i2c_get_clientdata(client);
+	if (!fsa) {
+		put_device(&client->dev);
+		return ERR_PTR(-EPROBE_DEFER);
+	}
+
+	*fsa_out = fsa;
+	return client;
+}
+
+int fsa4480_register_audio_notifier(struct device_node *np,
+				    struct notifier_block *nb)
+{
+	struct i2c_client *client;
+	struct fsa4480 *fsa;
+	bool attached;
+	int ret;
+
+	if (!nb)
+		return -EINVAL;
+
+	client = fsa4480_find_client(np, &fsa);
+	if (IS_ERR(client))
+		return PTR_ERR(client);
+
+	scoped_guard(mutex, &fsa->notify_lock) {
+		ret = blocking_notifier_chain_register(&fsa->audio_notifier, nb);
+		if (!ret) {
+			scoped_guard(mutex, &fsa->lock)
+				attached = fsa->audio_attached;
+			if (attached && nb->notifier_call)
+				nb->notifier_call(nb, FSA4480_AUDIO_ATTACH, NULL);
+		}
+	}
+
+	put_device(&client->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(fsa4480_register_audio_notifier);
+
+int fsa4480_unregister_audio_notifier(struct device_node *np,
+				      struct notifier_block *nb)
+{
+	struct i2c_client *client;
+	struct fsa4480 *fsa;
+	int ret;
+
+	if (!nb)
+		return -EINVAL;
+
+	client = fsa4480_find_client(np, &fsa);
+	if (IS_ERR(client))
+		return PTR_ERR(client);
+
+	scoped_guard(mutex, &fsa->notify_lock)
+		ret = blocking_notifier_chain_unregister(&fsa->audio_notifier, nb);
+
+	put_device(&client->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(fsa4480_unregister_audio_notifier);
+
+int fsa4480_swap_gnd_mic(struct device_node *np)
+{
+	struct i2c_client *client;
+	struct fsa4480 *fsa;
+	unsigned int sel = 0;
+	u8 next_sel;
+	int ret;
+
+	client = fsa4480_find_client(np, &fsa);
+	if (IS_ERR(client))
+		return PTR_ERR(client);
+
+	scoped_guard(mutex, &fsa->lock) {
+		if (!fsa->audio_attached) {
+			ret = -ENODEV;
+			break;
+		}
+		ret = regmap_read(fsa->regmap, FSA4480_SWITCH_SELECT, &sel);
+		if (ret)
+			break;
+
+		next_sel = (sel & FSA4480_SEL_AUDIO_SWAP) == FSA4480_SEL_AUDIO_SWAP ?
+			   0 : FSA4480_SEL_AUDIO_SWAP;
+		ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE,
+				   FSA4480_ENABLE_DEVICE);
+		if (ret)
+			break;
+		ret = regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, next_sel);
+		if (ret)
+			break;
+		usleep_range(50, 100);
+		ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE,
+				   FSA4480_ENABLE_AUDIO);
+		if (!ret)
+			fsa->cur_enable = FSA4480_ENABLE_AUDIO;
+	}
+
+	put_device(&client->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(fsa4480_swap_gnd_mic);
 
 enum {
 	NORMAL_LANE_MAPPING,
@@ -258,6 +399,8 @@ static int fsa4480_probe(struct i2c_client *client)
 
 	fsa->client = client;
 	mutex_init(&fsa->lock);
+	mutex_init(&fsa->notify_lock);
+	BLOCKING_INIT_NOTIFIER_HEAD(&fsa->audio_notifier);
 
 	ret = fsa4480_parse_data_lanes_mapping(fsa);
 	if (ret)
@@ -326,6 +469,20 @@ static void fsa4480_remove(struct i2c_client *client)
 
 	typec_mux_unregister(fsa->mux);
 	typec_switch_unregister(fsa->sw);
+
+	scoped_guard(mutex, &fsa->notify_lock) {
+		bool attached;
+
+		scoped_guard(mutex, &fsa->lock) {
+			attached = fsa->audio_attached;
+			fsa->audio_attached = false;
+		}
+		if (attached)
+			blocking_notifier_call_chain(&fsa->audio_notifier,
+						     FSA4480_AUDIO_DETACH, NULL);
+	}
+
+	i2c_set_clientdata(client, NULL);
 }
 
 static const struct i2c_device_id fsa4480_table[] = {

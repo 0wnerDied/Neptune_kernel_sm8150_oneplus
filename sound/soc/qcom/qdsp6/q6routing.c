@@ -64,6 +64,9 @@ static_assert(sizeof(struct q6routing_backend_name) == 28);
 	SOC_SINGLE_EXT("MultiMedia8", id,				\
 	MSM_FRONTEND_DAI_MULTIMEDIA8, 1, 0, msm_routing_get_audio_mixer,\
 	msm_routing_put_audio_mixer),					\
+	SOC_SINGLE_EXT("MultiMedia9", id,				\
+	MSM_FRONTEND_DAI_MULTIMEDIA9, 1, 0, msm_routing_get_audio_mixer,\
+	msm_routing_put_audio_mixer),					\
 	SOC_SINGLE_EXT("MultiMedia10", id,				\
 	MSM_FRONTEND_DAI_MULTIMEDIA10, 1, 0, msm_routing_get_audio_mixer,\
 	msm_routing_put_audio_mixer),					\
@@ -80,6 +83,7 @@ static_assert(sizeof(struct q6routing_backend_name) == 28);
 	{ mix_name, "MultiMedia6", "MM_DL6" },	\
 	{ mix_name, "MultiMedia7", "MM_DL7" },	\
 	{ mix_name, "MultiMedia8", "MM_DL8" },	\
+	{ mix_name, "MultiMedia9", "MM_DL9" },	\
 	{ mix_name, "MultiMedia10", "MM_DL10" },	\
 	{ mix_name, "MultiMedia16", "MM_DL16" },	\
 	{ s, NULL, mix_name }
@@ -413,9 +417,49 @@ struct msm_routing_data {
 	struct mutex lock;
 	struct mutex mixer_lock; /* Serializes DAPM changes and their ADM updates. */
 	unsigned int slim7_adm_channels;
+	unsigned int ec_ref_rx[Q6ASM_NUM_FRONTENDS];
 	struct device *vi_afe;
 	enum q6routing_vi_feedback vi_feedback;
 };
+
+static const struct {
+	const char *name;
+	int port_id;
+} q6routing_ec_ref_ports[] = {
+	{ "None", -1 },
+	{ "SLIM_RX", SLIMBUS_0_RX },
+	{ "I2S_RX", PRIMARY_MI2S_RX },
+	{ "PRI_MI2S_TX", PRIMARY_MI2S_TX },
+	{ "SEC_MI2S_TX", SECONDARY_MI2S_TX },
+	{ "TERT_MI2S_TX", TERTIARY_MI2S_TX },
+	{ "QUAT_MI2S_TX", QUATERNARY_MI2S_TX },
+	{ "SEC_I2S_RX", SECONDARY_MI2S_RX },
+	{ "PROXY_RX", AFE_PCM_RX },
+	{ "SLIM_5_RX", SLIMBUS_5_RX },
+	{ "SLIM_1_TX", SLIMBUS_1_TX },
+	{ "QUAT_TDM_TX_1", QUATERNARY_TDM_TX_1 },
+	{ "QUAT_TDM_RX_0", QUATERNARY_TDM_RX_0 },
+	{ "QUAT_TDM_RX_1", QUATERNARY_TDM_RX_1 },
+	{ "QUAT_TDM_RX_2", QUATERNARY_TDM_RX_2 },
+	{ "SLIM_6_RX", SLIMBUS_6_RX },
+	{ "TERT_MI2S_RX", TERTIARY_MI2S_RX },
+	{ "QUAT_MI2S_RX", QUATERNARY_MI2S_RX },
+	{ "TERT_TDM_TX_0", TERTIARY_TDM_TX_0 },
+	{ "USB_AUDIO_RX", USB_RX },
+	{ "DISPLAY_PORT", DISPLAY_PORT_RX },
+	{ "SLIM_7_RX", SLIMBUS_7_RX },
+};
+
+static const char * const q6routing_ec_ref_names[] = {
+	"None", "SLIM_RX", "I2S_RX", "PRI_MI2S_TX", "SEC_MI2S_TX",
+	"TERT_MI2S_TX", "QUAT_MI2S_TX", "SEC_I2S_RX", "PROXY_RX",
+	"SLIM_5_RX", "SLIM_1_TX", "QUAT_TDM_TX_1", "QUAT_TDM_RX_0",
+	"QUAT_TDM_RX_1", "QUAT_TDM_RX_2", "SLIM_6_RX", "TERT_MI2S_RX",
+	"QUAT_MI2S_RX", "TERT_TDM_TX_0", "USB_AUDIO_RX", "DISPLAY_PORT",
+	"SLIM_7_RX",
+};
+
+static_assert(ARRAY_SIZE(q6routing_ec_ref_ports) == ARRAY_SIZE(q6routing_ec_ref_names));
 
 static struct msm_routing_data *routing_data;
 
@@ -469,17 +513,25 @@ EXPORT_SYMBOL_GPL(q6routing_legacy_port_index);
 
 static struct q6copp *q6routing_open_copp(struct msm_routing_data *data,
 					const struct session_data *session,
-					int port_id, int path)
+					int fedai_id, int port_id, int path)
 {
 	const struct port_data *port = &data->port_data[port_id];
 	struct q6adm_audproc_key key = {};
 	int channels = port->channels;
 	int index = q6routing_legacy_port_index(port_id);
+	int ec_ref_port = -1;
 
 	if (!channels || !port->sample_rate)
 		return ERR_PTR(-EINVAL);
 	if (port_id == SLIMBUS_7_RX && data->slim7_adm_channels)
 		channels = data->slim7_adm_channels;
+	if (path != ADM_PATH_PLAYBACK &&
+	    fedai_id >= 0 && fedai_id < Q6ASM_NUM_FRONTENDS) {
+		unsigned int ec_idx = data->ec_ref_rx[fedai_id];
+
+		if (ec_idx < ARRAY_SIZE(q6routing_ec_ref_ports))
+			ec_ref_port = q6routing_ec_ref_ports[ec_idx].port_id;
+	}
 	if (session->app_configs && index >= 0) {
 		const struct q6routing_app_config *config = &session->app_configs[index];
 
@@ -493,7 +545,8 @@ static struct q6copp *q6routing_open_copp(struct msm_routing_data *data,
 	return q6adm_open(data->dev, port_id, path, port->sample_rate, channels,
 			  NULL_COPP_TOPOLOGY, session->perf_mode, port->bits_per_sample,
 			  port->channel_map,
-			  key.app_type && key.acdb_id ? &key : NULL);
+			  key.app_type && key.acdb_id ? &key : NULL,
+			  ec_ref_port);
 }
 
 static int q6routing_apply(struct msm_routing_data *data, struct session_data *session,
@@ -504,6 +557,7 @@ static int q6routing_apply(struct msm_routing_data *data, struct session_data *s
 	DECLARE_BITMAP(ports, AFE_MAX_PORTS);
 	struct snd_soc_dpcm *dpcm;
 	unsigned int port_id;
+	int fedai_id = session - data->sessions[stream_type];
 	int path, ret, i;
 
 	snd_soc_dpcm_mutex_assert_held(session->fe);
@@ -533,7 +587,7 @@ static int q6routing_apply(struct msm_routing_data *data, struct session_data *s
 		int index = payload.num_copps;
 		struct q6copp *copp;
 
-		copp = q6routing_open_copp(data, session, port_id, path);
+		copp = q6routing_open_copp(data, session, fedai_id, port_id, path);
 		if (IS_ERR(copp)) {
 			ret = PTR_ERR(copp);
 			goto close_new;
@@ -962,6 +1016,9 @@ static const struct snd_kcontrol_new mmul7_mixer_controls[] = {
 static const struct snd_kcontrol_new mmul8_mixer_controls[] = {
 	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA8) };
 
+static const struct snd_kcontrol_new mmul9_mixer_controls[] = {
+	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA9) };
+
 static const struct snd_kcontrol_new mmul10_mixer_controls[] = {
 	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA10) };
 
@@ -1221,6 +1278,8 @@ static const struct snd_soc_dapm_widget msm_qdsp6_widgets[] = {
 		mmul7_mixer_controls, ARRAY_SIZE(mmul7_mixer_controls)),
 	SND_SOC_DAPM_MIXER("MultiMedia8 Mixer", SND_SOC_NOPM, 0, 0,
 		mmul8_mixer_controls, ARRAY_SIZE(mmul8_mixer_controls)),
+	SND_SOC_DAPM_MIXER("MultiMedia9 Mixer", SND_SOC_NOPM, 0, 0,
+		mmul9_mixer_controls, ARRAY_SIZE(mmul9_mixer_controls)),
 	SND_SOC_DAPM_MIXER("MultiMedia10 Mixer", SND_SOC_NOPM, 0, 0,
 		mmul10_mixer_controls, ARRAY_SIZE(mmul10_mixer_controls)),
 	SND_SOC_DAPM_MIXER("MultiMedia16 Mixer", SND_SOC_NOPM, 0, 0,
@@ -1321,6 +1380,7 @@ static const struct snd_soc_dapm_route intercon[] = {
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia6 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia7 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia8 Mixer"),
+	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia9 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia10 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia16 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia17 Mixer"),
@@ -1333,32 +1393,65 @@ static const struct snd_soc_dapm_route intercon[] = {
 	{"MM_UL6", NULL, "MultiMedia6 Mixer"},
 	{"MM_UL7", NULL, "MultiMedia7 Mixer"},
 	{"MM_UL8", NULL, "MultiMedia8 Mixer"},
+	{"MM_UL9", NULL, "MultiMedia9 Mixer"},
 	{"MM_UL10", NULL, "MultiMedia10 Mixer"},
 	{"MM_UL16", NULL, "MultiMedia16 Mixer"},
 	{"MM_UL17", NULL, "MultiMedia17 Mixer"},
+};
+
+enum {
+	Q6ROUTING_HOSTLESS_ULTRASOUND = 0,
+	Q6ROUTING_HOSTLESS_SLIM7 = 1,
+	Q6ROUTING_HOSTLESS_SLIM0 = 2,
 };
 
 static const struct snd_soc_dapm_route elliptic_rx_route =
 	{ "QUAT_MI2S_RX Audio Mixer", "Ultrasound", Q6ELLIPTIC_RX_LINK };
 
 static const struct snd_kcontrol_new a2dp_abr_switch = SOC_DAPM_SINGLE_VIRT("Switch", 1);
+static const struct snd_kcontrol_new hfp_slim7_switch = SOC_DAPM_SINGLE_VIRT("Switch", 1);
+static const struct snd_kcontrol_new sco_slim7_switch = SOC_DAPM_SINGLE_VIRT("Switch", 1);
+static const struct snd_kcontrol_new slim0_dl_hl_switch = SOC_DAPM_SINGLE_VIRT("Switch", 1);
+static const struct snd_kcontrol_new slim6_dl_hl_switch = SOC_DAPM_SINGLE_VIRT("Switch", 1);
+static const struct snd_kcontrol_new quat_dl_hl_switch = SOC_DAPM_SINGLE_VIRT("Switch", 1);
+static const struct snd_kcontrol_new pcm_rx_dl_hl_switch = SOC_DAPM_SINGLE_VIRT("Switch", 1);
 
-static const struct snd_soc_dapm_widget a2dp_abr_widget =
-	SND_SOC_DAPM_SWITCH("A2DP_SLIM7_UL_HL", SND_SOC_NOPM, 0, 0, &a2dp_abr_switch);
-
-static const struct snd_soc_dapm_route a2dp_abr_routes[] = {
-	{ Q6ROUTING_BT_ABR_LINK, NULL, "A2DP_SLIM7_UL_HL" },
-	{ "A2DP_SLIM7_UL_HL", "Switch", "SLIMBUS_7_TX" },
+static const struct snd_soc_dapm_widget guacamole_hostless_widgets[] = {
+	SND_SOC_DAPM_SWITCH("A2DP_SLIM7_UL_HL", SND_SOC_NOPM, 0, 0, &a2dp_abr_switch),
+	SND_SOC_DAPM_SWITCH("HFP_SLIM7_UL_HL", SND_SOC_NOPM, 0, 0, &hfp_slim7_switch),
+	SND_SOC_DAPM_SWITCH("SCO_SLIM7_DL_HL", SND_SOC_NOPM, 0, 0, &sco_slim7_switch),
+	SND_SOC_DAPM_SWITCH("SLIMBUS_DL_HL", SND_SOC_NOPM, 0, 0, &slim0_dl_hl_switch),
+	SND_SOC_DAPM_SWITCH("SLIMBUS6_DL_HL", SND_SOC_NOPM, 0, 0, &slim6_dl_hl_switch),
+	SND_SOC_DAPM_SWITCH("QUAT_MI2S_RX_DL_HL", SND_SOC_NOPM, 0, 0, &quat_dl_hl_switch),
+	SND_SOC_DAPM_SWITCH("PCM_RX_DL_HL", SND_SOC_NOPM, 0, 0, &pcm_rx_dl_hl_switch),
 };
 
-static const struct snd_pcm_hardware a2dp_abr_hw = {
+static const struct snd_soc_dapm_route guacamole_hostless_routes[] = {
+	{ Q6ROUTING_BT_ABR_LINK, NULL, "A2DP_SLIM7_UL_HL" },
+	{ "A2DP_SLIM7_UL_HL", "Switch", "SLIMBUS_7_TX" },
+	{ Q6ROUTING_BT_ABR_LINK, NULL, "HFP_SLIM7_UL_HL" },
+	{ "HFP_SLIM7_UL_HL", "Switch", "SLIMBUS_7_TX" },
+	{ "SCO_SLIM7_DL_HL", "Switch", "SLIMBUS_7 Hostless Playback" },
+	{ "SLIMBUS_7_RX", NULL, "SCO_SLIM7_DL_HL" },
+	{ "SLIMBUS_DL_HL", "Switch", "SLIMBUS_0 Hostless Playback" },
+	{ "SLIMBUS_0_RX", NULL, "SLIMBUS_DL_HL" },
+	{ "SLIMBUS6_DL_HL", "Switch", "SLIMBUS_0 Hostless Playback" },
+	{ "SLIMBUS_6_RX", NULL, "SLIMBUS6_DL_HL" },
+	{ "QUAT_MI2S_RX_DL_HL", "Switch", "SLIMBUS_0 Hostless Playback" },
+	{ "QUAT_MI2S_RX", NULL, "QUAT_MI2S_RX_DL_HL" },
+	{ "PCM_RX_DL_HL", "Switch", "SLIMBUS_0 Hostless Playback" },
+	{ "AFE_PCM_RX", NULL, "PCM_RX_DL_HL" },
+	{ "SLIMBUS_0 Hostless Capture", NULL, "SLIMBUS_0_TX" },
+};
+
+static const struct snd_pcm_hardware q6routing_hostless_hw = {
 	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
-	.formats = SNDRV_PCM_FMTBIT_S16_LE,
-	.rates = SNDRV_PCM_RATE_8000,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE,
+	.rates = SNDRV_PCM_RATE_8000_192000,
 	.rate_min = 8000,
-	.rate_max = 8000,
+	.rate_max = 192000,
 	.channels_min = 1,
-	.channels_max = 1,
+	.channels_max = 4,
 	.buffer_bytes_max = 4096,
 	.period_bytes_min = 64,
 	.period_bytes_max = 4096,
@@ -1368,8 +1461,8 @@ static const struct snd_pcm_hardware a2dp_abr_hw = {
 
 static int q6routing_hostless_startup(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
 {
-	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
-		return snd_soc_set_runtime_hwparams(substream, &a2dp_abr_hw);
+	if (dai->id == Q6ROUTING_HOSTLESS_SLIM7 || dai->id == Q6ROUTING_HOSTLESS_SLIM0)
+		return snd_soc_set_runtime_hwparams(substream, &q6routing_hostless_hw);
 	return 0;
 }
 
@@ -1377,23 +1470,59 @@ static const struct snd_soc_dai_ops q6routing_hostless_ops = {
 	.startup = q6routing_hostless_startup,
 };
 
-static struct snd_soc_dai_driver q6routing_hostless_dai = {
-	.name = "q6routing-hostless",
-	.playback = {
-		.stream_name = Q6ELLIPTIC_RX_LINK,
-		.channels_min = 1,
-		.channels_max = 1,
-		.rates = SNDRV_PCM_RATE_48000,
-		.formats = SNDRV_PCM_FMTBIT_S16_LE,
+static struct snd_soc_dai_driver q6routing_hostless_dais[] = {
+	[Q6ROUTING_HOSTLESS_ULTRASOUND] = {
+		.name = "q6routing-ultrasound-rx",
+		.id = Q6ROUTING_HOSTLESS_ULTRASOUND,
+		.playback = {
+			.stream_name = Q6ELLIPTIC_RX_LINK,
+			.channels_min = 1,
+			.channels_max = 1,
+			.rates = SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+		.ops = &q6routing_hostless_ops,
 	},
-	.capture = {
-		.stream_name = Q6ROUTING_BT_ABR_LINK,
-		.channels_min = 1,
-		.channels_max = 1,
-		.rates = SNDRV_PCM_RATE_8000,
-		.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	[Q6ROUTING_HOSTLESS_SLIM7] = {
+		.name = "q6routing-slim7-hostless",
+		.id = Q6ROUTING_HOSTLESS_SLIM7,
+		.playback = {
+			.stream_name = "SLIMBUS_7 Hostless Playback",
+			.channels_min = 1,
+			.channels_max = 2,
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |
+				 SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+		.capture = {
+			.stream_name = Q6ROUTING_BT_ABR_LINK,
+			.channels_min = 1,
+			.channels_max = 2,
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |
+				 SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+		.ops = &q6routing_hostless_ops,
 	},
-	.ops = &q6routing_hostless_ops,
+	[Q6ROUTING_HOSTLESS_SLIM0] = {
+		.name = "q6routing-slim0-hostless",
+		.id = Q6ROUTING_HOSTLESS_SLIM0,
+		.playback = {
+			.stream_name = "SLIMBUS_0 Hostless Playback",
+			.channels_min = 1,
+			.channels_max = 4,
+			.rates = SNDRV_PCM_RATE_8000_192000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE,
+		},
+		.capture = {
+			.stream_name = "SLIMBUS_0 Hostless Capture",
+			.channels_min = 1,
+			.channels_max = 4,
+			.rates = SNDRV_PCM_RATE_8000_192000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE,
+		},
+		.ops = &q6routing_hostless_ops,
+	},
 };
 
 static int routing_hw_params(struct snd_soc_component *component,
@@ -1547,9 +1676,76 @@ static int q6routing_backend_map_put(struct snd_kcontrol *ctl, struct snd_ctl_el
 	return 1;
 }
 
+static int q6routing_ec_ref_get(struct snd_kcontrol *control,
+				struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	unsigned int fe_id = e->shift_l;
+
+	if (fe_id >= Q6ASM_NUM_FRONTENDS)
+		return -EINVAL;
+
+	guard(mutex)(&data->lock);
+	value->value.enumerated.item[0] = data->ec_ref_rx[fe_id];
+	return 0;
+}
+
+static int q6routing_ec_ref_put(struct snd_kcontrol *control,
+				struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	unsigned int fe_id = e->shift_l;
+	unsigned int item = value->value.enumerated.item[0];
+
+	if (fe_id >= Q6ASM_NUM_FRONTENDS || item >= e->items)
+		return -EINVAL;
+
+	guard(mutex)(&data->lock);
+	if (data->ec_ref_rx[fe_id] == item)
+		return 0;
+
+	data->ec_ref_rx[fe_id] = item;
+	return 1;
+}
+
+#define Q6ROUTING_EC_REF_ENUM(num) \
+	static SOC_ENUM_SINGLE_DECL(q6routing_ec_ref_ul##num##_enum, SND_SOC_NOPM, \
+				    MSM_FRONTEND_DAI_MULTIMEDIA##num, q6routing_ec_ref_names)
+
+Q6ROUTING_EC_REF_ENUM(1);
+Q6ROUTING_EC_REF_ENUM(2);
+Q6ROUTING_EC_REF_ENUM(3);
+Q6ROUTING_EC_REF_ENUM(4);
+Q6ROUTING_EC_REF_ENUM(5);
+Q6ROUTING_EC_REF_ENUM(6);
+Q6ROUTING_EC_REF_ENUM(8);
+Q6ROUTING_EC_REF_ENUM(9);
+Q6ROUTING_EC_REF_ENUM(10);
+Q6ROUTING_EC_REF_ENUM(16);
+Q6ROUTING_EC_REF_ENUM(17);
+
+#define Q6ROUTING_EC_REF_CTL(num) \
+	SOC_ENUM_EXT("AUDIO_REF_EC_UL" #num " MUX", q6routing_ec_ref_ul##num##_enum, \
+		     q6routing_ec_ref_get, q6routing_ec_ref_put)
+
 static const struct snd_kcontrol_new q6routing_guacamole_controls[] = {
 	SOC_ENUM_EXT("SLIM7_RX ADM Channels", q6routing_slim7_channels,
 		     q6routing_slim7_channels_get, q6routing_slim7_channels_put),
+	Q6ROUTING_EC_REF_CTL(1),
+	Q6ROUTING_EC_REF_CTL(2),
+	Q6ROUTING_EC_REF_CTL(3),
+	Q6ROUTING_EC_REF_CTL(4),
+	Q6ROUTING_EC_REF_CTL(5),
+	Q6ROUTING_EC_REF_CTL(6),
+	Q6ROUTING_EC_REF_CTL(8),
+	Q6ROUTING_EC_REF_CTL(9),
+	Q6ROUTING_EC_REF_CTL(10),
+	Q6ROUTING_EC_REF_CTL(16),
+	Q6ROUTING_EC_REF_CTL(17),
 	{
 		.name = "Backend DAI Name Table",
 		.iface = SNDRV_CTL_ELEM_IFACE_CARD,
@@ -1743,10 +1939,12 @@ static int msm_routing_probe(struct snd_soc_component *c)
 		ret = q6routing_add_vi_feedback(c);
 		if (ret)
 			return ret;
-		ret = snd_soc_dapm_new_controls(dapm, &a2dp_abr_widget, 1);
+		ret = snd_soc_dapm_new_controls(dapm, guacamole_hostless_widgets,
+						ARRAY_SIZE(guacamole_hostless_widgets));
 		if (ret)
 			return ret;
-		ret = snd_soc_dapm_add_routes(dapm, a2dp_abr_routes, ARRAY_SIZE(a2dp_abr_routes));
+		ret = snd_soc_dapm_add_routes(dapm, guacamole_hostless_routes,
+					      ARRAY_SIZE(guacamole_hostless_routes));
 		if (ret)
 			return ret;
 		if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC)) {
@@ -1809,7 +2007,8 @@ static int q6pcm_routing_probe(struct platform_device *pdev)
 
 	if (of_machine_is_compatible("oneplus,guacamole"))
 		return devm_snd_soc_register_component(dev, &msm_soc_routing_component,
-						      &q6routing_hostless_dai, 1);
+						      q6routing_hostless_dais,
+						      ARRAY_SIZE(q6routing_hostless_dais));
 	return devm_snd_soc_register_component(dev, &msm_soc_routing_component,
 					  NULL, 0);
 }

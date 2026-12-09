@@ -6,6 +6,7 @@
 
 #define Q6ROUTING_LEGACY_BACKENDS 13
 #define Q6ROUTING_BT_ABR_LINK "SLIMBUS_7 Hostless"
+#define Q6ROUTING_SLIM0_HL_LINK "SLIMBUS_0 Hostless"
 
 struct q6routing_app_config {
 	u32 app_type;

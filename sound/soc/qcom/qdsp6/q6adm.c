@@ -60,6 +60,7 @@ struct q6copp {
 	int rate;
 	int bit_width;
 	int channels;
+	int ec_ref_port;
 	u8 channel_map[PCM_MAX_NUM_CHANNEL];
 	struct q6adm_audproc_key cal_key;
 	u64 audproc_generation;
@@ -900,7 +901,8 @@ static struct q6copp *q6adm_find_matching_copp(struct q6adm *adm,
 					       int mode, int rate,
 					       int channel_mode, int bit_width,
 					       const u8 *channel_map,
-					       const struct q6adm_audproc_key *key)
+					       const struct q6adm_audproc_key *key,
+					       int ec_ref_port)
 {
 	struct q6copp *c;
 	struct q6copp *ret = NULL;
@@ -912,6 +914,7 @@ static struct q6copp *q6adm_find_matching_copp(struct q6adm *adm,
 		if ((port_id == c->afe_port) && (topology == c->topology) &&
 		    (mode == c->mode) && (rate == c->rate) &&
 		    (bit_width == c->bit_width) && (channel_mode == c->channels) &&
+		    (ec_ref_port == c->ec_ref_port) &&
 		    !memcmp(channel_map, c->channel_map, sizeof(c->channel_map)) &&
 		    (key->app_type == c->cal_key.app_type) &&
 		    (key->acdb_id == c->cal_key.acdb_id) &&
@@ -963,6 +966,13 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
 	}
 	open->mode_of_operation = path;
 	open->endpoint_id_1 = afe_port;
+	if (path != ADM_PATH_PLAYBACK && copp->ec_ref_port >= 0) {
+		int ec_port = q6afe_get_port_id(copp->ec_ref_port);
+
+		if (ec_port < 0)
+			return ec_port;
+		open->endpoint_id_2 = ec_port;
+	}
 	open->topology_id = topology;
 	open->dev_num_channel = channel_mode & 0x00FF;
 	open->bit_width = bit_width;
@@ -986,13 +996,14 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
  * @bit_width: audio sample bit width
  * @device_map: optional DSP channel mapping for the device
  * @key: exact Android calibration key or NULL for the caller's topology
+ * @ec_ref_port: optional EC reference AFE port index or negative if unused
  *
  * Return: Will be an negative on error or a valid copp pointer on success.
  */
 struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	       int channel_mode, int topology, int perf_mode,
 	       uint16_t bit_width, const u8 *device_map,
-	       const struct q6adm_audproc_key *key)
+	       const struct q6adm_audproc_key *key, int ec_ref_port)
 {
 	const struct q6adm_audproc_key default_key = {};
 	struct q6adm *adm = dev_get_drvdata(dev->parent);
@@ -1005,6 +1016,9 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 		dev_err(dev, "Invalid port_id %d\n", port_id);
 		return ERR_PTR(-EINVAL);
 	}
+	if (path == ADM_PATH_PLAYBACK || ec_ref_port < 0 ||
+	    ec_ref_port >= AFE_MAX_PORTS)
+		ec_ref_port = -1;
 	if (channel_mode < 1 || channel_mode > ARRAY_SIZE(channel_map))
 		return ERR_PTR(-EINVAL);
 	if (device_map && !memchr(device_map, 0, channel_mode)) {
@@ -1037,7 +1051,8 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	}
 
 	copp = q6adm_find_matching_copp(adm, port_id, topology, perf_mode,
-				      rate, channel_mode, bit_width, channel_map, key);
+				      rate, channel_mode, bit_width, channel_map,
+				      key, ec_ref_port);
 	if (copp) {
 		dev_err(dev, "Found Matching Copp 0x%x\n", copp->copp_idx);
 		return copp;
@@ -1055,6 +1070,7 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	copp->mode = perf_mode;
 	copp->rate = rate;
 	copp->channels = channel_mode;
+	copp->ec_ref_port = ec_ref_port;
 	memcpy(copp->channel_map, channel_map, sizeof(copp->channel_map));
 	copp->bit_width = bit_width;
 	copp->cal_key = *key;

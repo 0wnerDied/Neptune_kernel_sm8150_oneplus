@@ -174,12 +174,33 @@
 
 &pon {
 	qcom,s3-src = "kpdpwr-and-resin";
+	qcom,disable-key-s2-reset;
 };
 				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
 				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
 					  "chg-state-change", "usbin-src-change";
-	qcom,disable-key-s2-reset;
 
+&qseecom_mem {
+	compatible = "shared-dma-pool";
+	qcom,dma-device = <&audio_dma>;
+	pinctrl-0 = <&stm6620_ship_mode_default>;
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
+			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
+			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
+	interconnect-names = "gfx-mem", "cpu-cfg";
+&gpucc {
+	qcom,qmp = <&aoss_qmp>;
+&usb_1_hsphy {
+	qcom,hs-disconnect-bp = <2156>;
+	qcom,squelch-detector-bp = <0>;
+	qcom,hs-amplitude-bp = <650>;
+	qcom,pre-emphasis-duration-bp = <20000>;
+	qcom,pre-emphasis-amplitude-bp = <40000>;
+	qcom,hs-rise-fall-time-bp = <5430>;
+	qcom,hs-crossover-voltage-microvolt = <28000>;
+	qcom,hs-output-impedance-micro-ohms = <0>;
+	compatible = "oneplus,guacamole-qmp-usb3-dp-phy",
+		     "qcom,sm8150-qmp-usb3-dp-phy";
 	usb_vbus_cutoff: usb-vbus-cutoff-state {
 		pins = "gpio9";
 		function = "normal";
@@ -187,9 +208,41 @@
 		output-low;
 	};
 
-&qseecom_mem {
-	compatible = "shared-dma-pool";
-	qcom,dma-device = <&audio_dma>;
+};
+
+&slpi_smp2p {
+	wakeup-source;
+
+	slpi_sleepstate_out: sleepstate-out {
+		qcom,entry-name = "sleepstate";
+		#qcom,smem-state-cells = <1>;
+	};
+
+	slpi_sleepstate_in: sleepstate-in {
+		qcom,entry-name = "sleepstate_see";
+		interrupt-controller;
+		#address-cells = <0>;
+		#interrupt-cells = <2>;
+	};
+};
+
+};
+
+
+	debug_uart_active: debug-uart-active-state {
+		pins = "gpio85", "gpio86";
+		function = "qup12";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&uart2 {
+	pinctrl-0 = <&debug_uart_active>;
+	pinctrl-1 = <&debug_uart_idle>;
+	pinctrl-2 = <&debug_uart_idle>;
+	pinctrl-names = "default", "sleep", "init";
+	status = "okay";
 };
 
 &q6adm {
@@ -201,14 +254,6 @@
 };
 
 &q6core {
-	pinctrl-0 = <&stm6620_ship_mode_default>;
-
-	debug_uart_active: debug-uart-active-state {
-		pins = "gpio85", "gpio86";
-		function = "qup12";
-		drive-strength = <2>;
-		bias-disable;
-	};
 		};
 	};
 
@@ -232,48 +277,40 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
-};
-
-&uart2 {
-	pinctrl-0 = <&debug_uart_active>;
-	pinctrl-1 = <&debug_uart_idle>;
-	pinctrl-2 = <&debug_uart_idle>;
-	pinctrl-names = "default", "sleep", "init";
-	status = "okay";
-			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
-			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
-			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
-	interconnect-names = "gfx-mem", "cpu-cfg";
-};
-&usb_1_hsphy {
-	qcom,hs-disconnect-bp = <2156>;
-	qcom,squelch-detector-bp = <0>;
-	qcom,hs-amplitude-bp = <650>;
-	qcom,pre-emphasis-duration-bp = <20000>;
-	qcom,pre-emphasis-amplitude-bp = <40000>;
-	qcom,hs-rise-fall-time-bp = <5430>;
-	qcom,hs-crossover-voltage-microvolt = <28000>;
-	qcom,hs-output-impedance-micro-ohms = <0>;
-};
-
-	compatible = "oneplus,guacamole-qmp-usb3-dp-phy",
-		     "qcom,sm8150-qmp-usb3-dp-phy";
-
-&gpucc {
-	qcom,qmp = <&aoss_qmp>;
-};
-
-&slpi_smp2p {
-	wakeup-source;
-
-	slpi_sleepstate_out: sleepstate-out {
-		qcom,entry-name = "sleepstate";
-		#qcom,smem-state-cells = <1>;
+	dai@8 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
 	};
 
-	slpi_sleepstate_in: sleepstate-in {
-		qcom,entry-name = "sleepstate_see";
-		interrupt-controller;
-		#address-cells = <0>;
-		#interrupt-cells = <2>;
+};
+
+&q6routing {
+	#sound-dai-cells = <1>;
+			sound-dai = <&q6routing 0>;
+			sound-dai = <&q6routing 0>;
+	multimedia9-dai-link {
+		link-name = "MultiMedia9";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA9>;
+		};
 	};
+
+			sound-dai = <&q6routing 0>;
+			sound-dai = <&q6routing 0>;
+			sound-dai = <&q6routing 1>;
+		};
+	};
+
+	slim0-hostless-dai-link {
+		link-name = "SLIMBUS_0 Hostless";
+
+		cpu {
+			sound-dai = <&q6routing 2>;
+			sound-dai = <&q6routing 0>;
+			sound-dai = <&q6routing 0>;
+			sound-dai = <&q6routing 0>;
+			sound-dai = <&q6routing 0>;
+			sound-dai = <&q6routing 0>;
+			sound-dai = <&q6routing 0>;
+			sound-dai = <&q6routing 0>;
+			sound-dai = <&q6routing 0>;
