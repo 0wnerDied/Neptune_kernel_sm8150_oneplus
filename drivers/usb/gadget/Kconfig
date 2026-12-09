@@ -416,6 +416,17 @@ config USB_CONFIGFS_F_ACC
 	  Android userspace through /dev/usb_accessory. It also handles
 	  the initial protocol requests before userspace selects the function.
 
+config USB_CONFIGFS_F_AUDIO_SRC
+	bool "Android Audio Source function"
+	depends on USB_CONFIGFS
+	depends on SND
+	select USB_LIBCOMPOSITE
+	select SND_PCM
+	help
+	  Provide the Android Open Accessory v2 audio_source configfs
+	  function. Audio played to the created ALSA PCM device is
+	  streamed to the USB host over an isochronous UAC 1.0 endpoint.
+
 config USB_CONFIGFS_F_UAC1
 	bool "Audio Class 1.0"
 	depends on USB_CONFIGFS
