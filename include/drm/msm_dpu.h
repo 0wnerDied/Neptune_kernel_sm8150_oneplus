@@ -7,6 +7,22 @@
 #include <linux/types.h>
 
 struct drm_connector;
+struct drm_display_mode;
+
+enum msm_dpu_panel_power_state {
+	MSM_DPU_PANEL_OFF,
+	MSM_DPU_PANEL_DOZE_LP1,
+	MSM_DPU_PANEL_DOZE_LP2,
+	MSM_DPU_PANEL_ON,
+};
+
+struct msm_dpu_panel_ops {
+	bool (*can_seamless_switch)(void *data,
+				    const struct drm_display_mode *old_mode,
+				    const struct drm_display_mode *new_mode);
+	int (*seamless_switch)(void *data, const struct drm_display_mode *mode);
+	void (*lp_mode_changed)(void *data, enum msm_dpu_panel_power_state state);
+};
 
 enum msm_dpu_fingerprint_request {
 	MSM_DPU_FINGERPRINT_DIM,
@@ -53,6 +69,11 @@ int msm_dpu_register_dc_dimming_panel(struct drm_connector *connector,
 				      void *data);
 void msm_dpu_unregister_dc_dimming_panel(struct drm_connector *connector);
 int msm_dpu_update_dc_dimming(struct drm_connector *connector);
+int msm_dpu_register_panel_ops(struct drm_connector *connector,
+			       const struct msm_dpu_panel_ops *ops,
+			       void *data);
+void msm_dpu_unregister_panel_ops(struct drm_connector *connector);
+int msm_dpu_set_dither(struct drm_connector *connector, bool enable);
 #else
 static inline int
 msm_dpu_register_fingerprint_panel(struct drm_connector *connector,
@@ -84,6 +105,22 @@ static inline void
 msm_dpu_unregister_dc_dimming_panel(struct drm_connector *connector) {}
 
 static inline int msm_dpu_update_dc_dimming(struct drm_connector *connector)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+msm_dpu_register_panel_ops(struct drm_connector *connector,
+			   const struct msm_dpu_panel_ops *ops,
+			   void *data)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void
+msm_dpu_unregister_panel_ops(struct drm_connector *connector) {}
+
+static inline int msm_dpu_set_dither(struct drm_connector *connector, bool enable)
 {
 	return -EOPNOTSUPP;
 }

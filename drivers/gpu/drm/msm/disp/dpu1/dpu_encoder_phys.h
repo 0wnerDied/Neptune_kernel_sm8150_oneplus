@@ -308,6 +308,7 @@ int dpu_encoder_phys_cmd_arm_transfer(struct dpu_encoder_phys *phys_enc,
 				      struct dpu_cmd_transfer *transfer);
 int dpu_encoder_phys_cmd_wait_transfer(struct dpu_encoder_phys *phys_enc,
 				       struct dpu_cmd_transfer *transfer);
+void dpu_encoder_phys_cmd_update_tearcheck(struct dpu_encoder_phys *phys_enc);
 
 static inline enum dpu_3d_blend_mode dpu_encoder_helper_get_3d_blend_mode(
 		struct dpu_encoder_phys *phys_enc)

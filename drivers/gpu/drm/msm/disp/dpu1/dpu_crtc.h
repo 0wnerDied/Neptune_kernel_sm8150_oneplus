@@ -246,6 +246,7 @@ struct dpu_crtc_state {
 	enum dpu_stage dc_stage;
 	struct msm_dpu_dc_dimming dc_dimming;
 	int dc_result;
+	bool seamless_mode_switch;
 };
 
 #define to_dpu_crtc_state(x) \

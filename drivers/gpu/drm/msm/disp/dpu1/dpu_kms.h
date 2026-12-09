@@ -58,6 +58,7 @@ extern bool dpu_use_virtual_planes;
 
 struct msm_dpu_fingerprint_panel_ops;
 struct msm_dpu_dc_dimming_ops;
+struct msm_dpu_panel_ops;
 
 struct dpu_kms {
 	struct msm_kms base;
@@ -77,6 +78,11 @@ struct dpu_kms {
 	struct drm_connector *dc_connector;
 	const struct msm_dpu_dc_dimming_ops *dc_ops;
 	void *dc_data;
+
+	struct drm_connector *panel_connector;
+	const struct msm_dpu_panel_ops *panel_ops;
+	void *panel_data;
+	bool dither_enabled;
 
 	/* io/register spaces: */
 	void __iomem *mmio, *vbif;

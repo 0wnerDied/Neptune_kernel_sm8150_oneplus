@@ -1440,6 +1440,44 @@ void msm_dpu_unregister_dc_dimming_panel(struct drm_connector *connector)
 }
 EXPORT_SYMBOL_GPL(msm_dpu_unregister_dc_dimming_panel);
 
+int msm_dpu_register_panel_ops(struct drm_connector *connector,
+			       const struct msm_dpu_panel_ops *ops,
+			       void *data)
+{
+	struct dpu_kms *kms = dpu_kms_guacamole_connector(connector);
+
+	if (!kms)
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	if (kms->panel_connector)
+		return -EBUSY;
+
+	kms->panel_connector = connector;
+	kms->panel_ops = ops;
+	kms->panel_data = data;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_register_panel_ops);
+
+void msm_dpu_unregister_panel_ops(struct drm_connector *connector)
+{
+	struct dpu_kms *kms = dpu_kms_guacamole_connector(connector);
+
+	if (!kms)
+		return;
+
+	guard(mutex)(&kms->fingerprint_lock);
+	if (kms->panel_connector != connector)
+		return;
+
+	kms->panel_connector = NULL;
+	kms->panel_ops = NULL;
+	kms->panel_data = NULL;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_unregister_panel_ops);
+
 static int dpu_kms_init(struct drm_device *ddev)
 {
 	struct msm_drm_private *priv = ddev->dev_private;
@@ -1577,6 +1615,25 @@ static int dpu_init_protected_scanout(struct dpu_kms *dpu_kms)
 	return 0;
 }
 
+static void dpu_remove_mdss_compat_link(void *data)
+{
+	struct kobject *soc_kobj = data;
+
+	sysfs_remove_link(soc_kobj, "ae00000.qcom,mdss_mdp");
+}
+
+static void dpu_create_mdss_compat_link(struct device *dev)
+{
+	struct device *mdss = dev->parent;
+	struct device *soc = mdss ? mdss->parent : NULL;
+
+	if (!soc || !of_machine_is_compatible("oneplus,guacamole"))
+		return;
+
+	if (!sysfs_create_link(&soc->kobj, &mdss->kobj, "ae00000.qcom,mdss_mdp"))
+		devm_add_action_or_reset(dev, dpu_remove_mdss_compat_link, &soc->kobj);
+}
+
 static int dpu_dev_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1592,6 +1649,7 @@ static int dpu_dev_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	dpu_kms->pdev = pdev;
+	dpu_create_mdss_compat_link(dev);
 
 	ret = dpu_init_protected_scanout(dpu_kms);
 	if (ret)
