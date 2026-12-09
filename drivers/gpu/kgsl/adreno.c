@@ -1439,6 +1439,12 @@ static int register_l3_voter(struct kgsl_device *device)
 
 	ret = qcom_dcvs_register_voter(KGSL_L3_DEVICE, DCVS_L3, DCVS_SLOW_PATH);
 	if (ret) {
+		if (IS_ENABLED(CONFIG_QCOM_KGSL_UPSTREAM) &&
+		    (ret == -ENODEV || ret == -EOPNOTSUPP)) {
+			device->l3_vote = false;
+			ret = 0;
+			goto done;
+		}
 		dev_err_once(&device->pdev->dev,
 			"Unable to register l3 dcvs voter: %d\n", ret);
 		goto done;
