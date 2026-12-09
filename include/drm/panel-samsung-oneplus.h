@@ -10,6 +10,8 @@ unsigned int oneplus_panel_get_refresh_rate(void);
 enum msm_dpu_panel_power_state samsung_oneplus_panel_get_power_state(void);
 int samsung_oneplus_panel_register_notifier(struct notifier_block *nb);
 int samsung_oneplus_panel_unregister_notifier(struct notifier_block *nb);
+int samsung_oneplus_panel_register_vrefresh_notifier(struct notifier_block *nb);
+int samsung_oneplus_panel_unregister_vrefresh_notifier(struct notifier_block *nb);
 #else
 static inline unsigned int oneplus_panel_get_refresh_rate(void)
 {
@@ -30,6 +32,18 @@ samsung_oneplus_panel_register_notifier(struct notifier_block *nb)
 
 static inline int
 samsung_oneplus_panel_unregister_notifier(struct notifier_block *nb)
+{
+	return 0;
+}
+
+static inline int
+samsung_oneplus_panel_register_vrefresh_notifier(struct notifier_block *nb)
+{
+	return 0;
+}
+
+static inline int
+samsung_oneplus_panel_unregister_vrefresh_notifier(struct notifier_block *nb)
 {
 	return 0;
 }

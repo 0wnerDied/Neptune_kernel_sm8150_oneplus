@@ -157,6 +157,11 @@ struct msm_dsi_host {
 	/* DSI 6G TX buffer*/
 	struct drm_gem_object *tx_gem_obj;
 	struct drm_gpuvm *vm;
+	void *tx_buf_vaddr;
+	uint64_t tx_buf_iova;
+	int tx_batch_offset;
+	int tx_batch_last_off;
+	u16 tx_batch_flags;
 
 	/* DSI v2 TX buffer */
 	void *tx_buf;
@@ -1306,6 +1311,10 @@ int dsi_tx_buf_alloc_6g(struct msm_dsi_host *msm_host, int size)
 
 	msm_gem_object_set_name(msm_host->tx_gem_obj, "tx_gem");
 
+	msm_host->tx_buf_vaddr = data;
+	msm_host->tx_buf_iova = iova;
+	msm_host->tx_batch_offset = 0;
+	msm_host->tx_batch_last_off = 0;
 	msm_host->tx_size = msm_host->tx_gem_obj->size;
 
 	return 0;
@@ -1343,6 +1352,10 @@ void msm_dsi_tx_buf_free(struct mipi_dsi_host *host)
 		msm_gem_kernel_put(msm_host->tx_gem_obj, msm_host->vm);
 		drm_gpuvm_put(msm_host->vm);
 		msm_host->tx_gem_obj = NULL;
+		msm_host->tx_buf_vaddr = NULL;
+		msm_host->tx_buf_iova = 0;
+		msm_host->tx_batch_offset = 0;
+		msm_host->tx_batch_last_off = 0;
 		msm_host->vm = NULL;
 	}
 
@@ -1353,7 +1366,7 @@ void msm_dsi_tx_buf_free(struct mipi_dsi_host *host)
 
 void *dsi_tx_buf_get_6g(struct msm_dsi_host *msm_host)
 {
-	return msm_gem_get_vaddr(msm_host->tx_gem_obj);
+	return msm_host->tx_buf_vaddr ?: ERR_PTR(-EINVAL);
 }
 
 void *dsi_tx_buf_get_v2(struct msm_dsi_host *msm_host)
@@ -1363,7 +1376,30 @@ void *dsi_tx_buf_get_v2(struct msm_dsi_host *msm_host)
 
 void dsi_tx_buf_put_6g(struct msm_dsi_host *msm_host)
 {
-	msm_gem_put_vaddr(msm_host->tx_gem_obj);
+}
+
+static int dsi_cmd_dma_encode(u8 *data, const struct mipi_dsi_packet *packet,
+			      const struct mipi_dsi_msg *msg, int len, bool last)
+{
+	/* MSM specific command format in memory */
+	data[0] = packet->header[1];
+	data[1] = packet->header[2];
+	data[2] = packet->header[0];
+	data[3] = last ? BIT(7) : 0; /* Last packet */
+	if (mipi_dsi_packet_format_is_long(msg->type))
+		data[3] |= BIT(6);
+	if (msg->rx_buf && msg->rx_len)
+		data[3] |= BIT(5);
+
+	/* Long packet */
+	if (packet->payload && packet->payload_length)
+		memcpy(data + 4, packet->payload, packet->payload_length);
+
+	/* Append 0xff to the end */
+	if (packet->size < len)
+		memset(data + packet->size, 0xff, len - packet->size);
+
+	return len;
 }
 
 /*
@@ -1397,23 +1433,8 @@ static int dsi_cmd_dma_add(struct msm_dsi_host *msm_host,
 		return ret;
 	}
 
-	/* MSM specific command format in memory */
-	data[0] = packet.header[1];
-	data[1] = packet.header[2];
-	data[2] = packet.header[0];
-	data[3] = BIT(7); /* Last packet */
-	if (mipi_dsi_packet_format_is_long(msg->type))
-		data[3] |= BIT(6);
-	if (msg->rx_buf && msg->rx_len)
-		data[3] |= BIT(5);
-
-	/* Long packet */
-	if (packet.payload && packet.payload_length)
-		memcpy(data + 4, packet.payload, packet.payload_length);
-
-	/* Append 0xff to the end */
-	if (packet.size < len)
-		memset(data + packet.size, 0xff, len - packet.size);
+	dsi_cmd_dma_encode(data, &packet, msg, len, true);
+	wmb();
 
 	if (cfg_hnd->ops->tx_buf_put)
 		cfg_hnd->ops->tx_buf_put(msm_host);
@@ -1467,14 +1488,11 @@ static int dsi_long_read_resp(u8 *buf, const struct mipi_dsi_msg *msg)
 
 int dsi_dma_base_get_6g(struct msm_dsi_host *msm_host, uint64_t *dma_base)
 {
-	struct drm_device *dev = msm_host->dev;
-	struct msm_drm_private *priv = dev->dev_private;
-
-	if (!dma_base)
+	if (!dma_base || !msm_host->tx_gem_obj)
 		return -EINVAL;
 
-	return msm_gem_get_and_pin_iova(msm_host->tx_gem_obj,
-				priv->kms->vm, dma_base);
+	*dma_base = msm_host->tx_buf_iova;
+	return 0;
 }
 
 int dsi_dma_base_get_v2(struct msm_dsi_host *msm_host, uint64_t *dma_base)
@@ -1828,17 +1846,133 @@ void msm_dsi_set_cmd_sync(struct msm_dsi *msm_dsi, struct msm_dsi_cmd_sync *sync
 	mutex_unlock(&msm_host->cmd_mutex);
 }
 
+static int dsi_host_flush_batch_locked(struct msm_dsi_host *msm_host)
+{
+	struct msm_dsi_cmd_sync *sync = msm_host->cmd_sync;
+	struct mipi_dsi_msg flush_msg = {
+		.flags = msm_host->tx_batch_flags,
+	};
+	int total_len = msm_host->tx_batch_offset;
+	u8 *buf = msm_host->tx_buf_vaddr;
+	int ret;
+
+	buf[msm_host->tx_batch_last_off + 3] |= BIT(7);
+	wmb();
+
+	msm_host->tx_batch_offset = 0;
+	msm_host->tx_batch_last_off = 0;
+
+	if (sync) {
+		mutex_lock(&sync->lock);
+		ret = sync->wait_for_idle(sync);
+		if (ret)
+			goto unlock_sync;
+	}
+
+	ret = msm_dsi_host_xfer_prepare(&msm_host->base, &flush_msg);
+	if (ret) {
+		pr_err("%s: failed to prepare host, %d\n", __func__, ret);
+		goto unlock_sync;
+	}
+
+	ret = dsi_cmd_dma_tx(msm_host, total_len);
+	msm_dsi_host_xfer_restore(&msm_host->base, &flush_msg);
+	if (ret >= 0 && ret < total_len)
+		ret = -EIO;
+
+unlock_sync:
+	if (sync)
+		mutex_unlock(&sync->lock);
+	return ret;
+}
+
+#define DSI_EMBEDDED_MODE_DMA_MAX_SIZE	256
+
 static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	struct msm_dsi *msm_dsi = platform_get_drvdata(msm_host->pdev);
 	struct msm_dsi_cmd_sync *sync;
+	bool is_read, can_batch, want_more;
+	int batch_max;
+	u16 lpm_flag;
 	int ret;
 
 	if (!msg || !msm_host->power_on)
 		return -EINVAL;
 
 	mutex_lock(&msm_host->cmd_mutex);
+	is_read = (msg->rx_buf && msg->rx_len);
+	lpm_flag = msg->flags & MIPI_DSI_MSG_USE_LPM;
+	can_batch = msm_host->cfg_hnd->major == MSM_DSI_VER_MAJOR_6G &&
+		    msm_host->tx_buf_vaddr != NULL &&
+		    !(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) &&
+		    !msm_dsi_is_bonded_dsi(msm_dsi) &&
+		    !lpm_flag;
+	want_more = can_batch && !is_read && msg->tx_buf && msg->tx_len &&
+		    (msg->flags & MIPI_DSI_MSG_BATCH_MORE);
+	batch_max = min_t(int, msm_host->tx_size,
+			  DSI_EMBEDDED_MODE_DMA_MAX_SIZE);
+
+	if (can_batch && !is_read && msg->tx_buf && msg->tx_len &&
+	    (want_more || msm_host->tx_batch_offset > 0)) {
+		struct mipi_dsi_packet packet;
+		int len;
+
+		ret = mipi_dsi_create_packet(&packet, msg);
+		if (ret) {
+			pr_err("%s: create packet failed, %d\n", __func__, ret);
+			msm_host->tx_batch_offset = 0;
+			msm_host->tx_batch_last_off = 0;
+			goto unlock_cmd;
+		}
+		len = (packet.size + 3) & (~0x3);
+		if (len > batch_max) {
+			if (msm_host->tx_batch_offset > 0) {
+				ret = dsi_host_flush_batch_locked(msm_host);
+				if (ret < 0)
+					goto unlock_cmd;
+			}
+			goto single_xfer;
+		}
+
+		if (msm_host->tx_batch_offset > 0 &&
+		    (lpm_flag != msm_host->tx_batch_flags ||
+		     msm_host->tx_batch_offset + len > batch_max)) {
+			ret = dsi_host_flush_batch_locked(msm_host);
+			if (ret < 0)
+				goto unlock_cmd;
+		}
+
+		if (msm_host->tx_batch_offset == 0)
+			msm_host->tx_batch_flags = lpm_flag;
+
+		dsi_cmd_dma_encode((u8 *)msm_host->tx_buf_vaddr +
+				   msm_host->tx_batch_offset,
+				   &packet, msg, len, !want_more);
+		msm_host->tx_batch_last_off = msm_host->tx_batch_offset;
+		msm_host->tx_batch_offset += len;
+
+		if (want_more) {
+			ret = len;
+			goto unlock_cmd;
+		}
+
+		ret = dsi_host_flush_batch_locked(msm_host);
+		if (ret >= 0)
+			ret = len;
+		goto unlock_cmd;
+	}
+
+	if (msm_host->tx_batch_offset > 0) {
+		ret = dsi_host_flush_batch_locked(msm_host);
+		if (ret < 0)
+			goto unlock_cmd;
+	}
+
+single_xfer:
+
 	sync = msm_host->cmd_sync;
 	if (sync) {
 		mutex_lock(&sync->lock);
@@ -1852,6 +1986,7 @@ static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
 unlock_sync:
 	if (sync)
 		mutex_unlock(&sync->lock);
+unlock_cmd:
 	mutex_unlock(&msm_host->cmd_mutex);
 
 	return ret;
@@ -2262,7 +2397,8 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 	 * mdp clock need to be enabled to receive dsi interrupt
 	 */
 	pm_runtime_get_sync(&msm_host->pdev->dev);
-	cfg_hnd->ops->link_clk_set_rate(msm_host);
+	if (!msm_host->power_on)
+		cfg_hnd->ops->link_clk_set_rate(msm_host);
 	cfg_hnd->ops->link_clk_enable(msm_host);
 
 	/* TODO: vote for bus bandwidth */
@@ -2483,9 +2619,9 @@ void msm_dsi_host_reset_phy(struct mipi_dsi_host *host)
 	dsi_write(msm_host, REG_DSI_PHY_RESET, DSI_PHY_RESET_RESET);
 	/* Make sure fully reset */
 	wmb();
-	udelay(1000);
+	usleep_range(1000, 1100);
 	dsi_write(msm_host, REG_DSI_PHY_RESET, 0);
-	udelay(100);
+	usleep_range(100, 120);
 }
 
 int msm_dsi_host_get_phy_clk_req(struct mipi_dsi_host *host,
@@ -2667,6 +2803,11 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 	DBG("-");
 
 	msm_host->power_on = false;
+
+	mutex_lock(&msm_host->cmd_mutex);
+	msm_host->tx_batch_offset = 0;
+	msm_host->tx_batch_last_off = 0;
+	mutex_unlock(&msm_host->cmd_mutex);
 
 unlock_ret:
 	mutex_unlock(&msm_host->dev_mutex);

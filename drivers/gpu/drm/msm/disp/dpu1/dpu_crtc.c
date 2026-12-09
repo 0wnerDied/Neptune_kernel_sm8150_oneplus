@@ -929,7 +929,7 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct dpu_crtc_mixer *mixer = cstate->mixers;
-	struct dpu_hw_gc_lut *gc_lut;
+	struct dpu_hw_gc_lut *gc_lut = NULL;
 	struct dpu_hw_ctl *ctl;
 	struct dpu_hw_dspp *dspp;
 	bool cp_changed = state->color_mgmt_changed ||
@@ -945,6 +945,12 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 	if (!cp_changed)
 		return;
 
+	if (state->gamma_lut) {
+		gc_lut = &dpu_crtc->gc_lut;
+		memset(gc_lut, 0, sizeof(*gc_lut));
+		_dpu_crtc_get_gc_lut(state, gc_lut);
+	}
+
 	for (i = 0; i < cstate->num_mixers; i++) {
 		ctl = mixer[i].lm_ctl;
 		dspp = mixer[i].hw_dspp;
@@ -953,22 +959,26 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 			continue;
 
 		if (dspp->ops.setup_gc) {
-			if (!state->gamma_lut) {
-				dspp->ops.setup_gc(dspp, NULL);
-			} else {
-				gc_lut = kzalloc_obj(*gc_lut);
-				if (!gc_lut)
-					continue;
-				_dpu_crtc_get_gc_lut(state, gc_lut);
-				dspp->ops.setup_gc(dspp, gc_lut);
-				kfree(gc_lut);
-			}
+			dspp->ops.setup_gc(dspp, gc_lut);
 
 			/* stage config flush mask */
 			ctl->ops.update_pending_flush_dspp(ctl,
 				mixer[i].hw_dspp->idx, DPU_DSPP_GC);
 		}
 	}
+}
+
+static void dpu_crtc_sync_fingerprint_active(struct dpu_kms *kms,
+					     const struct dpu_crtc_state *cstate)
+{
+	bool dim = cstate->fingerprint_request == DPU_FINGERPRINT_DIM_NORMAL ||
+		   cstate->fingerprint_request == DPU_FINGERPRINT_DIM_DOZE;
+
+	WRITE_ONCE(kms->fingerprint_dim_active, dim);
+	WRITE_ONCE(kms->fingerprint_doze_active,
+		   cstate->fingerprint_request == DPU_FINGERPRINT_DIM_DOZE);
+	WRITE_ONCE(kms->fingerprint_press_active,
+		   cstate->fingerprint_press_requested);
 }
 
 static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
@@ -1000,6 +1010,14 @@ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 	 */
 	if (unlikely(!cstate->num_mixers))
 		return;
+
+	if (kms->plane_cust) {
+		struct drm_connector *fp_conn = READ_ONCE(kms->fingerprint_connector);
+
+		if (fp_conn &&
+		    (crtc->state->connector_mask & drm_connector_mask(fp_conn)))
+			dpu_crtc_sync_fingerprint_active(kms, cstate);
+	}
 
 	if (cstate->fingerprint_dim_stage != DPU_STAGE_BASE)
 		_dpu_crtc_blend_setup(crtc, cstate->fingerprint_dim_stage,
@@ -1102,7 +1120,10 @@ static void dpu_crtc_destroy_state(struct drm_crtc *crtc,
 
 	__drm_atomic_helper_crtc_destroy_state(state);
 
-	kfree(cstate);
+	if (dpu_crtc_state_cache)
+		kmem_cache_free(dpu_crtc_state_cache, cstate);
+	else
+		kfree(cstate);
 }
 
 static int _dpu_crtc_wait_for_frame_done(struct drm_crtc *crtc)
@@ -1451,7 +1472,12 @@ end:
 
 static void dpu_crtc_reset(struct drm_crtc *crtc)
 {
-	struct dpu_crtc_state *cstate = kzalloc_obj(*cstate);
+	struct dpu_crtc_state *cstate;
+
+	if (dpu_crtc_state_cache)
+		cstate = kmem_cache_zalloc(dpu_crtc_state_cache, GFP_KERNEL);
+	else
+		cstate = kzalloc_obj(*cstate);
 
 	if (crtc->state)
 		dpu_crtc_destroy_state(crtc, crtc->state);
@@ -1470,7 +1496,13 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 {
 	struct dpu_crtc_state *cstate, *old_cstate = to_dpu_crtc_state(crtc->state);
 
-	cstate = kmemdup(old_cstate, sizeof(*old_cstate), GFP_KERNEL);
+	if (dpu_crtc_state_cache) {
+		cstate = kmem_cache_alloc(dpu_crtc_state_cache, GFP_KERNEL);
+		if (cstate)
+			memcpy(cstate, old_cstate, sizeof(*old_cstate));
+	} else {
+		cstate = kmemdup(old_cstate, sizeof(*old_cstate), GFP_KERNEL);
+	}
 	if (!cstate) {
 		DPU_ERROR("failed to allocate state\n");
 		return NULL;
@@ -1512,6 +1544,14 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	DRM_DEBUG_KMS("crtc%d\n", crtc->base.id);
 
 	if (kms->plane_cust) {
+		struct drm_connector *fp_conn = READ_ONCE(kms->fingerprint_connector);
+
+		if (fp_conn &&
+		    (old_crtc_state->connector_mask & drm_connector_mask(fp_conn))) {
+			WRITE_ONCE(kms->fingerprint_dim_active, false);
+			WRITE_ONCE(kms->fingerprint_doze_active, false);
+			WRITE_ONCE(kms->fingerprint_press_active, false);
+		}
 		scoped_guard(mutex, &kms->fingerprint_lock)
 			dpu_crtc_fingerprint_hbm_off(kms, crtc, MSM_DPU_FINGERPRINT_NORMAL, false);
 	}
@@ -1657,7 +1697,8 @@ static int dpu_crtc_assign_planes(struct drm_crtc *crtc, struct drm_crtc_state *
 	int total_planes = crtc->dev->mode_config.num_total_plane;
 	struct drm_atomic_commit *state = crtc_state->state;
 	struct dpu_global_state *global_state;
-	struct drm_plane_state **states;
+	struct drm_plane_state *stack_states[MAX_PLANES] = {};
+	struct drm_plane_state **states = stack_states;
 	struct drm_plane *plane;
 	int ret;
 
@@ -1668,9 +1709,11 @@ static int dpu_crtc_assign_planes(struct drm_crtc *crtc, struct drm_crtc_state *
 	if (!crtc_state->enable)
 		return 0;
 
-	states = kzalloc_objs(*states, total_planes);
-	if (!states)
-		return -ENOMEM;
+	if (total_planes > ARRAY_SIZE(stack_states)) {
+		states = kzalloc_objs(*states, total_planes);
+		if (!states)
+			return -ENOMEM;
+	}
 
 	drm_atomic_crtc_state_for_each_plane(plane, crtc_state) {
 		struct drm_plane_state *plane_state =
@@ -1687,7 +1730,8 @@ static int dpu_crtc_assign_planes(struct drm_crtc *crtc, struct drm_crtc_state *
 	ret = dpu_assign_plane_resources(global_state, state, crtc, states, total_planes);
 
 done:
-	kfree(states);
+	if (states != stack_states)
+		kfree(states);
 	return ret;
 }
 
@@ -2451,6 +2495,25 @@ int msm_dpu_set_fingerprint_request(struct drm_connector *connector,
 	if (connector->connector_type != DRM_MODE_CONNECTOR_DSI)
 		return -EOPNOTSUPP;
 
+	kms = dpu_kms_guacamole_connector(connector);
+	if (kms && READ_ONCE(kms->fingerprint_connector) == connector) {
+		bool *slot = NULL;
+
+		switch (request) {
+		case MSM_DPU_FINGERPRINT_DIM:
+			if (!enable && !READ_ONCE(kms->fingerprint_press_active))
+				slot = &kms->fingerprint_dim_active;
+			break;
+		case MSM_DPU_FINGERPRINT_PRESS:
+			slot = &kms->fingerprint_press_active;
+			break;
+		default:
+			break;
+		}
+		if (slot && READ_ONCE(*slot) == enable)
+			return 0;
+	}
+
 	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, DRM_MODESET_ACQUIRE_INTERRUPTIBLE, ret);
 	crtc = connector->state ? connector->state->crtc : NULL;
 	if (!crtc || !crtc->state->active) {
@@ -2514,6 +2577,7 @@ int msm_dpu_set_fingerprint_request(struct drm_connector *connector,
 	if (!ret)
 		ret = drm_atomic_commit(state);
 	if (!ret) {
+		dpu_crtc_sync_fingerprint_active(kms, cstate);
 		ret = READ_ONCE(cstate->fingerprint_result);
 		if (!ret && enable &&
 		    (request == MSM_DPU_FINGERPRINT_DIM ||

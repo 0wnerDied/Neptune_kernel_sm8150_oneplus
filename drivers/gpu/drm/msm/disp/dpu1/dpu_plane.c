@@ -1642,8 +1642,13 @@ static void dpu_plane_atomic_update(struct drm_plane *plane,
 static void dpu_plane_destroy_state(struct drm_plane *plane,
 		struct drm_plane_state *state)
 {
+	struct dpu_plane_state *pstate = to_dpu_plane_state(state);
+
 	__drm_atomic_helper_plane_destroy_state(state);
-	kfree(to_dpu_plane_state(state));
+	if (dpu_plane_state_cache)
+		kmem_cache_free(dpu_plane_state_cache, pstate);
+	else
+		kfree(pstate);
 }
 
 static struct drm_plane_state *
@@ -1663,7 +1668,13 @@ dpu_plane_duplicate_state(struct drm_plane *plane)
 
 	old_state = to_dpu_plane_state(plane->state);
 	pdpu = to_dpu_plane(plane);
-	pstate = kmemdup(old_state, sizeof(*old_state), GFP_KERNEL);
+	if (dpu_plane_state_cache) {
+		pstate = kmem_cache_alloc(dpu_plane_state_cache, GFP_KERNEL);
+		if (pstate)
+			memcpy(pstate, old_state, sizeof(*old_state));
+	} else {
+		pstate = kmemdup(old_state, sizeof(*old_state), GFP_KERNEL);
+	}
 	if (!pstate) {
 		DPU_ERROR_PLANE(pdpu, "failed to allocate state\n");
 		return NULL;
@@ -1754,7 +1765,10 @@ static void dpu_plane_reset(struct drm_plane *plane)
 		plane->state = NULL;
 	}
 
-	pstate = kzalloc_obj(*pstate);
+	if (dpu_plane_state_cache)
+		pstate = kmem_cache_zalloc(dpu_plane_state_cache, GFP_KERNEL);
+	else
+		pstate = kzalloc_obj(*pstate);
 	if (!pstate) {
 		DPU_ERROR_PLANE(pdpu, "failed to allocate state\n");
 		return;
