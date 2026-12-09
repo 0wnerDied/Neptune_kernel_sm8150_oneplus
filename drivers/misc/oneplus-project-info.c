@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * OnePlus 7 Pro (guacamole) project_info and devinfo compatibility driver.
+ */
+#define pr_fmt(fmt) "oneplus-project-info: " fmt
+
+#include <linux/array_size.h>
+#include <linux/cleanup.h>
+#include <linux/ctype.h>
+#include <linux/err.h>
+#include <linux/init.h>
+#include <linux/io.h>
+#include <linux/kobject.h>
+#include <linux/kstrtox.h>
+#include <linux/math.h>
+#include <linux/minmax.h>
+#include <linux/mm.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/oneplus/boot_mode.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/sizes.h>
+#include <linux/soc/qcom/smem.h>
+#include <linux/stddef.h>
+#include <linux/string.h>
+#include <linux/sysfs.h>
+#include <linux/types.h>
+#include <linux/uaccess.h>
+
+#define SMEM_PROJECT_INFO		136
+#define SECURE_BOOT1_PHYS		0x0078607c
+
+#define DEFAULT_PROJECT_NAME		"18821"
+#define DEFAULT_PRJ_VERSION		2
+#define DEFAULT_HW_VERSION		22
+#define DEFAULT_RF_V1			1
+#define DEFAULT_PLATFORM_ID		339
+#define DEFAULT_DDR_MANUFACTURE_ID	1
+#define DEFAULT_DDR_ROW			16
+#define DEFAULT_DDR_COLUMN		10
+
+struct smem_project_info {
+	char project_name[8];
+	char project_codename[20];
+	char reservename[12];
+	u32 prj_version;
+	u32 hw_version;
+	u32 rf_v1;
+	u32 rf_v2;
+	u32 rf_v3;
+	u32 uart_boot_mode;
+	u32 platform_id;
+	u32 ddr_manufacture_info;
+	u32 ddr_row;
+	u32 ddr_column;
+	u32 ddr_fw_version;
+	u32 ddr_reserve_info;
+	u32 ddr_type;
+	u32 reserve02;
+	u32 reserve03;
+	u32 reserve04;
+	u32 reserve05;
+	u32 a_board_version;
+	u32 feature_id;
+	u32 ftm_uart_boot_mode;
+	u32 operator;
+	u32 modem;
+};
+
+struct project_info_name_entry {
+	u32 id;
+	const char *name;
+};
+
+struct project_info_state {
+	struct mutex lock;
+	struct smem_project_info smem;
+	char project_name[16];
+	char serialno[32];
+	u32 secboot_status;
+	bool smem_loaded;
+	struct kobject *root_kobj;
+	struct kobject *comp_kobj;
+	struct proc_dir_entry *devinfo_dir;
+	struct proc_dir_entry *rf_cable_entry;
+};
+
+static const struct project_info_name_entry ddr_vendors[] = {
+	{ 1, "Samsung" },
+	{ 2, "Qimonda" },
+	{ 3, "Elpida" },
+	{ 4, "Etron" },
+	{ 5, "Nanya" },
+	{ 6, "Hynix" },
+	{ 7, "Mosel" },
+	{ 8, "Winbond" },
+	{ 9, "Esmt" },
+	{ 255, "Micron" },
+};
+
+static const struct project_info_name_entry cpu_names[] = {
+	{ 321, "SDM845" },
+	{ 339, "SM8150" },
+	{ 361, "SM8150P_SDX55M" },
+};
+
+static struct project_info_state pinfo = {
+	.lock = __MUTEX_INITIALIZER(pinfo.lock),
+};
+
+static void __init project_info_init_defaults(struct project_info_state *st)
+{
+	st->smem.prj_version = DEFAULT_PRJ_VERSION;
+	st->smem.hw_version = DEFAULT_HW_VERSION;
+	st->smem.rf_v1 = DEFAULT_RF_V1;
+	st->smem.platform_id = DEFAULT_PLATFORM_ID;
+	st->smem.ddr_manufacture_info = DEFAULT_DDR_MANUFACTURE_ID;
+	st->smem.ddr_row = DEFAULT_DDR_ROW;
+	st->smem.ddr_column = DEFAULT_DDR_COLUMN;
+	strscpy(st->project_name, DEFAULT_PROJECT_NAME, sizeof(st->project_name));
+	strscpy(st->serialno, "0x0", sizeof(st->serialno));
+}
+
+static const char *lookup_name(const struct project_info_name_entry *table,
+			       size_t count, u32 id)
+{
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		if (table[i].id == id)
+			return table[i].name;
+	}
+
+	return "Unknown";
+}
+
+static bool cmdline_get_param(const char *key, char *out, size_t out_len)
+{
+	const char *p = saved_command_line;
+	size_t key_len = strlen(key);
+	size_t val_len;
+
+	if (!p || !out_len)
+		return false;
+
+	while (*p) {
+		while (*p && isspace(*p))
+			p++;
+		if (!*p)
+			break;
+
+		if (!strncmp(p, key, key_len)) {
+			p += key_len;
+			val_len = 0;
+			while (p[val_len] && !isspace(p[val_len]))
+				val_len++;
+			if (!val_len)
+				return false;
+			val_len = min(val_len, out_len - 1);
+			memcpy(out, p, val_len);
+			out[val_len] = '\0';
+			return true;
+		}
+
+		while (*p && !isspace(*p))
+			p++;
+	}
+
+	return false;
+}
+
+static void project_info_parse_cmdline(struct project_info_state *st)
+{
+	char val[32];
+	u32 num;
+
+#if IS_ENABLED(CONFIG_ONEPLUS_BOOT_MODE)
+	int project = get_oem_project();
+
+	if (project > 0)
+		snprintf(st->project_name, sizeof(st->project_name), "%d", project);
+#endif
+
+	if (cmdline_get_param("androidboot.project_name=", val, sizeof(val)))
+		strscpy(st->project_name, val, sizeof(st->project_name));
+
+	if (cmdline_get_param("androidboot.hw_version=", val, sizeof(val)) &&
+	    !kstrtou32(val, 0, &num))
+		st->smem.hw_version = num;
+
+	if (cmdline_get_param("androidboot.rf_version=", val, sizeof(val)) &&
+	    !kstrtou32(val, 0, &num))
+		st->smem.rf_v1 = num;
+
+	if (cmdline_get_param("androidboot.serialno=", val, sizeof(val)))
+		strscpy(st->serialno, val, sizeof(st->serialno));
+
+	if (cmdline_get_param("androidboot.secboot=", val, sizeof(val))) {
+		if (!strcmp(val, "enabled") || !strcmp(val, "1"))
+			st->secboot_status = 1;
+	}
+}
+
+static void project_info_load_smem_locked(struct project_info_state *st)
+{
+#if IS_ENABLED(CONFIG_QCOM_SMEM)
+	const struct smem_project_info *raw;
+	size_t size = 0;
+	size_t name_len;
+
+	if (st->smem_loaded || !qcom_smem_is_available())
+		return;
+
+	raw = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_PROJECT_INFO, &size);
+	if (IS_ERR_OR_NULL(raw) ||
+	    size < offsetofend(struct smem_project_info, platform_id))
+		return;
+
+	memcpy(&st->smem, raw, min(size, sizeof(st->smem)));
+	if (st->smem.project_name[0]) {
+		name_len = strnlen(st->smem.project_name,
+				   sizeof(st->smem.project_name));
+		name_len = min(name_len, sizeof(st->project_name) - 1);
+		memcpy(st->project_name, st->smem.project_name, name_len);
+		st->project_name[name_len] = '\0';
+	}
+	st->smem_loaded = true;
+#endif
+}
+
+static u32 project_info_read_secboot_locked(const struct project_info_state *st)
+{
+	if (st->smem_loaded && of_machine_is_compatible("qcom,sm8150")) {
+		void __iomem *base = ioremap(SECURE_BOOT1_PHYS, 1);
+
+		if (base) {
+			u32 val = readb(base);
+
+			iounmap(base);
+			return val;
+		}
+	}
+
+	return st->secboot_status;
+}
+
+static unsigned long project_info_ddr_size_gb(void)
+{
+	unsigned long kib = totalram_pages() << (PAGE_SHIFT - 10);
+
+	return DIV_ROUND_UP(kib, SZ_1M);
+}
+
+#define PROJECT_INFO_U32_SHOW(_name, _field)				\
+static ssize_t _name##_show(struct kobject *kobj,			\
+			    struct kobj_attribute *attr, char *buf)	\
+{									\
+	guard(mutex)(&pinfo.lock);					\
+	project_info_load_smem_locked(&pinfo);				\
+	return sysfs_emit(buf, "%u\n", pinfo.smem._field);		\
+}									\
+static struct kobj_attribute pinfo_attr_##_name = __ATTR_RO(_name)
+
+static ssize_t project_name_show(struct kobject *kobj,
+				 struct kobj_attribute *attr, char *buf)
+{
+	guard(mutex)(&pinfo.lock);
+	project_info_load_smem_locked(&pinfo);
+	return sysfs_emit(buf, "%s\n", pinfo.project_name);
+}
+static struct kobj_attribute pinfo_attr_project_name = __ATTR_RO(project_name);
+
+static ssize_t secboot_status_show(struct kobject *kobj,
+				   struct kobj_attribute *attr, char *buf)
+{
+	guard(mutex)(&pinfo.lock);
+	project_info_load_smem_locked(&pinfo);
+	return sysfs_emit(buf, "%u\n", project_info_read_secboot_locked(&pinfo));
+}
+static struct kobj_attribute pinfo_attr_secboot_status = __ATTR_RO(secboot_status);
+
+static ssize_t serialno_show(struct kobject *kobj,
+			     struct kobj_attribute *attr, char *buf)
+{
+	guard(mutex)(&pinfo.lock);
+	return sysfs_emit(buf, "%s\n", pinfo.serialno);
+}
+static struct kobj_attribute pinfo_attr_serialno = __ATTR_RO(serialno);
+
+PROJECT_INFO_U32_SHOW(hw_id, hw_version);
+PROJECT_INFO_U32_SHOW(rf_id_v1, rf_v1);
+PROJECT_INFO_U32_SHOW(rf_id_v2, rf_v2);
+PROJECT_INFO_U32_SHOW(rf_id_v3, rf_v3);
+PROJECT_INFO_U32_SHOW(modem, modem);
+PROJECT_INFO_U32_SHOW(operator_no, operator);
+PROJECT_INFO_U32_SHOW(ddr_manufacture_info, ddr_manufacture_info);
+PROJECT_INFO_U32_SHOW(ddr_row, ddr_row);
+PROJECT_INFO_U32_SHOW(ddr_column, ddr_column);
+PROJECT_INFO_U32_SHOW(ddr_fw_version, ddr_fw_version);
+PROJECT_INFO_U32_SHOW(ddr_reserve_info, ddr_reserve_info);
+PROJECT_INFO_U32_SHOW(platform_id, platform_id);
+PROJECT_INFO_U32_SHOW(feature_id, feature_id);
+PROJECT_INFO_U32_SHOW(aboard_id, a_board_version);
+
+static struct attribute *project_info_attrs[] = {
+	&pinfo_attr_project_name.attr,
+	&pinfo_attr_hw_id.attr,
+	&pinfo_attr_rf_id_v1.attr,
+	&pinfo_attr_rf_id_v2.attr,
+	&pinfo_attr_rf_id_v3.attr,
+	&pinfo_attr_modem.attr,
+	&pinfo_attr_operator_no.attr,
+	&pinfo_attr_ddr_manufacture_info.attr,
+	&pinfo_attr_ddr_row.attr,
+	&pinfo_attr_ddr_column.attr,
+	&pinfo_attr_ddr_fw_version.attr,
+	&pinfo_attr_ddr_reserve_info.attr,
+	&pinfo_attr_secboot_status.attr,
+	&pinfo_attr_platform_id.attr,
+	&pinfo_attr_serialno.attr,
+	&pinfo_attr_feature_id.attr,
+	&pinfo_attr_aboard_id.attr,
+	NULL,
+};
+
+static const struct attribute_group project_info_group = {
+	.attrs = project_info_attrs,
+};
+
+static ssize_t comp_ddr_show(struct kobject *kobj,
+			     struct kobj_attribute *attr, char *buf)
+{
+	const char *vendor;
+
+	guard(mutex)(&pinfo.lock);
+	project_info_load_smem_locked(&pinfo);
+	vendor = lookup_name(ddr_vendors, ARRAY_SIZE(ddr_vendors),
+			     pinfo.smem.ddr_manufacture_info);
+	return sysfs_emit(buf, "VER:\tsize_%luG_r_%u_c_%u\nMANU:\t%s\n",
+			  project_info_ddr_size_gb(),
+			  pinfo.smem.ddr_row, pinfo.smem.ddr_column, vendor);
+}
+static struct kobj_attribute comp_attr_ddr = __ATTR(ddr, 0444, comp_ddr_show, NULL);
+
+static ssize_t comp_ufs_show(struct kobject *kobj,
+			     struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "VER:\tUFS 3.0\nMANU:\tN/A\n");
+}
+static struct kobj_attribute comp_attr_ufs = __ATTR(ufs, 0444, comp_ufs_show, NULL);
+
+static ssize_t comp_cpu_show(struct kobject *kobj,
+			     struct kobj_attribute *attr, char *buf)
+{
+	const char *cpu;
+
+	guard(mutex)(&pinfo.lock);
+	project_info_load_smem_locked(&pinfo);
+	cpu = lookup_name(cpu_names, ARRAY_SIZE(cpu_names),
+			  pinfo.smem.platform_id);
+	return sysfs_emit(buf, "VER:\t%s\nMANU:\tQualcomm\n", cpu);
+}
+static struct kobj_attribute comp_attr_cpu = __ATTR(cpu, 0444, comp_cpu_show, NULL);
+
+static ssize_t comp_mainboard_show(struct kobject *kobj,
+				   struct kobj_attribute *attr, char *buf)
+{
+	guard(mutex)(&pinfo.lock);
+	project_info_load_smem_locked(&pinfo);
+	return sysfs_emit(buf, "VER:\t%u %u %s\nMANU:\tONEPLUS\n",
+			  pinfo.smem.prj_version, pinfo.smem.hw_version,
+			  pinfo.project_name);
+}
+static struct kobj_attribute comp_attr_mainboard =
+	__ATTR(mainboard, 0444, comp_mainboard_show, NULL);
+
+static ssize_t comp_rf_version_show(struct kobject *kobj,
+				    struct kobj_attribute *attr, char *buf)
+{
+	guard(mutex)(&pinfo.lock);
+	project_info_load_smem_locked(&pinfo);
+	return sysfs_emit(buf, "VER:\t%u\nMANU:\tONEPLUS\n", pinfo.smem.rf_v1);
+}
+static struct kobj_attribute comp_attr_rf_version =
+	__ATTR(rf_version, 0444, comp_rf_version_show, NULL);
+
+static struct attribute *component_info_attrs[] = {
+	&comp_attr_ddr.attr,
+	&comp_attr_ufs.attr,
+	&comp_attr_cpu.attr,
+	&comp_attr_mainboard.attr,
+	&comp_attr_rf_version.attr,
+	NULL,
+};
+
+static const struct attribute_group component_info_group = {
+	.attrs = component_info_attrs,
+};
+
+static int devinfo_ddr_show(struct seq_file *m, void *v)
+{
+	const char *vendor;
+
+	guard(mutex)(&pinfo.lock);
+	project_info_load_smem_locked(&pinfo);
+	vendor = lookup_name(ddr_vendors, ARRAY_SIZE(ddr_vendors),
+			     pinfo.smem.ddr_manufacture_info);
+	seq_printf(m, "Device version:\t\tsize_%luG_r_%u_c_%u\n",
+		   project_info_ddr_size_gb(),
+		   pinfo.smem.ddr_row, pinfo.smem.ddr_column);
+	seq_printf(m, "Device manufacture:\t%s\n", vendor);
+	return 0;
+}
+
+static int devinfo_ufs_show(struct seq_file *m, void *v)
+{
+	seq_puts(m, "Device version:\t\tUFS 3.0\n");
+	seq_puts(m, "Device manufacture:\tN/A\n");
+	return 0;
+}
+
+static int devinfo_ufs_version_show(struct seq_file *m, void *v)
+{
+	seq_puts(m, "3.0\n");
+	return 0;
+}
+
+static int rf_cable_config_show(struct seq_file *m, void *v)
+{
+	guard(mutex)(&pinfo.lock);
+	project_info_load_smem_locked(&pinfo);
+	seq_printf(m, "%u\n", pinfo.smem.rf_v3);
+	return 0;
+}
+
+static int rf_cable_config_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, rf_cable_config_show, NULL);
+}
+
+static ssize_t rf_cable_config_write(struct file *file,
+				     const char __user *buf, size_t count,
+				     loff_t *ppos)
+{
+	struct smem_project_info *live;
+	char kbuf[16];
+	size_t len;
+	size_t sz;
+	u32 val;
+	int ret;
+
+	len = min(count, sizeof(kbuf) - 1);
+	if (copy_from_user(kbuf, buf, len))
+		return -EFAULT;
+	kbuf[len] = '\0';
+
+	ret = kstrtou32(strim(kbuf), 0, &val);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&pinfo.lock);
+	project_info_load_smem_locked(&pinfo);
+	pinfo.smem.rf_v3 = val;
+	live = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_PROJECT_INFO, &sz);
+	if (!IS_ERR_OR_NULL(live) && sz >= sizeof(*live))
+		live->rf_v3 = val;
+	return count;
+}
+
+static const struct proc_ops rf_cable_config_ops = {
+	.proc_open = rf_cable_config_open,
+	.proc_read = seq_read,
+	.proc_write = rf_cable_config_write,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
+static void __init project_info_init_procfs(struct project_info_state *st)
+{
+	st->rf_cable_entry = proc_create("rf_cable_config", 0644, NULL,
+					 &rf_cable_config_ops);
+	st->devinfo_dir = proc_mkdir("devinfo", NULL);
+	if (!st->devinfo_dir)
+		return;
+
+	proc_create_single("ddr", 0444, st->devinfo_dir, devinfo_ddr_show);
+	proc_create_single("ufs", 0444, st->devinfo_dir, devinfo_ufs_show);
+	proc_create_single("ufs_version", 0444, st->devinfo_dir,
+			   devinfo_ufs_version_show);
+}
+
+static int __init oneplus_project_info_init(void)
+{
+	int ret;
+
+	scoped_guard(mutex, &pinfo.lock) {
+		project_info_init_defaults(&pinfo);
+		project_info_parse_cmdline(&pinfo);
+		project_info_load_smem_locked(&pinfo);
+	}
+
+	pinfo.root_kobj = kobject_create_and_add("project_info", NULL);
+	if (!pinfo.root_kobj)
+		return -ENOMEM;
+
+	ret = sysfs_create_group(pinfo.root_kobj, &project_info_group);
+	if (ret)
+		goto err_put_root;
+
+	pinfo.comp_kobj = kobject_create_and_add("component_info",
+						 pinfo.root_kobj);
+	if (!pinfo.comp_kobj) {
+		ret = -ENOMEM;
+		goto err_remove_root_group;
+	}
+
+	ret = sysfs_create_group(pinfo.comp_kobj, &component_info_group);
+	if (ret)
+		goto err_put_comp;
+
+	project_info_init_procfs(&pinfo);
+	pr_info("project=%s hw_id=%u platform_id=%u smem=%u\n",
+		pinfo.project_name, pinfo.smem.hw_version,
+		pinfo.smem.platform_id, pinfo.smem_loaded);
+	return 0;
+
+err_put_comp:
+	kobject_put(pinfo.comp_kobj);
+	pinfo.comp_kobj = NULL;
+err_remove_root_group:
+	sysfs_remove_group(pinfo.root_kobj, &project_info_group);
+err_put_root:
+	kobject_put(pinfo.root_kobj);
+	pinfo.root_kobj = NULL;
+	return ret;
+}
+late_initcall(oneplus_project_info_init);

@@ -78,4 +78,7 @@ obj-$(CONFIG_ONEPLUS_ALERT_SLIDER) += oneplus-alert-slider.o
 obj-$(CONFIG_ONEPLUS_BOOT_MODE)	+= oneplus-boot-mode.o
 obj-$(CONFIG_ONEPLUS_IR_PROXIMITY) += oneplus-ir-proximity.o
 obj-$(CONFIG_ONEPLUS_AUDIO_SENSOR) += oneplus-audio-sensor.o
+obj-$(CONFIG_ONEPLUS_PROJECT_INFO) += oneplus-project-info.o
+obj-$(CONFIG_ONEPLUS_PARAM)	+= oneplus-param.o
+obj-$(CONFIG_ONEPLUS_HOUSTON)	+= oneplus-houston.o
 obj-$(CONFIG_STMVL53L1)		+= stmvl53l1/
