@@ -114,7 +114,9 @@ struct gf9508 {
 	enum msm_dpu_panel_power_state panel_state;
 	bool touch_down;
 	bool reported_down;
+	bool panel_nb_registered;
 	u32 optical_ready_port;
+	struct fwnode_handle *panel_fwnode;
 	struct drm_panel_follower panel_follower;
 	struct notifier_block panel_notifier;
 
@@ -124,6 +126,9 @@ struct gf9508 {
 	kuid_t listener_uid;
 	u32 listener_port;
 };
+
+static DEFINE_SPINLOCK(gf9508_global_lock);
+static struct gf9508 *gf9508_global_sensor;
 
 static void gf9508_free(struct kref *ref)
 {
@@ -412,27 +417,58 @@ static void gf9508_panel_notifier_unregister(void *data)
 	samsung_oneplus_panel_unregister_notifier(&sensor->panel_notifier);
 }
 
-static struct gf9508 *gf9508_panel_sensor(struct drm_panel *panel)
+static void gf9508_put_panel_fwnode(void *data)
+{
+	fwnode_handle_put(data);
+}
+
+static void gf9508_unregister_global(void *data)
+{
+	struct gf9508 *sensor = data;
+
+	guard(spinlock)(&gf9508_global_lock);
+	if (gf9508_global_sensor == sensor)
+		gf9508_global_sensor = NULL;
+}
+
+static struct gf9508 *gf9508_get_panel_sensor(struct drm_panel *panel)
 {
 	struct drm_panel_follower *follower;
+	struct gf9508 *sensor;
 
 	lockdep_assert_held(&panel->follower_lock);
 	list_for_each_entry(follower, &panel->followers, list) {
-		if (follower->funcs == &gf9508_panel_funcs)
-			return container_of(follower, struct gf9508, panel_follower);
+		if (follower->funcs == &gf9508_panel_funcs) {
+			sensor = container_of(follower, struct gf9508,
+					      panel_follower);
+			kref_get(&sensor->ref);
+			return sensor;
+		}
 	}
+
+	guard(spinlock)(&gf9508_global_lock);
+	sensor = gf9508_global_sensor;
+	if (sensor &&
+	    (!sensor->panel_fwnode ||
+	     sensor->panel_fwnode == dev_fwnode(panel->dev)) &&
+	    kref_get_unless_zero(&sensor->ref))
+		return sensor;
+
 	return NULL;
 }
 
 bool gf9508_panel_sensor_available_locked(struct drm_panel *panel)
 {
-	struct gf9508 *sensor = gf9508_panel_sensor(panel);
+	struct gf9508 *sensor = gf9508_get_panel_sensor(panel);
+	bool available;
 
 	if (!sensor)
 		return false;
 
-	guard(mutex)(&sensor->lock);
-	return !sensor->removed && sensor->powered;
+	scoped_guard(mutex, &sensor->lock)
+		available = !sensor->removed && sensor->powered;
+	kref_put(&sensor->ref, gf9508_free);
+	return available;
 }
 EXPORT_SYMBOL_GPL(gf9508_panel_sensor_available_locked);
 
@@ -442,14 +478,16 @@ EXPORT_SYMBOL_GPL(gf9508_panel_sensor_available_locked);
  */
 void gf9508_report_display_ready_locked(struct drm_panel *panel, bool ready)
 {
-	struct gf9508 *sensor = gf9508_panel_sensor(panel);
+	struct gf9508 *sensor = gf9508_get_panel_sensor(panel);
 
 	if (!sensor)
 		return;
 
-	guard(mutex)(&sensor->lock);
-	if (!sensor->removed)
-		gf9508_publish_optical_state(sensor, ready);
+	scoped_guard(mutex, &sensor->lock) {
+		if (!sensor->removed)
+			gf9508_publish_optical_state(sensor, ready);
+	}
+	kref_put(&sensor->ref, gf9508_free);
 }
 EXPORT_SYMBOL_GPL(gf9508_report_display_ready_locked);
 
@@ -464,7 +502,8 @@ static void gf9508_set_power(struct gf9508 *sensor, bool enable)
 		gpiod_set_value_cansleep(sensor->reset, 1);
 	}
 	gpiod_set_value_cansleep(sensor->enable, enable);
-	fsleep(30000);
+	if (enable)
+		fsleep(30000);
 	sensor->powered = enable;
 }
 
@@ -760,22 +799,48 @@ static int gf9508_probe(struct platform_device *pdev)
 	sensor->panel_state = samsung_oneplus_panel_get_power_state();
 	sensor->screen_on = sensor->panel_state == MSM_DPU_PANEL_ON;
 
-	if (device_property_present(dev, "panel")) {
-		sensor->panel_follower.funcs = &gf9508_panel_funcs;
-		ret = devm_drm_panel_add_follower(dev, &sensor->panel_follower);
-		if (ret)
-			return dev_err_probe(dev, ret, "failed to follow panel\n");
-	} else {
-		sensor->panel_state = MSM_DPU_PANEL_ON;
-		sensor->screen_on = true;
+	{
+		struct fwnode_handle *panel_fwnode =
+			fwnode_find_reference(dev_fwnode(dev), "panel", 0);
+
+		if (!IS_ERR(panel_fwnode)) {
+			sensor->panel_fwnode = panel_fwnode;
+			ret = devm_add_action_or_reset(dev,
+						       gf9508_put_panel_fwnode,
+						       panel_fwnode);
+			if (ret)
+				return ret;
+		}
 	}
 
-	sensor->panel_notifier.notifier_call = gf9508_panel_notify;
-	ret = samsung_oneplus_panel_register_notifier(&sensor->panel_notifier);
-	if (ret)
-		return ret;
-	ret = devm_add_action_or_reset(dev, gf9508_panel_notifier_unregister,
-				       sensor);
+	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)) {
+		sensor->panel_notifier.notifier_call = gf9508_panel_notify;
+		ret = samsung_oneplus_panel_register_notifier(&sensor->panel_notifier);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(dev,
+					       gf9508_panel_notifier_unregister,
+					       sensor);
+		if (ret)
+			return ret;
+		sensor->panel_nb_registered = true;
+	}
+
+	if (!sensor->panel_nb_registered) {
+		if (device_property_present(dev, "panel")) {
+			sensor->panel_follower.funcs = &gf9508_panel_funcs;
+			ret = devm_drm_panel_add_follower(dev, &sensor->panel_follower);
+			if (ret)
+				return dev_err_probe(dev, ret, "failed to follow panel\n");
+		} else {
+			sensor->panel_state = MSM_DPU_PANEL_ON;
+			sensor->screen_on = true;
+		}
+	}
+
+	scoped_guard(spinlock, &gf9508_global_lock)
+		gf9508_global_sensor = sensor;
+	ret = devm_add_action_or_reset(dev, gf9508_unregister_global, sensor);
 	if (ret)
 		return ret;
 
@@ -834,6 +899,7 @@ static void gf9508_remove(struct platform_device *pdev)
 {
 	struct gf9508 *sensor = platform_get_drvdata(pdev);
 
+	gf9508_unregister_global(sensor);
 	misc_deregister(&sensor->miscdev);
 	guard(mutex)(&sensor->lock);
 	sensor->removed = true;
@@ -850,6 +916,7 @@ static struct platform_driver gf9508_driver = {
 		.name = "goodix-gf9508",
 		.of_match_table = gf9508_of_match,
 		.dev_groups = gf9508_groups,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = gf9508_probe,
 	.remove = gf9508_remove,

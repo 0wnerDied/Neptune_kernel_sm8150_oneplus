@@ -29,7 +29,9 @@ struct pn8xt_ese {
 	struct miscdevice miscdev;
 	struct rw_semaphore access;
 	struct mutex read_lock; /* Serialize use of rx_buf. */
+	struct mutex write_lock; /* Serialize use of tx_buf. */
 	u8 *rx_buf;
+	u8 *tx_buf;
 };
 
 static void p73_free(struct kref *ref)
@@ -86,21 +88,19 @@ static ssize_t p73_write(struct file *file, const char __user *buf, size_t count
 	struct pn8xt_ese *ese = file->private_data;
 	int ret;
 
-	void *data __free(kfree) = NULL;
-
 	if (!count)
 		return 0;
-
-	count = min_t(size_t, count, P73_MAX_TRANSFER);
-	data = memdup_user(buf, count);
-	if (IS_ERR(data))
-		return PTR_ERR(data);
 
 	guard(rwsem_read)(&ese->access);
 	if (!ese->spi)
 		return -ENODEV;
 
-	ret = spi_write(ese->spi, data, count);
+	count = min_t(size_t, count, P73_MAX_TRANSFER);
+	guard(mutex)(&ese->write_lock);
+	if (copy_from_user(ese->tx_buf, buf, count))
+		return -EFAULT;
+
+	ret = spi_write(ese->spi, ese->tx_buf, count);
 	if (ret)
 		return -EIO;
 	return count;
@@ -195,9 +195,15 @@ static int p73_probe(struct spi_device *spi)
 	kref_init(&ese->ref);
 	init_rwsem(&ese->access);
 	mutex_init(&ese->read_lock);
+	mutex_init(&ese->write_lock);
 	ese->spi = spi;
 	ese->rx_buf = devm_kmalloc(dev, P73_MAX_TRANSFER, GFP_KERNEL);
 	if (!ese->rx_buf) {
+		ret = -ENOMEM;
+		goto put;
+	}
+	ese->tx_buf = devm_kmalloc(dev, P73_MAX_TRANSFER, GFP_KERNEL);
+	if (!ese->tx_buf) {
 		ret = -ENOMEM;
 		goto put;
 	}
@@ -243,6 +249,7 @@ struct spi_driver pn8xt_ese_driver = {
 	.driver = {
 		.name = "p73-legacy",
 		.of_match_table = p73_of_match,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.id_table = p73_ids,
 	.probe = p73_probe,
