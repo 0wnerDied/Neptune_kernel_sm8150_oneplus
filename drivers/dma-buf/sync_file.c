@@ -297,6 +297,7 @@ static int sync_fill_fence_info(struct dma_fence *fence,
 static long sync_file_ioctl_fence_info(struct sync_file *sync_file,
 				       unsigned long arg)
 {
+	struct sync_fence_info info_onstack[4];
 	struct sync_fence_info *fence_info = NULL;
 	struct dma_fence_unwrap iter;
 	struct sync_file_info info;
@@ -332,9 +333,14 @@ static long sync_file_ioctl_fence_info(struct sync_file *sync_file,
 		return -EINVAL;
 
 	size = num_fences * sizeof(*fence_info);
-	fence_info = kzalloc(size, GFP_KERNEL);
-	if (!fence_info)
-		return -ENOMEM;
+	if (num_fences <= ARRAY_SIZE(info_onstack)) {
+		fence_info = info_onstack;
+		memset(fence_info, 0, size);
+	} else {
+		fence_info = kzalloc(size, GFP_KERNEL);
+		if (!fence_info)
+			return -ENOMEM;
+	}
 
 	num_fences = 0;
 	dma_fence_unwrap_for_each(fence, &iter, sync_file->fence) {
@@ -360,7 +366,8 @@ no_fences:
 		ret = 0;
 
 out:
-	kfree(fence_info);
+	if (fence_info != info_onstack)
+		kfree(fence_info);
 
 	return ret;
 }
