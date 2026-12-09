@@ -13,6 +13,7 @@
 #include <linux/input.h>
 #include <linux/input/goodix-gf9508.h>
 #include <linux/interrupt.h>
+#include <linux/kernfs.h>
 #include <linux/kobject.h>
 #include <linux/kref.h>
 #include <linux/miscdevice.h>
@@ -27,6 +28,7 @@
 #include <linux/property.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/uaccess.h>
@@ -105,26 +107,29 @@ struct gf9508 {
 	struct miscdevice miscdev;
 	struct gpio_desc *enable;
 	struct gpio_desc *reset;
-	struct mutex lock; /* Serialize power, panel, reset and IRQ state. */
+	struct mutex lock; /* Serialize power, GPIO reset and IRQ enable/disable. */
 	int irq;
-	bool powered;
+	bool hal_irq_enabled;
 	bool irq_enabled;
-	bool removed;
-	bool screen_on;
-	enum msm_dpu_panel_power_state panel_state;
-	bool touch_down;
-	bool reported_down;
 	bool panel_nb_registered;
-	u32 optical_ready_port;
 	struct fwnode_handle *panel_fwnode;
 	struct drm_panel_follower panel_follower;
 	struct notifier_block panel_notifier;
 
 	struct sock *sock;
-	spinlock_t listener_lock; /* HAL file, credentials and netlink port. */
+	spinlock_t state_lock; /* Serialize touch, panel, optical and HAL port state. */
+	bool powered;
+	bool removed;
+	bool screen_on;
+	enum msm_dpu_panel_power_state panel_state;
+	bool touch_down;
+	bool reported_down;
+	u32 optical_ready_port;
 	struct file *listener;
 	kuid_t listener_uid;
 	u32 listener_port;
+	struct kernfs_node *fp_state_kn;
+	struct kernfs_node *screen_state_kn;
 };
 
 static DEFINE_SPINLOCK(gf9508_global_lock);
@@ -144,8 +149,7 @@ static void gf9508_put(void *data)
 
 static void gf9508_forget_listener(struct gf9508 *sensor, struct file *file)
 {
-	lockdep_assert_held(&sensor->lock);
-	guard(spinlock)(&sensor->listener_lock);
+	guard(spinlock)(&sensor->state_lock);
 	if (sensor->listener == file) {
 		sensor->listener = NULL;
 		sensor->listener_port = 0;
@@ -166,8 +170,7 @@ static int gf9508_release(struct inode *inode, struct file *file)
 {
 	struct gf9508 *sensor = file->private_data;
 
-	scoped_guard(mutex, &sensor->lock)
-		gf9508_forget_listener(sensor, file);
+	gf9508_forget_listener(sensor, file);
 	gf9508_put(sensor);
 	return 0;
 }
@@ -186,7 +189,7 @@ static void gf9508_netlink_recv(struct sk_buff *skb)
 	if (!sensor)
 		return;
 
-	guard(spinlock)(&sensor->listener_lock);
+	guard(spinlock)(&sensor->state_lock);
 	if (sensor->listener && uid_eq(sensor->listener_uid, sender->creds.uid))
 		sensor->listener_port = sender->portid;
 }
@@ -228,30 +231,39 @@ static void gf9508_notify(struct gf9508 *sensor, u8 event)
 {
 	u32 port;
 
-	scoped_guard(spinlock, &sensor->listener_lock)
+	scoped_guard(spinlock, &sensor->state_lock)
 		port = sensor->listener_port;
 	gf9508_notify_port(sensor, port, event);
 }
 
 static void gf9508_publish_optical_state(struct gf9508 *sensor, bool ready)
 {
-	u32 port;
+	u32 port = 0;
+	u8 event = 0;
 
-	lockdep_assert_held(&sensor->lock);
-	scoped_guard(spinlock, &sensor->listener_lock)
+	scoped_guard(spinlock, &sensor->state_lock) {
+		if (sensor->removed)
+			return;
+
 		port = sensor->listener_port;
-
-	if (!ready) {
-		if (port && port == sensor->optical_ready_port)
-			gf9508_notify_port(sensor, port, GF_NETLINK_UI_DISAPPEAR);
-		sensor->optical_ready_port = 0;
-		return;
+		if (!ready) {
+			if (port && port == sensor->optical_ready_port)
+				event = GF_NETLINK_UI_DISAPPEAR;
+			sensor->optical_ready_port = 0;
+		} else if (sensor->powered && port &&
+			   port != sensor->optical_ready_port) {
+			event = GF_NETLINK_UI_READY;
+			sensor->optical_ready_port = port;
+		}
 	}
-	if (!sensor->powered || !port || port == sensor->optical_ready_port)
-		return;
 
-	if (gf9508_notify_port(sensor, port, GF_NETLINK_UI_READY) >= 0)
-		sensor->optical_ready_port = port;
+	if (event && gf9508_notify_port(sensor, port, event) < 0 &&
+	    event == GF_NETLINK_UI_READY) {
+		scoped_guard(spinlock, &sensor->state_lock) {
+			if (sensor->optical_ready_port == port)
+				sensor->optical_ready_port = 0;
+		}
+	}
 }
 
 static irqreturn_t gf9508_irq(int irq, void *data)
@@ -286,12 +298,14 @@ static struct attribute *gf9508_attrs[] = {
 	&dev_attr_screen_state.attr,
 	NULL,
 };
-ATTRIBUTE_GROUPS(gf9508);
+static const struct attribute_group gf9508_group = {
+	.attrs = gf9508_attrs,
+};
 
 static ssize_t sensor_version_show(struct kobject *kobj,
 				   struct kobj_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "3\n");
+	return sysfs_emit(buf, "4\n");
 }
 static struct kobj_attribute gf9508_sensor_version_attr = __ATTR_RO(sensor_version);
 
@@ -310,35 +324,61 @@ static void gf9508_remove_detect_kobj(void *data)
 	kobject_put(kobj);
 }
 
-static void gf9508_publish_touch(struct gf9508 *sensor)
+static void gf9508_put_dirents(void *data)
 {
-	bool down = sensor->touch_down;
+	struct gf9508 *sensor = data;
+	struct kernfs_node *fp_kn, *screen_kn;
 
-	gf9508_notify(sensor, down ? GF_NETLINK_TOUCH_DOWN : GF_NETLINK_TOUCH_UP);
-	WRITE_ONCE(sensor->reported_down, down);
-	sysfs_notify(&sensor->dev->kobj, NULL, "fp_state");
+	scoped_guard(spinlock, &sensor->state_lock) {
+		fp_kn = sensor->fp_state_kn;
+		sensor->fp_state_kn = NULL;
+		screen_kn = sensor->screen_state_kn;
+		sensor->screen_state_kn = NULL;
+	}
+	kernfs_put(fp_kn);
+	kernfs_put(screen_kn);
 }
 
 void gf9508_report_touch(struct gf9508 *sensor, bool down)
 {
-	guard(mutex)(&sensor->lock);
-	if (sensor->removed || sensor->touch_down == down)
-		return;
+	struct kernfs_node *fp_kn = NULL;
+	u32 port = 0;
+	u8 event = 0;
+	bool wakeup = false;
 
-	sensor->touch_down = down;
-	if (sensor->powered) {
-		if (down)
-			pm_wakeup_event(sensor->dev, GF_WAKEUP_MS);
-		gf9508_publish_touch(sensor);
-	} else if (!down && sensor->reported_down) {
-		WRITE_ONCE(sensor->reported_down, false);
-		sysfs_notify(&sensor->dev->kobj, NULL, "fp_state");
+	scoped_guard(spinlock, &sensor->state_lock) {
+		if (sensor->removed || sensor->touch_down == down)
+			return;
+
+		sensor->touch_down = down;
+		if (sensor->powered) {
+			wakeup = down;
+			port = sensor->listener_port;
+			event = down ? GF_NETLINK_TOUCH_DOWN : GF_NETLINK_TOUCH_UP;
+			WRITE_ONCE(sensor->reported_down, down);
+			fp_kn = sensor->fp_state_kn;
+		} else if (!down && sensor->reported_down) {
+			WRITE_ONCE(sensor->reported_down, false);
+			fp_kn = sensor->fp_state_kn;
+		}
+		if (fp_kn)
+			kernfs_get(fp_kn);
+	}
+
+	if (wakeup)
+		pm_wakeup_event(sensor->dev, GF_WAKEUP_MS);
+	if (event && port)
+		gf9508_notify_port(sensor, port, event);
+	if (fp_kn) {
+		sysfs_notify_dirent(fp_kn);
+		kernfs_put(fp_kn);
 	}
 }
 EXPORT_SYMBOL_GPL(gf9508_report_touch);
 
 static void gf9508_irq_enable(struct gf9508 *sensor, bool enable)
 {
+	lockdep_assert_held(&sensor->lock);
 	if (sensor->irq_enabled == enable)
 		return;
 
@@ -349,32 +389,79 @@ static void gf9508_irq_enable(struct gf9508 *sensor, bool enable)
 	sensor->irq_enabled = enable;
 }
 
+static void gf9508_sync_irq(struct gf9508 *sensor)
+{
+	bool want;
+
+	lockdep_assert_held(&sensor->lock);
+	want = sensor->hal_irq_enabled && READ_ONCE(sensor->powered) &&
+	       READ_ONCE(sensor->panel_state) != MSM_DPU_PANEL_OFF;
+	gf9508_irq_enable(sensor, want);
+}
+
 static void gf9508_update_panel_state(struct gf9508 *sensor,
 				      enum msm_dpu_panel_power_state state)
 {
-	bool prev_on, on = state == MSM_DPU_PANEL_ON;
+	struct kernfs_node *screen_kn = NULL;
+	struct kernfs_node *fp_kn = NULL;
+	u32 port = 0, optical_port = 0;
+	u8 fb_event = 0, touch_event = 0;
+	bool on = state == MSM_DPU_PANEL_ON;
 
-	guard(mutex)(&sensor->lock);
-	if (sensor->removed)
-		return;
+	scoped_guard(mutex, &sensor->lock) {
+		scoped_guard(spinlock, &sensor->state_lock) {
+			bool prev_on = sensor->screen_on;
 
-	prev_on = sensor->screen_on;
-	if (sensor->panel_state == state && prev_on == on)
-		return;
+			if (sensor->removed)
+				return;
+			if (sensor->panel_state == state && prev_on == on)
+				return;
 
-	WRITE_ONCE(sensor->panel_state, state);
-	WRITE_ONCE(sensor->screen_on, on);
-	if (state == MSM_DPU_PANEL_OFF)
-		gf9508_publish_optical_state(sensor, false);
+			WRITE_ONCE(sensor->panel_state, state);
+			WRITE_ONCE(sensor->screen_on, on);
+			port = sensor->listener_port;
+			if (state == MSM_DPU_PANEL_OFF) {
+				if (port && port == sensor->optical_ready_port)
+					optical_port = port;
+				sensor->optical_ready_port = 0;
+			}
+			if (prev_on != on) {
+				if (sensor->powered && port)
+					fb_event = on ? GF_NETLINK_FB_UNBLACK :
+							GF_NETLINK_FB_BLACK;
+				screen_kn = sensor->screen_state_kn;
+				if (screen_kn)
+					kernfs_get(screen_kn);
+				if (on && sensor->powered &&
+				    (sensor->touch_down || sensor->reported_down)) {
+					bool down = sensor->touch_down;
 
-	if (prev_on != on) {
-		if (sensor->powered)
-			gf9508_notify(sensor, on ? GF_NETLINK_FB_UNBLACK :
-						  GF_NETLINK_FB_BLACK);
-		sysfs_notify(&sensor->dev->kobj, NULL, "screen_state");
-		if (on && sensor->powered &&
-		    (sensor->touch_down || sensor->reported_down))
-			gf9508_publish_touch(sensor);
+					touch_event = down ? GF_NETLINK_TOUCH_DOWN :
+							     GF_NETLINK_TOUCH_UP;
+					WRITE_ONCE(sensor->reported_down, down);
+					fp_kn = sensor->fp_state_kn;
+					if (fp_kn)
+						kernfs_get(fp_kn);
+				}
+			}
+		}
+
+		gf9508_sync_irq(sensor);
+	}
+
+	if (optical_port)
+		gf9508_notify_port(sensor, optical_port, GF_NETLINK_UI_DISAPPEAR);
+	if (fb_event && port)
+		gf9508_notify_port(sensor, port, fb_event);
+	if (screen_kn) {
+		sysfs_notify_dirent(screen_kn);
+		kernfs_put(screen_kn);
+	}
+	if (touch_event && port)
+		gf9508_notify_port(sensor, port, touch_event);
+	if (fp_kn) {
+		sysfs_notify_dirent(fp_kn);
+		kernfs_put(fp_kn);
 	}
 }
 
@@ -465,7 +552,7 @@ bool gf9508_panel_sensor_available_locked(struct drm_panel *panel)
 	if (!sensor)
 		return false;
 
-	scoped_guard(mutex, &sensor->lock)
+	scoped_guard(spinlock, &sensor->state_lock)
 		available = !sensor->removed && sensor->powered;
 	kref_put(&sensor->ref, gf9508_free);
 	return available;
@@ -483,33 +570,35 @@ void gf9508_report_display_ready_locked(struct drm_panel *panel, bool ready)
 	if (!sensor)
 		return;
 
-	scoped_guard(mutex, &sensor->lock) {
-		if (!sensor->removed)
-			gf9508_publish_optical_state(sensor, ready);
-	}
+	gf9508_publish_optical_state(sensor, ready);
 	kref_put(&sensor->ref, gf9508_free);
 }
 EXPORT_SYMBOL_GPL(gf9508_report_display_ready_locked);
 
 static void gf9508_set_power(struct gf9508 *sensor, bool enable)
 {
-	if (sensor->powered == enable)
+	lockdep_assert_held(&sensor->lock);
+	if (READ_ONCE(sensor->powered) == enable)
 		return;
 
 	if (!enable) {
+		scoped_guard(spinlock, &sensor->state_lock)
+			WRITE_ONCE(sensor->powered, false);
 		gf9508_publish_optical_state(sensor, false);
 		gf9508_irq_enable(sensor, false);
 		gpiod_set_value_cansleep(sensor->reset, 1);
 	}
 	gpiod_set_value_cansleep(sensor->enable, enable);
-	if (enable)
+	if (enable) {
 		fsleep(30000);
-	sensor->powered = enable;
+		scoped_guard(spinlock, &sensor->state_lock)
+			WRITE_ONCE(sensor->powered, true);
+	}
 }
 
 static int gf9508_reset(struct gf9508 *sensor)
 {
-	if (!sensor->powered)
+	if (!READ_ONCE(sensor->powered))
 		return -EHOSTDOWN;
 
 	gpiod_set_value_cansleep(sensor->reset, 0);
@@ -522,14 +611,12 @@ static int gf9508_reset(struct gf9508 *sensor)
 
 static void gf9508_power_reset(struct gf9508 *sensor)
 {
-	bool irq_enabled = sensor->irq_enabled;
-
 	gf9508_set_power(sensor, false);
 	fsleep(50000);
 	gf9508_set_power(sensor, true);
 	gpiod_set_value_cansleep(sensor->reset, 0);
 	fsleep(3000);
-	gf9508_irq_enable(sensor, irq_enabled);
+	gf9508_sync_irq(sensor);
 }
 
 static void gf9508_input_key(struct gf9508 *sensor, const struct gf9508_key *key)
@@ -633,7 +720,7 @@ static long gf9508_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	struct gf9508_key key;
 
 	guard(mutex)(&sensor->lock);
-	if (sensor->removed)
+	if (READ_ONCE(sensor->removed))
 		return -ENODEV;
 
 	switch (cmd) {
@@ -641,7 +728,7 @@ static long gf9508_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (put_user(GF_NETLINK_PROTOCOL, (__u8 __user *)arg))
 			return -EFAULT;
 
-		scoped_guard(spinlock, &sensor->listener_lock) {
+		scoped_guard(spinlock, &sensor->state_lock) {
 			sensor->listener = file;
 			sensor->listener_uid = current_uid();
 			sensor->listener_port = 0;
@@ -654,12 +741,14 @@ static long gf9508_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case GF_IOC_RESET:
 		return gf9508_reset(sensor);
 	case GF_IOC_ENABLE_IRQ:
-		if (!sensor->powered)
+		if (!READ_ONCE(sensor->powered))
 			return -EHOSTDOWN;
-		gf9508_irq_enable(sensor, true);
+		sensor->hal_irq_enabled = true;
+		gf9508_sync_irq(sensor);
 		return 0;
 	case GF_IOC_DISABLE_IRQ:
-		gf9508_irq_enable(sensor, false);
+		sensor->hal_irq_enabled = false;
+		gf9508_sync_irq(sensor);
 		return 0;
 	case GF_IOC_ENABLE_SPI_CLK:
 	case GF_IOC_DISABLE_SPI_CLK:
@@ -670,6 +759,7 @@ static long gf9508_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		gf9508_set_power(sensor, true);
 		return 0;
 	case GF_IOC_DISABLE_POWER:
+		sensor->hal_irq_enabled = false;
 		gf9508_set_power(sensor, false);
 		return 0;
 	case GF_IOC_INPUT_KEY_EVENT:
@@ -727,9 +817,19 @@ static int gf9508_probe(struct platform_device *pdev)
 	sensor->dev = dev;
 	kref_init(&sensor->ref);
 	mutex_init(&sensor->lock);
-	spin_lock_init(&sensor->listener_lock);
+	spin_lock_init(&sensor->state_lock);
 	platform_set_drvdata(pdev, sensor);
 	ret = devm_add_action_or_reset(dev, gf9508_put, sensor);
+	if (ret)
+		return ret;
+
+	ret = devm_device_add_group(dev, &gf9508_group);
+	if (ret)
+		return ret;
+
+	sensor->fp_state_kn = sysfs_get_dirent(dev->kobj.sd, "fp_state");
+	sensor->screen_state_kn = sysfs_get_dirent(dev->kobj.sd, "screen_state");
+	ret = devm_add_action_or_reset(dev, gf9508_put_dirents, sensor);
 	if (ret)
 		return ret;
 
@@ -901,9 +1001,13 @@ static void gf9508_remove(struct platform_device *pdev)
 
 	gf9508_unregister_global(sensor);
 	misc_deregister(&sensor->miscdev);
-	guard(mutex)(&sensor->lock);
-	sensor->removed = true;
-	gf9508_set_power(sensor, false);
+	scoped_guard(mutex, &sensor->lock) {
+		scoped_guard(spinlock, &sensor->state_lock)
+			WRITE_ONCE(sensor->removed, true);
+		sensor->hal_irq_enabled = false;
+		gf9508_set_power(sensor, false);
+	}
+	gf9508_put_dirents(sensor);
 }
 
 static const struct of_device_id gf9508_of_match[] = {
@@ -915,7 +1019,6 @@ static struct platform_driver gf9508_driver = {
 	.driver = {
 		.name = "goodix-gf9508",
 		.of_match_table = gf9508_of_match,
-		.dev_groups = gf9508_groups,
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = gf9508_probe,
