@@ -952,12 +952,37 @@ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
 
 	switch (sw_event) {
 	case DPU_ENC_RC_EVENT_KICKOFF:
-		/* cancel delayed off work, if any */
-		if (cancel_delayed_work_sync(&dpu_enc->delayed_off_work))
-			DPU_DEBUG_ENC(dpu_enc, "sw_event:%d, work cancelled\n",
-					sw_event);
-
 		mutex_lock(&dpu_enc->rc_lock);
+
+		/*
+		 * Fast path: already ON and delayed_off_work is not actively
+		 * running. Cancel any armed idle timer non-blockingly under
+		 * rc_lock to avoid cancel_delayed_work_sync() on every frame.
+		 */
+		if (dpu_enc->rc_state == DPU_ENC_RC_STATE_ON) {
+			if (cancel_delayed_work(&dpu_enc->delayed_off_work))
+				DPU_DEBUG_ENC(dpu_enc, "sw_event:%d, work cancelled\n",
+					      sw_event);
+			if (!work_busy(&dpu_enc->delayed_off_work.work)) {
+				DRM_DEBUG_ATOMIC("id;%u, sw_event:%d, rc in ON state\n",
+						 DRMID(drm_enc), sw_event);
+				mutex_unlock(&dpu_enc->rc_lock);
+				return 0;
+			}
+		}
+
+		/*
+		 * If delayed_off_work is running (or pending across a non-ON
+		 * transition), drop rc_lock before syncing to avoid deadlock
+		 * against ENTER_IDLE, then re-check rc_state.
+		 */
+		if (work_busy(&dpu_enc->delayed_off_work.work)) {
+			mutex_unlock(&dpu_enc->rc_lock);
+			if (cancel_delayed_work_sync(&dpu_enc->delayed_off_work))
+				DPU_DEBUG_ENC(dpu_enc, "sw_event:%d, work cancelled\n",
+					      sw_event);
+			mutex_lock(&dpu_enc->rc_lock);
+		}
 
 		/* return if the resource control is already in ON state */
 		if (dpu_enc->rc_state == DPU_ENC_RC_STATE_ON) {

@@ -62,6 +62,9 @@
 bool dpu_use_virtual_planes = true;
 module_param(dpu_use_virtual_planes, bool, 0);
 
+struct kmem_cache *dpu_plane_state_cache;
+struct kmem_cache *dpu_crtc_state_cache;
+
 static int dpu_kms_hw_init(struct msm_kms *kms);
 static void _dpu_kms_mmu_destroy(struct dpu_kms *dpu_kms);
 
@@ -806,7 +809,6 @@ static int _dpu_kms_setup_displays(struct drm_device *dev,
 	return rc;
 }
 
-#define MAX_PLANES 20
 static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
 {
 	static const struct drm_prop_enum_list fb_translation_modes[] = {
@@ -943,9 +945,12 @@ static void dpu_kms_destroy(struct msm_kms *kms)
 	dpu_kms = to_dpu_kms(kms);
 
 	scoped_guard(mutex, &dpu_kms->fingerprint_lock) {
-		dpu_kms->fingerprint_connector = NULL;
+		WRITE_ONCE(dpu_kms->fingerprint_connector, NULL);
 		dpu_kms->fingerprint_owner = NULL;
 		dpu_kms->fingerprint_ready = false;
+		WRITE_ONCE(dpu_kms->fingerprint_dim_active, false);
+		WRITE_ONCE(dpu_kms->fingerprint_doze_active, false);
+		WRITE_ONCE(dpu_kms->fingerprint_press_active, false);
 		dpu_kms->fingerprint_ops = NULL;
 		dpu_kms->fingerprint_data = NULL;
 		dpu_kms->dc_connector = NULL;
@@ -1330,7 +1335,7 @@ error:
 	return rc;
 }
 
-static struct dpu_kms *dpu_kms_guacamole_connector(struct drm_connector *connector)
+struct dpu_kms *dpu_kms_guacamole_connector(struct drm_connector *connector)
 {
 	struct drm_device *dev = connector->dev;
 	struct msm_drm_private *priv;
@@ -1362,7 +1367,7 @@ int msm_dpu_register_fingerprint_panel(struct drm_connector *connector,
 	if (kms->fingerprint_connector)
 		return -EBUSY;
 
-	kms->fingerprint_connector = connector;
+	WRITE_ONCE(kms->fingerprint_connector, connector);
 	kms->fingerprint_ops = ops;
 	kms->fingerprint_data = data;
 
@@ -1387,7 +1392,10 @@ void msm_dpu_unregister_fingerprint_panel(struct drm_connector *connector)
 		kms->fingerprint_ops->report_ready(kms->fingerprint_data, false);
 	}
 	kms->fingerprint_ready = false;
-	kms->fingerprint_connector = NULL;
+	WRITE_ONCE(kms->fingerprint_dim_active, false);
+	WRITE_ONCE(kms->fingerprint_doze_active, false);
+	WRITE_ONCE(kms->fingerprint_press_active, false);
+	WRITE_ONCE(kms->fingerprint_connector, NULL);
 	kms->fingerprint_owner = NULL;
 	kms->fingerprint_ops = NULL;
 	kms->fingerprint_data = NULL;
@@ -1828,6 +1836,8 @@ static struct platform_driver dpu_protected_driver = {
 
 void __init msm_dpu_register(void)
 {
+	dpu_plane_state_cache = KMEM_CACHE(dpu_plane_state, SLAB_HWCACHE_ALIGN);
+	dpu_crtc_state_cache = KMEM_CACHE(dpu_crtc_state, SLAB_HWCACHE_ALIGN);
 	platform_driver_register(&dpu_protected_driver);
 	platform_driver_register(&dpu_driver);
 }
@@ -1836,4 +1846,8 @@ void __exit msm_dpu_unregister(void)
 {
 	platform_driver_unregister(&dpu_driver);
 	platform_driver_unregister(&dpu_protected_driver);
+	kmem_cache_destroy(dpu_crtc_state_cache);
+	kmem_cache_destroy(dpu_plane_state_cache);
+	dpu_crtc_state_cache = NULL;
+	dpu_plane_state_cache = NULL;
 }
