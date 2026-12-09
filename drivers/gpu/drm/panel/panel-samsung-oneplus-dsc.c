@@ -159,6 +159,7 @@ struct samsung_oneplus_dsc {
 	u16 dc_pcc_lut[SAMSUNG_ONEPLUS_MAX_BRIGHTNESS + 1];
 	u16 applied_dbv;
 	bool dbv_valid;
+	bool dc_pcc_active;
 	bool dc_restore_pending;
 	struct work_struct dc_update_work;
 	bool optical_hbm;
@@ -519,6 +520,7 @@ static int samsung_oneplus_dsc_program_hbm(struct samsung_oneplus_dsc *ctx,
 	int ret;
 
 	ctx->dbv_valid = false;
+	WRITE_ONCE(ctx->dc_pcc_active, false);
 	ctx->dc_restore_pending = false;
 	ret = samsung_oneplus_dsc_run_hbm(ctx, gain_cmds, ARRAY_SIZE(gain_cmds));
 	if (ret)
@@ -571,6 +573,8 @@ static int samsung_oneplus_dsc_write_brightness(struct samsung_oneplus_dsc *ctx,
 	int ret;
 
 	lockdep_assert_held(&ctx->io_lock);
+	if (ctx->dbv_valid && ctx->applied_dbv == level)
+		return 0;
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, level);
 	dsi->mode_flags = saved_flags;
@@ -864,10 +868,13 @@ static int samsung_oneplus_prepare_dc(void *data, struct msm_dpu_dc_dimming dimm
 	guard(mutex)(&ctx->io_lock);
 	if (dimming.enable) {
 		ctx->dc_restore_pending = false;
+		WRITE_ONCE(ctx->dc_pcc_active, true);
 		if (ctx->dbv_valid && ctx->applied_dbv == ctx->dc_floor_dbv)
 			return 0;
 		return 1;
 	}
+
+	WRITE_ONCE(ctx->dc_pcc_active, false);
 
 	if (!ctx->prepared || ctx->hbm_state != SAMSUNG_ONEPLUS_HBM_OFF ||
 	    ctx->optical_hbm) {
@@ -1006,7 +1013,9 @@ static int samsung_oneplus_fingerprint_hbm(void *data, enum msm_dpu_fingerprint_
 	if (!enable) {
 		doze = doze && READ_ONCE(ctx->aod_requested_mode) == 2;
 		if (!ctx->optical_hbm) {
-			if (ctx->dc_enabled && ctx->prepared)
+			if (ctx->dc_enabled && ctx->prepared &&
+			    (ctx->dc_pcc_active ||
+			     samsung_oneplus_dc_should_engage(ctx, ctx->brightness)))
 				schedule_work(&ctx->dc_update_work);
 			return 0;
 		}
@@ -1168,7 +1177,9 @@ static ssize_t hbm_store(struct device *dev, struct device_attribute *attr,
 		if (ret)
 			return ret;
 		ctx->hbm_level = 0;
-		if (ctx->dc_enabled)
+		if (ctx->dc_enabled &&
+		    (ctx->dc_pcc_active ||
+		     samsung_oneplus_dc_should_engage(ctx, ctx->brightness)))
 			schedule_work(&ctx->dc_update_work);
 		return count;
 	}
@@ -1201,7 +1212,7 @@ static ssize_t hbm_store(struct device *dev, struct device_attribute *attr,
 		ctx->hbm_state = SAMSUNG_ONEPLUS_HBM_BRIGHTNESS;
 		ctx->hbm_level = level;
 		ctx->hbm_brightness = target;
-		if (ctx->dc_enabled)
+		if (ctx->dc_enabled && ctx->dc_pcc_active)
 			schedule_work(&ctx->dc_update_work);
 		return count;
 	}
@@ -1222,7 +1233,7 @@ static ssize_t hbm_store(struct device *dev, struct device_attribute *attr,
 
 	ctx->hbm_state = SAMSUNG_ONEPLUS_HBM_ON;
 	ctx->hbm_level = 5;
-	if (ctx->dc_enabled)
+	if (ctx->dc_enabled && ctx->dc_pcc_active)
 		schedule_work(&ctx->dc_update_work);
 	return count;
 }
@@ -1517,7 +1528,7 @@ static ssize_t hbm_brightness_store(struct device *dev, struct device_attribute 
 		goto restore_brightness;
 
 	ctx->hbm_state = SAMSUNG_ONEPLUS_HBM_BRIGHTNESS;
-	if (ctx->dc_enabled)
+	if (ctx->dc_enabled && ctx->dc_pcc_active)
 		schedule_work(&ctx->dc_update_work);
 	return count;
 
@@ -2057,7 +2068,7 @@ static void samsung_oneplus_gamma_capture(struct work_struct *work)
 			goto failed;
 	}
 	if (ctx->gamma_next < sizeof(ctx->gamma_flash)) {
-		schedule_delayed_work(&ctx->gamma_work, 1);
+		queue_delayed_work(system_power_efficient_wq, &ctx->gamma_work, 1);
 		goto out;
 	}
 
@@ -2295,6 +2306,7 @@ static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
 
 	ctx->applied_dbv = 0;
 	ctx->dbv_valid = false;
+	WRITE_ONCE(ctx->dc_pcc_active, false);
 	ctx->dc_restore_pending = false;
 	WRITE_ONCE(ctx->prepared, true);
 	return 0;
@@ -2356,6 +2368,7 @@ static int samsung_oneplus_dsc_unprepare(struct drm_panel *panel)
 		ctx->optical_hbm = false;
 		ctx->applied_dbv = 0;
 		ctx->dbv_valid = false;
+		WRITE_ONCE(ctx->dc_pcc_active, false);
 		ctx->dc_restore_pending = false;
 	}
 
@@ -2463,7 +2476,7 @@ static int samsung_oneplus_dsc_bl_update_status(struct backlight_device *bl)
 	} else {
 		ctx->dc_restore_pending = false;
 		ret = samsung_oneplus_dsc_write_brightness(ctx, brightness);
-		if (ctx->dc_enabled)
+		if (ctx->dc_enabled && ctx->dc_pcc_active)
 			schedule_work(&ctx->dc_update_work);
 	}
 
@@ -2471,7 +2484,7 @@ static int samsung_oneplus_dsc_bl_update_status(struct backlight_device *bl)
 	    (ctx->gamma_state == SAMSUNG_ONEPLUS_GAMMA_IDLE ||
 	     ctx->gamma_state == SAMSUNG_ONEPLUS_GAMMA_COLLECTING)) {
 		if (ctx->gamma_armed)
-			schedule_delayed_work(&ctx->gamma_work, 0);
+			queue_delayed_work(system_power_efficient_wq, &ctx->gamma_work, 0);
 		ctx->gamma_armed = true;
 	}
 
