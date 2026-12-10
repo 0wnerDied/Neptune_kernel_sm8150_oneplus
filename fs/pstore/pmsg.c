@@ -6,6 +6,7 @@
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/fs.h>
+#include <linux/qcom_early_wdt.h>
 #include <linux/uaccess.h>
 #include "internal.h"
 
@@ -31,6 +32,9 @@ static ssize_t write_pmsg(struct file *file, const char __user *buf,
 	mutex_lock(&pmsg_lock);
 	ret = psinfo->write_user(&record, buf);
 	mutex_unlock(&pmsg_lock);
+	if (ret >= 0)
+		qcom_early_wdt_cancel_boot_rescue();
+
 	return ret ? ret : count;
 }
 
