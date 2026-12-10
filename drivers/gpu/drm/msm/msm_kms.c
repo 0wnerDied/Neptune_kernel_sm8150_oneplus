@@ -27,7 +27,7 @@
 static const struct drm_mode_config_funcs mode_config_funcs = {
 	.fb_create = msm_framebuffer_create,
 	.atomic_check = msm_atomic_check,
-	.atomic_commit = drm_atomic_helper_commit,
+	.atomic_commit = msm_atomic_commit,
 };
 
 static const struct drm_mode_config_helper_funcs mode_config_helper_funcs = {
@@ -274,6 +274,9 @@ void msm_drm_kms_uninit(struct device *dev)
 	int i;
 
 	BUG_ON(!kms);
+
+	for (i = 0; i < ARRAY_SIZE(kms->pending_timers); i++)
+		msm_atomic_destroy_pending_timer(&kms->pending_timers[i]);
 
 	/* We must cancel and cleanup any pending vblank enable/disable
 	 * work before msm_irq_uninstall() to avoid work re-enabling an
