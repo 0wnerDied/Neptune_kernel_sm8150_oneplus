@@ -15,8 +15,11 @@ struct fuse_args;
 struct fuse_copy_state;
 struct fuse_backing_map;
 struct file;
+struct file_operations;
 struct folio;
 enum fuse_notify_code;
+
+extern const struct file_operations fuse_dev_operations;
 
 struct fuse_chan_param {
 	unsigned int minor;
@@ -86,7 +89,8 @@ void fuse_end_polls(struct fuse_conn *fc);
 int fuse_notify(struct fuse_conn *fc, enum fuse_notify_code code,
 		unsigned int size, struct fuse_copy_state *cs);
 
-int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map);
+int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map,
+		      bool v2);
 int fuse_backing_close(struct fuse_conn *fc, int backing_id);
 
 int fuse_copy_one(struct fuse_copy_state *cs, void *val, unsigned size);

@@ -949,6 +949,10 @@ static int fuse_opt_fd(struct fs_context *fsc, struct file *file)
 		return invalfc(fsc, "wrong user namespace for fuse device");
 
 	ctx->fud = fuse_dev_grab(file);
+	/* A privileged opener can delegate this ABI to its server. */
+	if (IS_ENABLED(CONFIG_FUSE_PASSTHROUGH) && !ctx->is_bdev)
+		ctx->allow_passthrough_v2 =
+			file_ns_capable(file, &init_user_ns, CAP_SYS_ADMIN);
 
 	return 0;
 }
@@ -1281,12 +1285,13 @@ static struct dentry *fuse_get_dentry(struct super_block *sb,
 
 	inode = ilookup5(sb, handle->nodeid, fuse_inode_eq, &fii);
 	if (!inode) {
+		static const struct qstr dot = { .name = ".", .len = 1 };
 		struct fuse_entry_out outarg;
 
 		if (!fc->export_support)
 			goto out_err;
 
-		err = fuse_lookup_name(sb, handle->nodeid, &QSTR("."), &outarg,
+		err = fuse_lookup_name(sb, handle->nodeid, &dot, &outarg,
 				       NULL, &inode);
 		if (err && err != -ENOENT)
 			goto out_err;
@@ -1610,8 +1615,20 @@ static void process_init_reply(struct fuse_args *args, int error)
 			    arg->max_stack_depth <= FILESYSTEM_MAX_STACK_DEPTH) {
 				fc->passthrough = 1;
 				fc->max_stack_depth = arg->max_stack_depth;
-				fm->sb->s_stack_depth = arg->max_stack_depth;
 			}
+			/*
+			 * Android 7.36 libfuse replies with flags2 without
+			 * echoing FUSE_INIT_EXT. Prefer native negotiation.
+			 */
+			if (!fc->passthrough && fc->allow_passthrough_v2 &&
+			    arg->minor >= 36 &&
+			    (arg->flags2 & FUSE_PASSTHROUGH_V2_EXT)) {
+				fc->passthrough = 1;
+				fc->passthrough_v2 = 1;
+				fc->max_stack_depth = FILESYSTEM_MAX_STACK_DEPTH;
+			}
+			if (fc->passthrough)
+				fm->sb->s_stack_depth = fc->max_stack_depth;
 			if (flags & FUSE_NO_EXPORT_SUPPORT)
 				fm->sb->s_export_op = &fuse_export_fid_operations;
 			if (flags & FUSE_ALLOW_IDMAP) {
@@ -1693,7 +1710,13 @@ static struct fuse_init_args *fuse_new_init(struct fuse_mount *fm)
 #endif
 	if (fm->fc->auto_submounts)
 		flags |= FUSE_SUBMOUNTS;
-	if (IS_ENABLED(CONFIG_FUSE_PASSTHROUGH))
+	/*
+	 * Android libfuse 7.40 negotiates V2 first, but formats OPEN and
+	 * CREATE replies using the advertised native capability. Offering
+	 * both loses the single-use backing ID before it reaches the kernel.
+	 */
+	if (IS_ENABLED(CONFIG_FUSE_PASSTHROUGH) &&
+	    !fm->fc->allow_passthrough_v2)
 		flags |= FUSE_PASSTHROUGH;
 
 	if (fuse_uring_enabled())
@@ -1701,6 +1724,8 @@ static struct fuse_init_args *fuse_new_init(struct fuse_mount *fm)
 
 	ia->in.flags = flags;
 	ia->in.flags2 = flags >> 32;
+	if (fm->fc->allow_passthrough_v2)
+		ia->in.flags2 |= FUSE_PASSTHROUGH_V2_EXT;
 
 	ia->args.opcode = FUSE_INIT;
 	ia->args.in_numargs = 1;
@@ -1978,6 +2003,13 @@ int fuse_fill_super_common(struct super_block *sb, struct fuse_fs_context *ctx)
 	fc->no_control = ctx->no_control;
 	fc->no_force_umount = ctx->no_force_umount;
 	fc->no_daemon = ctx->no_daemon;
+	/* Limit the V2 offer to vold's shared, lazytime media mounts. */
+	fc->allow_passthrough_v2 = ctx->allow_passthrough_v2 &&
+		uid_eq(ctx->user_id, GLOBAL_ROOT_UID) &&
+		gid_eq(ctx->group_id, GLOBAL_ROOT_GID) &&
+		ctx->allow_other && !ctx->default_permissions &&
+		ctx->rootmode == S_IFDIR && !sb->s_subtype &&
+		(sb->s_flags & SB_LAZYTIME);
 #ifdef CONFIG_FUSE_BPF
 	if (ctx->root_dir)
 		fm->sb->s_stack_depth = ctx->root_dir->f_inode->i_sb->s_stack_depth + 1;

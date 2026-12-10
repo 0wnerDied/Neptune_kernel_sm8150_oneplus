@@ -176,6 +176,7 @@ struct fuse_backing *fuse_passthrough_open(struct file *file, int backing_id)
 	struct fuse_conn *fc = ff->fm->fc;
 	struct fuse_backing *fb = NULL;
 	struct file *backing_file;
+	int flags = file->f_flags;
 	int err;
 
 	err = -EINVAL;
@@ -183,13 +184,26 @@ struct fuse_backing *fuse_passthrough_open(struct file *file, int backing_id)
 		goto out;
 
 	err = -ENOENT;
-	fb = fuse_backing_lookup(fc, backing_id);
+	if (fc->passthrough_v2)
+		fb = no_free_ptr(ff->args->v2_backing);
+	else
+		fb = fuse_backing_lookup(fc, backing_id);
 	if (!fb)
 		goto out;
 
+	if (fc->passthrough_v2) {
+		if (file->f_mode & (FMODE_READ | FMODE_WRITE) & ~fb->file->f_mode) {
+			err = -EACCES;
+			fuse_backing_put(fb);
+			goto out;
+		}
+		/* MediaProvider can clear O_DIRECT on its lower descriptor. */
+		flags = (flags & O_ACCMODE) |
+			(READ_ONCE(fb->file->f_flags) & ~O_ACCMODE);
+	}
+
 	/* Allocate backing file per fuse file to store fuse path */
-	backing_file = backing_file_open(file, file->f_flags,
-					 &fb->file->f_path, fb->cred);
+	backing_file = backing_file_open(file, flags, &fb->file->f_path, fb->cred);
 	err = PTR_ERR(backing_file);
 	if (IS_ERR(backing_file)) {
 		fuse_backing_put(fb);
