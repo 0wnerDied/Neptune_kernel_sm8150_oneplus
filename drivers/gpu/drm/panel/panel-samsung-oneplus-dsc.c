@@ -28,6 +28,7 @@
 
 #include <drm/display/drm_dsc.h>
 #include <drm/display/drm_dsc_helper.h>
+#include <drm/drm_atomic.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_drv.h>
@@ -49,6 +50,8 @@
 #define SAMSUNG_ONEPLUS_DEFAULT_DC_FLOOR	260U
 #define SAMSUNG_ONEPLUS_DEFAULT_DC_MIN_PCC	5161U
 #define SAMSUNG_ONEPLUS_MAX_RGB_OFFSET_PPM	250000
+#define SAMSUNG_ONEPLUS_ESD_INTERVAL_MS		5000
+#define SAMSUNG_ONEPLUS_ESD_POWER_MODE		0x9f
 
 enum samsung_oneplus_gamma_state {
 	SAMSUNG_ONEPLUS_GAMMA_IDLE,
@@ -107,6 +110,12 @@ enum samsung_oneplus_legacy_power {
 	SAMSUNG_ONEPLUS_POWER_ON,
 	SAMSUNG_ONEPLUS_POWER_DOZE,
 	SAMSUNG_ONEPLUS_POWER_DOZE_SUSPEND,
+};
+
+enum samsung_oneplus_esd_state {
+	SAMSUNG_ONEPLUS_ESD_CHECK,
+	SAMSUNG_ONEPLUS_ESD_CONFIRM,
+	SAMSUNG_ONEPLUS_ESD_ATTEMPTED,
 };
 
 struct samsung_oneplus_dsc {
@@ -177,6 +186,9 @@ struct samsung_oneplus_dsc {
 	u8 control_display;
 	bool shutting_down;
 	bool prepared;
+	bool esd_ready;
+	enum samsung_oneplus_esd_state esd_state;
+	struct delayed_work esd_work;
 	bool panel_ops_registered;
 	bool fingerprint_registered;
 	bool dc_registered;
@@ -273,6 +285,20 @@ static void samsung_oneplus_publish_vrefresh(struct samsung_oneplus_dsc *ctx,
 	}
 }
 
+static bool samsung_oneplus_esd_active(struct samsung_oneplus_dsc *ctx)
+{
+	return READ_ONCE(ctx->esd_ready) &&
+	       READ_ONCE(ctx->prepared) && READ_ONCE(ctx->brightness) &&
+	       READ_ONCE(ctx->power_state) == MSM_DPU_PANEL_ON;
+}
+
+static void samsung_oneplus_queue_esd(struct samsung_oneplus_dsc *ctx)
+{
+	if (samsung_oneplus_esd_active(ctx))
+		queue_delayed_work(system_freezable_power_efficient_wq, &ctx->esd_work,
+				   msecs_to_jiffies(SAMSUNG_ONEPLUS_ESD_INTERVAL_MS));
+}
+
 static void samsung_oneplus_publish_power_state(struct samsung_oneplus_dsc *ctx,
 						enum msm_dpu_panel_power_state state)
 {
@@ -290,6 +316,7 @@ static void samsung_oneplus_publish_power_state(struct samsung_oneplus_dsc *ctx,
 	prev = atomic_xchg(&samsung_oneplus_power_state, state);
 	if (prev != state)
 		blocking_notifier_call_chain(&samsung_oneplus_panel_notifier, state, NULL);
+	samsung_oneplus_queue_esd(ctx);
 }
 
 static inline
@@ -2271,6 +2298,143 @@ static const struct msm_dpu_panel_ops samsung_oneplus_panel_ops = {
 	.lp_mode_changed = samsung_oneplus_lp_mode_changed,
 };
 
+static bool samsung_oneplus_esd_check(struct samsung_oneplus_dsc *ctx)
+{
+	u8 mode = 0;
+	ssize_t ret;
+
+	guard(mutex)(&ctx->io_lock);
+	if (!samsung_oneplus_esd_active(ctx) || ctx->optical_hbm ||
+	    ctx->force_screenfp || ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_ON ||
+	    ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_BRIGHTNESS) {
+		if (ctx->esd_state == SAMSUNG_ONEPLUS_ESD_CONFIRM)
+			ctx->esd_state = SAMSUNG_ONEPLUS_ESD_CHECK;
+		return false;
+	}
+
+	ret = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_POWER_MODE, &mode, sizeof(mode));
+	if (ret == 1 && mode == SAMSUNG_ONEPLUS_ESD_POWER_MODE) {
+		ctx->esd_state = SAMSUNG_ONEPLUS_ESD_CHECK;
+		return false;
+	}
+
+	switch (ctx->esd_state) {
+	case SAMSUNG_ONEPLUS_ESD_CHECK:
+		ctx->esd_state = SAMSUNG_ONEPLUS_ESD_CONFIRM;
+		return false;
+	case SAMSUNG_ONEPLUS_ESD_CONFIRM:
+		dev_warn_ratelimited(&ctx->dsi->dev,
+				     "ESD check failed: power mode 0x%02x (%zd)\n",
+				     mode, ret);
+		return true;
+	case SAMSUNG_ONEPLUS_ESD_ATTEMPTED:
+		return false;
+	}
+
+	return false;
+}
+
+static int samsung_oneplus_esd_poll(struct samsung_oneplus_dsc *ctx,
+				    struct drm_connector *connector,
+				    struct drm_modeset_acquire_ctx *acquire)
+{
+	struct drm_device *dev = connector->dev;
+	struct drm_crtc_state *crtc_state;
+	struct drm_atomic_commit *state;
+	struct drm_crtc *crtc;
+	int ret;
+
+	ret = drm_modeset_lock(&dev->mode_config.connection_mutex, acquire);
+	if (ret)
+		return ret;
+
+	if (!READ_ONCE(dev->registered) || !connector->state ||
+	    connector->state->legacy_lp_mode != DRM_CONNECTOR_LEGACY_LP_ON)
+		return 0;
+
+	crtc = connector->state->crtc;
+	if (!crtc)
+		return 0;
+
+	ret = drm_modeset_lock(&crtc->mutex, acquire);
+	if (ret)
+		return ret;
+
+	crtc_state = crtc->state;
+	if (!crtc_state->active || crtc_state->self_refresh_active ||
+	    crtc_state->connector_mask != drm_connector_mask(connector) ||
+	    (crtc_state->commit && !completion_done(&crtc_state->commit->hw_done)) ||
+	    !samsung_oneplus_esd_check(ctx))
+		return 0;
+
+	state = drm_atomic_commit_alloc(dev);
+	if (!state)
+		return -ENOMEM;
+
+	state->acquire_ctx = acquire;
+	crtc_state = drm_atomic_get_crtc_state(state, crtc);
+	if (IS_ERR(crtc_state)) {
+		ret = PTR_ERR(crtc_state);
+		goto put_commit;
+	}
+
+	/* Retrain this connector even when the current mode can switch seamlessly. */
+	crtc_state->connectors_changed = true;
+	ret = drm_atomic_commit(state);
+	if (!ret) {
+		scoped_guard(mutex, &ctx->io_lock)
+			ctx->esd_state = SAMSUNG_ONEPLUS_ESD_ATTEMPTED;
+	}
+
+put_commit:
+	drm_atomic_commit_put(state);
+	return ret;
+}
+
+static void samsung_oneplus_esd_work(struct work_struct *work)
+{
+	struct samsung_oneplus_dsc *ctx =
+		container_of(to_delayed_work(work), struct samsung_oneplus_dsc, esd_work);
+	struct drm_modeset_acquire_ctx acquire;
+	struct drm_connector *connector = NULL;
+	struct drm_device *dev;
+	int ret, idx;
+
+	if (!samsung_oneplus_esd_active(ctx))
+		return;
+
+	scoped_guard(mutex, &ctx->sysfs_lock) {
+		if (ctx->panel_ops_registered && ctx->sysfs_connector) {
+			connector = ctx->sysfs_connector;
+			drm_dev_get(connector->dev);
+			drm_connector_get(connector);
+		}
+	}
+	if (!connector)
+		goto requeue;
+
+	dev = connector->dev;
+	if (drm_dev_enter(dev, &idx)) {
+		drm_modeset_acquire_init(&acquire, 0);
+		do {
+			ret = samsung_oneplus_esd_poll(ctx, connector, &acquire);
+			if (ret != -EDEADLK)
+				break;
+			ret = drm_modeset_backoff(&acquire);
+		} while (!ret);
+		drm_modeset_drop_locks(&acquire);
+		drm_modeset_acquire_fini(&acquire);
+		drm_dev_exit(idx);
+		if (ret)
+			dev_err_ratelimited(&ctx->dsi->dev, "ESD recovery failed: %d\n", ret);
+	}
+
+	drm_connector_put(connector);
+	drm_dev_put(dev);
+requeue:
+	samsung_oneplus_queue_esd(ctx);
+}
+
 static void samsung_oneplus_dsc_remove_connector_attrs(struct samsung_oneplus_dsc *ctx)
 {
 	struct drm_connector *connector = ctx->sysfs_connector;
@@ -2305,6 +2469,9 @@ static void samsung_oneplus_dsc_remove_connector_attrs(struct samsung_oneplus_ds
 static void samsung_oneplus_dsc_stop_connector_attrs(void *data)
 {
 	struct samsung_oneplus_dsc *ctx = data;
+
+	WRITE_ONCE(ctx->esd_ready, false);
+	disable_delayed_work_sync(&ctx->esd_work);
 
 	guard(mutex)(&ctx->sysfs_lock);
 	ctx->shutting_down = true;
@@ -2894,6 +3061,8 @@ static int samsung_oneplus_dsc_unprepare(struct drm_panel *panel)
 				dev_warn(dev, "Failed to turn off HBM: %d\n", ret);
 		}
 		WRITE_ONCE(ctx->prepared, false);
+		if (ctx->esd_state == SAMSUNG_ONEPLUS_ESD_CONFIRM)
+			ctx->esd_state = SAMSUNG_ONEPLUS_ESD_CHECK;
 		WRITE_ONCE(ctx->fp_dim_restore_pending, false);
 		ret = samsung_oneplus_dsc_off(ctx);
 		if (ret < 0)
@@ -2971,6 +3140,7 @@ static int samsung_oneplus_dsc_bl_update_status(struct backlight_device *bl)
 	samsung_oneplus_sensor_report(&ctx->bl_sensor, brightness);
 	prev_brightness = ctx->brightness;
 	WRITE_ONCE(ctx->brightness, brightness);
+	samsung_oneplus_queue_esd(ctx);
 	if (!ctx->prepared) {
 		ctx->dc_restore_pending = false;
 		return 0;
@@ -3428,8 +3598,14 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return ret;
 
-	return devm_add_action_or_reset(dev, samsung_oneplus_dsc_stop_connector_attrs,
-					ctx);
+	INIT_DELAYED_WORK(&ctx->esd_work, samsung_oneplus_esd_work);
+	ret = devm_add_action_or_reset(dev, samsung_oneplus_dsc_stop_connector_attrs, ctx);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(ctx->esd_ready, true);
+	samsung_oneplus_queue_esd(ctx);
+	return 0;
 }
 
 static const struct of_device_id samsung_oneplus_dsc_of_match[] = {
