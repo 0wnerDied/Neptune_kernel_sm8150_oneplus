@@ -740,9 +740,16 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
 			return -EINVAL;
 		}
 
+		/* Older hosts lack both QUniPro and PA_LOCAL_TX_LCC_ENABLE. */
+		if (host->hw_ver.major < 2)
+			break;
+
 		err = ufs_qcom_set_core_clk_ctrl(hba, true, ULONG_MAX);
-		if (err)
-			dev_err(hba->dev, "cfg core clk ctrl failed\n");
+		if (err) {
+			dev_err(hba->dev, "failed to configure UniPro clock: %d\n",
+				err);
+			return err;
+		}
 		/*
 		 * Some UFS devices (and may be host) have issues if LCC is
 		 * enabled. So we are setting PA_Local_TX_LCC_Enable to 0
