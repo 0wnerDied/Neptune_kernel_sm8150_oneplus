@@ -30,6 +30,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_iommu.h>
 #include <linux/pci.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -1201,6 +1202,70 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
 	}
 }
 
+static int arm_smmu_map_unmanaged_direct_regions(struct iommu_domain *domain,
+						 struct device *dev)
+{
+	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
+	struct io_pgtable_ops *ops = smmu_domain->pgtbl_ops;
+	struct iommu_resv_region *entry;
+	LIST_HEAD(resv_regions);
+	size_t pgsize;
+	bool mapped_any = false;
+	int ret = 0;
+
+	if (domain->type != IOMMU_DOMAIN_UNMANAGED || !ops || !dev->of_node ||
+	    !domain->pgsize_bitmap)
+		return 0;
+
+	pgsize = BIT(__ffs(domain->pgsize_bitmap));
+	of_iommu_get_resv_regions(dev, &resv_regions);
+
+	list_for_each_entry(entry, &resv_regions, list) {
+		phys_addr_t paddr, end;
+
+		if (entry->type != IOMMU_RESV_DIRECT &&
+		    entry->type != IOMMU_RESV_DIRECT_RELAXABLE)
+			continue;
+
+		paddr = ALIGN_DOWN(entry->start, pgsize);
+		end = ALIGN(entry->start + entry->length, pgsize);
+
+		while (paddr < end) {
+			size_t max_run = min_t(size_t, (end - paddr) / pgsize, 512UL);
+			size_t run = 0;
+			size_t mapped = 0;
+
+			if (ops->iova_to_phys(ops, paddr)) {
+				paddr += pgsize;
+				continue;
+			}
+
+			while (run < max_run &&
+			       !ops->iova_to_phys(ops, paddr + run * pgsize))
+				run++;
+
+			ret = ops->map_pages(ops, paddr, paddr, pgsize, run,
+					     entry->prot, GFP_KERNEL, &mapped);
+			if (ret)
+				goto out_put;
+			if (!mapped) {
+				ret = -EINVAL;
+				goto out_put;
+			}
+
+			mapped_any = true;
+			paddr += mapped;
+		}
+	}
+
+	if (mapped_any && smmu_domain->flush_ops)
+		smmu_domain->flush_ops->tlb_flush_all(smmu_domain);
+
+out_put:
+	iommu_put_resv_regions(dev, &resv_regions);
+	return ret;
+}
+
 static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev,
 			       struct iommu_domain *old)
 {
@@ -1240,6 +1305,10 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev,
 		ret = -EINVAL;
 		goto rpm_put;
 	}
+
+	ret = arm_smmu_map_unmanaged_direct_regions(domain, dev);
+	if (ret)
+		goto rpm_put;
 
 	/* Looks ok, so add the device to the domain */
 	arm_smmu_master_install_s2crs(cfg, S2CR_TYPE_TRANS,
