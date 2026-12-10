@@ -19,6 +19,7 @@
 #include <uapi/linux/input-event-codes.h>
 #include "common.h"
 #include "qdsp6/q6afe.h"
+#include "qdsp6/q6lsm.h"
 #include "qdsp6/q6afe-proxy.h"
 #include "qdsp6/q6elliptic.h"
 #include "qdsp6/q6routing.h"
@@ -555,7 +556,7 @@ static int sdm845_slim_snd_hw_params(struct snd_pcm_substream *substream,
 
 		if (sdm845_is_guacamole_card(rtd->card) &&
 		    (cpu_dai->id == SLIMBUS_6_RX || cpu_dai->id == SLIMBUS_0_TX ||
-		     cpu_dai->id == SLIMBUS_1_TX ||
+		     cpu_dai->id == SLIMBUS_1_TX || cpu_dai->id == SLIMBUS_5_TX ||
 		     guacamole_is_ultrasound_tx(rtd->card, rtd->dai_link)) &&
 		    (playback ? rx_ch_cnt : tx_ch_cnt) != params_channels(params))
 			return -EINVAL;
@@ -1242,6 +1243,7 @@ static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 			snd_mask_none(fmt);
 			break;
 		case SLIMBUS_0_RX:
+		case SLIMBUS_5_TX:
 			channels->min = 1;
 			channels->max = 1;
 			snd_mask_none(fmt);
@@ -1278,7 +1280,7 @@ static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	}
 	snd_mask_set_format(fmt, format);
 
-	return 0;
+	return q6lsm_be_params(rtd, params);
 }
 
 static const struct snd_soc_dapm_widget sdm845_snd_widgets[] = {
@@ -1305,6 +1307,12 @@ static void sdm845_add_ops(struct snd_soc_card *card)
 		bool ultrasound_tx = guacamole_is_ultrasound_tx(card, link);
 
 		if (sdm845_is_guacamole_card(card)) {
+			if (of_device_is_compatible(link->cpus[0].of_node, "qcom,q6lsm")) {
+				link->dpcm_late_be = 1;
+				link->capture_only = 1;
+				link->trigger[SNDRV_PCM_STREAM_CAPTURE] = SND_SOC_DPCM_TRIGGER_POST;
+				continue;
+			}
 			switch (link->id) {
 			case AFE_PROXY_PLAYBACK:
 			case AFE_PROXY_CAPTURE:

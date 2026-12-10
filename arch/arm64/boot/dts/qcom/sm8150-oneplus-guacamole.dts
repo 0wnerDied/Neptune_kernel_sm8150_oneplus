@@ -363,3 +363,4 @@
 
 		platform {
 			sound-dai = <&q6routing 0>;
+#include "sm8150-oneplus-guacamole-listen.dtsi"

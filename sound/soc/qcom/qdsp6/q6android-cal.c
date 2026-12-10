@@ -17,6 +17,7 @@
 #include "q6afe.h"
 #include "q6core.h"
 #include "q6dsp-dma.h"
+#include "q6lsm.h"
 #include "q6voice.h"
 
 DEFINE_FREE(q6cal_dma_buf_put, struct dma_buf *,
@@ -168,6 +169,9 @@ static int q6cal_drop_slot(struct q6cal_slot *slot)
 
 	switch (route->target) {
 	case Q6CAL_DMA_ONLY:
+		if (alloc->hdr.cal_type == LSM_CUST_TOPOLOGY_CAL_TYPE ||
+		    alloc->hdr.cal_type == LSM_CAL_TYPE)
+			q6lsm_set_calibration(alloc->hdr.cal_type, number, 0, 0, 0, NULL, 0);
 		q6dsp_dma_release_buffer(slot->lease, false);
 		break;
 	case Q6CAL_VOICE:
@@ -328,7 +332,8 @@ static int q6cal_set(struct q6cal *cal, struct q6cal_slot *slot,
 		     const struct audio_cal_basic *request, size_t size)
 {
 	const struct q6cal_route *route = &q6cal_routes[request->hdr.cal_type];
-	bool listen = q6cal_is_lsm_audproc(request->hdr.cal_type);
+	int type = request->hdr.cal_type;
+	bool listen = q6cal_is_lsm_audproc(type);
 	struct device *dev = slot->service;
 	u32 bytes = request->cal_type.cal_data.cal_size;
 	int ret;
@@ -340,10 +345,31 @@ static int q6cal_set(struct q6cal *cal, struct q6cal_slot *slot,
 	if (request->hdr.cal_type == CORE_CUSTOM_TOPOLOGIES_CAL_TYPE)
 		return q6core_legacy_topology(dev, Q6CORE_TOPOLOGY_SET, request, size,
 					     slot->buffer);
+	if (type == LSM_CAL_TYPE || type == LSM_CUST_TOPOLOGY_CAL_TYPE) {
+		const struct audio_cal_lsm *cal = (const void *)request;
+		u32 app = 0;
+		u32 acdb_id = 0;
+
+		if (type == LSM_CAL_TYPE) {
+			if (bytes && cal->cal_type.cal_info.app_type <= 0)
+				return -EINVAL;
+			app = cal->cal_type.cal_info.app_type;
+			acdb_id = cal->cal_type.cal_info.acdb_id;
+		}
+		ret = dma_buf_begin_cpu_access(slot->buffer, DMA_TO_DEVICE);
+		if (ret)
+			return ret;
+		ret = dma_buf_end_cpu_access(slot->buffer, DMA_TO_DEVICE);
+		if (ret)
+			return ret;
+		return q6lsm_set_calibration(type, request->cal_type.cal_hdr.buffer_number,
+					    app, acdb_id, 0, slot->buffer, bytes);
+	}
 	if (request->hdr.cal_type != ADM_CUST_TOPOLOGY_CAL_TYPE &&
 	    request->hdr.cal_type != ADM_AUDPROC_CAL_TYPE &&
 	    request->hdr.cal_type != AFE_COMMON_RX_CAL_TYPE &&
-	    request->hdr.cal_type != AFE_COMMON_TX_CAL_TYPE && !listen)
+	    request->hdr.cal_type != AFE_COMMON_TX_CAL_TYPE &&
+	    request->hdr.cal_type != AFE_LSM_TX_CAL_TYPE && !listen)
 		return -EOPNOTSUPP;
 
 	if (bytes) {
@@ -357,11 +383,12 @@ static int q6cal_set(struct q6cal *cal, struct q6cal_slot *slot,
 	if (request->hdr.cal_type == ADM_CUST_TOPOLOGY_CAL_TYPE)
 		return q6adm_set_custom_topology(dev, bytes);
 	if (request->hdr.cal_type == AFE_COMMON_RX_CAL_TYPE ||
-	    request->hdr.cal_type == AFE_COMMON_TX_CAL_TYPE) {
+	    request->hdr.cal_type == AFE_COMMON_TX_CAL_TYPE ||
+	    request->hdr.cal_type == AFE_LSM_TX_CAL_TYPE) {
 		const struct audio_cal_afe *afe = (const void *)request;
 		const struct audio_cal_info_afe *info = &afe->cal_type.cal_info;
 		struct device *adm = q6cal_get_service(cal, &cal->q6adm, "qcom,q6adm");
-		int path = route->type == Q6AFE_CAL_COMMON_TX ? TX_DEVICE : RX_DEVICE;
+		int path = route->type == Q6AFE_CAL_COMMON_RX ? RX_DEVICE : TX_DEVICE;
 
 		if (!adm)
 			return -ENODEV;
@@ -505,23 +532,36 @@ static int q6cal_execute(struct q6cal *cal, enum q6cal_ioctl_number nr,
 		return q6cal_voice_topology(nr, request);
 	if (column_type != Q6VOICE_CAL_TYPES)
 		return q6cal_voice_columns(nr, column_type, request);
+	if (nr == Q6CAL_SET_NR && request->hdr.cal_type == LSM_TOPOLOGY_CAL_TYPE) {
+		const struct audio_cal_lsm_top *top = (const void *)request;
+		const struct audio_cal_info_lsm_top *info = &top->cal_type.cal_info;
+
+		if (body->cal_data.cal_size || body->cal_data.mem_handle > 0 || info->app_type <= 0)
+			return -EINVAL;
+		return q6lsm_set_calibration(LSM_TOPOLOGY_CAL_TYPE, body->cal_hdr.buffer_number,
+					    info->app_type, info->acdb_id, info->topology, NULL, 0);
+	}
 	if (nr == Q6CAL_SET_NR && (request->hdr.cal_type == ADM_TOPOLOGY_CAL_TYPE ||
 				  request->hdr.cal_type == ADM_LSM_TOPOLOGY_CAL_TYPE)) {
 		adm = q6cal_get_service(cal, &cal->q6adm, "qcom,q6adm");
 		return adm ? q6adm_set_legacy_topology(adm, request, size) : -ENODEV;
 	}
-	if (nr == Q6CAL_SET_NR && request->hdr.cal_type == AFE_TOPOLOGY_CAL_TYPE) {
+	if (nr == Q6CAL_SET_NR && (request->hdr.cal_type == AFE_TOPOLOGY_CAL_TYPE ||
+				  request->hdr.cal_type == AFE_LSM_TOPOLOGY_CAL_TYPE)) {
 		const struct audio_cal_afe_top *afe_top = (const void *)request;
 		const struct audio_cal_info_afe_top *info = &afe_top->cal_type.cal_info;
 		struct device *afe = q6cal_get_service(cal, &cal->q6afe, "qcom,q6afe");
+		bool listen = request->hdr.cal_type == AFE_LSM_TOPOLOGY_CAL_TYPE;
 
 		if (body->cal_data.cal_size || body->cal_data.mem_handle > 0 ||
 		    info->acdb_id <= 0 ||
 		    (info->path != RX_DEVICE && info->path != TX_DEVICE))
 			return -EINVAL;
-		return afe ? q6afe_set_device_topology(afe, body->cal_hdr.buffer_number,
-						       info->path == TX_DEVICE, info->acdb_id,
-						       info->topology) : -ENODEV;
+		if (!afe)
+			return -ENODEV;
+		return q6afe_set_device_topology(afe, body->cal_hdr.buffer_number,
+						 info->path == TX_DEVICE, info->acdb_id,
+						 info->topology, listen);
 	}
 	if (q6cal_routes[request->hdr.cal_type].target == Q6CAL_UNSUPPORTED)
 		return -EOPNOTSUPP;
@@ -594,10 +634,16 @@ static long q6cal_ioctl_common(struct file *file, unsigned int cmd, void __user 
 	else if (nr == Q6CAL_SET_NR && (request->hdr.cal_type == ADM_AUDPROC_CAL_TYPE ||
 				       q6cal_is_lsm_audproc(request->hdr.cal_type)))
 		expected = sizeof(struct audio_cal_audproc);
-	else if (nr == Q6CAL_SET_NR && request->hdr.cal_type == AFE_TOPOLOGY_CAL_TYPE)
+	else if (nr == Q6CAL_SET_NR && (request->hdr.cal_type == AFE_TOPOLOGY_CAL_TYPE ||
+				       request->hdr.cal_type == AFE_LSM_TOPOLOGY_CAL_TYPE))
 		expected = sizeof(struct audio_cal_afe_top);
+	else if (nr == Q6CAL_SET_NR && request->hdr.cal_type == LSM_TOPOLOGY_CAL_TYPE)
+		expected = sizeof(struct audio_cal_lsm_top);
+	else if (nr == Q6CAL_SET_NR && request->hdr.cal_type == LSM_CAL_TYPE)
+		expected = sizeof(struct audio_cal_lsm);
 	else if (nr == Q6CAL_SET_NR && (request->hdr.cal_type == AFE_COMMON_RX_CAL_TYPE ||
-				       request->hdr.cal_type == AFE_COMMON_TX_CAL_TYPE))
+				       request->hdr.cal_type == AFE_COMMON_TX_CAL_TYPE ||
+				       request->hdr.cal_type == AFE_LSM_TX_CAL_TYPE))
 		expected = sizeof(struct audio_cal_afe);
 	else if (nr == Q6CAL_SET_NR && q6cal_routes[request->hdr.cal_type].target == Q6CAL_VOICE) {
 		switch (q6cal_routes[request->hdr.cal_type].type) {
@@ -612,7 +658,8 @@ static long q6cal_ioctl_common(struct file *file, unsigned int cmd, void __user 
 			break;
 		}
 	} else if (nr == Q6CAL_SET_NR && request->hdr.cal_type != CORE_CUSTOM_TOPOLOGIES_CAL_TYPE &&
-		 request->hdr.cal_type != ADM_CUST_TOPOLOGY_CAL_TYPE)
+		 request->hdr.cal_type != ADM_CUST_TOPOLOGY_CAL_TYPE &&
+		 request->hdr.cal_type != LSM_CUST_TOPOLOGY_CAL_TYPE)
 		return -EOPNOTSUPP;
 	if (size != expected)
 		return -EINVAL;
@@ -661,6 +708,7 @@ static int q6cal_release(struct inode *inode, struct file *file)
 			list_for_each_entry_safe(slot, next, &cal->slots, node)
 				q6cal_drop_slot(slot);
 			cal->adm_instance_id = -1;
+			q6lsm_clear_calibration();
 		}
 	}
 	kref_put(&cal->refs, q6cal_free);
@@ -725,6 +773,7 @@ static void q6cal_remove(struct platform_device *pdev)
 		put_device(cal->q6afe);
 		cal->q6afe = NULL;
 		cal->adm_instance_id = -1;
+		q6lsm_clear_calibration();
 	}
 	kref_put(&cal->refs, q6cal_free);
 }

@@ -46,6 +46,14 @@
 #define AFE_PORT_CMD_SET_PARAM_V2	0x000100EF
 #define AFE_PORT_CMD_SET_PARAM_V3	0x000100FA
 #define AFE_SVC_CMD_SET_PARAM		0x000100f3
+#define AFE_SVC_CMD_SET_PARAM_V2		0x000100fc
+#define AFE_MODULE_HW_MAD		0x00010230
+#define AFE_PARAM_ID_HW_MAD_CTRL		0x00010232
+#define AFE_PARAM_ID_SLIMBUS_SLAVE_PORT_CFG	0x00010233
+#define AFE_MODULE_CDC_DEV_CFG		0x00010234
+#define AFE_PARAM_ID_CDC_REG_CFG		0x00010236
+#define AFE_PARAM_ID_CDC_REG_CFG_INIT	0x00010237
+#define AFE_PARAM_ID_CDC_REG_PAGE_CFG	0x00010296
 #define AFE_PORT_CMDRSP_GET_PARAM_V2	0x00010106
 #define AFE_PARAM_ID_HDMI_CONFIG	0x00010210
 #define AFE_MODULE_AUDIO_DEV_INTERFACE	0x0001020C
@@ -471,6 +479,7 @@ struct q6afe_calibration_topology {
 	u32 acdb_id;
 	u32 topology;
 	bool capture;
+	bool listen;
 };
 
 struct q6afe_calibration_reply {
@@ -861,6 +870,9 @@ struct q6afe_port {
 	int token;
 	int id;
 	int cfg_type;
+	u16 mad_mode;
+	bool mad_instance;
+	bool mad_active;
 	struct q6afe *afe;
 	struct q6afe_proxy_events __rcu *proxy_events;
 	struct kref refcount;
@@ -1606,7 +1618,7 @@ EXPORT_SYMBOL_GPL(q6afe_unmap_calibration);
 /**
  * q6afe_set_common_calibration() - Publish a synchronized AFE table
  * @dev: native AFE APR device held by the caller
- * @type: common RX or TX calibration type
+ * @type: common or Listen calibration type
  * @slot: the loader's mapped slot
  * @acdb_id: ACDB device selected by the loader
  * @rate: hardware port sample rate
@@ -1621,7 +1633,7 @@ int q6afe_set_common_calibration(struct device *dev, enum q6afe_calibration_type
 	struct q6afe_calibration_slot *cal;
 	struct q6afe *afe;
 
-	if (type != Q6AFE_CAL_COMMON_RX && type != Q6AFE_CAL_COMMON_TX)
+	if (type != Q6AFE_CAL_COMMON_RX && type != Q6AFE_CAL_COMMON_TX && type != Q6AFE_CAL_LSM_TX)
 		return -EINVAL;
 	if (size && (!acdb_id || !rate || !IS_ALIGNED(size, sizeof(u32)) ||
 	    (!instance_id_supported && size > U16_MAX)))
@@ -1651,15 +1663,17 @@ EXPORT_SYMBOL_GPL(q6afe_set_common_calibration);
  * @capture: true for a capture topology
  * @acdb_id: ACDB device identifier
  * @topology: registered DSP topology identifier
+ * @listen: topology metadata from the Listen calibration table
  *
  * Return: zero on success or a negative errno.
  */
-int q6afe_set_device_topology(struct device *dev, u32 slot, bool capture, u32 acdb_id, u32 topology)
+int q6afe_set_device_topology(struct device *dev, u32 slot, bool capture, u32 acdb_id,
+			      u32 topology, bool listen)
 {
 	struct q6afe_calibration_topology *entry, *selected = NULL;
 	struct q6afe *afe;
 
-	if (!acdb_id || !topology)
+	if (!acdb_id || (!topology && !listen) || (listen && !capture))
 		return -EINVAL;
 	guard(device)(dev);
 	if (dev->driver != &qcom_q6afe_driver.driver || !device_is_bound(dev))
@@ -1667,10 +1681,17 @@ int q6afe_set_device_topology(struct device *dev, u32 slot, bool capture, u32 ac
 	afe = dev_get_drvdata(dev);
 	guard(mutex)(&afe->lock);
 	list_for_each_entry(entry, &afe->cal_topologies, node) {
-		if (entry->slot == slot) {
+		if (entry->slot == slot && entry->listen == listen) {
 			selected = entry;
 			break;
 		}
+	}
+	if (!topology) {
+		if (selected) {
+			list_del(&selected->node);
+			kfree(selected);
+		}
+		return 0;
 	}
 	if (!selected) {
 		selected = kzalloc_obj(*selected);
@@ -1680,6 +1701,7 @@ int q6afe_set_device_topology(struct device *dev, u32 slot, bool capture, u32 ac
 		list_add_tail(&selected->node, &afe->cal_topologies);
 	}
 	selected->capture = capture;
+	selected->listen = listen;
 	selected->acdb_id = acdb_id;
 	selected->topology = topology;
 	return 0;
@@ -1738,6 +1760,213 @@ static int q6afe_set_inband_param(struct q6afe *afe, struct q6dsp_dma_lease *lea
 	packet->hdr.pkt_size = offset + header_size + size;
 	return q6afe_send_sync(afe, lease, (struct apr_pkt *)packet, NULL, NULL);
 }
+
+struct q6afe_cdc_register {
+	__le32 version;
+	__le32 address;
+	__le32 field;
+	__le32 mask;
+	__le16 bits;
+	__le16 scale;
+};
+
+#define TAVIL_MAD_REGISTER(addr, field, mask, scale) \
+	{ cpu_to_le32(1), cpu_to_le32(0x800 + (addr)), cpu_to_le32(field), \
+	  cpu_to_le32(mask), cpu_to_le16(8), cpu_to_le16(scale) }
+
+/* WCD934x legacy register fields consumed by the AFE hardware MAD service. */
+static const struct q6afe_cdc_register q6afe_tavil_mad_registers[] = {
+	TAVIL_MAD_REGISTER(0x281, 4, 0x01, 0),
+	TAVIL_MAD_REGISTER(0x285, 7, 0x0f, 0),
+	TAVIL_MAD_REGISTER(0x286, 10, 0x01, 0),
+	TAVIL_MAD_REGISTER(0x401, 13, 0x02, 0),
+	TAVIL_MAD_REGISTER(0x424, 18, 0x01, 0),
+	TAVIL_MAD_REGISTER(0x42c, 23, 0x01, 0),
+	TAVIL_MAD_REGISTER(0x434, 28, 0x01, 0),
+	TAVIL_MAD_REGISTER(0x050, 33, 0x1e, 1),
+	TAVIL_MAD_REGISTER(0x050, 34, 0x01, 1),
+	TAVIL_MAD_REGISTER(0x040, 35, 0x1e, 1),
+	TAVIL_MAD_REGISTER(0x040, 36, 0x01, 1),
+	TAVIL_MAD_REGISTER(0xa0b, 41, 0x04, 0),
+	TAVIL_MAD_REGISTER(0xa0b, 42, 0x08, 0),
+	TAVIL_MAD_REGISTER(0xa0e, 43, 0xff, 0),
+	TAVIL_MAD_REGISTER(0x100, 37, 0xff, 4),
+	TAVIL_MAD_REGISTER(0x101, 38, 0xff, 4),
+	TAVIL_MAD_REGISTER(0x180, 39, 0xff, 4),
+	TAVIL_MAD_REGISTER(0x181, 40, 0xff, 4),
+};
+
+static int q6afe_mad_service_param(struct q6afe *afe, bool instance_id, u32 param_id,
+				     const void *data, size_t size)
+{
+	struct {
+		struct apr_hdr hdr;
+		__le32 memory[4];
+		u8 payload[sizeof(struct q6afe_param_v3) + sizeof(struct q6afe_cdc_register)];
+	} __packed pkt = {};
+	unsigned int bytes;
+
+	if (size > sizeof(struct q6afe_cdc_register))
+		return -EINVAL;
+
+	if (instance_id) {
+		const struct q6afe_param_v3 param = {
+			.module = cpu_to_le32(AFE_MODULE_CDC_DEV_CFG),
+			.param = cpu_to_le32(param_id),
+			.size = cpu_to_le32(size),
+		};
+
+		memcpy(pkt.payload, &param, sizeof(param));
+		bytes = sizeof(param);
+		pkt.hdr.opcode = AFE_SVC_CMD_SET_PARAM_V2;
+		pkt.memory[3] = cpu_to_le32(bytes + size);
+	} else {
+		const struct q6afe_param_v2 param = {
+			.module = cpu_to_le32(AFE_MODULE_CDC_DEV_CFG),
+			.param = cpu_to_le32(param_id),
+			.size = cpu_to_le16(size),
+		};
+
+		memcpy(pkt.payload, &param, sizeof(param));
+		bytes = sizeof(param);
+		pkt.hdr.opcode = AFE_SVC_CMD_SET_PARAM;
+		pkt.memory[0] = cpu_to_le32(bytes + size);
+	}
+	if (size)
+		memcpy(pkt.payload + bytes, data, size);
+
+	pkt.hdr.hdr_field = APR_SEQ_CMD_HDR_FIELD;
+	pkt.hdr.pkt_size = offsetof(typeof(pkt), payload) + bytes + size;
+	return q6afe_send_sync(afe, NULL, (struct apr_pkt *)&pkt, NULL, NULL);
+}
+
+static int q6afe_prepare_mad(struct q6afe_port *port, bool instance_id,
+			     const struct q6afe_mad_config *config)
+{
+	struct q6afe *afe = port->afe;
+	const __le32 page[] = { cpu_to_le32(1), cpu_to_le32(1), cpu_to_le32(1) };
+	const __le32 slave[] = {
+		cpu_to_le32(1),
+		cpu_to_le32(lower_32_bits(config->enumeration_address)),
+		cpu_to_le32(upper_32_bits(config->enumeration_address)),
+		cpu_to_le32(16 << 16),
+	};
+	const struct {
+		__le32 version;
+		__le16 device;
+		__le16 pgd;
+		__le16 interface;
+		__le16 bits;
+		__le16 format;
+		__le16 channels;
+		__le16 map[8];
+	} __packed slave_port = {
+		.version = cpu_to_le32(1),
+		.pgd = cpu_to_le16(config->pgd),
+		.interface = cpu_to_le16(config->interface),
+		.bits = cpu_to_le16(16),
+		.channels = cpu_to_le16(1),
+		.map = { cpu_to_le16(13) },
+	};
+	int ret;
+
+	if (port->id != AFE_PORT_ID_SLIMBUS_MULTI_CHAN_5_TX || config->mode != 1)
+		return -EINVAL;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(q6afe_tavil_mad_registers); i++) {
+		ret = q6afe_mad_service_param(afe, instance_id, AFE_PARAM_ID_CDC_REG_CFG,
+					      &q6afe_tavil_mad_registers[i],
+					      sizeof(q6afe_tavil_mad_registers[i]));
+		if (ret)
+			return ret;
+	}
+	ret = q6afe_mad_service_param(afe, instance_id, AFE_PARAM_ID_CDC_REG_PAGE_CFG,
+				      page, sizeof(page));
+	if (ret)
+		return ret;
+	ret = q6afe_mad_service_param(afe, instance_id, AFE_PARAM_ID_CDC_SLIMBUS_SLAVE_CFG,
+				      slave, sizeof(slave));
+	if (ret)
+		return ret;
+	ret = q6afe_mad_service_param(afe, instance_id, AFE_PARAM_ID_CDC_REG_CFG_INIT, NULL, 0);
+	if (ret)
+		return ret;
+	ret = q6afe_set_inband_param(afe, NULL, port->id, instance_id, AFE_MODULE_HW_MAD,
+				     AFE_PARAM_ID_SLIMBUS_SLAVE_PORT_CFG, &slave_port,
+				     sizeof(slave_port));
+	if (!ret) {
+		port->mad_mode = config->mode;
+		port->mad_instance = instance_id;
+	}
+	return ret;
+}
+
+static int q6afe_update_mad(struct q6afe_port *port, bool enable)
+{
+	const __le32 ctrl[] = {
+		cpu_to_le32(1),
+		cpu_to_le32(port->mad_mode | (enable ? BIT(16) : 0)),
+	};
+	int ret;
+
+	guard(mutex)(&port->afe->lock);
+	if (!port->mad_mode || port->mad_active == enable)
+		return 0;
+	ret = q6afe_set_inband_param(port->afe, NULL, port->id, port->mad_instance,
+				     AFE_MODULE_HW_MAD, AFE_PARAM_ID_HW_MAD_CTRL,
+				     ctrl, sizeof(ctrl));
+	if (!ret)
+		port->mad_active = enable;
+	return ret;
+}
+
+int q6afe_prepare_listen(struct q6afe_port *port, u32 acdb_id, u32 rate, bool instance_id,
+			 const struct q6afe_mad_config *mad)
+{
+	struct q6afe *afe = port->afe;
+	const struct q6afe_calibration_topology *entry;
+	struct q6afe_calibration_slot *cal;
+	u32 topology = 0;
+	int ret;
+
+	guard(mutex)(&afe->lock);
+	list_for_each_entry(entry, &afe->cal_topologies, node) {
+		if (!entry->capture || entry->acdb_id != acdb_id)
+			continue;
+		topology = entry->topology;
+		if (!entry->listen)
+			break;
+	}
+	if (topology) {
+		const __le32 data[] = { cpu_to_le32(1), cpu_to_le32(topology) };
+
+		ret = q6afe_set_inband_param(afe, NULL, port->id, instance_id,
+					     AFE_MODULE_AUDIO_DEV_INTERFACE,
+					     AFE_PARAM_ID_SET_TOPOLOGY, data, sizeof(data));
+		if (ret)
+			return ret;
+	}
+
+	list_for_each_entry(cal, &afe->cal_slots, node) {
+		struct q6afe_calibration_packet pkt = {};
+
+		if (cal->acdb_id != acdb_id || cal->rate != rate || !cal->size ||
+		    (cal->type != Q6AFE_CAL_LSM_TX && cal->type != Q6AFE_CAL_COMMON_TX))
+			continue;
+
+		pkt.hdr.pkt_size = q6afe_calibration_packet(&pkt, port->id,
+							    cal->instance_id_supported, cal->size);
+		pkt.addr_lo = cpu_to_le32(lower_32_bits(cal->address));
+		pkt.addr_hi = cpu_to_le32(upper_32_bits(cal->address));
+		pkt.handle = cpu_to_le32(cal->handle);
+		ret = q6afe_send_sync(afe, cal->lease, (struct apr_pkt *)&pkt, NULL, NULL);
+		if (ret)
+			return ret;
+		break;
+	}
+	return mad ? q6afe_prepare_mad(port, instance_id, mad) : 0;
+}
+EXPORT_SYMBOL_GPL(q6afe_prepare_listen);
 
 #if IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC)
 int q6afe_elliptic_set_param(struct device *dev, bool instance_id_supported,
@@ -1933,7 +2162,7 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 	if (port->id == AFE_PORT_ID_QUATERNARY_MI2S_RX)
 		afe->quat_rx_state = Q6AFE_QUAT_RX_IDLE;
 	list_for_each_entry(entry, &afe->cal_topologies, node) {
-		if (entry->capture == capture && entry->acdb_id == acdb_id) {
+		if (!entry->listen && entry->capture == capture && entry->acdb_id == acdb_id) {
 			topology = entry->topology;
 			break;
 		}
@@ -2385,6 +2614,13 @@ int q6afe_port_stop(struct q6afe_port *port)
 	int port_id = port->id;
 	int ret = 0;
 	int index;
+
+	if (port->mad_mode) {
+		ret = q6afe_update_mad(port, false);
+		if (ret)
+			return ret;
+		port->mad_mode = 0;
+	}
 
 	if (port_id == AFE_PORT_ID_QUATERNARY_MI2S_RX ||
 	    port_id == AFE_PORT_ID_QUATERNARY_MI2S_TX) {
@@ -2982,12 +3218,19 @@ int q6afe_port_start(struct q6afe_port *port, const struct q6afe_a2dp_config *a2
 	start_pkt.hdr.opcode = AFE_PORT_CMD_DEVICE_START;
 	start_pkt.start.port_id = port_id;
 
+	if (port->mad_mode) {
+		ret = q6afe_update_mad(port, true);
+		if (ret)
+			return ret;
+	}
 	ret = afe_apr_send_pkt(afe, (struct apr_pkt *)&start_pkt, port,
 			       AFE_PORT_CMD_DEVICE_START);
-	if (ret)
+	if (ret) {
+		if (port->mad_mode)
+			q6afe_update_mad(port, false);
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
-	else if (port_id == AFE_PORT_ID_QUATERNARY_MI2S_TX) {
+	} else if (port_id == AFE_PORT_ID_QUATERNARY_MI2S_TX) {
 		guard(mutex)(&afe->lock);
 		afe->nxp_tx_started = afe->nxp_tx_calibrated && afe->quat_vi_connected;
 	} else if (port_id == AFE_PORT_ID_QUATERNARY_MI2S_RX) {
