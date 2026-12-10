@@ -9,6 +9,15 @@ config SECURITY_SELINUX
 	  You will also need a policy configuration and a labeled filesystem.
 	  If you are unsure how to answer this question, answer N.
 
+config SECURITY_SELINUX_LEGACY_FIRMWARE
+	bool "Firmware loading with older SELinux policies"
+	depends on SECURITY_SELINUX && FW_LOADER
+	help
+	  Preserve kernel firmware requests when the loaded policy predates the
+	  system firmware_load permission. The compatibility applies only to
+	  the kernel initial SID. File and sysfs access remain subject to policy,
+	  and a defined firmware_load permission is enforced as usual.
+
 config SECURITY_SELINUX_BOOTPARAM
 	bool "SELinux boot parameter"
 	depends on SECURITY_SELINUX
