@@ -379,12 +379,20 @@ static const struct of_device_id wcd_spi_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, wcd_spi_of_match);
 
+static const struct spi_device_id wcd_spi_ids[] = {
+	{ .name = "wcd9340-dsp-spi" },
+	{ .name = "wcd934x-dsp-spi" },
+	{ .name = "" },
+};
+MODULE_DEVICE_TABLE(spi, wcd_spi_ids);
+
 struct spi_driver wcd934x_wdsp_spi_driver = {
 	.driver = {
 		.name = "wcd934x-dsp-spi",
 		.of_match_table = wcd_spi_of_match,
 		.pm = pm_sleep_ptr(&wcd_spi_pm),
 	},
+	.id_table = wcd_spi_ids,
 	.probe = wcd_spi_probe,
 	.remove = wcd_spi_remove,
 };
