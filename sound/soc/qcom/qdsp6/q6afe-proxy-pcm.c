@@ -469,7 +469,7 @@ static int q6afe_proxy_probe(struct platform_device *pdev)
 
 static const struct of_device_id q6afe_proxy_of_match[] = {
 	{ .compatible = "qcom,q6afe-proxy" },
-	{}
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, q6afe_proxy_of_match);
 

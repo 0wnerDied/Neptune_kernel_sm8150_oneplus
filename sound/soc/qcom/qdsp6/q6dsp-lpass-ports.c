@@ -10,6 +10,8 @@
 #include "q6dsp-lpass-ports.h"
 
 #define Q6AFE_TDM_PB_DAI(pre, num, did) {				\
+		.name = #did,						\
+		.id = did,						\
 		.playback = {						\
 			.stream_name = pre" TDM"#num" Playback",	\
 			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |\
@@ -23,11 +25,11 @@
 			.rate_min = 8000,				\
 			.rate_max = 176400,				\
 		},							\
-		.name = #did,						\
-		.id = did,						\
 	}
 
 #define Q6AFE_TDM_CAP_DAI(pre, num, did) {				\
+		.name = #did,						\
+		.id = did,						\
 		.capture = {						\
 			.stream_name = pre" TDM"#num" Capture",		\
 			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |\
@@ -41,11 +43,11 @@
 			.rate_min = 8000,				\
 			.rate_max = 176400,				\
 		},							\
-		.name = #did,						\
-		.id = did,						\
 	}
 
 #define Q6AFE_CDC_DMA_RX_DAI(did) {				\
+		.name = #did,						\
+		.id = did,						\
 		.playback = {						\
 			.stream_name = #did" Playback",	\
 			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |\
@@ -59,11 +61,11 @@
 			.rate_min = 8000,				\
 			.rate_max = 176400,				\
 		},							\
-		.name = #did,						\
-		.id = did,						\
 	}
 
 #define Q6AFE_CDC_DMA_TX_DAI(did) {				\
+		.name = #did,						\
+		.id = did,						\
 		.capture = {						\
 			.stream_name = #did" Capture",		\
 			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |\
@@ -77,11 +79,11 @@
 			.rate_min = 8000,				\
 			.rate_max = 176400,				\
 		},							\
-		.name = #did,						\
-		.id = did,						\
 	}
 
 #define Q6AFE_DP_RX_DAI(did) {						\
+		.name = #did,						\
+		.id = did,						\
 		.playback = {						\
 			.stream_name = #did" Playback",			\
 			.rates = SNDRV_PCM_RATE_32000 |			\
@@ -99,11 +101,11 @@
 			.rate_min = 32000,				\
 			.rate_max = 192000,				\
 		},							\
-		.name = #did,						\
-		.id = did,						\
 	}
 
 #define Q6AFE_MI2S_RX_DAI(pre, did) {				\
+		.name = #did,						\
+		.id = did,						\
 		.playback = {						\
 			.stream_name = pre" MI2S Playback",	\
 			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |\
@@ -117,11 +119,11 @@
 			.rate_min = 8000,				\
 			.rate_max = 176400,				\
 		},							\
-		.name = #did,						\
-		.id = did,						\
 	}
 
 #define Q6AFE_MI2S_TX_DAI(pre, did) {				\
+		.name = #did,						\
+		.id = did,						\
 		.capture = {						\
 			.stream_name = pre" MI2S Capture",	\
 			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |\
@@ -135,12 +137,12 @@
 			.rate_min = 8000,				\
 			.rate_max = 176400,				\
 		},							\
-		.name = #did,						\
-		.id = did,						\
 	}
 
 static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 	{
+		.name = "USB_RX",
+		.id = USB_RX,
 		.playback = {
 			.stream_name = "USB Playback",
 			.rates = SNDRV_PCM_RATE_8000_384000,
@@ -154,9 +156,9 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min = 8000,
 			.rate_max = 384000,
 		},
-		.id = USB_RX,
-		.name = "USB_RX",
 	}, {
+		.name = "USB_TX",
+		.id = USB_TX,
 		.capture = {
 			.stream_name = "USB Capture",
 			.rates = SNDRV_PCM_RATE_8000_384000,
@@ -167,10 +169,10 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min = 8000,
 			.rate_max = 384000,
 		},
-		.id = USB_TX,
-		.name = "USB_TX",
 	},
 	{
+		.name = "HDMI",
+		.id = HDMI_RX,
 		.playback = {
 			.stream_name = "HDMI Playback",
 			.rates = SNDRV_PCM_RATE_48000 |
@@ -183,8 +185,6 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_max =     192000,
 			.rate_min =	48000,
 		},
-		.id = HDMI_RX,
-		.name = "HDMI",
 	}, {
 		.name = "SLIMBUS_0_RX",
 		.id = SLIMBUS_0_RX,
@@ -216,6 +216,8 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_max = 192000,
 		},
 	}, {
+		.name = "SLIMBUS_1_RX",
+		.id = SLIMBUS_1_RX,
 		.playback = {
 			.stream_name = "Slimbus1 Playback",
 			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |
@@ -228,8 +230,6 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min = 8000,
 			.rate_max = 192000,
 		},
-		.name = "SLIMBUS_1_RX",
-		.id = SLIMBUS_1_RX,
 	}, {
 		.name = "SLIMBUS_1_TX",
 		.id = SLIMBUS_1_TX,
@@ -246,6 +246,8 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_max = 192000,
 		},
 	}, {
+		.name = "SLIMBUS_2_RX",
+		.id = SLIMBUS_2_RX,
 		.playback = {
 			.stream_name = "Slimbus2 Playback",
 			.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_8000 |
@@ -258,8 +260,6 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min = 8000,
 			.rate_max = 192000,
 		},
-		.name = "SLIMBUS_2_RX",
-		.id = SLIMBUS_2_RX,
 
 	}, {
 		.name = "SLIMBUS_2_TX",
@@ -277,6 +277,8 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_max = 192000,
 		},
 	}, {
+		.name = "SLIMBUS_3_RX",
+		.id = SLIMBUS_3_RX,
 		.playback = {
 			.stream_name = "Slimbus3 Playback",
 			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |
@@ -289,8 +291,6 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min = 8000,
 			.rate_max = 192000,
 		},
-		.name = "SLIMBUS_3_RX",
-		.id = SLIMBUS_3_RX,
 
 	}, {
 		.name = "SLIMBUS_3_TX",
@@ -308,6 +308,8 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_max = 192000,
 		},
 	}, {
+		.name = "SLIMBUS_4_RX",
+		.id = SLIMBUS_4_RX,
 		.playback = {
 			.stream_name = "Slimbus4 Playback",
 			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |
@@ -320,8 +322,6 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min = 8000,
 			.rate_max = 192000,
 		},
-		.name = "SLIMBUS_4_RX",
-		.id = SLIMBUS_4_RX,
 
 	}, {
 		.name = "SLIMBUS_4_TX",
@@ -339,6 +339,8 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_max = 192000,
 		},
 	}, {
+		.name = "SLIMBUS_5_RX",
+		.id = SLIMBUS_5_RX,
 		.playback = {
 			.stream_name = "Slimbus5 Playback",
 			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |
@@ -351,8 +353,6 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min = 8000,
 			.rate_max = 192000,
 		},
-		.name = "SLIMBUS_5_RX",
-		.id = SLIMBUS_5_RX,
 
 	}, {
 		.name = "SLIMBUS_5_TX",
@@ -370,6 +370,8 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_max = 192000,
 		},
 	}, {
+		.name = "SLIMBUS_6_RX",
+		.id = SLIMBUS_6_RX,
 		.playback = {
 			.stream_name = "Slimbus6 Playback",
 			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |
@@ -382,8 +384,6 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min = 8000,
 			.rate_max = 192000,
 		},
-		.name = "SLIMBUS_6_RX",
-		.id = SLIMBUS_6_RX,
 
 	}, {
 		.name = "SLIMBUS_6_TX",
@@ -401,6 +401,8 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_max = 192000,
 		},
 	}, {
+		.name = "PRI_MI2S_RX",
+		.id = PRIMARY_MI2S_RX,
 		.playback = {
 			.stream_name = "Primary MI2S Playback",
 			.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_8000 |
@@ -412,9 +414,9 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min =     8000,
 			.rate_max =     48000,
 		},
-		.id = PRIMARY_MI2S_RX,
-		.name = "PRI_MI2S_RX",
 	}, {
+		.name = "PRI_MI2S_TX",
+		.id = PRIMARY_MI2S_TX,
 		.capture = {
 			.stream_name = "Primary MI2S Capture",
 			.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_8000 |
@@ -426,9 +428,9 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min =     8000,
 			.rate_max =     48000,
 		},
-		.id = PRIMARY_MI2S_TX,
-		.name = "PRI_MI2S_TX",
 	}, {
+		.name = "SEC_MI2S_RX",
+		.id = SECONDARY_MI2S_RX,
 		.playback = {
 			.stream_name = "Secondary MI2S Playback",
 			.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_8000 |
@@ -439,9 +441,9 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min =     8000,
 			.rate_max =     48000,
 		},
-		.name = "SEC_MI2S_RX",
-		.id = SECONDARY_MI2S_RX,
 	}, {
+		.name = "SEC_MI2S_TX",
+		.id = SECONDARY_MI2S_TX,
 		.capture = {
 			.stream_name = "Secondary MI2S Capture",
 			.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_8000 |
@@ -453,9 +455,9 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min =     8000,
 			.rate_max =     48000,
 		},
-		.id = SECONDARY_MI2S_TX,
-		.name = "SEC_MI2S_TX",
 	}, {
+		.name = "TERT_MI2S_RX",
+		.id = TERTIARY_MI2S_RX,
 		.playback = {
 			.stream_name = "Tertiary MI2S Playback",
 			.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_8000 |
@@ -466,9 +468,9 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min =     8000,
 			.rate_max =     48000,
 		},
-		.name = "TERT_MI2S_RX",
-		.id = TERTIARY_MI2S_RX,
 	}, {
+		.name = "TERT_MI2S_TX",
+		.id = TERTIARY_MI2S_TX,
 		.capture = {
 			.stream_name = "Tertiary MI2S Capture",
 			.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_8000 |
@@ -480,9 +482,9 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min =     8000,
 			.rate_max =     48000,
 		},
-		.id = TERTIARY_MI2S_TX,
-		.name = "TERT_MI2S_TX",
 	}, {
+		.name = "QUAT_MI2S_RX",
+		.id = QUATERNARY_MI2S_RX,
 		.playback = {
 			.stream_name = "Quaternary MI2S Playback",
 			.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_8000 |
@@ -495,9 +497,9 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min =     8000,
 			.rate_max =     48000,
 		},
-		.name = "QUAT_MI2S_RX",
-		.id = QUATERNARY_MI2S_RX,
 	}, {
+		.name = "QUAT_MI2S_TX",
+		.id = QUATERNARY_MI2S_TX,
 		.capture = {
 			.stream_name = "Quaternary MI2S Capture",
 			.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_8000 |
@@ -510,9 +512,9 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min =     8000,
 			.rate_max =     48000,
 		},
-		.id = QUATERNARY_MI2S_TX,
-		.name = "QUAT_MI2S_TX",
 	}, {
+		.name = "QUIN_MI2S_RX",
+		.id = QUINARY_MI2S_RX,
 		.playback = {
 			.stream_name = "Quinary MI2S Playback",
 			.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_8000 |
@@ -524,9 +526,9 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min =     8000,
 			.rate_max =     192000,
 		},
-		.id = QUINARY_MI2S_RX,
-		.name = "QUIN_MI2S_RX",
 	}, {
+		.name = "QUIN_MI2S_TX",
+		.id = QUINARY_MI2S_TX,
 		.capture = {
 			.stream_name = "Quinary MI2S Capture",
 			.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_8000 |
@@ -537,9 +539,9 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min =     8000,
 			.rate_max =     48000,
 		},
-		.id = QUINARY_MI2S_TX,
-		.name = "QUIN_MI2S_TX",
 	}, {
+		.name = "SEN_MI2S_RX",
+		.id = SENARY_MI2S_RX,
 		.playback = {
 			.stream_name = "Senary MI2S Playback",
 			.rates = SNDRV_PCM_RATE_8000_192000,
@@ -551,9 +553,9 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min =     8000,
 			.rate_max =     192000,
 		},
-		.id = SENARY_MI2S_RX,
-		.name = "SEN_MI2S_RX",
 	}, {
+		.name = "SEN_MI2S_TX",
+		.id = SENARY_MI2S_TX,
 		.capture = {
 			.stream_name = "Senary MI2S Capture",
 			.rates = SNDRV_PCM_RATE_8000_192000,
@@ -565,8 +567,6 @@ static const struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 			.rate_min =     8000,
 			.rate_max =     192000,
 		},
-		.id = SENARY_MI2S_TX,
-		.name = "SEN_MI2S_TX",
 	},
 	Q6AFE_MI2S_RX_DAI("LPI RX0", LPI_MI2S_RX_0),
 	Q6AFE_MI2S_RX_DAI("LPI RX1", LPI_MI2S_RX_1),

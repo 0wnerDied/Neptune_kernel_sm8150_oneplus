@@ -549,7 +549,7 @@ static int q6apm_lpass_dai_dev_probe(struct platform_device *pdev)
 #ifdef CONFIG_OF
 static const struct of_device_id q6apm_lpass_dai_device_id[] = {
 	{ .compatible = "qcom,q6apm-lpass-dais" },
-	{},
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, q6apm_lpass_dai_device_id);
 #endif
