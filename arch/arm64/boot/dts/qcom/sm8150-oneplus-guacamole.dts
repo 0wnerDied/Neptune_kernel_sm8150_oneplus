@@ -178,7 +178,7 @@
 		#size-cells = <2>;
 		ranges;
 
-		bootargs = "firmware_class.path=/vendor/firmware_mnt/image:/vendor/firmware:/odm/firmware:/vendor/odm/firmware:/vendor/etc/firmware:/vendor/bt_firmware/image";
+		bootargs = "";
 		stdout-path = "display0";
 
 		framebuffer0: framebuffer@9c000000 {

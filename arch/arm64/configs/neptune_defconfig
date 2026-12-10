@@ -47,7 +47,7 @@ CONFIG_SWP_EMULATION=y
 CONFIG_CP15_BARRIER_EMULATION=y
 CONFIG_SETEND_EMULATION=y
 CONFIG_RANDOMIZE_BASE=y
-CONFIG_CMDLINE="firmware_class.path=/vendor/firmware_mnt/image:/vendor/firmware:/odm/firmware:/vendor/odm/firmware:/vendor/etc/firmware:/vendor/bt_firmware/image workqueue.unbound_cpus=0-3"
+CONFIG_CMDLINE="workqueue.unbound_cpus=0-3"
 CONFIG_CMDLINE_EXTEND=y
 # CONFIG_EFI is not set
 CONFIG_SUSPEND_SKIP_SYNC=y
