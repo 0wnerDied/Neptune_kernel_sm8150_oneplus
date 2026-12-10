@@ -193,7 +193,8 @@ u32 *kgsl_bus_get_table(struct platform_device *pdev,
 int kgsl_bus_init(struct kgsl_device *device, struct platform_device *pdev)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-	int count;
+	struct icc_path *path;
+	int count, index;
 	int ddr = kgsl_get_ddrtype();
 
 	if (ddr >= 0) {
@@ -229,10 +230,8 @@ done:
 
 	/*
 	 * In standard device tree bindings, the interconnect path is named "gfx-mem",
-	 * whereas downstream bindings use "gpu_icc_path". Since multiple GPU interconnect
-	 * paths have not been maintained in gpu device-tree, invoke of_icc_get() with a NULL
-	 * path name to default to index 0. This will work for both standard and downstream
-	 * bindings.
+	 * whereas downstream bindings use "gpu_icc_path". Both place the
+	 * DDR path first.
 	 */
 	pwr->icc_path = of_icc_get(&pdev->dev, NULL);
 
@@ -244,13 +243,30 @@ done:
 		return PTR_ERR(pwr->icc_path);
 	}
 
+	index = of_property_match_string(pdev->dev.of_node, "interconnect-names", "cpu-cfg");
+	if (index < 0)
+		return 0;
+
+	path = of_icc_get_by_index(&pdev->dev, index);
+	if (IS_ERR(path)) {
+		kgsl_bus_close(device);
+		return PTR_ERR(path);
+	}
+
+	pwr->cfg_path = path;
+
 	return 0;
 }
 
 void kgsl_bus_close(struct kgsl_device *device)
 {
-	kfree(device->pwrctrl.ddr_table);
-	device->pwrctrl.ddr_table = NULL;
-	icc_put(device->pwrctrl.icc_path);
-	device->pwrctrl.icc_path = NULL;
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+
+	kfree(pwr->ddr_table);
+	pwr->ddr_table = NULL;
+	if (!IS_ERR(pwr->icc_path))
+		icc_put(pwr->icc_path);
+	pwr->icc_path = NULL;
+	icc_put(pwr->cfg_path);
+	pwr->cfg_path = NULL;
 }

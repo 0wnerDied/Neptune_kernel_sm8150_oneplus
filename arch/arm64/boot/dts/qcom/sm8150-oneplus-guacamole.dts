@@ -1810,8 +1810,10 @@
 
 &gpu {
 	interconnects = <&gem_noc MASTER_GRAPHICS_3D QCOM_ICC_TAG_ALWAYS
-			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>;
-	interconnect-names = "gfx-mem";
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
+			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
+			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
+	interconnect-names = "gfx-mem", "cpu-cfg";
 
 	qcom,bus-table-ddr = <0 795000 1195000 1799000 2183000 2719000
 			      3067000 4063000 5407000 6215000 7211000 8363000>;

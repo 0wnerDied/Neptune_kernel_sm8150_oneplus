@@ -616,6 +616,32 @@ static void gmu_ao_sync_event(struct adreno_device *adreno_dev)
 	local_irq_restore(flags);
 }
 
+/* A640 CPU-to-GPU configuration path peak bandwidth in kB/s. */
+#define A640_CFG_BOOT_BW	9999999
+#define A640_CFG_ACTIVE_BW	100
+
+static int a6xx_gmu_enable_clks(struct kgsl_device *device)
+{
+	struct icc_path *cfg_path = device->pwrctrl.cfg_path;
+	int ret;
+
+	ret = icc_set_bw(cfg_path, 0, kBps_to_icc(A640_CFG_BOOT_BW));
+	if (ret)
+		return ret;
+
+	ret = gmu_core_enable_clks(device, 0);
+	if (ret)
+		icc_set_bw(cfg_path, 0, 0);
+
+	return ret;
+}
+
+static void a6xx_gmu_disable_clks(struct kgsl_device *device)
+{
+	gmu_core_disable_clks(device);
+	icc_set_bw(device->pwrctrl.cfg_path, 0, 0);
+}
+
 void a6xx_gmu_disable_gdsc(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
@@ -1933,7 +1959,7 @@ void a6xx_gmu_suspend(struct adreno_device *adreno_dev, bool force)
 
 	a6xx_gmu_pwrctrl_suspend(adreno_dev);
 
-	gmu_core_disable_clks(device);
+	a6xx_gmu_disable_clks(device);
 
 	a6xx_gmu_disable_gdsc(adreno_dev);
 
@@ -2272,16 +2298,12 @@ static void a6xx_gmu_force_first_boot(struct kgsl_device *device)
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
 	u32 val = 0;
 
-	if (gmu->pdc_cfg_base) {
-		kgsl_pwrctrl_enable_cx_gdsc(device);
-		gmu_core_enable_clks(device, 0);
+	if (gmu->pdc_cfg_base && !kgsl_pwrctrl_enable_cx_gdsc(device)) {
+		if (!a6xx_gmu_enable_clks(device)) {
+			val = readl(gmu->pdc_cfg_base + (PDC_GPU_ENABLE_PDC << 2));
+			a6xx_gmu_disable_clks(device);
+		}
 
-		val = __raw_readl(gmu->pdc_cfg_base + (PDC_GPU_ENABLE_PDC << 2));
-
-		/* ensure this read operation is done before the next one */
-		rmb();
-
-		gmu_core_disable_clks(device);
 		a6xx_gmu_disable_gdsc(adreno_dev);
 		gmu_core_rdpm_cx_freq_update(device, 0);
 	}
@@ -2308,7 +2330,7 @@ static int a6xx_gmu_first_boot(struct adreno_device *adreno_dev)
 	if (ret)
 		return ret;
 
-	ret = gmu_core_enable_clks(device, 0);
+	ret = a6xx_gmu_enable_clks(device);
 	if (ret)
 		goto gdsc_off;
 
@@ -2394,7 +2416,7 @@ err:
 	}
 
 clks_gdsc_off:
-	gmu_core_disable_clks(device);
+	a6xx_gmu_disable_clks(device);
 
 gdsc_off:
 	a6xx_gmu_disable_gdsc(adreno_dev);
@@ -2420,7 +2442,7 @@ static int a6xx_gmu_boot(struct adreno_device *adreno_dev)
 	if (ret)
 		return ret;
 
-	ret = gmu_core_enable_clks(device, 0);
+	ret = a6xx_gmu_enable_clks(device);
 	if (ret)
 		goto gdsc_off;
 
@@ -2480,7 +2502,7 @@ err:
 	}
 
 clks_gdsc_off:
-	gmu_core_disable_clks(device);
+	a6xx_gmu_disable_clks(device);
 
 gdsc_off:
 	a6xx_gmu_disable_gdsc(adreno_dev);
@@ -2879,7 +2901,7 @@ static int a6xx_gmu_power_off(struct adreno_device *adreno_dev)
 
 	kgsl_a6xx_hfi_stop(adreno_dev);
 
-	gmu_core_disable_clks(device);
+	a6xx_gmu_disable_clks(device);
 
 	a6xx_gmu_disable_gdsc(adreno_dev);
 
@@ -3002,6 +3024,11 @@ static int a6xx_gpu_boot(struct adreno_device *adreno_dev)
 
 	if (ADRENO_QUIRK(adreno_dev, ADRENO_QUIRK_HFI_USE_REG))
 		gmu_core_dev_oob_clear(device, oob_boot_slumber);
+
+	ret = icc_set_bw(device->pwrctrl.cfg_path, 0, kBps_to_icc(A640_CFG_ACTIVE_BW));
+	if (ret)
+		dev_warn_ratelimited(device->dev, "Failed to reduce GPU config vote: %d\n",
+				     ret);
 
 	return 0;
 
