@@ -1191,6 +1191,8 @@ void thermal_cooling_device_update(struct thermal_cooling_device *cdev)
 	thermal_cooling_device_stats_reinit(cdev);
 
 	list_for_each_entry(ti, &cdev->thermal_instances, cdev_node) {
+		unsigned long target;
+
 		if (ti->upper_no_limit || ti->upper > cdev->max_state)
 			ti->upper = cdev->max_state;
 		if (ti->lower_max_limit || ti->lower > ti->upper)
@@ -1200,9 +1202,14 @@ void thermal_cooling_device_update(struct thermal_cooling_device *cdev)
 			continue;
 
 		if (ti->lower_max_limit)
-			ti->target = ti->lower;
+			target = ti->lower;
 		else
-			ti->target = min(ti->target, ti->upper);
+			target = min(ti->target, ti->upper);
+
+		if (ti->target != target) {
+			ti->target = target;
+			cdev->updated = false;
+		}
 	}
 
 	if (cdev->ops->get_cur_state(cdev, &state) || state > cdev->max_state)
