@@ -174,7 +174,7 @@ static const struct of_device_id msm_dp_dt_match[] = {
 	{ .compatible = "qcom,sm8350-dp", .data = &msm_dp_desc_sc7180 },
 	{ .compatible = "qcom,sm8650-dp", .data = &msm_dp_desc_sm8650 },
 	{ .compatible = "qcom,x1e80100-dp", .data = &msm_dp_desc_x1e80100 },
-	{}
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, msm_dp_dt_match);
 
@@ -360,17 +360,23 @@ static void msm_dp_display_host_phy_exit(struct msm_dp_display_private *dp)
 	}
 }
 
-static void msm_dp_display_host_init(struct msm_dp_display_private *dp)
+static int msm_dp_display_host_init(struct msm_dp_display_private *dp)
 {
+	int ret;
+
 	drm_dbg_dp(dp->drm_dev, "type=%d core_init=%d phy_init=%d\n",
 		dp->msm_dp_display.connector_type, dp->core_initialized,
 		dp->phy_initialized);
 
-	msm_dp_ctrl_core_clk_enable(dp->ctrl);
+	ret = msm_dp_ctrl_core_clk_enable(dp->ctrl);
+	if (ret)
+		return ret;
+
 	msm_dp_ctrl_reset(dp->ctrl, dp->panel);
 	msm_dp_ctrl_enable_irq(dp->ctrl);
 	msm_dp_aux_init(dp->aux);
 	dp->core_initialized = true;
+	return 0;
 }
 
 static void msm_dp_display_host_deinit(struct msm_dp_display_private *dp)
@@ -1157,7 +1163,7 @@ static int msm_dp_display_get_io(struct msm_dp_display_private *display)
 
 	display->aux_base = msm_dp_ioremap(pdev, 1, &display->aux_len);
 	if (IS_ERR(display->aux_base)) {
-		if (display->aux_base != ERR_PTR(-EINVAL)) {
+		if (PTR_ERR(display->aux_base) != -EINVAL) {
 			DRM_ERROR("unable to remap aux region: %pe\n", display->aux_base);
 			return PTR_ERR(display->aux_base);
 		}
@@ -1300,6 +1306,7 @@ static int msm_dp_pm_runtime_suspend(struct device *dev)
 static int msm_dp_pm_runtime_resume(struct device *dev)
 {
 	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
+	int ret;
 
 	/*
 	 * for eDP, host cotroller, HPD block and PHY are enabled here
@@ -1309,7 +1316,10 @@ static int msm_dp_pm_runtime_resume(struct device *dev)
 	 * HPD block is enabled at msm_dp_bridge_hpd_enable()
 	 * PHY will be enabled at plugin handler later
 	 */
-	msm_dp_display_host_init(dp);
+	ret = msm_dp_display_host_init(dp);
+	if (ret)
+		return ret;
+
 	if (dp->msm_dp_display.is_edp) {
 		msm_dp_aux_hpd_enable(dp->aux);
 		msm_dp_display_host_phy_init(dp);
