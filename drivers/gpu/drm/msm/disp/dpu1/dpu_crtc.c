@@ -9,6 +9,7 @@
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 #include <linux/sort.h>
 #include <linux/debugfs.h>
+#include <linux/dma-fence.h>
 #include <linux/ktime.h>
 #include <linux/bits.h>
 #include <linux/math64.h>
@@ -619,8 +620,9 @@ static void _dpu_crtc_blend_setup(struct drm_crtc *crtc, enum dpu_stage dim_stag
  * This API signals any pending PAGE_FLIP events requested through
  * DRM_IOCTL_MODE_PAGE_FLIP and are cached in the dpu_crtc->event.
  * @crtc: Pointer to drm crtc structure
+ * @error: Completion status for the pending out-fence
  */
-static void _dpu_crtc_complete_flip(struct drm_crtc *crtc)
+static void _dpu_crtc_complete_flip(struct drm_crtc *crtc, int error)
 {
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct drm_device *dev = crtc->dev;
@@ -628,6 +630,8 @@ static void _dpu_crtc_complete_flip(struct drm_crtc *crtc)
 
 	spin_lock_irqsave(&dev->event_lock, flags);
 	if (dpu_crtc->event) {
+		if (error && dpu_crtc->event->base.fence)
+			dma_fence_set_error(dpu_crtc->event->base.fence, error);
 		DRM_DEBUG_VBL("%s: send event: %p\n", dpu_crtc->name,
 			      dpu_crtc->event);
 		trace_dpu_crtc_complete_flip(DRMID(crtc));
@@ -785,7 +789,7 @@ void dpu_crtc_complete_commit(struct drm_crtc *crtc)
 {
 	trace_dpu_crtc_complete_commit(DRMID(crtc));
 	dpu_core_perf_crtc_update(crtc, 0);
-	_dpu_crtc_complete_flip(crtc);
+	_dpu_crtc_complete_flip(crtc, 0);
 }
 
 static int _dpu_crtc_check_and_setup_lm_bounds(struct drm_crtc *crtc,
@@ -1337,6 +1341,34 @@ static void dpu_crtc_kickoff_dc_dimming(struct drm_crtc *crtc, struct drm_encode
 	WRITE_ONCE(cstate->dc_result, ret);
 }
 
+static int dpu_crtc_seamless_switch(struct drm_crtc *crtc)
+{
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+	struct drm_crtc_state *state = crtc->state;
+	struct drm_encoder *encoder;
+	int ret;
+
+	scoped_guard(mutex, &kms->fingerprint_lock) {
+		struct drm_connector *connector = kms->panel_connector;
+		const struct msm_dpu_panel_ops *ops = kms->panel_ops;
+
+		if (!connector || !(state->connector_mask & drm_connector_mask(connector)) ||
+		    !ops || !ops->seamless_switch)
+			return -ENODEV;
+
+		ret = ops->seamless_switch(kms->panel_data, &state->adjusted_mode);
+		if (ret) {
+			msm_dpu_report_panel_dead(connector);
+			return ret;
+		}
+	}
+
+	drm_for_each_encoder_mask(encoder, crtc->dev, state->encoder_mask)
+		dpu_encoder_seamless_mode_switch(encoder, &state->adjusted_mode);
+
+	return 0;
+}
+
 /**
  * dpu_crtc_commit_kickoff - trigger kickoff of the commit for this crtc
  * @crtc: Pointer to drm crtc object
@@ -1382,6 +1414,18 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 		if (dpu_crtc_kickoff_clone_mode(crtc))
 			goto end;
 	} else {
+		if (cstate->seamless_mode_switch) {
+			int ret = dpu_crtc_seamless_switch(crtc);
+
+			cstate->seamless_mode_switch = false;
+			if (ret) {
+				DPU_ERROR("crtc%d refresh switch failed: %d\n",
+					  crtc->base.id, ret);
+				_dpu_crtc_complete_flip(crtc, ret);
+				goto end;
+			}
+		}
+
 		/*
 		 * Encoder will flush/start now, unless it has a tx pending.
 		 * If so, it may delay and flush at an irq event (e.g. ppdone)
@@ -1391,27 +1435,6 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 			dpu_encoder_prepare_for_kickoff(encoder);
 
 		dpu_vbif_clear_errors(dpu_kms);
-
-		if (cstate->seamless_mode_switch) {
-			struct drm_connector *panel_conn;
-			const struct msm_dpu_panel_ops *panel_ops;
-			void *panel_data;
-
-			drm_for_each_encoder_mask(encoder, crtc->dev,
-						  crtc->state->encoder_mask)
-				dpu_encoder_seamless_mode_switch(encoder,
-								 &crtc->state->adjusted_mode);
-
-			scoped_guard(mutex, &dpu_kms->fingerprint_lock) {
-				panel_conn = dpu_kms->panel_connector;
-				panel_ops = dpu_kms->panel_ops;
-				panel_data = dpu_kms->panel_data;
-			}
-			if (panel_conn && panel_ops && panel_ops->seamless_switch)
-				panel_ops->seamless_switch(panel_data,
-							   &crtc->state->adjusted_mode);
-			cstate->seamless_mode_switch = false;
-		}
 
 		if (dpu_kms->panel_connector && dpu_kms->panel_ops &&
 		    dpu_kms->panel_ops->lp_mode_changed) {

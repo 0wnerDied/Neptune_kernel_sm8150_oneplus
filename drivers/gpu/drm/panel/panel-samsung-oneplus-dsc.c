@@ -2206,7 +2206,7 @@ static int samsung_oneplus_dsc_send_pps_hs(struct samsung_oneplus_dsc *ctx)
 	return ret;
 }
 
-static int samsung_oneplus_gamma_apply(struct samsung_oneplus_dsc *ctx);
+static int samsung_oneplus_gamma_apply(struct samsung_oneplus_dsc *ctx, u8 control_display);
 
 static bool samsung_oneplus_dsc_mode_supported(const struct drm_display_mode *mode)
 {
@@ -2220,7 +2220,9 @@ static bool samsung_oneplus_can_seamless_switch(void *data,
 						const struct drm_display_mode *old_mode,
 						const struct drm_display_mode *new_mode)
 {
-	return old_mode && new_mode &&
+	struct samsung_oneplus_dsc *ctx = data;
+
+	return READ_ONCE(ctx->prepared) && old_mode && new_mode &&
 	       samsung_oneplus_dsc_mode_supported(old_mode) &&
 	       samsung_oneplus_dsc_mode_supported(new_mode);
 }
@@ -2246,13 +2248,8 @@ static int samsung_oneplus_seamless_switch(void *data,
 	vrefresh = new_ctrl == 0x30 ? 90 : 60;
 
 	guard(mutex)(&ctx->io_lock);
-	if (!ctx->prepared) {
-		if (ctx->control_display != new_ctrl) {
-			WRITE_ONCE(ctx->control_display, new_ctrl);
-			samsung_oneplus_publish_vrefresh(ctx, vrefresh);
-		}
-		return 0;
-	}
+	if (!ctx->prepared)
+		return -EPIPE;
 	if (ctx->control_display == new_ctrl)
 		return 0;
 
@@ -2291,17 +2288,19 @@ static int samsung_oneplus_seamless_switch(void *data,
 	if (ret < 0)
 		return ret;
 
-	WRITE_ONCE(ctx->control_display, new_ctrl);
-	samsung_oneplus_publish_vrefresh(ctx, vrefresh);
 	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_GAMMA) &&
 	    ctx->gamma_state == SAMSUNG_ONEPLUS_GAMMA_READY) {
-		ret = samsung_oneplus_gamma_apply(ctx);
-		if (ret)
+		ret = samsung_oneplus_gamma_apply(ctx, new_ctrl);
+		if (ret) {
 			dev_warn(&ctx->dsi->dev,
 				 "failed to apply refresh gamma: %d\n", ret);
+			return ret;
+		}
 	}
 
-	return ret;
+	WRITE_ONCE(ctx->control_display, new_ctrl);
+	samsung_oneplus_publish_vrefresh(ctx, vrefresh);
+	return 0;
 }
 
 static void samsung_oneplus_lp_mode_changed(void *data,
@@ -2804,10 +2803,10 @@ out:
 		dev_warn(&dsi->dev, "failed to capture refresh gamma: %d\n", ret);
 }
 
-static int samsung_oneplus_gamma_apply(struct samsung_oneplus_dsc *ctx)
+static int samsung_oneplus_gamma_apply(struct samsung_oneplus_dsc *ctx, u8 control_display)
 {
 	static const u8 lock[] = { 0xf0, 0xa5, 0xa5 };
-	const u8 *gamma = ctx->control_display == 0x30 ? ctx->gamma_otp : ctx->gamma_flash;
+	const u8 *gamma = control_display == 0x30 ? ctx->gamma_otp : ctx->gamma_flash;
 	u8 c8_pkt[1 + SAMSUNG_ONEPLUS_GAMMA_C8];
 	u8 c9_pkt[1 + SAMSUNG_ONEPLUS_GAMMA_C9];
 	u8 b3_pkt[1 + SAMSUNG_ONEPLUS_GAMMA_B3];
@@ -3042,14 +3041,13 @@ static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
 	u8 new_ctrl = samsung_oneplus_dsc_control_display(ctx);
 
 	WRITE_ONCE(ctx->control_display, new_ctrl);
-	samsung_oneplus_publish_vrefresh(ctx, new_ctrl == 0x30 ? 90 : 60);
 	ret = samsung_oneplus_dsc_start(ctx);
 	if (ret)
 		goto disable_supplies;
 
 	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_GAMMA) &&
 	    ctx->gamma_state == SAMSUNG_ONEPLUS_GAMMA_READY) {
-		ret = samsung_oneplus_gamma_apply(ctx);
+		ret = samsung_oneplus_gamma_apply(ctx, new_ctrl);
 		if (ret) {
 			dev_warn(dev, "failed to apply refresh gamma: %d\n", ret);
 			ctx->gamma_state = SAMSUNG_ONEPLUS_GAMMA_UNAVAILABLE;
@@ -3115,6 +3113,7 @@ static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
 	WRITE_ONCE(ctx->fp_dim_restore_pending, ctx->fp_dim_saved);
 	WRITE_ONCE(ctx->auth_status, SAMSUNG_ONEPLUS_FP_AUTH_IDLE);
 	WRITE_ONCE(ctx->prepared, true);
+	samsung_oneplus_publish_vrefresh(ctx, new_ctrl == 0x30 ? 90 : 60);
 	return 0;
 
 disable_supplies:
