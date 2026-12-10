@@ -732,29 +732,40 @@ static irqreturn_t s6sy761_irq_handler(int irq, void *dev)
 
 	ret = s6sy761_read_block(sdata, S6SY761_READ_ONE_EVENT,
 				 sdata->first_event, S6SY761_EVENT_SIZE);
-	if (ret < 0) {
-		dev_err(&sdata->client->dev, "failed to read events\n");
-		return IRQ_HANDLED;
-	}
+	if (ret)
+		goto read_error;
 
 	if (!sdata->first_event[0])
 		return IRQ_HANDLED;
 
 	n_events = sdata->first_event[7] & S6SY761_MASK_LEFT_EVENTS;
 	if (unlikely(n_events > S6SY761_EVENT_COUNT - 1))
-		return IRQ_HANDLED;
+		goto clear_events;
 
 	if (n_events) {
 		ret = s6sy761_read_block(sdata, S6SY761_READ_ALL_EVENT,
 					 sdata->rem_events,
 					 n_events * S6SY761_EVENT_SIZE);
-		if (ret < 0) {
-			dev_err(&sdata->client->dev, "failed to read events\n");
-			return IRQ_HANDLED;
-		}
+		if (ret)
+			goto read_error;
 	}
 
 	s6sy761_handle_events(sdata, n_events);
+
+	return IRQ_HANDLED;
+
+read_error:
+	dev_err_ratelimited(&sdata->client->dev, "failed to read events: %d\n",
+			    ret);
+clear_events:
+	ret = i2c_smbus_write_byte(sdata->client, S6SY761_CLEAR_EVENT_STACK);
+	if (ret)
+		dev_err_ratelimited(&sdata->client->dev,
+				    "failed to clear event stack: %d\n", ret);
+
+	s6sy761_release_contacts(sdata);
+	if (sdata->fingerprint)
+		gf9508_report_touch(sdata->fingerprint, false);
 
 	return IRQ_HANDLED;
 }
