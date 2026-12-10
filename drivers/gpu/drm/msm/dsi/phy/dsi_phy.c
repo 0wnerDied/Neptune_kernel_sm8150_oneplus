@@ -582,7 +582,7 @@ static const struct of_device_id dsi_phy_dt_match[] = {
 	{ .compatible = "qcom,kaanapali-dsi-phy-3nm",
 	  .data = &dsi_phy_3nm_kaanapali_cfgs },
 #endif
-	{}
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, dsi_phy_dt_match);
 
