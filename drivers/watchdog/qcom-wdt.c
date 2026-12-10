@@ -68,7 +68,13 @@ struct qcom_wdt *to_qcom_wdt(struct watchdog_device *wdd)
 static irqreturn_t qcom_wdt_isr(int irq, void *arg)
 {
 	struct watchdog_device *wdd = arg;
+	struct qcom_wdt *wdt = to_qcom_wdt(wdd);
 
+	/*
+	 * Pet the watchdog before notifying pretimeout so panic() has a full
+	 * timeout window to flush pstore and complete panic_timeout reboot.
+	 */
+	writel(1, wdt_addr(wdt, WDT_RST));
 	watchdog_notify_pretimeout(wdd);
 
 	return IRQ_HANDLED;
@@ -93,6 +99,11 @@ static int qcom_wdt_stop(struct watchdog_device *wdd)
 
 	writel(0, wdt_addr(wdt, WDT_EN));
 	return 0;
+}
+
+static void qcom_wdt_stop_action(void *data)
+{
+	qcom_wdt_stop(data);
 }
 
 static int qcom_wdt_ping(struct watchdog_device *wdd)
@@ -142,13 +153,6 @@ static int qcom_wdt_restart(struct watchdog_device *wdd, unsigned long action,
 
 	mdelay(150);
 	return 0;
-}
-
-static int qcom_wdt_is_running(struct watchdog_device *wdd)
-{
-	struct qcom_wdt *wdt = to_qcom_wdt(wdd);
-
-	return (readl(wdt_addr(wdt, WDT_EN)) & QCOM_WDT_ENABLE);
 }
 
 static const struct watchdog_ops qcom_wdt_ops = {
@@ -254,7 +258,7 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	struct device_node *np = dev->of_node;
 	const struct qcom_wdt_match_data *data;
 	u32 percpu_offset;
-	int irq, ret;
+	int irq = 0, ret;
 	struct clk *clk;
 
 	data = of_device_get_match_data(dev);
@@ -303,7 +307,12 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
+	wdt->layout = data->offset;
 	wdt->wdd.info = &qcom_wdt_info;
+
+	ret = devm_add_action_or_reset(dev, qcom_wdt_stop_action, &wdt->wdd);
+	if (ret)
+		return ret;
 
 	/* check if there is pretimeout support */
 	if (data->pretimeout) {
@@ -311,13 +320,11 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 		if (irq < 0 && irq != -ENXIO)
 			return irq;
 		if (irq > 0) {
-			ret = devm_request_irq(dev, irq, qcom_wdt_isr, 0,
-					       "wdt_bark", &wdt->wdd);
-			if (ret)
-				return ret;
+			u32 pretimeout = 1;
 
+			of_property_read_u32(np, "pretimeout-sec", &pretimeout);
 			wdt->wdd.info = &qcom_wdt_pt_info;
-			wdt->wdd.pretimeout = 1;
+			wdt->wdd.pretimeout = pretimeout;
 		}
 	}
 
@@ -325,7 +332,6 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	wdt->wdd.min_timeout = 1;
 	wdt->wdd.max_timeout = data->max_tick_count / wdt->rate;
 	wdt->wdd.parent = dev;
-	wdt->layout = data->offset;
 
 	ret = qcom_wdt_get_bootstatus(dev, wdt, data);
 	if (ret)
@@ -338,14 +344,18 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	 */
 	wdt->wdd.timeout = min(wdt->wdd.max_timeout, 30U);
 	watchdog_init_timeout(&wdt->wdd, 0, dev);
+	if (wdt->wdd.pretimeout >= wdt->wdd.timeout)
+		wdt->wdd.pretimeout = wdt->wdd.timeout / 2;
 
-	/*
-	 * If WDT is already running, call WDT start which
-	 * will stop the WDT, set timeouts as bootloader
-	 * might use different ones and set running bit
-	 * to inform the WDT subsystem to ping the WDT
-	 */
-	if (qcom_wdt_is_running(&wdt->wdd)) {
+	if (irq > 0) {
+		ret = devm_request_irq(dev, irq, qcom_wdt_isr, 0,
+				       "wdt_bark", &wdt->wdd);
+		if (ret)
+			return ret;
+	}
+
+	if (of_property_read_bool(np, "qcom,auto-start") ||
+	    (readl(wdt_addr(wdt, WDT_EN)) & QCOM_WDT_ENABLE)) {
 		qcom_wdt_start(&wdt->wdd);
 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 	}
@@ -362,7 +372,7 @@ static int __maybe_unused qcom_wdt_suspend(struct device *dev)
 {
 	struct qcom_wdt *wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&wdt->wdd))
+	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		qcom_wdt_stop(&wdt->wdd);
 
 	return 0;
@@ -372,7 +382,7 @@ static int __maybe_unused qcom_wdt_resume(struct device *dev)
 {
 	struct qcom_wdt *wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&wdt->wdd))
+	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		qcom_wdt_start(&wdt->wdd);
 
 	return 0;
@@ -389,7 +399,7 @@ static const struct of_device_id qcom_wdt_of_table[] = {
 	{ .compatible = "qcom,kpss-timer", .data = &match_data_apcs_tmr },
 	{ .compatible = "qcom,scss-timer", .data = &match_data_apcs_tmr },
 	{ .compatible = "qcom,kpss-wdt", .data = &match_data_kpss },
-	{ },
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, qcom_wdt_of_table);
 
