@@ -6,6 +6,7 @@
 
 #include <linux/bits.h>
 #include <linux/cleanup.h>
+#include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -103,6 +104,23 @@ static const struct regmap_config fsa4480_regmap_config = {
 	.disable_locking = true,
 };
 
+static int fsa4480_write_switch(struct fsa4480 *fsa, unsigned int reg,
+				unsigned int val)
+{
+	int attempt, ret;
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		if (attempt)
+			usleep_range(3000, 3100);
+
+		ret = regmap_write(fsa->regmap, reg, val);
+		if (!ret)
+			return 0;
+	}
+
+	return ret;
+}
+
 static int fsa4480_set(struct fsa4480 *fsa, enum typec_orientation orientation,
 		       unsigned long mode, unsigned int svid)
 {
@@ -148,17 +166,17 @@ static int fsa4480_set(struct fsa4480 *fsa, enum typec_orientation orientation,
 
 	if (current_enable & FSA4480_ENABLE_SBU) {
 		/* Disable SBU output while re-configuring the switch */
-		ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE,
-				   current_enable & ~FSA4480_ENABLE_SBU);
+		ret = fsa4480_write_switch(fsa, FSA4480_SWITCH_ENABLE,
+					   current_enable & ~FSA4480_ENABLE_SBU);
 		if (ret)
 			return ret;
 		usleep_range(35, 1000);
 	}
 
-	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, sel);
+	ret = fsa4480_write_switch(fsa, FSA4480_SWITCH_SELECT, sel);
 	if (ret)
 		return ret;
-	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, enable);
+	ret = fsa4480_write_switch(fsa, FSA4480_SWITCH_ENABLE, enable);
 	if (ret)
 		return ret;
 
@@ -311,16 +329,16 @@ static int fsa4480_set_audio_route(struct fsa4480 *fsa, unsigned int select,
 {
 	int ret;
 
-	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, FSA4480_ENABLE_DEVICE);
+	ret = fsa4480_write_switch(fsa, FSA4480_SWITCH_ENABLE, FSA4480_ENABLE_DEVICE);
 	if (ret)
 		return ret;
 
-	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, select);
+	ret = fsa4480_write_switch(fsa, FSA4480_SWITCH_SELECT, select);
 	if (ret)
 		return ret;
 
 	usleep_range(50, 100);
-	return regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, enable);
+	return fsa4480_write_switch(fsa, FSA4480_SWITCH_ENABLE, enable);
 }
 
 int fsa4480_swap_gnd_mic(struct device_node *np)
