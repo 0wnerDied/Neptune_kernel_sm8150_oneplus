@@ -5263,8 +5263,8 @@ int kgsl_request_irq(struct platform_device *pdev, const char *name,
 		return num;
 	}
 
-	ret = devm_request_irq(&pdev->dev, num, handler, IRQF_TRIGGER_HIGH,
-		irq_name, data);
+	ret = devm_request_irq(&pdev->dev, num, handler,
+			       IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN, irq_name, data);
 
 	if (ret) {
 		dev_err(&pdev->dev, "Unable to get interrupt %s: %d\n",
@@ -5272,7 +5272,6 @@ int kgsl_request_irq(struct platform_device *pdev, const char *name,
 		return ret;
 	}
 
-	disable_irq(num);
 	return num;
 }
 
@@ -5284,8 +5283,8 @@ int kgsl_request_irq_optional(struct platform_device *pdev, const  char *name,
 	if (num < 0)
 		return num;
 
-	ret = devm_request_irq(&pdev->dev, num, handler, IRQF_TRIGGER_HIGH,
-		name, data);
+	ret = devm_request_irq(&pdev->dev, num, handler,
+			       IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN, name, data);
 
 	if (ret) {
 		dev_err(&pdev->dev, "Unable to get interrupt %s: %d\n",
@@ -5293,7 +5292,6 @@ int kgsl_request_irq_optional(struct platform_device *pdev, const  char *name,
 		return ret;
 	}
 
-	disable_irq(num);
 	return num;
 }
 
