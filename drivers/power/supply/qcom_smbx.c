@@ -10,10 +10,12 @@
 
 #include <linux/bits.h>
 #include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
+#include <linux/kdev_t.h>
 #include <linux/kernel.h>
 #include <linux/kobject.h>
 #include <linux/math64.h>
@@ -4280,6 +4282,24 @@ static ssize_t charge_now_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(charge_now);
 
+static int smb5_set_cool_down(struct smb_chip *chip, int level)
+{
+	int ret;
+
+	if (level < 0)
+		return -EINVAL;
+
+	ret = oneplus_dash_set_cool_down(level);
+	if (ret && ret != -EOPNOTSUPP)
+		return ret;
+
+	WRITE_ONCE(chip->cool_down, level);
+	scoped_guard(mutex, &chip->dash_icl.lock)
+		smb5_update_charge_limits_locked(chip);
+
+	return 0;
+}
+
 static ssize_t cool_down_show(struct device *dev,
 			      struct device_attribute *attr, char *buf)
 {
@@ -4298,16 +4318,10 @@ static ssize_t cool_down_store(struct device *dev,
 	ret = kstrtoint(buf, 10, &level);
 	if (ret)
 		return ret;
-	if (level < 0)
-		return -EINVAL;
 
-	ret = oneplus_dash_set_cool_down(level);
-	if (ret && ret != -EOPNOTSUPP)
+	ret = smb5_set_cool_down(chip, level);
+	if (ret)
 		return ret;
-
-	WRITE_ONCE(chip->cool_down, level);
-	scoped_guard(mutex, &chip->dash_icl.lock)
-		smb5_update_charge_limits_locked(chip);
 
 	return count;
 }
@@ -4346,6 +4360,22 @@ static ssize_t op_disable_charge_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(op_disable_charge);
 
+static int smb5_set_mmi_charging_enable(struct smb_chip *chip, bool enable)
+{
+	int ret;
+
+	scoped_guard(mutex, &chip->dash_icl.lock) {
+		chip->mmi_charging_enable = enable;
+		ret = smb5_sync_charge_enable_locked(chip);
+	}
+	if (ret)
+		return ret;
+
+	if (chip->batt_psy)
+		power_supply_changed(chip->batt_psy);
+	return 0;
+}
+
 static ssize_t mmi_charging_enable_show(struct device *dev,
 					struct device_attribute *attr,
 					char *buf)
@@ -4368,14 +4398,10 @@ static ssize_t mmi_charging_enable_store(struct device *dev,
 	if (ret)
 		return ret;
 
-	scoped_guard(mutex, &chip->dash_icl.lock) {
-		chip->mmi_charging_enable = enable;
-		ret = smb5_sync_charge_enable_locked(chip);
-	}
+	ret = smb5_set_mmi_charging_enable(chip, enable);
 	if (ret)
 		return ret;
 
-	power_supply_changed(chip->batt_psy);
 	return count;
 }
 static DEVICE_ATTR_RW(mmi_charging_enable);
@@ -4468,6 +4494,18 @@ static struct attribute *smb5_guacamole_battery_attrs[] = {
 };
 ATTRIBUTE_GROUPS(smb5_guacamole_battery);
 
+static int smb5_set_otg_switch(struct smb_chip *chip, bool enable)
+{
+	int ret;
+
+	guard(mutex)(&chip->usb_conn_lock);
+	scoped_guard(mutex, &chip->dash_icl.lock)
+		chip->otg_switch = enable;
+	ret = smb5_sync_usb_source(chip);
+	smb5_kick_usb_therm_work(chip);
+	return ret;
+}
+
 static ssize_t otg_switch_show(struct device *dev,
 			       struct device_attribute *attr, char *buf)
 {
@@ -4491,11 +4529,7 @@ static ssize_t otg_switch_store(struct device *dev,
 	if (ret)
 		return ret;
 
-	guard(mutex)(&chip->usb_conn_lock);
-	scoped_guard(mutex, &chip->dash_icl.lock)
-		chip->otg_switch = enable;
-	ret = smb5_sync_usb_source(chip);
-	smb5_kick_usb_therm_work(chip);
+	ret = smb5_set_otg_switch(chip, enable);
 	return ret ?: count;
 }
 static DEVICE_ATTR_RW(otg_switch);
@@ -4629,6 +4663,423 @@ static int smb5_register_skin_temp_proc(struct smb_chip *chip)
 	}
 
 	return devm_add_action_or_reset(chip->dev, smb5_remove_skin_temp_proc, dir);
+}
+
+static DEFINE_MUTEX(oplus_chg_lock);
+static struct smb_chip *oplus_chg_chip;
+static int oplus_mmi_charging_enable = 1;
+static bool oplus_mmi_charging_enable_set;
+static int oplus_cool_down;
+static bool oplus_cool_down_set;
+static bool oplus_otg_switch;
+static bool oplus_otg_switch_set;
+static int oplus_ui_soc_decimal;
+static struct proc_dir_entry *oplus_ui_soc_decimal_entry;
+
+static const struct class oplus_chg_class = {
+	.name = "oplus_chg",
+};
+
+static struct device *oplus_chg_batt_dev;
+static struct device *oplus_chg_usb_dev;
+
+static int oplus_chg_get_batt_prop(enum power_supply_property prop, int *out)
+{
+	union power_supply_propval val;
+	struct power_supply *psy;
+	int ret = -ENODEV;
+
+	scoped_guard(mutex, &oplus_chg_lock) {
+		if (oplus_chg_chip) {
+			if (oplus_chg_chip->fuel_gauge)
+				ret = power_supply_get_property(oplus_chg_chip->fuel_gauge,
+								prop, &val);
+			if (ret && oplus_chg_chip->batt_psy)
+				ret = power_supply_get_property(oplus_chg_chip->batt_psy,
+								prop, &val);
+			if (ret && oplus_chg_chip->bms_psy)
+				ret = power_supply_get_property(oplus_chg_chip->bms_psy,
+								prop, &val);
+		}
+	}
+	if (!ret) {
+		*out = val.intval;
+		return 0;
+	}
+
+	psy = power_supply_get_by_name("battery");
+	if (!psy)
+		psy = power_supply_get_by_name("bms");
+	if (!psy)
+		return -ENODEV;
+
+	ret = power_supply_get_property(psy, prop, &val);
+	power_supply_put(psy);
+	if (!ret)
+		*out = val.intval;
+	return ret;
+}
+
+static ssize_t oplus_dash_active_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", oneplus_dash_is_active() ? 1 : 0);
+}
+
+static ssize_t oplus_mmi_charging_enable_show(struct device *dev,
+					      struct device_attribute *attr,
+					      char *buf)
+{
+	guard(mutex)(&oplus_chg_lock);
+	if (oplus_chg_chip) {
+		guard(mutex)(&oplus_chg_chip->dash_icl.lock);
+		return sysfs_emit(buf, "%d\n",
+				  oplus_chg_chip->mmi_charging_enable ? 1 : 0);
+	}
+
+	return sysfs_emit(buf, "%d\n", oplus_mmi_charging_enable ? 1 : 0);
+}
+
+static ssize_t oplus_mmi_charging_enable_store(struct device *dev,
+					       struct device_attribute *attr,
+					       const char *buf, size_t count)
+{
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&oplus_chg_lock);
+	if (oplus_chg_chip) {
+		ret = smb5_set_mmi_charging_enable(oplus_chg_chip, enable);
+		if (ret)
+			return ret;
+	}
+	oplus_mmi_charging_enable = enable ? 1 : 0;
+	oplus_mmi_charging_enable_set = true;
+
+	return count;
+}
+
+static ssize_t oplus_cool_down_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	guard(mutex)(&oplus_chg_lock);
+	if (oplus_chg_chip)
+		return sysfs_emit(buf, "%d\n",
+				  READ_ONCE(oplus_chg_chip->cool_down));
+
+	return sysfs_emit(buf, "%d\n", oplus_cool_down);
+}
+
+static ssize_t oplus_cool_down_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	int level, ret;
+
+	ret = kstrtoint(buf, 10, &level);
+	if (ret)
+		return ret;
+	if (level < 0)
+		return -EINVAL;
+
+	guard(mutex)(&oplus_chg_lock);
+	if (oplus_chg_chip) {
+		ret = smb5_set_cool_down(oplus_chg_chip, level);
+		if (ret)
+			return ret;
+	} else {
+		ret = oneplus_dash_set_cool_down(level);
+		if (ret && ret != -EOPNOTSUPP)
+			return ret;
+	}
+	oplus_cool_down = level;
+	oplus_cool_down_set = true;
+
+	return count;
+}
+
+static ssize_t oplus_chip_soc_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	int soc;
+
+	if (!oplus_chg_get_batt_prop(POWER_SUPPLY_PROP_CAPACITY, &soc))
+		return sysfs_emit(buf, "%d\n", clamp(soc, 0, 100));
+
+	return sysfs_emit(buf, "50\n");
+}
+
+static ssize_t oplus_battery_fcc_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	int fcc_uah;
+
+	if (!oplus_chg_get_batt_prop(POWER_SUPPLY_PROP_CHARGE_FULL, &fcc_uah) &&
+	    fcc_uah > 0)
+		return sysfs_emit(buf, "%d\n", fcc_uah / 1000);
+
+	return sysfs_emit(buf, "4000\n");
+}
+
+static ssize_t oplus_battery_rm_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	int rm_uah;
+
+#if IS_REACHABLE(CONFIG_BATTERY_BQ27XXX)
+	scoped_guard(mutex, &oplus_chg_lock) {
+		if (oplus_chg_chip && oplus_chg_chip->fuel_gauge) {
+			union power_supply_propval val;
+
+			if (!bq27541_read_remaining_charge(oplus_chg_chip->fuel_gauge,
+							   &val) &&
+			    val.intval >= 0)
+				return sysfs_emit(buf, "%d\n",
+						  val.intval / 1000);
+		}
+	}
+#endif
+
+	if (!oplus_chg_get_batt_prop(POWER_SUPPLY_PROP_CHARGE_NOW, &rm_uah) &&
+	    rm_uah >= 0)
+		return sysfs_emit(buf, "%d\n", rm_uah / 1000);
+
+	return sysfs_emit(buf, "2000\n");
+}
+
+static ssize_t oplus_battery_soh_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	int fcc_uah, dcap_uah;
+
+	if (!oplus_chg_get_batt_prop(POWER_SUPPLY_PROP_CHARGE_FULL, &fcc_uah) &&
+	    !oplus_chg_get_batt_prop(POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+				     &dcap_uah) &&
+	    fcc_uah > 0 && dcap_uah > 0) {
+		int soh = clamp_t(int,
+				  (int)div_u64((u64)fcc_uah * 100ULL,
+					       (u64)dcap_uah),
+				  0, 100);
+
+		return sysfs_emit(buf, "%d\n", soh);
+	}
+
+	return sysfs_emit(buf, "100\n");
+}
+
+static ssize_t oplus_battery_cc_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	int cc;
+
+	if (!oplus_chg_get_batt_prop(POWER_SUPPLY_PROP_CYCLE_COUNT, &cc) &&
+	    cc >= 0)
+		return sysfs_emit(buf, "%d\n", cc);
+
+	return sysfs_emit(buf, "0\n");
+}
+
+static struct device_attribute oplus_batt_attr_mmi_charging_enable =
+	__DEVICE_ATTR(mmi_charging_enable, 0664,
+		      oplus_mmi_charging_enable_show,
+		      oplus_mmi_charging_enable_store);
+static struct device_attribute oplus_batt_attr_cool_down =
+	__DEVICE_ATTR(cool_down, 0664, oplus_cool_down_show,
+		      oplus_cool_down_store);
+static struct device_attribute oplus_batt_attr_voocchg_ing =
+	__DEVICE_ATTR(voocchg_ing, 0444, oplus_dash_active_show, NULL);
+static struct device_attribute oplus_batt_attr_fast_charge =
+	__DEVICE_ATTR(fast_charge, 0444, oplus_dash_active_show, NULL);
+static struct device_attribute oplus_batt_attr_charge_technology =
+	__DEVICE_ATTR(charge_technology, 0444, oplus_dash_active_show, NULL);
+static struct device_attribute oplus_batt_attr_chip_soc =
+	__DEVICE_ATTR(chip_soc, 0444, oplus_chip_soc_show, NULL);
+static struct device_attribute oplus_batt_attr_battery_fcc =
+	__DEVICE_ATTR(battery_fcc, 0444, oplus_battery_fcc_show, NULL);
+static struct device_attribute oplus_batt_attr_battery_rm =
+	__DEVICE_ATTR(battery_rm, 0444, oplus_battery_rm_show, NULL);
+static struct device_attribute oplus_batt_attr_battery_soh =
+	__DEVICE_ATTR(battery_soh, 0444, oplus_battery_soh_show, NULL);
+static struct device_attribute oplus_batt_attr_battery_cc =
+	__DEVICE_ATTR(battery_cc, 0444, oplus_battery_cc_show, NULL);
+
+static struct attribute *oplus_chg_battery_attrs[] = {
+	&oplus_batt_attr_mmi_charging_enable.attr,
+	&oplus_batt_attr_cool_down.attr,
+	&oplus_batt_attr_voocchg_ing.attr,
+	&oplus_batt_attr_fast_charge.attr,
+	&oplus_batt_attr_charge_technology.attr,
+	&oplus_batt_attr_chip_soc.attr,
+	&oplus_batt_attr_battery_fcc.attr,
+	&oplus_batt_attr_battery_rm.attr,
+	&oplus_batt_attr_battery_soh.attr,
+	&oplus_batt_attr_battery_cc.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(oplus_chg_battery);
+
+static ssize_t oplus_otg_switch_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	guard(mutex)(&oplus_chg_lock);
+	if (oplus_chg_chip) {
+		guard(mutex)(&oplus_chg_chip->dash_icl.lock);
+		return sysfs_emit(buf, "%d\n",
+				  oplus_chg_chip->otg_switch &&
+				  !oplus_chg_chip->usb_therm_hot &&
+				  !oplus_chg_chip->usb_therm_fault &&
+				  !oplus_chg_chip->usb_therm_input_fault ? 1 : 0);
+	}
+
+	return sysfs_emit(buf, "%d\n", oplus_otg_switch ? 1 : 0);
+}
+
+static ssize_t oplus_otg_switch_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&oplus_chg_lock);
+	if (oplus_chg_chip) {
+		ret = smb5_set_otg_switch(oplus_chg_chip, enable);
+		if (ret)
+			return ret;
+	}
+	oplus_otg_switch = enable;
+	oplus_otg_switch_set = true;
+
+	return count;
+}
+
+static ssize_t oplus_otg_online_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	unsigned int otg_reg = 0;
+	bool online = false;
+
+	scoped_guard(mutex, &oplus_chg_lock) {
+		if (oplus_chg_chip) {
+			guard(mutex)(&oplus_chg_chip->dash_icl.lock);
+			if (oplus_chg_chip->otg_switch &&
+			    !oplus_chg_chip->usb_therm_hot &&
+			    !oplus_chg_chip->usb_therm_fault &&
+			    !oplus_chg_chip->usb_therm_input_fault &&
+			    !regmap_read(oplus_chg_chip->regmap,
+					 oplus_chg_chip->base + SMB5_DCDC_CMD_OTG,
+					 &otg_reg) &&
+			    (otg_reg & SMB5_OTG_EN_BIT))
+				online = true;
+		}
+	}
+
+	return sysfs_emit(buf, "%d\n", online ? 1 : 0);
+}
+
+static ssize_t oplus_usb_status_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	int status = 0;
+
+	scoped_guard(mutex, &oplus_chg_lock) {
+		if (oplus_chg_chip) {
+			guard(mutex)(&oplus_chg_chip->dash_icl.lock);
+			if (oplus_chg_chip->usb_therm_hot)
+				status = 1;
+		}
+	}
+
+	return sysfs_emit(buf, "%d\n", status);
+}
+
+static struct device_attribute oplus_usb_attr_otg_switch =
+	__DEVICE_ATTR(otg_switch, 0664, oplus_otg_switch_show,
+		      oplus_otg_switch_store);
+static struct device_attribute oplus_usb_attr_otg_online =
+	__DEVICE_ATTR(otg_online, 0444, oplus_otg_online_show, NULL);
+static struct device_attribute oplus_usb_attr_usb_status =
+	__DEVICE_ATTR(usb_status, 0444, oplus_usb_status_show, NULL);
+static struct device_attribute oplus_usb_attr_fast_chg_type =
+	__DEVICE_ATTR(fast_chg_type, 0444, oplus_dash_active_show, NULL);
+static struct device_attribute oplus_usb_attr_fastchg_status =
+	__DEVICE_ATTR(fastchg_status, 0444, oplus_dash_active_show, NULL);
+
+static struct attribute *oplus_chg_usb_attrs[] = {
+	&oplus_usb_attr_otg_switch.attr,
+	&oplus_usb_attr_otg_online.attr,
+	&oplus_usb_attr_usb_status.attr,
+	&oplus_usb_attr_fast_chg_type.attr,
+	&oplus_usb_attr_fastchg_status.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(oplus_chg_usb);
+
+static ssize_t oplus_ui_soc_decimal_read(struct file *file, char __user *buf,
+					 size_t count, loff_t *ppos)
+{
+	char tmp[16];
+	int len;
+
+	len = scnprintf(tmp, sizeof(tmp), "%d\n",
+			READ_ONCE(oplus_ui_soc_decimal));
+	return simple_read_from_buffer(buf, count, ppos, tmp, len);
+}
+
+static ssize_t oplus_ui_soc_decimal_write(struct file *file,
+					  const char __user *buf,
+					  size_t count, loff_t *ppos)
+{
+	int val, ret;
+
+	ret = kstrtoint_from_user(buf, count, 10, &val);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(oplus_ui_soc_decimal, val);
+	return count;
+}
+
+static const struct proc_ops oplus_ui_soc_decimal_proc_ops = {
+	.proc_read = oplus_ui_soc_decimal_read,
+	.proc_write = oplus_ui_soc_decimal_write,
+	.proc_lseek = noop_llseek,
+};
+
+static void oplus_chg_unbind_chip(void *data)
+{
+	struct smb_chip *chip = data;
+
+	guard(mutex)(&oplus_chg_lock);
+	if (oplus_chg_chip == chip)
+		oplus_chg_chip = NULL;
+}
+
+static int oplus_chg_bind_chip(struct smb_chip *chip)
+{
+	int ret;
+
+	ret = devm_add_action_or_reset(chip->dev, oplus_chg_unbind_chip, chip);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&oplus_chg_lock);
+	oplus_chg_chip = chip;
+	if (oplus_mmi_charging_enable_set)
+		smb5_set_mmi_charging_enable(chip, !!oplus_mmi_charging_enable);
+	if (oplus_otg_switch_set)
+		smb5_set_otg_switch(chip, oplus_otg_switch);
+	if (oplus_cool_down_set)
+		smb5_set_cool_down(chip, oplus_cool_down);
+	return 0;
 }
 
 static int smb5_battery_changed(struct notifier_block *notifier,
@@ -4977,7 +5428,14 @@ static int smb_probe(struct platform_device *pdev)
 			if (rc)
 				return rc;
 			enable_delayed_work(&chip->usb_therm_work);
+			rc = oplus_chg_bind_chip(chip);
+			if (rc)
+				return rc;
 			smb5_kick_usb_therm_work(chip);
+		} else {
+			rc = oplus_chg_bind_chip(chip);
+			if (rc)
+				return rc;
 		}
 		return 0;
 	}
@@ -5127,7 +5585,78 @@ static struct platform_driver qcom_spmi_smb = {
 		},
 };
 
-module_platform_driver(qcom_spmi_smb);
+static int __init smb_module_init(void)
+{
+	int ret;
+
+	ret = class_register(&oplus_chg_class);
+	if (ret)
+		return ret;
+
+	oplus_chg_batt_dev = device_create_with_groups(&oplus_chg_class, NULL,
+						       MKDEV(0, 0), NULL,
+						       oplus_chg_battery_groups,
+						       "battery");
+	if (IS_ERR(oplus_chg_batt_dev)) {
+		ret = PTR_ERR(oplus_chg_batt_dev);
+		oplus_chg_batt_dev = NULL;
+		goto err_class;
+	}
+
+	oplus_chg_usb_dev = device_create_with_groups(&oplus_chg_class, NULL,
+						      MKDEV(0, 0), NULL,
+						      oplus_chg_usb_groups,
+						      "usb");
+	if (IS_ERR(oplus_chg_usb_dev)) {
+		ret = PTR_ERR(oplus_chg_usb_dev);
+		oplus_chg_usb_dev = NULL;
+		goto err_batt_dev;
+	}
+
+	if (IS_ENABLED(CONFIG_PROC_FS)) {
+		oplus_ui_soc_decimal_entry =
+			proc_create("ui_soc_decimal", 0664, NULL,
+				    &oplus_ui_soc_decimal_proc_ops);
+		if (!oplus_ui_soc_decimal_entry) {
+			ret = -ENOMEM;
+			goto err_usb_dev;
+		}
+	}
+
+	ret = platform_driver_register(&qcom_spmi_smb);
+	if (ret)
+		goto err_proc;
+
+	return 0;
+
+err_proc:
+	proc_remove(oplus_ui_soc_decimal_entry);
+	oplus_ui_soc_decimal_entry = NULL;
+err_usb_dev:
+	device_unregister(oplus_chg_usb_dev);
+	oplus_chg_usb_dev = NULL;
+err_batt_dev:
+	device_unregister(oplus_chg_batt_dev);
+	oplus_chg_batt_dev = NULL;
+err_class:
+	class_unregister(&oplus_chg_class);
+	return ret;
+}
+
+static void __exit smb_module_exit(void)
+{
+	platform_driver_unregister(&qcom_spmi_smb);
+	proc_remove(oplus_ui_soc_decimal_entry);
+	oplus_ui_soc_decimal_entry = NULL;
+	device_unregister(oplus_chg_usb_dev);
+	oplus_chg_usb_dev = NULL;
+	device_unregister(oplus_chg_batt_dev);
+	oplus_chg_batt_dev = NULL;
+	class_unregister(&oplus_chg_class);
+}
+
+module_init(smb_module_init);
+module_exit(smb_module_exit);
 
 MODULE_AUTHOR("Casey Connolly <casey.connolly@linaro.org>");
 MODULE_DESCRIPTION("Qualcomm SMB2 and SMB5 Charger Driver");
