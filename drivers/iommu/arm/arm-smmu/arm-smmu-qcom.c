@@ -78,7 +78,7 @@ static const struct of_device_id qcom_smmu_actlr_client_of_match[] = {
 			.data = (const void *) (PREFETCH_DEFAULT | CMTLB) },
 	{ .compatible = "qcom,x1e80100-mdss",
 			.data = (const void *) (PREFETCH_DEFAULT | CMTLB) },
-	{ }
+	{ .compatible = "" }
 };
 
 static struct qcom_smmu *to_qcom_smmu(struct arm_smmu_device *smmu)
@@ -428,7 +428,7 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
 	{ .compatible = "qcom,sm8250-mdss" },
 	{ .compatible = "qcom,sm8450-mdss" },
 	{ .compatible = "qcom,x1e80100-mdss" },
-	{ }
+	{ .compatible = "" }
 };
 
 static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
@@ -816,7 +816,7 @@ static const struct of_device_id __maybe_unused qcom_smmu_impl_of_match[] = {
 	{ .compatible = "qcom,sm8350-smmu-500", .data = &qcom_smmu_500_impl0_data },
 	{ .compatible = "qcom,sm8450-smmu-500", .data = &qcom_smmu_500_impl0_data },
 	{ .compatible = "qcom,smmu-500", .data = &qcom_smmu_500_impl0_data },
-	{ }
+	{ .compatible = "" }
 };
 
 #ifdef CONFIG_ACPI
@@ -849,7 +849,7 @@ static int qcom_smmu_tbu_probe(struct platform_device *pdev)
 static const struct of_device_id qcom_smmu_tbu_of_match[] = {
 	{ .compatible = "qcom,sc7280-tbu" },
 	{ .compatible = "qcom,sdm845-tbu" },
-	{ }
+	{ .compatible = "" }
 };
 
 static struct platform_driver qcom_smmu_tbu_driver = {
