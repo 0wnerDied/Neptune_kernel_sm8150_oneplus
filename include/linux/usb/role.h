@@ -51,6 +51,7 @@ struct usb_role_switch_desc {
 #if IS_ENABLED(CONFIG_USB_ROLE_SWITCH)
 int usb_role_switch_set_role(struct usb_role_switch *sw, enum usb_role role);
 enum usb_role usb_role_switch_get_role(struct usb_role_switch *sw);
+int usb_role_switch_role_claimed(struct usb_role_switch *sw, enum usb_role role);
 struct usb_role_switch *usb_role_switch_get(struct device *dev);
 struct usb_role_switch *fwnode_usb_role_switch_get(struct fwnode_handle *node);
 void usb_role_switch_put(struct usb_role_switch *sw);
@@ -76,6 +77,12 @@ static inline int usb_role_switch_set_role(struct usb_role_switch *sw,
 static inline enum usb_role usb_role_switch_get_role(struct usb_role_switch *sw)
 {
 	return USB_ROLE_NONE;
+}
+
+static inline int usb_role_switch_role_claimed(struct usb_role_switch *sw,
+					      enum usb_role role)
+{
+	return -ENODEV;
 }
 
 static inline struct usb_role_switch *usb_role_switch_get(struct device *dev)
