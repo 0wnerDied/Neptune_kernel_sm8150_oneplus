@@ -2081,7 +2081,7 @@ static const struct of_device_id arm_smmu_of_match[] = {
 	{ .compatible = "cavium,smmu-v2", .data = &cavium_smmuv2 },
 	{ .compatible = "nvidia,smmu-500", .data = &arm_mmu500 },
 	{ .compatible = "qcom,smmu-v2", .data = &qcom_smmuv2 },
-	{ },
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, arm_smmu_of_match);
 
