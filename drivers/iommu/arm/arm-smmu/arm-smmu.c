@@ -921,36 +921,61 @@ out_unlock:
 	return ret;
 }
 
-static void arm_smmu_destroy_domain_context(struct arm_smmu_domain *smmu_domain)
+static bool arm_smmu_destroy_domain_context(struct arm_smmu_domain *smmu_domain)
 {
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
 	struct arm_smmu_cfg *cfg = &smmu_domain->cfg;
+	struct io_pgtable_ops *ops = smmu_domain->pgtbl_ops;
 	int ret, irq;
 
 	if (!smmu)
-		return;
+		return true;
 
 	ret = arm_smmu_rpm_get(smmu);
-	if (ret < 0)
-		return;
 
-	/*
-	 * Disable the context bank and free the page tables before freeing
-	 * it.
-	 */
+	mutex_lock(&smmu->stream_map_mutex);
 	smmu->cbs[cfg->cbndx].cfg = NULL;
-	arm_smmu_write_context_bank(smmu, cfg->cbndx);
+	if (ret >= 0) {
+		arm_smmu_write_context_bank(smmu, cfg->cbndx);
+	} else {
+		int i;
+
+		/* Prevent runtime resume from restoring a stale stream mapping. */
+		for (i = 0; i < smmu->num_mapping_groups; i++) {
+			struct arm_smmu_s2cr *s2cr = &smmu->s2crs[i];
+
+			if (s2cr->type == S2CR_TYPE_TRANS && s2cr->cbndx == cfg->cbndx) {
+				s2cr->type = S2CR_TYPE_FAULT;
+				s2cr->cbndx = 0;
+			}
+		}
+	}
+	mutex_unlock(&smmu->stream_map_mutex);
 
 	if (cfg->irptndx != ARM_SMMU_INVALID_IRPTNDX) {
 		irq = smmu->irqs[cfg->irptndx];
 		devm_free_irq(smmu->dev, irq, smmu_domain);
 	}
 
-	free_io_pgtable_ops(smmu_domain->pgtbl_ops);
+	if (ret < 0) {
+		/* Resume disables the bank and invalidates the TLB before reuse. */
+		if (!pm_runtime_suspended(smmu->dev)) {
+			dev_err(smmu->dev, "retaining unavailable context bank %u\n", cfg->cbndx);
+			return false;
+		}
+
+		if (ops)
+			io_pgtable_ops_to_pgtable(ops)->cfg.tlb = NULL;
+	}
+
+	free_io_pgtable_ops(ops);
 	qcom_video_domain_free(smmu_domain);
 	__arm_smmu_free_bitmap(smmu->context_map, cfg->cbndx);
 
-	arm_smmu_rpm_put(smmu);
+	if (ret >= 0)
+		arm_smmu_rpm_put(smmu);
+
+	return true;
 }
 
 static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
@@ -983,8 +1008,8 @@ static void arm_smmu_domain_free(struct iommu_domain *domain)
 	 * Free the domain resources. We assume that all devices have
 	 * already been detached.
 	 */
-	arm_smmu_destroy_domain_context(smmu_domain);
-	kfree(smmu_domain);
+	if (arm_smmu_destroy_domain_context(smmu_domain))
+		kfree(smmu_domain);
 }
 
 static void arm_smmu_write_smr(struct arm_smmu_device *smmu, int idx)
@@ -1191,6 +1216,7 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
 	struct arm_smmu_s2cr *s2cr = smmu->s2crs;
 	int i, idx;
 
+	mutex_lock(&smmu->stream_map_mutex);
 	for_each_cfg_sme(cfg, fwspec, i, idx) {
 		if (type == s2cr[idx].type && cbndx == s2cr[idx].cbndx)
 			continue;
@@ -1200,6 +1226,7 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
 		s2cr[idx].cbndx = cbndx;
 		arm_smmu_write_s2cr(smmu, idx);
 	}
+	mutex_unlock(&smmu->stream_map_mutex);
 }
 
 static int arm_smmu_map_unmanaged_direct_regions(struct iommu_domain *domain,
@@ -1789,6 +1816,7 @@ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
 	 * Reset stream mapping groups: Initial values mark all SMRn as
 	 * invalid and all S2CRn as bypass unless overridden.
 	 */
+	mutex_lock(&smmu->stream_map_mutex);
 	for (i = 0; i < smmu->num_mapping_groups; ++i)
 		arm_smmu_write_sme(smmu, i);
 
@@ -1797,6 +1825,7 @@ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
 		arm_smmu_write_context_bank(smmu, i);
 		arm_smmu_cb_write(smmu, i, ARM_SMMU_CB_FSR, ARM_SMMU_CB_FSR_FAULT);
 	}
+	mutex_unlock(&smmu->stream_map_mutex);
 
 	/* Invalidate the TLB, just in case */
 	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_TLBIALLH, QCOM_DUMMY_VAL);
