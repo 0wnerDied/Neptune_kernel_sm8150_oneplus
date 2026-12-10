@@ -1593,6 +1593,10 @@ static int qseecom_legacy_probe(struct platform_device *pdev)
 
 	qseecom_rmem_init = rmem_init;
 	qseecom_whitelist = qcom_scm_qseecom_legacy_whitelist();
+	qseecom_cmnlib32_loaded = of_property_read_bool(dev->of_node,
+						      "qcom,appsbl-qseecom-support");
+	qseecom_cmnlib64_loaded = of_property_read_bool(dev->of_node,
+						      "qcom,commonlib64-loaded-by-uefi");
 	qseecom_dev = get_device(dev);
 	qseecom_misc.parent = dev;
 	WRITE_ONCE(qseecom_active, true);
