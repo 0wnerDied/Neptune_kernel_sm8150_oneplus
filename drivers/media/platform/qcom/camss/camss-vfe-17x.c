@@ -454,7 +454,7 @@ static void vfe_175_select_wms(struct vfe_device *vfe, struct vfe_line *line,
 	u32 first_wms = 0, batch_wms = 0, sync_mask = 0;
 	unsigned int i;
 
-	if (!vfe->res->camif_wm)
+	if (!vfe->res->camif_wm && !line->video_out.camx_reserved)
 		return;
 	for_each_set_bit(i, &mask, line->output.wm_num) {
 		unsigned int wm = line->output.wm_idx[i];
@@ -703,13 +703,13 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 		const struct vfe_line *line = &vfe->line[VFE_LINE_PIX];
 
 		if (status0 & STATUS_0_CAMIF_SOF)
-			camss_camx_ife_capture_sof(&vfe->line[VFE_LINE_PIX]);
+			vfe->isr_ops.sof(vfe, VFE_LINE_PIX);
 		if (status0 & STATUS_0_CAMIF_REG_UPDATE)
 			vfe->isr_ops.reg_update(vfe, VFE_LINE_PIX);
 
 		for (i = VFE_LINE_RDI0; i < VFE_LINE_PIX; i++) {
 			if (status1 & STATUS_1_RDI_SOF(i))
-				camss_camx_ife_capture_sof(&vfe->line[i]);
+				vfe->isr_ops.sof(vfe, i);
 			if (status0 & STATUS_0_RDI_REG_UPDATE(i))
 				vfe->isr_ops.reg_update(vfe, i);
 		}
@@ -847,7 +847,7 @@ error_get_output:
  */
 static void vfe_isr_sof(struct vfe_device *vfe, enum vfe_line_id line_id)
 {
-	/* nop */
+	camss_camx_ife_capture_sof(&vfe->line[line_id]);
 }
 
 /*
