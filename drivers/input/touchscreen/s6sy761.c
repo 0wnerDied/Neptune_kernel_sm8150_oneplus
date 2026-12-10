@@ -239,6 +239,7 @@ struct s6sy761_data {
 	u8 tx_channel;
 	bool powered;
 	bool suspended;
+	bool resume_pending;
 	bool lpwg_active;
 	bool sleep_active;
 	bool irq_wake_enabled;
@@ -1168,12 +1169,39 @@ static int s6sy761_sync_idle_locked(struct s6sy761_data *sdata)
 	return ret;
 }
 
+static int s6sy761_resume_locked(struct s6sy761_data *sdata);
+
+static int s6sy761_resume_error_locked(struct s6sy761_data *sdata, int ret)
+{
+	lockdep_assert_held(&sdata->input->mutex);
+
+	/* Leave the level IRQ masked until the application is usable. */
+	s6sy761_power_off(sdata);
+	WRITE_ONCE(sdata->hold_armed, false);
+	WRITE_ONCE(sdata->lpwg_active, false);
+	sdata->sleep_active = false;
+	sdata->hold_reg_valid = false;
+	if (sdata->fingerprint)
+		gf9508_report_touch(sdata->fingerprint, false);
+	s6sy761_adapter_rpm_put(sdata);
+	sdata->suspended = true;
+	sdata->resume_pending = true;
+	dev_err_ratelimited(&sdata->client->dev, "failed to resume: %d\n", ret);
+
+	return ret;
+}
+
 static int s6sy761_panel_resume_locked(struct s6sy761_data *sdata, bool from_doze)
 {
 	struct i2c_client *client = sdata->client;
 	int ret = 0;
 
 	lockdep_assert_held(&sdata->input->mutex);
+	if (sdata->resume_pending) {
+		WRITE_ONCE(sdata->panel_blanked, false);
+		return s6sy761_resume_locked(sdata);
+	}
+
 	if (!READ_ONCE(sdata->panel_blanked))
 		return 0;
 
@@ -1214,8 +1242,11 @@ static int s6sy761_panel_resume_locked(struct s6sy761_data *sdata, bool from_doz
 
 	sdata->skip_reset = false;
 	WRITE_ONCE(sdata->panel_blanked, false);
+	if (ret)
+		return s6sy761_resume_error_locked(sdata, ret);
+
 	enable_irq(client->irq);
-	return ret;
+	return 0;
 }
 
 static int s6sy761_panel_idle_locked(struct s6sy761_data *sdata)
@@ -2111,8 +2142,15 @@ static int s6sy761_suspend(struct device *dev)
 
 	guard(mutex)(&sdata->input->mutex);
 
-	if (sdata->suspended)
+	if (sdata->suspended) {
+		if (sdata->resume_pending) {
+			ret = s6sy761_disable_supplies(sdata);
+			if (ret)
+				return ret;
+		}
+		sdata->resume_pending = false;
 		return 0;
+	}
 
 	disable_irq(client->irq);
 	s6sy761_release_contacts(sdata);
@@ -2135,21 +2173,17 @@ static int s6sy761_suspend(struct device *dev)
 			s6sy761_write_u8(sdata, S6SY761_CMD_DISABLE_GESTURE, 1);
 		if (!ret)
 			ret = s6sy761_write_cmd(sdata, S6SY761_SENSE_ON);
+		if (!ret && !sdata->irq_wake_enabled) {
+			ret = enable_irq_wake(client->irq);
+			if (!ret)
+				sdata->irq_wake_enabled = true;
+		}
 		if (!ret) {
-			if (!sdata->irq_wake_enabled) {
-				ret = enable_irq_wake(client->irq);
-				if (!ret)
-					sdata->irq_wake_enabled = true;
-				else
-					dev_warn(dev,
-						 "failed to enable irq wake: %d\n",
-						 ret);
-			}
 			s6sy761_adapter_rpm_put(sdata);
 			sdata->suspended = true;
 			return 0;
 		}
-		dev_warn(dev, "failed to enter LPWG before suspend: %d\n", ret);
+		dev_warn(dev, "failed to arm LPWG before suspend: %d\n", ret);
 	}
 
 	if (sdata->powered && !sdata->sleep_active) {
@@ -2177,14 +2211,12 @@ static int s6sy761_suspend(struct device *dev)
 	return 0;
 }
 
-static int s6sy761_resume(struct device *dev)
+static int s6sy761_resume_locked(struct s6sy761_data *sdata)
 {
-	struct s6sy761_data *sdata = dev_get_drvdata(dev);
 	struct i2c_client *client = sdata->client;
 	int ret = 0;
 
-	guard(mutex)(&sdata->input->mutex);
-
+	lockdep_assert_held(&sdata->input->mutex);
 	if (!sdata->suspended)
 		return 0;
 
@@ -2196,7 +2228,7 @@ static int s6sy761_resume(struct device *dev)
 	if (!READ_ONCE(sdata->panel_blanked))
 		s6sy761_adapter_rpm_get(sdata);
 
-	if (sdata->powered) {
+	if (sdata->powered && !sdata->resume_pending) {
 		if (!READ_ONCE(sdata->panel_blanked)) {
 			if (READ_ONCE(sdata->lpwg_active)) {
 				ret = s6sy761_gesture_mode(sdata, false);
@@ -2221,9 +2253,7 @@ static int s6sy761_resume(struct device *dev)
 				     input_device_enabled(sdata->input)))
 				ret = s6sy761_write_cmd(sdata, S6SY761_SENSE_ON);
 		}
-		sdata->suspended = false;
-		enable_irq(client->irq);
-		return ret;
+		goto finish;
 	}
 
 	ret = s6sy761_power_on(sdata);
@@ -2252,22 +2282,23 @@ static int s6sy761_resume(struct device *dev)
 		      input_device_enabled(sdata->input))))
 		ret = s6sy761_write_cmd(sdata, S6SY761_SENSE_ON);
 
-	if (ret) {
-		s6sy761_power_off(sdata);
-		WRITE_ONCE(sdata->hold_armed, false);
-		WRITE_ONCE(sdata->lpwg_active, false);
-		sdata->sleep_active = false;
-		sdata->hold_reg_valid = false;
-		s6sy761_adapter_rpm_put(sdata);
-		sdata->suspended = false;
-		enable_irq(client->irq);
-		return ret;
-	}
+finish:
+	if (ret)
+		return s6sy761_resume_error_locked(sdata, ret);
 
+	sdata->resume_pending = false;
 	sdata->suspended = false;
 	enable_irq(client->irq);
 
 	return 0;
+}
+
+static int s6sy761_resume(struct device *dev)
+{
+	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+
+	guard(mutex)(&sdata->input->mutex);
+	return s6sy761_resume_locked(sdata);
 }
 
 static const struct dev_pm_ops s6sy761_pm_ops = {
