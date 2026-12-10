@@ -1902,6 +1902,7 @@
 
 &pm8150b_typec {
 	vdd-pdphy-supply = <&vdd_pdphy>;
+	wakeup-source;
 	status = "okay";
 
 	connector {
