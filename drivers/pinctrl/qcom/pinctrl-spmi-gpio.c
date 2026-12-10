@@ -141,6 +141,7 @@ enum pmic_gpio_func_index {
 /**
  * struct pmic_gpio_pad - keep current GPIO settings
  * @base: Address base in SPMI device.
+ * @reserved: Set for GPIO offsets that are unavailable to Linux.
  * @is_enabled: Set to false when GPIO should be put in high Z state.
  * @out_value: Cached pin output value
  * @have_buffer: Set to true if GPIO output could be configured in push-pull,
@@ -160,6 +161,7 @@ enum pmic_gpio_func_index {
  */
 struct pmic_gpio_pad {
 	u16		base;
+	bool		reserved;
 	bool		is_enabled;
 	bool		out_value;
 	bool		have_buffer;
@@ -316,6 +318,9 @@ static int pmic_gpio_set_mux(struct pinctrl_dev *pctldev, unsigned function,
 	}
 
 	pad = pctldev->desc->pins[pin].drv_data;
+	if (pad->reserved)
+		return -ENODEV;
+
 	/*
 	 * Non-LV/MV subtypes only support 2 special functions,
 	 * offsetting the dtestx function values by 2
@@ -392,6 +397,8 @@ static int pmic_gpio_config_get(struct pinctrl_dev *pctldev,
 	unsigned arg;
 
 	pad = pctldev->desc->pins[pin].drv_data;
+	if (pad->reserved)
+		return -ENODEV;
 
 	switch (param) {
 	case PIN_CONFIG_DRIVE_PUSH_PULL:
@@ -486,6 +493,8 @@ static int pmic_gpio_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 	int i, ret;
 
 	pad = pctldev->desc->pins[pin].drv_data;
+	if (pad->reserved)
+		return -ENODEV;
 
 	pad->is_enabled = true;
 	for (i = 0; i < nconfs; i++) {
@@ -674,6 +683,8 @@ static void pmic_gpio_config_dbg_show(struct pinctrl_dev *pctldev,
 	};
 
 	pad = pctldev->desc->pins[pin].drv_data;
+	if (pad->reserved)
+		return;
 
 	seq_printf(s, " gpio%-2d:", pin + PMIC_GPIO_PHYSICAL_OFFSET);
 
@@ -1014,12 +1025,19 @@ static int pmic_gpio_domain_translate(struct irq_domain *domain,
 	struct pmic_gpio_state *state = container_of(domain->host_data,
 						     struct pmic_gpio_state,
 						     chip);
+	const struct pmic_gpio_pad *pad;
+	unsigned int offset;
 
 	if (fwspec->param_count != 2 ||
 	    fwspec->param[0] < 1 || fwspec->param[0] > state->chip.ngpio)
 		return -EINVAL;
 
-	*hwirq = fwspec->param[0] - PMIC_GPIO_PHYSICAL_OFFSET;
+	offset = fwspec->param[0] - PMIC_GPIO_PHYSICAL_OFFSET;
+	pad = state->ctrl->desc->pins[offset].drv_data;
+	if (pad->reserved)
+		return -ENODEV;
+
+	*hwirq = offset;
 	*type = fwspec->param[1];
 
 	return 0;
@@ -1091,6 +1109,32 @@ static const struct irq_chip spmi_gpio_irq_chip = {
 	GPIOCHIP_IRQ_RESOURCE_HELPERS,
 };
 
+static int pmic_gpio_reserve_pads(struct device_node *np,
+				  struct pmic_gpio_pad *pads, unsigned int npins)
+{
+	const struct property *prop;
+	const __be32 *cell = NULL;
+	u32 start, count;
+	int len;
+
+	prop = of_find_property(np, "gpio-reserved-ranges", &len);
+	if (!prop)
+		return 0;
+	if (!len || len % (2 * sizeof(*cell)))
+		return -EINVAL;
+
+	while ((cell = of_prop_next_u32(prop, cell, &start))) {
+		cell = of_prop_next_u32(prop, cell, &count);
+		if (start >= npins || count > npins - start)
+			return -EINVAL;
+
+		while (count--)
+			pads[start++].reserved = true;
+	}
+
+	return 0;
+}
+
 static int pmic_gpio_probe(struct platform_device *pdev)
 {
 	struct irq_domain *parent_domain;
@@ -1133,6 +1177,10 @@ static int pmic_gpio_probe(struct platform_device *pdev)
 	if (!pads)
 		return -ENOMEM;
 
+	ret = pmic_gpio_reserve_pads(dev->of_node, pads, npins);
+	if (ret)
+		return dev_err_probe(dev, ret, "invalid gpio-reserved-ranges\n");
+
 	pctrldesc = devm_kzalloc(dev, sizeof(*pctrldesc), GFP_KERNEL);
 	if (!pctrldesc)
 		return -ENOMEM;
@@ -1155,6 +1203,9 @@ static int pmic_gpio_probe(struct platform_device *pdev)
 		pindesc->drv_data = pad;
 		pindesc->number = i;
 		pindesc->name = pmic_gpio_groups[i];
+
+		if (pad->reserved)
+			continue;
 
 		pad->base = reg + i * PMIC_GPIO_ADDRESS_RANGE;
 
