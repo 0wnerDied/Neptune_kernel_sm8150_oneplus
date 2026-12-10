@@ -9,6 +9,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/dma-mapping.h>
 #include <linux/slab.h>
@@ -29,6 +30,7 @@ struct qcom_rmtfs_mem {
 
 #ifdef CONFIG_QCOM_RMTFS_MEM_ANDROID_UIO
 	struct uio_info uio;
+	struct platform_device *uio_pdev;
 #endif
 	void *base;
 	phys_addr_t addr;
@@ -53,8 +55,31 @@ static int qcom_rmtfs_uio_mmap_prepare(struct uio_info *info,
 	return 0;
 }
 
+static struct platform_device *qcom_rmtfs_uio_guacamole_parent(void)
+{
+	struct platform_device_info info = {
+		.name = "0.qcom,rmtfs_sharedmem",
+		.id = PLATFORM_DEVID_NONE,
+	};
+	struct device_node *soc __free(device_node) = of_find_node_by_path("/soc");
+	struct platform_device *parent __free(platform_device_put) = NULL;
+
+	if (!soc)
+		return NULL;
+	parent = of_find_device_by_node(soc);
+	if (!parent)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	/* The signed Android policy labels UIO beneath this platform device. */
+	info.parent = &parent->dev;
+	return platform_device_register_full(&info);
+}
+
 static int qcom_rmtfs_uio_register(struct qcom_rmtfs_mem *mem, bool guard_pages)
 {
+	struct platform_device *pdev = NULL;
+	int ret;
+
 	if (mem->client_id != QCOM_RMTFS_MODEM_CLIENT ||
 	    !of_machine_is_compatible("qcom,sm8150"))
 		return 0;
@@ -73,12 +98,27 @@ static int qcom_rmtfs_uio_register(struct qcom_rmtfs_mem *mem, bool guard_pages)
 	mem->uio.mem[0].size = mem->size;
 	mem->uio.mem[0].memtype = UIO_MEM_PHYS;
 
-	return uio_register_device(&mem->dev, &mem->uio);
+	if (of_machine_is_compatible("oneplus,guacamole")) {
+		pdev = qcom_rmtfs_uio_guacamole_parent();
+		if (IS_ERR(pdev))
+			return PTR_ERR(pdev);
+	}
+
+	ret = uio_register_device(pdev ? &pdev->dev : &mem->dev, &mem->uio);
+	if (ret) {
+		if (pdev)
+			platform_device_unregister(pdev);
+		return ret;
+	}
+	mem->uio_pdev = pdev;
+	return 0;
 }
 
 static void qcom_rmtfs_uio_unregister(struct qcom_rmtfs_mem *mem)
 {
 	uio_unregister_device(&mem->uio);
+	if (mem->uio_pdev)
+		platform_device_unregister(mem->uio_pdev);
 }
 #else
 static int qcom_rmtfs_uio_register(struct qcom_rmtfs_mem *mem, bool guard_pages)
