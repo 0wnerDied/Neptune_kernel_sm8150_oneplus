@@ -17,6 +17,18 @@ struct rmnet_dfc_client;
 #define RMNET_DFC_TCP_BIDIR	BIT(0)
 #define RMNET_DFC_RAT_SWITCH	BIT(1)
 
+enum wda_state {
+	WDA_ACTIVE,
+	WDA_RESUME,
+	WDA_QUERY,
+};
+
+enum rmnet_dfc_flow_op {
+	RMNET_DFC_CHECK_ENABLED,
+	RMNET_DFC_RESET_GRANTS,
+	RMNET_DFC_CHECK_RESTORED,
+};
+
 struct rmnet_dfc_flow {
 	u32 mark;
 	u8 family;
@@ -34,6 +46,7 @@ struct rmnet_dfc_grant {
 	bool bidir;
 	bool rat_switch;
 	bool tx_off;
+	bool needs_query;
 };
 
 struct rmnet_dfc_qos {
@@ -47,7 +60,11 @@ struct rmnet_dfc_qos {
 #if IS_ENABLED(CONFIG_RMNET_DFC)
 int rmnet_dfc_changelink(struct net_device *dev, struct rmnet_port *port,
 			 const struct tcmsg *cmd, struct netlink_ext_ack *extack);
+void rmnet_dfc_init(struct rmnet_port *port);
 void rmnet_dfc_exit(struct rmnet_port *port);
+int rmnet_wda_lookup(struct rmnet_dfc_client *client);
+void rmnet_wda_activity(struct rmnet_port *port);
+bool rmnet_dfc_powersave_flows(struct rmnet_port *port, enum rmnet_dfc_flow_op op);
 void rmnet_dfc_map_control(struct net_device *dev, bool enable);
 void rmnet_dfc_xmit(struct net_device *dev, u8 family, u32 mark, unsigned int len);
 u16 rmnet_dfc_select_queue(struct net_device *dev, struct sk_buff *skb,
@@ -62,7 +79,9 @@ void rmnet_dfc_tx_status(struct rmnet_port *port, u8 mux, u8 bearer,
 			 u8 index, bool enabled);
 void rmnet_dfc_client_down(struct rmnet_port *port, u8 index);
 #else
+static inline void rmnet_dfc_init(struct rmnet_port *port) { }
 static inline void rmnet_dfc_exit(struct rmnet_port *port) { }
+static inline void rmnet_wda_activity(struct rmnet_port *port) { }
 #endif
 
 #endif /* _RMNET_DFC_H_ */

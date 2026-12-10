@@ -20,6 +20,7 @@
 #define RMNET_DFC_DELETE	5
 #define RMNET_DFC_MODE_MASK	GENMASK(3, 0)
 #define RMNET_DFC_SA_MODE	4
+#define RMNET_DFC_POWERSAVE	BIT(4)
 #define RMNET_DFC_QMAP		BIT(5)
 
 #define RMNET_DFC_ACK_CMD	4
@@ -177,6 +178,7 @@ rmnet_dfc_set_grant(struct rmnet_priv *priv, u8 mux, u8 bearer, u8 index,
 	grant->threshold = bytes / 5;
 	grant->seq = seq;
 	grant->ack = ack;
+	grant->needs_query = false;
 	grant->bidir = flags & RMNET_DFC_TCP_BIDIR;
 
 	if (!bytes && ack && !unchanged && rmnet_dfc_has_bearer(qos, bearer))
@@ -208,6 +210,10 @@ void rmnet_dfc_grant(struct rmnet_port *port, u8 mux, u8 bearer, u8 index,
 	priv = netdev_priv(ep->egress_dev);
 	qos = &priv->dfc;
 	spin_lock_bh(&qos->lock);
+	if (READ_ONCE(port->wda_ignore_grant)) {
+		spin_unlock_bh(&qos->lock);
+		goto out;
+	}
 	if (bearer == U8_MAX) {
 		for (i = 0; i < ARRAY_SIZE(qos->grants); i++) {
 			if (!qos->grants[i].valid && !rmnet_dfc_has_bearer(qos, i))
@@ -257,6 +263,7 @@ void rmnet_dfc_tx_status(struct rmnet_port *port, u8 mux, u8 bearer,
 		grant->client = index;
 		grant->valid = true;
 		grant->tx_off = !enabled;
+		grant->needs_query = false;
 		if (!enabled) {
 			grant->bytes = 0;
 			grant->bidir = false;
@@ -277,6 +284,51 @@ void rmnet_dfc_tx_status(struct rmnet_port *port, u8 mux, u8 bearer,
 		dev_queue_xmit(ack);
 out:
 	rcu_read_unlock();
+}
+
+bool rmnet_dfc_powersave_flows(struct rmnet_port *port, enum rmnet_dfc_flow_op op)
+{
+	struct rmnet_dfc_grant *grant;
+	struct rmnet_endpoint *ep;
+	struct rmnet_dfc_qos *qos;
+	struct rmnet_priv *priv;
+	unsigned int mux, i;
+
+	guard(rcu)();
+	for (mux = 0; mux < RMNET_MAX_LOGICAL_EP; mux++) {
+		ep = rmnet_get_endpoint(port, mux);
+		if (!ep || ep->egress_dev->real_num_tx_queues != RMNET_DFC_TX_QUEUES)
+			continue;
+
+		priv = netdev_priv(ep->egress_dev);
+		qos = &priv->dfc;
+		guard(spinlock_bh)(&qos->lock);
+		for (i = 0; i < ARRAY_SIZE(qos->grants); i++) {
+			grant = &qos->grants[i];
+			if (!grant->valid)
+				continue;
+
+			if (op == RMNET_DFC_CHECK_ENABLED && !grant->bytes &&
+			    rmnet_dfc_has_bearer(qos, i))
+				return false;
+			if (op == RMNET_DFC_CHECK_RESTORED && grant->needs_query &&
+			    rmnet_dfc_has_bearer(qos, i))
+				return false;
+			if (op != RMNET_DFC_RESET_GRANTS || grant->tx_off)
+				continue;
+
+			/* Allow one packet to wake the modem on each live bearer. */
+			*grant = (struct rmnet_dfc_grant) {
+				.client = grant->client,
+				.valid = true,
+				.bytes = 1,
+				.needs_query = true,
+			};
+		}
+		if (op == RMNET_DFC_RESET_GRANTS)
+			rmnet_dfc_update_queues(ep->egress_dev, qos);
+	}
+	return true;
 }
 
 void rmnet_dfc_client_down(struct rmnet_port *port, u8 index)
@@ -496,26 +548,32 @@ int rmnet_dfc_changelink(struct net_device *dev, struct rmnet_port *port,
 	case RMNET_DFC_ACTIVATE:
 	case RMNET_DFC_DEACTIVATE:
 		return rmnet_dfc_change_flow(dev, cmd);
-	case RMNET_DFC_SETUP:
+	case RMNET_DFC_SETUP: {
 		if ((cmd->tcm_ifindex & RMNET_DFC_MODE_MASK) != RMNET_DFC_SA_MODE ||
 		    (cmd->tcm_ifindex & RMNET_DFC_QMAP)) {
 			NL_SET_ERR_MSG_MOD(extack, "unsupported DFC service mode");
 			return -EOPNOTSUPP;
 		}
-		if (port->dfc_clients[index])
-			return 0;
-
-		client = rmnet_dfc_client_new(port, cmd->tcm_handle, cmd->tcm_info,
-					      cmd->tcm_parent, index);
-		if (IS_ERR(client))
-			return PTR_ERR(client);
-		port->dfc_clients[index] = client;
+		guard(mutex)(&port->dfc_lock);
+		client = port->dfc_clients[index];
+		if (!client) {
+			client = rmnet_dfc_client_new(port, cmd->tcm_handle, cmd->tcm_info,
+						      cmd->tcm_parent, index);
+			if (IS_ERR(client))
+				return PTR_ERR(client);
+			port->dfc_clients[index] = client;
+		}
+		if (!index && (cmd->tcm_ifindex & RMNET_DFC_POWERSAVE))
+			return rmnet_wda_lookup(client);
 		return 0;
-	case RMNET_DFC_DELETE:
+	}
+	case RMNET_DFC_DELETE: {
+		guard(mutex)(&port->dfc_lock);
 		client = port->dfc_clients[index];
 		port->dfc_clients[index] = NULL;
 		rmnet_dfc_client_destroy(client);
 		return 0;
+	}
 	default:
 		NL_SET_ERR_MSG_MOD(extack, "unsupported DFC command");
 		return -EOPNOTSUPP;
@@ -526,6 +584,7 @@ void rmnet_dfc_exit(struct rmnet_port *port)
 {
 	int i;
 
+	disable_delayed_work_sync(&port->wda_work);
 	for (i = 0; i < ARRAY_SIZE(port->dfc_clients); i++)
 		rmnet_dfc_client_destroy(port->dfc_clients[i]);
 }
