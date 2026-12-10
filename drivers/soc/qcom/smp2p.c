@@ -15,6 +15,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
+#include <linux/pstore_ram.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
 #include <linux/soc/qcom/smem.h>
@@ -102,7 +103,7 @@ struct smp2p_entry {
 	struct qcom_smp2p *smp2p;
 
 	const char *name;
-	u32 *value;
+	u32 __iomem *value;
 	u32 last_value;
 
 	struct irq_domain *domain;
@@ -121,6 +122,7 @@ struct smp2p_entry {
 /**
  * struct qcom_smp2p - device driver context
  * @dev:	device driver handle
+ * @irq:	incoming doorbell interrupt
  * @in:		pointer to the inbound smem item
  * @out:	pointer to the outbound smem item
  * @smem_items:	ids of the two smem items
@@ -140,6 +142,7 @@ struct smp2p_entry {
  */
 struct qcom_smp2p {
 	struct device *dev;
+	int irq;
 
 	struct smp2p_smem_item *in;
 	struct smp2p_smem_item *out;
@@ -187,20 +190,25 @@ static bool qcom_smp2p_check_ssr(struct qcom_smp2p *smp2p)
 	struct smp2p_smem_item *in = smp2p->in;
 	struct smp2p_entry *entry;
 	bool restart_done;
-	bool restart;
 
 	if (!smp2p->ssr_ack_enabled)
 		return false;
 
 	restart_done = in->flags & BIT(SMP2P_FLAGS_RESTART_DONE_BIT);
-	restart = restart_done != smp2p->ssr_ack;
+	if (restart_done == smp2p->ssr_ack)
+		return false;
+
+	/* V2 peers can publish new values before the restart is acknowledged. */
+	if (smp2p->out->version < 2)
+		return true;
+
 	list_for_each_entry(entry, &smp2p->inbound, node) {
 		if (!entry->value)
 			continue;
 		entry->last_value = 0;
 	}
 
-	return restart;
+	return true;
 }
 
 static void qcom_smp2p_do_ssr_ack(struct qcom_smp2p *smp2p)
@@ -252,6 +260,12 @@ static int qcom_smp2p_in_version(struct qcom_smp2p *smp2p)
 	return in->version;
 }
 
+static u32 __iomem *smp2p_entry_value(struct smp2p_smem_item *item, int index)
+{
+	/* SMEM entries are backed by write-combined I/O mappings. */
+	return (__force u32 __iomem *)&item->entries[index].value;
+}
+
 static void qcom_smp2p_start_in(struct qcom_smp2p *smp2p)
 {
 	unsigned int smem_id = smp2p->smem_items[SMP2P_INBOUND];
@@ -276,7 +290,7 @@ static void qcom_smp2p_start_in(struct qcom_smp2p *smp2p)
 		list_for_each_entry(entry, &smp2p->inbound, node) {
 			memcpy(buf, in->entries[i].name, sizeof(buf));
 			if (!strcmp(buf, entry->name)) {
-				entry->value = &in->entries[i].value;
+				entry->value = smp2p_entry_value(in, i);
 				entry->last_value = readl(entry->value);
 				break;
 			}
@@ -302,7 +316,7 @@ static void qcom_smp2p_notify_in(struct qcom_smp2p *smp2p)
 		list_for_each_entry(entry, &smp2p->inbound, node) {
 			memcpy(buf, in->entries[i].name, sizeof(buf));
 			if (!strcmp(buf, entry->name)) {
-				entry->value = &in->entries[i].value;
+				entry->value = smp2p_entry_value(in, i);
 				break;
 			}
 		}
@@ -325,6 +339,18 @@ static void qcom_smp2p_notify_in(struct qcom_smp2p *smp2p)
 		/* No changes of this entry? */
 		if (!status)
 			continue;
+
+		if (IS_ENABLED(CONFIG_QCOM_Q6V5_PAS_SUBSYS_MODEM) &&
+		    smp2p->remote_pid == 1) {
+			/* Record the edge before printk and nested IRQ dispatch. */
+			if (!strcmp(entry->name, "wlan"))
+				ramoops_boot_progress("WLAN SMP2P edge=%#x val=%#x en=%*pb\n",
+						      status, val, 32, entry->irq_enabled);
+			dev_notice_ratelimited(smp2p->dev,
+					       "%s changed %#x value %#x enabled %*pb\n",
+					       entry->name, status, val, 32,
+					       entry->irq_enabled);
+		}
 
 		for_each_set_bit(i, entry->irq_enabled, 32) {
 			if (!(status & BIT(i)))
@@ -528,7 +554,7 @@ static int qcom_smp2p_outbound_entry(struct qcom_smp2p *smp2p,
 	memcpy(out->entries[out->valid_entries].name, buf, SMP2P_MAX_ENTRY_NAME);
 
 	/* Make the logical entry reference the physical value */
-	entry->value = &out->entries[out->valid_entries].value;
+	entry->value = smp2p_entry_value(out, out->valid_entries);
 
 	out->valid_entries++;
 
@@ -627,10 +653,10 @@ static int smp2p_parse_ipc(struct qcom_smp2p *smp2p)
 
 static int qcom_smp2p_probe(struct platform_device *pdev)
 {
+	struct device *dev = &pdev->dev;
 	struct smp2p_entry *entry;
 	struct qcom_smp2p *smp2p;
 	const char *key;
-	int irq;
 	int ret;
 
 	smp2p = devm_kzalloc(&pdev->dev, sizeof(*smp2p), GFP_KERNEL);
@@ -659,9 +685,9 @@ static int qcom_smp2p_probe(struct platform_device *pdev)
 	if (ret)
 		goto report_read_failure;
 
-	irq = platform_get_irq(pdev, 0);
-	if (irq < 0)
-		return irq;
+	smp2p->irq = platform_get_irq(pdev, 0);
+	if (smp2p->irq < 0)
+		return smp2p->irq;
 
 	smp2p->mbox_client.dev = &pdev->dev;
 	smp2p->mbox_client.knows_txdone = true;
@@ -716,34 +742,31 @@ static int qcom_smp2p_probe(struct platform_device *pdev)
 	/* Kick the outgoing edge after allocating entries */
 	qcom_smp2p_kick(smp2p);
 
-	ret = devm_request_threaded_irq(&pdev->dev, irq,
-					NULL, qcom_smp2p_intr,
-					IRQF_ONESHOT,
-					NULL, (void *)smp2p);
-	if (ret) {
-		dev_err(&pdev->dev, "failed to request interrupt\n");
-		goto unwind_interfaces;
+	/* A board can enable wakeup on this edge at boot. */
+	device_set_wakeup_capable(dev, true);
+	ret = dev_pm_set_wake_irq(dev, smp2p->irq);
+	if (ret)
+		goto disable_wakeup;
+
+	if (of_property_read_bool(dev->of_node, "wakeup-source")) {
+		ret = device_wakeup_enable(dev);
+		if (ret)
+			goto clear_wake_irq;
 	}
 
-	/*
-	 * Treat smp2p interrupt as wakeup source, but keep it disabled
-	 * by default. User space can decide enabling it depending on its
-	 * use cases. For example if remoteproc crashes and device wants
-	 * to handle it immediatedly (e.g. to not miss phone calls) it can
-	 * enable wakeup source from user space, while other devices which
-	 * do not have proper autosleep feature may want to handle it with
-	 * other wakeup events (e.g. Power button) instead waking up immediately.
-	 */
-	device_set_wakeup_capable(&pdev->dev, true);
-
-	ret = dev_pm_set_wake_irq(&pdev->dev, irq);
-	if (ret)
-		goto set_wake_irq_fail;
+	ret = devm_request_threaded_irq(dev, smp2p->irq, NULL, qcom_smp2p_intr,
+					IRQF_ONESHOT, NULL, smp2p);
+	if (ret) {
+		dev_err(dev, "failed to request interrupt\n");
+		goto clear_wake_irq;
+	}
 
 	return 0;
 
-set_wake_irq_fail:
-	dev_pm_clear_wake_irq(&pdev->dev);
+clear_wake_irq:
+	dev_pm_clear_wake_irq(dev);
+disable_wakeup:
+	device_init_wakeup(dev, false);
 
 unwind_interfaces:
 	list_for_each_entry(entry, &smp2p->inbound, node)
@@ -769,7 +792,9 @@ static void qcom_smp2p_remove(struct platform_device *pdev)
 	struct qcom_smp2p *smp2p = platform_get_drvdata(pdev);
 	struct smp2p_entry *entry;
 
+	devm_free_irq(&pdev->dev, smp2p->irq, smp2p);
 	dev_pm_clear_wake_irq(&pdev->dev);
+	device_init_wakeup(&pdev->dev, false);
 
 	list_for_each_entry(entry, &smp2p->inbound, node)
 		irq_domain_remove(entry->domain);
@@ -784,7 +809,7 @@ static void qcom_smp2p_remove(struct platform_device *pdev)
 
 static const struct of_device_id qcom_smp2p_of_match[] = {
 	{ .compatible = "qcom,smp2p" },
-	{}
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, qcom_smp2p_of_match);
 
