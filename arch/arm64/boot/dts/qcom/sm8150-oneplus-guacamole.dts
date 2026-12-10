@@ -1426,7 +1426,14 @@
 
 &tlmm {
 	pinctrl-names = "default";
-	pinctrl-0 = <&stm6620_ship_mode_default>;
+	pinctrl-0 = <&stm6620_ship_mode_default &debug_uart_idle>;
+
+	debug_uart_idle: debug-uart-idle-state {
+		pins = "gpio85", "gpio86";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
 
 	stm6620_ship_mode_default: stm6620-ship-mode-default-state {
 		pins = "gpio21";
