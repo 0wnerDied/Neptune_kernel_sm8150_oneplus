@@ -574,12 +574,6 @@ static void dpu_encoder_phys_wb_prepare_wb_job(struct dpu_encoder_phys *phys_enc
 
 	memset(wb_cfg, 0, sizeof(struct dpu_hw_wb_cfg));
 
-	ret = msm_framebuffer_prepare(job->fb, false);
-	if (ret) {
-		DPU_ERROR("prep fb failed, %d\n", ret);
-		return;
-	}
-
 	format = msm_framebuffer_format(job->fb);
 
 	ret = dpu_format_populate_plane_sizes(job->fb, &wb_cfg->dest);
@@ -615,7 +609,6 @@ static void dpu_encoder_phys_wb_cleanup_wb_job(struct dpu_encoder_phys *phys_enc
 	if (!job->fb)
 		return;
 
-	msm_framebuffer_cleanup(job->fb, false);
 	wb_enc->wb_job = NULL;
 	wb_enc->wb_conn = NULL;
 }
