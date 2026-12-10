@@ -12,6 +12,8 @@
 #ifndef _RMNET_CONFIG_H_
 #define _RMNET_CONFIG_H_
 
+#include "rmnet_dfc.h"
+
 #define RMNET_MAX_LOGICAL_EP 255
 #define RMNET_AGG_MAX_PACKETS 64
 #define RMNET_AGG_MAX_BYTES 32768
@@ -36,6 +38,9 @@ struct rmnet_port {
 	struct net_device *dev;
 	u32 data_format;
 	atomic_t dl_batch;
+#if IS_ENABLED(CONFIG_RMNET_DFC)
+	struct rmnet_dfc_client *dfc_clients[RMNET_DFC_CLIENTS];
+#endif
 	u8 nr_rmnet_devs;
 	u8 rmnet_mode;
 	struct hlist_head muxed_ep[RMNET_MAX_LOGICAL_EP];
@@ -90,6 +95,9 @@ struct rmnet_priv {
 	struct net_device *real_dev;
 	struct rmnet_pcpu_stats __percpu *pcpu_stats;
 	struct gro_cells gro_cells;
+#if IS_ENABLED(CONFIG_RMNET_DFC)
+	struct rmnet_dfc_qos dfc;
+#endif
 	struct rmnet_priv_stats stats;
 };
 

@@ -64,6 +64,7 @@ static int rmnet_unregister_real_device(struct net_device *real_dev)
 	if (port->nr_rmnet_devs)
 		return -EINVAL;
 
+	rmnet_dfc_exit(port);
 	rmnet_map_tx_aggregate_exit(port);
 
 	netdev_rx_handler_unregister(real_dev);
@@ -170,6 +171,11 @@ static int rmnet_newlink(struct net_device *dev,
 
 	if (!data || !data[IFLA_RMNET_MUX_ID]) {
 		NL_SET_ERR_MSG_MOD(extack, "MUX ID not specified");
+		return -EINVAL;
+	}
+
+	if (data[IFLA_RMNET_DFC_QOS]) {
+		NL_SET_ERR_MSG_MOD(extack, "DFC needs an existing RMNET link");
 		return -EINVAL;
 	}
 
@@ -367,6 +373,25 @@ static int rmnet_changelink(struct net_device *dev, struct nlattr *tb[],
 
 	port = rmnet_get_port_rtnl(real_dev);
 
+#if IS_ENABLED(CONFIG_RMNET_DFC)
+	if (data[IFLA_RMNET_DFC_QOS]) {
+		const struct nlattr *qos = data[IFLA_RMNET_DFC_QOS];
+
+		if (nla_len(qos) != sizeof(struct tcmsg)) {
+			NL_SET_ERR_MSG_ATTR(extack, qos, "invalid standalone DFC command");
+			return -EINVAL;
+		}
+
+		if (data[IFLA_RMNET_MUX_ID] || data[IFLA_RMNET_FLAGS] ||
+		    data[IFLA_RMNET_UL_AGG_PARAMS]) {
+			NL_SET_ERR_MSG_ATTR(extack, qos, "set DFC on its own");
+			return -EINVAL;
+		}
+
+		return rmnet_dfc_changelink(dev, port, nla_data(qos), extack);
+	}
+#endif
+
 	if (data[IFLA_RMNET_MUX_ID]) {
 		mux_id = nla_get_u16(data[IFLA_RMNET_MUX_ID]);
 
@@ -492,7 +517,17 @@ nla_put_failure:
 	return -EMSGSIZE;
 }
 
+#if IS_ENABLED(CONFIG_RMNET_DFC)
+static unsigned int rmnet_num_tx_queues(void)
+{
+	return RMNET_DFC_TX_QUEUES;
+}
+#endif
+
 struct rtnl_link_ops rmnet_link_ops __read_mostly = {
+#if IS_ENABLED(CONFIG_RMNET_DFC)
+	.get_num_tx_queues = rmnet_num_tx_queues,
+#endif
 	.kind		= "rmnet",
 	.maxtype	= IFLA_RMNET_MAX,
 	.priv_size	= sizeof(struct rmnet_priv),

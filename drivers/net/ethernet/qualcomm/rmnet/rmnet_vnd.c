@@ -56,7 +56,18 @@ static netdev_tx_t rmnet_vnd_start_xmit(struct sk_buff *skb,
 
 	priv = netdev_priv(dev);
 	if (priv->real_dev) {
+#if IS_ENABLED(CONFIG_RMNET_DFC)
+		bool ipv4 = skb->protocol == htons(ETH_P_IP);
+		bool ipv6 = skb->protocol == htons(ETH_P_IPV6);
+		unsigned int len = skb->len;
+		u32 mark = skb->mark;
+#endif
+
 		rmnet_egress_handler(skb);
+#if IS_ENABLED(CONFIG_RMNET_DFC)
+		if (ipv4 || ipv6)
+			rmnet_dfc_xmit(dev, ipv4 ? AF_INET : AF_INET6, mark, len);
+#endif
 	} else {
 		this_cpu_inc(priv->pcpu_stats->stats.tx_drops);
 		kfree_skb(skb);
@@ -106,6 +117,9 @@ static int rmnet_vnd_init(struct net_device *dev)
 	struct rmnet_priv *priv = netdev_priv(dev);
 	int err;
 
+#if IS_ENABLED(CONFIG_RMNET_DFC)
+	spin_lock_init(&priv->dfc.lock);
+#endif
 	priv->pcpu_stats = alloc_percpu(struct rmnet_pcpu_stats);
 	if (!priv->pcpu_stats)
 		return -ENOMEM;
@@ -160,6 +174,9 @@ static void rmnet_get_stats64(struct net_device *dev,
 
 static const struct net_device_ops rmnet_vnd_ops = {
 	.ndo_start_xmit = rmnet_vnd_start_xmit,
+#if IS_ENABLED(CONFIG_RMNET_DFC)
+	.ndo_select_queue = rmnet_dfc_select_queue,
+#endif
 	.ndo_change_mtu = rmnet_vnd_change_mtu,
 	.ndo_get_iflink = rmnet_vnd_get_iflink,
 	.ndo_add_slave  = rmnet_add_bridge,
@@ -360,10 +377,14 @@ int rmnet_vnd_do_flow_control(struct net_device *rmnet_dev, int enable)
 	 * commands, optimize for the disable. That is more
 	 * latency sensitive than enable
 	 */
+#if IS_ENABLED(CONFIG_RMNET_DFC)
+	rmnet_dfc_map_control(rmnet_dev, enable);
+#else
 	if (unlikely(enable))
 		netif_wake_queue(rmnet_dev);
 	else
 		netif_stop_queue(rmnet_dev);
+#endif
 
 	return 0;
 }
