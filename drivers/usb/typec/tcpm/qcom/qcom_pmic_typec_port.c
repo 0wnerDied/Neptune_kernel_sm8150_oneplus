@@ -349,7 +349,8 @@ static int qcom_pmic_typec_port_set_vbus(struct tcpc_dev *tcpc, bool on, bool si
 		goto done;
 
 	pmic_typec_port->vbus_enabled = on;
-	tcpm_vbus_change(tcpm->tcpm_port);
+	if (pmic_typec_port->tcpm_port)
+		tcpm_vbus_change(pmic_typec_port->tcpm_port);
 
 done:
 	dev_dbg(tcpm->dev, "set_vbus set: %d result %d\n", on, ret);
@@ -677,7 +678,11 @@ static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
 	if (ret)
 		goto done;
 
+	mutex_lock(&pmic_typec_port->vbus_lock);
 	pmic_typec_port->tcpm_port = tcpm_port;
+	if (pmic_typec_port->vbus_enabled)
+		tcpm_vbus_change(tcpm_port);
+	mutex_unlock(&pmic_typec_port->vbus_lock);
 
 	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
 		enable_irq(pmic_typec_port->irq_data[i].irq);
@@ -698,6 +703,10 @@ static void qcom_pmic_typec_port_stop(struct pmic_typec *tcpm)
 		disable_irq(pmic_typec_port->irq_data[i].irq);
 
 	disable_delayed_work_sync(&pmic_typec_port->cc_debounce_dwork);
+
+	mutex_lock(&pmic_typec_port->vbus_lock);
+	pmic_typec_port->tcpm_port = NULL;
+	mutex_unlock(&pmic_typec_port->vbus_lock);
 }
 
 int qcom_pmic_typec_port_probe(struct platform_device *pdev,
