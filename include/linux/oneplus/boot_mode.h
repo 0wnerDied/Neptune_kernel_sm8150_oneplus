@@ -2,6 +2,8 @@
 #ifndef _LINUX_ONEPLUS_BOOT_MODE_H
 #define _LINUX_ONEPLUS_BOOT_MODE_H
 
+#include <linux/types.h>
+
 enum oem_boot_mode {
 	MSM_BOOT_MODE__NORMAL,
 	MSM_BOOT_MODE__FASTBOOT,
@@ -23,5 +25,6 @@ enum oem_project_id {
 enum oem_boot_mode get_boot_mode(void);
 int get_oem_project(void);
 int get_second_board_absent(void);
+bool oneplus_is_ftm_boot(void);
 
 #endif

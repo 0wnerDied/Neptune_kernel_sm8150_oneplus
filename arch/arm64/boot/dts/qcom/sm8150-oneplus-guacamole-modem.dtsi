@@ -1,4 +1,43 @@
 // SPDX-License-Identifier: BSD-3-Clause
+#include "pm8009.dtsi"
+
+/delete-node/ &pm8009_pon;
+
+&spmi_bus {
+	/delete-node/ pmic@b;
+};
+
+/ {
+	rf-cable {
+		compatible = "oneplus,guacamole-rf-cable";
+		oneplus,modem = <&remoteproc_mpss>;
+		sense-gpios = <&tlmm 36 GPIO_ACTIVE_HIGH>,
+			      <&pm8009_gpios 4 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&rf_cable_tlmm &rf_cable_pmic>;
+		wakeup-source;
+	};
+};
+
+&pm8009_gpios {
+	rf_cable_pmic: rf-cable-state {
+		pins = "gpio3", "gpio4";
+		function = "normal";
+		power-source = <1>;
+		bias-pull-up;
+		qcom,pull-up-strength = <PMIC_GPIO_PULL_UP_30>;
+		input-enable;
+	};
+};
+
+&tlmm {
+	rf_cable_tlmm: rf-cable-state {
+		pins = "gpio36";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+};
 
 &ipa {
 	firmware-name = "ipa_fws.mdt";

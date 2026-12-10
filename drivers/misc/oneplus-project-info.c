@@ -29,7 +29,8 @@
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/types.h>
-#include <linux/uaccess.h>
+
+#include "oneplus-project-info.h"
 
 #define SMEM_PROJECT_INFO		136
 #define SECURE_BOOT1_PHYS		0x0078607c
@@ -88,7 +89,6 @@ struct project_info_state {
 	struct kobject *root_kobj;
 	struct kobject *comp_kobj;
 	struct proc_dir_entry *devinfo_dir;
-	struct proc_dir_entry *rf_cable_entry;
 };
 
 static const struct project_info_name_entry ddr_vendors[] = {
@@ -275,7 +275,7 @@ static void __init project_info_parse_cmdline(struct project_info_state *st)
 
 static void project_info_load_smem_locked(struct project_info_state *st)
 {
-#if IS_ENABLED(CONFIG_QCOM_SMEM)
+#if IS_REACHABLE(CONFIG_QCOM_SMEM)
 	const struct smem_project_info *raw;
 	size_t size = 0;
 	size_t name_len;
@@ -573,54 +573,37 @@ static int devinfo_tp_show(struct seq_file *m, void *v)
 	return 0;
 }
 
-static int rf_cable_config_show(struct seq_file *m, void *v)
-{
-	project_info_ensure_smem(&pinfo);
-	seq_printf(m, "%u\n", READ_ONCE(pinfo.smem.rf_v3));
-	return 0;
-}
-
-static int rf_cable_config_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, rf_cable_config_show, NULL);
-}
-
-static ssize_t rf_cable_config_write(struct file *file,
-				     const char __user *buf, size_t count,
-				     loff_t *ppos)
+#ifdef CONFIG_ONEPLUS_RF_CABLE
+int oneplus_project_set_rf(enum oneplus_rf_field field, bool enabled)
 {
 	struct smem_project_info *live;
-	char kbuf[16];
-	size_t len;
-	size_t sz;
-	u32 val;
-	int ret;
-
-	len = min(count, sizeof(kbuf) - 1);
-	if (copy_from_user(kbuf, buf, len))
-		return -EFAULT;
-	kbuf[len] = '\0';
-
-	ret = kstrtou32(strim(kbuf), 0, &val);
-	if (ret)
-		return ret;
+	size_t size;
+	u32 factory;
 
 	guard(mutex)(&pinfo.lock);
-	project_info_load_smem_locked(&pinfo);
-	WRITE_ONCE(pinfo.smem.rf_v3, val);
-	live = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_PROJECT_INFO, &sz);
-	if (!IS_ERR_OR_NULL(live) && sz >= sizeof(*live))
-		live->rf_v3 = val;
-	return count;
-}
+	live = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_PROJECT_INFO, &size);
+	if (IS_ERR(live))
+		return PTR_ERR(live);
+	if (size < offsetofend(struct smem_project_info, rf_v3))
+		return -EINVAL;
 
-static const struct proc_ops rf_cable_config_ops = {
-	.proc_open = rf_cable_config_open,
-	.proc_read = seq_read,
-	.proc_write = rf_cable_config_write,
-	.proc_lseek = seq_lseek,
-	.proc_release = single_release,
-};
+	switch (field) {
+	case ONEPLUS_RF_FACTORY_MODE:
+		factory = enabled ? 2 : 0;
+		WRITE_ONCE(live->rf_v2, factory);
+		WRITE_ONCE(pinfo.smem.rf_v2, factory);
+		break;
+	case ONEPLUS_RF_CABLE_STATE:
+		WRITE_ONCE(live->rf_v3, enabled);
+		WRITE_ONCE(pinfo.smem.rf_v3, enabled);
+		break;
+	}
+
+	/* Publish the configuration before a modem restart can consume it. */
+	wmb();
+	return 0;
+}
+#endif
 
 static int oneplus_aboard_probe(struct platform_device *pdev)
 {
@@ -675,8 +658,6 @@ static struct platform_driver oneplus_aboard_driver = {
 
 static void __init project_info_init_procfs(struct project_info_state *st)
 {
-	st->rf_cable_entry = proc_create("rf_cable_config", 0644, NULL,
-					 &rf_cable_config_ops);
 	st->devinfo_dir = proc_mkdir("devinfo", NULL);
 	if (!st->devinfo_dir)
 		return;

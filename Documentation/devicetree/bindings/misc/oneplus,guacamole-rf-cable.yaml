@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/misc/oneplus,guacamole-rf-cable.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: OnePlus 7 Pro RF cable detection
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  The handset detects its RF cable with two GPIO inputs and reports the
+  combined state to its cellular modem through shared memory.
+
+properties:
+  compatible:
+    const: oneplus,guacamole-rf-cable
+
+  oneplus,modem:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Internal modem remote processor that consumes the RF state.
+
+  sense-gpios:
+    items:
+      - description: RF sense input on the SoC GPIO controller.
+      - description: RF sense input on the PM8009 GPIO controller.
+
+  pinctrl-names:
+    const: default
+
+  pinctrl-0: true
+
+  wakeup-source: true
+
+required:
+  - compatible
+  - oneplus,modem
+  - sense-gpios
+  - pinctrl-names
+  - pinctrl-0
+
+additionalProperties: false

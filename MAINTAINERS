@@ -20457,6 +20457,12 @@ F:	Documentation/ABI/testing/sysfs-platform-guacamole-popup
 F:	Documentation/devicetree/bindings/media/oneplus,guacamole-camera-popup.yaml
 F:	drivers/media/platform/qcom/guacamole-camera-popup.c
 
+ONEPLUS GUACAMOLE RF CABLE DETECTION
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/misc/oneplus,guacamole-rf-cable.yaml
+F:	drivers/misc/oneplus-rf-cable.c
+
 ONEPLUS PN8XT NFC AND SECURE ELEMENT
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
