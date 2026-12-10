@@ -1535,6 +1535,18 @@ void msm_dpu_unregister_panel_ops(struct drm_connector *connector)
 }
 EXPORT_SYMBOL_GPL(msm_dpu_unregister_panel_ops);
 
+bool msm_dpu_report_panel_dead(struct drm_connector *connector)
+{
+	u8 dead = 1;
+
+	if (!dpu_kms_guacamole_connector(connector))
+		return false;
+
+	return msm_legacy_event_send(connector->dev, &connector->base,
+				     DRM_EVENT_PANEL_DEAD, &dead, sizeof(dead));
+}
+EXPORT_SYMBOL_GPL(msm_dpu_report_panel_dead);
+
 static int dpu_kms_init(struct drm_device *ddev)
 {
 	struct msm_drm_private *priv = ddev->dev_private;

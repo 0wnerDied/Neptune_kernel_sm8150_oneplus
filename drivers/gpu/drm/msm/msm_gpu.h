@@ -396,6 +396,8 @@ struct msm_context {
 	struct rw_semaphore ctxlock;
 	/** @submitqueues: list of &msm_gpu_submitqueue created by userspace */
 	struct list_head submitqueues;
+	/** @legacy_events: subscriptions protected by drm_device.filelist_mutex */
+	struct list_head legacy_events;
 	/**
 	 * @queueid:
 	 * Counter incremented each time a submitqueue is created, used to

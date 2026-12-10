@@ -1139,6 +1139,14 @@ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
 
 		dpu_enc->rc_state = DPU_ENC_RC_STATE_IDLE;
 
+		if (!is_vid_mode && dpu_enc->crtc && dpu_enc->connector &&
+		    dpu_kms_guacamole_connector(dpu_enc->connector)) {
+			u32 power_on = 0;
+
+			msm_legacy_event_send(drm_enc->dev, &dpu_enc->crtc->base,
+					      DRM_EVENT_SDE_POWER, &power_on, sizeof(power_on));
+		}
+
 		trace_dpu_enc_rc(DRMID(drm_enc), sw_event,
 				 dpu_enc->idle_pc_supported, dpu_enc->rc_state,
 				 "idle");

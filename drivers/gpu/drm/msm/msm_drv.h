@@ -536,6 +536,13 @@ static inline unsigned long timeout_to_jiffies(const ktime_t *timeout)
 
 /* Driver helpers */
 
+struct msm_context;
+int msm_ioctl_register_legacy_event(struct drm_device *dev, void *data, struct drm_file *file);
+int msm_ioctl_deregister_legacy_event(struct drm_device *dev, void *data, struct drm_file *file);
+void msm_legacy_events_close(struct msm_context *ctx);
+bool msm_legacy_event_send(struct drm_device *dev, const struct drm_mode_object *obj,
+			   u32 type, const void *payload, size_t payload_size);
+
 extern const struct component_master_ops msm_drm_ops;
 
 int msm_kms_pm_prepare(struct device *dev);
