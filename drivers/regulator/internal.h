@@ -13,7 +13,7 @@
 
 #include <linux/suspend.h>
 
-#define REGULATOR_STATES_NUM	(PM_SUSPEND_MAX + 1)
+#define REGULATOR_STATES_NUM	((__force int)PM_SUSPEND_MAX + 1)
 
 #define rdev_crit(rdev, fmt, ...)					\
 	pr_crit("%s: " fmt, rdev_get_name(rdev), ##__VA_ARGS__)
