@@ -1822,7 +1822,7 @@ static int dpu_protected_probe(struct platform_device *pdev)
 
 static const struct of_device_id dpu_protected_dt_match[] = {
 	{ .compatible = "qcom,sm8150-dpu-protected" },
-	{}
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, dpu_protected_dt_match);
 
