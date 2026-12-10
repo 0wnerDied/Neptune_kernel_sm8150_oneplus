@@ -2533,6 +2533,7 @@ static int _init(struct kgsl_device *device)
 static int _wake(struct kgsl_device *device)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	unsigned long power_flags;
 	int status = 0;
 
 	switch (device->state) {
@@ -2551,12 +2552,7 @@ static int _wake(struct kgsl_device *device)
 			dev_err(device->dev, "start failed %d\n", status);
 			break;
 		}
-		status = kgsl_pwrctrl_clk(device, true, KGSL_STATE_ACTIVE);
-		if (status) {
-			kgsl_pwrctrl_request_state(device, KGSL_STATE_NONE);
-			break;
-		}
-
+		power_flags = pwr->power_flags;
 		kgsl_pwrctrl_axi(device, true);
 		kgsl_pwrscale_wake(device);
 		kgsl_pwrctrl_irq(device, true);
@@ -2564,6 +2560,17 @@ static int _wake(struct kgsl_device *device)
 			pwr->pwrlevels[pwr->active_pwrlevel].gpu_freq/1000, 0, 0);
 
 		kgsl_bus_update(device, KGSL_BUS_VOTE_ON);
+
+		status = kgsl_pwrctrl_clk(device, true, KGSL_STATE_ACTIVE);
+		if (status) {
+			if (!(power_flags & BIT(KGSL_PWRFLAGS_IRQ_ON)))
+				kgsl_pwrctrl_irq(device, false);
+			kgsl_pwrscale_sleep(device);
+			if (!(power_flags & BIT(KGSL_PWRFLAGS_AXI_ON)))
+				kgsl_pwrctrl_axi(device, false);
+			kgsl_pwrctrl_request_state(device, KGSL_STATE_NONE);
+			break;
+		}
 
 		device->ftbl->deassert_gbif_halt(device);
 		pwr->last_stat_updated = ktime_get();
