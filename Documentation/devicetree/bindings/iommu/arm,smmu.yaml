@@ -253,9 +253,7 @@ properties:
   interconnects:
     maxItems: 1
     description:
-      Interconnect path to the SMMU register space. Required on SoCs
-      where the SMMU registers are only accessible after a bandwidth
-      vote has been placed on the interconnect fabric.
+      Interconnect path to vote for before accessing the SMMU registers.
 
   nvidia,memory-controller:
     description: |
@@ -668,7 +666,9 @@ allOf:
         - properties:
             compatible:
               contains:
-                const: qcom,adreno-smmu
+                enum:
+                  - qcom,adreno-smmu
+                  - qcom,sm8150-smmu-500
     then:
       properties:
         interconnects:
