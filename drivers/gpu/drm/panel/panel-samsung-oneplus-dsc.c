@@ -2389,8 +2389,10 @@ static int samsung_oneplus_esd_poll(struct samsung_oneplus_dsc *ctx,
 	crtc_state->connectors_changed = true;
 	ret = drm_atomic_commit(state);
 	if (!ret) {
-		scoped_guard(mutex, &ctx->io_lock)
-			ctx->esd_state = SAMSUNG_ONEPLUS_ESD_ATTEMPTED;
+		guard(mutex)(&ctx->io_lock);
+		ctx->esd_state = SAMSUNG_ONEPLUS_ESD_ATTEMPTED;
+		if (!ctx->prepared && msm_dpu_report_panel_dead(connector))
+			ctx->esd_state = SAMSUNG_ONEPLUS_ESD_REPORTED;
 	}
 
 put_commit:
