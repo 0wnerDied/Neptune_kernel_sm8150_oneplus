@@ -32,6 +32,10 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: Optical fingerprint sensor served by the touch-hold detector.
 
+  samsung,proximity-sensor:
+    type: boolean
+    description: Enable the controller's ear proximity detector.
+
 dependentRequired:
   oneplus,fingerprint: [panel]
 
