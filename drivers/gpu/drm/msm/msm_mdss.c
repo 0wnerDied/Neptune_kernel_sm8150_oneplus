@@ -3,6 +3,7 @@
  * Copyright (c) 2018, The Linux Foundation
  */
 
+#include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
@@ -44,6 +45,7 @@ struct msm_mdss {
 	struct icc_path *mdp_path[2];
 	u32 num_mdp_paths;
 	struct icc_path *reg_bus_path;
+	atomic_t boot_handoff_rpm;
 };
 
 static int msm_mdss_parse_data_bus_icc_path(struct device *dev,
@@ -298,6 +300,8 @@ static void msm_mdss_destroy(struct msm_mdss *msm_mdss)
 	struct platform_device *pdev = to_platform_device(msm_mdss->dev);
 	int irq;
 
+	if (atomic_xchg(&msm_mdss->boot_handoff_rpm, 0))
+		pm_runtime_put_sync(msm_mdss->dev);
 	pm_runtime_suspend(msm_mdss->dev);
 	pm_runtime_disable(msm_mdss->dev);
 	irq_domain_remove(msm_mdss->irq_controller.domain);
@@ -479,6 +483,9 @@ static int mdss_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, mdss);
 
+	if (!pm_runtime_resume_and_get(dev))
+		atomic_set(&mdss->boot_handoff_rpm, 1);
+
 	/*
 	 * MDP5/DPU based devices don't have a flat hierarchy. There is a top
 	 * level parent: MDSS, and children: MDP5/DPU, DSI, HDMI, eDP etc.
@@ -569,6 +576,24 @@ static struct platform_driver mdss_platform_driver = {
 		.pm     = &mdss_pm_ops,
 	},
 };
+
+void msm_mdss_release_boot_handoff(struct device *dev)
+{
+	struct msm_mdss *mdss;
+
+	if (!dev)
+		return;
+
+	if (dev->driver != &mdss_platform_driver.driver)
+		dev = dev->parent;
+
+	if (!dev || dev->driver != &mdss_platform_driver.driver)
+		return;
+
+	mdss = dev_get_drvdata(dev);
+	if (mdss && atomic_xchg(&mdss->boot_handoff_rpm, 0))
+		pm_runtime_put(dev);
+}
 
 void __init msm_mdss_register(void)
 {

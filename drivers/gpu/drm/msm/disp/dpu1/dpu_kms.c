@@ -1649,7 +1649,8 @@ static void dpu_create_mdss_compat_link(struct device *dev)
 	struct device *mdss = dev->parent;
 	struct device *soc = mdss ? mdss->parent : NULL;
 
-	if (!soc || !of_machine_is_compatible("oneplus,guacamole"))
+	if (!soc || !of_machine_is_compatible("oneplus,guacamole") ||
+	    !strcmp(dev_name(mdss), "ae00000.qcom,mdss_mdp"))
 		return;
 
 	if (!sysfs_create_link(&soc->kobj, &mdss->kobj, "ae00000.qcom,mdss_mdp"))

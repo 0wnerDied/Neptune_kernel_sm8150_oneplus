@@ -491,10 +491,33 @@ static void dsi_pll_phy_dig_reset(struct dsi_pll_7nm *pll)
 	wmb(); /* Ensure that the reset is deasserted */
 }
 
+static bool dsi_pll_7nm_is_locked(struct dsi_pll_7nm *pll)
+{
+	if (!(readl(pll->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0) &
+	      DSI_7nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB))
+		return false;
+
+	return !!(readl(pll->phy->pll_base +
+			REG_DSI_7nm_PHY_PLL_COMMON_STATUS_ONE) & BIT(0));
+}
+
+static void dsi_pll_disable_sub(struct dsi_pll_7nm *pll)
+{
+	writel(0, pll->phy->base + REG_DSI_7nm_PHY_CMN_RBUF_CTRL);
+	dsi_pll_disable_pll_bias(pll);
+}
+
 static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
 {
 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
 	int rc;
+
+	if (pll_7nm->phy->pll_on && dsi_pll_7nm_is_locked(pll_7nm))
+		return 0;
+
+	if (!pll_7nm->vco_current_rate &&
+	    !(readl(pll_7nm->phy->base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL) & BIT(0)))
+		return 0;
 
 	dsi_pll_enable_pll_bias(pll_7nm);
 	if (pll_7nm->slave)
@@ -513,7 +536,13 @@ static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
 	rc = dsi_pll_7nm_lock_status(pll_7nm);
 	if (rc) {
 		pr_err("PLL(%d) lock failed\n", pll_7nm->phy->id);
-		goto error;
+		writel(0, pll_7nm->phy->base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL);
+		dsi_pll_disable_sub(pll_7nm);
+		if (pll_7nm->slave)
+			dsi_pll_disable_sub(pll_7nm->slave);
+		wmb();
+		pll_7nm->phy->pll_on = false;
+		return rc;
 	}
 
 	pll_7nm->phy->pll_on = true;
@@ -535,19 +564,16 @@ static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
 	if (pll_7nm->slave)
 		writel(0x1, pll_7nm->slave->phy->base + REG_DSI_7nm_PHY_CMN_RBUF_CTRL);
 
-error:
-	return rc;
-}
-
-static void dsi_pll_disable_sub(struct dsi_pll_7nm *pll)
-{
-	writel(0, pll->phy->base + REG_DSI_7nm_PHY_CMN_RBUF_CTRL);
-	dsi_pll_disable_pll_bias(pll);
+	return 0;
 }
 
 static void dsi_pll_7nm_vco_unprepare(struct clk_hw *hw)
 {
 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
+
+	if (!pll_7nm->phy->pll_on &&
+	    !(readl(pll_7nm->phy->base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL) & BIT(0)))
+		return;
 
 	/*
 	 * To avoid any stray glitches while abruptly powering down the PLL
@@ -566,11 +592,19 @@ static void dsi_pll_7nm_vco_unprepare(struct clk_hw *hw)
 	pll_7nm->phy->pll_on = false;
 }
 
+static int dsi_pll_7nm_vco_is_prepared(struct clk_hw *hw)
+{
+	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
+
+	return pll_7nm->phy->pll_on && dsi_pll_7nm_is_locked(pll_7nm);
+}
+
 static unsigned long dsi_pll_7nm_vco_recalc_rate(struct clk_hw *hw,
 						  unsigned long parent_rate)
 {
 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
 	void __iomem *base = pll_7nm->phy->pll_base;
+	bool locked = dsi_pll_7nm_is_locked(pll_7nm);
 	u64 ref_clk = VCO_REF_CLK_RATE;
 	u64 vco_rate = 0x0;
 	u64 multiplier;
@@ -578,7 +612,8 @@ static unsigned long dsi_pll_7nm_vco_recalc_rate(struct clk_hw *hw,
 	u32 dec;
 	u64 pll_freq, tmp64;
 
-	dsi_pll_enable_pll_bias(pll_7nm);
+	if (!locked)
+		dsi_pll_enable_pll_bias(pll_7nm);
 	dec = readl(base + REG_DSI_7nm_PHY_PLL_DECIMAL_DIV_START_1);
 	dec &= 0xff;
 
@@ -603,7 +638,8 @@ static unsigned long dsi_pll_7nm_vco_recalc_rate(struct clk_hw *hw,
 	DBG("DSI PLL%d returning vco rate = %lu, dec = %x, frac = %x",
 	    pll_7nm->phy->id, (unsigned long)vco_rate, dec, frac);
 
-	dsi_pll_disable_pll_bias(pll_7nm);
+	if (!locked)
+		dsi_pll_disable_pll_bias(pll_7nm);
 
 	return (unsigned long)vco_rate;
 }
@@ -625,6 +661,7 @@ static const struct clk_ops clk_ops_dsi_pll_7nm_vco = {
 	.recalc_rate = dsi_pll_7nm_vco_recalc_rate,
 	.prepare = dsi_pll_7nm_vco_prepare,
 	.unprepare = dsi_pll_7nm_vco_unprepare,
+	.is_prepared = dsi_pll_7nm_vco_is_prepared,
 };
 
 /*
@@ -636,9 +673,11 @@ static void dsi_7nm_pll_save_state(struct msm_dsi_phy *phy)
 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(phy->vco_hw);
 	struct pll_7nm_cached_state *cached = &pll_7nm->cached_state;
 	void __iomem *phy_base = pll_7nm->phy->base;
+	bool locked = dsi_pll_7nm_is_locked(pll_7nm);
 	u32 cmn_clk_cfg0, cmn_clk_cfg1;
 
-	dsi_pll_enable_pll_bias(pll_7nm);
+	if (!locked)
+		dsi_pll_enable_pll_bias(pll_7nm);
 	cached->pll_out_div = readl(pll_7nm->phy->pll_base +
 			REG_DSI_7nm_PHY_PLL_PLL_OUTDIV_RATE);
 	cached->pll_out_div &= 0x3;
@@ -650,7 +689,8 @@ static void dsi_7nm_pll_save_state(struct msm_dsi_phy *phy)
 	cmn_clk_cfg1 = readl(phy_base + REG_DSI_7nm_PHY_CMN_CLK_CFG1);
 	cached->pll_mux = FIELD_GET(DSI_7nm_PHY_CMN_CLK_CFG1_DSICLK_SEL__MASK, cmn_clk_cfg1);
 
-	dsi_pll_disable_pll_bias(pll_7nm);
+	if (!locked)
+		dsi_pll_disable_pll_bias(pll_7nm);
 	DBG("DSI PLL%d outdiv %x bit_clk_div %x pix_clk_div %x pll_mux %x",
 	    pll_7nm->phy->id, cached->pll_out_div, cached->bit_clk_div,
 	    cached->pix_clk_div, cached->pll_mux);
@@ -877,6 +917,15 @@ static int dsi_pll_7nm_init(struct msm_dsi_phy *phy)
 
 	pll_7nm->phy = phy;
 	phy->pll_data = pll_7nm;
+
+	/*
+	 * Preserve an active bootloader continuous-splash PLL across clock
+	 * registration so vco_recalc_rate() does not clear PLL_SHUTDOWNB.
+	 */
+	if (dsi_pll_7nm_is_locked(pll_7nm)) {
+		pll_7nm->pll_enable_cnt = 1;
+		phy->pll_on = true;
+	}
 
 	ret = pll_7nm_register(pll_7nm, phy->provided_clocks->hws);
 	if (ret) {

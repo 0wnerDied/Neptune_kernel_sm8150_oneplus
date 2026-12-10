@@ -64,6 +64,11 @@ struct msm_gem_vm_log_entry {
  * existing vm_bo, or create a new one.  Once the vma is linked, the ref
  * to the vm_bo can be dropped (since the vma is holding one).
  */
+struct msm_gem_resv_node {
+	struct drm_mm_node node;
+	struct list_head list;
+};
+
 struct msm_gem_vm {
 	/** @base: Inherit from drm_gpuvm. */
 	struct drm_gpuvm base;
@@ -106,6 +111,7 @@ struct msm_gem_vm {
 	 * Protected by vm lock.  See msm_gem_lock_vm_and_obj(), for ex.
 	 */
 	struct drm_mm mm;
+	struct list_head resv_nodes;
 
 	/** @mmu: The mmu object which manages the pgtables */
 	struct msm_mmu *mmu;
