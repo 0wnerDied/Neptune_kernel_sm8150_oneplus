@@ -21,6 +21,14 @@ properties:
     maxItems: 1
     description: Non-reusable shared DMA pool mapped with write combining.
 
+  qcom,appsbl-qseecom-support:
+    type: boolean
+    description: The application bootloader loaded the 32-bit QSEE common library.
+
+  qcom,commonlib64-loaded-by-uefi:
+    type: boolean
+    description: The UEFI bootloader loaded the 64-bit QSEE common library.
+
 required:
   - compatible
   - memory-region
