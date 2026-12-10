@@ -4,7 +4,7 @@
 ## AnyKernel setup
 # begin properties
 properties() { '
-kernel.string=NeptuneKernel ICE-7.3.8 for OnePlus 7 Pro by 0wnerDied
+kernel.string=NeptuneKernel OOS12-7.3.8 for OnePlus 7 Pro by 0wnerDied
 do.devicecheck=1
 do.modules=0
 do.systemless=1
@@ -14,7 +14,7 @@ device.name1=OnePlus7Pro
 device.name2=guacamole
 device.name3=OnePlus7ProTMO
 device.name4=guacamolet
-supported.versions=14
+supported.versions=12 - 17
 '; } # end properties
 
 # shell variables
@@ -29,11 +29,22 @@ patch_vbmeta_flag=auto;
 . "$home/guacamole-abl-layout" || abort "Missing Guacamole ABL layout. Aborting..."
 
 verify_device_project() {
-  local project
+  local project prop
 
-  project=$(getprop ro.boot.project_name 2>/dev/null)
+  for prop in ro.boot.prjname ro.boot.project_name ro.separate.soft; do
+    project=$(getprop "$prop" 2>/dev/null)
+    [ -n "$project" ] && break
+  done
   if [ -z "$project" ]; then
-    project=$(sed -nE 's/(^|.* )androidboot\.project_name=([^ ]*).*/\2/p' /proc/cmdline)
+    project=$(sed -nE 's/.*(^| )(oplusboot\.prjname|androidboot\.prjname|androidboot\.project_name)=([^ ]*).*/\3/p' /proc/cmdline)
+  fi
+  if [ -z "$project" ]; then
+    for prop in /proc/oplusVersion/prjName /proc/project_info/project_name; do
+      if [ -r "$prop" ]; then
+        read -r project < "$prop"
+        [ -n "$project" ] && break
+      fi
+    done
   fi
   if ! grep -Fqx -- "$project" "$home/guacamole-projects"; then
     abort "Unsupported OnePlus board project ($project). Aborting..."
@@ -263,7 +274,7 @@ fi
 rm -f "$split_img/kernel_dtb"
 cp -f "$home/dtb" "$split_img/dtb"
 
-# Install Boot Header v2 boot.img and companion 58-entry identity dtbo.img
+# Install Boot Header v2 boot.img and companion identity dtbo.img
 repack_boot "$boot_template"
 verify_repacked_boot_memory "$home/boot-new.img"
 write_guacamole_boot_pair

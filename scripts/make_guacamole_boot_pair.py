@@ -22,22 +22,24 @@ ABL_LAYOUT = dict(
     line.split("=", 1) for line in (AK3_DIR / "guacamole-abl-layout").read_text().splitlines()
 )
 MAX_ARM64_IMAGE_SIZE = int(ABL_LAYOUT["MAX_ARM64_IMAGE_SIZE"], 16)
-OOS11_EFI_RESERVATION_LIMIT = int(ABL_LAYOUT["OOS11_EFI_RESERVATION_LIMIT"], 16)
-OOS11_KERNEL_LOAD_OFFSET = int(ABL_LAYOUT["OOS11_KERNEL_LOAD_OFFSET"], 16)
-OOS11_DTB_MARGIN = int(ABL_LAYOUT["OOS11_DTB_MARGIN"], 16)
+ABL_EFI_RESERVATION_LIMIT = int(ABL_LAYOUT["OOS11_EFI_RESERVATION_LIMIT"], 16)
+ABL_KERNEL_LOAD_OFFSET = int(ABL_LAYOUT["OOS11_KERNEL_LOAD_OFFSET"], 16)
+ABL_DTB_MARGIN = int(ABL_LAYOUT["OOS11_DTB_MARGIN"], 16)
 
 BOOT_MAGIC = b"ANDROID!"
 BOOT_HEADER_V2_SIZE = 1660
 DEFAULT_PAGE_SIZE = 4096
 DEFAULT_BOOT_PARTITION_SIZE = 100_663_296  # 96 MiB
-MAX_DTBO_PARTITION_SIZE = 0x01800000       # OOS11 limit
+MAX_DTBO_PARTITION_SIZE = 0x01800000       # 24 MiB ABL limit
 DEFAULT_DTBO_PARTITION_SIZE = MAX_DTBO_PARTITION_SIZE
 AVB_FOOTER = struct.Struct(">4s2I3Q28x")
 
 DTBO_TABLE_MAGIC = 0xD7B7AB1E
 DTBO_HEADER_SIZE = 32
 DTBO_ENTRY_SIZE = 32
-EXPECTED_DTBO_COUNT = 58
+DTBO_HEADER_VERSION = 0
+DTBO_ZERO_ENTRY_META = (0, 0, 0, 0, 0, 0)
+EXPECTED_DTBO_COUNT = frozenset({10, 11})
 GUACAMOLE_PROJECTS = AK3_DIR / "guacamole-projects"
 GUACAMOLE_PROJECT_IDS = frozenset(int(pid) for pid in GUACAMOLE_PROJECTS.read_text().split())
 
@@ -56,17 +58,24 @@ SELECTOR_PROPS = (
     "qcom,msm-id",
     "qcom,board-id",
     "qcom,pmic-id",
+    "oplus,dtsi_no",
+    "oplus,pcb_range",
     "oem,project-id",
     "oem,hw-id",
     "oem,project-codename",
 )
-OVERLAY_PASSTHROUGH_PROPS = ("qcom,board-id", "oem,project-id", "oem,hw-id")
+OVERLAY_PASSTHROUGH_PROPS = (
+    "qcom,board-id",
+    "oplus,dtsi_no",
+    "oplus,pcb_range",
+    "oem,project-id",
+    "oem,hw-id",
+)
 REQUIRED_NATIVE_DTB_NODES = (
     "/__symbols__",
     "/chosen",
     "/chosen/framebuffer@9c000000",
     "/firmware/android/vbmeta",
-    "/firmware/android/fstab",
     "/reserved-memory",
     "/soc",
     "/soc/ufshc@1d84000",
@@ -89,7 +98,6 @@ PRESERVED_DTB_SUBTREES = (
     "/soc",
     "/chosen",
     "/firmware/android/vbmeta",
-    "/firmware/android/fstab",
     "/reserved-memory",
 )
 
@@ -143,9 +151,9 @@ class DtboBoardSpec:
     model: str
     compatible: tuple[str, ...]
     board_id: tuple[int, ...]
-    project_id: tuple[int, ...]
-    hw_id: tuple[int, ...]
-    entry_meta: tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
+    dtsi_no: tuple[int, ...]
+    pcb_range: tuple[int, int]
+    entry_meta: tuple[int, int, int, int, int, int] = DTBO_ZERO_ENTRY_META
 
 
 @dataclass(frozen=True)
@@ -196,66 +204,85 @@ class RamdiskPatchResult:
     has_adb_debug_prop: bool
 
 
-# Exact 58-entry SM8150/OnePlus DTBO selector table matching Project-1CE and OOS11.
+# Exact 10-entry OOS12 / crDroid 13.2 SM8150 DTBO selector table plus T-Mobile 18831.
 STOCK_SM8150_DTBO_ENTRIES: tuple[DtboBoardSpec, ...] = (
-    DtboBoardSpec("MARMOT CDP", ("qcom,sm8150-cdp", "qcom,sm8150", "qcom,cdp"), (83951617, 5), (), ()),
-    DtboBoardSpec("QRD DVT", ("qcom,sm8150-qrd", "qcom,sm8150", "qcom,qrd"), (65547, 0), (), ()),
-    DtboBoardSpec("SDX55M MTP 19861 51 52", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (19861,), (51, 52)),
-    DtboBoardSpec("SDX55M MTP 18961 43", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (19861,), (43,)),
-    DtboBoardSpec("MTP 18821 18831 21 22", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (21, 22)),
-    DtboBoardSpec("SDX50M MTP 18825 25", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18825,), (25,)),
-    DtboBoardSpec("SDX50M MTP 18827 12 13", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18827,), (12, 13)),
-    DtboBoardSpec("MTP 19081 DVT 13", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (19801,), (13,)),
-    DtboBoardSpec("MTP 18821 18831 T0 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (11,)),
-    DtboBoardSpec("MTP 18857 T0 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18857,), (11,)),
-    DtboBoardSpec("MTP 18865 19863 14 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (14, 15)),
-    DtboBoardSpec("SDX50M MTP 18827 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18827,), (11,)),
-    DtboBoardSpec("SDX50M CDP", ("qcom,sm8150-cdp", "qcom,sm8150", "qcom,cdp"), (1, 1), (), ()),
-    DtboBoardSpec("RUMI", ("qcom,sm8150-rumi", "qcom,sm8150", "qcom,rumi"), (15, 0), (), ()),
-    DtboBoardSpec("MTP 18865 19863 43 53", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (43, 53)),
-    DtboBoardSpec("SDXPRAIRIE V2 CDP", ("qcom,sm8150-cdp", "qcom,sm8150", "qcom,cdp"), (1, 4), (), ()),
-    DtboBoardSpec("MTP 18865 19863 44 54", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (44, 54)),
-    DtboBoardSpec("ADP-AIR", ("qcom,sa8155-v2-adp-air", "qcom,sa8155", "qcom,adp-air"), (16777241, 0), (), ()),
-    DtboBoardSpec("MTP 18821 18831 second 55", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (55,)),
-    DtboBoardSpec("MTP 18821 18831 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (15,)),
-    DtboBoardSpec("QRD", ("qcom,sm8150-qrd", "qcom,sm8150", "qcom,qrd"), (11, 0), (), ()),
-    DtboBoardSpec("MTP 19801 T0 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (19801,), (11,)),
-    DtboBoardSpec("SDX50M 2.5k panel MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16843016, 1), (), ()),
-    DtboBoardSpec("SDXPRAIRIE V3 MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 3), (), ()),
-    DtboBoardSpec("ADP-AIR", ("qcom,sa8155p-v2-adp-air", "qcom,sa8155p", "qcom,adp-air"), (16777241, 0), (), ()),
-    DtboBoardSpec("CDP", ("qcom,sm8150-cdp", "qcom,sm8150", "qcom,cdp"), (1, 0), (), ()),
-    DtboBoardSpec("SDX55M MTP 19861 44 45", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (19861,), (44, 45)),
-    DtboBoardSpec("SDX50M MTP 18827 21 22", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18827,), (21, 22)),
-    DtboBoardSpec("SDXPRAIRIE CDP", ("qcom,sm8150-cdp", "qcom,sm8150", "qcom,cdp"), (1, 2), (), ()),
-    DtboBoardSpec("SDXPRAIRIE MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (), ()),
-    DtboBoardSpec("MTP 19801 EVT 12", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (19801,), (12,)),
-    DtboBoardSpec("MTP 18857 14 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18857,), (14, 15)),
-    DtboBoardSpec("MTP 18821 18831 13 54 evt2", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (13, 54)),
-    DtboBoardSpec("SDX50M MTP 18825 31", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18825,), (31,)),
-    DtboBoardSpec("MTP 18821 18831 12", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (12,)),
-    DtboBoardSpec("MTP 18857 12 ", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18857,), (12,)),
-    DtboBoardSpec("MTP 18865 19863 13", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (13,)),
-    DtboBoardSpec("HDK", ("qcom,sm8150-hdk", "qcom,sm8150", "qcom,hdk"), (31, 0), (), ()),
-    DtboBoardSpec("MTP 18865 19863 52", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (52,)),
-    DtboBoardSpec("MTP 18865 19863 12", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (12,)),
-    DtboBoardSpec("SDX50M MTP 18825 24", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18825,), (24,)),
-    DtboBoardSpec("SDX50M MTP 18827 14", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18827,), (14,)),
-    DtboBoardSpec("ADP-ALCOR", ("qcom,sa8155-adp-alcor", "qcom,sa8155", "qcom,adp-alcor"), (33554457, 0), (), ()),
-    DtboBoardSpec("MTP 19801 MP 14 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (19801,), (14, 15)),
-    DtboBoardSpec("ADP-ALCOR", ("qcom,sa8155p-adp-alcor", "qcom,sa8155p", "qcom,adp-alcor"), (33554457, 0), (), ()),
-    DtboBoardSpec("MTP 18865 19863 T0 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (11,)),
-    DtboBoardSpec("ADP-STAR", ("qcom,sa8155-adp-star", "qcom,sa8155", "qcom,adp-star"), (25, 0), (), ()),
-    DtboBoardSpec("MARMOT MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (83951624, 5), (), ()),
-    DtboBoardSpec("SDX55M MTP 18961 41 42", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (19861,), (41, 42)),
-    DtboBoardSpec("SDX50M QRD", ("qcom,sm8150-qrd", "qcom,sm8150", "qcom,qrd"), (11, 1), (), ()),
-    DtboBoardSpec("SDX50M MTP 18827 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18827,), (15,)),
-    DtboBoardSpec("MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (), ()),
-    DtboBoardSpec("SDXPRAIRIE V2 MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 4), (), ()),
-    DtboBoardSpec("SDX50M MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (), ()),
-    DtboBoardSpec("MTP 18821 18831 14 52 53", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (14, 52, 53)),
-    DtboBoardSpec("MTP 18857 13", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18857,), (13,)),
-    DtboBoardSpec("ADP-STAR", ("qcom,sa8155p-adp-star", "qcom,sa8155p", "qcom,adp-star"), (25, 0), (), ()),
-    DtboBoardSpec("SDX55M MTP 19861 53 54", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (19861,), (53, 54)),
+    DtboBoardSpec(
+        "Qualcomm Technologies, Inc. SM8150 MTP 18821",
+        ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"),
+        (8, 0),
+        (18821,),
+        (0, 55),
+    ),
+    DtboBoardSpec(
+        "Qualcomm Technologies, Inc. SM8150 MTP 18857",
+        ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"),
+        (8, 0),
+        (18857,),
+        (12, 55),
+    ),
+    DtboBoardSpec(
+        "SM8150 MTP 18865 EVT PVT DVT second",
+        ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"),
+        (8, 0),
+        (18865,),
+        (43, 55),
+    ),
+    DtboBoardSpec(
+        "SM8150 MTP 18865 EVT PVT DVT",
+        ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"),
+        (8, 0),
+        (18865,),
+        (12, 43),
+    ),
+    DtboBoardSpec(
+        "SM8150 MTP 18865 T0 11",
+        ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"),
+        (8, 0),
+        (18865,),
+        (0, 12),
+    ),
+    DtboBoardSpec(
+        "SM8150 MTP 19801 EVT PVT DVT",
+        ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"),
+        (8, 0),
+        (19801,),
+        (12, 55),
+    ),
+    DtboBoardSpec(
+        "SM8150 MTP 19801 T0 11",
+        ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"),
+        (8, 0),
+        (19801,),
+        (0, 12),
+    ),
+    DtboBoardSpec(
+        "SM8150 MTP 19863 EVT PVT DVT second",
+        ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"),
+        (8, 0),
+        (19863,),
+        (43, 55),
+    ),
+    DtboBoardSpec(
+        "SM8150 MTP 19863 EVT PVT DVT",
+        ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"),
+        (8, 0),
+        (19863,),
+        (12, 43),
+    ),
+    DtboBoardSpec(
+        "SM8150 MTP 19863 T0 11",
+        ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"),
+        (8, 0),
+        (19863,),
+        (0, 12),
+    ),
+    DtboBoardSpec(
+        "Qualcomm Technologies, Inc. SM8150 MTP 18831",
+        ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"),
+        (8, 0),
+        (18831,),
+        (0, 55),
+    ),
 )
 
 
@@ -898,7 +925,7 @@ def default_dtbo_records() -> tuple[tuple[int, ...], list[DtboEntryRecord]]:
         len(STOCK_SM8150_DTBO_ENTRIES),
         DTBO_HEADER_SIZE,
         DEFAULT_PAGE_SIZE,
-        0,
+        DTBO_HEADER_VERSION,
     )
     records: list[DtboEntryRecord] = []
     for index, spec in enumerate(STOCK_SM8150_DTBO_ENTRIES):
@@ -907,10 +934,10 @@ def default_dtbo_records() -> tuple[tuple[int, ...], list[DtboEntryRecord]]:
             "compatible": encode_stringlist(spec.compatible),
             "qcom,board-id": encode_u32_cells(spec.board_id),
         }
-        if spec.project_id:
-            root_props["oem,project-id"] = encode_u32_cells(spec.project_id)
-        if spec.hw_id:
-            root_props["oem,hw-id"] = encode_u32_cells(spec.hw_id)
+        if spec.dtsi_no:
+            root_props["oplus,dtsi_no"] = encode_u32_cells(spec.dtsi_no)
+        if spec.pcb_range:
+            root_props["oplus,pcb_range"] = encode_u32_cells(spec.pcb_range)
         records.append(
             DtboEntryRecord(
                 index=index,
@@ -1022,12 +1049,19 @@ def pack_dtbo_table(
     return bytes(packed)
 
 
+def extract_project_ids(root_props: dict[str, bytes]) -> list[int]:
+    dtsi_no = decode_u32_cells(root_props.get("oplus,dtsi_no"))
+    if dtsi_no:
+        return dtsi_no
+    return decode_u32_cells(root_props.get("oem,project-id"))
+
+
 def is_guacamole_entry(root_props: dict[str, bytes]) -> bool:
-    projects = set(decode_u32_cells(root_props.get("oem,project-id")))
+    projects = set(extract_project_ids(root_props))
     return bool(projects & GUACAMOLE_PROJECT_IDS)
 
 
-def oos11_get_board_dtb(
+def oos12_get_board_dtb(
     entries_props: Sequence[dict[str, bytes]],
     project: int,
     pcb: int,
@@ -1035,7 +1069,7 @@ def oos11_get_board_dtb(
     minor: int,
     ddr: int,
 ) -> tuple[tuple[int, int, int], int] | None:
-    """OxygenOS 11 ABL GetBoardDtb board-matching model for SM8150 MTP <8, 0>."""
+    """OxygenOS 12 ABL GetBoardDtb board-matching model for SM8150 MTP <8, 0>."""
     best: tuple[tuple[int, int, int], int] | None = None
     for index, props in enumerate(entries_props):
         if decode_u32_cells(props.get("qcom,msm-id")) or decode_u32_cells(props.get("qcom,pmic-id")):
@@ -1057,9 +1091,12 @@ def oos11_get_board_dtb(
             score |= 1 << (14 if dt_major == major else 13)
         if dt_minor <= minor:
             score |= 1 << (12 if dt_minor == minor else 11)
-        if project in decode_u32_cells(props.get("oem,project-id")):
+        if project in extract_project_ids(props):
             score |= 1 << 2
-        if pcb in decode_u32_cells(props.get("oem,hw-id")):
+        pcb_range = decode_u32_cells(props.get("oplus,pcb_range"))
+        if len(pcb_range) == 2 and pcb_range[0] <= pcb < pcb_range[1]:
+            score |= 1 << 1
+        elif pcb in decode_u32_cells(props.get("oem,hw-id")):
             score |= 1 << 1
 
         rank = (score, dt_major, dt_minor)
@@ -1073,37 +1110,69 @@ def verify_guacamole_board_selection(
     stock_records: Sequence[DtboEntryRecord] | None,
 ) -> tuple[list[int], int]:
     guac_indices = [rec.index for rec in candidate_records if is_guacamole_entry(rec.root_props)]
-    if len(guac_indices) < 7:
-        raise ValueError(f"Expected >= 7 Guacamole DTBO entries, found {len(guac_indices)}")
+    if not guac_indices:
+        raise ValueError("Expected >= 1 Guacamole DTBO entry (18821/18831), found 0")
 
-    board_pairs = sorted(
-        {
-            (project, pcb)
-            for idx in guac_indices
-            for project in decode_u32_cells(candidate_records[idx].root_props.get("oem,project-id"))
-            for pcb in decode_u32_cells(candidate_records[idx].root_props.get("oem,hw-id"))
-        }
-    )
+    covered_projects = {
+        project
+        for idx in guac_indices
+        for project in extract_project_ids(candidate_records[idx].root_props)
+    }
+    if 18821 not in covered_projects:
+        raise ValueError(f"DTBO table missing OnePlus 7 Pro project 18821 (found {sorted(covered_projects)})")
+    if len(candidate_records) == 11 and not GUACAMOLE_PROJECT_IDS.issubset(covered_projects):
+        raise ValueError(
+            f"11-entry default OOS12 DTBO must cover {sorted(GUACAMOLE_PROJECT_IDS)}, "
+            f"found {sorted(covered_projects)}"
+        )
+
     cand_props = [rec.root_props for rec in candidate_records]
     stock_props = [rec.root_props for rec in stock_records] if stock_records is not None else None
 
     checks = 0
-    for project, pcb in board_pairs:
-        for major in (0, 1, 255):
-            for minor in (0, 1, 255):
-                for ddr in range(8):
-                    matched = oos11_get_board_dtb(cand_props, project, pcb, major, minor, ddr)
-                    if matched is None or (matched[0][0] & 6) != 6 or matched[1] not in guac_indices:
+    for idx in guac_indices:
+        props = candidate_records[idx].root_props
+        pcb_range = decode_u32_cells(props.get("oplus,pcb_range"))
+        if len(pcb_range) != 2 or pcb_range[0] >= pcb_range[1]:
+            raise ValueError(f"Guacamole DTBO entry {idx} has invalid oplus,pcb_range: {pcb_range!r}")
+        for project in extract_project_ids(props):
+            for pcb in range(pcb_range[0], pcb_range[1]):
+                for major in (0, 1, 255):
+                    for minor in (0, 1, 255):
+                        for ddr in range(8):
+                            matched = oos12_get_board_dtb(cand_props, project, pcb, major, minor, ddr)
+                            if matched is None or (matched[0][0] & 6) != 6 or matched[1] != idx:
+                                raise AssertionError(
+                                    f"Board selection failed for project={project} pcb={pcb}: {matched}"
+                                )
+                            if stock_props is not None:
+                                stock_matched = oos12_get_board_dtb(
+                                    stock_props, project, pcb, major, minor, ddr
+                                )
+                                if matched != stock_matched:
+                                    raise AssertionError(
+                                        f"Board selection drift for project={project} pcb={pcb}: "
+                                        f"{matched} != {stock_matched}"
+                                    )
+                            checks += 1
+
+    if stock_props is not None:
+        for rec in candidate_records:
+            if rec.index in guac_indices:
+                continue
+            pcb_range = decode_u32_cells(rec.root_props.get("oplus,pcb_range"))
+            if len(pcb_range) != 2 or pcb_range[0] >= pcb_range[1]:
+                continue
+            sample_pcbs = sorted({pcb_range[0], (pcb_range[0] + pcb_range[1]) // 2, pcb_range[1] - 1})
+            for project in extract_project_ids(rec.root_props):
+                for pcb in sample_pcbs:
+                    matched = oos12_get_board_dtb(cand_props, project, pcb, 0, 0, 0)
+                    stock_matched = oos12_get_board_dtb(stock_props, project, pcb, 0, 0, 0)
+                    if matched != stock_matched:
                         raise AssertionError(
-                            f"Board selection failed for project={project} pcb={pcb}: {matched}"
+                            f"Non-guacamole board selection drift for project={project} pcb={pcb}: "
+                            f"{matched} != {stock_matched}"
                         )
-                    if stock_props is not None:
-                        stock_matched = oos11_get_board_dtb(stock_props, project, pcb, major, minor, ddr)
-                        if matched != stock_matched:
-                            raise AssertionError(
-                                f"Board selection drift for project={project} pcb={pcb}: "
-                                f"{matched} != {stock_matched}"
-                            )
                     checks += 1
     return guac_indices, checks
 
@@ -1232,13 +1301,13 @@ def add_and_verify_avb_footer(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Build verified Boot Header v2 boot.img and 58-entry identity dtbo.img for guacamole."
+        description="Build verified Boot Header v2 boot.img and OOS12 identity dtbo.img for guacamole."
     )
     parser.add_argument("--stock-boot", type=Path, help="Input stock Boot Header v2 boot.img")
     parser.add_argument(
         "--stock-dtbo",
         type=Path,
-        help="Optional input stock dtbo.img (uses built-in 58-entry SM8150 table if omitted)",
+        help="Optional input stock dtbo.img (uses built-in 11-entry OOS12 SM8150 table if omitted)",
     )
     parser.add_argument("--image", type=Path, help="Uncompressed ARM64 kernel Image")
     parser.add_argument("--image-gz", type=Path, help="Gzip-compressed ARM64 kernel Image.gz")
@@ -1275,7 +1344,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dtbo-only",
         action="store_true",
-        help="Generate and verify only the 58-entry identity dtbo.img",
+        help="Generate and verify only the OOS12 identity dtbo.img",
     )
     return parser
 
@@ -1318,12 +1387,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     if dtbo_partition_size is None:
         dtbo_partition_size = DEFAULT_DTBO_PARTITION_SIZE
     if not 0 < dtbo_partition_size <= MAX_DTBO_PARTITION_SIZE:
-        raise ValueError(f"Invalid OOS11 DTBO partition size: {dtbo_partition_size} bytes")
+        raise ValueError(f"Invalid ABL DTBO partition size: {dtbo_partition_size} bytes")
 
-    if len(dtbo_records) != EXPECTED_DTBO_COUNT:
+    if len(dtbo_records) not in EXPECTED_DTBO_COUNT:
         raise ValueError(
-            f"Expected {EXPECTED_DTBO_COUNT} DTBO entries, found {len(dtbo_records)}"
+            f"Expected DTBO entry count in {sorted(EXPECTED_DTBO_COUNT)}, found {len(dtbo_records)}"
         )
+    if dtbo_header[7] != DTBO_HEADER_VERSION:
+        raise ValueError(
+            f"Expected DTBO header version {DTBO_HEADER_VERSION}, found {dtbo_header[7]}"
+        )
+    for rec in dtbo_records:
+        if rec.entry_meta != DTBO_ZERO_ENTRY_META:
+            raise ValueError(
+                f"Expected DTBO entry {rec.index} metadata {DTBO_ZERO_ENTRY_META}, "
+                f"found {rec.entry_meta}"
+            )
 
     partial_goods = partial_goods_targets(dtb_bytes)
     identity_overlays = [
@@ -1333,8 +1412,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     dtbo_raw = pack_dtbo_table(dtbo_header, dtbo_records, identity_overlays)
 
     reparsed_header, reparsed_records = parse_dtbo_table(dtbo_raw)
-    if reparsed_header[4] != EXPECTED_DTBO_COUNT:
+    if reparsed_header[4] != len(dtbo_records):
         raise AssertionError("Reparsed DTBO table count mismatch")
+    if reparsed_header[7] != DTBO_HEADER_VERSION:
+        raise AssertionError("Reparsed DTBO table header version mismatch")
     for orig, cand in zip(dtbo_records, reparsed_records):
         if orig.entry_meta != cand.entry_meta:
             raise AssertionError(f"DTBO entry {orig.index} metadata mismatch")
@@ -1348,8 +1429,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     print(
         f"Identity DTBO verified: {len(reparsed_records)} entries "
-        f"(Guacamole indices {guac_indices}), "
-        f"{selection_checks} OOS11 GetBoardDtb checks passed, "
+        f"(Guacamole indices {guac_indices}, ver={reparsed_header[7]}), "
+        f"{selection_checks} OOS12 GetBoardDtb checks passed, "
         f"payload={len(dtbo_raw)} bytes"
     )
 
@@ -1365,7 +1446,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(
             f"UFDT overlay merge verified via {args.ufdt_apply}: "
-            f"{total_ok}/{EXPECTED_DTBO_COUNT} total overlays merged "
+            f"{total_ok}/{len(reparsed_records)} total overlays merged "
             f"({guac_ok}/{len(guac_indices)} Guacamole board/project entries)"
         )
 
@@ -1401,20 +1482,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         ramdisk_padded = align_up(len(ramdisk), stock_boot.page_size)
         efi_required = (
-            OOS11_KERNEL_LOAD_OFFSET
+            ABL_KERNEL_LOAD_OFFSET
             + max(len(raw_image), hdr_image_size)
             + ramdisk_padded
             + 2 * stock_boot.page_size
-            + OOS11_DTB_MARGIN
+            + ABL_DTB_MARGIN
         )
-        if efi_required > OOS11_EFI_RESERVATION_LIMIT:
+        if efi_required > ABL_EFI_RESERVATION_LIMIT:
             raise ValueError(
                 f"EFI fallback memory reservation 0x{efi_required:08x} exceeds "
-                f"OOS11 limit 0x{OOS11_EFI_RESERVATION_LIMIT:08x}"
+                f"ABL limit 0x{ABL_EFI_RESERVATION_LIMIT:08x}"
             )
         print(
-            f"OOS11 EFI memory budget OK: required=0x{efi_required:08x} "
-            f"({efi_required} bytes) <= 0x{OOS11_EFI_RESERVATION_LIMIT:08x}"
+            f"ABL EFI memory budget OK: required=0x{efi_required:08x} "
+            f"({efi_required} bytes) <= 0x{ABL_EFI_RESERVATION_LIMIT:08x}"
         )
 
         kernel_payload = image_gz if args.gzip_kernel else raw_image

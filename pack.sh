@@ -108,6 +108,7 @@ if [[ -n "${STOCK_BOOT:-}" ]]; then
         --stock-boot "${STOCK_BOOT}"
         --image "${IMAGE_PATH}"
         --image-gz "${IMAGE_GZ_PATH}"
+        --gzip-kernel
         --dtb "${DTB_PATH}"
         --out-dir "${DIST_DIR}"
     )
