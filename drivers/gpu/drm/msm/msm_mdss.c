@@ -70,9 +70,13 @@ static int msm_mdss_parse_data_bus_icc_path(struct device *dev,
 		msm_mdss->num_mdp_paths++;
 	}
 
-	reg_bus_path = devm_of_icc_get(dev, "cpu-cfg");
-	if (!IS_ERR_OR_NULL(reg_bus_path))
+	if (of_property_match_string(dev->of_node, "interconnect-names", "cpu-cfg") >= 0) {
+		reg_bus_path = devm_of_icc_get(dev, "cpu-cfg");
+		if (IS_ERR(reg_bus_path))
+			return PTR_ERR(reg_bus_path);
+
 		msm_mdss->reg_bus_path = reg_bus_path;
+	}
 
 	return 0;
 }
