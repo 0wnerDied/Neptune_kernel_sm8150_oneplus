@@ -634,9 +634,9 @@ static int samsung_oneplus_dsc_program_hbm(struct samsung_oneplus_dsc *ctx,
 	const struct samsung_oneplus_dsc_cmd control =
 		DSC_SHORT(frame_ms, 0x53, ctx->control_display);
 	const struct samsung_oneplus_dsc_cmd optical_hbm_on[] = {
-		DSC_LONG(doze ? 0 : hz90 ? 12 : 16, 0xf0, 0xa5, 0xa5),
+		DSC_LONG(doze ? 0 : hz90 ? 16 : 20, 0xf0, 0xa5, 0xa5),
 		DSC_SHORT(0, 0x53, ctx->control_display),
-		DSC_LONG(doze ? 0 : hz90 ? 6 : 8, 0x51, 0x0f, 0xff),
+		DSC_LONG(doze ? 0 : hz90 ? 12 : 13, 0x51, 0x0f, 0xff),
 		DSC_LONG(0, 0xf0, 0x5a, 0x5a),
 		DSC_SHORT(0, 0x92, 0x00),
 		DSC_LONG(0, 0xf0, 0xa5, 0xa5),
