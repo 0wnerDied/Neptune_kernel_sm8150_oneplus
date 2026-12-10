@@ -21,7 +21,7 @@ export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-0wnerDied}"
 export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-Neptune}"
 
 JOBS="${JOBS:-$(nproc --all)}"
-MAX_IMAGE_SIZE_HEX="0x03400000"
+source "${ROOT_DIR}/scripts/AnyKernel3/guacamole-abl-layout"
 DTB_TARGET="qcom/sm8150-oneplus-guacamole.dtb"
 
 MAKE_ARGS=(
@@ -56,7 +56,7 @@ verify_inline_config() {
 verify_arm64_image_size() {
     local image_path="$1"
 
-    python3 - "${image_path}" "${MAX_IMAGE_SIZE_HEX}" <<'PY'
+    python3 - "${image_path}" "${MAX_ARM64_IMAGE_SIZE}" <<'PY'
 import struct
 import sys
 from pathlib import Path

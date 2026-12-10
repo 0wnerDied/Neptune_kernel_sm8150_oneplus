@@ -17,10 +17,14 @@ import tempfile
 from typing import Iterable, Sequence
 import zlib
 
-MAX_ARM64_IMAGE_SIZE = 0x03400000  # 52 MiB (54,525,952 bytes) ABL image_size guard
-OOS11_EFI_RESERVATION_LIMIT = 0x05600000
-OOS11_KERNEL_LOAD_OFFSET = 0x00080000
-OOS11_DTB_MARGIN = 0x00200000
+AK3_DIR = Path(__file__).resolve().with_name("AnyKernel3")
+ABL_LAYOUT = dict(
+    line.split("=", 1) for line in (AK3_DIR / "guacamole-abl-layout").read_text().splitlines()
+)
+MAX_ARM64_IMAGE_SIZE = int(ABL_LAYOUT["MAX_ARM64_IMAGE_SIZE"], 16)
+OOS11_EFI_RESERVATION_LIMIT = int(ABL_LAYOUT["OOS11_EFI_RESERVATION_LIMIT"], 16)
+OOS11_KERNEL_LOAD_OFFSET = int(ABL_LAYOUT["OOS11_KERNEL_LOAD_OFFSET"], 16)
+OOS11_DTB_MARGIN = int(ABL_LAYOUT["OOS11_DTB_MARGIN"], 16)
 
 BOOT_MAGIC = b"ANDROID!"
 BOOT_HEADER_V2_SIZE = 1660
@@ -34,7 +38,7 @@ DTBO_TABLE_MAGIC = 0xD7B7AB1E
 DTBO_HEADER_SIZE = 32
 DTBO_ENTRY_SIZE = 32
 EXPECTED_DTBO_COUNT = 58
-GUACAMOLE_PROJECTS = Path(__file__).resolve().with_name("AnyKernel3") / "guacamole-projects"
+GUACAMOLE_PROJECTS = AK3_DIR / "guacamole-projects"
 GUACAMOLE_PROJECT_IDS = frozenset(int(pid) for pid in GUACAMOLE_PROJECTS.read_text().split())
 
 FDT_MAGIC = 0xD00DFEED

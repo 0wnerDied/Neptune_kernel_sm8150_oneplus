@@ -505,12 +505,10 @@ flash_generic() {
 # flash_dtbo (backwards compatibility for flash_generic)
 flash_dtbo() { flash_generic dtbo; }
 
-# write_boot [magiskboot template]
+# write_boot (write the repacked image and its companion partitions)
 write_boot() {
   local boot_capacity boot_size name;
 
-  repack_ramdisk;
-  repack_boot "$@";
   [ -e "$block" ] || abort "Boot partition could not be found. Aborting...";
   boot_size=$(wc -c < boot-new.img) || abort "Could not read boot image size. Aborting...";
   if [ "$customdd" ] || [ -c "$block" ]; then

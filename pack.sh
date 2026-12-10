@@ -53,13 +53,14 @@ for req in "${IMAGE_PATH}" "${IMAGE_GZ_PATH}" "${DTB_PATH}" "${AK3_SRC}/anykerne
     fi
 done
 
-python3 - "${IMAGE_PATH}" "${IMAGE_GZ_PATH}" <<'PY'
+source "${AK3_SRC}/guacamole-abl-layout"
+python3 - "${IMAGE_PATH}" "${IMAGE_GZ_PATH}" "${MAX_ARM64_IMAGE_SIZE}" <<'PY'
 import gzip
 import struct
 import sys
 from pathlib import Path
 
-max_size = 0x03400000
+max_size = int(sys.argv[3], 16)
 raw = Path(sys.argv[1]).read_bytes()
 gz_raw = gzip.decompress(Path(sys.argv[2]).read_bytes())
 
