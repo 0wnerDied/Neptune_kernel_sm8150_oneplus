@@ -83,14 +83,13 @@ static int msm_irq_install(struct drm_device *dev, unsigned int irq)
 	if (ret)
 		return ret;
 
-	kms->irq_requested = true;
-
 	ret = msm_irq_postinstall(dev);
 	if (ret) {
 		free_irq(irq, dev);
 		return ret;
 	}
 
+	kms->irq_requested = true;
 	return 0;
 }
 
@@ -98,10 +97,19 @@ static void msm_irq_uninstall(struct drm_device *dev)
 {
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
+	int ret;
 
-	kms->funcs->irq_uninstall(kms);
-	if (kms->irq_requested)
-		free_irq(kms->irq, dev);
+	if (!kms->irq_requested)
+		return;
+
+	ret = pm_runtime_resume_and_get(dev->dev);
+	if (!ret)
+		kms->funcs->irq_uninstall(kms);
+
+	free_irq(kms->irq, dev);
+	kms->irq_requested = false;
+	if (!ret)
+		pm_runtime_put_sync(dev->dev);
 }
 
 struct msm_vblank_work {
@@ -284,9 +292,7 @@ void msm_drm_kms_uninit(struct device *dev)
 
 	msm_disp_snapshot_destroy(ddev);
 
-	pm_runtime_get_sync(dev);
 	msm_irq_uninstall(ddev);
-	pm_runtime_put_sync(dev);
 
 	if (kms) {
 		kmem_cache_destroy(kms->vblank_work_cache);
@@ -366,7 +372,13 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 		goto err_msm_uninit;
 	}
 
-	pm_runtime_get_sync(dev);
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret) {
+		DRM_DEV_ERROR(dev, "failed to power on for IRQ setup: %d\n",
+			      ret);
+		goto err_msm_uninit;
+	}
+
 	ret = msm_irq_install(ddev, kms->irq);
 	pm_runtime_put_sync(dev);
 	if (ret < 0) {
