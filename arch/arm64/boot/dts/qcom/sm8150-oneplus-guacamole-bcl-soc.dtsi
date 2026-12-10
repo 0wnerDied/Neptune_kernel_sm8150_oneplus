@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include <dt-bindings/thermal/thermal.h>
+
+/ {
+	thermal-zones {
+		soc {
+			thermal-sensors = <&bcl_soc 0>;
+		};
+
+		batt-soc-thermal {
+			/* The fuel gauge has no SoC change interrupt. */
+			polling-delay = <30000>;
+			polling-delay-passive = <1000>;
+			thermal-sensors = <&bcl_soc 1>;
+
+			trips {
+				bcl_soc_5: soc-trip {
+					temperature = <95>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+
+				bcl_soc_15: soc-trip2 {
+					temperature = <85>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map-big-critical {
+					trip = <&bcl_soc_5>;
+					cooling-device = <&cpu4 THERMAL_MAX_LIMIT
+							 THERMAL_MAX_LIMIT>;
+				};
+
+				map-big-prime {
+					trip = <&bcl_soc_15>;
+					cooling-device = <&cpu4 6 6>,
+							 <&cpu7 THERMAL_MAX_LIMIT
+							 THERMAL_MAX_LIMIT>;
+				};
+			};
+		};
+	};
+};
+
+&spmi_bus {
+	pmic@2 {
+		bcl_soc: bcl-soc {
+			compatible = "qcom,msm-bcl-soc";
+			#thermal-sensor-cells = <1>;
+			power-supplies = <&guacamole_charger>;
+			qcom,usb-trip = <&bcl_soc_15>;
+		};
+	};
+};
