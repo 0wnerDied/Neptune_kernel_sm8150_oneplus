@@ -591,7 +591,8 @@ struct wcd934x_codec {
 	int dmic_0_1_clk_cnt;
 	int dmic_2_3_clk_cnt;
 	int dmic_4_5_clk_cnt;
-	int dmic_sample_rate;
+	u32 dmic_sample_rate;
+	u32 mad_dmic_rate;
 	int comp_enabled[COMPANDER_MAX];
 	unsigned int sysclk_users;
 	unsigned int rco_users;
@@ -2603,10 +2604,14 @@ static struct clk *wcd934x_register_mclk_output(struct wcd934x_codec *wcd)
 	return NULL;
 }
 
+static u8 wcd934x_get_dmic_clk_val(struct snd_soc_component *comp,
+				  u32 mclk_rate, u32 dmic_clk_rate);
+
 static int wcd934x_init_dmic(struct snd_soc_component *comp)
 {
 	struct wcd934x_codec *wcd = dev_get_drvdata(comp->dev);
-	u32 def_dmic_rate, dmic_clk_drv;
+	unsigned int reg;
+	u8 mad_div;
 	int ret;
 
 	ret = wcd_dt_parse_micbias_info(&wcd->common);
@@ -2622,16 +2627,27 @@ static int wcd934x_init_dmic(struct snd_soc_component *comp)
 	snd_soc_component_update_bits(comp, WCD934X_ANA_MICB4,
 				      WCD934X_MICB_VAL_MASK, wcd->common.micb_vout[3]);
 
-	if (wcd->rate == WCD934X_MCLK_CLK_9P6MHZ)
-		def_dmic_rate = WCD9XXX_DMIC_SAMPLE_RATE_4P8MHZ;
-	else
-		def_dmic_rate = WCD9XXX_DMIC_SAMPLE_RATE_4P096MHZ;
+	if (!wcd->dmic_sample_rate) {
+		if (wcd->rate == WCD934X_MCLK_CLK_9P6MHZ)
+			wcd->dmic_sample_rate = WCD9XXX_DMIC_SAMPLE_RATE_4P8MHZ;
+		else
+			wcd->dmic_sample_rate = WCD9XXX_DMIC_SAMPLE_RATE_4P096MHZ;
+	}
 
-	wcd->dmic_sample_rate = def_dmic_rate;
-
-	dmic_clk_drv = 0;
 	snd_soc_component_update_bits(comp, WCD934X_TEST_DEBUG_PAD_DRVCTL_0,
-				      0x0C, dmic_clk_drv << 2);
+				      0x0C, 0);
+
+	if (!wcd->mad_dmic_rate)
+		return 0;
+
+	mad_div = wcd934x_get_dmic_clk_val(comp, wcd->rate, wcd->mad_dmic_rate);
+	for (reg = WCD934X_CPE_SS_DMIC0_CTL; reg <= WCD934X_CPE_SS_DMIC2_CTL; reg++) {
+		ret = snd_soc_component_update_bits(comp, reg,
+						    WCD934X_DMIC_RATE_MASK,
+						    mad_div << 1);
+		if (ret < 0)
+			return ret;
+	}
 
 	return 0;
 }
@@ -3568,8 +3584,9 @@ static int wcd934x_comp_probe(struct snd_soc_component *component)
 
 	ret = wcd934x_init_dmic(component);
 	if (ret) {
-		dev_err(component->dev, "Failed to Initialize micbias\n");
-		return ret;
+		wcd_clsh_ctrl_free(wcd->clsh_ctrl);
+		return dev_err_probe(component->dev, ret,
+				     "Failed to initialize microphone clocks or bias\n");
 	}
 
 	if (of_machine_is_compatible("oneplus,guacamole"))
@@ -5483,9 +5500,22 @@ static int wcd934x_codec_enable_dmic(struct snd_soc_dapm_widget *w,
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		(*dmic_clk_cnt)--;
-		if (*dmic_clk_cnt == 0)
-			snd_soc_component_update_bits(comp, dmic_clk_reg,
-						      dmic_clk_en, 0);
+		if (*dmic_clk_cnt)
+			break;
+
+		ret = snd_soc_component_update_bits(comp, dmic_clk_reg,
+						    dmic_clk_en, 0);
+		if (ret < 0)
+			return ret;
+		if (wcd->mad_dmic_rate) {
+			dmic_rate_val = wcd934x_get_dmic_clk_val(comp, wcd->rate,
+							       wcd->mad_dmic_rate);
+			ret = snd_soc_component_update_bits(comp, dmic_clk_reg,
+							    WCD934X_DMIC_RATE_MASK,
+							    dmic_rate_val << dmic_rate_shift);
+			if (ret < 0)
+				return ret;
+		}
 		break;
 	}
 
@@ -6653,6 +6683,8 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 
 	of_property_read_u32(dev->parent->of_node, "qcom,dmic-sample-rate",
 			     &wcd->dmic_sample_rate);
+	of_property_read_u32(dev->parent->of_node, "qcom,mad-dmic-rate-hz",
+			     &wcd->mad_dmic_rate);
 
 	cfg->mbhc_micbias = MIC_BIAS_2;
 	cfg->anc_micbias = MIC_BIAS_2;

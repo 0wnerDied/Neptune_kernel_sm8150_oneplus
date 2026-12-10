@@ -127,6 +127,8 @@
 			qcom,micbias2-microvolt = <2700000>;
 			qcom,micbias3-microvolt = <1800000>;
 			qcom,micbias4-microvolt = <2700000>;
+			qcom,dmic-sample-rate = <4800000>;
+			qcom,mad-dmic-rate-hz = <600000>;
 
 			pinctrl-names = "default";
 			pinctrl-0 = <&tavil_irq>;
