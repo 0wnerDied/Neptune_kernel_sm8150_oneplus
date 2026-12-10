@@ -76,9 +76,23 @@ struct fsa4480 {
 	unsigned long mode;
 	unsigned int svid;
 
-	u8 cur_enable;
+	bool route_valid;
 	bool swap_sbu_lanes;
 	bool audio_attached;
+};
+
+static const struct reg_sequence fsa4480_safe_mode[] = {
+	{ FSA4480_SLOW_L, 0x00 },
+	{ FSA4480_SLOW_R, 0x00 },
+	{ FSA4480_SLOW_MIC, 0x00 },
+	{ FSA4480_SLOW_SENSE, 0x00 },
+	{ FSA4480_SLOW_GND, 0x00 },
+	{ FSA4480_DELAY_L_R, 0x00 },
+	{ FSA4480_DELAY_L_MIC, 0x00 },
+	{ FSA4480_DELAY_L_SENSE, 0x00 },
+	{ FSA4480_DELAY_L_AGND, 0x09 },
+	{ FSA4480_SWITCH_SELECT, FSA4480_SEL_USB },
+	{ FSA4480_SWITCH_ENABLE, FSA4480_ENABLE_DEVICE | FSA4480_ENABLE_USB },
 };
 
 static const struct regmap_config fsa4480_regmap_config = {
@@ -89,23 +103,25 @@ static const struct regmap_config fsa4480_regmap_config = {
 	.disable_locking = true,
 };
 
-static int fsa4480_set(struct fsa4480 *fsa)
+static int fsa4480_set(struct fsa4480 *fsa, enum typec_orientation orientation,
+		       unsigned long mode, unsigned int svid)
 {
-	bool reverse = (fsa->orientation == TYPEC_ORIENTATION_REVERSE);
+	bool reverse = orientation == TYPEC_ORIENTATION_REVERSE;
 	u8 enable = FSA4480_ENABLE_DEVICE;
+	unsigned int current_enable;
 	u8 sel = 0;
+	int ret;
 
 	if (fsa->swap_sbu_lanes)
 		reverse = !reverse;
 
 	/* USB Mode */
-	if (fsa->mode < TYPEC_STATE_MODAL ||
-	    (!fsa->svid && (fsa->mode == TYPEC_MODE_USB2 ||
-			    fsa->mode == TYPEC_MODE_USB3))) {
+	if (mode < TYPEC_STATE_MODAL ||
+	    (!svid && (mode == TYPEC_MODE_USB2 || mode == TYPEC_MODE_USB3))) {
 		enable |= FSA4480_ENABLE_USB;
 		sel = FSA4480_SEL_USB;
-	} else if (fsa->svid) {
-		switch (fsa->mode) {
+	} else if (svid) {
+		switch (mode) {
 		case TYPEC_DP_STATE_C:
 		case TYPEC_DP_STATE_D:
 		case TYPEC_DP_STATE_E:
@@ -119,35 +135,50 @@ static int fsa4480_set(struct fsa4480 *fsa)
 		default:
 			return -EOPNOTSUPP;
 		}
-	} else if (fsa->mode == TYPEC_MODE_AUDIO) {
+	} else if (mode == TYPEC_MODE_AUDIO) {
 		/* Audio Accessory Mode, setup to auto Jack Detection */
 		enable |= FSA4480_ENABLE_USB | FSA4480_ENABLE_AGND;
 	} else
 		return -EOPNOTSUPP;
 
-	if (fsa->cur_enable & FSA4480_ENABLE_SBU) {
-		/* Disable SBU output while re-configuring the switch */
-		regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE,
-			     fsa->cur_enable & ~FSA4480_ENABLE_SBU);
+	fsa->route_valid = false;
+	ret = regmap_read(fsa->regmap, FSA4480_SWITCH_ENABLE, &current_enable);
+	if (ret)
+		return ret;
 
-		/* 35us to allow the SBU switch to turn off */
+	if (current_enable & FSA4480_ENABLE_SBU) {
+		/* Disable SBU output while re-configuring the switch */
+		ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE,
+				   current_enable & ~FSA4480_ENABLE_SBU);
+		if (ret)
+			return ret;
 		usleep_range(35, 1000);
 	}
 
-	regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, sel);
-	regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, enable);
+	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, sel);
+	if (ret)
+		return ret;
+	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, enable);
+	if (ret)
+		return ret;
 
 	/* Start AUDIO JACK DETECTION to setup MIC, AGND & Sense muxes */
-	if (enable & FSA4480_ENABLE_AGND)
-		regmap_write(fsa->regmap, FSA4480_FUNCTION_ENABLE,
-			     FSA4480_ENABLE_AUTO_JACK_DETECT);
+	if (enable & FSA4480_ENABLE_AGND) {
+		ret = regmap_write(fsa->regmap, FSA4480_FUNCTION_ENABLE,
+				   FSA4480_ENABLE_AUTO_JACK_DETECT);
+		if (ret)
+			return ret;
+	}
 
 	if (enable & FSA4480_ENABLE_SBU) {
 		/* 15us to allow the SBU switch to turn on again */
 		usleep_range(15, 1000);
 	}
 
-	fsa->cur_enable = enable;
+	fsa->orientation = orientation;
+	fsa->mode = mode;
+	fsa->svid = svid;
+	fsa->route_valid = true;
 
 	return 0;
 }
@@ -158,15 +189,9 @@ static int fsa4480_switch_set(struct typec_switch_dev *sw,
 	struct fsa4480 *fsa = typec_switch_get_drvdata(sw);
 	int ret = 0;
 
-	mutex_lock(&fsa->lock);
-
-	if (fsa->orientation != orientation) {
-		fsa->orientation = orientation;
-
-		ret = fsa4480_set(fsa);
-	}
-
-	mutex_unlock(&fsa->lock);
+	guard(mutex)(&fsa->lock);
+	if (!fsa->route_valid || fsa->orientation != orientation)
+		ret = fsa4480_set(fsa, orientation, fsa->mode, fsa->svid);
 
 	return ret;
 }
@@ -175,15 +200,18 @@ static int fsa4480_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *st
 {
 	struct fsa4480 *fsa = typec_mux_get_drvdata(mux);
 	unsigned int svid = state->alt ? state->alt->svid : 0;
-	bool was_audio, is_audio;
-	int ret = 0;
+	bool is_audio = !svid && state->mode == TYPEC_MODE_AUDIO;
+	bool was_audio;
+	int ret;
 
 	guard(mutex)(&fsa->notify_lock);
 	scoped_guard(mutex, &fsa->lock) {
-		if (fsa->mode == state->mode && fsa->svid == svid)
-			return 0;
 		was_audio = fsa->audio_attached;
-		is_audio = !svid && state->mode == TYPEC_MODE_AUDIO;
+		if (fsa->route_valid && fsa->mode == state->mode &&
+		    fsa->svid == svid && was_audio == is_audio)
+			return 0;
+		if (was_audio && !is_audio)
+			fsa->audio_attached = false;
 	}
 
 	if (was_audio && !is_audio)
@@ -191,9 +219,7 @@ static int fsa4480_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *st
 					     FSA4480_AUDIO_DETACH, NULL);
 
 	scoped_guard(mutex, &fsa->lock) {
-		fsa->mode = state->mode;
-		fsa->svid = svid;
-		ret = fsa4480_set(fsa);
+		ret = fsa4480_set(fsa, fsa->orientation, state->mode, svid);
 		if (!ret)
 			fsa->audio_attached = is_audio;
 	}
@@ -280,11 +306,28 @@ int fsa4480_unregister_audio_notifier(struct device_node *np,
 }
 EXPORT_SYMBOL_GPL(fsa4480_unregister_audio_notifier);
 
+static int fsa4480_set_audio_route(struct fsa4480 *fsa, unsigned int select,
+				   unsigned int enable)
+{
+	int ret;
+
+	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, FSA4480_ENABLE_DEVICE);
+	if (ret)
+		return ret;
+
+	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, select);
+	if (ret)
+		return ret;
+
+	usleep_range(50, 100);
+	return regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, enable);
+}
+
 int fsa4480_swap_gnd_mic(struct device_node *np)
 {
 	struct i2c_client *client;
 	struct fsa4480 *fsa;
-	unsigned int sel = 0;
+	unsigned int enable, sel;
 	u8 next_sel;
 	int ret;
 
@@ -293,28 +336,22 @@ int fsa4480_swap_gnd_mic(struct device_node *np)
 		return PTR_ERR(client);
 
 	scoped_guard(mutex, &fsa->lock) {
-		if (!fsa->audio_attached) {
+		if (!fsa->audio_attached || !fsa->route_valid) {
 			ret = -ENODEV;
 			break;
 		}
+		ret = regmap_read(fsa->regmap, FSA4480_SWITCH_ENABLE, &enable);
+		if (ret)
+			break;
 		ret = regmap_read(fsa->regmap, FSA4480_SWITCH_SELECT, &sel);
 		if (ret)
 			break;
 
 		next_sel = (sel & FSA4480_SEL_AUDIO_SWAP) == FSA4480_SEL_AUDIO_SWAP ?
 			   0 : FSA4480_SEL_AUDIO_SWAP;
-		ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE,
-				   FSA4480_ENABLE_DEVICE);
+		ret = fsa4480_set_audio_route(fsa, next_sel, FSA4480_ENABLE_AUDIO);
 		if (ret)
-			break;
-		ret = regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, next_sel);
-		if (ret)
-			break;
-		usleep_range(50, 100);
-		ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE,
-				   FSA4480_ENABLE_AUDIO);
-		if (!ret)
-			fsa->cur_enable = FSA4480_ENABLE_AUDIO;
+			fsa->route_valid = !fsa4480_set_audio_route(fsa, sel, enable);
 	}
 
 	put_device(&client->dev);
@@ -423,23 +460,14 @@ static int fsa4480_probe(struct i2c_client *client)
 		FIELD_GET(FSA4480_DEVICE_ID_REV_ID, val),
 		FIELD_GET(FSA4480_DEVICE_ID_VENDOR_ID, val));
 
-	/* Safe mode */
-	fsa->cur_enable = FSA4480_ENABLE_DEVICE | FSA4480_ENABLE_USB;
+	ret = regmap_multi_reg_write(fsa->regmap, fsa4480_safe_mode,
+				     ARRAY_SIZE(fsa4480_safe_mode));
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to initialize the switch\n");
+
 	fsa->mode = TYPEC_STATE_SAFE;
 	fsa->orientation = TYPEC_ORIENTATION_NONE;
-
-	/* set default settings */
-	regmap_write(fsa->regmap, FSA4480_SLOW_L, 0x00);
-	regmap_write(fsa->regmap, FSA4480_SLOW_R, 0x00);
-	regmap_write(fsa->regmap, FSA4480_SLOW_MIC, 0x00);
-	regmap_write(fsa->regmap, FSA4480_SLOW_SENSE, 0x00);
-	regmap_write(fsa->regmap, FSA4480_SLOW_GND, 0x00);
-	regmap_write(fsa->regmap, FSA4480_DELAY_L_R, 0x00);
-	regmap_write(fsa->regmap, FSA4480_DELAY_L_MIC, 0x00);
-	regmap_write(fsa->regmap, FSA4480_DELAY_L_SENSE, 0x00);
-	regmap_write(fsa->regmap, FSA4480_DELAY_L_AGND, 0x09);
-	regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, FSA4480_SEL_USB);
-	regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, fsa->cur_enable);
+	fsa->route_valid = true;
 
 	sw_desc.drvdata = fsa;
 	sw_desc.fwnode = dev_fwnode(dev);
