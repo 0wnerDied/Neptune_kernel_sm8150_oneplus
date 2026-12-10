@@ -1984,8 +1984,13 @@
 
 &usb_1_dwc3 {
 	dr_mode = "otg";
+	maximum-speed = "super-speed";
 	usb-role-switch;
 	role-switch-default-mode = "peripheral";
+	snps,usb2-lpm-disable;
+	snps,has-lpm-erratum;
+	snps,hird-threshold = /bits/ 8 <0x10>;
+	tx-fifo-resize;
 	num-hc-interrupters = /bits/ 16 <3>;
 };
 
