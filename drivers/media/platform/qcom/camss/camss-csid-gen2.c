@@ -460,7 +460,7 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 				csid_configure_ipp(csid, enable);
 				continue;
 			}
-			if (csid->res->has_ipp && !enable) {
+			if (!enable && (csid->res->has_ipp || csid->camx_paths)) {
 				writel_relaxed(HALT_CMD_HALT_IMMEDIATELY,
 					       csid->base + CSID_RDI_CTRL(i));
 				writel(0, csid->base + CSID_RDI_CFG0(i));
