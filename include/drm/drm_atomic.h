@@ -214,6 +214,7 @@ struct __drm_crtcs_state {
 	struct drm_crtc_commit *commit;
 
 	s32 __user *out_fence_ptr;
+	s64 __user *legacy_out_fence_ptr;
 	u64 last_vblank_count;
 };
 
