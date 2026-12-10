@@ -1048,6 +1048,9 @@
 				02 80 d1 92 ab 9d 47 80
 			];
 			qcom,usb-data-controller = <&usb_1_dwc3>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&usb_vbus_cutoff>;
+			usb-vbus-cutoff-gpios = <&pm8150_gpios 9 GPIO_ACTIVE_HIGH>;
 			interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
 				     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>,
 				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>;
@@ -1114,6 +1117,13 @@
 };
 
 &pm8150_gpios {
+	usb_vbus_cutoff: usb-vbus-cutoff-state {
+		pins = "gpio9";
+		function = "normal";
+		power-source = <1>;
+		output-low;
+	};
+
 	laser_xshut: laser-xshut-state {
 		pins = "gpio4";
 		function = "normal";

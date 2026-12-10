@@ -11,9 +11,11 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
+#include <linux/gpio/consumer.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
+#include <linux/kobject.h>
 #include <linux/math64.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
@@ -619,6 +621,8 @@ enum smb5_charge_guard_state {
  * @usb_conn_tz:	USB connector thermal zone for active protection
  * @usb_therm_work:	Periodic USB connector overtemp monitor
  * @usb_conn_lock:	Serializes the OTG setting and thermal source restriction
+ * @usb_vbus_cutoff:	Optional external VBUS cutoff GPIO
+ * @usb_vbus_disconnected: External VBUS cutoff is asserted
  * @skin_temp_dir:	Procfs directory for skin temperature thresholds
  * @fastchg_thd:	Fast-charge skin temperature threshold
  * @fastchg_lcdoff_thd:	LCD-off fast-charge skin temperature threshold
@@ -672,6 +676,8 @@ struct smb_chip {
 	struct thermal_zone_device *usb_conn_tz;
 	struct delayed_work usb_therm_work;
 	struct mutex usb_conn_lock; /* Serializes the connector policy. */
+	struct gpio_desc *usb_vbus_cutoff;
+	bool usb_vbus_disconnected;
 	struct proc_dir_entry *skin_temp_dir;
 	int fastchg_thd;
 	int fastchg_lcdoff_thd;
@@ -3858,6 +3864,44 @@ static void smb5_usb_therm_sync_limits_locked(struct smb_chip *chip)
 				     ret, err);
 }
 
+static int smb5_set_usb_vbus_cutoff_locked(struct smb_chip *chip, bool disconnect)
+{
+	char *envp[] = {
+		disconnect ? "USB_CONTAMINANT=DETECTED" : "USB_CONTAMINANT=RECOVERED",
+		NULL,
+	};
+	unsigned int otg;
+	int ret;
+
+	lockdep_assert_held(&chip->usb_conn_lock);
+	lockdep_assert_held(&chip->dash_icl.lock);
+	if (!chip->usb_vbus_cutoff)
+		return 0;
+
+	if (disconnect) {
+		ret = regmap_read(chip->regmap, chip->base + SMB5_DCDC_CMD_OTG, &otg);
+		if (ret || (otg & SMB5_OTG_EN_BIT))
+			return ret ?: -EBUSY;
+
+		ret = smb5_sync_input_suspend_locked(chip);
+		if (ret)
+			return ret;
+
+		/* Let the PMIC input settle before opening the external path. */
+		msleep(20);
+	}
+
+	ret = gpiod_set_value_cansleep(chip->usb_vbus_cutoff, disconnect);
+	if (ret)
+		return ret;
+	if (chip->usb_vbus_disconnected != disconnect) {
+		chip->usb_vbus_disconnected = disconnect;
+		kobject_uevent_env(&chip->dev->kobj, KOBJ_CHANGE, envp);
+	}
+
+	return 0;
+}
+
 static void smb5_usb_therm_work(struct work_struct *work)
 {
 	struct smb_chip *chip = container_of(to_delayed_work(work),
@@ -3866,7 +3910,7 @@ static void smb5_usb_therm_work(struct work_struct *work)
 	int present = 0, temp_mc = 0, ret;
 	unsigned long delay;
 	bool otg_active, keep_polling = false;
-	bool changed = false, input_fault;
+	bool changed = false, cutoff_pending, input_fault;
 
 	guard(mutex)(&chip->usb_conn_lock);
 	if (smb5_get_usb_present(chip, &present))
@@ -3901,13 +3945,19 @@ static void smb5_usb_therm_work(struct work_struct *work)
 				smb5_sync_charge_enable_locked(chip);
 			} else if (chip->usb_therm_hot &&
 				   temp_mc < SMB5_USB_CONN_RECOVER_MC) {
-				dev_info(chip->dev,
-					 "USB connector cooled (%d mC), restoring charging path\n",
-					 temp_mc);
-				chip->usb_therm_hot = false;
-				conn_fcc_ua = UINT_MAX;
-				changed = true;
-				smb5_sync_charge_enable_locked(chip);
+				ret = smb5_set_usb_vbus_cutoff_locked(chip, false);
+				if (ret) {
+					dev_warn_ratelimited(chip->dev,
+							     "USB VBUS restore failed: %d\n", ret);
+				} else {
+					dev_info(chip->dev,
+						 "USB connector cooled (%d mC), restoring charging path\n",
+						 temp_mc);
+					chip->usb_therm_hot = false;
+					conn_fcc_ua = UINT_MAX;
+					changed = true;
+					smb5_sync_charge_enable_locked(chip);
+				}
 			} else if (!chip->usb_therm_hot) {
 				if (temp_mc >= SMB5_USB_CONN_DERATE_START_MC) {
 					unsigned int range = SMB5_USB_CONN_DERATE_END_MC -
@@ -3959,13 +4009,21 @@ static void smb5_usb_therm_work(struct work_struct *work)
 	}
 
 	changed |= input_fault != chip->usb_therm_input_fault;
-	if (changed || chip->usb_source_pending ||
+	cutoff_pending = chip->usb_therm_hot && chip->usb_vbus_cutoff &&
+			 !chip->usb_vbus_disconnected;
+	if (changed || chip->usb_source_pending || cutoff_pending ||
 	    (otg_active && (!chip->otg_switch || chip->usb_therm_hot ||
 			    chip->usb_therm_fault || chip->usb_therm_input_fault))) {
 		ret = smb5_sync_usb_source(chip);
-		if (ret)
+		if (ret) {
 			dev_warn_ratelimited(chip->dev, "USB source policy failed: %d\n",
 					     ret);
+		} else if (cutoff_pending) {
+			guard(mutex)(&chip->dash_icl.lock);
+			ret = smb5_set_usb_vbus_cutoff_locked(chip, true);
+			if (ret)
+				dev_warn_ratelimited(chip->dev, "USB VBUS cutoff failed: %d\n", ret);
+		}
 	}
 
 	if (changed) {
@@ -4635,6 +4693,12 @@ static int smb_probe(struct platform_device *pdev)
 
 	if (chip->match->monitor_input) {
 		if (chip->is_guacamole) {
+			chip->usb_vbus_cutoff = devm_gpiod_get_optional(chip->dev, "usb-vbus-cutoff",
+								      GPIOD_OUT_LOW);
+			if (IS_ERR(chip->usb_vbus_cutoff))
+				return dev_err_probe(chip->dev, PTR_ERR(chip->usb_vbus_cutoff),
+						     "Failed to get VBUS cutoff GPIO\n");
+
 			rc = regmap_clear_bits(chip->regmap,
 					       chip->base + USBIN_OPTIONS_1_CFG,
 					       HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT |
