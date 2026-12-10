@@ -3730,17 +3730,14 @@ static void smb5_usb_therm_work(struct work_struct *work)
 				smb5_sync_charge_enable_locked(chip);
 			} else if (!chip->usb_therm_hot) {
 				if (temp_mc >= SMB5_USB_CONN_DERATE_START_MC) {
-					unsigned int span =
-						min((unsigned int)(temp_mc - SMB5_USB_CONN_DERATE_START_MC),
-						    (unsigned int)(SMB5_USB_CONN_DERATE_END_MC -
-								   SMB5_USB_CONN_DERATE_START_MC));
+					unsigned int range = SMB5_USB_CONN_DERATE_END_MC -
+							     SMB5_USB_CONN_DERATE_START_MC;
+					unsigned int span = temp_mc - SMB5_USB_CONN_DERATE_START_MC;
+					unsigned int min_ua = SMB5_USB_CONN_DERATE_MIN_UA;
 					unsigned int max_ua = chip->max_fcc_ua;
-					unsigned int drop_ua =
-						max_ua > SMB5_USB_CONN_DERATE_MIN_UA ?
-						((max_ua - SMB5_USB_CONN_DERATE_MIN_UA) * span) /
-						(SMB5_USB_CONN_DERATE_END_MC -
-						 SMB5_USB_CONN_DERATE_START_MC) : 0;
+					unsigned int drop_ua = max(max_ua, min_ua) - min_ua;
 
+					drop_ua = div_u64((u64)drop_ua * min(span, range), range);
 					conn_fcc_ua = rounddown(max_ua - drop_ua,
 								(unsigned int)SMB5_FCC_STEP_UA);
 				} else if (temp_mc < SMB5_USB_CONN_DERATE_START_MC -
