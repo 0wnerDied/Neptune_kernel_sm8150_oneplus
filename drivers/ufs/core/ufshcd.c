@@ -9571,7 +9571,12 @@ static int ufshcd_device_init(struct ufs_hba *hba, bool init_dev_params)
 		}
 	}
 
-	return ufshcd_post_device_init(hba);
+	ret = ufshcd_post_device_init(hba);
+	/* Gear reinitialization during initial scan still has no device W-LUN. */
+	if (ret && init_dev_params && ufshcd_is_link_broken(hba))
+		ret = ufshcd_reset_and_restore(hba);
+
+	return ret;
 }
 
 /**
