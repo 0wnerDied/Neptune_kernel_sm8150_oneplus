@@ -5,8 +5,10 @@
 
 #include <linux/clk-provider.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/soc/qcom/qcom_aoss.h>
 
 #include <dt-bindings/clock/qcom,gpucc-sm8150.h>
 
@@ -219,14 +221,19 @@ static struct clk_branch gpu_cc_gx_gmu_clk = {
 	},
 };
 
-static struct gdsc gpu_cx_gdsc = {
-	.gdscr = 0x106c,
-	.gds_hw_ctrl = 0x1540,
-	.pd = {
-		.name = "gpu_cx_gdsc",
+struct sm8150_gpu_cx {
+	struct gdsc sc;
+	struct qmp *qmp;
+};
+
+static struct sm8150_gpu_cx gpu_cx_gdsc = {
+	.sc = {
+		.gdscr = 0x106c,
+		.gds_hw_ctrl = 0x1540,
+		.pd = { .name = "gpu_cx_gdsc" },
+		.pwrsts = PWRSTS_OFF_ON,
+		.flags = VOTABLE,
 	},
-	.pwrsts = PWRSTS_OFF_ON,
-	.flags = VOTABLE,
 };
 
 static struct gdsc gpu_gx_gdsc = {
@@ -262,7 +269,7 @@ static const struct qcom_reset_map gpu_cc_sm8150_resets[] = {
 };
 
 static struct gdsc *gpu_cc_sm8150_gdscs[] = {
-	[GPU_CX_GDSC] = &gpu_cx_gdsc,
+	[GPU_CX_GDSC] = &gpu_cx_gdsc.sc,
 	[GPU_GX_GDSC] = &gpu_gx_gdsc,
 };
 
@@ -291,20 +298,52 @@ static const struct of_device_id gpu_cc_sm8150_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, gpu_cc_sm8150_match_table);
 
+static int gpu_cc_sm8150_cx_enable(struct gdsc *sc)
+{
+	struct sm8150_gpu_cx *cx = container_of(sc, struct sm8150_gpu_cx, sc);
+
+	return qmp_send(cx->qmp, "{class: clock, res: gpu_noc_wa}");
+}
+
+static void gpu_cc_sm8150_put_qmp(void *data)
+{
+	struct sm8150_gpu_cx *cx = data;
+
+	qmp_put(cx->qmp);
+	cx->qmp = NULL;
+	cx->sc.enable_vote = NULL;
+}
+
 static int gpu_cc_sm8150_probe(struct platform_device *pdev)
 {
+	struct device *dev = &pdev->dev;
 	struct regmap *regmap;
+	struct qmp *qmp;
+	int ret;
+
+	if (of_property_present(dev->of_node, "qcom,qmp")) {
+		qmp = qmp_get(dev);
+		if (IS_ERR(qmp))
+			return dev_err_probe(dev, PTR_ERR(qmp), "failed to get AOSS QMP\n");
+
+		gpu_cx_gdsc.qmp = qmp;
+		gpu_cx_gdsc.sc.enable_vote = gpu_cc_sm8150_cx_enable;
+		gpu_cx_gdsc.sc.clk_dis_wait_val = 8;
+		ret = devm_add_action_or_reset(dev, gpu_cc_sm8150_put_qmp, &gpu_cx_gdsc);
+		if (ret)
+			return ret;
+	}
 
 	regmap = qcom_cc_map(pdev, &gpu_cc_sm8150_desc);
 	if (IS_ERR(regmap))
 		return PTR_ERR(regmap);
 
-	if (of_device_is_compatible(pdev->dev.of_node, "qcom,sc8180x-gpucc"))
+	if (of_device_is_compatible(dev->of_node, "qcom,sc8180x-gpucc"))
 		gpu_cc_gmu_clk_src.freq_tbl = ftbl_gpu_cc_gmu_clk_src_sc8180x;
 
 	clk_trion_pll_configure(&gpu_cc_pll1, regmap, &gpu_cc_pll1_config);
 
-	return qcom_cc_really_probe(&pdev->dev, &gpu_cc_sm8150_desc, regmap);
+	return qcom_cc_really_probe(dev, &gpu_cc_sm8150_desc, regmap);
 }
 
 static struct platform_driver gpu_cc_sm8150_driver = {

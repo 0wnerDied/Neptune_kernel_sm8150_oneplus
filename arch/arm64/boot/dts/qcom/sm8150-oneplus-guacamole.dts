@@ -1822,6 +1822,10 @@
 	status = "okay";
 };
 
+&gpucc {
+	qcom,qmp = <&aoss_qmp>;
+};
+
 &gpu_opp_table {
 	compatible = "qcom,sm8150-adreno-opp-table", "operating-points-v2";
 

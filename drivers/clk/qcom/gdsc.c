@@ -137,11 +137,14 @@ static int gdsc_update_collapse_bit(struct gdsc *sc, bool val)
 		mask = SW_COLLAPSE_MASK;
 	}
 
-	ret = regmap_update_bits(sc->regmap, reg, mask, val ? mask : 0);
-	if (ret)
-		return ret;
+	if (!val && sc->enable_vote) {
+		ret = regmap_test_bits(sc->regmap, reg, mask);
+		if (ret <= 0)
+			return ret;
+		return sc->enable_vote(sc);
+	}
 
-	return 0;
+	return regmap_update_bits(sc->regmap, reg, mask, val ? mask : 0);
 }
 
 static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
@@ -162,6 +165,11 @@ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
 	}
 
 	ret = gdsc_update_collapse_bit(sc, status == GDSC_OFF);
+	if (ret) {
+		if (status == GDSC_ON)
+			icc_set_bw(sc->icc_path, 0, 0);
+		goto err_disable_supply;
+	}
 
 	/* If disabling votable gdscs, don't poll on status */
 	if ((sc->flags & VOTABLE) && status == GDSC_OFF && !wait) {
