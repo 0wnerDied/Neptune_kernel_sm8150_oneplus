@@ -56,6 +56,10 @@ properties:
   power-domains:
     maxItems: 1
 
+  qcom,qmp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: AOSS endpoint for the SM8150 GPU CX power-on sequence.
+
   vdd-gfx-supply:
     description: Regulator supply for the VDD_GFX pads
 
