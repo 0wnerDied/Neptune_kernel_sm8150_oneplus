@@ -1944,17 +1944,19 @@ static int wcd934x_set_interpolator_rate(struct snd_soc_dai *dai,
 	return ret;
 }
 
-static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai,
-				      u8 rate_val, u32 rate)
+static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai, u8 rate_val)
 {
 	struct snd_soc_component *comp = dai->component;
 	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
 	u8 shift = 0, shift_val = 0, tx_mux_sel;
 	struct wcd934x_slim_ch *ch;
 	int tx_port, tx_port_reg;
-	int decimator = -1;
 
 	list_for_each_entry(ch, &wcd->dai[dai->id].slim_ch_list, list) {
+		unsigned int val;
+		int decimator = -1;
+		int ret;
+
 		tx_port = ch->port;
 		/* Find the SB TX MUX input - which decimator is connected */
 		switch (tx_port) {
@@ -1989,10 +1991,11 @@ static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai,
 			return -EINVAL;
 		}
 
-		tx_mux_sel = snd_soc_component_read(comp, tx_port_reg) &
-						      (shift_val << shift);
+		ret = regmap_read(wcd->regmap, tx_port_reg, &val);
+		if (ret)
+			return ret;
 
-		tx_mux_sel = tx_mux_sel >> shift;
+		tx_mux_sel = (val >> shift) & shift_val;
 		switch (tx_port) {
 		case 0 ... 8:
 			if ((tx_mux_sel == 0x2) || (tx_mux_sel == 0x3))
@@ -2016,10 +2019,15 @@ static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai,
 			return -EINVAL;
 		}
 
-		snd_soc_component_update_bits(comp,
-				      WCD934X_CDC_TX_PATH_CTL(decimator),
-				      WCD934X_CDC_TX_PATH_CTL_PCM_RATE_MASK,
-				      rate_val);
+		if (decimator < 0)
+			continue;
+
+		ret = regmap_update_bits(wcd->regmap,
+					 WCD934X_CDC_TX_PATH_CTL(decimator),
+					 WCD934X_CDC_TX_PATH_CTL_PCM_RATE_MASK,
+					 rate_val);
+		if (ret)
+			return ret;
 	}
 
 	return 0;
@@ -2198,8 +2206,7 @@ static int wcd934x_hw_params(struct snd_pcm_substream *substream,
 		}
 
 		if (dai->id != AIF4_MAD_TX) {
-			ret = wcd934x_set_decimator_rate(dai, tx_fs_rate,
-							params_rate(params));
+			ret = wcd934x_set_decimator_rate(dai, tx_fs_rate);
 			if (ret) {
 				dev_err(wcd->dev, "Cannot set TX Decimator rate\n");
 				return ret;
@@ -6453,6 +6460,9 @@ static const struct snd_soc_dapm_route wcd934x_audio_map[] = {
 	WCD934X_SLIM_TX_AIF_PATH(6),
 	WCD934X_SLIM_TX_AIF_PATH(7),
 	WCD934X_SLIM_TX_AIF_PATH(8),
+	WCD934X_SLIM_TX_AIF_PATH(9),
+	WCD934X_SLIM_TX_AIF_PATH(10),
+	WCD934X_SLIM_TX_AIF_PATH(11),
 	WCD934X_SLIM_TX_AIF_PATH(13),
 
 	{"MAD Core", NULL, "TX MCLK"},
@@ -6524,6 +6534,17 @@ static const struct snd_soc_dapm_route wcd934x_audio_map[] = {
 	{"CDC_IF TX6 MUX", "DEC6", "ADC MUX6"},
 	{"CDC_IF TX7 MUX", "DEC7", "ADC MUX7"},
 	{"CDC_IF TX8 MUX", "DEC8", "ADC MUX8"},
+	{"CDC_IF TX9 MUX", "DEC7", "ADC MUX7"},
+	{"CDC_IF TX10 MUX", "DEC6", "ADC MUX6"},
+	{"CDC_IF TX11 MUX", "DEC_0_5", "CDC_IF TX11 INP1 MUX"},
+	{"CDC_IF TX11 MUX", "DEC_9_12", "CDC_IF TX11 INP1 MUX"},
+	{"CDC_IF TX11 INP1 MUX", "DEC0", "ADC MUX0"},
+	{"CDC_IF TX11 INP1 MUX", "DEC1", "ADC MUX1"},
+	{"CDC_IF TX11 INP1 MUX", "DEC2", "ADC MUX2"},
+	{"CDC_IF TX11 INP1 MUX", "DEC3", "ADC MUX3"},
+	{"CDC_IF TX11 INP1 MUX", "DEC4", "ADC MUX4"},
+	{"CDC_IF TX11 INP1 MUX", "DEC5", "ADC MUX5"},
+	{"CDC_IF TX11 INP1 MUX", "RX_MIX_TX5", "RX MIX TX5 MUX"},
 
 	{"AMIC4_5 SEL", "AMIC4", "AMIC4"},
 	{"AMIC4_5 SEL", "AMIC5", "AMIC5"},
