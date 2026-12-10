@@ -1872,7 +1872,7 @@
 };
 
 &gpu {
-	interconnects = <&gem_noc MASTER_GRAPHICS_3D &mc_virt SLAVE_EBI_CH0>;
+	interconnects = <&gem_noc MASTER_GRAPHICS_3D QCOM_ICC_TAG_ALWAYS
 			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
 			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
 			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
