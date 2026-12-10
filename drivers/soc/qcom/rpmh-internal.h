@@ -34,8 +34,8 @@ struct rsc_drv;
  *             an ACTIVE_ONLY transfer).
  *             Start: grab drv->lock, set req, set tcs_in_use, drop drv->lock,
  *                    trigger
- *             End: get irq, access req,
- *                  grab drv->lock, clear tcs_in_use, drop drv->lock
+ *             End: get irq, access req, grab drv->lock, clear req and
+ *                  tcs_in_use, drop drv->lock, notify the client
  * @slots:     Indicates which of @cmd_addr are occupied; only used for
  *             SLEEP / WAKE TCSs.  Things are tightly packed in the
  *             case that (ncpt < MAX_CMDS_PER_TCS).  That is if ncpt = 2 and
