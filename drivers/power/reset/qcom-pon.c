@@ -134,11 +134,6 @@ static int qcom_pon_probe(struct platform_device *pdev)
 		}
 	}
 
-	platform_set_drvdata(pdev, pon);
-	error = devm_of_platform_populate(&pdev->dev);
-	if (error)
-		return error;
-
 	if (of_device_is_compatible(pdev->dev.of_node, "qcom,pm8998-pon") &&
 	    of_property_read_bool(pdev->dev.of_node, "qcom,system-reset")) {
 		mutex_init(&pon->ps_hold_lock);
@@ -147,12 +142,9 @@ static int qcom_pon_probe(struct platform_device *pdev)
 		pon->reboot_nb.notifier_call = qcom_pon_reboot_notify;
 		error = devm_register_reboot_notifier(&pdev->dev,
 						      &pon->reboot_nb);
-		if (error) {
-			dev_warn(&pdev->dev,
-				 "failed to register PON reboot notifier: %d\n",
-				 error);
-			return 0;
-		}
+		if (error)
+			return dev_err_probe(&pdev->dev, error,
+					     "failed to register PON reboot notifier\n");
 
 		error = qcom_pon_set_ps_hold_type(pon,
 						  PON_POWER_OFF_WARM_RESET);
@@ -162,7 +154,8 @@ static int qcom_pon_probe(struct platform_device *pdev)
 				 error);
 	}
 
-	return 0;
+	platform_set_drvdata(pdev, pon);
+	return devm_of_platform_populate(&pdev->dev);
 }
 
 static const struct of_device_id qcom_pon_id_table[] = {
