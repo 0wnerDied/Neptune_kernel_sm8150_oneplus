@@ -17,6 +17,8 @@
 
 	aliases {
 		display0 = &framebuffer0;
+		hsuart0 = &uart13;
+		serial0 = &uart2;
 	};
 
 	chosen {
@@ -66,3 +68,19 @@
 
 &qseecom_mem {
 	compatible = "shared-dma-pool";
+	pinctrl-0 = <&stm6620_ship_mode_default>;
+
+	debug_uart_active: debug-uart-active-state {
+		pins = "gpio85", "gpio86";
+		function = "qup12";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&uart2 {
+	pinctrl-0 = <&debug_uart_active>;
+	pinctrl-1 = <&debug_uart_idle>;
+	pinctrl-2 = <&debug_uart_idle>;
+	pinctrl-names = "default", "sleep", "init";
+	status = "okay";

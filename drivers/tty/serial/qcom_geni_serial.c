@@ -2145,6 +2145,10 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 		return -EINVAL;
 
 	if (data->console) {
+		if (of_machine_is_compatible("oneplus,guacamole") &&
+		    !console_set_on_cmdline)
+			return -ENODEV;
+
 		drv = &qcom_geni_console_driver;
 		line = of_alias_get_id(pdev->dev.of_node, "serial");
 	} else {
