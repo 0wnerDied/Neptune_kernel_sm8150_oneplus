@@ -27,8 +27,9 @@
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
-#include <linux/panic_notifier.h>
+#include <linux/panic.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/reset-controller.h>
 #include <linux/remoteproc.h>
 #include <linux/sizes.h>
@@ -63,7 +64,7 @@ struct qcom_scm {
 
 	u64 dload_mode_addr;
 	void __iomem *minidump_sram;
-	struct notifier_block panic_nb;
+	struct notifier_block restart_nb;
 	bool sdi_supported;
 
 	struct qcom_tzmem_pool *mempool;
@@ -595,12 +596,12 @@ static void qcom_scm_set_download_mode(struct qcom_scm *scm, u32 dload_mode)
 		writel_relaxed(minidump_dest, scm->minidump_sram);
 }
 
-static int qcom_scm_panic_handler(struct notifier_block *nb,
+static int qcom_scm_panic_restart(struct notifier_block *nb,
 				  unsigned long event, void *ptr)
 {
-	struct qcom_scm *scm = smp_load_acquire(&__scm);
+	struct qcom_scm *scm = container_of(nb, struct qcom_scm, restart_nb);
 
-	if (download_mode || !scm)
+	if (!panic_in_progress() || READ_ONCE(download_mode))
 		return NOTIFY_DONE;
 
 	if (scm->dload_mode_addr) {
@@ -3424,8 +3425,10 @@ static int qcom_scm_probe(struct platform_device *pdev)
 	if (of_property_read_bool(pdev->dev.of_node, "qcom,sdi-enabled") || !download_mode)
 		qcom_scm_disable_sdi();
 
-	scm->panic_nb.notifier_call = qcom_scm_panic_handler;
-	atomic_notifier_chain_register(&panic_notifier_list, &scm->panic_nb);
+	/* Clear the panic cookie after the kmsg dump and before PSCI reset. */
+	scm->restart_nb.notifier_call = qcom_scm_panic_restart;
+	scm->restart_nb.priority = SYS_OFF_PRIO_HIGH;
+	register_restart_handler(&scm->restart_nb);
 
 	/*
 	 * Initialize the QSEECOM interface.
