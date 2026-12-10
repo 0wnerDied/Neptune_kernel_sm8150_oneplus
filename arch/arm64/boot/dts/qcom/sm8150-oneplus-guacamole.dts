@@ -211,6 +211,8 @@
 		qseecom {
 			compatible = "qcom,sm8150-qseecom";
 			memory-region = <&qseecom_mem>;
+			qcom,appsbl-qseecom-support;
+			qcom,commonlib64-loaded-by-uefi;
 		};
 	};
 
