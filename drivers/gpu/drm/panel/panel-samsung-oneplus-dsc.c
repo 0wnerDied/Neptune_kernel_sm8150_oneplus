@@ -89,6 +89,7 @@ struct samsung_oneplus_dsc;
 struct samsung_oneplus_sensor_chan {
 	struct proc_dir_entry *dir;
 	struct input_dev *input;
+	struct samsung_oneplus_dsc *screen_panel;
 	bool report_enabled;
 };
 
@@ -166,6 +167,7 @@ struct samsung_oneplus_dsc {
 	struct samsung_oneplus_sensor_chan fps_sensor;
 	struct samsung_oneplus_sensor_chan bl_sensor;
 	struct samsung_oneplus_sensor_chan screen_sensor;
+	enum samsung_oneplus_screen_event screen_state;
 	enum samsung_oneplus_hbm_state hbm_state;
 	enum samsung_oneplus_oscillator oscillator;
 	enum samsung_oneplus_seed_mode selected_seed;
@@ -324,13 +326,22 @@ static void samsung_oneplus_publish_power_state(struct samsung_oneplus_dsc *ctx,
 		[MSM_DPU_PANEL_DOZE_LP2] = SAMSUNG_ONEPLUS_SCREEN_AOD,
 	};
 	enum msm_dpu_panel_power_state prev;
+	enum samsung_oneplus_screen_event event = screen_event[state];
 
-	if (READ_ONCE(ctx->power_state) != state)
-		WRITE_ONCE(ctx->legacy_power, legacy_power[state]);
-	WRITE_ONCE(ctx->power_state, state);
-	prev = atomic_xchg(&samsung_oneplus_power_state, state);
-	if (screen_event[prev] != screen_event[state])
-		samsung_oneplus_sensor_report(&ctx->screen_sensor, screen_event[state]);
+	scoped_guard(mutex, &ctx->io_lock) {
+		if (READ_ONCE(ctx->power_state) != state)
+			WRITE_ONCE(ctx->legacy_power, legacy_power[state]);
+		WRITE_ONCE(ctx->power_state, state);
+		prev = atomic_xchg(&samsung_oneplus_power_state, state);
+		if (!ctx->prepared &&
+		    (!msm_dsi_has_boot_link(ctx->dsi->host) ||
+		     ctx->supply_votes != BIT(ARRAY_SIZE(samsung_oneplus_dsc_supplies)) - 1))
+			event = SAMSUNG_ONEPLUS_SCREEN_OFF;
+		if (ctx->screen_state != event) {
+			ctx->screen_state = event;
+			samsung_oneplus_sensor_report(&ctx->screen_sensor, event);
+		}
+	}
 	if (prev != state)
 		blocking_notifier_call_chain(&samsung_oneplus_panel_notifier, state, NULL);
 	samsung_oneplus_queue_esd(ctx);
@@ -3005,6 +3016,7 @@ static void samsung_oneplus_dsc_adopt_boot_supplies(struct samsung_oneplus_dsc *
 			return;
 		}
 	}
+	ctx->screen_state = SAMSUNG_ONEPLUS_SCREEN_ON;
 }
 
 static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
@@ -3384,6 +3396,22 @@ static ssize_t samsung_oneplus_sensor_enable_read(struct file *file,
 	return simple_read_from_buffer(user_buf, count, ppos, page, len);
 }
 
+static void samsung_oneplus_sensor_set_enabled(struct samsung_oneplus_sensor_chan *chan,
+					       bool enable)
+{
+	struct samsung_oneplus_dsc *ctx = chan->screen_panel;
+
+	if (!ctx) {
+		WRITE_ONCE(chan->report_enabled, enable);
+		return;
+	}
+
+	guard(mutex)(&ctx->io_lock);
+	WRITE_ONCE(chan->report_enabled, enable);
+	if (enable)
+		samsung_oneplus_sensor_report(chan, ctx->screen_state);
+}
+
 static ssize_t samsung_oneplus_sensor_enable_write(struct file *file,
 						   const char __user *buffer,
 						   size_t count, loff_t *ppos)
@@ -3397,10 +3425,8 @@ static ssize_t samsung_oneplus_sensor_enable_write(struct file *file,
 	if (copy_from_user(buf, buffer, len))
 		return -EFAULT;
 
-	if (buf[0] == '0')
-		WRITE_ONCE(chan->report_enabled, false);
-	else if (buf[0] == '1')
-		WRITE_ONCE(chan->report_enabled, true);
+	if (buf[0] == '0' || buf[0] == '1')
+		samsung_oneplus_sensor_set_enabled(chan, buf[0] == '1');
 
 	return count;
 }
@@ -3709,6 +3735,8 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, ret,
 				     "Failed to register screen state input\n");
 
+	ctx->screen_sensor.screen_panel = ctx;
+	samsung_oneplus_dsc_adopt_boot_supplies(ctx);
 	samsung_oneplus_init_sensor_proc(ctx);
 	ret = devm_add_action_or_reset(dev, samsung_oneplus_remove_sensor_proc, ctx);
 	if (ret)
@@ -3719,7 +3747,6 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return ret;
 
-	samsung_oneplus_dsc_adopt_boot_supplies(ctx);
 	WRITE_ONCE(ctx->esd_ready, true);
 	samsung_oneplus_queue_esd(ctx);
 	return 0;
