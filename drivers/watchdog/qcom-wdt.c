@@ -68,7 +68,13 @@ struct qcom_wdt *to_qcom_wdt(struct watchdog_device *wdd)
 static irqreturn_t qcom_wdt_isr(int irq, void *arg)
 {
 	struct watchdog_device *wdd = arg;
+	struct qcom_wdt *wdt = to_qcom_wdt(wdd);
 
+	/*
+	 * Pet the watchdog before notifying pretimeout so panic() has a full
+	 * timeout window to flush pstore and complete panic_timeout reboot.
+	 */
+	writel(1, wdt_addr(wdt, WDT_RST));
 	watchdog_notify_pretimeout(wdd);
 
 	return IRQ_HANDLED;
@@ -142,13 +148,6 @@ static int qcom_wdt_restart(struct watchdog_device *wdd, unsigned long action,
 
 	mdelay(150);
 	return 0;
-}
-
-static int qcom_wdt_is_running(struct watchdog_device *wdd)
-{
-	struct qcom_wdt *wdt = to_qcom_wdt(wdd);
-
-	return (readl(wdt_addr(wdt, WDT_EN)) & QCOM_WDT_ENABLE);
 }
 
 static const struct watchdog_ops qcom_wdt_ops = {
@@ -311,13 +310,16 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 		if (irq < 0 && irq != -ENXIO)
 			return irq;
 		if (irq > 0) {
+			u32 pretimeout = 1;
+
 			ret = devm_request_irq(dev, irq, qcom_wdt_isr, 0,
 					       "wdt_bark", &wdt->wdd);
 			if (ret)
 				return ret;
 
+			of_property_read_u32(np, "pretimeout-sec", &pretimeout);
 			wdt->wdd.info = &qcom_wdt_pt_info;
-			wdt->wdd.pretimeout = 1;
+			wdt->wdd.pretimeout = pretimeout;
 		}
 	}
 
@@ -338,17 +340,16 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	 */
 	wdt->wdd.timeout = min(wdt->wdd.max_timeout, 30U);
 	watchdog_init_timeout(&wdt->wdd, 0, dev);
+	if (wdt->wdd.pretimeout >= wdt->wdd.timeout)
+		wdt->wdd.pretimeout = max(1U, wdt->wdd.timeout / 2);
 
 	/*
-	 * If WDT is already running, call WDT start which
-	 * will stop the WDT, set timeouts as bootloader
-	 * might use different ones and set running bit
-	 * to inform the WDT subsystem to ping the WDT
+	 * Start APSS WDT unconditionally so the in-kernel watchdog worker
+	 * maintains keepalive even when ABL leaves WDT disabled and
+	 * userspace does not run a watchdog daemon.
 	 */
-	if (qcom_wdt_is_running(&wdt->wdd)) {
-		qcom_wdt_start(&wdt->wdd);
-		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
-	}
+	qcom_wdt_start(&wdt->wdd);
+	set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 
 	ret = devm_watchdog_register_device(dev, &wdt->wdd);
 	if (ret)
@@ -362,7 +363,7 @@ static int __maybe_unused qcom_wdt_suspend(struct device *dev)
 {
 	struct qcom_wdt *wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&wdt->wdd))
+	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		qcom_wdt_stop(&wdt->wdd);
 
 	return 0;
@@ -372,7 +373,7 @@ static int __maybe_unused qcom_wdt_resume(struct device *dev)
 {
 	struct qcom_wdt *wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&wdt->wdd))
+	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		qcom_wdt_start(&wdt->wdd);
 
 	return 0;
@@ -401,7 +402,17 @@ static struct platform_driver qcom_watchdog_driver = {
 		.pm		= &qcom_wdt_pm_ops,
 	},
 };
-module_platform_driver(qcom_watchdog_driver);
+static int __init qcom_wdt_init(void)
+{
+	return platform_driver_register(&qcom_watchdog_driver);
+}
+subsys_initcall(qcom_wdt_init);
+
+static void __exit qcom_wdt_exit(void)
+{
+	platform_driver_unregister(&qcom_watchdog_driver);
+}
+module_exit(qcom_wdt_exit);
 
 MODULE_DESCRIPTION("QCOM KPSS Watchdog Driver");
 MODULE_LICENSE("GPL v2");
