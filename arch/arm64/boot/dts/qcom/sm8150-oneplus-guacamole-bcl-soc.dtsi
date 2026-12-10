@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include <dt-bindings/thermal/thermal.h>
+
+/ {
+	thermal-zones {
+		pm8150b-ibat-lvl0 {
+			thermal-sensors = <&pm8150b_bcl 0>;
+
+			trips {
+				trip0 {
+					temperature = <4500>;
+					hysteresis = <200>;
+					type = "passive";
+				};
+			};
+		};
+
+		pm8150b-ibat-lvl1 {
+			thermal-sensors = <&pm8150b_bcl 1>;
+
+			trips {
+				trip0 {
+					temperature = <5000>;
+					hysteresis = <200>;
+					type = "passive";
+				};
+			};
+		};
+
+		pm8150b-vbat-lvl0 {
+			thermal-sensors = <&pm8150b_bcl 2>;
+
+			trips {
+				trip0 {
+					temperature = <3000>;
+					hysteresis = <200>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+		};
+
+		pm8150b-vbat-lvl1 {
+			thermal-sensors = <&pm8150b_bcl 3>;
+
+			trips {
+				trip0 {
+					temperature = <2800>;
+					hysteresis = <200>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+		};
+
+		pm8150b-vbat-lvl2 {
+			thermal-sensors = <&pm8150b_bcl 4>;
+
+			trips {
+				trip0 {
+					temperature = <2600>;
+					hysteresis = <200>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+		};
+
+		pm8150l-vph-lvl0 {
+			thermal-sensors = <&pm8150l_bcl 2>;
+
+			trips {
+				trip0 {
+					temperature = <3000>;
+					hysteresis = <200>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+		};
+
+		pm8150l-vph-lvl1 {
+			thermal-sensors = <&pm8150l_bcl 3>;
+
+			trips {
+				trip0 {
+					temperature = <2750>;
+					hysteresis = <200>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+		};
+
+		pm8150l-vph-lvl2 {
+			thermal-sensors = <&pm8150l_bcl 4>;
+
+			trips {
+				trip0 {
+					temperature = <2500>;
+					hysteresis = <200>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+		};
+
+		soc {
+			thermal-sensors = <&bcl_soc 0>;
+		};
+
+		batt-soc-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&bcl_soc 1>;
+
+			trips {
+				bcl_soc_5: soc-trip {
+					temperature = <95>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+
+				bcl_soc_15: soc-trip2 {
+					temperature = <85>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+
+				bcl_soc_30: soc-trip3 {
+					temperature = <70>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map-big-critical {
+					trip = <&bcl_soc_5>;
+					cooling-device = <&cpu4 THERMAL_MAX_LIMIT
+							 THERMAL_MAX_LIMIT>;
+				};
+
+				map-big-prime {
+					trip = <&bcl_soc_15>;
+					cooling-device = <&cpu4 6 6>,
+							 <&cpu7 THERMAL_MAX_LIMIT
+							 THERMAL_MAX_LIMIT>;
+				};
+
+				map-prime-soc30 {
+					trip = <&bcl_soc_30>;
+					cooling-device = <&cpu7 4 4>;
+				};
+			};
+		};
+	};
+};
+
+&spmi_bus {
+	pmic@2 {
+		bcl_soc: bcl-soc {
+			compatible = "qcom,msm-bcl-soc";
+			#thermal-sensor-cells = <1>;
+			power-supplies = <&guacamole_charger>;
+			qcom,usb-trip = <&bcl_soc_15>;
+		};
+	};
+};
