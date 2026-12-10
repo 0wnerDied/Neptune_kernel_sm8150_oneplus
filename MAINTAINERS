@@ -20424,6 +20424,7 @@ M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
 F:	Documentation/devicetree/bindings/misc/oneplus,guacamole-alert-slider.yaml
 F:	drivers/misc/oneplus-alert-slider.c
+F:	include/linux/leds-aw8697.h
 
 ONEPLUS BOOT MODE
 M:	0wnerDied <l7z@0b1t.tech>

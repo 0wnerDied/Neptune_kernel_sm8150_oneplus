@@ -50,6 +50,7 @@
 		slider-gpios = <&tlmm 125 GPIO_ACTIVE_LOW>,
 			       <&tlmm 134 GPIO_ACTIVE_LOW>,
 			       <&tlmm 27 GPIO_ACTIVE_LOW>;
+		oneplus,haptics = <&aw8697>;
 		pinctrl-0 = <&alert_slider_state>;
 		pinctrl-names = "default";
 		wakeup-source;
@@ -1094,7 +1095,7 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
-		vibrator@5a {
+		aw8697: vibrator@5a {
 			compatible = "oneplus,guacamole-aw8697";
 			reg = <0x5a>;
 			pinctrl-names = "default";
