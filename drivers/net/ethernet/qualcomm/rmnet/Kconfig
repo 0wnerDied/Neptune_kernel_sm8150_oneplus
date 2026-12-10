@@ -22,3 +22,11 @@ config RMNET_DFC
 	  modems. Use the configured bearer to select transmit queues and
 	  apply the modem's byte grants. The RMNET rtnetlink interface receives
 	  flow and bearer mappings from the modem management daemon.
+
+config RMNET_PERF_COMPAT
+	bool "Guacamole RMNET performance mode compatibility"
+	depends on RMNET=y && OF && SYSFS
+	help
+	  Let the OnePlus 7 Pro modem daemon control UDP forwarding GRO on
+	  RMNET links backed by its internal IPA. The legacy parameter sets
+	  the policy for the native per-link ethtool feature.

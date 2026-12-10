@@ -7,12 +7,112 @@
 #include <linux/etherdevice.h>
 #include <linux/ethtool.h>
 #include <linux/if_arp.h>
+#include <linux/moduleparam.h>
+#include <linux/of.h>
+#include <net/netdev_lock.h>
 #include <net/pkt_sched.h>
+#include <net/rtnetlink.h>
 #include "rmnet_config.h"
 #include "rmnet_handlers.h"
 #include "rmnet_private.h"
 #include "rmnet_map.h"
 #include "rmnet_vnd.h"
+
+#if IS_ENABLED(CONFIG_RMNET_PERF_COMPAT)
+enum rmnet_perf_mode {
+	RMNET_PERF_TCP,
+	RMNET_PERF_UDP,
+	RMNET_PERF_ALL,
+	RMNET_PERF_NONE,
+};
+
+static const char *const rmnet_perf_modes[] = {
+	[RMNET_PERF_TCP] = "tcp",
+	[RMNET_PERF_UDP] = "udp",
+	[RMNET_PERF_ALL] = "all",
+	[RMNET_PERF_NONE] = "non",
+};
+
+static enum rmnet_perf_mode rmnet_perf_mode = RMNET_PERF_ALL;
+
+static bool rmnet_vnd_ipa_perf(const struct net_device *dev)
+{
+	const struct rmnet_priv *priv = netdev_priv(dev);
+	struct device *parent = priv->real_dev->dev.parent;
+
+	return of_machine_is_compatible("oneplus,guacamole") &&
+	       of_device_is_compatible(dev_of_node(parent), "qcom,sm8150-ipa");
+}
+
+static netdev_features_t
+rmnet_vnd_fix_features(struct net_device *dev, netdev_features_t features)
+{
+	enum rmnet_perf_mode mode = READ_ONCE(rmnet_perf_mode);
+
+	if ((mode == RMNET_PERF_TCP || mode == RMNET_PERF_NONE) &&
+	    rmnet_vnd_ipa_perf(dev))
+		features &= ~NETIF_F_GRO_UDP_FWD;
+
+	return features;
+}
+
+static void rmnet_perf_update(struct work_struct *work)
+{
+	struct net_device *dev;
+	struct net *net;
+
+	down_read(&net_rwsem);
+	rtnl_lock();
+	for_each_net(net) {
+		__rtnl_net_lock(net);
+		for_each_netdev(net, dev) {
+			if (dev->rtnl_link_ops != &rmnet_link_ops ||
+			    !rmnet_vnd_ipa_perf(dev))
+				continue;
+
+			netdev_lock_ops(dev);
+			netdev_update_features(dev);
+			netdev_unlock_ops(dev);
+		}
+		__rtnl_net_unlock(net);
+	}
+	rtnl_unlock();
+	up_read(&net_rwsem);
+}
+
+static DECLARE_WORK(rmnet_perf_work, rmnet_perf_update);
+
+static int rmnet_perf_set_mode(const char *val, const struct kernel_param *kp)
+{
+	int mode;
+
+	mode = sysfs_match_string(rmnet_perf_modes, val);
+	if (mode < 0)
+		return mode;
+
+	WRITE_ONCE(rmnet_perf_mode, mode);
+	/* Take RTNL outside the parameter lock once userspace can write it. */
+	if (READ_ONCE(system_state) >= SYSTEM_RUNNING)
+		schedule_work(&rmnet_perf_work);
+
+	return 0;
+}
+
+static int rmnet_perf_get_mode(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%s\n",
+			  rmnet_perf_modes[READ_ONCE(rmnet_perf_mode)]);
+}
+
+static const struct kernel_param_ops rmnet_perf_mode_ops = {
+	.set = rmnet_perf_set_mode,
+	.get = rmnet_perf_get_mode,
+};
+
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "rmnet_perf."
+module_param_cb(rmnet_perf_opt_mode, &rmnet_perf_mode_ops, NULL, 0644);
+#endif
 
 /* RX/TX Fixup */
 
@@ -183,6 +283,9 @@ static const struct net_device_ops rmnet_vnd_ops = {
 	.ndo_del_slave  = rmnet_del_bridge,
 	.ndo_init       = rmnet_vnd_init,
 	.ndo_uninit     = rmnet_vnd_uninit,
+#if IS_ENABLED(CONFIG_RMNET_PERF_COMPAT)
+	.ndo_fix_features = rmnet_vnd_fix_features,
+#endif
 	.ndo_get_stats64 = rmnet_get_stats64,
 };
 
@@ -335,6 +438,11 @@ int rmnet_vnd_newlink(u8 id, struct net_device *rmnet_dev,
 	rmnet_dev->hw_features |= NETIF_F_SG;
 
 	priv->real_dev = real_dev;
+
+#if IS_ENABLED(CONFIG_RMNET_PERF_COMPAT)
+	if (rmnet_vnd_ipa_perf(rmnet_dev))
+		rmnet_dev->features |= NETIF_F_GRO_UDP_FWD;
+#endif
 
 	headroom = rmnet_vnd_headroom(port);
 
