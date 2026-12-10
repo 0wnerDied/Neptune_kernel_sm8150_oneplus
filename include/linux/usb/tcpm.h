@@ -60,6 +60,7 @@ enum tcpm_transmit_type {
  * struct tcpc_dev - Port configuration and callback functions
  * @fwnode:	Pointer to port fwnode
  * @android_dual_role:	Expose the legacy Android class for this port.
+ * @internal_psy:	The charger reports this port to userspace.
  * @get_vbus:	Called to read current VBUS state
  * @get_current_limit:
  *		Optional; called by the tcpm core when configured as a snk
@@ -136,6 +137,7 @@ enum tcpm_transmit_type {
 struct tcpc_dev {
 	struct fwnode_handle *fwnode;
 	bool android_dual_role;
+	bool internal_psy;
 
 	int (*init)(struct tcpc_dev *dev);
 	int (*get_vbus)(struct tcpc_dev *dev);
