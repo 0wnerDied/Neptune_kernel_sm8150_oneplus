@@ -47,7 +47,7 @@ verify_arm64_image_guard() {
 
   if [ ! -f "$hdr_tmp" ] || [ "$(wc -c < "$hdr_tmp")" -ne 64 ]; then
     rm -f "$hdr_tmp"
-    abort "Failed to read ARM64 kernel header from Image.gz. Aborting..."
+    abort "Failed to read ARM64 kernel header from Image/Image.gz. Aborting..."
   fi
 
   magic=$(read_hex_bytes "$hdr_tmp" 56 4)
@@ -96,6 +96,25 @@ verify_boot_header_v2() {
   fi
 }
 
+prepare_raw_boot_template() {
+  local template="$1" bytes page_size
+
+  bytes=$(read_hex_bytes "$bootimg" 36 4)
+  set -- $bytes
+  [ "$#" -eq 4 ] || abort "Unable to read boot image page size. Aborting..."
+  page_size=$((0x${4}${3}${2}${1}))
+  if [ "$page_size" -lt 2048 ] || [ "$page_size" -gt 65536 ] ||
+     [ $((page_size & (page_size - 1))) -ne 0 ]; then
+    abort "Invalid boot image page size. Aborting..."
+  fi
+
+  # MagiskBoot inherits the kernel compression detected in its template.
+  cp -f "$bootimg" "$template" &&
+    dd if=/dev/zero of="$template" bs=1 seek="$page_size" count=8 \
+       conv=notrunc 2>/dev/null ||
+    abort "Unable to prepare raw kernel repack template. Aborting..."
+}
+
 patch_userdebug_sepolicy_cil() {
   local cil="$1"
   local rule
@@ -119,8 +138,8 @@ patch_userdebug_sepolicy_cil() {
 }
 
 ## Pre-flash payload validation
-[ -f "$home/Image.gz" ] || abort "Missing Image.gz in package. Aborting..."
-[ ! -e "$home/Image.gz-dtb" ] || abort "Refusing concatenated Image.gz-dtb. Aborting..."
+[ -f "$home/Image" ] || [ -f "$home/Image.gz" ] || abort "Missing Image or Image.gz in package. Aborting..."
+[ ! -e "$home/Image-dtb" ] && [ ! -e "$home/Image.gz-dtb" ] || abort "Refusing concatenated Image-dtb/Image.gz-dtb. Aborting..."
 [ -f "$home/dtb" ] || abort "Missing standalone dtb in package. Aborting..."
 [ -f "$home/dtbo.img" ] || abort "Missing identity dtbo.img in package. Aborting..."
 
@@ -136,8 +155,13 @@ verify_arm64_image_guard
 ## AnyKernel install
 dump_boot;
 verify_boot_header_v2
+boot_template="$bootimg"
+if [ -f "$home/Image" ]; then
+  boot_template="$split_img/boot-repack-template.img"
+  prepare_raw_boot_template "$boot_template"
+fi
 
-# Enforce Boot Header v2 separate Image.gz + standalone dtb
+# Enforce Boot Header v2 separate Image + standalone dtb
 rm -f "$split_img/kernel_dtb"
 cp -f "$home/dtb" "$split_img/dtb"
 
@@ -166,7 +190,7 @@ if [ -s "$ramdisk/debug_ramdisk/userdebug_plat_sepolicy.cil" ]; then
 fi
 
 # Install Boot Header v2 boot.img and companion 58-entry identity dtbo.img
-write_boot;
+write_boot "$boot_template";
 
 if [ ! -f "$home/dtbo_flashed" ]; then
   abort "Companion identity dtbo.img was not flashed. Aborting..."

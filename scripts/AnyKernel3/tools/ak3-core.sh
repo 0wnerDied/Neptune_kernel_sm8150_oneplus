@@ -235,9 +235,10 @@ repack_ramdisk() {
   fi;
 }
 
-# flash_boot (build, sign and write image only)
-flash_boot() {
+# repack_boot [magiskboot template] (build and sign image only)
+repack_boot() {
   local varlist i kernel ramdisk fdt cmdline comp part0 part1 nocompflag signfail pk8 cert avbtype;
+  local template="${1:-$bootimg}";
 
   cd $split_img;
   if [ -f "$bin/mkimage" ]; then
@@ -360,7 +361,8 @@ flash_boot() {
       1) export PATCHVBMETAFLAG=true;;
       *) export PATCHVBMETAFLAG=false;;
     esac;
-    $bin/magiskboot repack $nocompflag $bootimg $home/boot-new.img;
+    $bin/magiskboot repack $nocompflag "$template" $home/boot-new.img ||
+      abort "Repacking image failed. Aborting...";
     unset PATCHVBMETAFLAG;
   fi;
   if [ $? != 0 ]; then
@@ -393,29 +395,55 @@ flash_boot() {
   fi;
   mv -f boot-new-signed.img boot-new.img 2>/dev/null;
 
-  if [ ! -f boot-new.img ]; then
+  if [ ! -s boot-new.img ]; then
     abort "No repacked image found to flash. Aborting...";
-  elif [ "$(wc -c < boot-new.img)" -gt "$(wc -c < boot.img)" ]; then
-    abort "New image larger than target partition. Aborting...";
   fi;
+}
+
+partition_capacity() {
+  if [ -b "$1" ]; then
+    blockdev --getsize64 "$1" 2>/dev/null;
+  else
+    wc -c < "$1";
+  fi;
+}
+
+write_partition_image() {
+  local image="$1" target="$2" padding="$3" chunk=1048576;
+
+  {
+    cat "$image" || return 1;
+    if [ "$padding" -ge "$chunk" ]; then
+      dd if=/dev/zero bs="$chunk" count=$((padding / chunk)) 2>/dev/null ||
+        return 1;
+    fi;
+    padding=$((padding % chunk));
+    if [ "$padding" -gt 0 ]; then
+      dd if=/dev/zero bs="$padding" count=1 2>/dev/null || return 1;
+    fi;
+  } > "$target";
+}
+
+# flash_boot <padding>
+flash_boot() {
   blockdev --setrw $block 2>/dev/null;
   if [ -f "$bin/flash_erase" -a -f "$bin/nandwrite" ]; then
-    $bin/flash_erase $block 0 0;
+    $bin/flash_erase $block 0 0 &&
     $bin/nandwrite -p $block boot-new.img;
   elif [ "$customdd" ]; then
     dd if=/dev/zero of=$block $customdd 2>/dev/null;
     dd if=boot-new.img of=$block $customdd;
   else
-    cat boot-new.img /dev/zero > $block 2>/dev/null || true;
+    write_partition_image boot-new.img "$block" "$1";
   fi;
   if [ $? != 0 ]; then
     abort "Flashing image failed. Aborting...";
   fi;
 }
 
-# flash_generic <name>
+# flash_generic <name> [preflight]
 flash_generic() {
-  local file img imgblock isro path;
+  local file img imgblock imgsize isro partnames partsize path;
 
   cd $home;
   for file in $1 $1.img; do
@@ -426,8 +454,12 @@ flash_generic() {
   done;
 
   if [ "$img" -a ! -f ${1}_flashed ]; then
-    for path in /dev/block/bootdevice/by-name /dev/block/mapper; do
-      for file in $1 $1$slot; do
+    partnames="$1 $1$slot";
+    if [ "$1" = dtbo ] && [ -n "$slot" ]; then
+      partnames="$1$slot";
+    fi;
+    for path in /dev/block/bootdevice/by-name /dev/block/mapper /dev/block/by-name; do
+      for file in $partnames; do
         if [ -e $path/$file ]; then
           imgblock=$path/$file;
           break 2;
@@ -438,22 +470,27 @@ flash_generic() {
       abort "$1 partition could not be found. Aborting...";
     fi;
     # TODO: add dynamic partition resizing using lptools_static instead of aborting
-    if [ "$(wc -c < $img)" -gt "$(wc -c < $imgblock)" ]; then
+    imgsize=$(wc -c < "$img") || abort "Could not read $1 image size. Aborting...";
+    partsize=$(partition_capacity "$imgblock") ||
+      abort "Could not read $1 partition size. Aborting...";
+    if ! [ "$imgsize" -le "$partsize" ]; then
       abort "New $1 image larger than $1 partition. Aborting...";
     fi;
+    [ "$2" = preflight ] && return 0;
+
     isro=$(blockdev --getro $imgblock 2>/dev/null);
     blockdev --setrw $imgblock 2>/dev/null;
     if [ ! "$no_block_display" ]; then
       ui_print " " "$imgblock";
     fi;
     if [ -f "$bin/flash_erase" -a -f "$bin/nandwrite" ]; then
-      $bin/flash_erase $imgblock 0 0;
+      $bin/flash_erase $imgblock 0 0 &&
       $bin/nandwrite -p $imgblock $img;
     elif [ "$customdd" ]; then
       dd if=/dev/zero of=$imgblock 2>/dev/null;
       dd if=$img of=$imgblock;
     else
-      cat $img /dev/zero > $imgblock 2>/dev/null || true;
+      write_partition_image "$img" "$imgblock" "$((partsize - imgsize))";
     fi;
     if [ $? != 0 ]; then
       abort "Flashing $1 failed. Aborting...";
@@ -468,11 +505,28 @@ flash_generic() {
 # flash_dtbo (backwards compatibility for flash_generic)
 flash_dtbo() { flash_generic dtbo; }
 
-### write_boot (repack ramdisk then build, sign and write image, vendor_dlkm and dtbo)
+# write_boot [magiskboot template]
 write_boot() {
-  flash_generic vendor_dlkm; # TODO: move below boot once resizing is supported
+  local boot_capacity boot_size name;
+
   repack_ramdisk;
-  flash_boot;
+  repack_boot "$@";
+  [ -e "$block" ] || abort "Boot partition could not be found. Aborting...";
+  boot_size=$(wc -c < boot-new.img) || abort "Could not read boot image size. Aborting...";
+  if [ "$customdd" ] || [ -c "$block" ]; then
+    boot_capacity=$(wc -c < "$bootimg");
+  else
+    boot_capacity=$(partition_capacity "$block");
+  fi || abort "Could not read boot partition size. Aborting...";
+  if ! [ "$boot_size" -le "$boot_capacity" ]; then
+    abort "New image larger than target partition. Aborting...";
+  fi;
+  for name in vendor_dlkm vendor_boot dtbo; do
+    flash_generic "$name" preflight;
+  done;
+
+  flash_generic vendor_dlkm; # TODO: move below boot once resizing is supported
+  flash_boot "$((boot_capacity - boot_size))";
   flash_generic vendor_boot; # temporary until hdr v4 can be unpacked/repacked fully by magiskboot
   flash_generic dtbo;
 }

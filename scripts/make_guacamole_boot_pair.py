@@ -9,6 +9,7 @@ import gzip
 import hashlib
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -57,9 +58,23 @@ REQUIRED_NATIVE_DTB_NODES = (
     "/__symbols__",
     "/chosen",
     "/chosen/framebuffer@9c000000",
+    "/firmware/android/vbmeta",
     "/firmware/android/fstab",
+    "/reserved-memory",
+    "/soc",
     "/soc/ufshc@1d84000",
 )
+PRESERVED_DTB_SUBTREES = (
+    "/soc",
+    "/chosen",
+    "/firmware/android/vbmeta",
+    "/firmware/android/fstab",
+    "/reserved-memory",
+)
+
+GZIP_MAGIC = b"\x1f\x8b"
+LZ4_LEGACY_MAGIC = b"\x02\x21\x4c\x18"
+LZ4_FRAME_MAGIC = b"\x04\x22\x4d\x18"
 
 SELINUX_FIRMWARE_LOAD_RULES = (
     "(allow kernel file_type (system (firmware_load)))",
@@ -80,6 +95,13 @@ CLASS_SYSTEM_RE = re.compile(r"\(class\s+system\s+\(([^)]*)\)\)")
 CPIO_NEWC_MAGIC = b"070701"
 CPIO_HEADER_LEN = 110
 CPIO_TRAILER_NAME = b"TRAILER!!!"
+
+
+class RamdiskFormat(Enum):
+    GZIP = "gzip"
+    LZ4_LEGACY = "lz4_legacy"
+    LZ4_FRAME = "lz4"
+    RAW_CPIO = "raw_cpio"
 
 
 class RamdiskPatchStatus(Enum):
@@ -145,7 +167,8 @@ class CpioEntry:
 
 @dataclass(frozen=True)
 class RamdiskPatchResult:
-    ramdisk_gz: bytes
+    ramdisk: bytes
+    ramdisk_format: RamdiskFormat
     status: RamdiskPatchStatus
     patched_paths: tuple[str, ...]
     has_force_debuggable: bool
@@ -241,7 +264,7 @@ def decode_stringlist(raw: bytes | None) -> list[str]:
     return [part.decode("ascii") for part in raw.split(b"\0") if part]
 
 
-def parse_fdt(blob: bytes) -> tuple[dict[str, bytes], set[str]]:
+def parse_fdt_nodes(blob: bytes) -> dict[str, dict[str, bytes]]:
     if len(blob) < 40:
         raise ValueError(f"Truncated FDT blob ({len(blob)} bytes)")
     (
@@ -265,10 +288,9 @@ def parse_fdt(blob: bytes) -> tuple[dict[str, bytes], set[str]]:
 
     pos = off_struct
     end_struct = off_struct + size_struct
-    depth = 0
-    root_props: dict[str, bytes] = {}
-    paths: set[str] = set()
+    nodes: dict[str, dict[str, bytes]] = {}
     stack: list[str] = []
+    path_stack: list[str] = []
 
     while pos < end_struct:
         (token,) = struct.unpack_from(">I", blob, pos)
@@ -279,23 +301,24 @@ def parse_fdt(blob: bytes) -> tuple[dict[str, bytes], set[str]]:
             pos = align_up(nul + 1, 4)
             stack.append(node_name)
             path = "/" + "/".join(seg for seg in stack if seg)
-            paths.add(path)
-            depth += 1
+            path_stack.append(path)
+            nodes.setdefault(path, {})
         elif token == FDT_END_NODE:
             if not stack:
                 raise ValueError("Malformed FDT: unmatched FDT_END_NODE")
             stack.pop()
-            depth -= 1
+            path_stack.pop()
         elif token == FDT_PROP:
             prop_len, name_off = struct.unpack_from(">II", blob, pos)
             pos += 8
             prop_val = blob[pos : pos + prop_len]
             pos = align_up(pos + prop_len, 4)
-            if depth == 1:
-                str_start = off_strings + name_off
-                str_end = blob.index(b"\0", str_start)
-                prop_name = blob[str_start:str_end].decode("ascii")
-                root_props[prop_name] = prop_val
+            if not path_stack:
+                raise ValueError("Malformed FDT: FDT_PROP outside node")
+            str_start = off_strings + name_off
+            str_end = blob.index(b"\0", str_start)
+            prop_name = blob[str_start:str_end].decode("ascii")
+            nodes[path_stack[-1]][prop_name] = prop_val
         elif token == FDT_NOP:
             continue
         elif token == FDT_END:
@@ -303,7 +326,12 @@ def parse_fdt(blob: bytes) -> tuple[dict[str, bytes], set[str]]:
         else:
             raise ValueError(f"Unknown FDT token 0x{token:08x} at offset {pos - 4}")
 
-    return root_props, paths
+    return nodes
+
+
+def parse_fdt(blob: bytes) -> tuple[dict[str, bytes], set[str]]:
+    nodes = parse_fdt_nodes(blob)
+    return nodes.get("/", {}), set(nodes.keys())
 
 
 def build_fdt(root: FdtNode) -> bytes:
@@ -468,9 +496,9 @@ def parse_boot_v2(image: bytes) -> BootImageV2:
     )
 
 
-def repack_boot_v2(stock: BootImageV2, image_gz: bytes, ramdisk_gz: bytes, dtb: bytes) -> bytes:
+def repack_boot_v2(stock: BootImageV2, kernel_payload: bytes, ramdisk_gz: bytes, dtb: bytes) -> bytes:
     page_size = stock.page_size
-    new_parts = (image_gz, ramdisk_gz, stock.second, stock.recovery_dtbo, dtb)
+    new_parts = (kernel_payload, ramdisk_gz, stock.second, stock.recovery_dtbo, dtb)
     header = bytearray(stock.header)
     struct.pack_into("<I", header, 8, len(new_parts[0]))
     struct.pack_into("<I", header, 16, len(new_parts[1]))
@@ -630,14 +658,76 @@ def patch_cil_content(raw_bytes: bytes) -> tuple[bytes, bool]:
     return text.encode("utf-8"), True
 
 
+def detect_ramdisk_format(ramdisk: bytes) -> RamdiskFormat:
+    if ramdisk.startswith(GZIP_MAGIC):
+        return RamdiskFormat.GZIP
+    if ramdisk.startswith(LZ4_LEGACY_MAGIC):
+        return RamdiskFormat.LZ4_LEGACY
+    if ramdisk.startswith(LZ4_FRAME_MAGIC):
+        return RamdiskFormat.LZ4_FRAME
+    if ramdisk.startswith(CPIO_NEWC_MAGIC):
+        return RamdiskFormat.RAW_CPIO
+    raise ValueError(f"Unsupported ramdisk compression magic: {ramdisk[:4].hex()}")
+
+
+def decompress_ramdisk(ramdisk: bytes, fmt: RamdiskFormat) -> bytes:
+    if fmt is RamdiskFormat.GZIP:
+        return gzip.decompress(ramdisk)
+    if fmt in (RamdiskFormat.LZ4_LEGACY, RamdiskFormat.LZ4_FRAME):
+        proc = subprocess.run(["lz4", "-dc"], input=ramdisk, capture_output=True)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to decompress {fmt.value} ramdisk: "
+                f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+            )
+        return proc.stdout
+    if fmt is RamdiskFormat.RAW_CPIO:
+        return ramdisk
+    raise ValueError(f"Unsupported ramdisk format: {fmt}")
+
+
+def compress_ramdisk(cpio_stream: bytes, fmt: RamdiskFormat) -> bytes:
+    if fmt is RamdiskFormat.GZIP:
+        return gzip.compress(cpio_stream, compresslevel=9, mtime=0)
+    if fmt is RamdiskFormat.LZ4_LEGACY:
+        proc = subprocess.run(["lz4", "-l", "-9", "-c"], input=cpio_stream, capture_output=True)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to compress lz4_legacy ramdisk: "
+                f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+            )
+        return proc.stdout
+    if fmt is RamdiskFormat.LZ4_FRAME:
+        proc = subprocess.run(["lz4", "-9", "-c"], input=cpio_stream, capture_output=True)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to compress lz4 ramdisk: "
+                f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+            )
+        return proc.stdout
+    if fmt is RamdiskFormat.RAW_CPIO:
+        return cpio_stream
+    raise ValueError(f"Unsupported ramdisk format: {fmt}")
+
+
 def patch_ramdisk_sepolicy(
-    ramdisk_gz: bytes,
+    ramdisk: bytes,
     seed_plat_cil: bytes | None = None,
 ) -> RamdiskPatchResult:
-    if not ramdisk_gz.startswith(b"\x1f\x8b"):
-        raise ValueError("Stock ramdisk is not gzip-compressed")
+    fmt = detect_ramdisk_format(ramdisk)
+    if fmt in (RamdiskFormat.LZ4_LEGACY, RamdiskFormat.LZ4_FRAME) and shutil.which("lz4") is None:
+        if seed_plat_cil is None:
+            return RamdiskPatchResult(
+                ramdisk=ramdisk,
+                ramdisk_format=fmt,
+                status=RamdiskPatchStatus.PRESERVED_USER_RAMDISK,
+                patched_paths=(),
+                has_force_debuggable=False,
+                has_adb_debug_prop=False,
+            )
+        raise RuntimeError(f"lz4 binary is required to patch {fmt.value} ramdisk")
 
-    cpio_stream = gzip.decompress(ramdisk_gz)
+    cpio_stream = decompress_ramdisk(ramdisk, fmt)
     entries, trailing = parse_cpio_newc(cpio_stream)
 
     entry_paths = {entry.normalized_path for entry in entries}
@@ -656,7 +746,8 @@ def patch_ramdisk_sepolicy(
     if not cil_indices:
         if seed_plat_cil is None:
             return RamdiskPatchResult(
-                ramdisk_gz=ramdisk_gz,
+                ramdisk=ramdisk,
+                ramdisk_format=fmt,
                 status=RamdiskPatchStatus.PRESERVED_USER_RAMDISK,
                 patched_paths=(),
                 has_force_debuggable=has_force_debuggable,
@@ -687,7 +778,8 @@ def patch_ramdisk_sepolicy(
 
         if not changed_paths:
             return RamdiskPatchResult(
-                ramdisk_gz=ramdisk_gz,
+                ramdisk=ramdisk,
+                ramdisk_format=fmt,
                 status=RamdiskPatchStatus.ALREADY_PATCHED,
                 patched_paths=tuple(entries[idx].normalized_path for idx in cil_indices),
                 has_force_debuggable=has_force_debuggable,
@@ -700,10 +792,10 @@ def patch_ramdisk_sepolicy(
         raise AssertionError(f"Ramdisk patch unexpectedly created entries: {sorted(created_paths)}")
 
     repacked_cpio = serialize_cpio_newc(updated_entries, trailing)
-    repacked_gz = gzip.compress(repacked_cpio, compresslevel=9, mtime=0)
+    repacked_ramdisk = compress_ramdisk(repacked_cpio, fmt)
 
     # Round-trip check every patched CIL entry.
-    checked_entries, _ = parse_cpio_newc(gzip.decompress(repacked_gz))
+    checked_entries, _ = parse_cpio_newc(decompress_ramdisk(repacked_ramdisk, fmt))
     checked_map = {entry.normalized_path: entry.data for entry in checked_entries}
     for path in changed_paths:
         text = checked_map[path].decode("utf-8")
@@ -716,7 +808,8 @@ def patch_ramdisk_sepolicy(
                 raise AssertionError(f"Missing SELinux rule {rule!r} after patching {path}")
 
     return RamdiskPatchResult(
-        ramdisk_gz=repacked_gz,
+        ramdisk=repacked_ramdisk,
+        ramdisk_format=fmt,
         status=RamdiskPatchStatus.PATCHED_CIL,
         patched_paths=tuple(changed_paths),
         has_force_debuggable=has_force_debuggable,
@@ -953,6 +1046,16 @@ def verify_ufdt_overlays(
     guac_set = set(guac_indices)
     guac_ok = 0
     total_ok = 0
+    orig_nodes = parse_fdt_nodes(dtb_path.read_bytes())
+    preserved_paths = [
+        path
+        for path in orig_nodes
+        if any(
+            path == prefix or path.startswith(prefix + "/")
+            for prefix in PRESERVED_DTB_SUBTREES
+        )
+    ]
+
     with tempfile.TemporaryDirectory(prefix="neptune-ufdt-") as tmp:
         tmp_dir = Path(tmp)
         for rec, overlay in zip(records, overlays):
@@ -969,7 +1072,8 @@ def verify_ufdt_overlays(
                     f"clo-ufdt-apply failed on DTBO entry {rec.index}: "
                     f"{proc.stderr.strip() or proc.stdout.strip()}"
                 )
-            merged_props, merged_paths = parse_fdt(merged_path.read_bytes())
+            merged_nodes = parse_fdt_nodes(merged_path.read_bytes())
+            merged_props = merged_nodes.get("/", {})
             if merged_props.get("compatible") != native_props["compatible"]:
                 raise AssertionError(f"Merged DTB {rec.index} corrupted root compatible")
             if merged_props.get("model") != native_props["model"]:
@@ -978,8 +1082,13 @@ def verify_ufdt_overlays(
                 if key in rec.root_props and merged_props.get(key) != rec.root_props[key]:
                     raise AssertionError(f"Merged DTB {rec.index} mismatch for {key}")
             for node in REQUIRED_NATIVE_DTB_NODES:
-                if node != "/__symbols__" and node not in merged_paths:
+                if node != "/__symbols__" and node not in merged_nodes:
                     raise AssertionError(f"Merged DTB {rec.index} lost node {node}")
+            for path in preserved_paths:
+                if path not in merged_nodes:
+                    raise AssertionError(f"Merged DTB {rec.index} lost preserved node {path}")
+                if merged_nodes[path] != orig_nodes[path]:
+                    raise AssertionError(f"Merged DTB {rec.index} mutated preserved node {path}")
             total_ok += 1
             if rec.index in guac_set:
                 guac_ok += 1
@@ -1077,6 +1186,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_DTBO_PARTITION_SIZE,
         help=f"DTBO partition size in bytes (default: {DEFAULT_DTBO_PARTITION_SIZE})",
+    )
+    parser.add_argument(
+        "--gzip-kernel",
+        action="store_true",
+        help="Pack gzip-compressed Image.gz into boot.img instead of uncompressed Image",
     )
     parser.add_argument(
         "--dtbo-only",
@@ -1181,14 +1295,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed_plat_cil = extract_plat_sepolicy_cil(args.plat_sepolicy_cil, args.system_image)
         ramdisk_res = patch_ramdisk_sepolicy(stock_boot.ramdisk, seed_plat_cil=seed_plat_cil)
         print(
-            f"Ramdisk SELinux check: status={ramdisk_res.status.value}, "
+            f"Ramdisk SELinux check: format={ramdisk_res.ramdisk_format.value}, "
+            f"status={ramdisk_res.status.value}, "
             f"patched_paths={list(ramdisk_res.patched_paths)}, "
             f"force_debuggable={ramdisk_res.has_force_debuggable}, "
             f"adb_debug_prop={ramdisk_res.has_adb_debug_prop}, "
-            f"ramdisk={len(ramdisk_res.ramdisk_gz)} bytes"
+            f"ramdisk={len(ramdisk_res.ramdisk)} bytes"
         )
 
-        ramdisk_padded = align_up(len(ramdisk_res.ramdisk_gz), stock_boot.page_size)
+        ramdisk_padded = align_up(len(ramdisk_res.ramdisk), stock_boot.page_size)
         efi_required = (
             OOS11_KERNEL_LOAD_OFFSET
             + max(len(raw_image), hdr_image_size)
@@ -1206,11 +1321,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"({efi_required} bytes) <= 0x{OOS11_EFI_RESERVATION_LIMIT:08x}"
         )
 
-        boot_raw = repack_boot_v2(stock_boot, image_gz, ramdisk_res.ramdisk_gz, dtb_bytes)
+        kernel_payload = image_gz if args.gzip_kernel else raw_image
+        kernel_kind = "Image.gz" if args.gzip_kernel else "Image"
+        boot_raw = repack_boot_v2(stock_boot, kernel_payload, ramdisk_res.ramdisk, dtb_bytes)
         boot_out = args.out_dir / "boot.img"
         boot_out.write_bytes(boot_raw)
         print(
             f"Boot Header v2 repacked: {boot_out} ({len(boot_raw)} bytes unsigned, "
+            f"kernel={kernel_kind} ({len(kernel_payload)} bytes), "
             f"dtb_addr=0x{stock_boot.dtb_addr:08x}, page_size={stock_boot.page_size})"
         )
 
