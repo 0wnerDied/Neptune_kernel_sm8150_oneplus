@@ -586,14 +586,16 @@ static int dash_isp_update(struct oneplus_dash *dash, const u8 *image,
 	dash_mask_irq(dash);
 	dash->event = (struct dash_event){};
 	dash_set_state(false, false);
+	dash->flash_digest_valid = false;
+	dash->flash_verified = false;
+	dash->firmware_seen = false;
 
 	ret = dash_reset(dash, false);
-	if (!ret)
-		ret = dash_flash_check_image(dash->client, image, size);
+	if (ret)
+		goto restore_app;
 
-	if (ret) {
-		dash->flash_digest_valid = false;
-		dash->flash_verified = false;
+	ret = dash_flash_check_image(dash->client, image, size);
+	if (ret == -EKEYREJECTED) {
 		dev_info(dash->misc.parent,
 			 "updating STM8S firmware (%zu bytes)\n", size);
 		for (attempt = 0; attempt <= DASH_FLASH_UPDATE_RETRIES; attempt++) {
@@ -620,16 +622,12 @@ static int dash_isp_update(struct oneplus_dash *dash, const u8 *image,
 			ret = dash_flash_jump_app(dash->client);
 	}
 
+restore_app:
 	restore_ret = dash_reset(dash, true);
-	if (!ret && !restore_ret) {
-		if (size == DASH_IMAGE_SIZE) {
-			memcpy(dash->flash_digest, digest, SHA256_DIGEST_SIZE);
-			dash->flash_digest_valid = true;
-			dash->flash_verified = true;
-		} else {
-			dash->flash_digest_valid = false;
-			dash->flash_verified = false;
-		}
+	if (!ret && !restore_ret && size == DASH_IMAGE_SIZE) {
+		memcpy(dash->flash_digest, digest, SHA256_DIGEST_SIZE);
+		dash->flash_digest_valid = true;
+		dash->flash_verified = true;
 	}
 
 	if (dash->gauge_ws)
