@@ -1966,6 +1966,10 @@
 	status = "okay";
 };
 
+&usb_1 {
+	wakeup-source;
+};
+
 &usb_1_dwc3 {
 	dr_mode = "otg";
 	usb-role-switch;
