@@ -487,6 +487,21 @@ static const struct rpmhpd_desc sm7150_desc = {
 };
 
 /* SM8150 RPMH powerdomains */
+static struct rpmhpd sm8150_mmcx_ao;
+static struct rpmhpd sm8150_mmcx = {
+	.pd = { .name = "mmcx", },
+	.peer = &sm8150_mmcx_ao,
+	.parent = &cx_w_mx_parent.pd,
+	.res_name = "mmcx.lvl",
+};
+
+static struct rpmhpd sm8150_mmcx_ao = {
+	.pd = { .name = "mmcx_ao", },
+	.active_only = true,
+	.peer = &sm8150_mmcx,
+	.res_name = "mmcx.lvl",
+};
+
 static struct rpmhpd *sm8150_rpmhpds[] = {
 	[SM8150_CX] = &cx_w_mx_parent,
 	[SM8150_CX_AO] = &cx_ao_w_mx_parent,
@@ -494,8 +509,8 @@ static struct rpmhpd *sm8150_rpmhpds[] = {
 	[SM8150_GFX] = &gfx,
 	[SM8150_LCX] = &lcx,
 	[SM8150_LMX] = &lmx,
-	[SM8150_MMCX] = &mmcx,
-	[SM8150_MMCX_AO] = &mmcx_ao,
+	[SM8150_MMCX] = &sm8150_mmcx,
+	[SM8150_MMCX_AO] = &sm8150_mmcx_ao,
 	[SM8150_MSS] = &mss,
 	[SM8150_MX] = &mx,
 	[SM8150_MX_AO] = &mx_ao,
