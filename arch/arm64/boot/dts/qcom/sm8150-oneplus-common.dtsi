@@ -418,6 +418,7 @@
 };
 
 &pon {
+	qcom,system-reset;
 	pwrkey {
 		status = "okay";
 	};
