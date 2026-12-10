@@ -4,6 +4,7 @@
 #include <linux/cleanup.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/component.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
@@ -18,6 +19,7 @@
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/slimbus.h>
+#include <linux/spi/spi.h>
 #include <linux/usb/typec_fsa4480.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -26,6 +28,7 @@
 #include "wcd-clsh-v2.h"
 #include "wcd-common.h"
 #include "wcd-mbhc-v2.h"
+#include "wcd934x-wdsp.h"
 
 #include <dt-bindings/sound/qcom,wcd934x.h>
 
@@ -340,9 +343,15 @@
 #define WCD934X_HEADSET_HIGH_Z_OHMS	50
 #define WCD934X_HEADSET_Z_HYSTERESIS_OHMS	3
 
-enum {
+enum wcd934x_sido_source {
 	SIDO_SOURCE_INTERNAL,
 	SIDO_SOURCE_RCO_BG,
+};
+
+enum wcd934x_tx_clk_mode {
+	WCD934X_TX_CLK_EXTERNAL,
+	WCD934X_TX_CLK_INTERNAL,
+	WCD934X_TX_CLK_OFF,
 };
 
 enum {
@@ -576,13 +585,17 @@ struct wcd934x_codec {
 	u32 hph_mode;
 	u32 tx_port_value[WCD934X_TX_MAX];
 	u32 rx_port_value[WCD934X_RX_MAX];
-	int sido_input_src;
+	enum wcd934x_sido_source sido_input_src;
 	int dmic_0_1_clk_cnt;
 	int dmic_2_3_clk_cnt;
 	int dmic_4_5_clk_cnt;
 	int dmic_sample_rate;
 	int comp_enabled[COMPANDER_MAX];
-	int sysclk_users;
+	unsigned int sysclk_users;
+	unsigned int rco_users;
+	enum wcd934x_tx_clk_mode tx_clk_mode;
+	enum wcd934x_tx_clk_mode tx_clk_active;
+	struct wcd934x_wdsp *wdsp;
 	struct mutex sysclk_mutex;
 	/* mbhc module */
 	struct wcd_mbhc *mbhc;
@@ -1393,126 +1406,300 @@ static const struct wcd_mbhc_field wcd_mbhc_fields[WCD_MBHC_REG_FUNC_MAX] = {
 	WCD_MBHC_FIELD(WCD_MBHC_ELECT_ISRC_EN, WCD934X_ANA_MBHC_ZDET, 0x02),
 };
 
-static int wcd934x_set_sido_input_src(struct wcd934x_codec *wcd, int sido_src)
+static int wcd934x_set_sido_input_src(struct wcd934x_codec *wcd,
+				      enum wcd934x_sido_source sido_src)
 {
-	if (sido_src == wcd->sido_input_src)
-		return 0;
+	struct regmap *map = wcd->regmap;
+	int ret;
 
+	lockdep_assert_held(&wcd->sysclk_mutex);
 	if (sido_src == SIDO_SOURCE_RCO_BG) {
-		regmap_update_bits(wcd->regmap, WCD934X_ANA_RCO,
-				   WCD934X_ANA_RCO_BG_EN_MASK,
-				   WCD934X_ANA_RCO_BG_ENABLE);
+		if (wcd->sido_input_src == SIDO_SOURCE_RCO_BG)
+			return 0;
+		ret = regmap_set_bits(map, WCD934X_ANA_RCO, WCD934X_ANA_RCO_BG_EN_MASK);
+		if (ret)
+			return ret;
 		usleep_range(100, 110);
+		ret = regmap_set_bits(map, WCD934X_ANA_BUCK_CTL,
+				      WCD934X_ANA_BUCK_PRE_EN2_MASK);
+		if (ret)
+			return ret;
+		usleep_range(100, 110);
+		ret = regmap_set_bits(map, WCD934X_ANA_BUCK_CTL,
+				      WCD934X_ANA_BUCK_PRE_EN1_MASK);
+		if (ret)
+			return ret;
+		usleep_range(100, 110);
+		ret = regmap_set_bits(map, WCD934X_ANA_BUCK_CTL,
+				      WCD934X_ANA_BUCK_HI_ACCU_EN_MASK);
+	} else {
+		ret = regmap_clear_bits(map, WCD934X_ANA_BUCK_CTL,
+					WCD934X_ANA_BUCK_HI_ACCU_EN_MASK);
+		if (ret)
+			return ret;
+		usleep_range(100, 110);
+		ret = regmap_clear_bits(map, WCD934X_ANA_BUCK_CTL,
+					WCD934X_ANA_BUCK_HI_ACCU_PRE_ENX_MASK);
+		if (ret)
+			return ret;
+		usleep_range(100, 110);
+		ret = regmap_clear_bits(map, WCD934X_ANA_RCO, WCD934X_ANA_RCO_BG_EN_MASK);
 	}
-	wcd->sido_input_src = sido_src;
+	if (ret)
+		return ret;
+	usleep_range(100, 110);
 
+	wcd->sido_input_src = sido_src;
 	return 0;
+}
+
+static void wcd934x_disable_ana_bias_and_sysclk(struct wcd934x_codec *wcd)
+{
+	struct regmap *map = wcd->regmap;
+
+	lockdep_assert_held(&wcd->sysclk_mutex);
+	if (wcd->rco_users) {
+		regmap_update_bits(map, WCD934X_CLK_SYS_MCLK_PRG,
+				   WCD934X_MCLK_SRC_MASK, WCD934X_MCLK_SRC_RCO);
+		regmap_clear_bits(map, WCD934X_CLK_SYS_MCLK_PRG, WCD934X_EXT_CLK_BUF_EN_MASK);
+		return;
+	}
+
+	regmap_clear_bits(map, WCD934X_CLK_SYS_MCLK_PRG,
+			  WCD934X_EXT_CLK_BUF_EN_MASK | WCD934X_MCLK_EN_MASK |
+			  WCD934X_MCLK_SRC_MASK);
+	regmap_clear_bits(map, WCD934X_ANA_RCO, WCD934X_ANA_RCO_EN);
+	wcd934x_set_sido_input_src(wcd, SIDO_SOURCE_INTERNAL);
+	regmap_clear_bits(map, WCD934X_ANA_BIAS,
+			  WCD934X_ANA_BIAS_EN_MASK | WCD934X_ANA_PRECHRG_EN_MASK);
 }
 
 static int wcd934x_enable_ana_bias_and_sysclk(struct wcd934x_codec *wcd)
 {
+	struct regmap *map = wcd->regmap;
+	int ret;
+
 	guard(mutex)(&wcd->sysclk_mutex);
-	if (++wcd->sysclk_users != 1)
+	if (wcd->sysclk_users) {
+		wcd->sysclk_users++;
 		return 0;
+	}
 
-	regmap_update_bits(wcd->regmap, WCD934X_ANA_BIAS,
-			   WCD934X_ANA_BIAS_EN_MASK,
-			   WCD934X_ANA_BIAS_EN);
-	regmap_update_bits(wcd->regmap, WCD934X_ANA_BIAS,
-			   WCD934X_ANA_PRECHRG_EN_MASK,
-			   WCD934X_ANA_PRECHRG_EN);
-	/*
-	 * 1ms delay is required after pre-charge is enabled
-	 * as per HW requirement
-	 */
-	usleep_range(1000, 1100);
-	regmap_update_bits(wcd->regmap, WCD934X_ANA_BIAS,
-			   WCD934X_ANA_PRECHRG_EN_MASK, 0);
-	regmap_update_bits(wcd->regmap, WCD934X_ANA_BIAS,
-			   WCD934X_ANA_PRECHRG_MODE_MASK, 0);
+	if (!wcd->rco_users) {
+		ret = regmap_set_bits(map, WCD934X_ANA_BIAS, WCD934X_ANA_BIAS_EN_MASK);
+		if (ret)
+			goto err_disable;
+		ret = regmap_set_bits(map, WCD934X_ANA_BIAS, WCD934X_ANA_PRECHRG_EN_MASK);
+		if (ret)
+			goto err_disable;
+		/* Allow the analog bias precharge to settle. */
+		usleep_range(1000, 1100);
+		ret = regmap_clear_bits(map, WCD934X_ANA_BIAS,
+					WCD934X_ANA_PRECHRG_EN_MASK |
+					WCD934X_ANA_PRECHRG_MODE_MASK);
+		if (ret)
+			goto err_disable;
+	}
 
-	/*
-	 * In data clock contrl register is changed
-	 * to CLK_SYS_MCLK_PRG
-	 */
-
-	regmap_update_bits(wcd->regmap, WCD934X_CLK_SYS_MCLK_PRG,
-			   WCD934X_EXT_CLK_BUF_EN_MASK,
-			   WCD934X_EXT_CLK_BUF_EN);
-	regmap_update_bits(wcd->regmap, WCD934X_CLK_SYS_MCLK_PRG,
-			   WCD934X_EXT_CLK_DIV_RATIO_MASK,
-			   WCD934X_EXT_CLK_DIV_BY_2);
-	regmap_update_bits(wcd->regmap, WCD934X_CLK_SYS_MCLK_PRG,
-			   WCD934X_MCLK_SRC_MASK,
-			   WCD934X_MCLK_SRC_EXT_CLK);
-	regmap_update_bits(wcd->regmap, WCD934X_CLK_SYS_MCLK_PRG,
-			   WCD934X_MCLK_EN_MASK, WCD934X_MCLK_EN);
-	regmap_update_bits(wcd->regmap,
-			   WCD934X_CDC_CLK_RST_CTRL_FS_CNT_CONTROL,
-			   WCD934X_CDC_FS_MCLK_CNT_EN_MASK,
-			   WCD934X_CDC_FS_MCLK_CNT_ENABLE);
-	regmap_update_bits(wcd->regmap,
-			   WCD934X_CDC_CLK_RST_CTRL_MCLK_CONTROL,
-			   WCD934X_MCLK_EN_MASK,
-			   WCD934X_MCLK_EN);
-	regmap_update_bits(wcd->regmap, WCD934X_CODEC_RPM_CLK_GATE,
-			   WCD934X_CODEC_RPM_CLK_GATE_MASK, 0x0);
-	/*
-	 * 10us sleep is required after clock is enabled
-	 * as per HW requirement
-	 */
+	ret = regmap_update_bits(map, WCD934X_CLK_SYS_MCLK_PRG,
+				 WCD934X_EXT_CLK_BUF_EN_MASK | WCD934X_EXT_CLK_DIV_RATIO_MASK,
+				 WCD934X_EXT_CLK_BUF_EN | WCD934X_EXT_CLK_DIV_BY_2);
+	if (ret)
+		goto err_disable;
+	ret = regmap_update_bits(map, WCD934X_CLK_SYS_MCLK_PRG,
+				 WCD934X_MCLK_SRC_MASK | WCD934X_MCLK_EN_MASK, WCD934X_MCLK_EN);
+	if (ret)
+		goto err_disable;
+	ret = regmap_set_bits(map, WCD934X_CDC_CLK_RST_CTRL_FS_CNT_CONTROL,
+			      WCD934X_CDC_FS_MCLK_CNT_EN_MASK);
+	if (ret)
+		goto err_disable;
+	ret = regmap_set_bits(map, WCD934X_CDC_CLK_RST_CTRL_MCLK_CONTROL, WCD934X_MCLK_EN_MASK);
+	if (ret)
+		goto err_disable;
+	ret = regmap_clear_bits(map, WCD934X_CODEC_RPM_CLK_GATE, WCD934X_CODEC_RPM_CLK_GATE_MASK);
+	if (ret)
+		goto err_disable;
+	/* Allow the system clock to settle before enabling its consumers. */
 	usleep_range(10, 15);
 
-	wcd934x_set_sido_input_src(wcd, SIDO_SOURCE_RCO_BG);
+	ret = wcd934x_set_sido_input_src(wcd, SIDO_SOURCE_RCO_BG);
+	if (ret)
+		goto err_disable;
 
+	wcd->sysclk_users++;
 	return 0;
-}
 
-static int wcd934x_disable_ana_bias_and_syclk(struct wcd934x_codec *wcd)
-{
-	guard(mutex)(&wcd->sysclk_mutex);
-	if (--wcd->sysclk_users != 0)
-		return 0;
-
-	regmap_update_bits(wcd->regmap, WCD934X_CLK_SYS_MCLK_PRG,
-			   WCD934X_EXT_CLK_BUF_EN_MASK |
-			   WCD934X_MCLK_EN_MASK, 0x0);
-	regmap_update_bits(wcd->regmap, WCD934X_ANA_BIAS,
-			   WCD934X_ANA_BIAS_EN_MASK, 0);
-	regmap_update_bits(wcd->regmap, WCD934X_ANA_BIAS,
-			   WCD934X_ANA_PRECHRG_EN_MASK, 0);
-
-	return 0;
+err_disable:
+	wcd934x_disable_ana_bias_and_sysclk(wcd);
+	return ret;
 }
 
 static int __wcd934x_cdc_mclk_enable(struct wcd934x_codec *wcd, bool enable)
 {
-	int ret = 0;
+	int ret;
 
 	if (enable) {
 		ret = clk_prepare_enable(wcd->extclk);
-
-		if (ret) {
-			dev_err(wcd->dev, "%s: ext clk enable failed\n",
-				__func__);
+		if (ret)
 			return ret;
-		}
+
 		ret = wcd934x_enable_ana_bias_and_sysclk(wcd);
-	} else {
-		int val;
-
-		regmap_read(wcd->regmap, WCD934X_CDC_CLK_RST_CTRL_SWR_CONTROL,
-			    &val);
-
-		/* Don't disable clock if soundwire using it.*/
-		if (val & WCD934X_CDC_SWR_CLK_EN_MASK)
-			return 0;
-
-		wcd934x_disable_ana_bias_and_syclk(wcd);
-		clk_disable_unprepare(wcd->extclk);
+		if (ret)
+			clk_disable_unprepare(wcd->extclk);
+		return ret;
 	}
 
+	scoped_guard(mutex, &wcd->sysclk_mutex) {
+		if (!wcd->sysclk_users)
+			return -EINVAL;
+		if (!--wcd->sysclk_users)
+			wcd934x_disable_ana_bias_and_sysclk(wcd);
+	}
+	clk_disable_unprepare(wcd->extclk);
+	return 0;
+}
+
+static int wcd934x_calibrate_rco(struct wcd934x_codec *wcd)
+{
+	struct regmap *map = wcd->regmap;
+	unsigned int status;
+	int ret;
+
+	lockdep_assert_held(&wcd->sysclk_mutex);
+	if (wcd->rco_users)
+		return 0;
+
+	ret = regmap_set_bits(map, WCD934X_ANA_RCO, WCD934X_ANA_RCO_EN);
+	if (ret)
+		goto err_rco;
+	usleep_range(20, 25);
+	ret = regmap_set_bits(map, WCD934X_ANA_RCO, WCD934X_ANA_RCO_CALIBRATE);
+	if (ret)
+		goto err_rco;
+	usleep_range(20, 25);
+	ret = regmap_clear_bits(map, WCD934X_ANA_RCO, WCD934X_ANA_RCO_CALIBRATE);
+	if (ret)
+		goto err_rco;
+
+	/* The calibration requires a stable external reference for 5 ms. */
+	usleep_range(5020, 5150);
+	ret = regmap_read(map, WCD934X_ANA_RCO, &status);
+	if (ret)
+		goto err_rco;
+	if (status & WCD934X_ANA_RCO_CAL_FAILED) {
+		ret = -EIO;
+		goto err_rco;
+	}
+	return 0;
+
+err_rco:
+	regmap_clear_bits(map, WCD934X_ANA_RCO,
+			  WCD934X_ANA_RCO_EN | WCD934X_ANA_RCO_CALIBRATE);
 	return ret;
+}
+
+static int wcd934x_rco_get(struct wcd934x_codec *wcd)
+{
+	int ret;
+
+	scoped_guard(mutex, &wcd->sysclk_mutex) {
+		if (wcd->rco_users) {
+			wcd->rco_users++;
+			return 0;
+		}
+	}
+
+	ret = __wcd934x_cdc_mclk_enable(wcd, true);
+	if (ret)
+		return ret;
+
+	scoped_guard(mutex, &wcd->sysclk_mutex) {
+		ret = wcd934x_calibrate_rco(wcd);
+		if (!ret)
+			wcd->rco_users++;
+	}
+
+	__wcd934x_cdc_mclk_enable(wcd, false);
+	return ret;
+}
+
+static void wcd934x_rco_put(struct wcd934x_codec *wcd)
+{
+	guard(mutex)(&wcd->sysclk_mutex);
+	if (--wcd->rco_users)
+		return;
+
+	if (wcd->sysclk_users)
+		regmap_clear_bits(wcd->regmap, WCD934X_ANA_RCO, WCD934X_ANA_RCO_EN);
+	else
+		wcd934x_disable_ana_bias_and_sysclk(wcd);
+}
+
+int wcd934x_wdsp_rco_get(struct device *dev)
+{
+	struct wcd934x_codec *wcd = dev_get_drvdata(dev);
+
+	if (READ_ONCE(wcd->rate) != WCD934X_MCLK_CLK_9P6MHZ)
+		return -EINVAL;
+	return wcd934x_rco_get(wcd);
+}
+
+void wcd934x_wdsp_rco_put(struct device *dev)
+{
+	wcd934x_rco_put(dev_get_drvdata(dev));
+}
+
+static int wcd934x_tx_clk_event(struct snd_soc_dapm_widget *w,
+				struct snd_kcontrol *kc, int event)
+{
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+	enum wcd934x_tx_clk_mode mode;
+	int ret = 0;
+
+	if (event == SND_SOC_DAPM_PRE_PMU) {
+		mode = READ_ONCE(wcd->tx_clk_mode);
+		if (mode == WCD934X_TX_CLK_INTERNAL)
+			ret = wcd934x_rco_get(wcd);
+		else
+			ret = __wcd934x_cdc_mclk_enable(wcd, true);
+		if (!ret)
+			wcd->tx_clk_active = mode;
+		return ret;
+	}
+
+	if (wcd->tx_clk_active == WCD934X_TX_CLK_INTERNAL)
+		wcd934x_rco_put(wcd);
+	else if (wcd->tx_clk_active == WCD934X_TX_CLK_EXTERNAL)
+		ret = __wcd934x_cdc_mclk_enable(wcd, false);
+	wcd->tx_clk_active = WCD934X_TX_CLK_OFF;
+	return ret;
+}
+
+static const char *const wcd934x_clk_mode_text[] = { "EXTERNAL", "INTERNAL" };
+static SOC_ENUM_SINGLE_EXT_DECL(wcd934x_clk_mode, wcd934x_clk_mode_text);
+
+static int wcd934x_clk_mode_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+
+	value->value.enumerated.item[0] = READ_ONCE(wcd->tx_clk_mode);
+	return 0;
+}
+
+static int wcd934x_clk_mode_put(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+	unsigned int mode = value->value.enumerated.item[0];
+
+	if (mode >= ARRAY_SIZE(wcd934x_clk_mode_text))
+		return -EINVAL;
+	return xchg(&wcd->tx_clk_mode, mode) != mode;
 }
 
 static int wcd934x_codec_enable_mclk(struct snd_soc_dapm_widget *w,
@@ -1578,7 +1765,9 @@ static void wcd934x_enable_efuse_sensing(struct wcd934x_codec *wcd)
 {
 	int rc, val;
 
-	__wcd934x_cdc_mclk_enable(wcd, true);
+	rc = __wcd934x_cdc_mclk_enable(wcd, true);
+	if (rc)
+		return;
 
 	regmap_update_bits(wcd->regmap,
 			   WCD934X_CHIP_TIER_CTRL_EFUSE_CTL,
@@ -1593,8 +1782,6 @@ static void wcd934x_enable_efuse_sensing(struct wcd934x_codec *wcd)
 	 * before checking the status.
 	 */
 	usleep_range(5000, 5500);
-	wcd934x_set_sido_input_src(wcd, SIDO_SOURCE_RCO_BG);
-
 	rc = regmap_read(wcd->regmap,
 			 WCD934X_CHIP_TIER_CTRL_EFUSE_STATUS, &val);
 	if (rc || (!(val & 0x01)))
@@ -1606,12 +1793,19 @@ static void wcd934x_enable_efuse_sensing(struct wcd934x_codec *wcd)
 
 static int wcd934x_swrm_clock(struct wcd934x_codec *wcd, bool enable)
 {
+	int ret;
+
 	if (enable) {
-		__wcd934x_cdc_mclk_enable(wcd, true);
-		regmap_update_bits(wcd->regmap,
-				   WCD934X_CDC_CLK_RST_CTRL_SWR_CONTROL,
-				   WCD934X_CDC_SWR_CLK_EN_MASK,
-				   WCD934X_CDC_SWR_CLK_ENABLE);
+		ret = __wcd934x_cdc_mclk_enable(wcd, true);
+		if (ret)
+			return ret;
+		ret = regmap_update_bits(wcd->regmap,
+					 WCD934X_CDC_CLK_RST_CTRL_SWR_CONTROL,
+					 WCD934X_CDC_SWR_CLK_EN_MASK,
+					 WCD934X_CDC_SWR_CLK_ENABLE);
+		if (ret)
+			__wcd934x_cdc_mclk_enable(wcd, false);
+		return ret;
 	} else {
 		regmap_update_bits(wcd->regmap,
 				   WCD934X_CDC_CLK_RST_CTRL_SWR_CONTROL,
@@ -2666,12 +2860,15 @@ static int wcd934x_mbhc_request_micbias(struct snd_soc_component *component,
 	struct wcd934x_codec *wcd = dev_get_drvdata(component->dev);
 	int ret;
 
-	if (req == MICB_ENABLE)
-		__wcd934x_cdc_mclk_enable(wcd, true);
+	if (req == MICB_ENABLE) {
+		ret = __wcd934x_cdc_mclk_enable(wcd, true);
+		if (ret)
+			return ret;
+	}
 
 	ret = wcd934x_micbias_control(component, micb_num, req, false);
 
-	if (req == MICB_DISABLE)
+	if ((!ret && req == MICB_DISABLE) || (ret && req == MICB_ENABLE))
 		__wcd934x_cdc_mclk_enable(wcd, false);
 
 	return ret;
@@ -4252,6 +4449,8 @@ static const struct snd_kcontrol_new aif3_slim_cap_mixer[] = {
 };
 
 static const struct snd_kcontrol_new wcd934x_snd_controls[] = {
+	SOC_ENUM_EXT("CLK MODE", wcd934x_clk_mode, wcd934x_clk_mode_get,
+		     wcd934x_clk_mode_put),
 	/* Gain Controls */
 	SOC_SINGLE_TLV("EAR PA Volume", WCD934X_ANA_EAR, 4, 4, 1, ear_pa_gain),
 	SOC_SINGLE_TLV("HPHL Volume", WCD934X_HPH_L_EN, 0, 24, 1, line_gain),
@@ -5862,6 +6061,8 @@ static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
 			 &rx_mix_tx_mux[7]),
 	SND_SOC_DAPM_MUX("RX MIX TX8 MUX", SND_SOC_NOPM, 0, 0,
 			 &rx_mix_tx_mux[8]),
+	SND_SOC_DAPM_SUPPLY("TX MCLK", SND_SOC_NOPM, 0, 0, wcd934x_tx_clk_event,
+			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_INPUT("AMIC1"),
 	SND_SOC_DAPM_INPUT("AMIC2"),
 	SND_SOC_DAPM_INPUT("AMIC3"),
@@ -6156,7 +6357,7 @@ static const struct snd_soc_dapm_route wcd934x_audio_map[] = {
 	WCD934X_WDMA3_CH_PATH(2),
 	WCD934X_WDMA3_CH_PATH(3),
 	{ "WDMA3_ON_OFF", "Switch", "WDMA3 Channel Mixer" },
-	{ "WDMA3_ON_OFF", NULL, "MCLK" },
+	{ "WDMA3_ON_OFF", NULL, "TX MCLK" },
 	{ "WDMA3_OUT", NULL, "WDMA3_ON_OFF" },
 
 	{"CDC_IF TX0 MUX", "DEC0", "ADC MUX0"},
@@ -6324,6 +6525,62 @@ put_mux:
 	return ret;
 }
 
+#if IS_ENABLED(CONFIG_SND_SOC_WCD934X_WDSP)
+static int wcd934x_wdsp_master_bind(struct device *dev)
+{
+	struct wcd934x_codec *wcd = dev_get_drvdata(dev);
+
+	return wcd934x_wdsp_bind(dev, &wcd->wdsp);
+}
+
+static void wcd934x_wdsp_master_unbind(struct device *dev)
+{
+	struct wcd934x_codec *wcd = dev_get_drvdata(dev);
+
+	wcd934x_wdsp_unbind(wcd->wdsp);
+	wcd->wdsp = NULL;
+}
+
+static const struct component_master_ops wcd934x_wdsp_master_ops = {
+	.bind = wcd934x_wdsp_master_bind,
+	.unbind = wcd934x_wdsp_master_unbind,
+};
+
+static void wcd934x_remove_wdsp(void *data)
+{
+	component_master_del(data, &wcd934x_wdsp_master_ops);
+}
+
+static int wcd934x_add_wdsp(struct device *dev)
+{
+	struct component_match *match = NULL;
+	struct device_node *np;
+	int ret;
+
+	np = of_parse_phandle(dev->parent->of_node, "qcom,wdsp-spi", 0);
+	if (!np)
+		return 0;
+	if (!of_device_is_available(np)) {
+		of_node_put(np);
+		return 0;
+	}
+
+	component_match_add_release(dev, &match, component_release_of,
+				    component_compare_of, np);
+	ret = component_master_add_with_match(dev, &wcd934x_wdsp_master_ops,
+					      match);
+	if (ret)
+		return ret;
+
+	return devm_add_action_or_reset(dev, wcd934x_remove_wdsp, dev);
+}
+#else
+static inline int wcd934x_add_wdsp(struct device *dev)
+{
+	return 0;
+}
+#endif
+
 static int wcd934x_codec_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -6338,6 +6595,7 @@ static int wcd934x_codec_probe(struct platform_device *pdev)
 	wcd->dev = dev;
 	wcd->regmap = data->regmap;
 	wcd->extclk = data->extclk;
+	wcd->tx_clk_active = WCD934X_TX_CLK_OFF;
 	wcd->sdev = to_slim_device(data->dev);
 	mutex_init(&wcd->sysclk_mutex);
 	mutex_init(&wcd->micb_lock);
@@ -6378,9 +6636,16 @@ static int wcd934x_codec_probe(struct platform_device *pdev)
 	wcd934x_register_mclk_output(wcd);
 	platform_set_drvdata(pdev, wcd);
 
-	return devm_snd_soc_register_component(dev, &wcd934x_component_drv,
-					       wcd934x_slim_dais,
-					       ARRAY_SIZE(wcd934x_slim_dais));
+	ret = devm_snd_soc_register_component(dev, &wcd934x_component_drv,
+					      wcd934x_slim_dais,
+					      ARRAY_SIZE(wcd934x_slim_dais));
+	if (ret)
+		return ret;
+
+	ret = wcd934x_add_wdsp(dev);
+	if (ret)
+		dev_warn(dev, "Failed to register WDSP: %d\n", ret);
+	return 0;
 }
 
 static const struct platform_device_id wcd934x_driver_id[] = {
@@ -6397,6 +6662,30 @@ static struct platform_driver wcd934x_codec_driver = {
 	}
 };
 
-module_platform_driver(wcd934x_codec_driver);
+static int __init wcd934x_init(void)
+{
+	int ret;
+
+	if (IS_ENABLED(CONFIG_SND_SOC_WCD934X_WDSP)) {
+		ret = spi_register_driver(&wcd934x_wdsp_spi_driver);
+		if (ret)
+			return ret;
+	}
+
+	ret = platform_driver_register(&wcd934x_codec_driver);
+	if (ret && IS_ENABLED(CONFIG_SND_SOC_WCD934X_WDSP))
+		spi_unregister_driver(&wcd934x_wdsp_spi_driver);
+	return ret;
+}
+module_init(wcd934x_init);
+
+static void __exit wcd934x_exit(void)
+{
+	platform_driver_unregister(&wcd934x_codec_driver);
+	if (IS_ENABLED(CONFIG_SND_SOC_WCD934X_WDSP))
+		spi_unregister_driver(&wcd934x_wdsp_spi_driver);
+}
+module_exit(wcd934x_exit);
+
 MODULE_DESCRIPTION("WCD934x codec driver");
 MODULE_LICENSE("GPL v2");
