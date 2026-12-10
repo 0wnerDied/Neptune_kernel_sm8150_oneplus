@@ -2,6 +2,7 @@
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/netdevice.h>
+#include <net/gro.h>
 #include <net/gro_cells.h>
 #include <net/hotdata.h>
 
@@ -9,9 +10,17 @@ struct gro_cell {
 	struct sk_buff_head	napi_skbs;
 	struct napi_struct	napi;
 	local_lock_t		bh_lock;
+	u32			batch;
 };
 
-int gro_cells_receive(struct gro_cells *gcells, struct sk_buff *skb)
+struct gro_cell_cb {
+	u32 batch;
+};
+
+#define GRO_CELL_CB(skb) ((struct gro_cell_cb *)(skb)->cb)
+
+int gro_cells_receive_batch(struct gro_cells *gcells, struct sk_buff *skb,
+			    u32 batch)
 {
 	struct net_device *dev = skb->dev;
 	bool have_bh_lock = false;
@@ -41,6 +50,7 @@ drop:
 		goto unlock;
 	}
 
+	GRO_CELL_CB(skb)->batch = batch;
 	__skb_queue_tail(&cell->napi_skbs, skb);
 	if (skb_queue_len(&cell->napi_skbs) == 1)
 		napi_schedule(&cell->napi);
@@ -52,6 +62,12 @@ unlock:
 		local_unlock_nested_bh(&gcells->cells->bh_lock);
 	rcu_read_unlock();
 	return res;
+}
+EXPORT_SYMBOL_GPL(gro_cells_receive_batch);
+
+int gro_cells_receive(struct gro_cells *gcells, struct sk_buff *skb)
+{
+	return gro_cells_receive_batch(gcells, skb, 0);
 }
 EXPORT_SYMBOL(gro_cells_receive);
 
@@ -68,6 +84,10 @@ static int gro_cell_poll(struct napi_struct *napi, int budget)
 		__local_unlock_nested_bh(&cell->bh_lock);
 		if (!skb)
 			break;
+		if (cell->batch != GRO_CELL_CB(skb)->batch) {
+			napi_gro_flush(napi, false);
+			cell->batch = GRO_CELL_CB(skb)->batch;
+		}
 		napi_gro_receive(napi, skb);
 		work_done++;
 	}
