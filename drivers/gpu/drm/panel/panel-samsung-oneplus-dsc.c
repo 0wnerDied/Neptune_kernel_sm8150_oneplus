@@ -2004,20 +2004,19 @@ static const struct drm_display_mode samsung_oneplus_dsc_90hz_mode = {
 	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
 };
 
-static const u8 samsung_oneplus_dsc_pps_cmd[] = {
-	0x0a, 0x10, 0x00, 0x00, 0x89, 0x30, 0x80, 0x0c,
-	0x30, 0x05, 0xa0, 0x00, 0x41, 0x02, 0xd0, 0x02,
-	0xd0, 0x02, 0x00, 0x02, 0xc2, 0x00, 0x20, 0x06,
-	0x58, 0x00, 0x0a, 0x00, 0x0f, 0x01, 0xe0, 0x01,
-	0x2d, 0x18, 0x00, 0x10, 0xf0, 0x03, 0x0c, 0x20,
-	0x00, 0x06, 0x0b, 0x0b, 0x33, 0x0e, 0x1c, 0x2a,
-	0x38, 0x46, 0x54, 0x62, 0x69, 0x70, 0x77, 0x79,
-	0x7b, 0x7d, 0x7e, 0x01, 0x02, 0x01, 0x00, 0x09,
-	0x40, 0x09, 0xbe, 0x19, 0xfc, 0x19, 0xfa, 0x19,
-	0xf8, 0x1a, 0x38, 0x1a, 0x78, 0x1a, 0xb6, 0x2a,
-	0xb6, 0x2a, 0xf4, 0x2a, 0xf4, 0x4b, 0x34, 0x63,
-	0x74, 0x00,
-};
+static int samsung_oneplus_dsc_send_pps_hs(struct samsung_oneplus_dsc *ctx)
+{
+	struct drm_dsc_picture_parameter_set pps;
+	unsigned long saved_flags = ctx->dsi->mode_flags;
+	int ret;
+
+	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	ret = mipi_dsi_picture_parameter_set(ctx->dsi, &pps);
+	ctx->dsi->mode_flags = saved_flags;
+
+	return ret;
+}
 
 static int samsung_oneplus_gamma_apply(struct samsung_oneplus_dsc *ctx);
 
@@ -2082,9 +2081,6 @@ static int samsung_oneplus_seamless_switch(void *data,
 				     0x00, 0x00, 0x05, 0x9f),
 			DSC_DCS_LONG(0, MIPI_DCS_SET_PAGE_ADDRESS,
 				     0x00, 0x00, 0x0c, 0x2f),
-			{ MIPI_DSI_DCS_LONG_WRITE, 0,
-			  sizeof(samsung_oneplus_dsc_pps_cmd),
-			  samsung_oneplus_dsc_pps_cmd },
 			{ MIPI_DSI_DCS_SHORT_WRITE_PARAM, 0,
 			  sizeof(control_display), control_display },
 			{ MIPI_DSI_DCS_LONG_WRITE, 0, sizeof(lock), lock },
@@ -2099,6 +2095,10 @@ static int samsung_oneplus_seamless_switch(void *data,
 			return ret;
 		}
 	}
+
+	ret = samsung_oneplus_dsc_send_pps_hs(ctx);
+	if (ret < 0)
+		return ret;
 
 	WRITE_ONCE(ctx->control_display, new_ctrl);
 	samsung_oneplus_publish_vrefresh(ctx, vrefresh);
@@ -2241,7 +2241,10 @@ static int samsung_oneplus_dsc_read_stage(struct samsung_oneplus_dsc *ctx)
 	if (lock_ctx.accum_err)
 		return lock_ctx.accum_err;
 	if (ret != 1) {
-		dev_dbg(&ctx->dsi->dev, "Panel stage read returned %zd\n", ret);
+		dev_warn(&ctx->dsi->dev,
+			 "Panel stage read returned %zd, defaulting to standard OSC\n",
+			 ret);
+		ctx->oscillator = SAMSUNG_ONEPLUS_OSC_STANDARD;
 		return 0;
 	}
 
@@ -2512,8 +2515,6 @@ static int samsung_oneplus_dsc_on(struct samsung_oneplus_dsc *ctx)
 
 	mipi_dsi_compression_mode_multi(&dsi_ctx, true);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc3, 0x00);
-	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, samsung_oneplus_dsc_pps_cmd,
-					sizeof(samsung_oneplus_dsc_pps_cmd));
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_usleep_range(&dsi_ctx, 10000, 11000);
 	if (!dsi_ctx.accum_err && ctx->oscillator == SAMSUNG_ONEPLUS_OSC_UNREAD) {
@@ -2584,7 +2585,6 @@ static int samsung_oneplus_dsc_off(struct samsung_oneplus_dsc *ctx)
 
 static int samsung_oneplus_dsc_start(struct samsung_oneplus_dsc *ctx)
 {
-	struct drm_dsc_picture_parameter_set pps;
 	struct device *dev = &ctx->dsi->dev;
 	int ret;
 
@@ -2597,9 +2597,8 @@ static int samsung_oneplus_dsc_start(struct samsung_oneplus_dsc *ctx)
 		return ret;
 	}
 
-	/* The downstream display path sends a generated PPS after panel-on. */
-	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
-	ret = mipi_dsi_picture_parameter_set(ctx->dsi, &pps);
+	/* Transmit generated PRE_SCR PPS in high-speed mode after panel-on. */
+	ret = samsung_oneplus_dsc_send_pps_hs(ctx);
 	if (ret < 0) {
 		dev_err(dev, "Failed to transmit DSC PPS: %d\n", ret);
 		return ret;
@@ -2615,13 +2614,20 @@ static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
 	int ret;
 
 	lockdep_assert_held(&ctx->io_lock);
-	ret = regulator_bulk_enable(ARRAY_SIZE(samsung_oneplus_dsc_supplies),
-				    ctx->supplies);
+	ret = regulator_enable(ctx->supplies[0].consumer);
 	if (ret < 0) {
-		dev_err(dev, "Failed to enable regulators: %d\n", ret);
+		dev_err(dev, "Failed to enable vddio regulator: %d\n", ret);
 		return ret;
 	}
 	msleep(20);
+
+	ret = regulator_enable(ctx->supplies[1].consumer);
+	if (ret < 0) {
+		regulator_disable(ctx->supplies[0].consumer);
+		dev_err(dev, "Failed to enable avdd regulator: %d\n", ret);
+		return ret;
+	}
+	msleep(5);
 
 	u8 new_ctrl = samsung_oneplus_dsc_control_display(ctx);
 
@@ -2645,8 +2651,12 @@ static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
 
 	if (ctx->oscillator == SAMSUNG_ONEPLUS_OSC_UNREAD) {
 		ret = samsung_oneplus_dsc_read_stage(ctx);
-		if (ret)
-			goto disable_supplies;
+		if (ret) {
+			dev_warn(dev,
+				 "Failed to read panel stage (%d), defaulting to standard OSC\n",
+				 ret);
+			ctx->oscillator = SAMSUNG_ONEPLUS_OSC_STANDARD;
+		}
 	}
 
 	if (ctx->dci_p3_mode) {
@@ -3083,7 +3093,7 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "Failed to get regulators\n");
 
-	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(ctx->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 				     "Failed to get reset-gpios\n");
