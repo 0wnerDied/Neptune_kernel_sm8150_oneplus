@@ -6,12 +6,13 @@
  */
 
 #include <linux/aperture.h>
+#include <linux/iommu.h>
 #include <linux/kthread.h>
 #include <linux/sched/mm.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <uapi/linux/sched/types.h>
 
-#include <drm/drm_atomic.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_mode_config.h>
 #include <drm/drm_vblank.h>
@@ -23,79 +24,10 @@
 #include "msm_kms.h"
 #include "msm_mmu.h"
 
-static struct drm_atomic_commit *
-msm_kms_atomic_state_alloc(struct drm_device *dev)
-{
-	struct msm_drm_private *priv = dev->dev_private;
-	struct msm_kms *kms = priv->kms;
-	struct drm_atomic_commit *state;
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(kms->recycled_state); i++) {
-		state = xchg(&kms->recycled_state[i], NULL);
-		if (!state)
-			continue;
-		if (unlikely(work_busy(&state->commit_work))) {
-			if (cmpxchg(&kms->recycled_state[i], NULL, state) != NULL) {
-				drm_atomic_commit_default_release(state);
-				kfree(state);
-			}
-			continue;
-		}
-		kref_init(&state->ref);
-		state->allow_modeset = true;
-		state->legacy_cursor_update = false;
-		state->async_update = false;
-		state->duplicated = false;
-		state->checked = false;
-		state->plane_color_pipeline = false;
-		state->acquire_ctx = NULL;
-		memset(state->crtcs, 0,
-		       sizeof(*state->crtcs) * dev->mode_config.num_crtc);
-		if (state->connectors && state->num_connector)
-			memset(state->connectors, 0,
-			       sizeof(*state->connectors) * state->num_connector);
-		drm_dev_get(dev);
-		return state;
-	}
-
-	state = kzalloc_obj(*state);
-	if (!state)
-		return NULL;
-
-	if (drm_atomic_commit_init(dev, state) < 0) {
-		kfree(state);
-		return NULL;
-	}
-
-	return state;
-}
-
-static void msm_kms_atomic_state_free(struct drm_atomic_commit *state)
-{
-	struct drm_device *dev = state->dev;
-	struct msm_drm_private *priv = dev->dev_private;
-	struct msm_kms *kms = priv->kms;
-	unsigned int i;
-
-	if (dev->registered) {
-		for (i = 0; i < ARRAY_SIZE(kms->recycled_state); i++) {
-			if (!READ_ONCE(kms->recycled_state[i]) &&
-			    cmpxchg(&kms->recycled_state[i], NULL, state) == NULL)
-				return;
-		}
-	}
-
-	drm_atomic_commit_default_release(state);
-	kfree(state);
-}
-
 static const struct drm_mode_config_funcs mode_config_funcs = {
 	.fb_create = msm_framebuffer_create,
 	.atomic_check = msm_atomic_check,
 	.atomic_commit = drm_atomic_helper_commit,
-	.atomic_state_alloc = msm_kms_atomic_state_alloc,
-	.atomic_state_free = msm_kms_atomic_state_free,
 };
 
 static const struct drm_mode_config_helper_funcs mode_config_helper_funcs = {
@@ -251,11 +183,14 @@ static int msm_kms_fault_handler(void *arg, unsigned long iova, int flags, void 
 struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_dev)
 {
 	struct drm_gpuvm *vm;
+	struct msm_gem_vm *msm_vm;
 	struct msm_mmu *mmu;
 	struct device *mdp_dev = dev->dev;
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 	struct device *iommu_dev;
+	struct iommu_resv_region *entry;
+	LIST_HEAD(resv_regions);
 
 	/*
 	 * IOMMUs can be a part of MDSS device tree binding, or the
@@ -282,7 +217,33 @@ struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_de
 		return vm;
 	}
 
-	msm_mmu_set_fault_handler(to_msm_vm(vm)->mmu, kms, msm_kms_fault_handler);
+	msm_vm = to_msm_vm(vm);
+	iommu_get_resv_regions(iommu_dev, &resv_regions);
+	mutex_lock(&msm_vm->mmu_lock);
+	list_for_each_entry(entry, &resv_regions, list) {
+		u64 start = max_t(u64, ALIGN_DOWN(entry->start, SZ_4K), 0x1000ULL);
+		u64 end = min_t(u64, ALIGN((u64)entry->start + entry->length, SZ_4K),
+				0x100000000ULL);
+		struct msm_gem_resv_node *resv;
+
+		if (end <= start)
+			continue;
+
+		resv = kzalloc(sizeof(*resv), GFP_KERNEL);
+		if (!resv)
+			continue;
+
+		resv->node.start = start;
+		resv->node.size = end - start;
+		if (drm_mm_reserve_node(&msm_vm->mm, &resv->node))
+			kfree(resv);
+		else
+			list_add_tail(&resv->list, &msm_vm->resv_nodes);
+	}
+	mutex_unlock(&msm_vm->mmu_lock);
+	iommu_put_resv_regions(iommu_dev, &resv_regions);
+
+	msm_mmu_set_fault_handler(msm_vm->mmu, kms, msm_kms_fault_handler);
 
 	return vm;
 }
@@ -328,17 +289,6 @@ void msm_drm_kms_uninit(struct device *dev)
 	pm_runtime_put_sync(dev);
 
 	if (kms) {
-		unsigned int i;
-
-		for (i = 0; i < ARRAY_SIZE(kms->recycled_state); i++) {
-			struct drm_atomic_commit *recycled =
-				xchg(&kms->recycled_state[i], NULL);
-
-			if (recycled) {
-				drm_atomic_commit_default_release(recycled);
-				kfree(recycled);
-			}
-		}
 		kmem_cache_destroy(kms->vblank_work_cache);
 		kms->vblank_work_cache = NULL;
 	}

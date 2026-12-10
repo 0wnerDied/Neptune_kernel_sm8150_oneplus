@@ -281,6 +281,8 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
 		 * go ahead and signal that it is done:
 		 */
 		drm_atomic_helper_commit_hw_done(state);
+		if (crtc_mask)
+			msm_mdss_release_boot_handoff(dev->dev);
 		drm_atomic_helper_cleanup_planes(dev, state);
 
 		trace_msm_atomic_commit_tail_finish(async, crtc_mask);
@@ -318,6 +320,8 @@ fallback:
 	kms->funcs->disable_commit(kms);
 
 	drm_atomic_helper_commit_hw_done(state);
+	if (crtc_mask)
+		msm_mdss_release_boot_handoff(dev->dev);
 	drm_atomic_helper_cleanup_planes(dev, state);
 
 	trace_msm_atomic_commit_tail_finish(async, crtc_mask);

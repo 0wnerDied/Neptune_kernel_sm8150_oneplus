@@ -172,7 +172,6 @@ struct msm_kms {
 	struct workqueue_struct *wq;
 	struct msm_drm_thread event_thread[MAX_CRTCS];
 
-	struct drm_atomic_commit *recycled_state[2];
 	struct kmem_cache *vblank_work_cache;
 };
 
