@@ -44,6 +44,11 @@
 			no-map;
 		};
 
+		bootloader_log_mem: memory@9fff7000 {
+			reg = <0 0x9fff7000 0 0x9000>;
+			no-map;
+		};
+
 		memory@a4c00000 {
 			reg = <0 0xa4c00000 0 0x3c00000>;
 			no-map;
@@ -52,10 +57,17 @@
 		ramoops@a9800000 {
 			compatible = "ramoops";
 			reg = <0 0xa9800000 0 0x400000>;
+			no-map;
 			record-size = <0x40000>;
 			console-size = <0x40000>;
-			ftrace-size = <0x40000>;
+			ftrace-size = <0>;
 			pmsg-size = <0x200000>;
+			ecc-size = <0x0>;
+		};
+
+		param_mem: param_mem@ac200000 {
+			reg = <0 0xac200000 0 0x100000>;
+			no-map;
 		};
 
 		rmtfs_mem: memory@f2900000 {
@@ -68,6 +80,10 @@
 			qcom,vmid = <QCOM_SCM_VMID_MSS_MSA>;
 		};
 	};
+};
+
+&aop_cmd_db {
+	qcom,dict-addr = <0x0c3f000c>;
 };
 
 &xbl_mem {
@@ -140,18 +156,22 @@
 		vreg_s5a_2p0: smps5 {
 			regulator-min-microvolt = <1904000>;
 			regulator-max-microvolt = <2040000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
 		};
 
 		vreg_s6a_0p9: smps6 {
 			regulator-min-microvolt = <920000>;
 			regulator-max-microvolt = <1128000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
 		};
 
 		vdda_wcss_pll:
 		vreg_l1a_0p75: ldo1 {
 			regulator-min-microvolt = <752000>;
 			regulator-max-microvolt = <752000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_LPM>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vdd_pdphy:
@@ -193,6 +213,7 @@
 			regulator-min-microvolt = <880000>;
 			regulator-max-microvolt = <880000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
 		};
 
 		vreg_l6a_1p2: ldo6 {
@@ -204,7 +225,9 @@
 		vreg_l7a_1p8: ldo7 {
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_LPM>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vddpx_10:
@@ -212,12 +235,17 @@
 			regulator-min-microvolt = <1200000>;
 			regulator-max-microvolt = <1200000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
 		};
 
 		vreg_l10a_2p5: ldo10 {
 			regulator-min-microvolt = <2504000>;
 			regulator-max-microvolt = <2960000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vreg_l11a_0p8: ldo11 {
@@ -237,6 +265,7 @@
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
 		};
 
 		vreg_l13a_2p7: ldo13 {
@@ -249,6 +278,7 @@
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1880000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-boot-on;
 		};
 
 		vreg_l15a_1p7: ldo15 {
@@ -267,6 +297,9 @@
 			regulator-min-microvolt = <2856000>;
 			regulator-max-microvolt = <3008000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 		};
 	};
 
@@ -308,7 +341,7 @@
 		vreg_l1c_1p8: ldo1 {
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			qcom,xob;
 		};
 
 		vdda_wcss_adcdac_1:
@@ -316,7 +349,9 @@
 		vreg_l2c_1p3: ldo2 {
 			regulator-min-microvolt = <1304000>;
 			regulator-max-microvolt = <1304000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_LPM>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vdda_hv_ebi0:
@@ -329,6 +364,7 @@
 			regulator-min-microvolt = <1200000>;
 			regulator-max-microvolt = <1200000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
 		};
 
 		vddpx_5:
@@ -355,19 +391,22 @@
 		vreg_l7c_3p0: ldo7 {
 			regulator-min-microvolt = <2856000>;
 			regulator-max-microvolt = <3104000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_LPM>;
 		};
 
 		vreg_l8c_1p8: ldo8 {
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			qcom,xob;
 		};
 
 		vreg_l9c_2p9: ldo9 {
 			regulator-min-microvolt = <2704000>;
 			regulator-max-microvolt = <2960000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vreg_l10c_3p3: ldo10 {
@@ -379,7 +418,9 @@
 		vreg_l11c_3p3: ldo11 {
 			regulator-min-microvolt = <3000000>;
 			regulator-max-microvolt = <3312000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_LPM>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 		};
 	};
 
@@ -390,11 +431,14 @@
 		vdd-s1-supply = <&vph_pwr>;
 		vdd-s2-supply = <&vreg_bob>;
 
+		vdd-l1-supply = <&vreg_s8c_1p3>;
 		vdd-l2-supply = <&vreg_s8c_1p3>;
+		vdd-l3-supply = <&vreg_s8c_1p3>;
+		vdd-l4-supply = <&vreg_s8c_1p3>;
 		vdd-l5-l6-supply = <&vreg_bob>;
 
 		vreg_l2f_1p2: ldo2 {
-			regulator-min-microvolt = <1200000>;
+			regulator-min-microvolt = <1000000>;
 			regulator-max-microvolt = <1200000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
@@ -402,15 +446,41 @@
 		vreg_l5f_2p85: ldo5 {
 			regulator-min-microvolt = <2800000>;
 			regulator-max-microvolt = <2800000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			qcom,xob;
 		};
 
 		vreg_l6f_2p85: ldo6 {
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			qcom,xob;
 			regulator-min-microvolt = <2856000>;
 			regulator-max-microvolt = <2856000>;
 		};
 	};
+};
+
+&cluster_sleep_0 {
+	/* 6724 us residency + 3263 us entry latency = 9987 us total */
+	min-residency-us = <6724>;
+};
+
+&gcc {
+	protected-clocks = <GCC_QSPI_CNOC_PERIPH_AHB_CLK>,
+			   <GCC_QSPI_CORE_CLK>,
+			   <GCC_QSPI_CORE_CLK_SRC>,
+			   <GCC_PRNG_AHB_CLK>,
+			   <GCC_QUPV3_WRAP0_S2_CLK>,
+			   <GCC_QUPV3_WRAP0_S2_CLK_SRC>,
+			   <GCC_QUPV3_WRAP0_S6_CLK>,
+			   <GCC_QUPV3_WRAP0_S6_CLK_SRC>,
+			   <GCC_QUPV3_WRAP1_S5_CLK>,
+			   <GCC_QUPV3_WRAP1_S5_CLK_SRC>;
+};
+
+&lmh_cluster0 {
+	status = "disabled";
+};
+
+&lmh_cluster1 {
+	status = "disabled";
 };
 
 &qupv3_id_1 {
@@ -418,6 +488,10 @@
 };
 
 &pon {
+	qcom,system-reset;
+	mode-bootloader = <0x2>;
+	mode-recovery = <0x1>;
+
 	pwrkey {
 		status = "okay";
 	};
@@ -428,15 +502,88 @@
 		debounce = <15625>;
 		bias-pull-up;
 		linux,code = <KEY_VOLUMEDOWN>;
+		wakeup-source;
+		status = "okay";
 	};
 };
 
+&refgen {
+	regulator-always-on;
+	regulator-boot-on;
+};
+
+&soc {
+	sram@146bd000 {
+		/delete-property/ compatible;
+		reg = <0 0x146bd000 0 0x2000>;
+		ranges = <0 0 0x146bd000 0x2000>;
+	};
+
+	imem@146bf000 {
+		compatible = "qcom,sm8150-imem", "syscon", "simple-mfd";
+		reg = <0 0x146bf000 0 0x1000>;
+
+		reboot-mode {
+			compatible = "syscon-reboot-mode";
+			offset = <0x65c>;
+			mode-normal = <0x77665501>;
+			mode-bootloader = <0x77665500>;
+			mode-recovery = <0x77665502>;
+			mode-rtc = <0x77665503>;
+			mode-ftm = <0x77665504>;
+			mode-wlan = <0x77665505>;
+			mode-rf = <0x77665506>;
+			mode-mos = <0x77665507>;
+			mode-dm-verity-device-corrupted = <0x77665508>;
+			mode-dm-verity-enforcing = <0x77665509>;
+			mode-keys-clear = <0x7766550a>;
+			mode-sbllowmemtest = <0x7766550b>;
+			mode-sblmemtest = <0x7766550b>;
+			mode-usermemaging = <0x7766550b>;
+		};
+	};
+};
+
+&pm8150_gpios {
+	gpio-reserved-ranges = <1 1>, <4 1>, <7 1>;
+};
+
+&pm8150b_gpios {
+	gpio-reserved-ranges = <2 2>, <6 1>;
+};
+
+&pm8150l_gpios {
+	gpio-reserved-ranges = <6 1>;
+};
+
+&crypto {
+	status = "disabled";
+};
+
+&cryptobam {
+	status = "disabled";
+};
+
+&dcc {
+	status = "disabled";
+};
+
 &tlmm {
-	gpio-reserved-ranges = <0 4>, <126 4>;
+	gpio-reserved-ranges = <0 4>, <4 2>, <83 2>, <126 4>;
+
+	ufs_reset_default: ufs-reset-state {
+		pins = "ufs_reset";
+		bias-pull-down;
+		drive-strength = <8>;
+	};
 };
 
 &ufs_mem_hc {
+	limit-gear-rate = "rate-a";
 	status = "okay";
+
+	pinctrl-0 = <&ufs_reset_default>;
+	pinctrl-names = "default";
 
 	reset-gpios = <&tlmm 175 GPIO_ACTIVE_LOW>;
 
@@ -457,6 +604,8 @@
 
 &usb_1_hsphy {
 	status = "okay";
+	clocks = <&rpmhcc RPMH_CXO_CLK_A>;
+	clock-names = "ref";
 	vdda-pll-supply = <&vdd_usb_hs_core>;
 	vdda33-supply = <&vdda_usb_hs_3p1>;
 	vdda18-supply = <&vdda_usb_hs_1p8>;
@@ -464,8 +613,8 @@
 
 &usb_1_qmpphy {
 	status = "okay";
-	vdda-phy-supply = <&vreg_l3c_1p2>;
-	vdda-pll-supply = <&vdda_usb_ss_dp_core_1>;
+	vdda-phy-supply = <&vdda_usb_ss_dp_core_1>;
+	vdda-pll-supply = <&vreg_l3c_1p2>;
 };
 
 &usb_1 {
@@ -474,4 +623,68 @@
 
 &usb_1_dwc3 {
 	dr_mode = "peripheral";
+};
+
+&cpu0_crit {
+	type = "hot";
+};
+
+&cpu1_crit {
+	type = "hot";
+};
+
+&cpu2_crit {
+	type = "hot";
+};
+
+&cpu3_crit {
+	type = "hot";
+};
+
+&cpu4_top_crit {
+	type = "hot";
+};
+
+&cpu5_top_crit {
+	type = "hot";
+};
+
+&cpu6_top_crit {
+	type = "hot";
+};
+
+&cpu7_top_crit {
+	type = "hot";
+};
+
+&cpu4_bottom_crit {
+	type = "hot";
+};
+
+&cpu5_bottom_crit {
+	type = "hot";
+};
+
+&cpu6_bottom_crit {
+	type = "hot";
+};
+
+&cpu7_bottom_crit {
+	type = "hot";
+};
+
+&cluster0_crit {
+	type = "hot";
+};
+
+&cluster1_crit {
+	type = "hot";
+};
+
+&gpu_top_crit {
+	type = "hot";
+};
+
+&gpu_bottom_crit {
+	type = "hot";
 };
