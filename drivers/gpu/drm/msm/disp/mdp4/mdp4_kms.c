@@ -549,7 +549,7 @@ static void mdp4_remove(struct platform_device *pdev)
 
 static const struct of_device_id mdp4_dt_match[] = {
 	{ .compatible = "qcom,mdp4" },
-	{ /* sentinel */ }
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, mdp4_dt_match);
 

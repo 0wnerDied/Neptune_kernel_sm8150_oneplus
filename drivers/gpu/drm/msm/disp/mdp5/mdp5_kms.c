@@ -899,7 +899,7 @@ static const struct of_device_id mdp5_dt_match[] = {
 	{ .compatible = "qcom,mdp5", },
 	/* to support downstream DT files */
 	{ .compatible = "qcom,mdss_mdp", },
-	{}
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, mdp5_dt_match);
 
