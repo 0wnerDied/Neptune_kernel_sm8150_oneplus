@@ -27,6 +27,7 @@ properties:
       - const: bat-ov
       - const: wdog-bark
       - const: usbin-icl-change
+          - const: usbin-src-change
 
   io-channels:
     items:

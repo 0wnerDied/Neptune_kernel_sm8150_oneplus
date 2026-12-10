@@ -4614,6 +4614,13 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 		if (ret)
 			return ret;
 	}
+	if (device_property_match_string(chip->dev, "interrupt-names",
+					 "usbin-src-change") >= 0) {
+		ret = smb_init_irq(chip, NULL, "usbin-src-change",
+				   smb_handle_supply_change);
+		if (ret)
+			return ret;
+	}
 
 	ret = devm_device_init_wakeup(chip->dev);
 	if (ret)
@@ -4694,12 +4701,15 @@ static int smb_probe(struct platform_device *pdev)
 				return dev_err_probe(chip->dev, PTR_ERR(chip->usb_vbus_cutoff),
 						     "Failed to get VBUS cutoff GPIO\n");
 
-			rc = regmap_clear_bits(chip->regmap,
-					       chip->base + USBIN_OPTIONS_1_CFG,
-					       HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT |
-					       HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT);
+			rc = regmap_update_bits(chip->regmap,
+						chip->base + USBIN_OPTIONS_1_CFG,
+						HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT |
+						HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT |
+						AUTO_SRC_DETECT_BIT,
+						AUTO_SRC_DETECT_BIT);
 			if (rc)
-				return dev_err_probe(chip->dev, rc, "Failed to disable HVDCP\n");
+				return dev_err_probe(chip->dev, rc,
+						     "Failed to configure USB source detection\n");
 
 			/* IRQs and sysfs can queue work while probing. */
 			INIT_DELAYED_WORK(&chip->usb_therm_work, smb5_usb_therm_work);
