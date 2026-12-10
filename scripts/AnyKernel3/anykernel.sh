@@ -12,9 +12,8 @@ do.cleanup=1
 do.cleanuponabort=0
 device.name1=OnePlus7Pro
 device.name2=guacamole
-device.name3=guacamoleb
-device.name4=OnePlus7ProTMO
-device.name5=guacamolet
+device.name3=OnePlus7ProTMO
+device.name4=guacamolet
 supported.versions=14
 '; } # end properties
 
@@ -27,6 +26,18 @@ patch_vbmeta_flag=auto;
 ## AnyKernel methods (DO NOT CHANGE)
 # import patching functions/variables - see for reference
 . tools/ak3-core.sh;
+
+verify_device_project() {
+  local project
+
+  project=$(getprop ro.boot.project_name 2>/dev/null)
+  if [ -z "$project" ]; then
+    project=$(sed -nE 's/(^|.* )androidboot\.project_name=([^ ]*).*/\2/p' /proc/cmdline)
+  fi
+  if ! grep -Fqx -- "$project" "$home/guacamole-projects"; then
+    abort "Unsupported OnePlus board project ($project). Aborting..."
+  fi
+}
 
 read_hex_bytes() {
   od -An -tx1 -j"$2" -N"$3" "$1" | tr 'A-F\n\t' 'a-f  ' | tr -s ' ' | sed 's/^ //; s/ $//'
@@ -138,6 +149,7 @@ patch_userdebug_sepolicy_cil() {
 }
 
 ## Pre-flash payload validation
+verify_device_project
 [ -f "$home/Image" ] || [ -f "$home/Image.gz" ] || abort "Missing Image or Image.gz in package. Aborting..."
 [ ! -e "$home/Image-dtb" ] && [ ! -e "$home/Image.gz-dtb" ] || abort "Refusing concatenated Image-dtb/Image.gz-dtb. Aborting..."
 [ -f "$home/dtb" ] || abort "Missing standalone dtb in package. Aborting..."

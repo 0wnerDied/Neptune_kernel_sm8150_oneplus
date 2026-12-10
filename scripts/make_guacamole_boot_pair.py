@@ -32,7 +32,8 @@ DTBO_TABLE_MAGIC = 0xD7B7AB1E
 DTBO_HEADER_SIZE = 32
 DTBO_ENTRY_SIZE = 32
 EXPECTED_DTBO_COUNT = 58
-GUACAMOLE_PROJECT_IDS = frozenset({18821, 18831})
+GUACAMOLE_PROJECTS = Path(__file__).resolve().with_name("AnyKernel3") / "guacamole-projects"
+GUACAMOLE_PROJECT_IDS = frozenset(int(pid) for pid in GUACAMOLE_PROJECTS.read_text().split())
 
 FDT_MAGIC = 0xD00DFEED
 FDT_BEGIN_NODE = 1
