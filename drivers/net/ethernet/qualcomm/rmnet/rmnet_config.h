@@ -35,6 +35,7 @@ struct rmnet_egress_agg_params {
 struct rmnet_port {
 	struct net_device *dev;
 	u32 data_format;
+	atomic_t dl_batch;
 	u8 nr_rmnet_devs;
 	u8 rmnet_mode;
 	struct hlist_head muxed_ep[RMNET_MAX_LOGICAL_EP];
