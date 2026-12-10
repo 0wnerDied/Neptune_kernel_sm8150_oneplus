@@ -3073,7 +3073,6 @@ static int zram_add(void)
 		.features			= BLK_FEAT_STABLE_WRITES |
 						  BLK_FEAT_SYNCHRONOUS,
 	};
-	const char *disk_prefix = "zram";
 	struct zram *zram;
 	int ret, device_id;
 
@@ -3107,11 +3106,13 @@ static int zram_add(void)
 	zram->disk->flags |= GENHD_FL_NO_PART;
 	zram->disk->fops = &zram_devops;
 	zram->disk->private_data = zram;
-	if (IS_ENABLED(CONFIG_ZRAM_GUACAMOLE_VBSWAP) && !device_id &&
+	if (IS_ENABLED(CONFIG_ZRAM_GUACAMOLE_VBSWAP) && device_id == 1 &&
 	    of_machine_is_compatible("oneplus,guacamole"))
-		disk_prefix = "vbswap";
-	snprintf(zram->disk->disk_name, sizeof(zram->disk->disk_name), "%s%d",
-		 disk_prefix, device_id);
+		strscpy(zram->disk->disk_name, "vbswap0",
+			sizeof(zram->disk->disk_name));
+	else
+		snprintf(zram->disk->disk_name, sizeof(zram->disk->disk_name),
+			 "zram%d", device_id);
 	zram_comp_params_reset(zram);
 	comp_algorithm_set(zram, ZRAM_PRIMARY_COMP, default_compressor);
 
@@ -3295,6 +3296,11 @@ static int __init zram_init(void)
 		cpuhp_remove_multi_state(CPUHP_ZCOMP_PREPARE);
 		return -EBUSY;
 	}
+
+	if (IS_ENABLED(CONFIG_ZRAM_GUACAMOLE_VBSWAP) &&
+	    of_machine_is_compatible("oneplus,guacamole") &&
+	    num_devices < 2)
+		num_devices = 2;
 
 	while (num_devices != 0) {
 		mutex_lock(&zram_index_mutex);
