@@ -1778,6 +1778,25 @@ static irqreturn_t dsi_host_irq(int irq, void *ptr)
 	return IRQ_HANDLED;
 }
 
+int msm_dsi_host_enable_supplies(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	return regulator_bulk_enable(msm_host->cfg_hnd->cfg->num_regulators,
+				     msm_host->supplies);
+}
+
+void msm_dsi_host_disable_supplies(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	int ret;
+
+	ret = regulator_bulk_disable(msm_host->cfg_hnd->cfg->num_regulators,
+				     msm_host->supplies);
+	if (ret)
+		dev_err(&msm_host->pdev->dev, "failed to disable supplies: %d\n", ret);
+}
+
 static void dsi_host_hold_boot_link(struct msm_dsi_host *msm_host)
 {
 	struct device *dev = &msm_host->pdev->dev;
@@ -1795,13 +1814,19 @@ static void dsi_host_hold_boot_link(struct msm_dsi_host *msm_host)
 	    !(dsi_read(msm_host, REG_DSI_CTRL) & DSI_CTRL_ENABLE))
 		goto put_runtime;
 
-	ret = msm_host->cfg_hnd->ops->link_clk_enable(msm_host);
+	ret = msm_dsi_host_enable_supplies(&msm_host->base);
 	if (ret)
 		goto put_runtime;
+
+	ret = msm_host->cfg_hnd->ops->link_clk_enable(msm_host);
+	if (ret)
+		goto disable_supplies;
 
 	WRITE_ONCE(msm_host->boot_link_held, true);
 	return;
 
+disable_supplies:
+	msm_dsi_host_disable_supplies(&msm_host->base);
 put_runtime:
 	pm_runtime_put(dev);
 }
@@ -1813,6 +1838,7 @@ static void dsi_host_release_boot_link(struct msm_dsi_host *msm_host)
 
 	WRITE_ONCE(msm_host->boot_link_held, false);
 	msm_host->cfg_hnd->ops->link_clk_disable(msm_host);
+	msm_dsi_host_disable_supplies(&msm_host->base);
 	pm_runtime_put(&msm_host->pdev->dev);
 }
 
@@ -2814,17 +2840,9 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 
 	msm_host->byte_intf_clk_div_2 = phy_shared_timings->byte_intf_clk_div_2;
 
-	ret = regulator_bulk_enable(msm_host->cfg_hnd->cfg->num_regulators,
-				    msm_host->supplies);
-	if (ret) {
-		pr_err("%s:Failed to enable vregs.ret=%d\n",
-			__func__, ret);
-		goto unlock_ret;
-	}
-
 	ret = pm_runtime_resume_and_get(&msm_host->pdev->dev);
 	if (ret)
-		goto fail_disable_reg;
+		goto unlock_ret;
 
 	msm_dsi_sfpb_config(msm_host, true);
 	ret = cfg_hnd->ops->link_clk_set_rate(msm_host);
@@ -2857,9 +2875,6 @@ fail_disable_clk:
 fail_put_runtime:
 	msm_dsi_sfpb_config(msm_host, false);
 	pm_runtime_put(&msm_host->pdev->dev);
-fail_disable_reg:
-	regulator_bulk_disable(msm_host->cfg_hnd->cfg->num_regulators,
-			       msm_host->supplies);
 unlock_ret:
 	mutex_unlock(&msm_host->dev_mutex);
 	return ret;
@@ -2882,9 +2897,6 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 
 	cfg_hnd->ops->link_clk_disable(msm_host);
 	pm_runtime_put(&msm_host->pdev->dev);
-
-	regulator_bulk_disable(msm_host->cfg_hnd->cfg->num_regulators,
-			       msm_host->supplies);
 
 	msm_dsi_sfpb_config(msm_host, false);
 
