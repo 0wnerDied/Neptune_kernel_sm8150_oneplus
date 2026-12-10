@@ -22,11 +22,17 @@ struct oneplus_factory_mode {
 
 static const struct oneplus_factory_mode factory_modes[] __initconst = {
 	{ "ftm_at", MSM_BOOT_MODE__FACTORY },
+	{ "factory2", MSM_BOOT_MODE__FACTORY },
 	{ "ftm_rf", MSM_BOOT_MODE__RF },
+	{ "ftmrf", MSM_BOOT_MODE__RF },
 	{ "ftm_wlan", MSM_BOOT_MODE__WLAN },
+	{ "ftmwifi", MSM_BOOT_MODE__WLAN },
 	{ "ftm_mos", MSM_BOOT_MODE__MOS },
+	{ "ftmmos", MSM_BOOT_MODE__MOS },
 	{ "ftm_recovery", MSM_BOOT_MODE__RECOVERY },
+	{ "ftmrecovery", MSM_BOOT_MODE__RECOVERY },
 	{ "ftm_aging", MSM_BOOT_MODE__AGING },
+	{ "ftmaging", MSM_BOOT_MODE__AGING },
 };
 
 enum oem_boot_mode get_boot_mode(void)
@@ -56,13 +62,12 @@ static int __init oneplus_factory_mode_setup(char *value)
 {
 	unsigned int i;
 
-	if (!factory_mode_present) {
-		factory_mode_present = true;
-		boot_mode = MSM_BOOT_MODE__NORMAL;
-	}
+	if (!value || !*value || !strcmp(value, "normal") || !strcmp(value, "0"))
+		return 1;
 
 	for (i = 0; i < ARRAY_SIZE(factory_modes); i++) {
 		if (strstarts(value, factory_modes[i].name)) {
+			factory_mode_present = true;
 			boot_mode = factory_modes[i].mode;
 			break;
 		}
@@ -71,6 +76,18 @@ static int __init oneplus_factory_mode_setup(char *value)
 	return 1;
 }
 __setup("androidboot.ftm_mode=", oneplus_factory_mode_setup);
+
+static int __init oneplus_oplus_factory_mode_setup(char *value)
+{
+	return oneplus_factory_mode_setup(value);
+}
+__setup("oplusboot.ftm_mode=", oneplus_oplus_factory_mode_setup);
+
+static int __init oneplus_oplus_ftm_mode_setup(char *value)
+{
+	return oneplus_factory_mode_setup(value);
+}
+__setup("oplus_ftm_mode=", oneplus_oplus_ftm_mode_setup);
 
 static int __init oneplus_boot_mode_setup(char *value)
 {
@@ -85,6 +102,12 @@ static int __init oneplus_boot_mode_setup(char *value)
 }
 __setup("androidboot.mode=", oneplus_boot_mode_setup);
 
+static int __init oneplus_oplus_boot_mode_setup(char *value)
+{
+	return oneplus_boot_mode_setup(value);
+}
+__setup("oplusboot.mode=", oneplus_oplus_boot_mode_setup);
+
 static int __init oneplus_project_setup(char *value)
 {
 	int id;
@@ -95,6 +118,18 @@ static int __init oneplus_project_setup(char *value)
 	return 1;
 }
 __setup("androidboot.project_name=", oneplus_project_setup);
+
+static int __init oneplus_prjname_setup(char *value)
+{
+	return oneplus_project_setup(value);
+}
+__setup("androidboot.prjname=", oneplus_prjname_setup);
+
+static int __init oneplus_oplus_prjname_setup(char *value)
+{
+	return oneplus_project_setup(value);
+}
+__setup("oplusboot.prjname=", oneplus_oplus_prjname_setup);
 
 static int __init oneplus_second_board_setup(char *value)
 {

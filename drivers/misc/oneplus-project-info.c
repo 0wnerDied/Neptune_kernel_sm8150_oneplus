@@ -5,9 +5,11 @@
 #define pr_fmt(fmt) "oneplus-project-info: " fmt
 
 #include <linux/array_size.h>
+#include <linux/atomic.h>
 #include <linux/build_bug.h>
 #include <linux/cleanup.h>
 #include <linux/ctype.h>
+#include <linux/device.h>
 #include <linux/err.h>
 #include <linux/gpio/consumer.h>
 #include <linux/init.h>
@@ -17,32 +19,42 @@
 #include <linux/math.h>
 #include <linux/minmax.h>
 #include <linux/mm.h>
+#include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/oneplus/boot_mode.h>
 #include <linux/platform_device.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
+#include <linux/slab.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/stddef.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/types.h>
+#include <linux/uaccess.h>
 
 #include "oneplus-project-info.h"
 
+#define SMEM_PROJECT			135
 #define SMEM_PROJECT_INFO		136
+#define OCDT_VERSION_1_0		1
+#define OPLUS_MAX_OCP			6
+#define OPLUS_FEATURE_COUNT		10
 #define SECURE_BOOT1_PHYS		0x0078607c
 
 #define DEFAULT_PROJECT_NAME		"18821"
 #define DEFAULT_PRJ_VERSION		2
 #define DEFAULT_HW_VERSION		22
+#define DEFAULT_OPLUS_PCB_VERSION	15
 #define DEFAULT_RF_V1			1
 #define DEFAULT_PLATFORM_ID		339
 #define DEFAULT_DDR_MANUFACTURE_ID	1
 #define DEFAULT_DDR_ROW			16
 #define DEFAULT_DDR_COLUMN		10
+#define ALS_CALI_DEFAULT_VALUE		1000
 
 struct smem_project_info {
 	char project_name[8];
@@ -79,16 +91,53 @@ struct project_info_name_entry {
 	const char *name;
 };
 
+struct oplus_project_bcdt {
+	u32 project_no;
+	u32 dtsi_no;
+	u32 audio_idx;
+	u32 feature[OPLUS_FEATURE_COUNT];
+};
+
+struct oplus_project_scdt {
+	u32 oplus_boot_mode;
+	u32 rf;
+	u32 pcb;
+	u8 pmic_ocp[OPLUS_MAX_OCP];
+	u8 operator;
+	u8 reserved[15];
+};
+
+struct oplus_project_ecdt {
+	u32 version;
+	u32 is_confidential;
+};
+
+struct oplus_project_ocdt {
+	u32 version;
+	struct oplus_project_bcdt bcdt;
+	struct oplus_project_scdt scdt;
+	struct oplus_project_ecdt ecdt;
+};
+
 struct project_info_state {
 	struct mutex lock;
 	struct smem_project_info smem;
+	u32 features[OPLUS_FEATURE_COUNT];
+	u32 oplus_boot_mode;
+	u32 eng_version;
+	u32 is_confidential;
 	char project_name[16];
 	char serialno[32];
 	u32 secboot_status;
 	bool smem_loaded;
+	bool ocdt_loaded;
 	struct kobject *root_kobj;
 	struct kobject *comp_kobj;
 	struct proc_dir_entry *devinfo_dir;
+	struct proc_dir_entry *oplus_version_dir;
+	struct proc_dir_entry *oppo_version_link;
+	struct proc_dir_entry *sensor_dir;
+	struct proc_dir_entry *als_cali_dir;
 };
 
 static const struct project_info_name_entry ddr_vendors[] = {
@@ -241,6 +290,28 @@ static bool __init cmdline_get_param(const char *key, char *out, size_t out_len)
 	return false;
 }
 
+static bool __init cmdline_get_project_name(char *out, size_t out_len)
+{
+	static const char *const keys[] = {
+		"androidboot.project_name=",
+		"androidboot.prjname=",
+		"androidboot.prj_version=",
+		"project_name=",
+	};
+	char val[32];
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(keys); i++) {
+		if (cmdline_get_param(keys[i], val, sizeof(val)) &&
+		    strcmp(val, "0")) {
+			strscpy(out, val, out_len);
+			return true;
+		}
+	}
+
+	return false;
+}
+
 static void __init project_info_parse_cmdline(struct project_info_state *st)
 {
 	char val[32];
@@ -253,8 +324,7 @@ static void __init project_info_parse_cmdline(struct project_info_state *st)
 		snprintf(st->project_name, sizeof(st->project_name), "%d", project);
 #endif
 
-	if (cmdline_get_param("androidboot.project_name=", val, sizeof(val)))
-		strscpy(st->project_name, val, sizeof(st->project_name));
+	cmdline_get_project_name(st->project_name, sizeof(st->project_name));
 
 	if (cmdline_get_param("androidboot.hw_version=", val, sizeof(val)) &&
 	    !kstrtou32(val, 0, &num))
@@ -276,6 +346,7 @@ static void __init project_info_parse_cmdline(struct project_info_state *st)
 static void project_info_load_smem_locked(struct project_info_state *st)
 {
 #if IS_REACHABLE(CONFIG_QCOM_SMEM)
+	const struct oplus_project_ocdt *ocdt;
 	const struct smem_project_info *raw;
 	size_t size = 0;
 	size_t name_len;
@@ -283,18 +354,42 @@ static void project_info_load_smem_locked(struct project_info_state *st)
 	if (smp_load_acquire(&st->smem_loaded) || !qcom_smem_is_available())
 		return;
 
+	ocdt = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_PROJECT, &size);
+	if (!IS_ERR_OR_NULL(ocdt) && size >= sizeof(*ocdt) &&
+	    ocdt->version == OCDT_VERSION_1_0 && ocdt->bcdt.project_no) {
+		snprintf(st->project_name, sizeof(st->project_name), "%u",
+			 ocdt->bcdt.project_no);
+		st->smem.hw_version = ocdt->scdt.pcb;
+		st->smem.rf_v1 = ocdt->scdt.rf;
+		st->smem.modem = ocdt->scdt.rf;
+		st->smem.operator = ocdt->scdt.operator;
+		st->smem.feature_id = ocdt->bcdt.feature[0];
+		memcpy(st->features, ocdt->bcdt.feature, sizeof(st->features));
+		st->oplus_boot_mode = ocdt->scdt.oplus_boot_mode;
+		st->eng_version = ocdt->ecdt.version;
+		st->is_confidential = ocdt->ecdt.is_confidential;
+		st->ocdt_loaded = true;
+		smp_store_release(&st->smem_loaded, true);
+		return;
+	}
+
+	size = 0;
 	raw = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_PROJECT_INFO, &size);
 	if (IS_ERR_OR_NULL(raw) ||
 	    size < offsetofend(struct smem_project_info, platform_id))
 		return;
 
 	memcpy(&st->smem, raw, min(size, sizeof(st->smem)));
+	st->features[0] = st->smem.feature_id;
 	if (st->smem.project_name[0]) {
 		name_len = strnlen(st->smem.project_name,
 				   sizeof(st->smem.project_name));
-		name_len = min(name_len, sizeof(st->project_name) - 1);
-		memcpy(st->project_name, st->smem.project_name, name_len);
-		st->project_name[name_len] = '\0';
+		if (name_len &&
+		    !(name_len == 1 && st->smem.project_name[0] == '0')) {
+			name_len = min(name_len, sizeof(st->project_name) - 1);
+			memcpy(st->project_name, st->smem.project_name, name_len);
+			st->project_name[name_len] = '\0';
+		}
 	}
 	smp_store_release(&st->smem_loaded, true);
 #endif
@@ -313,7 +408,7 @@ static void __init project_info_init_secboot(struct project_info_state *st)
 {
 	void __iomem *base;
 
-	if (!st->smem_loaded || !of_machine_is_compatible("qcom,sm8150"))
+	if (!of_machine_is_compatible("qcom,sm8150"))
 		return;
 
 	base = ioremap(SECURE_BOOT1_PHYS, sizeof(u32));
@@ -581,26 +676,37 @@ int oneplus_project_set_rf(enum oneplus_rf_field field, bool enabled)
 	u32 factory;
 
 	guard(mutex)(&pinfo.lock);
+	if (!qcom_smem_is_available())
+		return -EPROBE_DEFER;
+
 	live = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_PROJECT_INFO, &size);
-	if (IS_ERR(live))
-		return PTR_ERR(live);
-	if (size < offsetofend(struct smem_project_info, rf_v3))
+	if (IS_ERR(live)) {
+		if (PTR_ERR(live) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		if (PTR_ERR(live) != -ENOENT)
+			return PTR_ERR(live);
+		live = NULL;
+	} else if (size < offsetofend(struct smem_project_info, rf_v3)) {
 		return -EINVAL;
+	}
 
 	switch (field) {
 	case ONEPLUS_RF_FACTORY_MODE:
 		factory = enabled ? 2 : 0;
-		WRITE_ONCE(live->rf_v2, factory);
+		if (live)
+			WRITE_ONCE(live->rf_v2, factory);
 		WRITE_ONCE(pinfo.smem.rf_v2, factory);
 		break;
 	case ONEPLUS_RF_CABLE_STATE:
-		WRITE_ONCE(live->rf_v3, enabled);
+		if (live)
+			WRITE_ONCE(live->rf_v3, enabled);
 		WRITE_ONCE(pinfo.smem.rf_v3, enabled);
 		break;
 	}
 
 	/* Publish the configuration before a modem restart can consume it. */
-	wmb();
+	if (live)
+		wmb();
 	return 0;
 }
 #endif
@@ -630,9 +736,17 @@ static int oneplus_aboard_probe(struct platform_device *pdev)
 
 	version = (high << 1) | low;
 	guard(mutex)(&pinfo.lock);
+	if (!qcom_smem_is_available())
+		return -EPROBE_DEFER;
+
 	live = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_PROJECT_INFO, &size);
-	if (IS_ERR(live))
+	if (IS_ERR(live)) {
+		if (PTR_ERR(live) == -ENOENT) {
+			WRITE_ONCE(pinfo.smem.a_board_version, version);
+			return 0;
+		}
 		return dev_err_probe(dev, PTR_ERR(live), "get project info SMEM\n");
+	}
 	if (size < offsetofend(struct smem_project_info, a_board_version))
 		return dev_err_probe(dev, -EINVAL, "project info SMEM is too short\n");
 
@@ -656,17 +770,460 @@ static struct platform_driver oneplus_aboard_driver = {
 	},
 };
 
+static int oplus_version_prj_name_show(struct seq_file *m, void *v)
+{
+	project_info_ensure_smem(&pinfo);
+	seq_printf(m, "%s\n", pinfo.project_name);
+	return 0;
+}
+
+static int oplus_version_pcb_version_show(struct seq_file *m, void *v)
+{
+	u32 val;
+
+	project_info_ensure_smem(&pinfo);
+	val = READ_ONCE(pinfo.smem.hw_version);
+	seq_printf(m, "%u\n", val ? val : DEFAULT_OPLUS_PCB_VERSION);
+	return 0;
+}
+
+static int oplus_version_bootmode_show(struct seq_file *m, void *v)
+{
+	u32 mode = 0;
+
+	project_info_ensure_smem(&pinfo);
+	if (READ_ONCE(pinfo.ocdt_loaded))
+		mode = READ_ONCE(pinfo.oplus_boot_mode);
+#if IS_ENABLED(CONFIG_ONEPLUS_BOOT_MODE)
+	else
+		mode = (u32)get_boot_mode();
+#endif
+	seq_printf(m, "%u\n", mode);
+	return 0;
+}
+
+static int oplus_version_rf_type_show(struct seq_file *m, void *v)
+{
+	project_info_ensure_smem(&pinfo);
+	seq_printf(m, "%u\n", READ_ONCE(pinfo.smem.rf_v1));
+	return 0;
+}
+
+static int oplus_version_modem_type_show(struct seq_file *m, void *v)
+{
+	project_info_ensure_smem(&pinfo);
+	seq_printf(m, "%u\n", READ_ONCE(pinfo.smem.modem));
+	return 0;
+}
+
+static int oplus_version_operator_name_show(struct seq_file *m, void *v)
+{
+	project_info_ensure_smem(&pinfo);
+	seq_printf(m, "%u\n", READ_ONCE(pinfo.smem.operator));
+	return 0;
+}
+
+static int oplus_version_secure_type_show(struct seq_file *m, void *v)
+{
+	u32 val;
+
+	project_info_ensure_smem(&pinfo);
+	val = READ_ONCE(pinfo.secboot_status);
+	if (!val && !smp_load_acquire(&pinfo.smem_loaded))
+		val = 1;
+	seq_printf(m, "%u\n", val);
+	return 0;
+}
+
+static int oplus_version_serial_id_show(struct seq_file *m, void *v)
+{
+	u32 val = 0xffffffffU;
+
+	if (kstrtou32(pinfo.serialno, 16, &val))
+		val = 0xffffffffU;
+	seq_printf(m, "0x%x\n", val);
+	return 0;
+}
+
+static int oplus_version_eng_version_show(struct seq_file *m, void *v)
+{
+	project_info_ensure_smem(&pinfo);
+	seq_printf(m, "%u\n", READ_ONCE(pinfo.eng_version));
+	return 0;
+}
+
+static int oplus_version_is_confidential_show(struct seq_file *m, void *v)
+{
+	project_info_ensure_smem(&pinfo);
+	seq_printf(m, "%u\n", READ_ONCE(pinfo.is_confidential));
+	return 0;
+}
+
+static int oplus_version_feature_show(struct seq_file *m, void *v)
+{
+	project_info_ensure_smem(&pinfo);
+	seq_printf(m, "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
+		   READ_ONCE(pinfo.features[0]),
+		   READ_ONCE(pinfo.features[1]),
+		   READ_ONCE(pinfo.features[2]),
+		   READ_ONCE(pinfo.features[3]),
+		   READ_ONCE(pinfo.features[4]),
+		   READ_ONCE(pinfo.features[5]),
+		   READ_ONCE(pinfo.features[6]),
+		   READ_ONCE(pinfo.features[7]),
+		   READ_ONCE(pinfo.features[8]),
+		   READ_ONCE(pinfo.features[9]));
+	return 0;
+}
+
+static int oplus_version_zero_show(struct seq_file *m, void *v)
+{
+	seq_puts(m, "0\n");
+	return 0;
+}
+
+static int oplus_version_one_show(struct seq_file *m, void *v)
+{
+	seq_puts(m, "1\n");
+	return 0;
+}
+
+struct oplus_version_entry {
+	const char *name;
+	int (*show)(struct seq_file *m, void *v);
+};
+
+static const struct oplus_version_entry oplus_version_entries[] = {
+	{ "prjName", oplus_version_prj_name_show },
+	{ "prjVersion", oplus_version_prj_name_show },
+	{ "pcbVersion", oplus_version_pcb_version_show },
+	{ "oplusBootmode", oplus_version_bootmode_show },
+	{ "RFType", oplus_version_rf_type_show },
+	{ "modemType", oplus_version_modem_type_show },
+	{ "operatorName", oplus_version_operator_name_show },
+	{ "secureType", oplus_version_secure_type_show },
+	{ "secureStage", oplus_version_zero_show },
+	{ "ocp", oplus_version_zero_show },
+	{ "serialID", oplus_version_serial_id_show },
+	{ "engVersion", oplus_version_eng_version_show },
+	{ "isConfidential", oplus_version_is_confidential_show },
+	{ "cdt", oplus_version_one_show },
+	{ "feature", oplus_version_feature_show },
+	{ "test", oplus_version_zero_show },
+};
+
+static void __init project_info_init_oplus_version(struct project_info_state *st)
+{
+	bool ssss = saved_command_line &&
+		    strstr(saved_command_line, "simcardnum.doublesim=0");
+	bool no_ese = saved_command_line &&
+		      strstr(saved_command_line, "androidboot.no_ese");
+	const char *telephony_manifest;
+	const char *manifest;
+	size_t i;
+
+	st->oplus_version_dir = proc_mkdir("oplusVersion", NULL);
+	if (!st->oplus_version_dir)
+		return;
+
+	st->oppo_version_link = proc_symlink("oppoVersion", NULL,
+					     "oplusVersion");
+
+	for (i = 0; i < ARRAY_SIZE(oplus_version_entries); i++)
+		proc_create_single(oplus_version_entries[i].name, 0444,
+				   st->oplus_version_dir,
+				   oplus_version_entries[i].show);
+
+	telephony_manifest = ssss ?
+		"/vendor/odm/etc/vintf/telephony_manifest_ssss.xml" :
+		"/vendor/odm/etc/vintf/telephony_manifest_dsds.xml";
+	if (ssss)
+		manifest = no_ese ?
+			"/vendor/odm/etc/vintf/manifest_ssss_noese.xml" :
+			"/vendor/odm/etc/vintf/manifest_ssss.xml";
+	else
+		manifest = no_ese ?
+			"/vendor/odm/etc/vintf/manifest_dsds_noese.xml" :
+			"/vendor/odm/etc/vintf/manifest_dsds.xml";
+
+	proc_symlink("telephony_manifest", st->oplus_version_dir,
+		     telephony_manifest);
+	proc_symlink("manifest", st->oplus_version_dir, manifest);
+}
+
+struct als_cali_node {
+	const char *name;
+	atomic_t value;
+};
+
+static struct als_cali_node als_cali_nodes[] = {
+	{ .name = "red_max_lux", .value = ATOMIC_INIT(ALS_CALI_DEFAULT_VALUE) },
+	{ .name = "green_max_lux", .value = ATOMIC_INIT(ALS_CALI_DEFAULT_VALUE) },
+	{ .name = "blue_max_lux", .value = ATOMIC_INIT(ALS_CALI_DEFAULT_VALUE) },
+	{ .name = "white_max_lux", .value = ATOMIC_INIT(ALS_CALI_DEFAULT_VALUE) },
+	{ .name = "row_coe", .value = ATOMIC_INIT(ALS_CALI_DEFAULT_VALUE) },
+	{ .name = "cali_coe", .value = ATOMIC_INIT(ALS_CALI_DEFAULT_VALUE) },
+};
+
+static int als_cali_show(struct seq_file *m, void *v)
+{
+	struct als_cali_node *node = m->private;
+
+	seq_printf(m, "%d\n", atomic_read(&node->value));
+	return 0;
+}
+
+static int als_cali_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, als_cali_show, pde_data(inode));
+}
+
+static ssize_t als_cali_write(struct file *file, const char __user *buf,
+			      size_t count, loff_t *ppos)
+{
+	struct als_cali_node *node = pde_data(file_inode(file));
+	int val;
+	int ret;
+
+	ret = kstrtoint_from_user(buf, count, 10, &val);
+	if (ret)
+		return ret;
+
+	atomic_set(&node->value, val);
+	return count;
+}
+
+static const struct proc_ops als_cali_ops = {
+	.proc_open = als_cali_open,
+	.proc_read = seq_read,
+	.proc_write = als_cali_write,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
+static void __init project_info_init_als_cali(struct project_info_state *st)
+{
+	size_t i;
+
+	st->sensor_dir = proc_mkdir("sensor", NULL);
+	if (!st->sensor_dir)
+		return;
+
+	st->als_cali_dir = proc_mkdir("als_cali", st->sensor_dir);
+	if (!st->als_cali_dir)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(als_cali_nodes); i++)
+		proc_create_data(als_cali_nodes[i].name, 0664,
+				 st->als_cali_dir, &als_cali_ops,
+				 &als_cali_nodes[i]);
+}
+
+struct sensor_fb_data {
+	u32 adsp_notify;
+	struct platform_device *soc_pdev;
+	struct kobject *soc_kobj;
+	struct kobj_attribute soc_adsp_notify_attr;
+};
+
+static ssize_t adsp_notify_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct sensor_fb_data *fb = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(fb->adsp_notify));
+}
+
+static ssize_t adsp_notify_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct sensor_fb_data *fb = dev_get_drvdata(dev);
+	u32 val;
+	int ret;
+
+	ret = kstrtou32(buf, 0, &val);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(fb->adsp_notify, val);
+	return count;
+}
+static DEVICE_ATTR(adsp_notify, 0664, adsp_notify_show, adsp_notify_store);
+
+static ssize_t soc_adsp_notify_show(struct kobject *kobj,
+				    struct kobj_attribute *attr, char *buf)
+{
+	struct sensor_fb_data *fb = container_of(attr, struct sensor_fb_data,
+						 soc_adsp_notify_attr);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(fb->adsp_notify));
+}
+
+static ssize_t soc_adsp_notify_store(struct kobject *kobj,
+				     struct kobj_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct sensor_fb_data *fb = container_of(attr, struct sensor_fb_data,
+						 soc_adsp_notify_attr);
+	u32 val;
+	int ret;
+
+	ret = kstrtou32(buf, 0, &val);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(fb->adsp_notify, val);
+	return count;
+}
+
+static void sensor_fb_cleanup_soc_compat(void *data)
+{
+	struct sensor_fb_data *fb = data;
+
+	if (fb->soc_kobj) {
+		sysfs_remove_file(fb->soc_kobj, &fb->soc_adsp_notify_attr.attr);
+		kobject_put(fb->soc_kobj);
+		fb->soc_kobj = NULL;
+	}
+	if (fb->soc_pdev) {
+		put_device(&fb->soc_pdev->dev);
+		fb->soc_pdev = NULL;
+	}
+}
+
+static int sensor_fb_setup_soc_compat(struct device *dev,
+				      struct sensor_fb_data *fb)
+{
+	struct device_node *soc_np;
+	struct platform_device *soc_pdev = NULL;
+	struct kobject *kobj;
+	int ret;
+
+	soc_np = of_find_node_by_path("/soc");
+	if (!soc_np)
+		soc_np = of_find_node_by_path("/soc@0");
+	if (soc_np) {
+		soc_pdev = of_find_device_by_node(soc_np);
+		of_node_put(soc_np);
+	}
+	if (!soc_pdev)
+		return 0;
+
+	if (dev->parent == &soc_pdev->dev &&
+	    !strcmp(dev_name(dev), "soc:sensor_fb")) {
+		put_device(&soc_pdev->dev);
+		return 0;
+	}
+
+	fb->soc_pdev = soc_pdev;
+	fb->soc_adsp_notify_attr = (struct kobj_attribute){
+		.attr = { .name = "adsp_notify", .mode = 0664 },
+		.show = soc_adsp_notify_show,
+		.store = soc_adsp_notify_store,
+	};
+	sysfs_attr_init(&fb->soc_adsp_notify_attr.attr);
+
+	kobj = kobject_create_and_add("soc:sensor_fb", &soc_pdev->dev.kobj);
+	if (!kobj) {
+		sensor_fb_cleanup_soc_compat(fb);
+		return -ENOMEM;
+	}
+	ret = sysfs_create_file(kobj, &fb->soc_adsp_notify_attr.attr);
+	if (ret) {
+		kobject_put(kobj);
+		sensor_fb_cleanup_soc_compat(fb);
+		return ret;
+	}
+	fb->soc_kobj = kobj;
+
+	return devm_add_action_or_reset(dev, sensor_fb_cleanup_soc_compat, fb);
+}
+
+static struct attribute *sensor_fb_attrs[] = {
+	&dev_attr_adsp_notify.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(sensor_fb);
+
+static int sensor_fb_probe(struct platform_device *pdev)
+{
+	struct sensor_fb_data *fb;
+	int ret;
+
+	fb = devm_kzalloc(&pdev->dev, sizeof(*fb), GFP_KERNEL);
+	if (!fb)
+		return -ENOMEM;
+
+	platform_set_drvdata(pdev, fb);
+	ret = sensor_fb_setup_soc_compat(&pdev->dev, fb);
+	if (ret)
+		return ret;
+
+	return 0;
+}
+
+static const struct of_device_id sensor_fb_of_match[] = {
+	{ .compatible = "oplus,sensor-feedback" },
+	{ .compatible = "" },
+};
+
+static const struct platform_device_id sensor_fb_id_table[] = {
+	{ .name = "soc:sensor_fb" },
+	{ }
+};
+
+static struct platform_driver sensor_fb_driver = {
+	.probe = sensor_fb_probe,
+	.driver = {
+		.name = "oplus-sensor-feedback",
+		.of_match_table = sensor_fb_of_match,
+		.dev_groups = sensor_fb_groups,
+	},
+	.id_table = sensor_fb_id_table,
+};
+
+static void __init sensor_fb_init(void)
+{
+	struct device_node *np;
+	struct platform_device *pdev;
+	int ret;
+
+	ret = platform_driver_register(&sensor_fb_driver);
+	if (ret) {
+		pr_warn("failed to register sensor_fb driver: %d\n", ret);
+		return;
+	}
+
+	np = of_find_compatible_node(NULL, NULL, "oplus,sensor-feedback");
+	if (np) {
+		of_node_put(np);
+		return;
+	}
+
+	pdev = platform_device_register_simple("soc:sensor_fb",
+					       PLATFORM_DEVID_NONE, NULL, 0);
+	if (IS_ERR(pdev))
+		pr_warn("failed to register fallback sensor_fb device: %ld\n",
+			PTR_ERR(pdev));
+}
+
 static void __init project_info_init_procfs(struct project_info_state *st)
 {
 	st->devinfo_dir = proc_mkdir("devinfo", NULL);
-	if (!st->devinfo_dir)
-		return;
+	if (st->devinfo_dir) {
+		proc_create_single("ddr", 0444, st->devinfo_dir,
+				   devinfo_ddr_show);
+		proc_create_single("ufs", 0444, st->devinfo_dir,
+				   devinfo_ufs_show);
+		proc_create_single("ufs_version", 0444, st->devinfo_dir,
+				   devinfo_ufs_version_show);
+		proc_create_single("tp", 0444, st->devinfo_dir,
+				   devinfo_tp_show);
+	}
 
-	proc_create_single("ddr", 0444, st->devinfo_dir, devinfo_ddr_show);
-	proc_create_single("ufs", 0444, st->devinfo_dir, devinfo_ufs_show);
-	proc_create_single("ufs_version", 0444, st->devinfo_dir,
-			   devinfo_ufs_version_show);
-	proc_create_single("tp", 0444, st->devinfo_dir, devinfo_tp_show);
+	project_info_init_oplus_version(st);
+	project_info_init_als_cali(st);
 }
 
 static int __init oneplus_project_info_init(void)
@@ -700,6 +1257,7 @@ static int __init oneplus_project_info_init(void)
 		goto err_put_comp;
 
 	project_info_init_procfs(&pinfo);
+	sensor_fb_init();
 	pr_info("project=%s hw_id=%u platform_id=%u smem=%u\n",
 		pinfo.project_name, pinfo.smem.hw_version,
 		pinfo.smem.platform_id, pinfo.smem_loaded);

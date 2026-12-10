@@ -66,10 +66,15 @@ int spmi_device_add(struct spmi_device *sdev)
 	const char *format = "%d-%02x";
 	int err;
 
-	if (ctrl->nr == 0 && sdev->usid == 2 &&
+	if (ctrl->nr == 0 &&
 	    of_machine_is_compatible("oneplus,guacamole") &&
-	    of_device_is_compatible(sdev->dev.of_node, "qcom,pm8150b") &&
-	    !strcmp(dev_name(ctrl->dev.parent), "c440000.qcom,spmi"))
+	    !strcmp(dev_name(ctrl->dev.parent), "c440000.qcom,spmi") &&
+	    ((sdev->usid == 0 &&
+	      of_device_is_compatible(sdev->dev.of_node, "qcom,pm8150")) ||
+	     (sdev->usid == 2 &&
+	      of_device_is_compatible(sdev->dev.of_node, "qcom,pm8150b")) ||
+	     (sdev->usid == 5 &&
+	      of_device_is_compatible(sdev->dev.of_node, "qcom,pm8150l"))))
 		format = "spmi%d-%02x";
 
 	err = dev_set_name(&sdev->dev, format, ctrl->nr, sdev->usid);

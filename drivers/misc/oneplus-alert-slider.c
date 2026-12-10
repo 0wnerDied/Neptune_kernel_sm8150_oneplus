@@ -20,6 +20,7 @@
 #include <linux/property.h>
 #include <linux/seq_file.h>
 #include <linux/sysfs.h>
+#include <linux/uaccess.h>
 #include <linux/workqueue.h>
 
 #define SLIDER_DEBOUNCE_MS		15
@@ -180,37 +181,67 @@ static struct attribute *oneplus_slider_attrs[] = {
 };
 ATTRIBUTE_GROUPS(oneplus_slider);
 
-static int oneplus_slider_proc_show(struct seq_file *m, void *v)
-{
-	struct oneplus_slider *slider = m->private;
+static DEFINE_MUTEX(oneplus_slider_proc_lock);
+static struct proc_dir_entry *oneplus_slider_proc_dir;
+static struct oneplus_slider *oneplus_slider_active;
+static char oneplus_slider_calib[128] = "0\n";
 
-	seq_printf(m, "%u\n", READ_ONCE(slider->state));
+static int oneplus_slider_global_proc_show(struct seq_file *m, void *v)
+{
+	enum oneplus_slider_state state = SLIDER_STATE_RING;
+
+	guard(mutex)(&oneplus_slider_proc_lock);
+	if (oneplus_slider_active)
+		state = READ_ONCE(oneplus_slider_active->state);
+	seq_printf(m, "%u\n", state);
 	return 0;
 }
+
+static ssize_t oneplus_slider_calib_read(struct file *file, char __user *buf,
+					 size_t len, loff_t *pos)
+{
+	char out[sizeof(oneplus_slider_calib)];
+
+	scoped_guard(mutex, &oneplus_slider_proc_lock)
+		strscpy(out, oneplus_slider_calib, sizeof(out));
+	return simple_read_from_buffer(buf, len, pos, out, strlen(out));
+}
+
+static ssize_t oneplus_slider_calib_write(struct file *file,
+					  const char __user *buf,
+					  size_t len, loff_t *pos)
+{
+	char tmp[sizeof(oneplus_slider_calib)] = {};
+	size_t n = min(len, sizeof(tmp) - 1);
+
+	if (n && copy_from_user(tmp, buf, n))
+		return -EFAULT;
+
+	guard(mutex)(&oneplus_slider_proc_lock);
+	strscpy(oneplus_slider_calib, tmp, sizeof(oneplus_slider_calib));
+	return len;
+}
+
+static const struct proc_ops oneplus_slider_calib_ops = {
+	.proc_read = oneplus_slider_calib_read,
+	.proc_write = oneplus_slider_calib_write,
+	.proc_lseek = default_llseek,
+};
 
 static void oneplus_slider_remove_proc(void *data)
 {
 	struct oneplus_slider *slider = data;
 
-	proc_remove(slider->proc_dir);
+	guard(mutex)(&oneplus_slider_proc_lock);
+	if (oneplus_slider_active == slider)
+		oneplus_slider_active = NULL;
 }
 
 static int oneplus_slider_setup_proc(struct device *dev,
 				     struct oneplus_slider *slider)
 {
-	struct proc_dir_entry *entry;
-
-	slider->proc_dir = proc_mkdir("tristatekey", NULL);
-	if (!slider->proc_dir)
-		return 0;
-
-	entry = proc_create_single_data("tri_state", 0444, slider->proc_dir,
-					oneplus_slider_proc_show, slider);
-	if (!entry) {
-		proc_remove(slider->proc_dir);
-		slider->proc_dir = NULL;
-		return -ENOMEM;
-	}
+	scoped_guard(mutex, &oneplus_slider_proc_lock)
+		oneplus_slider_active = slider;
 
 	return devm_add_action_or_reset(dev, oneplus_slider_remove_proc, slider);
 }
@@ -382,7 +413,31 @@ static struct platform_driver oneplus_slider_driver = {
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
-module_platform_driver(oneplus_slider_driver);
+static int __init oneplus_slider_init(void)
+{
+	if (IS_ENABLED(CONFIG_PROC_FS)) {
+		oneplus_slider_proc_dir = proc_mkdir("tristatekey", NULL);
+		if (oneplus_slider_proc_dir) {
+			proc_create_single("tri_state", 0444,
+					   oneplus_slider_proc_dir,
+					   oneplus_slider_global_proc_show);
+			proc_create("hall_data_calib", 0666,
+				    oneplus_slider_proc_dir,
+				    &oneplus_slider_calib_ops);
+		}
+	}
+
+	return platform_driver_register(&oneplus_slider_driver);
+}
+module_init(oneplus_slider_init);
+
+static void __exit oneplus_slider_exit(void)
+{
+	platform_driver_unregister(&oneplus_slider_driver);
+	proc_remove(oneplus_slider_proc_dir);
+	oneplus_slider_proc_dir = NULL;
+}
+module_exit(oneplus_slider_exit);
 
 MODULE_DESCRIPTION("OnePlus 7 Pro alert slider driver");
 MODULE_LICENSE("GPL");
