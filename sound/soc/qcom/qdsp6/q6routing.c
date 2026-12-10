@@ -605,7 +605,7 @@ static int q6routing_apply(struct msm_routing_data *data, struct session_data *s
 	}
 
 	if (payload.num_copps) {
-		ret = q6adm_matrix_map(data->dev, path, payload, session->perf_mode);
+		ret = q6adm_matrix_map(data->dev, path, payload, false);
 		if (ret < 0)
 			goto restore_map;
 	}
@@ -633,7 +633,7 @@ static int q6routing_apply(struct msm_routing_data *data, struct session_data *s
 
 restore_map:
 	if (session->map.num_copps)
-		q6adm_matrix_map(data->dev, path, session->map, session->perf_mode);
+		q6adm_matrix_map(data->dev, path, session->map, false);
 close_new:
 	for (i = 0; i < payload.num_copps; i++)
 		q6adm_close(data->dev, copps[i]);
