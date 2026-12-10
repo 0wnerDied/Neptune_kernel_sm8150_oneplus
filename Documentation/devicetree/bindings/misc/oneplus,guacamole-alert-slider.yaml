@@ -23,6 +23,10 @@ properties:
       - description: Vibrate contact at the middle position
       - description: Ring contact at the bottom position
 
+  oneplus,haptics:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Haptic actuator stopped when changing to silent or vibrate.
+
   wakeup-source: true
 
 required:
