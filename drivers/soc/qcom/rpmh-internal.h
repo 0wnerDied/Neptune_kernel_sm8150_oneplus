@@ -8,8 +8,11 @@
 #define __RPM_INTERNAL_H__
 
 #include <linux/bitmap.h>
+#include <linux/jiffies.h>
 #include <linux/wait.h>
 #include <soc/qcom/tcs.h>
+
+#define RPMH_TIMEOUT			msecs_to_jiffies(10000)
 
 #define TCS_TYPE_NR			4
 #define MAX_CMDS_PER_TCS		16
@@ -34,8 +37,11 @@ struct rsc_drv;
  *             an ACTIVE_ONLY transfer).
  *             Start: grab drv->lock, set req, set tcs_in_use, drop drv->lock,
  *                    trigger
- *             End: get irq, access req,
- *                  grab drv->lock, clear tcs_in_use, drop drv->lock
+ *             End: detach req under drv->lock, read the result, release
+ *                  tcs_in_use under drv->lock and notify the client
+ *             Timeout: clear req under drv->lock and synchronize the IRQ
+ *                      before freeing the request.
+ * @started:   Trigger time for detecting missed asynchronous completions.
  * @slots:     Indicates which of @cmd_addr are occupied; only used for
  *             SLEEP / WAKE TCSs.  Things are tightly packed in the
  *             case that (ncpt < MAX_CMDS_PER_TCS).  That is if ncpt = 2 and
@@ -49,6 +55,7 @@ struct tcs_group {
 	int num_tcs;
 	int ncpt;
 	const struct tcs_request *req[MAX_TCS_PER_TYPE];
+	unsigned long started[MAX_TCS_PER_TYPE];
 	DECLARE_BITMAP(slots, MAX_TCS_SLOTS);
 };
 
@@ -59,6 +66,7 @@ struct tcs_group {
  * @cmd: the payload that will be part of the @msg
  * @completion: triggered when request is done
  * @dev: the device making the request
+ * @error: transfer result published before completion
  * @needs_free: check to free dynamically allocated request object
  */
 struct rpmh_request {
@@ -66,6 +74,7 @@ struct rpmh_request {
 	struct tcs_cmd cmd[MAX_RPMH_PAYLOAD];
 	struct completion *completion;
 	const struct device *dev;
+	int error;
 	bool needs_free;
 };
 
@@ -98,6 +107,7 @@ struct rsc_ver {
  * @tcs_base:           Start address of the TCS registers in this controller.
  * @id:                 Instance id in the controller (Direct Resource Voter).
  * @num_tcs:            Number of TCSes in this DRV.
+ * @irq:                Interrupt for completed transfers.
  * @rsc_pm:             CPU PM notifier for controller.
  *                      Used when solver mode is not present.
  * @cpus_in_pm:         Number of CPUs not in idle power collapse.
@@ -109,6 +119,9 @@ struct rsc_ver {
  *                      it was borrowed for an active_only transfer.  You
  *                      must hold the lock in this struct (AKA drv->lock) in
  *                      order to update this.
+ * @check_status:       Check hardware completion on OnePlus SM8150.
+ * @armed_tcs:          Slots triggered by Linux awaiting an interrupt.
+ * @orphan_tcs:         Firmware or timed out transfers awaiting idle.
  * @lock:               Synchronize state of the controller.  If RPMH's cache
  *                      lock will also be held, the order is: drv->lock then
  *                      cache_lock.
@@ -123,11 +136,15 @@ struct rsc_drv {
 	void __iomem *tcs_base;
 	int id;
 	int num_tcs;
+	int irq;
 	struct notifier_block rsc_pm;
 	struct notifier_block genpd_nb;
 	atomic_t cpus_in_pm;
 	struct tcs_group tcs[TCS_TYPE_NR];
 	DECLARE_BITMAP(tcs_in_use, MAX_TCS_NR);
+	unsigned long armed_tcs;
+	unsigned long orphan_tcs;
+	bool check_status;
 	spinlock_t lock;
 	wait_queue_head_t tcs_wait;
 	struct rpmh_ctrlr client;
@@ -136,13 +153,16 @@ struct rsc_drv {
 	u32 *regs;
 };
 
-int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg);
+int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg,
+		       bool cache);
+void rpmh_rsc_cancel(struct rsc_drv *drv, const struct tcs_request *msg);
 int rpmh_rsc_write_ctrl_data(struct rsc_drv *drv,
 			     const struct tcs_request *msg);
 void rpmh_rsc_invalidate(struct rsc_drv *drv);
-void rpmh_rsc_write_next_wakeup(struct rsc_drv *drv);
+int rpmh_rsc_write_next_wakeup(struct rsc_drv *drv);
 
-void rpmh_tx_done(const struct tcs_request *msg);
+int rpmh_cache_write(struct rpmh_ctrlr *ctrlr, const struct tcs_request *msg);
+void rpmh_tx_done(const struct tcs_request *msg, int error);
 int rpmh_flush(struct rpmh_ctrlr *ctrlr);
 
 #endif /* __RPM_INTERNAL_H__ */

@@ -15,11 +15,13 @@
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -145,14 +147,6 @@ enum {
  *  |                      ......                       |
  *  +---------------------------------------------------+
  */
-
-#define USECS_TO_CYCLES(time_usecs)			\
-	xloops_to_cycles((time_usecs) * 0x10C7UL)
-
-static inline unsigned long xloops_to_cycles(u64 xloops)
-{
-	return (xloops * loops_per_jiffy * HZ) >> 32;
-}
 
 static u32 rpmh_rsc_reg_offset_ver_2_7[] = {
 	[RSC_DRV_TCS_OFFSET]		= 672,
@@ -332,55 +326,28 @@ static struct tcs_group *get_tcs_for_msg(struct rsc_drv *drv,
 	return tcs;
 }
 
-/**
- * get_req_from_tcs() - Get a stashed request that was xfering on the given TCS.
- * @drv:    The RSC controller.
- * @tcs_id: The global ID of this TCS.
- *
- * For ACTIVE_ONLY transfers we want to call back into the client when the
- * transfer finishes. To do this we need the "request" that the client
- * originally provided us. This function grabs the request that we stashed
- * when we started the transfer.
- *
- * This only makes sense for ACTIVE_ONLY transfers since those are the only
- * ones we track sending (the only ones we enable interrupts for and the only
- * ones we call back to the client for).
- *
- * Return: The stashed request.
- */
-static const struct tcs_request *get_req_from_tcs(struct rsc_drv *drv,
-						  int tcs_id)
+static int tcs_command_result(struct rsc_drv *drv, int id, const struct tcs_request *req)
 {
-	struct tcs_group *tcs;
-	int i;
+	unsigned int i;
 
-	for (i = 0; i < TCS_TYPE_NR; i++) {
-		tcs = &drv->tcs[i];
-		if (tcs->mask & BIT(tcs_id))
-			return tcs->req[tcs_id - tcs->offset];
+	for (i = 0; i < req->num_cmds; i++) {
+		u32 need = CMD_STATUS_ISSUED;
+		u32 status = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_STATUS], id, i);
+
+		if (req->wait_for_compl || req->cmds[i].wait)
+			need |= CMD_STATUS_COMPL;
+		if ((status & need) != need) {
+			dev_err_ratelimited(drv->dev,
+					    "TCS %d incomplete command %#x, status=%#x\n",
+					    id, req->cmds[i].addr, status);
+			return -EIO;
+		}
 	}
-
-	return NULL;
+	return 0;
 }
 
-/**
- * __tcs_set_trigger() - Start xfer on a TCS or unset trigger on a borrowed TCS
- * @drv:     The controller.
- * @tcs_id:  The global ID of this TCS.
- * @trigger: If true then untrigger/retrigger. If false then just untrigger.
- *
- * In the normal case we only ever call with "trigger=true" to start a
- * transfer. That will un-trigger/disable the TCS from the last transfer
- * then trigger/enable for this transfer.
- *
- * If we borrowed a wake TCS for an active-only transfer we'll also call
- * this function with "trigger=false" to just do the un-trigger/disable
- * before using the TCS for wake purposes again.
- *
- * Note that the AP is only in charge of triggering active-only transfers.
- * The AP never triggers sleep/wake values using this function.
- */
-static void __tcs_set_trigger(struct rsc_drv *drv, int tcs_id, bool trigger)
+/* Prepare the AMC outside the lock. The final trigger publishes ownership. */
+static void tcs_set_amc_mode(struct rsc_drv *drv, int tcs_id, bool active)
 {
 	u32 enable;
 	u32 reg = drv->regs[RSC_DRV_CONTROL];
@@ -396,13 +363,8 @@ static void __tcs_set_trigger(struct rsc_drv *drv, int tcs_id, bool trigger)
 	enable &= ~TCS_AMC_MODE_ENABLE;
 	write_tcs_reg_sync(drv, reg, tcs_id, enable);
 
-	if (trigger) {
-		/* Enable the AMC mode on the TCS and then trigger the TCS */
-		enable = TCS_AMC_MODE_ENABLE;
-		write_tcs_reg_sync(drv, reg, tcs_id, enable);
-		enable |= TCS_AMC_MODE_TRIGGER;
-		write_tcs_reg(drv, reg, tcs_id, enable);
-	}
+	if (active)
+		write_tcs_reg_sync(drv, reg, tcs_id, TCS_AMC_MODE_ENABLE);
 }
 
 /**
@@ -427,6 +389,64 @@ static void enable_tcs_irq(struct rsc_drv *drv, int tcs_id, bool enable)
 	writel_relaxed(data, drv->tcs_base + reg);
 }
 
+static int clear_tcs_irqs(struct rsc_drv *drv, u32 mask)
+{
+	void __iomem *clear = drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR];
+	void __iomem *status = drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS];
+
+	return poll_timeout_us_atomic(writel_relaxed(mask, clear),
+				      !(readl_relaxed(status) & mask), 1, 100, false);
+}
+
+/* An inherited or timed out transfer may finish without another IRQ. */
+static void reap_orphan_tcs(struct rsc_drv *drv)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&drv->lock);
+	for_each_set_bit(i, &drv->orphan_tcs, MAX_TCS_NR) {
+		if (!read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], i))
+			continue;
+
+		tcs_set_amc_mode(drv, i, false);
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i, 0);
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL], i, 0);
+		clear_tcs_irqs(drv, BIT(i));
+		clear_bit(i, drv->tcs_in_use);
+		__clear_bit(i, &drv->orphan_tcs);
+	}
+}
+
+/*
+ * An asynchronous request has no waiter to cancel it after a lost IRQ.
+ * Only a contending sender checks for this case. Give the IRQ a tick,
+ * then require an idle TCS and hardware confirmation for every command.
+ */
+static void reap_async_tcs(struct rsc_drv *drv, struct tcs_group *tcs)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&drv->lock);
+	for_each_set_bit(i, &drv->armed_tcs, MAX_TCS_NR) {
+		unsigned int slot = i - tcs->offset;
+		const struct tcs_request *req = tcs->req[slot];
+
+		if (!req || !container_of_const(req, struct rpmh_request, msg)->needs_free)
+			continue;
+		if (!time_after(jiffies, tcs->started[slot]) ||
+		    !read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], i) ||
+		    (readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]) & BIT(i)) ||
+		    tcs_command_result(drv, i, req))
+			continue;
+
+		__clear_bit(i, &drv->armed_tcs);
+		__set_bit(i, &drv->orphan_tcs);
+		tcs->req[slot] = NULL;
+		trace_rpmh_tx_done(drv, i, req);
+		rpmh_tx_done(req, 0);
+	}
+}
+
 /**
  * tcs_tx_done() - TX Done interrupt handler.
  * @irq: The IRQ number (ignored).
@@ -439,47 +459,77 @@ static void enable_tcs_irq(struct rsc_drv *drv, int tcs_id, bool enable)
  */
 static irqreturn_t tcs_tx_done(int irq, void *p)
 {
+	const struct tcs_request *requests[MAX_TCS_PER_TYPE];
 	struct rsc_drv *drv = p;
-	int i;
+	struct tcs_group *tcs = &drv->tcs[ACTIVE_TCS];
 	unsigned long irq_status;
-	const struct tcs_request *req;
-	u32 reg;
+	u32 reg, unowned;
+	int i;
 
+	if (!tcs->num_tcs)
+		tcs = &drv->tcs[WAKE_TCS];
+
+	spin_lock(&drv->lock);
 	irq_status = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
+	unowned = irq_status & ~drv->armed_tcs;
+	if (unowned)
+		clear_tcs_irqs(drv, unowned);
+	irq_status &= ~unowned;
+	if (drv->orphan_tcs)
+		reap_orphan_tcs(drv);
 
-	for_each_set_bit(i, &irq_status, BITS_PER_TYPE(u32)) {
-		req = get_req_from_tcs(drv, i);
-		if (WARN_ON(!req))
-			goto skip;
+	/* Claim the requests before a timeout can detach their storage. */
+	for_each_set_bit(i, &irq_status, MAX_TCS_NR) {
+		int slot = i - tcs->offset;
 
-		trace_rpmh_tx_done(drv, i, req);
+		if (drv->check_status && !read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], i)) {
+			/* A stale IRQ can race the actual hardware completion. */
+			clear_tcs_irqs(drv, BIT(i));
+			if (!read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], i)) {
+				__clear_bit(i, &irq_status);
+				continue;
+			}
+		}
+		__clear_bit(i, &drv->armed_tcs);
+		requests[slot] = tcs->req[slot];
+		tcs->req[slot] = NULL;
+	}
+	spin_unlock(&drv->lock);
 
-		if (req->is_read) {
-			reg = drv->regs[RSC_DRV_CMD_RESP_DATA];
-			req->cmds[0].data = read_tcs_reg(drv, reg, i);
+	for_each_set_bit(i, &irq_status, MAX_TCS_NR) {
+		const struct tcs_request *req = requests[i - tcs->offset];
+		int error = 0;
+
+		if (req) {
+			if (drv->check_status)
+				error = tcs_command_result(drv, i, req);
+			trace_rpmh_tx_done(drv, i, req);
+			if (!error && req->is_read) {
+				reg = drv->regs[RSC_DRV_CMD_RESP_DATA];
+				req->cmds[0].data = read_tcs_reg(drv, reg, i);
+			}
 		}
 
 		/* Clear AMC trigger & enable modes and
 		 * disable interrupt for this TCS
 		 */
-		__tcs_set_trigger(drv, i, false);
-skip:
+		tcs_set_amc_mode(drv, i, false);
 		/* Reclaim the TCS */
 		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i, 0);
-		writel_relaxed(BIT(i), drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
 		spin_lock(&drv->lock);
+		clear_tcs_irqs(drv, BIT(i));
 		clear_bit(i, drv->tcs_in_use);
 		/*
 		 * Disable interrupt for WAKE TCS to avoid being
 		 * spammed with interrupts coming when the solver
 		 * sends its wake votes.
 		 */
-		if (!drv->tcs[ACTIVE_TCS].num_tcs)
+		if (tcs->type == WAKE_TCS)
 			enable_tcs_irq(drv, i, false);
 		spin_unlock(&drv->lock);
 		wake_up(&drv->tcs_wait);
 		if (req)
-			rpmh_tx_done(req);
+			rpmh_tx_done(req, error);
 	}
 
 	return IRQ_HANDLED;
@@ -526,7 +576,8 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
 		trace_rpmh_send_msg(drv, tcs_id, msg->state, j, msgid, cmd);
 	}
 
-	cmd_enable |= read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
+	if (msg->state != RPMH_ACTIVE_ONLY_STATE)
+		cmd_enable |= read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
 	write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, cmd_enable);
 }
 
@@ -559,10 +610,17 @@ static int check_for_req_inflight(struct rsc_drv *drv, struct tcs_group *tcs,
 	int i = tcs->offset;
 
 	for_each_set_bit_from(i, drv->tcs_in_use, tcs->offset + tcs->num_tcs) {
-		curr_enabled = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i);
+		const struct tcs_request *pending = tcs->req[i - tcs->offset];
+
+		/* The reservation can precede the command register writes. */
+		if (pending)
+			curr_enabled = BIT(pending->num_cmds) - 1;
+		else
+			curr_enabled = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i);
 
 		for_each_set_bit(j, &curr_enabled, MAX_CMDS_PER_TCS) {
-			addr = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_ADDR], i, j);
+			addr = pending ? pending->cmds[j].addr :
+			       read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_ADDR], i, j);
 			for (k = 0; k < msg->num_cmds; k++) {
 				if (cmd_db_match_resource_addr(msg->cmds[k].addr, addr))
 					return -EBUSY;
@@ -619,6 +677,8 @@ static int claim_tcs_for_req(struct rsc_drv *drv, struct tcs_group *tcs,
 	 * The h/w does not like if we send a request to the same address,
 	 * when one is already in-flight or being processed.
 	 */
+	if (drv->orphan_tcs)
+		reap_orphan_tcs(drv);
 	ret = check_for_req_inflight(drv, tcs, msg);
 	if (ret)
 		return ret;
@@ -630,13 +690,13 @@ static int claim_tcs_for_req(struct rsc_drv *drv, struct tcs_group *tcs,
  * rpmh_rsc_send_data() - Write / trigger active-only message.
  * @drv: The controller.
  * @msg: The data to be sent.
+ * @cache: Cache active votes for the wake state.
  *
  * NOTES:
  * - This is only used for "ACTIVE_ONLY" since the limitations of this
  *   function don't make sense for sleep/wake cases.
- * - To do the transfer, we will grab a whole TCS for ourselves--we don't
- *   try to share. If there are none available we'll wait indefinitely
- *   for a free one.
+ * - To do the transfer, we will grab a whole TCS for ourselves. If none
+ *   is available, wait up to RPMH_TIMEOUT for one.
  * - This function will not wait for the commands to be finished, only for
  *   data to be programmed into the RPMh. See rpmh_tx_done() which will
  *   be called when the transfer is fully complete.
@@ -646,12 +706,15 @@ static int claim_tcs_for_req(struct rsc_drv *drv, struct tcs_group *tcs,
  *   the interrupt handler to run. If the interrupts is set to run on the
  *   active CPU this can never happen if interrupts are disabled.
  *
- * Return: 0 on success, -EINVAL on error.
+ * Return: 0 on success, or a negative error code.
  */
-int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
+int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg,
+		       bool cache)
 {
 	struct tcs_group *tcs;
-	int tcs_id;
+	unsigned long deadline;
+	long time_left;
+	int ret, tcs_id;
 
 	might_sleep();
 
@@ -661,10 +724,30 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 
 	spin_lock_irq(&drv->lock);
 
-	/* Wait forever for a free tcs. It better be there eventually! */
-	wait_event_lock_irq(drv->tcs_wait,
-			    (tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
-			    drv->lock);
+	/* Recheck detached votes once per tick within the same budget. */
+	time_left = RPMH_TIMEOUT;
+	deadline = jiffies + time_left;
+	do {
+		long interval = drv->check_status ? 1 : time_left;
+		long left;
+
+		left = wait_event_lock_irq_timeout(drv->tcs_wait,
+						   (tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
+						   drv->lock, interval);
+		if (left)
+			break;
+		if (drv->check_status)
+			reap_async_tcs(drv, tcs);
+		time_left = deadline - jiffies;
+	} while (time_left > 0);
+	if (tcs_id < 0) {
+		unsigned long busy = drv->tcs_in_use[0];
+
+		spin_unlock_irq(&drv->lock);
+		dev_err_ratelimited(drv->dev, "TCS claim timeout for %s %#x, busy=%#lx\n",
+				    msg->is_read ? "read" : "write", msg->cmds[0].addr, busy);
+		return -ETIMEDOUT;
+	}
 
 	tcs->req[tcs_id - tcs->offset] = msg;
 	set_bit(tcs_id, drv->tcs_in_use);
@@ -674,23 +757,84 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 		 * repurposed TCS to avoid triggering them. tcs->slots will be
 		 * cleaned from rpmh_flush() by invoking rpmh_rsc_invalidate()
 		 */
+		spin_lock(&drv->client.cache_lock);
+		drv->client.dirty = true;
+		spin_unlock(&drv->client.cache_lock);
 		write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, 0);
 		enable_tcs_irq(drv, tcs_id, true);
 	}
 	spin_unlock_irq(&drv->lock);
 
-	/*
-	 * These two can be done after the lock is released because:
-	 * - We marked "tcs_in_use" under lock.
-	 * - Once "tcs_in_use" has been marked nobody else could be writing
-	 *   to these registers until the interrupt goes off.
-	 * - The interrupt can't go off until we trigger w/ the last line
-	 *   of __tcs_set_trigger() below.
-	 */
 	__tcs_buffer_write(drv, tcs_id, 0, msg);
-	__tcs_set_trigger(drv, tcs_id, true);
+	tcs_set_amc_mode(drv, tcs_id, true);
 
-	return 0;
+	/* No earlier IRQ may complete a slot while its commands are written. */
+	spin_lock_irq(&drv->lock);
+	ret = clear_tcs_irqs(drv, BIT(tcs_id));
+	if (ret)
+		dev_err_ratelimited(drv->dev, "TCS %d IRQ clear timed out\n", tcs_id);
+	else if (cache)
+		ret = rpmh_cache_write(&drv->client, msg);
+
+	if (!ret) {
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CONTROL], tcs_id,
+			      TCS_AMC_MODE_ENABLE | TCS_AMC_MODE_TRIGGER);
+		tcs->started[tcs_id - tcs->offset] = jiffies;
+		__set_bit(tcs_id, &drv->armed_tcs);
+	}
+	spin_unlock_irq(&drv->lock);
+	if (!ret)
+		return 0;
+
+	/* The slot is reserved but was never triggered. */
+	tcs_set_amc_mode(drv, tcs_id, false);
+	write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, 0);
+	spin_lock_irq(&drv->lock);
+	tcs->req[tcs_id - tcs->offset] = NULL;
+	clear_bit(tcs_id, drv->tcs_in_use);
+	if (tcs->type == WAKE_TCS)
+		enable_tcs_irq(drv, tcs_id, false);
+	spin_unlock_irq(&drv->lock);
+	wake_up(&drv->tcs_wait);
+	return ret;
+}
+
+void rpmh_rsc_cancel(struct rsc_drv *drv, const struct tcs_request *msg)
+{
+	struct tcs_group *tcs = get_tcs_for_msg(drv, msg);
+	u32 status, irq;
+	int i, id;
+
+	if (IS_ERR(tcs))
+		return;
+
+	spin_lock_irq(&drv->lock);
+	for (i = 0; i < tcs->num_tcs; i++) {
+		if (tcs->req[i] == msg) {
+			id = tcs->offset + i;
+			status = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_STATUS], id, 0);
+			irq = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
+			tcs->req[i] = NULL;
+			if (drv->check_status) {
+				__clear_bit(id, &drv->armed_tcs);
+				__set_bit(id, &drv->orphan_tcs);
+				reap_orphan_tcs(drv);
+			}
+			break;
+		}
+	}
+	spin_unlock_irq(&drv->lock);
+
+	/* An IRQ already handling this transfer may still use the request. */
+	synchronize_irq(drv->irq);
+
+	if (i < tcs->num_tcs) {
+		wake_up(&drv->tcs_wait);
+		dev_err_ratelimited(drv->dev,
+				    "TCS %d completion timeout for %s %#x, status=%#x irq=%#x\n",
+				    id, msg->is_read ? "read" : "write", msg->cmds[0].addr,
+				    status, irq);
+	}
 }
 
 /**
@@ -803,35 +947,36 @@ static bool rpmh_rsc_ctrlr_is_busy(struct rsc_drv *drv)
  * rpmh_rsc_write_next_wakeup() - Write next wakeup in CONTROL_TCS.
  * @drv: The controller
  *
- * Writes maximum wakeup cycles when called from suspend.
- * Writes earliest hrtimer wakeup when called from idle.
+ * Use the maximum compare when timekeeping is suspended or no timer is set.
+ *
+ * Return: 0 on success, -ETIME if the idle deadline has passed.
  */
-void rpmh_rsc_write_next_wakeup(struct rsc_drv *drv)
+int rpmh_rsc_write_next_wakeup(struct rsc_drv *drv)
 {
 	ktime_t now, wakeup;
-	u64 wakeup_us, wakeup_cycles = ~0;
+	u64 wakeup_cycles = U64_MAX;
 	u32 lo, hi;
 
 	if (!drv->tcs[CONTROL_TCS].num_tcs || !drv->genpd_nb.notifier_call)
-		return;
+		return 0;
 
-	/* Set highest time when system (timekeeping) is suspended */
 	if (system_state == SYSTEM_SUSPEND)
-		goto exit;
+		goto write_wakeup;
 
-	/* Find the earliest hrtimer wakeup from online cpus */
 	wakeup = dev_pm_genpd_get_next_hrtimer(drv->dev);
+	if (wakeup == KTIME_MAX)
+		goto write_wakeup;
 
-	/* Find the relative wakeup in kernel time scale */
+	/* Sample the counter first so the PDC wakes by the timer deadline. */
+	wakeup_cycles = arch_timer_read_counter();
 	now = ktime_get();
-	wakeup = ktime_sub(wakeup, now);
-	wakeup_us = ktime_to_us(wakeup);
+	if (wakeup <= now)
+		return -ETIME;
 
-	/* Convert the wakeup to arch timer scale */
-	wakeup_cycles = USECS_TO_CYCLES(wakeup_us);
-	wakeup_cycles += arch_timer_read_counter();
+	wakeup_cycles += mul_u64_u32_div(wakeup - now, arch_timer_get_rate(),
+					 NSEC_PER_SEC);
 
-exit:
+write_wakeup:
 	lo = wakeup_cycles & RSC_DRV_CTL_TCS_DATA_LO_MASK;
 	hi = wakeup_cycles >> RSC_DRV_CTL_TCS_DATA_SIZE;
 	hi &= RSC_DRV_CTL_TCS_DATA_HI_MASK;
@@ -839,6 +984,8 @@ exit:
 
 	writel_relaxed(lo, drv->base + RSC_DRV_CTL_TCS_DATA_LO);
 	writel_relaxed(hi, drv->base + RSC_DRV_CTL_TCS_DATA_HI);
+
+	return 0;
 }
 
 /**
@@ -1103,10 +1250,17 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 	spin_lock_init(&drv->lock);
 	init_waitqueue_head(&drv->tcs_wait);
 	bitmap_zero(drv->tcs_in_use, MAX_TCS_NR);
+	/* Firmware may release the trigger before the hardware goes idle. */
+	drv->check_status = oneplus_sm8150_machine() && drv->tcs[ACTIVE_TCS].num_tcs;
+	if (drv->check_status) {
+		drv->orphan_tcs = drv->tcs[ACTIVE_TCS].mask;
+		drv->tcs_in_use[0] = drv->orphan_tcs;
+	}
 
 	irq = platform_get_irq(pdev, drv->id);
 	if (irq < 0)
 		return irq;
+	drv->irq = irq;
 
 	ret = devm_request_irq(&pdev->dev, irq, tcs_tx_done,
 			       IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND,
@@ -1157,7 +1311,7 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 
 static const struct of_device_id rpmh_drv_match[] = {
 	{ .compatible = "qcom,rpmh-rsc", },
-	{ }
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, rpmh_drv_match);
 
