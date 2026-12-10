@@ -144,6 +144,8 @@ struct dma_buf *ion_qseecom_alloc(struct device *dev, size_t len)
 	return dmabuf;
 }
 
+static bool ion_qseecom_pool_owned;
+
 struct device *__init ion_qseecom_pool_init(void)
 {
 	struct device_node *node __free(device_node) =
@@ -165,10 +167,13 @@ struct device *__init ion_qseecom_pool_init(void)
 	if (!pdev)
 		return ERR_PTR(-ENODEV);
 
-	ret = of_reserved_mem_device_init(&pdev->dev);
-	if (ret) {
-		put_device(&pdev->dev);
-		return ERR_PTR(ret);
+	if (!pdev->dev.dma_mem) {
+		ret = of_reserved_mem_device_init(&pdev->dev);
+		if (ret) {
+			put_device(&pdev->dev);
+			return ERR_PTR(ret);
+		}
+		ion_qseecom_pool_owned = true;
 	}
 
 	return &pdev->dev;
@@ -179,6 +184,9 @@ void __init ion_qseecom_pool_release(struct device *dev)
 	if (!dev)
 		return;
 
-	of_reserved_mem_device_release(dev);
+	if (ion_qseecom_pool_owned) {
+		of_reserved_mem_device_release(dev);
+		ion_qseecom_pool_owned = false;
+	}
 	put_device(dev);
 }
