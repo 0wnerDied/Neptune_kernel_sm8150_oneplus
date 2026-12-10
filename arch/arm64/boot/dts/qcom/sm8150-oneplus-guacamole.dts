@@ -2508,6 +2508,10 @@
 	regulator-initial-mode = <RPMH_REGULATOR_MODE_LPM>;
 };
 
+&vreg_s8c_1p3 {
+	regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
+};
+
 #include "sm8150-oneplus-guacamole-display.dtsi"
 #include "sm8150-oneplus-guacamole-modem.dtsi"
 #include "sm8150-oneplus-guacamole-bluetooth.dtsi"
