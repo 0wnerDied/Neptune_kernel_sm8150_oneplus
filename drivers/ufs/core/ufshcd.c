@@ -5256,8 +5256,11 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 	ufshcd_enable_intr(hba, UFSHCD_UIC_MASK);
 
 	ret = ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
-	if (ret)
+	if (ret) {
+		ufshcd_disable_intr(hba, UFSHCD_UIC_MASK);
+		ufshcd_readl(hba, REG_INTERRUPT_ENABLE);
 		ufshcd_hba_stop(hba);
+	}
 	return ret;
 }
 
@@ -5286,8 +5289,10 @@ int ufshcd_hba_enable(struct ufs_hba *hba)
 		}
 
 		ret = ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
-		if (ret)
+		if (ret) {
 			ufshcd_disable_intr(hba, UFSHCD_UIC_MASK);
+			ufshcd_readl(hba, REG_INTERRUPT_ENABLE);
+		}
 	} else {
 		ret = ufshcd_hba_execute_hce(hba);
 	}
@@ -11496,7 +11501,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 		dev_err(hba->dev, "Host controller enable failed\n");
 		ufshcd_print_evt_hist(hba);
 		ufshcd_print_host_state(hba);
-		goto out_release;
+		goto out_free_irq;
 	}
 
 	INIT_DELAYED_WORK(&hba->rpm_dev_flush_recheck_work, ufshcd_rpm_dev_flush_recheck_work);
@@ -11510,7 +11515,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	err = ufshcd_add_scsi_host(hba);
 	if (err)
-		goto out_release;
+		goto out_free_irq;
 
 	/* Hold auto suspend until async scan completes */
 	pm_runtime_get_sync(dev);
@@ -11530,7 +11535,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	err = ufshcd_link_startup(hba);
 	if (err)
-		goto out_release;
+		goto out_free_irq;
 
 	if (hba->mcq_enabled)
 		ufshcd_config_mcq(hba);
@@ -11547,23 +11552,23 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	/* Verify device initialization by sending NOP OUT UPIU */
 	err = ufshcd_verify_dev_init(hba);
 	if (err)
-		goto out_release;
+		goto out_free_irq;
 
 	/* Initiate UFS initialization, and waiting until completion */
 	err = ufshcd_complete_dev_init(hba);
 	if (err)
-		goto out_release;
+		goto out_free_irq;
 
 	err = ufshcd_device_params_init(hba);
 	if (err)
-		goto out_release;
+		goto out_free_irq;
 
 	err = ufshcd_post_device_init(hba);
 
 initialized:
 	ufshcd_process_probe_result(hba, probe_start, err);
 	if (err)
-		goto out_release;
+		goto out_free_irq;
 
 	ufs_sysfs_add_nodes(hba->dev);
 	hba->dme_qos_sysfs_handle = sysfs_get_dirent(hba->dev->kobj.sd,
@@ -11576,6 +11581,8 @@ initialized:
 	ufshcd_pm_qos_init(hba);
 	return 0;
 
+out_free_irq:
+	devm_free_irq(dev, irq, hba);
 out_release:
 	ufshcd_release(hba);
 out_disable:
