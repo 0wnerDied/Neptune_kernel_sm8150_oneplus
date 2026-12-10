@@ -242,6 +242,7 @@ struct vfe_device {
 	struct mutex stream_lock;
 	int stream_count;
 	spinlock_t output_lock;
+	struct camss_camx_ife *camx_rdi;
 	enum vfe_line_id wm_output_map[VFE_175_BUS_WM_COUNT];
 	struct vfe_line line[VFE_LINE_NUM_MAX];
 	u32 reg_update;
@@ -316,6 +317,7 @@ int vfe_reset(struct vfe_device *vfe);
  * Return 0 on success or a negative error code otherwise
  */
 int vfe_disable(struct vfe_line *line);
+void vfe_disable_output_v2(struct vfe_line *line);
 
 /*
  * vfe_pm_domain_off - Disable power domains specific to this VFE.
@@ -396,7 +398,7 @@ int vfe_get_output_v2(struct vfe_line *line);
  *
  * Return 0 on success or a negative error code otherwise
  */
-int vfe_enable_output_v2(struct vfe_line *line);
+int vfe_enable_output_v2(struct vfe_line *line, bool defer_update);
 
 /*
  * vfe_queue_buffer_v2 - Add empty buffer

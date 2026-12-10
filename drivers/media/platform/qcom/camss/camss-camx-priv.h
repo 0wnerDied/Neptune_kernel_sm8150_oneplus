@@ -93,11 +93,18 @@ struct camx_ife_votes {
 	u32 fps;
 };
 
+enum camx_ife_sof_event {
+	CAMX_SOF_FRAME,
+	CAMX_SOF_TICK,
+	CAMX_SOF_TIMESTAMP,
+};
+
 struct camx_ife_sof {
 	u64 request_id;
 	u64 qtimer_ns;
 	u64 boot_ns;
 	u32 sequence;
+	enum camx_ife_sof_event event;
 };
 
 struct camx_ife_hfr_config {
@@ -157,6 +164,8 @@ struct camss_camx_ife {
 	struct work_struct report_sof;
 	DECLARE_KFIFO(sof, struct camx_ife_sof, 32);
 	atomic_t queued_frames;
+	struct camx_ife_frame *rdi_frame;
+	bool rdi_recovering;
 	u32 sof_sequence;
 	u32 hfr_boundary;
 	u64 peer_sof_request;
@@ -258,7 +267,11 @@ struct camss_camx_ife *camss_camx_ife_find(struct camss_camx *camx, s32 device);
 bool camss_camx_ife_can_arm_request(const struct camss_camx_ife *ife);
 int camss_camx_ife_check_frame(const struct camss_camx_ife *ife,
 			       const struct camx_ife_frame *frame);
-void camss_camx_ife_arm_request(struct camss_camx_ife *ife, struct camx_ife_frame *frame);
+void camss_camx_ife_arm_request(struct camss_camx_ife *ife,
+				struct camx_ife_frame *frame, s32 link, bool bubble);
+void camss_camx_ife_cancel_rdi(struct camss_camx_ife *ife, s32 link);
+void camss_camx_rdi_rebase(struct camss_camx_ife *ife);
+void camss_camx_notify_ife_error(struct camss_camx_ife *ife, s32 link, u64 request_id);
 void camss_camx_ife_discard_request(struct camx_ife_frame *frame);
 int camss_camx_register_devnode(struct camss_camx *camx, struct video_device *video,
 				u32 function);
