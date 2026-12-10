@@ -2251,26 +2251,26 @@ static int samsung_oneplus_seamless_switch(void *data,
 			new_ctrl,
 		};
 		const struct samsung_oneplus_dsc_cmd switch_cmds[] = {
-			DSC_DCS_LONG(0, 0xf0, 0x5a, 0x5a),
-			DSC_CMD(MIPI_DSI_COMPRESSION_MODE, 0, 0x01, 0x00),
+			DSC_LONG(0, 0xf0, 0x5a, 0x5a),
+			DSC_CMD(MIPI_DSI_COMPRESSION_MODE, 0, 0x01),
 			DSC_SHORT(0, 0xc3, 0x00),
-			DSC_DCS_LONG(0, MIPI_DCS_SET_COLUMN_ADDRESS,
-				     0x00, 0x00, 0x05, 0x9f),
-			DSC_DCS_LONG(0, MIPI_DCS_SET_PAGE_ADDRESS,
-				     0x00, 0x00, 0x0c, 0x2f),
+			DSC_LONG(0, MIPI_DCS_SET_COLUMN_ADDRESS,
+				  0x00, 0x00, 0x05, 0x9f),
+			DSC_LONG(0, MIPI_DCS_SET_PAGE_ADDRESS,
+				  0x00, 0x00, 0x0c, 0x2f),
 			{ MIPI_DSI_DCS_LONG_WRITE, 0,
 			  sizeof(samsung_oneplus_dsc_decoder_config),
 			  samsung_oneplus_dsc_decoder_config },
 			{ MIPI_DSI_DCS_SHORT_WRITE_PARAM, 0,
 			  sizeof(control_display), control_display },
-			{ MIPI_DSI_DCS_LONG_WRITE, 0, sizeof(lock), lock },
+			{ MIPI_DSI_GENERIC_LONG_WRITE, 0, sizeof(lock), lock },
 		};
 
 		ret = samsung_oneplus_dsc_send_cmd_set_mode(ctx, switch_cmds,
 							    ARRAY_SIZE(switch_cmds),
 							    0, false);
 		if (ret) {
-			samsung_oneplus_dsc_write(ctx->dsi, MIPI_DSI_DCS_LONG_WRITE,
+			samsung_oneplus_dsc_write(ctx->dsi, MIPI_DSI_GENERIC_LONG_WRITE,
 						  0, lock, sizeof(lock));
 			return ret;
 		}
