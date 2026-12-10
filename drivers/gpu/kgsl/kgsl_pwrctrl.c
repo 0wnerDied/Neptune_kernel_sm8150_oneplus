@@ -1575,6 +1575,8 @@ static int kgsl_device_link_add_cxpd_iommu(struct kgsl_device *device)
 	 * is not needed when using downstream driver with qcom addons because reset
 	 * of the device is done only during resume PM callback.
 	 */
+	pm_runtime_dont_use_autosuspend(&iommu_pdev->dev);
+
 	if (!device_link_add(device->pwrctrl.cx_pd, &iommu_pdev->dev, DL_FLAG_PM_RUNTIME |
 				DL_FLAG_AUTOREMOVE_SUPPLIER)) {
 		dev_err(device->dev,
