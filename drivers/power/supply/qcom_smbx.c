@@ -632,6 +632,7 @@ enum smb5_charge_guard_state {
  * @op_disable_charge:	OnePlus charging disable flag
  * @user_input_suspend:	Userspace USB input suspend flag
  * @otg_switch:		Userspace USB OTG switch flag
+ * @usb_conn_sampled:	Connector thermal policy has a valid sample
  * @usb_therm_hot:	Active USB connector overtemp cutoff state
  * @usb_therm_fault:	Connector temperature unavailable
  * @usb_therm_input_fault: Connector current limits could not be enforced
@@ -690,6 +691,7 @@ struct smb_chip {
 	bool op_disable_charge;
 	bool user_input_suspend;
 	bool otg_switch;
+	bool usb_conn_sampled;
 	bool usb_therm_hot;
 	bool usb_therm_fault;
 	bool usb_therm_input_fault;
@@ -3644,7 +3646,22 @@ static int smb5_update_charge_guard(struct smb_chip *chip, bool allow)
 	if (allow) {
 		if (chip->charge_guard_state == SMB5_CHARGE_GUARD_RESTORE &&
 		    chip->charging_enabled && chip->mmi_charging_enable &&
-		    !chip->op_disable_charge && !chip->usb_therm_hot) {
+		    !chip->op_disable_charge) {
+			int online;
+
+			if (!chip->usb_conn_sampled || chip->usb_therm_fault ||
+			    chip->pd_icl.forced_suspend ||
+			    smb5_input_suspended_locked(chip))
+				return 0;
+
+			ret = smb5_sync_input_suspend_locked(chip);
+			if (ret)
+				return ret;
+
+			ret = smb_get_prop_usb_online(chip, &online);
+			if (ret || !online)
+				return ret;
+
 			ret = smb5_write_charge_reg(chip, CHARGING_ENABLE_CMD,
 						    CHARGING_ENABLE_CMD_BIT,
 						    CHARGING_ENABLE_CMD_BIT);
@@ -3722,6 +3739,7 @@ static void smb5_charge_guard_work(struct work_struct *work)
 				    ERR_PTR(ret));
 	} else {
 		if (allow && old_state != SMB5_CHARGE_GUARD_IDLE &&
+		    chip->charge_guard_state == SMB5_CHARGE_GUARD_IDLE &&
 		    chip->pd_icl.state == SMB5_PD_ICL_ACTIVE &&
 		    !chip->pd_icl.pps_active && !chip->pd_icl.pps_disabled)
 			mod_delayed_work(system_power_efficient_wq,
@@ -3761,6 +3779,12 @@ static int smb5_register_charge_guard(struct smb_chip *chip)
 	    info->temp_alert_min >= info->temp_alert_max || info->overvoltage_limit_uv <= 0)
 		return -EINVAL;
 
+	ret = devm_delayed_work_autocancel(chip->dev, &chip->charge_guard_work,
+					   smb5_charge_guard_work);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&chip->dash_icl.lock);
 	if (power_supply_battery_info_has_prop(chip->batt_info,
 					       POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX) &&
 	    info->constant_charge_current_max_ua >= SDP_CURRENT_UA)
@@ -3777,8 +3801,8 @@ static int smb5_register_charge_guard(struct smb_chip *chip)
 		chip->therm.fv_uv = chip->max_fv_uv;
 	}
 
-	return devm_delayed_work_autocancel(chip->dev, &chip->charge_guard_work,
-					   smb5_charge_guard_work);
+	chip->charge_guard_state = SMB5_CHARGE_GUARD_RESTORE;
+	return 0;
 }
 
 /*
@@ -3905,7 +3929,7 @@ static void smb5_usb_therm_work(struct work_struct *work)
 	int present = 0, temp_mc = 0, ret;
 	unsigned long delay;
 	bool otg_active, keep_polling = false;
-	bool changed = false, cutoff_pending, input_fault;
+	bool changed = false, first_sample = false, cutoff_pending, input_fault;
 
 	guard(mutex)(&chip->usb_conn_lock);
 	if (smb5_get_usb_present(chip, &present))
@@ -3925,6 +3949,8 @@ static void smb5_usb_therm_work(struct work_struct *work)
 		scoped_guard(mutex, &chip->dash_icl.lock) {
 			unsigned int conn_fcc_ua = chip->usb_conn_fcc_ua;
 
+			first_sample = !chip->usb_conn_sampled;
+			chip->usb_conn_sampled = true;
 			changed = chip->usb_therm_fault;
 			chip->usb_therm_fault = false;
 			if (temp_mc >= SMB5_USB_CONN_HOT_MC) {
@@ -4021,7 +4047,7 @@ static void smb5_usb_therm_work(struct work_struct *work)
 		}
 	}
 
-	if (changed) {
+	if (changed || first_sample) {
 		power_supply_changed(chip->chg_psy);
 		if (chip->batt_psy)
 			power_supply_changed(chip->batt_psy);
@@ -4750,9 +4776,7 @@ static int smb_probe(struct platform_device *pdev)
 			if (rc)
 				return rc;
 			enable_delayed_work(&chip->usb_therm_work);
-			queue_delayed_work(system_power_efficient_wq,
-					   &chip->usb_therm_work,
-					   msecs_to_jiffies(SMB5_USB_THERM_POLL_MS));
+			smb5_kick_usb_therm_work(chip);
 		}
 		return 0;
 	}
