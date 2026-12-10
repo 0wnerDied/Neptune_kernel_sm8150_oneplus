@@ -86,6 +86,15 @@ properties:
     minimum: 1800000
     maximum: 2850000
 
+  qcom,dmic-sample-rate:
+    description: Digital microphone clock rate in Hz for normal capture
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+
+  qcom,mad-dmic-rate-hz:
+    description: Digital microphone clock rate for microphone activity detection
+    minimum: 1
+
   qcom,hphl-jack-type-normally-closed:
     description: Indicates that HPHL jack switch type is normally closed
     type: boolean
@@ -202,6 +211,8 @@ allOf:
         qcom,micbias2-microvolt: false
         qcom,micbias3-microvolt: false
         qcom,micbias4-microvolt: false
+        qcom,dmic-sample-rate: false
+        qcom,mad-dmic-rate-hz: false
         "#interrupt-cells": false
         "#clock-cells": false
         "#sound-dai-cells": false
