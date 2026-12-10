@@ -4502,6 +4502,13 @@ static int smb_probe(struct platform_device *pdev)
 
 	if (chip->match->monitor_input) {
 		if (chip->is_guacamole) {
+			rc = regmap_clear_bits(chip->regmap,
+					       chip->base + USBIN_OPTIONS_1_CFG,
+					       HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT |
+					       HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT);
+			if (rc)
+				return dev_err_probe(chip->dev, rc, "Failed to disable HVDCP\n");
+
 			/* IRQs and sysfs can queue work while probing. */
 			INIT_DELAYED_WORK(&chip->usb_therm_work, smb5_usb_therm_work);
 			disable_delayed_work(&chip->usb_therm_work);
