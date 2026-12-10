@@ -628,36 +628,21 @@ static int tsens_read_irq_state(struct tsens_priv *priv, u32 hw_id,
 	return 0;
 }
 
-static inline u32 masked_irq(u32 hw_id, u32 mask, enum tsens_ver ver)
-{
-	if (ver >= VER_2_X)
-		return mask & (1 << hw_id);
-
-	/* v1, v0.1 don't have a irq mask register */
-	return 0;
-}
-
 /**
  * tsens_critical_irq_thread() - Threaded handler for critical interrupts
  * @irq: irq number
  * @data: tsens controller private data
  *
- * Check FSM watchdog bark status and clear if needed.
- * Check all sensors to find ones that violated their critical threshold limits.
- * Clear and then re-enable the interrupt.
- *
- * The level-triggered interrupt might deassert if the temperature returned to
- * within the threshold limits by the time the handler got scheduled. We
- * consider the irq to have been handled in that case.
+ * Clear the watchdog bark and mask unused critical threshold interrupts.
+ * The interrupt status is independent of the temperature sample.
  *
  * Return: IRQ_HANDLED
  */
 static irqreturn_t tsens_critical_irq_thread(int irq, void *data)
 {
 	struct tsens_priv *priv = data;
-	struct tsens_irq_data d;
-	int temp, ret, i;
-	u32 wdog_status, wdog_count;
+	u32 wdog_status, wdog_count, pending;
+	int ret;
 
 	if (priv->feat->has_watchdog) {
 		ret = regmap_field_read(priv->rf[WDOG_BARK_STATUS],
@@ -681,27 +666,11 @@ static irqreturn_t tsens_critical_irq_thread(int irq, void *data)
 		}
 	}
 
-	for (i = 0; i < priv->num_sensors; i++) {
-		const struct tsens_sensor *s = &priv->sensor[i];
-		u32 hw_id = s->hw_id;
-
-		if (!s->tzd)
-			continue;
-		if (!tsens_threshold_violated(priv, hw_id, &d))
-			continue;
-		ret = get_temp_tsens_valid(s, &temp);
-		if (ret) {
-			dev_err(priv->dev, "[%u] %s: error reading sensor\n",
-				hw_id, __func__);
-			continue;
-		}
-
-		tsens_read_irq_state(priv, hw_id, s, &d);
-		if (d.crit_viol &&
-		    !masked_irq(hw_id, d.crit_irq_mask, tsens_version(priv))) {
-			/* Mask critical interrupts, unused on Linux */
+	for (unsigned int hw_id = 0; hw_id < priv->feat->max_sensors; hw_id++) {
+		ret = regmap_field_read(priv->rf[CRIT_INT_STATUS_0 + hw_id],
+					&pending);
+		if (!ret && pending)
 			tsens_set_interrupt(priv, hw_id, CRITICAL, false);
-		}
 	}
 
 	return IRQ_HANDLED;
@@ -1264,7 +1233,7 @@ static const struct of_device_id tsens_table[] = {
 		.compatible = "qcom,sa8255p-tsens",
 		.data = &data_automotive_v2,
 	},
-	{}
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, tsens_table);
 
