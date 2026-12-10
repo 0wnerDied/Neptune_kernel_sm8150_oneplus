@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
 #include <linux/regmap.h>
@@ -247,6 +248,7 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 {
 	struct pm8941_pwrkey *pwrkey;
 	bool pull_up, wakeup;
+	struct input_dev *shared;
 	struct device *parent;
 	struct device_node *regmap_node;
 	const __be32 *addr;
@@ -327,16 +329,20 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 		pwrkey->code = KEY_POWER;
 	}
 
-	pwrkey->input = devm_input_allocate_device(&pdev->dev);
-	if (!pwrkey->input) {
-		dev_dbg(&pdev->dev, "unable to allocate input device\n");
-		return -ENOMEM;
+	shared = oneplus_sm8150_pon_input(parent);
+	if (shared) {
+		if (pwrkey->code > KEY_MAX || !test_bit(pwrkey->code, shared->keybit))
+			return -EINVAL;
+		pwrkey->input = shared;
+	} else {
+		pwrkey->input = devm_input_allocate_device(&pdev->dev);
+		if (!pwrkey->input)
+			return -ENOMEM;
+
+		input_set_capability(pwrkey->input, EV_KEY, pwrkey->code);
+		pwrkey->input->name = pwrkey->data->name;
+		pwrkey->input->phys = pwrkey->data->phys;
 	}
-
-	input_set_capability(pwrkey->input, EV_KEY, pwrkey->code);
-
-	pwrkey->input->name = pwrkey->data->name;
-	pwrkey->input->phys = pwrkey->data->phys;
 
 	if (pwrkey->data->supports_debounce_config) {
 		if (pwrkey->subtype >= PON_SUBTYPE_GEN2_PRIMARY) {
@@ -386,16 +392,17 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 		return error;
 	}
 
-	error = input_register_device(pwrkey->input);
-	if (error) {
-		dev_err(&pdev->dev, "failed to register input device: %d\n",
-			error);
-		return error;
+	if (!shared) {
+		error = input_register_device(pwrkey->input);
+		if (error)
+			return dev_err_probe(&pdev->dev, error, "failed to register key\n");
 	}
 
-	if (pwrkey->data->supports_ps_hold_poff_config) {
+	if (pwrkey->data->supports_ps_hold_poff_config &&
+	    !of_property_read_bool(parent->of_node, "qcom,system-reset")) {
 		pwrkey->reboot_notifier.notifier_call = pm8941_reboot_notify;
-		error = register_reboot_notifier(&pwrkey->reboot_notifier);
+		error = devm_register_reboot_notifier(&pdev->dev,
+						      &pwrkey->reboot_notifier);
 		if (error) {
 			dev_err(&pdev->dev, "failed to register reboot notifier: %d\n",
 				error);
@@ -410,14 +417,6 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 	device_init_wakeup(&pdev->dev, wakeup);
 
 	return 0;
-}
-
-static void pm8941_pwrkey_remove(struct platform_device *pdev)
-{
-	struct pm8941_pwrkey *pwrkey = platform_get_drvdata(pdev);
-
-	if (pwrkey->data->supports_ps_hold_poff_config)
-		unregister_reboot_notifier(&pwrkey->reboot_notifier);
 }
 
 static const struct pm8941_data pwrkey_data = {
@@ -467,13 +466,12 @@ static const struct of_device_id pm8941_pwr_key_id_table[] = {
 	{ .compatible = "qcom,pm8941-resin", .data = &resin_data },
 	{ .compatible = "qcom,pmk8350-pwrkey", .data = &pon_gen3_pwrkey_data },
 	{ .compatible = "qcom,pmk8350-resin", .data = &pon_gen3_resin_data },
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, pm8941_pwr_key_id_table);
 
 static struct platform_driver pm8941_pwrkey_driver = {
 	.probe = pm8941_pwrkey_probe,
-	.remove = pm8941_pwrkey_remove,
 	.driver = {
 		.name = "pm8941-pwrkey",
 		.pm = pm_sleep_ptr(&pm8941_pwr_key_pm_ops),
