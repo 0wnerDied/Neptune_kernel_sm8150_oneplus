@@ -1307,21 +1307,16 @@ static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
 			 irqreturn_t (*handler)(int irq, void *data))
 {
 	int irqnum;
-	int rc;
 
 	irqnum = platform_get_irq_byname(to_platform_device(chip->dev), name);
 	if (irqnum < 0)
 		return irqnum;
 
-	rc = devm_request_threaded_irq(chip->dev, irqnum, NULL, handler,
-				       IRQF_ONESHOT, name, chip);
-	if (rc < 0)
-		return rc;
-
 	if (irq)
 		*irq = irqnum;
 
-	return 0;
+	return devm_request_threaded_irq(chip->dev, irqnum, NULL, handler,
+					 IRQF_ONESHOT, name, chip);
 }
 
 static int smb5_get_usb_present(struct smb_chip *chip, int *present)
