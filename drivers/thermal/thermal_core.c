@@ -378,13 +378,21 @@ static void move_to_trips_high(struct thermal_zone_device *tz,
 			       struct thermal_trip_desc *td)
 {
 	td->threshold = td->trip.temperature;
+	if (td->trip.flags & THERMAL_TRIP_FLAG_LOW)
+		td->threshold += td->trip.hysteresis;
+
 	move_trip_to_sorted_list(td, &tz->trips_high);
 }
 
 static void move_to_trips_reached(struct thermal_zone_device *tz,
 				  struct thermal_trip_desc *td)
 {
-	td->threshold = td->trip.temperature - td->trip.hysteresis;
+	/* The falling edge fires strictly below the armed threshold. */
+	if (td->trip.flags & THERMAL_TRIP_FLAG_LOW)
+		td->threshold = td->trip.temperature + 1;
+	else
+		td->threshold = td->trip.temperature - td->trip.hysteresis;
+
 	move_trip_to_sorted_list(td, &tz->trips_reached);
 }
 
@@ -413,6 +421,9 @@ static void thermal_trip_crossed(struct thermal_zone_device *tz,
 				 bool upward)
 {
 	const struct thermal_trip *trip = &td->trip;
+
+	if (trip->flags & THERMAL_TRIP_FLAG_LOW)
+		upward = !upward;
 
 	if (upward) {
 		if (trip->type == THERMAL_TRIP_PASSIVE)
@@ -763,19 +774,27 @@ static int thermal_bind_cdev_to_trip(struct thermal_zone_device *tz,
 				     struct cooling_spec *cool_spec)
 {
 	struct thermal_instance *dev;
-	bool upper_no_limit;
+	bool lower_max_limit, upper_no_limit;
+	u32 upper_offset = 0;
 	int result;
 
 	/* lower default 0, upper default max_state */
+	lower_max_limit = cool_spec->lower == THERMAL_MAX_LIMIT;
 	if (cool_spec->lower == THERMAL_NO_LIMIT)
 		cool_spec->lower = 0;
+	else if (lower_max_limit)
+		cool_spec->lower = cdev->max_state;
 
-	if (cool_spec->upper == THERMAL_NO_LIMIT) {
-		cool_spec->upper = cdev->max_state;
-		upper_no_limit = true;
-	} else {
-		upper_no_limit = false;
-	}
+	/* Vendor GPU maps count back from the slowest available OPP. */
+	if (cool_spec->upper > cdev->max_state &&
+	    cool_spec->upper < THERMAL_MAX_LIMIT &&
+	    THERMAL_MAX_LIMIT - cool_spec->upper <= cdev->max_state)
+		upper_offset = THERMAL_MAX_LIMIT - cool_spec->upper;
+
+	upper_no_limit = cool_spec->upper == THERMAL_NO_LIMIT ||
+			 cool_spec->upper == THERMAL_MAX_LIMIT;
+	if (upper_no_limit || upper_offset)
+		cool_spec->upper = cdev->max_state - upper_offset;
 
 	if (cool_spec->lower > cool_spec->upper || cool_spec->upper > cdev->max_state)
 		return -EINVAL;
@@ -787,7 +806,9 @@ static int thermal_bind_cdev_to_trip(struct thermal_zone_device *tz,
 	dev->cdev = cdev;
 	dev->trip = &td->trip;
 	dev->upper = cool_spec->upper;
+	dev->lower_max_limit = lower_max_limit;
 	dev->upper_no_limit = upper_no_limit;
+	dev->upper_offset = upper_offset;
 	dev->lower = cool_spec->lower;
 	dev->target = THERMAL_NO_TARGET;
 	dev->weight = cool_spec->weight;
@@ -1186,25 +1207,27 @@ void thermal_cooling_device_update(struct thermal_cooling_device *cdev)
 	thermal_cooling_device_stats_reinit(cdev);
 
 	list_for_each_entry(ti, &cdev->thermal_instances, cdev_node) {
-		if (ti->upper == cdev->max_state)
-			continue;
+		unsigned long target;
 
-		if (ti->upper < cdev->max_state) {
-			if (ti->upper_no_limit)
-				ti->upper = cdev->max_state;
-
-			continue;
-		}
-
-		ti->upper = cdev->max_state;
-		if (ti->lower > ti->upper)
+		if (ti->upper_offset && ti->upper_offset <= cdev->max_state)
+			ti->upper = cdev->max_state - ti->upper_offset;
+		else if (ti->upper_no_limit || ti->upper_offset || ti->upper > cdev->max_state)
+			ti->upper = cdev->max_state;
+		if (ti->lower_max_limit || ti->lower > ti->upper)
 			ti->lower = ti->upper;
 
 		if (ti->target == THERMAL_NO_TARGET)
 			continue;
 
-		if (ti->target > ti->upper)
-			ti->target = ti->upper;
+		if (ti->lower_max_limit)
+			target = ti->lower;
+		else
+			target = min(ti->target, ti->upper);
+
+		if (ti->target != target) {
+			ti->target = target;
+			cdev->updated = false;
+		}
 	}
 
 	if (cdev->ops->get_cur_state(cdev, &state) || state > cdev->max_state)
@@ -1312,19 +1335,20 @@ static void thermal_zone_device_init(struct thermal_zone_device *tz)
 		list_for_each_entry(instance, &td->thermal_instances, trip_node)
 			instance->initialized = false;
 	}
-	/*
-	 * At this point, all valid trips need to be moved to trips_high so that
-	 * mitigation can be started if the zone temperature is above them.
-	 */
+	/* Arm the falling edge first for cold mitigation. */
 	list_for_each_entry_safe(td, next, &tz->trips_invalid, list_node) {
-		if (td->trip.temperature != THERMAL_TEMP_INVALID)
+		if (td->trip.temperature == THERMAL_TEMP_INVALID)
+			continue;
+		if (td->trip.flags & THERMAL_TRIP_FLAG_LOW)
+			move_to_trips_reached(tz, td);
+		else
 			move_to_trips_high(tz, td);
 	}
 	/* The trips_reached list may not be empty during system resume. */
 	list_for_each_entry_safe(td, next, &tz->trips_reached, list_node) {
 		if (td->trip.temperature == THERMAL_TEMP_INVALID)
 			move_to_trips_invalid(tz, td);
-		else
+		else if (!(td->trip.flags & THERMAL_TRIP_FLAG_LOW))
 			move_to_trips_high(tz, td);
 	}
 }
