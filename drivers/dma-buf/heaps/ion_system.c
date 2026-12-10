@@ -21,14 +21,24 @@
 #include "ion_secure_video.h"
 
 #define ION_QSECOM_TA_HEAP_ID	19
+#define ION_ADSP_HEAP_ID	22
 #define ION_SYSTEM_HEAP_ID	25
+#define ION_USER_CONTIG_HEAP_ID	26
 #define ION_QSECOM_HEAP_ID	27
 
+#ifndef ION_FLAG_CP_CAMERA
+#define ION_FLAG_CP_CAMERA		BIT(21)
+#endif
+#ifndef ION_FLAG_CP_CAMERA_PREVIEW
+#define ION_FLAG_CP_CAMERA_PREVIEW	BIT(27)
+#endif
+
 static struct device *ion_qseecom_dev __ro_after_init;
+static struct dma_heap *ion_cma_heap __ro_after_init;
 static struct dma_heap *ion_qsecom_ta_heap __ro_after_init;
 static struct dma_heap *ion_system_heap __ro_after_init;
 static struct dma_heap *ion_system_uncached_heap __ro_after_init;
-static struct ion_heap_data ion_heaps[5];
+static struct ion_heap_data ion_heaps[7];
 static unsigned int ion_nr_heaps;
 static bool ion_heaps_secure_added;
 static DEFINE_MUTEX(ion_heaps_lock);
@@ -53,6 +63,8 @@ static struct file *ion_system_alloc_file(struct dma_heap *heap,
 
 static long ion_system_alloc(struct ion_allocation_data __user *arg)
 {
+	const u32 secure_mask = BIT(ION_SECURE_HEAP_ID) |
+				BIT(ION_SECURE_DISPLAY_HEAP_ID);
 	struct ion_allocation_data data;
 	struct dma_heap *heap = NULL;
 	unsigned int secure_heap_id = 0;
@@ -62,23 +74,36 @@ static long ion_system_alloc(struct ion_allocation_data __user *arg)
 		return -EFAULT;
 	if (data.len > ULONG_MAX - (PAGE_SIZE - 1) || !data.len)
 		return -EINVAL;
-	if (data.heap_id_mask == BIT(ION_SECURE_HEAP_ID) ||
-	    data.heap_id_mask == BIT(ION_SECURE_DISPLAY_HEAP_ID)) {
-		secure_heap_id = __ffs(data.heap_id_mask);
+	if ((data.heap_id_mask & secure_mask) &&
+	    !(data.heap_id_mask & ~secure_mask)) {
+		if ((data.heap_id_mask & BIT(ION_SECURE_DISPLAY_HEAP_ID)) &&
+		    (data.flags & (ION_FLAG_CP_SEC_DISPLAY |
+				   ION_FLAG_CP_CAMERA |
+				   ION_FLAG_CP_CAMERA_PREVIEW)))
+			secure_heap_id = ION_SECURE_DISPLAY_HEAP_ID;
+		else if (data.heap_id_mask & BIT(ION_SECURE_HEAP_ID))
+			secure_heap_id = ION_SECURE_HEAP_ID;
+		else
+			secure_heap_id = ION_SECURE_DISPLAY_HEAP_ID;
 	} else if (data.heap_id_mask & BIT(ION_SYSTEM_HEAP_ID)) {
 		/* The system heap allocates directly from the buddy allocator. */
 		if (data.flags & ~(ION_FLAG_CACHED | ION_FLAG_POOL_FORCE_ALLOC))
 			return -EINVAL;
 		heap = data.flags & ION_FLAG_CACHED ? ion_system_heap :
 			ion_system_uncached_heap;
+	} else if (data.heap_id_mask &
+		   (BIT(ION_ADSP_HEAP_ID) | BIT(ION_USER_CONTIG_HEAP_ID))) {
+		if (data.flags & ~(ION_FLAG_CACHED | ION_FLAG_POOL_FORCE_ALLOC))
+			return -EINVAL;
+		heap = ion_cma_heap ? ion_cma_heap : ion_system_heap;
 	} else if (data.heap_id_mask & BIT(ION_QSECOM_TA_HEAP_ID)) {
-		if (data.flags != ION_FLAG_CACHED)
+		if (data.flags & ~(ION_FLAG_CACHED | ION_FLAG_POOL_FORCE_ALLOC))
 			return -EINVAL;
 		heap = ion_qsecom_ta_heap;
 		if (!heap)
 			return -ENODEV;
 	} else if (data.heap_id_mask & BIT(ION_QSECOM_HEAP_ID)) {
-		if (data.flags)
+		if (data.flags & ~(ION_FLAG_CACHED | ION_FLAG_POOL_FORCE_ALLOC))
 			return -EINVAL;
 		if (!ion_qseecom_dev)
 			return -ENODEV;
@@ -142,6 +167,16 @@ static void __init ion_system_init_heaps(void)
 		.name = "system",
 		.type = ION_HEAP_TYPE_SYSTEM,
 		.heap_id = ION_SYSTEM_HEAP_ID,
+	};
+	ion_heaps[count++] = (struct ion_heap_data) {
+		.name = "adsp",
+		.type = ION_HEAP_TYPE_DMA,
+		.heap_id = ION_ADSP_HEAP_ID,
+	};
+	ion_heaps[count++] = (struct ion_heap_data) {
+		.name = "user_contig",
+		.type = ION_HEAP_TYPE_DMA,
+		.heap_id = ION_USER_CONTIG_HEAP_ID,
 	};
 	if (ion_qsecom_ta_heap)
 		ion_heaps[count++] = (struct ion_heap_data) {
@@ -222,6 +257,7 @@ static int __init ion_system_init(void)
 		goto put_system_heap;
 	}
 
+	ion_cma_heap = dma_heap_find("reserved");
 	ion_qsecom_ta_heap = dma_heap_find("qseecom-ta");
 	ion_qseecom_dev = ion_qseecom_pool_init();
 	if (IS_ERR(ion_qseecom_dev)) {
@@ -239,6 +275,8 @@ static int __init ion_system_init(void)
 	ion_qseecom_pool_release(ion_qseecom_dev);
 	if (ion_qsecom_ta_heap)
 		dma_heap_put(ion_qsecom_ta_heap);
+	if (ion_cma_heap)
+		dma_heap_put(ion_cma_heap);
 	dma_heap_put(ion_system_uncached_heap);
 put_system_heap:
 	dma_heap_put(ion_system_heap);

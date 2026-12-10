@@ -19,6 +19,13 @@
 
 #include "ion_secure_video.h"
 
+#ifndef ION_FLAG_CP_CAMERA
+#define ION_FLAG_CP_CAMERA		BIT(21)
+#endif
+#ifndef ION_FLAG_CP_CAMERA_PREVIEW
+#define ION_FLAG_CP_CAMERA_PREVIEW	BIT(27)
+#endif
+
 struct qcom_secure_buffer {
 	struct sg_table pages;
 	struct cma *cma;
@@ -31,6 +38,8 @@ static const struct {
 	u32 ion_flag;
 } secure_video_domains[] = {
 	{ QCOM_SECURE_BUFFER_DISPLAY, ION_FLAG_CP_SEC_DISPLAY },
+	{ QCOM_SECURE_BUFFER_DISPLAY, ION_FLAG_CP_CAMERA },
+	{ QCOM_SECURE_BUFFER_DISPLAY, ION_FLAG_CP_CAMERA_PREVIEW },
 	{ QCOM_SECURE_BUFFER_BITSTREAM, ION_FLAG_CP_BITSTREAM },
 	{ QCOM_SECURE_BUFFER_PIXEL, ION_FLAG_CP_PIXEL },
 	{ QCOM_SECURE_BUFFER_NONPIXEL, ION_FLAG_CP_NON_PIXEL },
@@ -561,8 +570,17 @@ struct dma_buf *ion_secure_video_alloc(size_t len, unsigned int heap_id,
 {
 	const u32 modifiers = ION_FLAG_CACHED | ION_FLAG_SECURE |
 			      ION_FLAG_POOL_FORCE_ALLOC | ION_FLAG_ALLOW_NON_CONTIG;
+	const u32 display_roles = ION_FLAG_CP_SEC_DISPLAY | ION_FLAG_CP_CAMERA |
+				  ION_FLAG_CP_CAMERA_PREVIEW;
+	const u32 pixel_roles = ION_FLAG_CP_PIXEL | ION_FLAG_CP_CAMERA |
+				ION_FLAG_CP_CAMERA_PREVIEW;
+	const u32 allowed_roles = display_roles | ION_FLAG_CP_BITSTREAM |
+				  ION_FLAG_CP_PIXEL | ION_FLAG_CP_NON_PIXEL;
 	u32 role = flags & ~modifiers;
 	unsigned int i;
+
+	if (!role || (role & ~allowed_roles))
+		return ERR_PTR(-EINVAL);
 
 	for (i = 0; i < ARRAY_SIZE(secure_video_domains); i++) {
 		if (secure_video_domains[i].ion_flag == role)
@@ -570,6 +588,14 @@ struct dma_buf *ion_secure_video_alloc(size_t len, unsigned int heap_id,
 					secure_video_domains[i].type, heap_id,
 					flags);
 	}
+
+	if (!(role & ~display_roles))
+		return qcom_secure_buffer_create(len,
+				QCOM_SECURE_BUFFER_DISPLAY, heap_id, flags);
+	if (!(role & ~pixel_roles))
+		return qcom_secure_buffer_create(len,
+				QCOM_SECURE_BUFFER_PIXEL, heap_id, flags);
+
 	return ERR_PTR(-EINVAL);
 }
 
