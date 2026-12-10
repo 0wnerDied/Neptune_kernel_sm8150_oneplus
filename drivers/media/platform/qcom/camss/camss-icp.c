@@ -675,7 +675,7 @@ static const struct dev_pm_ops camss_icp_pm_ops = {
 
 static const struct of_device_id camss_icp_of_match[] = {
 	{ .compatible = "qcom,sm8150-cam-icp" },
-	{ }
+	{ .compatible = "" }
 };
 
 static struct platform_driver camss_icp_driver = {
