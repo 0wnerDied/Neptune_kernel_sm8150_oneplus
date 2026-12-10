@@ -466,7 +466,14 @@ int regulator_check_voltage(struct regulator_dev *rdev,
 /* return 0 if the state is valid */
 static int regulator_check_states(suspend_state_t state)
 {
-	return (state > PM_SUSPEND_MAX || state == PM_SUSPEND_TO_IDLE);
+	return (__force unsigned int)state >= REGULATOR_STATES_NUM ||
+	       state == PM_SUSPEND_TO_IDLE;
+}
+
+static struct regulator_voltage *
+regulator_voltage_for_state(struct regulator *regulator, suspend_state_t state)
+{
+	return &regulator->voltage[(__force unsigned int)state];
 }
 
 /* Make sure we select a voltage that suits the needs of all
@@ -480,7 +487,7 @@ int regulator_check_consumers(struct regulator_dev *rdev,
 	struct regulator_voltage *voltage;
 
 	list_for_each_entry(regulator, &rdev->consumer_list, list) {
-		voltage = &regulator->voltage[state];
+		voltage = regulator_voltage_for_state(regulator, state);
 		/*
 		 * Assume consumers that didn't say anything are OK
 		 * with anything in the constraint range.
@@ -2010,12 +2017,15 @@ static void link_and_create_debugfs(struct regulator *regulator, struct regulato
 	}
 
 	if (regulator->debugfs) {
+		struct regulator_voltage *voltage;
+
+		voltage = regulator_voltage_for_state(regulator, PM_SUSPEND_ON);
 		debugfs_create_u32("uA_load", 0444, regulator->debugfs,
 				   &regulator->uA_load);
 		debugfs_create_u32("min_uV", 0444, regulator->debugfs,
-				   &regulator->voltage[PM_SUSPEND_ON].min_uV);
+				   &voltage->min_uV);
 		debugfs_create_u32("max_uV", 0444, regulator->debugfs,
-				   &regulator->voltage[PM_SUSPEND_ON].max_uV);
+				   &voltage->max_uV);
 		debugfs_create_file("constraint_flags", 0444, regulator->debugfs,
 				    regulator, &constraint_flags_fops);
 	}
@@ -4059,11 +4069,12 @@ static int regulator_set_voltage_unlocked(struct regulator *regulator,
 					  suspend_state_t state)
 {
 	struct regulator_dev *rdev = regulator->rdev;
-	struct regulator_voltage *voltage = &regulator->voltage[state];
+	struct regulator_voltage *voltage;
 	int ret = 0;
 	int current_uV, delta, new_delta;
 	int old_min_uV, old_max_uV;
 
+	voltage = regulator_voltage_for_state(regulator, state);
 	/* If we're setting the same range as last time the change
 	 * should be a noop (some cpufreq implementations use the same
 	 * voltage for multiple frequencies, for example).
@@ -4567,7 +4578,7 @@ int regulator_suspend_disable(struct regulator_dev *rdev,
 	 * suspend states, don't set it as disabled.
 	 */
 	list_for_each_entry(regulator, &rdev->consumer_list, list) {
-		voltage = &regulator->voltage[state];
+		voltage = regulator_voltage_for_state(regulator, state);
 		if (voltage->min_uV || voltage->max_uV)
 			return 0;
 	}
@@ -4744,7 +4755,7 @@ out:
 int regulator_sync_voltage(struct regulator *regulator)
 {
 	struct regulator_dev *rdev = regulator->rdev;
-	struct regulator_voltage *voltage = &regulator->voltage[PM_SUSPEND_ON];
+	struct regulator_voltage *voltage;
 	int ret, min_uV, max_uV;
 
 	if (!regulator_ops_is_valid(rdev, REGULATOR_CHANGE_VOLTAGE))
@@ -4759,6 +4770,7 @@ int regulator_sync_voltage(struct regulator *regulator)
 	}
 
 	/* This is only going to work if we've had a voltage configured. */
+	voltage = regulator_voltage_for_state(regulator, PM_SUSPEND_ON);
 	if (!voltage->min_uV && !voltage->max_uV) {
 		ret = -EINVAL;
 		goto out;
@@ -6600,6 +6612,8 @@ static void regulator_summary_show_subtree(struct seq_file *s,
 	seq_puts(s, "\n");
 
 	list_for_each_entry(consumer, &rdev->consumer_list, list) {
+		struct regulator_voltage *voltage;
+
 		if (consumer->dev && consumer->dev->class == &regulator_class)
 			continue;
 
@@ -6611,13 +6625,14 @@ static void regulator_summary_show_subtree(struct seq_file *s,
 
 		switch (rdev->desc->type) {
 		case REGULATOR_VOLTAGE:
+			voltage = regulator_voltage_for_state(consumer, PM_SUSPEND_ON);
 			seq_printf(s, "%3d %33dmA%c%5dmV %5dmV",
 				   consumer->enable_count,
 				   consumer->uA_load / 1000,
 				   consumer->uA_load && !consumer->enable_count ?
 				   '*' : ' ',
-				   consumer->voltage[PM_SUSPEND_ON].min_uV / 1000,
-				   consumer->voltage[PM_SUSPEND_ON].max_uV / 1000);
+				   voltage->min_uV / 1000,
+				   voltage->max_uV / 1000);
 			break;
 		case REGULATOR_CURRENT:
 			break;
