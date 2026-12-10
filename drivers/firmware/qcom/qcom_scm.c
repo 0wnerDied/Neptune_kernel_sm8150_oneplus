@@ -27,7 +27,9 @@
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/panic.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/reset-controller.h>
 #include <linux/remoteproc.h>
 #include <linux/sizes.h>
@@ -62,6 +64,8 @@ struct qcom_scm {
 
 	u64 dload_mode_addr;
 	void __iomem *minidump_sram;
+	struct notifier_block restart_nb;
+	bool sdi_supported;
 
 	struct qcom_tzmem_pool *mempool;
 	unsigned int wq_cnt;
@@ -542,13 +546,12 @@ static int __qcom_scm_set_dload_mode(struct device *dev, bool enable)
 		.svc = QCOM_SCM_SVC_BOOT,
 		.cmd = QCOM_SCM_BOOT_SET_DLOAD_MODE,
 		.arginfo = QCOM_SCM_ARGS(2),
-		.args[0] = QCOM_SCM_BOOT_SET_DLOAD_MODE,
+		.args[0] = enable ? QCOM_SCM_BOOT_SET_DLOAD_MODE : 0,
+		.args[1] = 0,
 		.owner = ARM_SMCCC_OWNER_SIP,
 	};
 
-	desc.args[1] = enable ? QCOM_SCM_BOOT_SET_DLOAD_MODE : 0;
-
-	return qcom_scm_call_atomic(__scm->dev, &desc, NULL);
+	return qcom_scm_call_atomic(dev, &desc, NULL);
 }
 
 static int qcom_scm_io_rmw(phys_addr_t addr, unsigned int mask, unsigned int val)
@@ -591,6 +594,45 @@ static void qcom_scm_set_download_mode(struct qcom_scm *scm, u32 dload_mode)
 	 */
 	if (scm->minidump_sram && (dload_mode & QCOM_DLOAD_MINIDUMP))
 		writel_relaxed(minidump_dest, scm->minidump_sram);
+}
+
+static int qcom_scm_panic_restart(struct notifier_block *nb,
+				  unsigned long event, void *ptr)
+{
+	struct qcom_scm *scm = container_of(nb, struct qcom_scm, restart_nb);
+
+	if (!panic_in_progress() || READ_ONCE(download_mode))
+		return NOTIFY_DONE;
+
+	if (scm->dload_mode_addr) {
+		struct qcom_scm_desc desc = {
+			.svc = QCOM_SCM_SVC_IO,
+			.cmd = QCOM_SCM_IO_WRITE,
+			.arginfo = QCOM_SCM_ARGS(2),
+			.args[0] = scm->dload_mode_addr,
+			.args[1] = 0,
+			.owner = ARM_SMCCC_OWNER_SIP,
+		};
+
+		qcom_scm_call_atomic(scm->dev, &desc, NULL);
+	} else {
+		__qcom_scm_set_dload_mode(scm->dev, false);
+	}
+
+	if (scm->sdi_supported) {
+		struct qcom_scm_desc desc = {
+			.svc = QCOM_SCM_SVC_BOOT,
+			.cmd = QCOM_SCM_BOOT_SDI_CONFIG,
+			.args[0] = 1, /* Disable watchdog debug */
+			.args[1] = 0, /* Disable SDI */
+			.arginfo = QCOM_SCM_ARGS(2),
+			.owner = ARM_SMCCC_OWNER_SIP,
+		};
+
+		qcom_scm_call_atomic(scm->dev, &desc, NULL);
+	}
+
+	return NOTIFY_DONE;
 }
 
 struct qcom_scm_pas_context *devm_qcom_scm_pas_context_alloc(struct device *dev,
@@ -3003,6 +3045,10 @@ static void qcom_scm_qtee_init(struct qcom_scm *scm)
 	u64 result, response_type;
 	int ret;
 
+	if (!IS_ENABLED(CONFIG_QCOMTEE) ||
+	    of_device_is_compatible(scm->dev->of_node, "qcom,scm-sm8150"))
+		return;
+
 	/*
 	 * Probe for smcinvoke support. This will fail due to invalid buffers,
 	 * but first, it checks whether the call is supported in QTEE syscall
@@ -3369,11 +3415,20 @@ static int qcom_scm_probe(struct platform_device *pdev)
 	 */
 	qcom_scm_set_download_mode(scm, download_mode);
 
+	scm->sdi_supported = __qcom_scm_is_call_available(scm->dev,
+							  QCOM_SCM_SVC_BOOT,
+							  QCOM_SCM_BOOT_SDI_CONFIG);
+
 	/*
 	 * Disable SDI if indicated by DT that it is enabled by default.
 	 */
 	if (of_property_read_bool(pdev->dev.of_node, "qcom,sdi-enabled") || !download_mode)
 		qcom_scm_disable_sdi();
+
+	/* Clear the panic cookie after the kmsg dump and before PSCI reset. */
+	scm->restart_nb.notifier_call = qcom_scm_panic_restart;
+	scm->restart_nb.priority = SYS_OFF_PRIO_HIGH;
+	register_restart_handler(&scm->restart_nb);
 
 	/*
 	 * Initialize the QSEECOM interface.
