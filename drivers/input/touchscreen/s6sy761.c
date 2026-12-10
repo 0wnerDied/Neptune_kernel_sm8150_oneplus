@@ -68,6 +68,7 @@
 /* info */
 #define S6SY761_INFO_BOOT_COMPLETE	0x00
 #define S6SY761_ERROR_QUEUE_FULL	0x01
+#define S6SY761_ERROR_ESD		0x02
 #define S6SY761_INFO_PROXIMITY		0x6a
 #define S6SY761_INFO_TOUCH_HOLD		0x6b
 #define S6SY761_TOUCH_HOLD_ENABLE	BIT(0)
@@ -246,6 +247,12 @@ struct s6sy761_gesture_info {
 	struct s6sy761_point p4;
 };
 
+enum s6sy761_fault {
+	S6SY761_FAULT_NONE,
+	S6SY761_FAULT_WATCHDOG,
+	S6SY761_FAULT_ESD,
+};
+
 struct s6sy761_data {
 	struct i2c_client *client;
 	struct regulator_bulk_data regulators[2];
@@ -264,6 +271,8 @@ struct s6sy761_data {
 	bool irq_wake_enabled;
 	bool panel_nb_registered;
 	bool adapter_rpm_held;
+	enum s6sy761_fault fault;
+	struct work_struct recovery_work;
 	struct gf9508 *fingerprint;
 	struct drm_panel_follower panel_follower;
 	struct notifier_block panel_notifier;
@@ -676,10 +685,45 @@ static void s6sy761_report_proximity(struct s6sy761_data *sdata,
 	input_sync(sdata->proximity_input);
 }
 
+static bool s6sy761_queue_fault(struct s6sy761_data *sdata, const u8 *event)
+{
+	enum s6sy761_fault fault, pending;
+	u8 type;
+
+	if ((event[0] & S6SY761_MASK_EID) != S6SY761_EVENT_ID_STATUS)
+		return false;
+	type = FIELD_GET(S6SY761_MASK_STATUS_TYPE, event[0]);
+	if (type == S6SY761_EVENT_INFO && event[1] == S6SY761_INFO_BOOT_COMPLETE &&
+	    event[2] == S6SY761_BS_APPLICATION)
+		fault = S6SY761_FAULT_WATCHDOG;
+	else if (type == S6SY761_EVENT_ERROR && event[1] == S6SY761_ERROR_ESD)
+		fault = S6SY761_FAULT_ESD;
+	else
+		return false;
+
+	pending = READ_ONCE(sdata->fault);
+	if (fault > pending)
+		WRITE_ONCE(sdata->fault, fault);
+	if (!pending)
+		schedule_work(&sdata->recovery_work);
+	return true;
+}
+
 static void s6sy761_process_event(struct s6sy761_data *sdata, u8 *event,
 				  bool *sync_mt)
 {
 	u8 event_id = event[0] & S6SY761_MASK_EID;
+	u8 type = FIELD_GET(S6SY761_MASK_STATUS_TYPE, event[0]);
+
+	if (s6sy761_queue_fault(sdata, event)) {
+		s6sy761_release_contacts(sdata);
+		*sync_mt = false;
+		if (sdata->fingerprint)
+			gf9508_report_touch(sdata->fingerprint, false);
+		return;
+	}
+	if (READ_ONCE(sdata->fault))
+		return;
 
 	switch (event_id) {
 
@@ -690,17 +734,7 @@ static void s6sy761_process_event(struct s6sy761_data *sdata, u8 *event,
 			*sync_mt = true;
 		break;
 
-	case S6SY761_EVENT_ID_STATUS: {
-		u8 type = FIELD_GET(S6SY761_MASK_STATUS_TYPE, event[0]);
-
-		if (type == S6SY761_EVENT_INFO &&
-		    event[1] == S6SY761_INFO_BOOT_COMPLETE &&
-		    event[2] == S6SY761_BS_APPLICATION &&
-		    (!READ_ONCE(sdata->panel_blanked) ||
-		     READ_ONCE(sdata->lpwg_active)))
-			i2c_smbus_write_byte(sdata->client,
-					     S6SY761_SENSE_ON);
-
+	case S6SY761_EVENT_ID_STATUS:
 		if (type == S6SY761_EVENT_ERROR &&
 		    event[1] == S6SY761_ERROR_QUEUE_FULL) {
 			s6sy761_release_contacts(sdata);
@@ -729,7 +763,6 @@ static void s6sy761_process_event(struct s6sy761_data *sdata, u8 *event,
 						    event[2]);
 		}
 		break;
-	}
 
 	case S6SY761_EVENT_ID_GESTURE:
 		s6sy761_handle_gesture(sdata, event);
@@ -775,6 +808,8 @@ static irqreturn_t s6sy761_irq_handler(int irq, void *dev)
 
 	if (!sdata->first_event[0])
 		return IRQ_HANDLED;
+	if (s6sy761_queue_fault(sdata, sdata->first_event))
+		goto clear_events;
 
 	n_events = sdata->first_event[7] & S6SY761_MASK_LEFT_EVENTS;
 	if (unlikely(n_events > S6SY761_EVENT_COUNT - 1))
@@ -976,14 +1011,9 @@ static int s6sy761_wait_boot_complete(struct s6sy761_data *sdata)
 	return ret < 0 ? ret : -ENODEV;
 }
 
-static int s6sy761_reinit(struct s6sy761_data *sdata)
+static int s6sy761_init_application(struct s6sy761_data *sdata)
 {
 	int ret;
-
-	sdata->hold_reg_valid = false;
-	ret = s6sy761_wait_boot_complete(sdata);
-	if (ret)
-		return ret;
 
 	ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_BOOT_STATUS);
 	if (ret < 0)
@@ -1016,6 +1046,15 @@ static int s6sy761_reinit(struct s6sy761_data *sdata)
 	s6sy761_program_refresh_rate(sdata, oneplus_panel_get_refresh_rate());
 
 	return 0;
+}
+
+static int s6sy761_reinit(struct s6sy761_data *sdata)
+{
+	int ret;
+
+	sdata->hold_reg_valid = false;
+	ret = s6sy761_wait_boot_complete(sdata);
+	return ret ?: s6sy761_init_application(sdata);
 }
 
 static int s6sy761_hard_reset(struct s6sy761_data *sdata)
@@ -1115,16 +1154,22 @@ static int s6sy761_gesture_mode(struct s6sy761_data *sdata, bool enable)
 	return s6sy761_set_app_mode(sdata, mode);
 }
 
-static int s6sy761_soft_reset_locked(struct s6sy761_data *sdata)
+static void s6sy761_clear_runtime_state(struct s6sy761_data *sdata)
 {
-	int ret;
-
 	WRITE_ONCE(sdata->hold_armed, false);
 	WRITE_ONCE(sdata->lpwg_active, false);
 	sdata->sleep_active = false;
 	sdata->hold_reg_valid = false;
+	sdata->has_last_tap = false;
 	if (sdata->fingerprint)
 		gf9508_report_touch(sdata->fingerprint, false);
+}
+
+static int s6sy761_soft_reset_locked(struct s6sy761_data *sdata)
+{
+	int ret;
+
+	s6sy761_clear_runtime_state(sdata);
 	ret = s6sy761_write_cmd(sdata, S6SY761_SOFT_RESET);
 	if (!ret)
 		ret = s6sy761_reinit(sdata);
@@ -1177,6 +1222,70 @@ static void s6sy761_restore_runtime_modes(struct s6sy761_data *sdata, bool panel
 		s6sy761_apply_edge_limit(sdata);
 	else if (READ_ONCE(sdata->reject_point))
 		s6sy761_write_u8(sdata, S6SY761_CMD_GRIP_ENABLE, 1);
+}
+
+static int s6sy761_restore_after_reset(struct s6sy761_data *sdata)
+{
+	bool panel_on = !READ_ONCE(sdata->panel_blanked);
+	int ret;
+
+	if (sdata->hold_enabled) {
+		ret = s6sy761_program_hold(sdata, true);
+		if (ret)
+			return ret;
+	}
+	s6sy761_restore_runtime_modes(sdata, panel_on);
+
+	if (panel_on) {
+		if (READ_ONCE(sdata->hold_armed) || s6sy761_normal_sensing_needed(sdata))
+			return s6sy761_write_cmd(sdata, S6SY761_SENSE_ON);
+		return 0;
+	}
+	if (s6sy761_need_lpwg(sdata)) {
+		ret = s6sy761_gesture_mode(sdata, true);
+		if (ret)
+			return ret;
+		WRITE_ONCE(sdata->lpwg_active, true);
+		if (sdata->gesture_switch) {
+			ret = s6sy761_write_u8(sdata, S6SY761_CMD_DISABLE_GESTURE, 1);
+			if (ret)
+				return ret;
+		}
+		return s6sy761_write_cmd(sdata, S6SY761_SENSE_ON);
+	}
+
+	ret = s6sy761_write_cmd(sdata, S6SY761_SENSE_OFF);
+	if (!ret)
+		ret = s6sy761_write_u8(sdata, S6SY761_APPLICATION_MODE,
+				       S6SY761_APP_SLEEP);
+	if (!ret)
+		sdata->sleep_active = true;
+	return ret;
+}
+
+/* With the IRQ masked, consume any fault recorded by the IRQ thread. */
+static int s6sy761_recover_fault_locked(struct s6sy761_data *sdata)
+{
+	enum s6sy761_fault fault = READ_ONCE(sdata->fault);
+	int ret;
+
+	lockdep_assert_held(&sdata->input->mutex);
+	if (!fault)
+		return 0;
+	WRITE_ONCE(sdata->fault, S6SY761_FAULT_NONE);
+	s6sy761_clear_runtime_state(sdata);
+	if (fault == S6SY761_FAULT_ESD) {
+		if (sdata->reset_gpio)
+			ret = s6sy761_hard_reset(sdata);
+		else
+			ret = s6sy761_soft_reset_locked(sdata);
+	} else {
+		/* The watchdog boot event has already been consumed. */
+		ret = s6sy761_init_application(sdata);
+		if (ret)
+			ret = s6sy761_soft_reset_locked(sdata);
+	}
+	return ret ?: s6sy761_restore_after_reset(sdata);
 }
 
 static int s6sy761_sync_idle_locked(struct s6sy761_data *sdata)
@@ -1245,9 +1354,35 @@ static int s6sy761_resume_error_locked(struct s6sy761_data *sdata, int ret)
 	s6sy761_adapter_rpm_put(sdata);
 	sdata->suspended = true;
 	sdata->resume_pending = true;
-	dev_err_ratelimited(&sdata->client->dev, "failed to resume: %d\n", ret);
+	dev_err_ratelimited(&sdata->client->dev, "controller unavailable: %d\n", ret);
 
 	return ret;
+}
+
+static void s6sy761_recovery_work(struct work_struct *work)
+{
+	struct s6sy761_data *sdata = container_of(work, struct s6sy761_data,
+						  recovery_work);
+	int irq = sdata->client->irq;
+	int ret;
+
+	guard(mutex)(&sdata->input->mutex);
+	if (!READ_ONCE(sdata->fault) || sdata->suspended || !sdata->powered)
+		return;
+
+	disable_irq(irq);
+	ret = s6sy761_recover_fault_locked(sdata);
+	if (ret)
+		s6sy761_resume_error_locked(sdata, ret);
+	else
+		enable_irq(irq);
+}
+
+static void s6sy761_disable_recovery(void *data)
+{
+	struct s6sy761_data *sdata = data;
+
+	disable_work_sync(&sdata->recovery_work);
 }
 
 static int s6sy761_panel_resume_locked(struct s6sy761_data *sdata, bool from_doze)
@@ -2262,10 +2397,15 @@ static int s6sy761_probe(struct i2c_client *client)
 	if (err)
 		return err;
 
+	INIT_WORK(&sdata->recovery_work, s6sy761_recovery_work);
 	err = devm_request_threaded_irq(&client->dev, client->irq, NULL,
 					s6sy761_irq_handler,
 					IRQF_TRIGGER_LOW | IRQF_ONESHOT,
 					"s6sy761_irq", sdata);
+	if (err)
+		return err;
+	err = devm_add_action_or_reset(&client->dev, s6sy761_disable_recovery,
+				       sdata);
 	if (err)
 		return err;
 
@@ -2355,13 +2495,16 @@ static int s6sy761_suspend(struct device *dev)
 	}
 
 	disable_irq(client->irq);
+	ret = s6sy761_recover_fault_locked(sdata);
+	if (ret)
+		dev_warn(dev, "failed to recover touchscreen before suspend: %d\n", ret);
 	s6sy761_release_contacts(sdata);
 	sdata->has_last_tap = false;
 	if (sdata->proximity_mode == S6SY761_PROXIMITY_ON &&
 	    !READ_ONCE(sdata->panel_blanked))
 		s6sy761_restore_proximity(sdata, false);
 
-	if (s6sy761_need_lpwg(sdata)) {
+	if (!ret && s6sy761_need_lpwg(sdata)) {
 		if (sdata->sleep_active) {
 			ret = s6sy761_set_app_mode(sdata, S6SY761_APP_NORMAL);
 			if (!ret)
@@ -2465,29 +2608,8 @@ static int s6sy761_resume_locked(struct s6sy761_data *sdata)
 
 	ret = s6sy761_power_on(sdata);
 	sdata->sleep_active = false;
-	if (!ret && sdata->hold_enabled)
-		ret = s6sy761_program_hold(sdata, true);
 	if (!ret)
-		s6sy761_restore_runtime_modes(sdata, !READ_ONCE(sdata->panel_blanked));
-	if (!ret && READ_ONCE(sdata->panel_blanked)) {
-		if (s6sy761_need_lpwg(sdata)) {
-			ret = s6sy761_gesture_mode(sdata, true);
-			if (!ret)
-				WRITE_ONCE(sdata->lpwg_active, true);
-		} else {
-			ret = s6sy761_write_cmd(sdata, S6SY761_SENSE_OFF);
-			if (!ret)
-				ret = s6sy761_write_u8(sdata,
-						       S6SY761_APPLICATION_MODE,
-						       S6SY761_APP_SLEEP);
-			if (!ret)
-				sdata->sleep_active = true;
-		}
-	}
-	if (!ret && (READ_ONCE(sdata->lpwg_active) || READ_ONCE(sdata->hold_armed) ||
-		     (!READ_ONCE(sdata->panel_blanked) &&
-		      s6sy761_normal_sensing_needed(sdata))))
-		ret = s6sy761_write_cmd(sdata, S6SY761_SENSE_ON);
+		ret = s6sy761_restore_after_reset(sdata);
 
 finish:
 	if (ret)
