@@ -39,7 +39,9 @@ static void __init proc_command_line_init(void)
 #endif
 
 #ifdef CONFIG_PROC_CMDLINE_APPEND_ANDROID_FORCE_NORMAL_BOOT
-	if (strstr(saved_command_line, INITRAMFS_STR_FIND)) {
+	if (strstr(saved_command_line, INITRAMFS_STR_FIND) &&
+	    !strstr(saved_command_line, "oplusboot.mode=recovery") &&
+	    !strstr(saved_command_line, "androidboot.mode=recovery")) {
 		size_t cur_len = strlen(proc_command_line);
 
 		if (cur_len + 1 + sizeof(ANDROID_FORCE_NORMAL_BOOT_STR) <=
