@@ -113,6 +113,7 @@ void bio_crypt_set_ctx(struct bio *bio, const struct blk_crypto_key *key,
 
 	bc->bc_key = key;
 	memcpy(bc->bc_dun, dun, sizeof(bc->bc_dun));
+	bc->bc_dun_override = false;
 
 	bio->bi_crypt_context = bc;
 }
@@ -198,7 +199,8 @@ static bool bio_crypt_ctx_compatible(struct bio_crypt_ctx *bc1,
 	if (!bc1)
 		return !bc2;
 
-	return bc2 && bc1->bc_key == bc2->bc_key;
+	return bc2 && bc1->bc_key == bc2->bc_key &&
+	       bc1->bc_dun_override == bc2->bc_dun_override;
 }
 
 bool bio_crypt_rq_ctx_compatible(struct request *rq, struct bio *bio)

@@ -24,7 +24,8 @@ static inline void ufshcd_prepare_lrbp_crypto(struct request *rq,
 
 	lrbp->crypto_key_slot = blk_crypto_keyslot_index(rq->crypt_keyslot);
 	key = rq->crypt_ctx->bc_key;
-	if (key->crypto_cfg.flags & BLK_CRYPTO_CFG_DUN_FROM_SECTOR)
+	if ((key->crypto_cfg.flags & BLK_CRYPTO_CFG_DUN_FROM_SECTOR) &&
+	    !rq->crypt_ctx->bc_dun_override)
 		lrbp->data_unit_num = blk_rq_pos(rq) >>
 			(key->data_unit_size_bits - SECTOR_SHIFT);
 	else
