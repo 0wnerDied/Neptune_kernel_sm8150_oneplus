@@ -1555,16 +1555,16 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 		scoped_guard(mutex, &kms->fingerprint_lock)
 			dpu_crtc_fingerprint_hbm_off(kms, crtc, MSM_DPU_FINGERPRINT_NORMAL, false);
 	}
-	if (kms->panel_ops && kms->panel_ops->lp_mode_changed) {
+	if (kms->plane_cust) {
 		const struct msm_dpu_panel_ops *panel_ops;
-		void *panel_data;
+		struct drm_connector *panel_conn;
 
-		scoped_guard(mutex, &kms->fingerprint_lock) {
-			panel_ops = kms->panel_ops;
-			panel_data = kms->panel_data;
-		}
-		if (panel_ops && panel_ops->lp_mode_changed)
-			panel_ops->lp_mode_changed(panel_data, MSM_DPU_PANEL_OFF);
+		guard(mutex)(&kms->fingerprint_lock);
+		panel_conn = kms->panel_connector;
+		panel_ops = kms->panel_ops;
+		if (panel_conn && panel_ops && panel_ops->lp_mode_changed &&
+		    (old_crtc_state->connector_mask & drm_connector_mask(panel_conn)))
+			panel_ops->lp_mode_changed(kms->panel_data, MSM_DPU_PANEL_OFF);
 	}
 
 	/* If disable is triggered while in self refresh mode,
