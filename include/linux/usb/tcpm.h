@@ -199,6 +199,7 @@ struct tcpm_sink_contract_ops {
 };
 
 #if IS_REACHABLE(CONFIG_TYPEC_TCPM)
+int tcpm_set_vbus_source_blocked(struct power_supply *supplier, bool blocked);
 int devm_tcpm_register_sink_contract(struct device *dev,
 				     struct power_supply *supplier,
 				     tcpm_sink_contract_fn set, void *data);
@@ -207,6 +208,12 @@ int devm_tcpm_register_sink_contract_ops(struct device *dev,
 					 const struct tcpm_sink_contract_ops *ops,
 					 void *data);
 #else
+static inline int tcpm_set_vbus_source_blocked(struct power_supply *supplier,
+					       bool blocked)
+{
+	return -EOPNOTSUPP;
+}
+
 static inline int devm_tcpm_register_sink_contract(struct device *dev,
 						   struct power_supply *supplier,
 						   tcpm_sink_contract_fn set,
