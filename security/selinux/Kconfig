@@ -1,13 +1,22 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config SECURITY_SELINUX
 	bool "SELinux Support"
-	depends on SECURITY_NETWORK && AUDIT && NET && INET
+	depends on SECURITY_NETWORK && NET && INET
 	select NETWORK_SECMARK
 	default n
 	help
 	  This selects Security-Enhanced Linux (SELinux).
 	  You will also need a policy configuration and a labeled filesystem.
 	  If you are unsure how to answer this question, answer N.
+
+config SECURITY_SELINUX_LEGACY_FIRMWARE
+	bool "Firmware loading with older SELinux policies"
+	depends on SECURITY_SELINUX && FW_LOADER
+	help
+	  Preserve kernel firmware requests when the loaded policy predates the
+	  system firmware_load permission. The compatibility applies only to
+	  the kernel initial SID. File and sysfs access remain subject to policy,
+	  and a defined firmware_load permission is enforced as usual.
 
 config SECURITY_SELINUX_BOOTPARAM
 	bool "SELinux boot parameter"
