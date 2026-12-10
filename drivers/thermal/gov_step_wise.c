@@ -35,6 +35,9 @@ static unsigned long get_target_state(struct thermal_instance *instance,
 	struct thermal_cooling_device *cdev = instance->cdev;
 	unsigned long cur_state;
 
+	if (instance->lower == instance->upper)
+		return throttle ? instance->upper : THERMAL_NO_TARGET;
+
 	/*
 	 * We keep this instance the way it is by default.
 	 * Otherwise, we use the current state of the
@@ -93,22 +96,21 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz,
 		trip_id, trip->type, trip_threshold, trend, throttle);
 
 	list_for_each_entry(instance, &td->thermal_instances, trip_node) {
-		int old_target;
+		unsigned long old_target;
+
+		guard(cooling_dev)(instance->cdev);
 
 		old_target = instance->target;
 		instance->target = get_target_state(instance, trend, throttle);
 
-		dev_dbg(&instance->cdev->device, "old_target=%d, target=%ld\n",
+		dev_dbg(&instance->cdev->device, "old_target=%lu, target=%lu\n",
 			old_target, instance->target);
 
 		if (instance->initialized && old_target == instance->target)
 			continue;
 
 		instance->initialized = true;
-
-		scoped_guard(cooling_dev, instance->cdev) {
-			instance->cdev->updated = false; /* cdev needs update */
-		}
+		instance->cdev->updated = false;
 	}
 }
 
