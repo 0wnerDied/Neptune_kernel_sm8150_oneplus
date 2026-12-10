@@ -558,10 +558,17 @@ static int check_for_req_inflight(struct rsc_drv *drv, struct tcs_group *tcs,
 	int i = tcs->offset;
 
 	for_each_set_bit_from(i, drv->tcs_in_use, tcs->offset + tcs->num_tcs) {
-		curr_enabled = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i);
+		const struct tcs_request *pending = tcs->req[i - tcs->offset];
+
+		/* The reservation can precede the command register writes. */
+		if (pending)
+			curr_enabled = BIT(pending->num_cmds) - 1;
+		else
+			curr_enabled = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i);
 
 		for_each_set_bit(j, &curr_enabled, MAX_CMDS_PER_TCS) {
-			addr = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_ADDR], i, j);
+			addr = pending ? pending->cmds[j].addr :
+			       read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_ADDR], i, j);
 			for (k = 0; k < msg->num_cmds; k++) {
 				if (cmd_db_match_resource_addr(msg->cmds[k].addr, addr))
 					return -EBUSY;
