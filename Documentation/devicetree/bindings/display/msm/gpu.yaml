@@ -77,7 +77,7 @@ properties:
     minItems: 1
     items:
       - const: gfx-mem
-      - const: ocmem
+      - enum: [ocmem, cpu-cfg]
 
   iommus:
     minItems: 1
