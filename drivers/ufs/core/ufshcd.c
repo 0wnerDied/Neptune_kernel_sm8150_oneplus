@@ -11104,6 +11104,17 @@ static void ufshcd_wl_shutdown(struct scsi_device *sdev)
 	hba->is_powered = false;
 }
 
+static void ufshcd_remove_scsi_host(struct ufs_hba *hba)
+{
+	blk_mq_destroy_queue(hba->tmf_queue);
+	blk_put_queue(hba->tmf_queue);
+	blk_mq_free_tag_set(&hba->tmf_tag_set);
+	if (hba->scsi_host_added) {
+		scsi_remove_host(hba->host);
+		hba->scsi_host_added = false;
+	}
+}
+
 /**
  * ufshcd_remove - de-allocate SCSI host and host memory space
  *		data structure memory
@@ -11118,11 +11129,7 @@ void ufshcd_remove(struct ufs_hba *hba)
 	ufs_rpmb_remove(hba);
 	ufs_sysfs_remove_nodes(hba->dev);
 	cancel_delayed_work_sync(&hba->ufs_rtc_update_work);
-	blk_mq_destroy_queue(hba->tmf_queue);
-	blk_put_queue(hba->tmf_queue);
-	blk_mq_free_tag_set(&hba->tmf_tag_set);
-	if (hba->scsi_host_added)
-		scsi_remove_host(hba->host);
+	ufshcd_remove_scsi_host(hba);
 	/* disable interrupts */
 	ufshcd_disable_intr(hba, hba->intr_mask);
 	ufshcd_hba_stop(hba);
@@ -11334,8 +11341,8 @@ free_tmf_tag_set:
 	blk_mq_free_tag_set(&hba->tmf_tag_set);
 
 remove_scsi_host:
-	if (hba->scsi_host_added)
-		scsi_remove_host(hba->host);
+	scsi_remove_host(hba->host);
+	hba->scsi_host_added = false;
 
 	return err;
 }
@@ -11537,7 +11544,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	err = ufshcd_add_scsi_host(hba);
 	if (err)
-		goto out_free_irq;
+		goto out_stop_hba;
 
 	/* Hold auto suspend until async scan completes */
 	pm_runtime_get_sync(dev);
@@ -11557,7 +11564,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	err = ufshcd_link_startup(hba);
 	if (err)
-		goto out_free_irq;
+		goto initialized;
 
 	if (hba->mcq_enabled)
 		ufshcd_config_mcq(hba);
@@ -11574,23 +11581,23 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	/* Verify device initialization by sending NOP OUT UPIU */
 	err = ufshcd_verify_dev_init(hba);
 	if (err)
-		goto out_free_irq;
+		goto initialized;
 
 	/* Initiate UFS initialization, and waiting until completion */
 	err = ufshcd_complete_dev_init(hba);
 	if (err)
-		goto out_free_irq;
+		goto initialized;
 
 	err = ufshcd_device_params_init(hba);
 	if (err)
-		goto out_free_irq;
+		goto initialized;
 
 	err = ufshcd_post_device_init(hba);
 
 initialized:
 	ufshcd_process_probe_result(hba, probe_start, err);
 	if (err)
-		goto out_free_irq;
+		goto out_remove_host;
 
 	ufs_sysfs_add_nodes(hba->dev);
 	hba->dme_qos_sysfs_handle = sysfs_get_dirent(hba->dev->kobj.sd,
@@ -11603,6 +11610,12 @@ initialized:
 	ufshcd_pm_qos_init(hba);
 	return 0;
 
+out_remove_host:
+	ufshcd_remove_scsi_host(hba);
+	pm_runtime_put_noidle(dev);
+out_stop_hba:
+	ufshcd_disable_intr(hba, hba->intr_mask);
+	ufshcd_hba_stop(hba);
 out_free_irq:
 	devm_free_irq(dev, irq, hba);
 out_release:
