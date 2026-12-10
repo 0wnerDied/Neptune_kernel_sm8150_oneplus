@@ -12,19 +12,27 @@ struct qcom_qseecom_sg_info {
 	u32 size_count;
 };
 
+struct qcom_qseecom_listener_ops {
+	int (*dispatch)(u32 id, struct qcom_qseecom_sg_info *sg_info);
+	void (*complete)(u32 id, bool consumed);
+};
+
 int qcom_scm_qseecom_get_version(u32 *version);
 bool qcom_scm_qseecom_legacy_whitelist(void);
 int qcom_scm_qseecom_legacy_load(phys_addr_t image, u32 mdt_len, u32 image_len,
-				 u32 *app_id, bool whitelist, int (*listener)(u32 id),
+				 u32 *app_id, bool whitelist,
+				 const struct qcom_qseecom_listener_ops *listener,
 				 bool *pending);
 int qcom_scm_qseecom_legacy_unload(u32 app_id, bool whitelist,
-				   int (*listener)(u32 id), bool *pending);
+				   const struct qcom_qseecom_listener_ops *listener,
+				   bool *pending);
 int qcom_scm_qseecom_legacy_register(u32 id, phys_addr_t phys, u32 size, bool *pending);
 int qcom_scm_qseecom_legacy_deregister(u32 id);
 int qcom_scm_qseecom_legacy_send(u32 app_id, phys_addr_t req, u32 req_len,
 				 phys_addr_t rsp, u32 rsp_len, bool whitelist,
 				 const struct qcom_qseecom_sg_info *sg_info,
-				 int (*listener)(u32 id), bool *pending);
+				 const struct qcom_qseecom_listener_ops *listener,
+				 bool *pending);
 
 enum qcom_scm_convention {
 	SMC_CONVENTION_UNKNOWN,
