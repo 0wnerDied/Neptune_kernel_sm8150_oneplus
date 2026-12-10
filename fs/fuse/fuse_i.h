@@ -990,9 +990,6 @@ static inline void fuse_sync_bucket_dec(struct fuse_sync_bucket *bucket)
 	rcu_read_unlock();
 }
 
-/** Device operations */
-extern const struct file_operations fuse_dev_operations;
-
 extern const struct dentry_operations fuse_dentry_operations;
 
 /*

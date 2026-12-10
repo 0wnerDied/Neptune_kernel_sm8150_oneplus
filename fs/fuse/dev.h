@@ -15,8 +15,11 @@ struct fuse_args;
 struct fuse_copy_state;
 struct fuse_backing_map;
 struct file;
+struct file_operations;
 struct folio;
 enum fuse_notify_code;
+
+extern const struct file_operations fuse_dev_operations;
 
 struct fuse_chan_param {
 	unsigned int minor;
