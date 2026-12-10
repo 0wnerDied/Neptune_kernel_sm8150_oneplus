@@ -455,22 +455,19 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 		/* Ownership implies a configured group. */
 		tcs = get_tcs_from_index(drv, i);
 		slot = i - tcs->offset;
-		req = tcs->req[slot];
-		if (WARN_ON(!req))
-			goto skip;
-
-		trace_rpmh_tx_done(drv, i, req);
-
-		if (req->is_read) {
-			reg = drv->regs[RSC_DRV_CMD_RESP_DATA];
-			req->cmds[0].data = read_tcs_reg(drv, reg, i);
+		req = READ_ONCE(tcs->req[slot]);
+		if (req) {
+			trace_rpmh_tx_done(drv, i, req);
+			if (req->is_read) {
+				reg = drv->regs[RSC_DRV_CMD_RESP_DATA];
+				req->cmds[0].data = read_tcs_reg(drv, reg, i);
+			}
 		}
 
 		/* Clear AMC trigger & enable modes and
 		 * disable interrupt for this TCS
 		 */
 		__tcs_set_trigger(drv, i, false);
-skip:
 		/* Reclaim the TCS */
 		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i, 0);
 		spin_lock(&drv->lock);
@@ -702,6 +699,27 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 	__tcs_set_trigger(drv, tcs_id, true);
 
 	return 0;
+}
+
+void rpmh_rsc_cancel(struct rsc_drv *drv, const struct tcs_request *msg)
+{
+	struct tcs_group *tcs = get_tcs_for_msg(drv, msg);
+	int i;
+
+	if (IS_ERR(tcs))
+		return;
+
+	spin_lock_irq(&drv->lock);
+	for (i = 0; i < tcs->num_tcs; i++) {
+		if (tcs->req[i] == msg) {
+			WRITE_ONCE(tcs->req[i], NULL);
+			break;
+		}
+	}
+	spin_unlock_irq(&drv->lock);
+
+	/* An IRQ already handling this transfer may still use the request. */
+	synchronize_irq(drv->irq);
 }
 
 /**
@@ -1118,6 +1136,7 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 	irq = platform_get_irq(pdev, drv->id);
 	if (irq < 0)
 		return irq;
+	drv->irq = irq;
 
 	ret = devm_request_irq(&pdev->dev, irq, tcs_tx_done,
 			       IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND,
