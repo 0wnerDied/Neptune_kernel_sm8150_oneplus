@@ -9,6 +9,7 @@
 
 #include <linux/debugfs.h>
 #include <linux/dma-buf.h>
+#include <linux/seq_buf.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_uapi.h>
@@ -16,6 +17,7 @@
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_atomic_helper.h>
+#include <drm/drm_property.h>
 
 #include <linux/soc/qcom/ubwc.h>
 
@@ -1874,6 +1876,51 @@ static const struct drm_plane_helper_funcs dpu_plane_virtual_helper_funcs = {
 	.atomic_update = dpu_plane_atomic_update,
 };
 
+static int dpu_plane_attach_legacy_caps(struct drm_plane *plane, struct dpu_kms *kms)
+{
+	struct drm_property_blob *blob;
+	char *data __free(kfree) = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	bool first = true;
+	struct seq_buf info;
+	unsigned int i, j;
+
+	if (!data)
+		return -ENOMEM;
+
+	seq_buf_init(&info, data, PAGE_SIZE);
+	seq_buf_puts(&info, "pixel_formats=");
+	for (i = 0; i < plane->format_count; i++) {
+		u32 format = plane->format_types[i];
+
+		for (j = 0; j < plane->modifier_count; j++) {
+			u64 mod = plane->modifiers[j];
+
+			if (!dpu_plane_format_mod_supported(plane, format, mod))
+				continue;
+			if (!first)
+				seq_buf_putc(&info, ' ');
+			seq_buf_printf(&info, "%c%c%c%c", format & 0xff,
+				       (format >> 8) & 0xff, (format >> 16) & 0xff,
+				       format >> 24);
+			if (mod != DRM_FORMAT_MOD_LINEAR)
+				seq_buf_printf(&info, "/%llX/%llX", mod >> 56,
+					       mod & GENMASK_ULL(55, 0));
+			first = false;
+		}
+	}
+	seq_buf_printf(&info, "\nmax_linewidth=%u\n",
+		       kms->catalog->caps->max_linewidth);
+	if (first || seq_buf_has_overflowed(&info))
+		return -EINVAL;
+
+	blob = drm_property_create_blob(plane->dev, seq_buf_used(&info) + 1, data);
+	if (IS_ERR(blob))
+		return PTR_ERR(blob);
+
+	drm_object_attach_property(&plane->base, kms->legacy_capabilities, blob->base.id);
+	return 0;
+}
+
 /* initialize plane */
 static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 					       enum drm_plane_type type,
@@ -1928,6 +1975,11 @@ static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 					   DPU_PLANE_CUSTOM_NONE);
 	if (kms->fb_translation_mode)
 		drm_object_attach_property(&plane->base, kms->fb_translation_mode, 0);
+	if (kms->legacy_capabilities) {
+		ret = dpu_plane_attach_legacy_caps(plane, kms);
+		if (ret)
+			return ERR_PTR(ret);
+	}
 
 	DPU_DEBUG("%s created for pipe:%u id:%u\n", plane->name,
 					pipe, plane->base.id);

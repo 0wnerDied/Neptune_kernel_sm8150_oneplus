@@ -811,13 +811,47 @@ static int _dpu_kms_setup_displays(struct drm_device *dev,
 	return rc;
 }
 
-static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
+static struct drm_property_blob *dpu_kms_legacy_crtc_caps(struct dpu_kms *kms,
+							 u32 hw_version)
+{
+	const struct dpu_caps *caps = kms->catalog->caps;
+	const struct dpu_perf_cfg *perf = kms->catalog->perf;
+	char *info __free(kfree) = NULL;
+
+	info = kasprintf(GFP_KERNEL,
+			"hw_version=%u\n"
+			"max_linewidth=%u\n"
+			"max_blendstages=%u\n"
+			"has_src_split=%u\n"
+			"max_bandwidth_low=%llu\n"
+			"max_bandwidth_high=%llu\n"
+			"max_mdp_clk=%llu\n"
+			"min_prefill_lines=%u\n"
+			"core_ib_ff=%u.%02u\n"
+			"core_clk_ff=%u.%02u\n",
+			hw_version, caps->max_mixer_width,
+			caps->max_mixer_blendstages - DPU_STAGE_0,
+			caps->has_src_split,
+			1000ULL * perf->max_bw_low, 1000ULL * perf->max_bw_high,
+			kms->perf.max_core_clk_rate, perf->min_prefill_lines,
+			perf->bw_inefficiency_factor / 100,
+			perf->bw_inefficiency_factor % 100,
+			perf->clk_inefficiency_factor / 100,
+			perf->clk_inefficiency_factor % 100);
+	if (!info)
+		return ERR_PTR(-ENOMEM);
+
+	return drm_property_create_blob(kms->dev, strlen(info) + 1, info);
+}
+
+static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms, u32 hw_version)
 {
 	static const struct drm_prop_enum_list fb_translation_modes[] = {
 		{ 0, "non_sec" },
 		{ 1, "sec" },
 	};
 	struct drm_device *dev;
+	struct drm_property_blob *crtc_caps = NULL;
 	struct drm_plane *primary_planes[MAX_PLANES], *plane;
 	struct drm_plane *cursor_planes[MAX_PLANES] = { NULL };
 	struct drm_crtc *crtc;
@@ -860,6 +894,16 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
 	}
 
 	if (of_machine_is_compatible("oneplus,guacamole")) {
+		dpu_kms->legacy_capabilities =
+			drm_property_create(dev, DRM_MODE_PROP_IMMUTABLE |
+					    DRM_MODE_PROP_BLOB, "capabilities", 0);
+		if (!dpu_kms->legacy_capabilities)
+			return -ENOMEM;
+
+		crtc_caps = dpu_kms_legacy_crtc_caps(dpu_kms, hw_version);
+		if (IS_ERR(crtc_caps))
+			return PTR_ERR(crtc_caps);
+
 		dpu_kms->plane_cust =
 			drm_property_create_range(dev, 0, "PLANE_CUST",
 						  DPU_PLANE_CUSTOM_NONE,
@@ -910,6 +954,9 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
 			ret = PTR_ERR(crtc);
 			return ret;
 		}
+		if (crtc_caps)
+			drm_object_attach_property(&crtc->base, dpu_kms->legacy_capabilities,
+						   crtc_caps->base.id);
 	}
 
 	/* All CRTCs are compatible with all encoders */
@@ -1371,7 +1418,7 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 	 * _dpu_kms_drm_obj_init should create the DRM related objects
 	 * i.e. CRTCs, planes, encoders, connectors and so forth
 	 */
-	rc = _dpu_kms_drm_obj_init(dpu_kms);
+	rc = _dpu_kms_drm_obj_init(dpu_kms, core_rev);
 	if (rc) {
 		DPU_ERROR("modeset init failed: %d\n", rc);
 		goto err_pm_put;
