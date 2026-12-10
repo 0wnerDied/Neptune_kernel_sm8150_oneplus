@@ -17,6 +17,9 @@ properties:
   compatible:
     oneOf:
       - items:
+          - const: oneplus,guacamole-qmp-usb3-dp-phy
+          - const: qcom,sm8150-qmp-usb3-dp-phy
+      - items:
           - enum:
               - qcom,eliza-qmp-usb3-dp-phy
           - const: qcom,sm8650-qmp-usb3-dp-phy

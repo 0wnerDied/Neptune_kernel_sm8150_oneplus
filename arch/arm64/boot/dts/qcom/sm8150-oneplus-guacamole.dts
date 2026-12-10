@@ -111,7 +111,6 @@
 };
 
 &pon {
-	qcom,disable-key-s2-reset;
 	qcom,s3-src = "kpdpwr-and-resin";
 };
 
@@ -171,6 +170,8 @@
 
 &gpucc {
 	qcom,qmp = <&aoss_qmp>;
+	compatible = "oneplus,guacamole-qmp-usb3-dp-phy",
+		     "qcom,sm8150-qmp-usb3-dp-phy";
 			pinctrl-names = "default";
 			pinctrl-0 = <&usb_vbus_cutoff>;
 			usb-vbus-cutoff-gpios = <&pm8150_gpios 9 GPIO_ACTIVE_HIGH>;
@@ -187,6 +188,10 @@
 	slpi_sleepstate_out: sleepstate-out {
 		qcom,entry-name = "sleepstate";
 		#qcom,smem-state-cells = <1>;
+				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
+				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
+					  "chg-state-change", "usbin-src-change";
+	qcom,disable-key-s2-reset;
 	};
 
 	slpi_sleepstate_in: sleepstate-in {
@@ -197,6 +202,3 @@
 	};
 };
 
-				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
-				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
-					  "chg-state-change", "usbin-src-change";
