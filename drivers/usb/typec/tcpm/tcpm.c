@@ -498,6 +498,7 @@ struct tcpm_port {
 	bool connected;
 	bool registered;
 	bool pd_supported;
+	bool vbus_source_blocked;
 	enum typec_port_type port_type;
 
 	/*
@@ -5152,6 +5153,8 @@ static int tcpm_set_vbus(struct tcpm_port *port, bool enable)
 {
 	int ret;
 
+	if (enable && port->vbus_source_blocked)
+		return -EBUSY;
 	if (enable && port->vbus_charge)
 		return -EINVAL;
 
@@ -5161,7 +5164,10 @@ static int tcpm_set_vbus(struct tcpm_port *port, bool enable)
 	if (ret < 0)
 		return ret;
 
-	port->vbus_source = enable;
+	if (port->vbus_source != enable) {
+		port->vbus_source = enable;
+		power_supply_changed(port->psy);
+	}
 	return 0;
 }
 
@@ -8172,6 +8178,8 @@ static void tcpm_set_port_type(struct tcpm_port *port, enum typec_port_type type
 {
 	lockdep_assert_held(&port->lock);
 
+	if (port->vbus_source_blocked)
+		type = TYPEC_PORT_SNK;
 	if (type == port->port_type)
 		return;
 
@@ -8180,8 +8188,8 @@ static void tcpm_set_port_type(struct tcpm_port *port, enum typec_port_type type
 	if (!port->connected) {
 		tcpm_set_state(port, PORT_RESET, 0);
 	} else if (type == TYPEC_PORT_SNK) {
-		if (!(port->pwr_role == TYPEC_SINK &&
-		      port->data_role == TYPEC_DEVICE))
+		if (port->pwr_role != TYPEC_SINK ||
+		    (!port->vbus_source_blocked && port->data_role != TYPEC_DEVICE))
 			tcpm_set_state(port, PORT_RESET, 0);
 	} else if (type == TYPEC_PORT_SRC) {
 		if (!(port->pwr_role == TYPEC_SOURCE &&
@@ -8195,14 +8203,19 @@ static int tcpm_port_type_set(struct typec_port *p, enum typec_port_type type)
 	struct tcpm_port *port = typec_get_drvdata(p);
 	bool android = IS_ENABLED(CONFIG_TYPEC_TCPM_ANDROID_DUAL_ROLE) &&
 		       port->tcpc->android_dual_role;
+	int ret = 0;
 
 	if (android)
 		mutex_lock(&port->swap_lock);
-	scoped_guard(mutex, &port->lock)
-		tcpm_set_port_type(port, type);
+	scoped_guard(mutex, &port->lock) {
+		if (port->vbus_source_blocked && type != TYPEC_PORT_SNK)
+			ret = -EBUSY;
+		else
+			tcpm_set_port_type(port, type);
+	}
 	if (android)
 		mutex_unlock(&port->swap_lock);
-	return 0;
+	return ret;
 }
 
 /* Older Android HALs discover dual-role ports through this class. */
@@ -8273,12 +8286,15 @@ static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
 
 	guard(mutex)(&port->swap_lock);
 	scoped_guard(mutex, &port->lock) {
+		if (target == TYPEC_PORT_SRC && port->vbus_source_blocked)
+			return -EBUSY;
 		if (tcpm_android_port_connected(port) && port->pwr_role == power &&
 		    port->data_role == data)
 			return count;
 
 		/* Type-C mode changes use CC re-attachment, not PD role swaps. */
-		saved = port->port_type;
+		saved = port->vbus_source_blocked ? port->typec_caps.type :
+			port->port_type;
 		reinit_completion(&port->android_role_attached);
 		port->port_type = target;
 		tcpm_set_state(port, PORT_RESET, 0);
@@ -9299,6 +9315,44 @@ static int tcpm_psy_prop_writeable(struct power_supply *psy,
 }
 
 static const char *tcpm_psy_name_prefix = "tcpm-source-psy-";
+
+/**
+ * tcpm_set_vbus_source_blocked - Keep a dual-role port from sourcing VBUS
+ * @supplier: TCPM power supply linked as a supplier of the caller
+ * @blocked: inhibit sourcing until the board clears the restriction
+ *
+ * A board may restrict sourcing for thermal or policy reasons. Keep any
+ * active sink and its data role. Restore the firmware port mode on release.
+ * The caller must not hold a lock used by the TCPM sink contract callbacks.
+ * Ports with autonomous fast role swap do not support this restriction.
+ *
+ * Return: 0 on success or a negative errno.
+ */
+int tcpm_set_vbus_source_blocked(struct power_supply *supplier, bool blocked)
+{
+	struct tcpm_port *port;
+
+	if (!supplier || supplier->desc->get_property != tcpm_psy_get_prop)
+		return -EINVAL;
+
+	port = power_supply_get_drvdata(supplier);
+	guard(mutex)(&port->lock);
+	if (!port->registered)
+		return -ESHUTDOWN;
+	if (port->typec_caps.type != TYPEC_PORT_DRP || port->tcpc->enable_frs)
+		return -EOPNOTSUPP;
+
+	if (port->vbus_source_blocked != blocked) {
+		port->vbus_source_blocked = blocked;
+		tcpm_set_port_type(port, blocked ? TYPEC_PORT_SNK :
+				   port->typec_caps.type);
+		if (blocked && port->ams == POWER_ROLE_SWAP)
+			tcpm_set_state(port, PORT_RESET, 0);
+	}
+
+	return blocked ? tcpm_set_vbus(port, false) : 0;
+}
+EXPORT_SYMBOL_GPL(tcpm_set_vbus_source_blocked);
 
 static void tcpm_unregister_sink_contract(void *data)
 {
