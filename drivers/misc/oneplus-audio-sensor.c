@@ -139,7 +139,6 @@ static struct ultrasound_channel audio_ultrasound = {
 		.minor = MISC_DYNAMIC_MINOR,
 		.fops = &ultrasound_fops,
 	},
-	.wait = __WAIT_QUEUE_HEAD_INITIALIZER(audio_ultrasound.wait),
 	.ack = -1,
 };
 
@@ -149,7 +148,6 @@ static struct ultrasound_channel sensor_ultrasound = {
 		.minor = MISC_DYNAMIC_MINOR,
 		.fops = &ultrasound_fops,
 	},
-	.wait = __WAIT_QUEUE_HEAD_INITIALIZER(sensor_ultrasound.wait),
 	.ack = -1,
 	.empty_read = -EAGAIN,
 };
@@ -157,6 +155,9 @@ static struct ultrasound_channel sensor_ultrasound = {
 static int __init oneplus_audio_sensor_init(void)
 {
 	int ret;
+
+	init_waitqueue_head(&audio_ultrasound.wait);
+	init_waitqueue_head(&sensor_ultrasound.wait);
 
 	ret = misc_register(&audio_ultrasound.miscdev);
 	if (ret)
