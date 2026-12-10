@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/qcom/qcom,sm8150-smp2p-sleepstate.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SM8150 sensor DSP sleep state exchange
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  The application processor reports its awake state to the sensor DSP through
+  an outbound SMP2P entry. The sensor DSP requests a wakeup through a rising
+  edge on an inbound SMP2P entry. The SMP2P provider handles system wakeup on
+  its incoming doorbell.
+
+properties:
+  compatible:
+    const: qcom,sm8150-smp2p-sleepstate
+
+  interrupts:
+    maxItems: 1
+    description: Rising edge from the sensor DSP wake notification bit.
+
+  qcom,smem-states:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description: Output state used to report whether the AP is awake.
+    items:
+      - items:
+          - description: Phandle to the outbound SMP2P entry.
+          - description: Bit index of the application processor awake flag.
+            maximum: 31
+
+required:
+  - compatible
+  - interrupts
+  - qcom,smem-states
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    smp2p-sleepstate {
+        compatible = "qcom,sm8150-smp2p-sleepstate";
+        interrupts-extended = <&slpi_sleepstate_in 0 IRQ_TYPE_EDGE_RISING>;
+        qcom,smem-states = <&slpi_sleepstate_out 12>;
+    };

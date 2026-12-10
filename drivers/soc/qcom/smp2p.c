@@ -121,6 +121,7 @@ struct smp2p_entry {
 /**
  * struct qcom_smp2p - device driver context
  * @dev:	device driver handle
+ * @irq:	incoming doorbell interrupt
  * @in:		pointer to the inbound smem item
  * @out:	pointer to the outbound smem item
  * @smem_items:	ids of the two smem items
@@ -140,6 +141,7 @@ struct smp2p_entry {
  */
 struct qcom_smp2p {
 	struct device *dev;
+	int irq;
 
 	struct smp2p_smem_item *in;
 	struct smp2p_smem_item *out;
@@ -638,10 +640,10 @@ static int smp2p_parse_ipc(struct qcom_smp2p *smp2p)
 
 static int qcom_smp2p_probe(struct platform_device *pdev)
 {
+	struct device *dev = &pdev->dev;
 	struct smp2p_entry *entry;
 	struct qcom_smp2p *smp2p;
 	const char *key;
-	int irq;
 	int ret;
 
 	smp2p = devm_kzalloc(&pdev->dev, sizeof(*smp2p), GFP_KERNEL);
@@ -670,9 +672,9 @@ static int qcom_smp2p_probe(struct platform_device *pdev)
 	if (ret)
 		goto report_read_failure;
 
-	irq = platform_get_irq(pdev, 0);
-	if (irq < 0)
-		return irq;
+	smp2p->irq = platform_get_irq(pdev, 0);
+	if (smp2p->irq < 0)
+		return smp2p->irq;
 
 	smp2p->mbox_client.dev = &pdev->dev;
 	smp2p->mbox_client.knows_txdone = true;
@@ -727,34 +729,31 @@ static int qcom_smp2p_probe(struct platform_device *pdev)
 	/* Kick the outgoing edge after allocating entries */
 	qcom_smp2p_kick(smp2p);
 
-	ret = devm_request_threaded_irq(&pdev->dev, irq,
-					NULL, qcom_smp2p_intr,
-					IRQF_ONESHOT,
-					NULL, (void *)smp2p);
-	if (ret) {
-		dev_err(&pdev->dev, "failed to request interrupt\n");
-		goto unwind_interfaces;
+	/* A board can enable wakeup on this edge at boot. */
+	device_set_wakeup_capable(dev, true);
+	ret = dev_pm_set_wake_irq(dev, smp2p->irq);
+	if (ret)
+		goto disable_wakeup;
+
+	if (of_property_read_bool(dev->of_node, "wakeup-source")) {
+		ret = device_wakeup_enable(dev);
+		if (ret)
+			goto clear_wake_irq;
 	}
 
-	/*
-	 * Treat smp2p interrupt as wakeup source, but keep it disabled
-	 * by default. User space can decide enabling it depending on its
-	 * use cases. For example if remoteproc crashes and device wants
-	 * to handle it immediatedly (e.g. to not miss phone calls) it can
-	 * enable wakeup source from user space, while other devices which
-	 * do not have proper autosleep feature may want to handle it with
-	 * other wakeup events (e.g. Power button) instead waking up immediately.
-	 */
-	device_set_wakeup_capable(&pdev->dev, true);
-
-	ret = dev_pm_set_wake_irq(&pdev->dev, irq);
-	if (ret)
-		goto set_wake_irq_fail;
+	ret = devm_request_threaded_irq(dev, smp2p->irq, NULL, qcom_smp2p_intr,
+					IRQF_ONESHOT, NULL, smp2p);
+	if (ret) {
+		dev_err(dev, "failed to request interrupt\n");
+		goto clear_wake_irq;
+	}
 
 	return 0;
 
-set_wake_irq_fail:
-	dev_pm_clear_wake_irq(&pdev->dev);
+clear_wake_irq:
+	dev_pm_clear_wake_irq(dev);
+disable_wakeup:
+	device_init_wakeup(dev, false);
 
 unwind_interfaces:
 	list_for_each_entry(entry, &smp2p->inbound, node)
@@ -780,7 +779,9 @@ static void qcom_smp2p_remove(struct platform_device *pdev)
 	struct qcom_smp2p *smp2p = platform_get_drvdata(pdev);
 	struct smp2p_entry *entry;
 
+	devm_free_irq(&pdev->dev, smp2p->irq, smp2p);
 	dev_pm_clear_wake_irq(&pdev->dev);
+	device_init_wakeup(&pdev->dev, false);
 
 	list_for_each_entry(entry, &smp2p->inbound, node)
 		irq_domain_remove(entry->domain);

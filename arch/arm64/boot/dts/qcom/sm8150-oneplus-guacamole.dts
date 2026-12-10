@@ -82,6 +82,12 @@
 		status = "disabled";
 	};
 
+	smp2p-sleepstate {
+		compatible = "qcom,sm8150-smp2p-sleepstate";
+		interrupts-extended = <&slpi_sleepstate_in 0 IRQ_TYPE_EDGE_RISING>;
+		qcom,smem-states = <&slpi_sleepstate_out 12>;
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 		label = "gpio-keys";
@@ -2284,6 +2290,22 @@
 
 &remoteproc_cdsp {
 	status = "okay";
+};
+
+&slpi_smp2p {
+	wakeup-source;
+
+	slpi_sleepstate_out: sleepstate-out {
+		qcom,entry-name = "sleepstate";
+		#qcom,smem-state-cells = <1>;
+	};
+
+	slpi_sleepstate_in: sleepstate-in {
+		qcom,entry-name = "sleepstate_see";
+		interrupt-controller;
+		#address-cells = <0>;
+		#interrupt-cells = <2>;
+	};
 };
 
 &remoteproc_slpi {

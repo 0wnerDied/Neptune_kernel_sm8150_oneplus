@@ -886,7 +886,7 @@
 		};
 	};
 
-	smp2p-slpi {
+	slpi_smp2p: smp2p-slpi {
 		compatible = "qcom,smp2p";
 		qcom,smem = <481>, <430>;
 
