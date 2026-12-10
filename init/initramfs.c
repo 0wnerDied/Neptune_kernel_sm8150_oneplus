@@ -366,6 +366,20 @@ static int __init maybe_link(void)
 
 static __initdata struct file *wfile;
 static __initdata loff_t wfile_pos;
+static __initdata bool probe_2si;
+static __initdata bool found_2si;
+
+static bool __init is_2si_fstab_name(const char *name)
+{
+	while (*name == '/')
+		name++;
+	while (name[0] == '.' && name[1] == '/') {
+		name += 2;
+		while (*name == '/')
+			name++;
+	}
+	return strcmp(name, "first_stage_ramdisk/fstab.qcom") == 0;
+}
 
 static int __init do_name(void)
 {
@@ -382,6 +396,11 @@ static int __init do_name(void)
 
 	if (strcmp(collected, "TRAILER!!!") == 0) {
 		free_hash();
+		return 0;
+	}
+	if (probe_2si) {
+		if (S_ISREG(mode) && is_2si_fstab_name(collected))
+			found_2si = true;
 		return 0;
 	}
 	clean_path(collected, mode);
@@ -449,6 +468,13 @@ static int __init do_symlink(void)
 		       (int)name_len, collected);
 		error("malformed archive");
 		return 1;
+	}
+	if (probe_2si) {
+		if (is_2si_fstab_name(collected))
+			found_2si = true;
+		state = SkipIt;
+		next_state = Reset;
+		return 0;
 	}
 	collected[N_ALIGN(name_len) + body_len] = '\0';
 	clean_path(collected, 0);
@@ -557,8 +583,11 @@ char * __init unpack_to_rootfs(char *buf, unsigned long len)
 		decompress = decompress_method(buf, len, &compress_name);
 		pr_debug("Detected %s compressed data\n", compress_name);
 		if (decompress) {
-			int res = decompress(buf, len, NULL, flush_buffer, NULL,
-				   &my_inptr, error);
+			int res;
+
+			my_inptr = 0;
+			res = decompress(buf, len, NULL, flush_buffer, NULL,
+					 &my_inptr, error);
 			if (res)
 				error("decompressor failed");
 		} else if (compress_name) {
@@ -717,6 +746,17 @@ static void __init populate_initrd_image(char *err)
 }
 #endif /* CONFIG_BLK_DEV_RAM */
 
+static bool __initdata do_skip_initramfs;
+
+static int __init skip_initramfs_param(char *str)
+{
+	if (*str)
+		return 0;
+	do_skip_initramfs = true;
+	return 1;
+}
+__setup("skip_initramfs", skip_initramfs_param);
+
 static void __init unpack_initramfs(async_cookie_t cookie)
 {
 	/* Load the built in initramfs */
@@ -724,8 +764,26 @@ static void __init unpack_initramfs(async_cookie_t cookie)
 	if (err)
 		panic_show_mem("%s", err); /* Failed to decompress INTERNAL initramfs */
 
+	if (do_skip_initramfs) {
+		if (initrd_start && !IS_ENABLED(CONFIG_INITRAMFS_FORCE)) {
+			probe_2si = true;
+			found_2si = false;
+			err = unpack_to_rootfs((char *)initrd_start,
+					       initrd_end - initrd_start);
+			probe_2si = false;
+			if (!err && found_2si) {
+				pr_info("Keeping 2SI initramfs despite skip_initramfs\n");
+				goto unpack_initrd;
+			}
+		}
+		pr_info("Skipping initramfs unpacking (skip_initramfs)\n");
+		return;
+	}
+
 	if (!initrd_start || IS_ENABLED(CONFIG_INITRAMFS_FORCE))
 		return;
+
+unpack_initrd:
 
 	if (IS_ENABLED(CONFIG_BLK_DEV_RAM))
 		printk(KERN_INFO "Trying to unpack rootfs image as initramfs...\n");

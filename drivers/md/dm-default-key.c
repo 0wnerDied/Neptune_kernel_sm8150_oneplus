@@ -143,7 +143,7 @@ static int default_key_ctr_optional(struct dm_target *ti,
  * given whenever a non-default sector size is used.
  *
  * Qualcomm's legacy format for raw UFS metadata encryption is:
- * AES-256-XTS <key> <dev_path> <start>
+ * AES-256-XTS <key> <dev_path> <start> [1 set_dun]
  */
 static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 {
@@ -155,6 +155,7 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	} key;
 	char *legacy_argv[5];
 	bool legacy = argc && !strcmp(argv[0], "AES-256-XTS");
+	bool legacy_set_dun = false;
 	unsigned int key_size;
 	unsigned int dun_bytes;
 	unsigned long long tmpll;
@@ -162,7 +163,10 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	int err;
 
 	if (legacy) {
-		if (argc != 4) {
+		if (argc == 6 && !strcmp(argv[4], "1") &&
+		    !strcmp(argv[5], "set_dun")) {
+			legacy_set_dun = true;
+		} else if (argc != 4) {
 			ti->error = "Invalid legacy default-key arguments";
 			return -EINVAL;
 		}
@@ -272,8 +276,12 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		for (unsigned int i = 0; i < key_size / sizeof(u32); i++)
 			cpu_to_be32s(&key.words[i]);
 
-		/* The legacy UFS DUN includes the physical partition offset. */
-		dkc->iv_offset = get_start_sect(dkc->dev->bdev);
+		/*
+		 * Legacy UFS DUN includes the physical partition offset unless
+		 * userspace explicitly requested sector-relative DUNs (set_dun).
+		 */
+		if (!legacy_set_dun)
+			dkc->iv_offset = get_start_sect(dkc->dev->bdev);
 		dkc->sector_size = 4096;
 		ti->num_discard_bios = 1;
 	} else if (argc > 5) {
