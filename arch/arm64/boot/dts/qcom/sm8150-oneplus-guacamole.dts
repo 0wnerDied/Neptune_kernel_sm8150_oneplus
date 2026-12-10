@@ -32,8 +32,9 @@
 
 	aliases {
 		display0 = &framebuffer0;
+		hsuart0 = &uart13;
 		i2c2 = &aw8697_bus;
-		serial0 = &uart13;
+		serial0 = &uart2;
 		usb0 = &usb_1_dwc3;
 	};
 
@@ -1426,7 +1427,14 @@
 
 &tlmm {
 	pinctrl-names = "default";
-	pinctrl-0 = <&stm6620_ship_mode_default &debug_uart_idle>;
+	pinctrl-0 = <&stm6620_ship_mode_default>;
+
+	debug_uart_active: debug-uart-active-state {
+		pins = "gpio85", "gpio86";
+		function = "qup12";
+		drive-strength = <2>;
+		bias-disable;
+	};
 
 	debug_uart_idle: debug-uart-idle-state {
 		pins = "gpio85", "gpio86";
@@ -1701,6 +1709,14 @@
 			bias-pull-up;
 		};
 	};
+};
+
+&uart2 {
+	pinctrl-0 = <&debug_uart_active>;
+	pinctrl-1 = <&debug_uart_idle>;
+	pinctrl-2 = <&debug_uart_idle>;
+	pinctrl-names = "default", "sleep", "init";
+	status = "okay";
 };
 
 &uart13 {

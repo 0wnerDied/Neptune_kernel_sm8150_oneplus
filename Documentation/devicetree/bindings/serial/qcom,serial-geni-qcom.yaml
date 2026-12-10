@@ -44,12 +44,14 @@ properties:
 
   pinctrl-0: true
   pinctrl-1: true
+  pinctrl-2: true
 
   pinctrl-names:
     minItems: 1
     items:
       - const: default
       - const: sleep
+      - const: init
 
   power-domains:
     maxItems: 1
