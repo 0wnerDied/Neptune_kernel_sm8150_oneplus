@@ -620,7 +620,7 @@ static void q6lsm_read_work(struct work_struct *work)
 			read = pcm->read;
 			pcm->read_done = false;
 		}
-		offset = frames_to_bytes(runtime, pcm->produced % runtime->buffer_size);
+		offset = frames_to_bytes(runtime, pcm->produced);
 		if (done && pcm->pending_read && read.token == (pcm->sequence & U16_MAX)) {
 			pcm->pending_read = false;
 			if (read.status || read.addr != pcm->lab.addr + offset ||
@@ -637,17 +637,18 @@ static void q6lsm_read_work(struct work_struct *work)
 				       period - read.bytes);
 			scoped_guard(spinlock_irq, &pcm->event_lock) {
 				pcm->produced += runtime->period_size;
-				if (pcm->produced >= runtime->boundary)
-					pcm->produced -= runtime->boundary;
+				if (pcm->produced >= runtime->buffer_size)
+					pcm->produced -= runtime->buffer_size;
 			}
 			elapsed = true;
 		}
 
-		avail = pcm->produced - READ_ONCE(runtime->control->appl_ptr);
+		/* ALSA RESET rebases appl_ptr while the Listen session stays open. */
+		avail = pcm->produced - (READ_ONCE(runtime->control->appl_ptr) % runtime->buffer_size);
 		if (avail < 0)
-			avail += runtime->boundary;
+			avail += runtime->buffer_size;
 		if (!pcm->pending_read && avail + runtime->period_size < runtime->buffer_size) {
-			offset = frames_to_bytes(runtime, pcm->produced % runtime->buffer_size);
+			offset = frames_to_bytes(runtime, pcm->produced);
 			pcm->sequence++;
 			err = q6lsm_read_buffer(pcm->session, &pcm->lab, offset, period,
 					       pcm->sequence);
@@ -1293,6 +1294,24 @@ static int q6lsm_pcm_hw_free(struct snd_soc_component *component,
 	return ret;
 }
 
+static int q6lsm_pcm_trigger(struct snd_soc_component *component,
+			     struct snd_pcm_substream *substream, int cmd)
+{
+	struct q6lsm_pcm *pcm = substream->runtime->private_data;
+	int ret;
+
+	if (cmd != SNDRV_PCM_TRIGGER_STOP)
+		return 0;
+
+	guard(mutex)(&pcm->lock);
+	ret = q6lsm_stop(pcm);
+	if (ret && ret != -ESHUTDOWN)
+		dev_dbg(component->dev, "failed to stop Listen session: %d\n", ret);
+	pcm->prepared = false;
+	q6lsm_unroute_adm(pcm);
+	return 0;
+}
+
 static int q6lsm_pcm_close(struct snd_soc_component *component, struct snd_pcm_substream *substream)
 {
 	struct q6lsm_pcm *pcm = substream->runtime->private_data;
@@ -1317,10 +1336,9 @@ static snd_pcm_uframes_t q6lsm_pcm_pointer(struct snd_soc_component *component,
 					  struct snd_pcm_substream *substream)
 {
 	struct q6lsm_pcm *pcm = substream->runtime->private_data;
-	snd_pcm_uframes_t frames = substream->runtime->buffer_size;
 
 	guard(spinlock_irq)(&pcm->event_lock);
-	return frames ? pcm->produced % frames : 0;
+	return pcm->produced;
 }
 
 static int q6lsm_pcm_copy(struct snd_soc_component *component, struct snd_pcm_substream *substream,
@@ -1477,6 +1495,7 @@ static const struct snd_soc_component_driver q6lsm_pcm_component = {
 	.hw_params = q6lsm_pcm_hw_params,
 	.prepare = q6lsm_pcm_prepare,
 	.hw_free = q6lsm_pcm_hw_free,
+	.trigger = q6lsm_pcm_trigger,
 	.user_ioctl = q6lsm_pcm_ioctl,
 	.pointer = q6lsm_pcm_pointer,
 	.copy = q6lsm_pcm_copy,
