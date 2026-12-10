@@ -75,3 +75,14 @@ config QCOM_LMH
 	  input from temperature and current sensors.  On many newer Qualcomm SoCs
 	  LMh is configured in the firmware and this feature need not be enabled.
 	  However, on certain SoCs like sdm845 LMh has to be configured from kernel.
+
+config QCOM_BCL_SOC
+	tristate "Qualcomm battery state of charge limits"
+	depends on ARCH_QCOM || COMPILE_TEST
+	depends on POWER_SUPPLY && THERMAL_OF
+	depends on THERMAL_DEFAULT_GOV_STEP_WISE
+	help
+	  Report battery capacity as a thermal sensor and cap CPU frequency
+	  when the battery reaches a low state of charge. The cooling zone
+	  uses battery depletion to apply its passive trips and can adjust
+	  one trip when a USB power source is present.
