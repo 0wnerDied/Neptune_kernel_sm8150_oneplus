@@ -904,6 +904,10 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms, u32 hw_version)
 		if (IS_ERR(crtc_caps))
 			return PTR_ERR(crtc_caps);
 
+		ret = dpu_plane_create_legacy_properties(dpu_kms);
+		if (ret)
+			return ret;
+
 		dpu_kms->plane_cust =
 			drm_property_create_range(dev, 0, "PLANE_CUST",
 						  DPU_PLANE_CUSTOM_NONE,
