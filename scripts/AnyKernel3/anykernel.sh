@@ -26,6 +26,7 @@ patch_vbmeta_flag=auto;
 ## AnyKernel methods (DO NOT CHANGE)
 # import patching functions/variables - see for reference
 . tools/ak3-core.sh;
+. "$home/guacamole-abl-layout" || abort "Missing Guacamole ABL layout. Aborting..."
 
 verify_device_project() {
   local project
@@ -43,11 +44,29 @@ read_hex_bytes() {
   od -An -tx1 -j"$2" -N"$3" "$1" | tr 'A-F\n\t' 'a-f  ' | tr -s ' ' | sed 's/^ //; s/ $//'
 }
 
+read_le32() {
+  local bytes
+
+  bytes=$(read_hex_bytes "$1" "$2" 4)
+  set -- $bytes
+  [ "$#" -eq 4 ] || return 1
+  printf '%u\n' "$((0x${4}${3}${2}${1}))"
+}
+
+read_boot_page_size() {
+  local page_size
+
+  page_size=$(read_le32 "$1" 36) || return 1
+  [ "$page_size" -ge 2048 ] && [ "$page_size" -le 65536 ] &&
+    [ $((page_size & (page_size - 1))) -eq 0 ] || return 1
+  printf '%u\n' "$page_size"
+}
+
 verify_arm64_image_guard() {
   local hdr_tmp="$home/.arm64_image_hdr.bin"
-  local magic bytes b0 b1 b2 b3 b4 b5 b6 b7 img_size max_size
+  local magic bytes b0 b1 b2 b3 b4 b5 b6 b7 max_size
 
-  max_size=$((0x03400000))
+  max_size=$((MAX_ARM64_IMAGE_SIZE))
   rm -f "$hdr_tmp"
 
   if [ -f "$home/Image" ]; then
@@ -77,47 +96,61 @@ verify_arm64_image_guard() {
   fi
 
   if [ "$b4" != "00" ] || [ "$b5" != "00" ] || [ "$b6" != "00" ] || [ "$b7" != "00" ] || [ $((0x$b3)) -ge 128 ]; then
-    abort "Unsafe ARM64 hdr.image_size >= 0x80000000 (limit 0x03400000). Aborting..."
+    abort "Unsafe ARM64 hdr.image_size >= 0x80000000 (limit $MAX_ARM64_IMAGE_SIZE). Aborting..."
   fi
 
-  img_size=$((0x${b3}${b2}${b1}${b0}))
-  if [ "$img_size" -le 0 ] || [ "$img_size" -ge "$max_size" ]; then
-    abort "Unsafe ARM64 hdr.image_size=0x${b3}${b2}${b1}${b0} ($img_size >= 0x03400000). Aborting..."
+  arm64_image_size=$((0x${b3}${b2}${b1}${b0}))
+  if [ "$arm64_image_size" -le 0 ] || [ "$arm64_image_size" -ge "$max_size" ]; then
+    abort "Unsafe ARM64 hdr.image_size=0x${b3}${b2}${b1}${b0} (limit $MAX_ARM64_IMAGE_SIZE). Aborting..."
   fi
 
-  ui_print " " "ARM64 hdr.image_size OK: 0x${b3}${b2}${b1}${b0} ($img_size bytes)"
+  ui_print " " "ARM64 hdr.image_size OK: 0x${b3}${b2}${b1}${b0} ($arm64_image_size bytes)"
 }
 
 verify_boot_header_v2() {
-  local magic bytes hdr_ver
+  local magic hdr_ver
 
   magic=$(read_hex_bytes "$bootimg" 0 8)
   if [ "$magic" != "41 4e 44 52 4f 49 44 21" ]; then
     abort "Target boot partition is not an Android boot image. Aborting..."
   fi
 
-  bytes=$(read_hex_bytes "$bootimg" 40 4)
-  set -- $bytes
-  if [ -z "$4" ]; then
+  hdr_ver=$(read_le32 "$bootimg" 40) ||
     abort "Unable to read boot image header_version. Aborting..."
-  fi
-  hdr_ver=$((0x${4}${3}${2}${1}))
   if [ "$hdr_ver" -ne 2 ]; then
     abort "Boot header_version is $hdr_ver (expected 2). Restore stock Boot Header v2 boot.img first."
   fi
 }
 
-prepare_raw_boot_template() {
-  local template="$1" bytes page_size
+verify_repacked_boot_memory() {
+  local kernel_size ramdisk_size page_size required
 
-  bytes=$(read_hex_bytes "$bootimg" 36 4)
-  set -- $bytes
-  [ "$#" -eq 4 ] || abort "Unable to read boot image page size. Aborting..."
-  page_size=$((0x${4}${3}${2}${1}))
-  if [ "$page_size" -lt 2048 ] || [ "$page_size" -gt 65536 ] ||
-     [ $((page_size & (page_size - 1))) -ne 0 ]; then
-    abort "Invalid boot image page size. Aborting..."
+  kernel_size=$(read_le32 "$1" 8) && ramdisk_size=$(read_le32 "$1" 16) &&
+    page_size=$(read_boot_page_size "$1") ||
+    abort "Unable to read repacked boot image sizes. Aborting..."
+  if [ "$kernel_size" -le 0 ] || [ "$kernel_size" -ge "$((MAX_ARM64_IMAGE_SIZE))" ]; then
+    abort "Unsafe repacked kernel size ($kernel_size bytes). Aborting..."
   fi
+  if [ "$kernel_size" -lt "$arm64_image_size" ]; then
+    kernel_size=$arm64_image_size
+  fi
+  if [ "$ramdisk_size" -gt "$((OOS11_EFI_RESERVATION_LIMIT))" ]; then
+    abort "Unsafe repacked ramdisk size ($ramdisk_size bytes). Aborting..."
+  fi
+
+  ramdisk_size=$(((ramdisk_size + page_size - 1) & -page_size))
+  required=$((OOS11_KERNEL_LOAD_OFFSET + kernel_size + ramdisk_size +
+              2 * page_size + OOS11_DTB_MARGIN))
+  if [ "$required" -gt "$((OOS11_EFI_RESERVATION_LIMIT))" ]; then
+    abort "Repacked boot image needs $required bytes of ABL memory (limit $OOS11_EFI_RESERVATION_LIMIT). Aborting..."
+  fi
+}
+
+prepare_raw_boot_template() {
+  local template="$1" page_size
+
+  page_size=$(read_boot_page_size "$bootimg") ||
+    abort "Invalid boot image page size. Aborting..."
 
   # MagiskBoot inherits the kernel compression detected in its template.
   cp -f "$bootimg" "$template" &&
@@ -202,7 +235,10 @@ if [ -s "$ramdisk/debug_ramdisk/userdebug_plat_sepolicy.cil" ]; then
 fi
 
 # Install Boot Header v2 boot.img and companion 58-entry identity dtbo.img
-write_boot "$boot_template";
+repack_ramdisk
+repack_boot "$boot_template"
+verify_repacked_boot_memory "$home/boot-new.img"
+write_boot
 
 if [ ! -f "$home/dtbo_flashed" ]; then
   abort "Companion identity dtbo.img was not flashed. Aborting..."
