@@ -251,11 +251,18 @@ properties:
     maxItems: 3
 
   interconnects:
-    maxItems: 1
-    description:
-      Interconnect path to the SMMU register space. Required on SoCs
-      where the SMMU registers are only accessible after a bandwidth
-      vote has been placed on the interconnect fabric.
+    minItems: 1
+    items:
+      - description: Path for SMMU register access.
+      - description: System TCU path to memory for page table walks.
+
+  '#address-cells':
+    const: 2
+
+  '#size-cells':
+    const: 2
+
+  ranges: true
 
   nvidia,memory-controller:
     description: |
@@ -268,6 +275,13 @@ properties:
       enabled for any given device.
     $ref: /schemas/types.yaml#/definitions/phandle
 
+patternProperties:
+  '^tbu@[0-9a-f]+$':
+    $ref: qcom,tbu.yaml#
+    properties:
+      compatible:
+        const: qcom,sm8150-tbu
+
 required:
   - compatible
   - reg
@@ -278,6 +292,22 @@ required:
 additionalProperties: false
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: qcom,sm8150-smmu-500
+    then:
+      dependencies:
+        ranges: ['#address-cells', '#size-cells']
+    else:
+      properties:
+        '#address-cells': false
+        '#size-cells': false
+        ranges: false
+      patternProperties:
+        '^tbu@[0-9a-f]+$': false
+
   - if:
       properties:
         compatible:
@@ -668,11 +698,19 @@ allOf:
         - properties:
             compatible:
               contains:
-                const: qcom,adreno-smmu
+                enum:
+                  - qcom,adreno-smmu
+                  - qcom,sm8150-smmu-500
     then:
-      properties:
-        interconnects:
-          maxItems: 1
+      if:
+        properties:
+          compatible:
+            contains:
+              const: qcom,adreno-smmu
+      then:
+        properties:
+          interconnects:
+            maxItems: 1
     else:
       properties:
         interconnects: false
