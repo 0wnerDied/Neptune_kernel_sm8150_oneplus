@@ -51,6 +51,8 @@ properties:
       index for devices that support multiple thermal mitigation mechanisms.
       The two other cells are respectively the minimum cooling state and the
       maximum cooling state.
+      THERMAL_MAX_LIMIT selects the highest cooling state supported by the
+      device. THERMAL_NO_LIMIT leaves the corresponding bound unconstrained.
     enum: [2, 3]
 
 additionalProperties: true
