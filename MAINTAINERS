@@ -3441,6 +3441,7 @@ F:	Documentation/devicetree/bindings/arm/qcom.yaml
 F:	Documentation/devicetree/bindings/bus/qcom*
 F:	Documentation/devicetree/bindings/cache/qcom,llcc.yaml
 F:	Documentation/devicetree/bindings/firmware/qcom,scm.yaml
+F:	Documentation/devicetree/bindings/firmware/qcom,sm8150-qseecom.yaml
 F:	Documentation/devicetree/bindings/reserved-memory/qcom*
 F:	Documentation/devicetree/bindings/soc/qcom/
 F:	arch/arm/boot/dts/qcom/
@@ -3456,7 +3457,9 @@ F:	include/dt-bindings/firmware/qcom,scm.h
 F:	include/dt-bindings/soc/qcom*
 F:	include/linux/firmware/qcom
 F:	include/linux/soc/qcom/
+F:	include/net/cnss_prealloc.h
 F:	include/soc/qcom/
+F:	include/uapi/linux/qseecom.h
 
 ARM/RDA MICRO ARCHITECTURE
 M:	Manivannan Sadhasivam <mani@kernel.org>
@@ -7762,8 +7765,10 @@ T:	git https://gitlab.freedesktop.org/drm/misc/kernel.git
 F:	Documentation/userspace-api/dma-buf-heaps.rst
 F:	drivers/dma-buf/dma-heap.c
 F:	drivers/dma-buf/heaps/*
+F:	include/linux/dma-buf/ion-cdsp.h
 F:	include/linux/dma-heap.h
 F:	include/uapi/linux/dma-heap.h
+F:	include/uapi/linux/ion.h
 F:	tools/testing/selftests/dmabuf-heaps/
 
 DMC FREQUENCY DRIVER FOR SAMSUNG EXYNOS5422
@@ -8312,6 +8317,7 @@ T:	git https://gitlab.freedesktop.org/drm/msm.git
 F:	Documentation/devicetree/bindings/display/msm/
 F:	drivers/gpu/drm/ci/xfails/msm*
 F:	drivers/gpu/drm/msm/
+F:	include/drm/msm_dpu.h
 F:	include/dt-bindings/clock/qcom,dsi-phy-28nm.h
 F:	include/uapi/drm/msm_drm.h
 
@@ -10873,6 +10879,14 @@ T:	git git://linuxtv.org/media.git
 F:	Documentation/devicetree/bindings/media/i2c/galaxycore,gc2145.yaml
 F:	drivers/media/i2c/gc2145.c
 
+GALAXYCORE GC5035 CAMERA SENSOR DRIVER
+M:	0wnerDied <l7z@0b1t.tech>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/i2c/galaxycore,gc5035.yaml
+F:	drivers/media/i2c/gc5035.c
+F:	include/media/i2c/gc5035.h
+
 GATEWORKS SYSTEM CONTROLLER (GSC) DRIVER
 M:	Tim Harvey <tharvey@gateworks.com>
 S:	Maintained
@@ -11122,6 +11136,13 @@ GOCONTROLL MODULINE MODULE SLOT
 M:	Maud Spierings <maudspierings@gocontroll.com>
 S:	Maintained
 F:	Documentation/devicetree/bindings/connector/gocontroll,moduline-module-slot.yaml
+
+GOODIX GF9508 FINGERPRINT SENSOR
+M:	0wnerDied <l7z@0b1t.tech>
+L:	linux-input@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/input/goodix,gf9508.yaml
+F:	drivers/input/misc/goodix-gf9508.c
 
 GOODIX TOUCHSCREEN
 M:	Hans de Goede <hansg@kernel.org>
@@ -13645,6 +13666,7 @@ F:	include/dt-bindings/interconnect/
 F:	include/linux/interconnect-clk.h
 F:	include/linux/interconnect-provider.h
 F:	include/linux/interconnect.h
+F:	include/soc/qcom/osm-l3.h
 
 INTERCONNECT KUNIT TESTS
 M:	Kuan-Wei Chiu <visitorckw@gmail.com>
@@ -14806,6 +14828,7 @@ F:	Documentation/devicetree/bindings/leds/
 F:	Documentation/leds/
 F:	drivers/leds/
 F:	include/dt-bindings/leds/
+F:	include/linux/leds-qcom-flash.h
 F:	include/linux/leds.h
 
 LEGO MINDSTORMS EV3
@@ -15691,6 +15714,14 @@ F:	Documentation/networking/mac80211_hwsim/mac80211_hwsim.rst
 F:	drivers/net/wireless/virtual/mac80211_hwsim*.[ch]
 F:	include/net/mac80211.h
 F:	net/mac80211/
+
+MAGNACHIP MXM1120 HALL EFFECT SENSOR
+M:	Robin Snyders <robin@snyders.xyz>
+L:	linux-iio@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/iio/magnetometer/magnachip,mxm1120.yaml
+F:	drivers/iio/magnetometer/mxm1120.c
+F:	include/linux/iio/magnetometer/mxm1120.h
 
 MAILBOX API
 M:	Jassi Brar <jassisinghbrar@gmail.com>
@@ -20412,6 +20443,92 @@ S:	Maintained
 F:	drivers/mtd/nand/onenand/
 F:	include/linux/mtd/onenand*.h
 
+ONEPLUS 7 SERIES ALERT SLIDER
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/misc/oneplus,sm8150-alert-slider.yaml
+F:	arch/arm64/boot/dts/qcom/sm8150-oneplus-*-input.dtsi
+F:	drivers/misc/oneplus-alert-slider.c
+F:	include/linux/leds-aw8697.h
+
+ONEPLUS 7 SERIES DIAGNOSTIC MASKS
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	drivers/char/qcom_diag_masks.c
+F:	drivers/usb/gadget/function/f_diag.c
+F:	include/linux/usb/usbdiag.h
+
+ONEPLUS 7 TOUCH CONTROLLER
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	drivers/input/rmi4/rmi_s3706.c
+
+ONEPLUS BOOT MODE
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	drivers/misc/oneplus-boot-mode.c
+F:	include/linux/oneplus/boot_mode.h
+
+ONEPLUS SM8150 BOARD SUPPORT
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/ABI/testing/sysfs-pwr-on-off-reason
+F:	drivers/soc/qcom/oneplus-rq-stats.c
+F:	drivers/soc/qcom/oneplus-sm8150.c
+F:	drivers/usb/gadget/function/f_cdev.c
+F:	include/linux/oneplus/sm8150.h
+F:	scripts/oneplus/ice-vintf/
+
+ONEPLUS SM8150 DASH CONTROLLER
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/power/supply/oneplus,sm8150-dash.yaml
+F:	drivers/power/supply/oneplus_dash.c
+
+ONEPLUS SM8150 IR PROXIMITY POWER
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/misc/oneplus,sm8150-ir-proximity.yaml
+F:	drivers/misc/oneplus-ir-proximity.c
+
+ONEPLUS SM8150 NPU
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/clock/qcom,sm8150-npucc.yaml
+F:	Documentation/devicetree/bindings/misc/qcom,sm8150-npu.yaml
+F:	arch/arm64/boot/dts/qcom/sm8150-oneplus-*-npu.dtsi
+F:	drivers/clk/qcom/npucc-sm8150.c
+F:	drivers/misc/qcom_npu/
+F:	include/dt-bindings/clock/qcom,sm8150-npucc.h
+F:	include/uapi/linux/msm_npu.h
+
+ONEPLUS SM8150 OIS CONTROLLER
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/i2c/oneplus,sm8150-lc898124ep3.yaml
+F:	drivers/media/i2c/lc898124ep3.c
+
+ONEPLUS SM8150 POP-UP CAMERA
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/ABI/testing/sysfs-platform-oneplus-camera-popup
+F:	Documentation/devicetree/bindings/media/oneplus,sm8150-camera-popup.yaml
+F:	drivers/media/platform/qcom/oneplus-camera-popup.c
+
+ONEPLUS SM8150 RF CABLE DETECTION
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/misc/oneplus,sm8150-rf-cable.yaml
+F:	arch/arm64/boot/dts/qcom/sm8150-oneplus-*-modem.dtsi
+F:	drivers/misc/oneplus-rf-cable.c
+
+ONEPLUS PN8XT NFC AND SECURE ELEMENT
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/net/nfc/nxp,p73.yaml
+F:	Documentation/devicetree/bindings/net/nfc/nxp,pn80t.yaml
+F:	drivers/nfc/nxp-pn8xt/
+
 ONEXPLAYER HID DRIVER
 M:	Derek J. Clark <derekjohn.clark@gmail.com>
 L:	linux-input@vger.kernel.org
@@ -20444,6 +20561,13 @@ L:	netdev@vger.kernel.org
 S:	Supported
 W:	http://www.onsemi.com
 F:	drivers/net/phy/ncn*
+
+ONSEMI LC898217XC LENS VOICE COIL DRIVER
+M:	Vasiliy Doylov <nekocwd@mainlining.org>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/i2c/onnn,lc898217xc.yaml
+F:	drivers/media/i2c/lc898217xc.c
 
 OP-TEE DRIVER
 M:	Jens Wiklander <jenswi@kernel.org>
@@ -22139,10 +22263,14 @@ M:	Srinivas Kandagatla <srini@kernel.org>
 L:	linux-sound@vger.kernel.org
 L:	linux-arm-msm@vger.kernel.org
 S:	Supported
+F:	arch/arm64/boot/dts/qcom/sm8150-oneplus-*-listen.dtsi
+F:	arch/arm64/boot/dts/qcom/sm8150-oneplus-*-tavil.dtsi
+F:	arch/arm64/boot/dts/qcom/sm8150-oneplus-*.dts*
 F:	Documentation/devicetree/bindings/soc/qcom/qcom,apr*
 F:	Documentation/devicetree/bindings/sound/qcom,*
 F:	drivers/soc/qcom/apr.c
 F:	drivers/soundwire/qcom.c
+F:	include/dt-bindings/sound/qcom,q6lsm.h
 F:	include/dt-bindings/sound/qcom,wcd93*
 F:	sound/soc/codecs/lpass-*.*
 F:	sound/soc/codecs/msm8916-wcd-analog.c
@@ -22152,6 +22280,7 @@ F:	sound/soc/codecs/pm4125.*
 F:	sound/soc/codecs/wcd-clsh-v2.*
 F:	sound/soc/codecs/wcd-mbhc-v2.*
 F:	sound/soc/codecs/wcd93*.*
+F:	sound/soc/codecs/wcn3990-slim.c
 F:	sound/soc/codecs/wsa88*.*
 F:	sound/soc/qcom/
 
@@ -22393,8 +22522,10 @@ R:	Loic Poulain <loic.poulain@oss.qualcomm.com>
 L:	linux-media@vger.kernel.org
 S:	Maintained
 F:	Documentation/admin-guide/media/qcom_camss.rst
+F:	Documentation/devicetree/bindings/media/qcom,sm8150-cam-icp.yaml
 F:	Documentation/devicetree/bindings/media/qcom,*camss*
 F:	drivers/media/platform/qcom/camss/
+F:	include/media/i2c/camx-sensor.h
 
 QUALCOMM CLOCK DRIVERS
 M:	Bjorn Andersson <andersson@kernel.org>
@@ -22470,6 +22601,7 @@ L:	linux-arm-msm@vger.kernel.org
 L:	dri-devel@lists.freedesktop.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
+F:	drivers/misc/fastrpc-legacy.h
 F:	drivers/misc/fastrpc.c
 F:	include/uapi/misc/fastrpc.h
 
@@ -22519,8 +22651,10 @@ M:	Krzysztof Kozlowski <krzk@kernel.org>
 L:	linux-arm-msm@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/interconnect/qcom,msm8998-bwmon.yaml
+F:	drivers/devfreq/governor_bw_hwmon.c
 F:	drivers/soc/qcom/icc-bwmon.c
 F:	drivers/soc/qcom/trace_icc-bwmon.h
+F:	include/soc/qcom/bwmon.h
 
 QUALCOMM IOMMU
 M:	Rob Clark <robin.clark@oss.qualcomm.com>
@@ -22581,6 +22715,26 @@ S:	Maintained
 F:	Documentation/devicetree/bindings/mtd/qcom,nandc.yaml
 F:	drivers/mtd/nand/raw/qcom_nandc.c
 
+QUALCOMM LEGACY CAMERA FENCE SYNCHRONIZATION
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	drivers/media/platform/qcom/cam-sync.[ch]
+F:	include/uapi/linux/qcom-cam-sync.h
+
+QUALCOMM LEGACY CAMERA REQUEST MANAGEMENT
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	drivers/media/platform/qcom/cam-req-mgr-mem.*
+F:	drivers/media/platform/qcom/camss/camss-camx*
+F:	include/media/i2c/imx471.h
+F:	include/media/i2c/imx481.h
+F:	include/media/i2c/imx586.h
+F:	include/media/i2c/s5k3m5.h
+F:	include/uapi/linux/qcom-cam-flash.h
+F:	include/uapi/linux/qcom-cam-isp.h
+F:	include/uapi/linux/qcom-cam-req-mgr.h
+F:	include/uapi/linux/qcom-cam-sensor.h
+
 QUALCOMM MEDIA PLATFORM
 M:	Bryan O'Donoghue <bod@kernel.org>
 L:	linux-media@vger.kernel.org
@@ -22606,7 +22760,15 @@ M:	Casey Connolly <casey.connolly@linaro.org>
 L:	linux-arm-msm@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/power/supply/qcom,pmi8998-charger.yaml
+F:	drivers/power/supply/qcom_smb5_charge*
 F:	drivers/power/supply/qcom_smbx.c
+F:	include/linux/power/qcom_smb5.h
+
+QUALCOMM PM8150B HAPTICS
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/input/qcom,pm8150b-haptics.yaml
+F:	drivers/input/misc/pm8150b-haptics.c
 
 QUALCOMM PPE DRIVER
 M:	Luo Jie <jie.luo@oss.qualcomm.com>
@@ -24909,6 +25071,7 @@ M:	Srinivas Kandagatla <srini@kernel.org>
 L:	linux-sound@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/slimbus/
+F:	Documentation/devicetree/bindings/sound/qcom,wcn3990-slim.yaml
 F:	Documentation/driver-api/slimbus.rst
 F:	drivers/slimbus/
 F:	include/linux/slimbus.h
@@ -25589,7 +25752,15 @@ SONY IMX471 SENSOR DRIVER
 M:	Kate Hsuan <hpa@redhat.com>
 L:	linux-media@vger.kernel.org
 S:	Maintained
+F:	Documentation/devicetree/bindings/media/i2c/sony,imx471.yaml
 F:	drivers/media/i2c/imx471.c
+
+SONY IMX586 ONEPLUS SM8150 SENSOR DRIVER
+M:	0wnerDied <l7z@0b1t.tech>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/i2c/oneplus,sm8150-imx586.yaml
+F:	drivers/media/i2c/imx586.c
 
 SONY IMX678 SENSOR DRIVER
 M:	Jai Luthra <jai.luthra@ideasonboard.com>
@@ -27160,6 +27331,7 @@ S:	Supported
 Q:	https://patchwork.kernel.org/project/linux-pm/list/
 T:	git git://git.kernel.org/pub/scm/linux/kernel/git/rafael/linux-pm.git thermal
 F:	Documentation/ABI/testing/sysfs-class-thermal
+F:	Documentation/ABI/testing/sysfs-driver-qcom-bcl-v5
 F:	Documentation/admin-guide/thermal/
 F:	Documentation/devicetree/bindings/thermal/
 F:	Documentation/driver-api/thermal/
@@ -28091,6 +28263,7 @@ S:	Supported
 F:	Documentation/devicetree/bindings/ufs/
 F:	Documentation/scsi/ufs.rst
 F:	drivers/ufs/core/
+F:	include/uapi/scsi/ufs/
 F:	include/ufs/
 
 UNIVERSAL FLASH STORAGE HOST CONTROLLER DRIVER AMD VERSAL2
@@ -28457,6 +28630,7 @@ USB TYPEC PORT CONTROLLER DRIVERS
 M:	Badhri Jagan Sridharan <badhri@google.com>
 L:	linux-usb@vger.kernel.org
 S:	Maintained
+F:	Documentation/ABI/testing/sysfs-class-dual-role-usb
 F:	drivers/usb/typec/tcpm/tcpci.c
 F:	drivers/usb/typec/tcpm/tcpm.c
 F:	include/linux/usb/tcpci.h
