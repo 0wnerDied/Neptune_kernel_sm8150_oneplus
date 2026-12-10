@@ -2771,6 +2771,11 @@ void msm_dsi_host_disable_irq(struct mipi_dsi_host *host)
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
 	disable_irq(msm_host->irq);
+
+	/* Error work can reset the controller and requires live clocks. */
+	cancel_work_sync(&msm_host->err_work);
+	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 0);
+	msm_host->err_work_state = 0;
 }
 
 int msm_dsi_host_enable(struct mipi_dsi_host *host)
