@@ -68,7 +68,7 @@ static int msm_mdss_parse_data_bus_icc_path(struct device *dev,
 		msm_mdss->num_mdp_paths++;
 	}
 
-	reg_bus_path = of_icc_get(dev, "cpu-cfg");
+	reg_bus_path = devm_of_icc_get(dev, "cpu-cfg");
 	if (!IS_ERR_OR_NULL(reg_bus_path))
 		msm_mdss->reg_bus_path = reg_bus_path;
 
@@ -240,11 +240,15 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 	 * the interconnect is enabled (non-zero bandwidth). Let's make sure
 	 * that the interconnects are at least at a minimum amount.
 	 */
-	for (i = 0; i < msm_mdss->num_mdp_paths; i++)
-		icc_set_bw(msm_mdss->mdp_path[i], 0, Bps_to_icc(MIN_IB_BW));
+	for (i = 0; i < msm_mdss->num_mdp_paths; i++) {
+		ret = icc_set_bw(msm_mdss->mdp_path[i], 0, Bps_to_icc(MIN_IB_BW));
+		if (ret)
+			goto drop_mdp_votes;
+	}
 
-	icc_set_bw(msm_mdss->reg_bus_path, 0,
-		   msm_mdss->reg_bus_bw);
+	ret = icc_set_bw(msm_mdss->reg_bus_path, 0, msm_mdss->reg_bus_bw);
+	if (ret)
+		goto drop_mdp_votes;
 
 	/*
 	 * TODO:
@@ -257,7 +261,8 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 	ret = clk_bulk_prepare_enable(msm_mdss->num_clocks, msm_mdss->clocks);
 	if (ret) {
 		dev_err(msm_mdss->dev, "clock enable failed, ret:%d\n", ret);
-		return ret;
+		icc_set_bw(msm_mdss->reg_bus_path, 0, 0);
+		goto drop_mdp_votes;
 	}
 
 	/*
@@ -277,6 +282,11 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 		msm_mdss_4x_setup_ubwc(msm_mdss);
 	/* else UBWC 1.0 or none, no params to program */
 
+	return 0;
+
+drop_mdp_votes:
+	while (i--)
+		icc_set_bw(msm_mdss->mdp_path[i], 0, 0);
 	return ret;
 }
 
