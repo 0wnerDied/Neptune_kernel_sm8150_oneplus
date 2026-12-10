@@ -13,7 +13,7 @@
 static enum oem_boot_mode boot_mode __ro_after_init = MSM_BOOT_MODE__NORMAL;
 static int oem_project __ro_after_init;
 static int second_board_absent __ro_after_init;
-static bool factory_mode_present __initdata;
+static bool factory_mode_present __ro_after_init;
 
 struct oneplus_factory_mode {
 	const char *name;
@@ -46,6 +46,11 @@ int get_second_board_absent(void)
 	return second_board_absent;
 }
 EXPORT_SYMBOL(get_second_board_absent);
+
+bool oneplus_is_ftm_boot(void)
+{
+	return factory_mode_present;
+}
 
 static int __init oneplus_factory_mode_setup(char *value)
 {
