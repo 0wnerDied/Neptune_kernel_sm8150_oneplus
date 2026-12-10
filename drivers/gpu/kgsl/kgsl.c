@@ -5342,7 +5342,7 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 	/* Can return -EPROBE_DEFER */
 	status = kgsl_pwrctrl_init(device);
 	if (status)
-		goto error;
+		goto error_mmu_close;
 
 	device->events_worker = kgsl_kthread_run_worker(0, "kgsl-events");
 
@@ -5386,6 +5386,9 @@ error_pwrctrl_close:
 		kthread_destroy_worker(device->events_worker);
 
 	kgsl_pwrctrl_close(device);
+error_mmu_close:
+	if (of_device_is_compatible(pdev->dev.of_node, "qcom,adreno"))
+		kgsl_mmu_close(&device->mmu);
 error:
 	_unregister_device(device);
 	return status;
@@ -5405,6 +5408,9 @@ void kgsl_device_platform_remove(struct kgsl_device *device)
 	kgsl_device_events_remove(device);
 
 	kgsl_free_globals(device);
+
+	if (of_device_is_compatible(device->pdev->dev.of_node, "qcom,adreno"))
+		kgsl_mmu_close(&device->mmu);
 
 	kgsl_pwrctrl_close(device);
 

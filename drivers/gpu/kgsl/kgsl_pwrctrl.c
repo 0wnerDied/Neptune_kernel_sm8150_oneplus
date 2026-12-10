@@ -59,10 +59,26 @@ static const char * const clocks[KGSL_MAX_CLKS] = {
 	"hub_cx_int_clk",
 };
 
-static void kgsl_pwrctrl_clk(struct kgsl_device *device, bool state,
+static int kgsl_pwrctrl_clk(struct kgsl_device *device, bool state,
 					int requested_state);
 static int kgsl_pwrctrl_pwrrail(struct kgsl_device *device, bool state);
 static int _isense_clk_set_rate(struct kgsl_pwrctrl *pwr, int level);
+
+static int kgsl_pwrctrl_enable_clks(struct kgsl_device *device)
+{
+	bool keep_rail = test_bit(KGSL_PWRFLAGS_POWER_ON, &device->pwrctrl.power_flags);
+	int ret;
+
+	ret = kgsl_pwrctrl_pwrrail(device, true);
+	if (ret)
+		return ret;
+
+	ret = kgsl_pwrctrl_clk(device, true, KGSL_STATE_ACTIVE);
+	if (ret && !keep_rail)
+		kgsl_pwrctrl_pwrrail(device, false);
+
+	return ret;
+}
 static int kgsl_pwrctrl_clk_set_rate(struct clk *grp_clk, unsigned int freq,
 				const char *name);
 static void _gpu_clk_prepare_enable(struct kgsl_device *device,
@@ -680,27 +696,29 @@ static ssize_t reset_count_show(struct device *dev,
 	return scnprintf(buf, PAGE_SIZE, "%d\n", device->reset_counter);
 }
 
-static void __force_on(struct kgsl_device *device, int flag, int on)
+static int __force_on(struct kgsl_device *device, int flag, int on)
 {
+	int ret = 0;
+
 	if (on) {
 		switch (flag) {
 		case KGSL_PWRFLAGS_CLK_ON:
-			/* make sure pwrrail is ON before enabling clocks */
-			kgsl_pwrctrl_pwrrail(device, true);
-			kgsl_pwrctrl_clk(device, true,
-				KGSL_STATE_ACTIVE);
+			ret = kgsl_pwrctrl_enable_clks(device);
 			break;
 		case KGSL_PWRFLAGS_AXI_ON:
-			kgsl_pwrctrl_axi(device, true);
+			ret = kgsl_pwrctrl_axi(device, true);
 			break;
 		case KGSL_PWRFLAGS_POWER_ON:
-			kgsl_pwrctrl_pwrrail(device, true);
+			ret = kgsl_pwrctrl_pwrrail(device, true);
 			break;
 		}
-		set_bit(flag, &device->pwrctrl.ctrl_flags);
+		if (!ret)
+			set_bit(flag, &device->pwrctrl.ctrl_flags);
 	} else {
 		clear_bit(flag, &device->pwrctrl.ctrl_flags);
 	}
+
+	return ret;
 }
 
 static ssize_t __force_on_show(struct device *dev,
@@ -730,8 +748,11 @@ static ssize_t __force_on_store(struct device *dev,
 		return ret;
 
 	kgsl_mutex_lock(&device->mutex);
-	__force_on(device, flag, val);
+	ret = __force_on(device, flag, val);
 	kgsl_mutex_unlock(&device->mutex);
+
+	if (ret)
+		return ret;
 
 	return count;
 }
@@ -1247,16 +1268,16 @@ void kgsl_pwrctrl_busy_time(struct kgsl_device *device, u64 time, u64 busy, u64 
 	trace_kgsl_gpubusy(device, stats->busy_old, stats->total_old, ticks);
 }
 
-static void kgsl_pwrctrl_clk(struct kgsl_device *device, bool state,
+static int kgsl_pwrctrl_clk(struct kgsl_device *device, bool state,
 					  int requested_state)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-	int i = 0;
+	int i, ret;
 
 	if (gmu_core_gpmu_isenabled(device))
-		return;
+		return 0;
 	if (test_bit(KGSL_PWRFLAGS_CLK_ON, &pwr->ctrl_flags))
-		return;
+		return 0;
 
 	if (!state) {
 		if (test_and_clear_bit(KGSL_PWRFLAGS_CLK_ON,
@@ -1296,8 +1317,12 @@ static void kgsl_pwrctrl_clk(struct kgsl_device *device, bool state,
 			}
 		}
 	} else {
-		if (!test_and_set_bit(KGSL_PWRFLAGS_CLK_ON,
-			&pwr->power_flags)) {
+		if (!test_bit(KGSL_PWRFLAGS_CLK_ON, &pwr->power_flags)) {
+			ret = kgsl_mmu_enable_clk(&device->mmu);
+			if (ret)
+				return ret;
+
+			set_bit(KGSL_PWRFLAGS_CLK_ON, &pwr->power_flags);
 			trace_kgsl_clk(device, state,
 					kgsl_pwrctrl_active_freq(pwr));
 
@@ -1326,12 +1351,10 @@ static void kgsl_pwrctrl_clk(struct kgsl_device *device, bool state,
 					pwr->gpu_bimc_interface_enabled = true;
 				}
 			}
-
-			/* Turn on the IOMMU clocks */
-			kgsl_mmu_enable_clk(&device->mmu);
 		}
-
 	}
+
+	return 0;
 }
 
 int kgsl_pwrctrl_axi(struct kgsl_device *device, bool state)
@@ -1450,8 +1473,10 @@ int kgsl_pwrctrl_enable_cx_gdsc(struct kgsl_device *device)
 	else
 		ret = pm_runtime_resume_and_get(pwr->gmu_cx_pd);
 
-	if (ret)
+	if (ret) {
 		dev_err(device->dev, "Failed to enable CX gdsc, error %d\n", ret);
+		return ret;
+	}
 
 	kgsl_mmu_send_tlb_hint(&device->mmu, false);
 	pwr->cx_gdsc_wait = false;
@@ -2424,10 +2449,10 @@ static int kgsl_pwrctrl_enable(struct kgsl_device *device)
 	kgsl_pwrctrl_pwrlevel_change(device, level);
 
 	/* Order pwrrail/clk sequence based upon platform */
-	status = kgsl_pwrctrl_pwrrail(device, true);
+	status = kgsl_pwrctrl_enable_clks(device);
 	if (status)
 		return status;
-	kgsl_pwrctrl_clk(device, true, KGSL_STATE_ACTIVE);
+
 	kgsl_pwrctrl_axi(device, true);
 
 	return device->ftbl->regulator_enable(device);
@@ -2526,6 +2551,12 @@ static int _wake(struct kgsl_device *device)
 			dev_err(device->dev, "start failed %d\n", status);
 			break;
 		}
+		status = kgsl_pwrctrl_clk(device, true, KGSL_STATE_ACTIVE);
+		if (status) {
+			kgsl_pwrctrl_request_state(device, KGSL_STATE_NONE);
+			break;
+		}
+
 		kgsl_pwrctrl_axi(device, true);
 		kgsl_pwrscale_wake(device);
 		kgsl_pwrctrl_irq(device, true);
@@ -2533,9 +2564,6 @@ static int _wake(struct kgsl_device *device)
 			pwr->pwrlevels[pwr->active_pwrlevel].gpu_freq/1000, 0, 0);
 
 		kgsl_bus_update(device, KGSL_BUS_VOTE_ON);
-
-		/* Turn on the core clocks */
-		kgsl_pwrctrl_clk(device, true, KGSL_STATE_ACTIVE);
 
 		device->ftbl->deassert_gbif_halt(device);
 		pwr->last_stat_updated = ktime_get();
@@ -2616,6 +2644,12 @@ _slumber(struct kgsl_device *device)
 		kgsl_pwrctrl_irq(device, false);
 		/* make sure power is on to stop the device*/
 		status = kgsl_pwrctrl_enable(device);
+		if (status) {
+			kgsl_pwrctrl_irq(device, true);
+			kgsl_start_idle_timer(device);
+			return status;
+		}
+
 		device->ftbl->check_idle(device);
 		device->ftbl->stop(device);
 		kgsl_pwrctrl_disable(device);

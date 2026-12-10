@@ -108,7 +108,7 @@ struct kgsl_mmu_ops {
 	uint64_t (*mmu_get_current_ttbr0)(struct kgsl_mmu *mmu, struct kgsl_context *context);
 	void (*mmu_pagefault_resume)(struct kgsl_mmu *mmu, bool terminate);
 	void (*mmu_clear_fsr)(struct kgsl_mmu *mmu);
-	void (*mmu_enable_clk)(struct kgsl_mmu *mmu);
+	int (*mmu_enable_clk)(struct kgsl_mmu *mmu);
 	void (*mmu_disable_clk)(struct kgsl_mmu *mmu);
 	int (*mmu_set_pf_policy)(struct kgsl_mmu *mmu, unsigned long pf_policy);
 	int (*mmu_init_pt)(struct kgsl_mmu *mmu, struct kgsl_pagetable *pt);
@@ -320,10 +320,18 @@ static inline struct kgsl_pagetable *kgsl_mmu_getpagetable(struct kgsl_mmu *mmu,
 	return NULL;
 }
 
-static inline void kgsl_mmu_enable_clk(struct kgsl_mmu *mmu)
+static inline void kgsl_mmu_close(struct kgsl_mmu *mmu)
+{
+	if (MMU_OP_VALID(mmu, mmu_close))
+		mmu->mmu_ops->mmu_close(mmu);
+}
+
+static inline int kgsl_mmu_enable_clk(struct kgsl_mmu *mmu)
 {
 	if (MMU_OP_VALID(mmu, mmu_enable_clk))
-		mmu->mmu_ops->mmu_enable_clk(mmu);
+		return mmu->mmu_ops->mmu_enable_clk(mmu);
+
+	return 0;
 }
 
 static inline void kgsl_mmu_disable_clk(struct kgsl_mmu *mmu)

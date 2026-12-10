@@ -7,6 +7,7 @@
 #include <linux/bitfield.h>
 #include <linux/compat.h>
 #include <linux/io.h>
+#include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/scatterlist.h>
@@ -14,7 +15,6 @@
 #include <linux/qcom-io-pgtable.h>
 #include <linux/seq_file.h>
 #include <linux/delay.h>
-#include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/version.h>
 #if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
@@ -1317,45 +1317,60 @@ static int kgsl_iommu_secure_fault_handler(struct iommu_domain *domain,
 static void kgsl_iommu_disable_clk(struct kgsl_mmu *mmu)
 {
 	struct kgsl_iommu *iommu = &mmu->iommu;
-	struct device *iommu_dev;
-
-	atomic_dec(&iommu->clk_enable_count);
+	struct device *dev = iommu->smmu_dev ?: &iommu->pdev->dev;
 
 	/*
 	 * Make sure the clk refcounts are good. An unbalance may
 	 * cause the clocks to be off when we need them on.
 	 */
-	WARN_ON(atomic_read(&iommu->clk_enable_count) < 0);
+	WARN_ON(atomic_dec_return(&iommu->clk_enable_count) < 0);
 
 	clk_bulk_disable_unprepare(iommu->num_clks, iommu->clks);
+	if (pm_runtime_enabled(dev))
+		pm_runtime_put_sync(dev);
 
 	if (!IS_ERR_OR_NULL(iommu->cx_regulator))
 		regulator_disable(iommu->cx_regulator);
-
-	iommu_dev = iommu->smmu_vir_cx_pd ? iommu->smmu_vir_cx_pd : &iommu->pdev->dev;
-	if (pm_runtime_enabled(iommu_dev))
-		pm_runtime_put_sync(iommu_dev);
 }
 
 /*
  * kgsl_iommu_enable_clk - Enable iommu clocks
  * Enable all the IOMMU clocks
  */
-static void kgsl_iommu_enable_clk(struct kgsl_mmu *mmu)
+static int kgsl_iommu_enable_clk(struct kgsl_mmu *mmu)
 {
 	struct kgsl_iommu *iommu = &mmu->iommu;
-	struct device *iommu_dev;
+	struct device *dev = iommu->smmu_dev ?: &iommu->pdev->dev;
+	bool runtime_pm = pm_runtime_enabled(dev);
+	int ret;
 
-	if (!IS_ERR_OR_NULL(iommu->cx_regulator))
-		WARN_ON(regulator_enable(iommu->cx_regulator));
+	if (!IS_ERR_OR_NULL(iommu->cx_regulator)) {
+		ret = regulator_enable(iommu->cx_regulator);
+		if (ret)
+			return ret;
+	}
 
-	iommu_dev = iommu->smmu_vir_cx_pd ? iommu->smmu_vir_cx_pd : &iommu->pdev->dev;
-	if (pm_runtime_enabled(iommu_dev))
-		WARN_ON(pm_runtime_resume_and_get(iommu_dev));
+	if (runtime_pm) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret)
+			goto disable_regulator;
+	}
 
-	WARN_ON(clk_bulk_prepare_enable(iommu->num_clks, iommu->clks));
+	ret = clk_bulk_prepare_enable(iommu->num_clks, iommu->clks);
+	if (ret)
+		goto put_runtime_pm;
 
 	atomic_inc(&iommu->clk_enable_count);
+	return 0;
+
+put_runtime_pm:
+	if (runtime_pm)
+		pm_runtime_put_sync(dev);
+disable_regulator:
+	if (!IS_ERR_OR_NULL(iommu->cx_regulator))
+		regulator_disable(iommu->cx_regulator);
+
+	return ret;
 }
 
 /* kgsl_iommu_get_ttbr0 - Get TTBR0 setting for a pagetable */
@@ -1368,25 +1383,28 @@ static u64 kgsl_iommu_get_ttbr0(struct kgsl_pagetable *pagetable)
 }
 
 /* Set TTBR0 for the given context with the specific configuration */
-static void kgsl_iommu_set_ttbr0(struct kgsl_iommu_context *context,
+static int kgsl_iommu_set_ttbr0(struct kgsl_iommu_context *context,
 		struct kgsl_mmu *mmu, const struct io_pgtable_cfg *pgtbl_cfg)
 {
-	struct adreno_smmu_priv *adreno_smmu;
-	struct kgsl_device *device = KGSL_MMU_DEVICE(mmu);
+	struct adreno_smmu_priv *adreno_smmu = &context->adreno_smmu;
+	int ret;
 
-	/* Quietly return if the context doesn't have a domain */
-	if (!context->domain)
-		return;
+	if (!context->domain || (!pgtbl_cfg && !context->ttbr0_enabled))
+		return 0;
 
-	if (of_device_is_compatible(device->pdev->dev.of_node, "qcom,adreno"))
-		adreno_smmu = kgsl_get_prvdata(device->dev);
-	else
-		adreno_smmu = dev_get_drvdata(&context->pdev->dev);
+	if (!adreno_smmu->set_ttbr0_cfg)
+		return -EOPNOTSUPP;
 
-	/* Enable CX and clocks before we call into SMMU to setup registers */
-	kgsl_iommu_enable_clk(mmu);
-	adreno_smmu->set_ttbr0_cfg(adreno_smmu->cookie, pgtbl_cfg);
+	ret = kgsl_iommu_enable_clk(mmu);
+	if (ret)
+		return ret;
+
+	ret = adreno_smmu->set_ttbr0_cfg(adreno_smmu->cookie, pgtbl_cfg);
 	kgsl_iommu_disable_clk(mmu);
+	if (!ret)
+		context->ttbr0_enabled = !!pgtbl_cfg;
+
+	return ret;
 }
 
 static int kgsl_iommu_get_context_bank(struct kgsl_pagetable *pt, struct kgsl_context *context)
@@ -1428,6 +1446,8 @@ static void kgsl_iommu_destroy_default_pagetable(struct kgsl_pagetable *pagetabl
 		kgsl_iommu_default_unmap(pagetable, &md->memdesc);
 	}
 
+	if (pt->pgtbl_ops)
+		free_io_pgtable_ops(pt->pgtbl_ops);
 	kfree(pt);
 }
 
@@ -1742,7 +1762,9 @@ static void kgsl_iommu_close(struct kgsl_mmu *mmu)
 {
 	struct kgsl_iommu *iommu = &mmu->iommu;
 
-	/* First put away the default pagetables */
+	kgsl_iommu_set_ttbr0(&iommu->lpac_context, mmu, NULL);
+	kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, NULL);
+
 	kgsl_mmu_putpagetable(mmu->defaultpagetable);
 
 	kgsl_mmu_putpagetable(mmu->securepagetable);
@@ -1755,9 +1777,6 @@ static void kgsl_iommu_close(struct kgsl_mmu *mmu)
 
 	mmu->defaultpagetable = NULL;
 	mmu->securepagetable = NULL;
-
-	kgsl_iommu_set_ttbr0(&iommu->lpac_context, mmu, NULL);
-	kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, NULL);
 
 	/* Next, detach the context banks */
 	kgsl_iommu_detach_context(&iommu->user_context);
@@ -1772,13 +1791,14 @@ static void kgsl_iommu_close(struct kgsl_mmu *mmu)
 		kgsl_guard_page = NULL;
 	}
 
-	if (iommu->smmu_vir_cx_pd) {
-		if (pm_runtime_enabled(iommu->smmu_vir_cx_pd))
-			pm_runtime_disable(iommu->smmu_vir_cx_pd);
-		if (iommu->smmu_vir_cx_pd->pm_domain)
-			dev_pm_domain_detach(iommu->smmu_vir_cx_pd, false);
-		device_unregister(iommu->smmu_vir_cx_pd);
-		iommu->smmu_vir_cx_pd = NULL;
+	if (kgsl_vbo_zero_page) {
+		__free_page(kgsl_vbo_zero_page);
+		kgsl_vbo_zero_page = NULL;
+	}
+
+	if (iommu->smmu_dev) {
+		put_device(iommu->smmu_dev);
+		iommu->smmu_dev = NULL;
 	} else if (iommu->pdev && pm_runtime_enabled(&iommu->pdev->dev)) {
 		pm_runtime_disable(&iommu->pdev->dev);
 	}
@@ -1869,7 +1889,8 @@ static bool _ctx_terminated_on_fault(struct kgsl_mmu *mmu, struct kgsl_iommu_con
 		!test_bit(KGSL_FT_PAGEFAULT_GPUHALT_ENABLE, &mmu->pfpolicy))
 		return false;
 
-	kgsl_iommu_enable_clk(mmu);
+	if (kgsl_iommu_enable_clk(mmu))
+		return false;
 
 	fsr = KGSL_IOMMU_GET_CTX_REG(ctx, KGSL_IOMMU_CTX_FSR);
 
@@ -1947,7 +1968,9 @@ static int kgsl_iommu_start(struct kgsl_mmu *mmu)
 	struct kgsl_iommu *iommu = &mmu->iommu;
 	int ret;
 
-	kgsl_iommu_enable_clk(mmu);
+	ret = kgsl_iommu_enable_clk(mmu);
+	if (ret)
+		return ret;
 
 	/* Set the following registers only when the MMU type is QSMMU */
 	if (mmu->subtype != KGSL_IOMMU_SMMU_V500) {
@@ -2000,7 +2023,8 @@ static void kgsl_iommu_context_clear_fsr(struct kgsl_mmu *mmu, struct kgsl_iommu
 	if (ctx->stalled_on_fault || _ctx_terminated_on_fault(mmu, ctx)) {
 		struct kgsl_device *device = KGSL_MMU_DEVICE(mmu);
 
-		kgsl_iommu_enable_clk(mmu);
+		if (kgsl_iommu_enable_clk(mmu))
+			return;
 
 		dev_err_ratelimited(device->dev, "Clearing pagefault bits in FSR\n");
 
@@ -2120,7 +2144,9 @@ kgsl_iommu_get_current_ttbr0(struct kgsl_mmu *mmu, struct kgsl_context *context)
 	if (ctx->cb_num < 0)
 		return 0;
 
-	kgsl_iommu_enable_clk(mmu);
+	if (kgsl_iommu_enable_clk(mmu))
+		return 0;
+
 	val = KGSL_IOMMU_GET_CTX_REG_Q(ctx, KGSL_IOMMU_CTX_TTBR0);
 	kgsl_iommu_disable_clk(mmu);
 	return val;
@@ -2134,38 +2160,25 @@ kgsl_iommu_get_current_ttbr0(struct kgsl_mmu *mmu, struct kgsl_context *context)
  * Check if the new policy indicated by pf_policy is same as current
  * policy, if same then return else set the policy
  */
-static int kgsl_iommu_set_pf_policy_ctxt(struct kgsl_mmu *mmu,
-				unsigned long pf_policy, struct kgsl_iommu_context *ctx)
+static int kgsl_iommu_set_pf_policy(struct kgsl_mmu *mmu,
+				unsigned long pf_policy)
 {
-	int cur, new;
 	struct kgsl_iommu *iommu = &mmu->iommu;
+	int ret;
 
-	cur = test_bit(KGSL_FT_PAGEFAULT_GPUHALT_ENABLE, &mmu->pfpolicy);
-	new = test_bit(KGSL_FT_PAGEFAULT_GPUHALT_ENABLE, &pf_policy);
-
-	if (cur == new)
+	if (test_bit(KGSL_FT_PAGEFAULT_GPUHALT_ENABLE, &mmu->pfpolicy) ==
+	    test_bit(KGSL_FT_PAGEFAULT_GPUHALT_ENABLE, &pf_policy))
 		return 0;
 
-	kgsl_iommu_enable_clk(mmu);
+	ret = kgsl_iommu_enable_clk(mmu);
+	if (ret)
+		return ret;
 
 	kgsl_iommu_configure_gpu_sctlr(mmu, pf_policy, &iommu->user_context);
 	if (iommu->lpac_context.domain)
 		kgsl_iommu_configure_gpu_sctlr(mmu, pf_policy, &iommu->lpac_context);
 
 	kgsl_iommu_disable_clk(mmu);
-	return 0;
-}
-
-static int kgsl_iommu_set_pf_policy(struct kgsl_mmu *mmu,
-				unsigned long pf_policy)
-{
-	struct kgsl_iommu *iommu = &mmu->iommu;
-
-	kgsl_iommu_set_pf_policy_ctxt(mmu, pf_policy, &iommu->user_context);
-
-	if (iommu->lpac_context.domain)
-		kgsl_iommu_set_pf_policy_ctxt(mmu, pf_policy, &iommu->lpac_context);
-
 	return 0;
 }
 
@@ -2767,9 +2780,15 @@ static int iommu_probe_user_context(struct kgsl_device *device,
 	pt = to_iommu_pt(mmu->defaultpagetable);
 
 	/* Enable TTBR0 on the default and LPAC contexts */
-	kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, &pt->cfg);
+	ret = kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, &pt->cfg);
+	if (ret)
+		goto err;
 
-	kgsl_iommu_set_ttbr0(&iommu->lpac_context, mmu, &pt->cfg);
+	ret = kgsl_iommu_set_ttbr0(&iommu->lpac_context, mmu, &pt->cfg);
+	if (ret) {
+		kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, NULL);
+		goto err;
+	}
 
 	return 0;
 
@@ -2947,49 +2966,14 @@ static void kgsl_iommu_map_globals(struct kgsl_device *device, struct kgsl_mmu *
 	}
 }
 
-static int kgsl_iommu_setup_context_standard(struct kgsl_mmu *mmu,
-		struct device_node *node,
-		struct kgsl_iommu_context *context, const char *name,
-		iommu_fault_handler_t handler)
-{
-	struct platform_device *pdev;
-	int ret;
-
-	pdev = of_find_device_by_node(node);
-	if (!pdev) {
-		ret = -ENODEV;
-		goto err_node_put;
-	}
-
-	ret = of_dma_configure(&pdev->dev, node, true);
-	if (ret)
-		goto err_device_put;
-
-	return kgsl_iommu_setup_context_common(mmu, pdev, node, context, name, handler, true);
-
-err_device_put:
-	platform_device_put(pdev);
-	context->pdev = NULL;
-err_node_put:
-	of_node_put(node);
-	return ret;
-}
-
-static void kgsl_iommu_virt_dev_release(struct device *dev)
-{
-	kfree(dev);
-}
-
 int kgsl_iommu_probe_standard(struct kgsl_device *device, struct platform_device *pdev)
 {
 	struct kgsl_iommu *iommu = KGSL_IOMMU(device);
-	struct device *virt_dev = NULL;
+	struct platform_device *smmu_pdev;
 	struct device_node *node, *smmu_node = NULL;
 	struct kgsl_mmu *mmu = &device->mmu;
 	struct kgsl_iommu_pt *pt;
-	struct of_phandle_args args;
-	bool virt_registered = false;
-	u32 val[4];
+	struct resource res;
 	int ret;
 
 	rwlock_init(&iommu->pf_stats_lock);
@@ -3009,39 +2993,8 @@ int kgsl_iommu_probe_standard(struct kgsl_device *device, struct platform_device
 		}
 	}
 
-	/*
-	 * Allocate and register a virtual device, associate it with
-	 * power domain from the smmu dt node, and enable runtime
-	 * power management.
-	 */
-	virt_dev = kzalloc(sizeof(*virt_dev), GFP_KERNEL);
-	if (!virt_dev) {
-		ret = -ENOMEM;
-		goto err;
-	}
-
-	virt_dev->release = kgsl_iommu_virt_dev_release;
-	dev_set_name(virt_dev, "genpd:kgsl_cx_pd");
-	ret = device_register(virt_dev);
-	if (ret) {
-		put_device(virt_dev);
-		virt_dev = NULL;
-		goto err;
-	}
-	virt_registered = true;
-
-	ret = of_parse_phandle_with_fixed_args(smmu_node, "power-domains", 1, 0, &args);
-	if (ret)
-		goto err;
-
-	ret = of_genpd_add_device(&args, virt_dev);
-	if (ret)
-		goto err;
-
-	pm_runtime_enable(virt_dev);
-
 	/* Map IOMMU register range from smmu node to virtual memory */
-	ret = of_property_read_u32_array(smmu_node, "reg", val, 4);
+	ret = of_address_to_resource(smmu_node, 0, &res);
 	if (ret) {
 		dev_err(&device->pdev->dev,
 			"%pOF: Unable to read KGSL IOMMU register range\n",
@@ -3049,40 +3002,22 @@ int kgsl_iommu_probe_standard(struct kgsl_device *device, struct platform_device
 		goto err;
 	}
 
-	iommu->regbase = devm_ioremap(&device->pdev->dev, val[1], val[3]);
+	iommu->regbase = devm_ioremap(&pdev->dev, res.start, resource_size(&res));
 	if (!iommu->regbase) {
 		dev_err(&device->pdev->dev, "Couldn't map IOMMU registers\n");
 		ret = -ENOMEM;
 		goto err;
 	}
 
-	iommu->pdev = pdev;
-	iommu->num_clks = 0;
-	iommu->clks = NULL;
-	iommu->smmu_vir_cx_pd = virt_dev;
-
-	/* Retrieve and initialize IOMMU clocks from smmu node. */
-	if (!of_parse_phandle_with_args(node, "iommus", "#iommu-cells", 0, &args)) {
-		struct device_node *iommu_np = args.np;
-		struct platform_device *iommu_pdev = of_find_device_by_node(iommu_np);
-
-		if (!iommu_pdev) {
-			of_node_put(iommu_np);
-			ret = -EPROBE_DEFER;
-			goto err;
-		}
-
-		ret = devm_clk_bulk_get_all(&iommu_pdev->dev, &iommu->clks);
-		if (ret < 0) {
-			put_device(&iommu_pdev->dev);
-			of_node_put(iommu_np);
-			goto err;
-		}
-
-		iommu->num_clks = ret;
-		put_device(&iommu_pdev->dev);
-		of_node_put(iommu_np);
+	/* Resume the SMMU through its own power and clock providers. */
+	smmu_pdev = of_find_device_by_node(smmu_node);
+	if (!smmu_pdev) {
+		ret = -EPROBE_DEFER;
+		goto err;
 	}
+
+	iommu->smmu_dev = &smmu_pdev->dev;
+	iommu->pdev = pdev;
 
 	set_bit(KGSL_MMU_PAGED, &mmu->features);
 	mmu->type = KGSL_MMU_TYPE_IOMMU;
@@ -3096,8 +3031,10 @@ int kgsl_iommu_probe_standard(struct kgsl_device *device, struct platform_device
 		set_bit(KGSL_MMU_IOPGTABLE, &mmu->features);
 
 	/* Setup iommu default non secure context */
-	ret = kgsl_iommu_setup_context_standard(mmu, node, &iommu->user_context,
-		"gfx3d_user", kgsl_iommu_default_fault_handler);
+	get_device(&pdev->dev);
+	ret = kgsl_iommu_setup_context_common(mmu, pdev, of_node_get(node),
+		&iommu->user_context,
+		"gfx3d_user", kgsl_iommu_default_fault_handler, true);
 	if (ret)
 		goto err;
 
@@ -3117,7 +3054,9 @@ int kgsl_iommu_probe_standard(struct kgsl_device *device, struct platform_device
 	pt = to_iommu_pt(mmu->defaultpagetable);
 
 	/* Enable TTBR0 on the default context */
-	kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, &pt->cfg);
+	ret = kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, &pt->cfg);
+	if (ret)
+		goto err;
 
 	/* Map any globals that might have been created early */
 	kgsl_iommu_map_globals(device, mmu);
@@ -3139,22 +3078,7 @@ int kgsl_iommu_probe_standard(struct kgsl_device *device, struct platform_device
 	return 0;
 
 err:
-	iommu->smmu_vir_cx_pd = NULL;
-	if (virt_dev) {
-		if (pm_runtime_enabled(virt_dev))
-			pm_runtime_disable(virt_dev);
-		if (virt_registered) {
-			if (virt_dev->pm_domain)
-				dev_pm_domain_detach(virt_dev, false);
-			device_unregister(virt_dev);
-		} else {
-			kfree(virt_dev);
-		}
-	}
-
-	kmem_cache_destroy(addr_entry_cache);
-	addr_entry_cache = NULL;
-
+	kgsl_iommu_close(mmu);
 	of_node_put(smmu_node);
 	return ret;
 }

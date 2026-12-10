@@ -134,6 +134,7 @@
  * @kgsldev: The kgsl device that uses this context.
  * @stalled_on_fault: Flag when set indicates that this iommu device is stalled
  * on a page fault
+ * @ttbr0_enabled: The GPU has a configured translation table at TTBR0.
  */
 struct kgsl_iommu_context {
 	struct platform_device *pdev;
@@ -141,6 +142,7 @@ struct kgsl_iommu_context {
 	int cb_num;
 	struct kgsl_device *kgsldev;
 	bool stalled_on_fault;
+	bool ttbr0_enabled;
 	/** ratelimit: Ratelimit state for the context */
 	struct ratelimit_state ratelimit;
 	struct iommu_domain *domain;
@@ -215,7 +217,7 @@ struct kgsl_iommu {
 	struct kgsl_iommu_pf_proc pf_procs[KGSL_IOMMU_MAX_PF_PROCS];
 	/** @pf_stats_lock: A R/W lock to protect pagefault statistics */
 	rwlock_t pf_stats_lock;
-	struct device *smmu_vir_cx_pd;
+	struct device *smmu_dev;
 };
 
 /*
