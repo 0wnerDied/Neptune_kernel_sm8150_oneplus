@@ -135,8 +135,8 @@ static const struct file_operations ultrasound_fops = {
 
 static struct ultrasound_channel audio_ultrasound = {
 	.miscdev = {
-		.name = "audio_ultrasound",
 		.minor = MISC_DYNAMIC_MINOR,
+		.name = "audio_ultrasound",
 		.fops = &ultrasound_fops,
 	},
 	.ack = -1,
@@ -144,8 +144,8 @@ static struct ultrasound_channel audio_ultrasound = {
 
 static struct ultrasound_channel sensor_ultrasound = {
 	.miscdev = {
-		.name = "sensor_ultrasound",
 		.minor = MISC_DYNAMIC_MINOR,
+		.name = "sensor_ultrasound",
 		.fops = &ultrasound_fops,
 	},
 	.ack = -1,
