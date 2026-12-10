@@ -126,7 +126,7 @@ struct cci_master {
 
 struct cci_data {
 	unsigned int num_masters;
-	struct i2c_adapter_quirks quirks;
+	const struct i2c_adapter_quirks *quirks;
 	u16 queue_size[NUM_QUEUES];
 	struct hw_params params[3];
 };
@@ -581,7 +581,7 @@ static int cci_probe(struct platform_device *pdev)
 	cci->data = device_get_match_data(dev);
 	if (!cci->data)
 		return -ENOENT;
-	cci->quirks = cci->data->quirks;
+	cci->quirks = *cci->data->quirks;
 	cci->combined_reads = of_device_is_compatible(dev->of_node, "qcom,sm8150-cci");
 	if (cci->combined_reads) {
 		mutex_init(&cci->xfer_lock);
@@ -724,13 +724,20 @@ static void cci_remove(struct platform_device *pdev)
 	}
 }
 
+static const struct i2c_adapter_quirks cci_v1_quirks = {
+	.max_write_len = 10,
+	.max_read_len = 12,
+};
+
+static const struct i2c_adapter_quirks cci_v2_quirks = {
+	.max_write_len = CCI_WRITE_MAX_PAYLOAD,
+	.max_read_len = 12,
+};
+
 static const struct cci_data cci_v1_data = {
 	.num_masters = 1,
+	.quirks = &cci_v1_quirks,
 	.queue_size = { 64, 16 },
-	.quirks = {
-		.max_write_len = 10,
-		.max_read_len = 12,
-	},
 	.params[I2C_MODE_STANDARD] = {
 		.thigh = 78,
 		.tlow = 114,
@@ -759,11 +766,8 @@ static const struct cci_data cci_v1_data = {
 
 static const struct cci_data cci_v1_5_data = {
 	.num_masters = 2,
+	.quirks = &cci_v1_quirks,
 	.queue_size = { 64, 16 },
-	.quirks = {
-		.max_write_len = 10,
-		.max_read_len = 12,
-	},
 	.params[I2C_MODE_STANDARD] = {
 		.thigh = 78,
 		.tlow = 114,
@@ -792,11 +796,8 @@ static const struct cci_data cci_v1_5_data = {
 
 static const struct cci_data cci_v2_data = {
 	.num_masters = 2,
+	.quirks = &cci_v2_quirks,
 	.queue_size = { 64, 16 },
-	.quirks = {
-		.max_write_len = CCI_WRITE_MAX_PAYLOAD,
-		.max_read_len = 12,
-	},
 	.params[I2C_MODE_STANDARD] = {
 		.thigh = 201,
 		.tlow = 174,
@@ -837,11 +838,8 @@ static const struct cci_data cci_v2_data = {
 
 static const struct cci_data cci_msm8953_data = {
 	.num_masters = 2,
+	.quirks = &cci_v2_quirks,
 	.queue_size = { 64, 16 },
-	.quirks = {
-		.max_write_len = CCI_WRITE_MAX_PAYLOAD,
-		.max_read_len = 12,
-	},
 	.params[I2C_MODE_STANDARD] = {
 		.thigh = 78,
 		.tlow = 114,
@@ -895,7 +893,7 @@ static const struct of_device_id cci_dt_match[] = {
 	{ .compatible = "qcom,sdm845-cci", .data = &cci_v2_data},
 	{ .compatible = "qcom,sm8250-cci", .data = &cci_v2_data},
 	{ .compatible = "qcom,sm8450-cci", .data = &cci_v2_data},
-	{}
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, cci_dt_match);
 
