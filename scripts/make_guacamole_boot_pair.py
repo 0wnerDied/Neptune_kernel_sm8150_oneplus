@@ -26,7 +26,9 @@ BOOT_MAGIC = b"ANDROID!"
 BOOT_HEADER_V2_SIZE = 1660
 DEFAULT_PAGE_SIZE = 4096
 DEFAULT_BOOT_PARTITION_SIZE = 100_663_296  # 96 MiB
-DEFAULT_DTBO_PARTITION_SIZE = 25_165_824   # 24 MiB
+MAX_DTBO_PARTITION_SIZE = 0x01800000       # OOS11 limit
+DEFAULT_DTBO_PARTITION_SIZE = MAX_DTBO_PARTITION_SIZE
+AVB_FOOTER = struct.Struct(">4s2I3Q28x")
 
 DTBO_TABLE_MAGIC = 0xD7B7AB1E
 DTBO_HEADER_SIZE = 32
@@ -849,6 +851,26 @@ def parse_dtbo_table(raw: bytes) -> tuple[tuple[int, ...], list[DtboEntryRecord]
     return header, records
 
 
+def stock_dtbo_partition_size(raw: bytes, table_size: int) -> int:
+    footer_offset = len(raw) - AVB_FOOTER.size
+    if raw[footer_offset : footer_offset + 4] != b"AVBf":
+        return DEFAULT_DTBO_PARTITION_SIZE
+
+    _, major, _, image_size, vbmeta_offset, vbmeta_size = AVB_FOOTER.unpack_from(
+        raw, footer_offset
+    )
+    if (
+        major != 1
+        or len(raw) % DEFAULT_PAGE_SIZE
+        or not table_size <= image_size <= vbmeta_offset
+        or vbmeta_size < 256
+        or vbmeta_offset + vbmeta_size > footer_offset
+        or raw[vbmeta_offset : vbmeta_offset + 4] != b"AVB0"
+    ):
+        raise ValueError("Invalid stock DTBO AVB footer")
+    return len(raw)
+
+
 def default_dtbo_records() -> tuple[tuple[int, ...], list[DtboEntryRecord]]:
     header = (
         DTBO_TABLE_MAGIC,
@@ -1131,7 +1153,7 @@ def add_and_verify_avb_footer(
         )
 
     with image_path.open("rb") as fh:
-        fh.seek(-64, 2)
+        fh.seek(-AVB_FOOTER.size, 2)
         footer_magic = fh.read(4)
     if footer_magic != b"AVBf":
         raise AssertionError(f"{partition_name} missing trailing AVBf footer magic: {footer_magic!r}")
@@ -1185,8 +1207,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dtbo-partition-size",
         type=int,
-        default=DEFAULT_DTBO_PARTITION_SIZE,
-        help=f"DTBO partition size in bytes (default: {DEFAULT_DTBO_PARTITION_SIZE})",
+        help=f"DTBO partition size in bytes (defaults to AVB donor size or {DEFAULT_DTBO_PARTITION_SIZE})",
     )
     parser.add_argument(
         "--gzip-kernel",
@@ -1223,14 +1244,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     native_props = verify_native_guacamole_dtb(dtb_bytes)
     print(f"Native DTB verified: {args.dtb} ({len(dtb_bytes)} bytes, /__symbols__ present)")
 
+    dtbo_partition_size = args.dtbo_partition_size
     stock_dtbo_records: list[DtboEntryRecord] | None = None
     if args.stock_dtbo is not None:
-        dtbo_header, dtbo_records = parse_dtbo_table(args.stock_dtbo.read_bytes())
+        stock_dtbo = args.stock_dtbo.read_bytes()
+        dtbo_header, dtbo_records = parse_dtbo_table(stock_dtbo)
+        if args.avbtool is not None and dtbo_partition_size is None:
+            dtbo_partition_size = stock_dtbo_partition_size(stock_dtbo, dtbo_header[1])
         stock_dtbo_records = dtbo_records
         print(f"Loaded stock DTBO table: {args.stock_dtbo} ({len(dtbo_records)} entries)")
     else:
         dtbo_header, dtbo_records = default_dtbo_records()
         print(f"Using built-in SM8150 DTBO selector table ({len(dtbo_records)} entries)")
+
+    if dtbo_partition_size is None:
+        dtbo_partition_size = DEFAULT_DTBO_PARTITION_SIZE
+    if not 0 < dtbo_partition_size <= MAX_DTBO_PARTITION_SIZE:
+        raise ValueError(f"Invalid OOS11 DTBO partition size: {dtbo_partition_size} bytes")
 
     if len(dtbo_records) != EXPECTED_DTBO_COUNT:
         raise ValueError(
@@ -1353,7 +1383,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.avbtool,
             dtbo_out,
             "dtbo",
-            args.dtbo_partition_size,
+            dtbo_partition_size,
         )
         print(
             f"AVB dtbo.img verified: size={dtbo_out.stat().st_size} bytes, "
