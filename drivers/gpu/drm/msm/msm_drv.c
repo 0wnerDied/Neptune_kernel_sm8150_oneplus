@@ -9,10 +9,12 @@
 #include <linux/fault-inject.h>
 #include <linux/debugfs.h>
 #include <linux/of_address.h>
+#include <linux/soc/qcom/kgsl.h>
 #include <linux/uaccess.h>
 
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_ioctl.h>
 #include <drm/drm_of.h>
 
@@ -98,6 +100,7 @@ static int msm_drm_uninit(struct device *dev, const struct component_ops *gpu_op
 		component_unbind_all(dev, ddev);
 
 	ddev->dev_private = NULL;
+	priv->dev = NULL;
 	drm_dev_put(ddev);
 
 	return 0;
@@ -186,6 +189,7 @@ err_msm_uninit:
 	return ret;
 
 err_put_dev:
+	priv->dev = NULL;
 	drm_dev_put(ddev);
 
 	return ret;
@@ -241,7 +245,7 @@ struct drm_gpuvm *msm_context_vm(struct drm_device *dev, struct msm_context *ctx
 	return ctx->vm;
 }
 
-static int context_init(struct drm_device *dev, struct drm_file *file)
+static int msm_open(struct drm_device *dev, struct drm_file *file)
 {
 	static atomic_t ident = ATOMIC_INIT(0);
 	struct msm_context *ctx;
@@ -251,26 +255,22 @@ static int context_init(struct drm_device *dev, struct drm_file *file)
 		return -ENOMEM;
 
 	INIT_LIST_HEAD(&ctx->submitqueues);
+	INIT_LIST_HEAD(&ctx->legacy_events);
 	init_rwsem(&ctx->ctxlock);
 
 	kref_init(&ctx->ref);
-	msm_submitqueue_init(dev, ctx);
+
+	/* Load GPU firmware on first open only for render-capable devices. */
+	if (drm_core_check_feature(dev, DRIVER_RENDER)) {
+		load_gpu(dev);
+		msm_submitqueue_init(dev, ctx);
+	}
 
 	file->driver_priv = ctx;
 
 	ctx->seqno = atomic_inc_return(&ident);
 
 	return 0;
-}
-
-static int msm_open(struct drm_device *dev, struct drm_file *file)
-{
-	/* For now, load gpu on open.. to avoid the requirement of having
-	 * firmware in the initrd.
-	 */
-	load_gpu(dev);
-
-	return context_init(dev, file);
 }
 
 static void context_close(struct msm_context *ctx)
@@ -292,6 +292,7 @@ static void msm_postclose(struct drm_device *dev, struct drm_file *file)
 	if (priv->gpu)
 		msm_context_set_sysprof(ctx, priv->gpu, 0);
 
+	msm_legacy_events_close(ctx);
 	context_close(ctx);
 }
 
@@ -866,24 +867,50 @@ static const struct drm_driver msm_driver = {
 	.patchlevel         = MSM_VERSION_PATCHLEVEL,
 };
 
+#define MSM_KMS_DRIVER_OPS						\
+	.driver_features    = DRIVER_FEATURES_KMS,			\
+	.open               = msm_open,				\
+	.postclose          = msm_postclose,				\
+	.dumb_create        = msm_gem_dumb_create,			\
+	.dumb_map_offset    = drm_gem_dumb_map_offset,			\
+	.gem_prime_import_sg_table = msm_gem_prime_import_sg_table,	\
+	MSM_FBDEV_DRIVER_OPS,						\
+	.show_fdinfo        = msm_show_fdinfo,				\
+	.fops               = &fops,					\
+	.desc               = "MSM Snapdragon DRM",			\
+	.major              = MSM_VERSION_MAJOR,			\
+	.minor              = MSM_VERSION_MINOR,			\
+	.patchlevel         = MSM_VERSION_PATCHLEVEL
+
 static const struct drm_driver msm_kms_driver = {
-	.driver_features    = DRIVER_FEATURES_KMS,
-	.open               = msm_open,
-	.postclose          = msm_postclose,
-	.dumb_create        = msm_gem_dumb_create,
-	.dumb_map_offset    = drm_gem_dumb_map_offset,
-	.gem_prime_import_sg_table = msm_gem_prime_import_sg_table,
+	MSM_KMS_DRIVER_OPS,
 #ifdef CONFIG_DEBUG_FS
 	.debugfs_init       = msm_debugfs_init,
 #endif
-	MSM_FBDEV_DRIVER_OPS,
-	.show_fdinfo        = msm_show_fdinfo,
-	.fops               = &fops,
 	.name               = "msm-kms",
-	.desc               = "MSM Snapdragon DRM",
-	.major              = MSM_VERSION_MAJOR,
-	.minor              = MSM_VERSION_MINOR,
-	.patchlevel         = MSM_VERSION_PATCHLEVEL,
+};
+
+static int msm_ioctl_rmfb2(struct drm_device *dev, void *data,
+			   struct drm_file *file)
+{
+	return drm_framebuffer_close(dev, file, *(u32 *)data);
+}
+
+static const struct drm_ioctl_desc msm_oneplus_ioctls[] = {
+	DRM_IOCTL_DEF_DRV(MSM_REGISTER_EVENT, msm_ioctl_register_legacy_event, 0),
+	DRM_IOCTL_DEF_DRV(MSM_DEREGISTER_EVENT, msm_ioctl_deregister_legacy_event, 0),
+	DRM_IOCTL_DEF_DRV(MSM_RMFB2, msm_ioctl_rmfb2, 0),
+};
+
+static const struct drm_driver msm_oneplus_kms_driver = {
+	MSM_KMS_DRIVER_OPS,
+	.gem_prime_import   = msm_gem_prime_import,
+#ifdef CONFIG_DEBUG_FS
+	.debugfs_init       = msm_debugfs_init,
+#endif
+	.ioctls             = msm_oneplus_ioctls,
+	.num_ioctls         = ARRAY_SIZE(msm_oneplus_ioctls),
+	.name               = "msm_drm",
 };
 
 static const struct drm_driver msm_gpu_driver = {
@@ -1017,7 +1044,7 @@ static const struct of_device_id msm_gpu_match[] = {
 	{ .compatible = "qcom,adreno-3xx" },
 	{ .compatible = "amd,imageon" },
 	{ .compatible = "qcom,kgsl-3d0" },
-	{ },
+	{ .compatible = "" },
 };
 
 static int add_gpu_components(struct device *dev,
@@ -1039,11 +1066,14 @@ static int add_gpu_components(struct device *dev,
 
 static int msm_drm_bind(struct device *dev)
 {
-	return msm_drm_init(dev,
-			    msm_gpu_no_components() ?
-				    &msm_kms_driver :
-				    &msm_driver,
-			    NULL);
+	const struct drm_driver *driver = &msm_driver;
+
+	if (qcom_kgsl_enabled_for_board())
+		driver = &msm_oneplus_kms_driver;
+	else if (msm_gpu_no_components())
+		driver = &msm_kms_driver;
+
+	return msm_drm_init(dev, driver, NULL);
 }
 
 static void msm_drm_unbind(struct device *dev)

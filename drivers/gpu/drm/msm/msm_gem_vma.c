@@ -159,7 +159,13 @@ static void
 msm_gem_vm_free(struct drm_gpuvm *gpuvm)
 {
 	struct msm_gem_vm *vm = container_of(gpuvm, struct msm_gem_vm, base);
+	struct msm_gem_resv_node *resv, *tmp;
 
+	list_for_each_entry_safe(resv, tmp, &vm->resv_nodes, list) {
+		list_del(&resv->list);
+		drm_mm_remove_node(&resv->node);
+		kfree(resv);
+	}
 	drm_mm_takedown(&vm->mm);
 	if (vm->mmu)
 		vm->mmu->funcs->destroy(vm->mmu);
@@ -866,6 +872,7 @@ msm_gem_vm_create(struct drm_device *drm, struct msm_mmu *mmu, const char *name,
 	vm->managed = managed;
 
 	drm_mm_init(&vm->mm, va_start, va_size);
+	INIT_LIST_HEAD(&vm->resv_nodes);
 
 	/*
 	 * We don't really need vm log for kernel managed VMs, as the kernel

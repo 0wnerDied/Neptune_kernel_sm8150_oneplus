@@ -4,6 +4,8 @@
  * Author: Rob Clark <robdclark@gmail.com>
  */
 
+#include <linux/mutex.h>
+
 #include <drm/drm_crtc.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_fourcc.h>
@@ -18,13 +20,17 @@
 struct msm_framebuffer {
 	struct drm_framebuffer base;
 	const struct msm_format *format;
+	bool protected_scanout;
 
 	/* Count of # of attached planes which need dirtyfb: */
 	refcount_t dirtyfb;
 
-	/* Framebuffer per-plane address, if pinned, else zero: */
+	/* Framebuffer per-plane address while mapped for scanout: */
 	uint64_t iova[DRM_FORMAT_MAX_PLANES];
-	atomic_t prepare_count;
+
+	/* Serialize the initial pin and final unpin across commits. */
+	struct mutex prepare_lock;
+	unsigned int prepare_count;
 };
 #define to_msm_framebuffer(x) container_of(x, struct msm_framebuffer, base)
 
@@ -69,6 +75,18 @@ void msm_framebuffer_describe(struct drm_framebuffer *fb, struct seq_file *m)
 }
 #endif
 
+static void msm_framebuffer_unpin(struct msm_framebuffer *msm_fb,
+				  struct drm_gpuvm *vm, int count)
+{
+	struct drm_framebuffer *fb = &msm_fb->base;
+
+	while (count--) {
+		msm_gem_unpin_iova(fb->obj[count], vm);
+		msm_gem_vma_put(fb->obj[count]);
+	}
+	memset(msm_fb->iova, 0, sizeof(msm_fb->iova));
+}
+
 /* prepare/pin all the fb's bo's for scanout.
  */
 int msm_framebuffer_prepare(struct drm_framebuffer *fb, bool needs_dirtyfb)
@@ -78,22 +96,32 @@ int msm_framebuffer_prepare(struct drm_framebuffer *fb, bool needs_dirtyfb)
 	struct msm_framebuffer *msm_fb = to_msm_framebuffer(fb);
 	int ret, i, n = fb->format->num_planes;
 
+	if (msm_fb->protected_scanout)
+		return 0;
+
+	guard(mutex)(&msm_fb->prepare_lock);
+
+	if (!msm_fb->prepare_count) {
+		for (i = 0; i < n; i++) {
+			msm_gem_vma_get(fb->obj[i]);
+			ret = msm_gem_get_and_pin_iova(fb->obj[i], vm, &msm_fb->iova[i]);
+			drm_dbg_state(fb->dev, "FB[%u]: iova[%d]: %08llx (%d)\n",
+				      fb->base.id, i, msm_fb->iova[i], ret);
+			if (ret)
+				goto unpin;
+		}
+	}
+
+	msm_fb->prepare_count++;
 	if (needs_dirtyfb)
 		refcount_inc(&msm_fb->dirtyfb);
 
-	if (atomic_inc_return(&msm_fb->prepare_count) > 1)
-		return 0;
-
-	for (i = 0; i < n; i++) {
-		msm_gem_vma_get(fb->obj[i]);
-		ret = msm_gem_get_and_pin_iova(fb->obj[i], vm, &msm_fb->iova[i]);
-		drm_dbg_state(fb->dev, "FB[%u]: iova[%d]: %08llx (%d)\n",
-			      fb->base.id, i, msm_fb->iova[i], ret);
-		if (ret)
-			return ret;
-	}
-
 	return 0;
+
+unpin:
+	msm_gem_vma_put(fb->obj[i]);
+	msm_framebuffer_unpin(msm_fb, vm, i);
+	return ret;
 }
 
 void msm_framebuffer_cleanup(struct drm_framebuffer *fb, bool needed_dirtyfb)
@@ -101,26 +129,30 @@ void msm_framebuffer_cleanup(struct drm_framebuffer *fb, bool needed_dirtyfb)
 	struct msm_drm_private *priv = fb->dev->dev_private;
 	struct drm_gpuvm *vm = priv->kms->vm;
 	struct msm_framebuffer *msm_fb = to_msm_framebuffer(fb);
-	int i, n = fb->format->num_planes;
+
+	if (msm_fb->protected_scanout)
+		return;
+
+	guard(mutex)(&msm_fb->prepare_lock);
+	if (WARN_ON(!msm_fb->prepare_count))
+		return;
 
 	if (needed_dirtyfb)
 		refcount_dec(&msm_fb->dirtyfb);
 
-	if (atomic_dec_return(&msm_fb->prepare_count))
-		return;
-
-	memset(msm_fb->iova, 0, sizeof(msm_fb->iova));
-
-	for (i = 0; i < n; i++) {
-		msm_gem_unpin_iova(fb->obj[i], vm);
-		msm_gem_vma_put(fb->obj[i]);
-	}
+	if (!--msm_fb->prepare_count)
+		msm_framebuffer_unpin(msm_fb, vm, fb->format->num_planes);
 }
 
 uint32_t msm_framebuffer_iova(struct drm_framebuffer *fb, int plane)
 {
 	struct msm_framebuffer *msm_fb = to_msm_framebuffer(fb);
 	return msm_fb->iova[plane] + fb->offsets[plane];
+}
+
+bool msm_framebuffer_is_protected(struct drm_framebuffer *fb)
+{
+	return to_msm_framebuffer(fb)->protected_scanout;
 }
 
 struct drm_gem_object *msm_framebuffer_bo(struct drm_framebuffer *fb, int plane)
@@ -170,18 +202,20 @@ msm_framebuffer_init(struct drm_device *dev, const struct drm_format_info *info,
 
 	msm_fb->format = format;
 
-	if (n > ARRAY_SIZE(fb->obj)) {
+	if (!n || n > ARRAY_SIZE(fb->obj)) {
 		ret = -EINVAL;
 		goto fail;
 	}
 
+	msm_fb->protected_scanout = to_msm_bo(bos[0])->protected_scanout;
 	for (i = 0; i < n; i++) {
+		struct msm_gem_object *bo = to_msm_bo(bos[i]);
 		unsigned int width = mode_cmd->width / (i ? info->hsub : 1);
 		unsigned int height = mode_cmd->height / (i ? info->vsub : 1);
-		unsigned int min_size;
+		u64 min_size;
 
-		min_size = (height - 1) * mode_cmd->pitches[i]
-			 + width * info->cpp[i]
+		min_size = (u64)(height - 1) * mode_cmd->pitches[i]
+			 + (u64)width * info->cpp[i]
 			 + mode_cmd->offsets[i];
 
 		if (bos[i]->size < min_size) {
@@ -189,23 +223,31 @@ msm_framebuffer_init(struct drm_device *dev, const struct drm_format_info *info,
 			goto fail;
 		}
 
-		if (to_msm_bo(bos[i])->flags & MSM_BO_NO_SHARE) {
+		if (bo->flags & MSM_BO_NO_SHARE) {
 			ret = UERR(EINVAL, dev, "Cannot map _NO_SHARE to kms vm");
 			goto fail;
 		}
+
+		if (msm_fb->protected_scanout != bo->protected_scanout) {
+			ret = -EINVAL;
+			goto fail;
+		}
+
+		if (bo->protected_scanout)
+			msm_fb->iova[i] = sg_dma_address(bo->sgt->sgl);
 
 		msm_fb->base.obj[i] = bos[i];
 	}
 
 	drm_helper_mode_fill_fb_struct(dev, fb, info, mode_cmd);
 
+	refcount_set(&msm_fb->dirtyfb, 1);
+	mutex_init(&msm_fb->prepare_lock);
 	ret = drm_framebuffer_init(dev, fb, &msm_framebuffer_funcs);
 	if (ret) {
 		DRM_DEV_ERROR(dev->dev, "framebuffer init failed: %d\n", ret);
 		goto fail;
 	}
-
-	refcount_set(&msm_fb->dirtyfb, 1);
 
 	drm_dbg_state(dev, "create: FB ID: %d (%p)\n", fb->base.id, fb);
 

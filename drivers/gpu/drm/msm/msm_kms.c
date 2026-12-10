@@ -6,8 +6,11 @@
  */
 
 #include <linux/aperture.h>
+#include <linux/iommu.h>
 #include <linux/kthread.h>
 #include <linux/sched/mm.h>
+#include <linux/sizes.h>
+#include <linux/slab.h>
 #include <uapi/linux/sched/types.h>
 
 #include <drm/drm_drv.h>
@@ -24,7 +27,7 @@
 static const struct drm_mode_config_funcs mode_config_funcs = {
 	.fb_create = msm_framebuffer_create,
 	.atomic_check = msm_atomic_check,
-	.atomic_commit = drm_atomic_helper_commit,
+	.atomic_commit = msm_atomic_commit,
 };
 
 static const struct drm_mode_config_helper_funcs mode_config_helper_funcs = {
@@ -80,14 +83,14 @@ static int msm_irq_install(struct drm_device *dev, unsigned int irq)
 	if (ret)
 		return ret;
 
-	kms->irq_requested = true;
-
 	ret = msm_irq_postinstall(dev);
 	if (ret) {
 		free_irq(irq, dev);
 		return ret;
 	}
 
+	kms->irq_requested = true;
+	msm_mdss_enable_boot_irq(dev->dev);
 	return 0;
 }
 
@@ -95,10 +98,19 @@ static void msm_irq_uninstall(struct drm_device *dev)
 {
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
+	int ret;
 
-	kms->funcs->irq_uninstall(kms);
-	if (kms->irq_requested)
-		free_irq(kms->irq, dev);
+	if (!kms->irq_requested)
+		return;
+
+	ret = pm_runtime_resume_and_get(dev->dev);
+	if (!ret)
+		kms->funcs->irq_uninstall(kms);
+
+	free_irq(kms->irq, dev);
+	kms->irq_requested = false;
+	if (!ret)
+		pm_runtime_put_sync(dev->dev);
 }
 
 struct msm_vblank_work {
@@ -180,11 +192,14 @@ static int msm_kms_fault_handler(void *arg, unsigned long iova, int flags, void 
 struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_dev)
 {
 	struct drm_gpuvm *vm;
+	struct msm_gem_vm *msm_vm;
 	struct msm_mmu *mmu;
 	struct device *mdp_dev = dev->dev;
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 	struct device *iommu_dev;
+	struct iommu_resv_region *entry;
+	LIST_HEAD(resv_regions);
 
 	/*
 	 * IOMMUs can be a part of MDSS device tree binding, or the
@@ -211,7 +226,33 @@ struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_de
 		return vm;
 	}
 
-	msm_mmu_set_fault_handler(to_msm_vm(vm)->mmu, kms, msm_kms_fault_handler);
+	msm_vm = to_msm_vm(vm);
+	iommu_get_resv_regions(iommu_dev, &resv_regions);
+	mutex_lock(&msm_vm->mmu_lock);
+	list_for_each_entry(entry, &resv_regions, list) {
+		u64 start = max_t(u64, ALIGN_DOWN(entry->start, SZ_4K), 0x1000ULL);
+		u64 end = min_t(u64, ALIGN((u64)entry->start + entry->length, SZ_4K),
+				0x100000000ULL);
+		struct msm_gem_resv_node *resv;
+
+		if (end <= start)
+			continue;
+
+		resv = kzalloc(sizeof(*resv), GFP_KERNEL);
+		if (!resv)
+			continue;
+
+		resv->node.start = start;
+		resv->node.size = end - start;
+		if (drm_mm_reserve_node(&msm_vm->mm, &resv->node))
+			kfree(resv);
+		else
+			list_add_tail(&resv->list, &msm_vm->resv_nodes);
+	}
+	mutex_unlock(&msm_vm->mmu_lock);
+	iommu_put_resv_regions(iommu_dev, &resv_regions);
+
+	msm_mmu_set_fault_handler(msm_vm->mmu, kms, msm_kms_fault_handler);
 
 	return vm;
 }
@@ -235,26 +276,31 @@ void msm_drm_kms_uninit(struct device *dev)
 
 	BUG_ON(!kms);
 
+	for (i = 0; i < ARRAY_SIZE(kms->pending_timers); i++)
+		msm_atomic_destroy_pending_timer(&kms->pending_timers[i]);
+
 	/* We must cancel and cleanup any pending vblank enable/disable
 	 * work before msm_irq_uninstall() to avoid work re-enabling an
 	 * irq after uninstall has disabled it.
 	 */
 
-	flush_workqueue(kms->wq);
+	if (kms->wq)
+		flush_workqueue(kms->wq);
 
 	/* clean up event worker threads */
 	for (i = 0; i < MAX_CRTCS; i++) {
-		if (kms->event_thread[i].worker)
-			kthread_destroy_worker(kms->event_thread[i].worker);
+		if (!kms->event_thread[i].worker)
+			continue;
+
+		kthread_destroy_worker(kms->event_thread[i].worker);
+		kms->event_thread[i].worker = NULL;
 	}
 
 	drm_kms_helper_poll_fini(ddev);
 
 	msm_disp_snapshot_destroy(ddev);
 
-	pm_runtime_get_sync(dev);
 	msm_irq_uninstall(ddev);
-	pm_runtime_put_sync(dev);
 
 	if (kms && kms->funcs)
 		kms->funcs->destroy(kms);
@@ -323,7 +369,13 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 		goto err_msm_uninit;
 	}
 
-	pm_runtime_get_sync(dev);
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret) {
+		DRM_DEV_ERROR(dev, "failed to power on for IRQ setup: %d\n",
+			      ret);
+		goto err_msm_uninit;
+	}
+
 	ret = msm_irq_install(ddev, kms->irq);
 	pm_runtime_put_sync(dev);
 	if (ret < 0) {

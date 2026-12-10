@@ -34,6 +34,7 @@
 #include <drm/msm_drm.h>
 #include <drm/drm_gem.h>
 
+extern bool dumpstate;
 extern struct fault_attr fail_gem_alloc;
 extern struct fault_attr fail_gem_iova;
 
@@ -210,6 +211,8 @@ struct msm_pending_timer;
 int msm_atomic_init_pending_timer(struct msm_pending_timer *timer,
 		struct msm_kms *kms, int crtc_idx);
 void msm_atomic_destroy_pending_timer(struct msm_pending_timer *timer);
+int msm_atomic_commit(struct drm_device *dev, struct drm_atomic_commit *state,
+		      bool nonblock);
 void msm_atomic_commit_tail(struct drm_atomic_commit *state);
 int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state);
 struct drm_atomic_commit *msm_atomic_state_alloc(struct drm_device *dev);
@@ -256,6 +259,7 @@ void msm_gem_prime_unpin(struct drm_gem_object *obj);
 int msm_framebuffer_prepare(struct drm_framebuffer *fb, bool needs_dirtyfb);
 void msm_framebuffer_cleanup(struct drm_framebuffer *fb, bool needed_dirtyfb);
 uint32_t msm_framebuffer_iova(struct drm_framebuffer *fb, int plane);
+bool msm_framebuffer_is_protected(struct drm_framebuffer *fb);
 struct drm_gem_object *msm_framebuffer_bo(struct drm_framebuffer *fb, int plane);
 const struct msm_format *msm_framebuffer_format(struct drm_framebuffer *fb);
 struct drm_framebuffer *msm_framebuffer_create(struct drm_device *dev,
@@ -288,6 +292,13 @@ static inline void __init msm_hdmi_register(void) {}
 static inline void __exit msm_hdmi_unregister(void) {}
 #endif
 
+/* One logical command-mode display, including both links if bonded. */
+struct msm_dsi_cmd_sync {
+	/* Protects encoder activation and serializes link use. */
+	struct mutex lock;
+	int (*wait_for_idle)(struct msm_dsi_cmd_sync *sync);
+};
+
 struct msm_dsi;
 #ifdef CONFIG_DRM_MSM_DSI
 int dsi_dev_attach(struct platform_device *pdev);
@@ -296,6 +307,7 @@ void __init msm_dsi_register(void);
 void __exit msm_dsi_unregister(void);
 int msm_dsi_modeset_init(struct msm_dsi *msm_dsi, struct drm_device *dev,
 			 struct drm_encoder *encoder);
+void msm_dsi_set_cmd_sync(struct msm_dsi *msm_dsi, struct msm_dsi_cmd_sync *sync);
 void msm_dsi_snapshot(struct msm_disp_state *disp_state, struct msm_dsi *msm_dsi);
 bool msm_dsi_is_cmd_mode(struct msm_dsi *msm_dsi);
 bool msm_dsi_is_bonded_dsi(struct msm_dsi *msm_dsi);
@@ -316,6 +328,12 @@ static inline int msm_dsi_modeset_init(struct msm_dsi *msm_dsi,
 {
 	return -EINVAL;
 }
+
+static inline void msm_dsi_set_cmd_sync(struct msm_dsi *msm_dsi,
+					struct msm_dsi_cmd_sync *sync)
+{
+}
+
 static inline void msm_dsi_snapshot(struct msm_disp_state *disp_state, struct msm_dsi *msm_dsi)
 {
 }
@@ -418,9 +436,13 @@ static inline void msm_dpu_unregister(void) {}
 #ifdef CONFIG_DRM_MSM_MDSS
 void msm_mdss_register(void);
 void msm_mdss_unregister(void);
+void msm_mdss_enable_boot_irq(struct device *dev);
+void msm_mdss_release_boot_handoff(struct device *dev);
 #else
 static inline void msm_mdss_register(void) {}
 static inline void msm_mdss_unregister(void) {}
+static inline void msm_mdss_enable_boot_irq(struct device *dev) {}
+static inline void msm_mdss_release_boot_handoff(struct device *dev) {}
 #endif
 
 #ifdef CONFIG_DEBUG_FS
@@ -517,6 +539,13 @@ static inline unsigned long timeout_to_jiffies(const ktime_t *timeout)
 }
 
 /* Driver helpers */
+
+struct msm_context;
+int msm_ioctl_register_legacy_event(struct drm_device *dev, void *data, struct drm_file *file);
+int msm_ioctl_deregister_legacy_event(struct drm_device *dev, void *data, struct drm_file *file);
+void msm_legacy_events_close(struct msm_context *ctx);
+bool msm_legacy_event_send(struct drm_device *dev, const struct drm_mode_object *obj,
+			   u32 type, const void *payload, size_t payload_size);
 
 extern const struct component_master_ops msm_drm_ops;
 

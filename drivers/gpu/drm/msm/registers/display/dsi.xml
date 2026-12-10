@@ -206,6 +206,10 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 	</reg32>
 	<reg32 offset="0x00044" name="DMA_BASE"/>
 	<reg32 offset="0x00048" name="DMA_LEN"/>
+	<reg32 offset="0x0004c" name="DMA_FIFO_CTRL">
+		<bitfield name="READ_WATERMARK_DISABLE" pos="16" type="boolean"/>
+		<bitfield name="WRITE_WATERMARK_DISABLE" pos="20" type="boolean"/>
+	</reg32>
 	<reg32 offset="0x00054" name="CMD_MDP_STREAM0_CTRL">
 		<bitfield name="DATA_TYPE" low="0" high="5" type="uint"/>
 		<bitfield name="VIRTUAL_CHANNEL" low="8" high="9" type="uint"/>
@@ -224,7 +228,11 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 		<bitfield name="H_TOTAL" low="0" high="15" type="uint"/>
 		<bitfield name="V_TOTAL" low="16" high="31" type="uint"/>
 	</reg32>
-	<reg32 offset="0x00064" name="ACK_ERR_STATUS"/>
+	<reg32 offset="0x00064" name="ACK_ERR_STATUS">
+		<bitfield name="MULTI_ECC" pos="17" type="boolean"/>
+		<bitfield name="CRC" pos="20" type="boolean"/>
+		<bitfield name="INCOMPLETE" pos="23" type="boolean"/>
+	</reg32>
 	<array offset="0x00068" name="RDBK" length="4" stride="4">
 		<reg32 offset="0x0" name="DATA"/>
 	</array>
@@ -362,6 +370,7 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 		<bitfield name="COUNT" low="16" high="23" type="uint"/>
 		<bitfield name="CLR" pos="0" type="boolean"/>
 	</reg32>
+	<reg32 offset="0x001e8" name="TPG_DMA_FIFO_RESET"/>
 	<reg32 offset="0x001f0" name="VERSION">
 		<bitfield name="MAJOR" low="24" high="31" type="uint"/>
 	</reg32>
