@@ -1071,6 +1071,7 @@
 		pinctrl-0 = <&touch_irq_state>, <&touch_reset_state>;
 		pinctrl-names = "default";
 
+		samsung,proximity-sensor;
 		touchscreen-size-x = <1440>;
 		touchscreen-size-y = <3120>;
 	};
