@@ -629,13 +629,13 @@ static int claim_tcs_for_req(struct rsc_drv *drv, struct tcs_group *tcs,
  * rpmh_rsc_send_data() - Write / trigger active-only message.
  * @drv: The controller.
  * @msg: The data to be sent.
- * @timeout: Time to wait for a TCS in jiffies.
+ * @cache: Cache active votes for the wake state.
  *
  * NOTES:
  * - This is only used for "ACTIVE_ONLY" since the limitations of this
  *   function don't make sense for sleep/wake cases.
  * - To do the transfer, we will grab a whole TCS for ourselves. If none
- *   is available, wait for one until the supplied timeout expires.
+ *   is available, wait up to RPMH_TIMEOUT for one.
  * - This function will not wait for the commands to be finished, only for
  *   data to be programmed into the RPMh. See rpmh_tx_done() which will
  *   be called when the transfer is fully complete.
@@ -648,10 +648,11 @@ static int claim_tcs_for_req(struct rsc_drv *drv, struct tcs_group *tcs,
  * Return: 0 on success, or a negative error code.
  */
 int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg,
-		       long timeout)
+		       bool cache)
 {
 	struct tcs_group *tcs;
-	int tcs_id;
+	long time_left;
+	int ret, tcs_id;
 
 	might_sleep();
 
@@ -661,12 +662,18 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg,
 
 	spin_lock_irq(&drv->lock);
 
-	timeout = wait_event_lock_irq_timeout(drv->tcs_wait,
-					      (tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
-					      drv->lock, timeout);
-	if (!timeout) {
-		spin_unlock_irq(&drv->lock);
-		return -ETIMEDOUT;
+	time_left = wait_event_lock_irq_timeout(drv->tcs_wait,
+						(tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
+						drv->lock, RPMH_TIMEOUT);
+	if (!time_left) {
+		ret = -ETIMEDOUT;
+		goto unlock;
+	}
+
+	if (cache) {
+		ret = rpmh_cache_write(&drv->client, msg);
+		if (ret)
+			goto unlock;
 	}
 
 	/* Complete the ACK before publishing a new request on this TCS. */
@@ -699,6 +706,10 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg,
 	__tcs_set_trigger(drv, tcs_id, true);
 
 	return 0;
+
+unlock:
+	spin_unlock_irq(&drv->lock);
+	return ret;
 }
 
 void rpmh_rsc_cancel(struct rsc_drv *drv, const struct tcs_request *msg)

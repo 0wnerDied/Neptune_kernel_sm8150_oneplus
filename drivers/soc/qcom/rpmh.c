@@ -154,46 +154,36 @@ unlock:
 	return req;
 }
 
-/**
- * __rpmh_write: Cache and send the RPMH request
- *
- * @dev: The device making the request
- * @state: Active/Sleep request type
- * @rpm_msg: The data that needs to be sent (cmds).
- *
- * Cache the RPMH request and send if the state is ACTIVE_ONLY.
- * SLEEP/WAKE_ONLY requests are not sent to the controller at
- * this time. Use rpmh_flush() to send them to the controller.
- */
-static int __rpmh_write(const struct device *dev, enum rpmh_state state,
-			struct rpmh_request *rpm_msg)
+int rpmh_cache_write(struct rpmh_ctrlr *ctrlr, const struct tcs_request *msg)
 {
-	struct rpmh_ctrlr *ctrlr = get_rpmh_ctrlr(dev);
-	int ret = -EINVAL;
 	struct cache_req *req;
 	int i;
 
-	if (rpm_msg->msg.is_read)
-		goto send_data;
-
-	/* Cache the request in our store and link the payload */
-	for (i = 0; i < rpm_msg->msg.num_cmds; i++) {
-		req = cache_rpm_request(ctrlr, state, &rpm_msg->msg.cmds[i]);
+	for (i = 0; i < msg->num_cmds; i++) {
+		req = cache_rpm_request(ctrlr, msg->state, &msg->cmds[i]);
 		if (IS_ERR(req))
 			return PTR_ERR(req);
 	}
 
-send_data:
-	if (state == RPMH_ACTIVE_ONLY_STATE) {
-		ret = rpmh_rsc_send_data(ctrlr_to_drv(ctrlr), &rpm_msg->msg,
-					 MAX_SCHEDULE_TIMEOUT);
-	} else {
-		/* Clean up our call by spoofing tx_done */
-		ret = 0;
-		rpmh_tx_done(&rpm_msg->msg);
-	}
+	return 0;
+}
 
-	return ret;
+static int __rpmh_write(const struct device *dev, struct rpmh_request *rpm_msg)
+{
+	struct rpmh_ctrlr *ctrlr = get_rpmh_ctrlr(dev);
+	struct tcs_request *msg = &rpm_msg->msg;
+	int ret;
+
+	if (msg->state == RPMH_ACTIVE_ONLY_STATE)
+		return rpmh_rsc_send_data(ctrlr_to_drv(ctrlr), msg, !msg->is_read);
+
+	ret = rpmh_cache_write(ctrlr, msg);
+	if (ret)
+		return ret;
+
+	/* The controller sends sleep and wake votes from rpmh_flush(). */
+	rpmh_tx_done(msg);
+	return 0;
 }
 
 static int __fill_rpmh_msg(struct rpmh_request *req, enum rpmh_state state,
@@ -235,7 +225,7 @@ int rpmh_read(const struct device *dev, struct tcs_cmd *cmd)
 	if (ret)
 		return ret;
 
-	ret = __rpmh_write(dev, RPMH_ACTIVE_ONLY_STATE, &rpm_msg);
+	ret = __rpmh_write(dev, &rpm_msg);
 	if (ret)
 		return ret;
 
@@ -272,12 +262,12 @@ int rpmh_write_async(const struct device *dev, enum rpmh_state state,
 	rpm_msg->needs_free = true;
 
 	ret = __fill_rpmh_msg(rpm_msg, state, cmd, n, false);
-	if (ret) {
+	if (!ret)
+		ret = __rpmh_write(dev, rpm_msg);
+	if (ret)
 		kfree(rpm_msg);
-		return ret;
-	}
 
-	return __rpmh_write(dev, state, rpm_msg);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(rpmh_write_async);
 
@@ -302,7 +292,7 @@ int rpmh_write(const struct device *dev, enum rpmh_state state,
 	if (ret)
 		return ret;
 
-	ret = __rpmh_write(dev, state, &rpm_msg);
+	ret = __rpmh_write(dev, &rpm_msg);
 	if (ret)
 		return ret;
 
@@ -442,7 +432,7 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
 		init_completion(compl);
 		rpm_msgs[i].completion = compl;
 		ret = rpmh_rsc_send_data(ctrlr_to_drv(ctrlr), &rpm_msgs[i].msg,
-					 RPMH_TIMEOUT);
+					 false);
 		if (ret) {
 			pr_err("Error(%d) sending RPMH message addr=%#x\n",
 			       ret, rpm_msgs[i].msg.cmds[0].addr);
