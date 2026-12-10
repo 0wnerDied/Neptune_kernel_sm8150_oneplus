@@ -625,6 +625,9 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 		err = ufs_qcom_check_hibern8(hba);
 		if (err)
 			return err;
+		/* Reset can change the device reference clock gate. */
+		host->is_dev_ref_clk_enabled =
+			ufshcd_readl(hba, REG_UFS_CFG1) & host->dev_ref_clk_en_mask;
 		ufs_qcom_enable_hw_clk_gating(hba);
 		err = ufs_qcom_ice_enable(host);
 		if (err)
