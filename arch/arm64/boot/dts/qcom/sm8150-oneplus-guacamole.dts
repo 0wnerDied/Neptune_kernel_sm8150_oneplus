@@ -2029,36 +2029,37 @@
 &gpu_opp_table {
 	compatible = "qcom,sm8150-adreno-opp-table", "operating-points-v2";
 
+	/* KGSL votes for cpu-cfg independently of the GPU OPP. */
 	opp-675000000 {
-		opp-peak-kBps = <8363000>;
+		opp-peak-kBps = <8363000 0>;
 		qcom,bus-freq = <11>;
 		qcom,bus-min = <11>;
 		qcom,bus-max = <11>;
 	};
 
 	opp-585000000 {
-		opp-peak-kBps = <7211000>;
+		opp-peak-kBps = <7211000 0>;
 		qcom,bus-freq = <10>;
 		qcom,bus-min = <9>;
 		qcom,bus-max = <11>;
 	};
 
 	opp-499200000 {
-		opp-peak-kBps = <6215000>;
+		opp-peak-kBps = <6215000 0>;
 		qcom,bus-freq = <9>;
 		qcom,bus-min = <8>;
 		qcom,bus-max = <11>;
 	};
 
 	opp-427000000 {
-		opp-peak-kBps = <3067000>;
+		opp-peak-kBps = <3067000 0>;
 		qcom,bus-freq = <6>;
 		qcom,bus-min = <5>;
 		qcom,bus-max = <9>;
 	};
 
 	opp-345000000 {
-		opp-peak-kBps = <1799000>;
+		opp-peak-kBps = <1799000 0>;
 		opp-supported-hw = <0x1>;
 		qcom,bus-freq = <3>;
 		qcom,bus-min = <3>;
@@ -2068,7 +2069,7 @@
 	opp-345000000-1 {
 		opp-hz = /bits/ 64 <345000000>;
 		opp-level = <RPMH_REGULATOR_LEVEL_SVS>;
-		opp-peak-kBps = <2183000>;
+		opp-peak-kBps = <2183000 0>;
 		opp-supported-hw = <0x2>;
 		qcom,bus-freq = <4>;
 		qcom,bus-min = <3>;
@@ -2076,7 +2077,7 @@
 	};
 
 	opp-257000000 {
-		opp-peak-kBps = <1799000>;
+		opp-peak-kBps = <1799000 0>;
 		qcom,bus-freq = <3>;
 		qcom,bus-min = <2>;
 		qcom,bus-max = <4>;
