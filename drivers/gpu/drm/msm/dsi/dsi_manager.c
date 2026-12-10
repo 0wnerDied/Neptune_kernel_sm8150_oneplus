@@ -361,12 +361,11 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
 	DBG("id=%d", id);
 
 	/*
-	 * Do nothing with the host if it is slave-DSI in case of bonded DSI.
-	 * It is safe to call dsi_mgr_phy_disable() here because a single PHY
-	 * won't be diabled until both PHYs request disable.
+	 * Atomic disable can follow a failed pre-enable. Only the bridge
+	 * that still owns the PHY can touch the host, PLL and IRQ.
 	 */
-	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
-		goto disable_phy;
+	if (!msm_dsi->phy_enabled)
+		return;
 
 	ret = msm_dsi_host_disable(host);
 	if (ret)
@@ -396,7 +395,6 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
 								__func__, ret);
 	}
 
-disable_phy:
 	dsi_mgr_phy_disable(id);
 }
 
