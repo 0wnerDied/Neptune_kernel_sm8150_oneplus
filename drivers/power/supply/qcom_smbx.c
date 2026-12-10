@@ -21,6 +21,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/of.h>
+#include <linux/oneplus/boot_mode.h>
 #include <linux/power/bq27xxx_battery.h>
 #include <linux/power/oneplus_dash.h>
 #include <linux/power/qcom_smb5.h>
@@ -1885,10 +1886,25 @@ static bool smb5_charge_allowed_locked(struct smb_chip *chip)
 	       chip->charge_guard_state == SMB5_CHARGE_GUARD_IDLE;
 }
 
+static bool smb5_factory_input_suspended(struct smb_chip *chip)
+{
+	if (!IS_ENABLED(CONFIG_ONEPLUS_BOOT_MODE) || !chip->is_guacamole)
+		return false;
+
+	switch (get_boot_mode()) {
+	case MSM_BOOT_MODE__FACTORY:
+	case MSM_BOOT_MODE__RF:
+	case MSM_BOOT_MODE__WLAN:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static bool smb5_input_suspended_locked(struct smb_chip *chip)
 {
 	return chip->user_input_suspend || chip->usb_therm_hot ||
-	       chip->usb_therm_input_fault;
+	       chip->usb_therm_input_fault || smb5_factory_input_suspended(chip);
 }
 
 static int smb5_pd_suspend_input(struct smb_chip *chip, bool suspend)
@@ -4629,6 +4645,12 @@ static int smb_probe(struct platform_device *pdev)
 			/* IRQs and sysfs can queue work while probing. */
 			INIT_DELAYED_WORK(&chip->usb_therm_work, smb5_usb_therm_work);
 			disable_delayed_work(&chip->usb_therm_work);
+		}
+		if (smb5_factory_input_suspended(chip)) {
+			rc = smb5_pd_suspend_input(chip, true);
+			if (rc)
+				return dev_err_probe(chip->dev, rc,
+						     "Failed to suspend factory USB input\n");
 		}
 		rc = smb5_register_usb_supply(chip);
 		if (rc)
