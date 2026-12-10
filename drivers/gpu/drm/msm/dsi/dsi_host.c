@@ -25,6 +25,7 @@
 
 #include <drm/display/drm_dsc_helper.h>
 #include <drm/drm_of.h>
+#include <drm/msm_dpu.h>
 
 #include "dsi.h"
 #include "dsi.xml.h"
@@ -1798,7 +1799,7 @@ static void dsi_host_hold_boot_link(struct msm_dsi_host *msm_host)
 	if (ret)
 		goto put_runtime;
 
-	msm_host->boot_link_held = true;
+	WRITE_ONCE(msm_host->boot_link_held, true);
 	return;
 
 put_runtime:
@@ -1810,7 +1811,7 @@ static void dsi_host_release_boot_link(struct msm_dsi_host *msm_host)
 	if (!msm_host->boot_link_held)
 		return;
 
-	msm_host->boot_link_held = false;
+	WRITE_ONCE(msm_host->boot_link_held, false);
 	msm_host->cfg_hnd->ops->link_clk_disable(msm_host);
 	pm_runtime_put(&msm_host->pdev->dev);
 }
@@ -2043,6 +2044,13 @@ static const struct mipi_dsi_host_ops dsi_host_ops = {
 	.detach = dsi_host_detach,
 	.transfer = dsi_host_transfer,
 };
+
+bool msm_dsi_has_boot_link(struct mipi_dsi_host *host)
+{
+	return host->ops == &dsi_host_ops &&
+	       READ_ONCE(to_msm_dsi_host(host)->boot_link_held);
+}
+EXPORT_SYMBOL_GPL(msm_dsi_has_boot_link);
 
 /*
  * List of supported physical to logical lane mappings.

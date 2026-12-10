@@ -123,6 +123,7 @@ struct samsung_oneplus_dsc {
 	struct mipi_dsi_device *dsi;
 	struct drm_dsc_config dsc;
 	struct regulator_bulk_data *supplies;
+	unsigned int supply_votes;
 	struct gpio_desc *reset_gpio;
 	/* The active connector state supplies the mode during prepare. */
 	struct drm_connector *connector;
@@ -2917,24 +2918,89 @@ static int samsung_oneplus_dsc_start(struct samsung_oneplus_dsc *ctx)
 	return 0;
 }
 
+static void samsung_oneplus_dsc_release_supplies(struct samsung_oneplus_dsc *ctx)
+{
+	lockdep_assert_held(&ctx->io_lock);
+
+	for (int i = ARRAY_SIZE(samsung_oneplus_dsc_supplies) - 1; i >= 0; i--) {
+		int ret;
+
+		if (!(ctx->supply_votes & BIT(i)))
+			continue;
+
+		ret = regulator_disable(ctx->supplies[i].consumer);
+		if (ret) {
+			dev_warn(&ctx->dsi->dev, "failed to disable %s: %d\n",
+				 ctx->supplies[i].supply, ret);
+			return;
+		}
+		ctx->supply_votes &= ~BIT(i);
+	}
+}
+
+static void samsung_oneplus_dsc_drop_supply_votes(void *data)
+{
+	struct samsung_oneplus_dsc *ctx = data;
+
+	guard(mutex)(&ctx->io_lock);
+	samsung_oneplus_dsc_release_supplies(ctx);
+}
+
+static int samsung_oneplus_dsc_vote_supply(struct samsung_oneplus_dsc *ctx,
+					   unsigned int i, bool inherit)
+{
+	int ret;
+
+	lockdep_assert_held(&ctx->io_lock);
+	if (ctx->supply_votes & BIT(i))
+		return 0;
+
+	if (inherit) {
+		ret = regulator_enable_if_enabled(ctx->supplies[i].consumer);
+		if (ret <= 0)
+			return ret ?: -ENODATA;
+	} else {
+		ret = regulator_enable(ctx->supplies[i].consumer);
+		if (ret)
+			return ret;
+	}
+
+	ctx->supply_votes |= BIT(i);
+	return 0;
+}
+
+static void samsung_oneplus_dsc_adopt_boot_supplies(struct samsung_oneplus_dsc *ctx)
+{
+	guard(mutex)(&ctx->io_lock);
+
+	if (ctx->prepared || !msm_dsi_has_boot_link(ctx->dsi->host))
+		return;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(samsung_oneplus_dsc_supplies); i++) {
+		if (samsung_oneplus_dsc_vote_supply(ctx, i, true)) {
+			samsung_oneplus_dsc_release_supplies(ctx);
+			return;
+		}
+	}
+}
+
 static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
 {
 	struct device *dev = &ctx->dsi->dev;
 	int ret;
 
 	lockdep_assert_held(&ctx->io_lock);
-	ret = regulator_enable(ctx->supplies[0].consumer);
+	ret = samsung_oneplus_dsc_vote_supply(ctx, 0, false);
 	if (ret < 0) {
 		dev_err(dev, "Failed to enable vddio regulator: %d\n", ret);
 		return ret;
 	}
 	msleep(20);
 
-	ret = regulator_enable(ctx->supplies[1].consumer);
+	ret = samsung_oneplus_dsc_vote_supply(ctx, 1, false);
 	if (ret < 0) {
-		regulator_disable(ctx->supplies[0].consumer);
 		dev_err(dev, "Failed to enable avdd regulator: %d\n", ret);
-		return ret;
+		goto disable_supplies;
 	}
 	msleep(5);
 
@@ -3018,8 +3084,7 @@ static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
 
 disable_supplies:
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	regulator_bulk_disable(ARRAY_SIZE(samsung_oneplus_dsc_supplies),
-			       ctx->supplies);
+	samsung_oneplus_dsc_release_supplies(ctx);
 	return ret;
 }
 
@@ -3069,8 +3134,7 @@ static int samsung_oneplus_dsc_unprepare(struct drm_panel *panel)
 			dev_err(dev, "Failed to turn off panel: %d\n", ret);
 
 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-		regulator_bulk_disable(ARRAY_SIZE(samsung_oneplus_dsc_supplies),
-				       ctx->supplies);
+		samsung_oneplus_dsc_release_supplies(ctx);
 		ctx->hbm_state = SAMSUNG_ONEPLUS_HBM_OFF;
 		ctx->hbm_level = 0;
 		WRITE_ONCE(ctx->force_screenfp, false);
@@ -3565,6 +3629,10 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 	if (ret < 0)
 		return ret;
 
+	ret = devm_add_action_or_reset(dev, samsung_oneplus_dsc_drop_supply_votes, ctx);
+	if (ret)
+		return ret;
+
 	ret = devm_mipi_dsi_attach(dev, dsi);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "Failed to attach to DSI host\n");
@@ -3603,6 +3671,7 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return ret;
 
+	samsung_oneplus_dsc_adopt_boot_supplies(ctx);
 	WRITE_ONCE(ctx->esd_ready, true);
 	samsung_oneplus_queue_esd(ctx);
 	return 0;
