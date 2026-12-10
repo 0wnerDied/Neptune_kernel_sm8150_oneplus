@@ -62,6 +62,8 @@ void dpu_plane_flush(struct drm_plane *plane);
 
 void dpu_plane_set_error(struct drm_plane *plane, bool error);
 
+int dpu_plane_create_legacy_properties(struct dpu_kms *kms);
+
 struct drm_plane *dpu_plane_init(struct drm_device *dev,
 		uint32_t pipe, enum drm_plane_type type,
 		unsigned long possible_crtcs);

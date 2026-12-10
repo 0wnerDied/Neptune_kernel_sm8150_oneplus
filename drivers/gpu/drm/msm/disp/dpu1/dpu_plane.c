@@ -10,6 +10,7 @@
 #include <linux/debugfs.h>
 #include <linux/dma-buf.h>
 #include <linux/seq_buf.h>
+#include <linux/sync_file.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_uapi.h>
@@ -1816,14 +1817,64 @@ static bool dpu_plane_format_mod_supported(struct drm_plane *plane,
 	return false;
 }
 
+enum dpu_legacy_blend_op {
+	DPU_LEGACY_BLEND_UNDEFINED,
+	DPU_LEGACY_BLEND_OPAQUE,
+	DPU_LEGACY_BLEND_PREMULTIPLIED,
+	DPU_LEGACY_BLEND_COVERAGE,
+};
+
+#define DPU_LEGACY_ALPHA_SCALE (DRM_BLEND_ALPHA_OPAQUE / U8_MAX)
+
+int dpu_plane_create_legacy_properties(struct dpu_kms *kms)
+{
+	static const struct drm_prop_enum_list blend_ops[] = {
+		{ DPU_LEGACY_BLEND_UNDEFINED, "not_defined" },
+		{ DPU_LEGACY_BLEND_OPAQUE, "opaque" },
+		{ DPU_LEGACY_BLEND_PREMULTIPLIED, "premultiplied" },
+		{ DPU_LEGACY_BLEND_COVERAGE, "coverage" },
+	};
+	struct drm_device *dev = kms->dev;
+
+	kms->legacy_alpha = drm_property_create_range(dev, 0, "alpha", 0, U8_MAX);
+	kms->legacy_blend_op =
+		drm_property_create_enum(dev, 0, "blend_op", blend_ops,
+					 ARRAY_SIZE(blend_ops));
+	kms->legacy_input_fence =
+		drm_property_create_range(dev, DRM_MODE_PROP_ATOMIC,
+					  "input_fence", 0, INR_OPEN_MAX);
+	if (!kms->legacy_alpha || !kms->legacy_blend_op || !kms->legacy_input_fence)
+		return -ENOMEM;
+
+	return 0;
+}
+
 static int dpu_plane_atomic_set_property(struct drm_plane *plane,
 					 struct drm_plane_state *state,
 					 struct drm_property *property, u64 val)
 {
+	static const unsigned int blend_mode[] = {
+		[DPU_LEGACY_BLEND_UNDEFINED] = DRM_MODE_BLEND_PIXEL_NONE,
+		[DPU_LEGACY_BLEND_OPAQUE] = DRM_MODE_BLEND_PIXEL_NONE,
+		[DPU_LEGACY_BLEND_PREMULTIPLIED] = DRM_MODE_BLEND_PREMULTI,
+		[DPU_LEGACY_BLEND_COVERAGE] = DRM_MODE_BLEND_COVERAGE,
+	};
 	struct dpu_kms *kms = _dpu_plane_get_kms(plane);
 	struct dpu_plane_state *pstate = to_dpu_plane_state(state);
 
-	if (property == kms->fb_translation_mode && val <= 1)
+	if (property == kms->legacy_input_fence) {
+		if (state->fence)
+			return -EINVAL;
+
+		state->fence = sync_file_get_fence(val);
+		return state->fence ? 0 : -EINVAL;
+	}
+
+	if (property == kms->legacy_alpha)
+		state->alpha = val * DPU_LEGACY_ALPHA_SCALE;
+	else if (property == kms->legacy_blend_op)
+		state->pixel_blend_mode = blend_mode[val];
+	else if (property == kms->fb_translation_mode && val <= 1)
 		pstate->protected_scanout = val;
 	else if (property == kms->plane_cust && val <= DPU_PLANE_CUSTOM_AOD)
 		pstate->custom_role = val;
@@ -1837,10 +1888,21 @@ static int dpu_plane_atomic_get_property(struct drm_plane *plane,
 					 const struct drm_plane_state *state,
 					 struct drm_property *property, u64 *val)
 {
+	static const unsigned int blend_op[] = {
+		[DRM_MODE_BLEND_PIXEL_NONE] = DPU_LEGACY_BLEND_OPAQUE,
+		[DRM_MODE_BLEND_PREMULTI] = DPU_LEGACY_BLEND_PREMULTIPLIED,
+		[DRM_MODE_BLEND_COVERAGE] = DPU_LEGACY_BLEND_COVERAGE,
+	};
 	struct dpu_kms *kms = _dpu_plane_get_kms(plane);
 	const struct dpu_plane_state *pstate = to_dpu_plane_state(state);
 
-	if (property == kms->fb_translation_mode)
+	if (property == kms->legacy_alpha)
+		*val = state->alpha / DPU_LEGACY_ALPHA_SCALE;
+	else if (property == kms->legacy_blend_op)
+		*val = blend_op[state->pixel_blend_mode];
+	else if (property == kms->legacy_input_fence)
+		*val = 0;
+	else if (property == kms->fb_translation_mode)
 		*val = pstate->protected_scanout;
 	else if (property == kms->plane_cust)
 		*val = pstate->custom_role;
@@ -1954,7 +2016,14 @@ static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 	if (ret)
 		DPU_ERROR("failed to install zpos property, rc = %d\n", ret);
 
-	drm_plane_create_alpha_property(plane);
+	if (kms->legacy_alpha) {
+		drm_object_attach_property(&plane->base, kms->legacy_alpha, U8_MAX);
+		drm_object_attach_property(&plane->base, kms->legacy_blend_op,
+					   DPU_LEGACY_BLEND_PREMULTIPLIED);
+		drm_object_attach_property(&plane->base, kms->legacy_input_fence, 0);
+	} else {
+		drm_plane_create_alpha_property(plane);
+	}
 	drm_plane_create_blend_mode_property(plane,
 			BIT(DRM_MODE_BLEND_PIXEL_NONE) |
 			BIT(DRM_MODE_BLEND_PREMULTI) |

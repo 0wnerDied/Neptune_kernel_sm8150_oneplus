@@ -69,6 +69,9 @@ struct dpu_kms {
 	const struct qcom_ubwc_cfg_data *mdss;
 	struct drm_property *plane_cust;
 	struct drm_property *legacy_capabilities;
+	struct drm_property *legacy_alpha;
+	struct drm_property *legacy_blend_op;
+	struct drm_property *legacy_input_fence;
 	struct drm_property *fb_translation_mode;
 
 	struct mutex fingerprint_lock; /* Serialize operations on the attached panel. */
