@@ -573,9 +573,12 @@ static ssize_t gpuclk_show(struct device *dev,
 				    char *buf)
 {
 	struct kgsl_device *device = dev_get_drvdata(dev);
+	unsigned long freq = 0;
 
-	return scnprintf(buf, PAGE_SIZE, "%ld\n",
-		kgsl_pwrctrl_active_freq(&device->pwrctrl));
+	if (READ_ONCE(device->state) != KGSL_STATE_SLUMBER)
+		freq = kgsl_pwrctrl_active_freq(&device->pwrctrl);
+
+	return sysfs_emit(buf, "%lu\n", freq);
 }
 
 static ssize_t idle_timer_store(struct device *dev, struct device_attribute *attr,
