@@ -303,7 +303,7 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 			       cmds, commit_idx);
 	if (ret) {
 		pr_err("Error sending AMC RPMH requests (%d)\n", ret);
-		goto out;
+		goto unlock;
 	}
 
 	list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list)
@@ -329,13 +329,16 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 	tcs_list_gen(voter, QCOM_ICC_BUCKET_SLEEP, sleep_cmds, commit_idx);
 
 	ret = rpmh_write_sleep_wake_batch(voter->dev, sleep_cmds, cmds, commit_idx);
-	if (ret)
+	if (ret) {
 		pr_err("Error caching WAKE/SLEEP RPMH requests (%d)\n", ret);
+		goto unlock;
+	}
 
 out:
 	list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list)
 		list_del_init(&bcm->list);
 
+unlock:
 	mutex_unlock(&voter->lock);
 	return ret;
 }
