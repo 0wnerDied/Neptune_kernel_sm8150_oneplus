@@ -5,6 +5,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
@@ -193,6 +194,7 @@ struct msm_dsi_host {
 	u32 dma_cmd_ctrl_restore;
 
 	bool registered;
+	bool boot_link_held;
 	bool power_on;
 	bool enabled;
 	int irq;
@@ -1775,6 +1777,44 @@ static irqreturn_t dsi_host_irq(int irq, void *ptr)
 	return IRQ_HANDLED;
 }
 
+static void dsi_host_hold_boot_link(struct msm_dsi_host *msm_host)
+{
+	struct device *dev = &msm_host->pdev->dev;
+	int ret;
+
+	if (msm_host->id || !of_machine_is_compatible("oneplus,guacamole"))
+		return;
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret)
+		return;
+
+	if (!__clk_is_enabled(msm_host->byte_clk) ||
+	    !__clk_is_enabled(msm_host->pixel_clk) ||
+	    !(dsi_read(msm_host, REG_DSI_CTRL) & DSI_CTRL_ENABLE))
+		goto put_runtime;
+
+	ret = msm_host->cfg_hnd->ops->link_clk_enable(msm_host);
+	if (ret)
+		goto put_runtime;
+
+	msm_host->boot_link_held = true;
+	return;
+
+put_runtime:
+	pm_runtime_put(dev);
+}
+
+static void dsi_host_release_boot_link(struct msm_dsi_host *msm_host)
+{
+	if (!msm_host->boot_link_held)
+		return;
+
+	msm_host->boot_link_held = false;
+	msm_host->cfg_hnd->ops->link_clk_disable(msm_host);
+	pm_runtime_put(&msm_host->pdev->dev);
+}
+
 static int dsi_host_attach(struct mipi_dsi_host *host,
 					struct mipi_dsi_device *dsi)
 {
@@ -1816,9 +1856,14 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 		}
 	}
 
+	if (of_device_is_compatible(dsi->dev.of_node, "samsung,oneplus-dsc"))
+		dsi_host_hold_boot_link(msm_host);
+
 	ret = dsi_dev_attach(msm_host->pdev);
-	if (ret)
+	if (ret) {
+		dsi_host_release_boot_link(msm_host);
 		return ret;
+	}
 
 	DBG("id=%d", msm_host->id);
 
@@ -1831,6 +1876,7 @@ static int dsi_host_detach(struct mipi_dsi_host *host,
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
 	dsi_dev_detach(msm_host->pdev);
+	dsi_host_release_boot_link(msm_host);
 
 	DBG("id=%d", msm_host->id);
 
@@ -2327,6 +2373,7 @@ void msm_dsi_host_destroy(struct mipi_dsi_host *host)
 		msm_host->workqueue = NULL;
 	}
 
+	dsi_host_release_boot_link(msm_host);
 	mutex_destroy(&msm_host->cmd_mutex);
 	mutex_destroy(&msm_host->dev_mutex);
 
@@ -2637,6 +2684,9 @@ int msm_dsi_host_reset_phy(struct mipi_dsi_host *host)
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret)
 		return ret;
+
+	/* Drop the boot clock references before reprogramming the PHY. */
+	dsi_host_release_boot_link(msm_host);
 
 	DBG("");
 	dsi_write(msm_host, REG_DSI_PHY_RESET, DSI_PHY_RESET_RESET);
