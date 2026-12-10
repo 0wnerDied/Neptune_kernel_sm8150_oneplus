@@ -13,6 +13,7 @@
 #include <linux/ktime.h>
 #include <linux/bits.h>
 #include <linux/math64.h>
+#include <linux/of.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_blend.h>
@@ -700,6 +701,12 @@ static void dpu_crtc_frame_event_work(struct kthread_work *work)
 
 	DRM_DEBUG_ATOMIC("crtc%d event:%u ts:%lld\n", crtc->base.id, fevent->event,
 			ktime_to_ns(fevent->ts));
+
+	if (fevent->event & DPU_ENCODER_FRAME_EVENT_DONE &&
+	    !(fevent->event & (DPU_ENCODER_FRAME_EVENT_ERROR |
+			      DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)) &&
+	    of_machine_is_compatible("oneplus,guacamole"))
+		msm_mdss_release_boot_handoff(crtc->dev->dev);
 
 	if (fevent->event & (DPU_ENCODER_FRAME_EVENT_DONE
 				| DPU_ENCODER_FRAME_EVENT_ERROR

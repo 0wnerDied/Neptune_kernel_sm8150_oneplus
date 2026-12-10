@@ -14,10 +14,12 @@
 #include <linux/irqdesc.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
-
 #include <linux/soc/qcom/ubwc.h>
+
+#include <dt-bindings/power/qcom,rpmhpd.h>
 
 #include "msm_kms.h"
 
@@ -243,6 +245,15 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 
 	if (msm_mdss->enabled)
 		return 0;
+
+	if (atomic_read(&msm_mdss->boot_handoff_rpm) &&
+	    of_machine_is_compatible("oneplus,guacamole")) {
+		/* The MDSS reference outlives the DPU's initial 460 MHz vote. */
+		ret = dev_pm_genpd_set_performance_state(msm_mdss->dev,
+							RPMH_REGULATOR_LEVEL_NOM);
+		if (ret)
+			return ret;
+	}
 
 	/*
 	 * Several components have AXI clocks that can only be turned on if
@@ -515,12 +526,13 @@ static int mdss_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, mdss);
 
+	atomic_set(&mdss->boot_handoff_rpm, 1);
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret) {
+		atomic_set(&mdss->boot_handoff_rpm, 0);
 		dev_err_probe(dev, ret, "failed to power up MDSS\n");
 		goto err_destroy;
 	}
-	atomic_set(&mdss->boot_handoff_rpm, 1);
 
 	/*
 	 * MDP5/DPU based devices don't have a flat hierarchy. There is a top
@@ -631,8 +643,20 @@ void msm_mdss_release_boot_handoff(struct device *dev)
 		return;
 
 	mdss = dev_get_drvdata(dev);
-	if (mdss && atomic_xchg(&mdss->boot_handoff_rpm, 0))
-		pm_runtime_put(dev);
+	if (!mdss || !atomic_xchg(&mdss->boot_handoff_rpm, 0))
+		return;
+
+	if (of_machine_is_compatible("oneplus,guacamole")) {
+		int ret = dev_pm_genpd_set_performance_state(dev, 0);
+
+		if (ret) {
+			atomic_set(&mdss->boot_handoff_rpm, 1);
+			dev_warn_ratelimited(dev, "failed to release the boot performance vote: %d\n",
+					     ret);
+			return;
+		}
+	}
+	pm_runtime_put(dev);
 }
 
 void __init msm_mdss_register(void)
