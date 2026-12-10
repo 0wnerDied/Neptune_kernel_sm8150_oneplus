@@ -162,6 +162,7 @@ struct pmic_typec_port_irq_data {
 	int				virq;
 	int				irq;
 	struct pmic_typec_port		*pmic_typec_port;
+	bool				wake_armed;
 };
 
 struct pmic_typec_port {
@@ -694,10 +695,66 @@ done:
 	return ret;
 }
 
+static int qcom_pmic_typec_port_disarm_wake(struct pmic_typec_port *port)
+{
+	int i, ret, first_error = 0;
+
+	for (i = 0; i < port->nr_irqs; i++) {
+		struct pmic_typec_port_irq_data *irq = &port->irq_data[i];
+
+		if (!irq->wake_armed)
+			continue;
+
+		ret = disable_irq_wake(irq->irq);
+		if (ret) {
+			if (!first_error)
+				first_error = ret;
+		} else {
+			irq->wake_armed = false;
+		}
+	}
+
+	return first_error;
+}
+
+int qcom_pmic_typec_port_set_wake(struct pmic_typec *tcpm, bool enable)
+{
+	struct pmic_typec_port *port = tcpm->pmic_typec_port;
+	int i, ret;
+
+	if (!enable)
+		return qcom_pmic_typec_port_disarm_wake(port);
+
+	for (i = 0; i < port->nr_irqs; i++) {
+		struct pmic_typec_port_irq_data *irq = &port->irq_data[i];
+
+		if (irq->virq != PMIC_TYPEC_CC_STATE_IRQ &&
+		    irq->virq != PMIC_TYPEC_ATTACH_DETACH_IRQ)
+			continue;
+		if (irq->wake_armed)
+			continue;
+
+		ret = enable_irq_wake(irq->irq);
+		if (ret) {
+			if (qcom_pmic_typec_port_disarm_wake(port))
+				dev_warn(port->dev, "failed to roll back Type-C wake IRQs\n");
+
+			return ret;
+		}
+
+		irq->wake_armed = true;
+	}
+
+	return 0;
+}
+
 static void qcom_pmic_typec_port_stop(struct pmic_typec *tcpm)
 {
 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
 	int i;
+
+	if (qcom_pmic_typec_port_set_wake(tcpm, false))
+		dev_warn(tcpm->dev, "failed to disarm Type-C wake IRQs\n");
 
 	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
 		disable_irq(pmic_typec_port->irq_data[i].irq);
