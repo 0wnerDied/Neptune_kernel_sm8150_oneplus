@@ -3793,7 +3793,7 @@ static void smb5_usb_therm_work(struct work_struct *work)
 				   &chip->usb_therm_work, delay);
 }
 
-static void smb5_disable_usb_therm(void *data)
+static void smb5_disable_delayed_work(void *data)
 {
 	struct delayed_work *work = data;
 
@@ -4343,11 +4343,6 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 	if (ret)
 		return ret;
 
-	ret = devm_delayed_work_autocancel(chip->dev, &chip->pd_icl.pps_work,
-					   smb5_pps_work);
-	if (ret)
-		return ret;
-
 	ret = smb_init_irq(chip, &chip->cable_irq, "usb-plugin", smb_handle_supply_change);
 	if (ret)
 		return ret;
@@ -4370,15 +4365,6 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 	ret = devm_pm_set_wake_irq(chip->dev, chip->cable_irq);
 	if (ret)
 		return ret;
-
-	if (pd_supply && chip->is_guacamole) {
-		ret = devm_tcpm_register_sink_contract_ops(chip->dev, pd_supply,
-							   &smb5_pd_contract_ops,
-							   chip);
-		if (ret)
-			return dev_err_probe(chip->dev, ret,
-					     "Failed to attach the USB PD input controller\n");
-	}
 
 	return smb5_register_boot_provider(chip);
 }
@@ -4454,10 +4440,25 @@ static int smb_probe(struct platform_device *pdev)
 		rc = smb5_register_battery_supply(chip);
 		if (rc)
 			return rc;
+		if (chip->pd_supply && chip->is_guacamole) {
+			INIT_DELAYED_WORK(&chip->pd_icl.pps_work, smb5_pps_work);
+			rc = devm_tcpm_register_sink_contract_ops(chip->dev,
+								  chip->pd_supply,
+								  &smb5_pd_contract_ops,
+								  chip);
+			if (rc)
+				return dev_err_probe(chip->dev, rc,
+						     "Failed to attach the USB PD input controller\n");
+			rc = devm_add_action_or_reset(chip->dev,
+						      smb5_disable_delayed_work,
+						      &chip->pd_icl.pps_work);
+			if (rc)
+				return rc;
+		}
 		scoped_guard(mutex, &chip->dash_icl.lock)
 			smb5_update_charge_limits_locked(chip);
 		if (chip->is_guacamole) {
-			rc = devm_add_action(chip->dev, smb5_disable_usb_therm,
+			rc = devm_add_action(chip->dev, smb5_disable_delayed_work,
 					     &chip->usb_therm_work);
 			if (rc)
 				return rc;
