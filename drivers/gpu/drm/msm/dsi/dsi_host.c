@@ -218,13 +218,12 @@ dsi_get_config(struct msm_dsi_host *msm_host)
 	u32 major = 0, minor = 0;
 
 	ahb_clk = msm_clk_get(msm_host->pdev, "iface");
-	if (IS_ERR(ahb_clk)) {
-		dev_err_probe(dev, PTR_ERR(ahb_clk), "%s: cannot get interface clock\n",
-			      __func__);
-		goto exit;
-	}
+	if (IS_ERR(ahb_clk))
+		return ERR_CAST(ahb_clk);
 
-	pm_runtime_get_sync(dev);
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret)
+		return ERR_PTR(ret);
 
 	ret = clk_prepare_enable(ahb_clk);
 	if (ret) {
@@ -239,6 +238,8 @@ dsi_get_config(struct msm_dsi_host *msm_host)
 	}
 
 	cfg_hnd = msm_dsi_cfg_get(major, minor);
+	if (!cfg_hnd)
+		ret = -EINVAL;
 
 	DBG("%s: Version %x:%x\n", __func__, major, minor);
 
@@ -246,8 +247,7 @@ disable_clks:
 	clk_disable_unprepare(ahb_clk);
 runtime_put:
 	pm_runtime_put_sync(dev);
-exit:
-	return cfg_hnd;
+	return ret ? ERR_PTR(ret) : cfg_hnd;
 }
 
 static inline struct msm_dsi_host *to_msm_dsi_host(struct mipi_dsi_host *host)
@@ -2224,6 +2224,7 @@ int msm_dsi_host_init(struct msm_dsi *msm_dsi)
 {
 	struct msm_dsi_host *msm_host = NULL;
 	struct platform_device *pdev = msm_dsi->pdev;
+	const struct msm_dsi_cfg_handler *cfg_hnd;
 	const struct msm_dsi_config *cfg;
 	int ret;
 
@@ -2246,11 +2247,12 @@ int msm_dsi_host_init(struct msm_dsi *msm_dsi)
 
 	pm_runtime_enable(&pdev->dev);
 
-	msm_host->cfg_hnd = dsi_get_config(msm_host);
-	if (!msm_host->cfg_hnd)
-		return dev_err_probe(&pdev->dev, -EINVAL,
+	cfg_hnd = dsi_get_config(msm_host);
+	if (IS_ERR(cfg_hnd))
+		return dev_err_probe(&pdev->dev, PTR_ERR(cfg_hnd),
 				     "%s: get config failed\n", __func__);
-	cfg = msm_host->cfg_hnd->cfg;
+	msm_host->cfg_hnd = cfg_hnd;
+	cfg = cfg_hnd->cfg;
 
 	msm_host->id = dsi_host_get_id(msm_host);
 	if (msm_host->id < 0)
@@ -2385,6 +2387,8 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+	struct device *dev = &msm_host->pdev->dev;
+	int ret;
 
 	/* TODO: make sure dsi_cmd_mdp is idle.
 	 * Since DSI6G v1.2.0, we can set DSI_TRIG_CTRL.BLOCK_DMA_WITHIN_FRAME
@@ -2396,10 +2400,19 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 	 * mdss interrupt is generated in mdp core clock domain
 	 * mdp clock need to be enabled to receive dsi interrupt
 	 */
-	pm_runtime_get_sync(&msm_host->pdev->dev);
-	if (!msm_host->power_on)
-		cfg_hnd->ops->link_clk_set_rate(msm_host);
-	cfg_hnd->ops->link_clk_enable(msm_host);
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret)
+		return ret;
+
+	if (!msm_host->power_on) {
+		ret = cfg_hnd->ops->link_clk_set_rate(msm_host);
+		if (ret)
+			goto put_runtime;
+	}
+
+	ret = cfg_hnd->ops->link_clk_enable(msm_host);
+	if (ret)
+		goto put_runtime;
 
 	/* TODO: vote for bus bandwidth */
 
@@ -2414,6 +2427,10 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 1);
 
 	return 0;
+
+put_runtime:
+	pm_runtime_put(dev);
+	return ret;
 }
 
 void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
@@ -2611,9 +2628,15 @@ void msm_dsi_host_set_phy_mode(struct mipi_dsi_host *host,
 	msm_host->cphy_mode = src_phy->cphy_mode;
 }
 
-void msm_dsi_host_reset_phy(struct mipi_dsi_host *host)
+int msm_dsi_host_reset_phy(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	struct device *dev = &msm_host->pdev->dev;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret)
+		return ret;
 
 	DBG("");
 	dsi_write(msm_host, REG_DSI_PHY_RESET, DSI_PHY_RESET_RESET);
@@ -2622,6 +2645,9 @@ void msm_dsi_host_reset_phy(struct mipi_dsi_host *host)
 	usleep_range(1000, 1100);
 	dsi_write(msm_host, REG_DSI_PHY_RESET, 0);
 	usleep_range(100, 120);
+
+	pm_runtime_put(dev);
+	return 0;
 }
 
 int msm_dsi_host_get_phy_clk_req(struct mipi_dsi_host *host,
@@ -2730,8 +2756,6 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 
 	msm_host->byte_intf_clk_div_2 = phy_shared_timings->byte_intf_clk_div_2;
 
-	msm_dsi_sfpb_config(msm_host, true);
-
 	ret = regulator_bulk_enable(msm_host->cfg_hnd->cfg->num_regulators,
 				    msm_host->supplies);
 	if (ret) {
@@ -2740,14 +2764,18 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 		goto unlock_ret;
 	}
 
-	pm_runtime_get_sync(&msm_host->pdev->dev);
+	ret = pm_runtime_resume_and_get(&msm_host->pdev->dev);
+	if (ret)
+		goto fail_disable_reg;
+
+	msm_dsi_sfpb_config(msm_host, true);
 	ret = cfg_hnd->ops->link_clk_set_rate(msm_host);
 	if (!ret)
 		ret = cfg_hnd->ops->link_clk_enable(msm_host);
 	if (ret) {
 		pr_err("%s: failed to enable link clocks. ret=%d\n",
 		       __func__, ret);
-		goto fail_disable_reg;
+		goto fail_put_runtime;
 	}
 
 	ret = pinctrl_pm_select_default_state(&msm_host->pdev->dev);
@@ -2768,6 +2796,8 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 
 fail_disable_clk:
 	cfg_hnd->ops->link_clk_disable(msm_host);
+fail_put_runtime:
+	msm_dsi_sfpb_config(msm_host, false);
 	pm_runtime_put(&msm_host->pdev->dev);
 fail_disable_reg:
 	regulator_bulk_disable(msm_host->cfg_hnd->cfg->num_regulators,
@@ -2868,7 +2898,8 @@ void msm_dsi_host_snapshot(struct msm_disp_state *disp_state, struct mipi_dsi_ho
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
-	pm_runtime_get_sync(&msm_host->pdev->dev);
+	if (pm_runtime_resume_and_get(&msm_host->pdev->dev))
+		return;
 
 	msm_disp_snapshot_add_block(disp_state, msm_host->ctrl_size,
 			msm_host->ctrl_base, "dsi%d_ctrl", msm_host->id);

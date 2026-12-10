@@ -195,7 +195,7 @@ static const struct of_device_id dt_match[] = {
 
 	/* Deprecated, don't use */
 	{ .compatible = "qcom,dsi-ctrl-6g-qcm2290" },
-	{}
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, dt_match);
 
