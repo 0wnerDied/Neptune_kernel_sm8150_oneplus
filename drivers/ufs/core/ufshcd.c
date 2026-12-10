@@ -8337,8 +8337,8 @@ static int ufshcd_host_reset_and_restore(struct ufs_hba *hba)
 	ufshcd_complete_requests(hba, true);
 	hba->silence_err_logs = false;
 
-	/* scale up clocks to max frequency before full reinitialization */
-	if (ufshcd_is_clkscaling_supported(hba))
+	/* Before devfreq registration the clocks already run at maximum. */
+	if (ufshcd_is_clkscaling_supported(hba) && hba->devfreq)
 		ufshcd_scale_clks(hba, ULONG_MAX, true);
 
 	err = ufshcd_hba_enable(hba);
@@ -8348,7 +8348,8 @@ static int ufshcd_host_reset_and_restore(struct ufs_hba *hba)
 		ktime_t probe_start = ktime_get();
 
 		err = ufshcd_device_init(hba, /*init_dev_params=*/false);
-		if (!err)
+		/* Initial probe configures device features during the scan. */
+		if (!err && hba->ufs_device_wlun)
 			err = ufshcd_probe_hba(hba, false);
 		ufshcd_process_probe_result(hba, probe_start, err);
 	}
@@ -11549,6 +11550,8 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	/* Hold auto suspend until async scan completes */
 	pm_runtime_get_sync(dev);
 
+	down(&hba->host_sem);
+
 	/*
 	 * We are assuming that device wasn't put in sleep/power-down
 	 * state exclusively during the boot stage before kernel.
@@ -11593,9 +11596,13 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 		goto initialized;
 
 	err = ufshcd_post_device_init(hba);
+	/* The error handler needs a device W-LUN to recover a broken link. */
+	if (err && ufshcd_is_link_broken(hba))
+		err = ufshcd_reset_and_restore(hba);
 
 initialized:
 	ufshcd_process_probe_result(hba, probe_start, err);
+	up(&hba->host_sem);
 	if (err)
 		goto out_remove_host;
 
