@@ -82,6 +82,10 @@
 
 #define UA_PER_MA			1000
 
+#define QCOM_FLASH_TORCH_MAX_BRIGHTNESS	500
+#define QCOM_FLASH_COMPANION_TORCHES	3
+#define QCOM_FLASH_COMPANION_SWITCHES	4
+
 /* thermal threshold constants */
 #define OTST_3CH_MIN_VAL		3
 #define OTST1_4CH_V0P1_MIN_VAL		3
@@ -195,16 +199,20 @@ static const struct reg_field mvflash_4ch_regs[REG_MAX_COUNT] = {
 	[REG_TORCH_CLAMP]	= REG_FIELD(0xed, 0, 6),
 };
 
+struct qcom_flash_led;
+
 struct qcom_flash_data {
 	struct regmap		*regmap;
 	struct v4l2_flash	**v4l2_flash;
 	struct power_supply	*battery;
 	const struct qcom_flash_pair *pair;
+	struct qcom_flash_led	*leds[4];
 	struct regmap_field     *r_fields[REG_MAX_COUNT];
 	struct mutex		lock;
 	enum hw_type		hw_type;
 	u32			total_ua;
 	u32			therm_thrsh_reg;
+	u32			torch_brightness[QCOM_FLASH_COMPANION_TORCHES];
 	u8			therm_thrsh[3];
 	u8			leds_count;
 	u8			max_channels;
@@ -212,6 +220,18 @@ struct qcom_flash_data {
 	u8			assigned_channels;
 	u8			revision;
 	u8			torch_clamp;
+	bool			torch_switch_enabled;
+};
+
+struct qcom_flash_torch_cdev {
+	struct led_classdev	cdev;
+	struct qcom_flash_data	*flash_data;
+	u8			index;
+};
+
+struct qcom_flash_switch_cdev {
+	struct led_classdev	cdev;
+	struct qcom_flash_data	*flash_data;
 };
 
 struct qcom_flash_led {
@@ -715,6 +735,7 @@ int qcom_flash_pair_acquire(const struct qcom_flash_pair *pair)
 		return -EBUSY;
 
 	flash_data->pair = pair;
+	flash_data->torch_switch_enabled = false;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(qcom_flash_pair_acquire);
@@ -1101,6 +1122,194 @@ static int pm8150l_flash_init(struct regmap *regmap, u32 base)
 	return 0;
 }
 
+static u32 qcom_flash_torch_brightness_to_ua(const struct qcom_flash_led *led,
+					     unsigned int brightness)
+{
+	if (!brightness)
+		return 0;
+
+	brightness = min_t(unsigned int, brightness, QCOM_FLASH_TORCH_MAX_BRIGHTNESS);
+	return div_u64((u64)brightness * led->max_torch_current_ma * UA_PER_MA,
+		       QCOM_FLASH_TORCH_MAX_BRIGHTNESS);
+}
+
+static int qcom_flash_disable_all_locked(struct qcom_flash_data *flash_data)
+{
+	unsigned int i, count = min_t(unsigned int, flash_data->leds_count,
+				      QCOM_FLASH_COMPANION_TORCHES);
+	int rc = 0;
+
+	lockdep_assert_held(&flash_data->lock);
+	for (i = 0; i < count; i++) {
+		int err;
+
+		if (!flash_data->leds[i])
+			continue;
+		err = qcom_flash_disable(flash_data->leds[i]);
+		if (!rc)
+			rc = err;
+	}
+
+	return rc;
+}
+
+static int qcom_flash_torch_brightness_set(struct led_classdev *led_cdev,
+					   enum led_brightness brightness)
+{
+	struct qcom_flash_torch_cdev *torch = container_of(led_cdev,
+							   struct qcom_flash_torch_cdev,
+							   cdev);
+	struct qcom_flash_data *flash_data = torch->flash_data;
+	struct qcom_flash_led *led;
+	u32 current_ua;
+
+	guard(mutex)(&flash_data->lock);
+	flash_data->torch_brightness[torch->index] = brightness;
+	if (torch->index >= flash_data->leds_count)
+		return 0;
+
+	led = flash_data->leds[torch->index];
+	if (!led)
+		return 0;
+
+	if (!brightness) {
+		if (!flash_data->pair && led->enabled)
+			return qcom_flash_disable(led);
+		return 0;
+	}
+
+	if (!flash_data->torch_switch_enabled)
+		return 0;
+	if (flash_data->pair)
+		return -EBUSY;
+
+	current_ua = qcom_flash_torch_brightness_to_ua(led, brightness);
+	return qcom_flash_set_output_locked(led, TORCH_MODE, SW_STROBE, current_ua, 0);
+}
+
+static int qcom_flash_switch_brightness_set(struct led_classdev *led_cdev,
+					    enum led_brightness brightness)
+{
+	struct qcom_flash_switch_cdev *sw = container_of(led_cdev,
+							 struct qcom_flash_switch_cdev,
+							 cdev);
+	struct qcom_flash_data *flash_data = sw->flash_data;
+	u32 currents[QCOM_FLASH_COMPANION_TORCHES] = { 0 };
+	bool any_cached = false;
+	unsigned int i, count;
+	int rc;
+
+	guard(mutex)(&flash_data->lock);
+	count = min_t(unsigned int, flash_data->leds_count,
+		      QCOM_FLASH_COMPANION_TORCHES);
+
+	if (!brightness) {
+		flash_data->torch_switch_enabled = false;
+		if (flash_data->pair)
+			return 0;
+		return qcom_flash_disable_all_locked(flash_data);
+	}
+
+	if (flash_data->pair)
+		return -EBUSY;
+
+	for (i = 0; i < count; i++) {
+		if (!flash_data->leds[i])
+			continue;
+		currents[i] = qcom_flash_torch_brightness_to_ua(flash_data->leds[i],
+								flash_data->torch_brightness[i]);
+		if (currents[i])
+			any_cached = true;
+	}
+
+	if (!any_cached) {
+		for (i = 0; i < count; i++) {
+			if (!flash_data->leds[i])
+				continue;
+			currents[i] = min_t(u32, TORCH_CURRENT_DEFAULT_UA,
+					    flash_data->leds[i]->max_torch_current_ma * UA_PER_MA);
+		}
+	}
+
+	rc = qcom_flash_disable_all_locked(flash_data);
+	if (rc) {
+		flash_data->torch_switch_enabled = false;
+		return rc;
+	}
+
+	for (i = 0; i < count; i++) {
+		if (!flash_data->leds[i] || !currents[i])
+			continue;
+		rc = qcom_flash_set_output_locked(flash_data->leds[i], TORCH_MODE,
+						  SW_STROBE, currents[i], 0);
+		if (rc) {
+			qcom_flash_disable_all_locked(flash_data);
+			flash_data->torch_switch_enabled = false;
+			return rc;
+		}
+	}
+
+	flash_data->torch_switch_enabled = true;
+	return 0;
+}
+
+static const char *const qcom_flash_torch_names[QCOM_FLASH_COMPANION_TORCHES] = {
+	"led:torch_0",
+	"led:torch_1",
+	"led:torch_2",
+};
+
+static const char *const qcom_flash_switch_names[QCOM_FLASH_COMPANION_SWITCHES] = {
+	"led:switch_0",
+	"led:switch_1",
+	"led:switch_2",
+	"led:switch_3",
+};
+
+static int qcom_flash_register_companion_leds(struct device *dev,
+					      struct qcom_flash_data *flash_data)
+{
+	struct qcom_flash_torch_cdev *torches;
+	struct qcom_flash_switch_cdev *switches;
+	unsigned int i;
+	int rc;
+
+	torches = devm_kcalloc(dev, QCOM_FLASH_COMPANION_TORCHES,
+			       sizeof(*torches), GFP_KERNEL);
+	if (!torches)
+		return -ENOMEM;
+
+	switches = devm_kcalloc(dev, QCOM_FLASH_COMPANION_SWITCHES,
+				sizeof(*switches), GFP_KERNEL);
+	if (!switches)
+		return -ENOMEM;
+
+	for (i = 0; i < QCOM_FLASH_COMPANION_TORCHES; i++) {
+		torches[i].flash_data = flash_data;
+		torches[i].index = i;
+		torches[i].cdev.name = qcom_flash_torch_names[i];
+		torches[i].cdev.max_brightness = QCOM_FLASH_TORCH_MAX_BRIGHTNESS;
+		torches[i].cdev.brightness_set_blocking = qcom_flash_torch_brightness_set;
+
+		rc = devm_led_classdev_register(dev, &torches[i].cdev);
+		if (rc)
+			return rc;
+	}
+
+	for (i = 0; i < QCOM_FLASH_COMPANION_SWITCHES; i++) {
+		switches[i].flash_data = flash_data;
+		switches[i].cdev.name = qcom_flash_switch_names[i];
+		switches[i].cdev.max_brightness = LED_ON;
+		switches[i].cdev.brightness_set_blocking = qcom_flash_switch_brightness_set;
+
+		rc = devm_led_classdev_register(dev, &switches[i].cdev);
+		if (rc)
+			return rc;
+	}
+
+	return 0;
+}
+
 static int qcom_flash_led_probe(struct platform_device *pdev)
 {
 	struct qcom_flash_data *flash_data;
@@ -1247,25 +1456,36 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 		if (rc < 0)
 			goto release;
 
+		flash_data->leds[flash_data->leds_count] = led;
 		flash_data->leds_count++;
 	}
 
 	rc = regmap_field_write(flash_data->r_fields[REG_TORCH_CLAMP], flash_data->torch_clamp);
-	if (!rc)
-		return 0;
+	if (rc)
+		goto release;
+
+	if (flash_data->battery) {
+		rc = qcom_flash_register_companion_leds(dev, flash_data);
+		if (rc)
+			goto release;
+	}
+
+	return 0;
 
 release:
-	while (flash_data->leds_count)
-		v4l2_flash_release(flash_data->v4l2_flash[--flash_data->leds_count]);
+	i = flash_data->leds_count;
+	while (i)
+		v4l2_flash_release(flash_data->v4l2_flash[--i]);
 	return rc;
 }
 
 static void qcom_flash_led_remove(struct platform_device *pdev)
 {
 	struct qcom_flash_data *flash_data = platform_get_drvdata(pdev);
+	unsigned int i = flash_data->leds_count;
 
-	while (flash_data->leds_count)
-		v4l2_flash_release(flash_data->v4l2_flash[--flash_data->leds_count]);
+	while (i)
+		v4l2_flash_release(flash_data->v4l2_flash[--i]);
 }
 
 static const struct of_device_id qcom_flash_led_match_table[] = {
