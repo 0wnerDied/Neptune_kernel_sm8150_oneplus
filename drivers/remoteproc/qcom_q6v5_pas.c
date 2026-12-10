@@ -120,6 +120,8 @@ struct qcom_pas {
 	struct device *proxy_pds[3];
 
 	int proxy_pd_count;
+	bool keep_proxy_pds_on;
+	bool proxy_pds_retained;
 
 	const char *dtb_firmware_name;
 	int pas_id;
@@ -226,14 +228,14 @@ unroll_pd_votes:
 	return ret;
 };
 
-static void qcom_pas_pds_disable(struct qcom_pas *pas, struct device **pds,
-				 size_t pd_count)
+static void qcom_pas_pds_unvote(struct qcom_pas *pas, bool keep_enabled)
 {
 	int i;
 
-	for (i = 0; i < pd_count; i++) {
-		dev_pm_genpd_set_performance_state(pds[i], 0);
-		pm_runtime_put(pds[i]);
+	for (i = 0; i < pas->proxy_pd_count; i++) {
+		dev_pm_genpd_set_performance_state(pas->proxy_pds[i], 0);
+		if (!keep_enabled)
+			pm_runtime_put(pas->proxy_pds[i]);
 	}
 }
 
@@ -326,13 +328,25 @@ static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
 		regulator_disable(pas->cx_supply);
 	clk_disable_unprepare(pas->aggre2_clk);
 	clk_disable_unprepare(pas->xo);
-	qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
+	pas->proxy_pds_retained = pas->keep_proxy_pds_on;
+	qcom_pas_pds_unvote(pas, pas->proxy_pds_retained);
 }
 
 static void qcom_pas_release_proxy(struct qcom_pas *pas)
 {
-	if (qcom_q6v5_unprepare(&pas->q6v5))
+	int i;
+
+	if (qcom_q6v5_unprepare(&pas->q6v5)) {
+		pas->q6v5.handover_issued = true;
 		qcom_pas_handover(&pas->q6v5);
+	}
+
+	if (!pas->proxy_pds_retained)
+		return;
+
+	pas->proxy_pds_retained = false;
+	for (i = 0; i < pas->proxy_pd_count; i++)
+		pm_runtime_put(pas->proxy_pds[i]);
 }
 
 static int qcom_pas_start(struct rproc *rproc)
@@ -436,7 +450,7 @@ disable_aggre2_clk:
 disable_xo_clk:
 	clk_disable_unprepare(pas->xo);
 disable_proxy_pds:
-	qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
+	qcom_pas_pds_unvote(pas, false);
 disable_irqs:
 	qcom_q6v5_unprepare(&pas->q6v5);
 clear_firmware:
@@ -1044,6 +1058,9 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	enum qcom_pas_legacy_dsp legacy_dsp = QCOM_PAS_LEGACY_NONE;
 	const struct qcom_pas_data *desc;
 	struct device_node *np = pdev->dev.of_node;
+	bool guacamole = of_machine_is_compatible("oneplus,guacamole");
+	bool guacamole_slpi = guacamole &&
+		of_device_is_compatible(np, "qcom,sm8150-slpi-pas");
 	struct qcom_pas *pas;
 	struct rproc *rproc;
 	struct device_node *node;
@@ -1082,20 +1099,20 @@ static int qcom_pas_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 
-	rproc->has_iommu = of_property_present(pdev->dev.of_node, "iommus");
-	if (IS_ENABLED(CONFIG_SYSFS) && of_machine_is_compatible("oneplus,guacamole")) {
+	pas = rproc->priv;
+	pas->keep_proxy_pds_on = guacamole_slpi;
+	rproc->has_iommu = of_property_present(np, "iommus");
+	if (IS_ENABLED(CONFIG_SYSFS) && guacamole) {
 		if (of_device_is_compatible(np, "qcom,sm8150-adsp-pas"))
 			legacy_dsp = QCOM_PAS_LEGACY_ADSP;
 		else if (of_device_is_compatible(np, "qcom,sm8150-cdsp-pas"))
 			legacy_dsp = QCOM_PAS_LEGACY_CDSP;
-		else if (IS_ENABLED(CONFIG_ARM_ARCH_TIMER) &&
-			 of_device_is_compatible(np, "qcom,sm8150-slpi-pas"))
+		else if (IS_ENABLED(CONFIG_ARM_ARCH_TIMER) && guacamole_slpi)
 			legacy_dsp = QCOM_PAS_LEGACY_SLPI;
 	}
 	rproc->auto_boot = desc->auto_boot && legacy_dsp == QCOM_PAS_LEGACY_NONE;
 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
 
-	pas = rproc->priv;
 	pas->dev = &pdev->dev;
 	pas->rproc = rproc;
 	pas->minidump_id = desc->minidump_id;
