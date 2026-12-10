@@ -89,6 +89,7 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
 	tcpm->tcpc.android_dual_role =
 		of_machine_is_compatible("oneplus,guacamole") &&
 		of_device_is_compatible(tcpm->dev->of_node, "qcom,pm8150b-typec");
+	tcpm->tcpc.internal_psy = tcpm->tcpc.android_dual_role;
 
 	bridge_dev = devm_drm_dp_hpd_bridge_alloc(tcpm->dev, to_of_node(tcpm->tcpc.fwnode));
 	if (IS_ERR(bridge_dev)) {

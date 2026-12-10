@@ -701,6 +701,7 @@ static void smb5_dash_input_changed(struct smb_chip *chip, bool cable_edge);
 static int smb5_get_battery_health(struct smb_chip *chip, int *val);
 static void smb5_pd_input_changed(struct smb_chip *chip);
 static int smb5_update_charge_limits_locked(struct smb_chip *chip);
+static bool smb5_input_suspended_locked(struct smb_chip *chip);
 static int smb5_sync_input_suspend_locked(struct smb_chip *chip);
 static int smb5_sync_charge_enable_locked(struct smb_chip *chip);
 static int smb5_write_charge_reg(struct smb_chip *chip, unsigned int addr,
@@ -1403,9 +1404,17 @@ static int smb5_get_input_current_limit(struct smb_chip *chip, int *ua)
 	return 0;
 }
 
-static int smb5_get_usb_type(struct smb_chip *chip, int *val)
+static bool smb5_usb_host_enumerating(struct smb_chip *chip)
 {
 	enum usb_device_state state;
+
+	return chip->data_controller &&
+	       !usb_gadget_get_state_by_fwnode(chip->data_controller, &state) &&
+	       state >= USB_STATE_DEFAULT;
+}
+
+static int smb5_get_usb_type(struct smb_chip *chip, int *val)
+{
 	unsigned int stat;
 	int present, ret;
 
@@ -1437,13 +1446,54 @@ static int smb5_get_usb_type(struct smb_chip *chip, int *val)
 	case DCP_CHARGER_BIT | QC_2P0_BIT:
 	case DCP_CHARGER_BIT | QC_3P0_BIT:
 		/* A host has already started enumeration on this physical port. */
-		if (chip->data_controller &&
-		    !usb_gadget_get_state_by_fwnode(chip->data_controller, &state) &&
-		    state >= USB_STATE_DEFAULT)
+		if (smb5_usb_host_enumerating(chip))
 			break;
 		*val = POWER_SUPPLY_USB_TYPE_DCP;
 		break;
 	}
+	return 0;
+}
+
+static int smb5_get_legacy_usb_online(struct smb_chip *chip, bool pc_port,
+				      int *online)
+{
+	int present, ret, type;
+
+	guard(mutex)(&chip->dash_icl.lock);
+	*online = 0;
+	if (smb5_input_suspended_locked(chip))
+		return 0;
+
+	ret = smb5_get_usb_present(chip, &present);
+	if (ret || !present)
+		return ret;
+
+	if (oneplus_dash_is_active()) {
+		*online = !pc_port;
+		return 0;
+	}
+
+	ret = smb_get_prop_usb_online(chip, online);
+	if (ret || !*online)
+		return ret;
+
+	ret = smb5_get_usb_type(chip, &type);
+	if (ret)
+		return ret;
+
+	switch (type) {
+	case POWER_SUPPLY_USB_TYPE_SDP:
+	case POWER_SUPPLY_USB_TYPE_CDP:
+		*online = pc_port;
+		break;
+	case POWER_SUPPLY_USB_TYPE_UNKNOWN:
+		*online = pc_port && smb5_usb_host_enumerating(chip);
+		break;
+	default:
+		*online = !pc_port;
+		break;
+	}
+
 	return 0;
 }
 
@@ -1457,6 +1507,8 @@ static int smb5_get_usb_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_PRESENT:
 		return smb5_get_usb_present(chip, &val->intval);
 	case POWER_SUPPLY_PROP_ONLINE:
+		if (chip->is_guacamole)
+			return smb5_get_legacy_usb_online(chip, false, &val->intval);
 		return smb_get_prop_usb_online(chip, &val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		return smb_get_current_limit(chip, &val->intval);
@@ -1487,6 +1539,47 @@ static const struct power_supply_desc smb5_usb_desc = {
 	.get_property = smb5_get_usb_property,
 	.external_power_changed = power_supply_changed,
 };
+
+static bool smb5_is_usb_supply(struct power_supply *psy)
+{
+	return psy && psy->desc->get_property == smb5_get_usb_property;
+}
+
+static enum power_supply_property smb5_pc_port_properties[] = {
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
+};
+
+static int smb5_get_pc_port_property(struct power_supply *psy,
+				     enum power_supply_property prop,
+				     union power_supply_propval *val)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(psy);
+
+	switch (prop) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		return smb5_get_legacy_usb_online(chip, true, &val->intval);
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		val->intval = SMB5_USB_DEFAULT_VOLTAGE_UV;
+		return 0;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		return smb_get_current_limit(chip, &val->intval);
+	default:
+		return -EINVAL;
+	}
+}
+
+static const struct power_supply_desc smb5_pc_port_desc = {
+	.name = "pc_port",
+	.type = POWER_SUPPLY_TYPE_USB,
+	.properties = smb5_pc_port_properties,
+	.num_properties = ARRAY_SIZE(smb5_pc_port_properties),
+	.get_property = smb5_get_pc_port_property,
+	.external_power_changed = power_supply_changed,
+};
+
+static char *smb5_guacamole_usb_consumers[] = { "pc_port" };
 
 static int smb5_pd_write_icl(struct smb_chip *chip, unsigned int value)
 {
@@ -2796,7 +2889,7 @@ int qcom_smb5_hold_dash_input(struct power_supply *psy, struct device *owner)
 	struct smb_chip *chip;
 	int ret;
 
-	if (!psy || !owner || psy->desc != &smb5_usb_desc)
+	if (!owner || !smb5_is_usb_supply(psy))
 		return -EINVAL;
 	chip = power_supply_get_drvdata(psy);
 	limit = &chip->dash_icl;
@@ -2882,7 +2975,7 @@ int qcom_smb5_check_dash_input(struct power_supply *psy, struct device *owner)
 {
 	struct smb_chip *chip;
 
-	if (!psy || !owner || psy->desc != &smb5_usb_desc)
+	if (!owner || !smb5_is_usb_supply(psy))
 		return -EINVAL;
 	chip = power_supply_get_drvdata(psy);
 	guard(mutex)(&chip->dash_icl.lock);
@@ -2898,7 +2991,7 @@ int qcom_smb5_start_dash_charge(struct power_supply *psy, struct device *owner)
 	unsigned int i, raw, state;
 	int health, ret;
 
-	if (!psy || !owner || psy->desc != &smb5_usb_desc)
+	if (!owner || !smb5_is_usb_supply(psy))
 		return -EINVAL;
 	chip = power_supply_get_drvdata(psy);
 	if (!chip->batt_psy)
@@ -2940,7 +3033,7 @@ void qcom_smb5_dash_charge_sampled(struct power_supply *psy, struct device *owne
 {
 	struct smb_chip *chip;
 
-	if (!psy || !owner || psy->desc != &smb5_usb_desc)
+	if (!owner || !smb5_is_usb_supply(psy))
 		return;
 	chip = power_supply_get_drvdata(psy);
 	guard(mutex)(&chip->dash_icl.lock);
@@ -2958,7 +3051,7 @@ int qcom_smb5_release_dash_input(struct power_supply *psy, struct device *owner,
 	struct smb_chip *chip;
 	int ret;
 
-	if (!psy || !owner || psy->desc != &smb5_usb_desc)
+	if (!owner || !smb5_is_usb_supply(psy))
 		return -EINVAL;
 	chip = power_supply_get_drvdata(psy);
 	limit = &chip->dash_icl;
@@ -4352,6 +4445,7 @@ static int smb5_register_battery_supply(struct smb_chip *chip)
 
 static int smb5_register_usb_supply(struct smb_chip *chip)
 {
+	const struct power_supply_desc *desc = &smb5_usb_desc;
 	struct power_supply_config config = {
 		.drv_data = chip,
 		.fwnode = dev_fwnode(chip->dev),
@@ -4383,13 +4477,36 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 					     "Failed to get mid_voltage channel\n");
 	}
 
-	if (chip->is_guacamole)
-		config.attr_grp = smb5_guacamole_usb_groups;
+	if (chip->is_guacamole) {
+		struct power_supply_desc *legacy_desc;
 
-	chip->chg_psy = devm_power_supply_register(chip->dev, &smb5_usb_desc, &config);
+		legacy_desc = devm_kmemdup(chip->dev, desc, sizeof(*desc), GFP_KERNEL);
+		if (!legacy_desc)
+			return -ENOMEM;
+		legacy_desc->type = POWER_SUPPLY_TYPE_USB_PD;
+		desc = legacy_desc;
+
+		config.attr_grp = smb5_guacamole_usb_groups;
+		config.supplied_to = smb5_guacamole_usb_consumers;
+		config.num_supplicants = ARRAY_SIZE(smb5_guacamole_usb_consumers);
+	}
+
+	chip->chg_psy = devm_power_supply_register(chip->dev, desc, &config);
 	if (IS_ERR(chip->chg_psy))
 		return dev_err_probe(chip->dev, PTR_ERR(chip->chg_psy),
 				     "Failed to register USB power supply\n");
+
+	if (chip->is_guacamole) {
+		struct power_supply_config pc_config = { .drv_data = chip };
+		struct power_supply *pc_port;
+
+		/* Phandle consumers expect the real charger first. */
+		pc_port = devm_power_supply_register(chip->dev, &smb5_pc_port_desc,
+						     &pc_config);
+		if (IS_ERR(pc_port))
+			return dev_err_probe(chip->dev, PTR_ERR(pc_port),
+					     "Failed to register PC USB power supply\n");
+	}
 
 	if (pd_supply) {
 		ret = power_supply_register_extension(chip->chg_psy,
