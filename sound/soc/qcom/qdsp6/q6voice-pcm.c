@@ -337,7 +337,7 @@ static int q6voice_record_info(struct snd_kcontrol *kcontrol,
 
 	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
 	info->count = 1;
-	info->value.integer.min = channels ? 1 : 0;
+	info->value.integer.min = channels ? 1 : -1;
 	info->value.integer.max = channels ? 2 : U32_MAX;
 	return 0;
 }
