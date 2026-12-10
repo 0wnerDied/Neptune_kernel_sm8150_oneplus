@@ -1391,7 +1391,7 @@ struct kgsl_gpuobj_alloc {
  */
 struct kgsl_gpuobj_free {
 	__u64 flags;
-	__u64 __user priv;
+	__u64 priv;
 	unsigned int id;
 	unsigned int type;
 	unsigned int len;
@@ -1454,7 +1454,7 @@ struct kgsl_gpuobj_info {
  * @id: Returns the ID of the new GPU object
  */
 struct kgsl_gpuobj_import {
-	__u64 __user priv;
+	__u64 priv;
 	__u64 priv_len;
 	__u64 flags;
 	unsigned int type;
@@ -1503,7 +1503,7 @@ struct kgsl_gpuobj_sync_obj {
  */
 
 struct kgsl_gpuobj_sync {
-	__u64 __user objs;
+	__u64 objs;
 	unsigned int obj_len;
 	unsigned int count;
 };
@@ -1534,7 +1534,7 @@ struct kgsl_command_object {
  * @type: type of sync point defined here
  */
 struct kgsl_command_syncpoint {
-	__u64 __user priv;
+	__u64 priv;
 	__u64 size;
 	unsigned int type;
 };
@@ -1556,13 +1556,13 @@ struct kgsl_command_syncpoint {
  */
 struct kgsl_gpu_command {
 	__u64 flags;
-	__u64 __user cmdlist;
+	__u64 cmdlist;
 	unsigned int cmdsize;
 	unsigned int numcmds;
-	__u64 __user objlist;
+	__u64 objlist;
 	unsigned int objsize;
 	unsigned int numobjs;
-	__u64 __user synclist;
+	__u64 synclist;
 	unsigned int syncsize;
 	unsigned int numsyncs;
 	unsigned int context_id;
@@ -1590,7 +1590,7 @@ struct kgsl_gpu_command {
  * returned back.
  */
 struct kgsl_preemption_counters_query {
-	__u64 __user counters;
+	__u64 counters;
 	unsigned int size_user;
 	unsigned int size_priority_level;
 	unsigned int max_priority_level;
@@ -1707,7 +1707,7 @@ struct kgsl_sparse_binding_object {
  *
  */
 struct kgsl_sparse_bind {
-	__u64 __user list;
+	__u64 list;
 	unsigned int id;
 	unsigned int size;
 	unsigned int count;
@@ -1732,8 +1732,8 @@ struct kgsl_sparse_bind {
  */
 struct kgsl_gpu_sparse_command {
 	__u64 flags;
-	__u64 __user sparselist;
-	__u64 __user synclist;
+	__u64 sparselist;
+	__u64 synclist;
 	unsigned int sparsesize;
 	unsigned int numsparse;
 	unsigned int syncsize;
@@ -2135,10 +2135,10 @@ struct kgsl_fault_report {
  */
 struct kgsl_recurring_command {
 	__u64 flags;
-	__u64 __user cmdlist;
+	__u64 cmdlist;
 	__u32 cmdsize;
 	__u32 numcmds;
-	__u64 __user objlist;
+	__u64 objlist;
 	__u32 objsize;
 	__u32 numobjs;
 	__u32 context_id;
@@ -2167,8 +2167,8 @@ enum kgsl_calibrated_time_domain {
  * query.
  */
 struct kgsl_read_calibrated_timestamps {
-	__u64 __user sources;
-	__u64 __user ts;
+	__u64 sources;
+	__u64 ts;
 	__u64 deviation;
 	__u32 count;
 	/* private: Padding for 64 bit compatibility */
