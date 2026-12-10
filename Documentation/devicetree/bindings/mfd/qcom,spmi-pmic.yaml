@@ -120,6 +120,10 @@ properties:
   '#size-cells':
     const: 0
 
+  bcl-soc:
+    type: object
+    $ref: /schemas/thermal/qcom,msm-bcl-soc.yaml#
+
   labibb:
     type: object
     $ref: /schemas/regulator/qcom-labibb-regulator.yaml#

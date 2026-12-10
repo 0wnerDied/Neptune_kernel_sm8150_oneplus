@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/thermal/qcom,msm-bcl-soc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm battery state of charge limits
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  The battery state of charge sensor provides the battery percentage for
+  userspace and a depletion percentage for CPU cooling.
+
+$ref: thermal-sensor.yaml#
+
+properties:
+  compatible:
+    const: qcom,msm-bcl-soc
+
+  '#thermal-sensor-cells':
+    const: 1
+    description:
+      Sensor 0 reports battery capacity as a percentage. Sensor 1 reports
+      100 minus that percentage for passive cooling trips.
+
+  power-supplies:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    maxItems: 1
+    description: Charger that provides USB presence and battery capacity.
+
+  qcom,usb-trip:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Passive cooling trip raised to 100 percent depletion while USB is
+      present and restored to its configured level after USB removal.
+
+required:
+  - compatible
+  - '#thermal-sensor-cells'
+  - power-supplies
+  - qcom,usb-trip
+
+additionalProperties: false
