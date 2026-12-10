@@ -311,6 +311,8 @@
 
 #define WCD934X_MAX_MICBIAS	MIC_BIAS_4
 #define NUM_CODEC_DAIS          9
+#define WCD934X_HEADSET_HIGH_Z_OHMS	50
+#define WCD934X_HEADSET_Z_HYSTERESIS_OHMS	3
 
 enum {
 	SIDO_SOURCE_INTERNAL,
@@ -523,6 +525,12 @@ static const struct regmap_config wcd934x_ifc_regmap_config = {
 	.num_ranges = ARRAY_SIZE(wcd934x_ifc_ranges),
 };
 
+enum wcd934x_headset_impedance {
+	WCD934X_HEADSET_IMPEDANCE_UNKNOWN,
+	WCD934X_HEADSET_IMPEDANCE_LOW,
+	WCD934X_HEADSET_IMPEDANCE_HIGH,
+};
+
 struct wcd934x_codec {
 	struct device *dev;
 	struct clk_hw hw;
@@ -554,6 +562,8 @@ struct wcd934x_codec {
 	struct wcd_mbhc *mbhc;
 	struct wcd_mbhc_config mbhc_cfg;
 	struct wcd_mbhc_intr intr_ids;
+	enum wcd934x_headset_impedance headset_impedance;
+	bool adapt_headset_gain;
 	bool mbhc_started;
 	struct device_node *typec_mux_np;
 	struct notifier_block typec_nb;
@@ -2765,6 +2775,44 @@ static void wcd934x_wcd_mbhc_qfuse_cal(struct snd_soc_component *component,
 		*z_val = ((*z_val) * 10000) / q1_cal;
 }
 
+static int wcd934x_write_headset_gain(struct wcd934x_codec *wcd, u8 gain)
+{
+	const struct reg_sequence volume[] = {
+		{ WCD934X_CDC_RX1_RX_VOL_MIX_CTL, gain },
+		{ WCD934X_CDC_RX2_RX_VOL_MIX_CTL, gain },
+		{ WCD934X_CDC_RX1_RX_VOL_CTL, gain },
+		{ WCD934X_CDC_RX2_RX_VOL_CTL, gain },
+	};
+
+	return regmap_multi_reg_write(wcd->regmap, volume, ARRAY_SIZE(volume));
+}
+
+static void wcd934x_update_headset_gain(struct wcd934x_codec *wcd, u32 left, u32 right)
+{
+	enum wcd934x_headset_impedance impedance = wcd->headset_impedance;
+	u32 lower = min(left, right), higher = max(left, right);
+	u32 threshold = WCD934X_HEADSET_HIGH_Z_OHMS;
+	u32 hysteresis = WCD934X_HEADSET_Z_HYSTERESIS_OHMS;
+	s8 gain;
+	int ret;
+
+	if (!READ_ONCE(wcd->adapt_headset_gain))
+		return;
+
+	/* Retain the previous class around 50 ohms and on a missed reading. */
+	if (impedance == WCD934X_HEADSET_IMPEDANCE_UNKNOWN ||
+	    (lower && (lower <= threshold - hysteresis || higher >= threshold + hysteresis)))
+		impedance = lower < threshold ? WCD934X_HEADSET_IMPEDANCE_LOW :
+						WCD934X_HEADSET_IMPEDANCE_HIGH;
+
+	gain = impedance == WCD934X_HEADSET_IMPEDANCE_HIGH ? 1 : -4;
+	ret = wcd934x_write_headset_gain(wcd, (u8)gain);
+	if (ret)
+		dev_err_ratelimited(wcd->dev, "Failed to apply headset gain: %pe\n", ERR_PTR(ret));
+	else
+		wcd->headset_impedance = impedance;
+}
+
 static void wcd934x_wcd_mbhc_calc_impedance(struct snd_soc_component *component,
 					    uint32_t *zl, uint32_t *zr)
 {
@@ -2934,6 +2982,7 @@ zdet_complete:
 	snd_soc_component_write(component, WCD934X_MBHC_CTL_CLK, reg3);
 	if (is_fsm_disable)
 		regmap_update_bits(wcd934x->regmap, WCD934X_ANA_MBHC_ELECT, 0x80, 0x80);
+	wcd934x_update_headset_gain(wcd934x, *zl, *zr);
 }
 
 static void wcd934x_mbhc_gnd_det_ctrl(struct snd_soc_component *component,
@@ -3015,6 +3064,35 @@ static const struct snd_kcontrol_new impedance_detect_controls[] = {
 		       wcd934x_hph_impedance_get, NULL),
 };
 
+static int wcd934x_headset_impedance_get(struct snd_kcontrol *kcontrol,
+					 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = READ_ONCE(wcd->adapt_headset_gain);
+	return 0;
+}
+
+static int wcd934x_headset_impedance_put(struct snd_kcontrol *kcontrol,
+					 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
+	long enable = ucontrol->value.integer.value[0];
+
+	if (enable < 0 || enable > 1)
+		return -EINVAL;
+	if (READ_ONCE(wcd->adapt_headset_gain) == enable)
+		return 0;
+	WRITE_ONCE(wcd->adapt_headset_gain, enable);
+	return 1;
+}
+
+static const struct snd_kcontrol_new wcd934x_guacamole_headset_control =
+	SOC_SINGLE_BOOL_EXT("headset_imp_feature", 0, wcd934x_headset_impedance_get,
+			    wcd934x_headset_impedance_put);
+
 static int wcd934x_mbhc_init(struct snd_soc_component *component)
 {
 	struct wcd934x_ddata *data = dev_get_drvdata(component->dev->parent);
@@ -3046,6 +3124,9 @@ static int wcd934x_mbhc_init(struct snd_soc_component *component)
 				       ARRAY_SIZE(impedance_detect_controls));
 	snd_soc_add_component_controls(component, hph_type_detect_controls,
 				       ARRAY_SIZE(hph_type_detect_controls));
+	if (of_machine_is_compatible("oneplus,guacamole"))
+		return snd_soc_add_component_controls(component,
+						      &wcd934x_guacamole_headset_control, 1);
 
 	return 0;
 }
