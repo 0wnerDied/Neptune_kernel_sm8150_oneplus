@@ -2297,6 +2297,7 @@ static int a6xx_gmu_first_boot(struct adreno_device *adreno_dev)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
+	bool has_boot_bw = false;
 	int level, ret;
 
 	kgsl_pwrctrl_request_state(device, KGSL_STATE_AWARE);
@@ -2323,11 +2324,14 @@ static int a6xx_gmu_first_boot(struct adreno_device *adreno_dev)
 
 	a6xx_gmu_version_info(adreno_dev);
 
-	a6xx_gmu_irq_enable(adreno_dev);
-
 	/* Vote for minimal DDR BW for GMU to init */
 	level = pwr->pwrlevels[pwr->default_pwrlevel].bus_min;
-	icc_set_bw(pwr->icc_path, 0, kBps_to_icc(pwr->ddr_table[level]));
+	ret = icc_set_bw(pwr->icc_path, 0, kBps_to_icc(pwr->ddr_table[level]));
+	if (ret)
+		goto clks_gdsc_off;
+
+	has_boot_bw = true;
+	a6xx_gmu_irq_enable(adreno_dev);
 
 	/* Clear any GPU faults that might have been left over */
 	adreno_clear_gpu_fault(adreno_dev);
@@ -2386,7 +2390,7 @@ err:
 
 	if (device->gmu_fault) {
 		a6xx_gmu_suspend(adreno_dev, false);
-		return ret;
+		goto release_bw;
 	}
 
 clks_gdsc_off:
@@ -2396,6 +2400,10 @@ gdsc_off:
 	a6xx_gmu_disable_gdsc(adreno_dev);
 
 	gmu_core_rdpm_cx_freq_update(device, 0);
+
+release_bw:
+	if (has_boot_bw)
+		icc_set_bw(pwr->icc_path, 0, 0);
 
 	return ret;
 }
