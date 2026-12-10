@@ -948,6 +948,20 @@ static const struct qmp_phy_init_tbl sm8150_usb3_pcs_usb_tbl[] = {
 	QMP_PHY_INIT_CFG(QPHY_V4_PCS_USB3_RXEQTRAINING_DFE_TIME_S2, 0x07),
 };
 
+static const struct qmp_phy_init_tbl guacamole_usb3_tx_tbl[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V4_TX_TX_DRV_LVL, 0x06),
+	QMP_PHY_INIT_CFG(QSERDES_V4_TX_PRE_EMPH, 0x0c),
+	QMP_PHY_INIT_CFG(QSERDES_V4_TX_TX_EMP_POST1_LVL, 0x06),
+	QMP_PHY_INIT_CFG(QSERDES_V4_TX_RES_CODE_LANE_OFFSET_TX, 0x16),
+	QMP_PHY_INIT_CFG(QSERDES_V4_TX_RES_CODE_LANE_OFFSET_RX, 0x05),
+	QMP_PHY_INIT_CFG_LANE(QSERDES_V4_TX_PI_QEC_CTRL, 0x01, 2),
+};
+
+static const struct qmp_phy_init_tbl guacamole_usb3_pcs_tbl[] = {
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_LOCK_DETECT_CONFIG3, 0x20),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_CDR_RESET_TIME, 0x0f),
+};
+
 static const struct qmp_phy_init_tbl sm8250_usb3_tx_tbl[] = {
 	QMP_PHY_INIT_CFG(QSERDES_V4_TX_RES_CODE_LANE_TX, 0x60),
 	QMP_PHY_INIT_CFG(QSERDES_V4_TX_RES_CODE_LANE_RX, 0x60),
@@ -4238,6 +4252,16 @@ static int qmp_combo_usb_power_on(struct phy *phy)
 		qmp_configure(qmp->dev, pcs_usb, cfg->pcs_usb_tbl,
 			      cfg->pcs_usb_tbl_num);
 
+	if (of_device_is_compatible(qmp->dev->of_node,
+				    "oneplus,guacamole-qmp-usb3-dp-phy")) {
+		qmp_configure_lane(qmp->dev, tx, guacamole_usb3_tx_tbl,
+				   ARRAY_SIZE(guacamole_usb3_tx_tbl), 1);
+		qmp_configure_lane(qmp->dev, tx2, guacamole_usb3_tx_tbl,
+				   ARRAY_SIZE(guacamole_usb3_tx_tbl), 2);
+		qmp_configure(qmp->dev, pcs, guacamole_usb3_pcs_tbl,
+			      ARRAY_SIZE(guacamole_usb3_pcs_tbl));
+	}
+
 	if (cfg->has_pwrdn_delay)
 		usleep_range(10, 20);
 
@@ -5436,7 +5460,7 @@ static const struct of_device_id qmp_combo_of_match_table[] = {
 		.compatible = "qcom,x1e80100-qmp-usb3-dp-phy",
 		.data = &x1e80100_usb3dpphy_cfg,
 	},
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, qmp_combo_of_match_table);
 

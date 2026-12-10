@@ -1756,6 +1756,8 @@
 };
 
 &usb_1_qmpphy {
+	compatible = "oneplus,guacamole-qmp-usb3-dp-phy",
+		     "qcom,sm8150-qmp-usb3-dp-phy";
 	vdda-phy-supply = <&vreg_l18a_0p912>;
 	vdda-pll-supply = <&vreg_l3c_1p2>;
 };
