@@ -1157,7 +1157,7 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 
 static const struct of_device_id rpmh_drv_match[] = {
 	{ .compatible = "qcom,rpmh-rsc", },
-	{ }
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, rpmh_drv_match);
 
