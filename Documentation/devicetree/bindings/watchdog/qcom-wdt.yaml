@@ -90,6 +90,14 @@ properties:
     minItems: 1
     maxItems: 5
 
+  pretimeout-sec:
+    maxItems: 1
+    description: Time in seconds from the bark interrupt to the bite.
+
+  qcom,auto-start:
+    type: boolean
+    description: Start the watchdog at probe to monitor boot before userspace.
+
   sram:
     maxItems: 1
     description:
