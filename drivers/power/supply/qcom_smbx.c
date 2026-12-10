@@ -2147,17 +2147,17 @@ static void smb5_pd_restore_work(struct work_struct *work)
 
 static void smb5_pd_input_changed(struct smb_chip *chip)
 {
-	int present = 0;
-	bool unplugged;
+	int present;
 
 	guard(mutex)(&chip->dash_icl.lock);
-	unplugged = smb5_get_usb_present(chip, &present) || !present;
-	if (unplugged)
+	if (smb5_get_usb_present(chip, &present))
+		return;
+	if (!present)
 		chip->therm.vbat_stage = SMB5_VBAT_STAGE_PEAK;
 
 	if (chip->pd_icl.state == SMB5_PD_ICL_RESTORE ||
 	    ((chip->pd_icl.state == SMB5_PD_ICL_ACTIVE ||
-	      chip->pd_icl.state == SMB5_PD_ICL_PREPARE) && unplugged))
+	      chip->pd_icl.state == SMB5_PD_ICL_PREPARE) && !present))
 		smb5_pd_restore_icl(chip);
 }
 
