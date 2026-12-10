@@ -39,6 +39,7 @@ properties:
           - const: usb-plugin
           - const: usbin-icl-change
           - const: chg-state-change
+          - const: usbin-src-change
 
   io-channels:
     minItems: 2

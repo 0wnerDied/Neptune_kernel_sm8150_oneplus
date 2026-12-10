@@ -1154,9 +1154,10 @@
 			usb-vbus-cutoff-gpios = <&pm8150_gpios 9 GPIO_ACTIVE_HIGH>;
 			interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
 				     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>,
-				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>;
+				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
+				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
 			interrupt-names = "usb-plugin", "usbin-icl-change",
-					  "chg-state-change";
+					  "chg-state-change", "usbin-src-change";
 			io-channels = <&pm8150b_adc ADC5_USB_IN_I>,
 				      <&pm8150b_adc ADC5_USB_IN_V_16>,
 				      <&pm8150b_adc ADC5_MID_CHG_DIV6>;
