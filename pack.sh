@@ -89,57 +89,12 @@ DEFAULT_ZIP_OUT="${DIST_DIR}/${ZIPNAME}"
 ZIP_OUT="${ZIP_OUT:-${DEFAULT_ZIP_OUT}}"
 
 mkdir -p "${OUT_DIR}" "${DIST_DIR}"
-STAGE_DIR="$(mktemp -d "${OUT_DIR}/.ak3-stage.XXXXXX")"
-TMP_ZIP="${STAGE_DIR}.zip"
-cleanup() {
-    rm -rf -- "${STAGE_DIR}" "${TMP_ZIP}"
-}
-trap cleanup EXIT
 
-cp -a "${AK3_SRC}/." "${STAGE_DIR}/"
-cp -f "${IMAGE_GZ_PATH}" "${STAGE_DIR}/Image.gz"
-cp -f "${DTB_PATH}" "${STAGE_DIR}/dtb"
-cp -f "${ROOT_DIR}/version" "${STAGE_DIR}/version"
-
-AK3_DTBO_CMD=(
-    python3 "${PAIR_SCRIPT}"
-    --dtbo-only
-    --dtb "${DTB_PATH}"
-    --out-dir "${STAGE_DIR}"
-)
-if [[ -n "${STOCK_DTBO:-}" ]]; then
-    AK3_DTBO_CMD+=(--stock-dtbo "${STOCK_DTBO}")
+if [[ -z "${AVBTOOL:-}" && -f "/tmp/neptune-ice-oos11-pair/avbtool.py" ]]; then
+    AVBTOOL="/tmp/neptune-ice-oos11-pair/avbtool.py"
 fi
-if [[ -n "${UFDT_APPLY:-}" ]]; then
-    AK3_DTBO_CMD+=(--ufdt-apply "${UFDT_APPLY}")
-fi
-"${AK3_DTBO_CMD[@]}"
-
-mkdir -p "$(dirname "${ZIP_OUT}")"
-if [[ "${ZIP_OUT}" == "${DEFAULT_ZIP_OUT}" ]]; then
-    rm -f -- "${DIST_DIR}/${KNAME}-${VERSION_STR}-"*.zip
-fi
-rm -f -- "${TMP_ZIP}" "${ZIP_OUT}"
-
-(
-    cd "${STAGE_DIR}"
-    if command -v zip >/dev/null 2>&1; then
-        zip -r9q "${TMP_ZIP}" . -x Image.gz
-        zip -0q "${TMP_ZIP}" Image.gz
-    elif command -v 7z >/dev/null 2>&1; then
-        7z a -tzip -mx=9 "${TMP_ZIP}" . -x!Image.gz >/dev/null
-        7z a -tzip -mx=0 "${TMP_ZIP}" Image.gz >/dev/null
-    else
-        echo "error: neither zip nor 7z is installed" >&2
-        exit 1
-    fi
-)
-
-if command -v zipalign >/dev/null 2>&1; then
-    zipalign -f 4 "${TMP_ZIP}" "${ZIP_OUT}"
-    rm -f -- "${TMP_ZIP}"
-else
-    mv -f "${TMP_ZIP}" "${ZIP_OUT}"
+if [[ -z "${UFDT_APPLY:-}" && -x "/tmp/neptune-umaru-boot-audit/clo-ufdt-apply" ]]; then
+    UFDT_APPLY="/tmp/neptune-umaru-boot-audit/clo-ufdt-apply"
 fi
 
 cp -f "${IMAGE_PATH}" "${DIST_DIR}/Image"
@@ -188,6 +143,44 @@ else
         DIST_DTBO_CMD+=(--avbtool "${AVBTOOL}")
     fi
     "${DIST_DTBO_CMD[@]}"
+fi
+
+STAGE_DIR="$(mktemp -d "${OUT_DIR}/.ak3-stage.XXXXXX")"
+TMP_ZIP="${STAGE_DIR}.zip"
+cleanup() {
+    rm -rf -- "${STAGE_DIR}" "${TMP_ZIP}"
+}
+trap cleanup EXIT
+
+cp -a "${AK3_SRC}/." "${STAGE_DIR}/"
+cp -f "${IMAGE_PATH}" "${STAGE_DIR}/Image"
+cp -f "${DTB_PATH}" "${STAGE_DIR}/dtb"
+cp -f "${DIST_DIR}/dtbo.img" "${STAGE_DIR}/dtbo.img"
+cp -f "${ROOT_DIR}/version" "${STAGE_DIR}/version"
+
+mkdir -p "$(dirname "${ZIP_OUT}")"
+if [[ "${ZIP_OUT}" == "${DEFAULT_ZIP_OUT}" ]]; then
+    rm -f -- "${DIST_DIR}/${KNAME}-${VERSION_STR}-"*.zip
+fi
+rm -f -- "${TMP_ZIP}" "${ZIP_OUT}"
+
+(
+    cd "${STAGE_DIR}"
+    if command -v zip >/dev/null 2>&1; then
+        zip -r9q "${TMP_ZIP}" .
+    elif command -v 7z >/dev/null 2>&1; then
+        7z a -tzip -mx=9 "${TMP_ZIP}" . >/dev/null
+    else
+        echo "error: neither zip nor 7z is installed" >&2
+        exit 1
+    fi
+)
+
+if command -v zipalign >/dev/null 2>&1; then
+    zipalign -f 4 "${TMP_ZIP}" "${ZIP_OUT}"
+    rm -f -- "${TMP_ZIP}"
+else
+    mv -f "${TMP_ZIP}" "${ZIP_OUT}"
 fi
 
 (

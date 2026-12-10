@@ -47,7 +47,7 @@ verify_arm64_image_guard() {
 
   if [ ! -f "$hdr_tmp" ] || [ "$(wc -c < "$hdr_tmp")" -ne 64 ]; then
     rm -f "$hdr_tmp"
-    abort "Failed to read ARM64 kernel header from Image.gz. Aborting..."
+    abort "Failed to read ARM64 kernel header from Image/Image.gz. Aborting..."
   fi
 
   magic=$(read_hex_bytes "$hdr_tmp" 56 4)
@@ -119,8 +119,8 @@ patch_userdebug_sepolicy_cil() {
 }
 
 ## Pre-flash payload validation
-[ -f "$home/Image.gz" ] || abort "Missing Image.gz in package. Aborting..."
-[ ! -e "$home/Image.gz-dtb" ] || abort "Refusing concatenated Image.gz-dtb. Aborting..."
+[ -f "$home/Image" ] || [ -f "$home/Image.gz" ] || abort "Missing Image or Image.gz in package. Aborting..."
+[ ! -e "$home/Image-dtb" ] && [ ! -e "$home/Image.gz-dtb" ] || abort "Refusing concatenated Image-dtb/Image.gz-dtb. Aborting..."
 [ -f "$home/dtb" ] || abort "Missing standalone dtb in package. Aborting..."
 [ -f "$home/dtbo.img" ] || abort "Missing identity dtbo.img in package. Aborting..."
 
@@ -137,7 +137,7 @@ verify_arm64_image_guard
 dump_boot;
 verify_boot_header_v2
 
-# Enforce Boot Header v2 separate Image.gz + standalone dtb
+# Enforce Boot Header v2 separate Image + standalone dtb
 rm -f "$split_img/kernel_dtb"
 cp -f "$home/dtb" "$split_img/dtb"
 
