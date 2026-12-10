@@ -252,6 +252,7 @@ static int context_init(struct drm_device *dev, struct drm_file *file)
 		return -ENOMEM;
 
 	INIT_LIST_HEAD(&ctx->submitqueues);
+	INIT_LIST_HEAD(&ctx->legacy_events);
 	init_rwsem(&ctx->ctxlock);
 
 	kref_init(&ctx->ref);
@@ -293,6 +294,7 @@ static void msm_postclose(struct drm_device *dev, struct drm_file *file)
 	if (priv->gpu)
 		msm_context_set_sysprof(ctx, priv->gpu, 0);
 
+	msm_legacy_events_close(ctx);
 	context_close(ctx);
 }
 
@@ -891,11 +893,18 @@ static const struct drm_driver msm_kms_driver = {
 	.name               = "msm-kms",
 };
 
+static const struct drm_ioctl_desc msm_guacamole_ioctls[] = {
+	DRM_IOCTL_DEF_DRV(MSM_REGISTER_EVENT, msm_ioctl_register_legacy_event, 0),
+	DRM_IOCTL_DEF_DRV(MSM_DEREGISTER_EVENT, msm_ioctl_deregister_legacy_event, 0),
+};
+
 static const struct drm_driver msm_guacamole_kms_driver = {
 	MSM_KMS_DRIVER_OPS,
 #ifdef CONFIG_DEBUG_FS
 	.debugfs_init       = msm_debugfs_init,
 #endif
+	.ioctls             = msm_guacamole_ioctls,
+	.num_ioctls         = ARRAY_SIZE(msm_guacamole_ioctls),
 	.name               = "msm_drm",
 };
 

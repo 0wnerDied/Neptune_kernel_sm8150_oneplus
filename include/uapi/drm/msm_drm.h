@@ -537,6 +537,37 @@ struct drm_msm_perfcntr_config {
 	__u32 group_stride;  /* sizeof(struct drm_msm_perfcntr_group) */
 };
 
+/*
+ * Legacy display events used by the msm_drm KMS device.
+ * Pad the 64-bit cookie and ioctl size to match the downstream ABI.
+ */
+struct drm_msm_event_req {
+	__u32 object_id;
+	__u32 object_type;
+	__u32 event;
+	__u32 pad;
+	__aligned_u64 client_context;
+	__u32 index;
+	__u32 pad2;
+};
+
+struct drm_msm_event_resp {
+	struct drm_event base;
+	struct drm_msm_event_req info;
+	__u8 data[];
+};
+
+#define DRM_EVENT_SDE_POWER            0x80000004
+#define DRM_EVENT_PANEL_DEAD            0x80000006
+
+#define DRM_MSM_REGISTER_EVENT         0x41
+#define DRM_MSM_DEREGISTER_EVENT       0x42
+
+#define DRM_IOCTL_MSM_REGISTER_EVENT \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_MSM_REGISTER_EVENT, struct drm_msm_event_req)
+#define DRM_IOCTL_MSM_DEREGISTER_EVENT \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_MSM_DEREGISTER_EVENT, struct drm_msm_event_req)
+
 #define DRM_MSM_GET_PARAM              0x00
 #define DRM_MSM_SET_PARAM              0x01
 #define DRM_MSM_GEM_NEW                0x02

@@ -99,6 +99,7 @@ int msm_dpu_register_panel_ops(struct drm_connector *connector,
 			       const struct msm_dpu_panel_ops *ops,
 			       void *data);
 void msm_dpu_unregister_panel_ops(struct drm_connector *connector);
+bool msm_dpu_report_panel_dead(struct drm_connector *connector);
 int msm_dpu_set_dither(struct drm_connector *connector, bool enable);
 #else
 static inline int
@@ -145,6 +146,12 @@ msm_dpu_register_panel_ops(struct drm_connector *connector,
 
 static inline void
 msm_dpu_unregister_panel_ops(struct drm_connector *connector) {}
+
+static inline bool
+msm_dpu_report_panel_dead(struct drm_connector *connector)
+{
+	return false;
+}
 
 static inline int msm_dpu_set_dither(struct drm_connector *connector, bool enable)
 {

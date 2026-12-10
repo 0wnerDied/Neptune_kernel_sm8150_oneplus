@@ -116,6 +116,7 @@ enum samsung_oneplus_esd_state {
 	SAMSUNG_ONEPLUS_ESD_CHECK,
 	SAMSUNG_ONEPLUS_ESD_CONFIRM,
 	SAMSUNG_ONEPLUS_ESD_ATTEMPTED,
+	SAMSUNG_ONEPLUS_ESD_REPORTED,
 };
 
 struct samsung_oneplus_dsc {
@@ -2299,7 +2300,8 @@ static const struct msm_dpu_panel_ops samsung_oneplus_panel_ops = {
 	.lp_mode_changed = samsung_oneplus_lp_mode_changed,
 };
 
-static bool samsung_oneplus_esd_check(struct samsung_oneplus_dsc *ctx)
+static bool samsung_oneplus_esd_check(struct samsung_oneplus_dsc *ctx,
+				      struct drm_connector *connector)
 {
 	u8 mode = 0;
 	ssize_t ret;
@@ -2329,6 +2331,10 @@ static bool samsung_oneplus_esd_check(struct samsung_oneplus_dsc *ctx)
 				     mode, ret);
 		return true;
 	case SAMSUNG_ONEPLUS_ESD_ATTEMPTED:
+		if (msm_dpu_report_panel_dead(connector))
+			ctx->esd_state = SAMSUNG_ONEPLUS_ESD_REPORTED;
+		return false;
+	case SAMSUNG_ONEPLUS_ESD_REPORTED:
 		return false;
 	}
 
@@ -2365,7 +2371,7 @@ static int samsung_oneplus_esd_poll(struct samsung_oneplus_dsc *ctx,
 	if (!crtc_state->active || crtc_state->self_refresh_active ||
 	    crtc_state->connector_mask != drm_connector_mask(connector) ||
 	    (crtc_state->commit && !completion_done(&crtc_state->commit->hw_done)) ||
-	    !samsung_oneplus_esd_check(ctx))
+	    !samsung_oneplus_esd_check(ctx, connector))
 		return 0;
 
 	state = drm_atomic_commit_alloc(dev);
