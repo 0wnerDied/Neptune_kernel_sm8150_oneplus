@@ -21,6 +21,10 @@ enum dpu_plane_custom_role {
 	DPU_PLANE_CUSTOM_AOD,
 };
 
+#define DPU_FOD_DIM_ZPOS		0x41000005U
+#define DPU_FOD_PRESSED_ZPOS		0x41000033U
+#define DPU_FOD_PRESSED_ZORDER_MASK	0x20000000U
+
 /**
  * struct dpu_plane_state: Define dpu extension of drm plane state object
  * @base:	base drm plane state object
@@ -52,6 +56,23 @@ struct dpu_plane_state {
 
 #define to_dpu_plane_state(x) \
 	container_of(x, struct dpu_plane_state, base)
+
+static inline enum dpu_plane_custom_role
+dpu_plane_effective_custom_role(const struct dpu_plane_state *pstate)
+{
+	u32 zpos;
+
+	if (pstate->custom_role != DPU_PLANE_CUSTOM_NONE)
+		return pstate->custom_role;
+
+	zpos = pstate->base.zpos;
+	if ((zpos & DPU_FOD_PRESSED_ZORDER_MASK) || zpos == DPU_FOD_PRESSED_ZPOS)
+		return DPU_PLANE_CUSTOM_FINGERPRINT_PRESSED;
+	if (zpos == DPU_FOD_DIM_ZPOS)
+		return DPU_PLANE_CUSTOM_FINGERPRINT_ICON;
+
+	return DPU_PLANE_CUSTOM_NONE;
+}
 
 void dpu_plane_flush(struct drm_plane *plane);
 

@@ -477,7 +477,9 @@ static void _dpu_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 		if (dim_stage != DPU_STAGE_BASE) {
 			if (plane_stage >= dim_stage)
 				plane_stage++;
-			if (optical && pstate->custom_role == DPU_PLANE_CUSTOM_FINGERPRINT_ICON)
+			if (optical &&
+			    dpu_plane_effective_custom_role(pstate) ==
+			    DPU_PLANE_CUSTOM_FINGERPRINT_ICON)
 				plane_alpha = 0;
 		}
 
@@ -2011,7 +2013,7 @@ static int dpu_crtc_check_fingerprint_dim(struct dpu_crtc_state *cstate)
 			continue;
 
 		last = max(last, dpu_pstate->stage);
-		switch (dpu_pstate->custom_role) {
+		switch (dpu_plane_effective_custom_role(dpu_pstate)) {
 		case DPU_PLANE_CUSTOM_FINGERPRINT_ICON:
 			if (icon != DPU_STAGE_BASE)
 				return -EINVAL;
@@ -2133,6 +2135,100 @@ static bool dpu_crtc_has_only_internal_output(struct drm_crtc_state *crtc_state)
 	return !pending;
 }
 
+static int dpu_crtc_normalize_fod_stages(struct drm_crtc *crtc,
+					 struct drm_crtc_state *crtc_state)
+{
+	struct drm_atomic_commit *state = crtc_state->state;
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+	unsigned int total_planes = hweight32(crtc_state->plane_mask);
+	struct drm_plane_state *stack_states[16];
+	struct drm_plane_state **states = stack_states;
+	struct drm_plane *plane;
+	bool has_fod_zpos = false;
+	unsigned int i, j, n = 0;
+	int ret = 0;
+
+	if (!crtc_state->enable || total_planes <= 1)
+		return 0;
+
+	drm_atomic_crtc_state_for_each_plane(plane, crtc_state) {
+		const struct drm_plane_state *ps =
+			drm_atomic_get_new_plane_state(state, plane) ?: plane->state;
+
+		if (ps && ps->zpos >= DPU_FOD_PRESSED_ZORDER_MASK) {
+			has_fod_zpos = true;
+			break;
+		}
+	}
+	if (!has_fod_zpos)
+		return 0;
+
+	if (total_planes > ARRAY_SIZE(stack_states)) {
+		states = kzalloc_objs(*states, total_planes);
+		if (!states)
+			return -ENOMEM;
+	}
+
+	drm_atomic_crtc_state_for_each_plane(plane, crtc_state) {
+		struct drm_plane_state *ps = drm_atomic_get_plane_state(state, plane);
+
+		if (IS_ERR(ps)) {
+			ret = PTR_ERR(ps);
+			goto out;
+		}
+		states[n++] = ps;
+	}
+
+	for (i = 1; i < n; i++) {
+		struct drm_plane_state *cur = states[i];
+		enum dpu_plane_custom_role cur_role =
+			dpu_plane_effective_custom_role(to_dpu_plane_state(cur));
+		u32 cur_tier = cur_role == DPU_PLANE_CUSTOM_FINGERPRINT_PRESSED ? 2 :
+			       cur_role == DPU_PLANE_CUSTOM_FINGERPRINT_ICON ? 1 : 0;
+		u32 cur_z = cur_tier ? (cur->zpos & 0x00ffffffU) : cur->zpos;
+
+		j = i;
+		while (j > 0) {
+			struct drm_plane_state *prev = states[j - 1];
+			enum dpu_plane_custom_role prev_role =
+				dpu_plane_effective_custom_role(to_dpu_plane_state(prev));
+			u32 prev_tier = prev_role == DPU_PLANE_CUSTOM_FINGERPRINT_PRESSED ? 2 :
+					prev_role == DPU_PLANE_CUSTOM_FINGERPRINT_ICON ? 1 : 0;
+			u32 prev_z = prev_tier ? (prev->zpos & 0x00ffffffU) : prev->zpos;
+
+			if (prev_tier < cur_tier ||
+			    (prev_tier == cur_tier &&
+			     (prev_z < cur_z ||
+			      (prev_z == cur_z && prev->plane->base.id < cur->plane->base.id))))
+				break;
+			states[j] = prev;
+			j--;
+		}
+		states[j] = cur;
+	}
+
+	for (i = 0; i < n; i++) {
+		struct dpu_plane_state *dpu_pstate = to_dpu_plane_state(states[i]);
+		enum dpu_stage stage = DPU_STAGE_0 + i;
+
+		if (states[i]->visible && stage >= kms->catalog->caps->max_mixer_blendstages) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if (states[i]->normalized_zpos != i) {
+			states[i]->normalized_zpos = i;
+			crtc_state->zpos_changed = true;
+		}
+		if (states[i]->visible)
+			dpu_pstate->stage = stage;
+	}
+
+out:
+	if (states != stack_states)
+		kfree(states);
+	return ret;
+}
+
 static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
@@ -2181,6 +2277,10 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		if (rc < 0)
 			return rc;
 	}
+
+	rc = dpu_crtc_normalize_fod_stages(crtc, crtc_state);
+	if (rc < 0)
+		return rc;
 
 	if (crtc_state->planes_changed || crtc_state->zpos_changed) {
 		if (dpu_use_virtual_planes)

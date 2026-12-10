@@ -48,7 +48,7 @@
 #define SHARP_NOISE_THR_DEFAULT	2
 
 #define DPU_PLANE_COLOR_FILL_FLAG	BIT(31)
-#define DPU_ZPOS_MAX 255
+#define DPU_ZPOS_MAX			INT_MAX
 
 /*
  * Default Preload Values
