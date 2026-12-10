@@ -763,14 +763,18 @@ static int thermal_bind_cdev_to_trip(struct thermal_zone_device *tz,
 				     struct cooling_spec *cool_spec)
 {
 	struct thermal_instance *dev;
-	bool upper_no_limit;
+	bool lower_max_limit, upper_no_limit;
 	int result;
 
 	/* lower default 0, upper default max_state */
+	lower_max_limit = cool_spec->lower == THERMAL_MAX_LIMIT;
 	if (cool_spec->lower == THERMAL_NO_LIMIT)
 		cool_spec->lower = 0;
+	else if (lower_max_limit)
+		cool_spec->lower = cdev->max_state;
 
-	if (cool_spec->upper == THERMAL_NO_LIMIT) {
+	if (cool_spec->upper == THERMAL_NO_LIMIT ||
+	    cool_spec->upper == THERMAL_MAX_LIMIT) {
 		cool_spec->upper = cdev->max_state;
 		upper_no_limit = true;
 	} else {
@@ -787,6 +791,7 @@ static int thermal_bind_cdev_to_trip(struct thermal_zone_device *tz,
 	dev->cdev = cdev;
 	dev->trip = &td->trip;
 	dev->upper = cool_spec->upper;
+	dev->lower_max_limit = lower_max_limit;
 	dev->upper_no_limit = upper_no_limit;
 	dev->lower = cool_spec->lower;
 	dev->target = THERMAL_NO_TARGET;
@@ -1186,25 +1191,18 @@ void thermal_cooling_device_update(struct thermal_cooling_device *cdev)
 	thermal_cooling_device_stats_reinit(cdev);
 
 	list_for_each_entry(ti, &cdev->thermal_instances, cdev_node) {
-		if (ti->upper == cdev->max_state)
-			continue;
-
-		if (ti->upper < cdev->max_state) {
-			if (ti->upper_no_limit)
-				ti->upper = cdev->max_state;
-
-			continue;
-		}
-
-		ti->upper = cdev->max_state;
-		if (ti->lower > ti->upper)
+		if (ti->upper_no_limit || ti->upper > cdev->max_state)
+			ti->upper = cdev->max_state;
+		if (ti->lower_max_limit || ti->lower > ti->upper)
 			ti->lower = ti->upper;
 
 		if (ti->target == THERMAL_NO_TARGET)
 			continue;
 
-		if (ti->target > ti->upper)
-			ti->target = ti->upper;
+		if (ti->lower_max_limit)
+			ti->target = ti->lower;
+		else
+			ti->target = min(ti->target, ti->upper);
 	}
 
 	if (cdev->ops->get_cur_state(cdev, &state) || state > cdev->max_state)
