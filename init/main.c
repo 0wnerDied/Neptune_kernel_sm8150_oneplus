@@ -16,6 +16,7 @@
 #include <linux/export.h>
 #include <linux/extable.h>
 #include <linux/module.h>
+#include <linux/pstore_ram.h>
 #include <linux/proc_fs.h>
 #include <linux/binfmts.h>
 #include <linux/kernel.h>
@@ -1048,6 +1049,8 @@ void start_kernel(void)
 	sort_main_extable();
 	trap_init();
 	mm_core_init();
+	ramoops_early_trace_init();
+	ramoops_boot_trace("STAGE mm_core_init\n");
 	maple_tree_init();
 	poking_init();
 	ftrace_init();
@@ -1061,6 +1064,7 @@ void start_kernel(void)
 	 * time - but meanwhile we still have a functioning scheduler.
 	 */
 	sched_init();
+	ramoops_boot_trace("STAGE sched_init\n");
 
 	if (WARN(!irqs_disabled(),
 		 "Interrupts were enabled *very* early, fixing it\n"))
@@ -1093,6 +1097,7 @@ void start_kernel(void)
 	/* init some links before init_ISA_irqs() */
 	early_irq_init();
 	init_IRQ();
+	ramoops_boot_trace("STAGE init_IRQ\n");
 	tick_init();
 	rcu_init_nohz();
 	timers_init();
@@ -1102,6 +1107,7 @@ void start_kernel(void)
 	vdso_setup_data_pages();
 	timekeeping_init();
 	time_init();
+	ramoops_boot_trace("STAGE time_init\n");
 
 	/* This must be after timekeeping is initialized */
 	random_init();
@@ -1117,6 +1123,7 @@ void start_kernel(void)
 
 	early_boot_irqs_disabled = false;
 	local_irq_enable();
+	ramoops_boot_trace("STAGE local_irq_enable\n");
 
 	kmem_cache_init_late();
 
@@ -1126,6 +1133,7 @@ void start_kernel(void)
 	 * this. But we do want output early, in case something goes wrong.
 	 */
 	console_init();
+	ramoops_boot_trace("STAGE console_init\n");
 	if (panic_later)
 		panic("Too many boot %s vars at `%s'", panic_later,
 		      panic_param);
@@ -1188,6 +1196,7 @@ void start_kernel(void)
 	kcsan_init();
 
 	/* Do the rest non-__init'ed, we're now alive */
+	ramoops_boot_trace("STAGE rest_init\n");
 	rest_init();
 
 	/*
@@ -1360,7 +1369,11 @@ int __init_or_module do_one_initcall(initcall_t fn)
 		return -EPERM;
 
 	do_trace_initcall_start(fn);
+	if (system_state < SYSTEM_RUNNING)
+		ramoops_boot_trace("> %pS\n", fn);
 	ret = fn();
+	if (system_state < SYSTEM_RUNNING)
+		ramoops_boot_trace("< %pS %d\n", fn, ret);
 	do_trace_initcall_finish(fn, ret);
 
 	msgbuf[0] = 0;
@@ -1582,6 +1595,8 @@ static int __ref kernel_init(void *unused)
 	pti_finalize();
 
 	system_state = SYSTEM_RUNNING;
+	ramoops_boot_trace("STAGE userspace_init\n");
+	ramoops_boot_trace_stop();
 	numa_default_policy();
 
 	rcu_end_inkernel_boot();
@@ -1662,10 +1677,13 @@ static noinline void __init kernel_init_freeable(void)
 
 	init_mm_internals();
 
+	ramoops_boot_trace("STAGE pre_smp_initcalls\n");
 	do_pre_smp_initcalls();
 	lockup_detector_init();
 
+	ramoops_boot_trace("STAGE smp_init_begin\n");
 	smp_init();
+	ramoops_boot_trace("STAGE smp_init_done\n");
 	sched_init_smp();
 
 	workqueue_init_topology();
@@ -1673,6 +1691,7 @@ static noinline void __init kernel_init_freeable(void)
 	padata_init();
 	page_alloc_init_late();
 
+	ramoops_boot_trace("STAGE do_basic_setup\n");
 	do_basic_setup();
 
 	kunit_run_all_tests();

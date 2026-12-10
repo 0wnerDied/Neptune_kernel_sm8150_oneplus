@@ -10,7 +10,10 @@
 
 #include <linux/kernel.h>
 #include <linux/err.h>
+#include <linux/log2.h>
 #include <linux/module.h>
+#include <linux/spinlock.h>
+#include <linux/stdarg.h>
 #include <linux/version.h>
 #include <linux/pstore.h>
 #include <linux/io.h>
@@ -112,6 +115,117 @@ struct ramoops_context {
 };
 
 static struct platform_device *dummy;
+static struct persistent_ram_zone *early_mprz;
+static DEFINE_RAW_SPINLOCK(early_trace_lock);
+static bool boot_trace_active;
+
+void __init ramoops_early_trace_init(void)
+{
+	struct device_node *np __free(device_node) = NULL;
+	struct resource res;
+	struct persistent_ram_ecc_info ecc = {};
+	struct persistent_ram_zone *prz;
+	char label[] = "ramoops:pmsg";
+	u32 record_sz = 0, console_sz = 0, ftrace_sz = 0;
+	u32 pmsg_sz = 0, devinfo_sz = 0, ecc_sz = 0, memtype = 0;
+	size_t mem_sz, dump_mem_sz, dump_used = 0;
+	phys_addr_t mprz_paddr;
+
+	if (early_mprz)
+		return;
+
+	np = of_find_compatible_node(NULL, NULL, "ramoops");
+	if (!np || !of_device_is_available(np))
+		return;
+
+	if (of_address_to_resource(np, 0, &res))
+		return;
+
+	mem_sz = resource_size(&res);
+	memtype = of_property_read_bool(np, "unbuffered");
+	of_property_read_u32(np, "mem-type", &memtype);
+	of_property_read_u32(np, "record-size", &record_sz);
+	of_property_read_u32(np, "console-size", &console_sz);
+	of_property_read_u32(np, "ftrace-size", &ftrace_sz);
+	of_property_read_u32(np, "pmsg-size", &pmsg_sz);
+	of_property_read_u32(np, "devinfo-size", &devinfo_sz);
+	of_property_read_u32(np, "ecc-size", &ecc_sz);
+
+	if (record_sz && !is_power_of_2(record_sz))
+		record_sz = rounddown_pow_of_two(record_sz);
+	if (console_sz && !is_power_of_2(console_sz))
+		console_sz = rounddown_pow_of_two(console_sz);
+	if (ftrace_sz && !is_power_of_2(ftrace_sz))
+		ftrace_sz = rounddown_pow_of_two(ftrace_sz);
+	if (pmsg_sz && !is_power_of_2(pmsg_sz))
+		pmsg_sz = rounddown_pow_of_two(pmsg_sz);
+	if (devinfo_sz && !is_power_of_2(devinfo_sz))
+		devinfo_sz = rounddown_pow_of_two(devinfo_sz);
+
+	if (!pmsg_sz || (size_t)console_sz + ftrace_sz + pmsg_sz + devinfo_sz > mem_sz)
+		return;
+
+	dump_mem_sz = mem_sz - console_sz - ftrace_sz - pmsg_sz - devinfo_sz;
+	if (record_sz)
+		dump_used = (dump_mem_sz / record_sz) * record_sz;
+
+	mprz_paddr = res.start + dump_used + console_sz + ftrace_sz;
+	if (mprz_paddr + pmsg_sz > res.start + mem_sz)
+		return;
+
+	ecc.ecc_size = ecc_sz;
+	prz = persistent_ram_new(mprz_paddr, pmsg_sz, 0, &ecc, memtype,
+				 PRZ_FLAG_ZAP_OLD, label);
+	if (IS_ERR(prz))
+		return;
+
+	prz->type = PSTORE_TYPE_PMSG;
+	early_mprz = prz;
+	WRITE_ONCE(boot_trace_active, true);
+}
+
+void notrace ramoops_boot_trace(const char *fmt, ...)
+{
+	unsigned long flags;
+	char line[160];
+	va_list ap;
+	int len;
+
+	if (!READ_ONCE(boot_trace_active))
+		return;
+
+	va_start(ap, fmt);
+	len = vscnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	if (len <= 0)
+		return;
+
+	raw_spin_lock_irqsave(&early_trace_lock, flags);
+	if (READ_ONCE(boot_trace_active) && early_mprz)
+		persistent_ram_write(early_mprz, line, len);
+	raw_spin_unlock_irqrestore(&early_trace_lock, flags);
+}
+
+void ramoops_boot_trace_stop(void)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&early_trace_lock, flags);
+	WRITE_ONCE(boot_trace_active, false);
+	raw_spin_unlock_irqrestore(&early_trace_lock, flags);
+}
+
+static void ramoops_detach_early_mprz(struct persistent_ram_zone *mprz)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&early_trace_lock, flags);
+	if (mprz && early_mprz == mprz) {
+		WRITE_ONCE(boot_trace_active, false);
+		early_mprz = NULL;
+	}
+	raw_spin_unlock_irqrestore(&early_trace_lock, flags);
+}
 
 static int ramoops_pstore_open(struct pstore_info *psi)
 {
@@ -821,10 +935,16 @@ static int ramoops_probe(struct platform_device *pdev)
 	if (err)
 		goto fail_init;
 
-	err = ramoops_init_prz("pmsg", dev, cxt, &cxt->mprz, &paddr,
-				cxt->pmsg_size, 0);
-	if (err)
-		goto fail_init;
+	if (early_mprz && cxt->pmsg_size &&
+	    early_mprz->paddr == paddr && early_mprz->size == cxt->pmsg_size) {
+		cxt->mprz = early_mprz;
+		paddr += cxt->pmsg_size;
+	} else {
+		err = ramoops_init_prz("pmsg", dev, cxt, &cxt->mprz, &paddr,
+				       cxt->pmsg_size, 0);
+		if (err)
+			goto fail_init;
+	}
 
 	err = ramoops_init_prz("devinfo", dev, cxt, &cxt->devprz, &paddr,
 			       cxt->devinfo_size, 0);
@@ -906,6 +1026,7 @@ fail_buf:
 fail_clear:
 	cxt->pstore.bufsize = 0;
 fail_init:
+	ramoops_detach_early_mprz(cxt->mprz);
 	ramoops_free_przs(cxt);
 fail_out:
 	return err;
@@ -917,6 +1038,8 @@ static void ramoops_remove(struct platform_device *pdev)
 
 	if (&pdev->dev != cxt->bound_dev)
 		return;
+
+	ramoops_detach_early_mprz(cxt->mprz);
 
 	pstore_unregister(&cxt->pstore);
 
