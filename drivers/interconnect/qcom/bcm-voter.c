@@ -19,26 +19,6 @@
 static LIST_HEAD(bcm_voters);
 static DEFINE_MUTEX(bcm_voter_lock);
 
-/**
- * struct bcm_voter - Bus Clock Manager voter
- * @dev: reference to the device that communicates with the BCM
- * @np: reference to the device node to match bcm voters
- * @lock: mutex to protect commit and wake/sleep lists in the voter
- * @commit_list: list containing bcms to be committed to hardware
- * @ws_list: list containing bcms that have different wake/sleep votes
- * @voter_node: list of bcm voters
- * @tcs_wait: mask for which buckets require TCS completion
- */
-struct bcm_voter {
-	struct device *dev;
-	struct device_node *np;
-	struct mutex lock;
-	struct list_head commit_list;
-	struct list_head ws_list;
-	struct list_head voter_node;
-	u32 tcs_wait;
-};
-
 static int cmp_vcd(void *priv, const struct list_head *a, const struct list_head *b)
 {
 	const struct qcom_icc_bcm *bcm_a = list_entry(a, struct qcom_icc_bcm, list);
@@ -144,14 +124,14 @@ static inline void tcs_cmd_gen(struct tcs_cmd *cmd, u64 vote_x, u64 vote_y,
 
 static void tcs_list_gen(struct bcm_voter *voter, int bucket,
 			 struct tcs_cmd tcs_list[MAX_VCD],
-			 int n[MAX_VCD + 1])
+			 u32 n[MAX_VCD + 1])
 {
 	struct list_head *bcm_list = &voter->commit_list;
 	struct qcom_icc_bcm *bcm;
 	bool commit, wait;
 	size_t idx = 0, batch = 0, cur_vcd_size = 0;
 
-	memset(n, 0, sizeof(int) * (MAX_VCD + 1));
+	memset(n, 0, sizeof(*n) * (MAX_VCD + 1));
 
 	list_for_each_entry(bcm, bcm_list, list) {
 		commit = false;
@@ -266,8 +246,8 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 {
 	struct qcom_icc_bcm *bcm;
 	struct qcom_icc_bcm *bcm_tmp;
-	int commit_idx[MAX_VCD + 1];
-	struct tcs_cmd cmds[MAX_BCMS];
+	u32 commit_idx[MAX_VCD + 1];
+	struct tcs_cmd cmds[MAX_BCMS], sleep_cmds[MAX_BCMS];
 	int ret = 0;
 
 	if (!voter)
@@ -299,13 +279,11 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 	if (!commit_idx[0])
 		goto out;
 
-	rpmh_invalidate(voter->dev);
-
 	ret = rpmh_write_batch(voter->dev, RPMH_ACTIVE_ONLY_STATE,
 			       cmds, commit_idx);
 	if (ret) {
 		pr_err("Error sending AMC RPMH requests (%d)\n", ret);
-		goto out;
+		goto unlock;
 	}
 
 	list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list)
@@ -326,31 +304,21 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 			list_del_init(&bcm->ws_list);
 	}
 
-	if (list_empty(&voter->commit_list))
-		goto out;
-
 	list_sort(NULL, &voter->commit_list, cmp_vcd);
-
 	tcs_list_gen(voter, QCOM_ICC_BUCKET_WAKE, cmds, commit_idx);
+	tcs_list_gen(voter, QCOM_ICC_BUCKET_SLEEP, sleep_cmds, commit_idx);
 
-	ret = rpmh_write_batch(voter->dev, RPMH_WAKE_ONLY_STATE, cmds, commit_idx);
+	ret = rpmh_write_sleep_wake_batch(voter->dev, sleep_cmds, cmds, commit_idx);
 	if (ret) {
-		pr_err("Error sending WAKE RPMH requests (%d)\n", ret);
-		goto out;
-	}
-
-	tcs_list_gen(voter, QCOM_ICC_BUCKET_SLEEP, cmds, commit_idx);
-
-	ret = rpmh_write_batch(voter->dev, RPMH_SLEEP_STATE, cmds, commit_idx);
-	if (ret) {
-		pr_err("Error sending SLEEP RPMH requests (%d)\n", ret);
-		goto out;
+		pr_err("Error caching WAKE/SLEEP RPMH requests (%d)\n", ret);
+		goto unlock;
 	}
 
 out:
 	list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list)
 		list_del_init(&bcm->list);
 
+unlock:
 	mutex_unlock(&voter->lock);
 	return ret;
 }
@@ -384,7 +352,7 @@ static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 
 static const struct of_device_id bcm_voter_of_match[] = {
 	{ .compatible = "qcom,bcm-voter" },
-	{ }
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, bcm_voter_of_match);
 

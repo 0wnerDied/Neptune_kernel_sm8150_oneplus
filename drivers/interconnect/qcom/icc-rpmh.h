@@ -25,6 +25,7 @@
  * @regmap: used for QoS, register access
  * @clks : clks required for register access
  * @num_clks: number of @clks
+ * @deferred_qos: master whose QoS clocks need an active bandwidth vote
  */
 struct qcom_icc_provider {
 	struct icc_provider provider;
@@ -37,20 +38,7 @@ struct qcom_icc_provider {
 	struct regmap *regmap;
 	struct clk_bulk_data *clks;
 	int num_clks;
-};
-
-/**
- * struct bcm_db - Auxiliary data pertaining to each Bus Clock Manager (BCM)
- * @unit: divisor used to convert bytes/sec bw value to an RPMh msg
- * @width: multiplier used to convert bytes/sec bw value to an RPMh msg
- * @vcd: virtual clock domain that this bcm belongs to
- * @reserved: reserved field
- */
-struct bcm_db {
-	__le32 unit;
-	__le16 width;
-	u8 vcd;
-	u8 reserved;
+	const struct qcom_icc_node *deferred_qos;
 };
 
 #define MAX_PORTS		4
@@ -64,6 +52,7 @@ struct bcm_db {
  * override by @prio
  * @num_ports: number of @ports
  * @port_offsets: qos register offsets
+ * @bcm: optional BCM that must be active during register access
  */
 struct qcom_icc_qosbox {
 	const u32 prio;
@@ -71,6 +60,7 @@ struct qcom_icc_qosbox {
 	const bool prio_fwd_disable;
 	const u32 num_ports;
 	const u32 port_offsets[MAX_PORTS];
+	const struct qcom_icc_bcm *bcm;
 };
 
 #define MAX_LINKS		128
@@ -91,6 +81,7 @@ struct qcom_icc_qosbox {
  * @bcms: list of bcms associated with this logical node
  * @num_bcms: num of @bcms
  * @qosbox: QoS config data associated with node
+ * @active_only: restrict default untagged requests to active-only buckets
  */
 struct qcom_icc_node {
 	const char *name;
@@ -103,6 +94,7 @@ struct qcom_icc_node {
 	struct qcom_icc_bcm *bcms[MAX_BCM_PER_NODE];
 	size_t num_bcms;
 	const struct qcom_icc_qosbox *qosbox;
+	bool active_only;
 	struct qcom_icc_node *link_nodes[];
 };
 
@@ -135,7 +127,11 @@ struct qcom_icc_bcm {
 	u32 enable_mask;
 	bool dirty;
 	bool keepalive;
-	struct bcm_db aux_data;
+	struct {
+		u32 unit;
+		u16 width;
+		u8 vcd;
+	} aux_data;
 	struct list_head list;
 	struct list_head ws_list;
 	size_t num_nodes;
@@ -154,6 +150,7 @@ struct qcom_icc_desc {
 	struct qcom_icc_bcm * const *bcms;
 	size_t num_bcms;
 	bool qos_requires_clocks;
+	const struct qcom_icc_node *deferred_qos;
 };
 
 int qcom_icc_aggregate(struct icc_node *node, u32 tag, u32 avg_bw,

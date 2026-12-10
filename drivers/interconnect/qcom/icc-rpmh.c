@@ -11,6 +11,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/slab.h>
 
 #include "bcm-voter.h"
@@ -28,25 +29,23 @@
  * @qp: qcom icc provider to which @node belongs
  * @node: qcom icc node to operate on
  */
-static void qcom_icc_set_qos(struct qcom_icc_provider *qp,
-			     struct qcom_icc_node *node)
+static int qcom_icc_set_qos(struct qcom_icc_provider *qp,
+			    const struct qcom_icc_node *node)
 {
 	const struct qcom_icc_qosbox *qos = node->qosbox;
-	int port;
+	u32 mask = QOS_DISABLE_MASK | QOS_DFLT_PRIO_MASK | QOS_SLV_URG_MSG_EN_MASK;
+	u32 val = FIELD_PREP(QOS_DISABLE_MASK, qos->prio_fwd_disable) |
+		  FIELD_PREP(QOS_DFLT_PRIO_MASK, qos->prio) |
+		  FIELD_PREP(QOS_SLV_URG_MSG_EN_MASK, qos->urg_fwd);
+	int port, ret;
 
 	for (port = 0; port < qos->num_ports; port++) {
-		regmap_update_bits(qp->regmap, QOSGEN_MAINCTL_LO(qos, port),
-				   QOS_DISABLE_MASK,
-				   FIELD_PREP(QOS_DISABLE_MASK, qos->prio_fwd_disable));
-
-		regmap_update_bits(qp->regmap, QOSGEN_MAINCTL_LO(qos, port),
-				   QOS_DFLT_PRIO_MASK,
-				   FIELD_PREP(QOS_DFLT_PRIO_MASK, qos->prio));
-
-		regmap_update_bits(qp->regmap, QOSGEN_MAINCTL_LO(qos, port),
-				   QOS_SLV_URG_MSG_EN_MASK,
-				   FIELD_PREP(QOS_SLV_URG_MSG_EN_MASK, qos->urg_fwd));
+		ret = regmap_update_bits(qp->regmap, QOSGEN_MAINCTL_LO(qos, port), mask, val);
+		if (ret)
+			return ret;
 	}
+
+	return 0;
 }
 
 /**
@@ -130,11 +129,58 @@ int qcom_icc_set(struct icc_node *src, struct icc_node *dst)
 
 	qp = to_qcom_provider(node->provider);
 
-	qcom_icc_bcm_voter_commit(qp->voter);
-
-	return 0;
+	return qcom_icc_bcm_voter_commit(qp->voter);
 }
 EXPORT_SYMBOL_GPL(qcom_icc_set);
+
+/* IPA holds its memory path and IP0 clock across the first QoS write. */
+int oneplus_sm8150_ipa_set_qos(struct device *dev, struct clk *core)
+{
+	struct icc_node_data *data __free(kfree) = NULL;
+	struct qcom_icc_provider *qp;
+	struct of_phandle_args args;
+	int index, ret;
+
+	index = of_property_match_string(dev->of_node, "interconnect-names", "memory");
+	if (index < 0)
+		return index;
+
+	ret = of_parse_phandle_with_args(dev->of_node, "interconnects",
+					 "#interconnect-cells", 2 * index, &args);
+	if (ret)
+		return ret;
+
+	data = of_icc_get_from_provider(&args);
+	of_node_put(args.np);
+	if (IS_ERR(data))
+		return PTR_ERR(data);
+	if (data->node->provider->set != qcom_icc_set)
+		return -EINVAL;
+
+	qp = to_qcom_provider(data->node->provider);
+	if (!qp->deferred_qos)
+		return 0;
+	if (qp->deferred_qos != data->node->data || qp->num_clks != 1 ||
+	    !clk_is_match(qp->clks[0].clk, core))
+		return -EINVAL;
+
+	return qcom_icc_set_qos(qp, qp->deferred_qos);
+}
+EXPORT_SYMBOL_GPL(oneplus_sm8150_ipa_set_qos);
+
+/**
+ * struct bcm_db - Auxiliary data pertaining to each Bus Clock Manager (BCM)
+ * @unit: divisor used to convert bytes/sec bw value to an RPMh msg
+ * @width: multiplier used to convert bytes/sec bw value to an RPMh msg
+ * @vcd: virtual clock domain that this bcm belongs to
+ * @reserved: reserved field
+ */
+struct bcm_db {
+	__le32 unit;
+	__le16 width;
+	u8 vcd;
+	u8 reserved;
+};
 
 /**
  * qcom_icc_bcm_init - populates bcm aux data and connect qnodes
@@ -176,7 +222,6 @@ int qcom_icc_bcm_init(struct qcom_icc_bcm *bcm, struct device *dev)
 	bcm->aux_data.unit = le32_to_cpu(data->unit);
 	bcm->aux_data.width = le16_to_cpu(data->width);
 	bcm->aux_data.vcd = data->vcd;
-	bcm->aux_data.reserved = data->reserved;
 	INIT_LIST_HEAD(&bcm->list);
 	INIT_LIST_HEAD(&bcm->ws_list);
 
@@ -202,11 +247,12 @@ EXPORT_SYMBOL_GPL(qcom_icc_bcm_init);
  */
 static int qcom_icc_rpmh_configure_qos(struct qcom_icc_provider *qp)
 {
+	int num_clks = qp->deferred_qos ? 0 : qp->num_clks;
 	struct qcom_icc_node *qnode;
 	size_t i;
 	int ret;
 
-	ret = clk_bulk_prepare_enable(qp->num_clks, qp->clks);
+	ret = clk_bulk_prepare_enable(num_clks, qp->clks);
 	if (ret)
 		return ret;
 
@@ -215,13 +261,49 @@ static int qcom_icc_rpmh_configure_qos(struct qcom_icc_provider *qp)
 		if (!qnode)
 			continue;
 
-		if (qnode->qosbox)
-			qcom_icc_set_qos(qp, qnode);
+		if (!qnode->qosbox || qnode == qp->deferred_qos)
+			continue;
+
+		if (qnode->qosbox->bcm) {
+			const struct qcom_icc_bcm *bcm = qnode->qosbox->bcm;
+
+			/* Never flush another path's partial aggregation from probe. */
+			guard(mutex)(&qp->voter->lock);
+			if (!bcm->vote_y[QCOM_ICC_BUCKET_AMC] || !list_empty(&bcm->list)) {
+				dev_warn_ratelimited(qp->dev, "Skipping %s QoS without an active %s vote\n",
+						     qnode->name, bcm->name);
+				continue;
+			}
+
+			ret = qcom_icc_set_qos(qp, qnode);
+		} else {
+			ret = qcom_icc_set_qos(qp, qnode);
+		}
+		if (ret)
+			break;
 	}
 
-	clk_bulk_disable_unprepare(qp->num_clks, qp->clks);
+	clk_bulk_disable_unprepare(num_clks, qp->clks);
 
 	return ret;
+}
+
+static struct icc_node_data *
+qcom_icc_rpmh_xlate_extended(const struct of_phandle_args *spec, void *data)
+{
+	struct icc_node_data *ndata;
+	struct qcom_icc_node *qn;
+
+	ndata = qcom_icc_xlate_extended(spec, data);
+	if (IS_ERR(ndata))
+		return ndata;
+
+	qn = ndata->node->data;
+	if (qn && qn->active_only &&
+	    (!ndata->tag || ndata->tag == QCOM_ICC_TAG_ALWAYS))
+		ndata->tag = QCOM_ICC_TAG_ACTIVE_ONLY;
+
+	return ndata;
 }
 
 int qcom_icc_rpmh_probe(struct platform_device *pdev)
@@ -257,7 +339,7 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 	provider->set = qcom_icc_set;
 	provider->pre_aggregate = qcom_icc_pre_aggregate;
 	provider->aggregate = qcom_icc_aggregate;
-	provider->xlate_extended = qcom_icc_xlate_extended;
+	provider->xlate_extended = qcom_icc_rpmh_xlate_extended;
 	provider->data = data;
 
 	icc_provider_init(provider);
@@ -271,6 +353,12 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 	qp->voter = of_bcm_voter_get(qp->dev, NULL);
 	if (IS_ERR(qp->voter))
 		return PTR_ERR(qp->voter);
+
+	if (desc->config) {
+		qp->num_clks = devm_clk_bulk_get_all(qp->dev, &qp->clks);
+		if (qp->num_clks == -EPROBE_DEFER)
+			return dev_err_probe(dev, qp->num_clks, "Failed to get QoS clocks\n");
+	}
 
 	for (i = 0; i < qp->num_bcms; i++)
 		qcom_icc_bcm_init(qp->bcms[i], dev);
@@ -323,15 +411,12 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 			}
 		}
 
-		qp->num_clks = devm_clk_bulk_get_all(qp->dev, &qp->clks);
-		if (qp->num_clks == -EPROBE_DEFER)
-			return dev_err_probe(dev, qp->num_clks, "Failed to get QoS clocks\n");
-
 		if (qp->num_clks < 0 || (!qp->num_clks && desc->qos_requires_clocks)) {
 			dev_info(dev, "Skipping QoS, failed to get clk: %d\n", qp->num_clks);
 			goto skip_qos_config;
 		}
 
+		qp->deferred_qos = desc->deferred_qos;
 		ret = qcom_icc_rpmh_configure_qos(qp);
 		if (ret)
 			dev_info(dev, "Failed to program QoS: %d\n", ret);
