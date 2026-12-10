@@ -16,6 +16,8 @@
 #include <linux/export.h>
 #include <linux/extable.h>
 #include <linux/module.h>
+#include <linux/pstore_ram.h>
+#include <linux/qcom_early_wdt.h>
 #include <linux/proc_fs.h>
 #include <linux/binfmts.h>
 #include <linux/kernel.h>
@@ -1047,6 +1049,8 @@ void start_kernel(void)
 	sort_main_extable();
 	trap_init();
 	mm_core_init();
+	ramoops_early_trace_init();
+	ramoops_boot_trace("STAGE mm_core_init\n");
 	maple_tree_init();
 	poking_init();
 	ftrace_init();
@@ -1060,6 +1064,7 @@ void start_kernel(void)
 	 * time - but meanwhile we still have a functioning scheduler.
 	 */
 	sched_init();
+	ramoops_boot_trace("STAGE sched_init\n");
 
 	if (WARN(!irqs_disabled(),
 		 "Interrupts were enabled *very* early, fixing it\n"))
@@ -1092,6 +1097,7 @@ void start_kernel(void)
 	/* init some links before init_ISA_irqs() */
 	early_irq_init();
 	init_IRQ();
+	ramoops_boot_trace("STAGE init_IRQ\n");
 	tick_init();
 	rcu_init_nohz();
 	timers_init();
@@ -1101,6 +1107,7 @@ void start_kernel(void)
 	vdso_setup_data_pages();
 	timekeeping_init();
 	time_init();
+	ramoops_boot_trace("STAGE time_init\n");
 
 	/* This must be after timekeeping is initialized */
 	random_init();
@@ -1116,6 +1123,7 @@ void start_kernel(void)
 
 	early_boot_irqs_disabled = false;
 	local_irq_enable();
+	ramoops_boot_trace("STAGE local_irq_enable\n");
 
 	kmem_cache_init_late();
 
@@ -1125,6 +1133,7 @@ void start_kernel(void)
 	 * this. But we do want output early, in case something goes wrong.
 	 */
 	console_init();
+	ramoops_boot_trace("STAGE console_init\n");
 	if (panic_later)
 		panic("Too many boot %s vars at `%s'", panic_later,
 		      panic_param);
@@ -1187,6 +1196,7 @@ void start_kernel(void)
 	kcsan_init();
 
 	/* Do the rest non-__init'ed, we're now alive */
+	ramoops_boot_trace("STAGE rest_init\n");
 	rest_init();
 
 	/*
@@ -1359,7 +1369,15 @@ int __init_or_module do_one_initcall(initcall_t fn)
 		return -EPERM;
 
 	do_trace_initcall_start(fn);
+	if (system_state < SYSTEM_RUNNING) {
+		ramoops_boot_trace("> %pS\n", fn);
+		qcom_early_wdt_pet();
+	}
 	ret = fn();
+	if (system_state < SYSTEM_RUNNING) {
+		ramoops_boot_trace("< %pS %d\n", fn, ret);
+		qcom_early_wdt_pet();
+	}
 	do_trace_initcall_finish(fn, ret);
 
 	msgbuf[0] = 0;
@@ -1472,6 +1490,7 @@ static void __init do_pre_smp_initcalls(void)
 static int run_init_process(const char *init_filename)
 {
 	const char *const *p;
+	int ret;
 
 	argv_init[0] = init_filename;
 	pr_info("Run %s as init process\n", init_filename);
@@ -1481,7 +1500,11 @@ static int run_init_process(const char *init_filename)
 	pr_debug("  with environment:\n");
 	for (p = envp_init; *p; p++)
 		pr_debug("    %s\n", *p);
-	return kernel_execve(init_filename, argv_init, envp_init);
+
+	ret = kernel_execve(init_filename, argv_init, envp_init);
+	if (!ret)
+		qcom_early_wdt_complete_boot();
+	return ret;
 }
 
 static int try_to_run_init_process(const char *init_filename)
@@ -1564,7 +1587,9 @@ static int __ref kernel_init(void *unused)
 
 	kernel_init_freeable();
 	/* need to finish all async __init code before freeing the memory */
+	ramoops_boot_trace("STAGE async_wait\n");
 	async_synchronize_full();
+	ramoops_boot_trace("STAGE async_done\n");
 
 	system_state = SYSTEM_FREEING_INITMEM;
 	kprobe_free_init_mem();
@@ -1581,6 +1606,8 @@ static int __ref kernel_init(void *unused)
 	pti_finalize();
 
 	system_state = SYSTEM_RUNNING;
+	ramoops_boot_trace("STAGE userspace_init\n");
+	ramoops_boot_trace_stop();
 	numa_default_policy();
 
 	rcu_end_inkernel_boot();
@@ -1661,10 +1688,13 @@ static noinline void __init kernel_init_freeable(void)
 
 	init_mm_internals();
 
+	ramoops_boot_trace("STAGE pre_smp_initcalls\n");
 	do_pre_smp_initcalls();
 	lockup_detector_init();
 
+	ramoops_boot_trace("STAGE smp_init_begin\n");
 	smp_init();
+	ramoops_boot_trace("STAGE smp_init_done\n");
 	sched_init_smp();
 
 	workqueue_init_topology();
@@ -1672,11 +1702,14 @@ static noinline void __init kernel_init_freeable(void)
 	padata_init();
 	page_alloc_init_late();
 
+	ramoops_boot_trace("STAGE do_basic_setup\n");
 	do_basic_setup();
+	ramoops_boot_trace("STAGE initcalls_done\n");
 
 	kunit_run_all_tests();
 
 	wait_for_initramfs();
+	ramoops_boot_trace("STAGE console_on_rootfs\n");
 	console_on_rootfs();
 
 	/*
@@ -1685,6 +1718,7 @@ static noinline void __init kernel_init_freeable(void)
 	 */
 	int ramdisk_command_access;
 	ramdisk_command_access = init_eaccess(ramdisk_execute_command);
+	ramoops_boot_trace("STAGE init_eaccess %d\n", ramdisk_command_access);
 	if (ramdisk_command_access != 0) {
 		if (ramdisk_execute_command_set)
 			pr_warn("check access for rdinit=%s failed: %i, ignoring\n",
