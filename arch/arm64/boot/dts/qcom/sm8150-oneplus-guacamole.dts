@@ -21,6 +21,12 @@
 		serial0 = &uart2;
 	};
 
+	smp2p-sleepstate {
+		compatible = "qcom,sm8150-smp2p-sleepstate";
+		interrupts-extended = <&slpi_sleepstate_in 0 IRQ_TYPE_EDGE_RISING>;
+		qcom,smem-states = <&slpi_sleepstate_out 12>;
+	};
+
 	chosen {
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -91,5 +97,21 @@
 	status = "okay";
 &gpucc {
 	qcom,qmp = <&aoss_qmp>;
+&slpi_smp2p {
+	wakeup-source;
+
+	slpi_sleepstate_out: sleepstate-out {
+		qcom,entry-name = "sleepstate";
+		#qcom,smem-state-cells = <1>;
+	};
+
+	slpi_sleepstate_in: sleepstate-in {
+		qcom,entry-name = "sleepstate_see";
+		interrupt-controller;
+		#address-cells = <0>;
+		#interrupt-cells = <2>;
+	};
+};
+
 };
 

@@ -212,6 +212,17 @@ config QCOM_SMP2P
 	  Say yes here to support the Qualcomm Shared Memory Point to Point
 	  protocol.
 
+config QCOM_SMP2P_SLEEPSTATE
+	tristate "Qualcomm SMP2P sleep state exchange"
+	depends on QCOM_SMP2P && SUSPEND
+	help
+	  Report the application processor awake bit to the sensor DSP
+	  when entering and leaving system suspend. Inbound notifications
+	  from the DSP keep the system awake for sensor event delivery.
+
+	  To compile this driver as a module, choose M here. The module
+	  will be called smp2p_sleepstate.
+
 config QCOM_SMSM
 	tristate "Qualcomm Shared Memory State Machine"
 	depends on MAILBOX
