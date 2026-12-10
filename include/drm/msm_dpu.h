@@ -8,6 +8,16 @@
 
 struct drm_connector;
 struct drm_display_mode;
+struct mipi_dsi_host;
+
+#if IS_REACHABLE(CONFIG_DRM_MSM) && IS_ENABLED(CONFIG_DRM_MSM_DSI)
+bool msm_dsi_has_boot_link(struct mipi_dsi_host *host);
+#else
+static inline bool msm_dsi_has_boot_link(struct mipi_dsi_host *host)
+{
+	return false;
+}
+#endif
 
 enum msm_dpu_panel_power_state {
 	MSM_DPU_PANEL_OFF,
