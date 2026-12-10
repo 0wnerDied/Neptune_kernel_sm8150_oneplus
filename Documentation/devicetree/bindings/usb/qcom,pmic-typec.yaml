@@ -85,6 +85,8 @@ properties:
   vdd-pdphy-supply:
     description: VDD regulator supply to the PDPHY.
 
+  wakeup-source: true
+
 required:
   - compatible
   - reg
