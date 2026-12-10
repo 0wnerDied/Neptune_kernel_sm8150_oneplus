@@ -55,6 +55,16 @@ config QCOM_SPMI_TEMP_ALARM
 	  real time die temperature if an ADC is present or an estimate of the
 	  temperature based upon the over temperature stage value.
 
+config QCOM_BCL_V5
+	tristate "Qualcomm PMIC5 battery current limit monitor"
+	depends on OF && SPMI
+	select REGMAP_SPMI
+	help
+	  Report the battery voltage mitigation levels of the PMIC5 BCL
+	  monitor to the thermal framework. The monitor raises an interrupt
+	  on low battery voltage. Thermal zones can then reduce the load
+	  from processors and other devices until battery voltage recovers.
+
 config QCOM_LMH
 	tristate "Qualcomm Limits Management Hardware"
 	depends on ARCH_QCOM || COMPILE_TEST
