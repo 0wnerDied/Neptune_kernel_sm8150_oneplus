@@ -712,15 +712,14 @@ static void dpu_crtc_frame_event_work(struct kthread_work *work)
 	if (fevent->event & (DPU_ENCODER_FRAME_EVENT_DONE
 				| DPU_ENCODER_FRAME_EVENT_ERROR
 				| DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)) {
+		int pending = atomic_dec_if_positive(&dpu_crtc->frame_pending);
 
-		if (atomic_read(&dpu_crtc->frame_pending) < 1) {
-			/* ignore vblank when not pending */
-		} else if (atomic_dec_return(&dpu_crtc->frame_pending) == 0) {
+		if (!pending) {
 			/* release bandwidth and other resources */
 			trace_dpu_crtc_frame_event_done(DRMID(crtc),
 							fevent->event);
 			dpu_core_perf_crtc_release_bw(crtc);
-		} else {
+		} else if (pending > 0) {
 			trace_dpu_crtc_frame_event_more_pending(DRMID(crtc),
 								fevent->event);
 		}
@@ -1179,6 +1178,23 @@ static int dpu_crtc_prepare_dc_dimming(struct drm_crtc *crtc)
 	return ret;
 }
 
+static void dpu_crtc_begin_frame(struct dpu_crtc *dpu_crtc, int events)
+{
+	struct drm_crtc *crtc = &dpu_crtc->base;
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+
+	reinit_completion(&dpu_crtc->frame_done_comp);
+	/* Keep a vote across completion of the previous in-flight frame. */
+	atomic_inc(&kms->bandwidth_ref);
+	if (atomic_add_return(events, &dpu_crtc->frame_pending) == events) {
+		DRM_DEBUG_ATOMIC("crtc%d first commit\n", crtc->base.id);
+	} else {
+		atomic_dec(&kms->bandwidth_ref);
+		DRM_DEBUG_ATOMIC("crtc%d commit\n", crtc->base.id);
+	}
+	dpu_crtc->play_count++;
+}
+
 static int dpu_crtc_kickoff_clone_mode(struct drm_crtc *crtc)
 {
 	struct drm_encoder *encoder;
@@ -1206,6 +1222,7 @@ static int dpu_crtc_kickoff_clone_mode(struct drm_crtc *crtc)
 		dpu_crtc_prepare_dc_dimming(crtc);
 	dpu_vbif_clear_errors(dpu_kms);
 
+	dpu_crtc_begin_frame(to_dpu_crtc(crtc), 2);
 	/*
 	 * Kickoff real time encoder last as it's the encoder that
 	 * will do the flush
@@ -1218,20 +1235,6 @@ static int dpu_crtc_kickoff_clone_mode(struct drm_crtc *crtc)
 	dpu_encoder_start_frame_done_timer(rt_encoder);
 
 	return 0;
-}
-
-static void dpu_crtc_begin_frame(struct dpu_crtc *dpu_crtc)
-{
-	struct drm_crtc *crtc = &dpu_crtc->base;
-
-	reinit_completion(&dpu_crtc->frame_done_comp);
-	if (atomic_inc_return(&dpu_crtc->frame_pending) == 1) {
-		/* acquire bandwidth and other resources */
-		DRM_DEBUG_ATOMIC("crtc%d first commit\n", crtc->base.id);
-	} else {
-		DRM_DEBUG_ATOMIC("crtc%d commit\n", crtc->base.id);
-	}
-	dpu_crtc->play_count++;
 }
 
 static int dpu_crtc_fingerprint_hbm_off(struct dpu_kms *kms, struct drm_crtc *crtc,
@@ -1283,7 +1286,7 @@ static bool dpu_crtc_kickoff_fingerprint(struct drm_crtc *crtc,
 	if (!cstate->fingerprint_press_visible && !kms->fingerprint_ready)
 		return false;
 
-	dpu_crtc_begin_frame(to_dpu_crtc(crtc));
+	dpu_crtc_begin_frame(to_dpu_crtc(crtc), 1);
 	ret = dpu_encoder_kickoff_and_wait_for_transfer(encoder);
 	if (ret) {
 		dpu_crtc_fingerprint_hbm_off(kms, crtc, scene, false);
@@ -1322,7 +1325,7 @@ static bool dpu_crtc_kickoff_fingerprint_release(struct drm_crtc *crtc,
 	if (!wait || ret)
 		return false;
 
-	dpu_crtc_begin_frame(to_dpu_crtc(crtc));
+	dpu_crtc_begin_frame(to_dpu_crtc(crtc), 1);
 	ret = dpu_encoder_kickoff_and_wait_for_transfer(encoder);
 	kms->fingerprint_ops->report_ready(kms->fingerprint_data, false);
 	kms->fingerprint_ready = false;
@@ -1336,7 +1339,7 @@ static void dpu_crtc_kickoff_dc_dimming(struct drm_crtc *crtc, struct drm_encode
 	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
 	int ret;
 
-	dpu_crtc_begin_frame(to_dpu_crtc(crtc));
+	dpu_crtc_begin_frame(to_dpu_crtc(crtc), 1);
 	ret = dpu_encoder_kickoff_and_wait_for_transfer(encoder);
 	if (!ret) {
 		scoped_guard(mutex, &kms->fingerprint_lock) {
@@ -1490,12 +1493,11 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 				if (submitted)
 					goto end;
 			}
+			dpu_crtc_begin_frame(dpu_crtc, 1);
 			dpu_encoder_kickoff(encoder);
 			dpu_encoder_start_frame_done_timer(encoder);
 		}
 	}
-
-	dpu_crtc_begin_frame(dpu_crtc);
 
 end:
 	DPU_ATRACE_END("crtc_commit");
@@ -1571,6 +1573,7 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	struct drm_encoder *encoder;
 	unsigned long flags;
 	bool release_bandwidth = false;
+	int pending;
 
 	DRM_DEBUG_KMS("crtc%d\n", crtc->base.id);
 
@@ -1642,13 +1645,13 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	dpu_crtc->applied_dc_pcc = (struct msm_dpu_dc_dimming){};
 	dpu_crtc->applied_dc_dither = false;
 
-	if (atomic_read(&dpu_crtc->frame_pending)) {
-		trace_dpu_crtc_disable_frame_pending(DRMID(crtc),
-				     atomic_read(&dpu_crtc->frame_pending));
-		if (release_bandwidth)
-			dpu_core_perf_crtc_release_bw(crtc);
-		atomic_set(&dpu_crtc->frame_pending, 0);
+	pending = atomic_xchg(&dpu_crtc->frame_pending, 0);
+	if (pending) {
+		trace_dpu_crtc_disable_frame_pending(DRMID(crtc), pending);
+		dpu_core_perf_crtc_release_bw(crtc);
 	}
+	if (release_bandwidth)
+		dpu_core_perf_crtc_release_bw(crtc);
 
 	dpu_core_perf_crtc_update(crtc, 0);
 
@@ -2238,15 +2241,6 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 
 	if (protected_scanout && !dpu_crtc_has_only_internal_output(crtc_state))
 		return -EACCES;
-
-	atomic_inc(&_dpu_crtc_get_kms(crtc)->bandwidth_ref);
-
-	rc = dpu_core_perf_crtc_check(crtc, crtc_state);
-	if (rc) {
-		DPU_ERROR("crtc%d failed performance check %d\n",
-				crtc->base.id, rc);
-		return rc;
-	}
 
 	return 0;
 }
