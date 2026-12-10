@@ -179,6 +179,8 @@ struct kgsl_pwrctrl {
 	bool gpu_bimc_interface_enabled;
 	/** @icc_path: Interconnect path for the GPU (if applicable) */
 	struct icc_path *icc_path;
+	/** @cfg_path: Interconnect path for CPU access to GPU registers */
+	struct icc_path *cfg_path;
 	/** cur_ab: The last ab voted by the driver */
 	u32 cur_ab;
 	/** @sysfs_thermal_req - PM QoS maximum frequency request from user (via sysfs) */

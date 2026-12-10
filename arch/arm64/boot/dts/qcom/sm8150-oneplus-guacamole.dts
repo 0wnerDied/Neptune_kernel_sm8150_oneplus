@@ -155,6 +155,10 @@
 	pinctrl-2 = <&debug_uart_idle>;
 	pinctrl-names = "default", "sleep", "init";
 	status = "okay";
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
+			<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
+			 &config_noc SLAVE_GRAPHICS_3D_CFG QCOM_ICC_TAG_ALWAYS>;
+	interconnect-names = "gfx-mem", "cpu-cfg";
 };
 &usb_1_hsphy {
 	qcom,hs-disconnect-bp = <2156>;
