@@ -3564,7 +3564,7 @@ static void fastrpc_cb_remove(struct platform_device *pdev)
 
 static const struct of_device_id fastrpc_match_table[] = {
 	{ .compatible = "qcom,fastrpc-compute-cb" },
-	{ }
+	{ .compatible = "" }
 };
 
 static struct platform_driver fastrpc_cb_driver = {
@@ -3937,7 +3937,7 @@ static const struct of_device_id fastrpc_rpmsg_of_match[] = {
 	{ .compatible = "qcom,kaanapali-fastrpc", .data = &kaanapali_soc_data },
 	{ .compatible = "qcom,sm8150-sdsp-fastrpc", .data = &sm8150_sdsp_soc_data },
 	{ .compatible = "qcom,fastrpc", .data = &default_soc_data },
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, fastrpc_rpmsg_of_match);
 
