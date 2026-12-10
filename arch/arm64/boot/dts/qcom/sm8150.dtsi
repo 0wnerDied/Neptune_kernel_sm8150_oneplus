@@ -17,6 +17,7 @@
 #include <dt-bindings/clock/qcom,gcc-sm8150.h>
 #include <dt-bindings/clock/qcom,gpucc-sm8150.h>
 #include <dt-bindings/clock/qcom,videocc-sm8150.h>
+#include <dt-bindings/interconnect/qcom,icc.h>
 #include <dt-bindings/interconnect/qcom,osm-l3.h>
 #include <dt-bindings/interconnect/qcom,sm8150.h>
 #include <dt-bindings/clock/qcom,sm8150-camcc.h>
@@ -611,6 +612,7 @@
 	firmware {
 		scm: scm {
 			compatible = "qcom,scm-sm8150", "qcom,scm";
+			qcom,dload-mode = <&tcsr 0x13000>;
 			#reset-cells = <1>;
 		};
 	};
@@ -908,10 +910,15 @@
 		};
 	};
 
+#ifdef SM8150_ANDROID_SOC_PATH
+	soc: soc {
+		ranges;
+#else
 	soc: soc@0 {
+		ranges = <0 0 0 0 0x10 0>;
+#endif
 		#address-cells = <2>;
 		#size-cells = <2>;
-		ranges = <0 0 0 0 0x10 0>;
 		dma-ranges = <0 0 0 0 0x10 0>;
 		compatible = "simple-bus";
 
@@ -922,8 +929,10 @@
 			#reset-cells = <1>;
 			#power-domain-cells = <1>;
 			clock-names = "bi_tcxo",
+				      "bi_tcxo_ao",
 				      "sleep_clk";
 			clocks = <&rpmhcc RPMH_CXO_CLK>,
+				 <&rpmhcc RPMH_CXO_CLK_A>,
 				 <&sleep_clk>;
 		};
 
@@ -986,6 +995,13 @@
 				reg = <0x133 0x1>;
 				bits = <5 3>;
 			};
+		};
+
+		rng: rng@793000 {
+			compatible = "qcom,prng-ee";
+			reg = <0 0x00793000 0 0x1000>;
+			clocks = <&gcc GCC_PRNG_AHB_CLK>;
+			clock-names = "core";
 		};
 
 		qupv3_id_0: geniqup@8c0000 {
@@ -1842,7 +1858,7 @@
 			interrupts = <GIC_SPI 582 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
-		dma@10a2000 {
+		dcc: dma@10a2000 {
 			compatible = "qcom,sm8150-dcc", "qcom,dcc";
 			reg = <0x0 0x010a2000 0x0 0x1000>,
 			      <0x0 0x010ad000 0x0 0x3000>;
@@ -2097,6 +2113,14 @@
 
 			iommus = <&apps_smmu 0x300 0>;
 
+			power-domains = <&gcc UFS_PHY_GDSC>;
+
+			interconnects = <&aggre1_noc MASTER_UFS_MEM QCOM_ICC_TAG_ALWAYS
+					 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
+					<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+					 &config_noc SLAVE_UFS_MEM_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
+			interconnect-names = "ufs-ddr", "cpu-ufs";
+
 			clock-names =
 				"core_clk",
 				"bus_aggr_clk",
@@ -2126,7 +2150,7 @@
 				<0 0>,
 				<0 0>,
 				<0 0>,
-				<0 300000000>;
+				<37500000 300000000>;
 
 			status = "disabled";
 		};
@@ -2224,6 +2248,11 @@
 		tcsr_regs_1: syscon@1f60000 {
 			compatible = "qcom,sm8150-tcsr", "syscon";
 			reg = <0x0 0x01f60000 0x0 0x20000>;
+		};
+
+		tcsr: syscon@1fc0000 {
+			compatible = "qcom,sm8150-tcsr", "syscon";
+			reg = <0 0x01fc0000 0 0x30000>;
 		};
 
 		remoteproc_slpi: remoteproc@2400000 {
@@ -2843,7 +2872,11 @@
 			};
 		};
 
+#ifdef SM8150_ANDROID_SOC_PATH
+		remoteproc_mpss: qcom,mss@4080000 {
+#else
 		remoteproc_mpss: remoteproc@4080000 {
+#endif
 			compatible = "qcom,sm8150-mpss-pas";
 			reg = <0x0 0x04080000 0x0 0x4040>;
 
@@ -2888,6 +2921,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -2904,6 +2938,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -2932,6 +2967,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -2960,6 +2996,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -2988,6 +3025,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3030,6 +3068,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				#address-cells = <1>;
@@ -3065,6 +3104,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3091,6 +3131,7 @@
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			arm,scatter-gather;
+			status = "disabled";
 
 			in-ports {
 				port {
@@ -3107,6 +3148,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				#address-cells = <1>;
@@ -3136,6 +3178,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3164,6 +3207,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3189,6 +3233,7 @@
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			qcom,replicator-loses-context;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3217,6 +3262,7 @@
 			clock-names = "apb_pclk";
 			arm,coresight-loses-context-with-cpu;
 			qcom,skip-power-up;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3237,6 +3283,7 @@
 			clock-names = "apb_pclk";
 			arm,coresight-loses-context-with-cpu;
 			qcom,skip-power-up;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3257,6 +3304,7 @@
 			clock-names = "apb_pclk";
 			arm,coresight-loses-context-with-cpu;
 			qcom,skip-power-up;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3277,6 +3325,7 @@
 			clock-names = "apb_pclk";
 			arm,coresight-loses-context-with-cpu;
 			qcom,skip-power-up;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3297,6 +3346,7 @@
 			clock-names = "apb_pclk";
 			arm,coresight-loses-context-with-cpu;
 			qcom,skip-power-up;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3317,6 +3367,7 @@
 			clock-names = "apb_pclk";
 			arm,coresight-loses-context-with-cpu;
 			qcom,skip-power-up;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3337,6 +3388,7 @@
 			clock-names = "apb_pclk";
 			arm,coresight-loses-context-with-cpu;
 			qcom,skip-power-up;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3357,6 +3409,7 @@
 			clock-names = "apb_pclk";
 			arm,coresight-loses-context-with-cpu;
 			qcom,skip-power-up;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3373,6 +3426,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3450,6 +3504,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3610,6 +3665,8 @@
 				 <&gcc GCC_USB3_PHY_PRIM_BCR>;
 			reset-names = "phy", "common";
 
+			refgen-supply = <&refgen>;
+
 			#clock-cells = <1>;
 			#phy-cells = <1>;
 
@@ -3713,6 +3770,104 @@
 			};
 		};
 
+		cpu_bwmon: pmu@90b6400 {
+			compatible = "qcom,sm8150-cpu-bwmon", "qcom,sdm845-bwmon";
+			reg = <0 0x090b6400 0 0x600>;
+			interrupts = <GIC_SPI 581 IRQ_TYPE_LEVEL_HIGH>;
+			operating-points-v2 = <&cpu_bwmon_opp_table>;
+			interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+					 &gem_noc SLAVE_LLCC QCOM_ICC_TAG_ACTIVE_ONLY>;
+
+			cpu_bwmon_opp_table: opp-table {
+				compatible = "operating-points-v2";
+
+				opp-0 {
+					opp-peak-kBps = <2400000>;
+				};
+
+				opp-1 {
+					opp-peak-kBps = <4800000>;
+				};
+
+				opp-2 {
+					opp-peak-kBps = <7456000>;
+				};
+
+				opp-3 {
+					opp-peak-kBps = <9600000>;
+				};
+
+				opp-4 {
+					opp-peak-kBps = <12896000>;
+				};
+
+				opp-5 {
+					opp-peak-kBps = <14928000>;
+				};
+
+				opp-6 {
+					opp-peak-kBps = <16000000>;
+				};
+			};
+		};
+
+		llcc_bwmon: pmu@90cd000 {
+			compatible = "qcom,sm8150-llcc-bwmon", "qcom,sc7280-llcc-bwmon";
+			reg = <0 0x090cd000 0 0x1000>;
+			interrupts = <GIC_SPI 81 IRQ_TYPE_LEVEL_HIGH>;
+			operating-points-v2 = <&llcc_bwmon_opp_table>;
+			interconnects = <&mc_virt MASTER_LLCC QCOM_ICC_TAG_ACTIVE_ONLY
+					 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ACTIVE_ONLY>;
+
+			llcc_bwmon_opp_table: opp-table {
+				compatible = "operating-points-v2";
+
+				opp-0 {
+					opp-peak-kBps = <800000>;
+				};
+
+				opp-1 {
+					opp-peak-kBps = <1200000>;
+				};
+
+				opp-2 {
+					opp-peak-kBps = <1804000>;
+				};
+
+				opp-3 {
+					opp-peak-kBps = <2188000>;
+				};
+
+				opp-4 {
+					opp-peak-kBps = <2724000>;
+				};
+
+				opp-5 {
+					opp-peak-kBps = <3072000>;
+				};
+
+				opp-6 {
+					opp-peak-kBps = <4068000>;
+				};
+
+				opp-7 {
+					opp-peak-kBps = <5412000>;
+				};
+
+				opp-8 {
+					opp-peak-kBps = <6220000>;
+				};
+
+				opp-9 {
+					opp-peak-kBps = <7216000>;
+				};
+
+				opp-10 {
+					opp-peak-kBps = <8368000>;
+				};
+			};
+		};
+
 		dc_noc: interconnect@9160000 {
 			compatible = "qcom,sm8150-dc-noc";
 			reg = <0 0x09160000 0 0x3200>;
@@ -3776,9 +3931,13 @@
 					<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_USB3 0>;
 			interconnect-names = "usb-ddr", "apps-usb";
 
+#ifdef SM8150_ANDROID_SOC_PATH
+			usb_1_dwc3: dwc3@a600000 {
+#else
 			usb_1_dwc3: usb@a600000 {
+#endif
 				compatible = "snps,dwc3";
-				reg = <0 0x0a600000 0 0xcd00>;
+				reg = <0 0x0a600000 0 0xe000>;
 				interrupts = <GIC_SPI 133 IRQ_TYPE_LEVEL_HIGH>;
 				iommus = <&apps_smmu 0x140 0>;
 				snps,dis_u2_susphy_quirk;
@@ -3858,7 +4017,7 @@
 
 			usb_2_dwc3: usb@a800000 {
 				compatible = "snps,dwc3";
-				reg = <0 0x0a800000 0 0xcd00>;
+				reg = <0 0x0a800000 0 0xe000>;
 				interrupts = <GIC_SPI 138 IRQ_TYPE_LEVEL_HIGH>;
 				iommus = <&apps_smmu 0x160 0>;
 				snps,dis_u2_susphy_quirk;
@@ -3868,6 +4027,79 @@
 				snps,dis-u2-entry-quirk;
 				phys = <&usb_2_hsphy>, <&usb_2_qmpphy>;
 				phy-names = "usb2-phy", "usb3-phy";
+			};
+		};
+
+		venus: video-codec@aa00000 {
+			compatible = "qcom,sm8150-venus";
+			reg = <0 0x0aa00000 0 0x100000>;
+			interrupts = <GIC_SPI 174 IRQ_TYPE_LEVEL_HIGH>;
+
+			clocks = <&videocc VIDEO_CC_MVSC_CORE_CLK>,
+				 <&gcc GCC_VIDEO_AXIC_CLK>,
+				 <&gcc GCC_VIDEO_AXI0_CLK>,
+				 <&gcc GCC_VIDEO_AXI1_CLK>,
+				 <&videocc VIDEO_CC_IRIS_AHB_CLK>,
+				 <&videocc VIDEO_CC_MVS0_CORE_CLK>,
+				 <&videocc VIDEO_CC_MVS1_CORE_CLK>;
+			clock-names = "core", "iface", "axi0", "axi1", "bus",
+				      "vcodec0_core", "cvp_core";
+
+			power-domains = <&videocc VENUS_GDSC>,
+					<&videocc VCODEC0_GDSC>,
+					<&videocc VCODEC1_GDSC>,
+					<&rpmhpd SM8150_MMCX>;
+			power-domain-names = "venus", "vcodec0", "cvp", "mmcx";
+
+			interconnects = <&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_VENUS_CFG 0>,
+					<&mmss_noc MASTER_VIDEO_P0 0 &mc_virt SLAVE_EBI_CH0 0>,
+					<&mmss_noc MASTER_VIDEO_PROC 0 &mc_virt SLAVE_EBI_CH0 0>;
+			interconnect-names = "cpu-cfg", "video-mem", "firmware-mem";
+
+			resets = <&gcc GCC_VIDEO_AXIC_CLK_BCR>,
+				 <&videocc VIDEO_CC_MVSC_CORE_CLK_BCR>,
+				 <&gcc GCC_VIDEO_AXI0_CLK_BCR>,
+				 <&gcc GCC_VIDEO_AXI1_CLK_BCR>;
+			reset-names = "bus", "core", "axi0", "axi1";
+
+			iommus = <&apps_smmu 0x2300 0x60>;
+			memory-region = <&venus_mem>;
+			operating-points-v2 = <&venus_opp_table>;
+
+			status = "disabled";
+
+			venus_opp_table: opp-table {
+				compatible = "operating-points-v2";
+
+				opp-200000000 {
+					opp-hz = /bits/ 64 <200000000>;
+					required-opps = <&rpmhpd_opp_min_svs>;
+				};
+
+				opp-240000000 {
+					opp-hz = /bits/ 64 <240000000>;
+					required-opps = <&rpmhpd_opp_low_svs>;
+				};
+
+				opp-338000000 {
+					opp-hz = /bits/ 64 <338000000>;
+					required-opps = <&rpmhpd_opp_svs>;
+				};
+
+				opp-365000000 {
+					opp-hz = /bits/ 64 <365000000>;
+					required-opps = <&rpmhpd_opp_svs_l1>;
+				};
+
+				opp-444000000 {
+					opp-hz = /bits/ 64 <444000000>;
+					required-opps = <&rpmhpd_opp_nom>;
+				};
+
+				opp-533000000 {
+					opp-hz = /bits/ 64 <533000000>;
+					required-opps = <&rpmhpd_opp_turbo>;
+				};
 			};
 		};
 
@@ -3977,10 +4209,51 @@
 			};
 		};
 
+		cam_fd: face-detection@ac5a000 {
+			compatible = "qcom,sm8150-cam-fd";
+			reg = <0 0x0ac5a000 0 0x1000>,
+			      <0 0x0ac5b000 0 0x400>;
+			reg-names = "core", "wrapper";
+			interrupts = <GIC_SPI 462 IRQ_TYPE_EDGE_RISING>;
+			clocks = <&camcc CAM_CC_FD_CORE_CLK>,
+				 <&camcc CAM_CC_FD_CORE_UAR_CLK>,
+				 <&camcc CAM_CC_CPAS_AHB_CLK>,
+				 <&camcc CAM_CC_CAMNOC_AXI_CLK>;
+			clock-names = "core", "uar", "ahb", "camnoc";
+			assigned-clocks = <&camcc CAM_CC_FD_CORE_CLK_SRC>;
+			assigned-clock-rates = <400000000>;
+			interconnects = <&mmss_noc MASTER_CAMNOC_SF 0 &mc_virt SLAVE_EBI_CH0 0>;
+			interconnect-names = "axi";
+			iommus = <&apps_smmu 0x21c0 0x20>;
+			power-domains = <&camcc TITAN_TOP_GDSC>;
+			resets = <&camcc CAM_CC_FD_BCR>;
+			status = "disabled";
+		};
+
+		cam_jpeg: jpeg-codec@ac4e000 {
+			compatible = "qcom,sm8150-cam-jpeg";
+			reg = <0 0x0ac4e000 0 0x4000>,
+			      <0 0x0ac52000 0 0x4000>;
+			reg-names = "encoder", "dma";
+			interrupts = <GIC_SPI 474 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SPI 475 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "encoder", "dma";
+			clocks = <&camcc CAM_CC_JPEG_CLK>, <&camcc CAM_CC_CPAS_AHB_CLK>;
+			clock-names = "jpeg", "ahb";
+			assigned-clocks = <&camcc CAM_CC_JPEG_CLK_SRC>;
+			assigned-clock-rates = <600000000>;
+			interconnects = <&mmss_noc MASTER_CAMNOC_SF 0 &mc_virt SLAVE_EBI_CH0 0>;
+			interconnect-names = "axi";
+			iommus = <&apps_smmu 0x2180 0x20>;
+			power-domains = <&camcc TITAN_TOP_GDSC>;
+			resets = <&camcc CAM_CC_JPEG_BCR>;
+			status = "disabled";
+		};
+
 		cam_icp: camera-processor@ac10000 {
 			compatible = "qcom,sm8150-cam-icp";
 			reg = <0 0x0ac10000 0 0x8000>;
-			interrupts = <GIC_SPI 463 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <GIC_SPI 463 IRQ_TYPE_EDGE_RISING>;
 			resets = <&camcc CAM_CC_ICP_BCR>,
 				 <&camcc CAM_CC_BPS_BCR>,
 				 <&camcc CAM_CC_IPE_0_BCR>,
@@ -3993,10 +4266,11 @@
 					<&rpmhpd SM8150_MMCX>;
 			power-domain-names = "top", "bps", "ipe0", "ipe1", "mmcx";
 
-			clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK>,
-				 <&camcc CAM_CC_CPAS_AHB_CLK>,
-				 <&camcc CAM_CC_FAST_AHB_CLK_SRC>,
+			clocks = <&gcc GCC_CAMERA_HF_AXI_CLK>,
 				 <&gcc GCC_CAMERA_SF_AXI_CLK>,
+				 <&camcc CAM_CC_CPAS_AHB_CLK>,
+				 <&camcc CAM_CC_CAMNOC_AXI_CLK>,
+				 <&camcc CAM_CC_FAST_AHB_CLK_SRC>,
 				 <&camcc CAM_CC_ICP_AHB_CLK>,
 				 <&camcc CAM_CC_ICP_CLK>,
 				 <&camcc CAM_CC_BPS_AHB_CLK>,
@@ -4011,8 +4285,8 @@
 				 <&camcc CAM_CC_IPE_1_AREG_CLK>,
 				 <&camcc CAM_CC_IPE_1_AXI_CLK>,
 				 <&camcc CAM_CC_IPE_1_CLK>;
-			clock-names = "camnoc-axi", "cpas-ahb", "fast-ahb", "sf-axi",
-				      "a5-ahb", "a5",
+			clock-names = "hf-axi", "sf-axi", "cpas-ahb", "camnoc-axi",
+				      "fast-ahb", "a5-ahb", "a5",
 				      "bps-ahb", "bps-areg", "bps-axi", "bps",
 				      "ipe0-ahb", "ipe0-areg", "ipe0-axi", "ipe0",
 				      "ipe1-ahb", "ipe1-areg", "ipe1-axi", "ipe1";
@@ -4020,16 +4294,39 @@
 					  <&camcc CAM_CC_FAST_AHB_CLK_SRC>,
 					  <&camcc CAM_CC_ICP_CLK_SRC>,
 					  <&camcc CAM_CC_BPS_CLK_SRC>,
-					  <&camcc CAM_CC_IPE_0_CLK_SRC>;
+					  <&camcc CAM_CC_IPE_0_CLK_SRC>,
+					  <&camcc CAM_CC_SLOW_AHB_CLK_SRC>;
 			assigned-clock-rates = <150000000>, <200000000>, <400000000>,
-					       <400000000>, <475000000>;
+					       <400000000>, <475000000>, <80000000>;
 
 			interconnects = <&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_CAMERA_CFG 0>,
-					<&mmss_noc MASTER_CAMNOC_SF 0 &mc_virt SLAVE_EBI_CH0 0>;
-			interconnect-names = "ahb", "axi";
+					<&mmss_noc MASTER_CAMNOC_SF 0 &mc_virt SLAVE_EBI_CH0 0>,
+					<&camnoc_virt MASTER_CAMNOC_SF_UNCOMP 0
+					 &camnoc_virt SLAVE_CAMNOC_UNCOMP 0>;
+			interconnect-names = "ahb", "axi", "camnoc";
 
 			firmware-name = "CAMERA_ICP.elf";
 			qcom,ubwc-config = <0x7b 0x1ef>;
+			status = "disabled";
+		};
+
+		cam_lrme: motion-estimator@ac6b000 {
+			compatible = "qcom,sm8150-cam-lrme";
+			reg = <0 0x0ac6b000 0 0xa00>;
+			interrupts = <GIC_SPI 476 IRQ_TYPE_EDGE_RISING>;
+			clocks = <&camcc CAM_CC_LRME_CLK>,
+				 <&camcc CAM_CC_CAMNOC_AXI_CLK>,
+				 <&camcc CAM_CC_CPAS_AHB_CLK>,
+				 <&gcc GCC_CAMERA_AHB_CLK>,
+				 <&gcc GCC_CAMERA_SF_AXI_CLK>;
+			clock-names = "lrme", "camnoc-axi", "cpas-ahb", "gcc-ahb", "gcc-axi";
+			assigned-clocks = <&camcc CAM_CC_LRME_CLK_SRC>;
+			assigned-clock-rates = <300000000>;
+			interconnects = <&mmss_noc MASTER_CAMNOC_SF 0 &mc_virt SLAVE_EBI_CH0 0>;
+			interconnect-names = "axi";
+			iommus = <&apps_smmu 0x20e0 0>, <&apps_smmu 0x2160 0>;
+			power-domains = <&camcc TITAN_TOP_GDSC>;
+			resets = <&camcc CAM_CC_LRME_BCR>;
 			status = "disabled";
 		};
 
@@ -4047,7 +4344,8 @@
 			      <0 0xacb3000 0 0x1000>,
 			      <0 0xacba000 0 0x1000>,
 			      <0 0xacc8000 0 0x1000>,
-			      <0 0xaccf000 0 0x1000>;
+			      <0 0xaccf000 0 0x1000>,
+			      <0 0xac40000 0 0x1000>;
 			reg-names = "csiphy0",
 				    "csiphy1",
 				    "csiphy2",
@@ -4059,7 +4357,8 @@
 				    "csid0",
 				    "csid1",
 				    "csid_lite0",
-				    "csid_lite1";
+				    "csid_lite1",
+				    "cpas";
 
 			interrupts = <GIC_SPI 477 IRQ_TYPE_EDGE_RISING>,
 				     <GIC_SPI 478 IRQ_TYPE_EDGE_RISING>,
@@ -4158,10 +4457,16 @@
 
 			interconnects = <&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_CAMERA_CFG 0>,
 					<&mmss_noc MASTER_CAMNOC_HF0 0 &mc_virt SLAVE_EBI_CH0 0>,
-					<&mmss_noc MASTER_CAMNOC_HF1 0 &mc_virt SLAVE_EBI_CH0 0>;
+					<&mmss_noc MASTER_CAMNOC_HF1 0 &mc_virt SLAVE_EBI_CH0 0>,
+					<&camnoc_virt MASTER_CAMNOC_HF0_UNCOMP 0
+					 &camnoc_virt SLAVE_CAMNOC_UNCOMP 0>,
+					<&camnoc_virt MASTER_CAMNOC_HF1_UNCOMP 0
+					 &camnoc_virt SLAVE_CAMNOC_UNCOMP 0>;
 			interconnect-names = "ahb",
 					     "hf_0_mnoc",
-					     "hf_1_mnoc";
+					     "hf_1_mnoc",
+					     "hf_0_camnoc",
+					     "hf_1_camnoc";
 
 			status = "disabled";
 
@@ -4516,9 +4821,6 @@
 
 				status = "disabled";
 
-				#address-cells = <1>;
-				#size-cells = <0>;
-
 				ports {
 					#address-cells = <1>;
 					#size-cells = <0>;
@@ -4621,7 +4923,7 @@
 			compatible = "qcom,sm8150-tsens", "qcom,tsens-v2";
 			reg = <0 0x0c265000 0 0x1ff>, /* TM */
 			      <0 0x0c223000 0 0x1ff>; /* SROT */
-			#qcom,sensors = <8>;
+			#qcom,sensors = <12>;
 			interrupts = <GIC_SPI 507 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 509 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-names = "uplow", "critical";
@@ -4912,7 +5214,7 @@
 			#mbox-cells = <1>;
 		};
 
-		watchdog@17c10000 {
+		watchdog: watchdog@17c10000 {
 			compatible = "qcom,apss-wdt-sm8150", "qcom,kpss-wdt";
 			reg = <0 0x17c10000 0 0x1000>;
 			clocks = <&sleep_clk>;
@@ -5110,7 +5412,11 @@
 			#interrupt-cells = <1>;
 		};
 
+#ifdef SM8150_ANDROID_SOC_PATH
+		wifi: qcom,icnss@18800000 {
+#else
 		wifi: wifi@18800000 {
+#endif
 			compatible = "qcom,wcn3990-wifi";
 			reg = <0 0x18800000 0 0x800000>;
 			reg-names = "membase";
@@ -5143,7 +5449,7 @@
 	};
 
 	thermal-zones {
-		cpu0-thermal {
+		cpu-0-0-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 1>;
@@ -5186,7 +5492,7 @@
 			};
 		};
 
-		cpu1-thermal {
+		cpu-0-1-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 2>;
@@ -5229,7 +5535,7 @@
 			};
 		};
 
-		cpu2-thermal {
+		cpu-0-2-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 3>;
@@ -5272,7 +5578,7 @@
 			};
 		};
 
-		cpu3-thermal {
+		cpu-0-3-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 4>;
@@ -5315,7 +5621,7 @@
 			};
 		};
 
-		cpu4-top-thermal {
+		cpu-1-0-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 7>;
@@ -5358,7 +5664,7 @@
 			};
 		};
 
-		cpu5-top-thermal {
+		cpu-1-1-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 8>;
@@ -5401,7 +5707,7 @@
 			};
 		};
 
-		cpu6-top-thermal {
+		cpu-1-2-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 9>;
@@ -5444,7 +5750,7 @@
 			};
 		};
 
-		cpu7-top-thermal {
+		cpu-1-3-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 10>;
@@ -5487,7 +5793,7 @@
 			};
 		};
 
-		cpu4-bottom-thermal {
+		cpu-1-4-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 11>;
@@ -5530,7 +5836,7 @@
 			};
 		};
 
-		cpu5-bottom-thermal {
+		cpu-1-5-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 12>;
@@ -5573,7 +5879,7 @@
 			};
 		};
 
-		cpu6-bottom-thermal {
+		cpu-1-6-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 13>;
@@ -5616,7 +5922,7 @@
 			};
 		};
 
-		cpu7-bottom-thermal {
+		cpu-1-7-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 14>;
@@ -5659,7 +5965,7 @@
 			};
 		};
 
-		aoss0-thermal {
+		aoss0-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 0>;
@@ -5673,7 +5979,7 @@
 			};
 		};
 
-		cluster0-thermal {
+		cpuss-0-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 5>;
@@ -5692,7 +5998,7 @@
 			};
 		};
 
-		cluster1-thermal {
+		cpuss-1-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 6>;
@@ -5711,7 +6017,7 @@
 			};
 		};
 
-		gpu-top-thermal {
+		gpuss-0-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 15>;
@@ -5736,7 +6042,7 @@
 					type = "hot";
 				};
 
-				trip-point2 {
+				gpu_top_crit: trip-point2 {
 					temperature = <110000>;
 					hysteresis = <1000>;
 					type = "critical";
@@ -5744,7 +6050,7 @@
 			};
 		};
 
-		aoss1-thermal {
+		aoss-1-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 0>;
@@ -5758,7 +6064,7 @@
 			};
 		};
 
-		wlan-thermal {
+		cwlan-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 1>;
@@ -5772,7 +6078,7 @@
 			};
 		};
 
-		video-thermal {
+		video-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 2>;
@@ -5786,7 +6092,7 @@
 			};
 		};
 
-		mem-thermal {
+		ddr-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 3>;
@@ -5800,7 +6106,7 @@
 			};
 		};
 
-		q6-hvx-thermal {
+		q6-hvx-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 4>;
@@ -5814,7 +6120,7 @@
 			};
 		};
 
-		camera-thermal {
+		camera-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 5>;
@@ -5828,7 +6134,7 @@
 			};
 		};
 
-		compute-thermal {
+		cmpss-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 6>;
@@ -5842,7 +6148,7 @@
 			};
 		};
 
-		modem-thermal {
+		mdm-core-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 7>;
@@ -5856,7 +6162,7 @@
 			};
 		};
 
-		npu-thermal {
+		npu-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 8>;
@@ -5870,7 +6176,7 @@
 			};
 		};
 
-		modem-vec-thermal {
+		mdm-vec-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 9>;
@@ -5884,7 +6190,7 @@
 			};
 		};
 
-		modem-scl-thermal {
+		mdm-scl-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 10>;
@@ -5898,7 +6204,7 @@
 			};
 		};
 
-		gpu-bottom-thermal {
+		gpuss-1-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 11>;
@@ -5923,7 +6229,7 @@
 					type = "hot";
 				};
 
-				trip-point2 {
+				gpu_bottom_crit: trip-point2 {
 					temperature = <110000>;
 					hysteresis = <1000>;
 					type = "critical";
