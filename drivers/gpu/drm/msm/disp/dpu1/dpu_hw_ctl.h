@@ -358,4 +358,6 @@ struct dpu_hw_ctl *dpu_hw_ctl_init(struct drm_device *dev,
 				   u32 mixer_count,
 				   const struct dpu_lm_cfg *mixer);
 
+bool dpu_hw_ctl_has_intf(struct dpu_hw_ctl *ctx, enum dpu_intf intf);
+
 #endif /*_DPU_HW_CTL_H */
