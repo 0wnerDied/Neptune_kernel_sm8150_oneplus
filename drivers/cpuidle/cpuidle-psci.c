@@ -15,6 +15,7 @@
 #include <linux/cpu_pm.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/psci.h>
@@ -46,6 +47,10 @@ struct psci_cpuidle_domain_state {
 static DEFINE_PER_CPU_READ_MOSTLY(struct psci_cpuidle_data, psci_cpuidle_data);
 static DEFINE_PER_CPU(struct psci_cpuidle_domain_state, psci_domain_state);
 static bool psci_cpuidle_use_syscore;
+static bool psci_sleep_disabled;
+
+__module_param_call("lpm_levels.", sleep_disabled, &param_ops_bool,
+		    &psci_sleep_disabled, 0644, -1, 0);
 
 void psci_set_domain_state(struct generic_pm_domain *pd, unsigned int state_idx,
 			   u32 state)
@@ -72,6 +77,13 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
 	struct psci_cpuidle_domain_state *ds;
 	u32 state = states[idx];
 	int ret;
+
+	if (!s2idle && READ_ONCE(psci_sleep_disabled)) {
+		if (need_resched())
+			return -1;
+		cpu_do_idle();
+		return 0;
+	}
 
 	ret = cpu_pm_enter();
 	if (ret)
@@ -224,6 +236,9 @@ static __cpuidle int psci_enter_idle_state(struct cpuidle_device *dev,
 					   struct cpuidle_driver *drv, int idx)
 {
 	u32 *state = __this_cpu_read(psci_cpuidle_data.psci_states);
+
+	if (idx > 0 && READ_ONCE(psci_sleep_disabled))
+		idx = 0;
 
 	return CPU_PM_CPU_IDLE_ENTER_PARAM_RCU(psci_cpu_suspend_enter, idx, state[idx]);
 }
