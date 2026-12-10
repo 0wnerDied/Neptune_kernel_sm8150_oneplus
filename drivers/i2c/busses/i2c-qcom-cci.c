@@ -2,6 +2,7 @@
 // Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.
 // Copyright (c) 2017-2022 Linaro Limited.
 
+#include <linux/bitmap.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/i2c.h>
@@ -72,6 +73,7 @@
 #define CCI_TIMEOUT	(msecs_to_jiffies(100))
 #define NUM_MASTERS	2
 #define NUM_QUEUES	2
+#define CCI_NUM_ADDRS	128
 
 #define CCI_I2C_SET_PARAM	1
 #define CCI_I2C_LOCK		6
@@ -88,7 +90,7 @@
 
 #define CCI_I2C_REPORT_IRQ_EN	BIT(8)
 
-enum {
+enum cci_i2c_mode {
 	I2C_MODE_STANDARD,
 	I2C_MODE_FAST,
 	I2C_MODE_FAST_PLUS,
@@ -117,9 +119,11 @@ struct cci;
 struct cci_master {
 	struct i2c_adapter adap;
 	u16 master;
-	u8 mode;
+	enum cci_i2c_mode mode;
 	int status;
 	bool wait_for_report;
+	bool per_addr_timing;
+	DECLARE_BITMAP(fast_plus_addrs, CCI_NUM_ADDRS);
 	struct completion irq_complete;
 	struct cci *cci;
 };
@@ -248,6 +252,43 @@ static int cci_halt(struct cci *cci, u8 master_num)
 	return 0;
 }
 
+static void cci_set_timing(struct cci_master *master, enum cci_i2c_mode mode)
+{
+	struct cci *cci = master->cci;
+	const struct hw_params *hw = &cci->data->params[mode];
+	u16 idx = master->master;
+	u32 val;
+
+	val = hw->thigh << 16 | hw->tlow;
+	writel(val, cci->base + CCI_I2C_Mm_SCL_CTL(idx));
+
+	val = hw->tsu_sto << 16 | hw->tsu_sta;
+	writel(val, cci->base + CCI_I2C_Mm_SDA_CTL_0(idx));
+
+	val = hw->thd_dat << 16 | hw->thd_sta;
+	writel(val, cci->base + CCI_I2C_Mm_SDA_CTL_1(idx));
+
+	val = hw->tbuf;
+	writel(val, cci->base + CCI_I2C_Mm_SDA_CTL_2(idx));
+
+	val = hw->scl_stretch_en << 8 | hw->trdhld << 4 | hw->tsp;
+	writel(val, cci->base + CCI_I2C_Mm_MISC_CTL(idx));
+}
+
+static void cci_set_addr_timing(struct cci_master *master, u16 addr)
+{
+	enum cci_i2c_mode mode = master->mode;
+
+	if (!master->per_addr_timing)
+		return;
+
+	lockdep_assert_held(&master->cci->xfer_lock);
+	if (test_bit(addr, master->fast_plus_addrs))
+		mode = I2C_MODE_FAST_PLUS;
+
+	cci_set_timing(master, mode);
+}
+
 static void cci_init(struct cci *cci)
 {
 	u32 val = CCI_IRQ_MASK_0_I2C_M0_RD_DONE |
@@ -265,30 +306,9 @@ static void cci_init(struct cci *cci)
 
 	writel(val, cci->base + CCI_IRQ_MASK_0);
 
-	for (i = 0; i < cci->data->num_masters; i++) {
-		int mode = cci->master[i].mode;
-		const struct hw_params *hw;
-
-		if (!cci->master[i].cci)
-			continue;
-
-		hw = &cci->data->params[mode];
-
-		val = hw->thigh << 16 | hw->tlow;
-		writel(val, cci->base + CCI_I2C_Mm_SCL_CTL(i));
-
-		val = hw->tsu_sto << 16 | hw->tsu_sta;
-		writel(val, cci->base + CCI_I2C_Mm_SDA_CTL_0(i));
-
-		val = hw->thd_dat << 16 | hw->thd_sta;
-		writel(val, cci->base + CCI_I2C_Mm_SDA_CTL_1(i));
-
-		val = hw->tbuf;
-		writel(val, cci->base + CCI_I2C_Mm_SDA_CTL_2(i));
-
-		val = hw->scl_stretch_en << 8 | hw->trdhld << 4 | hw->tsp;
-		writel(val, cci->base + CCI_I2C_Mm_MISC_CTL(i));
-	}
+	for (i = 0; i < cci->data->num_masters; i++)
+		if (cci->master[i].cci)
+			cci_set_timing(&cci->master[i], cci->master[i].mode);
 }
 
 static int cci_reset(struct cci *cci)
@@ -364,6 +384,7 @@ static int cci_i2c_read(struct cci *cci, u16 master,
 	if (ret < 0)
 		return ret;
 
+	cci_set_addr_timing(&cci->master[master], read->addr);
 	val = CCI_I2C_SET_PARAM | (read->addr & 0x7f) << 4;
 	writel(val, load);
 	if (prefix) {
@@ -430,6 +451,7 @@ static int cci_i2c_write(struct cci *cci, u16 master,
 	if (ret < 0)
 		return ret;
 
+	cci_set_addr_timing(&cci->master[master], addr);
 	val = CCI_I2C_SET_PARAM | (addr & 0x7f) << 4;
 	writel(val, load_data);
 
@@ -465,7 +487,7 @@ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 
 	if (cci->combined_reads) {
 		for (i = 0; i < num; i++) {
-			if (msgs[i].addr > 0x7f ||
+			if (msgs[i].addr >= CCI_NUM_ADDRS ||
 			    msgs[i].flags & ~(I2C_M_RD | I2C_M_DMA_SAFE))
 				return -EOPNOTSUPP;
 		}
@@ -564,6 +586,35 @@ static void cci_put_of_node(void *data)
 	of_node_put(data);
 }
 
+static int cci_parse_fast_plus_addrs(struct cci_master *master,
+				     const struct device_node *node)
+{
+	const char *prop = "qcom,fast-plus-addresses";
+	int count, i, ret;
+	u32 addr;
+
+	if (!of_property_present(node, prop))
+		return 0;
+
+	count = of_property_count_u32_elems(node, prop);
+	if (count < 1 || count > CCI_NUM_ADDRS)
+		return -EINVAL;
+
+	for (i = 0; i < count; i++) {
+		ret = of_property_read_u32_index(node, prop, i, &addr);
+		if (ret)
+			return ret;
+
+		if (addr >= CCI_NUM_ADDRS)
+			return -EINVAL;
+
+		__set_bit(addr, master->fast_plus_addrs);
+	}
+	master->per_addr_timing = true;
+
+	return 0;
+}
+
 static int cci_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -636,6 +687,13 @@ static int cci_probe(struct platform_device *pdev)
 				master->mode = I2C_MODE_FAST;
 			else if (val == I2C_MAX_FAST_MODE_PLUS_FREQ)
 				master->mode = I2C_MODE_FAST_PLUS;
+		}
+
+		if (cci->combined_reads) {
+			ret = cci_parse_fast_plus_addrs(master, child);
+			if (ret)
+				return dev_err_probe(dev, ret, "%pOF invalid fast-plus addresses\n",
+						     child);
 		}
 	}
 
