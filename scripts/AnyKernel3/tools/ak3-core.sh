@@ -453,7 +453,11 @@ flash_generic() {
       dd if=/dev/zero of=$imgblock 2>/dev/null;
       dd if=$img of=$imgblock;
     else
-      cat $img /dev/zero > $imgblock 2>/dev/null || true;
+      if [ "$(wc -c < $img)" -eq "$(wc -c < $imgblock)" ]; then
+        dd if=$img of=$imgblock bs=1048576 2>/dev/null || cat $img > $imgblock;
+      else
+        cat $img /dev/zero > $imgblock 2>/dev/null || true;
+      fi;
     fi;
     if [ $? != 0 ]; then
       abort "Flashing $1 failed. Aborting...";
