@@ -14,6 +14,7 @@
 #include <linux/fdtable.h>
 #include <linux/io.h>
 #include <linux/mem-buf.h>
+#include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/mm_types.h>
 #include <linux/msm_kgsl.h>
@@ -3106,6 +3107,8 @@ static int kgsl_setup_useraddr(struct kgsl_device *device,
 		struct kgsl_mem_entry *entry,
 		unsigned long hostptr, size_t offset, size_t size)
 {
+	hostptr = untagged_addr(hostptr);
+
 	if (hostptr == 0 || !IS_ALIGNED(hostptr, PAGE_SIZE))
 		return -EINVAL;
 
@@ -3136,6 +3139,8 @@ static long _gpuobj_map_useraddr(struct kgsl_device *device,
 	if (copy_from_user(&useraddr,
 		u64_to_user_ptr(param->priv), sizeof(useraddr)))
 		return -EINVAL;
+
+	useraddr.virtaddr = untagged_addr(useraddr.virtaddr);
 
 	/* Verify that the virtaddr and len are within bounds */
 	if (useraddr.virtaddr > ULONG_MAX)
@@ -3621,6 +3626,7 @@ long kgsl_ioctl_map_user_mem(struct kgsl_device_private *dev_priv,
 
 	switch (memtype) {
 	case KGSL_MEM_ENTRY_USER:
+		param->hostptr = untagged_addr(param->hostptr);
 		result = _map_usermem_addr(device, private->pagetable,
 			entry, param->hostptr, param->offset, param->len);
 		break;
@@ -5329,8 +5335,11 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 		return status;
 
 	/* Probe standard kgsl smmu dt bindings */
-	if (of_device_is_compatible(pdev->dev.of_node, "qcom,adreno"))
-		kgsl_iommu_probe_standard(device, pdev);
+	if (of_device_is_compatible(pdev->dev.of_node, "qcom,adreno")) {
+		status = kgsl_iommu_probe_standard(device, pdev);
+		if (status)
+			goto error;
+	}
 
 	/* Can return -EPROBE_DEFER */
 	status = kgsl_pwrctrl_init(device);

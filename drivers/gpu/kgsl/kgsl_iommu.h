@@ -183,6 +183,7 @@ struct kgsl_iommu {
 	void __iomem *regbase;
 	struct kgsl_memdesc *setstate;
 	atomic_t clk_enable_count;
+	atomic_t skip_tlb_flush;
 	struct clk_bulk_data *clks;
 	int num_clks;
 	struct kgsl_memdesc *smmu_info;

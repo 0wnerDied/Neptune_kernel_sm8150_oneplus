@@ -261,6 +261,9 @@ static void kgsl_iommu_flush_tlb(struct kgsl_mmu *mmu)
 	struct kgsl_device *device = KGSL_MMU_DEVICE(mmu);
 	struct kgsl_iommu *iommu = &mmu->iommu;
 
+	if (atomic_read(&iommu->skip_tlb_flush))
+		return;
+
 	iommu_flush_iotlb_all(to_iommu_domain(&iommu->user_context));
 
 	/* As LPAC is optional, check LPAC domain is present before flush */
@@ -372,6 +375,7 @@ static void kgsl_iommu_send_tlb_hint(struct kgsl_mmu *mmu, bool hint)
 	 * to the SMMU driver to skip TLB operations during slumber. This will
 	 * help avoid unnecessary CX GDSC toggling.
 	 */
+	atomic_set(&iommu->skip_tlb_flush, hint ? 1 : 0);
 	qcom_skip_tlb_management(&iommu->user_context.pdev->dev, hint);
 	if (iommu->lpac_context.domain)
 		qcom_skip_tlb_management(&iommu->lpac_context.pdev->dev, hint);
@@ -1768,13 +1772,16 @@ static void kgsl_iommu_close(struct kgsl_mmu *mmu)
 		kgsl_guard_page = NULL;
 	}
 
-	if (iommu->smmu_vir_cx_pd && pm_runtime_enabled(iommu->smmu_vir_cx_pd)) {
-		pm_runtime_disable(iommu->smmu_vir_cx_pd);
-		dev_pm_domain_detach(iommu->smmu_vir_cx_pd, false);
-		kfree(iommu->smmu_vir_cx_pd);
+	if (iommu->smmu_vir_cx_pd) {
+		if (pm_runtime_enabled(iommu->smmu_vir_cx_pd))
+			pm_runtime_disable(iommu->smmu_vir_cx_pd);
+		if (iommu->smmu_vir_cx_pd->pm_domain)
+			dev_pm_domain_detach(iommu->smmu_vir_cx_pd, false);
+		device_unregister(iommu->smmu_vir_cx_pd);
 		iommu->smmu_vir_cx_pd = NULL;
-	} else if (pm_runtime_enabled(&iommu->pdev->dev))
+	} else if (iommu->pdev && pm_runtime_enabled(&iommu->pdev->dev)) {
 		pm_runtime_disable(&iommu->pdev->dev);
+	}
 
 	kmem_cache_destroy(addr_entry_cache);
 	addr_entry_cache = NULL;
@@ -2968,6 +2975,11 @@ err_node_put:
 	return ret;
 }
 
+static void kgsl_iommu_virt_dev_release(struct device *dev)
+{
+	kfree(dev);
+}
+
 int kgsl_iommu_probe_standard(struct kgsl_device *device, struct platform_device *pdev)
 {
 	struct kgsl_iommu *iommu = KGSL_IOMMU(device);
@@ -2976,9 +2988,11 @@ int kgsl_iommu_probe_standard(struct kgsl_device *device, struct platform_device
 	struct kgsl_mmu *mmu = &device->mmu;
 	struct kgsl_iommu_pt *pt;
 	struct of_phandle_args args;
+	bool virt_registered = false;
 	u32 val[4];
 	int ret;
 
+	rwlock_init(&iommu->pf_stats_lock);
 	node = pdev->dev.of_node;
 	smmu_node = of_parse_phandle(node, "iommus", 0);
 	if (!smmu_node) {
@@ -3006,10 +3020,15 @@ int kgsl_iommu_probe_standard(struct kgsl_device *device, struct platform_device
 		goto err;
 	}
 
+	virt_dev->release = kgsl_iommu_virt_dev_release;
 	dev_set_name(virt_dev, "genpd:kgsl_cx_pd");
 	ret = device_register(virt_dev);
-	if (ret)
+	if (ret) {
+		put_device(virt_dev);
+		virt_dev = NULL;
 		goto err;
+	}
+	virt_registered = true;
 
 	ret = of_parse_phandle_with_fixed_args(smmu_node, "power-domains", 1, 0, &args);
 	if (ret)
@@ -3039,16 +3058,10 @@ int kgsl_iommu_probe_standard(struct kgsl_device *device, struct platform_device
 
 	iommu->pdev = pdev;
 	iommu->num_clks = 0;
+	iommu->clks = NULL;
 	iommu->smmu_vir_cx_pd = virt_dev;
 
 	/* Retrieve and initialize IOMMU clocks from smmu node. */
-	iommu->clks = devm_kcalloc(&pdev->dev, ARRAY_SIZE(kgsl_iommu_clocks),
-				sizeof(*iommu->clks), GFP_KERNEL);
-	if (!iommu->clks) {
-		ret = -ENOMEM;
-		goto err;
-	}
-
 	if (!of_parse_phandle_with_args(node, "iommus", "#iommu-cells", 0, &args)) {
 		struct device_node *iommu_np = args.np;
 		struct platform_device *iommu_pdev = of_find_device_by_node(iommu_np);
@@ -3096,8 +3109,10 @@ int kgsl_iommu_probe_standard(struct kgsl_device *device, struct platform_device
 	}
 
 	/* If IOPGTABLE isn't enabled then we are done */
-	if (!test_bit(KGSL_MMU_IOPGTABLE, &mmu->features))
+	if (!test_bit(KGSL_MMU_IOPGTABLE, &mmu->features)) {
+		of_node_put(smmu_node);
 		return 0;
+	}
 
 	pt = to_iommu_pt(mmu->defaultpagetable);
 
@@ -3124,11 +3139,17 @@ int kgsl_iommu_probe_standard(struct kgsl_device *device, struct platform_device
 	return 0;
 
 err:
+	iommu->smmu_vir_cx_pd = NULL;
 	if (virt_dev) {
 		if (pm_runtime_enabled(virt_dev))
 			pm_runtime_disable(virt_dev);
-		device_unregister(virt_dev);
-		kfree(virt_dev);
+		if (virt_registered) {
+			if (virt_dev->pm_domain)
+				dev_pm_domain_detach(virt_dev, false);
+			device_unregister(virt_dev);
+		} else {
+			kfree(virt_dev);
+		}
 	}
 
 	kmem_cache_destroy(addr_entry_cache);
