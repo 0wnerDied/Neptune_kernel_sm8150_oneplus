@@ -3573,20 +3573,31 @@ static void smb5_charge_guard_work(struct work_struct *work)
 
 	allow = !ret && (!sampled || !chip->therm.inhibit);
 	old_state = chip->charge_guard_state;
+	if (allow) {
+		if (old_state != SMB5_CHARGE_GUARD_IDLE &&
+		    (chip->pd_icl.state == SMB5_PD_ICL_PREPARE ||
+		     chip->pd_icl.state == SMB5_PD_ICL_RESTORE))
+			goto recheck;
+
+		ret = smb5_update_charge_limits_locked(chip);
+		if (ret) {
+			dev_err_ratelimited(chip->dev, "Failed to apply charge limits: %pe\n",
+					    ERR_PTR(ret));
+			allow = false;
+		}
+	}
+
 	ret = smb5_update_charge_guard(chip, allow);
 	if (ret) {
 		dev_err_ratelimited(chip->dev, "Failed to apply charge protection: %pe\n",
 				    ERR_PTR(ret));
 	} else {
-		if (allow) {
-			smb5_update_charge_limits_locked(chip);
-			if (old_state != SMB5_CHARGE_GUARD_IDLE &&
-			    chip->pd_icl.state == SMB5_PD_ICL_ACTIVE &&
-			    !chip->pd_icl.pps_active && !chip->pd_icl.pps_disabled)
-				mod_delayed_work(system_power_efficient_wq,
-						 &chip->pd_icl.pps_work,
-						 msecs_to_jiffies(SMB5_PPS_START_DELAY_MS));
-		}
+		if (allow && old_state != SMB5_CHARGE_GUARD_IDLE &&
+		    chip->pd_icl.state == SMB5_PD_ICL_ACTIVE &&
+		    !chip->pd_icl.pps_active && !chip->pd_icl.pps_disabled)
+			mod_delayed_work(system_power_efficient_wq,
+					 &chip->pd_icl.pps_work,
+					 msecs_to_jiffies(SMB5_PPS_START_DELAY_MS));
 		if (old_state != chip->charge_guard_state)
 			power_supply_changed(chip->batt_psy);
 	}
