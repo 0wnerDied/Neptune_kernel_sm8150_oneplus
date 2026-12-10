@@ -571,6 +571,7 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
  */
 static void ufs_qcom_enable_hw_clk_gating(struct ufs_hba *hba)
 {
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	int err;
 
 	/* Enable UTP internal clock gating */
@@ -590,6 +591,10 @@ static void ufs_qcom_enable_hw_clk_gating(struct ufs_hba *hba)
 			     PA_VS_CLK_CFG_REG_MASK, PA_VS_CLK_CFG_REG);
 	if (err)
 		goto out;
+
+	/* UFS host v4.0.0 requires the default DME clock gating state. */
+	if (host->hw_ver.major == 4 && !host->hw_ver.minor && !host->hw_ver.step)
+		return;
 
 	err = ufshcd_dme_rmw(hba, DME_VS_CORE_CLK_CTRL_DME_HW_CGC_EN,
 			     DME_VS_CORE_CLK_CTRL_DME_HW_CGC_EN,
