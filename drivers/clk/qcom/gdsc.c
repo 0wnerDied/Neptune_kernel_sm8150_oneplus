@@ -12,6 +12,7 @@
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset-controller.h>
@@ -137,11 +138,14 @@ static int gdsc_update_collapse_bit(struct gdsc *sc, bool val)
 		mask = SW_COLLAPSE_MASK;
 	}
 
-	ret = regmap_update_bits(sc->regmap, reg, mask, val ? mask : 0);
-	if (ret)
-		return ret;
+	if (!val && sc->enable_vote) {
+		ret = regmap_test_bits(sc->regmap, reg, mask);
+		if (ret <= 0)
+			return ret;
+		return sc->enable_vote(sc);
+	}
 
-	return 0;
+	return regmap_update_bits(sc->regmap, reg, mask, val ? mask : 0);
 }
 
 static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
@@ -162,6 +166,11 @@ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
 	}
 
 	ret = gdsc_update_collapse_bit(sc, status == GDSC_OFF);
+	if (ret) {
+		if (status == GDSC_ON)
+			icc_set_bw(sc->icc_path, 0, 0);
+		goto err_disable_supply;
+	}
 
 	/* If disabling votable gdscs, don't poll on status */
 	if ((sc->flags & VOTABLE) && status == GDSC_OFF && !wait) {
@@ -345,6 +354,11 @@ static int gdsc_disable(struct generic_pm_domain *domain)
 	struct gdsc *sc = domain_to_gdsc(domain);
 	int ret;
 
+	if (sc->defer_boot_off && READ_ONCE(system_state) < SYSTEM_RUNNING) {
+		pr_info_ratelimited("GDSC: deferring %s power-off during boot\n", domain->name);
+		return -EBUSY;
+	}
+
 	if (sc->pwrsts == PWRSTS_ON)
 		return gdsc_assert_reset(sc);
 
@@ -450,6 +464,9 @@ static int gdsc_init(struct gdsc *sc)
 		sc->en_few_wait_val << EN_FEW_WAIT_SHIFT |
 		sc->clk_dis_wait_val << CLK_DIS_WAIT_SHIFT;
 
+	if (sc->flags & KEEP_WAIT_TIMES)
+		mask = HW_CONTROL_MASK | SW_OVERRIDE_MASK;
+
 	ret = regmap_update_bits(sc->regmap, sc->gdscr, mask, val);
 	if (ret)
 		return ret;
@@ -464,6 +481,10 @@ static int gdsc_init(struct gdsc *sc)
 	on = gdsc_check_status(sc, GDSC_ON);
 	if (on < 0)
 		return on;
+
+	/* A domain first powered by Linux has no firmware state to retain. */
+	if (!on)
+		sc->defer_boot_off = false;
 
 	if (on) {
 		/* The regulator must be on, sync the kernel state */
@@ -594,6 +615,23 @@ static void gdsc_pm_subdomain_remove(struct gdsc_desc *desc, size_t num)
 	}
 }
 
+static void gdsc_retry_boot_off(struct work_struct *work)
+{
+	struct gdsc_desc *desc = container_of(to_delayed_work(work), struct gdsc_desc,
+					      boot_off_work);
+	size_t i;
+
+	if (READ_ONCE(system_state) < SYSTEM_RUNNING) {
+		queue_delayed_work(system_freezable_wq, &desc->boot_off_work, HZ);
+		return;
+	}
+
+	/* Let genpd recheck active consumers and subdomains after boot. */
+	for (i = 0; i < desc->num; i++)
+		if (desc->scs[i] && desc->scs[i]->defer_boot_off)
+			queue_pm_work(&desc->scs[i]->pd.power_off_work);
+}
+
 int gdsc_register(struct gdsc_desc *desc,
 		  struct reset_controller_dev *rcdev, struct regmap *regmap)
 {
@@ -602,6 +640,7 @@ int gdsc_register(struct gdsc_desc *desc,
 	struct device *dev = desc->dev;
 	struct gdsc **scs = desc->scs;
 	size_t num = desc->num;
+	bool defer_boot_off = false;
 
 	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
 	if (!data)
@@ -650,6 +689,7 @@ int gdsc_register(struct gdsc_desc *desc,
 		if (ret)
 			return ret;
 		data->domains[i] = &scs[i]->pd;
+		defer_boot_off |= scs[i]->defer_boot_off;
 	}
 
 	/* Add subdomains */
@@ -667,7 +707,15 @@ int gdsc_register(struct gdsc_desc *desc,
 			goto err_pm_subdomain_remove;
 	}
 
-	return of_genpd_add_provider_onecell(dev->of_node, data);
+	ret = of_genpd_add_provider_onecell(dev->of_node, data);
+	if (ret)
+		return ret;
+
+	INIT_DELAYED_WORK(&desc->boot_off_work, gdsc_retry_boot_off);
+	if (defer_boot_off && READ_ONCE(system_state) < SYSTEM_RUNNING)
+		queue_delayed_work(system_freezable_wq, &desc->boot_off_work, HZ);
+
+	return 0;
 
 err_pm_subdomain_remove:
 	gdsc_pm_subdomain_remove(desc, i);
@@ -682,6 +730,7 @@ void gdsc_unregister(struct gdsc_desc *desc)
 	size_t num = desc->num;
 	int i;
 
+	disable_delayed_work_sync(&desc->boot_off_work);
 	of_genpd_del_provider(dev->of_node);
 	gdsc_pm_subdomain_remove(desc, num);
 

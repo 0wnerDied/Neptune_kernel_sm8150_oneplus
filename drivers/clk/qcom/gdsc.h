@@ -8,6 +8,7 @@
 
 #include <linux/err.h>
 #include <linux/pm_domain.h>
+#include <linux/workqueue.h>
 
 struct icc_path;
 struct regmap;
@@ -31,6 +32,8 @@ struct reset_controller_dev;
  * @resets: ids of resets associated with this gdsc
  * @reset_count: number of @resets
  * @rcdev: reset controller
+ * @enable_vote: optional firmware operation to clear the collapse vote
+ * @defer_boot_off: retain a powered firmware domain during kernel init
  */
 struct gdsc {
 	struct generic_pm_domain	pd;
@@ -69,14 +72,17 @@ struct gdsc {
 #define RETAIN_FF_ENABLE	BIT(7)
 #define NO_RET_PERIPH	BIT(8)
 #define HW_CTRL_TRIGGER	BIT(9)
+#define KEEP_WAIT_TIMES	BIT(10)
 	struct reset_controller_dev	*rcdev;
 	unsigned int			*resets;
 	unsigned int			reset_count;
 
 	const char 			*supply;
 	struct regulator		*rsupply;
+	int				(*enable_vote)(struct gdsc *sc);
 
 	bool				needs_icc;
+	bool				defer_boot_off;
 	unsigned int			icc_path_index;
 	struct icc_path			*icc_path;
 };
@@ -86,6 +92,7 @@ struct gdsc_desc {
 	struct gdsc **scs;
 	size_t num;
 	struct dev_pm_domain_list *pd_list;
+	struct delayed_work boot_off_work;
 };
 
 #ifdef CONFIG_QCOM_GDSC
