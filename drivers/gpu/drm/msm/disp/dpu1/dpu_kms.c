@@ -36,6 +36,7 @@
 #include "dpu_crtc.h"
 #include "dpu_encoder.h"
 #include "dpu_formats.h"
+#include "dpu_hw_ctl.h"
 #include "dpu_hw_vbif.h"
 #include <drm/msm_dpu.h>
 
@@ -1179,6 +1180,50 @@ unsigned long dpu_kms_get_clk_rate(struct dpu_kms *dpu_kms, char *clock_name)
 
 #define	DPU_PERF_DEFAULT_MAX_CORE_CLK_RATE	412500000
 
+static int dpu_kms_set_max_core_rate(struct device *dev)
+{
+	unsigned long max_freq = ULONG_MAX;
+	struct dev_pm_opp *opp;
+
+	opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
+	if (!IS_ERR(opp))
+		dev_pm_opp_put(opp);
+
+	return dev_pm_opp_set_rate(dev, max_freq);
+}
+
+static int dpu_kms_drain_boot_display(struct dpu_kms *dpu_kms)
+{
+	struct dpu_rm *rm = &dpu_kms->rm;
+	struct dpu_hw_intf *intf = dpu_rm_get_intf(rm, INTF_1);
+	int i, ret;
+
+	if (!intf)
+		return -ENODEV;
+
+	ret = dpu_hw_intf_drain_boot_stream(intf);
+	if (!ret)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(rm->ctl_blks); i++) {
+		struct dpu_hw_blk *blk = rm->ctl_blks[i];
+		struct dpu_hw_ctl *ctl;
+
+		if (!blk)
+			continue;
+
+		ctl = to_dpu_hw_ctl(blk);
+		if (!dpu_hw_ctl_has_intf(ctl, intf->idx))
+			continue;
+
+		ret = ctl->ops.reset(ctl);
+		if (ret)
+			return ret;
+	}
+
+	return ret;
+}
+
 static int dpu_kms_hw_init(struct msm_kms *kms)
 {
 	struct dpu_kms *dpu_kms;
@@ -1218,16 +1263,6 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 		goto err_pm_put;
 	}
 
-	/*
-	 * Now we need to read the HW catalog and initialize resources such as
-	 * clocks, regulators, GDSC/MMAGIC, ioremap the register ranges etc
-	 */
-	rc = _dpu_kms_mmu_init(dpu_kms);
-	if (rc) {
-		DPU_ERROR("dpu_kms_mmu_init failed: %d\n", rc);
-		goto err_pm_put;
-	}
-
 	dpu_kms->mdss = qcom_ubwc_config_get_data();
 	if (IS_ERR(dpu_kms->mdss)) {
 		rc = PTR_ERR(dpu_kms->mdss);
@@ -1244,6 +1279,26 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 	rc = dpu_rm_init(dev, &dpu_kms->rm, dpu_kms->catalog, dpu_kms->mdss, dpu_kms->mmio);
 	if (rc) {
 		DPU_ERROR("rm init failed: %d\n", rc);
+		goto err_pm_put;
+	}
+
+	if (of_machine_is_compatible("oneplus,guacamole")) {
+		rc = dpu_kms_drain_boot_display(dpu_kms);
+		if (rc) {
+			DPU_ERROR("failed to stop firmware scanout: %d\n", rc);
+			goto err_pm_put;
+		}
+
+		rc = dpu_kms_set_max_core_rate(dev->dev);
+		if (rc) {
+			DPU_ERROR("failed to set the initial core rate: %d\n", rc);
+			goto err_pm_put;
+		}
+	}
+
+	rc = _dpu_kms_mmu_init(dpu_kms);
+	if (rc) {
+		DPU_ERROR("dpu_kms_mmu_init failed: %d\n", rc);
 		goto err_pm_put;
 	}
 
@@ -1486,15 +1541,10 @@ static int dpu_kms_init(struct drm_device *ddev)
 	struct device *dev = ddev->dev;
 	struct platform_device *pdev = to_platform_device(dev);
 	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
-	struct dev_pm_opp *opp;
-	int ret = 0;
-	unsigned long max_freq = ULONG_MAX;
+	int ret;
 
-	opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
-	if (!IS_ERR(opp))
-		dev_pm_opp_put(opp);
-
-	dev_pm_opp_set_rate(dev, max_freq);
+	if (!of_machine_is_compatible("oneplus,guacamole"))
+		dpu_kms_set_max_core_rate(dev);
 
 	mutex_init(&dpu_kms->fingerprint_lock);
 	ret = msm_kms_init(&dpu_kms->base, &kms_funcs);

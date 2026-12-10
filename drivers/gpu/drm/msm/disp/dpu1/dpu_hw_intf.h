@@ -132,4 +132,6 @@ struct dpu_hw_intf *dpu_hw_intf_init(struct drm_device *dev,
 				     void __iomem *addr,
 				     const struct dpu_mdss_version *mdss_rev);
 
+int dpu_hw_intf_drain_boot_stream(struct dpu_hw_intf *intf);
+
 #endif /*_DPU_HW_INTF_H */

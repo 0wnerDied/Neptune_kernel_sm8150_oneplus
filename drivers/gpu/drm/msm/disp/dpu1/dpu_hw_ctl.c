@@ -103,6 +103,11 @@ static inline bool dpu_hw_ctl_is_started(struct dpu_hw_ctl *ctx)
 	return !!(DPU_REG_READ(&ctx->hw, CTL_START) & BIT(0));
 }
 
+bool dpu_hw_ctl_has_intf(struct dpu_hw_ctl *ctx, enum dpu_intf intf)
+{
+	return DPU_REG_READ(&ctx->hw, CTL_INTF_ACTIVE) & BIT(intf - INTF_0);
+}
+
 static inline void dpu_hw_ctl_trigger_pending(struct dpu_hw_ctl *ctx)
 {
 	trace_dpu_hw_ctl_trigger_prepare(ctx->pending_flush_mask,
