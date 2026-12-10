@@ -20,6 +20,12 @@
 				"AMIC3", "MIC BIAS4",
 				"AMIC4", "MIC BIAS1",
 				"AMIC5", "MIC BIAS1",
+				"DMIC0 Pin", "MIC BIAS1",
+				"DMIC1 Pin", "MIC BIAS1",
+				"DMIC2 Pin", "MIC BIAS3",
+				"DMIC3 Pin", "MIC BIAS3",
+				"DMIC4 Pin", "MIC BIAS4",
+				"DMIC5 Pin", "MIC BIAS4",
 				"MIC BIAS1", "Int Mic",
 				"MIC BIAS4", "Int Mic";
 		status = "disabled";

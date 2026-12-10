@@ -28,6 +28,7 @@
 #include "wcd-clsh-v2.h"
 #include "wcd-common.h"
 #include "wcd-mbhc-v2.h"
+#include "wcd934x-mad.h"
 #include "wcd934x-wdsp.h"
 
 #include <dt-bindings/sound/qcom,wcd934x.h>
@@ -567,6 +568,7 @@ enum wcd934x_headset_impedance {
 };
 
 struct wcd934x_codec {
+	struct wcd934x_mad *mad;
 	struct device *dev;
 	struct clk_hw hw;
 	struct clk *extclk;
@@ -2195,11 +2197,13 @@ static int wcd934x_hw_params(struct snd_pcm_substream *substream,
 
 		}
 
-		ret = wcd934x_set_decimator_rate(dai, tx_fs_rate,
-						 params_rate(params));
-		if (ret < 0) {
-			dev_err(wcd->dev, "Cannot set TX Decimator rate\n");
-			return ret;
+		if (dai->id != AIF4_MAD_TX) {
+			ret = wcd934x_set_decimator_rate(dai, tx_fs_rate,
+							params_rate(params));
+			if (ret) {
+				dev_err(wcd->dev, "Cannot set TX Decimator rate\n");
+				return ret;
+			}
 		}
 		switch (params_width(params)) {
 		case 16 ... 32:
@@ -2371,6 +2375,7 @@ static int wcd934x_get_channel_map(const struct snd_soc_dai *dai,
 	case AIF1_CAP:
 	case AIF2_CAP:
 	case AIF3_CAP:
+	case AIF4_MAD_TX:
 		if (!tx_slot || !tx_num) {
 			dev_err(wcd->dev, "Invalid tx_slot %p or tx_num %p\n",
 				tx_slot, tx_num);
@@ -2494,6 +2499,18 @@ static struct snd_soc_dai_driver wcd934x_slim_dais[] = {
 			.rate_max = 192000,
 			.channels_min = 1,
 			.channels_max = 2,
+		},
+		.ops = &wcd934x_dai_ops,
+	},
+	[7] = {
+		.name = "wcd934x_mad1",
+		.id = AIF4_MAD_TX,
+		.capture = {
+			.stream_name = "AIF4 MAD TX",
+			.rates = SNDRV_PCM_RATE_16000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+			.channels_min = 1,
+			.channels_max = 1,
 		},
 		.ops = &wcd934x_dai_ops,
 	},
@@ -3502,9 +3519,10 @@ static void wcd934x_mbhc_deinit(struct snd_soc_component *component)
 
 static int wcd934x_comp_probe(struct snd_soc_component *component)
 {
-	static const char * const wdma_pins[] = {
+	static const char * const wake_pins[] = {
 		"WDMA3_OUT", "DMIC0 Pin", "DMIC1 Pin", "DMIC2 Pin",
-		"DMIC3 Pin", "DMIC4 Pin", "DMIC5 Pin",
+		"DMIC3 Pin", "DMIC4 Pin", "DMIC5 Pin", "AIF4 MAD",
+		"MAD_CPE_OUT1", "MAD_CPE_OUT2",
 	};
 	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
 	struct wcd934x_codec *wcd = dev_get_drvdata(component->dev);
@@ -3512,6 +3530,12 @@ static int wcd934x_comp_probe(struct snd_soc_component *component)
 
 	snd_soc_component_init_regmap(component, wcd->regmap);
 	wcd->component = component;
+	if (IS_ENABLED(CONFIG_SND_DYNAMIC_MINORS) &&
+	    of_machine_is_compatible("oneplus,guacamole")) {
+		wcd->mad = wcd934x_mad_new(component->card->snd_card);
+		if (IS_ERR(wcd->mad))
+			return PTR_ERR(wcd->mad);
+	}
 
 	/* Class-H Init*/
 	wcd->clsh_ctrl = wcd_clsh_ctrl_alloc(component, wcd->version);
@@ -3534,8 +3558,8 @@ static int wcd934x_comp_probe(struct snd_soc_component *component)
 	}
 
 	if (of_machine_is_compatible("oneplus,guacamole"))
-		for (i = 0; i < ARRAY_SIZE(wdma_pins); i++)
-			snd_soc_dapm_ignore_suspend(dapm, wdma_pins[i]);
+		for (i = 0; i < ARRAY_SIZE(wake_pins); i++)
+			snd_soc_dapm_ignore_suspend(dapm, wake_pins[i]);
 
 	if (wcd934x_mbhc_init(component)) {
 		dev_err(component->dev, "Failed to Initialize MBHC\n");
@@ -4300,6 +4324,88 @@ static const struct snd_kcontrol_new cdc_if_tx13_mux =
 static const struct snd_kcontrol_new cdc_if_tx13_inp1_mux =
 	SOC_DAPM_ENUM("CDC_IF TX13 INP1 MUX Mux", cdc_if_tx13_inp1_mux_enum);
 
+static const char * const mad_input_text[] = {
+	"NOTUSED1", "ADC1", "ADC2", "ADC3", "ADC4", "NOTUSED5",
+	"NOTUSED6", "NOTUSED2", "DMIC0", "DMIC1", "DMIC2", "DMIC3",
+	"DMIC4", "DMIC5", "NOTUSED3", "NOTUSED4",
+};
+static const char * const mad_select_text[] = { "SPE", "MSM" };
+static const char * const mad_path_text[] = { "MAD", "DEC1" };
+
+static SOC_ENUM_SINGLE_DECL(mad_input_enum, WCD934X_SOC_MAD_INP_SEL, 0,
+			    mad_input_text);
+static SOC_ENUM_SINGLE_DECL(mad_select_enum, WCD934X_CPE_SS_SVA_CFG, 0,
+			    mad_select_text);
+static SOC_ENUM_SINGLE_DECL(mad_path_enum, WCD934X_CPE_SS_SVA_CFG, 2,
+			    mad_path_text);
+
+static int wcd934x_mad_input_put(struct snd_kcontrol *kc,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	static const u8 bias[ARRAY_SIZE(mad_input_text)] = {
+		[1] = 1, [2] = 2, [3] = 4, [4] = 1,
+		[8] = 1, [9] = 1, [10] = 3, [11] = 3, [12] = 4, [13] = 4,
+	};
+	struct snd_soc_dapm_context *dapm = snd_soc_dapm_kcontrol_to_dapm(kc);
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(dapm);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+	struct soc_enum *e = (struct soc_enum *)kc->private_value;
+	unsigned int input = ucontrol->value.enumerated.item[0];
+	struct snd_soc_dapm_update update = {
+		.kcontrol = kc,
+		.reg = WCD934X_SOC_MAD_INP_SEL,
+		.mask = GENMASK(3, 0),
+		.val = input,
+		.reg2 = WCD934X_ANA_MAD_SETUP,
+		.mask2 = BIT(7) | GENMASK(3, 0),
+		.has_second_set = true,
+	};
+	unsigned int old;
+	int ret;
+
+	if (input >= ARRAY_SIZE(bias) || !bias[input])
+		return -EINVAL;
+
+	update.val2 = bias[input];
+	if (input <= 4)
+		update.val2 |= BIT(7) | BIT(3);
+
+	ret = regmap_read(wcd->regmap, update.reg, &old);
+	if (ret)
+		return ret;
+	if ((old & update.mask) == input)
+		return 0;
+
+	ret = snd_soc_dapm_mux_update_power(dapm, kc, input, e, &update);
+	return ret < 0 ? ret : 1;
+}
+
+static const struct snd_kcontrol_new mad_input_mux =
+	SOC_DAPM_ENUM_EXT("Mux", mad_input_enum, snd_soc_dapm_get_enum_double,
+			  wcd934x_mad_input_put);
+static const struct snd_kcontrol_new mad_select_mux =
+	SOC_DAPM_ENUM("Mux", mad_select_enum);
+static const struct snd_kcontrol_new mad_path_mux =
+	SOC_DAPM_ENUM("Mux", mad_path_enum);
+static const struct snd_kcontrol_new mad_broadcast =
+	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
+static const struct snd_kcontrol_new mad_cpe1 =
+	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
+static const struct snd_kcontrol_new mad_cpe2 =
+	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
+
+static int wcd934x_mad_power(struct snd_soc_dapm_widget *widget,
+			      struct snd_kcontrol *kc, int event)
+{
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(widget->dapm);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+
+	if (event == SND_SOC_DAPM_PRE_PMU)
+		return wcd934x_mad_enable(wcd->mad, wcd->dev, wcd->regmap);
+
+	return wcd934x_mad_disable(wcd->regmap);
+}
+
 static int slim_tx_mixer_get(struct snd_kcontrol *kc,
 			     struct snd_ctl_elem_value *ucontrol)
 {
@@ -4444,6 +4550,11 @@ static const struct snd_kcontrol_new aif3_slim_cap_mixer[] = {
 		       slim_tx_mixer_get, slim_tx_mixer_put),
 	SOC_SINGLE_EXT("SLIM TX11", SND_SOC_NOPM, WCD934X_TX11, 1, 0,
 		       slim_tx_mixer_get, slim_tx_mixer_put),
+	SOC_SINGLE_EXT("SLIM TX13", SND_SOC_NOPM, WCD934X_TX13, 1, 0,
+		       slim_tx_mixer_get, slim_tx_mixer_put),
+};
+
+static const struct snd_kcontrol_new aif4_mad_mixer[] = {
 	SOC_SINGLE_EXT("SLIM TX13", SND_SOC_NOPM, WCD934X_TX13, 1, 0,
 		       slim_tx_mixer_get, slim_tx_mixer_put),
 };
@@ -6084,6 +6195,22 @@ static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
 	SND_SOC_DAPM_AIF_OUT_E("AIF3 CAP", "AIF3 Capture", 0, SND_SOC_NOPM,
 			       AIF3_CAP, 0, wcd934x_codec_enable_slim,
 			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_AIF_OUT_E("AIF4 MAD", "AIF4 MAD TX", 0, SND_SOC_NOPM,
+			       AIF4_MAD_TX, 0, wcd934x_codec_enable_slim,
+			       SND_SOC_DAPM_POST_PMU),
+	SND_SOC_DAPM_MIXER("AIF4_MAD Mixer", SND_SOC_NOPM, AIF4_MAD_TX, 0,
+			   aif4_mad_mixer, ARRAY_SIZE(aif4_mad_mixer)),
+
+	SND_SOC_DAPM_SUPPLY_S("MAD Core", 1, SND_SOC_NOPM, 0, 0,
+			      wcd934x_mad_power,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_MUX("MAD Input", SND_SOC_NOPM, 0, 0, &mad_input_mux),
+	SND_SOC_DAPM_MUX("MAD_SEL MUX", SND_SOC_NOPM, 0, 0, &mad_select_mux),
+	SND_SOC_DAPM_MUX("MAD_INP MUX", SND_SOC_NOPM, 0, 0, &mad_path_mux),
+	SND_SOC_DAPM_SWITCH("MAD_BROADCAST", WCD934X_CPE_SS_SVA_CFG, 6, 0,
+			    &mad_broadcast),
+	SND_SOC_DAPM_SWITCH("MAD_CPE1", SND_SOC_NOPM, 0, 0, &mad_cpe1),
+	SND_SOC_DAPM_SWITCH("MAD_CPE2", SND_SOC_NOPM, 0, 0, &mad_cpe2),
 
 	SND_SOC_DAPM_MIXER("SLIM TX0", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("SLIM TX1", SND_SOC_NOPM, 0, 0, NULL, 0),
@@ -6314,6 +6441,8 @@ static const struct snd_soc_dapm_route wcd934x_audio_map[] = {
 	{"AIF1 CAP", NULL, "AIF1_CAP Mixer"},
 	{"AIF2 CAP", NULL, "AIF2_CAP Mixer"},
 	{"AIF3 CAP", NULL, "AIF3_CAP Mixer"},
+	{"AIF4 MAD", NULL, "AIF4_MAD Mixer"},
+	{"AIF4_MAD Mixer", "SLIM TX13", "SLIM TX13"},
 
 	WCD934X_SLIM_TX_AIF_PATH(0),
 	WCD934X_SLIM_TX_AIF_PATH(1),
@@ -6324,6 +6453,32 @@ static const struct snd_soc_dapm_route wcd934x_audio_map[] = {
 	WCD934X_SLIM_TX_AIF_PATH(6),
 	WCD934X_SLIM_TX_AIF_PATH(7),
 	WCD934X_SLIM_TX_AIF_PATH(8),
+	WCD934X_SLIM_TX_AIF_PATH(13),
+
+	{"MAD Core", NULL, "TX MCLK"},
+	{"MAD Input", NULL, "MAD Core"},
+	{"MAD Input", "ADC1", "AMIC1"},
+	{"MAD Input", "ADC2", "AMIC2"},
+	{"MAD Input", "ADC3", "AMIC3"},
+	{"MAD Input", "ADC4", "AMIC4_5 SEL"},
+	{"MAD Input", "DMIC0", "DMIC0 Pin"},
+	{"MAD Input", "DMIC1", "DMIC1 Pin"},
+	{"MAD Input", "DMIC2", "DMIC2 Pin"},
+	{"MAD Input", "DMIC3", "DMIC3 Pin"},
+	{"MAD Input", "DMIC4", "DMIC4 Pin"},
+	{"MAD Input", "DMIC5", "DMIC5 Pin"},
+	{"MAD_SEL MUX", "SPE", "MAD Input"},
+	{"MAD_SEL MUX", "MSM", "MAD Input"},
+	{"MAD_INP MUX", "MAD", "MAD_SEL MUX"},
+	{"MAD_INP MUX", "DEC1", "ADC MUX1"},
+	{"MAD_BROADCAST", "Switch", "MAD_INP MUX"},
+	{"MAD_CPE1", "Switch", "MAD_INP MUX"},
+	{"MAD_CPE2", "Switch", "MAD_INP MUX"},
+	{"MAD_CPE_OUT1", NULL, "MAD_CPE1"},
+	{"MAD_CPE_OUT2", NULL, "MAD_CPE2"},
+	{"CDC_IF TX13 MUX", "MAD_BRDCST", "MAD_BROADCAST"},
+	{"CDC_IF TX13 MUX", "CDC_DEC_5", "CDC_IF TX13 INP1 MUX"},
+	{"CDC_IF TX13 INP1 MUX", "DEC5", "ADC MUX5"},
 
 	WCD934X_ADC_MUX(0),
 	WCD934X_ADC_MUX(1),
