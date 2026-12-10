@@ -40,7 +40,7 @@
 };
 
 &ipa {
-	firmware-name = "ipa_fws.mdt";
+	firmware-name = "ipa_fws.elf";
 	status = "okay";
 };
 

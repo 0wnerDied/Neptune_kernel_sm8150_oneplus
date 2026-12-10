@@ -29,7 +29,9 @@
 	compatible = "oneplus,guacamole", "qcom,sm8150";
 
 	qcom,msm-id = <339 0x20000>, <339 0x10000>;
-	qcom,board-id = <0 0>;
+	qcom,board-id = <8 0>;
+	oplus,dtsi_no = <18821>;
+	oplus,pcb_range = <0 55>;
 
 	aliases {
 		display0 = &framebuffer0;
@@ -129,6 +131,10 @@
 		status = "okay";
 	};
 
+	sensor_fb: sensor_fb {
+		compatible = "oplus,sensor-feedback";
+	};
+
 	s5k3m5_vana: regulator-s5k3m5-vana {
 		compatible = "regulator-fixed";
 		regulator-name = "s5k3m5-vana";
@@ -216,29 +222,6 @@
 			vbmeta {
 				compatible = "android,vbmeta";
 				parts = "vbmeta,boot,system,vendor,dtbo,odm";
-			};
-
-			fstab {
-				compatible = "android,fstab";
-
-				vendor {
-					compatible = "android,vendor";
-					dev =
-					"/dev/block/platform/soc/1d84000.ufshc/by-name/vendor";
-					type = "ext4";
-					mnt_flags = "ro,barrier=1,discard";
-					fsmgr_flags = "wait,slotselect";
-					status = "ok";
-				};
-
-				odm {
-					compatible = "android,odm";
-					dev = "/dev/block/platform/soc/1d84000.ufshc/by-name/odm";
-					type = "ext4";
-					mnt_flags = "ro,barrier=1,discard";
-					fsmgr_flags = "wait,slotselect";
-					status = "ok";
-				};
 			};
 		};
 
@@ -1095,7 +1078,7 @@
 		irq-gpios = <&tlmm 47 GPIO_ACTIVE_HIGH>;
 		enable-gpios = <&tlmm 41 GPIO_ACTIVE_HIGH>;
 		firmware-gpios = <&tlmm 48 GPIO_ACTIVE_HIGH>;
-		ese-enable-gpios = <&tlmm 49 GPIO_ACTIVE_HIGH>;
+		ese-enable-gpios = <&tlmm 42 GPIO_ACTIVE_HIGH>;
 		clock-request-gpios = <&tlmm 113 GPIO_ACTIVE_HIGH>;
 
 		pinctrl-0 = <&nfc_irq_state>, <&nfc_default_state>;
@@ -1163,45 +1146,43 @@
 	};
 };
 
-&spmi_bus {
-	pmic@2 {
-		guacamole_charger: charger@1000 {
-			compatible = "qcom,pm8150b-charger";
-			reg = <0x1000>;
-			monitored-battery = <&guacamole_battery>;
-			power-supplies = <&pm8150b_typec>;
-			qcom,fuel-gauge = <&fuel_gauge>;
-			qcom,fg-profile-prefix = [
-				09 00 c7 ea c4 dc 8e e2
-				3a dd 00 00 15 bc a5 8a
-				02 80 d1 92 ab 9d 47 80
-			];
-			qcom,usb-data-controller = <&usb_1_dwc3>;
-			pinctrl-names = "default";
-			pinctrl-0 = <&usb_vbus_cutoff>;
-			usb-vbus-cutoff-gpios = <&pm8150_gpios 9 GPIO_ACTIVE_HIGH>;
-			interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
-				     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>,
-				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
-				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
-			interrupt-names = "usb-plugin", "usbin-icl-change",
-					  "chg-state-change", "usbin-src-change";
-			io-channels = <&pm8150b_adc ADC5_USB_IN_I>,
-				      <&pm8150b_adc ADC5_USB_IN_V_16>,
-				      <&pm8150b_adc ADC5_MID_CHG_DIV6>;
-			io-channel-names = "usbin_i", "usbin_v", "mid_voltage";
-		};
+&pm8150b_2 {
+	guacamole_charger: charger@1000 {
+		compatible = "qcom,pm8150b-charger";
+		reg = <0x1000>;
+		monitored-battery = <&guacamole_battery>;
+		power-supplies = <&pm8150b_typec>;
+		qcom,fuel-gauge = <&fuel_gauge>;
+		qcom,fg-profile-prefix = [
+			09 00 c7 ea c4 dc 8e e2
+			3a dd 00 00 15 bc a5 8a
+			02 80 d1 92 ab 9d 47 80
+		];
+		qcom,usb-data-controller = <&usb_1_dwc3>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&usb_vbus_cutoff>;
+		usb-vbus-cutoff-gpios = <&pm8150_gpios 9 GPIO_ACTIVE_HIGH>;
+		interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
+			     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>,
+			     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
+			     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "usb-plugin", "usbin-icl-change",
+				  "chg-state-change", "usbin-src-change";
+		io-channels = <&pm8150b_adc ADC5_USB_IN_I>,
+			      <&pm8150b_adc ADC5_USB_IN_V_16>,
+			      <&pm8150b_adc ADC5_MID_CHG_DIV6>;
+		io-channel-names = "usbin_i", "usbin_v", "mid_voltage";
+	};
 
-		pm8150b_bcl: battery-current-limit@1d00 {
-			compatible = "qcom,bcl-v5";
-			reg = <0x1d00>;
-			interrupts = <0x2 0x1d 0 IRQ_TYPE_EDGE_RISING>,
-				     <0x2 0x1d 1 IRQ_TYPE_EDGE_RISING>,
-				     <0x2 0x1d 2 IRQ_TYPE_EDGE_RISING>;
-			interrupt-names = "bcl-lvl0", "bcl-lvl1", "bcl-lvl2";
-			#thermal-sensor-cells = <1>;
-			wakeup-source;
-		};
+	pm8150b_bcl: battery-current-limit@1d00 {
+		compatible = "qcom,bcl-v5";
+		reg = <0x1d00>;
+		interrupts = <0x2 0x1d 0 IRQ_TYPE_EDGE_RISING>,
+			     <0x2 0x1d 1 IRQ_TYPE_EDGE_RISING>,
+			     <0x2 0x1d 2 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "bcl-lvl0", "bcl-lvl1", "bcl-lvl2";
+		#thermal-sensor-cells = <1>;
+		wakeup-source;
 	};
 };
 
@@ -1270,7 +1251,9 @@
 	usb_vbus_cutoff: usb-vbus-cutoff-state {
 		pins = "gpio9";
 		function = "normal";
-		power-source = <1>;
+		power-source = <0>;
+		bias-disable;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
 		output-low;
 	};
 
@@ -1756,7 +1739,7 @@
 	};
 
 	nfc_default_state: nfc-default-state {
-		pins = "gpio41", "gpio48", "gpio49", "gpio113";
+		pins = "gpio41", "gpio42", "gpio48", "gpio113";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;
@@ -1770,7 +1753,7 @@
 	};
 
 	nfc_sleep_state: nfc-sleep-state {
-		pins = "gpio41", "gpio48", "gpio49", "gpio113";
+		pins = "gpio41", "gpio42", "gpio48", "gpio113";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;

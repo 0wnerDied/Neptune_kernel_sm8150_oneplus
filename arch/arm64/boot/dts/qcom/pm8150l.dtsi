@@ -109,13 +109,21 @@
 		};
 	};
 
+#ifdef SM8150_ANDROID_SOC_PATH
+	qcom,pm8150l@5 {
+#else
 	pmic@5 {
+#endif
 		compatible = "qcom,pm8150l", "qcom,spmi-pmic";
 		reg = <0x5 SPMI_USID>;
 		#address-cells = <1>;
 		#size-cells = <0>;
 
+#ifdef SM8150_ANDROID_SOC_PATH
+		pm8150l_flash: qcom,leds@d300 {
+#else
 		pm8150l_flash: led-controller@d300 {
+#endif
 			compatible = "qcom,pm8150l-flash-led", "qcom,spmi-flash-led";
 			reg = <0xd300>;
 			status = "disabled";
