@@ -25,6 +25,7 @@
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/oneplus/boot_mode.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -52,8 +53,16 @@
 #define DSPS_IOCTL_READ_SLOW_TIMER	_IOR('d', 3, u32 *)
 #define DSPS_IOCTL_READ_SLOW_TIMER32	_IOR('d', 3, u32)
 
-struct qcom_slpi_boot {
+enum qcom_pas_legacy_dsp {
+	QCOM_PAS_LEGACY_NONE,
+	QCOM_PAS_LEGACY_ADSP,
+	QCOM_PAS_LEGACY_CDSP,
+	QCOM_PAS_LEGACY_SLPI,
+};
+
+struct qcom_pas_legacy_boot {
 	struct rproc *rproc;
+	enum qcom_pas_legacy_dsp dsp;
 	struct kobject *kobj;
 	struct kobj_attribute boot;
 	struct kobj_attribute ssr;
@@ -98,7 +107,7 @@ struct qcom_pas {
 	struct device *dev;
 	struct rproc *rproc;
 	struct qcom_subsys_modem *subsys_modem;
-	struct qcom_slpi_boot *slpi;
+	struct qcom_pas_legacy_boot *legacy_boot;
 
 	struct qcom_q6v5 q6v5;
 
@@ -848,52 +857,71 @@ static void qcom_pas_unassign_memory_region(struct qcom_pas *pas)
 	}
 }
 
-static void qcom_slpi_boot_work(struct work_struct *work)
+static int qcom_pas_legacy_update(struct qcom_pas_legacy_boot *boot)
 {
-	struct qcom_slpi_boot *slpi = container_of(work, typeof(*slpi), work);
 	int ret;
 
-	guard(mutex)(&slpi->lock);
-	if (slpi->started == slpi->requested)
-		return;
+	if (boot->started == boot->requested)
+		return 0;
 
-	ret = slpi->requested ? rproc_boot(slpi->rproc) :
-			       rproc_shutdown(slpi->rproc);
-	if (ret) {
-		dev_err(&slpi->rproc->dev, "Failed to change SLPI state: %pe\n",
-			ERR_PTR(ret));
-		return;
-	}
+	ret = boot->requested ? rproc_boot(boot->rproc) :
+			       rproc_shutdown(boot->rproc);
+	if (!ret)
+		boot->started = boot->requested;
 
-	slpi->started = slpi->requested;
+	return ret;
 }
 
-static ssize_t qcom_slpi_boot_store(struct kobject *kobj,
-				    struct kobj_attribute *attr,
-				    const char *buf, size_t count)
+static void qcom_pas_legacy_boot_work(struct work_struct *work)
 {
-	struct qcom_slpi_boot *slpi = container_of(attr, typeof(*slpi), boot);
-	unsigned int enable;
+	struct qcom_pas_legacy_boot *boot = container_of(work, typeof(*boot), work);
 	int ret;
 
-	ret = kstrtouint(buf, 10, &enable);
+	guard(mutex)(&boot->lock);
+	ret = qcom_pas_legacy_update(boot);
+	if (ret)
+		dev_err(&boot->rproc->dev, "Failed to change DSP state: %pe\n",
+			ERR_PTR(ret));
+}
+
+static ssize_t qcom_pas_legacy_boot_store(struct kobject *kobj,
+					  struct kobj_attribute *attr,
+					  const char *buf, size_t count)
+{
+	struct qcom_pas_legacy_boot *boot = container_of(attr, typeof(*boot), boot);
+	unsigned int command;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &command);
 	if (ret)
 		return ret;
-	if (enable > 1)
+	if (command > 2 || (command == 2 && boot->dsp != QCOM_PAS_LEGACY_ADSP))
 		return -EINVAL;
+	if (IS_ENABLED(CONFIG_ONEPLUS_BOOT_MODE) && command &&
+	    boot->dsp == QCOM_PAS_LEGACY_CDSP &&
+	    get_boot_mode() == MSM_BOOT_MODE__FACTORY)
+		return count;
 
-	guard(mutex)(&slpi->lock);
-	slpi->requested = enable;
-	schedule_work(&slpi->work);
+	guard(mutex)(&boot->lock);
+	boot->requested = command != 0;
+	/* ADSP command 2 waits for firmware for the early chime. */
+	if (boot->dsp == QCOM_PAS_LEGACY_CDSP ||
+	    (boot->dsp == QCOM_PAS_LEGACY_ADSP && command != 1)) {
+		ret = qcom_pas_legacy_update(boot);
+		if (ret)
+			return ret;
+	} else {
+		schedule_work(&boot->work);
+	}
 
 	return count;
 }
 
-static ssize_t qcom_slpi_ssr_store(struct kobject *kobj,
-				   struct kobj_attribute *attr,
-				   const char *buf, size_t count)
+static ssize_t qcom_pas_legacy_ssr_store(struct kobject *kobj,
+					 struct kobj_attribute *attr,
+					 const char *buf, size_t count)
 {
-	struct qcom_slpi_boot *slpi = container_of(attr, typeof(*slpi), ssr);
+	struct qcom_pas_legacy_boot *boot = container_of(attr, typeof(*boot), ssr);
 	unsigned int restart;
 	int ret;
 
@@ -903,11 +931,11 @@ static ssize_t qcom_slpi_ssr_store(struct kobject *kobj,
 	if (restart != 1)
 		return -EINVAL;
 
-	guard(mutex)(&slpi->lock);
-	if (!slpi->started || !slpi->requested)
+	guard(mutex)(&boot->lock);
+	if (!boot->started || !boot->requested)
 		return -ENODEV;
 
-	rproc_report_crash(slpi->rproc, RPROC_FATAL_ERROR);
+	rproc_report_crash(boot->rproc, RPROC_FATAL_ERROR);
 	return count;
 }
 
@@ -935,74 +963,89 @@ static const struct file_operations qcom_slpi_timer_fops = {
 #endif
 };
 
-static void qcom_slpi_unregister(struct qcom_slpi_boot *slpi)
+static void qcom_pas_legacy_unregister(struct qcom_pas_legacy_boot *boot)
 {
-	if (!slpi)
+	if (!boot)
 		return;
 
-	sysfs_remove_files(slpi->kobj, slpi->attrs);
-	cancel_work_sync(&slpi->work);
-	if (slpi->started)
-		rproc_shutdown(slpi->rproc);
-	misc_deregister(&slpi->timer);
-	kobject_put(slpi->kobj);
-	mutex_destroy(&slpi->lock);
+	sysfs_remove_files(boot->kobj, boot->attrs);
+	cancel_work_sync(&boot->work);
+	if (boot->started)
+		rproc_shutdown(boot->rproc);
+	if (boot->dsp == QCOM_PAS_LEGACY_SLPI)
+		misc_deregister(&boot->timer);
+	kobject_put(boot->kobj);
+	mutex_destroy(&boot->lock);
 }
 
-static int qcom_slpi_register(struct qcom_pas *pas)
+static int qcom_pas_legacy_register(struct qcom_pas *pas,
+				    enum qcom_pas_legacy_dsp dsp)
 {
-	struct qcom_slpi_boot *slpi;
+	static const char * const names[] = {
+		[QCOM_PAS_LEGACY_ADSP] = "boot_adsp",
+		[QCOM_PAS_LEGACY_CDSP] = "boot_cdsp",
+		[QCOM_PAS_LEGACY_SLPI] = "boot_slpi",
+	};
+	struct qcom_pas_legacy_boot *boot;
 	int ret;
 
-	slpi = devm_kzalloc(pas->dev, sizeof(*slpi), GFP_KERNEL);
-	if (!slpi)
+	boot = devm_kzalloc(pas->dev, sizeof(*boot), GFP_KERNEL);
+	if (!boot)
 		return -ENOMEM;
 
-	slpi->rproc = pas->rproc;
-	slpi->boot = (struct kobj_attribute)__ATTR(boot, 0220, NULL, qcom_slpi_boot_store);
-	slpi->ssr = (struct kobj_attribute)__ATTR(ssr, 0220, NULL, qcom_slpi_ssr_store);
-	sysfs_attr_init(&slpi->boot.attr);
-	sysfs_attr_init(&slpi->ssr.attr);
-	slpi->attrs[0] = &slpi->boot.attr;
-	slpi->attrs[1] = &slpi->ssr.attr;
-	slpi->timer.minor = MISC_DYNAMIC_MINOR;
-	slpi->timer.name = "sensors";
-	slpi->timer.fops = &qcom_slpi_timer_fops;
-	slpi->timer.parent = pas->dev;
+	boot->rproc = pas->rproc;
+	boot->dsp = dsp;
+	boot->boot = (struct kobj_attribute)__ATTR(boot, 0220, NULL,
+						  qcom_pas_legacy_boot_store);
+	sysfs_attr_init(&boot->boot.attr);
+	boot->attrs[0] = &boot->boot.attr;
+	if (dsp != QCOM_PAS_LEGACY_CDSP) {
+		boot->ssr = (struct kobj_attribute)__ATTR(ssr, 0220, NULL,
+							 qcom_pas_legacy_ssr_store);
+		sysfs_attr_init(&boot->ssr.attr);
+		boot->attrs[1] = &boot->ssr.attr;
+	}
 
-	slpi->kobj = kobject_create_and_add("boot_slpi", kernel_kobj);
-	if (!slpi->kobj)
+	boot->kobj = kobject_create_and_add(names[dsp], kernel_kobj);
+	if (!boot->kobj)
 		return -ENOMEM;
 
-	mutex_init(&slpi->lock);
-	INIT_WORK(&slpi->work, qcom_slpi_boot_work);
-	ret = misc_register(&slpi->timer);
-	if (ret)
-		goto put_kobj;
-	ret = sysfs_create_files(slpi->kobj, slpi->attrs);
+	mutex_init(&boot->lock);
+	INIT_WORK(&boot->work, qcom_pas_legacy_boot_work);
+	if (dsp == QCOM_PAS_LEGACY_SLPI) {
+		boot->timer.minor = MISC_DYNAMIC_MINOR;
+		boot->timer.name = "sensors";
+		boot->timer.fops = &qcom_slpi_timer_fops;
+		boot->timer.parent = pas->dev;
+		ret = misc_register(&boot->timer);
+		if (ret)
+			goto put_kobj;
+	}
+	ret = sysfs_create_files(boot->kobj, boot->attrs);
 	if (ret) {
-		qcom_slpi_unregister(slpi);
+		qcom_pas_legacy_unregister(boot);
 		return ret;
 	}
 
-	pas->slpi = slpi;
+	pas->legacy_boot = boot;
 	return 0;
 
 put_kobj:
-	kobject_put(slpi->kobj);
-	mutex_destroy(&slpi->lock);
+	kobject_put(boot->kobj);
+	mutex_destroy(&boot->lock);
 	return ret;
 }
 
 static int qcom_pas_probe(struct platform_device *pdev)
 {
+	enum qcom_pas_legacy_dsp legacy_dsp = QCOM_PAS_LEGACY_NONE;
 	const struct qcom_pas_data *desc;
+	struct device_node *np = pdev->dev.of_node;
 	struct qcom_pas *pas;
 	struct rproc *rproc;
 	struct device_node *node;
 	const char *fw_name, *dtb_fw_name = NULL;
 	const struct rproc_ops *ops = &qcom_pas_ops;
-	bool legacy_slpi;
 	int ret;
 
 	desc = of_device_get_match_data(&pdev->dev);
@@ -1037,10 +1080,16 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	}
 
 	rproc->has_iommu = of_property_present(pdev->dev.of_node, "iommus");
-	legacy_slpi = IS_ENABLED(CONFIG_SYSFS) && IS_ENABLED(CONFIG_ARM_ARCH_TIMER) &&
-		of_machine_is_compatible("oneplus,guacamole") &&
-		of_device_is_compatible(pdev->dev.of_node, "qcom,sm8150-slpi-pas");
-	rproc->auto_boot = desc->auto_boot && !legacy_slpi;
+	if (IS_ENABLED(CONFIG_SYSFS) && of_machine_is_compatible("oneplus,guacamole")) {
+		if (of_device_is_compatible(np, "qcom,sm8150-adsp-pas"))
+			legacy_dsp = QCOM_PAS_LEGACY_ADSP;
+		else if (of_device_is_compatible(np, "qcom,sm8150-cdsp-pas"))
+			legacy_dsp = QCOM_PAS_LEGACY_CDSP;
+		else if (IS_ENABLED(CONFIG_ARM_ARCH_TIMER) &&
+			 of_device_is_compatible(np, "qcom,sm8150-slpi-pas"))
+			legacy_dsp = QCOM_PAS_LEGACY_SLPI;
+	}
+	rproc->auto_boot = desc->auto_boot && legacy_dsp == QCOM_PAS_LEGACY_NONE;
 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
 
 	pas = rproc->priv;
@@ -1121,8 +1170,8 @@ static int qcom_pas_probe(struct platform_device *pdev)
 		goto del_rproc;
 	}
 
-	if (legacy_slpi) {
-		ret = qcom_slpi_register(pas);
+	if (legacy_dsp != QCOM_PAS_LEGACY_NONE) {
+		ret = qcom_pas_legacy_register(pas, legacy_dsp);
 		if (ret)
 			goto del_rproc;
 	}
@@ -1161,7 +1210,7 @@ static void qcom_pas_remove(struct platform_device *pdev)
 		of_platform_device_destroy(&pas->bam_dmux->dev, NULL);
 
 	qcom_subsys_modem_unregister(pas->subsys_modem);
-	qcom_slpi_unregister(pas->slpi);
+	qcom_pas_legacy_unregister(pas->legacy_boot);
 	rproc_del(pas->rproc);
 
 	qcom_q6v5_deinit(&pas->q6v5);
