@@ -324,6 +324,39 @@ static void cache_batch(struct rpmh_ctrlr *ctrlr, struct batch_cache_req *req)
 	spin_unlock_irqrestore(&ctrlr->cache_lock, flags);
 }
 
+static void rpmh_replace_batch_cache(struct rpmh_ctrlr *ctrlr,
+				     struct batch_cache_req *req)
+{
+	struct batch_cache_req *old, *tmp;
+	LIST_HEAD(old_cache);
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctrlr->cache_lock, flags);
+	list_splice_init(&ctrlr->batch_cache, &old_cache);
+	if (req)
+		list_add(&req->list, &ctrlr->batch_cache);
+	ctrlr->dirty = true;
+	spin_unlock_irqrestore(&ctrlr->cache_lock, flags);
+
+	list_for_each_entry_safe(old, tmp, &old_cache, list)
+		kfree(old);
+}
+
+static int rpmh_fill_batch(struct rpmh_request *msgs, enum rpmh_state state,
+			   const struct tcs_cmd *cmds, const u32 *n, int count)
+{
+	int i, ret;
+
+	for (i = 0; i < count; i++) {
+		ret = __fill_rpmh_msg(&msgs[i], state, cmds, n[i], false);
+		if (ret)
+			return ret;
+		cmds += n[i];
+	}
+
+	return 0;
+}
+
 static int flush_batch(struct rpmh_ctrlr *ctrlr)
 {
 	struct batch_cache_req *req;
@@ -394,10 +427,9 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
 	req->count = count;
 	rpm_msgs = req->rpm_msgs;
 
-	for (i = 0; i < count; i++) {
-		__fill_rpmh_msg(rpm_msgs + i, state, cmd, n[i], false);
-		cmd += n[i];
-	}
+	ret = rpmh_fill_batch(rpm_msgs, state, cmd, n, count);
+	if (ret)
+		goto exit;
 
 	if (state != RPMH_ACTIVE_ONLY_STATE) {
 		cache_batch(ctrlr, req);
@@ -436,6 +468,52 @@ exit:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(rpmh_write_batch);
+
+/**
+ * rpmh_write_sleep_wake_batch() - Replace cached sleep and wake batches
+ * @dev: Client of the RPMh controller
+ * @sleep: Sleep commands
+ * @wake: Wake commands
+ * @n: Command counts shared by the two states, terminated with zero
+ *
+ * Publish both states after preparing their complete payload. An empty batch
+ * removes the current sleep and wake batches.
+ *
+ * Return: 0 on success or a negative error code.
+ */
+int rpmh_write_sleep_wake_batch(const struct device *dev,
+				const struct tcs_cmd *sleep,
+				const struct tcs_cmd *wake, const u32 *n)
+{
+	struct batch_cache_req *req = NULL;
+	int count = 0, ret;
+
+	if (!n)
+		return -EINVAL;
+
+	while (n[count])
+		count++;
+	if (count) {
+		req = kzalloc_flex(*req, rpm_msgs, count * 2, GFP_ATOMIC);
+		if (!req)
+			return -ENOMEM;
+		req->count = count * 2;
+
+		ret = rpmh_fill_batch(req->rpm_msgs, RPMH_WAKE_ONLY_STATE, wake,
+				      n, count);
+		if (!ret)
+			ret = rpmh_fill_batch(req->rpm_msgs + count, RPMH_SLEEP_STATE,
+					      sleep, n, count);
+		if (ret) {
+			kfree(req);
+			return ret;
+		}
+	}
+
+	rpmh_replace_batch_cache(get_rpmh_ctrlr(dev), req);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(rpmh_write_sleep_wake_batch);
 
 static int is_req_valid(struct cache_req *req)
 {
@@ -529,15 +607,6 @@ exit:
  */
 void rpmh_invalidate(const struct device *dev)
 {
-	struct rpmh_ctrlr *ctrlr = get_rpmh_ctrlr(dev);
-	struct batch_cache_req *req, *tmp;
-	unsigned long flags;
-
-	spin_lock_irqsave(&ctrlr->cache_lock, flags);
-	list_for_each_entry_safe(req, tmp, &ctrlr->batch_cache, list)
-		kfree(req);
-	INIT_LIST_HEAD(&ctrlr->batch_cache);
-	ctrlr->dirty = true;
-	spin_unlock_irqrestore(&ctrlr->cache_lock, flags);
+	rpmh_replace_batch_cache(get_rpmh_ctrlr(dev), NULL);
 }
 EXPORT_SYMBOL_GPL(rpmh_invalidate);

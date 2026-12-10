@@ -686,6 +686,9 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg,
 		 * repurposed TCS to avoid triggering them. tcs->slots will be
 		 * cleaned from rpmh_flush() by invoking rpmh_rsc_invalidate()
 		 */
+		spin_lock(&drv->client.cache_lock);
+		drv->client.dirty = true;
+		spin_unlock(&drv->client.cache_lock);
 		write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, 0);
 		enable_tcs_irq(drv, tcs_id, true);
 	}
