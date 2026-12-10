@@ -15,10 +15,12 @@
 #include <linux/cpu_pm.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/psci.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -46,6 +48,35 @@ struct psci_cpuidle_domain_state {
 static DEFINE_PER_CPU_READ_MOSTLY(struct psci_cpuidle_data, psci_cpuidle_data);
 static DEFINE_PER_CPU(struct psci_cpuidle_domain_state, psci_domain_state);
 static bool psci_cpuidle_use_syscore;
+static bool psci_sleep_disabled;
+static struct pm_qos_request psci_sleep_latency;
+
+static int psci_set_sleep_disabled(const char *val, const struct kernel_param *kp)
+{
+	bool disabled;
+	int ret;
+
+	ret = kstrtobool(val ?: "1", &disabled);
+	if (ret || disabled == psci_sleep_disabled)
+		return ret;
+
+	/* Select WFI before cpuidle switches to the broadcast timer. */
+	WRITE_ONCE(psci_sleep_disabled, disabled);
+	if (disabled)
+		cpu_latency_qos_add_request(&psci_sleep_latency, 0);
+	else
+		cpu_latency_qos_remove_request(&psci_sleep_latency);
+	return 0;
+}
+
+static const struct kernel_param_ops psci_sleep_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = psci_set_sleep_disabled,
+	.get = param_get_bool,
+};
+
+__module_param_call("lpm_levels.", sleep_disabled, &psci_sleep_ops,
+		    &psci_sleep_disabled, 0664, 1, 0);
 
 void psci_set_domain_state(struct generic_pm_domain *pd, unsigned int state_idx,
 			   u32 state)
@@ -62,6 +93,18 @@ static inline void psci_clear_domain_state(void)
 	__this_cpu_write(psci_domain_state.state, 0);
 }
 
+static __cpuidle int psci_enter_wfi_fallback(void)
+{
+	if (need_resched())
+		return -1;
+
+	/* The selected DT state leaves RCU idle tracking to the driver. */
+	ct_cpuidle_enter();
+	cpu_do_idle();
+	ct_cpuidle_exit();
+	return 0;
+}
+
 static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
 						    struct cpuidle_driver *drv, int idx,
 						    bool s2idle)
@@ -72,6 +115,9 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
 	struct psci_cpuidle_domain_state *ds;
 	u32 state = states[idx];
 	int ret;
+
+	if (!s2idle && READ_ONCE(psci_sleep_disabled))
+		return psci_enter_wfi_fallback();
 
 	ret = cpu_pm_enter();
 	if (ret)
@@ -224,6 +270,9 @@ static __cpuidle int psci_enter_idle_state(struct cpuidle_device *dev,
 					   struct cpuidle_driver *drv, int idx)
 {
 	u32 *state = __this_cpu_read(psci_cpuidle_data.psci_states);
+
+	if (idx > 0 && READ_ONCE(psci_sleep_disabled))
+		return psci_enter_wfi_fallback();
 
 	return CPU_PM_CPU_IDLE_ENTER_PARAM_RCU(psci_cpu_suspend_enter, idx, state[idx]);
 }
