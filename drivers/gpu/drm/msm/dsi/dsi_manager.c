@@ -268,14 +268,6 @@ static int dsi_mgr_bridge_power_on(struct drm_bridge *bridge)
 		}
 	}
 
-	/*
-	 * Enable before preparing the panel, disable after unpreparing, so
-	 * that the panel can communicate over the DSI link.
-	 */
-	msm_dsi_host_enable_irq(host);
-	if (other_dsi)
-		msm_dsi_host_enable_irq(other_dsi->host);
-
 	return 0;
 
 host1_on_fail:
@@ -297,11 +289,8 @@ static void dsi_mgr_bridge_power_off(struct drm_bridge *bridge)
 	struct msm_dsi *other_dsi = IS_BONDED_DSI() ? dsi_mgr_get_other_dsi(id) : NULL;
 	struct mipi_dsi_host *host = msm_dsi->host;
 
-	msm_dsi_host_disable_irq(host);
-	if (other_dsi) {
-		msm_dsi_host_disable_irq(other_dsi->host);
+	if (other_dsi)
 		msm_dsi_host_power_off(other_dsi->host);
-	}
 	msm_dsi_host_power_off(host);
 	dsi_mgr_phy_disable(id);
 	if (other_dsi)
@@ -346,6 +335,14 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
 		}
 	}
 
+	/*
+	 * Enable before preparing the panel, disable after unpreparing, so
+	 * that the panel can communicate over the DSI link.
+	 */
+	msm_dsi_host_enable_irq(host);
+	if (other_dsi)
+		msm_dsi_host_enable_irq(other_dsi->host);
+
 	return;
 
 host1_en_fail:
@@ -385,6 +382,10 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
 	if (!msm_dsi->phy_enabled)
 		return;
 
+	msm_dsi_host_disable_irq(host);
+	if (other_dsi)
+		msm_dsi_host_disable_irq(other_dsi->host);
+
 	ret = msm_dsi_host_disable(host);
 	if (ret)
 		pr_err("%s: host %d disable failed, %d\n", __func__, id, ret);
@@ -395,10 +396,6 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
 			pr_err("%s: host %d disable failed, %d\n",
 			       __func__, other_dsi->id, ret);
 	}
-
-	msm_dsi_host_disable_irq(host);
-	if (other_dsi)
-		msm_dsi_host_disable_irq(other_dsi->host);
 
 	/* Save PHY status if it is a clock source */
 	msm_dsi_phy_pll_save_state(msm_dsi->phy);
