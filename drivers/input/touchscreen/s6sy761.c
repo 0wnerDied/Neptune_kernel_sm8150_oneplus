@@ -12,6 +12,7 @@
 #include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/input/goodix-gf9508.h>
 #include <linux/input/mt.h>
@@ -230,6 +231,7 @@ struct s6sy761_gesture_info {
 struct s6sy761_data {
 	struct i2c_client *client;
 	struct regulator_bulk_data regulators[2];
+	struct gpio_desc *reset_gpio;
 	struct input_dev *input;
 	struct touchscreen_properties prop;
 
@@ -806,10 +808,18 @@ static int s6sy761_disable_supplies(struct s6sy761_data *sdata)
 
 	ret = regulator_bulk_disable(ARRAY_SIZE(sdata->regulators),
 				     sdata->regulators);
-	if (!ret)
-		sdata->powered = false;
+	if (ret)
+		return ret;
 
-	return ret;
+	sdata->powered = false;
+	if (sdata->reset_gpio) {
+		ret = gpiod_direction_output(sdata->reset_gpio, 1);
+		if (ret)
+			dev_warn(&sdata->client->dev, "failed to assert reset: %d\n",
+				 ret);
+	}
+
+	return 0;
 }
 
 static void s6sy761_power_off(void *data)
@@ -933,6 +943,13 @@ static int s6sy761_reinit(struct s6sy761_data *sdata)
 	if (ret != S6SY761_BS_APPLICATION)
 		return -ENODEV;
 
+	ret = i2c_smbus_read_byte_data(sdata->client,
+				       S6SY761_FIRMWARE_INTEGRITY);
+	if (ret < 0)
+		return ret;
+	if (ret != S6SY761_FW_OK)
+		return -ENODEV;
+
 	/* enable touch + palm + wet functionality (0x0061) */
 	ret = s6sy761_write_u16(sdata, S6SY761_TOUCH_FUNCTION,
 				S6SY761_MASK_TOUCH | S6SY761_MASK_PALM |
@@ -951,6 +968,22 @@ static int s6sy761_reinit(struct s6sy761_data *sdata)
 	return 0;
 }
 
+static int s6sy761_hard_reset(struct s6sy761_data *sdata)
+{
+	int ret;
+
+	ret = gpiod_direction_output(sdata->reset_gpio, 1);
+	if (ret)
+		return ret;
+
+	fsleep(5000);
+	ret = gpiod_set_value_cansleep(sdata->reset_gpio, 0);
+	if (ret)
+		return ret;
+
+	return s6sy761_reinit(sdata);
+}
+
 static int s6sy761_power_on(struct s6sy761_data *sdata)
 {
 	int ret;
@@ -963,7 +996,18 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
 	if (ret)
 		return ret;
 	sdata->powered = true;
-	return s6sy761_reinit(sdata);
+
+	if (sdata->reset_gpio) {
+		ret = gpiod_direction_output(sdata->reset_gpio, 0);
+		if (ret)
+			return ret;
+	}
+
+	ret = s6sy761_reinit(sdata);
+	if (ret && sdata->reset_gpio)
+		ret = s6sy761_hard_reset(sdata);
+
+	return ret;
 }
 
 static int s6sy761_program_hold(struct s6sy761_data *sdata, bool enable)
@@ -1034,6 +1078,9 @@ static int s6sy761_soft_reset_locked(struct s6sy761_data *sdata)
 	ret = s6sy761_write_cmd(sdata, S6SY761_SOFT_RESET);
 	if (!ret)
 		ret = s6sy761_reinit(sdata);
+	if (ret && sdata->reset_gpio && sdata->powered)
+		ret = s6sy761_hard_reset(sdata);
+
 	return ret;
 }
 
@@ -1835,6 +1882,8 @@ static int s6sy761_hw_init(struct s6sy761_data *sdata,
 					    buffer);
 	if (ret < 0)
 		return ret;
+	if (ret != S6SY761_DEVID_SIZE)
+		return -EIO;
 
 	sdata->devid = get_unaligned_be16(buffer + 1);
 
@@ -1844,19 +1893,14 @@ static int s6sy761_hw_init(struct s6sy761_data *sdata,
 					    buffer);
 	if (ret < 0)
 		return ret;
+	if (ret != S6SY761_PANEL_ID_SIZE)
+		return -EIO;
 
 	*max_x = get_unaligned_be16(buffer);
 	*max_y = get_unaligned_be16(buffer + 2);
 
 	/* if no tx channels defined, at least keep one */
 	sdata->tx_channel = max_t(u8, buffer[8], 1);
-
-	ret = i2c_smbus_read_byte_data(sdata->client,
-				       S6SY761_FIRMWARE_INTEGRITY);
-	if (ret < 0)
-		return ret;
-	else if (ret != S6SY761_FW_OK)
-		return -ENODEV;
 
 	return 0;
 }
@@ -1878,6 +1922,12 @@ static int s6sy761_probe(struct i2c_client *client)
 
 	i2c_set_clientdata(client, sdata);
 	sdata->client = client;
+	sdata->reset_gpio = devm_gpiod_get_optional(&client->dev, "reset",
+						    GPIOD_ASIS);
+	if (IS_ERR(sdata->reset_gpio))
+		return dev_err_probe(&client->dev, PTR_ERR(sdata->reset_gpio),
+				     "failed to request reset GPIO\n");
+
 	spin_lock_init(&sdata->coord_lock);
 	strscpy(sdata->coord_buf, "0,0:0,0:0,0:0,0:0,0:0,0:0,0\n",
 		sizeof(sdata->coord_buf));
@@ -1912,7 +1962,8 @@ static int s6sy761_probe(struct i2c_client *client)
 
 	err = s6sy761_hw_init(sdata, &max_x, &max_y);
 	if (err)
-		return err;
+		return dev_err_probe(&client->dev, err,
+				     "failed to initialize touchscreen\n");
 
 	sdata->input = devm_input_allocate_device(&client->dev);
 	if (!sdata->input)
