@@ -59,6 +59,7 @@ struct msm_dp_display_private {
 	struct drm_device *drm_dev;
 
 	struct drm_dp_aux *aux;
+	struct phy *phy;
 	struct msm_dp_link    *link;
 	struct msm_dp_panel   *panel;
 	struct msm_dp_ctrl    *ctrl;
@@ -173,7 +174,7 @@ static const struct of_device_id msm_dp_dt_match[] = {
 	{ .compatible = "qcom,sm8350-dp", .data = &msm_dp_desc_sc7180 },
 	{ .compatible = "qcom,sm8650-dp", .data = &msm_dp_desc_sm8650 },
 	{ .compatible = "qcom,x1e80100-dp", .data = &msm_dp_desc_x1e80100 },
-	{}
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, msm_dp_dt_match);
 
@@ -266,6 +267,7 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 {
 	struct drm_connector *connector = dp->msm_dp_display.connector;
 	const struct drm_display_info *info = &connector->display_info;
+	int phy_lanes;
 	int rc = 0;
 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
 	const struct drm_edid *drm_edid = NULL;
@@ -279,6 +281,12 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 	rc = msm_dp_panel_read_link_caps(dp->panel, connector);
 	if (rc)
 		goto end;
+
+	phy_lanes = phy_get_bus_width(dp->phy);
+	if (phy_lanes > 0)
+		dp->panel->link_info.num_lanes = min_t(unsigned int,
+						    dp->panel->link_info.num_lanes,
+						    phy_lanes);
 
 	drm_edid = drm_edid_read_ddc(connector, &dp->aux->ddc);
 	drm_edid_connector_update(connector, drm_edid);
@@ -352,17 +360,23 @@ static void msm_dp_display_host_phy_exit(struct msm_dp_display_private *dp)
 	}
 }
 
-static void msm_dp_display_host_init(struct msm_dp_display_private *dp)
+static int msm_dp_display_host_init(struct msm_dp_display_private *dp)
 {
+	int ret;
+
 	drm_dbg_dp(dp->drm_dev, "type=%d core_init=%d phy_init=%d\n",
 		dp->msm_dp_display.connector_type, dp->core_initialized,
 		dp->phy_initialized);
 
-	msm_dp_ctrl_core_clk_enable(dp->ctrl);
+	ret = msm_dp_ctrl_core_clk_enable(dp->ctrl);
+	if (ret)
+		return ret;
+
 	msm_dp_ctrl_reset(dp->ctrl, dp->panel);
 	msm_dp_ctrl_enable_irq(dp->ctrl);
 	msm_dp_aux_init(dp->aux);
 	dp->core_initialized = true;
+	return 0;
 }
 
 static void msm_dp_display_host_deinit(struct msm_dp_display_private *dp)
@@ -538,6 +552,7 @@ static int msm_dp_init_sub_modules(struct msm_dp_display_private *dp)
 	phy = devm_phy_get(dev, "dp");
 	if (IS_ERR(phy))
 		return PTR_ERR(phy);
+	dp->phy = phy;
 
 	rc = phy_set_mode_ext(phy, PHY_MODE_DP,
 			      dp->msm_dp_display.is_edp ? PHY_SUBMODE_EDP : PHY_SUBMODE_DP);
@@ -1148,7 +1163,7 @@ static int msm_dp_display_get_io(struct msm_dp_display_private *display)
 
 	display->aux_base = msm_dp_ioremap(pdev, 1, &display->aux_len);
 	if (IS_ERR(display->aux_base)) {
-		if (display->aux_base != ERR_PTR(-EINVAL)) {
+		if (PTR_ERR(display->aux_base) != -EINVAL) {
 			DRM_ERROR("unable to remap aux region: %pe\n", display->aux_base);
 			return PTR_ERR(display->aux_base);
 		}
@@ -1291,6 +1306,7 @@ static int msm_dp_pm_runtime_suspend(struct device *dev)
 static int msm_dp_pm_runtime_resume(struct device *dev)
 {
 	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
+	int ret;
 
 	/*
 	 * for eDP, host cotroller, HPD block and PHY are enabled here
@@ -1300,7 +1316,10 @@ static int msm_dp_pm_runtime_resume(struct device *dev)
 	 * HPD block is enabled at msm_dp_bridge_hpd_enable()
 	 * PHY will be enabled at plugin handler later
 	 */
-	msm_dp_display_host_init(dp);
+	ret = msm_dp_display_host_init(dp);
+	if (ret)
+		return ret;
+
 	if (dp->msm_dp_display.is_edp) {
 		msm_dp_aux_hpd_enable(dp->aux);
 		msm_dp_display_host_phy_init(dp);
@@ -1561,7 +1580,7 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
 		if (hpd_link_status == ISR_HPD_REPLUG_COUNT) {
 			msm_dp_hpd_unplug_handle(dp);
 			msm_dp_hpd_plug_handle(dp);
-		} else if (hpd_link_status == ISR_IRQ_HPD_PULSE_COUNT) {
+		} else if (hpd_link_status == ISR_IRQ_HPD_PULSE_COUNT || READ_ONCE(dp->plugged)) {
 			msm_dp_irq_hpd_handle(dp);
 		} else {
 			msm_dp_hpd_plug_handle(dp);
