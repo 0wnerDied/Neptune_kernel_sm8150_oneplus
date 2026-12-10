@@ -44,6 +44,11 @@
 			no-map;
 		};
 
+		bootloader_log_mem: memory@9fff7000 {
+			reg = <0 0x9fff7000 0 0x9000>;
+			no-map;
+		};
+
 		memory@a4c00000 {
 			reg = <0 0xa4c00000 0 0x3c00000>;
 			no-map;
@@ -52,10 +57,23 @@
 		ramoops@a9800000 {
 			compatible = "ramoops";
 			reg = <0 0xa9800000 0 0x400000>;
+			no-map;
 			record-size = <0x40000>;
 			console-size = <0x40000>;
 			ftrace-size = <0x40000>;
 			pmsg-size = <0x200000>;
+			devinfo-size = <0x1000>;
+			ecc-size = <0x0>;
+		};
+
+		param_mem: param_mem@ac200000 {
+			reg = <0 0xac200000 0 0x100000>;
+			no-map;
+		};
+
+		mtp_mem: mtp_mem@ac300000 {
+			reg = <0 0xac300000 0 0xb00000>;
+			no-map;
 		};
 
 		rmtfs_mem: memory@f2900000 {
@@ -68,6 +86,10 @@
 			qcom,vmid = <QCOM_SCM_VMID_MSS_MSA>;
 		};
 	};
+};
+
+&aop_cmd_db {
+	qcom,dict-addr = <0x0c3f000c>;
 };
 
 &xbl_mem {
@@ -193,6 +215,7 @@
 			regulator-min-microvolt = <880000>;
 			regulator-max-microvolt = <880000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
 		};
 
 		vreg_l6a_1p2: ldo6 {
@@ -237,6 +260,7 @@
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
 		};
 
 		vreg_l13a_2p7: ldo13 {
@@ -249,6 +273,7 @@
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1880000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-boot-on;
 		};
 
 		vreg_l15a_1p7: ldo15 {
@@ -329,6 +354,7 @@
 			regulator-min-microvolt = <1200000>;
 			regulator-max-microvolt = <1200000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
 		};
 
 		vddpx_5:
@@ -394,7 +420,7 @@
 		vdd-l5-l6-supply = <&vreg_bob>;
 
 		vreg_l2f_1p2: ldo2 {
-			regulator-min-microvolt = <1200000>;
+			regulator-min-microvolt = <1000000>;
 			regulator-max-microvolt = <1200000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
@@ -411,6 +437,14 @@
 			regulator-max-microvolt = <2856000>;
 		};
 	};
+};
+
+&lmh_cluster0 {
+	status = "disabled";
+};
+
+&lmh_cluster1 {
+	status = "disabled";
 };
 
 &qupv3_id_1 {
@@ -431,17 +465,28 @@
 		debounce = <15625>;
 		bias-pull-up;
 		linux,code = <KEY_VOLUMEDOWN>;
+		status = "okay";
 	};
+};
+
+&refgen {
+	regulator-boot-on;
 };
 
 &soc {
 	sram@146bd000 {
-		reg = <0 0x146bd000 0 0x3000>;
-		ranges = <0 0 0x146bd000 0x3000>;
+		/delete-property/ compatible;
+		reg = <0 0x146bd000 0 0x2000>;
+		ranges = <0 0 0x146bd000 0x2000>;
+	};
+
+	imem@146bf000 {
+		compatible = "qcom,sm8150-imem", "syscon", "simple-mfd";
+		reg = <0 0x146bf000 0 0x1000>;
 
 		reboot-mode {
 			compatible = "syscon-reboot-mode";
-			offset = <0x265c>;
+			offset = <0x65c>;
 			mode-normal = <0x77665501>;
 			mode-bootloader = <0x77665500>;
 			mode-recovery = <0x77665502>;
@@ -460,8 +505,38 @@
 	};
 };
 
+&pm8150_gpios {
+	gpio-reserved-ranges = <1 1>, <4 1>, <7 1>;
+};
+
+&pm8150b_gpios {
+	gpio-reserved-ranges = <2 2>, <6 1>;
+};
+
+&pm8150l_gpios {
+	gpio-reserved-ranges = <6 1>;
+};
+
+&crypto {
+	status = "disabled";
+};
+
+&cryptobam {
+	status = "disabled";
+};
+
+&dcc {
+	status = "disabled";
+};
+
+&watchdog {
+	timeout-sec = <20>;
+	pretimeout-sec = <9>;
+	qcom,auto-start;
+};
+
 &tlmm {
-	gpio-reserved-ranges = <0 4>, <126 4>;
+	gpio-reserved-ranges = <0 4>, <4 2>, <83 2>, <126 4>;
 };
 
 &ufs_mem_hc {
@@ -493,8 +568,8 @@
 
 &usb_1_qmpphy {
 	status = "okay";
-	vdda-phy-supply = <&vreg_l3c_1p2>;
-	vdda-pll-supply = <&vdda_usb_ss_dp_core_1>;
+	vdda-phy-supply = <&vdda_usb_ss_dp_core_1>;
+	vdda-pll-supply = <&vreg_l3c_1p2>;
 };
 
 &usb_1 {
@@ -503,4 +578,68 @@
 
 &usb_1_dwc3 {
 	dr_mode = "peripheral";
+};
+
+&cpu0_crit {
+	type = "hot";
+};
+
+&cpu1_crit {
+	type = "hot";
+};
+
+&cpu2_crit {
+	type = "hot";
+};
+
+&cpu3_crit {
+	type = "hot";
+};
+
+&cpu4_top_crit {
+	type = "hot";
+};
+
+&cpu5_top_crit {
+	type = "hot";
+};
+
+&cpu6_top_crit {
+	type = "hot";
+};
+
+&cpu7_top_crit {
+	type = "hot";
+};
+
+&cpu4_bottom_crit {
+	type = "hot";
+};
+
+&cpu5_bottom_crit {
+	type = "hot";
+};
+
+&cpu6_bottom_crit {
+	type = "hot";
+};
+
+&cpu7_bottom_crit {
+	type = "hot";
+};
+
+&cluster0_crit {
+	type = "hot";
+};
+
+&cluster1_crit {
+	type = "hot";
+};
+
+&gpu_top_crit {
+	type = "hot";
+};
+
+&gpu_bottom_crit {
+	type = "hot";
 };
