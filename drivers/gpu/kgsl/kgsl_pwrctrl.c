@@ -132,7 +132,6 @@ static u32 _adjust_pwrlevel(struct kgsl_pwrctrl *pwr, u32 level, struct kgsl_pwr
  * transitions
  * @device: Pointer to the kgsl_device struct
  * @post: flag to check if the call is before/after the clk_rate change
- * @wake_up: flag to check if device is active or waking up
  */
 static void kgsl_pwrctrl_pwrlevel_change_settings(struct kgsl_device *device,
 			bool post)
@@ -2500,7 +2499,7 @@ static void kgsl_pwrctrl_disable(struct kgsl_device *device)
 
 /**
  * _init() - Get the GPU ready to start, but don't turn anything on
- * @device - Pointer to the kgsl_device struct
+ * @device: GPU device
  */
 static int _init(struct kgsl_device *device)
 {
@@ -2526,7 +2525,7 @@ static int _init(struct kgsl_device *device)
 
 /**
  * _wake() - Power up the GPU from a slumber state
- * @device - Pointer to the kgsl_device struct
+ * @device: GPU device
  *
  * Resume the GPU from a lower power state to ACTIVE.
  */
