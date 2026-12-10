@@ -68,13 +68,7 @@ struct qcom_wdt *to_qcom_wdt(struct watchdog_device *wdd)
 static irqreturn_t qcom_wdt_isr(int irq, void *arg)
 {
 	struct watchdog_device *wdd = arg;
-	struct qcom_wdt *wdt = to_qcom_wdt(wdd);
 
-	/*
-	 * Pet the watchdog before notifying pretimeout so panic() has a full
-	 * timeout window to flush pstore and complete panic_timeout reboot.
-	 */
-	writel(1, wdt_addr(wdt, WDT_RST));
 	watchdog_notify_pretimeout(wdd);
 
 	return IRQ_HANDLED;
