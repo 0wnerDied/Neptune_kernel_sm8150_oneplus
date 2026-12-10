@@ -26,8 +26,10 @@
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/pm_wakeup.h>
+#include <linux/proc_fs.h>
 #include <linux/property.h>
 #include <linux/rcupdate.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -89,6 +91,12 @@ struct gf9508_ioc_chip_info {
 #define GF_IOC_CHIP_INFO	_IOW('g', 13, struct gf9508_ioc_chip_info)
 #define GF_IOC_NAV_EVENT	_IOW('g', 14, enum gf9508_nav_event)
 #define GF_IOC_POWER_RESET	_IO('g', 17)
+#define GF_IOC_WAKELOCK_TIMEOUT_ENABLE	_IO('g', 18)
+#define GF_IOC_WAKELOCK_TIMEOUT_DISABLE	_IO('g', 19)
+#define GF_IOC_CLEAN_TOUCH_FLAG		_IO('g', 20)
+#define GF_IOC_AUTO_SEND_TOUCHDOWN	_IO('g', 21)
+#define GF_IOC_AUTO_SEND_TOUCHUP	_IO('g', 22)
+#define GF_IOC_STOP_WAIT_INTERRUPT_EVENT _IO('g', 23)
 
 #define GF_NETLINK_PROTOCOL	25
 #define GF_NETLINK_IRQ		1
@@ -197,7 +205,7 @@ static void gf9508_netlink_recv(struct sk_buff *skb)
 		return;
 
 	guard(spinlock)(&sensor->state_lock);
-	if (sensor->listener && uid_eq(sensor->listener_uid, sender->creds.uid))
+	if (!sensor->listener || uid_eq(sensor->listener_uid, sender->creds.uid))
 		sensor->listener_port = sender->portid;
 }
 
@@ -289,7 +297,7 @@ static ssize_t fp_state_show(struct device *dev,
 
 	return sysfs_emit(buf, "%u\n", READ_ONCE(sensor->reported_down));
 }
-static DEVICE_ATTR_ADMIN_RO(fp_state);
+static DEVICE_ATTR_RO(fp_state);
 
 static ssize_t screen_state_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
@@ -522,8 +530,7 @@ static void gf9508_sync_irq(struct gf9508 *sensor)
 	bool want;
 
 	lockdep_assert_held(&sensor->lock);
-	want = sensor->hal_irq_enabled && READ_ONCE(sensor->powered) &&
-	       READ_ONCE(sensor->panel_state) != MSM_DPU_PANEL_OFF;
+	want = sensor->hal_irq_enabled && READ_ONCE(sensor->powered);
 	gf9508_irq_enable(sensor, want);
 }
 
@@ -859,7 +866,6 @@ static long gf9508_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		scoped_guard(spinlock, &sensor->state_lock) {
 			sensor->listener = file;
 			sensor->listener_uid = current_uid();
-			sensor->listener_port = 0;
 			sensor->optical_ready_port = 0;
 		}
 		return 0;
@@ -912,6 +918,22 @@ static long gf9508_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return 0;
 	case GF_IOC_POWER_RESET:
 		gf9508_power_reset(sensor);
+		return 0;
+	case GF_IOC_WAKELOCK_TIMEOUT_ENABLE:
+	case GF_IOC_WAKELOCK_TIMEOUT_DISABLE:
+	case GF_IOC_STOP_WAIT_INTERRUPT_EVENT:
+		return 0;
+	case GF_IOC_CLEAN_TOUCH_FLAG:
+		scoped_guard(spinlock, &sensor->state_lock) {
+			sensor->touch_down = false;
+			WRITE_ONCE(sensor->reported_down, false);
+		}
+		return 0;
+	case GF_IOC_AUTO_SEND_TOUCHDOWN:
+		gf9508_report_touch(sensor, true);
+		return 0;
+	case GF_IOC_AUTO_SEND_TOUCHUP:
+		gf9508_report_touch(sensor, false);
 		return 0;
 	default:
 		return -ENOTTY;
@@ -1164,7 +1186,43 @@ struct gf9508 *devm_gf9508_get(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(devm_gf9508_get);
 
-builtin_platform_driver(gf9508_driver);
+static ssize_t gf9508_proc_fp_id_read(struct file *file, char __user *buf,
+				      size_t count, loff_t *ppos)
+{
+	static const char fp_id[] = "G_OPTICAL_18821_G2_4";
+
+	return simple_read_from_buffer(buf, count, ppos, fp_id,
+				       sizeof(fp_id) - 1);
+}
+
+static const struct proc_ops gf9508_proc_fp_id_ops = {
+	.proc_read = gf9508_proc_fp_id_read,
+};
+
+static ssize_t gf9508_proc_fp_kernel_event_read(struct file *file,
+						char __user *buf,
+						size_t count, loff_t *ppos)
+{
+	int event_type = 1; /* FP_DIRVER_NETLINK */
+
+	return simple_read_from_buffer(buf, count, ppos, &event_type,
+				       sizeof(event_type));
+}
+
+static const struct proc_ops gf9508_proc_fp_kernel_event_ops = {
+	.proc_read = gf9508_proc_fp_kernel_event_read,
+};
+
+static int __init gf9508_module_init(void)
+{
+	if (IS_ENABLED(CONFIG_PROC_FS)) {
+		proc_create("fp_id", 0666, NULL, &gf9508_proc_fp_id_ops);
+		proc_create("fp_kernel_event", 0666, NULL,
+			    &gf9508_proc_fp_kernel_event_ops);
+	}
+	return platform_driver_register(&gf9508_driver);
+}
+device_initcall(gf9508_module_init);
 
 MODULE_AUTHOR("Jiangtao Yi <yijiangtao@goodix.com>");
 MODULE_AUTHOR("Jandy Gou <gouqingsong@goodix.com>");

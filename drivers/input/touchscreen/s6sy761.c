@@ -5,6 +5,7 @@
 // Copyright (c) 2017 Andi Shyti <andi@etezian.org>
 
 #include <drm/drm_panel.h>
+#include <drm/oplus_display.h>
 #include <drm/panel-samsung-oneplus.h>
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
@@ -137,16 +138,25 @@
 #define S6SY761_GESTURE_TYPE_S			14
 #define S6SY761_GESTURE_TYPE_SINGLE_TAP		15
 
-/* vendor gesture keycodes */
-#define S6SY761_KEY_GESTURE_W		246
-#define S6SY761_KEY_GESTURE_M		247
-#define S6SY761_KEY_GESTURE_S		248
-#define S6SY761_KEY_GESTURE_CIRCLE	250
-#define S6SY761_KEY_GESTURE_TWO_SWIPE	251
-#define S6SY761_KEY_GESTURE_DOWN_ARROW	252
-#define S6SY761_KEY_GESTURE_LEFT_ARROW	253
-#define S6SY761_KEY_GESTURE_RIGHT_ARROW	254
-#define S6SY761_KEY_GESTURE_SINGLE_TAP	255
+/* OOS 12 / LineageOS 24.0 TouchscreenGesture keycodes (kGestureStartKey = 246) */
+#define S6SY761_KEY_GESTURE_START	246
+#define S6SY761_KEY_GESTURE_DOUBLE_TAP	(S6SY761_KEY_GESTURE_START + 1)
+#define S6SY761_KEY_GESTURE_UP_VEE	(S6SY761_KEY_GESTURE_START + 2)
+#define S6SY761_KEY_GESTURE_DOWN_VEE	(S6SY761_KEY_GESTURE_START + 3)
+#define S6SY761_KEY_GESTURE_LEFT_VEE	(S6SY761_KEY_GESTURE_START + 4)
+#define S6SY761_KEY_GESTURE_RIGHT_VEE	(S6SY761_KEY_GESTURE_START + 5)
+#define S6SY761_KEY_GESTURE_CIRCLE	(S6SY761_KEY_GESTURE_START + 6)
+#define S6SY761_KEY_GESTURE_TWO_SWIPE	(S6SY761_KEY_GESTURE_START + 7)
+#define S6SY761_KEY_GESTURE_L2R_SWIPE	(S6SY761_KEY_GESTURE_START + 8)
+#define S6SY761_KEY_GESTURE_R2L_SWIPE	(S6SY761_KEY_GESTURE_START + 9)
+#define S6SY761_KEY_GESTURE_U2D_SWIPE	(S6SY761_KEY_GESTURE_START + 10)
+#define S6SY761_KEY_GESTURE_D2U_SWIPE	(S6SY761_KEY_GESTURE_START + 11)
+#define S6SY761_KEY_GESTURE_M		(S6SY761_KEY_GESTURE_START + 12)
+#define S6SY761_KEY_GESTURE_W		(S6SY761_KEY_GESTURE_START + 13)
+#define S6SY761_KEY_GESTURE_FP_DOWN	(S6SY761_KEY_GESTURE_START + 14)
+#define S6SY761_KEY_GESTURE_FP_UP	(S6SY761_KEY_GESTURE_START + 15)
+#define S6SY761_KEY_GESTURE_SINGLE_TAP	(S6SY761_KEY_GESTURE_START + 16)
+#define S6SY761_KEY_GESTURE_S		(S6SY761_KEY_GESTURE_START + 18)
 
 #define S6SY761_GESTURE_COORD_LEN	18
 #define S6SY761_WAKEUP_MS		500
@@ -212,8 +222,13 @@ enum s6sy761_gesture_bit {
 	S6SY761_GESTURE_SINGLE_TAP,
 	S6SY761_GESTURE_DOUBLE_SWIPE,
 	S6SY761_GESTURE_UP_VEE,
+	S6SY761_GESTURE_DOWN_VEE,
 	S6SY761_GESTURE_RIGHT_VEE,
 	S6SY761_GESTURE_LEFT_VEE,
+	S6SY761_GESTURE_L2R_SWIPE,
+	S6SY761_GESTURE_R2L_SWIPE,
+	S6SY761_GESTURE_U2D_SWIPE,
+	S6SY761_GESTURE_D2U_SWIPE,
 	S6SY761_GESTURE_M,
 	S6SY761_GESTURE_CIRCLE,
 	S6SY761_GESTURE_S,
@@ -222,7 +237,7 @@ enum s6sy761_gesture_bit {
 };
 
 #define S6SY761_GESTURE_ALL_MASK	GENMASK(S6SY761_GESTURE_COUNT - 1, 0)
-#define S6SY761_GESTURE_NODE_COUNT	11
+#define S6SY761_GESTURE_NODE_COUNT	10
 
 struct s6sy761_data;
 
@@ -290,7 +305,12 @@ struct s6sy761_data {
 	bool skip_reset;
 	bool gesture_master;
 	u32 gesture_mask;
+	u32 gesture_indep_mask;
 	bool gesture_switch;
+	bool glove_mode;
+	bool fp_enable;
+	u16 fp_x;
+	u16 fp_y;
 	unsigned int edge_limit;
 	unsigned int reject_point;
 	unsigned int game_mode;
@@ -624,15 +644,19 @@ static void s6sy761_handle_gesture(struct s6sy761_data *sdata, const u8 *event)
 		break;
 	case S6SY761_GESTURE_TYPE_UP_VEE:
 		bit = S6SY761_GESTURE_UP_VEE;
-		keycode = S6SY761_KEY_GESTURE_DOWN_ARROW;
+		keycode = S6SY761_KEY_GESTURE_UP_VEE;
+		break;
+	case S6SY761_GESTURE_TYPE_DOWN_VEE:
+		bit = S6SY761_GESTURE_DOWN_VEE;
+		keycode = S6SY761_KEY_GESTURE_DOWN_VEE;
 		break;
 	case S6SY761_GESTURE_TYPE_LEFT_VEE:
 		bit = S6SY761_GESTURE_LEFT_VEE;
-		keycode = S6SY761_KEY_GESTURE_RIGHT_ARROW;
+		keycode = S6SY761_KEY_GESTURE_LEFT_VEE;
 		break;
 	case S6SY761_GESTURE_TYPE_RIGHT_VEE:
 		bit = S6SY761_GESTURE_RIGHT_VEE;
-		keycode = S6SY761_KEY_GESTURE_LEFT_ARROW;
+		keycode = S6SY761_KEY_GESTURE_RIGHT_VEE;
 		break;
 	case S6SY761_GESTURE_TYPE_CIRCLE:
 		bit = S6SY761_GESTURE_CIRCLE;
@@ -641,6 +665,22 @@ static void s6sy761_handle_gesture(struct s6sy761_data *sdata, const u8 *event)
 	case S6SY761_GESTURE_TYPE_DOUBLE_SWIPE:
 		bit = S6SY761_GESTURE_DOUBLE_SWIPE;
 		keycode = S6SY761_KEY_GESTURE_TWO_SWIPE;
+		break;
+	case S6SY761_GESTURE_TYPE_L2R_SWIPE:
+		bit = S6SY761_GESTURE_L2R_SWIPE;
+		keycode = S6SY761_KEY_GESTURE_L2R_SWIPE;
+		break;
+	case S6SY761_GESTURE_TYPE_R2L_SWIPE:
+		bit = S6SY761_GESTURE_R2L_SWIPE;
+		keycode = S6SY761_KEY_GESTURE_R2L_SWIPE;
+		break;
+	case S6SY761_GESTURE_TYPE_U2D_SWIPE:
+		bit = S6SY761_GESTURE_U2D_SWIPE;
+		keycode = S6SY761_KEY_GESTURE_U2D_SWIPE;
+		break;
+	case S6SY761_GESTURE_TYPE_D2U_SWIPE:
+		bit = S6SY761_GESTURE_D2U_SWIPE;
+		keycode = S6SY761_KEY_GESTURE_D2U_SWIPE;
 		break;
 	case S6SY761_GESTURE_TYPE_M:
 		bit = S6SY761_GESTURE_M;
@@ -674,7 +714,6 @@ static void s6sy761_handle_gesture(struct s6sy761_data *sdata, const u8 *event)
 			  info.clockwise);
 
 	pm_wakeup_event(&sdata->client->dev, S6SY761_WAKEUP_MS);
-	s6sy761_emit_gesture_key(sdata->input, KEY_F4);
 	s6sy761_emit_gesture_key(sdata->input, keycode);
 }
 
@@ -720,6 +759,8 @@ static void s6sy761_process_event(struct s6sy761_data *sdata, u8 *event,
 		*sync_mt = false;
 		if (sdata->fingerprint)
 			gf9508_report_touch(sdata->fingerprint, false);
+		oplus_display_notify_fp_state(sdata->fp_x ?: 720,
+					      sdata->fp_y ?: 2728, 0);
 		return;
 	}
 	if (READ_ONCE(sdata->fault))
@@ -741,6 +782,8 @@ static void s6sy761_process_event(struct s6sy761_data *sdata, u8 *event,
 			*sync_mt = false;
 			if (sdata->fingerprint)
 				gf9508_report_touch(sdata->fingerprint, false);
+			oplus_display_notify_fp_state(sdata->fp_x ?: 720,
+						      sdata->fp_y ?: 2728, 0);
 		}
 		if (type == S6SY761_EVENT_VENDOR_INFO &&
 		    event[1] == S6SY761_INFO_PROXIMITY &&
@@ -755,12 +798,24 @@ static void s6sy761_process_event(struct s6sy761_data *sdata, u8 *event,
 		    type == S6SY761_EVENT_VENDOR_INFO &&
 		    event[1] == S6SY761_INFO_TOUCH_HOLD &&
 		    event[2] <= 1) {
+			u16 fp_x = ((u16)event[3] << 4) |
+				   ((event[5] >> 4) & 0x0f);
+			u16 fp_y = ((u16)event[4] << 4) | (event[5] & 0x0f);
+
+			if (!fp_x && !fp_y) {
+				fp_x = sdata->fp_x ?: 720;
+				fp_y = sdata->fp_y ?: 2728;
+			} else {
+				sdata->fp_x = fp_x;
+				sdata->fp_y = fp_y;
+			}
 			if (event[2])
 				pm_wakeup_event(&sdata->client->dev,
 						S6SY761_WAKEUP_MS);
 			if (sdata->fingerprint)
 				gf9508_report_touch(sdata->fingerprint,
 						    event[2]);
+			oplus_display_notify_fp_state(fp_x, fp_y, event[2]);
 		}
 		break;
 
@@ -839,6 +894,8 @@ clear_events:
 	s6sy761_release_contacts(sdata);
 	if (sdata->fingerprint)
 		gf9508_report_touch(sdata->fingerprint, false);
+	oplus_display_notify_fp_state(sdata->fp_x ?: 720,
+				      sdata->fp_y ?: 2728, 0);
 
 	return IRQ_HANDLED;
 }
@@ -1165,6 +1222,8 @@ static void s6sy761_clear_runtime_state(struct s6sy761_data *sdata)
 	sdata->has_last_tap = false;
 	if (sdata->fingerprint)
 		gf9508_report_touch(sdata->fingerprint, false);
+	oplus_display_notify_fp_state(sdata->fp_x ?: 720,
+				      sdata->fp_y ?: 2728, 0);
 }
 
 static int s6sy761_soft_reset_locked(struct s6sy761_data *sdata)
@@ -1353,6 +1412,8 @@ static int s6sy761_resume_error_locked(struct s6sy761_data *sdata, int ret)
 	sdata->hold_reg_valid = false;
 	if (sdata->fingerprint)
 		gf9508_report_touch(sdata->fingerprint, false);
+	oplus_display_notify_fp_state(sdata->fp_x ?: 720,
+				      sdata->fp_y ?: 2728, 0);
 	s6sy761_adapter_rpm_put(sdata);
 	sdata->suspended = true;
 	sdata->resume_pending = true;
@@ -1574,11 +1635,32 @@ static ssize_t s6sy761_hold_read(struct file *file, char __user *buf,
 	return simple_read_from_buffer(buf, len, pos, state, sizeof(state));
 }
 
+static int s6sy761_apply_hold_locked(struct s6sy761_data *sdata, bool enable)
+{
+	struct i2c_client *client = sdata->client;
+	int ret;
+
+	lockdep_assert_held(&sdata->input->mutex);
+	sdata->hold_enabled = enable;
+	if (sdata->suspended || !sdata->powered)
+		return 0;
+
+	if (READ_ONCE(sdata->panel_blanked))
+		return s6sy761_sync_idle_locked(sdata);
+
+	disable_irq(client->irq);
+	ret = s6sy761_program_hold(sdata, sdata->hold_enabled);
+	if (!ret && !s6sy761_normal_sensing_needed(sdata))
+		ret = s6sy761_write_cmd(sdata, READ_ONCE(sdata->hold_armed) ?
+					S6SY761_SENSE_ON : S6SY761_SENSE_OFF);
+	enable_irq(client->irq);
+	return ret;
+}
+
 static ssize_t s6sy761_hold_write(struct file *file, const char __user *buf,
 				  size_t len, loff_t *pos)
 {
 	struct s6sy761_data *sdata = pde_data(file_inode(file));
-	struct i2c_client *client = sdata->client;
 	unsigned int command;
 	int ret;
 
@@ -1596,21 +1678,7 @@ static ssize_t s6sy761_hold_write(struct file *file, const char __user *buf,
 		return len;
 	}
 
-	sdata->hold_enabled = command == S6SY761_HOLD_ENABLE;
-	if (sdata->suspended || !sdata->powered)
-		return len;
-
-	if (READ_ONCE(sdata->panel_blanked)) {
-		ret = s6sy761_sync_idle_locked(sdata);
-		return ret ?: len;
-	}
-
-	disable_irq(client->irq);
-	ret = s6sy761_program_hold(sdata, sdata->hold_enabled);
-	if (!ret && !input_device_enabled(sdata->input))
-		ret = s6sy761_write_cmd(sdata, READ_ONCE(sdata->hold_armed) ?
-					S6SY761_SENSE_ON : S6SY761_SENSE_OFF);
-	enable_irq(client->irq);
+	ret = s6sy761_apply_hold_locked(sdata, command == S6SY761_HOLD_ENABLE);
 	return ret ?: len;
 }
 
@@ -1631,6 +1699,44 @@ static ssize_t s6sy761_gesture_bit_read(struct file *file, char __user *buf,
 	return simple_read_from_buffer(buf, len, pos, state, sizeof(state));
 }
 
+static u32 s6sy761_gesture_bit_to_indep(enum s6sy761_gesture_bit bit)
+{
+	switch (bit) {
+	case S6SY761_GESTURE_DOUBLE_TAP:
+		return BIT(1);
+	case S6SY761_GESTURE_UP_VEE:
+		return BIT(2);
+	case S6SY761_GESTURE_DOWN_VEE:
+		return BIT(3);
+	case S6SY761_GESTURE_LEFT_VEE:
+		return BIT(4);
+	case S6SY761_GESTURE_RIGHT_VEE:
+		return BIT(5);
+	case S6SY761_GESTURE_CIRCLE:
+		return BIT(6);
+	case S6SY761_GESTURE_DOUBLE_SWIPE:
+		return BIT(7);
+	case S6SY761_GESTURE_L2R_SWIPE:
+		return BIT(8);
+	case S6SY761_GESTURE_R2L_SWIPE:
+		return BIT(9);
+	case S6SY761_GESTURE_U2D_SWIPE:
+		return BIT(10);
+	case S6SY761_GESTURE_D2U_SWIPE:
+		return BIT(11);
+	case S6SY761_GESTURE_M:
+		return BIT(12);
+	case S6SY761_GESTURE_W:
+		return BIT(13);
+	case S6SY761_GESTURE_SINGLE_TAP:
+		return BIT(16);
+	case S6SY761_GESTURE_S:
+		return BIT(18);
+	default:
+		return 0;
+	}
+}
+
 static ssize_t s6sy761_gesture_bit_write(struct file *file,
 					 const char __user *buf,
 					 size_t len, loff_t *pos)
@@ -1638,7 +1744,7 @@ static ssize_t s6sy761_gesture_bit_write(struct file *file,
 	struct s6sy761_gesture_node *node = pde_data(file_inode(file));
 	struct s6sy761_data *sdata = node->sdata;
 	unsigned int val;
-	u32 mask;
+	u32 mask, indep, indep_bit;
 	int ret;
 
 	if (len > 4)
@@ -1649,11 +1755,18 @@ static ssize_t s6sy761_gesture_bit_write(struct file *file,
 
 	guard(mutex)(&sdata->input->mutex);
 	mask = READ_ONCE(sdata->gesture_mask);
-	if (val)
+	indep = READ_ONCE(sdata->gesture_indep_mask);
+	indep_bit = s6sy761_gesture_bit_to_indep(node->bit);
+	if (val) {
 		mask |= BIT(node->bit);
-	else
+		indep |= indep_bit;
+		WRITE_ONCE(sdata->gesture_master, true);
+	} else {
 		mask &= ~BIT(node->bit);
+		indep &= ~indep_bit;
+	}
 	WRITE_ONCE(sdata->gesture_mask, mask);
+	WRITE_ONCE(sdata->gesture_indep_mask, indep);
 
 	ret = s6sy761_sync_idle_locked(sdata);
 	return ret ?: len;
@@ -2132,9 +2245,221 @@ static const struct proc_ops s6sy761_proximity_calibrate_ops = {
 	.proc_write = s6sy761_proximity_calibrate_write,
 };
 
+static u32 s6sy761_indep_to_gesture_mask(u32 indep)
+{
+	u32 mask = 0;
+
+	if (indep & BIT(1))
+		mask |= BIT(S6SY761_GESTURE_DOUBLE_TAP);
+	if (indep & BIT(2))
+		mask |= BIT(S6SY761_GESTURE_UP_VEE);
+	if (indep & BIT(3))
+		mask |= BIT(S6SY761_GESTURE_DOWN_VEE);
+	if (indep & BIT(4))
+		mask |= BIT(S6SY761_GESTURE_LEFT_VEE);
+	if (indep & BIT(5))
+		mask |= BIT(S6SY761_GESTURE_RIGHT_VEE);
+	if (indep & BIT(6))
+		mask |= BIT(S6SY761_GESTURE_CIRCLE);
+	if (indep & BIT(7))
+		mask |= BIT(S6SY761_GESTURE_DOUBLE_SWIPE);
+	if (indep & BIT(8))
+		mask |= BIT(S6SY761_GESTURE_L2R_SWIPE);
+	if (indep & BIT(9))
+		mask |= BIT(S6SY761_GESTURE_R2L_SWIPE);
+	if (indep & BIT(10))
+		mask |= BIT(S6SY761_GESTURE_U2D_SWIPE);
+	if (indep & BIT(11))
+		mask |= BIT(S6SY761_GESTURE_D2U_SWIPE);
+	if (indep & BIT(12))
+		mask |= BIT(S6SY761_GESTURE_M);
+	if (indep & BIT(13))
+		mask |= BIT(S6SY761_GESTURE_W);
+	if (indep & BIT(16))
+		mask |= BIT(S6SY761_GESTURE_SINGLE_TAP);
+	if (indep & BIT(18))
+		mask |= BIT(S6SY761_GESTURE_S);
+
+	return mask;
+}
+
+static DEFINE_MUTEX(s6sy761_proc_lock);
+static struct proc_dir_entry *s6sy761_proc_dir;
+static struct s6sy761_data *s6sy761_active_sdata;
+static u32 s6sy761_fallback_indep;
+static bool s6sy761_fallback_glove;
+static bool s6sy761_fallback_fp;
+
+static ssize_t s6sy761_indep_read(struct file *file, char __user *buf,
+				  size_t len, loff_t *pos)
+{
+	struct s6sy761_data *sdata = pde_data(file_inode(file));
+	char out[16];
+	u32 indep;
+	int n;
+
+	if (sdata) {
+		indep = READ_ONCE(sdata->gesture_indep_mask);
+	} else {
+		guard(mutex)(&s6sy761_proc_lock);
+		indep = s6sy761_active_sdata ?
+			READ_ONCE(s6sy761_active_sdata->gesture_indep_mask) :
+			s6sy761_fallback_indep;
+	}
+
+	n = scnprintf(out, sizeof(out), "%x\n", indep);
+	return simple_read_from_buffer(buf, len, pos, out, n);
+}
+
+static ssize_t s6sy761_indep_write(struct file *file, const char __user *buf,
+				   size_t len, loff_t *pos)
+{
+	struct s6sy761_data *sdata = pde_data(file_inode(file));
+	u32 val, mask;
+	int ret;
+
+	if (!len || len > 16)
+		return -EINVAL;
+	ret = kstrtou32_from_user(buf, len, 0, &val);
+	if (ret)
+		return ret;
+
+	if (!sdata) {
+		guard(mutex)(&s6sy761_proc_lock);
+		s6sy761_fallback_indep = val;
+		sdata = s6sy761_active_sdata;
+		if (!sdata)
+			return len;
+	}
+
+	guard(mutex)(&sdata->input->mutex);
+	WRITE_ONCE(sdata->gesture_indep_mask, val);
+	mask = s6sy761_indep_to_gesture_mask(val);
+	WRITE_ONCE(sdata->gesture_mask, mask);
+	if (mask)
+		WRITE_ONCE(sdata->gesture_master, true);
+
+	ret = s6sy761_sync_idle_locked(sdata);
+	return ret ?: len;
+}
+
+static const struct proc_ops s6sy761_indep_ops = {
+	.proc_read = s6sy761_indep_read,
+	.proc_write = s6sy761_indep_write,
+};
+
+static ssize_t s6sy761_glove_read(struct file *file, char __user *buf,
+				  size_t len, loff_t *pos)
+{
+	struct s6sy761_data *sdata = pde_data(file_inode(file));
+	bool val;
+	char out[4];
+
+	if (sdata) {
+		val = READ_ONCE(sdata->glove_mode);
+	} else {
+		guard(mutex)(&s6sy761_proc_lock);
+		val = s6sy761_active_sdata ?
+		      READ_ONCE(s6sy761_active_sdata->glove_mode) :
+		      s6sy761_fallback_glove;
+	}
+	out[0] = val ? '1' : '0';
+	out[1] = '\n';
+	return simple_read_from_buffer(buf, len, pos, out, 2);
+}
+
+static ssize_t s6sy761_glove_write(struct file *file, const char __user *buf,
+				   size_t len, loff_t *pos)
+{
+	struct s6sy761_data *sdata = pde_data(file_inode(file));
+	unsigned int val;
+	int ret;
+
+	if (!len || len > 8)
+		return -EINVAL;
+	ret = kstrtouint_from_user(buf, len, 10, &val);
+	if (ret)
+		return ret;
+
+	if (!sdata) {
+		guard(mutex)(&s6sy761_proc_lock);
+		s6sy761_fallback_glove = !!val;
+		sdata = s6sy761_active_sdata;
+		if (!sdata)
+			return len;
+	}
+
+	WRITE_ONCE(sdata->glove_mode, !!val);
+	return len;
+}
+
+static const struct proc_ops s6sy761_glove_ops = {
+	.proc_read = s6sy761_glove_read,
+	.proc_write = s6sy761_glove_write,
+};
+
+static ssize_t s6sy761_fp_enable_read(struct file *file, char __user *buf,
+				      size_t len, loff_t *pos)
+{
+	struct s6sy761_data *sdata = pde_data(file_inode(file));
+	bool val;
+	char out[4];
+
+	if (sdata) {
+		val = READ_ONCE(sdata->fp_enable);
+	} else {
+		guard(mutex)(&s6sy761_proc_lock);
+		val = s6sy761_active_sdata ?
+		      READ_ONCE(s6sy761_active_sdata->fp_enable) :
+		      s6sy761_fallback_fp;
+	}
+	out[0] = val ? '1' : '0';
+	out[1] = '\n';
+	return simple_read_from_buffer(buf, len, pos, out, 2);
+}
+
+static ssize_t s6sy761_fp_enable_write(struct file *file,
+				       const char __user *buf,
+				       size_t len, loff_t *pos)
+{
+	struct s6sy761_data *sdata = pde_data(file_inode(file));
+	unsigned int val;
+	int ret;
+
+	if (!len || len > 8)
+		return -EINVAL;
+	ret = kstrtouint_from_user(buf, len, 10, &val);
+	if (ret)
+		return ret;
+
+	if (!sdata) {
+		guard(mutex)(&s6sy761_proc_lock);
+		s6sy761_fallback_fp = !!val;
+		sdata = s6sy761_active_sdata;
+		if (!sdata)
+			return len;
+	}
+
+	guard(mutex)(&sdata->input->mutex);
+	WRITE_ONCE(sdata->fp_enable, !!val);
+	ret = s6sy761_apply_hold_locked(sdata, !!val);
+	return ret ?: len;
+}
+
+static const struct proc_ops s6sy761_fp_enable_ops = {
+	.proc_read = s6sy761_fp_enable_read,
+	.proc_write = s6sy761_fp_enable_write,
+};
+
 static void s6sy761_proc_remove(void *data)
 {
-	proc_remove(data);
+	guard(mutex)(&s6sy761_proc_lock);
+	if (s6sy761_active_sdata == data)
+		s6sy761_active_sdata = NULL;
+	if (s6sy761_proc_dir) {
+		proc_remove(s6sy761_proc_dir);
+		s6sy761_proc_dir = NULL;
+	}
 }
 
 static const struct {
@@ -2142,7 +2467,6 @@ static const struct {
 	enum s6sy761_gesture_bit bit;
 } s6sy761_gesture_node_defs[S6SY761_GESTURE_NODE_COUNT] = {
 	{ "double_tap_enable", S6SY761_GESTURE_DOUBLE_TAP },
-	{ "double_tap_enable_indep", S6SY761_GESTURE_DOUBLE_TAP },
 	{ "single_tap_enable", S6SY761_GESTURE_SINGLE_TAP },
 	{ "double_swipe_enable", S6SY761_GESTURE_DOUBLE_SWIPE },
 	{ "down_arrow_enable", S6SY761_GESTURE_UP_VEE },
@@ -2164,11 +2488,28 @@ static int s6sy761_init_proc(struct s6sy761_data *sdata)
 	if (!IS_ENABLED(CONFIG_PROC_FS))
 		return 0;
 
-	dir = proc_mkdir("touchpanel", NULL);
-	if (!dir)
-		return -ENOMEM;
+	scoped_guard(mutex, &s6sy761_proc_lock) {
+		if (s6sy761_proc_dir) {
+			proc_remove(s6sy761_proc_dir);
+			s6sy761_proc_dir = NULL;
+		}
+		dir = proc_mkdir("touchpanel", NULL);
+		if (!dir)
+			return -ENOMEM;
+		s6sy761_proc_dir = dir;
+		s6sy761_active_sdata = sdata;
+		sdata->gesture_indep_mask = s6sy761_fallback_indep;
+		sdata->gesture_mask = s6sy761_indep_to_gesture_mask(s6sy761_fallback_indep);
+		sdata->glove_mode = s6sy761_fallback_glove;
+		sdata->fp_enable = s6sy761_fallback_fp;
+	}
 
-	ret = devm_add_action_or_reset(dev, s6sy761_proc_remove, dir);
+	if (READ_ONCE(sdata->fp_enable)) {
+		guard(mutex)(&sdata->input->mutex);
+		s6sy761_apply_hold_locked(sdata, true);
+	}
+
+	ret = devm_add_action_or_reset(dev, s6sy761_proc_remove, sdata);
 	if (ret)
 		return ret;
 
@@ -2176,6 +2517,15 @@ static int s6sy761_init_proc(struct s6sy761_data *sdata)
 		return -ENOMEM;
 	if (!proc_create_data("gesture_enable", 0666, dir,
 			      &s6sy761_gesture_enable_ops, sdata))
+		return -ENOMEM;
+	if (!proc_create_data("double_tap_enable_indep", 0666, dir,
+			      &s6sy761_indep_ops, sdata))
+		return -ENOMEM;
+	if (!proc_create_data("glove_mode_enable", 0666, dir,
+			      &s6sy761_glove_ops, sdata))
+		return -ENOMEM;
+	if (!proc_create_data("fp_enable", 0666, dir,
+			      &s6sy761_fp_enable_ops, sdata))
 		return -ENOMEM;
 	if (!proc_create_data("coordinate", 0444, dir, &s6sy761_coordinate_ops, sdata))
 		return -ENOMEM;
@@ -2229,6 +2579,8 @@ static void s6sy761_release_hold(void *data)
 	struct s6sy761_data *sdata = data;
 
 	gf9508_report_touch(sdata->fingerprint, false);
+	oplus_display_notify_fp_state(sdata->fp_x ?: 720,
+				      sdata->fp_y ?: 2728, 0);
 }
 
 static int s6sy761_hw_init(struct s6sy761_data *sdata,
@@ -2298,7 +2650,10 @@ static int s6sy761_probe(struct i2c_client *client)
 		sizeof(sdata->coord_buf));
 	sdata->panel_state = samsung_oneplus_panel_get_power_state();
 	sdata->panel_blanked = sdata->panel_state != MSM_DPU_PANEL_ON;
-	sdata->gesture_mask = S6SY761_GESTURE_ALL_MASK;
+	sdata->gesture_master = true;
+	sdata->gesture_mask = 0;
+	sdata->fp_x = 720;
+	sdata->fp_y = 2728;
 	atomic_set(&sdata->target_vrefresh, oneplus_panel_get_refresh_rate());
 
 	if (device_property_present(&client->dev, "oneplus,fingerprint")) {
@@ -2310,9 +2665,6 @@ static int s6sy761_probe(struct i2c_client *client)
 					      sdata);
 		if (err)
 			return err;
-
-		/* Android sets the individual gesture switches directly. */
-		sdata->gesture_master = true;
 	}
 
 	sdata->regulators[S6SY761_REGULATOR_VDD].supply = "vdd";
@@ -2361,15 +2713,9 @@ static int s6sy761_probe(struct i2c_client *client)
 
 	input_set_capability(sdata->input, EV_KEY, KEY_WAKEUP);
 	input_set_capability(sdata->input, EV_KEY, KEY_F4);
-	input_set_capability(sdata->input, EV_KEY, S6SY761_KEY_GESTURE_W);
-	input_set_capability(sdata->input, EV_KEY, S6SY761_KEY_GESTURE_M);
-	input_set_capability(sdata->input, EV_KEY, S6SY761_KEY_GESTURE_S);
-	input_set_capability(sdata->input, EV_KEY, S6SY761_KEY_GESTURE_CIRCLE);
-	input_set_capability(sdata->input, EV_KEY, S6SY761_KEY_GESTURE_TWO_SWIPE);
-	input_set_capability(sdata->input, EV_KEY, S6SY761_KEY_GESTURE_DOWN_ARROW);
-	input_set_capability(sdata->input, EV_KEY, S6SY761_KEY_GESTURE_LEFT_ARROW);
-	input_set_capability(sdata->input, EV_KEY, S6SY761_KEY_GESTURE_RIGHT_ARROW);
-	input_set_capability(sdata->input, EV_KEY, S6SY761_KEY_GESTURE_SINGLE_TAP);
+	for (unsigned int code = S6SY761_KEY_GESTURE_DOUBLE_TAP;
+	     code <= S6SY761_KEY_GESTURE_S; code++)
+		input_set_capability(sdata->input, EV_KEY, code);
 
 	input_set_drvdata(sdata->input, sdata);
 
@@ -2663,7 +3009,43 @@ static struct i2c_driver s6sy761_driver = {
 	.id_table = s6sy761_id,
 };
 
-module_i2c_driver(s6sy761_driver);
+static int __init s6sy761_module_init(void)
+{
+	if (IS_ENABLED(CONFIG_PROC_FS)) {
+		guard(mutex)(&s6sy761_proc_lock);
+		if (!s6sy761_proc_dir) {
+			s6sy761_proc_dir = proc_mkdir("touchpanel", NULL);
+			if (s6sy761_proc_dir) {
+				proc_create_data("double_tap_enable_indep", 0666,
+						 s6sy761_proc_dir,
+						 &s6sy761_indep_ops, NULL);
+				proc_create_data("glove_mode_enable", 0666,
+						 s6sy761_proc_dir,
+						 &s6sy761_glove_ops, NULL);
+				proc_create_data("fp_enable", 0666,
+						 s6sy761_proc_dir,
+						 &s6sy761_fp_enable_ops, NULL);
+				proc_create_data("tp_fw_update", 0644,
+						 s6sy761_proc_dir,
+						 &s6sy761_fw_update_ops, NULL);
+			}
+		}
+	}
+
+	return i2c_add_driver(&s6sy761_driver);
+}
+module_init(s6sy761_module_init);
+
+static void __exit s6sy761_module_exit(void)
+{
+	i2c_del_driver(&s6sy761_driver);
+	guard(mutex)(&s6sy761_proc_lock);
+	if (s6sy761_proc_dir) {
+		proc_remove(s6sy761_proc_dir);
+		s6sy761_proc_dir = NULL;
+	}
+}
+module_exit(s6sy761_module_exit);
 
 MODULE_AUTHOR("Andi Shyti <andi.shyti@samsung.com>");
 MODULE_DESCRIPTION("Samsung S6SY761 Touch Screen");
