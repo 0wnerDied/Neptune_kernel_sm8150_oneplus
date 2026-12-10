@@ -17,6 +17,13 @@ description: |
   everything before v1 when there was no versioning information.
 
 properties:
+  qcom,tsens-reinit-wa:
+    type: boolean
+    description: |
+      Enable firmware recovery for the pair of SM8150 TSENS controllers.
+      Both controllers must use this property because the firmware resets
+      both banks together.
+
   compatible:
     oneOf:
       - description: msm8960 TSENS based
@@ -263,6 +270,16 @@ required:
 
 allOf:
   - $ref: thermal-sensor.yaml#
+
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              const: qcom,sm8150-tsens
+    then:
+      properties:
+        qcom,tsens-reinit-wa: false
 
   - if:
       properties:
