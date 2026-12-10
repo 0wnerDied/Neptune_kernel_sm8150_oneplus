@@ -661,6 +661,7 @@
 
 &cci0_i2c0 {
 	clock-frequency = <400000>;
+	qcom,fast-plus-addresses = <0x3a 0x74>;
 
 	camera@10 {
 		compatible = "oneplus,guacamole-s5k3m5", "samsung,s5k3m5";
@@ -721,6 +722,7 @@
 
 &cci0_i2c1 {
 	clock-frequency = <400000>;
+	qcom,fast-plus-addresses = <0x2d 0x3e 0x51 0x72>;
 
 	imx586: camera@1a {
 		compatible = "oneplus,guacamole-imx586";
@@ -793,6 +795,7 @@
 
 &cci1_i2c0 {
 	clock-frequency = <400000>;
+	qcom,fast-plus-addresses = <0x54>;
 
 	imx471_eeprom: eeprom@54 {
 		compatible = "st,24c64", "atmel,24c64";
