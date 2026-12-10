@@ -32,6 +32,8 @@
 #define IPA_NETDEV_DEFAULT_MTU	2000
 #define IPA_NETDEV_MAX_MTU	16384
 
+#define RMNET_IOCTL_SET_LLP_IP	0x89f2
+#define RMNET_IOCTL_OPEN	0x89f8
 #define RMNET_IOCTL_EXTENDED	0x89fd
 #define RMNET_IOCTL_GET_EPID	0x0003
 #define RMNET_IOCTL_GET_EP_PAIR	0x0010
@@ -239,12 +241,30 @@ static int ipa_modem_ioctl(struct net_device *netdev, struct ifreq *ifr,
 	struct ipa_priv *priv = netdev_priv(netdev);
 	struct ipa_rmnet_ioctl reply = {};
 
-	if (cmd != RMNET_IOCTL_EXTENDED || priv->ipa->version != IPA_VERSION_4_1 ||
+	if (cmd != RMNET_IOCTL_SET_LLP_IP && cmd != RMNET_IOCTL_OPEN &&
+	    cmd != RMNET_IOCTL_EXTENDED)
+		return -EOPNOTSUPP;
+
+	if (priv->ipa->version != IPA_VERSION_4_1 ||
 	    !of_machine_is_compatible("oneplus,guacamole"))
 		return -EOPNOTSUPP;
 
 	if (!ns_capable(dev_net(netdev)->user_ns, CAP_NET_ADMIN))
 		return -EPERM;
+
+	if (cmd == RMNET_IOCTL_SET_LLP_IP)
+		return netdev->type == ARPHRD_RAWIP ? 0 : -EOPNOTSUPP;
+
+	if (cmd == RMNET_IOCTL_OPEN) {
+		enum ipa_modem_state state = atomic_read(&priv->ipa->modem_state);
+
+		/* The netdev is registered after the IPA QMI handshake. */
+		if (state == IPA_MODEM_STATE_STARTING ||
+		    state == IPA_MODEM_STATE_RUNNING)
+			return 0;
+
+		return -ENETDOWN;
+	}
 
 	if (get_user(reply.command, (u32 __user *)data))
 		return -EFAULT;
