@@ -2531,7 +2531,7 @@ static void aw8697_shutdown(struct i2c_client *i2c)
 
 static const struct of_device_id aw8697_of_match[] = {
 	{ .compatible = "oneplus,guacamole-aw8697" },
-	{ /* sentinel */ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, aw8697_of_match);
 
