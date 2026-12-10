@@ -58,6 +58,7 @@ bool drm_atomic_set_colorop_for_plane(struct drm_plane_state *plane_state,
 int __must_check
 drm_atomic_set_crtc_for_connector(struct drm_connector_state *conn_state,
 				  struct drm_crtc *crtc);
+int drm_crtc_attach_legacy_output_fence(struct drm_crtc *crtc);
 int drm_connector_attach_legacy_retire_fence(struct drm_connector *connector);
 
 #endif

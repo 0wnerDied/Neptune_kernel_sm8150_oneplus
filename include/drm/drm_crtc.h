@@ -1136,6 +1136,9 @@ struct drm_crtc {
 	 */
 	struct drm_property *sharpness_strength_property;
 
+	/** @legacy_output_fence_property: Optional 64-bit sync file output. */
+	struct drm_property *legacy_output_fence_property;
+
 	/**
 	 * @state:
 	 *

@@ -16,6 +16,7 @@
 #include <linux/of.h>
 
 #include <drm/drm_atomic.h>
+#include <drm/drm_atomic_uapi.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
@@ -2735,6 +2736,12 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 
 	crtc = &dpu_crtc->base;
 	crtc->dev = dev;
+
+	if (of_machine_is_compatible("oneplus,guacamole")) {
+		ret = drm_crtc_attach_legacy_output_fence(crtc);
+		if (ret)
+			return ERR_PTR(ret);
+	}
 
 	spin_lock_init(&dpu_crtc->spin_lock);
 	atomic_set(&dpu_crtc->frame_pending, 0);
