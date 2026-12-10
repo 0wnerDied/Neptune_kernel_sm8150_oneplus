@@ -2477,6 +2477,18 @@ config SND_SOC_WCD934X
 	  The WCD9340/9341 is a audio codec IC Integrated in
 	  Qualcomm SoCs like SDM845.
 
+config SND_SOC_WCD934X_WDSP
+	bool "WCD9340 voice DSP support"
+	depends on SND_SOC_WCD934X && MFD_WCD934X && ARCH_QCOM
+	depends on SPI_MASTER && FW_LOADER=y && SYSFS && !CPU_BIG_ENDIAN
+	select QCOM_MDT_LOADER
+	select RPMSG_QCOM_GLINK_SPI
+	help
+	  Boot the WCD9340 voice DSP over its SPI memory interface and
+	  expose the codec DSP control device for sound trigger clients.
+	  Enable this on boards that connect the DSP SPI port to the host.
+	  The driver loads the cpe_9340 firmware through the firmware loader.
+
 config SND_SOC_WCD937X
 	depends on SND_SOC_WCD937X_SDW
 	tristate
