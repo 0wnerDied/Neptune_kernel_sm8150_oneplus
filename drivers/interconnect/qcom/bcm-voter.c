@@ -384,7 +384,7 @@ static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 
 static const struct of_device_id bcm_voter_of_match[] = {
 	{ .compatible = "qcom,bcm-voter" },
-	{ }
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, bcm_voter_of_match);
 

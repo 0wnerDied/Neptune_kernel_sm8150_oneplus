@@ -1841,7 +1841,7 @@ static const struct of_device_id qnoc_of_match[] = {
 	  .data = &sm8150_mmss_noc},
 	{ .compatible = "qcom,sm8150-system-noc",
 	  .data = &sm8150_system_noc},
-	{ }
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, qnoc_of_match);
 
