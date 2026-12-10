@@ -32,6 +32,10 @@ properties:
     description: IFC device interface
     $ref: /schemas/types.yaml#/definitions/phandle
 
+  qcom,wdsp-spi:
+    description: Phandle to the WCD9340 voice DSP SPI interface
+    $ref: /schemas/types.yaml#/definitions/phandle
+
   clocks:
     maxItems: 1
 
@@ -187,6 +191,7 @@ allOf:
             - interrupts
     else:
       properties:
+        qcom,wdsp-spi: false
         reset-gpios: false
         slim-ifc-dev: false
         interrupts: false
