@@ -22,8 +22,6 @@
 
 #include "rpmh-internal.h"
 
-#define RPMH_TIMEOUT_MS			msecs_to_jiffies(10000)
-
 #define DEFINE_RPMH_MSG_ONSTACK(device, s, q, name)	\
 	struct rpmh_request name = {			\
 		.msg = {				\
@@ -187,7 +185,8 @@ static int __rpmh_write(const struct device *dev, enum rpmh_state state,
 
 send_data:
 	if (state == RPMH_ACTIVE_ONLY_STATE) {
-		ret = rpmh_rsc_send_data(ctrlr_to_drv(ctrlr), &rpm_msg->msg);
+		ret = rpmh_rsc_send_data(ctrlr_to_drv(ctrlr), &rpm_msg->msg,
+					 MAX_SCHEDULE_TIMEOUT);
 	} else {
 		/* Clean up our call by spoofing tx_done */
 		ret = 0;
@@ -240,7 +239,7 @@ int rpmh_read(const struct device *dev, struct tcs_cmd *cmd)
 	if (ret)
 		return ret;
 
-	if (!wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS)) {
+	if (!wait_for_completion_timeout(&compl, RPMH_TIMEOUT)) {
 		rpmh_rsc_cancel(ctrlr_to_drv(get_rpmh_ctrlr(dev)), &rpm_msg.msg);
 		return -ETIMEDOUT;
 	}
@@ -307,7 +306,7 @@ int rpmh_write(const struct device *dev, enum rpmh_state state,
 	if (ret)
 		return ret;
 
-	if (!wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS)) {
+	if (!wait_for_completion_timeout(&compl, RPMH_TIMEOUT)) {
 		rpmh_rsc_cancel(ctrlr_to_drv(get_rpmh_ctrlr(dev)), &rpm_msg.msg);
 		return -ETIMEDOUT;
 	}
@@ -410,7 +409,8 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
 
 		init_completion(compl);
 		rpm_msgs[i].completion = compl;
-		ret = rpmh_rsc_send_data(ctrlr_to_drv(ctrlr), &rpm_msgs[i].msg);
+		ret = rpmh_rsc_send_data(ctrlr_to_drv(ctrlr), &rpm_msgs[i].msg,
+					 RPMH_TIMEOUT);
 		if (ret) {
 			pr_err("Error(%d) sending RPMH message addr=%#x\n",
 			       ret, rpm_msgs[i].msg.cmds[0].addr);
@@ -418,7 +418,7 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
 		}
 	}
 
-	time_left = RPMH_TIMEOUT_MS;
+	time_left = RPMH_TIMEOUT;
 	while (i--) {
 		time_left = wait_for_completion_timeout(&compls[i], time_left);
 		if (!time_left) {

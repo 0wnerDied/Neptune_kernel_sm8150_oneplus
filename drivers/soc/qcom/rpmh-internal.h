@@ -8,8 +8,11 @@
 #define __RPM_INTERNAL_H__
 
 #include <linux/bitmap.h>
+#include <linux/jiffies.h>
 #include <linux/wait.h>
 #include <soc/qcom/tcs.h>
+
+#define RPMH_TIMEOUT			msecs_to_jiffies(10000)
 
 #define TCS_TYPE_NR			4
 #define MAX_CMDS_PER_TCS		16
@@ -140,7 +143,8 @@ struct rsc_drv {
 	u32 *regs;
 };
 
-int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg);
+int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg,
+		       long timeout);
 void rpmh_rsc_cancel(struct rsc_drv *drv, const struct tcs_request *msg);
 int rpmh_rsc_write_ctrl_data(struct rsc_drv *drv,
 			     const struct tcs_request *msg);
