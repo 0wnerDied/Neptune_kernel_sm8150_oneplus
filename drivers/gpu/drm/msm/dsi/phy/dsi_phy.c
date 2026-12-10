@@ -3,7 +3,9 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_clock.h>
 #include <linux/pm_runtime.h>
@@ -610,6 +612,46 @@ static int dsi_phy_get_id(struct msm_dsi_phy *phy)
 	return -EINVAL;
 }
 
+static void dsi_phy_disable_boot_pll(void *data)
+{
+	clk_disable_unprepare(data);
+}
+
+void msm_dsi_phy_release_boot_pll(struct msm_dsi_phy *phy)
+{
+	if (!phy->boot_pll)
+		return;
+
+	devm_release_action(&phy->pdev->dev, dsi_phy_disable_boot_pll, phy->boot_pll);
+	phy->boot_pll = NULL;
+}
+
+static int dsi_phy_hold_boot_pll(struct msm_dsi_phy *phy)
+{
+	struct device *dev = &phy->pdev->dev;
+	struct clk *pll;
+	int ret;
+
+	if (!phy->pll_on || phy->id || !of_machine_is_compatible("oneplus,guacamole"))
+		return 0;
+
+	/* DISPCC reparents its byte and pixel clocks as soon as we publish the PLL. */
+	pll = devm_clk_hw_get_clk(dev, phy->vco_hw, "boot-pll");
+	if (IS_ERR(pll))
+		return PTR_ERR(pll);
+
+	ret = clk_prepare_enable(pll);
+	if (ret)
+		return ret;
+
+	ret = devm_add_action_or_reset(dev, dsi_phy_disable_boot_pll, pll);
+	if (ret)
+		return ret;
+
+	phy->boot_pll = pll;
+	return 0;
+}
+
 static int dsi_phy_driver_probe(struct platform_device *pdev)
 {
 	struct msm_dsi_phy *phy;
@@ -706,6 +748,12 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, ret,
 					     "PLL init failed; need separate clk driver\n");
 		}
+	}
+
+	ret = dsi_phy_hold_boot_pll(phy);
+	if (ret) {
+		pm_runtime_put(dev);
+		return dev_err_probe(dev, ret, "Failed to hold the boot PLL\n");
 	}
 
 	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get,

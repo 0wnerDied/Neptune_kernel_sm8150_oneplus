@@ -1801,6 +1801,7 @@ void msm_dsi_host_disable_supplies(struct mipi_dsi_host *host)
 
 static void dsi_host_hold_boot_link(struct msm_dsi_host *msm_host)
 {
+	struct msm_dsi *msm_dsi = platform_get_drvdata(msm_host->pdev);
 	struct device *dev = &msm_host->pdev->dev;
 	int ret;
 
@@ -1825,6 +1826,7 @@ static void dsi_host_hold_boot_link(struct msm_dsi_host *msm_host)
 		goto disable_supplies;
 
 	WRITE_ONCE(msm_host->boot_link_held, true);
+	msm_dsi_phy_release_boot_pll(msm_dsi->phy);
 	return;
 
 disable_supplies:
@@ -2714,6 +2716,7 @@ void msm_dsi_host_set_phy_mode(struct mipi_dsi_host *host,
 int msm_dsi_host_reset_phy(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	struct msm_dsi *msm_dsi = platform_get_drvdata(msm_host->pdev);
 	struct device *dev = &msm_host->pdev->dev;
 	int ret;
 
@@ -2723,6 +2726,7 @@ int msm_dsi_host_reset_phy(struct mipi_dsi_host *host)
 
 	/* Drop the boot clock references before reprogramming the PHY. */
 	dsi_host_release_boot_link(msm_host);
+	msm_dsi_phy_release_boot_pll(msm_dsi->phy);
 
 	DBG("");
 	dsi_write(msm_host, REG_DSI_PHY_RESET, DSI_PHY_RESET_RESET);
