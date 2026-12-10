@@ -393,9 +393,11 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 		return error;
 	}
 
-	if (pwrkey->data->supports_ps_hold_poff_config) {
+	if (pwrkey->data->supports_ps_hold_poff_config &&
+	    !of_property_read_bool(parent->of_node, "qcom,system-reset")) {
 		pwrkey->reboot_notifier.notifier_call = pm8941_reboot_notify;
-		error = register_reboot_notifier(&pwrkey->reboot_notifier);
+		error = devm_register_reboot_notifier(&pdev->dev,
+						      &pwrkey->reboot_notifier);
 		if (error) {
 			dev_err(&pdev->dev, "failed to register reboot notifier: %d\n",
 				error);
@@ -410,14 +412,6 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 	device_init_wakeup(&pdev->dev, wakeup);
 
 	return 0;
-}
-
-static void pm8941_pwrkey_remove(struct platform_device *pdev)
-{
-	struct pm8941_pwrkey *pwrkey = platform_get_drvdata(pdev);
-
-	if (pwrkey->data->supports_ps_hold_poff_config)
-		unregister_reboot_notifier(&pwrkey->reboot_notifier);
 }
 
 static const struct pm8941_data pwrkey_data = {
@@ -467,13 +461,12 @@ static const struct of_device_id pm8941_pwr_key_id_table[] = {
 	{ .compatible = "qcom,pm8941-resin", .data = &resin_data },
 	{ .compatible = "qcom,pmk8350-pwrkey", .data = &pon_gen3_pwrkey_data },
 	{ .compatible = "qcom,pmk8350-resin", .data = &pon_gen3_resin_data },
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, pm8941_pwr_key_id_table);
 
 static struct platform_driver pm8941_pwrkey_driver = {
 	.probe = pm8941_pwrkey_probe,
-	.remove = pm8941_pwrkey_remove,
 	.driver = {
 		.name = "pm8941-pwrkey",
 		.pm = pm_sleep_ptr(&pm8941_pwr_key_pm_ops),
