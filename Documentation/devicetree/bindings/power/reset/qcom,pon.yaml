@@ -32,6 +32,10 @@ properties:
     type: boolean
     description: Mark the Gen2 PON that owns the system PS_HOLD signal.
 
+  qcom,s3-src:
+    description: Select the key inputs that trigger a stage 3 reset.
+    enum: [kpdpwr, resin, kpdpwr-and-resin, kpdpwr-or-resin]
+
   reg:
     description: |
       Specifies the SPMI base address for the PON (power-on) peripheral.  For
@@ -69,6 +73,17 @@ patternProperties:
 unevaluatedProperties: false
 
 allOf:
+  - if:
+      not:
+        properties:
+          compatible:
+            const: qcom,pm8998-pon
+        required:
+          - qcom,system-reset
+    then:
+      properties:
+        qcom,s3-src: false
+
   - if:
       properties:
         compatible:

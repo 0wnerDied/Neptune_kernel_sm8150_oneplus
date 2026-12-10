@@ -1053,6 +1053,10 @@
 	};
 };
 
+&pon {
+	qcom,s3-src = "kpdpwr-and-resin";
+};
+
 &pm8150_adc {
 	channel@4c {
 		reg = <ADC5_XO_THERM_100K_PU>;
