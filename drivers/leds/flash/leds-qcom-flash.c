@@ -1009,37 +1009,63 @@ static void qcom_flash_put_battery(void *data)
 	power_supply_put(data);
 }
 
+struct qcom_flash_battery_match {
+	struct fwnode_handle *node;
+	struct power_supply *battery;
+};
+
+static int qcom_flash_match_battery(struct power_supply *psy, void *data)
+{
+	struct qcom_flash_battery_match *match = data;
+	struct power_supply *battery;
+
+	if (psy->desc->type != POWER_SUPPLY_TYPE_BATTERY || !psy->dev.parent ||
+	    dev_fwnode(psy->dev.parent) != match->node)
+		return 0;
+	if (match->battery)
+		return -EINVAL;
+
+	battery = power_supply_get_by_name(psy->desc->name);
+	if (battery != psy) {
+		if (battery)
+			power_supply_put(battery);
+		return -EPROBE_DEFER;
+	}
+
+	match->battery = battery;
+	return 0;
+}
+
 static int qcom_flash_find_battery(struct device *dev, struct qcom_flash_data *flash_data)
 {
-	struct power_supply *supplies[2];
-	struct power_supply *battery = NULL;
-	bool duplicate = false;
-	int count, i;
+	struct qcom_flash_battery_match match = {};
+	struct power_supply *battery;
+	int ret;
 
-	count = power_supply_get_by_reference_array(dev_fwnode(dev), "power-supplies",
-						    supplies, ARRAY_SIZE(supplies));
-	if (count < 0)
-		return count;
-	for (i = 0; i < count; i++) {
-		if (supplies[i]->desc->type == POWER_SUPPLY_TYPE_BATTERY) {
-			if (!battery) {
-				battery = supplies[i];
-				continue;
-			}
-			duplicate = true;
-		}
-		power_supply_put(supplies[i]);
+	match.node = fwnode_find_reference(dev_fwnode(dev), "power-supplies", 0);
+	if (IS_ERR(match.node))
+		return -ENODEV;
+
+	ret = power_supply_for_each_psy(&match, qcom_flash_match_battery);
+	fwnode_handle_put(match.node);
+	battery = match.battery;
+	if (ret) {
+		if (battery)
+			power_supply_put(battery);
+		return ret;
 	}
 	if (!battery)
 		return -EPROBE_DEFER;
 
-	if (duplicate || !device_link_add(dev, battery->dev.parent, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+	if (!device_link_add(dev, battery->dev.parent, DL_FLAG_AUTOREMOVE_CONSUMER)) {
 		power_supply_put(battery);
 		return -EINVAL;
 	}
 
-	flash_data->battery = battery;
-	return devm_add_action_or_reset(dev, qcom_flash_put_battery, battery);
+	ret = devm_add_action_or_reset(dev, qcom_flash_put_battery, battery);
+	if (!ret)
+		flash_data->battery = battery;
+	return ret;
 }
 
 static int pm8150l_flash_init(struct regmap *regmap, u32 base)
@@ -1244,7 +1270,7 @@ static void qcom_flash_led_remove(struct platform_device *pdev)
 
 static const struct of_device_id qcom_flash_led_match_table[] = {
 	{ .compatible = "qcom,spmi-flash-led" },
-	{ }
+	{ .compatible = "" }
 };
 
 MODULE_DEVICE_TABLE(of, qcom_flash_led_match_table);
