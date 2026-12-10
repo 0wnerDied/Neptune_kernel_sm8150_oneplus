@@ -780,10 +780,8 @@ void dpu_core_irq_preinstall(struct msm_kms *kms)
 	struct dpu_hw_intr_entry *irq_entry;
 	int i;
 
-	pm_runtime_get_sync(&dpu_kms->pdev->dev);
 	dpu_clear_irqs(dpu_kms);
 	dpu_disable_all_irqs(dpu_kms);
-	pm_runtime_put_sync(&dpu_kms->pdev->dev);
 
 	for (i = 1; i <= DPU_NUM_IRQS; i++) {
 		irq_entry = dpu_core_irq_get_entry(dpu_kms->hw_intr, i);
@@ -805,7 +803,6 @@ void dpu_core_irq_uninstall(struct msm_kms *kms)
 	if (!dpu_kms->hw_intr)
 		return;
 
-	pm_runtime_get_sync(&dpu_kms->pdev->dev);
 	for (i = 1; i <= DPU_NUM_IRQS; i++) {
 		irq_entry = dpu_core_irq_get_entry(dpu_kms->hw_intr, i);
 		if (irq_entry->cb)
@@ -815,5 +812,4 @@ void dpu_core_irq_uninstall(struct msm_kms *kms)
 
 	dpu_clear_irqs(dpu_kms);
 	dpu_disable_all_irqs(dpu_kms);
-	pm_runtime_put_sync(&dpu_kms->pdev->dev);
 }
