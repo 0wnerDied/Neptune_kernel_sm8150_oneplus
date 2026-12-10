@@ -6,6 +6,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/debugfs.h>
+#include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -13,6 +14,7 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
+#include <linux/sizes.h>
 #include <linux/types.h>
 
 #include <soc/qcom/cmd-db.h>
@@ -341,15 +343,49 @@ static const struct file_operations cmd_db_debugfs_ops = {
 static int cmd_db_dev_probe(struct platform_device *pdev)
 {
 	struct reserved_mem *rmem;
+	struct resource *res;
+	phys_addr_t dict_phys = 0;
+	phys_addr_t db_base = 0;
+	resource_size_t db_size = 0;
+	u32 dict_addr;
 	int ret = 0;
 
-	rmem = of_reserved_mem_lookup(pdev->dev.of_node);
-	if (!rmem) {
-		dev_err(&pdev->dev, "failed to acquire memory region\n");
-		return -EINVAL;
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (res && resource_size(res) == 8)
+		dict_phys = res->start;
+	else if (!of_property_read_u32(pdev->dev.of_node, "qcom,dict-addr",
+				       &dict_addr))
+		dict_phys = dict_addr;
+
+	if (dict_phys) {
+		void __iomem *dict = ioremap(dict_phys, 8);
+
+		if (!dict)
+			return -ENOMEM;
+
+		db_base = readl_relaxed(dict);
+		db_size = readl_relaxed(dict + 0x4);
+		iounmap(dict);
+
+		if (!db_base || db_size < sizeof(*cmd_db_header) ||
+		    db_size > SZ_1M) {
+			db_base = 0;
+			db_size = 0;
+		}
 	}
 
-	cmd_db_header = devm_memremap(&pdev->dev, rmem->base, rmem->size, MEMREMAP_WC);
+	if (!db_base) {
+		rmem = of_reserved_mem_lookup(pdev->dev.of_node);
+		if (!rmem) {
+			dev_err(&pdev->dev, "failed to acquire memory region\n");
+			return -EINVAL;
+		}
+		db_base = rmem->base;
+		db_size = rmem->size;
+	}
+
+	cmd_db_header = devm_memremap(&pdev->dev, db_base, db_size,
+				      MEMREMAP_WB | MEMREMAP_WC);
 	if (IS_ERR(cmd_db_header)) {
 		ret = PTR_ERR(cmd_db_header);
 		cmd_db_header = NULL;
