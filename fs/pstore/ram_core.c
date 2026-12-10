@@ -15,8 +15,10 @@
 #include <linux/rslib.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 #include <linux/mm.h>
+#include <asm/barrier.h>
 #include <asm/page.h>
 
 #include "ram_internal.h"
@@ -31,38 +33,62 @@
  */
 struct persistent_ram_buffer {
 	uint32_t    sig;
-	atomic_t    start;
-	atomic_t    size;
+	uint32_t    start;
+	uint32_t    size;
 	uint8_t     data[];
 };
 
 #define PERSISTENT_RAM_SIG (0x43474244) /* DBGC */
 
+static inline u32 prz_read_u32(const void *ptr)
+{
+	u32 val = get_unaligned((const u32 *)ptr);
+
+	barrier();
+	return val;
+}
+
+static inline void prz_write_u32(void *ptr, u32 val)
+{
+	barrier();
+	put_unaligned(val, (u32 *)ptr);
+	barrier();
+}
+
+static inline void persistent_ram_sync(void)
+{
+#ifdef CONFIG_ARM64
+	dsb(sy);
+#else
+	wmb();
+#endif
+}
+
 static inline size_t buffer_size(struct persistent_ram_zone *prz)
 {
-	return atomic_read(&prz->buffer->size);
+	return prz_read_u32(&prz->buffer->size);
 }
 
 static inline size_t buffer_start(struct persistent_ram_zone *prz)
 {
-	return atomic_read(&prz->buffer->start);
+	return prz_read_u32(&prz->buffer->start);
 }
 
 /* increase and wrap the start pointer, returning the old value */
 static size_t buffer_start_add(struct persistent_ram_zone *prz, size_t a)
 {
-	int old;
-	int new;
+	u32 old;
+	u32 new;
 	unsigned long flags = 0;
 
 	if (!(prz->flags & PRZ_FLAG_NO_LOCK))
 		raw_spin_lock_irqsave(&prz->buffer_lock, flags);
 
-	old = atomic_read(&prz->buffer->start);
+	old = prz_read_u32(&prz->buffer->start);
 	new = old + a;
 	while (unlikely(new >= prz->buffer_size))
 		new -= prz->buffer_size;
-	atomic_set(&prz->buffer->start, new);
+	prz_write_u32(&prz->buffer->start, new);
 
 	if (!(prz->flags & PRZ_FLAG_NO_LOCK))
 		raw_spin_unlock_irqrestore(&prz->buffer_lock, flags);
@@ -80,14 +106,14 @@ static void buffer_size_add(struct persistent_ram_zone *prz, size_t a)
 	if (!(prz->flags & PRZ_FLAG_NO_LOCK))
 		raw_spin_lock_irqsave(&prz->buffer_lock, flags);
 
-	old = atomic_read(&prz->buffer->size);
+	old = prz_read_u32(&prz->buffer->size);
 	if (old == prz->buffer_size)
 		goto exit;
 
 	new = old + a;
 	if (new > prz->buffer_size)
 		new = prz->buffer_size;
-	atomic_set(&prz->buffer->size, new);
+	prz_write_u32(&prz->buffer->size, new);
 
 exit:
 	if (!(prz->flags & PRZ_FLAG_NO_LOCK))
@@ -347,6 +373,7 @@ int notrace persistent_ram_write(struct persistent_ram_zone *prz,
 	persistent_ram_update(prz, s, start, c);
 
 	persistent_ram_update_header_ecc(prz);
+	persistent_ram_sync();
 
 	return count;
 }
@@ -377,6 +404,7 @@ int notrace persistent_ram_write_user(struct persistent_ram_zone *prz,
 		ret = persistent_ram_update_user(prz, s, start, c);
 
 	persistent_ram_update_header_ecc(prz);
+	persistent_ram_sync();
 
 	return unlikely(ret) ? ret : count;
 }
@@ -400,9 +428,10 @@ void persistent_ram_free_old(struct persistent_ram_zone *prz)
 
 void persistent_ram_zap(struct persistent_ram_zone *prz)
 {
-	atomic_set(&prz->buffer->start, 0);
-	atomic_set(&prz->buffer->size, 0);
+	prz_write_u32(&prz->buffer->start, 0);
+	prz_write_u32(&prz->buffer->size, 0);
 	persistent_ram_update_header_ecc(prz);
+	persistent_ram_sync();
 }
 
 #define MEM_TYPE_WCOMBINE	0
@@ -543,7 +572,7 @@ static int persistent_ram_post_init(struct persistent_ram_zone *prz, u32 sig,
 
 	sig ^= PERSISTENT_RAM_SIG;
 
-	if (prz->buffer->sig == sig) {
+	if (prz_read_u32(&prz->buffer->sig) == sig) {
 		if (buffer_size(prz) == 0 && buffer_start(prz) == 0) {
 			pr_debug("found existing empty buffer\n");
 			return 0;
@@ -561,8 +590,8 @@ static int persistent_ram_post_init(struct persistent_ram_zone *prz, u32 sig,
 		}
 	} else {
 		pr_debug("no valid data in buffer (sig = 0x%08x)\n",
-			 prz->buffer->sig);
-		prz->buffer->sig = sig;
+			 prz_read_u32(&prz->buffer->sig));
+		prz_write_u32(&prz->buffer->sig, sig);
 		zap = true;
 	}
 
