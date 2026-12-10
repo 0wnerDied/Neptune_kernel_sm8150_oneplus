@@ -493,7 +493,7 @@ MODULE_DEVICE_TABLE(i2c, fsa4480_table);
 
 static const struct of_device_id fsa4480_of_table[] = {
 	{ .compatible = "fcs,fsa4480" },
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, fsa4480_of_table);
 
