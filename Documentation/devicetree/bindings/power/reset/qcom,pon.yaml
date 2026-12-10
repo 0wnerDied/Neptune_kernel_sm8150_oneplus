@@ -28,6 +28,10 @@ properties:
           - const: qcom,pmm8654au-pon
           - const: qcom,pmk8350-pon
 
+  qcom,system-reset:
+    type: boolean
+    description: Mark the Gen2 PON that owns the system PS_HOLD signal.
+
   reg:
     description: |
       Specifies the SPMI base address for the PON (power-on) peripheral.  For
