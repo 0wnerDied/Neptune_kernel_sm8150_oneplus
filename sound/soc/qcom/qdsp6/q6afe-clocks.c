@@ -102,7 +102,7 @@ static const struct q6dsp_clk_desc q6dsp_clk_q6afe __maybe_unused = {
 #ifdef CONFIG_OF
 static const struct of_device_id q6afe_clock_device_id[] = {
 	{ .compatible = "qcom,q6afe-clocks", .data = &q6dsp_clk_q6afe },
-	{},
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, q6afe_clock_device_id);
 #endif

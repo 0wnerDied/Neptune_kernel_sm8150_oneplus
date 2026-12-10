@@ -299,6 +299,8 @@ static const struct snd_soc_dai_ops q6usb_ops = {
 
 static struct snd_soc_dai_driver q6usb_be_dais[] = {
 	{
+		.name = "USB_RX_BE",
+		.id = USB_RX,
 		.playback = {
 			.stream_name = "USB BE RX",
 			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_11025 |
@@ -315,10 +317,10 @@ static struct snd_soc_dai_driver q6usb_be_dais[] = {
 			.rate_max =     192000,
 			.rate_min =	8000,
 		},
-		.id = USB_RX,
-		.name = "USB_RX_BE",
 		.ops = &q6usb_ops,
 	}, {
+		.name = "USB_TX_BE",
+		.id = USB_TX,
 		.capture = {
 			.stream_name = "USB BE TX",
 			.rates = Q6_USB_RATES,
@@ -328,8 +330,6 @@ static struct snd_soc_dai_driver q6usb_be_dais[] = {
 			.rate_max = 384000,
 			.rate_min = 8000,
 		},
-		.id = USB_TX,
-		.name = "USB_TX_BE",
 		.ops = &q6usb_ops,
 	},
 };
@@ -633,7 +633,7 @@ static int q6usb_dai_dev_probe(struct platform_device *pdev)
 
 static const struct of_device_id q6usb_dai_device_id[] = {
 	{ .compatible = "qcom,q6usb" },
-	{},
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, q6usb_dai_device_id);
 

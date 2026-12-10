@@ -234,7 +234,7 @@ static int prm_probe(gpr_device_t *gdev)
 #ifdef CONFIG_OF
 static const struct of_device_id prm_device_id[]  = {
 	{ .compatible = "qcom,q6prm" },
-	{},
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, prm_device_id);
 #endif
