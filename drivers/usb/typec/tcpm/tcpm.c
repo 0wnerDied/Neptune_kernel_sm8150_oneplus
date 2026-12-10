@@ -3796,21 +3796,17 @@ static void tcpm_build_sink_contract(const struct tcpm_port *port,
 	diff_mv = cur_mv > port->req_supply_voltage ?
 		  cur_mv - port->req_supply_voltage :
 		  port->req_supply_voltage - cur_mv;
+	cur_ma = port->current_limit ?: PD_P_SNK_STDBY_MW * 1000 / VSAFE5V;
 
 	if (!port->pps_data.active &&
 	    port->supply_voltage != port->req_supply_voltage) {
 		max_mv = max(cur_mv, port->req_supply_voltage);
-		contract->standby_ma =
-			min(port->req_current_limit,
-			    (u32)(PD_P_SNK_STDBY_MW * 1000 / max_mv));
+		cur_ma = min(cur_ma, PD_P_SNK_STDBY_MW * 1000 / max_mv);
 	} else if (port->pps_data.active && diff_mv > 500) {
-		contract->standby_ma =
-			min(port->req_current_limit,
-			    (u32)(PD_P_SNK_STDBY_MW * 1000 / VSAFE5V));
-	} else {
-		cur_ma = port->current_limit ?: port->req_current_limit;
-		contract->standby_ma = min(cur_ma, port->req_current_limit);
+		cur_ma = min_t(u32, cur_ma, PD_P_SNK_STDBY_MW * 1000 / VSAFE5V);
 	}
+
+	contract->standby_ma = min(cur_ma, port->req_current_limit);
 }
 
 static bool tcpm_prepare_sink_contract(struct tcpm_port *port)

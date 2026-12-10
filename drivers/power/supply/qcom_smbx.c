@@ -2290,12 +2290,12 @@ static int smb5_prepare_pd_contract(void *data,
 	if (ret)
 		goto restore;
 
-	ret = smb5_pd_apply_hc_mode_locked(chip);
+	raw_stdby = max(1U, contract->standby_ma / (SMB5_ICL_STEP_UA / 1000U));
+	ret = smb5_pd_write_icl(chip, raw_stdby);
 	if (ret)
 		goto restore;
 
-	raw_stdby = max(1U, contract->standby_ma / (SMB5_ICL_STEP_UA / 1000U));
-	ret = smb5_pd_write_icl(chip, raw_stdby);
+	ret = smb5_pd_apply_hc_mode_locked(chip);
 	if (ret)
 		goto restore;
 
