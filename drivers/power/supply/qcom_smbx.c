@@ -3779,6 +3779,13 @@ static void smb5_usb_therm_work(struct work_struct *work)
 				   &chip->usb_therm_work, delay);
 }
 
+static void smb5_disable_usb_therm(void *data)
+{
+	struct delayed_work *work = data;
+
+	disable_delayed_work_sync(work);
+}
+
 static ssize_t fastchg_status_show(struct device *dev,
 				   struct device_attribute *attr, char *buf)
 {
@@ -4359,13 +4366,6 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 					     "Failed to attach the USB PD input controller\n");
 	}
 
-	if (chip->is_guacamole) {
-		ret = devm_delayed_work_autocancel(chip->dev, &chip->usb_therm_work,
-						   smb5_usb_therm_work);
-		if (ret)
-			return ret;
-	}
-
 	return smb5_register_boot_provider(chip);
 }
 
@@ -4429,6 +4429,11 @@ static int smb_probe(struct platform_device *pdev)
 	}
 
 	if (chip->match->monitor_input) {
+		if (chip->is_guacamole) {
+			/* IRQs and sysfs can queue work while probing. */
+			INIT_DELAYED_WORK(&chip->usb_therm_work, smb5_usb_therm_work);
+			disable_delayed_work(&chip->usb_therm_work);
+		}
 		rc = smb5_register_usb_supply(chip);
 		if (rc)
 			return rc;
@@ -4437,10 +4442,16 @@ static int smb_probe(struct platform_device *pdev)
 			return rc;
 		scoped_guard(mutex, &chip->dash_icl.lock)
 			smb5_update_charge_limits_locked(chip);
-		if (chip->is_guacamole)
+		if (chip->is_guacamole) {
+			rc = devm_add_action(chip->dev, smb5_disable_usb_therm,
+					     &chip->usb_therm_work);
+			if (rc)
+				return rc;
+			enable_delayed_work(&chip->usb_therm_work);
 			queue_delayed_work(system_power_efficient_wq,
 					   &chip->usb_therm_work,
 					   msecs_to_jiffies(SMB5_USB_THERM_POLL_MS));
+		}
 		return 0;
 	}
 
