@@ -102,7 +102,7 @@ struct smp2p_entry {
 	struct qcom_smp2p *smp2p;
 
 	const char *name;
-	u32 *value;
+	u32 __iomem *value;
 	u32 last_value;
 
 	struct irq_domain *domain;
@@ -252,6 +252,12 @@ static int qcom_smp2p_in_version(struct qcom_smp2p *smp2p)
 	return in->version;
 }
 
+static u32 __iomem *smp2p_entry_value(struct smp2p_smem_item *item, int index)
+{
+	/* SMEM entries are backed by write-combined I/O mappings. */
+	return (__force u32 __iomem *)&item->entries[index].value;
+}
+
 static void qcom_smp2p_start_in(struct qcom_smp2p *smp2p)
 {
 	unsigned int smem_id = smp2p->smem_items[SMP2P_INBOUND];
@@ -276,7 +282,7 @@ static void qcom_smp2p_start_in(struct qcom_smp2p *smp2p)
 		list_for_each_entry(entry, &smp2p->inbound, node) {
 			memcpy(buf, in->entries[i].name, sizeof(buf));
 			if (!strcmp(buf, entry->name)) {
-				entry->value = &in->entries[i].value;
+				entry->value = smp2p_entry_value(in, i);
 				entry->last_value = readl(entry->value);
 				break;
 			}
@@ -302,7 +308,7 @@ static void qcom_smp2p_notify_in(struct qcom_smp2p *smp2p)
 		list_for_each_entry(entry, &smp2p->inbound, node) {
 			memcpy(buf, in->entries[i].name, sizeof(buf));
 			if (!strcmp(buf, entry->name)) {
-				entry->value = &in->entries[i].value;
+				entry->value = smp2p_entry_value(in, i);
 				break;
 			}
 		}
@@ -528,7 +534,7 @@ static int qcom_smp2p_outbound_entry(struct qcom_smp2p *smp2p,
 	memcpy(out->entries[out->valid_entries].name, buf, SMP2P_MAX_ENTRY_NAME);
 
 	/* Make the logical entry reference the physical value */
-	entry->value = &out->entries[out->valid_entries].value;
+	entry->value = smp2p_entry_value(out, out->valid_entries);
 
 	out->valid_entries++;
 
@@ -784,7 +790,7 @@ static void qcom_smp2p_remove(struct platform_device *pdev)
 
 static const struct of_device_id qcom_smp2p_of_match[] = {
 	{ .compatible = "qcom,smp2p" },
-	{}
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, qcom_smp2p_of_match);
 
