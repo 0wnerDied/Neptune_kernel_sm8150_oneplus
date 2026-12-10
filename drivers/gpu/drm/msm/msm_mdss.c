@@ -563,7 +563,7 @@ static const struct of_device_id mdss_dt_match[] = {
 	{ .compatible = "qcom,sm8750-mdss", .data = &data_57k },
 	/* TODO: x1e8: Add reg_bus_bw with real value */
 	{ .compatible = "qcom,x1e80100-mdss", .data = &data_153k6 },
-	{}
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, mdss_dt_match);
 
