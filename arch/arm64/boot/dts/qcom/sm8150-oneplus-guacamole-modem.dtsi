@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 &ipa {
-	firmware-name = "ipa_fws.elf";
+	firmware-name = "ipa_fws.mdt";
 	status = "okay";
 };
 

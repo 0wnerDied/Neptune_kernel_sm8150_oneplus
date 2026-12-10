@@ -17,6 +17,7 @@
 #include <dt-bindings/clock/qcom,gcc-sm8150.h>
 #include <dt-bindings/clock/qcom,gpucc-sm8150.h>
 #include <dt-bindings/clock/qcom,videocc-sm8150.h>
+#include <dt-bindings/interconnect/qcom,icc.h>
 #include <dt-bindings/interconnect/qcom,osm-l3.h>
 #include <dt-bindings/interconnect/qcom,sm8150.h>
 #include <dt-bindings/clock/qcom,sm8150-camcc.h>
@@ -611,6 +612,7 @@
 	firmware {
 		scm: scm {
 			compatible = "qcom,scm-sm8150", "qcom,scm";
+			qcom,dload-mode = <&tcsr 0x13000>;
 			#reset-cells = <1>;
 		};
 	};
@@ -1847,7 +1849,7 @@
 			interrupts = <GIC_SPI 582 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
-		dma@10a2000 {
+		dcc: dma@10a2000 {
 			compatible = "qcom,sm8150-dcc", "qcom,dcc";
 			reg = <0x0 0x010a2000 0x0 0x1000>,
 			      <0x0 0x010ad000 0x0 0x3000>;
@@ -2102,6 +2104,14 @@
 
 			iommus = <&apps_smmu 0x300 0>;
 
+			power-domains = <&gcc UFS_PHY_GDSC>;
+
+			interconnects = <&aggre1_noc MASTER_UFS_MEM QCOM_ICC_TAG_ALWAYS
+					 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
+					<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+					 &config_noc SLAVE_UFS_MEM_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
+			interconnect-names = "ufs-ddr", "cpu-ufs";
+
 			clock-names =
 				"core_clk",
 				"bus_aggr_clk",
@@ -2229,6 +2239,11 @@
 		tcsr_regs_1: syscon@1f60000 {
 			compatible = "qcom,sm8150-tcsr", "syscon";
 			reg = <0x0 0x01f60000 0x0 0x20000>;
+		};
+
+		tcsr: syscon@1fc0000 {
+			compatible = "qcom,sm8150-tcsr", "syscon";
+			reg = <0 0x01fc0000 0 0x30000>;
 		};
 
 		remoteproc_slpi: remoteproc@2400000 {
@@ -2897,6 +2912,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -2913,6 +2929,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -2941,6 +2958,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -2969,6 +2987,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -2997,6 +3016,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3039,6 +3059,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				#address-cells = <1>;
@@ -3074,6 +3095,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3100,6 +3122,7 @@
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			arm,scatter-gather;
+			status = "disabled";
 
 			in-ports {
 				port {
@@ -3116,6 +3139,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				#address-cells = <1>;
@@ -3145,6 +3169,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3173,6 +3198,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3198,6 +3224,7 @@
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			qcom,replicator-loses-context;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3226,6 +3253,7 @@
 			clock-names = "apb_pclk";
 			arm,coresight-loses-context-with-cpu;
 			qcom,skip-power-up;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3246,6 +3274,7 @@
 			clock-names = "apb_pclk";
 			arm,coresight-loses-context-with-cpu;
 			qcom,skip-power-up;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3266,6 +3295,7 @@
 			clock-names = "apb_pclk";
 			arm,coresight-loses-context-with-cpu;
 			qcom,skip-power-up;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3286,6 +3316,7 @@
 			clock-names = "apb_pclk";
 			arm,coresight-loses-context-with-cpu;
 			qcom,skip-power-up;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3306,6 +3337,7 @@
 			clock-names = "apb_pclk";
 			arm,coresight-loses-context-with-cpu;
 			qcom,skip-power-up;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3326,6 +3358,7 @@
 			clock-names = "apb_pclk";
 			arm,coresight-loses-context-with-cpu;
 			qcom,skip-power-up;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3346,6 +3379,7 @@
 			clock-names = "apb_pclk";
 			arm,coresight-loses-context-with-cpu;
 			qcom,skip-power-up;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3366,6 +3400,7 @@
 			clock-names = "apb_pclk";
 			arm,coresight-loses-context-with-cpu;
 			qcom,skip-power-up;
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3382,6 +3417,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -3459,6 +3495,7 @@
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
+			status = "disabled";
 
 			out-ports {
 				port {
@@ -4765,7 +4802,7 @@
 			compatible = "qcom,sm8150-tsens", "qcom,tsens-v2";
 			reg = <0 0x0c265000 0 0x1ff>, /* TM */
 			      <0 0x0c223000 0 0x1ff>; /* SROT */
-			#qcom,sensors = <8>;
+			#qcom,sensors = <12>;
 			interrupts = <GIC_SPI 507 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 509 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-names = "uplow", "critical";
@@ -5056,7 +5093,7 @@
 			#mbox-cells = <1>;
 		};
 
-		watchdog@17c10000 {
+		watchdog: watchdog@17c10000 {
 			compatible = "qcom,apss-wdt-sm8150", "qcom,kpss-wdt";
 			reg = <0 0x17c10000 0 0x1000>;
 			clocks = <&sleep_clk>;
@@ -5880,7 +5917,7 @@
 					type = "hot";
 				};
 
-				trip-point2 {
+				gpu_top_crit: trip-point2 {
 					temperature = <110000>;
 					hysteresis = <1000>;
 					type = "critical";
@@ -6067,7 +6104,7 @@
 					type = "hot";
 				};
 
-				trip-point2 {
+				gpu_bottom_crit: trip-point2 {
 					temperature = <110000>;
 					hysteresis = <1000>;
 					type = "critical";

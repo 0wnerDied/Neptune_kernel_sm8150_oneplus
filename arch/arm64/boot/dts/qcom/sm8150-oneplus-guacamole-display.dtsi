@@ -14,6 +14,7 @@
 		regulator-name = "panel-avdd-1p8";
 		regulator-min-microvolt = <1800000>;
 		regulator-max-microvolt = <1800000>;
+		regulator-boot-on;
 		gpio = <&tlmm 130 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 
@@ -32,6 +33,7 @@
 };
 
 &mdss {
+	memory-region = <&cont_splash_mem>;
 	status = "okay";
 
 	dpu_protected: display-protected {

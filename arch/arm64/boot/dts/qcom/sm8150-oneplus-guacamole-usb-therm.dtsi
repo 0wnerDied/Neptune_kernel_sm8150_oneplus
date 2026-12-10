@@ -13,7 +13,7 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&usb_connector_therm_pins>;
 
-		/* Stock 30 kOhm curve, in millicelsius and microvolts. */
+		/* Guacamole 30 kOhm curve (con_volt_30k), in millicelsius and microvolts. */
 		temperature-lookup-table = <
 			(-40000) 1774000	(-39000) 1773000	(-38000) 1771000
 			(-37000) 1769000	(-36000) 1767000	(-35000) 1764000
@@ -76,8 +76,8 @@
 
 	thermal-zones {
 		usb-conn-thermal {
-			polling-delay-passive = <0>;
-			polling-delay = <0>;
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
 			thermal-sensors = <&usb_connector_therm>;
 
 			trips {
@@ -111,7 +111,6 @@
 	usb_connector_therm_pins: usb-connector-therm-state {
 		pins = "gpio1";
 		function = "normal";
-		bias-pull-up;
 		bias-high-impedance;
 	};
 };
