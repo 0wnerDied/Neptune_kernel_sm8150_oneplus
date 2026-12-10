@@ -5,7 +5,10 @@
 
 #include <linux/clk-provider.h>
 #include <linux/module.h>
+#include <linux/of.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/platform_device.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 
@@ -148,7 +151,7 @@ static const struct parent_map disp_cc_parent_map_3[] = {
 };
 
 static const struct clk_parent_data disp_cc_parent_data_3[] = {
-	{ .fw_name = "bi_tcxo" },
+	{ .hw = NULL, .fw_name = "bi_tcxo" },
 	{ .hw = &disp_cc_pll1.clkr.hw },
 };
 
@@ -171,7 +174,7 @@ static const struct parent_map disp_cc_parent_map_5[] = {
 };
 
 static const struct clk_parent_data disp_cc_parent_data_5[] = {
-	{ .fw_name = "bi_tcxo" },
+	{ .hw = NULL, .fw_name = "bi_tcxo" },
 	{ .hw = &disp_cc_pll0.clkr.hw },
 	{ .hw = &disp_cc_pll1.clkr.hw },
 };
@@ -195,7 +198,7 @@ static const struct parent_map disp_cc_parent_map_7[] = {
 };
 
 static const struct clk_parent_data disp_cc_parent_data_7[] = {
-	{ .fw_name = "bi_tcxo" },
+	{ .hw = NULL, .fw_name = "bi_tcxo" },
 	{ .hw = &disp_cc_pll1.clkr.hw },
 	/* { .hw = &disp_cc_pll1_out_even.clkr.hw }, */
 };
@@ -236,7 +239,7 @@ static struct clk_rcg2 disp_cc_mdss_byte0_clk_src = {
 		.name = "disp_cc_mdss_byte0_clk_src",
 		.parent_data = disp_cc_parent_data_2,
 		.num_parents = ARRAY_SIZE(disp_cc_parent_data_2),
-		.flags = CLK_SET_RATE_PARENT,
+		.flags = CLK_SET_RATE_PARENT | CLK_OPS_PARENT_ENABLE,
 		.ops = &clk_byte2_ops,
 	},
 };
@@ -250,7 +253,7 @@ static struct clk_rcg2 disp_cc_mdss_byte1_clk_src = {
 		.name = "disp_cc_mdss_byte1_clk_src",
 		.parent_data = disp_cc_parent_data_2,
 		.num_parents = ARRAY_SIZE(disp_cc_parent_data_2),
-		.flags = CLK_SET_RATE_PARENT,
+		.flags = CLK_SET_RATE_PARENT | CLK_OPS_PARENT_ENABLE,
 		.ops = &clk_byte2_ops,
 	},
 };
@@ -553,19 +556,34 @@ static const struct freq_tbl ftbl_disp_cc_mdss_mdp_clk_src[] = {
 	{ }
 };
 
+static const struct freq_tbl ftbl_disp_cc_sm8150_mdss_mdp_clk_src[] = {
+	F(19200000, P_BI_TCXO, 1, 0, 0),
+	F(85714286, P_DISP_CC_PLL1_OUT_MAIN, 7, 0, 0),
+	F(100000000, P_DISP_CC_PLL1_OUT_MAIN, 6, 0, 0),
+	F(150000000, P_DISP_CC_PLL1_OUT_MAIN, 4, 0, 0),
+	F(171428571, P_DISP_CC_PLL1_OUT_MAIN, 3.5, 0, 0),
+	F(200000000, P_DISP_CC_PLL1_OUT_MAIN, 3, 0, 0),
+	F(300000000, P_DISP_CC_PLL1_OUT_MAIN, 2, 0, 0),
+	F(345000000, P_DISP_CC_PLL0_OUT_MAIN, 4, 0, 0),
+	F(460000000, P_DISP_CC_PLL0_OUT_MAIN, 3, 0, 0),
+	{ }
+};
+
+static struct clk_init_data disp_cc_mdss_mdp_clk_src_init = {
+	.name = "disp_cc_mdss_mdp_clk_src",
+	.parent_data = disp_cc_parent_data_5,
+	.num_parents = ARRAY_SIZE(disp_cc_parent_data_5),
+	.flags = CLK_SET_RATE_PARENT,
+	.ops = &clk_rcg2_shared_ops,
+};
+
 static struct clk_rcg2 disp_cc_mdss_mdp_clk_src = {
 	.cmd_rcgr = 0x20c8,
 	.mnd_width = 0,
 	.hid_width = 5,
 	.parent_map = disp_cc_parent_map_5,
 	.freq_tbl = ftbl_disp_cc_mdss_mdp_clk_src,
-	.clkr.hw.init = &(const struct clk_init_data) {
-		.name = "disp_cc_mdss_mdp_clk_src",
-		.parent_data = disp_cc_parent_data_5,
-		.num_parents = ARRAY_SIZE(disp_cc_parent_data_5),
-		.flags = CLK_SET_RATE_PARENT,
-		.ops = &clk_rcg2_shared_ops,
-	},
+	.clkr.hw.init = &disp_cc_mdss_mdp_clk_src_init,
 };
 
 static struct clk_rcg2 disp_cc_mdss_pclk0_clk_src = {
@@ -594,6 +612,15 @@ static struct clk_rcg2 disp_cc_mdss_pclk1_clk_src = {
 		.flags = CLK_SET_RATE_PARENT | CLK_OPS_PARENT_ENABLE,
 		.ops = &clk_pixel_ops,
 	},
+};
+
+static const struct freq_tbl ftbl_disp_cc_sm8150_mdss_rot_clk_src[] = {
+	F(19200000, P_BI_TCXO, 1, 0, 0),
+	F(171428571, P_DISP_CC_PLL1_OUT_MAIN, 3.5, 0, 0),
+	F(300000000, P_DISP_CC_PLL1_OUT_MAIN, 2, 0, 0),
+	F(345000000, P_DISP_CC_PLL0_OUT_MAIN, 4, 0, 0),
+	F(460000000, P_DISP_CC_PLL0_OUT_MAIN, 3, 0, 0),
+	{ }
 };
 
 static const struct freq_tbl ftbl_disp_cc_mdss_rot_clk_src[] = {
@@ -1124,32 +1151,32 @@ static struct clk_branch disp_cc_mdss_rscc_vsync_clk = {
 	},
 };
 
+static struct clk_init_data disp_cc_mdss_vsync_clk_init = {
+	.name = "disp_cc_mdss_vsync_clk",
+	.parent_hws = (const struct clk_hw *[]) {
+		&disp_cc_mdss_vsync_clk_src.clkr.hw,
+	},
+	.num_parents = 1,
+	.flags = CLK_SET_RATE_PARENT,
+	.ops = &clk_branch2_ops,
+};
+
 static struct clk_branch disp_cc_mdss_vsync_clk = {
 	.halt_reg = 0x2024,
 	.halt_check = BRANCH_HALT,
 	.clkr = {
 		.enable_reg = 0x2024,
 		.enable_mask = BIT(0),
-		.hw.init = &(const struct clk_init_data) {
-			.name = "disp_cc_mdss_vsync_clk",
-			.parent_hws = (const struct clk_hw*[]){
-				&disp_cc_mdss_vsync_clk_src.clkr.hw,
-			},
-			.num_parents = 1,
-			.flags = CLK_SET_RATE_PARENT,
-			.ops = &clk_branch2_ops,
-		},
+		.hw.init = &disp_cc_mdss_vsync_clk_init,
 	},
 };
 
 static struct gdsc mdss_gdsc = {
+	.pd.name = "mdss_gdsc",
 	.gdscr = 0x3000,
 	.en_rest_wait_val = 0x2,
 	.en_few_wait_val = 0x2,
 	.clk_dis_wait_val = 0xf,
-	.pd = {
-		.name = "mdss_gdsc",
-	},
 	.pwrsts = PWRSTS_OFF_ON,
 	.flags = HW_CTRL | RETAIN_FF_ENABLE,
 };
@@ -1247,7 +1274,7 @@ static const struct of_device_id disp_cc_sm8250_match_table[] = {
 	{ .compatible = "qcom,sm8150-dispcc" },
 	{ .compatible = "qcom,sm8250-dispcc" },
 	{ .compatible = "qcom,sm8350-dispcc" },
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, disp_cc_sm8250_match_table);
 
@@ -1293,6 +1320,25 @@ static int disp_cc_sm8250_probe(struct platform_device *pdev)
 		disp_cc_sm8250_clocks[DISP_CC_MDSS_DP_LINK1_DIV_CLK_SRC] = NULL;
 		disp_cc_sm8250_clocks[DISP_CC_MDSS_DP_LINK_DIV_CLK_SRC] = NULL;
 		disp_cc_sm8250_clocks[DISP_CC_MDSS_EDP_LINK_DIV_CLK_SRC] = NULL;
+		disp_cc_mdss_mdp_clk_src.freq_tbl =
+			ftbl_disp_cc_sm8150_mdss_mdp_clk_src;
+
+		if (oneplus_sm8150_machine()) {
+			disp_cc_mdss_rot_clk_src.freq_tbl =
+				ftbl_disp_cc_sm8150_mdss_rot_clk_src;
+
+			ret = regmap_test_bits(regmap, disp_cc_mdss_mdp_clk.clkr.enable_reg,
+					       disp_cc_mdss_mdp_clk.clkr.enable_mask);
+			if (ret < 0)
+				goto put_runtime;
+
+			/* Keep ABL's MDP rate and TE clock until DPU takes over. */
+			disp_cc_mdss_mdp_clk_src_init.ops = ret ?
+				&clk_rcg2_shared_no_init_park_ops : &clk_rcg2_shared_ops;
+			disp_cc_mdss_vsync_clk_init.flags = CLK_SET_RATE_PARENT;
+			if (ret)
+				disp_cc_mdss_vsync_clk_init.flags |= CLK_IGNORE_UNUSED;
+		}
 	} else if (of_device_is_compatible(pdev->dev.of_node, "qcom,sm8350-dispcc")) {
 		static struct clk_rcg2 * const rcgs[] = {
 			&disp_cc_mdss_byte0_clk_src,
@@ -1375,9 +1421,15 @@ static int disp_cc_sm8250_probe(struct platform_device *pdev)
 
 	ret = qcom_cc_really_probe(&pdev->dev, &disp_cc_sm8250_desc, regmap);
 
+put_runtime:
 	pm_runtime_put(&pdev->dev);
 
 	return ret;
+}
+
+static void disp_cc_sm8250_sync_state(struct device *dev)
+{
+	of_genpd_sync_state(dev->of_node);
 }
 
 static struct platform_driver disp_cc_sm8250_driver = {
@@ -1385,6 +1437,7 @@ static struct platform_driver disp_cc_sm8250_driver = {
 	.driver = {
 		.name = "disp_cc-sm8250",
 		.of_match_table = disp_cc_sm8250_match_table,
+		.sync_state = disp_cc_sm8250_sync_state,
 	},
 };
 
