@@ -39,6 +39,14 @@
 		usb0 = &usb_1_dwc3;
 	};
 
+	aboard {
+		compatible = "oneplus,guacamole-aboard";
+		aboard-gpios = <&pm8150_gpios 1 GPIO_ACTIVE_HIGH>,
+			       <&pm8150b_gpios 2 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&aboard_id0 &aboard_id1>;
+	};
+
 	audio_dma: audio-dma {
 		compatible = "qcom,sm8150-adsp-dma";
 		iommus = <&apps_smmu 0x1b21 0>;
@@ -1201,6 +1209,14 @@
 };
 
 &pm8150_gpios {
+	aboard_id0: aboard-id0-state {
+		pins = "gpio1";
+		function = "normal";
+		power-source = <0>;
+		bias-disable;
+		input-enable;
+	};
+
 	usb_vbus_cutoff: usb-vbus-cutoff-state {
 		pins = "gpio9";
 		function = "normal";
@@ -1286,6 +1302,14 @@
 };
 
 &pm8150b_gpios {
+	aboard_id1: aboard-id1-state {
+		pins = "gpio2";
+		function = "normal";
+		power-source = <0>;
+		bias-disable;
+		input-enable;
+	};
+
 	laser_irq: laser-irq-state {
 		pins = "gpio10";
 		function = "normal";

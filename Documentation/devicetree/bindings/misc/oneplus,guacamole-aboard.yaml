@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/misc/oneplus,guacamole-aboard.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: OnePlus 7 Pro auxiliary board identification
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  Two PMIC GPIO straps encode the ABoard version as a two-bit identifier.
+
+properties:
+  compatible:
+    const: oneplus,guacamole-aboard
+
+  aboard-gpios:
+    items:
+      - description: Most significant version bit on the PM8150 GPIO controller.
+      - description: Least significant version bit on the PM8150B GPIO controller.
+
+  pinctrl-names:
+    const: default
+
+  pinctrl-0: true
+
+required:
+  - compatible
+  - aboard-gpios
+  - pinctrl-names
+  - pinctrl-0
+
+additionalProperties: false
