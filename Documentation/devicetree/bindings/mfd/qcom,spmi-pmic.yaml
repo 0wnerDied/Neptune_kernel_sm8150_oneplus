@@ -120,6 +120,10 @@ properties:
   '#size-cells':
     const: 0
 
+  bcl-soc:
+    type: object
+    $ref: /schemas/thermal/qcom,msm-bcl-soc.yaml#
+
   labibb:
     type: object
     $ref: /schemas/regulator/qcom-labibb-regulator.yaml#
@@ -154,6 +158,10 @@ patternProperties:
     oneOf:
       - $ref: /schemas/power/supply/qcom,pm8916-bms-vm.yaml#
 
+  "^battery-current-limit@[0-9a-f]+$":
+    type: object
+    $ref: /schemas/thermal/qcom,bcl-v5.yaml#
+
   "^charger@[0-9a-f]+$":
     type: object
     oneOf:
@@ -168,7 +176,9 @@ patternProperties:
 
   "^haptics@[0-9a-f]+$":
     type: object
-    $ref: /schemas/input/qcom,spmi-haptics.yaml#
+    oneOf:
+      - $ref: /schemas/input/qcom,spmi-haptics.yaml#
+      - $ref: /schemas/input/qcom,pm8150b-haptics.yaml#
 
   "^led-controller@[0-9a-f]+$":
     type: object
