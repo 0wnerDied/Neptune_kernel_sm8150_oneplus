@@ -617,6 +617,7 @@ enum smb5_charge_guard_state {
  * @charge_guard_state: Charger enable ownership serialized by the Dash ICL lock
  * @usb_conn_tz:	USB connector thermal zone for active protection
  * @usb_therm_work:	Periodic USB connector overtemp monitor
+ * @usb_conn_lock:	Serializes the OTG setting and thermal source restriction
  * @skin_temp_dir:	Procfs directory for skin temperature thresholds
  * @fastchg_thd:	Fast-charge skin temperature threshold
  * @fastchg_lcdoff_thd:	LCD-off fast-charge skin temperature threshold
@@ -666,6 +667,7 @@ struct smb_chip {
 	enum smb5_charge_guard_state charge_guard_state;
 	struct thermal_zone_device *usb_conn_tz;
 	struct delayed_work usb_therm_work;
+	struct mutex usb_conn_lock; /* Serializes the connector policy. */
 	struct proc_dir_entry *skin_temp_dir;
 	int fastchg_thd;
 	int fastchg_lcdoff_thd;
@@ -3689,6 +3691,13 @@ static int smb5_read_usb_conn_temp_mc(struct smb_chip *chip, int *temp_mc)
 	return thermal_zone_get_temp(tz, temp_mc);
 }
 
+static int smb5_sync_usb_source(struct smb_chip *chip)
+{
+	lockdep_assert_held(&chip->usb_conn_lock);
+	return tcpm_set_vbus_source_blocked(chip->pd_supply,
+					   !chip->otg_switch || chip->usb_therm_hot);
+}
+
 static void smb5_usb_therm_work(struct work_struct *work)
 {
 	struct smb_chip *chip = container_of(to_delayed_work(work),
@@ -3699,6 +3708,7 @@ static void smb5_usb_therm_work(struct work_struct *work)
 	bool otg_active, keep_polling = false;
 	bool changed = false;
 
+	guard(mutex)(&chip->usb_conn_lock);
 	if (smb5_get_usb_present(chip, &present))
 		present = 1;
 	otg_active = !regmap_read(chip->regmap, chip->base + SMB5_DCDC_CMD_OTG,
@@ -3727,9 +3737,6 @@ static void smb5_usb_therm_work(struct work_struct *work)
 					changed = true;
 				}
 				conn_fcc_ua = 0;
-				regmap_update_bits(chip->regmap,
-						   chip->base + SMB5_DCDC_CMD_OTG,
-						   SMB5_OTG_EN_BIT, 0);
 				smb5_sync_input_suspend_locked(chip);
 				smb5_sync_charge_enable_locked(chip);
 			} else if (chip->usb_therm_hot &&
@@ -3778,8 +3785,18 @@ static void smb5_usb_therm_work(struct work_struct *work)
 				delay = round_jiffies_relative(10 * HZ);
 		}
 	} else {
-		keep_polling = present || otg_active;
-		delay = round_jiffies_relative(10 * HZ);
+		keep_polling = present || otg_active || chip->usb_therm_hot ||
+			       chip->usb_conn_fcc_ua != UINT_MAX;
+		delay = chip->usb_therm_hot ?
+			msecs_to_jiffies(SMB5_USB_THERM_HOT_POLL_MS) :
+			round_jiffies_relative(10 * HZ);
+	}
+
+	if (changed || (otg_active && (!chip->otg_switch || chip->usb_therm_hot))) {
+		ret = smb5_sync_usb_source(chip);
+		if (ret)
+			dev_warn_ratelimited(chip->dev, "USB source policy failed: %d\n",
+					     ret);
 	}
 
 	if (changed) {
@@ -4040,25 +4057,18 @@ static ssize_t otg_switch_store(struct device *dev,
 {
 	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
 	bool enable;
-	int ret = 0;
+	int ret;
 
 	ret = kstrtobool(buf, &enable);
 	if (ret)
 		return ret;
 
-	scoped_guard(mutex, &chip->dash_icl.lock) {
+	guard(mutex)(&chip->usb_conn_lock);
+	scoped_guard(mutex, &chip->dash_icl.lock)
 		chip->otg_switch = enable;
-		if (!enable || chip->usb_therm_hot)
-			ret = regmap_update_bits(chip->regmap,
-						 chip->base + SMB5_DCDC_CMD_OTG,
-						 SMB5_OTG_EN_BIT, 0);
-	}
-	if (ret)
-		return ret;
-	if (enable)
-		smb5_kick_usb_therm_work(chip);
-
-	return count;
+	ret = smb5_sync_usb_source(chip);
+	smb5_kick_usb_therm_work(chip);
+	return ret ?: count;
 }
 static DEVICE_ATTR_RW(otg_switch);
 
@@ -4389,6 +4399,7 @@ static int smb_probe(struct platform_device *pdev)
 	if (!chip->match)
 		return -ENODEV;
 	mutex_init(&chip->dash_icl.lock);
+	mutex_init(&chip->usb_conn_lock);
 	chip->charging_enabled = true;
 	chip->mmi_charging_enable = true;
 	chip->otg_switch = true;
