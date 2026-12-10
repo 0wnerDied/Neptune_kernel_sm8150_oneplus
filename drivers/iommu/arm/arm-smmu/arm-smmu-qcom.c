@@ -609,14 +609,19 @@ static int qcom_sdm845_smmu500_reset(struct arm_smmu_device *smmu)
 	return ret;
 }
 
-static int qcom_adreno_smmu_icc_init(struct arm_smmu_device *smmu)
+static int qcom_smmu_icc_init(struct arm_smmu_device *smmu)
 {
-	struct qcom_smmu *qsmmu = container_of(smmu, struct qcom_smmu, smmu);
+	struct qcom_smmu *qsmmu = to_qcom_smmu(smmu);
 	int err;
 
 	qsmmu->icc_path = devm_of_icc_get(smmu->dev, NULL);
-	if (!IS_ERR(qsmmu->icc_path))
+	if (!IS_ERR(qsmmu->icc_path)) {
+		/* The apps SMMU stays active without runtime PM. */
+		if (smmu->impl != qsmmu->data->adreno_impl)
+			return icc_set_bw(qsmmu->icc_path, 0, MBps_to_icc(1));
+
 		return 0;
+	}
 
 	err = PTR_ERR(qsmmu->icc_path);
 
@@ -735,7 +740,10 @@ static struct arm_smmu_device *qcom_smmu_create(struct arm_smmu_device *smmu,
 	qsmmu->smmu.impl = impl;
 	qsmmu->data = data;
 
-	if (data->icc_init && impl == data->adreno_impl) {
+	if (data->icc_init &&
+	    (impl == data->adreno_impl ||
+	     (of_device_is_compatible(np, "qcom,sm8150-smmu-500") &&
+	      of_property_present(np, "interconnects")))) {
 		ret = data->icc_init(&qsmmu->smmu);
 		if (ret)
 			return ERR_PTR(ret);
@@ -783,7 +791,7 @@ static const struct qcom_smmu_match_data qcom_smmu_500_impl0_data = {
 	.adreno_impl = &qcom_adreno_smmu_500_impl,
 	.cfg = &qcom_smmu_impl0_cfg,
 	.client_match = qcom_smmu_actlr_client_of_match,
-	.icc_init = qcom_adreno_smmu_icc_init,
+	.icc_init = qcom_smmu_icc_init,
 };
 
 /*

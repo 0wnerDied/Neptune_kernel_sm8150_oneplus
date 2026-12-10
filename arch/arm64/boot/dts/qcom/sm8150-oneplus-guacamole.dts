@@ -58,6 +58,11 @@
 			reg = <0 0x9c000000 0 0x02400000>;
 			no-map;
 		};
+};
+
+&apps_smmu {
+	interconnects = <&system_noc MASTER_GEM_NOC_SNOC QCOM_ICC_TAG_ACTIVE_ONLY
+			 &config_noc SLAVE_IMEM_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
 	};
 };
 
