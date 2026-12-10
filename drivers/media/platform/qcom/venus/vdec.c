@@ -2123,7 +2123,7 @@ static const struct dev_pm_ops vdec_pm_ops = {
 
 static const struct of_device_id vdec_dt_match[] = {
 	{ .compatible = "venus-decoder" },
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, vdec_dt_match);
 

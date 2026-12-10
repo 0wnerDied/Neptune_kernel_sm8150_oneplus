@@ -1419,7 +1419,7 @@ static const struct of_device_id venus_dt_match[] = {
 	{ .compatible = "qcom,sc7280-venus", .data = &sc7280_res, },
 	{ .compatible = "qcom,sm8250-venus", .data = &sm8250_res, },
 #endif
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, venus_dt_match);
 
@@ -1450,7 +1450,7 @@ static int venus_protected_context_probe(struct platform_device *pdev)
 
 static const struct of_device_id venus_protected_context_match[] = {
 	{ .compatible = "qcom,sm8150-venus-secure-context" },
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, venus_protected_context_match);
 

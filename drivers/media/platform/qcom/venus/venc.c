@@ -1812,7 +1812,7 @@ static const struct dev_pm_ops venc_pm_ops = {
 
 static const struct of_device_id venc_dt_match[] = {
 	{ .compatible = "venus-encoder" },
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, venc_dt_match);
 
