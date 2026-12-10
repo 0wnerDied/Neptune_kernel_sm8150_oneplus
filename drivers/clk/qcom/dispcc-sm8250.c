@@ -149,7 +149,7 @@ static const struct parent_map disp_cc_parent_map_3[] = {
 };
 
 static const struct clk_parent_data disp_cc_parent_data_3[] = {
-	{ .fw_name = "bi_tcxo" },
+	{ .hw = NULL, .fw_name = "bi_tcxo" },
 	{ .hw = &disp_cc_pll1.clkr.hw },
 };
 
@@ -172,7 +172,7 @@ static const struct parent_map disp_cc_parent_map_5[] = {
 };
 
 static const struct clk_parent_data disp_cc_parent_data_5[] = {
-	{ .fw_name = "bi_tcxo" },
+	{ .hw = NULL, .fw_name = "bi_tcxo" },
 	{ .hw = &disp_cc_pll0.clkr.hw },
 	{ .hw = &disp_cc_pll1.clkr.hw },
 };
@@ -196,7 +196,7 @@ static const struct parent_map disp_cc_parent_map_7[] = {
 };
 
 static const struct clk_parent_data disp_cc_parent_data_7[] = {
-	{ .fw_name = "bi_tcxo" },
+	{ .hw = NULL, .fw_name = "bi_tcxo" },
 	{ .hw = &disp_cc_pll1.clkr.hw },
 	/* { .hw = &disp_cc_pll1_out_even.clkr.hw }, */
 };
@@ -1157,13 +1157,11 @@ static struct clk_branch disp_cc_mdss_vsync_clk = {
 };
 
 static struct gdsc mdss_gdsc = {
+	.pd.name = "mdss_gdsc",
 	.gdscr = 0x3000,
 	.en_rest_wait_val = 0x2,
 	.en_few_wait_val = 0x2,
 	.clk_dis_wait_val = 0xf,
-	.pd = {
-		.name = "mdss_gdsc",
-	},
 	.pwrsts = PWRSTS_OFF_ON,
 	.flags = HW_CTRL | RETAIN_FF_ENABLE,
 };
@@ -1261,7 +1259,7 @@ static const struct of_device_id disp_cc_sm8250_match_table[] = {
 	{ .compatible = "qcom,sm8150-dispcc" },
 	{ .compatible = "qcom,sm8250-dispcc" },
 	{ .compatible = "qcom,sm8350-dispcc" },
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, disp_cc_sm8250_match_table);
 
