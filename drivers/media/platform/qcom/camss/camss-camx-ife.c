@@ -31,6 +31,12 @@ struct camx_ife_capture {
 	struct camx_ife_frame *frame;
 };
 
+enum camx_ife_rdi_state {
+	CAMX_RDI_ARMED,
+	CAMX_RDI_BUBBLED,
+	CAMX_RDI_QUIESCE,
+};
+
 struct camx_ife_frame {
 	struct camx_ife_capture captures[VFE_LINE_NUM_MAX];
 	struct camx_ife_capture peer_capture;
@@ -51,8 +57,15 @@ struct camx_ife_frame {
 	unsigned int num_fences;
 	u64 request_id;
 	atomic_t remaining;
-	bool canceled;
+	int error;
 	bool saw_sof;
+	bool bubble;
+	s32 link;
+	enum camx_ife_rdi_state rdi_state;
+	struct camx_ife_sof rdi_sof;
+	u32 rdi_updated;
+	u32 rdi_done;
+	u8 rdi_sofs;
 };
 
 struct camx_ife_acquire {
@@ -135,6 +148,8 @@ void camss_camx_ife_discard_request(struct camx_ife_frame *frame)
 	camx_ife_frame_put(frame);
 }
 
+static void camx_ife_recover_rdi(struct camss_camx_ife *ife);
+
 static void camx_ife_rearm(struct work_struct *work)
 {
 	struct camss_camx_ife *ife = container_of(work, struct camss_camx_ife, rearm);
@@ -142,6 +157,10 @@ static void camx_ife_rearm(struct work_struct *work)
 
 	guard(mutex)(&camx->lock);
 	if (camx->online && ife->state == CAMX_IFE_STREAMING) {
+		if (READ_ONCE(ife->rdi_recovering))
+			camx_ife_recover_rdi(ife);
+		if (ife->state != CAMX_IFE_STREAMING)
+			return;
 		if (ife->peer) {
 			struct vfe_device *vfe = &ife->camss->vfe[ife->hw_index];
 
@@ -156,13 +175,13 @@ static void camx_ife_finish_frame(struct work_struct *work)
 {
 	struct camx_ife_frame *frame = container_of(work, struct camx_ife_frame, finish);
 	struct camss_camx_ife *ife = frame->ife;
-	int error = READ_ONCE(frame->canceled) ? -ECANCELED : 0;
+	int error = READ_ONCE(frame->error);
 
 	camx_ife_sync_frame(frame, false);
 	camx_ife_signal_frame(frame, error);
 	camx_ife_frame_put(frame);
 	atomic_dec(&ife->queued_frames);
-	if (!error)
+	if (!error || !(ife->paths & BIT(VFE_LINE_PIX)))
 		schedule_work(&ife->rearm);
 }
 
@@ -171,9 +190,77 @@ static void camx_ife_done(struct camss_buffer *buf, enum vb2_buffer_state result
 	struct camx_ife_frame *frame = container_of(buf, struct camx_ife_capture, buffer)->frame;
 
 	if (result != VB2_BUF_STATE_DONE)
-		WRITE_ONCE(frame->canceled, true);
+		cmpxchg(&frame->error, 0, -ECANCELED);
 	if (atomic_dec_and_test(&frame->remaining))
 		queue_work(frame->ife->complete_wq, &frame->finish);
+}
+
+static void camx_ife_queue_sof(struct camss_camx_ife *ife, const struct camx_ife_sof *sof)
+{
+	if (kfifo_put(&ife->sof, *sof))
+		schedule_work(&ife->report_sof);
+}
+
+static void camx_ife_rdi_timestamp(struct camss_camx_ife *ife, struct camx_ife_frame *frame,
+				   u64 request_id)
+{
+	struct camx_ife_sof *sof = &frame->rdi_sof;
+
+	if (!sof->qtimer_ns)
+		return;
+	sof->request_id = request_id;
+	sof->event = CAMX_SOF_TIMESTAMP;
+	camx_ife_queue_sof(ife, sof);
+	frame->saw_sof = request_id != 0;
+	sof->qtimer_ns = 0;
+}
+
+/*
+ * The retirement IRQ has no buffer ID. Serialize RDI requests and join the
+ * register update and write completion of every path in the active attempt.
+ */
+u32 camss_camx_ife_rdi_irq(struct vfe_device *vfe, u32 sof, u32 updated, u32 done)
+{
+	struct camss_camx_ife *ife = vfe->camx_rdi;
+	struct camx_ife_frame *frame = ife->rdi_frame;
+	struct vfe_line *line = container_of(ife->video, struct vfe_line, video_out);
+	unsigned long completed;
+	unsigned int i;
+	u32 other = done & ~ife->paths;
+
+	lockdep_assert_held(&vfe->output_lock);
+	if (!frame || frame->rdi_state == CAMX_RDI_QUIESCE)
+		return other;
+
+	completed = (done & frame->paths) & ~frame->rdi_done;
+	for_each_set_bit(i, &completed, VFE_LINE_PIX)
+		vfe->res->hw_ops->vfe_wm_stop(vfe, vfe->line[i].output.wm_idx[0]);
+	frame->rdi_updated |= updated & frame->paths;
+	frame->rdi_done |= completed;
+	if (frame->rdi_state == CAMX_RDI_ARMED && frame->rdi_updated == frame->paths) {
+		camx_ife_rdi_timestamp(ife, frame, frame->request_id);
+		if (frame->rdi_done == frame->paths) {
+			ife->rdi_frame = NULL;
+			WRITE_ONCE(ife->rdi_recovering, false);
+			return other | frame->paths;
+		}
+	}
+
+	if (!(sof & BIT(line->id)))
+		return other;
+	if (++frame->rdi_sofs == 2 && frame->rdi_updated != frame->paths) {
+		frame->rdi_state = CAMX_RDI_BUBBLED;
+		WRITE_ONCE(ife->rdi_recovering, true);
+		camx_ife_rdi_timestamp(ife, frame, 0);
+	}
+	if (frame->rdi_sofs >= 3 &&
+	    (frame->rdi_state == CAMX_RDI_BUBBLED || frame->rdi_sofs >= ife->hfr.period + 2)) {
+		frame->rdi_state = CAMX_RDI_QUIESCE;
+		WRITE_ONCE(ife->rdi_recovering, true);
+		schedule_work(&ife->rearm);
+	}
+
+	return other;
 }
 
 static void camx_ife_report_sof(struct work_struct *work)
@@ -222,16 +309,20 @@ void camss_camx_ife_capture_sof(struct vfe_line *line)
 			if (!buf || buf->done != camx_ife_done)
 				continue;
 			frame = container_of(buf, struct camx_ife_capture, buffer)->frame;
-			if (frame->saw_sof)
+			if (frame->saw_sof || frame->rdi_state != CAMX_RDI_ARMED)
 				continue;
+			if (vfe->camx_rdi && frame->rdi_updated != frame->paths) {
+				frame->rdi_sof = sof;
+				sof.event = CAMX_SOF_TICK;
+				goto report;
+			}
 			frame->saw_sof = true;
 			sof.request_id = frame->request_id;
 			goto report;
 		}
 	}
 report:
-	if (kfifo_put(&ife->sof, sof))
-		schedule_work(&ife->report_sof);
+	camx_ife_queue_sof(ife, &sof);
 }
 
 static void camx_ife_sof_irq(struct camss_camx_ife *ife, struct vfe_line *line, bool enable)
@@ -240,10 +331,14 @@ static void camx_ife_sof_irq(struct camss_camx_ife *ife, struct vfe_line *line, 
 
 	guard(spinlock_irqsave)(&vfe->output_lock);
 	line->camx_ife = enable ? ife : NULL;
-	if (enable)
-		WRITE_ONCE(ife->sof_sequence, 0);
-	else
+	if (enable) {
+		if (!(ife->paths & BIT(VFE_LINE_PIX)))
+			vfe->camx_rdi = ife;
+	} else {
 		ife->peer_sof_request = 0;
+		if (ife->rdi_frame)
+			ife->rdi_frame->rdi_state = CAMX_RDI_QUIESCE;
+	}
 	vfe_175_sof_irq(line, enable);
 }
 
@@ -309,14 +404,16 @@ static void camx_ife_queue_frame(struct camss_camx_ife *ife, struct camx_ife_fra
 		if (!(paths & BIT(VFE_LINE_PIX)) && ife->state == CAMX_IFE_STREAMING)
 			update = BIT(VFE_LINE_PIX);
 	}
+	guard(spinlock_irqsave)(&vfe->output_lock);
+	if (!(ife->paths & BIT(VFE_LINE_PIX)))
+		ife->rdi_frame = frame;
 	vfe_queue_camx_frame(vfe, buffers, paths, update);
 }
 
 bool camss_camx_ife_can_arm_request(const struct camss_camx_ife *ife)
 {
 	unsigned int limit = (!ife->peer && !ife->hfr.period && hweight_long(ife->paths) == 1 &&
-			      (ife->out.res_type == CAM_ISP_IFE_OUT_RES_RAW_DUMP ||
-			       !(ife->paths & BIT(VFE_LINE_PIX)))) ?
+			      ife->out.res_type == CAM_ISP_IFE_OUT_RES_RAW_DUMP) ?
 			     CAMSS_INIT_BUF_COUNT : 1;
 
 	lockdep_assert_held(&ife->camx->lock);
@@ -341,10 +438,32 @@ int camss_camx_ife_check_frame(const struct camss_camx_ife *ife,
 	return 0;
 }
 
-void camss_camx_ife_arm_request(struct camss_camx_ife *ife, struct camx_ife_frame *frame)
+void camss_camx_ife_arm_request(struct camss_camx_ife *ife,
+				struct camx_ife_frame *frame, s32 link, bool bubble)
 {
 	lockdep_assert_held(&ife->camx->lock);
+	frame->link = link;
+	frame->bubble = bubble;
 	camx_ife_queue_frame(ife, frame);
+}
+
+void camss_camx_ife_cancel_rdi(struct camss_camx_ife *ife, s32 link)
+{
+	struct camx_ife_frame *frame;
+	struct vfe_device *vfe;
+
+	if (!ife || ife->state != CAMX_IFE_STREAMING || (ife->paths & BIT(VFE_LINE_PIX)))
+		return;
+	lockdep_assert_held(&ife->camx->lock);
+	vfe = &ife->camss->vfe[ife->hw_index];
+	guard(spinlock_irqsave)(&vfe->output_lock);
+	frame = ife->rdi_frame;
+	if (!frame || frame->link != link)
+		return;
+	frame->error = -ECANCELED;
+	frame->rdi_state = CAMX_RDI_QUIESCE;
+	WRITE_ONCE(ife->rdi_recovering, true);
+	schedule_work(&ife->rearm);
 }
 
 static int camx_ife_map_output(struct cam_crm_memory *mem, const struct camx_ife_output *out,
@@ -1469,6 +1588,11 @@ static void camx_ife_drain(struct camss_camx_ife *ife)
 	struct vfe_device *vfe = &ife->camss->vfe[ife->hw_index];
 	unsigned int i;
 
+	scoped_guard(spinlock_irqsave, &vfe->output_lock) {
+		vfe->camx_rdi = NULL;
+		ife->rdi_frame = NULL;
+		WRITE_ONCE(ife->rdi_recovering, false);
+	}
 	for_each_set_bit(i, &ife->paths, VFE_LINE_NUM_MAX)
 		vfe_flush_buffers(&vfe->line[i].video_out, VB2_BUF_STATE_ERROR);
 	if (ife->peer)
@@ -1522,13 +1646,97 @@ static int camx_ife_stop(struct camss_camx_ife *ife)
 			vfe_175_raw_flush_halt(&vfe->line[VFE_LINE_PIX], false);
 		camx_ife_put_clock_votes(peer);
 	}
-	camx_ife_drain(ife);
+	if (vfe_ret || peer_ret)
+		camss_camx_csiphy_release_route(camx, video);
 	kfifo_reset(&ife->sof);
 	if (ife->flush_halt)
 		vfe_175_raw_flush_halt(line, false);
 	camx_ife_put_clock_votes(ife);
 	v4l2_pipeline_pm_put(&video->vdev.entity);
+	camx_ife_drain(ife);
 	return ret ?: vfe_ret ?: peer_ret;
+}
+
+static void camx_ife_recover_rdi(struct camss_camx_ife *ife)
+{
+	struct vfe_line *line = container_of(ife->video, struct vfe_line, video_out);
+	struct vfe_device *vfe = to_vfe(line);
+	struct csid_device *csid = &ife->camss->csid[ife->hw_index];
+	struct camx_ife_frame *frame;
+	unsigned int i;
+	bool replay;
+	int ret;
+
+	scoped_guard(spinlock_irqsave, &vfe->output_lock) {
+		frame = ife->rdi_frame;
+		if (!frame || frame->rdi_state != CAMX_RDI_QUIESCE)
+			return;
+	}
+
+	camx_ife_sof_irq(ife, line, false);
+	ret = v4l2_subdev_call(&csid->subdev, video, s_stream, 0);
+	if (ret)
+		goto stop;
+	ret = vfe_175_quiesce_rdi(vfe, ife->paths);
+	if (ret)
+		goto stop;
+	camss_camx_rdi_rebase(ife);
+
+	replay = frame->bubble && !frame->error;
+	if (replay) {
+		scoped_guard(spinlock_irqsave, &vfe->output_lock) {
+			frame->bubble = false;
+			frame->rdi_updated = 0;
+			frame->rdi_done = 0;
+			frame->rdi_sofs = 0;
+			frame->rdi_sof.qtimer_ns = 0;
+			for_each_set_bit(i, &frame->paths, VFE_LINE_PIX) {
+				struct vfe_output *output = &vfe->line[i].output;
+
+				vfe_buf_add_pending(output, output->buf[0]);
+				output->buf[0] = NULL;
+			}
+		}
+	} else {
+		if (!frame->error) {
+			WRITE_ONCE(frame->error, -EIO);
+			camss_camx_notify_ife_error(ife, frame->link, frame->request_id);
+		}
+		scoped_guard(spinlock_irqsave, &vfe->output_lock) {
+			ife->rdi_frame = NULL;
+			WRITE_ONCE(ife->rdi_recovering, false);
+		}
+		for_each_set_bit(i, &ife->paths, VFE_LINE_PIX)
+			vfe_flush_buffers(&vfe->line[i].video_out, VB2_BUF_STATE_ERROR);
+	}
+	WRITE_ONCE(ife->hfr_boundary, READ_ONCE(ife->sof_sequence) +
+		   (replay && ife->hfr.period ? ife->hfr.period + 1 : 0));
+
+	for_each_set_bit(i, &ife->paths, VFE_LINE_PIX) {
+		ret = vfe_enable_output_v2(&vfe->line[i], true);
+		if (ret)
+			goto stop;
+	}
+	if (replay) {
+		scoped_guard(spinlock_irqsave, &vfe->output_lock) {
+			frame->rdi_state = CAMX_RDI_ARMED;
+			vfe_175_reg_update_paths(vfe, frame->paths);
+		}
+	}
+	camx_ife_sof_irq(ife, line, true);
+	ret = v4l2_subdev_call(&csid->subdev, video, s_stream, 1);
+	if (!ret)
+		return;
+
+stop:
+	camx_ife_sof_irq(ife, line, false);
+	scoped_guard(spinlock_irqsave, &vfe->output_lock)
+		frame = ife->rdi_frame;
+	if (frame && !frame->error) {
+		WRITE_ONCE(frame->error, -EIO);
+		camss_camx_notify_ife_error(ife, frame->link, frame->request_id);
+	}
+	camx_ife_stop(ife);
 }
 
 static int camx_ife_start(struct camss_camx_ife *ife)
@@ -1593,6 +1801,7 @@ static int camx_ife_start(struct camss_camx_ife *ife)
 		camss_camx_free_ife_iq(ife->peer_init_iq);
 		ife->peer_init_iq = NULL;
 	}
+	WRITE_ONCE(ife->sof_sequence, 0);
 	if (init_frame) {
 		ife->init_frame = NULL;
 		camx_ife_queue_frame(ife, init_frame);
@@ -1619,11 +1828,13 @@ static int camx_ife_start(struct camss_camx_ife *ife)
 			goto stop_vfes;
 		peer_csid_started = true;
 	}
-	ret = v4l2_subdev_call(&csid->subdev, video, s_stream, 1);
-	if (ret)
-		goto stop_vfes;
-	ife->state = CAMX_IFE_STREAMING;
 	camx_ife_sof_irq(ife, line, true);
+	ret = v4l2_subdev_call(&csid->subdev, video, s_stream, 1);
+	if (ret) {
+		camx_ife_sof_irq(ife, line, false);
+		goto stop_vfes;
+	}
+	ife->state = CAMX_IFE_STREAMING;
 	camss_camx_arm_pending(ife);
 
 	return 0;
@@ -1636,6 +1847,7 @@ stop_vfes:
 		v4l2_subdev_call(&peer_line->subdev, video, s_stream, 0);
 	camss_camx_cancel_pending(camx, ife->device);
 	camx_ife_drain(ife);
+	kfifo_reset(&ife->sof);
 	ife->peer_sof_request = 0;
 	if (ife->flush_halt)
 		vfe_175_raw_flush_halt(line, false);

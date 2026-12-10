@@ -60,6 +60,7 @@ struct camss_camx_request {
 	DECLARE_BITMAP(apply_early, CAM_CRM_MAX_HANDLES);
 	enum camss_camx_request_mode mode;
 	u8 extra_sofs;
+	bool bubble;
 };
 
 struct camss_camx_link {
@@ -217,6 +218,7 @@ static void camss_camx_drop_link(struct camss_camx_file *ctx,
 	unsigned int i;
 
 	camss_camx_unpair(ctx, link);
+	camss_camx_ife_cancel_rdi(link->ife, link->handle.id);
 	camss_camx_discard_pending(ctx, link);
 	for (i = 0; i < link->num_devices; i++)
 		link->devices[i]->link = NULL;
@@ -462,6 +464,34 @@ static void camss_camx_notify_request_error(struct camss_camx_file *ctx,
 	v4l2_event_queue_fh(&ctx->fh, &event);
 }
 
+void camss_camx_notify_ife_error(struct camss_camx_ife *ife, s32 handle, u64 request_id)
+{
+	struct camss_camx *camx = ife->camx;
+	const struct camss_camx_link *link = camss_camx_device_link(camx, ife->device);
+
+	if (link && link->handle.id == handle)
+		camss_camx_notify_request_error(camx->owner, link, ife->device, request_id);
+}
+
+void camss_camx_rdi_rebase(struct camss_camx_ife *ife)
+{
+	struct camss_camx_link *link = camss_camx_device_link(ife->camx, ife->device);
+	struct camss_camx_request *req;
+
+	if (!link)
+		return;
+	list_for_each_entry(req, &link->requests, node)
+		req->capture_sof = 0;
+	link->sof = READ_ONCE(ife->sof_sequence);
+	link->paired_sof = link->sof;
+	if (!link->peer)
+		return;
+	list_for_each_entry(req, &link->peer->requests, node)
+		if (req->mode == CAMX_REQUEST_SYNCHRONIZED)
+			req->capture_sof = 0;
+	link->peer->paired_sof = link->peer->sof;
+}
+
 static void camss_camx_finish_request(struct camss_camx_file *ctx, struct camss_camx_link *link,
 				     struct camss_camx_request *req, int error)
 {
@@ -475,10 +505,16 @@ static void camss_camx_finish_request(struct camss_camx_file *ctx, struct camss_
 	}
 }
 
+static bool camss_camx_rdi_busy(const struct camss_camx_ife *ife)
+{
+	return !(ife->paths & BIT(VFE_LINE_PIX)) && atomic_read(&ife->queued_frames);
+}
+
 static int camss_camx_arm_status(const struct camss_camx_link *link,
 				const struct camss_camx_request *req)
 {
-	if (req->mode == CAMX_REQUEST_UNSCHEDULED || !req->frame)
+	if (req->mode == CAMX_REQUEST_UNSCHEDULED || !req->frame ||
+	    camss_camx_rdi_busy(link->ife))
 		return -EAGAIN;
 	if (link->delay || req->mode == CAMX_REQUEST_SYNCHRONIZED) {
 		if (!req->capture_sof || req->capture_sof > (u64)link->sof + 1)
@@ -503,7 +539,7 @@ static bool camss_camx_arm_pair(struct camss_camx *camx, struct camss_camx_link 
 	struct camss_camx_request *other;
 	int ret, peer_ret;
 
-	if (!peer || peer->paused)
+	if (!peer || peer->paused || READ_ONCE(peer->ife->rdi_recovering))
 		return false;
 	if (req->id <= peer->request_floor) {
 		camss_camx_finish_request(camx->owner, link, req, -ETIME);
@@ -511,6 +547,8 @@ static bool camss_camx_arm_pair(struct camss_camx *camx, struct camss_camx_link 
 	}
 	other = list_first_entry_or_null(&peer->requests, struct camss_camx_request, node);
 	if (!other || other->id != req->id || other->mode != CAMX_REQUEST_SYNCHRONIZED)
+		return false;
+	if (camss_camx_rdi_busy(link->ife) || camss_camx_rdi_busy(peer->ife))
 		return false;
 
 	ret = camss_camx_arm_status(link, req);
@@ -525,8 +563,8 @@ static bool camss_camx_arm_pair(struct camss_camx *camx, struct camss_camx_link 
 	if (ret || peer_ret)
 		return false;
 
-	camss_camx_ife_arm_request(link->ife, req->frame);
-	camss_camx_ife_arm_request(peer->ife, other->frame);
+	camss_camx_ife_arm_request(link->ife, req->frame, link->handle.id, req->bubble);
+	camss_camx_ife_arm_request(peer->ife, other->frame, peer->handle.id, other->bubble);
 	camss_camx_finish_request(camx->owner, link, req, 0);
 	camss_camx_finish_request(camx->owner, peer, other, 0);
 
@@ -537,7 +575,7 @@ static void camss_camx_arm_link(struct camss_camx *camx, struct camss_camx_link 
 {
 	struct camss_camx_request *req, *tmp;
 
-	if (!link || !link->ife || link->paused)
+	if (!link || !link->ife || link->paused || READ_ONCE(link->ife->rdi_recovering))
 		return;
 	list_for_each_entry_safe(req, tmp, &link->requests, node) {
 		int ret;
@@ -551,7 +589,8 @@ static void camss_camx_arm_link(struct camss_camx *camx, struct camss_camx_link 
 		if (ret == -EAGAIN)
 			break;
 		if (!ret)
-			camss_camx_ife_arm_request(link->ife, req->frame);
+			camss_camx_ife_arm_request(link->ife, req->frame,
+						   link->handle.id, req->bubble);
 		camss_camx_finish_request(camx->owner, link, req, ret);
 	}
 }
@@ -664,7 +703,7 @@ static int camss_camx_schedule(struct camss_camx *camx, void __user *arg, u32 si
 		return PTR_ERR(req);
 	if (req->mode != CAMX_REQUEST_UNSCHEDULED)
 		return -EALREADY;
-	/* shortcut: report native fence errors until hardware bubble replay is wired. */
+	req->bubble = info.bubble_enable;
 	req->mode = mode;
 	camss_camx_arm_link(camx, link);
 
@@ -688,6 +727,7 @@ static int camss_camx_flush(struct camss_camx *camx, void __user *arg, u32 size)
 		return -ENOENT;
 
 	if (info.flush_type == CAM_REQ_MGR_FLUSH_TYPE_ALL) {
+		camss_camx_ife_cancel_rdi(link->ife, link->handle.id);
 		if (link->peer)
 			camss_camx_discard_synchronized(camx->owner, link->peer);
 		camss_camx_discard_pending(camx->owner, link);
@@ -839,6 +879,9 @@ static void camss_camx_apply_timing(struct camss_camx *camx, struct camss_camx_l
 	list_for_each_entry(req, &link->requests, node) {
 		if (!camss_camx_request_ready(link, req))
 			break;
+		if (req->mode == CAMX_REQUEST_SYNCHRONIZED &&
+		    (!link->peer || READ_ONCE(link->peer->ife->rdi_recovering)))
+			break;
 		if (!req->capture_sof) {
 			if (req->mode == CAMX_REQUEST_SYNCHRONIZED) {
 				if (!assign_pairs || !camss_camx_assign_pair(link, req, next_sof))
@@ -876,6 +919,7 @@ static void camss_camx_update_sof(struct camss_camx *camx, struct camss_camx_lin
 {
 	struct camss_camx_link *peer = link->peer;
 	bool pair = peer && !peer->paused && peer->ife->state == CAMX_IFE_STREAMING &&
+		    !READ_ONCE(peer->ife->rdi_recovering) &&
 		    peer->sof != peer->paired_sof && link->sof != link->paired_sof &&
 		    peer->sof == READ_ONCE(peer->ife->sof_sequence);
 
@@ -907,11 +951,14 @@ void camss_camx_request_sof(struct camss_camx_ife *ife, const struct camx_ife_so
 
 	if (!link || link->paused)
 		return;
-	if (sof->sequence == READ_ONCE(ife->sof_sequence)) {
+	if (sof->event != CAMX_SOF_TIMESTAMP &&
+	    sof->sequence != link->sof && sof->sequence == READ_ONCE(ife->sof_sequence)) {
 		link->sof = sof->sequence;
-		if (link->delay || link->peer)
+		if ((link->delay || link->peer) && !READ_ONCE(ife->rdi_recovering))
 			camss_camx_update_sof(camx, link);
 	}
+	if (sof->event == CAMX_SOF_TICK)
+		return;
 	msg.session_hdl = link->handle.session;
 	msg.link_hdl = link->handle.id;
 	memcpy(event.u.data, &msg, sizeof(msg));

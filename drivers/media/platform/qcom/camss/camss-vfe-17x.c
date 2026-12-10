@@ -73,6 +73,7 @@
 #define		STATUS_0_CAMIF_SOF			BIT(0)
 #define		STATUS_0_CAMIF_REG_UPDATE		BIT(4)
 #define		STATUS_0_RDI_REG_UPDATE(n)		BIT((n) + 5)
+#define		STATUS_0_RDI_REG_UPDATES			GENMASK(7, 5)
 #define		STATUS_0_IMAGE_MASTER_PING_PONG(n)	BIT((n) + 8)
 #define		STATUS_0_IMAGE_COMPOSITE_DONE(n)	BIT((n) + 25)
 #define		STATUS_0_RESET_ACK			BIT(31)
@@ -81,6 +82,7 @@
 #define		STATUS_1_VIOLATION			BIT(7)
 #define		STATUS_1_BUS_BDG_HALT_ACK		BIT(8)
 #define		STATUS_1_RDI_SOF(n)			BIT((n) + 27)
+#define		STATUS_1_RDI_SOFS			GENMASK(29, 27)
 
 #define VFE_VIOLATION_STATUS			(0x07c)
 
@@ -222,6 +224,8 @@ static void vfe_global_reset(struct vfe_device *vfe)
 			 GLOBAL_RESET_CMD_RDI2		|
 			 GLOBAL_RESET_CMD_RDI3;
 
+	guard(spinlock_irqsave)(&vfe->output_lock);
+	vfe->reg_update = 0;
 	writel_relaxed(BIT(31), vfe->base + VFE_IRQ_MASK_0);
 
 	/* Make sure IRQ mask has been written before resetting */
@@ -635,6 +639,50 @@ static void vfe_enable_irq_common(struct vfe_device *vfe)
 	writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_MASK(2));
 }
 
+static void vfe_175_clear_irq(struct vfe_device *vfe)
+{
+	unsigned int i;
+
+	writel_relaxed(~0u, vfe->base + VFE_IRQ_CLEAR_0);
+	writel_relaxed(~0u, vfe->base + VFE_IRQ_CLEAR_1);
+	for (i = 0; i < 3; i++)
+		writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_CLEAR(i));
+
+	/* Clear the individual sources before clearing the interrupt lines. */
+	wmb();
+	writel_relaxed(1, vfe->base + VFE_BUS_IRQ_CLEAR_GLOBAL);
+	writel(CMD_GLOBAL_CLEAR, vfe->base + VFE_IRQ_CMD);
+}
+
+int vfe_175_quiesce_rdi(struct vfe_device *vfe, unsigned long paths)
+{
+	unsigned int i;
+	int ret;
+
+	guard(mutex)(&vfe->stream_lock);
+	if (vfe->stream_count != hweight_long(paths))
+		return -EBUSY;
+
+	for_each_set_bit(i, &paths, VFE_LINE_PIX)
+		vfe_disable_output_v2(&vfe->line[i]);
+	synchronize_irq(vfe->irq);
+	scoped_guard(spinlock_irqsave, &vfe->output_lock)
+		vfe_175_clear_irq(vfe);
+
+	ret = vfe_reset(vfe);
+	if (ret)
+		return ret;
+	synchronize_irq(vfe->irq);
+
+	guard(spinlock_irqsave)(&vfe->output_lock);
+	vfe_175_clear_irq(vfe);
+	vfe_enable_irq_common(vfe);
+	for_each_set_bit(i, &paths, VFE_LINE_PIX)
+		vfe->line[i].output.state = VFE_OUTPUT_RESERVED;
+
+	return 0;
+}
+
 static void vfe_isr_halt_ack(struct vfe_device *vfe)
 {
 	complete(&vfe->halt_complete);
@@ -675,26 +723,38 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	bool bus_irq;
 	int i, wm;
 
-	status0 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_0);
-	status1 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_1);
-	bus_irq = status0 & MASK_0_BUS_IRQ;
+	scoped_guard(spinlock, &vfe->output_lock) {
+		status0 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_0);
+		status1 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_1);
+		bus_irq = status0 & MASK_0_BUS_IRQ;
 
-	writel_relaxed(status0, vfe->base + VFE_IRQ_CLEAR_0);
-	writel_relaxed(status1, vfe->base + VFE_IRQ_CLEAR_1);
+		writel_relaxed(status0, vfe->base + VFE_IRQ_CLEAR_0);
+		writel_relaxed(status1, vfe->base + VFE_IRQ_CLEAR_1);
 
-	if (bus_irq) {
-		for (i = 0; i < ARRAY_SIZE(vfe_bus_status); i++) {
-			vfe_bus_status[i] = readl_relaxed(vfe->base + VFE_BUS_IRQ_STATUS(i));
-			writel_relaxed(vfe_bus_status[i], vfe->base + VFE_BUS_IRQ_CLEAR(i));
+		if (bus_irq) {
+			for (i = 0; i < ARRAY_SIZE(vfe_bus_status); i++) {
+				vfe_bus_status[i] =
+					readl_relaxed(vfe->base + VFE_BUS_IRQ_STATUS(i));
+				writel_relaxed(vfe_bus_status[i],
+					       vfe->base + VFE_BUS_IRQ_CLEAR(i));
+			}
+		}
+
+		/* Enforce ordering between IRQ reading and interpretation */
+		wmb();
+
+		writel_relaxed(CMD_GLOBAL_CLEAR, vfe->base + VFE_IRQ_CMD);
+		if (bus_irq)
+			writel_relaxed(1, vfe->base + VFE_BUS_IRQ_CLEAR_GLOBAL);
+
+		if (vfe->camx_rdi) {
+			u32 sof = FIELD_GET(STATUS_1_RDI_SOFS, status1);
+			u32 updated = FIELD_GET(STATUS_0_RDI_REG_UPDATES, status0);
+
+			vfe_bus_status[1] = camss_camx_ife_rdi_irq(vfe, sof, updated,
+								   vfe_bus_status[1]);
 		}
 	}
-
-	/* Enforce ordering between IRQ reading and interpretation */
-	wmb();
-
-	writel_relaxed(CMD_GLOBAL_CLEAR, vfe->base + VFE_IRQ_CMD);
-	if (bus_irq)
-		writel_relaxed(1, vfe->base + VFE_BUS_IRQ_CLEAR_GLOBAL);
 
 	if (status0 & STATUS_0_RESET_ACK)
 		vfe->isr_ops.reset_ack(vfe);
@@ -714,7 +774,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 				vfe->isr_ops.reg_update(vfe, i);
 		}
 
-		if (!bus_irq)
+		if (!bus_irq && !vfe_bus_status[1])
 			return IRQ_HANDLED;
 
 		if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(vfe->res->camif_wm))
@@ -742,7 +802,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 		if (status1 & STATUS_1_RDI_SOF(i))
 			vfe->isr_ops.sof(vfe, i);
 
-	if (!bus_irq)
+	if (!bus_irq && !vfe_bus_status[1])
 		return IRQ_HANDLED;
 
 	for (i = 0; i < MSM_VFE_COMPOSITE_IRQ_NUM; i++)
@@ -819,7 +879,7 @@ static int vfe_enable(struct vfe_line *line)
 	if (ret < 0)
 		goto error_get_output;
 
-	ret = vfe_enable_output_v2(line);
+	ret = vfe_enable_output_v2(line, false);
 	if (ret < 0)
 		goto error_enable_output;
 

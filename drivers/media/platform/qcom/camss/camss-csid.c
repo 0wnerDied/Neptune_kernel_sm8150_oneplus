@@ -1301,8 +1301,9 @@ static int csid_link_setup(struct media_entity *entity,
 			u32 channels = csid->phy.en_vc | channel;
 
 			/* CamX starts and stops its CSI-2 paths as a group. */
-			if (csid->res->has_ipp && csid->phy.en_vc &&
-			    (channels & BIT(MSM_CSID_IPP)) &&
+			if ((csid->camx_paths ||
+			     (csid->res->has_ipp && csid->phy.en_vc &&
+			      (channels & BIT(MSM_CSID_IPP)))) &&
 			    (channels & ~csid->camx_paths))
 				return -EBUSY;
 

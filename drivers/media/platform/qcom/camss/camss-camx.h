@@ -7,6 +7,7 @@
 
 struct camss;
 struct camss_camx;
+struct vfe_device;
 struct vfe_line;
 
 #define CAM_CRM_DMA_TOKEN	1
@@ -31,8 +32,14 @@ int camss_camx_ife_register(struct camss *camss, struct camss_camx *camx);
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
 void camss_camx_ife_capture_sof(struct vfe_line *line);
+u32 camss_camx_ife_rdi_irq(struct vfe_device *vfe, u32 sof, u32 updated, u32 done);
 #else
 static inline void camss_camx_ife_capture_sof(struct vfe_line *line) { }
+static inline u32 camss_camx_ife_rdi_irq(struct vfe_device *vfe, u32 sof,
+					 u32 updated, u32 done)
+{
+	return done;
+}
 #endif
 
 #endif

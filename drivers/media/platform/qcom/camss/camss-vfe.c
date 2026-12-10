@@ -556,7 +556,8 @@ static void vfe_buf_complete(struct vfe_device *vfe, int wm, u8 groups)
 		if (!output->gen2.active_num && ready_buf->done) {
 			for (i = 0; i < output->wm_num; i++)
 				ops->vfe_wm_stop(vfe, output->wm_idx[i]);
-			ops->reg_update(vfe, line->id);
+			if (!vfe->camx_rdi)
+				ops->reg_update(vfe, line->id);
 		}
 	}
 
@@ -580,7 +581,7 @@ void vfe_buf_comp_done(struct vfe_device *vfe, int wm, u8 groups)
 	vfe_buf_complete(vfe, wm, groups);
 }
 
-int vfe_enable_output_v2(struct vfe_line *line)
+int vfe_enable_output_v2(struct vfe_line *line, bool defer_update)
 {
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe_output *output = &line->output;
@@ -630,7 +631,9 @@ int vfe_enable_output_v2(struct vfe_line *line)
 		if (!output->buf[i])
 			break;
 		output->gen2.active_num++;
-		vfe_update_buffer_v2(vfe, line, output->buf[i]);
+		vfe_program_buffer_v2(vfe, line, output->buf[i]);
+		if (!defer_update)
+			ops->reg_update(vfe, line->id);
 	}
 	if (vfe_175_camif_has_chroma(line) && !output->gen2.active_num)
 		ops->reg_update(vfe, line->id);
@@ -684,7 +687,7 @@ void vfe_queue_camx_frame(struct vfe_device *vfe,
 {
 	unsigned int i;
 
-	guard(spinlock_irqsave)(&vfe->output_lock);
+	lockdep_assert_held(&vfe->output_lock);
 	for_each_set_bit(i, &paths, VFE_LINE_NUM_MAX)
 		if (vfe_queue_buffer_locked(vfe, &vfe->line[i], buffers[i]))
 			update |= BIT(i);
@@ -717,7 +720,7 @@ int vfe_enable_v2(struct vfe_line *line)
 	if (ret < 0)
 		goto error_get_output;
 
-	ret = vfe_enable_output_v2(line);
+	ret = vfe_enable_output_v2(line, false);
 	if (ret < 0)
 		goto error_enable_output;
 
@@ -921,7 +924,7 @@ int vfe_put_output(struct vfe_line *line)
 	return 0;
 }
 
-static void vfe_disable_output(struct vfe_line *line)
+void vfe_disable_output_v2(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe_output *output = &line->output;
@@ -947,7 +950,7 @@ int vfe_disable(struct vfe_line *line)
 	struct vfe_device *vfe = to_vfe(line);
 	int ret = 0;
 
-	vfe_disable_output(line);
+	vfe_disable_output_v2(line);
 
 	vfe_put_output(line);
 
