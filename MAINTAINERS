@@ -20472,6 +20472,12 @@ F:	include/uapi/linux/msm_npu.h
 F:	drivers/media/i2c/lc898124ep3.c
 F:	Documentation/ABI/testing/sysfs-platform-guacamole-popup
 F:	drivers/media/platform/qcom/guacamole-camera-popup.c
+
+ONEPLUS GUACAMOLE RF CABLE DETECTION
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/misc/oneplus,guacamole-rf-cable.yaml
+F:	drivers/misc/oneplus-rf-cable.c
 F:	drivers/nfc/nxp-pn8xt/
 ONEXPLAYER HID DRIVER
 M:	Derek J. Clark <derekjohn.clark@gmail.com>

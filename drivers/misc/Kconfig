@@ -637,11 +637,20 @@ config ONEPLUS_PROJECT_INFO
 	depends on ARCH_QCOM || COMPILE_TEST
 	depends on SYSFS
 	help
-	  Expose the legacy /sys/project_info, /proc/devinfo, and
-	  /proc/rf_cable_config interfaces expected by OnePlus 7 Pro Android
-	  userspace services. Hardware metadata is read from Qualcomm SMEM
-	  when available and falls back to command-line and guacamole
-	  defaults otherwise.
+	  Expose the legacy /sys/project_info and /proc/devinfo interfaces
+	  expected by OnePlus 7 Pro Android userspace services. Hardware
+	  metadata is read from Qualcomm SMEM when available and falls back
+	  to command-line and guacamole defaults otherwise.
+
+config ONEPLUS_RF_CABLE
+	bool "OnePlus 7 Pro RF cable detection"
+	depends on ONEPLUS_BOOT_MODE && ONEPLUS_PROJECT_INFO
+	depends on GPIOLIB && PROC_FS && QCOM_SMEM=y && REMOTEPROC=y
+	help
+	  Monitor the Guacamole RF cable and publish its configuration in
+	  shared memory. Restart the modem when the configuration changes
+	  and expose the Android /proc/rf_cable_config and
+	  /proc/rf_factory_mode controls.
 
 config ONEPLUS_PARAM
 	bool "OnePlus 7 Pro /dev/param compatibility driver"

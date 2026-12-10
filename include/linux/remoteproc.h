@@ -250,6 +250,7 @@ enum rproc_features {
  * @auto_boot: flag to indicate if remote processor should be auto-started
  * @sysfs_read_only: flag to make remoteproc sysfs files read only
  * @subdevs_started: flag to indicate if subdevs have started
+ * @restart_failed: hardware is offline after a restart with power users
  * @dump_segments: list of segments in the firmware
  * @nb_vdev: number of vdev currently handled by rproc
  * @elf_class: firmware ELF class
@@ -295,6 +296,7 @@ struct rproc {
 	bool auto_boot;
 	bool sysfs_read_only;
 	bool subdevs_started;
+	bool restart_failed;
 	struct list_head dump_segments;
 	int nb_vdev;
 	u8 elf_class;
@@ -404,6 +406,7 @@ rproc_of_resm_mem_entry_init(struct device *dev, u32 of_resm_idx, size_t len,
 
 int rproc_boot(struct rproc *rproc);
 int rproc_shutdown(struct rproc *rproc);
+int rproc_restart(struct rproc *rproc);
 int rproc_detach(struct rproc *rproc);
 int rproc_set_firmware(struct rproc *rproc, const char *fw_name);
 void rproc_report_crash(struct rproc *rproc, enum rproc_crash_type type);

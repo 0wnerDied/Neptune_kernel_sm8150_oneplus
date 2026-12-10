@@ -1969,7 +1969,7 @@ int rproc_boot(struct rproc *rproc)
 	}
 
 	/* skip the boot or attach process if rproc is already powered up */
-	if (atomic_inc_return(&rproc->power) > 1) {
+	if (atomic_inc_return(&rproc->power) > 1 && !rproc->restart_failed) {
 		ret = 0;
 		goto unlock_mutex;
 	}
@@ -1996,11 +1996,69 @@ int rproc_boot(struct rproc *rproc)
 downref_rproc:
 	if (ret)
 		atomic_dec(&rproc->power);
+	else
+		rproc->restart_failed = false;
 unlock_mutex:
 	mutex_unlock(&rproc->lock);
 	return ret;
 }
 EXPORT_SYMBOL(rproc_boot);
+
+static void rproc_cleanup_stopped(struct rproc *rproc)
+{
+	rproc_resource_cleanup(rproc);
+	rproc_unprepare_device(rproc);
+	rproc_disable_iommu(rproc);
+
+	kfree(rproc->cached_table);
+	rproc->cached_table = NULL;
+	rproc->table_ptr = NULL;
+}
+
+/**
+ * rproc_restart() - restart a running remote processor cleanly
+ * @rproc: the remote processor
+ *
+ * Preserve power references across a restart. An offline processor without
+ * power users stays offline.
+ *
+ * Return: 0 on success or a negative error code.
+ */
+int rproc_restart(struct rproc *rproc)
+{
+	const struct firmware *fw;
+	int ret;
+
+	guard(mutex)(&rproc->lock);
+
+	if (READ_ONCE(rproc->deleting))
+		return -ENODEV;
+
+	if (!rproc->restart_failed) {
+		if (rproc->state == RPROC_OFFLINE)
+			return 0;
+		if (rproc->state != RPROC_RUNNING)
+			return -EBUSY;
+	}
+
+	ret = request_firmware(&fw, rproc->firmware, &rproc->dev);
+	if (ret)
+		return ret;
+
+	if (!rproc->restart_failed) {
+		ret = rproc_stop(rproc, false);
+		if (ret)
+			goto release;
+		rproc_cleanup_stopped(rproc);
+	}
+
+	ret = rproc_fw_boot(rproc, fw);
+	rproc->restart_failed = !!ret;
+release:
+	release_firmware(fw);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rproc_restart);
 
 static int __rproc_shutdown(struct rproc *rproc, bool force)
 {
@@ -2012,6 +2070,12 @@ static int __rproc_shutdown(struct rproc *rproc, bool force)
 	if (ret) {
 		dev_err(dev, "can't lock rproc %s: %d\n", rproc->name, ret);
 		return ret;
+	}
+
+	if (rproc->restart_failed) {
+		if (atomic_dec_and_test(&rproc->power) || force)
+			rproc->restart_failed = false;
+		goto out;
 	}
 
 	if (rproc->state != RPROC_RUNNING &&
@@ -2033,18 +2097,7 @@ static int __rproc_shutdown(struct rproc *rproc, bool force)
 		goto out;
 	}
 
-	/* clean up all acquired resources */
-	rproc_resource_cleanup(rproc);
-
-	/* release HW resources if needed */
-	rproc_unprepare_device(rproc);
-
-	rproc_disable_iommu(rproc);
-
-	/* Free the copy of the resource table */
-	kfree(rproc->cached_table);
-	rproc->cached_table = NULL;
-	rproc->table_ptr = NULL;
+	rproc_cleanup_stopped(rproc);
 out:
 	mutex_unlock(&rproc->lock);
 	return ret;
