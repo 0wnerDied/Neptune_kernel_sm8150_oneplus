@@ -67,14 +67,10 @@ static void msm_atomic_async_commit(struct msm_kms *kms, int crtc_idx)
 
 	lock_crtcs(kms, crtc_mask);
 
-	if (!(kms->pending_crtc_mask & crtc_mask)) {
+	if (!test_and_clear_bit(crtc_idx, &kms->pending_crtcs)) {
 		unlock_crtcs(kms, crtc_mask);
 		goto out;
 	}
-
-	kms->pending_crtc_mask &= ~crtc_mask;
-
-	kms->funcs->enable_commit(kms);
 
 	vblank_get(kms, crtc_mask);
 
@@ -132,8 +128,14 @@ int msm_atomic_init_pending_timer(struct msm_pending_timer *timer,
 
 void msm_atomic_destroy_pending_timer(struct msm_pending_timer *timer)
 {
-	if (timer->worker)
-		kthread_destroy_worker(timer->worker);
+	if (!timer->worker)
+		return;
+
+	/* Finish a deferred flush before the IRQ and power state go away. */
+	if (hrtimer_cancel(&timer->work.timer))
+		kthread_queue_work(timer->worker, &timer->work.work);
+	kthread_destroy_worker(timer->worker);
+	timer->worker = NULL;
 }
 
 static bool can_do_async(struct drm_atomic_commit *state,
@@ -162,7 +164,7 @@ static bool can_do_async(struct drm_atomic_commit *state,
 		*async_crtc = crtc;
 	}
 
-	return true;
+	return num_crtcs == 1;
 }
 
 /* Get bitmask of crtcs that will need to be flushed.  The bitmask
@@ -210,18 +212,39 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
 	return drm_atomic_helper_check(dev, state);
 }
 
+int msm_atomic_commit(struct drm_device *dev, struct drm_atomic_commit *state,
+		      bool nonblock)
+{
+	struct msm_drm_private *priv = dev->dev_private;
+	struct msm_kms *kms = priv->kms;
+	bool async_update = state->async_update;
+	int ret;
+
+	ret = kms->funcs->enable_commit(kms);
+	if (ret) {
+		drm_err_ratelimited(dev, "failed to power on for commit: %d\n", ret);
+		return ret;
+	}
+
+	/* A successful full commit passes the reference to its tail. */
+	ret = drm_atomic_helper_commit(dev, state, nonblock);
+	if (ret || async_update)
+		kms->funcs->disable_commit(kms);
+
+	return ret;
+}
+
 void msm_atomic_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_device *dev = state->dev;
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 	struct drm_crtc *async_crtc = NULL;
+	struct drm_crtc *crtc;
 	unsigned crtc_mask = get_crtc_mask(state);
 	bool async = can_do_async(state, &async_crtc);
 
 	trace_msm_atomic_commit_tail_start(async, crtc_mask);
-
-	kms->funcs->enable_commit(kms);
 
 	/*
 	 * Ensure any previous (potentially async) commit has
@@ -249,45 +272,35 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
 	drm_atomic_helper_commit_modeset_enables(dev, state);
 
 	if (async) {
-		struct msm_pending_timer *timer =
-			&kms->pending_timers[drm_crtc_index(async_crtc)];
+		unsigned int crtc_idx = drm_crtc_index(async_crtc);
+		struct msm_pending_timer *timer = &kms->pending_timers[crtc_idx];
 
 		/* async updates are limited to single-crtc updates: */
 		WARN_ON(crtc_mask != drm_crtc_mask(async_crtc));
 
-		/*
-		 * Start timer if we don't already have an update pending
-		 * on this crtc:
-		 */
-		if (!(kms->pending_crtc_mask & crtc_mask)) {
+		/* The first deferred update holds power for the timer. */
+		if (test_bit(crtc_idx, &kms->pending_crtcs)) {
+			kms->funcs->disable_commit(kms);
+		} else {
 			ktime_t vsync_time, wakeup_time;
-
-			kms->pending_crtc_mask |= crtc_mask;
 
 			if (drm_crtc_next_vblank_start(async_crtc, &vsync_time))
 				goto fallback;
 
 			wakeup_time = ktime_sub(vsync_time, ms_to_ktime(1));
 
+			set_bit(crtc_idx, &kms->pending_crtcs);
 			msm_hrtimer_queue_work(&timer->work, wakeup_time,
 					HRTIMER_MODE_ABS);
 		}
 
-		kms->funcs->disable_commit(kms);
 		unlock_crtcs(kms, crtc_mask);
 		/*
 		 * At this point, from drm core's perspective, we
 		 * are done with the atomic update, so we can just
 		 * go ahead and signal that it is done:
 		 */
-		drm_atomic_helper_commit_hw_done(state);
-		if (crtc_mask)
-			msm_mdss_release_boot_handoff(dev->dev);
-		drm_atomic_helper_cleanup_planes(dev, state);
-
-		trace_msm_atomic_commit_tail_finish(async, crtc_mask);
-
-		return;
+		goto done;
 	}
 
 fallback:
@@ -295,7 +308,9 @@ fallback:
 	 * If there is any async flush pending on updated crtcs, fold
 	 * them into the current flush.
 	 */
-	kms->pending_crtc_mask &= ~crtc_mask;
+	for_each_crtc_mask(dev, crtc, crtc_mask)
+		if (test_and_clear_bit(drm_crtc_index(crtc), &kms->pending_crtcs))
+			kms->funcs->disable_commit(kms);
 
 	vblank_get(kms, crtc_mask);
 
@@ -319,6 +334,7 @@ fallback:
 	unlock_crtcs(kms, crtc_mask);
 	kms->funcs->disable_commit(kms);
 
+done:
 	drm_atomic_helper_commit_hw_done(state);
 	if (crtc_mask)
 		msm_mdss_release_boot_handoff(dev->dev);

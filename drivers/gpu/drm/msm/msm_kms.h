@@ -52,13 +52,10 @@ struct msm_kms_funcs {
 	 */
 
 	/**
-	 * Enable/disable power/clks needed for hw access done in other
-	 * commit related methods.
-	 *
-	 * If mdp4 is migrated to runpm, we could probably drop these
-	 * and use runpm directly.
+	 * Enable/disable power and clocks for commit hardware access.
+	 * Enable returns zero with a reference held or a negative errno.
 	 */
-	void (*enable_commit)(struct msm_kms *kms);
+	int (*enable_commit)(struct msm_kms *kms);
 	void (*disable_commit)(struct msm_kms *kms);
 
 	/**
@@ -164,9 +161,10 @@ struct msm_kms {
 	/*
 	 * For async commit, where ->flush_commit() and later happens
 	 * from the crtc's pending_timer close to end of the frame:
+	 * Each pending CRTC holds a power reference until its flush.
 	 */
 	struct mutex commit_lock[MAX_CRTCS];
-	unsigned pending_crtc_mask;
+	unsigned long pending_crtcs;
 	struct msm_pending_timer pending_timers[MAX_CRTCS];
 
 	struct workqueue_struct *wq;
@@ -201,11 +199,6 @@ static inline int msm_kms_init(struct msm_kms *kms,
 
 static inline void msm_kms_destroy(struct msm_kms *kms)
 {
-	unsigned i;
-
-	for (i = 0; i < ARRAY_SIZE(kms->pending_timers); i++)
-		msm_atomic_destroy_pending_timer(&kms->pending_timers[i]);
-
 	destroy_workqueue(kms->wq);
 }
 

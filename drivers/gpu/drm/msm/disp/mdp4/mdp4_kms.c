@@ -74,10 +74,11 @@ static int mdp4_hw_init(struct msm_kms *kms)
 	return 0;
 }
 
-static void mdp4_enable_commit(struct msm_kms *kms)
+static int mdp4_enable_commit(struct msm_kms *kms)
 {
 	struct mdp4_kms *mdp4_kms = to_mdp4_kms(to_mdp_kms(kms));
-	mdp4_enable(mdp4_kms);
+
+	return mdp4_enable(mdp4_kms);
 }
 
 static void mdp4_disable_commit(struct msm_kms *kms)

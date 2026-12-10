@@ -448,10 +448,11 @@ static void dpu_kms_disable_vblank(struct msm_kms *kms, struct drm_crtc *crtc)
 	dpu_crtc_vblank(crtc, false);
 }
 
-static void dpu_kms_enable_commit(struct msm_kms *kms)
+static int dpu_kms_enable_commit(struct msm_kms *kms)
 {
 	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
-	pm_runtime_get_sync(&dpu_kms->pdev->dev);
+
+	return pm_runtime_resume_and_get(&dpu_kms->pdev->dev);
 }
 
 static void dpu_kms_disable_commit(struct msm_kms *kms)

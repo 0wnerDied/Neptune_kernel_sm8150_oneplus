@@ -148,10 +148,11 @@ static const struct drm_private_state_funcs mdp5_global_state_funcs = {
 	.atomic_print_state = mdp5_global_print_state,
 };
 
-static void mdp5_enable_commit(struct msm_kms *kms)
+static int mdp5_enable_commit(struct msm_kms *kms)
 {
 	struct mdp5_kms *mdp5_kms = to_mdp5_kms(to_mdp_kms(kms));
-	pm_runtime_get_sync(&mdp5_kms->pdev->dev);
+
+	return pm_runtime_resume_and_get(&mdp5_kms->pdev->dev);
 }
 
 static void mdp5_disable_commit(struct msm_kms *kms)
