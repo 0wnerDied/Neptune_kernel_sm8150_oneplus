@@ -539,6 +539,9 @@ int dpu_encoder_helper_wait_for_irq(struct dpu_encoder_phys *phys_enc,
 			func(phys_enc);
 			local_irq_restore(flags);
 			ret = 0;
+		} else if (!atomic_read(wait_info->atomic_cnt)) {
+			/* The handler may have acknowledged the IRQ after the wait. */
+			ret = 0;
 		} else {
 			ret = -ETIMEDOUT;
 			DRM_DEBUG_KMS("IRQ=[%d, %d] timeout id=%u, callback=%ps, pp=%d, atomic_cnt=%d\n",
