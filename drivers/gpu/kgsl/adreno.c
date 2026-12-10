@@ -2947,6 +2947,9 @@ static int adreno_prop_gpu_model(struct kgsl_device *device,
 {
 	struct kgsl_gpu_model model = {0};
 
+	if (param->sizebytes < sizeof(model))
+		return -EINVAL;
+
 	strscpy(model.gpu_model, adreno_get_gpu_model(device),
 			sizeof(model.gpu_model));
 
@@ -3039,8 +3042,14 @@ static int adreno_prop_gaming_bin(struct kgsl_device *device,
 	struct nvmem_cell *cell;
 
 	cell = nvmem_cell_get(&device->pdev->dev, "gaming_bin");
-	if (IS_ERR(cell))
-		return -EINVAL;
+	if (IS_ERR(cell)) {
+		u32 zero = 0;
+
+		if (PTR_ERR(cell) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+
+		return copy_prop(param, &zero, sizeof(zero));
+	}
 
 	buf = nvmem_cell_read(cell, &len);
 	nvmem_cell_put(cell);
