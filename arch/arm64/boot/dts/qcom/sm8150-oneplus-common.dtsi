@@ -531,7 +531,7 @@
 
 &watchdog {
 	timeout-sec = <20>;
-	pretimeout-sec = <9>;
+	pretimeout-sec = <5>;
 	qcom,auto-start;
 };
 
