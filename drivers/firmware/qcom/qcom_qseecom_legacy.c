@@ -24,6 +24,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/scatterlist.h>
 #include <linux/sched/mm.h>
@@ -59,6 +60,7 @@ static_assert(sizeof(struct qseecom_load_img) == 84);
 static struct device *qseecom_dev;
 static bool qseecom_active;
 static bool qseecom_whitelist;
+static bool qseecom_rmem_init;
 
 /* Serialize complete firmware calls and protect listeners and apps. */
 static DEFINE_MUTEX(qseecom_transport_lock);
@@ -319,10 +321,15 @@ static bool qseecom_buffer_mapped(struct mm_struct *mm, struct dma_buf *dmabuf,
 	return matches;
 }
 
-static int qseecom_attach_buffer(struct dma_buf *dmabuf, struct qseecom_buffer *buffer)
+static int qseecom_attach_sg_buffer(struct dma_buf *dmabuf,
+				    struct qseecom_buffer *buffer,
+				    bool require_contiguous)
 {
 	struct dma_buf_attachment *attachment;
 	struct sg_table *sgt;
+	struct scatterlist *sg;
+	unsigned int i;
+	size_t total = 0;
 	int ret;
 
 	attachment = dma_buf_attach(dmabuf, qseecom_dev);
@@ -335,8 +342,18 @@ static int qseecom_attach_buffer(struct dma_buf *dmabuf, struct qseecom_buffer *
 	}
 
 	/* The secure OS consumes host physical addresses without an IOMMU. */
-	if (sgt->nents != 1 || sg_dma_len(sgt->sgl) != dmabuf->size ||
-	    sg_dma_address(sgt->sgl) != sg_phys(sgt->sgl)) {
+	if (!sgt->nents || (require_contiguous && sgt->nents != 1)) {
+		ret = -ERANGE;
+		goto unmap;
+	}
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		if (!sg_dma_len(sg) || sg_dma_address(sg) != sg_phys(sg)) {
+			ret = -ERANGE;
+			goto unmap;
+		}
+		total += sg_dma_len(sg);
+	}
+	if (require_contiguous && total != dmabuf->size) {
 		ret = -ERANGE;
 		goto unmap;
 	}
@@ -351,6 +368,11 @@ unmap:
 detach:
 	dma_buf_detach(dmabuf, attachment);
 	return ret;
+}
+
+static int qseecom_attach_buffer(struct dma_buf *dmabuf, struct qseecom_buffer *buffer)
+{
+	return qseecom_attach_sg_buffer(dmabuf, buffer, true);
 }
 
 static int qseecom_get_buffer(struct mm_struct *mm, int fd,
@@ -1106,13 +1128,10 @@ static const struct sg_table *qseecom_get_modfd_buffer(int fd, struct qseecom_bu
 		return sgt;
 	}
 
-	if (qcom_ion_buffer_is_qseecom(dmabuf)) {
-		ret = qseecom_attach_buffer(dmabuf, buffer);
-		if (!ret)
-			return buffer->sgt;
-	} else {
-		ret = -EINVAL;
-	}
+	ret = qseecom_attach_sg_buffer(dmabuf, buffer, false);
+	if (!ret)
+		return buffer->sgt;
+
 	dma_buf_put(dmabuf);
 	return ERR_PTR(ret);
 }
@@ -1127,6 +1146,7 @@ static int qseecom_patch_modfd_entry(const struct qseecom_ion_fd_info *fd,
 	unsigned int i, segments;
 	const struct sg_table *sgt;
 	struct scatterlist *sg;
+	bool mapped;
 	u32 offset, size;
 	u8 *field;
 
@@ -1143,7 +1163,8 @@ static int qseecom_patch_modfd_entry(const struct qseecom_ion_fd_info *fd,
 	if (IS_ERR(sgt))
 		return PTR_ERR(sgt);
 
-	segments = sgt->orig_nents;
+	mapped = modfd->buffer.attachment != NULL;
+	segments = mapped ? sgt->nents : sgt->orig_nents;
 	if (!segments || segments > QSEECOM_SG_MAX_SEGMENTS)
 		return -EINVAL;
 
@@ -1166,24 +1187,25 @@ static int qseecom_patch_modfd_entry(const struct qseecom_ion_fd_info *fd,
 	modfd->offset = offset;
 	modfd->size = size;
 	field = buf_data + offset;
-	for_each_sgtable_sg(sgt, sg, i) {
-		phys_addr_t phys = sg_phys(sg);
+	for_each_sg(sgt->sgl, sg, segments, i) {
+		phys_addr_t phys = mapped ? sg_dma_address(sg) : sg_phys(sg);
+		u32 seg_len = mapped ? sg_dma_len(sg) : sg->length;
 
-		if (!sg->length)
+		if (!seg_len)
 			return -ERANGE;
 
 		if (is_64bit) {
 			put_unaligned_le64(phys, field);
 			if (segments > 1) {
-				put_unaligned_le32(sg->length, field + sizeof(u64));
+				put_unaligned_le32(seg_len, field + sizeof(u64));
 				field += sizeof(u64) + sizeof(u32);
 			}
 		} else {
-			if (phys > U32_MAX - (sg->length - 1))
+			if (phys > U32_MAX - (seg_len - 1))
 				return -ERANGE;
 			put_unaligned_le32(phys, field);
 			if (segments > 1) {
-				put_unaligned_le32(sg->length, field + sizeof(u32));
+				put_unaligned_le32(seg_len, field + sizeof(u32));
 				field += 2 * sizeof(u32);
 			}
 		}
@@ -1194,7 +1216,8 @@ static int qseecom_patch_modfd_entry(const struct qseecom_ion_fd_info *fd,
 		info->size_count = segments;
 		if (segments == 1) {
 			info->index_flags |= QSEECOM_SG_CONTIGUOUS;
-			info->size_count = sgt->sgl->length;
+			info->size_count = mapped ? sg_dma_len(sgt->sgl) :
+						    sgt->sgl->length;
 		}
 	}
 
@@ -1535,6 +1558,7 @@ static int qseecom_verify_firmware(void)
 static int qseecom_legacy_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	bool rmem_init = false;
 	int ret;
 
 	if (!of_machine_is_compatible("oneplus,guacamole"))
@@ -1548,13 +1572,26 @@ static int qseecom_legacy_probe(struct platform_device *pdev)
 	if (qseecom_dev)
 		return -EBUSY;
 
-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	ret = dma_set_mask(dev, DMA_BIT_MASK(64));
 	if (ret)
 		return ret;
-	ret = qseecom_verify_firmware();
+	ret = dma_set_coherent_mask(dev, DMA_BIT_MASK(32));
 	if (ret)
+		return ret;
+	if (of_find_property(dev->of_node, "memory-region", NULL) && !dev->dma_mem) {
+		ret = of_reserved_mem_device_init(dev);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to init reserved memory\n");
+		rmem_init = true;
+	}
+	ret = qseecom_verify_firmware();
+	if (ret) {
+		if (rmem_init)
+			of_reserved_mem_device_release(dev);
 		return dev_err_probe(dev, ret, "preloaded Keymaster is unavailable\n");
+	}
 
+	qseecom_rmem_init = rmem_init;
 	qseecom_whitelist = qcom_scm_qseecom_legacy_whitelist();
 	qseecom_dev = get_device(dev);
 	qseecom_misc.parent = dev;
@@ -1565,6 +1602,10 @@ static int qseecom_legacy_probe(struct platform_device *pdev)
 		qseecom_misc.parent = NULL;
 		qseecom_dev = NULL;
 		put_device(dev);
+		if (qseecom_rmem_init) {
+			of_reserved_mem_device_release(dev);
+			qseecom_rmem_init = false;
+		}
 	}
 
 	return ret;
@@ -1592,6 +1633,10 @@ static void qseecom_legacy_remove(struct platform_device *pdev)
 					  qseecom_modfd_cache->dma);
 			kfree(qseecom_modfd_cache);
 			qseecom_modfd_cache = NULL;
+		}
+		if (qseecom_rmem_init) {
+			of_reserved_mem_device_release(&pdev->dev);
+			qseecom_rmem_init = false;
 		}
 		qseecom_misc.parent = NULL;
 	}
