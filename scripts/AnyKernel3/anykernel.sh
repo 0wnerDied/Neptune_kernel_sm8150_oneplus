@@ -159,28 +159,6 @@ prepare_raw_boot_template() {
     abort "Unable to prepare raw kernel repack template. Aborting..."
 }
 
-patch_userdebug_sepolicy_cil() {
-  local cil="$1"
-  local rule
-
-  [ -f "$cil" ] && [ -s "$cil" ] || return 0
-
-  if grep -Eq '^\(class[[:space:]]+system[[:space:]]+\(' "$cil" &&
-     ! grep -Eq '^\(class[[:space:]]+system[[:space:]]+\([^)]*firmware_load' "$cil"; then
-    sed -i -E 's/^(\(class[[:space:]]+system[[:space:]]+\([^)]*)(\)\))/\1 firmware_load \2/' "$cil"
-  fi
-
-  for rule in \
-    "(allow kernel file_type (system (firmware_load)))" \
-    "(allow kernel self (system (firmware_load)))" \
-    "(allow ueventd file_type (system (firmware_load)))" \
-    "(allow ueventd self (system (firmware_load)))"; do
-    if ! grep -Fq "$rule" "$cil"; then
-      printf '\n%s\n' "$rule" >> "$cil"
-    fi
-  done
-}
-
 write_guacamole_partition() (
   set -o pipefail
   [ -e "$2" ] || exit 1
@@ -272,8 +250,9 @@ fi
 verify_arm64_image_guard
 
 ## AnyKernel install
-dump_boot;
+split_boot
 verify_boot_header_v2
+[ -s "$split_img/ramdisk.cpio" ] || abort "Missing ramdisk in the target boot image. Aborting..."
 boot_template="$bootimg"
 if [ -f "$home/Image" ]; then
   boot_template="$split_img/boot-repack-template.img"
@@ -284,32 +263,7 @@ fi
 rm -f "$split_img/kernel_dtb"
 cp -f "$home/dtb" "$split_img/dtb"
 
-# Patch userdebug_plat_sepolicy.cil for firmware_load without touching adb_debug.prop or ro.debuggable
-if [ ! -s "$ramdisk/userdebug_plat_sepolicy.cil" ] && [ ! -s "$ramdisk/debug_ramdisk/userdebug_plat_sepolicy.cil" ]; then
-  for plat_cil in /system_root/system/etc/selinux/plat_sepolicy.cil /system/etc/selinux/plat_sepolicy.cil; do
-    if [ -s "$plat_cil" ]; then
-      ui_print " " "Seeding /userdebug_plat_sepolicy.cil from $plat_cil..."
-      cp -f "$plat_cil" "$ramdisk/userdebug_plat_sepolicy.cil"
-      chmod 0644 "$ramdisk/userdebug_plat_sepolicy.cil"
-      if [ ! -e "$ramdisk/force_debuggable" ]; then
-        : > "$ramdisk/force_debuggable"
-        chmod 0644 "$ramdisk/force_debuggable"
-      fi
-      break
-    fi
-  done
-fi
-if [ -s "$ramdisk/userdebug_plat_sepolicy.cil" ]; then
-  ui_print " " "Patching /userdebug_plat_sepolicy.cil for firmware_load..."
-  patch_userdebug_sepolicy_cil "$ramdisk/userdebug_plat_sepolicy.cil"
-fi
-if [ -s "$ramdisk/debug_ramdisk/userdebug_plat_sepolicy.cil" ]; then
-  ui_print " " "Patching /debug_ramdisk/userdebug_plat_sepolicy.cil for firmware_load..."
-  patch_userdebug_sepolicy_cil "$ramdisk/debug_ramdisk/userdebug_plat_sepolicy.cil"
-fi
-
 # Install Boot Header v2 boot.img and companion 58-entry identity dtbo.img
-repack_ramdisk
 repack_boot "$boot_template"
 verify_repacked_boot_memory "$home/boot-new.img"
 write_guacamole_boot_pair

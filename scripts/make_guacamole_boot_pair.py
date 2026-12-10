@@ -1327,18 +1327,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
         stock_boot = parse_boot_v2(args.stock_boot.read_bytes())
+        ramdisk = stock_boot.ramdisk
         seed_plat_cil = extract_plat_sepolicy_cil(args.plat_sepolicy_cil, args.system_image)
-        ramdisk_res = patch_ramdisk_sepolicy(stock_boot.ramdisk, seed_plat_cil=seed_plat_cil)
-        print(
-            f"Ramdisk SELinux check: format={ramdisk_res.ramdisk_format.value}, "
-            f"status={ramdisk_res.status.value}, "
-            f"patched_paths={list(ramdisk_res.patched_paths)}, "
-            f"force_debuggable={ramdisk_res.has_force_debuggable}, "
-            f"adb_debug_prop={ramdisk_res.has_adb_debug_prop}, "
-            f"ramdisk={len(ramdisk_res.ramdisk)} bytes"
-        )
+        if seed_plat_cil is not None:
+            ramdisk_res = patch_ramdisk_sepolicy(ramdisk, seed_plat_cil=seed_plat_cil)
+            ramdisk = ramdisk_res.ramdisk
+            print(
+                f"Ramdisk SELinux check: format={ramdisk_res.ramdisk_format.value}, "
+                f"status={ramdisk_res.status.value}, "
+                f"patched_paths={list(ramdisk_res.patched_paths)}, "
+                f"force_debuggable={ramdisk_res.has_force_debuggable}, "
+                f"adb_debug_prop={ramdisk_res.has_adb_debug_prop}, "
+                f"ramdisk={len(ramdisk)} bytes"
+            )
+        else:
+            print(f"Original ramdisk preserved: {len(ramdisk)} bytes")
 
-        ramdisk_padded = align_up(len(ramdisk_res.ramdisk), stock_boot.page_size)
+        ramdisk_padded = align_up(len(ramdisk), stock_boot.page_size)
         efi_required = (
             OOS11_KERNEL_LOAD_OFFSET
             + max(len(raw_image), hdr_image_size)
@@ -1358,7 +1363,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         kernel_payload = image_gz if args.gzip_kernel else raw_image
         kernel_kind = "Image.gz" if args.gzip_kernel else "Image"
-        boot_raw = repack_boot_v2(stock_boot, kernel_payload, ramdisk_res.ramdisk, dtb_bytes)
+        boot_raw = repack_boot_v2(stock_boot, kernel_payload, ramdisk, dtb_bytes)
         boot_out = args.out_dir / "boot.img"
         boot_out.write_bytes(boot_raw)
         print(
