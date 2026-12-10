@@ -34,6 +34,7 @@
 #include <drm/msm_drm.h>
 #include <drm/drm_gem.h>
 
+extern bool dumpstate;
 extern struct fault_attr fail_gem_alloc;
 extern struct fault_attr fail_gem_iova;
 

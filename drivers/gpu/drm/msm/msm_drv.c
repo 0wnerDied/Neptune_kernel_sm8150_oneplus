@@ -1030,7 +1030,7 @@ static const struct of_device_id msm_gpu_match[] = {
 	{ .compatible = "qcom,adreno-3xx" },
 	{ .compatible = "amd,imageon" },
 	{ .compatible = "qcom,kgsl-3d0" },
-	{ },
+	{ .compatible = "" },
 };
 
 static int add_gpu_components(struct device *dev,
