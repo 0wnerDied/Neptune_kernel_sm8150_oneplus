@@ -9,6 +9,7 @@
 #include <linux/kernel.h>
 #include <linux/kref.h>
 #include <linux/module.h>
+#include <linux/msm_audio_calibration.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -31,6 +32,7 @@
 #define ADM_CMDRSP_DEVICE_OPEN_V5	0x00010329
 #define ADM_CMD_DEVICE_CLOSE_V5		0x00010327
 #define ADM_CMD_MATRIX_MAP_ROUTINGS_V5	0x00010325
+#define ADM_CMD_STREAM_DEVICE_MAP_ROUTINGS_V5	0x0001033d
 #define ADM_CMD_SHARED_MEM_MAP_REGIONS	0x00010322
 #define ADM_CMDRSP_SHARED_MEM_MAP_REGIONS	0x00010323
 #define ADM_CMD_SHARED_MEM_UNMAP_REGIONS	0x00010324
@@ -39,7 +41,6 @@
 #define ADM_CMD_SET_PP_PARAMS_V6	0x0001035d
 #define ADM_CAL_TOKEN			BIT(31)
 #define ADM_MEMORY_MAP_SHMEM8_4K_POOL	3
-#define ADM_TOPOLOGY_CAL_TYPE		9
 
 #define TIMEOUT_MS 1000
 #define RESET_COPP_ID 99
@@ -50,6 +51,7 @@
 #define ADM_ULTRA_LOW_LATENCY_DEVICE_SESSION	0x4000
 #define ADM_MATRIX_ID_AUDIO_RX		0
 #define ADM_MATRIX_ID_AUDIO_TX		1
+#define ADM_MATRIX_ID_LISTEN_TX		4
 
 struct q6copp {
 	int afe_port;
@@ -64,6 +66,7 @@ struct q6copp {
 	u8 channel_map[PCM_MAX_NUM_CHANNEL];
 	struct q6adm_audproc_key cal_key;
 	u64 audproc_generation;
+	u64 persistent_generation;
 
 	struct aprv2_ibasic_rsp_result_t result;
 	struct kref refcount;
@@ -570,6 +573,7 @@ EXPORT_SYMBOL_GPL(q6adm_map_cal_slot);
 /**
  * q6adm_set_audproc() - Associate payload metadata with a mapped slot
  * @dev: native Q6ADM APR service device, held by the caller
+ * @type: ADM calibration type
  * @slot: calibration buffer number from the loader
  * @key: borrowed routing metadata for a nonempty payload
  * @format: parameter header format negotiated by the loader
@@ -578,14 +582,16 @@ EXPORT_SYMBOL_GPL(q6adm_map_cal_slot);
  * The caller synchronizes writes to the DMA-BUF before publishing metadata.
  * Return: zero on success or a negative errno.
  */
-int q6adm_set_audproc(struct device *dev, u32 slot, const struct q6adm_audproc_key *key,
+int q6adm_set_audproc(struct device *dev, enum q6adm_calibration_type type, u32 slot,
+		    const struct q6adm_audproc_key *key,
 		    enum q6adm_cal_param_format format, u32 size)
 {
 	struct q6adm_calibration_slot *cal;
 	struct q6adm *adm;
 
 	if (size && (!key || !key->acdb_id || !key->app_type || !key->sample_rate ||
-	    (key->path != Q6ADM_CAL_RX && key->path != Q6ADM_CAL_TX) ||
+	    (key->path != Q6ADM_CAL_RX && key->path != Q6ADM_CAL_TX &&
+	     key->path != Q6ADM_CAL_LSM_TX) ||
 	    (format != Q6ADM_CAL_PARAM_V2 && format != Q6ADM_CAL_PARAM_V3) ||
 	    !IS_ALIGNED(size, sizeof(u32))))
 		return -EINVAL;
@@ -595,7 +601,7 @@ int q6adm_set_audproc(struct device *dev, u32 slot, const struct q6adm_audproc_k
 		return -ENODEV;
 	adm = dev_get_drvdata(dev);
 	guard(mutex)(&adm->lock);
-	cal = q6adm_cal_slot(adm, Q6ADM_CAL_AUDPROC, slot);
+	cal = q6adm_cal_slot(adm, type, slot);
 	if (!cal)
 		return -ENOENT;
 	if (size > cal->buffer.size)
@@ -643,10 +649,10 @@ EXPORT_SYMBOL_GPL(q6adm_unmap_cal_slot);
 /**
  * q6adm_set_legacy_topology() - Set one Android ADM topology record
  * @dev: native Q6ADM APR service device, held by the caller
- * @record: borrowed 52-byte type 9 SET record
+ * @record: borrowed ADM or Listen status-free topology SET record
  * @size: length of the copied record
  *
- * Type 9 has no shared-memory payload. The topology is selected by the
+ * The record has no shared-memory payload. The topology is selected by the
  * device, application and direction when a matching COPP is opened.
  * Return: zero on success or a negative errno.
  */
@@ -656,15 +662,17 @@ int q6adm_set_legacy_topology(struct device *dev, const void *record, size_t siz
 	struct q6adm_device_topology *entry, *selected = NULL;
 	enum q6adm_cal_path path;
 	struct q6adm *adm;
-	u32 slot, topology;
+	u32 type, slot, topology;
 	s32 fd, acdb_id, app_type;
 
 	if (!record || size != sizeof(*wire) || get_unaligned_le32(&wire->size) != size ||
 	    get_unaligned_le32(&wire->version) || get_unaligned_le32(&wire->buffer_version) ||
-	    get_unaligned_le32(&wire->type) != ADM_TOPOLOGY_CAL_TYPE ||
 	    get_unaligned_le32(&wire->type_size) !=
 		size - offsetof(typeof(*wire), buffer_version) ||
 	    get_unaligned_le32(&wire->payload_size))
+		return -EINVAL;
+	type = get_unaligned_le32(&wire->type);
+	if (type != ADM_TOPOLOGY_CAL_TYPE && type != ADM_LSM_TOPOLOGY_CAL_TYPE)
 		return -EINVAL;
 	fd = get_unaligned_le32(&wire->fd);
 	topology = get_unaligned_le32(&wire->topology);
@@ -674,6 +682,11 @@ int q6adm_set_legacy_topology(struct device *dev, const void *record, size_t siz
 	if ((fd != -1 && fd) || !topology || acdb_id <= 0 || app_type <= 0 ||
 	    (path != Q6ADM_CAL_RX && path != Q6ADM_CAL_TX))
 		return -EINVAL;
+	if (type == ADM_LSM_TOPOLOGY_CAL_TYPE) {
+		if (path != Q6ADM_CAL_TX)
+			return -EINVAL;
+		path = Q6ADM_CAL_LSM_TX;
+	}
 
 	slot = get_unaligned_le32(&wire->slot);
 	guard(device)(dev);
@@ -682,7 +695,8 @@ int q6adm_set_legacy_topology(struct device *dev, const void *record, size_t siz
 	adm = dev_get_drvdata(dev);
 	scoped_guard(mutex, &adm->lock) {
 		list_for_each_entry(entry, &adm->device_topologies, node) {
-			if (entry->slot == slot) {
+			if (entry->slot == slot &&
+			    (entry->path == Q6ADM_CAL_LSM_TX) == (path == Q6ADM_CAL_LSM_TX)) {
 				selected = entry;
 				break;
 			}
@@ -826,6 +840,7 @@ static int q6adm_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 			}
 			break;
 		case ADM_CMD_MATRIX_MAP_ROUTINGS_V5:
+		case ADM_CMD_STREAM_DEVICE_MAP_ROUTINGS_V5:
 			adm->result = *result;
 			wake_up(&adm->matrix_map_wait);
 			break;
@@ -1041,7 +1056,8 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	if (key) {
 		if (!key->sample_rate ||
 		    (path == ADM_PATH_PLAYBACK ? key->path != Q6ADM_CAL_RX :
-		     path != ADM_PATH_LIVE_REC || key->path != Q6ADM_CAL_TX))
+		     path != ADM_PATH_LIVE_REC ||
+		     (key->path != Q6ADM_CAL_TX && key->path != Q6ADM_CAL_LSM_TX)))
 			return ERR_PTR(-EINVAL);
 		ret = q6adm_get_topology(adm, key, &topology);
 		if (ret)
@@ -1105,9 +1121,11 @@ int q6adm_get_copp_id(struct q6copp *copp)
 EXPORT_SYMBOL_GPL(q6adm_get_copp_id);
 
 static int q6adm_apply_audproc(struct q6adm *adm, struct q6copp *copp,
-			      enum q6adm_cal_path path)
+			      enum q6adm_cal_path path, enum q6adm_calibration_type type)
 {
 	const struct q6adm_audproc_key *key = &copp->cal_key;
+	u64 *generation = type == Q6ADM_CAL_LSM_PERSISTENT ?
+		&copp->persistent_generation : &copp->audproc_generation;
 	struct q6adm_calibration_slot *cal;
 	struct q6adm_calibration_params_packet pkt = {
 		.hdr = {
@@ -1124,11 +1142,11 @@ static int q6adm_apply_audproc(struct q6adm *adm, struct q6copp *copp,
 		return 0;
 
 	list_for_each_entry(cal, &adm->cal_slots, node) {
-		if (cal->type != Q6ADM_CAL_AUDPROC || !cal->size || cal->key.path != path ||
+		if (cal->type != type || !cal->size || cal->key.path != path ||
 		    cal->key.acdb_id != key->acdb_id ||
 		    cal->key.app_type != key->app_type || cal->key.sample_rate != key->sample_rate)
 			continue;
-		if (cal->generation == copp->audproc_generation)
+		if (cal->generation == *generation)
 			return 0;
 
 		pkt.hdr.opcode = cal->format == Q6ADM_CAL_PARAM_V3 ?
@@ -1140,7 +1158,7 @@ static int q6adm_apply_audproc(struct q6adm *adm, struct q6copp *copp,
 		ret = q6adm_send_calibration(adm, cal->buffer.lease, (struct apr_pkt *)&pkt,
 					    NULL, NULL);
 		if (!ret)
-			copp->audproc_generation = cal->generation;
+			*generation = cal->generation;
 		return ret;
 	}
 
@@ -1153,12 +1171,12 @@ static int q6adm_apply_audproc(struct q6adm *adm, struct q6copp *copp,
  * @dev: Pointer to adm child device.
  * @path: playback or capture path.
  * @payload_map: map between session id and afe ports.
- * @perf_mode: Performace mode.
+ * @listen: Route a Listen session through the ADM Listen matrix.
  *
  * Return: Will be an negative on error or a zero on success.
  */
 int q6adm_matrix_map(struct device *dev, int path,
-		     struct route_payload payload_map, int perf_mode)
+		     struct route_payload payload_map, bool listen)
 {
 	struct q6adm *adm = dev_get_drvdata(dev->parent);
 	struct q6adm_cmd_matrix_map_routings_v5 *route;
@@ -1172,6 +1190,8 @@ int q6adm_matrix_map(struct device *dev, int path,
 	int num_held = 0;
 
 	if (payload_map.num_copps <= 0 || payload_map.num_copps > ARRAY_SIZE(copps))
+		return -EINVAL;
+	if (listen && path != ADM_PATH_LIVE_REC)
 		return -EINVAL;
 	pkt_size = APR_HDR_SIZE + sizeof(*route) + sizeof(*node) +
 		   ALIGN(sizeof(*copps_list) * payload_map.num_copps, sizeof(u32));
@@ -1189,7 +1209,8 @@ int q6adm_matrix_map(struct device *dev, int path,
 					   APR_PKT_VER);
 	pkt->hdr.pkt_size = pkt_size;
 	pkt->hdr.token = 0;
-	pkt->hdr.opcode = ADM_CMD_MATRIX_MAP_ROUTINGS_V5;
+	pkt->hdr.opcode = listen ? ADM_CMD_STREAM_DEVICE_MAP_ROUTINGS_V5 :
+		ADM_CMD_MATRIX_MAP_ROUTINGS_V5;
 	route->num_sessions = 1;
 
 	switch (path) {
@@ -1198,8 +1219,8 @@ int q6adm_matrix_map(struct device *dev, int path,
 		cal_path = Q6ADM_CAL_RX;
 		break;
 	case ADM_PATH_LIVE_REC:
-		route->matrix_id = ADM_MATRIX_ID_AUDIO_TX;
-		cal_path = Q6ADM_CAL_TX;
+		route->matrix_id = listen ? ADM_MATRIX_ID_LISTEN_TX : ADM_MATRIX_ID_AUDIO_TX;
+		cal_path = listen ? Q6ADM_CAL_LSM_TX : Q6ADM_CAL_TX;
 		break;
 	default:
 		dev_err(dev, "Wrong path set[%d]\n", path);
@@ -1250,8 +1271,12 @@ int q6adm_matrix_map(struct device *dev, int path,
 	}
 
 	for (i = 0; i < num_held; i++) {
-		int cal_ret = q6adm_apply_audproc(adm, copps[i], cal_path);
+		int cal_ret = q6adm_apply_audproc(adm, copps[i], cal_path,
+			listen ? Q6ADM_CAL_LSM_AUDPROC : Q6ADM_CAL_AUDPROC);
 
+		if (!cal_ret && listen)
+			cal_ret = q6adm_apply_audproc(adm, copps[i], cal_path,
+						      Q6ADM_CAL_LSM_PERSISTENT);
 		if (cal_ret) {
 			ret = cal_ret;
 			break;
