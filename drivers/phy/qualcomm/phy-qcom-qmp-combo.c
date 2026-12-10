@@ -3978,7 +3978,7 @@ static int qmp_combo_dp_configure(struct phy *phy, union phy_configure_opts *opt
 	mutex_lock(&qmp->phy_mutex);
 
 	memcpy(&qmp->dp_opts, dp_opts, sizeof(*dp_opts));
-	if (qmp->dp_opts.set_voltages) {
+	if (qmp->dp_init_count && qmp->dp_opts.set_voltages) {
 		cfg->configure_dp_tx(qmp);
 		qmp->dp_opts.set_voltages = 0;
 	}
@@ -4180,8 +4180,11 @@ static int qmp_combo_dp_power_on(struct phy *phy)
 	const struct qmp_phy_cfg *cfg = qmp->cfg;
 	void __iomem *tx = qmp->dp_tx;
 	void __iomem *tx2 = qmp->dp_tx2;
+	int ret;
 
-	mutex_lock(&qmp->phy_mutex);
+	guard(mutex)(&qmp->phy_mutex);
+	if (!qmp->dp_init_count)
+		return -EIO;
 
 	qmp_combo_dp_serdes_init(qmp);
 
@@ -4192,11 +4195,13 @@ static int qmp_combo_dp_power_on(struct phy *phy)
 	cfg->configure_dp_tx(qmp);
 
 	/* Configure link rate, swing, etc. */
-	cfg->configure_dp_phy(qmp);
+	ret = cfg->configure_dp_phy(qmp);
+	if (ret) {
+		writel(DP_PHY_PD_CTL_PSR_PWRDN, qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
+		return ret;
+	}
 
 	qmp->dp_powered_on = true;
-
-	mutex_unlock(&qmp->phy_mutex);
 
 	return 0;
 }

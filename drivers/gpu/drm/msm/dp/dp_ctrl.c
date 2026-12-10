@@ -1789,7 +1789,9 @@ static int msm_dp_ctrl_link_clk_enable(struct msm_dp_ctrl *msm_dp_ctrl)
 	if (!ctrl->core_clks_on) {
 		drm_dbg_dp(ctrl->drm_dev, "Enable core clks before link clks\n");
 
-		msm_dp_ctrl_core_clk_enable(msm_dp_ctrl);
+		ret = msm_dp_ctrl_core_clk_enable(msm_dp_ctrl);
+		if (ret)
+			return ret;
 	}
 
 	ret = clk_bulk_prepare_enable(ctrl->num_link_clks, ctrl->link_clks);
@@ -1807,14 +1809,13 @@ static int msm_dp_ctrl_link_clk_enable(struct msm_dp_ctrl *msm_dp_ctrl)
 	return 0;
 }
 
-static void msm_dp_ctrl_link_clk_disable(struct msm_dp_ctrl *msm_dp_ctrl)
+static void msm_dp_ctrl_disable_mainlink_clocks(struct msm_dp_ctrl_private *ctrl)
 {
-	struct msm_dp_ctrl_private *ctrl;
-
-	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
+	if (!ctrl->link_clks_on)
+		return;
 
 	clk_bulk_disable_unprepare(ctrl->num_link_clks, ctrl->link_clks);
-
+	phy_power_off(ctrl->phy);
 	ctrl->link_clks_on = false;
 
 	drm_dbg_dp(ctrl->drm_dev, "disabled link clocks\n");
@@ -1827,21 +1828,32 @@ static void msm_dp_ctrl_link_clk_disable(struct msm_dp_ctrl *msm_dp_ctrl)
 static int msm_dp_ctrl_enable_mainlink_clocks(struct msm_dp_ctrl_private *ctrl,
 					      struct msm_dp_panel *panel)
 {
-	int ret = 0;
 	struct phy *phy = ctrl->phy;
 	const u8 *dpcd = panel->dpcd;
+	int ret;
+
+	if (ctrl->link_clks_on)
+		return 0;
 
 	ctrl->phy_opts.dp.lanes = ctrl->link->link_params.num_lanes;
 	ctrl->phy_opts.dp.link_rate = ctrl->link->link_params.rate / 100;
 	ctrl->phy_opts.dp.ssc = drm_dp_max_downspread(dpcd);
 
-	phy_configure(phy, &ctrl->phy_opts);
-	phy_power_on(phy);
+	ret = phy_configure(phy, &ctrl->phy_opts);
+	if (ret)
+		return ret;
+
+	ret = phy_power_on(phy);
+	if (ret)
+		return ret;
 
 	dev_pm_opp_set_rate(ctrl->dev, ctrl->link->link_params.rate * 1000);
 	ret = msm_dp_ctrl_link_clk_enable(&ctrl->msm_dp_ctrl);
-	if (ret)
+	if (ret) {
+		phy_power_off(phy);
 		DRM_ERROR("Unable to start link clocks. ret=%d\n", ret);
+		return ret;
+	}
 
 	drm_dbg_dp(ctrl->drm_dev, "link rate=%d\n", ctrl->link->link_params.rate);
 
@@ -1994,9 +2006,7 @@ static int msm_dp_ctrl_reinitialize_mainlink(struct msm_dp_ctrl_private *ctrl,
 	 * link clock might have been adjusted as part of the
 	 * link maintenance.
 	 */
-	msm_dp_ctrl_link_clk_disable(&ctrl->msm_dp_ctrl);
-
-	phy_power_off(phy);
+	msm_dp_ctrl_disable_mainlink_clocks(ctrl);
 	/* hw recommended delay before re-enabling clocks */
 	msleep(20);
 
@@ -2016,13 +2026,11 @@ static int msm_dp_ctrl_deinitialize_mainlink(struct msm_dp_ctrl_private *ctrl,
 
 	phy = ctrl->phy;
 
-	msm_dp_ctrl_mainlink_disable(ctrl);
-
-	msm_dp_ctrl_reset(&ctrl->msm_dp_ctrl, panel);
-
-	msm_dp_ctrl_link_clk_disable(&ctrl->msm_dp_ctrl);
-
-	phy_power_off(phy);
+	if (ctrl->link_clks_on) {
+		msm_dp_ctrl_mainlink_disable(ctrl);
+		msm_dp_ctrl_reset(&ctrl->msm_dp_ctrl, panel);
+		msm_dp_ctrl_disable_mainlink_clocks(ctrl);
+	}
 
 	/* aux channel down, reinit phy */
 	phy_exit(phy);
@@ -2348,7 +2356,9 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
 	rate = panel->link_info.rate;
 	pixel_rate = panel->msm_dp_mode.drm_mode.clock;
 
-	msm_dp_ctrl_core_clk_enable(&ctrl->msm_dp_ctrl);
+	rc = msm_dp_ctrl_core_clk_enable(&ctrl->msm_dp_ctrl);
+	if (rc)
+		return rc;
 
 	if (ctrl->link->sink_request & DP_TEST_LINK_PHY_TEST_PATTERN) {
 		drm_dbg_dp(ctrl->drm_dev,
@@ -2646,10 +2656,10 @@ void msm_dp_ctrl_off_link(struct msm_dp_ctrl *msm_dp_ctrl,
 			  struct msm_dp_panel *panel)
 {
 	struct msm_dp_ctrl_private *ctrl;
-	struct phy *phy;
 
 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
-	phy = ctrl->phy;
+	if (!ctrl->link_clks_on)
+		return;
 
 	msm_dp_panel_disable_vsc_sdp(panel);
 
@@ -2657,9 +2667,7 @@ void msm_dp_ctrl_off_link(struct msm_dp_ctrl *msm_dp_ctrl,
 
 	msm_dp_ctrl_reset(&ctrl->msm_dp_ctrl, panel);
 
-	msm_dp_ctrl_link_clk_disable(&ctrl->msm_dp_ctrl);
-
-	phy_power_off(phy);
+	msm_dp_ctrl_disable_mainlink_clocks(ctrl);
 }
 
 irqreturn_t msm_dp_ctrl_isr(struct msm_dp_ctrl *msm_dp_ctrl,
