@@ -228,13 +228,24 @@ static int dsi_mgr_bridge_power_on(struct drm_bridge *bridge)
 {
 	int id = dsi_mgr_bridge_get_id(bridge);
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
-	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
 	struct mipi_dsi_host *host = msm_dsi->host;
 	struct msm_dsi_phy_shared_timings phy_shared_timings[DSI_MAX];
 	bool is_bonded_dsi = IS_BONDED_DSI();
+	struct msm_dsi *other_dsi = is_bonded_dsi ? dsi_mgr_get_other_dsi(id) : NULL;
 	int ret;
 
 	DBG("id=%d", id);
+
+	/* The PHY polls REFGEN_READY during bring-up. */
+	ret = msm_dsi_host_enable_supplies(host);
+	if (ret)
+		return ret;
+
+	if (other_dsi) {
+		ret = msm_dsi_host_enable_supplies(other_dsi->host);
+		if (ret)
+			goto disable_supplies;
+	}
 
 	ret = dsi_mgr_phy_enable(id, phy_shared_timings);
 	if (ret)
@@ -246,12 +257,13 @@ static int dsi_mgr_bridge_power_on(struct drm_bridge *bridge)
 		goto host_on_fail;
 	}
 
-	if (is_bonded_dsi && msm_dsi1) {
-		ret = msm_dsi_host_power_on(msm_dsi1->host,
-				&phy_shared_timings[DSI_1], is_bonded_dsi, msm_dsi1->phy);
+	if (other_dsi) {
+		ret = msm_dsi_host_power_on(other_dsi->host,
+					   &phy_shared_timings[other_dsi->id],
+					   is_bonded_dsi, other_dsi->phy);
 		if (ret) {
-			pr_err("%s: power on host1 failed, %d\n",
-							__func__, ret);
+			pr_err("%s: power on host %d failed, %d\n",
+			       __func__, other_dsi->id, ret);
 			goto host1_on_fail;
 		}
 	}
@@ -261,8 +273,8 @@ static int dsi_mgr_bridge_power_on(struct drm_bridge *bridge)
 	 * that the panel can communicate over the DSI link.
 	 */
 	msm_dsi_host_enable_irq(host);
-	if (is_bonded_dsi && msm_dsi1)
-		msm_dsi_host_enable_irq(msm_dsi1->host);
+	if (other_dsi)
+		msm_dsi_host_enable_irq(other_dsi->host);
 
 	return 0;
 
@@ -271,6 +283,10 @@ host1_on_fail:
 host_on_fail:
 	dsi_mgr_phy_disable(id);
 phy_en_fail:
+	if (other_dsi)
+		msm_dsi_host_disable_supplies(other_dsi->host);
+disable_supplies:
+	msm_dsi_host_disable_supplies(host);
 	return ret;
 }
 
@@ -278,17 +294,19 @@ static void dsi_mgr_bridge_power_off(struct drm_bridge *bridge)
 {
 	int id = dsi_mgr_bridge_get_id(bridge);
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
-	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
+	struct msm_dsi *other_dsi = IS_BONDED_DSI() ? dsi_mgr_get_other_dsi(id) : NULL;
 	struct mipi_dsi_host *host = msm_dsi->host;
-	bool is_bonded_dsi = IS_BONDED_DSI();
 
 	msm_dsi_host_disable_irq(host);
-	if (is_bonded_dsi && msm_dsi1) {
-		msm_dsi_host_disable_irq(msm_dsi1->host);
-		msm_dsi_host_power_off(msm_dsi1->host);
+	if (other_dsi) {
+		msm_dsi_host_disable_irq(other_dsi->host);
+		msm_dsi_host_power_off(other_dsi->host);
 	}
 	msm_dsi_host_power_off(host);
 	dsi_mgr_phy_disable(id);
+	if (other_dsi)
+		msm_dsi_host_disable_supplies(other_dsi->host);
+	msm_dsi_host_disable_supplies(host);
 }
 
 static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
@@ -296,9 +314,9 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
 {
 	int id = dsi_mgr_bridge_get_id(bridge);
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
-	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
 	struct mipi_dsi_host *host = msm_dsi->host;
 	bool is_bonded_dsi = IS_BONDED_DSI();
+	struct msm_dsi *other_dsi = is_bonded_dsi ? dsi_mgr_get_other_dsi(id) : NULL;
 	int ret;
 
 	DBG("id=%d", id);
@@ -319,10 +337,11 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
 		goto host_en_fail;
 	}
 
-	if (is_bonded_dsi && msm_dsi1) {
-		ret = msm_dsi_host_enable(msm_dsi1->host);
+	if (other_dsi) {
+		ret = msm_dsi_host_enable(other_dsi->host);
 		if (ret) {
-			pr_err("%s: enable host1 failed, %d\n", __func__, ret);
+			pr_err("%s: enable host %d failed, %d\n",
+			       __func__, other_dsi->id, ret);
 			goto host1_en_fail;
 		}
 	}
@@ -353,9 +372,8 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
 {
 	int id = dsi_mgr_bridge_get_id(bridge);
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
-	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
+	struct msm_dsi *other_dsi = IS_BONDED_DSI() ? dsi_mgr_get_other_dsi(id) : NULL;
 	struct mipi_dsi_host *host = msm_dsi->host;
-	bool is_bonded_dsi = IS_BONDED_DSI();
 	int ret;
 
 	DBG("id=%d", id);
@@ -371,15 +389,16 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
 	if (ret)
 		pr_err("%s: host %d disable failed, %d\n", __func__, id, ret);
 
-	if (is_bonded_dsi && msm_dsi1) {
-		ret = msm_dsi_host_disable(msm_dsi1->host);
+	if (other_dsi) {
+		ret = msm_dsi_host_disable(other_dsi->host);
 		if (ret)
-			pr_err("%s: host1 disable failed, %d\n", __func__, ret);
+			pr_err("%s: host %d disable failed, %d\n",
+			       __func__, other_dsi->id, ret);
 	}
 
 	msm_dsi_host_disable_irq(host);
-	if (is_bonded_dsi && msm_dsi1)
-		msm_dsi_host_disable_irq(msm_dsi1->host);
+	if (other_dsi)
+		msm_dsi_host_disable_irq(other_dsi->host);
 
 	/* Save PHY status if it is a clock source */
 	msm_dsi_phy_pll_save_state(msm_dsi->phy);
@@ -388,14 +407,17 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
 	if (ret)
 		pr_err("%s: host %d power off failed,%d\n", __func__, id, ret);
 
-	if (is_bonded_dsi && msm_dsi1) {
-		ret = msm_dsi_host_power_off(msm_dsi1->host);
+	if (other_dsi) {
+		ret = msm_dsi_host_power_off(other_dsi->host);
 		if (ret)
-			pr_err("%s: host1 power off failed, %d\n",
-								__func__, ret);
+			pr_err("%s: host %d power off failed, %d\n",
+			       __func__, other_dsi->id, ret);
 	}
 
 	dsi_mgr_phy_disable(id);
+	if (other_dsi)
+		msm_dsi_host_disable_supplies(other_dsi->host);
+	msm_dsi_host_disable_supplies(host);
 }
 
 static void dsi_mgr_bridge_mode_set(struct drm_bridge *bridge,
