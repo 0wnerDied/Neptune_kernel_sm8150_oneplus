@@ -93,6 +93,7 @@ struct dwc3_qcom {
 	struct mutex		lock;
 	bool			use_role_switch;
 	bool			is_suspended;
+	bool			wake_irqs_armed;
 	bool			pm_suspended;
 	bool			vbus_active;
 	bool			host_active;
@@ -552,6 +553,7 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 		for (i = 0; i < qcom->num_ports; i++)
 			qcom->ports[i].usb2_speed = dwc3_qcom_read_usb2_speed(qcom, i);
 		dwc3_qcom_enable_interrupts(qcom);
+		qcom->wake_irqs_armed = true;
 	}
 
 	for (i = qcom->num_clocks - 1; i >= 0; i--)
@@ -566,7 +568,7 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 	return 0;
 }
 
-static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
+static int dwc3_qcom_resume(struct dwc3_qcom *qcom)
 {
 	int ret;
 	int i;
@@ -576,9 +578,6 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	if (!qcom->is_suspended)
 		return 0;
 
-	if (dwc3_qcom_is_host(qcom) && wakeup)
-		dwc3_qcom_disable_interrupts(qcom);
-
 	for (i = 0; i < qcom->num_clocks; i++) {
 		ret = clk_prepare_enable(qcom->clks[i]);
 		if (ret < 0) {
@@ -586,6 +585,11 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 				clk_disable_unprepare(qcom->clks[i]);
 			return ret;
 		}
+	}
+
+	if (qcom->wake_irqs_armed) {
+		dwc3_qcom_disable_interrupts(qcom);
+		qcom->wake_irqs_armed = false;
 	}
 
 	ret = dwc3_qcom_interconnect_enable(qcom);
@@ -1041,10 +1045,9 @@ static int __maybe_unused dwc3_qcom_pm_suspend(struct device *dev)
 static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
 {
 	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
-	bool wakeup = device_may_wakeup(dev);
 	int ret;
 
-	ret = dwc3_qcom_resume(qcom, wakeup);
+	ret = dwc3_qcom_resume(qcom);
 	if (ret)
 		return ret;
 
@@ -1064,7 +1067,7 @@ static int __maybe_unused dwc3_qcom_runtime_resume(struct device *dev)
 {
 	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
 
-	return dwc3_qcom_resume(qcom, true);
+	return dwc3_qcom_resume(qcom);
 }
 
 static const struct dev_pm_ops dwc3_qcom_dev_pm_ops = {
