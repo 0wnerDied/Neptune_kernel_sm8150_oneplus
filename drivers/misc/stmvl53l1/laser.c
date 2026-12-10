@@ -1209,7 +1209,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(stmvl53l1_pm_ops, stmvl53l1_suspend,
 
 static const struct of_device_id stmvl53l1_of_match[] = {
 	{ .compatible = "st,stmvl53l1" },
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, stmvl53l1_of_match);
 
