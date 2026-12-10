@@ -39,6 +39,7 @@ static const struct dm_default_key_cipher {
  * @key: the encryption key to use
  * @key_type: raw or hardware-wrapped encryption key type
  * @max_dun: the maximum DUN that may be used (computed from other params)
+ * @legacy_set_dun: use one-based, target-relative DUNs
  */
 struct default_key_c {
 	struct dm_dev *dev;
@@ -50,6 +51,7 @@ struct default_key_c {
 	struct blk_crypto_key key;
 	enum blk_crypto_key_type key_type;
 	u64 max_dun;
+	bool legacy_set_dun;
 };
 
 static const struct dm_default_key_cipher *
@@ -191,6 +193,7 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	}
 	ti->private = dkc;
 	dkc->key_type = BLK_CRYPTO_KEY_TYPE_RAW;
+	dkc->legacy_set_dun = legacy_set_dun;
 
 	/* <cipher> */
 	dkc->cipher_string = kstrdup(argv[0], GFP_KERNEL);
@@ -298,6 +301,8 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 
 	dkc->max_dun = (dkc->iv_offset + ti->len - 1) >>
 		       (dkc->sector_bits - SECTOR_SHIFT);
+	if (dkc->legacy_set_dun)
+		dkc->max_dun++;
 	dun_bytes = DIV_ROUND_UP(fls64(dkc->max_dun), 8);
 
 	err = blk_crypto_init_key(&dkc->key, key.bytes, key_size,
@@ -330,6 +335,7 @@ out:
 static int default_key_map(struct dm_target *ti, struct bio *bio)
 {
 	const struct default_key_c *dkc = ti->private;
+	struct bio_crypt_ctx *bc = bio_crypt_ctx(bio);
 	sector_t sector_in_target;
 	u64 dun[BLK_CRYPTO_DUN_ARRAY_SIZE] = { 0 };
 
@@ -347,18 +353,14 @@ static int default_key_map(struct dm_target *ti, struct bio *bio)
 	bio->bi_iter.bi_sector = dkc->start + sector_in_target;
 
 	/*
-	 * If the bio should skip dm-default-key (i.e. if it's for an encrypted
-	 * file's contents), or if it doesn't have any data (e.g. if it's a
-	 * DISCARD request), there's nothing more to do.
+	 * Legacy set_dun also handles encrypted file contents to adjust
+	 * their DUNs or add the default key when there is no inline key.
 	 */
-	if (bio_should_skip_dm_default_key(bio) || !bio_has_data(bio))
+	if (!bio_has_data(bio) ||
+	    (bio_should_skip_dm_default_key(bio) && !dkc->legacy_set_dun))
 		return DM_MAPIO_REMAPPED;
 
-	/*
-	 * Else, dm-default-key needs to set this bio's encryption context.
-	 * It must not already have one.
-	 */
-	if (WARN_ON_ONCE(bio_has_crypt_ctx(bio)))
+	if (WARN_ON_ONCE(bc && !dkc->legacy_set_dun))
 		return DM_MAPIO_KILL;
 
 	/* Calculate the DUN and enforce data-unit (crypto sector) alignment. */
@@ -366,6 +368,8 @@ static int default_key_map(struct dm_target *ti, struct bio *bio)
 	if (dun[0] & ((dkc->sector_size >> SECTOR_SHIFT) - 1))
 		return DM_MAPIO_KILL;
 	dun[0] >>= dkc->sector_bits - SECTOR_SHIFT; /* crypto sectors */
+	if (dkc->legacy_set_dun)
+		dun[0]++;
 
 	/*
 	 * This check isn't necessary as we should have calculated max_dun
@@ -373,6 +377,15 @@ static int default_key_map(struct dm_target *ti, struct bio *bio)
 	 */
 	if (WARN_ON_ONCE(dun[0] > dkc->max_dun))
 		return DM_MAPIO_KILL;
+
+	if (bc) {
+		if ((bc->bc_key->crypto_cfg.flags & BLK_CRYPTO_CFG_DUN_FROM_SECTOR) &&
+		    !bc->bc_dun_override) {
+			memcpy(bc->bc_dun, dun, sizeof(bc->bc_dun));
+			bc->bc_dun_override = true;
+		}
+		return DM_MAPIO_REMAPPED;
+	}
 
 	bio_crypt_set_ctx(bio, &dkc->key, dun, GFP_NOIO);
 
@@ -408,6 +421,12 @@ static void default_key_status(struct dm_target *ti, status_type_t type,
 		break;
 
 	case STATUSTYPE_TABLE:
+		if (dkc->legacy_set_dun) {
+			DMEMIT("AES-256-XTS - %s %llu 1 set_dun", dkc->dev->name,
+			       (unsigned long long)dkc->start);
+			break;
+		}
+
 		/* Omit the key for now. */
 		DMEMIT("%s - %llu %s %llu", dkc->cipher_string, dkc->iv_offset,
 		       dkc->dev->name, (unsigned long long)dkc->start);
