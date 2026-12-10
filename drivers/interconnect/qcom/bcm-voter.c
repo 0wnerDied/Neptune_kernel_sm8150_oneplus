@@ -144,14 +144,14 @@ static inline void tcs_cmd_gen(struct tcs_cmd *cmd, u64 vote_x, u64 vote_y,
 
 static void tcs_list_gen(struct bcm_voter *voter, int bucket,
 			 struct tcs_cmd tcs_list[MAX_VCD],
-			 int n[MAX_VCD + 1])
+			 u32 n[MAX_VCD + 1])
 {
 	struct list_head *bcm_list = &voter->commit_list;
 	struct qcom_icc_bcm *bcm;
 	bool commit, wait;
 	size_t idx = 0, batch = 0, cur_vcd_size = 0;
 
-	memset(n, 0, sizeof(int) * (MAX_VCD + 1));
+	memset(n, 0, sizeof(*n) * (MAX_VCD + 1));
 
 	list_for_each_entry(bcm, bcm_list, list) {
 		commit = false;
@@ -266,8 +266,8 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 {
 	struct qcom_icc_bcm *bcm;
 	struct qcom_icc_bcm *bcm_tmp;
-	int commit_idx[MAX_VCD + 1];
-	struct tcs_cmd cmds[MAX_BCMS];
+	u32 commit_idx[MAX_VCD + 1];
+	struct tcs_cmd cmds[MAX_BCMS], sleep_cmds[MAX_BCMS];
 	int ret = 0;
 
 	if (!voter)
@@ -299,8 +299,6 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 	if (!commit_idx[0])
 		goto out;
 
-	rpmh_invalidate(voter->dev);
-
 	ret = rpmh_write_batch(voter->dev, RPMH_ACTIVE_ONLY_STATE,
 			       cmds, commit_idx);
 	if (ret) {
@@ -326,26 +324,13 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 			list_del_init(&bcm->ws_list);
 	}
 
-	if (list_empty(&voter->commit_list))
-		goto out;
-
 	list_sort(NULL, &voter->commit_list, cmp_vcd);
-
 	tcs_list_gen(voter, QCOM_ICC_BUCKET_WAKE, cmds, commit_idx);
+	tcs_list_gen(voter, QCOM_ICC_BUCKET_SLEEP, sleep_cmds, commit_idx);
 
-	ret = rpmh_write_batch(voter->dev, RPMH_WAKE_ONLY_STATE, cmds, commit_idx);
-	if (ret) {
-		pr_err("Error sending WAKE RPMH requests (%d)\n", ret);
-		goto out;
-	}
-
-	tcs_list_gen(voter, QCOM_ICC_BUCKET_SLEEP, cmds, commit_idx);
-
-	ret = rpmh_write_batch(voter->dev, RPMH_SLEEP_STATE, cmds, commit_idx);
-	if (ret) {
-		pr_err("Error sending SLEEP RPMH requests (%d)\n", ret);
-		goto out;
-	}
+	ret = rpmh_write_sleep_wake_batch(voter->dev, sleep_cmds, cmds, commit_idx);
+	if (ret)
+		pr_err("Error caching WAKE/SLEEP RPMH requests (%d)\n", ret);
 
 out:
 	list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list)
