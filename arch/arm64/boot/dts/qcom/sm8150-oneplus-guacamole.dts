@@ -294,6 +294,76 @@
 	};
 
 	thermal-zones {
+
+		pm8150b-bcl-lvl0 {
+			polling-delay-passive = <100>;
+			polling-delay = <0>;
+			thermal-sensors = <&pm8150b_bcl 5>;
+
+			trips {
+				bcl_lvl0: trip0 {
+					temperature = <1>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&bcl_lvl0>;
+					cooling-device = <&cpu4 THERMAL_MAX_LIMIT
+							  THERMAL_MAX_LIMIT>,
+							 <&gpu 2 2>;
+				};
+			};
+		};
+
+		pm8150b-bcl-lvl1 {
+			polling-delay-passive = <100>;
+			polling-delay = <0>;
+			thermal-sensors = <&pm8150b_bcl 6>;
+
+			trips {
+				bcl_lvl1: trip0 {
+					temperature = <1>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&bcl_lvl1>;
+					cooling-device = <&cpu4 THERMAL_MAX_LIMIT
+							  THERMAL_MAX_LIMIT>,
+							 <&cpu7 THERMAL_MAX_LIMIT
+							  THERMAL_MAX_LIMIT>,
+							 <&gpu 4 4>;
+				};
+			};
+		};
+
+		pm8150b-bcl-lvl2 {
+			polling-delay-passive = <100>;
+			polling-delay = <0>;
+			thermal-sensors = <&pm8150b_bcl 7>;
+
+			trips {
+				bcl_lvl2: trip0 {
+					temperature = <1>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&bcl_lvl2>;
+					cooling-device = <&gpu THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>;
+				};
+			};
+		};
+
 		xo-therm {
 			polling-delay-passive = <0>;
 			polling-delay = <0>;
@@ -1060,6 +1130,17 @@
 				      <&pm8150b_adc ADC5_USB_IN_V_16>,
 				      <&pm8150b_adc ADC5_MID_CHG_DIV6>;
 			io-channel-names = "usbin_i", "usbin_v", "mid_voltage";
+		};
+
+		pm8150b_bcl: battery-current-limit@1d00 {
+			compatible = "qcom,bcl-v5";
+			reg = <0x1d00>;
+			interrupts = <0x2 0x1d 0 IRQ_TYPE_EDGE_RISING>,
+				     <0x2 0x1d 1 IRQ_TYPE_EDGE_RISING>,
+				     <0x2 0x1d 2 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "bcl-lvl0", "bcl-lvl1", "bcl-lvl2";
+			#thermal-sensor-cells = <1>;
+			wakeup-source;
 		};
 	};
 };
