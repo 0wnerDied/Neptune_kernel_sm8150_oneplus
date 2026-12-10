@@ -3398,24 +3398,24 @@ static int verify_secure_access(struct kgsl_device *device,
 	struct kgsl_mem_entry *entry, struct dma_buf *dmabuf)
 {
 	bool secure = TEST_FLAG(KGSL_MEMDESC_SECURE, &entry->memdesc.priv);
-	uint32_t *vmid_list = NULL, *perms_list = NULL;
-	uint32_t nelems = 0;
-	int i;
+	int *vmid_list = NULL, *perms_list = NULL;
+	int nelems = 0, i;
 
-	if (mem_buf_dma_buf_copy_vmperm(dmabuf, (int **)&vmid_list,
-		(int **)&perms_list, (int *)&nelems)) {
+	if (mem_buf_dma_buf_copy_vmperm(dmabuf, &vmid_list, &perms_list, &nelems)) {
 		dev_dbg(device->dev, "Skipped access check\n");
 		return 0;
 	}
 
 	/* Check if secure buffer is accessible to CP_PIXEL */
 	for (i = 0; i < nelems; i++) {
-		if  (vmid_list[i] == VMID_CP_PIXEL)
+		if (vmid_list[i] == VMID_CP_PIXEL)
 			break;
 	}
 
 	kfree(vmid_list);
 	kfree(perms_list);
+	if (nelems < 0)
+		return -EINVAL;
 
 	/*
 	 * Do not import a buffer if it is accessible to CP_PIXEL but is being imported as
