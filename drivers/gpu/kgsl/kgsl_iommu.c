@@ -1443,6 +1443,11 @@ static void kgsl_iommu_destroy_default_pagetable(struct kgsl_pagetable *pagetabl
 		if (md->memdesc.flags & KGSL_MEMFLAGS_SECURE)
 			continue;
 
+		/* Context teardown will reclaim the whole detached TTBR0 table. */
+		if (!pt->pgtbl_ops &&
+		    is_lower_address(pagetable->mmu, md->memdesc.gpuaddr))
+			continue;
+
 		kgsl_iommu_default_unmap(pagetable, &md->memdesc);
 	}
 
