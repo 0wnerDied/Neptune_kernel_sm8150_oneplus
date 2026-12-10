@@ -758,7 +758,7 @@ static ssize_t enable_store(struct device *dev, struct device_attribute *attr,
 		return ret;
 	return count;
 }
-static DEVICE_ATTR_WO(enable);
+static DEVICE_ATTR(enable, 0220, NULL, enable_store);
 
 static struct attribute *guacamole_popup_attrs[] = {
 	&dev_attr_direction.attr,
@@ -770,8 +770,170 @@ static struct attribute *guacamole_popup_attrs[] = {
 };
 ATTRIBUTE_GROUPS(guacamole_popup);
 
+static DEFINE_MUTEX(guacamole_popup_active_lock);
+static struct guacamole_popup *guacamole_popup_active;
+static bool guacamole_popup_fallback_extend = true;
+static u16 guacamole_popup_fallback_cal[POPUP_CALIBRATION_FIELDS] = {
+	[POPUP_DOWN_LIMIT] = 170,
+	[POPUP_UP_LIMIT] = 170,
+	[POPUP_BRAKE_DOWN_HALL_DOWN] = 480,
+	[POPUP_BRAKE_DOWN_HALL_UP] = 0,
+	[POPUP_BRAKE_UP_HALL_DOWN] = 0,
+	[POPUP_BRAKE_UP_HALL_UP] = 480,
+	[POPUP_CLOSED_HALL_DOWN] = 500,
+	[POPUP_CLOSED_HALL_UP] = 0,
+	[POPUP_OPEN_HALL_DOWN] = 0,
+	[POPUP_OPEN_HALL_UP] = 500,
+	[POPUP_TRAVEL] = 1500,
+	[POPUP_SENSITIVITY] = GUACAMOLE_POPUP_SENSITIVITY_0P034MT,
+};
+
+static void guacamole_popup_unbind_active(void *data)
+{
+	struct guacamole_popup *motor = data;
+
+	scoped_guard(mutex, &guacamole_popup_active_lock) {
+		if (guacamole_popup_active == motor)
+			guacamole_popup_active = NULL;
+	}
+}
+
+static ssize_t direction_class_show(const struct class *class,
+				    const struct class_attribute *attr,
+				    char *buf)
+{
+	guard(mutex)(&guacamole_popup_active_lock);
+	if (guacamole_popup_active)
+		return direction_show(guacamole_popup_active->dev,
+				      &dev_attr_direction, buf);
+
+	return sysfs_emit(buf, "%u\n", guacamole_popup_fallback_extend);
+}
+
+static ssize_t direction_class_store(const struct class *class,
+				     const struct class_attribute *attr,
+				     const char *buf, size_t count)
+{
+	int direction;
+
+	guard(mutex)(&guacamole_popup_active_lock);
+	if (guacamole_popup_active)
+		return direction_store(guacamole_popup_active->dev,
+				       &dev_attr_direction, buf, count);
+
+	direction = guacamole_popup_parse_command(buf, count);
+	if (direction < 0)
+		return direction;
+
+	guacamole_popup_fallback_extend = direction;
+	return count;
+}
+
+static ssize_t enable_class_store(const struct class *class,
+				  const struct class_attribute *attr,
+				  const char *buf, size_t count)
+{
+	guard(mutex)(&guacamole_popup_active_lock);
+	if (guacamole_popup_active)
+		return enable_store(guacamole_popup_active->dev,
+				    &dev_attr_enable, buf, count);
+
+	return -ENODEV;
+}
+
+static ssize_t hall_calibration_class_show(const struct class *class,
+					   const struct class_attribute *attr,
+					   char *buf)
+{
+	unsigned int i;
+	ssize_t len = 0;
+
+	guard(mutex)(&guacamole_popup_active_lock);
+	if (guacamole_popup_active)
+		return hall_calibration_show(guacamole_popup_active->dev,
+					     &dev_attr_hall_calibration, buf);
+
+	if (!guacamole_popup_fallback_cal[POPUP_TRAVEL])
+		return -ENODATA;
+
+	for (i = 0; i < POPUP_CALIBRATION_FIELDS; i++)
+		len += sysfs_emit_at(buf, len, "%u%c",
+				     guacamole_popup_fallback_cal[i],
+				     i == POPUP_CALIBRATION_FIELDS - 1 ? '\n' : ',');
+
+	return len;
+}
+
+static ssize_t hall_calibration_class_store(const struct class *class,
+					    const struct class_attribute *attr,
+					    const char *buf, size_t count)
+{
+	u16 cal[POPUP_CALIBRATION_FIELDS];
+	int ret;
+
+	guard(mutex)(&guacamole_popup_active_lock);
+	if (guacamole_popup_active)
+		return hall_calibration_store(guacamole_popup_active->dev,
+					      &dev_attr_hall_calibration,
+					      buf, count);
+
+	ret = guacamole_popup_parse_calibration(buf, count, cal);
+	if (ret)
+		return ret;
+
+	memcpy(guacamole_popup_fallback_cal, cal, sizeof(cal));
+	return count;
+}
+
+static ssize_t hall_data_class_show(const struct class *class,
+				    const struct class_attribute *attr,
+				    char *buf)
+{
+	guard(mutex)(&guacamole_popup_active_lock);
+	if (guacamole_popup_active)
+		return hall_data_show(guacamole_popup_active->dev,
+				      &dev_attr_hall_data, buf);
+
+	return sysfs_emit(buf, "0,0\n");
+}
+
+static ssize_t position_class_show(const struct class *class,
+				   const struct class_attribute *attr,
+				   char *buf)
+{
+	guard(mutex)(&guacamole_popup_active_lock);
+	if (guacamole_popup_active)
+		return position_show(guacamole_popup_active->dev,
+				     &dev_attr_position, buf);
+
+	return sysfs_emit(buf, "%u\n", POPUP_POSITION_CLOSED);
+}
+
+static struct class_attribute class_attr_direction =
+	__ATTR(direction, 0644, direction_class_show, direction_class_store);
+static struct class_attribute class_attr_enable =
+	__ATTR(enable, 0220, NULL, enable_class_store);
+static struct class_attribute class_attr_hall_calibration =
+	__ATTR(hall_calibration, 0644, hall_calibration_class_show,
+	       hall_calibration_class_store);
+static struct class_attribute class_attr_hall_data =
+	__ATTR(hall_data, 0444, hall_data_class_show, NULL);
+static struct class_attribute class_attr_position =
+	__ATTR(position, 0444, position_class_show, NULL);
+
+static struct attribute *guacamole_popup_class_attrs[] = {
+	&class_attr_direction.attr,
+	&class_attr_enable.attr,
+	&class_attr_hall_calibration.attr,
+	&class_attr_hall_data.attr,
+	&class_attr_position.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(guacamole_popup_class);
+
 static const struct class guacamole_popup_class = {
 	.name = "motor",
+	.class_groups = guacamole_popup_class_groups,
 };
 
 static void guacamole_popup_unregister_class_dev(void *data)
@@ -877,6 +1039,20 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	platform_set_drvdata(pdev, motor);
+
+	scoped_guard(mutex, &guacamole_popup_active_lock) {
+		mutex_lock(&motor->calibration_lock);
+		memcpy(motor->calibration, guacamole_popup_fallback_cal,
+		       sizeof(motor->calibration));
+		WRITE_ONCE(motor->extend, guacamole_popup_fallback_extend);
+		mutex_unlock(&motor->calibration_lock);
+		guacamole_popup_active = motor;
+	}
+	ret = devm_add_action_or_reset(dev, guacamole_popup_unbind_active, motor);
+	if (ret)
+		return ret;
+
 	motor->class_dev = device_create_with_groups(&guacamole_popup_class, dev,
 						     MKDEV(0, 0), motor,
 						     guacamole_popup_groups,
@@ -890,14 +1066,25 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	platform_set_drvdata(pdev, motor);
-
 	return 0;
 }
 
 static void guacamole_popup_shutdown(struct platform_device *pdev)
 {
-	guacamole_popup_stop_all(platform_get_drvdata(pdev));
+	struct guacamole_popup *motor = platform_get_drvdata(pdev);
+
+	if (guacamole_popup_quiesce(motor, false))
+		return;
+
+	mutex_lock(&motor->calibration_lock);
+	if (motor->calibration[POPUP_TRAVEL] &&
+	    !atomic_read(&motor->hardware_fault)) {
+		WRITE_ONCE(motor->extend, false);
+		guacamole_popup_queue_motion(motor);
+	}
+	mutex_unlock(&motor->calibration_lock);
+
+	flush_work(&motor->move_work);
 }
 
 static int guacamole_popup_suspend(struct device *dev)
