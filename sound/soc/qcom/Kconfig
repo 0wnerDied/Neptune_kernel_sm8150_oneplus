@@ -187,6 +187,15 @@ config SND_SOC_QDSP6_VOICE
 	  The driver supports incoming and outgoing circuit-switched
 	  and IMS modem calls on the stock Android audio card.
 
+config SND_SOC_QDSP6_LSM
+	bool "Qualcomm QDSP6 Listen capture on the OnePlus 7 Pro"
+	depends on SND_SOC_QDSP6_ANDROID_CAL && SND_DYNAMIC_MINORS && SLIMBUS=y
+	help
+	  Expose the Listen capture sessions used by the Android SoundTrigger
+	  HAL to run sound models and capture keyword audio on the ADSP.
+	  The driver uses the legacy PCM interface for model parameters and
+	  routes microphone data through the SlimBus and Listen services.
+
 config SND_SOC_QDSP6_ELLIPTIC
 	bool "Elliptic ultrasound on the OnePlus 7 Pro"
 	depends on SND_SOC_QDSP6_ANDROID_CAL && INPUT_EVDEV=y && PROC_FS

@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include <dt-bindings/sound/qcom,q6lsm.h>
+
+&remoteproc_adsp {
+	glink-edge {
+		apr {
+			q6lsm: service@d {
+				compatible = "qcom,q6lsm";
+				reg = <APR_SVC_LSM>;
+				#sound-dai-cells = <1>;
+				qcom,dma-device = <&audio_dma>;
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+			};
+		};
+	};
+};
+
+&tavil_sound {
+	slim5-tx-dai-link {
+		link-name = "SLIMBUS_5_TX";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_5_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing 0>;
+		};
+
+		codec {
+			sound-dai = <&tavil AIF4_MAD_TX>;
+		};
+	};
+
+	listen1-dai-link {
+		link-name = "Listen 1 Audio Service";
+
+		cpu {
+			sound-dai = <&q6lsm (Q6LSM_PCM_FIRST + 0)>;
+		};
+	};
+
+	listen2-dai-link {
+		link-name = "Listen 2 Audio Service";
+
+		cpu {
+			sound-dai = <&q6lsm (Q6LSM_PCM_FIRST + 1)>;
+		};
+	};
+
+	listen3-dai-link {
+		link-name = "Listen 3 Audio Service";
+
+		cpu {
+			sound-dai = <&q6lsm (Q6LSM_PCM_FIRST + 2)>;
+		};
+	};
+
+	listen4-dai-link {
+		link-name = "Listen 4 Audio Service";
+
+		cpu {
+			sound-dai = <&q6lsm (Q6LSM_PCM_FIRST + 3)>;
+		};
+	};
+
+	listen5-dai-link {
+		link-name = "Listen 5 Audio Service";
+
+		cpu {
+			sound-dai = <&q6lsm (Q6LSM_PCM_FIRST + 4)>;
+		};
+	};
+
+	listen6-dai-link {
+		link-name = "Listen 6 Audio Service";
+
+		cpu {
+			sound-dai = <&q6lsm (Q6LSM_PCM_FIRST + 5)>;
+		};
+	};
+
+	listen7-dai-link {
+		link-name = "Listen 7 Audio Service";
+
+		cpu {
+			sound-dai = <&q6lsm (Q6LSM_PCM_FIRST + 6)>;
+		};
+	};
+
+	listen8-dai-link {
+		link-name = "Listen 8 Audio Service";
+
+		cpu {
+			sound-dai = <&q6lsm (Q6LSM_PCM_FIRST + 7)>;
+		};
+	};
+};

@@ -4,7 +4,8 @@
 
 #include <linux/types.h>
 
-#define Q6ROUTING_LEGACY_BACKENDS 15
+#define Q6ROUTING_LEGACY_BACKENDS 16
+#define Q6ROUTING_COMPONENT_NAME "q6routing-component"
 #define Q6ROUTING_BT_ABR_LINK "SLIMBUS_7 Hostless"
 #define Q6ROUTING_SLIM0_HL_LINK "SLIMBUS_0 Hostless"
 

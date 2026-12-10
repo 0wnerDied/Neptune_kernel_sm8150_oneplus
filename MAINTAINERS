@@ -22198,8 +22198,9 @@ M:	Srinivas Kandagatla <srini@kernel.org>
 L:	linux-sound@vger.kernel.org
 L:	linux-arm-msm@vger.kernel.org
 S:	Supported
-F:	arch/arm64/boot/dts/qcom/sm8150-oneplus-guacamole.dts
+F:	arch/arm64/boot/dts/qcom/sm8150-oneplus-guacamole-listen.dtsi
 F:	arch/arm64/boot/dts/qcom/sm8150-oneplus-guacamole-tavil.dtsi
+F:	arch/arm64/boot/dts/qcom/sm8150-oneplus-guacamole.dts
 F:	Documentation/devicetree/bindings/soc/qcom/qcom,apr*
 F:	Documentation/devicetree/bindings/sound/qcom,*
 F:	drivers/soc/qcom/apr.c

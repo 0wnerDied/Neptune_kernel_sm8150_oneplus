@@ -24,6 +24,7 @@
 #include "q6elliptic.h"
 #include "q6routing.h"
 #include "q6voice.h"
+#include "q6lsm.h"
 
 #define GUACAMOLE_VI_ACDB_ID	102
 
@@ -821,6 +822,12 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 			if (rc)
 				return rc;
 		}
+	}
+	if (dai->id == SLIMBUS_1_TX || dai->id == SLIMBUS_5_TX) {
+		rc = q6lsm_prepare_afe(snd_soc_substream_to_rtd(substream), port, dai->id,
+				      dai_data->port_config[dai->id].slim.sample_rate);
+		if (rc)
+			return rc;
 	}
 	rc = q6afe_port_start(port, NULL);
 	if (rc < 0) {

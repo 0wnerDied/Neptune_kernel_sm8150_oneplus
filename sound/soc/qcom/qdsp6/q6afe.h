@@ -270,9 +270,19 @@ int q6afe_unmap_calibration(struct device *dev, enum q6afe_calibration_type type
 int q6afe_set_common_calibration(struct device *dev, enum q6afe_calibration_type type, u32 slot,
 				u32 acdb_id, u32 rate, bool instance_id_supported, u32 size);
 int q6afe_set_device_topology(struct device *dev, u32 slot, bool capture, u32 acdb_id,
-			      u32 topology);
+			      u32 topology, bool listen);
 int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 				 u32 expected_topology, struct q6afe_calibration_result *result);
+
+struct q6afe_mad_config {
+	u64 enumeration_address;
+	u16 pgd;
+	u16 interface;
+	u16 mode;
+};
+
+int q6afe_prepare_listen(struct q6afe_port *port, u32 acdb_id, u32 rate, bool instance_id,
+			 const struct q6afe_mad_config *mad);
 int q6afe_set_nxp_speaker_re25(struct q6afe_port *port, bool instance_id_supported,
 			       u32 receiver_mohms, u32 speaker_mohms);
 int q6afe_set_quat_vi_feedback(struct device *dev, bool enable, bool instance_id_supported);

@@ -29,7 +29,6 @@
 #include "q6routing.h"
 #include "q6voice.h"
 
-#define DRV_NAME "q6routing-component"
 #define Q6ROUTING_LEGACY_CHANNELS	32
 #define Q6ROUTING_LEGACY_CHANNEL_MAX	34
 
@@ -475,6 +474,7 @@ static const struct {
 	{ { 9, "RT_PROXY_DAI_001_RX" }, AFE_PCM_RX },
 	{ { 10, "RT_PROXY_DAI_002_TX" }, AFE_PCM_TX },
 	{ { 21, "SLIMBUS_1_TX" }, SLIMBUS_1_TX },
+	{ { 29, "SLIMBUS_5_TX" }, SLIMBUS_5_TX },
 	{ { 30, "SLIMBUS_6_RX" }, SLIMBUS_6_RX },
 	{ { 32, "SLIMBUS_7_RX" }, SLIMBUS_7_RX },
 	{ { 33, "SLIMBUS_7_TX" }, SLIMBUS_7_TX },
@@ -2016,7 +2016,7 @@ static const struct snd_soc_component_driver msm_soc_routing_component = {
 	.probe = msm_routing_probe,
 	.probe_order = SND_SOC_COMP_ORDER_LATE,
 	.fixup_controls = q6routing_fixup_controls,
-	.name = DRV_NAME,
+	.name = Q6ROUTING_COMPONENT_NAME,
 	.hw_params = routing_hw_params,
 	.dapm_widgets = msm_qdsp6_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(msm_qdsp6_widgets),

@@ -2779,3 +2779,4 @@
 #include "sm8150-oneplus-guacamole-display.dtsi"
 #include "sm8150-oneplus-guacamole-modem.dtsi"
 #include "sm8150-oneplus-guacamole-bluetooth.dtsi"
+#include "sm8150-oneplus-guacamole-listen.dtsi"

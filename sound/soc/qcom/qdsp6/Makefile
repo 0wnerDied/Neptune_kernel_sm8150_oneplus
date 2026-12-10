@@ -15,6 +15,8 @@ obj-$(CONFIG_SND_SOC_QDSP6_ASM_DAI) += q6dsp-dma.o q6asm-dai.o
 obj-$(CONFIG_SND_SOC_QDSP6_ANDROID_CAL) += q6android-cal.o
 snd-q6voice-y := q6voice.o q6voice-pcm.o q6voice-cal.o
 obj-$(CONFIG_SND_SOC_QDSP6_VOICE) += snd-q6voice.o
+snd-q6lsm-y := q6lsm.o q6lsm-pcm.o
+obj-$(CONFIG_SND_SOC_QDSP6_LSM) += snd-q6lsm.o
 obj-$(CONFIG_SND_SOC_QDSP6_ELLIPTIC) += q6elliptic.o
 
 obj-$(CONFIG_SND_SOC_QDSP6_APM) += snd-q6apm.o
