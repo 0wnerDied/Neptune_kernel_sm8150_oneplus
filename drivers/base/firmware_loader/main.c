@@ -471,6 +471,13 @@ static int fw_decompress_xz(struct device *dev, struct fw_priv *fw_priv,
 static char fw_path_para[256];
 static const char * const fw_path[] = {
 	fw_path_para,
+	"/vendor/firmware_mnt/image",
+	"/vendor/firmware",
+	"/vendor/odm/firmware",
+	"/odm/firmware",
+	"/odm/vendor/firmware",
+	"/vendor/etc/firmware",
+	"/vendor/bt_firmware/image",
 	"/lib/firmware/updates/" UTS_RELEASE,
 	"/lib/firmware/updates",
 	"/lib/firmware/" UTS_RELEASE,
@@ -512,82 +519,106 @@ fw_get_filesystem_firmware(struct device *device, struct fw_priv *fw_priv,
 
 	wait_for_initramfs();
 	for (i = 0; i < ARRAY_SIZE(fw_path); i++) {
-		size_t file_size = 0;
-		size_t *file_size_ptr = NULL;
+		const char *dir = fw_path[i];
+		const char *end;
 
 		/* skip the unset customized path */
-		if (!fw_path[i][0])
+		if (!dir[0])
 			continue;
 
 		/* strip off \n from customized path */
-		maxlen = strlen(fw_path[i]);
+		maxlen = strlen(dir);
 		if (i == 0) {
-			nt = strchr(fw_path[i], '\n');
+			nt = strchr(dir, '\n');
 			if (nt)
-				maxlen = nt - fw_path[i];
+				maxlen = nt - dir;
 		}
+		end = dir + maxlen;
 
-		len = snprintf(path, PATH_MAX, "%.*s/%s%s",
-			       maxlen, fw_path[i],
-			       fw_priv->fw_name, suffix);
-		if (len >= PATH_MAX) {
-			rc = -ENAMETOOLONG;
-			break;
-		}
+		do {
+			const char *seg_end = (i == 0) ?
+				memchr(dir, ':', end - dir) : NULL;
+			int seg_len = seg_end ? (seg_end - dir) : (end - dir);
+			size_t file_size = 0;
+			size_t *file_size_ptr = NULL;
 
-		fw_priv->size = 0;
-
-		/*
-		 * The total file size is only examined when doing a partial
-		 * read; the "full read" case needs to fail if the whole
-		 * firmware was not completely loaded.
-		 */
-		if ((fw_priv->opt_flags & FW_OPT_PARTIAL) && buffer)
-			file_size_ptr = &file_size;
-
-		/* load firmware files from the mount namespace of init */
-		rc = kernel_read_file_from_path_initns(path, fw_priv->offset,
-						       &buffer, msize,
-						       file_size_ptr,
-						       READING_FIRMWARE);
-		if (rc < 0) {
-			if (!(fw_priv->opt_flags & FW_OPT_NO_WARN)) {
-				if (rc != -ENOENT)
-					dev_warn(device,
-						 "loading %s failed with error %d\n",
-						 path, rc);
-				else
-					dev_dbg(device,
-						"loading %s failed for no such file or directory.\n",
-						path);
-			}
-			continue;
-		}
-		size = rc;
-		rc = 0;
-
-		dev_dbg(device, "Loading firmware from %s\n", path);
-		if (decompress) {
-			dev_dbg(device, "f/w decompressing %s\n",
-				fw_priv->fw_name);
-			rc = decompress(device, fw_priv, size, buffer);
-			/* discard the superfluous original content */
-			vfree(buffer);
-			buffer = NULL;
-			if (rc) {
-				fw_free_paged_buf(fw_priv);
+			if (!seg_len) {
+				if (!seg_end)
+					break;
+				dir = seg_end + 1;
 				continue;
 			}
-		} else {
-			dev_dbg(device, "direct-loading %s\n",
-				fw_priv->fw_name);
-			if (!fw_priv->data)
-				fw_priv->data = buffer;
-			fw_priv->size = size;
-		}
-		fw_state_done(fw_priv);
-		break;
+
+			len = snprintf(path, PATH_MAX, "%.*s/%s%s",
+				       seg_len, dir,
+				       fw_priv->fw_name, suffix);
+			if (len >= PATH_MAX) {
+				rc = -ENAMETOOLONG;
+				goto out;
+			}
+
+			fw_priv->size = 0;
+
+			/*
+			 * The total file size is only examined when doing a partial
+			 * read; the "full read" case needs to fail if the whole
+			 * firmware was not completely loaded.
+			 */
+			if ((fw_priv->opt_flags & FW_OPT_PARTIAL) && buffer)
+				file_size_ptr = &file_size;
+
+			/* load firmware files from the mount namespace of init */
+			rc = kernel_read_file_from_path_initns(path,
+							       fw_priv->offset,
+							       &buffer, msize,
+							       file_size_ptr,
+							       READING_FIRMWARE);
+			if (rc < 0) {
+				if (!(fw_priv->opt_flags & FW_OPT_NO_WARN)) {
+					if (rc != -ENOENT)
+						dev_warn(device,
+							 "loading %s failed with error %d\n",
+							 path, rc);
+					else
+						dev_dbg(device,
+							"loading %s failed for no such file or directory.\n",
+							path);
+				}
+				if (!seg_end)
+					break;
+				dir = seg_end + 1;
+				continue;
+			}
+			size = rc;
+			rc = 0;
+
+			dev_dbg(device, "Loading firmware from %s\n", path);
+			if (decompress) {
+				dev_dbg(device, "f/w decompressing %s\n",
+					fw_priv->fw_name);
+				rc = decompress(device, fw_priv, size, buffer);
+				/* discard the superfluous original content */
+				vfree(buffer);
+				buffer = NULL;
+				if (rc) {
+					fw_free_paged_buf(fw_priv);
+					if (!seg_end)
+						break;
+					dir = seg_end + 1;
+					continue;
+				}
+			} else {
+				dev_dbg(device, "direct-loading %s\n",
+					fw_priv->fw_name);
+				if (!fw_priv->data)
+					fw_priv->data = buffer;
+				fw_priv->size = size;
+			}
+			fw_state_done(fw_priv);
+			goto out;
+		} while (dir < end);
 	}
+out:
 	__putname(path);
 
 	return rc;
