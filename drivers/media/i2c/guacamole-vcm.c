@@ -301,7 +301,7 @@ static const struct of_device_id guacamole_vcm_of_match[] = {
 	{ .compatible = "oneplus,guacamole-imx586-vcm", .data = &guacamole_main_vcm },
 	{ .compatible = "oneplus,guacamole-s5k3m5-vcm", .data = &guacamole_telephoto_vcm },
 	{ .compatible = "oneplus,guacamole-imx481-vcm", .data = &guacamole_ultrawide_vcm },
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, guacamole_vcm_of_match);
 
