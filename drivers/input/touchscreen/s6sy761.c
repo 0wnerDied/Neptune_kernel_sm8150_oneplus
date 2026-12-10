@@ -1975,7 +1975,6 @@ static int s6sy761_probe(struct i2c_client *client)
 		sizeof(sdata->coord_buf));
 	sdata->panel_state = samsung_oneplus_panel_get_power_state();
 	sdata->panel_blanked = sdata->panel_state != MSM_DPU_PANEL_ON;
-	sdata->gesture_master = false;
 	sdata->gesture_mask = S6SY761_GESTURE_ALL_MASK;
 	atomic_set(&sdata->target_vrefresh, oneplus_panel_get_refresh_rate());
 
@@ -1988,6 +1987,9 @@ static int s6sy761_probe(struct i2c_client *client)
 					      sdata);
 		if (err)
 			return err;
+
+		/* Android sets the individual gesture switches directly. */
+		sdata->gesture_master = true;
 	}
 
 	sdata->regulators[S6SY761_REGULATOR_VDD].supply = "vdd";
