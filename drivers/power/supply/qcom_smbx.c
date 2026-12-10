@@ -2257,6 +2257,10 @@ static int smb5_apply_pd_contract(void *data,
 	if (ret)
 		goto restore;
 
+	ret = smb5_sync_input_suspend_locked(chip);
+	if (ret)
+		goto restore;
+
 	raw = contract->ma / (SMB5_ICL_STEP_UA / 1000U);
 	ret = smb5_pd_write_icl(chip, raw);
 	if (ret)
@@ -2274,7 +2278,6 @@ static int smb5_apply_pd_contract(void *data,
 	if (ret)
 		goto restore;
 
-	smb5_sync_input_suspend_locked(chip);
 	if (!pd->pps_disabled && chip->pd_supply &&
 	    !power_supply_get_property_direct(chip->pd_supply,
 					      POWER_SUPPLY_PROP_PD_ACTIVE,
