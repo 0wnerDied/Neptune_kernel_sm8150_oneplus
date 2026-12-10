@@ -10,6 +10,10 @@
 #include <stdint.h>
 #endif
 
+/* Android passthrough V2 uses flags2 and the last word of fuse_open_out. */
+#define FUSE_PASSTHROUGH_V2_EXT		(1U << 31)
+#define FUSE_DEV_IOC_PASSTHROUGH_OPEN_V2	_IOW(FUSE_DEV_IOC_MAGIC, 126, uint32_t)
+
 #define FUSE_ACTION_KEEP	0
 #define FUSE_ACTION_REMOVE	1
 #define FUSE_ACTION_REPLACE	2

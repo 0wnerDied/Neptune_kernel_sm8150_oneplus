@@ -53,8 +53,7 @@ static int fuse_backing_id_alloc(struct fuse_conn *fc, struct fuse_backing *fb)
 	return id;
 }
 
-static struct fuse_backing *fuse_backing_id_remove(struct fuse_conn *fc,
-						   int id)
+struct fuse_backing *fuse_backing_take(struct fuse_conn *fc, int id)
 {
 	struct fuse_backing *fb;
 
@@ -80,7 +79,8 @@ void fuse_backing_files_free(struct fuse_conn *fc)
 	idr_destroy(&fc->backing_files_map);
 }
 
-int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map)
+int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map,
+		      bool v2)
 {
 	struct file *file;
 	struct super_block *backing_sb;
@@ -88,6 +88,9 @@ int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map)
 	int res;
 
 	pr_debug("%s: fd=%d flags=0x%x\n", __func__, map->fd, map->flags);
+
+	if (v2 != fc->passthrough_v2)
+		return -EOPNOTSUPP;
 
 	/* TODO: relax CAP_SYS_ADMIN once backing files are visible to lsof */
 	/* Android already restricts access here, and we don't want to grant extra
@@ -102,10 +105,12 @@ int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map)
 	if (map->flags || map->padding)
 		goto out;
 
-	file = fget_raw(map->fd);
+	file = v2 ? fget(map->fd) : fget_raw(map->fd);
 	res = -EBADF;
 	if (!file)
 		goto out;
+	if (v2 && (!file->f_op->read_iter || !file->f_op->write_iter))
+		goto out_fput;
 
 	/* read/write/splice/mmap passthrough only relevant for regular files */
 	res = d_is_dir(file->f_path.dentry) ? -EISDIR : -EINVAL;
@@ -149,6 +154,9 @@ int fuse_backing_close(struct fuse_conn *fc, int backing_id)
 
 	pr_debug("%s: backing_id=%d\n", __func__, backing_id);
 
+	if (fc->passthrough_v2)
+		return -EOPNOTSUPP;
+
 	/* TODO: relax CAP_SYS_ADMIN once backing files are visible to lsof */
 	/* Android already restricts access here, and we don't want to grant extra
 	 * Permissions to the daemon */
@@ -163,7 +171,7 @@ int fuse_backing_close(struct fuse_conn *fc, int backing_id)
 		goto out;
 
 	err = -ENOENT;
-	fb = fuse_backing_id_remove(fc, backing_id);
+	fb = fuse_backing_take(fc, backing_id);
 	if (!fb)
 		goto out;
 

@@ -401,7 +401,10 @@ struct fuse_release_args {
 
 union fuse_file_args {
 	/* Used during open() */
-	struct fuse_open_out open_outarg;
+	struct {
+		struct fuse_open_out open_outarg;
+		struct fuse_backing *v2_backing;
+	};
 	/* Used during release() */
 	struct fuse_release_args release_args;
 };
@@ -460,6 +463,7 @@ struct fuse_fs_context {
 	bool no_control:1;
 	bool no_force_umount:1;
 	bool legacy_opts_show:1;
+	bool allow_passthrough_v2:1;
 	enum fuse_dax_mode dax_mode;
 	bool no_daemon:1;
 	unsigned int max_read;
@@ -780,6 +784,12 @@ struct fuse_conn {
 	/** @passthrough: Passthrough support for read/write IO */
 	unsigned int passthrough:1;
 
+	/** @allow_passthrough_v2: The mount can offer Android passthrough V2 */
+	unsigned int allow_passthrough_v2:1;
+
+	/** @passthrough_v2: Android one-shot backing registration */
+	unsigned int passthrough_v2:1;
+
 	/** @use_pages_for_kvec_io: Use pages instead of pointer for kernel I/O */
 	unsigned int use_pages_for_kvec_io:1;
 
@@ -1025,6 +1035,7 @@ void fuse_read_args_fill(struct fuse_io_args *ia, struct file *file, loff_t pos,
 
 struct fuse_file *fuse_file_alloc(struct fuse_mount *fm, bool release);
 void fuse_file_free(struct fuse_file *ff);
+void fuse_file_set_open_reply(struct fuse_file *ff, bool isdir);
 int fuse_finish_open(struct inode *inode, struct file *file);
 
 void fuse_sync_release(struct fuse_inode *fi, struct fuse_file *ff,
@@ -1349,6 +1360,7 @@ void fuse_file_release(struct inode *inode, struct fuse_file *ff,
 struct fuse_backing *fuse_backing_get(struct fuse_backing *fb);
 void fuse_backing_put(struct fuse_backing *fb);
 struct fuse_backing *fuse_backing_lookup(struct fuse_conn *fc, int backing_id);
+struct fuse_backing *fuse_backing_take(struct fuse_conn *fc, int backing_id);
 #else
 
 static inline struct fuse_backing *fuse_backing_get(struct fuse_backing *fb)
@@ -1361,6 +1373,12 @@ static inline void fuse_backing_put(struct fuse_backing *fb)
 }
 static inline struct fuse_backing *fuse_backing_lookup(struct fuse_conn *fc,
 						       int backing_id)
+{
+	return NULL;
+}
+
+static inline struct fuse_backing *fuse_backing_take(struct fuse_conn *fc,
+						     int backing_id)
 {
 	return NULL;
 }

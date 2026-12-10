@@ -2384,11 +2384,12 @@ static long fuse_dev_ioctl_clone(struct file *file, __u32 __user *argp)
 	return 0;
 }
 
-static long fuse_dev_ioctl_backing_open(struct file *file,
-					struct fuse_backing_map __user *argp)
+static long fuse_dev_ioctl_backing_open(struct file *file, void __user *argp,
+					bool v2)
 {
 	struct fuse_dev *fud = fuse_get_dev(file);
-	struct fuse_backing_map map;
+	struct fuse_backing_map map = {};
+	struct fuse_chan *fch;
 
 	if (IS_ERR(fud))
 		return PTR_ERR(fud);
@@ -2396,10 +2397,19 @@ static long fuse_dev_ioctl_backing_open(struct file *file,
 	if (!IS_ENABLED(CONFIG_FUSE_PASSTHROUGH))
 		return -EOPNOTSUPP;
 
-	if (copy_from_user(&map, argp, sizeof(map)))
+	fch = fud->chan;
+	if (v2) {
+		/* Pairs with the publication of the INIT reply. */
+		if (!smp_load_acquire(&fch->initialized) ||
+		    !READ_ONCE(fch->connected) || READ_ONCE(fch->conn_refused))
+			return -EPERM;
+		if (get_user(map.fd, (__s32 __user *)argp))
+			return -EFAULT;
+	} else if (copy_from_user(&map, argp, sizeof(map))) {
 		return -EFAULT;
+	}
 
-	return fuse_backing_open(fud->chan->conn, &map);
+	return fuse_backing_open(fch->conn, &map, v2);
 }
 
 static long fuse_dev_ioctl_backing_close(struct file *file, __u32 __user *argp)
@@ -2440,7 +2450,10 @@ static long fuse_dev_ioctl(struct file *file, unsigned int cmd,
 		return fuse_dev_ioctl_clone(file, argp);
 
 	case FUSE_DEV_IOC_BACKING_OPEN:
-		return fuse_dev_ioctl_backing_open(file, argp);
+		return fuse_dev_ioctl_backing_open(file, argp, false);
+
+	case FUSE_DEV_IOC_PASSTHROUGH_OPEN_V2:
+		return fuse_dev_ioctl_backing_open(file, argp, true);
 
 	case FUSE_DEV_IOC_BACKING_CLOSE:
 		return fuse_dev_ioctl_backing_close(file, argp);
