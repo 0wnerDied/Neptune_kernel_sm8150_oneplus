@@ -20,7 +20,9 @@
 #include <linux/compiler.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_platform.h>
 #include <linux/mm.h>
+#include <generated/utsrelease.h>
 
 #include "internal.h"
 #include "ram_internal.h"
@@ -86,6 +88,7 @@ struct ramoops_context {
 	struct persistent_ram_zone *cprz;	/* Console zone */
 	struct persistent_ram_zone **fprzs;	/* Ftrace zones */
 	struct persistent_ram_zone *mprz;	/* PMSG zone */
+	struct persistent_ram_zone *devprz;	/* Device info zone */
 	phys_addr_t phys_addr;
 	unsigned long size;
 	unsigned int memtype;
@@ -93,6 +96,7 @@ struct ramoops_context {
 	size_t console_size;
 	size_t ftrace_size;
 	size_t pmsg_size;
+	size_t devinfo_size;
 	u32 flags;
 	struct persistent_ram_ecc_info ecc_info;
 	unsigned int max_dump_cnt;
@@ -103,6 +107,7 @@ struct ramoops_context {
 	unsigned int max_ftrace_cnt;
 	unsigned int ftrace_read_cnt;
 	unsigned int pmsg_read_cnt;
+	struct device *bound_dev;
 	struct pstore_info pstore;
 };
 
@@ -480,6 +485,8 @@ static void ramoops_free_przs(struct ramoops_context *cxt)
 		cxt->fprzs = NULL;
 		cxt->max_ftrace_cnt = 0;
 	}
+
+	persistent_ram_free(&cxt->devprz);
 }
 
 static int ramoops_init_przs(const char *name,
@@ -532,7 +539,8 @@ static int ramoops_init_przs(const char *name,
 	}
 
 	zone_sz = mem_sz / *cnt;
-	zone_sz = ALIGN_DOWN(zone_sz, 2);
+	if (!cxt->devinfo_size)
+		zone_sz = ALIGN_DOWN(zone_sz, 2);
 	if (!zone_sz) {
 		dev_err(dev, "%s zone size == 0\n", name);
 		goto fail;
@@ -691,6 +699,7 @@ static int ramoops_parse_dt(struct platform_device *pdev,
 	parse_u32("console-size", pdata->console_size, 0);
 	parse_u32("ftrace-size", pdata->ftrace_size, 0);
 	parse_u32("pmsg-size", pdata->pmsg_size, 0);
+	parse_u32("devinfo-size", pdata->devinfo_size, 0);
 	parse_u32("ecc-size", pdata->ecc_info.ecc_size, 0);
 	parse_u32("flags", pdata->flags, 0);
 	parse_u32("max-reason", pdata->max_reason, pdata->max_reason);
@@ -731,12 +740,12 @@ static int ramoops_probe(struct platform_device *pdev)
 	int err = -EINVAL;
 
 	/*
-	 * Only a single ramoops area allowed at a time, so fail extra
-	 * probes.
+	 * Only a single ramoops area allowed at a time; silently skip later
+	 * DT reserved-memory platform devices once early init has bound.
 	 */
-	if (cxt->max_dump_cnt) {
-		pr_err("already initialized\n");
-		goto fail_out;
+	if (cxt->bound_dev || cxt->max_dump_cnt) {
+		pr_debug("already initialized\n");
+		return 0;
 	}
 
 	if (dev_of_node(dev) && !pdata) {
@@ -756,7 +765,8 @@ static int ramoops_probe(struct platform_device *pdev)
 	}
 
 	if (!pdata->mem_size || (!pdata->record_size && !pdata->console_size &&
-			!pdata->ftrace_size && !pdata->pmsg_size)) {
+			!pdata->ftrace_size && !pdata->pmsg_size &&
+			!pdata->devinfo_size)) {
 		pr_err("The memory size and the record/console size must be "
 			"non-zero\n");
 		err = -EINVAL;
@@ -771,6 +781,8 @@ static int ramoops_probe(struct platform_device *pdev)
 		pdata->ftrace_size = rounddown_pow_of_two(pdata->ftrace_size);
 	if (pdata->pmsg_size && !is_power_of_2(pdata->pmsg_size))
 		pdata->pmsg_size = rounddown_pow_of_two(pdata->pmsg_size);
+	if (pdata->devinfo_size && !is_power_of_2(pdata->devinfo_size))
+		pdata->devinfo_size = rounddown_pow_of_two(pdata->devinfo_size);
 
 	cxt->size = pdata->mem_size;
 	cxt->phys_addr = pdata->mem_address;
@@ -779,13 +791,14 @@ static int ramoops_probe(struct platform_device *pdev)
 	cxt->console_size = pdata->console_size;
 	cxt->ftrace_size = pdata->ftrace_size;
 	cxt->pmsg_size = pdata->pmsg_size;
+	cxt->devinfo_size = pdata->devinfo_size;
 	cxt->flags = pdata->flags;
 	cxt->ecc_info = pdata->ecc_info;
 
 	paddr = cxt->phys_addr;
 
 	dump_mem_sz = cxt->size - cxt->console_size - cxt->ftrace_size
-			- cxt->pmsg_size;
+			- cxt->pmsg_size - cxt->devinfo_size;
 	err = ramoops_init_przs("dmesg", dev, cxt, &cxt->dprzs, &paddr,
 				dump_mem_sz, cxt->record_size,
 				&cxt->max_dump_cnt, 0, 0);
@@ -794,11 +807,6 @@ static int ramoops_probe(struct platform_device *pdev)
 
 	err = ramoops_init_prz("console", dev, cxt, &cxt->cprz, &paddr,
 			       cxt->console_size, 0);
-	if (err)
-		goto fail_init;
-
-	err = ramoops_init_prz("pmsg", dev, cxt, &cxt->mprz, &paddr,
-				cxt->pmsg_size, 0);
 	if (err)
 		goto fail_init;
 
@@ -812,6 +820,21 @@ static int ramoops_probe(struct platform_device *pdev)
 					? PRZ_FLAG_NO_LOCK : 0);
 	if (err)
 		goto fail_init;
+
+	err = ramoops_init_prz("pmsg", dev, cxt, &cxt->mprz, &paddr,
+				cxt->pmsg_size, 0);
+	if (err)
+		goto fail_init;
+
+	err = ramoops_init_prz("devinfo", dev, cxt, &cxt->devprz, &paddr,
+			       cxt->devinfo_size, 0);
+	if (err)
+		goto fail_init;
+	if (cxt->devprz) {
+		static const char banner[] = "Linux " UTS_RELEASE "\n";
+
+		persistent_ram_write(cxt->devprz, banner, sizeof(banner) - 1);
+	}
 
 	cxt->pstore.data = cxt;
 	/*
@@ -847,11 +870,16 @@ static int ramoops_probe(struct platform_device *pdev)
 		}
 	}
 
+	if (cxt->cprz)
+		persistent_ram_write(cxt->cprz, "====0.000000-D\n", 15);
+
 	err = pstore_register(&cxt->pstore);
 	if (err) {
 		pr_err("registering with pstore failed\n");
 		goto fail_buf;
 	}
+
+	cxt->bound_dev = dev;
 
 	/*
 	 * Update the module parameter variables as well so they are visible
@@ -887,12 +915,16 @@ static void ramoops_remove(struct platform_device *pdev)
 {
 	struct ramoops_context *cxt = &oops_cxt;
 
+	if (&pdev->dev != cxt->bound_dev)
+		return;
+
 	pstore_unregister(&cxt->pstore);
 
 	kvfree(cxt->pstore.buf);
 	cxt->pstore.bufsize = 0;
 
 	ramoops_free_przs(cxt);
+	cxt->bound_dev = NULL;
 }
 
 static const struct of_device_id dt_match[] = {
@@ -975,18 +1007,35 @@ static void __init ramoops_register_dummy(void)
 	}
 }
 
+static void __init ramoops_populate_dt(void)
+{
+	struct device_node *rmem __free(device_node) =
+		of_find_node_by_path("/reserved-memory");
+
+	if (!rmem)
+		return;
+
+	for_each_available_child_of_node_scoped(rmem, child) {
+		if (of_device_is_compatible(child, "ramoops"))
+			of_platform_device_create(child, NULL, NULL);
+	}
+}
+
 static int __init ramoops_init(void)
 {
 	int ret;
 
 	ramoops_register_dummy();
 	ret = platform_driver_register(&ramoops_driver);
-	if (ret != 0)
+	if (ret != 0) {
 		ramoops_unregister_dummy();
+		return ret;
+	}
 
-	return ret;
+	ramoops_populate_dt();
+	return 0;
 }
-postcore_initcall(ramoops_init);
+pure_initcall(ramoops_init);
 
 static void __exit ramoops_exit(void)
 {
