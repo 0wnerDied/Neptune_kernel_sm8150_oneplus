@@ -1197,7 +1197,7 @@ static const struct of_device_id __maybe_unused ignore_list[] = {
 	{ .compatible = "qcom,sdx55-ipa-virt" },
 	{ .compatible = "qcom,sm8150-ipa-virt" },
 	{ .compatible = "qcom,sm8250-ipa-virt" },
-	{}
+	{ .compatible = "" },
 };
 
 static int of_count_icc_providers(struct device_node *np)
