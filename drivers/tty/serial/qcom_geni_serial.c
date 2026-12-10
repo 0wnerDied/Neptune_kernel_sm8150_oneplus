@@ -20,7 +20,6 @@
 #include <linux/limits.h>
 #include <linux/module.h>
 #include <linux/of.h>
-#include <linux/of_fdt.h>
 #include <linux/panic_notifier.h>
 #include <linux/pm_opp.h>
 #include <linux/platform_device.h>
@@ -114,7 +113,6 @@
 #define TIOCPMPUT			0x544e
 #define TIOCPMACT			0x544f
 
-#define SM8150_DEBUG_UART_BASE		0xa90000
 #define SM8150_BT_UART_BASE		0xc8c000
 #define SM8150_BT_IBS_WAKE_BYTE		0xfd
 #define SM8150_BT_AUTOSUSPEND_MS	150
@@ -1979,22 +1977,6 @@ static int __init qcom_geni_serial_earlycon_setup(struct earlycon_device *dev,
 OF_EARLYCON_DECLARE(qcom_geni, "qcom,geni-debug-uart",
 				qcom_geni_serial_earlycon_setup);
 
-#if defined(CONFIG_OF_EARLY_FLATTREE) && !defined(MODULE)
-static int __init qcom_geni_guacamole_earlycon_setup(struct earlycon_device *dev,
-						     const char *opt)
-{
-	if (dev->port.mapbase != SM8150_DEBUG_UART_BASE ||
-	    !initial_boot_params ||
-	    !of_flat_dt_is_compatible(of_get_flat_dt_root(),
-				      "oneplus,guacamole"))
-		return -ENODEV;
-
-	return qcom_geni_serial_earlycon_setup(dev, opt);
-}
-
-EARLYCON_DECLARE(msm_geni_serial, qcom_geni_guacamole_earlycon_setup);
-#endif
-
 static int __init console_register(struct uart_driver *drv)
 {
 	return uart_register_driver(drv);
@@ -2163,10 +2145,6 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 		return -EINVAL;
 
 	if (data->console) {
-		if (of_machine_is_compatible("oneplus,guacamole") &&
-		    !console_set_on_cmdline)
-			return -ENODEV;
-
 		drv = &qcom_geni_console_driver;
 		line = of_alias_get_id(pdev->dev.of_node, "serial");
 	} else {
