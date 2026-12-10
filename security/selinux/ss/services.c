@@ -1182,6 +1182,10 @@ void security_compute_av(u32 ssid,
 				  xperms);
 	map_decision(&policy->map, orig_tclass, avd,
 		     policydb->allow_unknown);
+	if (IS_ENABLED(CONFIG_SECURITY_SELINUX_LEGACY_FIRMWARE) &&
+	    ssid == SECINITSID_KERNEL && orig_tclass == SECCLASS_SYSTEM &&
+	    !policy->map.mapping[SECCLASS_SYSTEM].perms[__ffs(SYSTEM__FIRMWARE_LOAD)])
+		avd->allowed |= SYSTEM__FIRMWARE_LOAD;
 out:
 	rcu_read_unlock();
 	if (avd->flags & AVD_FLAGS_NEVERAUDIT)
