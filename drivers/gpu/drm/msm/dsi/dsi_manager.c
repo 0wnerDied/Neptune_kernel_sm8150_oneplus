@@ -158,8 +158,12 @@ dsi_mgr_phy_enable(int id,
 	 */
 	if (IS_BONDED_DSI() && mdsi && sdsi) {
 		if (!mdsi->phy_enabled && !sdsi->phy_enabled) {
-			msm_dsi_host_reset_phy(mdsi->host);
-			msm_dsi_host_reset_phy(sdsi->host);
+			ret = msm_dsi_host_reset_phy(mdsi->host);
+			if (ret)
+				return ret;
+			ret = msm_dsi_host_reset_phy(sdsi->host);
+			if (ret)
+				return ret;
 
 			ret = enable_phy(mdsi,
 					 &shared_timings[DSI_CLOCK_MASTER]);
@@ -173,7 +177,9 @@ dsi_mgr_phy_enable(int id,
 			}
 		}
 	} else {
-		msm_dsi_host_reset_phy(msm_dsi->host);
+		ret = msm_dsi_host_reset_phy(msm_dsi->host);
+		if (ret)
+			return ret;
 		ret = enable_phy(msm_dsi, &shared_timings[id]);
 		if (ret)
 			return ret;
