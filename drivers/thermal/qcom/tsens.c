@@ -5,6 +5,7 @@
  */
 
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -329,12 +330,29 @@ static inline int code_to_degc(u32 adc_code, const struct tsens_sensor *s)
 static int tsens_read_temp(const struct tsens_sensor *s, int field, int *temp)
 {
 	struct tsens_priv *priv = s->priv;
-	int temp_val[MAX_READ_RETRY] = {0};
-	u32 status;
+	u32 temp_val[MAX_READ_RETRY] = { 0 };
+	u32 status, fallback;
 	int ret;
 	u32 last_temp_mask = GENMASK(priv->fields[LAST_TEMP_0].msb,
 					priv->fields[LAST_TEMP_0].lsb);
 	u32 valid_bit = priv->rf[VALID_0] ? BIT(priv->fields[VALID_0].lsb) : 0;
+
+	if (priv->rf[TRDY]) {
+		unsigned int trdy = 0;
+		int tries;
+
+		ret = regmap_field_read(priv->rf[TRDY], &trdy);
+		if (ret)
+			return ret;
+		for (tries = 0; !trdy && tries < 25; tries++) {
+			udelay(100);
+			ret = regmap_field_read(priv->rf[TRDY], &trdy);
+			if (ret)
+				return ret;
+		}
+		if (!trdy)
+			return -EAGAIN;
+	}
 
 	for (int i = 0; i < MAX_READ_RETRY; i++) {
 		ret = regmap_read(priv->tm_map, priv->fields[field].reg, &status);
@@ -353,6 +371,9 @@ static int tsens_read_temp(const struct tsens_sensor *s, int field, int *temp)
 			*temp = temp_val[i];
 			return 0;
 		}
+
+		if (i + 1 < MAX_READ_RETRY)
+			udelay(50);
 	}
 
 	/*
@@ -363,12 +384,17 @@ static int tsens_read_temp(const struct tsens_sensor *s, int field, int *temp)
 	 * value is returned.
 	 */
 	if (temp_val[0] == temp_val[1])
-		*temp = temp_val[1];
+		fallback = temp_val[1];
 	else if (temp_val[1] == temp_val[2])
-		*temp = temp_val[2];
+		fallback = temp_val[2];
 	else
 		return -EAGAIN;
 
+	if (!fallback || fallback == last_temp_mask ||
+	    (!priv->feat->adc && fallback == (last_temp_mask >> 1)))
+		return -EAGAIN;
+
+	*temp = fallback;
 	return 0;
 }
 
@@ -1109,6 +1135,25 @@ int __init init_common(struct tsens_priv *priv)
 	}
 
 	spin_lock_init(&priv->ul_lock);
+
+	if (tsens_version(priv) == VER_2_X && enabled) {
+		unsigned int sensor_en = 0;
+
+		if (!regmap_field_read(priv->rf[SENSOR_EN], &sensor_en) &&
+		    sensor_en) {
+			for (i = 0; i < priv->num_sensors; i++) {
+				u32 hw_id = priv->sensor[i].hw_id;
+
+				if (sensor_en & BIT(hw_id))
+					continue;
+				tsens_set_interrupt(priv, hw_id, LOWER, false);
+				tsens_set_interrupt(priv, hw_id, UPPER, false);
+				if (priv->feat->crit_int)
+					tsens_set_interrupt(priv, hw_id,
+							    CRITICAL, false);
+			}
+		}
+	}
 
 	/* VER_0 interrupt doesn't need to be enabled */
 	if (tsens_version(priv) >= VER_0_1)
