@@ -1688,7 +1688,7 @@ static const struct of_device_id geni_se_dt_match[] = {
 	{ .compatible = "qcom,geni-se-qup", .data = &qup_desc },
 	{ .compatible = "qcom,geni-se-i2c-master-hub", .data = &i2c_master_hub_desc },
 	{ .compatible = "qcom,sa8255p-geni-se-qup", .data = &sa8255p_qup_desc },
-	{}
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, geni_se_dt_match);
 
