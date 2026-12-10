@@ -573,6 +573,7 @@ struct tsens_context {
  * @uplow_irq: IRQ number for uplow (upper/lower) threshold interrupts
  * @crit_irq: IRQ number for critical threshold interrupts
  * @combined_irq: IRQ number for combined threshold interrupts
+ * @recovery: Optional firmware recovery state for a paired controller
  * @sensor: list of sensors attached to this device
  */
 struct tsens_priv {
@@ -597,6 +598,7 @@ struct tsens_priv {
 	int				uplow_irq;
 	int				crit_irq;
 	int				combined_irq;
+	struct tsens_recovery		*recovery;
 
 	struct tsens_sensor		sensor[] __counted_by(num_sensors);
 };
@@ -647,6 +649,13 @@ void compute_intercept_slope(struct tsens_priv *priv, u32 *pt1, u32 *pt2, u32 mo
 int init_common(struct tsens_priv *priv);
 int get_temp_tsens_valid(const struct tsens_sensor *s, int *temp);
 int get_temp_common(const struct tsens_sensor *s, int *temp);
+void tsens_recovery_lock(struct tsens_priv *priv);
+void tsens_recovery_unlock(struct tsens_priv *priv);
+bool tsens_recovery_blocked(struct tsens_priv *priv);
+int tsens_recovery_check(struct tsens_priv *priv);
+int tsens_recovery_prepare(struct tsens_priv *priv);
+int tsens_recovery_register(struct tsens_priv *priv);
+void tsens_recovery_remove(struct tsens_priv *priv);
 #ifdef CONFIG_SUSPEND
 int tsens_resume_common(struct tsens_priv *priv);
 int tsens_suspend_common(struct tsens_priv *priv);
