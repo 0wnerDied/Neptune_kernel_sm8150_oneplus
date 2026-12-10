@@ -333,23 +333,13 @@ static struct tcs_group *get_tcs_for_msg(struct rsc_drv *drv,
 }
 
 /**
- * get_req_from_tcs() - Get a stashed request that was xfering on the given TCS.
+ * get_tcs_from_index() - Find the group containing the given TCS.
  * @drv:    The RSC controller.
  * @tcs_id: The global ID of this TCS.
  *
- * For ACTIVE_ONLY transfers we want to call back into the client when the
- * transfer finishes. To do this we need the "request" that the client
- * originally provided us. This function grabs the request that we stashed
- * when we started the transfer.
- *
- * This only makes sense for ACTIVE_ONLY transfers since those are the only
- * ones we track sending (the only ones we enable interrupts for and the only
- * ones we call back to the client for).
- *
- * Return: The stashed request.
+ * Return: The group containing the TCS, or NULL for an unconfigured TCS.
  */
-static const struct tcs_request *get_req_from_tcs(struct rsc_drv *drv,
-						  int tcs_id)
+static struct tcs_group *get_tcs_from_index(struct rsc_drv *drv, int tcs_id)
 {
 	struct tcs_group *tcs;
 	int i;
@@ -357,7 +347,7 @@ static const struct tcs_request *get_req_from_tcs(struct rsc_drv *drv,
 	for (i = 0; i < TCS_TYPE_NR; i++) {
 		tcs = &drv->tcs[i];
 		if (tcs->mask & BIT(tcs_id))
-			return tcs->req[tcs_id - tcs->offset];
+			return tcs;
 	}
 
 	return NULL;
@@ -427,6 +417,12 @@ static void enable_tcs_irq(struct rsc_drv *drv, int tcs_id, bool enable)
 	writel_relaxed(data, drv->tcs_base + reg);
 }
 
+static void clear_tcs_irqs(struct rsc_drv *drv, u32 mask)
+{
+	writel_relaxed(mask, drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
+	readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
+}
+
 /**
  * tcs_tx_done() - TX Done interrupt handler.
  * @irq: The IRQ number (ignored).
@@ -440,15 +436,26 @@ static void enable_tcs_irq(struct rsc_drv *drv, int tcs_id, bool enable)
 static irqreturn_t tcs_tx_done(int irq, void *p)
 {
 	struct rsc_drv *drv = p;
-	int i;
+	struct tcs_group *tcs;
+	int i, slot;
 	unsigned long irq_status;
 	const struct tcs_request *req;
-	u32 reg;
+	u32 reg, unowned;
 
+	spin_lock(&drv->lock);
 	irq_status = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
+	/* A firmware completion may outlive the firmware's use of the TCS. */
+	unowned = irq_status & ~drv->tcs_in_use[0];
+	if (unowned)
+		clear_tcs_irqs(drv, unowned);
+	irq_status &= ~unowned;
+	spin_unlock(&drv->lock);
 
 	for_each_set_bit(i, &irq_status, BITS_PER_TYPE(u32)) {
-		req = get_req_from_tcs(drv, i);
+		/* Ownership implies a configured group. */
+		tcs = get_tcs_from_index(drv, i);
+		slot = i - tcs->offset;
+		req = tcs->req[slot];
 		if (WARN_ON(!req))
 			goto skip;
 
@@ -466,15 +473,16 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 skip:
 		/* Reclaim the TCS */
 		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i, 0);
-		writel_relaxed(BIT(i), drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
 		spin_lock(&drv->lock);
+		clear_tcs_irqs(drv, BIT(i));
+		tcs->req[slot] = NULL;
 		clear_bit(i, drv->tcs_in_use);
 		/*
 		 * Disable interrupt for WAKE TCS to avoid being
 		 * spammed with interrupts coming when the solver
 		 * sends its wake votes.
 		 */
-		if (!drv->tcs[ACTIVE_TCS].num_tcs)
+		if (tcs->type == WAKE_TCS)
 			enable_tcs_irq(drv, i, false);
 		spin_unlock(&drv->lock);
 		wake_up(&drv->tcs_wait);
@@ -526,7 +534,8 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
 		trace_rpmh_send_msg(drv, tcs_id, msg->state, j, msgid, cmd);
 	}
 
-	cmd_enable |= read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
+	if (msg->state != RPMH_ACTIVE_ONLY_STATE)
+		cmd_enable |= read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
 	write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, cmd_enable);
 }
 
@@ -666,6 +675,8 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 			    (tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
 			    drv->lock);
 
+	/* Complete the ACK before publishing a new request on this TCS. */
+	clear_tcs_irqs(drv, BIT(tcs_id));
 	tcs->req[tcs_id - tcs->offset] = msg;
 	set_bit(tcs_id, drv->tcs_in_use);
 	if (msg->state == RPMH_ACTIVE_ONLY_STATE && tcs->type != ACTIVE_TCS) {
