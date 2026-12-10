@@ -925,6 +925,8 @@
 
 &i2c1 {
 	clock-frequency = <100000>;
+	pinctrl-names = "default", "sleep";
+	pinctrl-1 = <&qup_i2c1_sleep>;
 	status = "okay";
 
 	hall_up: magnetometer@c {
@@ -954,6 +956,8 @@
 
 &i2c4 {
 	clock-frequency = <100000>;
+	pinctrl-names = "default", "sleep";
+	pinctrl-1 = <&qup_i2c4_sleep>;
 	status = "okay";
 
 	tfa_receiver: amplifier@34 {
@@ -1006,6 +1010,8 @@
 
 &i2c8 {
 	clock-frequency = <100000>;
+	pinctrl-names = "default", "sleep";
+	pinctrl-1 = <&qup_i2c8_sleep>;
 	status = "okay";
 
 	dash_mcu: dash@26 {
@@ -1035,6 +1041,8 @@
 };
 
 &i2c9 {
+	pinctrl-names = "default", "sleep";
+	pinctrl-1 = <&qup_i2c9_sleep>;
 	status = "okay";
 
 	nfc: nfc@28 {
@@ -1063,6 +1071,8 @@
 
 &i2c17 {
 	clock-frequency = <400000>;
+	pinctrl-names = "default", "sleep";
+	pinctrl-1 = <&qup_i2c17_sleep>;
 	status = "okay";
 
 	touchscreen: touchscreen@48 {
@@ -1098,8 +1108,9 @@
 		dmas = <&gpi_dma0 0 7 QCOM_GPI_I2C>,
 		       <&gpi_dma0 1 7 QCOM_GPI_I2C>;
 		dma-names = "tx", "rx";
-		pinctrl-names = "default";
+		pinctrl-names = "default", "sleep";
 		pinctrl-0 = <&qup_i2c7_default>;
+		pinctrl-1 = <&qup_i2c7_sleep>;
 		interrupts = <GIC_SPI 608 IRQ_TYPE_LEVEL_HIGH>;
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -1765,6 +1776,49 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-down;
+		output-disable;
+	};
+
+	qup_i2c1_sleep: qup-i2c1-sleep-state {
+		pins = "gpio114", "gpio115";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	qup_i2c4_sleep: qup-i2c4-sleep-state {
+		pins = "gpio51", "gpio52";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	qup_i2c7_sleep: qup-i2c7-sleep-state {
+		pins = "gpio98", "gpio99";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	qup_i2c8_sleep: qup-i2c8-sleep-state {
+		pins = "gpio88", "gpio89";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	qup_i2c9_sleep: qup-i2c9-sleep-state {
+		pins = "gpio39", "gpio40";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	qup_i2c17_sleep: qup-i2c17-sleep-state {
+		pins = "gpio55", "gpio56";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
 		output-disable;
 	};
 
