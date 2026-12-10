@@ -3234,6 +3234,35 @@ int regulator_enable(struct regulator *regulator)
 }
 EXPORT_SYMBOL_GPL(regulator_enable);
 
+/**
+ * regulator_enable_if_enabled - take a consumer vote on an enabled regulator
+ * @regulator: regulator source
+ *
+ * Check the regulator and acquire the vote under the same lock as
+ * regulator_late_cleanup(). A successful vote needs regulator_disable().
+ *
+ * Return: 1 if a vote was acquired, 0 if the regulator was off, or a
+ * negative error number if its state could not be read or held.
+ */
+int regulator_enable_if_enabled(struct regulator *regulator)
+{
+	struct regulator_dev *rdev = regulator->rdev;
+	struct ww_acquire_ctx ww_ctx;
+	int ret;
+
+	if (!rdev->ena_pin && !rdev->desc->ops->is_enabled)
+		return -EOPNOTSUPP;
+
+	regulator_lock_dependent(rdev, &ww_ctx);
+	ret = _regulator_is_enabled(rdev);
+	if (ret > 0)
+		ret = _regulator_enable(regulator) ?: 1;
+	regulator_unlock_dependent(rdev, &ww_ctx);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(regulator_enable_if_enabled);
+
 static int _regulator_do_disable(struct regulator_dev *rdev)
 {
 	int ret;
