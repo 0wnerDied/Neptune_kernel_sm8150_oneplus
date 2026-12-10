@@ -84,7 +84,9 @@
 #include <linux/semaphore.h>
 #include <linux/ctype.h>
 #include <linux/compat.h>
+#include <linux/etherdevice.h>
 #include <linux/ethtool.h>
+#include <linux/of.h>
 
 #ifdef WLAN_FEATURE_DP_BUS_BANDWIDTH
 #include "qdf_periodic_work.h"
@@ -12616,9 +12618,9 @@ static int hdd_update_mac_addr_to_fw(struct hdd_context *hdd_ctx)
 static int hdd_initialize_mac_address(struct hdd_context *hdd_ctx)
 {
 	struct qdf_mac_addr dms_addr;
+	struct qdf_mac_addr fw_addr;
 	QDF_STATUS status;
 	int ret;
-	bool update_mac_addr_to_fw = true;
 
 	ret = hdd_platform_wlan_mac(hdd_ctx);
 	if (!ret) {
@@ -12662,16 +12664,21 @@ static int hdd_initialize_mac_address(struct hdd_context *hdd_ctx)
 	if (ret != -EOPNOTSUPP)
 		hdd_warn("failed to acquire WLAN address from modem DMS: %d, falling back",
 			 ret);
-	ret = 0;
-
 	hdd_info("using default MAC address");
 
-	/* Use fw provided MAC */
-	if (!qdf_is_macaddr_zero(&hdd_ctx->hw_macaddr)) {
-		hdd_update_macaddr(hdd_ctx, hdd_ctx->hw_macaddr, false);
-		update_mac_addr_to_fw = false;
+	fw_addr = hdd_ctx->hw_macaddr;
+	if (of_machine_is_compatible("oneplus,guacamole") &&
+	    pld_get_bus_type(hdd_ctx->parent_dev) == PLD_BUS_TYPE_SNOC) {
+		/* The WCN3998 firmware supplies its fallback address backwards. */
+		for (int i = 0; i < QDF_MAC_ADDR_SIZE / 2; i++)
+			swap(fw_addr.bytes[i],
+			     fw_addr.bytes[QDF_MAC_ADDR_SIZE - 1 - i]);
+	}
+	if (is_valid_ether_addr(fw_addr.bytes)) {
+		hdd_update_macaddr(hdd_ctx, fw_addr, false);
 		return 0;
-	} else if (hdd_generate_macaddr_auto(hdd_ctx) != 0) {
+	}
+	if (hdd_generate_macaddr_auto(hdd_ctx) != 0) {
 		struct qdf_mac_addr mac_addr;
 
 		hdd_err("MAC failure from device serial no.");
@@ -12684,11 +12691,9 @@ static int hdd_initialize_mac_address(struct hdd_context *hdd_ctx)
 		hdd_update_macaddr(hdd_ctx, mac_addr, true);
 	}
 
-	if (update_mac_addr_to_fw) {
-		ret = hdd_update_mac_addr_to_fw(hdd_ctx);
-		if (ret)
-			hdd_err("MAC address out-of-sync, ret:%d", ret);
-	}
+	ret = hdd_update_mac_addr_to_fw(hdd_ctx);
+	if (ret)
+		hdd_err("MAC address out-of-sync, ret:%d", ret);
 	return ret;
 }
 
