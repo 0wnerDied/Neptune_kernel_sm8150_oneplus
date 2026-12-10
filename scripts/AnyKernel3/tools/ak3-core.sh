@@ -235,9 +235,10 @@ repack_ramdisk() {
   fi;
 }
 
-# repack_boot (build and sign image only)
+# repack_boot [magiskboot template] (build and sign image only)
 repack_boot() {
   local varlist i kernel ramdisk fdt cmdline comp part0 part1 nocompflag signfail pk8 cert avbtype;
+  local template="${1:-$bootimg}";
 
   cd $split_img;
   if [ -f "$bin/mkimage" ]; then
@@ -360,7 +361,7 @@ repack_boot() {
       1) export PATCHVBMETAFLAG=true;;
       *) export PATCHVBMETAFLAG=false;;
     esac;
-    $bin/magiskboot repack $nocompflag $bootimg $home/boot-new.img ||
+    $bin/magiskboot repack $nocompflag "$template" $home/boot-new.img ||
       abort "Repacking image failed. Aborting...";
     unset PATCHVBMETAFLAG;
   fi;
@@ -504,12 +505,12 @@ flash_generic() {
 # flash_dtbo (backwards compatibility for flash_generic)
 flash_dtbo() { flash_generic dtbo; }
 
-### write_boot (repack ramdisk then build, sign and write image, vendor_dlkm and dtbo)
+# write_boot [magiskboot template]
 write_boot() {
   local boot_capacity boot_size name;
 
   repack_ramdisk;
-  repack_boot;
+  repack_boot "$@";
   [ -e "$block" ] || abort "Boot partition could not be found. Aborting...";
   boot_size=$(wc -c < boot-new.img) || abort "Could not read boot image size. Aborting...";
   if [ "$customdd" ] || [ -c "$block" ]; then
