@@ -8,95 +8,46 @@
 #include "rmnet_private.h"
 #include "rmnet_vnd.h"
 
-static u8 rmnet_map_do_flow_control(struct sk_buff *skb,
-				    struct rmnet_port *port,
-				    int enable)
+void rmnet_map_command(struct sk_buff *skb, struct rmnet_port *port)
 {
-	struct rmnet_map_header *map_header = (void *)skb->data;
+	const struct rmnet_map_header *map_header = (void *)skb->data;
+	struct rmnet_map_control_command *cmd = (void *)(map_header + 1);
+	unsigned int payload_len = ntohs(map_header->pkt_len);
 	struct rmnet_endpoint *ep;
-	struct net_device *vnd;
-	u8 mux_id;
-	int r;
+	u8 mux_id = map_header->mux_id;
+	bool enable;
 
-	mux_id = map_header->mux_id;
+	if (payload_len < offsetof(struct rmnet_map_control_command, flow_control) +
+			  (map_header->flags & MAP_PAD_LEN_MASK) ||
+	    cmd->cmd_type != RMNET_MAP_COMMAND_REQUEST ||
+	    mux_id >= RMNET_MAX_LOGICAL_EP)
+		goto drop;
 
-	if (mux_id >= RMNET_MAX_LOGICAL_EP) {
-		kfree_skb(skb);
-		return RX_HANDLER_CONSUMED;
+	switch (cmd->command_name) {
+	case RMNET_MAP_COMMAND_FLOW_ENABLE:
+		enable = true;
+		break;
+	case RMNET_MAP_COMMAND_FLOW_DISABLE:
+		enable = false;
+		break;
+	default:
+		goto drop;
 	}
 
 	ep = rmnet_get_endpoint(port, mux_id);
-	if (!ep) {
-		kfree_skb(skb);
-		return RX_HANDLER_CONSUMED;
-	}
+	if (!ep || rmnet_vnd_do_flow_control(ep->egress_dev, enable))
+		goto drop;
 
-	vnd = ep->egress_dev;
+	if (skb_cow_head(skb, 0))
+		goto drop;
 
-	/* Ignore the ip family and pass the sequence number for both v4 and v6
-	 * sequence. User space does not support creating dedicated flows for
-	 * the 2 protocols
-	 */
-	r = rmnet_vnd_do_flow_control(vnd, enable);
-	if (r) {
-		kfree_skb(skb);
-		return RMNET_MAP_COMMAND_UNSUPPORTED;
-	} else {
-		return RMNET_MAP_COMMAND_ACK;
-	}
-}
-
-static void rmnet_map_send_ack(struct sk_buff *skb,
-			       unsigned char type,
-			       struct rmnet_port *port)
-{
-	struct rmnet_map_header *map_header = (void *)skb->data;
-	struct rmnet_map_control_command *cmd;
-	struct net_device *dev = skb->dev;
-
-	if (port->data_format & RMNET_FLAGS_INGRESS_MAP_CKSUMV4)
-		skb_trim(skb,
-			 skb->len - sizeof(struct rmnet_map_dl_csum_trailer));
-
+	cmd = (void *)(skb->data + sizeof(*map_header));
+	cmd->cmd_type = RMNET_MAP_COMMAND_ACK;
+	skb_trim(skb, sizeof(*map_header) + payload_len);
 	skb->protocol = htons(ETH_P_MAP);
+	dev_queue_xmit(skb);
+	return;
 
-	/* Command data immediately follows the MAP header */
-	cmd = (struct rmnet_map_control_command *)(map_header + 1);
-	cmd->cmd_type = type & 0x03;
-
-	netif_tx_lock(dev);
-	dev->netdev_ops->ndo_start_xmit(skb, dev);
-	netif_tx_unlock(dev);
-}
-
-/* Process MAP command frame and send N/ACK message as appropriate. Message cmd
- * name is decoded here and appropriate handler is called.
- */
-void rmnet_map_command(struct sk_buff *skb, struct rmnet_port *port)
-{
-	struct rmnet_map_header *map_header = (void *)skb->data;
-	struct rmnet_map_control_command *cmd;
-	unsigned char command_name;
-	unsigned char rc = 0;
-
-	/* Command data immediately follows the MAP header */
-	cmd = (struct rmnet_map_control_command *)(map_header + 1);
-	command_name = cmd->command_name;
-
-	switch (command_name) {
-	case RMNET_MAP_COMMAND_FLOW_ENABLE:
-		rc = rmnet_map_do_flow_control(skb, port, 1);
-		break;
-
-	case RMNET_MAP_COMMAND_FLOW_DISABLE:
-		rc = rmnet_map_do_flow_control(skb, port, 0);
-		break;
-
-	default:
-		rc = RMNET_MAP_COMMAND_UNSUPPORTED;
-		kfree_skb(skb);
-		break;
-	}
-	if (rc == RMNET_MAP_COMMAND_ACK)
-		rmnet_map_send_ack(skb, rc, port);
+drop:
+	kfree_skb(skb);
 }
