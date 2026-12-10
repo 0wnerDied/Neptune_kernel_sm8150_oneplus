@@ -55,6 +55,16 @@ config QCOM_SPMI_TEMP_ALARM
 	  real time die temperature if an ADC is present or an estimate of the
 	  temperature based upon the over temperature stage value.
 
+config QCOM_BCL_V5
+	tristate "Qualcomm PMIC5 battery current limit monitor"
+	depends on OF && SPMI
+	select REGMAP_SPMI
+	help
+	  Report the battery voltage mitigation levels of the PMIC5 BCL
+	  monitor to the thermal framework. The monitor raises an interrupt
+	  on low battery voltage. Thermal zones can then reduce the load
+	  from processors and other devices until battery voltage recovers.
+
 config QCOM_LMH
 	tristate "Qualcomm Limits Management Hardware"
 	depends on ARCH_QCOM || COMPILE_TEST
@@ -65,3 +75,24 @@ config QCOM_LMH
 	  input from temperature and current sensors.  On many newer Qualcomm SoCs
 	  LMh is configured in the firmware and this feature need not be enabled.
 	  However, on certain SoCs like sdm845 LMh has to be configured from kernel.
+
+config QCOM_BCL_SOC
+	tristate "Qualcomm battery state of charge limits"
+	depends on ARCH_QCOM || COMPILE_TEST
+	depends on POWER_SUPPLY && THERMAL_OF
+	depends on THERMAL_DEFAULT_GOV_STEP_WISE
+	help
+	  Report battery capacity as a thermal sensor and cap CPU frequency
+	  when the battery reaches a low state of charge. The cooling zone
+	  uses battery depletion to apply its passive trips and can adjust
+	  one trip when a USB power source is present.
+
+config QTI_QMI_COOLING_DEVICE
+	tristate "Qualcomm QMI cooling devices"
+	depends on THERMAL_OF && NET && QRTR
+	select QCOM_QMI_HELPERS
+	help
+	  Discover mitigation levels supported by the Qualcomm modem and
+	  DSPs. Expose those devices to the thermal framework and replay
+	  requests when a remote subsystem restarts.
+	  Device tree supplies the service instances and endpoint names.
