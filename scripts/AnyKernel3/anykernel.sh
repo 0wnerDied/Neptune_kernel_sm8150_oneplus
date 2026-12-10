@@ -181,6 +181,80 @@ patch_userdebug_sepolicy_cil() {
   done
 }
 
+write_guacamole_partition() (
+  set -o pipefail
+  [ -e "$2" ] || exit 1
+  stream_partition_image "$1" "$3" |
+    dd of="$2" bs=1048576 iflag=fullblock conv=notrunc,fsync status=none
+)
+
+restore_guacamole_readonly() {
+  if [ "$3" != 0 ]; then
+    blockdev --setro "$1" 2>/dev/null ||
+      ui_print " " "Could not restore the $2 partition's read-only flag."
+  fi
+}
+
+write_guacamole_boot_pair() {
+  local boot_capacity boot_ro boot_size dtbo_block dtbo_capacity dtbo_ro dtbo_size
+  local dtbo_image="$home/dtbo.img" dtbo_backup="$home/dtbo-backup.img"
+  local failed= rollback_failed=
+
+  boot_capacity=$(partition_capacity "$block") &&
+    boot_size=$(wc -c < "$home/boot-new.img") &&
+    [ "$boot_size" -le "$boot_capacity" ] ||
+    abort "Invalid boot image or partition size. Aborting..."
+  [ "$(wc -c < "$bootimg")" -eq "$boot_capacity" ] ||
+    abort "Incomplete boot partition backup. Aborting..."
+
+  dtbo_block=$(find_generic_partition "dtbo$slot") ||
+    abort "DTBO partition could not be found for slot $slot. Aborting..."
+  dtbo_capacity=$(partition_capacity "$dtbo_block") &&
+    dtbo_size=$(wc -c < "$dtbo_image") &&
+    [ "$dtbo_size" -le "$dtbo_capacity" ] ||
+    abort "Invalid DTBO image or partition size. Aborting..."
+  dd if="$dtbo_block" of="$dtbo_backup" bs=1048576 2>/dev/null &&
+    [ "$(wc -c < "$dtbo_backup")" -eq "$dtbo_capacity" ] ||
+    abort "Could not back up the full DTBO partition. Aborting..."
+
+  boot_ro=$(blockdev --getro "$block" 2>/dev/null) &&
+    dtbo_ro=$(blockdev --getro "$dtbo_block" 2>/dev/null) ||
+    abort "Could not read the boot and DTBO read-only flags. Aborting..."
+  if [ "$boot_ro" != 0 ]; then
+    blockdev --setrw "$block" 2>/dev/null ||
+      abort "Could not make the boot partition writable. Aborting..."
+  fi
+  if [ "$dtbo_ro" != 0 ] && ! blockdev --setrw "$dtbo_block" 2>/dev/null; then
+    restore_guacamole_readonly "$block" boot "$boot_ro"
+    abort "Could not make the DTBO partition writable. Aborting..."
+  fi
+
+  if ! write_guacamole_partition "$home/boot-new.img" "$block" "$((boot_capacity - boot_size))"; then
+    failed=boot
+  else
+    [ "$no_block_display" ] || ui_print " " "$dtbo_block"
+    write_guacamole_partition "$dtbo_image" "$dtbo_block" "$((dtbo_capacity - dtbo_size))" ||
+      failed=DTBO
+  fi
+
+  if [ "$failed" ]; then
+    if [ "$failed" = DTBO ] && ! write_guacamole_partition "$dtbo_backup" "$dtbo_block" 0; then
+      rollback_failed=DTBO
+    fi
+    if ! write_guacamole_partition "$bootimg" "$block" 0; then
+      rollback_failed="${rollback_failed:+$rollback_failed and }boot"
+    fi
+  fi
+  restore_guacamole_readonly "$block" boot "$boot_ro"
+  restore_guacamole_readonly "$dtbo_block" DTBO "$dtbo_ro"
+  if [ "$rollback_failed" ]; then
+    abort "Flashing $failed failed. Could not restore $rollback_failed on slot $slot. Aborting..."
+  fi
+  if [ "$failed" ]; then
+    abort "Flashing $failed failed. Restored the original boot and DTBO on slot $slot. Aborting..."
+  fi
+}
+
 ## Pre-flash payload validation
 verify_device_project
 [ -f "$home/Image" ] || [ -f "$home/Image.gz" ] || abort "Missing Image or Image.gz in package. Aborting..."
@@ -238,9 +312,5 @@ fi
 repack_ramdisk
 repack_boot "$boot_template"
 verify_repacked_boot_memory "$home/boot-new.img"
-write_boot
-
-if [ ! -f "$home/dtbo_flashed" ]; then
-  abort "Companion identity dtbo.img was not flashed. Aborting..."
-fi
+write_guacamole_boot_pair
 ## end install

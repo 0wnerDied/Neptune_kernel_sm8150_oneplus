@@ -408,20 +408,22 @@ partition_capacity() {
   fi;
 }
 
-write_partition_image() {
-  local image="$1" target="$2" padding="$3" chunk=1048576;
+stream_partition_image() {
+  local image="$1" padding="$2" chunk=1048576;
 
-  {
-    cat "$image" || return 1;
-    if [ "$padding" -ge "$chunk" ]; then
-      dd if=/dev/zero bs="$chunk" count=$((padding / chunk)) 2>/dev/null ||
-        return 1;
-    fi;
-    padding=$((padding % chunk));
-    if [ "$padding" -gt 0 ]; then
-      dd if=/dev/zero bs="$padding" count=1 2>/dev/null || return 1;
-    fi;
-  } > "$target";
+  cat "$image" || return 1;
+  if [ "$padding" -ge "$chunk" ]; then
+    dd if=/dev/zero bs="$chunk" count=$((padding / chunk)) 2>/dev/null ||
+      return 1;
+  fi;
+  padding=$((padding % chunk));
+  if [ "$padding" -gt 0 ]; then
+    dd if=/dev/zero bs="$padding" count=1 2>/dev/null || return 1;
+  fi;
+}
+
+write_partition_image() {
+  stream_partition_image "$1" "$3" > "$2";
 }
 
 # flash_boot <padding>
@@ -441,9 +443,23 @@ flash_boot() {
   fi;
 }
 
+find_generic_partition() {
+  local name path;
+
+  for path in /dev/block/bootdevice/by-name /dev/block/mapper /dev/block/by-name; do
+    for name in "$@"; do
+      if [ -e "$path/$name" ]; then
+        printf '%s\n' "$path/$name";
+        return 0;
+      fi;
+    done;
+  done;
+  return 1;
+}
+
 # flash_generic <name> [preflight]
 flash_generic() {
-  local file img imgblock imgsize isro partnames partsize path;
+  local file img imgblock imgsize isro partnames partsize;
 
   cd $home;
   for file in $1 $1.img; do
@@ -458,15 +474,7 @@ flash_generic() {
     if [ "$1" = dtbo ] && [ -n "$slot" ]; then
       partnames="$1$slot";
     fi;
-    for path in /dev/block/bootdevice/by-name /dev/block/mapper /dev/block/by-name; do
-      for file in $partnames; do
-        if [ -e $path/$file ]; then
-          imgblock=$path/$file;
-          break 2;
-        fi;
-      done;
-    done;
-    if [ ! "$imgblock" ]; then
+    if ! imgblock=$(find_generic_partition $partnames); then
       abort "$1 partition could not be found. Aborting...";
     fi;
     # TODO: add dynamic partition resizing using lptools_static instead of aborting
