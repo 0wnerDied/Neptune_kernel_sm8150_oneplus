@@ -8,6 +8,7 @@
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/iopoll.h>
+#include <linux/of.h>
 
 #include "dsi_phy.h"
 #include "dsi.xml.h"
@@ -40,6 +41,7 @@
 
 #define VCO_REF_CLK_RATE		19200000
 #define FRAC_BITS 18
+#define DPHY_TIMING_REG_COUNT	14
 
 /* Hardware is V4.0 */
 #define DSI_PHY_7NM_QUIRK_V4_0		BIT(0)
@@ -98,6 +100,9 @@ struct dsi_pll_7nm {
 	int pll_enable_cnt;
 
 	struct pll_7nm_cached_state cached_state;
+
+	u32 dphy_calibration_rate;
+	u8 dphy_timing[DPHY_TIMING_REG_COUNT];
 
 	struct dsi_pll_7nm *slave;
 };
@@ -897,6 +902,37 @@ fail:
 	return ret;
 }
 
+static int dsi_7nm_read_dphy_timing(struct dsi_pll_7nm *pll, struct device *dev)
+{
+	u32 calibration[DPHY_TIMING_REG_COUNT + 1];
+	const u32 *timing = calibration + 1;
+	int ret;
+
+	if (!of_property_present(dev->of_node, "qcom,dphy-timing"))
+		return 0;
+
+	ret = of_property_read_variable_u32_array(dev->of_node, "qcom,dphy-timing",
+						 calibration, ARRAY_SIZE(calibration),
+						 ARRAY_SIZE(calibration));
+	if (ret < 0)
+		return ret;
+
+	if (pll->phy->cphy_mode || !calibration[0] ||
+	    timing[12] > FIELD_MAX(DSI_CLKOUT_TIMING_CTRL_T_CLK_PRE__MASK) ||
+	    timing[13] > FIELD_MAX(DSI_CLKOUT_TIMING_CTRL_T_CLK_POST__MASK))
+		return -EINVAL;
+
+	for (unsigned int i = 0; i < DPHY_TIMING_REG_COUNT; i++) {
+		if (timing[i] > U8_MAX)
+			return -EINVAL;
+
+		pll->dphy_timing[i] = timing[i];
+	}
+	pll->dphy_calibration_rate = calibration[0];
+
+	return 0;
+}
+
 static int dsi_pll_7nm_init(struct msm_dsi_phy *phy)
 {
 	struct platform_device *pdev = phy->pdev;
@@ -907,6 +943,11 @@ static int dsi_pll_7nm_init(struct msm_dsi_phy *phy)
 	if (!pll_7nm)
 		return -ENOMEM;
 
+	pll_7nm->phy = phy;
+	ret = dsi_7nm_read_dphy_timing(pll_7nm, &pdev->dev);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "invalid D-PHY timing\n");
+
 	DBG("DSI PLL%d", phy->id);
 
 	pll_7nm_list[phy->id] = pll_7nm;
@@ -915,7 +956,6 @@ static int dsi_pll_7nm_init(struct msm_dsi_phy *phy)
 	spin_lock_init(&pll_7nm->pclk_mux_lock);
 	spin_lock_init(&pll_7nm->pll_enable_lock);
 
-	pll_7nm->phy = phy;
 	phy->pll_data = pll_7nm;
 
 	/*
@@ -1214,6 +1254,13 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 		writel(0x02, base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_9);
 		writel(0x04, base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_10);
 		writel(0x00, base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_11);
+	} else if (clk_req->bitclk_rate == pll->dphy_calibration_rate) {
+		for (unsigned int i = 0; i < DPHY_TIMING_REG_COUNT; i++)
+			writel(pll->dphy_timing[i],
+			       base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_0 + 4 * i);
+
+		timing->shared_timings.clk_pre = pll->dphy_timing[12];
+		timing->shared_timings.clk_post = pll->dphy_timing[13];
 	} else {
 		writel(0x00, base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_0);
 		writel(timing->clk_zero, base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_1);

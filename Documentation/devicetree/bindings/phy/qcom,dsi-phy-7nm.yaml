@@ -61,6 +61,15 @@ properties:
     enum: [ 10, 11 ]
     default: 10
 
+  qcom,dphy-timing:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 15
+    maxItems: 15
+    description:
+      Board-calibrated D-PHY timing for a link rate in bits per second.
+      The first cell is the link rate, followed by the fourteen byte values
+      for the common TIMING_CTRL_0 through TIMING_CTRL_13 registers.
+
 required:
   - compatible
   - reg
