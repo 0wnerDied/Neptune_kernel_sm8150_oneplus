@@ -219,6 +219,7 @@ struct geni_se {
 #define M_TIMESTAMP_EN			BIT(6)
 #define M_RX_IRQ_EN			BIT(7)
 #define M_GP_SYNC_IRQ_0_EN		BIT(8)
+#define M_GENI_GP_IRQ			GENMASK(14, 9)
 #define M_GP_IRQ_0_EN			BIT(9)
 #define M_GP_IRQ_1_EN			BIT(10)
 #define M_GP_IRQ_2_EN			BIT(11)

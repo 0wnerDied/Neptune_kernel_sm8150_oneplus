@@ -1225,7 +1225,11 @@ int geni_se_resources_init(struct geni_se *se)
 	if (ret)
 		return ret;
 
-	return geni_icc_set_bw_ab(se, GENI_DEFAULT_BW, GENI_DEFAULT_BW, GENI_DEFAULT_BW);
+	ret = geni_icc_set_bw_ab(se, GENI_DEFAULT_BW, GENI_DEFAULT_BW, GENI_DEFAULT_BW);
+	if (ret)
+		return ret;
+
+	return geni_icc_disable(se);
 }
 EXPORT_SYMBOL_GPL(geni_se_resources_init);
 
@@ -1688,7 +1692,7 @@ static const struct of_device_id geni_se_dt_match[] = {
 	{ .compatible = "qcom,geni-se-qup", .data = &qup_desc },
 	{ .compatible = "qcom,geni-se-i2c-master-hub", .data = &i2c_master_hub_desc },
 	{ .compatible = "qcom,sa8255p-geni-se-qup", .data = &sa8255p_qup_desc },
-	{}
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, geni_se_dt_match);
 
