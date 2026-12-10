@@ -27,6 +27,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
+#include <linux/oneplus/boot_mode.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/pm_wakeup.h>
@@ -1646,6 +1647,11 @@ static int icnss_probe(struct platform_device *pdev)
 	static_assert(sizeof(priv->vregs) == sizeof(icnss_vreg_descs));
 	static_assert(sizeof(priv->clks) == sizeof(icnss_clk_descs));
 
+	if (IS_ENABLED(CONFIG_ONEPLUS_BOOT_MODE) &&
+	    of_machine_is_compatible("oneplus,guacamole") &&
+	    get_second_board_absent() == 1)
+		return dev_err_probe(dev, -ENODEV, "RF daughterboard absent\n");
+
 	if (READ_ONCE(penv)) {
 		dev_err(dev, "driver already initialized\n");
 		return -EEXIST;
@@ -1897,7 +1903,7 @@ static const struct dev_pm_ops icnss_pm_ops = {
 static const struct of_device_id icnss_dt_match[] = {
 	{ .compatible = "qcom,sm8150-icnss" },
 	{ .compatible = "qcom,icnss" },
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, icnss_dt_match);
 
