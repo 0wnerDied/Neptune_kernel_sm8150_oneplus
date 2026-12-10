@@ -6,8 +6,11 @@
  */
 
 #include <linux/aperture.h>
+#include <linux/iommu.h>
 #include <linux/kthread.h>
 #include <linux/sched/mm.h>
+#include <linux/sizes.h>
+#include <linux/slab.h>
 #include <uapi/linux/sched/types.h>
 
 #include <drm/drm_drv.h>
@@ -180,11 +183,14 @@ static int msm_kms_fault_handler(void *arg, unsigned long iova, int flags, void 
 struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_dev)
 {
 	struct drm_gpuvm *vm;
+	struct msm_gem_vm *msm_vm;
 	struct msm_mmu *mmu;
 	struct device *mdp_dev = dev->dev;
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 	struct device *iommu_dev;
+	struct iommu_resv_region *entry;
+	LIST_HEAD(resv_regions);
 
 	/*
 	 * IOMMUs can be a part of MDSS device tree binding, or the
@@ -211,7 +217,33 @@ struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_de
 		return vm;
 	}
 
-	msm_mmu_set_fault_handler(to_msm_vm(vm)->mmu, kms, msm_kms_fault_handler);
+	msm_vm = to_msm_vm(vm);
+	iommu_get_resv_regions(iommu_dev, &resv_regions);
+	mutex_lock(&msm_vm->mmu_lock);
+	list_for_each_entry(entry, &resv_regions, list) {
+		u64 start = max_t(u64, ALIGN_DOWN(entry->start, SZ_4K), 0x1000ULL);
+		u64 end = min_t(u64, ALIGN((u64)entry->start + entry->length, SZ_4K),
+				0x100000000ULL);
+		struct msm_gem_resv_node *resv;
+
+		if (end <= start)
+			continue;
+
+		resv = kzalloc(sizeof(*resv), GFP_KERNEL);
+		if (!resv)
+			continue;
+
+		resv->node.start = start;
+		resv->node.size = end - start;
+		if (drm_mm_reserve_node(&msm_vm->mm, &resv->node))
+			kfree(resv);
+		else
+			list_add_tail(&resv->list, &msm_vm->resv_nodes);
+	}
+	mutex_unlock(&msm_vm->mmu_lock);
+	iommu_put_resv_regions(iommu_dev, &resv_regions);
+
+	msm_mmu_set_fault_handler(msm_vm->mmu, kms, msm_kms_fault_handler);
 
 	return vm;
 }
