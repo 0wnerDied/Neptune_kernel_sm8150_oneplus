@@ -2289,6 +2289,8 @@
 };
 
 &remoteproc_cdsp {
+	interconnects = <&compute_noc MASTER_NPU 0
+			 &compute_noc SLAVE_CDSP_MEM_NOC 0>;
 	status = "okay";
 };
 
