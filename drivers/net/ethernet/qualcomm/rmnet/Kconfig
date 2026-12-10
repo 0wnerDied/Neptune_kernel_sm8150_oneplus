@@ -12,3 +12,13 @@ menuconfig RMNET
 	  for handling data in the multiplexing and aggregation protocol (MAP)
 	  format in the embedded data path. RMNET devices can be attached to
 	  any IP mode physical device.
+
+config RMNET_DFC
+	bool "Qualcomm RMNET standalone dynamic flow control"
+	depends on RMNET && QRTR
+	select QCOM_QMI_HELPERS
+	help
+	  Enable the QMI dynamic flow control service for Qualcomm standalone
+	  modems. Use the configured bearer to select transmit queues and
+	  apply the modem's byte grants. The RMNET rtnetlink interface receives
+	  flow and bearer mappings from the modem management daemon.
