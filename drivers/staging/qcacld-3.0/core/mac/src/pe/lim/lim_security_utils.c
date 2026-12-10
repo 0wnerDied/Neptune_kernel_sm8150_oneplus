@@ -482,27 +482,13 @@ lim_restore_from_auth_state(struct mac_context *mac, tSirResultCodes resultCode,
 } /*** end lim_restore_from_auth_state() ***/
 
 /**
- * lim_encrypt_auth_frame()
- *
- ***FUNCTION:
- * This function is called in lim_process_auth_frame() function
- * to encrypt Authentication frame3 body.
- *
- ***LOGIC:
- *
- ***ASSUMPTIONS:
- * NA
- *
- ***NOTE:
- * NA
- *
- * @param  mac           Pointer to Global MAC structure
- * @param  keyId          key id to used
- * @param  pKey           Pointer to the key to be used for encryption
- * @param  pPlainText     Pointer to the body to be encrypted
- * @param  pEncrBody      Pointer to the encrypted auth frame body
- * @param  keyLength      8 (WEP40) or 16 (WEP104)
- * @return None
+ * lim_encrypt_auth_frame() - encrypt a shared-key authentication response
+ * @mac: MAC context
+ * @keyId: WEP key index
+ * @pKey: WEP key
+ * @pPlainText: plaintext body with space for the ICV
+ * @pEncrBody: output buffer for the IV and encrypted body
+ * @keyLength: key length in bytes, excluding the IV
  */
 
 void
@@ -510,7 +496,8 @@ lim_encrypt_auth_frame(struct mac_context *mac, uint8_t keyId, uint8_t *pKey,
 		       uint8_t *pPlainText, uint8_t *pEncrBody,
 		       uint32_t keyLength)
 {
-	uint8_t seed[LIM_SEED_LENGTH], icv[SIR_MAC_WEP_ICV_LENGTH];
+	u8 seed[LIM_SEED_LENGTH] = {};
+	u8 icv[SIR_MAC_WEP_ICV_LENGTH];
 	uint16_t frame_len;
 
 	frame_len = ((tpSirMacAuthFrameBody)pPlainText)->length +
@@ -521,9 +508,9 @@ lim_encrypt_auth_frame(struct mac_context *mac, uint8_t keyId, uint8_t *pKey,
 	 * Make sure that IV is non-zero, because few IOT APs fails to decrypt
 	 * auth sequence 3 encrypted frames if initialization vector value is 0
 	 */
-	qdf_get_random_bytes(seed, SIR_MAC_WEP_IV_LENGTH);
-	while (!(*(uint32_t *)seed))
-		qdf_get_random_bytes(seed, SIR_MAC_WEP_IV_LENGTH);
+	do {
+		qdf_get_random_bytes(seed, SIR_MAC_WEP_IV_LENGTH - 1);
+	} while (!(seed[0] | seed[1] | seed[2]));
 
 	/* Bytes 3-7 of seed is key */
 	qdf_mem_copy((uint8_t *) &seed[3], pKey, keyLength - 3);
