@@ -77,8 +77,7 @@ struct apm_mod_list_obj {
 struct apm_module_list_params {
 	struct apm_module_param_data param_data;
 	uint32_t num_modules_list;
-	/* Module list config array */
-	struct apm_mod_list_obj mod_list_obj[];
+	/* Variable-sized module lists follow this header. */
 } __packed;
 
 
@@ -425,8 +424,7 @@ static void audioreach_populate_graph(struct q6apm *apm,
 	struct apm_mod_list_obj *mlobj;
 	int i = 0;
 
-	mlobj = &ml_data->mod_list_obj[0];
-
+	mlobj = (void *)(ml_data + 1);
 
 	if (info->dst_mod_inst_id && info->src_mod_inst_id) {
 		conn_obj = &mc_data->conn_obj[nconn];
