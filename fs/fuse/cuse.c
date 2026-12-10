@@ -313,7 +313,6 @@ struct cuse_init_args {
 /**
  * cuse_process_init_reply - finish initializing CUSE channel
  *
- * @fm: The fuse mount information containing the CUSE connection.
  * @args: The arguments passed to the init reply.
  * @error: The error code signifying if any error occurred during the process.
  *
