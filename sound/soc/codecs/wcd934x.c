@@ -4,6 +4,7 @@
 #include <linux/cleanup.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/mfd/wcd934x/registers.h>
@@ -5989,6 +5990,33 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 	return 0;
 }
 
+static int wcd934x_link_typec_mux(struct wcd934x_codec *wcd)
+{
+	struct i2c_client *client;
+	struct device *mux;
+	int ret = -EPROBE_DEFER;
+
+	if (!IS_REACHABLE(CONFIG_TYPEC_MUX_FSA4480) || !wcd->typec_mux_np)
+		return 0;
+
+	client = of_find_i2c_device_by_node(wcd->typec_mux_np);
+	if (!client)
+		return ret;
+
+	mux = &client->dev;
+	if (!device_trylock(mux))
+		goto put_mux;
+
+	if (device_is_bound(mux))
+		ret = device_link_add(wcd->dev, mux, DL_FLAG_AUTOPROBE_CONSUMER) ?
+			0 : -EINVAL;
+	device_unlock(mux);
+
+put_mux:
+	put_device(mux);
+	return ret;
+}
+
 static int wcd934x_codec_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -6017,6 +6045,10 @@ static int wcd934x_codec_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, wcd934x_put_device_action, &wcd->sidev->dev);
 	if (ret)
 		return ret;
+
+	ret = wcd934x_link_typec_mux(wcd);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to link the Type-C analog mux\n");
 
 	/* set default rate 9P6MHz */
 	regmap_update_bits(wcd->regmap, WCD934X_CODEC_RPM_CLK_MCLK_CFG,
