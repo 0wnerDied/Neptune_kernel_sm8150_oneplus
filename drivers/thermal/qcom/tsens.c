@@ -4,7 +4,9 @@
  * Copyright (c) 2019, 2020, Linaro Ltd.
  */
 
+#include <linux/cleanup.h>
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -21,6 +23,9 @@
 #include <linux/thermal.h>
 #include "../thermal_hwmon.h"
 #include "tsens.h"
+
+DEFINE_GUARD(tsens_recovery, struct tsens_priv *, tsens_recovery_lock(_T),
+	     tsens_recovery_unlock(_T));
 
 /**
  * struct tsens_irq_data - IRQ status and temperature violations
@@ -329,12 +334,29 @@ static inline int code_to_degc(u32 adc_code, const struct tsens_sensor *s)
 static int tsens_read_temp(const struct tsens_sensor *s, int field, int *temp)
 {
 	struct tsens_priv *priv = s->priv;
-	int temp_val[MAX_READ_RETRY] = {0};
-	u32 status;
+	u32 temp_val[MAX_READ_RETRY] = { 0 };
+	u32 status, fallback;
 	int ret;
 	u32 last_temp_mask = GENMASK(priv->fields[LAST_TEMP_0].msb,
 					priv->fields[LAST_TEMP_0].lsb);
 	u32 valid_bit = priv->rf[VALID_0] ? BIT(priv->fields[VALID_0].lsb) : 0;
+
+	if (priv->rf[TRDY]) {
+		unsigned int trdy = 0;
+		int tries;
+
+		ret = regmap_field_read(priv->rf[TRDY], &trdy);
+		if (ret)
+			return ret;
+		for (tries = 0; !trdy && tries < 25; tries++) {
+			udelay(100);
+			ret = regmap_field_read(priv->rf[TRDY], &trdy);
+			if (ret)
+				return ret;
+		}
+		if (!trdy)
+			return -EAGAIN;
+	}
 
 	for (int i = 0; i < MAX_READ_RETRY; i++) {
 		ret = regmap_read(priv->tm_map, priv->fields[field].reg, &status);
@@ -353,6 +375,9 @@ static int tsens_read_temp(const struct tsens_sensor *s, int field, int *temp)
 			*temp = temp_val[i];
 			return 0;
 		}
+
+		if (i + 1 < MAX_READ_RETRY)
+			udelay(50);
 	}
 
 	/*
@@ -363,12 +388,17 @@ static int tsens_read_temp(const struct tsens_sensor *s, int field, int *temp)
 	 * value is returned.
 	 */
 	if (temp_val[0] == temp_val[1])
-		*temp = temp_val[1];
+		fallback = temp_val[1];
 	else if (temp_val[1] == temp_val[2])
-		*temp = temp_val[2];
+		fallback = temp_val[2];
 	else
 		return -EAGAIN;
 
+	if (!fallback || fallback == last_temp_mask ||
+	    (!priv->feat->adc && fallback == (last_temp_mask >> 1)))
+		return -EAGAIN;
+
+	*temp = fallback;
 	return 0;
 }
 
@@ -602,42 +632,31 @@ static int tsens_read_irq_state(struct tsens_priv *priv, u32 hw_id,
 	return 0;
 }
 
-static inline u32 masked_irq(u32 hw_id, u32 mask, enum tsens_ver ver)
-{
-	if (ver >= VER_2_X)
-		return mask & (1 << hw_id);
-
-	/* v1, v0.1 don't have a irq mask register */
-	return 0;
-}
-
 /**
  * tsens_critical_irq_thread() - Threaded handler for critical interrupts
  * @irq: irq number
  * @data: tsens controller private data
  *
- * Check FSM watchdog bark status and clear if needed.
- * Check all sensors to find ones that violated their critical threshold limits.
- * Clear and then re-enable the interrupt.
- *
- * The level-triggered interrupt might deassert if the temperature returned to
- * within the threshold limits by the time the handler got scheduled. We
- * consider the irq to have been handled in that case.
+ * Clear the watchdog bark and mask unused critical threshold interrupts.
+ * The interrupt status is independent of the temperature sample.
  *
  * Return: IRQ_HANDLED
  */
 static irqreturn_t tsens_critical_irq_thread(int irq, void *data)
 {
 	struct tsens_priv *priv = data;
-	struct tsens_irq_data d;
-	int temp, ret, i;
-	u32 wdog_status, wdog_count;
+	u32 wdog_status, wdog_count, pending;
+	int ret;
+
+	guard(tsens_recovery)(priv);
+	if (tsens_recovery_blocked(priv))
+		return IRQ_HANDLED;
 
 	if (priv->feat->has_watchdog) {
 		ret = regmap_field_read(priv->rf[WDOG_BARK_STATUS],
 					&wdog_status);
 		if (ret)
-			return ret;
+			return IRQ_NONE;
 
 		if (wdog_status) {
 			/* Clear WDOG interrupt */
@@ -646,7 +665,7 @@ static irqreturn_t tsens_critical_irq_thread(int irq, void *data)
 			ret = regmap_field_read(priv->rf[WDOG_BARK_COUNT],
 						&wdog_count);
 			if (ret)
-				return ret;
+				return IRQ_NONE;
 			if (wdog_count)
 				dev_dbg(priv->dev, "%s: watchdog count: %d\n",
 					__func__, wdog_count);
@@ -655,27 +674,11 @@ static irqreturn_t tsens_critical_irq_thread(int irq, void *data)
 		}
 	}
 
-	for (i = 0; i < priv->num_sensors; i++) {
-		const struct tsens_sensor *s = &priv->sensor[i];
-		u32 hw_id = s->hw_id;
-
-		if (!s->tzd)
-			continue;
-		if (!tsens_threshold_violated(priv, hw_id, &d))
-			continue;
-		ret = get_temp_tsens_valid(s, &temp);
-		if (ret) {
-			dev_err(priv->dev, "[%u] %s: error reading sensor\n",
-				hw_id, __func__);
-			continue;
-		}
-
-		tsens_read_irq_state(priv, hw_id, s, &d);
-		if (d.crit_viol &&
-		    !masked_irq(hw_id, d.crit_irq_mask, tsens_version(priv))) {
-			/* Mask critical interrupts, unused on Linux */
+	for (unsigned int hw_id = 0; hw_id < priv->feat->max_sensors; hw_id++) {
+		ret = regmap_field_read(priv->rf[CRIT_INT_STATUS_0 + hw_id],
+					&pending);
+		if (!ret && pending)
 			tsens_set_interrupt(priv, hw_id, CRITICAL, false);
-		}
 	}
 
 	return IRQ_HANDLED;
@@ -700,7 +703,7 @@ static irqreturn_t tsens_irq_thread(int irq, void *data)
 {
 	struct tsens_priv *priv = data;
 	struct tsens_irq_data d;
-	int i;
+	int i, violated;
 
 	for (i = 0; i < priv->num_sensors; i++) {
 		const struct tsens_sensor *s = &priv->sensor[i];
@@ -708,7 +711,12 @@ static irqreturn_t tsens_irq_thread(int irq, void *data)
 
 		if (!s->tzd)
 			continue;
-		if (!tsens_threshold_violated(priv, hw_id, &d))
+		scoped_guard(tsens_recovery, priv) {
+			if (tsens_recovery_blocked(priv))
+				return IRQ_HANDLED;
+			violated = tsens_threshold_violated(priv, hw_id, &d);
+		}
+		if (violated <= 0)
 			continue;
 
 		thermal_zone_device_update(s->tzd, THERMAL_EVENT_UNSPECIFIED);
@@ -756,6 +764,10 @@ static int tsens_set_trips(struct thermal_zone_device *tz, int low, int high)
 	unsigned long flags;
 	int high_val, low_val, cl_high, cl_low;
 	u32 hw_id = s->hw_id;
+
+	guard(tsens_recovery)(priv);
+	if (tsens_recovery_blocked(priv))
+		return -EAGAIN;
 
 	if (tsens_version(priv) < VER_0_1) {
 		/* Pre v0.1 IP had a single register for each type of interrupt
@@ -1110,6 +1122,25 @@ int __init init_common(struct tsens_priv *priv)
 
 	spin_lock_init(&priv->ul_lock);
 
+	if (tsens_version(priv) == VER_2_X && enabled) {
+		unsigned int sensor_en = 0;
+
+		if (!regmap_field_read(priv->rf[SENSOR_EN], &sensor_en) &&
+		    sensor_en) {
+			for (i = 0; i < priv->num_sensors; i++) {
+				u32 hw_id = priv->sensor[i].hw_id;
+
+				if (sensor_en & BIT(hw_id))
+					continue;
+				tsens_set_interrupt(priv, hw_id, LOWER, false);
+				tsens_set_interrupt(priv, hw_id, UPPER, false);
+				if (priv->feat->crit_int)
+					tsens_set_interrupt(priv, hw_id,
+							    CRITICAL, false);
+			}
+		}
+	}
+
 	/* VER_0 interrupt doesn't need to be enabled */
 	if (tsens_version(priv) >= VER_0_1)
 		tsens_enable_irq(priv);
@@ -1123,7 +1154,12 @@ static int tsens_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	struct tsens_sensor *s = thermal_zone_device_priv(tz);
 	struct tsens_priv *priv = s->priv;
+	int ret;
 
+	guard(tsens_recovery)(priv);
+	ret = tsens_recovery_check(priv);
+	if (ret)
+		return ret;
 	return priv->ops->get_temp(s, temp);
 }
 
@@ -1219,7 +1255,7 @@ static const struct of_device_id tsens_table[] = {
 		.compatible = "qcom,sa8255p-tsens",
 		.data = &data_automotive_v2,
 	},
-	{}
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, tsens_table);
 
@@ -1269,6 +1305,10 @@ static int tsens_register_irq(struct tsens_priv *priv, char *irqname,
 #ifdef CONFIG_SUSPEND
 static int tsens_reinit(struct tsens_priv *priv)
 {
+	guard(tsens_recovery)(priv);
+	if (tsens_recovery_blocked(priv))
+		return 0;
+
 	if (tsens_version(priv) >= VER_2_X) {
 		/*
 		 * Re-enable the watchdog, unmask the bark.
@@ -1304,7 +1344,8 @@ int tsens_suspend_common(struct tsens_priv *priv)
 
 int tsens_resume_common(struct tsens_priv *priv)
 {
-	if (pm_suspend_target_state == PM_SUSPEND_MEM)
+	if (pm_suspend_target_state == PM_SUSPEND_MEM ||
+	    (pm_suspend_target_state == PM_SUSPEND_TO_IDLE && priv->recovery))
 		tsens_reinit(priv);
 
 	if (!device_may_wakeup(priv->dev))
@@ -1432,6 +1473,10 @@ static int tsens_probe(struct platform_device *pdev)
 	if (!priv->ops || !priv->ops->init || !priv->ops->get_temp)
 		return -EINVAL;
 
+	ret = tsens_recovery_prepare(priv);
+	if (ret)
+		return ret;
+
 	ret = priv->ops->init(priv);
 	if (ret < 0) {
 		dev_err(dev, "%s: init failed\n", __func__);
@@ -1446,16 +1491,22 @@ static int tsens_probe(struct platform_device *pdev)
 	}
 
 	ret = tsens_register(priv);
-	if (!ret)
-		tsens_debug_init(pdev);
+	if (ret)
+		return ret;
 
-	return ret;
+	ret = tsens_recovery_register(priv);
+	if (ret)
+		return ret;
+
+	tsens_debug_init(pdev);
+	return 0;
 }
 
 static void tsens_remove(struct platform_device *pdev)
 {
 	struct tsens_priv *priv = platform_get_drvdata(pdev);
 
+	tsens_recovery_remove(priv);
 	debugfs_remove_recursive(priv->debug_root);
 	tsens_disable_irq(priv);
 	if (priv->ops->disable)
