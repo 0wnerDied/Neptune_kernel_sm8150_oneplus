@@ -85,8 +85,8 @@ VERSION_STR="$(tr -d '[:space:]' < "${ROOT_DIR}/version")"
 SHORT_SHA="$(git -C "${ROOT_DIR}" rev-parse --short=8 HEAD)"
 KNAME="${KNAME:-NeptuneKernel}"
 ZIPNAME="${KNAME}-${VERSION_STR}-${SHORT_SHA}.zip"
-DEFAULT_ZIP_OUT="${DIST_DIR}/${ZIPNAME}"
-ZIP_OUT="${ZIP_OUT:-${DEFAULT_ZIP_OUT}}"
+ZIP_OUT="${ZIP_OUT:-${DIST_DIR}/${ZIPNAME}}"
+DIST_ARTIFACTS=(Image Image.gz sm8150-oneplus-guacamole.dtb dtbo.img)
 
 mkdir -p "${OUT_DIR}" "${DIST_DIR}"
 
@@ -126,6 +126,7 @@ if [[ -n "${STOCK_BOOT:-}" ]]; then
         PAIR_CMD+=(--avbtool "${AVBTOOL}")
     fi
     "${PAIR_CMD[@]}"
+    DIST_ARTIFACTS+=(boot.img)
 else
     DIST_DTBO_CMD=(
         python3 "${PAIR_SCRIPT}"
@@ -159,9 +160,6 @@ cp -f "${DIST_DIR}/dtbo.img" "${STAGE_DIR}/dtbo.img"
 cp -f "${ROOT_DIR}/version" "${STAGE_DIR}/version"
 
 mkdir -p "$(dirname "${ZIP_OUT}")"
-if [[ "${ZIP_OUT}" == "${DEFAULT_ZIP_OUT}" ]]; then
-    rm -f -- "${DIST_DIR}/${KNAME}-${VERSION_STR}-"*.zip
-fi
 rm -f -- "${TMP_ZIP}" "${ZIP_OUT}"
 
 (
@@ -183,14 +181,14 @@ else
     mv -f "${TMP_ZIP}" "${ZIP_OUT}"
 fi
 
-(
-    cd "${DIST_DIR}"
-    rm -f SHA256SUMS
-    sha256sum -- * > SHA256SUMS
-)
+DIST_ARTIFACTS+=("$(realpath --relative-to="${DIST_DIR}" "${ZIP_OUT}")")
 
 END_TS="$(date +%s)"
 ELAPSED="$((END_TS - START_TS))"
 
-echo "Release artifacts assembled in ${ELAPSED}s under ${DIST_DIR}:"
-ls -lh "${DIST_DIR}"
+(
+    cd "${DIST_DIR}"
+    sha256sum -- "${DIST_ARTIFACTS[@]}" > SHA256SUMS
+    echo "Release artifacts assembled in ${ELAPSED}s under ${DIST_DIR}:"
+    ls -lh -- "${DIST_ARTIFACTS[@]}" SHA256SUMS
+)
