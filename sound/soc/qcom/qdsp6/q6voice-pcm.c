@@ -330,6 +330,31 @@ static int q6voice_ec_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_val
 	return changed;
 }
 
+static int q6voice_record_info(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_info *info)
+{
+	bool channels = kcontrol->private_value == Q6VOICE_RECORD_CHANNELS;
+
+	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	info->count = 1;
+	info->value.integer.min = channels ? 1 : 0;
+	info->value.integer.max = channels ? 2 : U32_MAX;
+	return 0;
+}
+
+static int q6voice_record_get(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *value)
+{
+	value->value.integer.value[0] = q6voice_record_get_control(kcontrol->private_value);
+	return 0;
+}
+
+static int q6voice_record_put(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *value)
+{
+	return q6voice_record_set_control(kcontrol->private_value, value->value.integer.value[0]);
+}
+
 static const char * const q6voice_tty_modes[] = { "OFF", "HCO", "VCO", "FULL" };
 static const char * const q6voice_ec_sources[] = { "NONE", "QUAT_MI2S_RX" };
 
@@ -341,7 +366,14 @@ static SOC_ENUM_SINGLE_EXT_DECL(q6voice_ec_enum, q6voice_ec_sources);
 	  .info = q6voice_control_info, .get = q6voice_control_get, .put = q6voice_control_put, \
 	  .private_value = id }
 
+#define Q6VOICE_RECORD_CONTROL(xname, id) \
+	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = xname, \
+	  .info = q6voice_record_info, .get = q6voice_record_get, .put = q6voice_record_put, \
+	  .private_value = id }
+
 static const struct snd_kcontrol_new q6voice_controls[] = {
+	Q6VOICE_RECORD_CONTROL("Voc VSID", Q6VOICE_RECORD_VSID),
+	Q6VOICE_RECORD_CONTROL("Voc Rec Config", Q6VOICE_RECORD_CHANNELS),
 	Q6VOICE_CONTROL("Voice Tx Mute", Q6VOICE_TX_MUTE),
 	Q6VOICE_CONTROL("Voice Rx Device Mute", Q6VOICE_RX_DEVICE_MUTE),
 	Q6VOICE_CONTROL("Voice Tx Device Mute", Q6VOICE_TX_DEVICE_MUTE),

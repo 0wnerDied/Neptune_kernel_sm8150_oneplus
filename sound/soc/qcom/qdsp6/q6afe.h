@@ -293,6 +293,8 @@ static inline int q6afe_nxp_speaker_mute(struct device *dev)
 
 struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id);
 struct q6afe_a2dp_config;
+void q6afe_record_port_prepare(struct q6afe_port *port, unsigned int rate,
+			       unsigned int channels);
 int q6afe_port_start(struct q6afe_port *port, const struct q6afe_a2dp_config *a2dp);
 int q6afe_port_stop(struct q6afe_port *port);
 void q6afe_port_put(struct q6afe_port *port);

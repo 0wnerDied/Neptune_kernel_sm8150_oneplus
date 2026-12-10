@@ -2705,6 +2705,30 @@
 			sound-dai = <&mdss_dp>;
 		};
 	};
+
+	incall-record-rx-dai-link {
+		link-name = "INCALL_RECORD_RX";
+
+		cpu {
+			sound-dai = <&q6afedai VOICE_RECORD_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing 0>;
+		};
+	};
+
+	incall-record-tx-dai-link {
+		link-name = "INCALL_RECORD_TX";
+
+		cpu {
+			sound-dai = <&q6afedai VOICE_RECORD_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing 0>;
+		};
+	};
 };
 
 &vreg_bob {

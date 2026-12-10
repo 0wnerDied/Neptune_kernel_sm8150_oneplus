@@ -38,6 +38,9 @@
 #define AFE_PSEUDOPORT_CMD_STOP		0x000100d0
 #define AFE_PSEUDOPORT_RX_1		0x8001
 #define AFE_PSEUDOPORT_TX_1		0x8002
+#define AFE_PORT_ID_VOICE_RECORD_RX	0x8003
+#define AFE_PORT_ID_VOICE_RECORD_TX	0x8004
+#define AFE_PARAM_ID_PSEUDO_PORT_CONFIG	0x00010219
 #define AFE_PORT_CMD_DEVICE_START	0x000100E5
 #define AFE_PORT_CMD_DEVICE_STOP	0x000100E6
 #define AFE_PORT_CMD_SET_PARAM_V2	0x000100EF
@@ -812,6 +815,15 @@ struct afe_param_id_usb_audio_svc_interval {
 	u32	svc_interval;
 } __packed;
 
+struct q6afe_pseudo_config {
+	__le32 version;
+	__le16 bit_width;
+	__le16 channels;
+	__le16 format;
+	__le16 timing;
+	__le32 rate;
+} __packed;
+
 union afe_port_config {
 	struct afe_param_id_hdmi_multi_chan_audio_cfg hdmi_multi_ch;
 	struct afe_param_id_slimbus_cfg           slim_cfg;
@@ -820,6 +832,7 @@ union afe_port_config {
 	struct afe_param_id_cdc_dma_cfg	dma_cfg;
 	struct afe_param_id_usb_cfg usb_cfg;
 	struct q6afe_proxy_config proxy_cfg;
+	struct q6afe_pseudo_config pseudo_cfg;
 } __packed;
 
 
@@ -1175,6 +1188,8 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 				LPI_MI2S_TX_6, 0, 1},
 	[AFE_PCM_RX] = { AFE_PORT_ID_RT_PROXY_RX, AFE_PCM_RX, 1, 1 },
 	[AFE_PCM_TX] = { AFE_PORT_ID_RT_PROXY_TX, AFE_PCM_TX, 0, 1 },
+	[VOICE_RECORD_RX] = { AFE_PORT_ID_VOICE_RECORD_RX, VOICE_RECORD_RX, 0, 1 },
+	[VOICE_RECORD_TX] = { AFE_PORT_ID_VOICE_RECORD_TX, VOICE_RECORD_TX, 0, 1 },
 };
 
 static void q6afe_port_free(struct kref *ref)
@@ -2892,6 +2907,19 @@ static int q6afe_a2dp_configure(struct q6afe_port *port, const struct q6afe_a2dp
 				       AFE_MODULE_PORT, sizeof(media));
 }
 
+void q6afe_record_port_prepare(struct q6afe_port *port, unsigned int rate,
+			       unsigned int channels)
+{
+	port->port_cfg.pseudo_cfg = (struct q6afe_pseudo_config) {
+		.version = cpu_to_le32(1),
+		.bit_width = cpu_to_le16(16),
+		.channels = cpu_to_le16(channels),
+		.timing = cpu_to_le16(1), /* Real-time timer. */
+		.rate = cpu_to_le32(rate),
+	};
+}
+EXPORT_SYMBOL_GPL(q6afe_record_port_prepare);
+
 /**
  * q6afe_port_start() - Start an AFE port
  *
@@ -2910,12 +2938,17 @@ int q6afe_port_start(struct q6afe_port *port, const struct q6afe_a2dp_config *a2
 	union afe_port_config config = port->port_cfg;
 	int port_id = port->id;
 	int ret, param_id = port->cfg_type;
+	size_t cfg_size = sizeof(config);
+
+	if (param_id == AFE_PARAM_ID_RT_PROXY_CONFIG)
+		cfg_size = sizeof(config.proxy_cfg);
+	else if (param_id == AFE_PARAM_ID_PSEUDO_PORT_CONFIG)
+		cfg_size = sizeof(config.pseudo_cfg);
 
 	if (a2dp)
 		config.slim_cfg.data_format = AFE_SB_FORMAT_COMPRESSED;
-	ret = q6afe_port_set_param_v2(port, &config, param_id, AFE_MODULE_AUDIO_DEV_INTERFACE,
-				     param_id == AFE_PARAM_ID_RT_PROXY_CONFIG ?
-				     sizeof(config.proxy_cfg) : sizeof(config));
+	ret = q6afe_port_set_param_v2(port, &config, param_id,
+				      AFE_MODULE_AUDIO_DEV_INTERFACE, cfg_size);
 	if (ret) {
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
@@ -3062,6 +3095,10 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 	case AFE_PORT_ID_RT_PROXY_RX:
 	case AFE_PORT_ID_RT_PROXY_TX:
 		cfg_type = AFE_PARAM_ID_RT_PROXY_CONFIG;
+		break;
+	case AFE_PORT_ID_VOICE_RECORD_RX:
+	case AFE_PORT_ID_VOICE_RECORD_TX:
+		cfg_type = AFE_PARAM_ID_PSEUDO_PORT_CONFIG;
 		break;
 	default:
 		dev_err(dev, "Invalid port id 0x%x\n", port_id);

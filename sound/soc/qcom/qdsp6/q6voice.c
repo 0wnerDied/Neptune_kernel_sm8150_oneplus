@@ -6,12 +6,14 @@
  * Copyright (c) 2012-2019, The Linux Foundation. All rights reserved.
  */
 
+#include <dt-bindings/sound/qcom,q6afe.h>
 #include <linux/completion.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/soc/qcom/apr.h>
 #include <linux/unaligned.h>
 
+#include "q6afe.h"
 #include "q6core.h"
 #include "q6dsp-common.h"
 #include "q6dsp-dma.h"
@@ -30,6 +32,13 @@
 #define VSS_IMVM_CMD_STOP_VOICE			0x00011192
 #define VSS_IMVM_CMD_PAUSE_VOICE		0x0001137d
 #define VSS_ISTREAM_CMD_SET_TTY_MODE		0x00011196
+#define VSS_IRECORD_CMD_START			0x000112be
+#define VSS_IRECORD_CMD_STOP			0x00011237
+#define VSS_IRECORD_PORT_ID_DEFAULT		0xffff
+#define VSS_IRECORD_TAP_POINT_NONE		0x00010f78
+#define VSS_IRECORD_TAP_POINT_STREAM_END		0x00010f79
+#define VSS_IRECORD_MODE_TX_RX_STEREO		0x00010f7a
+#define VSS_IRECORD_MODE_TX_RX_MIXING		0x00010f7b
 #define APR_CMD_DESTROY_SESSION			0x0001003c
 #define VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V2	0x000112bf
 #define VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V3	0x00013169
@@ -176,11 +185,27 @@ struct q6voice_service {
 	bool offline;
 };
 
+struct q6voice_recording {
+	u32 vsid;
+	u8 channels;
+	u8 taps;
+};
+
+struct q6voice_record_packet {
+	__le32 rx;
+	__le32 tx;
+	__le16 port;
+	__le32 mode;
+} __packed;
+
 struct q6voice_session {
 	u16 handle[Q6VOICE_SERVICES];
 	struct q6voice_calibration *cal;
 	unsigned int cvd;
 	enum q6voice_state state;
+	u8 record_taps;
+	u8 record_channels;
+	bool record_uncertain;
 	bool attached;
 	bool started;
 };
@@ -197,6 +222,9 @@ static struct q6voice_topology q6voice_topology[2];
 static u32 q6voice_token;
 static char q6voice_version[Q6VOICE_VERSION_SIZE];
 static unsigned int q6voice_tty;
+static struct q6voice_recording q6voice_recording;
+static u32 q6voice_record_vsid = Q6VOICE_ALL_SESSIONS;
+static unsigned int q6voice_record_channels = 1;
 
 static struct q6voice_setting q6voice_settings[Q6VOICE_MODES][Q6VOICE_NUM_CONTROLS] = {
 	[0 ... Q6VOICE_MODES - 1] = {
@@ -692,11 +720,140 @@ unsigned int q6voice_get_tty(void)
 	return q6voice_tty;
 }
 
+static int q6voice_record_sync(enum q6voice_mode mode,
+			       const struct q6voice_recording *record)
+{
+	struct q6voice_session *session = &q6voice_sessions[mode];
+	struct q6voice_record_packet packet;
+	u8 taps = 0;
+	bool stereo;
+	int ret;
+
+	lockdep_assert_held(&q6voice_lock);
+	if ((session->state == Q6VOICE_RUNNING || session->state == Q6VOICE_STANDBY ||
+	     session->state == Q6VOICE_ROUTING) &&
+	    (record->vsid == Q6VOICE_ALL_SESSIONS || record->vsid == q6voice_modes[mode].vsid))
+		taps = record->taps;
+
+	if (!session->record_uncertain && session->record_taps == taps &&
+	    (!taps || session->record_channels == record->channels))
+		return 0;
+
+	if (session->record_taps || session->record_uncertain) {
+		ret = q6voice_command(mode, Q6VOICE_CVS, VSS_IRECORD_CMD_STOP, NULL, 0);
+		if (ret && ret != -ENOENT && ret != -EALREADY) {
+			session->record_uncertain = true;
+			return ret;
+		}
+		session->record_taps = 0;
+		session->record_uncertain = false;
+	}
+	if (!taps)
+		return 0;
+
+	stereo = taps == (Q6VOICE_RECORD_UPLINK | Q6VOICE_RECORD_DOWNLINK) &&
+		 record->channels == 2;
+	packet.rx = cpu_to_le32(taps & Q6VOICE_RECORD_DOWNLINK ?
+				  VSS_IRECORD_TAP_POINT_STREAM_END :
+				  VSS_IRECORD_TAP_POINT_NONE);
+	packet.tx = cpu_to_le32(taps & Q6VOICE_RECORD_UPLINK ?
+				  VSS_IRECORD_TAP_POINT_STREAM_END :
+				  VSS_IRECORD_TAP_POINT_NONE);
+
+	/* The Android combined route enables uplink before downlink. */
+	packet.port = cpu_to_le16(stereo ? q6afe_get_port_id(VOICE_RECORD_RX) :
+					   VSS_IRECORD_PORT_ID_DEFAULT);
+	packet.mode = cpu_to_le32(stereo ? VSS_IRECORD_MODE_TX_RX_STEREO :
+					   VSS_IRECORD_MODE_TX_RX_MIXING);
+
+	ret = q6voice_command(mode, Q6VOICE_CVS, VSS_IRECORD_CMD_START,
+			      &packet, sizeof(packet));
+	if (ret) {
+		session->record_uncertain = ret == -ETIMEDOUT || ret == -EALREADY;
+		return ret;
+	}
+
+	session->record_taps = taps;
+	session->record_channels = record->channels;
+	return 0;
+}
+
+long q6voice_record_get_control(enum q6voice_record_control control)
+{
+	guard(mutex)(&q6voice_lock);
+	return control == Q6VOICE_RECORD_CHANNELS ? q6voice_record_channels :
+						   q6voice_record_vsid;
+}
+
+int q6voice_record_set_control(enum q6voice_record_control control, long value)
+{
+	bool changed;
+
+	guard(mutex)(&q6voice_lock);
+	if (control == Q6VOICE_RECORD_CHANNELS) {
+		if (value < 1 || value > 2)
+			return -EINVAL;
+		changed = q6voice_record_channels != value;
+		q6voice_record_channels = value;
+	} else {
+		if (value != Q6VOICE_ALL_SESSIONS && value != -1 &&
+		    value != q6voice_modes[Q6VOICE_MMODE1].vsid &&
+		    value != q6voice_modes[Q6VOICE_MMODE2].vsid)
+			return -EINVAL;
+		changed = q6voice_record_vsid != (u32)value;
+		q6voice_record_vsid = value;
+	}
+	return changed;
+}
+
+int q6voice_record_route(u8 taps)
+{
+	struct q6voice_recording next;
+	int i, ret;
+
+	guard(mutex)(&q6voice_lock);
+	next = (struct q6voice_recording) {
+		.vsid = q6voice_record_vsid,
+		.channels = q6voice_record_channels,
+		.taps = taps,
+	};
+	for (i = 0; i < Q6VOICE_MODES; i++) {
+		ret = q6voice_record_sync(i, &next);
+		if (ret) {
+			for (; i >= 0; i--)
+				q6voice_record_sync(i, &q6voice_recording);
+			return ret;
+		}
+	}
+	q6voice_recording = next;
+	return 0;
+}
+
+void q6voice_record_close(void)
+{
+	int i, ret;
+
+	guard(mutex)(&q6voice_lock);
+	q6voice_recording.taps = 0;
+	for (i = 0; i < Q6VOICE_MODES; i++) {
+		ret = q6voice_record_sync(i, &q6voice_recording);
+		if (ret)
+			pr_warn_ratelimited("voice %#x: record close failed: %pe\n",
+					    q6voice_modes[i].vsid, ERR_PTR(ret));
+	}
+}
+
 static int q6voice_teardown(enum q6voice_mode mode)
 {
 	struct q6voice_session *session = &q6voice_sessions[mode];
 	__le16 cvp = cpu_to_le16(session->handle[Q6VOICE_CVP]);
+	const struct q6voice_recording stop = {};
 	int i, err, ret = 0;
+
+	err = q6voice_record_sync(mode, &stop);
+	if (err)
+		pr_warn_ratelimited("voice %#x: record stop failed: %pe\n",
+				    q6voice_modes[mode].vsid, ERR_PTR(err));
 
 	if (session->started) {
 		err = q6voice_command(mode, Q6VOICE_MVM, VSS_IMVM_CMD_STOP_VOICE, NULL, 0);
@@ -736,6 +893,10 @@ static int q6voice_teardown(enum q6voice_mode mode)
 	if (!session->handle[Q6VOICE_MVM]) {
 		session->started = false;
 		session->attached = false;
+	}
+	if (!session->handle[Q6VOICE_CVS]) {
+		session->record_taps = 0;
+		session->record_uncertain = false;
 	}
 	session->state = session->handle[Q6VOICE_MVM] || session->handle[Q6VOICE_CVS] ||
 			 session->handle[Q6VOICE_CVP] ? Q6VOICE_CLEANUP : Q6VOICE_IDLE;
@@ -886,6 +1047,10 @@ int q6voice_start(enum q6voice_mode mode, const struct q6voice_route *route)
 	if (ret)
 		goto fail;
 	session->state = Q6VOICE_RUNNING;
+	ret = q6voice_record_sync(mode, &q6voice_recording);
+	if (ret)
+		dev_warn(&mvm->adev->dev, "voice %#x: record start failed: %pe\n",
+			 q6voice_modes[mode].vsid, ERR_PTR(ret));
 
 	dev_dbg(&mvm->adev->dev, "voice %#x started on RX %#x TX %#x\n",
 		q6voice_modes[mode].vsid, route->rx.port, route->tx.port);
@@ -1062,7 +1227,7 @@ static const struct of_device_id q6voice_of_match[] = {
 	{ .compatible = "qcom,q6voice-mvm" },
 	{ .compatible = "qcom,q6voice-cvs" },
 	{ .compatible = "qcom,q6voice-cvp" },
-	{}
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, q6voice_of_match);
 
