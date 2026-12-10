@@ -42,10 +42,12 @@ enum usb_ssp_rate {
 };
 
 struct device;
+struct fwnode_handle;
 
 extern const char *usb_ep_type_string(int ep_type);
 extern const char *usb_speed_string(enum usb_device_speed speed);
 extern enum usb_device_speed usb_get_maximum_speed(struct device *dev);
+extern enum usb_device_speed usb_get_maximum_speed_fwnode(const struct fwnode_handle *fwnode);
 extern enum usb_ssp_rate usb_get_maximum_ssp_rate(struct device *dev);
 extern const char *usb_state_string(enum usb_device_state state);
 unsigned int usb_decode_interval(const struct usb_endpoint_descriptor *epd,

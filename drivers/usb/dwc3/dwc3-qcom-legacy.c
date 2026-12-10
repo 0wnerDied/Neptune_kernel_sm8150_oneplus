@@ -343,11 +343,12 @@ static int dwc3_qcom_register_extcon(struct dwc3_qcom *qcom)
  * dwc3_qcom_interconnect_init() - Get interconnect path handles
  * and set bandwidth.
  * @qcom:			Pointer to the concerned usb core.
+ * @max_speed:			Maximum speed of the USB controller.
  *
  */
-static int dwc3_qcom_interconnect_init(struct dwc3_qcom *qcom)
+static int dwc3_qcom_interconnect_init(struct dwc3_qcom *qcom,
+				      enum usb_device_speed max_speed)
 {
-	enum usb_device_speed max_speed;
 	struct device *dev = qcom->dev;
 	int ret;
 
@@ -364,7 +365,6 @@ static int dwc3_qcom_interconnect_init(struct dwc3_qcom *qcom)
 		goto put_path_ddr;
 	}
 
-	max_speed = usb_get_maximum_speed(&qcom->dwc3->dev);
 	if (max_speed >= USB_SPEED_SUPER || max_speed == USB_SPEED_UNKNOWN) {
 		ret = icc_set_bw(qcom->icc_path_ddr,
 				USB_MEMORY_AVG_SS_BW, USB_MEMORY_PEAK_SS_BW);
@@ -853,6 +853,7 @@ static int dwc3_qcom_of_register_core(struct platform_device *pdev)
 	struct device_node	*np = pdev->dev.of_node;
 	struct device		*dev = &pdev->dev;
 	const struct of_dev_auxdata *auxdata = NULL;
+	enum usb_device_speed max_speed;
 	struct resource		res;
 	int			ret;
 
@@ -870,19 +871,29 @@ static int dwc3_qcom_of_register_core(struct platform_device *pdev)
 
 	qcom->use_role_switch = of_property_read_bool(dwc3_np, "usb-role-switch");
 
+	max_speed = usb_get_maximum_speed_fwnode(of_fwnode_handle(dwc3_np));
+	ret = dwc3_qcom_interconnect_init(qcom, max_speed);
+	if (ret)
+		return ret;
+
 	ret = of_platform_populate(np, NULL, auxdata, dev);
 	if (ret) {
 		dev_err(dev, "failed to register dwc3 core - %d\n", ret);
-		return ret;
+		goto depopulate;
 	}
 
 	qcom->dwc3 = of_find_device_by_node(dwc3_np);
 	if (!qcom->dwc3) {
 		ret = -ENODEV;
 		dev_err(dev, "failed to get dwc3 platform device\n");
-		of_platform_depopulate(dev);
+		goto depopulate;
 	}
 
+	return 0;
+
+depopulate:
+	of_platform_depopulate(dev);
+	dwc3_qcom_interconnect_exit(qcom);
 	return ret;
 }
 
@@ -962,10 +973,6 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		goto depopulate;
 	}
 
-	ret = dwc3_qcom_interconnect_init(qcom);
-	if (ret)
-		goto depopulate;
-
 	qcom->mode = usb_get_dr_mode(&qcom->dwc3->dev);
 
 	/* enable vbus override for fixed device mode or legacy non-role-switch OTG */
@@ -976,7 +983,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	/* register extcon to override sw_vbus on Vbus change later */
 	ret = dwc3_qcom_register_extcon(qcom);
 	if (ret)
-		goto interconnect_exit;
+		goto depopulate;
 
 	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
 	device_init_wakeup(&pdev->dev, wakeup_source);
@@ -989,11 +996,10 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	return 0;
 
-interconnect_exit:
-	dwc3_qcom_interconnect_exit(qcom);
 depopulate:
 	of_platform_depopulate(&pdev->dev);
 	platform_device_put(qcom->dwc3);
+	dwc3_qcom_interconnect_exit(qcom);
 clk_disable:
 	for (i = qcom->num_clocks - 1; i >= 0; i--) {
 		clk_disable_unprepare(qcom->clks[i]);

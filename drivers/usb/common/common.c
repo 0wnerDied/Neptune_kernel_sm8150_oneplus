@@ -104,27 +104,36 @@ const char *usb_speed_string(enum usb_device_speed speed)
 EXPORT_SYMBOL_GPL(usb_speed_string);
 
 /**
- * usb_get_maximum_speed - Get maximum requested speed for a given USB
- * controller.
- * @dev: Pointer to the given USB controller device
+ * usb_get_maximum_speed_fwnode - Get maximum USB speed from firmware
+ * @fwnode: Firmware node of the USB controller
  *
- * The function gets the maximum speed string from property "maximum-speed",
- * and returns the corresponding enum usb_device_speed.
+ * Read "maximum-speed" and return the corresponding USB speed.
  */
-enum usb_device_speed usb_get_maximum_speed(struct device *dev)
+enum usb_device_speed usb_get_maximum_speed_fwnode(const struct fwnode_handle *fwnode)
 {
 	const char *p = "maximum-speed";
 	int ret;
 
-	ret = device_property_match_property_string(dev, p, ssp_rate, ARRAY_SIZE(ssp_rate));
+	ret = fwnode_property_match_property_string(fwnode, p, ssp_rate, ARRAY_SIZE(ssp_rate));
 	if (ret > 0)
 		return USB_SPEED_SUPER_PLUS;
 
-	ret = device_property_match_property_string(dev, p, speed_names, ARRAY_SIZE(speed_names));
+	ret = fwnode_property_match_property_string(fwnode, p, speed_names, ARRAY_SIZE(speed_names));
 	if (ret > 0)
 		return ret;
 
 	return USB_SPEED_UNKNOWN;
+}
+EXPORT_SYMBOL_GPL(usb_get_maximum_speed_fwnode);
+
+/**
+ * usb_get_maximum_speed - Get maximum requested speed for a given USB
+ * controller.
+ * @dev: Pointer to the given USB controller device
+ */
+enum usb_device_speed usb_get_maximum_speed(struct device *dev)
+{
+	return usb_get_maximum_speed_fwnode(dev_fwnode(dev));
 }
 EXPORT_SYMBOL_GPL(usb_get_maximum_speed);
 
