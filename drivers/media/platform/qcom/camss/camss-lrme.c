@@ -420,7 +420,7 @@ static const struct dev_pm_ops camss_lrme_pm_ops = {
 
 static const struct of_device_id camss_lrme_of_match[] = {
 	{ .compatible = "qcom,sm8150-cam-lrme" },
-	{ }
+	{ .compatible = "" }
 };
 
 static struct platform_driver camss_lrme_driver = {
