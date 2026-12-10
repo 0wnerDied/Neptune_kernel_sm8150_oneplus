@@ -1584,6 +1584,7 @@ static int dpu_init_protected_scanout(struct dpu_kms *dpu_kms)
 {
 	struct device *dev = &dpu_kms->pdev->dev;
 	struct platform_device *pdev;
+	struct device *supplier;
 	struct device_node *np;
 	int ret;
 
@@ -1594,26 +1595,45 @@ static int dpu_init_protected_scanout(struct dpu_kms *dpu_kms)
 	pdev = of_find_device_by_node(np);
 	of_node_put(np);
 	if (!pdev)
-		return -EPROBE_DEFER;
+		goto wait_for_supplier;
 
-	if (!device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER) ||
-	    !device_is_bound(&pdev->dev)) {
-		put_device(&pdev->dev);
-		return -EPROBE_DEFER;
+	supplier = &pdev->dev;
+	if (!device_trylock(supplier))
+		goto put_supplier;
+	if (!device_is_bound(supplier)) {
+		device_unlock(supplier);
+		goto put_supplier;
 	}
 
-	if (!qcom_video_secure_context(&pdev->dev, QCOM_SECURE_BUFFER_PIXEL)) {
-		dev_warn(dev, "protected scanout IOMMU context unavailable\n");
-		put_device(&pdev->dev);
-		return 0;
-	}
+	if (!qcom_video_secure_context(supplier, QCOM_SECURE_BUFFER_PIXEL))
+		goto unavailable;
 
-	ret = devm_add_action_or_reset(dev, dpu_put_protected_scanout,
-				      &pdev->dev);
+	ret = devm_add_action(dev, dpu_put_protected_scanout, supplier);
 	if (ret)
-		return ret;
+		goto unavailable;
+	if (!device_link_add(dev, supplier, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+		devm_remove_action(dev, dpu_put_protected_scanout, supplier);
+		goto unavailable;
+	}
 
-	dpu_kms->base.protected_scanout = &pdev->dev;
+	dpu_kms->base.protected_scanout = supplier;
+	device_unlock(supplier);
+	return 0;
+
+unavailable:
+	dev_warn(dev, "protected scanout IOMMU context unavailable\n");
+	device_unlock(supplier);
+	put_device(supplier);
+	return 0;
+
+put_supplier:
+	put_device(supplier);
+wait_for_supplier:
+	/* Preserve probe ordering while the optional context can still bind. */
+	ret = driver_deferred_probe_check_state(dev);
+	if (ret == -EPROBE_DEFER)
+		return dev_err_probe(dev, ret, "waiting for protected scanout context\n");
+
 	return 0;
 }
 
