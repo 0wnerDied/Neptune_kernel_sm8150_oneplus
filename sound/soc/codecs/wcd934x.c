@@ -239,6 +239,22 @@
 	{ "RX MIX TX" #id " MUX", "RX_MIX8", "RX INT8 SEC MIX" },	\
 	{ "CDC_IF TX" #id " MUX", "RX_MIX_TX" #id, "RX MIX TX" #id " MUX" }
 
+#define WCD934X_WDMA3_PORT_PATH(id)					\
+	{ "WDMA3 PORT" #id " MUX", "DEC" #id, "ADC MUX" #id },		\
+	{ "WDMA3 PORT" #id " MUX", "RX_MIX_TX" #id, "RX MIX TX" #id " MUX" }
+
+#define WCD934X_WDMA3_CH_PATH(id)					\
+	{ "WDMA3 CH" #id " MUX", "PORT_0", "WDMA3 PORT0 MUX" },		\
+	{ "WDMA3 CH" #id " MUX", "PORT_1", "WDMA3 PORT1 MUX" },		\
+	{ "WDMA3 CH" #id " MUX", "PORT_2", "WDMA3 PORT2 MUX" },		\
+	{ "WDMA3 CH" #id " MUX", "PORT_3", "WDMA3 PORT3 MUX" },		\
+	{ "WDMA3 CH" #id " MUX", "PORT_4", "WDMA3 PORT4 MUX" },		\
+	{ "WDMA3 CH" #id " MUX", "PORT_5", "WDMA3 PORT5 MUX" },		\
+	{ "WDMA3 CH" #id " MUX", "PORT_6", "WDMA3 PORT6 MUX" },		\
+	{ "WDMA3 CH" #id " MUX", "PORT_7", "ADC MUX7" },			\
+	{ "WDMA3 CH" #id " MUX", "PORT_8", "ADC MUX8" },			\
+	{ "WDMA3 Channel Mixer", NULL, "WDMA3 CH" #id " MUX" }
+
 #define WCD934X_IIR_INP_MUX(id) \
 	{"IIR" #id, NULL, "IIR" #id " INP0 MUX"},	\
 	{"IIR" #id " INP0 MUX", "DEC0", "ADC MUX0"},	\
@@ -815,6 +831,69 @@ static const struct snd_kcontrol_new rx_mix_tx_mux[] = {
 	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[7]),
 	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[8]),
 };
+
+static const char * const wdma3_port_text[][2] = {
+	{ "RX_MIX_TX0", "DEC0" },
+	{ "RX_MIX_TX1", "DEC1" },
+	{ "RX_MIX_TX2", "DEC2" },
+	{ "RX_MIX_TX3", "DEC3" },
+	{ "RX_MIX_TX4", "DEC4" },
+	{ "RX_MIX_TX5", "DEC5" },
+	{ "RX_MIX_TX6", "DEC6" },
+};
+
+static const char * const wdma3_channel_text[] = {
+	"PORT_0", "PORT_1", "PORT_2", "PORT_3", "PORT_4",
+	"PORT_5", "PORT_6", "PORT_7", "PORT_8",
+};
+
+static const struct soc_enum wdma3_port_enums[] = {
+	SOC_ENUM_SINGLE(WCD934X_DMA_WDMA3_PRT_CFG, 0,
+			 ARRAY_SIZE(wdma3_port_text[0]), wdma3_port_text[0]),
+	SOC_ENUM_SINGLE(WCD934X_DMA_WDMA3_PRT_CFG, 1,
+			 ARRAY_SIZE(wdma3_port_text[1]), wdma3_port_text[1]),
+	SOC_ENUM_SINGLE(WCD934X_DMA_WDMA3_PRT_CFG, 2,
+			 ARRAY_SIZE(wdma3_port_text[2]), wdma3_port_text[2]),
+	SOC_ENUM_SINGLE(WCD934X_DMA_WDMA3_PRT_CFG, 3,
+			 ARRAY_SIZE(wdma3_port_text[3]), wdma3_port_text[3]),
+	SOC_ENUM_SINGLE(WCD934X_DMA_WDMA3_PRT_CFG, 4,
+			 ARRAY_SIZE(wdma3_port_text[4]), wdma3_port_text[4]),
+	SOC_ENUM_SINGLE(WCD934X_DMA_WDMA3_PRT_CFG, 5,
+			 ARRAY_SIZE(wdma3_port_text[5]), wdma3_port_text[5]),
+	SOC_ENUM_SINGLE(WCD934X_DMA_WDMA3_PRT_CFG, 6,
+			 ARRAY_SIZE(wdma3_port_text[6]), wdma3_port_text[6]),
+};
+
+static const struct soc_enum wdma3_ch_enums[] = {
+	SOC_ENUM_SINGLE(WCD934X_DMA_CH_0_1_CFG_WDMA_3, 0,
+			 ARRAY_SIZE(wdma3_channel_text), wdma3_channel_text),
+	SOC_ENUM_SINGLE(WCD934X_DMA_CH_0_1_CFG_WDMA_3, 4,
+			 ARRAY_SIZE(wdma3_channel_text), wdma3_channel_text),
+	SOC_ENUM_SINGLE(WCD934X_DMA_CH_2_3_CFG_WDMA_3, 0,
+			 ARRAY_SIZE(wdma3_channel_text), wdma3_channel_text),
+	SOC_ENUM_SINGLE(WCD934X_DMA_CH_2_3_CFG_WDMA_3, 4,
+			 ARRAY_SIZE(wdma3_channel_text), wdma3_channel_text),
+};
+
+static const struct snd_kcontrol_new wdma3_port_mux[] = {
+	SOC_DAPM_ENUM("Mux", wdma3_port_enums[0]),
+	SOC_DAPM_ENUM("Mux", wdma3_port_enums[1]),
+	SOC_DAPM_ENUM("Mux", wdma3_port_enums[2]),
+	SOC_DAPM_ENUM("Mux", wdma3_port_enums[3]),
+	SOC_DAPM_ENUM("Mux", wdma3_port_enums[4]),
+	SOC_DAPM_ENUM("Mux", wdma3_port_enums[5]),
+	SOC_DAPM_ENUM("Mux", wdma3_port_enums[6]),
+};
+
+static const struct snd_kcontrol_new wdma3_ch_mux[] = {
+	SOC_DAPM_ENUM("Mux", wdma3_ch_enums[0]),
+	SOC_DAPM_ENUM("Mux", wdma3_ch_enums[1]),
+	SOC_DAPM_ENUM("Mux", wdma3_ch_enums[2]),
+	SOC_DAPM_ENUM("Mux", wdma3_ch_enums[3]),
+};
+
+static const struct snd_kcontrol_new wdma3_onoff_switch =
+	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
 
 static const struct soc_enum cf_dec0_enum =
 	SOC_ENUM_SINGLE(WCD934X_CDC_TX0_TX_PATH_CFG0, 5, 3, cf_text);
@@ -3226,6 +3305,11 @@ static void wcd934x_mbhc_deinit(struct snd_soc_component *component)
 
 static int wcd934x_comp_probe(struct snd_soc_component *component)
 {
+	static const char * const wdma_pins[] = {
+		"WDMA3_OUT", "DMIC0 Pin", "DMIC1 Pin", "DMIC2 Pin",
+		"DMIC3 Pin", "DMIC4 Pin", "DMIC5 Pin",
+	};
+	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
 	struct wcd934x_codec *wcd = dev_get_drvdata(component->dev);
 	int i, ret;
 
@@ -3251,6 +3335,10 @@ static int wcd934x_comp_probe(struct snd_soc_component *component)
 		dev_err(component->dev, "Failed to Initialize micbias\n");
 		return ret;
 	}
+
+	if (of_machine_is_compatible("oneplus,guacamole"))
+		for (i = 0; i < ARRAY_SIZE(wdma_pins); i++)
+			snd_soc_dapm_ignore_suspend(dapm, wdma_pins[i]);
 
 	if (wcd934x_mbhc_init(component)) {
 		dev_err(component->dev, "Failed to Initialize MBHC\n");
@@ -5369,6 +5457,29 @@ static int wcd934x_codec_enable_micbias(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
+static int wcd934x_wdma3_event(struct snd_soc_dapm_widget *w,
+			       struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	bool enable = event == SND_SOC_DAPM_PRE_PMU;
+	int ret;
+
+	if (enable) {
+		/* Select MCLK_1 and 16 kHz before starting the writer. */
+		ret = snd_soc_component_update_bits(component, WCD934X_DMA_WDMA_CTL_3,
+						    WCD934X_DMA_WDMA3_RATE |
+						    WCD934X_DMA_WDMA3_MCLK_SELECT,
+						    WCD934X_DMA_WDMA3_RATE_16KHZ);
+		if (ret < 0)
+			return ret;
+	}
+
+	ret = snd_soc_component_update_bits(component, WCD934X_DMA_WDMA_CTL_3,
+					    WCD934X_DMA_WDMA3_ENABLE,
+					    enable ? WCD934X_DMA_WDMA3_ENABLE : 0);
+	return min(ret, 0);
+}
+
 static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
 	/* Analog Outputs */
 	SND_SOC_DAPM_OUTPUT("EAR"),
@@ -5707,6 +5818,32 @@ static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
 			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 
 	/* TX */
+	SND_SOC_DAPM_MUX("WDMA3 PORT0 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_port_mux[0]),
+	SND_SOC_DAPM_MUX("WDMA3 PORT1 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_port_mux[1]),
+	SND_SOC_DAPM_MUX("WDMA3 PORT2 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_port_mux[2]),
+	SND_SOC_DAPM_MUX("WDMA3 PORT3 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_port_mux[3]),
+	SND_SOC_DAPM_MUX("WDMA3 PORT4 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_port_mux[4]),
+	SND_SOC_DAPM_MUX("WDMA3 PORT5 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_port_mux[5]),
+	SND_SOC_DAPM_MUX("WDMA3 PORT6 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_port_mux[6]),
+	SND_SOC_DAPM_MUX("WDMA3 CH0 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_ch_mux[0]),
+	SND_SOC_DAPM_MUX("WDMA3 CH1 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_ch_mux[1]),
+	SND_SOC_DAPM_MUX("WDMA3 CH2 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_ch_mux[2]),
+	SND_SOC_DAPM_MUX("WDMA3 CH3 MUX", SND_SOC_NOPM, 0, 0,
+			 &wdma3_ch_mux[3]),
+	SND_SOC_DAPM_MIXER("WDMA3 Channel Mixer", SND_SOC_NOPM, 0, 0, NULL, 0),
+	SND_SOC_DAPM_SWITCH_E("WDMA3_ON_OFF", SND_SOC_NOPM, 0, 0,
+			      &wdma3_onoff_switch, wcd934x_wdma3_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_MUX("RX MIX TX0 MUX", SND_SOC_NOPM, 0, 0,
 			 &rx_mix_tx_mux[0]),
 	SND_SOC_DAPM_MUX("RX MIX TX1 MUX", SND_SOC_NOPM, 0, 0,
@@ -6006,6 +6143,21 @@ static const struct snd_soc_dapm_route wcd934x_audio_map[] = {
 	WCD934X_RX_MIX_TX_PATH(6),
 	WCD934X_RX_MIX_TX_PATH(7),
 	WCD934X_RX_MIX_TX_PATH(8),
+
+	WCD934X_WDMA3_PORT_PATH(0),
+	WCD934X_WDMA3_PORT_PATH(1),
+	WCD934X_WDMA3_PORT_PATH(2),
+	WCD934X_WDMA3_PORT_PATH(3),
+	WCD934X_WDMA3_PORT_PATH(4),
+	WCD934X_WDMA3_PORT_PATH(5),
+	WCD934X_WDMA3_PORT_PATH(6),
+	WCD934X_WDMA3_CH_PATH(0),
+	WCD934X_WDMA3_CH_PATH(1),
+	WCD934X_WDMA3_CH_PATH(2),
+	WCD934X_WDMA3_CH_PATH(3),
+	{ "WDMA3_ON_OFF", "Switch", "WDMA3 Channel Mixer" },
+	{ "WDMA3_ON_OFF", NULL, "MCLK" },
+	{ "WDMA3_OUT", NULL, "WDMA3_ON_OFF" },
 
 	{"CDC_IF TX0 MUX", "DEC0", "ADC MUX0"},
 	{"CDC_IF TX1 MUX", "DEC1", "ADC MUX1"},
