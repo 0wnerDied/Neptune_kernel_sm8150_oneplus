@@ -595,6 +595,7 @@ struct wcd934x_codec {
 	int comp_enabled[COMPANDER_MAX];
 	unsigned int sysclk_users;
 	unsigned int rco_users;
+	bool mclk_voted;
 	enum wcd934x_tx_clk_mode tx_clk_mode;
 	enum wcd934x_tx_clk_mode tx_clk_active;
 	struct wcd934x_wdsp *wdsp;
@@ -1709,11 +1710,18 @@ static int wcd934x_codec_enable_mclk(struct snd_soc_dapm_widget *w,
 {
 	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
 	struct wcd934x_codec *wcd = dev_get_drvdata(comp->dev);
+	int ret;
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		return __wcd934x_cdc_mclk_enable(wcd, true);
+		ret = __wcd934x_cdc_mclk_enable(wcd, true);
+		if (!ret)
+			wcd->mclk_voted = true;
+		return ret;
 	case SND_SOC_DAPM_POST_PMD:
+		if (!wcd->mclk_voted)
+			break;
+		wcd->mclk_voted = false;
 		return __wcd934x_cdc_mclk_enable(wcd, false);
 	}
 
