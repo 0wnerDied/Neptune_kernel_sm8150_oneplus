@@ -249,6 +249,7 @@ struct thermal_instance {
 	struct list_head trip_node; /* node in trip->thermal_instances */
 	struct list_head cdev_node; /* node in cdev->thermal_instances */
 	unsigned int weight; /* The weight of the cooling device */
+	bool lower_max_limit;
 	bool upper_no_limit;
 };
 
