@@ -169,6 +169,16 @@
 
 &gpucc {
 	qcom,qmp = <&aoss_qmp>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&usb_vbus_cutoff>;
+			usb-vbus-cutoff-gpios = <&pm8150_gpios 9 GPIO_ACTIVE_HIGH>;
+	usb_vbus_cutoff: usb-vbus-cutoff-state {
+		pins = "gpio9";
+		function = "normal";
+		power-source = <1>;
+		output-low;
+	};
+
 &slpi_smp2p {
 	wakeup-source;
 

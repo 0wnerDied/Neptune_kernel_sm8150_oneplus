@@ -44,6 +44,10 @@ properties:
   qcom,usb-data-controller:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: USB gadget controller attached to the SMB5 USB input port.
+
+  usb-vbus-cutoff-gpios:
+    maxItems: 1
+    description: GPIO that disconnects VBUS on connector overtemperature.
 required:
   - compatible
   - reg
