@@ -83,6 +83,16 @@ patternProperties:
       clock-frequency:
         default: 100000
 
+      qcom,fast-plus-addresses:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        description:
+          Seven-bit slave addresses that use 1 MHz Fast-mode Plus on SM8150.
+          Transfers to other addresses use the bus clock-frequency.
+        minItems: 1
+        maxItems: 128
+        items:
+          maximum: 127
+
 required:
   - compatible
   - clock-names
@@ -91,6 +101,18 @@ required:
   - reg
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: qcom,sm8150-cci
+    then:
+      patternProperties:
+        "^i2c-bus@[01]$":
+          properties:
+            qcom,fast-plus-addresses: false
+
   - if:
       properties:
         compatible:
