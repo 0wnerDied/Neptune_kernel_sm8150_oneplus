@@ -5,9 +5,11 @@
 #define pr_fmt(fmt) "oneplus-project-info: " fmt
 
 #include <linux/array_size.h>
+#include <linux/build_bug.h>
 #include <linux/cleanup.h>
 #include <linux/ctype.h>
 #include <linux/err.h>
+#include <linux/gpio/consumer.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kobject.h>
@@ -18,6 +20,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/oneplus/boot_mode.h>
+#include <linux/platform_device.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
@@ -67,6 +70,8 @@ struct smem_project_info {
 	u32 operator;
 	u32 modem;
 };
+
+static_assert(offsetof(struct smem_project_info, a_board_version) == 108);
 
 struct project_info_name_entry {
 	u32 id;
@@ -617,6 +622,57 @@ static const struct proc_ops rf_cable_config_ops = {
 	.proc_release = single_release,
 };
 
+static int oneplus_aboard_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct smem_project_info *live;
+	struct gpio_desc *gpio;
+	int high, low;
+	size_t size;
+	u32 version;
+
+	gpio = devm_gpiod_get_index(dev, "aboard", 0, GPIOD_IN);
+	if (IS_ERR(gpio))
+		return dev_err_probe(dev, PTR_ERR(gpio), "get ABoard GPIO 0\n");
+	high = gpiod_get_value_cansleep(gpio);
+	if (high < 0)
+		return dev_err_probe(dev, high, "read ABoard GPIO 0\n");
+
+	gpio = devm_gpiod_get_index(dev, "aboard", 1, GPIOD_IN);
+	if (IS_ERR(gpio))
+		return dev_err_probe(dev, PTR_ERR(gpio), "get ABoard GPIO 1\n");
+	low = gpiod_get_value_cansleep(gpio);
+	if (low < 0)
+		return dev_err_probe(dev, low, "read ABoard GPIO 1\n");
+
+	version = (high << 1) | low;
+	guard(mutex)(&pinfo.lock);
+	live = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_PROJECT_INFO, &size);
+	if (IS_ERR(live))
+		return dev_err_probe(dev, PTR_ERR(live), "get project info SMEM\n");
+	if (size < offsetofend(struct smem_project_info, a_board_version))
+		return dev_err_probe(dev, -EINVAL, "project info SMEM is too short\n");
+
+	WRITE_ONCE(live->a_board_version, version);
+	WRITE_ONCE(pinfo.smem.a_board_version, version);
+	/* Publish the strap value to firmware. */
+	wmb();
+	return 0;
+}
+
+static const struct of_device_id oneplus_aboard_of_match[] = {
+	{ .compatible = "oneplus,guacamole-aboard" },
+	{ .compatible = "" },
+};
+
+static struct platform_driver oneplus_aboard_driver = {
+	.probe = oneplus_aboard_probe,
+	.driver = {
+		.name = "oneplus-aboard",
+		.of_match_table = oneplus_aboard_of_match,
+	},
+};
+
 static void __init project_info_init_procfs(struct project_info_state *st)
 {
 	st->rf_cable_entry = proc_create("rf_cable_config", 0644, NULL,
@@ -666,6 +722,13 @@ static int __init oneplus_project_info_init(void)
 	pr_info("project=%s hw_id=%u platform_id=%u smem=%u\n",
 		pinfo.project_name, pinfo.smem.hw_version,
 		pinfo.smem.platform_id, pinfo.smem_loaded);
+
+	if (IS_REACHABLE(CONFIG_QCOM_SMEM) && IS_ENABLED(CONFIG_GPIOLIB)) {
+		ret = platform_driver_register(&oneplus_aboard_driver);
+		if (ret)
+			pr_warn("failed to register ABoard driver: %pe\n", ERR_PTR(ret));
+	}
+
 	return 0;
 
 err_put_comp:

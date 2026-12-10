@@ -21,6 +21,14 @@
 		display0 = &framebuffer0;
 		hsuart0 = &uart13;
 		serial0 = &uart2;
+	};
+
+	aboard {
+		compatible = "oneplus,guacamole-aboard";
+		aboard-gpios = <&pm8150_gpios 1 GPIO_ACTIVE_HIGH>,
+			       <&pm8150b_gpios 2 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&aboard_id0 &aboard_id1>;
 		oneplus,haptics = <&aw8697>;
 	};
 
@@ -168,20 +176,34 @@
 			pinctrl-0 = <&usb_vbus_cutoff>;
 			usb-vbus-cutoff-gpios = <&pm8150_gpios 9 GPIO_ACTIVE_HIGH>;
 				     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>,
-				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>;
+				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
+				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
 			interrupt-names = "usb-plugin", "usbin-icl-change",
-					  "chg-state-change";
+					  "chg-state-change", "usbin-src-change";
 };
 
 &pon {
-	qcom,s3-src = "kpdpwr-and-resin";
-				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
-				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
-					  "chg-state-change", "usbin-src-change";
 	qcom,disable-key-s2-reset;
+	qcom,s3-src = "kpdpwr-and-resin";
 };
 		aw8697: vibrator@5a {
 		samsung,proximity-sensor;
+	aboard_id0: aboard-id0-state {
+		pins = "gpio1";
+		function = "normal";
+		power-source = <0>;
+		bias-disable;
+		input-enable;
+	};
+
+	aboard_id1: aboard-id1-state {
+		pins = "gpio2";
+		function = "normal";
+		power-source = <0>;
+		bias-disable;
+		input-enable;
+	};
+
 
 &qseecom_mem {
 	compatible = "shared-dma-pool";
@@ -211,22 +233,6 @@
 		output-low;
 	};
 
-};
-
-&slpi_smp2p {
-	wakeup-source;
-
-	slpi_sleepstate_out: sleepstate-out {
-		qcom,entry-name = "sleepstate";
-		#qcom,smem-state-cells = <1>;
-	};
-
-	slpi_sleepstate_in: sleepstate-in {
-		qcom,entry-name = "sleepstate_see";
-		interrupt-controller;
-		#address-cells = <0>;
-		#interrupt-cells = <2>;
-	};
 };
 
 };
@@ -280,6 +286,22 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
+&slpi_smp2p {
+	wakeup-source;
+
+	slpi_sleepstate_out: sleepstate-out {
+		qcom,entry-name = "sleepstate";
+		#qcom,smem-state-cells = <1>;
+	};
+
+	slpi_sleepstate_in: sleepstate-in {
+		qcom,entry-name = "sleepstate_see";
+		interrupt-controller;
+		#address-cells = <0>;
+		#interrupt-cells = <2>;
+	};
+};
+
 	dai@8 {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
 	};
