@@ -109,6 +109,10 @@
 					  "chg-state-change";
 };
 
+&pon {
+	qcom,s3-src = "kpdpwr-and-resin";
+};
+
 &qseecom_mem {
 	compatible = "shared-dma-pool";
 	pinctrl-0 = <&stm6620_ship_mode_default>;

@@ -12,9 +12,11 @@
 #include <linux/reboot.h>
 #include <linux/reboot-mode.h>
 #include <linux/regmap.h>
+#include <linux/string.h>
 
 #define PON_PS_HOLD_RST_CTL		0x5a
 #define PON_PS_HOLD_RST_CTL2		0x5b
+#define PON_S3_SRC			0x74
 #define PON_SOFT_RB_SPARE		0x8f
 
 #define PON_RESET_EN			BIT(7)
@@ -22,6 +24,7 @@
 #define PON_POWER_OFF_WARM_RESET	0x01
 #define PON_POWER_OFF_SHUTDOWN		0x04
 #define PON_POWER_OFF_HARD_RESET	0x07
+#define PON_S3_SRC_MASK			GENMASK(1, 0)
 
 #define GEN1_REASON_SHIFT		2
 #define GEN2_REASON_SHIFT		1
@@ -38,6 +41,33 @@ struct qcom_pon {
 	struct mutex ps_hold_lock;
 	long reason_shift;
 };
+
+static void qcom_pon_configure_s3_source(struct qcom_pon *pon)
+{
+	static const char * const sources[] = {
+		"kpdpwr", "resin", "kpdpwr-and-resin", "kpdpwr-or-resin",
+	};
+	struct device_node *node = pon->dev->of_node;
+	const char *source;
+	int ret;
+
+	if (!of_property_present(node, "qcom,s3-src"))
+		return;
+
+	ret = of_property_read_string(node, "qcom,s3-src", &source);
+	if (!ret)
+		ret = match_string(sources, ARRAY_SIZE(sources), source);
+	if (ret < 0) {
+		dev_warn(pon->dev, "invalid S3 reset source: %d\n", ret);
+		return;
+	}
+
+	/* ABL may have already programmed this write-once register. */
+	ret = regmap_update_bits(pon->regmap, pon->baseaddr + PON_S3_SRC,
+				 PON_S3_SRC_MASK, ret);
+	if (ret)
+		dev_warn(pon->dev, "failed to set S3 reset source: %d\n", ret);
+}
 
 static int qcom_pon_set_ps_hold_type(struct qcom_pon *pon, u8 type)
 {
@@ -136,6 +166,7 @@ static int qcom_pon_probe(struct platform_device *pdev)
 
 	if (of_device_is_compatible(pdev->dev.of_node, "qcom,pm8998-pon") &&
 	    of_property_read_bool(pdev->dev.of_node, "qcom,system-reset")) {
+		qcom_pon_configure_s3_source(pon);
 		mutex_init(&pon->ps_hold_lock);
 		guard(mutex)(&pon->ps_hold_lock);
 
