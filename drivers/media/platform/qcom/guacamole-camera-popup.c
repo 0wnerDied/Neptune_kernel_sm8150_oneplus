@@ -1071,7 +1071,20 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 
 static void guacamole_popup_shutdown(struct platform_device *pdev)
 {
-	guacamole_popup_stop_all(platform_get_drvdata(pdev));
+	struct guacamole_popup *motor = platform_get_drvdata(pdev);
+
+	if (guacamole_popup_quiesce(motor, false))
+		return;
+
+	mutex_lock(&motor->calibration_lock);
+	if (motor->calibration[POPUP_TRAVEL] &&
+	    !atomic_read(&motor->hardware_fault)) {
+		WRITE_ONCE(motor->extend, false);
+		guacamole_popup_queue_motion(motor);
+	}
+	mutex_unlock(&motor->calibration_lock);
+
+	flush_work(&motor->move_work);
 }
 
 static int guacamole_popup_suspend(struct device *dev)
