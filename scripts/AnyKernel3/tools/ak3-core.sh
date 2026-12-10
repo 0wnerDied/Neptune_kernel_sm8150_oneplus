@@ -763,7 +763,8 @@ reset_ak() {
 
 # setup_ak
 setup_ak() {
-  local blockfiles parttype name part mtdmount mtdpart mtdname target;
+  local blockfiles parttype name part partnames mtdmount mtdpart mtdname target;
+  local boot_slot_required=;
 
   # slot detection enabled by is_slot_device=1 or auto (from anykernel.sh)
   case $is_slot_device in
@@ -824,13 +825,21 @@ setup_ak() {
   esac;
   case $block in
     boot|recovery|vendor_boot)
-      case $block in
-        boot) parttype="ramdisk boot BOOT LNX android_boot bootimg KERN-A kernel KERNEL";;
-        recovery) parttype="ramdisk_recovery recovery RECOVERY SOS android_recovery";;
-        vendor_boot) parttype="vendor_boot";;
+      case $block:$is_slot_device in
+        boot:1)
+          case $slot in
+            _a|_b) parttype=boot; boot_slot_required=1;;
+            *) abort "Invalid boot slot ($slot). Aborting...";;
+          esac;
+        ;;
+        boot:*) parttype="ramdisk boot BOOT LNX android_boot bootimg KERN-A kernel KERNEL";;
+        recovery:*) parttype="ramdisk_recovery recovery RECOVERY SOS android_recovery";;
+        vendor_boot:*) parttype="vendor_boot";;
       esac;
       for name in $parttype; do
-        for part in $name$slot $name; do
+        partnames="$name$slot $name";
+        [ "$boot_slot_required" ] && partnames="$name$slot";
+        for part in $partnames; do
           if [ "$(grep -w "$part" /proc/mtd 2> /dev/null)" ]; then
             mtdmount=$(grep -w "$part" /proc/mtd);
             mtdpart=$(echo $mtdmount | cut -d\" -f2);
