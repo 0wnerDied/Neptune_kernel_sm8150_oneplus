@@ -99,6 +99,7 @@
 			compatible = "slim217,250";
 			reg = <1 0>;
 			slim-ifc-dev = <&tavil_ifd>;
+			qcom,wdsp-spi = <&tavil_dsp_spi>;
 			reset-gpios = <&tlmm 143 GPIO_ACTIVE_HIGH>;
 			interrupts-extended = <&tlmm 123 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-controller;
@@ -139,7 +140,33 @@
 	};
 };
 
+&spi3 {
+	pinctrl-names = "default", "sleep";
+	pinctrl-1 = <&tavil_spi_sleep &tavil_spi_miso_sleep>;
+	status = "okay";
+
+	tavil_dsp_spi: codec-dsp@0 {
+		compatible = "qcom,wcd9340-dsp-spi";
+		reg = <0>;
+		spi-max-frequency = <24000000>;
+	};
+};
+
 &tlmm {
+	tavil_spi_sleep: tavil-spi-sleep-state {
+		pins = "gpio145", "gpio146", "gpio147";
+		function = "qup3";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	tavil_spi_miso_sleep: tavil-spi-miso-sleep-state {
+		pins = "gpio144";
+		function = "qup3";
+		drive-strength = <6>;
+		bias-pull-down;
+	};
+
 	tavil_irq: tavil-irq-state {
 		pins = "gpio123";
 		function = "gpio";
