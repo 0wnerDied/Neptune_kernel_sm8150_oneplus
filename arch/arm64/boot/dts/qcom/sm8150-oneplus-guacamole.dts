@@ -2557,6 +2557,14 @@
 	regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
 };
 
+&tsens0 {
+	qcom,tsens-reinit-wa;
+};
+
+&tsens1 {
+	qcom,tsens-reinit-wa;
+};
+
 #include "sm8150-oneplus-guacamole-display.dtsi"
 #include "sm8150-oneplus-guacamole-modem.dtsi"
 #include "sm8150-oneplus-guacamole-bluetooth.dtsi"
