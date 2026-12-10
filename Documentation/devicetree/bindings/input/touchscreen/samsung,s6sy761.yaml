@@ -22,6 +22,9 @@ properties:
   interrupts:
     maxItems: 1
 
+  reset-gpios:
+    maxItems: 1
+
   avdd-supply: true
   vdd-supply: true
 
