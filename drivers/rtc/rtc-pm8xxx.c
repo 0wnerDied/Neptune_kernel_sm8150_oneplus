@@ -28,6 +28,16 @@
 
 #define NUM_8_BIT_RTC_REGS		0x4
 
+static bool poweron_alarm;
+#ifdef MODULE
+module_param(poweron_alarm, bool, 0644);
+#else
+/* Guacamole Android init uses the original built-in driver name. */
+__module_param_call("qpnp_rtc.", poweron_alarm, &param_ops_bool,
+		    &poweron_alarm, 0644, -1, 0);
+#endif
+MODULE_PARM_DESC(poweron_alarm, "Keep Guacamole RTC alarms armed at shutdown");
+
 /**
  * struct pm8xxx_rtc_regs - describe RTC registers per PMIC versions
  * @ctrl:		address of control register
@@ -663,6 +673,8 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 static void pm8xxx_shutdown(struct platform_device *pdev)
 {
 	struct pm8xxx_rtc *rtc_dd = platform_get_drvdata(pdev);
+	bool keep_alarm;
+	int rc;
 
 	if (rtc_dd->offset_dirty) {
 		if (rtc_dd->nvmem_cell)
@@ -670,6 +682,21 @@ static void pm8xxx_shutdown(struct platform_device *pdev)
 		else
 			pm8xxx_rtc_write_uefi_offset(rtc_dd, rtc_dd->offset);
 	}
+
+	if (!rtc_dd->alarm_irq || !of_machine_is_compatible("oneplus,guacamole"))
+		return;
+
+	kernel_param_lock(THIS_MODULE);
+	keep_alarm = poweron_alarm;
+	kernel_param_unlock(THIS_MODULE);
+	if (keep_alarm)
+		return;
+
+	rtc_lock(rtc_dd->rtc);
+	rc = pm8xxx_rtc_alarm_irq_enable(&pdev->dev, 0);
+	rtc_unlock(rtc_dd->rtc);
+	if (rc)
+		dev_err(&pdev->dev, "failed to clear RTC alarm: %d\n", rc);
 }
 
 static struct platform_driver pm8xxx_rtc_driver = {
