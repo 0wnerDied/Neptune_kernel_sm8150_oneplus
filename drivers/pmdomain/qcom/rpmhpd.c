@@ -10,6 +10,7 @@
 #include <linux/pm_domain.h>
 #include <linux/slab.h>
 #include <linux/of.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <soc/qcom/cmd-db.h>
@@ -29,6 +30,7 @@
  * @peer:		A peer power domain in case Active only Voting is
  *			supported
  * @active_only:	True if it represents an Active only peer
+ * @allow_retention:	True if RETENTION level is usable as enable_corner
  * @corner:		current corner
  * @active_corner:	current active corner
  * @enable_corner:	lowest non-zero corner
@@ -48,6 +50,7 @@ struct rpmhpd {
 	struct generic_pm_domain *parent;
 	struct rpmhpd	*peer;
 	const bool	active_only;
+	const bool	allow_retention;
 	unsigned int	corner;
 	unsigned int	active_corner;
 	unsigned int	enable_corner;
@@ -128,11 +131,13 @@ static struct rpmhpd gfx1 = {
 static struct rpmhpd lcx = {
 	.pd = { .name = "lcx", },
 	.res_name = "lcx.lvl",
+	.allow_retention = true,
 };
 
 static struct rpmhpd lmx = {
 	.pd = { .name = "lmx", },
 	.res_name = "lmx.lvl",
+	.allow_retention = true,
 };
 
 static struct rpmhpd mmcx_ao;
@@ -487,6 +492,21 @@ static const struct rpmhpd_desc sm7150_desc = {
 };
 
 /* SM8150 RPMH powerdomains */
+static struct rpmhpd sm8150_mmcx_ao;
+static struct rpmhpd sm8150_mmcx = {
+	.pd = { .name = "mmcx", },
+	.peer = &sm8150_mmcx_ao,
+	.parent = &cx_w_mx_parent.pd,
+	.res_name = "mmcx.lvl",
+};
+
+static struct rpmhpd sm8150_mmcx_ao = {
+	.pd = { .name = "mmcx_ao", },
+	.active_only = true,
+	.peer = &sm8150_mmcx,
+	.res_name = "mmcx.lvl",
+};
+
 static struct rpmhpd *sm8150_rpmhpds[] = {
 	[SM8150_CX] = &cx_w_mx_parent,
 	[SM8150_CX_AO] = &cx_ao_w_mx_parent,
@@ -494,8 +514,8 @@ static struct rpmhpd *sm8150_rpmhpds[] = {
 	[SM8150_GFX] = &gfx,
 	[SM8150_LCX] = &lcx,
 	[SM8150_LMX] = &lmx,
-	[SM8150_MMCX] = &mmcx,
-	[SM8150_MMCX_AO] = &mmcx_ao,
+	[SM8150_MMCX] = &sm8150_mmcx,
+	[SM8150_MMCX_AO] = &sm8150_mmcx_ao,
 	[SM8150_MSS] = &mss,
 	[SM8150_MX] = &mx,
 	[SM8150_MX_AO] = &mx_ao,
@@ -1030,6 +1050,14 @@ static int rpmhpd_power_off(struct generic_pm_domain *domain)
 
 	mutex_lock(&rpmhpd_lock);
 
+	/*
+	 * MPSS is the only MSS consumer on the OnePlus 7. Its first
+	 * power-off releases the AP boot vote to modem firmware. Other
+	 * domains can still be waiting for their consumers to probe.
+	 */
+	if (pd == &mss && !pd->state_synced && pd->enabled && oneplus_sm8150_machine())
+		pd->state_synced = true;
+
 	ret = rpmhpd_aggregate_corner(pd, 0);
 	if (!ret)
 		pd->enabled = false;
@@ -1097,7 +1125,8 @@ static int rpmhpd_update_level_mapping(struct rpmhpd *rpmhpd)
 		 * failures when the PD is enabled without first having an
 		 * explicit OPP level set.
 		 */
-		if (buf[i] == RPMH_REGULATOR_LEVEL_RETENTION)
+		if (!rpmhpd->allow_retention &&
+		    buf[i] == RPMH_REGULATOR_LEVEL_RETENTION)
 			continue;
 
 		rpmhpd->level[i] = buf[i];
