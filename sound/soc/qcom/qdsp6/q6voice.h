@@ -2,6 +2,7 @@
 #ifndef __Q6VOICE_H__
 #define __Q6VOICE_H__
 
+#include <linux/bits.h>
 #include <linux/types.h>
 
 #define Q6VOICE_VERSION_SIZE	31
@@ -92,6 +93,21 @@ int q6voice_route_resume(enum q6voice_mode mode, const struct q6voice_route *rou
 int q6voice_get_version(char version[Q6VOICE_VERSION_SIZE]);
 int q6voice_get_control(enum q6voice_control control, long value[3]);
 int q6voice_set_control(enum q6voice_control control, u32 vsid, u32 value, u16 ramp);
+enum q6voice_record_tap {
+	Q6VOICE_RECORD_UPLINK = BIT(0),
+	Q6VOICE_RECORD_DOWNLINK = BIT(1),
+};
+
+enum q6voice_record_control {
+	Q6VOICE_RECORD_VSID,
+	Q6VOICE_RECORD_CHANNELS,
+};
+
+long q6voice_record_get_control(enum q6voice_record_control control);
+int q6voice_record_set_control(enum q6voice_record_control control, long value);
+int q6voice_record_route(u8 taps);
+void q6voice_record_close(void);
+
 int q6voice_set_tty(unsigned int mode);
 unsigned int q6voice_get_tty(void);
 

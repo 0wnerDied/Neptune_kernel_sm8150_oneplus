@@ -27,6 +27,7 @@
 #include "q6dsp-common.h"
 #include "q6elliptic.h"
 #include "q6routing.h"
+#include "q6voice.h"
 
 #define DRV_NAME "q6routing-component"
 #define Q6ROUTING_LEGACY_CHANNELS	32
@@ -396,6 +397,7 @@ struct session_data {
 	const struct q6routing_app_config *app_configs;
 	struct mutex *app_lock;
 	int perf_mode;
+	u8 voice_record_taps;
 };
 
 struct port_data {
@@ -481,6 +483,8 @@ static const struct {
 	{ { 136, "USB_AUDIO_RX" }, USB_RX },
 	{ { 137, "USB_AUDIO_TX" }, USB_TX },
 	{ { 138, "DISPLAY_PORT" }, DISPLAY_PORT_RX },
+	{ { 15, "INCALL_RECORD_RX" }, VOICE_RECORD_RX },
+	{ { 16, "INCALL_RECORD_TX" }, VOICE_RECORD_TX },
 };
 
 static_assert(ARRAY_SIZE(q6routing_legacy_ports) == Q6ROUTING_LEGACY_BACKENDS);
@@ -558,6 +562,7 @@ static int q6routing_apply(struct msm_routing_data *data, struct session_data *s
 	struct snd_soc_dpcm *dpcm;
 	unsigned int port_id;
 	int fedai_id = session - data->sessions[stream_type];
+	u8 record_taps = 0;
 	int path, ret, i;
 
 	snd_soc_dpcm_mutex_assert_held(session->fe);
@@ -601,10 +606,22 @@ static int q6routing_apply(struct msm_routing_data *data, struct session_data *s
 
 	if (payload.num_copps) {
 		ret = q6adm_matrix_map(data->dev, path, payload, session->perf_mode);
-		if (ret < 0) {
-			if (session->map.num_copps)
-				q6adm_matrix_map(data->dev, path, session->map, session->perf_mode);
-			goto close_new;
+		if (ret < 0)
+			goto restore_map;
+	}
+
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE) &&
+	    stream_type == SNDRV_PCM_STREAM_CAPTURE &&
+	    fedai_id == MSM_FRONTEND_DAI_MULTIMEDIA9) {
+		if (test_bit(VOICE_RECORD_TX, ports))
+			record_taps |= Q6VOICE_RECORD_UPLINK;
+		if (test_bit(VOICE_RECORD_RX, ports))
+			record_taps |= Q6VOICE_RECORD_DOWNLINK;
+		if (record_taps != session->voice_record_taps) {
+			ret = q6voice_record_route(record_taps);
+			if (ret)
+				goto restore_map;
+			session->voice_record_taps = record_taps;
 		}
 	}
 
@@ -614,6 +631,9 @@ static int q6routing_apply(struct msm_routing_data *data, struct session_data *s
 	memcpy(session->copps, copps, sizeof(copps));
 	return 0;
 
+restore_map:
+	if (session->map.num_copps)
+		q6adm_matrix_map(data->dev, path, session->map, session->perf_mode);
 close_new:
 	for (i = 0; i < payload.num_copps; i++)
 		q6adm_close(data->dev, copps[i]);
@@ -693,6 +713,10 @@ void q6routing_stream_close(int fedai_id, int stream_id, int stream_type)
 	if (!session->fe || session->map.session_id != stream_id)
 		return;
 
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE) && session->voice_record_taps) {
+		q6voice_record_close();
+		session->voice_record_taps = 0;
+	}
 	for (i = 0; i < session->map.num_copps; i++)
 		q6adm_close(data->dev, session->copps[i]);
 	session->map.num_copps = 0;
@@ -1017,7 +1041,14 @@ static const struct snd_kcontrol_new mmul8_mixer_controls[] = {
 	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA8) };
 
 static const struct snd_kcontrol_new mmul9_mixer_controls[] = {
-	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA9) };
+	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA9)
+#if IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE)
+	SOC_SINGLE_EXT("VOC_REC_UL", VOICE_RECORD_TX, MSM_FRONTEND_DAI_MULTIMEDIA9,
+		       1, 0, msm_routing_get_audio_mixer, msm_routing_put_audio_mixer),
+	SOC_SINGLE_EXT("VOC_REC_DL", VOICE_RECORD_RX, MSM_FRONTEND_DAI_MULTIMEDIA9,
+		       1, 0, msm_routing_get_audio_mixer, msm_routing_put_audio_mixer),
+#endif
+};
 
 static const struct snd_kcontrol_new mmul10_mixer_controls[] = {
 	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA10) };
@@ -1381,6 +1412,10 @@ static const struct snd_soc_dapm_route intercon[] = {
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia7 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia8 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia9 Mixer"),
+#if IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE)
+	{"MultiMedia9 Mixer", "VOC_REC_UL", "INCALL_RECORD_TX"},
+	{"MultiMedia9 Mixer", "VOC_REC_DL", "INCALL_RECORD_RX"},
+#endif
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia10 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia16 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia17 Mixer"),

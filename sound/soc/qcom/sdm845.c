@@ -1310,6 +1310,15 @@ static void sdm845_add_ops(struct snd_soc_card *card)
 			case AFE_PROXY_CAPTURE:
 				link->dynamic = 0;
 				break;
+			case VOICE_RECORD_RX:
+			case VOICE_RECORD_TX:
+				/* Preserve the frontend's PCM rate and channels. */
+				link->dynamic = 0;
+				link->no_pcm = 1;
+				link->init = sdm845_dai_init;
+				link->capture_only = 1;
+				link->ignore_pmdown_time = 1;
+				continue;
 			case AFE_PCM_RX:
 			case AFE_PCM_TX:
 				link->dynamic = 0;

@@ -235,6 +235,22 @@
 
 };
 
+&slpi_smp2p {
+	wakeup-source;
+
+	slpi_sleepstate_out: sleepstate-out {
+		qcom,entry-name = "sleepstate";
+		#qcom,smem-state-cells = <1>;
+	};
+
+	slpi_sleepstate_in: sleepstate-in {
+		qcom,entry-name = "sleepstate_see";
+		interrupt-controller;
+		#address-cells = <0>;
+		#interrupt-cells = <2>;
+	};
+};
+
 };
 
 
@@ -286,22 +302,6 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
-&slpi_smp2p {
-	wakeup-source;
-
-	slpi_sleepstate_out: sleepstate-out {
-		qcom,entry-name = "sleepstate";
-		#qcom,smem-state-cells = <1>;
-	};
-
-	slpi_sleepstate_in: sleepstate-in {
-		qcom,entry-name = "sleepstate_see";
-		interrupt-controller;
-		#address-cells = <0>;
-		#interrupt-cells = <2>;
-	};
-};
-
 	dai@8 {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA9>;
 	};
@@ -338,4 +338,28 @@
 			sound-dai = <&q6routing 0>;
 			sound-dai = <&q6routing 0>;
 			sound-dai = <&q6routing 0>;
+			sound-dai = <&q6routing 0>;
+		};
+	};
+
+	incall-record-rx-dai-link {
+		link-name = "INCALL_RECORD_RX";
+
+		cpu {
+			sound-dai = <&q6afedai VOICE_RECORD_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing 0>;
+		};
+	};
+
+	incall-record-tx-dai-link {
+		link-name = "INCALL_RECORD_TX";
+
+		cpu {
+			sound-dai = <&q6afedai VOICE_RECORD_TX>;
+		};
+
+		platform {
 			sound-dai = <&q6routing 0>;

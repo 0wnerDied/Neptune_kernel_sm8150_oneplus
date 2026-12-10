@@ -774,6 +774,9 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 		q6afe_cdc_dma_port_prepare(dai_data->port[dai->id],
 					   &dai_data->port_config[dai->id].dma_cfg);
 		break;
+	case VOICE_RECORD_RX:
+	case VOICE_RECORD_TX:
+		break;
 	case USB_RX:
 	case USB_TX:
 		rc = q6afe_usb_port_prepare(port, &dai_data->port_config[dai->id].usb_audio);
@@ -1061,6 +1064,8 @@ static const struct snd_soc_dapm_route q6afe_dapm_routes[] = {
 	/* USB playback AFE port receives data for playback, hence use the RX port */
 	{"USB Playback", NULL, "USB_RX"},
 	{"USB_TX", NULL, "USB Capture"},
+	{"INCALL_RECORD_RX", NULL, "Voice Downlink Capture"},
+	{"INCALL_RECORD_TX", NULL, "Voice Uplink Capture"},
 
 	{"LPI RX0 MI2S Playback", NULL, "LPI_MI2S_RX_0"},
 	{"LPI_MI2S_TX_0", NULL, "LPI TX0 MI2S Capture"},
@@ -1130,6 +1135,46 @@ static const struct snd_soc_dai_ops q6afe_usb_ops = {
 	 * parameters within the AFE command, which is provided by the PCM core
 	 * during the prepare() stage.
 	 */
+};
+
+static int q6afe_record_hw_params(struct snd_pcm_substream *substream,
+				  struct snd_pcm_hw_params *params,
+				  struct snd_soc_dai *dai)
+{
+	struct q6afe_dai_data *data = dev_get_drvdata(dai->dev);
+
+	q6afe_record_port_prepare(data->port[dai->id], params_rate(params),
+				  params_channels(params));
+	return 0;
+}
+
+static const struct snd_soc_dai_ops q6record_ops = {
+	.probe		= msm_dai_q6_dai_probe,
+	.remove		= msm_dai_q6_dai_remove,
+	.prepare	= q6afe_dai_prepare,
+	.hw_params	= q6afe_record_hw_params,
+	.shutdown	= q6afe_dai_shutdown,
+};
+
+#define Q6AFE_RECORD_DAI(port, stream) {				\
+	.capture = {							\
+		.stream_name = stream,					\
+		.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |	\
+			 SNDRV_PCM_RATE_48000,				\
+		.formats = SNDRV_PCM_FMTBIT_S16_LE,			\
+		.channels_min = 1,					\
+		.channels_max = 2,					\
+		.rate_min = 8000,					\
+		.rate_max = 48000,					\
+	},								\
+	.id = port,							\
+	.name = #port,							\
+	.ops = &q6record_ops,						\
+}
+
+static const struct snd_soc_dai_driver q6afe_record_dais[] = {
+	Q6AFE_RECORD_DAI(VOICE_RECORD_RX, "Voice Downlink Capture"),
+	Q6AFE_RECORD_DAI(VOICE_RECORD_TX, "Voice Uplink Capture"),
 };
 
 static const struct snd_soc_dai_ops q6hdmi_ops = {
@@ -1437,6 +1482,8 @@ static const struct snd_soc_dapm_widget q6afe_dai_widgets[] = {
 
 	SND_SOC_DAPM_AIF_IN("USB_RX", NULL, 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("USB_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_OUT("INCALL_RECORD_RX", NULL, 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_OUT("INCALL_RECORD_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
 
 	SND_SOC_DAPM_AIF_IN("LPI_MI2S_RX_0", NULL,
 		0, SND_SOC_NOPM, 0, 0),
@@ -1590,6 +1637,17 @@ static int q6afe_dai_dev_probe(struct platform_device *pdev)
 	dais = q6dsp_audio_ports_set_config(dev, &cfg, &num_dais);
 	if (IS_ERR(dais))
 		return PTR_ERR(dais);
+
+	if (of_machine_is_compatible("oneplus,guacamole")) {
+		int num_record = ARRAY_SIZE(q6afe_record_dais);
+
+		dais = devm_krealloc(dev, dais, array_size(num_dais + num_record, sizeof(*dais)),
+				     GFP_KERNEL);
+		if (!dais)
+			return -ENOMEM;
+		memcpy(dais + num_dais, q6afe_record_dais, sizeof(q6afe_record_dais));
+		num_dais += num_record;
+	}
 
 	return devm_snd_soc_register_component(dev, &q6afe_dai_component, dais, num_dais);
 }
