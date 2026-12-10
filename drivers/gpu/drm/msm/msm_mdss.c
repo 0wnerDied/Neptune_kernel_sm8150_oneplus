@@ -8,10 +8,10 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/interconnect.h>
+#include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/irqchip.h>
 #include <linux/irqdesc.h>
-#include <linux/irqchip/chained_irq.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -36,9 +36,11 @@ struct msm_mdss {
 	struct clk_bulk_data *clocks;
 	size_t num_clocks;
 	bool is_mdp5;
+	bool enabled;
 	struct {
 		unsigned long enabled_mask;
 		struct irq_domain *domain;
+		int parent_irq;
 	} irq_controller;
 	const struct qcom_ubwc_cfg_data *mdss_data;
 	u32 reg_bus_bw;
@@ -75,15 +77,14 @@ static int msm_mdss_parse_data_bus_icc_path(struct device *dev,
 	return 0;
 }
 
-static void msm_mdss_irq(struct irq_desc *desc)
+static irqreturn_t msm_mdss_irq(int irq, void *data)
 {
-	struct msm_mdss *msm_mdss = irq_desc_get_handler_data(desc);
-	struct irq_chip *chip = irq_desc_get_chip(desc);
+	struct msm_mdss *msm_mdss = data;
+	irqreturn_t handled = IRQ_NONE;
 	u32 interrupts;
 
-	chained_irq_enter(chip, desc);
-
 	interrupts = readl_relaxed(msm_mdss->mmio + REG_MDSS_HW_INTR_STATUS);
+	interrupts &= READ_ONCE(msm_mdss->irq_controller.enabled_mask);
 
 	while (interrupts) {
 		irq_hw_number_t hwirq = fls(interrupts) - 1;
@@ -91,16 +92,17 @@ static void msm_mdss_irq(struct irq_desc *desc)
 
 		rc = generic_handle_domain_irq(msm_mdss->irq_controller.domain,
 					       hwirq);
-		if (rc < 0) {
-			dev_err(msm_mdss->dev, "handle irq fail: irq=%lu rc=%d\n",
-				  hwirq, rc);
-			break;
-		}
+		if (rc < 0)
+			dev_err_ratelimited(msm_mdss->dev,
+					    "handle irq fail: irq=%lu rc=%d\n",
+					    hwirq, rc);
+		else
+			handled = IRQ_HANDLED;
 
-		interrupts &= ~(1 << hwirq);
+		interrupts &= ~BIT(hwirq);
 	}
 
-	chained_irq_exit(chip, desc);
+	return handled;
 }
 
 static void msm_mdss_irq_mask(struct irq_data *irqd)
@@ -235,6 +237,9 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 	int ret, i;
 	u32 hw_rev;
 
+	if (msm_mdss->enabled)
+		return 0;
+
 	/*
 	 * Several components have AXI clocks that can only be turned on if
 	 * the interconnect is enabled (non-zero bandwidth). Let's make sure
@@ -270,7 +275,7 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 	 * mdss on mdp5 hardware. Skip it for now.
 	 */
 	if (msm_mdss->is_mdp5 || !msm_mdss->mdss_data)
-		return 0;
+		goto enable_parent_irq;
 
 	hw_rev = readl_relaxed(msm_mdss->mmio + REG_MDSS_HW_VERSION);
 
@@ -282,6 +287,9 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 		msm_mdss_4x_setup_ubwc(msm_mdss);
 	/* else UBWC 1.0 or none, no params to program */
 
+enable_parent_irq:
+	msm_mdss->enabled = true;
+	enable_irq(msm_mdss->irq_controller.parent_irq);
 	return 0;
 
 drop_mdp_votes:
@@ -294,6 +302,10 @@ static int msm_mdss_disable(struct msm_mdss *msm_mdss)
 {
 	int i;
 
+	if (!msm_mdss->enabled)
+		return 0;
+
+	disable_irq(msm_mdss->irq_controller.parent_irq);
 	clk_bulk_disable_unprepare(msm_mdss->num_clocks, msm_mdss->clocks);
 
 	for (i = 0; i < msm_mdss->num_mdp_paths; i++)
@@ -302,22 +314,22 @@ static int msm_mdss_disable(struct msm_mdss *msm_mdss)
 	if (msm_mdss->reg_bus_path)
 		icc_set_bw(msm_mdss->reg_bus_path, 0, 0);
 
+	msm_mdss->enabled = false;
 	return 0;
 }
 
 static void msm_mdss_destroy(struct msm_mdss *msm_mdss)
 {
-	struct platform_device *pdev = to_platform_device(msm_mdss->dev);
-	int irq;
-
 	if (atomic_xchg(&msm_mdss->boot_handoff_rpm, 0))
 		pm_runtime_put_sync(msm_mdss->dev);
 	pm_runtime_suspend(msm_mdss->dev);
 	pm_runtime_disable(msm_mdss->dev);
+	msm_mdss_disable(msm_mdss);
+	pm_runtime_set_suspended(msm_mdss->dev);
+	devm_free_irq(msm_mdss->dev, msm_mdss->irq_controller.parent_irq,
+		      msm_mdss);
 	irq_domain_remove(msm_mdss->irq_controller.domain);
 	msm_mdss->irq_controller.domain = NULL;
-	irq = platform_get_irq(pdev, 0);
-	irq_set_chained_handler_and_data(irq, NULL, NULL);
 }
 
 static int msm_mdss_reset(struct device *dev)
@@ -432,8 +444,14 @@ static struct msm_mdss *msm_mdss_init(struct platform_device *pdev, bool is_mdp5
 	if (ret)
 		return ERR_PTR(ret);
 
-	irq_set_chained_handler_and_data(irq, msm_mdss_irq,
-					 msm_mdss);
+	msm_mdss->irq_controller.parent_irq = irq;
+	ret = devm_request_irq(&pdev->dev, irq, msm_mdss_irq,
+			       IRQF_NO_AUTOEN | IRQF_NO_THREAD,
+			       dev_name(&pdev->dev), msm_mdss);
+	if (ret) {
+		irq_domain_remove(msm_mdss->irq_controller.domain);
+		return ERR_PTR(ret);
+	}
 
 	pm_runtime_enable(&pdev->dev);
 
@@ -493,8 +511,12 @@ static int mdss_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, mdss);
 
-	if (!pm_runtime_resume_and_get(dev))
-		atomic_set(&mdss->boot_handoff_rpm, 1);
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret) {
+		dev_err_probe(dev, ret, "failed to power up MDSS\n");
+		goto err_destroy;
+	}
+	atomic_set(&mdss->boot_handoff_rpm, 1);
 
 	/*
 	 * MDP5/DPU based devices don't have a flat hierarchy. There is a top
@@ -505,11 +527,15 @@ static int mdss_probe(struct platform_device *pdev)
 	ret = of_platform_populate(dev->of_node, NULL, NULL, dev);
 	if (ret) {
 		DRM_DEV_ERROR(dev, "failed to populate children devices\n");
-		msm_mdss_destroy(mdss);
-		return ret;
+		of_platform_depopulate(dev);
+		goto err_destroy;
 	}
 
 	return 0;
+
+err_destroy:
+	msm_mdss_destroy(mdss);
+	return ret;
 }
 
 static void mdss_remove(struct platform_device *pdev)
