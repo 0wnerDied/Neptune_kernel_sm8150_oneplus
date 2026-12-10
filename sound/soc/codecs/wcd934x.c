@@ -229,6 +229,16 @@
 	{"AMIC MUX" #id, "ADC3", "ADC3"},		\
 	{"AMIC MUX" #id, "ADC4", "ADC4"}
 
+#define WCD934X_RX_MIX_TX_PATH(id)					\
+	{ "RX MIX TX" #id " MUX", "RX_MIX0", "RX INT0 SEC MIX" },	\
+	{ "RX MIX TX" #id " MUX", "RX_MIX1", "RX INT1 SEC MIX" },	\
+	{ "RX MIX TX" #id " MUX", "RX_MIX2", "RX INT2 SEC MIX" },	\
+	{ "RX MIX TX" #id " MUX", "RX_MIX3", "RX INT3 SEC MIX" },	\
+	{ "RX MIX TX" #id " MUX", "RX_MIX4", "RX INT4 SEC MIX" },	\
+	{ "RX MIX TX" #id " MUX", "RX_MIX7", "RX INT7 SEC MIX" },	\
+	{ "RX MIX TX" #id " MUX", "RX_MIX8", "RX INT8 SEC MIX" },	\
+	{ "CDC_IF TX" #id " MUX", "RX_MIX_TX" #id, "RX MIX TX" #id " MUX" }
+
 #define WCD934X_IIR_INP_MUX(id) \
 	{"IIR" #id, NULL, "IIR" #id " INP0 MUX"},	\
 	{"IIR" #id " INP0 MUX", "DEC0", "ADC MUX0"},	\
@@ -766,6 +776,44 @@ static const char * const cdc_if_tx13_mux_text[] = {
 
 static const char * const cdc_if_tx13_inp1_mux_text[] = {
 	"ZERO", "DEC5", "DEC5_192"
+};
+
+static const char * const rx_mix_tx_text[] = {
+	"ZERO", "RX_MIX0", "RX_MIX1", "RX_MIX2", "RX_MIX3",
+	"RX_MIX4", "RX_MIX5", "RX_MIX6", "RX_MIX7", "RX_MIX8",
+};
+
+static const struct soc_enum rx_mix_tx_enums[] = {
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG0,
+			0, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG0,
+			4, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG1,
+			0, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG1,
+			4, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG2,
+			0, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG2,
+			4, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG3,
+			0, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG3,
+			4, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+	SOC_ENUM_SINGLE(WCD934X_CDC_RX_INP_MUX_RX_MIX_CFG4,
+			0, ARRAY_SIZE(rx_mix_tx_text), rx_mix_tx_text),
+};
+
+static const struct snd_kcontrol_new rx_mix_tx_mux[] = {
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[0]),
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[1]),
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[2]),
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[3]),
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[4]),
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[5]),
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[6]),
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[7]),
+	SOC_DAPM_ENUM("Mux", rx_mix_tx_enums[8]),
 };
 
 static const struct soc_enum cf_dec0_enum =
@@ -5659,6 +5707,24 @@ static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
 			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 
 	/* TX */
+	SND_SOC_DAPM_MUX("RX MIX TX0 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[0]),
+	SND_SOC_DAPM_MUX("RX MIX TX1 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[1]),
+	SND_SOC_DAPM_MUX("RX MIX TX2 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[2]),
+	SND_SOC_DAPM_MUX("RX MIX TX3 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[3]),
+	SND_SOC_DAPM_MUX("RX MIX TX4 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[4]),
+	SND_SOC_DAPM_MUX("RX MIX TX5 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[5]),
+	SND_SOC_DAPM_MUX("RX MIX TX6 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[6]),
+	SND_SOC_DAPM_MUX("RX MIX TX7 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[7]),
+	SND_SOC_DAPM_MUX("RX MIX TX8 MUX", SND_SOC_NOPM, 0, 0,
+			 &rx_mix_tx_mux[8]),
 	SND_SOC_DAPM_INPUT("AMIC1"),
 	SND_SOC_DAPM_INPUT("AMIC2"),
 	SND_SOC_DAPM_INPUT("AMIC3"),
@@ -5930,6 +5996,16 @@ static const struct snd_soc_dapm_route wcd934x_audio_map[] = {
 	WCD934X_ADC_MUX(6),
 	WCD934X_ADC_MUX(7),
 	WCD934X_ADC_MUX(8),
+
+	WCD934X_RX_MIX_TX_PATH(0),
+	WCD934X_RX_MIX_TX_PATH(1),
+	WCD934X_RX_MIX_TX_PATH(2),
+	WCD934X_RX_MIX_TX_PATH(3),
+	WCD934X_RX_MIX_TX_PATH(4),
+	WCD934X_RX_MIX_TX_PATH(5),
+	WCD934X_RX_MIX_TX_PATH(6),
+	WCD934X_RX_MIX_TX_PATH(7),
+	WCD934X_RX_MIX_TX_PATH(8),
 
 	{"CDC_IF TX0 MUX", "DEC0", "ADC MUX0"},
 	{"CDC_IF TX1 MUX", "DEC1", "ADC MUX1"},
