@@ -59,11 +59,11 @@ struct msm_kms_funcs {
 	void (*disable_commit)(struct msm_kms *kms);
 
 	/**
-	 * @check_mode_changed:
+	 * @atomic_check:
 	 *
-	 * Verify if the commit requires a full modeset on one of CRTCs.
+	 * Validate an atomic commit, including the DRM helper checks.
 	 */
-	int (*check_mode_changed)(struct msm_kms *kms, struct drm_atomic_commit *state);
+	int (*atomic_check)(struct msm_kms *kms, struct drm_atomic_commit *state);
 
 	/**
 	 * Prepare for atomic commit.  This is called after any previous

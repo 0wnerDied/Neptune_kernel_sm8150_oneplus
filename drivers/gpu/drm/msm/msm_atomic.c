@@ -191,7 +191,7 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
 	struct msm_kms *kms = priv->kms;
 	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
 	struct drm_crtc *crtc;
-	int i, ret = 0;
+	int i;
 
 	/*
 	 * FIXME: stop setting allow_modeset and move this check to the DPU
@@ -206,10 +206,8 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
 		}
 	}
 
-	if (kms && kms->funcs && kms->funcs->check_mode_changed)
-		ret = kms->funcs->check_mode_changed(kms, state);
-	if (ret)
-		return ret;
+	if (kms && kms->funcs && kms->funcs->atomic_check)
+		return kms->funcs->atomic_check(kms, state);
 
 	return drm_atomic_helper_check(dev, state);
 }
