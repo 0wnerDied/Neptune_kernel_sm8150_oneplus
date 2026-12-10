@@ -27,6 +27,7 @@
 #include <linux/proc_fs.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
+#include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
 #include <linux/uaccess.h>
@@ -41,6 +42,7 @@
 #define S6SY761_WAKEUP_GESTURE_MODE	0x39
 #define S6SY761_CMD_REFRESH_RATE_SWITCH	0x40
 #define S6SY761_TOUCH_HOLD_SWITCH	0x43
+#define S6SY761_PROXIMITY_CALIBRATE	0x44
 #define S6SY761_GAME_FAST_SLIDE		0x45
 #define S6SY761_CMD_GRIP_ENABLE		0x4b
 #define S6SY761_FIRMWARE_INTEGRITY	0x21
@@ -56,6 +58,7 @@
 #define S6SY761_CMD_LANDSCAPE_CORNER	0xac
 #define S6SY761_CMD_GRIPMODE_SWITCH	0xad
 #define S6SY761_APPLICATION_MODE	0xe4
+#define S6SY761_PROXIMITY_ENABLE	0xee
 
 /* events */
 #define S6SY761_EVENT_ERROR		0x01
@@ -65,8 +68,11 @@
 /* info */
 #define S6SY761_INFO_BOOT_COMPLETE	0x00
 #define S6SY761_ERROR_QUEUE_FULL	0x01
+#define S6SY761_INFO_PROXIMITY		0x6a
 #define S6SY761_INFO_TOUCH_HOLD		0x6b
 #define S6SY761_TOUCH_HOLD_ENABLE	BIT(0)
+#define S6SY761_PROXIMITY_STATUS_NEAR	0x00
+#define S6SY761_PROXIMITY_STATUS_FAR	0x2e
 
 /* firmware status */
 #define S6SY761_FW_OK			0x80
@@ -188,6 +194,18 @@ enum s6sy761_hold_command {
 	S6SY761_HOLD_SKIP_RESET,
 };
 
+enum s6sy761_proximity_mode {
+	S6SY761_PROXIMITY_OFF,
+	S6SY761_PROXIMITY_ON,
+	S6SY761_PROXIMITY_STANDBY,
+};
+
+enum s6sy761_proximity_event {
+	S6SY761_PROXIMITY_FAR,
+	S6SY761_PROXIMITY_NEAR,
+	S6SY761_PROXIMITY_INACTIVE,
+};
+
 enum s6sy761_gesture_bit {
 	S6SY761_GESTURE_DOUBLE_TAP,
 	S6SY761_GESTURE_SINGLE_TAP,
@@ -233,6 +251,7 @@ struct s6sy761_data {
 	struct regulator_bulk_data regulators[2];
 	struct gpio_desc *reset_gpio;
 	struct input_dev *input;
+	struct input_dev *proximity_input;
 	struct touchscreen_properties prop;
 
 	u16 devid;
@@ -257,6 +276,8 @@ struct s6sy761_data {
 	bool hold_armed;
 	bool hold_reg_valid;
 	u8 hold_reg_cached;
+	enum s6sy761_proximity_mode proximity_mode;
+	u8 proximity_calibration;
 	bool skip_reset;
 	bool gesture_master;
 	u32 gesture_mask;
@@ -648,6 +669,13 @@ static void s6sy761_handle_gesture(struct s6sy761_data *sdata, const u8 *event)
 	s6sy761_emit_gesture_key(sdata->input, keycode);
 }
 
+static void s6sy761_report_proximity(struct s6sy761_data *sdata,
+				     enum s6sy761_proximity_event event)
+{
+	input_event(sdata->proximity_input, EV_MSC, MSC_RAW, event);
+	input_sync(sdata->proximity_input);
+}
+
 static void s6sy761_process_event(struct s6sy761_data *sdata, u8 *event,
 				  bool *sync_mt)
 {
@@ -679,6 +707,15 @@ static void s6sy761_process_event(struct s6sy761_data *sdata, u8 *event,
 			*sync_mt = false;
 			if (sdata->fingerprint)
 				gf9508_report_touch(sdata->fingerprint, false);
+		}
+		if (type == S6SY761_EVENT_VENDOR_INFO &&
+		    event[1] == S6SY761_INFO_PROXIMITY &&
+		    READ_ONCE(sdata->proximity_mode) == S6SY761_PROXIMITY_ON &&
+		    !READ_ONCE(sdata->panel_blanked)) {
+			if (event[2] == S6SY761_PROXIMITY_STATUS_NEAR)
+				s6sy761_report_proximity(sdata, S6SY761_PROXIMITY_NEAR);
+			else if (event[2] == S6SY761_PROXIMITY_STATUS_FAR)
+				s6sy761_report_proximity(sdata, S6SY761_PROXIMITY_FAR);
 		}
 		if (READ_ONCE(sdata->hold_armed) &&
 		    type == S6SY761_EVENT_VENDOR_INFO &&
@@ -787,7 +824,8 @@ static void s6sy761_input_close(struct input_dev *dev)
 	int ret;
 
 	if (sdata->suspended || READ_ONCE(sdata->hold_armed) ||
-	    READ_ONCE(sdata->lpwg_active))
+	    READ_ONCE(sdata->lpwg_active) ||
+	    sdata->proximity_mode == S6SY761_PROXIMITY_ON)
 		return;
 
 	ret = s6sy761_write_cmd(sdata, S6SY761_SENSE_OFF);
@@ -1107,9 +1145,30 @@ static bool s6sy761_need_lpwg(const struct s6sy761_data *sdata)
 	return s6sy761_gestures_active(sdata) || sdata->hold_enabled;
 }
 
-static void s6sy761_restore_runtime_modes(struct s6sy761_data *sdata)
+static bool s6sy761_normal_sensing_needed(struct s6sy761_data *sdata)
+{
+	return input_device_enabled(sdata->input) ||
+	       sdata->proximity_mode == S6SY761_PROXIMITY_ON;
+}
+
+static void s6sy761_restore_proximity(struct s6sy761_data *sdata, bool panel_on)
+{
+	bool enable = panel_on && sdata->proximity_mode == S6SY761_PROXIMITY_ON;
+	int ret;
+
+	if (!sdata->proximity_input || !sdata->powered)
+		return;
+
+	ret = s6sy761_write_u8(sdata, S6SY761_PROXIMITY_ENABLE, enable);
+	if (ret)
+		dev_warn_ratelimited(&sdata->client->dev,
+				     "failed to restore proximity: %d\n", ret);
+}
+
+static void s6sy761_restore_runtime_modes(struct s6sy761_data *sdata, bool panel_on)
 {
 	s6sy761_program_refresh_rate(sdata, oneplus_panel_get_refresh_rate());
+	s6sy761_restore_proximity(sdata, panel_on);
 	if (sdata->game_mode)
 		s6sy761_write_u8(sdata, S6SY761_GAME_FAST_SLIDE, 1);
 	if (sdata->charge_detect)
@@ -1235,9 +1294,9 @@ static int s6sy761_panel_resume_locked(struct s6sy761_data *sdata, bool from_doz
 	if (!ret && READ_ONCE(sdata->hold_armed) != sdata->hold_enabled)
 		ret = s6sy761_program_hold(sdata, sdata->hold_enabled);
 	if (!ret)
-		s6sy761_restore_runtime_modes(sdata);
+		s6sy761_restore_runtime_modes(sdata, true);
 	if (!ret && (READ_ONCE(sdata->hold_armed) ||
-		     input_device_enabled(sdata->input)))
+		     s6sy761_normal_sensing_needed(sdata)))
 		ret = s6sy761_write_cmd(sdata, S6SY761_SENSE_ON);
 
 	sdata->skip_reset = false;
@@ -1264,6 +1323,8 @@ static int s6sy761_panel_idle_locked(struct s6sy761_data *sdata)
 	}
 
 	s6sy761_release_contacts(sdata);
+	if (sdata->proximity_mode == S6SY761_PROXIMITY_ON)
+		s6sy761_restore_proximity(sdata, false);
 	sdata->has_last_tap = false;
 	ret = s6sy761_sync_idle_locked(sdata);
 	s6sy761_adapter_rpm_put(sdata);
@@ -1818,6 +1879,122 @@ static const struct proc_ops s6sy761_fw_update_ops = {
 	.proc_write = s6sy761_fw_update_write,
 };
 
+static int s6sy761_proximity_event_show(struct seq_file *m, void *v)
+{
+	struct s6sy761_data *sdata = m->private;
+	struct input_dev *input = sdata->proximity_input;
+	struct input_handle *handle;
+
+	guard(mutex)(&input->mutex);
+	list_for_each_entry(handle, &input->h_list, d_node) {
+		if (handle->name && strstarts(handle->name, "event")) {
+			seq_puts(m, handle->name);
+			break;
+		}
+	}
+	return 0;
+}
+
+static ssize_t s6sy761_proximity_read(struct file *file, char __user *buf,
+				      size_t count, loff_t *pos)
+{
+	struct s6sy761_data *sdata = pde_data(file_inode(file));
+	char out[4];
+	int n;
+
+	n = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(sdata->proximity_mode));
+	return simple_read_from_buffer(buf, count, pos, out, n);
+}
+
+static ssize_t s6sy761_proximity_write(struct file *file, const char __user *buf,
+				       size_t count, loff_t *pos)
+{
+	struct s6sy761_data *sdata = pde_data(file_inode(file));
+	int irq = sdata->client->irq;
+	unsigned int mode;
+	bool enable, panel_on;
+	int ret;
+
+	ret = kstrtouint_from_user(buf, count, 10, &mode);
+	if (ret)
+		return ret;
+	if (mode > S6SY761_PROXIMITY_STANDBY)
+		return -EINVAL;
+
+	guard(mutex)(&sdata->input->mutex);
+	enable = mode == S6SY761_PROXIMITY_ON;
+	panel_on = sdata->powered && !sdata->suspended && !READ_ONCE(sdata->panel_blanked);
+	if (panel_on) {
+		disable_irq(irq);
+		ret = s6sy761_write_u8(sdata, S6SY761_PROXIMITY_ENABLE, enable);
+		if (!ret && !input_device_enabled(sdata->input) &&
+		    !READ_ONCE(sdata->hold_armed)) {
+			ret = s6sy761_write_cmd(sdata, enable ? S6SY761_SENSE_ON :
+						S6SY761_SENSE_OFF);
+			if (ret)
+				s6sy761_write_u8(sdata, S6SY761_PROXIMITY_ENABLE,
+						 sdata->proximity_mode == S6SY761_PROXIMITY_ON);
+		}
+	}
+	if (!ret) {
+		WRITE_ONCE(sdata->proximity_mode, mode);
+		if (panel_on || !enable)
+			s6sy761_report_proximity(sdata, enable ? S6SY761_PROXIMITY_FAR :
+						 S6SY761_PROXIMITY_INACTIVE);
+	}
+	if (panel_on)
+		enable_irq(irq);
+
+	return ret ?: count;
+}
+
+static const struct proc_ops s6sy761_proximity_ops = {
+	.proc_read = s6sy761_proximity_read,
+	.proc_write = s6sy761_proximity_write,
+};
+
+static ssize_t s6sy761_proximity_calibrate_read(struct file *file, char __user *buf,
+						size_t count, loff_t *pos)
+{
+	struct s6sy761_data *sdata = pde_data(file_inode(file));
+	char out[4];
+	int n;
+
+	n = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(sdata->proximity_calibration));
+	return simple_read_from_buffer(buf, count, pos, out, n);
+}
+
+static ssize_t s6sy761_proximity_calibrate_write(struct file *file,
+						 const char __user *buf,
+						 size_t count, loff_t *pos)
+{
+	struct s6sy761_data *sdata = pde_data(file_inode(file));
+	unsigned int calibrate;
+	int ret;
+
+	ret = kstrtouint_from_user(buf, count, 10, &calibrate);
+	if (ret)
+		return ret;
+	if (calibrate > 2)
+		return -EINVAL;
+
+	guard(mutex)(&sdata->input->mutex);
+	if (calibrate && sdata->proximity_mode == S6SY761_PROXIMITY_ON) {
+		if (!sdata->powered || sdata->suspended || READ_ONCE(sdata->panel_blanked))
+			return -EAGAIN;
+		ret = s6sy761_write_u8(sdata, S6SY761_PROXIMITY_CALIBRATE, 1);
+		if (ret)
+			return ret;
+	}
+	WRITE_ONCE(sdata->proximity_calibration, calibrate);
+	return count;
+}
+
+static const struct proc_ops s6sy761_proximity_calibrate_ops = {
+	.proc_read = s6sy761_proximity_calibrate_read,
+	.proc_write = s6sy761_proximity_calibrate_write,
+};
+
 static void s6sy761_proc_remove(void *data)
 {
 	proc_remove(data);
@@ -1882,6 +2059,15 @@ static int s6sy761_init_proc(struct s6sy761_data *sdata)
 		return -ENOMEM;
 	if (!proc_create_data("tp_fw_update", 0644, dir,
 			      &s6sy761_fw_update_ops, sdata))
+		return -ENOMEM;
+
+	if (sdata->proximity_input &&
+	    (!proc_create_single_data("event_num", 0444, dir,
+				      s6sy761_proximity_event_show, sdata) ||
+	     !proc_create_data("fd_enable", 0666, dir,
+			       &s6sy761_proximity_ops, sdata) ||
+	     !proc_create_data("fd_calibrate", 0666, dir,
+			       &s6sy761_proximity_calibrate_ops, sdata)))
 		return -ENOMEM;
 
 	for (i = 0; i < ARRAY_SIZE(s6sy761_gesture_node_defs); i++) {
@@ -2054,6 +2240,20 @@ static int s6sy761_probe(struct i2c_client *client)
 	if (err)
 		return err;
 
+	if (device_property_read_bool(&client->dev, "samsung,proximity-sensor")) {
+		struct input_dev *input = devm_input_allocate_device(&client->dev);
+
+		if (!input)
+			return -ENOMEM;
+		input->name = "touchpanel_ps";
+		input->id.bustype = BUS_I2C;
+		input_set_capability(input, EV_MSC, MSC_RAW);
+		err = input_register_device(input);
+		if (err)
+			return err;
+		sdata->proximity_input = input;
+	}
+
 	err = device_init_wakeup(&client->dev, true);
 	if (err)
 		return err;
@@ -2157,6 +2357,9 @@ static int s6sy761_suspend(struct device *dev)
 	disable_irq(client->irq);
 	s6sy761_release_contacts(sdata);
 	sdata->has_last_tap = false;
+	if (sdata->proximity_mode == S6SY761_PROXIMITY_ON &&
+	    !READ_ONCE(sdata->panel_blanked))
+		s6sy761_restore_proximity(sdata, false);
 
 	if (s6sy761_need_lpwg(sdata)) {
 		if (sdata->sleep_active) {
@@ -2198,6 +2401,8 @@ static int s6sy761_suspend(struct device *dev)
 		if (sdata->powered && !sdata->sleep_active)
 			s6sy761_write_u8(sdata, S6SY761_APPLICATION_MODE,
 					 S6SY761_APP_NORMAL);
+		if (!READ_ONCE(sdata->panel_blanked))
+			s6sy761_restore_proximity(sdata, true);
 		enable_irq(client->irq);
 		return ret;
 	}
@@ -2250,9 +2455,9 @@ static int s6sy761_resume_locked(struct s6sy761_data *sdata)
 			if (!ret && READ_ONCE(sdata->hold_armed) != sdata->hold_enabled)
 				ret = s6sy761_program_hold(sdata, sdata->hold_enabled);
 			if (!ret)
-				s6sy761_restore_runtime_modes(sdata);
+				s6sy761_restore_runtime_modes(sdata, true);
 			if (!ret && (READ_ONCE(sdata->hold_armed) ||
-				     input_device_enabled(sdata->input)))
+				     s6sy761_normal_sensing_needed(sdata)))
 				ret = s6sy761_write_cmd(sdata, S6SY761_SENSE_ON);
 		}
 		goto finish;
@@ -2263,7 +2468,7 @@ static int s6sy761_resume_locked(struct s6sy761_data *sdata)
 	if (!ret && sdata->hold_enabled)
 		ret = s6sy761_program_hold(sdata, true);
 	if (!ret)
-		s6sy761_restore_runtime_modes(sdata);
+		s6sy761_restore_runtime_modes(sdata, !READ_ONCE(sdata->panel_blanked));
 	if (!ret && READ_ONCE(sdata->panel_blanked)) {
 		if (s6sy761_need_lpwg(sdata)) {
 			ret = s6sy761_gesture_mode(sdata, true);
@@ -2281,7 +2486,7 @@ static int s6sy761_resume_locked(struct s6sy761_data *sdata)
 	}
 	if (!ret && (READ_ONCE(sdata->lpwg_active) || READ_ONCE(sdata->hold_armed) ||
 		     (!READ_ONCE(sdata->panel_blanked) &&
-		      input_device_enabled(sdata->input))))
+		      s6sy761_normal_sensing_needed(sdata))))
 		ret = s6sy761_write_cmd(sdata, S6SY761_SENSE_ON);
 
 finish:

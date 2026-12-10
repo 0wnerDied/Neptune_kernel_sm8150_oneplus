@@ -181,6 +181,7 @@
 	qcom,disable-key-s2-reset;
 };
 		aw8697: vibrator@5a {
+		samsung,proximity-sensor;
 
 &qseecom_mem {
 	compatible = "shared-dma-pool";
