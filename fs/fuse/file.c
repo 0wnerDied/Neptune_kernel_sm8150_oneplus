@@ -82,8 +82,23 @@ struct fuse_file *fuse_file_alloc(struct fuse_mount *fm, bool release)
 
 void fuse_file_free(struct fuse_file *ff)
 {
+	if (ff->args)
+		fuse_backing_put(ff->args->v2_backing);
 	kfree(ff->args);
 	kfree(ff);
+}
+
+void fuse_file_set_open_reply(struct fuse_file *ff, bool isdir)
+{
+	struct fuse_conn *fc = ff->fm->fc;
+	struct fuse_open_out *out = &ff->args->open_outarg;
+
+	ff->fh = out->fh;
+	ff->open_flags = out->open_flags;
+	if (!isdir && fc->passthrough_v2 && out->backing_id > 0) {
+		ff->args->v2_backing = fuse_backing_take(fc, out->backing_id);
+		ff->open_flags |= FOPEN_PASSTHROUGH;
+	}
 }
 
 static struct fuse_file *fuse_file_get(struct fuse_file *ff)
@@ -178,8 +193,7 @@ struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
 
 		err = fuse_send_open(fm, nodeid, open_flags, opcode, outargp);
 		if (!err) {
-			ff->fh = outargp->fh;
-			ff->open_flags = outargp->open_flags;
+			fuse_file_set_open_reply(ff, isdir);
 		} else if (err != -ENOSYS) {
 			fuse_file_free(ff);
 			return ERR_PTR(err);
@@ -362,6 +376,7 @@ static void fuse_prepare_release(struct fuse_inode *fi, struct fuse_file *ff,
 		return;
 
 	/* ff->args was used for open outarg */
+	fuse_backing_put(ff->args->v2_backing);
 	memset(ff->args, 0, sizeof(*ff->args));
 	ra->inarg.fh = ff->fh;
 	ra->inarg.flags = flags;
