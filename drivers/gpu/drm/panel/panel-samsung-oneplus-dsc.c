@@ -2325,6 +2325,16 @@ static const struct msm_dpu_panel_ops samsung_oneplus_panel_ops = {
 	.lp_mode_changed = samsung_oneplus_lp_mode_changed,
 };
 
+static void samsung_oneplus_esd_report(struct samsung_oneplus_dsc *ctx,
+				       struct drm_connector *connector)
+{
+	lockdep_assert_held(&ctx->io_lock);
+
+	if (ctx->esd_state != SAMSUNG_ONEPLUS_ESD_REPORTED && connector &&
+	    msm_dpu_report_panel_dead(connector))
+		ctx->esd_state = SAMSUNG_ONEPLUS_ESD_REPORTED;
+}
+
 static bool samsung_oneplus_esd_check(struct samsung_oneplus_dsc *ctx,
 				      struct drm_connector *connector)
 {
@@ -2356,8 +2366,7 @@ static bool samsung_oneplus_esd_check(struct samsung_oneplus_dsc *ctx,
 				     mode, ret);
 		return true;
 	case SAMSUNG_ONEPLUS_ESD_ATTEMPTED:
-		if (msm_dpu_report_panel_dead(connector))
-			ctx->esd_state = SAMSUNG_ONEPLUS_ESD_REPORTED;
+		samsung_oneplus_esd_report(ctx, connector);
 		return false;
 	case SAMSUNG_ONEPLUS_ESD_REPORTED:
 		return false;
@@ -2415,9 +2424,10 @@ static int samsung_oneplus_esd_poll(struct samsung_oneplus_dsc *ctx,
 	ret = drm_atomic_commit(state);
 	if (!ret) {
 		guard(mutex)(&ctx->io_lock);
-		ctx->esd_state = SAMSUNG_ONEPLUS_ESD_ATTEMPTED;
-		if (!ctx->prepared && msm_dpu_report_panel_dead(connector))
-			ctx->esd_state = SAMSUNG_ONEPLUS_ESD_REPORTED;
+		if (ctx->prepared)
+			ctx->esd_state = SAMSUNG_ONEPLUS_ESD_ATTEMPTED;
+		else
+			samsung_oneplus_esd_report(ctx, connector);
 	}
 
 put_commit:
@@ -3130,8 +3140,13 @@ static int samsung_oneplus_dsc_prepare(struct drm_panel *panel)
 
 	scoped_guard(mutex, &ctx->io_lock) {
 		ret = samsung_oneplus_dsc_prepare_locked(ctx);
-		if (ret)
+		if (ret) {
+			/* A failed prepare stops status polling. */
+			samsung_oneplus_esd_report(ctx, ctx->connector);
 			return ret;
+		}
+		if (ctx->esd_state == SAMSUNG_ONEPLUS_ESD_REPORTED)
+			ctx->esd_state = SAMSUNG_ONEPLUS_ESD_CHECK;
 		pwr = samsung_oneplus_aod_power_state(ctx, READ_ONCE(ctx->aod_requested_mode));
 	}
 
