@@ -39,20 +39,6 @@ struct qcom_icc_provider {
 	int num_clks;
 };
 
-/**
- * struct bcm_db - Auxiliary data pertaining to each Bus Clock Manager (BCM)
- * @unit: divisor used to convert bytes/sec bw value to an RPMh msg
- * @width: multiplier used to convert bytes/sec bw value to an RPMh msg
- * @vcd: virtual clock domain that this bcm belongs to
- * @reserved: reserved field
- */
-struct bcm_db {
-	__le32 unit;
-	__le16 width;
-	u8 vcd;
-	u8 reserved;
-};
-
 #define MAX_PORTS		4
 
 /**
@@ -135,7 +121,11 @@ struct qcom_icc_bcm {
 	u32 enable_mask;
 	bool dirty;
 	bool keepalive;
-	struct bcm_db aux_data;
+	struct {
+		u32 unit;
+		u16 width;
+		u8 vcd;
+	} aux_data;
 	struct list_head list;
 	struct list_head ws_list;
 	size_t num_nodes;
