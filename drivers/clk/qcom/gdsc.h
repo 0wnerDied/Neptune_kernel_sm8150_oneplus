@@ -31,6 +31,7 @@ struct reset_controller_dev;
  * @resets: ids of resets associated with this gdsc
  * @reset_count: number of @resets
  * @rcdev: reset controller
+ * @enable_vote: optional firmware operation to clear the collapse vote
  */
 struct gdsc {
 	struct generic_pm_domain	pd;
@@ -75,6 +76,7 @@ struct gdsc {
 
 	const char 			*supply;
 	struct regulator		*rsupply;
+	int				(*enable_vote)(struct gdsc *sc);
 
 	bool				needs_icc;
 	unsigned int			icc_path_index;

@@ -84,3 +84,7 @@
 	pinctrl-2 = <&debug_uart_idle>;
 	pinctrl-names = "default", "sleep", "init";
 	status = "okay";
+&gpucc {
+	qcom,qmp = <&aoss_qmp>;
+};
+
