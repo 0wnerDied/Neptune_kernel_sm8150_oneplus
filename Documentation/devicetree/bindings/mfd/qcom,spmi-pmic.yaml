@@ -154,6 +154,10 @@ patternProperties:
     oneOf:
       - $ref: /schemas/power/supply/qcom,pm8916-bms-vm.yaml#
 
+  "^battery-current-limit@[0-9a-f]+$":
+    type: object
+    $ref: /schemas/thermal/qcom,bcl-v5.yaml#
+
   "^charger@[0-9a-f]+$":
     type: object
     oneOf:
