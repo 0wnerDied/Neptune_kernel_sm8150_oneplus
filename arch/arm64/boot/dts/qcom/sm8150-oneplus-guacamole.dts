@@ -21,6 +21,7 @@
 		display0 = &framebuffer0;
 		hsuart0 = &uart13;
 		serial0 = &uart2;
+		oneplus,haptics = <&aw8697>;
 	};
 
 	guacamole_battery: battery {
@@ -174,11 +175,12 @@
 
 &pon {
 	qcom,s3-src = "kpdpwr-and-resin";
-	qcom,disable-key-s2-reset;
-};
 				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
 				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
 					  "chg-state-change", "usbin-src-change";
+	qcom,disable-key-s2-reset;
+};
+		aw8697: vibrator@5a {
 
 &qseecom_mem {
 	compatible = "shared-dma-pool";

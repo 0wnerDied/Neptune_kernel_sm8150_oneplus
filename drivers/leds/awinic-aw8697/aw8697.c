@@ -16,6 +16,7 @@
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
+#include <linux/leds-aw8697.h>
 #include <linux/leds.h>
 #include <linux/lockdep.h>
 #include <linux/math64.h>
@@ -2544,6 +2545,31 @@ static struct i2c_driver aw8697_driver = {
 	.probe = aw8697_probe,
 	.shutdown = aw8697_shutdown,
 };
+
+void aw8697_stop_vibration(struct device_node *np)
+{
+	struct i2c_client *i2c;
+	struct device *dev;
+
+	if (!np)
+		return;
+
+	i2c = of_find_i2c_device_by_node(np);
+	if (!i2c)
+		return;
+
+	dev = &i2c->dev;
+	scoped_guard(device, dev) {
+		if (dev->driver == &aw8697_driver.driver && device_is_bound(dev)) {
+			struct aw8697 *aw = i2c_get_clientdata(i2c);
+
+			led_set_brightness(&aw->vib_dev, LED_OFF);
+		}
+	}
+	put_device(dev);
+}
+EXPORT_SYMBOL_GPL(aw8697_stop_vibration);
+
 module_i2c_driver(aw8697_driver);
 
 MODULE_DESCRIPTION("Awinic AW8697 haptics for the OnePlus 7 Pro");

@@ -9,6 +9,7 @@
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/kobject.h>
+#include <linux/leds-aw8697.h>
 #include <linux/log2.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -107,6 +108,12 @@ static void oneplus_slider_report(struct oneplus_slider *slider, bool force)
 		return;
 
 	pos = oneplus_slider_active_to_state(active);
+	if (pos != slider->state && pos != SLIDER_STATE_RING) {
+		struct device_node *haptic __free(device_node) =
+			of_parse_phandle(slider->dev->of_node, "oneplus,haptics", 0);
+
+		aw8697_stop_vibration(haptic);
+	}
 	WRITE_ONCE(slider->state, pos);
 
 	if (!force && active == slider->reported)
