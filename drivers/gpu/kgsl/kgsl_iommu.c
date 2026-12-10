@@ -1752,6 +1752,7 @@ static void kgsl_iommu_detach_context(struct kgsl_iommu_context *context)
 	iommu_domain_free(context->domain);
 
 	context->domain = NULL;
+	context->ttbr0_enabled = false;
 
 	platform_device_put(context->pdev);
 
@@ -1761,9 +1762,26 @@ static void kgsl_iommu_detach_context(struct kgsl_iommu_context *context)
 static void kgsl_iommu_close(struct kgsl_mmu *mmu)
 {
 	struct kgsl_iommu *iommu = &mmu->iommu;
+	struct io_pgtable_ops *ttbr0_ops = NULL;
+	struct device *smmu_dev = iommu->smmu_dev;
+	bool held = false;
+	bool released;
+	int ret, lpac_ret;
 
-	kgsl_iommu_set_ttbr0(&iommu->lpac_context, mmu, NULL);
-	kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, NULL);
+	/* Keep the native SMMU accessible throughout domain detachment. */
+	if (smmu_dev && iommu->user_context.domain && pm_runtime_enabled(smmu_dev))
+		held = !pm_runtime_resume_and_get(smmu_dev);
+
+	lpac_ret = kgsl_iommu_set_ttbr0(&iommu->lpac_context, mmu, NULL);
+	ret = kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, NULL);
+
+	/* The domain may still reference TTBR0 if clearing it failed. */
+	if (!IS_ERR_OR_NULL(mmu->defaultpagetable)) {
+		struct kgsl_iommu_pt *pt = to_iommu_pt(mmu->defaultpagetable);
+
+		ttbr0_ops = pt->pgtbl_ops;
+		pt->pgtbl_ops = NULL;
+	}
 
 	kgsl_mmu_putpagetable(mmu->defaultpagetable);
 
@@ -1782,6 +1800,16 @@ static void kgsl_iommu_close(struct kgsl_mmu *mmu)
 	kgsl_iommu_detach_context(&iommu->user_context);
 	kgsl_iommu_detach_context(&iommu->lpac_context);
 	kgsl_iommu_detach_context(&iommu->secure_context);
+
+	released = (!ret && !lpac_ret) || held ||
+		(smmu_dev && pm_runtime_suspended(smmu_dev));
+	if (released)
+		free_io_pgtable_ops(ttbr0_ops);
+	else if (ttbr0_ops)
+		dev_err(&iommu->pdev->dev, "retaining TTBR0 for unavailable SMMU\n");
+
+	if (held)
+		pm_runtime_put_sync(smmu_dev);
 
 	kgsl_free_secure_page(kgsl_secure_guard_page);
 	kgsl_secure_guard_page = NULL;
