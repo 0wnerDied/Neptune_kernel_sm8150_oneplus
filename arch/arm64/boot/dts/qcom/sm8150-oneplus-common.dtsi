@@ -538,10 +538,19 @@
 
 &tlmm {
 	gpio-reserved-ranges = <0 4>, <4 2>, <83 2>, <126 4>;
+
+	ufs_reset_default: ufs-reset-state {
+		pins = "ufs_reset";
+		bias-pull-down;
+		drive-strength = <8>;
+	};
 };
 
 &ufs_mem_hc {
 	status = "okay";
+
+	pinctrl-0 = <&ufs_reset_default>;
+	pinctrl-names = "default";
 
 	reset-gpios = <&tlmm 175 GPIO_ACTIVE_LOW>;
 
