@@ -111,6 +111,7 @@ struct spi_geni_master {
 	int irq;
 	bool cs_flag;
 	bool abort_failed;
+	bool hw_inited;
 	struct dma_chan *tx;
 	struct dma_chan *rx;
 	int cur_xfer_mode;
@@ -534,6 +535,9 @@ static bool geni_can_dma(struct spi_controller *ctlr,
 	struct spi_geni_master *mas = spi_controller_get_devdata(slv->controller);
 	u32 len, fifo_size;
 
+	if (!mas->hw_inited)
+		return false;
+
 	if (mas->cur_xfer_mode == GENI_GPI_DMA)
 		return true;
 
@@ -550,11 +554,22 @@ static bool geni_can_dma(struct spi_controller *ctlr,
 		return false;
 }
 
+static int spi_geni_init(struct spi_geni_master *mas);
+
 static int spi_geni_prepare_message(struct spi_controller *spi,
 				    struct spi_message *spi_msg)
 {
 	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
 	int ret;
+
+	if (!mas->hw_inited) {
+		ret = spi_geni_init(mas);
+		if (ret)
+			return ret;
+		if (mas->cur_xfer_mode == GENI_GPI_DMA)
+			spi->flags |= SPI_CONTROLLER_MUST_TX;
+		mas->hw_inited = true;
+	}
 
 	switch (mas->cur_xfer_mode) {
 	case GENI_SE_FIFO:
@@ -1140,15 +1155,19 @@ static int spi_geni_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = spi_geni_init(mas);
-	if (ret)
-		return ret;
+	if (!device_property_read_bool(dev, "qcom,defer-hw-init")) {
+		ret = spi_geni_init(mas);
+		if (ret)
+			return ret;
 
-	/*
-	 * TX is required per GSI spec, see setup_gsi_xfer().
-	 */
-	if (mas->cur_xfer_mode == GENI_GPI_DMA)
-		spi->flags = SPI_CONTROLLER_MUST_TX;
+		/*
+		 * TX is required per GSI spec, see setup_gsi_xfer().
+		 */
+		if (mas->cur_xfer_mode == GENI_GPI_DMA)
+			spi->flags = SPI_CONTROLLER_MUST_TX;
+
+		mas->hw_inited = true;
+	}
 
 	ret = devm_request_irq(dev, mas->irq, geni_spi_isr, 0, dev_name(dev), spi);
 	if (ret)
