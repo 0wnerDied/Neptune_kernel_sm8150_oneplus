@@ -2922,7 +2922,7 @@ static const struct of_device_id of_dwc3_match[] = {
 	{
 		.compatible = "synopsys,dwc3"
 	},
-	{ },
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, of_dwc3_match);
 #endif
