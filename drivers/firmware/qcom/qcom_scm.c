@@ -66,6 +66,7 @@ struct qcom_scm {
 	void __iomem *minidump_sram;
 	struct notifier_block restart_nb;
 	bool sdi_supported;
+	bool ps_hold_warm_reset;
 
 	struct qcom_tzmem_pool *mempool;
 	unsigned int wq_cnt;
@@ -626,6 +627,18 @@ static int qcom_scm_panic_restart(struct notifier_block *nb,
 			.args[0] = 1, /* Disable watchdog debug */
 			.args[1] = 0, /* Disable SDI */
 			.arginfo = QCOM_SCM_ARGS(2),
+			.owner = ARM_SMCCC_OWNER_SIP,
+		};
+
+		qcom_scm_call_atomic(scm->dev, &desc, NULL);
+	}
+
+	/* Guacamole's PSCI reset replaces the PON warm reset with a hard reset. */
+	if (event == REBOOT_WARM && scm->ps_hold_warm_reset) {
+		struct qcom_scm_desc desc = {
+			.svc = QCOM_SCM_SVC_PWR,
+			.cmd = QCOM_SCM_PWR_DEASSERT_PS_HOLD,
+			.arginfo = QCOM_SCM_ARGS(1),
 			.owner = ARM_SMCCC_OWNER_SIP,
 		};
 
@@ -3468,7 +3481,11 @@ static int qcom_scm_probe(struct platform_device *pdev)
 	if (of_property_read_bool(pdev->dev.of_node, "qcom,sdi-enabled") || !download_mode)
 		qcom_scm_disable_sdi();
 
-	/* Clear the panic cookie after the kmsg dump and before PSCI reset. */
+	scm->ps_hold_warm_reset = of_machine_is_compatible("oneplus,guacamole") &&
+		__qcom_scm_is_call_available(scm->dev, QCOM_SCM_SVC_PWR,
+					     QCOM_SCM_PWR_DEASSERT_PS_HOLD);
+
+	/* Handle panic reset after the kmsg dump and before PSCI. */
 	scm->restart_nb.notifier_call = qcom_scm_panic_restart;
 	scm->restart_nb.priority = SYS_OFF_PRIO_HIGH;
 	register_restart_handler(&scm->restart_nb);
