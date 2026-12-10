@@ -15,6 +15,7 @@
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
@@ -145,14 +146,6 @@ enum {
  *  |                      ......                       |
  *  +---------------------------------------------------+
  */
-
-#define USECS_TO_CYCLES(time_usecs)			\
-	xloops_to_cycles((time_usecs) * 0x10C7UL)
-
-static inline unsigned long xloops_to_cycles(u64 xloops)
-{
-	return (xloops * loops_per_jiffy * HZ) >> 32;
-}
 
 static u32 rpmh_rsc_reg_offset_ver_2_7[] = {
 	[RSC_DRV_TCS_OFFSET]		= 672,
@@ -839,35 +832,36 @@ static bool rpmh_rsc_ctrlr_is_busy(struct rsc_drv *drv)
  * rpmh_rsc_write_next_wakeup() - Write next wakeup in CONTROL_TCS.
  * @drv: The controller
  *
- * Writes maximum wakeup cycles when called from suspend.
- * Writes earliest hrtimer wakeup when called from idle.
+ * Use the maximum compare when timekeeping is suspended or no timer is set.
+ *
+ * Return: 0 on success, -ETIME if the idle deadline has passed.
  */
-void rpmh_rsc_write_next_wakeup(struct rsc_drv *drv)
+int rpmh_rsc_write_next_wakeup(struct rsc_drv *drv)
 {
 	ktime_t now, wakeup;
-	u64 wakeup_us, wakeup_cycles = ~0;
+	u64 wakeup_cycles = U64_MAX;
 	u32 lo, hi;
 
 	if (!drv->tcs[CONTROL_TCS].num_tcs || !drv->genpd_nb.notifier_call)
-		return;
+		return 0;
 
-	/* Set highest time when system (timekeeping) is suspended */
 	if (system_state == SYSTEM_SUSPEND)
-		goto exit;
+		goto write_wakeup;
 
-	/* Find the earliest hrtimer wakeup from online cpus */
 	wakeup = dev_pm_genpd_get_next_hrtimer(drv->dev);
+	if (wakeup == KTIME_MAX)
+		goto write_wakeup;
 
-	/* Find the relative wakeup in kernel time scale */
+	/* Sample the counter first so the PDC wakes by the timer deadline. */
+	wakeup_cycles = arch_timer_read_counter();
 	now = ktime_get();
-	wakeup = ktime_sub(wakeup, now);
-	wakeup_us = ktime_to_us(wakeup);
+	if (wakeup <= now)
+		return -ETIME;
 
-	/* Convert the wakeup to arch timer scale */
-	wakeup_cycles = USECS_TO_CYCLES(wakeup_us);
-	wakeup_cycles += arch_timer_read_counter();
+	wakeup_cycles += mul_u64_u32_div(wakeup - now, arch_timer_get_rate(),
+					 NSEC_PER_SEC);
 
-exit:
+write_wakeup:
 	lo = wakeup_cycles & RSC_DRV_CTL_TCS_DATA_LO_MASK;
 	hi = wakeup_cycles >> RSC_DRV_CTL_TCS_DATA_SIZE;
 	hi &= RSC_DRV_CTL_TCS_DATA_HI_MASK;
@@ -875,6 +869,8 @@ exit:
 
 	writel_relaxed(lo, drv->base + RSC_DRV_CTL_TCS_DATA_LO);
 	writel_relaxed(hi, drv->base + RSC_DRV_CTL_TCS_DATA_HI);
+
+	return 0;
 }
 
 /**
