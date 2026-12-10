@@ -71,10 +71,10 @@ static const struct parent_map gpu_cc_parent_map_0[] = {
 };
 
 static const struct clk_parent_data gpu_cc_parent_data_0[] = {
-	{ .fw_name = "bi_tcxo" },
+	{ .hw = NULL, .fw_name = "bi_tcxo" },
 	{ .hw = &gpu_cc_pll1.clkr.hw },
-	{ .fw_name = "gcc_gpu_gpll0_clk_src" },
-	{ .fw_name = "gcc_gpu_gpll0_div_clk_src" },
+	{ .hw = NULL, .fw_name = "gcc_gpu_gpll0_clk_src" },
+	{ .hw = NULL, .fw_name = "gcc_gpu_gpll0_div_clk_src" },
 };
 
 static const struct freq_tbl ftbl_gpu_cc_gmu_clk_src[] = {
@@ -227,22 +227,18 @@ struct sm8150_gpu_cx {
 };
 
 static struct sm8150_gpu_cx gpu_cx_gdsc = {
-	.sc = {
-		.gdscr = 0x106c,
-		.gds_hw_ctrl = 0x1540,
-		.pd = { .name = "gpu_cx_gdsc" },
-		.pwrsts = PWRSTS_OFF_ON,
-		.flags = VOTABLE,
-	},
+	.sc.pd.name = "gpu_cx_gdsc",
+	.sc.gdscr = 0x106c,
+	.sc.gds_hw_ctrl = 0x1540,
+	.sc.pwrsts = PWRSTS_OFF_ON,
+	.sc.flags = VOTABLE,
 };
 
 static struct gdsc gpu_gx_gdsc = {
+	.pd.name = "gpu_gx_gdsc",
+	.pd.power_on = gdsc_gx_do_nothing_enable,
 	.gdscr = 0x100c,
 	.clamp_io_ctrl = 0x1508,
-	.pd = {
-		.name = "gpu_gx_gdsc",
-		.power_on = gdsc_gx_do_nothing_enable,
-	},
 	.pwrsts = PWRSTS_OFF_ON,
 	.flags = CLAMP_IO | AON_RESET | POLL_CFG_GDSCR,
 };
@@ -294,7 +290,7 @@ static const struct qcom_cc_desc gpu_cc_sm8150_desc = {
 static const struct of_device_id gpu_cc_sm8150_match_table[] = {
 	{ .compatible = "qcom,sc8180x-gpucc" },
 	{ .compatible = "qcom,sm8150-gpucc" },
-	{ }
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, gpu_cc_sm8150_match_table);
 
