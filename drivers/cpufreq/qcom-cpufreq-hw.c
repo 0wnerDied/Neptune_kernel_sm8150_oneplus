@@ -55,12 +55,14 @@ struct qcom_cpufreq_data {
 	struct mutex throttle_lock;
 	int throttle_irq;
 	char irq_name[15];
+	bool throttle_poll;
 	bool cancel_throttle;
 	struct delayed_work throttle_work;
 	struct cpufreq_policy *policy;
 	struct clk_hw cpu_clk;
 
 	bool per_core_dcvs;
+	unsigned int pending_bw_freq;
 };
 
 static struct {
@@ -69,7 +71,6 @@ static struct {
 } qcom_cpufreq;
 
 static unsigned long cpu_hw_rate, xo_rate;
-static bool icc_scaling_enabled;
 
 static int qcom_cpufreq_set_bw(struct cpufreq_policy *policy,
 			       unsigned long freq_khz)
@@ -94,13 +95,13 @@ static int qcom_cpufreq_set_bw(struct cpufreq_policy *policy,
 
 static int qcom_cpufreq_update_opp(struct device *cpu_dev,
 				   unsigned long freq_khz,
-				   unsigned long volt)
+				   unsigned long volt, bool dynamic)
 {
 	unsigned long freq_hz = freq_khz * 1000;
 	int ret;
 
 	/* Skip voltage update if the opp table is not available */
-	if (!icc_scaling_enabled)
+	if (dynamic)
 		return dev_pm_opp_add(cpu_dev, freq_hz, volt);
 
 	ret = dev_pm_opp_adjust_voltage(cpu_dev, freq_hz, volt, volt, volt);
@@ -112,24 +113,18 @@ static int qcom_cpufreq_update_opp(struct device *cpu_dev,
 	return dev_pm_opp_enable(cpu_dev, freq_hz);
 }
 
-static int qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
-					unsigned int index)
+static void qcom_cpufreq_write_index(struct cpufreq_policy *policy,
+				     unsigned int index)
 {
 	struct qcom_cpufreq_data *data = policy->driver_data;
-	const struct qcom_cpufreq_soc_data *soc_data = qcom_cpufreq.soc_data;
-	unsigned long freq = policy->freq_table[index].frequency;
+	void __iomem *reg = data->base + qcom_cpufreq.soc_data->reg_perf_state;
 	unsigned int i;
 
-	writel_relaxed(index, data->base + soc_data->reg_perf_state);
+	writel_relaxed(index, reg);
 
 	if (data->per_core_dcvs)
 		for (i = 1; i < cpumask_weight(policy->related_cpus); i++)
-			writel_relaxed(index, data->base + soc_data->reg_perf_state + i * 4);
-
-	if (icc_scaling_enabled)
-		qcom_cpufreq_set_bw(policy, freq);
-
-	return 0;
+			writel_relaxed(index, reg + i * 4);
 }
 
 static unsigned long qcom_lmh_get_throttle_freq(struct qcom_cpufreq_data *data)
@@ -163,9 +158,75 @@ static unsigned int qcom_cpufreq_get_freq(struct cpufreq_policy *policy)
 	return policy->freq_table[index].frequency;
 }
 
+/*
+ * Check the settled hardware current vote against the prior request before
+ * programming the next index so thermal or BCL capping updates scheduler
+ * pressure without false hits from PLL ramp lag or idle polling wakeups.
+ */
+static void qcom_cpufreq_check_throttle(struct cpufreq_policy *policy)
+{
+	struct qcom_cpufreq_data *data = policy->driver_data;
+	unsigned int hw_khz, req_khz;
+
+	if (!data->throttle_poll)
+		return;
+
+	req_khz = qcom_cpufreq_get_freq(policy);
+	hw_khz = qcom_lmh_get_throttle_freq(data) / HZ_PER_KHZ;
+	if (!hw_khz || hw_khz >= req_khz)
+		return;
+
+	arch_update_hw_pressure(policy->related_cpus, hw_khz);
+	if (!READ_ONCE(data->cancel_throttle))
+		queue_delayed_work(system_highpri_wq, &data->throttle_work,
+				   msecs_to_jiffies(10));
+}
+
+static int qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
+					unsigned int index)
+{
+	struct qcom_cpufreq_data *data = policy->driver_data;
+	void __iomem *reg = data->base + qcom_cpufreq.soc_data->reg_perf_state;
+	unsigned int freq = policy->freq_table[index].frequency;
+	int ret;
+
+	qcom_cpufreq_check_throttle(policy);
+
+	if (policy->fast_switch_possible) {
+		qcom_cpufreq_write_index(policy, index);
+		return 0;
+	}
+
+	if (index < readl_relaxed(reg)) {
+		qcom_cpufreq_write_index(policy, index);
+		/* Flush the lower request before dropping its supplies. */
+		readl(reg);
+		ret = qcom_cpufreq_set_bw(policy, freq);
+		data->pending_bw_freq = ret ? freq : 0;
+		return 0;
+	}
+
+	/* Complete a partial downvote before reusing the cached higher OPP. */
+	if (data->pending_bw_freq) {
+		ret = qcom_cpufreq_set_bw(policy, data->pending_bw_freq);
+		if (ret)
+			return ret;
+
+		data->pending_bw_freq = 0;
+	}
+
+	ret = qcom_cpufreq_set_bw(policy, freq);
+	if (ret)
+		return ret;
+
+	qcom_cpufreq_write_index(policy, index);
+	return 0;
+}
+
 static unsigned int __qcom_cpufreq_hw_get(struct cpufreq_policy *policy)
 {
 	struct qcom_cpufreq_data *data;
+	unsigned int req_freq;
 
 	if (!policy)
 		return 0;
@@ -175,7 +236,15 @@ static unsigned int __qcom_cpufreq_hw_get(struct cpufreq_policy *policy)
 	if (data->throttle_irq >= 0)
 		return qcom_lmh_get_throttle_freq(data) / HZ_PER_KHZ;
 
-	return qcom_cpufreq_get_freq(policy);
+	req_freq = qcom_cpufreq_get_freq(policy);
+	if (qcom_cpufreq.soc_data->reg_current_vote) {
+		unsigned int limit = qcom_lmh_get_throttle_freq(data) / HZ_PER_KHZ;
+
+		if (limit && limit < req_freq)
+			return limit;
+	}
+
+	return req_freq;
 }
 
 static unsigned int qcom_cpufreq_hw_get(unsigned int cpu)
@@ -186,17 +255,10 @@ static unsigned int qcom_cpufreq_hw_get(unsigned int cpu)
 static unsigned int qcom_cpufreq_hw_fast_switch(struct cpufreq_policy *policy,
 						unsigned int target_freq)
 {
-	struct qcom_cpufreq_data *data = policy->driver_data;
-	const struct qcom_cpufreq_soc_data *soc_data = qcom_cpufreq.soc_data;
-	unsigned int index;
-	unsigned int i;
+	unsigned int index = policy->cached_resolved_idx;
 
-	index = policy->cached_resolved_idx;
-	writel_relaxed(index, data->base + soc_data->reg_perf_state);
-
-	if (data->per_core_dcvs)
-		for (i = 1; i < cpumask_weight(policy->related_cpus); i++)
-			writel_relaxed(index, data->base + soc_data->reg_perf_state + i * 4);
+	qcom_cpufreq_check_throttle(policy);
+	qcom_cpufreq_write_index(policy, index);
 
 	return policy->freq_table[index].frequency;
 }
@@ -220,7 +282,7 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 	ret = dev_pm_opp_of_add_table(cpu_dev);
 	if (!ret) {
 		/* Disable all opps and cross-validate against LUT later */
-		icc_scaling_enabled = true;
+		policy->fast_switch_possible = false;
 		for (rate = 0; ; rate++) {
 			opp = dev_pm_opp_find_freq_ceil(cpu_dev, &rate);
 			if (IS_ERR(opp))
@@ -235,7 +297,6 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 		return ret;
 	} else {
 		policy->fast_switch_possible = true;
-		icc_scaling_enabled = false;
 	}
 
 	for (i = 0; i < soc_data->lut_max_entries; i++) {
@@ -255,7 +316,8 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 			freq = cpu_hw_rate / 1000;
 
 		if (freq != prev_freq && core_count != LUT_TURBO_IND) {
-			if (!qcom_cpufreq_update_opp(cpu_dev, freq, volt)) {
+			if (!qcom_cpufreq_update_opp(cpu_dev, freq, volt,
+						     policy->fast_switch_possible)) {
 				table[i].frequency = freq;
 				dev_dbg(cpu_dev, "index=%d freq=%d, core_count %d\n", i,
 				freq, core_count);
@@ -280,7 +342,8 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 			 * as the boost frequency
 			 */
 			if (prev->frequency == CPUFREQ_ENTRY_INVALID) {
-				if (!qcom_cpufreq_update_opp(cpu_dev, prev_freq, volt)) {
+				if (!qcom_cpufreq_update_opp(cpu_dev, prev_freq, volt,
+							policy->fast_switch_possible)) {
 					prev->frequency = prev_freq;
 					prev->flags = CPUFREQ_BOOST_FREQ;
 				} else {
@@ -333,6 +396,7 @@ static void qcom_lmh_dcvs_notify(struct qcom_cpufreq_data *data)
 	int cpu = cpumask_first(policy->related_cpus);
 	struct device *dev = get_cpu_device(cpu);
 	unsigned long freq_hz, throttled_freq;
+	unsigned int req_freq;
 	struct dev_pm_opp *opp;
 
 	/*
@@ -340,6 +404,11 @@ static void qcom_lmh_dcvs_notify(struct qcom_cpufreq_data *data)
 	 * registered opp table and use it to calculate thermal pressure.
 	 */
 	freq_hz = qcom_lmh_get_throttle_freq(data);
+	if (!freq_hz && data->throttle_irq < 0) {
+		arch_update_hw_pressure(policy->related_cpus,
+					policy->cpuinfo.max_freq);
+		return;
+	}
 
 	opp = dev_pm_opp_find_freq_floor(dev, &freq_hz);
 	if (IS_ERR(opp) && PTR_ERR(opp) == -ERANGE)
@@ -352,9 +421,14 @@ static void qcom_lmh_dcvs_notify(struct qcom_cpufreq_data *data)
 	}
 
 	throttled_freq = freq_hz / HZ_PER_KHZ;
+	req_freq = qcom_cpufreq_get_freq(cpufreq_cpu_get_raw(cpu));
 
 	/* Update HW pressure (the boost frequencies are accepted) */
-	arch_update_hw_pressure(policy->related_cpus, throttled_freq);
+	if (data->throttle_irq < 0 && throttled_freq >= req_freq)
+		arch_update_hw_pressure(policy->related_cpus,
+					policy->cpuinfo.max_freq);
+	else
+		arch_update_hw_pressure(policy->related_cpus, throttled_freq);
 
 	/*
 	 * In the unlikely case policy is unregistered do not enable
@@ -368,11 +442,13 @@ static void qcom_lmh_dcvs_notify(struct qcom_cpufreq_data *data)
 	 * If h/w throttled frequency is higher than what cpufreq has requested
 	 * for, then stop polling and switch back to interrupt mechanism.
 	 */
-	if (throttled_freq >= qcom_cpufreq_get_freq(cpufreq_cpu_get_raw(cpu)))
-		enable_irq(data->throttle_irq);
-	else
+	if (throttled_freq >= req_freq) {
+		if (data->throttle_irq >= 0)
+			enable_irq(data->throttle_irq);
+	} else {
 		mod_delayed_work(system_highpri_wq, &data->throttle_work,
 				 msecs_to_jiffies(10));
+	}
 
 out:
 	mutex_unlock(&data->throttle_lock);
@@ -440,7 +516,7 @@ static const struct of_device_id qcom_cpufreq_hw_match[] = {
 	{ .compatible = "qcom,cpufreq-hw", .data = &qcom_soc_data },
 	{ .compatible = "qcom,cpufreq-epss", .data = &epss_soc_data },
 	{ .compatible = "qcom,shikra-epss", .data = &shikra_epss_soc_data },
-	{}
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, qcom_cpufreq_hw_match);
 
@@ -454,9 +530,17 @@ static int qcom_cpufreq_hw_lmh_init(struct cpufreq_policy *policy, int index)
 	 * Look for LMh interrupt. If no interrupt line is specified /
 	 * if there is an error, allow cpufreq to be enabled as usual.
 	 */
+	data->throttle_poll = false;
 	data->throttle_irq = platform_get_irq_optional(pdev, index);
-	if (data->throttle_irq == -ENXIO)
+	if (data->throttle_irq == -ENXIO) {
+		if (qcom_cpufreq.soc_data->reg_current_vote && policy->cpu >= 4) {
+			data->throttle_poll = true;
+			data->cancel_throttle = false;
+			mutex_init(&data->throttle_lock);
+			INIT_DEFERRABLE_WORK(&data->throttle_work, qcom_lmh_dcvs_poll);
+		}
 		return 0;
+	}
 	if (data->throttle_irq < 0)
 		return data->throttle_irq;
 
@@ -487,12 +571,15 @@ static int qcom_cpufreq_hw_cpu_online(struct cpufreq_policy *policy)
 	struct platform_device *pdev = cpufreq_get_driver_data();
 	int ret;
 
-	if (data->throttle_irq <= 0)
+	if (data->throttle_irq <= 0 && !data->throttle_poll)
 		return 0;
 
 	mutex_lock(&data->throttle_lock);
-	data->cancel_throttle = false;
+	WRITE_ONCE(data->cancel_throttle, false);
 	mutex_unlock(&data->throttle_lock);
+
+	if (data->throttle_irq <= 0)
+		return 0;
 
 	ret = irq_set_affinity_and_hint(data->throttle_irq, policy->cpus);
 	if (ret)
@@ -506,22 +593,33 @@ static int qcom_cpufreq_hw_cpu_offline(struct cpufreq_policy *policy)
 {
 	struct qcom_cpufreq_data *data = policy->driver_data;
 
-	if (data->throttle_irq <= 0)
+	if (data->throttle_irq <= 0 && !data->throttle_poll)
 		return 0;
 
 	mutex_lock(&data->throttle_lock);
-	data->cancel_throttle = true;
+	WRITE_ONCE(data->cancel_throttle, true);
 	mutex_unlock(&data->throttle_lock);
 
 	cancel_delayed_work_sync(&data->throttle_work);
-	irq_set_affinity_and_hint(data->throttle_irq, NULL);
-	disable_irq_nosync(data->throttle_irq);
+	if (data->throttle_irq > 0) {
+		irq_set_affinity_and_hint(data->throttle_irq, NULL);
+		disable_irq_nosync(data->throttle_irq);
+	}
 
 	return 0;
 }
 
 static void qcom_cpufreq_hw_lmh_exit(struct qcom_cpufreq_data *data)
 {
+	if (data->throttle_poll) {
+		mutex_lock(&data->throttle_lock);
+		WRITE_ONCE(data->cancel_throttle, true);
+		mutex_unlock(&data->throttle_lock);
+		cancel_delayed_work_sync(&data->throttle_work);
+		data->throttle_poll = false;
+		return;
+	}
+
 	if (data->throttle_irq <= 0)
 		return;
 
@@ -570,6 +668,7 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 
 	qcom_get_related_cpus(index, policy->cpus);
 
+	data->pending_bw_freq = 0;
 	policy->driver_data = data;
 	policy->dvfs_possible_from_any_cpu = true;
 	data->policy = policy;
@@ -619,6 +718,7 @@ static struct cpufreq_driver cpufreq_qcom_hw_driver = {
 	.exit		= qcom_cpufreq_hw_cpu_exit,
 	.online		= qcom_cpufreq_hw_cpu_online,
 	.offline	= qcom_cpufreq_hw_cpu_offline,
+	.suspend	= cpufreq_generic_suspend,
 	.register_em	= cpufreq_register_em_with_opp,
 	.fast_switch    = qcom_cpufreq_hw_fast_switch,
 	.name		= "qcom-cpufreq-hw",
