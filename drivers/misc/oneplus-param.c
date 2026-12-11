@@ -11,9 +11,12 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/init.h>
+#include <linux/io.h>
 #include <linux/minmax.h>
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/oneplus/param_rw.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -29,13 +32,14 @@ struct param_staged_sid {
 	u8 data[ONEPLUS_PARAM_SID_LENGTH];
 };
 
+static void __iomem *param_snapshot;
 static DEFINE_MUTEX(param_lock);
 static DEFINE_XARRAY(param_staging_xa);
 static u8 param_bounce_buf[PARAM_BOUNCE_SIZE];
 
 static bool param_partition_deferred_err(long err)
 {
-	return err == -ENOENT || err == -ENXIO || err == -EACCES;
+	return err == -ENOENT || err == -ENXIO;
 }
 
 static int param_stage_sid_locked(u32 sid_index, u32 offset, const void *buf,
@@ -60,29 +64,6 @@ static int param_stage_sid_locked(u32 sid_index, u32 offset, const void *buf,
 
 	memcpy(entry->data + offset, buf, length);
 	bitmap_set(entry->dirty, offset, length);
-	return 0;
-}
-
-static int param_stage_range_locked(loff_t offset, const u8 *buf, size_t count)
-{
-	size_t done = 0;
-
-	lockdep_assert_held(&param_lock);
-
-	while (done < count) {
-		loff_t cur = offset + done;
-		u32 sid = (u32)(cur / ONEPLUS_PARAM_SID_LENGTH);
-		u32 off = (u32)(cur % ONEPLUS_PARAM_SID_LENGTH);
-		size_t step = min_t(size_t, count - done,
-				    ONEPLUS_PARAM_SID_LENGTH - off);
-		int ret;
-
-		ret = param_stage_sid_locked(sid, off, buf + done, step);
-		if (ret)
-			return ret;
-		done += step;
-	}
-
 	return 0;
 }
 
@@ -173,12 +154,64 @@ static struct file *param_open_for_read_locked(void)
 	if (!xa_empty(&param_staging_xa)) {
 		filp = filp_open(PARAM_PARTITION_PATH, O_RDWR | O_SYNC, 0);
 		if (!IS_ERR(filp)) {
+			/* Dirty bytes still overlay a partial flush. */
 			param_flush_staging_with_file_locked(filp);
 			return filp;
 		}
 	}
 
+	if (param_snapshot)
+		return NULL;
 	return filp_open(PARAM_PARTITION_PATH, O_RDONLY, 0);
+}
+
+static void param_read_locked(struct file *filp, loff_t pos, void *buf,
+			      size_t len)
+{
+	loff_t offset = pos;
+
+	if (param_snapshot) {
+		memcpy_fromio(buf, param_snapshot + pos, len);
+		return;
+	}
+
+	if (IS_ERR(filp) || kernel_read(filp, buf, len, &offset) != len)
+		memset(buf, 0, len);
+	param_overlay_staging_locked(pos, buf, len);
+}
+
+static int param_write_locked(struct file *filp, loff_t pos, const void *buf,
+			      size_t len)
+{
+	loff_t offset = pos;
+	ssize_t written;
+	int ret;
+
+	if (IS_ERR(filp)) {
+		ret = PTR_ERR(filp);
+		if (!param_partition_deferred_err(ret))
+			return ret;
+		ret = param_stage_sid_locked(pos / ONEPLUS_PARAM_SID_LENGTH,
+					     pos % ONEPLUS_PARAM_SID_LENGTH,
+					     buf, len);
+		if (ret)
+			return ret;
+	} else {
+		ret = param_flush_staging_with_file_locked(filp);
+		if (ret)
+			return ret;
+		written = kernel_write(filp, buf, len, &offset);
+		if (written <= 0)
+			return written ?: -EIO;
+		len = written;
+	}
+
+	if (param_snapshot) {
+		memcpy_toio(param_snapshot + pos, buf, len);
+		/* Publish write-combined firmware data before dropping the lock. */
+		wmb();
+	}
+	return len;
 }
 
 static int param_validate_range(u32 sid_index, u32 offset, int length,
@@ -203,7 +236,6 @@ int get_param_by_index_and_offset(u32 sid_index, u32 offset, void *buf,
 {
 	struct file *filp;
 	loff_t file_offset;
-	ssize_t nread;
 	int ret;
 
 	if (!buf)
@@ -217,22 +249,9 @@ int get_param_by_index_and_offset(u32 sid_index, u32 offset, void *buf,
 
 	guard(mutex)(&param_lock);
 	filp = param_open_for_read_locked();
-	if (!IS_ERR(filp)) {
-		loff_t pos = file_offset;
-
-		nread = kernel_read(filp, buf, length, &pos);
+	param_read_locked(filp, file_offset, buf, length);
+	if (!IS_ERR_OR_NULL(filp))
 		filp_close(filp, NULL);
-	} else {
-		nread = PTR_ERR(filp);
-	}
-
-	if (nread == length) {
-		param_overlay_staging_locked(file_offset, buf, length);
-		return length;
-	}
-
-	memset(buf, 0, length);
-	param_overlay_staging_locked(file_offset, buf, length);
 	return length;
 }
 EXPORT_SYMBOL_GPL(get_param_by_index_and_offset);
@@ -242,7 +261,6 @@ int set_param_by_index_and_offset(u32 sid_index, u32 offset, const void *buf,
 {
 	struct file *filp;
 	loff_t file_offset;
-	ssize_t written;
 	int ret;
 
 	if (!buf)
@@ -256,27 +274,10 @@ int set_param_by_index_and_offset(u32 sid_index, u32 offset, const void *buf,
 
 	guard(mutex)(&param_lock);
 	filp = filp_open(PARAM_PARTITION_PATH, O_RDWR | O_SYNC, 0);
-	if (!IS_ERR(filp)) {
-		loff_t pos = file_offset;
-
-		param_flush_staging_with_file_locked(filp);
-		written = kernel_write(filp, buf, length, &pos);
+	ret = param_write_locked(filp, file_offset, buf, length);
+	if (!IS_ERR(filp))
 		filp_close(filp, NULL);
-		if (written == length)
-			return length;
-		if (written < 0 && !param_partition_deferred_err(written))
-			return (int)written;
-		if (written >= 0)
-			return -EIO;
-	} else if (!param_partition_deferred_err(PTR_ERR(filp))) {
-		return PTR_ERR(filp);
-	}
-
-	ret = param_stage_sid_locked(sid_index, offset, buf, length);
-	if (ret)
-		return ret;
-
-	return length;
+	return ret > 0 && ret < length ? -EIO : ret;
 }
 EXPORT_SYMBOL_GPL(set_param_by_index_and_offset);
 
@@ -298,27 +299,10 @@ static ssize_t param_dev_read(struct file *file, char __user *buff,
 
 	while (count) {
 		size_t step = min_t(size_t, count, sizeof(param_bounce_buf));
-		loff_t file_pos = *pos;
 
-		if (!IS_ERR(filp)) {
-			ssize_t nread = kernel_read(filp, param_bounce_buf, step,
-						    &file_pos);
-
-			if (nread == (ssize_t)step) {
-				param_overlay_staging_locked(*pos, param_bounce_buf,
-							     step);
-			} else {
-				memset(param_bounce_buf, 0, step);
-				param_overlay_staging_locked(*pos, param_bounce_buf,
-							     step);
-			}
-		} else {
-			memset(param_bounce_buf, 0, step);
-			param_overlay_staging_locked(*pos, param_bounce_buf, step);
-		}
-
+		param_read_locked(filp, *pos, param_bounce_buf, step);
 		if (copy_to_user(buff + done, param_bounce_buf, step)) {
-			done = -EFAULT;
+			done = done ?: -EFAULT;
 			break;
 		}
 		*pos += step;
@@ -326,7 +310,7 @@ static ssize_t param_dev_read(struct file *file, char __user *buff,
 		count -= step;
 	}
 
-	if (!IS_ERR(filp))
+	if (!IS_ERR_OR_NULL(filp))
 		filp_close(filp, NULL);
 	return done;
 }
@@ -346,56 +330,27 @@ static ssize_t param_dev_write(struct file *file, const char __user *buff,
 
 	guard(mutex)(&param_lock);
 	filp = filp_open(PARAM_PARTITION_PATH, O_RDWR | O_SYNC, 0);
-	if (!IS_ERR(filp)) {
-		param_flush_staging_with_file_locked(filp);
-	} else if (!param_partition_deferred_err(PTR_ERR(filp))) {
-		return PTR_ERR(filp);
-	}
 
 	while (count) {
-		size_t step = min_t(size_t, count, sizeof(param_bounce_buf));
-		loff_t file_pos = *pos;
+		size_t step = min_t(size_t, count, ONEPLUS_PARAM_SID_LENGTH -
+				    *pos % ONEPLUS_PARAM_SID_LENGTH);
+		int ret;
 
 		if (copy_from_user(param_bounce_buf, buff + done, step)) {
-			done = -EFAULT;
+			done = done ?: -EFAULT;
+			break;
+		}
+		ret = param_write_locked(filp, *pos, param_bounce_buf, step);
+		if (ret < 0) {
+			done = done ?: ret;
 			break;
 		}
 
-		if (!IS_ERR(filp)) {
-			ssize_t written = kernel_write(filp, param_bounce_buf,
-						       step, &file_pos);
-
-			if (written < 0) {
-				if (param_partition_deferred_err(written)) {
-					int ret = param_stage_range_locked(*pos,
-									   param_bounce_buf,
-									   step);
-
-					if (ret) {
-						done = done ?: ret;
-						break;
-					}
-				} else {
-					done = done ?: written;
-					break;
-				}
-			} else if (written != (ssize_t)step) {
-				done = done ?: -EIO;
-				break;
-			}
-		} else {
-			int ret = param_stage_range_locked(*pos, param_bounce_buf,
-							   step);
-
-			if (ret) {
-				done = done ?: ret;
-				break;
-			}
-		}
-
-		*pos += step;
-		done += step;
-		count -= step;
+		*pos += ret;
+		done += ret;
+		count -= ret;
+		if (ret != step)
+			break;
 	}
 
 	if (!IS_ERR(filp))
@@ -418,11 +373,34 @@ static struct miscdevice param_miscdev = {
 
 static int __init oneplus_param_init(void)
 {
+	struct device_node *reserved, *node;
+	struct reserved_mem *rmem;
 	int ret;
 
+	if (of_machine_is_compatible("oneplus,guacamole")) {
+		reserved = of_find_node_by_path("/reserved-memory");
+		node = of_get_child_by_name(reserved, "param_mem");
+		of_node_put(reserved);
+		if (node) {
+			rmem = of_property_read_bool(node, "no-map") ?
+				of_reserved_mem_lookup(node) : NULL;
+			of_node_put(node);
+			if (!rmem || rmem->size != PARAM_ZONE_SIZE)
+				return -EINVAL;
+			param_snapshot = ioremap_wc(rmem->base, rmem->size);
+			if (!param_snapshot)
+				return -ENOMEM;
+		}
+	}
+
 	ret = misc_register(&param_miscdev);
-	if (ret)
+	if (ret) {
+		if (param_snapshot) {
+			iounmap(param_snapshot);
+			param_snapshot = NULL;
+		}
 		pr_err("failed to register /dev/param: %d\n", ret);
+	}
 
 	return ret;
 }

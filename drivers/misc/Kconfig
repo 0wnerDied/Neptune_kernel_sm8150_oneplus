@@ -656,9 +656,9 @@ config ONEPLUS_PARAM
 	bool "OnePlus 7 Pro /dev/param compatibility driver"
 	depends on ARCH_QCOM || COMPILE_TEST
 	help
-	  Expose the legacy /dev/param misc device backed by the param
-	  partition with an in-memory cache fallback for OnePlus vendor
-	  param HAL services.
+	  Expose the Guacamole firmware param snapshot through /dev/param
+	  and persist writes to the param partition. Use partition-backed
+	  reads on systems without the firmware snapshot.
 
 config ONEPLUS_HOUSTON
 	bool "OnePlus Houston and Control Center compatibility"
