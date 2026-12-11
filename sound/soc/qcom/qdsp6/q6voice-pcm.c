@@ -27,6 +27,7 @@ static unsigned int q6voice_prepared[Q6VOICE_MODES];
 static unsigned int q6voice_paused[Q6VOICE_MODES];
 static bool q6voice_held[Q6VOICE_MODES];
 static bool q6voice_external_ec;
+static bool q6voice_sidetone;
 static const struct snd_soc_component_driver q6voice_component;
 
 static enum q6voice_mode q6voice_pcm_mode(struct snd_soc_pcm_runtime *rtd)
@@ -355,6 +356,29 @@ static int q6voice_record_put(struct snd_kcontrol *kcontrol,
 	return q6voice_record_set_control(kcontrol->private_value, value->value.integer.value[0]);
 }
 
+static int q6voice_sidetone_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *value)
+{
+	guard(mutex)(&q6voice_pcm_lock);
+	value->value.integer.value[0] = q6voice_sidetone;
+	return 0;
+}
+
+static int q6voice_sidetone_put(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *value)
+{
+	long enable = value->value.integer.value[0];
+	bool changed;
+
+	if (enable < 0 || enable > 1)
+		return -EINVAL;
+
+	guard(mutex)(&q6voice_pcm_lock);
+	changed = q6voice_sidetone != (bool)enable;
+	q6voice_sidetone = enable;
+	return changed;
+}
+
 static const char * const q6voice_tty_modes[] = { "OFF", "HCO", "VCO", "FULL" };
 static const char * const q6voice_ec_sources[] = { "NONE", "QUAT_MI2S_RX" };
 
@@ -380,6 +404,8 @@ static const struct snd_kcontrol_new q6voice_controls[] = {
 	Q6VOICE_CONTROL("Voice Rx Gain", Q6VOICE_RX_GAIN),
 	SOC_ENUM_EXT("TTY Mode", q6voice_tty_enum, q6voice_tty_get, q6voice_tty_put),
 	SOC_ENUM_EXT("VOC_EXT_EC MUX", q6voice_ec_enum, q6voice_ec_get, q6voice_ec_put),
+	SOC_SINGLE_BOOL_EXT("Voice Sidetone Enable", 0, q6voice_sidetone_get,
+			    q6voice_sidetone_put),
 	{
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 		.access = SNDRV_CTL_ELEM_ACCESS_READ,
@@ -593,6 +619,7 @@ static void q6voice_pcm_remove(struct snd_soc_component *component)
 	memset(q6voice_paused, 0, sizeof(q6voice_paused));
 	memset(q6voice_held, 0, sizeof(q6voice_held));
 	q6voice_external_ec = false;
+	q6voice_sidetone = false;
 }
 
 static const struct snd_soc_component_driver q6voice_component = {

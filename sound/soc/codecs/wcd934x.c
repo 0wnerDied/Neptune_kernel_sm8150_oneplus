@@ -599,6 +599,8 @@ struct wcd934x_codec {
 	bool mclk_voted;
 	enum wcd934x_tx_clk_mode tx_clk_mode;
 	enum wcd934x_tx_clk_mode tx_clk_active;
+	unsigned int mad_on_off;
+	unsigned int ec_buf_mux;
 	struct wcd934x_wdsp *wdsp;
 	struct mutex sysclk_mutex;
 	/* mbhc module */
@@ -1704,6 +1706,56 @@ static int wcd934x_clk_mode_put(struct snd_kcontrol *kcontrol,
 	if (mode >= ARRAY_SIZE(wcd934x_clk_mode_text))
 		return -EINVAL;
 	return xchg(&wcd->tx_clk_mode, mode) != mode;
+}
+
+static const char *const wcd934x_ec_buf_mux_text[] = {
+	"ZERO", "RXMIXEC", "SB_RX0", "SB_RX1", "SB_RX2", "SB_RX3",
+	"I2S_RX_SD0_L", "I2S_RX_SD0_R", "I2S_RX_SD1_L", "I2S_RX_SD1_R", "DEC1",
+};
+static SOC_ENUM_SINGLE_EXT_DECL(wcd934x_ec_buf_mux, wcd934x_ec_buf_mux_text);
+
+static int wcd934x_mad_on_off_get(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+
+	value->value.integer.value[0] = READ_ONCE(wcd->mad_on_off);
+	return 0;
+}
+
+static int wcd934x_mad_on_off_put(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+	long enable = value->value.integer.value[0];
+
+	if (enable < 0 || enable > 1)
+		return -EINVAL;
+	return xchg(&wcd->mad_on_off, (unsigned int)enable) != (unsigned int)enable;
+}
+
+static int wcd934x_ec_buf_mux_get(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+
+	value->value.enumerated.item[0] = READ_ONCE(wcd->ec_buf_mux);
+	return 0;
+}
+
+static int wcd934x_ec_buf_mux_put(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+	unsigned int item = value->value.enumerated.item[0];
+
+	if (item >= ARRAY_SIZE(wcd934x_ec_buf_mux_text))
+		return -EINVAL;
+	return xchg(&wcd->ec_buf_mux, item) != item;
 }
 
 static int wcd934x_codec_enable_mclk(struct snd_soc_dapm_widget *w,
@@ -4594,6 +4646,10 @@ static const struct snd_kcontrol_new aif4_mad_mixer[] = {
 static const struct snd_kcontrol_new wcd934x_snd_controls[] = {
 	SOC_ENUM_EXT("CLK MODE", wcd934x_clk_mode, wcd934x_clk_mode_get,
 		     wcd934x_clk_mode_put),
+	SOC_SINGLE_BOOL_EXT("MADONOFF Switch", 0, wcd934x_mad_on_off_get,
+			    wcd934x_mad_on_off_put),
+	SOC_ENUM_EXT("EC BUF MUX INP", wcd934x_ec_buf_mux,
+		     wcd934x_ec_buf_mux_get, wcd934x_ec_buf_mux_put),
 	/* Gain Controls */
 	SOC_SINGLE_TLV("EAR PA Volume", WCD934X_ANA_EAR, 4, 4, 1, ear_pa_gain),
 	SOC_SINGLE_TLV("HPHL Volume", WCD934X_HPH_L_EN, 0, 24, 1, line_gain),
