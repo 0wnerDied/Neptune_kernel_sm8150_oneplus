@@ -664,6 +664,13 @@ static int ipa_firmware_load(struct device *dev, bool allow_retry)
 		return ret;
 	}
 
+	/* The caller holds a usage reference while the firmware is loaded. */
+	ret = pm_runtime_resume(dev);
+	if (ret < 0) {
+		dev_err(dev, "error %d powering IPA for firmware load\n", ret);
+		goto out_release_firmware;
+	}
+
 	phys = res.start;
 	size = (size_t)resource_size(&res);
 	virt = memremap(phys, size, MEMREMAP_WB | MEMREMAP_WC);
@@ -697,26 +704,22 @@ static void ipa_fw_load_work(struct work_struct *work)
 	bool allow_retry = ipa->fw_load_retries < IPA_FW_LOAD_MAX_RETRIES;
 	int ret;
 
+	pm_runtime_get_noresume(dev);
 	ret = ipa_firmware_load(dev, allow_retry);
 	if (ret == -EAGAIN && allow_retry) {
 		ipa->fw_load_retries++;
 		schedule_delayed_work(&ipa->fw_load_work, HZ);
-		return;
+		goto out_power_put;
 	}
 	if (ret)
-		return;
-
-	ret = pm_runtime_get_sync(dev);
-	if (WARN_ON(ret < 0)) {
-		pm_runtime_put_noidle(dev);
-		return;
-	}
+		goto out_power_put;
 
 	ret = ipa_setup(ipa);
 	if (ret)
 		dev_err(dev, "error %d setting up IPA after firmware load\n", ret);
 
-	(void)pm_runtime_put_autosuspend(dev);
+out_power_put:
+	pm_runtime_put_autosuspend(dev);
 }
 
 static const struct of_device_id ipa_match[] = {
