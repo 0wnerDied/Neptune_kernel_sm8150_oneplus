@@ -97,7 +97,6 @@ struct dwc3_qcom {
 	bool			pm_suspended;
 	bool			vbus_active;
 	bool			host_active;
-	bool			icc_enabled;
 	bool			vbus_override_pending;
 	bool			vbus_override_state;
 	struct icc_path		*icc_path_ddr;
@@ -149,9 +148,6 @@ static int dwc3_qcom_interconnect_enable(struct dwc3_qcom *qcom)
 
 	lockdep_assert_held(&qcom->lock);
 
-	if (qcom->icc_enabled)
-		return 0;
-
 	ret = icc_enable(qcom->icc_path_ddr);
 	if (ret)
 		return ret;
@@ -162,7 +158,6 @@ static int dwc3_qcom_interconnect_enable(struct dwc3_qcom *qcom)
 		return ret;
 	}
 
-	qcom->icc_enabled = true;
 	return 0;
 }
 
@@ -171,9 +166,6 @@ static int dwc3_qcom_interconnect_disable(struct dwc3_qcom *qcom)
 	int ret;
 
 	lockdep_assert_held(&qcom->lock);
-
-	if (!qcom->icc_enabled)
-		return 0;
 
 	ret = icc_disable(qcom->icc_path_ddr);
 	if (ret)
@@ -185,7 +177,6 @@ static int dwc3_qcom_interconnect_disable(struct dwc3_qcom *qcom)
 		return ret;
 	}
 
-	qcom->icc_enabled = false;
 	return 0;
 }
 
@@ -382,8 +373,6 @@ static int dwc3_qcom_interconnect_init(struct dwc3_qcom *qcom,
 		dev_err(dev, "failed to set bandwidth for apps-usb path: %d\n", ret);
 		goto put_path_apps;
 	}
-
-	qcom->icc_enabled = true;
 
 	return 0;
 
@@ -583,21 +572,20 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom)
 
 	for (i = 0; i < qcom->num_clocks; i++) {
 		ret = clk_prepare_enable(qcom->clks[i]);
-		if (ret < 0) {
-			while (--i >= 0)
-				clk_disable_unprepare(qcom->clks[i]);
-			return ret;
-		}
+		if (ret < 0)
+			goto disable_clocks;
+	}
+
+	ret = dwc3_qcom_interconnect_enable(qcom);
+	if (ret) {
+		dev_err(qcom->dev, "failed to enable interconnect: %d\n", ret);
+		goto disable_clocks;
 	}
 
 	if (qcom->wake_irqs_armed) {
 		dwc3_qcom_disable_interrupts(qcom);
 		qcom->wake_irqs_armed = false;
 	}
-
-	ret = dwc3_qcom_interconnect_enable(qcom);
-	if (ret)
-		dev_warn(qcom->dev, "failed to enable interconnect: %d\n", ret);
 
 	/* Clear existing events from PHY related to L2 in/out */
 	for (i = 0; i < qcom->num_ports; i++) {
@@ -614,6 +602,11 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom)
 	qcom->is_suspended = false;
 
 	return 0;
+
+disable_clocks:
+	while (--i >= 0)
+		clk_disable_unprepare(qcom->clks[i]);
+	return ret;
 }
 
 static irqreturn_t qcom_dwc3_resume_irq(int irq, void *data)
