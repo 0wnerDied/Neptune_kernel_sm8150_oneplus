@@ -9,8 +9,10 @@
 #ifndef _DMA_HEAPS_H
 #define _DMA_HEAPS_H
 
+#include <linux/errno.h>
 #include <linux/types.h>
 
+struct dma_buf;
 struct dma_heap;
 
 /**
@@ -118,6 +120,17 @@ int dma_heap_bufferfd_alloc(struct dma_heap *heap, size_t len,
 
 /* True for buffers allocated from the SM8150 QSEECOM ION carveout. */
 bool qcom_ion_buffer_is_qseecom(const struct dma_buf *dmabuf);
+
+#ifdef CONFIG_DMABUF_HEAPS_QCOM_ION
+int qcom_ion_qseecom_get_phys(const struct dma_buf *dmabuf,
+			      phys_addr_t *paddr, size_t *size);
+#else
+static inline int qcom_ion_qseecom_get_phys(const struct dma_buf *dmabuf,
+					    phys_addr_t *paddr, size_t *size)
+{
+	return -EINVAL;
+}
+#endif
 
 extern bool mem_accounting;
 
