@@ -173,6 +173,16 @@ config QCOM_RPMH
 	  of hardware components aggregate requests for these resources and
 	  help apply the aggregated state on the resource.
 
+config QCOM_SMCINVOKE
+	bool "Qualcomm SMCInvoke driver"
+	depends on QCOM_SCM && QCOM_QSEECOM_LEGACY && DMABUF_HEAPS_QCOM_ION
+	help
+	  Support for the Qualcomm Mink SMCInvoke transport exposed via
+	  /dev/smcinvoke on legacy QSEE v5 platforms such as SM8150.
+	  This allows userspace clients such as Widevine OEMCrypto and
+	  libminkdescriptor to invoke TrustZone objects and handle
+	  inbound callbacks and QSEECOM listener requests.
+
 config QCOM_SMEM
 	tristate "Qualcomm Shared Memory Manager (SMEM)"
 	depends on HWSPINLOCK
