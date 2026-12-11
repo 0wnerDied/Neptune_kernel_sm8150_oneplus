@@ -204,5 +204,19 @@ int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
 			     u64 *result, u64 *response_type);
 int qcom_scm_qtee_callback_response(phys_addr_t buf, size_t buf_size,
 				    u64 *result, u64 *response_type);
+int qcom_scm_qtee_invoke_smc_legacy(phys_addr_t inbuf, size_t inbuf_size,
+				    phys_addr_t outbuf, size_t outbuf_size,
+				    u64 *result, u64 *resp_type, u64 *data);
+int qcom_scm_qtee_callback_response_legacy(phys_addr_t buf, size_t buf_size,
+					   u64 *result, u64 *resp_type,
+					   u64 *data);
+
+#ifdef CONFIG_QCOM_QSEECOM_LEGACY
+struct qcom_qseecom_listener_ops;
+
+int qcom_scm_qseecom_legacy_process_listener(
+	bool whitelist, const struct qcom_qseecom_listener_ops *listener,
+	u32 *result, u64 *response_type, unsigned int *data, bool *pending);
+#endif
 
 #endif
