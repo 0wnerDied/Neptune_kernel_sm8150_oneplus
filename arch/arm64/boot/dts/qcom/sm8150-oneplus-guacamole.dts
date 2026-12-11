@@ -2259,6 +2259,14 @@
 };
 
 &remoteproc_adsp {
+	interrupts-extended = <&intc GIC_SPI 162 IRQ_TYPE_EDGE_RISING>,
+			      <&adsp_smp2p_in 0 IRQ_TYPE_EDGE_RISING>,
+			      <&adsp_smp2p_in 1 IRQ_TYPE_EDGE_RISING>,
+			      <&adsp_smp2p_in 2 IRQ_TYPE_EDGE_RISING>,
+			      <&adsp_smp2p_in 3 IRQ_TYPE_EDGE_RISING>,
+			      <&adsp_smp2p_in 7 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "wdog", "fatal", "ready", "handover", "stop-ack",
+			  "shutdown-ack";
 	status = "okay";
 
 	glink-edge {
@@ -2292,6 +2300,14 @@
 };
 
 &remoteproc_cdsp {
+	interrupts-extended = <&intc GIC_SPI 578 IRQ_TYPE_EDGE_RISING>,
+			      <&cdsp_smp2p_in 0 IRQ_TYPE_EDGE_RISING>,
+			      <&cdsp_smp2p_in 1 IRQ_TYPE_EDGE_RISING>,
+			      <&cdsp_smp2p_in 2 IRQ_TYPE_EDGE_RISING>,
+			      <&cdsp_smp2p_in 3 IRQ_TYPE_EDGE_RISING>,
+			      <&cdsp_smp2p_in 7 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "wdog", "fatal", "ready", "handover", "stop-ack",
+			  "shutdown-ack";
 	interconnects = <&compute_noc MASTER_NPU 0
 			 &compute_noc SLAVE_CDSP_MEM_NOC 0>;
 	status = "okay";
