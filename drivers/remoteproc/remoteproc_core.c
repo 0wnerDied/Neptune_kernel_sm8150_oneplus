@@ -1806,6 +1806,17 @@ static int rproc_attach_recovery(struct rproc *rproc)
 	return rproc_attach(rproc);
 }
 
+static void rproc_cleanup_stopped(struct rproc *rproc)
+{
+	rproc_resource_cleanup(rproc);
+	rproc_unprepare_device(rproc);
+	rproc_disable_iommu(rproc);
+
+	kfree(rproc->cached_table);
+	rproc->cached_table = NULL;
+	rproc->table_ptr = NULL;
+}
+
 static int rproc_boot_recovery(struct rproc *rproc)
 {
 	const struct firmware *firmware_p;
@@ -1823,14 +1834,19 @@ static int rproc_boot_recovery(struct rproc *rproc)
 	ret = request_firmware(&firmware_p, rproc->firmware, dev);
 	if (ret < 0) {
 		dev_err(dev, "request_firmware failed: %d\n", ret);
-		return ret;
+		goto failed;
 	}
 
 	/* boot the remote processor up again */
 	ret = rproc_start(rproc, firmware_p);
 
 	release_firmware(firmware_p);
+	if (!ret)
+		return 0;
 
+failed:
+	rproc_cleanup_stopped(rproc);
+	rproc->restart_failed = true;
 	return ret;
 }
 
@@ -2003,17 +2019,6 @@ unlock_mutex:
 	return ret;
 }
 EXPORT_SYMBOL(rproc_boot);
-
-static void rproc_cleanup_stopped(struct rproc *rproc)
-{
-	rproc_resource_cleanup(rproc);
-	rproc_unprepare_device(rproc);
-	rproc_disable_iommu(rproc);
-
-	kfree(rproc->cached_table);
-	rproc->cached_table = NULL;
-	rproc->table_ptr = NULL;
-}
 
 /**
  * rproc_restart() - restart a running remote processor cleanly
