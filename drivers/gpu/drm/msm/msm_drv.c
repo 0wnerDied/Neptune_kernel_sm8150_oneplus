@@ -14,6 +14,7 @@
 
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_ioctl.h>
 #include <drm/drm_of.h>
 
@@ -893,9 +894,16 @@ static const struct drm_driver msm_kms_driver = {
 	.name               = "msm-kms",
 };
 
+static int msm_ioctl_rmfb2(struct drm_device *dev, void *data,
+			   struct drm_file *file)
+{
+	return drm_framebuffer_close(dev, file, *(u32 *)data);
+}
+
 static const struct drm_ioctl_desc msm_guacamole_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(MSM_REGISTER_EVENT, msm_ioctl_register_legacy_event, 0),
 	DRM_IOCTL_DEF_DRV(MSM_DEREGISTER_EVENT, msm_ioctl_deregister_legacy_event, 0),
+	DRM_IOCTL_DEF_DRV(MSM_RMFB2, msm_ioctl_rmfb2, 0),
 };
 
 static const struct drm_driver msm_guacamole_kms_driver = {

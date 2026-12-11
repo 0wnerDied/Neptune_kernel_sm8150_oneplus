@@ -562,11 +562,15 @@ struct drm_msm_event_resp {
 
 #define DRM_MSM_REGISTER_EVENT         0x41
 #define DRM_MSM_DEREGISTER_EVENT       0x42
+#define DRM_MSM_RMFB2                  0x43
 
 #define DRM_IOCTL_MSM_REGISTER_EVENT \
 	DRM_IOW(DRM_COMMAND_BASE + DRM_MSM_REGISTER_EVENT, struct drm_msm_event_req)
 #define DRM_IOCTL_MSM_DEREGISTER_EVENT \
 	DRM_IOW(DRM_COMMAND_BASE + DRM_MSM_DEREGISTER_EVENT, struct drm_msm_event_req)
+
+#define DRM_IOCTL_MSM_RMFB2 \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_MSM_RMFB2, __u32)
 
 #define DRM_MSM_GET_PARAM              0x00
 #define DRM_MSM_SET_PARAM              0x01

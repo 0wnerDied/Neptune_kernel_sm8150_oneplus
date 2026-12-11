@@ -483,12 +483,36 @@ int drm_mode_rmfb_ioctl(struct drm_device *dev,
 	return drm_mode_rmfb(dev, *fb_id, file_priv);
 }
 
+/**
+ * drm_framebuffer_close - drop a file's reference to a framebuffer
+ * @dev: DRM device
+ * @file_priv: file that owns the framebuffer
+ * @fb_id: framebuffer ID
+ *
+ * Active planes retain their references until their next update.
+ *
+ * Return: Zero on success, or -ENOENT if the file does not own @fb_id.
+ */
+int drm_framebuffer_close(struct drm_device *dev, struct drm_file *file_priv,
+			  u32 fb_id)
+{
+	struct drm_framebuffer *fb;
+	int ret;
+
+	fb = drm_framebuffer_lookup(dev, file_priv, fb_id);
+	if (!fb)
+		return -ENOENT;
+
+	ret = drm_mode_closefb(fb, file_priv);
+	drm_framebuffer_put(fb);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(drm_framebuffer_close);
+
 int drm_mode_closefb_ioctl(struct drm_device *dev,
 			   void *data, struct drm_file *file_priv)
 {
 	struct drm_mode_closefb *r = data;
-	struct drm_framebuffer *fb;
-	int ret;
 
 	if (!drm_core_check_feature(dev, DRIVER_MODESET))
 		return -EOPNOTSUPP;
@@ -496,13 +520,7 @@ int drm_mode_closefb_ioctl(struct drm_device *dev,
 	if (r->pad)
 		return -EINVAL;
 
-	fb = drm_framebuffer_lookup(dev, file_priv, r->fb_id);
-	if (!fb)
-		return -ENOENT;
-
-	ret = drm_mode_closefb(fb, file_priv);
-	drm_framebuffer_put(fb);
-	return ret;
+	return drm_framebuffer_close(dev, file_priv, r->fb_id);
 }
 
 /**
