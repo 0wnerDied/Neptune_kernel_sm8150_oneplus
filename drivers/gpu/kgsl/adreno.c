@@ -1105,14 +1105,11 @@ static int adreno_of_get_legacy_pwrlevels(struct adreno_device *adreno_dev,
 }
 
 static int adreno_parse_ib_votes(struct kgsl_device *device,
-		struct dev_pm_opp *opp, struct kgsl_pwrlevel *level)
+		struct device_node *child, struct kgsl_pwrlevel *level)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-	struct device_node *child;
 	u32 bus_freq;
 	int ret, i;
-
-	child = dev_pm_opp_get_of_node(opp);
 
 	/* Initialize bus_freq, bus_min, and bus_max using "qcom,bus-freq" if available.
 	 * If not, fall back to "opp-peak-kBps" and map it to ddr_table index.
@@ -1126,7 +1123,6 @@ static int adreno_parse_ib_votes(struct kgsl_device *device,
 		level->bus_max = bus_freq;
 		kgsl_of_property_read_ddrtype(child, "qcom,bus-max", &level->bus_max);
 
-		of_node_put(child);
 		return 0;
 	}
 
@@ -1145,20 +1141,18 @@ static int adreno_parse_ib_votes(struct kgsl_device *device,
 		level->bus_min = i;
 		level->bus_max = i;
 
-		of_node_put(child);
 		return 0;
 	}
 
 	/* Neither "qcom,bus-freq" nor "opp-peak-kBps" was found */
 	dev_err(device->dev, "%pOF: Missing bus frequency properties\n", child);
-	of_node_put(child);
 	return -EINVAL;
 }
 
 static int adreno_parse_opp_node(struct kgsl_device *device,
 		struct dev_pm_opp *opp, struct kgsl_pwrlevel *level)
 {
-	int ret;
+	struct device_node *child __free(device_node) = dev_pm_opp_get_of_node(opp);
 
 	level->opp = opp;
 
@@ -1173,13 +1167,9 @@ static int adreno_parse_opp_node(struct kgsl_device *device,
 	}
 
 	level->cx_level = 0xffffffff;
-	of_property_read_u32(dev_pm_opp_get_of_node(opp), "qcom,opp-acd-level", &level->acd_level);
+	of_property_read_u32(child, "qcom,opp-acd-level", &level->acd_level);
 
-	ret = adreno_parse_ib_votes(device, opp, level);
-	if (ret)
-		return ret;
-
-	return 0;
+	return adreno_parse_ib_votes(device, child, level);
 }
 
 static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev)
@@ -1188,7 +1178,7 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev)
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	struct device *dev = &device->pdev->dev;
 	struct dev_pm_opp *opp;
-	u32 index = 0, count = 0, i;
+	int index = 0, count, i;
 	unsigned long freq = ULONG_MAX;
 	int ret;
 
@@ -1229,7 +1219,7 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev)
 	count = dev_pm_opp_get_opp_count(dev);
 	if (count <= 0) {
 		dev_err(dev, "No OPPs found for device\n");
-		return -ENODEV;
+		return count ?: -ENODEV;
 	}
 
 	for (i = 0; i < count && index < KGSL_MAX_PWRLEVELS; i++) {
@@ -1237,12 +1227,14 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev)
 
 		opp = dev_pm_opp_find_freq_floor(dev, &freq);
 		if (IS_ERR(opp))
-			break;
+			return PTR_ERR(opp);
 
 		level->gpu_freq = (u32)freq;
-		adreno_parse_opp_node(device, opp, level);
-
+		ret = adreno_parse_opp_node(device, opp, level);
 		dev_pm_opp_put(opp);
+		if (ret)
+			return ret;
+
 		freq--;
 		index++;
 	}
@@ -1395,10 +1387,9 @@ static int adreno_of_get_power(struct adreno_device *adreno_dev,
 		struct platform_device *pdev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	struct device_node *node;
+	struct device_node *node __free(device_node) =
+		of_parse_phandle(pdev->dev.of_node, "operating-points-v2", 0);
 	int ret;
-
-	node = of_parse_phandle(pdev->dev.of_node, "operating-points-v2", 0);
 
 	if (node && of_device_is_compatible(node, "operating-points-v2")) {
 		ret = adreno_of_parse_pwrlevels(adreno_dev);
@@ -1815,7 +1806,7 @@ static void validate_pwrlevels(struct kgsl_device *device)
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	int i, count = pwr->ddr_table_count;
 
-	for (i = 0; i < pwr->num_pwrlevels - 1; i++) {
+	for (i = 0; i < pwr->num_pwrlevels; i++) {
 		struct kgsl_pwrlevel *pwrlevel = &pwr->pwrlevels[i];
 
 		if (pwrlevel->bus_freq >= count) {
@@ -2014,7 +2005,7 @@ int adreno_device_probe(struct platform_device *pdev,
 
 	status = adreno_of_get_power(adreno_dev, pdev);
 	if (status)
-		goto err;
+		goto err_bus_close;
 
 	validate_pwrlevels(device);
 
