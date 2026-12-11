@@ -704,22 +704,48 @@ static void ipa_fw_load_work(struct work_struct *work)
 	bool allow_retry = ipa->fw_load_retries < IPA_FW_LOAD_MAX_RETRIES;
 	int ret;
 
+	if (READ_ONCE(ipa->setup_complete)) {
+		WRITE_ONCE(ipa->fw_load_err, 0);
+		return;
+	}
+
 	pm_runtime_get_noresume(dev);
 	ret = ipa_firmware_load(dev, allow_retry);
 	if (ret == -EAGAIN && allow_retry) {
+		WRITE_ONCE(ipa->fw_load_err, -ENOENT);
 		ipa->fw_load_retries++;
 		schedule_delayed_work(&ipa->fw_load_work, HZ);
 		goto out_power_put;
 	}
-	if (ret)
+	if (ret) {
+		WRITE_ONCE(ipa->fw_load_err, ret);
 		goto out_power_put;
+	}
 
 	ret = ipa_setup(ipa);
+	WRITE_ONCE(ipa->fw_load_err, ret);
 	if (ret)
 		dev_err(dev, "error %d setting up IPA after firmware load\n", ret);
 
 out_power_put:
 	pm_runtime_put_autosuspend(dev);
+}
+
+int ipa_fw_load_sync(struct ipa *ipa)
+{
+	int ret;
+
+	if (READ_ONCE(ipa->setup_complete))
+		return 0;
+
+	mod_delayed_work(system_wq, &ipa->fw_load_work, 0);
+	flush_delayed_work(&ipa->fw_load_work);
+
+	if (READ_ONCE(ipa->setup_complete))
+		return 0;
+
+	ret = READ_ONCE(ipa->fw_load_err);
+	return ret < 0 ? ret : -EAGAIN;
 }
 
 static const struct of_device_id ipa_match[] = {
@@ -1000,7 +1026,12 @@ static int ipa_probe(struct platform_device *pdev)
 		if (ret == -EAGAIN) {
 			dev_info(dev,
 				 "deferring IPA firmware load until filesystem is ready\n");
-			schedule_delayed_work(&ipa->fw_load_work, HZ);
+			ret = ipa_ipacm_start(ipa);
+			if (ret)
+				dev_warn(dev, "Unable to publish the IPA control device: %pe\n",
+					 ERR_PTR(ret));
+			if (!READ_ONCE(ipa->setup_complete))
+				schedule_delayed_work(&ipa->fw_load_work, HZ);
 			goto done;
 		}
 		if (ret)
