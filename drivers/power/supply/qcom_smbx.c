@@ -445,10 +445,18 @@
 #define SMB5_USB_CONN_DERATE_MIN_UA			1500000
 #define SMB5_USB_CONN_HOT_MC				60000
 #define SMB5_USB_CONN_RECOVER_MC			45000
+#define SMB5_USB_CONN_TEMP_MIN_C			35
+#define SMB5_USB_CONN_TEMP_MAX_C			60
+#define SMB5_USB_INTERVAL_MIN_C				8
+#define SMB5_USB_INTERVAL_MAX_C				20
+#define SMB5_USB_CONN_INTERVAL_BASE_MC			40000
+#define SMB5_CALL_ON_FCC_UA				1500000
 #define SMB5_USB_THERM_POLL_MS				2000
 #define SMB5_USB_THERM_HOT_POLL_MS			1000
 #define SMB5_SKIN_FASTCHG_THD_DEFAULT			41000
 #define SMB5_SKIN_FASTCHG_LCDOFF_THD_DEFAULT		45000
+#define SMB5_SKIN_NORCHG_THD_DEFAULT			41000
+#define SMB5_SKIN_NORCHG_LCDOFF_THD_DEFAULT		45000
 /* The voltage on the SMB5 USBIN current-sense channel is 0.2 V/A. */
 #define SMB5_USBIN_UV_TO_UA				5
 #define SMB5_MID_VALID_MIN_UV				1000000
@@ -626,6 +634,8 @@ enum smb5_charge_guard_state {
  * @skin_temp_dir:	Procfs directory for skin temperature thresholds
  * @fastchg_thd:	Fast-charge skin temperature threshold
  * @fastchg_lcdoff_thd:	LCD-off fast-charge skin temperature threshold
+ * @norchg_thd:		Normal-charge skin temperature threshold
+ * @norchg_lcdoff_thd:	LCD-off normal-charge skin temperature threshold
  * @cool_down:		Thermal cool-down throttling level
  * @charging_enabled:	Userspace charging enable flag
  * @mmi_charging_enable: MMI factory charging enable flag
@@ -682,6 +692,8 @@ struct smb_chip {
 	struct proc_dir_entry *skin_temp_dir;
 	int fastchg_thd;
 	int fastchg_lcdoff_thd;
+	int norchg_thd;
+	int norchg_lcdoff_thd;
 	int cool_down;
 	int last_fcc_raw;
 	int last_fv_raw;
@@ -719,6 +731,11 @@ static int smb5_write_charge_reg(struct smb_chip *chip, unsigned int addr,
 static DEFINE_MUTEX(smb5_boot_lock);
 static struct smb_chip *smb5_boot_chip;
 static int smb5_boot_complete;
+static int smb5_usb_connector_temp;
+static int smb5_disable_connector_protect;
+static int smb5_usb_interval_temp;
+static int smb5_call_on;
+static int smb5_video_call_on;
 
 static int smb5_set_boot_complete(const char *value, const struct kernel_param *param)
 {
@@ -740,17 +757,120 @@ static int smb5_set_boot_complete(const char *value, const struct kernel_param *
 	return 0;
 }
 
+static int smb5_set_usb_therm_param(const char *value,
+				    const struct kernel_param *param,
+				    int min_val, int max_val)
+{
+	int val, ret;
+
+	if (!of_machine_is_compatible("oneplus,guacamole"))
+		return -EOPNOTSUPP;
+
+	ret = kstrtoint(value, 10, &val);
+	if (ret)
+		return ret;
+	if (val < min_val || val > max_val)
+		return -EINVAL;
+
+	guard(mutex)(&smb5_boot_lock);
+	WRITE_ONCE(*(int *)param->arg, val);
+	if (smb5_boot_chip)
+		smb5_kick_usb_therm_work(smb5_boot_chip);
+	return 0;
+}
+
+static int smb5_set_usb_conn_temp(const char *value,
+				  const struct kernel_param *param)
+{
+	return smb5_set_usb_therm_param(value, param, 0, 125);
+}
+
+static int smb5_set_disable_protect(const char *value,
+				    const struct kernel_param *param)
+{
+	return smb5_set_usb_therm_param(value, param, 0, 1);
+}
+
+static int smb5_set_usb_interval_temp(const char *value,
+				      const struct kernel_param *param)
+{
+	return smb5_set_usb_therm_param(value, param, 0, 50);
+}
+
+static int smb5_set_call_param(const char *value,
+			       const struct kernel_param *param)
+{
+	int val, ret;
+
+	if (!of_machine_is_compatible("oneplus,guacamole"))
+		return -EOPNOTSUPP;
+
+	ret = kstrtoint(value, 10, &val);
+	if (ret)
+		return ret;
+	if (val != 0 && val != 1)
+		return -EINVAL;
+
+	guard(mutex)(&smb5_boot_lock);
+	WRITE_ONCE(*(int *)param->arg, val);
+	if (smb5_boot_chip) {
+		scoped_guard(mutex, &smb5_boot_chip->dash_icl.lock)
+			smb5_update_charge_limits_locked(smb5_boot_chip);
+	}
+	return 0;
+}
+
 static const struct kernel_param_ops smb5_boot_ops = {
 	.set = smb5_set_boot_complete,
 	.get = param_get_int,
 };
 
+static const struct kernel_param_ops smb5_usb_conn_temp_ops = {
+	.set = smb5_set_usb_conn_temp,
+	.get = param_get_int,
+};
+
+static const struct kernel_param_ops smb5_disable_protect_ops = {
+	.set = smb5_set_disable_protect,
+	.get = param_get_int,
+};
+
+static const struct kernel_param_ops smb5_usb_interval_temp_ops = {
+	.set = smb5_set_usb_interval_temp,
+	.get = param_get_int,
+};
+
+static const struct kernel_param_ops smb5_call_ops = {
+	.set = smb5_set_call_param,
+	.get = param_get_int,
+};
+
 #ifdef MODULE
 module_param_cb(sys_boot_complete, &smb5_boot_ops, &smb5_boot_complete, 0644);
+module_param_cb(usb_connector_temp, &smb5_usb_conn_temp_ops,
+		&smb5_usb_connector_temp, 0644);
+module_param_cb(disable_connector_protect, &smb5_disable_protect_ops,
+		&smb5_disable_connector_protect, 0644);
+module_param_cb(usb_interval_temp, &smb5_usb_interval_temp_ops,
+		&smb5_usb_interval_temp, 0644);
+module_param_cb(call_on, &smb5_call_ops, &smb5_call_on, 0644);
+module_param_cb(video_call_on, &smb5_call_ops, &smb5_video_call_on, 0644);
 #else
-/* Ice init writes the parameter under the original built-in module name. */
+/* Ice init writes the parameters under the original built-in module names. */
 __module_param_call("smb5_lib.", sys_boot_complete, &smb5_boot_ops,
 		    &smb5_boot_complete, 0644, -1, 0);
+__module_param_call("qpnp_smb5.", usb_connector_temp, &smb5_usb_conn_temp_ops,
+		    &smb5_usb_connector_temp, 0644, -1, 0);
+__module_param_call("qpnp_smb5.", disable_connector_protect,
+		    &smb5_disable_protect_ops,
+		    &smb5_disable_connector_protect, 0644, -1, 0);
+__module_param_call("qpnp_smb5.", usb_interval_temp,
+		    &smb5_usb_interval_temp_ops,
+		    &smb5_usb_interval_temp, 0644, -1, 0);
+__module_param_call("qpnp_smb5.", call_on, &smb5_call_ops,
+		    &smb5_call_on, 0644, -1, 0);
+__module_param_call("qpnp_smb5.", video_call_on, &smb5_call_ops,
+		    &smb5_video_call_on, 0644, -1, 0);
 #endif
 
 static enum power_supply_property smb_properties[] = {
@@ -1686,6 +1806,9 @@ static unsigned int smb5_effective_fcc_ua_locked(const struct smb_chip *chip,
 	fcc_ua = min(fcc_ua, chip->usb_conn_fcc_ua);
 	if (chip->usb_therm_fault)
 		fcc_ua = min(fcc_ua, (unsigned int)SDP_CURRENT_UA);
+	if (chip->is_guacamole &&
+	    (READ_ONCE(smb5_call_on) || READ_ONCE(smb5_video_call_on)))
+		fcc_ua = min(fcc_ua, (unsigned int)SMB5_CALL_ON_FCC_UA);
 	return smb5_apply_cool_down_fcc(chip, fcc_ua);
 }
 
@@ -3927,9 +4050,10 @@ static void smb5_usb_therm_work(struct work_struct *work)
 					     struct smb_chip, usb_therm_work);
 	unsigned int otg_reg = 0;
 	int present = 0, temp_mc = 0, ret;
-	unsigned long delay;
+	unsigned long delay = msecs_to_jiffies(SMB5_USB_THERM_HOT_POLL_MS);
 	bool otg_active, keep_polling = false;
 	bool changed = false, first_sample = false, cutoff_pending, input_fault;
+	bool protect_disabled = READ_ONCE(smb5_disable_connector_protect) != 0;
 
 	guard(mutex)(&chip->usb_conn_lock);
 	if (smb5_get_usb_present(chip, &present))
@@ -3943,90 +4067,145 @@ static void smb5_usb_therm_work(struct work_struct *work)
 	    !chip->usb_source_pending && chip->usb_conn_fcc_ua == UINT_MAX)
 		return;
 
-	ret = smb5_read_usb_conn_temp_mc(chip, &temp_mc);
 	input_fault = chip->usb_therm_input_fault;
-	if (!ret) {
+	if (protect_disabled) {
 		scoped_guard(mutex, &chip->dash_icl.lock) {
-			unsigned int conn_fcc_ua = chip->usb_conn_fcc_ua;
-
 			first_sample = !chip->usb_conn_sampled;
 			chip->usb_conn_sampled = true;
-			changed = chip->usb_therm_fault;
-			chip->usb_therm_fault = false;
-			if (temp_mc >= SMB5_USB_CONN_HOT_MC) {
-				if (!chip->usb_therm_hot) {
-					dev_warn(chip->dev,
-						 "USB connector overtemp (%d mC), cutting off charging and OTG\n",
-						 temp_mc);
-					chip->usb_therm_hot = true;
-					changed = true;
-				}
-				conn_fcc_ua = 0;
-				smb5_sync_input_suspend_locked(chip);
-				smb5_sync_charge_enable_locked(chip);
-			} else if (chip->usb_therm_hot &&
-				   temp_mc < SMB5_USB_CONN_RECOVER_MC) {
+			if (chip->usb_therm_hot || chip->usb_vbus_disconnected) {
 				ret = smb5_set_usb_vbus_cutoff_locked(chip, false);
 				if (ret) {
 					dev_warn_ratelimited(chip->dev,
 							     "USB VBUS restore failed: %d\n", ret);
 				} else {
-					dev_info(chip->dev,
-						 "USB connector cooled (%d mC), restoring charging path\n",
-						 temp_mc);
 					chip->usb_therm_hot = false;
-					conn_fcc_ua = UINT_MAX;
 					changed = true;
 					smb5_sync_charge_enable_locked(chip);
 				}
-			} else if (!chip->usb_therm_hot) {
-				if (temp_mc >= SMB5_USB_CONN_DERATE_START_MC) {
-					unsigned int range = SMB5_USB_CONN_DERATE_END_MC -
-							     SMB5_USB_CONN_DERATE_START_MC;
-					unsigned int span = temp_mc - SMB5_USB_CONN_DERATE_START_MC;
-					unsigned int min_ua = SMB5_USB_CONN_DERATE_MIN_UA;
-					unsigned int max_ua = chip->max_fcc_ua;
-					unsigned int drop_ua = max(max_ua, min_ua) - min_ua;
-
-					drop_ua = div_u64((u64)drop_ua * min(span, range), range);
-					conn_fcc_ua = rounddown(max_ua - drop_ua,
-								(unsigned int)SMB5_FCC_STEP_UA);
-				} else if (temp_mc < SMB5_USB_CONN_DERATE_START_MC -
-						     SMB5_USB_CONN_DERATE_HYST_MC) {
-					conn_fcc_ua = UINT_MAX;
-				}
 			}
-
-			if (conn_fcc_ua != chip->usb_conn_fcc_ua ||
-			    changed || chip->usb_therm_input_fault) {
-				chip->usb_conn_fcc_ua = conn_fcc_ua;
-				if (!chip->usb_therm_hot) {
-					smb5_usb_therm_sync_limits_locked(chip);
-					smb5_sync_input_suspend_locked(chip);
-				}
+			if (chip->usb_therm_fault) {
+				chip->usb_therm_fault = false;
+				changed = true;
 			}
-			keep_polling = present || otg_active ||
-				       chip->usb_therm_hot ||
-				       chip->usb_conn_fcc_ua != UINT_MAX;
-			if (chip->usb_therm_hot ||
-			    temp_mc >= SMB5_USB_CONN_DERATE_START_MC)
-				delay = msecs_to_jiffies(SMB5_USB_THERM_HOT_POLL_MS);
-			else if (chip->usb_conn_fcc_ua != UINT_MAX)
-				delay = msecs_to_jiffies(SMB5_USB_THERM_POLL_MS);
-			else
-				delay = round_jiffies_relative(10 * HZ);
+			if (chip->usb_conn_fcc_ua != UINT_MAX) {
+				chip->usb_conn_fcc_ua = UINT_MAX;
+				changed = true;
+			}
+			if ((changed || chip->usb_therm_input_fault) &&
+			    !chip->usb_therm_hot) {
+				smb5_usb_therm_sync_limits_locked(chip);
+				smb5_sync_input_suspend_locked(chip);
+			}
+			keep_polling = chip->usb_therm_hot;
 		}
 	} else {
-		scoped_guard(mutex, &chip->dash_icl.lock) {
-			changed = !chip->usb_therm_fault;
-			chip->usb_therm_fault = true;
-			if (chip->usb_therm_hot)
-				smb5_sync_input_suspend_locked(chip);
-			else
-				smb5_usb_therm_sync_limits_locked(chip);
+		ret = smb5_read_usb_conn_temp_mc(chip, &temp_mc);
+		if (!ret) {
+			int conn_temp_c = READ_ONCE(smb5_usb_connector_temp);
+			int interval_temp_c = READ_ONCE(smb5_usb_interval_temp);
+			int derate_start_mc = SMB5_USB_CONN_DERATE_START_MC;
+
+			if (conn_temp_c >= SMB5_USB_CONN_TEMP_MIN_C &&
+			    conn_temp_c <= SMB5_USB_CONN_TEMP_MAX_C)
+				derate_start_mc = min(conn_temp_c * 1000,
+						      SMB5_USB_CONN_DERATE_END_MC - 1000);
+
+			scoped_guard(mutex, &chip->dash_icl.lock) {
+				unsigned int conn_fcc_ua = chip->usb_conn_fcc_ua;
+				bool interval_hot = false;
+
+				if (interval_temp_c >= SMB5_USB_INTERVAL_MIN_C &&
+				    interval_temp_c <= SMB5_USB_INTERVAL_MAX_C &&
+				    chip->therm.sampled &&
+				    temp_mc >= SMB5_USB_CONN_INTERVAL_BASE_MC &&
+				    temp_mc - chip->therm.temp_decic * 100 >=
+				    interval_temp_c * 1000)
+					interval_hot = true;
+
+				first_sample = !chip->usb_conn_sampled;
+				chip->usb_conn_sampled = true;
+				changed = chip->usb_therm_fault;
+				chip->usb_therm_fault = false;
+				if (temp_mc >= SMB5_USB_CONN_HOT_MC) {
+					if (!chip->usb_therm_hot) {
+						dev_warn(chip->dev,
+							 "USB connector overtemp (%d mC), cutting off charging and OTG\n",
+							 temp_mc);
+						chip->usb_therm_hot = true;
+						changed = true;
+					}
+					conn_fcc_ua = 0;
+					smb5_sync_input_suspend_locked(chip);
+					smb5_sync_charge_enable_locked(chip);
+				} else if (chip->usb_therm_hot &&
+					   temp_mc < SMB5_USB_CONN_RECOVER_MC) {
+					ret = smb5_set_usb_vbus_cutoff_locked(chip, false);
+					if (ret) {
+						dev_warn_ratelimited(chip->dev,
+								     "USB VBUS restore failed: %d\n",
+								     ret);
+					} else {
+						dev_info(chip->dev,
+							 "USB connector cooled (%d mC), restoring charging path\n",
+							 temp_mc);
+						chip->usb_therm_hot = false;
+						conn_fcc_ua = UINT_MAX;
+						changed = true;
+						smb5_sync_charge_enable_locked(chip);
+					}
+				} else if (!chip->usb_therm_hot) {
+					if (temp_mc >= derate_start_mc) {
+						unsigned int range = SMB5_USB_CONN_DERATE_END_MC -
+								     derate_start_mc;
+						unsigned int span = temp_mc - derate_start_mc;
+						unsigned int min_ua = SMB5_USB_CONN_DERATE_MIN_UA;
+						unsigned int max_ua = chip->max_fcc_ua;
+						unsigned int drop_ua = max(max_ua, min_ua) - min_ua;
+
+						drop_ua = div_u64((u64)drop_ua *
+								  min(span, range), range);
+						conn_fcc_ua = rounddown(max_ua - drop_ua,
+									(unsigned int)
+									SMB5_FCC_STEP_UA);
+					} else if (interval_hot) {
+						conn_fcc_ua = SMB5_USB_CONN_DERATE_MIN_UA;
+					} else if (temp_mc < derate_start_mc -
+							     SMB5_USB_CONN_DERATE_HYST_MC) {
+						conn_fcc_ua = UINT_MAX;
+					}
+				}
+
+				if (conn_fcc_ua != chip->usb_conn_fcc_ua ||
+				    changed || chip->usb_therm_input_fault) {
+					chip->usb_conn_fcc_ua = conn_fcc_ua;
+					if (!chip->usb_therm_hot) {
+						smb5_usb_therm_sync_limits_locked(chip);
+						smb5_sync_input_suspend_locked(chip);
+					}
+				}
+				keep_polling = present || otg_active ||
+					       chip->usb_therm_hot ||
+					       chip->usb_conn_fcc_ua != UINT_MAX;
+				if (chip->usb_therm_hot ||
+				    temp_mc >= derate_start_mc || interval_hot)
+					delay = msecs_to_jiffies(SMB5_USB_THERM_HOT_POLL_MS);
+				else if (chip->usb_conn_fcc_ua != UINT_MAX)
+					delay = msecs_to_jiffies(SMB5_USB_THERM_POLL_MS);
+				else
+					delay = round_jiffies_relative(10 * HZ);
+			}
+		} else {
+			scoped_guard(mutex, &chip->dash_icl.lock) {
+				changed = !chip->usb_therm_fault;
+				chip->usb_therm_fault = true;
+				if (chip->usb_therm_hot)
+					smb5_sync_input_suspend_locked(chip);
+				else
+					smb5_usb_therm_sync_limits_locked(chip);
+			}
+			keep_polling = true;
+			delay = msecs_to_jiffies(SMB5_USB_THERM_HOT_POLL_MS);
 		}
-		keep_polling = true;
-		delay = msecs_to_jiffies(SMB5_USB_THERM_HOT_POLL_MS);
 	}
 
 	changed |= input_fault != chip->usb_therm_input_fault;
@@ -4365,6 +4544,19 @@ static int smb5_get_bms_property(struct power_supply *psy,
 	return power_supply_get_property(chip->fuel_gauge, prop, val);
 }
 
+static ssize_t battery_type_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "BLP699\n");
+}
+static DEVICE_ATTR_RO(battery_type);
+
+static struct attribute *smb5_guacamole_bms_attrs[] = {
+	&dev_attr_battery_type.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(smb5_guacamole_bms);
+
 static const struct power_supply_desc smb5_bms_desc = {
 	.name = "bms",
 	.type = POWER_SUPPLY_TYPE_UNKNOWN,
@@ -4426,7 +4618,11 @@ static int smb5_register_skin_temp_proc(struct smb_chip *chip)
 	if (!proc_create_data("fastchg_thd", 0644, dir,
 			      &smb5_skin_thd_proc_ops, &chip->fastchg_thd) ||
 	    !proc_create_data("fastchg_lcdoff_thd", 0644, dir,
-			      &smb5_skin_thd_proc_ops, &chip->fastchg_lcdoff_thd)) {
+			      &smb5_skin_thd_proc_ops, &chip->fastchg_lcdoff_thd) ||
+	    !proc_create_data("norchg_thd", 0644, dir,
+			      &smb5_skin_thd_proc_ops, &chip->norchg_thd) ||
+	    !proc_create_data("norchg_lcdoff_thd", 0644, dir,
+			      &smb5_skin_thd_proc_ops, &chip->norchg_lcdoff_thd)) {
 		proc_remove(dir);
 		chip->skin_temp_dir = NULL;
 		return -ENOMEM;
@@ -4500,7 +4696,10 @@ static int smb5_register_battery_supply(struct smb_chip *chip)
 		return PTR_ERR(chip->batt_psy);
 
 	if (chip->is_guacamole) {
-		struct power_supply_config bms_config = { .drv_data = chip };
+		struct power_supply_config bms_config = {
+			.drv_data = chip,
+			.attr_grp = smb5_guacamole_bms_groups,
+		};
 
 		chip->bms_psy = devm_power_supply_register(chip->dev,
 							   &smb5_bms_desc,
@@ -4697,6 +4896,8 @@ static int smb_probe(struct platform_device *pdev)
 	chip->therm.vbat_uv = 3900000;
 	chip->fastchg_thd = SMB5_SKIN_FASTCHG_THD_DEFAULT;
 	chip->fastchg_lcdoff_thd = SMB5_SKIN_FASTCHG_LCDOFF_THD_DEFAULT;
+	chip->norchg_thd = SMB5_SKIN_NORCHG_THD_DEFAULT;
+	chip->norchg_lcdoff_thd = SMB5_SKIN_NORCHG_LCDOFF_THD_DEFAULT;
 
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chip->regmap)
