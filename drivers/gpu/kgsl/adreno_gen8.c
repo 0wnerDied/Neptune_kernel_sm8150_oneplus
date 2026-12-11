@@ -124,8 +124,6 @@
 	 BIT(CP_SW_LRZRTREFCNTOVF) |		\
 	 BIT(CP_SW_LRZRTCLRRESMISS))
 
-extern u32 adreno_slice_mask_override;
-
 /* IFPC & Preemption static powerup restore list */
 static const u32 gen8_pwrup_reglist[] = {
 	GEN8_UCHE_MODE_CNTL,
