@@ -505,6 +505,38 @@ static void dpu_kms_complete_commit(struct msm_kms *kms, unsigned crtc_mask)
 	DPU_ATRACE_END("kms_complete_commit");
 }
 
+static int dpu_kms_wait_for_encoder(struct drm_crtc *crtc,
+				    struct drm_encoder *encoder)
+{
+	struct drm_pending_vblank_event *event;
+	struct dma_fence *release = NULL;
+	int ret;
+
+	if (crtc->legacy_output_fence_property &&
+	    dpu_encoder_get_intf_mode(encoder) == INTF_MODE_CMD) {
+		scoped_guard(spinlock_irq, &crtc->dev->event_lock) {
+			event = to_dpu_crtc(crtc)->event;
+			if (event && event->legacy_output_fence)
+				release = dma_fence_get(event->base.fence);
+		}
+	}
+
+	if (!release)
+		return dpu_encoder_wait_for_commit_done(encoder);
+
+	/* The command engine can still read the buffer after CTL_START. */
+	ret = dpu_encoder_wait_for_tx_complete(encoder);
+	if (ret) {
+		guard(spinlock_irq)(&crtc->dev->event_lock);
+		event = to_dpu_crtc(crtc)->event;
+		if (event && event->base.fence == release)
+			dma_fence_set_error(release, ret);
+	}
+	dma_fence_put(release);
+
+	return ret;
+}
+
 static void dpu_kms_wait_for_commit_done(struct msm_kms *kms,
 		struct drm_crtc *crtc)
 {
@@ -538,7 +570,7 @@ static void dpu_kms_wait_for_commit_done(struct msm_kms *kms,
 		 * mode panels. This may be a no-op for command mode panels.
 		 */
 		trace_dpu_kms_wait_for_commit_done(DRMID(crtc));
-		ret = dpu_encoder_wait_for_commit_done(encoder);
+		ret = dpu_kms_wait_for_encoder(crtc, encoder);
 		if (ret && ret != -EWOULDBLOCK) {
 			DPU_ERROR("wait for commit done returned %d\n", ret);
 			break;

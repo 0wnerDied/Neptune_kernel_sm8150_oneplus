@@ -1630,6 +1630,7 @@ static int prepare_signaling(struct drm_device *dev,
 			}
 
 			crtc_state->event->base.fence = fence;
+			crtc_state->event->legacy_output_fence = !!legacy_ptr;
 		}
 
 		c++;
