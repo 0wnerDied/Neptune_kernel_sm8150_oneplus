@@ -152,7 +152,8 @@ struct dpu_crtc_frame_event {
  * @event_worker  : Event worker queue
  * @event_lock    : Spinlock around event handling code
  * @phandle: Pointer to power handler
- * @cur_perf      : current performance committed to clock/bandwidth driver
+ * @cur_perf      : current clock request and upper bound of applied bandwidth votes
+ * @bus_vote_failed: retry all paths after a partial bandwidth update
  * @crc_source    : CRC source
  */
 struct dpu_crtc {
@@ -183,6 +184,7 @@ struct dpu_crtc {
 	spinlock_t event_lock;
 
 	struct dpu_core_perf_params cur_perf;
+	bool bus_vote_failed;
 
 	struct dpu_crtc_smmu_state_data smmu_state;
 	struct msm_dpu_dc_dimming applied_dc_pcc;
