@@ -543,16 +543,17 @@ static int q6voice_add_optional_routes(struct snd_soc_component *component)
 {
 	static const struct {
 		const char *name;
+		int dai_id;
 		const struct snd_soc_dapm_widget *mixer;
 		const char *tx_control[Q6VOICE_MODES];
 	} optional[] = {
-		{ "SLIMBUS_7_RX", &q6voice_bluetooth_playback, {} },
-		{ "SLIMBUS_7_TX", NULL, { "SLIM_7_TX_MMode1", "SLIM_7_TX_MMode2" } },
-		{ "USB_RX", &q6voice_usb_playback, {} },
-		{ "USB_TX", NULL, { "USB_AUDIO_TX_MMode1", "USB_AUDIO_TX_MMode2" } },
-		{ "DISPLAY_PORT_RX", &q6voice_dp_playback, {} },
-		{ "AFE_PCM_RX", &q6voice_afe_playback, {} },
-		{ "AFE_PCM_TX", NULL, { "AFE_PCM_TX_MMode1", "AFE_PCM_TX_MMode2" } },
+		{ "SLIMBUS_7_RX", SLIMBUS_7_RX, &q6voice_bluetooth_playback, {} },
+		{ "SLIMBUS_7_TX", SLIMBUS_7_TX, NULL, { "SLIM_7_TX_MMode1", "SLIM_7_TX_MMode2" } },
+		{ "USB_RX", USB_RX, &q6voice_usb_playback, {} },
+		{ "USB_TX", USB_TX, NULL, { "USB_AUDIO_TX_MMode1", "USB_AUDIO_TX_MMode2" } },
+		{ "DISPLAY_PORT_RX", DISPLAY_PORT_RX, &q6voice_dp_playback, {} },
+		{ "AFE_PCM_RX", AFE_PCM_RX, &q6voice_afe_playback, {} },
+		{ "AFE_PCM_TX", AFE_PCM_TX, NULL, { "AFE_PCM_TX_MMode1", "AFE_PCM_TX_MMode2" } },
 	};
 	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
 	struct snd_soc_pcm_runtime *be;
@@ -568,7 +569,8 @@ static int q6voice_add_optional_routes(struct snd_soc_component *component)
 			int stream = mixer ? SNDRV_PCM_STREAM_PLAYBACK : SNDRV_PCM_STREAM_CAPTURE;
 			struct snd_soc_dapm_widget *widget = snd_soc_dai_get_widget(cpu, stream);
 
-			if (strcmp(be->dai_link->name, optional[i].name) || !widget)
+			if ((strcmp(be->dai_link->name, optional[i].name) &&
+			     cpu->id != optional[i].dai_id) || !widget)
 				continue;
 			if (mixer) {
 				const struct snd_soc_dapm_route routes[] = {
