@@ -4443,7 +4443,7 @@ static struct scsi_driver sd_template = {
 	.shutdown = sd_shutdown,
 	.gendrv = {
 		.name		= "sd",
-		.probe_type	= PROBE_PREFER_ASYNCHRONOUS,
+		.probe_type	= PROBE_FORCE_SYNCHRONOUS,
 		.pm		= &sd_pm_ops,
 	},
 	.rescan			= sd_rescan,
