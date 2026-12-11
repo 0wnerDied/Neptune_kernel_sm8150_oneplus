@@ -466,7 +466,7 @@ static const struct of_device_id qcom_cpufreq_hw_match[] = {
 	{ .compatible = "qcom,cpufreq-hw", .data = &qcom_soc_data },
 	{ .compatible = "qcom,cpufreq-epss", .data = &epss_soc_data },
 	{ .compatible = "qcom,shikra-epss", .data = &shikra_epss_soc_data },
-	{}
+	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, qcom_cpufreq_hw_match);
 
