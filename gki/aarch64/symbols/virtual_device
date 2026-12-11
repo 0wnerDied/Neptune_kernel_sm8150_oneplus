@@ -1300,8 +1300,10 @@
   __cpuhp_state_remove_instance
   cpus_read_lock
   cpus_read_unlock
+  disable_work
   dql_completed
   dql_reset
+  enable_work
   eth_commit_mac_addr_change
   eth_prepare_mac_addr_change
   ethtool_sprintf
