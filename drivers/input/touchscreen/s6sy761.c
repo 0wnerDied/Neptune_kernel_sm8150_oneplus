@@ -986,12 +986,12 @@ static int s6sy761_apply_edge_limit(struct s6sy761_data *sdata)
 static int s6sy761_wait_boot_complete(struct s6sy761_data *sdata)
 {
 	u8 *buf = sdata->first_event;
-	int ret = -ENODEV;
-	int retry;
+	ktime_t timeout;
+	int ret;
 
 	msleep(70);
-
-	for (retry = 0; retry < 15; retry++) {
+	timeout = ktime_add_ms(ktime_get(), 2000);
+	for (;;) {
 		ret = s6sy761_read_block(sdata, S6SY761_READ_ONE_EVENT,
 					 buf, S6SY761_EVENT_SIZE);
 		if (!ret) {
@@ -1005,7 +1005,9 @@ static int s6sy761_wait_boot_complete(struct s6sy761_data *sdata)
 			     buf[1] == 0x10))
 				return 0;
 		}
-		usleep_range(5000, 6000);
+		if (!ktime_before(ktime_get(), timeout))
+			break;
+		msleep(20);
 	}
 
 	return ret < 0 ? ret : -ENODEV;
