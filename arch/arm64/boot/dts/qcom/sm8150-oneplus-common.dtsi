@@ -234,12 +234,18 @@
 			regulator-min-microvolt = <1200000>;
 			regulator-max-microvolt = <1200000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vreg_l10a_2p5: ldo10 {
 			regulator-min-microvolt = <2504000>;
 			regulator-max-microvolt = <2960000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vreg_l11a_0p8: ldo11 {
@@ -393,6 +399,9 @@
 			regulator-min-microvolt = <2704000>;
 			regulator-max-microvolt = <2960000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vreg_l10c_3p3: ldo10 {
@@ -415,7 +424,10 @@
 		vdd-s1-supply = <&vph_pwr>;
 		vdd-s2-supply = <&vreg_bob>;
 
+		vdd-l1-supply = <&vreg_s8c_1p3>;
 		vdd-l2-supply = <&vreg_s8c_1p3>;
+		vdd-l3-supply = <&vreg_s8c_1p3>;
+		vdd-l4-supply = <&vreg_s8c_1p3>;
 		vdd-l5-l6-supply = <&vreg_bob>;
 
 		vreg_l2f_1p2: ldo2 {
@@ -436,6 +448,19 @@
 			regulator-max-microvolt = <2856000>;
 		};
 	};
+};
+
+&gcc {
+	protected-clocks = <GCC_QSPI_CNOC_PERIPH_AHB_CLK>,
+			   <GCC_QSPI_CORE_CLK>,
+			   <GCC_QSPI_CORE_CLK_SRC>,
+			   <GCC_PRNG_AHB_CLK>,
+			   <GCC_QUPV3_WRAP0_S2_CLK>,
+			   <GCC_QUPV3_WRAP0_S2_CLK_SRC>,
+			   <GCC_QUPV3_WRAP0_S6_CLK>,
+			   <GCC_QUPV3_WRAP0_S6_CLK_SRC>,
+			   <GCC_QUPV3_WRAP1_S4_CLK>,
+			   <GCC_QUPV3_WRAP1_S4_CLK_SRC>;
 };
 
 &lmh_cluster0 {

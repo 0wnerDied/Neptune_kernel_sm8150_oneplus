@@ -77,6 +77,7 @@
 		oneplus,uart = <&uart13>;
 		sw-ctrl-gpios = <&tlmm 50 GPIO_ACTIVE_HIGH>;
 		vdd-core-supply = <&vreg_l7a_1p8>;
+		vdd-io-supply = <&vreg_l1a_0p75>;
 		vdd-ldo-supply = <&vreg_l11c_3p3>;
 		vdd-pa-supply = <&vreg_l2c_1p3>;
 		status = "disabled";
@@ -111,6 +112,21 @@
 			linux,can-disable;
 			wakeup-source;
 		};
+	};
+
+	goodix_fp: goodix_fp {
+		compatible = "goodix,gf9508";
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <118 IRQ_TYPE_EDGE_RISING>;
+		enable-gpios = <&tlmm 101 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 131 GPIO_ACTIVE_LOW>;
+
+		pinctrl-0 = <&fingerprint_irq_state>;
+		pinctrl-names = "default";
+
+		wakeup-source;
+		status = "okay";
 	};
 
 	s5k3m5_vana: regulator-s5k3m5-vana {
@@ -170,6 +186,8 @@
 			pinctrl-1 = <&popup_sleep>, <&popup_boost>, <&popup_mode0>,
 				    <&popup_control>, <&popup_step_pwm>,
 				    <&popup_free_fall>;
+
+			wakeup-source;
 		};
 	};
 
@@ -554,6 +572,9 @@
 			regulator-min-microvolt = <880000>;
 			regulator-max-microvolt = <912000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 		};
 	};
 
@@ -569,6 +590,10 @@
 		vreg_l3f_1p056: ldo3 {
 			regulator-min-microvolt = <1000000>;
 			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vreg_l4f_1p056: ldo4 {
@@ -860,6 +885,9 @@
 };
 
 &cci1_i2c1 {
+	clock-frequency = <400000>;
+	qcom,fast-plus-addresses = <0x0c>;
+
 	imx481_eeprom: eeprom@50 {
 		compatible = "catalyst,24c64", "atmel,24c64";
 		reg = <0x50>;
@@ -1556,19 +1584,10 @@
 };
 
 &soc {
-	goodix_fp: goodix_fp {
-		compatible = "goodix,gf9508";
-
-		interrupt-parent = <&tlmm>;
-		interrupts = <118 IRQ_TYPE_EDGE_RISING>;
-		enable-gpios = <&tlmm 101 GPIO_ACTIVE_HIGH>;
-		reset-gpios = <&tlmm 131 GPIO_ACTIVE_LOW>;
-
-		pinctrl-0 = <&fingerprint_irq_state>;
-		pinctrl-names = "default";
-
-		wakeup-source;
-		status = "okay";
+	smcinvoke@87900000 {
+		compatible = "qcom,smcinvoke";
+		reg = <0 0x87900000 0 0x3e00000>;
+		reg-names = "secapp-region";
 	};
 };
 
@@ -2019,6 +2038,7 @@
 	qcom,bus-table-ddr = <0 795000 1195000 1799000 2183000 2719000
 			      3067000 4063000 5407000 6215000 7211000 8363000>;
 	qcom,gpu-quirk-secvid-set-once;
+	qcom,tzone-names = "gpuss-0-usr", "gpuss-1-usr";
 
 	status = "okay";
 };
@@ -2272,7 +2292,8 @@
 	glink-edge {
 		fastrpc {
 			memory-region = <&adsp_rpc_remote_heap_mem>;
-			qcom,vmids = <QCOM_SCM_VMID_HLOS QCOM_SCM_VMID_ADSP_Q6>;
+			qcom,vmids = <QCOM_SCM_VMID_HLOS QCOM_SCM_VMID_MSS_MSA
+				      QCOM_SCM_VMID_SSC_Q6 QCOM_SCM_VMID_ADSP_Q6>;
 		};
 
 		apr {

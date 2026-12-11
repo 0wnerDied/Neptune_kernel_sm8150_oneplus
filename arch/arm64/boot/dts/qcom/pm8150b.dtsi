@@ -10,7 +10,7 @@
 
 / {
 	thermal-zones {
-		pm8150b-thermal {
+		pm8150b_tz {
 			polling-delay-passive = <100>;
 
 			thermal-sensors = <&pm8150b_temp>;
@@ -163,8 +163,6 @@
 	pmic@3 {
 		compatible = "qcom,pm8150b", "qcom,spmi-pmic";
 		reg = <0x3 SPMI_USID>;
-		#address-cells = <1>;
-		#size-cells = <0>;
 
 		pm8150b_lpg: pwm {
 			compatible = "qcom,pm8150b-lpg";
