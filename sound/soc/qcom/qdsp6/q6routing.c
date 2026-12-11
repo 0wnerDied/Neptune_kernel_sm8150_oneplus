@@ -1025,7 +1025,14 @@ static const struct snd_kcontrol_new lpi_mi2s_rx_6_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(LPI_MI2S_RX_6) };
 
 static const struct snd_kcontrol_new mmul1_mixer_controls[] = {
-	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA1) };
+	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA1)
+#if IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE)
+	SOC_SINGLE_EXT("VOC_REC_UL", VOICE_RECORD_TX, MSM_FRONTEND_DAI_MULTIMEDIA1,
+		       1, 0, msm_routing_get_audio_mixer, msm_routing_put_audio_mixer),
+	SOC_SINGLE_EXT("VOC_REC_DL", VOICE_RECORD_RX, MSM_FRONTEND_DAI_MULTIMEDIA1,
+		       1, 0, msm_routing_get_audio_mixer, msm_routing_put_audio_mixer),
+#endif
+};
 
 static const struct snd_kcontrol_new mmul2_mixer_controls[] = {
 	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA2) };
@@ -1046,7 +1053,14 @@ static const struct snd_kcontrol_new mmul7_mixer_controls[] = {
 	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA7) };
 
 static const struct snd_kcontrol_new mmul8_mixer_controls[] = {
-	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA8) };
+	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA8)
+#if IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE)
+	SOC_SINGLE_EXT("VOC_REC_UL", VOICE_RECORD_TX, MSM_FRONTEND_DAI_MULTIMEDIA8,
+		       1, 0, msm_routing_get_audio_mixer, msm_routing_put_audio_mixer),
+	SOC_SINGLE_EXT("VOC_REC_DL", VOICE_RECORD_RX, MSM_FRONTEND_DAI_MULTIMEDIA8,
+		       1, 0, msm_routing_get_audio_mixer, msm_routing_put_audio_mixer),
+#endif
+};
 
 static const struct snd_kcontrol_new mmul9_mixer_controls[] = {
 	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA9)
@@ -1065,7 +1079,14 @@ static const struct snd_kcontrol_new mmul16_mixer_controls[] = {
 	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA16) };
 
 static const struct snd_kcontrol_new mmul17_mixer_controls[] = {
-	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA17) };
+	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA17)
+#if IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE)
+	SOC_SINGLE_EXT("VOC_REC_UL", VOICE_RECORD_TX, MSM_FRONTEND_DAI_MULTIMEDIA17,
+		       1, 0, msm_routing_get_audio_mixer, msm_routing_put_audio_mixer),
+	SOC_SINGLE_EXT("VOC_REC_DL", VOICE_RECORD_RX, MSM_FRONTEND_DAI_MULTIMEDIA17,
+		       1, 0, msm_routing_get_audio_mixer, msm_routing_put_audio_mixer),
+#endif
+};
 
 static const struct snd_soc_dapm_widget msm_qdsp6_widgets[] = {
 	SND_SOC_DAPM_AIF_IN("AFE_PCM_RX", NULL, 0, SND_SOC_NOPM, 0, 0),
@@ -1412,6 +1433,10 @@ static const struct snd_soc_dapm_route intercon[] = {
 	Q6ROUTING_RX_DAPM_ROUTE("LPI_MI2S_RX_5 Audio Mixer", "LPI_MI2S_RX_5"),
 	Q6ROUTING_RX_DAPM_ROUTE("LPI_MI2S_RX_6 Audio Mixer", "LPI_MI2S_RX_6"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia1 Mixer"),
+#if IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE)
+	{"MultiMedia1 Mixer", "VOC_REC_UL", "INCALL_RECORD_TX"},
+	{"MultiMedia1 Mixer", "VOC_REC_DL", "INCALL_RECORD_RX"},
+#endif
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia2 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia3 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia4 Mixer"),
@@ -1419,6 +1444,10 @@ static const struct snd_soc_dapm_route intercon[] = {
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia6 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia7 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia8 Mixer"),
+#if IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE)
+	{"MultiMedia8 Mixer", "VOC_REC_UL", "INCALL_RECORD_TX"},
+	{"MultiMedia8 Mixer", "VOC_REC_DL", "INCALL_RECORD_RX"},
+#endif
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia9 Mixer"),
 #if IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE)
 	{"MultiMedia9 Mixer", "VOC_REC_UL", "INCALL_RECORD_TX"},
@@ -1427,6 +1456,10 @@ static const struct snd_soc_dapm_route intercon[] = {
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia10 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia16 Mixer"),
 	Q6ROUTING_TX_DAPM_ROUTE("MultiMedia17 Mixer"),
+#if IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE)
+	{"MultiMedia17 Mixer", "VOC_REC_UL", "INCALL_RECORD_TX"},
+	{"MultiMedia17 Mixer", "VOC_REC_DL", "INCALL_RECORD_RX"},
+#endif
 
 	{"MM_UL1", NULL, "MultiMedia1 Mixer"},
 	{"MM_UL2", NULL, "MultiMedia2 Mixer"},
