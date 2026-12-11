@@ -61,6 +61,7 @@ struct qcom_cpufreq_data {
 	struct clk_hw cpu_clk;
 
 	bool per_core_dcvs;
+	unsigned int pending_bw_freq;
 };
 
 static struct {
@@ -69,7 +70,6 @@ static struct {
 } qcom_cpufreq;
 
 static unsigned long cpu_hw_rate, xo_rate;
-static bool icc_scaling_enabled;
 
 static int qcom_cpufreq_set_bw(struct cpufreq_policy *policy,
 			       unsigned long freq_khz)
@@ -94,13 +94,13 @@ static int qcom_cpufreq_set_bw(struct cpufreq_policy *policy,
 
 static int qcom_cpufreq_update_opp(struct device *cpu_dev,
 				   unsigned long freq_khz,
-				   unsigned long volt)
+				   unsigned long volt, bool dynamic)
 {
 	unsigned long freq_hz = freq_khz * 1000;
 	int ret;
 
 	/* Skip voltage update if the opp table is not available */
-	if (!icc_scaling_enabled)
+	if (dynamic)
 		return dev_pm_opp_add(cpu_dev, freq_hz, volt);
 
 	ret = dev_pm_opp_adjust_voltage(cpu_dev, freq_hz, volt, volt, volt);
@@ -112,23 +112,56 @@ static int qcom_cpufreq_update_opp(struct device *cpu_dev,
 	return dev_pm_opp_enable(cpu_dev, freq_hz);
 }
 
+static void qcom_cpufreq_write_index(struct cpufreq_policy *policy,
+				     unsigned int index)
+{
+	struct qcom_cpufreq_data *data = policy->driver_data;
+	void __iomem *reg = data->base + qcom_cpufreq.soc_data->reg_perf_state;
+	unsigned int i;
+
+	writel_relaxed(index, reg);
+
+	if (data->per_core_dcvs)
+		for (i = 1; i < cpumask_weight(policy->related_cpus); i++)
+			writel_relaxed(index, reg + i * 4);
+}
+
 static int qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 					unsigned int index)
 {
 	struct qcom_cpufreq_data *data = policy->driver_data;
-	const struct qcom_cpufreq_soc_data *soc_data = qcom_cpufreq.soc_data;
-	unsigned long freq = policy->freq_table[index].frequency;
-	unsigned int i;
+	void __iomem *reg = data->base + qcom_cpufreq.soc_data->reg_perf_state;
+	unsigned int freq = policy->freq_table[index].frequency;
+	int ret;
 
-	writel_relaxed(index, data->base + soc_data->reg_perf_state);
+	if (policy->fast_switch_possible) {
+		qcom_cpufreq_write_index(policy, index);
+		return 0;
+	}
 
-	if (data->per_core_dcvs)
-		for (i = 1; i < cpumask_weight(policy->related_cpus); i++)
-			writel_relaxed(index, data->base + soc_data->reg_perf_state + i * 4);
+	if (index < readl_relaxed(reg)) {
+		qcom_cpufreq_write_index(policy, index);
+		/* Flush the lower request before dropping its supplies. */
+		readl(reg);
+		ret = qcom_cpufreq_set_bw(policy, freq);
+		data->pending_bw_freq = ret ? freq : 0;
+		return 0;
+	}
 
-	if (icc_scaling_enabled)
-		qcom_cpufreq_set_bw(policy, freq);
+	/* Complete a partial downvote before reusing the cached higher OPP. */
+	if (data->pending_bw_freq) {
+		ret = qcom_cpufreq_set_bw(policy, data->pending_bw_freq);
+		if (ret)
+			return ret;
 
+		data->pending_bw_freq = 0;
+	}
+
+	ret = qcom_cpufreq_set_bw(policy, freq);
+	if (ret)
+		return ret;
+
+	qcom_cpufreq_write_index(policy, index);
 	return 0;
 }
 
@@ -186,17 +219,9 @@ static unsigned int qcom_cpufreq_hw_get(unsigned int cpu)
 static unsigned int qcom_cpufreq_hw_fast_switch(struct cpufreq_policy *policy,
 						unsigned int target_freq)
 {
-	struct qcom_cpufreq_data *data = policy->driver_data;
-	const struct qcom_cpufreq_soc_data *soc_data = qcom_cpufreq.soc_data;
-	unsigned int index;
-	unsigned int i;
+	unsigned int index = policy->cached_resolved_idx;
 
-	index = policy->cached_resolved_idx;
-	writel_relaxed(index, data->base + soc_data->reg_perf_state);
-
-	if (data->per_core_dcvs)
-		for (i = 1; i < cpumask_weight(policy->related_cpus); i++)
-			writel_relaxed(index, data->base + soc_data->reg_perf_state + i * 4);
+	qcom_cpufreq_write_index(policy, index);
 
 	return policy->freq_table[index].frequency;
 }
@@ -220,7 +245,7 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 	ret = dev_pm_opp_of_add_table(cpu_dev);
 	if (!ret) {
 		/* Disable all opps and cross-validate against LUT later */
-		icc_scaling_enabled = true;
+		policy->fast_switch_possible = false;
 		for (rate = 0; ; rate++) {
 			opp = dev_pm_opp_find_freq_ceil(cpu_dev, &rate);
 			if (IS_ERR(opp))
@@ -235,7 +260,6 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 		return ret;
 	} else {
 		policy->fast_switch_possible = true;
-		icc_scaling_enabled = false;
 	}
 
 	for (i = 0; i < soc_data->lut_max_entries; i++) {
@@ -255,7 +279,8 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 			freq = cpu_hw_rate / 1000;
 
 		if (freq != prev_freq && core_count != LUT_TURBO_IND) {
-			if (!qcom_cpufreq_update_opp(cpu_dev, freq, volt)) {
+			if (!qcom_cpufreq_update_opp(cpu_dev, freq, volt,
+						     policy->fast_switch_possible)) {
 				table[i].frequency = freq;
 				dev_dbg(cpu_dev, "index=%d freq=%d, core_count %d\n", i,
 				freq, core_count);
@@ -280,7 +305,8 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 			 * as the boost frequency
 			 */
 			if (prev->frequency == CPUFREQ_ENTRY_INVALID) {
-				if (!qcom_cpufreq_update_opp(cpu_dev, prev_freq, volt)) {
+				if (!qcom_cpufreq_update_opp(cpu_dev, prev_freq, volt,
+							policy->fast_switch_possible)) {
 					prev->frequency = prev_freq;
 					prev->flags = CPUFREQ_BOOST_FREQ;
 				} else {
@@ -570,6 +596,7 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 
 	qcom_get_related_cpus(index, policy->cpus);
 
+	data->pending_bw_freq = 0;
 	policy->driver_data = data;
 	policy->dvfs_possible_from_any_cpu = true;
 	data->policy = policy;
