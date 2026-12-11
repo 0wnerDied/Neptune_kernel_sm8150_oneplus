@@ -2319,8 +2319,13 @@ static int a6xx_gmu_first_boot(struct adreno_device *adreno_dev)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
-	bool has_boot_bw = false;
+	struct icc_path *boot_path;
 	int level, ret;
+
+	/* HFI installs the runtime vote before the boot vote is released. */
+	boot_path = of_icc_get(&device->pdev->dev, NULL);
+	if (IS_ERR(boot_path))
+		return PTR_ERR(boot_path);
 
 	kgsl_pwrctrl_request_state(device, KGSL_STATE_AWARE);
 
@@ -2328,7 +2333,7 @@ static int a6xx_gmu_first_boot(struct adreno_device *adreno_dev)
 
 	ret = kgsl_pwrctrl_enable_cx_gdsc(device);
 	if (ret)
-		return ret;
+		goto put_boot_path;
 
 	ret = a6xx_gmu_enable_clks(device);
 	if (ret)
@@ -2348,11 +2353,10 @@ static int a6xx_gmu_first_boot(struct adreno_device *adreno_dev)
 
 	/* Vote for minimal DDR BW for GMU to init */
 	level = pwr->pwrlevels[pwr->default_pwrlevel].bus_min;
-	ret = icc_set_bw(pwr->icc_path, 0, kBps_to_icc(pwr->ddr_table[level]));
+	ret = icc_set_bw(boot_path, 0, kBps_to_icc(pwr->ddr_table[level]));
 	if (ret)
 		goto clks_gdsc_off;
 
-	has_boot_bw = true;
 	a6xx_gmu_irq_enable(adreno_dev);
 
 	/* Clear any GPU faults that might have been left over */
@@ -2399,7 +2403,7 @@ static int a6xx_gmu_first_boot(struct adreno_device *adreno_dev)
 	if (ret)
 		goto err;
 
-	icc_set_bw(pwr->icc_path, 0, 0);
+	icc_put(boot_path);
 
 	device->gmu_fault = false;
 
@@ -2412,7 +2416,7 @@ err:
 
 	if (device->gmu_fault) {
 		a6xx_gmu_suspend(adreno_dev, false);
-		goto release_bw;
+		goto put_boot_path;
 	}
 
 clks_gdsc_off:
@@ -2423,10 +2427,8 @@ gdsc_off:
 
 	gmu_core_rdpm_cx_freq_update(device, 0);
 
-release_bw:
-	if (has_boot_bw)
-		icc_set_bw(pwr->icc_path, 0, 0);
-
+put_boot_path:
+	icc_put(boot_path);
 	return ret;
 }
 
@@ -2567,7 +2569,9 @@ static int a6xx_gmu_bus_set(struct adreno_device *adreno_dev, int buslevel,
 	}
 
 	if (ab != pwr->cur_ab) {
-		icc_set_bw(pwr->icc_path, MBps_to_icc(ab), 0);
+		ret = icc_set_bw(pwr->icc_path, MBps_to_icc(ab), 0);
+		if (ret)
+			return ret;
 		pwr->cur_ab = ab;
 	}
 
