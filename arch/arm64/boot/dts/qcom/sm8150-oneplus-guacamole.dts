@@ -1178,6 +1178,7 @@
 };
 
 &pon {
+	qcom,disable-key-s2-reset;
 	qcom,s3-src = "kpdpwr-and-resin";
 };
 

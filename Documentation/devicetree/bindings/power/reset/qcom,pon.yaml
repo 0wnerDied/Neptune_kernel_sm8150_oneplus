@@ -32,6 +32,11 @@ properties:
     type: boolean
     description: Mark the Gen2 PON that owns the system PS_HOLD signal.
 
+  qcom,disable-key-s2-reset:
+    type: boolean
+    description:
+      Disable stage 2 reset for KPDPWR, RESIN and their combined input.
+
   qcom,s3-src:
     description: Select the key inputs that trigger a stage 3 reset.
     enum: [kpdpwr, resin, kpdpwr-and-resin, kpdpwr-or-resin]
@@ -82,6 +87,7 @@ allOf:
           - qcom,system-reset
     then:
       properties:
+        qcom,disable-key-s2-reset: false
         qcom,s3-src: false
 
   - if:

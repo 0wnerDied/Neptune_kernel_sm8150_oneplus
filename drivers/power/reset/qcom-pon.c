@@ -14,6 +14,9 @@
 #include <linux/regmap.h>
 #include <linux/string.h>
 
+#define PON_KPDPWR_S2_CTL2		0x43
+#define PON_RESIN_S2_CTL2		0x47
+#define PON_KPDPWR_RESIN_S2_CTL2	0x4b
 #define PON_PS_HOLD_RST_CTL		0x5a
 #define PON_PS_HOLD_RST_CTL2		0x5b
 #define PON_S3_SRC			0x74
@@ -41,6 +44,22 @@ struct qcom_pon {
 	struct mutex ps_hold_lock;
 	long reason_shift;
 };
+
+static void qcom_pon_disable_key_s2_reset(struct qcom_pon *pon)
+{
+	static const u8 regs[] = {
+		PON_KPDPWR_S2_CTL2, PON_RESIN_S2_CTL2, PON_KPDPWR_RESIN_S2_CTL2,
+	};
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = regmap_clear_bits(pon->regmap, pon->baseaddr + regs[i],
+					PON_RESET_EN);
+		if (ret)
+			dev_err(pon->dev, "failed to disable key reset at %#x: %d\n",
+				regs[i], ret);
+	}
+}
 
 static void qcom_pon_configure_s3_source(struct qcom_pon *pon)
 {
@@ -167,6 +186,9 @@ static int qcom_pon_probe(struct platform_device *pdev)
 	if (of_device_is_compatible(pdev->dev.of_node, "qcom,pm8998-pon") &&
 	    of_property_read_bool(pdev->dev.of_node, "qcom,system-reset")) {
 		qcom_pon_configure_s3_source(pon);
+		if (of_property_read_bool(pdev->dev.of_node, "qcom,disable-key-s2-reset"))
+			qcom_pon_disable_key_s2_reset(pon);
+
 		mutex_init(&pon->ps_hold_lock);
 		guard(mutex)(&pon->ps_hold_lock);
 
