@@ -51,4 +51,18 @@ static inline int qcom_qseecom_app_send(struct qseecom_client *client,
 	return qcom_scm_qseecom_app_send(client->app_id, req, req_size, rsp, rsp_size);
 }
 
+#ifdef CONFIG_QCOM_QSEECOM_LEGACY
+int qcom_qseecom_process_listener_from_smcinvoke(u32 *result,
+						 u64 *response_type,
+						 unsigned int *data);
+#else
+static inline int
+qcom_qseecom_process_listener_from_smcinvoke(u32 *result,
+					     u64 *response_type,
+					     unsigned int *data)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
 #endif /* __QCOM_QSEECOM_H */

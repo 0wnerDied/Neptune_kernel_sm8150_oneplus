@@ -101,6 +101,7 @@ enum qcom_scm_qseecom_result {
 	QSEECOM_RESULT_SUCCESS			= 0,
 	QSEECOM_RESULT_INCOMPLETE		= 1,
 	QSEECOM_RESULT_BLOCKED_ON_LISTENER	= 2,
+	QSEECOM_RESULT_INBOUND_REQ_NEEDED	= 3,
 	QSEECOM_RESULT_FAILURE			= 0xFFFFFFFF,
 };
 
@@ -2319,10 +2320,10 @@ static int qcom_scm_find_dload_address(struct device *dev, u64 *addr)
 	return 0;
 }
 
-#ifdef CONFIG_QCOM_QSEECOM
-
-/* Lock for QSEECOM SCM call executions */
+/* Lock for QSEECOM and legacy Mink SMC call executions */
 static DEFINE_MUTEX(qcom_scm_qseecom_call_lock);
+
+#ifdef CONFIG_QCOM_QSEECOM
 
 static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 				   struct qcom_scm_qseecom_resp *res)
@@ -2461,6 +2462,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
 	if (!name_buf)
 		return -ENOMEM;
 
+	memset(name_buf, 0, name_buf_size);
 	memcpy(name_buf, app_name, app_name_len);
 
 	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
@@ -2823,6 +2825,69 @@ int qcom_scm_qseecom_legacy_send(u32 app_id, phys_addr_t req, u32 req_len,
 						pending, &res);
 }
 
+int qcom_scm_qseecom_legacy_process_listener(
+		bool whitelist,
+		const struct qcom_qseecom_listener_ops *listener,
+		u32 *result, u64 *response_type, unsigned int *data,
+		bool *pending)
+{
+	struct qcom_scm_qseecom_resp res;
+	int callback_error = 0;
+	int rounds;
+	int ret = 0;
+
+	if (!listener || !result || !response_type || !data || !pending)
+		return -EINVAL;
+
+	res.result = *result;
+	res.resp_type = *response_type;
+	res.data = *data;
+
+	guard(mutex)(&qcom_scm_qseecom_call_lock);
+	*pending = false;
+	if (whitelist) {
+		ret = qcom_scm_qseecom_alloc_whitelists();
+		if (ret)
+			return ret;
+	}
+
+	for (rounds = 0; !ret; rounds++) {
+		if (res.result != QSEECOM_RESULT_INCOMPLETE &&
+		    res.result != QSEECOM_RESULT_BLOCKED_ON_LISTENER) {
+			*pending = false;
+			dma_rmb();
+			*result = (u32)res.result;
+			*response_type = res.resp_type;
+			*data = (unsigned int)res.data;
+			if (res.result == QSEECOM_RESULT_INBOUND_REQ_NEEDED)
+				return 0;
+			if (res.result == QSEECOM_RESULT_SUCCESS)
+				return callback_error;
+			return -EIO;
+		}
+		*pending = true;
+		if (res.data > U32_MAX) {
+			ret = -EPROTO;
+			break;
+		}
+		if (rounds == QSEECOM_MAX_CONTINUATIONS) {
+			ret = -ELOOP;
+			break;
+		}
+		if (res.result == QSEECOM_RESULT_BLOCKED_ON_LISTENER && rounds)
+			msleep(20);
+
+		ret = qcom_scm_qseecom_legacy_resume((u32)res.resp_type,
+						     whitelist, listener,
+						     &callback_error, &res);
+	}
+
+	*result = (u32)res.result;
+	*response_type = res.resp_type;
+	*data = (unsigned int)res.data;
+	return ret;
+}
+
 #endif /* CONFIG_QCOM_QSEECOM_LEGACY */
 
 /*
@@ -3016,6 +3081,109 @@ int qcom_scm_qtee_callback_response(phys_addr_t buf, size_t buf_size,
 	return 0;
 }
 EXPORT_SYMBOL(qcom_scm_qtee_callback_response);
+
+/**
+ * qcom_scm_qtee_invoke_smc_legacy() - Invoke a QTEE object via legacy SMC.
+ * @inbuf: physical address of inbound message buffer.
+ * @inbuf_size: size of inbound message buffer.
+ * @outbuf: physical address of outbound callback buffer.
+ * @outbuf_size: size of outbound callback buffer.
+ * @result: first SMC result register (status / inbound / listener code).
+ * @resp_type: second SMC result register (Mink result or session/resp type).
+ * @data: third SMC result register (listener ID when incomplete/blocked).
+ *
+ * Uses the legacy QSEE v5 SMCINVOKE call (0x32000600) serialized with QSEECOM
+ * calls and returns all three SMC result registers.
+ *
+ * Return: Zero on success, negative errno on SCM failure.
+ */
+int qcom_scm_qtee_invoke_smc_legacy(phys_addr_t inbuf, size_t inbuf_size,
+				    phys_addr_t outbuf, size_t outbuf_size,
+				    u64 *result, u64 *resp_type, u64 *data)
+{
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_SMCINVOKE,
+		.cmd = QCOM_SCM_SMCINVOKE_INVOKE_LEGACY,
+		.owner = ARM_SMCCC_OWNER_TRUSTED_OS,
+		.args[0] = inbuf,
+		.args[1] = inbuf_size,
+		.args[2] = outbuf,
+		.args[3] = outbuf_size,
+		.arginfo = QCOM_SCM_ARGS(4, QCOM_SCM_RW, QCOM_SCM_VAL,
+					 QCOM_SCM_RW, QCOM_SCM_VAL),
+	};
+	struct qcom_scm_res res = {};
+	int ret;
+
+	if (!qcom_scm_is_available())
+		return -ENODEV;
+
+	guard(mutex)(&qcom_scm_qseecom_call_lock);
+	dma_wmb();
+	ret = qcom_scm_call(__scm->dev, &desc, &res);
+	dma_rmb();
+	if (ret)
+		return ret;
+
+	if (result)
+		*result = res.result[0];
+	if (resp_type)
+		*resp_type = res.result[1];
+	if (data)
+		*data = res.result[2];
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qtee_invoke_smc_legacy);
+
+/**
+ * qcom_scm_qtee_callback_response_legacy() - Submit a legacy callback response.
+ * @buf: physical address of outbound callback buffer.
+ * @buf_size: size of outbound callback buffer.
+ * @result: first SMC result register (status / inbound / listener code).
+ * @resp_type: second SMC result register (Mink result or session/resp type).
+ * @data: third SMC result register (listener ID when incomplete/blocked).
+ *
+ * Uses the legacy QSEE v5 SMCINVOKE callback response call (0x32000601)
+ * serialized with QSEECOM calls and returns all three SMC result registers.
+ *
+ * Return: Zero on success, negative errno on SCM failure.
+ */
+int qcom_scm_qtee_callback_response_legacy(phys_addr_t buf, size_t buf_size,
+					   u64 *result, u64 *resp_type,
+					   u64 *data)
+{
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_SMCINVOKE,
+		.cmd = QCOM_SCM_SMCINVOKE_CB_RSP,
+		.owner = ARM_SMCCC_OWNER_TRUSTED_OS,
+		.args[0] = buf,
+		.args[1] = buf_size,
+		.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_RW, QCOM_SCM_VAL),
+	};
+	struct qcom_scm_res res = {};
+	int ret;
+
+	if (!qcom_scm_is_available())
+		return -ENODEV;
+
+	guard(mutex)(&qcom_scm_qseecom_call_lock);
+	dma_wmb();
+	ret = qcom_scm_call(__scm->dev, &desc, &res);
+	dma_rmb();
+	if (ret)
+		return ret;
+
+	if (result)
+		*result = res.result[0];
+	if (resp_type)
+		*resp_type = res.result[1];
+	if (data)
+		*data = res.result[2];
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qtee_callback_response_legacy);
 
 static void qcom_scm_gunyah_wdt_free(void *data)
 {
