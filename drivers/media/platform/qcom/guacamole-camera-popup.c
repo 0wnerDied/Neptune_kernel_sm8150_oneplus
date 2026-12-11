@@ -15,6 +15,7 @@
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/pm_wakeup.h>
 #include <linux/pwm.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -32,6 +33,7 @@
 #define GUACAMOLE_POPUP_WAKE_US		1000
 #define GUACAMOLE_POPUP_STEP_MIN_NS	1900
 #define GUACAMOLE_POPUP_PUSH_POLL_MS	100
+#define GUACAMOLE_POPUP_WAKE_MS		1000
 
 enum guacamole_popup_calibration_field {
 	POPUP_DOWN_LIMIT,
@@ -89,6 +91,7 @@ struct guacamole_popup {
 	bool moving;
 	bool blocked;
 	bool recover;
+	bool wake_armed;
 };
 
 static int guacamole_popup_idle(struct guacamole_popup *motor)
@@ -226,6 +229,12 @@ unlock:
 static irqreturn_t guacamole_popup_free_fall_irq(int irq, void *data)
 {
 	struct guacamole_popup *motor = data;
+
+	if (READ_ONCE(motor->wake_armed)) {
+		pm_wakeup_event(motor->dev, GUACAMOLE_POPUP_WAKE_MS);
+		atomic_inc(&motor->free_fall_edges);
+		return IRQ_HANDLED;
+	}
 
 	if (!READ_ONCE(motor->blocked) && atomic_inc_return(&motor->free_fall_edges) == 1)
 		queue_delayed_work(system_highpri_wq, &motor->free_fall_work, msecs_to_jiffies(1));
@@ -1039,6 +1048,10 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to initialize wakeup\n");
+
 	platform_set_drvdata(pdev, motor);
 
 	scoped_guard(mutex, &guacamole_popup_active_lock) {
@@ -1089,12 +1102,48 @@ static void guacamole_popup_shutdown(struct platform_device *pdev)
 
 static int guacamole_popup_suspend(struct device *dev)
 {
-	return guacamole_popup_quiesce(dev_get_drvdata(dev), true);
+	struct guacamole_popup *motor = dev_get_drvdata(dev);
+	int ret;
+
+	ret = guacamole_popup_quiesce(motor, true);
+	if (ret)
+		return ret;
+
+	if (device_may_wakeup(dev)) {
+		WRITE_ONCE(motor->wake_armed, true);
+		ret = enable_irq_wake(motor->free_fall_irq);
+		if (ret) {
+			WRITE_ONCE(motor->wake_armed, false);
+			synchronize_irq(motor->free_fall_irq);
+			atomic_set(&motor->free_fall_edges, 0);
+			guacamole_popup_unblock(motor);
+			return ret;
+		}
+	}
+
+	return 0;
 }
 
 static int guacamole_popup_resume(struct device *dev)
 {
-	guacamole_popup_unblock(dev_get_drvdata(dev));
+	struct guacamole_popup *motor = dev_get_drvdata(dev);
+	bool wake_pending = false;
+
+	if (READ_ONCE(motor->wake_armed)) {
+		int ret;
+
+		ret = disable_irq_wake(motor->free_fall_irq);
+		if (ret)
+			dev_err(dev, "failed to disable free-fall IRQ wake: %d\n", ret);
+		WRITE_ONCE(motor->wake_armed, false);
+		synchronize_irq(motor->free_fall_irq);
+		wake_pending = atomic_read(&motor->free_fall_edges) > 0;
+	}
+
+	guacamole_popup_unblock(motor);
+	if (wake_pending)
+		queue_delayed_work(system_highpri_wq, &motor->free_fall_work,
+				   msecs_to_jiffies(1));
 	return 0;
 }
 
