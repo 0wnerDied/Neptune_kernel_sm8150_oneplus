@@ -8,6 +8,32 @@
 #include <net/cnss_nl.h>
 #include <net/genetlink.h>
 
+#define CNSS_GENL_FAMILY_NAME		"cnss-genl"
+#define CNSS_GENL_MCAST_GROUP_NAME	"cnss-genl-grp"
+#define CNSS_GENL_VERSION		1
+#define CNSS_GENL_DATA_LEN_MAX		(15 * 1024)
+#define CNSS_GENL_STR_LEN_MAX		16
+
+enum cnss_genl_attr {
+	CNSS_GENL_ATTR_MSG_UNSPEC,
+	CNSS_GENL_ATTR_MSG_TYPE,
+	CNSS_GENL_ATTR_MSG_FILE_NAME,
+	CNSS_GENL_ATTR_MSG_TOTAL_SIZE,
+	CNSS_GENL_ATTR_MSG_SEG_ID,
+	CNSS_GENL_ATTR_MSG_END,
+	CNSS_GENL_ATTR_MSG_DATA_LEN,
+	CNSS_GENL_ATTR_MSG_DATA,
+	__CNSS_GENL_ATTR_MAX,
+};
+
+#define CNSS_GENL_ATTR_MAX (__CNSS_GENL_ATTR_MAX - 1)
+
+enum cnss_genl_cmd {
+	CNSS_GENL_CMD_UNSPEC,
+	CNSS_GENL_CMD_MSG,
+	__CNSS_GENL_CMD_MAX,
+};
+
 struct cld80211_handler {
 	cld80211_cb cb;
 	void *ctx;
@@ -144,9 +170,54 @@ struct genl_family *cld80211_get_genl_family(void)
 }
 EXPORT_SYMBOL(cld80211_get_genl_family);
 
+static const struct genl_multicast_group cnss_genl_groups[] = {
+	{ .name = CNSS_GENL_MCAST_GROUP_NAME },
+};
+
+static const struct nla_policy cnss_genl_policy[CNSS_GENL_ATTR_MAX + 1] = {
+	[CNSS_GENL_ATTR_MSG_TYPE] = { .type = NLA_U8 },
+	[CNSS_GENL_ATTR_MSG_FILE_NAME] = {
+		.type = NLA_NUL_STRING,
+		.len = CNSS_GENL_STR_LEN_MAX,
+	},
+	[CNSS_GENL_ATTR_MSG_TOTAL_SIZE] = { .type = NLA_U32 },
+	[CNSS_GENL_ATTR_MSG_SEG_ID] = { .type = NLA_U32 },
+	[CNSS_GENL_ATTR_MSG_END] = { .type = NLA_U8 },
+	[CNSS_GENL_ATTR_MSG_DATA_LEN] = { .type = NLA_U32 },
+	[CNSS_GENL_ATTR_MSG_DATA] = {
+		.type = NLA_BINARY,
+		.len = CNSS_GENL_DATA_LEN_MAX,
+	},
+};
+
+static int cnss_genl_process_msg(struct sk_buff *skb, struct genl_info *info)
+{
+	return 0;
+}
+
+static const struct genl_small_ops cnss_genl_ops[] = {
+	{
+		.cmd = CNSS_GENL_CMD_MSG,
+		.doit = cnss_genl_process_msg,
+	},
+};
+
+static struct genl_family cnss_genl_family __ro_after_init = {
+	.name = CNSS_GENL_FAMILY_NAME,
+	.version = CNSS_GENL_VERSION,
+	.maxattr = CNSS_GENL_ATTR_MAX,
+	.policy = cnss_genl_policy,
+	.netnsok = true,
+	.module = THIS_MODULE,
+	.small_ops = cnss_genl_ops,
+	.n_small_ops = ARRAY_SIZE(cnss_genl_ops),
+	.mcgrps = cnss_genl_groups,
+	.n_mcgrps = ARRAY_SIZE(cnss_genl_groups),
+};
+
 static int __init cld80211_init(void)
 {
-	int i;
+	int err, i;
 
 	for (i = 0; i < ARRAY_SIZE(cld80211_ops); i++) {
 		cld80211_ops[i].cmd = i + 1;
@@ -154,7 +225,17 @@ static int __init cld80211_init(void)
 		cld80211_ops[i].doit = cld80211_doit;
 	}
 
-	return genl_register_family(&cld80211_family);
+	err = genl_register_family(&cld80211_family);
+	if (err)
+		return err;
+
+	err = genl_register_family(&cnss_genl_family);
+	if (err) {
+		genl_unregister_family(&cld80211_family);
+		return err;
+	}
+
+	return 0;
 }
 module_init(cld80211_init);
 
@@ -162,6 +243,7 @@ static void __exit cld80211_exit(void)
 {
 	int i;
 
+	genl_unregister_family(&cnss_genl_family);
 	genl_unregister_family(&cld80211_family);
 	for (i = 1; i <= ARRAY_SIZE(handlers); i++)
 		cld80211_replace_handler(i, NULL);
