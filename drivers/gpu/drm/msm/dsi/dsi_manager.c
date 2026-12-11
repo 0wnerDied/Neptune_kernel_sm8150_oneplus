@@ -549,13 +549,14 @@ static void dsi_mgr_update_panel_topology(struct drm_connector *connector,
 					  void *data)
 {
 	static const char format[] = "mode_name=%s\n%s"
-				     "topology=sde_dualpipe_dscmerge\n";
+				     "topology=sde_dualpipe_dscmerge\n"
+				     "mdp_transfer_time_us=8000\n";
 	struct dsi_panel_topology *topology = data;
 	struct drm_device *dev = connector->dev;
 	struct list_head *modes = &connector->modes;
 	const struct drm_display_mode *mode;
 	char link_rate[sizeof("bit_clk_rate=18446744073709551615\n")] = {};
-	char stack_info[256];
+	char stack_info[320];
 	size_t size, len = 0;
 	char *info = NULL;
 	int ret = 0;

@@ -65,7 +65,9 @@ static const uint32_t qcom_compressed_supported_formats[] = {
 	DRM_FORMAT_ARGB8888,
 	DRM_FORMAT_XBGR8888,
 	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_ABGR2101010,
 	DRM_FORMAT_ARGB2101010,
+	DRM_FORMAT_XBGR2101010,
 	DRM_FORMAT_XRGB2101010,
 	DRM_FORMAT_BGR565,
 
@@ -89,6 +91,8 @@ struct dpu_plane {
 	bool is_error;
 	bool is_rt_pipe;
 	const struct dpu_mdss_cfg *catalog;
+	struct drm_property *legacy_scaler_v2;
+	struct drm_property *legacy_csc_v1;
 };
 
 static const uint64_t supported_format_modifiers[] = {
@@ -1839,6 +1843,34 @@ enum dpu_legacy_blend_op {
 
 #define DPU_LEGACY_ALPHA_SCALE (DRM_BLEND_ALPHA_OPAQUE / U8_MAX)
 
+static struct drm_property *dpu_plane_find_property(struct drm_device *dev,
+						    const char *name)
+{
+	struct drm_property *prop;
+
+	list_for_each_entry(prop, &dev->mode_config.property_list, head) {
+		if (!strcmp(prop->name, name))
+			return prop;
+	}
+
+	return NULL;
+}
+
+static bool dpu_plane_is_vig(struct drm_plane *plane, struct dpu_kms *kms)
+{
+	struct dpu_plane *pdpu = to_dpu_plane(plane);
+
+	if (pdpu->pipe != SSPP_NONE) {
+		struct dpu_hw_sspp *pipe_hw = dpu_rm_get_sspp(&kms->rm, pdpu->pipe);
+
+		return pipe_hw && pipe_hw->cap &&
+		       pipe_hw->cap->type == SSPP_TYPE_VIG;
+	}
+
+	return plane->index < kms->catalog->sspp_count &&
+	       kms->catalog->sspp[plane->index].type == SSPP_TYPE_VIG;
+}
+
 int dpu_plane_create_legacy_properties(struct dpu_kms *kms)
 {
 	static const struct drm_prop_enum_list blend_ops[] = {
@@ -1848,6 +1880,8 @@ int dpu_plane_create_legacy_properties(struct dpu_kms *kms)
 		{ DPU_LEGACY_BLEND_COVERAGE, "coverage" },
 	};
 	struct drm_device *dev = kms->dev;
+	struct drm_property *scaler_v2;
+	struct drm_property *csc_v1;
 
 	kms->legacy_alpha = drm_property_create_range(dev, 0, "alpha", 0, U8_MAX);
 	kms->legacy_blend_op =
@@ -1856,7 +1890,10 @@ int dpu_plane_create_legacy_properties(struct dpu_kms *kms)
 	kms->legacy_input_fence =
 		drm_property_create_range(dev, DRM_MODE_PROP_ATOMIC,
 					  "input_fence", 0, INR_OPEN_MAX);
-	if (!kms->legacy_alpha || !kms->legacy_blend_op || !kms->legacy_input_fence)
+	scaler_v2 = drm_property_create_range(dev, 0, "scaler_v2", 0, U64_MAX);
+	csc_v1 = drm_property_create_range(dev, 0, "csc_v1", 0, U64_MAX);
+	if (!kms->legacy_alpha || !kms->legacy_blend_op ||
+	    !kms->legacy_input_fence || !scaler_v2 || !csc_v1)
 		return -ENOMEM;
 
 	return 0;
@@ -1872,6 +1909,7 @@ static int dpu_plane_atomic_set_property(struct drm_plane *plane,
 		[DPU_LEGACY_BLEND_PREMULTIPLIED] = DRM_MODE_BLEND_PREMULTI,
 		[DPU_LEGACY_BLEND_COVERAGE] = DRM_MODE_BLEND_COVERAGE,
 	};
+	struct dpu_plane *pdpu = to_dpu_plane(plane);
 	struct dpu_kms *kms = _dpu_plane_get_kms(plane);
 	struct dpu_plane_state *pstate = to_dpu_plane_state(state);
 
@@ -1887,10 +1925,13 @@ static int dpu_plane_atomic_set_property(struct drm_plane *plane,
 		state->alpha = val * DPU_LEGACY_ALPHA_SCALE;
 	else if (property == kms->legacy_blend_op)
 		state->pixel_blend_mode = blend_mode[val];
-	else if (property == kms->fb_translation_mode && val <= 1)
-		pstate->protected_scanout = val;
+	else if (property == kms->fb_translation_mode && val <= 3)
+		pstate->protected_scanout = (val & 1) != 0;
 	else if (property == kms->plane_cust && val <= DPU_PLANE_CUSTOM_AOD)
 		pstate->custom_role = val;
+	else if ((pdpu->legacy_scaler_v2 && property == pdpu->legacy_scaler_v2) ||
+		 (pdpu->legacy_csc_v1 && property == pdpu->legacy_csc_v1))
+		return 0;
 	else
 		return -EINVAL;
 
@@ -1906,6 +1947,7 @@ static int dpu_plane_atomic_get_property(struct drm_plane *plane,
 		[DRM_MODE_BLEND_PREMULTI] = DPU_LEGACY_BLEND_PREMULTIPLIED,
 		[DRM_MODE_BLEND_COVERAGE] = DPU_LEGACY_BLEND_COVERAGE,
 	};
+	const struct dpu_plane *pdpu = to_dpu_plane(plane);
 	struct dpu_kms *kms = _dpu_plane_get_kms(plane);
 	const struct dpu_plane_state *pstate = to_dpu_plane_state(state);
 
@@ -1916,9 +1958,12 @@ static int dpu_plane_atomic_get_property(struct drm_plane *plane,
 	else if (property == kms->legacy_input_fence)
 		*val = 0;
 	else if (property == kms->fb_translation_mode)
-		*val = pstate->protected_scanout;
+		*val = pstate->protected_scanout ? 1 : 0;
 	else if (property == kms->plane_cust)
 		*val = pstate->custom_role;
+	else if ((pdpu->legacy_scaler_v2 && property == pdpu->legacy_scaler_v2) ||
+		 (pdpu->legacy_csc_v1 && property == pdpu->legacy_csc_v1))
+		*val = 0;
 	else
 		return -EINVAL;
 
@@ -1955,6 +2000,7 @@ static int dpu_plane_attach_legacy_caps(struct drm_plane *plane, struct dpu_kms 
 {
 	struct drm_property_blob *blob;
 	char *data __free(kfree) = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	bool is_vig = dpu_plane_is_vig(plane, kms);
 	bool first = true;
 	struct seq_buf info;
 	unsigned int i, j;
@@ -1983,8 +2029,19 @@ static int dpu_plane_attach_legacy_caps(struct drm_plane *plane, struct dpu_kms 
 			first = false;
 		}
 	}
-	seq_buf_printf(&info, "\nmax_linewidth=%u\n",
-		       kms->catalog->caps->max_linewidth);
+	seq_buf_printf(&info,
+		       "\nmax_linewidth=%u\n"
+		       "max_upscale=%u\n"
+		       "max_downscale=%u\n"
+		       "max_horizontal_deci=%u\n"
+		       "max_vertical_deci=%u\n"
+		       "max_per_pipe_bw=4500000000\n"
+		       "max_per_pipe_bw_high=4500000000\n",
+		       kms->catalog->caps->max_linewidth,
+		       is_vig ? MAX_UPSCALE_RATIO : 1,
+		       is_vig ? MAX_DOWNSCALE_RATIO : 1,
+		       kms->catalog->caps->max_hdeci_exp,
+		       kms->catalog->caps->max_vdeci_exp);
 	if (first || seq_buf_has_overflowed(&info))
 		return -EINVAL;
 
@@ -2058,6 +2115,17 @@ static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 	if (kms->fb_translation_mode)
 		drm_object_attach_property(&plane->base, kms->fb_translation_mode, 0);
 	if (kms->legacy_capabilities) {
+		if (dpu_plane_is_vig(plane, kms)) {
+			pdpu->legacy_scaler_v2 = dpu_plane_find_property(dev, "scaler_v2");
+			pdpu->legacy_csc_v1 = dpu_plane_find_property(dev, "csc_v1");
+			if (pdpu->legacy_scaler_v2)
+				drm_object_attach_property(&plane->base,
+							   pdpu->legacy_scaler_v2, 0);
+			if (pdpu->legacy_csc_v1)
+				drm_object_attach_property(&plane->base,
+							   pdpu->legacy_csc_v1, 0);
+		}
+
 		ret = dpu_plane_attach_legacy_caps(plane, kms);
 		if (ret)
 			return ERR_PTR(ret);

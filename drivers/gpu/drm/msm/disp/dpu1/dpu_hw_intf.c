@@ -557,19 +557,23 @@ static int dpu_hw_intf_wait_autorefresh(struct dpu_hw_intf *intf, u16 vdisplay)
 int dpu_hw_intf_drain_boot_stream(struct dpu_hw_intf *intf)
 {
 	struct dpu_hw_pp_vsync_info info;
+	int ret = 0;
 
 	dpu_hw_intf_get_vsync_info(intf, &info);
 
 	/* A previous probe may have cleared the bit while a transfer was active. */
-	if (!dpu_hw_intf_get_autorefresh_config(intf, NULL) &&
-	    (!info.wr_ptr_line_count ||
-	     (info.rd_ptr_init_val && info.wr_ptr_line_count >= info.rd_ptr_init_val)))
-		return 0;
+	if (dpu_hw_intf_get_autorefresh_config(intf, NULL) ||
+	    (info.wr_ptr_line_count &&
+	     (!info.rd_ptr_init_val || info.wr_ptr_line_count < info.rd_ptr_init_val))) {
+		dpu_hw_intf_connect_external_te(intf, false);
+		dpu_hw_intf_setup_autorefresh_config(intf, 0, false);
+		ret = dpu_hw_intf_wait_autorefresh(intf, info.rd_ptr_init_val);
+	}
 
-	dpu_hw_intf_connect_external_te(intf, false);
-	dpu_hw_intf_setup_autorefresh_config(intf, 0, false);
+	if (intf->mdss_ver->core_major_ver >= 5)
+		DPU_REG_WRITE(&intf->hw, INTF_CONFIG2, 0);
 
-	return dpu_hw_intf_wait_autorefresh(intf, info.rd_ptr_init_val);
+	return ret;
 }
 
 static void dpu_hw_intf_disable_autorefresh(struct dpu_hw_intf *intf,
