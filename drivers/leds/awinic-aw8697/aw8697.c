@@ -71,6 +71,10 @@
 #define AW8697_REG_BEMF_VTHH_H			0x74
 #define AW8697_REG_DRV_LVL			0x7b
 #define AW8697_REG_NUM_F0_1			0x7d
+#define AW8697_REG_MAX				0x80
+#define AW8697_REG_RD				BIT(0)
+#define AW8697_REG_WR				BIT(1)
+#define AW8697_REG_RW				(AW8697_REG_RD | AW8697_REG_WR)
 
 /* Register bitfields */
 #define AW8697_CHIPID				0x97
@@ -157,6 +161,18 @@
 #define AW8697_TSET				0x12
 #define AW8697_R_SPARE				0x68
 
+#define AW8697_HAPTIC_CMD_ENABLE		0x01
+#define AW8697_HAPTIC_CMD_HAPTIC		0x0f
+#define AW8697_HAPTIC_CMD_STOP			0xff
+#define AW8697_HAPTIC_PLAY_NULL			0
+#define AW8697_HAPTIC_PLAY_ENABLE		1
+#define AW8697_HAPTIC_PLAY_STOP			2
+#define AW8697_HAPTIC_PLAY_GAIN			8
+#define AW8697_AUDIO_QUEUE_SIZE			32
+#define AW8697_AUDIO_DELAY_US			1U
+#define AW8697_AUDIO_TIMER_US			21318U
+#define AW8697_AUDIO_IDLE_TICKS			100U
+
 /* Pending config dirty flags (protected by cmd_lock) */
 #define AW8697_CFG_GAIN				BIT(0)
 #define AW8697_CFG_VMAX				BIT(1)
@@ -200,6 +216,15 @@ enum aw8697_cmd {
 	AW8697_CMD_STOP,
 };
 
+struct aw8697_audio_ctr {
+	u8 cnt;
+	u8 cmd;
+	u8 play;
+	u8 wavseq;
+	u8 loop;
+	u8 gain;
+};
+
 struct aw8697_reg_cache {
 	u8 trim_lra;
 	u8 gain;
@@ -225,12 +250,23 @@ struct aw8697 {
 	spinlock_t cmd_lock;
 
 	struct hrtimer timer;
+	struct hrtimer audio_timer;
 	struct delayed_work ram_work;
 	struct work_struct play_work;
 	struct work_struct stop_work;
 	struct work_struct rtp_work;
+	struct work_struct audio_work;
 
 	/* Desired playback/config state (protected by cmd_lock). */
+	struct aw8697_audio_ctr audio_queue[AW8697_AUDIO_QUEUE_SIZE];
+	u8 audio_qhead;
+	u8 audio_qtail;
+	u8 audio_qcount;
+	u8 audio_cnt;
+	unsigned int audio_idle_ticks;
+	bool audio_active;
+	unsigned int gun_type;
+	unsigned int bullet_nr;
 	enum aw8697_cmd pending_cmd;
 	u64 cmd_seq;
 	u32 cfg_dirty;
@@ -1304,6 +1340,113 @@ static enum hrtimer_restart aw8697_timer(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
+static void aw8697_audio_reset_locked(struct aw8697 *aw, bool clear_gun)
+{
+	lockdep_assert_held(&aw->cmd_lock);
+	aw->audio_active = false;
+	aw->audio_qhead = 0;
+	aw->audio_qtail = 0;
+	aw->audio_qcount = 0;
+	aw->audio_idle_ticks = 0;
+	WRITE_ONCE(aw->audio_cnt, 0);
+	if (clear_gun) {
+		WRITE_ONCE(aw->gun_type, 0xff);
+		WRITE_ONCE(aw->bullet_nr, 0);
+	}
+}
+
+static enum hrtimer_restart aw8697_audio_timer(struct hrtimer *timer)
+{
+	struct aw8697 *aw = container_of(timer, struct aw8697, audio_timer);
+
+	guard(spinlock_irqsave)(&aw->cmd_lock);
+	if (!aw->audio_active || aw->stopping || aw->suspended)
+		return HRTIMER_NORESTART;
+
+	if (aw->audio_qcount) {
+		aw->audio_idle_ticks = 0;
+		queue_work(aw->wq, &aw->audio_work);
+	} else if (++aw->audio_idle_ticks >= AW8697_AUDIO_IDLE_TICKS) {
+		aw->audio_active = false;
+		return HRTIMER_NORESTART;
+	}
+
+	hrtimer_forward_now(timer,
+			    ns_to_ktime((u64)AW8697_AUDIO_TIMER_US * NSEC_PER_USEC));
+	return HRTIMER_RESTART;
+}
+
+static void aw8697_audio_work(struct work_struct *work)
+{
+	struct aw8697 *aw = container_of(work, struct aw8697, audio_work);
+	struct aw8697_audio_ctr ctr = {};
+	u8 play_seq[AW8697_SEQ_SIZE] = {};
+	u8 play_loop[AW8697_SEQ_SIZE] = {};
+	u8 ram_num = 0;
+	bool has_ctr = false, feedback_disabled = false, ram_init = false;
+
+	guard(mutex)(&aw->lock);
+	scoped_guard(spinlock_irqsave, &aw->cmd_lock) {
+		if (aw->stopping || aw->suspended || !aw->audio_active)
+			return;
+
+		while (aw->audio_qcount > 2) {
+			const struct aw8697_audio_ctr *head =
+				&aw->audio_queue[aw->audio_qhead];
+
+			if (head->play != AW8697_HAPTIC_PLAY_NULL ||
+			    (head->cmd & AW8697_HAPTIC_CMD_HAPTIC) !=
+			    AW8697_HAPTIC_CMD_ENABLE)
+				break;
+			aw->audio_qhead = (aw->audio_qhead + 1) %
+					  AW8697_AUDIO_QUEUE_SIZE;
+			aw->audio_qcount--;
+		}
+
+		if (aw->audio_qcount) {
+			ctr = aw->audio_queue[aw->audio_qhead];
+			aw->audio_qhead = (aw->audio_qhead + 1) %
+					  AW8697_AUDIO_QUEUE_SIZE;
+			aw->audio_qcount--;
+			WRITE_ONCE(aw->audio_cnt, ctr.cnt);
+			has_ctr = true;
+		}
+		feedback_disabled = aw->feedback_disabled;
+		ram_init = aw->ram_init;
+		ram_num = aw->ram_num;
+	}
+
+	if (!has_ctr || feedback_disabled || !ram_init)
+		return;
+	if (aw->rtp_firmware || aw->hw_rtp_gen)
+		return;
+	if ((ctr.cmd & AW8697_HAPTIC_CMD_HAPTIC) != AW8697_HAPTIC_CMD_ENABLE)
+		return;
+
+	switch (ctr.play) {
+	case AW8697_HAPTIC_PLAY_ENABLE:
+		if (!ctr.wavseq || ctr.wavseq > ram_num)
+			return;
+		aw8697_stop_hw(aw);
+		aw8697_upload_lra(aw, AW8697_LRA_F0);
+		play_seq[0] = ctr.wavseq;
+		play_loop[0] = ctr.loop & 0x0f;
+		aw8697_set_wav_seq_loop(aw, play_seq, play_loop);
+		aw8697_set_gain(aw, ctr.gain);
+		aw8697_play_mode(aw, AW8697_MODE_RAM);
+		aw8697_play_go(aw, true);
+		break;
+	case AW8697_HAPTIC_PLAY_STOP:
+		aw8697_stop_hw(aw);
+		break;
+	case AW8697_HAPTIC_PLAY_GAIN:
+		aw8697_set_gain(aw, ctr.gain);
+		break;
+	default:
+		break;
+	}
+}
+
 static unsigned int aw8697_calc_osc_trim(u64 theory_us, u64 real_us)
 {
 	u64 diff;
@@ -2250,19 +2393,223 @@ static ssize_t rtp_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(rtp);
 
+static u8 aw8697_reg_access(unsigned int reg)
+{
+	if (reg <= 0x02 || reg == 0x30)
+		return AW8697_REG_RD;
+	if ((reg >= 0x03 && reg <= 0x1c) ||
+	    (reg >= 0x20 && reg <= 0x2f) ||
+	    (reg >= 0x31 && reg <= 0x42) ||
+	    (reg >= 0x46 && reg <= 0x4d) ||
+	    reg == 0x5b ||
+	    (reg >= 0x5d && reg <= 0x6b) ||
+	    reg == 0x6d ||
+	    (reg >= 0x6f && reg <= 0x7f))
+		return AW8697_REG_RW;
+	return 0;
+}
+
+static ssize_t register_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct aw8697 *aw = aw8697_from_led(dev);
+	ssize_t len = 0;
+	unsigned int i;
+	u8 val;
+	int ret;
+
+	guard(mutex)(&aw->lock);
+	if (READ_ONCE(aw->suspended) || READ_ONCE(aw->stopping))
+		return -EBUSY;
+
+	for (i = 0; i < AW8697_REG_MAX; i++) {
+		if (!(aw8697_reg_access(i) & AW8697_REG_RD))
+			continue;
+		ret = aw8697_i2c_read(aw, (u8)i, &val);
+		if (ret)
+			return ret;
+		len += sysfs_emit_at(buf, len, "reg:0x%02x=0x%02x\n", i, val);
+	}
+	return len;
+}
+
+static ssize_t register_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct aw8697 *aw = aw8697_from_led(dev);
+	unsigned int reg, val;
+	int ret;
+
+	if (sscanf(buf, "%x %x", &reg, &val) != 2)
+		return -EINVAL;
+	if (reg >= AW8697_REG_MAX || val > 0xff)
+		return -ERANGE;
+	if (!(aw8697_reg_access(reg) & AW8697_REG_WR))
+		return -EACCES;
+
+	guard(mutex)(&aw->lock);
+	if (READ_ONCE(aw->suspended) || READ_ONCE(aw->stopping))
+		return -EBUSY;
+
+	ret = aw8697_i2c_write(aw, (u8)reg, (u8)val);
+	if (ret)
+		return ret;
+	aw8697_invalidate_reg_cache(aw);
+	return count;
+}
+static DEVICE_ATTR_RW(register);
+
+static ssize_t haptic_audio_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct aw8697 *aw = aw8697_from_led(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(aw->audio_cnt));
+}
+
+static ssize_t haptic_audio_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct aw8697 *aw = aw8697_from_led(dev);
+	unsigned int databuf[6];
+	struct aw8697_audio_ctr ctr;
+	bool stop = false;
+	unsigned int i;
+
+	if (sscanf(buf, "%u %u %u %u %u %u", &databuf[0], &databuf[1],
+		   &databuf[2], &databuf[3], &databuf[4], &databuf[5]) != 6)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(databuf); i++) {
+		if (databuf[i] > 0xff)
+			return -ERANGE;
+	}
+
+	ctr.cnt = databuf[0];
+	ctr.cmd = databuf[1];
+	ctr.play = databuf[2];
+	ctr.wavseq = databuf[3];
+	ctr.loop = databuf[4];
+	ctr.gain = databuf[5];
+
+	scoped_guard(spinlock_irqsave, &aw->cmd_lock) {
+		if (ctr.cmd == AW8697_HAPTIC_CMD_STOP) {
+			stop = true;
+			aw8697_audio_reset_locked(aw, true);
+			if (!aw->suspended && !aw->stopping && !aw->rtp_file_num) {
+				aw->pending_cmd = AW8697_CMD_STOP;
+				queue_work(aw->wq, &aw->stop_work);
+			}
+		} else {
+			if (aw->suspended || aw->stopping)
+				return -EBUSY;
+			if (aw->feedback_disabled || !aw->ram_init ||
+			    aw->rtp_file_num)
+				return count;
+
+			if (aw->audio_qcount == AW8697_AUDIO_QUEUE_SIZE) {
+				aw->audio_qhead = (aw->audio_qhead + 1) %
+						  AW8697_AUDIO_QUEUE_SIZE;
+				aw->audio_qcount--;
+			}
+			aw->audio_queue[aw->audio_qtail] = ctr;
+			aw->audio_qtail = (aw->audio_qtail + 1) %
+					  AW8697_AUDIO_QUEUE_SIZE;
+			aw->audio_qcount++;
+			aw->audio_idle_ticks = 0;
+			if (!aw->audio_active) {
+				aw->audio_active = true;
+				hrtimer_start(&aw->audio_timer,
+					      ns_to_ktime((u64)AW8697_AUDIO_DELAY_US *
+							  NSEC_PER_USEC),
+					      HRTIMER_MODE_REL);
+			}
+		}
+	}
+
+	if (stop) {
+		hrtimer_cancel(&aw->audio_timer);
+		guard(spinlock_irqsave)(&aw->cmd_lock);
+		if (aw->audio_active && !aw->stopping && !aw->suspended &&
+		    !hrtimer_active(&aw->audio_timer))
+			hrtimer_start(&aw->audio_timer,
+				      ns_to_ktime((u64)AW8697_AUDIO_DELAY_US *
+						  NSEC_PER_USEC),
+				      HRTIMER_MODE_REL);
+	}
+
+	return count;
+}
+static DEVICE_ATTR_RW(haptic_audio);
+
+static ssize_t gun_type_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct aw8697 *aw = aw8697_from_led(dev);
+
+	return sysfs_emit(buf, "0x%02x\n", READ_ONCE(aw->gun_type));
+}
+
+static ssize_t gun_type_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct aw8697 *aw = aw8697_from_led(dev);
+	unsigned int val;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &val);
+	if (ret)
+		return ret;
+
+	guard(spinlock_irqsave)(&aw->cmd_lock);
+	WRITE_ONCE(aw->gun_type, val);
+	return count;
+}
+static DEVICE_ATTR_RW(gun_type);
+
+static ssize_t bullet_nr_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct aw8697 *aw = aw8697_from_led(dev);
+
+	return sysfs_emit(buf, "0x%02x\n", READ_ONCE(aw->bullet_nr));
+}
+
+static ssize_t bullet_nr_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct aw8697 *aw = aw8697_from_led(dev);
+	unsigned int val;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &val);
+	if (ret)
+		return ret;
+
+	guard(spinlock_irqsave)(&aw->cmd_lock);
+	WRITE_ONCE(aw->bullet_nr, val);
+	return count;
+}
+static DEVICE_ATTR_RW(bullet_nr);
+
 static struct attribute *aw8697_attrs[] = {
 	&dev_attr_activate.attr,
 	&dev_attr_activate_mode.attr,
+	&dev_attr_bullet_nr.attr,
 	&dev_attr_cali.attr,
 	&dev_attr_duration.attr,
 	&dev_attr_f0_cali_data.attr,
 	&dev_attr_gain.attr,
+	&dev_attr_gun_type.attr,
+	&dev_attr_haptic_audio.attr,
 	&dev_attr_haptic_feedback_disable.attr,
 	&dev_attr_ignore_store.attr,
 	&dev_attr_index.attr,
 	&dev_attr_level.attr,
 	&dev_attr_loop.attr,
 	&dev_attr_osc_cali.attr,
+	&dev_attr_register.attr,
 	&dev_attr_rtp.attr,
 	&dev_attr_seq.attr,
 	&dev_attr_state.attr,
@@ -2289,15 +2636,18 @@ static void aw8697_release(void *data)
 			return;
 		WRITE_ONCE(aw->stopping, true);
 		aw->pending_rtp = 0;
+		aw8697_audio_reset_locked(aw, true);
 		aw8697_cancel_locked(aw);
 		aw->pending_cmd = AW8697_CMD_NONE;
 	}
 
 	hrtimer_cancel(&aw->timer);
+	hrtimer_cancel(&aw->audio_timer);
 	cancel_delayed_work_sync(&aw->ram_work);
 	cancel_work_sync(&aw->rtp_work);
 	cancel_work_sync(&aw->play_work);
 	cancel_work_sync(&aw->stop_work);
+	cancel_work_sync(&aw->audio_work);
 
 	guard(mutex)(&aw->lock);
 	aw8697_stop_hw(aw);
@@ -2387,6 +2737,8 @@ static int aw8697_probe(struct i2c_client *i2c)
 	aw->gain = 0x80;
 	aw->vmax_raw = AW8697_VMAX_RAW_DEFAULT;
 	aw->vmax_mv = aw8697_vmax_raw_to_mv(aw->vmax_raw);
+	aw->gun_type = 0xff;
+	aw->bullet_nr = 0;
 
 	spin_lock_init(&aw->cmd_lock);
 	ret = devm_mutex_init(dev, &aw->lock);
@@ -2395,9 +2747,12 @@ static int aw8697_probe(struct i2c_client *i2c)
 
 	hrtimer_setup(&aw->timer, aw8697_timer, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_ABS);
+	hrtimer_setup(&aw->audio_timer, aw8697_audio_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL);
 	INIT_WORK(&aw->play_work, aw8697_play_work);
 	INIT_WORK(&aw->stop_work, aw8697_stop_work);
 	INIT_WORK(&aw->rtp_work, aw8697_rtp_work);
+	INIT_WORK(&aw->audio_work, aw8697_audio_work);
 	INIT_DELAYED_WORK(&aw->ram_work, aw8697_ram_work);
 	i2c_set_clientdata(i2c, aw);
 
@@ -2463,11 +2818,13 @@ static int aw8697_suspend(struct device *dev)
 	scoped_guard(spinlock_irqsave, &aw->cmd_lock) {
 		WRITE_ONCE(aw->suspended, true);
 		aw->pending_rtp = 0;
+		aw8697_audio_reset_locked(aw, false);
 		aw8697_cancel_locked(aw);
 		aw->pending_cmd = AW8697_CMD_NONE;
 	}
 
 	hrtimer_cancel(&aw->timer);
+	hrtimer_cancel(&aw->audio_timer);
 
 	guard(mutex)(&aw->lock);
 	aw8697_stop_hw(aw);
