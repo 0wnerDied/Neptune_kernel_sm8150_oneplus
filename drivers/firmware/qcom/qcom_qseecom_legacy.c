@@ -455,13 +455,14 @@ static struct qseecom_listener *qseecom_find_listener(u32 id)
 
 static bool qseecom_listener_allowed(u32 id)
 {
-	/* Listener IDs passed by the OxygenOS 21.P.43 qseecomd. */
+	/* Listener IDs registered by OxygenOS 11 and 12 qseecomd. */
 	switch (id) {
 	case 0x000a:	/* File system */
 	case 0x000b:	/* Time */
 	case 0x1100:	/* GP cancellation */
 	case 0x2000:	/* RPMB */
 	case 0x3000:	/* SSD */
+	case 0x4000:	/* Secure UI */
 	case 0x7000:	/* GP file system */
 	case 0x9000:	/* Interrupts */
 	case 0xb000:	/* Secure processor */
