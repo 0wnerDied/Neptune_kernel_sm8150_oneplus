@@ -101,6 +101,24 @@ bool qcom_ion_buffer_is_qseecom(const struct dma_buf *dmabuf)
 	return dmabuf->ops == &ion_qseecom_buf_ops;
 }
 
+int qcom_ion_qseecom_get_phys(const struct dma_buf *dmabuf,
+			      phys_addr_t *paddr, size_t *size)
+{
+	const struct ion_qseecom_buffer *buffer;
+
+	if (!dmabuf || !paddr || !size || dmabuf->ops != &ion_qseecom_buf_ops)
+		return -EINVAL;
+
+	buffer = dmabuf->priv;
+	if (!buffer || !buffer->dev || !buffer->vaddr || !dmabuf->size)
+		return -EINVAL;
+
+	*paddr = dma_to_phys(buffer->dev, buffer->dma);
+	*size = dmabuf->size;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_ion_qseecom_get_phys);
+
 struct dma_buf *ion_qseecom_alloc(struct device *dev, size_t len)
 {
 	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);

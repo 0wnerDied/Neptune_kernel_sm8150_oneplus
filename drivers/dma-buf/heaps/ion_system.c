@@ -75,7 +75,8 @@ static long ion_system_alloc(struct ion_allocation_data __user *arg)
 	if (data.len > ULONG_MAX - (PAGE_SIZE - 1) || !data.len)
 		return -EINVAL;
 	if ((data.heap_id_mask & secure_mask) &&
-	    !(data.heap_id_mask & ~secure_mask)) {
+	    ((data.flags & ION_FLAG_SECURE) ||
+	     !(data.heap_id_mask & ~secure_mask))) {
 		if ((data.heap_id_mask & BIT(ION_SECURE_DISPLAY_HEAP_ID)) &&
 		    (data.flags & (ION_FLAG_CP_SEC_DISPLAY |
 				   ION_FLAG_CP_CAMERA |
@@ -87,7 +88,8 @@ static long ion_system_alloc(struct ion_allocation_data __user *arg)
 			secure_heap_id = ION_SECURE_DISPLAY_HEAP_ID;
 	} else if (data.heap_id_mask & BIT(ION_SYSTEM_HEAP_ID)) {
 		/* The system heap allocates directly from the buddy allocator. */
-		if (data.flags & ~(ION_FLAG_CACHED | ION_FLAG_POOL_FORCE_ALLOC))
+		if (data.flags & ~(ION_FLAG_CACHED | ION_FLAG_POOL_FORCE_ALLOC |
+				   ION_FLAG_ALLOW_NON_CONTIG))
 			return -EINVAL;
 		heap = data.flags & ION_FLAG_CACHED ? ion_system_heap :
 			ion_system_uncached_heap;
