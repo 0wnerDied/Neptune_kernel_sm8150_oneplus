@@ -76,11 +76,13 @@ struct ipa_wdi2;
  * @channel_map:	Mapping of GSI channel to IPA endpoint
  * @name_map:		Mapping of IPA endpoint name to IPA endpoint
  * @setup_complete:	Flag indicating whether setup stage has completed
+ * @ipacm_misc_registered: true while the /dev/ipa misc device is registered
  * @modem_state:	State of modem (stopped, running)
  * @modem_netdev:	Network device structure used for modem
  * @qmi:		QMI information
  * @fw_load_work:	Delayed work for async self-init firmware loading
  * @fw_load_retries:	Remaining retry count for async firmware loading
+ * @fw_load_err:	Result of the latest async firmware load attempt
  */
 struct ipa {
 	struct gsi gsi;
@@ -147,12 +149,14 @@ struct ipa {
 	struct ipa_endpoint *name_map[IPA_ENDPOINT_COUNT];
 
 	bool setup_complete;
+	bool ipacm_misc_registered;
 
 	atomic_t modem_state;		/* enum ipa_modem_state */
 	struct net_device *modem_netdev;
 	struct ipa_qmi qmi;
 	struct delayed_work fw_load_work;
 	unsigned int fw_load_retries;
+	int fw_load_err;
 };
 
 /**
@@ -187,5 +191,6 @@ struct ipa {
  * and receipt of that interrupt triggers the call to ipa_setup().
  */
 int ipa_setup(struct ipa *ipa);
+int ipa_fw_load_sync(struct ipa *ipa);
 
 #endif /* _IPA_H_ */

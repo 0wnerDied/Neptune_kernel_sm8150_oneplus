@@ -13,9 +13,11 @@
 #include <linux/of.h>
 #include <linux/poll.h>
 #include <linux/rcupdate.h>
+#include <linux/rwsem.h>
 #include <linux/skbuff.h>
 #include <linux/soc/qcom/ipa-legacy.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 #include <uapi/linux/qcom-ipa-ipacm.h>
 
 #include "ipa.h"
@@ -76,6 +78,9 @@ static_assert(sizeof(struct ipa_ipacm_rx_prop) == 160);
 static_assert(offsetof(struct ipa_ipacm_rx_prop, attrib.metadata) == 28);
 static_assert(sizeof(struct ipa_ipacm_header) == 172);
 static_assert(sizeof(struct ipa_ipacm_write_qmapid) == 8);
+static_assert(sizeof(struct ipa_ioc_rm_dependency) == 8);
+static_assert(IPA_IPACM_RM_ADD_DEPENDENCY == 0xc008cf1dU);
+static_assert(IPA_IPACM_RM_DEL_DEPENDENCY == 0xc008cf1eU);
 static_assert(sizeof(struct ipa_ipacm_wlan_msg) == 38);
 static_assert(sizeof(struct ipa_ipacm_wlan_hdr_attrib) == 12);
 static_assert(offsetof(struct ipa_ipacm_wlan_msg_ex, attribs) == 36);
@@ -104,6 +109,7 @@ struct ipa_ipacm {
 
 static struct ipa_ipacm __rcu *ipa_ipacm_device;
 static DEFINE_MUTEX(ipa_ipacm_device_lock);
+static DECLARE_RWSEM(ipa_ipacm_fw_sem);
 
 static void ipa_ipacm_free(struct kref *ref)
 {
@@ -446,7 +452,9 @@ static __poll_t ipa_ipacm_poll(struct file *file, poll_table *wait)
 static ssize_t ipa_ipacm_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
 {
 	struct ipa_ipacm *ctx = file->private_data;
+	struct ipa *ipa;
 	char command[4];
+	int ret;
 
 	if (!count)
 		return 0;
@@ -457,10 +465,18 @@ static ssize_t ipa_ipacm_write(struct file *file, const char __user *buf, size_t
 	command[count] = '\0';
 	if (strcmp(strim(command), "1"))
 		return -EINVAL;
-	/* The native IPA driver publishes the device after firmware setup. */
-	if (READ_ONCE(ctx->closed))
-		return -ENODEV;
-	return count;
+
+	guard(rwsem_read)(&ipa_ipacm_fw_sem);
+	scoped_guard(mutex, &ctx->lock) {
+		if (READ_ONCE(ctx->closed) || !ctx->ipa)
+			return -ENODEV;
+		ipa = ctx->ipa;
+		if (READ_ONCE(ipa->setup_complete))
+			return count;
+	}
+
+	ret = ipa_fw_load_sync(ipa);
+	return ret ? ret : count;
 }
 
 const struct ipa_ipacm_header *ipa_ipacm_wlan_header(struct ipa *ipa, const char *name)
@@ -671,6 +687,16 @@ static long ipa_ipacm_cleanup(struct ipa_ipacm *ctx)
 	return ipa_ipacm_nat_reset(ctx->ipa);
 }
 
+static long ipa_ipacm_rm_dependency(void __user *arg)
+{
+	struct ipa_ioc_rm_dependency dep;
+
+	if (copy_from_user(&dep, arg, sizeof(dep)))
+		return -EFAULT;
+
+	return 0;
+}
+
 static long ipa_ipacm_query_wlan_client(struct ipa_ipacm *ctx)
 {
 	struct ipa_ipacm_wlan_cache_entry *entry;
@@ -729,6 +755,12 @@ static long ipa_ipacm_ioctl_arg(struct file *file, unsigned int cmd, void __user
 		return -ENODEV;
 	if (_IOC_TYPE(cmd) != IPA_IPACM_IOCTL_MAGIC)
 		return -ENOTTY;
+	scoped_guard(mutex, &ctx->lock) {
+		if (READ_ONCE(ctx->closed) || !ctx->ipa)
+			return -ENODEV;
+		if (!READ_ONCE(ctx->ipa->setup_complete))
+			return -EAGAIN;
+	}
 	/* The endpoint query takes a client ID by value and returns its pipe. */
 	if (cmd == IPA_IPACM_QUERY_ENDPOINT)
 		return ipa_ipacm_query_endpoint(ctx, (unsigned long)arg);
@@ -757,12 +789,24 @@ static long ipa_ipacm_ioctl_arg(struct file *file, unsigned int cmd, void __user
 	guard(mutex)(&ctx->lock);
 	if (!ctx->ipa)
 		return -ENODEV;
-	if (cmd == IPA_IPACM_CLEANUP)
+	if (!READ_ONCE(ctx->ipa->setup_complete))
+		return -EAGAIN;
+	switch (cmd) {
+	case IPA_IPACM_CLEANUP:
 		return ipa_ipacm_cleanup(ctx);
-	if (_IOC_DIR(cmd) == (_IOC_READ | _IOC_WRITE) &&
-	    _IOC_SIZE(cmd) == ptr_size &&
-	    _IOC_NR(cmd) == IPA_IPACM_WRITE_QMAPID)
-		return ipa_ipacm_write_qmapid(ctx, arg);
+	case IPA_IPACM_RM_ADD_DEPENDENCY:
+	case IPA_IPACM_RM_DEL_DEPENDENCY:
+		return ipa_ipacm_rm_dependency(arg);
+	}
+	if (_IOC_DIR(cmd) == (_IOC_READ | _IOC_WRITE) && _IOC_SIZE(cmd) == ptr_size) {
+		switch (_IOC_NR(cmd)) {
+		case IPA_IPACM_WRITE_QMAPID:
+			return ipa_ipacm_write_qmapid(ctx, arg);
+		case _IOC_NR(IPA_IPACM_RM_ADD_DEPENDENCY):
+		case _IOC_NR(IPA_IPACM_RM_DEL_DEPENDENCY):
+			return ipa_ipacm_rm_dependency(arg);
+		}
+	}
 	ret = ipa_ipacm_header_ioctl(ctx->ipa, cmd, (unsigned long)arg, arg, ptr_size);
 	if (ret == -ENOIOCTLCMD)
 		ret = ipa_ipacm_table_ioctl(ctx->ipa, cmd, (unsigned long)arg, arg, ptr_size);
@@ -799,13 +843,26 @@ static const struct file_operations ipa_ipacm_fops = {
 int ipa_ipacm_start(struct ipa *ipa)
 {
 	struct ipa_ipacm *ctx __free(ipa_ipacm_put) = NULL;
+	struct ipa_ipacm *active;
 	int ret;
 
 	if (!ipa->wdi2 || !of_machine_is_compatible("oneplus,guacamole"))
 		return 0;
 	guard(mutex)(&ipa_ipacm_device_lock);
-	if (rcu_access_pointer(ipa_ipacm_device))
-		return -EBUSY;
+	active = rcu_dereference_protected(ipa_ipacm_device,
+					   lockdep_is_held(&ipa_ipacm_device_lock));
+	if (active) {
+		if (active->misc.parent != ipa->dev)
+			return -EBUSY;
+		if (!ipa->ipacm_nat && READ_ONCE(ipa->setup_complete)) {
+			ret = ipa_ipacm_nat_start(ipa);
+			if (ret)
+				dev_warn(ipa->dev,
+					 "Unable to publish IPA IPv4 NAT control: %pe\n",
+					 ERR_PTR(ret));
+		}
+		return 0;
+	}
 	ctx = kzalloc_obj(*ctx);
 	if (!ctx)
 		return -ENOMEM;
@@ -826,9 +883,14 @@ int ipa_ipacm_start(struct ipa *ipa)
 	ret = misc_register(&ctx->misc);
 	if (ret)
 		return ret;
-	ret = ipa_ipacm_nat_start(ipa);
-	if (ret)
-		dev_warn(ipa->dev, "Unable to publish IPA IPv4 NAT control: %pe\n", ERR_PTR(ret));
+	WRITE_ONCE(ipa->ipacm_misc_registered, true);
+	if (READ_ONCE(ipa->setup_complete)) {
+		ret = ipa_ipacm_nat_start(ipa);
+		if (ret)
+			dev_warn(ipa->dev,
+				 "Unable to publish IPA IPv4 NAT control: %pe\n",
+				 ERR_PTR(ret));
+	}
 	rcu_assign_pointer(ipa_ipacm_device, no_free_ptr(ctx));
 	return 0;
 }
@@ -838,18 +900,25 @@ void ipa_ipacm_stop(struct ipa *ipa)
 	struct ipa_ipacm *ctx __free(ipa_ipacm_put) = NULL;
 	struct ipa_ipacm *active;
 
-	guard(mutex)(&ipa_ipacm_device_lock);
-	active = rcu_dereference_protected(ipa_ipacm_device, lockdep_is_held(&ipa_ipacm_device_lock));
-	if (!active || active->misc.parent != ipa->dev)
-		return;
-	ctx = active;
-	RCU_INIT_POINTER(ipa_ipacm_device, NULL);
-	scoped_guard(mutex, &ctx->lock) {
-		ctx->ipa = NULL;
-		WRITE_ONCE(ctx->closed, true);
+	scoped_guard(mutex, &ipa_ipacm_device_lock) {
+		active = rcu_dereference_protected(ipa_ipacm_device,
+						   lockdep_is_held(&ipa_ipacm_device_lock));
+		if (active && active->misc.parent == ipa->dev) {
+			ctx = active;
+			RCU_INIT_POINTER(ipa_ipacm_device, NULL);
+			scoped_guard(mutex, &ctx->lock) {
+				ctx->ipa = NULL;
+				WRITE_ONCE(ctx->closed, true);
+			}
+			wake_up_interruptible(&ctx->wait);
+			misc_deregister(&ctx->misc);
+			WRITE_ONCE(ipa->ipacm_misc_registered, false);
+			synchronize_rcu();
+			ipa_ipacm_nat_stop(ipa);
+		}
 	}
-	wake_up_interruptible(&ctx->wait);
-	misc_deregister(&ctx->misc);
-	synchronize_rcu();
-	ipa_ipacm_nat_stop(ipa);
+	if (current_work() != &ipa->fw_load_work.work) {
+		down_write(&ipa_ipacm_fw_sem);
+		up_write(&ipa_ipacm_fw_sem);
+	}
 }

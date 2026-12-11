@@ -28,6 +28,10 @@
 #define IPA_IPACM_QUERY_RX		18
 #define IPA_IPACM_GET_HEADER		19
 #define IPA_IPACM_PUT_HEADER		_IOW(IPA_IPACM_IOCTL_MAGIC, 20, __u32)
+#define IPA_IPACM_RM_ADD_DEPENDENCY	_IOWR(IPA_IPACM_IOCTL_MAGIC, 29, \
+					      struct ipa_ioc_rm_dependency)
+#define IPA_IPACM_RM_DEL_DEPENDENCY	_IOWR(IPA_IPACM_IOCTL_MAGIC, 30, \
+					      struct ipa_ioc_rm_dependency)
 #define IPA_IPACM_GENERATE_FILTER_EQ	31
 #define IPA_IPACM_QUERY_EXT		32
 #define IPA_IPACM_QUERY_ENDPOINT	_IOR(IPA_IPACM_IOCTL_MAGIC, 33, __u32)
@@ -358,6 +362,11 @@ struct ipa_ipacm_proc_add {
 struct ipa_ipacm_write_qmapid {
 	__u32 client;
 	__u8 qmap_id;
+};
+
+struct ipa_ioc_rm_dependency {
+	__u32 resource_name;
+	__u32 depends_on_name;
 };
 
 #endif /* __UAPI_QCOM_IPA_IPACM_H__ */
