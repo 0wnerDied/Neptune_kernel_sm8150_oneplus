@@ -3229,6 +3229,8 @@ static int samsung_oneplus_dsc_get_modes(struct drm_panel *panel,
 		mode = drm_mode_duplicate(connector->dev, modes[i]);
 		if (!mode)
 			break;
+		mode->flags |= connector->dev->mode_config.extra_mode_flags &
+			       DRM_MODE_FLAG_CMD_MODE_PANEL;
 		drm_mode_set_name(mode);
 		drm_mode_probed_add(connector, mode);
 	}

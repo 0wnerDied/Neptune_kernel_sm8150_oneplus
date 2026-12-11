@@ -930,6 +930,7 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms, u32 hw_version)
 	}
 
 	if (of_machine_is_compatible("oneplus,guacamole")) {
+		dev->mode_config.extra_mode_flags |= DRM_MODE_FLAG_CMD_MODE_PANEL;
 		dpu_kms->legacy_capabilities =
 			drm_property_create(dev, DRM_MODE_PROP_IMMUTABLE |
 					    DRM_MODE_PROP_BLOB, "capabilities", 0);

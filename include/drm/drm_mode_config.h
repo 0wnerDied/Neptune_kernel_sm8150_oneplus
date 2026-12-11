@@ -909,6 +909,9 @@ struct drm_mode_config {
 	 */
 	struct drm_property *hdcp_content_type_property;
 
+	/** @extra_mode_flags: Additional mode flags supported by this device. */
+	u32 extra_mode_flags;
+
 	/* dumb ioctl parameters */
 	uint32_t preferred_depth, prefer_shadow;
 
