@@ -3761,6 +3761,104 @@
 			};
 		};
 
+		cpu_bwmon: pmu@90b6400 {
+			compatible = "qcom,sm8150-cpu-bwmon", "qcom,sdm845-bwmon";
+			reg = <0 0x090b6400 0 0x600>;
+			interrupts = <GIC_SPI 581 IRQ_TYPE_LEVEL_HIGH>;
+			operating-points-v2 = <&cpu_bwmon_opp_table>;
+			interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+					 &gem_noc SLAVE_LLCC QCOM_ICC_TAG_ACTIVE_ONLY>;
+
+			cpu_bwmon_opp_table: opp-table {
+				compatible = "operating-points-v2";
+
+				opp-0 {
+					opp-peak-kBps = <2400000>;
+				};
+
+				opp-1 {
+					opp-peak-kBps = <4800000>;
+				};
+
+				opp-2 {
+					opp-peak-kBps = <7456000>;
+				};
+
+				opp-3 {
+					opp-peak-kBps = <9600000>;
+				};
+
+				opp-4 {
+					opp-peak-kBps = <12896000>;
+				};
+
+				opp-5 {
+					opp-peak-kBps = <14928000>;
+				};
+
+				opp-6 {
+					opp-peak-kBps = <16000000>;
+				};
+			};
+		};
+
+		llcc_bwmon: pmu@90cd000 {
+			compatible = "qcom,sm8150-llcc-bwmon", "qcom,sc7280-llcc-bwmon";
+			reg = <0 0x090cd000 0 0x1000>;
+			interrupts = <GIC_SPI 81 IRQ_TYPE_LEVEL_HIGH>;
+			operating-points-v2 = <&llcc_bwmon_opp_table>;
+			interconnects = <&mc_virt MASTER_LLCC QCOM_ICC_TAG_ACTIVE_ONLY
+					 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ACTIVE_ONLY>;
+
+			llcc_bwmon_opp_table: opp-table {
+				compatible = "operating-points-v2";
+
+				opp-0 {
+					opp-peak-kBps = <800000>;
+				};
+
+				opp-1 {
+					opp-peak-kBps = <1200000>;
+				};
+
+				opp-2 {
+					opp-peak-kBps = <1804000>;
+				};
+
+				opp-3 {
+					opp-peak-kBps = <2188000>;
+				};
+
+				opp-4 {
+					opp-peak-kBps = <2724000>;
+				};
+
+				opp-5 {
+					opp-peak-kBps = <3072000>;
+				};
+
+				opp-6 {
+					opp-peak-kBps = <4068000>;
+				};
+
+				opp-7 {
+					opp-peak-kBps = <5412000>;
+				};
+
+				opp-8 {
+					opp-peak-kBps = <6220000>;
+				};
+
+				opp-9 {
+					opp-peak-kBps = <7216000>;
+				};
+
+				opp-10 {
+					opp-peak-kBps = <8368000>;
+				};
+			};
+		};
+
 		dc_noc: interconnect@9160000 {
 			compatible = "qcom,sm8150-dc-noc";
 			reg = <0 0x09160000 0 0x3200>;
@@ -3824,7 +3922,11 @@
 					<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_USB3 0>;
 			interconnect-names = "usb-ddr", "apps-usb";
 
+#ifdef SM8150_ANDROID_SOC_PATH
+			usb_1_dwc3: dwc3@a600000 {
+#else
 			usb_1_dwc3: usb@a600000 {
+#endif
 				compatible = "snps,dwc3";
 				reg = <0 0x0a600000 0 0xcd00>;
 				interrupts = <GIC_SPI 133 IRQ_TYPE_LEVEL_HIGH>;
@@ -4700,9 +4802,6 @@
 
 				status = "disabled";
 
-				#address-cells = <1>;
-				#size-cells = <0>;
-
 				ports {
 					#address-cells = <1>;
 					#size-cells = <0>;
@@ -5327,7 +5426,7 @@
 	};
 
 	thermal-zones {
-		cpu0-thermal {
+		cpu-0-0-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 1>;
@@ -5370,7 +5469,7 @@
 			};
 		};
 
-		cpu1-thermal {
+		cpu-0-1-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 2>;
@@ -5413,7 +5512,7 @@
 			};
 		};
 
-		cpu2-thermal {
+		cpu-0-2-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 3>;
@@ -5456,7 +5555,7 @@
 			};
 		};
 
-		cpu3-thermal {
+		cpu-0-3-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 4>;
@@ -5499,7 +5598,7 @@
 			};
 		};
 
-		cpu4-top-thermal {
+		cpu-1-0-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 7>;
@@ -5542,7 +5641,7 @@
 			};
 		};
 
-		cpu5-top-thermal {
+		cpu-1-1-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 8>;
@@ -5585,7 +5684,7 @@
 			};
 		};
 
-		cpu6-top-thermal {
+		cpu-1-2-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 9>;
@@ -5628,7 +5727,7 @@
 			};
 		};
 
-		cpu7-top-thermal {
+		cpu-1-3-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 10>;
@@ -5671,7 +5770,7 @@
 			};
 		};
 
-		cpu4-bottom-thermal {
+		cpu-1-4-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 11>;
@@ -5714,7 +5813,7 @@
 			};
 		};
 
-		cpu5-bottom-thermal {
+		cpu-1-5-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 12>;
@@ -5757,7 +5856,7 @@
 			};
 		};
 
-		cpu6-bottom-thermal {
+		cpu-1-6-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 13>;
@@ -5800,7 +5899,7 @@
 			};
 		};
 
-		cpu7-bottom-thermal {
+		cpu-1-7-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 14>;
@@ -5843,7 +5942,7 @@
 			};
 		};
 
-		aoss0-thermal {
+		aoss0-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 0>;
@@ -5857,7 +5956,7 @@
 			};
 		};
 
-		cluster0-thermal {
+		cpuss-0-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 5>;
@@ -5876,7 +5975,7 @@
 			};
 		};
 
-		cluster1-thermal {
+		cpuss-1-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 6>;
@@ -5895,7 +5994,7 @@
 			};
 		};
 
-		gpu-top-thermal {
+		gpuss-0-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens0 15>;
@@ -5928,7 +6027,7 @@
 			};
 		};
 
-		aoss1-thermal {
+		aoss-1-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 0>;
@@ -5942,7 +6041,7 @@
 			};
 		};
 
-		wlan-thermal {
+		cwlan-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 1>;
@@ -5956,7 +6055,7 @@
 			};
 		};
 
-		video-thermal {
+		video-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 2>;
@@ -5970,7 +6069,7 @@
 			};
 		};
 
-		mem-thermal {
+		ddr-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 3>;
@@ -5984,7 +6083,7 @@
 			};
 		};
 
-		q6-hvx-thermal {
+		q6-hvx-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 4>;
@@ -5998,7 +6097,7 @@
 			};
 		};
 
-		camera-thermal {
+		camera-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 5>;
@@ -6012,7 +6111,7 @@
 			};
 		};
 
-		compute-thermal {
+		cmpss-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 6>;
@@ -6026,7 +6125,7 @@
 			};
 		};
 
-		modem-thermal {
+		mdm-core-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 7>;
@@ -6040,7 +6139,7 @@
 			};
 		};
 
-		npu-thermal {
+		npu-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 8>;
@@ -6054,7 +6153,7 @@
 			};
 		};
 
-		modem-vec-thermal {
+		mdm-vec-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 9>;
@@ -6068,7 +6167,7 @@
 			};
 		};
 
-		modem-scl-thermal {
+		mdm-scl-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 10>;
@@ -6082,7 +6181,7 @@
 			};
 		};
 
-		gpu-bottom-thermal {
+		gpuss-1-usr {
 			polling-delay-passive = <250>;
 
 			thermal-sensors = <&tsens1 11>;

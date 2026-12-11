@@ -10,7 +10,7 @@
 
 / {
 	thermal-zones {
-		pm8150l-thermal {
+		pm8150l_tz {
 			polling-delay-passive = <100>;
 
 			thermal-sensors = <&pm8150l_temp>;
