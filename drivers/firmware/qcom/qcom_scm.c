@@ -65,6 +65,7 @@ struct qcom_scm {
 	u64 dload_mode_addr;
 	void __iomem *minidump_sram;
 	struct notifier_block restart_nb;
+	bool dload_smc_supported;
 	bool sdi_supported;
 	bool ps_hold_warm_reset;
 
@@ -575,12 +576,11 @@ static void qcom_scm_set_download_mode(struct qcom_scm *scm, u32 dload_mode)
 {
 	int ret = 0;
 
-	if (scm->dload_mode_addr) {
+	if (scm->dload_smc_supported) {
+		ret = __qcom_scm_set_dload_mode(scm->dev, !!dload_mode);
+	} else if (scm->dload_mode_addr) {
 		ret = qcom_scm_io_rmw(scm->dload_mode_addr, QCOM_DLOAD_MASK,
 				      FIELD_PREP(QCOM_DLOAD_MASK, dload_mode));
-	} else if (__qcom_scm_is_call_available(scm->dev, QCOM_SCM_SVC_BOOT,
-						QCOM_SCM_BOOT_SET_DLOAD_MODE)) {
-		ret = __qcom_scm_set_dload_mode(scm->dev, !!dload_mode);
 	} else if (dload_mode) {
 		dev_err(scm->dev,
 			"No available mechanism for setting download mode\n");
@@ -603,10 +603,13 @@ static int qcom_scm_panic_restart(struct notifier_block *nb,
 {
 	struct qcom_scm *scm = container_of(nb, struct qcom_scm, restart_nb);
 
-	if (!panic_in_progress() || READ_ONCE(download_mode))
+	if ((!panic_in_progress() && event != REBOOT_WARM) ||
+	    READ_ONCE(download_mode))
 		return NOTIFY_DONE;
 
-	if (scm->dload_mode_addr) {
+	if (scm->dload_smc_supported) {
+		__qcom_scm_set_dload_mode(scm->dev, false);
+	} else if (scm->dload_mode_addr) {
 		struct qcom_scm_desc desc = {
 			.svc = QCOM_SCM_SVC_IO,
 			.cmd = QCOM_SCM_IO_WRITE,
@@ -617,8 +620,6 @@ static int qcom_scm_panic_restart(struct notifier_block *nb,
 		};
 
 		qcom_scm_call_atomic(scm->dev, &desc, NULL);
-	} else {
-		__qcom_scm_set_dload_mode(scm->dev, false);
 	}
 
 	if (scm->sdi_supported) {
@@ -3631,6 +3632,10 @@ static int qcom_scm_probe(struct platform_device *pdev)
 		qcom_pas_ops_scm.dev = scm->dev;
 		qcom_pas_ops_register(&qcom_pas_ops_scm);
 	}
+
+	scm->dload_smc_supported = __qcom_scm_is_call_available(scm->dev,
+								QCOM_SCM_SVC_BOOT,
+								QCOM_SCM_BOOT_SET_DLOAD_MODE);
 
 	/*
 	 * If "download mode" is requested, from this point on warmboot
