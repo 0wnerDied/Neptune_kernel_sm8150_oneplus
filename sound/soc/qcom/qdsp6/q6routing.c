@@ -411,6 +411,13 @@ enum q6routing_vi_feedback {
 	Q6ROUTING_VI_QUAT_TX,
 };
 
+enum q6routing_ec_ref_param {
+	Q6ROUTING_EC_REF_CHANNELS,
+	Q6ROUTING_EC_REF_FORMAT,
+	Q6ROUTING_EC_REF_RATE,
+	Q6ROUTING_EC_REF_PARAMS,
+};
+
 struct msm_routing_data {
 	struct session_data sessions[SNDRV_PCM_STREAM_LAST + 1][Q6ASM_NUM_FRONTENDS];
 	struct port_data port_data[AFE_MAX_PORTS];
@@ -419,6 +426,7 @@ struct msm_routing_data {
 	struct mutex mixer_lock; /* Serializes DAPM changes and their ADM updates. */
 	unsigned int slim7_adm_channels;
 	unsigned int ec_ref_rx[Q6ASM_NUM_FRONTENDS];
+	unsigned int ec_ref_params[Q6ROUTING_EC_REF_PARAMS];
 	struct device *vi_afe;
 	enum q6routing_vi_feedback vi_feedback;
 };
@@ -1747,6 +1755,61 @@ static int q6routing_ec_ref_put(struct snd_kcontrol *control,
 	return 1;
 }
 
+static const char * const q6routing_ec_ref_ch_names[] = {
+	"Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight",
+};
+
+static const char * const q6routing_ec_ref_fmt_names[] = {
+	"0", "S16_LE", "S24_LE",
+};
+
+static const char * const q6routing_ec_ref_rate_names[] = {
+	"0", "8000", "16000", "32000", "44100", "48000", "96000", "192000", "384000",
+};
+
+static SOC_ENUM_SINGLE_DECL(q6routing_ec_ref_ch_enum, SND_SOC_NOPM,
+			    Q6ROUTING_EC_REF_CHANNELS, q6routing_ec_ref_ch_names);
+static SOC_ENUM_SINGLE_DECL(q6routing_ec_ref_fmt_enum, SND_SOC_NOPM,
+			    Q6ROUTING_EC_REF_FORMAT, q6routing_ec_ref_fmt_names);
+static SOC_ENUM_SINGLE_DECL(q6routing_ec_ref_rate_enum, SND_SOC_NOPM,
+			    Q6ROUTING_EC_REF_RATE, q6routing_ec_ref_rate_names);
+
+static int q6routing_ec_ref_param_get(struct snd_kcontrol *control,
+				      struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	unsigned int idx = e->shift_l;
+
+	if (idx >= ARRAY_SIZE(data->ec_ref_params))
+		return -EINVAL;
+
+	guard(mutex)(&data->lock);
+	value->value.enumerated.item[0] = data->ec_ref_params[idx];
+	return 0;
+}
+
+static int q6routing_ec_ref_param_put(struct snd_kcontrol *control,
+				      struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	unsigned int idx = e->shift_l;
+	unsigned int item = value->value.enumerated.item[0];
+
+	if (idx >= ARRAY_SIZE(data->ec_ref_params) || item >= e->items)
+		return -EINVAL;
+
+	guard(mutex)(&data->lock);
+	if (data->ec_ref_params[idx] == item)
+		return 0;
+
+	data->ec_ref_params[idx] = item;
+	return 1;
+}
+
 #define Q6ROUTING_EC_REF_ENUM(num) \
 	static SOC_ENUM_SINGLE_DECL(q6routing_ec_ref_ul##num##_enum, SND_SOC_NOPM, \
 				    MSM_FRONTEND_DAI_MULTIMEDIA##num, q6routing_ec_ref_names)
@@ -1770,6 +1833,12 @@ Q6ROUTING_EC_REF_ENUM(17);
 static const struct snd_kcontrol_new q6routing_guacamole_controls[] = {
 	SOC_ENUM_EXT("SLIM7_RX ADM Channels", q6routing_slim7_channels,
 		     q6routing_slim7_channels_get, q6routing_slim7_channels_put),
+	SOC_ENUM_EXT("EC Reference Channels", q6routing_ec_ref_ch_enum,
+		     q6routing_ec_ref_param_get, q6routing_ec_ref_param_put),
+	SOC_ENUM_EXT("EC Reference Bit Format", q6routing_ec_ref_fmt_enum,
+		     q6routing_ec_ref_param_get, q6routing_ec_ref_param_put),
+	SOC_ENUM_EXT("EC Reference SampleRate", q6routing_ec_ref_rate_enum,
+		     q6routing_ec_ref_param_get, q6routing_ec_ref_param_put),
 	Q6ROUTING_EC_REF_CTL(1),
 	Q6ROUTING_EC_REF_CTL(2),
 	Q6ROUTING_EC_REF_CTL(3),

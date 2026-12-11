@@ -57,6 +57,21 @@ enum guacamole_bt_rate_scope {
 	GUACAMOLE_BT_RATE_TX,
 };
 
+enum guacamole_be_id {
+	GUACAMOLE_BE_SLIM0_RX,
+	GUACAMOLE_BE_SLIM6_RX,
+	GUACAMOLE_BE_SLIM0_TX,
+	GUACAMOLE_BE_SLIM1_TX,
+	GUACAMOLE_BE_QUAT_MI2S_TX,
+	GUACAMOLE_BE_COUNT,
+};
+
+struct guacamole_be_cfg {
+	unsigned int channels;
+	unsigned int format;
+	unsigned int rate;
+};
+
 enum guacamole_receiver_power_state {
 	GUACAMOLE_RECEIVER_OFF,
 	GUACAMOLE_RECEIVER_BOB_ON,
@@ -80,8 +95,8 @@ struct sdm845_snd_data {
 	bool slim_port_setup;
 	struct mutex bt_rate_lock; /* Protects paired RX and TX rate updates. */
 	unsigned int bt_rate[SNDRV_PCM_STREAM_LAST + 1];
-	struct mutex slim_tx_lock; /* Protects SLIM TX channel count updates. */
-	unsigned int slim_tx_channels[2];
+	struct mutex be_cfg_lock; /* Protects backend channel, format and rate updates. */
+	struct guacamole_be_cfg be_cfg[GUACAMOLE_BE_COUNT];
 	bool stream_prepared[AFE_PORT_MAX];
 	struct pinctrl *quat_pinctrl;
 	struct pinctrl_state *quat_mi2s_active;
@@ -171,33 +186,105 @@ static const struct snd_kcontrol_new guacamole_bt_controls[] = {
 		     guacamole_bt_rate_get, guacamole_bt_rate_put),
 };
 
-static const char * const guacamole_slim_tx_ch_names[] = {
+#define GUACAMOLE_FMT_S16_LE		0
+#define GUACAMOLE_FMT_S24_LE		1
+#define GUACAMOLE_SLIM_RATE_48K		4
+#define GUACAMOLE_MI2S_RATE_48K		6
+
+static const char * const guacamole_be_rx_ch_names[] = {
+	"One", "Two",
+};
+
+static const char * const guacamole_be_tx_ch_names[] = {
 	"One", "Two", "Three", "Four",
 };
 
-static SOC_ENUM_SINGLE_DECL(guacamole_slim0_tx_chs, SND_SOC_NOPM, 0,
-			    guacamole_slim_tx_ch_names);
-static SOC_ENUM_SINGLE_DECL(guacamole_slim1_tx_chs, SND_SOC_NOPM, 1,
-			    guacamole_slim_tx_ch_names);
+static const char * const guacamole_be_format_names[] = {
+	"S16_LE", "S24_LE", "S24_3LE", "S32_LE",
+};
 
-static int guacamole_slim_tx_ch_get(struct snd_kcontrol *control,
-				    struct snd_ctl_elem_value *value)
+static const snd_pcm_format_t guacamole_be_formats[] = {
+	SNDRV_PCM_FORMAT_S16_LE,
+	SNDRV_PCM_FORMAT_S24_LE,
+	SNDRV_PCM_FORMAT_S24_3LE,
+	SNDRV_PCM_FORMAT_S32_LE,
+};
+
+static_assert(ARRAY_SIZE(guacamole_be_format_names) == ARRAY_SIZE(guacamole_be_formats));
+
+static const char * const guacamole_slim_rate_names[] = {
+	"KHZ_8", "KHZ_16", "KHZ_32", "KHZ_44P1", "KHZ_48",
+	"KHZ_88P2", "KHZ_96", "KHZ_176P4", "KHZ_192", "KHZ_352P8", "KHZ_384",
+};
+
+static const unsigned int guacamole_slim_rates[] = {
+	8000, 16000, 32000, 44100, 48000,
+	88200, 96000, 176400, 192000, 352800, 384000,
+};
+
+static_assert(ARRAY_SIZE(guacamole_slim_rate_names) == ARRAY_SIZE(guacamole_slim_rates));
+
+static const char * const guacamole_mi2s_rate_names[] = {
+	"KHZ_8", "KHZ_11P025", "KHZ_16", "KHZ_22P05", "KHZ_32",
+	"KHZ_44P1", "KHZ_48", "KHZ_96", "KHZ_192",
+};
+
+static const unsigned int guacamole_mi2s_rates[] = {
+	8000, 11025, 16000, 22050, 32000, 44100, 48000, 96000, 192000,
+};
+
+static_assert(ARRAY_SIZE(guacamole_mi2s_rate_names) == ARRAY_SIZE(guacamole_mi2s_rates));
+
+static SOC_ENUM_SINGLE_DECL(guacamole_slim0_rx_chs, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM0_RX, guacamole_be_rx_ch_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim0_rx_fmt, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM0_RX, guacamole_be_format_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim0_rx_rate, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM0_RX, guacamole_slim_rate_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim6_rx_chs, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM6_RX, guacamole_be_rx_ch_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim6_rx_fmt, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM6_RX, guacamole_be_format_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim6_rx_rate, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM6_RX, guacamole_slim_rate_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim0_tx_chs, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM0_TX, guacamole_be_tx_ch_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim0_tx_fmt, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM0_TX, guacamole_be_format_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim0_tx_rate, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM0_TX, guacamole_slim_rate_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim1_tx_chs, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM1_TX, guacamole_be_tx_ch_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_quat_tx_chs, SND_SOC_NOPM,
+			    GUACAMOLE_BE_QUAT_MI2S_TX, guacamole_be_tx_ch_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_quat_tx_fmt, SND_SOC_NOPM,
+			    GUACAMOLE_BE_QUAT_MI2S_TX, guacamole_be_format_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_quat_tx_rate, SND_SOC_NOPM,
+			    GUACAMOLE_BE_QUAT_MI2S_TX, guacamole_mi2s_rate_names);
+
+static snd_pcm_format_t guacamole_slim_format(snd_pcm_format_t format)
+{
+	return format == SNDRV_PCM_FORMAT_S24_3LE ? SNDRV_PCM_FORMAT_S24_LE : format;
+}
+
+static int guacamole_be_ch_get(struct snd_kcontrol *control,
+			       struct snd_ctl_elem_value *value)
 {
 	struct snd_soc_card *card = snd_kcontrol_chip(control);
 	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
 	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
 	unsigned int idx = e->shift_l;
 
-	if (idx >= ARRAY_SIZE(data->slim_tx_channels))
+	if (idx >= ARRAY_SIZE(data->be_cfg))
 		return -EINVAL;
 
-	guard(mutex)(&data->slim_tx_lock);
-	value->value.enumerated.item[0] = data->slim_tx_channels[idx] - 1;
+	guard(mutex)(&data->be_cfg_lock);
+	value->value.enumerated.item[0] = data->be_cfg[idx].channels - 1;
 	return 0;
 }
 
-static int guacamole_slim_tx_ch_put(struct snd_kcontrol *control,
-				    struct snd_ctl_elem_value *value)
+static int guacamole_be_ch_put(struct snd_kcontrol *control,
+			       struct snd_ctl_elem_value *value)
 {
 	struct snd_soc_card *card = snd_kcontrol_chip(control);
 	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
@@ -205,22 +292,116 @@ static int guacamole_slim_tx_ch_put(struct snd_kcontrol *control,
 	unsigned int idx = e->shift_l;
 	unsigned int item = value->value.enumerated.item[0];
 
-	if (idx >= ARRAY_SIZE(data->slim_tx_channels) || item >= e->items)
+	if (idx >= ARRAY_SIZE(data->be_cfg) || item >= e->items)
 		return -EINVAL;
 
-	guard(mutex)(&data->slim_tx_lock);
-	if (data->slim_tx_channels[idx] == item + 1)
+	guard(mutex)(&data->be_cfg_lock);
+	if (data->be_cfg[idx].channels == item + 1)
 		return 0;
 
-	data->slim_tx_channels[idx] = item + 1;
+	data->be_cfg[idx].channels = item + 1;
 	return 1;
 }
 
-static const struct snd_kcontrol_new guacamole_slim_tx_controls[] = {
+static int guacamole_be_fmt_get(struct snd_kcontrol *control,
+				struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(control);
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	unsigned int idx = e->shift_l;
+
+	if (idx >= ARRAY_SIZE(data->be_cfg))
+		return -EINVAL;
+
+	guard(mutex)(&data->be_cfg_lock);
+	value->value.enumerated.item[0] = data->be_cfg[idx].format;
+	return 0;
+}
+
+static int guacamole_be_fmt_put(struct snd_kcontrol *control,
+				struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(control);
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	unsigned int idx = e->shift_l;
+	unsigned int item = value->value.enumerated.item[0];
+
+	if (idx >= ARRAY_SIZE(data->be_cfg) || item >= e->items)
+		return -EINVAL;
+
+	guard(mutex)(&data->be_cfg_lock);
+	if (data->be_cfg[idx].format == item)
+		return 0;
+
+	data->be_cfg[idx].format = item;
+	return 1;
+}
+
+static int guacamole_be_rate_get(struct snd_kcontrol *control,
+				 struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(control);
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	unsigned int idx = e->shift_l;
+
+	if (idx >= ARRAY_SIZE(data->be_cfg))
+		return -EINVAL;
+
+	guard(mutex)(&data->be_cfg_lock);
+	value->value.enumerated.item[0] = data->be_cfg[idx].rate;
+	return 0;
+}
+
+static int guacamole_be_rate_put(struct snd_kcontrol *control,
+				 struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(control);
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	unsigned int idx = e->shift_l;
+	unsigned int item = value->value.enumerated.item[0];
+
+	if (idx >= ARRAY_SIZE(data->be_cfg) || item >= e->items)
+		return -EINVAL;
+
+	guard(mutex)(&data->be_cfg_lock);
+	if (data->be_cfg[idx].rate == item)
+		return 0;
+
+	data->be_cfg[idx].rate = item;
+	return 1;
+}
+
+static const struct snd_kcontrol_new guacamole_be_controls[] = {
+	SOC_ENUM_EXT("SLIM_0_RX Channels", guacamole_slim0_rx_chs,
+		     guacamole_be_ch_get, guacamole_be_ch_put),
+	SOC_ENUM_EXT("SLIM_0_RX Format", guacamole_slim0_rx_fmt,
+		     guacamole_be_fmt_get, guacamole_be_fmt_put),
+	SOC_ENUM_EXT("SLIM_0_RX SampleRate", guacamole_slim0_rx_rate,
+		     guacamole_be_rate_get, guacamole_be_rate_put),
+	SOC_ENUM_EXT("SLIM_6_RX Channels", guacamole_slim6_rx_chs,
+		     guacamole_be_ch_get, guacamole_be_ch_put),
+	SOC_ENUM_EXT("SLIM_6_RX Format", guacamole_slim6_rx_fmt,
+		     guacamole_be_fmt_get, guacamole_be_fmt_put),
+	SOC_ENUM_EXT("SLIM_6_RX SampleRate", guacamole_slim6_rx_rate,
+		     guacamole_be_rate_get, guacamole_be_rate_put),
 	SOC_ENUM_EXT("SLIM_0_TX Channels", guacamole_slim0_tx_chs,
-		     guacamole_slim_tx_ch_get, guacamole_slim_tx_ch_put),
+		     guacamole_be_ch_get, guacamole_be_ch_put),
+	SOC_ENUM_EXT("SLIM_0_TX Format", guacamole_slim0_tx_fmt,
+		     guacamole_be_fmt_get, guacamole_be_fmt_put),
+	SOC_ENUM_EXT("SLIM_0_TX SampleRate", guacamole_slim0_tx_rate,
+		     guacamole_be_rate_get, guacamole_be_rate_put),
 	SOC_ENUM_EXT("SLIM_1_TX Channels", guacamole_slim1_tx_chs,
-		     guacamole_slim_tx_ch_get, guacamole_slim_tx_ch_put),
+		     guacamole_be_ch_get, guacamole_be_ch_put),
+	SOC_ENUM_EXT("QUAT_MI2S_TX Channels", guacamole_quat_tx_chs,
+		     guacamole_be_ch_get, guacamole_be_ch_put),
+	SOC_ENUM_EXT("QUAT_MI2S_TX Format", guacamole_quat_tx_fmt,
+		     guacamole_be_fmt_get, guacamole_be_fmt_put),
+	SOC_ENUM_EXT("QUAT_MI2S_TX SampleRate", guacamole_quat_tx_rate,
+		     guacamole_be_rate_get, guacamole_be_rate_put),
 };
 
 static int guacamole_receiver_power_off(struct guacamole_receiver_power *power)
@@ -512,8 +693,8 @@ static int guacamole_snd_late_probe(struct snd_soc_card *card)
 			return ret;
 	}
 
-	ret = snd_soc_add_card_controls(card, guacamole_slim_tx_controls,
-					ARRAY_SIZE(guacamole_slim_tx_controls));
+	ret = snd_soc_add_card_controls(card, guacamole_be_controls,
+					ARRAY_SIZE(guacamole_be_controls));
 	if (ret)
 		return ret;
 
@@ -1230,19 +1411,43 @@ static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 		channels->max = 1;
 		snd_mask_none(fmt);
 	} else if (sdm845_is_guacamole_card(rtd->card)) {
+		struct sdm845_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+
 		switch (port_id) {
 		case QUATERNARY_MI2S_RX:
-		case QUATERNARY_MI2S_TX:
 			/* The amps and feedback port share two 32-bit I2S slots. */
 			format = SNDRV_PCM_FORMAT_S24_LE;
 			snd_mask_none(fmt);
 			break;
-		case SLIMBUS_6_RX:
-			/* AIF4_PB drives RX2 and RX3 for the headphone DACs. */
-			format = SNDRV_PCM_FORMAT_S24_LE;
+		case QUATERNARY_MI2S_TX: {
+			struct guacamole_be_cfg cfg;
+
+			scoped_guard(mutex, &data->be_cfg_lock)
+				cfg = data->be_cfg[GUACAMOLE_BE_QUAT_MI2S_TX];
+			rate->min = rate->max = guacamole_mi2s_rates[cfg.rate];
+			channels->min = channels->max = cfg.channels;
+			format = guacamole_be_formats[cfg.format];
 			snd_mask_none(fmt);
 			break;
-		case SLIMBUS_0_RX:
+		}
+		case SLIMBUS_6_RX:
+		case SLIMBUS_0_RX: {
+			enum guacamole_be_id id = port_id == SLIMBUS_6_RX ?
+						  GUACAMOLE_BE_SLIM6_RX :
+						  GUACAMOLE_BE_SLIM0_RX;
+			struct snd_soc_dai *codec = snd_soc_rtd_to_codec(rtd, 0);
+			struct guacamole_be_cfg cfg;
+
+			scoped_guard(mutex, &data->be_cfg_lock)
+				cfg = data->be_cfg[id];
+			if (cfg.channels > codec->driver->playback.channels_max)
+				cfg.channels = codec->driver->playback.channels_max;
+			rate->min = rate->max = guacamole_slim_rates[cfg.rate];
+			channels->min = channels->max = cfg.channels;
+			format = guacamole_slim_format(guacamole_be_formats[cfg.format]);
+			snd_mask_none(fmt);
+			break;
+		}
 		case SLIMBUS_5_TX:
 			channels->min = 1;
 			channels->max = 1;
@@ -1250,17 +1455,22 @@ static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 			break;
 		case SLIMBUS_0_TX:
 		case SLIMBUS_1_TX: {
-			struct sdm845_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+			enum guacamole_be_id id = port_id == SLIMBUS_1_TX ?
+						  GUACAMOLE_BE_SLIM1_TX :
+						  GUACAMOLE_BE_SLIM0_TX;
 			struct snd_soc_dai *codec = snd_soc_rtd_to_codec(rtd, 0);
-			unsigned int idx = port_id == SLIMBUS_1_TX ? 1 : 0;
+			struct guacamole_be_cfg cfg;
 			unsigned int count;
 
-			scoped_guard(mutex, &data->slim_tx_lock)
-				count = data->slim_tx_channels[idx];
+			scoped_guard(mutex, &data->be_cfg_lock)
+				cfg = data->be_cfg[id];
+			count = cfg.channels;
 			if (count > codec->driver->capture.channels_max)
 				count = codec->driver->capture.channels_max;
+			rate->min = rate->max = guacamole_slim_rates[cfg.rate];
 			channels->min = count;
 			channels->max = count;
+			format = guacamole_slim_format(guacamole_be_formats[cfg.format]);
 			snd_mask_none(fmt);
 			if (q6voice_is_backend(rtd, SNDRV_PCM_STREAM_CAPTURE)) {
 				unsigned int slots[SLIM_MAX_TX_PORTS];
@@ -1429,11 +1639,34 @@ static int sdm845_snd_platform_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = devm_mutex_init(dev, &data->slim_tx_lock);
+	ret = devm_mutex_init(dev, &data->be_cfg_lock);
 	if (ret)
 		return ret;
-	data->slim_tx_channels[0] = 1;
-	data->slim_tx_channels[1] = 1;
+	data->be_cfg[GUACAMOLE_BE_SLIM0_RX] = (struct guacamole_be_cfg) {
+		.channels = 1,
+		.format = GUACAMOLE_FMT_S16_LE,
+		.rate = GUACAMOLE_SLIM_RATE_48K,
+	};
+	data->be_cfg[GUACAMOLE_BE_SLIM6_RX] = (struct guacamole_be_cfg) {
+		.channels = 2,
+		.format = GUACAMOLE_FMT_S24_LE,
+		.rate = GUACAMOLE_SLIM_RATE_48K,
+	};
+	data->be_cfg[GUACAMOLE_BE_SLIM0_TX] = (struct guacamole_be_cfg) {
+		.channels = 1,
+		.format = GUACAMOLE_FMT_S16_LE,
+		.rate = GUACAMOLE_SLIM_RATE_48K,
+	};
+	data->be_cfg[GUACAMOLE_BE_SLIM1_TX] = (struct guacamole_be_cfg) {
+		.channels = 1,
+		.format = GUACAMOLE_FMT_S16_LE,
+		.rate = GUACAMOLE_SLIM_RATE_48K,
+	};
+	data->be_cfg[GUACAMOLE_BE_QUAT_MI2S_TX] = (struct guacamole_be_cfg) {
+		.channels = 2,
+		.format = GUACAMOLE_FMT_S24_LE,
+		.rate = GUACAMOLE_MI2S_RATE_48K,
+	};
 
 	card->driver_name = of_device_get_match_data(dev) ?: DRIVER_NAME;
 	card->dapm_widgets = sdm845_snd_widgets;

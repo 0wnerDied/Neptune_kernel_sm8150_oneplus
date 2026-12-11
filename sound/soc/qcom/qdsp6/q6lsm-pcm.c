@@ -32,6 +32,7 @@
 #define LSM_MODEL_MAX	SZ_4M
 #define LSM_APP_WORDS	128
 #define LSM_APP_MAX	((LSM_APP_WORDS - 1) / 4)
+#define LSM_CHANNEL_MIX_WORDS	128
 #define LSM_RATES	(SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_48000)
 #define LSM_FORMATS	(SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE)
 
@@ -45,6 +46,8 @@ enum q6lsm_port {
 struct q6lsm_link {
 	struct q6routing_app_config adm;
 	enum q6lsm_port port;
+	s32 channel_mix[LSM_CHANNEL_MIX_WORDS];
+	bool unprocessed;
 };
 
 struct q6lsm_app {
@@ -250,6 +253,91 @@ static int q6lsm_stream_cfg_put(struct snd_kcontrol *kcontrol, struct snd_ctl_el
 		.sample_rate = fields[2],
 		.legacy_be = fields[3],
 	};
+	return changed;
+}
+
+static int q6lsm_channel_mix_info(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	info->count = LSM_CHANNEL_MIX_WORDS;
+	info->value.integer.min = INT_MIN;
+	info->value.integer.max = INT_MAX;
+	return 0;
+}
+
+static int q6lsm_channel_mix_get(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *value)
+{
+	struct q6lsm_pcm_data *data = q6lsm_control_data(kcontrol);
+	const struct q6lsm_link *link = &data->link[kcontrol->private_value];
+
+	guard(mutex)(&data->lock);
+	for (unsigned int i = 0; i < ARRAY_SIZE(link->channel_mix); i++)
+		value->value.integer.value[i] = link->channel_mix[i];
+	return 0;
+}
+
+static int q6lsm_channel_mix_put(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *value)
+{
+	struct q6lsm_pcm_data *data = q6lsm_control_data(kcontrol);
+	struct q6lsm_link *link = &data->link[kcontrol->private_value];
+	const long *fields = value->value.integer.value;
+	bool changed = false;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(link->channel_mix); i++) {
+		if (fields[i] < INT_MIN || fields[i] > INT_MAX)
+			return -EINVAL;
+	}
+
+	guard(mutex)(&data->lock);
+	for (unsigned int i = 0; i < ARRAY_SIZE(link->channel_mix); i++) {
+		s32 word = fields[i];
+
+		if (link->channel_mix[i] != word) {
+			link->channel_mix[i] = word;
+			changed = true;
+		}
+	}
+	return changed;
+}
+
+static int q6lsm_unprocessed_info(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	info->count = 1;
+	info->value.integer.min = 0;
+	info->value.integer.max = 1;
+	return 0;
+}
+
+static int q6lsm_unprocessed_get(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *value)
+{
+	struct q6lsm_pcm_data *data = q6lsm_control_data(kcontrol);
+	const struct q6lsm_link *link = &data->link[kcontrol->private_value];
+
+	guard(mutex)(&data->lock);
+	value->value.integer.value[0] = link->unprocessed;
+	return 0;
+}
+
+static int q6lsm_unprocessed_put(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *value)
+{
+	struct q6lsm_pcm_data *data = q6lsm_control_data(kcontrol);
+	struct q6lsm_link *link = &data->link[kcontrol->private_value];
+	long enable = value->value.integer.value[0];
+	bool changed;
+
+	if (enable < 0 || enable > 1)
+		return -EINVAL;
+
+	guard(mutex)(&data->lock);
+	changed = link->unprocessed != (bool)enable;
+	link->unprocessed = enable;
 	return changed;
 }
 
@@ -1366,18 +1454,41 @@ static int q6lsm_pcm_ack(struct snd_soc_component *component, struct snd_pcm_sub
 
 static int q6lsm_pcm_new(struct snd_soc_component *component, struct snd_soc_pcm_runtime *rtd)
 {
-	char name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
-	struct snd_kcontrol_new cfg = {
-		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
-		.name = name,
-		.info = q6lsm_stream_cfg_info,
-		.get = q6lsm_stream_cfg_get,
-		.put = q6lsm_stream_cfg_put,
-		.private_value = q6lsm_slot(rtd),
+	char cfg_name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
+	char mix_name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
+	char raw_name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
+	unsigned int slot = q6lsm_slot(rtd);
+	struct snd_kcontrol_new ctls[] = {
+		{
+			.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+			.name = cfg_name,
+			.info = q6lsm_stream_cfg_info,
+			.get = q6lsm_stream_cfg_get,
+			.put = q6lsm_stream_cfg_put,
+			.private_value = slot,
+		},
+		{
+			.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+			.name = mix_name,
+			.info = q6lsm_channel_mix_info,
+			.get = q6lsm_channel_mix_get,
+			.put = q6lsm_channel_mix_put,
+			.private_value = slot,
+		},
+		{
+			.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+			.name = raw_name,
+			.info = q6lsm_unprocessed_info,
+			.get = q6lsm_unprocessed_get,
+			.put = q6lsm_unprocessed_put,
+			.private_value = slot,
+		},
 	};
 
-	snprintf(name, sizeof(name), "Listen Stream %d App Type Cfg", rtd->pcm->device);
-	return snd_soc_add_component_controls(component, &cfg, 1);
+	snprintf(cfg_name, sizeof(cfg_name), "Listen Stream %d App Type Cfg", rtd->pcm->device);
+	snprintf(mix_name, sizeof(mix_name), "Listen Stream %d Channel Mix Cfg", rtd->pcm->device);
+	snprintf(raw_name, sizeof(raw_name), "Listen Stream %d Unprocessed Data", rtd->pcm->device);
+	return snd_soc_add_component_controls(component, ctls, ARRAY_SIZE(ctls));
 }
 
 #define LSM_FE(x) "LSM" #x
