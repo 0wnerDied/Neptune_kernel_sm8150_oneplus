@@ -21,6 +21,7 @@
 #include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/oneplus/boot_mode.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
@@ -128,6 +129,12 @@ struct gf9508 {
 	struct file *listener;
 	kuid_t listener_uid;
 	u32 listener_port;
+	struct platform_device *soc_pdev;
+	struct kobject *soc_fp_kobj;
+	struct kobject *detect_kobj;
+	struct kobj_attribute soc_fp_state_attr;
+	struct kobj_attribute soc_screen_state_attr;
+	const struct attribute *soc_fp_attrs[3];
 	struct kernfs_node *fp_state_kn;
 	struct kernfs_node *screen_state_kn;
 };
@@ -302,6 +309,24 @@ static const struct attribute_group gf9508_group = {
 	.attrs = gf9508_attrs,
 };
 
+static ssize_t soc_fp_state_show(struct kobject *kobj,
+				 struct kobj_attribute *attr, char *buf)
+{
+	struct gf9508 *sensor = container_of(attr, struct gf9508,
+					     soc_fp_state_attr);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(sensor->reported_down));
+}
+
+static ssize_t soc_screen_state_show(struct kobject *kobj,
+				     struct kobj_attribute *attr, char *buf)
+{
+	struct gf9508 *sensor = container_of(attr, struct gf9508,
+					     soc_screen_state_attr);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(sensor->screen_on));
+}
+
 static ssize_t sensor_version_show(struct kobject *kobj,
 				   struct kobj_attribute *attr, char *buf)
 {
@@ -309,24 +334,8 @@ static ssize_t sensor_version_show(struct kobject *kobj,
 }
 static struct kobj_attribute gf9508_sensor_version_attr = __ATTR_RO(sensor_version);
 
-static void gf9508_remove_compat_link(void *data)
+static void gf9508_put_dirents(struct gf9508 *sensor)
 {
-	struct kobject *parent_kobj = data;
-
-	sysfs_remove_link(parent_kobj, "soc:goodix_fp");
-}
-
-static void gf9508_remove_detect_kobj(void *data)
-{
-	struct kobject *kobj = data;
-
-	sysfs_remove_file(kobj, &gf9508_sensor_version_attr.attr);
-	kobject_put(kobj);
-}
-
-static void gf9508_put_dirents(void *data)
-{
-	struct gf9508 *sensor = data;
 	struct kernfs_node *fp_kn, *screen_kn;
 
 	scoped_guard(spinlock, &sensor->state_lock) {
@@ -337,6 +346,125 @@ static void gf9508_put_dirents(void *data)
 	}
 	kernfs_put(fp_kn);
 	kernfs_put(screen_kn);
+}
+
+static void gf9508_cleanup_soc_compat(void *data)
+{
+	struct gf9508 *sensor = data;
+
+	gf9508_put_dirents(sensor);
+	if (sensor->detect_kobj) {
+		sysfs_remove_file(sensor->detect_kobj,
+				  &gf9508_sensor_version_attr.attr);
+		kobject_put(sensor->detect_kobj);
+		sensor->detect_kobj = NULL;
+	}
+	if (sensor->soc_fp_kobj) {
+		sysfs_remove_files(sensor->soc_fp_kobj, sensor->soc_fp_attrs);
+		kobject_put(sensor->soc_fp_kobj);
+		sensor->soc_fp_kobj = NULL;
+	}
+	if (sensor->soc_pdev) {
+		put_device(&sensor->soc_pdev->dev);
+		sensor->soc_pdev = NULL;
+	}
+}
+
+static int gf9508_setup_soc_compat(struct gf9508 *sensor)
+{
+	struct device *dev = sensor->dev;
+	struct device_node *soc_np;
+	struct platform_device *soc_pdev = NULL;
+	struct kobject *soc_parent_kobj = NULL;
+	struct kobject *notify_kobj = &dev->kobj;
+	struct kernfs_node *fp_kn = NULL, *screen_kn = NULL;
+	bool on_soc;
+	int ret;
+
+	soc_np = of_find_node_by_path("/soc");
+	if (!soc_np)
+		soc_np = of_find_node_by_path("/soc@0");
+	if (soc_np) {
+		soc_pdev = of_find_device_by_node(soc_np);
+		of_node_put(soc_np);
+	}
+
+	if (soc_pdev) {
+		sensor->soc_pdev = soc_pdev;
+		soc_parent_kobj = &soc_pdev->dev.kobj;
+		on_soc = dev->parent == &soc_pdev->dev &&
+			 !strcmp(dev_name(dev), "soc:goodix_fp");
+	} else {
+		soc_parent_kobj = dev->parent ? &dev->parent->kobj : NULL;
+		on_soc = !dev->parent || !strcmp(dev_name(dev), "soc:goodix_fp");
+	}
+
+	if (soc_parent_kobj && !on_soc) {
+		struct kobject *fp_kobj;
+
+		sensor->soc_fp_state_attr = (struct kobj_attribute){
+			.attr = { .name = "fp_state", .mode = 0444 },
+			.show = soc_fp_state_show,
+		};
+		sysfs_attr_init(&sensor->soc_fp_state_attr.attr);
+
+		sensor->soc_screen_state_attr = (struct kobj_attribute){
+			.attr = { .name = "screen_state", .mode = 0444 },
+			.show = soc_screen_state_show,
+		};
+		sysfs_attr_init(&sensor->soc_screen_state_attr.attr);
+
+		sensor->soc_fp_attrs[0] = &sensor->soc_fp_state_attr.attr;
+		sensor->soc_fp_attrs[1] = &sensor->soc_screen_state_attr.attr;
+		sensor->soc_fp_attrs[2] = NULL;
+
+		fp_kobj = kobject_create_and_add("soc:goodix_fp",
+						 soc_parent_kobj);
+		if (!fp_kobj) {
+			ret = -ENOMEM;
+			goto err_cleanup;
+		}
+		ret = sysfs_create_files(fp_kobj, sensor->soc_fp_attrs);
+		if (ret) {
+			kobject_put(fp_kobj);
+			goto err_cleanup;
+		}
+		sensor->soc_fp_kobj = fp_kobj;
+		notify_kobj = fp_kobj;
+	}
+
+	if (soc_parent_kobj) {
+		struct kobject *detect_kobj;
+
+		detect_kobj = kobject_create_and_add("soc:fingerprint_detect",
+						     soc_parent_kobj);
+		if (!detect_kobj) {
+			ret = -ENOMEM;
+			goto err_cleanup;
+		}
+		ret = sysfs_create_file(detect_kobj,
+					&gf9508_sensor_version_attr.attr);
+		if (ret) {
+			kobject_put(detect_kobj);
+			goto err_cleanup;
+		}
+		sensor->detect_kobj = detect_kobj;
+	}
+
+	if (notify_kobj->sd) {
+		fp_kn = sysfs_get_dirent(notify_kobj->sd, "fp_state");
+		screen_kn = sysfs_get_dirent(notify_kobj->sd, "screen_state");
+	}
+	scoped_guard(spinlock, &sensor->state_lock) {
+		sensor->fp_state_kn = fp_kn;
+		sensor->screen_state_kn = screen_kn;
+	}
+
+	return devm_add_action_or_reset(dev, gf9508_cleanup_soc_compat, sensor);
+
+err_cleanup:
+	gf9508_cleanup_soc_compat(sensor);
+	return ret;
 }
 
 void gf9508_report_touch(struct gf9508 *sensor, bool down)
@@ -827,12 +955,6 @@ static int gf9508_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	sensor->fp_state_kn = sysfs_get_dirent(dev->kobj.sd, "fp_state");
-	sensor->screen_state_kn = sysfs_get_dirent(dev->kobj.sd, "screen_state");
-	ret = devm_add_action_or_reset(dev, gf9508_put_dirents, sensor);
-	if (ret)
-		return ret;
-
 	sensor->enable = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
 	if (IS_ERR(sensor->enable))
 		return dev_err_probe(dev, PTR_ERR(sensor->enable), "missing power GPIO\n");
@@ -896,6 +1018,10 @@ static int gf9508_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register input device\n");
 
+	ret = gf9508_setup_soc_compat(sensor);
+	if (ret)
+		return ret;
+
 	sensor->panel_state = samsung_oneplus_panel_get_power_state();
 	sensor->screen_on = sensor->panel_state == MSM_DPU_PANEL_ON;
 
@@ -944,36 +1070,6 @@ static int gf9508_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	if (dev->parent) {
-		struct kobject *detect_kobj;
-
-		if (strcmp(dev_name(dev), "soc:goodix_fp") &&
-		    !sysfs_create_link(&dev->parent->kobj, &dev->kobj,
-				       "soc:goodix_fp")) {
-			ret = devm_add_action_or_reset(dev,
-						       gf9508_remove_compat_link,
-						       &dev->parent->kobj);
-			if (ret)
-				return ret;
-		}
-
-		detect_kobj = kobject_create_and_add("soc:fingerprint_detect",
-						     &dev->parent->kobj);
-		if (detect_kobj) {
-			ret = sysfs_create_file(detect_kobj,
-						&gf9508_sensor_version_attr.attr);
-			if (ret) {
-				kobject_put(detect_kobj);
-			} else {
-				ret = devm_add_action_or_reset(dev,
-							       gf9508_remove_detect_kobj,
-							       detect_kobj);
-				if (ret)
-					return ret;
-			}
-		}
-	}
-
 	sensor->miscdev = (struct miscdevice){
 		.minor = MISC_DYNAMIC_MINOR,
 		.name = "goodix_fp",
@@ -1007,7 +1103,7 @@ static void gf9508_remove(struct platform_device *pdev)
 		sensor->hal_irq_enabled = false;
 		gf9508_set_power(sensor, false);
 	}
-	gf9508_put_dirents(sensor);
+	gf9508_cleanup_soc_compat(sensor);
 }
 
 static const struct of_device_id gf9508_of_match[] = {
