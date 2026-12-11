@@ -446,6 +446,7 @@ static long camx_jpeg_ioctl(struct file *file, unsigned int ioctl, unsigned long
 		camx_jpeg_stop(dev);
 		return 0;
 
+	case CAM_START_DEV:
 	case CAM_STOP_DEV:
 	case CAM_RELEASE_DEV:
 		if (ctl.size != sizeof(lifecycle))
@@ -454,7 +455,9 @@ static long camx_jpeg_ioctl(struct file *file, unsigned int ioctl, unsigned long
 			return -EFAULT;
 		dev = camx_jpeg_find(camx, file, lifecycle.session_handle, lifecycle.dev_handle);
 		if (!dev)
-			return -ENOENT;
+			return ctl.op_code == CAM_START_DEV ? -EINVAL : -ENOENT;
+		if (ctl.op_code == CAM_START_DEV)
+			return 0;
 		if (ctl.op_code == CAM_STOP_DEV)
 			camx_jpeg_stop(dev);
 		else

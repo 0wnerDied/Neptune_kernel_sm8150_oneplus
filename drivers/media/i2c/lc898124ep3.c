@@ -216,6 +216,7 @@ struct lc898124ep3 {
 		s32 max;
 	} shift[2];
 	u8 gyro;
+	bool gyro_explicit;
 	bool shift_valid;
 	bool telephoto;
 };
@@ -546,14 +547,16 @@ static int lc898124ep3_command(struct lc898124ep3 *ois,
 	return lc898124ep3_wait_ready(ois);
 }
 
-static int lc898124ep3_boot(struct lc898124ep3 *ois)
+static int lc898124ep3_boot(struct lc898124ep3 *ois,
+			    const struct lc898124ep3_program *program,
+			    u16 *module_id)
 {
-	bool so3600 = ois->program->actuator == LC898124EP3_SO3600;
+	bool so3600 = program->actuator == LC898124EP3_SO3600;
 	const struct cci_reg_sequence gyro[] = {
 		{ CCI_REG32(0x86a4), so3600 ? (u32)-S32_MAX : 0 },
 		{ CCI_REG32(0x86a8), so3600 ? 0 : S32_MAX },
 		{ CCI_REG32(0x86ac), so3600 ? (u32)-S32_MAX : 0 },
-		{ CCI_REG32(0x86b0), (u32)ois->program->gyro_yx },
+		{ CCI_REG32(0x86b0), (u32)program->gyro_yx },
 		{ CCI_REG32(0x86c8), S32_MAX },
 		{ CCI_REG32(0x86b4), so3600 ? S32_MAX : 0 },
 		{ CCI_REG32(0x86b8), so3600 ? 0 : S32_MAX },
@@ -562,12 +565,16 @@ static int lc898124ep3_boot(struct lc898124ep3 *ois)
 		{ CCI_REG32(0x8684), S32_MAX },
 	};
 	u64 version;
+	u16 id;
 	int ret;
 
 	ret = cci_read(ois->regmap, LC898124EP3_VERSION, &version, NULL);
 	if (ret)
 		return ret;
-	if (FIELD_GET(LC898124EP3_MODULE_ID, version) != ois->program->module_id)
+	id = FIELD_GET(LC898124EP3_MODULE_ID, version);
+	if (module_id)
+		*module_id = id;
+	if (id != program->module_id)
 		return -ENODEV;
 
 	/* Apply the module's gyro and accelerometer axis coefficients before remap. */
@@ -590,11 +597,11 @@ lc898124ep3_module_program(const struct lc898124ep3 *ois, bool ofilm)
 	if (ois->telephoto) {
 		if (ofilm)
 			return &lc898124ep3_tele_ofilm;
-		if (ois->gyro == LC898124EP3_GYRO_BMI160)
+		if (READ_ONCE(ois->gyro) == LC898124EP3_GYRO_BMI160)
 			return &lc898124ep3_tele_semco_bmi160;
 		return &lc898124ep3_tele_semco;
 	}
-	return ois->program;
+	return READ_ONCE(ois->program);
 }
 
 const char *lc898124ep3_module_name(struct v4l2_subdev *sd, bool ofilm)
@@ -670,17 +677,36 @@ int lc898124ep3_set_shift(struct v4l2_subdev *sd, s32 x, s32 y)
 	return ret;
 }
 
-static int lc898124ep3_runtime_resume(struct device *dev)
+static const struct lc898124ep3_program *
+lc898124ep3_bmi160_fallback(const struct lc898124ep3 *ois,
+			    const struct lc898124ep3_program *program,
+			    u16 module_id)
 {
-	struct lc898124ep3 *ois = to_lc898124ep3(dev_get_drvdata(dev));
-	const struct lc898124ep3_program *program;
+	const struct lc898124ep3_program *fallback;
+
+	if (ois->gyro_explicit || READ_ONCE(ois->gyro) != LC898124EP3_GYRO_LSM6DSM ||
+	    program->gyro != LC898124EP3_GYRO_LSM6DSM)
+		return NULL;
+
+	if (ois->telephoto)
+		fallback = program == &lc898124ep3_tele_semco ?
+			   &lc898124ep3_tele_semco_bmi160 : NULL;
+	else
+		fallback = lc898124ep3_find_program(program->vendor_id,
+						    LC898124EP3_GYRO_BMI160);
+
+	if (!fallback || fallback == program || fallback->module_id != module_id)
+		return NULL;
+
+	return fallback;
+}
+
+static int lc898124ep3_run_program(struct device *dev, struct lc898124ep3 *ois,
+				   const struct lc898124ep3_program *program,
+				   u16 *module_id)
+{
 	const struct firmware *fw __free(firmware) = NULL;
 	int ret;
-
-	scoped_guard(mutex, &ois->lock)
-		program = ois->program;
-	if (!program)
-		return -ENODEV;
 
 	ret = lc898124ep3_load_firmware(dev, program, &fw);
 	if (ret)
@@ -696,13 +722,46 @@ static int lc898124ep3_runtime_resume(struct device *dev)
 	fsleep(10000);
 	ret = lc898124ep3_download(ois, program, fw);
 	if (!ret)
-		ret = lc898124ep3_boot(ois);
+		ret = lc898124ep3_boot(ois, program, module_id);
 	if (!ret)
 		return 0;
 
 power_off:
 	lc898124ep3_power_off(ois);
-	return dev_err_probe(dev, ret, "failed to start OIS firmware\n");
+	return ret;
+}
+
+static int lc898124ep3_runtime_resume(struct device *dev)
+{
+	struct lc898124ep3 *ois = to_lc898124ep3(dev_get_drvdata(dev));
+	const struct lc898124ep3_program *program, *fallback;
+	u16 module_id = 0;
+	int ret;
+
+	scoped_guard(mutex, &ois->lock)
+		program = ois->program;
+	if (!program)
+		return -ENODEV;
+
+	ret = lc898124ep3_run_program(dev, ois, program, &module_id);
+	if (ret == -ENODEV) {
+		fallback = lc898124ep3_bmi160_fallback(ois, program, module_id);
+		if (fallback) {
+			dev_info(dev, "detected BMI160 OIS module 0x%04x, retrying with %s\n",
+				 module_id, fallback->name);
+			fsleep(10000);
+			ret = lc898124ep3_run_program(dev, ois, fallback, NULL);
+			if (!ret) {
+				scoped_guard(mutex, &ois->lock) {
+					WRITE_ONCE(ois->gyro, LC898124EP3_GYRO_BMI160);
+					WRITE_ONCE(ois->program, fallback);
+				}
+				return 0;
+			}
+		}
+	}
+
+	return ret ? dev_err_probe(dev, ret, "failed to start OIS firmware\n") : 0;
 }
 
 static int lc898124ep3_runtime_suspend(struct device *dev)
@@ -720,10 +779,12 @@ static int lc898124ep3_parse_gyro(struct device *dev, struct lc898124ep3 *ois)
 	if (!of_property_read_string(dev_of_node(dev), "oneplus,gyro-type", &gyro_name)) {
 		if (!strcmp(gyro_name, "bmi160")) {
 			ois->gyro = LC898124EP3_GYRO_BMI160;
+			ois->gyro_explicit = true;
 			return 0;
 		}
 		if (!strcmp(gyro_name, "lsm6dsm")) {
 			ois->gyro = LC898124EP3_GYRO_LSM6DSM;
+			ois->gyro_explicit = true;
 			return 0;
 		}
 		return -EINVAL;
@@ -734,6 +795,7 @@ static int lc898124ep3_parse_gyro(struct device *dev, struct lc898124ep3 *ois)
 		    gyro_id != LC898124EP3_GYRO_BMI160)
 			return -EINVAL;
 		ois->gyro = gyro_id;
+		ois->gyro_explicit = true;
 	}
 
 	return 0;
@@ -764,8 +826,12 @@ static int lc898124ep3_link_gyro(struct device *dev, struct lc898124ep3 *ois)
 		if (device_is_bound(&master->dev)) {
 			struct v4l2_subdev *master_sd = i2c_get_clientdata(master);
 
-			if (master_sd)
-				ois->gyro = to_lc898124ep3(master_sd)->gyro;
+			if (master_sd) {
+				struct lc898124ep3 *master_ois = to_lc898124ep3(master_sd);
+
+				ois->gyro = READ_ONCE(master_ois->gyro);
+				ois->gyro_explicit = master_ois->gyro_explicit;
+			}
 			ret = 0;
 		}
 		device_unlock(&master->dev);

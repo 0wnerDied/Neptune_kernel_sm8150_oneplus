@@ -70,6 +70,8 @@
 #define IMX471_LINK_FREQ_DEFAULT		200000000LL
 #define IMX471_EXT_CLK				19200000
 #define IMX471_GUACAMOLE_VANA_UV		3300000
+#define IMX471_GUACAMOLE_VDIG_UV		1056000
+#define IMX471_GUACAMOLE_VDIG_LOAD_UA		1050000
 #define IMX471_GUACAMOLE_FW		"sony/imx471-guacamole-sunny.bin"
 #define IMX471_GUACAMOLE_MODES		"sony/imx471-guacamole-sunny-modes.bin"
 #define IMX471_GUACAMOLE_INIT_BYTES	(153 * CAMX_SENSOR_FW_BYTE_WRITE_SIZE)
@@ -752,12 +754,24 @@ static void imx471_guacamole_disable_supplies(struct imx471 *sensor,
 	int ret;
 
 	while (enabled) {
+		struct regulator *supply;
+
 		enabled--;
-		ret = regulator_disable(sensor->supplies[enabled].consumer);
+		supply = sensor->supplies[enabled].consumer;
+		ret = regulator_disable(supply);
 		if (ret)
 			dev_err(sensor->dev, "failed to disable %s: %d\n",
 				imx471_supply_name[enabled], ret);
-		if (enabled == IMX471_SUPPLY_VANA) {
+		if (enabled == IMX471_SUPPLY_VDIG) {
+			ret = regulator_set_load(supply, 0);
+			if (ret)
+				dev_err(sensor->dev, "failed to clear digital load: %d\n",
+					ret);
+			ret = regulator_set_voltage(supply, 0, INT_MAX);
+			if (ret)
+				dev_err(sensor->dev, "failed to release digital voltage: %d\n",
+					ret);
+		} else if (enabled == IMX471_SUPPLY_VANA) {
 			ret = gpiod_set_value_cansleep(sensor->vana_enable_gpio, 0);
 			if (ret)
 				dev_err(sensor->dev, "failed to close analogue gate: %d\n",
@@ -797,9 +811,27 @@ static int imx471_guacamole_power_on(struct imx471 *sensor)
 
 	/* The analogue gate and rail must be on before VDIG and VIF. */
 	for (enabled = 0; enabled < sensor->num_supplies; enabled++) {
-		ret = regulator_enable(sensor->supplies[enabled].consumer);
-		if (ret)
+		struct regulator *supply = sensor->supplies[enabled].consumer;
+
+		if (enabled == IMX471_SUPPLY_VDIG) {
+			ret = regulator_set_voltage(supply, IMX471_GUACAMOLE_VDIG_UV,
+						    IMX471_GUACAMOLE_VDIG_UV);
+			if (ret)
+				goto disable_supplies;
+			ret = regulator_set_load(supply, IMX471_GUACAMOLE_VDIG_LOAD_UA);
+			if (ret) {
+				regulator_set_voltage(supply, 0, INT_MAX);
+				goto disable_supplies;
+			}
+		}
+		ret = regulator_enable(supply);
+		if (ret) {
+			if (enabled == IMX471_SUPPLY_VDIG) {
+				regulator_set_load(supply, 0);
+				regulator_set_voltage(supply, 0, INT_MAX);
+			}
 			goto disable_supplies;
+		}
 		if (enabled == IMX471_SUPPLY_VANA) {
 			ret = gpiod_set_value_cansleep(sensor->vana_enable_gpio, 1);
 			if (ret) {
