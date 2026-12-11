@@ -10,10 +10,16 @@
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/property.h>
 #include <linux/unaligned.h>
 
 #include <linux/power/bq27xxx_battery.h>
+
+#define BQ27XXX_CONTROL_REG		0x00
+#define BQ27XXX_CMD_DEVICE_TYPE		0x0001
+#define BQ27411_DEVICE_TYPE		0x0421
+#define BQ27541_DEVICE_TYPE		0x0541
 
 static DEFINE_IDA(battery_id);
 
@@ -187,6 +193,34 @@ static const char *bq27xxx_battery_i2c_name(struct device *dev, const char *mode
 	return name ?: ERR_PTR(-ENOMEM);
 }
 
+static int bq27xxx_detect_guacamole_gauge(struct bq27xxx_device_info *di)
+{
+	int ret, type;
+
+	ret = di->bus.write(di, BQ27XXX_CONTROL_REG, BQ27XXX_CMD_DEVICE_TYPE,
+			    false);
+	if (ret < 0)
+		return dev_err_probe(di->dev, -EPROBE_DEFER,
+				     "failed to request fuel gauge ID: %d\n", ret);
+
+	usleep_range(1000, 1500);
+	type = di->bus.read(di, BQ27XXX_CONTROL_REG, false);
+	if (type < 0)
+		return dev_err_probe(di->dev, -EPROBE_DEFER,
+				     "failed to read fuel gauge ID: %d\n", type);
+
+	switch (type) {
+	case BQ27411_DEVICE_TYPE:
+		di->chip = BQ27411;
+		return 0;
+	case BQ27541_DEVICE_TYPE:
+		return 0;
+	default:
+		return dev_err_probe(di->dev, -ENODEV,
+				     "unknown fuel gauge ID %#04x\n", type);
+	}
+}
+
 static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 {
 	const struct i2c_device_id *id = i2c_client_get_device_id(client);
@@ -210,6 +244,14 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 	di->bus.write = bq27xxx_battery_i2c_write;
 	di->bus.read_bulk = bq27xxx_battery_i2c_bulk_read;
 	di->bus.write_bulk = bq27xxx_battery_i2c_bulk_write;
+
+	/* The two Guacamole gauges share one DT node and I2C address. */
+	if (di->chip == BQ27541 && of_machine_is_compatible("oneplus,guacamole") &&
+	    of_device_is_compatible(dev_of_node(di->dev), "ti,bq27541")) {
+		ret = bq27xxx_detect_guacamole_gauge(di);
+		if (ret)
+			return ret;
+	}
 
 	ret = bq27xxx_battery_setup(di);
 	if (ret)
