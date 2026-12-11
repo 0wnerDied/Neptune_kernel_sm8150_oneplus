@@ -266,6 +266,7 @@ struct aw8697 {
 	unsigned int audio_idle_ticks;
 	bool audio_active;
 	unsigned int gun_type;
+	unsigned int gun_mode;
 	unsigned int bullet_nr;
 	enum aw8697_cmd pending_cmd;
 	u64 cmd_seq;
@@ -1351,6 +1352,7 @@ static void aw8697_audio_reset_locked(struct aw8697 *aw, bool clear_gun)
 	WRITE_ONCE(aw->audio_cnt, 0);
 	if (clear_gun) {
 		WRITE_ONCE(aw->gun_type, 0xff);
+		WRITE_ONCE(aw->gun_mode, 0);
 		WRITE_ONCE(aw->bullet_nr, 0);
 	}
 }
@@ -2337,6 +2339,8 @@ static ssize_t ignore_store_store(struct device *dev,
 	return count;
 }
 static DEVICE_ATTR_RW(ignore_store);
+static DEVICE_ATTR(ignore_sync, 0644, ignore_store_show, ignore_store_store);
+static DEVICE_ATTR(waveform_index, 0644, index_show, index_store);
 
 static ssize_t rtp_show(struct device *dev, struct device_attribute *attr,
 			char *buf)
@@ -2593,6 +2597,31 @@ static ssize_t bullet_nr_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(bullet_nr);
 
+static ssize_t gun_mode_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct aw8697 *aw = aw8697_from_led(dev);
+
+	return sysfs_emit(buf, "0x%02x\n", READ_ONCE(aw->gun_mode));
+}
+
+static ssize_t gun_mode_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct aw8697 *aw = aw8697_from_led(dev);
+	unsigned int val;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &val);
+	if (ret)
+		return ret;
+
+	guard(spinlock_irqsave)(&aw->cmd_lock);
+	WRITE_ONCE(aw->gun_mode, val);
+	return count;
+}
+static DEVICE_ATTR_RW(gun_mode);
+
 static struct attribute *aw8697_attrs[] = {
 	&dev_attr_activate.attr,
 	&dev_attr_activate_mode.attr,
@@ -2601,10 +2630,12 @@ static struct attribute *aw8697_attrs[] = {
 	&dev_attr_duration.attr,
 	&dev_attr_f0_cali_data.attr,
 	&dev_attr_gain.attr,
+	&dev_attr_gun_mode.attr,
 	&dev_attr_gun_type.attr,
 	&dev_attr_haptic_audio.attr,
 	&dev_attr_haptic_feedback_disable.attr,
 	&dev_attr_ignore_store.attr,
+	&dev_attr_ignore_sync.attr,
 	&dev_attr_index.attr,
 	&dev_attr_level.attr,
 	&dev_attr_loop.attr,
@@ -2615,6 +2646,7 @@ static struct attribute *aw8697_attrs[] = {
 	&dev_attr_state.attr,
 	&dev_attr_vmax.attr,
 	&dev_attr_vmax_mv.attr,
+	&dev_attr_waveform_index.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(aw8697);
