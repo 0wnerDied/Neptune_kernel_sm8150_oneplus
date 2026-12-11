@@ -9,6 +9,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/qcom_early_wdt.h>
 #include <linux/reboot.h>
 #include <linux/reboot-mode.h>
 #include <linux/regmap.h>
@@ -43,7 +44,10 @@ struct qcom_pon {
 	/* Serialize probe and reboot writes to PS_HOLD. */
 	struct mutex ps_hold_lock;
 	long reason_shift;
+	u32 bootloader_magic;
 };
+
+static struct qcom_pon *qcom_pon_dev;
 
 static void qcom_pon_disable_key_s2_reset(struct qcom_pon *pon)
 {
@@ -147,6 +151,17 @@ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 	return ret;
 }
 
+void qcom_pon_set_bootloader_mode(void)
+{
+	struct qcom_pon *pon = smp_load_acquire(&qcom_pon_dev);
+
+	if (!pon || pon->reason_shift == NO_REASON_SHIFT)
+		return;
+
+	qcom_pon_reboot_mode_write(&pon->reboot_mode, pon->bootloader_magic);
+}
+EXPORT_SYMBOL_GPL(qcom_pon_set_bootloader_mode);
+
 static int qcom_pon_probe(struct platform_device *pdev)
 {
 	struct qcom_pon *pon;
@@ -171,6 +186,9 @@ static int qcom_pon_probe(struct platform_device *pdev)
 		return error;
 
 	reason_shift = (long)of_device_get_match_data(&pdev->dev);
+	pon->bootloader_magic = 0x2;
+	of_property_read_u32(pdev->dev.of_node, "mode-bootloader",
+			     &pon->bootloader_magic);
 
 	if (reason_shift != NO_REASON_SHIFT) {
 		pon->reboot_mode.dev = &pdev->dev;
@@ -206,6 +224,9 @@ static int qcom_pon_probe(struct platform_device *pdev)
 				 "failed to arm PS_HOLD warm reset: %d\n",
 				 error);
 	}
+
+	if (reason_shift != NO_REASON_SHIFT)
+		smp_store_release(&qcom_pon_dev, pon);
 
 	platform_set_drvdata(pdev, pon);
 	return devm_of_platform_populate(&pdev->dev);

@@ -10,7 +10,11 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/panic.h>
 #include <linux/platform_device.h>
+#include <linux/qcom_early_wdt.h>
+#include <linux/reboot.h>
+#include <linux/sched/debug.h>
 #include <linux/watchdog.h>
 
 enum wdt_reg {
@@ -68,7 +72,13 @@ struct qcom_wdt *to_qcom_wdt(struct watchdog_device *wdd)
 static irqreturn_t qcom_wdt_isr(int irq, void *arg)
 {
 	struct watchdog_device *wdd = arg;
+	struct qcom_wdt *wdt = to_qcom_wdt(wdd);
 
+	/*
+	 * Pet the watchdog before notifying pretimeout so panic() has a full
+	 * timeout window to flush pstore and complete panic_timeout reboot.
+	 */
+	writel(1, wdt_addr(wdt, WDT_RST));
 	watchdog_notify_pretimeout(wdd);
 
 	return IRQ_HANDLED;
@@ -103,6 +113,16 @@ static void qcom_wdt_stop_action(void *data)
 static int qcom_wdt_ping(struct watchdog_device *wdd)
 {
 	struct qcom_wdt *wdt = to_qcom_wdt(wdd);
+
+	if (qcom_early_wdt_userspace_stalled()) {
+		writel(1, wdt_addr(wdt, WDT_RST));
+		pr_emerg("qcom-wdt: userspace boot stall, dumping blocked tasks\n");
+		show_state_filter(TASK_UNINTERRUPTIBLE);
+		qcom_pon_set_bootloader_mode();
+		qcom_early_wdt_set_fastboot_cookie();
+		reboot_mode = REBOOT_WARM;
+		panic("qcom-wdt: userspace boot stall");
+	}
 
 	writel(1, wdt_addr(wdt, WDT_RST));
 	return 0;
@@ -344,6 +364,8 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	if (wdt->wdd.pretimeout >= wdt->wdd.timeout)
 		wdt->wdd.pretimeout = wdt->wdd.timeout / 2;
 
+	qcom_early_wdt_handoff();
+
 	if (irq > 0) {
 		ret = devm_request_irq(dev, irq, qcom_wdt_isr, 0,
 				       "wdt_bark", &wdt->wdd);
@@ -408,7 +430,17 @@ static struct platform_driver qcom_watchdog_driver = {
 		.pm		= &qcom_wdt_pm_ops,
 	},
 };
-module_platform_driver(qcom_watchdog_driver);
+static int __init qcom_wdt_init(void)
+{
+	return platform_driver_register(&qcom_watchdog_driver);
+}
+late_initcall_sync(qcom_wdt_init);
+
+static void __exit qcom_wdt_exit(void)
+{
+	platform_driver_unregister(&qcom_watchdog_driver);
+}
+module_exit(qcom_wdt_exit);
 
 MODULE_DESCRIPTION("QCOM KPSS Watchdog Driver");
 MODULE_LICENSE("GPL v2");

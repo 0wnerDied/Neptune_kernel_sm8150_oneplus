@@ -17,6 +17,7 @@
 #include <linux/extable.h>
 #include <linux/module.h>
 #include <linux/pstore_ram.h>
+#include <linux/qcom_early_wdt.h>
 #include <linux/proc_fs.h>
 #include <linux/binfmts.h>
 #include <linux/kernel.h>
@@ -1369,11 +1370,15 @@ int __init_or_module do_one_initcall(initcall_t fn)
 		return -EPERM;
 
 	do_trace_initcall_start(fn);
-	if (system_state < SYSTEM_RUNNING)
+	if (system_state < SYSTEM_RUNNING) {
 		ramoops_boot_trace("> %pS\n", fn);
+		qcom_early_wdt_pet();
+	}
 	ret = fn();
-	if (system_state < SYSTEM_RUNNING)
+	if (system_state < SYSTEM_RUNNING) {
 		ramoops_boot_trace("< %pS %d\n", fn, ret);
+		qcom_early_wdt_pet();
+	}
 	do_trace_initcall_finish(fn, ret);
 
 	msgbuf[0] = 0;
