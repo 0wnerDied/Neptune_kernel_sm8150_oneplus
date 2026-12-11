@@ -26,6 +26,10 @@
 #define SLIDER_BOOT_SYNC_FIRST_S	5
 #define SLIDER_BOOT_SYNC_SECOND_S	15
 
+static bool emit_fkeys;
+module_param(emit_fkeys, bool, 0444);
+MODULE_PARM_DESC(emit_fkeys, "Emit KEY_F1/KEY_F2/KEY_F3 events on slider transitions");
+
 enum oneplus_slider_contact {
 	SLIDER_SILENT,
 	SLIDER_VIBRATE,
@@ -93,7 +97,7 @@ static void oneplus_slider_report(struct oneplus_slider *slider, bool force)
 	char state_env[sizeof("STATE=USB=0\nUSB-HOST=0\n(null)=0")];
 	char *envp[3] = { name, state_env, NULL };
 	unsigned long active = 0;
-	unsigned int pos, key;
+	unsigned int pos;
 	int ret;
 
 	guard(mutex)(&slider->lock);
@@ -129,12 +133,15 @@ static void oneplus_slider_report(struct oneplus_slider *slider, bool force)
 		return;
 	}
 
-	key = oneplus_slider_state_to_key(pos);
-	if (slider->input && key != KEY_RESERVED) {
-		input_report_key(slider->input, key, 1);
-		input_sync(slider->input);
-		input_report_key(slider->input, key, 0);
-		input_sync(slider->input);
+	if (slider->input) {
+		unsigned int key = oneplus_slider_state_to_key(pos);
+
+		if (key != KEY_RESERVED) {
+			input_report_key(slider->input, key, 1);
+			input_sync(slider->input);
+			input_report_key(slider->input, key, 0);
+			input_sync(slider->input);
+		}
 	}
 
 	slider->reported = active;
@@ -282,9 +289,12 @@ static int oneplus_slider_probe(struct platform_device *pdev)
 			return ret;
 	}
 
-	ret = oneplus_slider_setup_input(dev, slider);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to register slider input device\n");
+	if (emit_fkeys) {
+		ret = oneplus_slider_setup_input(dev, slider);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to register slider input device\n");
+	}
 
 	ret = oneplus_slider_setup_proc(dev, slider);
 	if (ret)
