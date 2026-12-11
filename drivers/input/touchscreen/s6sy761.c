@@ -76,7 +76,7 @@
 #define S6SY761_PROXIMITY_STATUS_FAR	0x2e
 
 /* firmware status */
-#define S6SY761_FW_OK			0x80
+#define S6SY761_FW_OK			BIT(7)
 
 /*
  * the functionalities are put as a reference
@@ -1029,7 +1029,7 @@ static int s6sy761_init_application(struct s6sy761_data *sdata)
 				       S6SY761_FIRMWARE_INTEGRITY);
 	if (ret < 0)
 		return ret;
-	if (ret != S6SY761_FW_OK)
+	if (!(ret & S6SY761_FW_OK))
 		return -ENODEV;
 
 	/* enable touch + palm + wet functionality (0x0061) */
