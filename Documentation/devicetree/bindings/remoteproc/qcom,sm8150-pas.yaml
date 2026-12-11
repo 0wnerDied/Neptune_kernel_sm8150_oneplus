@@ -101,11 +101,11 @@ allOf:
         compatible:
           contains:
             enum:
+              - qcom,qcs615-adsp-pas
+              - qcom,qcs615-cdsp-pas
               - qcom,sc8180x-adsp-pas
               - qcom,sc8180x-cdsp-pas
               - qcom,sc8180x-slpi-pas
-              - qcom,sm8150-adsp-pas
-              - qcom,sm8150-cdsp-pas
               - qcom,sm8150-slpi-pas
               - qcom,sm8250-adsp-pas
               - qcom,sm8250-cdsp-pas
@@ -116,12 +116,6 @@ allOf:
           maxItems: 5
         interrupt-names:
           maxItems: 5
-    else:
-      properties:
-        interrupts:
-          minItems: 6
-        interrupt-names:
-          minItems: 6
 
   - if:
       properties:
@@ -150,6 +144,10 @@ allOf:
             - qcom,sm8150-mpss-pas
     then:
       properties:
+        interrupts:
+          minItems: 6
+        interrupt-names:
+          minItems: 6
         power-domains:
           items:
             - description: CX power domain
