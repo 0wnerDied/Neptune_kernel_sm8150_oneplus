@@ -115,27 +115,8 @@ static int qcom_pon_set_ps_hold_type(struct qcom_pon *pon, u8 type)
 	return ret ?: enable_ret;
 }
 
-static int qcom_pon_reboot_notify(struct notifier_block *nb,
-				  unsigned long action, void *data)
-{
-	struct qcom_pon *pon = container_of(nb, struct qcom_pon, reboot_nb);
-	int ret = 0;
-
-	guard(mutex)(&pon->ps_hold_lock);
-
-	if (action == SYS_HALT || action == SYS_POWER_OFF)
-		ret = qcom_pon_set_ps_hold_type(pon, PON_POWER_OFF_SHUTDOWN);
-	else if (action == SYS_RESTART &&
-		 reboot_mode != REBOOT_WARM && !oops_in_progress)
-		ret = qcom_pon_set_ps_hold_type(pon, PON_POWER_OFF_HARD_RESET);
-
-	if (ret)
-		dev_err(pon->dev, "failed to configure PS_HOLD reset: %d\n", ret);
-	return NOTIFY_DONE;
-}
-
 static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
-				    unsigned int magic)
+				      unsigned int magic)
 {
 	struct qcom_pon *pon = container_of
 			(reboot, struct qcom_pon, reboot_mode);
@@ -149,6 +130,54 @@ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 		dev_err(pon->dev, "update reboot mode bits failed\n");
 
 	return ret;
+}
+
+static bool qcom_pon_is_abnormal_restart(const char *cmd)
+{
+	if (!cmd)
+		return false;
+
+	return strstr(cmd, "failed") || strstr(cmd, "fatal") ||
+	       strstr(cmd, "panic") || strstr(cmd, "rescue") ||
+	       strstr(cmd, "watchdog") || strstr(cmd, "abort");
+}
+
+static int qcom_pon_reboot_notify(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct qcom_pon *pon = container_of(nb, struct qcom_pon, reboot_nb);
+	const char *cmd = data;
+	int ret = 0;
+
+	guard(mutex)(&pon->ps_hold_lock);
+
+	if (action == SYS_HALT || action == SYS_POWER_OFF) {
+		ret = qcom_pon_set_ps_hold_type(pon, PON_POWER_OFF_SHUTDOWN);
+	} else if (action == SYS_RESTART) {
+		if (qcom_pon_is_abnormal_restart(cmd)) {
+			dev_emerg(pon->dev,
+				  "abnormal restart '%s': warm reset to fastboot\n",
+				  cmd);
+			if (pon->reason_shift != NO_REASON_SHIFT)
+				qcom_pon_reboot_mode_write(&pon->reboot_mode,
+							   pon->bootloader_magic);
+			qcom_early_wdt_set_fastboot_cookie();
+			reboot_mode = REBOOT_WARM;
+			ret = qcom_pon_set_ps_hold_type(pon,
+							PON_POWER_OFF_WARM_RESET);
+		} else if (reboot_mode == REBOOT_WARM || oops_in_progress ||
+			   (cmd && !strcmp(cmd, "bootloader"))) {
+			ret = qcom_pon_set_ps_hold_type(pon,
+							PON_POWER_OFF_WARM_RESET);
+		} else {
+			ret = qcom_pon_set_ps_hold_type(pon,
+							PON_POWER_OFF_HARD_RESET);
+		}
+	}
+
+	if (ret)
+		dev_err(pon->dev, "failed to configure PS_HOLD reset: %d\n", ret);
+	return NOTIFY_DONE;
 }
 
 void qcom_pon_set_bootloader_mode(void)

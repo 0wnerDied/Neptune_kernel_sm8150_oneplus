@@ -2,15 +2,21 @@
 
 #include <linux/arm-smccc.h>
 #include <linux/atomic.h>
+#include <linux/bits.h>
 #include <linux/cleanup.h>
+#include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/ioport.h>
+#include <linux/limits.h>
+#include <linux/minmax.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/panic.h>
+#include <linux/panic_notifier.h>
 #include <linux/pstore_ram.h>
 #include <linux/qcom_early_wdt.h>
 #include <linux/reboot.h>
@@ -30,6 +36,38 @@
 #define IMEM_RESTART_REASON_OFF		0x65c
 #define IMEM_MAGIC_BOOTLOADER		0x77665500U
 
+#define PMIC_ARB_VERSION		0x0000U
+#define PMIC_ARB_VERSION_V5_MIN		0x50000000U
+#define PMIC_ARB_VERSION_V7_MIN		0x70000000U
+#define PMIC_ARB_FEATURES		0x0004U
+#define PMIC_ARB_FEATURES_PERIPH_MASK	GENMASK(10, 0)
+#define PMIC_ARB_MAX_PERIPHS		512U
+#define PMIC_ARB_REG_CHNL(n)		(0x900U + 4U * (n))
+#define PMIC_ARB_PPID_SHIFT		8U
+#define PMIC_ARB_PPID_MASK		GENMASK(11, 0)
+#define PMIC_ARB_OWNERSHIP(n)		(0x700U + 4U * (n))
+#define SPMI_OWNERSHIP_MASK		0x7U
+
+#define PMIC_ARB_CMD			0x00U
+#define PMIC_ARB_STATUS			0x08U
+#define PMIC_ARB_WDATA0			0x10U
+#define PMIC_ARB_RDATA0			0x18U
+#define PMIC_ARB_OP_EXT_WRITEL		0U
+#define PMIC_ARB_OP_EXT_READL		1U
+#define PMIC_ARB_STATUS_DONE		BIT(0)
+#define PMIC_ARB_STATUS_ERR_MASK	GENMASK(3, 1)
+#define PMIC_ARB_TIMEOUT_US		1000U
+
+#define PM8150_PON_PPID			0x008U
+#define PON_PS_HOLD_RST_CTL		0x5aU
+#define PON_PS_HOLD_RST_CTL2		0x5bU
+#define PON_SOFT_RB_SPARE		0x8fU
+#define PON_RESET_EN			BIT(7)
+#define PON_POWER_OFF_MASK		0x0fU
+#define PON_POWER_OFF_WARM_RESET	0x01U
+#define PON_GEN2_REASON_MASK		GENMASK(7, 1)
+#define PON_GEN2_BOOTLOADER		(0x2U << 1)
+
 #define QCOM_SCM_SVC_BOOT		0x01U
 #define QCOM_SCM_BOOT_SDI_CONFIG	0x09U
 #define QCOM_SCM_BOOT_SET_DLOAD_MODE	0x10U
@@ -46,9 +84,196 @@ module_param(boot_rescue_sec, uint, 0644);
 
 static void __iomem *early_wdt_base;
 static void __iomem *early_imem_base;
+static void __iomem *early_pon_wr_base;
+static void __iomem *early_pon_rd_base;
 static int early_wdt_irq;
 static atomic_t early_wdt_active = ATOMIC_INIT(0);
 static atomic_t boot_rescue_armed = ATOMIC_INIT(0);
+
+static int qcom_early_pon_wait_done(void __iomem *chan)
+{
+	u32 timeout = PMIC_ARB_TIMEOUT_US;
+
+	while (timeout--) {
+		u32 status = readl_relaxed(chan + PMIC_ARB_STATUS);
+
+		if (status & PMIC_ARB_STATUS_DONE)
+			return (status & PMIC_ARB_STATUS_ERR_MASK) ? -EIO : 0;
+		udelay(1);
+	}
+
+	return -ETIMEDOUT;
+}
+
+static int qcom_early_pon_read_byte(u8 reg, u8 *val)
+{
+	u32 cmd = (PMIC_ARB_OP_EXT_READL << 27) | ((u32)reg << 4);
+	int ret;
+
+	if (!early_pon_rd_base)
+		return -ENODEV;
+
+	writel_relaxed(cmd, early_pon_rd_base + PMIC_ARB_CMD);
+	ret = qcom_early_pon_wait_done(early_pon_rd_base);
+	if (ret)
+		return ret;
+
+	*val = readl_relaxed(early_pon_rd_base + PMIC_ARB_RDATA0) & 0xffU;
+	return 0;
+}
+
+static int qcom_early_pon_write_byte(u8 reg, u8 val)
+{
+	u32 cmd = (PMIC_ARB_OP_EXT_WRITEL << 27) | ((u32)reg << 4);
+
+	if (!early_pon_wr_base)
+		return -ENODEV;
+
+	writel_relaxed(val, early_pon_wr_base + PMIC_ARB_WDATA0);
+	writel_relaxed(cmd, early_pon_wr_base + PMIC_ARB_CMD);
+	return qcom_early_pon_wait_done(early_pon_wr_base);
+}
+
+static int qcom_early_pon_update_bits(u8 reg, u8 mask, u8 val)
+{
+	u8 cur;
+	int ret;
+
+	ret = qcom_early_pon_read_byte(reg, &cur);
+	if (ret)
+		return ret;
+
+	return qcom_early_pon_write_byte(reg, (cur & ~mask) | (val & mask));
+}
+
+static void qcom_early_pon_arm_warm_reset(void)
+{
+	if (!early_pon_wr_base || !early_pon_rd_base)
+		return;
+
+	if (qcom_early_pon_update_bits(PON_PS_HOLD_RST_CTL2, PON_RESET_EN, 0))
+		return;
+
+	/* Wait 10 PMIC sleep clock cycles (~305 us) plus 50% margin. */
+	udelay(500);
+
+	qcom_early_pon_update_bits(PON_PS_HOLD_RST_CTL, PON_POWER_OFF_MASK,
+				   PON_POWER_OFF_WARM_RESET);
+	qcom_early_pon_update_bits(PON_PS_HOLD_RST_CTL2, PON_RESET_EN,
+				   PON_RESET_EN);
+}
+
+static void qcom_early_pon_set_reboot_reason(u8 reason)
+{
+	if (!early_pon_wr_base || !early_pon_rd_base)
+		return;
+
+	qcom_early_pon_update_bits(PON_SOFT_RB_SPARE, PON_GEN2_REASON_MASK,
+				   reason);
+}
+
+static void __init qcom_early_pon_init(void)
+{
+	struct device_node *spmi_np __free(device_node) = NULL;
+	struct resource core_res, chnls_res, obsrvr_res, cnfg_res;
+	void __iomem *core_base, *cnfg_base;
+	int core_idx, chnls_idx, obsrvr_idx, cnfg_idx;
+	u32 ee = 0, ver, apid_count, i, apid = PMIC_ARB_MAX_PERIPHS;
+	resource_size_t wr_off, rd_off;
+
+	spmi_np = of_find_compatible_node(NULL, NULL, "qcom,spmi-pmic-arb");
+	if (!spmi_np || !of_device_is_available(spmi_np))
+		return;
+
+	core_idx = of_property_match_string(spmi_np, "reg-names", "core");
+	chnls_idx = of_property_match_string(spmi_np, "reg-names", "chnls");
+	obsrvr_idx = of_property_match_string(spmi_np, "reg-names", "obsrvr");
+	cnfg_idx = of_property_match_string(spmi_np, "reg-names", "cnfg");
+	if (core_idx < 0 || chnls_idx < 0 || obsrvr_idx < 0 || cnfg_idx < 0)
+		return;
+
+	if (of_address_to_resource(spmi_np, core_idx, &core_res) ||
+	    of_address_to_resource(spmi_np, chnls_idx, &chnls_res) ||
+	    of_address_to_resource(spmi_np, obsrvr_idx, &obsrvr_res) ||
+	    of_address_to_resource(spmi_np, cnfg_idx, &cnfg_res))
+		return;
+
+	of_property_read_u32(spmi_np, "qcom,ee", &ee);
+
+	/*
+	 * Map without requesting iomem regions so spmi-pmic-arb can claim
+	 * them later via devm_platform_ioremap_resource_byname().
+	 */
+	core_base = ioremap(core_res.start, resource_size(&core_res));
+	cnfg_base = ioremap(cnfg_res.start, resource_size(&cnfg_res));
+	if (!core_base || !cnfg_base) {
+		if (core_base)
+			iounmap(core_base);
+		if (cnfg_base)
+			iounmap(cnfg_base);
+		return;
+	}
+
+	ver = readl_relaxed(core_base + PMIC_ARB_VERSION);
+	if (ver >= PMIC_ARB_VERSION_V5_MIN && ver < PMIC_ARB_VERSION_V7_MIN) {
+		apid_count = readl_relaxed(core_base + PMIC_ARB_FEATURES) &
+			     PMIC_ARB_FEATURES_PERIPH_MASK;
+		apid_count = min_t(u32, apid_count, PMIC_ARB_MAX_PERIPHS);
+
+		for (i = 0; i < apid_count; i++) {
+			u32 chnl_off = PMIC_ARB_REG_CHNL(i);
+			u32 own_off = PMIC_ARB_OWNERSHIP(i);
+			u32 regval, ppid, owner;
+
+			if (chnl_off + 4U > resource_size(&core_res) ||
+			    own_off + 4U > resource_size(&cnfg_res))
+				break;
+
+			regval = readl_relaxed(core_base + chnl_off);
+			if (!regval)
+				continue;
+
+			ppid = (regval >> PMIC_ARB_PPID_SHIFT) &
+			       PMIC_ARB_PPID_MASK;
+			owner = readl_relaxed(cnfg_base + own_off) &
+				SPMI_OWNERSHIP_MASK;
+			if (ppid == PM8150_PON_PPID && owner == ee) {
+				apid = i;
+				break;
+			}
+		}
+	}
+
+	iounmap(cnfg_base);
+	iounmap(core_base);
+
+	if (apid >= PMIC_ARB_MAX_PERIPHS)
+		return;
+
+	wr_off = (resource_size_t)0x10000UL * apid;
+	rd_off = (resource_size_t)0x10000UL * ee + 0x80UL * apid;
+	if (wr_off + 0x100UL > resource_size(&chnls_res) ||
+	    rd_off + 0x80UL > resource_size(&obsrvr_res))
+		return;
+
+	early_pon_wr_base = ioremap(chnls_res.start + wr_off, 0x100);
+	early_pon_rd_base = ioremap(obsrvr_res.start + rd_off, 0x80);
+	if (!early_pon_wr_base || !early_pon_rd_base) {
+		if (early_pon_wr_base) {
+			iounmap(early_pon_wr_base);
+			early_pon_wr_base = NULL;
+		}
+		if (early_pon_rd_base) {
+			iounmap(early_pon_rd_base);
+			early_pon_rd_base = NULL;
+		}
+		return;
+	}
+
+	qcom_early_pon_arm_warm_reset();
+	qcom_early_pon_set_reboot_reason(PON_GEN2_BOOTLOADER);
+	ramoops_boot_trace("EARLY_PON warm_reset apid=%u\n", apid);
+}
 
 static void qcom_early_smc(unsigned long fid, unsigned long arginfo,
 			   u64 arg0, u64 arg1, struct arm_smccc_res *res)
@@ -97,11 +322,12 @@ static void qcom_early_disable_dload_and_sdi(void)
 
 void qcom_early_wdt_set_fastboot_cookie(void)
 {
-	if (!early_imem_base)
-		return;
-
 	qcom_early_disable_dload_and_sdi();
-	writel(IMEM_MAGIC_BOOTLOADER, early_imem_base + IMEM_RESTART_REASON_OFF);
+	if (early_imem_base)
+		writel(IMEM_MAGIC_BOOTLOADER,
+		       early_imem_base + IMEM_RESTART_REASON_OFF);
+	qcom_early_pon_arm_warm_reset();
+	qcom_early_pon_set_reboot_reason(PON_GEN2_BOOTLOADER);
 	dsb(sy);
 }
 
@@ -125,6 +351,12 @@ void qcom_early_wdt_handoff(void)
 		iounmap(early_wdt_base);
 		early_wdt_base = NULL;
 	}
+
+	qcom_early_pon_set_reboot_reason(0);
+	if (early_imem_base)
+		writel(0, early_imem_base + IMEM_RESTART_REASON_OFF);
+	dsb(sy);
+	ramoops_boot_trace("EARLY_WDT handoff ok\n");
 }
 
 void qcom_early_wdt_cancel_boot_rescue(void)
@@ -140,6 +372,22 @@ bool qcom_early_wdt_userspace_stalled(void)
 
 	return ktime_get_boottime_seconds() >= boot_rescue_sec;
 }
+
+static int qcom_early_wdt_panic_notify(struct notifier_block *nb,
+				       unsigned long action, void *data)
+{
+	qcom_early_wdt_pet();
+	ramoops_boot_trace("!!! PANIC: %s\n",
+			   data ? (const char *)data : "unknown");
+	reboot_mode = REBOOT_WARM;
+	qcom_early_wdt_set_fastboot_cookie();
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block qcom_early_wdt_panic_nb = {
+	.notifier_call = qcom_early_wdt_panic_notify,
+	.priority = INT_MAX,
+};
 
 static irqreturn_t qcom_early_wdt_bark_isr(int irq, void *dev_id)
 {
@@ -182,6 +430,14 @@ static int __init qcom_early_wdt_init(void)
 
 	ramoops_boot_trace("EARLY_WDT pre_smc\n");
 	qcom_early_disable_dload_and_sdi();
+	if (early_imem_base) {
+		writel(IMEM_MAGIC_BOOTLOADER,
+		       early_imem_base + IMEM_RESTART_REASON_OFF);
+		dsb(sy);
+	}
+	qcom_early_pon_init();
+	atomic_notifier_chain_register(&panic_notifier_list,
+				       &qcom_early_wdt_panic_nb);
 
 	early_wdt_irq = irq_of_parse_and_map(np, 0);
 	if (early_wdt_irq > 0) {
