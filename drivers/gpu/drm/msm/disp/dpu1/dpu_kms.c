@@ -858,22 +858,44 @@ static struct drm_property_blob *dpu_kms_legacy_crtc_caps(struct dpu_kms *kms,
 			"hw_version=%u\n"
 			"max_linewidth=%u\n"
 			"max_blendstages=%u\n"
+			"qseed_type=qseed3\n"
+			"UBWC version=768\n"
+			"UBWC macrotile_mode=0\n"
+			"UBWC highest banking bit=2\n"
+			"UBWC swizzle=0\n"
 			"has_src_split=%u\n"
 			"max_bandwidth_low=%llu\n"
 			"max_bandwidth_high=%llu\n"
+			"min_core_ib=%llu\n"
+			"min_llcc_ib=%llu\n"
+			"min_dram_ib=%llu\n"
 			"max_mdp_clk=%llu\n"
+			"core_ib_ff=6.0\n"
+			"core_clk_ff=1.0\n"
+			"comp_ratio_rt=NV12/5/1/1.23 AB24/5/1/1.23 XB24/5/1/1.23\n"
+			"comp_ratio_nrt=NV12/5/1/1.25 AB24/5/1/1.25 XB24/5/1/1.25\n"
+			"dest_scale_prefill_lines=3\n"
+			"undersized_prefill_lines=2\n"
+			"macrotile_prefill_lines=4\n"
+			"yuv_nv12_prefill_lines=8\n"
+			"linear_prefill_lines=1\n"
+			"downscaling_prefill_lines=1\n"
+			"xtra_prefill_lines=2\n"
+			"amortizable_threshold=25\n"
 			"min_prefill_lines=%u\n"
-			"core_ib_ff=%u.%02u\n"
-			"core_clk_ff=%u.%02u\n",
+			"num_mnoc_ports=2\n"
+			"axi_bus_width=32\n"
+			"sec_ui_blendstage=10\n"
+			"ubwc_bw_calc_ver=1\n"
+			"use_baselayer_for_stage=0\n",
 			hw_version, caps->max_mixer_width,
 			caps->max_mixer_blendstages - DPU_STAGE_0,
 			caps->has_src_split,
 			1000ULL * perf->max_bw_low, 1000ULL * perf->max_bw_high,
-			kms->perf.max_core_clk_rate, perf->min_prefill_lines,
-			perf->bw_inefficiency_factor / 100,
-			perf->bw_inefficiency_factor % 100,
-			perf->clk_inefficiency_factor / 100,
-			perf->clk_inefficiency_factor % 100);
+			1000ULL * perf->min_core_ib,
+			1000ULL * perf->min_llcc_ib,
+			1000ULL * perf->min_dram_ib,
+			kms->perf.max_core_clk_rate, perf->min_prefill_lines);
 	if (!info)
 		return ERR_PTR(-ENOMEM);
 
@@ -885,6 +907,8 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms, u32 hw_version)
 	static const struct drm_prop_enum_list fb_translation_modes[] = {
 		{ 0, "non_sec" },
 		{ 1, "sec" },
+		{ 2, "non_sec_direct_translation" },
+		{ 3, "sec_direct_translation" },
 	};
 	struct drm_device *dev;
 	struct drm_property_blob *crtc_caps = NULL;
@@ -1285,14 +1309,13 @@ static int dpu_kms_drain_boot_display(struct dpu_kms *dpu_kms)
 {
 	struct dpu_rm *rm = &dpu_kms->rm;
 	struct dpu_hw_intf *intf = dpu_rm_get_intf(rm, INTF_1);
-	int i, ret;
+	bool reset_any = false;
+	int i, drain_ret, ret;
 
 	if (!intf)
 		return -ENODEV;
 
-	ret = dpu_hw_intf_drain_boot_stream(intf);
-	if (!ret)
-		return 0;
+	drain_ret = dpu_hw_intf_drain_boot_stream(intf);
 
 	for (i = 0; i < ARRAY_SIZE(rm->ctl_blks); i++) {
 		struct dpu_hw_blk *blk = rm->ctl_blks[i];
@@ -1308,9 +1331,19 @@ static int dpu_kms_drain_boot_display(struct dpu_kms *dpu_kms)
 		ret = ctl->ops.reset(ctl);
 		if (ret)
 			return ret;
+
+		if (ctl->ops.reset_intf_cfg)
+			ctl->ops.reset_intf_cfg(ctl, NULL);
+		else if (ctl->ops.clear_all_blendstages)
+			ctl->ops.clear_all_blendstages(ctl);
+
+		reset_any = true;
 	}
 
-	return ret;
+	if (drain_ret && !reset_any)
+		return drain_ret;
+
+	return 0;
 }
 
 static int dpu_kms_hw_init(struct msm_kms *kms)

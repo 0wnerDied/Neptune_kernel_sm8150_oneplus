@@ -682,6 +682,31 @@ static void dpu_hw_ctl_reset_intf_cfg_v1(struct dpu_hw_ctl *ctx,
 	 * proper teardown of the writeback session but upon further
 	 * validation, this can be extended to all interfaces.
 	 */
+	if (!cfg) {
+		if (ctx->ops.clear_all_blendstages)
+			ctx->ops.clear_all_blendstages(ctx);
+
+		if (ctx->ops.set_active_lms)
+			ctx->ops.set_active_lms(ctx, NULL);
+
+		if (ctx->ops.set_active_fetch_pipes)
+			ctx->ops.set_active_fetch_pipes(ctx, NULL);
+
+		if (ctx->ops.set_active_pipes)
+			ctx->ops.set_active_pipes(ctx, NULL);
+
+		DPU_REG_WRITE(c, CTL_TOP, 0);
+		DPU_REG_WRITE(c, CTL_INTF_ACTIVE, 0);
+		DPU_REG_WRITE(c, CTL_INTF_MASTER, 0);
+		DPU_REG_WRITE(c, CTL_WB_ACTIVE, 0);
+		DPU_REG_WRITE(c, CTL_CWB_ACTIVE, 0);
+		DPU_REG_WRITE(c, CTL_DSC_ACTIVE, 0);
+		DPU_REG_WRITE(c, CTL_MERGE_3D_ACTIVE, 0);
+		DPU_REG_WRITE(c, CTL_CDM_ACTIVE, 0);
+		DPU_REG_WRITE(c, CTL_FETCH_PIPE_ACTIVE, 0);
+		return;
+	}
+
 	if (cfg->merge_3d) {
 		merge3d_active = DPU_REG_READ(c, CTL_MERGE_3D_ACTIVE);
 		merge3d_active &= ~BIT(cfg->merge_3d - MERGE_3D_0);
