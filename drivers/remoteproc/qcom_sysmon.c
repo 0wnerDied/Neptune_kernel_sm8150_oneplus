@@ -38,7 +38,6 @@ struct qcom_sysmon {
 
 	struct rpmsg_endpoint *ept;
 	struct completion comp;
-	struct completion ind_comp;
 	struct completion shutdown_comp;
 	struct completion ssctl_comp;
 	struct mutex lock;
@@ -291,7 +290,7 @@ static void sysmon_ind_cb(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
 {
 	struct qcom_sysmon *sysmon = container_of(qmi, struct qcom_sysmon, qmi);
 
-	complete(&sysmon->ind_comp);
+	complete(&sysmon->shutdown_comp);
 }
 
 static const struct qmi_msg_handler qmi_indication_handler[] = {
@@ -313,10 +312,6 @@ static bool ssctl_request_shutdown_wait(struct qcom_sysmon *sysmon)
 	if (ret)
 		return true;
 
-	ret = try_wait_for_completion(&sysmon->ind_comp);
-	if (ret)
-		return true;
-
 	dev_err(sysmon->dev, "timeout waiting for shutdown ack\n");
 	return false;
 }
@@ -334,7 +329,6 @@ static bool ssctl_request_shutdown(struct qcom_sysmon *sysmon)
 	bool acked = false;
 	int ret;
 
-	reinit_completion(&sysmon->ind_comp);
 	reinit_completion(&sysmon->shutdown_comp);
 	ret = qmi_txn_init(&sysmon->qmi, &txn, ssctl_shutdown_resp_ei, &resp);
 	if (ret < 0) {
@@ -639,7 +633,6 @@ struct qcom_sysmon *qcom_add_sysmon_subdev(struct rproc *rproc,
 	sysmon->ssctl_instance = ssctl_instance;
 
 	init_completion(&sysmon->comp);
-	init_completion(&sysmon->ind_comp);
 	init_completion(&sysmon->shutdown_comp);
 	init_completion(&sysmon->ssctl_comp);
 	mutex_init(&sysmon->lock);
