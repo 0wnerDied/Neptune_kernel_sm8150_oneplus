@@ -1241,6 +1241,7 @@ extern const struct adreno_gpudev adreno_a611_gpudev;
 
 extern int adreno_wake_nice;
 extern unsigned int adreno_wake_timeout;
+extern u32 adreno_slice_mask_override;
 
 int adreno_start(struct kgsl_device *device, int priority);
 long adreno_ioctl(struct kgsl_device_private *dev_priv,
