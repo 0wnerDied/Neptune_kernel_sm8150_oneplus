@@ -7,12 +7,12 @@
 #define UFS_IOCTL_QUERY		0x5388
 
 /**
- * struct ufs_ioctl_query_data - Qualcomm UFS descriptor query
+ * struct ufs_ioctl_query_data - Qualcomm UFS query
  * @opcode: query operation
- * @idn: descriptor identifier
+ * @idn: descriptor or attribute identifier
  * @reserved: padding byte
  * @buf_size: buffer capacity, updated to the returned descriptor length
- * @buffer: descriptor bytes
+ * @buffer: descriptor bytes or native-endian attribute value
  */
 struct ufs_ioctl_query_data {
 	__u32 opcode;

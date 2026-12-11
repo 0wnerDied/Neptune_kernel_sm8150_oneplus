@@ -9722,17 +9722,39 @@ static struct ufs_hba_variant_params ufs_hba_vps = {
 	.ondemand_data.downdifferential	= 5,
 };
 
+/* The boot HAL submits the boot attribute on the XBL partition's own LU. */
+static int ufshcd_set_boot_lun(struct scsi_device *sdev, u32 boot_lun)
+{
+	struct ufs_hba *hba = shost_priv(sdev->host);
+	u8 id;
+	int ret;
+
+	if ((boot_lun != 1 && boot_lun != 2) || scsi_is_wlun(sdev->lun))
+		return -EINVAL;
+
+	ret = ufshcd_read_unit_desc_param(hba, sdev->lun,
+					  UNIT_DESC_PARAM_BOOT_LUN_ID, &id, 1);
+	if (ret)
+		return ret;
+	if (id != boot_lun)
+		return -EINVAL;
+
+	return ufshcd_query_attr_retry(hba, UPIU_QUERY_OPCODE_WRITE_ATTR,
+				       QUERY_ATTR_IDN_BOOT_LU_EN, 0, 0, &boot_lun);
+}
+
 /*
  * Qualcomm's SM8150 RPMB listener discovers its device through SCSI SG.
  * It reads three descriptor prefixes through the legacy UFS query ABI.
  */
-static int ufshcd_rpmb_query_ioctl(struct scsi_device *sdev, unsigned int cmd,
+static int ufshcd_qcom_query_ioctl(struct scsi_device *sdev, unsigned int cmd,
 				   void __user *arg)
 {
 	struct ufs_ioctl_query_data __user *data = arg;
 	struct ufs_hba *hba = shost_priv(sdev->host);
 	struct ufs_ioctl_query_data query;
 	u8 desc[32] = {};
+	u32 boot_lun = 0;
 	int len = sizeof(desc);
 	int min_len;
 	u8 index = 0;
@@ -9742,28 +9764,36 @@ static int ufshcd_rpmb_query_ioctl(struct scsi_device *sdev, unsigned int cmd,
 	    !of_device_is_compatible(hba->dev->of_node, "qcom,sm8150-ufshc"))
 		return -ENOIOCTLCMD;
 
-	if (sdev->lun != ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN))
-		return -EINVAL;
-
 	if (copy_from_user(&query, data, sizeof(query)))
 		return -EFAULT;
-	if (query.opcode != UPIU_QUERY_OPCODE_READ_DESC ||
-	    query.buf_size != sizeof(desc))
+	if (query.buf_size != sizeof(desc))
 		return -EINVAL;
 
-	switch (query.idn) {
-	case QUERY_DESC_IDN_DEVICE:
-		min_len = DEVICE_DESC_PARAM_DEVICE_SUB_CLASS + 1;
-		break;
-	case QUERY_DESC_IDN_GEOMETRY:
-		min_len = GEOMETRY_DESC_PARAM_RPMB_RW_SIZE + 1;
-		break;
-	case QUERY_DESC_IDN_UNIT:
-		min_len = RPMB_UNIT_DESC_PARAM_LOGICAL_BLK_COUNT + sizeof(__be64);
-		index = UFS_UPIU_RPMB_WLUN;
-		break;
-	default:
-		return -EINVAL;
+	if (query.opcode == UPIU_QUERY_OPCODE_WRITE_ATTR) {
+		if (query.idn != QUERY_ATTR_IDN_BOOT_LU_EN ||
+		    !of_machine_is_compatible("oneplus,guacamole"))
+			return -EINVAL;
+		if (copy_from_user(&boot_lun, data->buffer, sizeof(boot_lun)))
+			return -EFAULT;
+	} else {
+		if (query.opcode != UPIU_QUERY_OPCODE_READ_DESC ||
+		    sdev->lun != ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_RPMB_WLUN))
+			return -EINVAL;
+
+		switch (query.idn) {
+		case QUERY_DESC_IDN_DEVICE:
+			min_len = DEVICE_DESC_PARAM_DEVICE_SUB_CLASS + 1;
+			break;
+		case QUERY_DESC_IDN_GEOMETRY:
+			min_len = GEOMETRY_DESC_PARAM_RPMB_RW_SIZE + 1;
+			break;
+		case QUERY_DESC_IDN_UNIT:
+			min_len = RPMB_UNIT_DESC_PARAM_LOGICAL_BLK_COUNT + sizeof(__be64);
+			index = UFS_UPIU_RPMB_WLUN;
+			break;
+		default:
+			return -EINVAL;
+		}
 	}
 
 	down(&hba->host_sem);
@@ -9776,14 +9806,19 @@ static int ufshcd_rpmb_query_ioctl(struct scsi_device *sdev, unsigned int cmd,
 	if (ret)
 		goto unlock;
 
-	ret = ufshcd_query_descriptor_retry(hba, UPIU_QUERY_OPCODE_READ_DESC,
-					    query.idn, index, 0, desc, &len);
+	if (query.opcode == UPIU_QUERY_OPCODE_WRITE_ATTR)
+		ret = ufshcd_set_boot_lun(sdev, boot_lun);
+	else
+		ret = ufshcd_query_descriptor_retry(hba, UPIU_QUERY_OPCODE_READ_DESC,
+						    query.idn, index, 0, desc, &len);
 	ufshcd_rpm_put_sync(hba);
 
 unlock:
 	up(&hba->host_sem);
 	if (ret)
 		return ret < 0 ? ret : -EIO;
+	if (query.opcode == UPIU_QUERY_OPCODE_WRITE_ATTR)
+		return 0;
 	if (len < min_len || len > sizeof(desc) ||
 	    desc[QUERY_DESC_DESC_TYPE_OFFSET] != query.idn)
 		return -EIO;
@@ -9819,9 +9854,9 @@ static const struct scsi_host_template ufshcd_driver_template = {
 	.eh_device_reset_handler = ufshcd_eh_device_reset_handler,
 	.eh_host_reset_handler   = ufshcd_eh_host_reset_handler,
 	.eh_timed_out		= ufshcd_eh_timed_out,
-	.ioctl			= ufshcd_rpmb_query_ioctl,
+	.ioctl			= ufshcd_qcom_query_ioctl,
 #ifdef CONFIG_COMPAT
-	.compat_ioctl		= ufshcd_rpmb_query_ioctl,
+	.compat_ioctl		= ufshcd_qcom_query_ioctl,
 #endif
 	.this_id		= -1,
 	.sg_tablesize		= SG_ALL,

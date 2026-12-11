@@ -69,6 +69,7 @@
 #include <scsi/scsi_host.h>
 #include <scsi/scsi_ioctl.h>
 #include <scsi/scsicam.h>
+#include <uapi/scsi/ufs/ioctl.h>
 #include <scsi/scsi_common.h>
 
 #include "sd.h"
@@ -1760,6 +1761,9 @@ static int sd_ioctl(struct block_device *bdev, blk_mode_t mode,
 	if (error)
 		return error;
 
+	/* UFS queries can select the boot LU. Match the sg write check. */
+	if (cmd == UFS_IOCTL_QUERY && !(mode & BLK_OPEN_WRITE))
+		return -EPERM;
 	if (is_sed_ioctl(cmd))
 		return sed_ioctl(sdkp->opal_dev, cmd, p);
 	return scsi_ioctl(sdp, mode & BLK_OPEN_WRITE, cmd, p);
