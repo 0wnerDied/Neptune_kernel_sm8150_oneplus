@@ -99,7 +99,7 @@ enum dash_mcu_event {
 	DASH_DAEMON_ADAPTER_ID = 0x5f,
 };
 
-/* Two reply bits followed by the zero device bit for BQ27541. */
+/* Bits 2:1 carry the reply and bit 0 identifies the fuel gauge. */
 enum dash_mcu_reply {
 	DASH_MCU_CURRENT_LIMIT = 0x2,
 	DASH_MCU_ALLOW = 0x4,
@@ -149,6 +149,7 @@ struct oneplus_dash {
 	struct pinctrl_state *rx_pins;
 	struct pinctrl_state *tx_pins;
 	struct power_supply *gauge;
+	u8 gauge_type;
 	struct power_supply *input_supply;
 	struct iio_channel *connector_therm;
 	unsigned long connector_deadline;
@@ -1049,6 +1050,7 @@ static void dash_unregister_input_notifier(void *data)
 static int dash_reply(struct oneplus_dash *dash, enum dash_mcu_event event,
 		      enum dash_mcu_reply reply)
 {
+	u8 bits = reply | dash->gauge_type;
 	int i, ret, restore_ret;
 
 	if (dash->event.code != event)
@@ -1066,7 +1068,7 @@ static int dash_reply(struct oneplus_dash *dash, enum dash_mcu_event event,
 		goto restore;
 
 	for (i = 2; i >= 0; i--) {
-		ret = gpiod_set_value_cansleep(dash->data, !!(reply & BIT(i)));
+		ret = gpiod_set_value_cansleep(dash->data, !!(bits & BIT(i)));
 		if (ret)
 			break;
 		ret = gpiod_set_value_cansleep(dash->clock, 0);
@@ -1509,6 +1511,10 @@ static int dash_probe(struct i2c_client *client)
 			return dev_err_probe(dev, PTR_ERR(dash->gauge), "fuel gauge\n");
 		if (!dash->gauge)
 			return -EPROBE_DEFER;
+		ret = bq27xxx_dash_device_type(dash->gauge);
+		if (ret < 0)
+			return dev_err_probe(dev, ret, "unsupported fuel gauge\n");
+		dash->gauge_type = ret;
 		if (!device_link_add(dev, dash->gauge->dev.parent,
 				     DL_FLAG_AUTOREMOVE_CONSUMER))
 			return -EINVAL;

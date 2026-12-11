@@ -785,6 +785,22 @@ static enum power_supply_property bq27545_props[] = {
 	POWER_SUPPLY_PROP_MANUFACTURER,
 };
 
+static enum power_supply_property bq27411_props[] = {
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_CURRENT_AVG,
+	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
+	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_TECHNOLOGY,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_CHARGE_NOW,
+	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+	POWER_SUPPLY_PROP_MANUFACTURER,
+};
+
 static enum power_supply_property bq27421_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_PRESENT,
@@ -799,7 +815,6 @@ static enum power_supply_property bq27421_props[] = {
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_MANUFACTURER,
 };
-#define bq27411_props bq27421_props
 #define bq27425_props bq27421_props
 #define bq27441_props bq27421_props
 #define bq27621_props bq27421_props
@@ -2259,9 +2274,31 @@ static int bq27541_read_charge_unlocked(struct bq27xxx_device_info *di,
 	return bq27xxx_battery_read_rc(di, val);
 }
 
+static struct bq27xxx_device_info *bq27xxx_get_oneplus_gauge(struct power_supply *psy)
+{
+	struct bq27xxx_device_info *di;
+
+	if (!psy || psy->desc->get_property != bq27xxx_battery_get_property)
+		return ERR_PTR(-EINVAL);
+	di = power_supply_get_drvdata(psy);
+	if (di->chip != BQ27541 && di->chip != BQ27411)
+		return ERR_PTR(-EOPNOTSUPP);
+	return di;
+}
+
+int bq27xxx_dash_device_type(struct power_supply *psy)
+{
+	struct bq27xxx_device_info *di = bq27xxx_get_oneplus_gauge(psy);
+
+	if (IS_ERR(di))
+		return PTR_ERR(di);
+	return di->chip == BQ27411;
+}
+EXPORT_SYMBOL_GPL(bq27xxx_dash_device_type);
+
 /**
  * bq27541_read_remaining_charge() - read compensated remaining charge in µAh
- * @psy: BQ27541 power supply
+ * @psy: BQ27411 or BQ27541 power supply
  * @val: remaining charge or the value sampled before handing the bus to the MCU
  *
  * Return: 0 on success, or a negative error.
@@ -2271,11 +2308,9 @@ int bq27541_read_remaining_charge(struct power_supply *psy,
 {
 	struct bq27xxx_device_info *di;
 
-	if (!psy || psy->desc->get_property != bq27xxx_battery_get_property)
-		return -EINVAL;
-	di = power_supply_get_drvdata(psy);
-	if (di->chip != BQ27541)
-		return -EOPNOTSUPP;
+	di = bq27xxx_get_oneplus_gauge(psy);
+	if (IS_ERR(di))
+		return PTR_ERR(di);
 
 	guard(mutex)(&di->lock);
 	if (di->removed)
@@ -2293,7 +2328,7 @@ EXPORT_SYMBOL_GPL(bq27541_read_remaining_charge);
 
 /**
  * bq27541_read_live_current() - read current while the AP owns the gauge bus
- * @psy: BQ27541 power supply
+ * @psy: BQ27411 or BQ27541 power supply
  * @val: current in µA, positive for charging
  *
  * Return: 0 on success, or a negative error.
@@ -2303,11 +2338,9 @@ int bq27541_read_live_current(struct power_supply *psy,
 {
 	struct bq27xxx_device_info *di;
 
-	if (!psy || psy->desc->get_property != bq27xxx_battery_get_property)
-		return -EINVAL;
-	di = power_supply_get_drvdata(psy);
-	if (di->chip != BQ27541)
-		return -EOPNOTSUPP;
+	di = bq27xxx_get_oneplus_gauge(psy);
+	if (IS_ERR(di))
+		return PTR_ERR(di);
 
 	guard(mutex)(&di->lock);
 	if (di->removed)
@@ -2321,7 +2354,7 @@ EXPORT_SYMBOL_GPL(bq27541_read_live_current);
 
 /**
  * bq27541_read_charge_sample - read live battery limits while the AP owns I2C
- * @psy: BQ27541 power supply
+ * @psy: BQ27411 or BQ27541 power supply
  * @sample: battery temperature and voltage from the same AP ownership period
  *
  * Return: 0 on success, -EBUSY during an MCU lease, or another negative error.
@@ -2333,11 +2366,9 @@ int bq27541_read_charge_sample(struct power_supply *psy,
 	union power_supply_propval temp, volt;
 	int ret;
 
-	if (!psy || psy->desc->get_property != bq27xxx_battery_get_property)
-		return -EINVAL;
-	di = power_supply_get_drvdata(psy);
-	if (di->chip != BQ27541)
-		return -EOPNOTSUPP;
+	di = bq27xxx_get_oneplus_gauge(psy);
+	if (IS_ERR(di))
+		return PTR_ERR(di);
 
 	guard(mutex)(&di->lock);
 	if (di->removed)
@@ -2378,7 +2409,7 @@ static void bq27541_sample_bus(struct bq27xxx_device_info *di,
 
 /**
  * bq27541_hold_bus() - quiesce AP transfers before an external MCU takes over
- * @psy: BQ27541 supply linked as a supplier of @owner
+ * @psy: BQ27411 or BQ27541 supply linked as a supplier of @owner
  * @owner: consumer responsible for returning bus ownership to the AP
  *
  * Cache the available gauge properties while the AP still owns the bus.
@@ -2389,11 +2420,11 @@ int bq27541_hold_bus(struct power_supply *psy, struct device *owner)
 	struct bq27xxx_device_info *di;
 	struct bq27541_bus_lease *lease;
 
-	if (!psy || !owner || psy->desc->get_property != bq27xxx_battery_get_property)
+	if (!owner)
 		return -EINVAL;
-	di = power_supply_get_drvdata(psy);
-	if (di->chip != BQ27541)
-		return -EOPNOTSUPP;
+	di = bq27xxx_get_oneplus_gauge(psy);
+	if (IS_ERR(di))
+		return PTR_ERR(di);
 
 	guard(mutex)(&di->lock);
 	if (di->removed)
