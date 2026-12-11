@@ -3039,7 +3039,8 @@ static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
 		dev_err(dev, "Failed to enable vddio regulator: %d\n", ret);
 		return ret;
 	}
-	msleep(20);
+	/* The stock cold sequence has two 20 ms waits before asserting POC. */
+	msleep(ctx->supply_votes & BIT(1) ? 20 : 40);
 
 	ret = samsung_oneplus_dsc_vote_supply(ctx, 1, false);
 	if (ret < 0) {
