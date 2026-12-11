@@ -6,6 +6,7 @@
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/fs.h>
+#include <linux/qcom_early_wdt.h>
 #include <linux/uaccess.h>
 #include "internal.h"
 
@@ -19,6 +20,8 @@ static ssize_t write_pmsg(struct file *file, const char __user *buf,
 
 	if (!count)
 		return 0;
+
+	qcom_early_wdt_cancel_boot_rescue();
 
 	pstore_record_init(&record, psinfo);
 	record.type = PSTORE_TYPE_PMSG;
