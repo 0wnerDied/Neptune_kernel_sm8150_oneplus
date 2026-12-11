@@ -648,6 +648,10 @@ static const char * const rx_hph_mode_mux_text[] = {
 	"Class-H Hi-Fi Low Power"
 };
 
+static const char * const rx_hph_mode_guacamole_text[] = {
+	"CLS_H_INVALID", "CLS_H_HIFI", "CLS_H_LP", "CLS_AB", "CLS_H_LOHIFI"
+};
+
 static const char *const slim_rx_mux_text[] = {
 	"ZERO", "AIF1_PB", "AIF2_PB", "AIF3_PB", "AIF4_PB",
 };
@@ -986,6 +990,10 @@ static SOC_ENUM_SINGLE_DECL(cf_int8_2_enum, WCD934X_CDC_RX8_RX_PATH_MIX_CFG, 2,
 static const struct soc_enum rx_hph_mode_mux_enum =
 	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(rx_hph_mode_mux_text),
 			    rx_hph_mode_mux_text);
+
+static const struct soc_enum rx_hph_mode_guacamole_enum =
+	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(rx_hph_mode_guacamole_text),
+			    rx_hph_mode_guacamole_text);
 
 static const struct soc_enum slim_rx_mux_enum =
 	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(slim_rx_mux_text), slim_rx_mux_text);
@@ -3600,6 +3608,8 @@ static void wcd934x_mbhc_deinit(struct snd_soc_component *component)
 	wcd->mbhc = NULL;
 }
 
+static int wcd934x_add_board_controls(struct snd_soc_component *component);
+
 static int wcd934x_comp_probe(struct snd_soc_component *component)
 {
 	static const char * const wake_pins[] = {
@@ -3633,6 +3643,12 @@ static int wcd934x_comp_probe(struct snd_soc_component *component)
 	for (i = 0; i < NUM_CODEC_DAIS; i++)
 		INIT_LIST_HEAD(&wcd->dai[i].slim_ch_list);
 
+
+	ret = wcd934x_add_board_controls(component);
+	if (ret) {
+		wcd_clsh_ctrl_free(wcd->clsh_ctrl);
+		return ret;
+	}
 
 	ret = wcd934x_init_dmic(component);
 	if (ret) {
@@ -4769,9 +4785,6 @@ static const struct snd_kcontrol_new wcd934x_snd_controls[] = {
 	SOC_ENUM("RX INT8_1 HPF cut off", cf_int8_1_enum),
 	SOC_ENUM("RX INT8_2 HPF cut off", cf_int8_2_enum),
 
-	SOC_ENUM_EXT("RX HPH Mode", rx_hph_mode_mux_enum,
-		     wcd934x_rx_hph_mode_get, wcd934x_rx_hph_mode_put),
-
 	SOC_SINGLE("IIR1 Band1 Switch", WCD934X_CDC_SIDETONE_IIR0_IIR_CTL,
 		   0, 1, 0),
 	SOC_SINGLE("IIR1 Band2 Switch", WCD934X_CDC_SIDETONE_IIR0_IIR_CTL,
@@ -4817,6 +4830,38 @@ static const struct snd_kcontrol_new wcd934x_snd_controls[] = {
 	SOC_SINGLE_EXT("COMP8 Switch", SND_SOC_NOPM, COMPANDER_8, 1, 0,
 		       wcd934x_compander_get, wcd934x_compander_set),
 };
+
+static const struct snd_kcontrol_new wcd934x_default_hph_controls[] = {
+	SOC_ENUM_EXT("RX HPH Mode", rx_hph_mode_mux_enum,
+		     wcd934x_rx_hph_mode_get, wcd934x_rx_hph_mode_put),
+};
+
+static const struct snd_kcontrol_new wcd934x_guacamole_controls[] = {
+	SOC_ENUM_EXT("RX HPH Mode", rx_hph_mode_guacamole_enum,
+		     wcd934x_rx_hph_mode_get, wcd934x_rx_hph_mode_put),
+	SOC_SINGLE("IIR0 Enable Band1", WCD934X_CDC_SIDETONE_IIR0_IIR_CTL,
+		   0, 1, 0),
+	SOC_SINGLE("IIR0 Enable Band2", WCD934X_CDC_SIDETONE_IIR0_IIR_CTL,
+		   1, 1, 0),
+	SOC_SINGLE("IIR0 Enable Band3", WCD934X_CDC_SIDETONE_IIR0_IIR_CTL,
+		   2, 1, 0),
+	SOC_SINGLE("IIR0 Enable Band4", WCD934X_CDC_SIDETONE_IIR0_IIR_CTL,
+		   3, 1, 0),
+	SOC_SINGLE("IIR0 Enable Band5", WCD934X_CDC_SIDETONE_IIR0_IIR_CTL,
+		   4, 1, 0),
+};
+
+static int wcd934x_add_board_controls(struct snd_soc_component *component)
+{
+	if (of_machine_is_compatible("oneplus,guacamole"))
+		return snd_soc_add_component_controls(component,
+						      wcd934x_guacamole_controls,
+						      ARRAY_SIZE(wcd934x_guacamole_controls));
+
+	return snd_soc_add_component_controls(component,
+					      wcd934x_default_hph_controls,
+					      ARRAY_SIZE(wcd934x_default_hph_controls));
+}
 
 static void wcd934x_codec_enable_int_port(struct wcd_slim_codec_dai_data *dai,
 					  struct snd_soc_component *component)
