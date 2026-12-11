@@ -216,6 +216,8 @@ int drm_framebuffer_init(struct drm_device *dev,
 struct drm_framebuffer *drm_framebuffer_lookup(struct drm_device *dev,
 					       struct drm_file *file_priv,
 					       uint32_t id);
+int drm_framebuffer_close(struct drm_device *dev, struct drm_file *file_priv,
+			  u32 fb_id);
 void drm_framebuffer_remove(struct drm_framebuffer *fb);
 void drm_framebuffer_cleanup(struct drm_framebuffer *fb);
 void drm_framebuffer_unregister_private(struct drm_framebuffer *fb);
