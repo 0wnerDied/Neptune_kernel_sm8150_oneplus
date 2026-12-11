@@ -1599,28 +1599,11 @@ static struct miscdevice qseecom_misc = {
 	.fops = &qseecom_fops,
 };
 
-static int qseecom_verify_firmware(void)
-{
-	u32 version, app_id;
-	int ret;
-
-	ret = qcom_scm_qseecom_get_version(&version);
-	if (ret)
-		return ret;
-	if (!version)
-		return -ENODEV;
-
-	ret = qcom_scm_qseecom_app_get_id(KEYMASTER_NAME, &app_id);
-	if (ret)
-		return ret;
-
-	return app_id ? 0 : -EPROTO;
-}
-
 static int qseecom_legacy_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	bool rmem_init = false;
+	u32 version;
 	int ret;
 
 	if (!of_machine_is_compatible("oneplus,guacamole"))
@@ -1634,6 +1617,12 @@ static int qseecom_legacy_probe(struct platform_device *pdev)
 	if (qseecom_dev)
 		return -EBUSY;
 
+	ret = qcom_scm_qseecom_get_version(&version);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to query QSEE version\n");
+	if (!version)
+		return -ENODEV;
+
 	ret = dma_set_mask(dev, DMA_BIT_MASK(64));
 	if (ret)
 		return ret;
@@ -1645,12 +1634,6 @@ static int qseecom_legacy_probe(struct platform_device *pdev)
 		if (ret)
 			return dev_err_probe(dev, ret, "failed to init reserved memory\n");
 		rmem_init = true;
-	}
-	ret = qseecom_verify_firmware();
-	if (ret) {
-		if (rmem_init)
-			of_reserved_mem_device_release(dev);
-		return dev_err_probe(dev, ret, "preloaded Keymaster is unavailable\n");
 	}
 
 	qseecom_rmem_init = rmem_init;
