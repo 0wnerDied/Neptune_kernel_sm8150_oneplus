@@ -71,6 +71,20 @@ REQUIRED_NATIVE_DTB_NODES = (
     "/soc",
     "/soc/ufshc@1d84000",
 )
+# ABL sets one status per part. Use only hardware reached by its SM8150 table.
+GUACAMOLE_PARTIAL_GOODS = {
+    "qcom,kgsl-3d0": ("gpu", "gmu", "adreno_smmu", "gpucc"),
+    "qcom,vidc": ("venus", "videocc"),
+    # The addressless CCI lookup selects only the first controller.
+    "qcom,cam-req-mgr": (
+        "camss", "cci0", "cam_fd", "cam_jpeg", "cam_icp", "cam_lrme", "camcc",
+    ),
+    "qcom,mdss_mdp": ("mdss", "dispcc"),
+    "qcom,lpass": ("remoteproc_adsp",),
+    "qcom,turing": ("remoteproc_cdsp",),
+    "qcom,ssc": ("remoteproc_slpi",),
+}
+PART_TARGETS = "oneplus,partial-goods"
 PRESERVED_DTB_SUBTREES = (
     "/soc",
     "/chosen",
@@ -908,9 +922,29 @@ def default_dtbo_records() -> tuple[tuple[int, ...], list[DtboEntryRecord]]:
     return header, records
 
 
+def partial_goods_targets(dtb: bytes) -> dict[str, dict[str, bytes]]:
+    nodes = parse_fdt_nodes(dtb)
+    symbols = nodes["/__symbols__"]
+    parts = {}
+    for name, labels in GUACAMOLE_PARTIAL_GOODS.items():
+        targets = {}
+        for label in labels:
+            if label not in symbols:
+                continue
+            path, = decode_stringlist(symbols[label])
+            phandle = nodes[path].get("phandle")
+            if not phandle or len(phandle) != 4 or phandle in (bytes(4), b"\xff" * 4):
+                raise ValueError(f"Invalid phandle for partial goods target {path}")
+            targets[label] = phandle
+        if targets:
+            parts[name] = targets
+    return parts
+
+
 def build_identity_overlay(
     entry_root_props: dict[str, bytes],
     native_props: dict[str, bytes],
+    partial_goods: dict[str, dict[str, bytes]],
 ) -> bytes:
     root_items = tuple(
         (key, entry_root_props[key])
@@ -925,15 +959,27 @@ def build_identity_overlay(
         if key in entry_root_props:
             overlay_items.append((key, entry_root_props[key]))
 
+    fixups = []
+    children = ()
+    if is_guacamole_entry(entry_root_props):
+        parts = []
+        for name, targets in partial_goods.items():
+            props = (("status", b"okay\0"), (PART_TARGETS, b"\xff" * (4 * len(targets))))
+            parts.append(FdtNode(name, props))
+            for index, label in enumerate(targets):
+                ref = f"/fragment@0/__overlay__/soc/{name}:{PART_TARGETS}:{index * 4}"
+                fixups.append((label, ref.encode("ascii") + b"\0"))
+        children = (FdtNode("soc", (), tuple(parts)),)
+
     overlay_tree = FdtNode(
         name="",
         properties=root_items,
         children=(
-            FdtNode(name="__fixups__", properties=()),
+            FdtNode(name="__fixups__", properties=tuple(fixups)),
             FdtNode(
                 name="fragment@0",
                 properties=(("target-path", b"/\0"),),
-                children=(FdtNode(name="__overlay__", properties=tuple(overlay_items)),),
+                children=(FdtNode("__overlay__", tuple(overlay_items), children),),
             ),
         ),
     )
@@ -1069,11 +1115,16 @@ def verify_ufdt_overlays(
     records: Sequence[DtboEntryRecord],
     overlays: Sequence[bytes],
     guac_indices: Iterable[int],
+    partial_goods: dict[str, dict[str, bytes]],
 ) -> tuple[int, int]:
     guac_set = set(guac_indices)
     guac_ok = 0
     total_ok = 0
     orig_nodes = parse_fdt_nodes(dtb_path.read_bytes())
+    expected_parts = {
+        f"/soc/{name}": {"status": b"okay\0", PART_TARGETS: b"".join(targets.values())}
+        for name, targets in partial_goods.items()
+    }
     preserved_paths = [
         path
         for path in orig_nodes
@@ -1116,6 +1167,9 @@ def verify_ufdt_overlays(
                     raise AssertionError(f"Merged DTB {rec.index} lost preserved node {path}")
                 if merged_nodes[path] != orig_nodes[path]:
                     raise AssertionError(f"Merged DTB {rec.index} mutated preserved node {path}")
+            added = {p: merged_nodes[p] for p in merged_nodes.keys() - orig_nodes.keys()}
+            if added != (expected_parts if rec.index in guac_set else {}):
+                raise AssertionError(f"Unexpected firmware handoff nodes in DTBO {rec.index}")
             total_ok += 1
             if rec.index in guac_set:
                 guac_ok += 1
@@ -1271,8 +1325,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Expected {EXPECTED_DTBO_COUNT} DTBO entries, found {len(dtbo_records)}"
         )
 
+    partial_goods = partial_goods_targets(dtb_bytes)
     identity_overlays = [
-        build_identity_overlay(record.root_props, native_props)
+        build_identity_overlay(record.root_props, native_props, partial_goods)
         for record in dtbo_records
     ]
     dtbo_raw = pack_dtbo_table(dtbo_header, dtbo_records, identity_overlays)
@@ -1306,6 +1361,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reparsed_records,
             identity_overlays,
             guac_indices,
+            partial_goods,
         )
         print(
             f"UFDT overlay merge verified via {args.ufdt_apply}: "
