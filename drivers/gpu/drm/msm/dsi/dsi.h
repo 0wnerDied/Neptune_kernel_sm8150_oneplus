@@ -48,6 +48,7 @@ struct msm_dsi {
 };
 
 /* dsi manager */
+const char *msm_dsi_oneplus_panel_name(const struct device_node *np);
 int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 				   struct drm_encoder *encoder);
 int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg);

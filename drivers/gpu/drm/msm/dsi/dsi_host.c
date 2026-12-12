@@ -1887,7 +1887,7 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 		}
 	}
 
-	if (of_device_is_compatible(dsi->dev.of_node, "samsung,oneplus-dsc"))
+	if (msm_dsi_oneplus_panel_name(dsi->dev.of_node))
 		dsi_host_hold_boot_link(msm_host);
 
 	ret = dsi_dev_attach(msm_host->pdev);

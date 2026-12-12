@@ -492,13 +492,24 @@ static const struct drm_bridge_funcs dsi_mgr_bridge_funcs = {
 	.mode_valid = dsi_mgr_bridge_mode_valid,
 };
 
+const char *msm_dsi_oneplus_panel_name(const struct device_node *np)
+{
+	if (of_device_is_compatible(np, "samsung,oneplus-dsc"))
+		return "samsung dsc cmd mode oneplus dsi panel";
+	if (of_device_is_compatible(np, "samsung,s6e3fc2x01-oneplus-7"))
+		return "samsung s6e3fc2x01 cmd mode dsi panel";
+
+	return NULL;
+}
+
 static void dsi_mgr_put_connector_capabilities(struct drm_device *dev, void *data)
 {
 	drm_property_blob_put(data);
 }
 
 static int dsi_mgr_attach_panel_capabilities(struct msm_dsi *msm_dsi,
-					     struct drm_connector *connector)
+					     struct drm_connector *connector,
+					     const char *name)
 {
 	struct drm_device *dev = connector->dev;
 	struct drm_property_blob *blob;
@@ -511,8 +522,7 @@ static int dsi_mgr_attach_panel_capabilities(struct msm_dsi *msm_dsi,
 	mode = msm_dsi_host_get_mode_flags(msm_dsi->host) & MIPI_DSI_MODE_VIDEO ?
 		"video" : "command";
 	len = scnprintf(info, sizeof(info), "display type=primary\n"
-			"panel name=samsung dsc cmd mode oneplus dsi panel\n"
-			"panel mode=%s\n", mode);
+			"panel name=%s\npanel mode=%s\n", name, mode);
 
 	property = drm_property_create(dev, DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE,
 				       "capabilities", 0);
@@ -535,6 +545,7 @@ static int dsi_mgr_attach_panel_capabilities(struct msm_dsi *msm_dsi,
 struct dsi_panel_topology {
 	struct drm_property *property;
 	struct drm_property_blob *blob;
+	const char *timing;
 	unsigned long bit_clk_rate;
 };
 
@@ -548,9 +559,7 @@ static void dsi_mgr_put_panel_topology(struct drm_device *dev, void *data)
 static void dsi_mgr_update_panel_topology(struct drm_connector *connector,
 					  void *data)
 {
-	static const char format[] = "mode_name=%s\n%s"
-				     "topology=sde_dualpipe_dscmerge\n"
-				     "mdp_transfer_time_us=8000\n";
+	static const char format[] = "mode_name=%s\n%s%s";
 	struct dsi_panel_topology *topology = data;
 	struct drm_device *dev = connector->dev;
 	struct list_head *modes = &connector->modes;
@@ -561,18 +570,15 @@ static void dsi_mgr_update_panel_topology(struct drm_connector *connector,
 	char *info = NULL;
 	int ret = 0;
 
-	/*
-	 * SM8150 drives this panel through two layer mixers, two DSC
-	 * encoders and one DSI link. The Android composer associates each
-	 * topology entry with the corresponding mode in the probed list.
-	 */
+	/* The composer expects one topology record per probed mode. */
 	if (!list_empty(modes)) {
 		if (topology->bit_clk_rate)
 			scnprintf(link_rate, sizeof(link_rate), "bit_clk_rate=%lu\n",
 				  topology->bit_clk_rate);
 
 		size = array_size(list_count_nodes(modes),
-				  sizeof(format) + DRM_DISPLAY_MODE_LEN + strlen(link_rate));
+				  sizeof(format) + DRM_DISPLAY_MODE_LEN +
+				  strlen(link_rate) + strlen(topology->timing));
 		if (size <= sizeof(stack_info)) {
 			info = stack_info;
 			size = sizeof(stack_info);
@@ -582,7 +588,7 @@ static void dsi_mgr_update_panel_topology(struct drm_connector *connector,
 		if (info)
 			list_for_each_entry(mode, modes, head)
 				len += scnprintf(info + len, size - len, format,
-						 mode->name, link_rate);
+						 mode->name, link_rate, topology->timing);
 	}
 
 	drm_modeset_lock(&dev->mode_config.connection_mutex, NULL);
@@ -612,6 +618,10 @@ static int dsi_mgr_attach_panel_topology(struct msm_dsi *msm_dsi,
 	if (!topology)
 		return -ENOMEM;
 
+	/* The uncompressed OnePlus 7 uses a single mixer and the 14 ms default. */
+	topology->timing = msm_dsi_get_dsc_config(msm_dsi) ?
+		"topology=sde_dualpipe_dscmerge\nmdp_transfer_time_us=8000\n" :
+		"topology=sde_singlepipe\nmdp_transfer_time_us=14000\n";
 	topology->bit_clk_rate = msm_dsi_host_get_fixed_bit_clk_rate(msm_dsi->host);
 	topology->property = drm_property_create(dev,
 						 DRM_MODE_PROP_BLOB |
@@ -640,6 +650,7 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 	struct drm_bridge *bridge;
 	struct dsi_bridge *dsi_bridge;
 	struct drm_connector *connector;
+	const char *name;
 	int ret;
 
 	dsi_bridge = devm_drm_bridge_alloc(msm_dsi->dev->dev, struct dsi_bridge, base,
@@ -665,13 +676,15 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 		return PTR_ERR(connector);
 	}
 
-	if (!of_machine_is_compatible("oneplus,guacamole") || msm_dsi->id != DSI_0 ||
-	    !panel_bridge || !drm_bridge_is_panel(panel_bridge) ||
-	    !of_device_is_compatible(panel_bridge->of_node, "samsung,oneplus-dsc"))
+	if (msm_dsi->id != DSI_0 || !panel_bridge || !drm_bridge_is_panel(panel_bridge))
 		return 0;
 
-	ret = dsi_mgr_attach_panel_capabilities(msm_dsi, connector);
-	if (ret || !msm_dsi_get_dsc_config(msm_dsi) || msm_dsi_is_bonded_dsi(msm_dsi))
+	name = msm_dsi_oneplus_panel_name(panel_bridge->of_node);
+	if (!name)
+		return 0;
+
+	ret = dsi_mgr_attach_panel_capabilities(msm_dsi, connector, name);
+	if (ret || msm_dsi_is_bonded_dsi(msm_dsi))
 		return ret;
 
 	ret = dsi_mgr_attach_panel_topology(msm_dsi, connector);
