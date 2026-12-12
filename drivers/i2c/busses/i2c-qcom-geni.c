@@ -618,6 +618,13 @@ static void i2c_gpi_cb_result(void *cb, const struct dmaengine_result *result)
 	complete(&gi2c->done);
 }
 
+static void geni_i2c_read_go_done(void *cb, const struct dmaengine_result *result)
+{
+	/* A successful GO only retires the command. RX still owns the data. */
+	if (result->result != DMA_TRANS_NOERROR)
+		i2c_gpi_cb_result(cb, result);
+}
+
 static void geni_i2c_gpi_unmap(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
 			       void *tx_buf, dma_addr_t tx_addr,
 			       void *rx_buf, dma_addr_t rx_addr)
@@ -713,20 +720,20 @@ static int geni_i2c_gpi(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[],
 	struct geni_i2c_gpi_multi_desc_xfer *gi2c_gpi_xfer;
 	dma_cookie_t cookie;
 	u32 msg_idx;
+	bool read_go;
 
 	peripheral = config->peripheral_config;
 	gi2c_gpi_xfer = &gi2c->i2c_multi_desc_config;
 	msg_idx = gi2c_gpi_xfer->msg_idx_cnt;
+	read_go = op == I2C_WRITE && (msgs[msg_idx].flags & I2C_M_RD);
 
 	/*
 	 * Skip TX DMA mapping for a read message (I2C_M_RD) to avoid
 	 * programming an extra TX DMA TRE that would cause an unintended
 	 * write cycle on the I2C bus before the actual read operation.
 	 */
-	if (op == I2C_WRITE && msgs[msg_idx].flags & I2C_M_RD) {
-		peripheral->multi_msg = true;
+	if (read_go)
 		goto skip_tx_dma_map;
-	}
 
 	dma_buf = i2c_get_dma_safe_msg_buf(&msgs[msg_idx], 1);
 	if (!dma_buf) {
@@ -758,7 +765,7 @@ skip_tx_dma_map:
 		flags = DMA_PREP_INTERRUPT | DMA_CTRL_ACK;
 	}
 
-	/* set the length as message for rx txn */
+	peripheral->multi_msg = read_go;
 	peripheral->rx_len = msgs[msg_idx].len;
 	peripheral->op = op;
 
@@ -769,7 +776,6 @@ skip_tx_dma_map:
 	}
 
 	peripheral->set_config = 0;
-	peripheral->multi_msg = true;
 
 	if (op == I2C_WRITE)
 		dma_dirn = DMA_MEM_TO_DEV;
@@ -791,11 +797,8 @@ skip_tx_dma_map:
 		goto err_config;
 	}
 
-	desc->callback_result = i2c_gpi_cb_result;
+	desc->callback_result = read_go ? geni_i2c_read_go_done : i2c_gpi_cb_result;
 	desc->callback_param = gi2c;
-
-	if (!((msgs[msg_idx].flags & I2C_M_RD) && op == I2C_WRITE))
-		gi2c_gpi_xfer->msg_idx_cnt++;
 
 	cookie = dmaengine_submit(desc);
 	if (dma_submit_error(cookie)) {
@@ -804,6 +807,9 @@ skip_tx_dma_map:
 		ret = -EINVAL;
 		goto err_config;
 	}
+
+	if (!read_go)
+		gi2c_gpi_xfer->msg_idx_cnt++;
 
 	if (gi2c->is_tx_multi_desc_xfer) {
 		gi2c_gpi_xfer->dma_buf[msg_idx] = dma_buf;
@@ -862,7 +868,6 @@ static int geni_i2c_gpi_xfer(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[], i
 	peripheral.low_count = itr->t_low_cnt;
 	peripheral.clk_div = itr->clk_div;
 	peripheral.set_config = 1;
-	peripheral.multi_msg = false;
 
 	trace_geni_i2c_bus_setup(gi2c->se.dev, gi2c->clk_freq_out,
 				 itr->clk_div, itr->t_high_cnt,
@@ -914,8 +919,6 @@ static int geni_i2c_gpi_xfer(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[], i
 			peripheral.stretch = 1;
 
 		peripheral.addr = msgs[i].addr;
-		if (i > 0 && (!(msgs[i].flags & I2C_M_RD)))
-			peripheral.multi_msg = false;
 
 		ret =  geni_i2c_gpi(gi2c, msgs, &config,
 				    &tx_addr, &tx_buf, I2C_WRITE, gi2c->tx_c);
