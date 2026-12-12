@@ -1488,58 +1488,6 @@
 		};
 	};
 
-	pmic@2 {
-		pon@800 {
-			status = "okay";
-		};
-
-		guacamole_charger: charger@1000 {
-			compatible = "qcom,pm8150b-charger";
-			reg = <0x1000>;
-			#cooling-cells = <2>;
-			monitored-battery = <&guacamole_battery>;
-		oneplus,charge-voltage-table = <4180000 2800000>,
-					       <4300000 2500000>,
-					       <4340000 2400000>;
-			power-supplies = <&pm8150b_typec>;
-			qcom,fuel-gauge = <&fuel_gauge>;
-			qcom,fg-profile-prefix = [
-				09 00 c7 ea c4 dc 8e e2
-				3a dd 00 00 15 bc a5 8a
-				02 80 d1 92 ab 9d 47 80
-			];
-			qcom,usb-data-controller = <&usb_1_dwc3>;
-			pinctrl-names = "default";
-			pinctrl-0 = <&usb_vbus_cutoff>;
-			usb-vbus-cutoff-gpios = <&pm8150_gpios 9 GPIO_ACTIVE_HIGH>;
-			interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
-				     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>,
-				     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
-				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
-			interrupt-names = "usb-plugin", "usbin-icl-change",
-					  "chg-state-change", "usbin-src-change";
-			io-channels = <&pm8150b_adc ADC5_USB_IN_I>,
-				      <&pm8150b_adc ADC5_USB_IN_V_16>,
-				      <&pm8150b_adc ADC5_MID_CHG_DIV6>,
-				      <&usb_connector_therm>,
-				      <&pm8150_adc ADC5_AMUX_THM1_100K_PU>,
-				      <&pm8150b_adc ADC5_DIE_TEMP>;
-			io-channel-names = "usbin_i", "usbin_v", "mid_voltage",
-					   "usb-connector", "skin-therm", "die-temp";
-		};
-
-		pm8150b_bcl: battery-current-limit@1d00 {
-			compatible = "qcom,bcl-v5";
-			reg = <0x1d00>;
-			interrupts = <0x2 0x1d 0 IRQ_TYPE_EDGE_RISING>,
-				     <0x2 0x1d 1 IRQ_TYPE_EDGE_RISING>,
-				     <0x2 0x1d 2 IRQ_TYPE_EDGE_RISING>;
-			interrupt-names = "bcl-lvl0", "bcl-lvl1", "bcl-lvl2";
-			#thermal-sensor-cells = <1>;
-			wakeup-source;
-		};
-	};
-
 	pmic@3 {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -1617,6 +1565,58 @@
 			interrupt-names = "bcl-lvl0", "bcl-lvl1", "bcl-lvl2";
 			#thermal-sensor-cells = <1>;
 		};
+	};
+};
+
+&pm8150b_2 {
+	pon@800 {
+		status = "okay";
+	};
+
+	guacamole_charger: charger@1000 {
+		compatible = "qcom,pm8150b-charger";
+		reg = <0x1000>;
+		#cooling-cells = <2>;
+		monitored-battery = <&guacamole_battery>;
+		oneplus,charge-voltage-table = <4180000 2800000>,
+					       <4300000 2500000>,
+					       <4340000 2400000>;
+		power-supplies = <&pm8150b_typec>;
+		qcom,fuel-gauge = <&fuel_gauge>;
+		qcom,fg-profile-prefix = [
+			09 00 c7 ea c4 dc 8e e2
+			3a dd 00 00 15 bc a5 8a
+			02 80 d1 92 ab 9d 47 80
+		];
+		qcom,usb-data-controller = <&usb_1_dwc3>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&usb_vbus_cutoff>;
+		usb-vbus-cutoff-gpios = <&pm8150_gpios 9 GPIO_ACTIVE_HIGH>;
+		interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
+			     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>,
+			     <0x2 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
+			     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "usb-plugin", "usbin-icl-change",
+				  "chg-state-change", "usbin-src-change";
+		io-channels = <&pm8150b_adc ADC5_USB_IN_I>,
+			      <&pm8150b_adc ADC5_USB_IN_V_16>,
+			      <&pm8150b_adc ADC5_MID_CHG_DIV6>,
+			      <&usb_connector_therm>,
+			      <&pm8150_adc ADC5_AMUX_THM1_100K_PU>,
+			      <&pm8150b_adc ADC5_DIE_TEMP>;
+		io-channel-names = "usbin_i", "usbin_v", "mid_voltage",
+				   "usb-connector", "skin-therm", "die-temp";
+	};
+
+	pm8150b_bcl: battery-current-limit@1d00 {
+		compatible = "qcom,bcl-v5";
+		reg = <0x1d00>;
+		interrupts = <0x2 0x1d 0 IRQ_TYPE_EDGE_RISING>,
+			     <0x2 0x1d 1 IRQ_TYPE_EDGE_RISING>,
+			     <0x2 0x1d 2 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "bcl-lvl0", "bcl-lvl1", "bcl-lvl2";
+		#thermal-sensor-cells = <1>;
+		wakeup-source;
 	};
 };
 
