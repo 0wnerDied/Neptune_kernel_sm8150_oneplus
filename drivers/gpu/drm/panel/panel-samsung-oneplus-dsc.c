@@ -274,7 +274,7 @@ static const struct regulator_bulk_data samsung_oneplus_dsc_supplies[] = {
 static BLOCKING_NOTIFIER_HEAD(samsung_oneplus_panel_notifier);
 static ATOMIC_NOTIFIER_HEAD(samsung_oneplus_vrefresh_notifier);
 static atomic_t samsung_oneplus_power_state = ATOMIC_INIT(MSM_DPU_PANEL_ON);
-static atomic_t samsung_oneplus_vrefresh = ATOMIC_INIT(90);
+static atomic_t samsung_oneplus_vrefresh = ATOMIC_INIT(60);
 
 unsigned int oneplus_panel_get_refresh_rate(void)
 {
@@ -3028,7 +3028,7 @@ static const struct drm_display_mode samsung_oneplus_dsc_60hz_mode = {
 	.vtotal = 3120 + 400 + 28 + 1156,
 	.width_mm = 71,
 	.height_mm = 154,
-	.type = DRM_MODE_TYPE_DRIVER,
+	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
 };
 
 /* The shorter vertical blanking keeps the 90 Hz pixel clock at 60 Hz's rate. */
@@ -3044,7 +3044,7 @@ static const struct drm_display_mode samsung_oneplus_dsc_90hz_mode = {
 	.vtotal = 3120 + 4 + 4 + 8,
 	.width_mm = 71,
 	.height_mm = 154,
-	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+	.type = DRM_MODE_TYPE_DRIVER,
 };
 
 /* The panel DCS decoder configuration precedes the standard DSC PPS. */
@@ -4121,13 +4121,13 @@ static u8 samsung_oneplus_dsc_control_display(struct samsung_oneplus_dsc *ctx)
 	if (ctx->s6e3fc2x01)
 		return 0x20;
 
-	/* Default to 90 Hz when the connector has no active mode. */
+	/* Default to 60 Hz when the connector has no active mode. */
 	if (connector && connector->state && connector->state->crtc &&
 	    drm_mode_match(&connector->state->crtc->state->mode,
-			   &samsung_oneplus_dsc_60hz_mode,
+			   &samsung_oneplus_dsc_90hz_mode,
 			   DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_CLOCK))
-		return 0x20;
-	return 0x30;
+		return 0x30;
+	return 0x20;
 }
 
 /*
@@ -4175,8 +4175,8 @@ static int samsung_oneplus_dsc_get_modes(struct drm_panel *panel,
 					 struct drm_connector *connector)
 {
 	static const struct drm_display_mode * const qhd_modes[] = {
-		&samsung_oneplus_dsc_90hz_mode,
 		&samsung_oneplus_dsc_60hz_mode,
+		&samsung_oneplus_dsc_90hz_mode,
 	};
 	static const struct drm_display_mode * const fhd_modes[] = {
 		&s6e3fc2x01_mode,
@@ -4713,7 +4713,7 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 	if (ctx->s6e3fc2x01)
 		s6e3fc2x01_init_attrs(ctx);
 	ctx->connector_group.attrs = ctx->connector_attrs;
-	ctx->control_display = ctx->s6e3fc2x01 ? 0x20 : 0x30;
+	ctx->control_display = 0x20;
 	ctx->power_state = MSM_DPU_PANEL_ON;
 	ctx->legacy_power = SAMSUNG_ONEPLUS_POWER_ON;
 	ctx->dynamic_dsi_clock = ctx->s6e3fc2x01 ? S6E3FC2X01_DSI_CLK_HZ : S6E3HC2_DSI_CLK_HZ;
