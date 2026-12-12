@@ -5175,7 +5175,7 @@ static int camss_init_subdevices(struct camss *camss)
  * @src_name: name for source of the link
  * @sink_name: name for sink of the link
  */
-inline void camss_link_err(struct camss *camss,
+static void camss_link_err(struct camss *camss,
 			   const char *src_name,
 			   const char *sink_name,
 			   int ret)
