@@ -147,6 +147,8 @@
 	};
 };
 
+	/delete-property/ reg-names;
+	/delete-property/ spi-max-frequency;
 &tlmm {
 	tavil_irq: tavil-irq-state {
 		pins = "gpio123";
