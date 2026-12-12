@@ -11,6 +11,7 @@
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/ratelimit.h>
 
 #include "arm-smmu.h"
 #include "arm-smmu-qcom.h"
@@ -88,24 +89,63 @@ static struct qcom_smmu *to_qcom_smmu(struct arm_smmu_device *smmu)
 	return container_of(smmu, struct qcom_smmu, smmu);
 }
 
+static void qcom_smmu_tlb_timeout(struct arm_smmu_device *smmu, int page, u32 status)
+{
+	static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
+				      DEFAULT_RATELIMIT_BURST);
+	const struct qcom_smmu_config *cfg = to_qcom_smmu(smmu)->data->cfg;
+	u32 power, ack, progress;
+	int ret;
+
+	if (!__ratelimit(&rs))
+		return;
+
+	dev_err(smmu->dev, "TLB sync timed out on page %#x, status %#x\n", page, status);
+	if (!cfg || (!IS_ENABLED(CONFIG_ARM_SMMU_QCOM_DEBUG) &&
+		     !of_device_is_compatible(smmu->dev->of_node, "qcom,sm8150-smmu-500")))
+		return;
+
+	ret = qcom_scm_io_readl(smmu->ioaddr + cfg->reg_offset[QCOM_SMMU_TBU_PWR_STATUS],
+				&power);
+	if (!ret)
+		ret = qcom_scm_io_readl(smmu->ioaddr +
+					cfg->reg_offset[QCOM_SMMU_STATS_SYNC_INV_TBU_ACK], &ack);
+	if (!ret)
+		ret = qcom_scm_io_readl(smmu->ioaddr +
+					cfg->reg_offset[QCOM_SMMU_MMU2QSS_AND_SAFE_WAIT_CNTR],
+					&progress);
+	if (ret)
+		dev_err(smmu->dev, "failed to read TBU sync status: %d\n", ret);
+	else
+		dev_err(smmu->dev, "TBU power %#x sync/inv ack %#x progress %#x\n",
+			power, ack, progress);
+}
+
 static void qcom_smmu_tlb_sync(struct arm_smmu_device *smmu, int page,
 				int sync, int status)
 {
-	unsigned int spin_cnt, delay;
+	unsigned int spin_cnt, delay = 1, elapsed = 0;
 	u32 reg;
 
 	arm_smmu_writel(smmu, page, sync, QCOM_DUMMY_VAL);
-	for (delay = 1; delay < TLB_LOOP_TIMEOUT; delay *= 2) {
+	for (;;) {
 		for (spin_cnt = TLB_SPIN_COUNT; spin_cnt > 0; spin_cnt--) {
 			reg = arm_smmu_readl(smmu, page, status);
 			if (!(reg & ARM_SMMU_sTLBGSTATUS_GSACTIVE))
 				return;
 			cpu_relax();
 		}
+		if (elapsed >= TLB_LOOP_TIMEOUT)
+			break;
+
+		/* Poll at least once per millisecond with local IRQs masked. */
+		delay = min(delay, TLB_LOOP_TIMEOUT - elapsed);
 		udelay(delay);
+		elapsed += delay;
+		delay = min(delay * 2, 1000U);
 	}
 
-	qcom_smmu_tlb_sync_debug(smmu);
+	qcom_smmu_tlb_timeout(smmu, page, reg);
 }
 
 static void qcom_adreno_smmu_write_sctlr(struct arm_smmu_device *smmu, int idx,
