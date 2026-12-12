@@ -1825,6 +1825,12 @@ static void dsi_host_hold_boot_link(struct msm_dsi_host *msm_host)
 	if (msm_host->id || !oneplus_sm8150_machine())
 		return;
 
+	struct device_node *panel __free(device_node) =
+		of_graph_get_remote_node(dev->of_node, 1, 0);
+
+	if (!panel || !msm_dsi_oneplus_panel_name(panel))
+		return;
+
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret)
 		return;
@@ -1908,12 +1914,11 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 		}
 	}
 
-	if (msm_dsi_oneplus_panel_name(dsi->dev.of_node))
-		dsi_host_hold_boot_link(msm_host);
-
 	ret = dsi_dev_attach(msm_host->pdev);
 	if (ret) {
-		dsi_host_release_boot_link(msm_host);
+		/* A deferred component bind retries against the same host. */
+		if (ret != -EPROBE_DEFER)
+			dsi_host_release_boot_link(msm_host);
 		return ret;
 	}
 
@@ -2466,9 +2471,14 @@ int msm_dsi_host_register(struct mipi_dsi_host *host)
 	if (!msm_host->registered) {
 		host->dev = &msm_host->pdev->dev;
 		host->ops = &dsi_host_ops;
+
+		/* Panel probe can defer past the unused clock cleanup. */
+		dsi_host_hold_boot_link(msm_host);
 		ret = mipi_dsi_host_register(host);
-		if (ret)
+		if (ret) {
+			dsi_host_release_boot_link(msm_host);
 			return ret;
+		}
 
 		msm_host->registered = true;
 	}
