@@ -5154,33 +5154,6 @@ static bool f2fs_should_use_dio(struct inode *inode, struct kiocb *iocb,
 	return true;
 }
 
-#ifdef CONFIG_F2FS_IOSTAT
-static void f2fs_dio_end_bio(struct bio *bio)
-{
-	struct bio_iostat_ctx *iostat_ctx = bio->bi_private;
-	void *orig_bi_private = iostat_ctx->post_read_ctx;
-
-	iostat_update_and_unbind_ctx(bio);
-	bio->bi_private = orig_bi_private;
-	iomap_dio_bio_end_io(bio);
-}
-
-static void f2fs_dio_iostat_start(struct f2fs_sb_info *sbi, struct bio *bio)
-{
-	void *bi_private = bio->bi_private;
-
-	if (!sbi->iostat_enable)
-		return;
-
-	iostat_alloc_and_bind_ctx(sbi, bio, bi_private);
-	iostat_update_submit_ctx(bio, DATA);
-	bio->bi_end_io = f2fs_dio_end_bio;
-}
-#else
-static inline void f2fs_dio_iostat_start(struct f2fs_sb_info *sbi,
-					 struct bio *bio) {}
-#endif
-
 static int f2fs_dio_read_end_io(struct kiocb *iocb, ssize_t size, int error,
 				unsigned int flags)
 {

@@ -8,11 +8,18 @@
 
 #include <linux/fs.h>
 #include <linux/f2fs_fs.h>
+#include <linux/iomap.h>
 #include <linux/seq_file.h>
 
 #include "f2fs.h"
 #include "iostat.h"
 #include <trace/events/f2fs.h>
+
+/* Direct I/O uses iomap bios without F2FS front padding. */
+struct f2fs_dio_iostat {
+	struct bio_iostat_ctx ctx;
+	void *private;
+};
 
 static struct kmem_cache *bio_iostat_ctx_cache;
 static mempool_t *bio_iostat_ctx_pool;
@@ -245,18 +252,20 @@ void f2fs_update_iostat(struct f2fs_sb_info *sbi, struct inode *inode,
 	f2fs_record_iostat(sbi);
 }
 
-static inline void __update_iostat_latency(struct bio_iostat_ctx *iostat_ctx,
-				enum iostat_lat_type lat_type)
+void iostat_update_latency(struct bio *bio, struct bio_iostat_ctx *iostat_ctx)
 {
+	enum iostat_lat_type lat_type = READ_IO;
 	unsigned long ts_diff;
 	unsigned int page_type = iostat_ctx->type;
 	struct f2fs_sb_info *sbi = iostat_ctx->sbi;
 	struct iostat_lat_info *io_lat = sbi->iostat_io_lat;
 	unsigned long flags;
 
-	if (!sbi->iostat_enable)
+	if (!READ_ONCE(sbi->iostat_enable))
 		return;
 
+	if (op_is_write(bio_op(bio)))
+		lat_type = bio->bi_opf & REQ_SYNC ? WRITE_SYNC_IO : WRITE_ASYNC_IO;
 	ts_diff = jiffies - iostat_ctx->submit_ts;
 	if (page_type == META_FLUSH) {
 		page_type = META;
@@ -273,42 +282,37 @@ static inline void __update_iostat_latency(struct bio_iostat_ctx *iostat_ctx,
 	spin_unlock_irqrestore(&sbi->iostat_lat_lock, flags);
 }
 
-void iostat_update_and_unbind_ctx(struct bio *bio)
+static void f2fs_dio_end_bio(struct bio *bio)
 {
-	struct bio_iostat_ctx *iostat_ctx = bio->bi_private;
-	enum iostat_lat_type lat_type;
+	struct f2fs_dio_iostat *dio = bio->bi_private;
 
-	if (op_is_write(bio_op(bio))) {
-		lat_type = bio->bi_opf & REQ_SYNC ?
-				WRITE_SYNC_IO : WRITE_ASYNC_IO;
-		bio->bi_private = iostat_ctx->sbi;
-	} else {
-		lat_type = READ_IO;
-		bio->bi_private = iostat_ctx->post_read_ctx;
-	}
-
-	__update_iostat_latency(iostat_ctx, lat_type);
-	mempool_free(iostat_ctx, bio_iostat_ctx_pool);
+	iostat_update_latency(bio, &dio->ctx);
+	bio->bi_private = dio->private;
+	mempool_free(dio, bio_iostat_ctx_pool);
+	iomap_dio_bio_end_io(bio);
 }
 
-void iostat_alloc_and_bind_ctx(struct f2fs_sb_info *sbi,
-		struct bio *bio, struct bio_post_read_ctx *ctx)
+void f2fs_dio_iostat_start(struct f2fs_sb_info *sbi, struct bio *bio)
 {
-	struct bio_iostat_ctx *iostat_ctx;
-	/* Due to the mempool, this never fails. */
-	iostat_ctx = mempool_alloc(bio_iostat_ctx_pool, GFP_NOFS);
-	iostat_ctx->sbi = sbi;
-	iostat_ctx->submit_ts = 0;
-	iostat_ctx->type = 0;
-	iostat_ctx->post_read_ctx = ctx;
-	bio->bi_private = iostat_ctx;
+	struct f2fs_dio_iostat *dio;
+
+	if (!READ_ONCE(sbi->iostat_enable))
+		return;
+
+	dio = mempool_alloc(bio_iostat_ctx_pool, GFP_NOFS);
+	dio->ctx.sbi = sbi;
+	dio->ctx.submit_ts = jiffies;
+	dio->ctx.type = DATA;
+	dio->private = bio->bi_private;
+	bio->bi_private = dio;
+	bio->bi_end_io = f2fs_dio_end_bio;
 }
 
 int __init f2fs_init_iostat_processing(void)
 {
 	bio_iostat_ctx_cache =
 		kmem_cache_create("f2fs_bio_iostat_ctx",
-				  sizeof(struct bio_iostat_ctx), 0, 0, NULL);
+				  sizeof(struct f2fs_dio_iostat), 0, 0, NULL);
 	if (!bio_iostat_ctx_cache)
 		goto fail;
 	bio_iostat_ctx_pool =
