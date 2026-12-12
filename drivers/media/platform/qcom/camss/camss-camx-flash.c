@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Guacamole CamX access to the two PM8150L flash outputs. */
+/* OnePlus 7 series CamX access to the two PM8150L flash outputs. */
 
 #include <linux/bitfield.h>
 #include <linux/compat.h>
@@ -8,6 +8,7 @@
 #include <linux/leds-qcom-flash.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/overflow.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
@@ -34,8 +35,9 @@
 #define CAMX_FLASH_PMIC		0
 #define CAMX_FLASH_DELAY	1
 
-/* Signed Guacamole rear sensor slots and their aliases on one flash pair. */
-static const s8 rear_flash_slots[] = { 7, 8, -1, 9 };
+/* The rear sensors share one physical flash pair. */
+static const s8 rear_flash_slots[CAMX_SENSOR_SLOTS] = { 7, 8, -1, 9 };
+static const s8 guacamoleb_flash_slots[CAMX_SENSOR_SLOTS] = { 0, 1, -1, -1 };
 
 enum camx_flash_operation {
 	CAMX_FLASH_NOP,
@@ -90,12 +92,13 @@ struct camx_flash_node {
 
 struct camss_camx_flash {
 	struct qcom_flash_pair pair;
+	const s8 *slot_ids;
 	struct cam_flash_query_cap_info caps;
-	struct camx_flash_file *leases[ARRAY_SIZE(rear_flash_slots)];
+	struct camx_flash_file *leases[CAMX_SENSOR_SLOTS];
 	struct camx_flash_file *active;
 	u64 active_request;
 	s32 session;
-	struct video_device *nodes[ARRAY_SIZE(rear_flash_slots)];
+	struct video_device *nodes[CAMX_SENSOR_SLOTS];
 };
 
 static_assert(sizeof(struct cam_flash_query_cap_info) == 40);
@@ -110,10 +113,10 @@ static const struct camss_camx_timing_ops camx_flash_timing_ops;
 u32 camss_camx_flash_sensor_slot(struct camss_camx *camx, unsigned int slot)
 {
 	lockdep_assert_held(&camx->lock);
-	if (!camx->flash || slot >= ARRAY_SIZE(rear_flash_slots) || !camx->flash->nodes[slot])
+	if (!camx->flash || slot >= CAMX_SENSOR_SLOTS || !camx->flash->nodes[slot])
 		return U32_MAX;
 
-	return rear_flash_slots[slot];
+	return camx->flash->slot_ids[slot];
 }
 
 int camss_camx_flash_prepare(struct camss *camss)
@@ -124,13 +127,15 @@ int camss_camx_flash_prepare(struct camss *camss)
 	unsigned int i;
 	int ret;
 
-	if (!of_machine_is_compatible("oneplus,guacamole") ||
-	    !device_property_present(dev, "leds"))
+	if (!oneplus_sm8150_machine() || !device_property_present(dev, "leds"))
 		return 0;
 
 	flash = devm_kzalloc(dev, sizeof(*flash), GFP_KERNEL);
 	if (!flash)
 		return -ENOMEM;
+
+	flash->slot_ids = of_machine_is_compatible("oneplus,guacamoleb") ?
+			  guacamoleb_flash_slots : rear_flash_slots;
 
 	for (i = 0; i < ARRAY_SIZE(flash->pair.leds); i++) {
 		led = devm_of_led_get(dev, i);
@@ -670,7 +675,7 @@ static long camx_flash_ioctl(struct file *file, unsigned int cmd, unsigned long 
 		if (ctl.size != sizeof(caps))
 			return -EINVAL;
 		caps = camx->flash->caps;
-		caps.slot_info = rear_flash_slots[node->sensor_slot];
+		caps.slot_info = camx->flash->slot_ids[node->sensor_slot];
 		return copy_to_user(data, &caps, sizeof(caps)) ? -EFAULT : 0;
 	}
 
@@ -748,8 +753,8 @@ int camss_camx_flash_register(struct camss *camss, struct camss_camx *camx)
 		return 0;
 	camx->flash = flash;
 
-	for (i = 0; i < ARRAY_SIZE(rear_flash_slots); i++) {
-		if (rear_flash_slots[i] < 0)
+	for (i = 0; i < CAMX_SENSOR_SLOTS; i++) {
+		if (flash->slot_ids[i] < 0)
 			continue;
 
 		node = kzalloc_obj(*node);
