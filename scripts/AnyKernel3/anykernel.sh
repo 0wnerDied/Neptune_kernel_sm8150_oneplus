@@ -182,7 +182,8 @@ write_guacamole_partition() (
   set -o pipefail
   [ -e "$2" ] || exit 1
   stream_partition_image "$1" "$3" |
-    dd of="$2" bs=1048576 iflag=fullblock conv=notrunc,fsync status=none
+    dd of="$2" bs=1048576 iflag=fullblock conv=notrunc,fsync status=none || exit 1
+  stream_partition_image "$1" "$3" | cmp -s - "$2"
 )
 
 restore_guacamole_readonly() {
@@ -197,21 +198,29 @@ write_guacamole_boot_pair() {
   local dtbo_image="$home/dtbo.img" dtbo_backup="$home/dtbo-backup.img"
   local failed= rollback_failed=
 
+  # Resolve both names before writing. Recovery can rebuild the by-name links.
+  dtbo_block="${block%/*}/dtbo$slot"
+  if [ ! -e "$dtbo_block" ]; then
+    dtbo_block=$(find_generic_partition "dtbo$slot") ||
+      abort "DTBO partition could not be found for slot $slot. Aborting..."
+  fi
+  block=$(readlink -f "$block") && dtbo_block=$(readlink -f "$dtbo_block") &&
+    [ -e "$block" ] && [ -e "$dtbo_block" ] && [ ! "$block" -ef "$dtbo_block" ] ||
+    abort "Could not resolve distinct boot and DTBO partitions. Aborting..."
+
   boot_capacity=$(partition_capacity "$block") &&
     boot_size=$(wc -c < "$home/boot-new.img") &&
     [ "$boot_size" -le "$boot_capacity" ] ||
     abort "Invalid boot image or partition size. Aborting..."
-  [ "$(wc -c < "$bootimg")" -eq "$boot_capacity" ] ||
-    abort "Incomplete boot partition backup. Aborting..."
-
-  dtbo_block=$(find_generic_partition "dtbo$slot") ||
-    abort "DTBO partition could not be found for slot $slot. Aborting..."
+  [ "$(wc -c < "$bootimg")" -eq "$boot_capacity" ] && cmp -s "$bootimg" "$block" ||
+    abort "Could not verify the boot partition backup. Aborting..."
   dtbo_capacity=$(partition_capacity "$dtbo_block") &&
     dtbo_size=$(wc -c < "$dtbo_image") &&
     [ "$dtbo_size" -le "$dtbo_capacity" ] ||
     abort "Invalid DTBO image or partition size. Aborting..."
   dd if="$dtbo_block" of="$dtbo_backup" bs=1048576 2>/dev/null &&
-    [ "$(wc -c < "$dtbo_backup")" -eq "$dtbo_capacity" ] ||
+    [ "$(wc -c < "$dtbo_backup")" -eq "$dtbo_capacity" ] &&
+    cmp -s "$dtbo_backup" "$dtbo_block" ||
     abort "Could not back up the full DTBO partition. Aborting..."
 
   boot_ro=$(blockdev --getro "$block" 2>/dev/null) &&
