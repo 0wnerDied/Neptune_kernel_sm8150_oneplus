@@ -1,0 +1,20 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-only
+[ "$$" -eq 1 ] || exit 1
+bb=/bin/busybox
+$bb mount -t proc none /proc
+$bb mount -t sysfs none /sys
+$bb mount -t tracefs none /trace
+echo "PSCI_TEST"
+$bb cat /sys/devices/system/cpu/cpuidle/current_driver
+$bb cat /sys/module/lpm_levels/parameters/sleep_disabled
+$bb cat /sys/devices/system/cpu/cpu0/cpuidle/state1/name
+$bb sleep 1
+echo 0 >/trace/tracing_on
+echo TRACE_BEGIN
+$bb cat /trace/trace
+echo TRACE_DONE
+if $bb grep -q '^linux,dummy-virt' /sys/firmware/devicetree/base/model; then
+	echo o > /proc/sysrq-trigger
+fi
+while :; do $bb sleep 1; done
