@@ -1415,7 +1415,7 @@ size_t adreno_snapshot_gmu_mem(struct kgsl_device *device,
 
 	/* The hw fence queues are mapped as iomem in the kernel */
 	if (desc->type == SNAPSHOT_GMU_MEM_HW_FENCE)
-		memcpy_fromio(data, desc->memdesc->hostptr, desc->memdesc->size);
+		memcpy_fromio(data, desc->memdesc->iomem, desc->memdesc->size);
 	else
 		memcpy(data, desc->memdesc->hostptr, desc->memdesc->size);
 

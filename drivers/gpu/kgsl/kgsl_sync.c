@@ -6,6 +6,7 @@
 
 #include <dt-bindings/soc/qcom,ipcc.h>
 #include <linux/file.h>
+#include <linux/io.h>
 #include <linux/slab.h>
 #include <linux/sync_file.h>
 
@@ -253,7 +254,7 @@ void kgsl_hw_fence_populate_md(struct kgsl_device *device, struct kgsl_memdesc *
 {
 	md->physaddr = kgsl_msm_hw_fence.mem_descriptor.device_addr;
 	md->size = kgsl_msm_hw_fence.mem_descriptor.size;
-	md->hostptr = kgsl_msm_hw_fence.mem_descriptor.virtual_addr;
+	md->iomem = kgsl_msm_hw_fence.mem_descriptor.virtual_addr;
 }
 
 int kgsl_hw_fence_create(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
@@ -297,12 +298,22 @@ int kgsl_hw_fence_add_waiter(struct kgsl_device *device, struct dma_fence *fence
 
 bool kgsl_hw_fence_tx_slot_available(struct kgsl_device *device, u32 pending_hw_fence_count)
 {
-	void *ptr = kgsl_msm_hw_fence.mem_descriptor.virtual_addr;
-	struct msm_hw_fence_hfi_queue_header *hdr = (struct msm_hw_fence_hfi_queue_header *)
-		(ptr + sizeof(struct msm_hw_fence_hfi_queue_table_header));
-	u32 queue_size_dwords = hdr->queue_size / sizeof(u32);
-	u32 payload_size_dwords = hdr->pkt_size / sizeof(u32);
-	u32 free_entries, write_idx = hdr->write_index, read_idx = hdr->read_index;
+	void __iomem *ptr = kgsl_msm_hw_fence.mem_descriptor.virtual_addr;
+	struct msm_hw_fence_hfi_queue_header __iomem *hdr;
+	u32 queue_size_dwords, payload_size_dwords;
+	u32 free_entries, write_idx, read_idx;
+
+	if (!ptr)
+		return false;
+
+	hdr = ptr + sizeof(struct msm_hw_fence_hfi_queue_table_header);
+	queue_size_dwords = readl(&hdr->queue_size) / sizeof(u32);
+	payload_size_dwords = readl(&hdr->pkt_size) / sizeof(u32);
+	write_idx = readl(&hdr->write_index);
+	read_idx = readl(&hdr->read_index);
+	if (!payload_size_dwords || read_idx >= queue_size_dwords ||
+	    write_idx >= queue_size_dwords)
+		return false;
 
 	free_entries = read_idx <= write_idx ?
 		queue_size_dwords - (write_idx - read_idx) :

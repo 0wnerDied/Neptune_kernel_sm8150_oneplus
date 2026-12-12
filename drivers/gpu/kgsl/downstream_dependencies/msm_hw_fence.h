@@ -114,7 +114,7 @@ struct msm_hw_fence_hfi_queue_header {
  * @mem_data: Internal pointer with the attributes of the allocation.
  */
 struct msm_hw_fence_mem_addr {
-	void *virtual_addr;
+	void __iomem *virtual_addr;
 	phys_addr_t device_addr;
 	u64 size;
 	void *mem_data;

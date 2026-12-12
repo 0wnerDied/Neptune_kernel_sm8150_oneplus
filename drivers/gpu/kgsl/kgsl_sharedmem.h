@@ -65,7 +65,8 @@ struct kgsl_memdesc_ops {
 /**
  * struct kgsl_memdesc - GPU memory object descriptor
  * @pagetable: Pointer to the pagetable that the object is mapped in
- * @hostptr: Kernel virtual address
+ * @hostptr: Kernel virtual address of system memory
+ * @iomem: I/O mapping for hardware fence queues
  * @hostptr_count: Number of threads using hostptr
  * @gpuaddr: GPU virtual address
  * @physaddr: Physical address of the memory object
@@ -81,7 +82,10 @@ struct kgsl_memdesc_ops {
  */
 struct kgsl_memdesc {
 	struct kgsl_pagetable *pagetable;
-	void *hostptr;
+	union {
+		void *hostptr;
+		void __iomem *iomem;
+	};
 	u32 hostptr_count;
 	u64 gpuaddr;
 	phys_addr_t physaddr;
