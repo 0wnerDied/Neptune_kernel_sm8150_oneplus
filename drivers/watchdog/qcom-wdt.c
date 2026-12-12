@@ -79,6 +79,10 @@ static irqreturn_t qcom_wdt_isr(int irq, void *arg)
 	 * timeout window to flush pstore and complete panic_timeout reboot.
 	 */
 	writel(1, wdt_addr(wdt, WDT_RST));
+	/* The pretimeout governor is installed during core registration. */
+	if (READ_ONCE(wdt->early_handoff))
+		panic("qcom-wdt: APSS bark during handoff");
+
 	watchdog_notify_pretimeout(wdd);
 
 	return IRQ_HANDLED;
@@ -390,7 +394,7 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 
 	if (wdt->early_handoff) {
 		qcom_early_wdt_finish_handoff();
-		wdt->early_handoff = false;
+		WRITE_ONCE(wdt->early_handoff, false);
 	}
 	platform_set_drvdata(pdev, wdt);
 	return 0;
