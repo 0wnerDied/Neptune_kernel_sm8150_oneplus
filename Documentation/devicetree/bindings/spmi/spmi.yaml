@@ -22,7 +22,7 @@ description: |
 
 properties:
   $nodename:
-    pattern: "^spmi@.*"
+    pattern: '^(spmi@.*|qcom,spmi@c440000)$'
 
   "#address-cells":
     const: 2
@@ -52,6 +52,19 @@ patternProperties:
 
 required:
   - reg
+
+allOf:
+  # OxygenOS 12 matches the SM8150 arbiter by its original device path.
+  - if:
+      properties:
+        $nodename:
+          const: qcom,spmi@c440000
+    then:
+      properties:
+        compatible:
+          const: qcom,spmi-pmic-arb
+      required:
+        - compatible
 
 additionalProperties: true
 
