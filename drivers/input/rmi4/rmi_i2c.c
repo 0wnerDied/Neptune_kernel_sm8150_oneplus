@@ -178,7 +178,7 @@ static const struct rmi_transport_ops rmi_i2c_ops = {
 #ifdef CONFIG_OF
 static const struct of_device_id rmi_i2c_of_match[] = {
 	{ .compatible = "syna,rmi4-i2c" },
-	{},
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, rmi_i2c_of_match);
 #endif

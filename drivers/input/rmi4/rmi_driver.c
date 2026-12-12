@@ -1304,13 +1304,11 @@ err:
 }
 
 static struct rmi_driver rmi_physical_driver = {
-	.driver = {
-		.owner	= THIS_MODULE,
-		.name	= "rmi4_physical",
-		.bus	= &rmi_bus_type,
-		.probe = rmi_driver_probe,
-		.remove = rmi_driver_remove,
-	},
+	.driver.owner = THIS_MODULE,
+	.driver.name = "rmi4_physical",
+	.driver.bus = &rmi_bus_type,
+	.driver.probe = rmi_driver_probe,
+	.driver.remove = rmi_driver_remove,
 	.reset_handler = rmi_driver_reset_handler,
 	.clear_irq_bits = rmi_driver_clear_irq_bits,
 	.set_irq_bits = rmi_driver_set_irq_bits,
