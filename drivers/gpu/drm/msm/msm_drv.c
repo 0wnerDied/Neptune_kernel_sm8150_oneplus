@@ -908,6 +908,7 @@ static const struct drm_ioctl_desc msm_guacamole_ioctls[] = {
 
 static const struct drm_driver msm_guacamole_kms_driver = {
 	MSM_KMS_DRIVER_OPS,
+	.gem_prime_import   = msm_gem_prime_import,
 #ifdef CONFIG_DEBUG_FS
 	.debugfs_init       = msm_debugfs_init,
 #endif
