@@ -535,6 +535,8 @@ enum smb5_therm_band {
 };
 
 struct smb5_therm_state {
+	unsigned int board_ua;
+	bool board_hot;
 	unsigned int stage;
 	unsigned int panel_ua;
 	int vbat_uv;
@@ -1718,9 +1720,8 @@ static unsigned int smb5_panel_icl_ua(const struct smb_chip *chip)
 	    samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON)
 		return SMB5_RP3P0_ICL_UA;
 
-	if (chip->curve && chip->therm.sampled)
+	if (chip->curve && chip->skin_chan && chip->therm.sampled)
 		return chip->therm.panel_ua;
-
 	return SMB5_PANEL_ON_ICL_UA;
 }
 
@@ -1733,6 +1734,7 @@ static unsigned int smb5_limit_input_ua(struct smb_chip *chip, unsigned int ua)
 	if (chip->usb_therm_fault || !chip->usb_conn_sampled || !chip->therm.sampled ||
 	    chip->therm.inhibit || chip->vbus_ov)
 		ua = min_t(unsigned int, ua, SDP_CURRENT_UA);
+	ua = min(ua, chip->therm.board_ua);
 	return min3(ua, smb5_panel_icl_ua(chip), chip->usb_conn_limit_ua);
 }
 
@@ -1759,6 +1761,10 @@ static unsigned int smb5_apply_cool_down_fcc(const struct smb_chip *chip,
 		return min(fcc_ua, 2000000U);
 	if (level == 3)
 		return min(fcc_ua, 2600000U);
+	if (level == 2)
+		return min(fcc_ua, 2750000U);
+	if (level == 1)
+		return min(fcc_ua, 2900000U);
 	return fcc_ua;
 }
 
@@ -1768,7 +1774,7 @@ static unsigned int smb5_effective_fcc_ua_locked(const struct smb_chip *chip,
 	unsigned int fcc_ua = min(adapter_fcc_ua, chip->max_fcc_ua);
 
 	lockdep_assert_held(&chip->dash_icl.lock);
-	fcc_ua = min(fcc_ua, chip->therm.fcc_ua);
+	fcc_ua = min3(fcc_ua, chip->therm.fcc_ua, chip->therm.board_ua);
 	fcc_ua = min(fcc_ua, chip->usb_conn_limit_ua);
 	if (chip->usb_therm_fault || !chip->usb_conn_sampled ||
 	    !chip->therm.sampled || chip->therm.inhibit)
@@ -2640,7 +2646,7 @@ static int smb5_dash_input_ready(struct smb_chip *chip)
 	int online, present, voltage, ret;
 
 	if (!chip->usb_conn_sampled || chip->usb_therm_fault ||
-	    chip->usb_conn_limit_ua != UINT_MAX)
+	    chip->usb_conn_limit_ua != UINT_MAX || chip->therm.board_ua < SMB5_RP3P0_ICL_UA)
 		return -EAGAIN;
 
 	ret = smb5_get_usb_present(chip, &present);
@@ -3844,8 +3850,9 @@ static int smb5_read_usb_conn_temp_mc(struct smb_chip *chip, int *temp_mc)
 
 static int smb5_sync_usb_source(struct smb_chip *chip)
 {
-	bool blocked = !chip->otg_switch || chip->usb_therm_hot ||
-		       chip->usb_therm_fault || chip->usb_therm_input_fault;
+	bool blocked = !chip->otg_switch || !READ_ONCE(chip->usb_conn_sampled) ||
+		       chip->usb_therm_hot || chip->usb_therm_fault ||
+		       chip->usb_therm_input_fault;
 	int ret;
 
 	lockdep_assert_held(&chip->usb_conn_lock);
@@ -3993,7 +4000,7 @@ static void smb5_latch_connector_hot(struct smb_chip *chip)
 
 	lockdep_assert_held(&chip->dash_icl.lock);
 	if (!chip->usb_therm_hot)
-		dev_warn(chip->dev, "USB connector at %d mC, stopping power transfer\n",
+		dev_warn(chip->dev, "Thermal cutoff, USB connector at %d mC\n",
 			 chip->usb_temp_mc);
 	chip->usb_therm_hot = true;
 	chip->usb_conn_limit_ua = 0;
@@ -4004,6 +4011,57 @@ static void smb5_latch_connector_hot(struct smb_chip *chip)
 				     ret, err);
 }
 
+/* Begin derating before the selected surface and PMIC temperature limits. */
+static unsigned int smb5_board_limit(int mc, int start_mc, int end_mc)
+{
+	int ma = fixp_linear_interpolate(start_mc, 3000, end_mc, 500,
+					 clamp(mc, start_mc, end_mc));
+
+	return rounddown(ma * 1000U, SMB5_ICL_STEP_UA);
+}
+
+static bool smb5_sample_board(struct smb_chip *chip)
+{
+	struct smb5_therm_state *st = &chip->therm;
+	bool lit = !IS_REACHABLE(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC) ||
+		   samsung_oneplus_panel_get_power_state() == MSM_DPU_PANEL_ON;
+	bool dash = oneplus_dash_is_active();
+	unsigned int ua;
+	int skin = 0, die = 0, end_mc, ret, err;
+
+	lockdep_assert_held(&chip->usb_conn_lock);
+	if (!chip->skin_chan)
+		return false;
+
+	ret = iio_read_channel_processed(chip->skin_chan, &skin);
+	err = iio_read_channel_processed(chip->die_chan, &die);
+	guard(mutex)(&chip->dash_icl.lock);
+	if ((!ret && skin >= 50000) || (!err && die >= 80000))
+		st->board_hot = true;
+	else if (!ret && !err && skin > -40000 && die > -40000 &&
+		 skin < 45000 && die < 75000)
+		st->board_hot = false;
+
+	if (ret || err || skin <= -40000 || die <= -40000) {
+		ua = SDP_CURRENT_UA;
+	} else {
+		if (dash)
+			end_mc = lit ? READ_ONCE(chip->fastchg_thd) :
+				 READ_ONCE(chip->fastchg_lcdoff_thd);
+		else
+			end_mc = lit ? READ_ONCE(chip->norchg_thd) :
+				 READ_ONCE(chip->norchg_lcdoff_thd);
+		end_mc = min(end_mc, lit ? SMB5_SKIN_NORCHG_THD_DEFAULT :
+					   SMB5_SKIN_NORCHG_LCDOFF_THD_DEFAULT);
+		ua = min(smb5_board_limit(skin, end_mc - 6000, end_mc),
+			 smb5_board_limit(die, 65000, 80000));
+	}
+	if (st->board_ua == ua)
+		return false;
+	st->board_ua = ua;
+	return true;
+}
+
 static bool smb5_connector_update(struct smb_chip *chip, int temp_mc, bool fault, bool trip)
 {
 	bool was_hot, changed;
@@ -4011,9 +4069,11 @@ static bool smb5_connector_update(struct smb_chip *chip, int temp_mc, bool fault
 	int ret;
 
 	lockdep_assert_held(&chip->usb_conn_lock);
+	changed = smb5_sample_board(chip);
 	guard(mutex)(&chip->dash_icl.lock);
+	trip |= chip->therm.board_hot;
 	was_hot = chip->usb_therm_hot;
-	changed = fault != chip->usb_therm_fault || (!chip->usb_conn_sampled && !fault);
+	changed |= fault != chip->usb_therm_fault || (!chip->usb_conn_sampled && !fault);
 	chip->usb_therm_fault = fault;
 	chip->usb_conn_sampled = !fault;
 	chip->usb_temp_mc = temp_mc;
@@ -4066,7 +4126,8 @@ static void smb5_usb_therm_work(struct work_struct *work)
 		present = 1;
 	otg_active = regmap_read(chip->regmap, chip->base + SMB5_DCDC_CMD_OTG,
 				 &otg_reg) || (otg_reg & SMB5_OTG_EN_BIT);
-	if (!present && !otg_active && !chip->usb_therm_hot &&
+	if (!present && !otg_active && READ_ONCE(chip->usb_conn_sampled) &&
+	    !chip->usb_therm_hot &&
 	    !chip->usb_therm_fault && !chip->usb_therm_input_fault &&
 	    !chip->usb_source_pending) {
 		chip->usb_history.valid = false;
@@ -4363,8 +4424,11 @@ static ssize_t otg_switch_store(struct device *dev,
 		return ret;
 
 	guard(mutex)(&chip->usb_conn_lock);
-	scoped_guard(mutex, &chip->dash_icl.lock)
+	scoped_guard(mutex, &chip->dash_icl.lock) {
 		chip->otg_switch = enable;
+		if (enable)
+			chip->usb_conn_sampled = false;
+	}
 	ret = smb5_sync_usb_source(chip);
 	smb5_kick_usb_therm_work(chip);
 	return ret ?: count;
@@ -4507,15 +4571,32 @@ static ssize_t smb5_skin_thd_write(struct file *file, const char __user *buf,
 				   size_t count, loff_t *ppos)
 {
 	int *thd = pde_data(file_inode(file));
-	int val, ret;
+	char tmp[64], *cursor = tmp, *field;
+	int first = 0, prev = INT_MAX, val, n = 0;
 
-	ret = kstrtoint_from_user(buf, count, 10, &val);
-	if (ret)
-		return ret;
-	if (val < 0 || val > 100000)
+	if (!count || count >= sizeof(tmp))
 		return -EINVAL;
+	if (copy_from_user(tmp, buf, count))
+		return -EFAULT;
+	tmp[count] = '\0';
 
-	WRITE_ONCE(*thd, val);
+	/* Some vendor clients send descending trigger/recovery pairs in C. */
+	while ((field = strsep(&cursor, " \t\n"))) {
+		if (!*field)
+			continue;
+		if (kstrtoint(field, 10, &val) || val < 0)
+			return -EINVAL;
+		if (val <= 100)
+			val *= 1000;
+		if (val < 25000 || val > 100000 || val > prev)
+			return -EINVAL;
+		if (!n++)
+			first = val;
+		prev = val;
+	}
+	if (n != 1 && n != 4 && n != 6)
+		return -EINVAL;
+	WRITE_ONCE(*thd, first);
 	return count;
 }
 
@@ -4857,6 +4938,7 @@ static int smb_probe(struct platform_device *pdev)
 	chip->usb_conn_limit_ua = UINT_MAX;
 	chip->batt_limits = of_machine_is_compatible("oneplus,guacamoleb") ?
 			    &guacamoleb_limits : &guacamole_limits;
+	chip->therm.board_ua = SMB5_RP3P0_ICL_UA;
 	chip->therm.band = SMB5_THERM_NORMAL;
 	chip->therm.fcc_ua = SMB5_FCC_BOOT_SAFE_UA;
 	chip->therm.fv_uv = SMB5_FLOAT_VOLTAGE_DEFAULT_UV;
