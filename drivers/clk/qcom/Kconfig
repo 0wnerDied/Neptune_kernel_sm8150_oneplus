@@ -1873,6 +1873,17 @@ config SM_LPASSCC_6115
 	  Say Y if you want to toggle LPASS-adjacent resets within
 	  this clock controller to reset the LPASS subsystem.
 
+config SM_NPUCC_8150
+	bool "SM8150 Neural Processing Unit Clock Controller"
+	depends on ARCH_QCOM && QCOM_SMEM=y
+	select SM_GCC_8150
+	select QCOM_GDSC
+	help
+	  Support the clocks, resets and core power domain of the SM8150
+	  neural processing unit on the OnePlus 7 Pro. Select the Trion
+	  PLL programming and frequency tables for the SoC revision
+	  reported by the firmware before exposing the NPU device.
+
 config SM_TCSRCC_8550
 	tristate "SM8550 TCSR Clock Controller"
 	depends on ARM64 || COMPILE_TEST
