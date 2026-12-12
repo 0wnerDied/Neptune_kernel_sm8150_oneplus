@@ -9,21 +9,45 @@ title: Samsung S6E3FC2X01 AMOLED DDIC
 maintainers:
   - David Heidelberg <david@ixit.cz>
 
-description: The S6E3FC2X01 is display driver IC with connected panel.
+description:
+  Samsung S6E3FC2X01 drives 1080x2340 AMOLED panels over MIPI DSI.
+  The OnePlus 7 panel uses a dedicated AVDD supply and its own
+  initialization sequence for 60 Hz command mode.
 
 allOf:
   - $ref: panel-common.yaml#
+  - if:
+      properties:
+        compatible:
+          const: samsung,s6e3fc2x01-oneplus-7
+    then:
+      properties:
+        poc-supply: false
+        vci-supply: false
+      required:
+        - reg
+        - avdd-supply
+        - port
+    else:
+      properties:
+        avdd-supply: false
+      required:
+        - poc-supply
+        - vci-supply
 
 properties:
   compatible:
-    items:
-      - enum:
-            # Samsung 6.41 inch, 1080x2340 pixels, 19.5:9 ratio
-          - samsung,s6e3fc2x01-ams641rw
-      - const: samsung,s6e3fc2x01
+    oneOf:
+      - items:
+          - const: samsung,s6e3fc2x01-ams641rw
+          - const: samsung,s6e3fc2x01
+      - const: samsung,s6e3fc2x01-oneplus-7
 
   reg:
     maxItems: 1
+
+  avdd-supply:
+    description: Switched 1.8 V panel supply on the OnePlus 7
 
   poc-supply:
     description: POC regulator
@@ -37,8 +61,6 @@ properties:
 required:
   - compatible
   - reset-gpios
-  - poc-supply
-  - vci-supply
   - vddio-supply
 
 unevaluatedProperties: false
@@ -68,6 +90,28 @@ examples:
 
             port {
                 panel_in: endpoint {
+                    remote-endpoint = <&mdss_dsi0_out>;
+                };
+            };
+        };
+    };
+
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    dsi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        panel@0 {
+            compatible = "samsung,s6e3fc2x01-oneplus-7";
+            reg = <0>;
+            vddio-supply = <&vreg_l14a_1p8>;
+            avdd-supply = <&panel_avdd>;
+            reset-gpios = <&tlmm 6 GPIO_ACTIVE_LOW>;
+
+            port {
+                endpoint {
                     remote-endpoint = <&mdss_dsi0_out>;
                 };
             };
