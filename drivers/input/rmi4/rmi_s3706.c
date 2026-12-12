@@ -34,6 +34,8 @@ struct rmi_s3706 {
 	struct rmi_transport_dev *xport;
 	struct gf9508 *fingerprint;
 	struct input_dev *input;
+	struct input_dev *proximity;
+	bool near_enabled;
 	struct notifier_block panel;
 	u16 f01_control;
 	u16 f12_control;
@@ -245,6 +247,7 @@ static const struct proc_ops s3706_fw_ops = {
 #define S3706_F51_TAP_TIME	0x0422
 #define S3706_F51_HOLD		0x0429
 #define S3706_F51_EDGE		0x0a
+#define S3706_F51_PROXIMITY	0x38
 #define S3706_HOLD_DOWN		0x0f
 #define S3706_HOLD_UP		0x1f
 
@@ -286,6 +289,7 @@ struct s3706_settings {
 	bool pocket;
 	bool hold;
 	bool charging;
+	u8 proximity;
 	bool edge;
 };
 
@@ -378,12 +382,118 @@ static int s3706_set_gesture_mode(struct rmi_s3706 *ts, bool enable)
 	return 0;
 }
 
+static void s3706_report_proximity(struct rmi_s3706 *ts, unsigned int value)
+{
+	input_event(ts->proximity, EV_MSC, MSC_RAW, value);
+	input_sync(ts->proximity);
+}
+
+static void s3706_proximity_release(void *data)
+{
+	struct rmi_s3706 *ts = data;
+
+	guard(mutex)(&s3706_lock);
+	ts->proximity = NULL;
+	ts->near_enabled = false;
+}
+
+static int s3706_f51_probe(struct rmi_function *fn)
+{
+	struct rmi_s3706 *ts = fn->rmi_dev->xport->s3706;
+	struct input_dev *input;
+	int ret;
+
+	if (!ts || !fn->num_of_irqs || (fn->fd.data_base_addr & 0xff00) != S3706_F51_PAGE)
+		return -ENODEV;
+
+	input = devm_input_allocate_device(&fn->dev);
+	if (!input)
+		return -ENOMEM;
+	input->name = "touchpanel_ps";
+	input->id.bustype = BUS_I2C;
+	input_set_capability(input, EV_MSC, MSC_RAW);
+	ret = input_register_device(input);
+	if (ret)
+		return ret;
+
+	scoped_guard(mutex, &s3706_lock)
+		ts->proximity = input;
+	return devm_add_action_or_reset(&fn->dev, s3706_proximity_release, ts);
+}
+
+static int s3706_f51_config(struct rmi_function *fn)
+{
+	return fn->rmi_dev->driver->set_irq_bits(fn->rmi_dev, fn->irq_mask);
+}
+
+static irqreturn_t s3706_f51_attention(int irq, void *data)
+{
+	struct rmi_function *fn = data;
+	struct rmi_s3706 *ts = fn->rmi_dev->xport->s3706;
+	u8 state;
+
+	guard(mutex)(&s3706_lock);
+	if (ts == s3706_active && ts->near_enabled && !ts->suspended &&
+	    !rmi_read(fn->rmi_dev, ts->f51_data + 1, &state))
+		s3706_report_proximity(ts, state != 0x80);
+
+	return IRQ_HANDLED;
+}
+
+struct rmi_function_handler rmi_s3706_f51_handler = {
+	.driver.name = "rmi4_s3706_f51",
+	.func = 0x51,
+	.probe = s3706_f51_probe,
+	.config = s3706_f51_config,
+	.attention = s3706_f51_attention,
+};
+
+static int s3706_event_show(struct seq_file *m, void *data)
+{
+	struct input_handle *handle;
+	struct input_dev *input;
+
+	guard(mutex)(&s3706_lock);
+	if (!s3706_active || !s3706_active->proximity)
+		return -EAGAIN;
+
+	input = s3706_active->proximity;
+	guard(mutex)(&input->mutex);
+	list_for_each_entry(handle, &input->h_list, d_node) {
+		if (handle->name && strstarts(handle->name, "event")) {
+			seq_puts(m, handle->name);
+			break;
+		}
+	}
+	return 0;
+}
+
+static int s3706_proximity_mode(struct rmi_s3706 *ts, bool enable)
+{
+	int ret;
+
+	if (!ts->proximity || (!ts->restore && ts->near_enabled == enable))
+		return 0;
+
+	/* F51 needs the active scan clock for 120 ms before enabling. */
+	if (enable)
+		msleep(120);
+	ret = rmi_write(ts->xport->rmi_dev, ts->f51_data + S3706_F51_PROXIMITY, enable);
+	if (ret)
+		return ret;
+
+	ts->near_enabled = enable;
+	s3706_report_proximity(ts, enable ? 0 : 2);
+	return 0;
+}
+
 static int s3706_sync(struct rmi_s3706 *ts, bool suspend)
 {
 	const struct s3706_settings *cfg = &s3706_settings;
 	struct rmi_device *rmi_dev = ts->xport->rmi_dev;
 	bool idle = ts->blanked || suspend;
 	bool wake = !suspend || device_may_wakeup(ts->xport->dev);
+	bool proximity = ts->proximity && cfg->proximity == 1 && !idle;
 	bool hold = cfg->hold && wake && !cfg->pocket;
 	bool gestures = idle && wake && !cfg->pocket &&
 			(hold || (cfg->enabled && cfg->gestures));
@@ -395,14 +505,25 @@ static int s3706_sync(struct rmi_s3706 *ts, bool suspend)
 	if (ret)
 		return ret;
 
+	if (!proximity && ts->near_enabled) {
+		ret = s3706_proximity_mode(ts, false);
+		if (ret)
+			return ret;
+	}
+
 	/* Leave F01 awake while programming F12 and the custom page. */
 	ctrl &= ~(GENMASK(2, 0) | BIT(5));
-	ctrl |= BIT(7) | (cfg->charging ? BIT(5) : 0);
+	ctrl |= BIT(7) | (cfg->charging ? BIT(5) : 0) | (proximity ? BIT(2) : 0);
 	ret = rmi_write(rmi_dev, ts->f01_control, ctrl);
 	if (ret)
 		return ret;
 
 	if (ts->f51_data) {
+		if (proximity) {
+			ret = s3706_proximity_mode(ts, true);
+			if (ret)
+				return ret;
+		}
 		if (ts->hold_armed != hold || ts->restore) {
 			ret = s3706_update_hold(ts, hold);
 			if (ret)
@@ -567,6 +688,7 @@ enum s3706_control {
 	S3706_CONTROL_HOLD,
 	S3706_CONTROL_EDGE,
 	S3706_CONTROL_CHARGING,
+	S3706_CONTROL_PROXIMITY,
 	S3706_CONTROL_GESTURE,
 };
 
@@ -583,6 +705,7 @@ static const struct s3706_node s3706_nodes[] = {
 	{ "touch_hold", S3706_CONTROL_HOLD },
 	{ "fp_enable", S3706_CONTROL_HOLD },
 	{ "charge_detect", S3706_CONTROL_CHARGING },
+	{ "fd_enable", S3706_CONTROL_PROXIMITY },
 	{ "tpedge_limit_enable", S3706_CONTROL_EDGE },
 	{ "oppo_tp_limit_enable", S3706_CONTROL_EDGE },
 	{ "double_tap_enable", S3706_CONTROL_GESTURE, S3706_DOUBLE_TAP },
@@ -630,6 +753,9 @@ static ssize_t s3706_control_read(struct file *file, char __user *buf,
 			break;
 		case S3706_CONTROL_EDGE:
 			v = cfg->edge;
+			break;
+		case S3706_CONTROL_PROXIMITY:
+			v = cfg->proximity;
 			break;
 		case S3706_CONTROL_CHARGING:
 			v = cfg->charging;
@@ -710,6 +836,13 @@ static ssize_t s3706_control_write(struct file *file, const char __user *buf,
 	case S3706_CONTROL_EDGE:
 		cfg->edge = !!v;
 		break;
+	case S3706_CONTROL_PROXIMITY:
+		if (v > 2)
+			return -EINVAL;
+		if (s3706_active && !s3706_active->proximity)
+			return -ENODEV;
+		cfg->proximity = v;
+		break;
 	case S3706_CONTROL_CHARGING:
 		cfg->charging = !!v;
 		break;
@@ -750,6 +883,7 @@ static void s3706_create_controls(void)
 	for (i = 0; i < ARRAY_SIZE(s3706_nodes); i++)
 		proc_create_data(s3706_nodes[i].name, 0664, s3706_proc,
 				 &s3706_control_ops, (void *)&s3706_nodes[i]);
+	proc_create_single("event_num", 0444, s3706_proc, s3706_event_show);
 	proc_create_single("coordinate", 0444, s3706_proc, s3706_coordinate_show);
 }
 

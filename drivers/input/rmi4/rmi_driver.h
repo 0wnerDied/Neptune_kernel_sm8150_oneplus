@@ -103,6 +103,7 @@ int rmi_initial_reset(struct rmi_device *rmi_dev, void *ctx,
 const char *rmi_f01_get_product_ID(struct rmi_function *fn);
 
 #ifdef CONFIG_RMI4_S3706
+extern struct rmi_function_handler rmi_s3706_f51_handler;
 void rmi_s3706_init(void);
 void rmi_s3706_exit(void);
 int rmi_s3706_prepare(struct rmi_transport_dev *xport);
