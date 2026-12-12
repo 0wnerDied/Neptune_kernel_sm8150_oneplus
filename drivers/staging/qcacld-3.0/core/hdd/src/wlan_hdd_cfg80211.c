@@ -9990,7 +9990,7 @@ wlan_hdd_add_tx_ptrn(struct hdd_adapter *adapter, struct hdd_context *hdd_ctx,
 	int32_t ret;
 	uint8_t pattern_id = 0;
 	struct qdf_mac_addr dst_addr;
-	uint16_t eth_type = htons(ETH_P_IP);
+	__be16 eth_type = htons(ETH_P_IP);
 	mac_handle_t mac_handle;
 
 	if (!hdd_conn_is_connected(WLAN_HDD_GET_STATION_CTX_PTR(adapter))) {
@@ -10074,12 +10074,10 @@ wlan_hdd_add_tx_ptrn(struct hdd_adapter *adapter, struct hdd_context *hdd_ctx,
 		goto fail;
 	}
 
-	if (!tb[PARAM_PROTO_TYPE])
-		eth_type = htons(ETH_P_IP);
-	else
+	if (tb[PARAM_PROTO_TYPE])
 		eth_type = htons(nla_get_u16(tb[PARAM_PROTO_TYPE]));
 
-	hdd_debug("packet proto type: %u", eth_type);
+	hdd_debug("packet proto type: %u", ntohs(eth_type));
 
 	len = 0;
 	qdf_mem_copy(&add_req->ucPattern[0], dst_addr.bytes, QDF_MAC_ADDR_SIZE);

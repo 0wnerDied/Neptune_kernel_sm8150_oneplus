@@ -2925,7 +2925,7 @@ qdf_export_symbol(qdf_nbuf_copy_expand_debug);
  * across all the TCP segments of the jumbo packet.
  */
 struct qdf_tso_cmn_seg_info_t {
-	uint16_t ethproto;
+	__be16 ethproto;
 	uint16_t ip_tcp_hdr_len;
 	uint16_t l2_len;
 	uint8_t *eit_hdr;
@@ -3021,7 +3021,7 @@ static uint8_t __qdf_nbuf_get_tso_cmn_seg_info(qdf_device_t osdev,
 		tso_info->tcp_ipv6_csum_en = 1;
 	} else {
 		qdf_err("TSO: ethertype 0x%x is not supported!",
-			tso_info->ethproto);
+			ntohs(tso_info->ethproto));
 		return 1;
 	}
 	tso_info->l2_len = (skb_network_header(skb) - skb_mac_header(skb));
