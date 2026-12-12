@@ -22,27 +22,49 @@ properties:
       - const: qcom,sm8150-mdss
 
   clocks:
+    minItems: 4
     items:
       - description: Display AHB clock from gcc
       - description: Display hf axi clock
       - description: Display sf axi clock
       - description: Display core clock
+      - description: Display resource controller VSYNC clock
+      - description: Display AHB clock outside the power domain
+      - description: Display resource controller AHB clock
 
   clock-names:
+    minItems: 4
     items:
       - const: iface
       - const: bus
       - const: nrt_bus
       - const: core
+      - const: rscc-vsync
+      - const: non-gdsc-ahb
+      - const: rscc-ahb
 
   iommus:
     maxItems: 1
 
-  interconnects:
-    maxItems: 2
+  display-protected:
+    type: object
+    additionalProperties: false
+    description: IOMMU context for protected scanout buffers
 
-  interconnect-names:
-    maxItems: 2
+    properties:
+      compatible:
+        const: qcom,sm8150-dpu-protected
+
+      iommus:
+        maxItems: 1
+
+      memory-region:
+        maxItems: 1
+        description: Reusable DMA pool for contiguous protected display buffers.
+
+    required:
+      - compatible
+      - iommus
 
 patternProperties:
   "^display-controller@[0-9a-f]+$":
@@ -80,6 +102,18 @@ patternProperties:
       compatible:
         const: qcom,dsi-phy-7nm-8150
 
+oneOf:
+  - properties:
+      clocks:
+        maxItems: 4
+      clock-names:
+        maxItems: 4
+  - properties:
+      clocks:
+        minItems: 7
+      clock-names:
+        minItems: 7
+
 unevaluatedProperties: false
 
 examples:
@@ -96,9 +130,10 @@ examples:
         reg = <0x0ae00000 0x1000>;
         reg-names = "mdss";
 
-        interconnects = <&mmss_noc MASTER_MDP_PORT0 &mc_virt SLAVE_EBI_CH0>,
-                        <&mmss_noc MASTER_MDP_PORT1 &mc_virt SLAVE_EBI_CH0>;
-        interconnect-names = "mdp0-mem", "mdp1-mem";
+        interconnects = <&mmss_noc MASTER_MDP_PORT0 0 &mc_virt SLAVE_EBI_CH0 0>,
+                        <&mmss_noc MASTER_MDP_PORT1 0 &mc_virt SLAVE_EBI_CH0 0>,
+                        <&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_DISPLAY_CFG 0>;
+        interconnect-names = "mdp0-mem", "mdp1-mem", "cpu-cfg";
 
         power-domains = <&dispcc MDSS_GDSC>;
 
