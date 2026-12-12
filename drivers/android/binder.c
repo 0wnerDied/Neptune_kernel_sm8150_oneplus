@@ -51,6 +51,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nsproxy.h>
+#include <linux/percpu.h>
 #include <linux/poll.h>
 #include <linux/debugfs.h>
 #include <linux/rbtree.h>
@@ -192,16 +193,24 @@ static __printf(1, 2) void binder_user_error(const char *format, ...)
 #define to_binder_fd_array_object(hdr) \
 	container_of(hdr, struct binder_fd_array_object, hdr)
 
-static struct binder_stats binder_stats;
+/* Fold per-CPU command totals only when the statistics are read. */
+struct binder_global_stats {
+	int br[_IOC_NR(BR_CLEAR_FREEZE_NOTIFICATION_DONE) + 1];
+	int bc[_IOC_NR(BC_FREEZE_NOTIFICATION_DONE) + 1];
+	int obj_created[BINDER_STAT_COUNT];
+	int obj_deleted[BINDER_STAT_COUNT];
+};
+
+static DEFINE_PER_CPU(struct binder_global_stats, binder_stats);
 
 static inline void binder_stats_deleted(enum binder_stat_types type)
 {
-	atomic_inc(&binder_stats.obj_deleted[type]);
+	this_cpu_inc(binder_stats.obj_deleted[type]);
 }
 
 static inline void binder_stats_created(enum binder_stat_types type)
 {
-	atomic_inc(&binder_stats.obj_created[type]);
+	this_cpu_inc(binder_stats.obj_created[type]);
 }
 
 struct binder_transaction_log_entry {
@@ -4340,8 +4349,8 @@ static int binder_thread_write(struct binder_proc *proc,
 			return -EFAULT;
 		ptr += sizeof(uint32_t);
 		trace_binder_command(cmd);
-		if (_IOC_NR(cmd) < ARRAY_SIZE(binder_stats.bc)) {
-			atomic_inc(&binder_stats.bc[_IOC_NR(cmd)]);
+		if (_IOC_NR(cmd) < ARRAY_SIZE(proc->stats.bc)) {
+			this_cpu_inc(binder_stats.bc[_IOC_NR(cmd)]);
 			atomic_inc(&proc->stats.bc[_IOC_NR(cmd)]);
 			atomic_inc(&thread->stats.bc[_IOC_NR(cmd)]);
 		}
@@ -4812,8 +4821,8 @@ static void binder_stat_br(struct binder_proc *proc,
 			   struct binder_thread *thread, uint32_t cmd)
 {
 	trace_binder_return(cmd);
-	if (_IOC_NR(cmd) < ARRAY_SIZE(binder_stats.br)) {
-		atomic_inc(&binder_stats.br[_IOC_NR(cmd)]);
+	if (_IOC_NR(cmd) < ARRAY_SIZE(proc->stats.br)) {
+		this_cpu_inc(binder_stats.br[_IOC_NR(cmd)]);
 		atomic_inc(&proc->stats.br[_IOC_NR(cmd)]);
 		atomic_inc(&thread->stats.br[_IOC_NR(cmd)]);
 	}
@@ -7110,13 +7119,59 @@ static int state_hashed_show(struct seq_file *m, void *unused)
 	return 0;
 }
 
+static void print_binder_global_stats(struct seq_file *m)
+{
+	int i, cpu;
+
+	BUILD_BUG_ON(ARRAY_SIZE(per_cpu(binder_stats, 0).bc) !=
+		     ARRAY_SIZE(binder_command_strings));
+	for (i = 0; i < ARRAY_SIZE(binder_command_strings); i++) {
+		int temp = 0;
+
+		for_each_possible_cpu(cpu)
+			temp += READ_ONCE(per_cpu(binder_stats, cpu).bc[i]);
+		if (temp)
+			seq_printf(m, "%s: %d\n", binder_command_strings[i],
+				   temp);
+	}
+
+	BUILD_BUG_ON(ARRAY_SIZE(per_cpu(binder_stats, 0).br) !=
+		     ARRAY_SIZE(binder_return_strings));
+	for (i = 0; i < ARRAY_SIZE(binder_return_strings); i++) {
+		int temp = 0;
+
+		for_each_possible_cpu(cpu)
+			temp += READ_ONCE(per_cpu(binder_stats, cpu).br[i]);
+		if (temp)
+			seq_printf(m, "%s: %d\n", binder_return_strings[i],
+				   temp);
+	}
+
+	BUILD_BUG_ON(ARRAY_SIZE(per_cpu(binder_stats, 0).obj_created) !=
+		     ARRAY_SIZE(binder_objstat_strings));
+	BUILD_BUG_ON(ARRAY_SIZE(per_cpu(binder_stats, 0).obj_created) !=
+		     ARRAY_SIZE(per_cpu(binder_stats, 0).obj_deleted));
+	for (i = 0; i < ARRAY_SIZE(binder_objstat_strings); i++) {
+		int created = 0, deleted = 0;
+
+		for_each_possible_cpu(cpu) {
+			created += READ_ONCE(per_cpu(binder_stats, cpu).obj_created[i]);
+			deleted += READ_ONCE(per_cpu(binder_stats, cpu).obj_deleted[i]);
+		}
+		if (created || deleted)
+			seq_printf(m, "%s: active %d total %d\n",
+				   binder_objstat_strings[i],
+				   created - deleted, created);
+	}
+}
+
 static int stats_show(struct seq_file *m, void *unused)
 {
 	struct binder_proc *proc;
 
 	seq_puts(m, "binder stats:\n");
 
-	print_binder_stats(m, "", &binder_stats);
+	print_binder_global_stats(m);
 
 	mutex_lock(&binder_procs_lock);
 	hlist_for_each_entry(proc, &binder_procs, proc_node)
