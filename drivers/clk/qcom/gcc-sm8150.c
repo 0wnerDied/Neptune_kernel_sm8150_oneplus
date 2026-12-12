@@ -7,6 +7,7 @@
 #include <linux/platform_device.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/clk-provider.h>
 #include <linux/regmap.h>
 #include <linux/reset-controller.h>
@@ -3782,11 +3783,23 @@ MODULE_DEVICE_TABLE(of, gcc_sm8150_match_table);
 static int gcc_sm8150_probe(struct platform_device *pdev)
 {
 	struct regmap *regmap;
+	unsigned int val;
 	int ret;
 
 	regmap = qcom_cc_map(pdev, &gcc_sm8150_desc);
 	if (IS_ERR(regmap))
 		return PTR_ERR(regmap);
+
+	if (oneplus_sm8150_machine()) {
+		const struct clk_regmap *tbu = &gcc_aggre_noc_pcie_tbu_clk.clkr;
+
+		ret = regmap_read(regmap, tbu->enable_reg, &val);
+		if (ret)
+			dev_warn(&pdev->dev, "PCIe TBU clock read failed: %d\n", ret);
+		else
+			dev_info(&pdev->dev, "PCIe TBU clock handoff: enabled=%u cbcr=%#x\n",
+				 !!(val & tbu->enable_mask), val);
+	}
 
 	/* Disable the GPLL0 active input to NPU and GPU via MISC registers */
 	regmap_update_bits(regmap, 0x4d110, 0x3, 0x3);
