@@ -571,6 +571,7 @@
 };
 
 &ufs_mem_hc {
+	limit-gear-rate = "rate-a";
 	status = "okay";
 
 	pinctrl-0 = <&ufs_reset_default>;
