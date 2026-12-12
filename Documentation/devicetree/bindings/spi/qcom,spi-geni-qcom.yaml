@@ -31,6 +31,12 @@ properties:
   compatible:
     const: qcom,geni-spi
 
+  qcom,defer-hw-init:
+    type: boolean
+    description:
+      Defer controller programming until the first transfer. The serial
+      engine can still be owned by secure firmware during probe.
+
   clocks:
     maxItems: 1
 
