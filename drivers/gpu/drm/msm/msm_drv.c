@@ -100,6 +100,7 @@ static int msm_drm_uninit(struct device *dev, const struct component_ops *gpu_op
 		component_unbind_all(dev, ddev);
 
 	ddev->dev_private = NULL;
+	priv->dev = NULL;
 	drm_dev_put(ddev);
 
 	return 0;
@@ -188,6 +189,7 @@ err_msm_uninit:
 	return ret;
 
 err_put_dev:
+	priv->dev = NULL;
 	drm_dev_put(ddev);
 
 	return ret;

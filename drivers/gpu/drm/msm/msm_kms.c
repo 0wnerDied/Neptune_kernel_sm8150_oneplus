@@ -283,12 +283,16 @@ void msm_drm_kms_uninit(struct device *dev)
 	 * irq after uninstall has disabled it.
 	 */
 
-	flush_workqueue(kms->wq);
+	if (kms->wq)
+		flush_workqueue(kms->wq);
 
 	/* clean up event worker threads */
 	for (i = 0; i < MAX_CRTCS; i++) {
-		if (kms->event_thread[i].worker)
-			kthread_destroy_worker(kms->event_thread[i].worker);
+		if (!kms->event_thread[i].worker)
+			continue;
+
+		kthread_destroy_worker(kms->event_thread[i].worker);
+		kms->event_thread[i].worker = NULL;
 	}
 
 	drm_kms_helper_poll_fini(ddev);

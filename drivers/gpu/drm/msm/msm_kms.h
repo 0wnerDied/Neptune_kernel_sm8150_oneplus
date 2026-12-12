@@ -197,7 +197,10 @@ static inline int msm_kms_init(struct msm_kms *kms,
 
 static inline void msm_kms_destroy(struct msm_kms *kms)
 {
-	destroy_workqueue(kms->wq);
+	if (kms->wq)
+		destroy_workqueue(kms->wq);
+	kms->wq = NULL;
+	kms->funcs = NULL;
 }
 
 #define for_each_crtc_mask(dev, crtc, crtc_mask) \
