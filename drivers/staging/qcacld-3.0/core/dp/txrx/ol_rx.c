@@ -16,6 +16,7 @@
  * PERFORMANCE OF THIS SOFTWARE.
  */
 
+#include <linux/unaligned.h>
 #include <qdf_nbuf.h>               /* qdf_nbuf_t, etc. */
 #include <qdf_util.h>               /* qdf_cpu_to_le64 */
 #include <qdf_types.h>              /* bool */
@@ -832,15 +833,8 @@ ol_rx_sec_ind_handler(ol_txrx_pdev_handle pdev,
 			 * since WAPI PN has to be started with predefined value
 			 */
 			peer->tids_last_pn_valid[i] = 1;
-			qdf_mem_copy((uint8_t *) &peer->tids_last_pn[i],
-				     (uint8_t *) rx_pn,
-				     sizeof(union htt_rx_pn_t));
-			peer->tids_last_pn[i].pn128[1] =
-				qdf_cpu_to_le64(
-					peer->tids_last_pn[i].pn128[1]);
-			peer->tids_last_pn[i].pn128[0] =
-				qdf_cpu_to_le64(
-					peer->tids_last_pn[i].pn128[0]);
+			peer->tids_last_pn[i].pn128[0] = get_unaligned_le64(rx_pn);
+			peer->tids_last_pn[i].pn128[1] = get_unaligned_le64(rx_pn + 2);
 			if (sec_index == txrx_sec_ucast)
 				peer->tids_rekey_flag[i] = 1;
 		}
