@@ -195,6 +195,28 @@ static int thermal_of_monitor_init(struct device_node *np, int *delay, int *pdel
 	return 0;
 }
 
+static const char *thermal_of_governor_name(struct device_node *np)
+{
+	const char *name;
+
+	if (of_property_read_string(np, "thermal-governor", &name))
+		return NULL;
+
+	if (IS_ENABLED(CONFIG_THERMAL_GOV_STEP_WISE) && !strcmp(name, "step_wise"))
+		return "step_wise";
+
+	if (IS_ENABLED(CONFIG_THERMAL_GOV_USER_SPACE) && !strcmp(name, "user_space")) {
+		struct device_node *maps __free(device_node) =
+			of_get_child_by_name(np, "cooling-maps");
+
+		/* Reserve userspace notifications for sensor-only zones. */
+		if (!maps)
+			return "user_space";
+	}
+
+	return NULL;
+}
+
 static void thermal_of_parameters_init(struct device_node *np,
 				       struct thermal_zone_params *tzp)
 {
@@ -203,6 +225,7 @@ static void thermal_of_parameters_init(struct device_node *np,
 	int prop, ret;
 
 	tzp->no_hwmon = true;
+	tzp->governor_name = thermal_of_governor_name(np);
 
 	if (!of_property_read_u32(np, "sustainable-power", &prop))
 		tzp->sustainable_power = prop;
