@@ -5,6 +5,7 @@
  * USB Power Delivery protocol stack.
  */
 
+#include <linux/alarmtimer.h>
 #include <linux/completion.h>
 #include <linux/debugfs.h>
 #include <linux/device.h>
@@ -16,6 +17,7 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
 #include <linux/proc_fs.h>
 #include <linux/property.h>
@@ -318,6 +320,9 @@ struct pd_mode_data {
  * @supported: Parter has at least one APDO hence supports PPS
  * @active: PPS mode is active
  * @accepted: A PPS request was accepted and is awaiting PS_RDY
+ * @refresh: A periodic PPS request is in progress
+ * @fallback: Return to a fixed PDO when the sink can start an AMS
+ * @deadline: Latest time to start a PPS refresh from SNK_READY
  */
 struct pd_pps_data {
 	u32 min_volt;
@@ -331,6 +336,9 @@ struct pd_pps_data {
 	bool supported;
 	bool active;
 	bool accepted;
+	bool refresh;
+	bool fallback;
+	ktime_t deadline;
 };
 
 enum spr_avs_status {
@@ -629,6 +637,8 @@ struct tcpm_port {
 
 	/* PPS */
 	struct pd_pps_data pps_data;
+	struct alarm pps_timer;
+	struct kthread_work pps_work;
 
 	/* SPR AVS */
 	struct pd_spr_avs_data spr_avs_data;
@@ -1830,6 +1840,10 @@ static void tcpm_set_state(struct tcpm_port *port, enum tcpm_state state,
 		tcpm_log(port, "state change %s -> %s [%s %s]",
 			 tcpm_states[port->state], tcpm_states[state],
 			 pd_rev[port->negotiated_rev], tcpm_ams_str[port->ams]);
+		if (port->tcpc->internal_psy && port->state == SNK_READY &&
+		    state != SNK_READY)
+			alarm_cancel(&port->pps_timer);
+
 		port->delayed_state = INVALID_STATE;
 		port->prev_state = port->state;
 		port->state = state;
@@ -3789,6 +3803,16 @@ static void tcpm_aug_supply_req_complete(struct tcpm_port *port, int result)
 
 static inline enum tcpm_state hard_reset_state(struct tcpm_port *port);
 
+/* Leave half of tPPSRequest for collisions and other AMS traffic. */
+#define TCPM_PPS_REQUEST_MS	10000
+#define TCPM_PPS_REFRESH_MS	(TCPM_PPS_REQUEST_MS / 2)
+
+static void tcpm_arm_pps_timer(struct tcpm_port *port, unsigned int delay_ms)
+{
+	if (!alarm_start_timer(&port->pps_timer, ms_to_ktime(delay_ms), true))
+		kthread_queue_work(port->wq, &port->pps_work);
+}
+
 static void tcpm_build_sink_contract(const struct tcpm_port *port,
 				     struct tcpm_sink_contract *contract)
 {
@@ -3924,6 +3948,7 @@ static bool tcpm_commit_sink_contract(struct tcpm_port *port, bool waited_vbus)
 		else
 			port->pps_data.active = false;
 		port->pps_data.accepted = false;
+		port->pps_data.fallback = false;
 		if (port->aug_supply_req_pending &&
 		    port->sink_wants_pps == port->pps_data.active)
 			port->aug_supply_req_status = 0;
@@ -3938,7 +3963,10 @@ static bool tcpm_commit_sink_contract(struct tcpm_port *port, bool waited_vbus)
 static void tcpm_release_sink_contract(struct tcpm_port *port)
 {
 	if (port->tcpc->internal_psy) {
+		alarm_cancel(&port->pps_timer);
 		tcpm_aug_supply_req_complete(port, -ENOTCONN);
+		port->pps_data.fallback = false;
+		port->pps_data.refresh = false;
 		port->pps_data.active = false;
 		port->pps_data.accepted = false;
 	}
@@ -4026,7 +4054,12 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 			if (port->tcpc->internal_psy && port->pps_data.active) {
 				tcpm_aug_supply_req_complete(port, type == PD_CTRL_WAIT ?
 							     -EAGAIN : -EOPNOTSUPP);
-				tcpm_set_state(port, hard_reset_state(port), 0);
+				if (type == PD_CTRL_WAIT && !port->pps_data.fallback) {
+					port->pps_data.fallback = true;
+					tcpm_set_state(port, SNK_READY, 0);
+				} else {
+					tcpm_set_state(port, hard_reset_state(port), 0);
+				}
 				break;
 			}
 			/* USB PD specification, Figure 8-43 */
@@ -4042,6 +4075,8 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 			tcpm_set_state(port, next_state, 0);
 			break;
 		case SNK_NEGOTIATE_PPS_CAPABILITIES:
+			if (port->pps_data.refresh)
+				port->pps_data.fallback = true;
 			/* Revert data back from any requested PPS updates */
 			port->pps_data.req_out_volt = port->supply_voltage;
 			port->pps_data.req_op_curr = port->current_limit;
@@ -4838,7 +4873,8 @@ static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
 	return ret;
 }
 
-static unsigned int tcpm_pd_select_pps_apdo(struct tcpm_port *port)
+static unsigned int tcpm_pd_select_pps_apdo(struct tcpm_port *port,
+					    struct pd_pps_data *pps)
 {
 	const bool managed = port->tcpc->internal_psy;
 	unsigned int i, j, max_temp_mw = 0, op_mw;
@@ -4858,7 +4894,7 @@ static unsigned int tcpm_pd_select_pps_apdo(struct tcpm_port *port)
 		}
 
 		for (j = 0; j < port->nr_snk_pdo; ++j) {
-			u32 lo, hi, ma, mv = port->pps_data.req_out_volt;
+			u32 lo, hi, ma, mv = pps->req_out_volt;
 
 			if (!tcpm_pps_apdo_overlap(port, pdo, port->snk_pdo[j],
 						   &lo, &hi, &ma))
@@ -4866,15 +4902,15 @@ static unsigned int tcpm_pd_select_pps_apdo(struct tcpm_port *port)
 
 			if (managed) {
 				/* Enter near 5 V. Later updates must fit as requested. */
-				if (!port->pps_data.active)
+				if (!pps->active)
 					mv = clamp(mv, lo, hi);
-				else if (port->pps_data.req_op_curr > ma)
+				else if (pps->req_op_curr > ma)
 					continue;
 
 				/* Prefer the widest usable current range at this voltage. */
 				op_mw = ma * mv / 1000;
 			} else {
-				op_mw = min(ma, port->pps_data.req_op_curr) * mv / 1000;
+				op_mw = min(ma, pps->req_op_curr) * mv / 1000;
 			}
 
 			if (!op_mw || mv < lo || mv > hi || mv < best_mv ||
@@ -4891,12 +4927,11 @@ static unsigned int tcpm_pd_select_pps_apdo(struct tcpm_port *port)
 	}
 
 	if (src_pdo) {
-		port->pps_data.req_out_volt = best_mv;
-		port->pps_data.req_min_volt = best_lo;
-		port->pps_data.req_max_volt = best_hi;
-		port->pps_data.req_max_curr = best_ma;
-		port->pps_data.req_op_curr = min(best_ma,
-						 port->pps_data.req_op_curr);
+		pps->req_out_volt = best_mv;
+		pps->req_min_volt = best_lo;
+		pps->req_max_volt = best_hi;
+		pps->req_max_curr = best_ma;
+		pps->req_op_curr = min(best_ma, pps->req_op_curr);
 	}
 
 	return src_pdo;
@@ -5098,7 +5133,7 @@ static int tcpm_pd_build_pps_request(struct tcpm_port *port, u32 *rdo)
 	unsigned int out_mv, op_ma, op_mw, max_mv, max_ma, flags;
 	unsigned int src_pdo_index;
 
-	src_pdo_index = tcpm_pd_select_pps_apdo(port);
+	src_pdo_index = tcpm_pd_select_pps_apdo(port, &port->pps_data);
 	if (!src_pdo_index)
 		return -EOPNOTSUPP;
 
@@ -5223,8 +5258,11 @@ static int tcpm_pd_send_aug_supply_request(struct tcpm_port *port,
 
 	if (type == PD_PPS) {
 		ret = tcpm_pd_build_pps_request(port, &rdo);
-		if (!ret && port->tcpc->internal_psy)
+		if (!ret && port->tcpc->internal_psy) {
 			ret = tcpm_check_pps_request(port);
+			if (ret && port->pps_data.active)
+				port->pps_data.fallback = true;
+		}
 	} else if (type == PD_SPR_AVS) {
 		ret = tcpm_pd_build_spr_avs_request(port, &rdo);
 	} else {
@@ -6247,6 +6285,8 @@ static void run_state_machine(struct tcpm_port *port)
 							       port->pps_data.active,
 							       port->supply_voltage);
 			port->aug_supply_req_status = ret;
+			if (port->pps_data.refresh)
+				port->pps_data.fallback = true;
 			/*
 			 * If this was called due to updates to sink
 			 * capabilities, and pps is no longer valid, we should
@@ -6340,6 +6380,15 @@ static void run_state_machine(struct tcpm_port *port)
 		if (port->pd_capable && port->source_caps[0] & PDO_FIXED_DUAL_ROLE)
 			mod_enable_frs_delayed_work(port, 0);
 		tcpm_aug_supply_req_complete(port, port->aug_supply_req_status);
+
+		if (port->tcpc->internal_psy && port->pps_data.active &&
+		    tcpm_sink_connected(port)) {
+			port->pps_data.refresh = false;
+			port->pps_data.deadline = ktime_add_ms(ktime_get_boottime(),
+							       TCPM_PPS_REQUEST_MS);
+			tcpm_arm_pps_timer(port, port->pps_data.fallback ?
+					   PD_T_SINK_REQUEST : TCPM_PPS_REFRESH_MS);
+		}
 
 		if (port->ams != NONE_AMS)
 			tcpm_ams_finish(port);
@@ -7978,6 +8027,9 @@ static int tcpm_start_sink_request(struct tcpm_port *port, bool pps, u32 mv, u32
 	    port->aug_supply_req_pending)
 		return -EAGAIN;
 
+	if (pps && port->pps_data.fallback)
+		return -EAGAIN;
+
 	if (pps && (!port->pps_data.supported || !port->sink_contract_ops ||
 		    !port->sink_contract_ops->check || !port->sink_contract_ops->prepare))
 		return -EOPNOTSUPP;
@@ -7993,6 +8045,46 @@ static int tcpm_start_sink_request(struct tcpm_port *port, bool pps, u32 mv, u32
 		port->pps_data.req_op_curr = ma;
 	}
 	return 0;
+}
+
+static void tcpm_pps_timer(struct alarm *alarm, ktime_t now)
+{
+	struct tcpm_port *port = container_of(alarm, struct tcpm_port, pps_timer);
+
+	pm_wakeup_event(port->dev, PD_T_TCPC_TX_TIMEOUT + PD_T_SENDER_RESPONSE +
+			PD_T_PS_TRANSITION);
+	kthread_queue_work(port->wq, &port->pps_work);
+}
+
+static void tcpm_pps_work(struct kthread_work *work)
+{
+	struct tcpm_port *port = container_of(work, struct tcpm_port, pps_work);
+	struct pd_pps_data *pps = &port->pps_data;
+	ktime_t now;
+	int ret;
+
+	guard(mutex)(&port->lock);
+	now = ktime_get_boottime();
+	/* A newer contract may have superseded this queued alarm. */
+	if (!tcpm_sink_connected(port) || !pps->active || port->state != SNK_READY ||
+	    ktime_before(now, alarm_get_expires(&port->pps_timer)))
+		return;
+
+	if (!ktime_before(now, pps->deadline)) {
+		tcpm_set_state(port, hard_reset_state(port), 0);
+		return;
+	}
+
+	ret = tcpm_start_sink_request(port, !pps->fallback, port->supply_voltage,
+				      port->current_limit);
+	if (!ret) {
+		pps->refresh = !pps->fallback;
+		return;
+	}
+
+	if (ret != -EAGAIN)
+		pps->fallback = true;
+	tcpm_arm_pps_timer(port, PD_T_SINK_REQUEST);
 }
 
 static bool tcpm_snk_ready_for_aug_req(const struct tcpm_port *port)
@@ -9415,7 +9507,7 @@ static int tcpm_internal_psy_set_prop(struct tcpm_port *port,
 				return -EINVAL;
 			pps = value == TCPM_PSY_PPS_ONLINE;
 			if (port->state == SNK_READY && pps == port->pps_data.active)
-				return 0;
+				return pps && port->pps_data.fallback ? -EAGAIN : 0;
 			break;
 		case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 			if (!port->pps_data.active)
@@ -9436,8 +9528,22 @@ static int tcpm_internal_psy_set_prop(struct tcpm_port *port,
 			return -EINVAL;
 		}
 
-		if (pps && port->pps_data.active && mv * ma / 1000 < port->operating_snk_mw)
-			return -ERANGE;
+		if (pps && port->pps_data.active) {
+			struct pd_pps_data target = {
+				.active = true,
+				.req_out_volt = mv,
+				.req_op_curr = ma,
+			};
+
+			/* A local refusal must not postpone the next PPS refresh. */
+			if (mv * ma / 1000 < port->operating_snk_mw ||
+			    !tcpm_pd_select_pps_apdo(port, &target))
+				return -ERANGE;
+
+			if (port->state == SNK_READY && !port->pps_data.fallback &&
+			    mv == port->supply_voltage && ma == port->current_limit)
+				return 0;
+		}
 
 		ret = tcpm_start_sink_request(port, pps, mv, ma);
 		if (ret)
@@ -9720,6 +9826,10 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 	kthread_init_work(&port->event_work, tcpm_pd_event_handler);
 	kthread_init_work(&port->enable_frs, tcpm_enable_frs_work);
 	kthread_init_work(&port->vdm_discovery_work, tcpm_vdm_discovery_work);
+	if (tcpc->internal_psy) {
+		kthread_init_work(&port->pps_work, tcpm_pps_work);
+		alarm_init(&port->pps_timer, ALARM_BOOTTIME, tcpm_pps_timer);
+	}
 	hrtimer_setup(&port->state_machine_timer, state_machine_timer_handler, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL);
 	hrtimer_setup(&port->vdm_state_machine_timer, vdm_state_machine_timer_handler,
@@ -9831,6 +9941,7 @@ void tcpm_unregister_port(struct tcpm_port *port)
 	if (port->tcpc->internal_psy) {
 		guard(mutex)(&port->lock);
 		port->registered = false;
+		alarm_cancel(&port->pps_timer);
 		tcpm_aug_supply_req_complete(port, -ENOTCONN);
 	} else {
 		port->registered = false;
