@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/media/i2c/sony,imx481.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Sony IMX481 CMOS Image Sensor
+title: OnePlus 7 Pro Sony IMX481 image sensor
 
 maintainers:
   - 0wnerDied <l7z@0b1t.tech>
@@ -15,43 +15,10 @@ description:
 
 allOf:
   - $ref: /schemas/media/video-interface-devices.yaml#
-  - if:
-      properties:
-        compatible:
-          contains:
-            const: oneplus,guacamole-imx481
-    then:
-      properties:
-        port:
-          properties:
-            endpoint:
-              properties:
-                link-frequencies:
-                  maxItems: 2
-                  items:
-                    enum: [360960000, 659200000]
-      required:
-        - power-domains
-    else:
-      properties:
-        focus-actuator: false
-        nvmem: false
-        nvmem-names: false
-        port:
-          properties:
-            endpoint:
-              properties:
-                link-frequencies:
-                  items:
-                    - const: 654075000
 
 properties:
   compatible:
-    oneOf:
-      - const: sony,imx481
-      - items:
-          - const: oneplus,guacamole-imx481
-          - const: sony,imx481
+    const: oneplus,guacamole-imx481
 
   reg:
     maxItems: 1
@@ -112,7 +79,9 @@ properties:
               maximum: 4
 
           link-frequencies:
-            maxItems: 2
+            items:
+              - const: 360960000
+              - const: 659200000
 
         required:
           - data-lanes
@@ -125,6 +94,7 @@ required:
   - compatible
   - reg
   - clocks
+  - power-domains
   - vana-supply
   - vdig-supply
   - vio-supply
@@ -140,6 +110,7 @@ unevaluatedProperties: false
 
 examples:
   - |
+    #include <dt-bindings/clock/qcom,sm8150-camcc.h>
     #include <dt-bindings/gpio/gpio.h>
 
     i2c {
@@ -147,9 +118,10 @@ examples:
         #size-cells = <0>;
 
         camera@1a {
-            compatible = "sony,imx481";
+            compatible = "oneplus,guacamole-imx481";
             reg = <0x1a>;
-            clocks = <&cam_xclk>;
+            clocks = <&camcc CAM_CC_MCLK3_CLK>;
+            power-domains = <&camcc TITAN_TOP_GDSC>;
             vana-supply = <&vreg_bob>;
             vdig-supply = <&vreg_vdig>;
             vio-supply = <&vreg_vio>;
@@ -159,7 +131,7 @@ examples:
             port {
                 endpoint {
                     data-lanes = <1 2 3 4>;
-                    link-frequencies = /bits/ 64 <654075000>;
+                    link-frequencies = /bits/ 64 <360960000 659200000>;
                     remote-endpoint = <&csi_in>;
                 };
             };
