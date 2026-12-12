@@ -12,6 +12,7 @@
 #include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
+#include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/input/goodix-gf9508.h>
@@ -54,6 +55,7 @@
 #define S6SY761_CLEAR_EVENT_STACK	0x62
 #define S6SY761_READ_GESTURE_EVENT	0x63
 #define S6SY761_CMD_DISABLE_GESTURE	0x65
+#define S6SY761_IMAGE_VERSION		0xa5
 #define S6SY761_CMD_PORTRAIT_CORNER	0xab
 #define S6SY761_CMD_LANDSCAPE_CORNER	0xac
 #define S6SY761_CMD_GRIPMODE_SWITCH	0xad
@@ -77,6 +79,9 @@
 
 /* firmware status */
 #define S6SY761_FW_OK			BIT(7)
+#define S6SY761_FW_HEADER_SIZE		64
+#define S6SY761_FW_SIZE_OFFSET		8
+#define S6SY761_FW_VERSION_OFFSET	16
 
 /*
  * the functionalities are put as a reference
@@ -878,12 +883,6 @@ static ssize_t s6sy761_sysfs_devid(struct device *dev,
 
 static DEVICE_ATTR(devid, 0444, s6sy761_sysfs_devid, NULL);
 
-static struct attribute *s6sy761_sysfs_attrs[] = {
-	&dev_attr_devid.attr,
-	NULL
-};
-ATTRIBUTE_GROUPS(s6sy761_sysfs);
-
 static int s6sy761_disable_supplies(struct s6sy761_data *sdata)
 {
 	int ret;
@@ -1013,7 +1012,7 @@ static int s6sy761_wait_boot_complete(struct s6sy761_data *sdata)
 	return ret < 0 ? ret : -ENODEV;
 }
 
-static int s6sy761_init_application(struct s6sy761_data *sdata)
+static int s6sy761_check_application(struct s6sy761_data *sdata)
 {
 	int ret;
 
@@ -1031,6 +1030,17 @@ static int s6sy761_init_application(struct s6sy761_data *sdata)
 		return ret;
 	if (!(ret & S6SY761_FW_OK))
 		return -ENODEV;
+
+	return 0;
+}
+
+static int s6sy761_init_application(struct s6sy761_data *sdata)
+{
+	int ret;
+
+	ret = s6sy761_check_application(sdata);
+	if (ret)
+		return ret;
 
 	/* enable touch + palm + wet functionality (0x0061) */
 	ret = s6sy761_write_u16(sdata, S6SY761_TOUCH_FUNCTION,
@@ -1989,26 +1999,121 @@ static const struct proc_ops s6sy761_reject_point_ops = {
 	.proc_write = s6sy761_reject_point_write,
 };
 
+static int s6sy761_check_firmware(struct s6sy761_data *sdata)
+{
+	const struct firmware *fw __free(firmware) = NULL;
+	struct i2c_client *client = sdata->client;
+	const char *name;
+	u32 sum = 0;
+	size_t i;
+	int ret;
+
+	if (device_property_read_string(&client->dev, "firmware-name", &name))
+		return -EOPNOTSUPP;
+
+	ret = request_firmware_direct(&fw, name, &client->dev);
+	if (ret)
+		return ret;
+
+	if (fw->size < S6SY761_FW_HEADER_SIZE || !IS_ALIGNED(fw->size, sizeof(u32)) ||
+	    memcmp(fw->data, "TFIS", 4) ||
+	    get_unaligned_le32(fw->data + S6SY761_FW_SIZE_OFFSET) != fw->size)
+		return -EINVAL;
+
+	for (i = 0; i < fw->size; i += sizeof(u32))
+		sum += get_unaligned_le32(fw->data + i);
+	if (sum)
+		return -EBADMSG;
+
+	guard(mutex)(&sdata->input->mutex);
+	if (sdata->suspended || !sdata->powered || sdata->sleep_active ||
+	    READ_ONCE(sdata->lpwg_active))
+		return -EAGAIN;
+
+	disable_irq(client->irq);
+	ret = s6sy761_check_application(sdata);
+	if (!ret)
+		ret = s6sy761_read_block(sdata, S6SY761_IMAGE_VERSION,
+					 sdata->tx_buf, sizeof(u32));
+	enable_irq(client->irq);
+	if (ret)
+		return ret;
+
+	/* The controller retains its image and factory calibration in flash. */
+	if (memcmp(sdata->tx_buf, fw->data + S6SY761_FW_VERSION_OFFSET, sizeof(u32)))
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+static DEFINE_MUTEX(s6sy761_fw_lock);
+
+static int s6sy761_fw_request(struct s6sy761_data *sdata, unsigned int mode)
+{
+	int ret;
+
+	if (mode)
+		return mode <= 2 ? -EOPNOTSUPP : -EINVAL;
+
+	if (!mutex_trylock(&s6sy761_fw_lock))
+		return -EBUSY;
+	ret = s6sy761_check_firmware(sdata);
+	mutex_unlock(&s6sy761_fw_lock);
+	return ret;
+}
+
+static ssize_t tp_fw_update_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", mutex_is_locked(&s6sy761_fw_lock));
+}
+
+static ssize_t tp_fw_update_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t len)
+{
+	unsigned int mode;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &mode);
+	if (ret)
+		return ret;
+	ret = s6sy761_fw_request(dev_get_drvdata(dev), mode);
+	return ret ?: len;
+}
+
+static DEVICE_ATTR_RW(tp_fw_update);
+
+static struct attribute *s6sy761_sysfs_attrs[] = {
+	&dev_attr_devid.attr,
+	&dev_attr_tp_fw_update.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(s6sy761_sysfs);
+
 static ssize_t s6sy761_fw_update_read(struct file *file, char __user *buf,
 				      size_t len, loff_t *pos)
 {
-	return simple_read_from_buffer(buf, len, pos, "0\n", 2);
+	bool busy = mutex_is_locked(&s6sy761_fw_lock);
+
+	return simple_read_from_buffer(buf, len, pos, busy ? "1\n" : "0\n", 2);
 }
 
 static ssize_t s6sy761_fw_update_write(struct file *file,
 				       const char __user *buf,
 				       size_t len, loff_t *pos)
 {
-	unsigned int val;
+	unsigned int mode;
 	int ret;
 
-	if (len > 4)
+	if (!len || len > 4)
 		return -EINVAL;
-	ret = kstrtouint_from_user(buf, len, 10, &val);
+	ret = kstrtouint_from_user(buf, len, 10, &mode);
 	if (ret)
 		return ret;
 
-	return len;
+	ret = s6sy761_fw_request(pde_data(file_inode(file)), mode);
+	return ret ?: len;
 }
 
 static const struct proc_ops s6sy761_fw_update_ops = {
