@@ -2323,10 +2323,15 @@ static int smb5_dash_port_unowned(struct smb_chip *chip)
 	union power_supply_propval pd;
 	struct usb_role_switch *role_switch;
 	enum usb_device_state data_state;
+	unsigned int otg;
 	int ret;
 
 	if (!chip->pd_supply || !chip->data_controller)
 		return -EOPNOTSUPP;
+
+	ret = regmap_read(chip->regmap, chip->base + SMB5_DCDC_CMD_OTG, &otg);
+	if (ret || (otg & SMB5_OTG_EN_BIT))
+		return ret ?: -EBUSY;
 
 	ret = power_supply_get_property_direct(chip->pd_supply,
 					       POWER_SUPPLY_PROP_PD_ACTIVE, &pd);
@@ -2474,52 +2479,54 @@ static void smb5_try_restore_dash_icl(struct smb_chip *chip)
 	unsigned int raw;
 	int present, ret;
 
+	lockdep_assert_held(&limit->lock);
 	if (limit->owner || !limit->restore_pending)
 		return;
-	ret = smb5_read_icl_config(chip, &raw);
-	if (ret) {
-		limit->source_changed = true;
+
+	ret = smb5_get_usb_present(chip, &present);
+	if (ret)
+		goto retry;
+	if (!present) {
+		/* A new cable must negotiate its own budget. */
+		limit->restore_pending = false;
 		return;
 	}
+
+	ret = smb5_read_icl_config(chip, &raw);
+	if (ret)
+		goto retry;
 	if (raw != limit->applied) {
 		limit->restore_pending = false;
 		return;
 	}
 
-	ret = smb5_get_usb_present(chip, &present);
-	if (ret) {
-		limit->source_changed = true;
-		return;
-	}
-	/* An ownership change requires a physical detach before restoration. */
-	if (present && (limit->source_changed || smb5_dash_input_ready(chip))) {
-		limit->source_changed = true;
-		return;
+	/* Only return the saved setting to the same, unoccupied port. */
+	if (!limit->source_changed) {
+		ret = smb5_dash_input_ready(chip);
+		if (ret && ret != -EBUSY && ret != -EOPNOTSUPP && ret != -ENOLINK &&
+		    ret != -EAGAIN && ret != -ERANGE)
+			goto retry;
+		if (ret)
+			limit->source_changed = true;
 	}
 
-	ret = smb5_dash_hc_mode(chip);
-	if (ret == -EOPNOTSUPP) {
-		limit->restore_pending = false;
-		return;
-	}
+	if (limit->source_changed)
+		raw = min_t(unsigned int, raw, SDP_CURRENT_UA / SMB5_ICL_STEP_UA);
+	else
+		raw = limit->previous;
+	ret = smb5_pd_write_icl(chip, raw);
 	if (ret)
-		return;
-
-	/* Recheck ownership immediately before restoring a higher limit. */
-	if (smb5_dash_port_unowned(chip)) {
-		limit->source_changed = true;
-		return;
-	}
-	ret = regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
-			   limit->previous);
-	if (!ret)
-		ret = smb5_read_icl_config(chip, &raw);
-	if (ret || raw != limit->previous) {
-		dev_err_ratelimited(chip->dev, "Dash input rollback incomplete: %d\n",
-				    ret ?: -EIO);
-		return;
-	}
+		goto retry;
 	limit->restore_pending = false;
+	smb5_schedule_charge_guard(chip);
+	return;
+
+retry:
+	if (limit->retries)
+		queue_delayed_work(system_percpu_wq, &limit->restore_work,
+				   msecs_to_jiffies(SMB5_DASH_RESTORE_DELAY_MS));
+	else
+		dev_err_ratelimited(chip->dev, "Dash input rollback failed: %d\n", ret);
 }
 
 static void smb5_dash_input_changed(struct smb_chip *chip, bool cable_edge)
@@ -2532,16 +2539,11 @@ static void smb5_dash_input_changed(struct smb_chip *chip, bool cable_edge)
 			limit->source_changed = true;
 		return;
 	}
-	if (cable_edge && limit->restore_pending)
-		limit->source_changed = true;
-	smb5_try_restore_dash_icl(chip);
-
 	if (cable_edge && limit->restore_pending) {
-		/* PMIC removal may precede Type-C and UDC disconnect. */
+		limit->source_changed = true;
 		limit->retries = SMB5_DASH_RESTORE_RETRIES;
-		mod_delayed_work(system_percpu_wq, &limit->restore_work,
-				 msecs_to_jiffies(SMB5_DASH_RESTORE_DELAY_MS));
 	}
+	smb5_try_restore_dash_icl(chip);
 }
 
 static void smb5_dash_restore_work(struct work_struct *work)
@@ -2551,13 +2553,10 @@ static void smb5_dash_restore_work(struct work_struct *work)
 	struct smb_chip *chip = container_of(limit, struct smb_chip, dash_icl);
 
 	guard(mutex)(&chip->dash_icl.lock);
-	if (!limit->restore_pending || !limit->source_changed || !limit->retries)
+	if (!limit->restore_pending || limit->owner || !limit->retries)
 		return;
 	limit->retries--;
 	smb5_try_restore_dash_icl(chip);
-	if (limit->restore_pending && limit->retries)
-		mod_delayed_work(system_percpu_wq, &limit->restore_work,
-				 msecs_to_jiffies(SMB5_DASH_RESTORE_DELAY_MS));
 }
 
 int qcom_smb5_hold_dash_input(struct power_supply *psy, struct device *owner)
@@ -2595,7 +2594,7 @@ int qcom_smb5_hold_dash_input(struct power_supply *psy, struct device *owner)
 		return -ENODATA;
 
 	limit->source_changed = false;
-	limit->retries = 0;
+	limit->retries = SMB5_DASH_RESTORE_RETRIES;
 	limit->applied = min3(limit->previous, effective_ua / SMB5_ICL_STEP_UA,
 			      (unsigned int)(SMB5_DASH_ICL_UA / SMB5_ICL_STEP_UA));
 	if (limit->applied < limit->previous) {
@@ -2748,14 +2747,12 @@ int qcom_smb5_release_dash_input(struct power_supply *psy, struct device *owner,
 	ret = smb5_restore_dash_charge(chip);
 	if (ret)
 		return ret;
+	/* The previous gauge sample predates MCU ownership. */
+	chip->therm.sampled = false;
+	chip->therm.fcc_ua = SDP_CURRENT_UA;
 	limit->owner = NULL;
 	smb5_try_restore_dash_icl(chip);
 	smb5_schedule_charge_guard(chip);
-	if (limit->source_changed && limit->restore_pending) {
-		limit->retries = SMB5_DASH_RESTORE_RETRIES;
-		mod_delayed_work(system_percpu_wq, &limit->restore_work,
-				 msecs_to_jiffies(SMB5_DASH_RESTORE_DELAY_MS));
-	}
 	return 0;
 }
 EXPORT_SYMBOL_GPL(qcom_smb5_release_dash_input);
