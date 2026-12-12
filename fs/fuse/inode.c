@@ -1709,7 +1709,13 @@ static struct fuse_init_args *fuse_new_init(struct fuse_mount *fm)
 #endif
 	if (fm->fc->auto_submounts)
 		flags |= FUSE_SUBMOUNTS;
-	if (IS_ENABLED(CONFIG_FUSE_PASSTHROUGH))
+	/*
+	 * Android libfuse 7.40 negotiates V2 first, but formats OPEN and
+	 * CREATE replies using the advertised native capability. Offering
+	 * both loses the single-use backing ID before it reaches the kernel.
+	 */
+	if (IS_ENABLED(CONFIG_FUSE_PASSTHROUGH) &&
+	    !fm->fc->allow_passthrough_v2)
 		flags |= FUSE_PASSTHROUGH;
 
 	if (fuse_uring_enabled())
@@ -1996,8 +2002,13 @@ int fuse_fill_super_common(struct super_block *sb, struct fuse_fs_context *ctx)
 	fc->no_control = ctx->no_control;
 	fc->no_force_umount = ctx->no_force_umount;
 	fc->no_daemon = ctx->no_daemon;
+	/* Limit the V2 offer to vold's shared, lazytime media mounts. */
 	fc->allow_passthrough_v2 = ctx->allow_passthrough_v2 &&
-				  uid_eq(ctx->user_id, GLOBAL_ROOT_UID);
+		uid_eq(ctx->user_id, GLOBAL_ROOT_UID) &&
+		gid_eq(ctx->group_id, GLOBAL_ROOT_GID) &&
+		ctx->allow_other && !ctx->default_permissions &&
+		ctx->rootmode == S_IFDIR && !sb->s_subtype &&
+		(sb->s_flags & SB_LAZYTIME);
 #ifdef CONFIG_FUSE_BPF
 	if (ctx->root_dir)
 		fm->sb->s_stack_depth = ctx->root_dir->f_inode->i_sb->s_stack_depth + 1;
