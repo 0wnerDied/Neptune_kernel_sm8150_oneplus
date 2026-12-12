@@ -20495,6 +20495,7 @@ M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
 F:	Documentation/devicetree/bindings/clock/qcom,sm8150-npucc.yaml
 F:	Documentation/devicetree/bindings/misc/qcom,sm8150-npu.yaml
+F:	arch/arm64/boot/dts/qcom/sm8150-oneplus-guacamole-npu.dtsi
 F:	drivers/clk/qcom/npucc-sm8150.c
 F:	drivers/misc/qcom_npu/
 F:	include/dt-bindings/clock/qcom,sm8150-npucc.h

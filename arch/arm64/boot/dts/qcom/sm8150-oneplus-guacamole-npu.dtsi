@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include <dt-bindings/clock/qcom,sm8150-npucc.h>
+
+&soc {
+	npucc: clock-controller@9910000 {
+		compatible = "qcom,sm8150-npucc";
+		reg = <0 0x09910000 0 0x10000>;
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+		#power-domain-cells = <1>;
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		clocks = <&rpmhcc RPMH_CXO_CLK>,
+			 <&gcc GCC_NPU_GPLL0_CLK_SRC>,
+			 <&gcc GCC_NPU_GPLL0_DIV_CLK_SRC>,
+			 <&gcc GCC_NPU_AXI_CLK>,
+			 <&aoss_qmp>,
+			 <&gcc GCC_NPU_AT_CLK>,
+			 <&gcc GCC_NPU_TRIG_CLK>;
+		clock-names = "bi_tcxo",
+			      "gcc_npu_gpll0_clk_src",
+			      "gcc_npu_gpll0_div_clk_src",
+			      "gcc_npu_axi_clk",
+			      "qdss_qmp_clk",
+			      "gcc_npu_at_clk",
+			      "gcc_npu_trig_clk";
+		power-domains = <&rpmhpd SM8150_CX>;
+		required-opps = <&rpmhpd_opp_low_svs>;
+		interconnects = <&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_NPU_CFG 0>;
+
+		npu: npu@9800000 {
+			compatible = "qcom,sm8150-npu";
+			reg = <0 0x09800000 0 0x40000>,
+			      <0 0x09900000 0 0x10000>;
+			reg-names = "tcm", "core";
+			interrupts = <GIC_SPI 364 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SPI 366 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SPI 368 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "error", "watchdog", "ipc";
+
+			clocks = <&aoss_qmp>,
+				 <&gcc GCC_NPU_AT_CLK>,
+				 <&gcc GCC_NPU_TRIG_CLK>,
+				 <&npucc NPU_CC_ARMWIC_CORE_CLK>,
+				 <&npucc NPU_CC_CAL_DP_CLK>,
+				 <&npucc NPU_CC_CAL_DP_CDC_CLK>,
+				 <&npucc NPU_CC_CONF_NOC_AHB_CLK>,
+				 <&npucc NPU_CC_COMP_NOC_AXI_CLK>,
+				 <&npucc NPU_CC_NPU_CORE_CLK>,
+				 <&npucc NPU_CC_NPU_CORE_CTI_CLK>,
+				 <&npucc NPU_CC_NPU_CORE_APB_CLK>,
+				 <&npucc NPU_CC_NPU_CORE_ATB_CLK>,
+				 <&npucc NPU_CC_NPU_CPC_CLK>,
+				 <&npucc NPU_CC_NPU_CPC_TIMER_CLK>,
+				 <&npucc NPU_CC_QTIMER_CORE_CLK>,
+				 <&npucc NPU_CC_SLEEP_CLK>,
+				 <&npucc NPU_CC_BWMON_CLK>,
+				 <&npucc NPU_CC_PERF_CNT_CLK>,
+				 <&npucc NPU_CC_BTO_CORE_CLK>,
+				 <&npucc NPU_CC_XO_CLK>;
+			clock-names = "qdss_clk", "at_clk", "trig_clk",
+				      "armwic_core_clk", "cal_dp_clk", "cal_dp_cdc_clk",
+				      "conf_noc_ahb_clk", "comp_noc_axi_clk", "npu_core_clk",
+				      "npu_core_cti_clk", "npu_core_apb_clk", "npu_core_atb_clk",
+				      "npu_cpc_clk", "npu_cpc_timer_clk", "qtimer_core_clk",
+				      "sleep_clk", "bwmon_clk", "perf_cnt_clk", "bto_core_clk",
+				      "xo_clk";
+
+			power-domains = <&rpmhpd SM8150_CX>, <&npucc NPU_CORE_GDSC>;
+			power-domain-names = "cx", "core";
+			interconnects = <&compute_noc MASTER_NPU 0 &mc_virt SLAVE_EBI_CH0 0>,
+					<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_NPU_CFG 0>;
+			interconnect-names = "memory", "config";
+			iommus = <&apps_smmu 0x1081 0x400>;
+			oneplus,sm8150-v1-iommus = <&apps_smmu 0x1461 0>, <&apps_smmu 0x2061 0>;
+			memory-region = <&npu_mem>;
+			firmware-name = "npu.mdt";
+			qcom,qmp = <&aoss_qmp>;
+			#cooling-cells = <2>;
+		};
+	};
+};
