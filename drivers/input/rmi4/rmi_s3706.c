@@ -303,6 +303,8 @@ static void s3706_report_hold(struct rmi_s3706 *ts, bool down)
 	if (ts->down == down)
 		return;
 
+	if (down)
+		pm_wakeup_event(ts->xport->dev, 500);
 	ts->down = down;
 	gf9508_report_touch(ts->fingerprint, down);
 }
