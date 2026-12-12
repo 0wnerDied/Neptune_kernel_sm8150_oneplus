@@ -605,11 +605,12 @@ config ONEPLUS_BOOT_MODE
 	  for OnePlus device drivers.
 
 config ONEPLUS_ALERT_SLIDER
-	tristate "OnePlus 7 Pro alert slider"
+	tristate "OnePlus 7 series alert slider"
 	depends on OF && GPIOLIB && INPUT
 	help
-	  Report the position of the OnePlus 7 Pro mechanical alert slider
-	  using the uevents expected by the Android tri-state key daemon.
+	  Report the position of the OnePlus 7 series alert slider with
+	  the uevents expected by the Android tri-state key daemon. The
+	  OnePlus 7 uses two MXM1120 sensors and requires their driver.
 
 	  To compile this driver as a module, choose M here. The module will
 	  be called oneplus-alert-slider.
