@@ -27,6 +27,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/scatterlist.h>
 #include <linux/sched/mm.h>
@@ -1846,7 +1847,7 @@ static int qseecom_legacy_probe(struct platform_device *pdev)
 	u32 version;
 	int ret;
 
-	if (!of_machine_is_compatible("oneplus,guacamole"))
+	if (!oneplus_sm8150_machine())
 		return -ENODEV;
 	if (!qcom_scm_is_available())
 		return dev_err_probe(dev, -EPROBE_DEFER, "waiting for Qualcomm SCM\n");

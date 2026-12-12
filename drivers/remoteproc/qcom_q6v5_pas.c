@@ -25,6 +25,7 @@
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/oneplus/boot_mode.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -1058,7 +1059,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	enum qcom_pas_legacy_dsp legacy_dsp = QCOM_PAS_LEGACY_NONE;
 	const struct qcom_pas_data *desc;
 	struct device_node *np = pdev->dev.of_node;
-	bool guacamole = of_machine_is_compatible("oneplus,guacamole");
+	bool guacamole = oneplus_sm8150_machine();
 	bool guacamole_slpi = guacamole &&
 		of_device_is_compatible(np, "qcom,sm8150-slpi-pas");
 	struct qcom_pas *pas;

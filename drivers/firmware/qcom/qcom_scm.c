@@ -27,6 +27,7 @@
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/panic.h>
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
@@ -3654,7 +3655,7 @@ static int qcom_scm_probe(struct platform_device *pdev)
 	if (of_property_read_bool(pdev->dev.of_node, "qcom,sdi-enabled") || !download_mode)
 		qcom_scm_disable_sdi();
 
-	scm->ps_hold_warm_reset = of_machine_is_compatible("oneplus,guacamole") &&
+	scm->ps_hold_warm_reset = oneplus_sm8150_machine() &&
 		__qcom_scm_is_call_available(scm->dev, QCOM_SCM_SVC_PWR,
 					     QCOM_SCM_PWR_DEASSERT_PS_HOLD);
 

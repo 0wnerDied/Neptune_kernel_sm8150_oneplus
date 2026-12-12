@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/dma-mapping.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -98,7 +99,7 @@ static int qcom_rmtfs_uio_register(struct qcom_rmtfs_mem *mem, bool guard_pages)
 	mem->uio.mem[0].size = mem->size;
 	mem->uio.mem[0].memtype = UIO_MEM_PHYS;
 
-	if (of_machine_is_compatible("oneplus,guacamole")) {
+	if (oneplus_sm8150_machine()) {
 		pdev = qcom_rmtfs_uio_guacamole_parent();
 		if (IS_ERR(pdev))
 			return PTR_ERR(pdev);

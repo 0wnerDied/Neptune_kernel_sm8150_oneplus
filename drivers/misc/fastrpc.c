@@ -3973,7 +3973,7 @@ static int fastrpc_init(void)
 		return -ENOMEM;
 	}
 
-	fastrpc_legacy_enabled = of_machine_is_compatible("oneplus,guacamole");
+	fastrpc_legacy_enabled = oneplus_sm8150_machine();
 	if (fastrpc_legacy_enabled) {
 		for (; i < ARRAY_SIZE(fastrpc_legacy_devices); i++) {
 			ret = misc_register(&fastrpc_legacy_devices[i].miscdev);

@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/remoteproc.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
@@ -233,7 +234,7 @@ void qcom_subsys_modem_unregister(struct qcom_subsys_modem *modem)
 
 static int __init qcom_subsys_modem_init(void)
 {
-	if (!of_machine_is_compatible("oneplus,guacamole"))
+	if (!oneplus_sm8150_machine())
 		return 0;
 
 	return bus_register(&qcom_subsys_modem_bus);
