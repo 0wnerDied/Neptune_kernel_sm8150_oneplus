@@ -15698,6 +15698,7 @@ F:	include/net/mac80211.h
 F:	net/mac80211/
 
 F:	drivers/iio/magnetometer/mxm1120.c
+F:	include/linux/iio/magnetometer/mxm1120.h
 MAILBOX API
 M:	Jassi Brar <jassisinghbrar@gmail.com>
 L:	linux-kernel@vger.kernel.org

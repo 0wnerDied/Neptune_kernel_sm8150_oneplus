@@ -7,7 +7,9 @@
 #include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/iio/consumer.h>
 #include <linux/iio/iio.h>
+#include <linux/iio/magnetometer/mxm1120.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pm_runtime.h>
@@ -17,6 +19,10 @@
 
 #define MXM1120_REG_PERSINT		0x00
 #define MXM1120_REG_INTSRS		0x01
+#define MXM1120_REG_LTHL		0x02
+#define MXM1120_REG_LTHH		0x03
+#define MXM1120_REG_HTHL		0x04
+#define MXM1120_REG_HTHH		0x05
 #define MXM1120_REG_SRST		0x07
 #define MXM1120_REG_OPF			0x08
 #define MXM1120_REG_DID			0x09
@@ -28,6 +34,10 @@
 #define MXM1120_DID_VALUE		0x9c
 #define MXM1120_ST1_DRDY		BIT(0)
 #define MXM1120_PERSINT_COUNT_4		0x40
+#define MXM1120_PERSINT_COUNT_15	0xf0
+#define MXM1120_PERSINT_CLEAR		BIT(0)
+#define MXM1120_INTSRS_IRQ_ENABLE	BIT(7)
+#define MXM1120_INTSRS_SRS_0068_MT	0x00
 #define MXM1120_INTSRS_POLL_0034_MT	0x01
 #define MXM1120_OPF_POWER_DOWN		0x00
 #define MXM1120_OPF_ACTIVE		BIT(0)
@@ -39,7 +49,9 @@ struct mxm1120_data {
 	struct regmap *regmap;
 	struct regulator_bulk_data supplies[2];
 	struct mutex lock; /* serialize status and sample register reads */
+	unsigned int num_supplies;
 	bool powered;
+	bool window;
 };
 
 static const struct regmap_config mxm1120_regmap_config = {
@@ -127,6 +139,129 @@ static int mxm1120_configure(struct mxm1120_data *data)
 			    MXM1120_OPF_80HZ_10BIT_ACTIVE);
 }
 
+static void mxm1120_put_window(void *priv)
+{
+	struct mxm1120_data *data = priv;
+
+	scoped_guard(mutex, &data->lock) {
+		mxm1120_configure(data);
+		data->window = false;
+	}
+
+	pm_runtime_mark_last_busy(data->dev);
+	pm_runtime_put_autosuspend(data->dev);
+}
+
+/**
+ * devm_mxm1120_get_window_irq() - claim a sensor for position detection
+ * @dev: device consuming the sensor interrupt
+ * @chan: MXM1120 channel held by the consumer
+ *
+ * Keep the converter active while the consumer owns the interrupt.
+ * The first mxm1120_set_window() arms the interrupt.
+ *
+ * Return: IRQ number or a negative error.
+ */
+int devm_mxm1120_get_window_irq(struct device *dev, struct iio_channel *chan)
+{
+	struct iio_dev *indio_dev = chan->indio_dev;
+	struct device *parent = indio_dev->dev.parent;
+	struct mxm1120_data *data;
+	int irq, ret;
+
+	guard(device)(parent);
+	if (!device_is_bound(parent))
+		return -EPROBE_DEFER;
+	if (indio_dev->info != &mxm1120_info)
+		return -ENODEV;
+
+	irq = to_i2c_client(parent)->irq;
+	if (irq <= 0)
+		return -ENXIO;
+	if (!device_link_add(dev, parent, DL_FLAG_AUTOREMOVE_CONSUMER))
+		return -EPROBE_DEFER;
+
+	data = iio_priv(indio_dev);
+	scoped_guard(mutex, &data->lock) {
+		if (data->window)
+			return -EBUSY;
+	}
+
+	ret = pm_runtime_resume_and_get(parent);
+	if (ret < 0)
+		return ret;
+
+	scoped_guard(mutex, &data->lock) {
+		data->window = true;
+		ret = regmap_write(data->regmap, MXM1120_REG_INTSRS,
+				   MXM1120_INTSRS_SRS_0068_MT);
+	}
+	if (ret) {
+		mxm1120_put_window(data);
+		return ret;
+	}
+
+	ret = devm_add_action_or_reset(dev, mxm1120_put_window, data);
+	if (ret)
+		return ret;
+
+	/* Allow one conversion at 80 Hz after the sensitivity change. */
+	usleep_range(13000, 14000);
+	return irq;
+}
+EXPORT_SYMBOL_GPL(devm_mxm1120_get_window_irq);
+
+static u8 mxm1120_threshold_msb(int value)
+{
+	/* Bits 9:8 of the signed ten-bit sample occupy bits 7:6. */
+	return (value & GENMASK(9, 8)) >> 2;
+}
+
+/**
+ * mxm1120_set_window() - acknowledge and rearm an out-of-window interrupt
+ * @chan: channel claimed using devm_mxm1120_get_window_irq()
+ * @low: lower signed threshold
+ * @high: upper signed threshold
+ *
+ * Return: zero on success or a negative error.
+ */
+int mxm1120_set_window(struct iio_channel *chan, int low, int high)
+{
+	struct mxm1120_data *data;
+	int ret;
+
+	if (low < -512 || high > 511 || low >= high)
+		return -EINVAL;
+	if (chan->indio_dev->info != &mxm1120_info)
+		return -ENODEV;
+
+	data = iio_priv(chan->indio_dev);
+	guard(mutex)(&data->lock);
+	if (!data->window)
+		return -EINVAL;
+
+	ret = regmap_write(data->regmap, MXM1120_REG_HTHH, mxm1120_threshold_msb(high));
+	if (ret)
+		return ret;
+	ret = regmap_write(data->regmap, MXM1120_REG_HTHL, high & 0xff);
+	if (ret)
+		return ret;
+	ret = regmap_write(data->regmap, MXM1120_REG_LTHH, mxm1120_threshold_msb(low));
+	if (ret)
+		return ret;
+	ret = regmap_write(data->regmap, MXM1120_REG_LTHL, low & 0xff);
+	if (ret)
+		return ret;
+	ret = regmap_write(data->regmap, MXM1120_REG_INTSRS,
+			   MXM1120_INTSRS_IRQ_ENABLE | MXM1120_INTSRS_SRS_0068_MT);
+	if (ret)
+		return ret;
+
+	return regmap_write(data->regmap, MXM1120_REG_PERSINT,
+			    MXM1120_PERSINT_COUNT_15 | MXM1120_PERSINT_CLEAR);
+}
+EXPORT_SYMBOL_GPL(mxm1120_set_window);
+
 static int mxm1120_chip_init(struct device *dev, struct mxm1120_data *data)
 {
 	unsigned int id;
@@ -157,7 +292,7 @@ static int mxm1120_power_on(struct mxm1120_data *data)
 	if (data->powered)
 		return 0;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(data->supplies), data->supplies);
+	ret = regulator_bulk_enable(data->num_supplies, data->supplies);
 	if (ret)
 		return ret;
 
@@ -174,7 +309,7 @@ static int mxm1120_power_off(struct mxm1120_data *data)
 		return 0;
 
 	regmap_write(data->regmap, MXM1120_REG_OPF, MXM1120_OPF_POWER_DOWN);
-	ret = regulator_bulk_disable(ARRAY_SIZE(data->supplies), data->supplies);
+	ret = regulator_bulk_disable(data->num_supplies, data->supplies);
 	if (!ret)
 		data->powered = false;
 
@@ -190,13 +325,16 @@ static int mxm1120_runtime_suspend(struct device *dev)
 {
 	struct mxm1120_data *data = dev_get_drvdata(dev);
 
-	return mxm1120_power_off(data);
+	return data->window ? 0 : mxm1120_power_off(data);
 }
 
 static int mxm1120_runtime_resume(struct device *dev)
 {
 	struct mxm1120_data *data = dev_get_drvdata(dev);
 	int ret;
+
+	if (data->window)
+		return 0;
 
 	ret = mxm1120_power_on(data);
 	if (ret)
@@ -240,7 +378,8 @@ static int mxm1120_probe(struct i2c_client *client)
 
 	data->supplies[0].supply = "vdd";
 	data->supplies[1].supply = "vio";
-	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(data->supplies),
+	data->num_supplies = device_property_present(dev, "vio-supply") ? 2 : 1;
+	ret = devm_regulator_bulk_get(dev, data->num_supplies,
 				      data->supplies);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to get supplies\n");
