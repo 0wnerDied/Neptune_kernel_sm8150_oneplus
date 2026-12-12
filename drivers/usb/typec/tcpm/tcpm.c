@@ -9942,6 +9942,7 @@ void tcpm_unregister_port(struct tcpm_port *port)
 		guard(mutex)(&port->lock);
 		port->registered = false;
 		alarm_cancel(&port->pps_timer);
+		tcpm_swap_complete(port, -ENOTCONN);
 		tcpm_aug_supply_req_complete(port, -ENOTCONN);
 	} else {
 		port->registered = false;
@@ -9955,7 +9956,14 @@ void tcpm_unregister_port(struct tcpm_port *port)
 	hrtimer_cancel(&port->state_machine_timer);
 
 	power_supply_put_system_batteries(port->fixed_batt, port->fixed_batt_cnt);
-	tcpm_reset_port(port);
+	if (port->tcpc->internal_psy) {
+		/* Drain the requester before releasing the charger's callbacks. */
+		guard(mutex)(&port->swap_lock);
+		guard(mutex)(&port->lock);
+		tcpm_reset_port(port);
+	} else {
+		tcpm_reset_port(port);
+	}
 
 	tcpm_port_unregister_pd(port);
 
