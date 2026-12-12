@@ -451,7 +451,9 @@
 };
 
 &gcc {
-	protected-clocks = <GCC_QSPI_CNOC_PERIPH_AHB_CLK>,
+	/* Preserve the firmware TBU clock state while the PCIe hosts are off. */
+	protected-clocks = <GCC_AGGRE_NOC_PCIE_TBU_CLK>,
+			   <GCC_QSPI_CNOC_PERIPH_AHB_CLK>,
 			   <GCC_QSPI_CORE_CLK>,
 			   <GCC_QSPI_CORE_CLK_SRC>,
 			   <GCC_PRNG_AHB_CLK>,
