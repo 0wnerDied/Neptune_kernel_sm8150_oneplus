@@ -627,9 +627,6 @@ enum smb5_charge_guard_state {
  * @usb_therm_input_fault: Connector current limits could not be enforced
  * @usb_source_pending: USB source restriction needs to be retried
  * @is_guacamole:	Cached machine compatibility for OnePlus Guacamole
- * @last_fcc_raw:	Cached raw FCC register value (-1 if uncached)
- * @last_fv_raw:	Cached raw float-voltage register value (-1 if uncached)
- * @last_icl_raw:	Cached raw USBIN ICL register value (-1 if uncached)
  */
 struct smb_chip {
 	struct device *dev;
@@ -679,9 +676,6 @@ struct smb_chip {
 	int norchg_thd;
 	int norchg_lcdoff_thd;
 	int cool_down;
-	int last_fcc_raw;
-	int last_fv_raw;
-	int last_icl_raw;
 	bool charging_enabled;
 	bool mmi_charging_enable;
 	bool op_disable_charge;
@@ -1011,7 +1005,6 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 		return -EINVAL;
 	}
 	val_raw = val / CURRENT_SCALE_FACTOR;
-	WRITE_ONCE(chip->last_icl_raw, -1);
 
 	return regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
 			    val_raw);
@@ -1233,9 +1226,6 @@ static irqreturn_t smb_handle_supply_change(int irq, void *data)
 				chip->therm.sampled = false;
 				chip->therm.stage = 0;
 				chip->therm.fcc_ua = SDP_CURRENT_UA;
-				chip->last_fcc_raw = -1;
-				chip->last_fv_raw = -1;
-				chip->last_icl_raw = -1;
 			}
 			smb5_update_charge_limits_locked(chip);
 		}
@@ -1709,40 +1699,27 @@ static unsigned int smb5_panel_icl_ua(const struct smb_chip *chip)
 	return SMB5_PANEL_ON_ICL_UA;
 }
 
-static int smb5_pd_write_icl(struct smb_chip *chip, unsigned int value)
+static unsigned int smb5_limit_input_ua(struct smb_chip *chip, unsigned int ua)
 {
-	unsigned int actual;
-	int ret;
-
 	lockdep_assert_held(&chip->dash_icl.lock);
-	if (chip->is_guacamole) {
-		unsigned int ua = min(smb5_panel_icl_ua(chip), chip->usb_conn_limit_ua);
+	if (!chip->is_guacamole)
+		return ua;
 
-		if (chip->usb_therm_fault || !chip->usb_conn_sampled || !chip->therm.sampled)
-			ua = min_t(unsigned int, ua, SDP_CURRENT_UA);
-		value = min(value, ua / SMB5_ICL_STEP_UA);
-	}
-	if (READ_ONCE(chip->last_icl_raw) == (int)value) {
-		ret = smb5_read_icl_config(chip, &actual);
-		if (!ret && actual == value)
-			return 0;
-		WRITE_ONCE(chip->last_icl_raw, -1);
-	}
+	if (chip->usb_therm_fault || !chip->usb_conn_sampled || !chip->therm.sampled)
+		ua = min_t(unsigned int, ua, SDP_CURRENT_UA);
+	return min3(ua, smb5_panel_icl_ua(chip), chip->usb_conn_limit_ua);
+}
 
-	ret = regmap_update_bits(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
-				 USBIN_CURRENT_LIMIT_MASK, value);
-	if (ret) {
-		chip->last_icl_raw = -1;
-		return ret;
-	}
+static int smb5_pd_write_icl(struct smb_chip *chip, unsigned int raw)
+{
+	unsigned int ua;
 
-	ret = smb5_read_icl_config(chip, &actual);
-	if (ret || actual != value) {
-		chip->last_icl_raw = -1;
-		return ret ?: -EIO;
-	}
-	chip->last_icl_raw = value;
-	return 0;
+	if (raw > SMB5_ICL_MAX_UA / SMB5_ICL_STEP_UA)
+		return -ERANGE;
+
+	ua = smb5_limit_input_ua(chip, raw * SMB5_ICL_STEP_UA);
+	return smb5_write_charge_reg(chip, USBIN_CURRENT_LIMIT_CFG,
+				     USBIN_CURRENT_LIMIT_MASK, ua / SMB5_ICL_STEP_UA);
 }
 
 static unsigned int smb5_apply_cool_down_fcc(const struct smb_chip *chip,
@@ -1777,38 +1754,16 @@ static unsigned int smb5_effective_fcc_ua_locked(const struct smb_chip *chip,
 
 static int smb5_write_fcc_locked(struct smb_chip *chip, unsigned int ua)
 {
-	unsigned int clamped = min(ua, chip->max_fcc_ua);
-	unsigned int raw = clamped / SMB5_FCC_STEP_UA;
-	int ret;
-
-	lockdep_assert_held(&chip->dash_icl.lock);
-	if (chip->last_fcc_raw == (int)raw)
-		return 0;
-
-	ret = regmap_update_bits(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
-				 FAST_CHARGE_CURRENT_SETTING_MASK, raw);
-	if (!ret)
-		chip->last_fcc_raw = raw;
-	return ret;
+	ua = min(ua, chip->max_fcc_ua);
+	return smb5_write_charge_reg(chip, FAST_CHARGE_CURRENT_CFG,
+				     FAST_CHARGE_CURRENT_SETTING_MASK, ua / SMB5_FCC_STEP_UA);
 }
 
 static int smb5_write_fv_locked(struct smb_chip *chip, unsigned int uv)
 {
-	unsigned int clamped = clamp(uv, (unsigned int)SMB5_FLOAT_VOLTAGE_MIN_UV,
-				     chip->max_fv_uv);
-	unsigned int raw = (clamped - SMB5_FLOAT_VOLTAGE_MIN_UV) /
-			   SMB5_FLOAT_VOLTAGE_STEP_UV;
-	int ret;
-
-	lockdep_assert_held(&chip->dash_icl.lock);
-	if (chip->last_fv_raw == (int)raw)
-		return 0;
-
-	ret = regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
-				 FLOAT_VOLTAGE_SETTING_MASK, raw);
-	if (!ret)
-		chip->last_fv_raw = raw;
-	return ret;
+	uv = clamp_t(unsigned int, uv, SMB5_FLOAT_VOLTAGE_MIN_UV, chip->max_fv_uv);
+	return smb5_write_charge_reg(chip, FLOAT_VOLTAGE_CFG, FLOAT_VOLTAGE_SETTING_MASK,
+				     (uv - SMB5_FLOAT_VOLTAGE_MIN_UV) / SMB5_FLOAT_VOLTAGE_STEP_UV);
 }
 
 #if IS_REACHABLE(CONFIG_BATTERY_BQ27XXX)
@@ -1981,13 +1936,28 @@ static int smb5_sync_charge_enable_locked(struct smb_chip *chip)
 				     enable ? CHARGING_ENABLE_CMD_BIT : 0);
 }
 
-static int smb5_update_charge_limits_locked(struct smb_chip *chip)
+static int smb5_pd_apply_hc_mode_locked(struct smb_chip *chip)
 {
 	const struct smb_init_register *reg;
+	unsigned int i;
+	int ret;
+
+	lockdep_assert_held(&chip->dash_icl.lock);
+	for (i = 0; i < ARRAY_SIZE(smb5_pd_icl_mode); i++) {
+		reg = &smb5_pd_icl_mode[i];
+		ret = smb5_write_charge_reg(chip, reg->addr, reg->mask, reg->val);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int smb5_update_charge_limits_locked(struct smb_chip *chip)
+{
 	union power_supply_propval pd_curr;
 	unsigned int snk_stat = 0;
 	unsigned int icl_ua, fcc_ua;
-	int present, usb_type, i, ret;
+	int present, usb_type, ret;
 
 	lockdep_assert_held(&chip->dash_icl.lock);
 	if (!chip->match->monitor_input)
@@ -2042,20 +2012,14 @@ static int smb5_update_charge_limits_locked(struct smb_chip *chip)
 		fcc_ua = SDP_CURRENT_UA;
 	}
 
-	if (icl_ua > SDP_CURRENT_UA) {
-		for (i = 0; i < ARRAY_SIZE(smb5_pd_icl_mode); i++) {
-			reg = &smb5_pd_icl_mode[i];
-			ret = regmap_update_bits(chip->regmap,
-						 chip->base + reg->addr,
-						 reg->mask, reg->val);
-			if (ret)
-				return ret;
-		}
-	}
-
 	ret = smb5_pd_write_icl(chip, icl_ua / SMB5_ICL_STEP_UA);
 	if (ret)
 		return ret;
+	if (icl_ua > SDP_CURRENT_UA) {
+		ret = smb5_pd_apply_hc_mode_locked(chip);
+		if (ret)
+			return ret;
+	}
 
 	ret = smb5_write_fv_locked(chip, chip->therm.fv_uv);
 	if (ret)
@@ -2104,8 +2068,7 @@ static int smb5_pd_restore_icl(struct smb_chip *chip)
 
 	for (i = ARRAY_SIZE(smb5_pd_icl_mode) - 1; i >= 0; i--) {
 		reg = &smb5_pd_icl_mode[i];
-		err = regmap_update_bits(chip->regmap, chip->base + reg->addr,
-					 reg->mask, pd->mode_regs[i]);
+		err = smb5_write_charge_reg(chip, reg->addr, reg->mask, pd->mode_regs[i]);
 		ret = ret ?: err;
 	}
 	if (ret)
@@ -2189,23 +2152,6 @@ static int smb5_pd_snapshot_regs_locked(struct smb_chip *chip)
 	chip->dash_icl.restore_pending = false;
 	WRITE_ONCE(pd->state, SMB5_PD_ICL_RESTORE);
 	pd->current_ua = 0;
-	return 0;
-}
-
-static int smb5_pd_apply_hc_mode_locked(struct smb_chip *chip)
-{
-	const struct smb_init_register *reg;
-	unsigned int i;
-	int ret;
-
-	lockdep_assert_held(&chip->dash_icl.lock);
-	for (i = 0; i < ARRAY_SIZE(smb5_pd_icl_mode); i++) {
-		reg = &smb5_pd_icl_mode[i];
-		ret = regmap_update_bits(chip->regmap, chip->base + reg->addr,
-					 reg->mask, reg->val);
-		if (ret)
-			return ret;
-	}
 	return 0;
 }
 
@@ -2474,6 +2420,9 @@ static int smb5_write_charge_reg(struct smb_chip *chip, unsigned int addr,
 	int ret;
 
 	lockdep_assert_held(&chip->dash_icl.lock);
+	ret = regmap_read(chip->regmap, chip->base + addr, &raw);
+	if (ret || (raw & mask) == val)
+		return ret;
 	ret = regmap_update_bits(chip->regmap, chip->base + addr, mask, val);
 	if (ret)
 		return ret;
@@ -2561,7 +2510,6 @@ static void smb5_try_restore_dash_icl(struct smb_chip *chip)
 		limit->source_changed = true;
 		return;
 	}
-	chip->last_icl_raw = -1;
 	ret = regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
 			   limit->previous);
 	if (!ret)
@@ -2655,7 +2603,6 @@ int qcom_smb5_hold_dash_input(struct power_supply *psy, struct device *owner)
 		if (ret)
 			return ret;
 		limit->restore_pending = true;
-		chip->last_icl_raw = -1;
 		ret = regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
 				   limit->applied);
 		if (!ret)
@@ -3799,7 +3746,8 @@ static bool smb5_connector_update(struct smb_chip *chip, int temp_mc, bool fault
 	}
 
 	limit = smb5_connector_limit(temp_mc, smb5_connector_start_mc(),
-				     chip->max_fcc_ua, was_hot ? UINT_MAX : chip->usb_conn_limit_ua);
+				     chip->max_fcc_ua,
+				     was_hot ? UINT_MAX : chip->usb_conn_limit_ua);
 	if (fault)
 		limit = SDP_CURRENT_UA;
 	else if (smb5_connector_delta(chip, temp_mc))
@@ -4582,9 +4530,6 @@ static int smb_probe(struct platform_device *pdev)
 	chip->mmi_charging_enable = true;
 	chip->otg_switch = true;
 	chip->is_guacamole = oneplus_sm8150_machine();
-	chip->last_fcc_raw = -1;
-	chip->last_fv_raw = -1;
-	chip->last_icl_raw = -1;
 	chip->max_fcc_ua = SMB5_FCC_DEFAULT_MAX_UA;
 	chip->max_fv_uv = SMB5_FLOAT_VOLTAGE_DEFAULT_UV;
 	chip->usb_conn_limit_ua = UINT_MAX;
