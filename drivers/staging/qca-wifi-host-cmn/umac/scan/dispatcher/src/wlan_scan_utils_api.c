@@ -21,6 +21,7 @@
  * DOC: Defines scan utility functions
  */
 
+#include <linux/unaligned.h>
 #include <wlan_cmn.h>
 #include <wlan_scan_ucfg_api.h>
 #include <wlan_scan_utils_api.h>
@@ -385,7 +386,7 @@ util_scan_get_phymode_5g(struct wlan_objmgr_pdev *pdev,
 		return WLAN_PHYMODE_11A;
 
 	if (htcap)
-		ht_cap = le16toh(htcap->hc_cap);
+		ht_cap = get_unaligned_le16(&htcap->hc_cap);
 
 	if (ht_cap & WLAN_HTCAP_C_CHWIDTH40)
 		phymode = WLAN_PHYMODE_11NA_HT40;
@@ -484,7 +485,7 @@ util_scan_get_phymode_2g(struct scan_cache_entry *scan_params)
 		util_scan_entry_vhtop(scan_params);
 
 	if (htcap)
-		ht_cap = le16toh(htcap->hc_cap);
+		ht_cap = get_unaligned_le16(&htcap->hc_cap);
 
 	if (htcap && htinfo) {
 		if ((ht_cap & WLAN_HTCAP_C_CHWIDTH40) &&
@@ -1550,7 +1551,7 @@ util_scan_gen_scan_entry(struct wlan_objmgr_pdev *pdev,
 	qdf_mem_copy(scan_entry->mac_addr.bytes,
 		hdr->i_addr2, QDF_MAC_ADDR_SIZE);
 	scan_entry->seq_num =
-		(le16toh(*(uint16_t *)hdr->i_seq) >> WLAN_SEQ_SEQ_SHIFT);
+		(get_unaligned_le16(hdr->i_seq) >> WLAN_SEQ_SEQ_SHIFT);
 
 	scan_entry->snr = rx_param->snr;
 	scan_entry->avg_snr = WLAN_SNR_IN(scan_entry->snr);
@@ -1580,7 +1581,7 @@ util_scan_gen_scan_entry(struct wlan_objmgr_pdev *pdev,
 	/* store jiffies */
 	scan_entry->rrm_parent_tsf = (uint32_t)qdf_system_ticks();
 
-	scan_entry->bcn_int = le16toh(bcn->beacon_interval);
+	scan_entry->bcn_int = get_unaligned_le16(&bcn->beacon_interval);
 
 	/*
 	 * In case if the beacon dosnt have
@@ -1588,7 +1589,7 @@ util_scan_gen_scan_entry(struct wlan_objmgr_pdev *pdev,
 	 */
 	if (!scan_entry->bcn_int)
 		scan_entry->bcn_int = 100;
-	scan_entry->cap_info.value = le16toh(bcn->capability.value);
+	scan_entry->cap_info.value = get_unaligned_le16(&bcn->capability.value);
 	qdf_mem_copy(scan_entry->tsf_info.data,
 		bcn->timestamp, 8);
 	scan_entry->erp = ERP_NON_ERP_PRESENT;

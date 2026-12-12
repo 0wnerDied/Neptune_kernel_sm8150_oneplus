@@ -40,6 +40,7 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+#include <linux/unaligned.h>
 #include <ol_htt_api.h>
 #include <ol_txrx_api.h>
 #include <ol_txrx_htt_api.h>
@@ -423,9 +424,9 @@ ol_rx_reorder_store_frag(ol_txrx_pdev_handle pdev,
 
 	mac_hdr = (struct ieee80211_frame *)
 		ol_rx_frag_get_mac_hdr(htt_pdev, frag);
-	rxseq = qdf_le16_to_cpu(*(uint16_t *) mac_hdr->i_seq) >>
+	rxseq = get_unaligned_le16(mac_hdr->i_seq) >>
 		IEEE80211_SEQ_SEQ_SHIFT;
-	fragno = qdf_le16_to_cpu(*(uint16_t *) mac_hdr->i_seq) &
+	fragno = get_unaligned_le16(mac_hdr->i_seq) &
 		IEEE80211_SEQ_FRAG_MASK;
 	more_frag = mac_hdr->i_fc[1] & IEEE80211_FC1_MORE_FRAG;
 
@@ -464,7 +465,7 @@ ol_rx_reorder_store_frag(ol_txrx_pdev_handle pdev,
 		fmac_hdr = (struct ieee80211_frame *)
 			ol_rx_frag_get_mac_hdr(htt_pdev,
 					       rx_reorder_array_elem->head);
-		frxseq = qdf_le16_to_cpu(*(uint16_t *) fmac_hdr->i_seq) >>
+		frxseq = get_unaligned_le16(fmac_hdr->i_seq) >>
 			IEEE80211_SEQ_SEQ_SHIFT;
 		if (rxseq != frxseq
 		    || !DEFRAG_IEEE80211_ADDR_EQ(mac_hdr->i_addr1,
@@ -522,7 +523,7 @@ ol_rx_fraglist_insert(htt_pdev_handle htt_pdev,
 
 	mac_hdr = (struct ieee80211_frame *)
 		ol_rx_frag_get_mac_hdr(htt_pdev, frag);
-	fragno = qdf_le16_to_cpu(*(uint16_t *) mac_hdr->i_seq) &
+	fragno = get_unaligned_le16(mac_hdr->i_seq) &
 		IEEE80211_SEQ_FRAG_MASK;
 
 	if (!(*head_addr)) {
@@ -534,7 +535,7 @@ ol_rx_fraglist_insert(htt_pdev_handle htt_pdev,
 	/* For efficiency, compare with tail first */
 	lmac_hdr = (struct ieee80211_frame *)
 		ol_rx_frag_get_mac_hdr(htt_pdev, *tail_addr);
-	lfragno = qdf_le16_to_cpu(*(uint16_t *) lmac_hdr->i_seq) &
+	lfragno = get_unaligned_le16(lmac_hdr->i_seq) &
 		  IEEE80211_SEQ_FRAG_MASK;
 	if (fragno > lfragno) {
 		qdf_nbuf_set_next(*tail_addr, frag);
@@ -545,7 +546,7 @@ ol_rx_fraglist_insert(htt_pdev_handle htt_pdev,
 			cmac_hdr = (struct ieee80211_frame *)
 				ol_rx_frag_get_mac_hdr(htt_pdev, cur);
 			cur_fragno =
-				qdf_le16_to_cpu(*(uint16_t *) cmac_hdr->i_seq) &
+				get_unaligned_le16(cmac_hdr->i_seq) &
 				IEEE80211_SEQ_FRAG_MASK;
 			prev = cur;
 			cur = qdf_nbuf_next(cur);
@@ -570,7 +571,7 @@ ol_rx_fraglist_insert(htt_pdev_handle htt_pdev,
 				(struct ieee80211_frame *)
 				ol_rx_frag_get_mac_hdr(htt_pdev, next);
 			next_fragno =
-				qdf_le16_to_cpu(*(uint16_t *) next_hdr->i_seq) &
+				get_unaligned_le16(next_hdr->i_seq) &
 				IEEE80211_SEQ_FRAG_MASK;
 			count++;
 			if (next_fragno != count)

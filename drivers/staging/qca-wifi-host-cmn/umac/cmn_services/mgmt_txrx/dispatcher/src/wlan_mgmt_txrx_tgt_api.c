@@ -22,6 +22,7 @@
  *  southbound interface.
  */
 
+#include <linux/unaligned.h>
 #include "wlan_mgmt_txrx_tgt_api.h"
 #include "wlan_mgmt_txrx_utils_api.h"
 #include "../../core/src/wlan_mgmt_txrx_main_i.h"
@@ -1038,7 +1039,7 @@ QDF_STATUS tgt_mgmt_txrx_rx_frame_handler(
 		mgmt_txrx_debug("Rcvd mgmt frame subtype %x (frame type %u) from "QDF_MAC_ADDR_FMT", seq_num = %d, rssi = %d tsf_delta: %u",
 				mgmt_subtype, frm_type,
 				QDF_MAC_ADDR_REF(wh->i_addr2),
-				(le16toh(*(uint16_t *)wh->i_seq) >>
+				(get_unaligned_le16(wh->i_seq) >>
 				WLAN_SEQ_SEQ_SHIFT), mgmt_rx_params->rssi,
 				mgmt_rx_params->tsf_delta);
 
