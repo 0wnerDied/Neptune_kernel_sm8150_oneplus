@@ -20,7 +20,6 @@
 #include <linux/of.h>
 #include <linux/oneplus/boot_mode.h>
 #include <linux/pinctrl/consumer.h>
-#include <linux/pm_wakeirq.h>
 #include <linux/poll.h>
 #include <linux/regulator/consumer.h>
 #include <linux/rwsem.h>
@@ -408,15 +407,6 @@ static int pn553_probe(struct i2c_client *client)
 	if (ret)
 		goto destroy_power;
 
-	ret = device_init_wakeup(dev, device_property_read_bool(dev, "wakeup-source"));
-	if (ret)
-		goto free_irq;
-	if (device_can_wakeup(dev)) {
-		ret = dev_pm_set_wake_irq(dev, client->irq);
-		if (ret)
-			goto disable_wakeup;
-	}
-
 	i2c_set_clientdata(client, nfc);
 	nfc->miscdev = (struct miscdevice){
 		.minor = MISC_DYNAMIC_MINOR,
@@ -426,7 +416,7 @@ static int pn553_probe(struct i2c_client *client)
 	};
 	ret = misc_register(&nfc->miscdev);
 	if (ret)
-		goto clear_wake_irq;
+		goto free_irq;
 
 	nfc->nq_miscdev = (struct miscdevice){
 		.minor = MISC_DYNAMIC_MINOR,
@@ -441,10 +431,6 @@ static int pn553_probe(struct i2c_client *client)
 
 deregister_misc:
 	misc_deregister(&nfc->miscdev);
-clear_wake_irq:
-	dev_pm_clear_wake_irq(dev);
-disable_wakeup:
-	device_init_wakeup(dev, false);
 free_irq:
 	free_irq(client->irq, nfc);
 destroy_power:
@@ -464,9 +450,7 @@ static void pn553_remove(struct i2c_client *client)
 	pn8xt_power_stop(nfc->power);
 	wake_up_interruptible_all(&nfc->read_wait);
 	down_write(&nfc->access);
-	dev_pm_clear_wake_irq(&client->dev);
 	free_irq(client->irq, nfc);
-	device_init_wakeup(&client->dev, false);
 	pn8xt_power_destroy(nfc->power);
 	up_write(&nfc->access);
 	pn8xt_nfc_put(nfc);
