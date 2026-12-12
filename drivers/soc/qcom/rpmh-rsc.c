@@ -673,8 +673,12 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg,
 						(tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
 						drv->lock, RPMH_TIMEOUT);
 	if (!time_left) {
-		ret = -ETIMEDOUT;
-		goto unlock;
+		unsigned long busy = drv->tcs_in_use[0];
+
+		spin_unlock_irq(&drv->lock);
+		dev_err_ratelimited(drv->dev, "TCS claim timeout for %s %#x, busy=%#lx\n",
+				    msg->is_read ? "read" : "write", msg->cmds[0].addr, busy);
+		return -ETIMEDOUT;
 	}
 
 	if (cache) {
@@ -722,7 +726,8 @@ unlock:
 void rpmh_rsc_cancel(struct rsc_drv *drv, const struct tcs_request *msg)
 {
 	struct tcs_group *tcs = get_tcs_for_msg(drv, msg);
-	int i;
+	u32 status, irq;
+	int i, id;
 
 	if (IS_ERR(tcs))
 		return;
@@ -730,6 +735,9 @@ void rpmh_rsc_cancel(struct rsc_drv *drv, const struct tcs_request *msg)
 	spin_lock_irq(&drv->lock);
 	for (i = 0; i < tcs->num_tcs; i++) {
 		if (tcs->req[i] == msg) {
+			id = tcs->offset + i;
+			status = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_STATUS], id, 0);
+			irq = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
 			WRITE_ONCE(tcs->req[i], NULL);
 			break;
 		}
@@ -738,6 +746,12 @@ void rpmh_rsc_cancel(struct rsc_drv *drv, const struct tcs_request *msg)
 
 	/* An IRQ already handling this transfer may still use the request. */
 	synchronize_irq(drv->irq);
+
+	if (i < tcs->num_tcs)
+		dev_err_ratelimited(drv->dev,
+				    "TCS %d completion timeout for %s %#x, status=%#x irq=%#x\n",
+				    id, msg->is_read ? "read" : "write", msg->cmds[0].addr,
+				    status, irq);
 }
 
 /**
