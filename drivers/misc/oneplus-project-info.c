@@ -10,6 +10,7 @@
 #include <linux/ctype.h>
 #include <linux/err.h>
 #include <linux/gpio/consumer.h>
+#include <linux/i2c.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kobject.h>
@@ -30,6 +31,7 @@
 #include <linux/sysfs.h>
 #include <linux/types.h>
 
+#include <media/v4l2-subdev.h>
 #include <scsi/scsi_common.h>
 #if IS_REACHABLE(CONFIG_SCSI_UFS_QCOM)
 #include <scsi/scsi_driver.h>
@@ -538,6 +540,55 @@ static ssize_t comp_ufs_show(struct kobject *kobj,
 
 static struct kobj_attribute comp_attr_ufs = __ATTR(ufs, 0444, comp_ufs_show, NULL);
 
+static ssize_t project_info_camera(char *buf, const char *compatible,
+				   const char *model, const char *vendor)
+{
+#if IS_REACHABLE(CONFIG_I2C)
+	struct device_node *np __free(device_node) =
+		of_find_compatible_node(NULL, NULL, compatible);
+	struct device *dev __free(put_device) =
+		np ? bus_find_device_by_of_node(&i2c_bus_type, np) : NULL;
+
+	if (dev) {
+		scoped_guard(device_try, dev) {
+			const struct v4l2_subdev *sd = dev_get_drvdata(dev);
+
+			if (!device_is_bound(dev) || strcmp(dev->driver->name, model) || !sd)
+				break;
+
+			/* Both front modules probe at the same I2C address. */
+			if (!strcmp(model, "imx471") && str_has_prefix(sd->name, "imx520 "))
+				model = "imx520";
+
+			return sysfs_emit(buf, "VER:\t%s\nMANU:\t%s\n", model, vendor);
+		}
+	}
+#endif
+	return sysfs_emit(buf, "VER:\tN/A\nMANU:\tN/A\n");
+}
+
+static ssize_t comp_camera_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	if (!strcmp(attr->attr.name, "f_camera"))
+		return project_info_camera(buf, "oneplus,guacamole-imx471", "imx471", "Sony");
+	if (!strcmp(attr->attr.name, "r_camera"))
+		return project_info_camera(buf, pinfo.guacamoleb ? "oneplus,guacamoleb-imx586" :
+					   "oneplus,guacamole-imx586", "imx586", "Sony");
+	if (!strcmp(attr->attr.name, "second_r_camera")) {
+		if (pinfo.guacamoleb)
+			return project_info_camera(buf, "galaxycore,gc5035", "gc5035", "GalaxyCore");
+		return project_info_camera(buf, "oneplus,guacamole-s5k3m5", "s5k3m5", "Samsung");
+	}
+	return project_info_camera(buf, "oneplus,guacamole-imx481", "imx481", "Sony");
+}
+
+static struct kobj_attribute comp_attr_f_camera = __ATTR(f_camera, 0444, comp_camera_show, NULL);
+static struct kobj_attribute comp_attr_r_camera = __ATTR(r_camera, 0444, comp_camera_show, NULL);
+static struct kobj_attribute comp_attr_second_r_camera =
+	__ATTR(second_r_camera, 0444, comp_camera_show, NULL);
+static struct kobj_attribute comp_attr_third_r_camera =
+	__ATTR(third_r_camera, 0444, comp_camera_show, NULL);
+
 static const char *project_info_touch_model(void)
 {
 	return pinfo.guacamoleb ? "S3706" : "SY761";
@@ -554,10 +605,6 @@ static struct kobj_attribute comp_attr_##_name =			\
 	__ATTR(_name, 0444, comp_##_name##_show, NULL)
 
 PROJECT_INFO_COMP_STATIC(emmc, "N/A", "N/A");
-PROJECT_INFO_COMP_STATIC(f_camera, "imx471", "Sony");
-PROJECT_INFO_COMP_STATIC(r_camera, "imx586", "Sony");
-PROJECT_INFO_COMP_STATIC(second_r_camera, "s5k3m5", "Samsung");
-PROJECT_INFO_COMP_STATIC(third_r_camera, "imx481", "Sony");
 PROJECT_INFO_COMP_STATIC(r_ois, "N/A", "N/A");
 PROJECT_INFO_COMP_STATIC(second_r_ois, "N/A", "N/A");
 PROJECT_INFO_COMP_STATIC(r_module, "N/A", "N/A");
