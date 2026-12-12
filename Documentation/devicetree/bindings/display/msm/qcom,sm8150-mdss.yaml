@@ -50,6 +50,10 @@ properties:
       iommus:
         maxItems: 1
 
+      memory-region:
+        maxItems: 1
+        description: Reusable DMA pool for contiguous protected display buffers.
+
     required:
       - compatible
       - iommus
