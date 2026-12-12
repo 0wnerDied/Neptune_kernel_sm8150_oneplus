@@ -3856,25 +3856,26 @@ static int tcpm_check_pps_request(struct tcpm_port *port)
 	return port->sink_contract_ops->check(port->sink_contract_data, &contract);
 }
 
-static bool tcpm_prepare_sink_contract(struct tcpm_port *port)
+static void tcpm_start_sink_transition(struct tcpm_port *port)
 {
 	struct tcpm_sink_contract contract;
-	int ret;
+	int ret = 0;
 
-	if (!port->sink_contract_ops || !port->sink_contract_ops->prepare)
-		return true;
+	/* PS_RDY may already be queued ahead of the state machine work. */
+	if (port->sink_contract_ops && port->sink_contract_ops->prepare) {
+		tcpm_build_sink_contract(port, &contract);
+		ret = port->sink_contract_ops->prepare(port->sink_contract_data,
+						       &contract);
+	}
+	if (ret) {
+		tcpm_log(port, "Failed to prepare sink contract: %d", ret);
+		if (port->tcpc->internal_psy)
+			tcpm_aug_supply_req_complete(port, ret);
+		tcpm_set_state(port, hard_reset_state(port), 0);
+		return;
+	}
 
-	tcpm_build_sink_contract(port, &contract);
-	ret = port->sink_contract_ops->prepare(port->sink_contract_data,
-					       &contract);
-	if (!ret)
-		return true;
-
-	tcpm_log(port, "Failed to prepare sink contract: %d", ret);
-	if (port->tcpc->internal_psy)
-		tcpm_aug_supply_req_complete(port, ret);
-	tcpm_set_state(port, hard_reset_state(port), 0);
-	return false;
+	tcpm_set_state(port, SNK_TRANSITION_SINK, 0);
 }
 
 static bool tcpm_apply_sink_contract(struct tcpm_port *port)
@@ -4007,6 +4008,11 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		break;
 	case PD_CTRL_PS_RDY:
 		switch (port->state) {
+		case HARD_RESET_SEND:
+		case HARD_RESET_START:
+		case ERROR_RECOVERY:
+			/* A queued PS_RDY must not override recovery. */
+			break;
 		case SNK_TRANSITION_SINK:
 			if (port->vbus_present) {
 				if (!tcpm_commit_sink_contract(port, false))
@@ -4159,7 +4165,7 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 			if (!port->tcpc->internal_psy)
 				port->pps_data.active = false;
 			port->spr_avs_data.active = false;
-			tcpm_set_state(port, SNK_TRANSITION_SINK, 0);
+			tcpm_start_sink_transition(port);
 			break;
 		case SNK_NEGOTIATE_PPS_CAPABILITIES:
 			port->req_supply_voltage = port->pps_data.req_out_volt;
@@ -4170,14 +4176,14 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 				tcpm_publish_pps(&port->pps_data);
 				power_supply_changed(port->psy);
 			}
-			tcpm_set_state(port, SNK_TRANSITION_SINK, 0);
+			tcpm_start_sink_transition(port);
 			break;
 		case SNK_NEGOTIATE_SPR_AVS_CAPABILITIES:
 			port->spr_avs_data.active = true;
 			port->req_supply_voltage = port->spr_avs_data.req_out_volt_mv;
 			port->req_current_limit = port->spr_avs_data.req_op_curr_ma;
 			power_supply_changed(port->psy);
-			tcpm_set_state(port, SNK_TRANSITION_SINK, 0);
+			tcpm_start_sink_transition(port);
 			break;
 		case SOFT_RESET_SEND:
 			if (port->ams == SOFT_RESET_AMS)
@@ -4442,6 +4448,15 @@ static void tcpm_pd_rx_handler(struct kthread_work *work)
 				goto done;
 			port->rx_msgid = msgid;
 			break;
+		}
+
+		/* The source can win the bus before the queued Request is sent. */
+		if (port->tcpc->internal_psy && port->pwr_role == TYPEC_SINK &&
+		    port->state == AMS_START && port->ams == POWER_NEGOTIATION) {
+			port->upcoming_state = INVALID_STATE;
+			tcpm_ams_finish(port);
+			tcpm_aug_supply_req_complete(port, -EAGAIN);
+			tcpm_set_state(port, SNK_READY, 0);
 		}
 
 		/*
@@ -5258,11 +5273,8 @@ static int tcpm_pd_send_aug_supply_request(struct tcpm_port *port,
 
 	if (type == PD_PPS) {
 		ret = tcpm_pd_build_pps_request(port, &rdo);
-		if (!ret && port->tcpc->internal_psy) {
+		if (!ret && port->tcpc->internal_psy)
 			ret = tcpm_check_pps_request(port);
-			if (ret && port->pps_data.active)
-				port->pps_data.fallback = true;
-		}
 	} else if (type == PD_SPR_AVS) {
 		ret = tcpm_pd_build_spr_avs_request(port, &rdo);
 	} else {
@@ -6262,6 +6274,8 @@ static void run_state_machine(struct tcpm_port *port)
 		if (!port->sink_contract_ops)
 			port->hard_reset_count = 0;
 		ret = tcpm_pd_send_request(port);
+		if (!port->registered || port->enter_state != port->state)
+			break;
 		if (ret < 0) {
 			/* Restore back to the original state */
 			tcpm_set_auto_vbus_discharge_threshold(port, TYPEC_PWR_MODE_PD,
@@ -6270,8 +6284,7 @@ static void run_state_machine(struct tcpm_port *port)
 			/* Let the Source send capabilities again. */
 			tcpm_set_state(port, SNK_WAIT_CAPABILITIES, 0);
 		} else {
-			tcpm_set_state_cond(port, hard_reset_state(port),
-					    PD_T_SENDER_RESPONSE);
+			tcpm_set_state(port, hard_reset_state(port), PD_T_SENDER_RESPONSE);
 		}
 		break;
 	case SNK_NEGOTIATE_PPS_CAPABILITIES:
@@ -6279,13 +6292,15 @@ static void run_state_machine(struct tcpm_port *port)
 		ret = tcpm_pd_send_aug_supply_request(port, port->state ==
 						      SNK_NEGOTIATE_PPS_CAPABILITIES ?
 						      PD_PPS : PD_SPR_AVS);
+		if (!port->registered || port->enter_state != port->state)
+			break;
 		if (ret < 0) {
 			/* Restore back to the original state */
 			tcpm_set_auto_vbus_discharge_threshold(port, TYPEC_PWR_MODE_PD,
 							       port->pps_data.active,
 							       port->supply_voltage);
 			port->aug_supply_req_status = ret;
-			if (port->pps_data.refresh)
+			if (port->tcpc->internal_psy && port->pps_data.active)
 				port->pps_data.fallback = true;
 			/*
 			 * If this was called due to updates to sink
@@ -6297,13 +6312,10 @@ static void run_state_machine(struct tcpm_port *port)
 			else
 				tcpm_set_state(port, SNK_READY, 0);
 		} else {
-			tcpm_set_state_cond(port, hard_reset_state(port),
-					    PD_T_SENDER_RESPONSE);
+			tcpm_set_state(port, hard_reset_state(port), PD_T_SENDER_RESPONSE);
 		}
 		break;
 	case SNK_TRANSITION_SINK:
-		if (!tcpm_prepare_sink_contract(port))
-			break;
 		if (port->spr_avs_data.active) {
 			if (abs(port->req_supply_voltage - port->supply_voltage) >
 			    SPR_AVS_AVS_SMALL_STEP_V * 1000) {
