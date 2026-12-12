@@ -26,16 +26,20 @@ allOf:
       properties:
         reg:
           items:
-            - const: 0x1a
-            - const: 0x54
+            - items:
+                - const: 0x1a
+            - items:
+                - const: 0x54
     else:
       properties:
         vdig-enable-gpios: false
         reg:
           minItems: 1
           items:
-            - const: 0x1a
-            - const: 0x51
+            - items:
+                - const: 0x1a
+            - items:
+                - const: 0x51
   - if:
       properties:
         reg:
