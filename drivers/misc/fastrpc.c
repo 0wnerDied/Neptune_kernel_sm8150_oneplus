@@ -18,6 +18,7 @@
 #include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/sort.h>
 #include <linux/of_platform.h>
@@ -3704,6 +3705,13 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	if (domain_id < 0) {
 		dev_info(rdev, "FastRPC Domain %s not supported\n", domain);
 		return -EINVAL;
+	}
+
+	if (IS_ENABLED(CONFIG_ARCH_QCOM) && fastrpc_legacy_enabled &&
+	    domain_id == CDSP_DOMAIN_ID) {
+		err = guacamole_select_iommus(rdev->of_node);
+		if (err < 0)
+			return dev_err_probe(rdev, err, "cannot select CDSP stream IDs\n");
 	}
 
 	if (of_reserved_mem_device_init_by_idx(rdev, rdev->of_node, 0))

@@ -20414,6 +20414,12 @@ S:	Maintained
 F:	drivers/mtd/nand/onenand/
 F:	include/linux/mtd/onenand*.h
 
+
+ONEPLUS GUACAMOLE BOARD SUPPORT
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	drivers/soc/qcom/guacamole.c
+F:	include/linux/oneplus/guacamole.h
 F:	scripts/oneplus/ice-vintf/
 ONEXPLAYER HID DRIVER
 M:	Derek J. Clark <derekjohn.clark@gmail.com>
