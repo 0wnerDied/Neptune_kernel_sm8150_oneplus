@@ -224,6 +224,14 @@ static int imx481_init_ctrls(struct imx481 *sensor)
 	return 0;
 }
 
+static void imx481_disable_clock(struct imx481 *sensor)
+{
+	gpiod_set_value_cansleep(sensor->reset, 1);
+	fsleep(USEC_PER_MSEC);
+	clk_disable_unprepare(sensor->xclk);
+	fsleep(USEC_PER_MSEC);
+}
+
 static int imx481_power_on(struct device *dev)
 {
 	struct imx481 *sensor = to_imx481(dev_get_drvdata(dev));
@@ -269,8 +277,7 @@ static int imx481_power_on(struct device *dev)
 	return 0;
 
 disable_xclk:
-	gpiod_set_value_cansleep(sensor->reset, 1);
-	clk_disable_unprepare(sensor->xclk);
+	imx481_disable_clock(sensor);
 disable_vio:
 	regulator_disable(sensor->vio);
 disable_vdig:
@@ -292,8 +299,7 @@ static int imx481_power_off(struct device *dev)
 {
 	struct imx481 *sensor = to_imx481(dev_get_drvdata(dev));
 
-	gpiod_set_value_cansleep(sensor->reset, 1);
-	clk_disable_unprepare(sensor->xclk);
+	imx481_disable_clock(sensor);
 	regulator_disable(sensor->vio);
 	regulator_disable(sensor->vdig);
 	regulator_set_load(sensor->vdig, 0);
