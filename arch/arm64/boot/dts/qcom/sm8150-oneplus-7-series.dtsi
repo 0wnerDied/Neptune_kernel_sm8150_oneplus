@@ -159,6 +159,10 @@
 		status = "okay";
 	};
 
+	sensor_fb: sensor_fb {
+		compatible = "oplus,sensor-feedback";
+	};
+
 	s5k3m5_vana: regulator-s5k3m5-vana {
 		compatible = "regulator-fixed";
 		regulator-name = "s5k3m5-vana";
