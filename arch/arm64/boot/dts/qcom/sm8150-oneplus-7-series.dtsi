@@ -1231,6 +1231,9 @@
 			compatible = "qcom,pm8150b-charger";
 			reg = <0x1000>;
 			monitored-battery = <&guacamole_battery>;
+		oneplus,charge-voltage-table = <4180000 2800000>,
+					       <4300000 2500000>,
+					       <4340000 2400000>;
 			power-supplies = <&pm8150b_typec>;
 			qcom,fuel-gauge = <&fuel_gauge>;
 			qcom,fg-profile-prefix = [
