@@ -686,8 +686,9 @@ static void uaudio_dev_intf_cleanup(struct usb_device *udev, struct intf_info *i
 }
 
 /**
- * uaudio_event_ring_cleanup_free() - cleanup secondary event ring
- * @dev: usb offload device
+ * uaudio_event_ring_cleanup_free() - release the secondary event ring
+ * @dev: USB offload device
+ * @udev: USB device holding the offload reference
  *
  * Cleans up the secondary event ring that was requested.  This will
  * occur when the adsp is no longer transferring data on the USB bus
@@ -1860,8 +1861,9 @@ static void qc_usb_audio_cleanup_qmi_dev(void)
 }
 
 /**
- * qc_usb_audio_offload_disconnect() - platform op disconnect handler
- * @chip: USB SND device
+ * qc_usb_audio_offload_detach() - disconnect a USB sound card
+ * @chip: USB sound card
+ * @force: release the sideband device even if interfaces remain
  *
  * Platform disconnect handler.  Will ensure that any pending stream is
  * halted by issuing a QMI disconnect indication packet to the adsp.
