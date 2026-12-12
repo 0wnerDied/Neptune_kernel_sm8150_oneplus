@@ -20,6 +20,7 @@
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/oneplus/boot_mode.h>
 #include <linux/platform_device.h>
 #include <linux/proc_fs.h>
@@ -4151,7 +4152,7 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 		enum oem_boot_mode boot_mode = get_boot_mode();
 
 		INIT_DELAYED_WORK(&ctx->gamma_work, samsung_oneplus_gamma_capture);
-		if (!of_machine_is_compatible("oneplus,guacamole") ||
+		if (!oneplus_sm8150_machine() ||
 		    boot_mode == MSM_BOOT_MODE__FACTORY ||
 		    boot_mode == MSM_BOOT_MODE__RF || boot_mode == MSM_BOOT_MODE__WLAN)
 			ctx->gamma_state = SAMSUNG_ONEPLUS_GAMMA_UNAVAILABLE;
@@ -4221,7 +4222,7 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return ret;
 
-	if (of_machine_is_compatible("oneplus,guacamole"))
+	if (oneplus_sm8150_machine())
 		samsung_oneplus_init_dsi_clock_sysfs(ctx);
 
 	INIT_DELAYED_WORK(&ctx->esd_work, samsung_oneplus_esd_work);

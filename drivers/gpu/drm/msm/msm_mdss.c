@@ -13,6 +13,7 @@
 #include <linux/irqchip.h>
 #include <linux/irqdesc.h>
 #include <linux/of_platform.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -247,7 +248,7 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 		return 0;
 
 	if (atomic_read(&msm_mdss->boot_handoff_rpm) &&
-	    of_machine_is_compatible("oneplus,guacamole")) {
+	    oneplus_sm8150_machine()) {
 		/* The MDSS reference outlives the DPU's initial 460 MHz vote. */
 		ret = dev_pm_genpd_set_performance_state(msm_mdss->dev,
 							RPMH_REGULATOR_LEVEL_NOM);
@@ -646,7 +647,7 @@ void msm_mdss_release_boot_handoff(struct device *dev)
 	if (!mdss || !atomic_xchg(&mdss->boot_handoff_rpm, 0))
 		return;
 
-	if (of_machine_is_compatible("oneplus,guacamole")) {
+	if (oneplus_sm8150_machine()) {
 		int ret = dev_pm_genpd_set_performance_state(dev, 0);
 
 		if (ret) {

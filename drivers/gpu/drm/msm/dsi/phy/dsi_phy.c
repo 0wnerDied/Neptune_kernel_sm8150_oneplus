@@ -6,6 +6,7 @@
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/pm_clock.h>
 #include <linux/pm_runtime.h>
@@ -632,7 +633,7 @@ static int dsi_phy_hold_boot_pll(struct msm_dsi_phy *phy)
 	struct clk *pll;
 	int ret;
 
-	if (!phy->pll_on || phy->id || !of_machine_is_compatible("oneplus,guacamole"))
+	if (!phy->pll_on || phy->id || !oneplus_sm8150_machine())
 		return 0;
 
 	/* DISPCC reparents its byte and pixel clocks as soon as we publish the PLL. */

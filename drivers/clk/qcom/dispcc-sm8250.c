@@ -6,6 +6,7 @@
 #include <linux/clk-provider.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -1313,7 +1314,7 @@ static int disp_cc_sm8250_probe(struct platform_device *pdev)
 		disp_cc_mdss_mdp_clk_src.freq_tbl =
 			ftbl_disp_cc_sm8150_mdss_mdp_clk_src;
 
-		if (of_machine_is_compatible("oneplus,guacamole")) {
+		if (oneplus_sm8150_machine()) {
 			ret = regmap_test_bits(regmap, disp_cc_mdss_mdp_clk.clkr.enable_reg,
 					       disp_cc_mdss_mdp_clk.clkr.enable_mask);
 			if (ret < 0)

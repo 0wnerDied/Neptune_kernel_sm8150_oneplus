@@ -14,6 +14,7 @@
 #include <linux/bits.h>
 #include <linux/math64.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_uapi.h>
@@ -706,7 +707,7 @@ static void dpu_crtc_frame_event_work(struct kthread_work *work)
 	if (fevent->event & DPU_ENCODER_FRAME_EVENT_DONE &&
 	    !(fevent->event & (DPU_ENCODER_FRAME_EVENT_ERROR |
 			      DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)) &&
-	    of_machine_is_compatible("oneplus,guacamole"))
+	    oneplus_sm8150_machine())
 		msm_mdss_release_boot_handoff(crtc->dev->dev);
 
 	if (fevent->event & (DPU_ENCODER_FRAME_EVENT_DONE
@@ -2731,7 +2732,7 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 	crtc = &dpu_crtc->base;
 	crtc->dev = dev;
 
-	if (of_machine_is_compatible("oneplus,guacamole")) {
+	if (oneplus_sm8150_machine()) {
 		ret = drm_crtc_attach_legacy_output_fence(crtc);
 		if (ret)
 			return ERR_PTR(ret);

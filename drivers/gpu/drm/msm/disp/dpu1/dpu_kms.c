@@ -16,6 +16,7 @@
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/pm_opp.h>
 
 #include <drm/drm_crtc.h>
@@ -956,7 +957,7 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms, u32 hw_version)
 			return -ENOMEM;
 	}
 
-	if (of_machine_is_compatible("oneplus,guacamole")) {
+	if (oneplus_sm8150_machine()) {
 		dev->mode_config.extra_mode_flags |= DRM_MODE_FLAG_CMD_MODE_PANEL;
 		dpu_kms->legacy_capabilities =
 			drm_property_create(dev, DRM_MODE_PROP_IMMUTABLE |
@@ -1410,7 +1411,7 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 		goto err_pm_put;
 	}
 
-	if (of_machine_is_compatible("oneplus,guacamole")) {
+	if (oneplus_sm8150_machine()) {
 		rc = dpu_kms_drain_boot_display(dpu_kms);
 		if (rc) {
 			DPU_ERROR("failed to stop firmware scanout: %d\n", rc);
@@ -1680,7 +1681,7 @@ static int dpu_kms_init(struct drm_device *ddev)
 	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
 	int ret;
 
-	if (!of_machine_is_compatible("oneplus,guacamole"))
+	if (!oneplus_sm8150_machine())
 		dpu_kms_set_max_core_rate(dev);
 
 	mutex_init(&dpu_kms->fingerprint_lock);
@@ -1691,7 +1692,7 @@ static int dpu_kms_init(struct drm_device *ddev)
 	}
 	dpu_kms->dev = ddev;
 
-	if (of_machine_is_compatible("oneplus,guacamole") &&
+	if (oneplus_sm8150_machine() &&
 	    dev->parent &&
 	    of_device_is_compatible(dev->parent->of_node, "qcom,sm8150-mdss") &&
 	    !strcmp(dev_name(dev->parent), "ae00000.qcom,mdss_mdp")) {
@@ -1836,7 +1837,7 @@ static void dpu_create_mdss_compat_link(struct device *dev)
 	struct device *mdss = dev->parent;
 	struct device *soc = mdss ? mdss->parent : NULL;
 
-	if (!soc || !of_machine_is_compatible("oneplus,guacamole") ||
+	if (!soc || !oneplus_sm8150_machine() ||
 	    !strcmp(dev_name(mdss), "ae00000.qcom,mdss_mdp"))
 		return;
 

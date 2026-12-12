@@ -14,6 +14,7 @@
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/of_irq.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/pm_opp.h>
 #include <linux/regmap.h>
@@ -1805,7 +1806,7 @@ static void dsi_host_hold_boot_link(struct msm_dsi_host *msm_host)
 	struct device *dev = &msm_host->pdev->dev;
 	int ret;
 
-	if (msm_host->id || !of_machine_is_compatible("oneplus,guacamole"))
+	if (msm_host->id || !oneplus_sm8150_machine())
 		return;
 
 	ret = pm_runtime_resume_and_get(dev);

@@ -5,6 +5,7 @@
  */
 
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 
 #include <drm/drm_atomic_uapi.h>
 #include <drm/drm_vblank.h>
@@ -336,7 +337,7 @@ fallback:
 
 done:
 	drm_atomic_helper_commit_hw_done(state);
-	if (crtc_mask && !of_machine_is_compatible("oneplus,guacamole"))
+	if (crtc_mask && !oneplus_sm8150_machine())
 		msm_mdss_release_boot_handoff(dev->dev);
 	drm_atomic_helper_cleanup_planes(dev, state);
 
