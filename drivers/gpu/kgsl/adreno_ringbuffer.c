@@ -352,7 +352,7 @@ int adreno_ringbuffer_submitcmd(struct adreno_device *adreno_dev,
  * adreno_ringbuffer_wait_callback() - Callback function for event registered
  * on a ringbuffer timestamp
  * @device: Device for which the callback is valid
- * @context: The context of the event
+ * @group: Event group associated with the ringbuffer
  * @priv: The private parameter of the event
  * @result: Result of the event trigger
  */

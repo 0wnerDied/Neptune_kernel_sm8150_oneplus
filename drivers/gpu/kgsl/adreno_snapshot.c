@@ -308,7 +308,6 @@ void adreno_snapshot_dump_all_ibs(struct kgsl_device *device,
  * snapshot_rb_ibs() - Dump rb data and capture the IB's in the RB as well
  * @device: Pointer to a KGSL device
  * @rb: The RB to dump
- * @data: Pointer to memory where the RB data is to be dumped
  * @snapshot: Pointer to information about the current snapshot being taken
  */
 static void snapshot_rb_ibs(struct kgsl_device *device,

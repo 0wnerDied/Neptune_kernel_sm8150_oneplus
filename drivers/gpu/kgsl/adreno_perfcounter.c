@@ -537,10 +537,10 @@ int adreno_perfcounter_put(struct adreno_device *adreno_dev,
 
 /**
  * adreno_perfcounter_enable - Configure a performance counter for a countable
- * @adreno_dev -  Adreno device to configure
- * @group - Desired performance counter group
- * @counter - Desired performance counter in the group
- * @countable - Desired countable
+ * @adreno_dev: Adreno device to configure
+ * @groupid: Desired performance counter group
+ * @counter: Desired performance counter in the group
+ * @countable: Desired countable
  *
  * Function is used for adreno cores
  * Physically set up a counter within a group with the desired countable
@@ -570,7 +570,7 @@ static int adreno_perfcounter_enable(struct adreno_device *adreno_dev,
 /**
  * adreno_perfcounter_read() - Reads a performance counter
  * @adreno_dev: The device on which the counter is running
- * @group: The group of the counter
+ * @groupid: The group of the counter
  * @counter: The counter within the group
  *
  * Function is used to read the counter of adreno devices

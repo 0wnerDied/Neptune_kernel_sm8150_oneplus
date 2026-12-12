@@ -129,8 +129,8 @@ stats:
 /**
  * adreno_drawctxt_wait() - sleep until a timestamp expires
  * @adreno_dev: pointer to the adreno_device struct
- * @drawctxt: Pointer to the draw context to sleep for
- * @timetamp: Timestamp to wait on
+ * @context: Pointer to the draw context to sleep for
+ * @timestamp: Timestamp to wait on
  * @timeout: Number of jiffies to wait (0 for infinite)
  *
  * Register an event to wait for a timestamp on a context and sleep until it

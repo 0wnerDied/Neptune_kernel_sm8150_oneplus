@@ -304,10 +304,7 @@ gpumem_unmapped_show(struct kgsl_process_private *priv, int type, char *buf)
 			gpumem_total - gpumem_mapped);
 }
 
-/**
- * Show the current amount of memory allocated for the given memtype
- */
-
+/* Show the current allocation for this memory type. */
 static ssize_t
 mem_entry_show(struct kgsl_process_private *priv, int type, char *buf)
 {
@@ -315,11 +312,7 @@ mem_entry_show(struct kgsl_process_private *priv, int type, char *buf)
 			atomic64_read(&priv->stats[type].cur));
 }
 
-/**
- * Show the maximum memory allocated for the given memtype through the life of
- * the process
- */
-
+/* Show the lifetime peak allocation for this memory type. */
 static ssize_t
 mem_entry_max_show(struct kgsl_process_private *priv, int type, char *buf)
 {

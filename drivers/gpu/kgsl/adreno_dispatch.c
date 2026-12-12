@@ -379,7 +379,7 @@ static inline int adreno_dispatcher_requeue_cmdobj(
 
 /**
  * dispatcher_queue_context() - Queue a context in the dispatcher pending list
- * @dispatcher: Pointer to the adreno dispatcher struct
+ * @adreno_dev: Adreno device owning the dispatcher
  * @drawctxt: Pointer to the adreno draw context
  *
  * Add a context to the dispatcher pending list.
@@ -443,8 +443,8 @@ static void process_rt_bus_hint(struct kgsl_device *device, bool on)
 
 /**
  * sendcmd() - Send a drawobj to the GPU hardware
- * @dispatcher: Pointer to the adreno dispatcher struct
- * @drawobj: Pointer to the KGSL drawobj being sent
+ * @adreno_dev: Adreno device receiving the command
+ * @cmdobj: Command object to submit
  *
  * Send a KGSL drawobj to the GPU hardware
  */
@@ -890,10 +890,10 @@ done:
 
 /**
  * get_timestamp() - Return the next timestamp for the context
- * @drawctxt - Pointer to an adreno draw context struct
- * @drawobj - Pointer to a drawobj
- * @timestamp - Pointer to a timestamp value possibly passed from the user
- * @user_ts - user generated timestamp
+ * @drawctxt: Pointer to an adreno draw context struct
+ * @drawobj: Pointer to a drawobj
+ * @timestamp: Pointer to a timestamp value possibly passed from the user
+ * @user_ts: user generated timestamp
  *
  * Assign a timestamp based on the settings of the draw context and the command
  * batch.
@@ -2393,7 +2393,7 @@ static void adreno_dispatcher_timer(struct timer_list *t)
 
 /**
  * adreno_dispatcher_start() - activate the dispatcher
- * @adreno_dev: pointer to the adreno device structure
+ * @device: KGSL device owning the dispatcher
  *
  */
 void adreno_dispatcher_start(struct kgsl_device *device)
