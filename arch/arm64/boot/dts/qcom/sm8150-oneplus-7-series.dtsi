@@ -1253,8 +1253,12 @@
 					  "chg-state-change", "usbin-src-change";
 			io-channels = <&pm8150b_adc ADC5_USB_IN_I>,
 				      <&pm8150b_adc ADC5_USB_IN_V_16>,
-				      <&pm8150b_adc ADC5_MID_CHG_DIV6>;
-			io-channel-names = "usbin_i", "usbin_v", "mid_voltage";
+				      <&pm8150b_adc ADC5_MID_CHG_DIV6>,
+				      <&usb_connector_therm>,
+				      <&pm8150_adc ADC5_AMUX_THM1_100K_PU>,
+				      <&pm8150b_adc ADC5_DIE_TEMP>;
+			io-channel-names = "usbin_i", "usbin_v", "mid_voltage",
+					   "usb-connector", "skin-therm", "die-temp";
 		};
 
 		pm8150b_bcl: battery-current-limit@1d00 {
