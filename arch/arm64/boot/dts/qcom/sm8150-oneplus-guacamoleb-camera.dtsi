@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+/ {
+	guacamoleb_ois_vaf: regulator-camera-ois-vaf {
+		compatible = "regulator-fixed";
+		regulator-name = "camera-ois-vaf";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		vin-supply = <&vreg_bob>;
+		gpio = <&tlmm 87 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&guacamoleb_ois_en>;
+		pinctrl-names = "default";
+	};
+};
+
+/* The fixed front camera has no lift or end-of-travel sensors. */
+&{/vendor/motor_pl} {
+	status = "disabled";
+};
+
+&hall_up {
+	status = "disabled";
+};
+
+&hall_down {
+	status = "disabled";
+};
+
+&camss {
+	ports {
+		/delete-node/ port@0;
+		/delete-node/ port@3;
+	};
+};
+
+/delete-node/ &cci0_i2c0;
+/delete-node/ &cci0_i2c0_default;
+/delete-node/ &cci0_i2c0_sleep;
+
+&cci0_i2c1 {
+	qcom,fast-plus-addresses = <0x3e 0x54 0x72>;
+	/delete-node/ camera-lens@2d;
+
+	guacamoleb_main_vcm: camera-lens@72 {
+		compatible = "oneplus,guacamoleb-imx586-vcm";
+		reg = <0x72>;
+		vddio-supply = <&vreg_l1c_1p8>;
+		vaf-supply = <&vreg_bob>;
+		enable-gpios = <&tlmm 35 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&imx586_vaf>;
+		pinctrl-names = "default";
+	};
+};
+
+&cci1_i2c0 {
+	qcom,fast-plus-addresses = <0x51>;
+	/delete-node/ eeprom@54;
+	/delete-node/ proximity@29;
+
+	guacamoleb_front_eeprom: eeprom@51 {
+		compatible = "st,24c64", "atmel,24c64";
+		reg = <0x51>;
+		read-only;
+		vcc-supply = <&vreg_l1c_1p8>;
+	};
+
+	camera@10 {
+		vdig-supply = <&vreg_s8c_1p3>;
+		vdig-enable-gpios = <&pm8150l_gpios 1 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&imx471_mclk>, <&imx471_reset>, <&imx471_vana>,
+			    <&guacamoleb_front_vdig>;
+		nvmem = <&guacamoleb_front_eeprom>;
+	};
+};
+
+/delete-node/ &cci1_i2c1;
+/delete-node/ &cci1_i2c1_default;
+/delete-node/ &cci1_i2c1_sleep;
+
+&imx586 {
+	compatible = "oneplus,guacamoleb-imx586";
+	reg = <0x1a>, <0x54>;
+
+	vdig-supply = <&vreg_s8c_1p3>;
+	vdig-enable-gpios = <&tlmm 24 GPIO_ACTIVE_HIGH>;
+	power-enable-gpios = <&tlmm 25 GPIO_ACTIVE_HIGH>;
+	pinctrl-0 = <&imx586_mclk>, <&imx586_control>;
+	focus-actuator = <&guacamoleb_main_vcm>;
+};
+
+&imx586_control {
+	pins = "gpio11", "gpio24", "gpio25", "gpio29", "gpio30";
+};
+
+&imx586_ois {
+	compatible = "oneplus,guacamoleb-lc898124ep3";
+	vdda-supply = <&guacamoleb_ois_vaf>;
+	vddd-supply = <&vreg_s8c_1p3>;
+};
+
+&imx586_vaf {
+	pins = "gpio35";
+};
+
+&pm8150l_gpios {
+	guacamoleb_front_vdig: front-camera-vdig-state {
+		pins = "gpio1";
+		function = "normal";
+		power-source = <0>;
+		input-disable;
+		output-low;
+	};
+};
+
+&s5k3m5_vana {
+	status = "disabled";
+};
+
+&tlmm {
+	guacamoleb_ois_en: camera-ois-enable-state {
+		pins = "gpio87";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
