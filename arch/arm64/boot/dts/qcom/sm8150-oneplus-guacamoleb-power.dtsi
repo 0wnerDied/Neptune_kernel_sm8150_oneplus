@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+&dash_mcu {
+	compatible = "oneplus,guacamoleb-dash";
+};
+
+&guacamole_battery {
+	charge-full-design-microamp-hours = <3700000>;
+};
+
+&skin_msm_trip0 {
+	temperature = <63000>;
+};
+
+&skin_msm_trip1 {
+	temperature = <65000>;
+};
+
+/delete-node/ &skin_msm_trip2;
+
+&msm_gpu_limit0 {
+	trip = <&skin_msm_trip0>;
+};
+
+&msm_gpu_limit1 {
+	trip = <&skin_msm_trip1>;
+};
