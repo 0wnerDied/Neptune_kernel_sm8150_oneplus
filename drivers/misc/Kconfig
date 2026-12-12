@@ -672,6 +672,17 @@ source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"
 source "drivers/misc/lis3lv02d/Kconfig"
+config QCOM_SM8150_NPU
+	bool "Qualcomm SM8150 neural processing unit"
+	depends on SM_NPUCC_8150 && QCOM_PAS=y && QCOM_MDT_LOADER=y
+	depends on QCOM_LLCC=y && QCOM_AOSS_QMP=y && DMA_SHARED_BUFFER
+	depends on RPMSG=y && PM && THERMAL_OF && IOMMU_DMA
+	help
+	  Enable the MSM NPU interface on the OnePlus 7 and 7 Pro.
+	  Requests from the vendor runtime load signed firmware using
+	  the Qualcomm peripheral authentication service. DMA buffers
+	  are shared with the processor through the applications SMMU.
+
 source "drivers/misc/altera-stapl/Kconfig"
 source "drivers/misc/mei/Kconfig"
 source "drivers/misc/vmw_vmci/Kconfig"
