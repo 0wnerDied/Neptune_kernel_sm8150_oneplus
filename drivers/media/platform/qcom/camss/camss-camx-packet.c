@@ -145,7 +145,7 @@ static int camx_validate_power(const u8 *cur, size_t len)
 }
 
 int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
-			   u16 addr, enum camx_sensor_slot slot, u8 data_type,
+			   u16 addr, enum camx_sensor_slot slot, bool byte_addr, u8 data_type,
 			   struct camx_probe_info *out)
 {
 	struct camx_packet pkt;
@@ -179,7 +179,8 @@ int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
 		return ret;
 	if (data.slave_addr != addr << 1 || data.cmd_type != CAMX_I2C_INFO ||
 	    data.i2c_freq_mode > CAMX_I2C_MAX_MODE || data.chip.slot != slot ||
-	    data.chip.addr_type != CAMX_I2C_WORD || data.chip.data_type != data_type ||
+	    data.chip.addr_type != (byte_addr ? CAMX_I2C_BYTE : CAMX_I2C_WORD) ||
+	    data.chip.data_type != data_type ||
 	    data.chip.op_code != CAMX_PROBE_OP || data.chip.cmd_type != CAMX_PROBE_CMD ||
 	    (data.chip.data_mask && data.chip.data_mask != U16_MAX) ||
 	    data.vendor.addr_type != CAMX_I2C_WORD || data.vendor.data_type != CAMX_I2C_BYTE ||
@@ -214,6 +215,8 @@ static int camx_sensor_decode_settings(const u8 *cur, size_t remaining, u16 addr
 				       struct camx_sensor_settings *settings)
 {
 	bool frame = settings->operation == CAMX_SENSOR_CONFIG_UPDATE;
+	struct camx_sensor_sequence *sequence = settings->sequence;
+	u8 address_type = settings->byte_addr ? CAMX_I2C_BYTE : CAMX_I2C_WORD;
 	struct sha256_ctx hash;
 
 	if (remaining >= 4 && cur[3] == CAMX_I2C_INFO) {
@@ -225,7 +228,7 @@ static int camx_sensor_decode_settings(const u8 *cur, size_t remaining, u16 addr
 	if (!remaining)
 		return -EINVAL;
 
-	if (!frame)
+	if (!frame && !sequence)
 		sha256_init(&hash);
 	while (remaining) {
 		size_t len;
@@ -235,7 +238,7 @@ static int camx_sensor_decode_settings(const u8 *cur, size_t remaining, u16 addr
 		bool transition = false;
 
 		if (remaining < 8 || cur[2] != CAMX_I2C_WRITE_OP ||
-		    cur[3] != CAMX_I2C_RANDOM_WRITE || cur[5] != CAMX_I2C_WORD)
+		    cur[3] != CAMX_I2C_RANDOM_WRITE || cur[5] != address_type)
 			return -EINVAL;
 
 		count = get_unaligned_le16(cur);
@@ -250,7 +253,8 @@ static int camx_sensor_decode_settings(const u8 *cur, size_t remaining, u16 addr
 				return -EINVAL;
 
 			/* CamX appends each switch before the exposure group hold. */
-			transition = !update->count && get_unaligned_le32(cur + 8) != 0x0104;
+			transition = !settings->byte_addr && !update->count &&
+				     get_unaligned_le32(cur + 8) != 0x0104;
 			if (transition) {
 				if (update->num_transitions == CAMX_SENSOR_MAX_TRANSITIONS)
 					return -EINVAL;
@@ -284,13 +288,19 @@ static int camx_sensor_decode_settings(const u8 *cur, size_t remaining, u16 addr
 				.value_size = width,
 			};
 
-			if (reg_addr > U16_MAX ||
+			if (reg_addr > (settings->byte_addr ? U8_MAX : U16_MAX) ||
 			    value > (width == CAMX_I2C_BYTE ? U8_MAX : U16_MAX))
 				return -EINVAL;
-			if (frame && !transition)
+			if (frame && !transition) {
 				settings->update.writes[settings->update.count++] = write;
-			else
+			} else if (!frame && sequence) {
+				if (width != CAMX_I2C_BYTE || delay ||
+				    sequence->count >= sequence->capacity)
+					return -EINVAL;
+				sequence->writes[sequence->count++] = write;
+			} else {
 				sha256_update(&hash, (const u8 *)&write, sizeof(write));
+			}
 		}
 		if (transition) {
 			struct camx_sensor_update *update = &settings->update;
@@ -300,7 +310,7 @@ static int camx_sensor_decode_settings(const u8 *cur, size_t remaining, u16 addr
 		cur += len;
 		remaining -= len;
 	}
-	if (!frame)
+	if (!frame && !sequence)
 		sha256_final(&hash, settings->digest);
 
 	return frame && !settings->update.count ? -EINVAL : 0;

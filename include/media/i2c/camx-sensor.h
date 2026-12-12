@@ -44,6 +44,43 @@ struct camx_sensor_write {
 	u8 value_size;
 } __packed;
 
+/* A bounded copy of byte writes for sensors configured by the camera HAL. */
+struct camx_sensor_sequence {
+	u16 count;
+	u16 capacity;
+	struct camx_sensor_write writes[] __counted_by(capacity);
+};
+
+static inline bool
+camx_sensor_sequence_matches(const struct camx_sensor_sequence *seq,
+			     const u8 digest[SHA256_DIGEST_SIZE])
+{
+	u8 actual[SHA256_DIGEST_SIZE];
+
+	if (!seq->count || seq->count > seq->capacity)
+		return false;
+	sha256((const u8 *)seq->writes, seq->count * sizeof(seq->writes[0]), actual);
+	return !memcmp(actual, digest, sizeof(actual));
+}
+
+static inline int
+camx_sensor_write_sequence(struct regmap *regmap, const struct camx_sensor_sequence *seq,
+			   const u8 digest[SHA256_DIGEST_SIZE])
+{
+	int ret = 0;
+
+	if (!camx_sensor_sequence_matches(seq, digest))
+		return -EOPNOTSUPP;
+
+	for (unsigned int i = 0; i < seq->count; i++) {
+		const struct camx_sensor_write *w = &seq->writes[i];
+
+		cci_write(regmap, CCI_REG8(be16_to_cpu(w->addr)), be16_to_cpu(w->value), &ret);
+	}
+
+	return ret;
+}
+
 #define CAMX_SENSOR_FW_BYTE_WRITE_SIZE 3
 #define CAMX_SENSOR_MAX_UPDATE 50
 #define CAMX_SENSOR_MAX_TRANSITIONS 2

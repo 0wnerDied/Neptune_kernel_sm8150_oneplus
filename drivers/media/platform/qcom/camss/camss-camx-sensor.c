@@ -47,12 +47,16 @@ struct camx_sensor_type {
 	int (*verify_vendor)(struct v4l2_subdev *sd, const struct camx_probe_info *probe);
 	int (*configure)(struct v4l2_subdev *sd, enum camx_sensor_config config,
 			 const u8 digest[SHA256_DIGEST_SIZE]);
+	int (*configure_sequence)(struct v4l2_subdev *sd, enum camx_sensor_config config,
+				  const struct camx_sensor_sequence *seq);
 	bool (*mode_ready)(struct v4l2_subdev *sd);
 	struct camx_sensor_pdaf (*pdaf)(struct v4l2_subdev *sd);
 	int (*apply)(struct v4l2_subdev *sd, const struct camx_sensor_update *update);
 	int (*set_stream)(struct v4l2_subdev *sd, bool enable);
 	struct camx_vendor_match vendors[3];
 	u16 yaw;
+	u16 max_writes;
+	bool byte_addr;
 	u8 phy;
 	u8 data_type;
 	u8 eeprom_addr;
@@ -316,7 +320,7 @@ static int camx_probe_sensor(struct camss_camx_sensor *sensor,
 		return -EINVAL;
 
 	ret = camss_camx_parse_probe(owner->mem, handle, client->addr, sensor->slot,
-				     type->data_type, &probe);
+				     type->byte_addr, type->data_type, &probe);
 	if (ret)
 		return ret;
 	if (!camx_valid_vendor(sensor, &probe))
@@ -610,7 +614,8 @@ static int camx_sensor_configure(struct camss_camx_sensor *sensor,
 				 struct cam_crm_memory *mem, void __user *arg, u32 size)
 {
 	struct cam_config_dev_cmd config;
-	struct camx_sensor_settings settings = {};
+	struct camx_sensor_settings settings = { .byte_addr = sensor->type->byte_addr };
+	struct camx_sensor_sequence *seq __free(kfree) = NULL;
 	u16 addr = to_i2c_client(sensor->sd->dev)->addr;
 	int ret;
 
@@ -620,8 +625,17 @@ static int camx_sensor_configure(struct camss_camx_sensor *sensor,
 		return -EFAULT;
 	if (!camx_sensor_owns_lease(sensor, ctx, config.session_handle, config.dev_handle))
 		return -ENOENT;
-	if (!sensor->type->configure)
+	if (sensor->type->configure_sequence) {
+		u16 n = sensor->type->max_writes;
+
+		seq = kzalloc_flex(*seq, writes, n, GFP_KERNEL_ACCOUNT);
+		if (!seq)
+			return -ENOMEM;
+		seq->capacity = n;
+		settings.sequence = seq;
+	} else if (!sensor->type->configure) {
 		return -EOPNOTSUPP;
+	}
 
 	ret = camss_camx_parse_sensor_config(mem, &config, addr, &settings);
 	if (ret)
@@ -669,6 +683,9 @@ static int camx_sensor_configure(struct camss_camx_sensor *sensor,
 			    camx->ifes[i].state == CAMX_IFE_STREAMING)
 				return -EBUSY;
 	}
+
+	if (seq)
+		return sensor->type->configure_sequence(sensor->sd, settings.operation, seq);
 
 	return sensor->type->configure(sensor->sd, settings.operation, settings.digest);
 }

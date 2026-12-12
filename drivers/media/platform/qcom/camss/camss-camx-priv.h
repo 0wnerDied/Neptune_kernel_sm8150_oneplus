@@ -559,10 +559,12 @@ struct camx_probe_info {
 };
 
 int camss_camx_parse_probe(struct cam_crm_memory *mem, u32 handle,
-			   u16 addr, enum camx_sensor_slot slot, u8 data_type,
+			   u16 addr, enum camx_sensor_slot slot, bool byte_addr, u8 data_type,
 			   struct camx_probe_info *out);
 
 struct camx_sensor_settings {
+	struct camx_sensor_sequence *sequence;
+	bool byte_addr;
 	u64 request_id;
 	enum camx_sensor_config operation;
 	union {
