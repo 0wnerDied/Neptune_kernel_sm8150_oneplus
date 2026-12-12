@@ -21,6 +21,7 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/overflow.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/pm_wakeup.h>
@@ -618,6 +619,8 @@ enum smb5_charge_guard_state {
  * @usb_in_i_chan:	USB_IN current measurement channel
  * @usb_in_v_chan:	USB_IN voltage measurement channel
  * @mid_v_chan:		SMB5 intermediate charge voltage measurement channel
+ * @usb_temp_l_chan:	Primary connector voltage for PowerMonitor
+ * @usb_temp_r_chan:	Auxiliary thermistor, NULL on single-probe boards
  * @chg_psy:		Charger power supply instance
  * @batt_psy:		SMB5 battery power supply
  * @bms_psy:		Legacy BMS alias power supply
@@ -683,6 +686,8 @@ struct smb_chip {
 	struct iio_channel *usb_in_i_chan;
 	struct iio_channel *usb_in_v_chan;
 	struct iio_channel *mid_v_chan;
+	struct iio_channel *usb_temp_l_chan;
+	struct iio_channel *usb_temp_r_chan;
 
 	struct power_supply *chg_psy;
 	struct power_supply *batt_psy;
@@ -3942,7 +3947,7 @@ static int smb5_register_charge_guard(struct smb_chip *chip)
 #endif
 
 /* The connector lookup table clamps open and short circuits to its ends. */
-static int smb5_read_usb_conn_temp_mc(struct smb_chip *chip, int *temp_mc)
+static int smb5_read_usb_primary_temp_mc(struct smb_chip *chip, int *temp_mc)
 {
 	int ret, temp;
 
@@ -3956,6 +3961,64 @@ static int smb5_read_usb_conn_temp_mc(struct smb_chip *chip, int *temp_mc)
 	/* Preserve the hot cutoff even when the signal saturates low. */
 	*temp_mc = temp;
 	return temp >= 125000 ? -ERANGE : 0;
+}
+
+static int smb5_read_usb_aux_temp_mc(struct iio_channel *chan, int *temp_mc)
+{
+	/*
+	 * OxygenOS 12 con_volt_855 in mV, from -40 C to 65 C. The last
+	 * two entries coincide. Choose the hotter entry at a boundary,
+	 * just as the firmware does after truncating to whole mV.
+	 */
+	static const u16 voltage_mv[] = {
+		1779, 1777, 1775, 1774, 1772, 1770, 1768, 1763, 1761, 1758,
+		1756, 1753, 1750, 1746, 1743, 1739, 1735, 1731, 1727, 1723,
+		1718, 1713, 1708, 1702, 1697, 1689, 1678, 1667, 1655, 1642,
+		1630, 1616, 1603, 1588, 1573, 1558, 1542, 1526, 1509, 1492,
+		1474, 1456, 1438, 1419, 1399, 1379, 1359, 1339, 1318, 1297,
+		1275, 1253, 1231, 1209, 1187, 1164, 1142, 1119, 1096, 1073,
+		1050, 1028, 1005, 982, 959, 937, 915, 893, 871, 849,
+		827, 806, 785, 764, 744, 724, 704, 685, 666, 647,
+		629, 611, 593, 576, 559, 543, 527, 511, 496, 481,
+		467, 453, 439, 426, 413, 400, 388, 376, 364, 353,
+		342, 332, 321, 311, 302, 302,
+	};
+	int ret, uv, mv, i;
+
+	if (IS_ERR(chan))
+		return PTR_ERR(chan);
+
+	ret = iio_read_channel_processed(chan, &uv);
+	if (ret < 0)
+		return ret;
+
+	/* Reject shorts and open probes before the PowerMonitor clamp. */
+	mv = uv / 1000;
+	if (mv <= 100 || mv > voltage_mv[0])
+		return -ERANGE;
+
+	for (i = ARRAY_SIZE(voltage_mv) - 1; i > 0; i--)
+		if (voltage_mv[i] >= mv)
+			break;
+
+	*temp_mc = (i - 40) * 1000;
+	return 0;
+}
+
+/* A fault must prevent recovery without hiding heat at the other probe. */
+static int smb5_read_usb_conn_temp_mc(struct smb_chip *chip, int *temp_mc)
+{
+	int ret, aux_ret, aux_mc;
+
+	ret = smb5_read_usb_primary_temp_mc(chip, temp_mc);
+	if (!chip->usb_temp_r_chan)
+		return ret;
+
+	aux_ret = smb5_read_usb_aux_temp_mc(chip->usb_temp_r_chan, &aux_mc);
+	if (!aux_ret)
+		*temp_mc = max(*temp_mc, aux_mc);
+
+	return ret ?: aux_ret;
 }
 
 static int smb5_sync_usb_source(struct smb_chip *chip)
@@ -4709,6 +4772,81 @@ static struct attribute *smb5_guacamole_usb_attrs[] = {
 };
 ATTRIBUTE_GROUPS(smb5_guacamole_usb);
 
+/* OxygenOS reports millivolts and uses 950 mV for unavailable samples. */
+#define SMB5_USB_TEMP_DEFAULT_MV	950
+
+static ssize_t smb5_usbtemp_voltage(struct iio_channel *chan, char *buf)
+{
+	int uv, mv = SMB5_USB_TEMP_DEFAULT_MV;
+
+	if (iio_read_channel_processed(chan, &uv) >= 0 && uv >= 0)
+		mv = min(uv / 1000, SMB5_USB_TEMP_DEFAULT_MV);
+
+	return sysfs_emit(buf, "%d\n", mv);
+}
+
+static ssize_t usbtemp_volt_l_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
+
+	return smb5_usbtemp_voltage(chip->usb_temp_l_chan, buf);
+}
+static DEVICE_ATTR_RO(usbtemp_volt_l);
+
+static ssize_t usbtemp_volt_r_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
+
+	return smb5_usbtemp_voltage(chip->usb_temp_r_chan, buf);
+}
+static DEVICE_ATTR_RO(usbtemp_volt_r);
+
+static struct attribute *smb5_usbtemp_attrs[] = {
+	&dev_attr_usbtemp_volt_l.attr,
+	&dev_attr_usbtemp_volt_r.attr,
+	NULL,
+};
+
+static const struct attribute_group smb5_usbtemp_group = {
+	.attrs = smb5_usbtemp_attrs,
+};
+
+static const struct attribute_group *smb5_guacamoleb_usb_groups[] = {
+	&smb5_guacamole_usb_group,
+	&smb5_usbtemp_group,
+	NULL,
+};
+
+static bool smb5_get_usbtemp_channels(struct smb_chip *chip)
+{
+	struct device *dev = chip->dev;
+	struct pinctrl *pins;
+
+	/* GPIO12 drives the camera lift on the Pro. */
+	if (!of_machine_is_compatible("oneplus,guacamoleb"))
+		return false;
+
+	/* Do not trust the auxiliary voltage if the high-Z state failed. */
+	pins = devm_pinctrl_get_select_default(dev);
+	if (IS_ERR(pins)) {
+		chip->usb_temp_r_chan = ERR_CAST(pins);
+		dev_warn(dev, "USB thermistor pin setup failed: %pe\n", pins);
+		return false;
+	}
+
+	chip->usb_temp_r_chan = devm_iio_channel_get(dev, "usb_supplementary_temp_adc");
+	if (IS_ERR(chip->usb_temp_r_chan)) {
+		dev_warn(dev, "Auxiliary USB thermistor unavailable: %pe\n",
+			 chip->usb_temp_r_chan);
+		return false;
+	}
+
+	chip->usb_temp_l_chan = devm_iio_channel_get(dev, "usb_temp_adc");
+	return !IS_ERR(chip->usb_temp_l_chan);
+}
+
 static const enum power_supply_property smb5_bms_properties[] = {
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_TECHNOLOGY,
@@ -5115,7 +5253,8 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 		legacy_desc->type = POWER_SUPPLY_TYPE_USB_PD;
 		desc = legacy_desc;
 
-		config.attr_grp = smb5_guacamole_usb_groups;
+		config.attr_grp = smb5_get_usbtemp_channels(chip) ?
+				  smb5_guacamoleb_usb_groups : smb5_guacamole_usb_groups;
 		config.supplied_to = smb5_guacamole_usb_consumers;
 		config.num_supplicants = ARRAY_SIZE(smb5_guacamole_usb_consumers);
 	}
