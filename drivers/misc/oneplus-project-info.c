@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * OnePlus 7 Pro (guacamole) project_info and devinfo compatibility driver.
+ * OnePlus 7 series project_info and devinfo compatibility driver.
  */
 #define pr_fmt(fmt) "oneplus-project-info: " fmt
 
@@ -41,7 +41,6 @@
 #define SMEM_PROJECT_INFO		136
 #define SECURE_BOOT1_PHYS		0x0078607c
 
-#define DEFAULT_PROJECT_NAME		"18821"
 #define DEFAULT_PRJ_VERSION		2
 #define DEFAULT_HW_VERSION		22
 #define DEFAULT_RF_V1			1
@@ -94,6 +93,7 @@ struct project_info_state {
 	char ufs_manufacturer[32];
 	u16 ufs_spec;
 	u32 secboot_status;
+	bool guacamoleb;
 	bool smem_loaded;
 	struct kobject *root_kobj;
 	struct kobject *comp_kobj;
@@ -194,6 +194,12 @@ static struct project_info_state pinfo = {
 
 static void __init project_info_init_defaults(struct project_info_state *st)
 {
+	u32 project;
+
+	st->guacamoleb = of_machine_is_compatible("oneplus,guacamoleb");
+	if (of_property_read_u32(of_root, "oem,project-id", &project) || !project)
+		project = st->guacamoleb ? 18857 : 18821;
+	snprintf(st->project_name, sizeof(st->project_name), "%u", project);
 	st->smem.prj_version = DEFAULT_PRJ_VERSION;
 	st->smem.hw_version = DEFAULT_HW_VERSION;
 	st->smem.rf_v1 = DEFAULT_RF_V1;
@@ -201,7 +207,6 @@ static void __init project_info_init_defaults(struct project_info_state *st)
 	st->smem.ddr_manufacture_info = DEFAULT_DDR_MANUFACTURE_ID;
 	st->smem.ddr_row = DEFAULT_DDR_ROW;
 	st->smem.ddr_column = DEFAULT_DDR_COLUMN;
-	strscpy(st->project_name, DEFAULT_PROJECT_NAME, sizeof(st->project_name));
 	strscpy(st->serialno, "0x0", sizeof(st->serialno));
 }
 
@@ -265,7 +270,8 @@ static void __init project_info_parse_cmdline(struct project_info_state *st)
 		snprintf(st->project_name, sizeof(st->project_name), "%d", project);
 #endif
 
-	if (cmdline_get_param("androidboot.project_name=", val, sizeof(val)))
+	if (cmdline_get_param("androidboot.project_name=", val, sizeof(val)) &&
+	    strcmp(val, "0"))
 		strscpy(st->project_name, val, sizeof(st->project_name));
 
 	if (cmdline_get_param("androidboot.hw_version=", val, sizeof(val)) &&
@@ -301,7 +307,8 @@ static void project_info_load_smem_locked(struct project_info_state *st)
 		return;
 
 	memcpy(&st->smem, raw, min(size, sizeof(st->smem)));
-	if (st->smem.project_name[0]) {
+	if (st->smem.project_name[0] &&
+	    strncmp(st->smem.project_name, "0", sizeof(st->smem.project_name))) {
 		name_len = strnlen(st->smem.project_name,
 				   sizeof(st->smem.project_name));
 		name_len = min(name_len, sizeof(st->project_name) - 1);
@@ -531,6 +538,11 @@ static ssize_t comp_ufs_show(struct kobject *kobj,
 
 static struct kobj_attribute comp_attr_ufs = __ATTR(ufs, 0444, comp_ufs_show, NULL);
 
+static const char *project_info_touch_model(void)
+{
+	return pinfo.guacamoleb ? "S3706" : "SY761";
+}
+
 #define PROJECT_INFO_COMP_STATIC(_name, _ver, _manu)			\
 static ssize_t comp_##_name##_show(struct kobject *kobj,		\
 				   struct kobj_attribute *attr,		\
@@ -550,8 +562,8 @@ PROJECT_INFO_COMP_STATIC(r_ois, "N/A", "N/A");
 PROJECT_INFO_COMP_STATIC(second_r_ois, "N/A", "N/A");
 PROJECT_INFO_COMP_STATIC(r_module, "N/A", "N/A");
 PROJECT_INFO_COMP_STATIC(f_module, "N/A", "N/A");
-PROJECT_INFO_COMP_STATIC(tp, "SY761", "SY761");
-PROJECT_INFO_COMP_STATIC(lcd, "DSC", "SAMSUNG");
+PROJECT_INFO_COMP_STATIC(tp, project_info_touch_model(), project_info_touch_model());
+PROJECT_INFO_COMP_STATIC(lcd, pinfo.guacamoleb ? "S6E3FC2X01" : "DSC", "SAMSUNG");
 PROJECT_INFO_COMP_STATIC(wcn, "WCN3998", "QualComm");
 PROJECT_INFO_COMP_STATIC(l_sensor, "N/A", "N/A");
 PROJECT_INFO_COMP_STATIC(g_sensor, "N/A", "N/A");
@@ -559,7 +571,7 @@ PROJECT_INFO_COMP_STATIC(m_sensor, "N/A", "N/A");
 PROJECT_INFO_COMP_STATIC(gyro, "N/A", "N/A");
 PROJECT_INFO_COMP_STATIC(backlight, "SAMSUNG", "SAMSUNG");
 PROJECT_INFO_COMP_STATIC(fingerprints, "goodix9508", "goodix");
-PROJECT_INFO_COMP_STATIC(touch_key, "SY761", "SY761");
+PROJECT_INFO_COMP_STATIC(touch_key, project_info_touch_model(), project_info_touch_model());
 PROJECT_INFO_COMP_STATIC(nfc, "NQ330", "NXP");
 PROJECT_INFO_COMP_STATIC(fast_charge, "N/A", "ONEPLUS");
 
@@ -630,8 +642,9 @@ static int devinfo_ufs_version_show(struct seq_file *m, void *v)
 
 static int devinfo_tp_show(struct seq_file *m, void *v)
 {
-	seq_puts(m, "Device version:\t\tSY761\n");
-	seq_puts(m, "Device manufacture:\tSY761\n");
+	const char *model = project_info_touch_model();
+
+	seq_printf(m, "Device version:\t\t%s\nDevice manufacture:\t%s\n", model, model);
 	return 0;
 }
 

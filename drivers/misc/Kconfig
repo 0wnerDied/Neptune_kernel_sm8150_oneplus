@@ -634,14 +634,14 @@ config ONEPLUS_AUDIO_SENSOR
 	  The module is named oneplus-audio-sensor.
 
 config ONEPLUS_PROJECT_INFO
-	bool "OnePlus 7 Pro project_info and devinfo compatibility"
+	bool "OnePlus 7 series project_info and devinfo compatibility"
 	depends on ARCH_QCOM || COMPILE_TEST
 	depends on SYSFS
 	help
 	  Expose the legacy /sys/project_info and /proc/devinfo interfaces
-	  expected by OnePlus 7 Pro Android userspace services. Hardware
+	  expected by OnePlus 7 series Android userspace services. Hardware
 	  metadata is read from Qualcomm SMEM when available and falls back
-	  to command-line and guacamole defaults otherwise.
+	  to the boot arguments and board description otherwise.
 
 config ONEPLUS_RF_CABLE
 	bool "OnePlus 7 Pro RF cable detection"
