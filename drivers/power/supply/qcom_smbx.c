@@ -395,11 +395,9 @@
 #define SMB5_ICL_MAX_UA					5000000
 #define SMB5_FCC_STEP_UA				50000
 #define SMB5_FCC_DEFAULT_MAX_UA				3000000
-#define SMB5_FCC_HW_MAX_UA				5000000
 #define SMB5_FCC_BOOT_SAFE_UA				2400000
 #define SMB5_FLOAT_VOLTAGE_MIN_UV			3600000
 #define SMB5_FLOAT_VOLTAGE_MAX_UV			4790000
-#define SMB5_FLOAT_VOLTAGE_SAFE_MAX_UV			4450000
 #define SMB5_FLOAT_VOLTAGE_STEP_UV			10000
 #define SMB5_FLOAT_VOLTAGE_DEFAULT_UV			4390000
 #define SMB5_DCP_ICL_UA					2000000
@@ -530,32 +528,43 @@ struct smb5_pd_icl {
 };
 
 enum smb5_therm_band {
-	SMB5_THERM_COLD_CUTOFF = 0,
-	SMB5_THERM_DEEP_COLD,
-	SMB5_THERM_COLD,
-	SMB5_THERM_COOL_RAMP,
-	SMB5_THERM_OPTIMAL,
-	SMB5_THERM_WARM_PROPORTIONAL,
-	SMB5_THERM_HIGH_GUARD,
+	SMB5_THERM_COLD_CUTOFF,
+	SMB5_THERM_COOL,
+	SMB5_THERM_LITTLE_COOL,
+	SMB5_THERM_PRE_NORMAL,
+	SMB5_THERM_NORMAL,
+	SMB5_THERM_WARM,
 	SMB5_THERM_HOT_CUTOFF,
-};
-
-enum smb5_vbat_stage {
-	SMB5_VBAT_STAGE_PEAK = 0,
-	SMB5_VBAT_STAGE_HIGH,
-	SMB5_VBAT_STAGE_MID,
-	SMB5_VBAT_STAGE_TAPER,
 };
 
 struct smb5_therm_state {
 	enum smb5_therm_band band;
-	enum smb5_vbat_stage vbat_stage;
 	unsigned int fcc_ua;
 	unsigned int fv_uv;
 	int temp_decic;
-	int vbat_uv;
 	bool sampled;
 	bool inhibit;
+};
+
+struct smb5_battery_limits {
+	unsigned int cool_ua;
+	unsigned int cool_taper_ua;
+	unsigned int little_cool_taper_ua;
+	unsigned int warm_ua;
+};
+
+static const struct smb5_battery_limits guacamole_limits = {
+	.cool_ua = 2000000,
+	.cool_taper_ua = 1100000,
+	.little_cool_taper_ua = 1900000,
+	.warm_ua = 1100000,
+};
+
+static const struct smb5_battery_limits guacamoleb_limits = {
+	.cool_ua = 1450000,
+	.cool_taper_ua = 1000000,
+	.little_cool_taper_ua = 1750000,
+	.warm_ua = 1050000,
 };
 
 enum smb5_charge_guard_state {
@@ -588,7 +597,8 @@ enum smb5_charge_guard_state {
  * @pd_supply:		USB Type-C supply for the same port
  * @dash_icl:		Temporary SMB5 input limit owned by Dash
  * @pd_icl:		USB PD input limit serialized by the Dash ICL lock
- * @therm:		Software proportional thermal and step-charging state
+ * @therm:		Battery charge temperature region and active limits
+ * @batt_limits:	Board battery current limits
  * @max_fcc_ua:		Maximum battery fast-charge current in microamps
  * @max_fv_uv:		Maximum battery float voltage in microvolts
  * @usb_conn_fcc_ua:	Pre-emptive USB connector thermal current cap
@@ -647,6 +657,7 @@ struct smb_chip {
 	struct smb5_dash_icl dash_icl;
 	struct smb5_pd_icl pd_icl;
 	struct smb5_therm_state therm;
+	const struct smb5_battery_limits *batt_limits;
 	unsigned int max_fcc_ua;
 	unsigned int max_fv_uv;
 	unsigned int usb_conn_fcc_ua;
@@ -1713,10 +1724,6 @@ static unsigned int smb5_apply_cool_down_fcc(const struct smb_chip *chip,
 		return min(fcc_ua, 2000000U);
 	if (level == 3)
 		return min(fcc_ua, 2600000U);
-	if (level == 2)
-		return min(fcc_ua, 3200000U);
-	if (level == 1)
-		return min(fcc_ua, 3800000U);
 	return fcc_ua;
 }
 
@@ -1772,148 +1779,81 @@ static int smb5_write_fv_locked(struct smb_chip *chip, unsigned int uv)
 	return ret;
 }
 
-static enum smb5_therm_band smb5_select_therm_band(enum smb5_therm_band prev,
-						   bool sampled, int temp)
-{
-	if (temp < 0)
-		return SMB5_THERM_COLD_CUTOFF;
-	if (sampled && prev == SMB5_THERM_COLD_CUTOFF && temp < 15)
-		return SMB5_THERM_COLD_CUTOFF;
-	if (temp < 50)
-		return SMB5_THERM_DEEP_COLD;
-	if (sampled && prev <= SMB5_THERM_DEEP_COLD && temp < 60)
-		return SMB5_THERM_DEEP_COLD;
-	if (temp < 100)
-		return SMB5_THERM_COLD;
-	if (sampled && prev <= SMB5_THERM_COLD && temp < 110)
-		return SMB5_THERM_COLD;
-	if (temp < 150)
-		return SMB5_THERM_COOL_RAMP;
-	if (sampled && prev <= SMB5_THERM_COOL_RAMP && temp < 160)
-		return SMB5_THERM_COOL_RAMP;
-
-	if (temp >= 510)
-		return SMB5_THERM_HOT_CUTOFF;
-	if (sampled && prev == SMB5_THERM_HOT_CUTOFF && temp > 495)
-		return SMB5_THERM_HOT_CUTOFF;
-	if (temp >= 480)
-		return SMB5_THERM_HIGH_GUARD;
-	if (sampled && prev >= SMB5_THERM_HIGH_GUARD && temp > 470)
-		return SMB5_THERM_HIGH_GUARD;
-	if (temp >= 435)
-		return SMB5_THERM_WARM_PROPORTIONAL;
-	if (sampled && prev >= SMB5_THERM_WARM_PROPORTIONAL && temp > 425)
-		return SMB5_THERM_WARM_PROPORTIONAL;
-
-	return SMB5_THERM_OPTIMAL;
-}
-
-static enum smb5_vbat_stage smb5_select_vbat_stage(enum smb5_vbat_stage prev,
-						   int vbat_uv)
-{
-	if (vbat_uv > 4330000)
-		return SMB5_VBAT_STAGE_TAPER;
-	if (prev == SMB5_VBAT_STAGE_TAPER && vbat_uv > 4290000)
-		return SMB5_VBAT_STAGE_TAPER;
-	if (vbat_uv > 4220000)
-		return SMB5_VBAT_STAGE_MID;
-	if (prev >= SMB5_VBAT_STAGE_MID && vbat_uv > 4180000)
-		return SMB5_VBAT_STAGE_MID;
-	if (vbat_uv > 4000000)
-		return SMB5_VBAT_STAGE_HIGH;
-	if (prev >= SMB5_VBAT_STAGE_HIGH && vbat_uv > 3960000)
-		return SMB5_VBAT_STAGE_HIGH;
-	return SMB5_VBAT_STAGE_PEAK;
-}
-
-static unsigned int smb5_vbat_stage_fcc_ua(const struct smb_chip *chip,
-					   enum smb5_vbat_stage stage)
-{
-	switch (stage) {
-	case SMB5_VBAT_STAGE_PEAK:
-		return chip->max_fcc_ua;
-	case SMB5_VBAT_STAGE_HIGH:
-		return min(chip->max_fcc_ua, 4000000U);
-	case SMB5_VBAT_STAGE_MID:
-		return min(chip->max_fcc_ua, 3200000U);
-	case SMB5_VBAT_STAGE_TAPER:
-	default:
-		return min(chip->max_fcc_ua, 2400000U);
-	}
-}
-
 #if IS_REACHABLE(CONFIG_BATTERY_BQ27XXX)
+/* OnePlus battery temperature bounds and hysteresis, in tenths of a degree. */
+#define SMB5_COLD_DECIC			0
+#define SMB5_COOL_DECIC			50
+#define SMB5_LITTLE_COOL_DECIC		120
+#define SMB5_NORMAL_DECIC		160
+#define SMB5_WARM_DECIC			450
+#define SMB5_HOT_DECIC			500
+#define SMB5_HYST_DECIC			20
+#define SMB5_COOL_TAPER_UV		4180000
+#define SMB5_PRE_NORMAL_UA		2100000
+#define SMB5_WARM_FLOAT_UV		4130000
+
+static enum smb5_therm_band smb5_select_therm_band(const struct smb5_therm_state *st,
+						   int temp)
+{
+	int hyst = st->sampled ? SMB5_HYST_DECIC : 0;
+
+	/* Keep the existing 0 C cutoff even on packs rated below freezing. */
+	if (temp < SMB5_COLD_DECIC + (st->band == SMB5_THERM_COLD_CUTOFF ? hyst : 0))
+		return SMB5_THERM_COLD_CUTOFF;
+	if (temp < SMB5_COOL_DECIC + (st->band == SMB5_THERM_COOL ? hyst : 0))
+		return SMB5_THERM_COOL;
+	if (temp < SMB5_LITTLE_COOL_DECIC + (st->band == SMB5_THERM_LITTLE_COOL ? hyst : 0))
+		return SMB5_THERM_LITTLE_COOL;
+	if (temp < SMB5_NORMAL_DECIC + (st->band == SMB5_THERM_PRE_NORMAL ? hyst : 0))
+		return SMB5_THERM_PRE_NORMAL;
+	if (temp >= SMB5_HOT_DECIC - (st->band == SMB5_THERM_HOT_CUTOFF ? hyst : 0))
+		return SMB5_THERM_HOT_CUTOFF;
+	if (temp >= SMB5_WARM_DECIC - (st->band == SMB5_THERM_WARM ? hyst : 0))
+		return SMB5_THERM_WARM;
+
+	return SMB5_THERM_NORMAL;
+}
+
 static void smb5_update_therm_state_locked(struct smb_chip *chip,
 					   const struct bq27541_charge_sample *sample)
 {
+	const struct smb5_battery_limits *limits = chip->batt_limits;
 	struct smb5_therm_state *st = &chip->therm;
-	enum smb5_therm_band band;
-	enum smb5_vbat_stage stage;
-	unsigned int therm_fcc_ua, step_fcc_ua, fv_uv;
-	bool inhibit = false;
-	int temp = sample->temperature_decic;
-	int vbat = sample->voltage_uv;
+	bool taper = sample->voltage_uv > SMB5_COOL_TAPER_UV;
+	unsigned int fcc_ua, fv_uv = chip->max_fv_uv;
 
 	lockdep_assert_held(&chip->dash_icl.lock);
-	band = smb5_select_therm_band(st->band, st->sampled, temp);
-	stage = smb5_select_vbat_stage(st->vbat_stage, vbat);
-	step_fcc_ua = smb5_vbat_stage_fcc_ua(chip, stage);
+	st->band = smb5_select_therm_band(st, sample->temperature_decic);
 
-	switch (band) {
+	switch (st->band) {
+	case SMB5_THERM_COOL:
+		fcc_ua = taper ? limits->cool_taper_ua : limits->cool_ua;
+		break;
+	case SMB5_THERM_LITTLE_COOL:
+		fcc_ua = taper ? limits->little_cool_taper_ua : SMB5_PRE_NORMAL_UA;
+		break;
+	case SMB5_THERM_PRE_NORMAL:
+		fcc_ua = SMB5_PRE_NORMAL_UA;
+		break;
+	case SMB5_THERM_NORMAL:
+		fcc_ua = chip->max_fcc_ua;
+		break;
+	case SMB5_THERM_WARM:
+		fcc_ua = limits->warm_ua;
+		fv_uv = min_t(unsigned int, fv_uv, SMB5_WARM_FLOAT_UV);
+		break;
 	case SMB5_THERM_COLD_CUTOFF:
-		inhibit = true;
-		therm_fcc_ua = 0;
-		fv_uv = 4200000U;
-		break;
-	case SMB5_THERM_DEEP_COLD:
-		therm_fcc_ua = temp < 20 ? 500000U : 1000000U;
-		fv_uv = 4200000U;
-		break;
-	case SMB5_THERM_COLD:
-		therm_fcc_ua = vbat >= 4200000 ? 1500000U : 2000000U;
-		fv_uv = chip->max_fv_uv;
-		break;
-	case SMB5_THERM_COOL_RAMP: {
-		int t = clamp(temp, 100, 150);
-		unsigned int ma = 2400U + ((unsigned int)(t - 100) * 1400U) / 50U;
-
-		if (vbat >= 4220000)
-			ma = min(ma, 2600U);
-		therm_fcc_ua = ma * 1000U;
-		fv_uv = chip->max_fv_uv;
-		break;
-	}
-	case SMB5_THERM_OPTIMAL:
-		therm_fcc_ua = chip->max_fcc_ua;
-		fv_uv = chip->max_fv_uv;
-		break;
-	case SMB5_THERM_WARM_PROPORTIONAL: {
-		int t = clamp(temp, 435, 480);
-		unsigned int ma = 4200U - ((unsigned int)(t - 435) * 2200U) / 45U;
-
-		therm_fcc_ua = rounddown(ma * 1000U, (unsigned int)SMB5_FCC_STEP_UA);
-		fv_uv = temp < 465 ? 4350000U : 4250000U;
-		break;
-	}
-	case SMB5_THERM_HIGH_GUARD:
-		therm_fcc_ua = 1400000U;
-		fv_uv = 4150000U;
-		break;
 	case SMB5_THERM_HOT_CUTOFF:
 	default:
-		inhibit = true;
-		therm_fcc_ua = 0;
-		fv_uv = 4150000U;
+		fv_uv = min_t(unsigned int, fv_uv, SMB5_WARM_FLOAT_UV);
+		fcc_ua = 0;
 		break;
 	}
 
-	st->band = band;
-	st->vbat_stage = stage;
-	st->fcc_ua = inhibit ? 0 : min(therm_fcc_ua, step_fcc_ua);
-	st->fv_uv = min(fv_uv, chip->max_fv_uv);
-	st->temp_decic = temp;
-	st->vbat_uv = vbat;
-	st->inhibit = inhibit;
+	st->fcc_ua = min(fcc_ua, chip->max_fcc_ua);
+	st->fv_uv = fv_uv;
+	st->temp_decic = sample->temperature_decic;
+	st->inhibit = !st->fcc_ua;
 	st->sampled = true;
 }
 #endif
@@ -2165,8 +2105,6 @@ static void smb5_pd_input_changed(struct smb_chip *chip)
 	guard(mutex)(&chip->dash_icl.lock);
 	if (smb5_get_usb_present(chip, &present))
 		return;
-	if (!present)
-		chip->therm.vbat_stage = SMB5_VBAT_STAGE_PEAK;
 
 	if (chip->pd_icl.state == SMB5_PD_ICL_RESTORE ||
 	    ((chip->pd_icl.state == SMB5_PD_ICL_ACTIVE ||
@@ -3422,7 +3360,8 @@ static void smb5_charge_guard_work(struct work_struct *work)
 	guard(mutex)(&chip->dash_icl.lock);
 	ret = smb5_get_usb_present(chip, &present);
 	if (!ret && !present) {
-		chip->therm.vbat_stage = SMB5_VBAT_STAGE_PEAK;
+		chip->therm.sampled = false;
+		chip->therm.fcc_ua = SDP_CURRENT_UA;
 		return;
 	}
 	if (chip->dash_icl.owner || chip->dash_icl.charge_steps)
@@ -3503,17 +3442,19 @@ static int smb5_register_charge_guard(struct smb_chip *chip)
 	    info->constant_charge_current_max_ua >= SDP_CURRENT_UA)
 		chip->max_fcc_ua = clamp_t(unsigned int,
 					   info->constant_charge_current_max_ua,
-					   SDP_CURRENT_UA, SMB5_FCC_HW_MAX_UA);
+					   SDP_CURRENT_UA, SMB5_FCC_DEFAULT_MAX_UA);
 	if (power_supply_battery_info_has_prop(chip->batt_info,
 					       POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX) &&
 	    info->constant_charge_voltage_max_uv >= SMB5_FLOAT_VOLTAGE_MIN_UV) {
 		chip->max_fv_uv = clamp_t(unsigned int,
 					  info->constant_charge_voltage_max_uv,
 					  SMB5_FLOAT_VOLTAGE_MIN_UV,
-					  SMB5_FLOAT_VOLTAGE_SAFE_MAX_UV);
+					  SMB5_FLOAT_VOLTAGE_DEFAULT_UV);
 		chip->therm.fv_uv = chip->max_fv_uv;
 	}
 
+	/* Start at the stock 500 mA limit until the first gauge sample. */
+	chip->therm.fcc_ua = SDP_CURRENT_UA;
 	chip->charge_guard_state = SMB5_CHARGE_GUARD_RESTORE;
 	return 0;
 }
@@ -4479,11 +4420,11 @@ static int smb_probe(struct platform_device *pdev)
 	chip->max_fcc_ua = SMB5_FCC_DEFAULT_MAX_UA;
 	chip->max_fv_uv = SMB5_FLOAT_VOLTAGE_DEFAULT_UV;
 	chip->usb_conn_fcc_ua = UINT_MAX;
-	chip->therm.band = SMB5_THERM_OPTIMAL;
-	chip->therm.vbat_stage = SMB5_VBAT_STAGE_PEAK;
+	chip->batt_limits = of_machine_is_compatible("oneplus,guacamoleb") ?
+			    &guacamoleb_limits : &guacamole_limits;
+	chip->therm.band = SMB5_THERM_NORMAL;
 	chip->therm.fcc_ua = SMB5_FCC_BOOT_SAFE_UA;
 	chip->therm.fv_uv = SMB5_FLOAT_VOLTAGE_DEFAULT_UV;
-	chip->therm.vbat_uv = 3900000;
 	chip->fastchg_thd = SMB5_SKIN_FASTCHG_THD_DEFAULT;
 	chip->fastchg_lcdoff_thd = SMB5_SKIN_FASTCHG_LCDOFF_THD_DEFAULT;
 	chip->norchg_thd = SMB5_SKIN_NORCHG_THD_DEFAULT;
