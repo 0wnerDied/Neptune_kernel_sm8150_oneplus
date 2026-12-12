@@ -718,9 +718,12 @@ static int dash_check_connector(struct oneplus_dash *dash, unsigned long *delay)
 	ret = power_supply_get_property(dash->gauge, POWER_SUPPLY_PROP_TEMP, &batt);
 	if (ret)
 		return ret;
-	delta = connector - batt.intval * 100;
 	if (connector <= DASH_CONN_MIN_MC || connector >= DASH_CONN_CRITICAL_MC ||
-	    (connector >= DASH_CONN_HOT_MC && delta >= DASH_CONN_DELTA_MC))
+	    batt.intval < DASH_MIN_TEMP_DECIC || batt.intval > DASH_MAX_TEMP_DECIC)
+		return -ERANGE;
+
+	delta = connector - batt.intval * 100;
+	if (connector >= DASH_CONN_HOT_MC && delta >= DASH_CONN_DELTA_MC)
 		return -ERANGE;
 	if (connector >= DASH_CONN_CHECK_MC ||
 	    (connector >= DASH_CONN_BASE_MC && delta >= DASH_CONN_DELTA_MC)) {
@@ -901,7 +904,12 @@ static int dash_resync_mcu(struct oneplus_dash *dash)
 
 static void dash_route_to_mcu(struct oneplus_dash *dash)
 {
+	unsigned long delay;
 	int ret;
+
+	ret = dash_check_connector(dash, &delay);
+	if (ret)
+		return;
 
 	ret = qcom_smb5_hold_dash_input(dash->input_supply, dash->misc.parent);
 	if (ret)
@@ -936,8 +944,7 @@ static void dash_route_to_mcu(struct oneplus_dash *dash)
 		goto restore;
 	dash->route = DASH_ROUTE_MCU;
 	dash->route_deadline = jiffies + msecs_to_jiffies(DASH_ROUTE_TIMEOUT_MS);
-	mod_delayed_work(system_percpu_wq, &dash->route_work,
-			 msecs_to_jiffies(DASH_INPUT_RECHECK_MS));
+	mod_delayed_work(system_percpu_wq, &dash->route_work, delay);
 	return;
 
 restore:
@@ -950,7 +957,7 @@ static void dash_route_work(struct work_struct *work)
 	struct oneplus_dash *dash = container_of(to_delayed_work(work),
 					       struct oneplus_dash, route_work);
 	union power_supply_propval present;
-	unsigned long now, delay = msecs_to_jiffies(DASH_INPUT_RECHECK_MS);
+	unsigned long now, delay;
 	int ret;
 
 	guard(mutex)(&dash->lock);
@@ -961,7 +968,7 @@ static void dash_route_work(struct work_struct *work)
 		if (dash->route == DASH_ROUTE_RESTORE ||
 		    time_after_eq(now, dash->route_deadline) ||
 		    qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent) ||
-		    (dash_charge_prepared(dash) && dash_check_connector(dash, &delay)))
+		    dash_check_connector(dash, &delay))
 			dash_restore_route(dash, true);
 		else
 			mod_delayed_work(system_percpu_wq, &dash->route_work,
@@ -1064,32 +1071,50 @@ static int dash_reject_fast_charge(struct oneplus_dash *dash, enum dash_mcu_even
 	return ret;
 }
 
-static void dash_refresh_deadline(struct oneplus_dash *dash, unsigned long delay)
+static int dash_charge_reply(struct oneplus_dash *dash, enum dash_mcu_event event,
+			     enum dash_mcu_reply reply)
 {
+	unsigned long delay;
+	int ret;
+
+	ret = dash_reply(dash, event, reply);
+	if (ret)
+		return ret;
+
+	/* The three reply bits hold the route lock for at least 60 ms. */
+	if (time_after_eq(jiffies, dash->route_deadline))
+		return -ETIMEDOUT;
+	ret = qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent);
+	if (ret)
+		return ret;
+	ret = dash_check_connector(dash, &delay);
+	if (ret)
+		return ret;
+
 	dash->route_deadline = jiffies + msecs_to_jiffies(DASH_GAUGE_WATCHDOG_MS);
 	mod_delayed_work(system_percpu_wq, &dash->route_work, delay);
+	return 0;
 }
 
-static int dash_prepare_charge(struct oneplus_dash *dash, unsigned long *delay)
+static int dash_prepare_charge(struct oneplus_dash *dash)
 {
 	int ret;
 
 	if (time_after_eq(jiffies, dash->route_deadline))
 		return -ETIMEDOUT;
-	ret = dash_check_connector(dash, delay);
+	ret = dash_check_connector(dash, NULL);
 	if (ret)
 		return ret;
 	if (dash->route == DASH_ROUTE_VERSION ||
 	    dash->route == DASH_ROUTE_CHARGING)
 		return qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent);
 	ret = qcom_smb5_start_dash_charge(dash->input_supply, dash->misc.parent);
-	return ret ?: dash_check_connector(dash, delay);
+	return ret ?: dash_check_connector(dash, NULL);
 }
 
 static int dash_request_adapter_id(struct oneplus_dash *dash, struct file *file)
 {
 	bool was_charging = dash->route == DASH_ROUTE_CHARGING;
-	unsigned long delay;
 	int ret, restore_ret;
 
 	if (dash->route != DASH_ROUTE_MCU && dash->route != DASH_ROUTE_CHARGING) {
@@ -1101,16 +1126,15 @@ static int dash_request_adapter_id(struct oneplus_dash *dash, struct file *file)
 		if (ret)
 			goto restore;
 	}
-	ret = dash_prepare_charge(dash, &delay);
+	ret = dash_prepare_charge(dash);
 	if (ret)
 		goto restore;
 	dash->route = DASH_ROUTE_VERSION;
 	dash->gauge_file = NULL;
-	ret = dash_reply(dash, DASH_MCU_ADAPTER_VERSION, DASH_MCU_ALLOW);
+	ret = dash_charge_reply(dash, DASH_MCU_ADAPTER_VERSION, DASH_MCU_ALLOW);
 	if (ret)
 		goto restore;
 	dash_set_state(true, was_charging);
-	dash_refresh_deadline(dash, delay);
 	return 0;
 
 restore:
@@ -1120,7 +1144,6 @@ restore:
 
 static int dash_allow_fast_charge(struct oneplus_dash *dash, struct file *file)
 {
-	unsigned long delay;
 	int ret;
 
 	if (dash->event.code != DASH_MCU_FAST_PRESENT)
@@ -1130,22 +1153,19 @@ static int dash_allow_fast_charge(struct oneplus_dash *dash, struct file *file)
 		return -EOPNOTSUPP;
 	if (dash->gauge_file != file)
 		return -EPERM;
-	ret = dash_prepare_charge(dash, &delay);
+	ret = dash_prepare_charge(dash);
 	if (ret)
 		return ret;
 	dash->route = DASH_ROUTE_CHARGING;
 	dash->gauge_file = NULL;
-	ret = dash_reply(dash, DASH_MCU_FAST_PRESENT, DASH_MCU_ALLOW);
-	if (!ret) {
+	ret = dash_charge_reply(dash, DASH_MCU_FAST_PRESENT, DASH_MCU_ALLOW);
+	if (!ret)
 		dash_set_state(false, true);
-		dash_refresh_deadline(dash, delay);
-	}
 	return ret;
 }
 
 static int dash_gauge_grant(struct oneplus_dash *dash)
 {
-	unsigned long delay;
 	int ret, restore_ret;
 
 	if (dash->event.code != DASH_MCU_GAUGE_READY)
@@ -1167,19 +1187,18 @@ static int dash_gauge_grant(struct oneplus_dash *dash)
 	ret = dash_check_battery(dash, false);
 	if (ret)
 		goto restore;
-	ret = dash_check_connector(dash, &delay);
+	ret = dash_check_connector(dash, NULL);
 	if (ret)
 		goto restore;
 	ret = qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent);
 	if (ret)
 		goto restore;
-	ret = dash_reply(dash, DASH_MCU_GAUGE_READY,
-			 atomic_read(&dash_cool_down) > 0 ?
-			 DASH_MCU_CURRENT_LIMIT : DASH_MCU_ALLOW);
+	ret = dash_charge_reply(dash, DASH_MCU_GAUGE_READY,
+				atomic_read(&dash_cool_down) > 0 ?
+				DASH_MCU_CURRENT_LIMIT : DASH_MCU_ALLOW);
 	if (ret)
 		goto restore;
 	qcom_smb5_dash_charge_sampled(dash->input_supply, dash->misc.parent);
-	dash_refresh_deadline(dash, delay);
 	return 0;
 
 restore:
