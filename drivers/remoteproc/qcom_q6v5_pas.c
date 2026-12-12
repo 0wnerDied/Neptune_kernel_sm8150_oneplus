@@ -106,7 +106,7 @@ struct qcom_pas_data {
 struct qcom_pas {
 	struct device *dev;
 	struct rproc *rproc;
-	struct qcom_subsys_modem *subsys_modem;
+	struct qcom_subsys_modem *subsys;
 	struct qcom_pas_legacy_boot *legacy_boot;
 
 	struct qcom_q6v5 q6v5;
@@ -1184,16 +1184,21 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	if (ret)
 		goto remove_ssr_sysmon;
 
-	pas->subsys_modem = qcom_subsys_modem_register(rproc);
-	if (IS_ERR(pas->subsys_modem)) {
-		ret = PTR_ERR(pas->subsys_modem);
-		goto del_rproc;
-	}
-
 	if (legacy_dsp != QCOM_PAS_LEGACY_NONE) {
 		ret = qcom_pas_legacy_register(pas, legacy_dsp);
 		if (ret)
 			goto del_rproc;
+	}
+
+	/* Keep the modem at subsys0 regardless of DSP probe order. */
+	if (legacy_dsp != QCOM_PAS_LEGACY_NONE ||
+	    (guacamole && of_device_is_compatible(np, "qcom,sm8150-mpss-pas"))) {
+		pas->subsys = qcom_subsys_modem_register(rproc, legacy_dsp);
+		if (IS_ERR(pas->subsys)) {
+			ret = PTR_ERR(pas->subsys);
+			qcom_pas_legacy_unregister(pas->legacy_boot);
+			goto del_rproc;
+		}
 	}
 
 	node = of_get_compatible_child(pdev->dev.of_node, "qcom,bam-dmux");
@@ -1229,7 +1234,7 @@ static void qcom_pas_remove(struct platform_device *pdev)
 	if (pas->bam_dmux)
 		of_platform_device_destroy(&pas->bam_dmux->dev, NULL);
 
-	qcom_subsys_modem_unregister(pas->subsys_modem);
+	qcom_subsys_modem_unregister(pas->subsys);
 	qcom_pas_legacy_unregister(pas->legacy_boot);
 	rproc_del(pas->rproc);
 

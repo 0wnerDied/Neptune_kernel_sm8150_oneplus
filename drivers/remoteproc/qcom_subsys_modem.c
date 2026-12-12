@@ -40,7 +40,10 @@ static void qcom_subsys_modem_device_release(struct device *dev)
 static char *qcom_subsys_modem_devnode(const struct device *dev, umode_t *mode,
 				      kuid_t *uid, kgid_t *gid)
 {
-	return kstrdup("subsys_modem", GFP_KERNEL);
+	const struct qcom_subsys_modem *modem =
+		container_of_const(dev, struct qcom_subsys_modem, dev);
+
+	return kasprintf(GFP_KERNEL, "subsys_%s", modem->rproc->name);
 }
 
 static const struct device_type qcom_subsys_modem_type = {
@@ -99,7 +102,7 @@ static void qcom_subsys_modem_stop(struct work_struct *work)
 	if (modem->power_held && (!modem->users || !modem->accepting_opens)) {
 		ret = rproc_shutdown(modem->rproc);
 		if (ret)
-			dev_warn(&modem->dev, "failed to release modem power: %d\n", ret);
+			dev_warn(&modem->dev, "failed to release power: %d\n", ret);
 		else
 			modem->power_held = false;
 	}
@@ -164,15 +167,12 @@ static const struct file_operations qcom_subsys_modem_fops = {
 	.release = qcom_subsys_modem_release,
 };
 
-struct qcom_subsys_modem *qcom_subsys_modem_register(struct rproc *rproc)
+struct qcom_subsys_modem *
+qcom_subsys_modem_register(struct rproc *rproc, unsigned int id)
 {
 	struct device *parent = rproc->dev.parent;
 	struct qcom_subsys_modem *modem;
 	int ret;
-
-	if (!of_machine_is_compatible("oneplus,guacamole") ||
-	    !of_device_is_compatible(parent->of_node, "qcom,sm8150-mpss-pas"))
-		return NULL;
 
 	modem = kzalloc_obj(*modem);
 	if (!modem)
@@ -188,11 +188,11 @@ struct qcom_subsys_modem *qcom_subsys_modem_register(struct rproc *rproc)
 	INIT_WORK(&modem->boot_work, qcom_subsys_modem_boot);
 	INIT_WORK(&modem->stop_work, qcom_subsys_modem_stop);
 
-	ret = dev_set_name(&modem->dev, "subsys0");
+	ret = dev_set_name(&modem->dev, "subsys%u", id);
 	if (ret)
 		goto put_modem;
 
-	ret = alloc_chrdev_region(&modem->dev.devt, 0, 1, "subsys_modem");
+	ret = alloc_chrdev_region(&modem->dev.devt, 0, 1, "subsys");
 	if (ret)
 		goto put_modem;
 
