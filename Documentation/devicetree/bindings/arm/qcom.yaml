@@ -1091,6 +1091,13 @@ properties:
 
       - items:
           - enum:
+              - oneplus,guacamole
+              - oneplus,guacamoleb
+          - const: oneplus,sm8150
+          - const: qcom,sm8150
+
+      - items:
+          - enum:
               - microsoft,surface-duo
               - oneplus,guacamole
               - qcom,sm8150-hdk
