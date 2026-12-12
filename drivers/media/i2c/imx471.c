@@ -16,6 +16,7 @@
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sizes.h>
 #include <linux/unaligned.h>
 #include <media/i2c/imx471.h>
 #include <media/mipi-csi2.h>
@@ -31,6 +32,7 @@
 /* Chip ID */
 #define IMX471_REG_CHIP_ID			CCI_REG16(0x0016)
 #define IMX471_CHIP_ID				0x0471
+#define IMX520_CHIP_ID				0x0520
 
 /* V_TIMING internal */
 #define IMX471_REG_FLL				CCI_REG16(0x0340)
@@ -166,6 +168,8 @@ struct imx471 {
 
 	struct device *dev;
 	struct regmap *regmap;
+	struct regmap *eeprom;
+	bool dual_module;
 	struct v4l2_mbus_config_mipi_csi2 bus;
 	const struct camx_sensor_mode *modes;
 	const struct camx_sensor_mode *mode;
@@ -365,6 +369,24 @@ static const struct camx_sensor_mode imx471_guacamole_modes[] = {
 	},
 };
 
+static const s64 imx520_link_freq[] = { 676800000 };
+
+static const struct camx_sensor_mode imx520_mode = {
+	.width = 3280,
+	.height = 2464,
+	.crop = { 0, 0, 3280, 2464 },
+	.hts = 3872,
+	.vts = 2588,
+	.vts_min = 2588,
+	.pixel_rate = 300800000,
+	.digest = {
+		0x9b, 0xff, 0x3f, 0xa9, 0xf6, 0xdb, 0x70, 0x1a,
+		0xd2, 0x8e, 0xb6, 0xf6, 0x3c, 0xed, 0x16, 0x74,
+		0x03, 0x54, 0x73, 0x9c, 0x35, 0x40, 0x00, 0x74,
+		0xd1, 0xe7, 0x37, 0x5a, 0xae, 0x6a, 0x23, 0x59,
+	},
+};
+
 static const u8 imx471_guacamole_fw_sha256[SHA256_DIGEST_SIZE] = {
 	0xca, 0x94, 0x33, 0x11, 0xa2, 0xa0, 0x4a, 0xe2,
 	0x9d, 0x20, 0x66, 0x6d, 0x2e, 0x78, 0x31, 0x4f,
@@ -436,6 +458,9 @@ static int imx471_set_ctrl(struct v4l2_ctrl *ctrl)
 		return -EBUSY;
 #endif
 
+	if (mode == &imx520_mode)
+		return -EOPNOTSUPP;
+
 	if (ctrl->id == V4L2_CID_VBLANK) {
 		s64 exposure_max = mode->height + ctrl->val -
 				   IMX471_EXPOSURE_MARGIN;
@@ -503,6 +528,9 @@ static u32 imx471_get_format_code(struct imx471 *sensor)
 	if (sensor->camx_state != CAMX_SENSOR_IDLE)
 		return imx471_hv_flips_bayer_order[0];
 #endif
+
+	if (sensor->modes == &imx520_mode)
+		return imx471_hv_flips_bayer_order[0];
 
 	i = (sensor->vflip->val ? 2 : 0) | (sensor->hflip->val ? 1 : 0);
 
@@ -612,7 +640,7 @@ static int imx471_get_frame_interval(struct v4l2_subdev *sd,
 {
 	struct imx471 *sensor = to_imx471(sd);
 
-	if (fi->which == V4L2_SUBDEV_FORMAT_TRY)
+	if (fi->which == V4L2_SUBDEV_FORMAT_TRY || sensor->modes == &imx520_mode)
 		return v4l2_subdev_get_frame_interval(sd, state, fi);
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
@@ -697,6 +725,19 @@ static int imx471_get_selection(struct v4l2_subdev *sd,
 				struct v4l2_subdev_state *sd_state,
 				struct v4l2_subdev_selection *sel)
 {
+	if (to_imx471(sd)->modes == &imx520_mode) {
+		switch (sel->target) {
+		case V4L2_SEL_TGT_CROP:
+		case V4L2_SEL_TGT_CROP_DEFAULT:
+		case V4L2_SEL_TGT_CROP_BOUNDS:
+		case V4L2_SEL_TGT_NATIVE_SIZE:
+			sel->r = imx520_mode.crop;
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	}
+
 	switch (sel->target) {
 	case V4L2_SEL_TGT_CROP:
 		sel->r = *v4l2_subdev_state_get_crop(sd_state, sel->pad);
@@ -730,22 +771,65 @@ static int imx471_init_state(struct v4l2_subdev *sd,
 	return 0;
 }
 
-static int imx471_identify_module(struct imx471 *sensor)
+static u16 imx471_module_id(const struct imx471 *sensor)
 {
+	return sensor->modes == &imx520_mode ? IMX520_CHIP_ID : IMX471_CHIP_ID;
+}
+
+static int imx471_identify_module(struct imx471 *sensor, bool probe)
+{
+	u64 id;
 	int ret;
-	u64 val;
 
-	ret = cci_read(sensor->regmap, IMX471_REG_CHIP_ID, &val, NULL);
+	ret = cci_read(sensor->regmap, IMX471_REG_CHIP_ID, &id, NULL);
 	if (ret)
-		return dev_err_probe(sensor->dev, ret,
-				     "failed to read chip id\n");
+		return dev_err_probe(sensor->dev, ret, "failed to read chip id\n");
 
-	if (val != IMX471_CHIP_ID)
-		return dev_err_probe(sensor->dev, -EIO,
-				     "chip id mismatch: %x!=%llx\n",
-				     IMX471_CHIP_ID, val);
+	/* The fixed front modules share the reset, supplies and I2C address. */
+	if (probe && sensor->dual_module && sensor->vdig_enable_gpio && id == IMX520_CHIP_ID) {
+		sensor->modes = &imx520_mode;
+		sensor->mode = sensor->modes;
+		sensor->num_modes = 1;
+		sensor->link_freqs = imx520_link_freq;
+		sensor->bus.num_data_lanes = 2;
+		v4l2_i2c_subdev_set_name(&sensor->sd, to_i2c_client(sensor->dev), "imx520", NULL);
+	}
+
+	if (id != imx471_module_id(sensor))
+		return dev_err_probe(sensor->dev, -ENODEV, "unexpected chip ID %#llx\n", id);
 
 	return 0;
+}
+
+static int imx471_attach_eeprom(struct imx471 *sensor)
+{
+	static const struct regmap_config config = {
+		.reg_bits = 16,
+		.val_bits = 8,
+		.reg_format_endian = REGMAP_ENDIAN_BIG,
+		.max_register = SZ_8K - 1,
+	};
+	struct device *dev = sensor->dev;
+	bool imx520 = sensor->modes == &imx520_mode;
+	struct i2c_client *client;
+	int index;
+	u32 addr;
+
+	if (!sensor->dual_module)
+		return 0;
+
+	index = of_property_match_string(dev->of_node, "reg-names",
+					 imx520 ? "imx520-eeprom" : "imx471-eeprom");
+	if (index < 0 || of_property_read_u32_index(dev->of_node, "reg", index, &addr))
+		return -EINVAL;
+	if (addr != (imx520 ? IMX520_GUACAMOLEB_EEPROM_ADDR : IMX471_GUACAMOLEB_EEPROM_ADDR))
+		return -EINVAL;
+
+	client = devm_i2c_new_dummy_device(dev, to_i2c_client(dev)->adapter, addr);
+	if (IS_ERR(client))
+		return PTR_ERR(client);
+	sensor->eeprom = devm_regmap_init_i2c(client, &config);
+	return PTR_ERR_OR_ZERO(sensor->eeprom);
 }
 
 static void imx471_guacamole_disable_supplies(struct imx471 *sensor,
@@ -916,13 +1000,37 @@ static int imx471_power_on(struct device *dev)
 }
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX) && IS_BUILTIN(CONFIG_VIDEO_IMX471)
+bool imx471_camx_is_imx520(struct v4l2_subdev *sd)
+{
+	return to_imx471(sd)->modes == &imx520_mode;
+}
+
+int imx471_camx_read_otp(struct v4l2_subdev *sd, void *data, size_t len)
+{
+	struct imx471 *sensor = to_imx471(sd);
+	struct regulator *vif = sensor->supplies[IMX471_SUPPLY_VIF].consumer;
+	int ret, disable_ret;
+
+	if (!sensor->eeprom)
+		return -ENODEV;
+	if (!len || len > SZ_8K)
+		return -EINVAL;
+
+	ret = regulator_enable(vif);
+	if (ret)
+		return ret;
+	ret = regmap_bulk_read(sensor->eeprom, 0, data, len);
+	disable_ret = regulator_disable(vif);
+	return ret ?: disable_ret;
+}
+
 int imx471_camx_acquire(struct v4l2_subdev *sd)
 {
 	struct imx471 *sensor = to_imx471(sd);
 	int ret;
 
 	guard(mutex)(sd->state_lock);
-	if (sensor->modes != imx471_guacamole_modes)
+	if (sensor->modes != imx471_guacamole_modes && sensor->modes != &imx520_mode)
 		return -EOPNOTSUPP;
 	if (sensor->camx_state != CAMX_SENSOR_IDLE || v4l2_subdev_is_streaming(sd))
 		return -EBUSY;
@@ -960,10 +1068,10 @@ void imx471_camx_release(struct v4l2_subdev *sd)
 
 int imx471_camx_identify(struct v4l2_subdev *sd, u32 reg, u32 expected)
 {
-	if (reg != CCI_REG_ADDR(IMX471_REG_CHIP_ID) || expected != IMX471_CHIP_ID)
+	if (reg != CCI_REG_ADDR(IMX471_REG_CHIP_ID) || expected != imx471_module_id(to_imx471(sd)))
 		return -ENODEV;
 
-	return imx471_identify_module(to_imx471(sd));
+	return imx471_identify_module(to_imx471(sd), false);
 }
 
 bool imx471_camx_mode_ready(struct v4l2_subdev *sd)
@@ -972,6 +1080,61 @@ bool imx471_camx_mode_ready(struct v4l2_subdev *sd)
 
 	guard(mutex)(sd->state_lock);
 	return sensor->camx_state >= CAMX_SENSOR_CONFIGURED;
+}
+
+int imx520_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config,
+			  const struct camx_sensor_sequence *seq)
+{
+	static const u8 init_digest[SHA256_DIGEST_SIZE] = {
+		0x32, 0xb7, 0x1b, 0x79, 0x10, 0x10, 0x05, 0x4d,
+		0x08, 0x29, 0x77, 0xca, 0x46, 0x4a, 0x19, 0x30,
+		0xa4, 0x8a, 0xbb, 0x3b, 0x0d, 0x5a, 0x36, 0xc9,
+		0x04, 0x33, 0x3a, 0xfd, 0x57, 0x4a, 0x79, 0xc1,
+	};
+	struct imx471 *sensor = to_imx471(sd);
+	const u8 *digest;
+	int ret;
+
+	guard(mutex)(sd->state_lock);
+	if (sensor->modes != &imx520_mode)
+		return -ENODEV;
+	if (sensor->camx_state == CAMX_SENSOR_IDLE)
+		return -EACCES;
+	if (sensor->camx_state == CAMX_SENSOR_STREAMING)
+		return -EBUSY;
+
+	switch (config) {
+	case CAMX_SENSOR_CONFIG_STREAM_ON:
+	case CAMX_SENSOR_CONFIG_STREAM_OFF: {
+		u8 actual[SHA256_DIGEST_SIZE];
+
+		if (seq->count != 1)
+			return -EINVAL;
+		sha256((const u8 *)seq->writes, sizeof(seq->writes[0]), actual);
+		if (!camx_sensor_stream_matches(config, actual))
+			return -EOPNOTSUPP;
+		sensor->camx_stream_commands |= BIT(config);
+		return 0;
+	}
+	case CAMX_SENSOR_CONFIG_INIT:
+		digest = init_digest;
+		break;
+	case CAMX_SENSOR_CONFIG_MODE:
+		if (sensor->camx_state < CAMX_SENSOR_INITIALIZED)
+			return -EPIPE;
+		digest = imx520_mode.digest;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	sensor->camx_state = CAMX_SENSOR_LEASED;
+	ret = camx_sensor_write_sequence(sensor->regmap, seq, digest);
+	if (ret)
+		return ret;
+	sensor->camx_state = config == CAMX_SENSOR_CONFIG_INIT ?
+			     CAMX_SENSOR_INITIALIZED : CAMX_SENSOR_CONFIGURED;
+	return 0;
 }
 
 int imx471_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config,
@@ -985,6 +1148,8 @@ int imx471_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 	int ret;
 
 	guard(mutex)(sd->state_lock);
+	if (sensor->modes != imx471_guacamole_modes)
+		return -ENODEV;
 	if (sensor->camx_state == CAMX_SENSOR_IDLE)
 		return -EACCES;
 	if (sensor->camx_state == CAMX_SENSOR_STREAMING)
@@ -1062,6 +1227,10 @@ static int imx471_enable_stream(struct v4l2_subdev *sd,
 	struct imx471 *sensor = to_imx471(sd);
 	int ret;
 
+	/* IMX520 requires the validated settings supplied by CamX. */
+	if (sensor->modes == &imx520_mode)
+		return -EOPNOTSUPP;
+
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
 	if (sensor->camx_state != CAMX_SENSOR_IDLE)
 		return -EBUSY;
@@ -1071,7 +1240,7 @@ static int imx471_enable_stream(struct v4l2_subdev *sd,
 	if (ret)
 		return ret;
 
-	ret = imx471_identify_module(sensor);
+	ret = imx471_identify_module(sensor, false);
 	if (ret)
 		goto error_powerdown;
 
@@ -1123,6 +1292,10 @@ static int imx471_disable_stream(struct v4l2_subdev *sd,
 {
 	struct imx471 *sensor = to_imx471(sd);
 	int ret;
+
+	/* IMX520 requires the validated settings supplied by CamX. */
+	if (sensor->modes == &imx520_mode)
+		return -EOPNOTSUPP;
 
 	ret = cci_write(sensor->regmap, IMX471_REG_MODE_SELECT,
 			IMX471_MODE_STANDBY, NULL);
@@ -1195,6 +1368,14 @@ static int imx471_init_controls(struct imx471 *sensor)
 						 sensor->link_freqs);
 	sensor->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, NULL, V4L2_CID_PIXEL_RATE,
 					      pixel_rate, pixel_rate, 1, pixel_rate);
+
+	if (mode == &imx520_mode) {
+		if (ctrl_hdlr->error)
+			goto error;
+		sensor->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+		sensor->sd.ctrl_handler = ctrl_hdlr;
+		return 0;
+	}
 
 	sensor->vblank = v4l2_ctrl_new_std(ctrl_hdlr,
 					   &imx471_ctrl_ops,
@@ -1295,8 +1476,16 @@ static int imx471_check_hwcfg(struct imx471 *sensor)
 				       bus_cfg.nr_of_link_frequencies,
 				       sensor->link_freqs, sensor->num_modes,
 				       &link_freq_bitmap);
-	if (!ret)
-		sensor->bus = bus_cfg.bus.mipi_csi2;
+	if (ret)
+		goto done_endpoint_free;
+	sensor->bus = bus_cfg.bus.mipi_csi2;
+	sensor->dual_module = sensor->modes == imx471_guacamole_modes &&
+			      of_property_match_string(sensor->dev->of_node, "reg-names",
+						       "imx520-eeprom") >= 0;
+	if (sensor->dual_module)
+		ret = v4l2_link_freq_to_bitmap(sensor->dev, bus_cfg.link_frequencies,
+					       bus_cfg.nr_of_link_frequencies, imx520_link_freq,
+					       ARRAY_SIZE(imx520_link_freq), &link_freq_bitmap);
 
 done_endpoint_free:
 	v4l2_fwnode_endpoint_free(&bus_cfg);
@@ -1377,10 +1566,16 @@ static int imx471_probe(struct i2c_client *client)
 		return dev_err_probe(sensor->dev, ret,
 				     "failed to power on\n");
 
-	ret = imx471_identify_module(sensor);
+	ret = imx471_identify_module(sensor, true);
 	if (ret) {
 		dev_err_probe(sensor->dev, ret, "failed to find sensor: %d\n",
 			      ret);
+		goto error_power_off;
+	}
+
+	ret = imx471_attach_eeprom(sensor);
+	if (ret) {
+		dev_err_probe(sensor->dev, ret, "failed to attach module EEPROM\n");
 		goto error_power_off;
 	}
 

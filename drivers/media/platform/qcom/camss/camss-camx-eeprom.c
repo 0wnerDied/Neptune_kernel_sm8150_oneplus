@@ -13,6 +13,7 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <media/i2c/imx471.h>
 #include <media/i2c/imx586.h>
 #include <uapi/linux/qcom-cam-sensor.h>
 
@@ -156,6 +157,13 @@ static const struct camx_eeprom_layout camx_guacamoleb_depth = {
 	.num_ranges = 1,
 };
 
+static const struct camx_eeprom_layout camx_imx520 = {
+	.power = camx_vio_power,
+	.power_length = sizeof(camx_vio_power),
+	.ranges = { { 0, 0x134d } },
+	.num_ranges = 1,
+};
+
 static const u32 camx_eeprom_slots[] = {
 	[CAMX_MAIN_SLOT] = 7,
 	[CAMX_DEPTH_SLOT] = 8,
@@ -194,6 +202,7 @@ struct camss_camx_eeprom {
 	struct camx_eeprom_file *lease;
 	enum camx_sensor_slot sensor;
 	u16 addr;
+	bool front_module;
 };
 
 static_assert(sizeof(struct cam_eeprom_query_cap) == 8);
@@ -255,6 +264,9 @@ static int camx_eeprom_read_calibration(struct camss_camx_eeprom *eeprom,
 			return imx586_camx_read_telephoto_otp(eeprom->sd, data, len);
 	}
 
+	if (IS_BUILTIN(CONFIG_VIDEO_IMX471) && eeprom->front_module)
+		return imx471_camx_read_otp(eeprom->sd, data, len);
+
 	return camss_camx_eeprom_read_nvmem(eeprom->sd->dev, 0, data, len,
 					   sensor == CAMX_FRONT_SLOT ? 0 : USEC_PER_MSEC);
 }
@@ -301,6 +313,8 @@ static int camx_eeprom_validate(struct camss_camx_eeprom *eeprom,
 		layout = &camx_guacamoleb_main;
 	} else if (*sensor == CAMX_DEPTH_SLOT) {
 		layout = &camx_guacamoleb_depth;
+	} else if (eeprom->front_module && eeprom->addr == IMX520_GUACAMOLEB_EEPROM_ADDR) {
+		layout = &camx_imx520;
 	} else {
 		if (*sensor == CAMX_MAIN_SLOT && cmd[1].length < sizeof(map))
 			*sensor = CAMX_TELEPHOTO_SLOT;
@@ -597,6 +611,8 @@ int camss_camx_eeprom_register(struct camss_camx *camx, struct v4l2_subdev *sd,
 			      enum camx_sensor_slot slot, u8 addr)
 {
 	struct device_node *node = dev_of_node(sd->dev);
+	bool front_module = slot == CAMX_FRONT_SLOT &&
+			    of_property_match_string(node, "reg-names", "imx520-eeprom") >= 0;
 	struct camss_camx_eeprom *eeprom;
 	struct video_device *video;
 	int ret;
@@ -605,7 +621,8 @@ int camss_camx_eeprom_register(struct camss_camx *camx, struct v4l2_subdev *sd,
 	if (slot == CAMX_MAIN_SLOT) {
 		if (of_property_match_string(node, "reg-names", "eeprom") < 0)
 			return 0;
-	} else if (!IS_ENABLED(CONFIG_EEPROM_AT24) || !of_property_present(node, "nvmem")) {
+	} else if (!front_module &&
+		   (!IS_ENABLED(CONFIG_EEPROM_AT24) || !of_property_present(node, "nvmem"))) {
 		return 0;
 	}
 
@@ -622,6 +639,7 @@ int camss_camx_eeprom_register(struct camss_camx *camx, struct v4l2_subdev *sd,
 	eeprom->video = video;
 	eeprom->sensor = slot;
 	eeprom->addr = addr;
+	eeprom->front_module = front_module;
 	strscpy(video->name, "cam-eeprom");
 	video->dev_parent = sd->dev;
 	video->fops = &camx_eeprom_fops;

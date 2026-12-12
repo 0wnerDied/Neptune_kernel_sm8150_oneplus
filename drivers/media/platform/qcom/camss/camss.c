@@ -5031,7 +5031,8 @@ static int camss_parse_endpoint_node(struct camss *camss,
 		lncfg->clk.pos = mipi_csi2->clock_lane;
 		lncfg->clk.pol = mipi_csi2->lane_polarities[0];
 	}
-	lncfg->num_data = mipi_csi2->num_data_lanes;
+	csd->interface.wired_lanes = mipi_csi2->num_data_lanes;
+	lncfg->num_data = csd->interface.wired_lanes;
 
 	lncfg->data = devm_kcalloc(dev,
 				   lncfg->num_data, sizeof(*lncfg->data),
@@ -5447,6 +5448,7 @@ static int camss_subdev_notifier_bound(struct v4l2_async_notifier *async,
 	struct csiphy_device *csiphy = &camss->csiphy[id];
 	struct media_entity *sensor = &subdev->entity;
 	struct media_entity *input = &csiphy->subdev.entity;
+	unsigned int lanes = csd->interface.wired_lanes;
 	unsigned int i;
 	int ret;
 
@@ -5459,10 +5461,27 @@ static int camss_subdev_notifier_bound(struct v4l2_async_notifier *async,
 		return -EINVAL;
 	}
 
+	/* A replaceable module may use only the first pair of wired lanes. */
+	if (camss->res->version == CAMSS_8150 &&
+	    csd->interface.csi2.lane_cfg.bus_type == V4L2_MBUS_CSI2_DPHY &&
+	    v4l2_subdev_has_op(subdev, pad, get_mbus_config)) {
+		struct v4l2_mbus_config config = {};
+
+		ret = v4l2_subdev_call(subdev, pad, get_mbus_config, i, &config);
+		if (ret)
+			return ret;
+		if (config.type != V4L2_MBUS_CSI2_DPHY ||
+		    !config.bus.mipi_csi2.num_data_lanes ||
+		    config.bus.mipi_csi2.num_data_lanes > lanes)
+			return -EINVAL;
+		lanes = config.bus.mipi_csi2.num_data_lanes;
+	}
+
 	mutex_lock(&camss->media_dev.graph_mutex);
 	ret = media_create_pad_link(sensor, i, input, MSM_CSIPHY_PAD_SINK,
 				    MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED);
 	if (!ret) {
+		csd->interface.csi2.lane_cfg.num_data = lanes;
 		csiphy->cfg.csi2 = &csd->interface.csi2;
 		subdev->host_priv = csiphy;
 	}

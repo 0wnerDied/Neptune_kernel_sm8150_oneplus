@@ -173,6 +173,7 @@ struct camss {
 
 struct camss_camera_interface {
 	u8 csiphy_id;
+	u8 wired_lanes;
 	struct csiphy_csi2_cfg csi2;
 };
 

@@ -26,7 +26,6 @@
 
 #define CAMX_SENSOR_ENTITY	(MEDIA_ENT_F_OLD_BASE + 1)
 #define GUAC_EEPROM_MASTER	1
-#define GUACB_FRONT_EEPROM_ADDR	0x51
 #define GUAC_FRONT_EEPROM_ADDR	0x54
 #define GUAC_ULTRA_EEPROM_ADDR	0x50
 #define GUAC_ULTRA_VENDOR_REG	0x0000
@@ -80,6 +79,7 @@ struct camss_camx_sensor {
 	struct camss_camx_sensor_file *lease;
 	struct xarray pending;
 	u64 probed_generation;
+	u16 max_writes;
 	u8 eeprom_addr;
 	u8 pipeline_delay;
 	bool ofilm;
@@ -272,6 +272,7 @@ static const struct camx_sensor_type camx_sensor_types[] = {
 		.release = imx471_camx_release,
 		.identify = imx471_camx_identify,
 		.configure = imx471_camx_configure,
+		.configure_sequence = imx520_camx_configure,
 		.mode_ready = imx471_camx_mode_ready,
 		.apply = imx471_camx_apply,
 		.set_stream = imx471_camx_set_stream,
@@ -650,8 +651,8 @@ static int camx_sensor_configure(struct camss_camx_sensor *sensor,
 		return -EFAULT;
 	if (!camx_sensor_owns_lease(sensor, ctx, config.session_handle, config.dev_handle))
 		return -ENOENT;
-	if (sensor->type->configure_sequence) {
-		u16 n = sensor->type->max_writes;
+	if (sensor->max_writes && sensor->type->configure_sequence) {
+		u16 n = sensor->max_writes;
 
 		seq = kzalloc_flex(*seq, writes, n, GFP_KERNEL_ACCOUNT);
 		if (!seq)
@@ -871,12 +872,19 @@ static int camx_sensor_register(struct camss_camx *camx, struct v4l2_subdev *sd,
 	sensor->video = video;
 	sensor->slot = slot;
 	sensor->type = type;
+	sensor->max_writes = type->max_writes;
 	sensor->eeprom_addr = type->eeprom_addr;
 	if (slot == CAMX_MAIN_SLOT &&
 	    of_device_is_compatible(dev_of_node(sd->dev), IMX586_GUACAMOLEB_COMPATIBLE))
 		sensor->eeprom_addr = IMX586_GUACAMOLEB_EEPROM_ADDR;
-	if (slot == CAMX_FRONT_SLOT && of_machine_is_compatible("oneplus,guacamoleb"))
-		sensor->eeprom_addr = GUACB_FRONT_EEPROM_ADDR;
+	if (IS_BUILTIN(CONFIG_VIDEO_IMX471) && slot == CAMX_FRONT_SLOT) {
+		if (imx471_camx_is_imx520(sd)) {
+			sensor->eeprom_addr = IMX520_GUACAMOLEB_EEPROM_ADDR;
+			sensor->max_writes = IMX520_MAX_WRITES;
+		} else if (of_machine_is_compatible("oneplus,guacamoleb")) {
+			sensor->eeprom_addr = IMX471_GUACAMOLEB_EEPROM_ADDR;
+		}
+	}
 	xa_init(&sensor->pending);
 	strscpy(video->name, sd->name);
 	video->dev_parent = sd->dev;
