@@ -7,6 +7,20 @@ menu "Character devices"
 
 source "drivers/tty/Kconfig"
 
+config QCOM_DIAG_MASKS
+	tristate "Qualcomm diagnostic mask subscriptions on OnePlus 7 and 7 Pro"
+	depends on ARCH_QCOM && OF
+	help
+	  Report diagnostic masks to the Android vendor
+	  services on OnePlus 7 and 7 Pro. Subscribers receive message,
+	  event and log masks and can wake their reader on shutdown.
+	  The modem transport remains closed. A separately selected USB
+	  function can collect application logs.
+
+config DIAG_OVER_USB
+	bool
+	depends on QCOM_DIAG_MASKS=y
+
 config TTY_PRINTK
 	tristate "TTY driver to output user messages via printk"
 	depends on EXPERT && TTY
