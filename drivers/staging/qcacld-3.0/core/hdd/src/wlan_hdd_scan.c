@@ -462,7 +462,6 @@ static int __wlan_hdd_cfg80211_scan(struct wiphy *wiphy,
 	uint32_t con_dfs_ch_freq;
 	uint8_t curr_vdev_id;
 	enum scan_reject_states curr_reason;
-	static uint32_t scan_ebusy_cnt;
 	struct scan_params params = {0};
 	bool self_recovery;
 	struct wlan_objmgr_vdev *vdev;
@@ -565,9 +564,8 @@ static int __wlan_hdd_cfg80211_scan(struct wiphy *wiphy,
 
 	/* Check if scan is allowed at this point of time */
 	if (hdd_is_connection_in_progress(&curr_vdev_id, &curr_reason)) {
-		scan_ebusy_cnt++;
-		hdd_err_rl("Scan not allowed. scan_ebusy_cnt: %d Session %d Reason %d",
-			   scan_ebusy_cnt, curr_vdev_id, curr_reason);
+		hdd_err_rl("Scan rejected for session %u, reason %d",
+			   curr_vdev_id, curr_reason);
 		if (hdd_ctx->last_scan_reject_vdev_id != curr_vdev_id ||
 		    hdd_ctx->last_scan_reject_reason != curr_reason ||
 		    !hdd_ctx->last_scan_reject_timestamp) {
