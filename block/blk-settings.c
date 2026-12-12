@@ -8,6 +8,7 @@
 #include <linux/bio.h>
 #include <linux/blk-integrity.h>
 #include <linux/pagemap.h>
+#include <linux/pstore_ram.h>
 #include <linux/backing-dev-defs.h>
 #include <linux/gcd.h>
 #include <linux/lcm.h>
@@ -593,7 +594,11 @@ int queue_limits_commit_update_frozen(struct request_queue *q,
 	unsigned int memflags;
 	int ret;
 
+	if (system_state < SYSTEM_RUNNING && q->disk)
+		ramoops_boot_trace("> freeze %s\n", q->disk->disk_name);
 	memflags = blk_mq_freeze_queue(q);
+	if (system_state < SYSTEM_RUNNING && q->disk)
+		ramoops_boot_trace("< freeze %s\n", q->disk->disk_name);
 	ret = queue_limits_commit_update(q, lim);
 	blk_mq_unfreeze_queue(q, memflags);
 

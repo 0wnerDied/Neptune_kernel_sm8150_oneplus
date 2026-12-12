@@ -28,6 +28,7 @@
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/pinctrl/devinfo.h>
+#include <linux/pstore_ram.h>
 #include <linux/slab.h>
 
 #include "base.h"
@@ -1071,6 +1072,7 @@ static void __device_attach_async_helper(void *_dev, async_cookie_t cookie)
 		.want_async	= true,
 	};
 
+	ramoops_boot_trace("PROBE %llu %s\n", cookie, dev_name(dev));
 	__device_driver_lock(dev, dev->parent);
 
 	/*
