@@ -1622,7 +1622,7 @@ static int bq27xxx_battery_read_soc(struct bq27xxx_device_info *di)
 	if (soc < 0)
 		dev_dbg(di->dev, "error reading State-of-Charge\n");
 
-	return soc;
+	return soc > 100 ? -ENODATA : soc;
 }
 
 /*
@@ -1780,8 +1780,10 @@ static int bq27xxx_battery_read_cyct(struct bq27xxx_device_info *di,
 	int cyct;
 
 	cyct = bq27xxx_read(di, BQ27XXX_REG_CYCT, false);
-	if (cyct < 0)
+	if (cyct < 0) {
 		dev_err(di->dev, "error reading cycle count total\n");
+		return cyct;
+	}
 
 	val->intval = cyct;
 
@@ -2457,6 +2459,12 @@ int bq27541_read_charge_sample(struct power_supply *psy,
 		return di->bus_lease->owner ? -EBUSY : -ENODATA;
 	if (di->suspended)
 		return -ENODATA;
+
+	ret = bq27xxx_read(di, BQ27XXX_REG_FLAGS, false);
+	if (ret < 0)
+		return ret;
+	if (bq27xxx_battery_overtemp(di, ret) || bq27xxx_battery_undertemp(di, ret))
+		return -ERANGE;
 
 	ret = bq27xxx_battery_read_temperature(di, &temp);
 	if (ret)
