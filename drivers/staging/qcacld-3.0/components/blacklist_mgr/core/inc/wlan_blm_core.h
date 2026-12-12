@@ -52,46 +52,46 @@
 		 BLM_IS_AP_AVOIDED_BY_DRIVER(cur_node))
 
 #define IS_AP_IN_USERSPACE_BLACKLIST_ONLY(cur_node) \
-		(BLM_IS_AP_BLACKLISTED_BY_USERSPACE(cur_node) & \
-		!(BLM_IS_AP_IN_AVOIDLIST(cur_node) | \
-		 BLM_IS_AP_IN_MONITOR_LIST(cur_node) | \
-		 BLM_IS_AP_IN_RSSI_REJECT_LIST(cur_node) | \
+		(BLM_IS_AP_BLACKLISTED_BY_USERSPACE(cur_node) && \
+		!(BLM_IS_AP_IN_AVOIDLIST(cur_node) || \
+		 BLM_IS_AP_IN_MONITOR_LIST(cur_node) || \
+		 BLM_IS_AP_IN_RSSI_REJECT_LIST(cur_node) || \
 		 BLM_IS_AP_BLACKLISTED_BY_DRIVER(cur_node)))
 
 #define IS_AP_IN_MONITOR_LIST_ONLY(cur_node) \
-		(BLM_IS_AP_IN_MONITOR_LIST(cur_node) & \
-		!(BLM_IS_AP_IN_AVOIDLIST(cur_node) | \
+		(BLM_IS_AP_IN_MONITOR_LIST(cur_node) && \
+		!(BLM_IS_AP_IN_AVOIDLIST(cur_node) || \
 		 BLM_IS_AP_IN_BLACKLIST(cur_node)))
 
 #define IS_AP_IN_AVOID_LIST_ONLY(cur_node) \
-		(BLM_IS_AP_IN_AVOIDLIST(cur_node) & \
-		!(BLM_IS_AP_IN_MONITOR_LIST(cur_node) | \
+		(BLM_IS_AP_IN_AVOIDLIST(cur_node) && \
+		!(BLM_IS_AP_IN_MONITOR_LIST(cur_node) || \
 		 BLM_IS_AP_IN_BLACKLIST(cur_node)))
 
 #define IS_AP_IN_DRIVER_BLACKLIST_ONLY(cur_node) \
-		(BLM_IS_AP_BLACKLISTED_BY_DRIVER(cur_node) & \
-		!(BLM_IS_AP_IN_AVOIDLIST(cur_node) | \
-		 BLM_IS_AP_IN_MONITOR_LIST(cur_node) | \
-		 BLM_IS_AP_IN_RSSI_REJECT_LIST(cur_node) | \
+		(BLM_IS_AP_BLACKLISTED_BY_DRIVER(cur_node) && \
+		!(BLM_IS_AP_IN_AVOIDLIST(cur_node) || \
+		 BLM_IS_AP_IN_MONITOR_LIST(cur_node) || \
+		 BLM_IS_AP_IN_RSSI_REJECT_LIST(cur_node) || \
 		 BLM_IS_AP_BLACKLISTED_BY_USERSPACE(cur_node)))
 
 #define IS_AP_IN_RSSI_REJECT_LIST_ONLY(cur_node) \
-		(BLM_IS_AP_IN_RSSI_REJECT_LIST(cur_node) & \
-		!(BLM_IS_AP_IN_AVOIDLIST(cur_node) | \
-		 BLM_IS_AP_IN_MONITOR_LIST(cur_node) | \
-		 BLM_IS_AP_BLACKLISTED_BY_DRIVER(cur_node) | \
+		(BLM_IS_AP_IN_RSSI_REJECT_LIST(cur_node) && \
+		!(BLM_IS_AP_IN_AVOIDLIST(cur_node) || \
+		 BLM_IS_AP_IN_MONITOR_LIST(cur_node) || \
+		 BLM_IS_AP_BLACKLISTED_BY_DRIVER(cur_node) || \
 		 BLM_IS_AP_BLACKLISTED_BY_USERSPACE(cur_node)))
 
 #define IS_AP_IN_USERSPACE_AVOID_LIST_ONLY(cur_node) \
-		(BLM_IS_AP_AVOIDED_BY_USERSPACE(cur_node) & \
-		!(BLM_IS_AP_AVOIDED_BY_DRIVER(cur_node) | \
-		 BLM_IS_AP_IN_MONITOR_LIST(cur_node) | \
+		(BLM_IS_AP_AVOIDED_BY_USERSPACE(cur_node) && \
+		!(BLM_IS_AP_AVOIDED_BY_DRIVER(cur_node) || \
+		 BLM_IS_AP_IN_MONITOR_LIST(cur_node) || \
 		 BLM_IS_AP_IN_BLACKLIST(cur_node)))
 
 #define IS_AP_IN_DRIVER_AVOID_LIST_ONLY(cur_node) \
-		(BLM_IS_AP_AVOIDED_BY_DRIVER(cur_node) & \
-		!(BLM_IS_AP_AVOIDED_BY_USERSPACE(cur_node) | \
-		 BLM_IS_AP_IN_MONITOR_LIST(cur_node) | \
+		(BLM_IS_AP_AVOIDED_BY_DRIVER(cur_node) && \
+		!(BLM_IS_AP_AVOIDED_BY_USERSPACE(cur_node) || \
+		 BLM_IS_AP_IN_MONITOR_LIST(cur_node) || \
 		 BLM_IS_AP_IN_BLACKLIST(cur_node)))
 
 /**

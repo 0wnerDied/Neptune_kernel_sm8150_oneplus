@@ -1151,7 +1151,7 @@ ucfg_scan_init_default_params(struct wlan_objmgr_vdev *vdev,
 {
 	struct scan_default_params *def;
 
-	if (!vdev | !req) {
+	if (!vdev || !req) {
 		scm_err("vdev: 0x%pK, req: 0x%pK", vdev, req);
 		return QDF_STATUS_E_INVAL;
 	}
