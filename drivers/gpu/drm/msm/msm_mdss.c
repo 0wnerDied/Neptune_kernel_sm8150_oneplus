@@ -44,6 +44,7 @@ struct msm_mdss {
 		unsigned long enabled_mask;
 		struct irq_domain *domain;
 		int parent_irq;
+		bool boot_irq_pending;
 	} irq_controller;
 	const struct qcom_ubwc_cfg_data *mdss_data;
 	u32 reg_bus_bw;
@@ -308,7 +309,8 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 
 enable_parent_irq:
 	msm_mdss->enabled = true;
-	enable_irq(msm_mdss->irq_controller.parent_irq);
+	if (!msm_mdss->irq_controller.boot_irq_pending)
+		enable_irq(msm_mdss->irq_controller.parent_irq);
 	return 0;
 
 drop_mdp_votes:
@@ -324,7 +326,8 @@ static int msm_mdss_disable(struct msm_mdss *msm_mdss)
 	if (!msm_mdss->enabled)
 		return 0;
 
-	disable_irq(msm_mdss->irq_controller.parent_irq);
+	if (!msm_mdss->irq_controller.boot_irq_pending)
+		disable_irq(msm_mdss->irq_controller.parent_irq);
 	clk_bulk_disable_unprepare(msm_mdss->num_clocks, msm_mdss->clocks);
 
 	for (i = 0; i < msm_mdss->num_mdp_paths; i++)
@@ -464,6 +467,8 @@ static struct msm_mdss *msm_mdss_init(struct platform_device *pdev, bool is_mdp5
 		return ERR_PTR(ret);
 
 	msm_mdss->irq_controller.parent_irq = irq;
+	/* Firmware can leave the level-triggered line asserted before DPU binds. */
+	msm_mdss->irq_controller.boot_irq_pending = oneplus_sm8150_machine();
 	ret = devm_request_irq(&pdev->dev, irq, msm_mdss_irq,
 			       IRQF_NO_AUTOEN | IRQF_NO_THREAD,
 			       dev_name(&pdev->dev), msm_mdss);
@@ -632,6 +637,22 @@ static struct platform_driver mdss_platform_driver = {
 		.pm     = &mdss_pm_ops,
 	},
 };
+
+void msm_mdss_enable_boot_irq(struct device *dev)
+{
+	struct msm_mdss *mdss;
+
+	if (!dev->parent || dev->parent->driver != &mdss_platform_driver.driver)
+		return;
+
+	mdss = dev_get_drvdata(dev->parent);
+	if (!mdss || !mdss->irq_controller.boot_irq_pending)
+		return;
+
+	/* KMS holds a runtime PM reference through interrupt installation. */
+	mdss->irq_controller.boot_irq_pending = false;
+	enable_irq(mdss->irq_controller.parent_irq);
+}
 
 void msm_mdss_release_boot_handoff(struct device *dev)
 {

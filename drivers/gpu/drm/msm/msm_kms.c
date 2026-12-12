@@ -90,6 +90,7 @@ static int msm_irq_install(struct drm_device *dev, unsigned int irq)
 	}
 
 	kms->irq_requested = true;
+	msm_mdss_enable_boot_irq(dev->dev);
 	return 0;
 }
 

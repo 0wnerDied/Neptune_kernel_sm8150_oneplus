@@ -1826,6 +1826,10 @@ static void dsi_host_hold_boot_link(struct msm_dsi_host *msm_host)
 	if (ret)
 		goto disable_supplies;
 
+	/* Acknowledge firmware status and leave DSI masked until pre-enable. */
+	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE | DSI_IRQ_MASK_CMD_MDP_DONE |
+		      DSI_IRQ_MASK_VIDEO_DONE | DSI_IRQ_MASK_BTA_DONE | DSI_IRQ_MASK_ERROR, 0);
+
 	WRITE_ONCE(msm_host->boot_link_held, true);
 	msm_dsi_phy_release_boot_pll(msm_dsi->phy);
 	return;
