@@ -681,7 +681,7 @@ static int dash_start_application(struct oneplus_dash *dash)
 
 static int dash_check_battery(struct oneplus_dash *dash, bool admission)
 {
-	union power_supply_propval temp, capacity, voltage;
+	union power_supply_propval temp, capacity, voltage, val;
 	int ret;
 
 	ret = power_supply_get_property(dash->gauge, POWER_SUPPLY_PROP_TEMP, &temp);
@@ -694,16 +694,29 @@ static int dash_check_battery(struct oneplus_dash *dash, bool admission)
 	if (temp.intval < DASH_MIN_TEMP_DECIC || temp.intval > DASH_MAX_TEMP_DECIC ||
 	    voltage.intval <= 0 || voltage.intval > DASH_BATTERY_OVP_UV)
 		return -ERANGE;
-	if (!admission)
-		return 0;
 	ret = power_supply_get_property(dash->gauge, POWER_SUPPLY_PROP_CAPACITY, &capacity);
 	if (ret)
 		return ret;
-	if (capacity.intval < DASH_SOC_MIN || capacity.intval > DASH_SOC_MAX ||
+	if (capacity.intval < DASH_SOC_MIN || capacity.intval > (admission ? DASH_SOC_MAX : 100) ||
 	    (voltage.intval < DASH_MIN_VOLTAGE_UV &&
 	     capacity.intval < DASH_SOC_MIN_AT_LOW_VOLTAGE))
 		return -ERANGE;
-	return 0;
+
+	ret = power_supply_get_property(dash->gauge, POWER_SUPPLY_PROP_HEALTH, &val);
+	if (ret)
+		return ret;
+	/* BQ also maps the low SOC warnings to a health fault. */
+	if (val.intval == POWER_SUPPLY_HEALTH_OVERHEAT || val.intval == POWER_SUPPLY_HEALTH_COLD)
+		return -ERANGE;
+
+	ret = power_supply_get_property(dash->gauge, POWER_SUPPLY_PROP_CAPACITY_LEVEL, &val);
+	if (ret)
+		return ret;
+	if (val.intval == POWER_SUPPLY_CAPACITY_LEVEL_FULL)
+		return -ERANGE;
+
+	/* Gauge snapshots record I/O failures separately for each property. */
+	return power_supply_get_property(dash->gauge, POWER_SUPPLY_PROP_CURRENT_NOW, &val);
 }
 
 static int dash_check_connector(struct oneplus_dash *dash, unsigned long *delay)
