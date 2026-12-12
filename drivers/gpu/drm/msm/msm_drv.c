@@ -245,7 +245,7 @@ struct drm_gpuvm *msm_context_vm(struct drm_device *dev, struct msm_context *ctx
 	return ctx->vm;
 }
 
-static int context_init(struct drm_device *dev, struct drm_file *file)
+static int msm_open(struct drm_device *dev, struct drm_file *file)
 {
 	static atomic_t ident = ATOMIC_INIT(0);
 	struct msm_context *ctx;
@@ -259,23 +259,18 @@ static int context_init(struct drm_device *dev, struct drm_file *file)
 	init_rwsem(&ctx->ctxlock);
 
 	kref_init(&ctx->ref);
-	msm_submitqueue_init(dev, ctx);
+
+	/* Load GPU firmware on first open only for render-capable devices. */
+	if (drm_core_check_feature(dev, DRIVER_RENDER)) {
+		load_gpu(dev);
+		msm_submitqueue_init(dev, ctx);
+	}
 
 	file->driver_priv = ctx;
 
 	ctx->seqno = atomic_inc_return(&ident);
 
 	return 0;
-}
-
-static int msm_open(struct drm_device *dev, struct drm_file *file)
-{
-	/* For now, load gpu on open.. to avoid the requirement of having
-	 * firmware in the initrd.
-	 */
-	load_gpu(dev);
-
-	return context_init(dev, file);
 }
 
 static void context_close(struct msm_context *ctx)
