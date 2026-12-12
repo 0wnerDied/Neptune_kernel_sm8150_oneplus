@@ -107,12 +107,15 @@ int msm_disp_snapshot_init(struct drm_device *drm_dev)
 	priv = drm_dev->dev_private;
 	kms = priv->kms;
 
-	mutex_init(&kms->dump_mutex);
-
 	kms->dump_worker = kthread_run_worker(0, "%s", "disp_snapshot");
-	if (IS_ERR(kms->dump_worker))
-		DRM_ERROR("failed to create disp state task\n");
+	if (IS_ERR(kms->dump_worker)) {
+		int ret = PTR_ERR(kms->dump_worker);
 
+		kms->dump_worker = NULL;
+		return ret;
+	}
+
+	mutex_init(&kms->dump_mutex);
 	kthread_init_work(&kms->dump_work, _msm_disp_snapshot_work);
 
 	return 0;
@@ -131,8 +134,10 @@ void msm_disp_snapshot_destroy(struct drm_device *drm_dev)
 	priv = drm_dev->dev_private;
 	kms = priv->kms;
 
-	if (kms->dump_worker)
-		kthread_destroy_worker(kms->dump_worker);
+	if (!kms->dump_worker)
+		return;
 
+	kthread_destroy_worker(kms->dump_worker);
+	kms->dump_worker = NULL;
 	mutex_destroy(&kms->dump_mutex);
 }

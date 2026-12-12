@@ -13,7 +13,6 @@
 #include "msm_mmu.h"
 #include "a5xx_gpu.h"
 
-extern bool hang_debug;
 static void a5xx_dump(struct msm_gpu *gpu);
 
 #define GPU_PAS_ID 13

@@ -2679,7 +2679,6 @@ static struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 	struct a6xx_gpu *a6xx_gpu;
 	struct adreno_gpu *adreno_gpu;
 	struct msm_gpu *gpu;
-	extern int enable_preemption;
 	u32 speedbin;
 	bool is_a7xx;
 	int ret, nr_rings = 1;

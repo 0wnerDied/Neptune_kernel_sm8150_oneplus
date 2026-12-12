@@ -6,6 +6,8 @@
  * Copyright (c) 2014,2017 The Linux Foundation. All rights reserved.
  */
 
+#include <linux/soc/qcom/kgsl.h>
+
 #include "adreno_gpu.h"
 
 bool hang_debug = false;
@@ -190,7 +192,7 @@ bool adreno_has_gpu(struct device_node *node)
 	uint32_t chip_id;
 	int ret;
 
-	if (skip_gpu)
+	if (skip_gpu || qcom_kgsl_handles_gpu(node))
 		return false;
 
 	ret = find_chipid(node, &chip_id);
@@ -271,6 +273,9 @@ static const struct component_ops a3xx_ops = {
 
 static int adreno_probe(struct platform_device *pdev)
 {
+	if (qcom_kgsl_handles_gpu(pdev->dev.of_node))
+		return -ENODEV;
+
 	if (of_device_is_compatible(pdev->dev.of_node, "amd,imageon") ||
 	    msm_gpu_no_components())
 		return msm_gpu_probe(pdev, &a3xx_ops);

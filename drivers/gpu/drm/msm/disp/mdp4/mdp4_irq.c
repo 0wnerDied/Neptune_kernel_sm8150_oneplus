@@ -22,7 +22,6 @@ static void mdp4_irq_error_handler(struct mdp_irq *irq, uint32_t irqstatus)
 {
 	struct mdp4_kms *mdp4_kms = container_of(irq, struct mdp4_kms, error_handler);
 	static DEFINE_RATELIMIT_STATE(rs, 5*HZ, 1);
-	extern bool dumpstate;
 
 	DRM_ERROR_RATELIMITED("errors: %08x\n", irqstatus);
 

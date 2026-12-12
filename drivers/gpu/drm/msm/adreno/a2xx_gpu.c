@@ -5,8 +5,6 @@
 #include "msm_gem.h"
 #include "msm_mmu.h"
 
-extern bool hang_debug;
-
 static void a2xx_dump(struct msm_gpu *gpu);
 static bool a2xx_idle(struct msm_gpu *gpu);
 

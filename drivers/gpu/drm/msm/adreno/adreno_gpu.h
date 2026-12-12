@@ -19,6 +19,8 @@
 #include "adreno_common.xml.h"
 #include "adreno_pm4.xml.h"
 
+extern bool disable_acd;
+extern bool hang_debug;
 extern bool snapshot_debugbus;
 
 enum {
