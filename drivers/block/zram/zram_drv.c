@@ -34,6 +34,7 @@
 #include <linux/part_stat.h>
 #include <linux/kernel_read_file.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/rcupdate.h>
 
 #include "zram_drv.h"
@@ -3095,7 +3096,7 @@ static int zram_add(void)
 	zram->disk->fops = &zram_devops;
 	zram->disk->private_data = zram;
 	if (IS_ENABLED(CONFIG_ZRAM_GUACAMOLE_VBSWAP) && device_id == 1 &&
-	    of_machine_is_compatible("oneplus,guacamole"))
+	    oneplus_sm8150_machine())
 		strscpy(zram->disk->disk_name, "vbswap0",
 			sizeof(zram->disk->disk_name));
 	else
@@ -3285,7 +3286,7 @@ static int __init zram_init(void)
 	}
 
 	if (IS_ENABLED(CONFIG_ZRAM_GUACAMOLE_VBSWAP) &&
-	    of_machine_is_compatible("oneplus,guacamole") &&
+	    oneplus_sm8150_machine() &&
 	    num_devices < 2)
 		num_devices = 2;
 

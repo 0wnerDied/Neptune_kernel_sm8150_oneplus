@@ -3,6 +3,7 @@
 
 #include <linux/err.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/string.h>
 #include <linux/bitfield.h>
 #include <linux/unaligned.h>
@@ -386,7 +387,7 @@ static umode_t ufs_legacy_ahit_is_visible(struct kobject *kobj,
 	struct device *dev = kobj_to_dev(kobj);
 	struct ufs_hba *hba = dev_get_drvdata(dev);
 
-	if (!of_machine_is_compatible("oneplus,guacamole") ||
+	if (!oneplus_sm8150_machine() ||
 	    !of_device_is_compatible(dev->of_node, "qcom,sm8150-ufshc") ||
 	    !ufshcd_is_auto_hibern8_supported(hba))
 		return 0;

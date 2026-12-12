@@ -19,6 +19,7 @@
 #include <linux/of_device.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/sysfb.h>
 
@@ -528,7 +529,7 @@ static const struct of_dev_auxdata * __init of_guacamole_auxdata(void)
 	unsigned int i, count = 0;
 	struct resource res;
 
-	if (!of_machine_is_compatible("oneplus,guacamole"))
+	if (!oneplus_sm8150_machine())
 		return NULL;
 
 	for (i = 0; i < ARRAY_SIZE(guacamole_legacy_devices); i++) {

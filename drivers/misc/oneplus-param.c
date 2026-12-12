@@ -17,6 +17,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/oneplus/param_rw.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -377,7 +378,7 @@ static int __init oneplus_param_init(void)
 	struct reserved_mem *rmem;
 	int ret;
 
-	if (of_machine_is_compatible("oneplus,guacamole")) {
+	if (oneplus_sm8150_machine()) {
 		reserved = of_find_node_by_path("/reserved-memory");
 		node = of_get_child_by_name(reserved, "param_mem");
 		of_node_put(reserved);

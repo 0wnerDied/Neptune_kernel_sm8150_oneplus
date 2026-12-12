@@ -13,6 +13,7 @@
 #include <linux/devfreq.h>
 #include <linux/nls.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/bitfield.h>
 #include <linux/blk-pm.h>
 #include <linux/blkdev.h>
@@ -9784,7 +9785,7 @@ static int ufshcd_qcom_query_ioctl(struct scsi_device *sdev, unsigned int cmd,
 
 	if (query.opcode == UPIU_QUERY_OPCODE_WRITE_ATTR) {
 		if (query.idn != QUERY_ATTR_IDN_BOOT_LU_EN ||
-		    !of_machine_is_compatible("oneplus,guacamole"))
+		    !oneplus_sm8150_machine())
 			return -EINVAL;
 		if (copy_from_user(&boot_lun, data->buffer, sizeof(boot_lun)))
 			return -EFAULT;
