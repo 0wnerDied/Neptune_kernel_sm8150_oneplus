@@ -156,7 +156,7 @@ properties:
 # Required child node:
 
 patternProperties:
-  "^usb@[0-9a-f]+$":
+  "^(usb@[0-9a-f]+|dwc3@a600000)$":
     $ref: snps,dwc3.yaml#
     unevaluatedProperties: false
 
@@ -175,6 +175,16 @@ required:
   - interrupt-names
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: qcom,sm8150-dwc3
+    then:
+      properties:
+        dwc3@a600000: false
+
   - if:
       properties:
         compatible:
