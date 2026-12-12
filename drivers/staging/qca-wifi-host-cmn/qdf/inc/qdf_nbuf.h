@@ -404,7 +404,7 @@ struct mon_rx_user_status {
 struct qdf_radiotap_vendor_ns {
 	uint8_t oui[3];
 	uint8_t selector;
-	uint16_t skip_length;
+	__le16 skip_length;
 } __attribute__((__packed__));
 
 /**
@@ -419,10 +419,10 @@ struct qdf_radiotap_vendor_ns {
 struct qdf_radiotap_vendor_ns_ath {
 	struct qdf_radiotap_vendor_ns hdr;
 	/* QTI specific data follows */
-	uint32_t lsig;
-	uint32_t device_id;
-	uint32_t lsig_b;
-	uint32_t ppdu_start_timestamp;
+	__le32 lsig;
+	__le32 device_id;
+	__le32 lsig_b;
+	__le32 ppdu_start_timestamp;
 } __attribute__((__packed__));
 
 /* Masks for HE SIG known fields in mon_rx_status structure */
