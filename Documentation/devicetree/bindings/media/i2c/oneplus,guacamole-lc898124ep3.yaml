@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/media/i2c/oneplus,guacamole-lc898124ep3.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: OnePlus 7 Pro onsemi LC898124EP3 camera OIS controller
+title: OnePlus 7 series onsemi LC898124EP3 camera OIS controller
 
 maintainers:
   - 0wnerDied <l7z@0b1t.tech>
@@ -14,12 +14,14 @@ description:
   with an LSM6DSM gyroscope. The telephoto module's controller receives
   gyroscope data from the master. The shared module EEPROM identifies
   the actuators and selects the corresponding controller firmware.
+  The OnePlus 7 uses a standalone SO2821 on its main module.
 
 properties:
   compatible:
     enum:
       - oneplus,guacamole-lc898124ep3
       - oneplus,guacamole-lc898124ep3-telephoto
+      - oneplus,guacamoleb-lc898124ep3
 
   reg:
     maxItems: 1

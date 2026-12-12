@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/media/i2c/oneplus,guacamole-vcm.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: OnePlus 7 Pro camera lens voice coil actuator
+title: OnePlus 7 series camera lens voice coil actuator
 
 maintainers:
   - 0wnerDied <l7z@0b1t.tech>
@@ -19,13 +19,14 @@ properties:
   compatible:
     enum:
       - oneplus,guacamole-imx586-vcm
+      - oneplus,guacamoleb-imx586-vcm
       - oneplus,guacamole-s5k3m5-vcm
       - oneplus,guacamole-imx481-vcm
 
   reg:
     minItems: 1
     items:
-      - description: Ofilm module actuator or shared module address
+      - description: Primary actuator address
       - description: Semco main module actuator address
 
   vddio-supply:
@@ -46,6 +47,15 @@ required:
   - enable-gpios
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          const: oneplus,guacamoleb-imx586-vcm
+    then:
+      properties:
+        reg:
+          const: 0x72
+
   - if:
       properties:
         compatible:

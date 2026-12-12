@@ -31,6 +31,7 @@ allOf:
     else:
       properties:
         vana-enable-gpios: false
+        vdig-enable-gpios: false
         nvmem: false
         nvmem-names: false
 
@@ -53,7 +54,11 @@ properties:
     description: Analog power supply or source upstream of an external gate
 
   vdig-supply:
-    description: Digital core power supply (1.05 V)
+    description: Digital core power supply or input to the external digital gate
+
+  vdig-enable-gpios:
+    description: Active-high enable for the OnePlus 7 external digital rail
+    maxItems: 1
 
   vif-supply:
     description: I/O interface power supply (1.8 V)

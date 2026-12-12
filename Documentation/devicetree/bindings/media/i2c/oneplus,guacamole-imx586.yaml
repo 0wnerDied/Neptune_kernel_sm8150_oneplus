@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/media/i2c/oneplus,guacamole-imx586.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: OnePlus 7 Pro Sony IMX586 image sensor module
+title: OnePlus 7 series Sony IMX586 image sensor module
 
 maintainers:
   - 0wnerDied <l7z@0b1t.tech>
@@ -18,6 +18,26 @@ allOf:
   - $ref: /schemas/media/video-interface-devices.yaml#
   - if:
       properties:
+        compatible:
+          const: oneplus,guacamoleb-imx586
+    then:
+      required:
+        - vdig-enable-gpios
+      properties:
+        reg:
+          items:
+            - const: 0x1a
+            - const: 0x54
+    else:
+      properties:
+        vdig-enable-gpios: false
+        reg:
+          minItems: 1
+          items:
+            - const: 0x1a
+            - const: 0x51
+  - if:
+      properties:
         reg:
           minItems: 2
     then:
@@ -26,13 +46,15 @@ allOf:
 
 properties:
   compatible:
-    const: oneplus,guacamole-imx586
+    enum:
+      - oneplus,guacamole-imx586
+      - oneplus,guacamoleb-imx586
 
   reg:
     minItems: 1
     items:
       - description: Image sensor at address 0x1a
-      - description: Module EEPROM at address 0x51
+      - description: Module EEPROM
 
   reg-names:
     items:
@@ -51,7 +73,11 @@ properties:
     description: Analogue source providing the 3.3 V board-level supply
 
   vdig-supply:
-    description: 1.104 V digital power supply
+    description: Digital power supply or input to the external digital gate
+
+  vdig-enable-gpios:
+    description: Active-high enable for the OnePlus 7 external digital rail
+    maxItems: 1
 
   vif-supply:
     description: 1.8 V digital interface supply
