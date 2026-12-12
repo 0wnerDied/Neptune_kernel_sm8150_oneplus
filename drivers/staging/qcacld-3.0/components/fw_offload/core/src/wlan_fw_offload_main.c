@@ -19,6 +19,7 @@
  * DOC: define internal APIs related to the fwol component
  */
 
+#include <linux/unaligned.h>
 #include "wlan_fw_offload_main.h"
 #include "cds_api.h"
 #include "wma.h"
@@ -261,7 +262,7 @@ static void fwol_parse_probe_req_ouis(struct wlan_objmgr_psoc *psoc,
 		if (ret)
 			goto next_token;
 
-		voui[oui_indx++] = cpu_to_be32(hex_value);
+		put_unaligned_be32(hex_value, &voui[oui_indx++]);
 		if (oui_indx >= MAX_PROBE_REQ_OUIS)
 			break;
 next_token:
