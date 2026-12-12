@@ -207,7 +207,7 @@ static void wlan_hdd_sae_callback(struct hdd_adapter *adapter,
 				  struct csr_roam_info *roam_info)
 {
 	struct hdd_context *hdd_ctx = adapter->hdd_ctx;
-	int flags;
+	gfp_t flags;
 	struct sir_sae_info *sae_info = roam_info->sae_info;
 	struct cfg80211_external_auth_params params = {0};
 

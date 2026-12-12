@@ -1061,9 +1061,9 @@ void cds_shutdown_notifier_call(void)
  * Based on the scheduled context, return GFP flags
  * Return: gfp flags
  */
-int cds_get_gfp_flags(void)
+gfp_t cds_get_gfp_flags(void)
 {
-	int flags = GFP_KERNEL;
+	gfp_t flags = GFP_KERNEL;
 
 	if (in_interrupt() || in_atomic() || irqs_disabled())
 		flags = GFP_ATOMIC;

@@ -5574,7 +5574,7 @@ void hdd_chip_pwr_save_fail_detected_cb(hdd_handle_t hdd_handle,
 {
 	struct hdd_context *hdd_ctx = hdd_handle_to_context(hdd_handle);
 	struct sk_buff *skb;
-	int flags = cds_get_gfp_flags();
+	gfp_t flags = cds_get_gfp_flags();
 
 	hdd_enter();
 

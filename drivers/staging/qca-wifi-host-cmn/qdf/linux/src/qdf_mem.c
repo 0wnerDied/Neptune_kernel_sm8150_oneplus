@@ -1072,7 +1072,7 @@ static inline bool qdf_mem_prealloc_put(void *ptr)
 }
 #endif /* CONFIG_WCNSS_MEM_PRE_ALLOC */
 
-static int qdf_mem_malloc_flags(void)
+static gfp_t qdf_mem_malloc_flags(void)
 {
 	if (in_interrupt() || irqs_disabled() || in_atomic())
 		return GFP_ATOMIC;
@@ -1190,7 +1190,7 @@ static void qdf_mem_debug_exit(void)
 }
 
 void *qdf_mem_malloc_debug(size_t size, const char *func, uint32_t line,
-			   void *caller, uint32_t flag)
+			   void *caller, gfp_t flag)
 {
 	QDF_STATUS status;
 	enum qdf_debug_domain current_domain = qdf_debug_domain_get();

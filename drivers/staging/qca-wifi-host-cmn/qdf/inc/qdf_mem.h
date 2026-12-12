@@ -118,7 +118,7 @@ bool qdf_mem_debug_config_get(void);
  * Return: A valid memory location on success, or NULL on failure
  */
 void *qdf_mem_malloc_debug(size_t size, const char *func, uint32_t line,
-			   void *caller, uint32_t flag);
+			   void *caller, gfp_t flag);
 
 #define qdf_mem_malloc(size) \
 	qdf_mem_malloc_debug(size, __func__, __LINE__, QDF_RET_IP, 0)

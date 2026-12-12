@@ -28,7 +28,7 @@
 #define QDF_IDR_START     0x100
 #define QDF_IDR_END       0
 
-static int qdf_idr_gpf_flag(void)
+static gfp_t qdf_idr_gfp_flags(void)
 {
 	if (in_interrupt() || irqs_disabled() || in_atomic())
 		return GFP_ATOMIC;
@@ -59,7 +59,7 @@ __qdf_idr_alloc(qdf_idr *idp, void *ptr, int32_t start, int32_t end)
 static inline int32_t
 __qdf_idr_alloc(qdf_idr *idp, void *ptr, int32_t start, int32_t end)
 {
-	return idr_alloc(&idp->idr, ptr, start, end, qdf_idr_gpf_flag());
+	return idr_alloc(&idp->idr, ptr, start, end, qdf_idr_gfp_flags());
 }
 #endif
 

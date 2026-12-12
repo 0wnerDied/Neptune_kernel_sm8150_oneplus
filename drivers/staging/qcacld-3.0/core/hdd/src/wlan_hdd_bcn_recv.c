@@ -127,7 +127,7 @@ static QDF_STATUS hdd_send_bcn_recv_info(hdd_handle_t hdd_handle,
 	struct sk_buff *vendor_event;
 	struct hdd_context *hdd_ctx = hdd_handle_to_context(hdd_handle);
 	uint32_t data_len;
-	int flags = cds_get_gfp_flags();
+	gfp_t flags = cds_get_gfp_flags();
 	struct hdd_adapter *adapter;
 
 	if (wlan_hdd_validate_context(hdd_ctx))
@@ -430,7 +430,7 @@ void hdd_beacon_recv_pause_indication(hdd_handle_t hdd_handle,
 	struct hdd_adapter *adapter;
 	struct sk_buff *vendor_event;
 	uint32_t data_len;
-	int flags;
+	gfp_t flags;
 	uint32_t abort_reason;
 	bool do_not_resume;
 

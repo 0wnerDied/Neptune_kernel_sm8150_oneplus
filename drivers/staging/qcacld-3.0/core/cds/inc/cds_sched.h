@@ -591,7 +591,7 @@ p_cds_sched_context get_cds_sched_ctxt(void);
 void qdf_timer_module_init(void);
 void qdf_timer_module_deinit(void);
 void cds_ssr_protect_init(void);
-int cds_get_gfp_flags(void);
+gfp_t cds_get_gfp_flags(void);
 
 /**
  * cds_shutdown_notifier_register() - Register for shutdown notification

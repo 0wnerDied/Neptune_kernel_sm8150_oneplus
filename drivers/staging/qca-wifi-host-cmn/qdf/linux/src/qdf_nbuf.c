@@ -518,7 +518,7 @@ struct sk_buff *__qdf_nbuf_alloc(qdf_device_t osdev, size_t size, int reserve,
 {
 	struct sk_buff *skb;
 	unsigned long offset;
-	int flags = GFP_KERNEL;
+	gfp_t flags = GFP_KERNEL;
 
 	if (align)
 		size += (align - 1);
@@ -2220,7 +2220,7 @@ static inline void update_max_free(void)
  */
 static QDF_NBUF_TRACK *qdf_nbuf_track_alloc(void)
 {
-	int flags = GFP_KERNEL;
+	gfp_t flags = GFP_KERNEL;
 	unsigned long irq_flag;
 	QDF_NBUF_TRACK *new_node = NULL;
 

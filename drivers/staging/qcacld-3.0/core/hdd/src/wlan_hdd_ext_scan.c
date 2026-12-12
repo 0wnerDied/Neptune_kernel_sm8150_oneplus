@@ -471,7 +471,7 @@ wlan_hdd_cfg80211_extscan_hotlist_match_ind(struct hdd_context *hdd_ctx,
 {
 	struct sk_buff *skb = NULL;
 	uint32_t i, index;
-	int flags = cds_get_gfp_flags();
+	gfp_t flags = cds_get_gfp_flags();
 
 	hdd_enter();
 
@@ -608,7 +608,7 @@ wlan_hdd_cfg80211_extscan_signif_wifi_change_results_ind(
 	tSirWifiSignificantChange *ap_info;
 	int32_t *rssi;
 	uint32_t i, j;
-	int flags = cds_get_gfp_flags();
+	gfp_t flags = cds_get_gfp_flags();
 
 	hdd_enter();
 
@@ -733,7 +733,7 @@ wlan_hdd_cfg80211_extscan_full_scan_result_event(struct hdd_context *hdd_ctx,
 	struct sk_buff *skb;
 	struct hdd_ext_scan_context *context;
 
-	int flags = cds_get_gfp_flags();
+	gfp_t flags = cds_get_gfp_flags();
 
 	/* ENTER() intentionally not used in a frequently invoked API */
 
@@ -871,7 +871,7 @@ wlan_hdd_cfg80211_extscan_scan_res_available_event(
 			tpSirExtScanResultsAvailableIndParams data)
 {
 	struct sk_buff *skb;
-	int flags = cds_get_gfp_flags();
+	gfp_t flags = cds_get_gfp_flags();
 
 	hdd_enter();
 
@@ -930,7 +930,7 @@ wlan_hdd_cfg80211_extscan_scan_progress_event(struct hdd_context *hdd_ctx,
 					      data)
 {
 	struct sk_buff *skb;
-	int flags = cds_get_gfp_flags();
+	gfp_t flags = cds_get_gfp_flags();
 	struct hdd_ext_scan_context *context;
 
 	/* ENTER() intentionally not used in a frequently invoked API */
@@ -1007,7 +1007,7 @@ wlan_hdd_cfg80211_extscan_epno_match_found(struct hdd_context *hdd_ctx,
 {
 	struct sk_buff *skb;
 	uint32_t len, i;
-	int flags = cds_get_gfp_flags();
+	gfp_t flags = cds_get_gfp_flags();
 
 	hdd_enter();
 
@@ -1122,7 +1122,7 @@ wlan_hdd_cfg80211_passpoint_match_found(void *ctx,
 	struct sk_buff *skb     = NULL;
 	uint32_t len, i, num_matches = 1, more_data = 0;
 	struct nlattr *nla_aps, *nla_bss;
-	int flags = cds_get_gfp_flags();
+	gfp_t flags = cds_get_gfp_flags();
 
 	hdd_enter();
 
