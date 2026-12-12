@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* CamX access to the OnePlus 7 Pro sensors. */
+/* CamX access to the OnePlus 7 and 7 Pro sensors. */
 
 #include <linux/compat.h>
 #include <linux/i2c.h>
@@ -11,6 +11,7 @@
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 
+#include <media/i2c/gc5035.h>
 #include <media/i2c/imx471.h>
 #include <media/i2c/imx481.h>
 #include <media/i2c/imx586.h>
@@ -40,6 +41,7 @@ struct camx_vendor_match {
 };
 
 struct camx_sensor_type {
+	enum camx_sensor_slot slot;
 	const char *compatible;
 	int (*acquire)(struct v4l2_subdev *sd);
 	void (*release)(struct v4l2_subdev *sd);
@@ -195,9 +197,29 @@ static int camx_main_vendor(struct v4l2_subdev *sd,
 }
 #endif
 
-static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
+static const struct camx_sensor_type camx_sensor_types[] = {
+#if IS_BUILTIN(CONFIG_VIDEO_GC5035)
+	{
+		.slot = CAMX_DEPTH_SLOT,
+		.compatible = "galaxycore,gc5035",
+		.acquire = gc5035_camx_acquire,
+		.release = gc5035_camx_release,
+		.identify = gc5035_camx_identify,
+		.configure_sequence = gc5035_camx_configure,
+		.mode_ready = gc5035_camx_mode_ready,
+		.apply = gc5035_camx_apply,
+		.set_stream = gc5035_camx_set_stream,
+		.yaw = 180,
+		.max_writes = GC5035_MAX_WRITES,
+		.byte_addr = true,
+		.phy = 0,
+		.data_type = 1,
+		.eeprom_addr = 0x50,
+	},
+#endif
 #if IS_BUILTIN(CONFIG_VIDEO_IMX586)
-	[CAMX_MAIN_SLOT] = {
+	{
+		.slot = CAMX_MAIN_SLOT,
 		.compatible = "oneplus,guacamole-imx586",
 		.acquire = imx586_camx_acquire,
 		.release = imx586_camx_release,
@@ -220,7 +242,8 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 	},
 #endif
 #if IS_BUILTIN(CONFIG_VIDEO_S5K3M5)
-	[CAMX_TELEPHOTO_SLOT] = {
+	{
+		.slot = CAMX_TELEPHOTO_SLOT,
 		.compatible = "oneplus,guacamole-s5k3m5",
 		.acquire = s5k3m5_camx_acquire,
 		.release = s5k3m5_camx_release,
@@ -242,7 +265,8 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 	},
 #endif
 #if IS_BUILTIN(CONFIG_VIDEO_IMX471)
-	[CAMX_FRONT_SLOT] = {
+	{
+		.slot = CAMX_FRONT_SLOT,
 		.compatible = "oneplus,guacamole-imx471",
 		.acquire = imx471_camx_acquire,
 		.release = imx471_camx_release,
@@ -257,7 +281,8 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 	},
 #endif
 #if IS_BUILTIN(CONFIG_VIDEO_IMX481)
-	[CAMX_ULTRAWIDE_SLOT] = {
+	{
+		.slot = CAMX_ULTRAWIDE_SLOT,
 		.compatible = "oneplus,guacamole-imx481",
 		.acquire = imx481_camx_acquire,
 		.release = imx481_camx_release,
@@ -822,8 +847,9 @@ static void camx_sensor_free(struct video_device *video)
 }
 
 static int camx_sensor_register(struct camss_camx *camx, struct v4l2_subdev *sd,
-				enum camx_sensor_slot slot)
+				const struct camx_sensor_type *type)
 {
+	enum camx_sensor_slot slot = type->slot;
 	struct camss_camx_sensor *sensor;
 	struct video_device *video;
 	int ret;
@@ -844,8 +870,8 @@ static int camx_sensor_register(struct camss_camx *camx, struct v4l2_subdev *sd,
 	sensor->sd = sd;
 	sensor->video = video;
 	sensor->slot = slot;
-	sensor->type = &camx_sensor_types[slot];
-	sensor->eeprom_addr = sensor->type->eeprom_addr;
+	sensor->type = type;
+	sensor->eeprom_addr = type->eeprom_addr;
 	if (slot == CAMX_MAIN_SLOT &&
 	    of_device_is_compatible(dev_of_node(sd->dev), IMX586_GUACAMOLEB_COMPATIBLE))
 		sensor->eeprom_addr = IMX586_GUACAMOLEB_EEPROM_ADDR;
@@ -871,23 +897,23 @@ static int camx_sensor_register(struct camss_camx *camx, struct v4l2_subdev *sd,
 void camss_camx_bind_sensor(struct camss *camss, struct v4l2_subdev *sd, u8 phy)
 {
 	struct device_node *node;
-	unsigned int slot;
+	unsigned int i;
 	int ret;
 
 	if (!camss->camx || !sd->dev)
 		return;
 	node = dev_of_node(sd->dev);
-	for (slot = 0; slot < ARRAY_SIZE(camx_sensor_types); slot++) {
-		const struct camx_sensor_type *type = &camx_sensor_types[slot];
+	for (i = 0; i < ARRAY_SIZE(camx_sensor_types); i++) {
+		const struct camx_sensor_type *type = &camx_sensor_types[i];
 
-		if (!type->compatible || phy != type->phy)
+		if (phy != type->phy)
 			continue;
 		if (!of_device_is_compatible(node, type->compatible) &&
-		    !(slot == CAMX_MAIN_SLOT &&
+		    !(type->slot == CAMX_MAIN_SLOT &&
 		      of_device_is_compatible(node, IMX586_GUACAMOLEB_COMPATIBLE)))
 			continue;
 
-		ret = camx_sensor_register(camss->camx, sd, slot);
+		ret = camx_sensor_register(camss->camx, sd, type);
 		if (ret)
 			dev_warn(sd->dev, "CamX sensor unavailable: %pe\n", ERR_PTR(ret));
 		return;

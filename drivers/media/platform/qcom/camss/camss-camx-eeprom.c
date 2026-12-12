@@ -149,8 +149,16 @@ static const struct camx_eeprom_layout camx_guacamoleb_main = {
 	.num_ranges = 2,
 };
 
+static const struct camx_eeprom_layout camx_guacamoleb_depth = {
+	.power = camx_wide_power,
+	.power_length = sizeof(camx_wide_power),
+	.ranges = { { 0, 0x140a } },
+	.num_ranges = 1,
+};
+
 static const u32 camx_eeprom_slots[] = {
 	[CAMX_MAIN_SLOT] = 7,
+	[CAMX_DEPTH_SLOT] = 8,
 	[CAMX_FRONT_SLOT] = 9,
 	[CAMX_ULTRAWIDE_SLOT] = 10,
 };
@@ -240,7 +248,7 @@ put_nvmem:
 static int camx_eeprom_read_calibration(struct camss_camx_eeprom *eeprom,
 				       enum camx_sensor_slot sensor, void *data, size_t len)
 {
-	if (IS_BUILTIN(CONFIG_VIDEO_IMX586)) {
+	if (IS_BUILTIN(CONFIG_VIDEO_IMX586) && eeprom->sensor == CAMX_MAIN_SLOT) {
 		if (sensor == CAMX_MAIN_SLOT)
 			return imx586_camx_read_otp(eeprom->sd, 0, data, len);
 		if (sensor == CAMX_TELEPHOTO_SLOT)
@@ -248,7 +256,7 @@ static int camx_eeprom_read_calibration(struct camss_camx_eeprom *eeprom,
 	}
 
 	return camss_camx_eeprom_read_nvmem(eeprom->sd->dev, 0, data, len,
-					   sensor == CAMX_ULTRAWIDE_SLOT ? 1000 : 0);
+					   sensor == CAMX_FRONT_SLOT ? 0 : USEC_PER_MSEC);
 }
 
 static int camx_eeprom_read_cmd(struct cam_crm_memory *mem,
@@ -291,6 +299,8 @@ static int camx_eeprom_validate(struct camss_camx_eeprom *eeprom,
 	*sensor = eeprom->sensor;
 	if (*sensor == CAMX_MAIN_SLOT && eeprom->addr == IMX586_GUACAMOLEB_EEPROM_ADDR) {
 		layout = &camx_guacamoleb_main;
+	} else if (*sensor == CAMX_DEPTH_SLOT) {
+		layout = &camx_guacamoleb_depth;
 	} else {
 		if (*sensor == CAMX_MAIN_SLOT && cmd[1].length < sizeof(map))
 			*sensor = CAMX_TELEPHOTO_SLOT;
@@ -446,7 +456,9 @@ void camss_camx_eeproms_release(struct camss_camx *camx)
 u32 camss_camx_eeprom_slot(struct camss_camx *camx, enum camx_sensor_slot slot)
 {
 	lockdep_assert_held(&camx->lock);
-	if (slot == CAMX_TELEPHOTO_SLOT)
+	if (slot == CAMX_TELEPHOTO_SLOT && !camx->eeproms[slot] &&
+	    camx->eeproms[CAMX_MAIN_SLOT] &&
+	    camx->eeproms[CAMX_MAIN_SLOT]->addr == IMX586_PRO_EEPROM_ADDR)
 		slot = CAMX_MAIN_SLOT;
 
 	return camx->eeproms[slot] ? camx_eeprom_slots[slot] : U32_MAX;
@@ -590,8 +602,6 @@ int camss_camx_eeprom_register(struct camss_camx *camx, struct v4l2_subdev *sd,
 	int ret;
 
 	lockdep_assert_held(&camx->lock);
-	if (slot == CAMX_TELEPHOTO_SLOT)
-		return 0;
 	if (slot == CAMX_MAIN_SLOT) {
 		if (of_property_match_string(node, "reg-names", "eeprom") < 0)
 			return 0;
