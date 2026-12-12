@@ -1193,6 +1193,16 @@ config CHARGER_QCOM_SMB2
 	  PMI8998 and PM660. On PM8150B and PM7250B, expose the SMB5 USB
 	  input status and measurements.
 
+config CHARGER_QCOM_SMB5_KUNIT_TEST
+	tristate "Test Qualcomm SMB5 charging" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Test SMB5 charge curve validation, interpolation and
+	  voltage hysteresis. Check USB connector temperature
+	  limits and PPS voltage selection. These KUnit tests run
+	  without the charger driver or Qualcomm hardware.
+
 config FUEL_GAUGE_MM8013
 	tristate "Mitsumi MM8013 fuel gauge driver"
 	depends on I2C
