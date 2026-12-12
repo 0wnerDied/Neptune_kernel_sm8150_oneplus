@@ -7,9 +7,14 @@
  * RMI function descriptors and controller are available.
  */
 
+#include <drm/panel-samsung-oneplus.h>
 #include <linux/cleanup.h>
+#include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/input.h>
+#include <linux/input/goodix-gf9508.h>
+#include <linux/pm_wakeup.h>
+#include <linux/seq_file.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/proc_fs.h>
@@ -27,6 +32,20 @@
 
 struct rmi_s3706 {
 	struct rmi_transport_dev *xport;
+	struct gf9508 *fingerprint;
+	struct input_dev *input;
+	struct notifier_block panel;
+	u16 f01_control;
+	u16 f12_control;
+	u16 f12_data;
+	u16 f51_control;
+	u16 f51_data;
+	bool blanked;
+	bool gesture_mode;
+	bool hold_armed;
+	bool down;
+	bool restore;
+	char coordinate[128];
 	u16 f01_query;
 	u16 f01_status;
 	u16 f34_control;
@@ -218,6 +237,522 @@ static const struct proc_ops s3706_fw_ops = {
 	.proc_write = s3706_fw_write,
 };
 
+#define S3706_F12_CTRL20	0x06
+#define S3706_F12_DATA4		0x02
+#define S3706_F51_PAGE		0x0400
+#define S3706_F51_TAP_X		0x0420
+#define S3706_F51_TAP_Y		0x0421
+#define S3706_F51_TAP_TIME	0x0422
+#define S3706_F51_HOLD		0x0429
+#define S3706_F51_EDGE		0x0a
+#define S3706_HOLD_DOWN		0x0f
+#define S3706_HOLD_UP		0x1f
+
+/* OPlus gesture numbers also index the independent gesture bitmask. */
+enum s3706_gesture {
+	S3706_DOUBLE_TAP = 1,
+	S3706_V_UP,
+	S3706_V_DOWN,
+	S3706_V_LEFT,
+	S3706_V_RIGHT,
+	S3706_CIRCLE,
+	S3706_DOUBLE_SWIPE,
+	S3706_SWIPE_RIGHT,
+	S3706_SWIPE_LEFT,
+	S3706_SWIPE_DOWN,
+	S3706_SWIPE_UP,
+	S3706_M,
+	S3706_W,
+	S3706_SINGLE_TAP = 16,
+	S3706_S = 18,
+};
+
+static const unsigned short s3706_keycodes[] = {
+	[S3706_DOUBLE_TAP] = KEY_WAKEUP,
+	[S3706_V_UP] = 252,
+	[S3706_V_LEFT] = 254,
+	[S3706_V_RIGHT] = 253,
+	[S3706_CIRCLE] = 250,
+	[S3706_DOUBLE_SWIPE] = 251,
+	[S3706_M] = 247,
+	[S3706_W] = 246,
+	[S3706_SINGLE_TAP] = 255,
+	[S3706_S] = 248,
+};
+
+struct s3706_settings {
+	u32 gestures;
+	bool enabled;
+	bool pocket;
+	bool hold;
+	bool charging;
+	bool edge;
+};
+
+static struct s3706_settings s3706_settings = {
+	.enabled = true,
+	.gestures = GENMASK(18, 1),
+};
+
+static void s3706_report_hold(struct rmi_s3706 *ts, bool down)
+{
+	if (ts->down == down)
+		return;
+
+	ts->down = down;
+	gf9508_report_touch(ts->fingerprint, down);
+}
+
+static int s3706_update_bit(struct rmi_device *rmi_dev, u16 address, u8 bit, bool enable)
+{
+	u8 value;
+	int ret;
+
+	ret = rmi_read(rmi_dev, address, &value);
+	if (ret || !!(value & bit) == enable)
+		return ret;
+
+	return rmi_write(rmi_dev, address, enable ? value | bit : value & ~bit);
+}
+
+static int s3706_update_hold(struct rmi_s3706 *ts, bool enable)
+{
+	struct rmi_device *rmi_dev = ts->xport->rmi_dev;
+	int ret, i;
+	u8 value;
+
+	for (i = 0; i < 10; i++) {
+		ret = s3706_update_bit(rmi_dev, S3706_F51_HOLD, BIT(0), enable);
+		if (ret)
+			return ret;
+		if (enable)
+			usleep_range(10000, 11000);
+		ret = rmi_read(rmi_dev, S3706_F51_HOLD, &value);
+		if (ret)
+			return ret;
+		if (!!(value & BIT(0)) == enable) {
+			if (!enable)
+				s3706_report_hold(ts, false);
+			ts->hold_armed = enable;
+			return 0;
+		}
+	}
+	return -EIO;
+}
+
+static int s3706_set_gesture_mode(struct rmi_s3706 *ts, bool enable)
+{
+	struct rmi_device *rmi_dev = ts->xport->rmi_dev;
+	u16 addr = ts->f12_control + S3706_F12_CTRL20;
+	u8 mode[3];
+	int ret;
+
+	ret = rmi_read_block(rmi_dev, addr, mode, sizeof(mode));
+	if (ret)
+		return ret;
+	if (enable)
+		mode[2] |= BIT(1);
+	else
+		mode[2] &= ~BIT(1);
+
+	/* The OnePlus S3706B uses 30 ms doze and 10 ms active scanning. */
+	ret = rmi_write(rmi_dev, ts->f01_control + 2, enable ? 3 : 1);
+	if (ret)
+		return ret;
+	ret = rmi_write_block(rmi_dev, addr, mode, sizeof(mode));
+	if (ret)
+		return ret;
+
+	if (enable) {
+		ret = rmi_write(rmi_dev, S3706_F51_TAP_X, 0x1e);
+		if (ret)
+			return ret;
+		ret = rmi_write(rmi_dev, S3706_F51_TAP_Y, 0x1e);
+		if (ret)
+			return ret;
+		ret = rmi_write(rmi_dev, S3706_F51_TAP_TIME, 0x32);
+		if (ret)
+			return ret;
+	}
+	ts->gesture_mode = enable;
+	return 0;
+}
+
+static int s3706_sync(struct rmi_s3706 *ts, bool suspend)
+{
+	const struct s3706_settings *cfg = &s3706_settings;
+	struct rmi_device *rmi_dev = ts->xport->rmi_dev;
+	bool idle = ts->blanked || suspend;
+	bool wake = !suspend || device_may_wakeup(ts->xport->dev);
+	bool hold = cfg->hold && wake && !cfg->pocket;
+	bool gestures = idle && wake && !cfg->pocket &&
+			(hold || (cfg->enabled && cfg->gestures));
+	u8 ctrl;
+	int ret;
+
+	lockdep_assert_held(&s3706_lock);
+	ret = rmi_read(rmi_dev, ts->f01_control, &ctrl);
+	if (ret)
+		return ret;
+
+	/* Leave F01 awake while programming F12 and the custom page. */
+	ctrl &= ~(GENMASK(2, 0) | BIT(5));
+	ctrl |= BIT(7) | (cfg->charging ? BIT(5) : 0);
+	ret = rmi_write(rmi_dev, ts->f01_control, ctrl);
+	if (ret)
+		return ret;
+
+	if (ts->f51_data) {
+		if (ts->hold_armed != hold || ts->restore) {
+			ret = s3706_update_hold(ts, hold);
+			if (ret)
+				return ret;
+		}
+		if (ts->gesture_mode != gestures || ts->restore) {
+			ret = s3706_set_gesture_mode(ts, gestures);
+			if (ret)
+				return ret;
+		}
+		ret = s3706_update_bit(rmi_dev, ts->f51_control + S3706_F51_EDGE,
+				       BIT(0), cfg->edge);
+		if (ret)
+			return ret;
+	}
+
+	if (idle && !ts->gesture_mode)
+		ret = rmi_write(rmi_dev, ts->f01_control, ctrl | BIT(0));
+	if (!ret)
+		ts->restore = false;
+	return ret;
+}
+
+static int s3706_panel_notify(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct rmi_s3706 *ts = container_of(nb, struct rmi_s3706, panel);
+	int ret;
+
+	guard(mutex)(&s3706_lock);
+	if (ts != s3706_active)
+		return NOTIFY_DONE;
+	ts->blanked = event != MSM_DPU_PANEL_ON;
+	if (!ts->suspended) {
+		ret = s3706_sync(ts, false);
+		if (ret)
+			dev_warn_ratelimited(ts->xport->dev, "panel mode failed: %d\n", ret);
+	}
+	return NOTIFY_OK;
+}
+
+static void s3706_panel_unregister(void *data)
+{
+	struct rmi_s3706 *ts = data;
+
+	samsung_oneplus_panel_unregister_notifier(&ts->panel);
+}
+
+static unsigned int s3706_gesture_id(const u8 *event, u8 swipe)
+{
+	switch (event[0]) {
+	case 0x03:
+		return S3706_DOUBLE_TAP;
+	case 0x07:
+		switch (swipe) {
+		case 0x41:
+			return S3706_SWIPE_RIGHT;
+		case 0x42:
+			return S3706_SWIPE_LEFT;
+		case 0x44:
+			return S3706_SWIPE_DOWN;
+		case 0x48:
+			return S3706_SWIPE_UP;
+		case 0x80:
+			return S3706_DOUBLE_SWIPE;
+		}
+		break;
+	case 0x08:
+		return S3706_CIRCLE;
+	case 0x0a:
+		switch (event[2]) {
+		case 1:
+			return S3706_V_DOWN;
+		case 2:
+			return S3706_V_UP;
+		case 4:
+			return S3706_V_RIGHT;
+		case 8:
+			return S3706_V_LEFT;
+		}
+		break;
+	case 0x0b:
+		switch (get_unaligned_le16(event + 2)) {
+		case 'm':
+			return S3706_M;
+		case 's':
+			return S3706_S;
+		case 'w':
+			return S3706_W;
+		}
+		break;
+	case 0x10:
+		return S3706_SINGLE_TAP;
+	}
+
+	return 0;
+}
+
+static void s3706_emit_key(struct input_dev *input, unsigned int key)
+{
+	input_report_key(input, key, 1);
+	input_sync(input);
+	input_report_key(input, key, 0);
+	input_sync(input);
+}
+
+static void s3706_report_gesture(struct rmi_s3706 *ts, const u8 *event)
+{
+	struct rmi_device *rmi_dev = ts->xport->rmi_dev;
+	unsigned int id, i, clockwise;
+	u8 points[25];
+	u16 xy[12];
+
+	if (!s3706_settings.enabled || s3706_settings.pocket ||
+	    rmi_read_block(rmi_dev, ts->f51_data, points, sizeof(points)))
+		return;
+
+	id = s3706_gesture_id(event, points[24]);
+	if (!id || !s3706_keycodes[id] || !(s3706_settings.gestures & BIT(id)))
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(xy); i++)
+		xy[i] = get_unaligned_le16(points + 2 * i);
+	clockwise = (points[24] & BIT(4)) ? 1 : (points[24] & BIT(5)) ? 0 : 2;
+	scnprintf(ts->coordinate, sizeof(ts->coordinate),
+		  "%u,%u:%u,%u:%u,%u:%u,%u:%u,%u:%u,%u:%u,%u\n",
+		  id == S3706_S ? 14 : id == S3706_SINGLE_TAP ? 15 : id,
+		  xy[0], xy[1], xy[2], xy[3], xy[4], xy[5],
+		  xy[6], xy[7], xy[8], xy[9], xy[10], xy[11], clockwise);
+
+	pm_wakeup_event(ts->xport->dev, 500);
+	s3706_emit_key(ts->input, KEY_F4);
+	s3706_emit_key(ts->input, s3706_keycodes[id]);
+}
+
+bool rmi_s3706_attention(struct rmi_device *rmi_dev)
+{
+	struct rmi_s3706 *ts = rmi_dev->xport->s3706;
+	u8 event[5];
+
+	if (!ts)
+		return false;
+
+	guard(mutex)(&s3706_lock);
+	if (s3706_active != ts || !ts->f51_data)
+		return false;
+	if (!ts->gesture_mode && !ts->hold_armed)
+		return ts->blanked;
+
+	if (!rmi_read_block(rmi_dev, ts->f12_data + S3706_F12_DATA4, event, sizeof(event))) {
+		if (ts->hold_armed && (event[0] == S3706_HOLD_DOWN || event[0] == S3706_HOLD_UP))
+			s3706_report_hold(ts, event[0] == S3706_HOLD_DOWN);
+		else if (ts->gesture_mode)
+			s3706_report_gesture(ts, event);
+	}
+	return ts->gesture_mode || ts->blanked;
+}
+
+enum s3706_control {
+	S3706_CONTROL_MASTER,
+	S3706_CONTROL_MASK,
+	S3706_CONTROL_SWITCH,
+	S3706_CONTROL_HOLD,
+	S3706_CONTROL_EDGE,
+	S3706_CONTROL_CHARGING,
+	S3706_CONTROL_GESTURE,
+};
+
+struct s3706_node {
+	const char *name;
+	enum s3706_control control;
+	unsigned int gesture;
+};
+
+static const struct s3706_node s3706_nodes[] = {
+	{ "gesture_enable", S3706_CONTROL_MASTER },
+	{ "double_tap_enable_indep", S3706_CONTROL_GESTURE, S3706_DOUBLE_TAP },
+	{ "gesture_switch", S3706_CONTROL_SWITCH },
+	{ "touch_hold", S3706_CONTROL_HOLD },
+	{ "fp_enable", S3706_CONTROL_HOLD },
+	{ "charge_detect", S3706_CONTROL_CHARGING },
+	{ "tpedge_limit_enable", S3706_CONTROL_EDGE },
+	{ "oppo_tp_limit_enable", S3706_CONTROL_EDGE },
+	{ "double_tap_enable", S3706_CONTROL_GESTURE, S3706_DOUBLE_TAP },
+	{ "single_tap_enable", S3706_CONTROL_GESTURE, S3706_SINGLE_TAP },
+	{ "double_swipe_enable", S3706_CONTROL_GESTURE, S3706_DOUBLE_SWIPE },
+	{ "down_arrow_enable", S3706_CONTROL_GESTURE, S3706_V_UP },
+	{ "left_arrow_enable", S3706_CONTROL_GESTURE, S3706_V_RIGHT },
+	{ "right_arrow_enable", S3706_CONTROL_GESTURE, S3706_V_LEFT },
+	{ "letter_m_enable", S3706_CONTROL_GESTURE, S3706_M },
+	{ "letter_o_enable", S3706_CONTROL_GESTURE, S3706_CIRCLE },
+	{ "letter_s_enable", S3706_CONTROL_GESTURE, S3706_S },
+	{ "letter_w_enable", S3706_CONTROL_GESTURE, S3706_W },
+};
+
+static int s3706_coordinate_show(struct seq_file *m, void *data)
+{
+	guard(mutex)(&s3706_lock);
+	if (s3706_active)
+		seq_puts(m, s3706_active->coordinate);
+	return 0;
+}
+
+static ssize_t s3706_control_read(struct file *file, char __user *buf,
+				  size_t len, loff_t *pos)
+{
+	const struct s3706_node *node = pde_data(file_inode(file));
+	const struct s3706_settings *cfg = &s3706_settings;
+	unsigned int v;
+	char text[16];
+	int n;
+
+	scoped_guard(mutex, &s3706_lock) {
+		switch (node->control) {
+		case S3706_CONTROL_MASTER:
+			v = cfg->enabled;
+			break;
+		case S3706_CONTROL_MASK:
+			v = cfg->gestures;
+			break;
+		case S3706_CONTROL_SWITCH:
+			v = cfg->pocket;
+			break;
+		case S3706_CONTROL_HOLD:
+			v = cfg->hold;
+			break;
+		case S3706_CONTROL_EDGE:
+			v = cfg->edge;
+			break;
+		case S3706_CONTROL_CHARGING:
+			v = cfg->charging;
+			break;
+		case S3706_CONTROL_GESTURE:
+			v = !!(cfg->gestures & BIT(node->gesture));
+			break;
+		default:
+			return -EINVAL;
+		}
+	}
+
+	n = scnprintf(text, sizeof(text), node->control == S3706_CONTROL_MASK ? "%x\n" : "%u\n", v);
+	return simple_read_from_buffer(buf, len, pos, text, n);
+}
+
+static u32 s3706_legacy_mask(const u8 *value)
+{
+	static const u8 mapping[] = {
+		S3706_V_UP, S3706_DOUBLE_SWIPE, 0, S3706_V_LEFT,
+		S3706_V_RIGHT, 0, S3706_CIRCLE, S3706_DOUBLE_TAP,
+		S3706_S, S3706_M, S3706_W, S3706_SINGLE_TAP,
+	};
+	u32 raw = get_unaligned_le16(value);
+	u32 mask = 0;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(mapping); i++)
+		if (mapping[i] && (raw & BIT(i)))
+			mask |= BIT(mapping[i]);
+
+	return mask;
+}
+
+static ssize_t s3706_control_write(struct file *file, const char __user *buf,
+				   size_t len, loff_t *pos)
+{
+	const struct s3706_node *node = pde_data(file_inode(file));
+	struct s3706_settings *cfg = &s3706_settings;
+	struct s3706_settings previous;
+	char text[16] = {};
+	bool legacy;
+	u32 v;
+	int ret;
+
+	if (!len || len >= sizeof(text))
+		return -EINVAL;
+	if (copy_from_user(text, buf, len))
+		return -EFAULT;
+	legacy = node->control == S3706_CONTROL_MASTER && len == 2 &&
+		 !((text[0] == '0' || text[0] == '1') && text[1] == '\n') &&
+		 !(text[1] & 0x70) && (text[1] != '\n' || !isdigit(text[0]));
+	if (legacy)
+		v = s3706_legacy_mask(text);
+	else if (kstrtou32(text, 0, &v))
+		return -EINVAL;
+
+	guard(mutex)(&s3706_lock);
+	previous = *cfg;
+	switch (node->control) {
+	case S3706_CONTROL_MASTER:
+		if ((legacy && v) || v > 1)
+			cfg->gestures = v;
+		cfg->enabled = v || (legacy && (text[1] & BIT(7)));
+		break;
+	case S3706_CONTROL_MASK:
+		cfg->gestures = v;
+		cfg->enabled = !!v;
+		break;
+	case S3706_CONTROL_SWITCH:
+		cfg->pocket = v >= 2;
+		break;
+	case S3706_CONTROL_HOLD:
+		if (v > 1)
+			return -EOPNOTSUPP;
+		cfg->hold = !!v;
+		break;
+	case S3706_CONTROL_EDGE:
+		cfg->edge = !!v;
+		break;
+	case S3706_CONTROL_CHARGING:
+		cfg->charging = !!v;
+		break;
+	case S3706_CONTROL_GESTURE:
+		if (v) {
+			cfg->gestures |= BIT(node->gesture);
+			cfg->enabled = true;
+		} else {
+			cfg->gestures &= ~BIT(node->gesture);
+		}
+		break;
+	}
+
+	if (s3706_active && !s3706_active->suspended) {
+		if (!s3706_active->f51_data && node->control != S3706_CONTROL_CHARGING)
+			ret = -ENODEV;
+		else
+			ret = s3706_sync(s3706_active, false);
+		if (ret) {
+			*cfg = previous;
+			s3706_active->restore = true;
+			return ret;
+		}
+	}
+	return len;
+}
+
+static const struct proc_ops s3706_control_ops = {
+	.proc_read = s3706_control_read,
+	.proc_write = s3706_control_write,
+	.proc_lseek = default_llseek,
+};
+
+static void s3706_create_controls(void)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(s3706_nodes); i++)
+		proc_create_data(s3706_nodes[i].name, 0664, s3706_proc,
+				 &s3706_control_ops, (void *)&s3706_nodes[i]);
+	proc_create_single("coordinate", 0444, s3706_proc, s3706_coordinate_show);
+}
+
 void rmi_s3706_init(void)
 {
 	if (!IS_ENABLED(CONFIG_PROC_FS) || !of_machine_is_compatible("oneplus,guacamoleb"))
@@ -228,6 +763,7 @@ void rmi_s3706_init(void)
 		return;
 	proc_set_user(s3706_proc, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	proc_create("tp_fw_update", 0200, s3706_proc, &s3706_fw_ops);
+	s3706_create_controls();
 }
 
 void rmi_s3706_exit(void)
@@ -248,6 +784,11 @@ int rmi_s3706_prepare(struct rmi_transport_dev *xport)
 	if (!ts)
 		return -ENOMEM;
 
+	ts->fingerprint = devm_gf9508_get(dev);
+	if (IS_ERR(ts->fingerprint))
+		return dev_err_probe(dev, PTR_ERR(ts->fingerprint),
+				     "failed to get optical fingerprint sensor\n");
+
 	ts->xport = xport;
 	xport->s3706 = ts;
 	return devm_device_add_group(dev, &s3706_group);
@@ -256,24 +797,47 @@ int rmi_s3706_prepare(struct rmi_transport_dev *xport)
 static void s3706_unbind(void *data)
 {
 	guard(mutex)(&s3706_lock);
-	if (s3706_active == data)
+	if (s3706_active == data) {
+		s3706_report_hold(s3706_active, false);
 		s3706_active = NULL;
+	}
 }
 
 int rmi_s3706_bind(struct rmi_device *rmi_dev, struct input_dev *input)
 {
 	struct rmi_s3706 *ts = rmi_dev->xport->s3706;
 	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
-	int ret;
+	struct rmi_function *f12, *f51;
+	int ret, i;
 
 	if (!ts)
 		return 0;
+	f12 = rmi_find_function(rmi_dev, 0x12);
+	if (!f12 || !f12->dev.driver)
+		return dev_err_probe(&rmi_dev->dev, -ENODEV, "missing S3706B touch function\n");
 
+	f51 = rmi_find_function(rmi_dev, 0x51);
+	if (f51 && (f51->fd.data_base_addr & 0xff00) == S3706_F51_PAGE) {
+		ts->f51_data = f51->fd.data_base_addr;
+		ts->f51_control = f51->fd.control_base_addr;
+	}
+
+	ts->panel.notifier_call = s3706_panel_notify;
+	ret = samsung_oneplus_panel_register_notifier(&ts->panel);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(&rmi_dev->dev, s3706_panel_unregister, ts);
+	if (ret)
+		return ret;
 	ret = devm_add_action_or_reset(&rmi_dev->dev, s3706_unbind, ts);
 	if (ret)
 		return ret;
 
 	guard(mutex)(&s3706_lock);
+	ts->input = input;
+	ts->f01_control = data->f01_container->fd.control_base_addr;
+	ts->f12_control = f12->fd.control_base_addr;
+	ts->f12_data = f12->fd.data_base_addr;
 	ts->f01_query = data->f01_container->fd.query_base_addr;
 	ts->f01_status = data->f01_container->fd.data_base_addr;
 	if (data->f34_container)
@@ -281,6 +845,11 @@ int rmi_s3706_bind(struct rmi_device *rmi_dev, struct input_dev *input)
 	ts->suspended = false;
 	s3706_active = ts;
 	input->name = "touchpanel";
+	for (i = 0; i < ARRAY_SIZE(s3706_keycodes); i++)
+		if (s3706_keycodes[i])
+			input_set_capability(input, EV_KEY, s3706_keycodes[i]);
+	input_set_capability(input, EV_KEY, KEY_F4);
+
 	if (s3706_check_pending) {
 		s3706_check_pending = false;
 		ret = s3706_check_firmware(ts);
@@ -288,15 +857,39 @@ int rmi_s3706_bind(struct rmi_device *rmi_dev, struct input_dev *input)
 			dev_warn(ts->xport->dev, "firmware check failed: %d\n", ret);
 	}
 
+	ts->blanked = samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON;
 	return 0;
 }
 
-void rmi_s3706_set_suspended(struct rmi_device *rmi_dev, bool suspended)
+void rmi_s3706_restore(struct rmi_device *rmi_dev)
 {
 	struct rmi_s3706 *ts = rmi_dev->xport->s3706;
+	int ret;
 
 	if (!ts)
 		return;
 	guard(mutex)(&s3706_lock);
-	ts->suspended = suspended;
+	if (ts != s3706_active)
+		return;
+
+	/* F01 configuration restores defaults at probe and after reset. */
+	s3706_report_hold(ts, false);
+	ts->restore = true;
+	ret = s3706_sync(ts, ts->suspended);
+	if (ret)
+		dev_warn(ts->xport->dev, "restore mode failed: %d\n", ret);
+}
+
+int rmi_s3706_pm(struct rmi_device *rmi_dev, bool suspend)
+{
+	struct rmi_s3706 *ts = rmi_dev->xport->s3706;
+	int ret;
+
+	guard(mutex)(&s3706_lock);
+	if (!suspend)
+		ts->restore = true;
+	ret = s3706_sync(ts, suspend);
+	if (!ret || !suspend)
+		ts->suspended = suspend;
+	return ret;
 }

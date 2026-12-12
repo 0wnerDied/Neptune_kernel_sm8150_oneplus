@@ -107,7 +107,13 @@ void rmi_s3706_init(void);
 void rmi_s3706_exit(void);
 int rmi_s3706_prepare(struct rmi_transport_dev *xport);
 int rmi_s3706_bind(struct rmi_device *rmi_dev, struct input_dev *input);
-void rmi_s3706_set_suspended(struct rmi_device *rmi_dev, bool suspended);
+bool rmi_s3706_attention(struct rmi_device *rmi_dev);
+void rmi_s3706_restore(struct rmi_device *rmi_dev);
+int rmi_s3706_pm(struct rmi_device *rmi_dev, bool suspend);
+static inline bool rmi_s3706_present(struct rmi_device *rmi_dev)
+{
+	return rmi_dev->xport->s3706;
+}
 #else
 static inline void rmi_s3706_init(void) {}
 static inline void rmi_s3706_exit(void) {}
@@ -121,7 +127,22 @@ static inline int rmi_s3706_bind(struct rmi_device *rmi_dev, struct input_dev *i
 	return 0;
 }
 
-static inline void rmi_s3706_set_suspended(struct rmi_device *rmi_dev, bool suspended) {}
+static inline void rmi_s3706_restore(struct rmi_device *rmi_dev) {}
+
+static inline bool rmi_s3706_attention(struct rmi_device *rmi_dev)
+{
+	return false;
+}
+
+static inline bool rmi_s3706_present(struct rmi_device *rmi_dev)
+{
+	return false;
+}
+
+static inline int rmi_s3706_pm(struct rmi_device *rmi_dev, bool suspend)
+{
+	return 0;
+}
 #endif
 
 #ifdef CONFIG_RMI4_F03

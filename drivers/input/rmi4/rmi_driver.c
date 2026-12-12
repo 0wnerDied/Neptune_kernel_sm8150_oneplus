@@ -123,6 +123,7 @@ static int rmi_driver_process_config_requests(struct rmi_device *rmi_dev)
 			return retval;
 	}
 
+	rmi_s3706_restore(rmi_dev);
 	return 0;
 }
 
@@ -554,6 +555,10 @@ int rmi_scan_pdt(struct rmi_device *rmi_dev, void *ctx,
 	for (page = 0; page <= RMI4_MAX_PAGE; page++) {
 		retval = rmi_scan_pdt_page(rmi_dev, page, &empty_pages,
 					   ctx, callback);
+		/* S3706B places F51 on page four, after a gap in the PDT. */
+		if (rmi_s3706_present(rmi_dev) && page < 4 && empty_pages >= 2 &&
+		    retval == RMI_SCAN_DONE)
+			continue;
 		if (retval != RMI_SCAN_CONTINUE)
 			break;
 	}
@@ -999,7 +1004,6 @@ int rmi_driver_suspend(struct rmi_device *rmi_dev, bool enable_wake)
 	if (!dev_get_drvdata(&rmi_dev->dev))
 		return 0;
 
-	rmi_s3706_set_suspended(rmi_dev, true);
 	retval = rmi_suspend_functions(rmi_dev);
 	if (retval)
 		dev_warn(&rmi_dev->dev, "Failed to suspend functions: %d\n",
@@ -1021,7 +1025,6 @@ int rmi_driver_resume(struct rmi_device *rmi_dev, bool clear_wake)
 	rmi_enable_irq(rmi_dev, clear_wake);
 
 	retval = rmi_resume_functions(rmi_dev);
-	rmi_s3706_set_suspended(rmi_dev, false);
 	if (retval)
 		dev_warn(&rmi_dev->dev, "Failed to suspend functions: %d\n",
 			retval);

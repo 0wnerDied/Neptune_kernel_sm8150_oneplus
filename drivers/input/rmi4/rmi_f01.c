@@ -633,6 +633,9 @@ static int rmi_f01_suspend(struct rmi_function *fn)
 	struct f01_data *f01 = dev_get_drvdata(&fn->dev);
 	int error;
 
+	if (rmi_s3706_present(fn->rmi_dev))
+		return rmi_s3706_pm(fn->rmi_dev, true);
+
 	f01->old_nosleep =
 		f01->device_control.ctrl0 & RMI_F01_CTRL0_NOSLEEP_BIT;
 	f01->device_control.ctrl0 &= ~RMI_F01_CTRL0_NOSLEEP_BIT;
@@ -661,6 +664,9 @@ static int rmi_f01_resume(struct rmi_function *fn)
 {
 	struct f01_data *f01 = dev_get_drvdata(&fn->dev);
 	int error;
+
+	if (rmi_s3706_present(fn->rmi_dev))
+		return rmi_s3706_pm(fn->rmi_dev, false);
 
 	if (f01->old_nosleep)
 		f01->device_control.ctrl0 |= RMI_F01_CTRL0_NOSLEEP_BIT;

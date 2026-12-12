@@ -263,6 +263,9 @@ static irqreturn_t rmi_f12_attention(int irq, void *ctx)
 	u32 valid_bytes = sensor->pkt_size;
 	int retval;
 
+	if (rmi_s3706_attention(rmi_dev))
+		return IRQ_HANDLED;
+
 	if (drvdata->attn_data.data) {
 		valid_bytes = min_t(u32, sensor->attn_size, drvdata->attn_data.size);
 		memcpy(sensor->data_pkt, drvdata->attn_data.data, valid_bytes);

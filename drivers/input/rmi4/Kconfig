@@ -86,6 +86,7 @@ config RMI4_S3706
 	bool "OnePlus 7 Synaptics S3706B controller support"
 	depends on RMI4_F12 && RMI4_I2C
 	depends on INPUT_GOODIX_GF9508 && DRM_PANEL_SAMSUNG_ONEPLUS_DSC
+	depends on DRM_PANEL_SAMSUNG_ONEPLUS_DSC=y || RMI4_CORE=m
 	help
 	  Support OnePlus 7 touch controls and read-only verification of
 	  the S3706B controller firmware. The driver reports gesture
