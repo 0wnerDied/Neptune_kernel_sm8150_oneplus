@@ -567,27 +567,23 @@ static ssize_t project_info_camera(char *buf, const char *compatible,
 	return sysfs_emit(buf, "VER:\tN/A\nMANU:\tN/A\n");
 }
 
-static ssize_t comp_camera_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
-{
-	if (!strcmp(attr->attr.name, "f_camera"))
-		return project_info_camera(buf, "oneplus,guacamole-imx471", "imx471", "Sony");
-	if (!strcmp(attr->attr.name, "r_camera"))
-		return project_info_camera(buf, pinfo.guacamoleb ? "oneplus,guacamoleb-imx586" :
-					   "oneplus,guacamole-imx586", "imx586", "Sony");
-	if (!strcmp(attr->attr.name, "second_r_camera")) {
-		if (pinfo.guacamoleb)
-			return project_info_camera(buf, "galaxycore,gc5035", "gc5035", "GalaxyCore");
-		return project_info_camera(buf, "oneplus,guacamole-s5k3m5", "s5k3m5", "Samsung");
-	}
-	return project_info_camera(buf, "oneplus,guacamole-imx481", "imx481", "Sony");
-}
+#define PROJECT_INFO_CAMERA(_name, _compat, _model, _vendor)		\
+static ssize_t comp_##_name##_show(struct kobject *kobj,			\
+				   struct kobj_attribute *attr,		\
+				   char *buf)				\
+{									\
+	return project_info_camera(buf, _compat, _model, _vendor);	\
+}									\
+static struct kobj_attribute comp_attr_##_name =			\
+	__ATTR(_name, 0444, comp_##_name##_show, NULL)
 
-static struct kobj_attribute comp_attr_f_camera = __ATTR(f_camera, 0444, comp_camera_show, NULL);
-static struct kobj_attribute comp_attr_r_camera = __ATTR(r_camera, 0444, comp_camera_show, NULL);
-static struct kobj_attribute comp_attr_second_r_camera =
-	__ATTR(second_r_camera, 0444, comp_camera_show, NULL);
-static struct kobj_attribute comp_attr_third_r_camera =
-	__ATTR(third_r_camera, 0444, comp_camera_show, NULL);
+PROJECT_INFO_CAMERA(f_camera, "oneplus,guacamole-imx471", "imx471", "Sony");
+PROJECT_INFO_CAMERA(r_camera, pinfo.guacamoleb ? "oneplus,guacamoleb-imx586" :
+		    "oneplus,guacamole-imx586", "imx586", "Sony");
+PROJECT_INFO_CAMERA(second_r_camera, pinfo.guacamoleb ? "galaxycore,gc5035" :
+		    "oneplus,guacamole-s5k3m5", pinfo.guacamoleb ? "gc5035" : "s5k3m5",
+		    pinfo.guacamoleb ? "GalaxyCore" : "Samsung");
+PROJECT_INFO_CAMERA(third_r_camera, "oneplus,guacamole-imx481", "imx481", "Sony");
 
 static const char *project_info_touch_model(void)
 {
