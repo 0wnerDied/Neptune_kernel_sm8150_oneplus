@@ -15,7 +15,7 @@ properties:
   $nodename:
     anyOf:
       - pattern: "^usb(@.*)?"
-      - const: dwc3@a600000
+      - pattern: "^dwc3@a600000$"
 
   phys:
     description:
@@ -64,7 +64,7 @@ properties:
 if:
   properties:
     $nodename:
-      const: dwc3@a600000
+      pattern: "^dwc3@a600000$"
 then:
   properties:
     compatible:
