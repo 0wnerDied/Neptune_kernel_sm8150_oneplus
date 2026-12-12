@@ -97,7 +97,7 @@ SHORT_SHA="$(git -C "${ROOT_DIR}" rev-parse --short=8 HEAD)"
 KNAME="${KNAME:-NeptuneKernel}"
 ZIPNAME="${KNAME}-${VERSION_STR}-${SHORT_SHA}.zip"
 ZIP_OUT="${ZIP_OUT:-${DIST_DIR}/${ZIPNAME}}"
-DIST_ARTIFACTS=(Image Image.gz "${DTB_TARGET##*/}" dtbo.img)
+DIST_ARTIFACTS=(Image Image.gz "${DTB_TARGET##*/}" dtbo.img save-pstore.sh)
 
 mkdir -p "${OUT_DIR}" "${DIST_DIR}"
 
@@ -111,6 +111,7 @@ fi
 cp -f "${IMAGE_PATH}" "${DIST_DIR}/Image"
 cp -f "${IMAGE_GZ_PATH}" "${DIST_DIR}/Image.gz"
 cp -f "${DTB_PATH}" "${DIST_DIR}/${DTB_TARGET##*/}"
+cp -f "${ROOT_DIR}/scripts/save-pstore.sh" "${DIST_DIR}/"
 
 STAGE_DIR="$(mktemp -d "${OUT_DIR}/.ak3-stage.XXXXXX")"
 TMP_ZIP="${STAGE_DIR}.zip"

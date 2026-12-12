@@ -1,0 +1,31 @@
+#!/system/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Usage: sh save-pstore.sh [pstore directory [output directory]]
+
+set -eu
+umask 077
+src=${1:-/sys/fs/pstore}
+dest=${2:-/sdcard/Download}
+
+set -- "$src"/*-ramoops-*
+if [ ! -f "$1" ] || [ ! -r "$1" ]; then
+	echo "No readable ramoops records in $src" >&2
+	exit 1
+fi
+
+# The running kernel may only be the one used to recover the logs.
+release=
+for log in "$src"/console-ramoops-* "$src"/dmesg-ramoops-*; do
+	[ -f "$log" ] || continue
+	release=$(sed -n 's/^.*Linux version \([0-9][A-Za-z0-9._+-]\{0,63\}\) .*/\1/p' \
+		"$log" | head -n 1)
+	[ -z "$release" ] || break
+done
+
+mkdir -p "$dest"
+dir=$(mktemp -d "$dest/pstore-${release:-unknown}-XXXXXX")
+tag=${dir##*/}
+for log do
+	cp "$log" "$dir/$tag-${log##*/}"
+done
+echo "$dir"
