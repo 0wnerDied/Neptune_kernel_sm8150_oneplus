@@ -614,25 +614,38 @@ static int qcom_sdm845_smmu500_reset(struct arm_smmu_device *smmu)
 static int qcom_smmu_icc_init(struct arm_smmu_device *smmu)
 {
 	struct qcom_smmu *qsmmu = to_qcom_smmu(smmu);
+	struct icc_path *tcu;
 	int err;
 
 	qsmmu->icc_path = devm_of_icc_get(smmu->dev, NULL);
-	if (!IS_ERR(qsmmu->icc_path)) {
-		/* The apps SMMU stays active without runtime PM. */
-		if (smmu->impl != qsmmu->data->adreno_impl)
-			return icc_set_bw(qsmmu->icc_path, 0, MBps_to_icc(1));
-
-		return 0;
+	if (IS_ERR(qsmmu->icc_path)) {
+		err = PTR_ERR(qsmmu->icc_path);
+		if (err == -ENODEV) {
+			qsmmu->icc_path = NULL;
+			return 0;
+		}
+		return dev_err_probe(smmu->dev, err, "failed to get interconnect path\n");
 	}
 
-	err = PTR_ERR(qsmmu->icc_path);
-
-	if (err == -ENODEV) {
-		qsmmu->icc_path = NULL;
+	if (smmu->impl == qsmmu->data->adreno_impl)
 		return 0;
-	}
-	return dev_err_probe(smmu->dev, err,
-			     "failed to get interconnect path\n");
+
+	/* The apps SMMU stays active without runtime PM. */
+	err = icc_set_bw(qsmmu->icc_path, 0, MBps_to_icc(1));
+	if (err)
+		return err;
+
+	/* Older DTs only describe the register path. */
+	if (of_count_phandle_with_args(smmu->dev->of_node, "interconnects",
+				       "#interconnect-cells") <= 2)
+		return 0;
+
+	tcu = devm_of_icc_get_by_index(smmu->dev, 1);
+	if (IS_ERR(tcu))
+		return dev_err_probe(smmu->dev, PTR_ERR(tcu), "failed to get system TCU path\n");
+
+	/* Keep page table walks independent of the GPU's runtime PM vote. */
+	return icc_set_bw(tcu, 0, 1);
 }
 
 static int qcom_adreno_smmu_runtime_resume(struct arm_smmu_device *smmu)
