@@ -101,6 +101,17 @@ patternProperties:
         minItems: 1
         maxItems: 10
 
+      oneplus,sm8150-v1-iommus:
+        $ref: /schemas/types.yaml#/definitions/phandle-array
+        description:
+          Stream IDs for SM8150 revision 1 on the OnePlus 7 Pro. A single
+          board tree covers both revisions and iommus describes revision 2.
+        minItems: 1
+        maxItems: 4
+        items:
+          minItems: 3
+          maxItems: 3
+
       memory-region:
         maxItems: 1
         description: IOVA reservations delimiting the context bank's DMA window.
