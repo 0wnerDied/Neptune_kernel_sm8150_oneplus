@@ -1504,6 +1504,7 @@ static void __init do_pre_smp_initcalls(void)
 static int run_init_process(const char *init_filename)
 {
 	const char *const *p;
+	int ret;
 
 	argv_init[0] = init_filename;
 	pr_info("Run %s as init process\n", init_filename);
@@ -1513,7 +1514,11 @@ static int run_init_process(const char *init_filename)
 	pr_debug("  with environment:\n");
 	for (p = envp_init; *p; p++)
 		pr_debug("    %s\n", *p);
-	return kernel_execve(init_filename, argv_init, envp_init);
+
+	ret = kernel_execve(init_filename, argv_init, envp_init);
+	if (!ret)
+		qcom_early_wdt_complete_boot();
+	return ret;
 }
 
 static int try_to_run_init_process(const char *init_filename)

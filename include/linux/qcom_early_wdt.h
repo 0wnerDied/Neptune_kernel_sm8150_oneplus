@@ -12,6 +12,7 @@ void qcom_early_wdt_pet(void);
 bool qcom_early_wdt_begin_handoff(struct device_node *np);
 void qcom_early_wdt_abort_handoff(void);
 void qcom_early_wdt_finish_handoff(void);
+void qcom_early_wdt_complete_boot(void);
 void qcom_early_wdt_set_fastboot_cookie(void);
 void qcom_early_wdt_cancel_boot_rescue(void);
 bool qcom_early_wdt_expire_boot_rescue(void);
@@ -20,6 +21,7 @@ static inline void qcom_early_wdt_pet(void) {}
 static inline bool qcom_early_wdt_begin_handoff(struct device_node *np) { return false; }
 static inline void qcom_early_wdt_abort_handoff(void) {}
 static inline void qcom_early_wdt_finish_handoff(void) {}
+static inline void qcom_early_wdt_complete_boot(void) {}
 static inline void qcom_early_wdt_set_fastboot_cookie(void) {}
 static inline void qcom_early_wdt_cancel_boot_rescue(void) {}
 static inline bool qcom_early_wdt_expire_boot_rescue(void) { return false; }

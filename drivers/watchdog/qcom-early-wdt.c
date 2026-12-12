@@ -94,6 +94,7 @@ static void __iomem *early_pon_rd_base;
 static struct device_node *early_wdt_node;
 static int early_wdt_irq;
 static atomic_t early_wdt_active = ATOMIC_INIT(0);
+static atomic_t boot_pending = ATOMIC_INIT(0);
 
 enum boot_rescue_state {
 	BOOT_RESCUE_IDLE,
@@ -421,6 +422,14 @@ void qcom_early_wdt_finish_handoff(void)
 		iounmap(early_wdt_base);
 		early_wdt_base = NULL;
 	}
+	ramoops_boot_trace("EARLY_WDT handoff\n");
+	qcom_early_wdt_complete_boot();
+}
+
+void qcom_early_wdt_complete_boot(void)
+{
+	if (atomic_dec_if_positive(&boot_pending))
+		return;
 
 	if (early_pon_wr_base) {
 		int ret;
@@ -436,7 +445,6 @@ void qcom_early_wdt_finish_handoff(void)
 	if (early_imem_base)
 		writel(0, early_imem_base + IMEM_RESTART_REASON_OFF);
 	dsb(sy);
-	ramoops_boot_trace("EARLY_WDT handoff\n");
 }
 
 void qcom_early_wdt_cancel_boot_rescue(void)
@@ -483,7 +491,7 @@ static int qcom_early_wdt_panic_notify(struct notifier_block *nb,
 	qcom_early_pon_arm_fastboot();
 	qcom_early_wdt_set_fastboot_cookie();
 
-	if (atomic_read(&early_wdt_active) || atomic_read(&boot_rescue) == BOOT_RESCUE_EXPIRED)
+	if (atomic_read(&boot_pending) || atomic_read(&boot_rescue) == BOOT_RESCUE_EXPIRED)
 		qcom_early_wdt_show_init();
 	if (atomic_read(&boot_rescue) == BOOT_RESCUE_EXPIRED)
 		show_state_filter(TASK_UNINTERRUPTIBLE);
@@ -577,6 +585,8 @@ static int __init qcom_early_wdt_init(void)
 
 	early_wdt_node = of_node_get(np);
 	qcom_early_wdt_arm();
+	/* Both watchdog handoff and successful init exec must release rescue. */
+	atomic_set(&boot_pending, 2);
 	atomic_set(&early_wdt_active, 1);
 	if (boot_rescue_sec)
 		atomic_set(&boot_rescue, BOOT_RESCUE_ARMED);
