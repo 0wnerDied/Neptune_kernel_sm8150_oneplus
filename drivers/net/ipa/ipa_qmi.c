@@ -13,6 +13,7 @@
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/qrtr.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
@@ -1580,7 +1581,7 @@ static const struct qmi_ops ipa_client_ops = {
 int ipa_qmi_setup(struct ipa *ipa)
 {
 	struct ipa_qmi *ipa_qmi = &ipa->qmi;
-	bool ipacm = ipa->wdi2 && of_machine_is_compatible("oneplus,guacamole");
+	bool ipacm = ipa->wdi2 && oneplus_sm8150_machine();
 	const struct qmi_msg_handler *server_handlers;
 	size_t client_size, server_size;
 	int ret;

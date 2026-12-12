@@ -5,6 +5,7 @@
 #include <linux/jiffies.h>
 #include <linux/net.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/qmi.h>
 #include <linux/unaligned.h>
@@ -283,7 +284,7 @@ static int icnss_wlan_modem_node(struct device *dev, u32 *node)
 	struct sockaddr_qrtr peer;
 	int ret = -ENOTCONN;
 
-	if (!of_machine_is_compatible("oneplus,guacamole") ||
+	if (!oneplus_sm8150_machine() ||
 	    !of_device_is_compatible(dev->of_node, "qcom,sm8150-icnss"))
 		return -EOPNOTSUPP;
 	if (!priv || !test_bit(ICNSS_WLFW_CONNECTED, &priv->state) ||

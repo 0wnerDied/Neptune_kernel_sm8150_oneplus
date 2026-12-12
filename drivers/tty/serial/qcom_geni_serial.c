@@ -21,6 +21,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_fdt.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/panic_notifier.h>
 #include <linux/pm_opp.h>
 #include <linux/platform_device.h>
@@ -1372,7 +1373,7 @@ static bool qcom_geni_serial_has_clock_ioctls(struct qcom_geni_serial_port *port
 {
 	return IS_ENABLED(CONFIG_PM) && !port->dev_data->console &&
 	       port->uport.line == 0 && port->uport.mapbase == SM8150_BT_UART_BASE &&
-	       of_machine_is_compatible("oneplus,guacamole");
+	       oneplus_sm8150_machine();
 }
 
 static int qcom_geni_serial_arm_rx_wake(struct qcom_geni_serial_port *port,
@@ -1985,8 +1986,8 @@ static int __init qcom_geni_guacamole_earlycon_setup(struct earlycon_device *dev
 {
 	if (dev->port.mapbase != SM8150_DEBUG_UART_BASE ||
 	    !initial_boot_params ||
-	    !of_flat_dt_is_compatible(of_get_flat_dt_root(),
-				      "oneplus,guacamole"))
+	    (!of_flat_dt_is_compatible(of_get_flat_dt_root(), "oneplus,sm8150") &&
+	     !of_flat_dt_is_compatible(of_get_flat_dt_root(), "oneplus,guacamole")))
 		return -ENODEV;
 
 	return qcom_geni_serial_earlycon_setup(dev, opt);
@@ -2163,7 +2164,7 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 		return -EINVAL;
 
 	if (data->console) {
-		if (of_machine_is_compatible("oneplus,guacamole") &&
+		if (oneplus_sm8150_machine() &&
 		    !console_set_on_cmdline)
 			return -ENODEV;
 

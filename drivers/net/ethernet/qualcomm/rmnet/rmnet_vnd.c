@@ -9,6 +9,7 @@
 #include <linux/if_arp.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <net/netdev_lock.h>
 #include <net/pkt_sched.h>
 #include <net/rtnetlink.h>
@@ -40,7 +41,7 @@ static bool rmnet_vnd_ipa_perf(const struct net_device *dev)
 	const struct rmnet_priv *priv = netdev_priv(dev);
 	struct device *parent = priv->real_dev->dev.parent;
 
-	return of_machine_is_compatible("oneplus,guacamole") &&
+	return oneplus_sm8150_machine() &&
 	       of_device_is_compatible(dev_of_node(parent), "qcom,sm8150-ipa");
 }
 

@@ -11,6 +11,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/poll.h>
 #include <linux/rcupdate.h>
 #include <linux/rwsem.h>
@@ -846,7 +847,7 @@ int ipa_ipacm_start(struct ipa *ipa)
 	struct ipa_ipacm *active;
 	int ret;
 
-	if (!ipa->wdi2 || !of_machine_is_compatible("oneplus,guacamole"))
+	if (!ipa->wdi2 || !oneplus_sm8150_machine())
 		return 0;
 	guard(mutex)(&ipa_ipacm_device_lock);
 	active = rcu_dereference_protected(ipa_ipacm_device,

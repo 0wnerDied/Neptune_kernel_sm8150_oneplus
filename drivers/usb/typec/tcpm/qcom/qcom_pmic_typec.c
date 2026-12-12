@@ -7,6 +7,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/pm_wakeup.h>
@@ -102,7 +103,7 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
 		return -EINVAL;
 
 	tcpm->tcpc.android_dual_role =
-		of_machine_is_compatible("oneplus,guacamole") &&
+		oneplus_sm8150_machine() &&
 		of_device_is_compatible(tcpm->dev->of_node, "qcom,pm8150b-typec");
 	tcpm->tcpc.internal_psy = tcpm->tcpc.android_dual_role;
 

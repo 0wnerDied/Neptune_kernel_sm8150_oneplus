@@ -27,6 +27,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/oneplus/boot_mode.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
@@ -1648,7 +1649,7 @@ static int icnss_probe(struct platform_device *pdev)
 	static_assert(sizeof(priv->clks) == sizeof(icnss_clk_descs));
 
 	if (IS_ENABLED(CONFIG_ONEPLUS_BOOT_MODE) &&
-	    of_machine_is_compatible("oneplus,guacamole") &&
+	    oneplus_sm8150_machine() &&
 	    get_second_board_absent() == 1)
 		return dev_err_probe(dev, -ENODEV, "RF daughterboard absent\n");
 

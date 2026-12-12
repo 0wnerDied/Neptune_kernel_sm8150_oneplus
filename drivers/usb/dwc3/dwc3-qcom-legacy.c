@@ -17,6 +17,7 @@
 #include <linux/interconnect.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/phy/phy.h>
 #include <linux/sysfs.h>
@@ -831,7 +832,7 @@ static int dwc3_qcom_create_ssusb_link(struct dwc3_qcom *qcom)
 	struct device *dev = qcom->dev;
 	int ret;
 
-	if (!of_machine_is_compatible("oneplus,guacamole") || !dev->parent ||
+	if (!oneplus_sm8150_machine() || !dev->parent ||
 	    strcmp(dev_name(&qcom->dwc3->dev), "a600000.dwc3") ||
 	    !strcmp(dev_name(dev), "a600000.ssusb"))
 		return 0;
@@ -861,7 +862,7 @@ static int dwc3_qcom_of_register_core(struct platform_device *pdev)
 	}
 
 	/* The Guacamole Android USB HAL selects the controller by name. */
-	if (of_machine_is_compatible("oneplus,guacamole") &&
+	if (oneplus_sm8150_machine() &&
 	    !of_address_to_resource(dwc3_np, 0, &res))
 		auxdata = guacamole_dwc3_auxdata;
 

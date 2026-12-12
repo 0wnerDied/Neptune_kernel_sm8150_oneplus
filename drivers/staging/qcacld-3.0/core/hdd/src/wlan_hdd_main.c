@@ -87,6 +87,7 @@
 #include <linux/etherdevice.h>
 #include <linux/ethtool.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 
 #ifdef WLAN_FEATURE_DP_BUS_BANDWIDTH
 #include "qdf_periodic_work.h"
@@ -12667,7 +12668,7 @@ static int hdd_initialize_mac_address(struct hdd_context *hdd_ctx)
 	hdd_info("using default MAC address");
 
 	fw_addr = hdd_ctx->hw_macaddr;
-	if (of_machine_is_compatible("oneplus,guacamole") &&
+	if (oneplus_sm8150_machine() &&
 	    pld_get_bus_type(hdd_ctx->parent_dev) == PLD_BUS_TYPE_SNOC) {
 		/* The WCN3998 firmware supplies its fallback address backwards. */
 		for (int i = 0; i < QDF_MAC_ADDR_SIZE / 2; i++)

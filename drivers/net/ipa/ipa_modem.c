@@ -11,6 +11,7 @@
 #include <linux/if_rmnet.h>
 #include <linux/netdevice.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/pm_runtime.h>
 #include <linux/skbuff.h>
 #include <linux/uaccess.h>
@@ -246,7 +247,7 @@ static int ipa_modem_ioctl(struct net_device *netdev, struct ifreq *ifr,
 		return -EOPNOTSUPP;
 
 	if (priv->ipa->version != IPA_VERSION_4_1 ||
-	    !of_machine_is_compatible("oneplus,guacamole"))
+	    !oneplus_sm8150_machine())
 		return -EOPNOTSUPP;
 
 	if (!ns_capable(dev_net(netdev)->user_ns, CAP_NET_ADMIN))
