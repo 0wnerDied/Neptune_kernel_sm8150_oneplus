@@ -1774,10 +1774,8 @@ static ssize_t algorithm_params_store(struct device *dev,
 	if (init_done(zram))
 		return -EBUSY;
 
-	if (prio_param) {
-		if (prio < ZRAM_PRIMARY_COMP || prio >= ZRAM_MAX_COMPS)
-			return -EINVAL;
-	}
+	if (prio_param && (prio < 0 || prio >= ZRAM_MAX_COMPS))
+		return -EINVAL;
 
 	if (algo && prio_param) {
 		ret = validate_algo_priority(zram, algo, prio);
