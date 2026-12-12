@@ -29,14 +29,63 @@
 
 &camss {
 	ports {
-		/delete-node/ port@0;
 		/delete-node/ port@3;
 	};
 };
 
-/delete-node/ &cci0_i2c0;
-/delete-node/ &cci0_i2c0_default;
-/delete-node/ &cci0_i2c0_sleep;
+&csiphy0_ep {
+	data-lanes = <0 1>;
+	remote-endpoint = <&gc5035_ep>;
+};
+
+&cci0_i2c0 {
+	qcom,fast-plus-addresses = <0x37 0x50>;
+	/delete-node/ camera@10;
+	/delete-node/ camera-lens@74;
+	/delete-node/ ois@3a;
+
+	camera@37 {
+		compatible = "galaxycore,gc5035";
+		reg = <0x37>;
+
+		clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		assigned-clock-rates = <24000000>;
+		power-domains = <&camcc TITAN_TOP_GDSC>;
+
+		vana-supply = <&vreg_bob>;
+		vdig-supply = <&vreg_s4a_1p8>;
+		vif-supply = <&vreg_l1c_1p8>;
+		reset-gpios = <&tlmm 28 GPIO_ACTIVE_LOW>;
+		vana-enable-gpios = <&tlmm 148 GPIO_ACTIVE_HIGH>;
+		vdig-enable-gpios = <&pm8150l_gpios 2 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&s5k3m5_mclk>, <&s5k3m5_reset>,
+			    <&s5k3m5_vana_en>, <&imx481_vana>;
+		pinctrl-names = "default";
+
+		orientation = <1>;
+		rotation = <90>;
+		nvmem = <&gc5035_eeprom>;
+		nvmem-names = "module";
+
+		port {
+			gc5035_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+				clock-lanes = <0>;
+				data-lanes = <1 2>;
+				link-frequencies = /bits/ 64 <526000000>;
+				remote-endpoint = <&csiphy0_ep>;
+			};
+		};
+	};
+
+	gc5035_eeprom: eeprom@50 {
+		compatible = "st,24c64", "atmel,24c64";
+		reg = <0x50>;
+		read-only;
+		vcc-supply = <&vreg_l1c_1p8>;
+	};
+};
 
 &cci0_i2c1 {
 	qcom,fast-plus-addresses = <0x3e 0x54 0x72>;
