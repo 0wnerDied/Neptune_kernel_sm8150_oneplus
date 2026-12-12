@@ -5,6 +5,7 @@
 // Copyright (c) 2017 Andi Shyti <andi@etezian.org>
 
 #include <drm/drm_panel.h>
+#include <drm/oplus_display.h>
 #include <drm/panel-samsung-oneplus.h>
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
@@ -327,6 +328,8 @@ struct s6sy761_data {
 	bool gesture_switch_pending;
 	bool glove_mode;
 	bool fp_enable;
+	u16 fp_x;
+	u16 fp_y;
 	unsigned int edge_limit;
 	unsigned int reject_point;
 	unsigned int game_mode;
@@ -1034,6 +1037,8 @@ static void s6sy761_process_event(struct s6sy761_data *sdata, u8 *event,
 		*sync_mt = false;
 		if (sdata->fingerprint)
 			gf9508_report_touch(sdata->fingerprint, false);
+		oplus_display_notify_fp_state(sdata->fp_x ?: 720,
+					      sdata->fp_y ?: 2728, 0);
 		return;
 	}
 	if (READ_ONCE(sdata->fault))
@@ -1059,6 +1064,8 @@ static void s6sy761_process_event(struct s6sy761_data *sdata, u8 *event,
 			*sync_mt = false;
 			if (sdata->fingerprint)
 				gf9508_report_touch(sdata->fingerprint, false);
+			oplus_display_notify_fp_state(sdata->fp_x ?: 720,
+						      sdata->fp_y ?: 2728, 0);
 		}
 		if (type == S6SY761_EVENT_VENDOR_INFO &&
 		    event[1] == S6SY761_INFO_PROXIMITY &&
@@ -1073,6 +1080,17 @@ static void s6sy761_process_event(struct s6sy761_data *sdata, u8 *event,
 		    type == S6SY761_EVENT_VENDOR_INFO &&
 		    event[1] == S6SY761_INFO_TOUCH_HOLD &&
 		    event[2] <= 1) {
+			u16 fp_x = ((u16)event[3] << 4) |
+				   ((event[5] >> 4) & 0x0f);
+			u16 fp_y = ((u16)event[4] << 4) | (event[5] & 0x0f);
+
+			if (!fp_x && !fp_y) {
+				fp_x = sdata->fp_x ?: 720;
+				fp_y = sdata->fp_y ?: 2728;
+			} else {
+				sdata->fp_x = fp_x;
+				sdata->fp_y = fp_y;
+			}
 			if (event[2]) {
 				s6sy761_cancel_single_tap(sdata);
 				sdata->doze_tap_valid = false;
@@ -1084,6 +1102,7 @@ static void s6sy761_process_event(struct s6sy761_data *sdata, u8 *event,
 			if (sdata->fingerprint)
 				gf9508_report_touch(sdata->fingerprint,
 						    event[2]);
+			oplus_display_notify_fp_state(fp_x, fp_y, event[2]);
 		}
 		break;
 
@@ -1167,6 +1186,8 @@ clear_events:
 	s6sy761_release_contacts(sdata);
 	if (sdata->fingerprint)
 		gf9508_report_touch(sdata->fingerprint, false);
+	oplus_display_notify_fp_state(sdata->fp_x ?: 720,
+				      sdata->fp_y ?: 2728, 0);
 
 	return IRQ_HANDLED;
 }
@@ -1566,6 +1587,8 @@ static void s6sy761_clear_runtime_state(struct s6sy761_data *sdata)
 	s6sy761_reset_doze_tap(sdata);
 	if (sdata->fingerprint)
 		gf9508_report_touch(sdata->fingerprint, false);
+	oplus_display_notify_fp_state(sdata->fp_x ?: 720,
+				      sdata->fp_y ?: 2728, 0);
 }
 
 static int s6sy761_soft_reset_locked(struct s6sy761_data *sdata)
@@ -1764,6 +1787,8 @@ static int s6sy761_resume_error_locked(struct s6sy761_data *sdata, int ret)
 	sdata->active_slots = 0;
 	if (sdata->fingerprint)
 		gf9508_report_touch(sdata->fingerprint, false);
+	oplus_display_notify_fp_state(sdata->fp_x ?: 720,
+				      sdata->fp_y ?: 2728, 0);
 	s6sy761_adapter_rpm_put(sdata);
 	sdata->suspended = true;
 	sdata->resume_pending = true;
@@ -3073,6 +3098,8 @@ static void s6sy761_release_hold(void *data)
 	struct s6sy761_data *sdata = data;
 
 	gf9508_report_touch(sdata->fingerprint, false);
+	oplus_display_notify_fp_state(sdata->fp_x ?: 720,
+				      sdata->fp_y ?: 2728, 0);
 }
 
 static int s6sy761_hw_init(struct s6sy761_data *sdata,
@@ -3146,6 +3173,8 @@ static int s6sy761_probe(struct i2c_client *client)
 	sdata->panel_blanked = sdata->panel_state != MSM_DPU_PANEL_ON;
 	sdata->gesture_master = true;
 	sdata->gesture_mask = 0;
+	sdata->fp_x = 720;
+	sdata->fp_y = 2728;
 	atomic_set(&sdata->target_vrefresh, oneplus_panel_get_refresh_rate());
 
 	if (device_property_present(&client->dev, "oneplus,fingerprint")) {
