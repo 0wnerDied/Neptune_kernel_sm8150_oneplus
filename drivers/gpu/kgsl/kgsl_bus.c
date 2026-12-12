@@ -233,15 +233,13 @@ done:
 	 * whereas downstream bindings use "gpu_icc_path". Both place the
 	 * DDR path first.
 	 */
-	pwr->icc_path = of_icc_get(&pdev->dev, NULL);
-
-	if (IS_ERR(pwr->icc_path) && !gmu_core_scales_bandwidth(device)) {
-		WARN(1, "The CPU has no way to set the GPU bus levels\n");
-
-		kfree(pwr->ddr_table);
-		pwr->ddr_table = NULL;
-		return PTR_ERR(pwr->icc_path);
+	path = of_icc_get(&pdev->dev, NULL);
+	/* The host still tags the DDR path and votes average bandwidth. */
+	if (IS_ERR_OR_NULL(path)) {
+		kgsl_bus_close(device);
+		return path ? PTR_ERR(path) : -ENODEV;
 	}
+	pwr->icc_path = path;
 
 	index = of_property_match_string(pdev->dev.of_node, "interconnect-names", "cpu-cfg");
 	if (index < 0)
@@ -264,6 +262,7 @@ void kgsl_bus_close(struct kgsl_device *device)
 
 	kfree(pwr->ddr_table);
 	pwr->ddr_table = NULL;
+	pwr->ddr_table_count = 0;
 	if (!IS_ERR(pwr->icc_path))
 		icc_put(pwr->icc_path);
 	pwr->icc_path = NULL;
