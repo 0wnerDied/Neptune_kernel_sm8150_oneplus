@@ -32,7 +32,6 @@
 #define RMI4_PAGE_MASK 0xFF00
 
 #define RMI_DEVICE_RESET_CMD	0x01
-#define DEFAULT_RESET_DELAY_MS	100
 
 void rmi_free_function_list(struct rmi_device *rmi_dev)
 {
@@ -124,6 +123,7 @@ static int rmi_driver_process_config_requests(struct rmi_device *rmi_dev)
 			return retval;
 	}
 
+	rmi_s3706_restore(rmi_dev);
 	return 0;
 }
 
@@ -555,6 +555,10 @@ int rmi_scan_pdt(struct rmi_device *rmi_dev, void *ctx,
 	for (page = 0; page <= RMI4_MAX_PAGE; page++) {
 		retval = rmi_scan_pdt_page(rmi_dev, page, &empty_pages,
 					   ctx, callback);
+		/* S3706B places F51 on page four, after a gap in the PDT. */
+		if (rmi_s3706_present(rmi_dev) && page < 4 && empty_pages >= 2 &&
+		    retval == RMI_SCAN_DONE)
+			continue;
 		if (retval != RMI_SCAN_CONTINUE)
 			break;
 	}
@@ -863,7 +867,7 @@ int rmi_initial_reset(struct rmi_device *rmi_dev, void *ctx,
 			return error;
 		}
 
-		mdelay(pdata->reset_delay_ms ?: DEFAULT_RESET_DELAY_MS);
+		msleep(pdata->reset_delay_ms ?: RMI_DEFAULT_RESET_DELAY_MS);
 
 		return RMI_SCAN_DONE;
 	}
@@ -1272,6 +1276,10 @@ static int rmi_driver_probe(struct device *dev)
 
 	if (data->input) {
 		rmi_driver_set_input_name(rmi_dev, data->input);
+		retval = rmi_s3706_bind(rmi_dev, data->input);
+		if (retval)
+			goto err_destroy_functions;
+
 		if (!rmi_dev->xport->input) {
 			retval = input_register_device(data->input);
 			if (retval) {
@@ -1304,13 +1312,11 @@ err:
 }
 
 static struct rmi_driver rmi_physical_driver = {
-	.driver = {
-		.owner	= THIS_MODULE,
-		.name	= "rmi4_physical",
-		.bus	= &rmi_bus_type,
-		.probe = rmi_driver_probe,
-		.remove = rmi_driver_remove,
-	},
+	.driver.owner = THIS_MODULE,
+	.driver.name = "rmi4_physical",
+	.driver.bus = &rmi_bus_type,
+	.driver.probe = rmi_driver_probe,
+	.driver.remove = rmi_driver_remove,
 	.reset_handler = rmi_driver_reset_handler,
 	.clear_irq_bits = rmi_driver_clear_irq_bits,
 	.set_irq_bits = rmi_driver_set_irq_bits,
