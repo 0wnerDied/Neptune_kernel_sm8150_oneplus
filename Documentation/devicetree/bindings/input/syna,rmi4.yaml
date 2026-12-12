@@ -24,6 +24,7 @@ properties:
           - syna,rmi4-spi
       - items:
           - enum:
+              - syna,rmi4-s3706   # OnePlus 7
               - syna,rmi4-s3706b  # OnePlus 6/6T
           - const: syna,rmi4-i2c
 
@@ -53,6 +54,20 @@ properties:
   syna,startup-delay-ms:
     description:
       Delay to wait after powering on the device.
+
+  oneplus,fingerprint:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optical fingerprint sensor served by the touch-hold detector.
+
+  panel:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Display providing blanking notifications for off-screen gestures.
+
+  wakeup-source: true
+
+  firmware-name:
+    maxItems: 1
+    description: Firmware image used to check the running configuration ID.
 
   vdd-supply: true
   vio-supply: true
@@ -199,6 +214,9 @@ patternProperties:
     required:
       - reg
 
+dependentRequired:
+  oneplus,fingerprint: [panel]
+
 required:
   - compatible
   - reg
@@ -207,6 +225,18 @@ unevaluatedProperties: false
 
 allOf:
   - $ref: /schemas/spi/spi-peripheral-props.yaml#
+
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: syna,rmi4-s3706
+    then:
+      properties:
+        oneplus,fingerprint: false
+        panel: false
+        firmware-name: false
 
   - if:
       properties:
