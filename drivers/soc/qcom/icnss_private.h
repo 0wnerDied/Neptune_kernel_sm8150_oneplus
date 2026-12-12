@@ -138,6 +138,9 @@ struct icnss_vreg_info {
 	u32 load_ua;
 	unsigned long settle_delay;
 	bool required;
+	bool voltage_set;
+	bool load_set;
+	bool enabled;
 };
 
 struct icnss_clk_info {

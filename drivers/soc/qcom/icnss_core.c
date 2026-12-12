@@ -231,6 +231,8 @@ int icnss_driver_event_post(struct icnss_priv *priv,
 	return ret;
 }
 
+static int icnss_vreg_off(struct icnss_priv *priv);
+
 static int icnss_vreg_on(struct icnss_priv *priv)
 {
 	struct device *dev = &priv->pdev->dev;
@@ -239,7 +241,7 @@ static int icnss_vreg_on(struct icnss_priv *priv)
 
 	for (i = 0; i < ICNSS_VREG_COUNT; i++) {
 		vreg = &priv->vregs[i];
-		if (!vreg->reg)
+		if (!vreg->reg || vreg->enabled)
 			continue;
 
 		ret = regulator_set_voltage(vreg->reg, vreg->min_v,
@@ -249,27 +251,25 @@ static int icnss_vreg_on(struct icnss_priv *priv)
 				vreg->name, vreg->min_v, vreg->max_v, ret);
 			goto err_unwind;
 		}
+		vreg->voltage_set = true;
 
 		if (vreg->load_ua) {
 			ret = regulator_set_load(vreg->reg, vreg->load_ua);
 			if (ret < 0) {
 				dev_err(dev, "regulator %s set load %u failed: %d\n",
 					vreg->name, vreg->load_ua, ret);
-				regulator_set_voltage(vreg->reg, 0,
-						      vreg->max_v);
 				goto err_unwind;
 			}
+			vreg->load_set = true;
 		}
 
 		ret = regulator_enable(vreg->reg);
 		if (ret) {
 			dev_err(dev, "regulator %s enable failed: %d\n",
 				vreg->name, ret);
-			if (vreg->load_ua)
-				regulator_set_load(vreg->reg, 0);
-			regulator_set_voltage(vreg->reg, 0, vreg->max_v);
 			goto err_unwind;
 		}
+		vreg->enabled = true;
 
 		if (vreg->settle_delay)
 			udelay(vreg->settle_delay);
@@ -278,17 +278,7 @@ static int icnss_vreg_on(struct icnss_priv *priv)
 	return 0;
 
 err_unwind:
-	while (--i >= 0) {
-		vreg = &priv->vregs[i];
-		if (!vreg->reg)
-			continue;
-
-		regulator_disable(vreg->reg);
-		if (vreg->load_ua)
-			regulator_set_load(vreg->reg, 0);
-		regulator_set_voltage(vreg->reg, 0, vreg->max_v);
-	}
-
+	icnss_vreg_off(priv);
 	return ret;
 }
 
@@ -303,23 +293,34 @@ static int icnss_vreg_off(struct icnss_priv *priv)
 		if (!vreg->reg)
 			continue;
 
-		err = regulator_disable(vreg->reg);
-		if (err) {
-			dev_err(dev, "regulator %s disable failed: %d\n",
-				vreg->name, err);
-			if (!ret)
-				ret = err;
+		if (vreg->enabled) {
+			err = regulator_disable(vreg->reg);
+			if (err) {
+				dev_err(dev, "regulator %s disable failed: %d\n",
+					vreg->name, err);
+				if (!ret)
+					ret = err;
+				/* The upstream supply can fail after the LDO stopped. */
+				if (regulator_is_enabled(vreg->reg) != 0)
+					continue;
+			}
+			vreg->enabled = false;
 		}
 
-		if (vreg->load_ua) {
+		if (vreg->load_set) {
 			err = regulator_set_load(vreg->reg, 0);
 			if (err < 0) {
 				dev_err(dev, "regulator %s reset load failed: %d\n",
 					vreg->name, err);
 				if (!ret)
 					ret = err;
+			} else {
+				vreg->load_set = false;
 			}
 		}
+
+		if (!vreg->voltage_set)
+			continue;
 
 		err = regulator_set_voltage(vreg->reg, 0, vreg->max_v);
 		if (err) {
@@ -327,6 +328,8 @@ static int icnss_vreg_off(struct icnss_priv *priv)
 				vreg->name, err);
 			if (!ret)
 				ret = err;
+		} else {
+			vreg->voltage_set = false;
 		}
 	}
 
@@ -412,11 +415,10 @@ static int icnss_hw_power_off(struct icnss_priv *priv)
 		return 0;
 
 	guard(mutex)(&priv->on_off_lock);
-	if (!test_bit(ICNSS_POWER_ON, &priv->state))
-		return 0;
+	if (test_and_clear_bit(ICNSS_POWER_ON, &priv->state))
+		icnss_clk_deinit(priv);
 
-	clear_bit(ICNSS_POWER_ON, &priv->state);
-	icnss_clk_deinit(priv);
+	/* Retry votes left by a failed power-off or power-on unwind. */
 	return icnss_vreg_off(priv);
 }
 
