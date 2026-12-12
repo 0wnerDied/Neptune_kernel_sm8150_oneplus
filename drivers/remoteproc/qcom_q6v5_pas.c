@@ -41,6 +41,8 @@
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 
+#include <dt-bindings/power/qcom,rpmhpd.h>
+
 #include "qcom_common.h"
 #include "qcom_pil_info.h"
 #include "qcom_q6v5.h"
@@ -121,6 +123,7 @@ struct qcom_pas {
 	struct device *proxy_pds[3];
 
 	int proxy_pd_count;
+	unsigned int proxy_level;
 	bool keep_proxy_pds_on;
 	bool proxy_pds_retained;
 
@@ -209,12 +212,28 @@ static int qcom_pas_pds_enable(struct qcom_pas *pas, struct device **pds,
 	int i;
 
 	for (i = 0; i < pd_count; i++) {
-		dev_pm_genpd_set_performance_state(pds[i], INT_MAX);
+		if (!pas->proxy_level)
+			dev_pm_genpd_set_performance_state(pds[i], INT_MAX);
 		ret = pm_runtime_get_sync(pds[i]);
 		if (ret < 0) {
 			pm_runtime_put_noidle(pds[i]);
 			dev_pm_genpd_set_performance_state(pds[i], 0);
 			goto unroll_pd_votes;
+		}
+
+		/*
+		 * genpd defers a suspended device's vote until resume and
+		 * discards errors restoring it. Check the requested corner
+		 * on the active domain before starting the proxy clocks.
+		 */
+		if (pas->proxy_level) {
+			ret = dev_pm_genpd_set_performance_state(pds[i], pas->proxy_level);
+			if (ret) {
+				dev_err(pas->dev, "failed to raise %s to %u: %d\n",
+					dev_name(pds[i]), pas->proxy_level, ret);
+				pm_runtime_put(pds[i]);
+				goto unroll_pd_votes;
+			}
 		}
 	}
 
@@ -1101,6 +1120,8 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	}
 
 	pas = rproc->priv;
+	if (guacamole)
+		pas->proxy_level = RPMH_REGULATOR_LEVEL_TURBO;
 	pas->keep_proxy_pds_on = guacamole_slpi;
 	rproc->has_iommu = of_property_present(np, "iommus");
 	if (IS_ENABLED(CONFIG_SYSFS) && guacamole) {
