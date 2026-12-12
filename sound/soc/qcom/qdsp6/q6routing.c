@@ -9,6 +9,7 @@
 #include <linux/err.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/cleanup.h>
 #include <linux/mutex.h>
@@ -2094,7 +2095,7 @@ static int msm_routing_probe(struct snd_soc_component *c)
 				return ret;
 		}
 	}
-	if (of_machine_is_compatible("oneplus,guacamole"))
+	if (oneplus_sm8150_machine())
 		return snd_soc_add_component_controls(c, &q6routing_instance_id_control, 1);
 
 	return 0;
@@ -2142,7 +2143,7 @@ static int q6pcm_routing_probe(struct platform_device *pdev)
 	mutex_init(&routing_data->mixer_lock);
 	dev_set_drvdata(dev, routing_data);
 
-	if (of_machine_is_compatible("oneplus,guacamole"))
+	if (oneplus_sm8150_machine())
 		return devm_snd_soc_register_component(dev, &msm_soc_routing_component,
 						      q6routing_hostless_dais,
 						      ARRAY_SIZE(q6routing_hostless_dais));

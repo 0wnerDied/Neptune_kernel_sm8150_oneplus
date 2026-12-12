@@ -12,6 +12,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/time64.h>
@@ -2583,7 +2584,7 @@ static int q6asm_dai_probe(struct platform_device *pdev)
 
 	pdata->dma_dev = dev;
 	pdata->sid = -1;
-	if (of_machine_is_compatible("oneplus,guacamole")) {
+	if (oneplus_sm8150_machine()) {
 		pdata->legacy_app = devm_kzalloc(dev, sizeof(*pdata->legacy_app), GFP_KERNEL);
 		if (!pdata->legacy_app)
 			return -ENOMEM;

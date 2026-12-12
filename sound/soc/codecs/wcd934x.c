@@ -15,6 +15,7 @@
 #include <linux/notifier.h>
 #include <linux/of_clk.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
@@ -3554,7 +3555,7 @@ static int wcd934x_mbhc_init(struct snd_soc_component *component)
 				       ARRAY_SIZE(impedance_detect_controls));
 	snd_soc_add_component_controls(component, hph_type_detect_controls,
 				       ARRAY_SIZE(hph_type_detect_controls));
-	if (of_machine_is_compatible("oneplus,guacamole"))
+	if (oneplus_sm8150_machine())
 		return snd_soc_add_component_controls(component,
 						      &wcd934x_guacamole_headset_control, 1);
 
@@ -3624,7 +3625,7 @@ static int wcd934x_comp_probe(struct snd_soc_component *component)
 	snd_soc_component_init_regmap(component, wcd->regmap);
 	wcd->component = component;
 	if (IS_ENABLED(CONFIG_SND_DYNAMIC_MINORS) &&
-	    of_machine_is_compatible("oneplus,guacamole")) {
+	    oneplus_sm8150_machine()) {
 		wcd->mad = wcd934x_mad_new(component->card->snd_card);
 		if (IS_ERR(wcd->mad))
 			return PTR_ERR(wcd->mad);
@@ -3657,7 +3658,7 @@ static int wcd934x_comp_probe(struct snd_soc_component *component)
 				     "Failed to initialize microphone clocks or bias\n");
 	}
 
-	if (of_machine_is_compatible("oneplus,guacamole"))
+	if (oneplus_sm8150_machine())
 		for (i = 0; i < ARRAY_SIZE(wake_pins); i++)
 			snd_soc_dapm_ignore_suspend(dapm, wake_pins[i]);
 
@@ -4853,7 +4854,7 @@ static const struct snd_kcontrol_new wcd934x_guacamole_controls[] = {
 
 static int wcd934x_add_board_controls(struct snd_soc_component *component)
 {
-	if (of_machine_is_compatible("oneplus,guacamole"))
+	if (oneplus_sm8150_machine())
 		return snd_soc_add_component_controls(component,
 						      wcd934x_guacamole_controls,
 						      ARRAY_SIZE(wcd934x_guacamole_controls));

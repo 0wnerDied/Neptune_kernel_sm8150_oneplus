@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/pm_wakeup.h>
 #include <linux/poll.h>
 #include <linux/proc_fs.h>
@@ -653,7 +654,7 @@ static int __init q6elliptic_init(void)
 	struct kobject *sysfs;
 	int i, ret;
 
-	if (!of_machine_is_compatible("oneplus,guacamole"))
+	if (!oneplus_sm8150_machine())
 		return 0;
 
 	for (i = 0; i < ARRAY_SIZE(elliptic_endpoints); i++) {

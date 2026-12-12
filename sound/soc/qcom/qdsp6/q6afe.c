@@ -15,6 +15,7 @@
 #include <linux/kref.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/rcupdate.h>
 #include <linux/spinlock.h>
 #include <linux/delay.h>
@@ -3473,7 +3474,7 @@ static int q6afe_probe(struct apr_device *adev)
 
 	ret = devm_of_platform_populate(dev);
 	if (!ret && IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) &&
-	    of_machine_is_compatible("oneplus,guacamole"))
+	    oneplus_sm8150_machine())
 		q6elliptic_attach(dev);
 	return ret;
 }

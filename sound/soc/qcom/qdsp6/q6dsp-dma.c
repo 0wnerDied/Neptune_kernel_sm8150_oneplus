@@ -10,6 +10,7 @@
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/remoteproc/qcom_rproc.h>
 #include <linux/slab.h>
@@ -351,7 +352,7 @@ static int q6dsp_dma_probe(struct platform_device *pdev)
 	dev_set_drvdata(dev, owner);
 	q6dsp_dma_owner = owner;
 	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ANDROID_CAL) &&
-	    of_machine_is_compatible("oneplus,guacamole")) {
+	    oneplus_sm8150_machine()) {
 		owner->calibration = platform_device_register_data(dev, "q6android-cal",
 							 PLATFORM_DEVID_NONE, NULL, 0);
 		if (IS_ERR(owner->calibration)) {

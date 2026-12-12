@@ -4,6 +4,7 @@
 
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <linux/err.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/device.h>
@@ -54,7 +55,7 @@ struct q6afe_dai_data {
 static bool q6afe_is_guacamole_bt(const struct snd_soc_dai *dai)
 {
 	return (dai->id == SLIMBUS_7_RX || dai->id == SLIMBUS_7_TX) &&
-	       of_machine_is_compatible("oneplus,guacamole");
+	       oneplus_sm8150_machine();
 }
 
 static int q6afe_a2dp_encoder_size(enum q6afe_a2dp_format format)
@@ -420,7 +421,7 @@ static int q6i2s_hw_params(struct snd_pcm_substream *substream,
 	i2s->sd_line_mask = dai_data->priv[dai->id].sd_line_mask;
 	/* The Guacamole hostless PCM has a 16-bit userspace interface. */
 	if (dai->id == QUATERNARY_MI2S_TX && !rtd->dai_link->no_pcm &&
-	    of_machine_is_compatible("oneplus,guacamole"))
+	    oneplus_sm8150_machine())
 		i2s->bit_width = 24;
 
 	return 0;
@@ -789,7 +790,7 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 	}
 
 	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ANDROID_CAL) &&
-	    of_machine_is_compatible("oneplus,guacamole") &&
+	    oneplus_sm8150_machine() &&
 	    (dai->id == QUATERNARY_MI2S_RX || dai->id == QUATERNARY_MI2S_TX)) {
 		struct snd_soc_pcm_runtime *be = snd_soc_substream_to_rtd(substream);
 		u32 rate = dai_data->port_config[dai->id].i2s_cfg.sample_rate;
@@ -1645,7 +1646,7 @@ static int q6afe_dai_dev_probe(struct platform_device *pdev)
 	if (IS_ERR(dais))
 		return PTR_ERR(dais);
 
-	if (of_machine_is_compatible("oneplus,guacamole")) {
+	if (oneplus_sm8150_machine()) {
 		int num_record = ARRAY_SIZE(q6afe_record_dais);
 
 		dais = devm_krealloc(dev, dais, array_size(num_dais + num_record, sizeof(*dais)),
