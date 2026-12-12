@@ -20516,6 +20516,7 @@ ONEPLUS GUACAMOLE RF CABLE DETECTION
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
 F:	Documentation/devicetree/bindings/misc/oneplus,guacamole-rf-cable.yaml
+F:	arch/arm64/boot/dts/qcom/sm8150-oneplus-*-modem.dtsi
 F:	drivers/misc/oneplus-rf-cable.c
 
 ONEPLUS PN8XT NFC AND SECURE ELEMENT

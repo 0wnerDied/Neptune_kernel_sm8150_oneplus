@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+&pm8009_gpios {
+	status = "disabled";
+};
+
+&pm8150_gpios {
+	rf_cable_pm8150: rf-cable-state {
+		pins = "gpio4";
+		function = "normal";
+		power-source = <0>;
+		bias-pull-up;
+		input-enable;
+	};
+};
+
+&rf_cable {
+	sense-gpios = <&tlmm 36 GPIO_ACTIVE_HIGH>,
+		      <&pm8150_gpios 4 GPIO_ACTIVE_HIGH>;
+	pinctrl-0 = <&rf_cable_tlmm &rf_cable_pm8150>;
+};

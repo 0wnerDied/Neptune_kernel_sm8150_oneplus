@@ -8,7 +8,7 @@
 };
 
 / {
-	rf-cable {
+	rf_cable: rf-cable {
 		compatible = "oneplus,guacamole-rf-cable";
 		oneplus,modem = <&remoteproc_mpss>;
 		sense-gpios = <&tlmm 36 GPIO_ACTIVE_HIGH>,
