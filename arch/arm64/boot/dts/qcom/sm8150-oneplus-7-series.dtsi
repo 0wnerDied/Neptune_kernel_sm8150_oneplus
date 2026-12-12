@@ -919,7 +919,7 @@
 	};
 
 	camera@1a {
-		compatible = "oneplus,guacamole-imx481", "sony,imx481";
+		compatible = "oneplus,guacamole-imx481";
 		reg = <0x1a>;
 
 		clocks = <&camcc CAM_CC_MCLK3_CLK>;
