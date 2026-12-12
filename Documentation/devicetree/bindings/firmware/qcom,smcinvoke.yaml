@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/firmware/qcom,smcinvoke.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm secure object invocation interface
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  Qualcomm firmware accepts object invocations through the secure
+  monitor. The legacy SM8150 interface identifies the application
+  memory region reserved by the boot firmware.
+
+properties:
+  compatible:
+    const: qcom,smcinvoke
+
+  reg:
+    maxItems: 1
+
+  reg-names:
+    const: secapp-region
+
+required:
+  - compatible
+  - reg
+  - reg-names
+
+additionalProperties: false
