@@ -23,8 +23,6 @@
 	 A3XX_INT0_CACHE_FLUSH_TS |        \
 	 A3XX_INT0_UCHE_OOB_ACCESS)
 
-extern bool hang_debug;
-
 #define A3XX_VBIF_XIN_HALT_CTRL0_MASK	GENMASK(5, 0)
 
 static void a3xx_dump(struct msm_gpu *gpu);

@@ -20,6 +20,8 @@
 #include "msm_ringbuffer.h"
 #include "msm_gem.h"
 
+extern int enable_preemption;
+
 struct msm_gem_submit;
 struct msm_gem_vm_log_entry;
 struct msm_gpu_state;

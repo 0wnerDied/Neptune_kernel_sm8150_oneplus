@@ -14,8 +14,6 @@
 
 #include "a6xx_gmu.h"
 
-extern bool hang_debug;
-
 struct cpu_gpu_lock {
 	uint32_t gpu_req;
 	uint32_t cpu_req;
