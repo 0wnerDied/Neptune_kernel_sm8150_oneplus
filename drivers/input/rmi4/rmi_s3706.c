@@ -279,15 +279,20 @@ enum s3706_gesture {
 
 static const unsigned short s3706_keycodes[] = {
 	[S3706_DOUBLE_TAP] = KEY_WAKEUP,
-	[S3706_V_UP] = 252,
-	[S3706_V_LEFT] = 254,
-	[S3706_V_RIGHT] = 253,
-	[S3706_CIRCLE] = 250,
-	[S3706_DOUBLE_SWIPE] = 251,
-	[S3706_M] = 247,
-	[S3706_W] = 246,
-	[S3706_SINGLE_TAP] = 255,
-	[S3706_S] = 248,
+	[S3706_V_UP] = 248,
+	[S3706_V_DOWN] = 249,
+	[S3706_V_LEFT] = 250,
+	[S3706_V_RIGHT] = 251,
+	[S3706_CIRCLE] = 252,
+	[S3706_DOUBLE_SWIPE] = 253,
+	[S3706_SWIPE_RIGHT] = 254,
+	[S3706_SWIPE_LEFT] = 255,
+	[S3706_SWIPE_DOWN] = 256,
+	[S3706_SWIPE_UP] = 257,
+	[S3706_M] = 258,
+	[S3706_W] = 259,
+	[S3706_SINGLE_TAP] = 262,
+	[S3706_S] = 264,
 };
 
 static const u8 s3706_corner_masks[] = { 0x03, 0x05, 0x03, 0x0a };
@@ -304,7 +309,6 @@ struct s3706_settings {
 
 static struct s3706_settings s3706_settings = {
 	.enabled = true,
-	.gestures = GENMASK(18, 1),
 };
 
 static void s3706_report_hold(struct rmi_s3706 *ts, bool down)
@@ -724,12 +728,10 @@ static void s3706_report_gesture(struct rmi_s3706 *ts, const u8 *event)
 	clockwise = (points[24] & BIT(4)) ? 1 : (points[24] & BIT(5)) ? 0 : 2;
 	scnprintf(ts->coordinate, sizeof(ts->coordinate),
 		  "%u,%u:%u,%u:%u,%u:%u,%u:%u,%u:%u,%u:%u,%u\n",
-		  id == S3706_S ? 14 : id == S3706_SINGLE_TAP ? 15 : id,
-		  xy[0], xy[1], xy[2], xy[3], xy[4], xy[5],
+		  id, xy[0], xy[1], xy[2], xy[3], xy[4], xy[5],
 		  xy[6], xy[7], xy[8], xy[9], xy[10], xy[11], clockwise);
 
 	pm_wakeup_event(ts->xport->dev, 500);
-	s3706_emit_key(ts->input, KEY_F4);
 	s3706_emit_key(ts->input, s3706_keycodes[id]);
 }
 
@@ -775,7 +777,7 @@ struct s3706_node {
 
 static const struct s3706_node s3706_nodes[] = {
 	{ "gesture_enable", S3706_CONTROL_MASTER },
-	{ "double_tap_enable_indep", S3706_CONTROL_GESTURE, S3706_DOUBLE_TAP },
+	{ "double_tap_enable_indep", S3706_CONTROL_MASK },
 	{ "gesture_switch", S3706_CONTROL_SWITCH },
 	{ "touch_hold", S3706_CONTROL_HOLD },
 	{ "fp_enable", S3706_CONTROL_HOLD },
@@ -1061,7 +1063,6 @@ int rmi_s3706_bind(struct rmi_device *rmi_dev, struct input_dev *input)
 	for (i = 0; i < ARRAY_SIZE(s3706_keycodes); i++)
 		if (s3706_keycodes[i])
 			input_set_capability(input, EV_KEY, s3706_keycodes[i]);
-	input_set_capability(input, EV_KEY, KEY_F4);
 
 	if (s3706_check_pending) {
 		s3706_check_pending = false;
