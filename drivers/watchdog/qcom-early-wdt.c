@@ -16,6 +16,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/panic.h>
 #include <linux/panic_notifier.h>
 #include <linux/pid_namespace.h>
@@ -480,7 +481,7 @@ static int __init qcom_early_wdt_init(void)
 	struct device_node *imem_np __free(device_node) = NULL;
 	int ret;
 
-	if (!of_machine_is_compatible("oneplus,guacamole"))
+	if (!oneplus_sm8150_machine())
 		return 0;
 
 	np = of_find_compatible_node(NULL, NULL, "qcom,apss-wdt-sm8150");

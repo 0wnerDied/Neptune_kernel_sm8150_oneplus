@@ -11,6 +11,7 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/property.h>
 #include <linux/unaligned.h>
 
@@ -246,7 +247,7 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 	di->bus.write_bulk = bq27xxx_battery_i2c_bulk_write;
 
 	/* The two Guacamole gauges share one DT node and I2C address. */
-	if (di->chip == BQ27541 && of_machine_is_compatible("oneplus,guacamole") &&
+	if (di->chip == BQ27541 && oneplus_sm8150_machine() &&
 	    of_device_is_compatible(dev_of_node(di->dev), "ti,bq27541")) {
 		ret = bq27xxx_detect_guacamole_gauge(di);
 		if (ret)

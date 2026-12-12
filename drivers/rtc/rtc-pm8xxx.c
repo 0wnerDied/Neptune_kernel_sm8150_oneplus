@@ -7,6 +7,7 @@
  */
 #include <linux/efi.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/module.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/init.h>
@@ -683,7 +684,7 @@ static void pm8xxx_shutdown(struct platform_device *pdev)
 			pm8xxx_rtc_write_uefi_offset(rtc_dd, rtc_dd->offset);
 	}
 
-	if (!rtc_dd->alarm_irq || !of_machine_is_compatible("oneplus,guacamole"))
+	if (!rtc_dd->alarm_irq || !oneplus_sm8150_machine())
 		return;
 
 	kernel_param_lock(THIS_MODULE);

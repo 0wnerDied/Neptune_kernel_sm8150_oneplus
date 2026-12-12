@@ -23,6 +23,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/oneplus/boot_mode.h>
 #include <linux/power/bq27xxx_battery.h>
 #include <linux/power/oneplus_dash.h>
@@ -741,7 +742,7 @@ static int smb5_set_boot_complete(const char *value, const struct kernel_param *
 {
 	int complete, ret;
 
-	if (!of_machine_is_compatible("oneplus,guacamole"))
+	if (!oneplus_sm8150_machine())
 		return -EOPNOTSUPP;
 
 	ret = kstrtoint(value, 10, &complete);
@@ -763,7 +764,7 @@ static int smb5_set_usb_therm_param(const char *value,
 {
 	int val, ret;
 
-	if (!of_machine_is_compatible("oneplus,guacamole"))
+	if (!oneplus_sm8150_machine())
 		return -EOPNOTSUPP;
 
 	ret = kstrtoint(value, 10, &val);
@@ -802,7 +803,7 @@ static int smb5_set_call_param(const char *value,
 {
 	int val, ret;
 
-	if (!of_machine_is_compatible("oneplus,guacamole"))
+	if (!oneplus_sm8150_machine())
 		return -EOPNOTSUPP;
 
 	ret = kstrtoint(value, 10, &val);
@@ -4882,7 +4883,7 @@ static int smb_probe(struct platform_device *pdev)
 	chip->charging_enabled = true;
 	chip->mmi_charging_enable = true;
 	chip->otg_switch = true;
-	chip->is_guacamole = of_machine_is_compatible("oneplus,guacamole");
+	chip->is_guacamole = oneplus_sm8150_machine();
 	chip->last_fcc_raw = -1;
 	chip->last_fv_raw = -1;
 	chip->last_icl_raw = -1;

@@ -9,6 +9,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/spmi.h>
 #include <linux/pm_runtime.h>
@@ -67,7 +68,7 @@ int spmi_device_add(struct spmi_device *sdev)
 	int err;
 
 	if (ctrl->nr == 0 && sdev->usid == 2 &&
-	    of_machine_is_compatible("oneplus,guacamole") &&
+	    oneplus_sm8150_machine() &&
 	    of_device_is_compatible(sdev->dev.of_node, "qcom,pm8150b") &&
 	    !strcmp(dev_name(ctrl->dev.parent), "c440000.qcom,spmi"))
 		format = "spmi%d-%02x";

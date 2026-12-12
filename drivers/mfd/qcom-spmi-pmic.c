@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/spmi.h>
 #include <linux/types.h>
 #include <linux/regmap.h>
@@ -268,7 +269,7 @@ static int pmic_spmi_populate(struct spmi_device *sdev)
 	u32 reg;
 	int ret;
 
-	if (!of_machine_is_compatible("oneplus,guacamole") ||
+	if (!oneplus_sm8150_machine() ||
 	    !of_device_is_compatible(dev->of_node, "qcom,pm8150b") ||
 	    strcmp(dev_name(dev), "spmi0-02"))
 		return devm_of_platform_populate(dev);
