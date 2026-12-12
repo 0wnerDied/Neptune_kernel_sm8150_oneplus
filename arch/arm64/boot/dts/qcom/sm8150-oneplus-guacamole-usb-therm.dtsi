@@ -88,8 +88,8 @@
 				};
 
 				usb_conn_crit: trip-crit {
-					temperature = <60000>;
-					hysteresis = <5000>;
+					temperature = <57000>;
+					hysteresis = <12000>;
 					type = "hot";
 				};
 			};
