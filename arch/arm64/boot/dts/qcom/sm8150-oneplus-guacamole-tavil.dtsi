@@ -149,6 +149,10 @@
 
 	/delete-property/ reg-names;
 	/delete-property/ spi-max-frequency;
+	interconnects = <&aggre1_noc MASTER_QUP_0 0 &config_noc SLAVE_QUP_0 0>,
+			<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_QUP_0 0>,
+			<&aggre1_noc MASTER_QUP_0 0 &mc_virt SLAVE_EBI_CH0 0>;
+	interconnect-names = "qup-core", "qup-config", "qup-memory";
 &tlmm {
 	tavil_irq: tavil-irq-state {
 		pins = "gpio123";
