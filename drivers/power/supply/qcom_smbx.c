@@ -412,20 +412,13 @@
 #define SMB5_PD_RESTORE_DELAY_MS				100
 #define SMB5_CHARGE_GUARD_INTERVAL_MS			6000
 #define SMB5_PD_RESTORE_RETRIES				4
-#define SMB5_USB_CONN_DERATE_START_MC			52000
-#define SMB5_USB_CONN_DERATE_END_MC			59000
-#define SMB5_USB_CONN_DERATE_HYST_MC			2000
-#define SMB5_USB_CONN_DERATE_MIN_UA			1500000
-#define SMB5_USB_CONN_HOT_MC				60000
-#define SMB5_USB_CONN_RECOVER_MC			45000
 #define SMB5_USB_CONN_TEMP_MIN_C			35
-#define SMB5_USB_CONN_TEMP_MAX_C			60
 #define SMB5_USB_INTERVAL_MIN_C				8
-#define SMB5_USB_INTERVAL_MAX_C				20
+#define SMB5_USB_INTERVAL_MAX_C				10
 #define SMB5_USB_CONN_INTERVAL_BASE_MC			40000
 #define SMB5_CALL_ON_FCC_UA				1500000
-#define SMB5_USB_THERM_POLL_MS				2000
-#define SMB5_USB_THERM_HOT_POLL_MS			1000
+#define SMB5_USB_THERM_POLL_MS				1000
+#define SMB5_USB_THERM_HOT_POLL_MS			100
 #define SMB5_SKIN_FASTCHG_THD_DEFAULT			41000
 #define SMB5_SKIN_FASTCHG_LCDOFF_THD_DEFAULT		45000
 #define SMB5_SKIN_NORCHG_THD_DEFAULT			41000
@@ -607,7 +600,9 @@ enum smb5_charge_guard_state {
  * @curve:		Cell and display charging curves for this pack
  * @max_fcc_ua:		Maximum battery fast-charge current in microamps
  * @max_fv_uv:		Maximum battery float voltage in microvolts
- * @usb_conn_fcc_ua:	Pre-emptive USB connector thermal current cap
+ * @usb_conn_limit_ua:	Connector limit on both input and cell current
+ * @usb_history:	Connector temperature rise window
+ * @usb_temp_mc:	Hottest available connector reading in millicelsius
  * @charge_guard_work:	Validate battery and input during ordinary charging
  * @charge_guard_state: Charger enable ownership serialized by the Dash ICL lock
  * @usb_conn_tz:	USB connector thermal zone for active protection
@@ -668,7 +663,9 @@ struct smb_chip {
 	const struct smb5_charge_curve *curve;
 	unsigned int max_fcc_ua;
 	unsigned int max_fv_uv;
-	unsigned int usb_conn_fcc_ua;
+	unsigned int usb_conn_limit_ua;
+	struct smb5_connector_history usb_history;
+	int usb_temp_mc;
 	struct delayed_work charge_guard_work;
 	enum smb5_charge_guard_state charge_guard_state;
 	struct thermal_zone_device *usb_conn_tz;
@@ -775,7 +772,8 @@ static int smb5_set_usb_conn_temp(const char *value,
 static int smb5_set_disable_protect(const char *value,
 				    const struct kernel_param *param)
 {
-	return smb5_set_usb_therm_param(value, param, 0, 1);
+	/* Keep the Android attribute but never allow bypassing a trip. */
+	return smb5_set_usb_therm_param(value, param, 0, 0);
 }
 
 static int smb5_set_usb_interval_temp(const char *value,
@@ -1231,6 +1229,10 @@ static irqreturn_t smb_handle_supply_change(int irq, void *data)
 		smb5_dash_input_changed(chip, cable_edge);
 		scoped_guard(mutex, &chip->dash_icl.lock) {
 			if (cable_edge) {
+				chip->usb_conn_sampled = false;
+				chip->therm.sampled = false;
+				chip->therm.stage = 0;
+				chip->therm.fcc_ua = SDP_CURRENT_UA;
 				chip->last_fcc_raw = -1;
 				chip->last_fv_raw = -1;
 				chip->last_icl_raw = -1;
@@ -1713,10 +1715,13 @@ static int smb5_pd_write_icl(struct smb_chip *chip, unsigned int value)
 	int ret;
 
 	lockdep_assert_held(&chip->dash_icl.lock);
-	if (chip->is_guacamole)
-		value = min(value, smb5_panel_icl_ua(chip) / SMB5_ICL_STEP_UA);
-	if (chip->usb_therm_fault)
-		value = min(value, SDP_CURRENT_UA / (unsigned int)SMB5_ICL_STEP_UA);
+	if (chip->is_guacamole) {
+		unsigned int ua = min(smb5_panel_icl_ua(chip), chip->usb_conn_limit_ua);
+
+		if (chip->usb_therm_fault || !chip->usb_conn_sampled || !chip->therm.sampled)
+			ua = min_t(unsigned int, ua, SDP_CURRENT_UA);
+		value = min(value, ua / SMB5_ICL_STEP_UA);
+	}
 	if (READ_ONCE(chip->last_icl_raw) == (int)value) {
 		ret = smb5_read_icl_config(chip, &actual);
 		if (!ret && actual == value)
@@ -1761,7 +1766,7 @@ static unsigned int smb5_effective_fcc_ua_locked(const struct smb_chip *chip,
 
 	lockdep_assert_held(&chip->dash_icl.lock);
 	fcc_ua = min(fcc_ua, chip->therm.fcc_ua);
-	fcc_ua = min(fcc_ua, chip->usb_conn_fcc_ua);
+	fcc_ua = min(fcc_ua, chip->usb_conn_limit_ua);
 	if (chip->usb_therm_fault)
 		fcc_ua = min(fcc_ua, (unsigned int)SDP_CURRENT_UA);
 	if (chip->is_guacamole &&
@@ -2407,7 +2412,8 @@ static int smb5_dash_input_ready(struct smb_chip *chip)
 	unsigned int apsd;
 	int online, present, voltage, ret;
 
-	if (chip->usb_therm_fault)
+	if (!chip->usb_conn_sampled || chip->usb_therm_fault ||
+	    chip->usb_conn_limit_ua != UINT_MAX)
 		return -EAGAIN;
 
 	ret = smb5_get_usb_present(chip, &present);
@@ -3682,171 +3688,158 @@ static int smb5_set_usb_vbus_cutoff_locked(struct smb_chip *chip, bool disconnec
 	return 0;
 }
 
+/* Restrict legacy tuning to earlier derating, never delay the hardware guard. */
+static int smb5_connector_start_mc(void)
+{
+	int start = READ_ONCE(smb5_usb_connector_temp);
+
+	if (start < SMB5_USB_CONN_TEMP_MIN_C)
+		return SMB5_USB_CONN_DERATE_START_MC;
+	return min(start * 1000, SMB5_USB_CONN_DERATE_START_MC);
+}
+
+static bool smb5_connector_delta(struct smb_chip *chip, int temp_mc)
+{
+	int gap = READ_ONCE(smb5_usb_interval_temp);
+
+	lockdep_assert_held(&chip->dash_icl.lock);
+	if (gap < SMB5_USB_INTERVAL_MIN_C || gap > SMB5_USB_INTERVAL_MAX_C)
+		gap = SMB5_USB_INTERVAL_MAX_C;
+	return chip->therm.sampled && temp_mc >= SMB5_USB_CONN_INTERVAL_BASE_MC &&
+	       temp_mc - chip->therm.temp_decic * 100 >= gap * 1000;
+}
+
+/* Confirm a rapid rise without sleeping under the charger lock. */
+static int smb5_connector_sample(struct smb_chip *chip, int *temp_mc, bool *trip)
+{
+	int threshold = SMB5_USB_CONN_HOT_MC;
+	int ret, i;
+
+	lockdep_assert_held(&chip->usb_conn_lock);
+	ret = smb5_read_usb_conn_temp_mc(chip, temp_mc);
+	*trip = *temp_mc >= threshold;
+	if (ret || chip->usb_therm_hot) {
+		chip->usb_history.valid = false;
+		return ret;
+	}
+
+	scoped_guard(mutex, &chip->dash_icl.lock) {
+		if (smb5_connector_rising(&chip->usb_history, *temp_mc,
+					  ktime_to_ms(ktime_get_boottime())) &&
+		    smb5_connector_delta(chip, *temp_mc))
+			threshold = min(threshold, chip->usb_history.base_mc + SMB5_USB_RISE_MC);
+	}
+
+	*trip = *temp_mc >= threshold;
+	if (!*trip || *temp_mc >= SMB5_USB_CONN_EMERGENCY_MC)
+		return 0;
+
+	for (i = 0; i < 2; i++) {
+		int next;
+
+		usleep_range(5000, 6000);
+		ret = smb5_read_usb_conn_temp_mc(chip, &next);
+		if (ret) {
+			chip->usb_history.valid = false;
+			return ret;
+		}
+		*temp_mc = next;
+		if (next < threshold) {
+			*trip = false;
+			break;
+		}
+	}
+	return 0;
+}
+
+static void smb5_latch_connector_hot(struct smb_chip *chip)
+{
+	int ret, err;
+
+	lockdep_assert_held(&chip->dash_icl.lock);
+	if (!chip->usb_therm_hot)
+		dev_warn(chip->dev, "USB connector at %d mC, stopping power transfer\n",
+			 chip->usb_temp_mc);
+	chip->usb_therm_hot = true;
+	chip->usb_conn_limit_ua = 0;
+	ret = smb5_sync_input_suspend_locked(chip);
+	err = smb5_sync_charge_enable_locked(chip);
+	if (ret || err)
+		dev_warn_ratelimited(chip->dev, "USB thermal suspend: %d, charge: %d\n",
+				     ret, err);
+}
+
+static bool smb5_connector_update(struct smb_chip *chip, int temp_mc, bool fault, bool trip)
+{
+	bool was_hot, changed;
+	unsigned int limit;
+	int ret;
+
+	lockdep_assert_held(&chip->usb_conn_lock);
+	guard(mutex)(&chip->dash_icl.lock);
+	was_hot = chip->usb_therm_hot;
+	changed = fault != chip->usb_therm_fault || (!chip->usb_conn_sampled && !fault);
+	chip->usb_therm_fault = fault;
+	chip->usb_conn_sampled = !fault;
+	chip->usb_temp_mc = temp_mc;
+
+	if (was_hot && !fault && !trip && temp_mc < SMB5_USB_CONN_RECOVER_MC &&
+	    !smb5_connector_delta(chip, temp_mc)) {
+		ret = smb5_set_usb_vbus_cutoff_locked(chip, false);
+		if (!ret) {
+			chip->usb_therm_hot = false;
+			/* Check the cell again before resuming charging. */
+			chip->charge_guard_state = SMB5_CHARGE_GUARD_RESTORE;
+			changed = true;
+		}
+	}
+	if (trip || chip->usb_therm_hot) {
+		smb5_latch_connector_hot(chip);
+		return changed || !was_hot;
+	}
+
+	limit = smb5_connector_limit(temp_mc, smb5_connector_start_mc(),
+				     chip->max_fcc_ua, was_hot ? UINT_MAX : chip->usb_conn_limit_ua);
+	if (fault)
+		limit = SDP_CURRENT_UA;
+	else if (smb5_connector_delta(chip, temp_mc))
+		limit = min(limit, 1500000U);
+
+	changed |= chip->usb_conn_limit_ua != limit;
+	chip->usb_conn_limit_ua = limit;
+	if (changed || chip->usb_therm_input_fault) {
+		smb5_usb_therm_sync_limits_locked(chip);
+		if (was_hot && smb5_sync_input_suspend_locked(chip))
+			chip->usb_therm_input_fault = true;
+	}
+	return changed;
+}
+
 static void smb5_usb_therm_work(struct work_struct *work)
 {
 	struct smb_chip *chip = container_of(to_delayed_work(work),
 					     struct smb_chip, usb_therm_work);
-	unsigned int otg_reg = 0;
-	int present = 0, temp_mc = 0, ret;
-	unsigned long delay = msecs_to_jiffies(SMB5_USB_THERM_HOT_POLL_MS);
-	bool otg_active, keep_polling = false;
-	bool changed = false, first_sample = false, cutoff_pending, input_fault;
-	bool protect_disabled = READ_ONCE(smb5_disable_connector_protect) != 0;
+	unsigned int otg_reg, delay;
+	bool otg_active, changed, trip, cutoff_pending, input_fault;
+	int present, temp_mc, ret;
 
 	guard(mutex)(&chip->usb_conn_lock);
 	if (smb5_get_usb_present(chip, &present))
 		present = 1;
-	otg_active = !regmap_read(chip->regmap, chip->base + SMB5_DCDC_CMD_OTG,
-				  &otg_reg) &&
-		     !!(otg_reg & SMB5_OTG_EN_BIT);
-
+	otg_active = regmap_read(chip->regmap, chip->base + SMB5_DCDC_CMD_OTG,
+				 &otg_reg) || (otg_reg & SMB5_OTG_EN_BIT);
 	if (!present && !otg_active && !chip->usb_therm_hot &&
 	    !chip->usb_therm_fault && !chip->usb_therm_input_fault &&
-	    !chip->usb_source_pending && chip->usb_conn_fcc_ua == UINT_MAX)
+	    !chip->usb_source_pending) {
+		chip->usb_history.valid = false;
 		return;
-
-	input_fault = chip->usb_therm_input_fault;
-	if (protect_disabled) {
-		scoped_guard(mutex, &chip->dash_icl.lock) {
-			first_sample = !chip->usb_conn_sampled;
-			chip->usb_conn_sampled = true;
-			if (chip->usb_therm_hot || chip->usb_vbus_disconnected) {
-				ret = smb5_set_usb_vbus_cutoff_locked(chip, false);
-				if (ret) {
-					dev_warn_ratelimited(chip->dev,
-							     "USB VBUS restore failed: %d\n", ret);
-				} else {
-					chip->usb_therm_hot = false;
-					changed = true;
-					smb5_sync_charge_enable_locked(chip);
-				}
-			}
-			if (chip->usb_therm_fault) {
-				chip->usb_therm_fault = false;
-				changed = true;
-			}
-			if (chip->usb_conn_fcc_ua != UINT_MAX) {
-				chip->usb_conn_fcc_ua = UINT_MAX;
-				changed = true;
-			}
-			if ((changed || chip->usb_therm_input_fault) &&
-			    !chip->usb_therm_hot) {
-				smb5_usb_therm_sync_limits_locked(chip);
-				smb5_sync_input_suspend_locked(chip);
-			}
-			keep_polling = chip->usb_therm_hot;
-		}
-	} else {
-		ret = smb5_read_usb_conn_temp_mc(chip, &temp_mc);
-		if (!ret) {
-			int conn_temp_c = READ_ONCE(smb5_usb_connector_temp);
-			int interval_temp_c = READ_ONCE(smb5_usb_interval_temp);
-			int derate_start_mc = SMB5_USB_CONN_DERATE_START_MC;
-
-			if (conn_temp_c >= SMB5_USB_CONN_TEMP_MIN_C &&
-			    conn_temp_c <= SMB5_USB_CONN_TEMP_MAX_C)
-				derate_start_mc = min(conn_temp_c * 1000,
-						      SMB5_USB_CONN_DERATE_END_MC - 1000);
-
-			scoped_guard(mutex, &chip->dash_icl.lock) {
-				unsigned int conn_fcc_ua = chip->usb_conn_fcc_ua;
-				bool interval_hot = false;
-
-				if (interval_temp_c >= SMB5_USB_INTERVAL_MIN_C &&
-				    interval_temp_c <= SMB5_USB_INTERVAL_MAX_C &&
-				    chip->therm.sampled &&
-				    temp_mc >= SMB5_USB_CONN_INTERVAL_BASE_MC &&
-				    temp_mc - chip->therm.temp_decic * 100 >=
-				    interval_temp_c * 1000)
-					interval_hot = true;
-
-				first_sample = !chip->usb_conn_sampled;
-				chip->usb_conn_sampled = true;
-				changed = chip->usb_therm_fault;
-				chip->usb_therm_fault = false;
-				if (temp_mc >= SMB5_USB_CONN_HOT_MC) {
-					if (!chip->usb_therm_hot) {
-						dev_warn(chip->dev,
-							 "USB connector overtemp (%d mC), cutting off charging and OTG\n",
-							 temp_mc);
-						chip->usb_therm_hot = true;
-						changed = true;
-					}
-					conn_fcc_ua = 0;
-					smb5_sync_input_suspend_locked(chip);
-					smb5_sync_charge_enable_locked(chip);
-				} else if (chip->usb_therm_hot &&
-					   temp_mc < SMB5_USB_CONN_RECOVER_MC) {
-					ret = smb5_set_usb_vbus_cutoff_locked(chip, false);
-					if (ret) {
-						dev_warn_ratelimited(chip->dev,
-								     "USB VBUS restore failed: %d\n",
-								     ret);
-					} else {
-						dev_info(chip->dev,
-							 "USB connector cooled (%d mC), restoring charging path\n",
-							 temp_mc);
-						chip->usb_therm_hot = false;
-						conn_fcc_ua = UINT_MAX;
-						changed = true;
-						smb5_sync_charge_enable_locked(chip);
-					}
-				} else if (!chip->usb_therm_hot) {
-					if (temp_mc >= derate_start_mc) {
-						unsigned int range = SMB5_USB_CONN_DERATE_END_MC -
-								     derate_start_mc;
-						unsigned int span = temp_mc - derate_start_mc;
-						unsigned int min_ua = SMB5_USB_CONN_DERATE_MIN_UA;
-						unsigned int max_ua = chip->max_fcc_ua;
-						unsigned int drop_ua = max(max_ua, min_ua) - min_ua;
-
-						drop_ua = div_u64((u64)drop_ua *
-								  min(span, range), range);
-						conn_fcc_ua = rounddown(max_ua - drop_ua,
-									(unsigned int)
-									SMB5_FCC_STEP_UA);
-					} else if (interval_hot) {
-						conn_fcc_ua = SMB5_USB_CONN_DERATE_MIN_UA;
-					} else if (temp_mc < derate_start_mc -
-							     SMB5_USB_CONN_DERATE_HYST_MC) {
-						conn_fcc_ua = UINT_MAX;
-					}
-				}
-
-				if (conn_fcc_ua != chip->usb_conn_fcc_ua ||
-				    changed || chip->usb_therm_input_fault) {
-					chip->usb_conn_fcc_ua = conn_fcc_ua;
-					if (!chip->usb_therm_hot) {
-						smb5_usb_therm_sync_limits_locked(chip);
-						smb5_sync_input_suspend_locked(chip);
-					}
-				}
-				keep_polling = present || otg_active ||
-					       chip->usb_therm_hot ||
-					       chip->usb_conn_fcc_ua != UINT_MAX;
-				if (chip->usb_therm_hot ||
-				    temp_mc >= derate_start_mc || interval_hot)
-					delay = msecs_to_jiffies(SMB5_USB_THERM_HOT_POLL_MS);
-				else if (chip->usb_conn_fcc_ua != UINT_MAX)
-					delay = msecs_to_jiffies(SMB5_USB_THERM_POLL_MS);
-				else
-					delay = round_jiffies_relative(10 * HZ);
-			}
-		} else {
-			scoped_guard(mutex, &chip->dash_icl.lock) {
-				changed = !chip->usb_therm_fault;
-				chip->usb_therm_fault = true;
-				if (chip->usb_therm_hot)
-					smb5_sync_input_suspend_locked(chip);
-				else
-					smb5_usb_therm_sync_limits_locked(chip);
-			}
-			keep_polling = true;
-			delay = msecs_to_jiffies(SMB5_USB_THERM_HOT_POLL_MS);
-		}
 	}
 
+	input_fault = chip->usb_therm_input_fault;
+	ret = smb5_connector_sample(chip, &temp_mc, &trip);
+	changed = smb5_connector_update(chip, temp_mc, ret, trip);
 	changed |= input_fault != chip->usb_therm_input_fault;
+
 	cutoff_pending = chip->usb_therm_hot && chip->usb_vbus_cutoff &&
 			 !chip->usb_vbus_disconnected;
 	if (changed || chip->usb_source_pending || cutoff_pending ||
@@ -3854,8 +3847,7 @@ static void smb5_usb_therm_work(struct work_struct *work)
 			    chip->usb_therm_fault || chip->usb_therm_input_fault))) {
 		ret = smb5_sync_usb_source(chip);
 		if (ret) {
-			dev_warn_ratelimited(chip->dev, "USB source policy failed: %d\n",
-					     ret);
+			dev_warn_ratelimited(chip->dev, "USB source policy failed: %d\n", ret);
 		} else if (cutoff_pending) {
 			guard(mutex)(&chip->dash_icl.lock);
 			ret = smb5_set_usb_vbus_cutoff_locked(chip, true);
@@ -3864,15 +3856,18 @@ static void smb5_usb_therm_work(struct work_struct *work)
 		}
 	}
 
-	if (changed || first_sample) {
+	if (changed) {
 		power_supply_changed(chip->chg_psy);
 		if (chip->batt_psy)
 			power_supply_changed(chip->batt_psy);
 	}
 
-	if (keep_polling || chip->usb_source_pending || chip->usb_therm_input_fault)
-		queue_delayed_work(system_power_efficient_wq,
-				   &chip->usb_therm_work, delay);
+	delay = temp_mc >= SMB5_USB_CONN_INTERVAL_BASE_MC ?
+		SMB5_USB_THERM_HOT_POLL_MS : SMB5_USB_THERM_POLL_MS;
+	if (chip->usb_therm_hot || chip->usb_therm_fault)
+		delay = SMB5_USB_THERM_POLL_MS;
+	queue_delayed_work(system_power_efficient_wq, &chip->usb_therm_work,
+			   msecs_to_jiffies(delay));
 }
 
 static void smb5_disable_delayed_work(void *data)
@@ -4592,7 +4587,7 @@ static int smb_probe(struct platform_device *pdev)
 	chip->last_icl_raw = -1;
 	chip->max_fcc_ua = SMB5_FCC_DEFAULT_MAX_UA;
 	chip->max_fv_uv = SMB5_FLOAT_VOLTAGE_DEFAULT_UV;
-	chip->usb_conn_fcc_ua = UINT_MAX;
+	chip->usb_conn_limit_ua = UINT_MAX;
 	chip->batt_limits = of_machine_is_compatible("oneplus,guacamoleb") ?
 			    &guacamoleb_limits : &guacamole_limits;
 	chip->therm.band = SMB5_THERM_NORMAL;

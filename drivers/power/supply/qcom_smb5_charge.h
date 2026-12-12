@@ -122,4 +122,44 @@ smb5_interpolate_charge(const struct smb5_charge_curve *curve, int decic, unsign
 	return result;
 }
 
+#define SMB5_USB_CONN_DERATE_START_MC	45000
+#define SMB5_USB_CONN_DERATE_END_MC	56000
+#define SMB5_USB_CONN_DERATE_HYST_MC	2000
+#define SMB5_USB_CONN_RECOVER_MC	45000
+#define SMB5_USB_CONN_HOT_MC		57000
+#define SMB5_USB_CONN_EMERGENCY_MC	60000
+#define SMB5_USB_RISE_MC		3000
+#define SMB5_USB_RISE_WINDOW_MS		1500
+
+struct smb5_connector_history {
+	s64 start_ms;
+	int base_mc;
+	bool valid;
+};
+
+static inline bool smb5_connector_rising(struct smb5_connector_history *hist, int mc, s64 ms)
+{
+	if (!hist->valid || mc < hist->base_mc || ms - hist->start_ms > SMB5_USB_RISE_WINDOW_MS) {
+		hist->start_ms = ms;
+		hist->base_mc = mc;
+		hist->valid = true;
+	}
+	return mc - hist->base_mc >= SMB5_USB_RISE_MC;
+}
+
+static inline unsigned int smb5_connector_limit(int mc, int start_mc,
+						unsigned int max_ua, unsigned int last_ua)
+{
+	unsigned int ma;
+
+	if (mc < start_mc - SMB5_USB_CONN_DERATE_HYST_MC)
+		return UINT_MAX;
+	if (mc < start_mc)
+		return last_ua;
+
+	ma = fixp_linear_interpolate(start_mc, max_ua / 1000, SMB5_USB_CONN_DERATE_END_MC,
+				     500, min(mc, SMB5_USB_CONN_DERATE_END_MC));
+	return rounddown(ma * 1000, SMB5_ICL_STEP_UA);
+}
+
 #endif
