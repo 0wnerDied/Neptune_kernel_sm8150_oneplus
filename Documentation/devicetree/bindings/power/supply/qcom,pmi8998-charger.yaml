@@ -43,17 +43,26 @@ properties:
 
   io-channels:
     minItems: 2
-    items:
-      - description: USB input current or current-sense voltage measurement
-      - description: USB input voltage measurement
-      - description: Intermediate charge voltage measurement on SMB5
+    maxItems: 6
+    description: |
+      USB input current sense and voltage, followed by MID on SMB5.
+      OnePlus 7 boards use calibrated connector, skin and PMIC die
+      temperatures in millicelsius.
 
   io-channel-names:
-    minItems: 2
-    items:
-      - const: usbin_i
-      - const: usbin_v
-      - const: mid_voltage
+    oneOf:
+      - minItems: 2
+        items:
+          - const: usbin_i
+          - const: usbin_v
+          - const: mid_voltage
+      - items:
+          - const: usbin_i
+          - const: usbin_v
+          - const: mid_voltage
+          - const: usb-connector
+          - const: skin-therm
+          - const: die-temp
 
   monitored-battery: true
 
@@ -151,6 +160,21 @@ required:
 
 allOf:
   - $ref: power-supply.yaml#
+  - if:
+      properties:
+        io-channel-names:
+          contains:
+            enum: [usb-connector, usb_temp_adc]
+    then:
+      properties:
+        compatible:
+          const: qcom,pm8150b-charger
+        io-channels:
+          minItems: 6
+    else:
+      properties:
+        io-channels:
+          maxItems: 3
   - if:
       properties:
         compatible:
