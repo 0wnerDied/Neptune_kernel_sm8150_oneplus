@@ -97,24 +97,24 @@ static __always_inline enum lru_list folio_lru_list(const struct folio *folio)
 
 #ifdef CONFIG_LRU_GEN
 
+DECLARE_STATIC_KEY_FALSE(lru_switch);
+
 static inline bool lru_gen_switching(void)
 {
-	DECLARE_STATIC_KEY_FALSE(lru_switch);
-
 	return static_branch_unlikely(&lru_switch);
 }
 #ifdef CONFIG_LRU_GEN_ENABLED
+DECLARE_STATIC_KEY_TRUE(lru_gen_caps[NR_LRU_GEN_CAPS]);
+
 static inline bool lru_gen_enabled(void)
 {
-	DECLARE_STATIC_KEY_TRUE(lru_gen_caps[NR_LRU_GEN_CAPS]);
-
 	return static_branch_likely(&lru_gen_caps[LRU_GEN_CORE]);
 }
 #else
+DECLARE_STATIC_KEY_FALSE(lru_gen_caps[NR_LRU_GEN_CAPS]);
+
 static inline bool lru_gen_enabled(void)
 {
-	DECLARE_STATIC_KEY_FALSE(lru_gen_caps[NR_LRU_GEN_CAPS]);
-
 	return static_branch_unlikely(&lru_gen_caps[LRU_GEN_CORE]);
 }
 #endif
