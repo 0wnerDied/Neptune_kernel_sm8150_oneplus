@@ -25,6 +25,10 @@ properties:
   reset-gpios:
     maxItems: 1
 
+  firmware-name:
+    maxItems: 1
+    description: Samsung TFIS image used to check the running firmware version.
+
   avdd-supply: true
   vdd-supply: true
 
