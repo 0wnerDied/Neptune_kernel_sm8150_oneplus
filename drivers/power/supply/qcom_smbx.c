@@ -8,6 +8,7 @@
  * hardware found in pmi8998 and related PMICs.
  */
 
+#include <drm/panel-samsung-oneplus.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
@@ -401,6 +402,7 @@
 #define SMB5_FLOAT_VOLTAGE_STEP_UV			10000
 #define SMB5_FLOAT_VOLTAGE_DEFAULT_UV			4390000
 #define SMB5_DCP_ICL_UA					2000000
+#define SMB5_PANEL_ON_ICL_UA				2000000
 #define SMB5_CDP_ICL_UA					1500000
 #define SMB5_RP1P5_ICL_UA				1500000
 #define SMB5_RP3P0_ICL_UA				3000000
@@ -596,6 +598,7 @@ enum smb5_charge_guard_state {
  * @bms_psy:		Legacy BMS alias power supply
  * @fuel_gauge:		External battery fuel gauge
  * @battery_nb:		Notifier forwarding gauge and USB changes
+ * @panel_nb:		Refresh input current on a panel power change
  * @data_controller:	USB controller attached to the same physical port
  * @pd_supply:		USB Type-C supply for the same port
  * @dash_icl:		Temporary SMB5 input limit owned by Dash
@@ -655,6 +658,7 @@ struct smb_chip {
 	struct power_supply *bms_psy;
 	struct power_supply *fuel_gauge;
 	struct notifier_block battery_nb;
+	struct notifier_block panel_nb;
 	struct fwnode_handle *data_controller;
 	struct power_supply *pd_supply;
 	struct smb5_dash_icl dash_icl;
@@ -1685,12 +1689,28 @@ static const struct power_supply_desc smb5_pc_port_desc = {
 
 static char *smb5_guacamole_usb_consumers[] = { "pc_port" };
 
+static unsigned int smb5_dcp_icl_ua(const struct smb_chip *chip)
+{
+	return chip->is_guacamole ? DCP_CURRENT_UA : SMB5_DCP_ICL_UA;
+}
+
+static unsigned int smb5_panel_icl_ua(const struct smb_chip *chip)
+{
+	if (IS_REACHABLE(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC) &&
+	    samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON)
+		return SMB5_RP3P0_ICL_UA;
+
+	return SMB5_PANEL_ON_ICL_UA;
+}
+
 static int smb5_pd_write_icl(struct smb_chip *chip, unsigned int value)
 {
 	unsigned int actual;
 	int ret;
 
 	lockdep_assert_held(&chip->dash_icl.lock);
+	if (chip->is_guacamole)
+		value = min(value, smb5_panel_icl_ua(chip) / SMB5_ICL_STEP_UA);
 	if (chip->usb_therm_fault)
 		value = min(value, SDP_CURRENT_UA / (unsigned int)SMB5_ICL_STEP_UA);
 	if (READ_ONCE(chip->last_icl_raw) == (int)value) {
@@ -1953,6 +1973,9 @@ static int smb5_update_charge_limits_locked(struct smb_chip *chip)
 		return 0;
 
 	if (chip->pd_icl.state == SMB5_PD_ICL_ACTIVE) {
+		ret = smb5_pd_write_icl(chip, chip->pd_icl.current_ua / SMB5_ICL_STEP_UA);
+		if (ret)
+			return ret;
 		fcc_ua = smb5_effective_fcc_ua_locked(chip, chip->pd_icl.current_ua);
 		ret = smb5_write_fv_locked(chip, chip->therm.fv_uv);
 		if (ret)
@@ -1982,8 +2005,8 @@ static int smb5_update_charge_limits_locked(struct smb_chip *chip)
 		icl_ua = SMB5_RP3P0_ICL_UA;
 		fcc_ua = SMB5_RP3P0_ICL_UA;
 	} else if (usb_type == POWER_SUPPLY_USB_TYPE_DCP) {
-		icl_ua = SMB5_DCP_ICL_UA;
-		fcc_ua = SMB5_DCP_ICL_UA;
+		icl_ua = smb5_dcp_icl_ua(chip);
+		fcc_ua = icl_ua;
 	} else if (usb_type == POWER_SUPPLY_USB_TYPE_CDP) {
 		icl_ua = SMB5_CDP_ICL_UA;
 		fcc_ua = SMB5_CDP_ICL_UA;
@@ -2044,7 +2067,7 @@ static int smb5_pd_restore_icl(struct smb_chip *chip)
 		if (snk_stat & SMB5_SNK_RP_3P0_BIT)
 			fallback = SMB5_RP3P0_ICL_UA;
 		else if (type == POWER_SUPPLY_USB_TYPE_DCP)
-			fallback = SMB5_DCP_ICL_UA;
+			fallback = smb5_dcp_icl_ua(chip);
 		else if (type == POWER_SUPPLY_USB_TYPE_CDP)
 			fallback = SMB5_CDP_ICL_UA;
 		else if (snk_stat & SMB5_SNK_RP_1P5_BIT)
@@ -3417,6 +3440,19 @@ static void smb5_put_guard_info(void *data)
 	power_supply_put_battery_info(chip->chg_psy, chip->batt_info);
 }
 
+static int smb5_panel_changed(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct smb_chip *chip = container_of(nb, struct smb_chip, panel_nb);
+
+	smb5_schedule_charge_guard(chip);
+	return NOTIFY_OK;
+}
+
+static void smb5_unregister_panel_notifier(void *data)
+{
+	samsung_oneplus_panel_unregister_notifier(data);
+}
+
 static int smb5_register_charge_guard(struct smb_chip *chip)
 {
 	const struct power_supply_battery_info *info;
@@ -3515,10 +3551,7 @@ static void smb5_usb_therm_sync_limits_locked(struct smb_chip *chip)
 	int ret = 0, err;
 
 	lockdep_assert_held(&chip->dash_icl.lock);
-	if (chip->pd_icl.state == SMB5_PD_ICL_ACTIVE) {
-		raw = chip->pd_icl.current_ua / SMB5_ICL_STEP_UA;
-		ret = smb5_pd_write_icl(chip, raw);
-	} else if (chip->usb_therm_fault) {
+	if (chip->pd_icl.state != SMB5_PD_ICL_ACTIVE && chip->usb_therm_fault) {
 		if (chip->dash_icl.owner || chip->dash_icl.charge_steps) {
 			ret = -EBUSY;
 		} else {
@@ -4312,6 +4345,16 @@ static int smb5_register_battery_supply(struct smb_chip *chip)
 		ret = smb5_register_charge_guard(chip);
 		if (ret)
 			return dev_err_probe(chip->dev, ret, "battery charge protection\n");
+		if (chip->batt_info && IS_REACHABLE(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)) {
+			chip->panel_nb.notifier_call = smb5_panel_changed;
+			ret = samsung_oneplus_panel_register_notifier(&chip->panel_nb);
+			if (ret)
+				return ret;
+			ret = devm_add_action_or_reset(chip->dev, smb5_unregister_panel_notifier,
+						       &chip->panel_nb);
+			if (ret)
+				return ret;
+		}
 	}
 #endif
 
