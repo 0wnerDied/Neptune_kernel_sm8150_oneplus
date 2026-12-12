@@ -774,9 +774,13 @@ static int s6e3fc2x01_program_hbm(struct samsung_oneplus_dsc *ctx, bool enable, 
 	}
 
 	if (enable)
-		return samsung_oneplus_dsc_run_hbm(ctx, optical_on, ARRAY_SIZE(optical_on));
-	return samsung_oneplus_dsc_run_hbm(ctx, s6e3fc2x01_optical_off,
-						    ARRAY_SIZE(s6e3fc2x01_optical_off));
+		return samsung_oneplus_dsc_send_cmd_set(ctx, optical_on, ARRAY_SIZE(optical_on),
+							 doze ? MIPI_DSI_MSG_USE_LPM : 0);
+
+	/* Both the normal and AOD optical release sequences use LP mode. */
+	return samsung_oneplus_dsc_send_cmd_set(ctx, s6e3fc2x01_optical_off,
+						 ARRAY_SIZE(s6e3fc2x01_optical_off),
+						 MIPI_DSI_MSG_USE_LPM);
 }
 
 static int samsung_oneplus_dsc_program_hbm(struct samsung_oneplus_dsc *ctx,
