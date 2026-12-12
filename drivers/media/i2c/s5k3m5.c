@@ -135,8 +135,8 @@ static const char * const s5k3m5_supply_names[] = {
 
 static const enum s5k3m5_supply s5k3m5_guacamole_power_order[] = {
 	S5K3M5_VDDA,
-	S5K3M5_VDDIO,
 	S5K3M5_VDDD,
+	S5K3M5_VDDIO,
 };
 
 struct s5k3m5 {
@@ -1948,6 +1948,7 @@ static void s5k3m5_guacamole_disable_supplies(struct s5k3m5 *s5k3m5)
 		}
 
 		s5k3m5->supplies_enabled--;
+		fsleep(USEC_PER_MSEC);
 	}
 
 	s5k3m5_guacamole_release_votes(s5k3m5);
@@ -1969,6 +1970,13 @@ static void s5k3m5_guacamole_assert_reset(struct s5k3m5 *s5k3m5)
 	if (ret)
 		dev_err(s5k3m5->dev, "failed to assert reset: %d\n", ret);
 
+	fsleep(USEC_PER_MSEC);
+}
+
+static void s5k3m5_guacamole_disable_clock(struct s5k3m5 *s5k3m5)
+{
+	s5k3m5_guacamole_assert_reset(s5k3m5);
+	clk_disable_unprepare(s5k3m5->mclk);
 	fsleep(USEC_PER_MSEC);
 }
 
@@ -2001,23 +2009,22 @@ static int s5k3m5_guacamole_power_on(struct s5k3m5 *s5k3m5)
 			goto disable_supplies;
 
 		s5k3m5->supplies_enabled++;
+		fsleep(USEC_PER_MSEC);
 	}
 
-	fsleep(5 * USEC_PER_MSEC);
-	ret = gpiod_set_value_cansleep(s5k3m5->reset_gpio, 0);
-	if (ret)
-		goto assert_reset;
-
-	fsleep(12 * USEC_PER_MSEC);
 	ret = clk_prepare_enable(s5k3m5->mclk);
 	if (ret)
-		goto assert_reset;
+		goto disable_supplies;
+	fsleep(USEC_PER_MSEC);
 
-	fsleep(10 * USEC_PER_MSEC);
+	ret = gpiod_set_value_cansleep(s5k3m5->reset_gpio, 0);
+	if (ret)
+		goto disable_clock;
+	fsleep(USEC_PER_MSEC);
 	return 0;
 
-assert_reset:
-	s5k3m5_guacamole_assert_reset(s5k3m5);
+disable_clock:
+	s5k3m5_guacamole_disable_clock(s5k3m5);
 disable_supplies:
 	s5k3m5_guacamole_disable_supplies(s5k3m5);
 	return ret;
@@ -2057,9 +2064,7 @@ static int s5k3m5_power_off(struct device *dev)
 	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
 
 	if (s5k3m5->vdda_input) {
-		clk_disable_unprepare(s5k3m5->mclk);
-		fsleep(USEC_PER_MSEC);
-		s5k3m5_guacamole_assert_reset(s5k3m5);
+		s5k3m5_guacamole_disable_clock(s5k3m5);
 		s5k3m5_guacamole_disable_supplies(s5k3m5);
 		return 0;
 	}
@@ -2128,6 +2133,7 @@ static int s5k3m5_probe(struct i2c_client *client)
 			return dev_err_probe(s5k3m5->dev, PTR_ERR(s5k3m5->vdda_input),
 					     "failed to get analogue input supply\n");
 
+		s5k3m5->supplies[S5K3M5_VDDD].init_load_uA = 1050000;
 		first_supply = S5K3M5_VDDA;
 	}
 
