@@ -1875,7 +1875,7 @@ config SM_LPASSCC_6115
 
 config SM_NPUCC_8150
 	bool "SM8150 Neural Processing Unit Clock Controller"
-	depends on ARCH_QCOM && QCOM_SMEM=y
+	depends on ARCH_QCOM && QCOM_SMEM=y && INTERCONNECT=y
 	select SM_GCC_8150
 	select QCOM_GDSC
 	help

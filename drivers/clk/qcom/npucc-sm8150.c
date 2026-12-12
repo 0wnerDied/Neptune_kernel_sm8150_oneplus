@@ -2,6 +2,7 @@
 /* Copyright (c) 2017-2020, The Linux Foundation. All rights reserved. */
 
 #include <linux/clk-provider.h>
+#include <linux/interconnect.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
 #include <linux/oneplus/guacamole.h>
@@ -459,6 +460,7 @@ static const struct qcom_cc_desc npu_cc_sm8150_desc = {
 static int npu_cc_sm8150_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct icc_path *config;
 	int ret;
 
 	ret = guacamole_select_iommus(dev->of_node);
@@ -472,7 +474,17 @@ static int npu_cc_sm8150_probe(struct platform_device *pdev)
 		npu_cc_npu_core_clk_src.freq_tbl = ftbl_npu_cc_npu_core_clk_src_sm8150_v2;
 	}
 
+	/* The NPU core cannot vote for this register path until it exists. */
+	config = devm_of_icc_get_by_index(dev, 0);
+	if (IS_ERR(config))
+		return dev_err_probe(dev, PTR_ERR(config), "missing configuration path\n");
+
+	ret = icc_set_bw(config, 0, kBps_to_icc(1));
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot enable configuration path\n");
+
 	ret = qcom_cc_probe(pdev, &npu_cc_sm8150_desc);
+	icc_set_bw(config, 0, 0);
 	if (ret)
 		return ret;
 
@@ -489,6 +501,8 @@ static struct platform_driver npu_cc_sm8150_driver = {
 	.probe = npu_cc_sm8150_probe,
 	.driver = {
 		.name = "sm8150-npucc",
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+		.suppress_bind_attrs = true,
 		.of_match_table = npu_cc_sm8150_match_table,
 	},
 };
