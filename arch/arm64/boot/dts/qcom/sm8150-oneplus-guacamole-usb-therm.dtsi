@@ -102,7 +102,7 @@
 		reg = <ADC5_AMUX_THM4_30K_PU>;
 		qcom,pre-scaling = <1 1>;
 		qcom,ratiometric;
-		qcom,hw-settle-time = <800>;
+		qcom,hw-settle-time = <1>;
 		label = "usb_connector_therm";
 	};
 };
