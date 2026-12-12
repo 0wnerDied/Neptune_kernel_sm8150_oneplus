@@ -646,6 +646,7 @@ static irqreturn_t dash_irq(int irq, void *data)
 
 static void dash_arm_irq(struct oneplus_dash *dash)
 {
+	dash->event = (struct dash_event){};
 	atomic_set(&dash->irq_state, DASH_IRQ_ARMED);
 	enable_irq(dash->irq);
 	if (dash->route == DASH_ROUTE_NORMAL && dash->input_supply && dash->tx_pins)
@@ -671,7 +672,6 @@ static int dash_start_application(struct oneplus_dash *dash)
 	ret = dash_reset(dash, true);
 	if (ret)
 		return ret;
-	dash->event = (struct dash_event){};
 	dash_release_gauge(dash, BQ27541_BUS_RETURN);
 	dash->running = true;
 	dash_arm_irq(dash);
@@ -835,6 +835,8 @@ static int dash_restore_route(struct oneplus_dash *dash, bool restart)
 
 	dash_set_state(false, false);
 	dash->adapter_update_pending = false;
+	dash->event = (struct dash_event){};
+	dash->gauge_file = NULL;
 	dash->route = DASH_ROUTE_RESTORE;
 	dash->running = false;
 	dash_mask_irq(dash);
@@ -1041,7 +1043,7 @@ restore:
 	restore_ret = dash_restore_rx(dash);
 	if (ret || restore_ret)
 		return ret ?: restore_ret;
-	dash->event = (struct dash_event){};
+	/* dashd keeps the same descriptor until it rearms the IRQ. */
 	atomic_set(&dash->irq_state, DASH_IRQ_MASKED);
 	return 0;
 }
@@ -1050,10 +1052,15 @@ static int dash_reject_fast_charge(struct oneplus_dash *dash, enum dash_mcu_even
 {
 	int ret;
 
+	if (dash->event.code != event)
+		return -ENODATA;
+
 	dash_set_state(false, false);
 	ret = dash_reply(dash, event, DASH_MCU_REJECT);
-	if (!ret && dash_holds_route(dash))
-		ret = dash_restore_route(dash, true);
+	if (dash_holds_route(dash))
+		return dash_restore_route(dash, true) ?: ret;
+
+	dash_release_gauge(dash, BQ27541_BUS_RETURN);
 	return ret;
 }
 
@@ -1215,11 +1222,7 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 				return ret ?: err;
 			}
 		}
-		ret = dash_reject_fast_charge(dash, DASH_MCU_FAST_PRESENT);
-		if (ret)
-			return ret;
-		dash_release_gauge(dash, BQ27541_BUS_RETURN);
-		return err;
+		return dash_reject_fast_charge(dash, DASH_MCU_FAST_PRESENT) ?: err;
 	case DASH_NOTIFY_FAST_ABSENT:
 		if (arg == cmd + 2)
 			return 0;
@@ -1262,11 +1265,7 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (!dash->adapter_update_pending)
 			return -ENODATA;
 		dash->adapter_update_pending = false;
-		ret = dash_reject_fast_charge(dash, DASH_MCU_ADAPTER_UPDATE);
-		if (ret)
-			return ret;
-		dash_release_gauge(dash, BQ27541_BUS_RETURN);
-		return 0;
+		return dash_reject_fast_charge(dash, DASH_MCU_ADAPTER_UPDATE);
 	case DASH_NOTIFY_ALLOW_READING_IIC:
 		if (arg != cmd + 1)
 			return -EINVAL;
@@ -1297,7 +1296,6 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			break;
 		}
 
-		dash->event = (struct dash_event){};
 		if (!dash_charge_prepared(dash))
 			dash_release_gauge(dash, BQ27541_BUS_RETURN);
 		if (dash->tx_pins) {
@@ -1319,7 +1317,7 @@ static long dash_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	}
 
 rearm_failed:
-	if (dash_charge_prepared(dash))
+	if (dash_holds_route(dash))
 		dash_resync_mcu(dash);
 	return ret;
 }
@@ -1390,9 +1388,6 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 	event = dash->route == DASH_ROUTE_VERSION ? DASH_DAEMON_ADAPTER_ID : frame;
 	switch (event) {
 	case DASH_MCU_FAST_ABSENT:
-		if (dash->route != DASH_ROUTE_CHARGING)
-			dash_release_gauge(dash, BQ27541_BUS_RETURN);
-		fallthrough;
 	case DASH_MCU_FAST_PRESENT:
 	case DASH_MCU_GAUGE_READY:
 		break;
@@ -1408,7 +1403,7 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 	dash->event = (struct dash_event){ .file = file, .code = event };
 	ret = sizeof(frame);
 out:
-	if (ret < 0 && dash_charge_prepared(dash))
+	if (ret < 0 && dash_holds_route(dash))
 		dash_resync_mcu(dash);
 	mutex_unlock(&dash->lock);
 	return ret;
