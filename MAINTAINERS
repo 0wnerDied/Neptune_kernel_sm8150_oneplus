@@ -22762,7 +22762,12 @@ F:	drivers/power/supply/qcom_smb5_charge*
 F:	drivers/power/supply/qcom_smbx.c
 F:	include/linux/power/qcom_smb5.h
 
+QUALCOMM PM8150B HAPTICS
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/input/qcom,pm8150b-haptics.yaml
 F:	drivers/input/misc/pm8150b-haptics.c
+
 QUALCOMM PPE DRIVER
 M:	Luo Jie <jie.luo@oss.qualcomm.com>
 L:	netdev@vger.kernel.org
