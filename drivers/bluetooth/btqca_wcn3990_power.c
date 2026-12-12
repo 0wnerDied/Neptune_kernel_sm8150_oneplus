@@ -19,7 +19,6 @@
 #define BT_CMD_CHIPSET_VERS	0xbfae
 #define BT_CMD_CHECK_SW_CTRL	0xbfb0
 #define BT_CMD_GETVAL_POWER_SRCS	0xbfb1
-#define BT_CMD_CONFIG_TCS	0xbfc0
 
 enum qca_btpower_request {
 	BT_POWER_OFF,
@@ -31,7 +30,6 @@ enum qca_btpower_source {
 	BT_SW_CTRL_GPIO = 1,
 	BT_VDD_PA_LDO = 8,
 	BT_VDD_CORE_LDO = 9,
-	BT_VDD_IO_LDO = 10,
 	BT_VDD_LDO = 11,
 	BT_POWER_SOURCE_COUNT = 14,
 };
@@ -39,17 +37,15 @@ enum qca_btpower_source {
 #define BT_POWER_SOURCE_UNAVAILABLE	(-2)
 #define BT_POWER_SOURCE_INACTIVE	(-1)
 
-/* The order and voltages follow the retail 18821 vendor DT. */
+/* The OnePlus 7 power driver enables and releases rails in this order. */
 static const struct {
 	const char *supply;
 	int voltage;
 	enum qca_btpower_source source;
-	bool optional;
 } qca_btpower_supplies[] = {
-	{ "vdd-io", 752000, BT_VDD_IO_LDO, true },
-	{ "vdd-core", 1800000, BT_VDD_CORE_LDO, false },
-	{ "vdd-pa", 1304000, BT_VDD_PA_LDO, false },
-	{ "vdd-ldo", 3312000, BT_VDD_LDO, false },
+	{ "vdd-core", 1800000, BT_VDD_CORE_LDO },
+	{ "vdd-pa", 1304000, BT_VDD_PA_LDO },
+	{ "vdd-ldo", 3312000, BT_VDD_LDO },
 };
 
 struct qca_btpower_rail {
@@ -92,15 +88,13 @@ EXPORT_SYMBOL_GPL(qca_wcn3990_is_powered);
 static int qca_btpower_disable(struct qca_btpower *power)
 {
 	int first_error = 0;
-	int i;
+	unsigned int i;
 
 	WRITE_ONCE(power->powered, false);
-	for (i = (int)ARRAY_SIZE(power->rails) - 1; i >= 0; i--) {
+	for (i = 0; i < ARRAY_SIZE(power->rails); i++) {
 		struct qca_btpower_rail *rail = &power->rails[i];
 		int ret = 0;
 
-		if (!rail->regulator)
-			continue;
 		if (rail->enabled) {
 			ret = regulator_disable(rail->regulator);
 			if (!ret)
@@ -128,7 +122,7 @@ static int qca_btpower_enable(struct qca_btpower *power)
 		int voltage = qca_btpower_supplies[i].voltage;
 		enum qca_btpower_source source = qca_btpower_supplies[i].source;
 
-		if (!rail->regulator || rail->enabled)
+		if (rail->enabled)
 			continue;
 
 		ret = regulator_set_voltage(rail->regulator, voltage, voltage);
@@ -167,8 +161,6 @@ static void qca_btpower_read_sources(struct qca_btpower *power, s32 *values)
 		struct qca_btpower_rail *rail = &power->rails[i];
 		enum qca_btpower_source source = qca_btpower_supplies[i].source;
 
-		if (!rail->regulator)
-			continue;
 		live[source] = BT_POWER_SOURCE_INACTIVE;
 		if (rail->enabled && regulator_is_enabled(rail->regulator) > 0)
 			live[source] = regulator_get_voltage(rail->regulator);
@@ -208,8 +200,6 @@ static long qca_btpower_ioctl(struct file *file, unsigned int cmd, unsigned long
 		case BT_CMD_GETVAL_POWER_SRCS:
 			qca_btpower_read_sources(power, values);
 			break;
-		case BT_CMD_CONFIG_TCS:
-			return 0;
 		default:
 			return -EINVAL;
 		}
@@ -299,12 +289,8 @@ static int qca_btpower_probe(struct platform_device *pdev)
 		const char *name = qca_btpower_supplies[i].supply;
 		struct regulator *regulator = devm_regulator_get_optional(dev, name);
 
-		if (IS_ERR(regulator)) {
-			if (qca_btpower_supplies[i].optional &&
-			    PTR_ERR(regulator) == -ENODEV)
-				continue;
+		if (IS_ERR(regulator))
 			return dev_err_probe(dev, PTR_ERR(regulator), "get %s supply\n", name);
-		}
 		power->rails[i].regulator = regulator;
 	}
 	for (i = 0; i < BT_POWER_SOURCE_COUNT; i++)
