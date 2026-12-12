@@ -29,13 +29,12 @@ properties:
     description: Analog sensor supply
 
   vio-supply:
-    description: I/O supply
+    description: I/O supply when controlled by a separate regulator.
 
 required:
   - compatible
   - reg
   - vdd-supply
-  - vio-supply
 
 additionalProperties: false
 
