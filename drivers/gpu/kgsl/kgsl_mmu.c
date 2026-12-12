@@ -738,7 +738,7 @@ static int kgsl_mmu_dev_remove(struct platform_device *pdev)
 static const struct of_device_id mmu_match_table[] = {
 	{ .compatible = "qcom,kgsl-smmu-v2" },
 	{ .compatible = "qcom,smmu-kgsl-cb" },
-	{},
+	{ .compatible = "" },
 };
 
 /*

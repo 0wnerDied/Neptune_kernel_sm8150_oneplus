@@ -12,7 +12,8 @@
 #include "kgsl_pool.h"
 #include "kgsl_sharedmem.h"
 
-struct dentry *kgsl_debugfs_dir, *mempools_debugfs;
+struct dentry *kgsl_debugfs_dir;
+static struct dentry *mempools_debugfs;
 static struct dentry *proc_d_debugfs;
 
 static void kgsl_qdss_gfx_register_probe(struct kgsl_device *device)

@@ -15,11 +15,9 @@
 #include "kgsl_util.h"
 
 static struct devfreq_msm_adreno_tz_data adreno_tz_data = {
-	.bus = {
-		.max = 350,
-		.norm_ab_max = 300,
-		.floating = true,
-	},
+	.bus.max = 350,
+	.bus.norm_ab_max = 300,
+	.bus.floating = true,
 	.mod_percent = 100,
 	.fast_bus_hint = true,
 };
@@ -728,7 +726,7 @@ static void kgsl_pwrscale_passive_init(struct kgsl_device *device, struct platfo
 }
 #endif
 
-struct devfreq_simple_ondemand_data ondemand_data = {
+static struct devfreq_simple_ondemand_data ondemand_data = {
 	.upthreshold = 50,
 	.downdifferential = 10,
 };

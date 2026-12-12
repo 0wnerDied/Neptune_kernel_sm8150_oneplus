@@ -911,7 +911,7 @@ adreno_identify_gpu(struct platform_device *pdev, u32 *chipid)
 
 static const struct of_device_id adreno_match_table[] = {
 	{ .compatible = QCOM_KGSL_GPU_COMPATIBLE, .data = &device_3d0 },
-	{ },
+	{ .compatible = "" },
 };
 
 MODULE_DEVICE_TABLE(of, adreno_match_table);
