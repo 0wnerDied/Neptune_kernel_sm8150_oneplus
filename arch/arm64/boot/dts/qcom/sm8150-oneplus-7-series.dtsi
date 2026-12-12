@@ -28,14 +28,13 @@
 / {
 	aliases {
 		display0 = &framebuffer0;
-		hsuart0 = &uart13;
 		i2c0 = &i2c4;
 		i2c1 = &i2c1;
 		i2c2 = &aw8697_bus;
 		i2c3 = &i2c8;
 		i2c4 = &i2c9;
 		i2c5 = &i2c17;
-		serial0 = &uart2;
+		serial0 = &uart13;
 		usb0 = &usb_1_dwc3;
 	};
 
@@ -2068,14 +2067,7 @@
 
 &tlmm {
 	pinctrl-names = "default";
-	pinctrl-0 = <&stm6620_ship_mode_default>;
-
-	debug_uart_active: debug-uart-active-state {
-		pins = "gpio85", "gpio86";
-		function = "qup12";
-		drive-strength = <2>;
-		bias-disable;
-	};
+	pinctrl-0 = <&stm6620_ship_mode_default &debug_uart_idle>;
 
 	debug_uart_idle: debug-uart-idle-state {
 		pins = "gpio85", "gpio86";
@@ -2400,17 +2392,6 @@
 			bias-pull-up;
 		};
 	};
-};
-
-&uart2 {
-	interconnects = <&aggre2_noc MASTER_QUP_1 0 &config_noc SLAVE_QUP_1 0>,
-			<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_QUP_1 0>;
-	interconnect-names = "qup-core", "qup-config";
-	pinctrl-0 = <&debug_uart_active>;
-	pinctrl-1 = <&debug_uart_idle>;
-	pinctrl-2 = <&debug_uart_idle>;
-	pinctrl-names = "default", "sleep", "init";
-	status = "okay";
 };
 
 &uart13 {
