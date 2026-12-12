@@ -2294,6 +2294,18 @@
 			memory-region = <&adsp_rpc_remote_heap_mem>;
 			qcom,vmids = <QCOM_SCM_VMID_HLOS QCOM_SCM_VMID_MSS_MSA
 				      QCOM_SCM_VMID_SSC_Q6 QCOM_SCM_VMID_ADSP_Q6>;
+
+			compute-cb@3 {
+				dma-coherent;
+			};
+
+			compute-cb@4 {
+				dma-coherent;
+			};
+
+			compute-cb@5 {
+				dma-coherent;
+			};
 		};
 
 		apr {
@@ -2332,6 +2344,66 @@
 	interconnects = <&compute_noc MASTER_NPU 0
 			 &compute_noc SLAVE_CDSP_MEM_NOC 0>;
 	status = "okay";
+
+	glink-edge {
+		fastrpc {
+			compute-cb@1 {
+				dma-coherent;
+				oneplus,sm8150-v1-iommus =
+					<&apps_smmu 0x1401 0x2040>,
+					<&apps_smmu 0x1421 0x0>,
+					<&apps_smmu 0x2001 0x420>,
+					<&apps_smmu 0x2041 0x0>;
+			};
+
+			compute-cb@2 {
+				dma-coherent;
+				oneplus,sm8150-v1-iommus =
+					<&apps_smmu 0x2 0x3440>,
+					<&apps_smmu 0x22 0x3400>;
+			};
+
+			compute-cb@3 {
+				dma-coherent;
+				oneplus,sm8150-v1-iommus =
+					<&apps_smmu 0x3 0x3440>,
+					<&apps_smmu 0x1423 0x0>,
+					<&apps_smmu 0x2023 0x0>;
+			};
+
+			compute-cb@4 {
+				dma-coherent;
+				oneplus,sm8150-v1-iommus =
+					<&apps_smmu 0x4 0x3440>,
+					<&apps_smmu 0x24 0x3400>;
+			};
+
+			compute-cb@5 {
+				dma-coherent;
+				oneplus,sm8150-v1-iommus =
+					<&apps_smmu 0x5 0x3440>,
+					<&apps_smmu 0x25 0x3400>;
+			};
+
+			compute-cb@6 {
+				dma-coherent;
+				oneplus,sm8150-v1-iommus =
+					<&apps_smmu 0x6 0x3460>;
+			};
+
+			compute-cb@7 {
+				dma-coherent;
+				oneplus,sm8150-v1-iommus =
+					<&apps_smmu 0x7 0x3460>;
+			};
+
+			compute-cb@8 {
+				dma-coherent;
+				oneplus,sm8150-v1-iommus =
+					<&apps_smmu 0x8 0x3460>;
+			};
+		};
+	};
 };
 
 &slpi_smp2p {
