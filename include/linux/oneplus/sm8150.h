@@ -1,0 +1,63 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef _LINUX_ONEPLUS_SM8150_H
+#define _LINUX_ONEPLUS_SM8150_H
+
+#include <linux/of.h>
+#include <linux/sizes.h>
+
+#define ONEPLUS_SM8150_IPA_COUNTER	0x0c220000
+#define ONEPLUS_SM8150_IPA_COUNTER_SIZE	SZ_8K
+
+static inline bool oneplus_op7_pro_machine(void)
+{
+	return of_machine_is_compatible("oneplus,guacamole");
+}
+
+static inline bool oneplus_op7_machine(void)
+{
+	return of_machine_is_compatible("oneplus,guacamoleb");
+}
+
+static inline bool oneplus_sm8150_machine(void)
+{
+	/* Older OnePlus 7 Pro DTBs predate the family compatible. */
+	return of_machine_is_compatible("oneplus,sm8150") ||
+	       oneplus_op7_pro_machine();
+}
+
+static inline bool oneplus_sm8150_ipa_has_counter(const struct device_node *np)
+{
+	return IS_ENABLED(CONFIG_ARM64_4K_PAGES) &&
+	       of_device_is_compatible(np, "qcom,sm8150-ipa") &&
+	       oneplus_sm8150_machine();
+}
+
+/* ICE assigns these codes only on the Tavil Headset Jack input. */
+enum oneplus_headset_switch {
+	ONEPLUS_SW_HPHL_OVERCURRENT = 0x10,
+	ONEPLUS_SW_HPHR_OVERCURRENT = 0x11,
+};
+
+struct input_dev;
+
+#if IS_REACHABLE(CONFIG_POWER_RESET_QCOM_PON)
+struct input_dev *oneplus_sm8150_pon_input(struct device *parent);
+#else
+static inline struct input_dev *oneplus_sm8150_pon_input(struct device *parent)
+{
+	return NULL;
+}
+#endif
+
+struct devfreq_dev_profile;
+
+int oneplus_sm8150_revision(void);
+int oneplus_sm8150_bw_table(struct device *dev, bool ddr,
+			    struct devfreq_dev_profile *profile);
+int oneplus_sm8150_select_iommus(struct device_node *parent);
+int oneplus_sm8150_select_tbus(struct device_node *parent);
+
+struct clk;
+int oneplus_sm8150_ipa_set_qos(struct device *dev, struct clk *core);
+
+#endif
