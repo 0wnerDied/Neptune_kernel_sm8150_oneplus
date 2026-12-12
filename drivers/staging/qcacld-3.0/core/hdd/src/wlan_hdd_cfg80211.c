@@ -18169,21 +18169,16 @@ wlan_hdd_inform_bss_frame(struct hdd_adapter *adapter,
 	/* Android does not want the timestamp from the frame.
 	 * Instead it wants a monotonic increasing value
 	 */
-	bss_data.mgmt->u.probe_resp.timestamp = qdf_get_monotonic_boottime();
+	bss_data.mgmt->u.probe_resp.timestamp = cpu_to_le64(qdf_get_monotonic_boottime());
 
-	bss_data.mgmt->u.probe_resp.beacon_int = bss_desc->beaconInterval;
-	bss_data.mgmt->u.probe_resp.capab_info = bss_desc->capabilityInfo;
+	bss_data.mgmt->u.probe_resp.beacon_int = cpu_to_le16(bss_desc->beaconInterval);
+	bss_data.mgmt->u.probe_resp.capab_info = cpu_to_le16(bss_desc->capabilityInfo);
 
 	wlan_hdd_add_age_ie(bss_data.mgmt, &ie_length, bss_desc);
 
 	memcpy(bss_data.mgmt->u.probe_resp.variable, ie, ie_length);
-	if (bss_desc->fProbeRsp) {
-		bss_data.mgmt->frame_control |=
-			(u16) (IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_PROBE_RESP);
-	} else {
-		bss_data.mgmt->frame_control |=
-			(u16) (IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_BEACON);
-	}
+	bss_data.mgmt->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT |
+		(bss_desc->fProbeRsp ? IEEE80211_STYPE_PROBE_RESP : IEEE80211_STYPE_BEACON));
 
 	bss_data.chan = ieee80211_get_channel(wiphy, bss_desc->chan_freq);
 	if (!bss_data.chan) {
@@ -21076,11 +21071,11 @@ wlan_hdd_check_ht20_ht40_ind(struct hdd_context *hdd_ctx,
 	ucfg_mlme_is_override_ht20_40_24g(hdd_ctx->psoc,
 					  &is_override_ht20_40_24g);
 	if (is_override_ht20_40_24g &&
-	    !(req->ht_capa.cap_info & IEEE80211_HT_CAP_SUP_WIDTH_20_40))
+	    !(le16_to_cpu(req->ht_capa.cap_info) & IEEE80211_HT_CAP_SUP_WIDTH_20_40))
 		roam_profile->force_24ghz_in_ht20 = true;
 
 	if (is_override_ht20_40_24g)
-		hdd_nofl_debug("HT cap %x", req->ht_capa.cap_info);
+		hdd_nofl_debug("HT cap %x", le16_to_cpu(req->ht_capa.cap_info));
 }
 #else
 static inline void

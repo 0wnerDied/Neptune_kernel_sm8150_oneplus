@@ -5300,7 +5300,7 @@ int wlan_hdd_cfg80211_start_bss(struct hdd_adapter *adapter,
 
 	mgmt_frame = (struct ieee80211_mgmt *)beacon->head;
 
-	config->beacon_int = mgmt_frame->u.beacon.beacon_int;
+	config->beacon_int = le16_to_cpu(mgmt_frame->u.beacon.beacon_int);
 	config->dfs_cac_offload = hdd_ctx->dfs_cac_offload;
 
 	status = ucfg_policy_mgr_get_enable_overlap_chnl(hdd_ctx->psoc,
@@ -5400,8 +5400,8 @@ int wlan_hdd_cfg80211_start_bss(struct hdd_adapter *adapter,
 	tgt_dfs_set_tx_leakage_threshold(hdd_ctx->pdev);
 
 
-	config->privacy = (mgmt_frame->u.beacon.capab_info &
-			    WLAN_CAPABILITY_PRIVACY) ? true : false;
+	config->privacy = !!(le16_to_cpu(mgmt_frame->u.beacon.capab_info) &
+			      WLAN_CAPABILITY_PRIVACY);
 
 	(WLAN_HDD_GET_AP_CTX_PTR(adapter))->privacy = config->privacy;
 
