@@ -914,20 +914,22 @@ void gmu_core_process_trace_data(struct kgsl_device *device,
 	trace_hdr = trace->md->hostptr;
 	buffer = trace->md->hostptr;
 
-	ridx = readl(&trace_hdr->read_index);
-	widx = readl(&trace_hdr->write_index);
+	ridx = READ_ONCE(trace_hdr->read_index);
+	widx = READ_ONCE(trace_hdr->write_index);
 
 	if (ridx == widx)
 		return;
+
+	/* The GMU publishes its write index after filling the shared buffer. */
+	dma_rmb();
 
 	/*
 	 * Don't process any traces and force set read_index to write_index if
 	 * previously encountered invalid trace packet
 	 */
 	if (trace->reset_hdr) {
-		/* update read index to let f2h daemon to go to sleep */
-		writel(trace_hdr->write_index, &trace_hdr->read_index);
-		return;
+		ridx = widx;
+		goto publish;
 	}
 
 	/* start reading trace buffer data */
@@ -939,7 +941,7 @@ void gmu_core_process_trace_data(struct kgsl_device *device,
 
 		snprintf(str, sizeof(str),
 			"Invalid trace packet found at read index: %d resetting trace header\n",
-			trace_hdr->read_index);
+			ridx);
 		/*
 		 * GMU is not expected to write an invalid trace packet. This
 		 * condition can be true in case there is memory corruption. In
@@ -949,9 +951,9 @@ void gmu_core_process_trace_data(struct kgsl_device *device,
 		 */
 		dev_err_ratelimited(device->dev, "%s\n", str);
 		trace_kgsl_msg(str);
-		writel(trace_hdr->write_index, &trace_hdr->read_index);
 		trace->reset_hdr = true;
-		return;
+		ridx = widx;
+		goto publish;
 	}
 
 	size = TRACE_PKT_GET_SIZE(pkt->hdr);
@@ -976,12 +978,15 @@ void gmu_core_process_trace_data(struct kgsl_device *device,
 	stream_trace_data(device, pkt);
 done:
 	ridx = (ridx + size) % trace_hdr->payload_size;
-	writel(ridx, &trace_hdr->read_index);
+publish:
+	/* Complete packet reads before allowing the GMU to reuse the space. */
+	dma_mb();
+	WRITE_ONCE(trace_hdr->read_index, ridx);
 }
 
 bool gmu_core_is_trace_empty(struct gmu_trace_header *hdr)
 {
-	return (readl(&hdr->read_index) == readl(&hdr->write_index)) ? true : false;
+	return READ_ONCE(hdr->read_index) == READ_ONCE(hdr->write_index);
 }
 
 void gmu_core_trace_header_init(struct kgsl_gmu_trace *trace)
