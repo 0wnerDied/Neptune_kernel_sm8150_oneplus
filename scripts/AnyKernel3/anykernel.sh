@@ -4,7 +4,7 @@
 ## AnyKernel setup
 # begin properties
 properties() { '
-kernel.string=NeptuneKernel ICE-7.3.8 for OnePlus 7 Pro by 0wnerDied
+kernel.string=NeptuneKernel OOS12-7.3.8 for OnePlus 7 Pro by 0wnerDied
 do.devicecheck=1
 do.modules=0
 do.systemless=1
@@ -14,7 +14,7 @@ device.name1=OnePlus7Pro
 device.name2=guacamole
 device.name3=OnePlus7ProTMO
 device.name4=guacamolet
-supported.versions=14
+supported.versions=12 - 17
 '; } # end properties
 
 # shell variables
@@ -31,13 +31,23 @@ patch_vbmeta_flag=auto;
 verify_device_project() {
   local project prop
 
-  for prop in ro.boot.project_name ro.boot.prj_version; do
+  # ro.separate.soft identifies the regional ROM.
+  for prop in ro.boot.prjname ro.boot.prj_version ro.boot.project_name; do
     project=$(getprop "$prop" 2>/dev/null)
     [ -n "$project" ] && break
   done
   if [ -z "$project" ]; then
     project=$(tr ' ' '\n' < /proc/cmdline |
-      sed -nE 's/^androidboot\.(project_name|prj_version)=([0-9]+)$/\2/p' | head -n 1)
+      sed -nE 's/^(oplusboot|androidboot)\.(project_name|prjname|prj_version)=([0-9]+)$/\3/p' |
+      head -n 1)
+  fi
+  if [ -z "$project" ]; then
+    for prop in /proc/oplusVersion/prjName /proc/project_info/project_name; do
+      if [ -r "$prop" ]; then
+        read -r project < "$prop"
+        [ -n "$project" ] && break
+      fi
+    done
   fi
   if ! grep -Fqx -- "$project" "$home/guacamole-projects"; then
     abort "Unsupported OnePlus board project ($project). Aborting..."
@@ -55,6 +65,14 @@ read_le32() {
   set -- $bytes
   [ "$#" -eq 4 ] || return 1
   printf '%u\n' "$((0x${4}${3}${2}${1}))"
+}
+
+read_be32() {
+  local bytes
+
+  bytes=$(read_hex_bytes "$1" "$2" 4 | tr -d ' ')
+  [ "${#bytes}" -eq 8 ] || return 1
+  printf '%u\n' "$((0x$bytes))"
 }
 
 read_boot_page_size() {
@@ -123,7 +141,7 @@ verify_boot_header_v2() {
     abort "Unable to read boot image header_version. Aborting..."
   os_version=$(read_le32 "$bootimg" 44) || abort "Cannot read target Android version."
   os_version=$((os_version >> 25))
-  if [ "$os_version" -ne 11 ] && [ "$os_version" -ne 14 ]; then
+  if [ "$os_version" -lt 12 ] || [ "$os_version" -gt 17 ]; then
     abort "Unsupported Android version in target boot image ($os_version). Aborting..."
   fi
   if [ "$hdr_ver" -ne 2 ]; then
@@ -132,11 +150,17 @@ verify_boot_header_v2() {
 }
 
 verify_boot_device() {
-  local props="$split_img/prop.default" device
+  local props="$split_img/prop.default" device base
 
   "$bin/magiskboot" cpio "$split_img/ramdisk.cpio" "extract prop.default $props" ||
     abort "Missing target ramdisk properties. Aborting..."
   device=$(sed -n 's/^ro\.product\.vendor\.device=//p' "$props" | head -n 1)
+  if [ "$device" = msmnile ]; then
+    base=$(sed -n 's/^ro\.oplus\.version\.base=\([0-9]*\)\..*/\1/p' "$props" | head -n 1)
+    [ -s "$home/recovery_dtbo" ] && grep -Fqx -- "$base" "$home/oplus-base" ||
+      abort "Mismatched OxygenOS recovery base ($base). Aborting..."
+    return
+  fi
   sed -n 's/^device\.name[0-9]*=//p' "$home/anykernel.sh" | grep -Fqx -- "$device" ||
     abort "Unsupported target boot device ($device). Aborting..."
 }
@@ -163,19 +187,6 @@ verify_repacked_boot_memory() {
   if [ "$required" -gt "$((OOS11_EFI_RESERVATION_LIMIT))" ]; then
     abort "Repacked boot image needs $required bytes of ABL memory (limit $OOS11_EFI_RESERVATION_LIMIT). Aborting..."
   fi
-}
-
-prepare_raw_boot_template() {
-  local template="$1" page_size
-
-  page_size=$(read_boot_page_size "$bootimg") ||
-    abort "Invalid boot image page size. Aborting..."
-
-  # MagiskBoot inherits the kernel compression detected in its template.
-  cp -f "$bootimg" "$template" &&
-    dd if=/dev/zero of="$template" bs=1 seek="$page_size" count=8 \
-       conv=notrunc 2>/dev/null ||
-    abort "Unable to prepare raw kernel repack template. Aborting..."
 }
 
 write_guacamole_partition() (
@@ -282,24 +293,47 @@ split_boot
 verify_boot_header_v2
 [ -s "$split_img/ramdisk.cpio" ] || abort "Missing ramdisk in the target boot image. Aborting..."
 verify_boot_device
-boot_template="$bootimg"
-if [ -f "$home/Image" ]; then
-  boot_template="$split_img/boot-repack-template.img"
-  prepare_raw_boot_template "$boot_template"
-fi
 
 # Enforce Boot Header v2 separate Image + standalone dtb
 rm -f "$split_img/kernel_dtb"
 [ -s "$split_img/dtb" ] || abort "Missing standalone DTB in the target boot image. Aborting..."
-if [ -s "$split_img/recovery_dtbo" ] ||
-    "$bin/magiskboot" cpio "$split_img/ramdisk.cpio" \
+dtbo_count=$(read_be32 "$home/dtbo.img" 16) || abort "Missing DTBO entry count. Aborting..."
+if [ -s "$home/recovery_dtbo" ]; then
+  # H.30 and H.41 embed the unpadded table in boot for recovery.
+  [ -s "$split_img/recovery_dtbo" ] &&
+    [ "$(read_hex_bytes "$split_img/recovery_dtbo" 0 4)" = "d7 b7 ab 1e" ] &&
+    [ "$(read_be32 "$split_img/recovery_dtbo" 16)" = "$dtbo_count" ] &&
+    "$bin/magiskboot" cpio "$split_img/ramdisk.cpio" "exists first_stage_ramdisk/fstab.qcom" ||
+    abort "This package requires a matching OxygenOS recovery image. Aborting..."
+  size=$(read_be32 "$home/dtbo.img" 4) &&
+    [ "$size" -gt 32 ] && [ "$(wc -c < "$home/recovery_dtbo")" -eq "$size" ] &&
+    head -c "$size" "$home/dtbo.img" | cmp -s - "$home/recovery_dtbo" ||
+    abort "Recovery DTBO differs from the selected table. Aborting..."
+elif [ -s "$split_img/recovery_dtbo" ]; then
+  abort "OxygenOS recovery requires a system-as-root package. Aborting..."
+elif [ "$dtbo_count" -ne 10 ] && [ "$dtbo_count" -ne 11 ] &&
+     [ "$dtbo_count" -ne "$(wc -l < "$home/guacamole-projects")" ]; then
+  abort "Unexpected OOS12 DTBO entry count. Aborting..."
+elif [ -f "$home/vendor-fstab" ]; then
+  if "$bin/magiskboot" cpio "$split_img/ramdisk.cpio" \
       "exists first_stage_ramdisk/system/etc/fstab.qcom" ||
-    "$bin/magiskboot" cpio "$split_img/ramdisk.cpio" "exists first_stage_ramdisk/fstab.qcom"; then
-  abort "This package requires an OxygenOS 11 or Project ICE boot layout. Aborting..."
+      "$bin/magiskboot" cpio "$split_img/ramdisk.cpio" "exists first_stage_ramdisk/fstab.qcom"; then
+    abort "This package requires a vendor DT mount. Aborting..."
+  fi
+  "$bin/magiskboot" cpio "$split_img/ramdisk.cpio" \
+    "extract system/etc/recovery.fstab $split_img/recovery.fstab" &&
+    grep -q '^[^#].* /system .*first_stage_mount' "$split_img/recovery.fstab" ||
+    abort "Missing system mount in recovery fstab. Aborting..."
+else
+  "$bin/magiskboot" cpio "$split_img/ramdisk.cpio" \
+    "exists first_stage_ramdisk/system/etc/fstab.qcom" ||
+    "$bin/magiskboot" cpio "$split_img/ramdisk.cpio" "exists first_stage_ramdisk/fstab.qcom" ||
+    abort "This package requires a two-stage init ramdisk. Aborting..."
 fi
 
 # Install Boot Header v2 boot.img and companion identity dtbo.img
-repack_boot "$boot_template"
+# The ZIP supplies raw Image. Preserve the donor kernel compression.
+repack_boot "$bootimg"
 verify_repacked_boot_memory "$home/boot-new.img"
 write_guacamole_boot_pair
 ## end install
