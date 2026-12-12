@@ -23,6 +23,7 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/pm_opp.h>
+#include <linux/pstore_ram.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sched/clock.h>
 #include <linux/sizes.h>
@@ -3121,6 +3122,21 @@ static int ufshcd_init_cmd_priv(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 	return 0;
 }
 
+static inline void ufshcd_trace_discovery(struct scsi_cmnd *cmd, const char *stage)
+{
+	if (!IS_BUILTIN(CONFIG_SCSI_UFSHCD) || likely(system_state >= SYSTEM_RUNNING))
+		return;
+
+	switch (cmd->cmnd[0]) {
+	case INQUIRY:
+	case TEST_UNIT_READY:
+	case READ_CAPACITY:
+	case SERVICE_ACTION_IN_16:
+		ramoops_boot_trace("UFS %s lun=%llu tag=%d op=%#x\n", stage,
+				   cmd->device->lun, scsi_cmd_to_rq(cmd)->tag, cmd->cmnd[0]);
+	}
+}
+
 /**
  * ufshcd_queuecommand - main entry point for SCSI requests
  * @host: SCSI host pointer
@@ -3201,6 +3217,7 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
 	if (hba->mcq_enabled)
 		hwq = ufshcd_mcq_req_to_hwq(hba, scsi_cmd_to_rq(cmd));
 
+	ufshcd_trace_discovery(cmd, "send");
 	ufshcd_send_command(hba, cmd, hwq);
 
 out:
@@ -6008,7 +6025,9 @@ static irqreturn_t ufshcd_uic_cmd_compl(struct ufs_hba *hba, u32 intr_status)
 /* Release the resources allocated for processing a SCSI command. */
 void ufshcd_release_scsi_cmd(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 {
+	ufshcd_trace_discovery(cmd, "unmap");
 	scsi_dma_unmap(cmd);
+	ufshcd_trace_discovery(cmd, "released");
 	ufshcd_crypto_clear_prdt(hba, cmd);
 	ufshcd_release(hba);
 	ufshcd_clk_scaling_update_busy(hba);
