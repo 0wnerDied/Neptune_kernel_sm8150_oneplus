@@ -337,7 +337,8 @@ static void *system_heap_do_vmap(struct system_heap_buffer *buffer)
 {
 	struct sg_table *table = &buffer->sg_table;
 	int npages = PAGE_ALIGN(buffer->len) / PAGE_SIZE;
-	struct page **pages = vmalloc(sizeof(struct page *) * npages);
+	/* The page array is temporary and does not need its own mapping. */
+	struct page **pages = kvmalloc_array(npages, sizeof(*pages), GFP_KERNEL);
 	struct page **tmp = pages;
 	struct sg_page_iter piter;
 	pgprot_t prot;
@@ -357,7 +358,7 @@ static void *system_heap_do_vmap(struct system_heap_buffer *buffer)
 	if (cc_shared_buffer(buffer))
 		prot = pgprot_decrypted(prot);
 	vaddr = vmap(pages, npages, VM_MAP, prot);
-	vfree(pages);
+	kvfree(pages);
 
 	if (!vaddr)
 		return ERR_PTR(-ENOMEM);
