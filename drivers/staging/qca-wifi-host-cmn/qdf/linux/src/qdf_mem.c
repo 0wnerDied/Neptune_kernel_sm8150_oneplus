@@ -1899,7 +1899,7 @@ qdf_export_symbol(qdf_mem_shared_mem_alloc);
  *
  * Return: none
  */
-void qdf_mem_copy_toio(void *dst_addr, const void *src_addr, uint32_t num_bytes)
+void qdf_mem_copy_toio(void __iomem *dst_addr, const void *src_addr, u32 num_bytes)
 {
 	if (0 == num_bytes) {
 		/* special case where dst_addr or src_addr can be NULL */
@@ -1926,7 +1926,7 @@ qdf_export_symbol(qdf_mem_copy_toio);
  *
  * Return: None
  */
-void qdf_mem_set_io(void *ptr, uint32_t num_bytes, uint32_t value)
+void qdf_mem_set_io(void __iomem *ptr, u32 num_bytes, u32 value)
 {
 	if (!ptr) {
 		qdf_print("%s called with NULL parameter ptr", __func__);

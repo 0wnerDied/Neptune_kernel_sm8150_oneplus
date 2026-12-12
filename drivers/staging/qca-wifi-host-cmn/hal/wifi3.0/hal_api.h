@@ -908,7 +908,7 @@ enum hal_srng_dir hal_srng_get_dir(void *hal_soc, int ring_type);
 /* HAL memory information */
 struct hal_mem_info {
 	/* dev base virutal addr */
-	void *dev_base_addr;
+	void __iomem *dev_base_addr;
 	/* dev base physical addr */
 	void *dev_base_paddr;
 	/* Remote virtual pointer memory for HW/FW updates */

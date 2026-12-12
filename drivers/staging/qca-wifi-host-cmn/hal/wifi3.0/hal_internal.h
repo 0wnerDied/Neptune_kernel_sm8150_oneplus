@@ -663,7 +663,7 @@ struct hal_soc {
 	qdf_device_t qdf_dev;
 
 	/* Device base address */
-	void *dev_base_addr;
+	void __iomem *dev_base_addr;
 
 	/* HAL internal state for all SRNG rings.
 	 * TODO: See if this is required

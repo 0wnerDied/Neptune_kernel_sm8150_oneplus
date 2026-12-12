@@ -398,14 +398,12 @@ void hif_get_hw_info(struct hif_opaque_softc *scn, u32 *version, u32 *revision,
 }
 
 /**
- * hif_get_dev_ba(): API to get device base address.
- * @scn: scn
- * @version: version
- * @revision: revision
+ * hif_get_dev_ba() - Get the device register base
+ * @hif_handle: Host interface handle
  *
- * Return: n/a
+ * Return: Mapped device register base
  */
-void *hif_get_dev_ba(struct hif_opaque_softc *hif_handle)
+void __iomem *hif_get_dev_ba(struct hif_opaque_softc *hif_handle)
 {
 	struct hif_softc *scn = (struct hif_softc *)hif_handle;
 

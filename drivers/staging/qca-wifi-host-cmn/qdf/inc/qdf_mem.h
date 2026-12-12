@@ -375,10 +375,9 @@ void *qdf_aligned_mem_alloc_consistent_fl(qdf_device_t osdev, uint32_t *size,
 
 #define qdf_mem_virt_to_phys(vaddr) virt_to_phys(vaddr)
 
-void qdf_mem_set_io(void *ptr, uint32_t num_bytes, uint32_t value);
+void qdf_mem_set_io(void __iomem *ptr, u32 num_bytes, u32 value);
 
-void qdf_mem_copy_toio(void *dst_addr, const void *src_addr,
-					   uint32_t num_bytes);
+void qdf_mem_copy_toio(void __iomem *dst_addr, const void *src_addr, u32 num_bytes);
 
 /**
  * qdf_mem_set() - set (fill) memory with a specified byte value.
