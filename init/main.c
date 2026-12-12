@@ -1601,7 +1601,9 @@ static int __ref kernel_init(void *unused)
 
 	kernel_init_freeable();
 	/* need to finish all async __init code before freeing the memory */
+	ramoops_boot_trace("STAGE async_wait\n");
 	async_synchronize_full();
+	ramoops_boot_trace("STAGE async_done\n");
 
 	system_state = SYSTEM_FREEING_INITMEM;
 	kprobe_free_init_mem();
@@ -1716,10 +1718,12 @@ static noinline void __init kernel_init_freeable(void)
 
 	ramoops_boot_trace("STAGE do_basic_setup\n");
 	do_basic_setup();
+	ramoops_boot_trace("STAGE initcalls_done\n");
 
 	kunit_run_all_tests();
 
 	wait_for_initramfs();
+	ramoops_boot_trace("STAGE console_on_rootfs\n");
 	console_on_rootfs();
 
 	/*
@@ -1728,6 +1732,7 @@ static noinline void __init kernel_init_freeable(void)
 	 */
 	int ramdisk_command_access;
 	ramdisk_command_access = init_eaccess(ramdisk_execute_command);
+	ramoops_boot_trace("STAGE init_eaccess %d\n", ramdisk_command_access);
 	if (ramdisk_command_access != 0) {
 		if (ramdisk_execute_command_set)
 			pr_warn("check access for rdinit=%s failed: %i, ignoring\n",

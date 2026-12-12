@@ -15,6 +15,7 @@
 #include <linux/init.h>
 #include <linux/spinlock.h>
 #include <linux/proc_fs.h>
+#include <linux/pstore_ram.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/kmod.h>
@@ -383,6 +384,7 @@ int disk_scan_partitions(struct gendisk *disk, blk_mode_t mode)
 			return ret;
 	}
 
+	ramoops_boot_trace("> scan %s\n", disk->disk_name);
 	set_bit(GD_NEED_PART_SCAN, &disk->state);
 	file = bdev_file_open_by_dev(disk_devt(disk), mode & ~BLK_OPEN_EXCL,
 				     NULL, NULL);
@@ -399,6 +401,7 @@ int disk_scan_partitions(struct gendisk *disk, blk_mode_t mode)
 	clear_bit(GD_NEED_PART_SCAN, &disk->state);
 	if (!(mode & BLK_OPEN_EXCL))
 		bd_abort_claiming(disk->part0, disk_scan_partitions);
+	ramoops_boot_trace("< scan %s %d\n", disk->disk_name, ret);
 	return ret;
 }
 
@@ -593,6 +596,7 @@ int __must_check add_disk_fwnode(struct device *parent, struct gendisk *disk,
 	unsigned int memflags;
 	int ret;
 
+	ramoops_boot_trace("> add_disk %s\n", disk->disk_name);
 	if (queue_is_mq(disk->queue)) {
 		set = disk->queue->tag_set;
 		memflags = memalloc_noio_save();
@@ -611,6 +615,7 @@ int __must_check add_disk_fwnode(struct device *parent, struct gendisk *disk,
 	 */
 	if (!ret)
 		add_disk_final(disk);
+	ramoops_boot_trace("< add_disk %s %d\n", disk->disk_name, ret);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(add_disk_fwnode);
