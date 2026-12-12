@@ -7,8 +7,8 @@
 int zram_ioctl(struct block_device *bdev, blk_mode_t mode,
 	       unsigned int cmd, unsigned long arg);
 #else
-inline int zram_ioctl(struct block_device *bdev, blk_mode_t mode,
-		      unsigned int cmd, unsigned long arg)
+static inline int zram_ioctl(struct block_device *bdev, blk_mode_t mode,
+			     unsigned int cmd, unsigned long arg)
 {
 	return -EINVAL;
 }
