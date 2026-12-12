@@ -28,7 +28,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
-#include <linux/spinlock_types.h>
+#include <linux/spinlock.h>
 #include <trace/events/sched.h>
 
 #define UID_HASH_BITS	10
@@ -111,16 +111,6 @@ static inline void lock_uid(uid_t uid)
 static inline void unlock_uid(uid_t uid)
 {
 	spin_unlock(&uid_lock[uid_to_bkt(uid)]);
-}
-
-static inline void lock_uid_by_bkt(u32 bkt)
-{
-	spin_lock(&uid_lock[bkt]);
-}
-
-static inline void unlock_uid_by_bkt(u32 bkt)
-{
-	spin_unlock(&uid_lock[bkt]);
 }
 
 static u64 compute_write_bytes(struct task_io_accounting *ioac)
@@ -221,13 +211,15 @@ static void calc_uid_cputime(struct uid_entry *uid_entry,
 	rcu_read_unlock();
 }
 
+/* single_open retries the whole task scan after growing the buffer. */
 static int uid_cputime_show(struct seq_file *m, void *v)
 {
 	struct uid_entry *uid_entry = NULL;
 	u32 bkt;
 
 	for_each_bkt(bkt) {
-		lock_uid_by_bkt(bkt);
+		guard(spinlock)(&uid_lock[bkt]);
+
 		for_each_uid_entry(uid_entry, bkt) {
 			u64 total_utime = uid_entry->utime;
 			u64 total_stime = uid_entry->stime;
@@ -235,8 +227,9 @@ static int uid_cputime_show(struct seq_file *m, void *v)
 			calc_uid_cputime(uid_entry, &total_utime, &total_stime);
 			seq_printf(m, "%d: %llu %llu\n", uid_entry->uid,
 				ktime_to_us(total_utime), ktime_to_us(total_stime));
+			if (seq_has_overflowed(m))
+				return 0;
 		}
-		unlock_uid_by_bkt(bkt);
 	}
 
 	return 0;
@@ -371,14 +364,13 @@ static void update_io_stats_uid(struct uid_entry *uid_entry)
 
 static int uid_io_show(struct seq_file *m, void *v)
 {
-
 	struct uid_entry *uid_entry = NULL;
 	u32 bkt;
 
 	for_each_bkt(bkt) {
-		lock_uid_by_bkt(bkt);
-		for_each_uid_entry(uid_entry, bkt) {
+		guard(spinlock)(&uid_lock[bkt]);
 
+		for_each_uid_entry(uid_entry, bkt) {
 			update_io_stats_uid(uid_entry);
 
 			seq_printf(m, "%d %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
@@ -393,8 +385,9 @@ static int uid_io_show(struct seq_file *m, void *v)
 				uid_entry->io[UID_STATE_BACKGROUND].write_bytes,
 				uid_entry->io[UID_STATE_FOREGROUND].fsync,
 				uid_entry->io[UID_STATE_BACKGROUND].fsync);
+			if (seq_has_overflowed(m))
+				return 0;
 		}
-		unlock_uid_by_bkt(bkt);
 	}
 
 	return 0;
