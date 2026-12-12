@@ -5017,26 +5017,23 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 		 *   STORE p->cpu = @cpu
 		 * __schedule() (switch to task 'p')
 		 *   LOCK rq->lock
-		 *   smp_mb__after_spin_lock()		smp_cond_load_acquire(&p->on_cpu)
+		 *   smp_mb__after_spinlock()		smp_load_acquire(&p->on_cpu)
 		 *   STORE p->on_cpu = 1		LOAD p->cpu
 		 *
 		 * to ensure we observe the correct CPU on which the task is currently
 		 * scheduling.
 		 */
-		if (smp_load_acquire(&p->on_cpu) &&
-		    ttwu_queue_wakelist(p, task_cpu(p), wake_flags))
-			break;
+		if (smp_load_acquire(&p->on_cpu)) {
+			if (ttwu_queue_wakelist(p, task_cpu(p), wake_flags))
+				break;
 
-		/*
-		 * If the owning (remote) CPU is still in the middle of schedule() with
-		 * this task as prev, wait until it's done referencing the task.
-		 *
-		 * Pairs with the smp_store_release() in finish_task().
-		 *
-		 * This ensures that tasks getting woken will be fully ordered against
-		 * their previous state and preserve Program Order.
-		 */
-		smp_cond_load_acquire(&p->on_cpu, !VAL);
+			/*
+			 * Wait for finish_task() to release the task. If the
+			 * first acquire saw zero, it already paired with that
+			 * release and we can skip the wait.
+			 */
+			smp_cond_load_acquire(&p->on_cpu, !VAL);
+		}
 
 		trace_android_rvh_try_to_wake_up(p);
 
@@ -5741,7 +5738,7 @@ static inline void finish_task(struct task_struct *prev)
 	 * In particular, the load of prev->state in finish_task_switch() must
 	 * happen before this.
 	 *
-	 * Pairs with the smp_cond_load_acquire() in try_to_wake_up().
+	 * Pairs with the acquire that observes zero in try_to_wake_up().
 	 */
 	smp_store_release(&prev->on_cpu, 0);
 }
