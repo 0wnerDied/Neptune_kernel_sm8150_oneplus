@@ -16,6 +16,7 @@
 #include <linux/pm_domain.h>
 #include <linux/pm_qos.h>
 #include <linux/pm_clock.h>
+#include <linux/pstore_ram.h>
 #include <linux/slab.h>
 #include <linux/err.h>
 #include <linux/sched.h>
@@ -1016,6 +1017,8 @@ static void genpd_power_off(struct generic_pm_domain *genpd, bool one_dev_on,
 	}
 
 	genpd->status = GENPD_STATE_OFF;
+	if (unlikely(system_state < SYSTEM_RUNNING) && !genpd_is_cpu_domain(genpd))
+		ramoops_boot_trace("PD off %s\n", genpd->name);
 	genpd_update_accounting(genpd);
 	genpd->states[genpd->state_idx].usage++;
 

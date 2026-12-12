@@ -17,6 +17,7 @@
 #include <linux/slab.h>
 #include <linux/of.h>
 #include <linux/overflow.h>
+#include <linux/pstore_ram.h>
 
 #include "internal.h"
 
@@ -1236,6 +1237,7 @@ void icc_sync_state(struct device *dev)
 	mutex_lock(&icc_lock);
 	mutex_lock(&icc_bw_lock);
 	synced_state = true;
+	ramoops_boot_trace("ICC sync %d\n", count);
 	list_for_each_entry(p, &icc_providers, provider_list) {
 		dev_dbg(p->dev, "interconnect provider is in synced state\n");
 		list_for_each_entry(n, &p->nodes, node_list) {

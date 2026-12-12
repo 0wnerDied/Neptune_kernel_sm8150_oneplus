@@ -34,6 +34,7 @@
 #include <linux/pci.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pstore_ram.h>
 #include <linux/ratelimit.h>
 #include <linux/slab.h>
 #include <linux/string_choices.h>
@@ -1340,6 +1341,9 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev,
 	/* Looks ok, so add the device to the domain */
 	arm_smmu_master_install_s2crs(cfg, S2CR_TYPE_TRANS,
 				      smmu_domain->cfg.cbndx, fwspec);
+	if (IS_BUILTIN(CONFIG_ARM_SMMU) && system_state < SYSTEM_RUNNING)
+		ramoops_boot_trace("SMMU %s page=%#x %s\n", dev_name(smmu->dev),
+				   ARM_SMMU_CB(smmu, smmu_domain->cfg.cbndx), dev_name(dev));
 rpm_put:
 	arm_smmu_rpm_put(smmu);
 	return ret;
