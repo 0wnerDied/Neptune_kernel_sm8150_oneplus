@@ -38,10 +38,6 @@
 #include "wlan_crypto_fils_api.h"
 #endif
 
-
-extern const struct wlan_crypto_cipher
-				*wlan_crypto_cipher_ops[WLAN_CRYPTO_CIPHER_MAX];
-
 static QDF_STATUS wlan_crypto_register_all_ciphers(
 					struct wlan_crypto_params *crypto_param)
 {

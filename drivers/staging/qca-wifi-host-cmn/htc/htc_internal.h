@@ -34,6 +34,8 @@ extern "C" {
 #include <qdf_timer.h>
 #include <qdf_types.h>
 
+extern unsigned int htc_credit_flow;
+
 /* HTC operational parameters */
 #define HTC_TARGET_RESPONSE_TIMEOUT         2000        /* in ms */
 #define HTC_TARGET_DEBUG_INTR_MASK          0x01

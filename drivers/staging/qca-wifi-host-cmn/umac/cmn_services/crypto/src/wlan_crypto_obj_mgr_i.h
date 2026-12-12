@@ -23,6 +23,8 @@
 #ifndef __WLAN_CRYPTO_OBJ_MGR_I_
 #define __WLAN_CRYPTO_OBJ_MGR_I_
 
+extern const struct wlan_crypto_cipher *wlan_crypto_cipher_ops[WLAN_CRYPTO_CIPHER_MAX];
+
 #ifdef WLAN_CRYPTO_WEP_OS_DERIVATIVE
 static inline const struct wlan_crypto_cipher *wep_register(void)
 {

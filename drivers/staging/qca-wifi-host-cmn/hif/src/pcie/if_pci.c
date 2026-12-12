@@ -3450,7 +3450,6 @@ static irqreturn_t hif_ce_interrupt_handler(int irq, void *context)
 	struct ce_tasklet_entry *tasklet_entry = context;
 	return ce_dispatch_interrupt(tasklet_entry->ce_id, tasklet_entry);
 }
-extern const char *ce_name[];
 
 static int hif_ce_msi_map_ce_to_irq(struct hif_softc *scn, int ce_id)
 {

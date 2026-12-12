@@ -41,6 +41,8 @@
 
 #include <spectral_defs_i.h>
 
+extern int spectral_debug_level;
+
 #define FREQ_OFFSET_10MHZ 10
 #ifndef SPECTRAL_USE_NL_BCAST
 #define SPECTRAL_USE_NL_BCAST  (0)

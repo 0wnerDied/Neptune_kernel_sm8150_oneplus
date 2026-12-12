@@ -1263,6 +1263,8 @@ struct category_name_info {
 	unsigned char category_name_str[QDF_MAX_NAME_SIZE];
 };
 
+extern struct category_name_info g_qdf_category_name[MAX_SUPPORTED_CATEGORY];
+
 /**
  * qdf_trace_msg_cmn()- Converged logging API
  * @idx: Index of print control object assigned to the module

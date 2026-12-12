@@ -351,7 +351,6 @@ static irqreturn_t hif_ce_interrupt_handler(int irq, void *context)
 	return ce_dispatch_interrupt(tasklet_entry->ce_id, tasklet_entry);
 }
 
-extern const char *ce_name[];
 
 /**
  * hif_ce_msi_map_ce_to_irq() - map CE to IRQ

@@ -29,6 +29,8 @@
 #include <i_qdf_mem.h>
 #include <i_qdf_trace.h>
 
+extern u8 prealloc_disabled;
+
 #define QDF_CACHE_LINE_SZ __qdf_cache_line_sz
 
 /**

@@ -54,8 +54,6 @@ static const uint32_t svc_id[] = {WMI_CONTROL_SVC, WMI_CONTROL_SVC_WMAC1,
 static const uint32_t svc_id[] = {WMI_CONTROL_SVC};
 #endif
 
-extern unsigned int htc_credit_flow;
-
 static void reset_endpoint_states(HTC_TARGET *target);
 
 static void destroy_htc_tx_ctrl_packet(HTC_PACKET *pPacket)
