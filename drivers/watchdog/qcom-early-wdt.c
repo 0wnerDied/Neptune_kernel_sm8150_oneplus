@@ -5,6 +5,7 @@
 #include <linux/bits.h>
 #include <linux/cleanup.h>
 #include <linux/delay.h>
+#include <linux/export.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -363,6 +364,7 @@ void qcom_early_wdt_set_fastboot_cookie(void)
 		       early_imem_base + IMEM_RESTART_REASON_OFF);
 	dsb(sy);
 }
+EXPORT_SYMBOL_GPL(qcom_early_wdt_set_fastboot_cookie);
 
 void qcom_early_wdt_pet(void)
 {
@@ -409,6 +411,7 @@ void qcom_early_wdt_cancel_boot_rescue(void)
 	if (atomic_xchg(&boot_rescue_armed, 0))
 		pr_info("qcom-early-wdt: userspace alive, boot rescue disarmed\n");
 }
+EXPORT_SYMBOL_GPL(qcom_early_wdt_cancel_boot_rescue);
 
 bool qcom_early_wdt_userspace_stalled(void)
 {

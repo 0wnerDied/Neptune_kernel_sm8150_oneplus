@@ -5,7 +5,7 @@
 #include <linux/errno.h>
 #include <linux/types.h>
 
-#if IS_ENABLED(CONFIG_QCOM_WDT)
+#if IS_ENABLED(CONFIG_QCOM_EARLY_WDT)
 void qcom_early_wdt_pet(void);
 void qcom_early_wdt_handoff(void);
 void qcom_early_wdt_set_fastboot_cookie(void);

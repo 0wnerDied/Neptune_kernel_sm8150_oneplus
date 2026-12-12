@@ -40,7 +40,7 @@ struct ramoops_platform_data {
 	struct persistent_ram_ecc_info ecc_info;
 };
 
-#if IS_ENABLED(CONFIG_PSTORE_RAM)
+#if IS_REACHABLE(CONFIG_PSTORE_RAM)
 void ramoops_early_trace_init(void);
 __printf(1, 2) void ramoops_boot_trace(const char *fmt, ...);
 void ramoops_boot_trace_stop(void);

@@ -1052,7 +1052,7 @@ static void ramoops_remove(struct platform_device *pdev)
 
 static const struct of_device_id dt_match[] = {
 	{ .compatible = "ramoops" },
-	{}
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, dt_match);
 
@@ -1158,7 +1158,11 @@ static int __init ramoops_init(void)
 	ramoops_populate_dt();
 	return 0;
 }
+#ifdef MODULE
+module_init(ramoops_init);
+#else
 pure_initcall(ramoops_init);
+#endif
 
 static void __exit ramoops_exit(void)
 {
