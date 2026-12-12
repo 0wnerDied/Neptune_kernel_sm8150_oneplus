@@ -63,8 +63,8 @@
 
 	guacamole_battery: battery {
 		compatible = "simple-battery";
-		alert-celsius = <(-2) 52>;
-		constant-charge-current-max-microamp = <4800000>;
+		alert-celsius = <0 50>;
+		constant-charge-current-max-microamp = <3000000>;
 		constant-charge-voltage-max-microvolt = <4390000>;
 		over-voltage-threshold-microvolt = <4500000>;
 	};
@@ -2182,10 +2182,7 @@
 					 PDO_FIXED_USB_COMM |
 					 PDO_FIXED_DATA_SWAP)>;
 		sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_DUAL_ROLE |
-				       PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP |
-				       PDO_FIXED_HIGHER_CAP)
-			     PDO_FIXED(9000, 3000, 0)
-			     PDO_PPS_APDO(5000, 9000, 3000)>;
+				       PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)>;
 		op-sink-microwatt = <10000000>;
 
 		altmodes {
