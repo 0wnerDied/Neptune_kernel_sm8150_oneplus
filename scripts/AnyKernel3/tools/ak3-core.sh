@@ -307,13 +307,18 @@ repack_boot() {
     [ "$dt" ] && dt="--dt $dt";
     $bin/mkbootimg --kernel $kernel --ramdisk $ramdisk --cmdline "$cmdline" --base $base --pagesize $pagesize --kernel_offset $kernel_offset --ramdisk_offset $ramdisk_offset --tags_offset "$tags_offset" $dt --output $home/boot-new.img;
   else
-    [ "$kernel" ] && cp -f $kernel kernel;
+    if [ "$kernel" ] && [ ! "$kernel" -ef kernel ]; then
+      cp -f "$kernel" kernel || abort "Unable to stage the kernel. Aborting...";
+    fi;
     if [ "$ramdisk" ] && [ ! "$ramdisk" -ef ramdisk.cpio ]; then
       cp -f "$ramdisk" ramdisk.cpio || abort "Unable to stage the ramdisk. Aborting...";
     fi;
     [ "$dt" -a -f extra ] && cp -f $dt extra;
     for i in dtb recovery_dtbo; do
-      [ "$(eval echo \$$i)" -a -f $i ] && cp -f $(eval echo \$$i) $i;
+      eval fdt=\$$i;
+      if [ "$fdt" ] && [ -f "$i" ] && [ ! "$fdt" -ef "$i" ]; then
+        cp -f "$fdt" "$i" || abort "Unable to stage $i. Aborting...";
+      fi;
     done;
     case $kernel in
       *Image*)
