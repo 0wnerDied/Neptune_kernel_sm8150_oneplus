@@ -164,6 +164,7 @@ int ipa_setup(struct ipa *ipa)
 	if (ret)
 		goto err_ipacm_stop;
 	ipa_wdi2_notify_ready(ipa);
+	ipa_ipacm_setup_done(ipa, 0);
 
 	dev_info(dev, "IPA driver setup completed successfully\n");
 
@@ -704,48 +705,31 @@ static void ipa_fw_load_work(struct work_struct *work)
 	bool allow_retry = ipa->fw_load_retries < IPA_FW_LOAD_MAX_RETRIES;
 	int ret;
 
-	if (READ_ONCE(ipa->setup_complete)) {
-		WRITE_ONCE(ipa->fw_load_err, 0);
+	if (READ_ONCE(ipa->setup_complete) || READ_ONCE(ipa->fw_load_finished))
 		return;
-	}
 
 	pm_runtime_get_noresume(dev);
 	ret = ipa_firmware_load(dev, allow_retry);
 	if (ret == -EAGAIN && allow_retry) {
-		WRITE_ONCE(ipa->fw_load_err, -ENOENT);
 		ipa->fw_load_retries++;
 		schedule_delayed_work(&ipa->fw_load_work, HZ);
 		goto out_power_put;
 	}
+	/* A write can race the automatic attempt. Never reload a live GSI. */
+	WRITE_ONCE(ipa->fw_load_finished, ret != -ENOENT);
 	if (ret) {
-		WRITE_ONCE(ipa->fw_load_err, ret);
+		ipa_ipacm_setup_done(ipa, ret);
 		goto out_power_put;
 	}
 
 	ret = ipa_setup(ipa);
-	WRITE_ONCE(ipa->fw_load_err, ret);
-	if (ret)
+	if (ret) {
+		ipa_ipacm_setup_done(ipa, ret);
 		dev_err(dev, "error %d setting up IPA after firmware load\n", ret);
+	}
 
 out_power_put:
 	pm_runtime_put_autosuspend(dev);
-}
-
-int ipa_fw_load_sync(struct ipa *ipa)
-{
-	int ret;
-
-	if (READ_ONCE(ipa->setup_complete))
-		return 0;
-
-	mod_delayed_work(system_wq, &ipa->fw_load_work, 0);
-	flush_delayed_work(&ipa->fw_load_work);
-
-	if (READ_ONCE(ipa->setup_complete))
-		return 0;
-
-	ret = READ_ONCE(ipa->fw_load_err);
-	return ret < 0 ? ret : -EAGAIN;
 }
 
 static const struct of_device_id ipa_match[] = {
@@ -1018,20 +1002,24 @@ static int ipa_probe(struct platform_device *pdev)
 
 	if (loader == IPA_LOADER_SELF) {
 		/*
-		 * Try a non-blocking direct load first. On Android, vendor
-		 * firmware partitions are not mounted until userspace init
-		 * runs, so retry asynchronously instead of stalling boot.
+		 * WDI2 boards expose /dev/ipa before starting the GSI worker.
+		 * Keep probe independent of firmware and command completions
+		 * even if the Android firmware partition is already mounted.
 		 */
-		ret = ipa_firmware_load(dev, true);
-		if (ret == -EAGAIN) {
-			dev_info(dev,
-				 "deferring IPA firmware load until filesystem is ready\n");
+		if (ipa->wdi2) {
 			ret = ipa_ipacm_start(ipa);
 			if (ret)
 				dev_warn(dev, "Unable to publish the IPA control device: %pe\n",
 					 ERR_PTR(ret));
-			if (!READ_ONCE(ipa->setup_complete))
-				schedule_delayed_work(&ipa->fw_load_work, HZ);
+			schedule_delayed_work(&ipa->fw_load_work, HZ);
+			goto done;
+		}
+
+		ret = ipa_firmware_load(dev, true);
+		if (ret == -EAGAIN) {
+			dev_info(dev,
+				 "deferring IPA firmware load until filesystem is ready\n");
+			schedule_delayed_work(&ipa->fw_load_work, HZ);
 			goto done;
 		}
 		if (ret)

@@ -81,8 +81,8 @@ struct ipa_wdi2;
  * @modem_netdev:	Network device structure used for modem
  * @qmi:		QMI information
  * @fw_load_work:	Delayed work for async self-init firmware loading
- * @fw_load_retries:	Remaining retry count for async firmware loading
- * @fw_load_err:	Result of the latest async firmware load attempt
+ * @fw_load_retries:	Number of firmware retries already scheduled
+ * @fw_load_finished:	No further firmware attempts after load or fatal error
  */
 struct ipa {
 	struct gsi gsi;
@@ -156,7 +156,7 @@ struct ipa {
 	struct ipa_qmi qmi;
 	struct delayed_work fw_load_work;
 	unsigned int fw_load_retries;
-	int fw_load_err;
+	bool fw_load_finished;
 };
 
 /**
@@ -191,6 +191,5 @@ struct ipa {
  * and receipt of that interrupt triggers the call to ipa_setup().
  */
 int ipa_setup(struct ipa *ipa);
-int ipa_fw_load_sync(struct ipa *ipa);
 
 #endif /* _IPA_H_ */

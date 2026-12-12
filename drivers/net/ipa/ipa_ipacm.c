@@ -6,6 +6,7 @@
 #include <linux/device.h>
 #include <linux/fs.h>
 #include <linux/if.h>
+#include <linux/jiffies.h>
 #include <linux/kref.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
@@ -14,10 +15,10 @@
 #include <linux/oneplus/guacamole.h>
 #include <linux/poll.h>
 #include <linux/rcupdate.h>
-#include <linux/rwsem.h>
 #include <linux/skbuff.h>
 #include <linux/soc/qcom/ipa-legacy.h>
 #include <linux/uaccess.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <uapi/linux/qcom-ipa-ipacm.h>
 
@@ -34,6 +35,7 @@
 #define IPA_IPACM_HW_V4_1	15
 #define IPA_IPACM_EVENT_LIMIT	128
 #define IPA_IPACM_WLAN_CACHE_MAX	64
+#define IPA_IPACM_SETUP_TIMEOUT		(5 * HZ)
 
 #define IPA_WLAN_EVT_CLIENT_CONNECT	0
 #define IPA_WLAN_EVT_CLIENT_DISCONNECT	1
@@ -105,12 +107,13 @@ struct ipa_ipacm {
 	unsigned int wlan_client_count;
 	struct sk_buff_head events;
 	wait_queue_head_t wait;
+	int setup_result;
+	bool fw_requested;
 	bool closed;
 };
 
 static struct ipa_ipacm __rcu *ipa_ipacm_device;
 static DEFINE_MUTEX(ipa_ipacm_device_lock);
-static DECLARE_RWSEM(ipa_ipacm_fw_sem);
 
 static void ipa_ipacm_free(struct kref *ref)
 {
@@ -453,9 +456,7 @@ static __poll_t ipa_ipacm_poll(struct file *file, poll_table *wait)
 static ssize_t ipa_ipacm_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
 {
 	struct ipa_ipacm *ctx = file->private_data;
-	struct ipa *ipa;
 	char command[4];
-	int ret;
 
 	if (!count)
 		return 0;
@@ -467,17 +468,22 @@ static ssize_t ipa_ipacm_write(struct file *file, const char __user *buf, size_t
 	if (strcmp(strim(command), "1"))
 		return -EINVAL;
 
-	guard(rwsem_read)(&ipa_ipacm_fw_sem);
-	scoped_guard(mutex, &ctx->lock) {
-		if (READ_ONCE(ctx->closed) || !ctx->ipa)
-			return -ENODEV;
-		ipa = ctx->ipa;
-		if (READ_ONCE(ipa->setup_complete))
-			return count;
+	/* Android init needs to continue while the GSI firmware starts. */
+	guard(mutex)(&ctx->lock);
+	if (!ctx->ipa)
+		return -ENODEV;
+	if (READ_ONCE(ctx->ipa->fw_load_finished)) {
+		if (ctx->setup_result && ctx->setup_result != -EINPROGRESS)
+			return ctx->setup_result;
+		return count;
+	}
+	if (!ctx->fw_requested && !READ_ONCE(ctx->ipa->setup_complete)) {
+		ctx->fw_requested = true;
+		WRITE_ONCE(ctx->setup_result, -EINPROGRESS);
+		mod_delayed_work(system_wq, &ctx->ipa->fw_load_work, 0);
 	}
 
-	ret = ipa_fw_load_sync(ipa);
-	return ret ? ret : count;
+	return count;
 }
 
 const struct ipa_ipacm_header *ipa_ipacm_wlan_header(struct ipa *ipa, const char *name)
@@ -756,9 +762,22 @@ static long ipa_ipacm_ioctl_arg(struct file *file, unsigned int cmd, void __user
 		return -ENODEV;
 	if (_IOC_TYPE(cmd) != IPA_IPACM_IOCTL_MAGIC)
 		return -ENOTTY;
+	/* ipacm can issue its first ioctl before the early-boot write. */
+	if (READ_ONCE(ctx->setup_result) == -EINPROGRESS) {
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+		ret = wait_event_interruptible_timeout(ctx->wait,
+						       READ_ONCE(ctx->closed) ||
+						       READ_ONCE(ctx->setup_result) != -EINPROGRESS,
+						       IPA_IPACM_SETUP_TIMEOUT);
+		if (ret <= 0)
+			return ret ?: -ETIMEDOUT;
+	}
 	scoped_guard(mutex, &ctx->lock) {
 		if (READ_ONCE(ctx->closed) || !ctx->ipa)
 			return -ENODEV;
+		if (ctx->setup_result)
+			return ctx->setup_result == -EINPROGRESS ? -EAGAIN : ctx->setup_result;
 		if (!READ_ONCE(ctx->ipa->setup_complete))
 			return -EAGAIN;
 	}
@@ -871,6 +890,7 @@ int ipa_ipacm_start(struct ipa *ipa)
 	kref_init(&ctx->ref);
 	mutex_init(&ctx->lock);
 	ctx->ipa = ipa;
+	ctx->setup_result = -EINPROGRESS;
 	mutex_init(&ctx->read_lock);
 	INIT_LIST_HEAD(&ctx->interfaces);
 	INIT_LIST_HEAD(&ctx->wlan_clients);
@@ -881,6 +901,8 @@ int ipa_ipacm_start(struct ipa *ipa)
 	ctx->misc.fops = &ipa_ipacm_fops;
 	ctx->misc.parent = get_device(ipa->dev);
 	ctx->misc.mode = 0660;
+	/* Publish the context before the first write can start its worker. */
+	guard(mutex)(&ctx->lock);
 	ret = misc_register(&ctx->misc);
 	if (ret)
 		return ret;
@@ -894,6 +916,22 @@ int ipa_ipacm_start(struct ipa *ipa)
 	}
 	rcu_assign_pointer(ipa_ipacm_device, no_free_ptr(ctx));
 	return 0;
+}
+
+void ipa_ipacm_setup_done(struct ipa *ipa, int result)
+{
+	struct ipa_ipacm *ctx __free(ipa_ipacm_put) = ipa_ipacm_get(ipa->dev);
+
+	if (!ctx)
+		return;
+	scoped_guard(mutex, &ctx->lock) {
+		if (ctx->ipa != ipa)
+			return;
+		if (result == -ENOENT)
+			ctx->fw_requested = false;
+		WRITE_ONCE(ctx->setup_result, result);
+	}
+	wake_up_interruptible(&ctx->wait);
 }
 
 void ipa_ipacm_stop(struct ipa *ipa)
@@ -917,9 +955,5 @@ void ipa_ipacm_stop(struct ipa *ipa)
 			synchronize_rcu();
 			ipa_ipacm_nat_stop(ipa);
 		}
-	}
-	if (current_work() != &ipa->fw_load_work.work) {
-		down_write(&ipa_ipacm_fw_sem);
-		up_write(&ipa_ipacm_fw_sem);
 	}
 }
