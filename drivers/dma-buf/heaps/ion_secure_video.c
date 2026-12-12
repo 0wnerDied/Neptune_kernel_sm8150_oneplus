@@ -64,9 +64,20 @@ void __init ion_secure_video_init(void)
 		}
 	}
 
-	node = of_find_compatible_node(NULL, NULL,
-				       "qcom,sm8150-secure-video-pool");
-	if (!node || !of_device_is_available(node))
+	for_each_compatible_node_scoped(ctx, NULL, "qcom,sm8150-dpu-protected") {
+		if (!of_device_is_available(ctx))
+			continue;
+		node = of_parse_phandle(ctx, "memory-region", 0);
+		break;
+	}
+
+	/* Older Guacamole trees identify the CMA area by compatible. */
+	if (!node)
+		node = of_find_compatible_node(NULL, NULL, "qcom,sm8150-secure-video-pool");
+	if (!node || !of_device_is_available(node) ||
+	    !of_device_is_compatible(node, "shared-dma-pool") ||
+	    !of_property_read_bool(node, "reusable") ||
+	    of_property_read_bool(node, "linux,cma-default"))
 		return;
 
 	rmem = of_reserved_mem_lookup(node);
