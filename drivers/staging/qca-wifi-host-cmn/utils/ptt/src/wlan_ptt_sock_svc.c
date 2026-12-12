@@ -21,6 +21,7 @@
 *
 ******************************************************************************/
 #ifdef PTT_SOCK_SVC_ENABLE
+#include <linux/unaligned.h>
 #include <wlan_nlink_srv.h>
 #include <qdf_types.h>
 #include <qdf_status.h>
@@ -119,7 +120,7 @@ int ptt_sock_send_msg_to_app(tAniHdr *wmsg, int radio, int src_mod, int pid)
 	tAniNlHdr *wnl;
 	struct sk_buff *skb;
 	struct nlmsghdr *nlh;
-	int wmsg_length = be16_to_cpu(wmsg->length);
+	int wmsg_length = get_unaligned_be16(&wmsg->length);
 	static int nlmsg_seq;
 
 	if (radio < 0 || radio > ANI_MAX_RADIOS) {
@@ -161,7 +162,7 @@ int ptt_sock_send_msg_to_app(tAniHdr *wmsg, int radio, int src_mod, int pid)
 	if (err)
 		PTT_TRACE(QDF_TRACE_LEVEL_INFO,
 			  "%s:Failed sending Msg Type [0x%X] to pid[%d]\n",
-			  __func__, be16_to_cpu(wmsg->type), pid);
+			  __func__, wmsg->type, pid);
 	return err;
 }
 
@@ -205,7 +206,7 @@ static void ptt_cmd_handler(const void *data, int data_len, void *ctx, int pid)
 	}
 
 	payload = (struct sptt_app_reg_req *)(nla_data(tb[CLD80211_ATTR_DATA]));
-	length = be16_to_cpu(payload->wmsg.length);
+	length = get_unaligned_be16(&payload->wmsg.length);
 	if ((USHRT_MAX - length) < (sizeof(payload->radio) + sizeof(tAniHdr))) {
 		PTT_TRACE(QDF_TRACE_LEVEL_ERROR,
 			"u16 overflow length %d %zu %zu",
