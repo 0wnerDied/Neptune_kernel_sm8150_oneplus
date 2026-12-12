@@ -33,9 +33,9 @@
 
 #define UID_HASH_BITS	10
 #define UID_HASH_NUMS	(1 << UID_HASH_BITS)
-DECLARE_HASHTABLE(hash_table, UID_HASH_BITS);
+static DECLARE_HASHTABLE(hash_table, UID_HASH_BITS);
 /* uid_lock[bkt] ensure consistency of hash_table[bkt] */
-spinlock_t uid_lock[UID_HASH_NUMS];
+static spinlock_t uid_lock[UID_HASH_NUMS];
 
 #define for_each_bkt(bkt) \
 	for (bkt = 0; bkt < HASH_SIZE(hash_table); bkt++)
