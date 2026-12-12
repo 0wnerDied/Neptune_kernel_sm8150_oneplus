@@ -2234,38 +2234,7 @@ int adreno_device_probe(struct platform_device *pdev,
 	if (ADRENO_FEATURE(adreno_dev, ADRENO_L3_VOTE))
 		device->l3_vote = true;
 
-#ifdef CONFIG_INPUT
-
-	if (!of_property_read_bool(pdev->dev.of_node,
-			"qcom,disable-wake-on-touch")) {
-		adreno_input_handler.private = device;
-		/*
-		 * It isn't fatal if we cannot register the input handler.  Sad,
-		 * perhaps, but not fatal
-		 */
-		if (input_register_handler(&adreno_input_handler)) {
-			adreno_input_handler.private = NULL;
-			dev_err(device->dev,
-				     "Unable to register the input handler\n");
-		}
-	}
-#endif
-
-	/*
-	 * With power domains, we cannot perform recovery during a concurrent system suspend because
-	 * system suspend path increments power domain prepared_count, which prevents successful
-	 * toggling of the power domain gdsc while system is in suspend path. Hence, get
-	 * notifications when system has come out of suspend completely, so that we can perform
-	 * fault recovery.
-	 */
-	if (device->pwrctrl.gx_pd || device->pwrctrl.gmu_cx_pd) {
-		adreno_dev->pm_nb.notifier_call = adreno_pm_notifier;
-		register_pm_notifier(&adreno_dev->pm_nb);
-	}
-
 	kgsl_qcom_va_md_register(device);
-
-	KGSL_BOOT_MARKER("GPU Ready");
 
 	return 0;
 
@@ -2284,8 +2253,62 @@ err_bus_close:
 
 err:
 	device->pdev = NULL;
+	dev_set_drvdata(dev, NULL);
 	dev_err_probe(&pdev->dev, status, "adreno device probe failed\n");
 	return status;
+}
+
+static void adreno_publish_device(struct kgsl_device *device)
+{
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+
+	srcu_init_notifier_head(&device->nh);
+
+	/* Suspend recovery and touch wakeups can queue work on the dispatcher. */
+	if (device->pwrctrl.gx_pd || device->pwrctrl.gmu_cx_pd) {
+		adreno_dev->pm_nb.notifier_call = adreno_pm_notifier;
+		if (register_pm_notifier(&adreno_dev->pm_nb)) {
+			adreno_dev->pm_nb.notifier_call = NULL;
+			dev_warn(device->dev, "Failed to register PM notifier\n");
+		}
+	}
+
+#ifdef CONFIG_INPUT
+	if (!of_property_read_bool(device->pdev->dev.of_node, "qcom,disable-wake-on-touch")) {
+		adreno_input_handler.private = device;
+		if (input_register_handler(&adreno_input_handler)) {
+			adreno_input_handler.private = NULL;
+			dev_warn(device->dev, "Failed to register input handler\n");
+		}
+	}
+#endif
+
+	/* Pair with kgsl_get_minor() before Android creates /dev/kgsl-3d0. */
+	smp_store_release(&device->pdev_loaded, true);
+	dev_set_uevent_suppress(device->dev, false);
+	kobject_uevent(&device->dev->kobj, KOBJ_ADD);
+	KGSL_BOOT_MARKER("GPU Ready");
+}
+
+static void adreno_unpublish_device(struct kgsl_device *device)
+{
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+
+	WRITE_ONCE(device->pdev_loaded, false);
+	kobject_uevent(&device->dev->kobj, KOBJ_REMOVE);
+	dev_set_uevent_suppress(device->dev, true);
+
+#ifdef CONFIG_INPUT
+	if (adreno_input_handler.private == device) {
+		input_unregister_handler(&adreno_input_handler);
+		adreno_input_handler.private = NULL;
+		cancel_work_sync(&adreno_dev->input_work);
+	}
+#endif
+	if (adreno_dev->pm_nb.notifier_call)
+		unregister_pm_notifier(&adreno_dev->pm_nb);
+
+	srcu_cleanup_notifier_head(&device->nh);
 }
 
 static int adreno_bind(struct device *dev)
@@ -2301,18 +2324,10 @@ static int adreno_bind(struct device *dev)
 
 	ret = gpucore->gpudev->probe(pdev, chipid, gpucore);
 
-	if (!ret) {
-		struct kgsl_device *device = dev_get_drvdata(dev);
-
-		device->pdev_loaded = true;
-		srcu_init_notifier_head(&device->nh);
-	} else {
-		/*
-		 * Handle resource clean up through unbind, instead of a
-		 * lengthy goto error path.
-		 */
+	if (ret)
 		adreno_unbind(dev);
-	}
+	else
+		adreno_publish_device(dev_get_drvdata(dev));
 
 	return ret;
 }
@@ -2331,10 +2346,8 @@ static void adreno_unbind(struct device *dev)
 	if (!device->pdev)
 		return;
 
-	if (device->pdev_loaded) {
-		srcu_cleanup_notifier_head(&device->nh);
-		device->pdev_loaded = false;
-	}
+	if (device->pdev_loaded)
+		adreno_unpublish_device(device);
 
 	adreno_dev = ADRENO_DEVICE(device);
 	gpudev = ADRENO_GPU_DEVICE(adreno_dev);
@@ -2343,11 +2356,6 @@ static void adreno_unbind(struct device *dev)
 
 	if (gpudev->remove != NULL)
 		gpudev->remove(adreno_dev);
-
-#ifdef CONFIG_INPUT
-	if (adreno_input_handler.private)
-		input_unregister_handler(&adreno_input_handler);
-#endif
 
 	kgsl_qcom_va_md_unregister(device);
 	adreno_coresight_remove(adreno_dev);
@@ -2374,6 +2382,7 @@ static void adreno_unbind(struct device *dev)
 
 	kgsl_bus_close(device);
 	device->pdev = NULL;
+	dev_set_drvdata(dev, NULL);
 
 	if (device->num_l3_pwrlevels != 0)
 		qcom_dcvs_unregister_voter(KGSL_L3_DEVICE, DCVS_L3,
@@ -2605,7 +2614,7 @@ static int adreno_first_open(struct kgsl_device *device)
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	const struct adreno_power_ops *ops = ADRENO_POWER_OPS(adreno_dev);
 
-	if (!device->pdev_loaded)
+	if (!READ_ONCE(device->pdev_loaded))
 		return -ENODEV;
 
 	return ops->first_open(adreno_dev);

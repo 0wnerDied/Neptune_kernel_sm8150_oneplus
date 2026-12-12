@@ -714,13 +714,9 @@ int adreno_sysfs_init(struct adreno_device *adreno_dev)
 
 	ret = sysfs_create_files(&device->dev->kobj, _attr_list);
 
-	if (!ret) {
-		/* Notify userspace */
-		kobject_uevent(&device->dev->kobj, KOBJ_ADD);
-
+	if (!ret)
 		ret = sysfs_create_file(&device->gpu_sysfs_kobj,
-			&gpu_sysfs_attr_gpu_model.attr);
-	}
+					&gpu_sysfs_attr_gpu_model.attr);
 
 	/* Add a soft link for gmu device */
 	if (gmu_core_isenabled(device)) {

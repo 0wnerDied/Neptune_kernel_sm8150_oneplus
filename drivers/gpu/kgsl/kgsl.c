@@ -928,6 +928,9 @@ static struct kgsl_device *kgsl_get_minor(int minor)
 
 	mutex_lock(&kgsl_driver.devlock);
 	ret = kgsl_driver.devp[minor];
+	/* Pair with adreno_publish_device() after the dispatcher is ready. */
+	if (ret && !smp_load_acquire(&ret->pdev_loaded))
+		ret = NULL;
 	mutex_unlock(&kgsl_driver.devlock);
 
 	return ret;
@@ -5168,6 +5171,38 @@ static void kgsl_dev_set_dma_coherent(struct device *dev)
 }
 #endif
 
+static void kgsl_device_release(struct device *dev)
+{
+	kfree(dev);
+}
+
+static struct device *kgsl_create_device(struct kgsl_device *device, dev_t devt)
+{
+	struct device *dev;
+	int ret;
+
+	dev = kzalloc_obj(*dev);
+	if (!dev)
+		return ERR_PTR(-ENOMEM);
+
+	dev->devt = devt;
+	dev->class = kgsl_driver.class;
+	dev->parent = &device->pdev->dev;
+	dev->release = kgsl_device_release;
+	dev->init_name = device->name;
+	dev_set_drvdata(dev, device);
+
+	/* The dispatcher needs a sysfs parent before userspace can open it. */
+	dev_set_uevent_suppress(dev, true);
+	ret = device_register(dev);
+	if (ret) {
+		put_device(dev);
+		return ERR_PTR(ret);
+	}
+
+	return dev;
+}
+
 static int _register_device(struct kgsl_device *device)
 {
 	static u64 dma_mask = (u64)DMA_BIT_MASK(64);
@@ -5193,17 +5228,13 @@ static int _register_device(struct kgsl_device *device)
 
 	/* Create the device */
 	dev = MKDEV(MAJOR(kgsl_driver.major), minor);
-	device->dev = device_create(kgsl_driver.class,
-				    &device->pdev->dev,
-				    dev, device,
-				    device->name);
-
+	device->dev = kgsl_create_device(device, dev);
 	if (IS_ERR(device->dev)) {
 		mutex_lock(&kgsl_driver.devlock);
 		kgsl_driver.devp[minor] = NULL;
 		mutex_unlock(&kgsl_driver.devlock);
 		ret = PTR_ERR(device->dev);
-		pr_err("kgsl: device_create(%s): %d\n", device->name, ret);
+		pr_err("kgsl: failed to register %s: %d\n", device->name, ret);
 		return ret;
 	}
 
