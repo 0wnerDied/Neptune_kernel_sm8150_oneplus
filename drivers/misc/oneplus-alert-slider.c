@@ -23,6 +23,7 @@
 #include <linux/property.h>
 #include <linux/seq_file.h>
 #include <linux/sysfs.h>
+#include <linux/uaccess.h>
 #include <linux/workqueue.h>
 
 #define SLIDER_HALL_WINDOW		22
@@ -495,36 +496,94 @@ static void oneplus_slider_boot_sync(struct work_struct *work)
 	}
 }
 
-static int oneplus_slider_proc_show(struct seq_file *m, void *v)
-{
-	struct oneplus_slider *slider = m->private;
+static DEFINE_MUTEX(oneplus_slider_proc_lock);
+static struct proc_dir_entry *oneplus_slider_proc_dir;
+static struct oneplus_slider *oneplus_slider_active;
+static char oneplus_slider_calib[128] = "0\n";
 
-	seq_printf(m, "%u\n", READ_ONCE(slider->state));
+static int oneplus_slider_global_proc_show(struct seq_file *m, void *v)
+{
+	enum oneplus_slider_state state = SLIDER_STATE_RING;
+
+	guard(mutex)(&oneplus_slider_proc_lock);
+	if (oneplus_slider_active)
+		state = READ_ONCE(oneplus_slider_active->state);
+	seq_printf(m, "%u\n", state);
 	return 0;
 }
+
+static ssize_t oneplus_slider_calib_read(struct file *file, char __user *buf,
+					 size_t len, loff_t *pos)
+{
+	char out[sizeof(oneplus_slider_calib)];
+
+	scoped_guard(mutex, &oneplus_slider_proc_lock) {
+		struct oneplus_slider *slider = oneplus_slider_active;
+
+		if (slider && !slider->contacts) {
+			int *v = slider->calib;
+
+			guard(mutex)(&slider->lock);
+			scnprintf(out, sizeof(out), "%d,%d,%d,%d,%d,%d\n",
+				  v[0], v[1], v[2], v[3], v[4], v[5]);
+		} else {
+			strscpy(out, oneplus_slider_calib);
+		}
+	}
+	return simple_read_from_buffer(buf, len, pos, out, strlen(out));
+}
+
+static ssize_t oneplus_slider_calib_write(struct file *file,
+					  const char __user *buf,
+					  size_t len, loff_t *pos)
+{
+	char tmp[sizeof(oneplus_slider_calib)] = {};
+	int values[SLIDER_HALL_VALUES], ret;
+
+	if (len >= sizeof(tmp))
+		return -E2BIG;
+	if (copy_from_user(tmp, buf, len))
+		return -EFAULT;
+	ret = oneplus_hall_parse_calib(tmp, len, values);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&oneplus_slider_proc_lock);
+	if (oneplus_slider_active) {
+		if (oneplus_slider_active->contacts)
+			return -EOPNOTSUPP;
+		oneplus_hall_calibrate(oneplus_slider_active, values);
+	}
+	strscpy(oneplus_slider_calib, tmp);
+	return len;
+}
+
+static const struct proc_ops oneplus_slider_calib_ops = {
+	.proc_read = oneplus_slider_calib_read,
+	.proc_write = oneplus_slider_calib_write,
+	.proc_lseek = default_llseek,
+};
 
 static void oneplus_slider_remove_proc(void *data)
 {
 	struct oneplus_slider *slider = data;
 
-	proc_remove(slider->proc_dir);
+	guard(mutex)(&oneplus_slider_proc_lock);
+	if (oneplus_slider_active == slider)
+		oneplus_slider_active = NULL;
 }
 
 static int oneplus_slider_setup_proc(struct device *dev,
 				     struct oneplus_slider *slider)
 {
-	struct proc_dir_entry *entry;
+	int values[SLIDER_HALL_VALUES];
 
-	slider->proc_dir = proc_mkdir("tristatekey", NULL);
-	if (!slider->proc_dir)
-		return 0;
-
-	entry = proc_create_single_data("tri_state", 0444, slider->proc_dir,
-					oneplus_slider_proc_show, slider);
-	if (!entry) {
-		proc_remove(slider->proc_dir);
-		slider->proc_dir = NULL;
-		return -ENOMEM;
+	scoped_guard(mutex, &oneplus_slider_proc_lock) {
+		oneplus_slider_active = slider;
+		if (!slider->contacts &&
+		    !oneplus_hall_parse_calib(oneplus_slider_calib,
+					      strlen(oneplus_slider_calib), values))
+			oneplus_hall_calibrate(slider, values);
 	}
 
 	return devm_add_action_or_reset(dev, oneplus_slider_remove_proc, slider);
@@ -709,7 +768,37 @@ static struct platform_driver oneplus_slider_driver = {
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
-module_platform_driver(oneplus_slider_driver);
+static int __init oneplus_slider_init(void)
+{
+	int ret;
+
+	if (IS_ENABLED(CONFIG_PROC_FS)) {
+		oneplus_slider_proc_dir = proc_mkdir("tristatekey", NULL);
+		if (oneplus_slider_proc_dir) {
+			proc_set_user(oneplus_slider_proc_dir, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+			proc_create_single("tri_state", 0444,
+					   oneplus_slider_proc_dir,
+					   oneplus_slider_global_proc_show);
+			proc_create("hall_data_calib", 0664,
+				    oneplus_slider_proc_dir,
+				    &oneplus_slider_calib_ops);
+		}
+	}
+
+	ret = platform_driver_register(&oneplus_slider_driver);
+	if (ret)
+		proc_remove(oneplus_slider_proc_dir);
+	return ret;
+}
+module_init(oneplus_slider_init);
+
+static void __exit oneplus_slider_exit(void)
+{
+	platform_driver_unregister(&oneplus_slider_driver);
+	proc_remove(oneplus_slider_proc_dir);
+	oneplus_slider_proc_dir = NULL;
+}
+module_exit(oneplus_slider_exit);
 
 MODULE_IMPORT_NS("IIO_CONSUMER");
 MODULE_DESCRIPTION("OnePlus 7 series alert slider driver");
