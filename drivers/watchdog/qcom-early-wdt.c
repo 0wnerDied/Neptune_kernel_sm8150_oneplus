@@ -90,6 +90,7 @@ static void __iomem *early_wdt_base;
 static void __iomem *early_imem_base;
 static void __iomem *early_pon_wr_base;
 static void __iomem *early_pon_rd_base;
+static struct device_node *early_wdt_node;
 static int early_wdt_irq;
 static atomic_t early_wdt_active = ATOMIC_INIT(0);
 
@@ -380,16 +381,27 @@ void qcom_early_wdt_pet(void)
 		writel_relaxed(1, early_wdt_base + WDT_RST);
 }
 
-void qcom_early_wdt_handoff(void)
+bool qcom_early_wdt_begin_handoff(struct device_node *np)
 {
-	if (!atomic_xchg(&early_wdt_active, 0))
-		return;
+	if (!atomic_read(&early_wdt_active) || np != early_wdt_node)
+		return false;
 
+	qcom_early_wdt_pet();
 	if (early_wdt_irq > 0) {
 		free_irq(early_wdt_irq, &early_wdt_active);
 		early_wdt_irq = 0;
 	}
 
+	return true;
+}
+
+void qcom_early_wdt_finish_handoff(void)
+{
+	if (!atomic_xchg(&early_wdt_active, 0))
+		return;
+
+	of_node_put(early_wdt_node);
+	early_wdt_node = NULL;
 	if (early_wdt_base) {
 		iounmap(early_wdt_base);
 		early_wdt_base = NULL;
@@ -489,11 +501,40 @@ static irqreturn_t qcom_early_wdt_bark_isr(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
+static void qcom_early_wdt_arm(void)
+{
+	int ret;
+
+	early_wdt_irq = irq_of_parse_and_map(early_wdt_node, 0);
+	if (early_wdt_irq > 0) {
+		ret = request_irq(early_wdt_irq, qcom_early_wdt_bark_isr,
+				  IRQF_NO_THREAD, "early_wdt_bark",
+				  &early_wdt_active);
+		if (ret)
+			early_wdt_irq = 0;
+	}
+
+	writel_relaxed(0, early_wdt_base + WDT_EN);
+	writel_relaxed(1, early_wdt_base + WDT_RST);
+	writel_relaxed(EARLY_WDT_BARK_SEC * WDT_SLEEP_CLK_HZ,
+		       early_wdt_base + WDT_BARK_TIME);
+	writel_relaxed(EARLY_WDT_BITE_SEC * WDT_SLEEP_CLK_HZ,
+		       early_wdt_base + WDT_BITE_TIME);
+	writel_relaxed(1, early_wdt_base + WDT_EN);
+	/* Finish programming both deadlines before publishing ownership. */
+	mb();
+}
+
+void qcom_early_wdt_abort_handoff(void)
+{
+	qcom_early_wdt_arm();
+	ramoops_boot_trace("EARLY_WDT handoff aborted irq=%d\n", early_wdt_irq);
+}
+
 static int __init qcom_early_wdt_init(void)
 {
 	struct device_node *np __free(device_node) = NULL;
 	struct device_node *imem_np __free(device_node) = NULL;
-	int ret;
 
 	if (!oneplus_sm8150_machine())
 		return 0;
@@ -521,24 +562,8 @@ static int __init qcom_early_wdt_init(void)
 	atomic_notifier_chain_register(&panic_notifier_list,
 				       &qcom_early_wdt_panic_nb);
 
-	early_wdt_irq = irq_of_parse_and_map(np, 0);
-	if (early_wdt_irq > 0) {
-		ret = request_irq(early_wdt_irq, qcom_early_wdt_bark_isr,
-				  IRQF_NO_THREAD, "early_wdt_bark",
-				  &early_wdt_active);
-		if (ret)
-			early_wdt_irq = 0;
-	}
-
-	writel_relaxed(0, early_wdt_base + WDT_EN);
-	writel_relaxed(1, early_wdt_base + WDT_RST);
-	writel_relaxed(EARLY_WDT_BARK_SEC * WDT_SLEEP_CLK_HZ,
-		       early_wdt_base + WDT_BARK_TIME);
-	writel_relaxed(EARLY_WDT_BITE_SEC * WDT_SLEEP_CLK_HZ,
-		       early_wdt_base + WDT_BITE_TIME);
-	writel_relaxed(1, early_wdt_base + WDT_EN);
-	mb();
-
+	early_wdt_node = of_node_get(np);
+	qcom_early_wdt_arm();
 	atomic_set(&early_wdt_active, 1);
 	if (boot_rescue_sec)
 		atomic_set(&boot_rescue, BOOT_RESCUE_ARMED);

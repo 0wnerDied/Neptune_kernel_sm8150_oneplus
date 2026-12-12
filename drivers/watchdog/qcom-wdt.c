@@ -55,6 +55,7 @@ struct qcom_wdt {
 	unsigned long		rate;
 	void __iomem		*base;
 	const u32		*layout;
+	bool			early_handoff;
 };
 
 static void __iomem *wdt_addr(struct qcom_wdt *wdt, enum wdt_reg reg)
@@ -106,7 +107,12 @@ static int qcom_wdt_stop(struct watchdog_device *wdd)
 
 static void qcom_wdt_stop_action(void *data)
 {
-	qcom_wdt_stop(data);
+	struct watchdog_device *wdd = data;
+
+	if (to_qcom_wdt(wdd)->early_handoff)
+		qcom_early_wdt_abort_handoff();
+	else
+		qcom_wdt_stop(wdd);
 }
 
 static int qcom_wdt_ping(struct watchdog_device *wdd)
@@ -324,10 +330,6 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	wdt->layout = data->offset;
 	wdt->wdd.info = &qcom_wdt_info;
 
-	ret = devm_add_action_or_reset(dev, qcom_wdt_stop_action, &wdt->wdd);
-	if (ret)
-		return ret;
-
 	/* check if there is pretimeout support */
 	if (data->pretimeout) {
 		irq = platform_get_irq_optional(pdev, 0);
@@ -361,7 +363,13 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	if (wdt->wdd.pretimeout >= wdt->wdd.timeout)
 		wdt->wdd.pretimeout = wdt->wdd.timeout / 2;
 
-	qcom_early_wdt_handoff();
+	/* Release the normal IRQ before restoring the early handler on error. */
+	wdt->early_handoff = qcom_early_wdt_begin_handoff(np);
+	ret = devm_add_action_or_reset(dev, qcom_wdt_stop_action, &wdt->wdd);
+	if (ret)
+		return ret;
+	if (wdt->early_handoff && irq <= 0)
+		return dev_err_probe(dev, -ENXIO, "missing APSS bark interrupt\n");
 
 	if (irq > 0) {
 		ret = devm_request_irq(dev, irq, qcom_wdt_isr, 0,
@@ -380,6 +388,10 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	if (wdt->early_handoff) {
+		qcom_early_wdt_finish_handoff();
+		wdt->early_handoff = false;
+	}
 	platform_set_drvdata(pdev, wdt);
 	return 0;
 }
