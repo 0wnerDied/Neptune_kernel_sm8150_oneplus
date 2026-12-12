@@ -2,7 +2,17 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TARGET="${TARGET:-guacamole}"
+case "${TARGET}" in
+    guacamole|guacamoleb) ;;
+    *) echo "error: unsupported target ${TARGET}" >&2; exit 1 ;;
+esac
+DTB_TARGET="qcom/sm8150-oneplus-${TARGET}.dtb"
 RAW_OUT_DIR="${OUT_DIR:-out}"
+if [[ "${TARGET}" == guacamoleb ]]; then
+    DIST_DIR="${DIST_DIR:-dist/${TARGET}}"
+    KNAME="${KNAME:-NeptuneKernel-${TARGET}}"
+fi
 RAW_DIST_DIR="${DIST_DIR:-dist}"
 
 if [[ "${RAW_OUT_DIR}" == /* ]]; then
@@ -24,7 +34,7 @@ for arg in "$@"; do
             SKIP_BUILD=1
             ;;
         -h|--help)
-            echo "Usage: $0 [skip|--skip-build]"
+            echo "Usage: TARGET=guacamole|guacamoleb $0 [skip|--skip-build]"
             exit 0
             ;;
         *)
@@ -37,12 +47,12 @@ done
 START_TS="$(date +%s)"
 
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
-    OUT_DIR="${OUT_DIR}" "${ROOT_DIR}/build.sh"
+    TARGET="${TARGET}" OUT_DIR="${OUT_DIR}" "${ROOT_DIR}/build.sh"
 fi
 
 IMAGE_PATH="${OUT_DIR}/arch/arm64/boot/Image"
 IMAGE_GZ_PATH="${OUT_DIR}/arch/arm64/boot/Image.gz"
-DTB_PATH="${OUT_DIR}/arch/arm64/boot/dts/qcom/sm8150-oneplus-guacamole.dtb"
+DTB_PATH="${OUT_DIR}/arch/arm64/boot/dts/${DTB_TARGET}"
 AK3_SRC="${ROOT_DIR}/scripts/AnyKernel3"
 PAIR_SCRIPT="${ROOT_DIR}/scripts/make_guacamole_boot_pair.py"
 
@@ -87,7 +97,7 @@ SHORT_SHA="$(git -C "${ROOT_DIR}" rev-parse --short=8 HEAD)"
 KNAME="${KNAME:-NeptuneKernel}"
 ZIPNAME="${KNAME}-${VERSION_STR}-${SHORT_SHA}.zip"
 ZIP_OUT="${ZIP_OUT:-${DIST_DIR}/${ZIPNAME}}"
-DIST_ARTIFACTS=(Image Image.gz sm8150-oneplus-guacamole.dtb dtbo.img)
+DIST_ARTIFACTS=(Image Image.gz "${DTB_TARGET##*/}" dtbo.img)
 
 mkdir -p "${OUT_DIR}" "${DIST_DIR}"
 
@@ -100,11 +110,21 @@ fi
 
 cp -f "${IMAGE_PATH}" "${DIST_DIR}/Image"
 cp -f "${IMAGE_GZ_PATH}" "${DIST_DIR}/Image.gz"
-cp -f "${DTB_PATH}" "${DIST_DIR}/sm8150-oneplus-guacamole.dtb"
+cp -f "${DTB_PATH}" "${DIST_DIR}/${DTB_TARGET##*/}"
+
+STAGE_DIR="$(mktemp -d "${OUT_DIR}/.ak3-stage.XXXXXX")"
+TMP_ZIP="${STAGE_DIR}.zip"
+cleanup() {
+    rm -rf -- "${STAGE_DIR}" "${TMP_ZIP}"
+}
+trap cleanup EXIT
+
+cp -a "${AK3_SRC}/." "${STAGE_DIR}/"
 
 if [[ -n "${STOCK_BOOT:-}" ]]; then
     PAIR_CMD=(
         python3 "${PAIR_SCRIPT}"
+        --target "${TARGET}" --ak3-dir "${STAGE_DIR}"
         --stock-boot "${STOCK_BOOT}"
         --image "${IMAGE_PATH}"
         --image-gz "${IMAGE_GZ_PATH}"
@@ -131,6 +151,7 @@ if [[ -n "${STOCK_BOOT:-}" ]]; then
 else
     DIST_DTBO_CMD=(
         python3 "${PAIR_SCRIPT}"
+        --target "${TARGET}" --ak3-dir "${STAGE_DIR}"
         --dtbo-only
         --dtb "${DTB_PATH}"
         --out-dir "${DIST_DIR}"
@@ -147,14 +168,6 @@ else
     "${DIST_DTBO_CMD[@]}"
 fi
 
-STAGE_DIR="$(mktemp -d "${OUT_DIR}/.ak3-stage.XXXXXX")"
-TMP_ZIP="${STAGE_DIR}.zip"
-cleanup() {
-    rm -rf -- "${STAGE_DIR}" "${TMP_ZIP}"
-}
-trap cleanup EXIT
-
-cp -a "${AK3_SRC}/." "${STAGE_DIR}/"
 cp -f "${IMAGE_PATH}" "${STAGE_DIR}/Image"
 cp -f "${DTB_PATH}" "${STAGE_DIR}/dtb"
 cp -f "${DIST_DIR}/dtbo.img" "${STAGE_DIR}/dtbo.img"

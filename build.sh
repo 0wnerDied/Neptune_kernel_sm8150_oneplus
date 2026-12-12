@@ -2,6 +2,12 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TARGET="${TARGET:-guacamole}"
+case "${TARGET}" in
+    guacamole|guacamoleb) ;;
+    *) echo "error: unsupported target ${TARGET}" >&2; exit 1 ;;
+esac
+DTB_TARGET="qcom/sm8150-oneplus-${TARGET}.dtb"
 RAW_OUT_DIR="${OUT_DIR:-out}"
 
 if [[ "${RAW_OUT_DIR}" == /* ]]; then
@@ -22,7 +28,6 @@ export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-Neptune}"
 
 JOBS="${JOBS:-$(nproc --all)}"
 source "${ROOT_DIR}/scripts/AnyKernel3/guacamole-abl-layout"
-DTB_TARGET="qcom/sm8150-oneplus-guacamole.dtb"
 
 MAKE_ARGS=(
     -C "${ROOT_DIR}"

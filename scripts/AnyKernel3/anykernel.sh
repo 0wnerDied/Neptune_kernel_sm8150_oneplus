@@ -29,11 +29,15 @@ patch_vbmeta_flag=auto;
 . "$home/guacamole-abl-layout" || abort "Missing Guacamole ABL layout. Aborting..."
 
 verify_device_project() {
-  local project
+  local project prop
 
-  project=$(getprop ro.boot.project_name 2>/dev/null)
+  for prop in ro.boot.project_name ro.boot.prj_version; do
+    project=$(getprop "$prop" 2>/dev/null)
+    [ -n "$project" ] && break
+  done
   if [ -z "$project" ]; then
-    project=$(sed -nE 's/(^|.* )androidboot\.project_name=([^ ]*).*/\2/p' /proc/cmdline)
+    project=$(tr ' ' '\n' < /proc/cmdline |
+      sed -nE 's/^androidboot\.(project_name|prj_version)=([0-9]+)$/\2/p' | head -n 1)
   fi
   if ! grep -Fqx -- "$project" "$home/guacamole-projects"; then
     abort "Unsupported OnePlus board project ($project). Aborting..."
@@ -108,7 +112,7 @@ verify_arm64_image_guard() {
 }
 
 verify_boot_header_v2() {
-  local magic hdr_ver
+  local magic hdr_ver os_version
 
   magic=$(read_hex_bytes "$bootimg" 0 8)
   if [ "$magic" != "41 4e 44 52 4f 49 44 21" ]; then
@@ -117,9 +121,24 @@ verify_boot_header_v2() {
 
   hdr_ver=$(read_le32 "$bootimg" 40) ||
     abort "Unable to read boot image header_version. Aborting..."
+  os_version=$(read_le32 "$bootimg" 44) || abort "Cannot read target Android version."
+  os_version=$((os_version >> 25))
+  if [ "$os_version" -ne 11 ] && [ "$os_version" -ne 14 ]; then
+    abort "Unsupported Android version in target boot image ($os_version). Aborting..."
+  fi
   if [ "$hdr_ver" -ne 2 ]; then
     abort "Boot header_version is $hdr_ver (expected 2). Restore stock Boot Header v2 boot.img first."
   fi
+}
+
+verify_boot_device() {
+  local props="$split_img/prop.default" device
+
+  "$bin/magiskboot" cpio "$split_img/ramdisk.cpio" "extract prop.default $props" ||
+    abort "Missing target ramdisk properties. Aborting..."
+  device=$(sed -n 's/^ro\.product\.vendor\.device=//p' "$props" | head -n 1)
+  sed -n 's/^device\.name[0-9]*=//p' "$home/anykernel.sh" | grep -Fqx -- "$device" ||
+    abort "Unsupported target boot device ($device). Aborting..."
 }
 
 verify_repacked_boot_memory() {
@@ -253,6 +272,7 @@ verify_arm64_image_guard
 split_boot
 verify_boot_header_v2
 [ -s "$split_img/ramdisk.cpio" ] || abort "Missing ramdisk in the target boot image. Aborting..."
+verify_boot_device
 boot_template="$bootimg"
 if [ -f "$home/Image" ]; then
   boot_template="$split_img/boot-repack-template.img"
@@ -261,9 +281,15 @@ fi
 
 # Enforce Boot Header v2 separate Image + standalone dtb
 rm -f "$split_img/kernel_dtb"
-cp -f "$home/dtb" "$split_img/dtb"
+[ -s "$split_img/dtb" ] || abort "Missing standalone DTB in the target boot image. Aborting..."
+if [ -s "$split_img/recovery_dtbo" ] ||
+    "$bin/magiskboot" cpio "$split_img/ramdisk.cpio" \
+      "exists first_stage_ramdisk/system/etc/fstab.qcom" ||
+    "$bin/magiskboot" cpio "$split_img/ramdisk.cpio" "exists first_stage_ramdisk/fstab.qcom"; then
+  abort "This package requires an OxygenOS 11 or Project ICE boot layout. Aborting..."
+fi
 
-# Install Boot Header v2 boot.img and companion 58-entry identity dtbo.img
+# Install Boot Header v2 boot.img and companion identity dtbo.img
 repack_boot "$boot_template"
 verify_repacked_boot_memory "$home/boot-new.img"
 write_guacamole_boot_pair

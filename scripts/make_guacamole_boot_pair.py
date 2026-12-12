@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Build and verify OnePlus 7 Pro (guacamole) Boot Header v2 + identity DTBO pair."""
+# SPDX-License-Identifier: GPL-2.0-only
+"""Build and verify OnePlus 7 and 7 Pro Boot Header v2 + identity DTBO pair."""
 from __future__ import annotations
 
 import argparse
@@ -37,9 +38,14 @@ AVB_FOOTER = struct.Struct(">4s2I3Q28x")
 DTBO_TABLE_MAGIC = 0xD7B7AB1E
 DTBO_HEADER_SIZE = 32
 DTBO_ENTRY_SIZE = 32
-EXPECTED_DTBO_COUNT = 58
+STOCK_DTBO_COUNT = 58
 GUACAMOLE_PROJECTS = AK3_DIR / "guacamole-projects"
 GUACAMOLE_PROJECT_IDS = frozenset(int(pid) for pid in GUACAMOLE_PROJECTS.read_text().split())
+TARGET_PROJECTS = {"guacamole": GUACAMOLE_PROJECT_IDS, "guacamoleb": frozenset({18857})}
+TARGET_DEVICES = {
+    "guacamole": ("OnePlus7Pro", "guacamole", "OnePlus7ProTMO", "guacamolet"),
+    "guacamoleb": ("OnePlus7", "guacamoleb"),
+}
 
 FDT_MAGIC = 0xD00DFEED
 FDT_BEGIN_NODE = 1
@@ -196,66 +202,19 @@ class RamdiskPatchResult:
     has_adb_debug_prop: bool
 
 
-# Exact 58-entry SM8150/OnePlus DTBO selector table matching Project-1CE and OOS11.
+# Only stock selectors for the requested board are needed without a donor.
 STOCK_SM8150_DTBO_ENTRIES: tuple[DtboBoardSpec, ...] = (
-    DtboBoardSpec("MARMOT CDP", ("qcom,sm8150-cdp", "qcom,sm8150", "qcom,cdp"), (83951617, 5), (), ()),
-    DtboBoardSpec("QRD DVT", ("qcom,sm8150-qrd", "qcom,sm8150", "qcom,qrd"), (65547, 0), (), ()),
-    DtboBoardSpec("SDX55M MTP 19861 51 52", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (19861,), (51, 52)),
-    DtboBoardSpec("SDX55M MTP 18961 43", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (19861,), (43,)),
     DtboBoardSpec("MTP 18821 18831 21 22", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (21, 22)),
-    DtboBoardSpec("SDX50M MTP 18825 25", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18825,), (25,)),
-    DtboBoardSpec("SDX50M MTP 18827 12 13", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18827,), (12, 13)),
-    DtboBoardSpec("MTP 19081 DVT 13", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (19801,), (13,)),
     DtboBoardSpec("MTP 18821 18831 T0 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (11,)),
     DtboBoardSpec("MTP 18857 T0 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18857,), (11,)),
-    DtboBoardSpec("MTP 18865 19863 14 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (14, 15)),
-    DtboBoardSpec("SDX50M MTP 18827 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18827,), (11,)),
-    DtboBoardSpec("SDX50M CDP", ("qcom,sm8150-cdp", "qcom,sm8150", "qcom,cdp"), (1, 1), (), ()),
-    DtboBoardSpec("RUMI", ("qcom,sm8150-rumi", "qcom,sm8150", "qcom,rumi"), (15, 0), (), ()),
-    DtboBoardSpec("MTP 18865 19863 43 53", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (43, 53)),
-    DtboBoardSpec("SDXPRAIRIE V2 CDP", ("qcom,sm8150-cdp", "qcom,sm8150", "qcom,cdp"), (1, 4), (), ()),
-    DtboBoardSpec("MTP 18865 19863 44 54", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (44, 54)),
-    DtboBoardSpec("ADP-AIR", ("qcom,sa8155-v2-adp-air", "qcom,sa8155", "qcom,adp-air"), (16777241, 0), (), ()),
     DtboBoardSpec("MTP 18821 18831 second 55", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (55,)),
     DtboBoardSpec("MTP 18821 18831 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (15,)),
-    DtboBoardSpec("QRD", ("qcom,sm8150-qrd", "qcom,sm8150", "qcom,qrd"), (11, 0), (), ()),
-    DtboBoardSpec("MTP 19801 T0 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (19801,), (11,)),
-    DtboBoardSpec("SDX50M 2.5k panel MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16843016, 1), (), ()),
-    DtboBoardSpec("SDXPRAIRIE V3 MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 3), (), ()),
-    DtboBoardSpec("ADP-AIR", ("qcom,sa8155p-v2-adp-air", "qcom,sa8155p", "qcom,adp-air"), (16777241, 0), (), ()),
-    DtboBoardSpec("CDP", ("qcom,sm8150-cdp", "qcom,sm8150", "qcom,cdp"), (1, 0), (), ()),
-    DtboBoardSpec("SDX55M MTP 19861 44 45", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (19861,), (44, 45)),
-    DtboBoardSpec("SDX50M MTP 18827 21 22", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18827,), (21, 22)),
-    DtboBoardSpec("SDXPRAIRIE CDP", ("qcom,sm8150-cdp", "qcom,sm8150", "qcom,cdp"), (1, 2), (), ()),
-    DtboBoardSpec("SDXPRAIRIE MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (), ()),
-    DtboBoardSpec("MTP 19801 EVT 12", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (19801,), (12,)),
     DtboBoardSpec("MTP 18857 14 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18857,), (14, 15)),
     DtboBoardSpec("MTP 18821 18831 13 54 evt2", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (13, 54)),
-    DtboBoardSpec("SDX50M MTP 18825 31", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18825,), (31,)),
     DtboBoardSpec("MTP 18821 18831 12", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (12,)),
     DtboBoardSpec("MTP 18857 12 ", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18857,), (12,)),
-    DtboBoardSpec("MTP 18865 19863 13", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (13,)),
-    DtboBoardSpec("HDK", ("qcom,sm8150-hdk", "qcom,sm8150", "qcom,hdk"), (31, 0), (), ()),
-    DtboBoardSpec("MTP 18865 19863 52", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (52,)),
-    DtboBoardSpec("MTP 18865 19863 12", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (12,)),
-    DtboBoardSpec("SDX50M MTP 18825 24", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18825,), (24,)),
-    DtboBoardSpec("SDX50M MTP 18827 14", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18827,), (14,)),
-    DtboBoardSpec("ADP-ALCOR", ("qcom,sa8155-adp-alcor", "qcom,sa8155", "qcom,adp-alcor"), (33554457, 0), (), ()),
-    DtboBoardSpec("MTP 19801 MP 14 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (19801,), (14, 15)),
-    DtboBoardSpec("ADP-ALCOR", ("qcom,sa8155p-adp-alcor", "qcom,sa8155p", "qcom,adp-alcor"), (33554457, 0), (), ()),
-    DtboBoardSpec("MTP 18865 19863 T0 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18865, 19863), (11,)),
-    DtboBoardSpec("ADP-STAR", ("qcom,sa8155-adp-star", "qcom,sa8155", "qcom,adp-star"), (25, 0), (), ()),
-    DtboBoardSpec("MARMOT MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (83951624, 5), (), ()),
-    DtboBoardSpec("SDX55M MTP 18961 41 42", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (19861,), (41, 42)),
-    DtboBoardSpec("SDX50M QRD", ("qcom,sm8150-qrd", "qcom,sm8150", "qcom,qrd"), (11, 1), (), ()),
-    DtboBoardSpec("SDX50M MTP 18827 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (18827,), (15,)),
-    DtboBoardSpec("MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (), ()),
-    DtboBoardSpec("SDXPRAIRIE V2 MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 4), (), ()),
-    DtboBoardSpec("SDX50M MTP", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (16842760, 1), (), ()),
     DtboBoardSpec("MTP 18821 18831 14 52 53", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (14, 52, 53)),
     DtboBoardSpec("MTP 18857 13", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18857,), (13,)),
-    DtboBoardSpec("ADP-STAR", ("qcom,sa8155p-adp-star", "qcom,sa8155p", "qcom,adp-star"), (25, 0), (), ()),
-    DtboBoardSpec("SDX55M MTP 19861 53 54", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 2), (19861,), (53, 54)),
 )
 
 
@@ -451,22 +410,27 @@ def verify_arm64_image_pair(image_path: Path, image_gz_path: Path) -> tuple[byte
     return raw_image, image_gz, hdr_image_size
 
 
-def verify_native_guacamole_dtb(dtb_bytes: bytes) -> dict[str, bytes]:
+def verify_native_guacamole_dtb(
+    dtb_bytes: bytes, target: str = "guacamole"
+) -> dict[str, bytes]:
     root_props, paths = parse_fdt(dtb_bytes)
     missing_nodes = [node for node in REQUIRED_NATIVE_DTB_NODES if node not in paths]
     if missing_nodes:
         raise ValueError(f"Native guacamole DTB missing required nodes: {', '.join(missing_nodes)}")
 
     compat = decode_stringlist(root_props.get("compatible"))
-    if compat != ["oneplus,guacamole", "qcom,sm8150"]:
+    expected = [f"oneplus,{target}", "oneplus,sm8150", "qcom,sm8150"]
+    legacy = target == "guacamole" and compat == ["oneplus,guacamole", "qcom,sm8150"]
+    if compat != expected and not legacy:
         raise ValueError(f"Unexpected native DTB compatible list: {compat!r}")
 
     msm_id = decode_u32_cells(root_props.get("qcom,msm-id"))
     if msm_id[:2] != [339, 0x20000]:
         raise ValueError(f"Unexpected native DTB qcom,msm-id: {msm_id!r}")
 
-    if "qcom,board-id" not in root_props or "model" not in root_props:
-        raise ValueError("Native guacamole DTB missing model or qcom,board-id")
+    board = decode_u32_cells(root_props.get("qcom,board-id"))
+    if "model" not in root_props or board != [0, 0]:
+        raise ValueError(f"Unexpected {target} DTB model or board ID: {board!r}")
 
     return root_props
 
@@ -889,19 +853,25 @@ def stock_dtbo_partition_size(raw: bytes, table_size: int) -> int:
     return len(raw)
 
 
-def default_dtbo_records() -> tuple[tuple[int, ...], list[DtboEntryRecord]]:
+def default_dtbo_records(
+    target: str = "guacamole"
+) -> tuple[tuple[int, ...], list[DtboEntryRecord]]:
+    specs = [
+        spec for spec in STOCK_SM8150_DTBO_ENTRIES
+        if TARGET_PROJECTS[target].intersection(spec.project_id)
+    ]
     header = (
         DTBO_TABLE_MAGIC,
         0,
         DTBO_HEADER_SIZE,
         DTBO_ENTRY_SIZE,
-        len(STOCK_SM8150_DTBO_ENTRIES),
+        len(specs),
         DTBO_HEADER_SIZE,
         DEFAULT_PAGE_SIZE,
         0,
     )
     records: list[DtboEntryRecord] = []
-    for index, spec in enumerate(STOCK_SM8150_DTBO_ENTRIES):
+    for index, spec in enumerate(specs):
         root_props: dict[str, bytes] = {
             "model": spec.model.encode("ascii") + b"\0",
             "compatible": encode_stringlist(spec.compatible),
@@ -945,23 +915,26 @@ def build_identity_overlay(
     entry_root_props: dict[str, bytes],
     native_props: dict[str, bytes],
     partial_goods: dict[str, dict[str, bytes]],
+    target: str = "guacamole",
 ) -> bytes:
     root_items = tuple(
         (key, entry_root_props[key])
         for key in SELECTOR_PROPS
         if key in entry_root_props
     )
-    overlay_items: list[tuple[str, bytes]] = [
-        ("model", native_props["model"]),
-        ("compatible", native_props["compatible"]),
-    ]
-    for key in OVERLAY_PASSTHROUGH_PROPS:
-        if key in entry_root_props:
-            overlay_items.append((key, entry_root_props[key]))
-
+    # Keep the ABL table order and selectors intact. A different board
+    # must never receive this target's model, firmware interface or fstab.
+    overlay_items: list[tuple[str, bytes]] = []
     fixups = []
     children = ()
-    if is_guacamole_entry(entry_root_props):
+    if is_guacamole_entry(entry_root_props, target):
+        overlay_items.extend((
+            ("model", native_props["model"]),
+            ("compatible", native_props["compatible"]),
+        ))
+        for key in OVERLAY_PASSTHROUGH_PROPS:
+            if key in entry_root_props:
+                overlay_items.append((key, entry_root_props[key]))
         parts = []
         for name, targets in partial_goods.items():
             props = (("status", b"okay\0"), (PART_TARGETS, b"\xff" * (4 * len(targets))))
@@ -1022,9 +995,13 @@ def pack_dtbo_table(
     return bytes(packed)
 
 
-def is_guacamole_entry(root_props: dict[str, bytes]) -> bool:
-    projects = set(decode_u32_cells(root_props.get("oem,project-id")))
-    return bool(projects & GUACAMOLE_PROJECT_IDS)
+def extract_project_ids(root_props: dict[str, bytes]) -> list[int]:
+    return decode_u32_cells(root_props.get("oem,project-id"))
+
+
+def is_guacamole_entry(root_props: dict[str, bytes], target: str = "guacamole") -> bool:
+    projects = set(extract_project_ids(root_props))
+    return bool(projects & TARGET_PROJECTS[target])
 
 
 def oos11_get_board_dtb(
@@ -1071,11 +1048,11 @@ def oos11_get_board_dtb(
 def verify_guacamole_board_selection(
     candidate_records: Sequence[DtboEntryRecord],
     stock_records: Sequence[DtboEntryRecord] | None,
+    target: str = "guacamole",
 ) -> tuple[list[int], int]:
-    guac_indices = [rec.index for rec in candidate_records if is_guacamole_entry(rec.root_props)]
-    if len(guac_indices) < 7:
-        raise ValueError(f"Expected >= 7 Guacamole DTBO entries, found {len(guac_indices)}")
-
+    guac_indices = [
+        rec.index for rec in candidate_records if is_guacamole_entry(rec.root_props, target)
+    ]
     board_pairs = sorted(
         {
             (project, pcb)
@@ -1084,6 +1061,14 @@ def verify_guacamole_board_selection(
             for pcb in decode_u32_cells(candidate_records[idx].root_props.get("oem,hw-id"))
         }
     )
+    expected = {
+        (project, pcb)
+        for entry in STOCK_SM8150_DTBO_ENTRIES
+        for project in entry.project_id if project in TARGET_PROJECTS[target]
+        for pcb in entry.hw_id
+    }
+    if set(board_pairs) != expected:
+        raise ValueError(f"Unexpected {target} DTBO project/PCB coverage: {board_pairs}")
     cand_props = [rec.root_props for rec in candidate_records]
     stock_props = [rec.root_props for rec in stock_records] if stock_records is not None else None
 
@@ -1152,13 +1137,22 @@ def verify_ufdt_overlays(
                 )
             merged_nodes = parse_fdt_nodes(merged_path.read_bytes())
             merged_props = merged_nodes.get("/", {})
-            if merged_props.get("compatible") != native_props["compatible"]:
-                raise AssertionError(f"Merged DTB {rec.index} corrupted root compatible")
-            if merged_props.get("model") != native_props["model"]:
-                raise AssertionError(f"Merged DTB {rec.index} corrupted root model")
-            for key in OVERLAY_PASSTHROUGH_PROPS:
-                if key in rec.root_props and merged_props.get(key) != rec.root_props[key]:
-                    raise AssertionError(f"Merged DTB {rec.index} mismatch for {key}")
+            if rec.index not in guac_set:
+                # CLO UFDT copies the stock selectors from the overlay
+                # root even when the fragment itself is empty.
+                root = native_props | {
+                    key: value for key, value in rec.root_props.items()
+                    if not key.startswith("oem,")
+                }
+                if merged_nodes != orig_nodes | {"/": root}:
+                    raise AssertionError(f"Foreign DTBO {rec.index} changed the board")
+            else:
+                for key in ("compatible", "model"):
+                    if merged_props.get(key) != native_props[key]:
+                        raise AssertionError(f"Merged DTB {rec.index} corrupted root {key}")
+                for key in OVERLAY_PASSTHROUGH_PROPS:
+                    if key in rec.root_props and merged_props.get(key) != rec.root_props[key]:
+                        raise AssertionError(f"Merged DTB {rec.index} mismatch for {key}")
             for node in REQUIRED_NATIVE_DTB_NODES:
                 if node != "/__symbols__" and node not in merged_nodes:
                     raise AssertionError(f"Merged DTB {rec.index} lost node {node}")
@@ -1230,19 +1224,51 @@ def add_and_verify_avb_footer(
     return info
 
 
+def verify_ramdisk_device(entries: Sequence[CpioEntry], target: str) -> None:
+    devices = {
+        row.split(b"=", 1)[1].decode("ascii")
+        for entry in entries if entry.normalized_path == "prop.default"
+        for row in entry.data.splitlines() if row.startswith(b"ro.product.vendor.device=")
+    }
+    if not devices or devices.difference(TARGET_DEVICES[target]):
+        raise ValueError(f"Ramdisk devices {sorted(devices)} do not match {target}")
+
+
+def stage_installer(
+    stage: Path, target: str, records: Sequence[DtboEntryRecord], indices: Sequence[int]
+) -> None:
+    if stage.resolve() == AK3_DIR:
+        raise ValueError("Use a private copy of AnyKernel3 for staging")
+    projects = sorted({pid for i in indices for pid in extract_project_ids(records[i].root_props)})
+    names = TARGET_DEVICES[target]
+    if target == "guacamole" and 18831 not in projects:
+        names = names[:2]
+    properties = "".join(f"device.name{i}={name}\n" for i, name in enumerate(names, 1))
+    path = stage / "anykernel.sh"
+    script, count = re.subn(r"(?m)(?:^device\.name[0-9]+=.*\n)+", properties, path.read_text())
+    if count != 1:
+        raise ValueError("Missing or ambiguous AnyKernel3 device properties")
+    if target == "guacamoleb":
+        script = script.replace("for OnePlus 7 Pro by", "for OnePlus 7 by")
+    path.write_text(script)
+    (stage / GUACAMOLE_PROJECTS.name).write_text("".join(f"{pid}\n" for pid in projects))
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Build verified Boot Header v2 boot.img and 58-entry identity dtbo.img for guacamole."
+        description="Build verified Boot Header v2 boot.img and identity dtbo.img for OnePlus 7 and 7 Pro."
     )
     parser.add_argument("--stock-boot", type=Path, help="Input stock Boot Header v2 boot.img")
     parser.add_argument(
         "--stock-dtbo",
         type=Path,
-        help="Optional input stock dtbo.img (uses built-in 58-entry SM8150 table if omitted)",
+        help="Optional input stock dtbo.img (uses built-in target selectors if omitted)",
     )
     parser.add_argument("--image", type=Path, help="Uncompressed ARM64 kernel Image")
     parser.add_argument("--image-gz", type=Path, help="Gzip-compressed ARM64 kernel Image.gz")
-    parser.add_argument("--dtb", type=Path, required=True, help="Standalone sm8150-oneplus-guacamole.dtb")
+    parser.add_argument("--target", choices=TARGET_PROJECTS, default="guacamole")
+    parser.add_argument("--ak3-dir", type=Path, help="Private AnyKernel3 staging directory")
+    parser.add_argument("--dtb", type=Path, required=True, help="Standalone target DTB")
     parser.add_argument("--out-dir", type=Path, required=True, help="Output directory")
     parser.add_argument("--ufdt-apply", type=Path, help="Optional clo-ufdt-apply binary for overlay checks")
     parser.add_argument("--avbtool", type=Path, help="Optional avbtool.py for AVB v2 hash footers")
@@ -1275,7 +1301,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dtbo-only",
         action="store_true",
-        help="Generate and verify only the 58-entry identity dtbo.img",
+        help="Generate and verify only the identity dtbo.img",
     )
     return parser
 
@@ -1299,8 +1325,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     dtb_bytes = args.dtb.read_bytes()
-    native_props = verify_native_guacamole_dtb(dtb_bytes)
+    native_props = verify_native_guacamole_dtb(dtb_bytes, args.target)
     print(f"Native DTB verified: {args.dtb} ({len(dtb_bytes)} bytes, /__symbols__ present)")
+
+    stock_boot = None if args.dtbo_only else parse_boot_v2(args.stock_boot.read_bytes())
+    if stock_boot:
+        ramdisk = stock_boot.ramdisk
+        entries, _ = parse_cpio_newc(decompress_ramdisk(ramdisk, detect_ramdisk_format(ramdisk)))
+        version = struct.unpack_from("<I", stock_boot.header, 44)[0] >> 25
+        if version not in (11, 14) or stock_boot.recovery_dtbo or any(
+            entry.normalized_path.startswith("first_stage_ramdisk/") and
+            entry.normalized_path.endswith("/fstab.qcom") for entry in entries
+        ):
+            raise ValueError("Expected OxygenOS 11 or Project ICE boot layout")
+        verify_ramdisk_device(entries, args.target)
 
     dtbo_partition_size = args.dtbo_partition_size
     stock_dtbo_records: list[DtboEntryRecord] | None = None
@@ -1312,7 +1350,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         stock_dtbo_records = dtbo_records
         print(f"Loaded stock DTBO table: {args.stock_dtbo} ({len(dtbo_records)} entries)")
     else:
-        dtbo_header, dtbo_records = default_dtbo_records()
+        dtbo_header, dtbo_records = default_dtbo_records(args.target)
         print(f"Using built-in SM8150 DTBO selector table ({len(dtbo_records)} entries)")
 
     if dtbo_partition_size is None:
@@ -1320,20 +1358,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not 0 < dtbo_partition_size <= MAX_DTBO_PARTITION_SIZE:
         raise ValueError(f"Invalid OOS11 DTBO partition size: {dtbo_partition_size} bytes")
 
-    if len(dtbo_records) != EXPECTED_DTBO_COUNT:
-        raise ValueError(
-            f"Expected {EXPECTED_DTBO_COUNT} DTBO entries, found {len(dtbo_records)}"
-        )
+    if stock_dtbo_records is not None and len(dtbo_records) != STOCK_DTBO_COUNT:
+        raise ValueError(f"Unexpected OOS11 donor DTBO count: {len(dtbo_records)}")
 
     partial_goods = partial_goods_targets(dtb_bytes)
     identity_overlays = [
-        build_identity_overlay(record.root_props, native_props, partial_goods)
+        build_identity_overlay(
+            record.root_props, native_props, partial_goods, args.target
+        )
         for record in dtbo_records
     ]
     dtbo_raw = pack_dtbo_table(dtbo_header, dtbo_records, identity_overlays)
 
     reparsed_header, reparsed_records = parse_dtbo_table(dtbo_raw)
-    if reparsed_header[4] != EXPECTED_DTBO_COUNT:
+    if reparsed_header[4] != len(dtbo_records):
         raise AssertionError("Reparsed DTBO table count mismatch")
     for orig, cand in zip(dtbo_records, reparsed_records):
         if orig.entry_meta != cand.entry_meta:
@@ -1345,10 +1383,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     guac_indices, selection_checks = verify_guacamole_board_selection(
         reparsed_records,
         stock_dtbo_records,
+        args.target,
     )
     print(
         f"Identity DTBO verified: {len(reparsed_records)} entries "
-        f"(Guacamole indices {guac_indices}), "
+        f"({args.target} indices {guac_indices}), "
         f"{selection_checks} OOS11 GetBoardDtb checks passed, "
         f"payload={len(dtbo_raw)} bytes"
     )
@@ -1365,15 +1404,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(
             f"UFDT overlay merge verified via {args.ufdt_apply}: "
-            f"{total_ok}/{EXPECTED_DTBO_COUNT} total overlays merged "
-            f"({guac_ok}/{len(guac_indices)} Guacamole board/project entries)"
+            f"{total_ok}/{len(reparsed_records)} total overlays merged "
+            f"({guac_ok}/{len(guac_indices)} {args.target} board/project entries)"
         )
+
+    if args.ak3_dir:
+        stage_installer(args.ak3_dir, args.target, reparsed_records, guac_indices)
 
     dtbo_out = args.out_dir / "dtbo.img"
     dtbo_out.write_bytes(dtbo_raw)
 
     boot_out: Path | None = None
-    if not args.dtbo_only:
+    if stock_boot is not None:
         raw_image, image_gz, hdr_image_size = verify_arm64_image_pair(args.image, args.image_gz)
         print(
             f"ARM64 Image guard OK: raw={len(raw_image)} bytes, "
@@ -1382,7 +1424,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Image.gz={len(image_gz)} bytes (standalone, no appended DTB)"
         )
 
-        stock_boot = parse_boot_v2(args.stock_boot.read_bytes())
         ramdisk = stock_boot.ramdisk
         seed_plat_cil = extract_plat_sepolicy_cil(args.plat_sepolicy_cil, args.system_image)
         if seed_plat_cil is not None:
