@@ -568,6 +568,15 @@ static int __init qcom_early_wdt_init(void)
 	if (!early_wdt_base)
 		return -ENOMEM;
 
+	if (!of_property_read_bool(np, "qcom,auto-start")) {
+		/* Stop a timer inherited from ABL before the regular probe. */
+		writel(0, early_wdt_base + WDT_EN);
+		ramoops_boot_trace("EARLY_WDT stopped en=%#x\n",
+				   readl(early_wdt_base + WDT_EN));
+		iounmap(early_wdt_base);
+		early_wdt_base = NULL;
+	}
+
 	imem_np = of_find_compatible_node(NULL, NULL, "qcom,sm8150-imem");
 	if (imem_np && of_device_is_available(imem_np))
 		early_imem_base = of_iomap(imem_np, 0);
@@ -583,10 +592,14 @@ static int __init qcom_early_wdt_init(void)
 	atomic_notifier_chain_register(&panic_notifier_list,
 				       &qcom_early_wdt_panic_nb);
 
+	/* Wait for init exec and, if armed, watchdog handoff. */
+	atomic_set(&boot_pending, 1);
+	if (!early_wdt_base)
+		return 0;
+
 	early_wdt_node = of_node_get(np);
 	qcom_early_wdt_arm();
-	/* Both watchdog handoff and successful init exec must release rescue. */
-	atomic_set(&boot_pending, 2);
+	atomic_inc(&boot_pending);
 	atomic_set(&early_wdt_active, 1);
 	if (boot_rescue_sec)
 		atomic_set(&boot_rescue, BOOT_RESCUE_ARMED);
