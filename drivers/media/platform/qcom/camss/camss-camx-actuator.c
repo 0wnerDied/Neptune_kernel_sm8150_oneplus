@@ -106,6 +106,8 @@ static int camx_actuator_init(struct camss_camx_actuator *actuator,
 	if (ret)
 		return ret;
 	profile = guacamole_vcm_profile(actuator->sd, ofilm);
+	if (!profile)
+		return -ENODEV;
 	ret = camx_actuator_read_cmd(mem, &cmd[0], CAMX_CMD_BUF_GENERIC, sizeof(info), &info);
 	if (ret)
 		return ret;

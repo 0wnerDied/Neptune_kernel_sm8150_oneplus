@@ -5,6 +5,7 @@
 #include <linux/i2c.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
 
@@ -14,6 +15,7 @@
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 
+#define GUACAMOLEB_VCM_COMPATIBLE	"oneplus,guacamoleb-imx586-vcm"
 #define GUACAMOLE_AK7374_STANDBY	0x20
 #define GUACAMOLE_AK7374_POSITION	0x00
 #define GUACAMOLE_AK7374_POSITION_SHIFT	6
@@ -92,6 +94,7 @@ struct guacamole_vcm {
 	struct regmap *regmap;
 	int hw_pos;
 	bool powered;
+	bool semco_only;
 };
 
 enum guacamole_vcm_slot guacamole_vcm_slot(struct v4l2_subdev *sd)
@@ -106,6 +109,8 @@ const struct guacamole_vcm_profile *guacamole_vcm_profile(struct v4l2_subdev *sd
 {
 	struct guacamole_vcm *vcm = container_of(sd, struct guacamole_vcm, sd);
 
+	if (vcm->semco_only && ofilm)
+		return NULL;
 	return ofilm || !vcm->board->semco.address ? &vcm->board->ofilm : &vcm->board->semco;
 }
 
@@ -161,7 +166,7 @@ int guacamole_vcm_enable(struct v4l2_subdev *sd, const struct guacamole_vcm_prof
 	if (ret)
 		goto disable;
 	fsleep(5000);
-	vcm->regmap = profile->address == vcm->board->ofilm.address ?
+	vcm->regmap = vcm->semco_only || profile->address == vcm->board->ofilm.address ?
 		      vcm->primary : vcm->secondary;
 
 	/* CamX masks the entire byte and uses the comparison to check bus readiness. */
@@ -229,13 +234,15 @@ static int guacamole_vcm_probe(struct i2c_client *client)
 		return -ENOMEM;
 	vcm->hw_pos = -1;
 	vcm->board = device_get_match_data(dev);
-	if (client->addr != vcm->board->ofilm.address)
+	vcm->semco_only = of_device_is_compatible(dev_of_node(dev), GUACAMOLEB_VCM_COMPATIBLE);
+	if (client->addr != (vcm->semco_only ? vcm->board->semco.address :
+			     vcm->board->ofilm.address))
 		return -EINVAL;
 
 	vcm->primary = devm_cci_regmap_init_i2c(client, 8);
 	if (IS_ERR(vcm->primary))
 		return PTR_ERR(vcm->primary);
-	if (vcm->board->slot == GUACAMOLE_VCM_MAIN) {
+	if (vcm->board->slot == GUACAMOLE_VCM_MAIN && !vcm->semco_only) {
 		struct i2c_client *alt;
 		u32 addresses[2];
 
@@ -298,6 +305,7 @@ static void guacamole_vcm_remove(struct i2c_client *client)
 }
 
 static const struct of_device_id guacamole_vcm_of_match[] = {
+	{ .compatible = GUACAMOLEB_VCM_COMPATIBLE, .data = &guacamole_main_vcm },
 	{ .compatible = "oneplus,guacamole-imx586-vcm", .data = &guacamole_main_vcm },
 	{ .compatible = "oneplus,guacamole-s5k3m5-vcm", .data = &guacamole_telephoto_vcm },
 	{ .compatible = "oneplus,guacamole-imx481-vcm", .data = &guacamole_ultrawide_vcm },
