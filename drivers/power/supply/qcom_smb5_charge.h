@@ -8,6 +8,7 @@
 #include <linux/minmax.h>
 #include <linux/types.h>
 #include <linux/usb/pd.h>
+#include <linux/win_minmax.h>
 
 #define SMB5_ICL_STEP_UA			50000
 #define SMB5_FCC_STEP_UA			50000
@@ -129,8 +130,8 @@ smb5_interpolate_charge(const struct smb5_charge_curve *curve, int decic, unsign
 
 /* Leave 12% for conversion losses and add the observed cable drop. */
 static inline unsigned int smb5_pps_target_mv(unsigned int vbat_uv, unsigned int fcc_ua,
-					     unsigned int input_ua, unsigned int requested_mv,
-					     unsigned int vbus_uv)
+					      unsigned int input_ua, unsigned int requested_mv,
+					      unsigned int vbus_uv)
 {
 	unsigned int vbat_mv = vbat_uv / 1000, ma = input_ua / 1000;
 	unsigned int drop = requested_mv - min(requested_mv, vbus_uv / 1000);
@@ -161,18 +162,22 @@ static inline unsigned int smb5_pps_target_mv(unsigned int vbat_uv, unsigned int
 #define SMB5_USB_RISE_WINDOW_MS		1500
 
 struct smb5_connector_history {
-	s64 start_ms;
+	struct minmax low;
 	int base_mc;
 	bool valid;
 };
 
 static inline bool smb5_connector_rising(struct smb5_connector_history *hist, int mc, s64 ms)
 {
-	if (!hist->valid || mc < hist->base_mc || ms - hist->start_ms > SMB5_USB_RISE_WINDOW_MS) {
-		hist->start_ms = ms;
-		hist->base_mc = mc;
+	/* Offset the calibrated range for the unsigned window tracker. */
+	u32 sample = mc + 40000;
+
+	if (!hist->valid) {
+		minmax_reset(&hist->low, ms, sample);
 		hist->valid = true;
 	}
+	hist->base_mc = (int)minmax_running_min(&hist->low, SMB5_USB_RISE_WINDOW_MS,
+						ms, sample) - 40000;
 	return mc - hist->base_mc >= SMB5_USB_RISE_MC;
 }
 

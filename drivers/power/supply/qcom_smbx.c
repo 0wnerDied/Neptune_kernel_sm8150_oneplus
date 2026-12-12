@@ -2387,7 +2387,7 @@ static int smb5_pps_adjust(struct smb_chip *chip, enum power_supply_property *pr
 	ua = smb5_limit_input_ua(chip, pd->current_ua);
 	fcc = smb5_effective_fcc_ua_locked(chip, pd->current_ua);
 	mv = smb5_pps_target_mv(chip->therm.vbat_uv, fcc, ua, pd->voltage_mv,
-				 chip->therm.vbus_uv);
+				chip->therm.vbus_uv);
 	mv = max(mv, roundup(DIV_ROUND_UP(10000000U, pd->current_ua / 1000),
 			     RDO_PROG_VOLT_MV_STEP));
 	mv = clamp_t(unsigned int, mv, lo.intval / 1000, hi.intval / 1000);
@@ -3977,6 +3977,8 @@ static int smb5_connector_sample(struct smb_chip *chip, int *temp_mc, bool *trip
 			return ret;
 		}
 		*temp_mc = next;
+		if (next >= SMB5_USB_CONN_EMERGENCY_MC)
+			return 0;
 		if (next < threshold) {
 			*trip = false;
 			break;
