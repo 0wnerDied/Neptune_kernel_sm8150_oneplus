@@ -965,17 +965,17 @@ config DRM_PANEL_SAMSUNG_LTL106HL02
 	  will be called panel-samsung-ltl106hl02.
 
 config DRM_PANEL_SAMSUNG_ONEPLUS_DSC
-	tristate "Samsung S6E3HC2 panel for the OnePlus 7 Pro"
+	tristate "Samsung panels for the OnePlus 7 and 7 Pro"
 	depends on GPIOLIB && OF && REGULATOR
 	depends on DRM_MIPI_DSI
 	depends on BACKLIGHT_CLASS_DEVICE
 	select DRM_DISPLAY_HELPER
 	select DRM_DISPLAY_DSC_HELPER
 	help
-	  Enable the Samsung 1440x3120 AMOLED command-mode panel found in the
-	  OnePlus 7 Pro. The panel uses Display Stream Compression over DSI.
-	  The driver supports the native resolution at 60 and 90 Hz and
-	  controls brightness through DSI commands.
+	  Enable the Samsung command-mode AMOLED panels on the OnePlus 7
+	  and 7 Pro. The S6E3FC2X01 uses uncompressed 1080x2340 at 60 Hz.
+	  The S6E3HC2 uses Display Stream Compression at 1440x3120 and
+	  supports 60 and 90 Hz. Both use DSI brightness commands.
 
 config DRM_PANEL_SAMSUNG_ONEPLUS_DC_DIMMING
 	bool "OnePlus 7 Pro low-brightness DC dimming"
