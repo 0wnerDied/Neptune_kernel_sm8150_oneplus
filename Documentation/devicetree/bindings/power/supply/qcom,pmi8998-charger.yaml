@@ -43,11 +43,12 @@ properties:
 
   io-channels:
     minItems: 2
-    maxItems: 6
+    maxItems: 8
     description: |
       USB input current sense and voltage, followed by MID on SMB5.
       OnePlus 7 boards use calibrated connector, skin and PMIC die
-      temperatures in millicelsius.
+      temperatures in millicelsius. The regular model also exports
+      raw primary and supplementary connector voltages.
 
   io-channel-names:
     oneOf:
@@ -60,6 +61,21 @@ properties:
           - const: usbin_i
           - const: usbin_v
           - const: mid_voltage
+          - const: usb-connector
+          - const: skin-therm
+          - const: die-temp
+      - items:
+          - const: usbin_i
+          - const: usbin_v
+          - const: mid_voltage
+          - const: usb_temp_adc
+          - const: usb_supplementary_temp_adc
+      - items:
+          - const: usbin_i
+          - const: usbin_v
+          - const: mid_voltage
+          - const: usb_temp_adc
+          - const: usb_supplementary_temp_adc
           - const: usb-connector
           - const: skin-therm
           - const: die-temp
@@ -174,11 +190,36 @@ allOf:
         compatible:
           const: qcom,pm8150b-charger
         io-channels:
-          minItems: 6
+          minItems: 5
     else:
       properties:
         io-channels:
           maxItems: 3
+  - if:
+      properties:
+        io-channel-names:
+          contains:
+            const: usb-connector
+    then:
+      properties:
+        io-channels:
+          minItems: 6
+    else:
+      properties:
+        io-channels:
+          maxItems: 5
+  - if:
+      properties:
+        io-channel-names:
+          minItems: 8
+    then:
+      properties:
+        io-channels:
+          minItems: 8
+    else:
+      properties:
+        io-channels:
+          maxItems: 6
   - if:
       properties:
         compatible:
