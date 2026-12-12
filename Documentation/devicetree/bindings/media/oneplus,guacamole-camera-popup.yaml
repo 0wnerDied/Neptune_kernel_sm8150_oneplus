@@ -61,6 +61,8 @@ properties:
       - const: hall-up
       - const: hall-down
 
+  wakeup-source: true
+
   interrupts:
     description: Free-fall detector interrupt.
     maxItems: 1
