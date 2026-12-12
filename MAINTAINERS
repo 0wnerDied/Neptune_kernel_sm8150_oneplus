@@ -20442,10 +20442,11 @@ S:	Maintained
 F:	drivers/mtd/nand/onenand/
 F:	include/linux/mtd/onenand*.h
 
-ONEPLUS 7 PRO ALERT SLIDER
+ONEPLUS 7 SERIES ALERT SLIDER
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
 F:	Documentation/devicetree/bindings/misc/oneplus,guacamole-alert-slider.yaml
+F:	arch/arm64/boot/dts/qcom/sm8150-oneplus-guacamoleb-input.dtsi
 F:	drivers/misc/oneplus-alert-slider.c
 F:	include/linux/leds-aw8697.h
 
