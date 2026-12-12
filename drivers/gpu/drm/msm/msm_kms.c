@@ -140,7 +140,8 @@ static int vblank_ctrl_queue_work(struct msm_drm_private *priv,
 {
 	struct msm_vblank_work *vbl_work;
 
-	vbl_work = kzalloc_obj(*vbl_work, GFP_ATOMIC);
+	/* The work item is fully initialized before it reaches the queue. */
+	vbl_work = kmalloc_obj(*vbl_work, GFP_ATOMIC);
 	if (!vbl_work)
 		return -ENOMEM;
 
