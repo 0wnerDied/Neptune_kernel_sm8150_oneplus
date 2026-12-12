@@ -31,6 +31,9 @@ properties:
   vdd-core-supply:
     description: 1.8 V core supply on PM8150 L7.
 
+  vdd-io-supply:
+    description: I/O supply on PM8150 L1.
+
   vdd-ldo-supply:
     description: 3.312 V supply on PM8150L L11.
 
