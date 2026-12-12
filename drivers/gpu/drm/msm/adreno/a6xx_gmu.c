@@ -2185,13 +2185,13 @@ static void __iomem *a6xx_gmu_get_mmio(struct platform_device *pdev, resource_si
 
 	if (!res) {
 		DRM_DEV_ERROR(&pdev->dev, "Unable to find the gmu core registers\n");
-		return ERR_PTR(-EINVAL);
+		return IOMEM_ERR_PTR(-EINVAL);
 	}
 
 	ret = ioremap(res->start, resource_size(res));
 	if (!ret) {
 		DRM_DEV_ERROR(&pdev->dev, "Unable to map the gmu core registers\n");
-		return ERR_PTR(-EINVAL);
+		return IOMEM_ERR_PTR(-EINVAL);
 	}
 
 	if (start)
