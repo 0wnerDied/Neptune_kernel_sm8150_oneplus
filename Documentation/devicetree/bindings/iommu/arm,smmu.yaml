@@ -251,9 +251,10 @@ properties:
     maxItems: 3
 
   interconnects:
-    maxItems: 1
-    description:
-      Interconnect path to vote for before accessing the SMMU registers.
+    minItems: 1
+    items:
+      - description: Path for SMMU register access.
+      - description: System TCU path to memory for page table walks.
 
   nvidia,memory-controller:
     description: |
@@ -670,9 +671,15 @@ allOf:
                   - qcom,adreno-smmu
                   - qcom,sm8150-smmu-500
     then:
-      properties:
-        interconnects:
-          maxItems: 1
+      if:
+        properties:
+          compatible:
+            contains:
+              const: qcom,adreno-smmu
+      then:
+        properties:
+          interconnects:
+            maxItems: 1
     else:
       properties:
         interconnects: false
