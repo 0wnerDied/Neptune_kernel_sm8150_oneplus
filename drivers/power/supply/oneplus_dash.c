@@ -757,6 +757,7 @@ static int dash_hold_gauge(struct oneplus_dash *dash, struct file *file)
 	ret = bq27541_hold_bus(dash->gauge, dash->misc.parent);
 	if (ret)
 		return ret;
+	dash->gauge_deadline = jiffies + msecs_to_jiffies(DASH_GAUGE_WATCHDOG_MS);
 	ret = dash_check_battery(dash, true);
 	if (ret)
 		goto release;
@@ -774,7 +775,6 @@ static int dash_hold_gauge(struct oneplus_dash *dash, struct file *file)
 	__pm_stay_awake(dash->gauge_ws);
 	if (dash_holds_route(dash))
 		return 0;
-	dash->gauge_deadline = jiffies + msecs_to_jiffies(DASH_GAUGE_WATCHDOG_MS);
 	mod_delayed_work(system_percpu_wq, &dash->gauge_watchdog,
 			 msecs_to_jiffies(dash->input_supply ? DASH_INPUT_RECHECK_MS :
 						       DASH_GAUGE_WATCHDOG_MS));
@@ -953,27 +953,42 @@ restore:
 	dash_restore_route(dash, true);
 }
 
+static int dash_monitor_route(struct oneplus_dash *dash, unsigned long deadline)
+{
+	unsigned long now, delay;
+	int ret;
+
+	if (time_after_eq(jiffies, dash->route_deadline))
+		return -ETIMEDOUT;
+	ret = qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent);
+	if (ret)
+		return ret;
+	ret = dash_check_connector(dash, &delay);
+	if (ret)
+		return ret;
+
+	now = jiffies;
+	if (time_after_eq(now, dash->route_deadline))
+		return -ETIMEDOUT;
+	dash->route_deadline = deadline;
+	mod_delayed_work(system_percpu_wq, &dash->route_work, min(deadline - now, delay));
+	return 0;
+}
+
 static void dash_route_work(struct work_struct *work)
 {
 	struct oneplus_dash *dash = container_of(to_delayed_work(work),
 					       struct oneplus_dash, route_work);
 	union power_supply_propval present;
-	unsigned long now, delay;
 	int ret;
 
 	guard(mutex)(&dash->lock);
 	if (dash->removed)
 		return;
 	if (dash_holds_route(dash)) {
-		now = jiffies;
 		if (dash->route == DASH_ROUTE_RESTORE ||
-		    time_after_eq(now, dash->route_deadline) ||
-		    qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent) ||
-		    dash_check_connector(dash, &delay))
+		    dash_monitor_route(dash, dash->route_deadline))
 			dash_restore_route(dash, true);
-		else
-			mod_delayed_work(system_percpu_wq, &dash->route_work,
-					 min(dash->route_deadline - now, delay));
 		return;
 	}
 	if (!dash->running)
@@ -1075,26 +1090,13 @@ static int dash_reject_fast_charge(struct oneplus_dash *dash, enum dash_mcu_even
 static int dash_charge_reply(struct oneplus_dash *dash, enum dash_mcu_event event,
 			     enum dash_mcu_reply reply)
 {
-	unsigned long delay;
 	int ret;
 
-	ret = dash_reply(dash, event, reply);
-	if (ret)
-		return ret;
-
-	/* The three reply bits hold the route lock for at least 60 ms. */
 	if (time_after_eq(jiffies, dash->route_deadline))
 		return -ETIMEDOUT;
-	ret = qcom_smb5_check_dash_input(dash->input_supply, dash->misc.parent);
-	if (ret)
-		return ret;
-	ret = dash_check_connector(dash, &delay);
-	if (ret)
-		return ret;
-
-	dash->route_deadline = jiffies + msecs_to_jiffies(DASH_GAUGE_WATCHDOG_MS);
-	mod_delayed_work(system_percpu_wq, &dash->route_work, delay);
-	return 0;
+	ret = dash_reply(dash, event, reply);
+	/* Only a new gauge sample extends the watchdog. */
+	return ret ?: dash_monitor_route(dash, dash->gauge_deadline);
 }
 
 static int dash_prepare_charge(struct oneplus_dash *dash)
@@ -1192,6 +1194,7 @@ static int dash_gauge_grant(struct oneplus_dash *dash)
 	ret = bq27541_refresh_bus(dash->gauge, dash->misc.parent);
 	if (ret)
 		goto restore;
+	dash->gauge_deadline = jiffies + msecs_to_jiffies(DASH_GAUGE_WATCHDOG_MS);
 	ret = dash_check_battery(dash, false);
 	if (ret)
 		goto restore;
