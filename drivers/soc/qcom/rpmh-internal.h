@@ -41,6 +41,7 @@ struct rsc_drv;
  *                  tcs_in_use under drv->lock and notify the client
  *             Timeout: clear req under drv->lock and synchronize the IRQ
  *                      before freeing the request.
+ * @started:   Trigger time for detecting missed asynchronous completions.
  * @slots:     Indicates which of @cmd_addr are occupied; only used for
  *             SLEEP / WAKE TCSs.  Things are tightly packed in the
  *             case that (ncpt < MAX_CMDS_PER_TCS).  That is if ncpt = 2 and
@@ -54,6 +55,7 @@ struct tcs_group {
 	int num_tcs;
 	int ncpt;
 	const struct tcs_request *req[MAX_TCS_PER_TYPE];
+	unsigned long started[MAX_TCS_PER_TYPE];
 	DECLARE_BITMAP(slots, MAX_TCS_SLOTS);
 };
 
@@ -118,6 +120,7 @@ struct rsc_ver {
  *                      must hold the lock in this struct (AKA drv->lock) in
  *                      order to update this.
  * @check_status:       Check hardware completion on OnePlus SM8150.
+ * @armed_tcs:          Slots triggered by Linux awaiting an interrupt.
  * @orphan_tcs:         Firmware or timed out transfers awaiting idle.
  * @lock:               Synchronize state of the controller.  If RPMH's cache
  *                      lock will also be held, the order is: drv->lock then
@@ -139,6 +142,7 @@ struct rsc_drv {
 	atomic_t cpus_in_pm;
 	struct tcs_group tcs[TCS_TYPE_NR];
 	DECLARE_BITMAP(tcs_in_use, MAX_TCS_NR);
+	unsigned long armed_tcs;
 	unsigned long orphan_tcs;
 	bool check_status;
 	spinlock_t lock;
