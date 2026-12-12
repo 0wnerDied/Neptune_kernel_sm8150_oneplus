@@ -100,6 +100,7 @@ struct gsi_channel {
 	struct gsi *gsi;
 	bool toward_ipa;
 	bool command;			/* AP command TX channel or not */
+	bool setup_reset;		/* Already reset after a failed setup */
 
 	u8 trans_tre_max;		/* max TREs in a transaction */
 	u16 tre_count;
@@ -188,6 +189,14 @@ u32 gsi_channel_tre_max(struct gsi *gsi, u32 channel_id);
  * Return:	0 if successful, or a negative error code
  */
 int gsi_channel_start(struct gsi *gsi, u32 channel_id);
+
+/**
+ * gsi_setup_command() - Submit the sole AP command during IPA startup
+ * @trans: Command transaction for memory or table initialization
+ *
+ * Return: Zero on completion or a negative error code.
+ */
+int gsi_setup_command(struct gsi_trans *trans);
 
 /**
  * gsi_channel_stop() - Stop a started GSI channel

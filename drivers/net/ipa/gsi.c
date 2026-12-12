@@ -946,6 +946,7 @@ int gsi_channel_start(struct gsi *gsi, u32 channel_id)
 	int ret;
 
 	/* Enable NAPI and the completion interrupt */
+	channel->setup_reset = false;
 	napi_enable(&channel->napi);
 	gsi_irq_ieob_enable_one(gsi, channel->evt_ring_id);
 
@@ -970,6 +971,83 @@ static int gsi_channel_stop_retry(struct gsi_channel *channel)
 		usleep_range(3 * USEC_PER_MSEC, 5 * USEC_PER_MSEC);
 	} while (retries--);
 
+	return ret;
+}
+
+/* During setup only one transaction can own the command channel. */
+static bool gsi_abort_setup(struct gsi_channel *channel, struct gsi_trans *trans)
+{
+	struct gsi *gsi = channel->gsi;
+	enum gsi_channel_state state;
+
+	guard(mutex)(&gsi->mutex);
+	if (completion_done(&trans->completion))
+		return true;
+
+	/* The normal stop path would wait for this very transaction. */
+	state = gsi_channel_state(channel);
+	if (state != GSI_CHANNEL_STATE_ERROR && state != GSI_CHANNEL_STATE_ALLOCATED &&
+	    gsi_channel_stop_retry(channel))
+		return false;
+
+	napi_disable(&channel->napi);
+	gsi_irq_ieob_disable_one(gsi, channel->evt_ring_id);
+	gsi_channel_reset_command(channel);
+	if (gsi_channel_state(channel) != GSI_CHANNEL_STATE_ALLOCATED) {
+		napi_enable(&channel->napi);
+		gsi_irq_ieob_enable_one(gsi, channel->evt_ring_id);
+		return false;
+	}
+
+	/* Reset returned DMA ownership. A late poll may have won the race. */
+	channel->setup_reset = true;
+	if (!completion_done(&trans->completion)) {
+		trans->cancelled = true;
+		gsi_trans_move_complete(trans);
+		gsi_trans_move_polled(trans);
+		gsi_trans_complete(trans);
+	}
+
+	return true;
+}
+
+int gsi_setup_command(struct gsi_trans *trans)
+{
+	struct gsi_channel *channel = &trans->gsi->channel[trans->channel_id];
+	struct completion *done = &trans->completion;
+	int ret = 0;
+
+	if (WARN_ON(!channel->command || !trans->used_count)) {
+		gsi_trans_free(trans);
+		return -EINVAL;
+	}
+
+	refcount_inc(&trans->refcount);
+	gsi_trans_commit(trans, true);
+	if (wait_for_completion_timeout(done, msecs_to_jiffies(GSI_CMD_TIMEOUT)))
+		goto out;
+
+	/* Check the event ring through its normal consumer after a lost IRQ. */
+	napi_schedule(&channel->napi);
+	if (wait_for_completion_timeout(done, HZ))
+		goto out;
+
+	dev_err(trans->gsi->dev, "GSI setup command timed out on channel %u\n",
+		trans->channel_id);
+	ret = -ETIMEDOUT;
+	/* Keep the worker's power and DMA references until the engine stops. */
+	while (!gsi_abort_setup(channel, trans)) {
+		napi_schedule(&channel->napi);
+		if (wait_for_completion_timeout(done, HZ))
+			break;
+	}
+out:
+	if (!ret && trans->cancelled)
+		ret = -ECANCELED;
+	/* Teardown must not wait again on a completion we just consumed. */
+	if (ret && !channel->setup_reset)
+		napi_synchronize(&channel->napi);
+	gsi_trans_free(trans);
 	return ret;
 }
 
@@ -999,6 +1077,9 @@ int gsi_channel_stop(struct gsi *gsi, u32 channel_id)
 {
 	struct gsi_channel *channel = &gsi->channel[channel_id];
 	int ret;
+
+	if (channel->setup_reset)
+		return 0;
 
 	ret = __gsi_channel_stop(channel, false);
 	if (ret)

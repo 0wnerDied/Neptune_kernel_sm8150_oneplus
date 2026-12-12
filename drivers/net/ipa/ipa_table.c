@@ -532,9 +532,7 @@ int ipa_table_setup(struct ipa *ipa)
 	ipa_table_init_add(trans, true, false);
 	ipa_table_init_add(trans, true, true);
 
-	gsi_trans_commit_wait(trans);
-
-	return 0;
+	return ipa->wdi2 ? gsi_setup_command(trans) : gsi_trans_commit_wait(trans);
 }
 
 /**
