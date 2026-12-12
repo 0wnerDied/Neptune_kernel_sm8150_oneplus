@@ -181,6 +181,13 @@ struct tcpc_dev {
 struct tcpm_port;
 struct power_supply;
 
+enum tcpm_psy_online_states {
+	TCPM_PSY_OFFLINE = 0,
+	TCPM_PSY_FIXED_ONLINE,
+	TCPM_PSY_PPS_ONLINE,
+	TCPM_PSY_SPR_AVS_ONLINE,
+};
+
 enum tcpm_sink_contract_mode {
 	TCPM_SINK_CONTRACT_FIXED = 0,
 	TCPM_SINK_CONTRACT_PPS,

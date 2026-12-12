@@ -9283,13 +9283,6 @@ static void tcpm_fw_get_pd_revision(struct tcpm_port *port, struct fwnode_handle
 }
 
 /* Power Supply access to expose source power information */
-enum tcpm_psy_online_states {
-	TCPM_PSY_OFFLINE = 0,
-	TCPM_PSY_FIXED_ONLINE,
-	TCPM_PSY_PPS_ONLINE,
-	TCPM_PSY_SPR_AVS_ONLINE,
-};
-
 static enum power_supply_property tcpm_psy_props[] = {
 	POWER_SUPPLY_PROP_USB_TYPE,
 	POWER_SUPPLY_PROP_PD_ACTIVE,
