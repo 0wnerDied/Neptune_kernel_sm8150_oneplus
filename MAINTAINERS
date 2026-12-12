@@ -20415,6 +20415,11 @@ F:	drivers/mtd/nand/onenand/
 F:	include/linux/mtd/onenand*.h
 
 
+ONEPLUS 7 SERIES DIAGNOSTIC MASKS
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	drivers/char/qcom_diag_masks.c
+
 ONEPLUS GUACAMOLE BOARD SUPPORT
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
