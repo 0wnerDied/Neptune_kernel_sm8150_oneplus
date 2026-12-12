@@ -74,7 +74,7 @@ static struct rpmh_ctrlr *get_rpmh_ctrlr(const struct device *dev)
 	return &drv->client;
 }
 
-void rpmh_tx_done(const struct tcs_request *msg)
+void rpmh_tx_done(const struct tcs_request *msg, int error)
 {
 	struct rpmh_request *rpm_msg = container_of(msg, struct rpmh_request,
 						    msg);
@@ -84,7 +84,7 @@ void rpmh_tx_done(const struct tcs_request *msg)
 	if (!compl)
 		goto exit;
 
-	/* Signal the blocking thread we are done */
+	rpm_msg->error = error;
 	complete(compl);
 
 exit:
@@ -182,7 +182,7 @@ static int __rpmh_write(const struct device *dev, struct rpmh_request *rpm_msg)
 		return ret;
 
 	/* The controller sends sleep and wake votes from rpmh_flush(). */
-	rpmh_tx_done(msg);
+	rpmh_tx_done(msg, 0);
 	return 0;
 }
 
@@ -233,6 +233,8 @@ int rpmh_read(const struct device *dev, struct tcs_cmd *cmd)
 		rpmh_rsc_cancel(ctrlr_to_drv(get_rpmh_ctrlr(dev)), &rpm_msg.msg);
 		return -ETIMEDOUT;
 	}
+	if (rpm_msg.error)
+		return rpm_msg.error;
 	cmd[0].data = rpm_msg.cmd[0].data;
 
 	return 0;
@@ -300,7 +302,7 @@ int rpmh_write(const struct device *dev, enum rpmh_state state,
 		rpmh_rsc_cancel(ctrlr_to_drv(get_rpmh_ctrlr(dev)), &rpm_msg.msg);
 		return -ETIMEDOUT;
 	}
-	return 0;
+	return rpm_msg.error;
 }
 EXPORT_SYMBOL_GPL(rpmh_write);
 
@@ -450,6 +452,8 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
 			ret = -ETIMEDOUT;
 			goto exit;
 		}
+		if (!ret)
+			ret = rpm_msgs[i].error;
 	}
 
 exit:

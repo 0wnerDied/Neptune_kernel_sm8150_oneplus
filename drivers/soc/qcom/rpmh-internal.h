@@ -37,10 +37,10 @@ struct rsc_drv;
  *             an ACTIVE_ONLY transfer).
  *             Start: grab drv->lock, set req, set tcs_in_use, drop drv->lock,
  *                    trigger
- *             End: get irq, access req, grab drv->lock, clear req and
- *                  tcs_in_use, drop drv->lock, notify the client
+ *             End: detach req under drv->lock, read the result, release
+ *                  tcs_in_use under drv->lock and notify the client
  *             Timeout: clear req under drv->lock and synchronize the IRQ
- *                      before freeing the request. The IRQ reclaims the TCS.
+ *                      before freeing the request.
  * @slots:     Indicates which of @cmd_addr are occupied; only used for
  *             SLEEP / WAKE TCSs.  Things are tightly packed in the
  *             case that (ncpt < MAX_CMDS_PER_TCS).  That is if ncpt = 2 and
@@ -64,6 +64,7 @@ struct tcs_group {
  * @cmd: the payload that will be part of the @msg
  * @completion: triggered when request is done
  * @dev: the device making the request
+ * @error: transfer result published before completion
  * @needs_free: check to free dynamically allocated request object
  */
 struct rpmh_request {
@@ -71,6 +72,7 @@ struct rpmh_request {
 	struct tcs_cmd cmd[MAX_RPMH_PAYLOAD];
 	struct completion *completion;
 	const struct device *dev;
+	int error;
 	bool needs_free;
 };
 
@@ -115,6 +117,8 @@ struct rsc_ver {
  *                      it was borrowed for an active_only transfer.  You
  *                      must hold the lock in this struct (AKA drv->lock) in
  *                      order to update this.
+ * @check_status:       Check hardware completion on OnePlus SM8150.
+ * @orphan_tcs:         Firmware or timed out transfers awaiting idle.
  * @lock:               Synchronize state of the controller.  If RPMH's cache
  *                      lock will also be held, the order is: drv->lock then
  *                      cache_lock.
@@ -135,6 +139,8 @@ struct rsc_drv {
 	atomic_t cpus_in_pm;
 	struct tcs_group tcs[TCS_TYPE_NR];
 	DECLARE_BITMAP(tcs_in_use, MAX_TCS_NR);
+	unsigned long orphan_tcs;
+	bool check_status;
 	spinlock_t lock;
 	wait_queue_head_t tcs_wait;
 	struct rpmh_ctrlr client;
@@ -152,7 +158,7 @@ void rpmh_rsc_invalidate(struct rsc_drv *drv);
 int rpmh_rsc_write_next_wakeup(struct rsc_drv *drv);
 
 int rpmh_cache_write(struct rpmh_ctrlr *ctrlr, const struct tcs_request *msg);
-void rpmh_tx_done(const struct tcs_request *msg);
+void rpmh_tx_done(const struct tcs_request *msg, int error);
 int rpmh_flush(struct rpmh_ctrlr *ctrlr);
 
 #endif /* __RPM_INTERNAL_H__ */

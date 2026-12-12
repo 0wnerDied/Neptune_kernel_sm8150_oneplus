@@ -21,6 +21,7 @@
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -325,25 +326,24 @@ static struct tcs_group *get_tcs_for_msg(struct rsc_drv *drv,
 	return tcs;
 }
 
-/**
- * get_tcs_from_index() - Find the group containing the given TCS.
- * @drv:    The RSC controller.
- * @tcs_id: The global ID of this TCS.
- *
- * Return: The group containing the TCS, or NULL for an unconfigured TCS.
- */
-static struct tcs_group *get_tcs_from_index(struct rsc_drv *drv, int tcs_id)
+static int tcs_command_result(struct rsc_drv *drv, int id, const struct tcs_request *req)
 {
-	struct tcs_group *tcs;
-	int i;
+	unsigned int i;
 
-	for (i = 0; i < TCS_TYPE_NR; i++) {
-		tcs = &drv->tcs[i];
-		if (tcs->mask & BIT(tcs_id))
-			return tcs;
+	for (i = 0; i < req->num_cmds; i++) {
+		u32 need = CMD_STATUS_ISSUED;
+		u32 status = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_STATUS], id, i);
+
+		if (req->wait_for_compl || req->cmds[i].wait)
+			need |= CMD_STATUS_COMPL;
+		if ((status & need) != need) {
+			dev_err_ratelimited(drv->dev,
+					    "TCS %d incomplete command %#x, status=%#x\n",
+					    id, req->cmds[i].addr, status);
+			return -EIO;
+		}
 	}
-
-	return NULL;
+	return 0;
 }
 
 /**
@@ -410,10 +410,32 @@ static void enable_tcs_irq(struct rsc_drv *drv, int tcs_id, bool enable)
 	writel_relaxed(data, drv->tcs_base + reg);
 }
 
-static void clear_tcs_irqs(struct rsc_drv *drv, u32 mask)
+static int clear_tcs_irqs(struct rsc_drv *drv, u32 mask)
 {
-	writel_relaxed(mask, drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
-	readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
+	void __iomem *clear = drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR];
+	void __iomem *status = drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS];
+
+	return poll_timeout_us_atomic(writel_relaxed(mask, clear),
+				      !(readl_relaxed(status) & mask), 1, 100, false);
+}
+
+/* An inherited or timed out transfer may finish without another IRQ. */
+static void reap_orphan_tcs(struct rsc_drv *drv)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&drv->lock);
+	for_each_set_bit(i, &drv->orphan_tcs, MAX_TCS_NR) {
+		if (!read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], i))
+			continue;
+
+		__tcs_set_trigger(drv, i, false);
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i, 0);
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL], i, 0);
+		clear_tcs_irqs(drv, BIT(i));
+		clear_bit(i, drv->tcs_in_use);
+		__clear_bit(i, &drv->orphan_tcs);
+	}
 }
 
 /**
@@ -428,30 +450,51 @@ static void clear_tcs_irqs(struct rsc_drv *drv, u32 mask)
  */
 static irqreturn_t tcs_tx_done(int irq, void *p)
 {
+	const struct tcs_request *requests[MAX_TCS_PER_TYPE];
 	struct rsc_drv *drv = p;
-	struct tcs_group *tcs;
-	int i, slot;
+	struct tcs_group *tcs = &drv->tcs[ACTIVE_TCS];
 	unsigned long irq_status;
-	const struct tcs_request *req;
 	u32 reg, unowned;
+	int i;
+
+	if (!tcs->num_tcs)
+		tcs = &drv->tcs[WAKE_TCS];
 
 	spin_lock(&drv->lock);
 	irq_status = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
-	/* A firmware completion may outlive the firmware's use of the TCS. */
-	unowned = irq_status & ~drv->tcs_in_use[0];
+	unowned = irq_status & (~(drv->tcs_in_use[0] & tcs->mask) | drv->orphan_tcs);
 	if (unowned)
 		clear_tcs_irqs(drv, unowned);
 	irq_status &= ~unowned;
+	if (drv->orphan_tcs)
+		reap_orphan_tcs(drv);
+
+	/* Claim the requests before a timeout can detach their storage. */
+	for_each_set_bit(i, &irq_status, MAX_TCS_NR) {
+		int slot = i - tcs->offset;
+
+		if (drv->check_status && !read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], i)) {
+			/* A stale IRQ can race the actual hardware completion. */
+			clear_tcs_irqs(drv, BIT(i));
+			if (!read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], i)) {
+				__clear_bit(i, &irq_status);
+				continue;
+			}
+		}
+		requests[slot] = tcs->req[slot];
+		tcs->req[slot] = NULL;
+	}
 	spin_unlock(&drv->lock);
 
-	for_each_set_bit(i, &irq_status, BITS_PER_TYPE(u32)) {
-		/* Ownership implies a configured group. */
-		tcs = get_tcs_from_index(drv, i);
-		slot = i - tcs->offset;
-		req = READ_ONCE(tcs->req[slot]);
+	for_each_set_bit(i, &irq_status, MAX_TCS_NR) {
+		const struct tcs_request *req = requests[i - tcs->offset];
+		int error = 0;
+
 		if (req) {
+			if (drv->check_status)
+				error = tcs_command_result(drv, i, req);
 			trace_rpmh_tx_done(drv, i, req);
-			if (req->is_read) {
+			if (!error && req->is_read) {
 				reg = drv->regs[RSC_DRV_CMD_RESP_DATA];
 				req->cmds[0].data = read_tcs_reg(drv, reg, i);
 			}
@@ -465,7 +508,6 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i, 0);
 		spin_lock(&drv->lock);
 		clear_tcs_irqs(drv, BIT(i));
-		tcs->req[slot] = NULL;
 		clear_bit(i, drv->tcs_in_use);
 		/*
 		 * Disable interrupt for WAKE TCS to avoid being
@@ -477,7 +519,7 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 		spin_unlock(&drv->lock);
 		wake_up(&drv->tcs_wait);
 		if (req)
-			rpmh_tx_done(req);
+			rpmh_tx_done(req, error);
 	}
 
 	return IRQ_HANDLED;
@@ -625,6 +667,8 @@ static int claim_tcs_for_req(struct rsc_drv *drv, struct tcs_group *tcs,
 	 * The h/w does not like if we send a request to the same address,
 	 * when one is already in-flight or being processed.
 	 */
+	if (drv->orphan_tcs)
+		reap_orphan_tcs(drv);
 	ret = check_for_req_inflight(drv, tcs, msg);
 	if (ret)
 		return ret;
@@ -658,6 +702,7 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg,
 		       bool cache)
 {
 	struct tcs_group *tcs;
+	unsigned long deadline;
 	long time_left;
 	int ret, tcs_id;
 
@@ -669,10 +714,21 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg,
 
 	spin_lock_irq(&drv->lock);
 
-	time_left = wait_event_lock_irq_timeout(drv->tcs_wait,
-						(tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
-						drv->lock, RPMH_TIMEOUT);
-	if (!time_left) {
+	/* Recheck detached votes once per tick within the same budget. */
+	time_left = RPMH_TIMEOUT;
+	deadline = jiffies + time_left;
+	do {
+		long interval = drv->orphan_tcs ? 1 : time_left;
+		long left;
+
+		left = wait_event_lock_irq_timeout(drv->tcs_wait,
+						   (tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
+						   drv->lock, interval);
+		if (left)
+			break;
+		time_left = deadline - jiffies;
+	} while (time_left > 0);
+	if (tcs_id < 0) {
 		unsigned long busy = drv->tcs_in_use[0];
 
 		spin_unlock_irq(&drv->lock);
@@ -681,14 +737,19 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg,
 		return -ETIMEDOUT;
 	}
 
+	/* Never associate a pending firmware IRQ with a new request. */
+	ret = clear_tcs_irqs(drv, BIT(tcs_id));
+	if (ret) {
+		dev_err_ratelimited(drv->dev, "TCS %d IRQ clear timed out\n", tcs_id);
+		goto unlock;
+	}
+
 	if (cache) {
 		ret = rpmh_cache_write(&drv->client, msg);
 		if (ret)
 			goto unlock;
 	}
 
-	/* Complete the ACK before publishing a new request on this TCS. */
-	clear_tcs_irqs(drv, BIT(tcs_id));
 	tcs->req[tcs_id - tcs->offset] = msg;
 	set_bit(tcs_id, drv->tcs_in_use);
 	if (msg->state == RPMH_ACTIVE_ONLY_STATE && tcs->type != ACTIVE_TCS) {
@@ -738,7 +799,11 @@ void rpmh_rsc_cancel(struct rsc_drv *drv, const struct tcs_request *msg)
 			id = tcs->offset + i;
 			status = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_STATUS], id, 0);
 			irq = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
-			WRITE_ONCE(tcs->req[i], NULL);
+			tcs->req[i] = NULL;
+			if (drv->check_status) {
+				__set_bit(id, &drv->orphan_tcs);
+				reap_orphan_tcs(drv);
+			}
 			break;
 		}
 	}
@@ -747,11 +812,13 @@ void rpmh_rsc_cancel(struct rsc_drv *drv, const struct tcs_request *msg)
 	/* An IRQ already handling this transfer may still use the request. */
 	synchronize_irq(drv->irq);
 
-	if (i < tcs->num_tcs)
+	if (i < tcs->num_tcs) {
+		wake_up(&drv->tcs_wait);
 		dev_err_ratelimited(drv->dev,
 				    "TCS %d completion timeout for %s %#x, status=%#x irq=%#x\n",
 				    id, msg->is_read ? "read" : "write", msg->cmds[0].addr,
 				    status, irq);
+	}
 }
 
 /**
@@ -1167,6 +1234,12 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 	spin_lock_init(&drv->lock);
 	init_waitqueue_head(&drv->tcs_wait);
 	bitmap_zero(drv->tcs_in_use, MAX_TCS_NR);
+	/* Firmware may release the trigger before the hardware goes idle. */
+	drv->check_status = oneplus_sm8150_machine() && drv->tcs[ACTIVE_TCS].num_tcs;
+	if (drv->check_status) {
+		drv->orphan_tcs = drv->tcs[ACTIVE_TCS].mask;
+		drv->tcs_in_use[0] = drv->orphan_tcs;
+	}
 
 	irq = platform_get_irq(pdev, drv->id);
 	if (irq < 0)
