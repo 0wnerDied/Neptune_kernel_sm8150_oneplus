@@ -226,7 +226,7 @@
 					type = "ext4";
 					mnt_flags = "ro,barrier=1,discard";
 					fsmgr_flags = "wait,slotselect,avb";
-					status = "ok";
+					status = "okay";
 				};
 
 				odm {
@@ -235,7 +235,7 @@
 					type = "ext4";
 					mnt_flags = "ro,barrier=1,discard";
 					fsmgr_flags = "wait,slotselect,avb";
-					status = "ok";
+					status = "okay";
 				};
 			};
 		};
