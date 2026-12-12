@@ -1130,6 +1130,44 @@ err:
 	gmu->num_hub_freqs = 1;
 }
 
+static int gmu_core_read_opps(struct kgsl_device *device)
+{
+	struct gmu_core_device *gmu = &device->gmu_core;
+	struct device *dev = GMU_PDEV_DEV(device);
+	unsigned long freq = 1;
+	int count, ret, i;
+
+	ret = devm_pm_opp_of_add_table(dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to add GMU OPP table\n");
+
+	count = dev_pm_opp_get_opp_count(dev);
+	if (count <= 0)
+		return count ?: -ENODEV;
+	if (count > ARRAY_SIZE(gmu->freqs))
+		return -E2BIG;
+
+	for (i = 0; i < count; i++) {
+		struct dev_pm_opp *opp;
+		u32 level;
+
+		opp = dev_pm_opp_find_freq_ceil(dev, &freq);
+		if (IS_ERR(opp))
+			return PTR_ERR(opp);
+
+		level = dev_pm_opp_get_level(opp);
+		dev_pm_opp_put(opp);
+		if (freq > U32_MAX || level > U16_MAX)
+			return -ERANGE;
+
+		gmu->freqs[i] = freq++;
+		gmu->vlvls[i] = level;
+	}
+
+	gmu->num_freqs = count;
+	return 0;
+}
+
 #define GMU_FREQ_MIN   200000000
 #define GMU_FREQ_MAX   500000000
 
@@ -1180,9 +1218,13 @@ int gmu_core_clk_probe(struct kgsl_device *device)
 
 read_gmu_freq:
 	/* Read the optional list of GMU frequencies */
-	if (of_get_property(gmu_pdev->dev.of_node,
-		"qcom,gmu-freq-table", &tbl_size) == NULL)
+	if (!of_get_property(gmu_pdev->dev.of_node, "qcom,gmu-freq-table", &tbl_size)) {
+		if (adreno_is_a640(adreno_dev) &&
+		    of_property_present(gmu_pdev->dev.of_node, "operating-points-v2"))
+			return gmu_core_read_opps(device);
+
 		goto default_gmu_freq;
+	}
 
 	num_freqs = (tbl_size / sizeof(u32)) / 2;
 	if (num_freqs >= ARRAY_SIZE(gmu->freqs))
@@ -1249,9 +1291,13 @@ static int scale_hub_clock(struct kgsl_device *device, u32 cx_voltage)
 int gmu_core_clock_set_rate(struct kgsl_device *device, u32 gmu_level)
 {
 	struct gmu_core_device *gmu_core = &device->gmu_core;
+	u32 req_freq;
 	int ret;
-	u32 req_freq = gmu_core->freqs[gmu_level];
 
+	if (gmu_level >= gmu_core->num_freqs)
+		return -EINVAL;
+
+	req_freq = gmu_core->freqs[gmu_level];
 	gmu_core_rdpm_cx_freq_update(device, req_freq / 1000);
 
 	ret = kgsl_clk_set_rate(gmu_core->clks, gmu_core->num_clks, "gmu_clk", req_freq);

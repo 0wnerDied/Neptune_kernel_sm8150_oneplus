@@ -11,38 +11,27 @@
 #include "kgsl_bus.h"
 #include "kgsl_device.h"
 
-/*
- * setup_gmu_arc_votes - Build the gmu voting table
- * @adreno_dev: Pointer to adreno device
- * @pri_rail: Pointer to primary power rail vlvl table
- * @sec_rail: Pointer to second/dependent power rail vlvl table
- * @freqs: List of GMU frequencies
- * @vlvls: List of GMU voltage levels
- *
- * This function initializes the cx votes for all gmu frequencies
- * for gmu dcvs
- */
 static int setup_cx_arc_votes(struct adreno_device *adreno_dev,
-	struct rpmh_arc_vals *pri_rail, struct rpmh_arc_vals *sec_rail,
-	u32 *freqs, u32 *vlvls)
+			      struct rpmh_arc_vals *pri_rail,
+			      struct rpmh_arc_vals *sec_rail)
 {
-	/* Hardcoded values of GMU CX voltage levels */
+	struct gmu_core_device *core = &KGSL_DEVICE(adreno_dev)->gmu_core;
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
-	struct a6xx_hfi *hfi = &gmu->hfi;
-	u16 gmu_cx_vlvl[MAX_CX_LEVELS_LEGACY];
+	struct hfi_dcvstable_cmd *table = &gmu->hfi.dcvs_table;
+	u16 gmu_cx_vlvl[MAX_CX_LEVELS_LEGACY] = {};
 	u32 cx_votes[MAX_CX_LEVELS_LEGACY];
-	struct hfi_dcvstable_cmd *table = &hfi->dcvs_table;
 	int ret, i;
 
-	gmu_cx_vlvl[0] = 0;
-	gmu_cx_vlvl[1] = vlvls[0];
-	gmu_cx_vlvl[2] = vlvls[1];
+	/* HFI includes the off level before the active GMU frequencies. */
+	if (core->num_freqs <= 0 || core->num_freqs >= ARRAY_SIZE(table->cx_votes))
+		return -ERANGE;
 
-	table->gmu_level_num = 3;
-
-	table->cx_votes[0].freq = 0;
-	table->cx_votes[1].freq = freqs[0] / 1000;
-	table->cx_votes[2].freq = freqs[1] / 1000;
+	table->gmu_level_num = core->num_freqs + 1;
+	memset(table->cx_votes, 0, sizeof(table->cx_votes));
+	for (i = 0; i < core->num_freqs; i++) {
+		gmu_cx_vlvl[i + 1] = core->vlvls[i];
+		table->cx_votes[i + 1].freq = core->freqs[i] / 1000;
+	}
 
 	ret = adreno_rpmh_setup_volt_dependency_tbl(cx_votes, pri_rail,
 			sec_rail, gmu_cx_vlvl, table->gmu_level_num);
@@ -72,8 +61,8 @@ static int setup_gx_arc_votes(struct adreno_device *adreno_dev,
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	struct hfi_dcvstable_cmd *table = &gmu->hfi.dcvs_table;
 	u32 index;
-	u16 vlvl_tbl[MAX_GX_LEVELS];
-	u32 gx_votes[MAX_GX_LEVELS];
+	u16 vlvl_tbl[MAX_GX_LEVELS_LEGACY];
+	u32 gx_votes[MAX_GX_LEVELS_LEGACY];
 	int ret, i;
 
 	/* Add the zero powerlevel for the perf table */
@@ -124,7 +113,6 @@ static int setup_gx_arc_votes(struct adreno_device *adreno_dev,
 static int build_dcvs_table(struct adreno_device *adreno_dev)
 {
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct a6xx_hfi *hfi = &gmu->hfi;
 	struct rpmh_arc_vals gx_arc, cx_arc, mx_arc;
 	int ret;
@@ -145,8 +133,7 @@ static int build_dcvs_table(struct adreno_device *adreno_dev)
 	if (ret)
 		return ret;
 
-	ret = setup_cx_arc_votes(adreno_dev, &cx_arc, &mx_arc,
-					device->gmu_core.freqs, device->gmu_core.vlvls);
+	ret = setup_cx_arc_votes(adreno_dev, &cx_arc, &mx_arc);
 	if (ret)
 		return ret;
 
