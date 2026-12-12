@@ -1049,6 +1049,44 @@ static void dsi_update_dsc_timing(struct msm_dsi_host *msm_host, bool is_cmd_mod
 	}
 }
 
+static void dsi_cmd_timing_setup(struct msm_dsi_host *msm_host, u32 hdisplay)
+{
+	bool oneplus = !msm_host->id && msm_host->fixed_byte_clk_rate &&
+		       oneplus_sm8150_machine();
+	u32 ctrl, total, wc;
+
+	/* Restore the SM8150 command-mode timer after firmware handoff. */
+	if (oneplus)
+		dsi_write(msm_host, REG_DSI_HS_TIMER_CTRL,
+			  DSI_HS_TIMER_CTRL_TIMER_RESOLUTION(3) |
+			  DSI_HS_TIMER_CTRL_HS_TX_TO(0xfd08));
+
+	/* Include the write_memory_start command in each packet. */
+	if (msm_host->dsc) {
+		dsi_update_dsc_timing(msm_host, true);
+		wc = msm_host->dsc->slice_chunk_size * msm_host->dsc_slice_per_pkt + 1;
+	} else {
+		if (oneplus) {
+			dsi_write(msm_host, REG_DSI_COMMAND_COMPRESSION_MODE_CTRL, 0);
+			dsi_write(msm_host, REG_DSI_COMMAND_COMPRESSION_MODE_CTRL2, 0);
+		}
+		wc = hdisplay * mipi_dsi_pixel_format_to_bpp(msm_host->format) / 8 + 1;
+	}
+
+	ctrl = DSI_CMD_MDP_STREAM0_CTRL_WORD_COUNT(wc) |
+	       DSI_CMD_MDP_STREAM0_CTRL_VIRTUAL_CHANNEL(msm_host->channel) |
+	       DSI_CMD_MDP_STREAM0_CTRL_DATA_TYPE(MIPI_DSI_DCS_LONG_WRITE);
+	total = DSI_CMD_MDP_STREAM0_TOTAL_H_TOTAL(hdisplay) |
+		DSI_CMD_MDP_STREAM0_TOTAL_V_TOTAL(msm_host->mode->vdisplay);
+
+	dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM0_CTRL, ctrl);
+	dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM0_TOTAL, total);
+	if (oneplus) {
+		dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM1_CTRL, ctrl);
+		dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM1_TOTAL, total);
+	}
+}
+
 static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 {
 	struct drm_display_mode *mode = msm_host->mode;
@@ -1062,7 +1100,6 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 	u32 va_start = v_total - mode->vsync_start;
 	u32 va_end = va_start + mode->vdisplay;
 	u32 hdisplay = mode->hdisplay;
-	u32 wc;
 	int ret;
 	bool wide_bus_enabled = msm_dsi_host_is_wide_bus_enabled(&msm_host->base);
 
@@ -1158,29 +1195,8 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 		dsi_write(msm_host, REG_DSI_ACTIVE_VSYNC_VPOS,
 			DSI_ACTIVE_VSYNC_VPOS_START(vs_start) |
 			DSI_ACTIVE_VSYNC_VPOS_END(vs_end));
-	} else {		/* command mode */
-		if (msm_host->dsc)
-			dsi_update_dsc_timing(msm_host, true);
-
-		/* image data and 1 byte write_memory_start cmd */
-		if (!msm_host->dsc)
-			wc = hdisplay * mipi_dsi_pixel_format_to_bpp(msm_host->format) / 8 + 1;
-		else
-			/*
-			 * When DSC is enabled, WC = slice_chunk_size * slice_per_pkt + 1.
-			 */
-			wc = msm_host->dsc->slice_chunk_size * msm_host->dsc_slice_per_pkt + 1;
-
-		dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM0_CTRL,
-			DSI_CMD_MDP_STREAM0_CTRL_WORD_COUNT(wc) |
-			DSI_CMD_MDP_STREAM0_CTRL_VIRTUAL_CHANNEL(
-					msm_host->channel) |
-			DSI_CMD_MDP_STREAM0_CTRL_DATA_TYPE(
-					MIPI_DSI_DCS_LONG_WRITE));
-
-		dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM0_TOTAL,
-			DSI_CMD_MDP_STREAM0_TOTAL_H_TOTAL(hdisplay) |
-			DSI_CMD_MDP_STREAM0_TOTAL_V_TOTAL(mode->vdisplay));
+	} else {
+		dsi_cmd_timing_setup(msm_host, hdisplay);
 	}
 }
 
