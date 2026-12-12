@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/misc/qcom,sm8150-npu.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SM8150 neural processing unit
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  The NPU runs a signed image authenticated by the peripheral
+  authentication service. Its firmware exchanges commands and
+  responses through queues in tightly coupled memory. The clock
+  controller creates the NPU after selecting the stream IDs.
+
+properties:
+  compatible:
+    const: qcom,sm8150-npu
+
+  reg:
+    items:
+      - description: Tightly coupled memory
+      - description: Core registers
+
+  reg-names:
+    items:
+      - const: tcm
+      - const: core
+
+  interrupts:
+    items:
+      - description: Hardware error
+      - description: Watchdog
+      - description: Firmware to host IPC
+
+  interrupt-names:
+    items:
+      - const: error
+      - const: watchdog
+      - const: ipc
+
+  clocks:
+    maxItems: 20
+
+  clock-names:
+    items:
+      - const: qdss_clk
+      - const: at_clk
+      - const: trig_clk
+      - const: armwic_core_clk
+      - const: cal_dp_clk
+      - const: cal_dp_cdc_clk
+      - const: conf_noc_ahb_clk
+      - const: comp_noc_axi_clk
+      - const: npu_core_clk
+      - const: npu_core_cti_clk
+      - const: npu_core_apb_clk
+      - const: npu_core_atb_clk
+      - const: npu_cpc_clk
+      - const: npu_cpc_timer_clk
+      - const: qtimer_core_clk
+      - const: sleep_clk
+      - const: bwmon_clk
+      - const: perf_cnt_clk
+      - const: bto_core_clk
+      - const: xo_clk
+
+  power-domains:
+    items:
+      - description: CX supply
+      - description: NPU core GDSC
+
+  power-domain-names:
+    items:
+      - const: cx
+      - const: core
+
+  interconnects:
+    items:
+      - description: NPU to DDR
+      - description: AP to NPU configuration registers
+
+  interconnect-names:
+    items:
+      - const: memory
+      - const: config
+
+  memory-region:
+    maxItems: 1
+    description: Firmware carveout
+
+  firmware-name:
+    maxItems: 1
+
+  qcom,qmp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: AOSS mailbox for NPU bandwidth notifications.
+
+  iommus:
+    minItems: 1
+    maxItems: 2
+
+  oneplus,sm8150-v1-iommus:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description: Stream IDs for first revision silicon on shared DTBs.
+    minItems: 2
+    maxItems: 2
+    items:
+      minItems: 3
+      maxItems: 3
+
+  '#cooling-cells':
+    const: 2
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - clocks
+  - clock-names
+  - power-domains
+  - power-domain-names
+  - interconnects
+  - interconnect-names
+  - memory-region
+  - firmware-name
+  - qcom,qmp
+  - iommus
+  - '#cooling-cells'
+
+additionalProperties: false
+...

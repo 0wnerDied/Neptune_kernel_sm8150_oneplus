@@ -41,6 +41,10 @@ properties:
       - const: gcc_npu_at_clk
       - const: gcc_npu_trig_clk
 
+  interconnects:
+    maxItems: 1
+    description: AP to NPU configuration registers
+
   power-domains:
     maxItems: 1
     description: CX domain
@@ -58,13 +62,13 @@ properties:
 
 patternProperties:
   '^npu@[0-9a-f]+$':
-    type: object
-    description: Neural processing unit powered by this controller.
+    $ref: /schemas/misc/qcom,sm8150-npu.yaml#
 
 required:
   - compatible
   - clocks
   - clock-names
+  - interconnects
   - power-domains
   - required-opps
   - '#power-domain-cells'
