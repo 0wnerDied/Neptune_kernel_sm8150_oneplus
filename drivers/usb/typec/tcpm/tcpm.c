@@ -608,7 +608,6 @@ struct tcpm_port {
 	struct power_supply *psy;
 	struct power_supply_desc psy_desc;
 	enum power_supply_usb_type usb_type;
-	tcpm_sink_contract_fn set_sink_contract;
 	const struct tcpm_sink_contract_ops *sink_contract_ops;
 	void *sink_contract_data;
 
@@ -3783,11 +3782,6 @@ static void tcpm_aug_supply_req_complete(struct tcpm_port *port, int result)
 
 static inline enum tcpm_state hard_reset_state(struct tcpm_port *port);
 
-static bool tcpm_has_sink_contract_handler(const struct tcpm_port *port)
-{
-	return port->sink_contract_ops || port->set_sink_contract;
-}
-
 static void tcpm_build_sink_contract(const struct tcpm_port *port,
 				     struct tcpm_sink_contract *contract)
 {
@@ -3839,19 +3833,13 @@ static bool tcpm_apply_sink_contract(struct tcpm_port *port)
 	struct tcpm_sink_contract contract;
 	int ret;
 
-	if (!tcpm_has_sink_contract_handler(port))
+	if (!port->sink_contract_ops)
 		return true;
 
-	if (port->sink_contract_ops) {
-		tcpm_build_sink_contract(port, &contract);
-		contract.standby_ma = contract.ma;
-		ret = port->sink_contract_ops->apply(port->sink_contract_data,
-						     &contract);
-	} else {
-		ret = port->set_sink_contract(port->sink_contract_data,
-					      port->req_supply_voltage,
-					      port->req_current_limit);
-	}
+	tcpm_build_sink_contract(port, &contract);
+	contract.standby_ma = contract.ma;
+	ret = port->sink_contract_ops->apply(port->sink_contract_data,
+					     &contract);
 	if (!ret) {
 		port->hard_reset_count = 0;
 		return true;
@@ -3864,18 +3852,8 @@ static bool tcpm_apply_sink_contract(struct tcpm_port *port)
 
 static void tcpm_release_sink_contract(struct tcpm_port *port)
 {
-	int ret;
-
-	if (port->sink_contract_ops) {
+	if (port->sink_contract_ops)
 		port->sink_contract_ops->release(port->sink_contract_data);
-		return;
-	}
-	if (!port->set_sink_contract)
-		return;
-
-	ret = port->set_sink_contract(port->sink_contract_data, 0, 0);
-	if (ret)
-		tcpm_log(port, "Failed to release sink contract: %d", ret);
 }
 
 static void tcpm_pd_ctrl_request(struct tcpm_port *port,
@@ -6087,7 +6065,7 @@ static void run_state_machine(struct tcpm_port *port)
 		tcpm_set_pd_capable(port, true);
 		tcpm_set_partner_usb_comm_capable(port,
 						  !!(port->source_caps[0] & PDO_FIXED_USB_COMM));
-		if (!tcpm_has_sink_contract_handler(port))
+		if (!port->sink_contract_ops)
 			port->hard_reset_count = 0;
 		ret = tcpm_pd_send_request(port);
 		if (ret < 0) {
@@ -7017,7 +6995,7 @@ static void _tcpm_pd_vbus_on(struct tcpm_port *port)
 	case SNK_TRANSITION_SINK_VBUS:
 		if (!tcpm_apply_sink_contract(port))
 			break;
-		if (tcpm_has_sink_contract_handler(port))
+		if (port->sink_contract_ops)
 			tcpm_set_current_limit(port, port->req_current_limit,
 					       port->req_supply_voltage);
 		port->explicit_contract = true;
@@ -9320,54 +9298,9 @@ static void tcpm_unregister_sink_contract(void *data)
 
 	guard(mutex)(&port->lock);
 	tcpm_release_sink_contract(port);
-	port->set_sink_contract = NULL;
 	port->sink_contract_ops = NULL;
 	port->sink_contract_data = NULL;
 }
-
-/**
- * devm_tcpm_register_sink_contract - Apply a sink contract at the charger
- * @dev: charger consuming the port power supply
- * @supplier: TCPM power supply linked as a supplier of @dev
- * @set: set the confirmed voltage and current, or release on zero/zero
- * @data: context for @set
- *
- * TCPM serializes @set with role and policy changes. The callback may
- * sleep and must not reenter the port's policy engine. The supplier
- * must outlive the registration.
- *
- * Return: 0 on success or a negative errno.
- */
-int devm_tcpm_register_sink_contract(struct device *dev,
-				     struct power_supply *supplier,
-				     tcpm_sink_contract_fn set, void *data)
-{
-	struct tcpm_port *port;
-	int ret;
-
-	if (!supplier || supplier->desc->get_property != tcpm_psy_get_prop || !set)
-		return -EINVAL;
-
-	port = power_supply_get_drvdata(supplier);
-	guard(mutex)(&port->lock);
-	if (!port->registered)
-		return -EPROBE_DEFER;
-	if (tcpm_has_sink_contract_handler(port))
-		return -EBUSY;
-
-	ret = devm_add_action(dev, tcpm_unregister_sink_contract, port);
-	if (ret)
-		return ret;
-
-	port->set_sink_contract = set;
-	port->sink_contract_data = data;
-	if (port->pwr_role == TYPEC_SINK && port->explicit_contract &&
-	    port->vbus_charge && port->vbus_present)
-		tcpm_apply_sink_contract(port);
-
-	return 0;
-}
-EXPORT_SYMBOL_GPL(devm_tcpm_register_sink_contract);
 
 /**
  * devm_tcpm_register_sink_contract_ops - Register sink contract transition ops
@@ -9398,7 +9331,7 @@ int devm_tcpm_register_sink_contract_ops(struct device *dev,
 	guard(mutex)(&port->lock);
 	if (!port->registered)
 		return -EPROBE_DEFER;
-	if (tcpm_has_sink_contract_handler(port))
+	if (port->sink_contract_ops)
 		return -EBUSY;
 
 	ret = devm_add_action(dev, tcpm_unregister_sink_contract, port);
