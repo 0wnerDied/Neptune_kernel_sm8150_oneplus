@@ -1184,6 +1184,7 @@
 		pinctrl-0 = <&touch_irq_state>, <&touch_reset_state>;
 		pinctrl-names = "default";
 
+		firmware-name = "tp/FW_18821_SY761.bin";
 		samsung,proximity-sensor;
 		touchscreen-size-x = <1440>;
 		touchscreen-size-y = <3120>;
