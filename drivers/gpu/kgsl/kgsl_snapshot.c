@@ -542,9 +542,11 @@ static void kgsl_device_snapshot_atomic(struct kgsl_device *device)
 	if (device->snapshot && device->force_panic)
 		return;
 
-	if (WARN(!kgsl_state_is_awake(device),
-		"snapshot: device is powered off\n"))
+	/* A system panic can arrive while the GPU is runtime suspended. */
+	if (!kgsl_state_is_awake(device)) {
+		dev_info(device->dev, "Skipping panic snapshot while GPU is powered off\n");
 		return;
+	}
 
 	if (device->snapshot_memory_atomic.ptr)
 		goto snapshot;
