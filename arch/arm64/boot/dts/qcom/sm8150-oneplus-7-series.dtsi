@@ -1701,7 +1701,9 @@
 	usb_vbus_cutoff: usb-vbus-cutoff-state {
 		pins = "gpio9";
 		function = "normal";
-		power-source = <1>;
+		power-source = <0>;
+		bias-disable;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
 		output-low;
 	};
 
