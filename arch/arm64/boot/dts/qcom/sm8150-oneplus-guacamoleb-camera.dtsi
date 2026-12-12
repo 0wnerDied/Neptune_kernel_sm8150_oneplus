@@ -103,24 +103,24 @@
 };
 
 &cci1_i2c0 {
-	qcom,fast-plus-addresses = <0x51>;
+	qcom,fast-plus-addresses = <0x51 0x54>;
 	/delete-node/ eeprom@54;
 	/delete-node/ proximity@29;
 
-	guacamoleb_front_eeprom: eeprom@51 {
-		compatible = "st,24c64", "atmel,24c64";
-		reg = <0x51>;
-		read-only;
-		vcc-supply = <&vreg_l1c_1p8>;
-	};
-
 	camera@10 {
+		reg = <0x10>, <0x51>, <0x54>;
+		reg-names = "sensor", "imx471-eeprom", "imx520-eeprom";
 		vdig-supply = <&vreg_s8c_1p3>;
 		vdig-enable-gpios = <&pm8150l_gpios 1 GPIO_ACTIVE_HIGH>;
 		pinctrl-0 = <&imx471_mclk>, <&imx471_reset>, <&imx471_vana>,
 			    <&guacamoleb_front_vdig>;
-		nvmem = <&guacamoleb_front_eeprom>;
+		/delete-property/ nvmem;
+		/delete-property/ nvmem-names;
 	};
+};
+
+&imx471_ep {
+	link-frequencies = /bits/ 64 <250000000 400000000 676800000 748800000>;
 };
 
 /delete-node/ &cci1_i2c1;
