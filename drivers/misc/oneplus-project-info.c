@@ -118,7 +118,6 @@ static const struct project_info_name_entry ddr_vendors[] = {
 static const struct project_info_name_entry cpu_names[] = {
 	{ 321, "SDM845" },
 	{ 339, "SM8150" },
-	{ 361, "SM8150P_SDX55M" },
 };
 
 struct project_info_board_rev {
