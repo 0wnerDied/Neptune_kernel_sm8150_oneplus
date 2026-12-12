@@ -25,10 +25,10 @@
 
 #define CAMX_SENSOR_ENTITY	(MEDIA_ENT_F_OLD_BASE + 1)
 #define GUAC_EEPROM_MASTER	1
+#define GUACB_FRONT_EEPROM_ADDR	0x51
 #define GUAC_FRONT_EEPROM_ADDR	0x54
 #define GUAC_ULTRA_EEPROM_ADDR	0x50
 #define GUAC_ULTRA_VENDOR_REG	0x0000
-#define GUAC_MAIN_EEPROM_ADDR	0x51
 #define GUAC_MAIN_VENDOR_REG	0x0000
 #define GUAC_TELE_VENDOR_REG	0x1000
 #define GUAC_VENDOR_SEMCO	3
@@ -74,6 +74,7 @@ struct camss_camx_sensor {
 	struct camss_camx_sensor_file *lease;
 	struct xarray pending;
 	u64 probed_generation;
+	u8 eeprom_addr;
 	u8 pipeline_delay;
 	bool ofilm;
 };
@@ -127,7 +128,7 @@ static int camx_telephoto_vendor(struct v4l2_subdev *sd,
 		return -ENODEV;
 
 	/* This record shares the IMX586 module EEPROM on the same adapter. */
-	ret = camx_i2c_read_vendor(adapter, GUAC_MAIN_EEPROM_ADDR,
+	ret = camx_i2c_read_vendor(adapter, IMX586_PRO_EEPROM_ADDR,
 				   GUAC_TELE_VENDOR_REG, probe->vendor_id);
 	i2c_put_adapter(adapter);
 
@@ -211,7 +212,7 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.yaw = 180,
 		.phy = 1,
 		.data_type = 2,
-		.eeprom_addr = GUAC_MAIN_EEPROM_ADDR,
+		.eeprom_addr = IMX586_PRO_EEPROM_ADDR,
 	},
 #endif
 #if IS_BUILTIN(CONFIG_VIDEO_S5K3M5)
@@ -233,7 +234,7 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 		.yaw = 180,
 		.phy = 0,
 		.data_type = 2,
-		.eeprom_addr = GUAC_MAIN_EEPROM_ADDR,
+		.eeprom_addr = IMX586_PRO_EEPROM_ADDR,
 	},
 #endif
 #if IS_BUILTIN(CONFIG_VIDEO_IMX471)
@@ -273,15 +274,20 @@ static const struct camx_sensor_type camx_sensor_types[CAMX_SENSOR_SLOTS] = {
 #endif
 };
 
-static bool camx_valid_vendor(const struct camx_sensor_type *type,
+static bool camx_valid_vendor(const struct camss_camx_sensor *sensor,
 			      const struct camx_probe_info *probe)
 {
+	const struct camx_sensor_type *type = sensor->type;
 	unsigned int i;
 
-	if (probe->vendor_addr != type->eeprom_addr << 1)
+	if (probe->vendor_addr != sensor->eeprom_addr << 1)
 		return false;
 	if (!type->verify_vendor)
 		return !probe->vendor_reg && !probe->vendor_id;
+	if (sensor->slot == CAMX_MAIN_SLOT &&
+	    sensor->eeprom_addr == IMX586_GUACAMOLEB_EEPROM_ADDR &&
+	    probe->vendor_id != GUAC_VENDOR_SEMCO)
+		return false;
 
 	for (i = 0; i < ARRAY_SIZE(type->vendors); i++) {
 		const struct camx_vendor_match *vendor = &type->vendors[i];
@@ -313,7 +319,7 @@ static int camx_probe_sensor(struct camss_camx_sensor *sensor,
 				     type->data_type, &probe);
 	if (ret)
 		return ret;
-	if (!camx_valid_vendor(type, &probe))
+	if (!camx_valid_vendor(sensor, &probe))
 		return -EOPNOTSUPP;
 
 	ret = type->acquire(sensor->sd);
@@ -822,6 +828,12 @@ static int camx_sensor_register(struct camss_camx *camx, struct v4l2_subdev *sd,
 	sensor->video = video;
 	sensor->slot = slot;
 	sensor->type = &camx_sensor_types[slot];
+	sensor->eeprom_addr = sensor->type->eeprom_addr;
+	if (slot == CAMX_MAIN_SLOT &&
+	    of_device_is_compatible(dev_of_node(sd->dev), IMX586_GUACAMOLEB_COMPATIBLE))
+		sensor->eeprom_addr = IMX586_GUACAMOLEB_EEPROM_ADDR;
+	if (slot == CAMX_FRONT_SLOT && of_machine_is_compatible("oneplus,guacamoleb"))
+		sensor->eeprom_addr = GUACB_FRONT_EEPROM_ADDR;
 	xa_init(&sensor->pending);
 	strscpy(video->name, sd->name);
 	video->dev_parent = sd->dev;
@@ -832,7 +844,7 @@ static int camx_sensor_register(struct camss_camx *camx, struct v4l2_subdev *sd,
 	if (ret)
 		return ret;
 	camx->sensors[slot] = sensor;
-	ret = camss_camx_eeprom_register(camx, sd, slot, sensor->type->eeprom_addr);
+	ret = camss_camx_eeprom_register(camx, sd, slot, sensor->eeprom_addr);
 	if (ret)
 		dev_warn(sd->dev, "CamX EEPROM unavailable: %pe\n", ERR_PTR(ret));
 
@@ -851,8 +863,11 @@ void camss_camx_bind_sensor(struct camss *camss, struct v4l2_subdev *sd, u8 phy)
 	for (slot = 0; slot < ARRAY_SIZE(camx_sensor_types); slot++) {
 		const struct camx_sensor_type *type = &camx_sensor_types[slot];
 
-		if (!type->compatible || phy != type->phy ||
-		    !of_device_is_compatible(node, type->compatible))
+		if (!type->compatible || phy != type->phy)
+			continue;
+		if (!of_device_is_compatible(node, type->compatible) &&
+		    !(slot == CAMX_MAIN_SLOT &&
+		      of_device_is_compatible(node, IMX586_GUACAMOLEB_COMPATIBLE)))
 			continue;
 
 		ret = camx_sensor_register(camss->camx, sd, slot);

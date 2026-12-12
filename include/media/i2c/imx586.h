@@ -7,6 +7,8 @@
 struct v4l2_subdev;
 
 #define IMX586_GUACAMOLEB_COMPATIBLE	"oneplus,guacamoleb-imx586"
+#define IMX586_PRO_EEPROM_ADDR		0x51
+#define IMX586_GUACAMOLEB_EEPROM_ADDR	0x54
 #define IMX586_OTP_LENS_ID		0x0008
 #define IMX586_OTP_SEMCO_SECOND_LENS	0x00e2
 

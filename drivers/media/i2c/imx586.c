@@ -53,7 +53,6 @@
 #define IMX586_VDIG_LOAD_UA	1100000
 #define IMX586_SETTLE_US		1000
 
-#define IMX586_EEPROM_ADDR	0x51
 #define IMX586_EEPROM_SIZE	(SZ_4K + SZ_8K)
 
 #define IMX586_FIRMWARE		"sony/imx586-guacamole.bin"
@@ -266,6 +265,7 @@ struct imx586 {
 	struct regmap *regmap;
 	struct regmap *eeprom;
 	struct nvmem_device *otp;
+	bool standalone;
 	struct clk *xclk;
 	struct regulator *vana;
 	struct regulator *vdig;
@@ -708,7 +708,7 @@ int imx586_camx_read_telephoto_otp(struct v4l2_subdev *sd, void *data, size_t le
 	struct imx586 *sensor = to_imx586(sd);
 	int ret, disable_ret;
 
-	if (!sensor->otp)
+	if (!sensor->otp || sensor->standalone)
 		return -ENODEV;
 	if (!len || len > SZ_8K)
 		return -EINVAL;
@@ -728,10 +728,11 @@ static int imx586_read_otp(void *priv, unsigned int offset, void *val, size_t by
 {
 	struct imx586 *sensor = priv;
 	u8 *data = val;
+	size_t size = sensor->standalone ? SZ_8K : IMX586_EEPROM_SIZE;
 	size_t count;
 	int ret;
 
-	if (offset >= IMX586_EEPROM_SIZE || bytes > IMX586_EEPROM_SIZE - offset)
+	if (offset >= size || bytes > size - offset)
 		return -EINVAL;
 	if (!bytes)
 		return 0;
@@ -740,7 +741,13 @@ static int imx586_read_otp(void *priv, unsigned int offset, void *val, size_t by
 	if (ret)
 		return ret;
 
-	/* The firmware concatenates EEPROM ranges 0x0000-0x0fff and 0x2000-0x3fff. */
+	/* The standalone module has a contiguous 8 KiB EEPROM. */
+	if (sensor->standalone) {
+		ret = regmap_bulk_read(sensor->eeprom, offset, data, bytes);
+		goto put_pm;
+	}
+
+	/* The Pro skips the telephoto data at 0x1000-0x1fff. */
 	if (offset < SZ_4K) {
 		count = min_t(size_t, bytes, SZ_4K - offset);
 		ret = regmap_bulk_read(sensor->eeprom, offset, data, count);
@@ -775,7 +782,7 @@ static int imx586_register_otp(struct imx586 *sensor, struct i2c_client *client)
 		.read_only = true,
 		.root_only = true,
 		.reg_read = imx586_read_otp,
-		.size = IMX586_EEPROM_SIZE,
+		.size = sensor->standalone ? SZ_8K : IMX586_EEPROM_SIZE,
 		.word_size = 1,
 		.stride = 1,
 		.priv = sensor,
@@ -793,7 +800,8 @@ static int imx586_register_otp(struct imx586 *sensor, struct i2c_client *client)
 		return 0;
 
 	ret = of_property_read_u32_index(dev->of_node, "reg", index, &addr);
-	if (ret || addr != IMX586_EEPROM_ADDR)
+	if (ret || addr != (sensor->standalone ? IMX586_GUACAMOLEB_EEPROM_ADDR :
+					 IMX586_PRO_EEPROM_ADDR))
 		return -EINVAL;
 
 	eeprom = devm_i2c_new_dummy_device(dev, client->adapter, addr);
@@ -907,7 +915,7 @@ static int imx586_init_ctrls(struct imx586 *sensor)
 static int imx586_power_on(struct device *dev)
 {
 	struct imx586 *sensor = to_imx586(dev_get_drvdata(dev));
-	int vdig_uv = sensor->vdig_enable ? GUACAMOLEB_VDIG_INPUT_UV : IMX586_VDIG_UV;
+	int vdig_uv = sensor->standalone ? GUACAMOLEB_VDIG_INPUT_UV : IMX586_VDIG_UV;
 	int ret;
 
 	/* Establish the shared analogue supply before the module-local steps. */
@@ -1398,7 +1406,7 @@ static int imx586_get_resources(struct imx586 *sensor)
 	sensor->vana2_enable = devm_gpiod_get(dev, "vana2-enable", GPIOD_OUT_LOW);
 	if (IS_ERR(sensor->vana2_enable))
 		return PTR_ERR(sensor->vana2_enable);
-	if (of_device_is_compatible(dev_of_node(dev), IMX586_GUACAMOLEB_COMPATIBLE)) {
+	if (sensor->standalone) {
 		sensor->vdig_enable = devm_gpiod_get(dev, "vdig-enable", GPIOD_OUT_LOW);
 		if (IS_ERR(sensor->vdig_enable))
 			return PTR_ERR(sensor->vdig_enable);
@@ -1420,6 +1428,8 @@ static int imx586_probe(struct i2c_client *client)
 	if (!sensor)
 		return -ENOMEM;
 	sensor->dev = dev;
+	sensor->standalone = of_device_is_compatible(dev_of_node(dev),
+						     IMX586_GUACAMOLEB_COMPATIBLE);
 	sensor->mode = &imx586_modes[0];
 
 	ret = imx586_parse_endpoint(sensor);

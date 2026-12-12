@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* OnePlus 7 Pro CamX module calibration. */
+/* OnePlus 7 and 7 Pro CamX module calibration. */
 
 #include <linux/compat.h>
 #include <linux/delay.h>
@@ -40,6 +40,7 @@ enum camx_eeprom_rail {
 	CAMX_EEPROM_VDIG,
 	CAMX_EEPROM_VIO,
 	CAMX_EEPROM_RESET = 8,
+	CAMX_EEPROM_CUSTOM1 = 10,
 };
 
 struct camx_eeprom_power {
@@ -80,6 +81,16 @@ static const struct camx_eeprom_power_wait camx_main_power[] = {
 	CAMX_POWER_WAIT_STEP(CAMX_EEPROM_POWER_DOWN, CAMX_EEPROM_VIO, 0),
 	CAMX_POWER_WAIT_STEP(CAMX_EEPROM_POWER_DOWN, CAMX_EEPROM_VDIG, 0),
 	CAMX_POWER_WAIT_STEP(CAMX_EEPROM_POWER_DOWN, CAMX_EEPROM_VANA, 0),
+};
+
+/* The standard module adds a custom gate around the calibration read. */
+static const struct camx_eeprom_power camx_main_gates[] = {
+	CAMX_POWER_STEP(CAMX_EEPROM_POWER_UP, CAMX_EEPROM_CUSTOM1, 1),
+	{
+		.count = cpu_to_le16(2),
+		.type = CAMX_EEPROM_POWER_DOWN,
+		.rail = cpu_to_le16(CAMX_EEPROM_CUSTOM1),
+	},
 };
 
 static const struct camx_eeprom_power camx_vio_power[] = {
@@ -129,6 +140,13 @@ static const struct camx_eeprom_layout camx_eeprom_layouts[] = {
 		.ranges = { { 0, SZ_4K } },
 		.num_ranges = 1,
 	},
+};
+
+static const struct camx_eeprom_layout camx_guacamoleb_main = {
+	.power = camx_main_power,
+	.power_length = sizeof(camx_main_power) + sizeof(camx_main_gates) - sizeof(__le32),
+	.ranges = { { 0, SZ_4K }, { SZ_4K, SZ_4K } },
+	.num_ranges = 2,
 };
 
 static const u32 camx_eeprom_slots[] = {
@@ -243,27 +261,47 @@ static int camx_eeprom_read_cmd(struct cam_crm_memory *mem,
 	return camss_camx_read(mem, cmd->handle, cmd->offset, cmd->size, bytes, data);
 }
 
+static bool camx_eeprom_power_matches(const struct camx_eeprom_layout *layout,
+				      const u8 *power)
+{
+	const size_t up = sizeof(camx_main_power) / 2;
+	const u8 *main = (const u8 *)camx_main_power;
+
+	if (layout != &camx_guacamoleb_main)
+		return !memcmp(power, layout->power, layout->power_length);
+
+	/* The gate and reset share one power-down command header. */
+	return !memcmp(power, main, up) &&
+	       !memcmp(power + up, camx_main_gates, sizeof(camx_main_gates)) &&
+	       !memcmp(power + up + sizeof(camx_main_gates), main + up + sizeof(__le32),
+		       up - sizeof(__le32));
+}
+
 static int camx_eeprom_validate(struct camss_camx_eeprom *eeprom,
 			       struct cam_crm_memory *mem, const struct camx_cmd_buf cmd[2],
 			       enum camx_sensor_slot *sensor)
 {
 	struct camx_eeprom_map map;
 	const struct camx_eeprom_layout *layout;
-	u8 power[sizeof(camx_main_power)];
+	u8 power[sizeof(camx_main_power) + sizeof(camx_main_gates)];
 	unsigned int i, total = 0;
 	size_t map_bytes;
 	int ret;
 
 	*sensor = eeprom->sensor;
-	if (*sensor == CAMX_MAIN_SLOT && cmd[1].length < sizeof(map))
-		*sensor = CAMX_TELEPHOTO_SLOT;
-	layout = &camx_eeprom_layouts[*sensor];
+	if (*sensor == CAMX_MAIN_SLOT && eeprom->addr == IMX586_GUACAMOLEB_EEPROM_ADDR) {
+		layout = &camx_guacamoleb_main;
+	} else {
+		if (*sensor == CAMX_MAIN_SLOT && cmd[1].length < sizeof(map))
+			*sensor = CAMX_TELEPHOTO_SLOT;
+		layout = &camx_eeprom_layouts[*sensor];
+	}
 
 	ret = camx_eeprom_read_cmd(mem, &cmd[0], CAMX_EEPROM_POWER_BUF,
 				   layout->power_length, power);
 	if (ret)
 		return ret;
-	if (memcmp(power, layout->power, layout->power_length))
+	if (!camx_eeprom_power_matches(layout, power))
 		return -EINVAL;
 
 	map_bytes = offsetof(struct camx_eeprom_map, reads) +
