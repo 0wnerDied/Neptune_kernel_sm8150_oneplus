@@ -764,6 +764,7 @@ static int thermal_bind_cdev_to_trip(struct thermal_zone_device *tz,
 {
 	struct thermal_instance *dev;
 	bool lower_max_limit, upper_no_limit;
+	u32 upper_offset = 0;
 	int result;
 
 	/* lower default 0, upper default max_state */
@@ -773,13 +774,16 @@ static int thermal_bind_cdev_to_trip(struct thermal_zone_device *tz,
 	else if (lower_max_limit)
 		cool_spec->lower = cdev->max_state;
 
-	if (cool_spec->upper == THERMAL_NO_LIMIT ||
-	    cool_spec->upper == THERMAL_MAX_LIMIT) {
-		cool_spec->upper = cdev->max_state;
-		upper_no_limit = true;
-	} else {
-		upper_no_limit = false;
-	}
+	/* Vendor GPU maps count back from the slowest available OPP. */
+	if (cool_spec->upper > cdev->max_state &&
+	    cool_spec->upper < THERMAL_MAX_LIMIT &&
+	    THERMAL_MAX_LIMIT - cool_spec->upper <= cdev->max_state)
+		upper_offset = THERMAL_MAX_LIMIT - cool_spec->upper;
+
+	upper_no_limit = cool_spec->upper == THERMAL_NO_LIMIT ||
+			 cool_spec->upper == THERMAL_MAX_LIMIT;
+	if (upper_no_limit || upper_offset)
+		cool_spec->upper = cdev->max_state - upper_offset;
 
 	if (cool_spec->lower > cool_spec->upper || cool_spec->upper > cdev->max_state)
 		return -EINVAL;
@@ -793,6 +797,7 @@ static int thermal_bind_cdev_to_trip(struct thermal_zone_device *tz,
 	dev->upper = cool_spec->upper;
 	dev->lower_max_limit = lower_max_limit;
 	dev->upper_no_limit = upper_no_limit;
+	dev->upper_offset = upper_offset;
 	dev->lower = cool_spec->lower;
 	dev->target = THERMAL_NO_TARGET;
 	dev->weight = cool_spec->weight;
@@ -1193,7 +1198,9 @@ void thermal_cooling_device_update(struct thermal_cooling_device *cdev)
 	list_for_each_entry(ti, &cdev->thermal_instances, cdev_node) {
 		unsigned long target;
 
-		if (ti->upper_no_limit || ti->upper > cdev->max_state)
+		if (ti->upper_offset && ti->upper_offset <= cdev->max_state)
+			ti->upper = cdev->max_state - ti->upper_offset;
+		else if (ti->upper_no_limit || ti->upper_offset || ti->upper > cdev->max_state)
 			ti->upper = cdev->max_state;
 		if (ti->lower_max_limit || ti->lower > ti->upper)
 			ti->lower = ti->upper;
