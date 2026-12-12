@@ -31,14 +31,13 @@
 
 #ifdef CONFIG_PLD_SNOC_ICNSS
 /**
+ * pld_snoc_idle_restart_cb() - Perform idle restart
+ * @dev: SNOC platform device
  *
- *pld_snoc_idle_restart_cb() - Perform idle restart
- * @pdev: platform device
+ * Called on an idle restart request.
  *
- *This function will be called if there is an idle restart request
- *
- * Return: int
- **/
+ * Return: Zero on success or a negative error code
+ */
 static int pld_snoc_idle_restart_cb(struct device *dev)
 {
 	struct pld_context *pld_context;
@@ -52,12 +51,11 @@ static int pld_snoc_idle_restart_cb(struct device *dev)
 
 /**
  * pld_snoc_idle_shutdown_cb() - Perform idle shutdown
- * @pdev: PCIE device
- * @id: PCIE device ID
+ * @dev: SNOC platform device
  *
  * This function will be called if there is an idle shutdown request
  *
- * Return: int
+ * Return: Zero on success or a negative error code
  */
 static int pld_snoc_idle_shutdown_cb(struct device *dev)
 {
@@ -223,12 +221,12 @@ static int pld_snoc_pm_suspend(struct device *dev)
 
 /**
  * pld_snoc_pm_resume() - PM resume callback function for power management
- * @pdev: device
+ * @dev: SNOC platform device
  *
  * This function is to resume the platform device when power management
  * is enabled.
  *
- * Return: void
+ * Return: Zero on success or a negative error code
  */
 static int pld_snoc_pm_resume(struct device *dev)
 {
@@ -265,7 +263,7 @@ static int pld_snoc_suspend_noirq(struct device *dev)
 
 /**
  * pld_snoc_resume_noirq() - Prepare for the execution of resume()
- * @pdev: device
+ * @dev: SNOC platform device
  *
  * Prepare for the execution of resume() by carrying out any
  * operations required for resuming the device that might be racing with

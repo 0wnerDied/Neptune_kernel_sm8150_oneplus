@@ -682,7 +682,7 @@ void pld_is_pci_link_down(struct device *dev)
 /**
  * pld_get_bus_reg_dump() - Get bus reg dump
  * @dev: device
- * @buffer: buffer for hang data
+ * @buf: buffer for hang data
  * @len: len of hang data
  *
  * Get pci reg dump for hang data.
@@ -1987,9 +1987,9 @@ int pld_get_user_msi_assignment(struct device *dev, char *user_name,
  * @dev: device
  * @irq: IRQ number
  * @handler: IRQ callback function
- * @flags: IRQ flags
- * @name: IRQ name
- * @ctx: IRQ context
+ * @irqflags: IRQ flags
+ * @devname: IRQ name
+ * @dev_data: IRQ context
  *
  * Return: 0 for success
  *         Non zero failure code for errors
@@ -2033,10 +2033,7 @@ int pld_srng_request_irq(struct device *dev, int irq, irq_handler_t handler,
  * pld_srng_free_irq() - Free IRQ for SRNG
  * @dev: device
  * @irq: IRQ number
- * @handler: IRQ callback function
- * @flags: IRQ flags
- * @name: IRQ name
- * @ctx: IRQ context
+ * @dev_data: IRQ context
  *
  * Return: 0 for success
  *         Non zero failure code for errors
@@ -2101,7 +2098,7 @@ void pld_srng_enable_irq(struct device *dev, int irq)
 }
 
 /**
- * pld_disable_irq() - Disable IRQ for SRNG
+ * pld_srng_disable_irq() - Disable IRQ for SRNG
  * @dev: device
  * @irq: IRQ number
  *
@@ -2638,13 +2635,10 @@ int pld_qmi_send(struct device *dev, int type, void *cmd,
 }
 
 /**
- * pld_is_fw_dump_skipped() - get fw dump skipped status.
- *  The subsys ssr status help the driver to decide whether to skip
- *  the FW memory dump when FW assert.
- *  For SDIO case, the memory dump progress takes 1 minutes to
- *  complete, which is not acceptable in SSR enabled.
+ * pld_is_fw_dump_skipped() - Check whether to skip the firmware dump
+ * @dev: WLAN device
  *
- *  Return: true if need to skip FW dump.
+ * Return: true if the platform skips the dump during recovery
  */
 bool pld_is_fw_dump_skipped(struct device *dev)
 {

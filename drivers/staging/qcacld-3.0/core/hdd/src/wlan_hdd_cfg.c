@@ -511,9 +511,9 @@ static void hdd_set_oem_6g_supported(struct hdd_context *hdd_ctx)
 }
 
 /**
- * hdd_convert_string_to_u8_array() - used to convert string into u8 array
+ * hdd_convert_string_to_array() - Parse comma-separated bytes
  * @str: String to be converted
- * @hex_array: Array where converted value is stored
+ * @array: Destination for the converted values
  * @len: Length of the populated array
  * @array_max_len: Maximum length of the array
  * @to_hex: true, if conversion required for hex string
@@ -977,10 +977,9 @@ void hdd_cfg_print_global_config(struct hdd_context *hdd_ctx)
 }
 
 /**
- * hdd_get_pmkid_modes() - returns PMKID mode bits
- * @hdd_ctx: the pointer to hdd context
- *
- * Return: value of pmkid_modes
+ * hdd_get_pmkid_modes() - Read PMKID mode bits
+ * @hdd_ctx: HDD context
+ * @pmkid_modes: Destination for the enabled PMKID mode bits
  */
 void hdd_get_pmkid_modes(struct hdd_context *hdd_ctx,
 			 struct pmkid_mode_bits *pmkid_modes)
