@@ -27,6 +27,7 @@ properties:
   $nodename:
     oneOf:
       - pattern: '^pmic@.*$'
+      - pattern: '^qcom,pm8150(b@2|l@5)$'
       - pattern: '^pm(a|s)?[0-9]*@.*$'
         deprecated: true
 
@@ -234,14 +235,62 @@ patternProperties:
 
   "(.*)?(wled|leds)@[0-9a-f]+$":
     type: object
-    $ref: /schemas/leds/backlight/qcom-wled.yaml#
-    unevaluatedProperties: false
+    # OxygenOS 12 uses qcom,leds@d300 for the PM8150L flash. See allOf.
 
 required:
   - compatible
   - reg
 
 allOf:
+  # OxygenOS 12 uses the original PMIC name and USID in the device path.
+  - if:
+      properties:
+        $nodename:
+          const: qcom,pm8150b@2
+    then:
+      properties:
+        compatible:
+          contains:
+            const: qcom,pm8150b
+        reg:
+          items:
+            - items:
+                - const: 2
+                - const: 0
+
+  - if:
+      properties:
+        $nodename:
+          const: qcom,pm8150l@5
+    then:
+      properties:
+        compatible:
+          contains:
+            const: qcom,pm8150l
+        reg:
+          items:
+            - items:
+                - const: 5
+                - const: 0
+        qcom,leds@d300:
+          $ref: /schemas/leds/qcom,spmi-flash-led.yaml#
+          properties:
+            compatible:
+              contains:
+                const: qcom,pm8150l-flash-led
+            reg:
+              items:
+                - const: 0xd300
+      patternProperties:
+        "^(?!qcom,leds@d300$).*(wled|leds)@[0-9a-f]+$":
+          $ref: /schemas/leds/backlight/qcom-wled.yaml#
+          unevaluatedProperties: false
+    else:
+      patternProperties:
+        "(.*)?(wled|leds)@[0-9a-f]+$":
+          $ref: /schemas/leds/backlight/qcom-wled.yaml#
+          unevaluatedProperties: false
+
   - if:
       properties:
         compatible:
