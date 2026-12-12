@@ -373,9 +373,8 @@ dpu_kms_global_duplicate_state(struct drm_private_obj *obj)
 static void dpu_kms_global_destroy_state(struct drm_private_obj *obj,
 				      struct drm_private_state *state)
 {
-	struct dpu_global_state *dpu_state = to_dpu_global_state(state);
-
-	kfree(dpu_state);
+	if (state)
+		kfree(to_dpu_global_state(state));
 }
 
 static struct drm_private_state *
@@ -413,7 +412,11 @@ static const struct drm_private_state_funcs dpu_kms_global_state_funcs = {
 
 static void dpu_kms_global_obj_fini(struct dpu_kms *dpu_kms)
 {
+	if (!dpu_kms->global_state.dev)
+		return;
+
 	drm_atomic_private_obj_fini(&dpu_kms->global_state);
+	dpu_kms->global_state.dev = NULL;
 }
 
 static int dpu_kms_parse_data_bus_icc_path(struct dpu_kms *dpu_kms)
@@ -1035,7 +1038,6 @@ static void _dpu_kms_hw_destroy(struct dpu_kms *dpu_kms)
 {
 	dpu_kms->hw_intr = NULL;
 
-	/* safe to call these more than once during shutdown */
 	_dpu_kms_mmu_destroy(dpu_kms);
 
 	dpu_kms->hw_vbif = NULL;
@@ -1075,8 +1077,10 @@ static void dpu_kms_destroy(struct msm_kms *kms)
 
 	msm_kms_destroy(&dpu_kms->base);
 
-	if (dpu_kms->rpm_enabled)
+	if (dpu_kms->rpm_enabled) {
 		pm_runtime_disable(&dpu_kms->pdev->dev);
+		dpu_kms->rpm_enabled = false;
+	}
 }
 
 static int dpu_irq_postinstall(struct msm_kms *kms)
@@ -1365,14 +1369,16 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 	dev->mode_config.cursor_width = 512;
 	dev->mode_config.cursor_height = 512;
 
-	drm_atomic_private_obj_init(dpu_kms->dev, &dpu_kms->global_state,
-				    &dpu_kms_global_state_funcs);
+	rc = drm_atomic_private_obj_init(dev, &dpu_kms->global_state,
+					 &dpu_kms_global_state_funcs);
+	if (rc)
+		return rc;
 
 	atomic_set(&dpu_kms->bandwidth_ref, 0);
 
 	rc = pm_runtime_resume_and_get(&dpu_kms->pdev->dev);
 	if (rc < 0)
-		goto error;
+		return rc;
 
 	core_rev = readl_relaxed(dpu_kms->mmio + 0x0);
 
@@ -1506,9 +1512,6 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 
 err_pm_put:
 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
-error:
-	_dpu_kms_hw_destroy(dpu_kms);
-
 	return rc;
 }
 
