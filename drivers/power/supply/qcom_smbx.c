@@ -714,7 +714,7 @@ struct smb_chip {
 static void smb5_kick_usb_therm_work(struct smb_chip *chip)
 {
 	if (chip->is_guacamole)
-		mod_delayed_work(system_power_efficient_wq,
+		mod_delayed_work(system_freezable_power_efficient_wq,
 				 &chip->usb_therm_work, 0);
 }
 
@@ -2724,7 +2724,7 @@ static int smb5_write_charge_reg(struct smb_chip *chip, unsigned int addr,
 static void smb5_schedule_charge_guard(struct smb_chip *chip)
 {
 	if (READ_ONCE(chip->batt_info))
-		mod_delayed_work(system_power_efficient_wq,
+		mod_delayed_work(system_freezable_power_efficient_wq,
 				 &chip->charge_guard_work, 0);
 }
 
@@ -3738,9 +3738,9 @@ static void smb5_charge_guard_work(struct work_struct *work)
 recheck:
 	if (chip->pd_icl.state == SMB5_PD_ICL_ACTIVE &&
 	    (chip->pd_icl.pps_active || smb5_pps_ready(chip)))
-		queue_delayed_work(system_power_efficient_wq, &chip->pd_icl.pps_work,
+		queue_delayed_work(system_freezable_power_efficient_wq, &chip->pd_icl.pps_work,
 				   msecs_to_jiffies(1000));
-	queue_delayed_work(system_power_efficient_wq, &chip->charge_guard_work,
+	queue_delayed_work(system_freezable_power_efficient_wq, &chip->charge_guard_work,
 			   msecs_to_jiffies(chip->pd_icl.pps_active ? 2000 :
 					    SMB5_CHARGE_GUARD_INTERVAL_MS));
 }
@@ -4171,6 +4171,9 @@ static void smb5_usb_therm_work(struct work_struct *work)
 		return;
 	}
 
+	/* Keep the sensor buses awake during live power transfers. */
+	if (present || otg_active)
+		pm_wakeup_event(chip->dev, 3 * SMB5_USB_THERM_POLL_MS);
 	input_fault = chip->usb_therm_input_fault;
 	ret = smb5_connector_sample(chip, &temp_mc, &trip);
 	changed = smb5_connector_update(chip, temp_mc, ret, trip);
@@ -4202,7 +4205,7 @@ static void smb5_usb_therm_work(struct work_struct *work)
 		SMB5_USB_THERM_HOT_POLL_MS : SMB5_USB_THERM_POLL_MS;
 	if (chip->usb_therm_hot || chip->usb_therm_fault)
 		delay = SMB5_USB_THERM_POLL_MS;
-	queue_delayed_work(system_power_efficient_wq, &chip->usb_therm_work,
+	queue_delayed_work(system_freezable_power_efficient_wq, &chip->usb_therm_work,
 			   msecs_to_jiffies(delay));
 }
 
@@ -5035,6 +5038,7 @@ static int smb_probe(struct platform_device *pdev)
 				return dev_err_probe(chip->dev, rc,
 						     "Failed to suspend factory USB input\n");
 		}
+		platform_set_drvdata(pdev, chip);
 		rc = smb5_register_usb_supply(chip);
 		if (rc)
 			return rc;
@@ -5213,12 +5217,26 @@ static const struct of_device_id smb_match_id_table[] = {
 };
 MODULE_DEVICE_TABLE(of, smb_match_id_table);
 
+static int smb5_resume(struct device *dev)
+{
+	struct smb_chip *chip = dev_get_drvdata(dev);
+
+	if (chip->match->monitor_input && chip->is_guacamole) {
+		smb5_kick_usb_therm_work(chip);
+		smb5_schedule_charge_guard(chip);
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(smb5_pm_ops, NULL, smb5_resume);
+
 static struct platform_driver qcom_spmi_smb = {
 	.probe = smb_probe,
 	.driver = {
 		.name = "qcom-smbx-charger",
 		.of_match_table = smb_match_id_table,
-		},
+		.pm = pm_sleep_ptr(&smb5_pm_ops),
+	},
 };
 
 module_platform_driver(qcom_spmi_smb);
