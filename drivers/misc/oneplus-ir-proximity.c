@@ -6,11 +6,16 @@
  */
 
 #include <linux/cleanup.h>
+#include <linux/interrupt.h>
 #include <linux/kstrtox.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
+#include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 
@@ -23,6 +28,7 @@ struct oneplus_ir {
 	struct mutex lock; /* Serialize regulator votes. */
 	bool enabled;
 	unsigned int shut_down_state2;
+	u64 last_edge;
 };
 
 static int oneplus_ir_set_power(struct oneplus_ir *ir, bool enable)
@@ -113,6 +119,47 @@ static void oneplus_ir_power_off(void *data)
 		dev_warn(ir->dev, "unable to disable infrared supply: %d\n", ret);
 }
 
+static irqreturn_t oneplus_ir_irq(int irq, void *data)
+{
+	struct oneplus_ir *ir = data;
+	u64 now = ktime_get_boottime_ns();
+
+	/* A lone pulse signals a fall. Infrared events send a burst. */
+	if (ir->last_edge && now - ir->last_edge <= NSEC_PER_MSEC) {
+		WRITE_ONCE(ir->shut_down_state2, 1);
+		pm_wakeup_event(ir->dev, 100);
+	}
+	ir->last_edge = now;
+
+	return IRQ_HANDLED;
+}
+
+static int oneplus_ir_setup_irq(struct platform_device *pdev,
+				struct oneplus_ir *ir)
+{
+	struct device *dev = &pdev->dev;
+	int irq, ret;
+
+	irq = platform_get_irq_optional(pdev, 0);
+	if (irq == -ENXIO)
+		return 0;
+	if (irq < 0)
+		return irq;
+
+	ret = devm_request_irq(dev, irq, oneplus_ir_irq, 0, dev_name(dev), ir);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to request proximity IRQ\n");
+
+	if (!device_property_read_bool(dev, "wakeup-source"))
+		return 0;
+
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
+
+	return devm_pm_set_wake_irq(dev, irq);
+}
+
 static int oneplus_ir_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -146,7 +193,7 @@ static int oneplus_ir_probe(struct platform_device *pdev)
 		return ret;
 
 	platform_set_drvdata(pdev, ir);
-	return 0;
+	return oneplus_ir_setup_irq(pdev, ir);
 }
 
 static void oneplus_ir_shutdown(struct platform_device *pdev)
