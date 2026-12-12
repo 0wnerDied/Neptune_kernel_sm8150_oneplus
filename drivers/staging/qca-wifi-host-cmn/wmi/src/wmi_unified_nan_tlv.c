@@ -295,10 +295,10 @@ static QDF_STATUS send_nan_req_cmd_tlv(wmi_unified_t wmi_handle,
 		       WMITLV_TAG_STRUC_wmi_nan_host_config_param,
 		       WMITLV_GET_STRUCT_TLVLEN(wmi_nan_host_config_param));
 
-	WMI_NAN_SET_RANGING_INITIATOR_ROLE(cfg->flags, !!(nan_msg->rtt_cap &
-					   WMI_FW_NAN_RTT_INITR));
-	WMI_NAN_SET_RANGING_RESPONDER_ROLE(cfg->flags, !!(nan_msg->rtt_cap &
-					   WMI_FW_NAN_RTT_RESPR));
+	WMI_NAN_SET_RANGING_INITIATOR_ROLE(cfg->flags,
+					   (nan_msg->rtt_cap & WMI_FW_NAN_RTT_INITR) != 0);
+	WMI_NAN_SET_RANGING_RESPONDER_ROLE(cfg->flags,
+					   (nan_msg->rtt_cap & WMI_FW_NAN_RTT_RESPR) != 0);
 
 	wmi_mtrace(WMI_NAN_CMDID, NO_SESSION, 0);
 	ret = wmi_unified_cmd_send(wmi_handle, buf, len, WMI_NAN_CMDID);

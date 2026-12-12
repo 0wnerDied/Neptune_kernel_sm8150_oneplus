@@ -7226,7 +7226,7 @@ static QDF_STATUS send_log_supported_evt_cmd_tlv(wmi_unified_t wmi_handle,
 		 * High freq (1) - Disable (0) the event
 		 */
 		WMI_DIAG_ID_ENABLED_DISABLED_SET(cmd_args[i],
-				!(WMI_DIAG_FREQUENCY_GET(evt_args[i])));
+				WMI_DIAG_FREQUENCY_GET(evt_args[i]) == 0);
 		/* Set the event ID */
 		WMI_DIAG_ID_SET(cmd_args[i],
 				WMI_DIAG_ID_GET(evt_args[i]));
