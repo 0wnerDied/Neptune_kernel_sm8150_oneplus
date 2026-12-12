@@ -30,6 +30,12 @@
 #include <linux/sysfs.h>
 #include <linux/types.h>
 
+#include <scsi/scsi_common.h>
+#if IS_REACHABLE(CONFIG_SCSI_UFS_QCOM)
+#include <scsi/scsi_driver.h>
+#include <ufs/ufshcd.h>
+#endif
+
 #include "oneplus-project-info.h"
 
 #define SMEM_PROJECT_INFO		136
@@ -84,6 +90,9 @@ struct project_info_state {
 	struct smem_project_info smem;
 	char project_name[16];
 	char serialno[32];
+	char ufs_model[INQUIRY_MODEL_LEN + 1];
+	char ufs_manufacturer[32];
+	u16 ufs_spec;
 	u32 secboot_status;
 	bool smem_loaded;
 	struct kobject *root_kobj;
@@ -178,6 +187,9 @@ static const char *lookup_board_rev(u32 prj_version, u32 hw_version)
 
 static struct project_info_state pinfo = {
 	.lock = __MUTEX_INITIALIZER(pinfo.lock),
+	.ufs_model = "UFS 3.0",
+	.ufs_manufacturer = "N/A",
+	.ufs_spec = 0x300,
 };
 
 static void __init project_info_init_defaults(struct project_info_state *st)
@@ -470,6 +482,55 @@ static ssize_t comp_rf_version_show(struct kobject *kobj,
 static struct kobj_attribute comp_attr_rf_version =
 	__ATTR(rf_version, 0444, comp_rf_version_show, NULL);
 
+#if IS_REACHABLE(CONFIG_SCSI_UFS_QCOM)
+static int project_info_add_ufs(struct device *dev)
+{
+	struct scsi_device *sdev = to_scsi_device(dev->parent);
+	struct device *host = scsi_get_device(sdev->host);
+	const struct ufs_hba *hba;
+	char vendor[INQUIRY_VENDOR_LEN + 1];
+	u64 capacity;
+
+	if (!host || !of_device_is_compatible(host->of_node, "qcom,sm8150-ufshc") ||
+	    sdev->lun != ufshcd_upiu_wlun_to_scsi_wlun(UFS_UPIU_UFS_DEVICE_WLUN))
+		return 0;
+
+	hba = shost_priv(sdev->host);
+	capacity = DIV_ROUND_CLOSEST_ULL(hba->dev_info.raw_device_capacity,
+					 1000000000 / SZ_512);
+	strscpy(vendor, sdev->vendor);
+	strim(vendor);
+
+	guard(mutex)(&pinfo.lock);
+	strscpy(pinfo.ufs_model, sdev->model);
+	strim(pinfo.ufs_model);
+	pinfo.ufs_spec = hba->dev_info.wspecversion;
+	/* OnePlus omits the capacity from Micron's manufacturer string. */
+	if (capacity && strcmp(vendor, "MICRON"))
+		snprintf(pinfo.ufs_manufacturer, sizeof(pinfo.ufs_manufacturer),
+			 "%s %lluG %s", vendor, capacity, sdev->rev);
+	else
+		snprintf(pinfo.ufs_manufacturer, sizeof(pinfo.ufs_manufacturer),
+			 "%s %s", vendor, sdev->rev);
+	strim(pinfo.ufs_manufacturer);
+	return 0;
+}
+
+static struct class_interface project_info_ufs = {
+	.add_dev = project_info_add_ufs,
+};
+#endif
+
+static ssize_t comp_ufs_show(struct kobject *kobj,
+			     struct kobj_attribute *attr, char *buf)
+{
+	guard(mutex)(&pinfo.lock);
+	return sysfs_emit(buf, "VER:\t%s\nMANU:\t%s\n",
+			  pinfo.ufs_model, pinfo.ufs_manufacturer);
+}
+
+static struct kobj_attribute comp_attr_ufs = __ATTR(ufs, 0444, comp_ufs_show, NULL);
+
 #define PROJECT_INFO_COMP_STATIC(_name, _ver, _manu)			\
 static ssize_t comp_##_name##_show(struct kobject *kobj,		\
 				   struct kobj_attribute *attr,		\
@@ -499,7 +560,6 @@ PROJECT_INFO_COMP_STATIC(gyro, "N/A", "N/A");
 PROJECT_INFO_COMP_STATIC(backlight, "SAMSUNG", "SAMSUNG");
 PROJECT_INFO_COMP_STATIC(fingerprints, "goodix9508", "goodix");
 PROJECT_INFO_COMP_STATIC(touch_key, "SY761", "SY761");
-PROJECT_INFO_COMP_STATIC(ufs, "UFS 3.0", "N/A");
 PROJECT_INFO_COMP_STATIC(nfc, "NQ330", "NXP");
 PROJECT_INFO_COMP_STATIC(fast_charge, "N/A", "ONEPLUS");
 
@@ -555,14 +615,16 @@ static int devinfo_ddr_show(struct seq_file *m, void *v)
 
 static int devinfo_ufs_show(struct seq_file *m, void *v)
 {
-	seq_puts(m, "Device version:\t\tUFS 3.0\n");
-	seq_puts(m, "Device manufacture:\tN/A\n");
+	guard(mutex)(&pinfo.lock);
+	seq_printf(m, "Device version:\t\t%s\n", pinfo.ufs_model);
+	seq_printf(m, "Device manufacture:\t%s\n", pinfo.ufs_manufacturer);
 	return 0;
 }
 
 static int devinfo_ufs_version_show(struct seq_file *m, void *v)
 {
-	seq_puts(m, "3.0\n");
+	guard(mutex)(&pinfo.lock);
+	seq_printf(m, "%x.%x\n", pinfo.ufs_spec >> 8, (pinfo.ufs_spec >> 4) & 0xf);
 	return 0;
 }
 
@@ -699,6 +761,11 @@ static int __init oneplus_project_info_init(void)
 	if (ret)
 		goto err_put_comp;
 
+#if IS_REACHABLE(CONFIG_SCSI_UFS_QCOM)
+	ret = scsi_register_interface(&project_info_ufs);
+	if (ret)
+		pr_warn("failed to monitor UFS devices: %pe\n", ERR_PTR(ret));
+#endif
 	project_info_init_procfs(&pinfo);
 	pr_info("project=%s hw_id=%u platform_id=%u smem=%u\n",
 		pinfo.project_name, pinfo.smem.hw_version,
