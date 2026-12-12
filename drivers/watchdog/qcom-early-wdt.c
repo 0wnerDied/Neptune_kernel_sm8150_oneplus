@@ -59,6 +59,7 @@
 #define PMIC_ARB_OP_EXT_WRITEL		0U
 #define PMIC_ARB_OP_EXT_READL		1U
 #define PMIC_ARB_STATUS_DONE		BIT(0)
+#define PMIC_ARB_STATUS_DENIED		BIT(2)
 #define PMIC_ARB_STATUS_ERR_MASK	GENMASK(3, 1)
 #define PMIC_ARB_TIMEOUT_US		1000U
 
@@ -109,12 +110,35 @@ static int qcom_early_pon_wait_done(void __iomem *chan)
 	while (timeout--) {
 		u32 status = readl_relaxed(chan + PMIC_ARB_STATUS);
 
-		if (status & PMIC_ARB_STATUS_DONE)
+		if (status & PMIC_ARB_STATUS_DONE) {
+			if (status & PMIC_ARB_STATUS_DENIED)
+				return -EPERM;
 			return (status & PMIC_ARB_STATUS_ERR_MASK) ? -EIO : 0;
+		}
 		udelay(1);
 	}
 
 	return -ETIMEDOUT;
+}
+
+/* The spare byte and PS_HOLD control registers are safe to replay. */
+static int qcom_early_pon_transfer(void __iomem *chan, u32 cmd, const u8 *data)
+{
+	int ret, attempt;
+
+	if (!chan)
+		return -ENODEV;
+
+	for (attempt = 0; attempt < 2; attempt++) {
+		if (data)
+			writel_relaxed(*data, chan + PMIC_ARB_WDATA0);
+		writel_relaxed(cmd, chan + PMIC_ARB_CMD);
+		ret = qcom_early_pon_wait_done(chan);
+		if (ret != -EIO && ret != -ETIMEDOUT)
+			break;
+	}
+
+	return ret;
 }
 
 static int qcom_early_pon_read_byte(u8 reg, u8 *val)
@@ -122,11 +146,7 @@ static int qcom_early_pon_read_byte(u8 reg, u8 *val)
 	u32 cmd = (PMIC_ARB_OP_EXT_READL << 27) | ((u32)reg << 4);
 	int ret;
 
-	if (!early_pon_rd_base)
-		return -ENODEV;
-
-	writel_relaxed(cmd, early_pon_rd_base + PMIC_ARB_CMD);
-	ret = qcom_early_pon_wait_done(early_pon_rd_base);
+	ret = qcom_early_pon_transfer(early_pon_rd_base, cmd, NULL);
 	if (ret)
 		return ret;
 
@@ -138,12 +158,7 @@ static int qcom_early_pon_write_byte(u8 reg, u8 val)
 {
 	u32 cmd = (PMIC_ARB_OP_EXT_WRITEL << 27) | ((u32)reg << 4);
 
-	if (!early_pon_wr_base)
-		return -ENODEV;
-
-	writel_relaxed(val, early_pon_wr_base + PMIC_ARB_WDATA0);
-	writel_relaxed(cmd, early_pon_wr_base + PMIC_ARB_CMD);
-	return qcom_early_pon_wait_done(early_pon_wr_base);
+	return qcom_early_pon_transfer(early_pon_wr_base, cmd, &val);
 }
 
 static int qcom_early_pon_update_bits(u8 reg, u8 mask, u8 val)
@@ -412,8 +427,6 @@ void qcom_early_wdt_finish_handoff(void)
 
 		/* The PON driver shares this APID with both key IRQs. */
 		ret = qcom_pon_clear_bootloader_mode();
-		if (ret == -EIO || ret == -ETIMEDOUT)
-			ret = qcom_pon_clear_bootloader_mode();
 		if (ret == -ENODEV)
 			ret = qcom_early_pon_update_bits(PON_SOFT_RB_SPARE,
 							 PON_GEN2_REASON_MASK, 0);

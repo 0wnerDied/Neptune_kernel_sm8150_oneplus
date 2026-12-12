@@ -43,6 +43,7 @@ struct qcom_pon {
 	struct notifier_block reboot_nb;
 	long reason_shift;
 	u32 bootloader_magic;
+	bool system_reset;
 };
 
 /* Serialize access to the system PON and its PS_HOLD sequence. */
@@ -92,25 +93,41 @@ static void qcom_pon_configure_s3_source(struct qcom_pon *pon)
 		dev_warn(pon->dev, "failed to set S3 reset source: %d\n", ret);
 }
 
+static int qcom_pon_update_reset_bits(struct qcom_pon *pon, u8 reg,
+				      unsigned int mask, unsigned int val)
+{
+	unsigned int addr = pon->baseaddr + reg;
+	int ret;
+
+	ret = regmap_update_bits(pon->regmap, addr, mask, val);
+	if (pon->system_reset && (ret == -EIO || ret == -ETIMEDOUT))
+		ret = regmap_update_bits(pon->regmap, addr, mask, val);
+
+	return ret;
+}
+
 static int qcom_pon_set_ps_hold_type(struct qcom_pon *pon, u8 type)
 {
+	unsigned int ctl;
 	int ret, enable_ret;
 
-	ret = regmap_update_bits(pon->regmap,
-				 pon->baseaddr + PON_PS_HOLD_RST_CTL2,
-				 PON_RESET_EN, 0);
+	/* Leave PS_HOLD armed if the early watchdog already selected this mode. */
+	ret = regmap_read(pon->regmap, pon->baseaddr + PON_PS_HOLD_RST_CTL, &ctl);
+	if (!ret && (ctl & PON_POWER_OFF_MASK) == type)
+		goto enable;
+
+	ret = qcom_pon_update_reset_bits(pon, PON_PS_HOLD_RST_CTL2, PON_RESET_EN, 0);
 	if (ret)
 		return ret;
 
 	/* Wait 10 PMIC sleep clock cycles (~305 us) plus 50% margin. */
 	udelay(500);
 
-	ret = regmap_update_bits(pon->regmap,
-				 pon->baseaddr + PON_PS_HOLD_RST_CTL,
-				 PON_POWER_OFF_MASK, type);
-	enable_ret = regmap_update_bits(pon->regmap,
-					pon->baseaddr + PON_PS_HOLD_RST_CTL2,
-					PON_RESET_EN, PON_RESET_EN);
+	ret = qcom_pon_update_reset_bits(pon, PON_PS_HOLD_RST_CTL,
+					 PON_POWER_OFF_MASK, type);
+enable:
+	enable_ret = qcom_pon_update_reset_bits(pon, PON_PS_HOLD_RST_CTL2,
+						PON_RESET_EN, PON_RESET_EN);
 
 	return ret ?: enable_ret;
 }
@@ -122,10 +139,9 @@ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 			(reboot, struct qcom_pon, reboot_mode);
 	int ret;
 
-	ret = regmap_update_bits(pon->regmap,
-				 pon->baseaddr + PON_SOFT_RB_SPARE,
-				 GENMASK(7, pon->reason_shift),
-				 magic << pon->reason_shift);
+	ret = qcom_pon_update_reset_bits(pon, PON_SOFT_RB_SPARE,
+					 GENMASK(7, pon->reason_shift),
+					 magic << pon->reason_shift);
 	if (ret < 0)
 		dev_err(pon->dev, "update reboot mode bits failed\n");
 
@@ -216,6 +232,8 @@ static int qcom_pon_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	pon->dev = &pdev->dev;
+	pon->system_reset = of_device_is_compatible(pdev->dev.of_node, "qcom,pm8998-pon") &&
+			    of_property_read_bool(pdev->dev.of_node, "qcom,system-reset");
 
 	pon->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!pon->regmap) {
@@ -244,8 +262,7 @@ static int qcom_pon_probe(struct platform_device *pdev)
 		}
 	}
 
-	if (of_device_is_compatible(pdev->dev.of_node, "qcom,pm8998-pon") &&
-	    of_property_read_bool(pdev->dev.of_node, "qcom,system-reset")) {
+	if (pon->system_reset) {
 		qcom_pon_configure_s3_source(pon);
 		if (of_property_read_bool(pdev->dev.of_node, "qcom,disable-key-s2-reset"))
 			qcom_pon_disable_key_s2_reset(pon);
