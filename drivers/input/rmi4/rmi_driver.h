@@ -102,6 +102,28 @@ int rmi_initial_reset(struct rmi_device *rmi_dev, void *ctx,
 
 const char *rmi_f01_get_product_ID(struct rmi_function *fn);
 
+#ifdef CONFIG_RMI4_S3706
+void rmi_s3706_init(void);
+void rmi_s3706_exit(void);
+int rmi_s3706_prepare(struct rmi_transport_dev *xport);
+int rmi_s3706_bind(struct rmi_device *rmi_dev, struct input_dev *input);
+void rmi_s3706_set_suspended(struct rmi_device *rmi_dev, bool suspended);
+#else
+static inline void rmi_s3706_init(void) {}
+static inline void rmi_s3706_exit(void) {}
+static inline int rmi_s3706_prepare(struct rmi_transport_dev *xport)
+{
+	return 0;
+}
+
+static inline int rmi_s3706_bind(struct rmi_device *rmi_dev, struct input_dev *input)
+{
+	return 0;
+}
+
+static inline void rmi_s3706_set_suspended(struct rmi_device *rmi_dev, bool suspended) {}
+#endif
+
 #ifdef CONFIG_RMI4_F03
 int rmi_f03_overwrite_button(struct rmi_function *fn, unsigned int button,
 			     int value);

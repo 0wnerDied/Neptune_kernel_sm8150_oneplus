@@ -78,6 +78,10 @@ int rmi_register_transport_device(struct rmi_transport_dev *xport)
 	struct rmi_device *rmi_dev;
 	int error;
 
+	error = rmi_s3706_prepare(xport);
+	if (error)
+		return error;
+
 	rmi_dev = kzalloc_obj(struct rmi_device);
 	if (!rmi_dev)
 		return -ENOMEM;
@@ -466,6 +470,7 @@ static int __init rmi_bus_init(void)
 		goto err_unregister_function_handlers;
 	}
 
+	rmi_s3706_init();
 	return 0;
 
 err_unregister_function_handlers:
@@ -483,6 +488,7 @@ static void __exit rmi_bus_exit(void)
 	 * all we have to do at this point is unregister ourselves.
 	 */
 
+	rmi_s3706_exit();
 	rmi_unregister_physical_driver();
 	rmi_unregister_function_handlers();
 	bus_unregister(&rmi_bus_type);

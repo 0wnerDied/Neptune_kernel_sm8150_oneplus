@@ -999,6 +999,7 @@ int rmi_driver_suspend(struct rmi_device *rmi_dev, bool enable_wake)
 	if (!dev_get_drvdata(&rmi_dev->dev))
 		return 0;
 
+	rmi_s3706_set_suspended(rmi_dev, true);
 	retval = rmi_suspend_functions(rmi_dev);
 	if (retval)
 		dev_warn(&rmi_dev->dev, "Failed to suspend functions: %d\n",
@@ -1020,6 +1021,7 @@ int rmi_driver_resume(struct rmi_device *rmi_dev, bool clear_wake)
 	rmi_enable_irq(rmi_dev, clear_wake);
 
 	retval = rmi_resume_functions(rmi_dev);
+	rmi_s3706_set_suspended(rmi_dev, false);
 	if (retval)
 		dev_warn(&rmi_dev->dev, "Failed to suspend functions: %d\n",
 			retval);
@@ -1271,6 +1273,10 @@ static int rmi_driver_probe(struct device *dev)
 
 	if (data->input) {
 		rmi_driver_set_input_name(rmi_dev, data->input);
+		retval = rmi_s3706_bind(rmi_dev, data->input);
+		if (retval)
+			goto err_destroy_functions;
+
 		if (!rmi_dev->xport->input) {
 			retval = input_register_device(data->input);
 			if (retval) {

@@ -255,6 +255,7 @@ struct rmi_device;
  * @rmi_dev: Pointer to the RMI device
  * @proto_name: name of the transport protocol (SPI, i2c, etc)
  * @ops: pointer to transport operations implementation
+ * @s3706: Optional OnePlus 7 touch controller state
  *
  * The RMI transport device implements the glue between different communication
  * buses such as I2C and SPI.
@@ -268,7 +269,9 @@ struct rmi_transport_dev {
 	const struct rmi_transport_ops *ops;
 
 	struct rmi_device_platform_data pdata;
-
+#ifdef CONFIG_RMI4_S3706
+	struct rmi_s3706 *s3706;
+#endif
 	struct input_dev *input;
 };
 

@@ -20416,13 +20416,18 @@ S:	Maintained
 F:	drivers/mtd/nand/onenand/
 F:	include/linux/mtd/onenand*.h
 
-
 ONEPLUS 7 SERIES DIAGNOSTIC MASKS
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
 F:	drivers/char/qcom_diag_masks.c
 F:	drivers/usb/gadget/function/f_diag.c
 F:	include/linux/usb/usbdiag.h
+
+ONEPLUS 7 TOUCH CONTROLLER
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	drivers/input/rmi4/rmi_s3706.c
+
 
 ONEPLUS GUACAMOLE BOARD SUPPORT
 M:	0wnerDied <l7z@0b1t.tech>

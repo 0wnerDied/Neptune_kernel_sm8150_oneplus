@@ -82,6 +82,16 @@ config RMI4_F12
 	  touchpads. For sensors that support relative pointing, F12 also
 	  provides mouse input.
 
+config RMI4_S3706
+	bool "OnePlus 7 Synaptics S3706B controller support"
+	depends on RMI4_F12 && RMI4_I2C
+	depends on INPUT_GOODIX_GF9508 && DRM_PANEL_SAMSUNG_ONEPLUS_DSC
+	help
+	  Support OnePlus 7 touch controls and read-only verification of
+	  the S3706B controller firmware. The driver reports gesture
+	  and fingerprint events through Android input interfaces.
+	  Firmware checking leaves the controller flash untouched.
+
 config RMI4_F1A
 	bool "RMI4 Function 1A (0D pointing)"
 	help
