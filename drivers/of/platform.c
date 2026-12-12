@@ -19,6 +19,7 @@
 #include <linux/of_device.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/platform_device.h>
 #include <linux/sysfb.h>
 
@@ -77,7 +78,7 @@ EXPORT_SYMBOL(of_device_unregister);
 #ifdef CONFIG_OF_ADDRESS
 static const struct of_device_id of_skipped_node_table[] = {
 	{ .compatible = "operating-points-v2", },
-	{} /* Empty terminated list */
+	{ .compatible = "" },
 };
 
 /*
@@ -480,7 +481,7 @@ int of_platform_default_populate(struct device_node *root,
 #ifdef CONFIG_ARM_AMBA
 		{ .compatible = "arm,amba-bus", },
 #endif /* CONFIG_ARM_AMBA */
-		{} /* Empty terminated list */
+		{ .compatible = "" },
 	};
 
 	return of_platform_populate(root, match_table, lookup, parent);
@@ -490,13 +491,104 @@ EXPORT_SYMBOL_GPL(of_platform_default_populate);
 static const struct of_device_id reserved_mem_matches[] = {
 	{ .compatible = "phram" },
 	{ .compatible = "qcom,rmtfs-mem" },
+	{ .compatible = "qcom,sm8150-memshare" },
 	{ .compatible = "qcom,cmd-db" },
 	{ .compatible = "qcom,smem" },
 	{ .compatible = "ramoops" },
 	{ .compatible = "nvmem-rmem" },
 	{ .compatible = "google,open-dice" },
-	{}
+	{ .compatible = "" },
 };
+
+struct oneplus_sm8150_legacy_device {
+	const char *path;
+	struct of_dev_auxdata match;
+};
+
+static const struct oneplus_sm8150_legacy_device oneplus_sm8150_legacy_devices[] __initconst = {
+	{
+		.path = "/soc/spmi@c440000",
+		.match = OF_DEV_AUXDATA("qcom,spmi-pmic-arb", 0xc440000,
+					"c440000.qcom,spmi", NULL),
+	},
+	{
+		.path = "/soc/qcom,spmi@c440000",
+		.match = OF_DEV_AUXDATA("qcom,spmi-pmic-arb", 0xc440000,
+					"c440000.qcom,spmi", NULL),
+	},
+	{
+		/* The legacy SSC device name used the sensor subsystem base. */
+		.path = "/soc/remoteproc@2400000",
+		.match = OF_DEV_AUXDATA("qcom,sm8150-slpi-pas", 0x2400000,
+					"5c00000.qcom,ssc", NULL),
+	},
+	{
+		.path = "/soc/gpu@2c00000",
+		.match = OF_DEV_AUXDATA("qcom,adreno-640.1", 0x2c00000,
+					"2c00000.qcom,kgsl-3d0", NULL),
+	},
+	{
+		.path = "/soc/remoteproc@8300000",
+		.match = OF_DEV_AUXDATA("qcom,sm8150-cdsp-pas", 0x8300000,
+					"8300000.qcom,turing", NULL),
+	},
+	{
+		.path = "/soc/pmu@90b6400",
+		.match = OF_DEV_AUXDATA("qcom,sm8150-cpu-bwmon", 0x90b6400,
+					"soc:qcom,cpu-cpu-llcc-bw", NULL),
+	},
+	{
+		.path = "/soc/pmu@90cd000",
+		.match = OF_DEV_AUXDATA("qcom,sm8150-llcc-bwmon", 0x90cd000,
+					"soc:qcom,cpu-llcc-ddr-bw", NULL),
+	},
+	{
+		.path = "/soc/pmu@9960300",
+		.match = OF_DEV_AUXDATA("qcom,sm8150-npu-bwmon", 0x9960300,
+					"soc:qcom,npu-npu-ddr-bw", NULL),
+	},
+	{
+		.path = "/soc/ssusb@a6f8800",
+		.match = OF_DEV_AUXDATA("qcom,sm8150-dwc3", 0xa6f8800,
+					"a600000.ssusb", NULL),
+	},
+	{
+		.path = "/soc/remoteproc@17300000",
+		.match = OF_DEV_AUXDATA("qcom,sm8150-adsp-pas", 0x17300000,
+					"17300000.qcom,lpass", NULL),
+	},
+	{
+		.path = "/soc/display-subsystem@ae00000",
+		.match = OF_DEV_AUXDATA("qcom,sm8150-mdss", 0xae00000,
+					"ae00000.qcom,mdss_mdp", NULL),
+	},
+};
+
+static const struct of_dev_auxdata * __init of_oneplus_sm8150_auxdata(void)
+{
+	static struct of_dev_auxdata matches[ARRAY_SIZE(oneplus_sm8150_legacy_devices) + 1]
+		__initdata;
+	unsigned int i, count = 0;
+	struct resource res;
+
+	if (!oneplus_sm8150_machine())
+		return NULL;
+
+	for (i = 0; i < ARRAY_SIZE(oneplus_sm8150_legacy_devices); i++) {
+		const struct of_dev_auxdata *match = &oneplus_sm8150_legacy_devices[i].match;
+		struct device_node *node __free(device_node) =
+			of_find_node_by_path(oneplus_sm8150_legacy_devices[i].path);
+
+		if (!node || !of_device_is_compatible(node, match->compatible) ||
+		    of_address_to_resource(node, 0, &res) ||
+		    res.start != match->phys_addr)
+			continue;
+
+		matches[count++] = *match;
+	}
+
+	return count ? matches : NULL;
+}
 
 static int __init of_platform_default_populate_init(void)
 {
@@ -596,7 +688,8 @@ static int __init of_platform_default_populate_init(void)
 		}
 
 		/* Populate everything else. */
-		of_platform_default_populate(NULL, NULL, NULL);
+		of_platform_default_populate(NULL, of_oneplus_sm8150_auxdata(),
+					     NULL);
 	}
 
 	return 0;

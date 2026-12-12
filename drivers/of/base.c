@@ -170,13 +170,17 @@ int __weak of_node_to_nid(struct device_node *np)
 }
 #endif
 
-#define OF_PHANDLE_CACHE_BITS	7
+#define OF_PHANDLE_CACHE_BITS	(IS_ENABLED(CONFIG_64BIT) ? 10 : 7)
 #define OF_PHANDLE_CACHE_SZ	BIT(OF_PHANDLE_CACHE_BITS)
 
 static struct device_node *phandle_cache[OF_PHANDLE_CACHE_SZ];
 
 static u32 of_phandle_cache_hash(phandle handle)
 {
+	/* Keep dense dtc handles collision-free while they fit in the table. */
+	if (handle < OF_PHANDLE_CACHE_SZ)
+		return handle;
+
 	return hash_32(handle, OF_PHANDLE_CACHE_BITS);
 }
 
