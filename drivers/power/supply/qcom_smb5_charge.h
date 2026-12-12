@@ -7,6 +7,7 @@
 #include <linux/math.h>
 #include <linux/minmax.h>
 #include <linux/types.h>
+#include <linux/usb/pd.h>
 
 #define SMB5_ICL_STEP_UA			50000
 #define SMB5_FCC_STEP_UA			50000
@@ -120,6 +121,34 @@ smb5_interpolate_charge(const struct smb5_charge_curve *curve, int decic, unsign
 	result.fv_uv = rounddown(result.fv_uv, SMB5_FLOAT_VOLTAGE_STEP_UV);
 	result.panel_ua = rounddown(result.panel_ua, SMB5_ICL_STEP_UA);
 	return result;
+}
+
+#define SMB5_PPS_MIN_MV			4800
+#define SMB5_PD_MAX_MV			5000
+#define SMB5_PD_MAX_MA			3000
+
+/* Leave 12% for conversion losses and add the observed cable drop. */
+static inline unsigned int smb5_pps_target_mv(unsigned int vbat_uv, unsigned int fcc_ua,
+					     unsigned int input_ua, unsigned int requested_mv,
+					     unsigned int vbus_uv)
+{
+	unsigned int vbat_mv = vbat_uv / 1000, ma = input_ua / 1000;
+	unsigned int drop = requested_mv - min(requested_mv, vbus_uv / 1000);
+	unsigned int mv;
+
+	if (ma < 2000 || ma > SMB5_PD_MAX_MA || vbat_mv > SMB5_PD_MAX_MV ||
+	    fcc_ua > SMB5_FCC_DEFAULT_MAX_UA || requested_mv < SMB5_PPS_MIN_MV ||
+	    requested_mv > SMB5_PD_MAX_MV)
+		return SMB5_PD_MAX_MV;
+
+	mv = DIV_ROUND_UP(vbat_mv * (fcc_ua / 1000) * 112, ma * 100);
+	mv = max3(mv, vbat_mv + 600, 4500U) + drop;
+	mv = clamp(roundup(mv, RDO_PROG_VOLT_MV_STEP), SMB5_PPS_MIN_MV, SMB5_PD_MAX_MV);
+	if (mv >= requested_mv)
+		return mv;
+	if (requested_mv - mv < 2 * RDO_PROG_VOLT_MV_STEP)
+		return requested_mv;
+	return max(mv, requested_mv - 100);
 }
 
 #define SMB5_USB_CONN_DERATE_START_MC	45000
