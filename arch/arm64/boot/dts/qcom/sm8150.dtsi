@@ -5393,7 +5393,11 @@
 			#interrupt-cells = <1>;
 		};
 
+#ifdef SM8150_ANDROID_SOC_PATH
+		wifi: qcom,icnss@18800000 {
+#else
 		wifi: wifi@18800000 {
+#endif
 			compatible = "qcom,wcn3990-wifi";
 			reg = <0 0x18800000 0 0x800000>;
 			reg-names = "membase";
