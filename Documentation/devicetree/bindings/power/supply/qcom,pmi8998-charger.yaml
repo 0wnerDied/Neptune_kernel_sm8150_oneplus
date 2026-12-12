@@ -57,6 +57,55 @@ properties:
 
   monitored-battery: true
 
+  oneplus,charge-temperature-table:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    description:
+      OnePlus 7 battery and input limits at increasing cell temperatures.
+      Interpolate between adjacent rows. Charging stops below the first
+      temperature or at the last one. Use the lower battery current column
+      from the first threshold in oneplus,charge-voltage-table onwards.
+    minItems: 2
+    maxItems: 16
+    items:
+      items:
+        - description: Battery temperature in millicelsius
+          maximum: 50000
+          multipleOf: 100
+        - description: Battery charge current in microamps
+          minimum: 50000
+          maximum: 3000000
+          multipleOf: 50000
+        - description: Battery current at higher cell voltages in microamps
+          minimum: 50000
+          maximum: 3000000
+          multipleOf: 50000
+        - description: Float voltage in microvolts
+          minimum: 3600000
+          maximum: 4390000
+          multipleOf: 10000
+        - description: USB input current with the display on in microamps
+          minimum: 500000
+          maximum: 3000000
+          multipleOf: 50000
+
+  oneplus,charge-voltage-table:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    description:
+      Increasing cell voltage thresholds and nonincreasing current limits
+      for the three stages after bulk charging. The monitored battery
+      supplies the absolute charge current and voltage limits.
+    minItems: 3
+    maxItems: 3
+    items:
+      items:
+        - description: Battery voltage threshold in microvolts
+          minimum: 3600000
+          maximum: 4390000
+        - description: Battery charge current in microamps
+          minimum: 50000
+          maximum: 3000000
+          multipleOf: 50000
+
   qcom,fuel-gauge:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: External battery fuel gauge providing SMB5 battery telemetry.
@@ -83,6 +132,12 @@ properties:
     description: USB Type-C power supply reporting PD status for SMB5.
 
 dependencies:
+  oneplus,charge-temperature-table:
+    - oneplus,charge-voltage-table
+    - monitored-battery
+    - qcom,fuel-gauge
+  oneplus,charge-voltage-table:
+    - oneplus,charge-temperature-table
   qcom,fg-profile-prefix:
     - qcom,fuel-gauge
 
@@ -107,6 +162,8 @@ allOf:
     then:
       properties:
         qcom,fg-profile-prefix: false
+        oneplus,charge-temperature-table: false
+        oneplus,charge-voltage-table: false
   - if:
       properties:
         compatible:
