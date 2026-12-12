@@ -636,6 +636,7 @@ struct tcpm_port {
 	/* Augmented supply request - PPS; SPR_AVS */
 	struct completion aug_supply_req_complete;
 	bool aug_supply_req_pending;
+	bool sink_wants_pps;
 	int aug_supply_req_status;
 
 	/* Alternate mode data */
@@ -3807,6 +3808,12 @@ static void tcpm_build_sink_contract(const struct tcpm_port *port,
 	contract->standby_ma = min(cur_ma, contract->ma);
 }
 
+static bool tcpm_sink_connected(const struct tcpm_port *port)
+{
+	return port->registered && port->attached && port->pwr_role == TYPEC_SINK &&
+	       port->vbus_charge && port->vbus_present && port->explicit_contract;
+}
+
 static int tcpm_check_pps_request(struct tcpm_port *port)
 {
 	struct tcpm_sink_contract contract = {
@@ -3815,8 +3822,7 @@ static int tcpm_check_pps_request(struct tcpm_port *port)
 		.ma = port->pps_data.req_op_curr,
 	};
 
-	if (!port->registered || !port->attached || !port->explicit_contract ||
-	    !port->vbus_charge || !port->vbus_present || port->pwr_role != TYPEC_SINK)
+	if (!tcpm_sink_connected(port))
 		return -ENOTCONN;
 	if (!port->sink_contract_ops || !port->sink_contract_ops->check ||
 	    !port->sink_contract_ops->prepare)
@@ -3918,6 +3924,9 @@ static bool tcpm_commit_sink_contract(struct tcpm_port *port, bool waited_vbus)
 		else
 			port->pps_data.active = false;
 		port->pps_data.accepted = false;
+		if (port->aug_supply_req_pending &&
+		    port->sink_wants_pps == port->pps_data.active)
+			port->aug_supply_req_status = 0;
 		tcpm_publish_current_limit(port, ma, mv);
 	} else if (!waited_vbus || port->sink_contract_ops) {
 		tcpm_set_current_limit(port, ma, mv);
@@ -3928,6 +3937,12 @@ static bool tcpm_commit_sink_contract(struct tcpm_port *port, bool waited_vbus)
 
 static void tcpm_release_sink_contract(struct tcpm_port *port)
 {
+	if (port->tcpc->internal_psy) {
+		tcpm_aug_supply_req_complete(port, -ENOTCONN);
+		port->pps_data.active = false;
+		port->pps_data.accepted = false;
+	}
+
 	if (port->sink_contract_ops)
 		port->sink_contract_ops->release(port->sink_contract_data);
 }
@@ -4008,6 +4023,12 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 	case PD_CTRL_NOT_SUPP:
 		switch (port->state) {
 		case SNK_NEGOTIATE_CAPABILITIES:
+			if (port->tcpc->internal_psy && port->pps_data.active) {
+				tcpm_aug_supply_req_complete(port, type == PD_CTRL_WAIT ?
+							     -EAGAIN : -EOPNOTSUPP);
+				tcpm_set_state(port, hard_reset_state(port), 0);
+				break;
+			}
 			/* USB PD specification, Figure 8-43 */
 			if (port->explicit_contract)
 				next_state = SNK_READY;
@@ -5455,6 +5476,10 @@ static void tcpm_partner_source_caps_reset(struct tcpm_port *port)
 static void tcpm_reset_port(struct tcpm_port *port)
 {
 	tcpm_release_sink_contract(port);
+	if (port->tcpc->internal_psy) {
+		port->upcoming_state = INVALID_STATE;
+		port->next_ams = NONE_AMS;
+	}
 	tcpm_enable_auto_vbus_discharge(port, false);
 	port->in_ams = false;
 	port->ams = NONE_AMS;
@@ -6388,6 +6413,8 @@ static void run_state_machine(struct tcpm_port *port)
 		tcpm_ams_start(port, HARD_RESET);
 		break;
 	case HARD_RESET_START:
+		if (port->tcpc->internal_psy)
+			tcpm_aug_supply_req_complete(port, -EPROTO);
 		port->sink_cap_done = false;
 		if (port->tcpc->enable_frs)
 			port->tcpc->enable_frs(port->tcpc, false);
@@ -7935,6 +7962,39 @@ static int tcpm_try_role(struct typec_port *p, int role)
 	return ret;
 }
 
+static int tcpm_start_sink_request(struct tcpm_port *port, bool pps, u32 mv, u32 ma)
+{
+	int ret;
+
+	lockdep_assert_held(&port->lock);
+
+	if (!tcpm_sink_connected(port))
+		return -ENOTCONN;
+
+	/* Do not replace a queued AMS or preempt a VDM in flight. */
+	if (port->state != SNK_READY || port->vdm_sm_running ||
+	    port->ams != NONE_AMS || port->next_ams != NONE_AMS ||
+	    port->upcoming_state != INVALID_STATE || port->queued_message != PD_MSG_NONE ||
+	    port->aug_supply_req_pending)
+		return -EAGAIN;
+
+	if (pps && (!port->pps_data.supported || !port->sink_contract_ops ||
+		    !port->sink_contract_ops->check || !port->sink_contract_ops->prepare))
+		return -EOPNOTSUPP;
+
+	port->upcoming_state = pps ? SNK_NEGOTIATE_PPS_CAPABILITIES :
+				     SNK_NEGOTIATE_CAPABILITIES;
+	ret = tcpm_ams_start(port, POWER_NEGOTIATION);
+	if (ret)
+		return ret;
+
+	if (pps) {
+		port->pps_data.req_out_volt = mv;
+		port->pps_data.req_op_curr = ma;
+	}
+	return 0;
+}
+
 static bool tcpm_snk_ready_for_aug_req(const struct tcpm_port *port)
 {
 	return port->state == SNK_READY && !port->vdm_sm_running &&
@@ -9335,6 +9395,75 @@ static int tcpm_psy_set_online(struct tcpm_port *port,
 	return ret;
 }
 
+static int tcpm_internal_psy_set_prop(struct tcpm_port *port,
+				      enum power_supply_property psp, int value)
+{
+	bool pps = true;
+	u32 mv, ma;
+	int ret;
+
+	guard(mutex)(&port->swap_lock);
+	scoped_guard(mutex, &port->lock) {
+		if (!tcpm_sink_connected(port))
+			return -ENOTCONN;
+
+		mv = port->supply_voltage;
+		ma = port->current_limit;
+		switch (psp) {
+		case POWER_SUPPLY_PROP_ONLINE:
+			if (value != TCPM_PSY_FIXED_ONLINE && value != TCPM_PSY_PPS_ONLINE)
+				return -EINVAL;
+			pps = value == TCPM_PSY_PPS_ONLINE;
+			if (port->state == SNK_READY && pps == port->pps_data.active)
+				return 0;
+			break;
+		case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+			if (!port->pps_data.active)
+				return -EOPNOTSUPP;
+			if (value <= 0 || value > VSAFE5V * 1000)
+				return -ERANGE;
+			mv = rounddown(value / 1000, RDO_PROG_VOLT_MV_STEP);
+			break;
+		case POWER_SUPPLY_PROP_CURRENT_NOW:
+			if (!port->pps_data.active)
+				return -EOPNOTSUPP;
+			if (value < PPS_MIN_CURRENT_MA * 1000 ||
+			    value > TYPEC_MAX_CURRENT_MA * 1000)
+				return -ERANGE;
+			ma = rounddown(value / 1000, RDO_PROG_CURR_MA_STEP);
+			break;
+		default:
+			return -EINVAL;
+		}
+
+		if (pps && port->pps_data.active && mv * ma / 1000 < port->operating_snk_mw)
+			return -ERANGE;
+
+		ret = tcpm_start_sink_request(port, pps, mv, ma);
+		if (ret)
+			return ret;
+
+		reinit_completion(&port->aug_supply_req_complete);
+		port->sink_wants_pps = pps;
+		/* Only PS_RDY for the requested mode changes this to success. */
+		port->aug_supply_req_status = -EAGAIN;
+		port->aug_supply_req_pending = true;
+	}
+
+	wait_for_completion_timeout(&port->aug_supply_req_complete,
+				    msecs_to_jiffies(PD_AUG_PSY_CTRL_TIMEOUT));
+
+	guard(mutex)(&port->lock);
+	if (port->aug_supply_req_pending) {
+		port->aug_supply_req_pending = false;
+		if (port->registered && port->attached)
+			tcpm_set_state(port, hard_reset_state(port), 0);
+		return -ETIMEDOUT;
+	}
+
+	return port->aug_supply_req_status;
+}
+
 static int tcpm_psy_set_prop(struct power_supply *psy,
 			     enum power_supply_property psp,
 			     const union power_supply_propval *val)
@@ -9348,6 +9477,9 @@ static int tcpm_psy_set_prop(struct power_supply *psy,
 	 */
 	if (!port->pd_supported)
 		return -EOPNOTSUPP;
+
+	if (port->tcpc->internal_psy)
+		return tcpm_internal_psy_set_prop(port, psp, val->intval);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
@@ -9425,6 +9557,11 @@ static void tcpm_unregister_sink_contract(void *data)
 	struct tcpm_port *port = data;
 
 	guard(mutex)(&port->lock);
+	if (port->tcpc->internal_psy && port->registered && port->attached &&
+	    (port->pps_data.active || port->pps_data.accepted ||
+	     port->state == SNK_NEGOTIATE_PPS_CAPABILITIES))
+		tcpm_set_state(port, hard_reset_state(port), 0);
+
 	tcpm_release_sink_contract(port);
 	port->sink_contract_ops = NULL;
 	port->sink_contract_data = NULL;
@@ -9691,7 +9828,13 @@ void tcpm_unregister_port(struct tcpm_port *port)
 	int i;
 
 	tcpm_android_role_unregister(port);
-	port->registered = false;
+	if (port->tcpc->internal_psy) {
+		guard(mutex)(&port->lock);
+		port->registered = false;
+		tcpm_aug_supply_req_complete(port, -ENOTCONN);
+	} else {
+		port->registered = false;
+	}
 	kthread_destroy_worker(port->wq);
 	port->wq = NULL;
 
