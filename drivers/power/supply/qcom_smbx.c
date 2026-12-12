@@ -404,7 +404,9 @@
 #define SMB5_RP3P0_ICL_UA				3000000
 #define SMB5_DASH_ICL_UA				1800000
 #define SMB5_USBIN_MIN_UV				4300000
-#define SMB5_USBIN_MAX_UV				5800000
+#define SMB5_USBIN_MAX_UV				5700000
+#define SMB5_USBIN_RECOVER_MIN_UV			4400000
+#define SMB5_USBIN_RECOVER_UV				5500000
 #define SMB5_DASH_RESTORE_DELAY_MS			100
 #define SMB5_DASH_RESTORE_RETRIES			4
 #define SMB5_USB_DEFAULT_VOLTAGE_UV			5000000
@@ -623,6 +625,7 @@ enum smb5_charge_guard_state {
  * @otg_switch:		Userspace USB OTG switch flag
  * @usb_conn_sampled:	Connector thermal policy has a valid sample
  * @usb_therm_hot:	Active USB connector overtemp cutoff state
+ * @vbus_ov:		USB overvoltage lockout until VBUS is back in range
  * @usb_therm_fault:	Connector temperature unavailable
  * @usb_therm_input_fault: Connector current limits could not be enforced
  * @usb_source_pending: USB source restriction needs to be retried
@@ -683,6 +686,7 @@ struct smb_chip {
 	bool otg_switch;
 	bool usb_conn_sampled;
 	bool usb_therm_hot;
+	bool vbus_ov;
 	bool usb_therm_fault;
 	bool usb_therm_input_fault;
 	bool usb_source_pending;
@@ -698,6 +702,7 @@ static void smb5_kick_usb_therm_work(struct smb_chip *chip)
 
 static void smb5_dash_input_changed(struct smb_chip *chip, bool cable_edge);
 static int smb5_get_battery_health(struct smb_chip *chip, int *val);
+static void smb5_schedule_charge_guard(struct smb_chip *chip);
 static void smb5_pd_input_changed(struct smb_chip *chip);
 static int smb5_update_charge_limits_locked(struct smb_chip *chip);
 static bool smb5_input_suspended_locked(struct smb_chip *chip);
@@ -1705,7 +1710,8 @@ static unsigned int smb5_limit_input_ua(struct smb_chip *chip, unsigned int ua)
 	if (!chip->is_guacamole)
 		return ua;
 
-	if (chip->usb_therm_fault || !chip->usb_conn_sampled || !chip->therm.sampled)
+	if (chip->usb_therm_fault || !chip->usb_conn_sampled || !chip->therm.sampled ||
+	    chip->therm.inhibit || chip->vbus_ov)
 		ua = min_t(unsigned int, ua, SDP_CURRENT_UA);
 	return min3(ua, smb5_panel_icl_ua(chip), chip->usb_conn_limit_ua);
 }
@@ -1744,7 +1750,8 @@ static unsigned int smb5_effective_fcc_ua_locked(const struct smb_chip *chip,
 	lockdep_assert_held(&chip->dash_icl.lock);
 	fcc_ua = min(fcc_ua, chip->therm.fcc_ua);
 	fcc_ua = min(fcc_ua, chip->usb_conn_limit_ua);
-	if (chip->usb_therm_fault)
+	if (chip->usb_therm_fault || !chip->usb_conn_sampled ||
+	    !chip->therm.sampled || chip->therm.inhibit)
 		fcc_ua = min(fcc_ua, (unsigned int)SDP_CURRENT_UA);
 	if (chip->is_guacamole &&
 	    (READ_ONCE(smb5_call_on) || READ_ONCE(smb5_video_call_on)))
@@ -1863,7 +1870,8 @@ static void smb5_update_therm_state_locked(struct smb_chip *chip,
 static bool smb5_charge_allowed_locked(struct smb_chip *chip)
 {
 	return chip->charging_enabled && chip->mmi_charging_enable &&
-	       !chip->op_disable_charge && !chip->usb_therm_hot &&
+	       !chip->op_disable_charge && !chip->usb_therm_hot && !chip->vbus_ov &&
+	       (!chip->batt_info || (chip->therm.sampled && !chip->therm.inhibit)) &&
 	       chip->charge_guard_state == SMB5_CHARGE_GUARD_IDLE;
 }
 
@@ -1884,7 +1892,7 @@ static bool smb5_factory_input_suspended(struct smb_chip *chip)
 
 static bool smb5_input_suspended_locked(struct smb_chip *chip)
 {
-	return chip->user_input_suspend || chip->usb_therm_hot ||
+	return chip->user_input_suspend || chip->usb_therm_hot || chip->vbus_ov ||
 	       chip->usb_therm_input_fault || smb5_factory_input_suspended(chip);
 }
 
@@ -1934,6 +1942,60 @@ static int smb5_sync_charge_enable_locked(struct smb_chip *chip)
 	return smb5_write_charge_reg(chip, CHARGING_ENABLE_CMD,
 				     CHARGING_ENABLE_CMD_BIT,
 				     enable ? CHARGING_ENABLE_CMD_BIT : 0);
+}
+
+/* Revalidate the port after ADC conversion, before increasing the load. */
+static int smb5_check_sink_voltage(struct smb_chip *chip, int *measured_uv)
+{
+	unsigned int status, otg;
+	int mid_uv, usb_uv, ret;
+
+	lockdep_assert_held(&chip->dash_icl.lock);
+	ret = smb5_get_usb_voltage(chip, &mid_uv);
+	if (ret && (ret != -ENODATA || !chip->mid_v_chan))
+		return ret;
+
+	/* The MID node can be isolated while USB input is suspended. */
+	if (chip->mid_v_chan) {
+		bool no_mid = ret == -ENODATA;
+
+		ret = iio_read_channel_processed(chip->usb_in_v_chan, &usb_uv);
+		if (ret < 0)
+			return ret;
+		if (no_mid)
+			mid_uv = usb_uv;
+	} else {
+		usb_uv = mid_uv;
+	}
+
+	ret = regmap_read(chip->regmap, chip->base + SMB5_DCDC_CMD_OTG, &otg);
+	if (ret || (otg & SMB5_OTG_EN_BIT))
+		return ret ?: -EBUSY;
+	ret = regmap_read(chip->regmap, chip->base + INT_RT_STS, &status);
+	if (ret || !(status & USBIN_PLUGIN_RT_STS_BIT))
+		return ret ?: -ENOLINK;
+
+	if ((status & USBIN_OV_RT_STS_BIT) || max(usb_uv, mid_uv) > SMB5_USBIN_MAX_UV) {
+		chip->vbus_ov = true;
+		ret = smb5_sync_input_suspend_locked(chip);
+		return ret ?: -ERANGE;
+	}
+	if (chip->vbus_ov) {
+		if ((status & USBIN_UV_RT_STS_BIT) ||
+		    min(usb_uv, mid_uv) < SMB5_USBIN_RECOVER_MIN_UV ||
+		    max(usb_uv, mid_uv) > SMB5_USBIN_RECOVER_UV)
+			return -ERANGE;
+		chip->vbus_ov = false;
+		ret = smb5_sync_input_suspend_locked(chip);
+		if (ret) {
+			chip->vbus_ov = true;
+			return ret;
+		}
+	}
+	if ((status & USBIN_UV_RT_STS_BIT) || min(usb_uv, mid_uv) <= SMB5_USBIN_MIN_UV)
+		return -ERANGE;
+	*measured_uv = min(usb_uv, mid_uv);
+	return 0;
 }
 
 static int smb5_pd_apply_hc_mode_locked(struct smb_chip *chip)
@@ -2243,9 +2305,9 @@ static int smb5_apply_pd_contract(void *data,
 			return ret;
 	}
 
-	ret = smb5_get_usb_voltage(chip, &uv);
-	if (ret || uv <= SMB5_USBIN_MIN_UV || uv > SMB5_USBIN_MAX_UV)
-		return ret ?: -ERANGE;
+	ret = smb5_check_sink_voltage(chip, &uv);
+	if (ret)
+		goto restore;
 
 	raw = contract->ma / (SMB5_ICL_STEP_UA / 1000U);
 	ret = smb5_pd_write_icl(chip, raw);
@@ -2285,7 +2347,11 @@ static void smb5_release_pd_contract(void *data)
 	guard(mutex)(&chip->dash_icl.lock);
 	ret = smb5_pd_restore_icl(chip);
 	if (!ret)
-		smb5_update_charge_limits_locked(chip);
+		ret = smb5_update_charge_limits_locked(chip);
+	if (ret) {
+		dev_warn_ratelimited(chip->dev, "PD release failed: %d\n", ret);
+		smb5_schedule_charge_guard(chip);
+	}
 	power_supply_changed(chip->chg_psy);
 	if (chip->batt_psy)
 		power_supply_changed(chip->batt_psy);
@@ -2376,11 +2442,9 @@ static int smb5_dash_input_ready(struct smb_chip *chip)
 	if (!present || !online)
 		return -ENOLINK;
 
-	ret = smb5_get_usb_voltage(chip, &voltage);
+	ret = smb5_check_sink_voltage(chip, &voltage);
 	if (ret)
 		return ret;
-	if (voltage <= SMB5_USBIN_MIN_UV || voltage > SMB5_USBIN_MAX_UV)
-		return -ERANGE;
 
 	ret = smb_read_apsd_result(chip, &apsd);
 	if (ret)
@@ -3284,13 +3348,7 @@ static int smb5_check_charge_sample(struct smb_chip *chip,
 	    health == POWER_SUPPLY_HEALTH_OVERVOLTAGE)
 		return -ERANGE;
 
-	ret = smb5_get_usb_voltage(chip, &uv);
-	/* The MID measurement can disappear while charge is inhibited. */
-	if (ret == -ENODATA)
-		ret = iio_read_channel_processed(chip->usb_in_v_chan, &uv);
-	if (ret)
-		return ret;
-	return uv <= SMB5_USBIN_MIN_UV || uv > SMB5_USBIN_MAX_UV ? -ERANGE : 0;
+	return smb5_check_sink_voltage(chip, &uv);
 }
 
 static int smb5_update_charge_guard(struct smb_chip *chip, bool allow)
@@ -3330,7 +3388,7 @@ static int smb5_update_charge_guard(struct smb_chip *chip, bool allow)
 	if (chip->charge_guard_state == SMB5_CHARGE_GUARD_IDLE) {
 		ret = regmap_read(chip->regmap, chip->base + CHARGING_ENABLE_CMD, &raw);
 		if (ret)
-			return ret;
+			raw = 0;
 		chip->charge_guard_state = raw & CHARGING_ENABLE_CMD_BIT ?
 			SMB5_CHARGE_GUARD_RESTORE : SMB5_CHARGE_GUARD_BLOCKED;
 	}
@@ -3342,6 +3400,27 @@ static int smb5_update_charge_guard(struct smb_chip *chip, bool allow)
 	return regmap_read_poll_timeout(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_1,
 				       raw, (raw & BATTERY_CHARGER_STATUS_MASK) ==
 				       SMB5_DISABLE_CHARGE, 1000, 25000);
+}
+
+/* Do not leave a stale high-current vote behind an inhibited charger. */
+static void smb5_guard_low_current(struct smb_chip *chip)
+{
+	unsigned int raw;
+	int ret, err;
+
+	lockdep_assert_held(&chip->dash_icl.lock);
+	ret = smb5_read_icl_config(chip, &raw);
+	if (!ret)
+		ret = smb5_pd_write_icl(chip, min_t(unsigned int, raw,
+						    SDP_CURRENT_UA / SMB5_ICL_STEP_UA));
+	err = smb5_write_fcc_locked(chip, min_t(unsigned int, chip->therm.fcc_ua,
+						SDP_CURRENT_UA));
+	if (!ret && !err)
+		return;
+
+	chip->usb_therm_input_fault = true;
+	smb5_sync_input_suspend_locked(chip);
+	smb5_kick_usb_therm_work(chip);
 }
 
 static void smb5_charge_guard_work(struct work_struct *work)
@@ -3359,22 +3438,31 @@ static void smb5_charge_guard_work(struct work_struct *work)
 		chip->therm.sampled = false;
 		chip->therm.stage = 0;
 		chip->therm.fcc_ua = SDP_CURRENT_UA;
+		if (chip->vbus_ov) {
+			chip->vbus_ov = false;
+			if (smb5_sync_input_suspend_locked(chip)) {
+				chip->vbus_ov = true;
+				goto recheck;
+			}
+		}
 		return;
 	}
 	if (chip->dash_icl.owner || chip->dash_icl.charge_steps)
 		goto recheck;
 	if (!ret) {
 		ret = bq27541_read_charge_sample(chip->fuel_gauge, &sample);
-		if (ret == -EBUSY)
-			goto recheck;
 		if (!ret) {
-			sampled = true;
 			smb5_update_therm_state_locked(chip, &sample);
 			ret = smb5_check_charge_sample(chip, &sample);
+			sampled = true;
 		}
 	}
 
-	allow = !ret && (!sampled || !chip->therm.inhibit);
+	if (!sampled) {
+		chip->therm.sampled = false;
+		chip->therm.fcc_ua = SDP_CURRENT_UA;
+	}
+	allow = !ret && sampled && !chip->therm.inhibit;
 	old_state = chip->charge_guard_state;
 	if (allow) {
 		if (old_state != SMB5_CHARGE_GUARD_IDLE &&
@@ -3391,7 +3479,14 @@ static void smb5_charge_guard_work(struct work_struct *work)
 	}
 
 	ret = smb5_update_charge_guard(chip, allow);
+	if (!allow || ret) {
+		chip->therm.inhibit = true;
+		smb5_guard_low_current(chip);
+	}
 	if (ret) {
+		chip->usb_therm_input_fault = true;
+		smb5_sync_input_suspend_locked(chip);
+		smb5_kick_usb_therm_work(chip);
 		dev_err_ratelimited(chip->dev, "Failed to apply charge protection: %pe\n",
 				    ERR_PTR(ret));
 	} else if (old_state != chip->charge_guard_state) {
