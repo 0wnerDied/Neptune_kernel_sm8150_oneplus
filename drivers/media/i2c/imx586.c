@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Sony IMX586 sensor driver for the OnePlus 7 Pro module.
+ * Sony IMX586 sensor driver for the OnePlus 7 and 7 Pro modules.
  * Sensor register definitions follow the Rockchip IMX586 driver and
  * the IMX586 driver by Robin Snyders for the OnePlus 7T Pro.
  *
@@ -271,6 +271,7 @@ struct imx586 {
 	struct regulator *vdig;
 	struct regulator *vif;
 	struct gpio_desc *reset;
+	struct gpio_desc *vdig_enable;
 	struct gpio_desc *vana_enable;
 	struct gpio_desc *vana2_enable;
 	struct gpio_desc *power_enable;
@@ -906,6 +907,7 @@ static int imx586_init_ctrls(struct imx586 *sensor)
 static int imx586_power_on(struct device *dev)
 {
 	struct imx586 *sensor = to_imx586(dev_get_drvdata(dev));
+	int vdig_uv = sensor->vdig_enable ? GUACAMOLEB_VDIG_INPUT_UV : IMX586_VDIG_UV;
 	int ret;
 
 	/* Establish the shared analogue supply before the module-local steps. */
@@ -923,7 +925,7 @@ static int imx586_power_on(struct device *dev)
 	ret = gpiod_set_value_cansleep(sensor->vana2_enable, 1);
 	if (ret)
 		goto close_vana2_gate;
-	ret = regulator_set_voltage(sensor->vdig, IMX586_VDIG_UV, IMX586_VDIG_UV);
+	ret = regulator_set_voltage(sensor->vdig, vdig_uv, vdig_uv);
 	if (ret)
 		goto close_vana2_gate;
 	ret = regulator_set_load(sensor->vdig, IMX586_VDIG_LOAD_UA);
@@ -932,6 +934,9 @@ static int imx586_power_on(struct device *dev)
 	ret = regulator_enable(sensor->vdig);
 	if (ret)
 		goto release_vdig_load;
+	ret = gpiod_set_value_cansleep(sensor->vdig_enable, 1);
+	if (ret)
+		goto close_vdig_gate;
 	fsleep(IMX586_SETTLE_US);
 
 	ret = gpiod_set_value_cansleep(sensor->power_enable, 1);
@@ -959,6 +964,8 @@ disable_vif:
 	regulator_disable(sensor->vif);
 close_power_gate:
 	gpiod_set_value_cansleep(sensor->power_enable, 0);
+close_vdig_gate:
+	gpiod_set_value_cansleep(sensor->vdig_enable, 0);
 	regulator_disable(sensor->vdig);
 release_vdig_load:
 	regulator_set_load(sensor->vdig, 0);
@@ -983,6 +990,7 @@ static int imx586_power_off(struct device *dev)
 	clk_disable_unprepare(sensor->xclk);
 	fsleep(IMX586_SETTLE_US);
 	regulator_disable(sensor->vif);
+	gpiod_set_value_cansleep(sensor->vdig_enable, 0);
 	regulator_disable(sensor->vdig);
 	regulator_set_load(sensor->vdig, 0);
 	regulator_set_voltage(sensor->vdig, 0, INT_MAX);
@@ -1390,6 +1398,11 @@ static int imx586_get_resources(struct imx586 *sensor)
 	sensor->vana2_enable = devm_gpiod_get(dev, "vana2-enable", GPIOD_OUT_LOW);
 	if (IS_ERR(sensor->vana2_enable))
 		return PTR_ERR(sensor->vana2_enable);
+	if (of_device_is_compatible(dev_of_node(dev), IMX586_GUACAMOLEB_COMPATIBLE)) {
+		sensor->vdig_enable = devm_gpiod_get(dev, "vdig-enable", GPIOD_OUT_LOW);
+		if (IS_ERR(sensor->vdig_enable))
+			return PTR_ERR(sensor->vdig_enable);
+	}
 	sensor->power_enable = devm_gpiod_get(dev, "power-enable", GPIOD_OUT_LOW);
 	if (IS_ERR(sensor->power_enable))
 		return PTR_ERR(sensor->power_enable);
@@ -1490,6 +1503,7 @@ static const struct dev_pm_ops imx586_pm_ops = {
 
 static const struct of_device_id imx586_of_match[] = {
 	{ .compatible = "oneplus,guacamole-imx586" },
+	{ .compatible = IMX586_GUACAMOLEB_COMPATIBLE },
 	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, imx586_of_match);

@@ -159,6 +159,7 @@ struct imx471 {
 
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *vana_enable_gpio;
+	struct gpio_desc *vdig_enable_gpio;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(imx471_supply_name)];
 	unsigned int num_supplies;
 	struct clk *img_clk;
@@ -758,6 +759,11 @@ static void imx471_guacamole_disable_supplies(struct imx471 *sensor,
 
 		enabled--;
 		supply = sensor->supplies[enabled].consumer;
+		if (enabled == IMX471_SUPPLY_VDIG) {
+			ret = gpiod_set_value_cansleep(sensor->vdig_enable_gpio, 0);
+			if (ret)
+				dev_err(sensor->dev, "failed to close digital gate: %d\n", ret);
+		}
 		ret = regulator_disable(supply);
 		if (ret)
 			dev_err(sensor->dev, "failed to disable %s: %d\n",
@@ -801,6 +807,8 @@ static void imx471_guacamole_power_off(struct imx471 *sensor)
 static int imx471_guacamole_power_on(struct imx471 *sensor)
 {
 	struct regulator *vana = sensor->supplies[IMX471_SUPPLY_VANA].consumer;
+	int vdig_uv = sensor->vdig_enable_gpio ? GUACAMOLEB_VDIG_INPUT_UV :
+						IMX471_GUACAMOLE_VDIG_UV;
 	unsigned int enabled;
 	int ret;
 
@@ -814,8 +822,7 @@ static int imx471_guacamole_power_on(struct imx471 *sensor)
 		struct regulator *supply = sensor->supplies[enabled].consumer;
 
 		if (enabled == IMX471_SUPPLY_VDIG) {
-			ret = regulator_set_voltage(supply, IMX471_GUACAMOLE_VDIG_UV,
-						    IMX471_GUACAMOLE_VDIG_UV);
+			ret = regulator_set_voltage(supply, vdig_uv, vdig_uv);
 			if (ret)
 				goto disable_supplies;
 			ret = regulator_set_load(supply, IMX471_GUACAMOLE_VDIG_LOAD_UA);
@@ -832,12 +839,13 @@ static int imx471_guacamole_power_on(struct imx471 *sensor)
 			}
 			goto disable_supplies;
 		}
-		if (enabled == IMX471_SUPPLY_VANA) {
+		if (enabled == IMX471_SUPPLY_VANA)
 			ret = gpiod_set_value_cansleep(sensor->vana_enable_gpio, 1);
-			if (ret) {
-				enabled++;
-				goto disable_supplies;
-			}
+		else if (enabled == IMX471_SUPPLY_VDIG)
+			ret = gpiod_set_value_cansleep(sensor->vdig_enable_gpio, 1);
+		if (ret) {
+			enabled++;
+			goto disable_supplies;
 		}
 		fsleep(USEC_PER_MSEC);
 	}
@@ -1345,6 +1353,11 @@ static int imx471_probe(struct i2c_client *client)
 			return dev_err_probe(sensor->dev,
 					     PTR_ERR(sensor->vana_enable_gpio),
 					     "failed to get analogue enable GPIO\n");
+		sensor->vdig_enable_gpio = devm_gpiod_get_optional(sensor->dev, "vdig-enable",
+								   GPIOD_OUT_LOW);
+		if (IS_ERR(sensor->vdig_enable_gpio))
+			return dev_err_probe(sensor->dev, PTR_ERR(sensor->vdig_enable_gpio),
+					     "failed to get digital enable GPIO\n");
 	}
 
 	sensor->img_clk = devm_v4l2_sensor_clk_get(sensor->dev, NULL);

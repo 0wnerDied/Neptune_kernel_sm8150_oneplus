@@ -16,6 +16,9 @@
 #include <media/v4l2-cci.h>
 #include <media/v4l2-subdev.h>
 
+/* PM8150L S8 supplies the external digital gates on project 18857. */
+#define GUACAMOLEB_VDIG_INPUT_UV 1352000
+
 enum camx_sensor_config {
 	CAMX_SENSOR_CONFIG_INIT,
 	CAMX_SENSOR_CONFIG_MODE,
