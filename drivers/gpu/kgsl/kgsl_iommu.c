@@ -3168,7 +3168,7 @@ int kgsl_iommu_bind(struct kgsl_device *device, struct platform_device *pdev)
 	 * IOMMU device is already bound to power domain by core framework
 	 * as there is only single power domain
 	 */
-	if (of_property_read_bool(pdev->dev.of_node, "power-domains")) {
+	if (of_property_present(pdev->dev.of_node, "power-domains")) {
 		pm_runtime_enable(&pdev->dev);
 	} else {
 		struct regulator *cx_regulator = devm_regulator_get(&pdev->dev, "vddcx");
