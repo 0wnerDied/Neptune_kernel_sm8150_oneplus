@@ -717,27 +717,24 @@ static int gpi_send_cmd(struct gpii *gpii, struct gchan *gchan,
 static inline void gpi_write_ch_db(struct gchan *gchan,
 				   struct gpi_ring *ring, void *wp)
 {
-	struct gpii *gpii = gchan->gpii;
-	phys_addr_t p_wp;
-
-	p_wp = to_physical(ring, wp);
-	gpi_write_reg(gpii, gchan->ch_cntxt_db_reg, p_wp);
+	/* Publish every TRE before the device sees the new producer index. */
+	writel(lower_32_bits(to_physical(ring, wp)), gchan->ch_cntxt_db_reg);
 }
 
 /* program event ring DB register */
 static inline void gpi_write_ev_db(struct gpii *gpii,
 				   struct gpi_ring *ring, void *wp)
 {
-	phys_addr_t p_wp;
-
-	p_wp = ring->phys_addr + (wp - ring->base);
-	gpi_write_reg(gpii, gpii->ev_cntxt_db_reg, p_wp);
+	writel(lower_32_bits(to_physical(ring, wp)), gpii->ev_cntxt_db_reg);
 }
 
 /* process transfer completion interrupt */
 static void gpi_process_ieob(struct gpii *gpii)
 {
 	gpi_write_reg(gpii, gpii->ieob_clr_reg, BIT(0));
+
+	if (gpii->pm_state != ACTIVE_STATE)
+		return;
 
 	gpi_config_interrupts(gpii, MASK_IEOB_SETTINGS, 0);
 	tasklet_hi_schedule(&gpii->ev_task);
@@ -1071,20 +1068,36 @@ gpi_free_desc:
 	gpi_desc = NULL;
 }
 
+/* Hardware reports only the low word of the next event address. */
+static void *gpi_event_rp(struct gpii *gpii)
+{
+	struct gpi_ring *ring = &gpii->ev_ring;
+	u32 rp = readl(gpii->ev_ring_rp_lsb_reg);
+	u32 offset = rp - lower_32_bits(ring->phys_addr);
+
+	if (unlikely(offset >= ring->len || !IS_ALIGNED(offset, ring->el_size))) {
+		dev_err_ratelimited(gpii->gpi_dev->dev, "invalid event pointer %#x\n", rp);
+		return NULL;
+	}
+
+	return ring->base + offset;
+}
+
 /* process all events */
 static void gpi_process_events(struct gpii *gpii)
 {
 	struct gpi_ring *ev_ring = &gpii->ev_ring;
-	phys_addr_t cntxt_rp;
 	void *rp;
 	union gpi_event *gpi_event;
 	struct gchan *gchan;
 	u32 chid, type;
 
-	cntxt_rp = gpi_read_reg(gpii, gpii->ev_ring_rp_lsb_reg);
-	rp = to_virtual(ev_ring, cntxt_rp);
+	rp = gpi_event_rp(gpii);
 
 	do {
+		if (!rp)
+			return;
+
 		while (rp != ev_ring->rp) {
 			gpi_event = ev_ring->rp;
 			chid = gpi_event->xfer_compl_event.chid;
@@ -1096,9 +1109,16 @@ static void gpi_process_events(struct gpii *gpii)
 				gpi_event->gpi_ere.dword[1], gpi_event->gpi_ere.dword[2],
 				gpi_event->gpi_ere.dword[3]);
 
+			if (unlikely(chid >= MAX_CHANNELS_PER_GPII)) {
+				dev_err_ratelimited(gpii->gpi_dev->dev,
+						    "invalid event channel %u\n", chid);
+				gpi_ring_recycle_ev_element(ev_ring);
+				continue;
+			}
+
+			gchan = &gpii->gchan[chid];
 			switch (type) {
 			case XFER_COMPLETE_EV_TYPE:
-				gchan = &gpii->gchan[chid];
 				gpi_process_xfer_compl_event(gchan,
 							     &gpi_event->xfer_compl_event);
 				break;
@@ -1106,7 +1126,6 @@ static void gpi_process_events(struct gpii *gpii)
 				dev_dbg(gpii->gpi_dev->dev, "stale event, not processing\n");
 				break;
 			case IMMEDIATE_DATA_EV_TYPE:
-				gchan = &gpii->gchan[chid];
 				gpi_process_imed_data_event(gchan,
 							    &gpi_event->immediate_data_event);
 				break;
@@ -1124,8 +1143,7 @@ static void gpi_process_events(struct gpii *gpii)
 		/* clear pending IEOB events */
 		gpi_write_reg(gpii, gpii->ieob_clr_reg, BIT(0));
 
-		cntxt_rp = gpi_read_reg(gpii, gpii->ev_ring_rp_lsb_reg);
-		rp = to_virtual(ev_ring, cntxt_rp);
+		rp = gpi_event_rp(gpii);
 
 	} while (rp != ev_ring->rp);
 }
@@ -1152,29 +1170,28 @@ static void gpi_ev_tasklet(unsigned long data)
 }
 
 /* marks all pending events for the channel as stale */
-static void gpi_mark_stale_events(struct gchan *gchan)
+static int gpi_mark_stale_events(struct gchan *gchan)
 {
 	struct gpii *gpii = gchan->gpii;
 	struct gpi_ring *ev_ring = &gpii->ev_ring;
-	u32 cntxt_rp, local_rp;
-	void *ev_rp;
+	void *ev_rp = ev_ring->rp;
+	void *end = gpi_event_rp(gpii);
 
-	cntxt_rp = gpi_read_reg(gpii, gpii->ev_ring_rp_lsb_reg);
+	if (!end)
+		return -EIO;
 
-	ev_rp = ev_ring->rp;
-	local_rp = (u32)to_physical(ev_ring, ev_rp);
-	while (local_rp != cntxt_rp) {
-		union gpi_event *gpi_event = ev_rp;
-		u32 chid = gpi_event->xfer_compl_event.chid;
+	/* The reset channel is idle. Do not chase events from its peer. */
+	while (ev_rp != end) {
+		union gpi_event *event = ev_rp;
 
-		if (chid == gchan->chid)
-			gpi_event->xfer_compl_event.type = STALE_EV_TYPE;
+		if (event->xfer_compl_event.chid == gchan->chid)
+			event->xfer_compl_event.type = STALE_EV_TYPE;
 		ev_rp += ev_ring->el_size;
-		if (ev_rp >= (ev_ring->base + ev_ring->len))
+		if (ev_rp >= ev_ring->base + ev_ring->len)
 			ev_rp = ev_ring->base;
-		cntxt_rp = gpi_read_reg(gpii, gpii->ev_ring_rp_lsb_reg);
-		local_rp = (u32)to_physical(ev_ring, ev_rp);
 	}
+
+	return 0;
 }
 
 /* reset sw state and issue channel reset or de-alloc */
@@ -1201,7 +1218,7 @@ static int gpi_reset_chan(struct gchan *gchan, enum gpi_cmd gpi_cmd)
 
 	/* check event ring for any stale events */
 	write_lock_irq(&gpii->pm_lock);
-	gpi_mark_stale_events(gchan);
+	ret = gpi_mark_stale_events(gchan);
 
 	/* remove all async descriptors */
 	spin_lock(&gchan->vc.lock);
@@ -1210,7 +1227,7 @@ static int gpi_reset_chan(struct gchan *gchan, enum gpi_cmd gpi_cmd)
 	write_unlock_irq(&gpii->pm_lock);
 	vchan_dma_desc_free_list(&gchan->vc, &list);
 
-	return 0;
+	return ret;
 }
 
 static int gpi_start_chan(struct gchan *gchan)
@@ -1664,14 +1681,17 @@ static int gpi_create_i2c_tre(struct gchan *chan, struct gpi_desc *desc,
 		tre->dword[0] |= u32_encode_bits(i2c->stretch, TRE_I2C_GO_STRETCH);
 
 		tre->dword[1] = 0;
-		tre->dword[2] = u32_encode_bits(i2c->rx_len, TRE_RX_LEN);
+		tre->dword[2] = i2c->multi_msg ?
+				u32_encode_bits(i2c->rx_len, TRE_RX_LEN) : 0;
 
 		tre->dword[3] = u32_encode_bits(TRE_TYPE_GO, TRE_FLAGS_TYPE);
 
-		if (i2c->multi_msg)
-			tre->dword[3] |= u32_encode_bits(1, TRE_FLAGS_LINK);
-		else
+		if (i2c->multi_msg) {
+			/* Retire the read command on TX independently of the RX data. */
+			tre->dword[3] |= TRE_FLAGS_LINK | TRE_FLAGS_IEOB;
+		} else {
 			tre->dword[3] |= u32_encode_bits(1, TRE_FLAGS_CHAIN);
+		}
 	}
 
 	if (i2c->op == I2C_READ || i2c->multi_msg == false) {
@@ -1897,6 +1917,36 @@ static void gpi_issue_pending(struct dma_chan *chan)
 	read_unlock_irqrestore(&gpii->pm_lock, pm_lock_flags);
 }
 
+static void gpi_free_ev_chan(struct gpii *gpii)
+{
+	enum gpi_pm_state cur_state;
+
+	if (!gpii->ev_ring.configured)
+		return;
+
+	write_lock_irq(&gpii->pm_lock);
+	cur_state = gpii->pm_state;
+	gpii->pm_state = PREPARE_TERMINATE;
+	write_unlock_irq(&gpii->pm_lock);
+
+	/* wait for threads to complete out */
+	tasklet_kill(&gpii->ev_task);
+
+	/* send command to de allocate event ring */
+	if (cur_state == ACTIVE_STATE)
+		gpi_send_cmd(gpii, NULL, GPI_EV_CMD_DEALLOC);
+
+	if (gpii->configured_irq)
+		gpi_disable_interrupts(gpii);
+
+	gpi_free_ring(&gpii->ev_ring, gpii);
+
+	/* set final state to disable */
+	write_lock_irq(&gpii->pm_lock);
+	gpii->pm_state = DISABLE_STATE;
+	write_unlock_irq(&gpii->pm_lock);
+}
+
 static int gpi_ch_init(struct gchan *gchan)
 {
 	struct gpii *gpii = gchan->gpii;
@@ -1933,14 +1983,14 @@ static int gpi_ch_init(struct gchan *gchan)
 	ret = gpi_config_interrupts(gpii, DEFAULT_IRQ_SETTINGS, 0);
 	if (ret) {
 		dev_err(gpii->gpi_dev->dev, "error config. interrupts, ret:%d\n", ret);
-		goto error_config_int;
+		goto error_ev_chan;
 	}
 
 	/* allocate event rings */
 	ret = gpi_alloc_ev_chan(gpii);
 	if (ret) {
 		dev_err(gpii->gpi_dev->dev, "error alloc_ev_chan:%d\n", ret);
-		goto error_alloc_ev_ring;
+		goto error_ev_chan;
 	}
 
 	/* Allocate all channels */
@@ -1963,18 +2013,21 @@ static int gpi_ch_init(struct gchan *gchan)
 	return ret;
 
 error_start_chan:
-	for (i = i - 1; i >= 0; i--) {
-		gpi_stop_chan(&gpii->gchan[i]);
-		gpi_send_cmd(gpii, gchan, GPI_CH_CMD_RESET);
+	while (i--) {
+		struct gchan *chan = &gpii->gchan[i];
+
+		gpi_stop_chan(chan);
+		gpi_send_cmd(gpii, chan, GPI_CH_CMD_RESET);
+		write_lock_irq(&gpii->pm_lock);
+		chan->pm_state = CONFIG_STATE;
+		write_unlock_irq(&gpii->pm_lock);
 	}
-	i = 2;
+	i = MAX_CHANNELS_PER_GPII;
 error_alloc_chan:
-	for (i = i - 1; i >= 0; i--)
-		gpi_reset_chan(gchan, GPI_CH_CMD_DE_ALLOC);
-error_alloc_ev_ring:
-	gpi_disable_interrupts(gpii);
-error_config_int:
-	gpi_free_ring(&gpii->ev_ring, gpii);
+	while (i--)
+		gpi_reset_chan(&gpii->gchan[i], GPI_CH_CMD_DE_ALLOC);
+error_ev_chan:
+	gpi_free_ev_chan(gpii);
 exit_gpi_init:
 	return ret;
 }
@@ -2011,6 +2064,7 @@ static void gpi_free_chan_resources(struct dma_chan *chan)
 	gpi_free_ring(&gchan->ch_ring, gpii);
 	vchan_free_chan_resources(&gchan->vc);
 	kfree(gchan->config);
+	gchan->config = NULL;
 
 	write_lock_irq(&gpii->pm_lock);
 	gchan->pm_state = DISABLE_STATE;
@@ -2021,29 +2075,7 @@ static void gpi_free_chan_resources(struct dma_chan *chan)
 		if (gpii->gchan[i].ch_ring.configured)
 			goto exit_free;
 
-	/* deallocate EV Ring */
-	cur_state = gpii->pm_state;
-	write_lock_irq(&gpii->pm_lock);
-	gpii->pm_state = PREPARE_TERMINATE;
-	write_unlock_irq(&gpii->pm_lock);
-
-	/* wait for threads to complete out */
-	tasklet_kill(&gpii->ev_task);
-
-	/* send command to de allocate event ring */
-	if (cur_state == ACTIVE_STATE)
-		gpi_send_cmd(gpii, NULL, GPI_EV_CMD_DEALLOC);
-
-	gpi_free_ring(&gpii->ev_ring, gpii);
-
-	/* disable interrupts */
-	if (cur_state == ACTIVE_STATE)
-		gpi_disable_interrupts(gpii);
-
-	/* set final state to disable */
-	write_lock_irq(&gpii->pm_lock);
-	gpii->pm_state = DISABLE_STATE;
-	write_unlock_irq(&gpii->pm_lock);
+	gpi_free_ev_chan(gpii);
 
 exit_free:
 	mutex_unlock(&gpii->ctrl_lock);
@@ -2065,10 +2097,11 @@ static int gpi_alloc_chan_resources(struct dma_chan *chan)
 		goto xfer_alloc_err;
 
 	ret = gpi_ch_init(gchan);
+	if (ret) {
+		gchan->pm_state = DISABLE_STATE;
+		gpi_free_ring(&gchan->ch_ring, gpii);
+	}
 
-	mutex_unlock(&gpii->ctrl_lock);
-
-	return ret;
 xfer_alloc_err:
 	mutex_unlock(&gpii->ctrl_lock);
 
