@@ -5,6 +5,7 @@
 #define pr_fmt(fmt) "oneplus-project-info: " fmt
 
 #include <linux/array_size.h>
+#include <linux/atomic.h>
 #include <linux/build_bug.h>
 #include <linux/cleanup.h>
 #include <linux/ctype.h>
@@ -34,6 +35,7 @@
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/types.h>
+#include <linux/uaccess.h>
 
 #include <media/v4l2-subdev.h>
 #include <scsi/scsi_common.h>
@@ -59,6 +61,8 @@
 #define DEFAULT_DDR_MANUFACTURE_ID	1
 #define DEFAULT_DDR_ROW			16
 #define DEFAULT_DDR_COLUMN		10
+#define ALS_CALI_DEFAULT_VALUE		1000
+#define ALS_CALI_ROW_COE		540
 
 struct smem_project_info {
 	char project_name[8];
@@ -144,6 +148,8 @@ struct project_info_state {
 	struct proc_dir_entry *devinfo_dir;
 	struct proc_dir_entry *oplus_version_dir;
 	struct proc_dir_entry *oppo_version_link;
+	struct proc_dir_entry *sensor_dir;
+	struct proc_dir_entry *als_cali_dir;
 };
 
 static const struct project_info_name_entry ddr_vendors[] = {
@@ -1085,6 +1091,74 @@ static void __init project_info_init_oplus_version(struct project_info_state *st
 	proc_symlink("manifest", st->oplus_version_dir, manifest);
 }
 
+struct als_cali_node {
+	const char *name;
+	atomic_t value;
+};
+
+static struct als_cali_node als_cali_nodes[] = {
+	{ .name = "red_max_lux", .value = ATOMIC_INIT(ALS_CALI_DEFAULT_VALUE) },
+	{ .name = "green_max_lux", .value = ATOMIC_INIT(ALS_CALI_DEFAULT_VALUE) },
+	{ .name = "blue_max_lux", .value = ATOMIC_INIT(ALS_CALI_DEFAULT_VALUE) },
+	{ .name = "white_max_lux", .value = ATOMIC_INIT(ALS_CALI_DEFAULT_VALUE) },
+	{ .name = "row_coe", .value = ATOMIC_INIT(ALS_CALI_ROW_COE) },
+	{ .name = "cali_coe", .value = ATOMIC_INIT(ALS_CALI_DEFAULT_VALUE) },
+};
+
+static int als_cali_show(struct seq_file *m, void *v)
+{
+	struct als_cali_node *node = m->private;
+
+	seq_printf(m, "%d\n", atomic_read(&node->value));
+	return 0;
+}
+
+static int als_cali_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, als_cali_show, pde_data(inode));
+}
+
+static ssize_t als_cali_write(struct file *file, const char __user *buf,
+			      size_t count, loff_t *ppos)
+{
+	struct als_cali_node *node = pde_data(file_inode(file));
+	int val;
+	int ret;
+
+	ret = kstrtoint_from_user(buf, count, 10, &val);
+	if (ret)
+		return ret;
+
+	atomic_set(&node->value, val);
+	return count;
+}
+
+static const struct proc_ops als_cali_ops = {
+	.proc_open = als_cali_open,
+	.proc_read = seq_read,
+	.proc_write = als_cali_write,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
+static void __init project_info_init_als_cali(struct project_info_state *st)
+{
+	size_t i;
+
+	st->sensor_dir = proc_mkdir("sensor", NULL);
+	if (!st->sensor_dir)
+		return;
+
+	st->als_cali_dir = proc_mkdir("als_cali", st->sensor_dir);
+	if (!st->als_cali_dir)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(als_cali_nodes); i++)
+		proc_create_data(als_cali_nodes[i].name, 0664,
+				 st->als_cali_dir, &als_cali_ops,
+				 &als_cali_nodes[i]);
+}
+
 static void __init project_info_init_procfs(struct project_info_state *st)
 {
 	st->devinfo_dir = proc_mkdir("devinfo", NULL);
@@ -1100,6 +1174,7 @@ static void __init project_info_init_procfs(struct project_info_state *st)
 	}
 
 	project_info_init_oplus_version(st);
+	project_info_init_als_cali(st);
 }
 
 static int __init oneplus_project_info_init(void)
