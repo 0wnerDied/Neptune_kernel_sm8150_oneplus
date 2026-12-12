@@ -58,7 +58,7 @@ void __iomem *msm_ioremap_mdss(struct platform_device *mdss_pdev,
 
 	res = platform_get_resource_byname(mdss_pdev, IORESOURCE_MEM, name);
 	if (!res)
-		return ERR_PTR(-EINVAL);
+		return IOMEM_ERR_PTR(-EINVAL);
 
 	return devm_ioremap_resource(&pdev->dev, res);
 }
@@ -79,7 +79,7 @@ static void __iomem *_msm_ioremap(struct platform_device *pdev, const char *name
 		if (!quiet)
 			DRM_DEV_ERROR(&pdev->dev, "failed to get memory resource: %s\n",
 				      (name ?: "#0"));
-		return ERR_PTR(-EINVAL);
+		return IOMEM_ERR_PTR(-EINVAL);
 	}
 
 	size = resource_size(res);
@@ -89,7 +89,7 @@ static void __iomem *_msm_ioremap(struct platform_device *pdev, const char *name
 		if (!quiet)
 			DRM_DEV_ERROR(&pdev->dev, "failed to ioremap: %s\n",
 				      (name ?: "#0"));
-		return ERR_PTR(-ENOMEM);
+		return IOMEM_ERR_PTR(-ENOMEM);
 	}
 
 	if (psize)
