@@ -6,6 +6,7 @@
  */
 #include <linux/fs.h>
 #include <linux/major.h>
+#include <linux/pstore_ram.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
@@ -140,6 +141,7 @@ static struct parsed_partitions *check_partition(struct gendisk *hd)
 	i = res = err = 0;
 	while (!res && check_part[i]) {
 		memset(state->parts, 0, state->limit * sizeof(state->parts[0]));
+		ramoops_boot_trace("PART %s %ps\n", hd->disk_name, check_part[i]);
 		res = check_part[i++](state);
 		if (res < 0) {
 			/*
