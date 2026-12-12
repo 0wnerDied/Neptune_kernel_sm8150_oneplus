@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/misc/oplus,sensor-feedback.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: OPlus sensor subsystem feedback
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description: |
+  On the OnePlus 7 and 7 Pro the sensor subsystem publishes a batch
+  of records in a fixed Qualcomm shared memory item. The Android
+  sensor service notifies the host when a batch is available.
+
+properties:
+  compatible:
+    const: oplus,sensor-feedback
+
+required:
+  - compatible
+
+additionalProperties: false
+
+examples:
+  - |
+    sensor-feedback {
+        compatible = "oplus,sensor-feedback";
+    };
