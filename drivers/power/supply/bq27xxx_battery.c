@@ -117,6 +117,7 @@ enum bq27xxx_reg_index {
 	BQ27XXX_REG_CYCT,	/* Cycle Count */
 	BQ27XXX_REG_AE,		/* Available Energy */
 	BQ27XXX_REG_SOC,	/* State-of-Charge */
+	BQ27XXX_REG_SOH,	/* State-of-Health */
 	BQ27XXX_REG_DCAP,	/* Design Capacity */
 	BQ27XXX_REG_AP,		/* Average Power */
 	BQ27XXX_DM_CTRL,	/* Block Data Control */
@@ -155,6 +156,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = 0x2a,
 		[BQ27XXX_REG_AE] = 0x22,
 		[BQ27XXX_REG_SOC] = 0x0b,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = 0x76,
 		[BQ27XXX_REG_AP] = 0x24,
 		[BQ27XXX_DM_CTRL] = INVALID_REG_ADDR,
@@ -182,6 +184,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = 0x2a,
 		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_SOC] = 0x0b,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = 0x76,
 		[BQ27XXX_REG_AP] = INVALID_REG_ADDR,
 		[BQ27XXX_DM_CTRL] = INVALID_REG_ADDR,
@@ -209,6 +212,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = 0x2a,
 		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_SOC] = 0x2c,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = INVALID_REG_ADDR,
 		BQ27XXX_DM_REG_ROWS,
@@ -232,6 +236,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = 0x2a,
 		[BQ27XXX_REG_AE] = 0x22,
 		[BQ27XXX_REG_SOC] = 0x2c,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x24,
 		BQ27XXX_DM_REG_ROWS,
@@ -255,6 +260,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = 0x1e,
 		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_SOC] = 0x20,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = 0x2e,
 		[BQ27XXX_REG_AP] = INVALID_REG_ADDR,
 		BQ27XXX_DM_REG_ROWS,
@@ -276,6 +282,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_AE] = 0x22,
 		[BQ27XXX_REG_SOC] = 0x2c,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x24,
 		BQ27XXX_DM_REG_ROWS,
@@ -297,6 +304,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = 0x2a,
 		[BQ27XXX_REG_AE] = 0x22,
 		[BQ27XXX_REG_SOC] = 0x2c,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x24,
 		BQ27XXX_DM_REG_ROWS,
@@ -318,6 +326,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = 0x2a,
 		[BQ27XXX_REG_AE] = 0x22,
 		[BQ27XXX_REG_SOC] = 0x2c,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x24,
 		BQ27XXX_DM_REG_ROWS,
@@ -339,6 +348,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = 0x1e,
 		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_SOC] = 0x20,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_AP] = INVALID_REG_ADDR,
 		BQ27XXX_DM_REG_ROWS,
@@ -360,6 +370,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_SOC] = INVALID_REG_ADDR,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_AP] = INVALID_REG_ADDR,
 		[BQ27XXX_DM_CTRL] = INVALID_REG_ADDR,
@@ -385,6 +396,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = 0x2a,
 		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_SOC] = 0x2c,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_AP] = 0x24,
 		BQ27XXX_DM_REG_ROWS,
@@ -407,6 +419,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = 0x2a,
 		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_SOC] = 0x2c,
+		[BQ27XXX_REG_SOH] = 0x2e,
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x24,
 		BQ27XXX_DM_REG_ROWS,
@@ -431,6 +444,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = 0x2a,
 		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_SOC] = 0x2c,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_AP] = 0x24,
 		BQ27XXX_DM_REG_ROWS,
@@ -452,6 +466,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_SOC] = 0x1c,
+		[BQ27XXX_REG_SOH] = 0x20,
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x18,
 		BQ27XXX_DM_REG_ROWS,
@@ -473,6 +488,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_SOC] = 0x1c,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_AP] = 0x18,
 		BQ27XXX_DM_REG_ROWS,
@@ -498,6 +514,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = 0x2a,
 		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_SOC] = 0x2c,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x22,
 		BQ27XXX_DM_REG_ROWS,
@@ -519,6 +536,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = 0x2a,
 		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_SOC] = 0x2c,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x22,
 		BQ27XXX_DM_REG_ROWS,
@@ -540,6 +558,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = 0x2c,
 		[BQ27XXX_REG_AE] = 0x24,
 		[BQ27XXX_REG_SOC] = 0x02,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x22,
 		BQ27XXX_DM_REG_ROWS,
@@ -561,6 +580,7 @@ static u8
 		[BQ27XXX_REG_CYCT] = 0x2a,
 		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_SOC] = 0x2c,
+		[BQ27XXX_REG_SOH] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x22,
 		BQ27XXX_DM_REG_ROWS,
@@ -751,6 +771,7 @@ static enum power_supply_property bq27541_props[] = {
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CURRENT_AVG,
 	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_STATE_OF_HEALTH,
 	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
 	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_TIME_TO_EMPTY_NOW,
@@ -792,6 +813,7 @@ static enum power_supply_property bq27411_props[] = {
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CURRENT_AVG,
 	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_STATE_OF_HEALTH,
 	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
 	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_TECHNOLOGY,
@@ -2138,6 +2160,27 @@ static int bq27xxx_simple_value(int value,
 	return 0;
 }
 
+static int bq27xxx_battery_read_soh(struct bq27xxx_device_info *di,
+				    union power_supply_propval *val)
+{
+	int soh;
+
+	soh = bq27xxx_read(di, BQ27XXX_REG_SOH, false);
+	if (soh < 0)
+		return soh;
+
+	/* BQ27411 marks estimates ready with status 1, 2 or 3. */
+	if (di->chip == BQ27411 && ((soh >> 8) < 1 || (soh >> 8) > 3))
+		return -ENODATA;
+
+	soh &= 0xff;
+	if (soh > 100)
+		return -ENODATA;
+
+	val->intval = soh;
+	return 0;
+}
+
 static int bq27xxx_battery_read_property(struct bq27xxx_device_info *di,
 					enum power_supply_property psp,
 					union power_supply_propval *val)
@@ -2163,6 +2206,9 @@ static int bq27xxx_battery_read_property(struct bq27xxx_device_info *di,
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
 		ret = bq27xxx_simple_value(di->cache.capacity, val);
+		break;
+	case POWER_SUPPLY_PROP_STATE_OF_HEALTH:
+		ret = bq27xxx_battery_read_soh(di, val);
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
 		ret = bq27xxx_battery_capacity_level(di, val);
