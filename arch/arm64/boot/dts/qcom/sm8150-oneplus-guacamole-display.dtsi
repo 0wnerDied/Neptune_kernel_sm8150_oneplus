@@ -38,6 +38,7 @@
 
 	dpu_protected: display-protected {
 		compatible = "qcom,sm8150-dpu-protected";
+		memory-region = <&secure_video_pool>;
 		iommus = <&apps_smmu 0x801 0x420>;
 	};
 };

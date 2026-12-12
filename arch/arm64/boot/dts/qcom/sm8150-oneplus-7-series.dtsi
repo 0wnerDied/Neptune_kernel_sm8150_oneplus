@@ -257,9 +257,8 @@
 			no-map;
 		};
 
-		secure-video-pool {
-			compatible = "qcom,sm8150-secure-video-pool",
-				     "shared-dma-pool";
+		secure_video_pool: secure-video-pool {
+			compatible = "shared-dma-pool";
 			alloc-ranges = <0x0 0x0 0x0 0xffffffff>;
 			reusable;
 			alignment = <0x0 0x400000>;
