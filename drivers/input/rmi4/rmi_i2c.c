@@ -4,6 +4,7 @@
  * Copyright (c) 2011 Unixphere
  */
 
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/rmi.h>
 #include <linux/of.h>
@@ -26,6 +27,8 @@
  * @tx_buf_size: Size of the buffer
  *
  * @supplies: Array of voltage regulators
+ * @reset: Optional active-low hardware reset
+ * @powered: Whether the driver has enabled both supplies
  * @startup_delay: Milliseconds to pause after powering up the regulators
  */
 struct rmi_i2c_xport {
@@ -39,6 +42,8 @@ struct rmi_i2c_xport {
 	size_t tx_buf_size;
 
 	struct regulator_bulk_data supplies[2];
+	struct gpio_desc *reset;
+	bool powered;
 	u32 startup_delay;
 };
 
@@ -183,12 +188,65 @@ static const struct of_device_id rmi_i2c_of_match[] = {
 MODULE_DEVICE_TABLE(of, rmi_i2c_of_match);
 #endif
 
-static void rmi_i2c_regulator_bulk_disable(void *data)
+static int rmi_i2c_power_on(struct rmi_i2c_xport *rmi_i2c)
 {
-	struct rmi_i2c_xport *rmi_i2c = data;
+	struct rmi_device_platform_data *pdata = &rmi_i2c->xport.pdata;
+	struct regulator_bulk_data *supplies = rmi_i2c->supplies;
+	int ret;
 
-	regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
-			       rmi_i2c->supplies);
+	if (rmi_i2c->powered)
+		return 0;
+
+	if (rmi_i2c->reset) {
+		/* The S3706 requires VDD before VIO with reset asserted. */
+		ret = regulator_enable(supplies[0].consumer);
+		if (ret)
+			return ret;
+		ret = regulator_enable(supplies[1].consumer);
+		if (ret) {
+			regulator_disable(supplies[0].consumer);
+			return ret;
+		}
+	} else {
+		ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies), supplies);
+		if (ret)
+			return ret;
+	}
+
+	msleep(rmi_i2c->startup_delay);
+	if (rmi_i2c->reset) {
+		gpiod_set_value_cansleep(rmi_i2c->reset, 0);
+		msleep(pdata->reset_delay_ms ?: RMI_DEFAULT_RESET_DELAY_MS);
+	}
+	/* Power loss invalidates any cached page selection. */
+	rmi_i2c->page = -1;
+	rmi_i2c->powered = true;
+	return 0;
+}
+
+static int rmi_i2c_power_off(struct rmi_i2c_xport *rmi_i2c)
+{
+	int ret;
+
+	if (!rmi_i2c->powered)
+		return 0;
+
+	ret = regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
+				     rmi_i2c->supplies);
+	if (ret)
+		return ret;
+
+	if (rmi_i2c->reset) {
+		msleep(20);
+		gpiod_set_value_cansleep(rmi_i2c->reset, 1);
+	}
+	rmi_i2c->powered = false;
+	return 0;
+}
+
+static void rmi_i2c_disable(void *data)
+{
+	rmi_i2c_power_off(data);
 }
 
 static void rmi_i2c_unregister_transport(void *data)
@@ -235,21 +293,24 @@ static int rmi_i2c_probe(struct i2c_client *client)
 	if (error < 0)
 		return error;
 
-	error = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
-				       rmi_i2c->supplies);
-	if (error < 0)
-		return error;
-
-	error = devm_add_action_or_reset(&client->dev,
-					  rmi_i2c_regulator_bulk_disable,
-					  rmi_i2c);
-	if (error)
-		return error;
+	rmi_i2c->reset = devm_gpiod_get_optional(&client->dev, "reset",
+						 GPIOD_OUT_HIGH);
+	if (IS_ERR(rmi_i2c->reset))
+		return dev_err_probe(&client->dev, PTR_ERR(rmi_i2c->reset),
+				     "failed to get reset GPIO\n");
 
 	of_property_read_u32(client->dev.of_node, "syna,startup-delay-ms",
 			     &rmi_i2c->startup_delay);
+	of_property_read_u32(client->dev.of_node, "syna,reset-delay-ms",
+			     &pdata->reset_delay_ms);
 
-	msleep(rmi_i2c->startup_delay);
+	error = rmi_i2c_power_on(rmi_i2c);
+	if (error)
+		return error;
+
+	error = devm_add_action_or_reset(&client->dev, rmi_i2c_disable, rmi_i2c);
+	if (error)
+		return error;
 
 	rmi_i2c->client = client;
 	mutex_init(&rmi_i2c->page_mutex);
@@ -287,76 +348,51 @@ static int rmi_i2c_probe(struct i2c_client *client)
 	return 0;
 }
 
-static int rmi_i2c_suspend(struct device *dev)
+static int rmi_i2c_do_suspend(struct device *dev, bool system_sleep)
 {
-	struct i2c_client *client = to_i2c_client(dev);
-	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
+	struct rmi_i2c_xport *rmi_i2c = dev_get_drvdata(dev);
+	bool wake = system_sleep && device_may_wakeup(dev);
 	int ret;
 
-	ret = rmi_driver_suspend(rmi_i2c->xport.rmi_dev, true);
+	ret = rmi_driver_suspend(rmi_i2c->xport.rmi_dev, wake);
+	if (!ret && !wake)
+		ret = rmi_i2c_power_off(rmi_i2c);
 	if (ret)
-		dev_warn(dev, "Failed to resume device: %d\n", ret);
-
-	regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
-			       rmi_i2c->supplies);
+		rmi_driver_resume(rmi_i2c->xport.rmi_dev, wake);
 
 	return ret;
+}
+
+static int rmi_i2c_do_resume(struct device *dev, bool system_sleep)
+{
+	struct rmi_i2c_xport *rmi_i2c = dev_get_drvdata(dev);
+	int ret;
+
+	ret = rmi_i2c_power_on(rmi_i2c);
+	if (ret)
+		return ret;
+
+	return rmi_driver_resume(rmi_i2c->xport.rmi_dev, system_sleep);
+}
+
+static int rmi_i2c_suspend(struct device *dev)
+{
+	return rmi_i2c_do_suspend(dev, true);
 }
 
 static int rmi_i2c_resume(struct device *dev)
 {
-	struct i2c_client *client = to_i2c_client(dev);
-	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
-	int ret;
-
-	ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
-				    rmi_i2c->supplies);
-	if (ret)
-		return ret;
-
-	msleep(rmi_i2c->startup_delay);
-
-	ret = rmi_driver_resume(rmi_i2c->xport.rmi_dev, true);
-	if (ret)
-		dev_warn(dev, "Failed to resume device: %d\n", ret);
-
-	return ret;
+	return rmi_i2c_do_resume(dev, true);
 }
 
 static int rmi_i2c_runtime_suspend(struct device *dev)
 {
-	struct i2c_client *client = to_i2c_client(dev);
-	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
-	int ret;
-
-	ret = rmi_driver_suspend(rmi_i2c->xport.rmi_dev, false);
-	if (ret)
-		dev_warn(dev, "Failed to resume device: %d\n", ret);
-
-	regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
-			       rmi_i2c->supplies);
-
-	return 0;
+	return rmi_i2c_do_suspend(dev, false);
 }
 
 static int rmi_i2c_runtime_resume(struct device *dev)
 {
-	struct i2c_client *client = to_i2c_client(dev);
-	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
-	int ret;
-
-	ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
-				    rmi_i2c->supplies);
-	if (ret)
-		return ret;
-
-	msleep(rmi_i2c->startup_delay);
-
-	ret = rmi_driver_resume(rmi_i2c->xport.rmi_dev, false);
-	if (ret)
-		dev_warn(dev, "Failed to resume device: %d\n", ret);
-
-	return 0;
+	return rmi_i2c_do_resume(dev, false);
 }
 
 static const struct dev_pm_ops rmi_i2c_pm = {
