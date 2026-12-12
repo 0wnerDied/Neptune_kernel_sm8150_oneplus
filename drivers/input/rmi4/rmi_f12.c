@@ -27,6 +27,8 @@ enum rmi_f12_object_type {
 
 #define F12_DATA1_BYTES_PER_OBJ			8
 #define RMI_F12_QUERY_RESOLUTION		29
+#define S3706_F12_DATA15			3
+#define S3706_MAX_FINGERS			10
 
 struct f12_data {
 	struct rmi_2d_sensor sensor;
@@ -253,6 +255,75 @@ static void rmi_f12_process_objects(struct f12_data *f12, u8 *data1, u32 size)
 		rmi_2d_sensor_abs_report(sensor, &sensor->objs[i], i);
 }
 
+static int rmi_f12_s3706_init(struct f12_data *f12)
+{
+	static const struct rmi_register_desc_item data1 = {
+		.reg = 1,
+		.reg_size = S3706_MAX_FINGERS * F12_DATA1_BYTES_PER_OBJ,
+		.num_subpackets = S3706_MAX_FINGERS,
+	};
+	struct rmi_2d_sensor *sensor = &f12->sensor;
+	struct rmi_function *fn = sensor->fn;
+	u8 axes[4];
+	int ret;
+
+	ret = rmi_read_block(fn->rmi_dev, fn->fd.control_base_addr, axes, sizeof(axes));
+	if (ret)
+		return ret;
+	sensor->max_x = get_unaligned_le16(axes);
+	sensor->max_y = get_unaligned_le16(axes + 2);
+	if (!sensor->max_x || !sensor->max_y)
+		return -EINVAL;
+
+	f12->data1 = &data1;
+	sensor->report_abs = true;
+	sensor->nbr_fingers = data1.num_subpackets;
+	sensor->pkt_size = data1.reg_size;
+	sensor->attn_size = data1.reg_size;
+	sensor->data_pkt = devm_kmalloc(&fn->dev, sensor->pkt_size, GFP_KERNEL);
+	if (!sensor->data_pkt)
+		return -ENOMEM;
+	return 0;
+}
+
+/* Data15 is a separate register, not part of the object byte stream. */
+static int rmi_f12_s3706_read(struct f12_data *f12)
+{
+	struct rmi_2d_sensor *sensor = &f12->sensor;
+	struct rmi_device *rmi_dev = sensor->fn->rmi_dev;
+	unsigned int mask;
+	u8 attention[2];
+	int i, ret;
+
+	ret = rmi_read_block(rmi_dev, f12->data_addr + S3706_F12_DATA15,
+			     attention, sizeof(attention));
+	if (ret)
+		return ret;
+
+	mask = get_unaligned_le16(attention) & GENMASK(S3706_MAX_FINGERS - 1, 0);
+	if (mask) {
+		ret = rmi_read_block(rmi_dev, f12->data_addr, sensor->data_pkt,
+				     fls(mask) * F12_DATA1_BYTES_PER_OBJ);
+		if (ret)
+			return ret;
+	}
+
+	for (i = 0; i < sensor->nbr_fingers; i++) {
+		u8 *obj = sensor->data_pkt + i * F12_DATA1_BYTES_PER_OBJ;
+
+		if (!(mask & BIT(i))) {
+			memset(obj, 0, F12_DATA1_BYTES_PER_OBJ);
+			continue;
+		}
+		obj[2] &= 0x0f;
+		obj[4] &= 0x0f;
+		obj[6] &= 0x0f;
+		obj[7] &= 0x0f;
+	}
+
+	return 0;
+}
+
 static irqreturn_t rmi_f12_attention(int irq, void *ctx)
 {
 	struct rmi_function *fn = ctx;
@@ -263,10 +334,10 @@ static irqreturn_t rmi_f12_attention(int irq, void *ctx)
 	u32 valid_bytes = sensor->pkt_size;
 	int retval;
 
-	if (rmi_s3706_attention(rmi_dev))
-		return IRQ_HANDLED;
-
-	if (drvdata->attn_data.data) {
+	if (rmi_s3706_present(rmi_dev)) {
+		if (rmi_s3706_attention(rmi_dev) || rmi_f12_s3706_read(f12))
+			memset(sensor->data_pkt, 0, sensor->pkt_size);
+	} else if (drvdata->attn_data.data) {
 		valid_bytes = min_t(u32, sensor->attn_size, drvdata->attn_data.size);
 		memcpy(sensor->data_pkt, drvdata->attn_data.data, valid_bytes);
 		drvdata->attn_data.data += valid_bytes;
@@ -408,7 +479,7 @@ static int rmi_f12_probe(struct rmi_function *fn)
 	}
 	++query_addr;
 
-	if (!(buf & BIT(0))) {
+	if (!(buf & BIT(0)) && !rmi_s3706_present(rmi_dev)) {
 		dev_err(&fn->dev,
 			"Behavior of F12 without register descriptors is undefined.\n");
 		return -ENODEV;
@@ -420,7 +491,8 @@ static int rmi_f12_probe(struct rmi_function *fn)
 		return -ENOMEM;
 
 	set_bit(fn->irq_pos, f12->irq_mask);
-	set_bit(fn->irq_pos + 1, f12->irq_mask + irq_mask_size);
+	if (fn->num_of_irqs > 1)
+		set_bit(fn->irq_pos + 1, f12->irq_mask + irq_mask_size);
 
 	f12->has_dribble = !!(buf & BIT(3));
 
@@ -432,13 +504,29 @@ static int rmi_f12_probe(struct rmi_function *fn)
 		f12->sensor_pdata = pdata->sensor_pdata;
 	}
 
+	sensor = &f12->sensor;
+	sensor->fn = fn;
+	f12->data_addr = fn->fd.data_base_addr;
+	sensor->axis_align = f12->sensor_pdata.axis_align;
+	sensor->x_mm = f12->sensor_pdata.x_mm;
+	sensor->y_mm = f12->sensor_pdata.y_mm;
+	sensor->dribble = f12->sensor_pdata.dribble;
+
+	if (sensor->sensor_type == rmi_sensor_default)
+		sensor->sensor_type = f12->sensor_pdata.sensor_type;
+	dev_set_drvdata(&fn->dev, f12);
+
+	if (rmi_s3706_present(rmi_dev)) {
+		ret = rmi_f12_s3706_init(f12);
+		if (ret)
+			return ret;
+		goto allocate_tracking;
+	}
+
 	ret = rmi_f12_read_register_descs(fn, f12, query_addr);
 	if (ret)
 		return ret;
 
-	sensor = &f12->sensor;
-	sensor->fn = fn;
-	f12->data_addr = fn->fd.data_base_addr;
 	pkt_size = rmi_register_desc_calc_size(&f12->data_reg_desc);
 	if (pkt_size > SZ_1M) {
 		dev_err(&fn->dev, "Invalid data packet size: %zu\n", pkt_size);
@@ -446,22 +534,11 @@ static int rmi_f12_probe(struct rmi_function *fn)
 	}
 	sensor->pkt_size = pkt_size;
 
-	sensor->axis_align = f12->sensor_pdata.axis_align;
-
-	sensor->x_mm = f12->sensor_pdata.x_mm;
-	sensor->y_mm = f12->sensor_pdata.y_mm;
-	sensor->dribble = f12->sensor_pdata.dribble;
-
-	if (sensor->sensor_type == rmi_sensor_default)
-		sensor->sensor_type = f12->sensor_pdata.sensor_type;
-
 	rmi_dbg(RMI_DEBUG_FN, &fn->dev, "%s: data packet size: %u\n", __func__,
 		sensor->pkt_size);
 	sensor->data_pkt = devm_kmalloc(&fn->dev, sensor->pkt_size, GFP_KERNEL);
 	if (!sensor->data_pkt)
 		return -ENOMEM;
-
-	dev_set_drvdata(&fn->dev, f12);
 
 	ret = rmi_f12_read_sensor_tuning(f12);
 	if (ret)
@@ -532,6 +609,7 @@ static int rmi_f12_probe(struct rmi_function *fn)
 		data_offset += item->reg_size;
 	}
 
+allocate_tracking:
 	/* allocate the in-kernel tracking buffers */
 	sensor->tracking_pos = devm_kcalloc(&fn->dev, sensor->nbr_fingers,
 					    sizeof(*sensor->tracking_pos),
