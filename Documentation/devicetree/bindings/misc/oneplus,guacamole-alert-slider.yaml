@@ -4,18 +4,30 @@
 $id: http://devicetree.org/schemas/misc/oneplus,guacamole-alert-slider.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: OnePlus 7 Pro alert slider
+title: OnePlus 7 series alert slider
 
 maintainers:
   - 0wnerDied <l7z@0b1t.tech>
 
 description:
-  Three-position mechanical switch with an active-low contact for each
-  position and external GPIO pull-ups.
+  Three-position switch using active-low contacts on the Pro and two
+  MXM1120 magnetic position sensors on the OnePlus 7.
 
 properties:
   compatible:
-    const: oneplus,guacamole-alert-slider
+    enum:
+      - oneplus,guacamole-alert-slider
+      - oneplus,guacamoleb-alert-slider
+
+  io-channels:
+    items:
+      - description: Lower MXM1120 sensor
+      - description: Upper MXM1120 sensor
+
+  io-channel-names:
+    items:
+      - const: hall-down
+      - const: hall-up
 
   slider-gpios:
     items:
@@ -31,7 +43,23 @@ properties:
 
 required:
   - compatible
-  - slider-gpios
+
+if:
+  properties:
+    compatible:
+      const: oneplus,guacamoleb-alert-slider
+then:
+  properties:
+    slider-gpios: false
+  required:
+    - io-channels
+    - io-channel-names
+else:
+  properties:
+    io-channels: false
+    io-channel-names: false
+  required:
+    - slider-gpios
 
 additionalProperties: false
 
