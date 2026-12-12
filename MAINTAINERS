@@ -20421,6 +20421,12 @@ S:	Maintained
 F:	drivers/soc/qcom/guacamole.c
 F:	include/linux/oneplus/guacamole.h
 F:	scripts/oneplus/ice-vintf/
+
+ONEPLUS GUACAMOLE NPU
+M:	0wnerDied <l7z@0b1t.tech>
+S:	Maintained
+F:	Documentation/devicetree/bindings/clock/qcom,sm8150-npucc.yaml
+F:	include/dt-bindings/clock/qcom,sm8150-npucc.h
 ONEXPLAYER HID DRIVER
 M:	Derek J. Clark <derekjohn.clark@gmail.com>
 L:	linux-input@vger.kernel.org
