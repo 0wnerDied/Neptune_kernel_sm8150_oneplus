@@ -523,9 +523,10 @@ static vm_fault_t kgsl_paged_vmfault(struct kgsl_memdesc *memdesc,
 				struct vm_area_struct *vma,
 				struct vm_fault *vmf)
 {
-	int pgoff, ret;
+	unsigned long offset = vmf->address - vma->vm_start;
+	unsigned long pgoff;
 	struct page *page;
-	unsigned int offset = vmf->address - vma->vm_start;
+	vm_fault_t ret;
 
 	if (offset >= memdesc->size)
 		return VM_FAULT_SIGBUS;
