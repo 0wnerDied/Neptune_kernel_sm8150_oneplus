@@ -119,6 +119,18 @@ static int __init oneplus_project_setup(char *value)
 }
 __setup("androidboot.project_name=", oneplus_project_setup);
 
+static int __init oneplus_prjname_setup(char *value)
+{
+	return oneplus_project_setup(value);
+}
+__setup("androidboot.prjname=", oneplus_prjname_setup);
+
+static int __init oneplus_oplus_prjname_setup(char *value)
+{
+	return oneplus_project_setup(value);
+}
+__setup("oplusboot.prjname=", oneplus_oplus_prjname_setup);
+
 static int __init oneplus_second_board_setup(char *value)
 {
 	int absent;
