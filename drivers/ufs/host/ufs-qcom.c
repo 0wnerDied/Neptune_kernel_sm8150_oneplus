@@ -1493,11 +1493,8 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 					return err;
 				}
 			}
-		} else {
-			if (!ufs_qcom_is_link_active(hba)) {
-				/* disable device ref_clk */
-				ufs_qcom_dev_ref_clk_ctrl(host, false);
-			}
+		} else if (!ufs_qcom_is_link_active(hba)) {
+			ufs_qcom_dev_ref_clk_ctrl(host, false);
 
 			err = ufs_qcom_phy_set_power(host, false);
 			if (err) {
