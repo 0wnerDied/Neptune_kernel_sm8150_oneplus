@@ -179,9 +179,15 @@ void cpufreq_remove_uid_times(uid_t start, uid_t end)
 	struct uid_freq_entry *entry;
 	struct hlist_node *tmp;
 	unsigned long flags;
-	unsigned int bucket;
+	unsigned int bucket = 0, limit = HASH_SIZE(uid_freq_entries);
 
-	for (bucket = 0; bucket < HASH_SIZE(uid_freq_entries); bucket++) {
+	/* A single UID can only occur in the bucket used by hash_add(). */
+	if (start == end) {
+		bucket = hash_min(start, HASH_BITS(uid_freq_entries));
+		limit = bucket + 1;
+	}
+
+	for (; bucket < limit; bucket++) {
 		raw_spin_lock_irqsave(&uid_freq_lock, flags);
 		hlist_for_each_entry_safe(entry, tmp, &uid_freq_entries[bucket], node) {
 			if (entry->uid >= start && entry->uid <= end) {
