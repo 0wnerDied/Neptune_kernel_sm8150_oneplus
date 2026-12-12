@@ -95,7 +95,8 @@ enum dash_mcu_event {
 	DASH_MCU_TEMP_OVER = 0x5c,
 	DASH_MCU_BTB_TEMP_OVER = 0x5d,
 	DASH_MCU_ADAPTER_VERSION = 0x5e,
-	DASH_DAEMON_ADAPTER_ID = 0x5f,
+	/* dashd synthesizes 0x5f. Keep the event outside the wire format. */
+	DASH_DAEMON_ADAPTER_ID = BIT(7),
 };
 
 /* Bits 2:1 carry the reply and bit 0 identifies the fuel gauge. */
@@ -1112,6 +1113,13 @@ static int dash_prepare_charge(struct oneplus_dash *dash)
 	return ret ?: dash_check_connector(dash, NULL);
 }
 
+static bool dash_valid_adapter_id(u8 id)
+{
+	/* The MCU reserves 0x5x for commands, including unplug and faults. */
+	return (id & 0x70) != 0x50 && id != 0x0f && id != 0x1f &&
+	       id != 0x3f && id != 0x7f;
+}
+
 static int dash_request_adapter_id(struct oneplus_dash *dash, struct file *file)
 {
 	bool was_charging = dash->route == DASH_ROUTE_CHARGING;
@@ -1419,7 +1427,10 @@ static ssize_t dash_read(struct file *file, char __user *buf, size_t size,
 		ret = -EFAULT;
 		goto out;
 	}
-	dash->event = (struct dash_event){ .file = file, .code = event };
+	if (event == DASH_DAEMON_ADAPTER_ID && !dash_valid_adapter_id(frame))
+		dash_resync_mcu(dash);
+	else
+		dash->event = (struct dash_event){ .file = file, .code = event };
 	ret = sizeof(frame);
 out:
 	if (ret < 0 && dash_holds_route(dash))
