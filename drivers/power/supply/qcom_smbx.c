@@ -3056,12 +3056,16 @@ static int smb5_get_pd_property(struct power_supply *psy,
 	unsigned int options;
 	int ret;
 
-	if (prop != POWER_SUPPLY_PROP_VOLTAGE_MAX)
-		return power_supply_get_property_direct(data, prop, val);
-
 	ret = power_supply_get_property_direct(data, POWER_SUPPLY_PROP_PD_ACTIVE, &pd);
 	if (ret)
 		return ret;
+	if (prop == POWER_SUPPLY_PROP_PD_ACTIVE) {
+		*val = pd;
+		if (pd.intval == POWER_SUPPLY_PD_PPS_ACTIVE &&
+		    !READ_ONCE(chip->pd_icl.pps_active))
+			val->intval = POWER_SUPPLY_PD_ACTIVE;
+		return 0;
+	}
 
 	if (pd.intval != POWER_SUPPLY_PD_INACTIVE) {
 		ret = power_supply_get_property_direct(data, prop, val);
