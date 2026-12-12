@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+/* The magnetic slider replaces all three mechanical contacts. */
+&{/alert-slider} {
+	compatible = "oneplus,op7-alert-slider";
+	/delete-property/ slider-gpios;
+	/delete-property/ oneplus,haptics;
+	io-channels = <&slider_down>, <&slider_up>;
+	io-channel-names = "hall-down", "hall-up";
+};
+
+/* The fixed front camera uses the vibrator IRQ pad for its supply. */
+&aw8697 {
+	status = "disabled";
+};
+
+&aw8697_bus {
+	status = "disabled";
+};
+
+&i2c9 {
+	slider_down: magnetometer@c {
+		compatible = "magnachip,mxm1120";
+		reg = <0x0c>;
+		#io-channel-cells = <0>;
+		label = "alert-slider-down";
+		interrupts-extended = <&tlmm 27 IRQ_TYPE_EDGE_FALLING>;
+		vdd-supply = <&vreg_l7c_3p0>;
+	};
+
+	slider_up: magnetometer@d {
+		compatible = "magnachip,mxm1120";
+		reg = <0x0d>;
+		#io-channel-cells = <0>;
+		label = "alert-slider-up";
+		interrupts-extended = <&tlmm 26 IRQ_TYPE_EDGE_FALLING>;
+		vdd-supply = <&vreg_l7c_3p0>;
+	};
+};
+
+/delete-node/ &touchscreen;
+
+&touch_vdd {
+	/* The S3706B driver asserts reset and enables VDD before VIO. */
+	/delete-property/ regulator-boot-on;
+};
+
+&touch_reset_state {
+	/delete-property/ bias-disable;
+	bias-pull-up;
+};
+
+&i2c17 {
+	touchscreen: touchscreen@20 {
+		compatible = "syna,rmi4-s3706b", "syna,rmi4-i2c";
+		reg = <0x20>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		interrupts-extended = <&tlmm 122 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&tlmm 54 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&vreg_l17a_3p0>;
+		vio-supply = <&touch_vdd>;
+		syna,startup-delay-ms = <10>;
+		syna,reset-delay-ms = <80>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&touch_irq_state>, <&touch_reset_state>;
+
+		firmware-name = "tp/FW_18857_S3706.img";
+		panel = <&guacamole_panel>;
+		oneplus,fingerprint = <&goodix_fp>;
+		wakeup-source;
+
+		rmi4-f01@1 {
+			reg = <0x01>;
+			syna,nosleep-mode = <1>;
+		};
+
+		rmi4-f12@12 {
+			reg = <0x12>;
+			syna,sensor-type = <1>;
+			syna,clip-x-high = <1079>;
+			syna,clip-y-high = <2339>;
+			touchscreen-size-x = <1080>;
+			touchscreen-size-y = <2340>;
+		};
+	};
+};
+
+&{/vendor/infrared_pl} {
+	/* The detector owns this line on boards without a pop-up motor. */
+	interrupts-extended = <&tlmm 163 IRQ_TYPE_EDGE_RISING>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&popup_free_fall>;
+	wakeup-source;
+};
+
+&alert_slider_state {
+	pins = "gpio26", "gpio27";
+	/delete-property/ bias-disable;
+	bias-pull-up;
+};
+
+/ {
+	haptics_boost: regulator-haptics-boost {
+		compatible = "regulator-fixed";
+		regulator-name = "haptics-boost";
+		gpio = <&pm8150b_gpios 5 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <300>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&haptics_boost_state>;
+	};
+};
+
+&pm8150b_gpios {
+	haptics_boost_state: haptics-boost-state {
+		pins = "gpio5";
+		function = "normal";
+		power-source = <0>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_HIGH>;
+		bias-disable;
+		input-disable;
+		output-low;
+	};
+};
+
+&pm8150b_haptics {
+	vdd-supply = <&haptics_boost>;
+
+	effect@5 {
+		qcom,brake-pattern = [03 03 03 03];
+	};
+
+	effect@6 {
+		reg = <6>;
+		qcom,waveform = [7e 7e 7e fe fe];
+		qcom,lra-period-us = <6667>;
+		qcom,vmax-microvolt = <2500000>;
+	};
+
+	effect@7 {
+		reg = <7>;
+		qcom,waveform = [7e 7e 7e 7e fe fe fe];
+		qcom,lra-period-us = <6667>;
+		qcom,vmax-microvolt = <2500000>;
+	};
+
+	effect@8 {
+		reg = <8>;
+		qcom,waveform = [7e 7e 7e 7e 7e fe fe fe];
+		qcom,lra-period-us = <6667>;
+		qcom,vmax-microvolt = <2500000>;
+	};
+};
