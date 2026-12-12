@@ -49,6 +49,7 @@ asynchronous and synchronous parts of the kernel.
 #include <linux/export.h>
 #include <linux/ktime.h>
 #include <linux/pid.h>
+#include <linux/pstore_ram.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/wait.h>
@@ -126,7 +127,9 @@ static void async_run_entry_fn(struct work_struct *work)
 		 entry->func, task_pid_nr(current));
 	calltime = ktime_get();
 
+	ramoops_boot_trace("> async %llu %ps\n", entry->cookie, entry->func);
 	entry->func(entry->data, entry->cookie);
+	ramoops_boot_trace("< async %llu %ps\n", entry->cookie, entry->func);
 
 	pr_debug("initcall %lli_%pS returned after %lld usecs\n",
 		 (long long)entry->cookie, entry->func,
