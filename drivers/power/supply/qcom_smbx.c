@@ -408,6 +408,11 @@
 #define SMB5_FLOAT_VOLTAGE_MAX_UV			4790000
 #define SMB5_DCP_ICL_UA					2000000
 #define SMB5_PANEL_ON_ICL_UA				2000000
+#define SMB5_PANEL_WARM_ICL_UA				1500000
+#define SMB5_PANEL_HIGH_ICL_UA				1200000
+#define SMB5_PANEL_WARM_DECIC				350
+#define SMB5_PANEL_HIGH_DECIC				370
+#define SMB5_PANEL_HYST_DECIC				10
 #define SMB5_CDP_ICL_UA					1500000
 #define SMB5_RP1P5_ICL_UA				1500000
 #define SMB5_RP3P0_ICL_UA				3000000
@@ -549,6 +554,12 @@ enum smb5_therm_band {
 	SMB5_THERM_HOT_CUTOFF,
 };
 
+enum smb5_panel_temp {
+	SMB5_PANEL_NORMAL,
+	SMB5_PANEL_WARM,
+	SMB5_PANEL_HIGH,
+};
+
 /* The final cooling state disables charging independently of FCC. */
 static const unsigned int smb5_cooling_ua[] = {
 	SMB5_FCC_DEFAULT_MAX_UA, 1500000, 1000000, 500000,
@@ -567,6 +578,7 @@ struct smb5_therm_state {
 	int vbus_uv;
 	ktime_t measured;
 	enum smb5_therm_band band;
+	enum smb5_panel_temp panel_temp;
 	unsigned int fcc_ua;
 	unsigned int fv_uv;
 	int temp_decic;
@@ -1764,6 +1776,11 @@ static unsigned int smb5_panel_icl_ua(const struct smb_chip *chip)
 	    samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON)
 		return SMB5_RP3P0_ICL_UA;
 
+	if (chip->therm.panel_temp == SMB5_PANEL_HIGH)
+		return SMB5_PANEL_HIGH_ICL_UA;
+	if (chip->therm.panel_temp == SMB5_PANEL_WARM)
+		return SMB5_PANEL_WARM_ICL_UA;
+
 	if (chip->curve && chip->skin_chan && chip->therm.sampled)
 		return chip->therm.panel_ua;
 	return SMB5_PANEL_ON_ICL_UA;
@@ -1881,6 +1898,21 @@ static enum smb5_therm_band smb5_select_therm_band(const struct smb5_therm_state
 	return SMB5_THERM_NORMAL;
 }
 
+static enum smb5_panel_temp smb5_select_panel_temp(const struct smb5_therm_state *st,
+						   int temp)
+{
+	if (temp > SMB5_PANEL_HIGH_DECIC ||
+	    (st->panel_temp == SMB5_PANEL_HIGH &&
+	     temp > SMB5_PANEL_HIGH_DECIC - SMB5_PANEL_HYST_DECIC))
+		return SMB5_PANEL_HIGH;
+	if (temp > SMB5_PANEL_WARM_DECIC ||
+	    (st->panel_temp == SMB5_PANEL_WARM &&
+	     temp > SMB5_PANEL_WARM_DECIC - SMB5_PANEL_HYST_DECIC))
+		return SMB5_PANEL_WARM;
+
+	return SMB5_PANEL_NORMAL;
+}
+
 static void smb5_update_therm_state_locked(struct smb_chip *chip,
 					   const struct bq27541_charge_sample *sample)
 {
@@ -1891,6 +1923,7 @@ static void smb5_update_therm_state_locked(struct smb_chip *chip,
 
 	lockdep_assert_held(&chip->dash_icl.lock);
 	st->band = smb5_select_therm_band(st, sample->temperature_decic);
+	st->panel_temp = smb5_select_panel_temp(st, sample->temperature_decic);
 
 	switch (st->band) {
 	case SMB5_THERM_COOL:
