@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/misc/oneplus,guacamole-rf-cable.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: OnePlus 7 Pro RF cable detection
+title: OnePlus 7 and 7 Pro RF cable detection
 
 maintainers:
   - 0wnerDied <l7z@0b1t.tech>
@@ -24,7 +24,7 @@ properties:
   sense-gpios:
     items:
       - description: RF sense input on the SoC GPIO controller.
-      - description: RF sense input on the PM8009 GPIO controller.
+      - description: RF sense input on the PM8009 or PM8150 GPIO controller.
 
   pinctrl-names:
     const: default
