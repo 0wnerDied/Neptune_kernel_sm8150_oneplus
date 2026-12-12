@@ -13,7 +13,9 @@ select: false
 
 properties:
   $nodename:
-    pattern: "^usb(@.*)?"
+    anyOf:
+      - pattern: "^usb(@.*)?"
+      - const: dwc3@a600000
 
   phys:
     description:
@@ -58,6 +60,18 @@ properties:
       - super-speed-plus-gen2x1
       - super-speed-plus-gen1x2
       - super-speed-plus-gen2x2
+
+if:
+  properties:
+    $nodename:
+      const: dwc3@a600000
+then:
+  properties:
+    compatible:
+      contains:
+        const: snps,dwc3
+  required:
+    - compatible
 
 additionalProperties: true
 
