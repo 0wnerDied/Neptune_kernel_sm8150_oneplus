@@ -16,6 +16,10 @@ description:
   array, is programmable through an I2C interface, and outputs image data
   through MIPI CSI-2.
 
+  On the OnePlus 7 the same connector can carry the two-lane IMX520
+  module. Both sensors answer at 0x10. The chip ID selects the active
+  lanes and the address of the attached calibration EEPROM.
+
 allOf:
   - $ref: /schemas/media/video-interface-devices.yaml#
   - if:
@@ -34,6 +38,27 @@ allOf:
         vdig-enable-gpios: false
         nvmem: false
         nvmem-names: false
+  - if:
+      required:
+        - reg-names
+    then:
+      properties:
+        reg:
+          items:
+            - items:
+                - const: 0x10
+            - items:
+                - const: 0x51
+            - items:
+                - const: 0x54
+        nvmem: false
+        nvmem-names: false
+      required:
+        - vdig-enable-gpios
+    else:
+      properties:
+        reg:
+          maxItems: 1
 
 properties:
   compatible:
@@ -44,7 +69,17 @@ properties:
           - const: sony,imx471
 
   reg:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: Sensor address
+      - description: OnePlus 7 IMX471 calibration EEPROM
+      - description: OnePlus 7 IMX520 calibration EEPROM
+
+  reg-names:
+    items:
+      - const: sensor
+      - const: imx471-eeprom
+      - const: imx520-eeprom
 
   clocks:
     description: External input clock (19.2 MHz)
