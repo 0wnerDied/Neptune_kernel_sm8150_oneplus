@@ -522,6 +522,11 @@ static const struct regulator_ops rpmh_regulator_xob_ops = {
 	.is_enabled		= rpmh_regulator_is_enabled,
 };
 
+static const struct rpmh_vreg_hw_data rpmh_xob = {
+	.regulator_type = XOB,
+	.ops = &rpmh_regulator_xob_ops,
+};
+
 #define PMIC5_BOB_LINEAR_RANGE	REGULATOR_LINEAR_RANGE(3000000, 0, 31, 32000)
 #define PM8150L_BOB_FIRMWARE_UV	3300000
 
@@ -592,14 +597,22 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 	vreg->rdesc.supply_name = rpmh_data->supply_name;
 	vreg->hw_data = rpmh_data->hw_data;
 
+	/* XOB and VRM resources share the same command DB slave ID. */
+	if (of_property_read_bool(node, "qcom,xob")) {
+		if (rpmh_data->vreg_hw_type != LDO && rpmh_data->vreg_hw_type != SMPS)
+			return dev_err_probe(dev, -EINVAL, "%pOFn: invalid XOB type\n", node);
+
+		vreg->hw_data = &rpmh_xob;
+	}
+
 	vreg->enabled = -EINVAL;
 	vreg->voltage_selector = -ENOTRECOVERABLE;
 	vreg->mode = REGULATOR_MODE_INVALID;
 
-	if (rpmh_data->hw_data->n_voltages) {
-		vreg->rdesc.linear_ranges = rpmh_data->hw_data->voltage_ranges;
-		vreg->rdesc.n_linear_ranges = rpmh_data->hw_data->n_linear_ranges;
-		vreg->rdesc.n_voltages = rpmh_data->hw_data->n_voltages;
+	if (vreg->hw_data->n_voltages) {
+		vreg->rdesc.linear_ranges = vreg->hw_data->voltage_ranges;
+		vreg->rdesc.n_linear_ranges = vreg->hw_data->n_linear_ranges;
+		vreg->rdesc.n_voltages = vreg->hw_data->n_voltages;
 	}
 	pm8150l_bob = of_device_is_compatible(dev->of_node, "qcom,pm8150l-rpmh-regulators") &&
 		      !strcmp(rpmh_resource_name, "bobc1");
@@ -642,11 +655,16 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 	     (init_data->constraints.valid_modes_mask & bob_modes) != bob_modes))
 		return dev_err_probe(dev, -EINVAL, "BOB load changes require AUTO and PWM modes\n");
 
-	if (rpmh_data->hw_data->regulator_type == XOB &&
-	    init_data->constraints.min_uV &&
-	    init_data->constraints.min_uV == init_data->constraints.max_uV) {
-		vreg->rdesc.fixed_uV = init_data->constraints.min_uV;
-		vreg->rdesc.n_voltages = 1;
+	if (vreg->hw_data->regulator_type == XOB) {
+		const struct regulation_constraints *constraints = &init_data->constraints;
+
+		if (constraints->min_uV && constraints->min_uV == constraints->max_uV) {
+			vreg->rdesc.fixed_uV = constraints->min_uV;
+			vreg->rdesc.n_voltages = 1;
+		} else if (rpmh_data->vreg_hw_type != VS) {
+			return dev_err_probe(dev, -EINVAL, "%pOFn: XOB requires a fixed voltage\n",
+					     node);
+		}
 	}
 
 	reg_config.dev		= dev;
@@ -676,6 +694,9 @@ static int rpmh_regulator_determine_initial_mode(struct rpmh_vreg *vreg)
 	int ret, pmic_mode, mode;
 	int sts;
 
+	if (vreg->hw_data->regulator_type == XOB)
+		return 0;
+
 	ret = rpmh_read(vreg->dev, &cmd);
 	if (ret) {
 		dev_err(vreg->dev, "failed to read ENABLE status ret = %d\n", ret);
@@ -685,9 +706,6 @@ static int rpmh_regulator_determine_initial_mode(struct rpmh_vreg *vreg)
 
 	sts = cmd.data & RPMH_REGULATOR_ENABLE_MASK;
 	if (!sts)
-		return 0;
-
-	if (vreg->hw_data->regulator_type == XOB)
 		return 0;
 
 	ret = rpmh_regulator_vrm_get_pmic_mode(vreg, &pmic_mode);
@@ -967,12 +985,6 @@ static const struct rpmh_vreg_hw_data pmic4_bob = {
 	.pmic_bypass_mode = PMIC4_BOB_MODE_PASS,
 	.pmic_mode_map = pmic_mode_map_pmic4_bob,
 	.of_map_mode = rpmh_regulator_pmic4_bob_of_map_mode,
-};
-
-static const struct rpmh_vreg_hw_data pmic4_lvs = {
-	.regulator_type = XOB,
-	.ops = &rpmh_regulator_xob_ops,
-	/* LVS hardware does not support voltage or mode configuration. */
 };
 
 static const struct rpmh_vreg_hw_data pmic5_pldo = {
@@ -1294,8 +1306,8 @@ static const struct rpmh_vreg_init_data pm8998_vreg_data[] = {
 	RPMH_VREG("ldo26",  LDO,  26, &pmic4_nldo,      "vdd-l26"),
 	RPMH_VREG("ldo27",  LDO,  27, &pmic4_nldo,      "vdd-l1-l27"),
 	RPMH_VREG("ldo28",  LDO,  28, &pmic4_pldo,      "vdd-l16-l28"),
-	RPMH_VREG("lvs1",   VS,   1,  &pmic4_lvs,       "vin-lvs-1-2"),
-	RPMH_VREG("lvs2",   VS,   2,  &pmic4_lvs,       "vin-lvs-1-2"),
+	RPMH_VREG("lvs1",   VS,   1,  &rpmh_xob,        "vin-lvs-1-2"),
+	RPMH_VREG("lvs2",   VS,   2,  &rpmh_xob,        "vin-lvs-1-2"),
 	{}
 };
 
