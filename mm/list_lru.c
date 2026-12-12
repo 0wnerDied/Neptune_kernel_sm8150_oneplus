@@ -312,10 +312,15 @@ unsigned long list_lru_count_one(struct list_lru *lru,
 	struct list_lru_one *l;
 	long count;
 
-	rcu_read_lock();
-	l = list_lru_from_memcg_idx(lru, nid, memcg_kmem_id(memcg));
-	count = l ? READ_ONCE(l->nr_items) : 0;
-	rcu_read_unlock();
+	/* Only the memcg lookup can return a separately retired node. */
+	if (memcg && list_lru_memcg_aware(lru)) {
+		rcu_read_lock();
+		l = list_lru_from_memcg_idx(lru, nid, memcg_kmem_id(memcg));
+		count = l ? READ_ONCE(l->nr_items) : 0;
+		rcu_read_unlock();
+	} else {
+		count = READ_ONCE(lru->node[nid].lru.nr_items);
+	}
 
 	if (unlikely(count < 0))
 		count = 0;
