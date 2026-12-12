@@ -39,9 +39,6 @@
  */
 #define ZRAM_FLAG_SHIFT (PAGE_SHIFT + 1)
 
-/* Only 2 bits are allowed for comp priority index */
-#define ZRAM_COMP_PRIORITY_MASK	0x3
-
 /* Flags for zram pages (table[page_no].flags) */
 enum zram_pageflags {
 	ZRAM_SAME = ZRAM_FLAG_SHIFT,	/* Page consists the same element */
@@ -117,6 +114,9 @@ struct zram_stats {
 #define ZRAM_SECONDARY_COMP	0U
 #define ZRAM_MAX_COMPS	1U
 #endif
+
+/* A single compressor always uses priority zero. */
+#define ZRAM_COMP_PRIORITY_MASK	(ZRAM_MAX_COMPS - 1)
 
 struct zram {
 	struct zram_table_entry *table;
