@@ -317,6 +317,7 @@ struct pd_mode_data {
  * @req_op_curr: Requested operating current to the port partner
  * @supported: Parter has at least one APDO hence supports PPS
  * @active: PPS mode is active
+ * @accepted: A PPS request was accepted and is awaiting PS_RDY
  */
 struct pd_pps_data {
 	u32 min_volt;
@@ -329,6 +330,7 @@ struct pd_pps_data {
 	u32 req_op_curr;
 	bool supported;
 	bool active;
+	bool accepted;
 };
 
 enum spr_avs_status {
@@ -1298,16 +1300,20 @@ static u32 tcpm_get_current_limit(struct tcpm_port *port)
 	return limit;
 }
 
-static int tcpm_set_current_limit(struct tcpm_port *port, u32 max_ma, u32 mv)
+static void tcpm_publish_current_limit(struct tcpm_port *port, u32 max_ma, u32 mv)
 {
-	int ret = -EOPNOTSUPP;
-
 	tcpm_log(port, "Setting voltage/current limit %u mV %u mA", mv, max_ma);
 
 	port->supply_voltage = mv;
 	port->current_limit = max_ma;
 	power_supply_changed(port->psy);
+}
 
+static int tcpm_set_current_limit(struct tcpm_port *port, u32 max_ma, u32 mv)
+{
+	int ret = -EOPNOTSUPP;
+
+	tcpm_publish_current_limit(port, max_ma, mv);
 	if (port->tcpc->set_current_limit)
 		ret = port->tcpc->set_current_limit(port->tcpc, max_ma, mv);
 
@@ -3785,28 +3791,39 @@ static inline enum tcpm_state hard_reset_state(struct tcpm_port *port);
 static void tcpm_build_sink_contract(const struct tcpm_port *port,
 				     struct tcpm_sink_contract *contract)
 {
-	u32 cur_mv, diff_mv, max_mv, cur_ma;
+	bool pps = port->tcpc->internal_psy ? port->pps_data.accepted : port->pps_data.active;
+	u32 cur_mv = port->supply_voltage ?: VSAFE5V;
+	u32 cur_ma = port->current_limit ?: PD_I_SNK_STBY_MA;
 
-	contract->mode = port->pps_data.active ? TCPM_SINK_CONTRACT_PPS :
-						 TCPM_SINK_CONTRACT_FIXED;
+	contract->mode = pps ? TCPM_SINK_CONTRACT_PPS : TCPM_SINK_CONTRACT_FIXED;
 	contract->mv = port->req_supply_voltage;
 	contract->ma = port->req_current_limit;
 
-	cur_mv = max(port->supply_voltage, (u32)VSAFE5V);
-	diff_mv = cur_mv > port->req_supply_voltage ?
-		  cur_mv - port->req_supply_voltage :
-		  port->req_supply_voltage - cur_mv;
-	cur_ma = port->current_limit ?: PD_P_SNK_STDBY_MW * 1000 / VSAFE5V;
+	if (!pps && port->supply_voltage != contract->mv)
+		cur_ma = min(cur_ma, PD_P_SNK_STDBY_MW * 1000 / max(cur_mv, contract->mv));
+	else if (pps && abs_diff(cur_mv, contract->mv) > 500)
+		cur_ma = min_t(u32, cur_ma, PD_I_SNK_STBY_MA);
 
-	if (!port->pps_data.active &&
-	    port->supply_voltage != port->req_supply_voltage) {
-		max_mv = max(cur_mv, port->req_supply_voltage);
-		cur_ma = min(cur_ma, PD_P_SNK_STDBY_MW * 1000 / max_mv);
-	} else if (port->pps_data.active && diff_mv > 500) {
-		cur_ma = min_t(u32, cur_ma, PD_P_SNK_STDBY_MW * 1000 / VSAFE5V);
-	}
+	contract->standby_ma = min(cur_ma, contract->ma);
+}
 
-	contract->standby_ma = min(cur_ma, port->req_current_limit);
+static int tcpm_check_pps_request(struct tcpm_port *port)
+{
+	struct tcpm_sink_contract contract = {
+		.mode = TCPM_SINK_CONTRACT_PPS,
+		.mv = port->pps_data.req_out_volt,
+		.ma = port->pps_data.req_op_curr,
+	};
+
+	if (!port->registered || !port->attached || !port->explicit_contract ||
+	    !port->vbus_charge || !port->vbus_present || port->pwr_role != TYPEC_SINK)
+		return -ENOTCONN;
+	if (!port->sink_contract_ops || !port->sink_contract_ops->check ||
+	    !port->sink_contract_ops->prepare)
+		return -EOPNOTSUPP;
+
+	contract.standby_ma = min(port->current_limit, contract.ma);
+	return port->sink_contract_ops->check(port->sink_contract_data, &contract);
 }
 
 static bool tcpm_prepare_sink_contract(struct tcpm_port *port)
@@ -3824,6 +3841,8 @@ static bool tcpm_prepare_sink_contract(struct tcpm_port *port)
 		return true;
 
 	tcpm_log(port, "Failed to prepare sink contract: %d", ret);
+	if (port->tcpc->internal_psy)
+		tcpm_aug_supply_req_complete(port, ret);
 	tcpm_set_state(port, hard_reset_state(port), 0);
 	return false;
 }
@@ -3836,7 +3855,16 @@ static bool tcpm_apply_sink_contract(struct tcpm_port *port)
 	if (!port->sink_contract_ops)
 		return true;
 
-	tcpm_build_sink_contract(port, &contract);
+	/* A charger probing late must inherit the confirmed contract. */
+	if (port->tcpc->internal_psy && port->state != SNK_TRANSITION_SINK &&
+	    port->state != SNK_TRANSITION_SINK_VBUS) {
+		contract.mode = port->pps_data.active ? TCPM_SINK_CONTRACT_PPS :
+							TCPM_SINK_CONTRACT_FIXED;
+		contract.mv = port->supply_voltage;
+		contract.ma = port->current_limit;
+	} else {
+		tcpm_build_sink_contract(port, &contract);
+	}
 	contract.standby_ma = contract.ma;
 	ret = port->sink_contract_ops->apply(port->sink_contract_data,
 					     &contract);
@@ -3846,8 +3874,56 @@ static bool tcpm_apply_sink_contract(struct tcpm_port *port)
 	}
 
 	tcpm_log(port, "Failed to apply sink contract: %d", ret);
+	if (port->tcpc->internal_psy)
+		tcpm_aug_supply_req_complete(port, ret);
 	tcpm_set_state(port, hard_reset_state(port), 0);
 	return false;
+}
+
+static void tcpm_publish_pps(struct pd_pps_data *pps)
+{
+	pps->min_volt = pps->req_min_volt;
+	pps->max_volt = pps->req_max_volt;
+	pps->max_curr = pps->req_max_curr;
+	pps->active = true;
+}
+
+static bool tcpm_commit_sink_contract(struct tcpm_port *port, bool waited_vbus)
+{
+	u32 ma = port->req_current_limit, mv = port->req_supply_voltage;
+	int ret;
+
+	if (port->tcpc->internal_psy && port->pps_data.accepted &&
+	    (!port->registered || !port->sink_contract_ops || !port->vbus_charge)) {
+		tcpm_aug_supply_req_complete(port, -ENOTCONN);
+		tcpm_set_state(port, hard_reset_state(port), 0);
+		return false;
+	}
+
+	if (!tcpm_apply_sink_contract(port))
+		return false;
+
+	if (port->tcpc->internal_psy) {
+		if (port->tcpc->set_current_limit) {
+			ret = port->tcpc->set_current_limit(port->tcpc, ma, mv);
+			if (ret) {
+				tcpm_aug_supply_req_complete(port, ret);
+				tcpm_set_state(port, hard_reset_state(port), 0);
+				return false;
+			}
+		}
+
+		if (port->pps_data.accepted)
+			tcpm_publish_pps(&port->pps_data);
+		else
+			port->pps_data.active = false;
+		port->pps_data.accepted = false;
+		tcpm_publish_current_limit(port, ma, mv);
+	} else if (!waited_vbus || port->sink_contract_ops) {
+		tcpm_set_current_limit(port, ma, mv);
+	}
+	port->explicit_contract = true;
+	return true;
 }
 
 static void tcpm_release_sink_contract(struct tcpm_port *port)
@@ -3890,12 +3966,8 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		switch (port->state) {
 		case SNK_TRANSITION_SINK:
 			if (port->vbus_present) {
-				if (!tcpm_apply_sink_contract(port))
+				if (!tcpm_commit_sink_contract(port, false))
 					break;
-				tcpm_set_current_limit(port,
-						       port->req_current_limit,
-						       port->req_supply_voltage);
-				port->explicit_contract = true;
 				tcpm_set_auto_vbus_discharge_threshold(port,
 								       TYPEC_PWR_MODE_PD,
 								       port->pps_data.active,
@@ -4027,18 +4099,21 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 	case PD_CTRL_ACCEPT:
 		switch (port->state) {
 		case SNK_NEGOTIATE_CAPABILITIES:
-			port->pps_data.active = false;
+			port->pps_data.accepted = false;
+			if (!port->tcpc->internal_psy)
+				port->pps_data.active = false;
 			port->spr_avs_data.active = false;
 			tcpm_set_state(port, SNK_TRANSITION_SINK, 0);
 			break;
 		case SNK_NEGOTIATE_PPS_CAPABILITIES:
-			port->pps_data.active = true;
-			port->pps_data.min_volt = port->pps_data.req_min_volt;
-			port->pps_data.max_volt = port->pps_data.req_max_volt;
-			port->pps_data.max_curr = port->pps_data.req_max_curr;
 			port->req_supply_voltage = port->pps_data.req_out_volt;
 			port->req_current_limit = port->pps_data.req_op_curr;
-			power_supply_changed(port->psy);
+			if (port->tcpc->internal_psy) {
+				port->pps_data.accepted = true;
+			} else {
+				tcpm_publish_pps(&port->pps_data);
+				power_supply_changed(port->psy);
+			}
 			tcpm_set_state(port, SNK_TRANSITION_SINK, 0);
 			break;
 		case SNK_NEGOTIATE_SPR_AVS_CAPABILITIES:
@@ -5127,6 +5202,8 @@ static int tcpm_pd_send_aug_supply_request(struct tcpm_port *port,
 
 	if (type == PD_PPS) {
 		ret = tcpm_pd_build_pps_request(port, &rdo);
+		if (!ret && port->tcpc->internal_psy)
+			ret = tcpm_check_pps_request(port);
 	} else if (type == PD_SPR_AVS) {
 		ret = tcpm_pd_build_spr_avs_request(port, &rdo);
 	} else {
@@ -6200,7 +6277,8 @@ static void run_state_machine(struct tcpm_port *port)
 			 * to standby.
 			 */
 		} else {
-			if (port->supply_voltage != port->req_supply_voltage &&
+			if (!(port->tcpc->internal_psy && port->sink_contract_ops) &&
+			    port->supply_voltage != port->req_supply_voltage &&
 			    !port->pps_data.active &&
 			    (port->current_limit * port->supply_voltage / 1000 >
 			     PD_P_SNK_STDBY_MW)) {
@@ -7047,12 +7125,8 @@ static void _tcpm_pd_vbus_on(struct tcpm_port *port)
 
 	switch (port->state) {
 	case SNK_TRANSITION_SINK_VBUS:
-		if (!tcpm_apply_sink_contract(port))
+		if (!tcpm_commit_sink_contract(port, true))
 			break;
-		if (port->sink_contract_ops)
-			tcpm_set_current_limit(port, port->req_current_limit,
-					       port->req_supply_voltage);
-		port->explicit_contract = true;
 		tcpm_set_state(port, SNK_READY, 0);
 		break;
 	case SNK_DISCOVERY:
@@ -9360,7 +9434,7 @@ static void tcpm_unregister_sink_contract(void *data)
  * devm_tcpm_register_sink_contract_ops - Register sink contract transition ops
  * @dev: charger consuming the port power supply
  * @supplier: TCPM power supply linked as a supplier of @dev
- * @ops: prepare, apply, and release callbacks for sink contracts
+ * @ops: check, prepare, apply, and release callbacks for sink contracts
  * @data: context for @ops
  *
  * TCPM serializes @ops with role and policy changes. Callbacks may sleep and
@@ -9395,7 +9469,8 @@ int devm_tcpm_register_sink_contract_ops(struct device *dev,
 	port->sink_contract_ops = ops;
 	port->sink_contract_data = data;
 	if (port->pwr_role == TYPEC_SINK && port->explicit_contract &&
-	    port->vbus_charge && port->vbus_present)
+	    port->vbus_charge && port->vbus_present &&
+	    port->state != SNK_TRANSITION_SINK && port->state != SNK_TRANSITION_SINK_VBUS)
 		tcpm_apply_sink_contract(port);
 
 	return 0;
@@ -9430,7 +9505,8 @@ static int devm_tcpm_psy_register(struct tcpm_port *port)
 	port->psy_desc.num_properties = ARRAY_SIZE(tcpm_psy_props);
 	port->psy_desc.get_property = tcpm_psy_get_prop;
 	port->psy_desc.set_property = tcpm_psy_set_prop;
-	port->psy_desc.property_is_writeable = tcpm_psy_prop_writeable;
+	if (!port->tcpc->internal_psy)
+		port->psy_desc.property_is_writeable = tcpm_psy_prop_writeable;
 
 	port->usb_type = POWER_SUPPLY_USB_TYPE_C;
 

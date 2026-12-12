@@ -60,7 +60,8 @@ enum tcpm_transmit_type {
  * struct tcpc_dev - Port configuration and callback functions
  * @fwnode:	Pointer to port fwnode
  * @android_dual_role:	Expose the legacy Android class for this port.
- * @internal_psy:	The charger reports this port to userspace.
+ * @internal_psy:	The charger owns the 5 V sink policy and reports this
+ *			port to userspace. PPS requests require its approval.
  * @get_vbus:	Called to read current VBUS state
  * @get_current_limit:
  *		Optional; called by the tcpm core when configured as a snk
@@ -193,6 +194,8 @@ struct tcpm_sink_contract {
 };
 
 struct tcpm_sink_contract_ops {
+	/* Check an internal PPS request before sending it to the source. */
+	int (*check)(void *data, const struct tcpm_sink_contract *contract);
 	int (*prepare)(void *data, const struct tcpm_sink_contract *contract);
 	int (*apply)(void *data, const struct tcpm_sink_contract *contract);
 	void (*release)(void *data);
