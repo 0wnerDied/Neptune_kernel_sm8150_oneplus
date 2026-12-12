@@ -14,6 +14,9 @@
 #include <linux/memblock.h>
 #include <linux/mm.h>
 #include <linux/namei.h>
+#include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
+#include <linux/oneplus/boot_mode.h>
 #include <linux/overflow.h>
 #include <linux/security.h>
 #include <linux/slab.h>
@@ -758,12 +761,30 @@ static int __init skip_initramfs_param(char *str)
 }
 __setup("skip_initramfs", skip_initramfs_param);
 
+bool __init initramfs_uses_android_root(void)
+{
+	struct device_node *fstab __free(device_node) =
+		of_find_node_by_path("/firmware/android/fstab");
+
+	/* H.41 has a recovery fstab in its ramdisk even on normal boots. */
+	return do_skip_initramfs && oneplus_sm8150_machine() &&
+	       of_device_is_available(fstab) &&
+	       of_device_is_compatible(fstab, "android,fstab") &&
+	       (!IS_BUILTIN(CONFIG_ONEPLUS_BOOT_MODE) ||
+		get_boot_mode() != MSM_BOOT_MODE__RECOVERY);
+}
+
 static void __init unpack_initramfs(async_cookie_t cookie)
 {
 	/* Load the built in initramfs */
 	char *err = unpack_to_rootfs(__initramfs_start, __initramfs_size);
 	if (err)
 		panic_show_mem("%s", err); /* Failed to decompress INTERNAL initramfs */
+
+	if (IS_ENABLED(CONFIG_INITRAMFS_IGNORE_SKIP_FLAG) && initramfs_uses_android_root()) {
+		pr_info("Skipping recovery initramfs for Android system-as-root\n");
+		return;
+	}
 
 	if (do_skip_initramfs && !IS_ENABLED(CONFIG_INITRAMFS_IGNORE_SKIP_FLAG)) {
 		if (initrd_start && !IS_ENABLED(CONFIG_INITRAMFS_FORCE)) {
