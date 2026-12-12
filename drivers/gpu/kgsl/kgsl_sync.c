@@ -13,16 +13,16 @@
 #include "kgsl_gmu_core.h"
 #include "kgsl_sync.h"
 
-const struct dma_fence_ops kgsl_sync_fence_ops;
+static const struct dma_fence_ops kgsl_sync_fence_ops;
 static const struct dma_fence_ops kgsl_syncsource_fence_ops;
 
 /* Only allow a single log in a second */
 static DEFINE_RATELIMIT_STATE(_rs, HZ, 1);
 
 /* List of hardware fences that haven't been destroyed */
-struct list_head hw_fence_list;
+static struct list_head hw_fence_list;
 /* Spinlock to protect access to hw_fence_list */
-spinlock_t hw_fence_list_lock;
+static spinlock_t hw_fence_list_lock;
 
 static void destroy_all_hw_fences(void);
 static void _hw_fence_destroy(struct kgsl_sync_fence *kfence);
@@ -601,8 +601,7 @@ out:
 
 void kgsl_sync_timeline_value_str(struct dma_fence *fence, char *str, int size)
 {
-	struct kgsl_sync_fence *kfence = (struct kgsl_sync_fence *)fence;
-	struct kgsl_sync_timeline *ktimeline = kfence->parent;
+	struct kgsl_sync_timeline *ktimeline;
 	struct kgsl_context *context = NULL;
 	unsigned long flags;
 	int ret = 0;
@@ -610,9 +609,10 @@ void kgsl_sync_timeline_value_str(struct dma_fence *fence, char *str, int size)
 	unsigned int timestamp_retired;
 	unsigned int timestamp_queued;
 
-	if (fence->ops != &kgsl_sync_fence_ops)
+	if (!is_kgsl_fence(fence))
 		return;
 
+	ktimeline = container_of(fence, struct kgsl_sync_fence, fence)->parent;
 	if (!kref_get_unless_zero(&ktimeline->kref))
 		return;
 	if (!ktimeline->device)
@@ -754,7 +754,7 @@ void kgsl_sync_timeline_put(struct kgsl_sync_timeline *ktimeline)
 		kref_put(&ktimeline->kref, kgsl_sync_timeline_destroy);
 }
 
-const struct dma_fence_ops kgsl_sync_fence_ops = {
+static const struct dma_fence_ops kgsl_sync_fence_ops = {
 	.get_driver_name = kgsl_sync_fence_driver_name,
 	.get_timeline_name = kgsl_sync_timeline_name,
 	.enable_signaling = kgsl_enable_signaling,
@@ -778,10 +778,7 @@ static void kgsl_sync_fence_callback(struct dma_fence *fence,
 
 bool is_kgsl_fence(struct dma_fence *f)
 {
-	if (f->ops == &kgsl_sync_fence_ops)
-		return true;
-
-	return false;
+	return rcu_access_pointer(f->ops) == &kgsl_sync_fence_ops;
 }
 
 void kgsl_hw_fence_destroy(struct kgsl_sync_fence *kfence)
@@ -871,15 +868,15 @@ static int kgsl_get_fence_value_str(struct dma_fence *fence, char *buf, size_t s
 {
 	int len = 0;
 
-	if (!fence || !fence->ops || !buf)
+	if (!fence || !buf)
 		return 0;
 
-	if (fence->ops == &kgsl_sync_fence_ops) {
+	if (is_kgsl_fence(fence)) {
 		len += scnprintf(buf + len, size - len, ": ");
 		kgsl_sync_fence_value_str(fence, buf + len, size - len);
 	}
 
-	if (fence->ops == &kgsl_syncsource_fence_ops) {
+	if (rcu_access_pointer(fence->ops) == &kgsl_syncsource_fence_ops) {
 		len += scnprintf(buf + len, size - len, ": ");
 		kgsl_syncsource_fence_value_str(fence, buf + len, size - len);
 	}
@@ -890,11 +887,16 @@ static int kgsl_get_fence_value_str(struct dma_fence *fence, char *buf, size_t s
 
 void kgsl_get_fence_name(struct dma_fence *f, char *name, u32 max_size)
 {
-	int len = scnprintf(name, max_size, "%s %s", f->ops->get_driver_name(f),
-			f->ops->get_timeline_name(f));
+	const char __rcu *driver;
+	const char __rcu *timeline;
+	int len;
 
-	len += kgsl_get_fence_value_str(f, name + len, max_size - len);
-
+	guard(rcu)();
+	driver = dma_fence_driver_name(f);
+	timeline = dma_fence_timeline_name(f);
+	len = scnprintf(name, max_size, "%s %s", rcu_dereference(driver),
+			rcu_dereference(timeline));
+	kgsl_get_fence_value_str(f, name + len, max_size - len);
 }
 
 void kgsl_get_fence_info(struct kgsl_drawobj_sync_event *event)

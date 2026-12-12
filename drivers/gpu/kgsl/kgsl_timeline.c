@@ -311,10 +311,10 @@ void kgsl_fence_timeline_value_str(struct dma_fence *fence, char *value, size_t 
 #else
 void kgsl_fence_timeline_value_str(struct dma_fence *fence, char *value, size_t size)
 {
-	if (!fence || !fence->ops || !value || !size)
+	if (!fence || !value || !size)
 		return;
 
-	if (fence->ops == &timeline_fence_ops)
+	if (rcu_access_pointer(fence->ops) == &timeline_fence_ops)
 		timeline_get_value_str(fence, value, size);
 	else
 		kgsl_sync_timeline_value_str(fence, value, size);

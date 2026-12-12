@@ -200,13 +200,16 @@ static void syncobj_timer(struct timer_list *t)
 			int j;
 			struct event_timeline_info *info = event->priv;
 			struct dma_fence *fence = event->fence;
-			bool retired = false;
-			bool signaled = test_bit(DMA_FENCE_FLAG_SIGNALED_BIT,
-					&fence->flags);
+			bool retired, signaled;
 			const char *str = NULL;
 
-			if (fence->ops->signaled && fence->ops->signaled(fence))
-				retired = true;
+			scoped_guard(rcu) {
+				const struct dma_fence_ops *ops = rcu_dereference(fence->ops);
+
+				signaled = dma_fence_test_signaled_flag(fence);
+				retired = signaled ||
+					(ops && ops->signaled && ops->signaled(fence));
+			}
 
 			if (!retired)
 				str = "not retired";
@@ -307,9 +310,12 @@ static void trace_syncpoint_timeline_fence(struct kgsl_drawobj_sync *syncobj,
 	for (i = 0; i < num_fences; i++) {
 		char fence_name[KGSL_FENCE_NAME_LEN];
 
-		snprintf(fence_name, sizeof(fence_name), "%s:%llu",
-			fences[i]->ops->get_timeline_name(fences[i]),
-			fences[i]->seqno);
+		scoped_guard(rcu) {
+			const char __rcu *timeline = dma_fence_timeline_name(fences[i]);
+
+			snprintf(fence_name, sizeof(fence_name), "%s:%llu",
+				 rcu_dereference(timeline), fences[i]->seqno);
+		}
 		if (expire) {
 			trace_syncpoint_fence_expire(syncobj, fence_name);
 			log_kgsl_syncpoint_fence_expire_event(
