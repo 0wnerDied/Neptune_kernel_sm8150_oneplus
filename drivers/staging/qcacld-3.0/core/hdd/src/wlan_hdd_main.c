@@ -14393,7 +14393,7 @@ memdump_deinit:
 
 	if (cds_is_fw_down())
 		hdd_err("Not setting the complete event as fw is down");
-	else
+	else if (pld_get_bus_type(hdd_ctx->parent_dev) != PLD_BUS_TYPE_SNOC)
 		hdd_start_complete(errno);
 
 	hdd_exit();

@@ -160,6 +160,7 @@ struct wlfw_fw_version_info {
 struct icnss_priv {
 	struct platform_device *pdev;
 	struct icnss_driver_ops *ops;
+	int fw_init_error;
 	struct ce_irq_list ce_irq_list[ICNSS_MAX_IRQ_REGISTRATIONS];
 	struct icnss_vreg_info vregs[ICNSS_VREG_COUNT];
 	struct icnss_clk_info clks[ICNSS_CLK_COUNT];

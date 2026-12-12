@@ -358,6 +358,7 @@ enum pld_wlan_time_sync_trigger_type {
 /**
  * struct pld_driver_ops - driver callback functions
  * @probe: required operation, will be called when device is detected
+ * @probe_failed: optional notification when asynchronous probe fails
  * @remove: required operation, will be called when device is removed
  * @idle_shutdown: required operation, will be called when device is doing
  *                 idle shutdown after interface inactivity timer has fired
@@ -388,6 +389,7 @@ struct pld_driver_ops {
 	int (*probe)(struct device *dev,
 		     enum pld_bus_type bus_type,
 		     void *bdev, void *id);
+	void (*probe_failed)(int error);
 	void (*remove)(struct device *dev,
 		       enum pld_bus_type bus_type);
 	int (*idle_shutdown)(struct device *dev,

@@ -2016,8 +2016,9 @@ static int wlan_hdd_pld_runtime_resume(struct device *dev,
 }
 #endif
 
-struct pld_driver_ops wlan_drv_ops = {
+static struct pld_driver_ops wlan_drv_ops = {
 	.probe      = wlan_hdd_pld_probe,
+	.probe_failed = hdd_start_complete,
 	.remove     = wlan_hdd_pld_remove,
 	.idle_shutdown = wlan_hdd_pld_idle_shutdown,
 	.idle_restart = wlan_hdd_pld_idle_restart,

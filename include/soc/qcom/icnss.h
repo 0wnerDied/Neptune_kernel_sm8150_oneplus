@@ -42,6 +42,7 @@ struct icnss_driver_ops {
 	unsigned long drv_state;
 	struct device_driver driver;
 	int (*probe)(struct device *dev);
+	void (*probe_failed)(int error);
 	void (*remove)(struct device *dev);
 	void (*shutdown)(struct device *dev);
 	int (*reinit)(struct device *dev);

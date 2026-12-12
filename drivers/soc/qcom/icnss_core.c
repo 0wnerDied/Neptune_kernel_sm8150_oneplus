@@ -708,7 +708,7 @@ static int icnss_driver_event_register_driver(struct icnss_priv *priv,
 
 	if (!test_bit(ICNSS_FW_READY, &priv->state)) {
 		pr_debug("FW not ready yet, state 0x%lx\n", priv->state);
-		return 0;
+		return priv->fw_init_error;
 	}
 
 	return icnss_call_driver_probe(priv);
@@ -836,6 +836,33 @@ static int icnss_driver_event_idle_restart(struct icnss_priv *priv)
 	return ret;
 }
 
+static void icnss_probe_result(struct icnss_priv *priv, enum icnss_driver_event_type type,
+			       int ret)
+{
+	/* WLFW discovery can finish before userspace requests WLAN. */
+	switch (type) {
+	case ICNSS_DRIVER_EVENT_SERVER_ARRIVE:
+		priv->fw_init_error = ret;
+		break;
+	case ICNSS_DRIVER_EVENT_FW_READY_IND:
+		priv->fw_init_error = 0;
+		break;
+	case ICNSS_DRIVER_EVENT_REGISTER_DRIVER:
+		if (ret == -EEXIST)
+			return;
+		break;
+	default:
+		return;
+	}
+
+	if (ret >= 0 || !priv->ops || !priv->ops->probe_failed ||
+	    test_bit(ICNSS_DRIVER_PROBED, &priv->state))
+		return;
+
+	/* icnss_call_driver_probe() has already exhausted its retries. */
+	priv->ops->probe_failed(ret == -EPROBE_DEFER ? -EAGAIN : ret);
+}
+
 static void icnss_driver_event_work(struct work_struct *work)
 {
 	struct icnss_priv *priv = container_of(work, struct icnss_priv, event_work);
@@ -887,6 +914,7 @@ static void icnss_driver_event_work(struct work_struct *work)
 			break;
 		}
 
+		icnss_probe_result(priv, event->type, ret);
 		icnss_wake_put(&priv->wake, &priv->pdev->dev);
 
 		if (event->sync) {

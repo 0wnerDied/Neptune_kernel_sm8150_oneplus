@@ -94,11 +94,20 @@ static int pld_snoc_probe(struct device *dev)
 	if (ret)
 		goto out;
 
-	return pld_context->ops->probe(dev, PLD_BUS_TYPE_SNOC,
-				       NULL, NULL);
+	ret = pld_context->ops->probe(dev, PLD_BUS_TYPE_SNOC, NULL, NULL);
+	if (ret)
+		pld_del_dev(pld_context, dev);
 
 out:
 	return ret;
+}
+
+static void pld_snoc_probe_failed(int error)
+{
+	struct pld_context *ctx = pld_get_global_context();
+
+	if (ctx && ctx->ops && ctx->ops->probe_failed)
+		ctx->ops->probe_failed(error);
 }
 
 /**
@@ -323,9 +332,10 @@ out:
 #define PLD_SNOC_OPS_NAME "pld_snoc"
 #endif
 
-struct icnss_driver_ops pld_snoc_ops = {
+static struct icnss_driver_ops pld_snoc_ops = {
 	.name       = PLD_SNOC_OPS_NAME,
 	.probe      = pld_snoc_probe,
+	.probe_failed = pld_snoc_probe_failed,
 	.remove     = pld_snoc_remove,
 	.shutdown   = pld_snoc_shutdown,
 	.reinit     = pld_snoc_reinit,
