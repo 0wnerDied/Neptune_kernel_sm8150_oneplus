@@ -19,7 +19,7 @@ int guacamole_sm8150_revision(void)
 	size_t size;
 	u32 major;
 
-	if (!IS_BUILTIN(CONFIG_QCOM_SMEM) || !of_machine_is_compatible("oneplus,guacamole"))
+	if (!IS_BUILTIN(CONFIG_QCOM_SMEM) || !oneplus_sm8150_machine())
 		return -ENODEV;
 
 	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
@@ -115,7 +115,7 @@ static int __init guacamole_partial_goods_init(void)
 {
 	int soc;
 
-	if (!of_machine_is_compatible("oneplus,guacamole"))
+	if (!oneplus_sm8150_machine())
 		return 0;
 
 	soc = of_get_flat_dt_subnode_by_name(of_get_flat_dt_root(), "soc");
