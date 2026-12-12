@@ -201,6 +201,17 @@ config INPUT_PF1550_ONKEY
 	  To compile this driver as a module, choose M here. The module will be
 	  called pf1550-onkey.
 
+config INPUT_PM8150B_HAPTICS
+	tristate "Qualcomm PM8150B LRA haptics"
+	depends on MFD_SPMI_PMIC && REGULATOR
+	help
+	  Support linear resonant actuators connected to the PM8150B
+	  haptics block. The driver exposes constant and board-defined
+	  effects via the input force feedback interface.
+
+	  To compile this driver as a module, choose M here. The module
+	  will be called pm8150b-haptics.
+
 config INPUT_PM8941_PWRKEY
 	tristate "Qualcomm PM8941 power key support"
 	depends on MFD_SPMI_PMIC
