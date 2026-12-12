@@ -14,7 +14,6 @@
 #include <linux/platform_device.h>
 #include <linux/qcom_early_wdt.h>
 #include <linux/reboot.h>
-#include <linux/sched/debug.h>
 #include <linux/watchdog.h>
 
 enum wdt_reg {
@@ -114,12 +113,10 @@ static int qcom_wdt_ping(struct watchdog_device *wdd)
 {
 	struct qcom_wdt *wdt = to_qcom_wdt(wdd);
 
-	if (qcom_early_wdt_userspace_stalled()) {
+	if (qcom_early_wdt_expire_boot_rescue()) {
 		writel(1, wdt_addr(wdt, WDT_RST));
-		pr_emerg("qcom-wdt: userspace boot stall, dumping blocked tasks\n");
-		show_state_filter(TASK_UNINTERRUPTIBLE);
-		qcom_pon_set_bootloader_mode();
 		qcom_early_wdt_set_fastboot_cookie();
+		qcom_pon_set_bootloader_mode();
 		reboot_mode = REBOOT_WARM;
 		panic("qcom-wdt: userspace boot stall");
 	}

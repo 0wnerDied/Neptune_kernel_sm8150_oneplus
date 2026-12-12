@@ -92,7 +92,14 @@ static void __iomem *early_pon_wr_base;
 static void __iomem *early_pon_rd_base;
 static int early_wdt_irq;
 static atomic_t early_wdt_active = ATOMIC_INIT(0);
-static atomic_t boot_rescue_armed = ATOMIC_INIT(0);
+
+enum boot_rescue_state {
+	BOOT_RESCUE_IDLE,
+	BOOT_RESCUE_ARMED,
+	BOOT_RESCUE_EXPIRED,
+};
+
+static atomic_t boot_rescue = ATOMIC_INIT(BOOT_RESCUE_IDLE);
 
 static int qcom_early_pon_wait_done(void __iomem *chan)
 {
@@ -409,17 +416,22 @@ void qcom_early_wdt_handoff(void)
 
 void qcom_early_wdt_cancel_boot_rescue(void)
 {
-	if (atomic_xchg(&boot_rescue_armed, 0))
+	if (atomic_cmpxchg(&boot_rescue, BOOT_RESCUE_ARMED, BOOT_RESCUE_IDLE) ==
+	    BOOT_RESCUE_ARMED)
 		pr_info("qcom-early-wdt: userspace alive, boot rescue disarmed\n");
 }
 EXPORT_SYMBOL_GPL(qcom_early_wdt_cancel_boot_rescue);
 
-bool qcom_early_wdt_userspace_stalled(void)
+bool qcom_early_wdt_expire_boot_rescue(void)
 {
-	if (!atomic_read(&boot_rescue_armed) || !boot_rescue_sec)
+	unsigned int timeout = READ_ONCE(boot_rescue_sec);
+
+	if (!timeout || atomic_read(&boot_rescue) != BOOT_RESCUE_ARMED ||
+	    ktime_get_boottime_seconds() < timeout)
 		return false;
 
-	return ktime_get_boottime_seconds() >= boot_rescue_sec;
+	return atomic_cmpxchg(&boot_rescue, BOOT_RESCUE_ARMED, BOOT_RESCUE_EXPIRED) ==
+	       BOOT_RESCUE_ARMED;
 }
 
 static void qcom_early_wdt_show_init(void)
@@ -446,8 +458,10 @@ static int qcom_early_wdt_panic_notify(struct notifier_block *nb,
 	qcom_early_pon_arm_fastboot();
 	qcom_early_wdt_set_fastboot_cookie();
 
-	if (atomic_read(&early_wdt_active))
+	if (atomic_read(&early_wdt_active) || atomic_read(&boot_rescue) == BOOT_RESCUE_EXPIRED)
 		qcom_early_wdt_show_init();
+	if (atomic_read(&boot_rescue) == BOOT_RESCUE_EXPIRED)
+		show_state_filter(TASK_UNINTERRUPTIBLE);
 
 	ramoops_boot_trace("!!! PANIC: %s\n",
 			   data ? (const char *)data : "unknown");
@@ -527,7 +541,7 @@ static int __init qcom_early_wdt_init(void)
 
 	atomic_set(&early_wdt_active, 1);
 	if (boot_rescue_sec)
-		atomic_set(&boot_rescue_armed, 1);
+		atomic_set(&boot_rescue, BOOT_RESCUE_ARMED);
 
 	ramoops_boot_trace("EARLY_WDT armed bark=%us bite=%us irq=%d rescue=%us\n",
 			   EARLY_WDT_BARK_SEC, EARLY_WDT_BITE_SEC,

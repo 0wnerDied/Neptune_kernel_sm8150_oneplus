@@ -10,13 +10,13 @@ void qcom_early_wdt_pet(void);
 void qcom_early_wdt_handoff(void);
 void qcom_early_wdt_set_fastboot_cookie(void);
 void qcom_early_wdt_cancel_boot_rescue(void);
-bool qcom_early_wdt_userspace_stalled(void);
+bool qcom_early_wdt_expire_boot_rescue(void);
 #else
 static inline void qcom_early_wdt_pet(void) {}
 static inline void qcom_early_wdt_handoff(void) {}
 static inline void qcom_early_wdt_set_fastboot_cookie(void) {}
 static inline void qcom_early_wdt_cancel_boot_rescue(void) {}
-static inline bool qcom_early_wdt_userspace_stalled(void) { return false; }
+static inline bool qcom_early_wdt_expire_boot_rescue(void) { return false; }
 #endif
 
 #if IS_REACHABLE(CONFIG_POWER_RESET_QCOM_PON)
