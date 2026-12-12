@@ -425,7 +425,8 @@ static enum camx_sensor_slot camx_ois_sensor_slot(struct v4l2_subdev *sd)
 {
 	struct device_node *node = dev_of_node(sd->dev);
 
-	if (of_device_is_compatible(node, LC898124EP3_COMPATIBLE))
+	if (of_device_is_compatible(node, LC898124EP3_COMPATIBLE) ||
+	    of_device_is_compatible(node, LC898124EP3_STANDALONE_COMPATIBLE))
 		return CAMX_MAIN_SLOT;
 	if (of_device_is_compatible(node, LC898124EP3_TELEPHOTO_COMPATIBLE))
 		return CAMX_TELEPHOTO_SLOT;

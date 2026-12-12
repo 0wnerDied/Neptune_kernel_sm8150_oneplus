@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * OnePlus 7 Pro LC898124EP3 optical image stabilization.
+ * OnePlus 7 series LC898124EP3 optical image stabilization.
  * The boot ROM protocol follows onsemi's DownloadToEP3 sequence.
  */
 
@@ -45,6 +45,7 @@
 #define LC898124EP3_PM_BURST_SIZE	60
 #define LC898124EP3_DM_BURST_SIZE	60
 
+#define LC898124EP3_SO2821_FW "onsemi/lc898124ep3-guacamoleb-semco.bin"
 #define LC898124EP3_OFILM_FW "onsemi/lc898124ep3-guacamole-ofilm.bin"
 #define LC898124EP3_SEMCO_FW "onsemi/lc898124ep3-guacamole-semco.bin"
 #define LC898124EP3_SEMCO_BMI160_FW "onsemi/lc898124ep3-guacamole-semco-bmi160.bin"
@@ -72,6 +73,28 @@ struct lc898124ep3_program {
 	u32 dma_checksum;
 	u32 dmb_checksum;
 	u8 digest[SHA256_DIGEST_SIZE];
+};
+
+/* Standalone SO2821 with its own LSM6DSM, OnePlus project 18857. */
+static const struct lc898124ep3_program lc898124ep3_so2821 = {
+	.name = LC898124EP3_SO2821_FW,
+	.module = "imx586_lc898124ep3_ois",
+	.vendor_id = 0x0003,
+	.module_id = 0x0002,
+	.gyro = LC898124EP3_GYRO_LSM6DSM,
+	.gyro_yx = S32_MAX,
+	.pm_words = 1974,
+	.dma_words = 21,
+	.dmb_words = 294,
+	.pm_checksum = 0x000b88ee,
+	.dma_checksum = 0x0800650d,
+	.dmb_checksum = 0xe78c993e,
+	.digest = {
+		0xd1, 0x73, 0xea, 0xcf, 0x7b, 0xb7, 0xf5, 0xa3,
+		0xfb, 0xd7, 0xd8, 0x4c, 0xb4, 0xeb, 0xcc, 0x95,
+		0x4e, 0xa1, 0x8d, 0x3a, 0xc7, 0xcb, 0x14, 0x95,
+		0x11, 0xc7, 0x88, 0x1c, 0x65, 0x7c, 0x2d, 0xa3,
+	},
 };
 
 static const struct lc898124ep3_program lc898124ep3_programs[] = {
@@ -449,7 +472,15 @@ static int lc898124ep3_select_program(struct lc898124ep3 *ois)
 	}
 
 	vendor_id = get_unaligned_le16(header);
-	program = lc898124ep3_find_program(vendor_id, ois->gyro);
+	program = device_get_match_data(dev);
+	if (program) {
+		if (program->vendor_id != vendor_id || program->gyro != ois->gyro) {
+			ret = -ENODEV;
+			goto put_eeprom;
+		}
+	} else {
+		program = lc898124ep3_find_program(vendor_id, ois->gyro);
+	}
 	if (!program) {
 		ret = -ENODEV;
 		goto put_eeprom;
@@ -684,7 +715,8 @@ lc898124ep3_bmi160_fallback(const struct lc898124ep3 *ois,
 {
 	const struct lc898124ep3_program *fallback;
 
-	if (ois->gyro_explicit || READ_ONCE(ois->gyro) != LC898124EP3_GYRO_LSM6DSM ||
+	if (program == &lc898124ep3_so2821 || ois->gyro_explicit ||
+	    READ_ONCE(ois->gyro) != LC898124EP3_GYRO_LSM6DSM ||
 	    program->gyro != LC898124EP3_GYRO_LSM6DSM)
 		return NULL;
 
@@ -915,6 +947,7 @@ static DEFINE_RUNTIME_DEV_PM_OPS(lc898124ep3_pm_ops, lc898124ep3_runtime_suspend
 
 static const struct of_device_id lc898124ep3_of_match[] = {
 	{ .compatible = LC898124EP3_COMPATIBLE },
+	{ .compatible = LC898124EP3_STANDALONE_COMPATIBLE, .data = &lc898124ep3_so2821 },
 	{ .compatible = LC898124EP3_TELEPHOTO_COMPATIBLE },
 	{ .compatible = "" },
 };
@@ -932,8 +965,9 @@ static struct i2c_driver lc898124ep3_driver = {
 };
 module_i2c_driver(lc898124ep3_driver);
 
-MODULE_DESCRIPTION("OnePlus 7 Pro LC898124EP3 OIS driver");
+MODULE_DESCRIPTION("OnePlus 7 series LC898124EP3 OIS driver");
 MODULE_LICENSE("GPL");
+MODULE_FIRMWARE(LC898124EP3_SO2821_FW);
 MODULE_FIRMWARE(LC898124EP3_OFILM_FW);
 MODULE_FIRMWARE(LC898124EP3_SEMCO_FW);
 MODULE_FIRMWARE(LC898124EP3_SEMCO_BMI160_FW);
