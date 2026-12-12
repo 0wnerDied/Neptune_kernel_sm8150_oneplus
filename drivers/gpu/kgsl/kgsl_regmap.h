@@ -202,7 +202,7 @@ void kgsl_regmap_bulk_write(struct kgsl_regmap *regmap, u32 offset,
 		const void *data, int dwords);
 
 /**
- * kgsl_regmap_bulk_read - Read an array of values to a I/O region
+ * kgsl_regmap_bulk_read - Read an array of values from an I/O region
  * @regmap: The regmap to read from
  * @offset: The dword offset to start reading from
  * @data: The data pointer to read into
@@ -215,7 +215,7 @@ void kgsl_regmap_bulk_write(struct kgsl_regmap *regmap, u32 offset,
  * and skip the operation.
  */
 void kgsl_regmap_bulk_read(struct kgsl_regmap *regmap, u32 offset,
-		const void *data, int dwords);
+			   void *data, int dwords);
 
 /**
  * kgsl_regmap_virt - Return the kernel address for a offset

@@ -248,7 +248,7 @@ void kgsl_regmap_bulk_write(struct kgsl_regmap *regmap, u32 offset,
 }
 
 void kgsl_regmap_bulk_read(struct kgsl_regmap *regmap, u32 offset,
-		const void *data, int dwords)
+			   void *data, int dwords)
 {
 	struct kgsl_regmap_region *region = kgsl_regmap_get_region(regmap, offset);
 
@@ -266,7 +266,7 @@ void kgsl_regmap_bulk_read(struct kgsl_regmap *regmap, u32 offset,
 		"Out of bounds bulk read size: 0x%x\n", offset + dwords))
 		return;
 
-	memcpy_fromio(region_addr(region, offset), data, dwords << 2);
+	memcpy_fromio(data, region_addr(region, offset), dwords << 2);
 
 	/* Make sure the copy is finished before moving on */
 	rmb();
