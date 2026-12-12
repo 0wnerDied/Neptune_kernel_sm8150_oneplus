@@ -43,6 +43,8 @@
 #include <linux/workqueue.h>
 #include <soc/qcom/qcom-spmi-pmic.h>
 
+#include "qcom_smb5_charge.h"
+
 /* clang-format off */
 #define BATTERY_CHARGER_STATUS_1			0x06
 #define BVR_INITIAL_RAMP_BIT				BIT(7)
@@ -392,15 +394,9 @@
 
 /* pmi8998 registers represent current in increments of 1/40th of an amp */
 #define CURRENT_SCALE_FACTOR				25000
-#define SMB5_ICL_STEP_UA				50000
 #define SMB5_ICL_MAX_UA					5000000
-#define SMB5_FCC_STEP_UA				50000
-#define SMB5_FCC_DEFAULT_MAX_UA				3000000
 #define SMB5_FCC_BOOT_SAFE_UA				2400000
-#define SMB5_FLOAT_VOLTAGE_MIN_UV			3600000
 #define SMB5_FLOAT_VOLTAGE_MAX_UV			4790000
-#define SMB5_FLOAT_VOLTAGE_STEP_UV			10000
-#define SMB5_FLOAT_VOLTAGE_DEFAULT_UV			4390000
 #define SMB5_DCP_ICL_UA					2000000
 #define SMB5_PANEL_ON_ICL_UA				2000000
 #define SMB5_CDP_ICL_UA					1500000
@@ -540,6 +536,9 @@ enum smb5_therm_band {
 };
 
 struct smb5_therm_state {
+	unsigned int stage;
+	unsigned int panel_ua;
+	int vbat_uv;
 	enum smb5_therm_band band;
 	unsigned int fcc_ua;
 	unsigned int fv_uv;
@@ -605,6 +604,7 @@ enum smb5_charge_guard_state {
  * @pd_icl:		USB PD input limit serialized by the Dash ICL lock
  * @therm:		Battery charge temperature region and active limits
  * @batt_limits:	Board battery current limits
+ * @curve:		Cell and display charging curves for this pack
  * @max_fcc_ua:		Maximum battery fast-charge current in microamps
  * @max_fv_uv:		Maximum battery float voltage in microvolts
  * @usb_conn_fcc_ua:	Pre-emptive USB connector thermal current cap
@@ -665,6 +665,7 @@ struct smb_chip {
 	struct smb5_pd_icl pd_icl;
 	struct smb5_therm_state therm;
 	const struct smb5_battery_limits *batt_limits;
+	const struct smb5_charge_curve *curve;
 	unsigned int max_fcc_ua;
 	unsigned int max_fv_uv;
 	unsigned int usb_conn_fcc_ua;
@@ -1700,6 +1701,9 @@ static unsigned int smb5_panel_icl_ua(const struct smb_chip *chip)
 	    samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON)
 		return SMB5_RP3P0_ICL_UA;
 
+	if (chip->curve && chip->therm.sampled)
+		return chip->therm.panel_ua;
+
 	return SMB5_PANEL_ON_ICL_UA;
 }
 
@@ -1873,6 +1877,21 @@ static void smb5_update_therm_state_locked(struct smb_chip *chip,
 		break;
 	}
 
+	/* Independent hard limits above always win over the board curve. */
+	if (chip->curve && fcc_ua && sample->voltage_uv > 0) {
+		struct smb5_setpoint point;
+
+		st->stage = smb5_charge_stage(chip->curve, st->stage, sample->voltage_uv);
+		point = smb5_interpolate_charge(chip->curve, sample->temperature_decic,
+						st->stage);
+		fcc_ua = min(fcc_ua, point.fcc_ua);
+		if (point.fv_uv)
+			fv_uv = min(fv_uv, point.fv_uv);
+		st->panel_ua = point.panel_ua ?: SDP_CURRENT_UA;
+	} else {
+		st->panel_ua = SDP_CURRENT_UA;
+	}
+	st->vbat_uv = sample->voltage_uv;
 	st->fcc_ua = min(fcc_ua, chip->max_fcc_ua);
 	st->fv_uv = fv_uv;
 	st->temp_decic = sample->temperature_decic;
@@ -3388,6 +3407,7 @@ static void smb5_charge_guard_work(struct work_struct *work)
 	ret = smb5_get_usb_present(chip, &present);
 	if (!ret && !present) {
 		chip->therm.sampled = false;
+		chip->therm.stage = 0;
 		chip->therm.fcc_ua = SDP_CURRENT_UA;
 		return;
 	}
@@ -3453,6 +3473,41 @@ static void smb5_unregister_panel_notifier(void *data)
 	samsung_oneplus_panel_unregister_notifier(data);
 }
 
+static int smb5_read_charge_curve(struct smb_chip *chip)
+{
+	const char *temps = "oneplus,charge-temperature-table";
+	const char *volts = "oneplus,charge-voltage-table";
+	struct smb5_charge_curve *curve;
+	struct device *dev = chip->dev;
+	const int width = sizeof(struct smb5_temp_point) / sizeof(u32);
+	const int nv = ARRAY_SIZE(curve->steps) * sizeof(*curve->steps) / sizeof(u32);
+	int n;
+
+	static_assert(sizeof(struct smb5_temp_point) == 5 * sizeof(u32));
+	static_assert(sizeof(struct smb5_cell_step) == 2 * sizeof(u32));
+
+	if (!device_property_present(dev, temps) && !device_property_present(dev, volts))
+		return 0;
+
+	curve = devm_kzalloc(dev, sizeof(*curve), GFP_KERNEL);
+	if (!curve)
+		return -ENOMEM;
+
+	n = device_property_count_u32(dev, temps);
+	if (n < 2 * width || n % width || n / width > ARRAY_SIZE(curve->points) ||
+	    device_property_count_u32(dev, volts) != nv)
+		return -EINVAL;
+
+	curve->count = n / width;
+	if (device_property_read_u32_array(dev, temps, (u32 *)curve->points, n) ||
+	    device_property_read_u32_array(dev, volts, (u32 *)curve->steps, nv) ||
+	    !smb5_valid_curve(curve))
+		return -EINVAL;
+
+	chip->curve = curve;
+	return 0;
+}
+
 static int smb5_register_charge_guard(struct smb_chip *chip)
 {
 	const struct power_supply_battery_info *info;
@@ -3470,6 +3525,10 @@ static int smb5_register_charge_guard(struct smb_chip *chip)
 	if (info->temp_alert_min < INT_MIN / 10 || info->temp_alert_max > INT_MAX / 10 ||
 	    info->temp_alert_min >= info->temp_alert_max || info->overvoltage_limit_uv <= 0)
 		return -EINVAL;
+
+	ret = smb5_read_charge_curve(chip);
+	if (ret)
+		dev_warn(chip->dev, "Using basic pack limits without charging curves: %d\n", ret);
 
 	ret = devm_delayed_work_autocancel(chip->dev, &chip->charge_guard_work,
 					   smb5_charge_guard_work);
