@@ -2,6 +2,7 @@
 #ifndef __LINUX_QCOM_EARLY_WDT_H__
 #define __LINUX_QCOM_EARLY_WDT_H__
 
+#include <linux/errno.h>
 #include <linux/types.h>
 
 #if IS_ENABLED(CONFIG_QCOM_WDT)
@@ -18,10 +19,12 @@ static inline void qcom_early_wdt_cancel_boot_rescue(void) {}
 static inline bool qcom_early_wdt_userspace_stalled(void) { return false; }
 #endif
 
-#if IS_ENABLED(CONFIG_POWER_RESET_QCOM_PON)
+#if IS_REACHABLE(CONFIG_POWER_RESET_QCOM_PON)
 void qcom_pon_set_bootloader_mode(void);
+int qcom_pon_clear_bootloader_mode(void);
 #else
 static inline void qcom_pon_set_bootloader_mode(void) {}
+static inline int qcom_pon_clear_bootloader_mode(void) { return -ENODEV; }
 #endif
 
 #endif /* __LINUX_QCOM_EARLY_WDT_H__ */

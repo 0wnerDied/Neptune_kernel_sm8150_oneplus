@@ -41,12 +41,12 @@ struct qcom_pon {
 	u32 baseaddr;
 	struct reboot_mode_driver reboot_mode;
 	struct notifier_block reboot_nb;
-	/* Serialize probe and reboot writes to PS_HOLD. */
-	struct mutex ps_hold_lock;
 	long reason_shift;
 	u32 bootloader_magic;
 };
 
+/* Serialize access to the system PON and its PS_HOLD sequence. */
+static DEFINE_MUTEX(qcom_pon_lock);
 static struct qcom_pon *qcom_pon_dev;
 
 static void qcom_pon_disable_key_s2_reset(struct qcom_pon *pon)
@@ -115,27 +115,8 @@ static int qcom_pon_set_ps_hold_type(struct qcom_pon *pon, u8 type)
 	return ret ?: enable_ret;
 }
 
-static int qcom_pon_reboot_notify(struct notifier_block *nb,
-				  unsigned long action, void *data)
-{
-	struct qcom_pon *pon = container_of(nb, struct qcom_pon, reboot_nb);
-	int ret = 0;
-
-	guard(mutex)(&pon->ps_hold_lock);
-
-	if (action == SYS_HALT || action == SYS_POWER_OFF)
-		ret = qcom_pon_set_ps_hold_type(pon, PON_POWER_OFF_SHUTDOWN);
-	else if (action == SYS_RESTART &&
-		 reboot_mode != REBOOT_WARM && !oops_in_progress)
-		ret = qcom_pon_set_ps_hold_type(pon, PON_POWER_OFF_HARD_RESET);
-
-	if (ret)
-		dev_err(pon->dev, "failed to configure PS_HOLD reset: %d\n", ret);
-	return NOTIFY_DONE;
-}
-
 static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
-				    unsigned int magic)
+				      unsigned int magic)
 {
 	struct qcom_pon *pon = container_of
 			(reboot, struct qcom_pon, reboot_mode);
@@ -151,16 +132,78 @@ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 	return ret;
 }
 
+static bool qcom_pon_is_abnormal_restart(const char *cmd)
+{
+	if (!cmd)
+		return false;
+
+	return strstr(cmd, "failed") || strstr(cmd, "fatal") ||
+	       strstr(cmd, "panic") || strstr(cmd, "rescue") ||
+	       strstr(cmd, "watchdog") || strstr(cmd, "abort");
+}
+
+static int qcom_pon_reboot_notify(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct qcom_pon *pon = container_of(nb, struct qcom_pon, reboot_nb);
+	const char *cmd = data;
+	int ret = 0;
+
+	guard(mutex)(&qcom_pon_lock);
+
+	if (action == SYS_HALT || action == SYS_POWER_OFF) {
+		ret = qcom_pon_set_ps_hold_type(pon, PON_POWER_OFF_SHUTDOWN);
+	} else if (action == SYS_RESTART) {
+		if (qcom_pon_is_abnormal_restart(cmd)) {
+			dev_emerg(pon->dev,
+				  "abnormal restart '%s': warm reset to fastboot\n",
+				  cmd);
+			if (pon->reason_shift != NO_REASON_SHIFT)
+				qcom_pon_reboot_mode_write(&pon->reboot_mode,
+							   pon->bootloader_magic);
+			qcom_early_wdt_set_fastboot_cookie();
+			reboot_mode = REBOOT_WARM;
+			ret = qcom_pon_set_ps_hold_type(pon,
+							PON_POWER_OFF_WARM_RESET);
+		} else if (reboot_mode == REBOOT_WARM || oops_in_progress ||
+			   (cmd && !strcmp(cmd, "bootloader"))) {
+			ret = qcom_pon_set_ps_hold_type(pon,
+							PON_POWER_OFF_WARM_RESET);
+		} else {
+			ret = qcom_pon_set_ps_hold_type(pon,
+							PON_POWER_OFF_HARD_RESET);
+		}
+	}
+
+	if (ret)
+		dev_err(pon->dev, "failed to configure PS_HOLD reset: %d\n", ret);
+	return NOTIFY_DONE;
+}
+
 void qcom_pon_set_bootloader_mode(void)
 {
-	struct qcom_pon *pon = smp_load_acquire(&qcom_pon_dev);
-
-	if (!pon || pon->reason_shift == NO_REASON_SHIFT)
-		return;
-
-	qcom_pon_reboot_mode_write(&pon->reboot_mode, pon->bootloader_magic);
+	guard(mutex)(&qcom_pon_lock);
+	if (qcom_pon_dev)
+		qcom_pon_reboot_mode_write(&qcom_pon_dev->reboot_mode,
+					   qcom_pon_dev->bootloader_magic);
 }
 EXPORT_SYMBOL_GPL(qcom_pon_set_bootloader_mode);
+
+int qcom_pon_clear_bootloader_mode(void)
+{
+	guard(mutex)(&qcom_pon_lock);
+	if (!qcom_pon_dev)
+		return -ENODEV;
+
+	return qcom_pon_reboot_mode_write(&qcom_pon_dev->reboot_mode, 0);
+}
+
+static void qcom_pon_unregister_system_reset(void *data)
+{
+	guard(mutex)(&qcom_pon_lock);
+	if (qcom_pon_dev == data)
+		qcom_pon_dev = NULL;
+}
 
 static int qcom_pon_probe(struct platform_device *pdev)
 {
@@ -207,8 +250,12 @@ static int qcom_pon_probe(struct platform_device *pdev)
 		if (of_property_read_bool(pdev->dev.of_node, "qcom,disable-key-s2-reset"))
 			qcom_pon_disable_key_s2_reset(pon);
 
-		mutex_init(&pon->ps_hold_lock);
-		guard(mutex)(&pon->ps_hold_lock);
+		error = devm_add_action_or_reset(&pdev->dev,
+						 qcom_pon_unregister_system_reset, pon);
+		if (error)
+			return error;
+
+		guard(mutex)(&qcom_pon_lock);
 
 		pon->reboot_nb.notifier_call = qcom_pon_reboot_notify;
 		error = devm_register_reboot_notifier(&pdev->dev,
@@ -223,10 +270,9 @@ static int qcom_pon_probe(struct platform_device *pdev)
 			dev_warn(&pdev->dev,
 				 "failed to arm PS_HOLD warm reset: %d\n",
 				 error);
-	}
 
-	if (reason_shift != NO_REASON_SHIFT)
-		smp_store_release(&qcom_pon_dev, pon);
+		qcom_pon_dev = pon;
+	}
 
 	platform_set_drvdata(pdev, pon);
 	return devm_of_platform_populate(&pdev->dev);
