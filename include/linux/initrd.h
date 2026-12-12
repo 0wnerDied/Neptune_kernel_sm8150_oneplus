@@ -21,6 +21,7 @@ extern void free_initrd_mem(unsigned long, unsigned long);
 extern unsigned long initrd_mem_end;
 extern void __init reserve_initrd_mem(void);
 extern void wait_for_initramfs(void);
+bool __init initramfs_uses_android_root(void);
 #else
 static inline void __init reserve_initrd_mem(void) {}
 static inline void wait_for_initramfs(void) {}
