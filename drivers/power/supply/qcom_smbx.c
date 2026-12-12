@@ -613,7 +613,9 @@ enum smb5_charge_guard_state {
  * @usb_temp_mc:	Hottest available connector reading in millicelsius
  * @charge_guard_work:	Validate battery and input during ordinary charging
  * @charge_guard_state: Charger enable ownership serialized by the Dash ICL lock
- * @usb_conn_tz:	USB connector thermal zone for active protection
+ * @usb_conn_chan:	Calibrated USB connector temperature
+ * @skin_chan:		PM8150 thermistor at the enclosure
+ * @die_chan:		PM8150B die temperature
  * @usb_therm_work:	Periodic USB connector overtemp monitor
  * @usb_conn_lock:	Serializes the OTG setting and thermal source restriction
  * @usb_vbus_cutoff:	Optional external VBUS cutoff GPIO
@@ -676,7 +678,9 @@ struct smb_chip {
 	ktime_t usb_measured;
 	struct delayed_work charge_guard_work;
 	enum smb5_charge_guard_state charge_guard_state;
-	struct thermal_zone_device *usb_conn_tz;
+	struct iio_channel *usb_conn_chan;
+	struct iio_channel *skin_chan;
+	struct iio_channel *die_chan;
 	struct delayed_work usb_therm_work;
 	struct mutex usb_conn_lock; /* Serializes the connector policy. */
 	struct gpio_desc *usb_vbus_cutoff;
@@ -3824,19 +3828,11 @@ static DEVICE_ATTR_RO(charge_counter);
 /* The connector lookup table clamps open and short circuits to its ends. */
 static int smb5_read_usb_conn_temp_mc(struct smb_chip *chip, int *temp_mc)
 {
-	struct thermal_zone_device *tz = READ_ONCE(chip->usb_conn_tz);
 	int ret, temp;
 
 	*temp_mc = THERMAL_TEMP_INVALID;
-	if (!tz) {
-		tz = thermal_zone_get_zone_by_name("usb-conn-thermal");
-		if (IS_ERR(tz))
-			return PTR_ERR(tz);
-		WRITE_ONCE(chip->usb_conn_tz, tz);
-	}
-
-	ret = thermal_zone_get_temp(tz, &temp);
-	if (ret)
+	ret = iio_read_channel_processed(chip->usb_conn_chan, &temp);
+	if (ret < 0)
 		return ret;
 	if (temp <= -40000)
 		return -ERANGE;
@@ -4675,6 +4671,35 @@ static int smb5_register_battery_supply(struct smb_chip *chip)
 	return 0;
 }
 
+static int smb5_get_thermal_channels(struct smb_chip *chip)
+{
+	struct device *dev = chip->dev;
+
+	if (device_property_match_string(dev, "io-channel-names", "usb-connector") < 0) {
+		/* Earlier DTBs name the calibrated channel only on the MCU. */
+		const char *compat = of_machine_is_compatible("oneplus,guacamoleb") ?
+			"oneplus,guacamoleb-dash" : "oneplus,guacamole-dash";
+		struct device_node *mcu __free(device_node) =
+			of_find_compatible_node(NULL, NULL, compat);
+
+		if (!mcu)
+			return -ENODEV;
+		chip->usb_conn_chan =
+			devm_fwnode_iio_channel_get_by_name(dev, of_fwnode_handle(mcu),
+							    "usb-connector");
+		return PTR_ERR_OR_ZERO(chip->usb_conn_chan);
+	}
+
+	chip->usb_conn_chan = devm_iio_channel_get(dev, "usb-connector");
+	if (IS_ERR(chip->usb_conn_chan))
+		return PTR_ERR(chip->usb_conn_chan);
+	chip->skin_chan = devm_iio_channel_get(dev, "skin-therm");
+	if (IS_ERR(chip->skin_chan))
+		return PTR_ERR(chip->skin_chan);
+	chip->die_chan = devm_iio_channel_get(dev, "die-temp");
+	return PTR_ERR_OR_ZERO(chip->die_chan);
+}
+
 static int smb5_register_usb_supply(struct smb_chip *chip)
 {
 	const struct power_supply_desc *desc = &smb5_usb_desc;
@@ -4711,6 +4736,10 @@ static int smb5_register_usb_supply(struct smb_chip *chip)
 
 	if (chip->is_guacamole) {
 		struct power_supply_desc *legacy_desc;
+
+		ret = smb5_get_thermal_channels(chip);
+		if (ret)
+			return dev_err_probe(chip->dev, ret, "charger temperature channels\n");
 
 		legacy_desc = devm_kmemdup(chip->dev, desc, sizeof(*desc), GFP_KERNEL);
 		if (!legacy_desc)
