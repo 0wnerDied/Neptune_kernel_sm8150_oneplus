@@ -2382,9 +2382,9 @@ long kgsl_ioctl_gpu_aux_command(struct kgsl_device_private *dev_priv,
 	struct kgsl_gpu_aux_command *param = data;
 	struct kgsl_device *device = dev_priv->device;
 	struct kgsl_context *context;
-	struct kgsl_drawobj **drawobjs;
+	/* Each aux command queues two objects and an optional sync. */
+	struct kgsl_drawobj *drawobjs[3];
 	void __user *cmdlist;
-	u32 count;
 	int i, index = 0;
 	long ret;
 	struct kgsl_gpu_aux_command_generic generic;
@@ -2404,22 +2404,6 @@ long kgsl_ioctl_gpu_aux_command(struct kgsl_device_private *dev_priv,
 	context = kgsl_context_get_owner(dev_priv, param->context_id);
 	if (!context)
 		return -EINVAL;
-
-	/*
-	 * param->numcmds is always one and we have one additional drawobj
-	 * for the timestamp sync if KGSL_GPU_AUX_COMMAND_SYNC flag is passed.
-	 * On top of that we make an implicit sync object for the last queued
-	 * timestamp on this context.
-	 */
-	count = (param->flags & KGSL_GPU_AUX_COMMAND_SYNC) ? 3 : 2;
-
-	drawobjs = kvcalloc(count, sizeof(*drawobjs),
-		GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
-
-	if (!drawobjs) {
-		kgsl_context_put(context);
-		return -ENOMEM;
-	}
 
 	trace_kgsl_aux_command(context->id, param->numcmds, param->flags,
 		param->timestamp);
@@ -2533,11 +2517,10 @@ err:
 	kgsl_context_put(context);
 
 	if (ret && ret != -EPROTO) {
-		for (i = 0; i < count; i++)
+		for (i = 0; i < index; i++)
 			kgsl_drawobj_destroy(drawobjs[i]);
 	}
 
-	kvfree(drawobjs);
 	return ret;
 }
 
