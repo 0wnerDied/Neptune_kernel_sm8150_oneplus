@@ -252,6 +252,8 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 		ret = bq27xxx_detect_guacamole_gauge(di);
 		if (ret)
 			return ret;
+		di->guacamole = true;
+		di->cache.flags = -ENODATA;
 	}
 
 	ret = bq27xxx_battery_setup(di);
@@ -288,6 +290,21 @@ static void bq27xxx_battery_i2c_remove(struct i2c_client *client)
 		free_irq(client->irq, di);
 
 	bq27xxx_battery_teardown(di);
+}
+
+static void bq27xxx_battery_i2c_shutdown(struct i2c_client *client)
+{
+	struct bq27xxx_device_info *di = i2c_get_clientdata(client);
+
+	/* Preserve the I2C core's default shutdown handling. */
+	if (client->irq > 0)
+		disable_irq(client->irq);
+	if (!di->guacamole)
+		return;
+
+	scoped_guard(mutex, &di->lock)
+		di->suspended = true;
+	disable_delayed_work_sync(&di->work);
 }
 
 static const struct i2c_device_id bq27xxx_i2c_id_table[] = {
@@ -372,6 +389,7 @@ static struct i2c_driver bq27xxx_battery_i2c_driver = {
 	},
 	.probe = bq27xxx_battery_i2c_probe,
 	.remove = bq27xxx_battery_i2c_remove,
+	.shutdown = bq27xxx_battery_i2c_shutdown,
 	.id_table = bq27xxx_i2c_id_table,
 };
 module_i2c_driver(bq27xxx_battery_i2c_driver);

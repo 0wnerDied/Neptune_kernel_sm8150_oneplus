@@ -53,6 +53,7 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/slab.h>
+#include <linux/timekeeping.h>
 #include <linux/of.h>
 
 #include <linux/power/bq27xxx_battery.h>
@@ -1952,14 +1953,21 @@ static int bq27xxx_battery_current_and_status(
 	return 0;
 }
 
-static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
+static unsigned long bq27xxx_cache_time(const struct bq27xxx_device_info *di)
+{
+	/* Account for time asleep when deciding whether to refresh the gauge. */
+	return di->guacamole ? nsecs_to_jiffies(ktime_get_boottime_ns()) : jiffies;
+}
+
+static int bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 {
 	union power_supply_propval status = di->last_status;
 	struct bq27xxx_reg_cache cache = {0, };
 	bool has_singe_flag = di->opts & BQ27XXX_O_ZERO;
+	int ret = 0;
 
-	if (di->bus_lease)
-		return;
+	if (di->bus_lease || di->suspended)
+		return -EBUSY;
 
 	cache.flags = bq27xxx_read(di, BQ27XXX_REG_FLAGS, has_singe_flag);
 	if (di->chip == BQ27000 && (cache.flags & 0xff) == 0xff)
@@ -1975,6 +1983,11 @@ static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 			bq27xxx_battery_current_and_status(di, NULL, &status, &cache);
 	}
 
+	if (di->guacamole && (cache.flags == -ESHUTDOWN || cache.capacity == -ESHUTDOWN)) {
+		ret = -ESHUTDOWN;
+		goto reschedule;
+	}
+
 	if ((di->cache.capacity != cache.capacity) ||
 	    (di->cache.flags != cache.flags) ||
 	    (di->last_status.intval != status.intval)) {
@@ -1985,10 +1998,12 @@ static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 	if (memcmp(&di->cache, &cache, sizeof(cache)) != 0)
 		di->cache = cache;
 
-	di->last_update = jiffies;
+	di->last_update = bq27xxx_cache_time(di);
 
+reschedule:
 	if (!di->removed && poll_interval > 0)
 		mod_delayed_work(system_power_efficient_wq, &di->work, poll_interval * HZ);
+	return ret;
 }
 
 void bq27xxx_battery_update(struct bq27xxx_device_info *di)
@@ -2307,7 +2322,21 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 		return -EINVAL;
 	}
 
-	if (time_is_before_jiffies(di->last_update + 5 * HZ))
+	if (di->suspended) {
+		switch (psp) {
+		case POWER_SUPPLY_PROP_PRESENT:
+		case POWER_SUPPLY_PROP_CAPACITY:
+		case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
+		case POWER_SUPPLY_PROP_HEALTH:
+		case POWER_SUPPLY_PROP_TECHNOLOGY:
+		case POWER_SUPPLY_PROP_MANUFACTURER:
+			return bq27xxx_battery_read_property(di, psp, val);
+		default:
+			return -ENODATA;
+		}
+	}
+
+	if (time_after(bq27xxx_cache_time(di), di->last_update + 5 * HZ))
 		bq27xxx_battery_update_unlocked(di);
 	return bq27xxx_battery_read_property(di, psp, val);
 }
@@ -2367,7 +2396,9 @@ int bq27541_read_remaining_charge(struct power_supply *psy,
 		return di->bus_lease->remaining_charge.error;
 	}
 
-	if (time_is_before_jiffies(di->last_update + 5 * HZ))
+	if (di->suspended)
+		return -ENODATA;
+	if (time_after(bq27xxx_cache_time(di), di->last_update + 5 * HZ))
 		bq27xxx_battery_update_unlocked(di);
 	return bq27541_read_charge_unlocked(di, val);
 }
@@ -2394,6 +2425,8 @@ int bq27541_read_live_current(struct power_supply *psy,
 		return -ENODEV;
 	if (di->bus_lease)
 		return -EBUSY;
+	if (di->suspended)
+		return -ENODATA;
 
 	return bq27xxx_battery_current_and_status(di, val, NULL, NULL);
 }
@@ -2422,6 +2455,8 @@ int bq27541_read_charge_sample(struct power_supply *psy,
 		return -ENODEV;
 	if (di->bus_lease)
 		return di->bus_lease->owner ? -EBUSY : -ENODATA;
+	if (di->suspended)
+		return -ENODATA;
 
 	ret = bq27xxx_battery_read_temperature(di, &temp);
 	if (ret)
@@ -2436,15 +2471,21 @@ int bq27541_read_charge_sample(struct power_supply *psy,
 }
 EXPORT_SYMBOL_GPL(bq27541_read_charge_sample);
 
-static void bq27541_sample_bus(struct bq27xxx_device_info *di,
-			       struct bq27541_bus_lease *lease,
-			       const struct power_supply_desc *desc)
+static int bq27541_sample_bus(struct bq27xxx_device_info *di,
+			      struct bq27541_bus_lease *lease,
+			      const struct power_supply_desc *desc)
 {
+	struct bq27541_bus_lease *held = di->bus_lease;
 	unsigned int i;
+	int ret;
 
 	/* Readers and polling stay excluded by di->lock during the grant. */
 	di->bus_lease = NULL;
-	bq27xxx_battery_update_unlocked(di);
+	ret = bq27xxx_battery_update_unlocked(di);
+	if (ret) {
+		di->bus_lease = held;
+		return ret;
+	}
 	lease->remaining_charge.error =
 		bq27541_read_charge_unlocked(di, &lease->remaining_charge.value);
 	for (i = 0; i < desc->num_properties; i++)
@@ -2452,6 +2493,7 @@ static void bq27541_sample_bus(struct bq27xxx_device_info *di,
 						desc->properties[i], &lease->samples[i].value);
 	di->bus_lease = lease;
 	cancel_delayed_work(&di->work);
+	return 0;
 }
 
 /**
@@ -2466,6 +2508,7 @@ int bq27541_hold_bus(struct power_supply *psy, struct device *owner)
 {
 	struct bq27xxx_device_info *di;
 	struct bq27541_bus_lease *lease;
+	int ret;
 
 	if (!owner)
 		return -EINVAL;
@@ -2476,21 +2519,24 @@ int bq27541_hold_bus(struct power_supply *psy, struct device *owner)
 	guard(mutex)(&di->lock);
 	if (di->removed)
 		return -ENODEV;
-	if (di->bus_lease)
+	if (di->bus_lease || di->suspended)
 		return -EBUSY;
 
 	lease = kzalloc_flex(*lease, samples, psy->desc->num_properties);
 	if (!lease)
 		return -ENOMEM;
 	lease->owner = owner;
-	bq27541_sample_bus(di, lease, psy->desc);
-	return 0;
+	ret = bq27541_sample_bus(di, lease, psy->desc);
+	if (ret)
+		kfree(lease);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(bq27541_hold_bus);
 
 int bq27541_refresh_bus(struct power_supply *psy, struct device *owner)
 {
 	struct bq27xxx_device_info *di;
+	int ret;
 
 	if (!psy || !owner || psy->desc->get_property != bq27xxx_battery_get_property)
 		return -EINVAL;
@@ -2500,8 +2546,12 @@ int bq27541_refresh_bus(struct power_supply *psy, struct device *owner)
 		return -ENODEV;
 	if (!di->bus_lease || di->bus_lease->owner != owner)
 		return -EPERM;
+	if (di->suspended)
+		return -EBUSY;
 
-	bq27541_sample_bus(di, di->bus_lease, psy->desc);
+	ret = bq27541_sample_bus(di, di->bus_lease, psy->desc);
+	if (ret)
+		return ret;
 	power_supply_changed(psy);
 	return min(di->cache.flags, 0);
 }
@@ -2611,17 +2661,34 @@ static int bq27xxx_battery_suspend(struct device *dev)
 {
 	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
 
-	cancel_delayed_work_sync(&di->work);
+	if (di->guacamole) {
+		scoped_guard(mutex, &di->lock) {
+			if (di->bus_lease && di->bus_lease->owner)
+				return -EBUSY;
+			di->suspended = true;
+		}
+		disable_delayed_work_sync(&di->work);
+	} else {
+		cancel_delayed_work_sync(&di->work);
+	}
 	return 0;
 }
 
 static int bq27xxx_battery_resume(struct device *dev)
 {
 	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
-	unsigned long delay = 0;
+	unsigned long now, delay = 0;
 
-	if (poll_interval > 0 && time_before(jiffies, di->last_update + 30 * HZ))
-		delay = (di->last_update + 30 * HZ) - jiffies;
+	guard(mutex)(&di->lock);
+	if (di->suspended) {
+		di->suspended = false;
+		enable_delayed_work(&di->work);
+		if (di->bus_lease)
+			return 0;
+	}
+	now = bq27xxx_cache_time(di);
+	if (poll_interval > 0 && time_before(now, di->last_update + 30 * HZ))
+		delay = di->last_update + 30 * HZ - now;
 	mod_delayed_work(system_power_efficient_wq, &di->work, delay);
 	return 0;
 }
