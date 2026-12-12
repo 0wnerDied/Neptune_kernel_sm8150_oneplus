@@ -3578,10 +3578,13 @@ static ssize_t charge_counter_show(struct device *dev,
 static DEVICE_ATTR_RO(charge_counter);
 #endif
 
+/* The connector lookup table clamps open and short circuits to its ends. */
 static int smb5_read_usb_conn_temp_mc(struct smb_chip *chip, int *temp_mc)
 {
 	struct thermal_zone_device *tz = READ_ONCE(chip->usb_conn_tz);
+	int ret, temp;
 
+	*temp_mc = THERMAL_TEMP_INVALID;
 	if (!tz) {
 		tz = thermal_zone_get_zone_by_name("usb-conn-thermal");
 		if (IS_ERR(tz))
@@ -3589,7 +3592,15 @@ static int smb5_read_usb_conn_temp_mc(struct smb_chip *chip, int *temp_mc)
 		WRITE_ONCE(chip->usb_conn_tz, tz);
 	}
 
-	return thermal_zone_get_temp(tz, temp_mc);
+	ret = thermal_zone_get_temp(tz, &temp);
+	if (ret)
+		return ret;
+	if (temp <= -40000)
+		return -ERANGE;
+
+	/* Preserve the hot cutoff even when the signal saturates low. */
+	*temp_mc = temp;
+	return temp >= 125000 ? -ERANGE : 0;
 }
 
 static int smb5_sync_usb_source(struct smb_chip *chip)
