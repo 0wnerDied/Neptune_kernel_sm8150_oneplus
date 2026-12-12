@@ -142,22 +142,26 @@ void msm_hrtimer_work_init(struct msm_hrtimer_work *work,
 	kthread_init_work(&work->work, fn);
 }
 
+static void msm_icc_put(void *data)
+{
+	icc_put(data);
+}
+
 struct icc_path *msm_icc_get(struct device *dev, const char *name)
 {
-	struct device *mdss_dev = dev->parent;
 	struct icc_path *path;
+	int ret;
 
 	path = of_icc_get(dev, name);
-	if (path)
+	if (!path)
+		path = of_icc_get(dev->parent, name);
+	if (IS_ERR_OR_NULL(path))
 		return path;
 
-	/*
-	 * If there are no interconnects attached to the corresponding device
-	 * node, of_icc_get() will return NULL.
-	 *
-	 * If the MDP5/DPU device node doesn't have interconnects, lookup the
-	 * path in the parent (MDSS) device.
-	 */
-	return of_icc_get(mdss_dev, name);
+	/* The child owns the vote even when MDSS describes the path. */
+	ret = devm_add_action_or_reset(dev, msm_icc_put, path);
+	if (ret)
+		return ERR_PTR(ret);
 
+	return path;
 }

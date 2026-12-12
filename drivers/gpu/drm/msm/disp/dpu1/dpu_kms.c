@@ -425,17 +425,23 @@ static int dpu_kms_parse_data_bus_icc_path(struct dpu_kms *dpu_kms)
 	struct icc_path *path0;
 	struct icc_path *path1;
 	struct device *dpu_dev = &dpu_kms->pdev->dev;
+	struct device_node *np = dpu_dev->of_node;
 
 	path0 = msm_icc_get(dpu_dev, "mdp0-mem");
-	path1 = msm_icc_get(dpu_dev, "mdp1-mem");
-
 	if (IS_ERR_OR_NULL(path0))
 		return PTR_ERR_OR_ZERO(path0);
 
 	dpu_kms->path[0] = path0;
 	dpu_kms->num_paths = 1;
 
-	if (!IS_ERR_OR_NULL(path1)) {
+	if (!of_property_present(np, "interconnects"))
+		np = dpu_dev->parent->of_node;
+
+	if (of_property_match_string(np, "interconnect-names", "mdp1-mem") >= 0) {
+		path1 = msm_icc_get(dpu_dev, "mdp1-mem");
+		if (IS_ERR(path1))
+			return PTR_ERR(path1);
+
 		dpu_kms->path[1] = path1;
 		dpu_kms->num_paths++;
 	}
