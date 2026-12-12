@@ -4,19 +4,21 @@
 $id: http://devicetree.org/schemas/power/supply/oneplus,guacamole-dash.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: OnePlus Guacamole STM8S Dash charging controller
+title: OnePlus 7 series STM8S charging controller
 
 maintainers:
   - 0wnerDied <l7z@0b1t.tech>
 
 description: |
-  The OnePlus 7 Pro uses an STM8S microcontroller for its Dash and Warp
-  charging interface. The controller exposes an I2C bootloader and a
-  clocked GPIO link for application events.
+  The OnePlus 7 and 7 Pro use STM8S microcontrollers with distinct
+  Dash and Warp charging firmware. Each exposes an I2C bootloader
+  and a clocked GPIO link for application events.
 
 properties:
   compatible:
-    const: oneplus,guacamole-dash
+    enum:
+      - oneplus,guacamole-dash
+      - oneplus,guacamoleb-dash
 
   reg:
     maxItems: 1
