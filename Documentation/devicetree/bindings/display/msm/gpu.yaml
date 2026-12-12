@@ -129,6 +129,20 @@ properties:
       For GMU attached devices a phandle to the GMU device that will
       control the power for the GPU.
 
+  qcom,gpu-quirk-secvid-set-once:
+    type: boolean
+    description:
+      The SM8150 GPU retains the protected SECVID configuration across
+      power cycles. Program the trusted memory range once at startup.
+
+  qcom,tzone-names:
+    $ref: /schemas/types.yaml#/definitions/string-array
+    description:
+      GPU thermal zones on SM8150. KGSL reports the higher temperature.
+    items:
+      - const: gpuss-0-usr
+      - const: gpuss-1-usr
+
   qcom,bus-table-ddr:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     minItems: 12
@@ -155,6 +169,8 @@ allOf:
     then:
       properties:
         qcom,bus-table-ddr: false
+        qcom,gpu-quirk-secvid-set-once: false
+        qcom,tzone-names: false
 
   - if:
       properties:
