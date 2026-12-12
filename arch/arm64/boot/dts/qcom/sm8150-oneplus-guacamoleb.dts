@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+/dts-v1/;
+
+#include "sm8150-oneplus-7-series.dtsi"
+#include "sm8150-oneplus-guacamoleb-modem.dtsi"
+#include "sm8150-oneplus-guacamoleb-power.dtsi"
+#include "sm8150-oneplus-guacamoleb-camera.dtsi"
+#include "sm8150-oneplus-guacamoleb-input.dtsi"
+#include "sm8150-oneplus-guacamoleb-display.dtsi"
+
+/ {
+	model = "OnePlus 7";
+	compatible = "oneplus,guacamoleb", "oneplus,sm8150", "qcom,sm8150";
+
+	qcom,msm-id = <339 0x20000>, <339 0x10000>;
+	qcom,board-id = <0 0>;
+};
+
+&i2c1 {
+	status = "disabled";
+};
+
+&usb_1_hsphy {
+	qcom,hs-amplitude-bp = <1330>;
+};
+
+&usb_1_qmpphy {
+	vdda-phy-supply = <&vreg_l5a_0p875>;
+};
