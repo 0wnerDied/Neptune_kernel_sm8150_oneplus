@@ -47,12 +47,7 @@ static void syncobj_destroy_object(struct kgsl_drawobj *drawobj)
 		struct kgsl_drawobj_sync_event *event = &syncobj->synclist[i];
 
 		if (event->type == KGSL_CMD_SYNCPOINT_TYPE_FENCE) {
-			struct event_fence_info *priv = event->priv;
-
-			if (priv) {
-				kfree(priv->fences);
-				kfree(priv);
-			}
+			kfree(event->priv);
 
 			if (event->handle) {
 				struct kgsl_sync_fence_cb *kcb = event->handle;
@@ -504,7 +499,7 @@ void kgsl_drawobj_destroy(struct kgsl_drawobj *drawobj)
 static bool drawobj_sync_fence_func(void *priv)
 {
 	struct kgsl_drawobj_sync_event *event = priv;
-	struct event_fence_info *info = event->priv;
+	struct event_fence_info *info = smp_load_acquire(&event->priv);
 	int i;
 
 	for (i = 0; info && i < info->num_fences; i++) {
@@ -650,13 +645,9 @@ static int drawobj_add_sync_fence(struct kgsl_device *device,
 	event->device = device;
 	event->context = NULL;
 
-	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
-
 	set_bit(event->id, &syncobj->pending);
 
 	event->handle = kgsl_sync_fence_async_wait(sync.fd, drawobj_sync_fence_func, event);
-
-	event->priv = priv;
 
 	if (IS_ERR_OR_NULL(event->handle)) {
 		int ret = PTR_ERR(event->handle);
@@ -680,6 +671,7 @@ static int drawobj_add_sync_fence(struct kgsl_device *device,
 	}
 
 	kgsl_get_fence_info(event);
+	priv = event->priv;
 
 	for (i = 0; priv && i < priv->num_fences; i++) {
 		trace_syncpoint_fence(syncobj, priv->fences[i].name);

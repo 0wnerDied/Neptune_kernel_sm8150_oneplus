@@ -180,8 +180,8 @@ struct fence_info {
 };
 
 struct event_fence_info {
-	struct fence_info *fences;
 	int num_fences;
+	struct fence_info fences[] __counted_by(num_fences);
 };
 
 struct event_timeline_info {

@@ -917,7 +917,7 @@ void kgsl_get_fence_info(struct kgsl_drawobj_sync_event *event)
 	unsigned int num_fences;
 	struct dma_fence *fence, **fences;
 	struct dma_fence_array *array;
-	struct event_fence_info *info_ptr = event->priv;
+	struct event_fence_info *info_ptr;
 	int i;
 
 	fence = event->handle->fence;
@@ -931,12 +931,8 @@ void kgsl_get_fence_info(struct kgsl_drawobj_sync_event *event)
 		fences = &fence;
 	}
 
+	info_ptr = kzalloc_flex(*info_ptr, fences, num_fences);
 	if (!info_ptr)
-		goto count;
-
-	info_ptr->fences = kcalloc(num_fences, sizeof(struct fence_info),
-			GFP_KERNEL);
-	if (info_ptr->fences == NULL)
 		goto count;
 
 	info_ptr->num_fences = num_fences;
@@ -950,6 +946,8 @@ void kgsl_get_fence_info(struct kgsl_drawobj_sync_event *event)
 		kgsl_count_hw_fences(event, f);
 	}
 
+	/* The expiry callback can run while we fill in the names. */
+	smp_store_release(&event->priv, info_ptr);
 	return;
 count:
 	for (i = 0; i < num_fences; i++)
