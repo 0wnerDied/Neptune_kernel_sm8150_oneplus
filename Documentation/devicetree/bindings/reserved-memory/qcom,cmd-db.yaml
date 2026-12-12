@@ -26,6 +26,14 @@ properties:
   compatible:
     const: qcom,cmd-db
 
+  qcom,dict-addr:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    multipleOf: 4
+    description:
+      Physical address of the AOP dictionary entry holding the command
+      database base address and size in consecutive 32-bit words. The
+      reserved memory region is used if firmware supplies no entry.
+
 required:
   - reg
 
