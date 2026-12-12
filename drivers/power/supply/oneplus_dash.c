@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Guacamole STM8S Dash transport.
+ * OnePlus 7 series STM8S Dash transport.
  * Based on the OnePlus SM8150 fast-charge driver.
  */
 
@@ -45,7 +45,6 @@
 #define DASH_FLASH_RECORD_SIZE		(DASH_FLASH_ROW_SIZE + sizeof(u16))
 #define DASH_FLASH_RECORDS		((DASH_FLASH_END - DASH_FLASH_START) / \
 					 DASH_FLASH_ROW_SIZE)
-#define DASH_IMAGE_SIZE			(DASH_FLASH_RECORD_SIZE * DASH_FLASH_RECORDS)
 #define DASH_FLASH_UPDATE_RETRIES	3
 
 #define DASH_NOTIFY_FIRMWARE_UPDATE	_IO(0xff, 1)
@@ -127,12 +126,32 @@ struct dash_event {
 	u8 code;
 };
 
-/* SHA-256 of the STM8S MCL image carried by Guacamole Ice-umaru dashd. */
-static const u8 dash_image_digest[SHA256_DIGEST_SIZE] = {
-	0x48, 0x19, 0x5c, 0x4a, 0x2a, 0x4e, 0xd4, 0x60,
-	0x6a, 0xe1, 0x6a, 0xd7, 0x5d, 0x0c, 0xf9, 0x1f,
-	0x32, 0x6d, 0xbe, 0x00, 0x41, 0x65, 0x65, 0xff,
-	0xa1, 0x3e, 0x4e, 0xfb, 0x07, 0xf4, 0x80, 0x3b,
+struct dash_profile {
+	unsigned int records;
+	bool warp;
+	u8 digest[SHA256_DIGEST_SIZE];
+};
+
+/* SHA-256 covers the little-endian address and payload of each record. */
+static const struct dash_profile guacamole_profile = {
+	.records = DASH_FLASH_RECORDS,
+	.warp = true,
+	.digest = {
+		0x48, 0x19, 0x5c, 0x4a, 0x2a, 0x4e, 0xd4, 0x60,
+		0x6a, 0xe1, 0x6a, 0xd7, 0x5d, 0x0c, 0xf9, 0x1f,
+		0x32, 0x6d, 0xbe, 0x00, 0x41, 0x65, 0x65, 0xff,
+		0xa1, 0x3e, 0x4e, 0xfb, 0x07, 0xf4, 0x80, 0x3b,
+	},
+};
+
+static const struct dash_profile guacamoleb_profile = {
+	.records = 188,
+	.digest = {
+		0xd5, 0xba, 0x9f, 0xb0, 0xf9, 0x70, 0x08, 0xe2,
+		0xc5, 0xec, 0x9b, 0x86, 0x81, 0x33, 0xd5, 0xeb,
+		0x92, 0x10, 0x82, 0x12, 0x98, 0xe7, 0xa4, 0x35,
+		0xd4, 0x50, 0x34, 0xf9, 0x0d, 0xf6, 0x5b, 0xe1,
+	},
 };
 
 static atomic_t dash_state_active = ATOMIC_INIT(0);
@@ -141,6 +160,7 @@ static atomic_t dash_cool_down = ATOMIC_INIT(0);
 
 struct oneplus_dash {
 	struct i2c_client *client;
+	const struct dash_profile *profile;
 	struct gpio_desc *reset;
 	struct gpio_desc *clock;
 	struct gpio_desc *data;
@@ -172,8 +192,6 @@ struct oneplus_dash {
 	ktime_t irq_masked_at;
 	int irq;
 	struct dash_event event;
-	u8 flash_digest[SHA256_DIGEST_SIZE];
-	bool flash_digest_valid;
 	bool flash_verified;
 	bool firmware_seen;
 	bool adapter_update_pending;
@@ -274,13 +292,15 @@ static int dash_flash_read_row(struct i2c_client *client, u8 *row)
 	return 0;
 }
 
-static int dash_verify_flash(struct i2c_client *client,
-			     u8 digest[SHA256_DIGEST_SIZE])
+static int dash_verify_flash(struct oneplus_dash *dash)
 {
+	const struct dash_profile *profile = dash->profile;
+	struct i2c_client *client = dash->client;
 	u8 address[] = { DASH_FLASH_START >> 8, DASH_FLASH_START & 0xff };
 	u8 record[DASH_FLASH_RECORD_SIZE];
+	u8 digest[SHA256_DIGEST_SIZE];
 	struct sha256_ctx sha;
-	unsigned int addr;
+	unsigned int row;
 	int ret;
 
 	/* Set the bootloader read pointer. This command does not write flash. */
@@ -291,81 +311,33 @@ static int dash_verify_flash(struct i2c_client *client,
 	usleep_range(10000, 11000);
 
 	sha256_init(&sha);
-	for (addr = DASH_FLASH_START; addr < DASH_FLASH_END;
-	     addr += DASH_FLASH_ROW_SIZE) {
-		put_unaligned_le16(addr, record);
+	for (row = 0; row < DASH_FLASH_RECORDS; row++) {
 		ret = dash_flash_read_row(client, record + sizeof(u16));
 		if (ret)
 			return ret;
 
+		/* Dash omits four rows before the final version record. */
+		if (row >= profile->records - 1 && row != DASH_FLASH_RECORDS - 1)
+			continue;
+		put_unaligned_le16(DASH_FLASH_START + row * DASH_FLASH_ROW_SIZE, record);
 		sha256_update(&sha, record, sizeof(record));
 	}
 	sha256_final(&sha, digest);
-	if (memcmp(digest, dash_image_digest, SHA256_DIGEST_SIZE)) {
-		dev_warn(&client->dev, "unexpected STM8S flash digest: %*phN\n",
-			 SHA256_DIGEST_SIZE, digest);
-		return -EKEYREJECTED;
-	}
 
-	return 0;
+	return memcmp(digest, profile->digest, sizeof(digest)) ? -EKEYREJECTED : 0;
 }
 
-static int dash_validate_image(const u8 *image, size_t size)
+static int dash_validate_image(const struct dash_profile *profile, const u8 *image,
+			       size_t size)
 {
-	unsigned int prev_addr = 0;
-	size_t offset;
+	u8 digest[SHA256_DIGEST_SIZE];
 
-	if (!size || size > DASH_IMAGE_SIZE || size % DASH_FLASH_RECORD_SIZE)
+	if (size != profile->records * DASH_FLASH_RECORD_SIZE)
 		return -EINVAL;
 
-	for (offset = 0; offset < size; offset += DASH_FLASH_RECORD_SIZE) {
-		unsigned int addr = get_unaligned_le16(image + offset);
-
-		if (addr < DASH_FLASH_START || addr >= DASH_FLASH_END ||
-		    (addr - DASH_FLASH_START) % DASH_FLASH_ROW_SIZE)
-			return -EINVAL;
-		if (offset && addr <= prev_addr)
-			return -EINVAL;
-		prev_addr = addr;
-	}
-
-	return 0;
-}
-
-static int dash_flash_check_image(struct i2c_client *client,
-				  const u8 *image, size_t size)
-{
-	u8 address[] = { DASH_FLASH_START >> 8, DASH_FLASH_START & 0xff };
-	u8 row[DASH_FLASH_ROW_SIZE];
-	size_t nrecords = size / DASH_FLASH_RECORD_SIZE;
-	size_t record_idx = 0;
-	unsigned int addr;
-	int ret;
-
-	ret = i2c_smbus_write_i2c_block_data(client, DASH_FLASH_ADDRESS,
-					     sizeof(address), address);
-	if (ret)
-		return ret;
-	usleep_range(10000, 11000);
-
-	for (addr = DASH_FLASH_START; addr < DASH_FLASH_END;
-	     addr += DASH_FLASH_ROW_SIZE) {
-		ret = dash_flash_read_row(client, row);
-		if (ret)
-			return ret;
-
-		if (record_idx < nrecords) {
-			const u8 *rec = image + record_idx * DASH_FLASH_RECORD_SIZE;
-
-			if (get_unaligned_le16(rec) == addr) {
-				if (memcmp(row, rec + sizeof(u16), sizeof(row)))
-					return -EKEYREJECTED;
-				record_idx++;
-			}
-		}
-	}
-
-	return record_idx == nrecords ? 0 : -EKEYREJECTED;
+	/* Check the exact board image, including all addresses, before ISP. */
+	sha256(image, size, digest);
+	return memcmp(digest, profile->digest, sizeof(digest)) ? -EKEYREJECTED : 0;
 }
 
 static int dash_flash_erase(struct i2c_client *client)
@@ -562,20 +534,14 @@ static int dash_release(struct inode *inode, struct file *file)
 
 static void dash_mask_irq(struct oneplus_dash *dash);
 
-static int dash_isp_update(struct oneplus_dash *dash, const u8 *image,
-			   size_t size, const u8 digest[SHA256_DIGEST_SIZE])
+static int dash_isp_update(struct oneplus_dash *dash, const u8 *image, size_t size)
 {
 	unsigned int attempt;
 	int ret, restore_ret;
 
-	if (dash->flash_digest_valid && size == DASH_IMAGE_SIZE &&
-	    !memcmp(digest, dash->flash_digest, SHA256_DIGEST_SIZE)) {
-		if (!dash->flash_verified)
-			dev_info(dash->misc.parent,
-				 "STM8S flash matches firmware image; skipping ISP reset\n");
-		dash->flash_verified = true;
-		return 0;
-	}
+	ret = dash_validate_image(dash->profile, image, size);
+	if (ret || dash->flash_verified)
+		return ret;
 
 	if (dash_holds_route(dash) || dash->gauge_held)
 		return -EBUSY;
@@ -587,7 +553,6 @@ static int dash_isp_update(struct oneplus_dash *dash, const u8 *image,
 	dash_mask_irq(dash);
 	dash->event = (struct dash_event){};
 	dash_set_state(false, false);
-	dash->flash_digest_valid = false;
 	dash->flash_verified = false;
 	dash->firmware_seen = false;
 
@@ -595,7 +560,7 @@ static int dash_isp_update(struct oneplus_dash *dash, const u8 *image,
 	if (ret)
 		goto restore_app;
 
-	ret = dash_flash_check_image(dash->client, image, size);
+	ret = dash_verify_flash(dash);
 	if (ret == -EKEYREJECTED) {
 		dev_info(dash->misc.parent,
 			 "updating STM8S firmware (%zu bytes)\n", size);
@@ -612,7 +577,7 @@ static int dash_isp_update(struct oneplus_dash *dash, const u8 *image,
 			ret = dash_flash_write_image(dash->client, image, size);
 			if (ret)
 				continue;
-			ret = dash_flash_check_image(dash->client, image, size);
+			ret = dash_verify_flash(dash);
 			if (!ret)
 				break;
 			dev_warn(dash->misc.parent,
@@ -625,11 +590,8 @@ static int dash_isp_update(struct oneplus_dash *dash, const u8 *image,
 
 restore_app:
 	restore_ret = dash_reset(dash, true);
-	if (!ret && !restore_ret && size == DASH_IMAGE_SIZE) {
-		memcpy(dash->flash_digest, digest, SHA256_DIGEST_SIZE);
-		dash->flash_digest_valid = true;
+	if (!ret && !restore_ret)
 		dash->flash_verified = true;
-	}
 
 	if (dash->gauge_ws)
 		__pm_relax(dash->gauge_ws);
@@ -641,30 +603,21 @@ static ssize_t dash_write(struct file *file, const char __user *buf,
 			  size_t size, loff_t *pos)
 {
 	struct oneplus_dash *dash = file->private_data;
-	u8 digest[SHA256_DIGEST_SIZE];
 	u8 *image;
 	int ret;
 
-	if (!size || size > DASH_IMAGE_SIZE || size % DASH_FLASH_RECORD_SIZE)
+	if (size != dash->profile->records * DASH_FLASH_RECORD_SIZE)
 		return -EINVAL;
 
 	image = memdup_user(buf, size);
 	if (IS_ERR(image))
 		return PTR_ERR(image);
 
-	ret = dash_validate_image(image, size);
-	if (ret) {
-		kfree(image);
-		return ret;
-	}
-
-	sha256(image, size, digest);
-
 	scoped_guard(mutex, &dash->lock) {
 		if (dash->removed) {
 			ret = -ENODEV;
 		} else {
-			ret = dash_isp_update(dash, image, size, digest);
+			ret = dash_isp_update(dash, image, size);
 			if (!ret)
 				dash->firmware_seen = true;
 		}
@@ -711,6 +664,9 @@ static void dash_mask_irq(struct oneplus_dash *dash)
 static int dash_start_application(struct oneplus_dash *dash)
 {
 	int ret;
+
+	if (!dash->flash_verified)
+		return -EKEYREJECTED;
 
 	ret = dash_reset(dash, true);
 	if (ret)
@@ -1504,6 +1460,10 @@ static int dash_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
+	dash->profile = device_get_match_data(dev);
+	if (!dash->profile)
+		return -ENODEV;
+
 	if (device_property_present(dev, "oneplus,fuel-gauge")) {
 		dash->gauge = devm_power_supply_get_by_reference(dev,
 								 "oneplus,fuel-gauge");
@@ -1591,17 +1551,11 @@ static int dash_probe(struct i2c_client *client)
 	ret = dash_reset(dash, false);
 	if (ret)
 		return dev_err_probe(dev, ret, "MCU bootloader reset\n");
-	ret = dash_verify_flash(client, dash->flash_digest);
-	if (ret == -EKEYREJECTED) {
-		dash->flash_digest_valid = true;
-		dev_warn(dev, "MCU firmware digest mismatch; deferring update to userspace\n");
-	} else if (ret) {
-		dev_warn(dev, "MCU flash verification failed (%pe); continuing registration\n",
-			 ERR_PTR(ret));
-	} else {
-		dash->flash_digest_valid = true;
+	ret = dash_verify_flash(dash);
+	if (ret)
+		dev_warn(dev, "STM8S firmware needs verification (%pe)\n", ERR_PTR(ret));
+	else
 		dash->flash_verified = true;
-	}
 	restore_ret = dash_reset(dash, true);
 	if (restore_ret)
 		return dev_err_probe(dev, restore_ret, "MCU application start\n");
@@ -1617,10 +1571,12 @@ static int dash_probe(struct i2c_client *client)
 			return ret;
 	}
 
-	dash->warp_node = proc_create_single("warp_chg_exit", 0444, NULL,
-					     dash_warp_present);
-	if (!dash->warp_node)
-		return -ENOMEM;
+	if (dash->profile->warp) {
+		dash->warp_node = proc_create_single("warp_chg_exit", 0444, NULL,
+						     dash_warp_present);
+		if (!dash->warp_node)
+			return -ENOMEM;
+	}
 
 	dash->misc.minor = MISC_DYNAMIC_MINOR;
 	dash->misc.name = "dash";
@@ -1667,7 +1623,8 @@ static void dash_shutdown(struct i2c_client *client)
 }
 
 static const struct of_device_id dash_match[] = {
-	{ .compatible = "oneplus,guacamole-dash" },
+	{ .compatible = "oneplus,guacamole-dash", .data = &guacamole_profile },
+	{ .compatible = "oneplus,guacamoleb-dash", .data = &guacamoleb_profile },
 	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, dash_match);
@@ -1684,5 +1641,5 @@ static struct i2c_driver dash_driver = {
 };
 module_i2c_driver(dash_driver);
 
-MODULE_DESCRIPTION("OnePlus Guacamole Dash MCU transport");
+MODULE_DESCRIPTION("OnePlus 7 series Dash MCU transport");
 MODULE_LICENSE("GPL");
