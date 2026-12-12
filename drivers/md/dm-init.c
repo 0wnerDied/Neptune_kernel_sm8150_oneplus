@@ -11,6 +11,7 @@
 #include <linux/device.h>
 #include <linux/device-mapper.h>
 #include <linux/init.h>
+#include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/moduleparam.h>
 
@@ -421,38 +422,31 @@ static int __init dm_parse_android_devices(struct list_head *devices, char *str)
 	return 0;
 }
 
-static void __init dm_wait_for_android_bdevs(struct list_head *devices)
+static void __init dm_wait_for_android_bdevs(const struct dm_device *dev)
 {
-	struct dm_device *dev;
+	/* Data, hash and FEC can all name the same UFS partition. */
+	unsigned long deadline = jiffies + 10 * HZ;
 	unsigned int i;
 
-	list_for_each_entry(dev, devices, list) {
-		for (i = 0; i < dev->dmi.target_count; i++) {
-			char *args = kstrdup(dev->target_args_array[i],
-					     GFP_KERNEL);
-			char *p = args, *tok;
+	for (i = 0; i < dev->dmi.target_count; i++) {
+		char *args __free(kfree) = kstrdup(dev->target_args_array[i], GFP_KERNEL);
+		char *p = args, *tok;
 
-			if (!args)
+		while ((tok = strsep(&p, " \t"))) {
+			dev_t bdev;
+
+			if (!strstarts(tok, "PARTUUID=") &&
+			    !strstarts(tok, "PARTLABEL=") &&
+			    !strstarts(tok, "/dev/"))
 				continue;
 
-			while ((tok = strsep(&p, " \t")) != NULL) {
-				unsigned int tries;
-				dev_t bdev;
-
-				if (!strncmp(tok, "PARTUUID=", 9) ||
-				    !strncmp(tok, "PARTLABEL=", 10) ||
-				    !strncmp(tok, "/dev/", 5)) {
-					for (tries = 0; tries < 2000; tries++) {
-						if (!early_lookup_bdev(tok, &bdev))
-							break;
-						fsleep(5000);
-					}
-					if (tries == 2000)
-						DMWARN("timed out waiting for %s",
-						       tok);
+			while (early_lookup_bdev(tok, &bdev)) {
+				if (time_after_eq(jiffies, deadline)) {
+					DMWARN("timed out waiting for %s", tok);
+					return;
 				}
+				fsleep(5000);
 			}
-			kfree(args);
 		}
 	}
 }
@@ -496,9 +490,6 @@ static int __init dm_init_init(void)
 	DMINFO("waiting for all devices to be available before creating mapped devices");
 	wait_for_device_probe();
 
-	if (android_dm)
-		dm_wait_for_android_bdevs(&devices);
-
 	for (i = 0; i < ARRAY_SIZE(waitfor); i++) {
 		if (waitfor[i]) {
 			dev_t bdev;
@@ -515,8 +506,10 @@ static int __init dm_init_init(void)
 	}
 
 	list_for_each_entry(dev, &devices, list) {
-		if (dm_early_create(&dev->dmi, dev->table,
-				    dev->target_args_array))
+		if (android_dm)
+			dm_wait_for_android_bdevs(dev);
+		r = dm_early_create(&dev->dmi, dev->table, dev->target_args_array);
+		if (r)
 			break;
 	}
 out:
