@@ -89,13 +89,23 @@ static struct qcom_smmu *to_qcom_smmu(struct arm_smmu_device *smmu)
 	return container_of(smmu, struct qcom_smmu, smmu);
 }
 
+static void qcom_smmu_log_sync_reg(struct arm_smmu_device *smmu, const char *name, u32 offset)
+{
+	u32 val;
+	int ret;
+
+	ret = qcom_scm_io_readl(smmu->ioaddr + offset, &val);
+	if (ret)
+		dev_err(smmu->dev, "%s read failed: %d\n", name, ret);
+	else
+		dev_err(smmu->dev, "%s: %#x\n", name, val);
+}
+
 static void qcom_smmu_tlb_timeout(struct arm_smmu_device *smmu, int page, u32 status)
 {
 	static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
 				      DEFAULT_RATELIMIT_BURST);
 	const struct qcom_smmu_config *cfg = to_qcom_smmu(smmu)->data->cfg;
-	u32 power, ack, progress;
-	int ret;
 
 	if (!__ratelimit(&rs))
 		return;
@@ -105,20 +115,11 @@ static void qcom_smmu_tlb_timeout(struct arm_smmu_device *smmu, int page, u32 st
 		     !of_device_is_compatible(smmu->dev->of_node, "qcom,sm8150-smmu-500")))
 		return;
 
-	ret = qcom_scm_io_readl(smmu->ioaddr + cfg->reg_offset[QCOM_SMMU_TBU_PWR_STATUS],
-				&power);
-	if (!ret)
-		ret = qcom_scm_io_readl(smmu->ioaddr +
-					cfg->reg_offset[QCOM_SMMU_STATS_SYNC_INV_TBU_ACK], &ack);
-	if (!ret)
-		ret = qcom_scm_io_readl(smmu->ioaddr +
-					cfg->reg_offset[QCOM_SMMU_MMU2QSS_AND_SAFE_WAIT_CNTR],
-					&progress);
-	if (ret)
-		dev_err(smmu->dev, "failed to read TBU sync status: %d\n", ret);
-	else
-		dev_err(smmu->dev, "TBU power %#x sync/inv ack %#x progress %#x\n",
-			power, ack, progress);
+	qcom_smmu_log_sync_reg(smmu, "TBU sync/inv ack",
+			       cfg->reg_offset[QCOM_SMMU_STATS_SYNC_INV_TBU_ACK]);
+	qcom_smmu_log_sync_reg(smmu, "TBU power", cfg->reg_offset[QCOM_SMMU_TBU_PWR_STATUS]);
+	qcom_smmu_log_sync_reg(smmu, "TCU sync/inv progress",
+			       cfg->reg_offset[QCOM_SMMU_MMU2QSS_AND_SAFE_WAIT_CNTR]);
 }
 
 static void qcom_smmu_tlb_sync(struct arm_smmu_device *smmu, int page,
