@@ -7,6 +7,7 @@
  * RMI function descriptors and controller are available.
  */
 
+#include <drm/oplus_display.h>
 #include <drm/panel-samsung-oneplus.h>
 #include <linux/cleanup.h>
 #include <linux/delay.h>
@@ -49,6 +50,8 @@ struct rmi_s3706 {
 	bool gesture_mode;
 	bool hold_armed;
 	bool down;
+	u16 fp_x;
+	u16 fp_y;
 	bool restore;
 	char coordinate[128];
 	u16 f01_query;
@@ -320,6 +323,34 @@ static void s3706_report_hold(struct rmi_s3706 *ts, bool down)
 		pm_wakeup_event(ts->xport->dev, 500);
 	ts->down = down;
 	gf9508_report_touch(ts->fingerprint, down);
+	oplus_display_notify_fp_state(ts->fp_x, ts->fp_y, down);
+}
+
+static void s3706_hold_irq(struct rmi_s3706 *ts, bool down)
+{
+	u8 report[8];
+
+	if (ts->down == down)
+		return;
+
+	/* Guacamoleb reports a gesture ID alone while the panel is off. */
+	if (down) {
+		ts->fp_x = 540;
+		ts->fp_y = 2062;
+	}
+	if (!ts->blanked && !ts->gesture_mode &&
+	    !rmi_read_block(ts->xport->rmi_dev, ts->f51_data, report, sizeof(report))) {
+		u16 x = get_unaligned_le16(report);
+		u16 y = get_unaligned_le16(report + 2);
+
+		if ((x || y) &&
+		    x <= input_abs_get_max(ts->input, ABS_MT_POSITION_X) &&
+		    y <= input_abs_get_max(ts->input, ABS_MT_POSITION_Y)) {
+			ts->fp_x = x;
+			ts->fp_y = y;
+		}
+	}
+	s3706_report_hold(ts, down);
 }
 
 static int s3706_update_bit(struct rmi_device *rmi_dev, u16 address, u8 bit, bool enable)
@@ -751,7 +782,7 @@ bool rmi_s3706_attention(struct rmi_device *rmi_dev)
 
 	if (!rmi_read_block(rmi_dev, ts->f12_data + S3706_F12_DATA4, event, sizeof(event))) {
 		if (ts->hold_armed && (event[0] == S3706_HOLD_DOWN || event[0] == S3706_HOLD_UP))
-			s3706_report_hold(ts, event[0] == S3706_HOLD_DOWN);
+			s3706_hold_irq(ts, event[0] == S3706_HOLD_DOWN);
 		else if (ts->gesture_mode)
 			s3706_report_gesture(ts, event);
 	}
