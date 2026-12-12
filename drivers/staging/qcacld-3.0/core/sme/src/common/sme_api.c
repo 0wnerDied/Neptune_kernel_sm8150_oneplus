@@ -6090,9 +6090,8 @@ QDF_STATUS sme_update_fils_config(mac_handle_t mac_handle, uint8_t vdev_id,
 }
 
 void sme_send_hlp_ie_info(mac_handle_t mac_handle, uint8_t vdev_id,
-			  struct csr_roam_profile *profile, uint32_t if_addr)
+			  struct csr_roam_profile *profile, __be32 if_addr)
 {
-	int i;
 	struct scheduler_msg msg;
 	QDF_STATUS status;
 	struct hlp_params *params;
@@ -6129,8 +6128,7 @@ void sme_send_hlp_ie_info(mac_handle_t mac_handle, uint8_t vdev_id,
 	params->vdev_id = vdev_id;
 	params->hlp_ie_len = profile->hlp_ie_len + QDF_IPV4_ADDR_SIZE;
 
-	for (i = 0; i < QDF_IPV4_ADDR_SIZE; i++)
-		params->hlp_ie[i] = (if_addr >> (i * 8)) & 0xFF;
+	memcpy(params->hlp_ie, &if_addr, sizeof(if_addr));
 
 	qdf_mem_copy(params->hlp_ie + QDF_IPV4_ADDR_SIZE,
 		     profile->hlp_ie, profile->hlp_ie_len);
@@ -6179,7 +6177,7 @@ void sme_free_join_rsp_fils_params(struct csr_roam_info *roam_info)
 
 #else
 inline void sme_send_hlp_ie_info(mac_handle_t mac_handle, uint8_t vdev_id,
-			  struct csr_roam_profile *profile, uint32_t if_addr)
+			  struct csr_roam_profile *profile, __be32 if_addr)
 {}
 #endif
 

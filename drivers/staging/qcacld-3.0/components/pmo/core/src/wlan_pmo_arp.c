@@ -31,7 +31,6 @@ static QDF_STATUS pmo_core_cache_arp_in_vdev_priv(
 	QDF_STATUS status = QDF_STATUS_SUCCESS;
 	struct pmo_arp_offload_params *request = NULL;
 	struct pmo_vdev_priv_obj *vdev_ctx;
-	int index;
 	struct qdf_mac_addr peer_bssid;
 
 	vdev_ctx = pmo_vdev_get_priv(vdev);
@@ -55,10 +54,7 @@ static QDF_STATUS pmo_core_cache_arp_in_vdev_priv(
 
 	request->enable = PMO_OFFLOAD_ENABLE;
 	request->is_offload_applied = false;
-	/* converting u32 to IPV4 address */
-	for (index = 0; index < QDF_IPV4_ADDR_SIZE; index++)
-		request->host_ipv4_addr[index] =
-		(arp_req->ipv4_addr >> (index * 8)) & 0xFF;
+	memcpy(request->host_ipv4_addr, &arp_req->ipv4_addr, sizeof(arp_req->ipv4_addr));
 
 	/* cache arp request */
 	qdf_spin_lock_bh(&vdev_ctx->pmo_vdev_lock);

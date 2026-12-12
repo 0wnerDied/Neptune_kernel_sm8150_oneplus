@@ -724,34 +724,27 @@ out:
 }
 
 /**
- * hdd_lookup_ifaddr() - Lookup interface address data by name
- * @adapter: the adapter whose name should be searched for
+ * hdd_lookup_ifaddr() - Snapshot the primary IPv4 address
+ * @adapter: WLAN interface
  *
- * return in_ifaddr pointer on success, NULL for failure
+ * Return: Address in network order or zero if unavailable
  */
-static struct in_ifaddr *hdd_lookup_ifaddr(struct hdd_adapter *adapter)
+static __be32 hdd_lookup_ifaddr(struct hdd_adapter *adapter)
 {
-	struct in_ifaddr *ifa;
 	struct in_device *in_dev;
+	struct in_ifaddr *ifa;
 
-	if (!adapter) {
-		hdd_err("adapter is null");
-		return NULL;
-	}
+	guard(rcu)();
+	in_dev = __in_dev_get_rcu(adapter->dev);
+	if (!in_dev)
+		return 0;
 
-	in_dev = __in_dev_get_rtnl(adapter->dev);
-	if (!in_dev) {
-		hdd_err("Failed to get in_device");
-		return NULL;
-	}
-
-	/* lookup address data by interface name */
-	for (ifa = in_dev->ifa_list; ifa; ifa = ifa->ifa_next) {
+	in_dev_for_each_ifa_rcu(ifa, in_dev) {
 		if (!strcmp(adapter->dev->name, ifa->ifa_label))
-			return ifa;
+			return READ_ONCE(ifa->ifa_local);
 	}
 
-	return NULL;
+	return 0;
 }
 
 /**
@@ -764,8 +757,7 @@ static struct in_ifaddr *hdd_lookup_ifaddr(struct hdd_adapter *adapter)
 static int hdd_populate_ipv4_addr(struct hdd_adapter *adapter,
 				  uint8_t *ipv4_addr)
 {
-	struct in_ifaddr *ifa;
-	int i;
+	__be32 addr;
 
 	if (!adapter) {
 		hdd_err("adapter is null");
@@ -777,15 +769,13 @@ static int hdd_populate_ipv4_addr(struct hdd_adapter *adapter,
 		return -EINVAL;
 	}
 
-	ifa = hdd_lookup_ifaddr(adapter);
-	if (!ifa || !ifa->ifa_local) {
+	addr = hdd_lookup_ifaddr(adapter);
+	if (!addr) {
 		hdd_err("ipv4 address not found");
 		return -EINVAL;
 	}
 
-	/* convert u32 to byte array */
-	for (i = 0; i < 4; i++)
-		ipv4_addr[i] = (ifa->ifa_local >> i * 8) & 0xff;
+	memcpy(ipv4_addr, &addr, sizeof(addr));
 
 	return 0;
 }
@@ -871,7 +861,7 @@ static void __hdd_ipv4_notifier_work_queue(struct hdd_adapter *adapter)
 	struct hdd_context *hdd_ctx;
 	int errno;
 	struct csr_roam_profile *roam_profile;
-	struct in_ifaddr *ifa;
+	__be32 addr;
 	enum station_keepalive_method val;
 	QDF_STATUS status;
 
@@ -899,10 +889,10 @@ static void __hdd_ipv4_notifier_work_queue(struct hdd_adapter *adapter)
 		  hdd_ctx->is_fils_roaming_supported);
 	roam_profile = hdd_roam_profile(adapter);
 
-	ifa = hdd_lookup_ifaddr(adapter);
-	if (ifa && hdd_ctx->is_fils_roaming_supported)
+	addr = hdd_lookup_ifaddr(adapter);
+	if (addr && hdd_ctx->is_fils_roaming_supported)
 		sme_send_hlp_ie_info(hdd_ctx->mac_handle, adapter->vdev_id,
-				     roam_profile, ifa->ifa_local);
+				     roam_profile, addr);
 	hdd_send_ps_config_to_fw(adapter);
 exit:
 	hdd_exit();
@@ -934,7 +924,6 @@ void hdd_ipv4_notifier_work_queue(struct work_struct *work)
  */
 static void __wlan_hdd_ipv4_changed(struct net_device *net_dev)
 {
-	struct in_ifaddr *ifa;
 	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(net_dev);
 	struct hdd_context *hdd_ctx;
 	int errno;
@@ -960,8 +949,7 @@ static void __wlan_hdd_ipv4_changed(struct net_device *net_dev)
 			goto exit;
 		}
 
-		ifa = hdd_lookup_ifaddr(adapter);
-		if (ifa && ifa->ifa_local)
+		if (hdd_lookup_ifaddr(adapter))
 			schedule_work(&adapter->ipv4_notifier_work);
 	}
 
@@ -1025,36 +1013,6 @@ int wlan_hdd_pm_qos_notify(struct notifier_block *nb, unsigned long curr_val,
 }
 #endif
 
-/**
- * hdd_get_ipv4_local_interface() - get ipv4 local interafce from iface list
- * @adapter: Adapter context for which ARP offload is to be configured
- *
- * Return:
- *	ifa - on successful operation,
- *	NULL - on failure of operation
- */
-static struct in_ifaddr *hdd_get_ipv4_local_interface(
-				struct hdd_adapter *adapter)
-{
-	struct in_ifaddr **ifap = NULL;
-	struct in_ifaddr *ifa = NULL;
-	struct in_device *in_dev;
-
-	in_dev = __in_dev_get_rtnl(adapter->dev);
-	if (in_dev) {
-		for (ifap = &in_dev->ifa_list; (ifa = *ifap) != NULL;
-			     ifap = &ifa->ifa_next) {
-			if (!strcmp(adapter->dev->name, ifa->ifa_label)) {
-				/* if match break */
-				return ifa;
-			}
-		}
-	}
-	ifa = NULL;
-
-	return ifa;
-}
-
 void hdd_enable_arp_offload(struct hdd_adapter *adapter,
 			    enum pmo_offload_trigger trigger)
 {
@@ -1062,7 +1020,6 @@ void hdd_enable_arp_offload(struct hdd_adapter *adapter,
 	struct wlan_objmgr_psoc *psoc = hdd_ctx->psoc;
 	QDF_STATUS status;
 	struct pmo_arp_req *arp_req;
-	struct in_ifaddr *ifa;
 
 	arp_req = qdf_mem_malloc(sizeof(*arp_req));
 	if (!arp_req)
@@ -1078,14 +1035,13 @@ void hdd_enable_arp_offload(struct hdd_adapter *adapter,
 		goto free_req;
 	}
 
-	ifa = hdd_get_ipv4_local_interface(adapter);
-	if (!ifa || !ifa->ifa_local) {
+	arp_req->ipv4_addr = hdd_lookup_ifaddr(adapter);
+	if (!arp_req->ipv4_addr) {
 		hdd_info("IP Address is not assigned");
 		status = QDF_STATUS_NOT_INITIALIZED;
 		goto free_req;
 	}
 
-	arp_req->ipv4_addr = (uint32_t)ifa->ifa_local;
 
 	status = ucfg_pmo_cache_arp_offload_req(arp_req);
 	if (QDF_IS_STATUS_ERROR(status)) {

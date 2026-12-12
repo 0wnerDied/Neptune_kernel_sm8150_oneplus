@@ -38,7 +38,7 @@
 struct pmo_arp_req {
 	struct wlan_objmgr_psoc *psoc;
 	uint8_t vdev_id;
-	uint32_t ipv4_addr;
+	__be32 ipv4_addr;
 	enum pmo_offload_trigger trigger;
 };
 
