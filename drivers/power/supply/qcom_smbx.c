@@ -547,6 +547,7 @@ struct smb5_therm_state {
 };
 
 struct smb5_battery_limits {
+	const char *battery_type;
 	unsigned int cool_ua;
 	unsigned int cool_taper_ua;
 	unsigned int little_cool_taper_ua;
@@ -554,6 +555,7 @@ struct smb5_battery_limits {
 };
 
 static const struct smb5_battery_limits guacamole_limits = {
+	.battery_type = "OP_4000mAh",
 	.cool_ua = 2000000,
 	.cool_taper_ua = 1100000,
 	.little_cool_taper_ua = 1900000,
@@ -561,6 +563,7 @@ static const struct smb5_battery_limits guacamole_limits = {
 };
 
 static const struct smb5_battery_limits guacamoleb_limits = {
+	.battery_type = "OP_3700mAh",
 	.cool_ua = 1450000,
 	.cool_taper_ua = 1000000,
 	.little_cool_taper_ua = 1750000,
@@ -2872,6 +2875,7 @@ static const enum power_supply_property smb5_battery_properties[] = {
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CURRENT_AVG,
 	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_STATE_OF_HEALTH,
 	POWER_SUPPLY_PROP_CHARGE_FULL,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
@@ -4061,7 +4065,7 @@ static const enum power_supply_property smb5_bms_properties[] = {
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CURRENT_AVG,
 	POWER_SUPPLY_PROP_TEMP,
-	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_STATE_OF_HEALTH,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
 };
@@ -4078,12 +4082,68 @@ static int smb5_get_bms_property(struct power_supply *psy,
 static ssize_t battery_type_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "BLP699\n");
+	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
+
+	return sysfs_emit(buf, "%s\n", chip->batt_limits->battery_type);
 }
 static DEVICE_ATTR_RO(battery_type);
 
+static ssize_t battery_health_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
+	union power_supply_propval val;
+	int ret;
+
+	ret = power_supply_get_property(chip->fuel_gauge,
+					POWER_SUPPLY_PROP_STATE_OF_HEALTH, &val);
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "%d\n", val.intval);
+}
+static DEVICE_ATTR_RO(battery_health);
+
+/* OxygenOS 11 reads both legacy BMS capacities in mAh. */
+static ssize_t charge_full_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
+	union power_supply_propval val;
+	int ret;
+
+	ret = power_supply_get_property(chip->fuel_gauge, POWER_SUPPLY_PROP_CHARGE_FULL, &val);
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "%d\n", val.intval / 1000);
+}
+static DEVICE_ATTR_RO(charge_full);
+
+#if IS_REACHABLE(CONFIG_BATTERY_BQ27XXX)
+static ssize_t remaining_capacity_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
+	union power_supply_propval val;
+	int ret;
+
+	ret = bq27541_read_remaining_charge(chip->fuel_gauge, &val);
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "%d\n", val.intval / 1000);
+}
+static DEVICE_ATTR_RO(remaining_capacity);
+#endif
+
 static struct attribute *smb5_guacamole_bms_attrs[] = {
 	&dev_attr_battery_type.attr,
+	&dev_attr_battery_health.attr,
+	&dev_attr_charge_full.attr,
+#if IS_REACHABLE(CONFIG_BATTERY_BQ27XXX)
+	&dev_attr_remaining_capacity.attr,
+#endif
 	NULL,
 };
 ATTRIBUTE_GROUPS(smb5_guacamole_bms);
