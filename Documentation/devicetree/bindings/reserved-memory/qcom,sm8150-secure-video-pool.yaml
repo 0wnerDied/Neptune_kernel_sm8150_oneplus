@@ -15,6 +15,14 @@ description:
   The pool is within the 32-bit physical address range used by TrustZone
   command descriptors.
 
+select:
+  properties:
+    compatible:
+      contains:
+        const: qcom,sm8150-secure-video-pool
+  required:
+    - compatible
+
 allOf:
   - $ref: reserved-memory.yaml
 
