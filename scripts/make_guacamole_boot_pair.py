@@ -454,11 +454,15 @@ def parse_boot_v2(image: bytes) -> BootImageV2:
     if page_size != DEFAULT_PAGE_SIZE:
         raise ValueError(f"Expected page_size={DEFAULT_PAGE_SIZE}, got {page_size}")
 
-    rec_dtbo_sz, _rec_dtbo_off, hdr_sz, dtb_sz, dtb_addr = struct.unpack_from("<IQIIQ", image, 1632)
+    rec_dtbo_sz, rec_dtbo_off, hdr_sz, dtb_sz, dtb_addr = struct.unpack_from("<IQIIQ", image, 1632)
     if hdr_sz != BOOT_HEADER_V2_SIZE:
         raise ValueError(f"Unexpected Boot Header v2 header_size={hdr_sz}")
     if dtb_sz == 0:
         raise ValueError("Stock Boot Header v2 image has empty standalone DTB section")
+    if rec_dtbo_sz and rec_dtbo_off != page_size + sum(
+        align_up(size, page_size) for size in (kernel_sz, ramdisk_sz, second_sz)
+    ):
+        raise ValueError("Invalid Boot Header v2 recovery DTBO offset")
 
     offset = page_size
     sections: list[bytes] = []
