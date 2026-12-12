@@ -34,7 +34,7 @@
 #include "wlan_hdd_main.h"
 #include "cfg_ucfg_api.h"
 
-const struct nla_policy
+static const struct nla_policy
 interop_issues_ap_policy[QCA_WLAN_VENDOR_ATTR_INTEROP_ISSUES_AP_MAX + 1] = {
 	[QCA_WLAN_VENDOR_ATTR_INTEROP_ISSUES_AP_TYPE] = {
 						.type = NLA_U32,
@@ -118,7 +118,7 @@ static void wlan_interop_issues_ap_register_cbk(struct wlan_objmgr_pdev *pdev)
  * @interop_issues_ap: the pointer of interop issues ap
  * @attr: list of attributes
  *
- * Return: 0 on success; error number on failure
+ * Return: Number of entries or a negative error code
  */
 static int
 wlan_parse_interop_issues_ap(struct qdf_mac_addr *interop_issues_ap,
@@ -176,7 +176,7 @@ __wlan_cfg80211_set_interop_issues_ap_config(struct wiphy *wiphy,
 	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(dev);
 	struct nlattr *tb[QCA_WLAN_VENDOR_ATTR_INTEROP_ISSUES_AP_MAX + 1];
 	struct nlattr *attr;
-	uint32_t count = 0;
+	int count = 0;
 	struct wlan_interop_issues_ap_info interop_issues_ap = {0};
 	struct wlan_objmgr_psoc *psoc;
 
@@ -205,7 +205,7 @@ __wlan_cfg80211_set_interop_issues_ap_config(struct wiphy *wiphy,
 		     wlan_parse_interop_issues_ap(interop_issues_ap.rap_items,
 						  attr);
 		if (count < 0)
-			return -EINVAL;
+			return count;
 	}
 
 	osif_debug("Num of interop issues ap: %d", count);
@@ -216,9 +216,8 @@ __wlan_cfg80211_set_interop_issues_ap_config(struct wiphy *wiphy,
 	 * need to figure out a converged way of obtaining the vdev for
 	 * a given netdev that doesn't involve the legacy mechanism.
 	 */
-	ucfg_set_interop_issues_ap_config(psoc, &interop_issues_ap);
-
-	return 0;
+	return qdf_status_to_os_return(ucfg_set_interop_issues_ap_config(psoc,
+								       &interop_issues_ap));
 }
 
 int wlan_cfg80211_set_interop_issues_ap_config(struct wiphy *wiphy,
