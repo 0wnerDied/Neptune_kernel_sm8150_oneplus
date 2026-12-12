@@ -294,6 +294,7 @@ typedef struct sLimMlmDisassocReq {
 	uint16_t disassocTrigger;
 	uint16_t aid;
 	uint8_t sessionId;
+	bool suppress_tx;
 } tLimMlmDisassocReq, *tpLimMlmDisassocReq;
 
 typedef struct sLimMlmDisassocCnf {

@@ -1982,7 +1982,6 @@ end:
 				      session_entry, vdev_id);
 }
 
-bool send_disassoc_frame = 1;
 /**
  * __lim_process_sme_disassoc_req()
  *
@@ -2153,9 +2152,6 @@ static void __lim_process_sme_disassoc_req(struct mac_context *mac,
 	disassocTrigger = eLIM_HOST_DISASSOC;
 	reasonCode = smeDisassocReq.reasonCode;
 
-	if (smeDisassocReq.doNotSendOverTheAir)
-		send_disassoc_frame = 0;
-
 	pMlmDisassocReq = qdf_mem_malloc(sizeof(tLimMlmDisassocReq));
 	if (!pMlmDisassocReq)
 		return;
@@ -2165,6 +2161,7 @@ static void __lim_process_sme_disassoc_req(struct mac_context *mac,
 
 	pMlmDisassocReq->reasonCode = reasonCode;
 	pMlmDisassocReq->disassocTrigger = disassocTrigger;
+	pMlmDisassocReq->suppress_tx = smeDisassocReq.doNotSendOverTheAir;
 
 	/* Update PE session ID */
 	pMlmDisassocReq->sessionId = sessionId;

@@ -969,7 +969,6 @@ lim_process_mlm_disassoc_req_ntf(struct mac_context *mac_ctx,
 	tLimMlmDisassocReq *mlm_disassocreq;
 	tLimMlmDisassocCnf mlm_disassoccnf;
 	struct pe_session *session;
-	extern bool send_disassoc_frame;
 	tLimMlmStates mlm_state;
 	struct disassoc_rsp *sme_disassoc_rsp;
 
@@ -1077,8 +1076,8 @@ lim_process_mlm_disassoc_req_ntf(struct mac_context *mac_ctx,
 	stads->mlmStaContext.mlmState = eLIM_MLM_WT_DEL_STA_RSP_STATE;
 
 	/* Send Disassociate frame to peer entity */
-	if (send_disassoc_frame && (mlm_disassocreq->reasonCode !=
-		eSIR_MAC_DISASSOC_DUE_TO_FTHANDOFF_REASON)) {
+	if (!mlm_disassocreq->suppress_tx &&
+	    mlm_disassocreq->reasonCode != eSIR_MAC_DISASSOC_DUE_TO_FTHANDOFF_REASON) {
 		if (mac_ctx->lim.limDisassocDeauthCnfReq.pMlmDisassocReq) {
 			pe_err("pMlmDisassocReq is not NULL, freeing");
 			qdf_mem_free(mac_ctx->lim.limDisassocDeauthCnfReq.
@@ -1103,8 +1102,6 @@ lim_process_mlm_disassoc_req_ntf(struct mac_context *mac_ctx,
 		if (LIM_IS_STA_ROLE(session))
 			wma_tx_abort(session->smeSessionId);
 	} else {
-		/* Disassoc frame is not sent OTA */
-		send_disassoc_frame = 1;
 		/* Receive path cleanup with dummy packet */
 		if (QDF_STATUS_SUCCESS !=
 		    lim_cleanup_rx_path(mac_ctx, stads, session)) {
