@@ -4599,47 +4599,18 @@ static bool tcpm_pps_apdo_overlap(u32 src_pdo, u32 snk_pdo,
 	return true;
 }
 
-static bool tcpm_find_best_pps_apdo(const struct tcpm_port *port,
-				    u32 *min_mv, u32 *max_mv, u32 *max_ma)
+static bool tcpm_has_pps_sink(const struct tcpm_port *port, u32 src_pdo)
 {
-	unsigned int i, j;
-	u64 best_uw = 0;
-	u32 best_lo = 0, best_hi = 0, best_ma = 0;
+	unsigned int i;
+	u32 mv, ma;
 
-	for (i = 1; i < port->nr_source_caps; i++) {
-		u32 src_pdo = port->source_caps[i];
-
-		for (j = 0; j < port->nr_snk_pdo; j++) {
-			u32 lo, hi, ma;
-			u64 uw;
-
-			if (!tcpm_pps_apdo_overlap(src_pdo, port->snk_pdo[j],
-						   &lo, &hi, &ma))
-				continue;
-
-			uw = (u64)hi * ma;
-			if (uw / 1000 < port->operating_snk_mw)
-				continue;
-
-			if (uw > best_uw) {
-				best_uw = uw;
-				best_lo = lo;
-				best_hi = hi;
-				best_ma = ma;
-			}
-		}
+	for (i = 0; i < port->nr_snk_pdo; i++) {
+		if (tcpm_pps_apdo_overlap(src_pdo, port->snk_pdo[i], NULL, &mv, &ma) &&
+		    mv * ma / 1000 >= port->operating_snk_mw)
+			return true;
 	}
 
-	if (!best_uw)
-		return false;
-
-	if (min_mv)
-		*min_mv = best_lo;
-	if (max_mv)
-		*max_mv = best_hi;
-	if (max_ma)
-		*max_ma = best_ma;
-	return true;
+	return false;
 }
 
 static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
@@ -4673,7 +4644,10 @@ static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
 			min_src_mv = pdo_min_voltage(pdo);
 			break;
 		case PDO_TYPE_APDO:
-			if (pdo_apdo_type(pdo) == APDO_TYPE_SPR_AVS) {
+			if (pdo_apdo_type(pdo) == APDO_TYPE_PPS) {
+				if (tcpm_has_pps_sink(port, pdo))
+					port->pps_data.supported = true;
+			} else if (pdo_apdo_type(pdo) == APDO_TYPE_SPR_AVS) {
 				port->spr_avs_data.port_partner_src_status = SPR_AVS_SUPPORTED;
 				port->spr_avs_data.port_partner_src_pdo_index = i;
 			}
@@ -4738,8 +4712,6 @@ static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
 		}
 	}
 
-	port->pps_data.supported = tcpm_find_best_pps_apdo(port, NULL, NULL, NULL);
-
 	if (port->spr_avs_data.port_snk_status == SPR_AVS_UNKNOWN)
 		port->spr_avs_data.port_snk_status = SPR_AVS_NOT_SUPPORTED;
 
@@ -4764,7 +4736,6 @@ static unsigned int tcpm_pd_select_pps_apdo(struct tcpm_port *port)
 {
 	unsigned int i, j, max_temp_mw = 0, max_op_ma, op_mw;
 	unsigned int src_pdo = 0;
-	u64 best_cap_uw = 0;
 	u32 best_lo = 0, best_hi = 0, best_ma = 0;
 
 	for (i = 1; i < port->nr_source_caps; ++i) {
@@ -4781,7 +4752,6 @@ static unsigned int tcpm_pd_select_pps_apdo(struct tcpm_port *port)
 
 		for (j = 0; j < port->nr_snk_pdo; ++j) {
 			u32 lo, hi, ma;
-			u64 cap_uw;
 
 			if (!tcpm_pps_apdo_overlap(pdo, port->snk_pdo[j],
 						   &lo, &hi, &ma))
@@ -4793,12 +4763,9 @@ static unsigned int tcpm_pd_select_pps_apdo(struct tcpm_port *port)
 
 			max_op_ma = min(ma, port->pps_data.req_op_curr);
 			op_mw = max_op_ma * port->pps_data.req_out_volt / 1000;
-			cap_uw = (u64)hi * ma;
-			if (op_mw > max_temp_mw ||
-			    (op_mw == max_temp_mw && cap_uw > best_cap_uw)) {
+			if (op_mw > max_temp_mw) {
 				src_pdo = i;
 				max_temp_mw = op_mw;
-				best_cap_uw = cap_uw;
 				best_lo = lo;
 				best_hi = hi;
 				best_ma = ma;
@@ -8000,7 +7967,6 @@ swap_unlock:
 
 static int tcpm_pps_activate(struct tcpm_port *port, bool activate)
 {
-	u32 pps_min_mv = 0, pps_max_mv = 0, pps_max_ma = 0;
 	int ret = 0;
 
 	mutex_lock(&port->swap_lock);
@@ -8020,12 +7986,6 @@ static int tcpm_pps_activate(struct tcpm_port *port, bool activate)
 		goto port_unlock;
 	}
 
-	if (activate && !tcpm_find_best_pps_apdo(port, &pps_min_mv, &pps_max_mv,
-						 &pps_max_ma)) {
-		ret = -EOPNOTSUPP;
-		goto port_unlock;
-	}
-
 	if (activate)
 		port->upcoming_state = SNK_NEGOTIATE_PPS_CAPABILITIES;
 	else
@@ -8042,14 +8002,8 @@ static int tcpm_pps_activate(struct tcpm_port *port, bool activate)
 
 	/* Trigger PPS request or move back to standard PDO contract */
 	if (activate) {
-		u32 seed_mv = clamp(port->supply_voltage, pps_min_mv, pps_max_mv);
-
-		seed_mv = rounddown(seed_mv, RDO_PROG_VOLT_MV_STEP);
-		if (seed_mv < pps_min_mv)
-			seed_mv = roundup(pps_min_mv, RDO_PROG_VOLT_MV_STEP);
-		port->pps_data.req_out_volt = seed_mv;
-		port->pps_data.req_op_curr = rounddown(pps_max_ma,
-						       RDO_PROG_CURR_MA_STEP);
+		port->pps_data.req_out_volt = port->supply_voltage;
+		port->pps_data.req_op_curr = port->current_limit;
 	}
 	mutex_unlock(&port->lock);
 
