@@ -40,6 +40,10 @@
 #define IMX481_VTS_MAX		65535
 #define IMX481_EXPOSURE_MARGIN	18
 #define IMX481_GAIN_MAX		960
+#define IMX481_VANA_UV		3300000
+#define IMX481_VDIG_UV		1056000
+#define IMX481_VDIG_LOAD_UA	1050000
+#define IMX481_CODE		MEDIA_BUS_FMT_SBGGR10_1X10
 
 #define IMX481_GUACAMOLE_FW	"sony/imx481-guacamole.bin"
 #define IMX481_GUACAMOLE_MODES	"sony/imx481-guacamole-modes.bin"
@@ -54,32 +58,9 @@ static const u8 imx481_firmware_sha256[SHA256_DIGEST_SIZE] = {
 	0xa2, 0x8d, 0x78, 0x73, 0x94, 0x05, 0x9d, 0xbd,
 };
 
-struct imx481_config {
-	int vana_min_uv;
-	int vana_max_uv;
-	int vdig_uv;
-	int vdig_load_ua;
-	const struct camx_sensor_mode *modes;
-	unsigned int num_modes;
-	const s64 *link_freqs;
-	u32 raw_code;
-	const char *firmware_name;
-};
+static const s64 imx481_link_freqs[] = { 659200000, 360960000 };
 
-static const s64 imx481_hotdog_link_freqs[] = { 654075000 };
-static const s64 imx481_guacamole_link_freqs[] = { 659200000, 360960000 };
-
-static const struct camx_sensor_mode imx481_hotdog_mode = {
-	.width = IMX481_WIDTH,
-	.height = IMX481_HEIGHT,
-	.hts = IMX481_HTS,
-	.vts = 3550,
-	.vts_min = 3535,
-	.pixel_rate = 523260000,
-	.crop = { 0, 0, IMX481_WIDTH, IMX481_HEIGHT },
-};
-
-static const struct camx_sensor_mode imx481_guacamole_modes[] = {
+static const struct camx_sensor_mode imx481_modes[] = {
 	{
 		.width = IMX481_WIDTH,
 		.height = IMX481_HEIGHT,
@@ -114,32 +95,9 @@ static const struct camx_sensor_mode imx481_guacamole_modes[] = {
 	},
 };
 
-static const struct imx481_config imx481_hotdog_config = {
-	.vana_min_uv = 3300000,
-	.vana_max_uv = 3320000,
-	.vdig_load_ua = 1100000,
-	.modes = &imx481_hotdog_mode,
-	.num_modes = 1,
-	.link_freqs = imx481_hotdog_link_freqs,
-	.raw_code = MEDIA_BUS_FMT_SRGGB10_1X10,
-};
-
-static const struct imx481_config imx481_guacamole_config = {
-	.vana_min_uv = 3300000,
-	.vana_max_uv = 3300000,
-	.vdig_uv = 1056000,
-	.vdig_load_ua = 1050000,
-	.modes = imx481_guacamole_modes,
-	.num_modes = ARRAY_SIZE(imx481_guacamole_modes),
-	.link_freqs = imx481_guacamole_link_freqs,
-	.raw_code = MEDIA_BUS_FMT_SBGGR10_1X10,
-	.firmware_name = IMX481_GUACAMOLE_FW,
-};
-
 struct imx481 {
 	struct device *dev;
 	struct regmap *regmap;
-	const struct imx481_config *config;
 	const struct camx_sensor_mode *mode;
 	struct clk *xclk;
 	struct regulator *vana;
@@ -162,305 +120,6 @@ struct imx481 {
 	enum camx_sensor_state camx_state;
 	u8 camx_stream_commands;
 #endif
-};
-
-static const struct cci_reg_sequence imx481_init_regs[] = {
-	{ CCI_REG8(0x0136), 0x13 },
-	{ CCI_REG8(0x0137), 0x33 },
-	{ CCI_REG8(0x3c7e), 0x01 },
-	{ CCI_REG8(0x3c7f), 0x06 },
-	{ CCI_REG8(0x3f7f), 0x01 },
-	{ CCI_REG8(0x531c), 0x01 },
-	{ CCI_REG8(0x531d), 0x02 },
-	{ CCI_REG8(0x531e), 0x04 },
-	{ CCI_REG8(0x5928), 0x00 },
-	{ CCI_REG8(0x5929), 0x2f },
-	{ CCI_REG8(0x592a), 0x00 },
-	{ CCI_REG8(0x592b), 0x85 },
-	{ CCI_REG8(0x592c), 0x00 },
-	{ CCI_REG8(0x592d), 0x32 },
-	{ CCI_REG8(0x592e), 0x00 },
-	{ CCI_REG8(0x592f), 0x88 },
-	{ CCI_REG8(0x5930), 0x00 },
-	{ CCI_REG8(0x5931), 0x3d },
-	{ CCI_REG8(0x5932), 0x00 },
-	{ CCI_REG8(0x5933), 0x93 },
-	{ CCI_REG8(0x5938), 0x00 },
-	{ CCI_REG8(0x5939), 0x24 },
-	{ CCI_REG8(0x593a), 0x00 },
-	{ CCI_REG8(0x593b), 0x7a },
-	{ CCI_REG8(0x593c), 0x00 },
-	{ CCI_REG8(0x593d), 0x24 },
-	{ CCI_REG8(0x593e), 0x00 },
-	{ CCI_REG8(0x593f), 0x7a },
-	{ CCI_REG8(0x5940), 0x00 },
-	{ CCI_REG8(0x5941), 0x2f },
-	{ CCI_REG8(0x5942), 0x00 },
-	{ CCI_REG8(0x5943), 0x85 },
-	{ CCI_REG8(0x5e12), 0x00 },
-	{ CCI_REG8(0x5e13), 0x23 },
-	{ CCI_REG8(0x5f06), 0x08 },
-	{ CCI_REG8(0x5f07), 0x81 },
-	{ CCI_REG8(0x5f0b), 0xeb },
-	{ CCI_REG8(0x5f0c), 0xae },
-	{ CCI_REG8(0x5f0d), 0x15 },
-	{ CCI_REG8(0x5f0e), 0x6e },
-	{ CCI_REG8(0x5f0f), 0x03 },
-	{ CCI_REG8(0x5f10), 0xa5 },
-	{ CCI_REG8(0x5f11), 0xc6 },
-	{ CCI_REG8(0x5f12), 0x92 },
-	{ CCI_REG8(0x5f13), 0xb9 },
-	{ CCI_REG8(0x5f14), 0x5e },
-	{ CCI_REG8(0x5f17), 0x5e },
-	{ CCI_REG8(0x5f18), 0xdc },
-	{ CCI_REG8(0x5f19), 0x23 },
-	{ CCI_REG8(0x5f1a), 0xdb },
-	{ CCI_REG8(0x5f1b), 0xc7 },
-	{ CCI_REG8(0x5f1c), 0x5b },
-	{ CCI_REG8(0x5f1d), 0x7e },
-	{ CCI_REG8(0x5f1e), 0x20 },
-	{ CCI_REG8(0x5f1f), 0x51 },
-	{ CCI_REG8(0x5f20), 0xa2 },
-	{ CCI_REG8(0x5f21), 0x46 },
-	{ CCI_REG8(0x5f22), 0x87 },
-	{ CCI_REG8(0x5f23), 0x2c },
-	{ CCI_REG8(0x5f24), 0x1d },
-	{ CCI_REG8(0x5f25), 0x10 },
-	{ CCI_REG8(0x5f26), 0x76 },
-	{ CCI_REG8(0x5f27), 0xa1 },
-	{ CCI_REG8(0x5f28), 0xc6 },
-	{ CCI_REG8(0x5f29), 0x07 },
-	{ CCI_REG8(0x5f2a), 0x1a },
-	{ CCI_REG8(0x5f2b), 0x1c },
-	{ CCI_REG8(0x5f2c), 0xa8 },
-	{ CCI_REG8(0x5f2d), 0x76 },
-	{ CCI_REG8(0x5f2e), 0x61 },
-	{ CCI_REG8(0x5f2f), 0xc6 },
-	{ CCI_REG8(0x5f30), 0x87 },
-	{ CCI_REG8(0x5f31), 0x2c },
-	{ CCI_REG8(0x5f32), 0x1d },
-	{ CCI_REG8(0x5f33), 0x10 },
-	{ CCI_REG8(0x5f34), 0x76 },
-	{ CCI_REG8(0x5f35), 0xa1 },
-	{ CCI_REG8(0x5f36), 0xc6 },
-	{ CCI_REG8(0x5f37), 0x07 },
-	{ CCI_REG8(0x5f38), 0x1a },
-	{ CCI_REG8(0x5f39), 0x1c },
-	{ CCI_REG8(0x5f3a), 0xa8 },
-	{ CCI_REG8(0x5f3b), 0x76 },
-	{ CCI_REG8(0x5f3c), 0xa1 },
-	{ CCI_REG8(0x5f3d), 0xc6 },
-	{ CCI_REG8(0x5f3e), 0x87 },
-	{ CCI_REG8(0x5f3f), 0x2c },
-	{ CCI_REG8(0x5f40), 0x1d },
-	{ CCI_REG8(0x5f41), 0x10 },
-	{ CCI_REG8(0x5f42), 0x76 },
-	{ CCI_REG8(0x5f43), 0xa1 },
-	{ CCI_REG8(0x5f44), 0xc6 },
-	{ CCI_REG8(0x5f45), 0x07 },
-	{ CCI_REG8(0x5f46), 0x2a },
-	{ CCI_REG8(0x5f47), 0x1d },
-	{ CCI_REG8(0x5f48), 0x08 },
-	{ CCI_REG8(0x5f49), 0x76 },
-	{ CCI_REG8(0x5f4a), 0x81 },
-	{ CCI_REG8(0x5f4b), 0xc0 },
-	{ CCI_REG8(0x5f75), 0x27 },
-	{ CCI_REG8(0x5f76), 0xee },
-	{ CCI_REG8(0x5f77), 0xee },
-	{ CCI_REG8(0x5f78), 0xee },
-	{ CCI_REG8(0x5f79), 0xe5 },
-	{ CCI_REG8(0x7990), 0x01 },
-	{ CCI_REG8(0x7993), 0x5d },
-	{ CCI_REG8(0x7994), 0x5d },
-	{ CCI_REG8(0x7995), 0xa1 },
-	{ CCI_REG8(0x799a), 0x01 },
-	{ CCI_REG8(0x799d), 0x00 },
-	{ CCI_REG8(0x8169), 0x01 },
-	{ CCI_REG8(0x8359), 0x01 },
-	{ CCI_REG8(0x88c7), 0x00 },
-	{ CCI_REG8(0x88d4), 0x03 },
-	{ CCI_REG8(0x9300), 0x2a },
-	{ CCI_REG8(0x9301), 0x24 },
-	{ CCI_REG8(0x9302), 0x1e },
-	{ CCI_REG8(0x9304), 0x2c },
-	{ CCI_REG8(0x9305), 0x23 },
-	{ CCI_REG8(0x9306), 0x1f },
-	{ CCI_REG8(0x9308), 0x2d },
-	{ CCI_REG8(0x9309), 0x28 },
-	{ CCI_REG8(0x930a), 0x26 },
-	{ CCI_REG8(0x930c), 0x2e },
-	{ CCI_REG8(0x930d), 0x2c },
-	{ CCI_REG8(0x930e), 0x23 },
-	{ CCI_REG8(0x9310), 0x2e },
-	{ CCI_REG8(0x9311), 0x28 },
-	{ CCI_REG8(0x9312), 0x23 },
-	{ CCI_REG8(0x9314), 0x31 },
-	{ CCI_REG8(0x9315), 0x31 },
-	{ CCI_REG8(0x9316), 0x2c },
-	{ CCI_REG8(0x9317), 0x19 },
-	{ CCI_REG8(0x9960), 0x00 },
-	{ CCI_REG8(0x9963), 0x64 },
-	{ CCI_REG8(0x9964), 0x50 },
-	{ CCI_REG8(0xa391), 0x04 },
-	{ CCI_REG8(0xb046), 0x01 },
-	{ CCI_REG8(0xb048), 0x01 },
-	{ CCI_REG8(0x8145), 0x00 },
-	{ CCI_REG8(0x8146), 0x04 },
-	{ CCI_REG8(0x8341), 0x00 },
-	{ CCI_REG8(0x8343), 0x08 },
-	{ CCI_REG8(0xa801), 0x00 },
-	{ CCI_REG8(0xa802), 0x00 },
-	{ CCI_REG8(0xa903), 0x00 },
-	{ CCI_REG8(0xa905), 0x00 },
-	{ CCI_REG8(0xa909), 0x00 },
-	{ CCI_REG8(0xa90b), 0x00 },
-	{ CCI_REG8(0xa925), 0x02 },
-	{ CCI_REG8(0xa927), 0x02 },
-	{ CCI_REG8(0xa929), 0x02 },
-	{ CCI_REG8(0xa92b), 0x00 },
-	{ CCI_REG8(0xa92d), 0x00 },
-	{ CCI_REG8(0xa92f), 0x00 },
-	{ CCI_REG8(0xa933), 0x00 },
-	{ CCI_REG8(0xa935), 0x00 },
-	{ CCI_REG8(0xa939), 0x00 },
-	{ CCI_REG8(0xa93b), 0x00 },
-	{ CCI_REG8(0xa955), 0x02 },
-	{ CCI_REG8(0xa957), 0x02 },
-	{ CCI_REG8(0xa959), 0x02 },
-	{ CCI_REG8(0xa95b), 0x00 },
-	{ CCI_REG8(0xa95d), 0x00 },
-	{ CCI_REG8(0xa95f), 0x00 },
-	{ CCI_REG8(0xa963), 0x00 },
-	{ CCI_REG8(0xa965), 0x00 },
-	{ CCI_REG8(0xa969), 0x00 },
-	{ CCI_REG8(0xa96b), 0x00 },
-	{ CCI_REG8(0xa985), 0x02 },
-	{ CCI_REG8(0xa987), 0x02 },
-	{ CCI_REG8(0xa989), 0x02 },
-	{ CCI_REG8(0xa98b), 0x00 },
-	{ CCI_REG8(0xa98d), 0x00 },
-	{ CCI_REG8(0xa98f), 0x00 },
-	{ CCI_REG8(0xaa06), 0x3f },
-	{ CCI_REG8(0xaa07), 0x05 },
-	{ CCI_REG8(0xaa08), 0x04 },
-	{ CCI_REG8(0xaa12), 0x3f },
-	{ CCI_REG8(0xaa13), 0x04 },
-	{ CCI_REG8(0xaa14), 0x03 },
-	{ CCI_REG8(0xab55), 0x02 },
-	{ CCI_REG8(0xab57), 0x01 },
-	{ CCI_REG8(0xab59), 0x01 },
-	{ CCI_REG8(0xabb4), 0x00 },
-	{ CCI_REG8(0xabb5), 0x01 },
-	{ CCI_REG8(0xabb6), 0x00 },
-	{ CCI_REG8(0xabb7), 0x01 },
-	{ CCI_REG8(0xabb8), 0x00 },
-	{ CCI_REG8(0xabb9), 0x01 },
-	{ CCI_REG8(0xae08), 0x00 },
-	{ CCI_REG8(0xae0b), 0x00 },
-	{ CCI_REG8(0xae0e), 0x00 },
-	{ CCI_REG8(0xae11), 0x00 },
-	{ CCI_REG8(0xae14), 0x00 },
-	{ CCI_REG8(0xae1a), 0x00 },
-	{ CCI_REG8(0xae2e), 0x00 },
-	{ CCI_REG8(0xae31), 0x00 },
-	{ CCI_REG8(0xae37), 0x00 },
-	{ CCI_REG8(0xae40), 0x00 },
-	{ CCI_REG8(0xae54), 0x00 },
-	{ CCI_REG8(0xae57), 0x00 },
-	{ CCI_REG8(0xae5d), 0x00 },
-	{ CCI_REG8(0xae66), 0x00 },
-	{ CCI_REG8(0x0b00), 0x00 },
-	{ CCI_REG8(0x3ff9), 0x01 },
-	{ CCI_REG8(0x0106), 0x01 },
-};
-
-static const struct cci_reg_sequence mode_4656x3496_regs[] = {
-	{ CCI_REG8(0x0112), 0x0a },
-	{ CCI_REG8(0x0113), 0x0a },
-	{ CCI_REG8(0x0114), 0x03 },
-	{ CCI_REG8(0x0342), 0x14 },
-	{ CCI_REG8(0x0343), 0x00 },
-	{ CCI_REG8(0x0340), 0x0d },
-	{ CCI_REG8(0x0341), 0xde },
-	{ CCI_REG8(0x0344), 0x00 },
-	{ CCI_REG8(0x0345), 0x00 },
-	{ CCI_REG8(0x0346), 0x00 },
-	{ CCI_REG8(0x0347), 0x00 },
-	{ CCI_REG8(0x0348), 0x12 },
-	{ CCI_REG8(0x0349), 0x2f },
-	{ CCI_REG8(0x034a), 0x0d },
-	{ CCI_REG8(0x034b), 0xa7 },
-	{ CCI_REG8(0x0381), 0x01 },
-	{ CCI_REG8(0x0383), 0x01 },
-	{ CCI_REG8(0x0385), 0x01 },
-	{ CCI_REG8(0x0387), 0x01 },
-	{ CCI_REG8(0x0900), 0x00 },
-	{ CCI_REG8(0x0901), 0x11 },
-	{ CCI_REG8(0x0902), 0x0a },
-	{ CCI_REG8(0x3f4c), 0x01 },
-	{ CCI_REG8(0x3f4d), 0x01 },
-	{ CCI_REG8(0x0408), 0x00 },
-	{ CCI_REG8(0x0409), 0x00 },
-	{ CCI_REG8(0x040a), 0x00 },
-	{ CCI_REG8(0x040b), 0x00 },
-	{ CCI_REG8(0x040c), 0x12 },
-	{ CCI_REG8(0x040d), 0x30 },
-	{ CCI_REG8(0x040e), 0x0d },
-	{ CCI_REG8(0x040f), 0xa8 },
-	{ CCI_REG8(0x034c), 0x12 },
-	{ CCI_REG8(0x034d), 0x30 },
-	{ CCI_REG8(0x034e), 0x0d },
-	{ CCI_REG8(0x034f), 0xa8 },
-	{ CCI_REG8(0x0301), 0x06 },
-	{ CCI_REG8(0x0303), 0x02 },
-	{ CCI_REG8(0x0305), 0x03 },
-	{ CCI_REG8(0x0306), 0x01 },
-	{ CCI_REG8(0x0307), 0x00 },
-	{ CCI_REG8(0x030b), 0x01 },
-	{ CCI_REG8(0x030d), 0x0f },
-	{ CCI_REG8(0x030e), 0x03 },
-	{ CCI_REG8(0x030f), 0xfe },
-	{ CCI_REG8(0x0310), 0x01 },
-	{ CCI_REG8(0x3e20), 0x01 },
-	{ CCI_REG8(0x3e37), 0x01 },
-	{ CCI_REG8(0x3e3b), 0x00 },
-	{ CCI_REG8(0x3f78), 0x02 },
-	{ CCI_REG8(0x3f79), 0x0a },
-	{ CCI_REG8(0x3ffe), 0x00 },
-	{ CCI_REG8(0x3fff), 0x18 },
-	{ CCI_REG8(0x5f0a), 0xb2 },
-	{ CCI_REG8(0xa828), 0x00 },
-	{ CCI_REG8(0xa829), 0x00 },
-	{ CCI_REG8(0xa84f), 0x00 },
-	{ CCI_REG8(0xa850), 0x00 },
-	{ CCI_REG8(0xb2df), 0x00 },
-	{ CCI_REG8(0xb2e5), 0x00 },
-	{ CCI_REG8(0x0202), 0x0d },
-	{ CCI_REG8(0x0203), 0xd0 },
-	{ CCI_REG8(0x0204), 0x00 },
-	{ CCI_REG8(0x0205), 0x00 },
-	{ CCI_REG8(0x020e), 0x01 },
-	{ CCI_REG8(0x020f), 0x00 },
-	{ CCI_REG8(0x3e20), 0x01 },
-	{ CCI_REG8(0x3e37), 0x01 },
-	{ CCI_REG8(0x38a3), 0x02 },
-	{ CCI_REG8(0x38ac), 0x01 },
-	{ CCI_REG8(0x38a4), 0x00 },
-	{ CCI_REG8(0x38a5), 0x58 },
-	{ CCI_REG8(0x38a6), 0x00 },
-	{ CCI_REG8(0x38a7), 0x50 },
-	{ CCI_REG8(0x38a8), 0x02 },
-	{ CCI_REG8(0x38a9), 0x30 },
-	{ CCI_REG8(0x38aa), 0x02 },
-	{ CCI_REG8(0x38ab), 0x2c },
-	{ CCI_REG8(0x38b4), 0x06 },
-	{ CCI_REG8(0x38b5), 0x5e },
-	{ CCI_REG8(0x38b6), 0x04 },
-	{ CCI_REG8(0x38b7), 0xc8 },
-	{ CCI_REG8(0x38b8), 0x0b },
-	{ CCI_REG8(0x38b9), 0xd2 },
-	{ CCI_REG8(0x38ba), 0x08 },
-	{ CCI_REG8(0x38bb), 0xdf },
 };
 
 static inline struct imx481 *to_imx481(struct v4l2_subdev *sd)
@@ -517,7 +176,6 @@ static const struct v4l2_ctrl_ops imx481_ctrl_ops = {
 
 static int imx481_init_ctrls(struct imx481 *sensor)
 {
-	const struct imx481_config *cfg = sensor->config;
 	struct v4l2_ctrl_handler *ctrls = &sensor->ctrls;
 	struct v4l2_fwnode_device_properties props;
 	const struct camx_sensor_mode *mode = sensor->mode;
@@ -535,8 +193,8 @@ static int imx481_init_ctrls(struct imx481 *sensor)
 
 	v4l2_ctrl_new_fwnode_properties(ctrls, NULL, &props);
 	sensor->link_freq = v4l2_ctrl_new_int_menu(ctrls, NULL, V4L2_CID_LINK_FREQ,
-						 cfg->num_modes - 1, mode->link_freq_index,
-						 cfg->link_freqs);
+						 ARRAY_SIZE(imx481_link_freqs) - 1,
+						 mode->link_freq_index, imx481_link_freqs);
 	if (sensor->link_freq)
 		sensor->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 	sensor->pixel_rate = v4l2_ctrl_new_std(ctrls, NULL, V4L2_CID_PIXEL_RATE,
@@ -569,10 +227,9 @@ static int imx481_init_ctrls(struct imx481 *sensor)
 static int imx481_power_on(struct device *dev)
 {
 	struct imx481 *sensor = to_imx481(dev_get_drvdata(dev));
-	const struct imx481_config *power = sensor->config;
 	int ret;
 
-	ret = regulator_set_voltage(sensor->vana, power->vana_min_uv, power->vana_max_uv);
+	ret = regulator_set_voltage(sensor->vana, IMX481_VANA_UV, IMX481_VANA_UV);
 	if (ret)
 		return ret;
 	ret = regulator_enable(sensor->vana);
@@ -583,12 +240,10 @@ static int imx481_power_on(struct device *dev)
 		goto disable_vana;
 	fsleep(1000);
 
-	if (power->vdig_uv) {
-		ret = regulator_set_voltage(sensor->vdig, power->vdig_uv, power->vdig_uv);
-		if (ret)
-			goto disable_vana;
-	}
-	ret = regulator_set_load(sensor->vdig, power->vdig_load_ua);
+	ret = regulator_set_voltage(sensor->vdig, IMX481_VDIG_UV, IMX481_VDIG_UV);
+	if (ret)
+		goto disable_vana;
+	ret = regulator_set_load(sensor->vdig, IMX481_VDIG_LOAD_UA);
 	if (ret)
 		goto release_vdig;
 	ret = regulator_enable(sensor->vdig);
@@ -623,8 +278,7 @@ disable_vdig:
 release_vdig_load:
 	regulator_set_load(sensor->vdig, 0);
 release_vdig:
-	if (power->vdig_uv)
-		regulator_set_voltage(sensor->vdig, 0, INT_MAX);
+	regulator_set_voltage(sensor->vdig, 0, INT_MAX);
 disable_vana:
 	gpiod_set_value_cansleep(sensor->vana_enable, 0);
 	regulator_disable(sensor->vana);
@@ -643,8 +297,7 @@ static int imx481_power_off(struct device *dev)
 	regulator_disable(sensor->vio);
 	regulator_disable(sensor->vdig);
 	regulator_set_load(sensor->vdig, 0);
-	if (sensor->config->vdig_uv)
-		regulator_set_voltage(sensor->vdig, 0, INT_MAX);
+	regulator_set_voltage(sensor->vdig, 0, INT_MAX);
 	gpiod_set_value_cansleep(sensor->vana_enable, 0);
 	regulator_disable(sensor->vana);
 	regulator_set_voltage(sensor->vana, 0, INT_MAX);
@@ -668,7 +321,7 @@ static int imx481_get_firmware(struct imx481 *sensor, const struct firmware **fw
 {
 	int ret;
 
-	ret = request_firmware_direct(fw, sensor->config->firmware_name, sensor->dev);
+	ret = request_firmware_direct(fw, IMX481_GUACAMOLE_FW, sensor->dev);
 	if (ret)
 		return ret;
 
@@ -690,11 +343,9 @@ static int imx481_enable_streams(struct v4l2_subdev *sd,
 		return -EBUSY;
 #endif
 
-	if (sensor->config->firmware_name) {
-		ret = imx481_get_firmware(sensor, &fw);
-		if (ret)
-			return ret;
-	}
+	ret = imx481_get_firmware(sensor, &fw);
+	if (ret)
+		return ret;
 
 	if (mode->size) {
 		ret = camx_sensor_request_mode(sensor->dev, IMX481_GUACAMOLE_MODES, mode, &mode_fw);
@@ -706,19 +357,11 @@ static int imx481_enable_streams(struct v4l2_subdev *sd,
 	if (ret)
 		return ret;
 
-	if (fw) {
-		ret = camx_sensor_write_byte_settings(sensor->regmap, fw->data,
-						     mode_fw ? IMX481_INIT_BYTES : fw->size);
-		if (!ret && mode_fw)
-			ret = camx_sensor_write_byte_settings(sensor->regmap,
-							     mode_fw->data + mode->offset,
-							     mode->size);
-	} else {
-		cci_multi_reg_write(sensor->regmap, imx481_init_regs,
-				    ARRAY_SIZE(imx481_init_regs), &ret);
-		cci_multi_reg_write(sensor->regmap, mode_4656x3496_regs,
-				    ARRAY_SIZE(mode_4656x3496_regs), &ret);
-	}
+	ret = camx_sensor_write_byte_settings(sensor->regmap, fw->data,
+					      mode_fw ? IMX481_INIT_BYTES : fw->size);
+	if (!ret && mode_fw)
+		ret = camx_sensor_write_byte_settings(sensor->regmap,
+						      mode_fw->data + mode->offset, mode->size);
 	if (!ret)
 		ret = imx481_update_timing(sensor);
 	cci_write(sensor->regmap, IMX481_REG_STREAM, 1, &ret);
@@ -747,12 +390,10 @@ static int imx481_enum_mbus_code(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state,
 				 struct v4l2_subdev_mbus_code_enum *code)
 {
-	struct imx481 *sensor = to_imx481(sd);
-
 	if (code->index)
 		return -EINVAL;
 
-	code->code = sensor->config->raw_code;
+	code->code = IMX481_CODE;
 
 	return 0;
 }
@@ -773,13 +414,12 @@ static int imx481_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_frame_size_enum *size)
 {
-	struct imx481 *sensor = to_imx481(sd);
 	const struct camx_sensor_mode *mode;
 
-	if (size->index >= sensor->config->num_modes || size->code != sensor->config->raw_code)
+	if (size->index >= ARRAY_SIZE(imx481_modes) || size->code != IMX481_CODE)
 		return -EINVAL;
 
-	mode = &sensor->config->modes[size->index];
+	mode = &imx481_modes[size->index];
 	size->min_width = size->max_width = mode->width;
 	size->min_height = size->max_height = mode->height;
 	return 0;
@@ -789,12 +429,10 @@ static int imx481_enum_frame_interval(struct v4l2_subdev *sd,
 				      struct v4l2_subdev_state *state,
 				      struct v4l2_subdev_frame_interval_enum *fie)
 {
-	const struct imx481_config *cfg = to_imx481(sd)->config;
-
-	if (fie->code != cfg->raw_code)
+	if (fie->code != IMX481_CODE)
 		return -EINVAL;
 
-	return camx_sensor_enum_intervals(cfg->modes, cfg->num_modes, fie);
+	return camx_sensor_enum_intervals(imx481_modes, ARRAY_SIZE(imx481_modes), fie);
 }
 
 static int imx481_get_frame_interval(struct v4l2_subdev *sd,
@@ -840,7 +478,6 @@ static int imx481_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *s
 			      struct v4l2_subdev_format *fmt)
 {
 	struct imx481 *sensor = to_imx481(sd);
-	const struct imx481_config *cfg = sensor->config;
 	const struct camx_sensor_mode *mode;
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
@@ -852,11 +489,11 @@ static int imx481_set_format(struct v4l2_subdev *sd, struct v4l2_subdev_state *s
 			return -EBUSY;
 	}
 
-	mode = v4l2_find_nearest_size(cfg->modes, cfg->num_modes, width, height,
-				     fmt->format.width, fmt->format.height);
+	mode = v4l2_find_nearest_size(imx481_modes, ARRAY_SIZE(imx481_modes), width, height,
+				      fmt->format.width, fmt->format.height);
 	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE)
 		imx481_set_mode(sensor, mode);
-	camx_sensor_set_pad_mode(state, mode, cfg->raw_code);
+	camx_sensor_set_pad_mode(state, mode, IMX481_CODE);
 	fmt->format = *v4l2_subdev_state_get_format(state, fmt->pad);
 	return 0;
 }
@@ -872,7 +509,7 @@ static int imx481_get_selection(struct v4l2_subdev *sd,
 	case V4L2_SEL_TGT_NATIVE_SIZE:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
 	case V4L2_SEL_TGT_CROP_DEFAULT:
-		sel->r = imx481_hotdog_mode.crop;
+		sel->r = imx481_modes[0].crop;
 		return 0;
 	default:
 		return -EINVAL;
@@ -891,19 +528,17 @@ static int imx481_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
 	guard(mutex)(sd->state_lock);
 	mode = imx481_active_mode(sensor);
 	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
-	fd->num_entries = 1;
+	fd->num_entries = 2;
 	fd->entry[0] = (struct v4l2_mbus_frame_desc_entry) {
-		.pixelcode = sensor->config->raw_code,
+		.pixelcode = IMX481_CODE,
 		.bus.csi2.dt = MIPI_CSI2_DT_RAW10,
 	};
-	if (sensor->config == &imx481_guacamole_config) {
-		fd->entry[fd->num_entries++] = (struct v4l2_mbus_frame_desc_entry) {
-			.flags = V4L2_MBUS_FRAME_DESC_FL_BLOB | V4L2_MBUS_FRAME_DESC_FL_LEN_MAX,
-			.stream = 1,
-			.length = mode->width * 10 / 8,
-			.bus.csi2.dt = 0x36,
-		};
-	}
+	fd->entry[1] = (struct v4l2_mbus_frame_desc_entry) {
+		.flags = V4L2_MBUS_FRAME_DESC_FL_BLOB | V4L2_MBUS_FRAME_DESC_FL_LEN_MAX,
+		.stream = 1,
+		.length = mode->width * 10 / 8,
+		.bus.csi2.dt = 0x36,
+	};
 
 	return 0;
 }
@@ -918,7 +553,7 @@ static int imx481_get_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
 		return -EINVAL;
 
 	config->type = V4L2_MBUS_CSI2_DPHY;
-	config->link_freq = sensor->config->link_freqs[mode->link_freq_index];
+	config->link_freq = imx481_link_freqs[mode->link_freq_index];
 	config->bus.mipi_csi2 = sensor->bus;
 
 	return 0;
@@ -927,9 +562,7 @@ static int imx481_get_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
 static int imx481_init_state(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_state *state)
 {
-	struct imx481 *sensor = to_imx481(sd);
-
-	camx_sensor_set_pad_mode(state, sensor->config->modes, sensor->config->raw_code);
+	camx_sensor_set_pad_mode(state, imx481_modes, IMX481_CODE);
 	return 0;
 }
 
@@ -981,7 +614,7 @@ static int imx481_parse_endpoint(struct imx481 *sensor)
 	}
 
 	ret = v4l2_link_freq_to_bitmap(sensor->dev, ep.link_frequencies, ep.nr_of_link_frequencies,
-				       sensor->config->link_freqs, sensor->config->num_modes,
+				       imx481_link_freqs, ARRAY_SIZE(imx481_link_freqs),
 				       &link_freqs);
 	if (!ret)
 		sensor->bus = ep.bus.mipi_csi2;
@@ -1043,8 +676,6 @@ int imx481_camx_acquire(struct v4l2_subdev *sd)
 	int ret;
 
 	guard(mutex)(sd->state_lock);
-	if (sensor->config != &imx481_guacamole_config)
-		return -EOPNOTSUPP;
 	if (sensor->camx_state != CAMX_SENSOR_IDLE || v4l2_subdev_is_streaming(sd))
 		return -EBUSY;
 
@@ -1052,9 +683,9 @@ int imx481_camx_acquire(struct v4l2_subdev *sd)
 	if (ret)
 		return ret;
 
-	WRITE_ONCE(sensor->camx_mode, imx481_guacamole_modes);
+	WRITE_ONCE(sensor->camx_mode, imx481_modes);
 	camx_sensor_set_pad_mode(v4l2_subdev_get_locked_active_state(sd), sensor->camx_mode,
-				 sensor->config->raw_code);
+				 IMX481_CODE);
 	sensor->camx_state = CAMX_SENSOR_LEASED;
 
 	return 0;
@@ -1075,7 +706,7 @@ void imx481_camx_release(struct v4l2_subdev *sd)
 	sensor->camx_stream_commands = 0;
 	WRITE_ONCE(sensor->camx_mode, NULL);
 	camx_sensor_set_pad_mode(v4l2_subdev_get_locked_active_state(sd), sensor->mode,
-				 sensor->config->raw_code);
+				 IMX481_CODE);
 	pm_runtime_put_sync_suspend(sd->dev);
 }
 
@@ -1128,8 +759,7 @@ int imx481_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 						  config, digest, &sensor->camx_state);
 	}
 
-	mode = camx_sensor_match_mode(imx481_guacamole_modes, ARRAY_SIZE(imx481_guacamole_modes),
-				      digest);
+	mode = camx_sensor_match_mode(imx481_modes, ARRAY_SIZE(imx481_modes), digest);
 	if (!mode)
 		return -EOPNOTSUPP;
 
@@ -1154,7 +784,7 @@ int imx481_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 
 	WRITE_ONCE(sensor->camx_mode, mode);
 	camx_sensor_set_pad_mode(v4l2_subdev_get_locked_active_state(sd), mode,
-				 sensor->config->raw_code);
+				 IMX481_CODE);
 	sensor->camx_state = CAMX_SENSOR_CONFIGURED;
 	return 0;
 }
@@ -1187,10 +817,7 @@ static int imx481_probe(struct i2c_client *client)
 	if (!sensor)
 		return -ENOMEM;
 	sensor->dev = dev;
-	sensor->config = device_get_match_data(dev);
-	if (!sensor->config)
-		return -ENODEV;
-	sensor->mode = sensor->config->modes;
+	sensor->mode = imx481_modes;
 
 	ret = imx481_parse_endpoint(sensor);
 	if (ret)
@@ -1263,8 +890,7 @@ static const struct dev_pm_ops imx481_pm_ops = {
 };
 
 static const struct of_device_id imx481_of_match[] = {
-	{ .compatible = "oneplus,guacamole-imx481", .data = &imx481_guacamole_config },
-	{ .compatible = "sony,imx481", .data = &imx481_hotdog_config },
+	{ .compatible = "oneplus,guacamole-imx481" },
 	{ .compatible = "" }
 };
 MODULE_DEVICE_TABLE(of, imx481_of_match);
