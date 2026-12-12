@@ -177,6 +177,7 @@ struct oneplus_dash {
 	int connector_start_temp;
 	struct notifier_block input_nb;
 	struct delayed_work route_work;
+	struct work_struct auto_fw_work;
 	unsigned long route_deadline;
 	enum dash_route route;
 	struct file *gauge_file;
@@ -540,9 +541,16 @@ static int dash_isp_update(struct oneplus_dash *dash, const u8 *image, size_t si
 	unsigned int attempt;
 	int ret, restore_ret;
 
-	ret = dash_validate_image(dash->profile, image, size);
-	if (ret || dash->flash_verified)
-		return ret;
+	/* The startup check has no image and must never modify flash. */
+	if (image) {
+		ret = dash_validate_image(dash->profile, image, size);
+		if (ret)
+			return ret;
+	} else if (size) {
+		return -EINVAL;
+	}
+	if (dash->flash_verified)
+		return 0;
 
 	if (dash_holds_route(dash) || dash->gauge_held)
 		return -EBUSY;
@@ -562,7 +570,7 @@ static int dash_isp_update(struct oneplus_dash *dash, const u8 *image, size_t si
 		goto restore_app;
 
 	ret = dash_verify_flash(dash);
-	if (ret == -EKEYREJECTED) {
+	if (ret == -EKEYREJECTED && image) {
 		dev_info(dash->misc.parent,
 			 "updating STM8S firmware (%zu bytes)\n", size);
 		for (attempt = 0; attempt <= DASH_FLASH_UPDATE_RETRIES; attempt++) {
@@ -1455,6 +1463,21 @@ out:
 	return ret;
 }
 
+static void dash_auto_fw_work(struct work_struct *work)
+{
+	struct oneplus_dash *dash = container_of(work, struct oneplus_dash,
+						 auto_fw_work);
+	int ret;
+
+	guard(mutex)(&dash->lock);
+	if (dash->removed)
+		return;
+	ret = dash_isp_update(dash, NULL, 0);
+	if (ret)
+		dev_warn(dash->misc.parent, "STM8S firmware needs verification (%pe)\n",
+			 ERR_PTR(ret));
+}
+
 static const struct file_operations dash_fops = {
 	.owner = THIS_MODULE,
 	.open = dash_open,
@@ -1481,7 +1504,7 @@ static int dash_probe(struct i2c_client *client)
 	struct device *dev = &client->dev;
 	struct oneplus_dash *dash;
 	enum iio_chan_type type;
-	int ret, restore_ret;
+	int ret;
 
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_I2C_BLOCK))
 		return -EOPNOTSUPP;
@@ -1495,6 +1518,7 @@ static int dash_probe(struct i2c_client *client)
 	init_waitqueue_head(&dash->wait);
 	INIT_DELAYED_WORK(&dash->gauge_watchdog, dash_gauge_watchdog);
 	INIT_DELAYED_WORK(&dash->route_work, dash_route_work);
+	INIT_WORK(&dash->auto_fw_work, dash_auto_fw_work);
 	atomic_set(&dash->irq_state, DASH_IRQ_MASKED);
 
 	ret = devm_add_action_or_reset(dev, dash_put, dash);
@@ -1589,17 +1613,9 @@ static int dash_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret, "MCU interrupt\n");
 
-	ret = dash_reset(dash, false);
+	ret = dash_reset(dash, true);
 	if (ret)
-		return dev_err_probe(dev, ret, "MCU bootloader reset\n");
-	ret = dash_verify_flash(dash);
-	if (ret)
-		dev_warn(dev, "STM8S firmware needs verification (%pe)\n", ERR_PTR(ret));
-	else
-		dash->flash_verified = true;
-	restore_ret = dash_reset(dash, true);
-	if (restore_ret)
-		return dev_err_probe(dev, restore_ret, "MCU application start\n");
+		return dev_err_probe(dev, ret, "MCU application start\n");
 
 	if (dash->input_supply && dash->tx_pins) {
 		dash->input_nb.notifier_call = dash_input_changed;
@@ -1630,6 +1646,8 @@ static int dash_probe(struct i2c_client *client)
 	}
 
 	i2c_set_clientdata(client, dash);
+	/* Keep the STM8S bootloader wait and readback out of the init barrier. */
+	schedule_work(&dash->auto_fw_work);
 	return 0;
 }
 
@@ -1644,6 +1662,7 @@ static void dash_stop(struct oneplus_dash *dash)
 		dash_release_gauge(dash, BQ27541_BUS_RETURN);
 		dash_mask_irq(dash);
 	}
+	cancel_work_sync(&dash->auto_fw_work);
 	cancel_delayed_work_sync(&dash->route_work);
 	cancel_delayed_work_sync(&dash->gauge_watchdog);
 	wake_up_interruptible(&dash->wait);
