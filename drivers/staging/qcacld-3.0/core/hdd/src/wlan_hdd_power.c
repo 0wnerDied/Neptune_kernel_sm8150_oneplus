@@ -391,7 +391,8 @@ static int hdd_fill_ipv6_ac_addr(struct inet6_dev *idev,
 	uint32_t scope;
 
 	read_lock_bh(&idev->lock);
-	for (ifaca = idev->ac_list; ifaca; ifaca = ifaca->aca_next) {
+	for (ifaca = rcu_dereference_bh(idev->ac_list); ifaca;
+	     ifaca = rcu_dereference_bh(ifaca->aca_next)) {
 		if (*count >= PMO_MAC_NUM_TARGET_IPV6_NS_OFFLOAD_NA) {
 			read_unlock_bh(&idev->lock);
 			return -EINVAL;
@@ -436,7 +437,7 @@ void hdd_enable_ns_offload(struct hdd_adapter *adapter,
 		goto out;
 	}
 
-	in6_dev = __in6_dev_get(adapter->dev);
+	in6_dev = in6_dev_get(adapter->dev);
 	if (!in6_dev) {
 		hdd_err("IPv6 dev does not exist. Failed to request NSOffload");
 		goto out;
@@ -444,7 +445,7 @@ void hdd_enable_ns_offload(struct hdd_adapter *adapter,
 
 	ns_req = qdf_mem_malloc(sizeof(*ns_req));
 	if (!ns_req)
-		goto out;
+		goto put_dev;
 
 	ns_req->psoc = psoc;
 	ns_req->vdev_id = adapter->vdev_id;
@@ -496,7 +497,8 @@ void hdd_enable_ns_offload(struct hdd_adapter *adapter,
 
 free_req:
 	qdf_mem_free(ns_req);
-
+put_dev:
+	in6_dev_put(in6_dev);
 out:
 	hdd_exit();
 }
