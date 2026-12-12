@@ -4548,8 +4548,19 @@ static int tcpm_pd_check_request(struct tcpm_port *port)
 #define min_power(x, y) min(pdo_max_power(x), pdo_max_power(y))
 #define min_current(x, y) min(pdo_max_current(x), pdo_max_current(y))
 
-static bool tcpm_pps_apdo_overlap(u32 src_pdo, u32 snk_pdo,
-				  u32 *min_mv, u32 *max_mv, u32 *max_ma)
+/* USB PD 3.2, Table 4.6: iPpsCLMin and iPpsCLStep. */
+#define PPS_MIN_CURRENT_MA	1000
+#define TYPEC_MAX_CURRENT_MA	3000
+
+static u32 tcpm_pps_min_current(const struct tcpm_port *port, u32 mv)
+{
+	u32 ma = DIV_ROUND_UP(port->operating_snk_mw * 1000, mv);
+
+	return max_t(u32, PPS_MIN_CURRENT_MA, roundup(ma, RDO_PROG_CURR_MA_STEP));
+}
+
+static bool tcpm_pps_apdo_overlap(const struct tcpm_port *port, u32 src_pdo,
+				  u32 snk_pdo, u32 *min_mv, u32 *max_mv, u32 *max_ma)
 {
 	u32 lo, hi, ma;
 
@@ -4568,6 +4579,20 @@ static bool tcpm_pps_apdo_overlap(u32 src_pdo, u32 snk_pdo,
 	if (lo > hi || !ma)
 		return false;
 
+	if (port->tcpc->internal_psy) {
+		u32 required_mv;
+
+		/* These single-cell chargers cannot accept VBUS above vSafe5V. */
+		hi = min_t(u32, hi, VSAFE5V);
+		ma = min_t(u32, ma, TYPEC_MAX_CURRENT_MA);
+		if (port->negotiated_rev < PD_REV30 || !lo || lo > hi ||
+		    ma < PPS_MIN_CURRENT_MA || hi * ma / 1000 < port->operating_snk_mw)
+			return false;
+
+		required_mv = DIV_ROUND_UP(port->operating_snk_mw * 1000, ma);
+		lo = max_t(u32, lo, roundup(required_mv, RDO_PROG_VOLT_MV_STEP));
+	}
+
 	if (min_mv)
 		*min_mv = lo;
 	if (max_mv)
@@ -4583,7 +4608,8 @@ static bool tcpm_has_pps_sink(const struct tcpm_port *port, u32 src_pdo)
 	u32 mv, ma;
 
 	for (i = 0; i < port->nr_snk_pdo; i++) {
-		if (tcpm_pps_apdo_overlap(src_pdo, port->snk_pdo[i], NULL, &mv, &ma) &&
+		if (tcpm_pps_apdo_overlap(port, src_pdo, port->snk_pdo[i],
+					  NULL, &mv, &ma) &&
 		    mv * ma / 1000 >= port->operating_snk_mw)
 			return true;
 	}
@@ -4651,8 +4677,14 @@ static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
 			continue;
 		}
 
+		if (port->tcpc->internal_psy &&
+		    (type != PDO_TYPE_FIXED || max_src_mv != VSAFE5V || !src_ma))
+			continue;
+
 		for (j = 0; j < port->nr_snk_pdo; j++) {
 			pdo = port->snk_pdo[j];
+			if (port->tcpc->internal_psy && pdo_type(pdo) != PDO_TYPE_FIXED)
+				continue;
 
 			switch (pdo_type(pdo)) {
 			case PDO_TYPE_FIXED:
@@ -4712,9 +4744,10 @@ static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
 
 static unsigned int tcpm_pd_select_pps_apdo(struct tcpm_port *port)
 {
-	unsigned int i, j, max_temp_mw = 0, max_op_ma, op_mw;
+	const bool managed = port->tcpc->internal_psy;
+	unsigned int i, j, max_temp_mw = 0, op_mw;
 	unsigned int src_pdo = 0;
-	u32 best_lo = 0, best_hi = 0, best_ma = 0;
+	u32 best_lo = 0, best_hi = 0, best_ma = 0, best_mv = 0;
 
 	for (i = 1; i < port->nr_source_caps; ++i) {
 		u32 pdo = port->source_caps[i];
@@ -4729,29 +4762,40 @@ static unsigned int tcpm_pd_select_pps_apdo(struct tcpm_port *port)
 		}
 
 		for (j = 0; j < port->nr_snk_pdo; ++j) {
-			u32 lo, hi, ma;
+			u32 lo, hi, ma, mv = port->pps_data.req_out_volt;
 
-			if (!tcpm_pps_apdo_overlap(pdo, port->snk_pdo[j],
+			if (!tcpm_pps_apdo_overlap(port, pdo, port->snk_pdo[j],
 						   &lo, &hi, &ma))
 				continue;
 
-			if (port->pps_data.req_out_volt > hi ||
-			    port->pps_data.req_out_volt < lo)
+			if (managed) {
+				/* Enter near 5 V. Later updates must fit as requested. */
+				if (!port->pps_data.active)
+					mv = clamp(mv, lo, hi);
+				else if (port->pps_data.req_op_curr > ma)
+					continue;
+
+				/* Prefer the widest usable current range at this voltage. */
+				op_mw = ma * mv / 1000;
+			} else {
+				op_mw = min(ma, port->pps_data.req_op_curr) * mv / 1000;
+			}
+
+			if (!op_mw || mv < lo || mv > hi || mv < best_mv ||
+			    (mv == best_mv && op_mw <= max_temp_mw))
 				continue;
 
-			max_op_ma = min(ma, port->pps_data.req_op_curr);
-			op_mw = max_op_ma * port->pps_data.req_out_volt / 1000;
-			if (op_mw > max_temp_mw) {
-				src_pdo = i;
-				max_temp_mw = op_mw;
-				best_lo = lo;
-				best_hi = hi;
-				best_ma = ma;
-			}
+			src_pdo = i;
+			max_temp_mw = op_mw;
+			best_lo = lo;
+			best_hi = hi;
+			best_ma = ma;
+			best_mv = mv;
 		}
 	}
 
 	if (src_pdo) {
+		port->pps_data.req_out_volt = best_mv;
 		port->pps_data.req_min_volt = best_lo;
 		port->pps_data.req_max_volt = best_hi;
 		port->pps_data.req_max_curr = best_ma;
@@ -4881,6 +4925,8 @@ static int tcpm_pd_build_request(struct tcpm_port *port, u32 *rdo)
 		ma = 1000 * mw / mv;
 	} else {
 		ma = min_current(pdo, matching_snk_pdo);
+		if (port->tcpc->internal_psy)
+			ma = min_t(u32, ma, TYPEC_MAX_CURRENT_MA);
 		mw = ma * mv / 1000;
 	}
 
@@ -4968,7 +5014,15 @@ static int tcpm_pd_build_pps_request(struct tcpm_port *port, u32 *rdo)
 	flags = RDO_USB_COMM | RDO_NO_SUSPEND;
 
 	op_mw = (op_ma * out_mv) / 1000;
-	if (op_mw < port->operating_snk_mw) {
+	if (port->tcpc->internal_psy) {
+		u32 min_ma = tcpm_pps_min_current(port, out_mv);
+
+		if (!port->pps_data.active)
+			op_ma = max_t(u32, rounddown(op_ma, RDO_PROG_CURR_MA_STEP), min_ma);
+		if (op_ma < min_ma || op_ma > max_ma ||
+		    op_ma % RDO_PROG_CURR_MA_STEP || out_mv % RDO_PROG_VOLT_MV_STEP)
+			return -ERANGE;
+	} else if (op_mw < port->operating_snk_mw) {
 		/*
 		 * Try raising current to meet power needs. If that's not enough
 		 * then try upping the voltage. If that's still not enough
