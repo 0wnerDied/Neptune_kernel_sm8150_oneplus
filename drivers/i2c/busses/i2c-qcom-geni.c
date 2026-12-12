@@ -348,7 +348,7 @@ static irqreturn_t geni_i2c_irq(int irq, void *dev)
 	if (!cur ||
 	    m_stat & (M_CMD_FAILURE_EN | M_CMD_ABORT_EN) ||
 	    dm_rx_st & (DM_I2C_CB_ERR)) {
-		if (m_stat & M_GP_IRQ_1_EN)
+		if (cur && (m_stat & M_GP_IRQ_1_EN))
 			geni_i2c_check_addr_data_nack(gi2c);
 		if (m_stat & M_GP_IRQ_3_EN)
 			geni_i2c_err(gi2c, BUS_PROTO);
@@ -450,7 +450,7 @@ static void geni_i2c_abort_xfer(struct geni_i2c_dev *gi2c)
 
 static void geni_i2c_cancel_xfer(struct geni_i2c_dev *gi2c)
 {
-	unsigned long time_left = msecs_to_jiffies(CANCEL_TIMEOUT);
+	unsigned long time_left = CANCEL_TIMEOUT;
 	unsigned long flags;
 
 	reinit_completion(&gi2c->cancel_done);
