@@ -421,7 +421,7 @@ static inline void wlan_crypto_put_be64(u8 *a, u64 val)
 struct wlan_crypto_mmie {
 	uint8_t  element_id;
 	uint8_t  length;
-	uint16_t key_id;
+	__le16 key_id;
 	uint8_t  sequence_number[6];
 	uint8_t  mic[16];
 } __packed;

@@ -158,7 +158,7 @@ bool cds_attach_mmie(u8 *igtk, u8 *ipn, u16 key_id, u8 *frm, u8 *efrm,
 	mmie->length = sizeof(*mmie) - 2;
 
 	/* Copy Key id */
-	mmie->key_id = key_id;
+	mmie->key_id = cpu_to_le16(key_id);
 
 	qdf_mem_copy(mmie->sequence_number, ipn, IEEE80211_MMIE_IPNLEN);
 	cds_cmac_calc_mic(igtk, wh, efrm, mic);

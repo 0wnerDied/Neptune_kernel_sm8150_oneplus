@@ -2017,6 +2017,7 @@ bool wlan_crypto_is_mmie_valid(struct wlan_objmgr_vdev *vdev,
 	struct wlan_crypto_key *key;
 	struct wlan_frame_hdr *hdr;
 	uint16_t mic_len, hdrlen, len;
+	u16 key_id;
 	struct wlan_crypto_comp_priv *crypto_priv;
 	uint8_t aad_len = 20;
 	int32_t ret = -1;
@@ -2051,14 +2052,14 @@ bool wlan_crypto_is_mmie_valid(struct wlan_objmgr_vdev *vdev,
 		return false;
 	}
 
-	if (mmie->key_id >= (WLAN_CRYPTO_MAXKEYIDX +
-				WLAN_CRYPTO_MAXIGTKKEYIDX) ||
-				(mmie->key_id < WLAN_CRYPTO_MAXKEYIDX)) {
+	key_id = le16_to_cpu(mmie->key_id);
+	if (key_id < WLAN_CRYPTO_MAXKEYIDX ||
+	    key_id >= WLAN_CRYPTO_MAXKEYIDX + WLAN_CRYPTO_MAXIGTKKEYIDX) {
 		crypto_err("keyid not valid");
 		return false;
 	}
 
-	key = crypto_priv->igtk_key[mmie->key_id - WLAN_CRYPTO_MAXKEYIDX];
+	key = crypto_priv->igtk_key[key_id - WLAN_CRYPTO_MAXKEYIDX];
 	if (!key) {
 		crypto_err("No igtk key present");
 		return false;
