@@ -733,8 +733,8 @@ out:
 
 #ifdef CONFIG_F2FS_IOSTAT
 	if (!strcmp(a->attr.name, "iostat_enable")) {
-		sbi->iostat_enable = !!t;
-		if (!sbi->iostat_enable)
+		WRITE_ONCE(sbi->iostat_enable, !!t);
+		if (!t)
 			f2fs_reset_iostat(sbi);
 		return count;
 	}

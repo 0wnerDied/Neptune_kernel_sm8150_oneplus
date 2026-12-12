@@ -273,7 +273,7 @@ static void f2fs_read_end_io(struct bio *bio)
 	struct bio_post_read_ctx *ctx;
 	bool intask = !bio_in_atomic();
 
-	iostat_update_and_unbind_ctx(bio);
+	iostat_end_bio(bio);
 	ctx = bio->bi_private;
 
 	if (time_to_inject(sbi, FAULT_READ_IO))
@@ -394,7 +394,7 @@ static void f2fs_write_end_io(struct bio *bio)
 {
 	struct f2fs_sb_info *sbi;
 
-	iostat_update_and_unbind_ctx(bio);
+	iostat_end_bio(bio);
 
 	sbi = bio->bi_private;
 
@@ -419,7 +419,7 @@ static void f2fs_cache_read_end_io(struct bio *bio)
 					F2FS_RD_META : F2FS_RD_NODE;
 	struct f2fs_cached_block *next;
 
-	iostat_update_and_unbind_ctx(bio);
+	iostat_end_bio(bio);
 
 	if (time_to_inject(sbi, FAULT_READ_IO))
 		bio->bi_status = BLK_STS_IOERR;
@@ -559,7 +559,6 @@ static struct bio *__bio_alloc(struct f2fs_io_info *fio, int npages)
 								    fio->temp);
 		F2FS_BIO(bio)->entry_cnt = 0;
 	}
-	iostat_alloc_and_bind_ctx(sbi, bio, NULL);
 
 	if (fio->io_wbc)
 		wbc_init_bio(fio->io_wbc, bio);
@@ -611,7 +610,7 @@ void f2fs_submit_read_bio(struct f2fs_sb_info *sbi, struct bio *bio,
 	WARN_ON_ONCE(!is_read_io(bio_op(bio)));
 	trace_f2fs_submit_read_bio(sbi->sb, type, bio);
 
-	iostat_update_submit_ctx(bio, type);
+	iostat_update_submit_ctx(sbi, bio, type);
 	blk_crypto_submit_bio(bio);
 }
 
@@ -620,7 +619,7 @@ static void f2fs_submit_write_bio(struct f2fs_sb_info *sbi, struct bio *bio,
 {
 	WARN_ON_ONCE(is_read_io(bio_op(bio)));
 	trace_f2fs_submit_write_bio(sbi->sb, type, bio);
-	iostat_update_submit_ctx(bio, type);
+	iostat_update_submit_ctx(sbi, bio, type);
 	blk_crypto_submit_bio(bio);
 }
 
@@ -1430,9 +1429,8 @@ static struct bio *f2fs_grab_read_bio(struct inode *inode,
 		ctx->enabled_steps = post_read_steps;
 		ctx->fs_blkaddr = blkaddr;
 		ctx->decompression_attempted = false;
-		bio->bi_private = ctx;
 	}
-	iostat_alloc_and_bind_ctx(sbi, bio, ctx);
+	bio->bi_private = ctx;
 
 	return bio;
 }
@@ -2717,7 +2715,7 @@ submit_and_realloc:
 		if (!bio_add_folio(bio, folio, blocksize, 0))
 			goto submit_and_realloc;
 
-		ctx = get_post_read_ctx(bio);
+		ctx = bio->bi_private;
 		ctx->enabled_steps |= STEP_DECOMPRESS;
 		refcount_inc(&dic->refcnt);
 

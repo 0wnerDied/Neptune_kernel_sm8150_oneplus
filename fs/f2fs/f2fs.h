@@ -1773,8 +1773,20 @@ struct f2fs_gc_kthread {
 	unsigned int boost_gc_greedy;
 };
 
+struct bio_iostat_ctx {
+	struct f2fs_sb_info *sbi;
+	unsigned long submit_ts;
+	enum page_type type;
+};
+
 struct f2fs_bio {
-	struct work_struct work;
+	/* Latency accounting finishes before write completion queues work. */
+	union {
+		struct work_struct work;
+#ifdef CONFIG_F2FS_IOSTAT
+		struct bio_iostat_ctx iostat;
+#endif
+	};
 	struct f2fs_cached_block *entry;
 	unsigned int entry_cnt;
 	struct bio bio;
