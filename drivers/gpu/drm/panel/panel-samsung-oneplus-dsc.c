@@ -2516,7 +2516,8 @@ static void samsung_oneplus_read_serial_locked(struct samsung_oneplus_dsc *ctx)
 	}
 	ctx->dsi->mode_flags = saved_flags;
 
-	if (ret >= sizeof(raw)) {
+	/* Byte 12 carries the production year and month on both panels. */
+	if (ret == sizeof(raw) && raw[11]) {
 		unsigned int year, mon, day, hour, min, sec;
 
 		/* Extract 1-based bytes 11..16 (raw[10..15]). */
