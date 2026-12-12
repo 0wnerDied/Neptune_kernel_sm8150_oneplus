@@ -13,6 +13,7 @@
 #include <linux/cc_platform.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-direct.h>
+#include <linux/dma-map-ops.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-heap.h>
 #include <linux/err.h>
@@ -207,8 +208,11 @@ static struct sg_table *system_heap_map_dma_buf(struct dma_buf_attachment *attac
 
 	attrs = cc_shared_buffer(a) ? DMA_ATTR_CC_SHARED : 0;
 	attrs |= attachment->dma_map_attrs;
-	if (a->uncached)
+	if (a->uncached) {
+		if (get_dma_ops(a->dev) && !use_dma_iommu(a->dev))
+			return ERR_PTR(-EOPNOTSUPP);
 		attrs |= DMA_ATTR_SKIP_CPU_SYNC;
+	}
 
 	ret = dma_map_sgtable(attachment->dev, table, direction, attrs);
 	if (ret)
@@ -333,7 +337,8 @@ static void *system_heap_do_vmap(struct system_heap_buffer *buffer)
 {
 	struct sg_table *table = &buffer->sg_table;
 	int npages = PAGE_ALIGN(buffer->len) / PAGE_SIZE;
-	struct page **pages = vmalloc(sizeof(struct page *) * npages);
+	/* The page array is temporary and does not need its own mapping. */
+	struct page **pages = kvmalloc_array(npages, sizeof(*pages), GFP_KERNEL);
 	struct page **tmp = pages;
 	struct sg_page_iter piter;
 	pgprot_t prot;
@@ -353,7 +358,7 @@ static void *system_heap_do_vmap(struct system_heap_buffer *buffer)
 	if (cc_shared_buffer(buffer))
 		prot = pgprot_decrypted(prot);
 	vaddr = vmap(pages, npages, VM_MAP, prot);
-	vfree(pages);
+	kvfree(pages);
 
 	if (!vaddr)
 		return ERR_PTR(-ENOMEM);
@@ -534,6 +539,26 @@ static struct dma_buf *system_heap_allocate(struct dma_heap *heap,
 		}
 	}
 
+	/*
+	 * For uncached buffers, we need to initially flush cpu cache, since
+	 * the __GFP_ZERO on the allocation means the zeroing was done by the
+	 * cpu and thus it is likely cached. Map (and implicitly flush) and
+	 * unmap it now so we don't get corruption later on.
+	 */
+	if (buffer->uncached) {
+		struct device *dev = dma_heap_get_dev(heap);
+
+		ret = dma_map_sgtable(dev, table, DMA_BIDIRECTIONAL, 0);
+		if (ret)
+			goto free_pages;
+
+		if (needs_swiotlb_bounce(dev, table))
+			ret = -EINVAL;
+		dma_unmap_sgtable(dev, table, DMA_BIDIRECTIONAL, 0);
+		if (ret)
+			goto free_pages;
+	}
+
 	/* create the dmabuf */
 	exp_info.exp_name = dma_heap_get_name(heap);
 	exp_info.ops = &system_heap_buf_ops;
@@ -544,17 +569,6 @@ static struct dma_buf *system_heap_allocate(struct dma_heap *heap,
 	if (IS_ERR(dmabuf)) {
 		ret = PTR_ERR(dmabuf);
 		goto free_pages;
-	}
-
-	/*
-	 * For uncached buffers, we need to initially flush cpu cache, since
-	 * the __GFP_ZERO on the allocation means the zeroing was done by the
-	 * cpu and thus it is likely cached. Map (and implicitly flush) and
-	 * unmap it now so we don't get corruption later on.
-	 */
-	if (buffer->uncached) {
-		dma_map_sgtable(dma_heap_get_dev(heap), table, DMA_BIDIRECTIONAL, 0);
-		dma_unmap_sgtable(dma_heap_get_dev(heap), table, DMA_BIDIRECTIONAL, 0);
 	}
 
 	return dmabuf;
