@@ -2136,7 +2136,7 @@ static int register_thermal_cooling_device(struct kgsl_device *device, struct de
 
 	ret = dev_pm_qos_add_request(&device->pdev->dev, &pwr->pmqos_max_freq,
 			DEV_PM_QOS_MAX_FREQUENCY, PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
-	if (ret)
+	if (ret < 0)
 		goto err;
 
 	pwr->cooling_dev = kgsl_thermal_of_cooling_device_register(np, name, device,
@@ -2152,6 +2152,26 @@ static int register_thermal_cooling_device(struct kgsl_device *device, struct de
 err:
 	dev_err(device->dev, "Unable to register thermal cooling device: %d\n", ret);
 	return ret;
+}
+
+static void kgsl_unregister_thermal(struct kgsl_device *device)
+{
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+
+	if (pwr->nb_max.notifier_call)
+		dev_pm_qos_remove_notifier(&device->pdev->dev, &pwr->nb_max,
+					   DEV_PM_QOS_MAX_FREQUENCY);
+
+	if (!IS_ERR_OR_NULL(pwr->cooling_dev)) {
+		thermal_cooling_device_unregister(pwr->cooling_dev);
+		dev_pm_qos_remove_request(&pwr->pmqos_max_freq);
+	}
+
+	if (!IS_ERR_OR_NULL(pwr->cooling_worker))
+		kthread_destroy_worker(pwr->cooling_worker);
+
+	if (dev_pm_qos_request_active(&pwr->sysfs_thermal_req))
+		dev_pm_qos_remove_request(&pwr->sysfs_thermal_req);
 }
 
 int kgsl_pwrctrl_init(struct kgsl_device *device)
@@ -2264,18 +2284,6 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 	if (result < 0)
 		dev_err(device->dev, "PM QoS sysfs thermal request failed:%d\n", result);
 
-	/*
-	 * Due to the way it is implemented by the thermal driver, thermal skin mitigation event
-	 * is triggered through PMQOS. Usually, this is supposed to be handled via devfreq.
-	 * Because devfreq recommendations can be overridden by kgsl min_freq/pwrlevel sysfs nodes,
-	 * kgsl should listen to PMQOS events and apply MAX FREQUENCY limit correctly.
-	 */
-	pwr->nb_max.notifier_call = pmqos_max_notifier_call;
-	result = dev_pm_qos_add_notifier(&pdev->dev, &pwr->nb_max, DEV_PM_QOS_MAX_FREQUENCY);
-	if (result)
-		dev_err(device->dev, "Unable to register notifier call for PMQOS updates: %d\n",
-				result);
-
 	pwr->cooling_worker = kgsl_kthread_run_worker(0, "kgsl_cooling_worker");
 	if (IS_ERR(pwr->cooling_worker)) {
 		result = PTR_ERR(pwr->cooling_worker);
@@ -2287,11 +2295,17 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 
 	sched_set_fifo(pwr->cooling_worker->task);
 
-	result = register_thermal_cooling_device(device, pdev->dev.of_node);
+	/* Apply PM QoS limits even when sysfs overrides devfreq policy. */
+	pwr->nb_max.notifier_call = pmqos_max_notifier_call;
+	result = dev_pm_qos_add_notifier(&pdev->dev, &pwr->nb_max, DEV_PM_QOS_MAX_FREQUENCY);
 	if (result) {
-		dev_pm_qos_remove_notifier(&pdev->dev, &pwr->nb_max, DEV_PM_QOS_MAX_FREQUENCY);
-		goto err;
+		pwr->nb_max.notifier_call = NULL;
+		dev_err(device->dev, "Unable to register PM QoS notifier: %d\n", result);
 	}
+
+	result = register_thermal_cooling_device(device, pdev->dev.of_node);
+	if (result)
+		goto err;
 
 	pwr->power_flags = 0;
 
@@ -2302,12 +2316,7 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 	return 0;
 
 err:
-	if (!IS_ERR_OR_NULL(pwr->cooling_worker))
-		kthread_destroy_worker(pwr->cooling_worker);
-
-	if (dev_pm_qos_request_active(&pwr->sysfs_thermal_req))
-		dev_pm_qos_remove_request(&pwr->sysfs_thermal_req);
-
+	kgsl_unregister_thermal(device);
 	return result;
 }
 
@@ -2317,19 +2326,7 @@ void kgsl_pwrctrl_close(struct kgsl_device *device)
 
 	pwr->power_flags = 0;
 
-	if (!IS_ERR(pwr->cooling_dev)) {
-		dev_pm_qos_remove_request(&pwr->pmqos_max_freq);
-		dev_pm_qos_remove_notifier(&device->pdev->dev, &pwr->nb_max,
-						DEV_PM_QOS_MAX_FREQUENCY);
-		thermal_cooling_device_unregister(pwr->cooling_dev);
-	}
-
-	if (!IS_ERR_OR_NULL(pwr->cooling_worker))
-		kthread_destroy_worker(pwr->cooling_worker);
-
-	if (dev_pm_qos_request_active(&pwr->sysfs_thermal_req))
-		dev_pm_qos_remove_request(&pwr->sysfs_thermal_req);
-
+	kgsl_unregister_thermal(device);
 	pm_runtime_disable(&device->pdev->dev);
 
 	kgsl_pwrctrl_detach_gdscs(pwr);
