@@ -16,6 +16,7 @@
 #include <linux/pm_domain.h>
 #include <linux/pm_qos.h>
 #include <linux/pm_clock.h>
+#include <linux/pstore_ram.h>
 #include <linux/slab.h>
 #include <linux/err.h>
 #include <linux/sched.h>
@@ -1016,6 +1017,8 @@ static void genpd_power_off(struct generic_pm_domain *genpd, bool one_dev_on,
 	}
 
 	genpd->status = GENPD_STATE_OFF;
+	if (unlikely(system_state < SYSTEM_RUNNING) && !genpd_is_cpu_domain(genpd))
+		ramoops_boot_trace("PD off %s\n", genpd->name);
 	genpd_update_accounting(genpd);
 	genpd->states[genpd->state_idx].usage++;
 
@@ -1405,13 +1408,25 @@ static void genpd_sync_power_off(struct generic_pm_domain *genpd, bool use_lock,
 				 unsigned int depth)
 {
 	struct gpd_link *link;
+	struct pm_domain_data *pdd;
+	unsigned int syscore_suspended = 0;
 
 	if (!genpd_status_on(genpd) || genpd_is_always_on(genpd))
 		return;
 
-	if (genpd->suspended_count != genpd->device_count
-	    || atomic_read(&genpd->sd_count) > 0)
+	if (atomic_read(&genpd->sd_count) > 0)
 		return;
+
+	if (genpd->suspended_count != genpd->device_count) {
+		list_for_each_entry(pdd, &genpd->dev_list, list_node) {
+			if (pdd->dev->power.syscore &&
+			    pm_runtime_status_suspended(pdd->dev))
+				syscore_suspended++;
+		}
+		if (genpd->suspended_count + syscore_suspended !=
+		    genpd->device_count)
+			return;
+	}
 
 	/* Check that the children are in their deepest (powered-off) state. */
 	list_for_each_entry(link, &genpd->parent_links, parent_node) {
