@@ -9885,8 +9885,9 @@ static void __hdd_bus_bw_work_handler(struct hdd_context *hdd_ctx)
 				fwd_tx_packets_diff += HDD_BW_GET_DIFF(
 					fwd_tx_packets,
 					adapter->prev_fwd_tx_packets);
+				/* Frames also passed up count only in TX. */
 				fwd_rx_packets_diff += HDD_BW_GET_DIFF(
-					fwd_tx_packets,
+					fwd_rx_packets,
 					adapter->prev_fwd_rx_packets);
 			}
 		}
