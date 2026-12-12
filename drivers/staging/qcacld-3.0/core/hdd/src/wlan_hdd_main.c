@@ -462,7 +462,7 @@ hdd_mic_enable_work(struct hdd_adapter *adapter)
 
 /**
  * hdd_mic_deinit_work() - deinitialize mic error work
- * @hdd_adapter: Pointer to hdd adapter
+ * @adapter: HDD adapter
  *
  * Return: None
  */
@@ -592,7 +592,7 @@ exit:
 
 /**
  * hdd_mic_init_work() - init mic error work
- * @hdd_adapter: Pointer to hdd adapter
+ * @adapter: HDD adapter
  *
  * Return: None
  */
@@ -2643,7 +2643,7 @@ static void hdd_mon_turn_off_ps_and_wow(struct hdd_context *hdd_ctx)
 }
 
 /**
- * __hdd__mon_open() - HDD Open function
+ * __hdd_mon_open() - HDD Open function
  * @dev: Pointer to net_device structure
  *
  * This is called in response to ifconfig up
@@ -2702,7 +2702,7 @@ static int __hdd_mon_open(struct net_device *dev)
 
 /**
  * hdd_mon_open() - Wrapper function for __hdd_mon_open to protect it from SSR
- * @dev:	Pointer to net_device structure
+ * @net_dev: WLAN network device
  *
  * This is called in response to ifconfig up
  *
@@ -2759,7 +2759,7 @@ static int __hdd_pktcapture_open(struct net_device *dev)
 /**
  * hdd_pktcapture_open() - Wrapper function for hdd_pktcapture_open to
  * protect it from SSR
- * @dev:	Pointer to net_device structure
+ * @net_dev: WLAN network device
  *
  * This is called in response to ifconfig up
  *
@@ -4222,7 +4222,7 @@ static int __hdd_stop(struct net_device *dev)
 
 /**
  * hdd_stop() - Wrapper function for __hdd_stop to protect it from SSR
- * @dev: pointer to net_device structure
+ * @net_dev: WLAN network device
  *
  * This is called in response to ifconfig down
  *
@@ -4561,9 +4561,6 @@ void wlan_hdd_release_intf_addr(struct hdd_context *hdd_ctx,
 /**
  * __hdd_set_multicast_list() - set the multicast address list
  * @dev:	Pointer to the WLAN device.
- * @skb:	Pointer to OS packet (sk_buff).
- *
- * This funciton sets the multicast address list.
  *
  * Return: None
  */
@@ -4955,6 +4952,7 @@ static void hdd_set_pktcapture_ops(struct net_device *dev)
  * hdd_alloc_station_adapter() - allocate the station hdd adapter
  * @hdd_ctx: global hdd context
  * @mac_addr: mac address to assign to the interface
+ * @name_assign_type: Source of the network interface name
  * @name: User-visible name of the interface
  * @session_type: interface type to be created
  *
@@ -7216,7 +7214,7 @@ static void hdd_reset_scan_operation(struct hdd_context *hdd_ctx,
 #ifdef QCA_LL_LEGACY_TX_FLOW_CONTROL
 /**
  * hdd_adapter_abort_tx_flow() - Abort the tx flow control
- * @pAdapter: pointer to hdd_adapter_t
+ * @adapter: HDD adapter
  *
  * Resume tx and stop the tx flow control timer if the tx is paused
  * and the flow control timer is running. This function is called by
@@ -7402,6 +7400,7 @@ static void hdd_cfg80211_connect_timeout(struct net_device *dev,
  * __hdd_connect_bss() - API to send connection status to supplicant
  * @dev: network device
  * @bssid: bssid to which we want to associate
+ * @bss: BSS entry for the connection, if available
  * @req_ie: Request Information Element
  * @req_ie_len: len of the req IE
  * @resp_ie: Response IE
@@ -7452,6 +7451,7 @@ static void __hdd_connect_bss(struct net_device *dev, const u8 *bssid,
  * hdd_connect_bss() - API to send connection status to supplicant
  * @dev: network device
  * @bssid: bssid to which we want to associate
+ * @bss: BSS entry for the connection, if available
  * @req_ie: Request Information Element
  * @req_ie_len: len of the req IE
  * @resp_ie: Response IE
@@ -8964,11 +8964,10 @@ int hdd_wlan_notify_modem_power_state(int state)
 }
 
 /**
- *
  * hdd_post_cds_enable_config() - HDD post cds start config helper
- * @adapter - Pointer to the HDD
+ * @hdd_ctx: HDD context
  *
- * Return: None
+ * Return: QDF_STATUS_SUCCESS or QDF_STATUS_E_FAILURE
  */
 QDF_STATUS hdd_post_cds_enable_config(struct hdd_context *hdd_ctx)
 {
@@ -9203,8 +9202,8 @@ static int hdd_wiphy_init(struct hdd_context *hdd_ctx)
 #ifdef WLAN_FEATURE_DP_BUS_BANDWIDTH
 /**
  * hdd_display_periodic_stats() - Function to display periodic stats
- * @hdd_ctx - handle to hdd context
- * @bool data_in_interval - true, if data detected in bw time interval
+ * @hdd_ctx: HDD context
+ * @data_in_interval: Whether the last bandwidth interval saw traffic
  *
  * The periodicity is determined by hdd_ctx->config->periodic_stats_disp_time.
  * Stats show up in wlan driver logs.
@@ -9388,9 +9387,9 @@ static inline void hdd_pm_qos_update_request(struct hdd_context *hdd_ctx,
 
 /**
  * hdd_pld_request_bus_bandwidth() - Function to control bus bandwidth
- * @hdd_ctx - handle to hdd context
- * @tx_packets - transmit packet count
- * @rx_packets - receive packet count
+ * @hdd_ctx: HDD context
+ * @tx_packets: transmit packet count
+ * @rx_packets: receive packet count
  *
  * The function controls the bus bandwidth and dynamic control of
  * tcp delayed ack configuration
@@ -10203,7 +10202,6 @@ void wlan_hdd_clear_tx_rx_histogram(struct hdd_context *hdd_ctx)
 #define ADAP_NETIFQ_LOG_LEN ((20 * WLAN_REASON_TYPE_MAX) + 50)
 
 /**
- *
  * hdd_display_netif_queue_history_compact() - display compact netifq history
  * @hdd_ctx: hdd context
  *
@@ -10378,6 +10376,7 @@ wlan_hdd_display_adapter_netif_queue_history(struct hdd_adapter *adapter)
 /**
  * wlan_hdd_display_netif_queue_history() - display netif queue history
  * @hdd_ctx: hdd context
+ * @verb_lvl: Verbosity of the queue history report
  *
  * Return: none
  */
@@ -10514,7 +10513,7 @@ static inline int wlan_hdd_set_wow_pulse(struct hdd_context *hdd_ctx, bool enabl
 
 /**
  * hdd_enable_fastpath() - Enable fastpath if enabled in config INI
- * @hdd_cfg: hdd config
+ * @hdd_ctx: HDD context
  * @context: lower layer context
  *
  * Return: none
@@ -10666,7 +10665,7 @@ hdd_store_sap_restart_channel(uint8_t restart_chan, uint8_t *restart_chan_store)
 
 /**
  * hdd_unsafe_channel_restart_sap() - restart sap if sap is on unsafe channel
- * @hdd_ctx: hdd context pointer
+ * @hdd_ctxt: HDD context
  *
  * hdd_unsafe_channel_restart_sap check all unsafe channel list
  * and if ACS is enabled, driver will ask userspace to restart the
@@ -11236,7 +11235,7 @@ static uint32_t hdd_log_level_to_bitmask(enum host_log_level user_log_level)
 
 /**
  * hdd_set_trace_level_for_each - Set trace level for each INI config
- * @hdd_ctx - HDD context
+ * @hdd_ctx: HDD context
  *
  * Set trace level for each module based on INI config.
  *
@@ -11645,7 +11644,7 @@ static void hdd_sar_cfg_update(struct hdd_config *config,
 
 /**
  * hdd_cfg_params_init() - Initialize hdd params in hdd_config strucuture
- * @hdd_ctx - Pointer to HDD context
+ * @hdd_ctx: HDD context
  *
  * Return: None
  */
@@ -13060,7 +13059,7 @@ static int hdd_set_auto_shutdown_cb(struct hdd_context *hdd_ctx)
 
 #ifdef MWS_COEX
 /**
- * hdd_set_mws_coex() - Set MWS coex configurations
+ * hdd_init_mws_coex() - Set MWS coex configurations
  * @hdd_ctx:   HDD context
  *
  * This function sends MWS-COEX 4G quick FTDM and
@@ -13247,7 +13246,7 @@ static void hdd_features_deinit(struct hdd_context *hdd_ctx)
 
 /**
  * hdd_register_bcn_cb() - register scan beacon callback
- * @hdd_ctx - Pointer to the HDD context
+ * @hdd_ctx: HDD context
  *
  * Return: QDF_STATUS
  */
@@ -13374,7 +13373,6 @@ static void hdd_hastings_bt_war_initialize(struct hdd_context *hdd_ctx)
 /**
  * hdd_configure_cds() - Configure cds modules
  * @hdd_ctx:	HDD context
- * @adapter:	Primary adapter context
  *
  * Enable Cds modules after WLAN firmware is up.
  *
@@ -13850,7 +13848,7 @@ done:
 #ifdef WLAN_FEATURE_MEMDUMP_ENABLE
 /**
  * hdd_state_info_dump() - prints state information of hdd layer
- * @buf: buffer pointer
+ * @buf_ptr: Address of the next position in the dump buffer
  * @size: size of buffer to be filled
  *
  * This function is used to dump state information of hdd layer
@@ -15286,6 +15284,7 @@ void wlan_hdd_stop_sap(struct hdd_adapter *ap_adapter)
 /**
  * wlan_hdd_start_sap() - this function starts bss of SAP.
  * @ap_adapter: SAP adapter
+ * @reinit: Whether the caller is restarting the AP during recovery
  *
  * This function will process the starting of sap adapter.
  *
@@ -16151,10 +16150,10 @@ static bool is_ftm_mode_supported(void)
 #endif
 
 /**
- * is_con_mode_valid() check con mode is valid or not
+ * is_con_mode_valid() - Check support for the requested mode
  * @mode: global con mode
  *
- * Return: TRUE on success FALSE on failure
+ * Return: true if the requested mode is supported
  */
 static bool is_con_mode_valid(enum QDF_GLOBAL_MODE mode)
 {
@@ -16661,7 +16660,7 @@ static int hdd_driver_load_once(void)
  * wlan_boot_cb() - Wlan boot callback
  * @kobj:      object whose directory we're creating the link in.
  * @attr:      attribute the user is interacting with
- * @buff:      the buffer containing the user data
+ * @buf: Userspace boot request
  * @count:     number of bytes in the buffer
  *
  * This callback is invoked when the fs is ready to start the
@@ -17419,7 +17418,7 @@ enum  sap_acs_dfs_mode wlan_hdd_get_dfs_mode(enum dfs_mode mode)
 
 /**
  * hdd_enable_disable_ca_event() - enable/disable channel avoidance event
- * @hddctx: pointer to hdd context
+ * @hdd_ctx: HDD context
  * @set_value: enable/disable
  *
  * When Host sends vendor command enable, FW will send *ONE* CA ind to
@@ -17427,7 +17426,7 @@ enum  sap_acs_dfs_mode wlan_hdd_get_dfs_mode(enum dfs_mode mode)
  * disable,FW doesn't perform any action. Whenever any change in
  * CA *and* WLAN is in SAP/P2P-GO mode, FW sends CA ind to host.
  *
- * return - 0 on success, appropriate error values on failure.
+ * Return: Zero on success or a negative error code
  */
 int hdd_enable_disable_ca_event(struct hdd_context *hdd_ctx, uint8_t set_value)
 {
@@ -17489,6 +17488,7 @@ bool hdd_is_roaming_in_progress(struct hdd_context *hdd_ctx)
  * struct hdd_is_connection_in_progress_priv - adapter connection info
  * @out_vdev_id: id of vdev where connection is occurring
  * @out_reason: scan reject reason
+ * @connection_in_progress: Whether an adapter is connecting
  */
 struct hdd_is_connection_in_progress_priv {
 	uint8_t out_vdev_id;
@@ -17500,7 +17500,7 @@ struct hdd_is_connection_in_progress_priv {
  * hdd_is_connection_in_progress_iterator() - Check adapter connection based
  * on device mode
  * @adapter: current adapter of interest
- * @context: user context supplied
+ * @ctx: Connection state shared by the iterator
  *
  * Check if connection is in progress for the current adapter according to the
  * device mode
@@ -17902,7 +17902,7 @@ int hdd_get_rssi_snr_by_bssid(struct hdd_adapter *adapter, const uint8_t *bssid,
 
 /**
  * hdd_reset_limit_off_chan() - reset limit off-channel command parameters
- * @adapter - HDD adapter
+ * @adapter: HDD adapter
  *
  * Return: 0 on success and non zero value on failure
  */
