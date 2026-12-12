@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 import gzip
 import hashlib
@@ -23,25 +23,31 @@ ABL_LAYOUT = dict(
     line.split("=", 1) for line in (AK3_DIR / "guacamole-abl-layout").read_text().splitlines()
 )
 MAX_ARM64_IMAGE_SIZE = int(ABL_LAYOUT["MAX_ARM64_IMAGE_SIZE"], 16)
-OOS11_EFI_RESERVATION_LIMIT = int(ABL_LAYOUT["OOS11_EFI_RESERVATION_LIMIT"], 16)
-OOS11_KERNEL_LOAD_OFFSET = int(ABL_LAYOUT["OOS11_KERNEL_LOAD_OFFSET"], 16)
-OOS11_DTB_MARGIN = int(ABL_LAYOUT["OOS11_DTB_MARGIN"], 16)
+ABL_EFI_RESERVATION_LIMIT = int(ABL_LAYOUT["OOS11_EFI_RESERVATION_LIMIT"], 16)
+ABL_KERNEL_LOAD_OFFSET = int(ABL_LAYOUT["OOS11_KERNEL_LOAD_OFFSET"], 16)
+ABL_DTB_MARGIN = int(ABL_LAYOUT["OOS11_DTB_MARGIN"], 16)
 
 BOOT_MAGIC = b"ANDROID!"
 BOOT_HEADER_V2_SIZE = 1660
 DEFAULT_PAGE_SIZE = 4096
 DEFAULT_BOOT_PARTITION_SIZE = 100_663_296  # 96 MiB
-MAX_DTBO_PARTITION_SIZE = 0x01800000       # OOS11 limit
+MAX_DTBO_PARTITION_SIZE = 0x01800000       # 24 MiB ABL limit
 DEFAULT_DTBO_PARTITION_SIZE = MAX_DTBO_PARTITION_SIZE
 AVB_FOOTER = struct.Struct(">4s2I3Q28x")
 
 DTBO_TABLE_MAGIC = 0xD7B7AB1E
 DTBO_HEADER_SIZE = 32
 DTBO_ENTRY_SIZE = 32
-STOCK_DTBO_COUNT = 58
+DTBO_HEADER_VERSION = 0
+DTBO_ZERO_ENTRY_META = (0, 0, 0, 0, 0, 0)
+H41_DTBO_COUNT = int(ABL_LAYOUT["H41_DTBO_COUNT"])
+STOCK_DTBO_COUNTS = frozenset({10, 11, H41_DTBO_COUNT})
 GUACAMOLE_PROJECTS = AK3_DIR / "guacamole-projects"
 GUACAMOLE_PROJECT_IDS = frozenset(int(pid) for pid in GUACAMOLE_PROJECTS.read_text().split())
 TARGET_PROJECTS = {"guacamole": GUACAMOLE_PROJECT_IDS, "guacamoleb": frozenset({18857})}
+# Stock recovery exposes the platform name. Its base build identifies
+# the board, independently of the regional ODM's ro.separate.soft.
+OOS12_BASE = {"guacamole": "18815", "guacamoleb": "18855"}
 TARGET_DEVICES = {
     "guacamole": ("OnePlus7Pro", "guacamole", "OnePlus7ProTMO", "guacamolet"),
     "guacamoleb": ("OnePlus7", "guacamoleb"),
@@ -62,17 +68,24 @@ SELECTOR_PROPS = (
     "qcom,msm-id",
     "qcom,board-id",
     "qcom,pmic-id",
+    "oplus,dtsi_no",
+    "oplus,pcb_range",
     "oem,project-id",
     "oem,hw-id",
     "oem,project-codename",
 )
-OVERLAY_PASSTHROUGH_PROPS = ("qcom,board-id", "oem,project-id", "oem,hw-id")
+OVERLAY_PASSTHROUGH_PROPS = (
+    "qcom,board-id",
+    "oplus,dtsi_no",
+    "oplus,pcb_range",
+    "oem,project-id",
+    "oem,hw-id",
+)
 REQUIRED_NATIVE_DTB_NODES = (
     "/__symbols__",
     "/chosen",
     "/chosen/framebuffer@9c000000",
     "/firmware/android/vbmeta",
-    "/firmware/android/fstab",
     "/reserved-memory",
     "/soc",
     "/soc/ufshc@1d84000",
@@ -95,7 +108,6 @@ PRESERVED_DTB_SUBTREES = (
     "/soc",
     "/chosen",
     "/firmware/android/vbmeta",
-    "/firmware/android/fstab",
     "/reserved-memory",
 )
 
@@ -144,14 +156,38 @@ class FdtNode:
     children: tuple[FdtNode, ...] = ()
 
 
+# OxygenOS mounts vendor and odm from the verified system root.
+OOS12_FSTAB = FdtNode(
+    "fstab",
+    (("compatible", b"android,fstab\0"),),
+    tuple(
+        FdtNode(part, (
+            ("compatible", f"android,{part}\0".encode()),
+            ("dev", f"/dev/block/platform/soc/1d84000.ufshc/by-name/{part}\0".encode()),
+            ("type", b"ext4\0"),
+            ("mnt_flags", b"ro,barrier=1,discard\0"),
+            ("fsmgr_flags", flags),
+            ("status", b"okay\0"),
+        ))
+        for part, flags in (("vendor", b"wait,slotselect,avb\0"), ("odm", b"wait,slotselect\0"))
+    ),
+)
+
+
+# Older two-partition ROMs also use the system root, with no ODM mount.
+VENDOR_FSTAB = replace(
+    OOS12_FSTAB, children=tuple(n for n in OOS12_FSTAB.children if n.name == "vendor")
+)
+
+
 @dataclass(frozen=True)
 class DtboBoardSpec:
     model: str
     compatible: tuple[str, ...]
     board_id: tuple[int, ...]
-    project_id: tuple[int, ...]
-    hw_id: tuple[int, ...]
-    entry_meta: tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
+    dtsi_no: tuple[int, ...]
+    pcb_range: tuple[int, int]
+    entry_meta: tuple[int, int, int, int, int, int] = DTBO_ZERO_ENTRY_META
 
 
 @dataclass(frozen=True)
@@ -204,17 +240,27 @@ class RamdiskPatchResult:
 
 # Only stock selectors for the requested board are needed without a donor.
 STOCK_SM8150_DTBO_ENTRIES: tuple[DtboBoardSpec, ...] = (
-    DtboBoardSpec("MTP 18821 18831 21 22", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (21, 22)),
-    DtboBoardSpec("MTP 18821 18831 T0 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (11,)),
-    DtboBoardSpec("MTP 18857 T0 11", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18857,), (11,)),
-    DtboBoardSpec("MTP 18821 18831 second 55", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (55,)),
-    DtboBoardSpec("MTP 18821 18831 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (15,)),
-    DtboBoardSpec("MTP 18857 14 15", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18857,), (14, 15)),
-    DtboBoardSpec("MTP 18821 18831 13 54 evt2", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (13, 54)),
-    DtboBoardSpec("MTP 18821 18831 12", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (12,)),
-    DtboBoardSpec("MTP 18857 12 ", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18857,), (12,)),
-    DtboBoardSpec("MTP 18821 18831 14 52 53", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18821, 18831), (14, 52, 53)),
-    DtboBoardSpec("MTP 18857 13", ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"), (8, 0), (18857,), (13,)),
+    DtboBoardSpec(
+        "Qualcomm Technologies, Inc. SM8150 MTP 18821",
+        ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"),
+        (8, 0),
+        (18821,),
+        (0, 55),
+    ),
+    DtboBoardSpec(
+        "Qualcomm Technologies, Inc. SM8150 MTP 18857",
+        ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"),
+        (8, 0),
+        (18857,),
+        (12, 55),
+    ),
+    DtboBoardSpec(
+        "Qualcomm Technologies, Inc. SM8150 MTP 18831",
+        ("qcom,sm8150-mtp", "qcom,sm8150", "qcom,mtp"),
+        (8, 0),
+        (18831,),
+        (0, 55),
+    ),
 )
 
 
@@ -429,8 +475,13 @@ def verify_native_guacamole_dtb(
         raise ValueError(f"Unexpected native DTB qcom,msm-id: {msm_id!r}")
 
     board = decode_u32_cells(root_props.get("qcom,board-id"))
-    if "model" not in root_props or board != [0, 0]:
+    if "model" not in root_props or board != [8, 0]:
         raise ValueError(f"Unexpected {target} DTB model or board ID: {board!r}")
+    project = decode_u32_cells(root_props.get("oplus,dtsi_no"))
+    if project != [min(TARGET_PROJECTS[target])]:
+        raise ValueError(f"Unexpected {target} DTB oplus,dtsi_no: {project!r}")
+    if "/firmware/android/fstab" in paths:
+        raise ValueError("The OOS12 base DTB must defer fstab selection to DTBO")
 
     return root_props
 
@@ -862,7 +913,7 @@ def default_dtbo_records(
 ) -> tuple[tuple[int, ...], list[DtboEntryRecord]]:
     specs = [
         spec for spec in STOCK_SM8150_DTBO_ENTRIES
-        if TARGET_PROJECTS[target].intersection(spec.project_id)
+        if TARGET_PROJECTS[target].intersection(spec.dtsi_no)
     ]
     header = (
         DTBO_TABLE_MAGIC,
@@ -872,7 +923,7 @@ def default_dtbo_records(
         len(specs),
         DTBO_HEADER_SIZE,
         DEFAULT_PAGE_SIZE,
-        0,
+        DTBO_HEADER_VERSION,
     )
     records: list[DtboEntryRecord] = []
     for index, spec in enumerate(specs):
@@ -881,10 +932,10 @@ def default_dtbo_records(
             "compatible": encode_stringlist(spec.compatible),
             "qcom,board-id": encode_u32_cells(spec.board_id),
         }
-        if spec.project_id:
-            root_props["oem,project-id"] = encode_u32_cells(spec.project_id)
-        if spec.hw_id:
-            root_props["oem,hw-id"] = encode_u32_cells(spec.hw_id)
+        if spec.dtsi_no:
+            root_props["oplus,dtsi_no"] = encode_u32_cells(spec.dtsi_no)
+        if spec.pcb_range:
+            root_props["oplus,pcb_range"] = encode_u32_cells(spec.pcb_range)
         records.append(
             DtboEntryRecord(
                 index=index,
@@ -915,10 +966,36 @@ def partial_goods_targets(dtb: bytes) -> dict[str, dict[str, bytes]]:
     return parts
 
 
+def oxygenos_nfc_overrides(dtb: bytes) -> dict[str, tuple[str, bytes]]:
+    """Route the stock pn5xx secure element to GPIO49 instead of NQ's GPIO42."""
+    nodes = parse_fdt_nodes(dtb)
+
+    def path(label: str) -> str:
+        value, = decode_stringlist(nodes["/__symbols__"][label])
+        return value
+
+    nfc = path("nfc")
+    tlmm = nodes[path("tlmm")]["phandle"]
+    gpio = "ese-enable-gpios"
+    if nodes[nfc][gpio] != tlmm + encode_u32_cells((42, 0)):
+        raise ValueError(f"Unexpected NFC eSE wiring in {nfc}")
+    overrides = {nfc: (gpio, tlmm + encode_u32_cells((49, 0)))}
+    for label in ("nfc_default_state", "nfc_sleep_state"):
+        state = path(label)
+        pins = decode_stringlist(nodes[state]["pins"])
+        if pins.count("gpio42") != 1 or "gpio49" in pins:
+            raise ValueError(f"Unexpected NFC pin group in {state}")
+        pins[pins.index("gpio42")] = "gpio49"
+        overrides[state] = ("pins", encode_stringlist(pins))
+    return overrides
+
+
 def build_identity_overlay(
     entry_root_props: dict[str, bytes],
     native_props: dict[str, bytes],
     partial_goods: dict[str, dict[str, bytes]],
+    android_fstab: FdtNode | None,
+    overrides: dict[str, tuple[str, bytes]],
     target: str = "guacamole",
 ) -> bytes:
     root_items = tuple(
@@ -930,6 +1007,7 @@ def build_identity_overlay(
     # must never receive this target's model, firmware interface or fstab.
     overlay_items: list[tuple[str, bytes]] = []
     fixups = []
+    fragments = []
     children = ()
     if is_guacamole_entry(entry_root_props, target):
         overlay_items.extend((
@@ -947,6 +1025,20 @@ def build_identity_overlay(
                 ref = f"/fragment@0/__overlay__/soc/{name}:{PART_TARGETS}:{index * 4}"
                 fixups.append((label, ref.encode("ascii") + b"\0"))
         children = (FdtNode("soc", (), tuple(parts)),)
+        if android_fstab:
+            android = FdtNode("android", (), (android_fstab,))
+            children += (FdtNode("firmware", (), (android,)),)
+        for index, (path, (key, value)) in enumerate(overrides.items(), 1):
+            name = f"fragment@{index}"
+            if key == "ese-enable-gpios":
+                ref = f"/{name}/__overlay__:{key}:0"
+                fixups.append(("tlmm", ref.encode("ascii") + b"\0"))
+                value = b"\xff" * 4 + value[4:]
+            fragments.append(FdtNode(
+                name,
+                (("target-path", path.encode("ascii") + b"\0"),),
+                (FdtNode("__overlay__", ((key, value),)),),
+            ))
 
     overlay_tree = FdtNode(
         name="",
@@ -958,6 +1050,7 @@ def build_identity_overlay(
                 properties=(("target-path", b"/\0"),),
                 children=(FdtNode("__overlay__", tuple(overlay_items), children),),
             ),
+            *fragments,
         ),
     )
     blob = build_fdt(overlay_tree)
@@ -1000,6 +1093,9 @@ def pack_dtbo_table(
 
 
 def extract_project_ids(root_props: dict[str, bytes]) -> list[int]:
+    dtsi_no = decode_u32_cells(root_props.get("oplus,dtsi_no"))
+    if dtsi_no:
+        return dtsi_no
     return decode_u32_cells(root_props.get("oem,project-id"))
 
 
@@ -1008,7 +1104,7 @@ def is_guacamole_entry(root_props: dict[str, bytes], target: str = "guacamole") 
     return bool(projects & TARGET_PROJECTS[target])
 
 
-def oos11_get_board_dtb(
+def oos12_get_board_dtb(
     entries_props: Sequence[dict[str, bytes]],
     project: int,
     pcb: int,
@@ -1016,7 +1112,7 @@ def oos11_get_board_dtb(
     minor: int,
     ddr: int,
 ) -> tuple[tuple[int, int, int], int] | None:
-    """OxygenOS 11 ABL GetBoardDtb board-matching model for SM8150 MTP <8, 0>."""
+    """OxygenOS 12 ABL GetBoardDtb board-matching model for SM8150 MTP <8, 0>."""
     best: tuple[tuple[int, int, int], int] | None = None
     for index, props in enumerate(entries_props):
         if decode_u32_cells(props.get("qcom,msm-id")) or decode_u32_cells(props.get("qcom,pmic-id")):
@@ -1038,9 +1134,12 @@ def oos11_get_board_dtb(
             score |= 1 << (14 if dt_major == major else 13)
         if dt_minor <= minor:
             score |= 1 << (12 if dt_minor == minor else 11)
-        if project in decode_u32_cells(props.get("oem,project-id")):
+        if project in extract_project_ids(props):
             score |= 1 << 2
-        if pcb in decode_u32_cells(props.get("oem,hw-id")):
+        pcb_range = decode_u32_cells(props.get("oplus,pcb_range"))
+        if len(pcb_range) == 2 and pcb_range[0] <= pcb < pcb_range[1]:
+            score |= 1 << 1
+        elif pcb in decode_u32_cells(props.get("oem,hw-id")):
             score |= 1 << 1
 
         rank = (score, dt_major, dt_minor)
@@ -1057,42 +1156,63 @@ def verify_guacamole_board_selection(
     guac_indices = [
         rec.index for rec in candidate_records if is_guacamole_entry(rec.root_props, target)
     ]
-    board_pairs = sorted(
-        {
-            (project, pcb)
-            for idx in guac_indices
-            for project in decode_u32_cells(candidate_records[idx].root_props.get("oem,project-id"))
-            for pcb in decode_u32_cells(candidate_records[idx].root_props.get("oem,hw-id"))
-        }
-    )
-    expected = {
-        (project, pcb)
-        for entry in STOCK_SM8150_DTBO_ENTRIES
-        for project in entry.project_id if project in TARGET_PROJECTS[target]
-        for pcb in entry.hw_id
+    projects = TARGET_PROJECTS[target]
+    covered = {
+        project
+        for idx in guac_indices
+        for project in extract_project_ids(candidate_records[idx].root_props)
     }
-    if set(board_pairs) != expected:
-        raise ValueError(f"Unexpected {target} DTBO project/PCB coverage: {board_pairs}")
+    required = projects if stock_records is None else {min(projects)}
+    if not required <= covered <= projects:
+        raise ValueError(f"Unexpected {target} DTBO projects: {sorted(covered)}")
+
     cand_props = [rec.root_props for rec in candidate_records]
     stock_props = [rec.root_props for rec in stock_records] if stock_records is not None else None
 
     checks = 0
-    for project, pcb in board_pairs:
-        for major in (0, 1, 255):
-            for minor in (0, 1, 255):
-                for ddr in range(8):
-                    matched = oos11_get_board_dtb(cand_props, project, pcb, major, minor, ddr)
-                    if matched is None or (matched[0][0] & 6) != 6 or matched[1] not in guac_indices:
+    for idx in guac_indices:
+        props = candidate_records[idx].root_props
+        pcb_range = decode_u32_cells(props.get("oplus,pcb_range"))
+        if pcb_range != ([12, 55] if target == "guacamoleb" else [0, 55]):
+            raise ValueError(f"{target} DTBO entry {idx} has invalid oplus,pcb_range: {pcb_range!r}")
+        for project in extract_project_ids(props):
+            for pcb in range(pcb_range[0], pcb_range[1]):
+                for major in (0, 1, 255):
+                    for minor in (0, 1, 255):
+                        for ddr in range(8):
+                            matched = oos12_get_board_dtb(cand_props, project, pcb, major, minor, ddr)
+                            if matched is None or (matched[0][0] & 6) != 6 or matched[1] != idx:
+                                raise AssertionError(
+                                    f"Board selection failed for project={project} pcb={pcb}: {matched}"
+                                )
+                            if stock_props is not None:
+                                stock_matched = oos12_get_board_dtb(
+                                    stock_props, project, pcb, major, minor, ddr
+                                )
+                                if matched != stock_matched:
+                                    raise AssertionError(
+                                        f"Board selection drift for project={project} pcb={pcb}: "
+                                        f"{matched} != {stock_matched}"
+                                    )
+                            checks += 1
+
+    if stock_props is not None:
+        for rec in candidate_records:
+            if rec.index in guac_indices:
+                continue
+            pcb_range = decode_u32_cells(rec.root_props.get("oplus,pcb_range"))
+            if len(pcb_range) != 2 or pcb_range[0] >= pcb_range[1]:
+                continue
+            sample_pcbs = sorted({pcb_range[0], (pcb_range[0] + pcb_range[1]) // 2, pcb_range[1] - 1})
+            for project in extract_project_ids(rec.root_props):
+                for pcb in sample_pcbs:
+                    matched = oos12_get_board_dtb(cand_props, project, pcb, 0, 0, 0)
+                    stock_matched = oos12_get_board_dtb(stock_props, project, pcb, 0, 0, 0)
+                    if matched != stock_matched:
                         raise AssertionError(
-                            f"Board selection failed for project={project} pcb={pcb}: {matched}"
+                            f"Non-guacamole board selection drift for project={project} pcb={pcb}: "
+                            f"{matched} != {stock_matched}"
                         )
-                    if stock_props is not None:
-                        stock_matched = oos11_get_board_dtb(stock_props, project, pcb, major, minor, ddr)
-                        if matched != stock_matched:
-                            raise AssertionError(
-                                f"Board selection drift for project={project} pcb={pcb}: "
-                                f"{matched} != {stock_matched}"
-                            )
                     checks += 1
     return guac_indices, checks
 
@@ -1105,15 +1225,25 @@ def verify_ufdt_overlays(
     overlays: Sequence[bytes],
     guac_indices: Iterable[int],
     partial_goods: dict[str, dict[str, bytes]],
+    android_fstab: FdtNode | None,
+    overrides: dict[str, tuple[str, bytes]],
 ) -> tuple[int, int]:
     guac_set = set(guac_indices)
     guac_ok = 0
     total_ok = 0
     orig_nodes = parse_fdt_nodes(dtb_path.read_bytes())
+    expected_nodes = orig_nodes.copy()
+    for path, (key, value) in overrides.items():
+        expected_nodes[path] = orig_nodes[path] | {key: value}
     expected_parts = {
         f"/soc/{name}": {"status": b"okay\0", PART_TARGETS: b"".join(targets.values())}
         for name, targets in partial_goods.items()
     }
+    if android_fstab:
+        path = "/firmware/android/fstab"
+        expected_parts[path] = dict(android_fstab.properties)
+        for mount in android_fstab.children:
+            expected_parts[f"{path}/{mount.name}"] = dict(mount.properties)
     preserved_paths = [
         path
         for path in orig_nodes
@@ -1160,10 +1290,11 @@ def verify_ufdt_overlays(
             for node in REQUIRED_NATIVE_DTB_NODES:
                 if node != "/__symbols__" and node not in merged_nodes:
                     raise AssertionError(f"Merged DTB {rec.index} lost node {node}")
+            expected = expected_nodes if rec.index in guac_set else orig_nodes
             for path in preserved_paths:
                 if path not in merged_nodes:
                     raise AssertionError(f"Merged DTB {rec.index} lost preserved node {path}")
-                if merged_nodes[path] != orig_nodes[path]:
+                if merged_nodes[path] != expected[path]:
                     raise AssertionError(f"Merged DTB {rec.index} mutated preserved node {path}")
             added = {p: merged_nodes[p] for p in merged_nodes.keys() - orig_nodes.keys()}
             if added != (expected_parts if rec.index in guac_set else {}):
@@ -1229,17 +1360,71 @@ def add_and_verify_avb_footer(
 
 
 def verify_ramdisk_device(entries: Sequence[CpioEntry], target: str) -> None:
+    properties = [
+        line for entry in entries if entry.normalized_path == "prop.default"
+        for line in entry.data.splitlines()
+    ]
     devices = {
         row.split(b"=", 1)[1].decode("ascii")
-        for entry in entries if entry.normalized_path == "prop.default"
-        for row in entry.data.splitlines() if row.startswith(b"ro.product.vendor.device=")
+        for row in properties if row.startswith(b"ro.product.vendor.device=")
     }
+    if devices == {"msmnile"}:
+        bases = {
+            row.split(b"=", 1)[1].split(b".", 1)[0].decode("ascii")
+            for row in properties if row.startswith(b"ro.oplus.version.base=")
+        }
+        if bases != {OOS12_BASE[target]}:
+            raise ValueError(f"Unexpected {target} OxygenOS base: {sorted(bases)}")
+        return
     if not devices or devices.difference(TARGET_DEVICES[target]):
         raise ValueError(f"Ramdisk devices {sorted(devices)} do not match {target}")
 
 
+def boot_has_vendor_fstab(dtb: bytes, target: str) -> bool:
+    """Match the donor's board in its concatenated Boot Header v2 DTBs."""
+    while dtb:
+        size = struct.unpack_from(">I", dtb, 4)[0]
+        if not 40 <= size <= len(dtb):
+            raise ValueError("Invalid boot image DTB size")
+        nodes = parse_fdt_nodes(dtb[:size])
+        dtb = dtb[size:]
+        if is_guacamole_entry(nodes["/"], target):
+            fstab = "/firmware/android/fstab/"
+            return {k for k in nodes if k.startswith(fstab)} == {fstab + "vendor"}
+    return False
+
+
+def select_android_fstab(stock: BootImageV2, target: str) -> FdtNode | None:
+    entries, _ = parse_cpio_newc(
+        decompress_ramdisk(stock.ramdisk, detect_ramdisk_format(stock.ramdisk))
+    )
+    verify_ramdisk_device(entries, target)
+    fstabs = {
+        "first_stage_ramdisk/fstab.qcom",
+        "first_stage_ramdisk/system/etc/fstab.qcom",
+    }
+    mounts = {
+        fields[1]
+        for e in entries if e.normalized_path in fstabs
+        for line in e.data.splitlines()
+        if len(fields := line.split(b"#", 1)[0].split()) >= 5
+        and b"first_stage_mount" in fields[4].split(b",")
+    }
+    if stock.recovery_dtbo:
+        if mounts or not any(e.normalized_path == "first_stage_ramdisk/fstab.qcom" for e in entries):
+            raise ValueError("Expected the OxygenOS recovery ramdisk")
+        return OOS12_FSTAB
+    if {b"/system", b"/vendor"} <= mounts:
+        return None
+    # crDroid 11.7 boots system directly and obtains vendor from the DT.
+    if not any(e.normalized_path in fstabs for e in entries) and boot_has_vendor_fstab(stock.dtb, target):
+        return VENDOR_FSTAB
+    raise ValueError("Unknown OOS12 first-stage mount layout")
+
+
 def stage_installer(
-    stage: Path, target: str, records: Sequence[DtboEntryRecord], indices: Sequence[int]
+    stage: Path, target: str, records: Sequence[DtboEntryRecord], indices: Sequence[int],
+    *, stock_recovery: bool,
 ) -> None:
     if stage.resolve() == AK3_DIR:
         raise ValueError("Use a private copy of AnyKernel3 for staging")
@@ -1247,6 +1432,9 @@ def stage_installer(
     names = TARGET_DEVICES[target]
     if target == "guacamole" and 18831 not in projects:
         names = names[:2]
+    if stock_recovery:
+        # The installer still checks the hardware project and recovery base.
+        names += ("msmnile",)
     properties = "".join(f"device.name{i}={name}\n" for i, name in enumerate(names, 1))
     path = stage / "anykernel.sh"
     script, count = re.subn(r"(?m)(?:^device\.name[0-9]+=.*\n)+", properties, path.read_text())
@@ -1260,7 +1448,7 @@ def stage_installer(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Build verified Boot Header v2 boot.img and identity dtbo.img for OnePlus 7 and 7 Pro."
+        description="Build verified Boot Header v2 boot.img and OOS12 identity dtbo.img for OnePlus 7 and 7 Pro."
     )
     parser.add_argument("--stock-boot", type=Path, help="Input stock Boot Header v2 boot.img")
     parser.add_argument(
@@ -1305,7 +1493,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dtbo-only",
         action="store_true",
-        help="Generate and verify only the identity dtbo.img",
+        help="Generate and verify only the OOS12 identity dtbo.img",
     )
     return parser
 
@@ -1333,17 +1521,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"Native DTB verified: {args.dtb} ({len(dtb_bytes)} bytes, /__symbols__ present)")
 
     stock_boot = None if args.dtbo_only else parse_boot_v2(args.stock_boot.read_bytes())
-    if stock_boot:
-        ramdisk = stock_boot.ramdisk
-        entries, _ = parse_cpio_newc(decompress_ramdisk(ramdisk, detect_ramdisk_format(ramdisk)))
-        version = struct.unpack_from("<I", stock_boot.header, 44)[0] >> 25
-        if version not in (11, 14) or stock_boot.recovery_dtbo or any(
-            entry.normalized_path.startswith("first_stage_ramdisk/") and
-            entry.normalized_path.endswith("/fstab.qcom") for entry in entries
-        ):
-            raise ValueError("Expected OxygenOS 11 or Project ICE boot layout")
-        verify_ramdisk_device(entries, args.target)
-
     dtbo_partition_size = args.dtbo_partition_size
     stock_dtbo_records: list[DtboEntryRecord] | None = None
     if args.stock_dtbo is not None:
@@ -1353,6 +1530,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             dtbo_partition_size = stock_dtbo_partition_size(stock_dtbo, dtbo_header[1])
         stock_dtbo_records = dtbo_records
         print(f"Loaded stock DTBO table: {args.stock_dtbo} ({len(dtbo_records)} entries)")
+    elif stock_boot and stock_boot.recovery_dtbo:
+        dtbo_header, dtbo_records = parse_dtbo_table(stock_boot.recovery_dtbo)
+        stock_dtbo_records = dtbo_records
+        print(f"Loaded embedded recovery DTBO table ({len(dtbo_records)} entries)")
     else:
         dtbo_header, dtbo_records = default_dtbo_records(args.target)
         print(f"Using built-in SM8150 DTBO selector table ({len(dtbo_records)} entries)")
@@ -1360,15 +1541,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     if dtbo_partition_size is None:
         dtbo_partition_size = DEFAULT_DTBO_PARTITION_SIZE
     if not 0 < dtbo_partition_size <= MAX_DTBO_PARTITION_SIZE:
-        raise ValueError(f"Invalid OOS11 DTBO partition size: {dtbo_partition_size} bytes")
+        raise ValueError(f"Invalid ABL DTBO partition size: {dtbo_partition_size} bytes")
 
-    if stock_dtbo_records is not None and len(dtbo_records) != STOCK_DTBO_COUNT:
-        raise ValueError(f"Unexpected OOS11 donor DTBO count: {len(dtbo_records)}")
+    if stock_dtbo_records is not None and len(dtbo_records) not in STOCK_DTBO_COUNTS:
+        raise ValueError(f"Unexpected OOS12 donor DTBO count: {len(dtbo_records)}")
+    if dtbo_header[7] != DTBO_HEADER_VERSION:
+        raise ValueError(
+            f"Expected DTBO header version {DTBO_HEADER_VERSION}, found {dtbo_header[7]}"
+        )
+    for rec in dtbo_records:
+        if rec.entry_meta != DTBO_ZERO_ENTRY_META:
+            raise ValueError(
+                f"Expected DTBO entry {rec.index} metadata {DTBO_ZERO_ENTRY_META}, "
+                f"found {rec.entry_meta}"
+            )
+
+    # H.30 and two-stage ROMs both ship ten-entry tables.
+    android_fstab = OOS12_FSTAB if len(dtbo_records) == H41_DTBO_COUNT else None
+    if stock_boot:
+        version = struct.unpack_from("<I", stock_boot.header, 44)[0] >> 25
+        if not 12 <= version <= 17:
+            raise ValueError(f"Unexpected OOS12 boot Android version {version}")
+        if stock_boot.recovery_dtbo and args.stock_dtbo:
+            if stock_boot.recovery_dtbo != stock_dtbo[:dtbo_header[1]]:
+                raise ValueError("Recovery DTBO differs from the supplied stock DTBO")
+        if not stock_boot.recovery_dtbo and len(dtbo_records) == H41_DTBO_COUNT:
+            raise ValueError("Mismatched OxygenOS and two-stage init boot/DTBO images")
+        android_fstab = select_android_fstab(stock_boot, args.target)
 
     partial_goods = partial_goods_targets(dtb_bytes)
+    overrides = oxygenos_nfc_overrides(dtb_bytes) if android_fstab is OOS12_FSTAB else {}
     identity_overlays = [
         build_identity_overlay(
-            record.root_props, native_props, partial_goods, args.target
+            record.root_props, native_props, partial_goods, android_fstab, overrides, args.target
         )
         for record in dtbo_records
     ]
@@ -1377,6 +1582,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     reparsed_header, reparsed_records = parse_dtbo_table(dtbo_raw)
     if reparsed_header[4] != len(dtbo_records):
         raise AssertionError("Reparsed DTBO table count mismatch")
+    if reparsed_header[7] != DTBO_HEADER_VERSION:
+        raise AssertionError("Reparsed DTBO table header version mismatch")
     for orig, cand in zip(dtbo_records, reparsed_records):
         if orig.entry_meta != cand.entry_meta:
             raise AssertionError(f"DTBO entry {orig.index} metadata mismatch")
@@ -1391,8 +1598,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     print(
         f"Identity DTBO verified: {len(reparsed_records)} entries "
-        f"({args.target} indices {guac_indices}), "
-        f"{selection_checks} OOS11 GetBoardDtb checks passed, "
+        f"({args.target} indices {guac_indices}, ver={reparsed_header[7]}), "
+        f"{selection_checks} OOS12 GetBoardDtb checks passed, "
         f"payload={len(dtbo_raw)} bytes"
     )
 
@@ -1405,6 +1612,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             identity_overlays,
             guac_indices,
             partial_goods,
+            android_fstab,
+            overrides,
         )
         print(
             f"UFDT overlay merge verified via {args.ufdt_apply}: "
@@ -1413,7 +1622,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     if args.ak3_dir:
-        stage_installer(args.ak3_dir, args.target, reparsed_records, guac_indices)
+        stage_installer(
+            args.ak3_dir, args.target, reparsed_records, guac_indices,
+            stock_recovery=android_fstab is OOS12_FSTAB,
+        )
+        if android_fstab is OOS12_FSTAB:
+            (args.ak3_dir / "oplus-base").write_text(OOS12_BASE[args.target] + "\n")
+            (args.ak3_dir / "recovery_dtbo").write_bytes(dtbo_raw[:reparsed_header[1]])
+        elif android_fstab is VENDOR_FSTAB:
+            (args.ak3_dir / "vendor-fstab").touch()
 
     dtbo_out = args.out_dir / "dtbo.img"
     dtbo_out.write_bytes(dtbo_raw)
@@ -1428,6 +1645,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Image.gz={len(image_gz)} bytes (standalone, no appended DTB)"
         )
 
+        if stock_boot.recovery_dtbo:
+            # OxygenOS also loads the board overlay from boot in recovery.
+            if not stock_boot.recovery_dtbo.startswith(struct.pack(">I", DTBO_TABLE_MAGIC)):
+                raise ValueError("Unexpected recovery DTBO format")
+            stock_boot = replace(stock_boot, recovery_dtbo=dtbo_raw[:reparsed_header[1]])
         ramdisk = stock_boot.ramdisk
         seed_plat_cil = extract_plat_sepolicy_cil(args.plat_sepolicy_cil, args.system_image)
         if seed_plat_cil is not None:
@@ -1446,20 +1668,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         ramdisk_padded = align_up(len(ramdisk), stock_boot.page_size)
         efi_required = (
-            OOS11_KERNEL_LOAD_OFFSET
+            ABL_KERNEL_LOAD_OFFSET
             + max(len(raw_image), hdr_image_size)
             + ramdisk_padded
             + 2 * stock_boot.page_size
-            + OOS11_DTB_MARGIN
+            + ABL_DTB_MARGIN
         )
-        if efi_required > OOS11_EFI_RESERVATION_LIMIT:
+        if efi_required > ABL_EFI_RESERVATION_LIMIT:
             raise ValueError(
                 f"EFI fallback memory reservation 0x{efi_required:08x} exceeds "
-                f"OOS11 limit 0x{OOS11_EFI_RESERVATION_LIMIT:08x}"
+                f"ABL limit 0x{ABL_EFI_RESERVATION_LIMIT:08x}"
             )
         print(
-            f"OOS11 EFI memory budget OK: required=0x{efi_required:08x} "
-            f"({efi_required} bytes) <= 0x{OOS11_EFI_RESERVATION_LIMIT:08x}"
+            f"ABL EFI memory budget OK: required=0x{efi_required:08x} "
+            f"({efi_required} bytes) <= 0x{ABL_EFI_RESERVATION_LIMIT:08x}"
         )
 
         kernel_payload = image_gz if args.gzip_kernel else raw_image
