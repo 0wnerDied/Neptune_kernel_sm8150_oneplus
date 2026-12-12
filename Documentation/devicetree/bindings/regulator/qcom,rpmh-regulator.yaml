@@ -165,6 +165,21 @@ patternProperties:
     properties:
       qcom,always-wait-for-ack:
         $ref: '#/$defs/always-wait-for-ack'
+      qcom,xob:
+        type: boolean
+        description:
+          Firmware routes this fixed-voltage regulator through an XOB
+          resource. Only the enable register is available.
+    if:
+      required: [ 'qcom,xob' ]
+    then:
+      required:
+        - regulator-min-microvolt
+        - regulator-max-microvolt
+      properties:
+        regulator-initial-mode: false
+        regulator-allowed-modes: false
+        regulator-allow-set-load: false
     dependencies:
       regulator-allow-set-load: [ regulator-allowed-modes ]
 
