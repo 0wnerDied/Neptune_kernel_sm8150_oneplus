@@ -78,7 +78,7 @@ struct ffs_function {
 	struct ffs_data			*ffs;
 
 	struct ffs_ep			*eps;
-	u8				eps_revmap[16];
+	u8				eps_revmap[2][16];
 	short				*interfaces_nums;
 
 	struct usb_function		function;
@@ -117,7 +117,7 @@ static void ffs_func_suspend(struct usb_function *);
 static void ffs_func_resume(struct usb_function *);
 
 
-static int ffs_func_revmap_ep(struct ffs_function *func, u8 num);
+static int ffs_func_revmap_ep(struct ffs_function *func, u8 addr);
 static int ffs_func_revmap_intf(struct ffs_function *func, u8 intf);
 
 
@@ -3477,8 +3477,7 @@ static int __ffs_func_bind_do_descs(enum ffs_entity_type type, u8 *valuep,
 
 		ffs_ep->ep  = ep;
 		ffs_ep->req = req;
-		func->eps_revmap[ds->bEndpointAddress &
-				 USB_ENDPOINT_NUMBER_MASK] = idx + 1;
+		func->eps_revmap[usb_endpoint_dir_in(ds)][usb_endpoint_num(ds)] = idx + 1;
 		/*
 		 * If we use virtual address mapping, we restore
 		 * original bEndpointAddress value.
@@ -3734,6 +3733,7 @@ static int _ffs_func_bind(struct usb_configuration *c,
 	       ffs->raw_descs_length);
 
 	memset(vla_ptr(vlabuf, d, inums), 0xff, d_inums__sz);
+	memset(func->eps_revmap, 0, sizeof(func->eps_revmap));
 	eps_ptr = vla_ptr(vlabuf, d, eps);
 	for (i = 0; i < ffs->eps_count; i++)
 		eps_ptr[i].num = -1;
@@ -4030,9 +4030,11 @@ static void ffs_func_resume(struct usb_function *f)
 
 /* Endpoint and interface numbers reverse mapping ***************************/
 
-static int ffs_func_revmap_ep(struct ffs_function *func, u8 num)
+static int ffs_func_revmap_ep(struct ffs_function *func, u8 addr)
 {
-	num = func->eps_revmap[num & USB_ENDPOINT_NUMBER_MASK];
+	bool in = addr & USB_DIR_IN;
+	u8 num = func->eps_revmap[in][addr & USB_ENDPOINT_NUMBER_MASK];
+
 	return num ? num : -EDOM;
 }
 
