@@ -9,7 +9,7 @@
 
 / {
 	model = "OnePlus 7 Pro";
-	compatible = "oneplus,guacamole", "qcom,sm8150";
+	compatible = "oneplus,guacamole", "oneplus,sm8150", "qcom,sm8150";
 
 	qcom,msm-id = <339 0x20000>, <339 0x10000>;
 	qcom,board-id = <0 0>;
