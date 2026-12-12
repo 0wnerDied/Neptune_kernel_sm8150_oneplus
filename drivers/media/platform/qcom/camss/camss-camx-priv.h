@@ -550,6 +550,18 @@ static inline struct camx_sensor_pdaf camss_camx_sensor_pdaf(struct camss_camx *
 }
 #endif
 
+/* The two-lane modules retain the unused upper nibbles of the board map. */
+static inline bool camx_lane_assignment_matches(const struct csiphy_lanes_cfg *lanes, u32 value)
+{
+	u32 expected = 0;
+
+	for (unsigned int i = 0; i < lanes->num_data; i++)
+		expected |= (u32)lanes->data[i].pos << (4 * i);
+
+	return value == expected || (lanes->bus_type == V4L2_MBUS_CSI2_DPHY &&
+				     lanes->num_data == 2 && expected == 0x10 && value == 0x3210);
+}
+
 struct camx_probe_info {
 	u32 chip_reg;
 	u32 chip_id;

@@ -115,7 +115,7 @@ static int camx_csiphy_validate_lanes(struct csiphy_device *phy,
 				     const struct cam_csiphy_info *info)
 {
 	const struct csiphy_lanes_cfg *lanes;
-	u16 mask, assign = 0;
+	u16 mask;
 	bool cphy;
 	int i;
 
@@ -131,11 +131,10 @@ static int camx_csiphy_validate_lanes(struct csiphy_device *phy,
 	for (i = 0; i < lanes->num_data; i++) {
 		u8 lane = lanes->data[i].pos;
 
-		assign |= lane << (i * 4);
 		mask |= BIT(cphy || !lane ? lane : lane + 1);
 	}
 
-	if (info->lane_assign != assign)
+	if (!camx_lane_assignment_matches(lanes, info->lane_assign))
 		return -EINVAL;
 	/* The HAL includes an extra clock bit above the C-PHY trios. */
 	if (info->lane_mask == mask || (cphy && info->lane_mask == (mask | BIT(lanes->num_data))))

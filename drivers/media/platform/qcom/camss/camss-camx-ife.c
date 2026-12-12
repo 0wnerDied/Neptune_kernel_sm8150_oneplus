@@ -849,8 +849,6 @@ static int camx_ife_check_source(struct csiphy_device *phy, struct v4l2_subdev *
 	bool cphy = port->lane_type == CAM_ISP_LANE_TYPE_CPHY;
 	const struct csiphy_lanes_cfg *lanes;
 	struct media_pad *remote;
-	u32 lane_cfg = 0;
-	unsigned int i;
 
 	remote = media_pad_remote_pad_first(&phy->pads[MSM_CSIPHY_PAD_SINK]);
 	if (!remote || remote->entity != &sensor->entity || !phy->cfg.csi2)
@@ -860,9 +858,8 @@ static int camx_ife_check_source(struct csiphy_device *phy, struct v4l2_subdev *
 	    lanes->num_data < 1 || lanes->num_data > (cphy ? 3 : 4) ||
 	    lanes->num_data != port->lane_num)
 		return -EINVAL;
-	for (i = 0; i < lanes->num_data; i++)
-		lane_cfg |= (u32)lanes->data[i].pos << (4 * i);
-	if (lane_cfg != port->lane_cfg || port->test_pattern >= ARRAY_SIZE(codes))
+	if (!camx_lane_assignment_matches(lanes, port->lane_cfg) ||
+	    port->test_pattern >= ARRAY_SIZE(codes))
 		return -EINVAL;
 
 	*frame = (struct v4l2_mbus_framefmt) {
