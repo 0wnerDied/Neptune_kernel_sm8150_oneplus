@@ -23,6 +23,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sizes.h>
+#include <linux/slab.h>
 #include <linux/unaligned.h>
 
 #include <media/i2c/imx586.h>
@@ -328,6 +329,45 @@ static int imx586_get_firmware(struct imx586 *sensor, const struct firmware **fw
 	return imx586_validate_firmware(*fw);
 }
 
+static int imx586_write_init(struct imx586 *sensor, const struct firmware *fw,
+			     bool include_mode, const u8 *digest)
+{
+	struct firmware table = {
+		.size = include_mode ? fw->size : IMX586_INIT_BYTES,
+		.data = fw->data,
+	};
+	u8 *settings __free(kfree) = NULL;
+
+	/* The standalone module omits the Pro mirror and flip command. */
+	if (sensor->standalone) {
+		const size_t stride = CAMX_SENSOR_FW_BYTE_WRITE_SIZE;
+		size_t offset;
+
+		for (offset = 0; offset < IMX586_INIT_BYTES; offset += stride)
+			if (get_unaligned_be16(fw->data + offset) == 0x0101)
+				break;
+		if (offset == IMX586_INIT_BYTES || fw->data[offset + 2] != 3)
+			return -EBADMSG;
+
+		table.size -= stride;
+		settings = kmalloc(table.size, GFP_KERNEL);
+		if (!settings)
+			return -ENOMEM;
+		memcpy(settings, fw->data, offset);
+		memcpy(settings + offset, fw->data + offset + stride, table.size - offset);
+		table.data = settings;
+	}
+
+#if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
+	if (digest)
+		return camx_sensor_configure_bytes(sensor->regmap, &table, table.size,
+						   CAMX_SENSOR_CONFIG_INIT, digest,
+						   &sensor->camx_state);
+#endif
+
+	return camx_sensor_write_byte_settings(sensor->regmap, table.data, table.size);
+}
+
 static const struct camx_sensor_mode *imx586_active_mode(struct imx586 *sensor)
 {
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
@@ -553,12 +593,11 @@ int imx586_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 		ret = imx586_get_firmware(sensor, &fw);
 		if (ret)
 			return ret;
-		return camx_sensor_configure_bytes(sensor->regmap, fw, IMX586_INIT_BYTES,
-						  config, digest, &sensor->camx_state);
+		return imx586_write_init(sensor, fw, false, digest);
 	}
 
 	mode = camx_sensor_match_mode(imx586_modes, ARRAY_SIZE(imx586_modes), digest);
-	if (!mode)
+	if (!mode || (sensor->standalone && mode == &imx586_modes[IMX586_MODE_QHDR]))
 		return -EOPNOTSUPP;
 
 	if (mode->size) {
@@ -1025,6 +1064,10 @@ static int imx586_enable_streams(struct v4l2_subdev *sd,
 		return -EBUSY;
 #endif
 
+	/* The standalone QHDR sequence carries a module-specific table. */
+	if (sensor->standalone && mode == &imx586_modes[IMX586_MODE_QHDR])
+		return -EOPNOTSUPP;
+
 	ret = imx586_get_firmware(sensor, &fw);
 	if (ret)
 		return ret;
@@ -1039,8 +1082,7 @@ static int imx586_enable_streams(struct v4l2_subdev *sd,
 	if (ret)
 		return ret;
 
-	ret = camx_sensor_write_byte_settings(sensor->regmap, fw->data,
-					     mode_fw ? IMX586_INIT_BYTES : fw->size);
+	ret = imx586_write_init(sensor, fw, !mode_fw, NULL);
 	if (!ret && mode_fw)
 		ret = camx_sensor_write_byte_settings(sensor->regmap, mode_fw->data + mode->offset,
 						     mode->size);
