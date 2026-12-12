@@ -153,15 +153,12 @@ static uint8_t *htt_t2h_mac_addr_deswizzle(uint8_t *tgt_mac_addr,
 #ifdef IPA_OFFLOAD
 static void htt_ipa_op_response(struct htt_pdev_t *pdev, uint32_t *msg_word)
 {
-	uint8_t op_code;
 	uint16_t len;
 	uint8_t *op_msg_buffer;
 	uint8_t *msg_start_ptr;
 
 	htc_pm_runtime_put(pdev->htc_pdev);
 	msg_start_ptr = (uint8_t *) msg_word;
-	op_code =
-		HTT_WDI_IPA_OP_RESPONSE_OP_CODE_GET(*msg_word);
 	msg_word++;
 	len = HTT_WDI_IPA_OP_RESPONSE_RSP_LEN_GET(*msg_word);
 

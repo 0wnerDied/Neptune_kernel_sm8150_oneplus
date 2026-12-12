@@ -33,28 +33,18 @@
 
 void hdd_ipa_set_tx_flow_info(void)
 {
+#ifdef QCA_LL_LEGACY_TX_FLOW_CONTROL
 	struct hdd_adapter *adapter, *next_adapter = NULL;
 	struct hdd_station_ctx *sta_ctx;
 	struct hdd_ap_ctx *hdd_ap_ctx;
 	struct hdd_hostapd_state *hostapd_state;
-	struct qdf_mac_addr staBssid = QDF_MAC_ADDR_ZERO_INIT;
-	struct qdf_mac_addr p2pBssid = QDF_MAC_ADDR_ZERO_INIT;
-	struct qdf_mac_addr apBssid = QDF_MAC_ADDR_ZERO_INIT;
-	uint8_t staChannel = 0, p2pChannel = 0, apChannel = 0;
-	const char *p2pMode = "DEV";
 	struct hdd_context *hdd_ctx;
 	struct cds_context *cds_ctx;
-#ifdef QCA_LL_LEGACY_TX_FLOW_CONTROL
-	uint8_t targetChannel = 0;
-	uint8_t preAdapterChannel = 0;
-	uint8_t channel24;
-	uint8_t channel5;
+	u8 prev_channel = 0;
 	struct hdd_adapter *preAdapterContext = NULL;
 	struct hdd_adapter *adapter2_4 = NULL;
 	struct hdd_adapter *adapter5 = NULL;
 	void *soc = cds_get_context(QDF_MODULE_ID_SOC);
-#endif /* QCA_LL_LEGACY_TX_FLOW_CONTROL */
-	struct wlan_objmgr_psoc *psoc;
 	wlan_net_dev_ref_dbgid dbgid = NET_DEV_HOLD_IPA_SET_TX_FLOW_INFO;
 
 	hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
@@ -69,84 +59,38 @@ void hdd_ipa_set_tx_flow_info(void)
 		return;
 	}
 
-	psoc = hdd_ctx->psoc;
-
 	hdd_for_each_adapter_dev_held_safe(hdd_ctx, adapter, next_adapter,
 					   dbgid) {
+		u32 freq = 0;
+		u8 channel;
+
 		switch (adapter->device_mode) {
 		case QDF_STA_MODE:
-			sta_ctx = WLAN_HDD_GET_STATION_CTX_PTR(adapter);
-			if (eConnectionState_Associated ==
-			    sta_ctx->conn_info.conn_state) {
-				staChannel = wlan_reg_freq_to_chan(
-						hdd_ctx->pdev,
-						sta_ctx->conn_info.chan_freq);
-				qdf_copy_macaddr(&staBssid,
-						 &sta_ctx->conn_info.bssid);
-#ifdef QCA_LL_LEGACY_TX_FLOW_CONTROL
-				targetChannel = staChannel;
-#endif /* QCA_LL_LEGACY_TX_FLOW_CONTROL */
-			}
-			break;
 		case QDF_P2P_CLIENT_MODE:
 			sta_ctx = WLAN_HDD_GET_STATION_CTX_PTR(adapter);
 			if (eConnectionState_Associated ==
-			    sta_ctx->conn_info.conn_state) {
-				p2pChannel = wlan_reg_freq_to_chan(
-					hdd_ctx->pdev,
-					sta_ctx->conn_info.chan_freq);
-				qdf_copy_macaddr(&p2pBssid,
-						&sta_ctx->conn_info.bssid);
-				p2pMode = "CLI";
-#ifdef QCA_LL_LEGACY_TX_FLOW_CONTROL
-				targetChannel = p2pChannel;
-#endif /* QCA_LL_LEGACY_TX_FLOW_CONTROL */
-			}
+			    sta_ctx->conn_info.conn_state)
+				freq = sta_ctx->conn_info.chan_freq;
 			break;
 		case QDF_P2P_GO_MODE:
-			hdd_ap_ctx = WLAN_HDD_GET_AP_CTX_PTR(adapter);
-			hostapd_state = WLAN_HDD_GET_HOSTAP_STATE_PTR(adapter);
-			if (hostapd_state->bss_state == BSS_START
-			    && hostapd_state->qdf_status ==
-			    QDF_STATUS_SUCCESS) {
-				p2pChannel = wlan_reg_freq_to_chan(
-					hdd_ctx->pdev,
-					hdd_ap_ctx->operating_chan_freq);
-				qdf_copy_macaddr(&p2pBssid,
-						 &adapter->mac_addr);
-#ifdef QCA_LL_LEGACY_TX_FLOW_CONTROL
-				targetChannel = p2pChannel;
-#endif /* QCA_LL_LEGACY_TX_FLOW_CONTROL */
-			}
-			p2pMode = "GO";
-			break;
 		case QDF_SAP_MODE:
 			hdd_ap_ctx = WLAN_HDD_GET_AP_CTX_PTR(adapter);
 			hostapd_state = WLAN_HDD_GET_HOSTAP_STATE_PTR(adapter);
-			if (hostapd_state->bss_state == BSS_START
-			    && hostapd_state->qdf_status ==
-			    QDF_STATUS_SUCCESS) {
-				apChannel = wlan_reg_freq_to_chan(
-					hdd_ctx->pdev,
-					hdd_ap_ctx->operating_chan_freq);
-				qdf_copy_macaddr(&apBssid,
-						&adapter->mac_addr);
-#ifdef QCA_LL_LEGACY_TX_FLOW_CONTROL
-				targetChannel = apChannel;
-#endif /* QCA_LL_LEGACY_TX_FLOW_CONTROL */
-			}
+			if (hostapd_state->bss_state == BSS_START &&
+			    hostapd_state->qdf_status == QDF_STATUS_SUCCESS)
+				freq = hdd_ap_ctx->operating_chan_freq;
 			break;
-		case QDF_IBSS_MODE:
 		default:
 			break;
 		}
-#ifdef QCA_LL_LEGACY_TX_FLOW_CONTROL
-		if (targetChannel) {
+
+		channel = freq ? wlan_reg_freq_to_chan(hdd_ctx->pdev, freq) : 0;
+		if (channel) {
 			/*
 			 * This is first adapter detected as active
 			 * set as default for none concurrency case
 			 */
-			if (!preAdapterChannel) {
+			if (!prev_channel) {
 				/* If IPA UC data path is enabled,
 				 * target should reserve extra tx descriptors
 				 * for IPA data path.
@@ -172,12 +116,12 @@ void hdd_ipa_set_tx_flow_info(void)
 						tx_flow_max_queue_depth);
 				hdd_info("MODE %d,CH %d,LWM %d,HWM %d,TXQDEP %d",
 				    adapter->device_mode,
-				    targetChannel,
+				    channel,
 				    adapter->tx_flow_low_watermark,
 				    adapter->tx_flow_low_watermark +
 				    adapter->tx_flow_hi_watermark_offset,
 				    hdd_ctx->config->tx_flow_max_queue_depth);
-				preAdapterChannel = targetChannel;
+				prev_channel = channel;
 				preAdapterContext = adapter;
 			} else {
 				/*
@@ -187,7 +131,7 @@ void hdd_ipa_set_tx_flow_info(void)
 				 * blocked OS Q by flow control,
 				 * blocked adapter will lost chance to recover
 				 */
-				if (preAdapterChannel == targetChannel) {
+				if (prev_channel == channel) {
 					/* Current adapter */
 					adapter->tx_flow_low_watermark = 0;
 					adapter->
@@ -200,7 +144,7 @@ void hdd_ipa_set_tx_flow_info(void)
 					       qdf_opmode_str(
 							adapter->device_mode),
 					       adapter->device_mode,
-					       targetChannel,
+					       channel,
 					       adapter->tx_flow_low_watermark,
 					       adapter->tx_flow_low_watermark +
 					       adapter->
@@ -228,7 +172,7 @@ void hdd_ipa_set_tx_flow_info(void)
 					       qdf_opmode_str(
 						preAdapterContext->device_mode),
 					       preAdapterContext->device_mode,
-					       targetChannel,
+					       channel,
 					       preAdapterContext->
 					       tx_flow_low_watermark,
 					       preAdapterContext->
@@ -244,16 +188,12 @@ void hdd_ipa_set_tx_flow_info(void)
 				 */
 				else {
 					/* current channel is 2.4 */
-					if (targetChannel <=
+					if (channel <=
 				     WLAN_HDD_TX_FLOW_CONTROL_MAX_24BAND_CH) {
-						channel24 = targetChannel;
-						channel5 = preAdapterChannel;
 						adapter2_4 = adapter;
 						adapter5 = preAdapterContext;
 					} else {
 						/* Current channel is 5 */
-						channel24 = preAdapterChannel;
-						channel5 = targetChannel;
 						adapter2_4 = preAdapterContext;
 						adapter5 = adapter;
 					}
@@ -279,7 +219,8 @@ void hdd_ipa_set_tx_flow_info(void)
 					    qdf_opmode_str(
 						    adapter5->device_mode),
 					    adapter5->device_mode,
-					    channel5,
+					    adapter5 == adapter ? channel :
+					    prev_channel,
 					    adapter5->tx_flow_low_watermark,
 					    adapter5->
 					    tx_flow_low_watermark +
@@ -309,7 +250,8 @@ void hdd_ipa_set_tx_flow_info(void)
 						qdf_opmode_str(
 						    adapter2_4->device_mode),
 						adapter2_4->device_mode,
-						channel24,
+						adapter2_4 == adapter ? channel :
+						prev_channel,
 						adapter2_4->
 						tx_flow_low_watermark,
 						adapter2_4->
@@ -322,10 +264,9 @@ void hdd_ipa_set_tx_flow_info(void)
 				}
 			}
 		}
-		targetChannel = 0;
-#endif /* QCA_LL_LEGACY_TX_FLOW_CONTROL */
 		hdd_adapter_dev_put_debug(adapter, dbgid);
 	}
+#endif /* QCA_LL_LEGACY_TX_FLOW_CONTROL */
 }
 
 #if defined(QCA_CONFIG_SMP) && defined(PF_WAKE_UP_IDLE)
