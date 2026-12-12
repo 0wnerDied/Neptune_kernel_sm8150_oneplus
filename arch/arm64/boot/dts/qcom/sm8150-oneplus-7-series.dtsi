@@ -1471,7 +1471,7 @@
 		irq-gpios = <&tlmm 47 GPIO_ACTIVE_HIGH>;
 		enable-gpios = <&tlmm 41 GPIO_ACTIVE_HIGH>;
 		firmware-gpios = <&tlmm 48 GPIO_ACTIVE_HIGH>;
-		ese-enable-gpios = <&tlmm 49 GPIO_ACTIVE_HIGH>;
+		ese-enable-gpios = <&tlmm 42 GPIO_ACTIVE_HIGH>;
 		clock-request-gpios = <&tlmm 113 GPIO_ACTIVE_HIGH>;
 
 		pinctrl-0 = <&nfc_irq_state>, <&nfc_default_state>;
@@ -2275,7 +2275,7 @@
 	};
 
 	nfc_default_state: nfc-default-state {
-		pins = "gpio41", "gpio48", "gpio49", "gpio113";
+		pins = "gpio41", "gpio42", "gpio48", "gpio113";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;
@@ -2289,7 +2289,7 @@
 	};
 
 	nfc_sleep_state: nfc-sleep-state {
-		pins = "gpio41", "gpio48", "gpio49", "gpio113";
+		pins = "gpio41", "gpio42", "gpio48", "gpio113";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
