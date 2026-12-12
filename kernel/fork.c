@@ -949,6 +949,8 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 #endif
 
 	RCU_INIT_POINTER(tsk->exec_state, NULL);
+	/* Failed forks must never release the parent's counters. */
+	cpufreq_task_times_init(tsk);
 
 	setup_thread_stack(tsk, orig);
 	clear_user_return_notifier(tsk);
@@ -2168,8 +2170,6 @@ __latent_entropy struct task_struct *copy_process(
 	}
 	if (args->io_thread)
 		p->flags |= PF_IO_WORKER;
-
-	cpufreq_task_times_init(p);
 
 	if (args->name)
 		strscpy_pad(p->comm, args->name, sizeof(p->comm));
