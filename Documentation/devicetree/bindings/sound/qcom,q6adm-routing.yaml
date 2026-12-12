@@ -23,7 +23,10 @@ properties:
       - qcom,q6adm-routing
 
   "#sound-dai-cells":
-    const: 0
+    description:
+      Use zero for the routing component alone. One cell selects a
+      hostless DAI on systems that expose the DSP routing endpoints.
+    enum: [0, 1]
 
 required:
   - compatible
