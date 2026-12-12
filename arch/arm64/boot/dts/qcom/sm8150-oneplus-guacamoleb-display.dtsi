@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
+&framebuffer0 {
+	reg = <0 0x9c000000 0 (1080 * 2340 * 4)>;
+	width = <1080>;
+	height = <2340>;
+	stride = <(1080 * 4)>;
+};
+
 &guacamole_panel {
 	compatible = "samsung,s6e3fc2x01-oneplus-7";
 
