@@ -1,57 +1,73 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/fs.h>
 #include <linux/init.h>
+#include <linux/initrd.h>
+#include <linux/moduleparam.h>
+#include <linux/oneplus/boot_mode.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
+#include <linux/slab.h>
 #include <linux/string.h>
-#include <asm/setup.h>
 #include "internal.h"
 
-#if defined(CONFIG_INITRAMFS_IGNORE_SKIP_FLAG) || \
-    defined(CONFIG_PROC_CMDLINE_APPEND_ANDROID_FORCE_NORMAL_BOOT)
-#define INITRAMFS_STR_FIND "skip_initramf"
-#endif
+static const char *proc_command_line __ro_after_init;
 
-#ifdef CONFIG_INITRAMFS_IGNORE_SKIP_FLAG
-#define INITRAMFS_STR_REPLACE "want_initramf"
-#define INITRAMFS_STR_LEN (sizeof(INITRAMFS_STR_FIND) - 1)
-#endif
-
-#ifdef CONFIG_PROC_CMDLINE_APPEND_ANDROID_FORCE_NORMAL_BOOT
-#define ANDROID_FORCE_NORMAL_BOOT_STR "androidboot.force_normal_boot=1"
-#endif
-
-static char proc_command_line[COMMAND_LINE_SIZE] __ro_after_init;
-
-static void __init proc_command_line_init(void)
+static const char *__init android_command_line(void)
 {
-#ifdef CONFIG_INITRAMFS_IGNORE_SKIP_FLAG
-	char *offset_addr;
-#endif
-#ifdef CONFIG_PROC_CMDLINE_APPEND_ANDROID_FORCE_NORMAL_BOOT
-	char *proc_command_line_tail;
-#endif
+	static const char normal[] __initconst = " androidboot.force_normal_boot=1";
+	bool force = IS_ENABLED(CONFIG_PROC_CMDLINE_APPEND_ANDROID_FORCE_NORMAL_BOOT);
+	char *line __free(kfree) = NULL;
+	char *arg, *name, *value;
+	bool found = false;
 
 #ifdef CONFIG_INITRAMFS_IGNORE_SKIP_FLAG
-	offset_addr = strstr(proc_command_line, INITRAMFS_STR_FIND);
-	if (offset_addr)
-		memcpy(offset_addr, INITRAMFS_STR_REPLACE, INITRAMFS_STR_LEN);
+	if (initramfs_uses_android_root())
+		return saved_command_line;
 #endif
+	if (IS_BUILTIN(CONFIG_ONEPLUS_BOOT_MODE) &&
+	    get_boot_mode() == MSM_BOOT_MODE__RECOVERY)
+		force = false;
 
-#ifdef CONFIG_PROC_CMDLINE_APPEND_ANDROID_FORCE_NORMAL_BOOT
-	if (strstr(saved_command_line, INITRAMFS_STR_FIND)) {
-		size_t cur_len = strlen(proc_command_line);
+	line = kmalloc(saved_command_line_len + sizeof(normal), GFP_KERNEL);
+	if (!line)
+		return saved_command_line;
+	memcpy(line, saved_command_line, saved_command_line_len + 1);
 
-		if (cur_len + 1 + sizeof(ANDROID_FORCE_NORMAL_BOOT_STR) <=
-		    sizeof(proc_command_line)) {
-			proc_command_line_tail = proc_command_line + cur_len;
-			memcpy(proc_command_line_tail, " ", 1);
-			memcpy(proc_command_line_tail + 1,
-			       ANDROID_FORCE_NORMAL_BOOT_STR,
-			       sizeof(ANDROID_FORCE_NORMAL_BOOT_STR));
+	arg = skip_spaces(line);
+	while (*arg) {
+		char *next = next_arg(arg, &name, &value);
+		bool stop = !value && !strcmp(name, "--");
+		/* Keep the literal independent of boot image flag patches. */
+		bool skip = !value && parameqn(name, "skip_", 5) &&
+			    !strcmp(name + 5, "initramfs");
+
+		if (parameq(name, "androidboot.force_normal_boot") ||
+		    (value && !strcmp(value, "recovery") &&
+		     (parameq(name, "androidboot.mode") || parameq(name, "oplusboot.mode"))))
+			force = false;
+
+		/* next_arg() terminates names, values and quoted arguments. */
+		memcpy(arg, saved_command_line + (arg - line), next - arg);
+		if (stop)
+			break;
+		if (skip) {
+			found = true;
+			if (IS_ENABLED(CONFIG_INITRAMFS_IGNORE_SKIP_FLAG))
+				memcpy(name, "want", 4);
 		}
+		arg = next;
 	}
-#endif
+
+	if (!found)
+		return saved_command_line;
+	if (force) {
+		/* Keep the new kernel parameter before the init argument separator. */
+		if (*arg)
+			arg--;
+		memmove(arg + sizeof(normal) - 1, arg, strlen(arg) + 1);
+		memcpy(arg, normal, sizeof(normal) - 1);
+	}
+	return no_free_ptr(line);
 }
 
 static int cmdline_proc_show(struct seq_file *m, void *v)
@@ -65,11 +81,17 @@ static int __init proc_cmdline_init(void)
 {
 	struct proc_dir_entry *pde;
 
-	strscpy(proc_command_line, saved_command_line,
-		sizeof(proc_command_line));
-	proc_command_line_init();
+	proc_command_line = saved_command_line;
+	if (IS_ENABLED(CONFIG_INITRAMFS_IGNORE_SKIP_FLAG) ||
+	    IS_ENABLED(CONFIG_PROC_CMDLINE_APPEND_ANDROID_FORCE_NORMAL_BOOT))
+		proc_command_line = android_command_line();
 
 	pde = proc_create_single("cmdline", 0, NULL, cmdline_proc_show);
+	if (!pde) {
+		if (proc_command_line != saved_command_line)
+			kfree(proc_command_line);
+		return -ENOMEM;
+	}
 	pde_make_permanent(pde);
 	pde->size = strlen(proc_command_line) + 1;
 	return 0;
