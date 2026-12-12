@@ -1435,6 +1435,7 @@
 		power-source = <0>;
 		bias-disable;
 		input-enable;
+		output-disable;
 	};
 
 	popup_boost: popup-boost-state {
