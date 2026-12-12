@@ -156,6 +156,19 @@ static int build_dcvs_table(struct adreno_device *adreno_dev)
 /* BIT(3) is used to vote for GPU performance mode through GMU */
 #define ACV_GPU_PERFMODE_VOTE	BIT(3)
 
+/* SM8150 orders commands by clock domain and ends the CNOC path at SNOC_CNOC. */
+static struct bcm a640_ddr_bcms[] = {
+	{ .name = "MC0", .buswidth = 4 },
+	{ .name = "SH0", .buswidth = 16 },
+	{ .name = "ACV", .fixed = true },
+};
+
+static struct bcm a640_cnoc_bcms[] = {
+	{ .name = "SH2", .buswidth = 8 },
+	{ .name = "SN15", .buswidth = 8 },
+	{ .name = "SN3", .buswidth = 8 },
+};
+
 /* Use hardcoded CNOC table when not defined in device tree */
 static const u32 default_cnoc_table[] = {
 	0,    /* Off */
@@ -167,14 +180,18 @@ static int build_bw_table(struct adreno_device *adreno_dev)
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-	struct rpmh_bw_votes *ddr, *cnoc = NULL;
+	struct rpmh_bw_votes *ddr, *cnoc;
 	u32 *cnoc_table;
 	u32 count = 0;
 	int ret;
 
-	ddr = adreno_rpmh_build_bw_votes(adreno_ddr_bcms, ARRAY_SIZE(adreno_ddr_bcms),
-		pwr->ddr_table, pwr->ddr_table_count, ACV_GPU_PERFMODE_VOTE, 0,
-		adreno_dev->gmu_ab);
+	ret = CMD_MSG_HDR(gmu->hfi.bw_table, H2F_MSG_BW_VOTE_TBL);
+	if (ret)
+		return ret;
+
+	ddr = adreno_rpmh_build_bw_votes(a640_ddr_bcms, ARRAY_SIZE(a640_ddr_bcms),
+					 pwr->ddr_table, pwr->ddr_table_count,
+					 ACV_GPU_PERFMODE_VOTE, 0, adreno_dev->gmu_ab);
 	if (IS_ERR(ddr))
 		return PTR_ERR(ddr);
 
@@ -187,9 +204,8 @@ static int build_bw_table(struct adreno_device *adreno_dev)
 		count = ARRAY_SIZE(default_cnoc_table);
 	}
 
-	cnoc = adreno_rpmh_build_bw_votes(adreno_cnoc_bcms,
-		ARRAY_SIZE(adreno_cnoc_bcms), cnoc_table, count, 0, 0,
-		adreno_dev->gmu_ab);
+	cnoc = adreno_rpmh_build_bw_votes(a640_cnoc_bcms, ARRAY_SIZE(a640_cnoc_bcms),
+					  cnoc_table, count, 0, 0, adreno_dev->gmu_ab);
 
 	if (cnoc_table != default_cnoc_table)
 		kfree(cnoc_table);
@@ -199,9 +215,9 @@ static int build_bw_table(struct adreno_device *adreno_dev)
 		return PTR_ERR(cnoc);
 	}
 
-	ret = CMD_MSG_HDR(gmu->hfi.bw_table, H2F_MSG_BW_VOTE_TBL);
-	if (ret)
-		return ret;
+	/* The A640 GMU waits on the first command of each path. */
+	ddr->wait_bitmask = BIT(0);
+	cnoc->wait_bitmask = BIT(0);
 
 	adreno_rpmh_build_bw_table_cmd(&gmu->hfi.bw_table, ddr, cnoc);
 
