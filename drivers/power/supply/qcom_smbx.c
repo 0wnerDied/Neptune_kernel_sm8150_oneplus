@@ -118,6 +118,10 @@
 #define JEITA_EN_HOT_SL_CCC_BIT				BIT(1)
 #define JEITA_EN_COLD_SL_CCC_BIT			BIT(0)
 
+#define SMB5_BATIF_INT_RT_STS				0x210
+#define SMB5_BAT_TERMINAL_MISSING_BIT			BIT(5)
+#define SMB5_BAT_THERM_OR_ID_MISSING_BIT		BIT(4)
+
 #define INT_RT_STS					0x310
 #define TYPE_C_CHANGE_RT_STS_BIT			BIT(7)
 #define USBIN_ICL_CHANGE_RT_STS_BIT			BIT(6)
@@ -3217,10 +3221,31 @@ static int smb5_get_battery_status(struct smb_chip *chip, int *val)
 	return 0;
 }
 
+static int smb5_battery_present(struct smb_chip *chip)
+{
+	unsigned int status;
+	int ret;
+
+	ret = regmap_read(chip->regmap, chip->base + SMB5_BATIF_INT_RT_STS, &status);
+	if (ret)
+		return ret;
+	return !(status & (SMB5_BAT_TERMINAL_MISSING_BIT | SMB5_BAT_THERM_OR_ID_MISSING_BIT));
+}
+
 static int smb5_get_battery_health(struct smb_chip *chip, int *val)
 {
 	unsigned int status;
 	int ret;
+
+	if (chip->is_guacamole) {
+		ret = smb5_battery_present(chip);
+		if (ret < 0)
+			return ret;
+		if (!ret) {
+			*val = POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
+			return 0;
+		}
+	}
 
 	ret = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2,
 			  &status);
@@ -3257,6 +3282,18 @@ static int smb5_get_battery_property(struct power_supply *psy,
 	struct smb_chip *chip = power_supply_get_drvdata(psy);
 
 	switch (prop) {
+	case POWER_SUPPLY_PROP_PRESENT:
+		if (chip->is_guacamole) {
+			int ret = smb5_battery_present(chip);
+
+			if (ret < 0)
+				return ret;
+			if (!ret) {
+				val->intval = 0;
+				return 0;
+			}
+		}
+		return power_supply_get_property(chip->fuel_gauge, prop, val);
 	case POWER_SUPPLY_PROP_STATUS:
 		return smb5_get_battery_status(chip, &val->intval);
 	case POWER_SUPPLY_PROP_HEALTH:
@@ -3552,7 +3589,7 @@ static int smb5_check_charge_sample(struct smb_chip *chip,
 	const struct power_supply_battery_info *info = chip->batt_info;
 	int health, ret;
 
-	if (sample->voltage_uv <= 0 || sample->voltage_uv > info->overvoltage_limit_uv ||
+	if (sample->voltage_uv <= 0 || sample->voltage_uv >= info->overvoltage_limit_uv ||
 	    sample->temperature_decic < info->temp_alert_min * 10 ||
 	    sample->temperature_decic > info->temp_alert_max * 10)
 		return -ERANGE;
@@ -3560,8 +3597,8 @@ static int smb5_check_charge_sample(struct smb_chip *chip,
 	ret = smb5_get_battery_health(chip, &health);
 	if (ret)
 		return ret;
-	if (health == POWER_SUPPLY_HEALTH_COLD || health == POWER_SUPPLY_HEALTH_OVERHEAT ||
-	    health == POWER_SUPPLY_HEALTH_OVERVOLTAGE)
+	if (health != POWER_SUPPLY_HEALTH_GOOD && health != POWER_SUPPLY_HEALTH_COOL &&
+	    health != POWER_SUPPLY_HEALTH_WARM)
 		return -ERANGE;
 
 	return 0;
