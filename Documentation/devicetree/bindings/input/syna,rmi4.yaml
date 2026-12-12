@@ -24,8 +24,7 @@ properties:
           - syna,rmi4-spi
       - items:
           - enum:
-              - syna,rmi4-s3706   # OnePlus 7
-              - syna,rmi4-s3706b  # OnePlus 6/6T
+              - syna,rmi4-s3706b  # OnePlus 6/6T/7
           - const: syna,rmi4-i2c
 
   reg:
@@ -231,7 +230,7 @@ allOf:
         compatible:
           not:
             contains:
-              const: syna,rmi4-s3706
+              const: syna,rmi4-s3706b
     then:
       properties:
         oneplus,fingerprint: false

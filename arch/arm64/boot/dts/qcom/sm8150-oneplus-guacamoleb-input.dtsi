@@ -42,7 +42,7 @@
 
 &i2c17 {
 	touchscreen: touchscreen@20 {
-		compatible = "syna,rmi4-s3706", "syna,rmi4-i2c";
+		compatible = "syna,rmi4-s3706b", "syna,rmi4-i2c";
 		reg = <0x20>;
 		#address-cells = <1>;
 		#size-cells = <0>;
