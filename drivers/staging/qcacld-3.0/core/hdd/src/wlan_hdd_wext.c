@@ -2963,7 +2963,7 @@ enum host_target_comm_log {
  * copy of the userspace data (with an additional NUL character
  * appended for safety). On failure return %NULL.
  */
-void *mem_alloc_copy_from_user_helper(const __user void *wrqu_data, size_t len)
+static void *mem_alloc_copy_from_user_helper(const void __user *wrqu_data, size_t len)
 {
 	u8 *ptr = NULL;
 
@@ -8363,16 +8363,13 @@ static int __iw_add_tspec(struct net_device *dev, struct iw_request_info *info,
 	tspec.ts_info.psb = params[HDD_WLAN_WMM_PARAM_APSD];
 
 	/* validate the user priority */
-	if (params[HDD_WLAN_WMM_PARAM_USER_PRIORITY] >= SME_QOS_WMM_UP_MAX) {
+	if (params[HDD_WLAN_WMM_PARAM_USER_PRIORITY] < 0 ||
+	    params[HDD_WLAN_WMM_PARAM_USER_PRIORITY] >= SME_QOS_WMM_UP_MAX) {
 		/* out of range */
 		*wmm_status = HDD_WLAN_WMM_STATUS_SETUP_FAILED_BAD_PARAM;
 		return 0;
 	}
 	tspec.ts_info.up = params[HDD_WLAN_WMM_PARAM_USER_PRIORITY];
-	if (0 > tspec.ts_info.up || SME_QOS_WMM_UP_MAX < tspec.ts_info.up) {
-		hdd_err("***ts_info.up out of bounds***");
-		return 0;
-	}
 
 	hdd_debug("TS_INFO PSB %d UP %d !!!",
 		  tspec.ts_info.psb, tspec.ts_info.up);
@@ -9206,7 +9203,6 @@ static void found_pref_network_cb(struct wlan_objmgr_vdev *vdev,
 	snprintf(buf, MAX_PNO_NOTIFY_LEN,
 		 "QCOM: Found preferred network:");
 
-	wrqu.data.pointer = buf;
 	wrqu.data.length = strlen(buf);
 
 	/* send the event */

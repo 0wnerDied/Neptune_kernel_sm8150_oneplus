@@ -286,7 +286,6 @@ static void hdd_wmm_notify_app(struct hdd_wmm_qos_context *qos_context)
 		 (unsigned int)qos_context->handle,
 		 (unsigned int)qos_context->status);
 
-	wrqu.data.pointer = buf;
 	wrqu.data.length = strlen(buf);
 
 	/* get pointer to the adapter */

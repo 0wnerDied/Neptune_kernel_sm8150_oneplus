@@ -4442,7 +4442,6 @@ hdd_indicate_tsm_ie(struct hdd_adapter *adapter, uint8_t tid,
 		snprintf(buf, IW_CUSTOM_MAX, "TSMIE=%d:%d:%d", tid, state,
 			 measInterval);
 
-	wrqu.data.pointer = buf;
 	wrqu.data.length = nBytes;
 	/* send the event */
 	wireless_send_event(adapter->dev, IWEVCUSTOM, &wrqu, buf);
@@ -4491,7 +4490,6 @@ hdd_indicate_cckm_pre_auth(struct hdd_adapter *adapter,
 			  roam_info->timestamp[0], roam_info->timestamp[1]);
 	freeBytes -= nBytes;
 
-	wrqu.data.pointer = buf;
 	wrqu.data.length = (IW_CUSTOM_MAX - freeBytes);
 
 	/* send the event */
@@ -4526,7 +4524,6 @@ hdd_indicate_ese_adj_ap_rep_ind(struct hdd_adapter *adapter,
 		snprintf(buf, IW_CUSTOM_MAX, "CCXADJAPREP=%u",
 			 roam_info->tsmRoamDelay);
 
-	wrqu.data.pointer = buf;
 	wrqu.data.length = nBytes;
 
 	/* send the event */
@@ -4565,7 +4562,6 @@ hdd_indicate_ese_bcn_report_no_results(const struct hdd_adapter *adapter,
 		snprintf(pos, freeBytes, "CCXBCNREP=%d %d %d", measurementToken,
 			 flag, numBss);
 
-	wrqu.data.pointer = buf;
 	wrqu.data.length = nBytes;
 	/* send the event */
 	wireless_send_event(adapter->dev, IWEVCUSTOM, &wrqu, buf);
@@ -4776,7 +4772,6 @@ hdd_indicate_ese_bcn_report_ind(const struct hdd_adapter *adapter,
 				freeBytes -= len;
 			}
 
-			wrqu.data.pointer = buf;
 			wrqu.data.length = IW_CUSTOM_MAX - freeBytes;
 
 			/* send the event */
