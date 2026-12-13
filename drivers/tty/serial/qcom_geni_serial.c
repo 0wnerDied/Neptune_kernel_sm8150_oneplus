@@ -1095,8 +1095,8 @@ static void qcom_geni_serial_handle_rx_dma(struct uart_port *uport, bool drop)
 				DMA_RX_BUF_SIZE, DMA_FROM_DEVICE);
 
 	rx_in = readl(uport->membase + SE_DMA_RX_LEN_IN);
-	if (!rx_in)
-		dev_warn_ratelimited(uport->dev, "serial engine reports 0 RX bytes in!\n");
+	if (!rx_in || rx_in > DMA_RX_BUF_SIZE)
+		dev_warn_ratelimited(uport->dev, "invalid RX DMA length %u\n", rx_in);
 	else if (!drop) {
 		trace_geni_serial_rx_data(uport->dev, port->rx_buf, rx_in);
 		handle_rx_uart(uport, rx_in);
@@ -1340,34 +1340,14 @@ out_unlock:
 	return IRQ_HANDLED;
 }
 
-static int setup_fifos(struct qcom_geni_serial_port *port)
+static void setup_fifos(struct qcom_geni_serial_port *port)
 {
-	struct uart_port *uport;
-	u32 old_rx_fifo_depth = port->rx_fifo_depth;
-
-	uport = &port->uport;
+	/* The UART RX DMA mapping has a fixed size independent of FIFO depth. */
 	port->tx_fifo_depth = geni_se_get_tx_fifo_depth(&port->se);
 	port->tx_fifo_width = geni_se_get_tx_fifo_width(&port->se);
 	port->rx_fifo_depth = geni_se_get_rx_fifo_depth(&port->se);
-	uport->fifosize =
-		(port->tx_fifo_depth * port->tx_fifo_width) / BITS_PER_BYTE;
-
-	if (port->rx_buf && (old_rx_fifo_depth != port->rx_fifo_depth) && port->rx_fifo_depth) {
-		/*
-		 * Use krealloc rather than krealloc_array because rx_buf is
-		 * accessed as 1 byte entries as well as 4 byte entries so it's
-		 * not necessarily an array.
-		 */
-		port->rx_buf = devm_krealloc(uport->dev, port->rx_buf,
-					     port->rx_fifo_depth * sizeof(u32),
-					     GFP_KERNEL);
-		if (!port->rx_buf)
-			return -ENOMEM;
-	}
-
-	return 0;
+	port->uport.fifosize = port->tx_fifo_depth * port->tx_fifo_width / BITS_PER_BYTE;
 }
-
 
 static bool qcom_geni_serial_has_clock_ioctls(struct qcom_geni_serial_port *port)
 {
@@ -1569,9 +1549,7 @@ static int qcom_geni_serial_port_setup(struct uart_port *uport)
 
 	qcom_geni_serial_stop_rx(uport);
 
-	ret = setup_fifos(port);
-	if (ret)
-		return ret;
+	setup_fifos(port);
 
 	writel(rxstale, uport->membase + SE_UART_RX_STALE_CNT);
 
