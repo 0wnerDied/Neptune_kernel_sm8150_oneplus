@@ -9,6 +9,7 @@
 #include <linux/interconnect.h>
 #include <linux/of_device.h>
 #include <linux/once_lite.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -513,6 +514,11 @@ static int qcom_smmu_cfg_probe(struct arm_smmu_device *smmu)
 	u32 reg;
 	u32 smr;
 	int i;
+
+	/* OnePlus firmware uses three levels for 4K apps SMMU page tables. */
+	if (IS_ENABLED(CONFIG_ARM64_4K_PAGES) && oneplus_sm8150_machine() &&
+	    of_device_is_compatible(smmu->dev->of_node, "qcom,sm8150-smmu-500"))
+		smmu->va_size = min(smmu->va_size, 39UL);
 
 	/*
 	 * MSM8998 LPASS SMMU reports 13 context banks, but accessing
