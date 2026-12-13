@@ -717,21 +717,15 @@ static int gpi_send_cmd(struct gpii *gpii, struct gchan *gchan,
 static inline void gpi_write_ch_db(struct gchan *gchan,
 				   struct gpi_ring *ring, void *wp)
 {
-	struct gpii *gpii = gchan->gpii;
-	phys_addr_t p_wp;
-
-	p_wp = to_physical(ring, wp);
-	gpi_write_reg(gpii, gchan->ch_cntxt_db_reg, p_wp);
+	/* Publish every TRE before the device sees the new producer index. */
+	writel(lower_32_bits(to_physical(ring, wp)), gchan->ch_cntxt_db_reg);
 }
 
 /* program event ring DB register */
 static inline void gpi_write_ev_db(struct gpii *gpii,
 				   struct gpi_ring *ring, void *wp)
 {
-	phys_addr_t p_wp;
-
-	p_wp = ring->phys_addr + (wp - ring->base);
-	gpi_write_reg(gpii, gpii->ev_cntxt_db_reg, p_wp);
+	writel(lower_32_bits(to_physical(ring, wp)), gpii->ev_cntxt_db_reg);
 }
 
 /* process transfer completion interrupt */
@@ -1081,7 +1075,7 @@ static void gpi_process_events(struct gpii *gpii)
 	struct gchan *gchan;
 	u32 chid, type;
 
-	cntxt_rp = gpi_read_reg(gpii, gpii->ev_ring_rp_lsb_reg);
+	cntxt_rp = readl(gpii->ev_ring_rp_lsb_reg);
 	rp = to_virtual(ev_ring, cntxt_rp);
 
 	do {
@@ -1124,7 +1118,7 @@ static void gpi_process_events(struct gpii *gpii)
 		/* clear pending IEOB events */
 		gpi_write_reg(gpii, gpii->ieob_clr_reg, BIT(0));
 
-		cntxt_rp = gpi_read_reg(gpii, gpii->ev_ring_rp_lsb_reg);
+		cntxt_rp = readl(gpii->ev_ring_rp_lsb_reg);
 		rp = to_virtual(ev_ring, cntxt_rp);
 
 	} while (rp != ev_ring->rp);
@@ -1159,7 +1153,7 @@ static void gpi_mark_stale_events(struct gchan *gchan)
 	u32 cntxt_rp, local_rp;
 	void *ev_rp;
 
-	cntxt_rp = gpi_read_reg(gpii, gpii->ev_ring_rp_lsb_reg);
+	cntxt_rp = readl(gpii->ev_ring_rp_lsb_reg);
 
 	ev_rp = ev_ring->rp;
 	local_rp = (u32)to_physical(ev_ring, ev_rp);
@@ -1172,7 +1166,7 @@ static void gpi_mark_stale_events(struct gchan *gchan)
 		ev_rp += ev_ring->el_size;
 		if (ev_rp >= (ev_ring->base + ev_ring->len))
 			ev_rp = ev_ring->base;
-		cntxt_rp = gpi_read_reg(gpii, gpii->ev_ring_rp_lsb_reg);
+		cntxt_rp = readl(gpii->ev_ring_rp_lsb_reg);
 		local_rp = (u32)to_physical(ev_ring, ev_rp);
 	}
 }
