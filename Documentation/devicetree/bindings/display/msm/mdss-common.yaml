@@ -35,11 +35,11 @@ properties:
 
   clocks:
     minItems: 2
-    maxItems: 4
+    maxItems: 7
 
   clock-names:
     minItems: 2
-    maxItems: 4
+    maxItems: 7
 
   interrupts:
     maxItems: 1

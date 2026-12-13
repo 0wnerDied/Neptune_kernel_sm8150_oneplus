@@ -22,18 +22,26 @@ properties:
       - const: qcom,sm8150-mdss
 
   clocks:
+    minItems: 4
     items:
       - description: Display AHB clock from gcc
       - description: Display hf axi clock
       - description: Display sf axi clock
       - description: Display core clock
+      - description: Display resource controller VSYNC clock
+      - description: Display AHB clock outside the power domain
+      - description: Display resource controller AHB clock
 
   clock-names:
+    minItems: 4
     items:
       - const: iface
       - const: bus
       - const: nrt_bus
       - const: core
+      - const: rscc-vsync
+      - const: non-gdsc-ahb
+      - const: rscc-ahb
 
   iommus:
     maxItems: 1
@@ -93,6 +101,18 @@ patternProperties:
     properties:
       compatible:
         const: qcom,dsi-phy-7nm-8150
+
+oneOf:
+  - properties:
+      clocks:
+        maxItems: 4
+      clock-names:
+        maxItems: 4
+  - properties:
+      clocks:
+        minItems: 7
+      clock-names:
+        minItems: 7
 
 unevaluatedProperties: false
 
