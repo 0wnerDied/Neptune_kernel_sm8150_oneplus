@@ -8,6 +8,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/qcom_early_wdt.h>
 #include <linux/reboot.h>
@@ -23,6 +24,8 @@
 #define PON_PS_HOLD_RST_CTL2		0x5b
 #define PON_S3_SRC			0x74
 #define PON_SOFT_RB_SPARE		0x8f
+#define PON_GEN2_REASON1		0xc0
+#define PON_GEN2_S3_RESET_REASON	0xca
 
 #define PON_RESET_EN			BIT(7)
 #define PON_POWER_OFF_MASK		0x0f
@@ -222,6 +225,24 @@ static void qcom_pon_unregister_system_reset(void *data)
 		qcom_pon_dev = NULL;
 }
 
+static void qcom_pon_log_reset_reasons(struct qcom_pon *pon)
+{
+	u8 reason[PON_GEN2_S3_RESET_REASON - PON_GEN2_REASON1 + 1];
+	int ret;
+
+	/* Keep the inherited Gen2 latches intact for the next reader. */
+	ret = regmap_bulk_read(pon->regmap, pon->baseaddr + PON_GEN2_REASON1,
+			       reason, sizeof(reason));
+	if (ret) {
+		dev_warn(pon->dev, "cannot read PMIC reset reasons: %d\n", ret);
+		return;
+	}
+
+	dev_info(pon->dev, "PMIC on=%#x warm=%#x off=%#x poff=%#x fault=%#x s3=%#x\n",
+		 reason[0], reason[2], reason[7], reason[5],
+		 reason[8] | reason[9] << 8, reason[10]);
+}
+
 static int qcom_pon_probe(struct platform_device *pdev)
 {
 	struct qcom_pon *pon;
@@ -265,6 +286,9 @@ static int qcom_pon_probe(struct platform_device *pdev)
 
 	if (pon->system_reset) {
 		u8 wd[4];
+
+		if (oneplus_sm8150_machine())
+			qcom_pon_log_reset_reasons(pon);
 
 		/* The PMIC watchdog runs independently of the APSS timer. */
 		error = regmap_bulk_read(pon->regmap,
