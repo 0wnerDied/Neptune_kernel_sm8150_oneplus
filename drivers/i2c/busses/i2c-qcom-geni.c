@@ -127,7 +127,7 @@ struct geni_i2c_dev {
 	struct dma_chan *tx_c;
 	struct dma_chan *rx_c;
 	bool no_dma;
-	bool gpi_mode;
+	enum geni_se_xfer_mode mode;
 	bool gpi_needs_reset;
 	struct geni_i2c_gpi_buf window[2];
 	const struct geni_i2c_desc *dev_data;
@@ -866,7 +866,7 @@ static int geni_i2c_xfer(struct i2c_adapter *adap,
 	if (ret)
 		goto out_pm;
 
-	if (gi2c->gpi_mode)
+	if (gi2c->mode == GENI_GPI_DMA)
 		ret = geni_i2c_gpi_xfer(gi2c, msgs, num);
 	else
 		ret = geni_i2c_fifo_xfer(gi2c, msgs, num);
@@ -989,14 +989,13 @@ static int geni_i2c_init(struct geni_i2c_dev *gi2c)
 
 	if (fifo_disable) {
 		/* FIFO is disabled, so we can only use GPI DMA */
-		gi2c->gpi_mode = true;
 		ret = setup_gpi_dma(gi2c);
 		if (ret)
 			goto err;
 
+		gi2c->mode = GENI_GPI_DMA;
 		dev_dbg(gi2c->se.dev, "Using GPI DMA mode for I2C\n");
 	} else {
-		gi2c->gpi_mode = false;
 		tx_depth = geni_se_get_tx_fifo_depth(&gi2c->se);
 
 		/* I2C Master Hub Serial Elements doesn't have the HW_PARAM_0 register */
@@ -1014,6 +1013,9 @@ static int geni_i2c_init(struct geni_i2c_dev *gi2c)
 		geni_se_config_packing(&gi2c->se, BITS_PER_BYTE,
 				       PACKING_BYTES_PW, true, true, true);
 
+		/* FIFO and SE DMA share this IRQ. GPI completes on its own ring. */
+		gi2c->mode = GENI_SE_FIFO;
+		enable_irq(gi2c->irq);
 		dev_dbg(gi2c->se.dev, "i2c fifo/se-dma mode. fifo depth:%d\n", tx_depth);
 	}
 
@@ -1118,7 +1120,7 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	/* Keep interrupts disabled initially to allow for low-power modes */
+	/* The first runtime resume precedes transfer mode detection. */
 	ret = devm_request_irq(dev, gi2c->irq, geni_i2c_irq, IRQF_NO_AUTOEN,
 			       dev_name(dev), gi2c);
 	if (ret)
@@ -1141,7 +1143,7 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return ret;
 
-	if (gi2c->gpi_mode && oneplus_sm8150_machine()) {
+	if (gi2c->mode == GENI_GPI_DMA && oneplus_sm8150_machine()) {
 		struct device_node *touch __free(device_node) =
 			of_get_child_by_name(dev->of_node, "touchscreen");
 
@@ -1181,12 +1183,14 @@ static int __maybe_unused geni_i2c_runtime_suspend(struct device *dev)
 	int ret = 0;
 	struct geni_i2c_dev *gi2c = dev_get_drvdata(dev);
 
-	disable_irq(gi2c->irq);
+	if (gi2c->mode == GENI_SE_FIFO)
+		disable_irq(gi2c->irq);
 
 	if (gi2c->dev_data->power_off) {
 		ret = gi2c->dev_data->power_off(&gi2c->se);
 		if (ret) {
-			enable_irq(gi2c->irq);
+			if (gi2c->mode == GENI_SE_FIFO)
+				enable_irq(gi2c->irq);
 			return ret;
 		}
 	}
@@ -1205,7 +1209,8 @@ static int __maybe_unused geni_i2c_runtime_resume(struct device *dev)
 			return ret;
 	}
 
-	enable_irq(gi2c->irq);
+	if (gi2c->mode == GENI_SE_FIFO)
+		enable_irq(gi2c->irq);
 
 	return 0;
 }
