@@ -505,8 +505,11 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 	if (smmu_domain->stage == ARM_SMMU_DOMAIN_S1 && oneplus_sm8150_machine() &&
 	    of_device_is_compatible(smmu->dev->of_node, "qcom,sm8150-smmu-500") &&
 	    (of_device_is_compatible(dev->of_node, "qcom,sm8150-ufshc") ||
-	     of_device_is_compatible(dev->of_node, "qcom,geni-se-qup")))
+	     of_device_is_compatible(dev->of_node, "qcom,geni-se-qup"))) {
+		/* Firmware may have used this bank for a prefetching client. */
+		arm_smmu_cb_write(smmu, cbndx, ARM_SMMU_CB_ACTLR, 0);
 		smmu_domain->cfg.flush_leaf_by_asid = true;
+	}
 
 	client_match = qsmmu->data->client_match;
 
