@@ -18,6 +18,7 @@
 #define PON_KPDPWR_S2_CTL2		0x43
 #define PON_RESIN_S2_CTL2		0x47
 #define PON_KPDPWR_RESIN_S2_CTL2	0x4b
+#define PON_PMIC_WD_RESET_S1_TIMER	0x54
 #define PON_PS_HOLD_RST_CTL		0x5a
 #define PON_PS_HOLD_RST_CTL2		0x5b
 #define PON_S3_SRC			0x74
@@ -263,6 +264,19 @@ static int qcom_pon_probe(struct platform_device *pdev)
 	}
 
 	if (pon->system_reset) {
+		u8 wd[4];
+
+		/* The PMIC watchdog runs independently of the APSS timer. */
+		error = regmap_bulk_read(pon->regmap,
+					 pon->baseaddr + PON_PMIC_WD_RESET_S1_TIMER,
+					 wd, sizeof(wd));
+		if (error)
+			dev_warn(pon->dev, "cannot read PMIC watchdog: %d\n", error);
+		else
+			dev_info(pon->dev, "PMIC watchdog enabled=%u s1=%u s2=%u type=%#x\n",
+				 !!(wd[3] & PON_RESET_EN), wd[0], wd[1],
+				 (unsigned int)(wd[2] & PON_POWER_OFF_MASK));
+
 		qcom_pon_configure_s3_source(pon);
 		if (of_property_read_bool(pdev->dev.of_node, "qcom,disable-key-s2-reset"))
 			qcom_pon_disable_key_s2_reset(pon);
