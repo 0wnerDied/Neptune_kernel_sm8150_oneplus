@@ -1065,20 +1065,36 @@ gpi_free_desc:
 	gpi_desc = NULL;
 }
 
+/* Hardware reports only the low word of the next event address. */
+static void *gpi_event_rp(struct gpii *gpii)
+{
+	struct gpi_ring *ring = &gpii->ev_ring;
+	u32 rp = readl(gpii->ev_ring_rp_lsb_reg);
+	u32 offset = rp - lower_32_bits(ring->phys_addr);
+
+	if (unlikely(offset >= ring->len || !IS_ALIGNED(offset, ring->el_size))) {
+		dev_err_ratelimited(gpii->gpi_dev->dev, "invalid event pointer %#x\n", rp);
+		return NULL;
+	}
+
+	return ring->base + offset;
+}
+
 /* process all events */
 static void gpi_process_events(struct gpii *gpii)
 {
 	struct gpi_ring *ev_ring = &gpii->ev_ring;
-	phys_addr_t cntxt_rp;
 	void *rp;
 	union gpi_event *gpi_event;
 	struct gchan *gchan;
 	u32 chid, type;
 
-	cntxt_rp = readl(gpii->ev_ring_rp_lsb_reg);
-	rp = to_virtual(ev_ring, cntxt_rp);
+	rp = gpi_event_rp(gpii);
 
 	do {
+		if (!rp)
+			return;
+
 		while (rp != ev_ring->rp) {
 			gpi_event = ev_ring->rp;
 			chid = gpi_event->xfer_compl_event.chid;
@@ -1090,9 +1106,16 @@ static void gpi_process_events(struct gpii *gpii)
 				gpi_event->gpi_ere.dword[1], gpi_event->gpi_ere.dword[2],
 				gpi_event->gpi_ere.dword[3]);
 
+			if (unlikely(chid >= MAX_CHANNELS_PER_GPII)) {
+				dev_err_ratelimited(gpii->gpi_dev->dev,
+						    "invalid event channel %u\n", chid);
+				gpi_ring_recycle_ev_element(ev_ring);
+				continue;
+			}
+
+			gchan = &gpii->gchan[chid];
 			switch (type) {
 			case XFER_COMPLETE_EV_TYPE:
-				gchan = &gpii->gchan[chid];
 				gpi_process_xfer_compl_event(gchan,
 							     &gpi_event->xfer_compl_event);
 				break;
@@ -1100,7 +1123,6 @@ static void gpi_process_events(struct gpii *gpii)
 				dev_dbg(gpii->gpi_dev->dev, "stale event, not processing\n");
 				break;
 			case IMMEDIATE_DATA_EV_TYPE:
-				gchan = &gpii->gchan[chid];
 				gpi_process_imed_data_event(gchan,
 							    &gpi_event->immediate_data_event);
 				break;
@@ -1118,8 +1140,7 @@ static void gpi_process_events(struct gpii *gpii)
 		/* clear pending IEOB events */
 		gpi_write_reg(gpii, gpii->ieob_clr_reg, BIT(0));
 
-		cntxt_rp = readl(gpii->ev_ring_rp_lsb_reg);
-		rp = to_virtual(ev_ring, cntxt_rp);
+		rp = gpi_event_rp(gpii);
 
 	} while (rp != ev_ring->rp);
 }
@@ -1146,29 +1167,28 @@ static void gpi_ev_tasklet(unsigned long data)
 }
 
 /* marks all pending events for the channel as stale */
-static void gpi_mark_stale_events(struct gchan *gchan)
+static int gpi_mark_stale_events(struct gchan *gchan)
 {
 	struct gpii *gpii = gchan->gpii;
 	struct gpi_ring *ev_ring = &gpii->ev_ring;
-	u32 cntxt_rp, local_rp;
-	void *ev_rp;
+	void *ev_rp = ev_ring->rp;
+	void *end = gpi_event_rp(gpii);
 
-	cntxt_rp = readl(gpii->ev_ring_rp_lsb_reg);
+	if (!end)
+		return -EIO;
 
-	ev_rp = ev_ring->rp;
-	local_rp = (u32)to_physical(ev_ring, ev_rp);
-	while (local_rp != cntxt_rp) {
-		union gpi_event *gpi_event = ev_rp;
-		u32 chid = gpi_event->xfer_compl_event.chid;
+	/* The reset channel is idle. Do not chase events from its peer. */
+	while (ev_rp != end) {
+		union gpi_event *event = ev_rp;
 
-		if (chid == gchan->chid)
-			gpi_event->xfer_compl_event.type = STALE_EV_TYPE;
+		if (event->xfer_compl_event.chid == gchan->chid)
+			event->xfer_compl_event.type = STALE_EV_TYPE;
 		ev_rp += ev_ring->el_size;
-		if (ev_rp >= (ev_ring->base + ev_ring->len))
+		if (ev_rp >= ev_ring->base + ev_ring->len)
 			ev_rp = ev_ring->base;
-		cntxt_rp = readl(gpii->ev_ring_rp_lsb_reg);
-		local_rp = (u32)to_physical(ev_ring, ev_rp);
 	}
+
+	return 0;
 }
 
 /* reset sw state and issue channel reset or de-alloc */
@@ -1195,7 +1215,7 @@ static int gpi_reset_chan(struct gchan *gchan, enum gpi_cmd gpi_cmd)
 
 	/* check event ring for any stale events */
 	write_lock_irq(&gpii->pm_lock);
-	gpi_mark_stale_events(gchan);
+	ret = gpi_mark_stale_events(gchan);
 
 	/* remove all async descriptors */
 	spin_lock(&gchan->vc.lock);
@@ -1204,7 +1224,7 @@ static int gpi_reset_chan(struct gchan *gchan, enum gpi_cmd gpi_cmd)
 	write_unlock_irq(&gpii->pm_lock);
 	vchan_dma_desc_free_list(&gchan->vc, &list);
 
-	return 0;
+	return ret;
 }
 
 static int gpi_start_chan(struct gchan *gchan)
