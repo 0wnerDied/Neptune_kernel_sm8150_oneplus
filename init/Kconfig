@@ -1393,6 +1393,18 @@ config CGROUP_BPF
 	  BPF_CGROUP_INET_INGRESS will be executed on the ingress path of
 	  inet sockets.
 
+config CGROUP_BPF_LEGACY_GETSOCKOPT
+	bool "Legacy getsockopt denial errors for Android BPF programs"
+	depends on CGROUP_BPF && NET
+	help
+	  Some Android releases load filters built for the Linux 5.10
+	  getsockopt ABI. They implement private socket options in BPF
+	  and expect EPERM when rejecting an unsupported option without
+	  supplying a different error. Preserve this convention on these
+	  devices.
+
+	  If unsure, say N.
+
 config CGROUP_MISC
 	bool "Misc resource controller"
 	default n

@@ -105,8 +105,16 @@ bpf_prog_run_array_cg(const struct cgroup_bpf *cgrp,
 			*(ret_flags) |= (func_ret >> 1);
 			func_ret &= 1;
 		}
+		/*
+		 * A private socket option starts with the protocol's
+		 * ENOPROTOOPT. A legacy getsockopt filter rejects it by
+		 * returning zero and expects EPERM for that decision.
+		 */
 		if (!func_ret && cgroup_bpf_hook_returns_errno(atype) &&
-		    !IS_ERR_VALUE((long)run_ctx.retval))
+		    (!IS_ERR_VALUE((long)run_ctx.retval) ||
+		     (IS_ENABLED(CONFIG_CGROUP_BPF_LEGACY_GETSOCKOPT) &&
+		      atype == CGROUP_GETSOCKOPT && retval == -ENOPROTOOPT &&
+		      run_ctx.retval == retval)))
 			run_ctx.retval = -EPERM;
 		item++;
 	}
