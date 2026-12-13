@@ -28,4 +28,11 @@ tag=${dir##*/}
 for log do
 	cp "$log" "$dir/$tag-${log##*/}"
 done
+
+# These reasons describe the boot that exposed the ramoops records.
+for reason in /sys/pwr_on_off_reason/pwron_reason /sys/pwr_on_off_reason/pwroff_reason; do
+	[ -r "$reason" ] || continue
+	file="$dir/$tag-current-${reason##*/}"
+	cat "$reason" > "$file" || rm -f "$file"
+done
 echo "$dir"
