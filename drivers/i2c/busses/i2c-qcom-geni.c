@@ -5,6 +5,7 @@
 #include <trace/events/qcom_geni_i2c.h>
 
 #include <linux/acpi.h>
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/dmaengine.h>
 #include <linux/dma-mapping.h>
@@ -29,7 +30,6 @@
 
 #define SE_I2C_ERR  (M_CMD_OVERRUN_EN | M_ILLEGAL_CMD_EN | M_CMD_FAILURE_EN |\
 			M_GP_IRQ_1_EN | M_GP_IRQ_3_EN | M_GP_IRQ_4_EN)
-#define SE_I2C_ABORT		BIT(1)
 
 /* M_CMD OP codes for I2C */
 #define I2C_WRITE		0x1
@@ -72,9 +72,6 @@ enum geni_i2c_err_code {
 	GENI_ABORT_DONE,
 	GENI_TIMEOUT,
 };
-
-#define DM_I2C_CB_ERR		((BIT(ADDR_NACK) | BIT(BUS_PROTO) | BIT(ARB_LOST)) \
-									<< 5)
 
 #define I2C_AUTO_SUSPEND_DELAY	250
 #define PACKING_BYTES_PW	4
@@ -314,7 +311,7 @@ static irqreturn_t geni_i2c_irq(int irq, void *dev)
 	struct geni_i2c_dev *gi2c = dev;
 	void __iomem *base = gi2c->se.base;
 	int j, p;
-	u32 m_stat;
+	u32 m_stat, status;
 	u32 rx_st;
 	u32 dm_tx_st;
 	u32 dm_rx_st;
@@ -332,22 +329,25 @@ static irqreturn_t geni_i2c_irq(int irq, void *dev)
 
 	trace_geni_i2c_irq(gi2c->se.dev, m_stat, rx_st, dm_tx_st, dm_rx_st);
 
-	if (!cur ||
-	    m_stat & (M_CMD_FAILURE_EN | M_CMD_ABORT_EN) ||
-	    dm_rx_st & (DM_I2C_CB_ERR)) {
-		if (cur && (m_stat & M_GP_IRQ_1_EN))
+	/* The same GP lines occupy different fields in the two status registers. */
+	status = m_stat;
+	if (dma)
+		status |= FIELD_PREP(M_GENI_GP_IRQ, FIELD_GET(RX_GENI_GP_IRQ, dm_rx_st));
+
+	if (!cur || (status & (SE_I2C_ERR | M_CMD_ABORT_EN))) {
+		if (cur && (status & M_GP_IRQ_1_EN))
 			geni_i2c_check_addr_data_nack(gi2c);
-		if (m_stat & M_GP_IRQ_3_EN)
+		if (status & M_GP_IRQ_3_EN)
 			geni_i2c_err(gi2c, BUS_PROTO);
-		if (m_stat & M_GP_IRQ_4_EN)
+		if (status & M_GP_IRQ_4_EN)
 			geni_i2c_err(gi2c, ARB_LOST);
-		if (m_stat & M_CMD_OVERRUN_EN)
+		if (status & M_CMD_OVERRUN_EN)
 			geni_i2c_err(gi2c, GENI_OVERRUN);
-		if (m_stat & M_ILLEGAL_CMD_EN)
+		if (status & M_ILLEGAL_CMD_EN)
 			geni_i2c_err(gi2c, GENI_ILLEGAL_CMD);
-		if (m_stat & M_CMD_ABORT_EN)
+		if (status & M_CMD_ABORT_EN)
 			geni_i2c_err(gi2c, GENI_ABORT_DONE);
-		if (m_stat & M_GP_IRQ_0_EN)
+		if (status & M_GP_IRQ_0_EN)
 			geni_i2c_err(gi2c, GP_IRQ0);
 
 		/* Disable the TX Watermark interrupt to stop TX */
