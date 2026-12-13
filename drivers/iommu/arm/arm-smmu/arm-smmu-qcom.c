@@ -8,9 +8,11 @@
 #include <linux/delay.h>
 #include <linux/interconnect.h>
 #include <linux/of_device.h>
+#include <linux/once_lite.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pstore_ram.h>
 #include <linux/ratelimit.h>
 
 #include "arm-smmu.h"
@@ -111,6 +113,10 @@ static void qcom_smmu_tlb_timeout(struct arm_smmu_device *smmu, int page, u32 st
 		return;
 
 	dev_err(smmu->dev, "TLB sync timed out on page %#x, status %#x\n", page, status);
+	/* A boot stall can reset the SoC without ever reaching panic(). */
+	DO_ONCE_LITE_IF(system_state < SYSTEM_RUNNING &&
+			of_device_is_compatible(smmu->dev->of_node, "qcom,sm8150-smmu-500"),
+			dump_stack);
 	if (!cfg || (!IS_ENABLED(CONFIG_ARM_SMMU_QCOM_DEBUG) &&
 		     !of_device_is_compatible(smmu->dev->of_node, "qcom,sm8150-smmu-500")))
 		return;
@@ -126,6 +132,7 @@ static void qcom_smmu_tlb_sync(struct arm_smmu_device *smmu, int page,
 				int sync, int status)
 {
 	unsigned int spin_cnt, delay = 1, elapsed = 0;
+	bool reported = false;
 	u32 reg;
 
 	arm_smmu_writel(smmu, page, sync, QCOM_DUMMY_VAL);
@@ -135,6 +142,13 @@ static void qcom_smmu_tlb_sync(struct arm_smmu_device *smmu, int page,
 			if (!(reg & ARM_SMMU_sTLBGSTATUS_GSACTIVE))
 				return;
 			cpu_relax();
+		}
+		/* Order the first slow poll against clock and domain handoff in pmsg. */
+		if (IS_BUILTIN(CONFIG_ARM_SMMU) && !reported && elapsed >= USEC_PER_MSEC &&
+		    system_state < SYSTEM_RUNNING) {
+			ramoops_boot_trace("TLB wait %s page=%#x cpu=%u status=%#x\n",
+					   dev_name(smmu->dev), page, raw_smp_processor_id(), reg);
+			reported = true;
 		}
 		if (elapsed >= TLB_LOOP_TIMEOUT)
 			break;
