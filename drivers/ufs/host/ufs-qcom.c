@@ -12,6 +12,7 @@
 #include <linux/interconnect.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -61,7 +62,7 @@ enum {
 #define QCOM_UFS_MAX_GEAR 5
 #define QCOM_UFS_MAX_LANE 2
 
-enum {
+enum ufs_qcom_bw_mode {
 	MODE_MIN,
 	MODE_PWM,
 	MODE_HS_RA,
@@ -946,18 +947,36 @@ static void ufs_qcom_dev_ref_clk_ctrl(struct ufs_qcom_host *host, bool enable)
 	}
 }
 
-static int ufs_qcom_icc_set_bw(struct ufs_qcom_host *host, u32 mem_bw, u32 cfg_bw)
+static int ufs_qcom_icc_set_bw(struct ufs_qcom_host *host, enum ufs_qcom_bw_mode mode,
+			       unsigned int gear, unsigned int lane)
 {
+	const struct __ufs_qcom_bw_table *bw = &ufs_qcom_bw_table[mode][gear][lane];
 	struct device *dev = host->hba->dev;
+	u32 mem_peak = bw->mem_bw, cfg_peak = bw->cfg_bw;
+	u32 mem_avg = 0, cfg_avg = 0;
 	int ret;
 
-	ret = icc_set_bw(host->icc_ddr, 0, mem_bw);
+	if (gear <= UFS_HS_G4 && of_device_is_compatible(dev->of_node, "qcom,sm8150-ufshc") &&
+	    oneplus_sm8150_machine()) {
+		/* SM8150 raises the memory and configuration buses with average votes. */
+		mem_avg = bw->mem_bw;
+		cfg_avg = mode == MODE_MAX ? 307200 : bw->cfg_bw;
+		mem_peak = 0;
+		cfg_peak = 0;
+		if ((mode == MODE_HS_RA || mode == MODE_HS_RB) && gear >= UFS_HS_G3) {
+			mem_avg = (gear == UFS_HS_G3 ? 2097152 : 4194304) * lane;
+			if (mode == MODE_HS_RB && lane == UFS_LANE_2)
+				cfg_peak = 409600;
+		}
+	}
+
+	ret = icc_set_bw(host->icc_ddr, mem_avg, mem_peak);
 	if (ret < 0) {
 		dev_err(dev, "failed to set bandwidth request: %d\n", ret);
 		return ret;
 	}
 
-	ret = icc_set_bw(host->icc_cpu, 0, cfg_bw);
+	ret = icc_set_bw(host->icc_cpu, cfg_avg, cfg_peak);
 	if (ret < 0) {
 		dev_err(dev, "failed to set bandwidth request: %d\n", ret);
 		return ret;
@@ -966,8 +985,9 @@ static int ufs_qcom_icc_set_bw(struct ufs_qcom_host *host, u32 mem_bw, u32 cfg_b
 	return 0;
 }
 
-static struct __ufs_qcom_bw_table ufs_qcom_get_bw_table(struct ufs_qcom_host *host)
+static int ufs_qcom_icc_update_bw(struct ufs_qcom_host *host)
 {
+	enum ufs_qcom_bw_mode mode = MODE_PWM;
 	struct ufs_pa_layer_attr *p = &host->dev_req_params;
 	int gear = max_t(u32, p->gear_rx, p->gear_tx);
 	int lane = max_t(u32, p->lane_rx, p->lane_tx);
@@ -982,23 +1002,10 @@ static struct __ufs_qcom_bw_table ufs_qcom_get_bw_table(struct ufs_qcom_host *ho
 		      lane, QCOM_UFS_MAX_LANE))
 		lane = QCOM_UFS_MAX_LANE;
 
-	if (ufshcd_is_hs_mode(p)) {
-		if (p->hs_rate == PA_HS_MODE_B)
-			return ufs_qcom_bw_table[MODE_HS_RB][gear][lane];
-		else
-			return ufs_qcom_bw_table[MODE_HS_RA][gear][lane];
-	} else {
-		return ufs_qcom_bw_table[MODE_PWM][gear][lane];
-	}
-}
+	if (ufshcd_is_hs_mode(p))
+		mode = p->hs_rate == PA_HS_MODE_B ? MODE_HS_RB : MODE_HS_RA;
 
-static int ufs_qcom_icc_update_bw(struct ufs_qcom_host *host)
-{
-	struct __ufs_qcom_bw_table bw_table;
-
-	bw_table = ufs_qcom_get_bw_table(host);
-
-	return ufs_qcom_icc_set_bw(host, bw_table.mem_bw, bw_table.cfg_bw);
+	return ufs_qcom_icc_set_bw(host, mode, gear, lane);
 }
 
 static void ufs_qcom_set_tx_hs_equalizer(struct ufs_hba *hba, u32 gear, u32 tx_lanes)
@@ -1518,8 +1525,7 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 			if (ufs_qcom_is_link_hibern8(hba))
 				ufs_qcom_disable_lane_clks(host);
 
-			ufs_qcom_icc_set_bw(host, ufs_qcom_bw_table[MODE_MIN][0][0].mem_bw,
-					    ufs_qcom_bw_table[MODE_MIN][0][0].cfg_bw);
+			ufs_qcom_icc_set_bw(host, MODE_MIN, 0, 0);
 		}
 		break;
 	}
@@ -1578,8 +1584,7 @@ static int ufs_qcom_icc_init(struct ufs_qcom_host *host)
 	 * device. Ideally, a minimal interconnect vote would suffice for the
 	 * initialization, but a max vote would allow faster initialization.
 	 */
-	ret = ufs_qcom_icc_set_bw(host, ufs_qcom_bw_table[MODE_MAX][0][0].mem_bw,
-				  ufs_qcom_bw_table[MODE_MAX][0][0].cfg_bw);
+	ret = ufs_qcom_icc_set_bw(host, MODE_MAX, 0, 0);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to set bandwidth request\n");
 
