@@ -1032,7 +1032,7 @@
 			<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_QUP_0 0>,
 			<&aggre1_noc MASTER_QUP_0 0 &mc_virt SLAVE_EBI_CH0 0>;
 	interconnect-names = "qup-core", "qup-config", "qup-memory";
-	clock-frequency = <100000>;
+	clock-frequency = <400000>;
 	pinctrl-names = "default", "sleep";
 	pinctrl-1 = <&qup_i2c1_sleep>;
 	status = "okay";
@@ -1067,7 +1067,7 @@
 			<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_QUP_0 0>,
 			<&aggre1_noc MASTER_QUP_0 0 &mc_virt SLAVE_EBI_CH0 0>;
 	interconnect-names = "qup-core", "qup-config", "qup-memory";
-	clock-frequency = <100000>;
+	clock-frequency = <400000>;
 	pinctrl-names = "default", "sleep";
 	pinctrl-1 = <&qup_i2c4_sleep>;
 	status = "okay";
@@ -1161,6 +1161,7 @@
 			<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_QUP_1 0>,
 			<&aggre2_noc MASTER_QUP_1 0 &mc_virt SLAVE_EBI_CH0 0>;
 	interconnect-names = "qup-core", "qup-config", "qup-memory";
+	clock-frequency = <400000>;
 	pinctrl-names = "default", "sleep";
 	pinctrl-1 = <&qup_i2c9_sleep>;
 	status = "okay";
@@ -1230,7 +1231,7 @@
 				<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_QUP_0 0>,
 				<&aggre1_noc MASTER_QUP_0 0 &mc_virt SLAVE_EBI_CH0 0>;
 		interconnect-names = "qup-core", "qup-config", "qup-memory";
-		clock-frequency = <100000>;
+		clock-frequency = <400000>;
 		dmas = <&gpi_dma0 0 7 QCOM_GPI_I2C>,
 		       <&gpi_dma0 1 7 QCOM_GPI_I2C>;
 		dma-names = "tx", "rx";
