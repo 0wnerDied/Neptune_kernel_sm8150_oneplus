@@ -2796,7 +2796,6 @@ static struct i2c_driver s6sy761_driver = {
 		.dev_groups = s6sy761_sysfs_groups,
 		.of_match_table = of_match_ptr(s6sy761_of_match),
 		.pm = pm_ptr(&s6sy761_pm_ops),
-		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = s6sy761_probe,
 	.remove = s6sy761_remove,

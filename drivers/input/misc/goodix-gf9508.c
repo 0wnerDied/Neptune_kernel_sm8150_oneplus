@@ -1115,7 +1115,6 @@ static struct platform_driver gf9508_driver = {
 	.driver = {
 		.name = "goodix-gf9508",
 		.of_match_table = gf9508_of_match,
-		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = gf9508_probe,
 	.remove = gf9508_remove,
