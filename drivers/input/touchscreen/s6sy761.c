@@ -23,6 +23,7 @@
 #include <linux/irq.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeup.h>
 #include <linux/proc_fs.h>
@@ -269,6 +270,7 @@ struct s6sy761_data {
 	u16 devid;
 	u8 tx_channel;
 	bool powered;
+	bool vdd_enabled;
 	bool suspended;
 	bool resume_pending;
 	bool lpwg_active;
@@ -885,15 +887,35 @@ static DEVICE_ATTR(devid, 0444, s6sy761_sysfs_devid, NULL);
 
 static int s6sy761_disable_supplies(struct s6sy761_data *sdata)
 {
+	struct regulator *avdd = sdata->regulators[S6SY761_REGULATOR_AVDD].consumer;
 	int ret;
 
-	if (!sdata->powered)
+	if (!sdata->powered && !sdata->vdd_enabled)
 		return 0;
 
-	ret = regulator_bulk_disable(ARRAY_SIZE(sdata->regulators),
-				     sdata->regulators);
-	if (ret)
-		return ret;
+	if (sdata->vdd_enabled) {
+		if (sdata->powered) {
+			ret = regulator_disable(avdd);
+			if (ret)
+				return ret;
+			/* The OnePlus panel needs VDD for 5 ms after AVDD falls. */
+			fsleep(5000);
+		}
+
+		ret = regulator_disable(sdata->regulators[S6SY761_REGULATOR_VDD].consumer);
+		if (ret) {
+			if (sdata->powered && regulator_enable(avdd)) {
+				sdata->powered = false;
+				dev_err(&sdata->client->dev, "failed to restore AVDD\n");
+			}
+			return ret;
+		}
+		sdata->vdd_enabled = false;
+	} else {
+		ret = regulator_bulk_disable(ARRAY_SIZE(sdata->regulators), sdata->regulators);
+		if (ret)
+			return ret;
+	}
 
 	sdata->powered = false;
 	if (sdata->reset_gpio) {
@@ -1087,15 +1109,28 @@ static int s6sy761_hard_reset(struct s6sy761_data *sdata)
 
 static int s6sy761_power_on(struct s6sy761_data *sdata)
 {
+	struct regulator_bulk_data *supplies = sdata->regulators;
 	int ret;
 
 	ret = s6sy761_disable_supplies(sdata);
 	if (ret)
 		return ret;
-	ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
-				    sdata->regulators);
-	if (ret)
-		return ret;
+	if (oneplus_sm8150_machine()) {
+		ret = regulator_enable(supplies[S6SY761_REGULATOR_VDD].consumer);
+		if (ret)
+			return ret;
+		sdata->vdd_enabled = true;
+
+		ret = regulator_enable(supplies[S6SY761_REGULATOR_AVDD].consumer);
+		if (ret) {
+			s6sy761_power_off(sdata);
+			return ret;
+		}
+	} else {
+		ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators), supplies);
+		if (ret)
+			return ret;
+	}
 	sdata->powered = true;
 
 	if (sdata->reset_gpio) {
