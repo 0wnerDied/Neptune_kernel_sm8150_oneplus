@@ -33,6 +33,16 @@
 };
 
 &mdss {
+	/* Keep the display RSC clocked through the firmware handoff. */
+	clocks = <&dispcc DISP_CC_MDSS_AHB_CLK>,
+		 <&gcc GCC_DISP_HF_AXI_CLK>,
+		 <&gcc GCC_DISP_SF_AXI_CLK>,
+		 <&dispcc DISP_CC_MDSS_MDP_CLK>,
+		 <&dispcc DISP_CC_MDSS_RSCC_VSYNC_CLK>,
+		 <&dispcc DISP_CC_MDSS_NON_GDSC_AHB_CLK>,
+		 <&dispcc DISP_CC_MDSS_RSCC_AHB_CLK>;
+	clock-names = "iface", "bus", "nrt_bus", "core",
+		      "rscc-vsync", "non-gdsc-ahb", "rscc-ahb";
 	memory-region = <&cont_splash_mem>;
 	status = "okay";
 
