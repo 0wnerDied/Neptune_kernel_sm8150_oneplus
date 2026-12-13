@@ -13,5 +13,6 @@ static inline bool oneplus_sm8150_machine(void)
 
 int guacamole_sm8150_revision(void);
 int guacamole_select_iommus(struct device_node *parent);
+int guacamole_select_tbus(struct device_node *parent);
 
 #endif

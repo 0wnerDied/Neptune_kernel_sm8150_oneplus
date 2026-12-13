@@ -76,6 +76,79 @@ int guacamole_select_iommus(struct device_node *parent)
 }
 EXPORT_SYMBOL_GPL(guacamole_select_iommus);
 
+#ifdef CONFIG_OF_DYNAMIC
+/* V1 swaps MNOC SF and CDSP1 while keeping the register and SID windows. */
+static int guacamole_swap_tbus(struct device_node *parent)
+{
+	struct device_node *tbu4 __free(device_node) = NULL;
+	struct device_node *tbu8 __free(device_node) = NULL;
+	struct property *path4, *path8, *domain;
+	struct of_changeset changes;
+	u32 cdsp[6], sf[6], pd[2];
+	int ret;
+
+	for_each_available_child_of_node_scoped(parent, np) {
+		u32 sid;
+
+		if (!of_device_is_compatible(np, "qcom,sm8150-tbu"))
+			continue;
+		if (of_property_read_u32_index(np, "qcom,stream-id-range", 1, &sid))
+			return -EINVAL;
+		if (sid == 0x1000 && !tbu4)
+			tbu4 = of_node_get(np);
+		if (sid == 0x2000 && !tbu8)
+			tbu8 = of_node_get(np);
+	}
+
+	if (!tbu4 || !tbu8)
+		return -EINVAL;
+	if (of_property_present(tbu4, "power-domains"))
+		return of_property_present(tbu8, "power-domains") ? -EINVAL : 0;
+
+	path4 = of_find_property(tbu4, "interconnects", NULL);
+	path8 = of_find_property(tbu8, "interconnects", NULL);
+	domain = of_find_property(tbu8, "power-domains", NULL);
+	if (of_property_read_u32_array(tbu4, "interconnects", cdsp, ARRAY_SIZE(cdsp)) ||
+	    of_property_read_u32_array(tbu8, "interconnects", sf, ARRAY_SIZE(sf)) ||
+	    of_property_read_u32_array(tbu8, "power-domains", pd, ARRAY_SIZE(pd)))
+		return -EINVAL;
+
+	of_changeset_init(&changes);
+	ret = of_changeset_remove_property(&changes, tbu4, path4);
+	if (!ret)
+		ret = of_changeset_remove_property(&changes, tbu8, path8);
+	if (!ret)
+		ret = of_changeset_remove_property(&changes, tbu8, domain);
+	if (!ret)
+		ret = of_changeset_add_prop_u32_array(&changes, tbu4, "interconnects",
+						      sf, ARRAY_SIZE(sf));
+	if (!ret)
+		ret = of_changeset_add_prop_u32_array(&changes, tbu8, "interconnects",
+						      cdsp, ARRAY_SIZE(cdsp));
+	if (!ret)
+		ret = of_changeset_add_prop_u32_array(&changes, tbu4, "power-domains",
+						      pd, ARRAY_SIZE(pd));
+	if (!ret)
+		ret = of_changeset_apply(&changes);
+	of_changeset_destroy(&changes);
+	return ret;
+}
+#endif
+
+int guacamole_select_tbus(struct device_node *parent)
+{
+	int rev = guacamole_sm8150_revision();
+
+	if (rev != 1)
+		return rev < 0 ? rev : 0;
+#ifdef CONFIG_OF_DYNAMIC
+	return guacamole_swap_tbus(parent);
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+EXPORT_SYMBOL_GPL(guacamole_select_tbus);
+
 static int __init guacamole_check_part(unsigned long node, const char *name,
 				       void *data)
 {
