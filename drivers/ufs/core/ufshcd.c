@@ -9674,6 +9674,22 @@ static int ufshcd_probe_hba(struct ufs_hba *hba, bool init_dev_params)
 	return 0;
 }
 
+static ASYNC_DOMAIN(ufshcd_boot_scans);
+
+#ifndef MODULE
+/*
+ * Deferred probe starts the OnePlus 7 boot LUN scan. Finish its DMA
+ * before late_initcall_sync drops the clock and interconnect handoff
+ * votes. Other asynchronous probes can still depend on those initcalls.
+ */
+static int __init ufshcd_finish_boot_scans(void)
+{
+	async_synchronize_full_domain(&ufshcd_boot_scans);
+	return 0;
+}
+late_initcall(ufshcd_finish_boot_scans);
+#endif
+
 /**
  * ufshcd_async_scan - asynchronous execution for probing hba
  * @data: data pointer to pass to this function
@@ -11669,7 +11685,11 @@ initialized:
 	ufs_sysfs_add_nodes(hba->dev);
 	hba->dme_qos_sysfs_handle = sysfs_get_dirent(hba->dev->kobj.sd,
 						     "dme_qos_notification");
-	async_schedule(ufshcd_async_scan, hba);
+	if (IS_BUILTIN(CONFIG_SCSI_UFSHCD) && oneplus_sm8150_machine() &&
+	    of_device_is_compatible(dev->of_node, "qcom,sm8150-ufshc"))
+		async_schedule_domain(ufshcd_async_scan, hba, &ufshcd_boot_scans);
+	else
+		async_schedule(ufshcd_async_scan, hba);
 
 	trace_android_vh_ufs_update_sysfs(hba);
 
