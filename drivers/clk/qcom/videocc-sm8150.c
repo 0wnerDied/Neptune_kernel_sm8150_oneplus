@@ -5,6 +5,7 @@
 
 #include <linux/clk-provider.h>
 #include <linux/module.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
@@ -167,6 +168,8 @@ static struct clk_branch video_cc_mvsc_core_clk = {
 
 static struct gdsc venus_gdsc = {
 	.gdscr = 0x814,
+	.cxcs = (unsigned int []){ 0x850 },
+	.cxc_count = 1,
 	.pd = {
 		.name = "venus_gdsc",
 	},
@@ -176,6 +179,8 @@ static struct gdsc venus_gdsc = {
 
 static struct gdsc vcodec0_gdsc = {
 	.gdscr = 0x874,
+	.cxcs = (unsigned int []){ 0x890 },
+	.cxc_count = 1,
 	.pd = {
 		.name = "vcodec0_gdsc",
 	},
@@ -185,6 +190,8 @@ static struct gdsc vcodec0_gdsc = {
 
 static struct gdsc vcodec1_gdsc = {
 	.gdscr = 0x8b4,
+	.cxcs = (unsigned int []){ 0x8d0 },
+	.cxc_count = 1,
 	.pd = {
 		.name = "vcodec1_gdsc",
 	},
@@ -240,6 +247,7 @@ MODULE_DEVICE_TABLE(of, video_cc_sm8150_match_table);
 
 static int video_cc_sm8150_probe(struct platform_device *pdev)
 {
+	bool defer_boot_off = oneplus_sm8150_machine();
 	struct regmap *regmap;
 	int ret;
 
@@ -262,6 +270,9 @@ static int video_cc_sm8150_probe(struct platform_device *pdev)
 	/* Keep VIDEO_CC_XO_CLK ALWAYS-ON */
 	regmap_update_bits(regmap, 0x984, 0x1, 0x1);
 
+	venus_gdsc.defer_boot_off = defer_boot_off;
+	vcodec0_gdsc.defer_boot_off = defer_boot_off;
+	vcodec1_gdsc.defer_boot_off = defer_boot_off;
 	ret = qcom_cc_really_probe(&pdev->dev, &video_cc_sm8150_desc, regmap);
 
 	pm_runtime_put_sync(&pdev->dev);
