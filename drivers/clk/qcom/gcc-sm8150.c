@@ -3723,6 +3723,55 @@ static const struct qcom_reset_map gcc_sm8150_resets[] = {
 	[GCC_VIDEO_AXI1_CLK_BCR] = { 0xb028, 2 },
 };
 
+static struct gdsc hlos1_vote_aggre_noc_mmu_audio_tbu_gdsc = {
+	.gdscr = 0x7d040,
+	.pd.name = "hlos1_vote_aggre_noc_mmu_audio_tbu_gdsc",
+	.pwrsts = PWRSTS_OFF_ON,
+	.flags = VOTABLE | KEEP_WAIT_TIMES,
+};
+
+static struct gdsc hlos1_vote_aggre_noc_mmu_tbu1_gdsc = {
+	.gdscr = 0x7d044,
+	.pd.name = "hlos1_vote_aggre_noc_mmu_tbu1_gdsc",
+	.pwrsts = PWRSTS_OFF_ON,
+	.flags = VOTABLE | KEEP_WAIT_TIMES,
+};
+
+static struct gdsc hlos1_vote_aggre_noc_mmu_tbu2_gdsc = {
+	.gdscr = 0x7d048,
+	.pd.name = "hlos1_vote_aggre_noc_mmu_tbu2_gdsc",
+	.pwrsts = PWRSTS_OFF_ON,
+	.flags = VOTABLE | KEEP_WAIT_TIMES,
+};
+
+static struct gdsc hlos1_vote_aggre_noc_mmu_pcie_tbu_gdsc = {
+	.gdscr = 0x7d04c,
+	.pd.name = "hlos1_vote_aggre_noc_mmu_pcie_tbu_gdsc",
+	.pwrsts = PWRSTS_OFF_ON,
+	.flags = VOTABLE | KEEP_WAIT_TIMES,
+};
+
+static struct gdsc hlos1_vote_mmnoc_mmu_tbu_hf0_gdsc = {
+	.gdscr = 0x7d050,
+	.pd.name = "hlos1_vote_mmnoc_mmu_tbu_hf0_gdsc",
+	.pwrsts = PWRSTS_OFF_ON,
+	.flags = VOTABLE | KEEP_WAIT_TIMES,
+};
+
+static struct gdsc hlos1_vote_mmnoc_mmu_tbu_sf_gdsc = {
+	.gdscr = 0x7d054,
+	.pd.name = "hlos1_vote_mmnoc_mmu_tbu_sf_gdsc",
+	.pwrsts = PWRSTS_OFF_ON,
+	.flags = VOTABLE | KEEP_WAIT_TIMES,
+};
+
+static struct gdsc hlos1_vote_mmnoc_mmu_tbu_hf1_gdsc = {
+	.gdscr = 0x7d058,
+	.pd.name = "hlos1_vote_mmnoc_mmu_tbu_hf1_gdsc",
+	.pwrsts = PWRSTS_OFF_ON,
+	.flags = VOTABLE | KEEP_WAIT_TIMES,
+};
+
 static struct gdsc *gcc_sm8150_gdscs[] = {
 	[EMAC_GDSC] = &emac_gdsc,
 	[PCIE_0_GDSC] = &pcie_0_gdsc,
@@ -3731,6 +3780,13 @@ static struct gdsc *gcc_sm8150_gdscs[] = {
 	[UFS_PHY_GDSC] = &ufs_phy_gdsc,
 	[USB30_PRIM_GDSC] = &usb30_prim_gdsc,
 	[USB30_SEC_GDSC] = &usb30_sec_gdsc,
+	[HLOS1_VOTE_AGGRE_NOC_MMU_AUDIO_TBU_GDSC] = &hlos1_vote_aggre_noc_mmu_audio_tbu_gdsc,
+	[HLOS1_VOTE_AGGRE_NOC_MMU_TBU1_GDSC] = &hlos1_vote_aggre_noc_mmu_tbu1_gdsc,
+	[HLOS1_VOTE_AGGRE_NOC_MMU_TBU2_GDSC] = &hlos1_vote_aggre_noc_mmu_tbu2_gdsc,
+	[HLOS1_VOTE_AGGRE_NOC_MMU_PCIE_TBU_GDSC] = &hlos1_vote_aggre_noc_mmu_pcie_tbu_gdsc,
+	[HLOS1_VOTE_MMNOC_MMU_TBU_HF0_GDSC] = &hlos1_vote_mmnoc_mmu_tbu_hf0_gdsc,
+	[HLOS1_VOTE_MMNOC_MMU_TBU_SF_GDSC] = &hlos1_vote_mmnoc_mmu_tbu_sf_gdsc,
+	[HLOS1_VOTE_MMNOC_MMU_TBU_HF1_GDSC] = &hlos1_vote_mmnoc_mmu_tbu_hf1_gdsc,
 };
 
 static const struct clk_rcg_dfs_data gcc_dfs_clocks[] = {
@@ -3782,6 +3838,8 @@ MODULE_DEVICE_TABLE(of, gcc_sm8150_match_table);
 
 static int gcc_sm8150_probe(struct platform_device *pdev)
 {
+	struct qcom_cc_desc desc = gcc_sm8150_desc;
+	struct device_node *tbu_np __free(device_node) = NULL;
 	struct regmap *regmap;
 	unsigned int val;
 	int ret;
@@ -3813,7 +3871,12 @@ static int gcc_sm8150_probe(struct platform_device *pdev)
 	if (ret)
 		dev_err_probe(&pdev->dev, ret, "Failed to register with DFS!\n");
 
-	return qcom_cc_really_probe(&pdev->dev, &gcc_sm8150_desc, regmap);
+	/* Leave the extra vote registers alone on boards without TBU devices. */
+	tbu_np = of_find_compatible_node(NULL, NULL, "qcom,sm8150-tbu");
+	if (!tbu_np)
+		desc.num_gdscs = HLOS1_VOTE_AGGRE_NOC_MMU_AUDIO_TBU_GDSC;
+
+	return qcom_cc_really_probe(&pdev->dev, &desc, regmap);
 }
 
 static struct platform_driver gcc_sm8150_driver = {

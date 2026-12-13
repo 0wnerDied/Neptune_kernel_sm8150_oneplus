@@ -464,6 +464,9 @@ static int gdsc_init(struct gdsc *sc)
 		sc->en_few_wait_val << EN_FEW_WAIT_SHIFT |
 		sc->clk_dis_wait_val << CLK_DIS_WAIT_SHIFT;
 
+	if (sc->flags & KEEP_WAIT_TIMES)
+		mask = HW_CONTROL_MASK | SW_OVERRIDE_MASK;
+
 	ret = regmap_update_bits(sc->regmap, sc->gdscr, mask, val);
 	if (ret)
 		return ret;
