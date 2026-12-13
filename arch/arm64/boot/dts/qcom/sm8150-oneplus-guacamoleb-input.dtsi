@@ -40,6 +40,16 @@
 
 /delete-node/ &touchscreen;
 
+&touch_vdd {
+	/* The S3706B driver asserts reset and enables VDD before VIO. */
+	/delete-property/ regulator-boot-on;
+};
+
+&touch_reset_state {
+	/delete-property/ bias-disable;
+	bias-pull-up;
+};
+
 &i2c17 {
 	touchscreen: touchscreen@20 {
 		compatible = "syna,rmi4-s3706b", "syna,rmi4-i2c";

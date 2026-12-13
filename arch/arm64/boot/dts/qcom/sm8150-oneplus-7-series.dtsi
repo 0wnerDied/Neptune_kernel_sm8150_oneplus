@@ -1958,6 +1958,7 @@
 		function = "gpio";
 		drive-strength = <8>;
 		bias-disable;
+		output-disable;
 	};
 
 	touch_reset_state: touch-reset-state {
@@ -1971,7 +1972,7 @@
 		pins = "gpio119";
 		function = "gpio";
 		drive-strength = <8>;
-		bias-disable;
+		bias-pull-up;
 	};
 
 	qup_uart13_default: qup-uart13-default-state {
