@@ -1090,6 +1090,15 @@ static int ufs_qcom_pwr_change_notify(struct ufs_hba *hba,
 
 		ufs_qcom_icc_update_bw(host);
 
+		/* Downstream PHY tuning depends on the UFS host revision. */
+		if (system_state < SYSTEM_RUNNING && oneplus_sm8150_machine() &&
+		    of_device_is_compatible(hba->dev->of_node, "qcom,sm8150-ufshc"))
+			dev_info(hba->dev, "host %u.%u.%u gear %u/%u lanes %u/%u rate %u\n",
+				 host->hw_ver.major, host->hw_ver.minor, host->hw_ver.step,
+				 dev_req_params->gear_rx, dev_req_params->gear_tx,
+				 dev_req_params->lane_rx, dev_req_params->lane_tx,
+				 dev_req_params->hs_rate);
+
 		/* disable the device ref clock if entered PWM mode */
 		if (ufshcd_is_hs_mode(&hba->pwr_info) &&
 			!ufshcd_is_hs_mode(dev_req_params))
