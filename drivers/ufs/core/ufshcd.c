@@ -3128,6 +3128,15 @@ static inline void ufshcd_trace_discovery(struct scsi_cmnd *cmd, const char *sta
 		return;
 
 	switch (cmd->cmnd[0]) {
+	case READ_6:
+	case READ_10:
+	case READ_16:
+		ramoops_boot_trace("UFS %s lun=%llu tag=%d op=%#x sec=%llu len=%u rc=%#x us=%lld\n",
+				   stage, cmd->device->lun, scsi_cmd_to_rq(cmd)->tag,
+				   cmd->cmnd[0], (u64)scsi_get_sector(cmd), scsi_bufflen(cmd),
+				   cmd->result, ktime_to_us(ktime_get()));
+		break;
+	case REPORT_LUNS:
 	case INQUIRY:
 	case TEST_UNIT_READY:
 	case READ_CAPACITY:
