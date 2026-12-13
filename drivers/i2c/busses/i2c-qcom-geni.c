@@ -596,8 +596,8 @@ static void i2c_gpi_cb_result(void *cb, const struct dmaengine_result *result)
 		gi2c->err = -EIO;
 	} else if (result->residue) {
 		dev_dbg(gi2c->se.dev, "DMA xfer has pending: %d\n", result->residue);
-		/* Never copy a short read from a reused receive buffer. */
-		if (gi2c->window[0].buf && gi2c->cur && (gi2c->cur->flags & I2C_M_RD))
+		/* A partial read cannot satisfy the I2C message. */
+		if (gi2c->cur && (gi2c->cur->flags & I2C_M_RD))
 			gi2c->err = -EIO;
 	}
 
