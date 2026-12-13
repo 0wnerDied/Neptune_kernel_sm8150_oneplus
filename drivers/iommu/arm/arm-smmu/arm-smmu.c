@@ -2570,13 +2570,14 @@ static int __init arm_smmu_init(void)
 {
 	int ret;
 
-	ret = platform_driver_register(&arm_smmu_driver);
+	/* An implementation may populate its child devices during probe. */
+	ret = arm_smmu_impl_module_init();
 	if (ret)
 		return ret;
 
-	ret = arm_smmu_impl_module_init();
+	ret = platform_driver_register(&arm_smmu_driver);
 	if (ret)
-		platform_driver_unregister(&arm_smmu_driver);
+		arm_smmu_impl_module_exit();
 
 	return ret;
 }
@@ -2584,8 +2585,8 @@ module_init(arm_smmu_init);
 
 static void __exit arm_smmu_exit(void)
 {
-	arm_smmu_impl_module_exit();
 	platform_driver_unregister(&arm_smmu_driver);
+	arm_smmu_impl_module_exit();
 }
 module_exit(arm_smmu_exit);
 

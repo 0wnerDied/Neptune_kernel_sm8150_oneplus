@@ -237,7 +237,7 @@ int __init arm_smmu_impl_module_init(void)
 	return 0;
 }
 
-void __exit arm_smmu_impl_module_exit(void)
+void arm_smmu_impl_module_exit(void)
 {
 	if (IS_ENABLED(CONFIG_ARM_SMMU_QCOM))
 		qcom_smmu_module_exit();

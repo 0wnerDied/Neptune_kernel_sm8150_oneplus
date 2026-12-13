@@ -5,9 +5,11 @@
 
 #include <linux/acpi.h>
 #include <linux/adreno-smmu-priv.h>
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/interconnect.h>
 #include <linux/of_device.h>
+#include <linux/of_platform.h>
 #include <linux/once_lite.h>
 #include <linux/oneplus/guacamole.h>
 #include <linux/firmware/qcom/qcom_scm.h>
@@ -517,15 +519,28 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 static int qcom_smmu_cfg_probe(struct arm_smmu_device *smmu)
 {
 	struct qcom_smmu *qsmmu = to_qcom_smmu(smmu);
+	struct device *dev = smmu->dev;
 	unsigned int last_s2cr;
 	u32 reg;
 	u32 smr;
-	int i;
+	int i, ret;
 
-	/* OnePlus firmware uses three levels for 4K apps SMMU page tables. */
-	if (IS_ENABLED(CONFIG_ARM64_4K_PAGES) && oneplus_sm8150_machine() &&
-	    of_device_is_compatible(smmu->dev->of_node, "qcom,sm8150-smmu-500"))
-		smmu->va_size = min(smmu->va_size, 39UL);
+	if (oneplus_sm8150_machine() &&
+	    of_device_is_compatible(dev->of_node, "qcom,sm8150-smmu-500")) {
+		/* OnePlus firmware uses three levels for 4K apps SMMU page tables. */
+		if (IS_ENABLED(CONFIG_ARM64_4K_PAGES))
+			smmu->va_size = min(smmu->va_size, 39UL);
+
+		if (of_get_available_child_count(dev->of_node)) {
+			ret = guacamole_select_tbus(dev->of_node);
+			if (ret)
+				return dev_err_probe(dev, ret, "cannot select TBU routing\n");
+
+			ret = devm_of_platform_populate(dev);
+			if (ret)
+				return dev_err_probe(dev, ret, "cannot register TBUs\n");
+		}
+	}
 
 	/*
 	 * MSM8998 LPASS SMMU reports 13 context banks, but accessing
@@ -918,10 +933,119 @@ static struct acpi_platform_list qcom_acpi_platlist[] = {
 };
 #endif
 
+struct sm8150_tbu {
+	struct icc_path *path;
+	struct clk *clk;
+};
+
+static int qcom_smmu_tbu_runtime_resume(struct device *dev)
+{
+	struct sm8150_tbu *tbu = dev_get_drvdata(dev);
+	int ret;
+
+	if (!tbu)
+		return 0;
+
+	ret = icc_set_bw(tbu->path, 0, MBps_to_icc(1));
+	if (ret)
+		return ret;
+
+	ret = clk_prepare_enable(tbu->clk);
+	if (ret)
+		icc_set_bw(tbu->path, 0, 0);
+	return ret;
+}
+
+static int qcom_smmu_tbu_runtime_suspend(struct device *dev)
+{
+	struct sm8150_tbu *tbu = dev_get_drvdata(dev);
+	int ret;
+
+	if (!tbu)
+		return 0;
+
+	/* Let asynchronous storage discovery finish before dropping boot votes. */
+	if (READ_ONCE(system_state) < SYSTEM_RUNNING) {
+		pm_runtime_mark_last_busy(dev);
+		return -EAGAIN;
+	}
+
+	ret = icc_set_bw(tbu->path, 0, 0);
+	if (ret)
+		return ret;
+
+	clk_disable_unprepare(tbu->clk);
+	return 0;
+}
+
+static const struct dev_pm_ops qcom_smmu_tbu_pm_ops = {
+	RUNTIME_PM_OPS(qcom_smmu_tbu_runtime_suspend, qcom_smmu_tbu_runtime_resume, NULL)
+};
+
+static void qcom_sm8150_tbu_release(void *data)
+{
+	struct device *dev = data;
+	struct sm8150_tbu *tbu = dev_get_drvdata(dev);
+
+	if (!pm_runtime_status_suspended(dev)) {
+		clk_disable_unprepare(tbu->clk);
+		pm_runtime_set_suspended(dev);
+	}
+}
+
+static int qcom_sm8150_tbu_probe(struct device *dev)
+{
+	struct sm8150_tbu *tbu;
+	u32 sid;
+	int ret;
+
+	ret = of_property_read_u32_index(dev->of_node, "qcom,stream-id-range", 1, &sid);
+	if (ret)
+		return ret;
+
+	tbu = devm_kzalloc(dev, sizeof(*tbu), GFP_KERNEL);
+	if (!tbu)
+		return -ENOMEM;
+	tbu->path = devm_of_icc_get(dev, NULL);
+	if (IS_ERR_OR_NULL(tbu->path))
+		return dev_err_probe(dev, PTR_ERR(tbu->path) ?: -ENODEV,
+				     "cannot get TBU path\n");
+	tbu->clk = devm_clk_get_optional(dev, NULL);
+	if (IS_ERR(tbu->clk))
+		return dev_err_probe(dev, PTR_ERR(tbu->clk), "cannot get TBU clock\n");
+	dev_set_drvdata(dev, tbu);
+
+	if (!IS_ENABLED(CONFIG_PM)) {
+		ret = qcom_smmu_tbu_runtime_resume(dev);
+		if (ret)
+			return ret;
+	}
+
+	ret = devm_add_action_or_reset(dev, qcom_sm8150_tbu_release, dev);
+	if (ret)
+		return ret;
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		return ret;
+
+	pm_runtime_set_autosuspend_delay(dev, MSEC_PER_SEC);
+	pm_runtime_use_autosuspend(dev);
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "cannot power TBU\n");
+	pm_runtime_put_autosuspend(dev);
+	dev_info(dev, "TBU SID %#x active\n", sid);
+	return 0;
+}
+
 static int qcom_smmu_tbu_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	int ret;
+
+	/* SM8150 firmware does not allow halting the PCIe TBU for ATOS. */
+	if (of_device_is_compatible(dev->of_node, "qcom,sm8150-tbu"))
+		return qcom_sm8150_tbu_probe(dev);
 
 	if (IS_ENABLED(CONFIG_ARM_SMMU_QCOM_DEBUG)) {
 		ret = qcom_tbu_probe(pdev);
@@ -940,6 +1064,7 @@ static int qcom_smmu_tbu_probe(struct platform_device *pdev)
 static const struct of_device_id qcom_smmu_tbu_of_match[] = {
 	{ .compatible = "qcom,sc7280-tbu" },
 	{ .compatible = "qcom,sdm845-tbu" },
+	{ .compatible = "qcom,sm8150-tbu" },
 	{ .compatible = "" }
 };
 
@@ -947,6 +1072,7 @@ static struct platform_driver qcom_smmu_tbu_driver = {
 	.driver = {
 		.name           = "qcom_tbu",
 		.of_match_table = qcom_smmu_tbu_of_match,
+		.pm = pm_ptr(&qcom_smmu_tbu_pm_ops),
 	},
 	.probe = qcom_smmu_tbu_probe,
 };
@@ -985,7 +1111,7 @@ int __init qcom_smmu_module_init(void)
 	return platform_driver_register(&qcom_smmu_tbu_driver);
 }
 
-void __exit qcom_smmu_module_exit(void)
+void qcom_smmu_module_exit(void)
 {
 	platform_driver_unregister(&qcom_smmu_tbu_driver);
 }
