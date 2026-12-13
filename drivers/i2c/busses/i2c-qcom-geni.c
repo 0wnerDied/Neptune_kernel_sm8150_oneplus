@@ -16,6 +16,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/soc/qcom/geni-se.h>
@@ -128,6 +129,7 @@ struct geni_i2c_dev {
 	bool no_dma;
 	bool gpi_mode;
 	bool gpi_needs_reset;
+	struct geni_i2c_gpi_buf window[2];
 	const struct geni_i2c_desc *dev_data;
 };
 
@@ -592,6 +594,9 @@ static void i2c_gpi_cb_result(void *cb, const struct dmaengine_result *result)
 		gi2c->err = -EIO;
 	} else if (result->residue) {
 		dev_dbg(gi2c->se.dev, "DMA xfer has pending: %d\n", result->residue);
+		/* Never copy a short read from a reused receive buffer. */
+		if (gi2c->window[0].buf && gi2c->cur && (gi2c->cur->flags & I2C_M_RD))
+			gi2c->err = -EIO;
 	}
 
 	complete(&gi2c->done);
@@ -645,11 +650,25 @@ static int geni_i2c_gpi_submit(struct geni_i2c_dev *gi2c, struct dma_slave_confi
 	return dma_submit_error(dmaengine_submit(desc));
 }
 
+static bool geni_i2c_use_windows(struct geni_i2c_dev *gi2c, struct i2c_msg *msgs, int num)
+{
+	if (!gi2c->window[0].buf || num < 1 || num > ARRAY_SIZE(gi2c->window))
+		return false;
+
+	for (int i = 0; i < num; i++)
+		if (!msgs[i].len || msgs[i].len > PAGE_SIZE)
+			return false;
+
+	/* The adapter lock serializes transfers, but messages share a batch. */
+	return num == 1 || ((msgs[0].flags ^ msgs[1].flags) & I2C_M_RD);
+}
+
 static int geni_i2c_gpi_xfer(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[], int num)
 {
 	struct dma_slave_config config = {};
 	struct gpi_i2c_config peripheral = {};
 	struct geni_i2c_gpi_buf local[2], *buf = local;
+	bool windows = geni_i2c_use_windows(gi2c, msgs, num);
 	bool batch = true;
 	int i, ret, mapped = 0, completed = 0;
 	const struct geni_i2c_clk_fld *itr = gi2c->clk_fld;
@@ -696,6 +715,20 @@ static int geni_i2c_gpi_xfer(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[], i
 	 */
 	for (i = 0; i < num; i++) {
 		struct i2c_msg *msg = &msgs[i];
+
+		if (windows) {
+			bool read = msg->flags & I2C_M_RD;
+
+			buf[i] = gi2c->window[read];
+			if (!read) {
+				dma_sync_single_for_cpu(gi2c->wrapper_dev, buf[i].addr,
+							msg->len, buf[i].dir);
+				memcpy(buf[i].buf, msg->buf, msg->len);
+			}
+			dma_sync_single_for_device(gi2c->wrapper_dev, buf[i].addr,
+						   msg->len, buf[i].dir);
+			continue;
+		}
 
 		buf[i].buf = i2c_get_dma_safe_msg_buf(msg, 1);
 		if (!buf[i].buf) {
@@ -765,6 +798,17 @@ terminate:
 	    dmaengine_terminate_sync(gi2c->rx_c))
 		gi2c->gpi_needs_reset = true;
 unmap:
+	if (windows) {
+		for (i = 0; i < completed; i++) {
+			if (buf[i].dir != DMA_FROM_DEVICE)
+				continue;
+			dma_sync_single_for_cpu(gi2c->wrapper_dev, buf[i].addr,
+						msgs[i].len, buf[i].dir);
+			memcpy(msgs[i].buf, buf[i].buf, msgs[i].len);
+		}
+		return ret;
+	}
+
 	for (i = mapped - 1; i >= 0; i--)
 		dma_unmap_single(gi2c->wrapper_dev, buf[i].addr, msgs[i].len, buf[i].dir);
 
@@ -844,6 +888,35 @@ static const struct i2c_algorithm geni_i2c_algo = {
 	.functionality = geni_i2c_func,
 };
 
+static void geni_i2c_free_windows(struct geni_i2c_dev *gi2c)
+{
+	for (int i = 0; i < ARRAY_SIZE(gi2c->window); i++) {
+		struct geni_i2c_gpi_buf *win = &gi2c->window[i];
+
+		if (win->buf)
+			dma_free_noncoherent(gi2c->wrapper_dev, PAGE_SIZE, win->buf,
+					     win->addr, win->dir);
+		win->buf = NULL;
+	}
+}
+
+static void geni_i2c_alloc_windows(struct geni_i2c_dev *gi2c)
+{
+	/* Keep independent QUP2 mappings across register reads and repeated STARTs. */
+	for (int i = 0; i < ARRAY_SIZE(gi2c->window); i++) {
+		struct geni_i2c_gpi_buf *win = &gi2c->window[i];
+
+		win->dir = i ? DMA_FROM_DEVICE : DMA_TO_DEVICE;
+		win->buf = dma_alloc_noncoherent(gi2c->wrapper_dev, PAGE_SIZE, &win->addr,
+						 win->dir, GFP_KERNEL);
+		if (!win->buf) {
+			geni_i2c_free_windows(gi2c);
+			dev_warn(gi2c->se.dev, "using per-message GPI mappings\n");
+			return;
+		}
+	}
+}
+
 static void release_gpi_dma(struct geni_i2c_dev *gi2c)
 {
 	if (gi2c->rx_c)
@@ -851,6 +924,8 @@ static void release_gpi_dma(struct geni_i2c_dev *gi2c)
 
 	if (gi2c->tx_c)
 		dma_release_channel(gi2c->tx_c);
+
+	geni_i2c_free_windows(gi2c);
 }
 
 static int setup_gpi_dma(struct geni_i2c_dev *gi2c)
@@ -1065,6 +1140,14 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	ret = geni_i2c_init(gi2c);
 	if (ret < 0)
 		return ret;
+
+	if (gi2c->gpi_mode && oneplus_sm8150_machine()) {
+		struct device_node *touch __free(device_node) =
+			of_get_child_by_name(dev->of_node, "touchscreen");
+
+		if (of_device_is_available(touch))
+			geni_i2c_alloc_windows(gi2c);
+	}
 
 	ret = i2c_add_adapter(&gi2c->adap);
 	if (ret) {
