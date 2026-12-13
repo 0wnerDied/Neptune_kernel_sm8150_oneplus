@@ -256,6 +256,14 @@ properties:
       - description: Path for SMMU register access.
       - description: System TCU path to memory for page table walks.
 
+  '#address-cells':
+    const: 2
+
+  '#size-cells':
+    const: 2
+
+  ranges: true
+
   nvidia,memory-controller:
     description: |
       A phandle to the memory controller on NVIDIA Tegra186 and later SoCs.
@@ -267,6 +275,13 @@ properties:
       enabled for any given device.
     $ref: /schemas/types.yaml#/definitions/phandle
 
+patternProperties:
+  '^tbu@[0-9a-f]+$':
+    $ref: qcom,tbu.yaml#
+    properties:
+      compatible:
+        const: qcom,sm8150-tbu
+
 required:
   - compatible
   - reg
@@ -277,6 +292,22 @@ required:
 additionalProperties: false
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: qcom,sm8150-smmu-500
+    then:
+      dependencies:
+        ranges: ['#address-cells', '#size-cells']
+    else:
+      properties:
+        '#address-cells': false
+        '#size-cells': false
+        ranges: false
+      patternProperties:
+        '^tbu@[0-9a-f]+$': false
+
   - if:
       properties:
         compatible:
