@@ -5,6 +5,7 @@
 
 #include <linux/clk-provider.h>
 #include <linux/module.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
@@ -240,6 +241,7 @@ MODULE_DEVICE_TABLE(of, video_cc_sm8150_match_table);
 
 static int video_cc_sm8150_probe(struct platform_device *pdev)
 {
+	bool defer_boot_off = oneplus_sm8150_machine();
 	struct regmap *regmap;
 	int ret;
 
@@ -262,6 +264,9 @@ static int video_cc_sm8150_probe(struct platform_device *pdev)
 	/* Keep VIDEO_CC_XO_CLK ALWAYS-ON */
 	regmap_update_bits(regmap, 0x984, 0x1, 0x1);
 
+	venus_gdsc.defer_boot_off = defer_boot_off;
+	vcodec0_gdsc.defer_boot_off = defer_boot_off;
+	vcodec1_gdsc.defer_boot_off = defer_boot_off;
 	ret = qcom_cc_really_probe(&pdev->dev, &video_cc_sm8150_desc, regmap);
 
 	pm_runtime_put_sync(&pdev->dev);
