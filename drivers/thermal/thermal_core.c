@@ -378,13 +378,21 @@ static void move_to_trips_high(struct thermal_zone_device *tz,
 			       struct thermal_trip_desc *td)
 {
 	td->threshold = td->trip.temperature;
+	if (td->trip.flags & THERMAL_TRIP_FLAG_LOW)
+		td->threshold += td->trip.hysteresis;
+
 	move_trip_to_sorted_list(td, &tz->trips_high);
 }
 
 static void move_to_trips_reached(struct thermal_zone_device *tz,
 				  struct thermal_trip_desc *td)
 {
-	td->threshold = td->trip.temperature - td->trip.hysteresis;
+	/* The falling edge fires strictly below the armed threshold. */
+	if (td->trip.flags & THERMAL_TRIP_FLAG_LOW)
+		td->threshold = td->trip.temperature + 1;
+	else
+		td->threshold = td->trip.temperature - td->trip.hysteresis;
+
 	move_trip_to_sorted_list(td, &tz->trips_reached);
 }
 
@@ -413,6 +421,9 @@ static void thermal_trip_crossed(struct thermal_zone_device *tz,
 				 bool upward)
 {
 	const struct thermal_trip *trip = &td->trip;
+
+	if (trip->flags & THERMAL_TRIP_FLAG_LOW)
+		upward = !upward;
 
 	if (upward) {
 		if (trip->type == THERMAL_TRIP_PASSIVE)
@@ -1324,19 +1335,20 @@ static void thermal_zone_device_init(struct thermal_zone_device *tz)
 		list_for_each_entry(instance, &td->thermal_instances, trip_node)
 			instance->initialized = false;
 	}
-	/*
-	 * At this point, all valid trips need to be moved to trips_high so that
-	 * mitigation can be started if the zone temperature is above them.
-	 */
+	/* Arm the falling edge first for cold mitigation. */
 	list_for_each_entry_safe(td, next, &tz->trips_invalid, list_node) {
-		if (td->trip.temperature != THERMAL_TEMP_INVALID)
+		if (td->trip.temperature == THERMAL_TEMP_INVALID)
+			continue;
+		if (td->trip.flags & THERMAL_TRIP_FLAG_LOW)
+			move_to_trips_reached(tz, td);
+		else
 			move_to_trips_high(tz, td);
 	}
 	/* The trips_reached list may not be empty during system resume. */
 	list_for_each_entry_safe(td, next, &tz->trips_reached, list_node) {
 		if (td->trip.temperature == THERMAL_TEMP_INVALID)
 			move_to_trips_invalid(tz, td);
-		else
+		else if (!(td->trip.flags & THERMAL_TRIP_FLAG_LOW))
 			move_to_trips_high(tz, td);
 	}
 }

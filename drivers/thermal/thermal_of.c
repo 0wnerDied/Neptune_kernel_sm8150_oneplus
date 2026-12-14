@@ -86,7 +86,16 @@ static int thermal_of_populate_trip(struct device_node *np,
 		return ret;
 	}
 
-	trip->flags = THERMAL_TRIP_FLAG_RW_TEMP;
+	if (of_property_read_bool(np, "qcom,tracks-low")) {
+		if (trip->type != THERMAL_TRIP_ACTIVE ||
+		    trip->temperature <= THERMAL_TEMP_INVALID ||
+		    trip->hysteresis <= 0 ||
+		    trip->temperature > INT_MAX - trip->hysteresis)
+			return -EINVAL;
+		trip->flags = THERMAL_TRIP_FLAG_LOW;
+	} else {
+		trip->flags = THERMAL_TRIP_FLAG_RW_TEMP;
+	}
 
 	trip->priv = np;
 

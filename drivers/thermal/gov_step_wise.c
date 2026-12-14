@@ -35,7 +35,7 @@ static unsigned long get_target_state(struct thermal_instance *instance,
 	struct thermal_cooling_device *cdev = instance->cdev;
 	unsigned long cur_state;
 
-	if (instance->lower == instance->upper)
+	if (instance->lower == instance->upper || instance->trip->flags & THERMAL_TRIP_FLAG_LOW)
 		return throttle ? instance->upper : THERMAL_NO_TARGET;
 
 	/*
@@ -88,6 +88,9 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz,
 	enum thermal_trend trend = get_tz_trend(tz, trip);
 	int trip_id = thermal_zone_trip_id(tz, trip);
 	struct thermal_instance *instance;
+
+	if (trip->flags & THERMAL_TRIP_FLAG_LOW)
+		throttle = !throttle;
 
 	if (throttle)
 		trace_thermal_zone_trip(tz, trip_id, trip->type);
