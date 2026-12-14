@@ -10,6 +10,7 @@
 #define _DPU_CRTC_H_
 
 #include <linux/kthread.h>
+#include <linux/workqueue.h>
 #include <drm/msm_dpu.h>
 #include <drm/drm_crtc.h>
 #include "dpu_kms.h"
@@ -132,6 +133,7 @@ struct dpu_crtc_frame_event {
  * @drm_requested_vblank : Whether vblanks have been enabled in the encoder
  * @property_info : Opaque structure for generic property support
  * @property_defaults : Array of default values for generic property support
+ * @boot_report   : early scanout samples for the OnePlus boot console
  * @vblank_cb_count : count of vblank callback since last reset
  * @play_count    : frame count between crtc enable and disable
  * @vblank_cb_time  : ktime at vblank count reset
@@ -163,6 +165,7 @@ struct dpu_crtc {
 	struct drm_pending_vblank_event *event;
 	u32 vsync_count;
 
+	struct delayed_work boot_report;
 	u32 vblank_cb_count;
 	u64 play_count;
 	ktime_t vblank_cb_time;

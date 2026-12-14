@@ -23,6 +23,7 @@
 #include <drm/drm_crtc.h>
 #include <drm/drm_flip_work.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_mode.h>
 #include <drm/drm_modeset_lock.h>
 #include <drm/drm_probe_helper.h>
@@ -48,6 +49,7 @@
 
 /* timeout in ms waiting for frame done */
 #define DPU_CRTC_FRAME_DONE_TIMEOUT_MS	60
+#define DPU_BOOT_REPORT_SECONDS		60
 
 #define	CONVERT_S3_15(val) \
 	(((((u64)val) & ~BIT_ULL(63)) >> 17) & GENMASK_ULL(17, 0))
@@ -2489,8 +2491,40 @@ static int _dpu_crtc_init_debugfs(struct drm_crtc *crtc)
 }
 #endif /* CONFIG_DEBUG_FS */
 
+static void dpu_crtc_boot_report(struct work_struct *work)
+{
+	struct dpu_crtc *dpu_crtc = container_of(to_delayed_work(work),
+						 struct dpu_crtc, boot_report);
+	struct drm_crtc *crtc = &dpu_crtc->base;
+	u64 frames = READ_ONCE(dpu_crtc->play_count);
+
+	/* Sample software counters even when no further commit can run. */
+	if (!drm_crtc_index(crtc) || frames)
+		drm_notice(crtc->dev, "boot CRTC %u on=%u kickoff=%llu pending=%d vblank=%u\n",
+			   crtc->base.id, READ_ONCE(dpu_crtc->enabled), frames,
+			   atomic_read(&dpu_crtc->frame_pending),
+			   READ_ONCE(dpu_crtc->vblank_cb_count));
+
+	if (ktime_get_boottime_seconds() < DPU_BOOT_REPORT_SECONDS)
+		schedule_delayed_work(&dpu_crtc->boot_report, HZ);
+}
+
+static void dpu_crtc_stop_boot_report(struct drm_device *dev, void *data)
+{
+	cancel_delayed_work_sync(data);
+}
+
 static int dpu_crtc_late_register(struct drm_crtc *crtc)
 {
+	if (crtc->legacy_output_fence_property &&
+	    ktime_get_boottime_seconds() < DPU_BOOT_REPORT_SECONDS) {
+		struct delayed_work *report = &to_dpu_crtc(crtc)->boot_report;
+
+		INIT_DEFERRABLE_WORK(report, dpu_crtc_boot_report);
+		if (!drmm_add_action(crtc->dev, dpu_crtc_stop_boot_report, report))
+			schedule_delayed_work(report, HZ);
+	}
+
 	return _dpu_crtc_init_debugfs(crtc);
 }
 
