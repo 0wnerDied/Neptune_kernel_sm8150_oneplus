@@ -168,6 +168,10 @@ config USB_F_SERIAL
 config USB_F_CDEV
 	tristate
 
+config USB_F_DIAG
+	bool
+	select CRC_CCITT
+
 config USB_F_OBEX
 	tristate
 
@@ -270,6 +274,17 @@ config USB_CONFIGFS_F_CDEV
 	  Creating a cser.dun.N or cser.nmea.N instance registers a port.
 	  Opening it waits for the host to select its USB configuration.
 	  Enable this for the serial port bridge on Qualcomm Android devices.
+
+config USB_CONFIGFS_F_DIAG
+	bool "Qualcomm application diagnostic logs on OnePlus 7 and 7 Pro"
+	depends on USB_CONFIGFS=y && QCOM_DIAG_MASKS=y
+	select DIAG_OVER_USB
+	select USB_F_DIAG
+	help
+	  Allow the diag.diag function to carry application log masks
+	  and records from /dev/diag. Logging starts only after the host
+	  selects a configuration containing this function and requests
+	  logs. No commands are routed to the modem or other peripherals.
 
 config USB_CONFIGFS_ACM
 	bool "Abstract Control Model (CDC ACM)"
