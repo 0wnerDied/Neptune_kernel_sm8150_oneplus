@@ -29,6 +29,25 @@ properties:
     description:
       Qualcomm APR (Asynchronous Packet Router)
 
+  cdsp-rm:
+    type: object
+    description: Compute DSP resource manager
+    additionalProperties: false
+    properties:
+      qcom,glink-channels:
+        $ref: /schemas/types.yaml#/definitions/string-array
+        description: Resource manager channel name
+        items:
+          - const: cdsprmglink-apps-dsp
+
+      interconnects:
+        description: CPU L3 cache path for compute DSP frequency requests
+        maxItems: 1
+
+    required:
+      - qcom,glink-channels
+      - interconnects
+
   fastrpc:
     $ref: /schemas/misc/qcom,fastrpc.yaml#
     required:
