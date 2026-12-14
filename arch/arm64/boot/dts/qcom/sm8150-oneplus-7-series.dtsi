@@ -20,6 +20,7 @@
 #undef SM8150_ANDROID_SOC_PATH
 #include "sm8150-oneplus-guacamole-usb-therm.dtsi"
 #include "sm8150-oneplus-guacamole-bcl-soc.dtsi"
+#include "sm8150-oneplus-guacamole-qmi-thermal.dtsi"
 #include "sm8150-oneplus-guacamole-tavil.dtsi"
 #include "sm8150-oneplus-tbu.dtsi"
 #include "sm8150-oneplus-spss.dtsi"
