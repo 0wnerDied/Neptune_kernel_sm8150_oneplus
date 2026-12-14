@@ -213,6 +213,22 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
 	return drm_atomic_helper_check(dev, state);
 }
 
+static void msm_report_flip_timeout(struct drm_crtc *crtc)
+{
+	struct drm_plane *plane;
+	u32 fences = 0;
+
+	/* The commit worker may drop the fence at any time. */
+	drm_atomic_crtc_for_each_plane(plane, crtc)
+		if (READ_ONCE(plane->state->fence))
+			fences |= drm_plane_mask(plane);
+
+	drm_err_ratelimited(crtc->dev,
+			    "[CRTC:%u] flip timeout: fences=%#x hw_done=%d vblank=%llu\n",
+			    crtc->base.id, fences, completion_done(&crtc->state->commit->hw_done),
+			    drm_crtc_vblank_count(crtc));
+}
+
 int msm_atomic_commit(struct drm_device *dev, struct drm_atomic_commit *state,
 		      bool nonblock)
 {
@@ -233,6 +249,8 @@ int msm_atomic_commit(struct drm_device *dev, struct drm_atomic_commit *state,
 
 			ret = wait_for_completion_interruptible_timeout(
 				&old->commit->flip_done, msecs_to_jiffies(100));
+			if (!ret)
+				msm_report_flip_timeout(crtc);
 			if (ret <= 0)
 				return ret ?: -EBUSY;
 		}
