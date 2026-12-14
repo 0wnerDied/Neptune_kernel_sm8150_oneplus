@@ -98,6 +98,10 @@ static int dsi_get_version(const void __iomem *base, u32 *major, u32 *minor)
 #define DSI_ERR_STATE_INTERLEAVE_OP_CONTENTION	0x0010
 #define DSI_ERR_STATE_PLL_UNLOCKED		0x0020
 
+#define DSI_IRQ_MASKS (DSI_IRQ_MASK_CMD_DMA_DONE | DSI_IRQ_MASK_CMD_MDP_DONE | \
+		       DSI_IRQ_MASK_VIDEO_DONE | DSI_IRQ_MASK_BTA_DONE | \
+		       DSI_IRQ_MASK_ERROR)
+
 #define DSI_CLK_CTRL_ENABLE_CLKS	\
 		(DSI_CLK_CTRL_AHBS_HCLK_ON | DSI_CLK_CTRL_AHBM_SCLK_ON | \
 		DSI_CLK_CTRL_PCLK_ON | DSI_CLK_CTRL_DSICLK_ON | \
@@ -801,6 +805,8 @@ static void dsi_intr_ctrl(struct msm_dsi_host *msm_host, u32 mask, int enable)
 
 	spin_lock_irqsave(&msm_host->intr_lock, flags);
 	intr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
+	/* Each mask sits one bit above its write-one-to-clear status. */
+	intr &= ~((DSI_IRQ_MASKS & ~mask) >> 1);
 
 	if (enable)
 		intr |= mask;
@@ -1849,8 +1855,7 @@ static void dsi_host_hold_boot_link(struct msm_dsi_host *msm_host)
 		goto disable_supplies;
 
 	/* Acknowledge firmware status and leave DSI masked until pre-enable. */
-	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE | DSI_IRQ_MASK_CMD_MDP_DONE |
-		      DSI_IRQ_MASK_VIDEO_DONE | DSI_IRQ_MASK_BTA_DONE | DSI_IRQ_MASK_ERROR, 0);
+	dsi_intr_ctrl(msm_host, DSI_IRQ_MASKS, 0);
 
 	WRITE_ONCE(msm_host->boot_link_held, true);
 	msm_dsi_phy_release_boot_pll(msm_dsi->phy);
@@ -2619,7 +2624,7 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 		if (ret < 2) {
 			pr_err("%s: Set max pkt size failed, %d\n",
 				__func__, ret);
-			return -EINVAL;
+			return ret < 0 ? ret : -ECOMM;
 		}
 
 		if (has_readback_ctrl) {
