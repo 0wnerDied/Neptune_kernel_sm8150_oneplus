@@ -798,12 +798,11 @@ int dsi_calc_clk_rate_v2(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 	return 0;
 }
 
-static void dsi_intr_ctrl(struct msm_dsi_host *msm_host, u32 mask, int enable)
+static void dsi_intr_ctrl_locked(struct msm_dsi_host *msm_host, u32 mask, int enable)
 {
 	u32 intr;
-	unsigned long flags;
 
-	spin_lock_irqsave(&msm_host->intr_lock, flags);
+	lockdep_assert_held(&msm_host->intr_lock);
 	intr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
 	/* Each mask sits one bit above its write-one-to-clear status. */
 	intr &= ~((DSI_IRQ_MASKS & ~mask) >> 1);
@@ -816,7 +815,12 @@ static void dsi_intr_ctrl(struct msm_dsi_host *msm_host, u32 mask, int enable)
 	DBG("intr=%x enable=%d", intr, enable);
 
 	dsi_write(msm_host, REG_DSI_INTR_CTRL, intr);
-	spin_unlock_irqrestore(&msm_host->intr_lock, flags);
+}
+
+static void dsi_intr_ctrl(struct msm_dsi_host *msm_host, u32 mask, int enable)
+{
+	guard(spinlock_irqsave)(&msm_host->intr_lock);
+	dsi_intr_ctrl_locked(msm_host, mask, enable);
 }
 
 static inline enum dsi_traffic_mode dsi_get_traffic_mode(const u32 mode_flags)
@@ -1807,7 +1811,7 @@ static void dsi_clk_status(struct msm_dsi_host *msm_host)
 static void dsi_error(struct msm_dsi_host *msm_host)
 {
 	/* disable dsi error interrupt */
-	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 0);
+	dsi_intr_ctrl_locked(msm_host, DSI_IRQ_MASK_ERROR, 0);
 
 	dsi_clk_status(msm_host);
 	dsi_fifo_status(msm_host);
@@ -1818,7 +1822,7 @@ static void dsi_error(struct msm_dsi_host *msm_host)
 
 	/* A readback ACK is already cleared and needs no deferred recovery. */
 	if (!msm_host->err_work_state)
-		dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 1);
+		dsi_intr_ctrl_locked(msm_host, DSI_IRQ_MASK_ERROR, 1);
 	else
 		queue_work(msm_host->workqueue, &msm_host->err_work);
 }
@@ -1835,14 +1839,16 @@ static irqreturn_t dsi_host_irq(int irq, void *ptr)
 	spin_lock_irqsave(&msm_host->intr_lock, flags);
 	isr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
 	dsi_write(msm_host, REG_DSI_INTR_CTRL, isr);
+
+	/* The waiter can reset the FIFO or gate link clocks as soon as it wakes. */
+	if ((isr & DSI_IRQ_ERROR) && (isr & DSI_IRQ_MASK_ERROR))
+		dsi_error(msm_host);
+
 	if ((isr & DSI_IRQ_CMD_DMA_DONE) && (isr & DSI_IRQ_MASK_CMD_DMA_DONE))
 		complete(&msm_host->dma_comp);
 	spin_unlock_irqrestore(&msm_host->intr_lock, flags);
 
 	DBG("isr=0x%x, id=%d", isr, msm_host->id);
-
-	if ((isr & DSI_IRQ_ERROR) && (isr & DSI_IRQ_MASK_ERROR))
-		dsi_error(msm_host);
 
 	if (isr & DSI_IRQ_VIDEO_DONE)
 		complete(&msm_host->video_comp);
@@ -2696,12 +2702,13 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 		}
 
 		/* Count includes the long packet header and CRC, plus any ACK. */
-		if (has_readback_ctrl && !short_response &&
+		if (has_readback_ctrl && (!short_response || msm_host->oneplus_panel) &&
 		    pkt_size + 10 <= FIELD_MAX(DSI_RDBK_DATA_CTRL_COUNT__MASK)) {
+			u32 expected = short_response ? 4 : pkt_size + 6;
 			u32 count = FIELD_GET(DSI_RDBK_DATA_CTRL_COUNT__MASK,
 					      dsi_read(msm_host, REG_DSI_RDBK_DATA_CTRL));
 
-			if (count != pkt_size + 6 && count != pkt_size + 10)
+			if (count != expected && count != expected + 4)
 				return -EMSGSIZE;
 		}
 
