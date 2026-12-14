@@ -4284,13 +4284,16 @@
 					  <&camcc CAM_CC_FAST_AHB_CLK_SRC>,
 					  <&camcc CAM_CC_ICP_CLK_SRC>,
 					  <&camcc CAM_CC_BPS_CLK_SRC>,
-					  <&camcc CAM_CC_IPE_0_CLK_SRC>;
+					  <&camcc CAM_CC_IPE_0_CLK_SRC>,
+					  <&camcc CAM_CC_SLOW_AHB_CLK_SRC>;
 			assigned-clock-rates = <150000000>, <200000000>, <400000000>,
-					       <400000000>, <475000000>;
+					       <400000000>, <475000000>, <80000000>;
 
 			interconnects = <&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_CAMERA_CFG 0>,
-					<&mmss_noc MASTER_CAMNOC_SF 0 &mc_virt SLAVE_EBI_CH0 0>;
-			interconnect-names = "ahb", "axi";
+					<&mmss_noc MASTER_CAMNOC_SF 0 &mc_virt SLAVE_EBI_CH0 0>,
+					<&camnoc_virt MASTER_CAMNOC_SF_UNCOMP 0
+					 &camnoc_virt SLAVE_CAMNOC_UNCOMP 0>;
+			interconnect-names = "ahb", "axi", "camnoc";
 
 			firmware-name = "CAMERA_ICP.elf";
 			qcom,ubwc-config = <0x7b 0x1ef>;
