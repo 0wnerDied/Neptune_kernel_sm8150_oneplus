@@ -86,3 +86,13 @@ config QCOM_BCL_SOC
 	  when the battery reaches a low state of charge. The cooling zone
 	  uses battery depletion to apply its passive trips and can adjust
 	  one trip when a USB power source is present.
+
+config QTI_QMI_COOLING_DEVICE
+	tristate "Qualcomm QMI cooling devices"
+	depends on THERMAL_OF && NET && QRTR
+	select QCOM_QMI_HELPERS
+	help
+	  Discover mitigation levels supported by the Qualcomm modem and
+	  DSPs. Expose those devices to the thermal framework and replay
+	  requests when a remote subsystem restarts.
+	  Device tree supplies the service instances and endpoint names.

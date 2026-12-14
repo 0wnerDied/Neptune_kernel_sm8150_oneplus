@@ -10,3 +10,4 @@ obj-$(CONFIG_QCOM_SPMI_TEMP_ALARM)	+= qcom-spmi-temp-alarm.o
 obj-$(CONFIG_QCOM_BCL_V5)	+= qcom-bcl-v5.o
 obj-$(CONFIG_QCOM_LMH)		+= lmh.o
 obj-$(CONFIG_QCOM_BCL_SOC)	+= qcom-bcl-soc.o
+obj-$(CONFIG_QTI_QMI_COOLING_DEVICE) += qmi_cooling.o
