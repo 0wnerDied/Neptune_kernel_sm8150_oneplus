@@ -43,6 +43,7 @@
 #define ICP_A5_INIT_OK			1
 #define ICP_A5_INIT_US			100000
 #define ICP_A5_WFI_US			1500000
+#define ICP_A5_ABORT_WFI_US		300000
 #define ICP_HFI_REPLY_MS		5000
 
 #define ICP_HFI_CMD_SYS_INIT		0x00010001
@@ -430,6 +431,12 @@ int camss_icp_hfi_start(struct camss_icp_hfi *hfi, void *mem,
 	writel(U32_MAX, base + ICP_A5_IRQ_CLEAR);
 	writel(0, base + ICP_A5_INIT_REQUEST);
 	writel(0, base + ICP_A5_INIT_RESPONSE);
+
+	/* Publish the HFI layout after the A5 has left reset. */
+	writel(ICP_A5_ENABLE, base + ICP_A5_CONTROL);
+	writel(ICP_A5_RESET_RELEASE, base + ICP_A5_RESET);
+	writel(ICP_A5_ENABLE | ICP_A5_WAKEUP_ENABLE | ICP_A5_CLOCK_GATE_WFI,
+	       base + ICP_A5_CONTROL);
 	writel(ICP_HFI_IOVA(table), base + ICP_A5_QUEUE_PTR);
 	writel(ICP_HFI_IOVA(sfr_size), base + ICP_A5_SFR_PTR);
 	writel(ICP_HFI_SHARED_IOVA, base + ICP_A5_SHARED_PTR);
@@ -439,16 +446,15 @@ int camss_icp_hfi_start(struct camss_icp_hfi *hfi, void *mem,
 	writel(0, base + ICP_A5_QDSS_PTR);
 	writel(0, base + ICP_A5_QDSS_SIZE);
 
-	writel(ICP_A5_ENABLE, base + ICP_A5_CONTROL);
-	writel(ICP_A5_RESET_RELEASE, base + ICP_A5_RESET);
-	writel(ICP_A5_ENABLE | ICP_A5_WAKEUP_ENABLE | ICP_A5_CLOCK_GATE_WFI,
-	       base + ICP_A5_CONTROL);
 	writel(1, base + ICP_A5_INIT_REQUEST);
 
 	ret = readl_poll_timeout(base + ICP_A5_INIT_RESPONSE, status, status, 100,
 				 ICP_A5_INIT_US);
-	if (ret || status != ICP_A5_INIT_OK)
+	if (ret || status != ICP_A5_INIT_OK) {
+		dev_err(hfi->dev, "A5 init response %#x, firmware %#x\n",
+			status, readl(base + ICP_A5_FW_VERSION));
 		return ret ?: -EIO;
+	}
 
 	writel(ICP_A5_HOST_IRQ | ICP_A5_WATCHDOG_IRQS, base + ICP_A5_IRQ_ENABLE);
 	enable_irq(hfi->irq);
@@ -489,15 +495,19 @@ void camss_icp_hfi_stop(struct camss_icp_hfi *hfi)
 	};
 	struct icp_hfi_status reply;
 	void __iomem *base = hfi->base;
-	u32 status;
+	u32 status, timeout = ICP_A5_ABORT_WFI_US;
+
+	if (hfi->irq_enabled &&
+	    !camss_icp_hfi_xfer(hfi, &prep, sizeof(prep), ICP_HFI_MSG_SYS_PC_PREP_DONE,
+				 &reply, sizeof(reply)) && !le32_to_cpu(reply.error))
+		timeout = ICP_A5_WFI_US;
+
+	/* Failed initialization can leave the A5 running with host IRQs masked. */
+	if (readl_poll_timeout(base + ICP_A5_STATUS, status, status & ICP_A5_WFI,
+			       100, timeout))
+		dev_warn(hfi->dev, "A5 did not enter WFI, status %#x\n", status);
 
 	if (hfi->irq_enabled) {
-		if (!camss_icp_hfi_xfer(hfi, &prep, sizeof(prep),
-					ICP_HFI_MSG_SYS_PC_PREP_DONE, &reply,
-					sizeof(reply)) && !le32_to_cpu(reply.error))
-			readl_poll_timeout(base + ICP_A5_STATUS, status,
-					   status & ICP_A5_WFI, 100, ICP_A5_WFI_US);
-
 		writel(0, base + ICP_A5_IRQ_ENABLE);
 		disable_irq(hfi->irq);
 		hfi->irq_enabled = false;
