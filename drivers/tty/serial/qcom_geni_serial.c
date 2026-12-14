@@ -2141,6 +2141,10 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 		return -EINVAL;
 
 	if (data->console) {
+		if (oneplus_sm8150_machine() &&
+		    !console_set_on_cmdline)
+			return -ENODEV;
+
 		drv = &qcom_geni_console_driver;
 		line = of_alias_get_id(pdev->dev.of_node, "serial");
 	} else {
