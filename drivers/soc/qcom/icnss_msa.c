@@ -86,5 +86,5 @@ int icnss_msa_assign_region(struct icnss_mem_region_info *region,
 	if (!ret)
 		region->perm = perm;
 
-	return ret;
+	return ret > 0 ? -EIO : ret;
 }
