@@ -37,6 +37,7 @@ enum ipa_endpoint_name {
 	IPA_ENDPOINT_MODEM_DL_NLO_TX,
 	IPA_ENDPOINT_UC_WLAN_TX,
 	IPA_ENDPOINT_UC_WLAN_RX,
+	IPA_ENDPOINT_AP_ODL_RX,
 	IPA_ENDPOINT_COUNT,	/* Number of names (not an index) */
 };
 
@@ -64,6 +65,7 @@ struct ipa_endpoint_tx {
  * @aggr_time_limit:	time before aggregation closes (microseconds)
  * @aggr_hard_limit:	whether aggregation closes before or after boundary
  * @aggr_close_eof:	whether aggregation closes on end-of-frame
+ * @odl:		Keep DPLv2 status headers for on-device logging
  * @holb_drop:		whether to drop packets to avoid head-of-line blocking
  *
  * The actual size of the receive buffer is rounded up if necessary
@@ -94,6 +96,7 @@ struct ipa_endpoint_rx {
 	u32 aggr_time_limit;
 	bool aggr_hard_limit;
 	bool aggr_close_eof;
+	bool odl;
 	bool holb_drop;
 };
 
@@ -178,6 +181,8 @@ void ipa_endpoint_modem_pause_all(struct ipa *ipa, bool enable);
 int ipa_endpoint_modem_exception_reset_all(struct ipa *ipa);
 
 int ipa_endpoint_skb_tx(struct ipa_endpoint *endpoint, struct sk_buff *skb);
+
+u32 ipa_endpoint_aggr_size_kb(const struct ipa_endpoint_rx *rx);
 
 int ipa_endpoint_enable_one(struct ipa_endpoint *endpoint);
 void ipa_endpoint_disable_one(struct ipa_endpoint *endpoint);

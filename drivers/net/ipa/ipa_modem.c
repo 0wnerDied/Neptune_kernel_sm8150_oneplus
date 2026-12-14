@@ -23,6 +23,7 @@
 #include "ipa_endpoint.h"
 #include "ipa_mem.h"
 #include "ipa_modem.h"
+#include "ipa_odl.h"
 #include "ipa_smp2p.h"
 #include "ipa_table.h"
 #include "ipa_uc.h"
@@ -431,6 +432,8 @@ int ipa_modem_start(struct ipa *ipa)
 		priv->tx->netdev = NULL;
 
 		free_netdev(netdev);
+	} else {
+		ipa_odl_modem(ipa, true);
 	}
 
 out_set_state:
@@ -459,6 +462,8 @@ int ipa_modem_stop(struct ipa *ipa)
 	/* If we're somewhere between stopped and starting, we're busy */
 	if (state != IPA_MODEM_STATE_RUNNING)
 		return -EBUSY;
+
+	ipa_odl_modem(ipa, false);
 
 	/* Clean up the netdev and endpoints if it was started */
 	if (netdev) {

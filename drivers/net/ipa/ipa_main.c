@@ -25,6 +25,7 @@
 #include "ipa_interrupt.h"
 #include "ipa_mem.h"
 #include "ipa_modem.h"
+#include "ipa_odl.h"
 #include "ipa_power.h"
 #include "ipa_reg.h"
 #include "ipa_resource.h"
@@ -154,6 +155,7 @@ int ipa_setup(struct ipa *ipa)
 
 	ipa_endpoint_default_route_set(ipa, exception_endpoint->endpoint_id);
 
+	ipa_odl_init(ipa);
 	WRITE_ONCE(ipa->setup_complete, true);
 	ret = ipa_ipacm_start(ipa);
 	if (ret)
@@ -172,6 +174,7 @@ int ipa_setup(struct ipa *ipa)
 
 err_ipacm_stop:
 	ipa_ipacm_stop(ipa);
+	ipa_odl_exit(ipa);
 	err = ipa_ipacm_table_quiesce(ipa);
 	if (err)
 		dev_err(dev, "Unable to detach IPA forwarding tables: %pe\n", ERR_PTR(err));
@@ -1118,6 +1121,7 @@ out_power_put:
 	ipa_smp2p_exit(ipa);
 	ipa_wdi2_exit(ipa);
 	ipa_table_exit(ipa);
+	ipa_odl_exit(ipa);
 	ipa_endpoint_exit(ipa);
 	gsi_exit(&ipa->gsi);
 	if (ipa_ipacm_table_exit(ipa))

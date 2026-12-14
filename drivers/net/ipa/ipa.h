@@ -48,6 +48,7 @@ struct ipa_wdi2;
  * @uc_command:		pending microcontroller command opcode
  * @uc_status:		status of the last command
  * @uc_faulted:		microcontroller command channel timed out
+ * @odl:		On-device logging control and receive queue
  * @wdi2:		WLAN offload state for eligible IPA instances
  * @reg_virt:		Virtual address used for IPA register access
  * @regs:		IPA register definitions
@@ -108,6 +109,7 @@ struct ipa {
 	u8 uc_command;
 	u8 uc_status;
 	bool uc_faulted;
+	struct ipa_odl *odl;
 	struct ipa_wdi2 *wdi2;
 	struct ipa_ipacm_headers *ipacm_headers;
 	struct ipa_ipacm_tables *ipacm_tables;

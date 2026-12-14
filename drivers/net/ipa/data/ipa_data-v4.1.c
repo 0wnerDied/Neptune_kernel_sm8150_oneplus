@@ -183,6 +183,31 @@ static const struct ipa_gsi_endpoint_data ipa_gsi_endpoint_data[] = {
 			},
 		},
 	},
+	[IPA_ENDPOINT_AP_ODL_RX] = {
+		.ee_id		= GSI_EE_AP,
+		.channel_id	= 2,
+		.endpoint_id	= 12,
+		.channel = {
+			.tre_count	= 256,
+			.event_count	= 256,
+			.tlv_count	= 9,
+		},
+		.endpoint = {
+			.config = {
+				.resource_group	= IPA_RSRC_GROUP_DST_UL_DL_DPL,
+				.checksum	= true,
+				.qmap		= true,
+				.aggregation	= true,
+				.status_enable	= true,
+				.rx = {
+					.buffer_size	= 16384,
+					.aggr_hard_limit = true,
+					.holb_drop	= true,
+					.odl		= true,
+				},
+			},
+		},
+	},
 	[IPA_ENDPOINT_MODEM_COMMAND_TX] = {
 		.ee_id		= GSI_EE_MODEM,
 		.channel_id	= 1,

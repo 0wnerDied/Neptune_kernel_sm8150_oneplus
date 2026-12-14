@@ -21,6 +21,7 @@
 #include "ipa_interrupt.h"
 #include "ipa_mem.h"
 #include "ipa_modem.h"
+#include "ipa_odl.h"
 #include "ipa_power.h"
 #include "ipa_reg.h"
 #include "ipa_table.h"
@@ -215,8 +216,10 @@ static u32 ipa_status_extract(struct ipa *ipa, const void *data,
 }
 
 /* Compute the aggregation size value to use for a given buffer size */
-static u32 ipa_aggr_size_kb(u32 rx_buffer_size, bool aggr_hard_limit)
+u32 ipa_endpoint_aggr_size_kb(const struct ipa_endpoint_rx *rx)
 {
+	u32 rx_buffer_size = rx->buffer_size - NET_SKB_PAD;
+
 	/* A hard aggregation limit will not be crossed; aggregation closes
 	 * if saving incoming data would cross the hard byte limit boundary.
 	 *
@@ -224,7 +227,7 @@ static u32 ipa_aggr_size_kb(u32 rx_buffer_size, bool aggr_hard_limit)
 	 * has been crossed.  In that case the limit must leave enough space
 	 * after that limit to receive a full MTU of data plus overhead.
 	 */
-	if (!aggr_hard_limit)
+	if (!rx->aggr_hard_limit)
 		rx_buffer_size -= IPA_MTU + IPA_RX_BUFFER_OVERHEAD;
 
 	/* The byte limit is encoded as a number of kilobytes */
@@ -304,8 +307,7 @@ static bool ipa_endpoint_data_valid_one(struct ipa *ipa, u32 count,
 		 * limit that exceeds what's representable in the aggregation
 		 * byte limit field.
 		 */
-		aggr_size = ipa_aggr_size_kb(buffer_size - NET_SKB_PAD,
-					     rx_config->aggr_hard_limit);
+		aggr_size = ipa_endpoint_aggr_size_kb(rx_config);
 		reg = ipa_reg(ipa, ENDP_INIT_AGGR);
 
 		limit = reg_field_max(reg, BYTE_LIMIT);
@@ -1015,16 +1017,13 @@ static void ipa_endpoint_init_aggr(struct ipa_endpoint *endpoint)
 	if (endpoint->config.aggregation) {
 		if (!endpoint->toward_ipa) {
 			const struct ipa_endpoint_rx *rx_config;
-			u32 buffer_size;
 			u32 limit;
 
 			rx_config = &endpoint->config.rx;
 			val |= reg_encode(reg, AGGR_EN, IPA_ENABLE_AGGR);
 			val |= reg_encode(reg, AGGR_TYPE, IPA_GENERIC);
 
-			buffer_size = rx_config->buffer_size;
-			limit = ipa_aggr_size_kb(buffer_size - NET_SKB_PAD,
-						 rx_config->aggr_hard_limit);
+			limit = ipa_endpoint_aggr_size_kb(rx_config);
 			val |= reg_encode(reg, BYTE_LIMIT, limit);
 
 			limit = rx_config->aggr_time_limit;
@@ -1032,6 +1031,8 @@ static void ipa_endpoint_init_aggr(struct ipa_endpoint *endpoint)
 
 			/* AGGR_PKT_LIMIT is 0 (unlimited) */
 
+			if (rx_config->aggr_hard_limit)
+				val |= reg_bit(reg, HARD_BYTE_LIMIT_EN);
 			if (rx_config->aggr_close_eof)
 				val |= reg_bit(reg, SW_EOF_ACTIVE);
 		} else {
@@ -1437,11 +1438,11 @@ static bool ipa_endpoint_skb_build(struct ipa_endpoint *endpoint,
 	u32 buffer_size = endpoint->config.rx.buffer_size;
 	struct sk_buff *skb;
 
-	/* Nothing to do if there's no netdev */
-	if (!endpoint->netdev)
+	if (!endpoint->netdev && !endpoint->config.rx.odl)
 		return false;
 
-	WARN_ON(len > SKB_WITH_OVERHEAD(buffer_size - NET_SKB_PAD));
+	if (WARN_ON_ONCE(len > SKB_WITH_OVERHEAD(buffer_size - NET_SKB_PAD)))
+		return false;
 
 	skb = build_skb(page_address(page), buffer_size);
 	if (skb) {
@@ -1450,8 +1451,10 @@ static bool ipa_endpoint_skb_build(struct ipa_endpoint *endpoint,
 		skb_put(skb, len);
 	}
 
-	/* Receive the buffer (or record drop if unable to build it) */
-	ipa_modem_skb_rx(endpoint->netdev, skb);
+	if (endpoint->config.rx.odl)
+		ipa_odl_rx(endpoint->ipa, skb);
+	else
+		ipa_modem_skb_rx(endpoint->netdev, skb);
 
 	return skb != NULL;
 }
@@ -1628,9 +1631,9 @@ void ipa_endpoint_trans_complete(struct ipa_endpoint *endpoint,
 	if (trans->cancelled)
 		goto done;
 
-	/* Parse or build a socket buffer using the actual received length */
 	page = trans->data;
-	if (endpoint->config.status_enable)
+	/* DPLv2 delivers the entire aggregate, including IPA status records. */
+	if (endpoint->config.status_enable && !endpoint->config.rx.odl)
 		ipa_endpoint_status_parse(endpoint, page, trans->len);
 	else if (ipa_endpoint_skb_build(endpoint, page, trans->len))
 		trans->data = NULL;	/* Pages have been consumed */
@@ -1928,6 +1931,8 @@ void ipa_endpoint_disable_one(struct ipa_endpoint *endpoint)
 
 	if (!endpoint->toward_ipa) {
 		ipa_endpoint_replenish_disable(endpoint);
+		if (endpoint->config.rx.odl && ipa_endpoint_aggr_active(endpoint))
+			ipa_endpoint_force_close(endpoint);
 		ipa_interrupt_suspend_disable(ipa->interrupt, endpoint_id);
 	}
 
@@ -1986,6 +1991,8 @@ void ipa_endpoint_suspend(struct ipa *ipa)
 	if (ipa->modem_netdev)
 		ipa_modem_suspend(ipa->modem_netdev);
 
+	if (ipa->name_map[IPA_ENDPOINT_AP_ODL_RX])
+		ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_ODL_RX]);
 	ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_LAN_RX]);
 	ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_COMMAND_TX]);
 }
@@ -1997,6 +2004,8 @@ void ipa_endpoint_resume(struct ipa *ipa)
 
 	ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_AP_COMMAND_TX]);
 	ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_AP_LAN_RX]);
+	if (ipa->name_map[IPA_ENDPOINT_AP_ODL_RX])
+		ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_AP_ODL_RX]);
 
 	if (ipa->modem_netdev)
 		ipa_modem_resume(ipa->modem_netdev);
