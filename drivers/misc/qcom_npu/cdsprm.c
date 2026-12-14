@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* CDSP resource manager messages for the shared SM8150 CX rail. */
+/* CDSP resource manager messages for SM8150 CX and CPU L3. */
 
 #include <linux/module.h>
+#include <linux/overflow.h>
 #include <linux/rpmsg.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
@@ -9,6 +10,7 @@
 #include "npu.h"
 
 enum npu_rm_feature {
+	RM_L3 = 1,
 	RM_LIMIT_ACK = 4,
 	RM_LIMIT = 5,
 	RM_ACTIVITY = 6,
@@ -22,12 +24,15 @@ struct npu_rm {
 	struct rpmsg_driver driver;
 	struct npu *npu;
 	struct rpmsg_device *rpdev;
+	struct icc_path *l3;
+	struct work_struct l3_work;
 	/* Pin the endpoint during a request, including the bounded wait. */
 	struct mutex tx;
 	/* The GLINK receive callback runs in atomic context. */
 	spinlock_t lock;
 	struct completion done;
 	enum npu_rm_feature expected;
+	u32 l3_peak;
 	u32 corner;
 	u32 allowed;
 	u32 limit;
@@ -124,10 +129,24 @@ void npu_rm_ack(struct npu *npu, u32 corner)
 	npu_rm_send(rm, RM_LIMIT_ACK, corner <= limit ? limit : 0, 0);
 }
 
+static void npu_rm_update_l3(struct work_struct *work)
+{
+	struct npu_rm *rm = container_of(work, struct npu_rm, l3_work);
+	u32 peak;
+	int ret;
+
+	scoped_guard(spinlock_irqsave, &rm->lock)
+		peak = rm->l3_peak;
+
+	ret = icc_set_bw(rm->l3, 0, peak);
+	if (ret)
+		dev_warn_ratelimited(rm->npu->dev, "CDSP L3 vote failed: %d\n", ret);
+}
+
 static int npu_rm_receive(struct rpmsg_device *rpdev, void *data, int len, void *priv, u32 src)
 {
 	struct npu_rm *rm = dev_get_drvdata(&rpdev->dev);
-	u32 type, value;
+	u32 type, value, peak;
 
 	/* CDSP sends a union holding up to three words followed by its size. */
 	if (!rm || len < (int)(5 * sizeof(u32)))
@@ -136,8 +155,19 @@ static int npu_rm_receive(struct rpmsg_device *rpdev, void *data, int len, void 
 	type = get_unaligned_le32(data);
 	value = get_unaligned_le32(data + sizeof(u32));
 	guard(spinlock_irqsave)(&rm->lock);
+	if (rm->rpdev != rpdev)
+		return -ENODEV;
 
 	switch (type) {
+	case RM_L3:
+		if (!rm->l3)
+			break;
+		/* CDSP requests kHz on the 16-byte OSM L3 port. */
+		if (check_mul_overflow(value, 16U, &peak))
+			return -ERANGE;
+		rm->l3_peak = peak;
+		schedule_work(&rm->l3_work);
+		break;
 	case RM_VERSION:
 		rm->ready = value != 0;
 		schedule_work(&rm->npu->update_work);
@@ -170,9 +200,16 @@ static int npu_rm_probe(struct rpmsg_device *rpdev)
 	guard(mutex)(&rm->tx);
 	if (rm->rpdev)
 		return -EBUSY;
-	rm->rpdev = rpdev;
-	scoped_guard(spinlock_irqsave, &rm->lock)
+
+	rm->l3 = rpdev->dev.of_node ? devm_of_icc_get(&rpdev->dev, NULL) : NULL;
+	if (IS_ERR(rm->l3)) {
+		dev_warn(&rpdev->dev, "CDSP L3 path unavailable: %pe\n", rm->l3);
+		rm->l3 = NULL;
+	}
+	scoped_guard(spinlock_irqsave, &rm->lock) {
+		rm->rpdev = rpdev;
 		rm->limit = 8;
+	}
 	dev_set_drvdata(&rpdev->dev, rm);
 	return 0;
 }
@@ -182,14 +219,15 @@ static void npu_rm_remove(struct rpmsg_device *rpdev)
 	struct npu_rm *rm = dev_get_drvdata(&rpdev->dev);
 
 	guard(mutex)(&rm->tx);
-	rm->rpdev = NULL;
 	rm->corner = 0;
 	scoped_guard(spinlock_irqsave, &rm->lock) {
+		rm->rpdev = NULL;
 		rm->ready = false;
 		rm->pending = false;
 		rm->expected = 0;
 	}
 	dev_set_drvdata(&rpdev->dev, NULL);
+	cancel_work_sync(&rm->l3_work);
 	schedule_work(&rm->npu->update_work);
 }
 
@@ -206,6 +244,7 @@ int npu_rm_register(struct npu *npu)
 	mutex_init(&rm->tx);
 	spin_lock_init(&rm->lock);
 	init_completion(&rm->done);
+	INIT_WORK(&rm->l3_work, npu_rm_update_l3);
 	rm->driver.drv.name = "sm8150-npu-cdsprm";
 	rm->driver.id_table = npu_rm_ids;
 	rm->driver.probe = npu_rm_probe;
