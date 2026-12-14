@@ -1266,6 +1266,10 @@
 
 &spmi_bus {
 	pmic@2 {
+		pon@800 {
+			status = "okay";
+		};
+
 		guacamole_charger: charger@1000 {
 			compatible = "qcom,pm8150b-charger";
 			reg = <0x1000>;
@@ -1309,6 +1313,12 @@
 			interrupt-names = "bcl-lvl0", "bcl-lvl1", "bcl-lvl2";
 			#thermal-sensor-cells = <1>;
 			wakeup-source;
+		};
+	};
+
+	pmic@4 {
+		pon@800 {
+			status = "okay";
 		};
 	};
 };
