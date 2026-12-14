@@ -5,6 +5,8 @@
  * Author: Rob Clark <robdclark@gmail.com>
  */
 
+#include <linux/oneplus/guacamole.h>
+
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 
@@ -298,9 +300,7 @@ static struct csc_cfg csc_convert[CSC_MAX] = {
 	.unpack_count = 2,                                                \
 	.bpp = 2,                                                         \
 	.fetch_mode = MDP_FETCH_UBWC,                                     \
-	.flags = MSM_FORMAT_FLAG_UNPACK_TIGHT |                           \
-		 MSM_FORMAT_FLAG_YUV |                                    \
-		 MSM_FORMAT_FLAG_COMPRESSED | flg,                        \
+	.flags = MSM_FORMAT_FLAG_YUV | MSM_FORMAT_FLAG_COMPRESSED | flg,  \
 	.num_planes = 4,                                                  \
 	.tile_height = th                                                 \
 }
@@ -606,15 +606,29 @@ static const struct msm_format mdp_formats_ubwc[] = {
 	PSEUDO_YUV_FMT_TILED(NV12,
 		BPC8, BPC8, BPC8,
 		C1_B_Cb, C2_R_Cr,
-		CHROMA_420, 0,
+		CHROMA_420, MSM_FORMAT_FLAG_UNPACK_TIGHT,
 		MDP_TILE_HEIGHT_NV12),
 
 	PSEUDO_YUV_FMT_TILED(P010,
 		BPC8, BPC8, BPC8,
 		C1_B_Cb, C2_R_Cr,
-		CHROMA_420, MSM_FORMAT_FLAG_DX,
+		CHROMA_420, MSM_FORMAT_FLAG_DX | MSM_FORMAT_FLAG_UNPACK_TIGHT,
 		MDP_TILE_HEIGHT_UBWC),
 };
+
+static const struct msm_format sde_p010 =
+	PSEUDO_YUV_FMT_LOOSE(NV12, BPC8, BPC8, BPC8, C1_B_Cb, C2_R_Cr,
+			     CHROMA_420);
+
+static const struct msm_format sde_p010_ubwc =
+	PSEUDO_YUV_FMT_TILED(NV12, BPC8, BPC8, BPC8, C1_B_Cb, C2_R_Cr,
+			     CHROMA_420, MSM_FORMAT_FLAG_DX | MSM_FORMAT_FLAG_UNPACK_ALIGN_MSB,
+			     MDP_TILE_HEIGHT_NV12);
+
+static const struct msm_format sde_tp10_ubwc =
+	PSEUDO_YUV_FMT_TILED(NV12, BPC8, BPC8, BPC8, C1_B_Cb, C2_R_Cr,
+			     CHROMA_420, MSM_FORMAT_FLAG_DX | MSM_FORMAT_FLAG_UNPACK_TIGHT,
+			     MDP_TILE_HEIGHT_NV12);
 
 const struct msm_format *mdp_get_format(struct msm_kms *kms, uint32_t format,
 		uint64_t modifier)
@@ -632,6 +646,14 @@ const struct msm_format *mdp_get_format(struct msm_kms *kms, uint32_t format,
 		map = mdp_formats_ubwc;
 		map_size = ARRAY_SIZE(mdp_formats_ubwc);
 		break;
+	case MSM_SDE_P010:
+	case MSM_SDE_P010_UBWC:
+	case MSM_SDE_TP10_UBWC:
+		if (format != DRM_FORMAT_NV12 || !oneplus_sm8150_machine())
+			return NULL;
+		if (modifier == MSM_SDE_P010)
+			return &sde_p010;
+		return modifier == MSM_SDE_P010_UBWC ? &sde_p010_ubwc : &sde_tp10_ubwc;
 	default:
 		drm_err(kms->dev, "unsupported format modifier %llX\n", modifier);
 		return NULL;

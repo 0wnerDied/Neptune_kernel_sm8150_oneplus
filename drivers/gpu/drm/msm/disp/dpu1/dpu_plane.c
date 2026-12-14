@@ -147,6 +147,10 @@ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
 
 	plane_pixel_rate = (u64)src_width * mode->vtotal * fps;
 	plane_bit_rate = plane_pixel_rate * fmt->bpp;
+	/* P010 stores three bytes per pixel across luma and chroma. */
+	if (fmt->pixel_format == DRM_FORMAT_NV12 && MSM_FORMAT_IS_DX(fmt) &&
+	    !(fmt->flags & MSM_FORMAT_FLAG_UNPACK_TIGHT))
+		plane_bit_rate += plane_pixel_rate;
 
 	plane_bw = plane_bit_rate * scale_factor;
 
@@ -1874,6 +1878,11 @@ static bool dpu_plane_format_mod_supported(struct drm_plane *plane,
 		return dpu_find_format(format, qcom_compressed_supported_formats,
 				ARRAY_SIZE(qcom_compressed_supported_formats));
 
+	if (dpu_kms->legacy_capabilities && format == DRM_FORMAT_NV12)
+		return modifier == MSM_SDE_P010 ||
+		       (!has_no_ubwc && (modifier == MSM_SDE_P010_UBWC ||
+					 modifier == MSM_SDE_TP10_UBWC));
+
 	return false;
 }
 
@@ -2046,6 +2055,11 @@ static const struct drm_plane_helper_funcs dpu_plane_virtual_helper_funcs = {
 
 static int dpu_plane_attach_legacy_caps(struct drm_plane *plane, struct dpu_kms *kms)
 {
+	/* Keep the SDE modifier values out of the standard IN_FORMATS blob. */
+	static const u64 sde_modifiers[] = {
+		DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED,
+		MSM_SDE_P010, MSM_SDE_P010_UBWC, MSM_SDE_TP10_UBWC,
+	};
 	struct drm_property_blob *blob;
 	char *data __free(kfree) = kmalloc(PAGE_SIZE, GFP_KERNEL);
 	bool is_vig = dpu_plane_is_vig(plane, kms);
@@ -2061,10 +2075,16 @@ static int dpu_plane_attach_legacy_caps(struct drm_plane *plane, struct dpu_kms 
 	for (i = 0; i < plane->format_count; i++) {
 		u32 format = plane->format_types[i];
 
-		for (j = 0; j < plane->modifier_count; j++) {
-			u64 mod = plane->modifiers[j];
+		if (format == DRM_FORMAT_P010 || (!is_vig && drm_format_info(format)->is_yuv))
+			continue;
+		for (j = 0; j < ARRAY_SIZE(sde_modifiers); j++) {
+			u64 mod = sde_modifiers[j];
 
 			if (!dpu_plane_format_mod_supported(plane, format, mod))
+				continue;
+			if (mod == DRM_FORMAT_MOD_QCOM_COMPRESSED &&
+			    (format == DRM_FORMAT_ARGB8888 || format == DRM_FORMAT_XRGB8888 ||
+			     format == DRM_FORMAT_ARGB2101010 || format == DRM_FORMAT_XRGB2101010))
 				continue;
 			if (!first)
 				seq_buf_putc(&info, ' ');
@@ -2110,12 +2130,29 @@ static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 					       uint32_t num_formats,
 					       enum dpu_sspp pipe)
 {
+	static const u32 sde_rgb10[] = {
+		DRM_FORMAT_ABGR2101010, DRM_FORMAT_XBGR2101010,
+		DRM_FORMAT_BGRA1010102, DRM_FORMAT_BGRX1010102,
+		DRM_FORMAT_RGBA1010102, DRM_FORMAT_RGBX1010102,
+	};
+	u32 *formats __free(kfree) = NULL;
 	struct drm_plane *plane = NULL;
 	struct dpu_plane *pdpu;
 	struct msm_drm_private *priv = dev->dev_private;
 	struct dpu_kms *kms = to_dpu_kms(priv->kms);
 	uint32_t supported_rotations;
 	int ret;
+
+	if (kms->legacy_capabilities) {
+		formats = kmalloc_array(num_formats + ARRAY_SIZE(sde_rgb10),
+					sizeof(*formats), GFP_KERNEL);
+		if (!formats)
+			return ERR_PTR(-ENOMEM);
+		memcpy(formats, format_list, num_formats * sizeof(*formats));
+		memcpy(formats + num_formats, sde_rgb10, sizeof(sde_rgb10));
+		num_formats += ARRAY_SIZE(sde_rgb10);
+		format_list = formats;
+	}
 
 	pdpu = drmm_universal_plane_alloc(dev, struct dpu_plane, base,
 				0xff, &dpu_plane_funcs,

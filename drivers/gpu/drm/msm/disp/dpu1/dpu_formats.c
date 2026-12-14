@@ -217,7 +217,9 @@ int dpu_format_populate_plane_sizes(
 		struct drm_framebuffer *fb,
 		struct dpu_hw_fmt_layout *layout)
 {
+	struct msm_drm_private *priv;
 	const struct msm_format *fmt;
+	bool sde_dx;
 	int ret, i;
 
 	if (!layout || !fb) {
@@ -249,18 +251,43 @@ int dpu_format_populate_plane_sizes(
 	for (i = 0; i < DPU_MAX_PLANES; i++)
 		layout->total_size += layout->plane_size[i];
 
-	if (!msm_framebuffer_is_protected(fb))
+	priv = fb->dev->dev_private;
+	sde_dx = MSM_FORMAT_IS_DX(fmt) && to_dpu_kms(priv->kms)->legacy_capabilities &&
+		 (fmt->pixel_format == DRM_FORMAT_NV12 ||
+		  fmt->pixel_format == DRM_FORMAT_ABGR2101010 ||
+		  fmt->pixel_format == DRM_FORMAT_XBGR2101010);
+	if (!sde_dx && !msm_framebuffer_is_protected(fb))
 		return 0;
 
 	if (MSM_FORMAT_IS_UBWC(fmt) || MSM_FORMAT_IS_TILE(fmt)) {
+		/* SDE gralloc supplies one UBWC allocation with implicit offsets. */
+		if (sde_dx) {
+			if (!IS_ALIGNED(fb->offsets[0], DPU_UBWC_PLANE_SIZE_ALIGNMENT))
+				return -EINVAL;
+			for (i = 0; i < fb->format->num_planes; i++) {
+				if (fb->obj[i] != fb->obj[0] ||
+				    fb->offsets[i] != fb->offsets[0] ||
+				    fb->pitches[i] != layout->plane_pitch[i])
+					return -EINVAL;
+			}
+		}
 		if ((u64)fb->offsets[0] + layout->total_size >
 		    msm_framebuffer_bo(fb, 0)->size)
 			return -EINVAL;
 	} else {
-		for (i = 0; i < layout->num_planes; i++)
-			if ((u64)fb->offsets[i] + layout->plane_size[i] >
-			    msm_framebuffer_bo(fb, i)->size)
+		for (i = 0; i < layout->num_planes; i++) {
+			u64 size = layout->plane_size[i];
+
+			/* The NV12 fourcc alone accounts for only one byte per sample. */
+			if (sde_dx && fmt->pixel_format == DRM_FORMAT_NV12) {
+				if ((fb->pitches[i] | fb->offsets[i]) & 1)
+					return -EINVAL;
+				size = (u64)fb->pitches[i] * ((fb->height >> i) - 1) +
+				       2 * fb->width;
+			}
+			if ((u64)fb->offsets[i] + size > msm_framebuffer_bo(fb, i)->size)
 				return -EINVAL;
+		}
 	}
 
 	return 0;

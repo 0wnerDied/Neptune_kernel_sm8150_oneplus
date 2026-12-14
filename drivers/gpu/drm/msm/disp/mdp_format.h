@@ -10,6 +10,11 @@
 
 #include "mdp_common.xml.h"
 
+/* SDE used private NV12 modifiers before QCOM_TILED2 and QCOM_TILED3. */
+#define MSM_SDE_P010		fourcc_mod_code(QCOM, 2)
+#define MSM_SDE_P010_UBWC	fourcc_mod_code(QCOM, 3)
+#define MSM_SDE_TP10_UBWC	fourcc_mod_code(QCOM, 7)
+
 enum msm_format_flags {
 	MSM_FORMAT_FLAG_YUV_BIT,
 	MSM_FORMAT_FLAG_DX_BIT,
