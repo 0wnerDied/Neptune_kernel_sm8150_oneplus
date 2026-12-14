@@ -57,10 +57,12 @@ properties:
       - const: ipe1
 
   assigned-clocks:
-    maxItems: 5
+    minItems: 5
+    maxItems: 6
 
   assigned-clock-rates:
-    maxItems: 5
+    minItems: 5
+    maxItems: 6
 
   power-domains:
     items:
@@ -79,12 +81,15 @@ properties:
       - const: mmcx
 
   interconnects:
-    maxItems: 2
+    minItems: 2
+    maxItems: 3
 
   interconnect-names:
+    minItems: 2
     items:
       - const: ahb
       - const: axi
+      - const: camnoc
 
   iommus:
     minItems: 5
