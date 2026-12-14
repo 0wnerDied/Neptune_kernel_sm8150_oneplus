@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/thermal/qcom,qmi-cooling-devices.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm QMI remote thermal mitigation devices
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  Each subsystem publishes a Thermal Mitigation Device service on QRTR.
+  The service reports the supported mitigation identifiers and maximum
+  levels. Each cooling node name is the type exposed to userspace.
+
+properties:
+  compatible:
+    const: qcom,qmi-cooling-devices
+
+patternProperties:
+  "^(modem[0-9]*|adsp|cdsp|slpi)$":
+    type: object
+    additionalProperties: false
+
+    properties:
+      qcom,instance-id:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description: Instance number of the subsystem's QMI service.
+        maximum: 16777215
+
+    patternProperties:
+      "^(modem[0-9]*_(pa|proc|current|skin|vdd)|(adsp|cdsp|slpi)_vdd)$":
+        type: object
+        additionalProperties: false
+
+        properties:
+          qcom,qmi-dev-name:
+            $ref: /schemas/types.yaml#/definitions/string
+            description: Mitigation identifier advertised by the subsystem.
+            enum:
+              - pa
+              - modem
+              - modem_current
+              - modem_skin
+              - cpuv_restriction_cold
+
+          '#cooling-cells':
+            const: 2
+
+        required:
+          - qcom,qmi-dev-name
+          - '#cooling-cells'
+
+    required:
+      - qcom,instance-id
+
+required:
+  - compatible
+
+additionalProperties: false
+
+examples:
+  - |
+    qmi-tmd-devices {
+        compatible = "qcom,qmi-cooling-devices";
+
+        modem0 {
+            qcom,instance-id = <0>;
+
+            modem0_pa {
+                qcom,qmi-dev-name = "pa";
+                #cooling-cells = <2>;
+            };
+        };
+    };
