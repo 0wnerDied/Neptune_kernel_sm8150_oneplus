@@ -1041,14 +1041,18 @@ static void ipa_qmi_ready(struct ipa_qmi *ipa_qmi)
 
 	/* The modem client and server callbacks run on separate workers. */
 	scoped_guard(mutex, &ipa_qmi->indication_lock) {
-		if (!READ_ONCE(ipa_qmi->modem_ready) || !ipa_qmi->uc_ready)
+		if (!READ_ONCE(ipa_qmi->modem_ready))
 			return;
 
+		/* OnePlus sends INIT_COMPLETE independently of the uC response. */
+		if (!ipa_qmi->uc_ready && !oneplus_sm8150_machine())
+			return;
 		if (ipa_qmi->indication_sq.sq_family && !ipa_qmi->indication_sent)
 			ipa_server_init_complete(ipa_qmi);
 
-		/* The initial boot requires us to send the indication. */
-		if (ipa_qmi->initial_boot && !ipa_qmi->indication_sent)
+		/* Keep the data path down until the full handshake completes. */
+		if (!ipa_qmi->uc_ready ||
+		    (ipa_qmi->initial_boot && !ipa_qmi->indication_sent))
 			return;
 		ipa_qmi->initial_boot = false;
 	}
@@ -1388,9 +1392,9 @@ init_modem_driver_req(struct ipa_qmi *ipa_qmi)
 	static struct ipa_init_modem_driver_req req;
 	const struct ipa_mem *mem;
 
-	/* The microcontroller is initialized on the first boot */
-	req.skip_uc_load_valid = 1;
-	req.skip_uc_load = ipa->uc_loaded ? 1 : 0;
+	/* OnePlus sets the SSR flag only after uC initialization. */
+	req.skip_uc_load = READ_ONCE(ipa->uc_loaded);
+	req.skip_uc_load_valid = req.skip_uc_load || !oneplus_sm8150_machine();
 
 	/* We only have to initialize most of it once */
 	if (req.platform_type_valid)
