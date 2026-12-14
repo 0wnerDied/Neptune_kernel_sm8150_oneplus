@@ -4,6 +4,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/pstore_ram.h>
 #include <linux/slab.h>
 #include <linux/sysfs.h>
 #include <soc/qcom/msm_performance.h>
@@ -2181,10 +2182,14 @@ static void retire_cmdobj(struct adreno_device *adreno_dev,
 	info.rptr = adreno_get_rptr(rb);
 	if (is_power_of_2(drawobj->timestamp) && adreno_is_a640(adreno_dev) &&
 	    !(context->flags & KGSL_CONTEXT_SECURE) &&
-	    !strcasecmp(_context_comm(context), "bootanimation"))
-		dev_notice_ratelimited(context->device->dev,
-				       "bootanimation retired ctx %u ts %u\n",
-				       context->id, drawobj->timestamp);
+	    !strcasecmp(_context_comm(context), "bootanimation")) {
+		static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
+					      DEFAULT_RATELIMIT_BURST);
+
+		if (__ratelimit(&rs))
+			ramoops_boot_progress("bootanimation retired ctx %u ts %u\n",
+					      context->id, drawobj->timestamp);
+	}
 
 	trace_adreno_cmdbatch_retired(drawobj->context, &info,
 		drawobj->flags, rb->dispatch_q.inflight,

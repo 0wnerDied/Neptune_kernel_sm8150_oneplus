@@ -118,6 +118,7 @@ struct ramoops_context {
 
 static struct platform_device *dummy;
 static struct persistent_ram_zone *early_mprz;
+static struct persistent_ram_zone *boot_console;
 static DEFINE_RAW_SPINLOCK(early_trace_lock);
 static bool boot_trace_active;
 
@@ -208,6 +209,30 @@ void notrace ramoops_boot_trace(const char *fmt, ...)
 	raw_spin_unlock_irqrestore(&early_trace_lock, flags);
 }
 
+/* Android lowers console_loglevel before the first visible frame. */
+void notrace ramoops_boot_progress(const char *fmt, ...)
+{
+	u64 us = ktime_to_us(ktime_get_boottime());
+	u32 secs, usecs;
+	char line[160];
+	va_list ap;
+	int len;
+
+	if (us >= 60 * USEC_PER_SEC)
+		return;
+
+	secs = div_u64_rem(us, USEC_PER_SEC, &usecs);
+	len = scnprintf(line, sizeof(line), "[%5u.%06u] ", secs, usecs);
+	va_start(ap, fmt);
+	len += vscnprintf(line + len, sizeof(line) - len, fmt, ap);
+	va_end(ap);
+
+	guard(raw_spinlock_irqsave)(&early_trace_lock);
+	if (boot_console)
+		persistent_ram_write(boot_console, line, len);
+}
+EXPORT_SYMBOL_GPL(ramoops_boot_progress);
+
 void notrace ramoops_reset_trace(const char *event, unsigned long action)
 {
 	unsigned long flags;
@@ -243,6 +268,7 @@ static void ramoops_detach_early_mprz(struct persistent_ram_zone *mprz)
 	if (mprz && early_mprz == mprz) {
 		WRITE_ONCE(boot_trace_active, false);
 		early_mprz = NULL;
+		boot_console = NULL;
 	}
 	raw_spin_unlock_irqrestore(&early_trace_lock, flags);
 }
@@ -1020,6 +1046,11 @@ static int ramoops_probe(struct platform_device *pdev)
 	}
 
 	cxt->bound_dev = dev;
+	if (IS_ENABLED(CONFIG_PSTORE_CONSOLE) && cxt->mprz) {
+		guard(raw_spinlock_irqsave)(&early_trace_lock);
+		if (cxt->mprz == early_mprz)
+			boot_console = cxt->cprz;
+	}
 
 	/*
 	 * Update the module parameter variables as well so they are visible

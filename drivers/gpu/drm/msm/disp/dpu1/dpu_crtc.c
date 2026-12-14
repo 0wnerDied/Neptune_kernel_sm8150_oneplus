@@ -15,6 +15,7 @@
 #include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/oneplus/guacamole.h>
+#include <linux/pstore_ram.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_uapi.h>
@@ -2500,10 +2501,11 @@ static void dpu_crtc_boot_report(struct work_struct *work)
 
 	/* Sample software counters even when no further commit can run. */
 	if (!drm_crtc_index(crtc) || frames)
-		drm_notice(crtc->dev, "boot CRTC %u on=%u kickoff=%llu pending=%d vblank=%u\n",
-			   crtc->base.id, READ_ONCE(dpu_crtc->enabled), frames,
-			   atomic_read(&dpu_crtc->frame_pending),
-			   READ_ONCE(dpu_crtc->vblank_cb_count));
+		ramoops_boot_progress("CRTC %u on=%u kickoff=%llu pending=%d vblank=%u level=%d\n",
+				      crtc->base.id, READ_ONCE(dpu_crtc->enabled), frames,
+				      atomic_read(&dpu_crtc->frame_pending),
+				      READ_ONCE(dpu_crtc->vblank_cb_count),
+				      READ_ONCE(console_loglevel));
 
 	if (ktime_get_boottime_seconds() < DPU_BOOT_REPORT_SECONDS)
 		schedule_delayed_work(&dpu_crtc->boot_report, HZ);
@@ -2520,7 +2522,7 @@ static int dpu_crtc_late_register(struct drm_crtc *crtc)
 	    ktime_get_boottime_seconds() < DPU_BOOT_REPORT_SECONDS) {
 		struct delayed_work *report = &to_dpu_crtc(crtc)->boot_report;
 
-		INIT_DEFERRABLE_WORK(report, dpu_crtc_boot_report);
+		INIT_DELAYED_WORK(report, dpu_crtc_boot_report);
 		if (!drmm_add_action(crtc->dev, dpu_crtc_stop_boot_report, report))
 			schedule_delayed_work(report, HZ);
 	}

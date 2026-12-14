@@ -2379,7 +2379,7 @@ long kgsl_ioctl_gpu_command(struct kgsl_device_private *dev_priv,
 done:
 	if (result && result != -EPROTO && adreno_is_a640(ADRENO_DEVICE(device)) &&
 	    !strcasecmp(_context_comm(context), "bootanimation"))
-		dev_notice_once(device->dev, "bootanimation ctx %u cmds %u objs %u syncs %u: %ld\n",
+		dev_err_once(device->dev, "bootanimation ctx %u cmds %u objs %u syncs %u: %ld\n",
 				context->id, param->numcmds, param->numobjs,
 				param->numsyncs, result);
 

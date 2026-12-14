@@ -43,12 +43,14 @@ struct ramoops_platform_data {
 #if IS_REACHABLE(CONFIG_PSTORE_RAM)
 void ramoops_early_trace_init(void);
 __printf(1, 2) void ramoops_boot_trace(const char *fmt, ...);
+__printf(1, 2) void ramoops_boot_progress(const char *fmt, ...);
 void ramoops_reset_trace(const char *event, unsigned long action);
 void ramoops_boot_trace_stop(void);
 #else
 static inline void ramoops_early_trace_init(void) {}
 static inline __printf(1, 2) void ramoops_boot_trace(const char *fmt, ...) {}
 static inline void ramoops_reset_trace(const char *event, unsigned long action) {}
+static inline __printf(1, 2) void ramoops_boot_progress(const char *fmt, ...) {}
 static inline void ramoops_boot_trace_stop(void) {}
 #endif
 
