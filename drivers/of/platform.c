@@ -532,6 +532,11 @@ static const struct guacamole_legacy_device guacamole_legacy_devices[] __initcon
 					"8300000.qcom,turing", NULL),
 	},
 	{
+		.path = "/soc/ssusb@a6f8800",
+		.match = OF_DEV_AUXDATA("qcom,sm8150-dwc3", 0xa6f8800,
+					"a600000.ssusb", NULL),
+	},
+	{
 		.path = "/soc/remoteproc@17300000",
 		.match = OF_DEV_AUXDATA("qcom,sm8150-adsp-pas", 0x17300000,
 					"17300000.qcom,lpass", NULL),
