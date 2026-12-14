@@ -1769,6 +1769,11 @@
 };
 
 &soc {
+	llcc_pmu: pmu@90cc000 {
+		compatible = "qcom,sm8150-llcc-pmu";
+		reg = <0 0x090cc000 0 0x300>;
+	};
+
 	smcinvoke@87900000 {
 		compatible = "qcom,smcinvoke";
 		reg = <0 0x87900000 0 0x3e00000>;
