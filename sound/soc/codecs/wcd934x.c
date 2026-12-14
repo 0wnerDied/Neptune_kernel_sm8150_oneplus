@@ -6733,7 +6733,29 @@ static int wcd934x_codec_set_jack(struct snd_soc_component *comp,
 	return ret;
 }
 
+static int wcd934x_of_xlate_dai_name(struct snd_soc_component *component,
+				     const struct of_phandle_args *args,
+				     const char **name)
+{
+	struct snd_soc_dai *dai;
+
+	if (args->args_count != 1)
+		return -EINVAL;
+
+	/* The binding reserves AIF4_VIFEED between playback and MAD. */
+	for_each_component_dais(component, dai) {
+		if (dai->driver->id != args->args[0])
+			continue;
+
+		*name = snd_soc_dai_name_get(dai);
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
 static const struct snd_soc_component_driver wcd934x_component_drv = {
+	.of_xlate_dai_name = wcd934x_of_xlate_dai_name,
 	.probe = wcd934x_comp_probe,
 	.remove = wcd934x_comp_remove,
 	.set_sysclk = wcd934x_comp_set_sysclk,
