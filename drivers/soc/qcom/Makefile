@@ -37,6 +37,7 @@ obj-$(CONFIG_QCOM_SOCINFO)	+= socinfo.o
 obj-$(CONFIG_QCOM_SPM)		+= spm.o
 obj-$(CONFIG_QCOM_STATS)	+= qcom_stats.o
 obj-$(CONFIG_QCOM_WCNSS_CTRL) += wcnss_ctrl.o
+obj-$(CONFIG_WCNSS_MEM_PRE_ALLOC) += cnss_prealloc.o
 obj-$(CONFIG_ICNSS) += icnss.o subsystem_restart.o
 icnss-y := icnss_core.o icnss_qmi.o icnss_dms.o icnss_msa.o icnss_smmu.o icnss_pdr.o \
 	   wlan_firmware_service_v01.o
