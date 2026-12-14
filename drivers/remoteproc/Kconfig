@@ -256,6 +256,16 @@ config QCOM_Q6V5_PAS_SUBSYS_MODEM
 	  The first open boots the subsystem through remoteproc and the
 	  last close releases the power reference.
 
+config MSM_SPSS_UTILS
+	bool "OnePlus SM8150 secure processor"
+	depends on QCOM_Q6V5_PAS_SUBSYS_MODEM && RPMSG_QCOM_GLINK_SPSS
+	depends on NVMEM_QCOM_QFPROM=y && QCOM_AOSS_QMP=y
+	help
+	  Select the secure processor image from the SoC revision and
+	  QFPROM mode. Register the PAS remote processor for on-demand
+	  boot and expose the read-only OxygenOS SPSS attributes. The
+	  driver leaves the processor offline until userspace requests it.
+
 config QCOM_Q6V5_WCSS
 	tristate "Qualcomm Hexagon based WCSS Peripheral Image Loader"
 	depends on OF && ARCH_QCOM

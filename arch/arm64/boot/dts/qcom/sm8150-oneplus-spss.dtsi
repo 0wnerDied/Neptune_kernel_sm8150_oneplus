@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+&qfprom {
+	spss_mode: spss-mode@1c7 {
+		reg = <0x1c7 0x1>;
+		bits = <2 2>;
+	};
+};
+
+&soc {
+	remoteproc_spss: qcom,spss@188101c {
+		compatible = "qcom,sm8150-spss-pas";
+		reg = <0 0x0188101c 0 0xffc>,
+		      <0 0x01885000 0 0x1020>,
+		      <0 0x01886020 0 0x8>;
+		reg-names = "scsr", "glink", "debug";
+		interrupts = <GIC_SPI 352 IRQ_TYPE_EDGE_RISING>;
+		clocks = <&rpmhcc RPMH_CXO_CLK>;
+		clock-names = "xo";
+		power-domains = <&rpmhpd SM8150_CX>, <&rpmhpd SM8150_MX>;
+		power-domain-names = "cx", "mx";
+		memory-region = <&spss_mem>;
+		nvmem-cells = <&spss_mode>;
+		nvmem-cell-names = "mode";
+		qcom,tcsr = <&tcsr>;
+		qcom,qmp = <&aoss_qmp>;
+
+		glink-edge {
+			interrupts = <GIC_SPI 348 IRQ_TYPE_LEVEL_HIGH>;
+			label = "spss";
+			qcom,remote-pid = <8>;
+		};
+	};
+};

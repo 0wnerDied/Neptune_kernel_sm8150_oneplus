@@ -22,6 +22,7 @@
 #include "sm8150-oneplus-guacamole-bcl-soc.dtsi"
 #include "sm8150-oneplus-guacamole-tavil.dtsi"
 #include "sm8150-oneplus-tbu.dtsi"
+#include "sm8150-oneplus-spss.dtsi"
 
 / {
 	aliases {
