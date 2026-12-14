@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (c) 2018-2019, The Linux Foundation. All rights reserved. */
+
+#include <dt-bindings/thermal/thermal.h>
+
+/ {
+	qmi-tmd-devices {
+		compatible = "qcom,qmi-cooling-devices";
+
+		modem0 {
+			qcom,instance-id = <0x0>;
+
+			modem0_pa: modem0_pa {
+				qcom,qmi-dev-name = "pa";
+				#cooling-cells = <2>;
+			};
+
+			modem0_proc: modem0_proc {
+				qcom,qmi-dev-name = "modem";
+				#cooling-cells = <2>;
+			};
+
+			modem0_current: modem0_current {
+				qcom,qmi-dev-name = "modem_current";
+				#cooling-cells = <2>;
+			};
+
+			modem0_skin: modem0_skin {
+				qcom,qmi-dev-name = "modem_skin";
+				#cooling-cells = <2>;
+			};
+
+			modem0_vdd: modem0_vdd {
+				qcom,qmi-dev-name = "cpuv_restriction_cold";
+				#cooling-cells = <2>;
+			};
+		};
+
+		adsp {
+			qcom,instance-id = <0x1>;
+
+			adsp_vdd: adsp_vdd {
+				qcom,qmi-dev-name = "cpuv_restriction_cold";
+				#cooling-cells = <2>;
+			};
+		};
+
+		cdsp {
+			qcom,instance-id = <0x43>;
+
+			cdsp_vdd: cdsp_vdd {
+				qcom,qmi-dev-name = "cpuv_restriction_cold";
+				#cooling-cells = <2>;
+			};
+		};
+
+		slpi {
+			qcom,instance-id = <0x53>;
+
+			slpi_vdd: slpi_vdd {
+				qcom,qmi-dev-name = "cpuv_restriction_cold";
+				#cooling-cells = <2>;
+			};
+		};
+	};
+
+	thermal-zones {
+		cpu-1-7-usr {
+			trips {
+				cpu17_cold: vdd-cold-trip {
+					temperature = <5000>;
+					hysteresis = <5000>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+
+			cooling-maps {
+				map-vdd {
+					trip = <&cpu17_cold>;
+					cooling-device =
+						<&cx_cdev THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&ebi_cdev THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&modem0_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&adsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cdsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&slpi_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>;
+				};
+			};
+		};
+
+		gpuss-0-usr {
+			trips {
+				gpuss0_cold: vdd-cold-trip {
+					temperature = <5000>;
+					hysteresis = <5000>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+
+			cooling-maps {
+				map-vdd {
+					trip = <&gpuss0_cold>;
+					cooling-device =
+						<&cx_cdev THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&ebi_cdev THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&modem0_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&adsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cdsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&slpi_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>;
+				};
+			};
+		};
+
+		camera-usr {
+			trips {
+				camera_cold: vdd-cold-trip {
+					temperature = <5000>;
+					hysteresis = <5000>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+
+			cooling-maps {
+				map-vdd {
+					trip = <&camera_cold>;
+					cooling-device =
+						<&cx_cdev THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&ebi_cdev THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&modem0_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&adsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cdsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&slpi_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>;
+				};
+			};
+		};
+
+		mdm-scl-usr {
+			trips {
+				mdms_cold: vdd-cold-trip {
+					temperature = <5000>;
+					hysteresis = <5000>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+
+			cooling-maps {
+				map-vdd {
+					trip = <&mdms_cold>;
+					cooling-device =
+						<&cx_cdev THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&ebi_cdev THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&modem0_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&adsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cdsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&slpi_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>;
+				};
+			};
+		};
+
+		ddr-usr {
+			trips {
+				pop_test_trip: pop-test-trip {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map-modem {
+					trip = <&pop_test_trip>;
+					cooling-device =
+						<&modem0_pa THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&modem0_proc THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&modem0_current THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&modem0_skin THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};
+
+&aoss_qmp {
+	cx_cdev: cx {
+		#cooling-cells = <2>;
+	};
+
+	ebi_cdev: ebi {
+		#cooling-cells = <2>;
+	};
+};
