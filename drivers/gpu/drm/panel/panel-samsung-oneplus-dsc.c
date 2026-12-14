@@ -2876,10 +2876,6 @@ static int samsung_oneplus_seamless_switch(void *data,
 		}
 	}
 
-	ret = samsung_oneplus_dsc_send_pps_hs(ctx);
-	if (ret < 0)
-		return ret;
-
 	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_GAMMA) &&
 	    ctx->gamma_state == SAMSUNG_ONEPLUS_GAMMA_READY) {
 		ret = samsung_oneplus_gamma_apply(ctx, new_ctrl);
@@ -2889,6 +2885,10 @@ static int samsung_oneplus_seamless_switch(void *data,
 			return ret;
 		}
 	}
+
+	ret = samsung_oneplus_dsc_send_pps_hs(ctx);
+	if (ret < 0)
+		return ret;
 
 	WRITE_ONCE(ctx->control_display, new_ctrl);
 	samsung_oneplus_publish_vrefresh(ctx, vrefresh);
@@ -3432,8 +3432,8 @@ static int samsung_oneplus_gamma_apply(struct samsung_oneplus_dsc *ctx, u8 contr
 	b3_pkt[0] = 0xb3;
 	memcpy(b3_pkt + 1, gamma, SAMSUNG_ONEPLUS_GAMMA_B3);
 
-	ret = samsung_oneplus_dsc_send_cmd_set(ctx, gamma_cmds,
-					       ARRAY_SIZE(gamma_cmds), 0);
+	ret = samsung_oneplus_dsc_send_cmd_set_mode(ctx, gamma_cmds,
+						    ARRAY_SIZE(gamma_cmds), 0, false);
 	if (ret)
 		samsung_oneplus_dsc_write(ctx->dsi, MIPI_DSI_DCS_LONG_WRITE,
 					  0, lock, sizeof(lock));
@@ -3545,20 +3545,9 @@ static int samsung_oneplus_dsc_start(struct samsung_oneplus_dsc *ctx)
 	}
 
 	ret = samsung_oneplus_dsc_on(ctx);
-	if (ret < 0) {
+	if (ret < 0)
 		dev_err(dev, "Failed to initialize panel: %d\n", ret);
-		return ret;
-	}
-
-	/* Transmit generated PRE_SCR PPS in high-speed mode after panel-on. */
-	ret = samsung_oneplus_dsc_send_pps_hs(ctx);
-	if (ret < 0) {
-		dev_err(dev, "Failed to transmit DSC PPS: %d\n", ret);
-		return ret;
-	}
-	usleep_range(10000, 11000);
-
-	return 0;
+	return ret;
 }
 
 static void samsung_oneplus_dsc_release_supplies(struct samsung_oneplus_dsc *ctx)
@@ -3658,7 +3647,8 @@ static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
 	if (ctx->s6e3fc2x01)
 		goto panel_ready;
 
-	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_GAMMA) &&
+	/* Reset restores the native 90 Hz OTP table. */
+	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_GAMMA) && new_ctrl == 0x20 &&
 	    ctx->gamma_state == SAMSUNG_ONEPLUS_GAMMA_READY) {
 		ret = samsung_oneplus_gamma_apply(ctx, new_ctrl);
 		if (ret) {
@@ -3669,6 +3659,13 @@ static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
 				goto disable_supplies;
 		}
 	}
+
+	ret = samsung_oneplus_dsc_send_pps_hs(ctx);
+	if (ret < 0) {
+		dev_err(dev, "Failed to transmit DSC PPS: %d\n", ret);
+		goto disable_supplies;
+	}
+	usleep_range(10000, 11000);
 
 	if (ctx->oscillator == SAMSUNG_ONEPLUS_OSC_UNREAD) {
 		ret = samsung_oneplus_dsc_read_stage(ctx);
