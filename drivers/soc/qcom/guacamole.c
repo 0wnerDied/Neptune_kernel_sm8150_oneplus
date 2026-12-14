@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * OnePlus 7 Pro bootloader partial goods handoff.
+ * OnePlus 7 series boot-time device tree fixups.
  */
 
+#include <linux/console.h>
 #include <linux/init.h>
 #include <linux/of.h>
 #include <linux/of_fdt.h>
@@ -149,6 +150,21 @@ int guacamole_select_tbus(struct device_node *parent)
 }
 EXPORT_SYMBOL_GPL(guacamole_select_tbus);
 
+static void __init guacamole_disable_node(struct device_node *np)
+{
+	struct property *prop;
+
+	if (!of_device_is_available(np))
+		return;
+
+	prop = kzalloc_obj(*prop, GFP_KERNEL | __GFP_NOFAIL);
+	prop->name = "status";
+	prop->value = "disabled";
+	prop->length = sizeof("disabled");
+	if (WARN_ON(of_update_property(np, prop)))
+		kfree(prop);
+}
+
 static int __init guacamole_check_part(unsigned long node, const char *name,
 				       void *data)
 {
@@ -168,28 +184,25 @@ static int __init guacamole_check_part(unsigned long node, const char *name,
 	for (int i = 0; i < len / sizeof(*targets); i++) {
 		struct device_node *np __free(device_node) =
 			of_find_node_by_phandle(be32_to_cpu(targets[i]));
-		struct property *prop;
 
-		if (!of_device_is_available(np))
-			continue;
-
-		prop = kzalloc_obj(*prop, GFP_KERNEL | __GFP_NOFAIL);
-		prop->name = "status";
-		prop->value = "disabled";
-		prop->length = sizeof("disabled");
-		if (WARN_ON(of_update_property(np, prop)))
-			kfree(prop);
+		guacamole_disable_node(np);
 	}
 
 	return 0;
 }
 
-static int __init guacamole_partial_goods_init(void)
+static int __init guacamole_fixup_devices(void)
 {
 	int soc;
 
 	if (!oneplus_sm8150_machine())
 		return 0;
+
+	/* An unbound debug UART would block clock and interconnect sync. */
+	if (!console_set_on_cmdline) {
+		for_each_compatible_node_scoped(np, NULL, "qcom,geni-debug-uart")
+			guacamole_disable_node(np);
+	}
 
 	soc = of_get_flat_dt_subnode_by_name(of_get_flat_dt_root(), "soc");
 	if (soc < 0)
@@ -198,4 +211,4 @@ static int __init guacamole_partial_goods_init(void)
 	/* The live tree can omit nodes that ABL marked unavailable. */
 	return of_scan_flat_dt_subnodes(soc, guacamole_check_part, NULL);
 }
-early_initcall(guacamole_partial_goods_init);
+early_initcall(guacamole_fixup_devices);
