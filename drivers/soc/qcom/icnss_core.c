@@ -33,6 +33,7 @@
 #include <linux/pm.h>
 #include <linux/pm_wakeup.h>
 #include <linux/preempt.h>
+#include <linux/pstore_ram.h>
 #include <linux/regulator/consumer.h>
 #include <linux/remoteproc/qcom_rproc.h>
 #include <linux/slab.h>
@@ -514,6 +515,7 @@ static int icnss_driver_event_server_arrive(struct icnss_priv *priv,
 	if (test_bit(ICNSS_WLFW_CONNECTED, &priv->state))
 		pr_warn("QMI server already connected\n");
 
+	ramoops_boot_progress("WLFW server arrived\n");
 	ret = icnss_connect_to_fw_server(priv, data);
 	if (ret)
 		return ret;
@@ -553,6 +555,7 @@ static int icnss_driver_event_server_arrive(struct icnss_priv *priv,
 	if (ret < 0)
 		goto err_setup_msa;
 
+	ramoops_boot_progress("WLFW accepted MSA_READY\n");
 	pr_notice_once("WLFW accepted MSA_READY\n");
 	ret = wlfw_cap_send_sync_msg(priv);
 	if (ret < 0)
@@ -617,6 +620,7 @@ static int icnss_call_driver_probe(struct icnss_priv *priv)
 	}
 
 	set_bit(ICNSS_DRIVER_PROBED, &priv->state);
+	ramoops_boot_progress("WLAN host driver probed\n");
 	pr_notice_once("WLAN host driver probed\n");
 	return 0;
 }
@@ -917,6 +921,11 @@ static void icnss_driver_event_work(struct work_struct *work)
 			ret = -EINVAL;
 			break;
 		}
+
+		if (ret || event->type == ICNSS_DRIVER_EVENT_FW_READY_IND ||
+		    event->type == ICNSS_DRIVER_EVENT_FW_EARLY_CRASH_IND)
+			ramoops_boot_progress("ICNSS event=%u state=%#lx result=%d\n",
+					      event->type, READ_ONCE(priv->state), ret);
 
 		icnss_probe_result(priv, event->type, ret);
 		icnss_wake_put(&priv->wake, &priv->pdev->dev);

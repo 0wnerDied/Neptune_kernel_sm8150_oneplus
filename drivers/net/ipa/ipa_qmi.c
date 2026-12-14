@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/oneplus/guacamole.h>
+#include <linux/pstore_ram.h>
 #include <linux/qrtr.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
@@ -1059,7 +1060,12 @@ static void ipa_qmi_ready(struct ipa_qmi *ipa_qmi)
 
 	/* We're ready.  Start up normal operation */
 	ipa = container_of(ipa_qmi, struct ipa, qmi);
+	if (oneplus_sm8150_machine())
+		ramoops_boot_progress("IPA modem handshake complete\n");
 	ret = ipa_modem_start(ipa);
+	if (oneplus_sm8150_machine())
+		ramoops_boot_progress("IPA modem start=%d uc=%d fault=%d\n", ret,
+				      READ_ONCE(ipa->uc_loaded), READ_ONCE(ipa->uc_faulted));
 	if (ret)
 		dev_err(ipa->dev, "error %d starting modem\n", ret);
 }
