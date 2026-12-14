@@ -10,6 +10,7 @@
 #include <linux/of_platform.h>
 #include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
+#include <linux/pstore_ram.h>
 #include <linux/qcom_early_wdt.h>
 #include <linux/reboot.h>
 #include <linux/reboot-mode.h>
@@ -238,6 +239,9 @@ static void qcom_pon_log_reset_reasons(struct qcom_pon *pon)
 		return;
 	}
 
+	if (IS_BUILTIN(CONFIG_POWER_RESET_QCOM_PON))
+		ramoops_boot_trace("PMIC PON c0-ca=%*ph\n", (int)sizeof(reason), reason);
+
 	dev_info(pon->dev, "PMIC on=%#x warm=%#x off=%#x poff=%#x fault=%#x s3=%#x\n",
 		 reason[0], reason[2], reason[7], reason[5],
 		 reason[8] | reason[9] << 8, reason[10]);
@@ -294,6 +298,9 @@ static int qcom_pon_probe(struct platform_device *pdev)
 		error = regmap_bulk_read(pon->regmap,
 					 pon->baseaddr + PON_PMIC_WD_RESET_S1_TIMER,
 					 wd, sizeof(wd));
+		if (!error && IS_BUILTIN(CONFIG_POWER_RESET_QCOM_PON) &&
+		    oneplus_sm8150_machine())
+			ramoops_boot_trace("PMIC WDT 54-57=%*ph\n", (int)sizeof(wd), wd);
 		if (error)
 			dev_warn(pon->dev, "cannot read PMIC watchdog: %d\n", error);
 		else

@@ -26,6 +26,7 @@
 #include <linux/sched.h>
 #include <linux/sched/debug.h>
 #include <linux/timekeeping.h>
+#include <linux/utsname.h>
 
 #define WDT_RST				0x04
 #define WDT_EN				0x08
@@ -486,6 +487,7 @@ static void qcom_early_wdt_show_init(void)
 static int qcom_early_wdt_panic_notify(struct notifier_block *nb,
 				       unsigned long action, void *data)
 {
+	ramoops_reset_trace("panic", action);
 	qcom_early_wdt_pet();
 	reboot_mode = REBOOT_WARM;
 	qcom_early_pon_arm_fastboot();
@@ -503,6 +505,28 @@ static int qcom_early_wdt_panic_notify(struct notifier_block *nb,
 
 static struct notifier_block qcom_early_wdt_panic_nb = {
 	.notifier_call = qcom_early_wdt_panic_notify,
+	.priority = INT_MAX,
+};
+
+static int qcom_reboot_trace(struct notifier_block *nb, unsigned long action, void *data)
+{
+	ramoops_reset_trace("prepare", action);
+	return NOTIFY_DONE;
+}
+
+static int qcom_restart_trace(struct notifier_block *nb, unsigned long mode, void *data)
+{
+	ramoops_reset_trace("restart", mode);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block qcom_reboot_nb = {
+	.notifier_call = qcom_reboot_trace,
+	.priority = INT_MAX,
+};
+
+static struct notifier_block qcom_restart_nb = {
+	.notifier_call = qcom_restart_trace,
 	.priority = INT_MAX,
 };
 
@@ -568,6 +592,7 @@ static int __init qcom_early_wdt_init(void)
 	if (!early_wdt_base)
 		return -ENOMEM;
 
+	ramoops_boot_trace("BOOT kernel=%s\n", init_utsname()->release);
 	if (!of_property_read_bool(np, "qcom,auto-start")) {
 		/* Stop a timer inherited from ABL before the regular probe. */
 		writel(0, early_wdt_base + WDT_EN);
@@ -591,6 +616,8 @@ static int __init qcom_early_wdt_init(void)
 	qcom_early_pon_init();
 	atomic_notifier_chain_register(&panic_notifier_list,
 				       &qcom_early_wdt_panic_nb);
+	register_reboot_notifier(&qcom_reboot_nb);
+	register_restart_handler(&qcom_restart_nb);
 
 	/* Wait for init exec and, if armed, watchdog handoff. */
 	atomic_set(&boot_pending, 1);

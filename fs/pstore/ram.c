@@ -12,8 +12,10 @@
 #include <linux/err.h>
 #include <linux/log2.h>
 #include <linux/module.h>
+#include <linux/sched.h>
 #include <linux/spinlock.h>
 #include <linux/stdarg.h>
+#include <linux/timekeeping.h>
 #include <linux/version.h>
 #include <linux/pstore.h>
 #include <linux/io.h>
@@ -202,6 +204,24 @@ void notrace ramoops_boot_trace(const char *fmt, ...)
 
 	raw_spin_lock_irqsave(&early_trace_lock, flags);
 	if (READ_ONCE(boot_trace_active) && early_mprz)
+		persistent_ram_write(early_mprz, line, len);
+	raw_spin_unlock_irqrestore(&early_trace_lock, flags);
+}
+
+void notrace ramoops_reset_trace(const char *event, unsigned long action)
+{
+	unsigned long flags;
+	char line[96];
+	int len;
+
+	len = scnprintf(line, sizeof(line), "\nRESET %s=%lu ns=%llu pid=%d cpu=%u\n",
+			event, action, ktime_get_mono_fast_ns(), current->pid,
+			raw_smp_processor_id());
+	if (!raw_spin_trylock_irqsave(&early_trace_lock, flags))
+		return;
+
+	/* A stopped CPU may still own the pmsg header lock. */
+	if (early_mprz && !raw_spin_is_locked(&early_mprz->buffer_lock))
 		persistent_ram_write(early_mprz, line, len);
 	raw_spin_unlock_irqrestore(&early_trace_lock, flags);
 }
