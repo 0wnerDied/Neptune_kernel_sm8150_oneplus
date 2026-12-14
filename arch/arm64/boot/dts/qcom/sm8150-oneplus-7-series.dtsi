@@ -1360,6 +1360,18 @@
 		qcom,hw-settle-time = <200>;
 		label = "pa_therm1";
 	};
+
+	channel@83 {
+		reg = <ADC5_VPH_PWR>;
+		qcom,pre-scaling = <1 3>;
+		label = "vph_pwr";
+	};
+
+	channel@85 {
+		reg = <ADC5_VCOIN>;
+		qcom,pre-scaling = <1 3>;
+		label = "vcoin";
+	};
 };
 
 &pm8150_adc_tm {
@@ -1441,6 +1453,13 @@
 		label = "usb_in_v_div_16";
 	};
 
+	channel@e {
+		reg = <ADC5_AMUX_THM2>;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		label = "smb1390_therm";
+	};
+
 	channel@1e {
 		reg = <ADC5_MID_CHG_DIV6>;
 		qcom,pre-scaling = <1 6>;
@@ -1459,6 +1478,32 @@
 		qcom,ratiometric;
 		qcom,hw-settle-time = <200>;
 		label = "pm8150b_wp_therm";
+	};
+
+	channel@4f {
+		reg = <ADC5_AMUX_THM3_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		label = "conn_therm";
+	};
+
+	channel@83 {
+		reg = <ADC5_VPH_PWR>;
+		qcom,pre-scaling = <1 3>;
+		label = "vph_pwr";
+	};
+
+	channel@85 {
+		reg = <ADC5_VCOIN>;
+		qcom,pre-scaling = <1 3>;
+		label = "vcoin";
+	};
+
+	channel@99 {
+		reg = <ADC5_SBUx>;
+		qcom,pre-scaling = <1 3>;
+		label = "chg_sbux";
 	};
 };
 
@@ -1532,6 +1577,12 @@
 		qcom,ratiometric;
 		qcom,hw-settle-time = <200>;
 		label = "pa_therm2";
+	};
+
+	channel@83 {
+		reg = <ADC5_VPH_PWR>;
+		qcom,pre-scaling = <1 3>;
+		label = "vph_pwr";
 	};
 };
 
