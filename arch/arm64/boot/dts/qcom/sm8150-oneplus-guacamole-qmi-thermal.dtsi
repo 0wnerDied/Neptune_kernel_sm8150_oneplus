@@ -65,6 +65,94 @@
 	};
 
 	thermal-zones {
+		cpu-1-7-usr {
+			trips {
+				cpu17_cold: vdd-cold-trip {
+					temperature = <5000>;
+					hysteresis = <5000>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+
+			cooling-maps {
+				map-vdd {
+					trip = <&cpu17_cold>;
+					cooling-device =
+						<&modem0_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&adsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cdsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&slpi_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>;
+				};
+			};
+		};
+
+		gpuss-0-usr {
+			trips {
+				gpuss0_cold: vdd-cold-trip {
+					temperature = <5000>;
+					hysteresis = <5000>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+
+			cooling-maps {
+				map-vdd {
+					trip = <&gpuss0_cold>;
+					cooling-device =
+						<&modem0_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&adsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cdsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&slpi_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>;
+				};
+			};
+		};
+
+		camera-usr {
+			trips {
+				camera_cold: vdd-cold-trip {
+					temperature = <5000>;
+					hysteresis = <5000>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+
+			cooling-maps {
+				map-vdd {
+					trip = <&camera_cold>;
+					cooling-device =
+						<&modem0_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&adsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cdsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&slpi_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>;
+				};
+			};
+		};
+
+		mdm-scl-usr {
+			trips {
+				mdms_cold: vdd-cold-trip {
+					temperature = <5000>;
+					hysteresis = <5000>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+
+			cooling-maps {
+				map-vdd {
+					trip = <&mdms_cold>;
+					cooling-device =
+						<&modem0_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&adsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cdsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&slpi_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>;
+				};
+			};
+		};
+
 		ddr-usr {
 			trips {
 				pop_test_trip: pop-test-trip {
