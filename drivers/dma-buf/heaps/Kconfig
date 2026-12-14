@@ -23,6 +23,11 @@ config DMABUF_HEAPS_QCOM_ION
 	  legacy allocator, including the QSEECOM carveout on supported
 	  devices.
 
+config DMABUF_HEAPS_QCOM_CDSP
+	def_bool y
+	depends on DMABUF_HEAPS_QCOM_ION && ARM64 && QCOM_SCM=y
+	select GENERIC_ALLOCATOR
+
 config DMABUF_HEAPS_QCOM_SECURE_VIDEO
 	def_bool y
 	depends on DMABUF_HEAPS_QCOM_ION && ARM64 && DMA_CMA

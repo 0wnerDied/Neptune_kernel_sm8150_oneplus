@@ -17,6 +17,7 @@
 #include <linux/uaccess.h>
 #include <uapi/linux/ion.h>
 
+#include "ion_cdsp.h"
 #include "ion_qseecom.h"
 #include "ion_secure_video.h"
 
@@ -38,7 +39,7 @@ static struct dma_heap *ion_cma_heap __ro_after_init;
 static struct dma_heap *ion_qsecom_ta_heap __ro_after_init;
 static struct dma_heap *ion_system_heap __ro_after_init;
 static struct dma_heap *ion_system_uncached_heap __ro_after_init;
-static struct ion_heap_data ion_heaps[7];
+static struct ion_heap_data ion_heaps[8];
 static unsigned int ion_nr_heaps;
 static bool ion_heaps_secure_added;
 static DEFINE_MUTEX(ion_heaps_lock);
@@ -49,7 +50,9 @@ static struct file *ion_system_alloc_file(struct dma_heap *heap,
 {
 	struct dma_buf *dmabuf;
 
-	if (secure_heap_id)
+	if (secure_heap_id == ION_SECURE_CARVEOUT_HEAP_ID)
+		dmabuf = ion_cdsp_alloc(len);
+	else if (secure_heap_id)
 		dmabuf = ion_secure_video_alloc(len, secure_heap_id, flags);
 	else if (heap)
 		dmabuf = dma_heap_buffer_alloc(heap, len, O_RDWR, 0);
@@ -74,9 +77,14 @@ static long ion_system_alloc(struct ion_allocation_data __user *arg)
 		return -EFAULT;
 	if (data.len > ULONG_MAX - (PAGE_SIZE - 1) || !data.len)
 		return -EINVAL;
-	if ((data.heap_id_mask & secure_mask) &&
-	    ((data.flags & ION_FLAG_SECURE) ||
-	     !(data.heap_id_mask & ~secure_mask))) {
+	if (data.flags & ION_FLAG_CP_CDSP) {
+		if (data.heap_id_mask != BIT(ION_SECURE_CARVEOUT_HEAP_ID) ||
+		    data.flags != ION_FLAG_CP_CDSP)
+			return -EINVAL;
+		secure_heap_id = ION_SECURE_CARVEOUT_HEAP_ID;
+	} else if ((data.heap_id_mask & secure_mask) &&
+		   ((data.flags & ION_FLAG_SECURE) ||
+		    !(data.heap_id_mask & ~secure_mask))) {
 		if ((data.heap_id_mask & BIT(ION_SECURE_DISPLAY_HEAP_ID)) &&
 		    (data.flags & (ION_FLAG_CP_SEC_DISPLAY |
 				   ION_FLAG_CP_CAMERA |
@@ -164,6 +172,7 @@ static void ion_system_populate_secure_heaps(void)
 static void __init ion_system_init_heaps(void)
 {
 	unsigned int count = 0;
+	int ret;
 
 	ion_heaps[count++] = (struct ion_heap_data) {
 		.name = "system",
@@ -192,6 +201,16 @@ static void __init ion_system_init_heaps(void)
 			.type = ION_HEAP_TYPE_DMA,
 			.heap_id = ION_QSECOM_HEAP_ID,
 		};
+
+	ret = ion_cdsp_init();
+	if (!ret)
+		ion_heaps[count++] = (struct ion_heap_data) {
+			.name = ION_SECURE_CARVEOUT_HEAP_NAME,
+			.type = ION_HEAP_TYPE_SECURE_CARVEOUT,
+			.heap_id = ION_SECURE_CARVEOUT_HEAP_ID,
+		};
+	else if (ret != -ENODEV)
+		pr_warn("ion: CDSP carveout unavailable: %d\n", ret);
 
 	ion_nr_heaps = count;
 	ion_system_populate_secure_heaps();

@@ -7763,6 +7763,7 @@ T:	git https://gitlab.freedesktop.org/drm/misc/kernel.git
 F:	Documentation/userspace-api/dma-buf-heaps.rst
 F:	drivers/dma-buf/dma-heap.c
 F:	drivers/dma-buf/heaps/*
+F:	include/linux/dma-buf/ion-cdsp.h
 F:	include/linux/dma-heap.h
 F:	include/uapi/linux/dma-heap.h
 F:	include/uapi/linux/ion.h
