@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/devfreq/qcom,sm8150-memlat.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SM8150 CPU memory latency monitor
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  Each monitor counts misses at one cache level for a set of CPUs.
+  The service rate for the downstream path depends on the CPU rate
+  and the hardware revision. L2 and L3 refills are CPU PMU events.
+  Last-level cache misses come from the DDR latency aggregator.
+
+properties:
+  compatible:
+    const: qcom,sm8150-memlat
+
+  interconnects:
+    maxItems: 1
+    description: OSM L3, CPU to LLCC, or LLCC to DDR path.
+
+  qcom,cpulist:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description: CPUs sharing a rate map for this path.
+    minItems: 1
+    maxItems: 4
+    items:
+      maxItems: 1
+
+  qcom,cachemiss-ev:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: L2 refill, L3 refill or LLCC miss event.
+    enum: [0x17, 0x2a, 0x1000]
+
+patternProperties:
+  '^qcom,core-dev-table-v[12]$':
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    description:
+      Ascending CPU frequency thresholds paired with the requested
+      downstream clock rates for SM8150 major revision 1 or 2.
+    minItems: 1
+    maxItems: 16
+    items:
+      items:
+        - description: Upper CPU frequency threshold in kHz.
+          minimum: 1000
+        - description: Target frequency in Hz.
+          minimum: 1000
+          multipleOf: 1000
+
+required:
+  - compatible
+  - interconnects
+  - qcom,cpulist
+  - qcom,cachemiss-ev
+  - qcom,core-dev-table-v1
+  - qcom,core-dev-table-v2
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interconnect/qcom,osm-l3.h>
+
+    qcom,cpu7-cpu-l3-lat {
+        compatible = "qcom,sm8150-memlat";
+        qcom,cpulist = <&cpu7>;
+        qcom,cachemiss-ev = <0x17>;
+        interconnects = <&osm_l3 MASTER_OSM_L3_APPS &osm_l3 SLAVE_OSM_L3>;
+        qcom,core-dev-table-v1 = <300000 300000000>, <768000 576000000>;
+        qcom,core-dev-table-v2 = <300000 300000000>, <825600 614400000>;
+    };

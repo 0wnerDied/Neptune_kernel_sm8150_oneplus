@@ -22,6 +22,10 @@ properties:
     maxItems: 1
     description: DDR latency aggregator registers.
 
+patternProperties:
+  '^qcom,cpu[047]-(cpu-l3|cpu-llcc|llcc-ddr)-lat$':
+    $ref: /schemas/devfreq/qcom,sm8150-memlat.yaml#
+
 required:
   - compatible
   - reg
