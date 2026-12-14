@@ -210,6 +210,8 @@
 	{"RX INT" #id " SEC MIX", NULL, "RX INT" #id "_1 INTERP"}
 
 #define WCD934X_INTERPOLATOR_MIX2(id)			\
+	{"RX INT" #id " MIX2 INP", "SRC0", "SRC0"}, \
+	{"RX INT" #id " MIX2 INP", "SRC1", "SRC1"}, \
 	{"RX INT" #id " MIX2", NULL, "RX INT" #id " SEC MIX"}, \
 	{"RX INT" #id " MIX2", NULL, "RX INT" #id " MIX2 INP"}
 
