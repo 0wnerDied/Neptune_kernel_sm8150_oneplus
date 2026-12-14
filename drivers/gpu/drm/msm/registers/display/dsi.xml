@@ -366,6 +366,7 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 		<bitfield name="COUNT" low="16" high="23" type="uint"/>
 		<bitfield name="CLR" pos="0" type="boolean"/>
 	</reg32>
+	<reg32 offset="0x001e8" name="TPG_DMA_FIFO_RESET"/>
 	<reg32 offset="0x001f0" name="VERSION">
 		<bitfield name="MAJOR" low="24" high="31" type="uint"/>
 	</reg32>

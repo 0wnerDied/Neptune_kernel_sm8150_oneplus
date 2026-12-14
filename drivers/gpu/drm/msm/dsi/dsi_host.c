@@ -139,6 +139,7 @@ struct msm_dsi_host {
 	unsigned long byte_clk_rate;
 	unsigned long fixed_byte_clk_rate;
 	bool byte_intf_clk_div_2;
+	bool oneplus_panel;
 	unsigned long pixel_clk_rate;
 	unsigned long esc_clk_rate;
 
@@ -938,7 +939,7 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 			DSI_CMD_DMA_CTRL_FROM_FRAME_BUFFER |
 			DSI_CMD_DMA_CTRL_LOW_POWER);
 
-	if (!msm_host->id && msm_host->fixed_byte_clk_rate && oneplus_sm8150_machine()) {
+	if (msm_host->oneplus_panel) {
 		/* The SM8150 command stream uses embedded DMA without watermarks. */
 		data = dsi_read(msm_host, REG_DSI_DMA_FIFO_CTRL);
 		dsi_write(msm_host, REG_DSI_DMA_FIFO_CTRL,
@@ -1064,12 +1065,10 @@ static void dsi_update_dsc_timing(struct msm_dsi_host *msm_host, bool is_cmd_mod
 
 static void dsi_cmd_timing_setup(struct msm_dsi_host *msm_host, u32 hdisplay)
 {
-	bool oneplus = !msm_host->id && msm_host->fixed_byte_clk_rate &&
-		       oneplus_sm8150_machine();
 	u32 ctrl, total, wc;
 
 	/* Restore the SM8150 command-mode timer after firmware handoff. */
-	if (oneplus)
+	if (msm_host->oneplus_panel)
 		dsi_write(msm_host, REG_DSI_HS_TIMER_CTRL,
 			  DSI_HS_TIMER_CTRL_TIMER_RESOLUTION(3) |
 			  DSI_HS_TIMER_CTRL_HS_TX_TO(0xfd08));
@@ -1079,7 +1078,7 @@ static void dsi_cmd_timing_setup(struct msm_dsi_host *msm_host, u32 hdisplay)
 		dsi_update_dsc_timing(msm_host, true);
 		wc = msm_host->dsc->slice_chunk_size * msm_host->dsc_slice_per_pkt + 1;
 	} else {
-		if (oneplus) {
+		if (msm_host->oneplus_panel) {
 			dsi_write(msm_host, REG_DSI_COMMAND_COMPRESSION_MODE_CTRL, 0);
 			dsi_write(msm_host, REG_DSI_COMMAND_COMPRESSION_MODE_CTRL2, 0);
 		}
@@ -1094,7 +1093,7 @@ static void dsi_cmd_timing_setup(struct msm_dsi_host *msm_host, u32 hdisplay)
 
 	dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM0_CTRL, ctrl);
 	dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM0_TOTAL, total);
-	if (oneplus) {
+	if (msm_host->oneplus_panel) {
 		dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM1_CTRL, ctrl);
 		dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM1_TOTAL, total);
 	}
@@ -1563,7 +1562,7 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	int ret;
 	uint64_t dma_base;
-	bool triggered;
+	bool triggered, done;
 
 	ret = cfg_hnd->ops->dma_base_get(msm_host, &dma_base);
 	if (ret) {
@@ -1580,17 +1579,22 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 	if (!triggered)
 		return len;
 
-	ret = wait_for_completion_timeout(&msm_host->dma_comp, msecs_to_jiffies(200));
-	if (!ret) {
-		if (msm_host->id || !msm_host->fixed_byte_clk_rate ||
-		    !oneplus_sm8150_machine() || !dsi_cmd_dma_check_done(msm_host))
-			return -ETIMEDOUT;
+	done = wait_for_completion_timeout(&msm_host->dma_comp, msecs_to_jiffies(200));
+	if (msm_host->oneplus_panel) {
+		if (!done && dsi_cmd_dma_check_done(msm_host)) {
+			done = true;
+			dev_warn_ratelimited(&msm_host->pdev->dev,
+					     "command DMA completed at IRQ timeout\n");
+		}
 
-		dev_warn_ratelimited(&msm_host->pdev->dev,
-				     "command DMA completed at IRQ timeout\n");
+		/* Reset the command FIFO between the two passes of a panel read. */
+		dsi_write(msm_host, REG_DSI_TEST_PATTERN_GEN_CTRL, 0);
+		dsi_write(msm_host, REG_DSI_TPG_DMA_FIFO_RESET, 1);
+		udelay(1);
+		dsi_write(msm_host, REG_DSI_TPG_DMA_FIFO_RESET, 0);
 	}
 
-	return len;
+	return done ? len : -ETIMEDOUT;
 }
 
 static int dsi_cmd_dma_rx(struct msm_dsi_host *msm_host,
@@ -2417,6 +2421,9 @@ int msm_dsi_host_init(struct msm_dsi *msm_dsi)
 		return dev_err_probe(&pdev->dev, msm_host->id,
 				     "%s: unable to identify DSI host index\n",
 				     __func__);
+
+	msm_host->oneplus_panel = !msm_host->id && msm_host->fixed_byte_clk_rate &&
+				  oneplus_sm8150_machine();
 
 	/* fixup base address by io offset */
 	msm_host->ctrl_base += cfg->io_offset;
