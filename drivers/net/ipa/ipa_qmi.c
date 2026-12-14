@@ -1002,32 +1002,27 @@ static void ipa_server_init_complete(struct ipa_qmi *ipa_qmi)
 	struct sockaddr_qrtr sq;
 	int ret;
 
-	if (!ipa_qmi_get_modem(ipa_qmi, &sq, false))
+	lockdep_assert_held(&ipa_qmi->indication_lock);
+	if (!ipa_qmi_get_modem(ipa_qmi, &sq, true) ||
+	    ipa_qmi->indication_sq.sq_node != sq.sq_node)
 		return;
 
+	/* The modem QMI server and subscriber can use different ports. */
+	sq.sq_port = ipa_qmi->indication_sq.sq_port;
 	ind.status.result = QMI_RESULT_SUCCESS_V01;
 	ind.status.error = QMI_ERR_NONE_V01;
 
 	ret = qmi_send_indication(qmi, &sq, IPA_QMI_INIT_COMPLETE,
 				   IPA_QMI_INIT_COMPLETE_IND_SZ,
 				   ipa_init_complete_ind_ei, &ind);
-	if (ret)
+	if (ret) {
 		dev_err(ipa->dev,
 			"error %d sending init complete indication\n", ret);
-	else
+	} else {
 		ipa_qmi->indication_sent = true;
-}
-
-/* If requested (and not already sent) send the INIT_COMPLETE indication */
-static void ipa_qmi_indication(struct ipa_qmi *ipa_qmi)
-{
-	if (!ipa_qmi->indication_requested)
-		return;
-
-	if (ipa_qmi->indication_sent)
-		return;
-
-	ipa_server_init_complete(ipa_qmi);
+		dev_notice_once(ipa->dev, "INIT_COMPLETE sent to modem client %u:%u\n",
+				sq.sq_node, sq.sq_port);
+	}
 }
 
 /* Determine whether everything is ready to start normal operation.
@@ -1044,19 +1039,17 @@ static void ipa_qmi_ready(struct ipa_qmi *ipa_qmi)
 	struct ipa *ipa;
 	int ret;
 
-	/* We aren't ready until the modem and microcontroller are */
-	if (!READ_ONCE(ipa_qmi->modem_ready) || !ipa_qmi->uc_ready)
-		return;
-
-	/* Send the indication message if it was requested */
-	ipa_qmi_indication(ipa_qmi);
-
-	/* The initial boot requires us to send the indication. */
-	if (ipa_qmi->initial_boot) {
-		if (!ipa_qmi->indication_sent)
+	/* The modem client and server callbacks run on separate workers. */
+	scoped_guard(mutex, &ipa_qmi->indication_lock) {
+		if (!READ_ONCE(ipa_qmi->modem_ready) || !ipa_qmi->uc_ready)
 			return;
 
-		/* The initial modem boot completed successfully */
+		if (ipa_qmi->indication_sq.sq_family && !ipa_qmi->indication_sent)
+			ipa_server_init_complete(ipa_qmi);
+
+		/* The initial boot requires us to send the indication. */
+		if (ipa_qmi->initial_boot && !ipa_qmi->indication_sent)
+			return;
 		ipa_qmi->initial_boot = false;
 	}
 
@@ -1077,7 +1070,14 @@ static void ipa_server_bye(struct qmi_handle *qmi, unsigned int node)
 	ipa_qmi = container_of(qmi, struct ipa_qmi, server_handle);
 	ipa = container_of(ipa_qmi, struct ipa, qmi);
 
-	scoped_guard(spinlock, &ipa_qmi->modem_lock) {
+	/* A client may register before its modem service is discovered. */
+	scoped_guard(mutex, &ipa_qmi->indication_lock) {
+		if (ipa_qmi->indication_sq.sq_node == node) {
+			ipa_qmi->indication_sq = (struct sockaddr_qrtr){};
+			ipa_qmi->indication_sent = false;
+		}
+
+		guard(spinlock)(&ipa_qmi->modem_lock);
 		if (!ipa_qmi->modem_sq.sq_family ||
 		    ipa_qmi->modem_sq.sq_node != node)
 			return;
@@ -1086,9 +1086,6 @@ static void ipa_server_bye(struct qmi_handle *qmi, unsigned int node)
 		WRITE_ONCE(ipa_qmi->modem_ready, false);
 	}
 
-	/* The modem client and server go away at the same time. */
-	ipa_qmi->indication_requested = false;
-	ipa_qmi->indication_sent = false;
 	{
 		struct ipa_qmi_ipacm *ctx = READ_ONCE(ipa_qmi->ipacm);
 
@@ -1118,12 +1115,17 @@ static void ipa_server_indication_register(struct qmi_handle *qmi,
 					   const void *decoded)
 {
 	struct ipa_indication_register_rsp rsp = { };
+	struct sockaddr_qrtr modem;
 	struct ipa_qmi *ipa_qmi;
 	struct ipa *ipa;
 	int ret;
 
 	ipa_qmi = container_of(qmi, struct ipa_qmi, server_handle);
 	ipa = container_of(ipa_qmi, struct ipa, qmi);
+
+	if (sq->sq_node == qmi->sq.sq_node ||
+	    (ipa_qmi_get_modem(ipa_qmi, &modem, false) && sq->sq_node != modem.sq_node))
+		return;
 
 	rsp.rsp.result = QMI_RESULT_SUCCESS_V01;
 	rsp.rsp.error = QMI_ERR_NONE_V01;
@@ -1132,7 +1134,11 @@ static void ipa_server_indication_register(struct qmi_handle *qmi,
 				IPA_QMI_INDICATION_REGISTER_RSP_SZ,
 				ipa_indication_register_rsp_ei, &rsp);
 	if (!ret) {
-		ipa_qmi->indication_requested = true;
+		scoped_guard(mutex, &ipa_qmi->indication_lock) {
+			if (ipa_qmi->indication_sq.sq_port != sq->sq_port)
+				ipa_qmi->indication_sent = false;
+			ipa_qmi->indication_sq = *sq;
+		}
 		ipa_qmi_ready(ipa_qmi);		/* We might be ready now */
 	} else {
 		dev_err(ipa->dev,
@@ -1161,7 +1167,8 @@ static void ipa_server_driver_init_complete(struct qmi_handle *qmi,
 				IPA_QMI_DRIVER_INIT_COMPLETE_RSP_SZ,
 				ipa_driver_init_complete_rsp_ei, &rsp);
 	if (!ret) {
-		ipa_qmi->uc_ready = true;
+		scoped_guard(mutex, &ipa_qmi->indication_lock)
+			ipa_qmi->uc_ready = true;
 		ipa_qmi_ready(ipa_qmi);		/* We might be ready now */
 	} else {
 		dev_err(ipa->dev,
@@ -1523,6 +1530,8 @@ static void ipa_client_init_driver_work(struct work_struct *work)
 	}
 
 	req = init_modem_driver_req(ipa_qmi);
+	dev_notice_once(dev, "INIT_DRIVER to modem server %u:%u\n",
+			sq.sq_node, sq.sq_port);
 	ret = qmi_send_request(qmi, &sq, &txn,
 			       IPA_QMI_INIT_DRIVER, IPA_QMI_INIT_DRIVER_REQ_SZ,
 			       ipa_init_modem_driver_req_ei, req);
@@ -1587,6 +1596,7 @@ int ipa_qmi_setup(struct ipa *ipa)
 	int ret;
 
 	spin_lock_init(&ipa_qmi->modem_lock);
+	mutex_init(&ipa_qmi->indication_lock);
 	ipa_qmi->initial_boot = true;
 	ipa_qmi->stopping = false;
 

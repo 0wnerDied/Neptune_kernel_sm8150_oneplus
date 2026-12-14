@@ -6,6 +6,7 @@
 #ifndef _IPA_QMI_H_
 #define _IPA_QMI_H_
 
+#include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
@@ -37,15 +38,16 @@ struct ipa_ipacm_ext_prop {
  * @client_handle:	Used to send an QMI requests to the modem
  * @server_handle:	Used to handle QMI requests from the modem
  * @modem_lock:	Protects the modem address and client work scheduling
- * @modem_sq:		QMAP socket address for the modem QMI server
+ * @modem_sq:		Socket address for the modem QMI server
  * @init_driver_work:	Work structure used for INIT_DRIVER message handling
  * @ipacm:		Guacamole WAN ioctl lifetime
  * @rules:		Published modem filter rules
  * @stopping:		True after client work scheduling has been disabled
+ * @indication_lock:	Serializes client registration and INIT_COMPLETE
+ * @indication_sq:	Socket address of the modem QMI subscriber
  * @initial_boot:	True if first boot has not yet completed
  * @uc_ready:		True once DRIVER_INIT_COMPLETE request received
  * @modem_ready:	True when INIT_DRIVER response received
- * @indication_requested: True when INDICATION_REGISTER request received
  * @indication_sent:	True when INIT_COMPLETE indication sent
  */
 struct ipa_qmi {
@@ -61,10 +63,11 @@ struct ipa_qmi {
 	bool stopping;
 
 	/* Flags used in negotiating readiness */
+	struct mutex indication_lock;
+	struct sockaddr_qrtr indication_sq;
 	bool initial_boot;
 	bool uc_ready;
 	bool modem_ready;
-	bool indication_requested;
 	bool indication_sent;
 };
 
