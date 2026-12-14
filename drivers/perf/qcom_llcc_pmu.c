@@ -7,6 +7,7 @@
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/perf_event.h>
 #include <linux/platform_device.h>
 
@@ -37,6 +38,7 @@ static int llcc_event_init(struct perf_event *event)
 	if (event->attr.type != event->pmu->type)
 		return -ENOENT;
 	if (event->attr.config != LLCC_MISSES || event->cpu < 0 ||
+	    event->cpu >= nr_cpu_ids || !cpu_possible(event->cpu) ||
 	    event->attach_state & PERF_ATTACH_TASK)
 		return -EINVAL;
 	if (is_sampling_event(event) || has_branch_stack(event))
@@ -91,6 +93,8 @@ static void llcc_event_start(struct perf_event *event, int flags)
 	struct llcc_pmu *llcc = container_of(event->pmu, struct llcc_pmu, pmu);
 
 	guard(raw_spinlock_irqsave)(&llcc->lock);
+	if (!(event->hw.state & PERF_HES_STOPPED))
+		return;
 	if (llcc->users++) {
 		llcc_snapshot(llcc);
 	} else {
@@ -120,6 +124,42 @@ static int llcc_event_add(struct perf_event *event, int flags)
 	event->hw.state = PERF_HES_STOPPED | PERF_HES_UPTODATE;
 	if (flags & PERF_EF_START)
 		llcc_event_start(event, flags);
+	return 0;
+}
+
+static void llcc_pmu_unregister(void *data)
+{
+	perf_pmu_unregister(data);
+}
+
+static void llcc_remove_monitor(void *data)
+{
+	of_platform_device_destroy(data, NULL);
+}
+
+static int llcc_create_monitors(struct device *dev)
+{
+	for_each_available_child_of_node_scoped(dev->of_node, np) {
+		char *name __free(kfree) = NULL;
+		struct platform_device *pdev;
+		int ret;
+
+		if (!of_device_is_compatible(np, "qcom,sm8150-memlat"))
+			continue;
+
+		/* The Android power scripts address each target under /soc. */
+		name = kasprintf(GFP_KERNEL, "%s:%pOFn", dev_name(dev->parent), np);
+		if (!name)
+			return -ENOMEM;
+		pdev = of_platform_device_create(np, name, dev->parent);
+		if (!pdev)
+			return -ENODEV;
+
+		ret = devm_add_action_or_reset(dev, llcc_remove_monitor, &pdev->dev);
+		if (ret)
+			return ret;
+	}
+
 	return 0;
 }
 
@@ -157,12 +197,11 @@ static int llcc_pmu_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret, "cannot register LLCC PMU\n");
 
 	platform_set_drvdata(pdev, &llcc->pmu);
-	return 0;
-}
+	ret = devm_add_action_or_reset(&pdev->dev, llcc_pmu_unregister, &llcc->pmu);
+	if (ret || !IS_ENABLED(CONFIG_ARM_MEMLAT_MON))
+		return ret;
 
-static void llcc_pmu_remove(struct platform_device *pdev)
-{
-	perf_pmu_unregister(platform_get_drvdata(pdev));
+	return llcc_create_monitors(&pdev->dev);
 }
 
 static const struct of_device_id llcc_pmu_match[] = {
@@ -172,7 +211,6 @@ static const struct of_device_id llcc_pmu_match[] = {
 
 static struct platform_driver llcc_pmu_driver = {
 	.probe = llcc_pmu_probe,
-	.remove = llcc_pmu_remove,
 	.driver = {
 		.name = "qcom-llcc-pmu",
 		.of_match_table = llcc_pmu_match,

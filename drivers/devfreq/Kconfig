@@ -82,7 +82,21 @@ config DEVFREQ_GOV_QCOM_BW_HWMON
 	  The Android power service sets bandwidth zones, sample periods
 	  and peak retention thresholds through the bw_hwmon attributes.
 
+config DEVFREQ_GOV_MEMLAT
+	bool
+
 comment "DEVFREQ Drivers"
+
+config ARM_MEMLAT_MON
+	bool "Qualcomm SM8150 CPU memory latency monitor"
+	depends on ARM_PMUV3 && QCOM_LLCC_PMU && QCOM_SMEM=y
+	depends on INTERCONNECT
+	select DEVFREQ_GOV_MEMLAT
+	help
+	  Sample CPU cycles, retired instructions and cache misses to
+	  vote for L3, last-level cache and DDR bandwidth. The memory
+	  latency governor makes independent peak bandwidth requests
+	  alongside the CPU frequency and bandwidth monitor drivers.
 
 config ARM_EXYNOS_BUS_DEVFREQ
 	tristate "ARM Exynos Generic Memory Bus DEVFREQ Driver"

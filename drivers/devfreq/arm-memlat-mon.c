@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) 2014-2019, The Linux Foundation. All rights reserved.
+ */
+
+#include <linux/cpu.h>
+#include <linux/interconnect.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/oneplus/guacamole.h>
+#include <linux/perf_event.h>
+#include <linux/platform_device.h>
+
+#include "governor_memlat.h"
+
+#define L2D_REFILL	0x17
+#define L3D_REFILL	0x2a
+#define LLCC_MISSES	0x1000
+
+struct memlat_core {
+	struct perf_event *instructions;
+	struct perf_event *cycles;
+	unsigned int users;
+};
+
+struct memlat_cpu {
+	struct perf_event *misses;
+	struct memlat_sample prev;
+	struct memlat_sample now;
+};
+
+struct arm_memlat {
+	struct memlat_monitor mon;
+	struct memlat_cpu *cpu;
+	struct devfreq_dev_profile profile;
+	struct device *dev;
+	struct icc_path *path;
+	struct hlist_node node;
+	u32 miss_type;
+	u32 miss_event;
+	u32 peak;
+};
+
+static DEFINE_PER_CPU(struct memlat_core, memlat_cores);
+static int memlat_hp_state;
+
+static struct perf_event *memlat_counter(int cpu, u32 type, u32 event)
+{
+	struct perf_event_attr attr = {
+		.size = sizeof(attr),
+		.type = type,
+		.config = event,
+		.pinned = 1,
+	};
+
+	return perf_event_create_kernel_counter(&attr, cpu, NULL, NULL, NULL);
+}
+
+/* Hotplug serializes counter ownership for the monitors on each CPU. */
+static int memlat_online(unsigned int cpu, struct hlist_node *node)
+{
+	struct arm_memlat *lat = hlist_entry(node, struct arm_memlat, node);
+	struct memlat_core *core = per_cpu_ptr(&memlat_cores, cpu);
+	struct perf_event *event;
+	int ret;
+
+	if (!cpumask_test_cpu(cpu, &lat->mon.cpus))
+		return 0;
+
+	if (!core->users) {
+		event = memlat_counter(cpu, PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES);
+		if (IS_ERR(event))
+			goto fail;
+		core->cycles = event;
+
+		event = memlat_counter(cpu, PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS);
+		if (IS_ERR(event)) {
+			perf_event_release_kernel(core->cycles);
+			goto fail;
+		}
+		core->instructions = event;
+	}
+
+	event = memlat_counter(cpu, lat->miss_type, lat->miss_event);
+	if (IS_ERR(event)) {
+		if (!core->users) {
+			perf_event_release_kernel(core->instructions);
+			perf_event_release_kernel(core->cycles);
+		}
+		goto fail;
+	}
+	core->users++;
+	lat->cpu[cpu].misses = event;
+	lat->cpu[cpu].prev.usec = 0;
+	return 0;
+
+fail:
+	ret = PTR_ERR(event);
+	/* A failed monitor may defer probe but must never block CPU bringup. */
+	if (hlist_unhashed(node))
+		return ret == -ENOENT || ret == -ENODEV ? -EPROBE_DEFER : ret;
+
+	dev_warn_ratelimited(lat->dev, "CPU%u counters unavailable: %d\n", cpu, ret);
+	return 0;
+}
+
+static int memlat_offline(unsigned int cpu, struct hlist_node *node)
+{
+	struct arm_memlat *lat = hlist_entry(node, struct arm_memlat, node);
+	struct memlat_core *core = per_cpu_ptr(&memlat_cores, cpu);
+	struct memlat_cpu *c = &lat->cpu[cpu];
+
+	if (!c->misses)
+		return 0;
+
+	perf_event_release_kernel(c->misses);
+	c->misses = NULL;
+	if (!--core->users) {
+		perf_event_release_kernel(core->instructions);
+		perf_event_release_kernel(core->cycles);
+	}
+	return 0;
+}
+
+static void memlat_read(void *arg)
+{
+	struct memlat_core *core = this_cpu_ptr(&memlat_cores);
+	struct memlat_cpu *c = arg;
+
+	if (perf_event_read_local(core->cycles, &c->now.cycles, NULL, NULL) ||
+	    perf_event_read_local(core->instructions, &c->now.instructions, NULL, NULL) ||
+	    perf_event_read_local(c->misses, &c->now.misses, NULL, NULL)) {
+		c->now.usec = 0;
+		return;
+	}
+	c->now.usec = ktime_to_us(ktime_get());
+}
+
+static void memlat_sample_cpu(struct memlat_monitor *mon, int cpu, struct memlat_sample *s)
+{
+	struct arm_memlat *lat = container_of(mon, struct arm_memlat, mon);
+	struct memlat_cpu *c = &lat->cpu[cpu];
+
+	if (mon->reset)
+		c->prev.usec = 0;
+	if (!c->misses || idle_cpu(cpu))
+		return;
+	if (smp_call_function_single(cpu, memlat_read, c, true)) {
+		c->prev.usec = 0;
+		return;
+	}
+
+	if (c->prev.usec && c->now.usec) {
+		s->usec = c->now.usec - c->prev.usec;
+		s->cycles = c->now.cycles - c->prev.cycles;
+		s->instructions = c->now.instructions - c->prev.instructions;
+		s->misses = c->now.misses - c->prev.misses;
+	}
+	c->prev = c->now;
+}
+
+static int memlat_set_freq(struct device *dev, unsigned long *freq, u32 flags)
+{
+	struct arm_memlat *lat = dev_get_drvdata(dev);
+	struct dev_pm_opp *opp;
+	u32 peak;
+	int ret;
+
+	opp = devfreq_recommended_opp(dev, freq, flags);
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+	dev_pm_opp_put(opp);
+
+	/* OSM and the CPU port are 16 bytes wide, the DDR port is four. */
+	peak = *freq / 1000 * (lat->miss_event == LLCC_MISSES ? 4 : 16);
+	if (lat->mon.idle && (lat->mon.reset || *freq == lat->mon.map[0].target_hz))
+		peak = 0;
+	if (peak == lat->peak)
+		return 0;
+
+	ret = icc_set_bw(lat->path, 0, peak);
+	if (!ret)
+		lat->peak = peak;
+	return ret;
+}
+
+static int memlat_miss_type(struct device *dev, u32 event)
+{
+	struct device_node *np __free(device_node) = NULL;
+	struct platform_device *pdev;
+	struct pmu *pmu;
+	int type;
+
+	if (event == L2D_REFILL || event == L3D_REFILL)
+		return PERF_TYPE_RAW;
+	if (event != LLCC_MISSES)
+		return -EINVAL;
+
+	np = of_get_parent(dev->of_node);
+	if (!of_device_is_compatible(np, "qcom,sm8150-llcc-pmu"))
+		return -EINVAL;
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return -EPROBE_DEFER;
+
+	/* The PMU owns and unregisters these devices before teardown. */
+	pmu = platform_get_drvdata(pdev);
+	type = pmu ? pmu->type : -EPROBE_DEFER;
+	put_device(&pdev->dev);
+	return type;
+}
+
+static int memlat_parse_map(struct arm_memlat *lat)
+{
+	struct memlat_monitor *mon = &lat->mon;
+	struct device *dev = lat->dev;
+	const __be32 *data;
+	unsigned int i;
+	int len, ret;
+
+	ret = guacamole_sm8150_revision();
+	if (ret < 0)
+		return ret;
+	data = of_get_property(dev->of_node, ret == 1 ? "qcom,core-dev-table-v1" :
+			       "qcom,core-dev-table-v2", &len);
+	if (!data || len <= 0 || len % sizeof(*mon->map))
+		return -EINVAL;
+
+	mon->count = len / sizeof(*mon->map);
+	if (mon->count > 16)
+		return -EINVAL;
+	mon->map = devm_kcalloc(dev, mon->count, sizeof(*mon->map), GFP_KERNEL);
+	if (!mon->map)
+		return -ENOMEM;
+
+	for (i = 0; i < mon->count; i++) {
+		struct memlat_entry *entry = &mon->map[i];
+
+		entry->cpu_khz = be32_to_cpup(data++);
+		entry->target_hz = be32_to_cpup(data++);
+		if (entry->cpu_khz < 1000 || !entry->target_hz ||
+		    entry->target_hz % 1000)
+			return -EINVAL;
+		if (i && (entry->cpu_khz <= entry[-1].cpu_khz ||
+			  entry->target_hz < entry[-1].target_hz))
+			return -EINVAL;
+		if (i && entry->target_hz == entry[-1].target_hz)
+			continue;
+		ret = dev_pm_opp_add(dev, entry->target_hz, 0);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static void memlat_release(void *data)
+{
+	struct arm_memlat *lat = data;
+
+	if (!hlist_unhashed(&lat->node))
+		cpuhp_state_remove_instance(memlat_hp_state, &lat->node);
+	dev_pm_opp_remove_all_dynamic(lat->dev);
+}
+
+static int memlat_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct arm_memlat *lat;
+	struct devfreq *df;
+	int count, i, ret;
+
+	lat = devm_kzalloc(dev, sizeof(*lat), GFP_KERNEL);
+	if (!lat)
+		return -ENOMEM;
+
+	lat->dev = dev;
+	platform_set_drvdata(pdev, lat);
+	count = of_count_phandle_with_args(dev->of_node, "qcom,cpulist", NULL);
+	if (count <= 0 || count > 4 || count > nr_cpu_ids)
+		return -EINVAL;
+	for (i = 0; i < count; i++) {
+		struct device_node *np __free(device_node) =
+			of_parse_phandle(dev->of_node, "qcom,cpulist", i);
+		int cpu = np ? of_cpu_node_to_id(np) : -EINVAL;
+
+		if (cpu < 0 || cpumask_test_and_set_cpu(cpu, &lat->mon.cpus))
+			return -EINVAL;
+	}
+	lat->cpu = devm_kcalloc(dev, nr_cpu_ids, sizeof(*lat->cpu), GFP_KERNEL);
+	if (!lat->cpu)
+		return -ENOMEM;
+
+	ret = of_property_read_u32(dev->of_node, "qcom,cachemiss-ev", &lat->miss_event);
+	if (ret)
+		return ret;
+	ret = memlat_miss_type(dev, lat->miss_event);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "cannot find miss counter\n");
+	lat->miss_type = ret;
+
+	lat->path = devm_of_icc_get(dev, NULL);
+	if (IS_ERR_OR_NULL(lat->path))
+		return dev_err_probe(dev, lat->path ? PTR_ERR(lat->path) : -EINVAL,
+				     "cannot get memory path\n");
+
+	ret = devm_add_action_or_reset(dev, memlat_release, lat);
+	if (ret)
+		return ret;
+	ret = memlat_parse_map(lat);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot load frequency map\n");
+	ret = cpuhp_state_add_instance(memlat_hp_state, &lat->node);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot start PMU counters\n");
+
+	lat->mon.ratio_ceil = 10;
+	lat->mon.sample = memlat_sample_cpu;
+	lat->profile.polling_ms = 50;
+	lat->profile.target = memlat_set_freq;
+	lat->profile.dev_groups = memlat_groups;
+	df = devm_devfreq_add_device(dev, &lat->profile, MEMLAT_GOVERNOR, &lat->mon);
+	if (IS_ERR(df))
+		return dev_err_probe(dev, PTR_ERR(df), "cannot register devfreq\n");
+
+	return devm_devfreq_register_opp_notifier(dev, df);
+}
+
+static const struct of_device_id memlat_match[] = {
+	{ .compatible = "qcom,sm8150-memlat" },
+	{ }
+};
+
+static struct platform_driver memlat_driver = {
+	.probe = memlat_probe,
+	.driver = {
+		.name = "arm-memlat-mon",
+		.of_match_table = memlat_match,
+	},
+};
+
+static int __init arm_memlat_init(void)
+{
+	int ret;
+
+	ret = cpuhp_setup_state_multi(CPUHP_AP_ONLINE_DYN, "devfreq/memlat:online",
+				      memlat_online, memlat_offline);
+	if (ret < 0)
+		return ret;
+	memlat_hp_state = ret;
+	ret = platform_driver_register(&memlat_driver);
+	if (ret)
+		cpuhp_remove_multi_state(memlat_hp_state);
+	return ret;
+}
+late_initcall(arm_memlat_init);
