@@ -165,6 +165,9 @@ config USB_U_AUDIO
 config USB_F_SERIAL
 	tristate
 
+config USB_F_CDEV
+	tristate
+
 config USB_F_OBEX
 	tristate
 
@@ -256,6 +259,17 @@ config USB_CONFIGFS_SERIAL
 	select USB_F_SERIAL
 	help
 	  The function talks to the Linux-USB generic serial driver.
+
+config USB_CONFIGFS_F_CDEV
+	bool "Qualcomm serial character device"
+	depends on USB_CONFIGFS && TTY
+	select USB_U_SERIAL
+	select USB_F_CDEV
+	help
+	  Expose Qualcomm DUN and NMEA serial ports as /dev/at_usbN.
+	  Creating a cser.dun.N or cser.nmea.N instance registers a port.
+	  Opening it waits for the host to select its USB configuration.
+	  Enable this for the serial port bridge on Qualcomm Android devices.
 
 config USB_CONFIGFS_ACM
 	bool "Abstract Control Model (CDC ACM)"
