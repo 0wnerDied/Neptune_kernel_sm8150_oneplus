@@ -560,8 +560,7 @@ static void gf9508_update_panel_state(struct gf9508 *sensor,
 				screen_kn = sensor->screen_state_kn;
 				if (screen_kn)
 					kernfs_get(screen_kn);
-				if (on && sensor->powered &&
-				    (sensor->touch_down || sensor->reported_down)) {
+				if (on && sensor->powered) {
 					bool down = sensor->touch_down;
 
 					touch_event = down ? GF_NETLINK_TOUCH_DOWN :
@@ -581,15 +580,15 @@ static void gf9508_update_panel_state(struct gf9508 *sensor,
 		gf9508_notify_port(sensor, optical_port, GF_NETLINK_UI_DISAPPEAR);
 	if (fb_event && port)
 		gf9508_notify_port(sensor, port, fb_event);
-	if (screen_kn) {
-		sysfs_notify_dirent(screen_kn);
-		kernfs_put(screen_kn);
-	}
 	if (touch_event && port)
 		gf9508_notify_port(sensor, port, touch_event);
 	if (fp_kn) {
 		sysfs_notify_dirent(fp_kn);
 		kernfs_put(fp_kn);
+	}
+	if (screen_kn) {
+		sysfs_notify_dirent(screen_kn);
+		kernfs_put(screen_kn);
 	}
 }
 
