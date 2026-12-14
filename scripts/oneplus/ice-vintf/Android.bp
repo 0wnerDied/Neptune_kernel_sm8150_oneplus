@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+vintf_compatibility_matrix {
+    name: "neptune_ice_framework_matrix",
+    stem: "compatibility_matrix.neptune.xml",
+    system_ext_specific: true,
+    srcs: ["compatibility_matrix.neptune.xml"],
+}

@@ -1,0 +1,134 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<compatibility-matrix version="7.0" type="framework" level="5">
+    <kernel version="7.3.8" level="5">
+        <config>
+            <key>CONFIG_ARM64</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_ARM64_SW_TTBR0_PAN</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_ANDROID_BINDER_IPC</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_ANDROID_BINDERFS</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_BPF_SYSCALL</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_BPF_JIT</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_BPF_UNPRIV_DEFAULT_OFF</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_IKCONFIG</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_IKCONFIG_PROC</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_NAMESPACES</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_SECCOMP</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_SECCOMP_FILTER</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_SECURITY_SELINUX</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_SECURITY</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_STRICT_KERNEL_RWX</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_RANDOMIZE_BASE</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_HARDENED_USERCOPY</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_STACKPROTECTOR_STRONG</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_BLK_INLINE_ENCRYPTION</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_FS_ENCRYPTION</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_QCOM_QSEECOM_LEGACY</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_DM_DEFAULT_KEY</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_DM_VERITY</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_EXT4_FS</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_F2FS_FS</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_SCSI_UFSHCD</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_SCSI_UFS_CRYPTO</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_USB_CONFIGFS</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_NETFILTER</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_NF_CONNTRACK</key>
+            <value type="tristate">y</value>
+        </config>
+        <config>
+            <key>CONFIG_MODULES</key>
+            <value type="tristate">n</value>
+        </config>
+        <config>
+            <key>CONFIG_SECURITY_SELINUX_BOOTPARAM</key>
+            <value type="tristate">n</value>
+        </config>
+    </kernel>
+</compatibility-matrix>
