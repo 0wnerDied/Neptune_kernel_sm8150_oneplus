@@ -231,7 +231,8 @@ static int announce_servers(struct sockaddr_qrtr *sq)
 			if (ret == -ENODEV)
 				continue;
 
-			pr_err("failed to announce new service\n");
+			pr_err("qrtr: failed to announce service %u:%u to node %u: %d\n",
+			       srv->service, srv->instance, sq->sq_node, ret);
 			return ret;
 		}
 	}
@@ -490,7 +491,8 @@ static int ctrl_cmd_new_server(struct sockaddr_qrtr *from,
 		/* The lookups below still need to hear about the server */
 		ret = service_announce_new(&qrtr_ns.bcast_sq, srv);
 		if (ret < 0)
-			pr_err("failed to announce new service\n");
+			pr_err("qrtr: failed to broadcast service %u:%u: %d\n",
+			       srv->service, srv->instance, ret);
 	}
 
 	/* Notify any potential lookups about the new server */
@@ -689,8 +691,8 @@ static void qrtr_ns_worker(struct work_struct *work)
 		}
 
 		if (ret < 0)
-			pr_err_ratelimited("failed while handling packet from %d:%d",
-			       sq.sq_node, sq.sq_port);
+			pr_err_ratelimited("qrtr: command %u from %u:%#x failed: %d\n",
+					   cmd, sq.sq_node, sq.sq_port, ret);
 	}
 
 	kfree(recv_buf);
