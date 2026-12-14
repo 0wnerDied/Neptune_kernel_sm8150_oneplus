@@ -308,10 +308,29 @@ static ssize_t hall_set_value_store(struct device *dev, struct device_attribute 
 }
 static DEVICE_ATTR_RW(hall_set_value);
 
+static ssize_t state_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	struct oneplus_slider *slider = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(slider->state));
+}
+static DEVICE_ATTR_RO(state);
+
+static struct attribute *oneplus_slider_attrs[] = {
+	&dev_attr_state.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(oneplus_slider);
+
+static struct device_attribute dev_attr_tri_state =
+	__DEVICE_ATTR(tri_state, 0444, state_show, NULL);
+
 static struct attribute *oneplus_hall_attrs[] = {
 	&dev_attr_hall_data.attr,
 	&dev_attr_hall_data_calib.attr,
 	&dev_attr_hall_set_value.attr,
+	&dev_attr_tri_state.attr,
 	NULL
 };
 
@@ -319,32 +338,43 @@ static const struct attribute_group oneplus_hall_group = {
 	.attrs = oneplus_hall_attrs,
 };
 
-static void oneplus_hall_remove_link(void *data)
+static void oneplus_hall_unregister(void *data)
 {
-	struct platform_device *soc = data;
-
-	sysfs_remove_link(&soc->dev.kobj, "soc:tri_state_key");
-	platform_device_put(soc);
+	platform_device_unregister(data);
 }
 
-static int oneplus_hall_add_link(struct device *dev)
+static int oneplus_hall_register(struct oneplus_slider *slider)
 {
+	static const struct attribute_group *groups[] = {
+		&oneplus_hall_group,
+		&oneplus_slider_group,
+		NULL
+	};
 	struct device_node *node __free(device_node) = of_find_node_by_path("/soc");
-	struct platform_device *soc;
+	struct platform_device *soc __free(platform_device_put) = NULL;
+	struct platform_device *hall __free(platform_device_put) = NULL;
 	int ret;
 
-	/* OxygenOS 11 assigns permissions through this platform path. */
+	if (!node)
+		return -ENODEV;
 	soc = of_find_device_by_node(node);
 	if (!soc)
 		return -EPROBE_DEFER;
 
-	ret = sysfs_create_link(&soc->dev.kobj, &dev->kobj, "soc:tri_state_key");
-	if (ret) {
-		platform_device_put(soc);
-		return ret;
-	}
+	/* Android uses both the platform bus name and the labeled SoC path. */
+	hall = platform_device_alloc("soc:tri_state_key", PLATFORM_DEVID_NONE);
+	if (!hall)
+		return -ENOMEM;
 
-	return devm_add_action_or_reset(dev, oneplus_hall_remove_link, soc);
+	hall->dev.parent = &soc->dev;
+	hall->dev.groups = groups;
+	platform_set_drvdata(hall, slider);
+	ret = platform_device_add(hall);
+	if (ret)
+		return ret;
+
+	return devm_add_action_or_reset(slider->dev, oneplus_hall_unregister,
+					no_free_ptr(hall));
 }
 
 static int oneplus_slider_init_sensors(struct oneplus_slider *slider)
@@ -471,21 +501,6 @@ static void oneplus_slider_boot_sync(struct work_struct *work)
 		slider->boot_sync_stage = 2;
 	}
 }
-
-static ssize_t state_show(struct device *dev, struct device_attribute *attr,
-			  char *buf)
-{
-	struct oneplus_slider *slider = dev_get_drvdata(dev);
-
-	return sysfs_emit(buf, "%u\n", READ_ONCE(slider->state));
-}
-static DEVICE_ATTR_RO(state);
-
-static struct attribute *oneplus_slider_attrs[] = {
-	&dev_attr_state.attr,
-	NULL
-};
-ATTRIBUTE_GROUPS(oneplus_slider);
 
 static int oneplus_slider_proc_show(struct seq_file *m, void *v)
 {
@@ -622,7 +637,7 @@ static int oneplus_slider_probe(struct platform_device *pdev)
 		ret = devm_device_add_group(dev, &oneplus_hall_group);
 		if (ret)
 			return ret;
-		ret = oneplus_hall_add_link(dev);
+		ret = oneplus_hall_register(slider);
 		if (ret)
 			return ret;
 	}
