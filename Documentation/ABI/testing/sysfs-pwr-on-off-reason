@@ -1,0 +1,20 @@
+What:		/sys/pwr_on_off_reason/pwron_reason
+Date:		December 2026
+Contact:	0wnerDied <l7z@0b1t.tech>
+Description:
+		Read the OnePlus 7 series power-on sources sampled at probe.
+		The index table is followed by one line per PMIC with a
+		successful reading. Each line gives its SPMI slave ID, the
+		raw bitmask, the system boot type and all set bit indices.
+		An empty mask reports an unknown source.
+
+What:		/sys/pwr_on_off_reason/pwroff_reason
+Date:		December 2026
+Contact:	0wnerDied <l7z@0b1t.tech>
+Description:
+		Read the OnePlus 7 series shutdown reasons sampled at probe.
+		The index table is followed by each PMIC's SPMI slave ID,
+		the selected register value and the lowest set bit index.
+		Power-off, fault and stage 3 reset banks start at indices
+		0, 16 and 32 respectively. A missing bank or an empty mask
+		reports an unknown reason.

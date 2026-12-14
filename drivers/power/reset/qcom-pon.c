@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 // Copyright (c) 2017-18 Linaro Limited
+// Copyright (c) 2012-2020, The Linux Foundation. All rights reserved.
 
 #include <linux/delay.h>
 #include <linux/errno.h>
+#include <linux/find.h>
 #include <linux/kernel.h>
+#include <linux/kobject.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -15,7 +18,9 @@
 #include <linux/reboot.h>
 #include <linux/reboot-mode.h>
 #include <linux/regmap.h>
+#include <linux/spmi.h>
 #include <linux/string.h>
+#include <linux/sysctl.h>
 
 #define PON_KPDPWR_S2_CTL2		0x43
 #define PON_RESIN_S2_CTL2		0x47
@@ -49,6 +54,11 @@ struct qcom_pon {
 	long reason_shift;
 	u32 bootloader_magic;
 	bool system_reset;
+	u8 pon_reason;
+	u8 poff_base;
+	u16 poff_reason;
+	struct ctl_table_header *reason_sysctl;
+	struct kobject *reason_kobj;
 };
 
 /* Serialize access to the system PON and its PS_HOLD sequence. */
@@ -226,6 +236,210 @@ static void qcom_pon_unregister_system_reset(void *data)
 		qcom_pon_dev = NULL;
 }
 
+static int qcom_pon_boot_reason;
+static int qcom_pon_cold_boot;
+static const struct ctl_table qcom_pon_sysctls[] = {
+	{
+		.procname	= "boot_reason",
+		.data		= &qcom_pon_boot_reason,
+		.maxlen		= sizeof(int),
+		.mode		= 0444,
+		.proc_handler	= proc_dointvec,
+	},
+	{
+		.procname	= "cold_boot",
+		.data		= &qcom_pon_cold_boot,
+		.maxlen		= sizeof(int),
+		.mode		= 0444,
+		.proc_handler	= proc_dointvec,
+	},
+};
+
+static struct qcom_pon *qcom_pon_sources[SPMI_MAX_SLAVE_ID];
+
+static const char * const qcom_pon_names[] = {
+	[0] = "Triggered from Hard Reset",
+	[1] = "Triggered from SMPL (Sudden Momentary Power Loss)",
+	[2] = "Triggered from RTC (RTC Alarm Expiry)",
+	[3] = "Triggered from DC (DC Charger Insertion)",
+	[4] = "Triggered from USB (USB Charger Insertion)",
+	[5] = "Triggered from PON1 (Secondary PMIC)",
+	[6] = "Triggered from CBL (External Power Supply)",
+	[7] = "Triggered from KPD (Power Key Press)",
+};
+
+static const char * const qcom_poff_names[] = {
+	[0] = "Triggered from SOFT (Software)",
+	[1] = "Triggered from PS_HOLD (PS_HOLD/MSM Controlled Shutdown)",
+	[2] = "Triggered from PMIC_WD (PMIC Watchdog)",
+	[3] = "Triggered from GP1 (Keypad_Reset1)",
+	[4] = "Triggered from GP2 (Keypad_Reset2)",
+	[5] = "Triggered from KPDPWR_AND_RESIN (Power Key and Reset Line)",
+	[6] = "Triggered from RESIN_N (Reset Line/Volume Down Key)",
+	[7] = "Triggered from KPDPWR_N (Long Power Key Hold)",
+	[11] = "Triggered from CHARGER (Charger ENUM_TIMER, BOOT_DONE)",
+	[12] = "Triggered from TFT (Thermal Fault Tolerance)",
+	[13] = "Triggered from UVLO (Under Voltage Lock Out)",
+	[14] = "Triggered from OTST3 (Over Temperature)",
+	[15] = "Triggered from STAGE3 (Stage 3 Reset)",
+	[16] = "Triggered from GP_FAULT0",
+	[17] = "Triggered from GP_FAULT1",
+	[18] = "Triggered from GP_FAULT2",
+	[19] = "Triggered from GP_FAULT3",
+	[20] = "Triggered from MBG_FAULT",
+	[21] = "Triggered from OVLO (Over Voltage Lock Out)",
+	[22] = "Triggered from UVLO (Under Voltage Lock Out)",
+	[23] = "Triggered from AVDD_RB",
+	[27] = "Triggered from FAULT_FAULT_N",
+	[28] = "Triggered from FAULT_PBS_WATCHDOG_TO",
+	[29] = "Triggered from FAULT_PBS_NACK",
+	[30] = "Triggered from FAULT_RESTART_PON",
+	[31] = "Triggered from OTST3 (Over Temperature)",
+	[36] = "Triggered from S3_RESET_FAULT_N",
+	[37] = "Triggered from S3_RESET_PBS_WATCHDOG_TO",
+	[38] = "Triggered from S3_RESET_PBS_NACK",
+	[39] = "Triggered from S3_RESET_KPDPWR_ANDOR_RESIN",
+};
+
+static int qcom_pon_legend(char *buf, const char *title,
+			   const char * const *names, int count)
+{
+	int len = sysfs_emit(buf, "%s :\n", title);
+
+	for (int i = 0; i < count; i++)
+		len += sysfs_emit_at(buf, len, "[%d] : %s\n", i, names[i] ?: "N/A");
+	return len;
+}
+
+static ssize_t pwron_reason_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	const char *boot = qcom_pon_cold_boot ? "cold" : "warm";
+	int len = qcom_pon_legend(buf, "qpnp_pon_reason", qcom_pon_names,
+				  ARRAY_SIZE(qcom_pon_names));
+
+	guard(mutex)(&qcom_pon_lock);
+	for (int sid = 0; sid < ARRAY_SIZE(qcom_pon_sources); sid++) {
+		struct qcom_pon *pon = qcom_pon_sources[sid];
+		unsigned long bits;
+		int bit;
+
+		if (!pon)
+			continue;
+
+		bits = pon->pon_reason;
+		len += sysfs_emit_at(buf, len,
+				     "PMIC@SID%d PON_REASON1 regs :[0x%lx] and Power-on reason: ",
+				     sid, bits);
+		if (!bits) {
+			len += sysfs_emit_at(buf, len, "Unknown and '%s' boot\n", boot);
+			continue;
+		}
+
+		len += sysfs_emit_at(buf, len, "'%s' boot and ", boot);
+		for_each_set_bit(bit, &bits, ARRAY_SIZE(qcom_pon_names))
+			len += sysfs_emit_at(buf, len, "[%d] ", bit);
+		len += sysfs_emit_at(buf, len, "\n");
+	}
+	return len;
+}
+
+static struct kobj_attribute pwron_reason_attr = __ATTR_RO(pwron_reason);
+
+static ssize_t pwroff_reason_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	int len = qcom_pon_legend(buf, "qpnp_poff_reason", qcom_poff_names,
+				  ARRAY_SIZE(qcom_poff_names));
+
+	guard(mutex)(&qcom_pon_lock);
+	for (int sid = 0; sid < ARRAY_SIZE(qcom_pon_sources); sid++) {
+		struct qcom_pon *pon = qcom_pon_sources[sid];
+
+		if (!pon)
+			continue;
+
+		len += sysfs_emit_at(buf, len,
+				     "PMIC@SID%d POFF_REASON regs :[0x%x] and Power-off reason: ",
+				     sid, pon->poff_reason);
+		if (pon->poff_reason)
+			len += sysfs_emit_at(buf, len, "[%d] ",
+					     pon->poff_base + ffs(pon->poff_reason) - 1);
+		else
+			len += sysfs_emit_at(buf, len, "Unknown");
+		len += sysfs_emit_at(buf, len, "\n");
+	}
+	return len;
+}
+
+static struct kobj_attribute pwroff_reason_attr = __ATTR_RO(pwroff_reason);
+
+static const struct attribute * const qcom_pon_reason_attrs[] = {
+	&pwron_reason_attr.attr,
+	&pwroff_reason_attr.attr,
+	NULL,
+};
+
+static void qcom_pon_unregister_reasons(void *data)
+{
+	struct qcom_pon *pon = data;
+	u8 sid = to_spmi_device(pon->dev->parent)->usid;
+
+	kobject_del(pon->reason_kobj);
+	kobject_put(pon->reason_kobj);
+	unregister_sysctl_table(pon->reason_sysctl);
+
+	guard(mutex)(&qcom_pon_lock);
+	qcom_pon_sources[sid] = NULL;
+}
+
+static int qcom_pon_register_reasons(struct qcom_pon *pon, const u8 *reason)
+{
+	u8 sid = to_spmi_device(pon->dev->parent)->usid;
+	int ret;
+
+	if (sid >= ARRAY_SIZE(qcom_pon_sources))
+		return -EINVAL;
+
+	pon->pon_reason = reason[0];
+	/* OFF_REASON selects the valid Gen2 bank in the vendor index space. */
+	if (reason[7] & BIT(7)) {
+		pon->poff_reason = reason[5];
+	} else if (reason[7] & BIT(6)) {
+		pon->poff_reason = reason[8] | reason[9] << 8;
+		pon->poff_base = 16;
+	} else if (reason[7] & BIT(5)) {
+		pon->poff_reason = reason[10];
+		pon->poff_base = 32;
+	}
+
+	scoped_guard(mutex, &qcom_pon_lock) {
+		if (qcom_pon_sources[sid])
+			return -EBUSY;
+		qcom_pon_sources[sid] = pon;
+	}
+
+	ret = devm_add_action_or_reset(pon->dev, qcom_pon_unregister_reasons, pon);
+	if (ret || !pon->system_reset || sid)
+		return ret;
+
+	/* Android numbers boot sources from one, including RTC at three. */
+	qcom_pon_boot_reason = ffs(pon->pon_reason);
+	qcom_pon_cold_boot = !reason[2];
+	pon->reason_sysctl = register_sysctl("kernel", qcom_pon_sysctls);
+	if (IS_ENABLED(CONFIG_SYSCTL) && !pon->reason_sysctl)
+		dev_warn(pon->dev, "failed to register boot reason sysctls\n");
+
+	pon->reason_kobj = kobject_create_and_add("pwr_on_off_reason", NULL);
+	if (!pon->reason_kobj)
+		return -ENOMEM;
+
+	ret = sysfs_create_files(pon->reason_kobj, qcom_pon_reason_attrs);
+	if (ret) {
+		kobject_put(pon->reason_kobj);
+		pon->reason_kobj = NULL;
+	}
+	return ret;
+}
+
 static void qcom_pon_log_reset_reasons(struct qcom_pon *pon)
 {
 	u8 reason[PON_GEN2_S3_RESET_REASON - PON_GEN2_REASON1 + 1];
@@ -246,6 +460,10 @@ static void qcom_pon_log_reset_reasons(struct qcom_pon *pon)
 	dev_info(pon->dev, "PMIC on=%#x warm=%#x off=%#x poff=%#x fault=%#x s3=%#x\n",
 		 reason[0], reason[2], reason[7], reason[5],
 		 reason[8] | reason[9] << 8, reason[10]);
+
+	ret = qcom_pon_register_reasons(pon, reason);
+	if (ret)
+		dev_warn(pon->dev, "failed to publish reset reasons: %d\n", ret);
 }
 
 static int qcom_pon_probe(struct platform_device *pdev)
