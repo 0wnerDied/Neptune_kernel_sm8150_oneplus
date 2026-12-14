@@ -2545,9 +2545,16 @@
 };
 
 &remoteproc_slpi {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	dma-ranges;
 	status = "okay";
 
 	glink-edge {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		dma-ranges;
+
 		fastrpc {
 			compatible = "qcom,sm8150-sdsp-fastrpc", "qcom,fastrpc";
 			#address-cells = <2>;
