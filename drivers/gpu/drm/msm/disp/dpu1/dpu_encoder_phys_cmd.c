@@ -160,11 +160,16 @@ int dpu_encoder_phys_cmd_wait_transfer(struct dpu_encoder_phys *phys_enc,
 static bool dpu_encoder_phys_cmd_finish_pending(struct dpu_encoder_phys *phys_enc)
 {
 	struct dpu_encoder_phys_cmd *cmd_enc = to_dpu_encoder_phys_cmd(phys_enc);
+	struct drm_crtc *crtc;
 	unsigned long flags;
 	bool submitted;
 
 	spin_lock_irqsave(phys_enc->enc_spinlock, flags);
+	crtc = phys_enc->parent->crtc;
 	submitted = atomic_add_unless(&phys_enc->pending_kickoff_cnt, -1, 0);
+	if (submitted && crtc && READ_ONCE(cmd_enc->track_retire) &&
+	    dpu_encoder_phys_cmd_is_master(phys_enc))
+		to_dpu_crtc(crtc)->pp_done_count++;
 	if (submitted && cmd_enc->transfer_started)
 		dpu_encoder_phys_cmd_finish_transfer(cmd_enc, 0);
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, flags);

@@ -9,6 +9,7 @@
 
 #include <linux/debugfs.h>
 #include <linux/dma-buf.h>
+#include <linux/dma-fence.h>
 #include <linux/seq_buf.h>
 #include <linux/sync_file.h>
 
@@ -675,6 +676,7 @@ static int dpu_plane_prepare_fb(struct drm_plane *plane,
 		struct drm_plane_state *new_state)
 {
 	struct drm_framebuffer *fb = new_state->fb;
+	struct dpu_plane_state *old = to_dpu_plane_state(plane->state);
 	struct dpu_plane *pdpu = to_dpu_plane(plane);
 	struct dpu_plane_state *pstate = to_dpu_plane_state(new_state);
 	int ret;
@@ -683,6 +685,12 @@ static int dpu_plane_prepare_fb(struct drm_plane *plane,
 		return 0;
 
 	DPU_DEBUG_PLANE(pdpu, "FB[%u]\n", fb->base.id);
+
+	/* A property-only update must not expose a timed-out buffer. */
+	if (old->legacy_input_fence && fb == old->base.fb && !new_state->fence &&
+	    !pstate->legacy_input_fence &&
+	    dma_fence_get_status(old->legacy_input_fence) <= 0)
+		pstate->legacy_input_fence = dma_fence_get(old->legacy_input_fence);
 
 	/*
 	 * TODO: Need to sort out the msm_framebuffer_prepare() call below so
@@ -1641,10 +1649,40 @@ static void _dpu_plane_atomic_disable(struct drm_plane *plane)
 	pstate->pending = true;
 }
 
+static bool dpu_plane_input_ready(struct drm_plane_state *state,
+				  struct drm_plane_state *old)
+{
+	struct dma_fence *fence = to_dpu_plane_state(state)->legacy_input_fence;
+	unsigned long now, deadline;
+	long ret;
+
+	if (!fence)
+		return true;
+
+	/* Retry the same buffer without restarting its wait budget. */
+	if (old->visible && state->fb == old->fb &&
+	    fence == to_dpu_plane_state(old)->legacy_input_fence)
+		return dma_fence_get_status(fence) > 0;
+
+	deadline = to_dpu_crtc_state(state->crtc->state)->input_fence_deadline;
+	now = jiffies;
+	WRITE_ONCE(to_dpu_crtc(state->crtc)->input_wait_plane, state->plane->base.id);
+	ret = dma_fence_wait_timeout(fence, false, time_after(deadline, now) ? deadline - now : 0);
+	WRITE_ONCE(to_dpu_crtc(state->crtc)->input_wait_plane, 0);
+	if (ret <= 0)
+		drm_err_ratelimited(state->plane->dev,
+				    "[PLANE:%u] SDE fence %llu:%llu wait failed: %ld\n",
+				    state->plane->base.id, fence->context, fence->seqno,
+				    ret ?: -ETIMEDOUT);
+
+	return ret > 0 && dma_fence_get_status(fence) > 0;
+}
+
 static void dpu_plane_atomic_update(struct drm_plane *plane,
 				struct drm_atomic_commit *state)
 {
 	struct dpu_plane *pdpu = to_dpu_plane(plane);
+	struct drm_plane_state *old_state = drm_atomic_get_old_plane_state(state, plane);
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state,
 									   plane);
 
@@ -1654,6 +1692,9 @@ static void dpu_plane_atomic_update(struct drm_plane *plane,
 
 	if (!new_state->visible) {
 		_dpu_plane_atomic_disable(plane);
+	} else if (!dpu_plane_input_ready(new_state, old_state)) {
+		/* Flush a solid fill without programming an unfinished source. */
+		pdpu->is_error = true;
 	} else {
 		dpu_plane_sspp_atomic_update(plane, new_state);
 	}
@@ -1664,6 +1705,7 @@ static void dpu_plane_destroy_state(struct drm_plane *plane,
 {
 	struct dpu_plane_state *pstate = to_dpu_plane_state(state);
 
+	dma_fence_put(pstate->legacy_input_fence);
 	__drm_atomic_helper_plane_destroy_state(state);
 	if (dpu_plane_state_cache)
 		kmem_cache_free(dpu_plane_state_cache, pstate);
@@ -1703,6 +1745,7 @@ dpu_plane_duplicate_state(struct drm_plane *plane)
 	DPU_DEBUG_PLANE(pdpu, "\n");
 
 	pstate->pending = false;
+	pstate->legacy_input_fence = NULL;
 
 	__drm_atomic_helper_plane_duplicate_state(plane, &pstate->base);
 
@@ -1917,8 +1960,13 @@ static int dpu_plane_atomic_set_property(struct drm_plane *plane,
 		if (state->fence)
 			return -EINVAL;
 
-		state->fence = sync_file_get_fence(val);
-		return state->fence ? 0 : -EINVAL;
+		pstate->legacy_input_fence = sync_file_get_fence(val);
+		if (!pstate->legacy_input_fence)
+			return -EINVAL;
+
+		/* Keep GEM's explicit-sync rules and wait for SDE in atomic_update. */
+		state->fence = dma_fence_get_stub();
+		return 0;
 	}
 
 	if (property == kms->legacy_alpha)

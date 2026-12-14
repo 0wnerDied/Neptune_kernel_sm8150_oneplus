@@ -134,6 +134,8 @@ struct dpu_crtc_frame_event {
  * @property_info : Opaque structure for generic property support
  * @property_defaults : Array of default values for generic property support
  * @boot_report   : early scanout samples for the OnePlus boot console
+ * @input_wait_plane: Plane ID during an SDE acquire fence wait, zero when idle
+ * @pp_done_count : completed OnePlus command mode transfers
  * @vblank_cb_count : count of vblank callback since last reset
  * @play_count    : frame count between crtc enable and disable
  * @vblank_cb_time  : ktime at vblank count reset
@@ -166,6 +168,8 @@ struct dpu_crtc {
 	u32 vsync_count;
 
 	struct delayed_work boot_report;
+	u32 input_wait_plane;
+	u32 pp_done_count;
 	u32 vblank_cb_count;
 	u64 play_count;
 	ktime_t vblank_cb_time;
@@ -206,7 +210,7 @@ struct dpu_crtc {
  *                  Origin top left of CRTC.
  * @property_state: Local storage for msm_prop properties
  * @property_values: Current crtc property values
- * @input_fence_timeout_ns : Cached input fence timeout, in ns
+ * @input_fence_deadline: Shared deadline in jiffies for SDE acquire fences
  * @new_perf: new performance state being requested
  * @num_mixers    : Number of mixers in use
  * @mixers        : List of active mixers
@@ -231,7 +235,7 @@ struct dpu_crtc_state {
 	bool bw_split_vote;
 	struct drm_rect lm_bounds[CRTC_DUAL_MIXERS];
 
-	uint64_t input_fence_timeout_ns;
+	unsigned long input_fence_deadline;
 
 	struct dpu_core_perf_params new_perf;
 

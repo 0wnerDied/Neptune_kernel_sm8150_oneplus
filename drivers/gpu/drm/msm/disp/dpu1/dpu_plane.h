@@ -32,6 +32,7 @@ enum dpu_plane_custom_role {
  * @multirect_index: index of the rectangle of SSPP
  * @multirect_mode: parallel or time multiplex multirect mode
  * @pending:	whether the current update is still pending
+ * @legacy_input_fence: SDE acquire fence for this framebuffer
  * @needs_dirtyfb: whether attached CRTC needs pixel data explicitly flushed
  * @layout:     framebuffer memory layout
  */
@@ -47,6 +48,7 @@ struct dpu_plane_state {
 
 	bool needs_dirtyfb;
 
+	struct dma_fence *legacy_input_fence;
 	struct dpu_hw_fmt_layout layout;
 };
 

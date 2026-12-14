@@ -50,6 +50,7 @@
 
 /* timeout in ms waiting for frame done */
 #define DPU_CRTC_FRAME_DONE_TIMEOUT_MS	60
+#define DPU_SDE_INPUT_FENCE_TIMEOUT	(10 * HZ)
 #define DPU_BOOT_REPORT_SECONDS		60
 
 #define	CONVERT_S3_15(val) \
@@ -1013,6 +1014,9 @@ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 	DRM_DEBUG_ATOMIC("crtc%d\n", crtc->base.id);
 
 	_dpu_crtc_check_and_setup_lm_bounds(crtc, crtc->state);
+
+	if (kms->legacy_input_fence)
+		cstate->input_fence_deadline = jiffies + DPU_SDE_INPUT_FENCE_TIMEOUT;
 
 	/* encoder will trigger pending mask now */
 	drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask)
@@ -2494,6 +2498,8 @@ static int _dpu_crtc_init_debugfs(struct drm_crtc *crtc)
 
 static void dpu_crtc_boot_report(struct work_struct *work)
 {
+	static const char fmt[] =
+		"CRTC %u on=%u kickoff=%llu pending=%d done=%u vblank=%u wait_plane=%u level=%d\n";
 	struct dpu_crtc *dpu_crtc = container_of(to_delayed_work(work),
 						 struct dpu_crtc, boot_report);
 	struct drm_crtc *crtc = &dpu_crtc->base;
@@ -2501,10 +2507,11 @@ static void dpu_crtc_boot_report(struct work_struct *work)
 
 	/* Sample software counters even when no further commit can run. */
 	if (!drm_crtc_index(crtc) || frames)
-		ramoops_boot_progress("CRTC %u on=%u kickoff=%llu pending=%d vblank=%u level=%d\n",
-				      crtc->base.id, READ_ONCE(dpu_crtc->enabled), frames,
+		ramoops_boot_progress(fmt, crtc->base.id, READ_ONCE(dpu_crtc->enabled), frames,
 				      atomic_read(&dpu_crtc->frame_pending),
+				      READ_ONCE(dpu_crtc->pp_done_count),
 				      READ_ONCE(dpu_crtc->vblank_cb_count),
+				      READ_ONCE(dpu_crtc->input_wait_plane),
 				      READ_ONCE(console_loglevel));
 
 	if (ktime_get_boottime_seconds() < DPU_BOOT_REPORT_SECONDS)
