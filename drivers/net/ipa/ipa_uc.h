@@ -40,6 +40,7 @@ void ipa_uc_deconfig(struct ipa *ipa);
  * message (in ipa_uc_response_hdlr()) we drop this power reference.
  */
 void ipa_uc_power(struct ipa *ipa);
+void ipa_uc_notify_counter(struct ipa *ipa);
 
 int ipa_uc_command(struct ipa *ipa, u8 command, u32 parameter, u8 success);
 

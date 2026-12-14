@@ -406,6 +406,9 @@ int ipa_modem_start(struct ipa *ipa)
 	if (state != IPA_MODEM_STATE_STOPPED)
 		return 0;
 
+	if (oneplus_sm8150_ipa_has_counter(ipa->dev->of_node))
+		ipa_uc_notify_counter(ipa);
+
 	netdev = alloc_netdev(sizeof(struct ipa_priv), IPA_NETDEV_NAME,
 			      NET_NAME_UNKNOWN, ipa_modem_netdev_setup);
 	if (!netdev) {

@@ -42,6 +42,7 @@ struct ipa_wdi2;
  * @filter_count:	Maximum number of entries in a filter table
  * @interrupt:		IPA Interrupt information
  * @uc_powered:		true if power is active by proxy for microcontroller
+ * @uc_online:		signaled after the microcontroller startup interrupt
  * @uc_loaded:		true after microcontroller has reported it's ready
  * @uc_lock:		serializes microcontroller commands
  * @uc_completion:	signaled when the outstanding command completes
@@ -103,6 +104,7 @@ struct ipa {
 
 	struct ipa_interrupt *interrupt;
 	bool uc_powered;
+	struct completion uc_online;
 	bool uc_loaded;
 	struct mutex uc_lock;
 	struct completion uc_completion;

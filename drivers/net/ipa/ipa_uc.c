@@ -8,6 +8,8 @@
 #include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/pm_runtime.h>
 #include <linux/types.h>
 
@@ -162,6 +164,7 @@ static void ipa_uc_response_hdlr(struct ipa *ipa)
 		if (ipa->uc_powered) {
 			ipa_power_retention(ipa, true);
 			WRITE_ONCE(ipa->uc_loaded, true);
+			complete_all(&ipa->uc_online);
 			(void)pm_runtime_put_autosuspend(dev);
 			ipa->uc_powered = false;
 			ipa_wdi2_notify_ready(ipa);
@@ -200,6 +203,7 @@ void ipa_uc_config(struct ipa *ipa)
 	ipa->uc_powered = false;
 	ipa->uc_loaded = false;
 	mutex_init(&ipa->uc_lock);
+	init_completion(&ipa->uc_online);
 	init_completion(&ipa->uc_completion);
 	ipa_interrupt_enable(ipa, IPA_IRQ_UC_0);
 	ipa_interrupt_enable(ipa, IPA_IRQ_UC_1);
@@ -290,6 +294,42 @@ int ipa_uc_command(struct ipa *ipa, u8 command, u32 parameter, u8 success)
 	}
 
 	return 0;
+}
+
+/* IPA 4.1 uses DEBUG_GET_INFO to acknowledge the G_RD_CNTR mapping. */
+void ipa_uc_notify_counter(struct ipa *ipa)
+{
+	struct device *dev = ipa->dev;
+	struct iommu_domain *domain;
+	unsigned long addr;
+	int ret;
+
+	domain = iommu_get_domain_for_dev(dev);
+	if (!domain || !iommu_is_dma_domain(domain))
+		return;
+
+	for (addr = ONEPLUS_SM8150_IPA_COUNTER;
+	     addr < ONEPLUS_SM8150_IPA_COUNTER + ONEPLUS_SM8150_IPA_COUNTER_SIZE;
+	     addr += PAGE_SIZE) {
+		if (iommu_iova_to_phys(domain, addr) != addr) {
+			dev_warn(dev, "missing IPA counter mapping at %#lx\n", addr);
+			return;
+		}
+	}
+
+	/* The modem QMI handshake can race the local INIT_COMPLETED IRQ. */
+	if (!wait_for_completion_timeout(&ipa->uc_online, HZ)) {
+		dev_warn(dev, "microcontroller startup interrupt missing\n");
+		return;
+	}
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret >= 0) {
+		ret = ipa_uc_command(ipa, IPA_UC_COMMAND_DEBUG_GET_INFO, 0, 0);
+		pm_runtime_put_autosuspend(dev);
+	}
+	if (ret)
+		dev_warn(dev, "IPA counter notification failed: %d\n", ret);
 }
 
 /* Tell the microcontroller the AP is shutting down */

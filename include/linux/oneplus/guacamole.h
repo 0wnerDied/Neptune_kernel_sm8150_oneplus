@@ -3,12 +3,23 @@
 #define _LINUX_ONEPLUS_GUACAMOLE_H
 
 #include <linux/of.h>
+#include <linux/sizes.h>
+
+#define ONEPLUS_SM8150_IPA_COUNTER	0x0c220000
+#define ONEPLUS_SM8150_IPA_COUNTER_SIZE	SZ_8K
 
 static inline bool oneplus_sm8150_machine(void)
 {
 	/* Older Guacamole DTBs predate the family compatible. */
 	return of_machine_is_compatible("oneplus,sm8150") ||
 	       of_machine_is_compatible("oneplus,guacamole");
+}
+
+static inline bool oneplus_sm8150_ipa_has_counter(const struct device_node *np)
+{
+	return IS_ENABLED(CONFIG_ARM64_4K_PAGES) &&
+	       of_device_is_compatible(np, "qcom,sm8150-ipa") &&
+	       oneplus_sm8150_machine();
 }
 
 int guacamole_sm8150_revision(void);

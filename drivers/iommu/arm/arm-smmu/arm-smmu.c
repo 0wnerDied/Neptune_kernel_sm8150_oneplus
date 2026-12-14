@@ -1789,6 +1789,16 @@ static void arm_smmu_get_resv_regions(struct device *dev,
 	list_add_tail(&region->list, head);
 
 	iommu_dma_get_resv_regions(dev, head);
+
+	/* The IPA streams share a domain. Keep the adjacent TSENS pages out. */
+	if (oneplus_sm8150_ipa_has_counter(dev->of_node)) {
+		prot = IOMMU_READ | IOMMU_NOEXEC | IOMMU_MMIO;
+		region = iommu_alloc_resv_region(ONEPLUS_SM8150_IPA_COUNTER,
+						 ONEPLUS_SM8150_IPA_COUNTER_SIZE,
+						 prot, IOMMU_RESV_DIRECT, GFP_KERNEL);
+		if (region)
+			list_add_tail(&region->list, head);
+	}
 }
 
 static int arm_smmu_def_domain_type(struct device *dev)
