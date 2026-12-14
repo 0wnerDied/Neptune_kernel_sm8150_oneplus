@@ -553,6 +553,7 @@ static int icnss_driver_event_server_arrive(struct icnss_priv *priv,
 	if (ret < 0)
 		goto err_setup_msa;
 
+	pr_notice_once("WLFW accepted MSA_READY\n");
 	ret = wlfw_cap_send_sync_msg(priv);
 	if (ret < 0)
 		goto err_setup_msa;
@@ -616,6 +617,7 @@ static int icnss_call_driver_probe(struct icnss_priv *priv)
 	}
 
 	set_bit(ICNSS_DRIVER_PROBED, &priv->state);
+	pr_notice_once("WLAN host driver probed\n");
 	return 0;
 }
 
@@ -679,7 +681,7 @@ static int icnss_driver_event_fw_ready_ind(struct icnss_priv *priv)
 	set_bit(ICNSS_FW_READY, &priv->state);
 	clear_bit(ICNSS_MODE_ON, &priv->state);
 
-	pr_info("WLAN FW is ready, state 0x%lx\n", priv->state);
+	pr_notice("WLAN FW is ready, state 0x%lx\n", priv->state);
 
 	icnss_hw_power_off(priv);
 

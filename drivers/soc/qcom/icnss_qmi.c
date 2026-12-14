@@ -534,7 +534,7 @@ int icnss_connect_to_fw_server(struct icnss_priv *priv,
 		return ret;
 	}
 
-	pr_info("QMI server connected, state 0x%lx\n", priv->state);
+	pr_notice("QMI server connected, state 0x%lx\n", priv->state);
 	return 0;
 }
 
