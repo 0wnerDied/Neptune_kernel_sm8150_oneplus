@@ -189,6 +189,13 @@ $defs:
                 situation where the trip gets constantly triggered soon after
                 cooling action is removed.
 
+            qcom,tracks-low:
+              type: boolean
+              description:
+                Apply the upper cooling state at or below the trip temperature
+                and release it at the trip temperature plus hysteresis. This
+                describes an active cold voltage restriction on Qualcomm SoCs.
+
             type:
               $ref: /schemas/types.yaml#/definitions/string
               enum:
@@ -215,6 +222,16 @@ $defs:
 
                 The active trip type can be used to control other HW to
                 help in cooling e.g. fans can be sped up or slowed down
+
+          if:
+            required:
+              - qcom,tracks-low
+          then:
+            properties:
+              type:
+                const: active
+              hysteresis:
+                minimum: 1
 
           required:
             - temperature
