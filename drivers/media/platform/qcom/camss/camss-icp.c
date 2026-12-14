@@ -35,6 +35,7 @@
 #define ICP_FW_SIZE		(SZ_4M + SZ_1M)
 #define ICP_BOOT_AHB_PEAK	150000
 #define ICP_BOOT_AXI_BW		40000
+#define ICP_MIN_CAMNOC_PEAK	GBps_to_icc(3)
 #define ICP_MAX_CORE_HZ		600000000
 #define ICP_MAX_BPS		19200000000ULL
 
@@ -57,11 +58,9 @@ struct camss_icp {
 	unsigned long bps_boot_rate;
 	unsigned long ipe_rate;
 	unsigned long bps_rate;
-	u32 avg_bw;
-	u32 peak_bw;
 	u32 mmcx_level;
 	struct dev_pm_domain_list *pds;
-	struct icc_bulk_data paths[2];
+	struct icc_bulk_data paths[3];
 	struct reset_control *reset;
 	struct iommu_domain *domain;
 	struct gen_pool *shared;
@@ -369,6 +368,29 @@ int camss_icp_session_configure(struct camss_icp *icp,
 	return camss_icp_check_fault(icp, ret);
 }
 
+static void camss_icp_boot_bw(struct camss_icp *icp)
+{
+	icp->paths[1].avg_bw = ICP_BOOT_AXI_BW;
+	icp->paths[1].peak_bw = ICP_BOOT_AXI_BW;
+	icp->paths[2].peak_bw = ICP_MIN_CAMNOC_PEAK;
+}
+
+static int camss_icp_set_bw(struct icc_bulk_data *path, u32 avg, u32 peak)
+{
+	int ret;
+
+	if (avg == path->avg_bw && peak == path->peak_bw)
+		return 0;
+
+	ret = icc_set_bw(path->path, avg, peak);
+	if (ret)
+		return ret;
+
+	path->avg_bw = avg;
+	path->peak_bw = peak;
+	return 0;
+}
+
 static int camss_icp_apply_vote(struct camss_icp *icp, enum camss_icp_engine engine,
 				const struct camss_icp_vote *vote)
 {
@@ -421,15 +443,12 @@ static int camss_icp_apply_vote(struct camss_icp *icp, enum camss_icp_engine eng
 
 	avg_bw = max_t(u32, Bps_to_icc(vote->average_bps), ICP_BOOT_AXI_BW);
 	peak_bw = max_t(u32, Bps_to_icc(vote->peak_bps), ICP_BOOT_AXI_BW);
-	if (avg_bw != icp->avg_bw || peak_bw != icp->peak_bw) {
-		ret = icc_set_bw(icp->paths[1].path, avg_bw, peak_bw);
-		if (ret)
-			return ret;
-		icp->avg_bw = avg_bw;
-		icp->peak_bw = peak_bw;
-	}
+	ret = camss_icp_set_bw(&icp->paths[1], avg_bw, peak_bw);
+	if (ret)
+		return ret;
 
-	return 0;
+	/* CAMNOC carries uncompressed pixels even when DDR uses UBWC. */
+	return camss_icp_set_bw(&icp->paths[2], 0, max(peak_bw, ICP_MIN_CAMNOC_PEAK));
 }
 
 int camss_icp_session_process(struct camss_icp *icp,
@@ -544,8 +563,7 @@ static int camss_icp_runtime_suspend(struct device *dev)
 	clk_set_rate(icp->bps_clock, icp->bps_boot_rate);
 	icp->ipe_rate = icp->ipe_boot_rate;
 	icp->bps_rate = icp->bps_boot_rate;
-	icp->avg_bw = ICP_BOOT_AXI_BW;
-	icp->peak_bw = ICP_BOOT_AXI_BW;
+	camss_icp_boot_bw(icp);
 	icc_bulk_disable(ARRAY_SIZE(icp->paths), icp->paths);
 	dev_pm_genpd_set_performance_state(icp->pds->pd_devs[ICP_PD_MMCX], 0);
 	icp->mmcx_level = 0;
@@ -568,6 +586,7 @@ static int camss_icp_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct camss_icp *icp;
 	void __iomem *base;
+	int num_paths = ARRAY_SIZE(icp->paths);
 	int irq, ret;
 
 	icp = devm_kzalloc(dev, sizeof(*icp), GFP_KERNEL);
@@ -641,8 +660,6 @@ static int camss_icp_probe(struct platform_device *pdev)
 	icp->bps_boot_rate = clk_get_rate(icp->bps_clock);
 	icp->ipe_rate = icp->ipe_boot_rate;
 	icp->bps_rate = icp->bps_boot_rate;
-	icp->avg_bw = ICP_BOOT_AXI_BW;
-	icp->peak_bw = ICP_BOOT_AXI_BW;
 
 	ret = devm_pm_domain_attach_list(dev, NULL, &icp->pds);
 	if (ret != ICP_PD_COUNT)
@@ -652,9 +669,14 @@ static int camss_icp_probe(struct platform_device *pdev)
 	icp->paths[0].name = "ahb";
 	icp->paths[0].peak_bw = ICP_BOOT_AHB_PEAK;
 	icp->paths[1].name = "axi";
-	icp->paths[1].avg_bw = ICP_BOOT_AXI_BW;
-	icp->paths[1].peak_bw = ICP_BOOT_AXI_BW;
-	ret = devm_of_icc_bulk_get(dev, ARRAY_SIZE(icp->paths), icp->paths);
+	icp->paths[2].name = "camnoc";
+	camss_icp_boot_bw(icp);
+
+	/* Older device trees only describe the configuration and DDR paths. */
+	if (of_property_match_string(dev->of_node, "interconnect-names",
+				     icp->paths[2].name) == -ENODATA)
+		num_paths--;
+	ret = devm_of_icc_bulk_get(dev, num_paths, icp->paths);
 	if (ret)
 		return dev_err_probe(dev, ret, "camera interconnects unavailable\n");
 
