@@ -90,7 +90,6 @@ static int dsi_get_version(const void __iomem *base, u32 *major, u32 *minor)
 	}
 }
 
-#define DSI_ERR_STATE_ACK			0x0000
 #define DSI_ERR_STATE_TIMEOUT			0x0001
 #define DSI_ERR_STATE_DLN0_PHY			0x0002
 #define DSI_ERR_STATE_FIFO			0x0004
@@ -1687,7 +1686,7 @@ static void dsi_ack_err_status(struct msm_dsi_host *msm_host)
 		dsi_write(msm_host, REG_DSI_ACK_ERR_STATUS, status);
 		/* Writing of an extra 0 needed to clear error bits */
 		dsi_write(msm_host, REG_DSI_ACK_ERR_STATUS, 0);
-		msm_host->err_work_state |= DSI_ERR_STATE_ACK;
+		pr_err_ratelimited("%s: ack=%#x\n", __func__, status);
 	}
 }
 
@@ -1725,7 +1724,20 @@ static void dsi_fifo_status(struct msm_dsi_host *msm_host)
 
 	status = dsi_read(msm_host, REG_DSI_FIFO_STATUS);
 
-	/* fifo underflow, overflow */
+	/* Empty, full and watermark bits describe normal FIFO levels. */
+	status &= DSI_FIFO_STATUS_VIDEO_MDP_FIFO_OVERFLOW |
+		  DSI_FIFO_STATUS_VIDEO_MDP_FIFO_UNDERFLOW |
+		  DSI_FIFO_STATUS_CMD_MDP_FIFO_UNDERFLOW |
+		  DSI_FIFO_STATUS_CMD_DMA_FIFO_UNDERFLOW |
+		  DSI_FIFO_STATUS_DLN0_LP_FIFO_OVERFLOW |
+		  DSI_FIFO_STATUS_DLN0_HS_FIFO_OVERFLOW |
+		  DSI_FIFO_STATUS_DLN0_HS_FIFO_UNDERFLOW |
+		  DSI_FIFO_STATUS_DLN1_HS_FIFO_OVERFLOW |
+		  DSI_FIFO_STATUS_DLN1_HS_FIFO_UNDERFLOW |
+		  DSI_FIFO_STATUS_DLN2_HS_FIFO_OVERFLOW |
+		  DSI_FIFO_STATUS_DLN2_HS_FIFO_UNDERFLOW |
+		  DSI_FIFO_STATUS_DLN3_HS_FIFO_OVERFLOW |
+		  DSI_FIFO_STATUS_DLN3_HS_FIFO_UNDERFLOW;
 	if (status) {
 		dsi_write(msm_host, REG_DSI_FIFO_STATUS, status);
 		msm_host->err_work_state |= DSI_ERR_STATE_FIFO;
@@ -1772,7 +1784,11 @@ static void dsi_error(struct msm_dsi_host *msm_host)
 	dsi_status(msm_host);
 	dsi_dln0_phy_err(msm_host);
 
-	queue_work(msm_host->workqueue, &msm_host->err_work);
+	/* A readback ACK is already cleared and needs no deferred recovery. */
+	if (!msm_host->err_work_state)
+		dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 1);
+	else
+		queue_work(msm_host->workqueue, &msm_host->err_work);
 }
 
 static irqreturn_t dsi_host_irq(int irq, void *ptr)
@@ -1791,7 +1807,7 @@ static irqreturn_t dsi_host_irq(int irq, void *ptr)
 
 	DBG("isr=0x%x, id=%d", isr, msm_host->id);
 
-	if (isr & DSI_IRQ_ERROR)
+	if ((isr & DSI_IRQ_ERROR) && (isr & DSI_IRQ_MASK_ERROR))
 		dsi_error(msm_host);
 
 	if (isr & DSI_IRQ_VIDEO_DONE)
