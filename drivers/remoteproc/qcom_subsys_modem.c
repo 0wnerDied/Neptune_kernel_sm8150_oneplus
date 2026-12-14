@@ -31,26 +31,16 @@ static const struct bus_type qcom_subsys_modem_bus = {
 	.name = "msm_subsys",
 };
 
+static const struct class qcom_subsys_class = {
+	.name = "subsys",
+};
+
 static void qcom_subsys_modem_device_release(struct device *dev)
 {
 	struct qcom_subsys_modem *modem = container_of(dev, struct qcom_subsys_modem, dev);
 
 	kfree(modem);
 }
-
-static char *qcom_subsys_modem_devnode(const struct device *dev, umode_t *mode,
-				      kuid_t *uid, kgid_t *gid)
-{
-	const struct qcom_subsys_modem *modem =
-		container_of_const(dev, struct qcom_subsys_modem, dev);
-
-	return kasprintf(GFP_KERNEL, "subsys_%s", modem->rproc->name);
-}
-
-static const struct device_type qcom_subsys_modem_type = {
-	.devnode = qcom_subsys_modem_devnode,
-	.release = qcom_subsys_modem_device_release,
-};
 
 static ssize_t name_show(struct device *dev, struct device_attribute *attr,
 			 char *buf)
@@ -172,7 +162,9 @@ struct qcom_subsys_modem *
 qcom_subsys_modem_register(struct rproc *rproc, unsigned int id)
 {
 	struct device *parent = rproc->dev.parent;
+	struct device *control;
 	struct qcom_subsys_modem *modem;
+	dev_t devt;
 	int ret;
 
 	modem = kzalloc_obj(*modem);
@@ -183,7 +175,7 @@ qcom_subsys_modem_register(struct rproc *rproc, unsigned int id)
 	modem->rproc = rproc;
 	modem->dev.parent = parent;
 	modem->dev.bus = &qcom_subsys_modem_bus;
-	modem->dev.type = &qcom_subsys_modem_type;
+	modem->dev.release = qcom_subsys_modem_device_release;
 	modem->dev.groups = qcom_subsys_modem_groups;
 	mutex_init(&modem->lock);
 	INIT_WORK(&modem->boot_work, qcom_subsys_modem_boot);
@@ -193,24 +185,36 @@ qcom_subsys_modem_register(struct rproc *rproc, unsigned int id)
 	if (ret)
 		goto put_modem;
 
-	ret = alloc_chrdev_region(&modem->dev.devt, 0, 1, "subsys");
+	ret = device_add(&modem->dev);
 	if (ret)
 		goto put_modem;
 
+	ret = alloc_chrdev_region(&devt, 0, 1, "subsys");
+	if (ret)
+		goto del_device;
+
 	cdev_init(&modem->cdev, &qcom_subsys_modem_fops);
 	modem->cdev.owner = THIS_MODULE;
-	mutex_lock(&modem->lock);
-	ret = cdev_device_add(&modem->cdev, &modem->dev);
-	if (!ret)
-		modem->accepting_opens = true;
-	mutex_unlock(&modem->lock);
+	cdev_set_parent(&modem->cdev, &modem->dev.kobj);
+	ret = cdev_add(&modem->cdev, devt, 1);
 	if (ret)
 		goto unregister_region;
 
-	return modem;
+	/* Android ueventd names the control node after the last DEVPATH component. */
+	mutex_lock(&modem->lock);
+	control = device_create(&qcom_subsys_class, parent, devt, NULL,
+				"subsys_%s", rproc->name);
+	modem->accepting_opens = !IS_ERR(control);
+	mutex_unlock(&modem->lock);
+	if (!IS_ERR(control))
+		return modem;
 
+	ret = PTR_ERR(control);
+	cdev_del(&modem->cdev);
 unregister_region:
-	unregister_chrdev_region(modem->dev.devt, 1);
+	unregister_chrdev_region(devt, 1);
+del_device:
+	device_del(&modem->dev);
 put_modem:
 	put_device(&modem->dev);
 	return ERR_PTR(ret);
@@ -226,17 +230,29 @@ void qcom_subsys_modem_unregister(struct qcom_subsys_modem *modem)
 	schedule_work(&modem->stop_work);
 	mutex_unlock(&modem->lock);
 
-	cdev_device_del(&modem->cdev, &modem->dev);
-	unregister_chrdev_region(modem->dev.devt, 1);
+	device_destroy(&qcom_subsys_class, modem->cdev.dev);
+	cdev_del(&modem->cdev);
+	unregister_chrdev_region(modem->cdev.dev, 1);
+	device_del(&modem->dev);
 	flush_work(&modem->stop_work);
 	put_device(&modem->dev);
 }
 
 static int __init qcom_subsys_modem_init(void)
 {
+	int ret;
+
 	if (!oneplus_sm8150_machine())
 		return 0;
 
-	return bus_register(&qcom_subsys_modem_bus);
+	ret = bus_register(&qcom_subsys_modem_bus);
+	if (ret)
+		return ret;
+
+	ret = class_register(&qcom_subsys_class);
+	if (ret)
+		bus_unregister(&qcom_subsys_modem_bus);
+
+	return ret;
 }
 subsys_initcall(qcom_subsys_modem_init);
