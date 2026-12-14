@@ -81,6 +81,8 @@ static void qcom_subsys_modem_boot(struct work_struct *work)
 		container_of(work, struct qcom_subsys_modem, boot_work);
 
 	modem->boot_result = rproc_boot(modem->rproc);
+	dev_notice_ratelimited(&modem->dev, "%s boot returned %d\n",
+			       modem->rproc->name, modem->boot_result);
 }
 
 static void qcom_subsys_modem_stop(struct work_struct *work)

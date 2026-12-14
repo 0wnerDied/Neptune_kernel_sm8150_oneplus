@@ -339,6 +339,13 @@ static void qcom_smp2p_notify_in(struct qcom_smp2p *smp2p)
 		if (!status)
 			continue;
 
+		if (IS_ENABLED(CONFIG_QCOM_Q6V5_PAS_SUBSYS_MODEM) &&
+		    smp2p->remote_pid == 1)
+			dev_notice_ratelimited(smp2p->dev,
+					       "%s changed %#x value %#x enabled %*pb\n",
+					       entry->name, status, val, 32,
+					       entry->irq_enabled);
+
 		for_each_set_bit(i, entry->irq_enabled, 32) {
 			if (!(status & BIT(i)))
 				continue;

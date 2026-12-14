@@ -990,6 +990,8 @@ static int icnss_modem_notifier_nb(struct notifier_block *nb,
 	if (code != QCOM_SSR_BEFORE_SHUTDOWN)
 		return NOTIFY_OK;
 
+	pr_notice_ratelimited("modem shutdown, crashed %d, state %#lx\n",
+			      notif->crashed, priv->state);
 	set_bit(ICNSS_MODEM_SHUTDOWN, &priv->state);
 	assign_bit(ICNSS_MODEM_CRASHED, &priv->state, notif->crashed);
 	assign_bit(ICNSS_MODEM_FATAL, &priv->state,
@@ -1069,6 +1071,7 @@ static void icnss_pdr_notify_status(int state, char *path, void *data)
 	if (test_bit(ICNSS_PDR_STOPPING, &priv->state))
 		return;
 
+	pr_notice_ratelimited("PDR %s state %#x\n", path, state);
 	switch (state) {
 	case SERVREG_SERVICE_STATE_UP:
 		set_bit(ICNSS_PDR_REGISTERED, &priv->state);

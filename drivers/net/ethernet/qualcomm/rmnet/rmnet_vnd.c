@@ -462,6 +462,8 @@ int rmnet_vnd_newlink(u8 id, struct net_device *rmnet_dev,
 
 		priv->mux_id = id;
 
+		netdev_notice_once(rmnet_dev, "registered mux %u on %s\n",
+				   id, real_dev->name);
 		netdev_dbg(rmnet_dev, "rmnet dev created\n");
 	}
 
