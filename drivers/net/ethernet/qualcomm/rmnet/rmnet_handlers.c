@@ -65,7 +65,9 @@ __rmnet_map_ingress_handler(struct sk_buff *skb,
 	u8 mux_id;
 
 	if (map_header->flags & MAP_CMD_FLAG) {
-		/* Packet contains a MAP command (not data) */
+#if IS_ENABLED(CONFIG_RMNET_DFC)
+		WRITE_ONCE(port->wda_dl_msg, true);
+#endif
 		return rmnet_map_command(skb, port);
 	}
 
@@ -98,6 +100,7 @@ __rmnet_map_ingress_handler(struct sk_buff *skb,
 	}
 
 	skb_trim(skb, len);
+	rmnet_wda_activity(port);
 	rmnet_deliver_skb(skb, port);
 	return;
 
@@ -264,7 +267,9 @@ void rmnet_egress_handler(struct sk_buff *skb)
 	err = rmnet_map_egress_handler(skb, port, mux_id, orig_dev);
 	if (err == -ENOMEM)
 		goto drop;
-	else if (err == -EINPROGRESS)
+
+	rmnet_wda_activity(port);
+	if (err == -EINPROGRESS)
 		return;
 
 	rmnet_vnd_tx_fixup(skb, orig_dev);

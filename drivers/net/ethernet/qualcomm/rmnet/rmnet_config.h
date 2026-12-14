@@ -39,7 +39,13 @@ struct rmnet_port {
 	u32 data_format;
 	atomic_t dl_batch;
 #if IS_ENABLED(CONFIG_RMNET_DFC)
+	struct mutex dfc_lock; /* Serializes client changes with WDA requests. */
 	struct rmnet_dfc_client *dfc_clients[RMNET_DFC_CLIENTS];
+	struct delayed_work wda_work;
+	atomic_t wda_activity;
+	enum wda_state wda_state;
+	bool wda_ignore_grant;
+	bool wda_dl_msg;
 #endif
 	u8 nr_rmnet_devs;
 	u8 rmnet_mode;

@@ -99,6 +99,7 @@ static int rmnet_register_real_device(struct net_device *real_dev,
 
 	port->dev = real_dev;
 	atomic_set(&port->dl_batch, 0);
+	rmnet_dfc_init(port);
 	rc = netdev_rx_handler_register(real_dev, rmnet_rx_handler, port);
 	if (rc) {
 		kfree(port);
