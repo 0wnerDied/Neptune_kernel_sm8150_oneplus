@@ -2377,6 +2377,12 @@ long kgsl_ioctl_gpu_command(struct kgsl_device_private *dev_priv,
 				i, &param->timestamp);
 
 done:
+	if (result && result != -EPROTO && adreno_is_a640(ADRENO_DEVICE(device)) &&
+	    !strcasecmp(_context_comm(context), "bootanimation"))
+		dev_notice_once(device->dev, "bootanimation ctx %u cmds %u objs %u syncs %u: %ld\n",
+				context->id, param->numcmds, param->numobjs,
+				param->numsyncs, result);
+
 	/*
 	 * -EPROTO is a "success" error - it just tells the user that the
 	 * context had previously faulted
