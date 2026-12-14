@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/perf/qcom,sm8150-llcc-pmu.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SM8150 last-level cache miss counters
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  The DDR latency aggregator counts last-level cache misses separately
+  for each of the eight CPUs. A common control register enables and
+  clears all eight counters.
+
+properties:
+  compatible:
+    const: qcom,sm8150-llcc-pmu
+
+  reg:
+    maxItems: 1
+    description: DDR latency aggregator registers.
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    pmu@90cc000 {
+        compatible = "qcom,sm8150-llcc-pmu";
+        reg = <0x090cc000 0x300>;
+    };
