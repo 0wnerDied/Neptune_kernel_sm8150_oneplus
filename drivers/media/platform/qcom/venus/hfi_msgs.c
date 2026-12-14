@@ -314,7 +314,7 @@ sys_get_prop_image_version(struct venus_core *core,
 {
 	struct device *dev = core->dev;
 	u8 *smem_tbl_ptr;
-	u8 *img_ver;
+	char img_ver[VER_STR_SZ + 1];
 	int req_bytes;
 	size_t smem_blk_sz;
 	int ret;
@@ -325,9 +325,9 @@ sys_get_prop_image_version(struct venus_core *core,
 		/* bad packet */
 		return;
 
-	img_ver = pkt->data;
-	if (!img_ver)
-		return;
+	/* HFI sends a fixed-size SMEM record without a guaranteed terminator. */
+	memcpy(img_ver, pkt->data, VER_STR_SZ);
+	img_ver[VER_STR_SZ] = '\0';
 
 	ret = sscanf(img_ver, "14:video-firmware.%u.%u-%u",
 		     &core->venus_ver.major, &core->venus_ver.minor, &core->venus_ver.rev);
@@ -342,6 +342,11 @@ sys_get_prop_image_version(struct venus_core *core,
 	ret = sscanf(img_ver, "14:VIDEO.VE.%u.%u-%u",
 		     &core->venus_ver.major, &core->venus_ver.minor, &core->venus_ver.rev);
 	if (ret)
+		goto done;
+
+	ret = sscanf(img_ver, "14:VIDEO.IR.%u.%u-%u",
+		     &core->venus_ver.major, &core->venus_ver.minor, &core->venus_ver.rev);
+	if (ret == 3)
 		goto done;
 
 	dev_err(dev, VDBGL "error reading F/W version\n");
