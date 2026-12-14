@@ -2560,6 +2560,12 @@
 	status = "okay";
 
 	glink-edge {
+		cdsp-rm {
+			qcom,glink-channels = "cdsprmglink-apps-dsp";
+			interconnects = <&osm_l3 MASTER_OSM_L3_APPS
+					 &osm_l3 SLAVE_OSM_L3>;
+		};
+
 		fastrpc {
 			compute-cb@1 {
 				dma-coherent;
