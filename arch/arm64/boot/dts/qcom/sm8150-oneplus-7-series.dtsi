@@ -289,6 +289,14 @@
 			no-map;
 		};
 
+		cdsp_hfi_mem: cdsp-hfi-pool {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0 0x80000000 0 0x80000000>;
+			reusable;
+			alignment = <0 0x400000>;
+			size = <0 0x400000>;
+		};
+
 		secure_video_pool: secure-video-pool {
 			compatible = "shared-dma-pool";
 			alloc-ranges = <0x0 0x0 0x0 0xffffffff>;
@@ -2758,6 +2766,10 @@
 	compatible = "oneplus,guacamole-venus", "qcom,sm8150-venus";
 	firmware-name = "venus.mdt";
 	status = "okay";
+
+	cdsp-queue {
+		memory-region = <&cdsp_hfi_mem>;
+	};
 
 	video-protected-bitstream {
 		compatible = "qcom,sm8150-venus-secure-context";
