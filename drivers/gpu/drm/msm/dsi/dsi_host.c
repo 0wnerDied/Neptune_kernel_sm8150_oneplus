@@ -1539,6 +1539,25 @@ int dsi_dma_base_get_v2(struct msm_dsi_host *msm_host, uint64_t *dma_base)
 	return 0;
 }
 
+static bool dsi_cmd_dma_check_done(struct msm_dsi_host *msm_host)
+{
+	u32 intr;
+
+	guard(spinlock_irqsave)(&msm_host->intr_lock);
+	/* The IRQ may have consumed the status just as the wait expired. */
+	if (try_wait_for_completion(&msm_host->dma_comp))
+		return true;
+
+	intr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
+	if (!(intr & DSI_IRQ_CMD_DMA_DONE))
+		return false;
+
+	/* Acknowledge only this transfer, preserving the interrupt enables. */
+	dsi_write(msm_host, REG_DSI_INTR_CTRL,
+		  intr & (DSI_IRQ_MASKS | DSI_IRQ_CMD_DMA_DONE | DSI_IRQ_BTA_DONE));
+	return true;
+}
+
 static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 {
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
@@ -1558,19 +1577,20 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 
 	triggered = msm_dsi_manager_cmd_xfer_trigger(
 						msm_host->id, dma_base, len);
-	if (triggered) {
-		ret = wait_for_completion_timeout(&msm_host->dma_comp,
-					msecs_to_jiffies(200));
-		DBG("ret=%d", ret);
-		if (ret == 0)
-			ret = -ETIMEDOUT;
-		else
-			ret = len;
-	} else {
-		ret = len;
+	if (!triggered)
+		return len;
+
+	ret = wait_for_completion_timeout(&msm_host->dma_comp, msecs_to_jiffies(200));
+	if (!ret) {
+		if (msm_host->id || !msm_host->fixed_byte_clk_rate ||
+		    !oneplus_sm8150_machine() || !dsi_cmd_dma_check_done(msm_host))
+			return -ETIMEDOUT;
+
+		dev_warn_ratelimited(&msm_host->pdev->dev,
+				     "command DMA completed at IRQ timeout\n");
 	}
 
-	return ret;
+	return len;
 }
 
 static int dsi_cmd_dma_rx(struct msm_dsi_host *msm_host,
@@ -1811,6 +1831,8 @@ static irqreturn_t dsi_host_irq(int irq, void *ptr)
 	spin_lock_irqsave(&msm_host->intr_lock, flags);
 	isr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
 	dsi_write(msm_host, REG_DSI_INTR_CTRL, isr);
+	if ((isr & DSI_IRQ_CMD_DMA_DONE) && (isr & DSI_IRQ_MASK_CMD_DMA_DONE))
+		complete(&msm_host->dma_comp);
 	spin_unlock_irqrestore(&msm_host->intr_lock, flags);
 
 	DBG("isr=0x%x, id=%d", isr, msm_host->id);
@@ -1820,9 +1842,6 @@ static irqreturn_t dsi_host_irq(int irq, void *ptr)
 
 	if (isr & DSI_IRQ_VIDEO_DONE)
 		complete(&msm_host->video_comp);
-
-	if (isr & DSI_IRQ_CMD_DMA_DONE)
-		complete(&msm_host->dma_comp);
 
 	return IRQ_HANDLED;
 }
