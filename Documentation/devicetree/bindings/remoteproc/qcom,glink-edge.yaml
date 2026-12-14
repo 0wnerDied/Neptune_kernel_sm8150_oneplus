@@ -14,12 +14,46 @@ description:
   related to the remote processor.
 
 properties:
+  "#address-cells":
+    const: 2
+
+  "#size-cells":
+    const: 2
+
+  dma-ranges: true
+
   apr:
     $ref: /schemas/soc/qcom/qcom,apr.yaml#
     required:
       - qcom,glink-channels
     description:
       Qualcomm APR (Asynchronous Packet Router)
+
+  cdsp-rm:
+    type: object
+    description: Compute DSP resource manager
+    additionalProperties: false
+    properties:
+      qcom,glink-channels:
+        $ref: /schemas/types.yaml#/definitions/string-array
+        description: Resource manager channel name
+        items:
+          - const: cdsprmglink-apps-dsp
+
+      interconnects:
+        description: CPU L3 cache path for compute DSP frequency requests
+        maxItems: 1
+
+      "#cooling-cells":
+        const: 3
+        description: |
+          The first cell selects the HVX instruction limit (0) or CDSP
+          clock limit (1). The remaining cells specify the minimum and
+          maximum cooling states, ranging from 0 through 10.
+
+    required:
+      - qcom,glink-channels
+      - interconnects
 
   fastrpc:
     $ref: /schemas/misc/qcom,fastrpc.yaml#
@@ -34,6 +68,33 @@ properties:
       - qcom,glink-channels
     description:
       Qualcomm GPR (Generic Packet Router)
+
+  qrtr:
+    type: object
+    description: Qualcomm IPC Router channel
+    additionalProperties: false
+
+    properties:
+      qcom,glink-channels:
+        $ref: /schemas/types.yaml#/definitions/string-array
+        description: Channel name used by the IPC Router
+        items:
+          - const: IPCRTR
+
+      qcom,intents:
+        $ref: /schemas/types.yaml#/definitions/uint32-matrix
+        minItems: 1
+        maxItems: 32
+        items:
+          items:
+            - description: Size of each receive buffer in bytes
+              minimum: 1
+            - description: Number of receive buffers to preallocate
+              minimum: 1
+        description: Receive buffers for IPC Router messages.
+
+    required:
+      - qcom,glink-channels
 
   interrupts:
     maxItems: 1
