@@ -56,11 +56,12 @@
 #define DSPS_IOCTL_READ_SLOW_TIMER	_IOR('d', 3, u32 *)
 #define DSPS_IOCTL_READ_SLOW_TIMER32	_IOR('d', 3, u32)
 
+/* These IDs also select the msm_subsys paths used by OxygenOS. */
 enum qcom_pas_legacy_dsp {
-	QCOM_PAS_LEGACY_NONE,
-	QCOM_PAS_LEGACY_ADSP,
-	QCOM_PAS_LEGACY_CDSP,
-	QCOM_PAS_LEGACY_SLPI,
+	QCOM_PAS_LEGACY_NONE = 0,
+	QCOM_PAS_LEGACY_ADSP = 1,
+	QCOM_PAS_LEGACY_SLPI = 2,
+	QCOM_PAS_LEGACY_CDSP = 5,
 };
 
 struct qcom_pas_legacy_boot {

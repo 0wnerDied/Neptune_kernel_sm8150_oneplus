@@ -516,6 +516,27 @@ static const struct guacamole_legacy_device guacamole_legacy_devices[] __initcon
 					"c440000.qcom,spmi", NULL),
 	},
 	{
+		/* The legacy SSC device name used the sensor subsystem base. */
+		.path = "/soc/remoteproc@2400000",
+		.match = OF_DEV_AUXDATA("qcom,sm8150-slpi-pas", 0x2400000,
+					"5c00000.qcom,ssc", NULL),
+	},
+	{
+		.path = "/soc/gpu@2c00000",
+		.match = OF_DEV_AUXDATA("qcom,adreno-640.1", 0x2c00000,
+					"2c00000.qcom,kgsl-3d0", NULL),
+	},
+	{
+		.path = "/soc/remoteproc@8300000",
+		.match = OF_DEV_AUXDATA("qcom,sm8150-cdsp-pas", 0x8300000,
+					"8300000.qcom,turing", NULL),
+	},
+	{
+		.path = "/soc/remoteproc@17300000",
+		.match = OF_DEV_AUXDATA("qcom,sm8150-adsp-pas", 0x17300000,
+					"17300000.qcom,lpass", NULL),
+	},
+	{
 		.path = "/soc/display-subsystem@ae00000",
 		.match = OF_DEV_AUXDATA("qcom,sm8150-mdss", 0xae00000,
 					"ae00000.qcom,mdss_mdp", NULL),
