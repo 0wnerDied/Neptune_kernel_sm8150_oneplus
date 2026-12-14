@@ -92,6 +92,7 @@ struct guacamole_popup {
 	bool blocked;
 	bool recover;
 	bool wake_armed;
+	bool infrared_shutdown;
 };
 
 static int guacamole_popup_idle(struct guacamole_popup *motor)
@@ -204,9 +205,12 @@ static void guacamole_popup_free_fall_worker(struct work_struct *work)
 {
 	struct guacamole_popup *motor = container_of(to_delayed_work(work), struct guacamole_popup,
 						     free_fall_work);
+	int edges = atomic_xchg(&motor->free_fall_edges, 0);
 
 	/* The shared detector reports a burst for an infrared event. */
-	if (atomic_xchg(&motor->free_fall_edges, 0) != 1)
+	if (edges > 1)
+		WRITE_ONCE(motor->infrared_shutdown, true);
+	if (edges != 1)
 		return;
 
 	mutex_lock(&motor->calibration_lock);
@@ -706,6 +710,40 @@ static int guacamole_popup_parse_command(const char *buf, size_t count)
 	return buf[0] - '0';
 }
 
+static ssize_t infrared_shut_down_state_show(struct device *dev,
+					     struct device_attribute *attr, char *buf)
+{
+	struct guacamole_popup *motor = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(motor->infrared_shutdown));
+}
+
+static ssize_t infrared_shut_down_state_store(struct device *dev,
+					      struct device_attribute *attr,
+					      const char *buf, size_t count)
+{
+	struct guacamole_popup *motor = dev_get_drvdata(dev);
+	int state;
+
+	state = guacamole_popup_parse_command(buf, count);
+	if (state < 0)
+		return state;
+
+	WRITE_ONCE(motor->infrared_shutdown, state);
+	return count;
+}
+static DEVICE_ATTR_RW(infrared_shut_down_state);
+
+/* A write to the live edge count could suppress a retraction. */
+static ssize_t free_fall_irq_times_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	struct guacamole_popup *motor = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", atomic_read(&motor->free_fall_edges));
+}
+static DEVICE_ATTR_RO(free_fall_irq_times);
+
 static ssize_t direction_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct guacamole_popup *motor = dev_get_drvdata(dev);
@@ -772,8 +810,10 @@ static DEVICE_ATTR(enable, 0220, NULL, enable_store);
 static struct attribute *guacamole_popup_attrs[] = {
 	&dev_attr_direction.attr,
 	&dev_attr_enable.attr,
+	&dev_attr_free_fall_irq_times.attr,
 	&dev_attr_hall_calibration.attr,
 	&dev_attr_hall_data.attr,
+	&dev_attr_infrared_shut_down_state.attr,
 	&dev_attr_position.attr,
 	NULL,
 };
@@ -961,6 +1001,7 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	motor->dev = dev;
+	motor->infrared_shutdown = true;
 	mutex_init(&motor->calibration_lock);
 	mutex_init(&motor->hardware_lock);
 	INIT_WORK(&motor->move_work, guacamole_popup_move_worker);
