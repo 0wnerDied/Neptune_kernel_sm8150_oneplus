@@ -38,3 +38,8 @@ __rust_helper void rust_helper_udelay(unsigned long usec)
 {
 	udelay(usec);
 }
+
+__rust_helper u64 rust_helper_ktime_get_ns(void)
+{
+	return ktime_get_ns();
+}

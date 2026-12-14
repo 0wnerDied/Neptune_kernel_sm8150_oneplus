@@ -4,9 +4,11 @@
 //!
 //! C header: [`include/linux/moduleparam.h`](srctree/include/linux/moduleparam.h)
 
+use crate::page::PAGE_SIZE;
 use crate::prelude::*;
-use crate::str::{kstrtobool_bytes, BStr};
+use crate::str::{kstrtobool_bytes, BStr, RawFormatter};
 use bindings;
+use core::fmt::Write;
 use kernel::sync::SetOnce;
 
 /// Newtype to make `bindings::kernel_param` [`Sync`].
@@ -74,8 +76,13 @@ where
     crate::error::from_result(|| {
         let new_value = T::try_from_param_arg(arg)?;
 
-        // SAFETY: By function safety requirements, this access is safe.
-        let container = unsafe { &*((*param).__bindgen_anon_1.arg.cast::<SetOnce<T>>()) };
+        // SAFETY: By function safety requirements, `param` is valid for read.
+        let arg = unsafe { (*param).__bindgen_anon_1.arg };
+        let param_access_ptr = arg.cast::<ModuleParamAccess<T>>();
+        // SAFETY: The `arg` field is initialized with a pointer to a `static ModuleAccessParam` by
+        // the rust module macro. Thus, the pointer is valid for use as a reference.
+        let param_access = unsafe { &*(param_access_ptr) };
+        let container = &param_access.value;
 
         container
             .populate(new_value)
@@ -109,6 +116,43 @@ impl ModuleParam for bool {
     fn try_from_param_arg(arg: &BStr) -> Result<Self> {
         kstrtobool_bytes(arg)
     }
+}
+
+/// # Safety
+///
+/// - `buf` must point to a valid writable buffer of at least `PAGE_SIZE` bytes.
+/// - `param` must point to a valid `kernel_param` whose `arg` points to an initialized
+/// `ModuleParamAccess<T>`.
+unsafe extern "C" fn get_param<T>(buf: *mut c_char, param: *const bindings::kernel_param) -> c_int
+where
+    T: ModuleParam + core::fmt::Display + Copy,
+{
+    if buf.is_null() {
+        // TODO: Use pr_warn_once available.
+        crate::pr_warn!("Null pointer passed to `module_param::get_param`");
+        return EINVAL.to_errno();
+    }
+
+    // SAFETY: By function safety contract, `buf` is a pointer to memory at least PAGE_SIZE in size,
+    // it is safe to write to for the duration of this function. We leave room for a terminating
+    // NUL byte at the end.
+    let mut writer = unsafe { RawFormatter::from_buffer(buf, PAGE_SIZE - 1) };
+
+    // SAFETY: By function safety contract, `param` is valid and its `arg` field points to a
+    // valid `ModuleParamAccess<T>` instance initialized by the `module!` macro.
+    let container = unsafe { &*((*param).__bindgen_anon_1.arg.cast::<ModuleParamAccess<T>>()) };
+
+    let _ = writeln!(writer, "{}", container.value());
+
+    // SAFETY: `writer.pos <= PAGE_SIZE - 1 < PAGE_SIZE` is guaranteed by our range specification
+    // to RawFormatter::from_buffer above.
+    unsafe {
+        *writer.pos() = 0;
+    }
+
+    // 0 <= bytes_written() < PAGE_SIZE which won't come close to affecting the sign bit in case
+    // we were worried about this cast from usize to c_int.
+    writer.bytes_written() as c_int
 }
 
 /// A wrapper for kernel parameters.
@@ -185,7 +229,7 @@ macro_rules! make_param_ops {
         pub static $ops: $crate::bindings::kernel_param_ops = $crate::bindings::kernel_param_ops {
             flags: 0,
             set: Some(set_param::<$ty>),
-            get: None,
+            get: Some(get_param::<$ty>),
             free: None,
         };
     };

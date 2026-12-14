@@ -45,6 +45,7 @@ pub use ffi;
 
 pub mod acpi;
 pub mod alloc;
+pub mod anon_inodes;
 #[cfg(CONFIG_AUXILIARY_BUS)]
 pub mod auxiliary;
 pub mod bitfield;
@@ -67,6 +68,7 @@ pub mod device;
 pub mod device_id;
 pub mod devres;
 pub mod dma;
+pub mod dma_buf;
 pub mod driver;
 #[cfg(CONFIG_DRM = "y")]
 pub mod drm;

@@ -27,6 +27,8 @@
 #include <linux/sys_info.h>
 
 #include <trace/events/sched.h>
+#undef CREATE_TRACE_POINTS
+#include <trace/hooks/hung_task.h>
 
 /*
  * The number of tasks checked:
@@ -317,6 +319,7 @@ static void check_hung_uninterruptible_tasks(unsigned long timeout)
 	this_round_count = 0;
 	rcu_read_lock();
 	for_each_process_thread(g, t) {
+		bool need_check = true;
 		if (!max_count--)
 			goto unlock;
 		if (time_after(jiffies, last_break + HUNG_TASK_LOCK_BREAK)) {
@@ -325,7 +328,8 @@ static void check_hung_uninterruptible_tasks(unsigned long timeout)
 			last_break = jiffies;
 		}
 
-		if (task_is_hung(t, timeout)) {
+		trace_android_vh_check_uninterruptible_tasks(t, timeout, &need_check);
+		if (need_check && task_is_hung(t, timeout)) {
 			/*
 			 * Increment the global counter so that userspace could
 			 * start migrating tasks ASAP. But count the current
@@ -338,6 +342,7 @@ static void check_hung_uninterruptible_tasks(unsigned long timeout)
 		}
 	}
  unlock:
+	trace_android_vh_check_uninterruptible_tasks_dn(NULL);
 	rcu_read_unlock();
 
 	if (!this_round_count)

@@ -22,7 +22,7 @@ fn kstrtobool(kstr: &CStr) -> Result<bool> {
     Ok(res)
 }
 
-pub(crate) trait AshmemToggle {
+pub(crate) trait AshmemToggle: Sync + 'static {
     const NAME: &'static CStr;
     fn set(enabled: bool) -> Result<()>;
     fn get() -> bool;
@@ -33,7 +33,10 @@ pub(crate) struct AshmemToggleMisc<T>(PhantomData<T>);
 impl<T: AshmemToggle> AshmemToggleMisc<T> {
     pub(crate) fn new() -> Result<Pin<KBox<MiscDeviceRegistration<AshmemToggleMisc<T>>>>> {
         KBox::pin_init(
-            MiscDeviceRegistration::register(MiscDeviceOptions { name: T::NAME }),
+            MiscDeviceRegistration::register(
+                MiscDeviceOptions { name: T::NAME },
+                Ok(AshmemToggleMisc(PhantomData)),
+            ),
             GFP_KERNEL,
         )
     }
@@ -41,11 +44,11 @@ impl<T: AshmemToggle> AshmemToggleMisc<T> {
 
 #[vtable]
 impl<T: AshmemToggle> MiscDevice for AshmemToggleMisc<T> {
-    type Ptr = ();
+    type File = ();
     fn open(_: &File, _: &MiscDeviceRegistration<Self>) -> Result<()> {
         Ok(())
     }
-    fn read_iter(mut kiocb: Kiocb<'_, Self::Ptr>, iov: &mut IovIterDest<'_>) -> Result<usize> {
+    fn read_iter(mut kiocb: Kiocb<'_, Self::File>, iov: &mut IovIterDest<'_>) -> Result<usize> {
         let data = match T::get() {
             false => b"0\n",
             true => b"1\n",
@@ -53,7 +56,7 @@ impl<T: AshmemToggle> MiscDevice for AshmemToggleMisc<T> {
 
         iov.simple_read_from_buffer(kiocb.ki_pos_mut(), data)
     }
-    fn write_iter(_kiocb: Kiocb<'_, Self::Ptr>, iov: &mut IovIterSource<'_>) -> Result<usize> {
+    fn write_iter(_kiocb: Kiocb<'_, Self::File>, iov: &mut IovIterSource<'_>) -> Result<usize> {
         let mut data = [0; 16];
         let len = iov.copy_from_iter(&mut data[..15]);
         data[len] = 0;

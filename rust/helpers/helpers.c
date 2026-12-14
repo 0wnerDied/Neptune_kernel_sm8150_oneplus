@@ -58,12 +58,14 @@
 #include "cred.c"
 #include "device.c"
 #include "dma.c"
+#include "dma-buf.c"
 #ifdef CONFIG_DMA_SHARED_BUFFER
 #include "dma-resv.c"
 #endif
 #include "drm.c"
 #include "drm_gpuvm.c"
 #include "err.c"
+#include "file.c"
 #include "fs.c"
 #include "fwctl.c"
 #include "gpu.c"
@@ -103,6 +105,7 @@
 #include "task.c"
 #include "time.c"
 #include "uaccess.c"
+#include "uio.c"
 #include "usb.c"
 #include "vmalloc.c"
 #include "wait.c"

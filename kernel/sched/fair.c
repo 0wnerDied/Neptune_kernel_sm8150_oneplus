@@ -8352,6 +8352,8 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	/* At this point se is NULL and we are at root level*/
 	add_nr_running(rq, 1);
 
+	trace_android_rvh_enqueue_task_fair(rq, p, flags);
+
 	/*
 	 * Since new tasks are assigned an initial util_avg equal to
 	 * half of the spare capacity of their CPU, tiny tasks have the
@@ -8485,7 +8487,12 @@ static bool __dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 
 		WARN_ON_ONCE(!task_sleep);
 		WARN_ON_ONCE(p->on_rq != 1);
+	}
 
+	/* Run after clear_delayed(se) and before __block_task() releases @p. */
+	trace_android_rvh_dequeue_task_fair(rq, p, flags);
+
+	if (task_delayed) {
 		/*
 		 * Fix-up what block_task() skipped.
 		 *

@@ -231,7 +231,11 @@ __mutex_add_waiter(struct mutex *lock, struct mutex_waiter *waiter,
 	}
 
 	if (first) {
-		list_add_tail(&waiter->list, &first->list);
+		bool already_on_list = false;
+
+		trace_android_vh_alter_mutex_list_add(lock, waiter, &already_on_list);
+		if (!already_on_list)
+			list_add_tail(&waiter->list, &first->list);
 		return;
 	}
 
@@ -1077,6 +1081,7 @@ static noinline void __sched __mutex_unlock_slowpath(struct mutex *lock, unsigne
 	if (owner & MUTEX_FLAG_HANDOFF)
 		__mutex_handoff(lock, next);
 
+	trace_android_vh_mutex_unlock_slowpath(lock);
 	raw_spin_unlock(&current->blocked_lock);
 	raw_spin_unlock_irqrestore(&lock->wait_lock, flags);
 	if (next) {
