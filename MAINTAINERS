@@ -20423,6 +20423,7 @@ F:	drivers/char/qcom_diag_masks.c
 ONEPLUS GUACAMOLE BOARD SUPPORT
 M:	0wnerDied <l7z@0b1t.tech>
 S:	Maintained
+F:	drivers/soc/qcom/guacamole-rq-stats.c
 F:	drivers/soc/qcom/guacamole.c
 F:	include/linux/oneplus/guacamole.h
 F:	scripts/oneplus/ice-vintf/
