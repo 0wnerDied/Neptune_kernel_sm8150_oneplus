@@ -221,6 +221,23 @@ int msm_atomic_commit(struct drm_device *dev, struct drm_atomic_commit *state,
 	bool async_update = state->async_update;
 	int ret;
 
+	if (nonblock && !async_update) {
+		struct drm_crtc_state *old;
+		struct drm_crtc *crtc;
+		int i;
+
+		/* Legacy HWC queues the next frame before the previous transfer ends. */
+		for_each_old_crtc_in_state(state, crtc, old, i) {
+			if (!crtc->legacy_output_fence_property || !old->commit)
+				continue;
+
+			ret = wait_for_completion_interruptible_timeout(
+				&old->commit->flip_done, msecs_to_jiffies(100));
+			if (ret <= 0)
+				return ret ?: -EBUSY;
+		}
+	}
+
 	ret = kms->funcs->enable_commit(kms);
 	if (ret) {
 		drm_err_ratelimited(dev, "failed to power on for commit: %d\n", ret);
