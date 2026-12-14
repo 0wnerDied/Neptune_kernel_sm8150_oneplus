@@ -116,9 +116,8 @@ static void qcom_smmu_tlb_timeout(struct arm_smmu_device *smmu, int page, u32 st
 		return;
 
 	dev_err(smmu->dev, "TLB sync timed out on page %#x, status %#x\n", page, status);
-	/* A boot stall can reset the SoC without ever reaching panic(). */
-	DO_ONCE_LITE_IF(system_state < SYSTEM_RUNNING &&
-			of_device_is_compatible(smmu->dev->of_node, "qcom,sm8150-smmu-500"),
+	/* Storage can stall after init starts, before a panic can be saved. */
+	DO_ONCE_LITE_IF(of_device_is_compatible(smmu->dev->of_node, "qcom,sm8150-smmu-500"),
 			dump_stack);
 	if (!cfg || (!IS_ENABLED(CONFIG_ARM_SMMU_QCOM_DEBUG) &&
 		     !of_device_is_compatible(smmu->dev->of_node, "qcom,sm8150-smmu-500")))
