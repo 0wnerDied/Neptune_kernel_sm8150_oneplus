@@ -74,6 +74,17 @@ properties:
   iommus:
     maxItems: 1
 
+  cdsp-queue:
+    type: object
+    description: Dedicated HFI queues shared by Venus and the compute DSP.
+    additionalProperties: false
+    properties:
+      memory-region:
+        description: Reusable low memory pool for the contiguous DSP queue table.
+        maxItems: 1
+    required:
+      - memory-region
+
   operating-points-v2: true
 
   opp-table:
