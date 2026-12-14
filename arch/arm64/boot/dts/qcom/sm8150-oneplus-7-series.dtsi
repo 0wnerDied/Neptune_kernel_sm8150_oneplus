@@ -120,7 +120,7 @@
 		enable-gpios = <&tlmm 101 GPIO_ACTIVE_HIGH>;
 		reset-gpios = <&tlmm 131 GPIO_ACTIVE_LOW>;
 
-		pinctrl-0 = <&fingerprint_irq_state>;
+		pinctrl-0 = <&fingerprint_enable_state &fingerprint_irq_state>;
 		pinctrl-names = "default";
 
 		wakeup-source;
@@ -1773,6 +1773,12 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
+	};
+
+	fingerprint_enable_state: fingerprint-enable-state {
+		pins = "gpio101";
+		function = "gpio";
+		drive-strength = <8>;
 	};
 
 	fingerprint_irq_state: fingerprint-irq-state {
