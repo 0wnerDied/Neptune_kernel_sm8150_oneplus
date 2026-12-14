@@ -33,28 +33,50 @@ properties:
       - description: IPE1 reset
 
   clocks:
-    maxItems: 18
+    minItems: 18
+    maxItems: 19
 
   clock-names:
-    items:
-      - const: camnoc-axi
-      - const: cpas-ahb
-      - const: fast-ahb
-      - const: sf-axi
-      - const: a5-ahb
-      - const: a5
-      - const: bps-ahb
-      - const: bps-areg
-      - const: bps-axi
-      - const: bps
-      - const: ipe0-ahb
-      - const: ipe0-areg
-      - const: ipe0-axi
-      - const: ipe0
-      - const: ipe1-ahb
-      - const: ipe1-areg
-      - const: ipe1-axi
-      - const: ipe1
+    oneOf:
+      - items:
+          - const: hf-axi
+          - const: sf-axi
+          - const: cpas-ahb
+          - const: camnoc-axi
+          - const: fast-ahb
+          - const: a5-ahb
+          - const: a5
+          - const: bps-ahb
+          - const: bps-areg
+          - const: bps-axi
+          - const: bps
+          - const: ipe0-ahb
+          - const: ipe0-areg
+          - const: ipe0-axi
+          - const: ipe0
+          - const: ipe1-ahb
+          - const: ipe1-areg
+          - const: ipe1-axi
+          - const: ipe1
+      - items:
+          - const: camnoc-axi
+          - const: cpas-ahb
+          - const: fast-ahb
+          - const: sf-axi
+          - const: a5-ahb
+          - const: a5
+          - const: bps-ahb
+          - const: bps-areg
+          - const: bps-axi
+          - const: bps
+          - const: ipe0-ahb
+          - const: ipe0-areg
+          - const: ipe0-axi
+          - const: ipe0
+          - const: ipe1-ahb
+          - const: ipe1-areg
+          - const: ipe1-axi
+          - const: ipe1
 
   assigned-clocks:
     minItems: 5
