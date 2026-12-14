@@ -10,6 +10,7 @@
 #include <linux/compat.h>
 #include <linux/ctype.h>
 #include <linux/dma-buf.h>
+#include <linux/dma-buf/ion-cdsp.h>
 #include <linux/dma-buf/qcom_secure_buffer.h>
 #include <linux/dma-heap.h>
 #include <linux/dma-mapping.h>
@@ -1390,6 +1391,43 @@ static void qseecom_release_modfd_call(struct qseecom_modfd_call *call)
 	kfree(call);
 }
 
+/* The gfp9508 TA uses two 32-bit fixups in a shared 64-byte command. */
+static int qseecom_prepare_goodix_cdsp(struct qseecom_modfd_call *call,
+				       const struct qseecom_send_modfd_cmd *req)
+{
+	const struct qseecom_ion_fd_info *fd = req->ifd_data;
+	struct qseecom_modfd_buffer *modfd = &call->buffers[1];
+	struct dma_buf *dmabuf;
+	phys_addr_t addr;
+	size_t len;
+	int ret;
+
+	if (!qseecom_whitelist || req->cmd_req_len != 64 || req->resp_len != 64 ||
+	    req->cmd_req_buf != req->resp_buf || call->buffers[0].offset ||
+	    call->buffers[0].size != sizeof(u32) || fd[1].cmd_buf_offset != 32 ||
+	    fd[2].fd > 0 || fd[3].fd > 0)
+		return -EINVAL;
+
+	dmabuf = dma_buf_get(fd[1].fd);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
+	modfd->buffer.dmabuf = dmabuf;
+	ret = ion_cdsp_get_phys(dmabuf, &addr, &len);
+	if (ret)
+		return ret;
+	if (len != SZ_4M || addr > U32_MAX - (len - 1) ||
+	    get_unaligned_le32(call->data + 36) || get_unaligned_le64(call->data + 40) != len)
+		return -EINVAL;
+
+	/* The CDSP owns the range. Only the private command gets its address. */
+	modfd->offset = fd[1].cmd_buf_offset;
+	modfd->size = sizeof(u32);
+	call->sg_info[1].index_flags = modfd->offset | QSEECOM_SG_CONTIGUOUS;
+	call->sg_info[1].size_count = len;
+	put_unaligned_le32(addr, call->data + modfd->offset);
+	return 0;
+}
+
 static int qseecom_send_modfd_cmd_req(struct qseecom_session *session,
 				      const struct qseecom_send_modfd_cmd *req,
 				      bool is_64bit)
@@ -1435,10 +1473,13 @@ static int qseecom_send_modfd_cmd_req(struct qseecom_session *session,
 	iosys_map_memcpy_from(call->data + req->cmd_req_len, &buffer->vmap,
 			      rsp_offset, req->resp_len);
 	for (i = 0; i < QSEECOM_MAX_ION_FD; i++) {
-		ret = qseecom_prepare_modfd_entry(&req->ifd_data[i], req->cmd_req_len,
-						  &call->buffers[i],
-						  &call->sg_info[i], call->buffers,
-						  i, is_64bit);
+		if (i == 1 && req->ifd_data[i].fd > 0 && !is_64bit &&
+		    session->app && !strcmp(session->app->name, "gfp9508"))
+			ret = qseecom_prepare_goodix_cdsp(call, req);
+		else
+			ret = qseecom_prepare_modfd_entry(&req->ifd_data[i], req->cmd_req_len,
+							  &call->buffers[i], &call->sg_info[i],
+							  call->buffers, i, is_64bit);
 		if (ret)
 			goto put_buffers;
 	}
@@ -1465,8 +1506,10 @@ static int qseecom_send_modfd_cmd_req(struct qseecom_session *session,
 
 		memset(call->data + modfd->offset, 0, modfd->size);
 	}
-	iosys_map_memcpy_to(&buffer->vmap, rsp_offset,
-			    call->data + req->cmd_req_len, req->resp_len);
+	/* Like msm 4.14, the sanitized command wins for in-place replies. */
+	if (cmd_offset != rsp_offset || req->cmd_req_len < req->resp_len)
+		iosys_map_memcpy_to(&buffer->vmap, rsp_offset,
+				    call->data + req->cmd_req_len, req->resp_len);
 	iosys_map_memcpy_to(&buffer->vmap, cmd_offset, call->data, req->cmd_req_len);
 
 put_buffers:
