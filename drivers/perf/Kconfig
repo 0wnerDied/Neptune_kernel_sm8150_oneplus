@@ -207,6 +207,15 @@ config QCOM_L3_PMU
 	   Adds the L3 cache PMU into the perf events subsystem for
 	   monitoring L3 cache events.
 
+config QCOM_LLCC_PMU
+	bool "Qualcomm SM8150 LLCC miss counters"
+	depends on ARCH_QCOM && ARM64 && OF
+	help
+	  Expose per-CPU last-level cache misses counted by the SM8150
+	  DDR latency aggregator through perf. The CPU memory latency
+	  monitor uses these counters to scale DDR bandwidth.
+	  Hardware exposes a shared enable and reset for all eight CPUs.
+
 config THUNDERX2_PMU
 	tristate "Cavium ThunderX2 SoC PMU UNCORE"
 	depends on ARCH_THUNDER2 || COMPILE_TEST
