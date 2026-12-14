@@ -2676,7 +2676,7 @@ static int qcom_scm_qseecom_legacy_resume(u32 app_id, bool whitelist,
 	}
 
 	desc.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL);
-	if (qseecom_listener_sessions && res->resp_type && res->resp_type <= U32_MAX) {
+	if (qseecom_listener_sessions && res->resp_type <= U32_MAX) {
 		desc.cmd = QSEECOM_TZ_CMD_LISTENER_CONTINUE_SESSION;
 		desc.args[0] = res->resp_type;
 		ret = __qcom_scm_qseecom_call(&desc, res);
@@ -2710,9 +2710,8 @@ static int qcom_scm_qseecom_legacy_transact(const struct qcom_scm_desc *desc,
 			return res->result == QSEECOM_RESULT_SUCCESS ? callback_error : -EIO;
 		}
 		*pending = true;
-		if (res->data > U32_MAX ||
-		    (res->result == QSEECOM_RESULT_INCOMPLETE &&
-		     res->resp_type != QSEECOM_SCM_RES_QSEOS_LISTENER_ID))
+		/* INCOMPLETE leaves resp_type unused. BLOCKED carries a session ID. */
+		if (res->data > U32_MAX)
 			return -EPROTO;
 		if (rounds == QSEECOM_MAX_CONTINUATIONS)
 			return -ELOOP;
