@@ -362,6 +362,8 @@ static int _dpu_encoder_phys_cmd_handle_ppdone_timeout(
 		msm_disp_snapshot_state(drm_enc->dev);
 	}
 
+	if (READ_ONCE(cmd_enc->track_retire) && dpu_encoder_phys_cmd_is_master(phys_enc))
+		atomic_add_unless(&phys_enc->pending_ctlstart_cnt, -1, 0);
 	atomic_add_unless(&phys_enc->pending_kickoff_cnt, -1, 0);
 
 	/* request a ctl reset before the next kickoff */
@@ -835,6 +837,8 @@ static int _dpu_encoder_phys_cmd_wait_for_ctl_start(
 	if (ret)
 		dpu_encoder_phys_cmd_complete_retire(phys_enc, ret);
 	if (ret == -ETIMEDOUT) {
+		if (READ_ONCE(cmd_enc->track_retire))
+			atomic_add_unless(&phys_enc->pending_ctlstart_cnt, -1, 0);
 		DPU_ERROR_CMDENC(cmd_enc, "ctl start interrupt wait failed\n");
 		ret = -EINVAL;
 	}
