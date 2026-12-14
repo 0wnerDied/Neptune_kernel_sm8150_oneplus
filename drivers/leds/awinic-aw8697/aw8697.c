@@ -309,6 +309,7 @@ struct aw8697 {
 	u32 vbat;
 	unsigned long last_vbat_jiffies;
 	u32 f0;
+	u32 ram_hz;
 	u32 f0_cali_data;
 	u32 osc_cali_data;
 	unsigned long osc_microsecond;
@@ -331,7 +332,6 @@ struct aw8697 {
 static const u8 aw8697_bstdbg[3] = { 0x30, 0xeb, 0xd4 };
 static const u8 aw8697_bemf_cfg[4] = { 0x10, 0x08, 0x03, 0xf8 };
 static const u8 aw8697_f0_trace[4] = { 0x05, 0x03, 0x02, 0x0f };
-static const char aw8697_ram_name[] = "aw8697_haptic_170.bin";
 
 /* Effect numbers also form part of the OnePlus RTP sysfs ABI. */
 static const char *const aw8697_rtp_name[] = {
@@ -1068,6 +1068,20 @@ static u8 aw8697_vmax_mv_to_raw(u32 mv)
 		       0, AW8697_VMAX_RAW_DEFAULT);
 }
 
+static const char *aw8697_ram_name(u32 hz)
+{
+	static const char * const names[] = {
+		"aw8697_haptic_166.bin",
+		"aw8697_haptic_168.bin",
+		"aw8697_haptic_170.bin",
+		"aw8697_haptic_172.bin",
+		"aw8697_haptic_174.bin",
+	};
+
+	/* The factory bins split at 167, 169, 171 and 173 Hz. */
+	return names[DIV_ROUND_CLOSEST(clamp(hz, 166U, 174U) - 166U, 2U)];
+}
+
 static int aw8697_ram_load(struct aw8697 *aw, const struct firmware *fw)
 {
 	unsigned int base, first_wave, wave_count, start, end;
@@ -1108,6 +1122,13 @@ static int aw8697_ram_load(struct aw8697 *aw, const struct firmware *fw)
 			return -EINVAL;
 	}
 
+	/* Block playback once a validated image starts replacing RAM. */
+	scoped_guard(spinlock_irqsave, &aw->cmd_lock) {
+		WRITE_ONCE(aw->ram_init, false);
+		aw8697_cancel_locked(aw);
+		aw->pending_cmd = AW8697_CMD_NONE;
+		aw->pending_rtp = 0;
+	}
 	aw8697_stop_hw(aw);
 	ret = aw8697_container_update(aw, fw->data + AW8697_RAM_HEADER_SIZE,
 				      fw->size - AW8697_RAM_HEADER_SIZE, base);
@@ -1125,9 +1146,10 @@ static void aw8697_ram_work(struct work_struct *work)
 	struct aw8697 *aw = container_of(to_delayed_work(work),
 					 struct aw8697, ram_work);
 	const struct firmware *fw __free(firmware) = NULL;
+	const char *name = aw8697_ram_name(READ_ONCE(aw->ram_hz));
 	int ret;
 
-	ret = firmware_request_nowarn(&fw, aw8697_ram_name, aw->dev);
+	ret = firmware_request_nowarn(&fw, name, aw->dev);
 
 	guard(mutex)(&aw->lock);
 	if (READ_ONCE(aw->stopping) || READ_ONCE(aw->suspended) ||
@@ -1145,7 +1167,7 @@ static void aw8697_ram_work(struct work_struct *work)
 		return;
 	}
 
-	dev_err(aw->dev, "failed to load %s: %d\n", aw8697_ram_name, ret);
+	dev_err(aw->dev, "failed to load %s: %d\n", name, ret);
 }
 
 static void aw8697_play_work(struct work_struct *work)
@@ -2061,24 +2083,100 @@ static ssize_t haptic_feedback_disable_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(haptic_feedback_disable);
 
-static ssize_t cali_show(struct device *dev, struct device_attribute *attr,
-			 char *buf)
+static int aw8697_measure_f0(struct aw8697 *aw, u32 *f0)
 {
-	struct aw8697 *aw = aw8697_from_led(dev);
-	u32 f0;
+	int ret = -EBUSY;
 
 	if (!READ_ONCE(aw->suspended) && !READ_ONCE(aw->stopping))
 		aw8697_preempt_async(aw);
 
-	scoped_guard(mutex, &aw->lock) {
-		if (!READ_ONCE(aw->suspended) && !READ_ONCE(aw->stopping)) {
-			aw8697_stop_hw(aw);
-			aw8697_upload_lra(aw, AW8697_LRA_F0);
-			aw8697_get_f0(aw);
-			aw8697_play_stop(aw);
-		}
-		f0 = aw->f0;
+	guard(mutex)(&aw->lock);
+	if (!READ_ONCE(aw->suspended) && !READ_ONCE(aw->stopping)) {
+		aw8697_stop_hw(aw);
+		ret = aw8697_upload_lra(aw, AW8697_LRA_F0);
+		if (!ret)
+			ret = aw8697_get_f0(aw);
+		aw8697_play_stop(aw);
 	}
+	*f0 = aw->f0;
+	return ret;
+}
+
+static ssize_t rf_hz_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	struct aw8697 *aw = aw8697_from_led(dev);
+	u32 f0;
+	int ret;
+
+	ret = aw8697_measure_f0(aw, &f0);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(aw->ram_hz, f0 / 10);
+	return sysfs_emit(buf, "%u\n", f0 / 10);
+}
+
+static ssize_t rf_hz_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	struct aw8697 *aw = aw8697_from_led(dev);
+	u32 hz;
+	int ret;
+
+	ret = kstrtou32(buf, 0, &hz);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(aw->ram_hz, hz);
+	return count;
+}
+static DEVICE_ATTR_RW(rf_hz);
+
+static ssize_t ram_update_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	return sysfs_emit(buf, "sram update mode\n");
+}
+
+static ssize_t ram_update_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	const struct firmware *fw __free(firmware) = NULL;
+	struct aw8697 *aw = aw8697_from_led(dev);
+	const char *name;
+	u32 val;
+	int ret;
+
+	ret = kstrtou32(buf, 0, &val);
+	if (ret)
+		return ret;
+	if (!val)
+		return count;
+
+	name = aw8697_ram_name(READ_ONCE(aw->ram_hz));
+	ret = firmware_request_nowarn(&fw, name, aw->dev);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&aw->lock);
+	if (READ_ONCE(aw->suspended) || READ_ONCE(aw->stopping))
+		return -EBUSY;
+
+	ret = aw8697_ram_load(aw, fw);
+	if (ret)
+		return ret;
+
+	return count;
+}
+static DEVICE_ATTR_RW(ram_update);
+
+static ssize_t cali_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	u32 f0;
+
+	aw8697_measure_f0(aw8697_from_led(dev), &f0);
 	return sysfs_emit(buf, "aw8697 cali f0 = %u\n", f0);
 }
 
@@ -2673,7 +2771,9 @@ static struct attribute *aw8697_attrs[] = {
 	&dev_attr_level.attr,
 	&dev_attr_loop.attr,
 	&dev_attr_osc_cali.attr,
+	&dev_attr_ram_update.attr,
 	&dev_attr_register.attr,
+	&dev_attr_rf_hz.attr,
 	&dev_attr_rtp.attr,
 	&dev_attr_seq.attr,
 	&dev_attr_state.attr,
@@ -2794,6 +2894,7 @@ static int aw8697_probe(struct i2c_client *i2c)
 
 	aw->dev = dev;
 	aw->i2c = i2c;
+	aw->ram_hz = AW8697_F0_PRE / 10;
 	aw->duration = 100;
 	aw->seq[0] = 1;
 	aw->index = AW8697_LONG_WAVE;
@@ -2996,4 +3097,8 @@ module_i2c_driver(aw8697_driver);
 
 MODULE_DESCRIPTION("Awinic AW8697 haptics for the OnePlus 7 Pro");
 MODULE_LICENSE("GPL");
+MODULE_FIRMWARE("aw8697_haptic_166.bin");
+MODULE_FIRMWARE("aw8697_haptic_168.bin");
 MODULE_FIRMWARE("aw8697_haptic_170.bin");
+MODULE_FIRMWARE("aw8697_haptic_172.bin");
+MODULE_FIRMWARE("aw8697_haptic_174.bin");
