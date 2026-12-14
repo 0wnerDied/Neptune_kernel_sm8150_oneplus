@@ -8,8 +8,10 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/oneplus/guacamole.h>
+#include <linux/pstore_ram.h>
 #include <linux/remoteproc.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/workqueue.h>
 
 #include "qcom_subsys_modem.h"
@@ -68,9 +70,39 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(state);
 
+static ssize_t crash_count_show(struct device *dev, struct device_attribute *attr,
+				char *buf)
+{
+	struct qcom_subsys_modem *modem = container_of(dev, struct qcom_subsys_modem, dev);
+
+	guard(mutex)(&modem->rproc->lock);
+	return sysfs_emit(buf, "%u\n", modem->rproc->crash_cnt);
+}
+static DEVICE_ATTR_RO(crash_count);
+
+static ssize_t firmware_name_show(struct device *dev, struct device_attribute *attr,
+				  char *buf)
+{
+	struct qcom_subsys_modem *modem = container_of(dev, struct qcom_subsys_modem, dev);
+	const char *name;
+	int len;
+
+	guard(mutex)(&modem->rproc->lock);
+	name = kbasename(modem->rproc->firmware);
+	len = strlen(name);
+	/* PIL takes a base name and appends the segment extension itself. */
+	if (strends(name, ".mdt") || strends(name, ".mbn"))
+		len -= 4;
+
+	return sysfs_emit(buf, "%.*s\n", len, name);
+}
+static DEVICE_ATTR_RO(firmware_name);
+
 static struct attribute *qcom_subsys_modem_attrs[] = {
 	&dev_attr_name.attr,
 	&dev_attr_state.attr,
+	&dev_attr_crash_count.attr,
+	&dev_attr_firmware_name.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(qcom_subsys_modem);
@@ -81,8 +113,11 @@ static void qcom_subsys_modem_boot(struct work_struct *work)
 		container_of(work, struct qcom_subsys_modem, boot_work);
 
 	modem->boot_result = rproc_boot(modem->rproc);
-	dev_notice_ratelimited(&modem->dev, "%s boot returned %d\n",
-			       modem->rproc->name, modem->boot_result);
+	ramoops_boot_progress("subsys %s boot returned %d\n",
+			      modem->rproc->name, modem->boot_result);
+	if (modem->boot_result)
+		dev_err_ratelimited(&modem->dev, "%s boot failed: %d\n",
+				    modem->rproc->name, modem->boot_result);
 }
 
 static void qcom_subsys_modem_stop(struct work_struct *work)
