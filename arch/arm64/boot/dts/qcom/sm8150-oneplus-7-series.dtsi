@@ -301,6 +301,14 @@
 					  <&cam_icp 0 0xdff00000 0 0x20100000>;
 		};
 
+		modem-diag {
+			compatible = "qcom,sm8150-memshare";
+			size = <0 0x500000>;
+			alignment = <0 0x100000>;
+			alloc-ranges = <0 0x80000000 0 0x80000000>;
+			no-map;
+		};
+
 		qseecom-ta {
 			compatible = "shared-dma-pool";
 			reusable;
