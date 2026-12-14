@@ -4716,6 +4716,11 @@ static void smb5_unregister_battery_notifier(void *data)
 	power_supply_unreg_notifier(data);
 }
 
+static void smb5_unregister_fg_device(void *data)
+{
+	platform_device_unregister(data);
+}
+
 static int smb5_register_battery_supply(struct smb_chip *chip)
 {
 	struct power_supply_config config = { .drv_data = chip };
@@ -4752,9 +4757,20 @@ static int smb5_register_battery_supply(struct smb_chip *chip)
 			.drv_data = chip,
 			.attr_grp = smb5_guacamole_bms_groups,
 		};
+		struct platform_device *fg;
 
-		chip->bms_psy = devm_power_supply_register(chip->dev,
-							   &smb5_bms_desc,
+		/* OxygenOS associates the BMS with the PM8150B fuel gauge. */
+		fg = platform_device_register_data(chip->dev->parent,
+				"c440000.qcom,spmi:qcom,pm8150b@2:qpnp,fg",
+				PLATFORM_DEVID_NONE, NULL, 0);
+		if (IS_ERR(fg))
+			return PTR_ERR(fg);
+
+		ret = devm_add_action_or_reset(chip->dev, smb5_unregister_fg_device, fg);
+		if (ret)
+			return ret;
+
+		chip->bms_psy = devm_power_supply_register(&fg->dev, &smb5_bms_desc,
 							   &bms_config);
 		if (IS_ERR(chip->bms_psy))
 			return PTR_ERR(chip->bms_psy);
