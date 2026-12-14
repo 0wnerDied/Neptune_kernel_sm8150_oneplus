@@ -2282,6 +2282,13 @@ done:
 	return result;
 }
 
+static unsigned int kgsl_command_stride(unsigned int size, unsigned int count,
+					unsigned int stride)
+{
+	/* Older Adreno userspace reports the size of the entire list. */
+	return count > 1 && size == (u64)count * stride ? stride : size;
+}
+
 long kgsl_ioctl_gpu_command(struct kgsl_device_private *dev_priv,
 		unsigned int cmd, void *data)
 {
@@ -2314,8 +2321,10 @@ long kgsl_ioctl_gpu_command(struct kgsl_device_private *dev_priv,
 		drawobj[i++] = DRAWOBJ(syncobj);
 
 		result = kgsl_drawobj_sync_add_synclist(device, syncobj,
-				u64_to_user_ptr(param->synclist),
-				param->syncsize, param->numsyncs);
+			u64_to_user_ptr(param->synclist),
+			kgsl_command_stride(param->syncsize, param->numsyncs,
+					    sizeof(struct kgsl_command_syncpoint)),
+			param->numsyncs);
 		if (result)
 			goto done;
 
@@ -2337,13 +2346,17 @@ long kgsl_ioctl_gpu_command(struct kgsl_device_private *dev_priv,
 
 		result = kgsl_drawobj_cmd_add_cmdlist(device, cmdobj,
 			u64_to_user_ptr(param->cmdlist),
-			param->cmdsize, param->numcmds);
+			kgsl_command_stride(param->cmdsize, param->numcmds,
+					    sizeof(struct kgsl_command_object)),
+			param->numcmds);
 		if (result)
 			goto done;
 
 		result = kgsl_drawobj_cmd_add_memlist(device, cmdobj,
 			u64_to_user_ptr(param->objlist),
-			param->objsize, param->numobjs);
+			kgsl_command_stride(param->objsize, param->numobjs,
+					    sizeof(struct kgsl_command_object)),
+			param->numobjs);
 		if (result)
 			goto done;
 
@@ -2420,8 +2433,10 @@ long kgsl_ioctl_gpu_aux_command(struct kgsl_device_private *dev_priv,
 		drawobjs[index++] = DRAWOBJ(syncobj);
 
 		ret = kgsl_drawobj_sync_add_synclist(device, syncobj,
-				u64_to_user_ptr(param->synclist),
-				param->syncsize, param->numsyncs);
+			u64_to_user_ptr(param->synclist),
+			kgsl_command_stride(param->syncsize, param->numsyncs,
+					    sizeof(struct kgsl_command_syncpoint)),
+			param->numsyncs);
 		if (ret)
 			goto err;
 	}
