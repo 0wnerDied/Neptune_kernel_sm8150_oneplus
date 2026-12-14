@@ -32,3 +32,11 @@
 		};
 	};
 };
+
+/ {
+	qcom,spcom {
+		compatible = "qcom,spcom";
+		qcom,spss = <&remoteproc_spss>;
+		qcom,spcom-ch-names = "sp_kernel", "sp_ssr";
+	};
+};

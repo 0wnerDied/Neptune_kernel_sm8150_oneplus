@@ -184,6 +184,15 @@ config QCOM_RPMH
 	  of hardware components aggregate requests for these resources and
 	  help apply the aggregated state on the resource.
 
+config MSM_SPCOM
+	bool "Qualcomm secure processor communication"
+	depends on MSM_SPSS_UTILS && DMA_SHARED_BUFFER
+	help
+	  Expose the OxygenOS spcom control and channel devices for the
+	  SM8150 secure processor over RPMsg. The channel devices provide
+	  request and response transfer, connection events and DMA buffer
+	  references to the secure processor daemon.
+
 config QCOM_SMCINVOKE
 	bool "Qualcomm SMCInvoke driver"
 	depends on QCOM_SCM && QCOM_QSEECOM_LEGACY && DMABUF_HEAPS_QCOM_ION
