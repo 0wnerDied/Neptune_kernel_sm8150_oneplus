@@ -1265,6 +1265,17 @@
 };
 
 &spmi_bus {
+	pmic@0 {
+		nvram@b100 {
+			compatible = "qcom,spmi-sdam";
+			reg = <0xb100>;
+			read-only;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0 0xb100 0x100>;
+		};
+	};
+
 	pmic@2 {
 		pon@800 {
 			status = "okay";
