@@ -1502,8 +1502,9 @@ static int aw8697_osc_calibrate(struct aw8697 *aw, bool trim)
 	}
 
 	aw8697_stop_hw(aw);
-	if (trim)
-		aw8697_upload_lra(aw, AW8697_LRA_ZERO);
+	ret = aw8697_upload_lra(aw, trim ? AW8697_LRA_ZERO : AW8697_LRA_OSC);
+	if (ret)
+		goto out_unlock;
 	aw8697_set_gain(aw, aw8697_scale_gain(level, gain));
 	aw8697_play_mode(aw, AW8697_MODE_RTP);
 	aw8697_irq_clear(aw);
@@ -1685,7 +1686,9 @@ static void aw8697_rtp_work(struct work_struct *work)
 	}
 
 	aw8697_irq_clear(aw);
-	aw8697_upload_lra(aw, AW8697_LRA_OSC);
+	ret = aw8697_upload_lra(aw, AW8697_LRA_OSC);
+	if (ret)
+		goto stop_err;
 	aw8697_set_gain(aw, aw8697_scale_gain(level, gain));
 	aw8697_play_mode(aw, AW8697_MODE_RTP);
 	if (aw8697_rtp_aborted(aw, generation)) {
@@ -2130,6 +2133,35 @@ static ssize_t f0_cali_data_store(struct device *dev,
 	return count;
 }
 static DEVICE_ATTR_RW(f0_cali_data);
+
+static ssize_t haptic_osc_data_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct aw8697 *aw = aw8697_from_led(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(aw->osc_cali_data));
+}
+
+static ssize_t haptic_osc_data_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct aw8697 *aw = aw8697_from_led(dev);
+	u8 trim;
+	int ret;
+
+	ret = kstrtou8(buf, 0, &trim);
+	if (ret)
+		return ret;
+	if (trim > 0x3f)
+		return -ERANGE;
+
+	/* RAM playback shares the trim register, so apply this at RTP start. */
+	guard(mutex)(&aw->lock);
+	WRITE_ONCE(aw->osc_cali_data, trim);
+	return count;
+}
+static DEVICE_ATTR_RW(haptic_osc_data);
 
 static ssize_t osc_cali_show(struct device *dev, struct device_attribute *attr,
 			     char *buf)
@@ -2634,6 +2666,7 @@ static struct attribute *aw8697_attrs[] = {
 	&dev_attr_gun_type.attr,
 	&dev_attr_haptic_audio.attr,
 	&dev_attr_haptic_feedback_disable.attr,
+	&dev_attr_haptic_osc_data.attr,
 	&dev_attr_ignore_store.attr,
 	&dev_attr_ignore_sync.attr,
 	&dev_attr_index.attr,
