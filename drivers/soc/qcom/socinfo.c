@@ -26,13 +26,15 @@
 #define qcom_board_id(id) QCOM_ID_ ## id, __stringify(id)
 #define qcom_board_id_named(id, name) QCOM_ID_ ## id, (name)
 
-#ifdef CONFIG_DEBUG_FS
 #define SMEM_IMAGE_VERSION_BLOCKS_COUNT        32
 #define SMEM_IMAGE_VERSION_SIZE                4096
 #define SMEM_IMAGE_VERSION_NAME_SIZE           75
 #define SMEM_IMAGE_VERSION_VARIANT_SIZE        20
 #define SMEM_IMAGE_VERSION_OEM_SIZE            32
 
+#define SMEM_IMAGE_VERSION_TABLE               469
+
+#ifdef CONFIG_DEBUG_FS
 /*
  * SMEM Image table indices
  */
@@ -77,7 +79,6 @@
 #define SMEM_IMAGE_TABLE_BTPD_INDEX	38
 #define SMEM_IMAGE_TABLE_QECP_INDEX	39
 
-#define SMEM_IMAGE_VERSION_TABLE       469
 #define SMEM_IMAGE_VERSION_TABLE_2	667
 
 /*
@@ -230,13 +231,22 @@ struct socinfo_params {
 	u32 raw_package_type;
 };
 
+#endif /* CONFIG_DEBUG_FS */
+
 struct smem_image_version {
 	char name[SMEM_IMAGE_VERSION_NAME_SIZE];
 	char variant[SMEM_IMAGE_VERSION_VARIANT_SIZE];
-	char pad;
-	char oem[SMEM_IMAGE_VERSION_OEM_SIZE];
+	union {
+		struct {
+			char pad;
+			char oem[SMEM_IMAGE_VERSION_OEM_SIZE];
+		};
+		char legacy_oem[SMEM_IMAGE_VERSION_OEM_SIZE + 1];
+	};
 };
-#endif /* CONFIG_DEBUG_FS */
+
+static_assert(sizeof(struct smem_image_version) * SMEM_IMAGE_VERSION_BLOCKS_COUNT ==
+	      SMEM_IMAGE_VERSION_SIZE);
 
 struct qcom_socinfo {
 	struct soc_device *soc_dev;
@@ -963,7 +973,48 @@ static ssize_t nproduct_id_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(nproduct_id);
 
+static ssize_t pmic_model_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	const struct socinfo *info = oneplus_socinfo();
+
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+
+	return sysfs_emit(buf, "%u\n", le32_to_cpu(info->pmic_model));
+}
+static DEVICE_ATTR_RO(pmic_model);
+
+static ssize_t images_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	const struct smem_image_version *images;
+	size_t size;
+	int i, pos = 0;
+
+	images = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_IMAGE_VERSION_TABLE, &size);
+	if (IS_ERR(images) || size < SMEM_IMAGE_VERSION_SIZE)
+		return sysfs_emit(buf, "Unavailable\n");
+
+	for (i = 0; i < SMEM_IMAGE_VERSION_BLOCKS_COUNT && pos < PAGE_SIZE - 1; i++) {
+		const struct smem_image_version *image = &images[i];
+
+		if (!image->name[0])
+			continue;
+
+		/* The legacy images file includes byte 95 in the OEM field. */
+		pos += sysfs_emit_at(buf, pos,
+				     "%d:\n\tCRM:\t\t%.*s\n\tVariant:\t%.*s\n\tVersion:\t%.*s\n",
+				     i, (int)sizeof(image->name), image->name,
+				     (int)sizeof(image->variant), image->variant,
+				     (int)sizeof(image->legacy_oem), image->legacy_oem);
+	}
+
+	return pos;
+}
+static DEVICE_ATTR_RO(images);
+
 static struct attribute *oneplus_socinfo_attrs[] = {
+	&dev_attr_pmic_model.attr,
+	&dev_attr_images.attr,
 	&dev_attr_hw_platform.attr.attr,
 	&dev_attr_platform_version.attr,
 	&dev_attr_platform_subtype.attr,
