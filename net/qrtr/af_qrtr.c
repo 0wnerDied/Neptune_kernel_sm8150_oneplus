@@ -549,8 +549,24 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 	}
 
 	if (cb->type == QRTR_TYPE_HELLO) {
+		const struct qrtr_ctrl_pkt *pkt = (void *)skb->data;
+
 		/* Pairs with smp_load_acquire() in qrtr_hello_work() */
 		smp_store_release(&node->hello_rcvd, true);
+
+		/*
+		 * The name service cannot announce anything on this link
+		 * until our HELLO succeeds. Let the existing replay deliver
+		 * a direct peer's greeting once the transport is ready.
+		 * Keep bridged packets and RX confirmations on the normal path.
+		 */
+		if (!READ_ONCE(node->hello_sent) && !cb->confirm_rx &&
+		    cb->src_node == READ_ONCE(node->nid) && cb->src_port == QRTR_PORT_CTRL &&
+		    size >= sizeof(pkt->cmd) && pkt->cmd == cpu_to_le32(QRTR_TYPE_HELLO)) {
+			mod_delayed_work(system_percpu_wq, &node->say_hello, 0);
+			consume_skb(skb);
+			return 0;
+		}
 	}
 
 	if (cb->type == QRTR_TYPE_RESUME_TX) {
