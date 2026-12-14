@@ -235,11 +235,9 @@ void of_iommu_get_resv_regions(struct device *dev, struct list_head *list)
 		end = maps + size / sizeof(__be32);
 
 		while (maps < end) {
-			struct device_node *np;
-			u32 phandle;
-
-			phandle = be32_to_cpup(maps++);
-			np = of_find_node_by_phandle(phandle);
+			u32 phandle = be32_to_cpup(maps++);
+			struct device_node *np __free(device_node) =
+				of_find_node_by_phandle(phandle);
 
 			if (np == dev->of_node) {
 				int prot = IOMMU_READ | IOMMU_WRITE;
@@ -252,6 +250,11 @@ void of_iommu_get_resv_regions(struct device *dev, struct list_head *list)
 					prot |= IOMMU_CACHE;
 
 				maps = of_translate_dma_region(np, maps, &iova, &length);
+				if (!maps) {
+					dev_err(dev, "cannot translate IOVA in %pOF\n",
+						it.node);
+					break;
+				}
 				if (length == 0) {
 					dev_warn(dev, "Cannot reserve IOVA region of 0 size\n");
 					continue;
