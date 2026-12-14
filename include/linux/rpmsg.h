@@ -106,6 +106,7 @@ struct rpmsg_endpoint {
  * @remove: invoked when the rpmsg channel is removed
  * @callback: invoked when an inbound message is received on the channel
  * @flowcontrol: invoked when remote side flow control request is received
+ * @of_parent: optional transport node to limit service name matching
  */
 struct rpmsg_driver {
 	struct device_driver drv;
@@ -114,6 +115,7 @@ struct rpmsg_driver {
 	void (*remove)(struct rpmsg_device *dev);
 	int (*callback)(struct rpmsg_device *, void *, int, void *, u32);
 	int (*flowcontrol)(struct rpmsg_device *, void *, bool);
+	const struct device_node *of_parent;
 };
 
 static inline u16 rpmsg16_to_cpu(struct rpmsg_device *rpdev, __rpmsg16 val)

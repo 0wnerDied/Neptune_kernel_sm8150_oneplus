@@ -398,6 +398,9 @@ static int rpmsg_dev_match(struct device *dev, const struct device_driver *drv)
 	unsigned int i;
 	int ret;
 
+	if (rpdrv->of_parent && (!dev->parent || dev->parent->of_node != rpdrv->of_parent))
+		return 0;
+
 	ret = device_match_driver_override(dev, drv);
 	if (ret >= 0)
 		return ret;
