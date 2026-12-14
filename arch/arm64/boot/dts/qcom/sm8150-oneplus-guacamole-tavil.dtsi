@@ -15,19 +15,20 @@
 				"Headphone Jack", "HPHL",
 				"Headphone Jack", "HPHR",
 				"AMIC1", "MIC BIAS1",
+				"AMIC1", "Int Mic",
 				"AMIC2", "MIC BIAS2",
-				"MIC BIAS2", "Headset Mic",
+				"AMIC2", "Headset Mic",
 				"AMIC3", "MIC BIAS4",
+				"AMIC3", "Int Mic",
 				"AMIC4", "MIC BIAS1",
+				"AMIC4", "Int Mic",
 				"AMIC5", "MIC BIAS1",
 				"DMIC0 Pin", "MIC BIAS1",
 				"DMIC1 Pin", "MIC BIAS1",
 				"DMIC2 Pin", "MIC BIAS3",
 				"DMIC3 Pin", "MIC BIAS3",
 				"DMIC4 Pin", "MIC BIAS4",
-				"DMIC5 Pin", "MIC BIAS4",
-				"MIC BIAS1", "Int Mic",
-				"MIC BIAS4", "Int Mic";
+				"DMIC5 Pin", "MIC BIAS4";
 		status = "disabled";
 
 		multimedia1-dai-link {
