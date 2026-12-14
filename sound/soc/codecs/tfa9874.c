@@ -83,8 +83,8 @@ struct tfa9874_pm3_profile {
 };
 
 enum tfa9874_profile {
-	TFA9874_PROFILE_SPEAKER,
 	TFA9874_PROFILE_RECEIVER,
+	TFA9874_PROFILE_SPEAKER,
 };
 
 enum tfa9874_selection {
@@ -771,8 +771,8 @@ static int tfa9874_control_mute(struct snd_soc_component *component)
 }
 
 static const char * const tfa9874_profiles[] = {
-	[TFA9874_PROFILE_SPEAKER] = "speaker",
 	[TFA9874_PROFILE_RECEIVER] = "receive",
+	[TFA9874_PROFILE_SPEAKER] = "speaker",
 };
 
 static SOC_ENUM_SINGLE_EXT_DECL(tfa9874_profile_enum, tfa9874_profiles);
