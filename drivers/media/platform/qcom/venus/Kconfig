@@ -15,3 +15,13 @@ config VIDEO_QCOM_VENUS
 	  hardware. It accelerates encoding and decoding operations
 	  on various Qualcomm SoCs.
 	  To compile this driver as a module choose m here.
+
+config MSM_FASTCVPD
+	bool "Qualcomm SM8150 FastCVPD video queues"
+	depends on VIDEO_QCOM_VENUS && DMA_CMA && ARM64
+	depends on RPMSG_QCOM_GLINK_SMEM=y
+	help
+	  Share a dedicated Venus HFI queue table with the compute DSP on
+	  SM8150 and coordinate firmware power transitions over GLINK.
+	  The DSP receives a contiguous physical address while Venus uses
+	  the video context bank mapping of the same memory.

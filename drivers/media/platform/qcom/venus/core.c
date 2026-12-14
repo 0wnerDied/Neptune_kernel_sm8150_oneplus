@@ -731,6 +731,8 @@ static void venus_core_shutdown(struct platform_device *pdev)
 		return;
 
 	pm_runtime_get_sync(core->dev);
+	if (IS_IRIS1(core))
+		core->ops->core_deinit(core);
 	venus_shutdown(core);
 	venus_firmware_deinit(core);
 	pm_runtime_put_sync(core->dev);
