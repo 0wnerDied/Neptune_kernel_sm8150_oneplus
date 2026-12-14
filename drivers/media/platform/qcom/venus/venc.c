@@ -186,7 +186,7 @@ static int venc_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 
 	f->pixelformat = fmt->pixfmt;
 	if (inst->core->msm_vidc)
-		f->pixelformat = venus_msm_pixel_format(f->pixelformat, false);
+		venus_msm_enum_format(f);
 
 	return 0;
 }

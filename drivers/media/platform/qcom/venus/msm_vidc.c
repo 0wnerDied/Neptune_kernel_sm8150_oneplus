@@ -308,6 +308,24 @@ u32 venus_msm_pixel_format(u32 pixfmt, bool to_native)
 }
 EXPORT_SYMBOL_GPL(venus_msm_pixel_format);
 
+void venus_msm_enum_format(struct v4l2_fmtdesc *f)
+{
+	/* The generic V4L2 format table only knows the native fourccs. */
+	f->pixelformat = venus_msm_pixel_format(f->pixelformat, false);
+	switch (f->pixelformat) {
+	case VIDC_MSM_PIX_FMT_NV12_UBWC:
+		strscpy(f->description, "UBWC Y/CbCr 4:2:0");
+		break;
+	case VIDC_MSM_PIX_FMT_TP10_UBWC:
+		strscpy(f->description, "UBWC Y/CbCr 4:2:0 10bit");
+		break;
+	case VIDC_MSM_PIX_FMT_P010:
+		strscpy(f->description, "Y/CbCr 4:2:0 10bit");
+		break;
+	}
+}
+EXPORT_SYMBOL_GPL(venus_msm_enum_format);
+
 void venus_msm_raw_layout(struct v4l2_pix_format_mplane *pixmp)
 {
 	struct v4l2_plane_pix_format *plane = &pixmp->plane_fmt[0];
