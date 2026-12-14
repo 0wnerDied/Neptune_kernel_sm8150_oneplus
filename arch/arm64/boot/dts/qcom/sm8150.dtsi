@@ -4257,10 +4257,11 @@
 					<&rpmhpd SM8150_MMCX>;
 			power-domain-names = "top", "bps", "ipe0", "ipe1", "mmcx";
 
-			clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK>,
-				 <&camcc CAM_CC_CPAS_AHB_CLK>,
-				 <&camcc CAM_CC_FAST_AHB_CLK_SRC>,
+			clocks = <&gcc GCC_CAMERA_HF_AXI_CLK>,
 				 <&gcc GCC_CAMERA_SF_AXI_CLK>,
+				 <&camcc CAM_CC_CPAS_AHB_CLK>,
+				 <&camcc CAM_CC_CAMNOC_AXI_CLK>,
+				 <&camcc CAM_CC_FAST_AHB_CLK_SRC>,
 				 <&camcc CAM_CC_ICP_AHB_CLK>,
 				 <&camcc CAM_CC_ICP_CLK>,
 				 <&camcc CAM_CC_BPS_AHB_CLK>,
@@ -4275,8 +4276,8 @@
 				 <&camcc CAM_CC_IPE_1_AREG_CLK>,
 				 <&camcc CAM_CC_IPE_1_AXI_CLK>,
 				 <&camcc CAM_CC_IPE_1_CLK>;
-			clock-names = "camnoc-axi", "cpas-ahb", "fast-ahb", "sf-axi",
-				      "a5-ahb", "a5",
+			clock-names = "hf-axi", "sf-axi", "cpas-ahb", "camnoc-axi",
+				      "fast-ahb", "a5-ahb", "a5",
 				      "bps-ahb", "bps-areg", "bps-axi", "bps",
 				      "ipe0-ahb", "ipe0-areg", "ipe0-axi", "ipe0",
 				      "ipe1-ahb", "ipe1-areg", "ipe1-axi", "ipe1";
