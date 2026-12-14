@@ -2487,6 +2487,25 @@ static ssize_t power_status_store(struct device *dev, struct device_attribute *a
 	return count;
 }
 
+/* LCDINFO_PRE sets a 16-byte return size in LP before the HS read. */
+static ssize_t samsung_oneplus_dsc_read_info(struct mipi_dsi_device *dsi, u8 cmd,
+					     void *data, size_t len)
+{
+	unsigned long mode_flags = dsi->mode_flags;
+	ssize_t ret;
+
+	ret = mipi_dsi_set_maximum_return_packet_size(dsi, 16);
+	if (ret)
+		return ret;
+
+	usleep_range(5000, 6000);
+	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	ret = mipi_dsi_dcs_read(dsi, cmd, data, len);
+	dsi->mode_flags = mode_flags;
+
+	return ret;
+}
+
 static void samsung_oneplus_read_serial_locked(struct samsung_oneplus_dsc *ctx)
 {
 	static const u8 unlock[] = { 0xf0, 0x5a, 0x5a };
@@ -2508,13 +2527,7 @@ static void samsung_oneplus_read_serial_locked(struct samsung_oneplus_dsc *ctx)
 		ret = samsung_oneplus_dsc_write(ctx->dsi, MIPI_DSI_DCS_LONG_WRITE,
 						MIPI_DSI_MSG_USE_LPM, unlock, sizeof(unlock));
 		if (!ret)
-			ret = mipi_dsi_set_maximum_return_packet_size(ctx->dsi, sizeof(raw));
-		if (!ret) {
-			usleep_range(5000, 6000);
-			ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-			ret = mipi_dsi_dcs_read(ctx->dsi, 0xa1, raw, sizeof(raw));
-			ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-		}
+			ret = samsung_oneplus_dsc_read_info(ctx->dsi, 0xa1, raw, sizeof(raw));
 		samsung_oneplus_dsc_write(ctx->dsi, MIPI_DSI_DCS_LONG_WRITE,
 					  MIPI_DSI_MSG_USE_LPM, lock, sizeof(lock));
 	}
@@ -3164,8 +3177,7 @@ static int samsung_oneplus_dsc_read_stage(struct samsung_oneplus_dsc *ctx)
 
 	/* The stock LCD information sequence reads the panel stage under F0. */
 	mipi_dsi_dcs_write_seq_multi(&read_ctx, 0xf0, 0x5a, 0x5a);
-	mipi_dsi_msleep(&read_ctx, 5);
-	ret = read_ctx.accum_err ?: mipi_dsi_dcs_read(ctx->dsi, 0xdb, &stage, 1);
+	ret = read_ctx.accum_err ?: samsung_oneplus_dsc_read_info(ctx->dsi, 0xdb, &stage, 1);
 	mipi_dsi_dcs_write_seq_multi(&lock_ctx, 0xf0, 0xa5, 0xa5);
 	if (lock_ctx.accum_err)
 		return lock_ctx.accum_err;
@@ -3224,14 +3236,12 @@ static int samsung_oneplus_gamma_read_production(struct mipi_dsi_device *dsi, u8
 	int ret;
 
 	mipi_dsi_dcs_write_seq_multi(&io, 0xf0, 0x5a, 0x5a);
-	ret = io.accum_err ?: mipi_dsi_set_maximum_return_packet_size(dsi, 16);
-	if (!ret) {
-		usleep_range(5000, 6000);
-		ret = samsung_oneplus_gamma_read(dsi, 0xdc, production, 1);
-	}
+	ret = io.accum_err ?: samsung_oneplus_dsc_read_info(dsi, 0xdc, production, 1);
 	mipi_dsi_dcs_write_seq_multi(&lock, 0xf0, 0xa5, 0xa5);
+	if (ret != 1)
+		return ret < 0 ? ret : -EIO;
 
-	return ret ?: lock.accum_err;
+	return lock.accum_err;
 }
 
 static int samsung_oneplus_gamma_read_flash(struct mipi_dsi_device *dsi, u16 offset, u8 *value)
