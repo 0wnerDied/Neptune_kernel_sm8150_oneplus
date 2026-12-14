@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/reserved-memory/qcom,sm8150-memshare.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SM8150 modem diagnostic heap
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description: |
+  The SM8150 modem requests a contiguous diagnostic buffer through the
+  QMI memory service. The region belongs to the modem across subsystem
+  restarts and must be accessible with 32-bit physical addresses.
+
+allOf:
+  - $ref: reserved-memory.yaml
+
+properties:
+  compatible:
+    const: qcom,sm8150-memshare
+
+  reusable: false
+
+required:
+  - compatible
+  - no-map
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        modem-diag {
+            compatible = "qcom,sm8150-memshare";
+            size = <0 0x500000>;
+            alignment = <0 0x100000>;
+            alloc-ranges = <0 0x80000000 0 0x80000000>;
+            no-map;
+        };
+    };
