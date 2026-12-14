@@ -41,6 +41,7 @@
 #define ICP_A5_WATCHDOG_IRQS		GENMASK(2, 1)
 #define ICP_A5_WFI			BIT(7)
 #define ICP_A5_INIT_OK			1
+#define ICP_A5_INIT_SFR			3
 #define ICP_A5_INIT_US			100000
 #define ICP_A5_WFI_US			1500000
 #define ICP_A5_ABORT_WFI_US		300000
@@ -453,6 +454,12 @@ int camss_icp_hfi_start(struct camss_icp_hfi *hfi, void *mem,
 	if (ret || status != ICP_A5_INIT_OK) {
 		dev_err(hfi->dev, "A5 init response %#x, firmware %#x\n",
 			status, readl(base + ICP_A5_FW_VERSION));
+		dev_err(hfi->dev, "A5 shared %#x+%#x heap %#x+%#x queues %#x SFR %#x\n",
+			readl(base + ICP_A5_SHARED_PTR), readl(base + ICP_A5_SHARED_SIZE),
+			readl(base + ICP_A5_HEAP_PTR), readl(base + ICP_A5_HEAP_SIZE),
+			readl(base + ICP_A5_QUEUE_PTR), readl(base + ICP_A5_SFR_PTR));
+		if (status == ICP_A5_INIT_SFR)
+			dev_err(hfi->dev, "A5 exception %.100s\n", hfi->mem->reserved_sfr);
 		return ret ?: -EIO;
 	}
 

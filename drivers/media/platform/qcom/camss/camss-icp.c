@@ -280,8 +280,10 @@ int camss_icp_open(struct camss_icp *icp, struct camss_icp_caps *caps)
 
 	ret = camss_icp_hfi_start(&icp->hfi, icp->hfi_mem, icp->ubwc, &icp->caps);
 	if (ret) {
-		dev_err(icp->dev, "A5 startup failed: %d\n", ret);
+		dev_err(icp->dev, "A5 startup failed: %d, host IRQ %s\n",
+			ret, icp->hfi.irq_enabled ? "enabled" : "disabled");
 		camss_icp_shutdown(icp);
+		dev_notice(icp->dev, "A5 startup cleanup complete\n");
 		goto out;
 	}
 
