@@ -14,6 +14,8 @@
 #include "vmx.h"
 #include "tdx.h"
 
+#pragma GCC poison to_vmx
+
 /*
  * Maintain a per-CPU list of vCPUs that need to be awakened by wakeup_handler()
  * when a WAKEUP_VECTOR interrupted is posted.  vCPUs are added to the list when
@@ -241,7 +243,8 @@ void vmx_vcpu_pi_put(struct kvm_vcpu *vcpu)
 	 */
 	if (!vcpu->preempted && kvm_vcpu_is_blocking(vcpu) &&
 	    ((is_td_vcpu(vcpu) && tdx_interrupt_allowed(vcpu)) ||
-	     (!is_td_vcpu(vcpu) && !vmx_interrupt_blocked(vcpu))))
+	     (!enable_pkvm && !is_td_vcpu(vcpu) && !vmx_interrupt_blocked(vcpu)) ||
+	     (enable_pkvm && !pkvm_interrupt_blocked(vcpu))))
 		pi_enable_wakeup_handler(vcpu);
 	else
 		pi_set_sn(pi_desc);

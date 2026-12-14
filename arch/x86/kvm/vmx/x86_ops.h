@@ -11,6 +11,10 @@ __init int vmx_hardware_setup(void);
 
 extern struct kvm_x86_ops vt_x86_ops __initdata;
 extern struct kvm_x86_init_ops vt_init_ops __initdata;
+#ifdef CONFIG_PKVM_INTEL
+extern struct kvm_x86_ops pkvm_host_vt_x86_ops __initdata;
+extern struct kvm_x86_init_ops pkvm_host_vt_init_ops __initdata;
+#endif
 
 void vmx_hardware_unsetup(void);
 int vmx_check_processor_compat(void);
@@ -95,6 +99,7 @@ int vmx_interrupt_allowed(struct kvm_vcpu *vcpu, bool for_injection);
 int vmx_nmi_allowed(struct kvm_vcpu *vcpu, bool for_injection);
 bool vmx_get_nmi_mask(struct kvm_vcpu *vcpu);
 void vmx_set_nmi_mask(struct kvm_vcpu *vcpu, bool masked);
+void vmx_clear_hlt(struct kvm_vcpu *vcpu);
 void vmx_enable_nmi_window(struct kvm_vcpu *vcpu);
 void vmx_enable_irq_window(struct kvm_vcpu *vcpu);
 void vmx_update_cr8_intercept(struct kvm_vcpu *vcpu, int tpr, int irr);
