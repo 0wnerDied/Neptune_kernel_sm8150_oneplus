@@ -364,6 +364,8 @@ config USB_CONFIGFS_RNDIS_GSI
 	  USB tethering configurations. The USB-IF RNDIS over Ethernet
 	  descriptors identify the control interface and its association.
 	  The generic Ethernet gadget layer creates the rndis%d netdev.
+	  On OnePlus SM8150 with IPA, also handle the vendor gsi.rmnet
+	  and gsi.dpl instances for QTI control and modem data transfers.
 
 config USB_CONFIGFS_EEM
 	bool "Ethernet Emulation Model (EEM)"

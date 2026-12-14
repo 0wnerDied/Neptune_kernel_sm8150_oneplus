@@ -53,6 +53,8 @@ void ipa_gsi_channel_tx_completed(struct gsi *gsi, u32 channel_id, u32 count,
 /* Indicate whether an endpoint config data entry is "empty" */
 bool ipa_gsi_endpoint_data_empty(const struct ipa_gsi_endpoint_data *data)
 {
+	if (data->endpoint.config.usb)
+		return !IS_ENABLED(CONFIG_USB_CONFIGFS_RNDIS_GSI) || !oneplus_sm8150_machine();
 	if (!data->toward_ipa && data->endpoint.config.rx.odl)
 		return !oneplus_sm8150_machine();
 

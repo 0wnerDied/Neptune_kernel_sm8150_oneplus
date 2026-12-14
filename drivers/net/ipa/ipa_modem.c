@@ -27,6 +27,7 @@
 #include "ipa_smp2p.h"
 #include "ipa_table.h"
 #include "ipa_uc.h"
+#include "ipa_usb.h"
 
 #define IPA_NETDEV_NAME		"rmnet_ipa%d"
 #define IPA_NETDEV_TAILROOM	0	/* for padding by mux layer */
@@ -437,6 +438,7 @@ int ipa_modem_start(struct ipa *ipa)
 		free_netdev(netdev);
 	} else {
 		ipa_odl_modem(ipa, true);
+		ipa_usb_modem(ipa, true);
 	}
 
 out_set_state:
@@ -466,6 +468,7 @@ int ipa_modem_stop(struct ipa *ipa)
 	if (state != IPA_MODEM_STATE_RUNNING)
 		return -EBUSY;
 
+	ipa_usb_modem(ipa, false);
 	ipa_odl_modem(ipa, false);
 
 	/* Clean up the netdev and endpoints if it was started */

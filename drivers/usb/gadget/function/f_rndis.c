@@ -27,6 +27,7 @@
 #include "u_ether.h"
 #include "u_ether_configfs.h"
 #include "u_rndis.h"
+#include "u_qti.h"
 #include "rndis.h"
 #include "configfs.h"
 
@@ -933,7 +934,11 @@ static int gsi_rndis_set_inst_name(struct usb_function_instance *fi,
 	int ret;
 
 	if (strcmp(name, "rndis"))
-		return -EINVAL;
+		return qti_register(&opts->qti, name);
+
+	opts->net = gether_setup_name_default("rndis");
+	if (IS_ERR(opts->net))
+		return PTR_ERR(opts->net);
 
 	dev = android_create_function_device("f_rndis", opts, rndis_dev_groups);
 	if (IS_ERR(dev)) {
@@ -963,8 +968,9 @@ static void rndis_free_inst(struct usb_function_instance *f)
 	struct f_rndis_opts *opts;
 
 	opts = container_of(f, struct f_rndis_opts, func_inst);
+	qti_unregister(opts->qti);
 	android_remove_function_device(opts->android_dev);
-	if (!opts->borrowed_net) {
+	if (!opts->borrowed_net && !IS_ERR_OR_NULL(opts->net)) {
 		if (device_is_registered(&opts->net->dev))
 			gether_cleanup(netdev_priv(opts->net));
 		else
@@ -990,12 +996,6 @@ static struct usb_function_instance *rndis_alloc_inst_profile(bool gsi_rndis)
 	mutex_init(&opts->lock);
 	opts->func_inst.free_func_inst = rndis_free_inst;
 	opts->gsi_rndis = gsi_rndis;
-	opts->net = gether_setup_name_default(gsi_rndis ? "rndis" : "usb");
-	if (IS_ERR(opts->net)) {
-		struct net_device *net = opts->net;
-		kfree(opts);
-		return ERR_CAST(net);
-	}
 	if (gsi_rndis) {
 		/* USB-IF Miscellaneous, RNDIS over Ethernet. */
 		opts->class = USB_CLASS_MISC;
@@ -1008,6 +1008,13 @@ static struct usb_function_instance *rndis_alloc_inst_profile(bool gsi_rndis)
 		return &opts->func_inst;
 	}
 
+	opts->net = gether_setup_name_default("usb");
+	if (IS_ERR(opts->net)) {
+		struct net_device *net = opts->net;
+
+		kfree(opts);
+		return ERR_CAST(net);
+	}
 	INIT_LIST_HEAD(&opts->rndis_os_desc.ext_prop);
 	opts->class = USB_CLASS_COMM;
 	opts->subclass = USB_CDC_SUBCLASS_ETHERNET;
@@ -1121,8 +1128,20 @@ static struct usb_function_instance *gsi_rndis_alloc_inst(void)
 	return rndis_alloc_inst_profile(true);
 }
 
+static struct usb_function *gsi_alloc(struct usb_function_instance *fi)
+{
+	struct f_rndis_opts *opts = container_of(fi, struct f_rndis_opts, func_inst);
+
+	if (opts->qti)
+		return qti_alloc(opts->qti);
+	if (IS_ERR_OR_NULL(opts->net))
+		return ERR_PTR(-EINVAL);
+
+	return rndis_alloc(fi);
+}
+
 DECLARE_USB_FUNCTION(rndis, rndis_alloc_inst, rndis_alloc);
-DECLARE_USB_FUNCTION(gsi, gsi_rndis_alloc_inst, rndis_alloc);
+DECLARE_USB_FUNCTION(gsi, gsi_rndis_alloc_inst, gsi_alloc);
 
 static int __init rndis_mod_init(void)
 {

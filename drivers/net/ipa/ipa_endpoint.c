@@ -25,6 +25,7 @@
 #include "ipa_power.h"
 #include "ipa_reg.h"
 #include "ipa_table.h"
+#include "ipa_usb.h"
 #include "ipa_version.h"
 #include "ipa_wdi.h"
 
@@ -1271,7 +1272,7 @@ int ipa_endpoint_skb_tx(struct ipa_endpoint *endpoint, struct sk_buff *skb)
 		goto err_trans_free;
 	trans->data = skb;	/* transaction owns skb now */
 
-	gsi_trans_commit(trans, !netdev_xmit_more());
+	gsi_trans_commit(trans, endpoint->config.usb || !netdev_xmit_more());
 
 	return 0;
 
@@ -1326,6 +1327,9 @@ static int ipa_endpoint_replenish_one(struct ipa_endpoint *endpoint,
 	/* Offset the buffer to make space for skb headroom */
 	offset = NET_SKB_PAD;
 	len = buffer_size - offset;
+	if (endpoint->config.usb)
+		len = endpoint == endpoint->ipa->name_map[IPA_ENDPOINT_USB_DPL_RX] ?
+			IPA_USB_DPL_SIZE : IPA_USB_RMNET_SIZE;
 
 	ret = gsi_trans_page_add(trans, page, len, offset);
 	if (ret)
@@ -1438,7 +1442,7 @@ static bool ipa_endpoint_skb_build(struct ipa_endpoint *endpoint,
 	u32 buffer_size = endpoint->config.rx.buffer_size;
 	struct sk_buff *skb;
 
-	if (!endpoint->netdev && !endpoint->config.rx.odl)
+	if (!endpoint->netdev && !endpoint->config.rx.odl && !endpoint->config.usb)
 		return false;
 
 	if (WARN_ON_ONCE(len > SKB_WITH_OVERHEAD(buffer_size - NET_SKB_PAD)))
@@ -1451,7 +1455,9 @@ static bool ipa_endpoint_skb_build(struct ipa_endpoint *endpoint,
 		skb_put(skb, len);
 	}
 
-	if (endpoint->config.rx.odl)
+	if (endpoint->config.usb)
+		ipa_usb_receive(endpoint, skb);
+	else if (endpoint->config.rx.odl)
 		ipa_odl_rx(endpoint->ipa, skb);
 	else
 		ipa_modem_skb_rx(endpoint->netdev, skb);
@@ -1898,6 +1904,20 @@ int ipa_endpoint_enable_one(struct ipa_endpoint *endpoint)
 	struct gsi *gsi = &ipa->gsi;
 	int ret;
 
+	/* DPM programs USB packet processing after QTI receives the pipe IDs. */
+	if (endpoint->config.usb) {
+		ipa_endpoint_init_rsrc_grp(endpoint);
+		if (endpoint->toward_ipa) {
+			ipa_endpoint_init_seq(endpoint);
+		} else {
+			ipa_endpoint_init_cfg(endpoint);
+			if (endpoint->config.rx.holb_drop)
+				ipa_endpoint_init_hol_block_enable(endpoint, 0);
+			else
+				ipa_endpoint_init_hol_block_disable(endpoint);
+		}
+	}
+
 	ret = gsi_channel_start(gsi, endpoint->channel_id);
 	if (ret) {
 		dev_err(ipa->dev,
@@ -1931,7 +1951,10 @@ void ipa_endpoint_disable_one(struct ipa_endpoint *endpoint)
 
 	if (!endpoint->toward_ipa) {
 		ipa_endpoint_replenish_disable(endpoint);
-		if (endpoint->config.rx.odl && ipa_endpoint_aggr_active(endpoint))
+		if (endpoint->config.usb)
+			ipa_endpoint_init_hol_block_enable(endpoint, 0);
+		if ((endpoint->config.usb || endpoint->config.rx.odl) &&
+		    ipa_endpoint_aggr_active(endpoint))
 			ipa_endpoint_force_close(endpoint);
 		ipa_interrupt_suspend_disable(ipa->interrupt, endpoint_id);
 	}
@@ -1991,6 +2014,11 @@ void ipa_endpoint_suspend(struct ipa *ipa)
 	if (ipa->modem_netdev)
 		ipa_modem_suspend(ipa->modem_netdev);
 
+	if (ipa->name_map[IPA_ENDPOINT_USB_TX]) {
+		ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_USB_DPL_RX]);
+		ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_USB_RX]);
+		ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_USB_TX]);
+	}
 	if (ipa->name_map[IPA_ENDPOINT_AP_ODL_RX])
 		ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_ODL_RX]);
 	ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_LAN_RX]);
@@ -2006,6 +2034,11 @@ void ipa_endpoint_resume(struct ipa *ipa)
 	ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_AP_LAN_RX]);
 	if (ipa->name_map[IPA_ENDPOINT_AP_ODL_RX])
 		ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_AP_ODL_RX]);
+	if (ipa->name_map[IPA_ENDPOINT_USB_TX]) {
+		ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_USB_TX]);
+		ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_USB_RX]);
+		ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_USB_DPL_RX]);
+	}
 
 	if (ipa->modem_netdev)
 		ipa_modem_resume(ipa->modem_netdev);
@@ -2031,7 +2064,8 @@ static void ipa_endpoint_setup_one(struct ipa_endpoint *endpoint)
 				  ipa_endpoint_replenish_work);
 	}
 
-	ipa_endpoint_program(endpoint);
+	if (!endpoint->config.usb)
+		ipa_endpoint_program(endpoint);
 
 	__set_bit(endpoint->endpoint_id, endpoint->ipa->set_up);
 }

@@ -305,7 +305,8 @@ ipa_filter_reset_table(struct ipa *ipa, bool hashed, bool ipv6, bool modem)
 		ep_mask ^= BIT(endpoint_id);
 
 		endpoint = &ipa->endpoint[endpoint_id];
-		if (endpoint->ee_id != ee_id)
+		/* The modem owns USB filtering even with AP transport rings. */
+		if (endpoint->config.usb ? !modem : endpoint->ee_id != ee_id)
 			continue;
 
 		ipa_table_reset_add(trans, true, hashed, ipv6, ipa_filter_slot(ipa, endpoint_id), 1);
