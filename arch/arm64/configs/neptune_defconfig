@@ -8197,6 +8197,7 @@ CONFIG_RPMSG_VIRTIO=y
 # end of Rpmsg drivers
 
 CONFIG_SOUNDWIRE=y
+CONFIG_QCOM_MEMSHARE=y
 
 #
 # SoundWire Devices
