@@ -80,6 +80,8 @@ static const struct regmap_irq_chip wcd934x_regmap_irq_chip = {
 static bool wcd934x_is_volatile_register(struct device *dev, unsigned int reg)
 {
 	switch (reg) {
+	case WCD934X_CHIP_TIER_CTRL_EFUSE_CTL:
+	case WCD934X_CHIP_TIER_CTRL_EFUSE_VAL_OUT0 ... WCD934X_CHIP_TIER_CTRL_EFUSE_STATUS:
 	case WCD934X_INTR_PIN1_STATUS0...WCD934X_INTR_PIN2_CLEAR3:
 	case WCD934X_CPE_FLL_STATUS_3:
 	case WCD934X_CPE_SS_SOC_SW_COLLAPSE_CTL:

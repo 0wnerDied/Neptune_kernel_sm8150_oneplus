@@ -1436,12 +1436,12 @@ static int wcd934x_set_sido_input_src(struct wcd934x_codec *wcd,
 			return ret;
 		usleep_range(100, 110);
 		ret = regmap_set_bits(map, WCD934X_ANA_BUCK_CTL,
-				      WCD934X_ANA_BUCK_PRE_EN2_MASK);
+				      WCD934X_ANA_BUCK_PRE_EN1_MASK);
 		if (ret)
 			return ret;
 		usleep_range(100, 110);
 		ret = regmap_set_bits(map, WCD934X_ANA_BUCK_CTL,
-				      WCD934X_ANA_BUCK_PRE_EN1_MASK);
+				      WCD934X_ANA_BUCK_PRE_EN2_MASK);
 		if (ret)
 			return ret;
 		usleep_range(100, 110);
@@ -1489,7 +1489,8 @@ static void wcd934x_disable_ana_bias_and_sysclk(struct wcd934x_codec *wcd)
 			  WCD934X_ANA_BIAS_EN_MASK | WCD934X_ANA_PRECHRG_EN_MASK);
 }
 
-static int wcd934x_enable_ana_bias_and_sysclk(struct wcd934x_codec *wcd)
+static int wcd934x_enable_ana_bias_and_sysclk(struct wcd934x_codec *wcd,
+					      enum wcd934x_sido_source source)
 {
 	struct regmap *map = wcd->regmap;
 	int ret;
@@ -1538,9 +1539,11 @@ static int wcd934x_enable_ana_bias_and_sysclk(struct wcd934x_codec *wcd)
 	/* Allow the system clock to settle before enabling its consumers. */
 	usleep_range(10, 15);
 
-	ret = wcd934x_set_sido_input_src(wcd, SIDO_SOURCE_RCO_BG);
-	if (ret)
-		goto err_disable;
+	if (source != wcd->sido_input_src) {
+		ret = wcd934x_set_sido_input_src(wcd, source);
+		if (ret)
+			goto err_disable;
+	}
 
 	wcd->sysclk_users++;
 	return 0;
@@ -1550,20 +1553,24 @@ err_disable:
 	return ret;
 }
 
-static int __wcd934x_cdc_mclk_enable(struct wcd934x_codec *wcd, bool enable)
+static int wcd934x_mclk_get(struct wcd934x_codec *wcd, enum wcd934x_sido_source source)
 {
 	int ret;
 
-	if (enable) {
-		ret = clk_prepare_enable(wcd->extclk);
-		if (ret)
-			return ret;
-
-		ret = wcd934x_enable_ana_bias_and_sysclk(wcd);
-		if (ret)
-			clk_disable_unprepare(wcd->extclk);
+	ret = clk_prepare_enable(wcd->extclk);
+	if (ret)
 		return ret;
-	}
+
+	ret = wcd934x_enable_ana_bias_and_sysclk(wcd, source);
+	if (ret)
+		clk_disable_unprepare(wcd->extclk);
+	return ret;
+}
+
+static int __wcd934x_cdc_mclk_enable(struct wcd934x_codec *wcd, bool enable)
+{
+	if (enable)
+		return wcd934x_mclk_get(wcd, SIDO_SOURCE_RCO_BG);
 
 	scoped_guard(mutex, &wcd->sysclk_mutex) {
 		if (!wcd->sysclk_users)
@@ -1806,8 +1813,12 @@ static int wcd934x_get_version(struct wcd934x_codec *wcd)
 	if (ret)
 		return ret;
 
-	regmap_read(regmap, WCD934X_CHIP_TIER_CTRL_EFUSE_VAL_OUT14, &val1);
-	regmap_read(regmap, WCD934X_CHIP_TIER_CTRL_EFUSE_VAL_OUT15, &val2);
+	ret = regmap_read(regmap, WCD934X_CHIP_TIER_CTRL_EFUSE_VAL_OUT14, &val1);
+	if (ret)
+		return ret;
+	ret = regmap_read(regmap, WCD934X_CHIP_TIER_CTRL_EFUSE_VAL_OUT15, &val2);
+	if (ret)
+		return ret;
 
 	version_mask |= (!!((u8)val1 & 0x80)) << DSD_DISABLED_MASK;
 	version_mask |= (!!((u8)val2 & 0x01)) << SLNQ_DISABLED_MASK;
@@ -1833,34 +1844,37 @@ static int wcd934x_get_version(struct wcd934x_codec *wcd)
 	return 0;
 }
 
-static void wcd934x_enable_efuse_sensing(struct wcd934x_codec *wcd)
+static int wcd934x_enable_efuse_sensing(struct wcd934x_codec *wcd)
 {
-	int rc, val;
+	struct regmap *map = wcd->regmap;
+	unsigned int val;
+	int ret;
 
-	rc = __wcd934x_cdc_mclk_enable(wcd, true);
-	if (rc)
-		return;
+	/* Tavil senses its trims on the internal supply before switching to RCO. */
+	ret = wcd934x_mclk_get(wcd, SIDO_SOURCE_INTERNAL);
+	if (ret)
+		return ret;
 
-	regmap_update_bits(wcd->regmap,
-			   WCD934X_CHIP_TIER_CTRL_EFUSE_CTL,
-			   WCD934X_EFUSE_SENSE_STATE_MASK,
-			   WCD934X_EFUSE_SENSE_STATE_DEF);
-	regmap_update_bits(wcd->regmap,
-			   WCD934X_CHIP_TIER_CTRL_EFUSE_CTL,
-			   WCD934X_EFUSE_SENSE_EN_MASK,
-			   WCD934X_EFUSE_SENSE_ENABLE);
-	/*
-	 * 5ms sleep required after enabling efuse control
-	 * before checking the status.
-	 */
+	ret = regmap_update_bits(map, WCD934X_CHIP_TIER_CTRL_EFUSE_CTL,
+				 WCD934X_EFUSE_SENSE_STATE_MASK,
+				 WCD934X_EFUSE_SENSE_STATE_DEF);
+	if (ret)
+		goto disable;
+
+	ret = regmap_set_bits(map, WCD934X_CHIP_TIER_CTRL_EFUSE_CTL,
+			      WCD934X_EFUSE_SENSE_EN_MASK);
+	if (ret)
+		goto disable;
+
 	usleep_range(5000, 5500);
-	rc = regmap_read(wcd->regmap,
-			 WCD934X_CHIP_TIER_CTRL_EFUSE_STATUS, &val);
-	if (rc || (!(val & 0x01)))
-		WARN(1, "%s: Efuse sense is not complete val=%x, ret=%d\n",
-		     __func__, val, rc);
-
+	scoped_guard(mutex, &wcd->sysclk_mutex)
+		ret = wcd934x_set_sido_input_src(wcd, SIDO_SOURCE_RCO_BG);
+	if (!ret)
+		ret = regmap_read_poll_timeout(map, WCD934X_CHIP_TIER_CTRL_EFUSE_STATUS,
+					       val, val & BIT(0), 100, 5000);
+disable:
 	__wcd934x_cdc_mclk_enable(wcd, false);
+	return ret;
 }
 
 static int wcd934x_swrm_clock(struct wcd934x_codec *wcd, bool enable)
@@ -2728,12 +2742,14 @@ static void wcd934x_hw_init(struct wcd934x_codec *wcd)
 static int wcd934x_comp_init(struct snd_soc_component *component)
 {
 	struct wcd934x_codec *wcd = dev_get_drvdata(component->dev);
+	int ret;
 
 	wcd934x_hw_init(wcd);
-	wcd934x_enable_efuse_sensing(wcd);
-	wcd934x_get_version(wcd);
+	ret = wcd934x_enable_efuse_sensing(wcd);
+	if (ret)
+		return ret;
 
-	return 0;
+	return wcd934x_get_version(wcd);
 }
 
 static irqreturn_t wcd934x_slim_irq_handler(int irq, void *data)
@@ -3631,15 +3647,16 @@ static int wcd934x_comp_probe(struct snd_soc_component *component)
 			return PTR_ERR(wcd->mad);
 	}
 
-	/* Class-H Init*/
-	wcd->clsh_ctrl = wcd_clsh_ctrl_alloc(component, wcd->version);
+	ret = wcd934x_comp_init(component);
+	if (ret)
+		dev_warn(wcd->dev, "codec trim discovery failed: %d\n", ret);
+
+	wcd->clsh_ctrl = wcd_clsh_ctrl_alloc(component, WCD934X);
 	if (IS_ERR(wcd->clsh_ctrl))
 		return PTR_ERR(wcd->clsh_ctrl);
 
 	/* Default HPH Mode to Class-H Low HiFi */
 	wcd->hph_mode = CLS_H_LOHIFI;
-
-	wcd934x_comp_init(component);
 
 	for (i = 0; i < NUM_CODEC_DAIS; i++)
 		INIT_LIST_HEAD(&wcd->dai[i].slim_ch_list);
@@ -6955,10 +6972,19 @@ static int wcd934x_codec_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to link the Type-C analog mux\n");
 
-	/* set default rate 9P6MHz */
-	regmap_update_bits(wcd->regmap, WCD934X_CODEC_RPM_CLK_MCLK_CFG,
-			   WCD934X_CODEC_RPM_CLK_MCLK_CFG_MCLK_MASK,
-			   WCD934X_CODEC_RPM_CLK_MCLK_CFG_9P6MHZ);
+	ret = regmap_update_bits(wcd->regmap, WCD934X_CODEC_RPM_CLK_MCLK_CFG,
+				 WCD934X_CODEC_RPM_CLK_MCLK_CFG_MCLK_MASK,
+				 WCD934X_CODEC_RPM_CLK_MCLK_CFG_9P6MHZ);
+	if (ret)
+		return ret;
+
+	if (oneplus_sm8150_machine()) {
+		/* The OnePlus 9.6 MHz clock setup uses the Tavil 0x05 preset. */
+		ret = regmap_set_bits(wcd->regmap, WCD934X_CODEC_RPM_CLK_MCLK_CFG, BIT(2));
+		if (ret)
+			return ret;
+	}
+
 	memcpy(wcd->rx_chs, wcd934x_rx_chs, sizeof(wcd934x_rx_chs));
 	memcpy(wcd->tx_chs, wcd934x_tx_chs, sizeof(wcd934x_tx_chs));
 
