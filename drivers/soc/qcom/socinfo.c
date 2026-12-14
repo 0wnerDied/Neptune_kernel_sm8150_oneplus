@@ -7,6 +7,7 @@
 #include <linux/debugfs.h>
 #include <linux/err.h>
 #include <linux/module.h>
+#include <linux/oneplus/sm8150.h>
 #include <linux/platform_device.h>
 #include <linux/random.h>
 #include <linux/slab.h>
@@ -25,13 +26,15 @@
 #define qcom_board_id(id) QCOM_ID_ ## id, __stringify(id)
 #define qcom_board_id_named(id, name) QCOM_ID_ ## id, (name)
 
-#ifdef CONFIG_DEBUG_FS
 #define SMEM_IMAGE_VERSION_BLOCKS_COUNT        32
 #define SMEM_IMAGE_VERSION_SIZE                4096
 #define SMEM_IMAGE_VERSION_NAME_SIZE           75
 #define SMEM_IMAGE_VERSION_VARIANT_SIZE        20
 #define SMEM_IMAGE_VERSION_OEM_SIZE            32
 
+#define SMEM_IMAGE_VERSION_TABLE               469
+
+#ifdef CONFIG_DEBUG_FS
 /*
  * SMEM Image table indices
  */
@@ -76,7 +79,6 @@
 #define SMEM_IMAGE_TABLE_BTPD_INDEX	38
 #define SMEM_IMAGE_TABLE_QECP_INDEX	39
 
-#define SMEM_IMAGE_VERSION_TABLE       469
 #define SMEM_IMAGE_VERSION_TABLE_2	667
 
 /*
@@ -229,13 +231,22 @@ struct socinfo_params {
 	u32 raw_package_type;
 };
 
+#endif /* CONFIG_DEBUG_FS */
+
 struct smem_image_version {
 	char name[SMEM_IMAGE_VERSION_NAME_SIZE];
 	char variant[SMEM_IMAGE_VERSION_VARIANT_SIZE];
-	char pad;
-	char oem[SMEM_IMAGE_VERSION_OEM_SIZE];
+	union {
+		struct {
+			char pad;
+			char oem[SMEM_IMAGE_VERSION_OEM_SIZE];
+		};
+		char legacy_oem[SMEM_IMAGE_VERSION_OEM_SIZE + 1];
+	};
 };
-#endif /* CONFIG_DEBUG_FS */
+
+static_assert(sizeof(struct smem_image_version) * SMEM_IMAGE_VERSION_BLOCKS_COUNT ==
+	      SMEM_IMAGE_VERSION_SIZE);
 
 struct qcom_socinfo {
 	struct soc_device *soc_dev;
@@ -892,6 +903,130 @@ static void socinfo_debugfs_init(struct qcom_socinfo *qcom_socinfo,
 static void socinfo_debugfs_exit(struct qcom_socinfo *qcom_socinfo) {  }
 #endif /* CONFIG_DEBUG_FS */
 
+static const struct socinfo *oneplus_socinfo(void)
+{
+	const struct socinfo *info;
+	size_t size;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
+	if (IS_ERR(info))
+		return info;
+	if (size < offsetofend(struct socinfo, nproduct_id))
+		return ERR_PTR(-EINVAL);
+
+	return info;
+}
+
+static DEVICE_STRING_ATTR_RO(hw_platform, 0444, "MTP");
+
+static ssize_t platform_version_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	const struct socinfo *info = oneplus_socinfo();
+
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+
+	return sysfs_emit(buf, "%u\n", le32_to_cpu(info->plat_ver));
+}
+static DEVICE_ATTR_RO(platform_version);
+
+static ssize_t platform_subtype_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	static const char * const subtypes[] = {
+		"Unknown", "charm", "strange", "strange_2a",
+	};
+	const struct socinfo *info = oneplus_socinfo();
+	u32 subtype;
+
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+
+	subtype = le32_to_cpu(info->hw_plat_subtype);
+	return sysfs_emit(buf, "%s\n", subtype < ARRAY_SIZE(subtypes) ?
+			  subtypes[subtype] : "Invalid");
+}
+static DEVICE_ATTR_RO(platform_subtype);
+
+static ssize_t platform_subtype_id_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	const struct socinfo *info = oneplus_socinfo();
+
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+
+	return sysfs_emit(buf, "%u\n", le32_to_cpu(info->hw_plat_subtype));
+}
+static DEVICE_ATTR_RO(platform_subtype_id);
+
+static ssize_t nproduct_id_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	const struct socinfo *info = oneplus_socinfo();
+
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+
+	return sysfs_emit(buf, "0x%x\n", le32_to_cpu(info->nproduct_id));
+}
+static DEVICE_ATTR_RO(nproduct_id);
+
+static ssize_t pmic_model_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	const struct socinfo *info = oneplus_socinfo();
+
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+
+	return sysfs_emit(buf, "%u\n", le32_to_cpu(info->pmic_model));
+}
+static DEVICE_ATTR_RO(pmic_model);
+
+static ssize_t images_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	const struct smem_image_version *images;
+	size_t size;
+	int i, pos = 0;
+
+	images = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_IMAGE_VERSION_TABLE, &size);
+	if (IS_ERR(images) || size < SMEM_IMAGE_VERSION_SIZE)
+		return sysfs_emit(buf, "Unavailable\n");
+
+	for (i = 0; i < SMEM_IMAGE_VERSION_BLOCKS_COUNT && pos < PAGE_SIZE - 1; i++) {
+		const struct smem_image_version *image = &images[i];
+
+		if (!image->name[0])
+			continue;
+
+		/* The legacy images file includes byte 95 in the OEM field. */
+		pos += sysfs_emit_at(buf, pos,
+				     "%d:\n\tCRM:\t\t%.*s\n\tVariant:\t%.*s\n\tVersion:\t%.*s\n",
+				     i, (int)sizeof(image->name), image->name,
+				     (int)sizeof(image->variant), image->variant,
+				     (int)sizeof(image->legacy_oem), image->legacy_oem);
+	}
+
+	return pos;
+}
+static DEVICE_ATTR_RO(images);
+
+static struct attribute *oneplus_socinfo_attrs[] = {
+	&dev_attr_pmic_model.attr,
+	&dev_attr_images.attr,
+	&dev_attr_hw_platform.attr.attr,
+	&dev_attr_platform_version.attr,
+	&dev_attr_platform_subtype.attr,
+	&dev_attr_platform_subtype_id.attr,
+	&dev_attr_nproduct_id.attr,
+	NULL,
+};
+
+static const struct attribute_group oneplus_socinfo_group = {
+	.attrs = oneplus_socinfo_attrs,
+};
+
 static int qcom_socinfo_probe(struct platform_device *pdev)
 {
 	struct qcom_socinfo *qs;
@@ -927,6 +1062,14 @@ static int qcom_socinfo_probe(struct platform_device *pdev)
 		if (!qs->attr.serial_number)
 			return -ENOMEM;
 	}
+
+	/* The OnePlus sensor registry selects its configuration by MTP subtype. */
+	if (oneplus_sm8150_machine() &&
+	    item_size >= offsetofend(struct socinfo, nproduct_id) &&
+	    !SOCINFO_MAJOR(le32_to_cpu(info->fmt)) &&
+	    SOCINFO_MINOR(le32_to_cpu(info->fmt)) >= 13 &&
+	    le32_to_cpu(info->hw_plat) == QCOM_BOARD_ID_MTP)
+		qs->attr.custom_attr_group = &oneplus_socinfo_group;
 
 	qs->soc_dev = soc_device_register(&qs->attr);
 	if (IS_ERR(qs->soc_dev))
