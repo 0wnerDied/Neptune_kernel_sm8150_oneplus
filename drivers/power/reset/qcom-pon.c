@@ -240,7 +240,8 @@ static void qcom_pon_log_reset_reasons(struct qcom_pon *pon)
 	}
 
 	if (IS_BUILTIN(CONFIG_POWER_RESET_QCOM_PON))
-		ramoops_boot_trace("PMIC PON c0-ca=%*ph\n", (int)sizeof(reason), reason);
+		ramoops_boot_trace("PMIC PON c0-ca=%*ph %s\n", (int)sizeof(reason),
+				   reason, dev_name(pon->dev->parent));
 
 	dev_info(pon->dev, "PMIC on=%#x warm=%#x off=%#x poff=%#x fault=%#x s3=%#x\n",
 		 reason[0], reason[2], reason[7], reason[5],
@@ -271,6 +272,14 @@ static int qcom_pon_probe(struct platform_device *pdev)
 				     &pon->baseaddr);
 	if (error)
 		return error;
+
+	/* The companion PMICs only supply Gen2 reset reasons. */
+	if (oneplus_sm8150_machine() &&
+	    (of_device_is_compatible(pdev->dev.parent->of_node, "qcom,pm8150b") ||
+	     of_device_is_compatible(pdev->dev.parent->of_node, "qcom,pm8150l"))) {
+		qcom_pon_log_reset_reasons(pon);
+		return 0;
+	}
 
 	reason_shift = (long)of_device_get_match_data(&pdev->dev);
 	pon->bootloader_magic = 0x2;
