@@ -9,6 +9,7 @@
 #include <linux/clk-provider.h>
 #include <linux/iopoll.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 
 #include "dsi_phy.h"
 #include "dsi.xml.h"
@@ -120,13 +121,11 @@ static void dsi_pll_disable_pll_bias(struct dsi_pll_7nm *pll);
 
 static void dsi_pll_setup_config(struct dsi_pll_config *config)
 {
+	config->enable_ssc = oneplus_sm8150_machine();
 	config->ssc_freq = 31500;
-	config->ssc_offset = 4800;
+	config->ssc_offset = config->enable_ssc ? 5000 : 4800;
 	config->ssc_adj_per = 2;
-
-	/* TODO: ssc enable */
-	config->enable_ssc = false;
-	config->ssc_center = 0;
+	config->ssc_center = false;
 }
 
 static void dsi_pll_calc_dec_frac(struct dsi_pll_7nm *pll, struct dsi_pll_config *config)
