@@ -83,6 +83,15 @@ Echoing "1" into this file enabled msgmni automatic recomputing.
 Echoing "0" turned it off. The default value was 1.
 
 
+boot_reason (OnePlus 7 series)
+==============================
+
+This read-only value gives the one-based position of the lowest set
+bit in the primary PM8150 power-on register at probe. Zero means no
+source was latched. A value of 3 identifies an RTC alarm. The full
+bitmask is available in ``/sys/pwr_on_off_reason/pwron_reason``.
+
+
 bootloader_type (x86 only)
 ==========================
 
@@ -137,6 +146,13 @@ cap_last_cap
 
 Highest valid capability of the running kernel.  Exports
 ``CAP_LAST_CAP`` from the kernel.
+
+
+cold_boot (OnePlus 7 series)
+============================
+
+This read-only value is 1 when the primary PM8150 warm reset register
+was clear at probe and 0 when any warm reset bit was set.
 
 
 .. _core_pattern:
