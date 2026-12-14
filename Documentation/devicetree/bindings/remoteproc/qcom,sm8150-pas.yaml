@@ -176,6 +176,18 @@ allOf:
             - const: lcx
             - const: lmx
 
+  - if:
+      properties:
+        compatible:
+          const: qcom,sm8150-slpi-pas
+    then:
+      properties:
+        "#address-cells":
+          const: 2
+        "#size-cells":
+          const: 2
+        dma-ranges: true
+
 unevaluatedProperties: false
 
 examples:
