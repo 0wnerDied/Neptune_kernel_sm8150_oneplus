@@ -4,6 +4,7 @@
  */
 
 #include <linux/io.h>
+#include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -35,6 +36,28 @@
 #define SMEM_GLINK_NATIVE_XPRT_FIFO_0		479
 #define SMEM_GLINK_NATIVE_XPRT_FIFO_1		480
 
+/* SPSS uses one SMEM item for both FIFOs and their descriptors. */
+struct glink_spss_descriptor {
+	__le32 tx_tail;
+	__le32 tx_head;
+	__le32 tx_size;
+	__le32 rx_tail;
+	__le32 rx_head;
+	__le32 rx_size;
+	u8 tx[SZ_2K];
+	u8 rx[SZ_2K];
+};
+
+static_assert(sizeof(struct glink_spss_descriptor) == 0x1018);
+
+#define SPSS_DESC_ADDR		0x008
+#define SPSS_DESC_SIZE		0x010
+#define SPSS_TX_KICK		0x01c
+#define SPSS_RX_STATUS		0x1000
+#define SPSS_RX_CLEAR		0x1008
+#define SPSS_RX_MASK		0x101c
+#define SPSS_RX_GLINK		BIT(0)
+
 struct qcom_glink_smem {
 	struct device dev;
 
@@ -44,6 +67,8 @@ struct qcom_glink_smem {
 	struct mbox_client mbox_client;
 	struct mbox_chan *mbox_chan;
 
+	struct glink_spss_descriptor *spss;
+	void __iomem *scsr;
 	u32 remote_pid;
 };
 
@@ -82,8 +107,10 @@ static size_t glink_smem_rx_avail(struct qcom_glink_pipe *np)
 		pipe->native.length = len;
 	}
 
-	head = le32_to_cpu(*pipe->head);
-	tail = le32_to_cpu(*pipe->tail);
+	head = le32_to_cpu(READ_ONCE(*pipe->head));
+	tail = le32_to_cpu(READ_ONCE(*pipe->tail));
+	if (head >= np->length || tail >= np->length)
+		return 0;
 
 	if (head < tail)
 		return pipe->native.length - tail + head;
@@ -95,6 +122,7 @@ static void glink_smem_rx_peek(struct qcom_glink_pipe *np,
 			       void *data, unsigned int offset, size_t count)
 {
 	struct glink_smem_pipe *pipe = to_smem_pipe(np);
+	void __iomem *fifo = (__force void __iomem *)pipe->fifo;
 	size_t len;
 	u32 tail;
 
@@ -112,10 +140,10 @@ static void glink_smem_rx_peek(struct qcom_glink_pipe *np,
 
 	len = min_t(size_t, count, pipe->native.length - tail);
 	if (len)
-		memcpy_fromio(data, pipe->fifo + tail, len);
+		memcpy_fromio(data, fifo + tail, len);
 
 	if (len != count)
-		memcpy_fromio(data + len, pipe->fifo, (count - len));
+		memcpy_fromio(data + len, fifo, count - len);
 }
 
 static void glink_smem_rx_advance(struct qcom_glink_pipe *np,
@@ -140,8 +168,10 @@ static size_t glink_smem_tx_avail(struct qcom_glink_pipe *np)
 	u32 tail;
 	u32 avail;
 
-	head = le32_to_cpu(*pipe->head);
-	tail = le32_to_cpu(*pipe->tail);
+	head = le32_to_cpu(READ_ONCE(*pipe->head));
+	tail = le32_to_cpu(READ_ONCE(*pipe->tail));
+	if (head >= np->length || tail >= np->length)
+		return 0;
 
 	if (tail <= head)
 		avail = pipe->native.length - head + tail;
@@ -204,6 +234,11 @@ static void glink_smem_tx_kick(struct qcom_glink_pipe *glink_pipe)
 	struct glink_smem_pipe *pipe = to_smem_pipe(glink_pipe);
 	struct qcom_glink_smem *smem = pipe->smem;
 
+	if (smem->scsr) {
+		writel(BIT(0), smem->scsr + SPSS_TX_KICK);
+		return;
+	}
+
 	mbox_send_message(smem->mbox_chan, NULL);
 	mbox_client_txdone(smem->mbox_chan, 0);
 }
@@ -212,9 +247,144 @@ static irqreturn_t qcom_glink_smem_intr(int irq, void *data)
 {
 	struct qcom_glink_smem *smem = data;
 
+	if (smem->scsr) {
+		if (!(readl(smem->scsr + SPSS_RX_STATUS) & SPSS_RX_GLINK))
+			return IRQ_NONE;
+		writel(SPSS_RX_GLINK, smem->scsr + SPSS_RX_CLEAR);
+	}
+
 	qcom_glink_native_rx(smem->glink);
 
 	return IRQ_HANDLED;
+}
+
+static int glink_smem_init(struct qcom_glink_smem *smem,
+			   struct glink_smem_pipe *tx_pipe,
+			   struct glink_smem_pipe *rx_pipe)
+{
+	struct device *dev = &smem->dev;
+	u32 remote_pid = smem->remote_pid;
+	__le32 *descs;
+	size_t size;
+	int ret;
+
+	ret = qcom_smem_alloc(remote_pid,
+			      SMEM_GLINK_NATIVE_XPRT_DESCRIPTOR, 32);
+	if (ret && ret != -EEXIST) {
+		dev_err(dev, "failed to allocate glink descriptors\n");
+		return ret;
+	}
+
+	descs = qcom_smem_get(remote_pid,
+			      SMEM_GLINK_NATIVE_XPRT_DESCRIPTOR, &size);
+	if (IS_ERR(descs)) {
+		dev_err(dev, "failed to acquire xprt descriptor\n");
+		return PTR_ERR(descs);
+	}
+
+	if (size != 32) {
+		dev_err(dev, "glink descriptor of invalid size\n");
+		return -EINVAL;
+	}
+
+	tx_pipe->tail = &descs[0];
+	tx_pipe->head = &descs[1];
+	rx_pipe->tail = &descs[2];
+	rx_pipe->head = &descs[3];
+
+	ret = qcom_smem_alloc(remote_pid, SMEM_GLINK_NATIVE_XPRT_FIFO_0,
+			      SZ_16K);
+	if (ret && ret != -EEXIST) {
+		dev_err(dev, "failed to allocate TX fifo\n");
+		return ret;
+	}
+
+	tx_pipe->fifo = qcom_smem_get(remote_pid, SMEM_GLINK_NATIVE_XPRT_FIFO_0,
+				      &tx_pipe->native.length);
+	if (IS_ERR(tx_pipe->fifo)) {
+		dev_err(dev, "failed to acquire TX fifo\n");
+		return PTR_ERR(tx_pipe->fifo);
+	}
+
+	smem->mbox_client.dev = &smem->dev;
+	smem->mbox_client.knows_txdone = true;
+	smem->mbox_chan = mbox_request_channel(&smem->mbox_client, 0);
+	if (IS_ERR(smem->mbox_chan))
+		return dev_err_probe(dev, PTR_ERR(smem->mbox_chan),
+				     "failed to acquire IPC channel\n");
+
+	*rx_pipe->tail = 0;
+	*tx_pipe->head = 0;
+
+	return 0;
+}
+
+static int glink_spss_init(struct qcom_glink_smem *smem,
+			   struct glink_smem_pipe *tx, struct glink_smem_pipe *rx)
+{
+	struct device *dev = &smem->dev;
+	struct glink_spss_descriptor *desc;
+	resource_size_t len;
+	phys_addr_t addr;
+	size_t size;
+	int ret;
+
+	if (smem->remote_pid != 8)
+		return -EINVAL;
+	smem->scsr = devm_of_iomap(dev, dev->of_node->parent, 1, &len);
+	if (IS_ERR(smem->scsr))
+		return PTR_ERR(smem->scsr);
+	if (len < SPSS_RX_MASK + sizeof(u32))
+		return -EINVAL;
+
+	ret = qcom_smem_alloc(smem->remote_pid, SMEM_GLINK_NATIVE_XPRT_DESCRIPTOR,
+			      sizeof(*desc));
+	if (ret && ret != -EEXIST)
+		return ret;
+
+	desc = qcom_smem_get(smem->remote_pid, SMEM_GLINK_NATIVE_XPRT_DESCRIPTOR, &size);
+	if (IS_ERR(desc))
+		return PTR_ERR(desc);
+	if (size != sizeof(*desc))
+		return -EINVAL;
+
+	addr = qcom_smem_virt_to_phys(desc);
+	if (!addr)
+		return -EINVAL;
+
+	smem->spss = desc;
+	tx->tail = &desc->tx_tail;
+	tx->head = &desc->tx_head;
+	tx->fifo = desc->tx;
+	tx->native.length = sizeof(desc->tx);
+	rx->tail = &desc->rx_tail;
+	rx->head = &desc->rx_head;
+	rx->fifo = desc->rx;
+	rx->native.length = sizeof(desc->rx);
+
+	desc->tx_size = cpu_to_le32(sizeof(desc->tx));
+	desc->rx_size = cpu_to_le32(sizeof(desc->rx));
+	desc->tx_head = 0;
+	desc->rx_tail = 0;
+	writeq(addr, smem->scsr + SPSS_DESC_ADDR);
+	writel(size, smem->scsr + SPSS_DESC_SIZE);
+
+	return 0;
+}
+
+static void glink_smem_release_transport(struct qcom_glink_smem *smem)
+{
+	struct glink_spss_descriptor *desc = smem->spss;
+
+	if (desc) {
+		/* The SPSS descriptor survives a subsystem restart. */
+		desc->tx_tail = 0;
+		desc->tx_head = 0;
+		desc->rx_tail = 0;
+		desc->rx_head = 0;
+	} else {
+		mbox_free_channel(smem->mbox_chan);
+	}
 }
 
 static void qcom_glink_smem_release(struct device *dev)
@@ -233,8 +403,6 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 	struct qcom_glink *glink;
 	struct device *dev;
 	u32 remote_pid;
-	__le32 *descs;
-	size_t size;
 	int ret;
 
 	smem = kzalloc_obj(*smem);
@@ -270,48 +438,11 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 		goto err_put_dev;
 	}
 
-	ret = qcom_smem_alloc(remote_pid,
-			      SMEM_GLINK_NATIVE_XPRT_DESCRIPTOR, 32);
-	if (ret && ret != -EEXIST) {
-		dev_err(dev, "failed to allocate glink descriptors\n");
-		goto err_put_dev;
-	}
-
-	descs = qcom_smem_get(remote_pid,
-			      SMEM_GLINK_NATIVE_XPRT_DESCRIPTOR, &size);
-	if (IS_ERR(descs)) {
-		dev_err(dev, "failed to acquire xprt descriptor\n");
-		ret = PTR_ERR(descs);
-		goto err_put_dev;
-	}
-
-	if (size != 32) {
-		dev_err(dev, "glink descriptor of invalid size\n");
-		ret = -EINVAL;
-		goto err_put_dev;
-	}
-
-	tx_pipe->tail = &descs[0];
-	tx_pipe->head = &descs[1];
-	rx_pipe->tail = &descs[2];
-	rx_pipe->head = &descs[3];
-
-	ret = qcom_smem_alloc(remote_pid, SMEM_GLINK_NATIVE_XPRT_FIFO_0,
-			      SZ_16K);
-	if (ret && ret != -EEXIST) {
-		dev_err(dev, "failed to allocate TX fifo\n");
-		goto err_put_dev;
-	}
-
-	tx_pipe->fifo = qcom_smem_get(remote_pid, SMEM_GLINK_NATIVE_XPRT_FIFO_0,
-				      &tx_pipe->native.length);
-	if (IS_ERR(tx_pipe->fifo)) {
-		dev_err(dev, "failed to acquire TX fifo\n");
-		ret = PTR_ERR(tx_pipe->fifo);
-		goto err_put_dev;
-	}
-
 	smem->irq = of_irq_get(smem->dev.of_node, 0);
+	if (smem->irq <= 0) {
+		ret = smem->irq ?: -EINVAL;
+		goto err_put_dev;
+	}
 	ret = devm_request_irq(&smem->dev, smem->irq, qcom_glink_smem_intr,
 			       IRQF_NO_SUSPEND | IRQF_NO_AUTOEN,
 			       "glink-smem", smem);
@@ -320,14 +451,13 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 		goto err_put_dev;
 	}
 
-	smem->mbox_client.dev = &smem->dev;
-	smem->mbox_client.knows_txdone = true;
-	smem->mbox_chan = mbox_request_channel(&smem->mbox_client, 0);
-	if (IS_ERR(smem->mbox_chan)) {
-		ret = dev_err_probe(&smem->dev, PTR_ERR(smem->mbox_chan),
-				    "failed to acquire IPC channel\n");
+	if (IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK_SPSS) &&
+	    of_device_is_compatible(node->parent, "qcom,sm8150-spss-pas"))
+		ret = glink_spss_init(smem, tx_pipe, rx_pipe);
+	else
+		ret = glink_smem_init(smem, tx_pipe, rx_pipe);
+	if (ret)
 		goto err_put_dev;
-	}
 
 	rx_pipe->smem = smem;
 	rx_pipe->native.avail = glink_smem_rx_avail;
@@ -338,9 +468,6 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 	tx_pipe->native.avail = glink_smem_tx_avail;
 	tx_pipe->native.write = glink_smem_tx_write;
 	tx_pipe->native.kick = glink_smem_tx_kick;
-
-	*rx_pipe->tail = 0;
-	*tx_pipe->head = 0;
 
 	glink = qcom_glink_native_probe(dev,
 					GLINK_FEATURE_INTENT_REUSE,
@@ -353,12 +480,15 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 
 	smem->glink = glink;
 
+	/* Only bank 0 bit 0 carries GLINK. Bank 1 belongs to QSEE. */
+	if (smem->scsr)
+		writel(GENMASK(3, 1), smem->scsr + SPSS_RX_MASK);
 	enable_irq(smem->irq);
 
 	return smem;
 
 err_free_mbox:
-	mbox_free_channel(smem->mbox_chan);
+	glink_smem_release_transport(smem);
 
 err_put_dev:
 	device_unregister(dev);
@@ -369,13 +499,16 @@ EXPORT_SYMBOL_GPL(qcom_glink_smem_register);
 
 void qcom_glink_smem_unregister(struct qcom_glink_smem *smem)
 {
-	struct qcom_glink *glink = smem->glink;
+	if (!smem)
+		return;
 
 	disable_irq(smem->irq);
+	if (smem->scsr)
+		writel(GENMASK(3, 0), smem->scsr + SPSS_RX_MASK);
 
-	qcom_glink_native_remove(glink);
+	qcom_glink_native_remove(smem->glink);
 
-	mbox_free_channel(smem->mbox_chan);
+	glink_smem_release_transport(smem);
 	device_unregister(&smem->dev);
 }
 EXPORT_SYMBOL_GPL(qcom_glink_smem_unregister);

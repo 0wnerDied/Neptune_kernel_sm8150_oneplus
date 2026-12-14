@@ -64,6 +64,15 @@ config RPMSG_QCOM_GLINK_SMEM
 	  which provides support for using the GLINK communication protocol
 	  over SMEM.
 
+config RPMSG_QCOM_GLINK_SPSS
+	bool "Qualcomm SM8150 secure processor GLINK"
+	depends on RPMSG_QCOM_GLINK_SMEM=y && ARM64
+	help
+	  Support the combined SMEM descriptor and SCSR doorbells used by
+	  the secure processor on SM8150. The on-demand remote processor
+	  driver registers the transport after the firmware has reported
+	  readiness and removes it when the processor stops.
+
 config RPMSG_QCOM_GLINK_SPI
 	tristate
 
