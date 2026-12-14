@@ -57,6 +57,14 @@ enum guacamole_popup_position {
 	POPUP_POSITION_BETWEEN = 2,
 };
 
+enum guacamole_popup_move_state {
+	POPUP_IDLE,
+	POPUP_EXTENDING,
+	POPUP_RETRACTING,
+	POPUP_EXTENSION_STOPPED,
+	POPUP_RETRACTION_STOPPED,
+};
+
 struct guacamole_popup {
 	struct device *dev;
 	struct device *class_dev;
@@ -88,6 +96,7 @@ struct guacamole_popup {
 	bool period_measured;
 	bool extend;
 	bool extended;
+	enum guacamole_popup_move_state move_state;
 	bool moving;
 	bool blocked;
 	bool recover;
@@ -454,6 +463,7 @@ static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, b
 	if (ret)
 		return ret;
 	*started = true;
+	WRITE_ONCE(motor->move_state, extend ? POPUP_EXTENDING : POPUP_RETRACTING);
 	guacamole_popup_report_key(motor, extend ? KEY_F15 : KEY_F18);
 
 	ret = guacamole_popup_wait_endpoint(motor, cal, target, end);
@@ -490,6 +500,9 @@ static void guacamole_popup_move_worker(struct work_struct *work)
 
 	ret = guacamole_popup_move(motor, cal, extend, &started);
 	stop_ret = guacamole_popup_stop_hardware(motor);
+	if (started)
+		WRITE_ONCE(motor->move_state, extend ? POPUP_EXTENSION_STOPPED :
+			   POPUP_RETRACTION_STOPPED);
 	hrtimer_cancel(&motor->watchdog);
 	ret = ret ?: stop_ret;
 	if (started && !ret) {
@@ -679,6 +692,15 @@ static ssize_t hall_calibration_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(hall_calibration);
 
+static ssize_t move_state_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	struct guacamole_popup *motor = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(motor->move_state));
+}
+static DEVICE_ATTR_RO(move_state);
+
 static ssize_t position_show(struct device *dev, struct device_attribute *attr,
 			     char *buf)
 {
@@ -814,6 +836,7 @@ static struct attribute *guacamole_popup_attrs[] = {
 	&dev_attr_hall_calibration.attr,
 	&dev_attr_hall_data.attr,
 	&dev_attr_infrared_shut_down_state.attr,
+	&dev_attr_move_state.attr,
 	&dev_attr_position.attr,
 	NULL,
 };
