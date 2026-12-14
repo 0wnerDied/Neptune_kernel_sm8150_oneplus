@@ -7,6 +7,7 @@
 #include <linux/debugfs.h>
 #include <linux/err.h>
 #include <linux/module.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/random.h>
 #include <linux/slab.h>
@@ -892,6 +893,89 @@ static void socinfo_debugfs_init(struct qcom_socinfo *qcom_socinfo,
 static void socinfo_debugfs_exit(struct qcom_socinfo *qcom_socinfo) {  }
 #endif /* CONFIG_DEBUG_FS */
 
+static const struct socinfo *oneplus_socinfo(void)
+{
+	const struct socinfo *info;
+	size_t size;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
+	if (IS_ERR(info))
+		return info;
+	if (size < offsetofend(struct socinfo, nproduct_id))
+		return ERR_PTR(-EINVAL);
+
+	return info;
+}
+
+static DEVICE_STRING_ATTR_RO(hw_platform, 0444, "MTP");
+
+static ssize_t platform_version_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	const struct socinfo *info = oneplus_socinfo();
+
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+
+	return sysfs_emit(buf, "%u\n", le32_to_cpu(info->plat_ver));
+}
+static DEVICE_ATTR_RO(platform_version);
+
+static ssize_t platform_subtype_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	static const char * const subtypes[] = {
+		"Unknown", "charm", "strange", "strange_2a",
+	};
+	const struct socinfo *info = oneplus_socinfo();
+	u32 subtype;
+
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+
+	subtype = le32_to_cpu(info->hw_plat_subtype);
+	return sysfs_emit(buf, "%s\n", subtype < ARRAY_SIZE(subtypes) ?
+			  subtypes[subtype] : "Invalid");
+}
+static DEVICE_ATTR_RO(platform_subtype);
+
+static ssize_t platform_subtype_id_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	const struct socinfo *info = oneplus_socinfo();
+
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+
+	return sysfs_emit(buf, "%u\n", le32_to_cpu(info->hw_plat_subtype));
+}
+static DEVICE_ATTR_RO(platform_subtype_id);
+
+static ssize_t nproduct_id_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	const struct socinfo *info = oneplus_socinfo();
+
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+
+	return sysfs_emit(buf, "0x%x\n", le32_to_cpu(info->nproduct_id));
+}
+static DEVICE_ATTR_RO(nproduct_id);
+
+static struct attribute *oneplus_socinfo_attrs[] = {
+	&dev_attr_hw_platform.attr.attr,
+	&dev_attr_platform_version.attr,
+	&dev_attr_platform_subtype.attr,
+	&dev_attr_platform_subtype_id.attr,
+	&dev_attr_nproduct_id.attr,
+	NULL,
+};
+
+static const struct attribute_group oneplus_socinfo_group = {
+	.attrs = oneplus_socinfo_attrs,
+};
+
 static int qcom_socinfo_probe(struct platform_device *pdev)
 {
 	struct qcom_socinfo *qs;
@@ -927,6 +1011,14 @@ static int qcom_socinfo_probe(struct platform_device *pdev)
 		if (!qs->attr.serial_number)
 			return -ENOMEM;
 	}
+
+	/* The OnePlus sensor registry selects its configuration by MTP subtype. */
+	if (oneplus_sm8150_machine() &&
+	    item_size >= offsetofend(struct socinfo, nproduct_id) &&
+	    !SOCINFO_MAJOR(le32_to_cpu(info->fmt)) &&
+	    SOCINFO_MINOR(le32_to_cpu(info->fmt)) >= 13 &&
+	    le32_to_cpu(info->hw_plat) == QCOM_BOARD_ID_MTP)
+		qs->attr.custom_attr_group = &oneplus_socinfo_group;
 
 	qs->soc_dev = soc_device_register(&qs->attr);
 	if (IS_ERR(qs->soc_dev))
