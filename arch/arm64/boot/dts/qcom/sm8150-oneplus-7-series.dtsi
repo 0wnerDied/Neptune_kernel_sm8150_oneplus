@@ -3116,3 +3116,4 @@
 #include "sm8150-oneplus-guacamole-bluetooth.dtsi"
 #include "sm8150-oneplus-guacamole-listen.dtsi"
 #include "sm8150-oneplus-guacamole-npu.dtsi"
+#include "sm8150-oneplus-memlat.dtsi"

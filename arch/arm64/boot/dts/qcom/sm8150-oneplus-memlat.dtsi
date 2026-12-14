@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (c) 2018-2019, The Linux Foundation. All rights reserved. */
+
+&llcc_pmu {
+	qcom,cpu0-cpu-l3-lat {
+		compatible = "qcom,sm8150-memlat";
+		qcom,cpulist = <&cpu0>, <&cpu1>, <&cpu2>, <&cpu3>;
+		qcom,cachemiss-ev = <0x17>;
+		interconnects = <&osm_l3 MASTER_OSM_L3_APPS
+				 &osm_l3 SLAVE_OSM_L3>;
+		qcom,core-dev-table-v1 =
+			< 300000  300000000>,
+			< 480000  403200000>,
+			< 672000  480000000>,
+			< 768000  576000000>,
+			< 864000  672000000>,
+			< 979200  768000000>,
+			<1075200  864000000>,
+			<1267200  960000000>;
+		qcom,core-dev-table-v2 =
+			< 300000  300000000>,
+			< 499200  403200000>,
+			< 576000  499200000>,
+			< 672000  614400000>,
+			< 768000  710400000>,
+			< 940800  806400000>,
+			<1036800  902400000>,
+			<1113600  998400000>,
+			<1209600 1075280000>,
+			<1305600 1171200000>,
+			<1382400 1267200000>,
+			<1478400 1344000000>,
+			<1632000 1536000000>,
+			<1785600 1612800000>;
+	};
+
+	qcom,cpu4-cpu-l3-lat {
+		compatible = "qcom,sm8150-memlat";
+		qcom,cpulist = <&cpu4>, <&cpu5>, <&cpu6>;
+		qcom,cachemiss-ev = <0x17>;
+		interconnects = <&osm_l3 MASTER_OSM_L3_APPS
+				 &osm_l3 SLAVE_OSM_L3>;
+		qcom,core-dev-table-v1 =
+			< 300000  300000000>,
+			< 768000  576000000>,
+			<1152000  768000000>,
+			<1344000  960000000>,
+			<1689600 1228800000>,
+			<2016000 1344000000>;
+		qcom,core-dev-table-v2 =
+			< 300000  300000000>,
+			< 825600  614400000>,
+			<1171200  806400000>,
+			<1401600  998400000>,
+			<1708800 1267200000>,
+			<2016000 1344000000>,
+			<2419200 1536000000>,
+			<2841600 1612800000>;
+	};
+
+	qcom,cpu7-cpu-l3-lat {
+		compatible = "qcom,sm8150-memlat";
+		qcom,cpulist = <&cpu7>;
+		qcom,cachemiss-ev = <0x17>;
+		interconnects = <&osm_l3 MASTER_OSM_L3_APPS
+				 &osm_l3 SLAVE_OSM_L3>;
+		qcom,core-dev-table-v1 =
+			< 300000  300000000>,
+			< 768000  576000000>,
+			<1152000  768000000>,
+			<1344000  960000000>,
+			<1689600 1228800000>,
+			<2016000 1344000000>;
+		qcom,core-dev-table-v2 =
+			< 300000  300000000>,
+			< 825600  614400000>,
+			<1171200  806400000>,
+			<1401600  998400000>,
+			<1708800 1267200000>,
+			<2016000 1344000000>,
+			<2419200 1536000000>,
+			<2841600 1612000000>;
+	};
+
+	qcom,cpu0-cpu-llcc-lat {
+		compatible = "qcom,sm8150-memlat";
+		qcom,cpulist = <&cpu0>, <&cpu1>, <&cpu2>, <&cpu3>;
+		qcom,cachemiss-ev = <0x2a>;
+		interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+				 &gem_noc SLAVE_LLCC QCOM_ICC_TAG_ACTIVE_ONLY>;
+		qcom,core-dev-table-v1 =
+			< 300000  150000000>,
+			< 768000  200000000>,
+			<1075200  403000000>,
+			<1267200  403000000>;
+		qcom,core-dev-table-v2 =
+			< 300000  150000000>,
+			< 768000  300000000>,
+			<1478400  466000000>,
+			<1632000  600000000>;
+	};
+
+	qcom,cpu4-cpu-llcc-lat {
+		compatible = "qcom,sm8150-memlat";
+		qcom,cpulist = <&cpu4>, <&cpu5>, <&cpu6>, <&cpu7>;
+		qcom,cachemiss-ev = <0x2a>;
+		interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+				 &gem_noc SLAVE_LLCC QCOM_ICC_TAG_ACTIVE_ONLY>;
+		qcom,core-dev-table-v1 =
+			< 300000  150000000>,
+			< 576000  200000000>,
+			< 768000  403000000>,
+			< 960000  403000000>,
+			<1248000  533000000>,
+			<1728000  666000000>,
+			<2016000  777000000>;
+		qcom,core-dev-table-v2 =
+			< 300000  150000000>,
+			< 710400  300000000>,
+			<1056000  466000000>,
+			<1286400  600000000>,
+			<1804800  806000000>,
+			<2649600  933000000>,
+			<3000000 1000000000>;
+	};
+
+	qcom,cpu0-llcc-ddr-lat {
+		compatible = "qcom,sm8150-memlat";
+		qcom,cpulist = <&cpu0>, <&cpu1>, <&cpu2>, <&cpu3>;
+		qcom,cachemiss-ev = <0x1000>;
+		interconnects = <&mc_virt MASTER_LLCC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ACTIVE_ONLY>;
+		qcom,core-dev-table-v1 =
+			< 300000  200000000>,
+			< 768000  451000000>,
+			<1075200  547000000>,
+			<1267200  768000000>;
+		qcom,core-dev-table-v2 =
+			< 300000  200000000>,
+			< 768000  451000000>,
+			<1113600  547000000>,
+			<1478400  768000000>,
+			<1632000 1017000000>;
+	};
+
+	qcom,cpu4-llcc-ddr-lat {
+		compatible = "qcom,sm8150-memlat";
+		qcom,cpulist = <&cpu4>, <&cpu5>, <&cpu6>, <&cpu7>;
+		qcom,cachemiss-ev = <0x1000>;
+		interconnects = <&mc_virt MASTER_LLCC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ACTIVE_ONLY>;
+		qcom,core-dev-table-v1 =
+			< 300000  200000000>,
+			< 576000  451000000>,
+			< 768000  547000000>,
+			< 960000  768000000>,
+			<1248000 1017000000>,
+			<1728000 1555000000>,
+			<2016000 1804000000>,
+			<2054400 2092000000>;
+		qcom,core-dev-table-v2 =
+			< 300000  200000000>,
+			< 710400  451000000>,
+			< 825600  547000000>,
+			<1056000  768000000>,
+			<1286400 1017000000>,
+			<1612800 1353000000>,
+			<1804800 1555000000>,
+			<2649600 1804000000>,
+			<3000000 2092000000>;
+	};
+};
