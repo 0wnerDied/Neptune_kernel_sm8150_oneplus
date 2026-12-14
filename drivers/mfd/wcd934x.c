@@ -123,7 +123,6 @@ static const struct regmap_config wcd934x_regmap_config = {
 	.val_bits = 8,
 	.cache_type = REGCACHE_MAPLE,
 	.max_register = 0xffff,
-	.can_multi_write = true,
 	.ranges = wcd934x_ranges,
 	.num_ranges = ARRAY_SIZE(wcd934x_ranges),
 	.volatile_reg = wcd934x_is_volatile_register,
