@@ -434,7 +434,7 @@ is passed by the scheduler to the governor callback which causes the frequency
 to go up to the allowed maximum immediately and then draw back to the value
 returned by the above formula over time.
 
-This governor exposes only one tunable:
+The standard schedutil control is available for every policy.
 
 ``rate_limit_us``
 	Minimum time (in microseconds) that has to pass between two consecutive
@@ -443,6 +443,11 @@ This governor exposes only one tunable:
 
 	The purpose of this tunable is to reduce the scheduler context overhead
 	of the governor which might be excessive without it.
+
+On the OnePlus 7 series, ``up_rate_limit_us`` and ``down_rate_limit_us``
+set independent minimum intervals for increases and decreases. Writing
+``rate_limit_us`` sets both intervals. Reading it returns the shorter interval,
+which determines when the governor may next evaluate a change.
 
 This governor generally is regarded as a replacement for the older `ondemand`_
 and `conservative`_ governors (described below), as it is simpler and more
