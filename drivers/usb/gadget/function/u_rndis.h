@@ -28,6 +28,7 @@
  *                If false, the RNDIS function will register the net_device
  *                during its own bind phase.
  * @gsi_rndis: Use the Android gsi.rndis compatibility profile.
+ * @android_dev: Android function device exposing the RNDIS host address.
  * @rndis_interf_group: ConfigFS group for RNDIS interface.
  * @rndis_os_desc: USB OS descriptor for RNDIS.
  * @rndis_ext_compat_id: Extended compatibility ID.
@@ -46,6 +47,7 @@ struct f_rndis_opts {
 	int				bind_count;
 	bool				borrowed_net;
 	bool				gsi_rndis;
+	struct device			*android_dev;
 
 	struct config_group		*rndis_interf_group;
 	struct usb_os_desc		rndis_os_desc;

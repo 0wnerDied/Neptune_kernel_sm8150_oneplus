@@ -17,9 +17,11 @@
 #include <linux/module.h>
 #include <linux/device.h>
 #include <linux/etherdevice.h>
+#include <linux/hex.h>
 
 #include <linux/atomic.h>
 
+#include <linux/usb/android_configfs_uevent.h>
 #include <linux/usb/gadget.h>
 
 #include "u_ether.h"
@@ -886,10 +888,74 @@ static const struct config_item_type gsi_rndis_func_type = {
 	.ct_owner	= THIS_MODULE,
 };
 
+static ssize_t ethaddr_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct f_rndis_opts *opts = dev_get_drvdata(dev);
+	u8 addr[ETH_ALEN];
+
+	guard(mutex)(&opts->lock);
+	gether_get_host_addr_u8(opts->net, addr);
+	return sysfs_emit(buf, "%pM\n", addr);
+}
+
+static ssize_t ethaddr_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t len)
+{
+	struct f_rndis_opts *opts = dev_get_drvdata(dev);
+	u8 addr[ETH_ALEN];
+
+	if (len != MAC_ADDR_STR_LEN &&
+	    (len != MAC_ADDR_STR_LEN + 1 || buf[len - 1] != '\n'))
+		return -EINVAL;
+	if (!mac_pton(buf, addr) || !is_valid_ether_addr(addr))
+		return -EINVAL;
+
+	return rndis_opts_host_addr_store(&opts->func_inst.group.cg_item,
+					  buf, len);
+}
+
+static struct device_attribute dev_attr_ethaddr =
+	__DEVICE_ATTR_RW_MODE(ethaddr, 0660);
+
+static struct attribute *rndis_dev_attrs[] = {
+	&dev_attr_ethaddr.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(rndis_dev);
+
 static int gsi_rndis_set_inst_name(struct usb_function_instance *fi,
 				   const char *name)
 {
-	return strcmp(name, "rndis") ? -EINVAL : 0;
+	struct f_rndis_opts *opts = container_of(fi, struct f_rndis_opts,
+						 func_inst);
+	struct device *dev;
+	int ret;
+
+	if (strcmp(name, "rndis"))
+		return -EINVAL;
+
+	dev = android_create_function_device("f_rndis", opts, rndis_dev_groups);
+	if (IS_ERR(dev)) {
+		if (PTR_ERR(dev) == -ENODEV || PTR_ERR(dev) == -EEXIST)
+			return 0;
+		return PTR_ERR(dev);
+	}
+
+	/*
+	 * The Android init.usb.rc action runs before vendor init creates
+	 * gsi.rndis. Apply its system:system ownership to ethaddr alone.
+	 */
+	if (IS_BUILTIN(CONFIG_USB_F_RNDIS)) {
+		ret = sysfs_file_change_owner(&dev->kobj, "ethaddr",
+					      KUIDT_INIT(1000), KGIDT_INIT(1000));
+		if (ret) {
+			android_remove_function_device(dev);
+			return ret;
+		}
+	}
+	opts->android_dev = dev;
+	return 0;
 }
 
 static void rndis_free_inst(struct usb_function_instance *f)
@@ -897,6 +963,7 @@ static void rndis_free_inst(struct usb_function_instance *f)
 	struct f_rndis_opts *opts;
 
 	opts = container_of(f, struct f_rndis_opts, func_inst);
+	android_remove_function_device(opts->android_dev);
 	if (!opts->borrowed_net) {
 		if (device_is_registered(&opts->net->dev))
 			gether_cleanup(netdev_priv(opts->net));

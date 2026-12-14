@@ -144,7 +144,6 @@ ATTRIBUTE_GROUPS(android_usb);
 
 static struct class android_usb_class = {
 	.name = "android_usb",
-	.dev_groups = android_usb_groups,
 };
 
 int android_class_create(void)
@@ -173,8 +172,10 @@ int android_device_create(struct android_uevent_opts *opts)
 	if (opts->device_id < 0)
 		return opts->device_id;
 
-	dev = device_create(&android_usb_class, NULL, MKDEV(0, 0),
-			       opts, "android%d", opts->device_id);
+	/* Only gadget devices carry android_uevent_opts as driver data. */
+	dev = device_create_with_groups(&android_usb_class, NULL, MKDEV(0, 0),
+					opts, android_usb_groups, "android%d",
+					opts->device_id);
 
 	spin_lock_irqsave(&opts_lock, flags);
 	if (IS_ERR(dev)) {
