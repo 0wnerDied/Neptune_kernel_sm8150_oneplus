@@ -696,8 +696,11 @@ static vm_fault_t kgsl_contiguous_vmfault(struct kgsl_memdesc *memdesc,
 }
 
 static void _dma_cache_op(struct device *dev, struct page *page,
-		unsigned int op)
+			  u64 index, u64 offset, u64 end, unsigned int op)
 {
+	u64 base = index << PAGE_SHIFT;
+	unsigned int start = max(offset, base) - base;
+	unsigned int stop = min_t(u64, end - base, PAGE_SIZE);
 	struct scatterlist sgl;
 
 	/* Skip cache maintenance for the shared zero page. */
@@ -705,8 +708,8 @@ static void _dma_cache_op(struct device *dev, struct page *page,
 		return;
 
 	sg_init_table(&sgl, 1);
-	sg_set_page(&sgl, page, PAGE_SIZE, 0);
-	sg_dma_address(&sgl) = page_to_phys(page);
+	sg_set_page(&sgl, page, stop - start, start);
+	sg_dma_address(&sgl) = sg_phys(&sgl);
 
 	/*
 	 * APIs for Cache Maintenance Operations are updated in kernel
@@ -764,13 +767,15 @@ int kgsl_cache_range_op(struct kgsl_memdesc *memdesc, uint64_t offset,
 		struct sg_page_iter iter;
 
 		for_each_sgtable_page(memdesc->sgt, &iter, first) {
-			_dma_cache_op(memdesc->dev, sg_page_iter_page(&iter), op);
+			_dma_cache_op(memdesc->dev, sg_page_iter_page(&iter),
+				      first, offset, offset + size, op);
 			if (first++ == last)
 				break;
 		}
 	} else {
 		for (; first <= last && first < memdesc->page_count; first++)
-			_dma_cache_op(memdesc->dev, memdesc->pages[first], op);
+			_dma_cache_op(memdesc->dev, memdesc->pages[first],
+				      first, offset, offset + size, op);
 	}
 
 	return 0;
