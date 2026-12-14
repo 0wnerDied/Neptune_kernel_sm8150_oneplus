@@ -3756,15 +3756,24 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 			return dev_err_probe(rdev, err, "cannot select CDSP stream IDs\n");
 	}
 
-	if (of_reserved_mem_device_init_by_idx(rdev, rdev->of_node, 0))
-		dev_info(rdev, "no reserved DMA memory for FASTRPC\n");
-
 	vmcount = of_property_read_variable_u32_array(rdev->of_node,
 				"qcom,vmids", &vmids[0], 0, FASTRPC_MAX_VMIDS);
 	if (vmcount < 0)
 		vmcount = 0;
 	else if (!qcom_scm_is_available())
 		return -EPROBE_DEFER;
+
+	/* Reserved memory setup checks the coherent mask of the RPMsg device. */
+	err = dma_coerce_mask_and_coherent(rdev, DMA_BIT_MASK(32));
+	if (err)
+		return err;
+
+	if (of_property_present(rdev->of_node, "memory-region")) {
+		err = devm_of_reserved_mem_device_init(rdev);
+		if (err)
+			dev_warn(rdev, "cannot attach reserved DMA memory: %pe\n",
+				 ERR_PTR(err));
+	}
 
 	data = kzalloc_obj(*data);
 	if (!data)
@@ -3826,9 +3835,6 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		return -EINVAL;
 	}
 
-	err = dma_coerce_mask_and_coherent(rdev, DMA_BIT_MASK(32));
-	if (err)
-		goto err_deregister_fdev;
 	dev_set_drvdata(&rpdev->dev, data);
 
 	err = of_platform_populate(rdev->of_node, NULL, NULL, rdev);
