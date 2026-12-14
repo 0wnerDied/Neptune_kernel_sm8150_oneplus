@@ -251,6 +251,12 @@ static const struct regmap_config spmi_regmap_config = {
 	.fast_io	= true,
 };
 
+static const struct of_dev_auxdata guacamole_rtc_auxdata[] = {
+	OF_DEV_AUXDATA("qcom,pm8941-rtc", 0x6000,
+		       "c440000.qcom,spmi:qcom,pm8150@0:qcom,pm8150_rtc", NULL),
+	{},
+};
+
 static const struct of_dev_auxdata guacamole_smb5_auxdata[] = {
 	OF_DEV_AUXDATA("qcom,pm8150b-charger", 0x1000,
 		       "c440000.qcom,spmi:qcom,pm8150b@2:qcom,qpnp-smb5", NULL),
@@ -265,26 +271,33 @@ static void pmic_spmi_depopulate(void *data)
 static int pmic_spmi_populate(struct spmi_device *sdev)
 {
 	struct device *dev = &sdev->dev;
-	struct device_node *charger __free(device_node) = NULL;
+	struct device_node *child __free(device_node) = NULL;
+	const struct of_dev_auxdata *auxdata;
 	u32 reg;
 	int ret;
 
-	if (!oneplus_sm8150_machine() ||
-	    !of_device_is_compatible(dev->of_node, "qcom,pm8150b") ||
-	    strcmp(dev_name(dev), "spmi0-02"))
+	if (!oneplus_sm8150_machine())
 		return devm_of_platform_populate(dev);
 
-	charger = of_get_compatible_child(dev->of_node, "qcom,pm8150b-charger");
-	if (!charger || of_property_read_u32(charger, "reg", &reg) ||
-	    reg != guacamole_smb5_auxdata[0].phys_addr)
+	if (!strcmp(dev_name(dev), "spmi0-00") &&
+	    of_device_is_compatible(dev->of_node, "qcom,pm8150"))
+		auxdata = guacamole_rtc_auxdata;
+	else if (!strcmp(dev_name(dev), "spmi0-02") &&
+		 of_device_is_compatible(dev->of_node, "qcom,pm8150b"))
+		auxdata = guacamole_smb5_auxdata;
+	else
+		return devm_of_platform_populate(dev);
+
+	child = of_get_compatible_child(dev->of_node, auxdata->compatible);
+	if (!child || of_property_read_u32(child, "reg", &reg) ||
+	    reg != auxdata->phys_addr)
 		return devm_of_platform_populate(dev);
 
 	ret = devm_add_action(dev, pmic_spmi_depopulate, dev);
 	if (ret)
 		return ret;
 
-	return of_platform_populate(dev->of_node, NULL, guacamole_smb5_auxdata,
-				    dev);
+	return of_platform_populate(dev->of_node, NULL, auxdata, dev);
 }
 
 static int pmic_spmi_probe(struct spmi_device *sdev)
