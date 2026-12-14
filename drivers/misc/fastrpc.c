@@ -7,6 +7,7 @@
 #include <linux/compat.h>
 #include <linux/device.h>
 #include <linux/dma-buf.h>
+#include <linux/dma-buf/ion-cdsp.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
 #include <linux/hashtable.h>
@@ -395,6 +396,7 @@ struct fastrpc_user {
 	bool is_secure_dev;
 	bool legacy;
 	bool dsp_initialized;
+	bool cdsp_nomap_allowed;
 	bool wake_enabled;
 	bool profile;
 	/* Lock for lists */
@@ -479,9 +481,8 @@ static void fastrpc_free_map(struct kref *ref)
 		dma_buf_unmap_attachment_unlocked(map->attach, map->table,
 						  DMA_BIDIRECTIONAL);
 		dma_buf_detach(map->buf, map->attach);
-		dma_buf_put(map->buf);
 	}
-
+	dma_buf_put(map->buf);
 	kfree(map);
 }
 
@@ -1151,6 +1152,24 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd, u64 len, u32 attr
 		goto get_err;
 	}
 
+	/*
+	 * The CDSP carveout is already assigned to the DSP. Retain the
+	 * exporter reference until the DSP releases the handle, without
+	 * creating a CPU mapping or adding a session ID to the address.
+	 */
+	if (fl->legacy && is_handle && (attr & FASTRPC_LEGACY_ATTR_NOMAP)) {
+		phys_addr_t addr;
+		size_t size;
+
+		err = ion_cdsp_get_phys(map->buf, &addr, &size);
+		if (err)
+			goto attach_err;
+		map->dma_addr = addr;
+		map->size = size;
+		map->len = len;
+		goto publish;
+	}
+
 	map->attach = dma_buf_attach(map->buf, sess->dev);
 	if (IS_ERR(map->attach)) {
 		dev_dbg(sess->dev, "Failed to attach dmabuf\n");
@@ -1210,8 +1229,8 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd, u64 len, u32 attr
 			goto unmap_err;
 		}
 	}
+publish:
 	map->attr = attr;
-
 	spin_lock(&fl->lock);
 	list_add_tail(&map->node, &fl->maps);
 	hash_add(fl->map_hash, &map->fd_node, map->fd);
@@ -1318,6 +1337,12 @@ static int fastrpc_create_maps(struct fastrpc_invoke_ctx *ctx)
 		if (arg->fd == -1 || (!arg->fd && !fl->legacy) ||
 		    (!arg->length && !(fl->legacy && handle)))
 			continue;
+
+		if (fl->legacy && handle && (arg->attr & FASTRPC_LEGACY_ATTR_NOMAP)) {
+			if (!fl->cdsp_nomap_allowed)
+				return -EACCES;
+			attr = FASTRPC_LEGACY_ATTR_NOMAP;
+		}
 
 		if (handle)
 			err = fastrpc_map_attach(fl, arg->fd, arg->length, attr, true,
@@ -1531,6 +1556,9 @@ static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
 				err = -EINVAL;
 				goto bail;
 			}
+			/* NOMAP carries the length in dma.len only on the wire. */
+			if (ctx->fl->legacy && (ctx->maps[i]->attr & FASTRPC_LEGACY_ATTR_NOMAP))
+				pages[i].size = 0;
 		}
 		rpra[i].dma.fd = ctx->args[i].fd;
 		rpra[i].dma.len = ctx->args[i].length;
@@ -2850,8 +2878,13 @@ static int fastrpc_legacy_init_process(struct fastrpc_user *fl, unsigned int cmd
 		err = -ENOTTY;
 		break;
 	}
-	if (!err)
+	if (!err) {
+		fl->cdsp_nomap_allowed = init.init.flags == FASTRPC_LEGACY_INIT_CREATE &&
+					 fl->is_secure_dev &&
+					 fl->cctx->domain_id == CDSP_DOMAIN_ID &&
+					 !(init.attrs & FASTRPC_MODE_UNSIGNED_MODULE);
 		fl->dsp_initialized = true;
+	}
 
 unlock:
 	mutex_unlock(&fl->mutex);
@@ -2989,8 +3022,17 @@ static noinline int fastrpc_legacy_copy_args(const struct fastrpc_legacy_invoke 
 			if (arg->attr & ~(FASTRPC_LEGACY_ATTR_NOVA |
 					  FASTRPC_LEGACY_ATTR_NON_COHERENT |
 					  FASTRPC_LEGACY_ATTR_COHERENT |
-					  FASTRPC_LEGACY_ATTR_KEEP_MAP))
+					  FASTRPC_LEGACY_ATTR_KEEP_MAP |
+					  FASTRPC_LEGACY_ATTR_NOMAP))
 				return -EOPNOTSUPP;
+			if (arg->attr & FASTRPC_LEGACY_ATTR_NOMAP) {
+				if (i < nbufs || i >= nbufs + REMOTE_SCALARS_INHANDLES(inv->sc) ||
+				    inv->handle <= FASTRPC_MAX_STATIC_HANDLE ||
+				    arg->attr != (FASTRPC_LEGACY_ATTR_NOVA |
+						  FASTRPC_LEGACY_ATTR_NOMAP) ||
+				    arg->fd <= 0 || !arg->length)
+					return -EINVAL;
+			}
 			if (i >= nbufs && (!arg->fd || arg->ptr > U32_MAX ||
 					   arg->length > U32_MAX))
 				return -EINVAL;
