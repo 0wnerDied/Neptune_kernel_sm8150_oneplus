@@ -1617,6 +1617,10 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	/* Disable/save vblank irq handling */
 	drm_crtc_vblank_off(crtc);
 
+	/* The queued vblank disable still needs the encoder's CRTC. */
+	if (crtc->legacy_output_fence_property)
+		flush_workqueue(kms->base.wq);
+
 	drm_for_each_encoder_mask(encoder, crtc->dev,
 				  old_crtc_state->encoder_mask) {
 		/* in video mode, we hold an extra bandwidth reference
