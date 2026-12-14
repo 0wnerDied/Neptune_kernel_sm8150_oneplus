@@ -938,6 +938,14 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 			DSI_CMD_DMA_CTRL_FROM_FRAME_BUFFER |
 			DSI_CMD_DMA_CTRL_LOW_POWER);
 
+	if (!msm_host->id && msm_host->fixed_byte_clk_rate && oneplus_sm8150_machine()) {
+		/* The SM8150 command stream uses embedded DMA without watermarks. */
+		data = dsi_read(msm_host, REG_DSI_DMA_FIFO_CTRL);
+		dsi_write(msm_host, REG_DSI_DMA_FIFO_CTRL,
+			  data | DSI_DMA_FIFO_CTRL_READ_WATERMARK_DISABLE |
+			  DSI_DMA_FIFO_CTRL_WRITE_WATERMARK_DISABLE);
+	}
+
 	data = 0;
 	/* Always assume dedicated TE pin */
 	data |= DSI_TRIG_CTRL_TE;

@@ -206,6 +206,10 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 	</reg32>
 	<reg32 offset="0x00044" name="DMA_BASE"/>
 	<reg32 offset="0x00048" name="DMA_LEN"/>
+	<reg32 offset="0x0004c" name="DMA_FIFO_CTRL">
+		<bitfield name="READ_WATERMARK_DISABLE" pos="16" type="boolean"/>
+		<bitfield name="WRITE_WATERMARK_DISABLE" pos="20" type="boolean"/>
+	</reg32>
 	<reg32 offset="0x00054" name="CMD_MDP_STREAM0_CTRL">
 		<bitfield name="DATA_TYPE" low="0" high="5" type="uint"/>
 		<bitfield name="VIRTUAL_CHANNEL" low="8" high="9" type="uint"/>
