@@ -1986,6 +1986,21 @@ static int kgsl_pwrctrl_clk_set_rate(struct clk *grp_clk, unsigned int freq,
 	return ret;
 }
 
+u32 kgsl_pwrctrl_freq_to_level(const struct kgsl_pwrctrl *pwr, u64 freq, u32 flags)
+{
+	u32 level = 0;
+
+	/* KGSL lists power levels in descending frequency order. */
+	while (level + 1 < pwr->num_pwrlevels && pwr->pwrlevels[level].gpu_freq > freq)
+		level++;
+
+	if (!(flags & DEVFREQ_FLAG_LEAST_UPPER_BOUND) && level &&
+	    pwr->pwrlevels[level].gpu_freq < freq)
+		level--;
+
+	return level;
+}
+
 /*
  * pmqos_max_notifier_call - Callback function registered to receive qos max
  * frequency events.
@@ -1999,30 +2014,19 @@ static int pmqos_max_notifier_call(struct notifier_block *nb, unsigned long val,
 {
 	struct kgsl_pwrctrl *pwr = container_of(nb, struct kgsl_pwrctrl, nb_max);
 	struct kgsl_device *device = container_of(pwr, struct kgsl_device, pwrctrl);
-	u32 max_freq = val * 1000;
-	int level;
+	u32 level;
 
-	if (device->host_based_dcvs && !device->pwrscale.devfreq_enabled)
-		return NOTIFY_DONE;
-
-	for (level = pwr->num_pwrlevels - 1; level >= 0; level--) {
-		/* get nearest power level with a maximum delta of 5MHz */
-		if (abs(pwr->pwrlevels[level].gpu_freq - max_freq) < 5000000)
-			break;
-	}
-
-	if (level < 0)
-		return NOTIFY_DONE;
-
-	if (level == pwr->pmqos_max_pwrlevel)
+	level = kgsl_pwrctrl_freq_to_level(pwr, (u64)val * HZ_PER_KHZ,
+					   DEVFREQ_FLAG_LEAST_UPPER_BOUND);
+	if (level == READ_ONCE(pwr->pmqos_max_pwrlevel))
 		return NOTIFY_OK;
 
-	pwr->pmqos_max_pwrlevel = level;
+	WRITE_ONCE(pwr->pmqos_max_pwrlevel, level);
+	trace_kgsl_thermal_constraint(pwr->pwrlevels[level].gpu_freq);
 
-	trace_kgsl_thermal_constraint(max_freq);
-
-	/* Apply the constraints only if first boot is done */
-	if (!device->ftbl->is_first_boot_done(device))
+	/* Defer hardware changes until firmware loading has released the mutex. */
+	if (!device->ftbl->is_first_boot_done(device) ||
+	    (device->host_based_dcvs && !device->pwrscale.devfreq_enabled))
 		return NOTIFY_OK;
 
 	kgsl_mutex_lock(&device->mutex);

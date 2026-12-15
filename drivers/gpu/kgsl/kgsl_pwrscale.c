@@ -230,16 +230,15 @@ static int kgsl_devfreq_target(struct device *dev, unsigned long *freq, u32 flag
 {
 	struct kgsl_device *device = dev_get_drvdata(dev);
 	struct kgsl_pwrctrl *pwr;
-	int level;
-	unsigned int i;
-	unsigned long cur_freq, rec_freq;
-	struct kgsl_pwrscale *pwrscale = &device->pwrscale;
+	struct kgsl_pwrscale *pwrscale;
+	u32 level;
 
 	if (device == NULL)
 		return -ENODEV;
 	if (freq == NULL)
 		return -EINVAL;
 
+	pwrscale = &device->pwrscale;
 	if (!pwrscale->devfreq_enabled) {
 		/*
 		 * When we try to use performance governor, this function
@@ -255,22 +254,11 @@ static int kgsl_devfreq_target(struct device *dev, unsigned long *freq, u32 flag
 	}
 	pwr = &device->pwrctrl;
 
-	rec_freq = *freq;
+	level = kgsl_pwrctrl_freq_to_level(pwr, *freq, flags);
 
 	kgsl_mutex_lock(&device->mutex);
-	cur_freq = kgsl_pwrctrl_active_freq(pwr);
-	level = pwr->active_pwrlevel;
-
-	/* If the governor recommends a new frequency, update it here */
-	if (rec_freq != cur_freq) {
-		for (i = 0; i < pwr->num_pwrlevels; i++)
-			if (rec_freq == pwr->pwrlevels[i].gpu_freq) {
-				level = i;
-				break;
-			}
-		if (level != pwr->active_pwrlevel)
-			kgsl_pwrctrl_pwrlevel_change(device, level);
-	}
+	if (level != pwr->active_pwrlevel)
+		kgsl_pwrctrl_pwrlevel_change(device, level);
 
 	*freq = kgsl_pwrctrl_active_freq(pwr);
 

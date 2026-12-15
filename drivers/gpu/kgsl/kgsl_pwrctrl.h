@@ -232,6 +232,8 @@ void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *device,
 int kgsl_pwrctrl_init_sysfs(struct kgsl_device *device);
 int kgsl_pwrctrl_change_state(struct kgsl_device *device, int state);
 
+u32 kgsl_pwrctrl_freq_to_level(const struct kgsl_pwrctrl *pwr, u64 freq, u32 flags);
+
 /*
  * kgsl_pwrctrl_active_freq - get currently configured frequency
  * @pwr: kgsl_pwrctrl structure for the device
