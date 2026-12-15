@@ -579,6 +579,8 @@ static int camss_icp_runtime_suspend(struct device *dev)
 {
 	struct camss_icp *icp = dev_get_drvdata(dev);
 
+	ramoops_boot_progress("A5 runtime suspend enter ipe=%lu bps=%lu\n",
+			      icp->ipe_rate, icp->bps_rate);
 	if (icp->ipe_rate != icp->ipe_boot_rate &&
 	    !clk_set_rate(icp->ipe_clock, icp->ipe_boot_rate))
 		icp->ipe_rate = icp->ipe_boot_rate;
@@ -586,6 +588,8 @@ static int camss_icp_runtime_suspend(struct device *dev)
 	    !clk_set_rate(icp->bps_clock, icp->bps_boot_rate))
 		icp->bps_rate = icp->bps_boot_rate;
 
+	ramoops_boot_progress("A5 clock disable ipe=%lu bps=%lu\n",
+			      icp->ipe_rate, icp->bps_rate);
 	clk_bulk_disable_unprepare(icp->num_clocks, icp->clocks);
 	ramoops_boot_progress("A5 clocks off\n");
 	camss_icp_boot_bw(icp);

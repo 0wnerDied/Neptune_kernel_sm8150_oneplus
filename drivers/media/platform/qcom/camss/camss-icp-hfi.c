@@ -12,6 +12,7 @@
 #include <linux/oneplus/guacamole.h>
 #include <linux/overflow.h>
 #include <linux/pstore_ram.h>
+#include <linux/ratelimit.h>
 #include <linux/slab.h>
 
 #include "camss-icp-hfi.h"
@@ -281,8 +282,13 @@ static int camss_icp_hfi_read(struct camss_icp_hfi *hfi)
 			return -EIO;
 	}
 	if (hfi->reply && type == hfi->reply_type) {
-		if (size != hfi->reply_size)
+		if (size != hfi->reply_size) {
+			ramoops_boot_progress("A5 HFI reply %#x size=%u expected=%zu\n",
+					      type, size, hfi->reply_size);
+			dev_err_ratelimited(hfi->dev, "A5 reply %#x size %u expected %zu\n",
+					    type, size, hfi->reply_size);
 			return -EPROTO;
+		}
 		first = min_t(u32, words, ICP_HFI_RING_WORDS - read);
 		memcpy(hfi->reply, ring + read, first * sizeof(*ring));
 		memcpy((u8 *)hfi->reply + first * sizeof(*ring), ring,
@@ -713,6 +719,7 @@ static int camss_icp_hfi_async(struct camss_icp_hfi *hfi,
 			      const void *payload, size_t len,
 			      struct icp_hfi_async_ack *reply, u32 reply_words)
 {
+	static DEFINE_RATELIMIT_STATE(errors, DEFAULT_RATELIMIT_INTERVAL, DEFAULT_RATELIMIT_BURST);
 	struct icp_hfi_async cmd = {
 		.header.size = cpu_to_le32(sizeof(cmd) + len),
 		.header.type = cpu_to_le32(ICP_HFI_CMD_ASYNC_DIRECT),
@@ -721,6 +728,7 @@ static int camss_icp_hfi_async(struct camss_icp_hfi *hfi,
 		.num_handles = cpu_to_le32(1),
 		.firmware_handle = cpu_to_le32(session->firmware_handle),
 	};
+	u32 error = 0, result = 0;
 	int ret;
 
 	if (!session->firmware_handle)
@@ -731,14 +739,26 @@ static int camss_icp_hfi_async(struct camss_icp_hfi *hfi,
 				       ICP_HFI_MSG_ASYNC_DIRECT_ACK, reply,
 				       offsetof(struct icp_hfi_async_ack, payload[reply_words]));
 	if (ret)
-		return ret;
+		goto report;
 
 	if (reply->opcode != cmd.opcode || reply->cookie != cmd.cookie ||
 	    reply->request_id != cmd.request_id) {
 		ret = -EPROTO;
 		camss_icp_hfi_invalidate(hfi, ret);
-	} else if (le32_to_cpu(reply->error) || le32_to_cpu(reply->payload[0])) {
-		ret = -EREMOTEIO;
+	} else {
+		error = le32_to_cpu(reply->error);
+		result = le32_to_cpu(reply->payload[0]);
+		if (error || result)
+			ret = -EREMOTEIO;
+	}
+
+report:
+	if (ret && __ratelimit(&errors)) {
+		ramoops_boot_progress("A5 HFI op=%#x req=%llu err=%d fault=%d fw=%#x/%#x\n",
+				      opcode, request_id, ret, READ_ONCE(hfi->fault), error,
+				      result);
+		dev_err(hfi->dev, "A5 HFI op=%#x req=%llu failed: %d fw=%#x/%#x\n",
+			opcode, request_id, ret, error, result);
 	}
 
 	return ret;
