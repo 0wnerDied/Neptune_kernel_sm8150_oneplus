@@ -1262,15 +1262,10 @@ static int s6sy761_soft_reset_locked(struct s6sy761_data *sdata)
 	return ret;
 }
 
-static bool s6sy761_gestures_active(const struct s6sy761_data *sdata)
-{
-	return READ_ONCE(sdata->gesture_master) &&
-	       READ_ONCE(sdata->gesture_mask) != 0;
-}
-
 static bool s6sy761_need_lpwg(const struct s6sy761_data *sdata)
 {
-	return s6sy761_gestures_active(sdata) || sdata->hold_enabled;
+	/* The vendor mask can request low power without enabling any key. */
+	return READ_ONCE(sdata->gesture_master) || sdata->hold_enabled;
 }
 
 static bool s6sy761_normal_sensing_needed(struct s6sy761_data *sdata)
@@ -1790,14 +1785,8 @@ static ssize_t s6sy761_gesture_enable_write(struct file *file,
 		if (b1 & BIT(3))
 			mask |= BIT(S6SY761_GESTURE_SINGLE_TAP);
 
-		if (mask) {
-			WRITE_ONCE(sdata->gesture_mask, mask);
-			WRITE_ONCE(sdata->gesture_master, true);
-		} else if (enable) {
-			WRITE_ONCE(sdata->gesture_master, true);
-		} else {
-			WRITE_ONCE(sdata->gesture_master, false);
-		}
+		WRITE_ONCE(sdata->gesture_mask, mask);
+		WRITE_ONCE(sdata->gesture_master, enable || mask);
 	} else if (!kstrtou32(kbuf, 0, &val)) {
 		if (val <= 1) {
 			WRITE_ONCE(sdata->gesture_master, val == 1);
