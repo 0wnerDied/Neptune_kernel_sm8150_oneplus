@@ -533,6 +533,16 @@ static const struct guacamole_legacy_device guacamole_legacy_devices[] __initcon
 					"8300000.qcom,turing", NULL),
 	},
 	{
+		.path = "/soc/pmu@90b6400",
+		.match = OF_DEV_AUXDATA("qcom,sm8150-cpu-bwmon", 0x90b6400,
+					"soc:qcom,cpu-cpu-llcc-bw", NULL),
+	},
+	{
+		.path = "/soc/pmu@90cd000",
+		.match = OF_DEV_AUXDATA("qcom,sm8150-llcc-bwmon", 0x90cd000,
+					"soc:qcom,cpu-llcc-ddr-bw", NULL),
+	},
+	{
 		.path = "/soc/ssusb@a6f8800",
 		.match = OF_DEV_AUXDATA("qcom,sm8150-dwc3", 0xa6f8800,
 					"a600000.ssusb", NULL),

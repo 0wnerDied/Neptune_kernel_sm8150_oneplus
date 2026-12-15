@@ -6,6 +6,7 @@
  *         previous work of Thara Gopinath and msm-4.9 downstream sources.
  */
 
+#include <linux/devfreq-governor.h>
 #include <linux/err.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
@@ -191,6 +192,8 @@ struct icc_bwmon {
 	unsigned int min_bw_kbps;
 	unsigned int target_kbps;
 	unsigned int current_kbps;
+	struct devfreq *df;
+	unsigned long requested_mibps;
 };
 
 /* BWMON v4 */
@@ -643,12 +646,98 @@ static irqreturn_t bwmon_intr(int irq, void *dev_id)
 	return IRQ_WAKE_THREAD;
 }
 
+static int bwmon_set_bw(struct icc_bwmon *bwmon, struct dev_pm_opp *opp, u32 peak)
+{
+	int ret;
+
+	if (peak == bwmon->current_kbps)
+		return 0;
+
+	ret = dev_pm_opp_set_opp(bwmon->dev, opp);
+	if (!ret)
+		bwmon->current_kbps = peak;
+	return ret;
+}
+
+static int bwmon_target(struct device *dev, unsigned long *freq, u32 flags)
+{
+	struct icc_bwmon *bwmon = dev_get_drvdata(dev);
+	struct dev_pm_opp *opp;
+	u32 peak;
+	int ret;
+
+	/* The vendor ABI truncates each bandwidth step to whole MiB/s. */
+	if (flags & DEVFREQ_FLAG_LEAST_UPPER_BOUND) {
+		peak = div_u64((*freq + 1) * (u64)SZ_1M - 1, 1000);
+		opp = dev_pm_opp_find_bw_floor(dev, &peak, 0);
+	} else {
+		peak = DIV_ROUND_UP_ULL(*freq * (u64)SZ_1M, 1000);
+		opp = dev_pm_opp_find_bw_ceil(dev, &peak, 0);
+	}
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+
+	ret = bwmon_set_bw(bwmon, opp, peak);
+	dev_pm_opp_put(opp);
+	*freq = (u64)peak * 1000 / SZ_1M;
+	return ret;
+}
+
+static int bwmon_get_target(struct devfreq *df, unsigned long *freq)
+{
+	struct icc_bwmon *bwmon = df->data;
+
+	*freq = bwmon->requested_mibps;
+	return 0;
+}
+
+static int bwmon_event(struct devfreq *df, unsigned int event, void *data)
+{
+	/* Hardware zone interrupts drive updates independently of polling. */
+	return 0;
+}
+
+static struct devfreq_governor bwmon_governor = {
+	.name = "bw_hwmon",
+	.flags = DEVFREQ_GOV_FLAG_IMMUTABLE | DEVFREQ_GOV_FLAG_IRQ_DRIVEN,
+	.get_target_freq = bwmon_get_target,
+	.event_handler = bwmon_event,
+};
+
+static int bwmon_add_devfreq(struct icc_bwmon *bwmon)
+{
+	struct device *dev = bwmon->dev;
+	struct devfreq_dev_profile *profile;
+	bool ddr;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_PM_DEVFREQ) || !IS_ENABLED(CONFIG_ARCH_QCOM) ||
+	    !oneplus_sm8150_machine())
+		return 0;
+
+	ddr = of_device_is_compatible(dev->of_node, "qcom,sm8150-llcc-bwmon");
+	if (!ddr && !of_device_is_compatible(dev->of_node, "qcom,sm8150-cpu-bwmon"))
+		return 0;
+
+	profile = devm_kzalloc(dev, sizeof(*profile), GFP_KERNEL);
+	if (!profile)
+		return -ENOMEM;
+
+	ret = guacamole_bw_table(dev, ddr, profile);
+	if (ret)
+		return ret;
+	profile->target = bwmon_target;
+	bwmon->df = devm_devfreq_add_device(dev, profile, bwmon_governor.name, bwmon);
+	return PTR_ERR_OR_ZERO(bwmon->df);
+}
+
 static irqreturn_t bwmon_intr_thread(int irq, void *dev_id)
 {
 	struct icc_bwmon *bwmon = dev_id;
 	unsigned int irq_enable = 0;
 	struct dev_pm_opp *opp, *target_opp;
 	unsigned int bw_kbps, up_kbps, down_kbps, meas_kbps;
+	int ret;
 
 	bw_kbps = bwmon->target_kbps;
 	meas_kbps = bwmon->target_kbps;
@@ -687,13 +776,16 @@ static irqreturn_t bwmon_intr_thread(int irq, void *dev_id)
 	bwmon_enable(bwmon, irq_enable);
 
 	trace_qcom_bwmon_update(dev_name(bwmon->dev), meas_kbps, up_kbps, down_kbps);
-	if (bwmon->target_kbps == bwmon->current_kbps)
-		goto out;
+	if (IS_ENABLED(CONFIG_PM_DEVFREQ) && bwmon->df) {
+		guard(mutex)(&bwmon->df->lock);
+		bwmon->requested_mibps = (u64)bwmon->target_kbps * 1000 / SZ_1M;
+		ret = devfreq_update_target(bwmon->df, 0);
+	} else {
+		ret = bwmon_set_bw(bwmon, target_opp, bwmon->target_kbps);
+	}
+	if (ret)
+		dev_err_ratelimited(bwmon->dev, "bandwidth update failed: %d\n", ret);
 
-	dev_pm_opp_set_opp(bwmon->dev, target_opp);
-	bwmon->current_kbps = bwmon->target_kbps;
-
-out:
 	dev_pm_opp_put(target_opp);
 	if (!IS_ERR(opp))
 		dev_pm_opp_put(opp);
@@ -819,6 +911,10 @@ static int bwmon_probe(struct platform_device *pdev)
 	dev_pm_opp_put(opp);
 
 	bwmon->dev = dev;
+	platform_set_drvdata(pdev, bwmon);
+	ret = bwmon_add_devfreq(bwmon);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to register bandwidth governor\n");
 
 	bwmon_disable(bwmon);
 
@@ -832,7 +928,6 @@ static int bwmon_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request IRQ\n");
 
-	platform_set_drvdata(pdev, bwmon);
 	bwmon_start(bwmon);
 
 	return 0;
@@ -912,7 +1007,31 @@ static struct platform_driver bwmon_driver = {
 		.of_match_table = bwmon_of_match,
 	},
 };
-module_platform_driver(bwmon_driver);
+
+static int __init bwmon_init(void)
+{
+	int ret;
+
+	if (IS_ENABLED(CONFIG_PM_DEVFREQ) && oneplus_sm8150_machine()) {
+		ret = devfreq_add_governor(&bwmon_governor);
+		if (ret)
+			return ret;
+	}
+
+	ret = platform_driver_register(&bwmon_driver);
+	if (ret && IS_ENABLED(CONFIG_PM_DEVFREQ) && oneplus_sm8150_machine())
+		devfreq_remove_governor(&bwmon_governor);
+	return ret;
+}
+module_init(bwmon_init);
+
+static void __exit bwmon_exit(void)
+{
+	platform_driver_unregister(&bwmon_driver);
+	if (IS_ENABLED(CONFIG_PM_DEVFREQ) && oneplus_sm8150_machine())
+		devfreq_remove_governor(&bwmon_governor);
+}
+module_exit(bwmon_exit);
 
 MODULE_AUTHOR("Krzysztof Kozlowski <krzysztof.kozlowski@linaro.org>");
 MODULE_DESCRIPTION("QCOM BWMON driver");
