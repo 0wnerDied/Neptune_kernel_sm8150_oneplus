@@ -7,7 +7,9 @@
 #include <linux/module.h>
 #include <linux/netlink.h>
 #include <linux/oneplus/guacamole.h>
+#include <linux/pstore_ram.h>
 #include <linux/qrtr.h>
+#include <linux/soc/qcom/qmi.h>
 #include <linux/rcupdate.h>
 #include <linux/sock_diag.h>
 #include <linux/termios.h>	/* For TIOCINQ/OUTQ */
@@ -119,6 +121,10 @@ static LIST_HEAD(qrtr_all_nodes);
 /* lock for qrtr_all_nodes and node reference */
 static DEFINE_MUTEX(qrtr_node_lock);
 
+static unsigned int boot_trace_service;
+module_param(boot_trace_service, uint, 0444);
+MODULE_PARM_DESC(boot_trace_service, "Record early QMI headers for this service in ramoops");
+
 /* local port allocation management */
 static DEFINE_XARRAY_ALLOC(qrtr_ports);
 
@@ -130,6 +136,7 @@ static DEFINE_XARRAY_ALLOC(qrtr_ports);
  * @nid: node id
  * @qrtr_tx_flow: xarray of qrtr_tx_flow, keyed by node << 32 | port
  * @qrtr_tx_lock: lock for qrtr_tx_flow inserts
+ * @trace_addr: last remote address announcing the selected boot service
  * @hello_sent: hello packet send successful
  * @hello_rcvd: remote has sent a hello packet
  * @rx_queue: receive queue
@@ -146,6 +153,7 @@ struct qrtr_node {
 	struct xarray qrtr_tx_flow;
 	struct mutex qrtr_tx_lock; /* for qrtr_tx_flow */
 
+	atomic64_t trace_addr;
 	bool hello_sent;
 	bool hello_rcvd;
 
@@ -388,6 +396,28 @@ static int qrtr_tx_wait(struct qrtr_node *node, const struct sockaddr_qrtr *to,
 	return confirm_rx;
 }
 
+static u64 qrtr_trace_addr(u32 nid, u32 port)
+{
+	return (u64)nid << 32 | port;
+}
+
+static bool qrtr_trace_qmi(struct qrtr_node *node, const struct sk_buff *skb,
+			   u32 nid, u32 port, const char *direction)
+{
+	struct qmi_header hdr;
+
+	if (!port || atomic64_read(&node->trace_addr) != qrtr_trace_addr(nid, port))
+		return false;
+	if (skb_copy_bits(skb, 0, &hdr, sizeof(hdr)) ||
+	    skb->len != sizeof(hdr) + le16_to_cpu(hdr.msg_len))
+		return false;
+
+	ramoops_boot_progress("QRTR %s type=%u txn=%u id=%#x len=%u\n", direction, hdr.type,
+			      le16_to_cpu(hdr.txn_id), le16_to_cpu(hdr.msg_id),
+			      le16_to_cpu(hdr.msg_len));
+	return true;
+}
+
 /* Pass an outgoing packet socket buffer to the endpoint driver. */
 static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 			     int type, struct sockaddr_qrtr *from,
@@ -396,6 +426,7 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 	struct qrtr_hdr_v1 *hdr;
 	size_t len = skb->len;
 	int rc, confirm_rx;
+	bool trace = false;
 
 	if (unlikely(!READ_ONCE(node->hello_sent) && type != QRTR_TYPE_HELLO)) {
 		mutex_lock(&node->ep_lock);
@@ -406,6 +437,9 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 		}
 		mutex_unlock(&node->ep_lock);
 	}
+
+	if (unlikely(boot_trace_service) && type == QRTR_TYPE_DATA)
+		trace = qrtr_trace_qmi(node, skb, to->sq_node, to->sq_port, "tx");
 
 	confirm_rx = qrtr_tx_wait(node, to, skb, type);
 	if (confirm_rx < 0) {
@@ -442,6 +476,9 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 			WRITE_ONCE(node->hello_sent, true);
 		mutex_unlock(&node->ep_lock);
 	}
+	if (trace)
+		ramoops_boot_progress("QRTR sent len=%zu rc=%d\n", len, rc);
+
 	/* Need to ensure that a subsequent message carries the otherwise lost
 	 * confirm_rx flag if we dropped this one */
 	if (rc && confirm_rx)
@@ -590,6 +627,15 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 
 		pkt = data + hdrlen;
 		qrtr_node_assign(node, le32_to_cpu(pkt->server.node));
+		if (unlikely(boot_trace_service) &&
+		    le32_to_cpu(pkt->server.service) == boot_trace_service) {
+			u32 nid = le32_to_cpu(pkt->server.node);
+			u32 port = le32_to_cpu(pkt->server.port);
+
+			atomic64_set(&node->trace_addr, qrtr_trace_addr(nid, port));
+		}
+	} else if (unlikely(boot_trace_service) && cb->type == QRTR_TYPE_DATA) {
+		qrtr_trace_qmi(node, skb, cb->src_node, cb->src_port, "rx");
 	}
 
 	if (cb->type == QRTR_TYPE_HELLO) {
