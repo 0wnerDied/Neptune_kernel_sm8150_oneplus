@@ -107,6 +107,7 @@ struct guacamole_popup {
 	bool period_measured;
 	bool extend;
 	bool extended;
+	enum guacamole_popup_position position;
 	enum guacamole_popup_move_state move_state;
 	bool moving;
 	bool blocked;
@@ -399,6 +400,7 @@ static void guacamole_popup_push_down_worker(struct work_struct *work)
 
 	if (!ret && up <= cal[POPUP_UP_LIMIT]) {
 		motor->extended = false;
+		motor->position = POPUP_POSITION_BETWEEN;
 		guacamole_popup_report_key(motor, KEY_F14);
 		WRITE_ONCE(motor->extend, false);
 		guacamole_popup_queue_motion(motor);
@@ -411,10 +413,9 @@ static void guacamole_popup_push_down_worker(struct work_struct *work)
 }
 
 static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, bool extend,
-				bool *started)
+				bool *started, enum guacamole_popup_position *position)
 {
 	enum guacamole_popup_position target = extend ? POPUP_POSITION_OPEN : POPUP_POSITION_CLOSED;
-	enum guacamole_popup_position pos;
 	unsigned int travel, ramp;
 	u64 slow, fast, duration, end;
 	int down, up, ret;
@@ -422,13 +423,13 @@ static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, b
 	ret = guacamole_popup_read_halls(motor, &down, &up);
 	if (ret)
 		return ret;
-	pos = guacamole_popup_get_position(cal, down, up);
-	if (pos == target)
+	*position = guacamole_popup_get_position(cal, down, up);
+	if (*position == target)
 		return 0;
 	if (down > cal[POPUP_DOWN_LIMIT] && up > cal[POPUP_UP_LIMIT])
 		return -ERANGE;
 	/* A stopped extension can leave the camera partway out. */
-	if (extend && pos == POPUP_POSITION_BETWEEN)
+	if (extend && *position == POPUP_POSITION_BETWEEN)
 		return -EAGAIN;
 
 	travel = min_t(unsigned int, cal[POPUP_TRAVEL], GUACAMOLE_POPUP_TRAVEL_LIMIT);
@@ -506,6 +507,7 @@ static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, b
 static void guacamole_popup_move_worker(struct work_struct *work)
 {
 	struct guacamole_popup *motor = container_of(work, struct guacamole_popup, move_work);
+	enum guacamole_popup_position position = POPUP_POSITION_BETWEEN;
 	u16 cal[POPUP_CALIBRATION_FIELDS];
 	bool extend, started = false;
 	int ret, stop_ret, down, up;
@@ -515,7 +517,7 @@ static void guacamole_popup_move_worker(struct work_struct *work)
 	extend = motor->extend;
 	mutex_unlock(&motor->calibration_lock);
 
-	ret = guacamole_popup_move(motor, cal, extend, &started);
+	ret = guacamole_popup_move(motor, cal, extend, &started, &position);
 	stop_ret = guacamole_popup_stop_hardware(motor);
 	if (started)
 		WRITE_ONCE(motor->move_state, extend ? POPUP_EXTENSION_STOPPED :
@@ -529,9 +531,11 @@ static void guacamole_popup_move_worker(struct work_struct *work)
 		if (expired)
 			usleep_range(13000, 14000);
 		ret = guacamole_popup_read_halls(motor, &down, &up);
-		if (!ret && guacamole_popup_get_position(cal, down, up) !=
-		    (extend ? POPUP_POSITION_OPEN : POPUP_POSITION_CLOSED))
-			ret = expired ? -ETIMEDOUT : -EIO;
+		if (!ret) {
+			position = guacamole_popup_get_position(cal, down, up);
+			if (position != (extend ? POPUP_POSITION_OPEN : POPUP_POSITION_CLOSED))
+				ret = expired ? -ETIMEDOUT : -EIO;
+		}
 	}
 	mutex_lock(&motor->calibration_lock);
 	/* Drain cutoffs before another request can start a pulse train. */
@@ -543,6 +547,8 @@ static void guacamole_popup_move_worker(struct work_struct *work)
 		if (reason != -ETIMEDOUT)
 			ret = reason;
 	}
+	/* Publish only a verified endpoint, before the completion event. */
+	motor->position = ret ? POPUP_POSITION_BETWEEN : position;
 	motor->moving = false;
 	if (motor->recover && !motor->blocked && !atomic_read(&motor->hardware_fault)) {
 		motor->extended = false;
@@ -738,20 +744,13 @@ static ssize_t position_show(struct device *dev, struct device_attribute *attr,
 			     char *buf)
 {
 	struct guacamole_popup *motor = dev_get_drvdata(dev);
-	u16 cal[POPUP_CALIBRATION_FIELDS];
-	int down, up, ret;
 
-	mutex_lock(&motor->calibration_lock);
-	memcpy(cal, motor->calibration, sizeof(cal));
-	mutex_unlock(&motor->calibration_lock);
-	if (!cal[POPUP_TRAVEL])
-		return -ENODATA;
+	/* The vendor ABI exposes the last settled position and live hall_data. */
+	guard(mutex)(&motor->calibration_lock);
+	if (atomic_read(&motor->hardware_fault))
+		return -EIO;
 
-	ret = guacamole_popup_read_halls(motor, &down, &up);
-	if (ret)
-		return ret;
-
-	return sysfs_emit(buf, "%u\n", guacamole_popup_get_position(cal, down, up));
+	return sysfs_emit(buf, "%u\n", motor->position);
 }
 static DEVICE_ATTR_RO(position);
 
@@ -1011,6 +1010,9 @@ static ssize_t position_class_show(const struct class *class,
 		return position_show(guacamole_popup_active->dev,
 				     &dev_attr_position, buf);
 
+	if (of_machine_is_compatible("oneplus,guacamole"))
+		return -ENODATA;
+
 	return sysfs_emit(buf, "%u\n", POPUP_POSITION_CLOSED);
 }
 
@@ -1152,9 +1154,19 @@ static int guacamole_popup_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, motor);
 
 	scoped_guard(mutex, &guacamole_popup_active_lock) {
+		int down, up;
+
 		mutex_lock(&motor->calibration_lock);
 		memcpy(motor->calibration, guacamole_popup_fallback_cal,
 		       sizeof(motor->calibration));
+		ret = guacamole_popup_read_halls(motor, &down, &up);
+		if (ret) {
+			motor->position = POPUP_POSITION_BETWEEN;
+			dev_warn(dev, "cannot determine initial camera position: %d\n", ret);
+		} else {
+			motor->position = guacamole_popup_get_position(motor->calibration,
+								       down, up);
+		}
 		WRITE_ONCE(motor->extend, guacamole_popup_fallback_extend);
 		mutex_unlock(&motor->calibration_lock);
 		guacamole_popup_active = motor;
