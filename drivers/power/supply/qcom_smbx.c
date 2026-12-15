@@ -3881,10 +3881,7 @@ static int smb5_register_charge_guard(struct smb_chip *chip)
 	return 0;
 }
 
-/*
- * Ice Health reads its remaining capacity in µAh from this attribute.
- * Keep the board's Android mapping local to the aggregate battery device.
- */
+/* Android Health and qcc-trd both read remaining charge in µAh. */
 static ssize_t charge_counter_show(struct device *dev,
 				   struct device_attribute *attr, char *buf)
 {
@@ -4615,6 +4612,7 @@ static struct attribute *smb5_guacamole_bms_attrs[] = {
 	&dev_attr_battery_health.attr,
 	&dev_attr_charge_full.attr,
 #if IS_REACHABLE(CONFIG_BATTERY_BQ27XXX)
+	&dev_attr_charge_counter.attr,
 	&dev_attr_remaining_capacity.attr,
 #endif
 	NULL,
