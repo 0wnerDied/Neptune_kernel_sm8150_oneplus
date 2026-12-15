@@ -520,9 +520,12 @@ int icnss_call_driver_uevent(struct icnss_priv *priv,
 	return priv->ops->uevent(&priv->pdev->dev, &uevent_data);
 }
 
+static int icnss_driver_event_fw_ready_ind(struct icnss_priv *priv);
+
 static int icnss_driver_event_server_arrive(struct icnss_priv *priv,
 			const struct icnss_event_server_arrive_data *data)
 {
+	bool fw_ready = false;
 	int ret;
 
 	if (test_bit(ICNSS_MODEM_SHUTDOWN, &priv->state)) {
@@ -547,12 +550,11 @@ static int icnss_driver_event_server_arrive(struct icnss_priv *priv,
 	if (ret)
 		goto err_clear_server;
 
-	ret = wlfw_ind_register_send_sync_msg(priv);
-	if (ret < 0) {
-		if (ret == -EALREADY)
-			return 0;
+	ret = wlfw_ind_register_send_sync_msg(priv, &fw_ready);
+	if (ret == -EALREADY)
+		goto check_ready;
+	if (ret < 0)
 		goto err_power_off;
-	}
 
 	if (!priv->msa_va) {
 		pr_err("invalid MSA address\n");
@@ -590,6 +592,12 @@ static int icnss_driver_event_server_arrive(struct icnss_priv *priv,
 	icnss_register_fw_irq(priv, &priv->fw_early_crash_irq, "fw-early-crash",
 			      "qcom,smp2p-early-crash-ind",
 			      fw_crash_indication_handler);
+
+check_ready:
+	/* A running WLFW service can report readiness only at registration. */
+	if (fw_ready && test_bit(ICNSS_MSA0_ASSIGNED, &priv->state) &&
+	    !test_bit(ICNSS_FW_DOWN, &priv->state))
+		return icnss_driver_event_fw_ready_ind(priv);
 
 	return 0;
 
@@ -703,6 +711,11 @@ static int icnss_pd_restart_complete(struct icnss_priv *priv)
 
 static int icnss_driver_event_fw_ready_ind(struct icnss_priv *priv)
 {
+	/* A late indication must not power down an already probed device. */
+	if (test_bit(ICNSS_FW_READY, &priv->state) &&
+	    test_bit(ICNSS_DRIVER_PROBED, &priv->state))
+		return 0;
+
 	set_bit(ICNSS_FW_READY, &priv->state);
 	clear_bit(ICNSS_MODE_ON, &priv->state);
 

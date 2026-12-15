@@ -12,7 +12,7 @@
 struct icnss_event_server_arrive_data;
 struct icnss_priv;
 
-int wlfw_ind_register_send_sync_msg(struct icnss_priv *priv);
+int wlfw_ind_register_send_sync_msg(struct icnss_priv *priv, bool *fw_ready);
 int icnss_connect_to_fw_server(struct icnss_priv *priv,
 			       const struct icnss_event_server_arrive_data *data);
 int wlfw_msa_mem_info_send_sync_msg(struct icnss_priv *priv);

@@ -137,7 +137,7 @@ int wlfw_msa_ready_send_sync_msg(struct icnss_priv *priv)
 				   &resp.resp, "MSA ready");
 }
 
-int wlfw_ind_register_send_sync_msg(struct icnss_priv *priv)
+int wlfw_ind_register_send_sync_msg(struct icnss_priv *priv, bool *fw_ready)
 {
 	struct wlfw_ind_register_req_msg_v01 req = {
 		.client_id_valid = 1,
@@ -165,6 +165,7 @@ int wlfw_ind_register_send_sync_msg(struct icnss_priv *priv)
 	if (ret)
 		return ret;
 
+	*fw_ready = resp.fw_status_valid && (resp.fw_status & QMI_WLFW_FW_READY_V01);
 	if (resp.fw_status_valid &&
 	    (resp.fw_status & QMI_WLFW_ALREADY_REGISTERED_V01)) {
 		pr_debug("WLFW already registered\n");
