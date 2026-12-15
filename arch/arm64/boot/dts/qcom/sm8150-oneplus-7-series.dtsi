@@ -346,6 +346,13 @@
 			};
 
 			cooling-maps {
+				map-backlight {
+					trip = <&pop_test_trip>;
+					cooling-device =
+						<&guacamole_panel THERMAL_NO_LIMIT
+								  THERMAL_NO_LIMIT>;
+				};
+
 				map-cpus {
 					trip = <&pop_trip>;
 					cooling-device =

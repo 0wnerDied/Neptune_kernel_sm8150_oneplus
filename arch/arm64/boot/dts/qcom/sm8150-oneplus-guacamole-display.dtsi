@@ -64,6 +64,7 @@
 	guacamole_panel: panel@0 {
 		compatible = "samsung,oneplus-dsc";
 		reg = <0>;
+		#cooling-cells = <2>;
 
 		vddio-supply = <&vreg_l14a_1p8>;
 		avdd-supply = <&panel_avdd>;
