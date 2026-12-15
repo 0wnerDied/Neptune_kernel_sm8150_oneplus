@@ -527,7 +527,11 @@ static int camx_icp_copy_striping(struct camx_icp_job_context *ctx,
 		size_t pos = layout->first_pass_count + layout->pass_size * i;
 		u16 stripes = get_unaligned_le16(header + pos);
 		u32 offset = get_unaligned_le32(header + pos + 4);
+		u32 base = layout->num_passes_offset + i * layout->pass_size;
 
+		/* IPE offsets are relative to each pass, including its prefix. */
+		if (!ctx->job->bps && check_add_overflow(offset, base, &offset))
+			return -EINVAL;
 		if (!stripes || stripes > CAMX_ICP_MAX_STRIPES ||
 		    offset < layout->header_size || offset > CAMX_ICP_SHADOW_SIZE ||
 		    !IS_ALIGNED(offset, sizeof(u32)))
