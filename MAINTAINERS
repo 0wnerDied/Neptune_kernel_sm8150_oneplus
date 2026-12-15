@@ -13666,6 +13666,7 @@ F:	include/dt-bindings/interconnect/
 F:	include/linux/interconnect-clk.h
 F:	include/linux/interconnect-provider.h
 F:	include/linux/interconnect.h
+F:	include/soc/qcom/osm-l3.h
 
 INTERCONNECT KUNIT TESTS
 M:	Kuan-Wei Chiu <visitorckw@gmail.com>

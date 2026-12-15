@@ -11,6 +11,7 @@
 #include <linux/oneplus/guacamole.h>
 #include <linux/perf_event.h>
 #include <linux/platform_device.h>
+#include <soc/qcom/osm-l3.h>
 
 #include "governor_memlat.h"
 
@@ -248,15 +249,24 @@ static int memlat_parse_map(struct arm_memlat *lat)
 	if (!mon->map)
 		return -ENOMEM;
 
-	if (lat->miss_event != L2D_REFILL) {
+	if (lat->miss_event == L2D_REFILL) {
+		ret = qcom_osm_l3_get_freqs(dev, &profile->freq_table);
+		if (ret < 0)
+			return ret;
+		profile->max_state = ret;
+	} else {
 		ret = guacamole_bw_table(dev, ddr, profile);
 		if (ret)
 			return ret;
-		for (i = 0; i < profile->max_state; i++) {
-			ret = dev_pm_opp_add(dev, profile->freq_table[i], 0);
-			if (ret)
-				return ret;
-		}
+	}
+
+	for (i = 0; i < profile->max_state; i++) {
+		if (!profile->freq_table[i] ||
+		    (i && profile->freq_table[i] <= profile->freq_table[i - 1]))
+			return -EINVAL;
+		ret = dev_pm_opp_add(dev, profile->freq_table[i], 0);
+		if (ret)
+			return ret;
 	}
 
 	for (i = 0; i < mon->count; i++) {
@@ -279,11 +289,6 @@ static int memlat_parse_map(struct arm_memlat *lat)
 		}
 
 		entry->target = hz;
-		if (i && entry->target == entry[-1].target)
-			continue;
-		ret = dev_pm_opp_add(dev, entry->target, 0);
-		if (ret)
-			return ret;
 	}
 	return 0;
 }

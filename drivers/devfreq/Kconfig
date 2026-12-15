@@ -90,7 +90,7 @@ comment "DEVFREQ Drivers"
 config ARM_MEMLAT_MON
 	bool "Qualcomm SM8150 CPU memory latency monitor"
 	depends on ARM_PMUV3 && QCOM_LLCC_PMU && QCOM_SMEM=y
-	depends on INTERCONNECT
+	depends on INTERCONNECT_QCOM_OSM_L3=y && QCOM_ICC_BWMON
 	select DEVFREQ_GOV_MEMLAT
 	help
 	  Sample CPU cycles, retired instructions and cache misses to
