@@ -9,6 +9,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/oneplus/guacamole.h>
+#include <linux/perf/arm_pmuv3.h>
 #include <linux/perf_event.h>
 #include <linux/platform_device.h>
 #include <soc/qcom/osm-l3.h>
@@ -23,6 +24,7 @@ struct memlat_core {
 	struct perf_event *instructions;
 	struct perf_event *cycles;
 	unsigned int users;
+	unsigned int latency_users;
 };
 
 struct memlat_cpu {
@@ -71,35 +73,38 @@ static int memlat_online(unsigned int cpu, struct hlist_node *node)
 		return 0;
 
 	if (!core->users) {
-		event = memlat_counter(cpu, PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES);
+		event = memlat_counter(cpu, PERF_TYPE_RAW, ARMV8_PMUV3_PERFCTR_CPU_CYCLES);
 		if (IS_ERR(event))
 			goto fail;
 		core->cycles = event;
-
-		event = memlat_counter(cpu, PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS);
-		if (IS_ERR(event)) {
-			perf_event_release_kernel(core->cycles);
-			goto fail;
-		}
-		core->instructions = event;
 	}
 
 	if (!lat->mon.compute) {
+		if (!core->latency_users) {
+			event = memlat_counter(cpu, PERF_TYPE_RAW,
+					       ARMV8_PMUV3_PERFCTR_INST_RETIRED);
+			if (IS_ERR(event))
+				goto put_cycles;
+			core->instructions = event;
+		}
+
 		event = memlat_counter(cpu, lat->miss_type, lat->miss_event);
 		if (IS_ERR(event)) {
-			if (!core->users) {
+			if (!core->latency_users)
 				perf_event_release_kernel(core->instructions);
-				perf_event_release_kernel(core->cycles);
-			}
-			goto fail;
+			goto put_cycles;
 		}
 		lat->cpu[cpu].misses = event;
+		core->latency_users++;
 	}
 	core->users++;
 	lat->cpu[cpu].core = core;
 	lat->cpu[cpu].prev.usec = 0;
 	return 0;
 
+put_cycles:
+	if (!core->users)
+		perf_event_release_kernel(core->cycles);
 fail:
 	ret = PTR_ERR(event);
 	/* A failed monitor may defer probe but must never block CPU bringup. */
@@ -122,12 +127,12 @@ static int memlat_offline(unsigned int cpu, struct hlist_node *node)
 	if (c->misses) {
 		perf_event_release_kernel(c->misses);
 		c->misses = NULL;
+		if (!--core->latency_users)
+			perf_event_release_kernel(core->instructions);
 	}
 	c->core = NULL;
-	if (!--core->users) {
-		perf_event_release_kernel(core->instructions);
+	if (!--core->users)
 		perf_event_release_kernel(core->cycles);
-	}
 	return 0;
 }
 
