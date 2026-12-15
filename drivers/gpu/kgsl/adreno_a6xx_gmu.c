@@ -3169,6 +3169,7 @@ static int a6xx_first_boot(struct adreno_device *adreno_dev)
 	 * done reading all firmware files.
 	 */
 	device->pwrscale.devfreq_enabled = true;
+	kgsl_pwrscale_wake(device);
 
 	device->pwrctrl.last_stat_updated = ktime_get();
 
@@ -3531,7 +3532,8 @@ int a6xx_gmu_reset(struct adreno_device *adreno_dev)
 
 	adreno_llcc_slice_deactivate(adreno_dev);
 
-	clear_bit(GMU_PRIV_GPU_STARTED, &gmu->flags);
+	if (test_and_clear_bit(GMU_PRIV_GPU_STARTED, &gmu->flags))
+		kgsl_pwrscale_sleep(KGSL_DEVICE(adreno_dev));
 
 	/* Attempt to reboot the gmu and gpu */
 	return a6xx_boot(adreno_dev);
