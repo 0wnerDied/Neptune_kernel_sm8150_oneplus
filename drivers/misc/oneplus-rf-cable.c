@@ -52,6 +52,9 @@ static int oneplus_rf_sample(struct oneplus_rf_cable *cable)
 	if (ret)
 		return ret;
 
+	dev_info_once(cable->dev, "RF sense gpio0=%d gpio1=%d\n",
+		      !!(values & BIT(0)), !!(values & BIT(1)));
+
 	return !!(values & GENMASK(RF_CABLE_NUM_GPIOS - 1, 0));
 }
 
