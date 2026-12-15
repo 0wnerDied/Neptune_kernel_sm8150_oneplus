@@ -462,6 +462,8 @@ static int camx_ife_iq_add_dmi(struct camx_ife_iq *iq, u32 select, u32 bytes,
 			       const u32 *inline_data, const struct cam_crm_buffer *source,
 			       u32 offset, u16 stats_mask)
 {
+	unsigned int width = (select == 0x09 || select == 0x0a || select == 0x18 ||
+			      select == 0x19 || select == 0x40 || select == 0x41) ? 2 : 1;
 	struct camx_ife_iq_op *op;
 	u32 words = bytes / sizeof(u32);
 	int ret;
@@ -478,19 +480,15 @@ static int camx_ife_iq_add_dmi(struct camx_ife_iq *iq, u32 select, u32 bytes,
 		if (ret)
 			return ret;
 
-		/*
-		 * CamX pre-swaps the two halves of each BF region for the
-		 * Titan 17x hardware CDM. Restore native u64 layout in
-		 * the private copy before issuing register writes.
-		 */
-		if (select == 0x40 || select == 0x41) {
-			u32 *regions = iq->data + iq->words;
+		/* Titan 17x CamX prepares external 64-bit LUTs for hardware CDM. */
+		if (width == 2) {
+			u32 *table = iq->data + iq->words;
 			unsigned int i;
 
 			if (words % 2)
 				return -EINVAL;
 			for (i = 0; i < words; i += 2)
-				swap(regions[i], regions[i + 1]);
+				swap(table[i], table[i + 1]);
 		}
 	}
 	op = &iq->ops[iq->count++];
@@ -498,8 +496,7 @@ static int camx_ife_iq_add_dmi(struct camx_ife_iq *iq, u32 select, u32 bytes,
 		.offset = iq->words,
 		.count = words,
 		.dmi_select = select,
-		.dmi_words = (select == 0x09 || select == 0x0a || select == 0x18 ||
-			      select == 0x19 || select == 0x40 || select == 0x41) ? 2 : 1,
+		.dmi_words = width,
 	};
 	iq->words += words;
 
@@ -778,15 +775,13 @@ void camss_camx_apply_ife_iq(struct vfe_line *line, const struct camx_ife_iq *iq
 		writel_relaxed(op->dmi_select | CAMX_DMI_AUTO_INC, vfe->base + CAMX_DMI_CONFIG);
 		writel_relaxed(0, vfe->base + CAMX_DMI_ADDR);
 		for (j = 0; j < op->count; j += op->dmi_words) {
-			/* Stage the BF high word before the low write advances the ROI. */
-			if (bf) {
+			/* The low write advances the DMI address. */
+			if (op->dmi_words == 2) {
 				writel(data[j + 1], vfe->base + CAMX_DMI_DATA_HI);
 				writel(data[j], vfe->base + CAMX_DMI_DATA_LO);
-				continue;
+			} else {
+				writel_relaxed(data[j], vfe->base + CAMX_DMI_DATA_LO);
 			}
-			writel_relaxed(data[j], vfe->base + CAMX_DMI_DATA_LO);
-			if (op->dmi_words == 2)
-				writel_relaxed(data[j + 1], vfe->base + CAMX_DMI_DATA_HI);
 		}
 		writel_relaxed(0, vfe->base + CAMX_DMI_CONFIG);
 		if (bf)
