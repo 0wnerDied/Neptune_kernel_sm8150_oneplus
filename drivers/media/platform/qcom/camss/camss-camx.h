@@ -5,6 +5,8 @@
 #include <media/v4l2-subdev.h>
 #include <uapi/linux/qcom-cam-req-mgr.h>
 
+#define CAMX_SUBDEV_MAX_EVENTS	100
+
 struct camss;
 struct camss_camx;
 struct vfe_device;

@@ -405,7 +405,7 @@ static long camx_jpeg_ioctl(struct file *file, unsigned int ioctl, unsigned long
 	void __user *data;
 
 	if (ioctl != VIDIOC_CAM_CONTROL)
-		return -ENOTTY;
+		return camss_camx_event_ioctl(file, ioctl, arg);
 	if (copy_from_user(&ctl, (void __user *)arg, sizeof(ctl)))
 		return -EFAULT;
 	if (ctl.handle_type != CAM_HANDLE_USER_POINTER || !ctl.handle || ctl.reserved)
@@ -501,6 +501,7 @@ static const struct v4l2_file_operations camx_jpeg_fops = {
 	.owner = THIS_MODULE,
 	.open = camx_jpeg_open,
 	.release = camx_jpeg_close,
+	.poll = camss_camx_poll,
 	.unlocked_ioctl = camx_jpeg_ioctl,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl32 = camx_jpeg_compat_ioctl,

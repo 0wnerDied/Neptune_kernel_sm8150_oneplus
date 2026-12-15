@@ -1176,7 +1176,30 @@ static int camss_camx_subscribe(struct v4l2_fh *fh,
 	return v4l2_event_subscribe(fh, sub, CAM_CRM_MAX_EVENTS, NULL);
 }
 
-static __poll_t camss_camx_poll(struct file *file, struct poll_table_struct *wait)
+static int camx_subdev_subscribe(struct v4l2_fh *fh,
+				 const struct v4l2_event_subscription *sub)
+{
+	return v4l2_event_subscribe(fh, sub, CAMX_SUBDEV_MAX_EVENTS, NULL);
+}
+
+static const struct v4l2_ioctl_ops camx_subdev_ioctl_ops = {
+	.vidioc_subscribe_event = camx_subdev_subscribe,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
+};
+
+long camss_camx_event_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	switch (cmd) {
+	case VIDIOC_SUBSCRIBE_EVENT:
+	case VIDIOC_UNSUBSCRIBE_EVENT:
+	case VIDIOC_DQEVENT:
+		return video_ioctl2(file, cmd, arg);
+	default:
+		return -ENOTTY;
+	}
+}
+
+__poll_t camss_camx_poll(struct file *file, struct poll_table_struct *wait)
 {
 	struct v4l2_fh *fh = file_to_v4l2_fh(file);
 
@@ -1217,6 +1240,7 @@ int camss_camx_register_devnode(struct camss_camx *camx, struct video_device *vi
 	int ret;
 
 	video->v4l2_dev = &camx->v4l2;
+	video->ioctl_ops = &camx_subdev_ioctl_ops;
 	ret = video_register_device(video, VFL_TYPE_SUBDEV, -1);
 	if (ret) {
 		video->release(video);

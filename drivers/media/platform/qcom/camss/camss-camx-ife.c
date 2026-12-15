@@ -2437,7 +2437,7 @@ static long camss_camx_ife_ioctl(struct file *file, unsigned int cmd, unsigned l
 	void __user *data;
 
 	if (cmd != VIDIOC_CAM_CONTROL)
-		return -ENOTTY;
+		return camss_camx_event_ioctl(file, cmd, arg);
 	if (copy_from_user(&control, (void __user *)arg, sizeof(control)))
 		return -EFAULT;
 	if (control.handle_type != CAM_HANDLE_USER_POINTER || control.reserved)
@@ -2506,6 +2506,7 @@ static const struct v4l2_file_operations camss_camx_ife_fops = {
 	.owner = THIS_MODULE,
 	.open = camss_camx_ife_open,
 	.release = camss_camx_ife_close,
+	.poll = camss_camx_poll,
 	.unlocked_ioctl = camss_camx_ife_ioctl,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl32 = camss_camx_ife_compat_ioctl,

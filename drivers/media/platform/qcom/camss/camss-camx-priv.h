@@ -292,6 +292,8 @@ void camss_camx_ife_cancel_rdi(struct camss_camx_ife *ife, s32 link);
 void camss_camx_rdi_rebase(struct camss_camx_ife *ife);
 void camss_camx_notify_ife_error(struct camss_camx_ife *ife, s32 link, u64 request_id);
 void camss_camx_ife_discard_request(struct camx_ife_frame *frame);
+__poll_t camss_camx_poll(struct file *file, struct poll_table_struct *wait);
+long camss_camx_event_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 int camss_camx_register_devnode(struct camss_camx *camx, struct video_device *video,
 				u32 function);
 int camss_camx_csiphy_register(struct camss *camss, struct camss_camx *camx);

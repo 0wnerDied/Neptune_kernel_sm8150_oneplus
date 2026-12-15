@@ -522,7 +522,7 @@ static long camx_actuator_ioctl(struct file *file, unsigned int cmd, unsigned lo
 	void __user *data;
 
 	if (cmd != VIDIOC_CAM_CONTROL)
-		return -ENOTTY;
+		return camss_camx_event_ioctl(file, cmd, arg);
 	if (copy_from_user(&ctl, (void __user *)arg, sizeof(ctl)))
 		return -EFAULT;
 	if (!ctl.handle || ctl.reserved || ctl.handle_type != CAM_HANDLE_USER_POINTER)
@@ -565,6 +565,7 @@ static const struct v4l2_file_operations camx_actuator_fops = {
 	.owner = THIS_MODULE,
 	.open = camx_actuator_open,
 	.release = camx_actuator_close,
+	.poll = camss_camx_poll,
 	.unlocked_ioctl = camx_actuator_ioctl,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl32 = camx_actuator_compat_ioctl,

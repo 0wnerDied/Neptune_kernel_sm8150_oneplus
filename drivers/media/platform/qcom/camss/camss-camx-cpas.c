@@ -8,6 +8,7 @@
 #include <linux/uaccess.h>
 
 #include <media/v4l2-device.h>
+#include <media/v4l2-event.h>
 
 #include "camss-camx.h"
 
@@ -38,7 +39,15 @@ static long camss_camx_cpas_ioctl(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static int camss_camx_cpas_subscribe(struct v4l2_subdev *sd, struct v4l2_fh *fh,
+				     struct v4l2_event_subscription *sub)
+{
+	return v4l2_event_subscribe(fh, sub, CAMX_SUBDEV_MAX_EVENTS, NULL);
+}
+
 static const struct v4l2_subdev_core_ops camss_camx_cpas_core_ops = {
+	.subscribe_event = camss_camx_cpas_subscribe,
+	.unsubscribe_event = v4l2_event_subdev_unsubscribe,
 	.ioctl = camss_camx_cpas_ioctl,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl32 = camss_camx_subdev_compat_ioctl,
@@ -118,7 +127,7 @@ int camss_camx_cpas_register(struct device *dev, struct v4l2_device *v4l2,
 	strscpy(sd->name, "cam-cpas");
 	sd->owner = THIS_MODULE;
 	sd->dev = dev;
-	sd->flags = V4L2_SUBDEV_FL_HAS_DEVNODE;
+	sd->flags = V4L2_SUBDEV_FL_HAS_DEVNODE | V4L2_SUBDEV_FL_HAS_EVENTS;
 	sd->entity.function = CAM_CPAS_DEVICE_TYPE;
 
 	/* Its device node keeps the containing legacy V4L2 device alive. */

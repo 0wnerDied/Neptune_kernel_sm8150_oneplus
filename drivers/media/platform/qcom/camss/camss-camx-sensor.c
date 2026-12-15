@@ -795,7 +795,7 @@ static long camx_sensor_ioctl(struct file *file, unsigned int cmd, unsigned long
 	void __user *data;
 
 	if (cmd != VIDIOC_CAM_CONTROL)
-		return -ENOTTY;
+		return camss_camx_event_ioctl(file, cmd, arg);
 	if (copy_from_user(&ctl, (void __user *)arg, sizeof(ctl)))
 		return -EFAULT;
 	if (!ctl.handle || ctl.reserved)
@@ -842,6 +842,7 @@ static const struct v4l2_file_operations camx_sensor_fops = {
 	.owner = THIS_MODULE,
 	.open = camx_sensor_open,
 	.release = camx_sensor_close,
+	.poll = camss_camx_poll,
 	.unlocked_ioctl = camx_sensor_ioctl,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl32 = camx_sensor_compat_ioctl,
