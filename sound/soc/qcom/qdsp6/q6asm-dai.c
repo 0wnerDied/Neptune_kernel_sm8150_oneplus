@@ -2287,6 +2287,11 @@ static const struct snd_soc_dapm_widget q6asm_dapm_widgets[] = {
 	SND_SOC_DAPM_AIF_IN("MM_DL8", "MultiMedia8 Playback", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_IN("MM_DL9", "MultiMedia9 Playback", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_IN("MM_DL10", "MultiMedia10 Playback", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_IN("MM_DL11", "MultiMedia11 Playback", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_IN("MM_DL12", "MultiMedia12 Playback", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_IN("MM_DL13", "MultiMedia13 Playback", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_IN("MM_DL14", "MultiMedia14 Playback", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_IN("MM_DL15", "MultiMedia15 Playback", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_IN("MM_DL16", "MultiMedia16 Playback", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("MM_UL1", "MultiMedia1 Capture", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("MM_UL2", "MultiMedia2 Capture", 0, SND_SOC_NOPM, 0, 0),
@@ -2379,6 +2384,11 @@ static const struct snd_soc_dai_driver q6asm_fe_dais_template[] = {
 	Q6ASM_FEDAI_DRIVER(8),
 	Q6ASM_FEDAI_DRIVER(9),
 	Q6ASM_FEDAI_DRIVER(10),
+	Q6ASM_FEDAI_DRIVER(11),
+	Q6ASM_FEDAI_DRIVER(12),
+	Q6ASM_FEDAI_DRIVER(13),
+	Q6ASM_FEDAI_DRIVER(14),
+	Q6ASM_FEDAI_DRIVER(15),
 	Q6ASM_FEDAI_DRIVER(16),
 	Q6ASM_FEDAI_DRIVER(17),
 };
@@ -2462,10 +2472,7 @@ static int q6asm_compr_new(struct snd_soc_pcm_runtime *rtd)
 	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
 	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(cpu->component);
 	int fe_id = cpu->driver->id;
-	bool primary = fe_id == MSM_FRONTEND_DAI_MULTIMEDIA4 && rtd->id == 8;
-	bool direct = fe_id == MSM_FRONTEND_DAI_MULTIMEDIA7 && rtd->id == 15;
-	bool capture = fe_id == MSM_FRONTEND_DAI_MULTIMEDIA17 && rtd->id == 41;
-	bool legacy = pdata->legacy_app && (primary || direct || capture);
+	bool capture = snd_soc_dai_stream_valid(cpu, SNDRV_PCM_STREAM_CAPTURE);
 	struct snd_kcontrol_new volume = {
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 		.info = q6asm_compr_volume_info,
@@ -2477,12 +2484,12 @@ static int q6asm_compr_new(struct snd_soc_pcm_runtime *rtd)
 	struct snd_kcontrol *ctl;
 	int ret;
 
-	if (legacy) {
+	if (pdata->legacy_app) {
 		rtd->dai_link->playback_only = !capture;
 		rtd->dai_link->capture_only = capture;
 	}
 	ret = snd_soc_new_compress(rtd);
-	if (ret || !legacy)
+	if (ret || !pdata->legacy_app)
 		return ret;
 
 	rtd->compr->qcom_legacy_abi = true;
@@ -2502,7 +2509,7 @@ static int q6asm_compr_new(struct snd_soc_pcm_runtime *rtd)
 	if (ret)
 		return ret;
 
-	if (primary) {
+	if (fe_id == MSM_FRONTEND_DAI_MULTIMEDIA4) {
 		ctl = snd_ctl_new1(&q6asm_compr_gapless_control, pdata);
 		if (!ctl)
 			return -ENOMEM;

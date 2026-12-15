@@ -89,6 +89,22 @@ static_assert(sizeof(struct q6routing_backend_name) == 28);
 	{ mix_name, "MultiMedia16", "MM_DL16" },	\
 	{ s, NULL, mix_name }
 
+#define Q6ROUTING_COMPRESS_MIXER(id, n)						\
+	SOC_SINGLE_EXT("MultiMedia" #n, id, MSM_FRONTEND_DAI_MULTIMEDIA##n, 1, 0,	\
+		       msm_routing_get_audio_mixer, msm_routing_put_audio_mixer),
+
+#define Q6ROUTING_OFFLOAD_MIXERS(port) {						\
+	Q6ROUTING_RX_MIXERS(port##_RX)						\
+	Q6ROUTING_COMPRESS_MIXER(port##_RX, 11)					\
+	Q6ROUTING_COMPRESS_MIXER(port##_RX, 12)					\
+	Q6ROUTING_COMPRESS_MIXER(port##_RX, 13)					\
+	Q6ROUTING_COMPRESS_MIXER(port##_RX, 14)					\
+	Q6ROUTING_COMPRESS_MIXER(port##_RX, 15)					\
+}
+
+#define Q6ROUTING_OFFLOAD_ROUTE(port, n) \
+	{ #port "_RX Audio Mixer", "MultiMedia" #n, "MM_DL" #n }
+
 #define Q6ROUTING_TX_DAPM_ROUTE(mix_name)		\
 	{ mix_name, "PRI_MI2S_TX", "PRI_MI2S_TX" },	\
 	{ mix_name, "SEC_MI2S_TX", "SEC_MI2S_TX" },	\
@@ -801,17 +817,17 @@ static int msm_routing_put_audio_mixer(struct snd_kcontrol *kcontrol,
 	return 1;
 }
 
-static const struct snd_kcontrol_new usb_rx_mixer_controls[] = {
-	Q6ROUTING_RX_MIXERS(USB_RX) };
+static const struct snd_kcontrol_new usb_rx_mixer_controls[] =
+	Q6ROUTING_OFFLOAD_MIXERS(USB);
 
-static const struct snd_kcontrol_new afe_proxy_rx_mixer_controls[] = {
-	Q6ROUTING_RX_MIXERS(AFE_PCM_RX) };
+static const struct snd_kcontrol_new afe_proxy_rx_mixer_controls[] =
+	Q6ROUTING_OFFLOAD_MIXERS(AFE_PCM);
 
 static const struct snd_kcontrol_new hdmi_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(HDMI_RX) };
 
-static const struct snd_kcontrol_new display_port_mixer_controls[] = {
-	Q6ROUTING_RX_MIXERS(DISPLAY_PORT_RX) };
+static const struct snd_kcontrol_new display_port_mixer_controls[] =
+	Q6ROUTING_OFFLOAD_MIXERS(DISPLAY_PORT);
 
 static const struct snd_kcontrol_new primary_mi2s_rx_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(PRIMARY_MI2S_RX) };
@@ -830,14 +846,14 @@ static const struct snd_kcontrol_new quinary_mi2s_rx_mixer_controls[] = {
 static const struct snd_kcontrol_new tertiary_mi2s_rx_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(TERTIARY_MI2S_RX) };
 
-static const struct snd_kcontrol_new slimbus_rx_mixer_controls[] = {
-	Q6ROUTING_RX_MIXERS(SLIMBUS_0_RX) };
+static const struct snd_kcontrol_new slimbus_rx_mixer_controls[] =
+	Q6ROUTING_OFFLOAD_MIXERS(SLIMBUS_0);
 
 static const struct snd_kcontrol_new slimbus_1_rx_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(SLIMBUS_1_RX) };
 
-static const struct snd_kcontrol_new slimbus_2_rx_mixer_controls[] = {
-	Q6ROUTING_RX_MIXERS(SLIMBUS_2_RX) };
+static const struct snd_kcontrol_new slimbus_2_rx_mixer_controls[] =
+	Q6ROUTING_OFFLOAD_MIXERS(SLIMBUS_2);
 
 static const struct snd_kcontrol_new slimbus_3_rx_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(SLIMBUS_3_RX) };
@@ -845,14 +861,14 @@ static const struct snd_kcontrol_new slimbus_3_rx_mixer_controls[] = {
 static const struct snd_kcontrol_new slimbus_4_rx_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(SLIMBUS_4_RX) };
 
-static const struct snd_kcontrol_new slimbus_5_rx_mixer_controls[] = {
-	Q6ROUTING_RX_MIXERS(SLIMBUS_5_RX) };
+static const struct snd_kcontrol_new slimbus_5_rx_mixer_controls[] =
+	Q6ROUTING_OFFLOAD_MIXERS(SLIMBUS_5);
 
-static const struct snd_kcontrol_new slimbus_6_rx_mixer_controls[] = {
-	Q6ROUTING_RX_MIXERS(SLIMBUS_6_RX) };
+static const struct snd_kcontrol_new slimbus_6_rx_mixer_controls[] =
+	Q6ROUTING_OFFLOAD_MIXERS(SLIMBUS_6);
 
-static const struct snd_kcontrol_new slimbus_7_rx_mixer_controls[] = {
-	Q6ROUTING_RX_MIXERS(SLIMBUS_7_RX) };
+static const struct snd_kcontrol_new slimbus_7_rx_mixer_controls[] =
+	Q6ROUTING_OFFLOAD_MIXERS(SLIMBUS_7);
 
 static const struct snd_kcontrol_new pri_tdm_rx_0_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(PRIMARY_TDM_RX_0) };
@@ -1474,6 +1490,47 @@ static const struct snd_soc_dapm_route intercon[] = {
 	{"MM_UL10", NULL, "MultiMedia10 Mixer"},
 	{"MM_UL16", NULL, "MultiMedia16 Mixer"},
 	{"MM_UL17", NULL, "MultiMedia17 Mixer"},
+
+	Q6ROUTING_OFFLOAD_ROUTE(DISPLAY_PORT, 11),
+	Q6ROUTING_OFFLOAD_ROUTE(DISPLAY_PORT, 12),
+	Q6ROUTING_OFFLOAD_ROUTE(DISPLAY_PORT, 13),
+	Q6ROUTING_OFFLOAD_ROUTE(DISPLAY_PORT, 14),
+	Q6ROUTING_OFFLOAD_ROUTE(DISPLAY_PORT, 15),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_0, 11),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_0, 12),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_0, 13),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_0, 14),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_0, 15),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_2, 11),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_2, 12),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_2, 13),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_2, 14),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_2, 15),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_5, 11),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_5, 12),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_5, 13),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_5, 14),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_5, 15),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_6, 11),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_6, 12),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_6, 13),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_6, 14),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_6, 15),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_7, 11),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_7, 12),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_7, 13),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_7, 14),
+	Q6ROUTING_OFFLOAD_ROUTE(SLIMBUS_7, 15),
+	Q6ROUTING_OFFLOAD_ROUTE(USB, 11),
+	Q6ROUTING_OFFLOAD_ROUTE(USB, 12),
+	Q6ROUTING_OFFLOAD_ROUTE(USB, 13),
+	Q6ROUTING_OFFLOAD_ROUTE(USB, 14),
+	Q6ROUTING_OFFLOAD_ROUTE(USB, 15),
+	Q6ROUTING_OFFLOAD_ROUTE(AFE_PCM, 11),
+	Q6ROUTING_OFFLOAD_ROUTE(AFE_PCM, 12),
+	Q6ROUTING_OFFLOAD_ROUTE(AFE_PCM, 13),
+	Q6ROUTING_OFFLOAD_ROUTE(AFE_PCM, 14),
+	Q6ROUTING_OFFLOAD_ROUTE(AFE_PCM, 15),
 };
 
 enum {

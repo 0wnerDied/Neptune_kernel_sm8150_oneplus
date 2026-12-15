@@ -2934,6 +2934,36 @@
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA10>;
 	};
 
+	dai@a {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA11>;
+		direction = <Q6ASM_DAI_RX>;
+		is-compress-dai;
+	};
+
+	dai@b {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA12>;
+		direction = <Q6ASM_DAI_RX>;
+		is-compress-dai;
+	};
+
+	dai@c {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA13>;
+		direction = <Q6ASM_DAI_RX>;
+		is-compress-dai;
+	};
+
+	dai@d {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA14>;
+		direction = <Q6ASM_DAI_RX>;
+		is-compress-dai;
+	};
+
+	dai@e {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA15>;
+		direction = <Q6ASM_DAI_RX>;
+		is-compress-dai;
+	};
+
 	dai@f {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA16>;
 	};
@@ -3048,6 +3078,46 @@
 
 		cpu {
 			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA10>;
+		};
+	};
+
+	compress4-dai-link {
+		link-name = "Compress4";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA11>;
+		};
+	};
+
+	compress5-dai-link {
+		link-name = "Compress5";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA12>;
+		};
+	};
+
+	compress6-dai-link {
+		link-name = "Compress6";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA13>;
+		};
+	};
+
+	compress7-dai-link {
+		link-name = "Compress7";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA14>;
+		};
+	};
+
+	compress8-dai-link {
+		link-name = "Compress8";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA15>;
 		};
 	};
 
