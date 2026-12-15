@@ -26,6 +26,7 @@
 #include <linux/proc_fs.h>
 #include <linux/regulator/consumer.h>
 #include <linux/seq_file.h>
+#include <linux/thermal.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 
@@ -223,6 +224,8 @@ struct samsung_oneplus_dsc {
 	u64 serial_number_at;
 	bool seed_applied;
 	u16 brightness;
+	u16 cooling_target;
+	u16 cooling_state;
 	u16 hbm_brightness;
 	u8 control_display;
 	bool shutting_down;
@@ -3863,10 +3866,18 @@ static const struct drm_panel_funcs samsung_oneplus_dsc_panel_funcs = {
 	.get_modes = samsung_oneplus_dsc_get_modes,
 };
 
+static int samsung_oneplus_dsc_bl_get_brightness(struct backlight_device *bl)
+{
+	struct samsung_oneplus_dsc *ctx = bl_get_data(bl);
+
+	return min(backlight_get_brightness(bl),
+		   bl->props.max_brightness - READ_ONCE(ctx->cooling_target));
+}
+
 static int samsung_oneplus_dsc_bl_update_status(struct backlight_device *bl)
 {
 	struct samsung_oneplus_dsc *ctx = bl_get_data(bl);
-	u16 brightness = backlight_get_brightness(bl);
+	u16 brightness = samsung_oneplus_dsc_bl_get_brightness(bl);
 	u16 prev_brightness;
 	int ret;
 
@@ -3941,6 +3952,7 @@ static int samsung_oneplus_dsc_bl_update_status(struct backlight_device *bl)
 
 static const struct backlight_ops samsung_oneplus_dsc_bl_ops = {
 	.update_status = samsung_oneplus_dsc_bl_update_status,
+	.get_brightness = samsung_oneplus_dsc_bl_get_brightness,
 };
 
 static struct backlight_device *
@@ -3953,11 +3965,69 @@ samsung_oneplus_dsc_create_backlight(struct samsung_oneplus_dsc *ctx)
 	const struct backlight_properties props = {
 		.type = BACKLIGHT_RAW,
 		.brightness = 200,
-		.max_brightness = 1023,
+		.max_brightness = SAMSUNG_ONEPLUS_MAX_BRIGHTNESS,
 	};
 
 	return devm_backlight_device_register(dev, "panel0-backlight", parent, ctx,
 					      &samsung_oneplus_dsc_bl_ops, &props);
+}
+
+static int samsung_oneplus_bl_get_max_state(struct thermal_cooling_device *cdev,
+					    unsigned long *state)
+{
+	*state = SAMSUNG_ONEPLUS_MAX_BRIGHTNESS;
+	return 0;
+}
+
+static int samsung_oneplus_bl_get_cur_state(struct thermal_cooling_device *cdev,
+					    unsigned long *state)
+{
+	struct samsung_oneplus_dsc *ctx = cdev->devdata;
+
+	*state = READ_ONCE(ctx->cooling_state);
+	return 0;
+}
+
+static int samsung_oneplus_bl_set_cur_state(struct thermal_cooling_device *cdev,
+					    unsigned long state)
+{
+	struct samsung_oneplus_dsc *ctx = cdev->devdata;
+	struct backlight_device *bl = ctx->panel.backlight;
+	int ret;
+
+	if (state > SAMSUNG_ONEPLUS_MAX_BRIGHTNESS)
+		return -EINVAL;
+
+	/* Keep the latest user request while a temperature cap is active. */
+	guard(mutex)(&bl->ops_lock);
+	if (ctx->cooling_target == state && ctx->cooling_state == state)
+		return 0;
+	WRITE_ONCE(ctx->cooling_target, state);
+	ret = backlight_update_status(bl);
+	if (!ret)
+		WRITE_ONCE(ctx->cooling_state, state);
+
+	return ret;
+}
+
+static const struct thermal_cooling_device_ops samsung_oneplus_bl_cooling_ops = {
+	.get_max_state = samsung_oneplus_bl_get_max_state,
+	.get_cur_state = samsung_oneplus_bl_get_cur_state,
+	.set_cur_state = samsung_oneplus_bl_set_cur_state,
+};
+
+static void samsung_oneplus_bl_register_cooling(struct samsung_oneplus_dsc *ctx)
+{
+	struct device *dev = &ctx->dsi->dev;
+	struct thermal_cooling_device *cdev;
+
+	if (!IS_ENABLED(CONFIG_THERMAL_OF) || !of_property_present(dev->of_node, "#cooling-cells"))
+		return;
+
+	cdev = devm_thermal_of_cooling_device_register(dev, 0, dev_name(&ctx->panel.backlight->dev),
+						       ctx, &samsung_oneplus_bl_cooling_ops);
+	if (IS_ERR(cdev))
+		dev_warn(dev, "cannot register backlight cooler: %pe\n", cdev);
 }
 
 static int samsung_oneplus_dc_status_show(struct seq_file *m, void *v)
@@ -4442,6 +4512,7 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 
 	WRITE_ONCE(ctx->esd_ready, true);
 	samsung_oneplus_queue_esd(ctx);
+	samsung_oneplus_bl_register_cooling(ctx);
 	return 0;
 }
 
