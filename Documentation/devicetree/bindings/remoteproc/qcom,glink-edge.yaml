@@ -69,6 +69,33 @@ properties:
     description:
       Qualcomm GPR (Generic Packet Router)
 
+  qrtr:
+    type: object
+    description: Qualcomm IPC Router channel
+    additionalProperties: false
+
+    properties:
+      qcom,glink-channels:
+        $ref: /schemas/types.yaml#/definitions/string-array
+        description: Channel name used by the IPC Router
+        items:
+          - const: IPCRTR
+
+      qcom,intents:
+        $ref: /schemas/types.yaml#/definitions/uint32-matrix
+        minItems: 1
+        maxItems: 32
+        items:
+          items:
+            - description: Size of each receive buffer in bytes
+              minimum: 1
+            - description: Number of receive buffers to preallocate
+              minimum: 1
+        description: Receive buffers for IPC Router messages.
+
+    required:
+      - qcom,glink-channels
+
   interrupts:
     maxItems: 1
 

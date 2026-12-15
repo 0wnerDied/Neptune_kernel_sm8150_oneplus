@@ -58,6 +58,18 @@ properties:
     items:
       - const: fastrpcglink-apps-dsp
 
+  qcom,intents:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    minItems: 1
+    maxItems: 32
+    items:
+      items:
+        - description: Size of each receive buffer in bytes
+          minimum: 1
+        - description: Number of receive buffers to preallocate
+          minimum: 1
+    description: Receive buffers for FastRPC messages over GLINK.
+
   qcom,non-secure-domain:
     description:
       Used to mark the current domain as non-secure.
