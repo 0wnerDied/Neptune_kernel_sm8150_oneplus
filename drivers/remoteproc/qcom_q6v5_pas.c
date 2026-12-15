@@ -7,20 +7,30 @@
  * Copyright (c) 2012-2013, The Linux Foundation. All rights reserved.
  */
 
+#include <clocksource/arm_arch_timer.h>
 #include <linux/clk.h>
+#include <linux/compat.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
+#include <linux/fs.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
 #include <linux/kernel.h>
+#include <linux/kobject.h>
+#include <linux/math64.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/oneplus/sm8150.h>
+#include <linux/oneplus/boot_mode.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/pstore_ram.h>
 #include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/regulator/consumer.h>
@@ -28,15 +38,47 @@
 #include <linux/soc/qcom/mdt_loader.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/smem_state.h>
+#include <linux/sysfs.h>
+#include <linux/uaccess.h>
+#include <linux/workqueue.h>
+
+#include <dt-bindings/power/qcom,rpmhpd.h>
 
 #include "qcom_common.h"
 #include "qcom_pil_info.h"
 #include "qcom_q6v5.h"
+#include "qcom_subsys_modem.h"
 #include "remoteproc_internal.h"
 
 #define QCOM_PAS_DECRYPT_SHUTDOWN_DELAY_MS	100
 
 #define MAX_ASSIGN_COUNT 3
+
+#define DSPS_IOCTL_READ_SLOW_TIMER	_IOR('d', 3, u32 *)
+#define DSPS_IOCTL_READ_SLOW_TIMER32	_IOR('d', 3, u32)
+
+/* These IDs also select the msm_subsys paths used by OxygenOS. */
+enum qcom_pas_legacy_dsp {
+	QCOM_PAS_LEGACY_NONE = 0,
+	QCOM_PAS_LEGACY_ADSP = 1,
+	QCOM_PAS_LEGACY_SLPI = 2,
+	QCOM_PAS_LEGACY_CDSP = 5,
+};
+
+struct qcom_pas_legacy_boot {
+	struct rproc *rproc;
+	enum qcom_pas_legacy_dsp dsp;
+	struct kobject *kobj;
+	struct kobj_attribute boot;
+	struct kobj_attribute ssr;
+	const struct attribute *attrs[3];
+	struct miscdevice timer;
+	struct work_struct work;
+	/* Serialize the user-space boot reference and restart requests. */
+	struct mutex lock;
+	bool requested;
+	bool started;
+};
 
 struct qcom_pas_data {
 	int crash_reason_smem;
@@ -69,6 +111,8 @@ struct qcom_pas_data {
 struct qcom_pas {
 	struct device *dev;
 	struct rproc *rproc;
+	struct qcom_subsys_modem *subsys;
+	struct qcom_pas_legacy_boot *legacy_boot;
 
 	struct qcom_q6v5 q6v5;
 
@@ -81,6 +125,11 @@ struct qcom_pas {
 	struct device *proxy_pds[3];
 
 	int proxy_pd_count;
+	unsigned int proxy_level;
+	bool keep_proxy_pds_on;
+	bool proxy_pds_retained;
+	bool sm8150_mpss;
+	struct delayed_work mpss_drop_level;
 
 	const char *dtb_firmware_name;
 	int pas_id;
@@ -167,12 +216,28 @@ static int qcom_pas_pds_enable(struct qcom_pas *pas, struct device **pds,
 	int i;
 
 	for (i = 0; i < pd_count; i++) {
-		dev_pm_genpd_set_performance_state(pds[i], INT_MAX);
+		if (!pas->proxy_level)
+			dev_pm_genpd_set_performance_state(pds[i], INT_MAX);
 		ret = pm_runtime_get_sync(pds[i]);
 		if (ret < 0) {
 			pm_runtime_put_noidle(pds[i]);
 			dev_pm_genpd_set_performance_state(pds[i], 0);
 			goto unroll_pd_votes;
+		}
+
+		/*
+		 * genpd defers a suspended device's vote until resume and
+		 * discards errors restoring it. Check the requested corner
+		 * on the active domain before starting the proxy clocks.
+		 */
+		if (pas->proxy_level) {
+			ret = dev_pm_genpd_set_performance_state(pds[i], pas->proxy_level);
+			if (ret) {
+				dev_err(pas->dev, "failed to raise %s to %u: %d\n",
+					dev_name(pds[i]), pas->proxy_level, ret);
+				pm_runtime_put(pds[i]);
+				goto unroll_pd_votes;
+			}
 		}
 	}
 
@@ -187,14 +252,14 @@ unroll_pd_votes:
 	return ret;
 };
 
-static void qcom_pas_pds_disable(struct qcom_pas *pas, struct device **pds,
-				 size_t pd_count)
+static void qcom_pas_pds_unvote(struct qcom_pas *pas, bool keep_enabled)
 {
 	int i;
 
-	for (i = 0; i < pd_count; i++) {
-		dev_pm_genpd_set_performance_state(pds[i], 0);
-		pm_runtime_put(pds[i]);
+	for (i = 0; i < pas->proxy_pd_count; i++) {
+		dev_pm_genpd_set_performance_state(pas->proxy_pds[i], 0);
+		if (!keep_enabled)
+			pm_runtime_put(pas->proxy_pds[i]);
 	}
 }
 
@@ -277,6 +342,78 @@ static int qcom_pas_map_carveout(struct rproc *rproc, phys_addr_t mem_phys, size
 	return ret;
 }
 
+static bool hold_mpss_xo;
+module_param(hold_mpss_xo, bool, 0444);
+MODULE_PARM_DESC(hold_mpss_xo, "Keep the OnePlus 7 modem XO vote until shutdown");
+
+static bool hold_mpss_pds;
+module_param(hold_mpss_pds, bool, 0444);
+MODULE_PARM_DESC(hold_mpss_pds, "Keep OnePlus 7 modem power domains on at handover");
+
+static unsigned int mpss_proxy_ms;
+module_param(mpss_proxy_ms, uint, 0444);
+MODULE_PARM_DESC(mpss_proxy_ms, "Keep retained modem proxy levels for up to 60000 ms");
+
+static void qcom_pas_mpss_drop_level(struct work_struct *work)
+{
+	struct qcom_pas *pas = container_of(to_delayed_work(work), struct qcom_pas,
+					    mpss_drop_level);
+
+	qcom_pas_pds_unvote(pas, true);
+	ramoops_boot_progress("MPSS released startup levels\n");
+}
+
+static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
+{
+	struct qcom_pas *pas = container_of(q6v5, struct qcom_pas, q6v5);
+
+	if (pas->px_supply)
+		regulator_disable(pas->px_supply);
+	if (pas->cx_supply)
+		regulator_disable(pas->cx_supply);
+	clk_disable_unprepare(pas->aggre2_clk);
+	if (!pas->sm8150_mpss || !hold_mpss_xo)
+		clk_disable_unprepare(pas->xo);
+	else
+		ramoops_boot_progress("MPSS keeping XO after handover\n");
+	pas->proxy_pds_retained = pas->keep_proxy_pds_on;
+	if (pas->sm8150_mpss && pas->proxy_pds_retained && mpss_proxy_ms) {
+		unsigned int ms = min(mpss_proxy_ms, 60000U);
+
+		ramoops_boot_progress("MPSS retaining startup level=%u ms=%u\n",
+				      pas->proxy_level, ms);
+		schedule_delayed_work(&pas->mpss_drop_level, msecs_to_jiffies(ms));
+		return;
+	}
+	qcom_pas_pds_unvote(pas, pas->proxy_pds_retained);
+	if (pas->sm8150_mpss && pas->proxy_pds_retained)
+		ramoops_boot_progress("MPSS keeping CX and MSS after handover\n");
+}
+
+static void qcom_pas_release_proxy(struct qcom_pas *pas)
+{
+	int i;
+
+	if (qcom_q6v5_unprepare(&pas->q6v5)) {
+		pas->q6v5.handover_issued = true;
+		qcom_pas_handover(&pas->q6v5);
+	}
+
+	if (pas->sm8150_mpss && hold_mpss_xo)
+		clk_disable_unprepare(pas->xo);
+
+	if (!pas->proxy_pds_retained)
+		return;
+
+	if (pas->sm8150_mpss && mpss_proxy_ms) {
+		cancel_delayed_work_sync(&pas->mpss_drop_level);
+		qcom_pas_pds_unvote(pas, true);
+	}
+	pas->proxy_pds_retained = false;
+	for (i = 0; i < pas->proxy_pd_count; i++)
+		pm_runtime_put(pas->proxy_pds[i]);
+}
+
 static int qcom_pas_start(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
@@ -313,7 +450,7 @@ static int qcom_pas_start(struct rproc *rproc)
 	if (pas->dtb_pas_id) {
 		ret = qcom_pas_map_carveout(rproc, pas->dtb_mem_phys, pas->dtb_mem_size);
 		if (ret)
-			goto disable_px_supply;
+			goto release_proxy;
 
 		ret = qcom_pas_prepare_and_auth_reset(pas->dtb_pas_ctx);
 		if (ret) {
@@ -367,9 +504,9 @@ release_pas_metadata:
 unmap_dtb_carveout:
 	if (pas->dtb_pas_id)
 		qcom_pas_unmap_carveout(rproc, pas->dtb_mem_phys, pas->dtb_mem_size);
-disable_px_supply:
-	if (pas->px_supply)
-		regulator_disable(pas->px_supply);
+release_proxy:
+	qcom_pas_release_proxy(pas);
+	goto clear_firmware;
 disable_cx_supply:
 	if (pas->cx_supply)
 		regulator_disable(pas->cx_supply);
@@ -378,33 +515,45 @@ disable_aggre2_clk:
 disable_xo_clk:
 	clk_disable_unprepare(pas->xo);
 disable_proxy_pds:
-	qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
+	qcom_pas_pds_unvote(pas, false);
 disable_irqs:
 	qcom_q6v5_unprepare(&pas->q6v5);
-
+clear_firmware:
 	/* firmware is used to pass reference from qcom_pas_start(), drop it now */
 	pas->firmware = NULL;
 
 	return ret;
 }
 
-static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
+static int qcom_pas_sm8150_mpss_shutdown(struct qcom_pas *pas)
 {
-	struct qcom_pas *pas = container_of(q6v5, struct qcom_pas, q6v5);
+	int ret;
 
-	if (pas->px_supply)
-		regulator_disable(pas->px_supply);
-	if (pas->cx_supply)
-		regulator_disable(pas->cx_supply);
-	clk_disable_unprepare(pas->aggre2_clk);
+	/* Serialize the delayed handover with the new shutdown vote. */
+	cancel_delayed_work_sync(&pas->mpss_drop_level);
+
+	/* The modem may have dropped its own votes before the watchdog. */
+	ramoops_reset_trace("mpss-proxy", pas->pas_id);
+	ret = qcom_pas_pds_enable(pas, pas->proxy_pds, pas->proxy_pd_count);
+	if (ret)
+		return ret;
+
+	ret = clk_prepare_enable(pas->xo);
+	if (ret)
+		goto unvote;
+
+	ramoops_reset_trace("mpss-shutdown", pas->pas_id);
+	ret = qcom_pas_shutdown(pas->pas_id);
+	ramoops_reset_trace("mpss-shutdown-done", ret);
 	clk_disable_unprepare(pas->xo);
-	qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
+unvote:
+	qcom_pas_pds_unvote(pas, false);
+	return ret;
 }
 
 static int qcom_pas_stop(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
-	int handover;
 	int dtb_ret;
 	int ret;
 
@@ -412,7 +561,10 @@ static int qcom_pas_stop(struct rproc *rproc)
 	if (ret == -ETIMEDOUT)
 		dev_err(pas->dev, "timed out on wait\n");
 
-	ret = qcom_pas_shutdown(pas->pas_id);
+	if (pas->sm8150_mpss)
+		ret = qcom_pas_sm8150_mpss_shutdown(pas);
+	else
+		ret = qcom_pas_shutdown(pas->pas_id);
 	if (ret && pas->decrypt_shutdown)
 		ret = qcom_pas_shutdown_poll_decrypt(pas);
 
@@ -432,9 +584,7 @@ static int qcom_pas_stop(struct rproc *rproc)
 
 	qcom_pas_unmap_carveout(rproc, pas->mem_phys, pas->mem_size);
 
-	handover = qcom_q6v5_unprepare(&pas->q6v5);
-	if (handover)
-		qcom_pas_handover(&pas->q6v5);
+	qcom_pas_release_proxy(pas);
 
 	if (pas->smem_host_id)
 		ret = qcom_smem_bust_hwspin_lock_by_host(pas->smem_host_id);
@@ -669,6 +819,7 @@ static int qcom_pas_pds_attach(struct device *dev, struct device **devs, char **
 	/* Handle single power domain */
 	if (num_pds == 1 && dev->pm_domain) {
 		devs[0] = dev;
+		dev_pm_syscore_device(dev, true);
 		pm_runtime_enable(dev);
 		return 1;
 	}
@@ -679,13 +830,16 @@ static int qcom_pas_pds_attach(struct device *dev, struct device **devs, char **
 			ret = PTR_ERR(devs[i]) ? : -ENODATA;
 			goto unroll_attach;
 		}
+		dev_pm_syscore_device(devs[i], true);
 	}
 
 	return num_pds;
 
 unroll_attach:
-	for (i--; i >= 0; i--)
+	for (i--; i >= 0; i--) {
+		dev_pm_syscore_device(devs[i], false);
 		dev_pm_domain_detach(devs[i], false);
+	}
 
 	return ret;
 };
@@ -698,11 +852,14 @@ static void qcom_pas_pds_detach(struct qcom_pas *pas, struct device **pds, size_
 	/* Handle single power domain */
 	if (pd_count == 1 && dev->pm_domain) {
 		pm_runtime_disable(dev);
+		dev_pm_syscore_device(dev, false);
 		return;
 	}
 
-	for (i = 0; i < pd_count; i++)
+	for (i = 0; i < pd_count; i++) {
+		dev_pm_syscore_device(pds[i], false);
 		dev_pm_domain_detach(pds[i], false);
+	}
 }
 
 static int qcom_pas_alloc_memory_region(struct qcom_pas *pas)
@@ -818,9 +975,193 @@ static void qcom_pas_unassign_memory_region(struct qcom_pas *pas)
 	}
 }
 
+static int qcom_pas_legacy_update(struct qcom_pas_legacy_boot *boot)
+{
+	int ret;
+
+	if (boot->started == boot->requested)
+		return 0;
+
+	ret = boot->requested ? rproc_boot(boot->rproc) :
+			       rproc_shutdown(boot->rproc);
+	if (!ret)
+		boot->started = boot->requested;
+
+	return ret;
+}
+
+static void qcom_pas_legacy_boot_work(struct work_struct *work)
+{
+	struct qcom_pas_legacy_boot *boot = container_of(work, typeof(*boot), work);
+	int ret;
+
+	guard(mutex)(&boot->lock);
+	ret = qcom_pas_legacy_update(boot);
+	if (ret)
+		dev_err(&boot->rproc->dev, "Failed to change DSP state: %pe\n",
+			ERR_PTR(ret));
+}
+
+static ssize_t qcom_pas_legacy_boot_store(struct kobject *kobj,
+					  struct kobj_attribute *attr,
+					  const char *buf, size_t count)
+{
+	struct qcom_pas_legacy_boot *boot = container_of(attr, typeof(*boot), boot);
+	unsigned int command;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &command);
+	if (ret)
+		return ret;
+	if (command > 2 || (command == 2 && boot->dsp != QCOM_PAS_LEGACY_ADSP))
+		return -EINVAL;
+	if (IS_ENABLED(CONFIG_ONEPLUS_BOOT_MODE) && command &&
+	    boot->dsp == QCOM_PAS_LEGACY_CDSP &&
+	    get_boot_mode() == MSM_BOOT_MODE__FACTORY)
+		return count;
+
+	guard(mutex)(&boot->lock);
+	boot->requested = command != 0;
+	/* ADSP command 2 waits for firmware for the early chime. */
+	if (boot->dsp == QCOM_PAS_LEGACY_CDSP ||
+	    (boot->dsp == QCOM_PAS_LEGACY_ADSP && command != 1)) {
+		ret = qcom_pas_legacy_update(boot);
+		if (ret)
+			return ret;
+	} else {
+		schedule_work(&boot->work);
+	}
+
+	return count;
+}
+
+static ssize_t qcom_pas_legacy_ssr_store(struct kobject *kobj,
+					 struct kobj_attribute *attr,
+					 const char *buf, size_t count)
+{
+	struct qcom_pas_legacy_boot *boot = container_of(attr, typeof(*boot), ssr);
+	unsigned int restart;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &restart);
+	if (ret)
+		return ret;
+	if (restart != 1)
+		return -EINVAL;
+
+	guard(mutex)(&boot->lock);
+	if (!boot->started || !boot->requested)
+		return -ENODEV;
+
+	rproc_report_crash(boot->rproc, RPROC_FATAL_ERROR);
+	return count;
+}
+
+static long qcom_slpi_timer_ioctl(struct file *file, unsigned int cmd,
+				 unsigned long arg)
+{
+	u32 rate = arch_timer_get_rate();
+	u32 ticks;
+
+	if (cmd != DSPS_IOCTL_READ_SLOW_TIMER &&
+	    (!IS_ENABLED(CONFIG_COMPAT) || cmd != DSPS_IOCTL_READ_SLOW_TIMER32))
+		return -EINVAL;
+	if (!rate)
+		return -ENODATA;
+
+	ticks = mul_u64_u32_div(arch_timer_read_counter(), 32768, rate);
+	return put_user(ticks, (u32 __user *)arg);
+}
+
+static const struct file_operations qcom_slpi_timer_fops = {
+	.owner = THIS_MODULE,
+	.unlocked_ioctl = qcom_slpi_timer_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = compat_ptr_ioctl,
+#endif
+};
+
+static void qcom_pas_legacy_unregister(struct qcom_pas_legacy_boot *boot)
+{
+	if (!boot)
+		return;
+
+	sysfs_remove_files(boot->kobj, boot->attrs);
+	cancel_work_sync(&boot->work);
+	if (boot->started)
+		rproc_shutdown(boot->rproc);
+	if (boot->dsp == QCOM_PAS_LEGACY_SLPI)
+		misc_deregister(&boot->timer);
+	kobject_put(boot->kobj);
+	mutex_destroy(&boot->lock);
+}
+
+static int qcom_pas_legacy_register(struct qcom_pas *pas,
+				    enum qcom_pas_legacy_dsp dsp)
+{
+	static const char * const names[] = {
+		[QCOM_PAS_LEGACY_ADSP] = "boot_adsp",
+		[QCOM_PAS_LEGACY_CDSP] = "boot_cdsp",
+		[QCOM_PAS_LEGACY_SLPI] = "boot_slpi",
+	};
+	struct qcom_pas_legacy_boot *boot;
+	int ret;
+
+	boot = devm_kzalloc(pas->dev, sizeof(*boot), GFP_KERNEL);
+	if (!boot)
+		return -ENOMEM;
+
+	boot->rproc = pas->rproc;
+	boot->dsp = dsp;
+	boot->boot = (struct kobj_attribute)__ATTR(boot, 0220, NULL,
+						  qcom_pas_legacy_boot_store);
+	sysfs_attr_init(&boot->boot.attr);
+	boot->attrs[0] = &boot->boot.attr;
+	if (dsp != QCOM_PAS_LEGACY_CDSP) {
+		boot->ssr = (struct kobj_attribute)__ATTR(ssr, 0220, NULL,
+							 qcom_pas_legacy_ssr_store);
+		sysfs_attr_init(&boot->ssr.attr);
+		boot->attrs[1] = &boot->ssr.attr;
+	}
+
+	boot->kobj = kobject_create_and_add(names[dsp], kernel_kobj);
+	if (!boot->kobj)
+		return -ENOMEM;
+
+	mutex_init(&boot->lock);
+	INIT_WORK(&boot->work, qcom_pas_legacy_boot_work);
+	if (dsp == QCOM_PAS_LEGACY_SLPI) {
+		boot->timer.minor = MISC_DYNAMIC_MINOR;
+		boot->timer.name = "sensors";
+		boot->timer.fops = &qcom_slpi_timer_fops;
+		boot->timer.parent = pas->dev;
+		ret = misc_register(&boot->timer);
+		if (ret)
+			goto put_kobj;
+	}
+	ret = sysfs_create_files(boot->kobj, boot->attrs);
+	if (ret) {
+		qcom_pas_legacy_unregister(boot);
+		return ret;
+	}
+
+	pas->legacy_boot = boot;
+	return 0;
+
+put_kobj:
+	kobject_put(boot->kobj);
+	mutex_destroy(&boot->lock);
+	return ret;
+}
+
 static int qcom_pas_probe(struct platform_device *pdev)
 {
+	enum qcom_pas_legacy_dsp legacy_dsp = QCOM_PAS_LEGACY_NONE;
 	const struct qcom_pas_data *desc;
+	struct device_node *np = pdev->dev.of_node;
+	bool oneplus = oneplus_sm8150_machine();
+	bool oneplus_slpi = oneplus &&
+		of_device_is_compatible(np, "qcom,sm8150-slpi-pas");
 	struct qcom_pas *pas;
 	struct rproc *rproc;
 	struct device_node *node;
@@ -859,11 +1200,24 @@ static int qcom_pas_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 
-	rproc->has_iommu = of_property_present(pdev->dev.of_node, "iommus");
-	rproc->auto_boot = desc->auto_boot;
+	pas = rproc->priv;
+	if (oneplus)
+		pas->proxy_level = RPMH_REGULATOR_LEVEL_TURBO;
+	pas->sm8150_mpss = oneplus && of_device_is_compatible(np, "qcom,sm8150-mpss-pas");
+	INIT_DELAYED_WORK(&pas->mpss_drop_level, qcom_pas_mpss_drop_level);
+	pas->keep_proxy_pds_on = oneplus_slpi || (pas->sm8150_mpss && hold_mpss_pds);
+	rproc->has_iommu = of_property_present(np, "iommus");
+	if (IS_ENABLED(CONFIG_SYSFS) && oneplus) {
+		if (of_device_is_compatible(np, "qcom,sm8150-adsp-pas"))
+			legacy_dsp = QCOM_PAS_LEGACY_ADSP;
+		else if (of_device_is_compatible(np, "qcom,sm8150-cdsp-pas"))
+			legacy_dsp = QCOM_PAS_LEGACY_CDSP;
+		else if (IS_ENABLED(CONFIG_ARM_ARCH_TIMER) && oneplus_slpi)
+			legacy_dsp = QCOM_PAS_LEGACY_SLPI;
+	}
+	rproc->auto_boot = desc->auto_boot && legacy_dsp == QCOM_PAS_LEGACY_NONE;
 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
 
-	pas = rproc->priv;
 	pas->dev = &pdev->dev;
 	pas->rproc = rproc;
 	pas->minidump_id = desc->minidump_id;
@@ -923,6 +1277,9 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	}
 
 	qcom_add_ssr_subdev(rproc, &pas->ssr_subdev, desc->ssr_name);
+	/* Reverse stop order keeps the edge alive throughout SSR notification. */
+	if (oneplus && pas->glink_subdev.node)
+		pas->ssr_subdev.crash_glink = &pas->glink_subdev;
 
 	pas->pas_ctx->use_tzmem = desc->needs_tzmem || rproc->has_iommu;
 	if (pas->dtb_pas_id)
@@ -935,12 +1292,31 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	if (ret)
 		goto remove_ssr_sysmon;
 
+	if (legacy_dsp != QCOM_PAS_LEGACY_NONE) {
+		ret = qcom_pas_legacy_register(pas, legacy_dsp);
+		if (ret)
+			goto del_rproc;
+	}
+
+	/* Keep the modem at subsys0 regardless of DSP probe order. */
+	if (legacy_dsp != QCOM_PAS_LEGACY_NONE ||
+	    pas->sm8150_mpss) {
+		pas->subsys = qcom_subsys_modem_register(rproc, legacy_dsp);
+		if (IS_ERR(pas->subsys)) {
+			ret = PTR_ERR(pas->subsys);
+			qcom_pas_legacy_unregister(pas->legacy_boot);
+			goto del_rproc;
+		}
+	}
+
 	node = of_get_compatible_child(pdev->dev.of_node, "qcom,bam-dmux");
 	pas->bam_dmux = of_platform_device_create(node, NULL, &pdev->dev);
 	of_node_put(node);
 
 	return 0;
 
+del_rproc:
+	rproc_del(rproc);
 remove_ssr_sysmon:
 	qcom_remove_ssr_subdev(rproc, &pas->ssr_subdev);
 	qcom_remove_sysmon_subdev(pas->sysmon);
@@ -966,9 +1342,12 @@ static void qcom_pas_remove(struct platform_device *pdev)
 	if (pas->bam_dmux)
 		of_platform_device_destroy(&pas->bam_dmux->dev, NULL);
 
+	qcom_subsys_modem_unregister(pas->subsys);
+	qcom_pas_legacy_unregister(pas->legacy_boot);
 	rproc_del(pas->rproc);
 
 	qcom_q6v5_deinit(&pas->q6v5);
+	cancel_delayed_work_sync(&pas->mpss_drop_level);
 	qcom_pas_unassign_memory_region(pas);
 	qcom_remove_glink_subdev(pas->rproc, &pas->glink_subdev);
 	qcom_remove_sysmon_subdev(pas->sysmon);
@@ -1908,7 +2287,7 @@ static const struct of_device_id qcom_pas_of_match[] = {
 	{ .compatible = "qcom,sm8750-mpss-pas", .data = &sm8750_mpss_resource },
 	{ .compatible = "qcom,x1e80100-adsp-pas", .data = &x1e80100_adsp_resource },
 	{ .compatible = "qcom,x1e80100-cdsp-pas", .data = &x1e80100_cdsp_resource },
-	{ },
+	{ .compatible = "" },
 };
 MODULE_DEVICE_TABLE(of, qcom_pas_of_match);
 
