@@ -7,6 +7,7 @@
 #include <linux/cgroup.h>
 #include <linux/magic.h>
 #include <linux/mount.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/pid.h>
 #include <linux/pidfs.h>
 #include <linux/sched/signal.h>
@@ -35,6 +36,7 @@
 #define PIDFS_PID_DEAD ERR_PTR(-ESRCH)
 
 static struct kmem_cache *pidfs_attr_cachep __ro_after_init;
+static __poll_t pidfd_reaped_events __ro_after_init = EPOLLIN | EPOLLRDNORM | EPOLLHUP;
 
 static struct path pidfs_root_path = {};
 
@@ -319,7 +321,7 @@ static __poll_t pidfd_poll(struct file *file, struct poll_table_struct *pts)
 	guard(rcu)();
 	task = pid_task(pid, PIDTYPE_PID);
 	if (!task)
-		poll_flags = EPOLLIN | EPOLLRDNORM | EPOLLHUP;
+		poll_flags = pidfd_reaped_events;
 	else if (task->exit_state && !delay_group_leader(task))
 		poll_flags = EPOLLIN | EPOLLRDNORM;
 
@@ -1226,6 +1228,10 @@ struct file *pidfs_alloc_file(struct pid *pid, unsigned int flags)
 
 void __init pidfs_init(void)
 {
+	/* The legacy Android memory killer treats HUP as a socket close. */
+	if (oneplus_sm8150_machine())
+		pidfd_reaped_events &= ~EPOLLHUP;
+
 	if (rhashtable_init(&pidfs_ino_ht, &pidfs_ino_ht_params))
 		panic("Failed to initialize pidfs hashtable");
 
