@@ -63,6 +63,12 @@ properties:
     description: IPA provider for the WLAN WDI2 data pipes.
     $ref: /schemas/types.yaml#/definitions/phandle
 
+  qcom,smmu-s1-bypass:
+    type: boolean
+    description: |
+      Guacamole uses physical addresses on the dedicated WLAN streams.
+      The translated WDI2 provider must be omitted in this configuration.
+
   qcom,wlan-iova-ranges:
     description: WLAN DMA and IPA doorbell windows in the translated domain.
     $ref: /schemas/types.yaml#/definitions/uint32-matrix
@@ -106,5 +112,11 @@ required:
   - vdd-1.8-xo-supply
   - vdd-1.3-rfa-supply
   - vdd-3.3-ch0-supply
+
+allOf:
+  - not:
+      required:
+        - qcom,smmu-s1-bypass
+        - qcom,ipa
 
 additionalProperties: false
