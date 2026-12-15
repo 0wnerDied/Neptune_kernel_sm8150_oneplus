@@ -437,6 +437,34 @@ static void qrtr_pause_request(struct qrtr_node *node, const struct sk_buff *skb
 	ramoops_boot_progress("QRTR resume id=%#x\n", boot_pause_request);
 }
 
+/* Only record the shape of the calibration report, never its values. */
+static void qrtr_trace_wlfw_cal(const struct sk_buff *skb, unsigned int len)
+{
+	u8 report[28];
+	unsigned int off = 0;
+	int count = -1;
+	bool xo = false;
+
+	if (len > sizeof(report) || skb_copy_bits(skb, sizeof(struct qmi_header), report, len))
+		return;
+	while (len - off >= 3) {
+		u8 type = report[off];
+		u16 size = get_unaligned_le16(report + off + 1);
+
+		off += 3;
+		if (size > len - off)
+			return;
+		if (type == 1 && size && size == 1 + 4 * report[off])
+			count = report[off];
+		if (type == 0x10 && size == 1)
+			xo = true;
+		off += size;
+	}
+
+	if (off == len && count >= 0)
+		ramoops_boot_progress("WLFW CAL_REPORT count=%d xo_present=%u\n", count, xo);
+}
+
 static bool qrtr_trace_qmi(struct qrtr_node *node, const struct sk_buff *skb,
 			   u32 nid, u32 port, const char *direction)
 {
@@ -448,6 +476,10 @@ static bool qrtr_trace_qmi(struct qrtr_node *node, const struct sk_buff *skb,
 	if (skb_copy_bits(skb, 0, &hdr, sizeof(hdr)) ||
 	    skb->len != sizeof(hdr) + le16_to_cpu(hdr.msg_len))
 		return false;
+
+	if (boot_trace_service == 69 && hdr.type == QMI_REQUEST &&
+	    le16_to_cpu(hdr.msg_id) == 0x26)
+		qrtr_trace_wlfw_cal(skb, le16_to_cpu(hdr.msg_len));
 
 	/* A standalone QMI result TLV contains two little-endian words. */
 	if (hdr.type == QMI_RESPONSE && le16_to_cpu(hdr.msg_len) == sizeof(status) &&
