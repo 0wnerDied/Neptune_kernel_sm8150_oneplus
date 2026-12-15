@@ -13,6 +13,9 @@ description:
   The TFA9874 is an I2C-controlled class-D speaker amplifier. The handset's
   external DSP supplies speaker protection and calibration.
 
+allOf:
+  - $ref: dai-common.yaml#
+
 properties:
   compatible:
     oneOf:
@@ -26,6 +29,8 @@ properties:
 
   '#sound-dai-cells':
     const: 0
+
+  sound-name-prefix: true
 
   reset-gpios:
     maxItems: 1
