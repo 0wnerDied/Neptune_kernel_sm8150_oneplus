@@ -357,10 +357,8 @@ int camss_camx_parse_sensor_config(struct cam_crm_memory *mem,
 	struct camx_cmd_buf cmd;
 	u32 handle = config->packet_handle;
 	size_t offset = config->offset;
-	size_t desc_offset, desc_pos;
-	int ret;
-
 	u8 *settings __free(kfree) = NULL;
+	int ret;
 
 	if (config->offset != offset || !IS_ALIGNED(offset, sizeof(u32)) ||
 	    (config->packet_handle != handle && config->packet_handle != (u64)(s64)(s32)handle))
@@ -370,8 +368,11 @@ int camss_camx_parse_sensor_config(struct cam_crm_memory *mem,
 	if (ret)
 		return ret;
 	if (pkt.size < sizeof(pkt) || pkt.num_io_configs || pkt.num_patches ||
-	    pkt.request_id > S64_MAX)
+	    pkt.request_id > S64_MAX) {
+		pr_warn_ratelimited("camss: bad sensor packet %#x size %u outputs %u patches %u\n",
+				    pkt.op_code, pkt.size, pkt.num_io_configs, pkt.num_patches);
 		return -EINVAL;
+	}
 
 	out->request_id = pkt.request_id;
 	/* The high byte tags the device, not the sensor operation. */
@@ -407,12 +408,13 @@ int camss_camx_parse_sensor_config(struct cam_crm_memory *mem,
 	/* Setup and stream commands are independent of the frame queue. */
 	if (out->operation < CAMX_SENSOR_CONFIG_UPDATE)
 		out->request_id = 0;
-	if (pkt.num_cmd_buf != 1 || !IS_ALIGNED(pkt.cmd_buf_offset, sizeof(u32)) ||
-	    check_add_overflow(sizeof(pkt), pkt.cmd_buf_offset, &desc_offset) ||
-	    desc_offset > pkt.size || sizeof(cmd) > pkt.size - desc_offset ||
-	    check_add_overflow(offset, desc_offset, &desc_pos))
+	if (pkt.num_cmd_buf != 1) {
+		pr_warn_ratelimited("camss: sensor packet %#x has %u commands\n",
+				    pkt.op_code, pkt.num_cmd_buf);
 		return -EINVAL;
-	ret = camss_camx_read(mem, handle, desc_pos, pkt.size - desc_offset, sizeof(cmd), &cmd);
+	}
+	ret = camss_camx_read_packet_section(mem, config, &pkt, pkt.cmd_buf_offset,
+					     sizeof(cmd), &cmd);
 	if (ret)
 		return ret;
 	if (pkt.request_id && out->operation == CAMX_SENSOR_CONFIG_UPDATE && !cmd.length) {
