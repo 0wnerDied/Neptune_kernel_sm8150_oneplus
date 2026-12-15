@@ -103,6 +103,7 @@ struct devfreq_dev_status {
  *
  * @is_cooling_device: A self-explanatory boolean giving the device a
  *                     cooling effect property.
+ * @is_bandwidth: Use MiB/s for the ascending state table and QoS limits.
  * @dev_groups:		Optional device-specific sysfs attribute groups that to
  *			be attached to the devfreq device.
  */
@@ -121,6 +122,7 @@ struct devfreq_dev_profile {
 	unsigned int max_state;
 
 	bool is_cooling_device;
+	bool is_bandwidth;
 
 	const struct attribute_group **dev_groups;
 };
