@@ -11,6 +11,7 @@
 #include <linux/iopoll.h>
 #include <linux/oneplus/guacamole.h>
 #include <linux/overflow.h>
+#include <linux/pstore_ram.h>
 #include <linux/slab.h>
 
 #include "camss-icp-hfi.h"
@@ -248,65 +249,6 @@ static int camss_icp_hfi_send(struct camss_icp_hfi *hfi,
 	return 0;
 }
 
-static int camss_icp_hfi_xfer_parts(struct camss_icp_hfi *hfi,
-				    const struct icp_hfi_packet *cmd, size_t len,
-				    const void *payload, size_t payload_len,
-				    u32 type, void *reply, size_t reply_size)
-{
-	unsigned long flags;
-	size_t total = len + payload_len;
-	int ret;
-
-	if (len < sizeof(*cmd) || len % sizeof(__le32) ||
-	    payload_len % sizeof(__le32) || le32_to_cpu(cmd->size) != total)
-		return -EINVAL;
-
-	mutex_lock(&hfi->tx_lock);
-	spin_lock_irqsave(&hfi->rx_lock, flags);
-	if (hfi->fault) {
-		ret = hfi->fault;
-		goto unlock_rx;
-	}
-
-	reinit_completion(&hfi->reply_done);
-	hfi->reply = reply;
-	hfi->reply_size = reply_size;
-	hfi->reply_type = type;
-	ret = camss_icp_hfi_send(hfi, cmd, len, payload, payload_len);
-	if (ret) {
-		camss_icp_hfi_fault(hfi, ret);
-		goto unlock_rx;
-	}
-	spin_unlock_irqrestore(&hfi->rx_lock, flags);
-
-	if (reply) {
-		if (!wait_for_completion_timeout(&hfi->reply_done,
-						 msecs_to_jiffies(ICP_HFI_REPLY_MS))) {
-			spin_lock_irqsave(&hfi->rx_lock, flags);
-			if (hfi->reply)
-				camss_icp_hfi_fault(hfi, -ETIMEDOUT);
-			spin_unlock_irqrestore(&hfi->rx_lock, flags);
-		}
-		ret = hfi->result;
-	}
-
-	mutex_unlock(&hfi->tx_lock);
-	return ret;
-
-unlock_rx:
-	spin_unlock_irqrestore(&hfi->rx_lock, flags);
-	mutex_unlock(&hfi->tx_lock);
-	return ret;
-}
-
-static int camss_icp_hfi_xfer(struct camss_icp_hfi *hfi,
-			      const struct icp_hfi_packet *cmd, size_t len,
-			      u32 type, void *reply, size_t reply_size)
-{
-	return camss_icp_hfi_xfer_parts(hfi, cmd, len, NULL, 0,
-					type, reply, reply_size);
-}
-
 static int camss_icp_hfi_read(struct camss_icp_hfi *hfi)
 {
 	struct icp_hfi_queue *queue = &hfi->mem->table.queue[ICP_HFI_MESSAGE];
@@ -357,6 +299,96 @@ static int camss_icp_hfi_read(struct camss_icp_hfi *hfi)
 	return words;
 }
 
+static int camss_icp_hfi_drain(struct camss_icp_hfi *hfi)
+{
+	int ret;
+
+	lockdep_assert_held(&hfi->rx_lock);
+	do {
+		ret = camss_icp_hfi_read(hfi);
+	} while (ret > 0);
+
+	return ret;
+}
+
+static void camss_icp_hfi_timeout(struct camss_icp_hfi *hfi)
+{
+	struct icp_hfi_queue *q = hfi->mem->table.queue;
+	int ret;
+
+	/* An edge can arrive while the threaded handler is masked. */
+	ramoops_boot_progress("A5 timeout type=%#x cmd=%u/%u msg=%u/%u dbg=%u\n",
+			      hfi->reply_type,
+			      le32_to_cpu(READ_ONCE(q[ICP_HFI_COMMAND].read.value)),
+			      le32_to_cpu(READ_ONCE(q[ICP_HFI_COMMAND].write.value)),
+			      le32_to_cpu(READ_ONCE(q[ICP_HFI_MESSAGE].read.value)),
+			      le32_to_cpu(READ_ONCE(q[ICP_HFI_MESSAGE].write.value)),
+			      le32_to_cpu(READ_ONCE(q[ICP_HFI_DEBUG].write.value)));
+
+	ret = camss_icp_hfi_drain(hfi);
+	if (ret || hfi->reply)
+		camss_icp_hfi_fault(hfi, ret ?: -ETIMEDOUT);
+}
+
+static int camss_icp_hfi_xfer_parts(struct camss_icp_hfi *hfi,
+				    const struct icp_hfi_packet *cmd, size_t len,
+				    const void *payload, size_t payload_len,
+				    u32 type, void *reply, size_t reply_size)
+{
+	unsigned long flags;
+	size_t total = len + payload_len;
+	int ret;
+
+	if (len < sizeof(*cmd) || len % sizeof(__le32) ||
+	    payload_len % sizeof(__le32) || le32_to_cpu(cmd->size) != total)
+		return -EINVAL;
+
+	mutex_lock(&hfi->tx_lock);
+	spin_lock_irqsave(&hfi->rx_lock, flags);
+	if (hfi->fault) {
+		ret = hfi->fault;
+		goto unlock_rx;
+	}
+
+	reinit_completion(&hfi->reply_done);
+	hfi->reply = reply;
+	hfi->reply_size = reply_size;
+	hfi->reply_type = type;
+	ret = camss_icp_hfi_send(hfi, cmd, len, payload, payload_len);
+	if (ret) {
+		camss_icp_hfi_fault(hfi, ret);
+		goto unlock_rx;
+	}
+	spin_unlock_irqrestore(&hfi->rx_lock, flags);
+
+	if (reply) {
+		if (!wait_for_completion_timeout(&hfi->reply_done,
+						 msecs_to_jiffies(ICP_HFI_REPLY_MS))) {
+			spin_lock_irqsave(&hfi->rx_lock, flags);
+			if (hfi->reply)
+				camss_icp_hfi_timeout(hfi);
+			spin_unlock_irqrestore(&hfi->rx_lock, flags);
+		}
+		ret = hfi->result;
+	}
+
+	mutex_unlock(&hfi->tx_lock);
+	return ret;
+
+unlock_rx:
+	spin_unlock_irqrestore(&hfi->rx_lock, flags);
+	mutex_unlock(&hfi->tx_lock);
+	return ret;
+}
+
+static int camss_icp_hfi_xfer(struct camss_icp_hfi *hfi,
+			      const struct icp_hfi_packet *cmd, size_t len,
+			      u32 type, void *reply, size_t reply_size)
+{
+	return camss_icp_hfi_xfer_parts(hfi, cmd, len, NULL, 0,
+					type, reply, reply_size);
+}
+
 static irqreturn_t camss_icp_hfi_irq(int irq, void *data)
 {
 	struct camss_icp_hfi *hfi = data;
@@ -366,17 +398,13 @@ static irqreturn_t camss_icp_hfi_irq(int irq, void *data)
 	int ret = 0;
 
 	status = readl(hfi->base + ICP_A5_IRQ_STATUS);
-	if (!status)
-		return IRQ_NONE;
-
-	writel(status, hfi->base + ICP_A5_IRQ_CLEAR);
+	if (status)
+		writel(status, hfi->base + ICP_A5_IRQ_CLEAR);
 	spin_lock_irqsave(&hfi->rx_lock, flags);
 	if (status & ICP_A5_WATCHDOG_IRQS)
 		ret = -EIO;
 	else if (!hfi->fault)
-		do {
-			ret = camss_icp_hfi_read(hfi);
-		} while (ret > 0);
+		ret = camss_icp_hfi_drain(hfi);
 
 	if (ret)
 		camss_icp_hfi_fault(hfi, ret);
@@ -478,9 +506,9 @@ int camss_icp_hfi_start(struct camss_icp_hfi *hfi, void *mem,
 		return ret ?: -EIO;
 	}
 
-	writel(ICP_A5_HOST_IRQ | ICP_A5_WATCHDOG_IRQS, base + ICP_A5_IRQ_ENABLE);
 	enable_irq(hfi->irq);
 	hfi->irq_enabled = true;
+	writel(ICP_A5_HOST_IRQ | ICP_A5_WATCHDOG_IRQS, base + ICP_A5_IRQ_ENABLE);
 
 	ret = camss_icp_hfi_xfer(hfi, &init, sizeof(init),
 				 ICP_HFI_MSG_SYS_INIT_DONE, &reply, sizeof(reply));
