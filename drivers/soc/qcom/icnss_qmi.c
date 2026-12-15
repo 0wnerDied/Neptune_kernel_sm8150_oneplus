@@ -12,6 +12,7 @@
 #include <linux/kernel.h>
 #include <linux/minmax.h>
 #include <linux/net.h>
+#include <linux/pstore_ram.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/qmi.h>
 #include <linux/string.h>
@@ -52,6 +53,9 @@ static int icnss_qmi_send_sync(struct icnss_priv *priv, unsigned int msg_id,
 		pr_err("%s: failed to send QMI request: %d\n", name, ret);
 		return ret;
 	}
+
+	if (msg_id == QMI_WLFW_CAP_REQ_V01)
+		ramoops_boot_progress("WLFW sent CAP\n");
 
 	ret = qmi_txn_wait(&txn, WLFW_TIMEOUT);
 	if (ret < 0) {
@@ -166,6 +170,9 @@ int wlfw_ind_register_send_sync_msg(struct icnss_priv *priv, bool *fw_ready)
 		return ret;
 
 	*fw_ready = resp.fw_status_valid && (resp.fw_status & QMI_WLFW_FW_READY_V01);
+	if (resp.fw_status_valid)
+		ramoops_boot_progress("WLFW registration status=%#llx\n", resp.fw_status);
+
 	if (resp.fw_status_valid &&
 	    (resp.fw_status & QMI_WLFW_ALREADY_REGISTERED_V01)) {
 		pr_debug("WLFW already registered\n");
@@ -194,6 +201,8 @@ int wlfw_cap_send_sync_msg(struct icnss_priv *priv)
 				  icnss_wlfw_cap_resp_msg_v01_ei, resp,
 				  &resp->resp, "capability");
 	if (ret) {
+		ramoops_boot_progress("WLFW CAP failed result=%d error=%u\n",
+				      ret, resp->resp.error);
 		if (resp->resp.result != QMI_RESULT_SUCCESS_V01 &&
 		    resp->resp.error == QMI_ERR_PLAT_CCPM_CLK_INIT_FAILED)
 			pr_err("RF card not present\n");
@@ -215,6 +224,9 @@ int wlfw_cap_send_sync_msg(struct icnss_priv *priv)
 			sizeof(priv->fw_version_info.fw_build_timestamp));
 	}
 
+	ramoops_boot_progress("WLFW CAP chip=%#x board=%#x soc=%#x fw=%#x\n",
+			      priv->chip_info.chip_id, priv->board_id, priv->soc_id,
+			      priv->fw_version_info.fw_version);
 	pr_debug("cap: chip=%#x family=%#x board=%#x soc=%#x fw=%#x ts=%s\n",
 		 priv->chip_info.chip_id, priv->chip_info.chip_family,
 		 priv->board_id, priv->soc_id,
@@ -412,6 +424,7 @@ static void fw_ready_ind_cb(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
 		return;
 	}
 
+	ramoops_boot_progress("WLFW received FW_READY\n");
 	icnss_driver_event_post(priv, ICNSS_DRIVER_EVENT_FW_READY_IND, 0, NULL);
 }
 

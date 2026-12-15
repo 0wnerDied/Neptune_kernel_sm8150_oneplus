@@ -587,7 +587,8 @@ static int icnss_driver_event_server_arrive(struct icnss_priv *priv,
 	if (ret < 0)
 		goto err_setup_msa;
 
-	wlfw_dynamic_feature_mask_send_sync_msg(priv, dynamic_feature_mask);
+	ret = wlfw_dynamic_feature_mask_send_sync_msg(priv, dynamic_feature_mask);
+	ramoops_boot_progress("WLFW feature mask result=%d\n", ret);
 
 	icnss_register_fw_irq(priv, &priv->fw_error_fatal_irq, "fw-error-fatal",
 			      "qcom,smp2p-force-fatal-error",
@@ -729,6 +730,7 @@ static int icnss_driver_event_fw_ready_ind(struct icnss_priv *priv)
 	set_bit(ICNSS_FW_READY, &priv->state);
 	clear_bit(ICNSS_MODE_ON, &priv->state);
 
+	ramoops_boot_progress("WLFW handling FW_READY state=%#lx\n", READ_ONCE(priv->state));
 	pr_notice("WLAN FW is ready, state 0x%lx\n", priv->state);
 
 	icnss_hw_power_off(priv);
