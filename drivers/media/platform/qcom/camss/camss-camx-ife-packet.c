@@ -9,8 +9,9 @@
 
 #include "camss-camx-priv.h"
 
-#define CAMX_IFE_PACKET_INIT		0x0f000000
-#define CAMX_IFE_PACKET_UPDATE		0x0f000001
+#define CAMX_IFE_PACKET_OP_MASK		GENMASK(3, 0)
+#define CAMX_IFE_PACKET_INIT		0
+#define CAMX_IFE_PACKET_UPDATE		1
 #define CAMX_IFE_CMD_GENERIC		9
 #define CAMX_IFE_META_LEFT		1
 #define CAMX_IFE_META_RIGHT		2
@@ -312,7 +313,7 @@ static int camx_ife_parse_io(const struct camx_io_config *io, const struct camss
 	if (io->direction != CAMX_IO_OUTPUT || io->rotation || io->aux.length ||
 	    io->early_fence > 0 || io->batch_size > 1 || io->flags || io->handles[2])
 		return -EOPNOTSUPP;
-	if (io->padding || io->fence <= 0)
+	if (io->fence <= 0)
 		return -EINVAL;
 	slot = camx_ife_find_output(ife, io->resource_type);
 	if (slot < 0)
@@ -411,7 +412,7 @@ static int camx_ife_parse_hfr(const void *data, size_t size, const struct camss_
 	if (size < prefix || size > sizeof(hfr))
 		return -EINVAL;
 	memcpy(&hfr, data, size);
-	if (hfr.reserved || !hfr.ports || hfr.ports > CAMX_IFE_MAX_OUTPUTS ||
+	if (!hfr.ports || hfr.ports > CAMX_IFE_MAX_OUTPUTS ||
 	    size != prefix + hfr.ports * sizeof(hfr.port[0]))
 		return -EINVAL;
 	*config = (struct camx_ife_hfr_config) {};
@@ -422,7 +423,7 @@ static int camx_ife_parse_hfr(const void *data, size_t size, const struct camss_
 
 		if (slot < 0)
 			return slot;
-		if (seen & BIT(slot) || port->port_reserved)
+		if (seen & BIT(slot))
 			return -EINVAL;
 		seen |= BIT(slot);
 		if (period > CAMX_IFE_MAX_HFR_PERIOD || port->framedrop_pattern != 1 ||
@@ -595,10 +596,8 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 	    pkt.num_cmd_buf < required || pkt.num_cmd_buf > required + 1 ||
 	    pkt.num_io_configs > hweight_long(ife->paths) + ife->num_aux)
 		return -EOPNOTSUPP;
-	if (pkt.padding)
-		return -EINVAL;
 	config->num_outputs = pkt.num_io_configs;
-	switch (pkt.op_code) {
+	switch (pkt.op_code & CAMX_IFE_PACKET_OP_MASK) {
 	case CAMX_IFE_PACKET_INIT:
 		config->type = CAMX_IFE_INIT;
 		break;
