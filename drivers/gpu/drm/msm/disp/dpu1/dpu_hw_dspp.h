@@ -147,5 +147,24 @@ struct dpu_hw_dspp *dpu_hw_dspp_init(struct drm_device *dev,
 				     const struct dpu_dspp_cfg *cfg,
 				     void __iomem *addr);
 
+struct dpu_hw_ctl;
+
+struct dpu_sde_pa_dither {
+	u64 flags;
+	u32 strength;
+	u32 offset_en;
+	u32 matrix[16];
+};
+
+struct dpu_sde_vlut {
+	u64 flags;
+	u32 val[256];
+};
+
+void dpu_sm8150_setup_pa_dither(struct dpu_hw_dspp *dspp,
+				const struct dpu_sde_pa_dither *cfg);
+void dpu_sm8150_setup_vlut(struct dpu_hw_dspp *dspp, struct dpu_hw_ctl *ctl,
+			   const struct dpu_sde_vlut *lut);
+
 #endif /*_DPU_HW_DSPP_H */
 

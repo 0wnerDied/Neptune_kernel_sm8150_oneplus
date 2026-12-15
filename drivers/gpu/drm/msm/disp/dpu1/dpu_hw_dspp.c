@@ -307,3 +307,77 @@ struct dpu_hw_dspp *dpu_hw_dspp_init(struct drm_device *dev,
 
 	return c;
 }
+
+/* SM8150 DSPP picture adjustment dither 1.7 */
+#define SM8150_PA_DITHER_CTRL		0x82c
+#define SM8150_PA_DITHER_ENABLE		BIT(0)
+#define SM8150_PA_DITHER_OFFSET		BIT(1)
+#define SM8150_PA_DITHER_STRENGTH	GENMASK(7, 4)
+#define SM8150_PA_DITHER_MATRIX		0x830
+
+static_assert(sizeof(struct dpu_sde_pa_dither) == 80);
+
+void dpu_sm8150_setup_pa_dither(struct dpu_hw_dspp *dspp,
+				const struct dpu_sde_pa_dither *cfg)
+{
+	unsigned int i;
+	u32 ctrl;
+
+	if (!cfg) {
+		DPU_REG_WRITE(&dspp->hw, SM8150_PA_DITHER_CTRL, 0);
+		return;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(cfg->matrix); i += 4) {
+		u32 value = (cfg->matrix[i] & 0xf) |
+			    ((cfg->matrix[i + 1] & 0xf) << 4) |
+			    ((cfg->matrix[i + 2] & 0xf) << 8) |
+			    ((cfg->matrix[i + 3] & 0xf) << 12);
+
+		DPU_REG_WRITE(&dspp->hw, SM8150_PA_DITHER_MATRIX + i, value);
+	}
+
+	ctrl = SM8150_PA_DITHER_ENABLE | FIELD_PREP(SM8150_PA_DITHER_STRENGTH, cfg->strength);
+	if (cfg->offset_en)
+		ctrl |= SM8150_PA_DITHER_OFFSET;
+	DPU_REG_WRITE(&dspp->hw, SM8150_PA_DITHER_CTRL, ctrl);
+}
+
+/* SM8150 VLUT 1.8 has its own control and swap registers. */
+#define SM8150_VLUT_SWAP		0x818
+#define SM8150_VLUT_CTRL		0x84c
+#define SM8150_VLUT_DATA		0xa00
+#define SM8150_VLUT_MASK		GENMASK(9, 0)
+
+static_assert(sizeof(struct dpu_sde_vlut) == 1032);
+
+void dpu_sm8150_setup_vlut(struct dpu_hw_dspp *dspp, struct dpu_hw_ctl *ctl,
+			   const struct dpu_sde_vlut *lut)
+{
+	static const u32 flush[] = {
+		[DSPP_0] = BIT(3),
+		[DSPP_1] = BIT(4),
+		[DSPP_2] = BIT(5),
+		[DSPP_3] = BIT(19),
+	};
+	unsigned int i;
+
+	if (WARN_ON(!ctl || dspp->idx < DSPP_0 || dspp->idx > DSPP_3))
+		return;
+
+	if (lut) {
+		for (i = 0; i < ARRAY_SIZE(lut->val); i += 2) {
+			u32 value = (lut->val[i] & SM8150_VLUT_MASK) |
+				    ((lut->val[i + 1] & SM8150_VLUT_MASK) << 16);
+
+			DPU_REG_WRITE(&dspp->hw, SM8150_VLUT_DATA + i / 2 * sizeof(u32), value);
+		}
+	}
+
+	DPU_REG_WRITE(&dspp->hw, SM8150_VLUT_CTRL, !!lut);
+	if (lut)
+		DPU_REG_WRITE(&dspp->hw, SM8150_VLUT_SWAP, 1);
+
+	/* Both enabling and disabling VLUT need the dedicated CTL flush bit. */
+	ctl->ops.update_pending_flush(ctl, flush[dspp->idx]);
+}
