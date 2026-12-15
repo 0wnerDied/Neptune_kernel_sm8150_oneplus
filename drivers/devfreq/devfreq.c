@@ -89,6 +89,9 @@ static unsigned long find_available_min_freq(struct devfreq *devfreq)
 	struct dev_pm_opp *opp;
 	unsigned long min_freq = 0;
 
+	if (devfreq->profile->is_bandwidth)
+		return devfreq->freq_table[0];
+
 	opp = dev_pm_opp_find_freq_ceil_indexed(devfreq->dev.parent, &min_freq, 0);
 	if (IS_ERR(opp))
 		min_freq = 0;
@@ -103,6 +106,9 @@ static unsigned long find_available_max_freq(struct devfreq *devfreq)
 	struct dev_pm_opp *opp;
 	unsigned long max_freq = ULONG_MAX;
 
+	if (devfreq->profile->is_bandwidth)
+		return devfreq->freq_table[devfreq->max_state - 1];
+
 	opp = dev_pm_opp_find_freq_floor_indexed(devfreq->dev.parent, &max_freq, 0);
 	if (IS_ERR(opp))
 		max_freq = 0;
@@ -110,6 +116,12 @@ static unsigned long find_available_max_freq(struct devfreq *devfreq)
 		dev_pm_opp_put(opp);
 
 	return max_freq;
+}
+
+/* Frequency requests use kHz in PM QoS. Bandwidth requests stay in MiB/s. */
+static unsigned long devfreq_qos_scale(const struct devfreq *df)
+{
+	return df->profile->is_bandwidth ? 1 : HZ_PER_KHZ;
 }
 
 /**
@@ -125,6 +137,7 @@ void devfreq_get_freq_range(struct devfreq *devfreq,
 			    unsigned long *max_freq)
 {
 	unsigned long *freq_table = devfreq->freq_table;
+	unsigned long scale = devfreq_qos_scale(devfreq);
 	s32 qos_min_freq, qos_max_freq;
 
 	lockdep_assert_held(&devfreq->lock);
@@ -147,12 +160,20 @@ void devfreq_get_freq_range(struct devfreq *devfreq,
 					     DEV_PM_QOS_MIN_FREQUENCY);
 	qos_max_freq = dev_pm_qos_read_value(devfreq->dev.parent,
 					     DEV_PM_QOS_MAX_FREQUENCY);
-	*min_freq = max(*min_freq, HZ_PER_KHZ * qos_min_freq);
+	*min_freq = max(*min_freq, scale * qos_min_freq);
 	if (qos_max_freq != PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE)
-		*max_freq = min(*max_freq, HZ_PER_KHZ * qos_max_freq);
+		*max_freq = min(*max_freq, scale * qos_max_freq);
 
 	/* Apply constraints from OPP interface */
 	*max_freq = clamp(*max_freq, devfreq->scaling_min_freq, devfreq->scaling_max_freq);
+	if (devfreq->profile->is_bandwidth && *max_freq < devfreq->scaling_max_freq) {
+		unsigned int i = devfreq->max_state - 1;
+
+		/* A conflicting floor must not round the cap up to the next state. */
+		while (i && freq_table[i] > *max_freq)
+			i--;
+		*max_freq = freq_table[i];
+	}
 	*min_freq = clamp(*min_freq, devfreq->scaling_min_freq, *max_freq);
 }
 EXPORT_SYMBOL(devfreq_get_freq_range);
@@ -1583,10 +1604,12 @@ static ssize_t min_freq_store(struct device *dev, struct device_attribute *attr,
 	ret = sscanf(buf, "%lu", &value);
 	if (ret != 1)
 		return -EINVAL;
+	if (df->profile->is_bandwidth)
+		value = min(value, (unsigned long)S32_MAX);
 
-	/* Round down to kHz for PM QoS */
+	/* Round down to the PM QoS unit. */
 	ret = dev_pm_qos_update_request(&df->user_min_freq_req,
-					value / HZ_PER_KHZ);
+					value / devfreq_qos_scale(df));
 	if (ret < 0)
 		return ret;
 
@@ -1624,10 +1647,11 @@ static ssize_t max_freq_store(struct device *dev, struct device_attribute *attr,
 	ret = sscanf(buf, "%lu", &value);
 	if (ret != 1)
 		return -EINVAL;
+	if (df->profile->is_bandwidth)
+		value = min(value, (unsigned long)S32_MAX);
 
 	/*
-	 * PM QoS frequencies are in kHz so we need to convert. Convert by
-	 * rounding upwards so that the acceptable interval never shrinks.
+	 * Round up to the PM QoS unit so the acceptable interval never shrinks.
 	 *
 	 * For example if the user writes "666666666" to sysfs this value will
 	 * be converted to 666667 kHz and back to 666667000 Hz before an OPP
@@ -1636,7 +1660,7 @@ static ssize_t max_freq_store(struct device *dev, struct device_attribute *attr,
 	 * A value of zero means "no limit".
 	 */
 	if (value)
-		value = DIV_ROUND_UP(value, HZ_PER_KHZ);
+		value = DIV_ROUND_UP(value, devfreq_qos_scale(df));
 	else
 		value = PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE;
 
