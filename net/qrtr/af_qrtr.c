@@ -100,12 +100,20 @@ struct qrtr_cb {
 #define QRTR_HDR_MAX_SIZE max_t(size_t, sizeof(struct qrtr_hdr_v1), \
 					sizeof(struct qrtr_hdr_v2))
 
+enum qrtr_del_scope {
+	QRTR_DEL_LOCAL,
+	QRTR_DEL_NODE,
+	QRTR_DEL_ALL,
+};
+
 struct qrtr_sock {
 	/* WARNING: sk must be the first member */
 	struct sock sk;
 	struct sockaddr_qrtr us;
 	struct sockaddr_qrtr peer;
 	bool passive_ctrl;
+	enum qrtr_del_scope del_scope;
+	unsigned int del_node;
 };
 
 static inline struct qrtr_sock *qrtr_sk(struct sock *sk)
@@ -966,6 +974,63 @@ static void qrtr_port_put(struct qrtr_sock *ipc)
 	sock_put(&ipc->sk);
 }
 
+/* The socket lock serializes sends, rebind and port removal. */
+static void qrtr_note_peer(struct qrtr_sock *ipc, struct qrtr_node *node,
+			   const struct sockaddr_qrtr *to, const struct sk_buff *skb)
+{
+	__le32 cmd;
+	unsigned int nid;
+
+	if (ipc->del_scope == QRTR_DEL_ALL)
+		return;
+
+	/* A local server announcement can be forwarded to every edge. */
+	if (to->sq_node == QRTR_NODE_BCAST ||
+	    (to->sq_port == QRTR_PORT_CTRL &&
+	     !skb_copy_bits(skb, 0, &cmd, sizeof(cmd)) &&
+	     le32_to_cpu(cmd) == QRTR_TYPE_NEW_SERVER)) {
+		ipc->del_scope = QRTR_DEL_ALL;
+		return;
+	}
+
+	if (!node)
+		return;
+
+	nid = READ_ONCE(node->nid);
+	if (ipc->del_scope == QRTR_DEL_LOCAL) {
+		ipc->del_node = nid;
+		ipc->del_scope = QRTR_DEL_NODE;
+	} else if (ipc->del_node != nid) {
+		ipc->del_scope = QRTR_DEL_ALL;
+	}
+}
+
+static void qrtr_send_del_client(struct qrtr_sock *ipc, struct sk_buff *skb,
+				 struct sockaddr_qrtr *to)
+{
+	struct qrtr_node *node;
+	struct sk_buff *copy;
+
+	if (ipc->del_scope == QRTR_DEL_ALL) {
+		qrtr_bcast_enqueue(NULL, skb, QRTR_TYPE_DEL_CLIENT, &ipc->us, to);
+		return;
+	}
+
+	if (ipc->del_scope == QRTR_DEL_NODE) {
+		node = qrtr_node_lookup(ipc->del_node);
+		if (node) {
+			copy = pskb_copy(skb, GFP_KERNEL);
+			if (copy) {
+				skb_set_owner_w(copy, &ipc->sk);
+				qrtr_node_enqueue(node, copy, QRTR_TYPE_DEL_CLIENT, &ipc->us, to);
+			}
+			qrtr_node_release(node);
+		}
+	}
+
+	qrtr_local_enqueue(NULL, skb, QRTR_TYPE_DEL_CLIENT, &ipc->us, to);
+}
+
 /* Remove port assignment. */
 static void qrtr_port_remove(struct qrtr_sock *ipc)
 {
@@ -988,8 +1053,7 @@ static void qrtr_port_remove(struct qrtr_sock *ipc)
 		pkt->client.port = cpu_to_le32(ipc->us.sq_port);
 
 		skb_set_owner_w(skb, &ipc->sk);
-		qrtr_bcast_enqueue(NULL, skb, QRTR_TYPE_DEL_CLIENT, &ipc->us,
-				   &to);
+		qrtr_send_del_client(ipc, skb, &to);
 	}
 
 	if (port == QRTR_PORT_CTRL)
@@ -1089,6 +1153,8 @@ static int __qrtr_bind(struct socket *sock,
 		qrtr_port_remove(ipc);
 	ipc->us.sq_port = port;
 	ipc->passive_ctrl = passive;
+	ipc->del_scope = oneplus_sm8150_machine() && port != QRTR_PORT_CTRL ?
+			 QRTR_DEL_LOCAL : QRTR_DEL_ALL;
 
 	sock_reset_flag(sk, SOCK_ZAPPED);
 
@@ -1294,6 +1360,7 @@ static int qrtr_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	/* Keep the endpoint and its receive path available during the pause. */
 	if (unlikely(boot_pause_request && boot_trace_service) && type == QRTR_TYPE_DATA)
 		qrtr_pause_request(node, skb, addr);
+	qrtr_note_peer(ipc, node, addr, skb);
 	rc = enqueue_fn(node, skb, type, &ipc->us, addr);
 	if (rc >= 0)
 		rc = len;
