@@ -539,7 +539,7 @@ int camss_icp_hfi_start(struct camss_icp_hfi *hfi, void *mem,
 	return camss_icp_hfi_xfer(hfi, &config.header, sizeof(config), 0, NULL, 0);
 }
 
-void camss_icp_hfi_stop(struct camss_icp_hfi *hfi)
+bool camss_icp_hfi_stop(struct camss_icp_hfi *hfi)
 {
 	const struct icp_hfi_packet prep = {
 		.size = cpu_to_le32(sizeof(prep)),
@@ -548,6 +548,7 @@ void camss_icp_hfi_stop(struct camss_icp_hfi *hfi)
 	struct icp_hfi_status reply;
 	void __iomem *base = hfi->base;
 	u32 status, timeout = ICP_A5_ABORT_WFI_US;
+	bool idle;
 
 	if (hfi->irq_enabled &&
 	    !camss_icp_hfi_xfer(hfi, &prep, sizeof(prep), ICP_HFI_MSG_SYS_PC_PREP_DONE,
@@ -560,6 +561,7 @@ void camss_icp_hfi_stop(struct camss_icp_hfi *hfi)
 			       100, timeout))
 		dev_warn(hfi->dev, "A5 did not enter WFI, status %#x\n", status);
 
+	idle = timeout == ICP_A5_WFI_US && (status & ICP_A5_WFI);
 	ramoops_boot_progress("A5 cleanup: WFI status=%#x\n", status);
 
 	if (hfi->irq_enabled) {
@@ -575,9 +577,11 @@ void camss_icp_hfi_stop(struct camss_icp_hfi *hfi)
 	writel(readl(base + ICP_A5_RESET), base + ICP_A5_RESET);
 	ramoops_boot_progress("A5 reset written\n");
 	writel(0, base + ICP_A5_INIT_REQUEST);
-	/* Drain A5 writes before asserting the CAMCC block resets. */
+	/* Drain A5 writes before resetting the CAMCC blocks. */
 	readl(base + ICP_A5_INIT_REQUEST);
 	hfi->mem = NULL;
+
+	return idle && !READ_ONCE(hfi->fault);
 }
 
 #define ICP_HFI_CMD_CREATE		0x01010008

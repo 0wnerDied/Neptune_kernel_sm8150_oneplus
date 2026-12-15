@@ -42,7 +42,7 @@ int camss_icp_hfi_probe(struct camss_icp_hfi *hfi, struct device *dev,
 			void __iomem *base, int irq);
 int camss_icp_hfi_start(struct camss_icp_hfi *hfi, void *mem,
 			const u32 ubwc[2], struct camss_icp_caps *caps);
-void camss_icp_hfi_stop(struct camss_icp_hfi *hfi);
+bool camss_icp_hfi_stop(struct camss_icp_hfi *hfi);
 
 void camss_icp_hfi_invalidate(struct camss_icp_hfi *hfi, int error);
 int camss_icp_hfi_create(struct camss_icp_hfi *hfi, enum camss_icp_engine engine,

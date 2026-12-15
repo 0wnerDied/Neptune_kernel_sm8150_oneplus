@@ -234,12 +234,16 @@ static void camss_icp_shutdown(struct camss_icp *icp)
 	int ret;
 
 	ramoops_boot_progress("A5 shutdown start\n");
-	camss_icp_hfi_stop(&icp->hfi);
-	ramoops_boot_progress("A5 cleanup: HFI stopped\n");
-	ret = reset_control_assert(icp->reset);
-	ramoops_boot_progress("A5 cleanup: block reset returned\n");
+	/* Let the shared fabric run once the A5 has acknowledged idle. */
+	if (camss_icp_hfi_stop(&icp->hfi) && icp->running) {
+		ret = reset_control_reset(icp->reset);
+		ramoops_boot_progress("A5 cleanup: block reset pulse %d\n", ret);
+	} else {
+		ret = reset_control_assert(icp->reset);
+		ramoops_boot_progress("A5 cleanup: block reset held %d\n", ret);
+	}
 	if (ret) {
-		dev_err(icp->dev, "failed to assert camera resets: %d\n", ret);
+		dev_err(icp->dev, "failed to reset camera blocks: %d\n", ret);
 		pm_runtime_put_sync_suspend(icp->dev);
 	} else {
 		/* The following engine queries share the CAMNOC paths. */
