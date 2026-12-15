@@ -115,6 +115,21 @@ struct camx_ife_hfr_config {
 
 #define CAMX_FULL_IFES	2
 
+struct camx_ife_bw {
+	u64 camnoc;
+	u64 memory;
+};
+
+struct camx_ife_traffic {
+	struct camx_ife_bw port[CAMX_FULL_IFES];
+};
+
+struct camx_ife_bus {
+	struct icc_path *mnoc;
+	struct icc_path *camnoc;
+	u32 avg_floor;
+};
+
 struct camx_ife_rdi {
 	struct cam_isp_out_port_info out;
 	struct csid_rdi_filter filter;
@@ -171,6 +186,7 @@ struct camss_camx_ife {
 	u32 hfr_boundary;
 	u64 peer_sof_request;
 	struct camx_ife_votes votes;
+	struct camx_ife_traffic history[3];
 	struct clk *vfe_vote;
 	struct clk *csid_vote;
 	enum camx_ife_state state;
@@ -223,6 +239,9 @@ struct camss_camx {
 	struct video_device *ife_node;
 	struct camss_camx_cpas cpas;
 	struct cam_isp_query_cap_cmd ife_caps;
+	struct camx_ife_bus hf[CAMX_FULL_IFES];
+	struct camx_ife_traffic applied_bw;
+	struct clk *camnoc_vote;
 	struct camss_camx_ife ifes[CAM_ISP_HW_MAX];
 	unsigned int num_ifes;
 	unsigned int num_full_ifes;

@@ -4,6 +4,8 @@
 #include <linux/compat.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-mapping.h>
+#include <linux/interconnect.h>
+#include <linux/of.h>
 #include <linux/overflow.h>
 #include <linux/sched/signal.h>
 #include <linux/sizes.h>
@@ -1391,31 +1393,160 @@ clear_mask:
 	return ret;
 }
 
-static int camx_ife_check_path_bandwidth(const struct camss_camx_ife *ife, u64 bytes,
-					u32 fps, u64 camnoc, u64 memory)
+/* SM8150 CPAS uses a 32-byte bus and adds 20% CAMNOC clock headroom. */
+#define CAMX_CAMNOC_WIDTH	32
+#define CAMX_CAMNOC_MAX_HZ	480000000ULL
+#define CAMX_CAMNOC_MIN_BPS	3000000000ULL
+#define CAMX_IFE_MAX_BPS	(CAMX_CAMNOC_WIDTH * CAMX_CAMNOC_MAX_HZ)
+
+static int camx_ife_get_buses(struct camss *camss, struct camss_camx *camx)
 {
-	const struct camss_resources *res = ife->camss->res;
-	const char *name = (ife->hw_index & 1) ? "hf_1_mnoc" : "hf_0_mnoc";
+	static const char * const mnoc[] = { "hf_0_mnoc", "hf_1_mnoc" };
+	static const char * const camnoc[] = { "hf_0_camnoc", "hf_1_camnoc" };
+	const struct camss_resources *res = camss->res;
+	struct device *dev = camss->dev;
+	unsigned int i, j;
+
+	camx->camnoc_vote = devm_clk_get(dev, "camnoc_axi");
+	if (IS_ERR(camx->camnoc_vote))
+		return PTR_ERR(camx->camnoc_vote);
+
+	for (i = 0; i < ARRAY_SIZE(camx->hf); i++) {
+		struct camx_ife_bus *bus = &camx->hf[i];
+
+		for (j = 0; j < res->icc_path_num; j++) {
+			if (!strcmp(res->icc_res[j].name, mnoc[i])) {
+				bus->avg_floor = res->icc_res[j].icc_bw_tbl.avg;
+				break;
+			}
+		}
+		if (j == res->icc_path_num)
+			return -ENODEV;
+		bus->mnoc = devm_of_icc_get(dev, mnoc[i]);
+		if (IS_ERR_OR_NULL(bus->mnoc))
+			return PTR_ERR(bus->mnoc) ?: -ENODEV;
+
+		if (of_property_match_string(dev->of_node, "interconnect-names", camnoc[i]) < 0)
+			continue;
+		bus->camnoc = devm_of_icc_get(dev, camnoc[i]);
+		if (IS_ERR_OR_NULL(bus->camnoc))
+			return PTR_ERR(bus->camnoc) ?: -ENODEV;
+	}
+
+	return 0;
+}
+
+static bool camx_ife_bw_valid(const struct camx_ife_bw *bw)
+{
+	return bw->camnoc <= CAMX_IFE_MAX_BPS * 5 / 6 && bw->memory <= CAMX_IFE_MAX_BPS;
+}
+
+static int camx_ife_set_bus(const struct camx_ife_bus *bus, const struct camx_ife_bw *bw)
+{
+	u64 peak = bw->camnoc ? max(bw->camnoc, CAMX_CAMNOC_MIN_BPS) : 0;
+	u32 camnoc = DIV_ROUND_UP_ULL(peak, 1000);
+	u32 memory = DIV_ROUND_UP_ULL(bw->memory, 1000);
+	u32 avg = memory - min(memory, bus->avg_floor);
+	int ret;
+
+	/*
+	 * Runtime PM already votes the floor. ICC sums average votes and
+	 * takes the maximum peak. Older DTs expose only the memory path.
+	 */
+	ret = icc_set_bw(bus->mnoc, avg, bus->camnoc ? memory : max(memory, camnoc));
+	if (ret || !bus->camnoc)
+		return ret;
+
+	return icc_set_bw(bus->camnoc, 0, camnoc);
+}
+
+static unsigned long camx_ife_camnoc_rate(const struct camx_ife_traffic *bw)
+{
+	u64 peak = max(bw->port[0].camnoc, bw->port[1].camnoc);
+
+	if (!peak)
+		return 0;
+	peak = max(DIV_ROUND_UP_ULL(peak * 6, 5), CAMX_CAMNOC_MIN_BPS);
+
+	return DIV_ROUND_UP_ULL(peak, CAMX_CAMNOC_WIDTH);
+}
+
+static int camx_ife_vote_bw(struct camss_camx_ife *ife, bool enable)
+{
+	struct camss_camx *camx = ife->camx;
+	const struct camx_ife_traffic *old = &camx->applied_bw;
+	struct camx_ife_traffic total = {};
+	unsigned long rate;
+	unsigned int i, j, k;
+	int ret;
+
+	lockdep_assert_held(&camx->lock);
+	for (i = 0; i < camx->num_ifes; i++) {
+		const struct camss_camx_ife *src = &camx->ifes[i];
+
+		if (src == ife ? !enable : src->state != CAMX_IFE_STREAMING)
+			continue;
+		for (j = 0; j < ARRAY_SIZE(total.port); j++) {
+			struct camx_ife_bw peak = {};
+
+			/* VFE 175 delays a bandwidth reduction for three frames. */
+			for (k = 0; k < ARRAY_SIZE(src->history); k++) {
+				const struct camx_ife_bw *bw = &src->history[k].port[j];
+
+				peak.camnoc = max(peak.camnoc, bw->camnoc);
+				peak.memory = max(peak.memory, bw->memory);
+			}
+			total.port[j].camnoc += peak.camnoc;
+			total.port[j].memory += peak.memory;
+			if (!camx_ife_bw_valid(&total.port[j]))
+				return -ERANGE;
+		}
+	}
+	if (!memcmp(&total, old, sizeof(total)))
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(camx->hf); i++) {
+		ret = camx_ife_set_bus(&camx->hf[i], &total.port[i]);
+		if (ret)
+			goto restore;
+	}
+	rate = camx_ife_camnoc_rate(&total);
+	ret = clk_set_min_rate(camx->camnoc_vote, rate);
+	if (!ret && clk_get_rate(camx->camnoc_vote) < rate)
+		ret = -ERANGE;
+	if (ret)
+		goto restore;
+	camx->applied_bw = total;
+
+	return 0;
+
+restore:
+	if (clk_set_min_rate(camx->camnoc_vote, camx_ife_camnoc_rate(old)))
+		dev_err(ife->camss->dev, "Failed to restore CAMNOC rate\n");
+	for (i = 0; i < ARRAY_SIZE(camx->hf); i++)
+		if (camx_ife_set_bus(&camx->hf[i], &old->port[i]))
+			dev_err(ife->camss->dev, "Failed to restore HF%u bandwidth\n", i);
+	return ret;
+}
+
+static int camx_ife_check_path_bandwidth(const struct camss_camx_ife *ife, u64 bytes,
+					u32 fps, u64 camnoc, u64 memory,
+					struct camx_ife_traffic *traffic)
+{
+	struct camx_ife_bw *bw = &traffic->port[ife->hw_index & 1];
 	u64 required;
-	unsigned int i;
 
 	if (check_mul_overflow(bytes, (u64)fps, &required))
 		return -ERANGE;
-	required = max3(camnoc, memory, required);
-	if (!required)
-		return 0;
-	for (i = 0; i < res->icc_path_num; i++) {
-		const struct resources_icc *path = &res->icc_res[i];
+	bw->camnoc = max(camnoc ?: memory, required);
+	bw->memory = max(memory ?: camnoc, required);
 
-		if (!strcmp(path->name, name))
-			return required <= (u64)path->icc_bw_tbl.avg * 1000 ? 0 : -ERANGE;
-	}
-
-	return -ENODEV;
+	return camx_ife_bw_valid(bw) ? 0 : -ERANGE;
 }
 
 static int camx_ife_check_bandwidth(const struct camss_camx_ife *ife,
-				   const struct camx_ife_votes *votes)
+				   const struct camx_ife_votes *votes,
+				   struct camx_ife_traffic *traffic)
 {
 	const struct vfe_device *vfe = &ife->camss->vfe[ife->hw_index];
 	u64 pixels = 0, raw = 0;
@@ -1447,14 +1578,15 @@ static int camx_ife_check_bandwidth(const struct camss_camx_ife *ife,
 		u64 peer_bytes = DIV_ROUND_UP_ULL(pixels * peer_width, frame_width);
 
 		ret = camx_ife_check_path_bandwidth(ife->peer, peer_bytes, votes->fps,
-						   votes->peer_camnoc_bps, votes->peer_memory_bps);
+						   votes->peer_camnoc_bps,
+						   votes->peer_memory_bps, traffic);
 		if (ret)
 			return ret;
 		pixels = DIV_ROUND_UP_ULL(pixels * (ife->split.left_end + 1), frame_width);
 	}
 
 	return camx_ife_check_path_bandwidth(ife, raw + pixels, votes->fps,
-					   votes->camnoc_bps, votes->memory_bps);
+					   votes->camnoc_bps, votes->memory_bps, traffic);
 }
 
 static struct clk *camx_ife_clock_vote(struct device *dev, const struct camss_clock *clocks,
@@ -1622,7 +1754,7 @@ static int camx_ife_stop(struct camss_camx_ife *ife)
 	struct vfe_line *line = container_of(video, struct vfe_line, video_out);
 	struct csid_device *csid = &ife->camss->csid[ife->hw_index];
 	struct camss_camx_ife *peer = ife->peer;
-	int ret, vfe_ret, peer_ret = 0;
+	int ret, vfe_ret, bw_ret, peer_ret = 0;
 
 	ife->state = CAMX_IFE_RESERVED;
 	camss_camx_cancel_pending(camx, ife->device);
@@ -1650,9 +1782,10 @@ static int camx_ife_stop(struct camss_camx_ife *ife)
 	if (ife->flush_halt)
 		vfe_175_raw_flush_halt(line, false);
 	camx_ife_put_clock_votes(ife);
+	bw_ret = camx_ife_vote_bw(ife, false);
 	v4l2_pipeline_pm_put(&video->vdev.entity);
 	camx_ife_drain(ife);
-	return ret ?: vfe_ret ?: peer_ret;
+	return ret ?: vfe_ret ?: peer_ret ?: bw_ret;
 }
 
 static void camx_ife_recover_rdi(struct camss_camx_ife *ife)
@@ -1769,9 +1902,12 @@ static int camx_ife_start(struct camss_camx_ife *ife)
 	ret = v4l2_pipeline_pm_get(&video->vdev.entity);
 	if (ret)
 		return ret;
-	ret = camx_ife_take_clock_votes(ife);
+	ret = camx_ife_vote_bw(ife, true);
 	if (ret)
 		goto power_put;
+	ret = camx_ife_take_clock_votes(ife);
+	if (ret)
+		goto drop_bw;
 	if (peer) {
 		peer->votes.vfe_hz = ife->votes.peer_vfe_hz;
 		peer->votes.csid_hz = ife->votes.csid_hz;
@@ -1856,6 +1992,9 @@ put_votes:
 	if (peer)
 		camx_ife_put_clock_votes(peer);
 	camx_ife_put_clock_votes(ife);
+drop_bw:
+	if (camx_ife_vote_bw(ife, false))
+		dev_err(ife->camss->dev, "Failed to drop IFE bandwidth\n");
 power_put:
 	v4l2_pipeline_pm_put(&video->vdev.entity);
 	return ret;
@@ -2011,12 +2150,46 @@ static struct camss_camx_ife *camx_ife_owned(struct camss_camx *camx, struct fil
 	return ife && ife->lease == file && ife->session == session ? ife : NULL;
 }
 
+static int camx_ife_stage_update(struct camss_camx_ife *ife, u64 request_id,
+				 struct camx_ife_frame *frame,
+				 const struct camx_ife_traffic *traffic)
+{
+	struct camx_ife_traffic saved[ARRAY_SIZE(ife->history)];
+	bool streaming = ife->state == CAMX_IFE_STREAMING;
+	int ret;
+
+	if (!traffic)
+		return camss_camx_stage_ife_request(ife->camx, ife->device, request_id, frame);
+
+	memcpy(saved, ife->history, sizeof(saved));
+	memcpy(&ife->history[1], saved, sizeof(saved) - sizeof(*saved));
+	ife->history[0] = *traffic;
+	if (streaming) {
+		ret = camx_ife_vote_bw(ife, true);
+		if (ret) {
+			memcpy(ife->history, saved, sizeof(saved));
+			return ret;
+		}
+	}
+	ret = camss_camx_stage_ife_request(ife->camx, ife->device, request_id, frame);
+	if (ret) {
+		memcpy(ife->history, saved, sizeof(saved));
+		if (streaming && camx_ife_vote_bw(ife, true))
+			dev_err(ife->camss->dev, "Failed to restore IFE bandwidth\n");
+	}
+
+	return ret;
+}
+
 static int camx_ife_config(struct camss_camx *camx, struct file *file,
 			    void __user *arg, u32 size)
 {
 	struct camss_camx_ife *ife;
 	struct cam_config_dev_cmd cmd;
 	struct camx_ife_config config = {};
+	struct camx_ife_traffic traffic = {};
+	struct camx_ife_votes *votes = &config.votes;
+	bool update_bw;
 	struct camx_ife_frame *frame = NULL;
 	struct camx_ife_iq *iq __free(camx_ife_iq) = NULL;
 	struct camx_ife_iq *peer_iq __free(camx_ife_iq) = NULL;
@@ -2051,7 +2224,20 @@ static int camx_ife_config(struct camss_camx *camx, struct file *file,
 		    (config.flush_halt && !ife->flush_halt))
 			return -EOPNOTSUPP;
 	}
-	ret = camx_ife_check_bandwidth(ife, &config.votes);
+	update_bw = votes->camnoc_bps || votes->memory_bps ||
+		    votes->peer_camnoc_bps || votes->peer_memory_bps;
+	if (config.type == CAMX_IFE_UPDATE) {
+		if (!update_bw && votes->fps) {
+			votes->camnoc_bps = ife->votes.camnoc_bps;
+			votes->memory_bps = ife->votes.memory_bps;
+			votes->peer_camnoc_bps = ife->votes.peer_camnoc_bps;
+			votes->peer_memory_bps = ife->votes.peer_memory_bps;
+			update_bw = true;
+		}
+		if (!votes->fps)
+			votes->fps = ife->votes.fps;
+	}
+	ret = camx_ife_check_bandwidth(ife, votes, &traffic);
 	if (ret)
 		return ret;
 	if (config.num_outputs) {
@@ -2064,11 +2250,21 @@ static int camx_ife_config(struct camss_camx *camx, struct file *file,
 	if (config.type == CAMX_IFE_UPDATE) {
 		frame->iq = no_free_ptr(iq);
 		frame->peer_iq = no_free_ptr(peer_iq);
-		ret = camss_camx_stage_ife_request(camx, ife->device, config.request_id, frame);
-		if (ret)
+		ret = camx_ife_stage_update(ife, config.request_id, frame,
+					    update_bw ? &traffic : NULL);
+		if (ret) {
 			camx_ife_frame_put(frame);
+		} else if (update_bw) {
+			ife->votes.camnoc_bps = votes->camnoc_bps;
+			ife->votes.memory_bps = votes->memory_bps;
+			ife->votes.peer_camnoc_bps = votes->peer_camnoc_bps;
+			ife->votes.peer_memory_bps = votes->peer_memory_bps;
+			ife->votes.fps = votes->fps;
+		}
 		return ret;
 	}
+	memset(ife->history, 0, sizeof(ife->history));
+	ife->history[0] = traffic;
 	ife->init_frame = frame;
 	ife->init_iq = no_free_ptr(iq);
 	ife->peer_init_iq = no_free_ptr(peer_iq);
@@ -2269,6 +2465,10 @@ int camss_camx_ife_register(struct camss *camss, struct camss_camx *camx)
 	struct video_device *node;
 	unsigned int i;
 	int ret;
+
+	ret = camx_ife_get_buses(camss, camx);
+	if (ret)
+		return ret;
 
 	caps->device_iommu.non_secure = CAM_CRM_DMA_TOKEN;
 	caps->device_iommu.secure = -1;
