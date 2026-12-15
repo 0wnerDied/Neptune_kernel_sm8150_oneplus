@@ -169,4 +169,19 @@
 			<2649600 1804000000>,
 			<3000000 2092000000>;
 	};
+
+	qcom,cpu4-cpu-ddr-latfloor {
+		compatible = "qcom,sm8150-cpu-mon";
+		qcom,cpulist = <&cpu4>, <&cpu5>, <&cpu6>, <&cpu7>;
+		interconnects = <&mc_virt MASTER_LLCC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ACTIVE_ONLY>;
+		qcom,core-dev-table-v1 =
+			<1593600  200000000>,
+			<2016000 1017000000>,
+			<2054400 2092000000>;
+		qcom,core-dev-table-v2 =
+			<1920000  200000000>,
+			<2793600 1017000000>,
+			<3000000 2092000000>;
+	};
 };
