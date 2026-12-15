@@ -20,6 +20,7 @@
 #include <linux/platform_device.h>
 #include <linux/psci.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -48,9 +49,34 @@ static DEFINE_PER_CPU_READ_MOSTLY(struct psci_cpuidle_data, psci_cpuidle_data);
 static DEFINE_PER_CPU(struct psci_cpuidle_domain_state, psci_domain_state);
 static bool psci_cpuidle_use_syscore;
 static bool psci_sleep_disabled;
+static struct pm_qos_request psci_sleep_latency;
 
-__module_param_call("lpm_levels.", sleep_disabled, &param_ops_bool,
-		    &psci_sleep_disabled, 0644, -1, 0);
+static int psci_set_sleep_disabled(const char *val, const struct kernel_param *kp)
+{
+	bool disabled;
+	int ret;
+
+	ret = kstrtobool(val ?: "1", &disabled);
+	if (ret || disabled == psci_sleep_disabled)
+		return ret;
+
+	/* Select WFI before cpuidle switches to the broadcast timer. */
+	WRITE_ONCE(psci_sleep_disabled, disabled);
+	if (disabled)
+		cpu_latency_qos_add_request(&psci_sleep_latency, 0);
+	else
+		cpu_latency_qos_remove_request(&psci_sleep_latency);
+	return 0;
+}
+
+static const struct kernel_param_ops psci_sleep_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = psci_set_sleep_disabled,
+	.get = param_get_bool,
+};
+
+__module_param_call("lpm_levels.", sleep_disabled, &psci_sleep_ops,
+		    &psci_sleep_disabled, 0644, 1, 0);
 
 void psci_set_domain_state(struct generic_pm_domain *pd, unsigned int state_idx,
 			   u32 state)
