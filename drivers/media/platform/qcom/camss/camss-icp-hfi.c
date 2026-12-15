@@ -547,21 +547,25 @@ bool camss_icp_hfi_stop(struct camss_icp_hfi *hfi)
 	};
 	struct icp_hfi_status reply;
 	void __iomem *base = hfi->base;
-	u32 status, timeout = ICP_A5_ABORT_WFI_US;
+	int ret = -ESHUTDOWN;
+	u32 status, timeout;
 	bool idle;
 
-	if (hfi->irq_enabled &&
-	    !camss_icp_hfi_xfer(hfi, &prep, sizeof(prep), ICP_HFI_MSG_SYS_PC_PREP_DONE,
-				 &reply, sizeof(reply)) && !le32_to_cpu(reply.error))
-		timeout = ICP_A5_WFI_US;
+	if (hfi->irq_enabled) {
+		ret = camss_icp_hfi_xfer(hfi, &prep, sizeof(prep), ICP_HFI_MSG_SYS_PC_PREP_DONE,
+					 &reply, sizeof(reply));
+		if (!ret && le32_to_cpu(reply.error))
+			ret = -EREMOTEIO;
+	}
+	ramoops_boot_progress("A5 PC_PREP ret=%d fault=%d\n", ret, READ_ONCE(hfi->fault));
 
-	ramoops_boot_progress("A5 PC_PREP returned\n");
-	/* Failed initialization can leave the A5 running with host IRQs masked. */
-	if (readl_poll_timeout(base + ICP_A5_STATUS, status, status & ICP_A5_WFI,
-			       100, timeout))
+	/* A transport fault prevents PC_PREP but the CPU can still enter WFI. */
+	timeout = ret ? ICP_A5_ABORT_WFI_US : ICP_A5_WFI_US;
+	idle = !readl_poll_timeout(base + ICP_A5_STATUS, status, status & ICP_A5_WFI,
+				   100, timeout);
+	if (!idle)
 		dev_warn(hfi->dev, "A5 did not enter WFI, status %#x\n", status);
 
-	idle = timeout == ICP_A5_WFI_US && (status & ICP_A5_WFI);
 	ramoops_boot_progress("A5 cleanup: WFI status=%#x\n", status);
 
 	if (hfi->irq_enabled) {
@@ -577,11 +581,12 @@ bool camss_icp_hfi_stop(struct camss_icp_hfi *hfi)
 	writel(readl(base + ICP_A5_RESET), base + ICP_A5_RESET);
 	ramoops_boot_progress("A5 reset written\n");
 	writel(0, base + ICP_A5_INIT_REQUEST);
-	/* Drain A5 writes before resetting the CAMCC blocks. */
-	readl(base + ICP_A5_INIT_REQUEST);
+	/* Verify the CPU cannot wake up before allowing the reset pulse. */
+	status = readl(base + ICP_A5_CONTROL);
+	ramoops_boot_progress("A5 stopped control=%#x\n", status);
 	hfi->mem = NULL;
 
-	return idle && !READ_ONCE(hfi->fault);
+	return idle && !(status & (ICP_A5_ENABLE | ICP_A5_WAKEUP_ENABLE));
 }
 
 #define ICP_HFI_CMD_CREATE		0x01010008

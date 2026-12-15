@@ -234,7 +234,11 @@ static void camss_icp_shutdown(struct camss_icp *icp)
 	int ret;
 
 	ramoops_boot_progress("A5 shutdown start\n");
-	/* Let the shared fabric run once the A5 has acknowledged idle. */
+	/*
+	 * Holding the engine resets also stalls other CAMNOC clients.
+	 * Reset all bus masters once the running A5 has entered WFI and
+	 * stopped, even on recovery. Keep the HFI fault for the caller.
+	 */
 	if (camss_icp_hfi_stop(&icp->hfi) && icp->running) {
 		ret = reset_control_reset(icp->reset);
 		ramoops_boot_progress("A5 cleanup: block reset pulse %d\n", ret);
