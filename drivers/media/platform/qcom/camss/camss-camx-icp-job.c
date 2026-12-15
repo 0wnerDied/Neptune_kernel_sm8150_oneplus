@@ -388,6 +388,36 @@ static int camx_icp_cdm_program(struct camx_icp_job_context *ctx,
 	return 0;
 }
 
+/*
+ * CamX can disable a program after generating its DMI commands. Check
+ * the nested patches like an active program, but discard the snapshot.
+ */
+static int camx_icp_skip_program(struct camx_icp_job_context *ctx,
+				 const struct camx_icp_patch *source, size_t len)
+{
+	size_t used = ctx->job->used;
+	unsigned int i;
+
+	if (!source)
+		return 0;
+
+	for (i = 0; i < ctx->packet->header.num_patches; i++) {
+		const struct camx_icp_patch *p = &ctx->packet->patches[i];
+		__le32 address;
+		int ret;
+
+		if (p->dst_handle != source->src_handle || p->dst_offset < source->src_offset ||
+		    p->dst_offset - source->src_offset >= len)
+			continue;
+
+		ret = camx_icp_cdm_program(ctx, source, len, &address);
+		ctx->job->used = used;
+		return ret;
+	}
+
+	return 0;
+}
+
 static int camx_icp_cdm_header(struct camx_icp_job_context *ctx, u32 handle, u32 offset,
 			      size_t *size)
 {
@@ -432,8 +462,11 @@ static int camx_icp_cdm_array(struct camx_icp_job_context *ctx, struct camx_icp_
 		if (ret)
 			return ret;
 
-		/* CamX can emit a nested buffer patch even for a disabled slot. */
 		if (type == CDM_SKIP_PROGRAM) {
+			ret = camx_icp_skip_program(ctx, patch, len);
+			if (ret)
+				return ret;
+
 			memset(program, 0, sizeof(*program));
 			program->type = cpu_to_le32(CDM_SKIP_PROGRAM);
 			continue;
