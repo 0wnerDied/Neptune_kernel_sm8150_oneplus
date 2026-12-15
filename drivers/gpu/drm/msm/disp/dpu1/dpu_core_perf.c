@@ -88,6 +88,28 @@ static void _dpu_core_perf_calc_crtc(const struct dpu_perf_cfg *perf_cfg,
 			(u32)DIV_ROUND_UP_ULL(perf->bw_ctl, 1000));
 }
 
+static void dpu_core_perf_apply_sde(const struct dpu_kms *kms, struct dpu_crtc_state *state)
+{
+	struct dpu_core_perf_params *perf = &state->new_perf;
+	const u64 *vote = state->legacy_perf;
+	u64 limit = 1000ULL * kms->perf.perf_cfg->max_bw_high;
+	u64 ab, ib;
+
+	perf->core_clk_rate = max(perf->core_clk_rate,
+				  min(vote[DPU_SDE_CORE_CLK], kms->perf.max_core_clk_rate));
+	if (!kms->num_paths)
+		return;
+
+	/* The two MDP paths share the LLCC and DRAM links after MNOC. */
+	ab = max3(vote[DPU_SDE_CORE_AB], vote[DPU_SDE_LLCC_AB], vote[DPU_SDE_DRAM_AB]);
+	ib = DIV_ROUND_UP_ULL(min(vote[DPU_SDE_CORE_IB], limit), kms->num_paths);
+	ib = max3(ib, vote[DPU_SDE_LLCC_IB], vote[DPU_SDE_DRAM_IB]);
+
+	perf->bw_ctl = max(perf->bw_ctl, min(ab, limit));
+	perf->max_per_pipe_ib = max_t(u32, perf->max_per_pipe_ib,
+				      DIV_ROUND_UP_ULL(min(ib, limit), 1000));
+}
+
 static void dpu_core_perf_aggregate(struct drm_crtc *crtc,
 				    const struct dpu_core_perf_params *vote,
 				    struct dpu_core_perf_params *perf)
@@ -135,6 +157,8 @@ int dpu_core_perf_atomic_check(struct dpu_kms *kms,
 			continue;
 
 		_dpu_core_perf_calc_crtc(cfg, state, &to_dpu_crtc_state(state)->new_perf);
+		if (kms->legacy_capabilities)
+			dpu_core_perf_apply_sde(kms, to_dpu_crtc_state(state));
 		check_bw = true;
 	}
 

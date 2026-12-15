@@ -1576,7 +1576,6 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	struct drm_crtc_state *old_crtc_state = drm_atomic_get_old_crtc_state(state,
 									      crtc);
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
-	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
 	struct drm_encoder *encoder;
 	unsigned long flags;
@@ -1666,10 +1665,6 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 		dpu_core_perf_crtc_release_bw(crtc);
 
 	dpu_core_perf_crtc_update(crtc, 0);
-
-	/* disable clk & bw control until clk & bw properties are set */
-	cstate->bw_control = false;
-	cstate->bw_split_vote = false;
 
 	if (crtc->state->event && !crtc->state->active) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
@@ -2537,7 +2532,44 @@ static int dpu_crtc_late_register(struct drm_crtc *crtc)
 	return _dpu_crtc_init_debugfs(crtc);
 }
 
+static int dpu_crtc_perf_index(struct drm_crtc *crtc, struct drm_property *property)
+{
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+
+	for (int i = 0; i < DPU_SDE_PERF_COUNT; i++)
+		if (kms->legacy_perf[i] == property)
+			return i;
+
+	return -EINVAL;
+}
+
+static int dpu_crtc_atomic_set_property(struct drm_crtc *crtc, struct drm_crtc_state *state,
+					struct drm_property *property, u64 val)
+{
+	int idx = dpu_crtc_perf_index(crtc, property);
+
+	if (idx < 0)
+		return idx;
+
+	to_dpu_crtc_state(state)->legacy_perf[idx] = val;
+	return 0;
+}
+
+static int dpu_crtc_atomic_get_property(struct drm_crtc *crtc, const struct drm_crtc_state *state,
+					struct drm_property *property, u64 *val)
+{
+	int idx = dpu_crtc_perf_index(crtc, property);
+
+	if (idx < 0)
+		return idx;
+
+	*val = to_dpu_crtc_state(state)->legacy_perf[idx];
+	return 0;
+}
+
 static const struct drm_crtc_funcs dpu_crtc_funcs = {
+	.atomic_set_property = dpu_crtc_atomic_set_property,
+	.atomic_get_property = dpu_crtc_atomic_get_property,
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
 	.reset = dpu_crtc_reset,
@@ -2783,6 +2815,9 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 		ret = drm_crtc_attach_legacy_output_fence(crtc);
 		if (ret)
 			return ERR_PTR(ret);
+
+		for (i = 0; i < DPU_SDE_PERF_COUNT; i++)
+			drm_object_attach_property(&crtc->base, dpu_kms->legacy_perf[i], 0);
 	}
 
 	spin_lock_init(&dpu_crtc->spin_lock);

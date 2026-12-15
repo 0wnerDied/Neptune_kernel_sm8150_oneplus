@@ -915,6 +915,15 @@ static struct drm_property_blob *dpu_kms_legacy_crtc_caps(struct dpu_kms *kms,
 
 static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms, u32 hw_version)
 {
+	static const char * const perf_names[DPU_SDE_PERF_COUNT] = {
+		[DPU_SDE_CORE_CLK] = "core_clk",
+		[DPU_SDE_CORE_AB] = "core_ab",
+		[DPU_SDE_CORE_IB] = "core_ib",
+		[DPU_SDE_LLCC_AB] = "llcc_ab",
+		[DPU_SDE_LLCC_IB] = "llcc_ib",
+		[DPU_SDE_DRAM_AB] = "dram_ab",
+		[DPU_SDE_DRAM_IB] = "dram_ib",
+	};
 	static const struct drm_prop_enum_list fb_translation_modes[] = {
 		{ 0, "non_sec" },
 		{ 1, "sec" },
@@ -971,6 +980,13 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms, u32 hw_version)
 					    DRM_MODE_PROP_BLOB, "capabilities", 0);
 		if (!dpu_kms->legacy_capabilities)
 			return -ENOMEM;
+
+		for (i = 0; i < DPU_SDE_PERF_COUNT; i++) {
+			dpu_kms->legacy_perf[i] =
+				drm_property_create_range(dev, 0, perf_names[i], 0, U64_MAX);
+			if (!dpu_kms->legacy_perf[i])
+				return -ENOMEM;
+		}
 
 		crtc_caps = dpu_kms_legacy_crtc_caps(dpu_kms, hw_version);
 		if (IS_ERR(crtc_caps))

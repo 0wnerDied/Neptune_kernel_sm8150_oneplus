@@ -14,6 +14,17 @@
 
 struct dpu_kms;
 
+enum dpu_sde_perf_property {
+	DPU_SDE_CORE_CLK,
+	DPU_SDE_CORE_AB,
+	DPU_SDE_CORE_IB,
+	DPU_SDE_LLCC_AB,
+	DPU_SDE_LLCC_IB,
+	DPU_SDE_DRAM_AB,
+	DPU_SDE_DRAM_IB,
+	DPU_SDE_PERF_COUNT,
+};
+
 /**
  * struct dpu_core_perf_params - definition of performance parameters
  * @max_per_pipe_ib: maximum instantaneous bandwidth request

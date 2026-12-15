@@ -204,8 +204,7 @@ struct dpu_crtc {
 /**
  * struct dpu_crtc_state - dpu container for atomic crtc state
  * @base: Base drm crtc state structure
- * @bw_control    : true if bw/clk controlled by core bw/clk properties
- * @bw_split_vote : true if bw controlled by llcc/dram bw properties
+ * @legacy_perf: SDE clock in Hz and bandwidth requests in bytes per second
  * @lm_bounds     : LM boundaries based on current mode full resolution, no ROI.
  *                  Origin top left of CRTC.
  * @property_state: Local storage for msm_prop properties
@@ -231,8 +230,7 @@ enum dpu_fingerprint_dim_request {
 struct dpu_crtc_state {
 	struct drm_crtc_state base;
 
-	bool bw_control;
-	bool bw_split_vote;
+	u64 legacy_perf[DPU_SDE_PERF_COUNT];
 	struct drm_rect lm_bounds[CRTC_DUAL_MIXERS];
 
 	unsigned long input_fence_deadline;
