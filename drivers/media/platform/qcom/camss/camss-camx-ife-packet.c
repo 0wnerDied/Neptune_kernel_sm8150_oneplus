@@ -216,7 +216,7 @@ static int camx_ife_parse_stats(const struct camx_io_config *io,
 	out->planes[0] = (struct camx_ife_buffer_plane) {
 		.handle = io->handles[0],
 		.offset = io->offsets[0],
-		.stride = 1,
+		.stride = plane->stride,
 		.length = stats->bytes,
 	};
 	out->num_planes = 1;
