@@ -1871,7 +1871,6 @@ static int camx_ife_start(struct camss_camx_ife *ife)
 {
 	struct camss_camx *camx = ife->camx;
 	struct camss_video *video = ife->video;
-	struct camx_ife_frame *init_frame = ife->init_frame;
 	struct vfe_line *line = container_of(video, struct vfe_line, video_out);
 	struct vfe_device *vfe = to_vfe(line);
 	struct csid_device *csid = &ife->camss->csid[ife->hw_index];
@@ -1891,8 +1890,8 @@ static int camx_ife_start(struct camss_camx_ife *ife)
 		if (ret)
 			return ret;
 	}
-	if (init_frame) {
-		ret = camss_camx_ife_check_frame(ife, init_frame);
+	if (ife->init_frame) {
+		ret = camss_camx_ife_check_frame(ife, ife->init_frame);
 		if (ret)
 			return ret;
 	}
@@ -1920,6 +1919,15 @@ static int camx_ife_start(struct camss_camx_ife *ife)
 		ret = -ENOMEM;
 		goto put_votes;
 	}
+	/* A chroma CAMIF can start with no writers until CRM arms the first frame. */
+	if (ife->init_frame && vfe_175_camif_has_chroma(line)) {
+		ret = camss_camx_stage_ife_init(ife, ife->init_frame->request_id);
+		if (ret) {
+			destroy_workqueue(ife->complete_wq);
+			ife->complete_wq = NULL;
+			goto put_votes;
+		}
+	}
 	if (ife->paths & BIT(VFE_LINE_PIX)) {
 		line->camif_ubwc = ife->ubwc;
 		camss_camx_apply_ife_iq(line, ife->init_iq);
@@ -1933,9 +1941,9 @@ static int camx_ife_start(struct camss_camx_ife *ife)
 		ife->peer_init_iq = NULL;
 	}
 	WRITE_ONCE(ife->sof_sequence, 0);
-	if (init_frame) {
+	if (ife->init_frame) {
+		camx_ife_queue_frame(ife, ife->init_frame);
 		ife->init_frame = NULL;
-		camx_ife_queue_frame(ife, init_frame);
 	}
 	if (ife->flush_halt)
 		vfe_175_raw_flush_halt(line, true);

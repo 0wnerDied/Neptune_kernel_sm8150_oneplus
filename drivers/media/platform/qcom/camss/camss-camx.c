@@ -646,6 +646,30 @@ int camss_camx_stage_device_request(struct camss_camx *camx, s32 device, u64 req
 	return 0;
 }
 
+int camss_camx_stage_ife_init(struct camss_camx_ife *ife, u64 request_id)
+{
+	struct camss_camx_link *link = camss_camx_device_link(ife->camx, ife->device);
+	struct camss_camx_request *req;
+
+	if (!link || link->ife != ife)
+		return 0;
+
+	/*
+	 * A second INIT can supply the first scheduled frame. Only transfer
+	 * it to an existing schedule. A standalone INIT still primes VFE.
+	 */
+	req = camss_camx_find_request(link, request_id);
+	if (!req || req->mode == CAMX_REQUEST_UNSCHEDULED)
+		return 0;
+	if (req->frame)
+		return -EALREADY;
+
+	req->frame = ife->init_frame;
+	ife->init_frame = NULL;
+
+	return 0;
+}
+
 int camss_camx_stage_ife_request(struct camss_camx *camx, s32 device,
 				 u64 request_id, struct camx_ife_frame *frame)
 {
