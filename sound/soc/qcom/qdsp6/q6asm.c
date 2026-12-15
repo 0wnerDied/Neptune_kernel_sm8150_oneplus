@@ -82,6 +82,7 @@
 
 
 #define ASM_LOW_LATENCY_RX_SESSION	BIT(28)
+#define ASM_ULTRA_LOW_LATENCY_RX_SESSION	BIT(29)
 #define ASM_LOW_LATENCY_TX_SESSION	BIT(29)
 #define ASM_END_POINT_DEVICE_MATRIX	0
 #define ASM_DEFAULT_APP_TYPE		0
@@ -1300,6 +1301,8 @@ int q6asm_open_write(struct audio_client *ac, u32 stream_id,
 	pkt.open.mode_flags = 0x00;
 	if (ac->perf_mode == LOW_LATENCY_PCM_MODE)
 		pkt.open.mode_flags |= ASM_LOW_LATENCY_RX_SESSION;
+	else if (ac->perf_mode == ULTRA_LOW_LATENCY_PCM_MODE)
+		pkt.open.mode_flags |= ASM_ULTRA_LOW_LATENCY_RX_SESSION;
 	if (is_gapless)
 		pkt.open.mode_flags |= BIT(ASM_SHIFT_GAPLESS_MODE_FLAG);
 

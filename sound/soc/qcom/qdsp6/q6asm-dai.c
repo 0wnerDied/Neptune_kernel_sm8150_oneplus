@@ -865,7 +865,8 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 		      (stream_id == MSM_FRONTEND_DAI_MULTIMEDIA5 ||
 		       stream_id == MSM_FRONTEND_DAI_MULTIMEDIA10)))
 		prtd->perf_mode = LOW_LATENCY_PCM_MODE;
-	if (noirq && substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
+	    (noirq || (pdata->legacy_app && stream_id == MSM_FRONTEND_DAI_MULTIMEDIA3)))
 		prtd->perf_mode = ULTRA_LOW_LATENCY_PCM_MODE;
 
 	prtd->audio_client = q6asm_audio_client_alloc(dev,

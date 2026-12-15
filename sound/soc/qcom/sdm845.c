@@ -956,10 +956,14 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 	if (guacamole_is_vi_pcm(card, link))
 		rtd->id = GUACAMOLE_VI_PCM_DEVICE;
 
-	if (link->dynamic && sdm845_is_guacamole_card(card)) {
+	if (link->dynamic && sdm845_is_guacamole_card(card) &&
+	    of_device_is_compatible(link->cpus[0].of_node, "qcom,q6asm-dais")) {
 		switch (link->id) {
 		case MSM_FRONTEND_DAI_MULTIMEDIA2:
 			rtd->id = 1;
+			break;
+		case MSM_FRONTEND_DAI_MULTIMEDIA3:
+			rtd->id = 4;
 			break;
 		case MSM_FRONTEND_DAI_MULTIMEDIA4:
 			rtd->id = 8;
