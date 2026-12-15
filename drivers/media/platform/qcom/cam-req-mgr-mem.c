@@ -51,6 +51,7 @@ struct cam_crm_buffer {
 	enum dma_data_direction direction;
 	u32 handle;
 	unsigned int nattach;
+	bool cdm_source;
 	unsigned int capacity;
 	struct cam_crm_attachment attachments[] __counted_by(capacity);
 };
@@ -150,7 +151,8 @@ static void cam_crm_mem_free(struct kref *ref)
 
 void cam_crm_mem_put(struct cam_crm_buffer *buffer)
 {
-	kref_put(&buffer->ref, cam_crm_mem_free);
+	if (buffer)
+		kref_put(&buffer->ref, cam_crm_mem_free);
 }
 
 void cam_crm_mem_close(struct cam_crm_memory *mem)
@@ -256,6 +258,42 @@ int cam_crm_mem_cpu_end(const struct cam_crm_buffer *buffer,
 			enum dma_data_direction direction)
 {
 	return dma_buf_end_cpu_access(buffer->dmabuf, direction);
+}
+
+/*
+ * Snapshot a table for software CDM. The hardware path needs just a
+ * device address for the source. Keep its temporary CPU view private to
+ * this copy and use the standard mapping for normal kernel commands.
+ */
+int cam_crm_mem_read_cdm(const struct cam_crm_buffer *buffer, int token,
+			 size_t offset, size_t len, void *dst)
+{
+	struct iosys_map map = IOSYS_MAP_INIT_VADDR(NULL);
+	struct cam_crm_dma_view view;
+	int ret;
+
+	if (!buffer->cdm_source) {
+		ret = cam_crm_mem_cpu_begin(buffer, DMA_FROM_DEVICE, offset, len, &map);
+		if (ret)
+			return ret;
+		iosys_map_memcpy_from(dst, &map, 0, len);
+		return cam_crm_mem_cpu_end(buffer, DMA_FROM_DEVICE);
+	}
+
+	ret = cam_crm_mem_dma_view(buffer, token, DMA_TO_DEVICE, offset, len, &view);
+	if (ret)
+		return ret;
+	ret = dma_buf_vmap_unlocked(view.dmabuf, &map);
+	if (ret)
+		return ret;
+	ret = dma_buf_begin_cpu_access(view.dmabuf, DMA_FROM_DEVICE);
+	if (!ret) {
+		iosys_map_memcpy_from(dst, &map, offset, len);
+		ret = dma_buf_end_cpu_access(view.dmabuf, DMA_FROM_DEVICE);
+	}
+	dma_buf_vunmap_unlocked(view.dmabuf, &map);
+
+	return ret;
 }
 
 static enum dma_data_direction cam_crm_direction(u32 flags)
@@ -491,6 +529,12 @@ static int cam_crm_alloc(struct cam_crm_memory *mem, void __user *arg)
 		ret = PTR_ERR(buffer);
 		goto put_dmabuf;
 	}
+
+	/* Only CRM-owned command allocations may feed software CDM. */
+	buffer->cdm_source = cmd.num_hdl == 1 &&
+		(cmd.flags & ~CAM_MEM_FLAG_CACHE) == (CAM_MEM_FLAG_CMD_BUF_TYPE |
+						      CAM_MEM_FLAG_UMD_ACCESS |
+						      CAM_MEM_FLAG_HW_READ_WRITE);
 
 	mutex_lock(&mem->lock);
 	ret = cam_crm_reserve_slot(mem, buffer, fd, &slot);

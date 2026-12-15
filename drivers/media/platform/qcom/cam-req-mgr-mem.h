@@ -39,6 +39,8 @@ bool cam_crm_mem_in_range(const struct cam_crm_buffer *buffer, size_t offset, si
 int cam_crm_mem_dma_view(const struct cam_crm_buffer *buffer, int token,
 			 enum dma_data_direction direction, size_t offset,
 			 size_t len, struct cam_crm_dma_view *view);
+int cam_crm_mem_read_cdm(const struct cam_crm_buffer *buffer, int token,
+			 size_t offset, size_t len, void *dst);
 int cam_crm_mem_cpu_begin(const struct cam_crm_buffer *buffer,
 			  enum dma_data_direction direction, size_t offset,
 			  size_t len, struct iosys_map *view);

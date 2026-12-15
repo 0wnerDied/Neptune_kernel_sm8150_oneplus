@@ -451,26 +451,11 @@ static bool camx_ife_bypasses_dmi(u32 select, u32 bytes)
 	}
 }
 
-static int camx_ife_validate_patch(struct cam_crm_memory *mem,
-				   const struct camx_packet_patch *patch, u32 bytes)
-{
-	struct cam_crm_buffer *buffer;
-	bool valid;
+DEFINE_FREE(camx_ife_source, struct cam_crm_buffer *, cam_crm_mem_put(_T))
 
-	if (!IS_ALIGNED(patch->src_offset, sizeof(u32)))
-		return -EINVAL;
-	buffer = cam_crm_mem_get(mem, patch->src_handle);
-	if (!buffer)
-		return -ENOENT;
-	valid = cam_crm_mem_in_range(buffer, patch->src_offset, bytes);
-	cam_crm_mem_put(buffer);
-
-	return valid ? 0 : -EINVAL;
-}
-
-static int camx_ife_iq_add_dmi(struct cam_crm_memory *mem, struct camx_ife_iq *iq,
-			       u32 select, u32 bytes, const u32 *inline_data,
-			       const struct camx_packet_patch *patch, u16 stats_mask)
+static int camx_ife_iq_add_dmi(struct camx_ife_iq *iq, u32 select, u32 bytes,
+			       const u32 *inline_data, const struct cam_crm_buffer *source,
+			       u32 offset, u16 stats_mask)
 {
 	struct camx_ife_iq_op *op;
 	u32 words = bytes / sizeof(u32);
@@ -483,8 +468,8 @@ static int camx_ife_iq_add_dmi(struct cam_crm_memory *mem, struct camx_ife_iq *i
 	if (inline_data) {
 		memcpy(iq->data + iq->words, inline_data, bytes);
 	} else {
-		ret = camss_camx_read(mem, patch->src_handle, patch->src_offset, bytes, bytes,
-				      iq->data + iq->words);
+		ret = cam_crm_mem_read_cdm(source, CAM_CRM_DMA_TOKEN, offset, bytes,
+					   iq->data + iq->words);
 		if (ret)
 			return ret;
 	}
@@ -528,6 +513,7 @@ static int camx_ife_append_iq(struct cam_crm_memory *mem, const struct camx_cmd_
 		return ret;
 
 	while (idx < words) {
+		struct cam_crm_buffer *source __free(camx_ife_source) = NULL;
 		const struct camx_packet_patch *patch = NULL;
 		u32 header = data[idx++];
 		u32 opcode = header >> 24;
@@ -613,16 +599,20 @@ static int camx_ife_append_iq(struct cam_crm_memory *mem, const struct camx_cmd_
 			__set_bit(i, matched);
 		}
 		if (patch) {
-			ret = camx_ife_validate_patch(mem, patch, count);
-			if (ret)
-				return ret;
+			if (!IS_ALIGNED(patch->src_offset, sizeof(u32)))
+				return -EINVAL;
+			source = cam_crm_mem_get(mem, patch->src_handle);
+			if (!source)
+				return -ENOENT;
+			if (!cam_crm_mem_in_range(source, patch->src_offset, count))
+				return -EINVAL;
 		} else if (!inline_dmi) {
 			return -EINVAL;
 		}
 		if (iq) {
-			ret = camx_ife_iq_add_dmi(mem, iq, select >> 24, count,
-						 inline_dmi ? data + idx : NULL, patch,
-						 ife->stats_mask);
+			ret = camx_ife_iq_add_dmi(iq, select >> 24, count,
+						  inline_dmi ? data + idx : NULL, source,
+						  patch ? patch->src_offset : 0, ife->stats_mask);
 			if (ret)
 				return ret;
 		}
