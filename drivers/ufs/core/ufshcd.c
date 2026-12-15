@@ -10101,13 +10101,19 @@ static int ufshcd_init_hba_vreg(struct ufs_hba *hba)
 	return ufshcd_get_vreg(hba->dev, info->vdd_hba);
 }
 
+static bool ufshcd_clk_needs_change(const struct ufs_clk_info *clki, bool on, bool active)
+{
+	return !IS_ERR_OR_NULL(clki->clk) && clki->enabled != on &&
+		!(active && clki->keep_link_active);
+}
+
 static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on)
 {
-	int ret = 0;
-	struct ufs_clk_info *clki;
 	struct list_head *head = &hba->clk_list_head;
+	struct ufs_clk_info *clki, *last = NULL;
 	ktime_t start = ktime_get();
-	bool clk_state_changed = false;
+	bool active;
+	int ret = 0;
 
 	if (list_empty(head))
 		goto out;
@@ -10116,53 +10122,55 @@ static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on)
 	if (ret)
 		return ret;
 
+	active = ufshcd_is_link_active(hba);
 	list_for_each_entry(clki, head, list) {
-		if (!IS_ERR_OR_NULL(clki->clk)) {
-			/*
-			 * Don't disable clocks which are needed
-			 * to keep the link active.
-			 */
-			if (ufshcd_is_link_active(hba) &&
-			    clki->keep_link_active)
+		if (!ufshcd_clk_needs_change(clki, on, active))
+			continue;
+
+		if (on) {
+			ret = clk_prepare_enable(clki->clk);
+			if (ret) {
+				dev_err(hba->dev, "%s: %s prepare enable failed, %d\n",
+					__func__, clki->name, ret);
+				break;
+			}
+		} else {
+			clk_disable_unprepare(clki->clk);
+			clki->enabled = false;
+		}
+		last = clki;
+		dev_dbg(hba->dev, "%s: clk: %s %sabled\n", __func__,
+			clki->name, on ? "en" : "dis");
+	}
+
+	if (!ret)
+		ret = ufshcd_vops_setup_clocks(hba, on, POST_CHANGE);
+
+	/* Keep the previous state until we know which votes to unwind. */
+	if (on && last) {
+		clki = last;
+		list_for_each_entry_from_reverse(clki, head, list) {
+			if (!ufshcd_clk_needs_change(clki, on, active))
 				continue;
 
-			clk_state_changed = on ^ clki->enabled;
-			if (on && !clki->enabled) {
-				ret = clk_prepare_enable(clki->clk);
-				if (ret) {
-					dev_err(hba->dev, "%s: %s prepare enable failed, %d\n",
-						__func__, clki->name, ret);
-					goto out;
-				}
-			} else if (!on && clki->enabled) {
+			if (ret)
 				clk_disable_unprepare(clki->clk);
-			}
-			clki->enabled = on;
-			dev_dbg(hba->dev, "%s: clk: %s %sabled\n", __func__,
-					clki->name, on ? "en" : "dis");
+			else
+				clki->enabled = true;
 		}
 	}
 
-	ret = ufshcd_vops_setup_clocks(hba, on, POST_CHANGE);
-	if (ret)
-		return ret;
-
-	if (!ufshcd_is_clkscaling_supported(hba))
+	if (!ret && !ufshcd_is_clkscaling_supported(hba))
 		ufshcd_pm_qos_update(hba, on);
 out:
-	if (ret) {
-		list_for_each_entry(clki, head, list) {
-			if (!IS_ERR_OR_NULL(clki->clk) && clki->enabled)
-				clk_disable_unprepare(clki->clk);
-		}
-	} else if (!ret && on && hba->clk_gating.is_initialized) {
+	if (!ret && on && hba->clk_gating.is_initialized) {
 		scoped_guard(spinlock_irqsave, &hba->clk_gating.lock)
 			hba->clk_gating.state = CLKS_ON;
 		trace_ufshcd_clk_gating(hba,
 					hba->clk_gating.state);
 	}
 
-	if (clk_state_changed)
+	if (last)
 		trace_ufshcd_profile_clk_gating(hba,
 			(on ? "on" : "off"),
 			ktime_to_us(ktime_sub(ktime_get(), start)), ret);
