@@ -26,6 +26,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/once_lite.h>
 #include <linux/of_irq.h>
 #include <linux/oneplus/guacamole.h>
 #include <linux/oneplus/boot_mode.h>
@@ -169,6 +170,9 @@ static int icnss_assign_msa_perm_all(struct icnss_priv *priv,
 	for (i = 0; i < (int)priv->nr_mem_region; i++) {
 		old_perm[i] = priv->mem_region[i].perm;
 		ret = icnss_msa_assign_region(&priv->mem_region[i], new_perm);
+		ramoops_boot_progress("WLFW MSA region=%d size=%#x secure=%u perm=%u rc=%d\n",
+				      i, priv->mem_region[i].size,
+				      priv->mem_region[i].secure_flag, new_perm, ret);
 		if (ret)
 			goto err_rollback;
 	}
@@ -409,6 +413,27 @@ static void icnss_clk_deinit(struct icnss_priv *priv)
 	}
 }
 
+/* Sample the first set of consumer votes before WLFW starts calibration. */
+static void icnss_trace_power(struct icnss_priv *priv)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&priv->on_off_lock);
+	for (i = 0; i < ARRAY_SIZE(priv->vregs); i++) {
+		const struct icnss_vreg_info *vreg = &priv->vregs[i];
+
+		if (!vreg->reg) {
+			ramoops_boot_progress("ICNSS rail %s absent\n", vreg->name);
+			continue;
+		}
+
+		ramoops_boot_progress("ICNSS rail %s vote=%u uV=%d mode=%#x\n",
+				      vreg->name, vreg->enabled,
+				      regulator_get_voltage(vreg->reg),
+				      regulator_get_mode(vreg->reg));
+	}
+}
+
 static int icnss_hw_power_on(struct icnss_priv *priv)
 {
 	int ret;
@@ -428,6 +453,8 @@ static int icnss_hw_power_on(struct icnss_priv *priv)
 	}
 
 	set_bit(ICNSS_POWER_ON, &priv->state);
+	if (oneplus_sm8150_machine())
+		DO_ONCE_LITE(icnss_trace_power, priv);
 	return 0;
 }
 
@@ -588,6 +615,9 @@ static int icnss_driver_event_server_arrive(struct icnss_priv *priv,
 		goto err_power_off;
 	}
 
+	ramoops_boot_progress("WLFW MSA size=%#x hyp=%u assigned=%u\n",
+			      priv->msa_mem_size, !priv->is_hyp_disabled,
+			      test_bit(ICNSS_MSA0_ASSIGNED, &priv->state));
 	ret = wlfw_msa_mem_info_send_sync_msg(priv);
 	if (ret < 0)
 		goto err_power_off;
@@ -619,6 +649,8 @@ static int icnss_driver_event_server_arrive(struct icnss_priv *priv,
 	icnss_register_fw_irq(priv, &priv->fw_early_crash_irq, "fw-early-crash",
 			      "qcom,smp2p-early-crash-ind",
 			      fw_crash_indication_handler);
+	ramoops_boot_progress("WLFW IRQ fatal=%u early=%u\n",
+			      priv->fw_error_fatal_irq, priv->fw_early_crash_irq);
 
 check_ready:
 	/* A running WLFW service can report readiness only at registration. */

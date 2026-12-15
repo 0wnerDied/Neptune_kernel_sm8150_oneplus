@@ -436,6 +436,7 @@ static void msa_ready_ind_cb(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
 		return;
 	}
 
+	ramoops_boot_progress("WLFW received MSA_READY\n");
 	pr_debug("received MSA ready indication\n");
 }
 
@@ -450,6 +451,12 @@ static void pin_connect_result_ind_cb(struct qmi_handle *qmi,
 		return;
 	}
 
+	ramoops_boot_progress("WLFW pins valid=%u/%u/%u pwr=%#x phy_io=%#x rf=%#x\n",
+			      ind->pwr_pin_result_valid, ind->phy_io_pin_result_valid,
+			      ind->rf_pin_result_valid,
+			      ind->pwr_pin_result_valid ? ind->pwr_pin_result : 0,
+			      ind->phy_io_pin_result_valid ? ind->phy_io_pin_result : 0,
+			      ind->rf_pin_result_valid ? ind->rf_pin_result : 0);
 	pr_debug("pin connect: pwr=%#x phy_io=%#x rf=%#x\n",
 		 ind->pwr_pin_result_valid ? ind->pwr_pin_result : 0,
 		 ind->phy_io_pin_result_valid ? ind->phy_io_pin_result : 0,
