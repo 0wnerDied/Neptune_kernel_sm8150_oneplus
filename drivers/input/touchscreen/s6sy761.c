@@ -1197,12 +1197,45 @@ static int s6sy761_gesture_mode(struct s6sy761_data *sdata, bool enable)
 
 	/* A pair of taps can span system suspend in the same gesture session. */
 	sdata->has_last_tap = false;
-	ret = s6sy761_write_u16(sdata, S6SY761_WAKEUP_GESTURE_MODE,
-				enable ? 0xffff : 0);
-	if (ret)
-		return ret;
+	/* The controller can drop a mode change while completing a scan. */
+	for (int i = 0; i < 20; i++) {
+		ret = s6sy761_write_u16(sdata, S6SY761_WAKEUP_GESTURE_MODE,
+					enable ? 0xffff : 0);
+		if (ret)
+			return ret;
+		ret = s6sy761_write_u8(sdata, S6SY761_APPLICATION_MODE, mode);
+		if (ret)
+			return ret;
 
-	return s6sy761_set_app_mode(sdata, mode);
+		fsleep(10000);
+		ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_APPLICATION_MODE);
+		if (ret < 0)
+			return ret;
+		if (ret == mode)
+			return 0;
+	}
+	return -ETIMEDOUT;
+}
+
+static int s6sy761_start_lpwg(struct s6sy761_data *sdata)
+{
+	int ret;
+
+	if (!READ_ONCE(sdata->lpwg_active)) {
+		/* Start sensing before programming and verifying gesture mode. */
+		ret = s6sy761_write_cmd(sdata, S6SY761_SENSE_ON);
+		if (ret)
+			return ret;
+		ret = s6sy761_gesture_mode(sdata, true);
+		if (ret)
+			return ret;
+		WRITE_ONCE(sdata->lpwg_active, true);
+	}
+
+	if (sdata->gesture_switch)
+		return s6sy761_write_u8(sdata, S6SY761_CMD_DISABLE_GESTURE, 1);
+
+	return 0;
 }
 
 static void s6sy761_clear_runtime_state(struct s6sy761_data *sdata)
@@ -1292,18 +1325,8 @@ static int s6sy761_restore_after_reset(struct s6sy761_data *sdata)
 			return s6sy761_write_cmd(sdata, S6SY761_SENSE_ON);
 		return 0;
 	}
-	if (s6sy761_need_lpwg(sdata)) {
-		ret = s6sy761_gesture_mode(sdata, true);
-		if (ret)
-			return ret;
-		WRITE_ONCE(sdata->lpwg_active, true);
-		if (sdata->gesture_switch) {
-			ret = s6sy761_write_u8(sdata, S6SY761_CMD_DISABLE_GESTURE, 1);
-			if (ret)
-				return ret;
-		}
-		return s6sy761_write_cmd(sdata, S6SY761_SENSE_ON);
-	}
+	if (s6sy761_need_lpwg(sdata))
+		return s6sy761_start_lpwg(sdata);
 
 	ret = s6sy761_write_cmd(sdata, S6SY761_SENSE_OFF);
 	if (!ret)
@@ -1359,15 +1382,7 @@ static int s6sy761_sync_idle_locked(struct s6sy761_data *sdata)
 		ret = s6sy761_program_hold(sdata, sdata->hold_enabled);
 
 	if (!ret && need_lpwg) {
-		if (!READ_ONCE(sdata->lpwg_active)) {
-			ret = s6sy761_gesture_mode(sdata, true);
-			if (!ret)
-				WRITE_ONCE(sdata->lpwg_active, true);
-		}
-		if (!ret && sdata->gesture_switch)
-			s6sy761_write_u8(sdata, S6SY761_CMD_DISABLE_GESTURE, 1);
-		if (!ret)
-			ret = s6sy761_write_cmd(sdata, S6SY761_SENSE_ON);
+		ret = s6sy761_start_lpwg(sdata);
 	} else if (!ret) {
 		if (READ_ONCE(sdata->lpwg_active)) {
 			ret = s6sy761_gesture_mode(sdata, false);
@@ -1499,8 +1514,11 @@ static int s6sy761_panel_idle_locked(struct s6sy761_data *sdata)
 	int ret;
 
 	lockdep_assert_held(&sdata->input->mutex);
-	if (READ_ONCE(sdata->panel_blanked))
+	if (READ_ONCE(sdata->panel_blanked)) {
+		if (s6sy761_need_lpwg(sdata) && !READ_ONCE(sdata->lpwg_active))
+			return s6sy761_sync_idle_locked(sdata);
 		return 0;
+	}
 
 	WRITE_ONCE(sdata->panel_blanked, true);
 	if (sdata->suspended) {
@@ -1547,6 +1565,7 @@ static int s6sy761_panel_notify(struct notifier_block *nb, unsigned long action,
 	struct s6sy761_data *sdata = container_of(nb, struct s6sy761_data,
 						 panel_notifier);
 	enum msm_dpu_panel_power_state prev, state = action;
+	int ret;
 
 	guard(mutex)(&sdata->input->mutex);
 	prev = sdata->panel_state;
@@ -1556,10 +1575,13 @@ static int s6sy761_panel_notify(struct notifier_block *nb, unsigned long action,
 		bool from_doze = prev == MSM_DPU_PANEL_DOZE_LP1 ||
 				 prev == MSM_DPU_PANEL_DOZE_LP2;
 
-		s6sy761_panel_resume_locked(sdata, from_doze);
+		ret = s6sy761_panel_resume_locked(sdata, from_doze);
 	} else {
-		s6sy761_panel_idle_locked(sdata);
+		ret = s6sy761_panel_idle_locked(sdata);
 	}
+	if (ret)
+		dev_warn_ratelimited(&sdata->client->dev,
+				     "failed to follow panel state %u: %d\n", state, ret);
 
 	return NOTIFY_OK;
 }
@@ -2656,15 +2678,8 @@ static int s6sy761_suspend(struct device *dev)
 		}
 		if (!ret && sdata->hold_enabled && !READ_ONCE(sdata->hold_armed))
 			ret = s6sy761_program_hold(sdata, true);
-		if (!ret && !READ_ONCE(sdata->lpwg_active)) {
-			ret = s6sy761_gesture_mode(sdata, true);
-			if (!ret)
-				WRITE_ONCE(sdata->lpwg_active, true);
-		}
-		if (!ret && sdata->gesture_switch)
-			s6sy761_write_u8(sdata, S6SY761_CMD_DISABLE_GESTURE, 1);
 		if (!ret)
-			ret = s6sy761_write_cmd(sdata, S6SY761_SENSE_ON);
+			ret = s6sy761_start_lpwg(sdata);
 		if (!ret && !sdata->irq_wake_enabled) {
 			ret = enable_irq_wake(client->irq);
 			if (!ret)
