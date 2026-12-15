@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* CamX access to the OnePlus 7 Pro main optical stabilizer. */
 
+#include <linux/bits.h>
 #include <linux/compat.h>
 #include <linux/i2c.h>
 #include <linux/of.h>
@@ -18,8 +19,8 @@
 #define CAMX_OIS_ENTITY		(MEDIA_ENT_F_OLD_BASE + 13)
 #define CAMX_MAIN_OIS_SLOT	2
 #define CAMX_TELEPHOTO_OIS_SLOT	3
-#define CAMX_OIS_INIT		0x06000000
-#define CAMX_OIS_CONTROL	0x06000001
+#define CAMX_OIS_INIT		0
+#define CAMX_OIS_CONTROL	1
 #define CAMX_CMD_BUF_GENERIC	9
 #define CAMX_OIS_BUS_INFO	4
 #define CAMX_OIS_FAST_PLUS	3
@@ -174,6 +175,7 @@ static int camx_ois_config(struct camss_camx_ois *ois, struct camx_ois_file *ctx
 	if (ret)
 		return ret;
 
+	pkt.op_code &= GENMASK(23, 0);
 	init = pkt.op_code == CAMX_OIS_INIT;
 	if ((!init && pkt.op_code != CAMX_OIS_CONTROL) ||
 	    init != (ois->state == CAMX_OIS_ACQUIRED) ||

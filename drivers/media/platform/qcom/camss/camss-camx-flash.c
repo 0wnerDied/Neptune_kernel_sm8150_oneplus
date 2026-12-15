@@ -23,10 +23,10 @@
 #include "camss-camx-priv.h"
 
 #define CAMX_FLASH_ENTITY	(MEDIA_ENT_F_OLD_BASE + 11)
-#define CAMX_FLASH_INIT_PACKET	0x07000000
-#define CAMX_FLASH_RT_PACKET	0x07000001
-#define CAMX_FLASH_NRT_PACKET	0x07000002
-#define CAMX_FLASH_NOP_PACKET	0x0700007f
+#define CAMX_FLASH_INIT_PACKET	0
+#define CAMX_FLASH_RT_PACKET	1
+#define CAMX_FLASH_NRT_PACKET	2
+#define CAMX_FLASH_NOP_PACKET	127
 #define CAMX_FLASH_INIT_INFO	10
 #define CAMX_FLASH_FIRE		11
 #define CAMX_FLASH_QUERY_CURR	13
@@ -427,6 +427,7 @@ static int camx_flash_read_packet(struct cam_crm_memory *mem, const struct cam_c
 	if (pkt->size < sizeof(*pkt) || pkt->num_io_configs || pkt->num_patches)
 		return -EINVAL;
 
+	pkt->op_code &= GENMASK(23, 0);
 	nop = pkt->op_code == CAMX_FLASH_NOP_PACKET;
 	switch (pkt->op_code) {
 	case CAMX_FLASH_RT_PACKET:
