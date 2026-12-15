@@ -9398,16 +9398,25 @@ static int ufshcd_add_lus(struct ufs_hba *hba)
 
 	/* Initialize devfreq after UFS device is detected */
 	if (ufshcd_is_clkscaling_supported(hba)) {
+		bool defer = oneplus_sm8150_machine() &&
+			of_device_is_compatible(hba->dev->of_node, "qcom,sm8150-ufshc");
+
 		memcpy(&hba->clk_scaling.saved_pwr_info,
 			&hba->pwr_info,
 			sizeof(struct ufs_pa_layer_attr));
-		hba->clk_scaling.is_allowed = true;
+		hba->clk_scaling.is_allowed = !defer;
 
 		ret = ufshcd_devfreq_init(hba);
 		if (ret)
 			goto out;
 
-		hba->clk_scaling.is_enabled = true;
+		/* OxygenOS 11 enables scaling at boot completion via clkscale_enable. */
+		if (defer) {
+			ufshcd_suspend_clkscaling(hba);
+			ufshcd_clk_scaling_allow(hba, true);
+		} else {
+			hba->clk_scaling.is_enabled = true;
+		}
 		ufshcd_init_clk_scaling_sysfs(hba);
 	}
 
