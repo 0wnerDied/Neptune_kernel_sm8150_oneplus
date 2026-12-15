@@ -16,6 +16,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pstore_ram.h>
 #include <linux/reset.h>
 
 #include "camss-fd.h"
@@ -282,15 +283,19 @@ static int camss_fd_runtime_resume(struct device *dev)
 	struct camss_fd *fd = dev_get_drvdata(dev);
 	int ret;
 
+	ramoops_boot_progress("CAM fd resume\n");
 	ret = icc_set_bw(fd->axi, Bps_to_icc(FD_DEFAULT_BW), Bps_to_icc(FD_DEFAULT_BW));
+	ramoops_boot_progress("CAM fd bandwidth %d\n", ret);
 	if (ret)
 		return ret;
 
 	ret = clk_bulk_prepare_enable(fd->num_clocks, fd->clocks);
+	ramoops_boot_progress("CAM fd clocks %d\n", ret);
 	if (ret)
 		goto drop_bw;
 
 	ret = reset_control_reset(fd->reset);
+	ramoops_boot_progress("CAM fd block reset %d\n", ret);
 	if (ret)
 		goto disable_clocks;
 
@@ -300,6 +305,7 @@ static int camss_fd_runtime_resume(struct device *dev)
 	enable_irq(fd->irq);
 
 	ret = camss_fd_halt_reset(fd);
+	ramoops_boot_progress("CAM fd halt %d\n", ret);
 	if (ret) {
 		disable_irq(fd->irq);
 		goto disable_clocks;

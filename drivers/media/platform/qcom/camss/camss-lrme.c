@@ -13,6 +13,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pstore_ram.h>
 #include <linux/reset.h>
 
 #include "camss-lrme.h"
@@ -179,15 +180,19 @@ static int camss_lrme_runtime_resume(struct device *dev)
 	struct camss_lrme *lrme = dev_get_drvdata(dev);
 	int ret;
 
+	ramoops_boot_progress("CAM lrme resume\n");
 	ret = icc_set_bw(lrme->axi, LRME_AXI_BW_KBPS, LRME_AXI_BW_KBPS);
+	ramoops_boot_progress("CAM lrme bandwidth %d\n", ret);
 	if (ret)
 		return ret;
 
 	ret = clk_bulk_prepare_enable(lrme->num_clocks, lrme->clocks);
+	ramoops_boot_progress("CAM lrme clocks %d\n", ret);
 	if (ret)
 		goto drop_bw;
 
 	ret = reset_control_reset(lrme->reset);
+	ramoops_boot_progress("CAM lrme block reset %d\n", ret);
 	if (ret)
 		goto disable_clocks;
 
@@ -196,6 +201,7 @@ static int camss_lrme_runtime_resume(struct device *dev)
 	enable_irq(lrme->irq);
 
 	ret = camss_lrme_reset(lrme);
+	ramoops_boot_progress("CAM lrme reset %d\n", ret);
 	if (!ret)
 		return 0;
 

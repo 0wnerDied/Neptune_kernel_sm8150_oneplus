@@ -15,6 +15,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pstore_ram.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
 
@@ -332,11 +333,14 @@ static int camss_jpeg_runtime_resume(struct device *dev)
 	struct camss_jpeg *jpeg = dev_get_drvdata(dev);
 	int ret;
 
+	ramoops_boot_progress("CAM jpeg resume\n");
 	ret = icc_set_bw(jpeg->axi, JPEG_AXI_BW, JPEG_AXI_BW);
+	ramoops_boot_progress("CAM jpeg bandwidth %d\n", ret);
 	if (ret)
 		return ret;
 
 	ret = clk_bulk_prepare_enable(ARRAY_SIZE(jpeg->clocks), jpeg->clocks);
+	ramoops_boot_progress("CAM jpeg clocks %d\n", ret);
 	if (ret)
 		icc_set_bw(jpeg->axi, 0, 0);
 
