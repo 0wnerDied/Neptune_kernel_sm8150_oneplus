@@ -313,7 +313,7 @@ struct s3706_settings {
 	u32 gestures;
 	bool enabled;
 	bool pocket;
-	bool hold;
+	u8 hold;
 	bool charging;
 	enum s3706_proximity_mode proximity;
 	u8 game_noise;
@@ -427,6 +427,7 @@ static int s3706_set_gesture_mode(struct rmi_s3706 *ts, bool enable)
 	ret = rmi_write(rmi_dev, ts->f12_control + S3706_F12_CTRL27, 0xef);
 	if (ret)
 		return ret;
+
 	ts->gesture_mode = enable;
 	return 0;
 }
@@ -694,10 +695,12 @@ static int s3706_sync(struct rmi_s3706 *ts, bool suspend)
 		ret = s3706_proximity_mode(ts, proximity);
 		if (ret)
 			return ret;
-		if (ts->hold_armed != hold || ts->restore) {
+		if (ts->hold_armed != hold || ts->restore || (hold && !idle && ts->gesture_mode)) {
 			ret = s3706_update_hold(ts, hold);
 			if (ret)
 				return ret;
+			if (hold && !idle && !ts->down && ts->f54_command)
+				ts->update_pending = true;
 		}
 		if (ts->gesture_mode != gestures || ts->restore) {
 			ret = s3706_set_gesture_mode(ts, gestures);
@@ -1022,9 +1025,9 @@ static ssize_t s3706_control_write(struct file *file, const char __user *buf,
 		cfg->pocket = v >= 2;
 		break;
 	case S3706_CONTROL_HOLD:
-		if (v > 1)
-			return -EOPNOTSUPP;
-		cfg->hold = !!v;
+		if (v > 2)
+			return -EINVAL;
+		cfg->hold = v;
 		break;
 	case S3706_CONTROL_DIRECTION:
 		if (v >= ARRAY_SIZE(s3706_corner_masks))
