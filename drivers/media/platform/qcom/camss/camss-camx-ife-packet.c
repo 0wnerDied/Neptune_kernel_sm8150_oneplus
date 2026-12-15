@@ -225,6 +225,15 @@ static int camx_ife_parse_stats(const struct camx_io_config *io,
 	return 0;
 }
 
+/* The acquired port controls chroma order. Both tags use the same plane layout. */
+static bool camx_ife_same_layout(u32 format, u32 port)
+{
+	if (port == CAM_FORMAT_NV12 || port == CAM_FORMAT_NV21)
+		return format == CAM_FORMAT_NV12 || format == CAM_FORMAT_NV21;
+
+	return format == port;
+}
+
 static int camx_ife_parse_fd(const struct camx_io_config *io,
 			    const struct cam_isp_out_port_info *port,
 			    struct camx_ife_output *out)
@@ -232,7 +241,8 @@ static int camx_ife_parse_fd(const struct camx_io_config *io,
 	unsigned int num_planes = port->format == CAM_FORMAT_Y_ONLY ? 1 : 2;
 	unsigned int i;
 
-	if (io->format != port->format && (num_planes != 1 || io->format != CAM_FORMAT_PLAIN8))
+	if (!camx_ife_same_layout(io->format, port->format) &&
+	    (num_planes != 1 || io->format != CAM_FORMAT_PLAIN8))
 		return -EINVAL;
 	if (num_planes == 1 && io->handles[1])
 		return -EINVAL;
@@ -346,7 +356,8 @@ static int camx_ife_parse_io(const struct camx_io_config *io, const struct camss
 			return camx_ife_parse_fd(io, &ife->aux[slot - 1], out);
 		return camx_ife_parse_downscale(io, &ife->aux[slot - 1], out);
 	}
-	if (io->format != ife->out.format || (pix->num_planes == 1 && io->handles[1]))
+	if (!camx_ife_same_layout(io->format, ife->out.format) ||
+	    (pix->num_planes == 1 && io->handles[1]))
 		return -EINVAL;
 	for (i = 0; i < pix->num_planes; i++) {
 		const struct camx_io_plane *plane = &io->planes[i];
