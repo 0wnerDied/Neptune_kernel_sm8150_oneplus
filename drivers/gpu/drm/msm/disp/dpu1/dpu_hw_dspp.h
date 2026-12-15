@@ -56,6 +56,22 @@ struct dpu_hw_gc_lut {
 	__u32 c2[PGC_TBL_LEN];
 };
 
+#define DPU_SDE_IGC_DITHER_ENABLE	BIT_ULL(0)
+
+struct dpu_sde_igc {
+	u64 flags;
+	u32 c0[256];
+	u32 c1[256];
+	u32 c2[256];
+	u32 strength;
+	u32 c0_last;
+	u32 c1_last;
+	u32 c2_last;
+};
+
+void dpu_sm8150_setup_igc(struct dpu_hw_dspp *dspp, void __iomem *mdp,
+			  const struct dpu_sde_igc *lut);
+
 /**
  * struct dpu_hw_dspp_ops - interface to the dspp hardware driver functions
  * Caller must call the init function to get the dspp context for each dspp

@@ -130,6 +130,55 @@ static void dpu_setup_dspp_gc(struct dpu_hw_dspp *ctx,
 	DPU_REG_WRITE(&ctx->hw, base, reg);
 }
 
+/* SM8150 DSPP IGC 3.1 */
+#define IGC_OPMODE		0x000
+#define IGC_ENABLE		BIT(0)
+#define IGC_DITHER		0x7e0
+#define IGC_DITHER_STRENGTH	GENMASK(3, 0)
+#define IGC_DSPP_MASK		GENMASK(31, 28)
+#define IGC_INDEX_UPDATE	BIT(25)
+#define IGC_DATA		GENMASK(11, 0)
+
+static_assert(sizeof(struct dpu_sde_igc) == 3096);
+
+void dpu_sm8150_setup_igc(struct dpu_hw_dspp *dspp, void __iomem *mdp,
+			  const struct dpu_sde_igc *lut)
+{
+	static const u32 ports[] = {
+		DSPP_IGC_COLOR0_RAM_LUTN,
+		DSPP_IGC_COLOR1_RAM_LUTN,
+		DSPP_IGC_COLOR2_RAM_LUTN,
+	};
+	struct dpu_hw_blk_reg_map top = { .blk_addr = mdp, .log_mask = dspp->hw.log_mask };
+	unsigned int i, j;
+	u32 select;
+
+	if (!lut) {
+		DPU_REG_WRITE(&dspp->hw, IGC_OPMODE, 0);
+		return;
+	}
+	if (WARN_ON(!mdp || dspp->idx < DSPP_0 || dspp->idx > DSPP_3))
+		return;
+
+	/* The shared MDP ports select the target DSPP with an active-low mask. */
+	select = IGC_DSPP_MASK & ~BIT(28 + dspp->idx - DSPP_0);
+	for (i = 0; i < ARRAY_SIZE(ports); i++) {
+		const u32 *channel = i == 0 ? lut->c0 : i == 1 ? lut->c1 : lut->c2;
+
+		for (j = 0; j < ARRAY_SIZE(lut->c0); j++) {
+			u32 value = select | (channel[j] & IGC_DATA);
+
+			if (!j)
+				value |= IGC_INDEX_UPDATE;
+			DPU_REG_WRITE(&top, ports[i], value);
+		}
+	}
+
+	if (lut->flags & DPU_SDE_IGC_DITHER_ENABLE)
+		DPU_REG_WRITE(&dspp->hw, IGC_DITHER, lut->strength & IGC_DITHER_STRENGTH);
+	DPU_REG_WRITE(&dspp->hw, IGC_OPMODE, IGC_ENABLE);
+}
+
 /**
  * dpu_hw_dspp_init() - Initializes the DSPP hw driver object.
  * should be called once before accessing every DSPP.
