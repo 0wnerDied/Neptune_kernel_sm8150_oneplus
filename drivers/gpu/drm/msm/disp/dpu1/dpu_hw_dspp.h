@@ -72,6 +72,25 @@ struct dpu_sde_igc {
 void dpu_sm8150_setup_igc(struct dpu_hw_dspp *dspp, void __iomem *mdp,
 			  const struct dpu_sde_igc *lut);
 
+#define DPU_SDE_GAMUT_MAP_ENABLE	BIT_ULL(0)
+#define DPU_SDE_GAMUT_MODE_17		1
+#define DPU_SDE_GAMUT_MODE_5		2
+#define DPU_SDE_GAMUT_MODE_13		3
+
+struct dpu_sde_gamut {
+	u64 flags;
+	u32 mode;
+	u32 scale_off[3][16];
+	struct {
+		u32 c2_c1;
+		u32 c0;
+	} col[4][1229];
+	u32 padding;
+};
+
+int dpu_sde_gamut_validate(const struct dpu_sde_gamut *lut);
+void dpu_sm8150_setup_gamut(struct dpu_hw_dspp *dspp, const struct dpu_sde_gamut *lut);
+
 /**
  * struct dpu_hw_dspp_ops - interface to the dspp hardware driver functions
  * Caller must call the init function to get the dspp context for each dspp

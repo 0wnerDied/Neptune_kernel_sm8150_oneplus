@@ -2,6 +2,8 @@
 /* Copyright (c) 2015-2018, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/bitfield.h>
+
 #include <drm/drm_managed.h>
 
 #include "dpu_hwio.h"
@@ -177,6 +179,98 @@ void dpu_sm8150_setup_igc(struct dpu_hw_dspp *dspp, void __iomem *mdp,
 	if (lut->flags & DPU_SDE_IGC_DITHER_ENABLE)
 		DPU_REG_WRITE(&dspp->hw, IGC_DITHER, lut->strength & IGC_DITHER_STRENGTH);
 	DPU_REG_WRITE(&dspp->hw, IGC_OPMODE, IGC_ENABLE);
+}
+
+/* SM8150 DSPP gamut 4.1 */
+#define SM8150_GAMUT_OPMODE	0x1000
+#define SM8150_GAMUT_ENABLE	BIT(0)
+#define SM8150_GAMUT_MAP	BIT(1)
+#define SM8150_GAMUT_MODE	GENMASK(3, 2)
+#define SM8150_GAMUT_SELECT	0x1004
+#define SM8150_GAMUT_TABLE(n)	BIT(12 + (n))
+#define SM8150_GAMUT_UPPER	0x1008
+#define SM8150_GAMUT_LOWER	0x100c
+#define SM8150_GAMUT_SCALE_A	0x1010
+#define SM8150_GAMUT_SCALE_B	0x10e0
+
+enum sm8150_gamut_bank {
+	SM8150_GAMUT_17,
+	SM8150_GAMUT_5,
+	SM8150_GAMUT_13A,
+	SM8150_GAMUT_13B,
+};
+
+static_assert(sizeof(struct dpu_sde_gamut) == 39536);
+
+int dpu_sde_gamut_validate(const struct dpu_sde_gamut *lut)
+{
+	if (!lut)
+		return 0;
+	if (lut->flags & ~DPU_SDE_GAMUT_MAP_ENABLE)
+		return -EOPNOTSUPP;
+	if (lut->mode < DPU_SDE_GAMUT_MODE_17 || lut->mode > DPU_SDE_GAMUT_MODE_13)
+		return -EINVAL;
+
+	return 0;
+}
+
+void dpu_sm8150_setup_gamut(struct dpu_hw_dspp *dspp, const struct dpu_sde_gamut *lut)
+{
+	struct dpu_hw_blk_reg_map *hw = &dspp->hw;
+	enum sm8150_gamut_bank bank;
+	unsigned int i, j, count;
+	u32 start = 0, mode, scale;
+
+	if (!lut) {
+		DPU_REG_WRITE(hw, SM8150_GAMUT_OPMODE, 0);
+		return;
+	}
+
+	switch (lut->mode) {
+	case DPU_SDE_GAMUT_MODE_17:
+		bank = SM8150_GAMUT_17;
+		count = ARRAY_SIZE(lut->col[0]);
+		break;
+	case DPU_SDE_GAMUT_MODE_5:
+		bank = SM8150_GAMUT_5;
+		start = 1248;
+		count = 32;
+		break;
+	case DPU_SDE_GAMUT_MODE_13:
+		/* Write the inactive bank before switching the output LUT. */
+		mode = DPU_REG_READ(hw, SM8150_GAMUT_OPMODE);
+		bank = FIELD_GET(SM8150_GAMUT_MODE, mode) == SM8150_GAMUT_13A ?
+		       SM8150_GAMUT_13B : SM8150_GAMUT_13A;
+		if (bank == SM8150_GAMUT_13B)
+			start = 640;
+		count = 550;
+		break;
+	default:
+		return;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(lut->col); i++) {
+		DPU_REG_WRITE(hw, SM8150_GAMUT_SELECT, SM8150_GAMUT_TABLE(i) | start);
+		for (j = 0; j < count; j++) {
+			DPU_REG_WRITE(hw, SM8150_GAMUT_LOWER, lut->col[i][j].c2_c1);
+			DPU_REG_WRITE(hw, SM8150_GAMUT_UPPER, lut->col[i][j].c0);
+		}
+	}
+
+	mode = FIELD_PREP(SM8150_GAMUT_MODE, bank) | SM8150_GAMUT_ENABLE;
+	if (lut->flags & DPU_SDE_GAMUT_MAP_ENABLE) {
+		mode |= SM8150_GAMUT_MAP;
+		scale = bank == SM8150_GAMUT_5 || bank == SM8150_GAMUT_13B ?
+			SM8150_GAMUT_SCALE_B : SM8150_GAMUT_SCALE_A;
+		/* Both scale banks have 16 words per channel on v4.1. */
+		for (i = 0; i < ARRAY_SIZE(lut->scale_off); i++) {
+			for (j = 0; j < ARRAY_SIZE(lut->scale_off[i]); j++) {
+				DPU_REG_WRITE(hw, scale, lut->scale_off[i][j]);
+				scale += sizeof(u32);
+			}
+		}
+	}
+	DPU_REG_WRITE(hw, SM8150_GAMUT_OPMODE, mode);
 }
 
 /**
