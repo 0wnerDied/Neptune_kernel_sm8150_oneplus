@@ -614,6 +614,15 @@ static struct clk_rcg2 disp_cc_mdss_pclk1_clk_src = {
 	},
 };
 
+static const struct freq_tbl ftbl_disp_cc_sm8150_mdss_rot_clk_src[] = {
+	F(19200000, P_BI_TCXO, 1, 0, 0),
+	F(171428571, P_DISP_CC_PLL1_OUT_MAIN, 3.5, 0, 0),
+	F(300000000, P_DISP_CC_PLL1_OUT_MAIN, 2, 0, 0),
+	F(345000000, P_DISP_CC_PLL0_OUT_MAIN, 4, 0, 0),
+	F(460000000, P_DISP_CC_PLL0_OUT_MAIN, 3, 0, 0),
+	{ }
+};
+
 static const struct freq_tbl ftbl_disp_cc_mdss_rot_clk_src[] = {
 	F(19200000, P_BI_TCXO, 1, 0, 0),
 	F(200000000, P_DISP_CC_PLL1_OUT_MAIN, 3, 0, 0),
@@ -1315,6 +1324,9 @@ static int disp_cc_sm8250_probe(struct platform_device *pdev)
 			ftbl_disp_cc_sm8150_mdss_mdp_clk_src;
 
 		if (oneplus_sm8150_machine()) {
+			disp_cc_mdss_rot_clk_src.freq_tbl =
+				ftbl_disp_cc_sm8150_mdss_rot_clk_src;
+
 			ret = regmap_test_bits(regmap, disp_cc_mdss_mdp_clk.clkr.enable_reg,
 					       disp_cc_mdss_mdp_clk.clkr.enable_mask);
 			if (ret < 0)
