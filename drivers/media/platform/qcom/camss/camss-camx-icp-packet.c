@@ -220,8 +220,10 @@ static int camx_icp_stream_settings(struct camx_icp_device *dev,
 	for (i = 0; i < map->count; i++) {
 		const struct camx_icp_map_entry *entry = &map->entries[i];
 
-		if (entry->handle <= 0 || entry->flags || !entry->size ||
-		    entry->size > CAMX_ICP_MAX_BUFFER_SIZE || !PAGE_ALIGNED(entry->offset)) {
+		/* The legacy map flags are unused by the firmware interface. */
+		if (entry->handle <= 0 || (map->version && entry->flags) ||
+		    !entry->size || entry->size > CAMX_ICP_MAX_BUFFER_SIZE ||
+		    !PAGE_ALIGNED(entry->offset)) {
 			pr_warn_ratelimited("camss: invalid ICP entry %u of %u offset %u size %u flags %#x\n",
 					    i, map->count, entry->offset,
 					    entry->size, entry->flags);
