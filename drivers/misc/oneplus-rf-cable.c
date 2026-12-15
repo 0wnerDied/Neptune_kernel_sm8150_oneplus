@@ -14,6 +14,7 @@
 #include <linux/pm.h>
 #include <linux/proc_fs.h>
 #include <linux/property.h>
+#include <linux/pstore_ram.h>
 #include <linux/remoteproc.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -78,6 +79,9 @@ static int oneplus_rf_set_connected(struct oneplus_rf_cable *cable,
 	if (ret)
 		return ret;
 
+	ramoops_boot_progress("RF cable change %u -> %u\n", cable->connected, connected);
+	dev_info_ratelimited(cable->dev, "RF cable change %u -> %u\n",
+			     cable->connected, connected);
 	cable->connected = connected;
 	queue_work(system_freezable_wq, &cable->restart_work);
 	return 0;
@@ -322,6 +326,7 @@ static int oneplus_rf_probe(struct platform_device *pdev)
 					     "failed to initialize RF state\n");
 		}
 		cable->connected = connected;
+		ramoops_boot_progress("RF cable initial=%u\n", cable->connected);
 	}
 
 	ret = oneplus_rf_create_proc(cable, "rf_cable_config",
