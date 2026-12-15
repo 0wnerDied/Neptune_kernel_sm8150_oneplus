@@ -862,6 +862,7 @@ static struct drm_property_blob *dpu_kms_legacy_crtc_caps(struct dpu_kms *kms,
 {
 	const struct dpu_caps *caps = kms->catalog->caps;
 	const struct dpu_perf_cfg *perf = kms->catalog->perf;
+	bool v2 = IS_ENABLED(CONFIG_ARCH_QCOM) && guacamole_sm8150_revision() == 2;
 	char *info __free(kfree) = NULL;
 
 	info = kasprintf(GFP_KERNEL,
@@ -902,8 +903,8 @@ static struct drm_property_blob *dpu_kms_legacy_crtc_caps(struct dpu_kms *kms,
 			caps->max_mixer_blendstages - DPU_STAGE_0,
 			caps->has_src_split,
 			1000ULL * perf->max_bw_low, 1000ULL * perf->max_bw_high,
-			1000ULL * perf->min_core_ib,
-			1000ULL * perf->min_llcc_ib,
+			v2 ? 0 : 1000ULL * perf->min_core_ib,
+			v2 ? 0 : 1000ULL * perf->min_llcc_ib,
 			1000ULL * perf->min_dram_ib,
 			kms->perf.max_core_clk_rate, perf->min_prefill_lines);
 	if (!info)
