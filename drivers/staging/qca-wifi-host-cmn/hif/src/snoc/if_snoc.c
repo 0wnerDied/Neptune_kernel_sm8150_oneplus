@@ -271,11 +271,14 @@ QDF_STATUS hif_snoc_enable_bus(struct hif_softc *ol_sc,
 		return QDF_STATUS_E_NOMEM;
 	}
 
-	ret = hif_set_dma_coherent_mask(ol_sc->qdf_dev);
-	if (ret) {
-		HIF_ERROR("%s: failed to set dma mask error = %d",
-				__func__, ret);
-		return ret;
+	/* ICNSS limits DMA to the WLAN IOVA window shared with IPA. */
+	if (!IS_ENABLED(CONFIG_PLD_SNOC_ICNSS)) {
+		ret = hif_set_dma_coherent_mask(ol_sc->qdf_dev);
+		if (ret) {
+			HIF_ERROR("%s: failed to set dma mask error = %d",
+				  __func__, ret);
+			return ret;
+		}
 	}
 
 	ret = qdf_device_init_wakeup(ol_sc->qdf_dev, true);
