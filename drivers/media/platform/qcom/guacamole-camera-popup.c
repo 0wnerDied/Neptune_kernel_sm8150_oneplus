@@ -31,6 +31,9 @@
 /* Match the vendor LPG dividers of 2048 and 256 at 19.2 MHz. */
 #define GUACAMOLE_POPUP_SLOW_NS		106667
 #define GUACAMOLE_POPUP_FAST_NS		13334
+/* Nominal OnePlus timer periods before LPG quantization. */
+#define GUACAMOLE_POPUP_RAMP_TICK_NS	104166
+#define GUACAMOLE_POPUP_STEP_TICK_NS	12000
 #define GUACAMOLE_POPUP_BOOST_US		10000
 #define GUACAMOLE_POPUP_WAKE_US		1000
 #define GUACAMOLE_POPUP_STEP_MIN_NS	1900
@@ -62,6 +65,11 @@ static const u16 guacamole_popup_defaults[POPUP_CALIBRATION_FIELDS] = {
 	[POPUP_TRAVEL] = GUACAMOLE_POPUP_TRAVEL_LIMIT,
 	[POPUP_SENSITIVITY] = GUACAMOLE_POPUP_SENSITIVITY_0P034MT,
 };
+
+static bool guacamole_popup_is_preset(const u16 *cal)
+{
+	return !memcmp(cal, guacamole_popup_defaults, sizeof(guacamole_popup_defaults));
+}
 
 enum guacamole_popup_position {
 	POPUP_POSITION_OPEN = 0,
@@ -339,11 +347,13 @@ static int guacamole_popup_prepare(struct guacamole_popup *motor, bool extend,
 }
 
 static int guacamole_popup_wait_endpoint(struct guacamole_popup *motor, const u16 *cal,
-					 enum guacamole_popup_position target, u64 end)
+					 enum guacamole_popup_position target, u64 end,
+					 bool timed)
 {
 	bool open = target == POPUP_POSITION_OPEN;
 	struct iio_channel *chan = open ? motor->hall_up : motor->hall_down;
 	u16 limit = cal[open ? POPUP_UP_LIMIT : POPUP_DOWN_LIMIT];
+	int previous = 0;
 	int val, ret;
 
 	for (;;) {
@@ -375,8 +385,15 @@ static int guacamole_popup_wait_endpoint(struct guacamole_popup *motor, const u1
 		ret = guacamole_popup_read_hall(chan, &val);
 		if (ret)
 			return ret;
-		if (val > limit)
+
+		/*
+		 * The board preset uses a travel timer. Its Hall limits
+		 * classify the stopped position well before full travel.
+		 * Stop early if the field stops rising in the end zone.
+		 */
+		if ((!timed && val > limit) || (previous > limit && val <= previous))
 			return 1;
+		previous = val;
 		usleep_range(2000, 3000);
 	}
 }
@@ -433,6 +450,7 @@ static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, b
 				bool *started, enum guacamole_popup_position *position)
 {
 	enum guacamole_popup_position target = extend ? POPUP_POSITION_OPEN : POPUP_POSITION_CLOSED;
+	bool timed = guacamole_popup_is_preset(cal);
 	unsigned int travel, ramp;
 	u64 slow, fast, duration, end;
 	int down, up, ret;
@@ -471,6 +489,10 @@ static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, b
 	if (!ret) {
 		slow = motor->slow_period;
 		fast = motor->fast_period;
+		if (timed) {
+			slow = min_t(u64, slow, GUACAMOLE_POPUP_RAMP_TICK_NS);
+			fast = min_t(u64, fast, GUACAMOLE_POPUP_STEP_TICK_NS);
+		}
 		duration = slow * ramp + fast * (travel - ramp);
 		duration += (GUACAMOLE_POPUP_BOOST_US + GUACAMOLE_POPUP_WAKE_US) * NSEC_PER_USEC;
 		ret = guacamole_popup_prepare(motor, extend, duration);
@@ -501,7 +523,7 @@ static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, b
 	WRITE_ONCE(motor->move_state, extend ? POPUP_EXTENDING : POPUP_RETRACTING);
 	guacamole_popup_report_key(motor, extend ? KEY_F15 : KEY_F18);
 
-	ret = guacamole_popup_wait_endpoint(motor, cal, target, end);
+	ret = guacamole_popup_wait_endpoint(motor, cal, target, end, false);
 	if (ret || travel == ramp)
 		return ret > 0 ? 0 : ret ?: -ETIMEDOUT;
 
@@ -517,7 +539,8 @@ static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, b
 	if (ret)
 		return ret;
 
-	ret = guacamole_popup_wait_endpoint(motor, cal, target, 0);
+	ret = guacamole_popup_wait_endpoint(motor, cal, target, 0,
+					    timed && *position != POPUP_POSITION_BETWEEN);
 	return ret > 0 ? 0 : ret;
 }
 
@@ -680,7 +703,10 @@ static int guacamole_popup_parse_calibration(const char *buf, size_t count, u16 
 			return -EINVAL;
 	}
 
-	/* The Ice CameraHelper fallback omits the stock default sensitivity. */
+	/* The vendor driver ignores incomplete CameraHelper records. */
+	if (!cursor && of_machine_is_compatible("oneplus,guacamole"))
+		return -ENODATA;
+
 	cal[POPUP_SENSITIVITY] = GUACAMOLE_POPUP_SENSITIVITY_0P034MT;
 	if (cursor && kstrtou16(cursor, 10, &cal[POPUP_SENSITIVITY]))
 		return -EINVAL;
@@ -691,7 +717,7 @@ static int guacamole_popup_parse_calibration(const char *buf, size_t count, u16 
 
 	/* Permit an exact readback of the uncalibrated board preset. */
 	if (of_machine_is_compatible("oneplus,guacamole") &&
-	    !memcmp(cal, guacamole_popup_defaults, sizeof(guacamole_popup_defaults)))
+	    guacamole_popup_is_preset(cal))
 		return 0;
 
 	if (cal[POPUP_CLOSED_HALL_DOWN] <= cal[POPUP_DOWN_LIMIT] ||
@@ -732,6 +758,8 @@ static ssize_t hall_calibration_store(struct device *dev,
 	int ret;
 
 	ret = guacamole_popup_parse_calibration(buf, count, cal);
+	if (ret == -ENODATA)
+		return count;
 	if (ret)
 		return ret;
 
@@ -999,6 +1027,8 @@ static ssize_t hall_calibration_class_store(const struct class *class,
 					      buf, count);
 
 	ret = guacamole_popup_parse_calibration(buf, count, cal);
+	if (ret == -ENODATA)
+		return count;
 	if (ret)
 		return ret;
 
