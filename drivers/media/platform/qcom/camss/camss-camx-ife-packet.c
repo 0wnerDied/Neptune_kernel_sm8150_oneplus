@@ -574,20 +574,78 @@ static int camx_ife_parse_generic(struct cam_crm_memory *mem, const struct camx_
 	return len ? -EINVAL : 0;
 }
 
+struct camx_ife_commands {
+	const struct camx_cmd_buf *common;
+	const struct camx_cmd_buf *generic;
+	const struct camx_cmd_buf *left;
+	const struct camx_cmd_buf *right;
+	const struct camx_cmd_buf *dual;
+};
+
+static int camx_ife_collect_commands(const struct camx_packet *pkt,
+				     const struct camx_cmd_buf *buffers, bool split,
+				     struct camx_ife_commands *cmds)
+{
+	unsigned int i;
+
+	if (pkt->kmd_cmd_buf_index >= pkt->num_cmd_buf)
+		return -EINVAL;
+	cmds->common = &buffers[pkt->kmd_cmd_buf_index];
+	if (cmds->common->metadata != CAMX_IFE_META_COMMON ||
+	    pkt->kmd_cmd_buf_offset != cmds->common->length)
+		return -EINVAL;
+
+	for (i = 0; i < pkt->num_cmd_buf; i++) {
+		const struct camx_cmd_buf *desc = &buffers[i];
+		const struct camx_cmd_buf **slot;
+
+		if (desc == cmds->common)
+			continue;
+		switch (desc->metadata) {
+		case CAMX_IFE_META_GENERIC_COMMON:
+			if (!desc->length)
+				continue;
+			slot = &cmds->generic;
+			break;
+		case CAMX_IFE_META_LEFT:
+			slot = &cmds->left;
+			break;
+		case CAMX_IFE_META_RIGHT:
+			slot = &cmds->right;
+			break;
+		case CAMX_IFE_META_DUAL:
+			if (desc->type != CAMX_IFE_CMD_GENERIC)
+				return -EINVAL;
+			slot = &cmds->dual;
+			break;
+		default:
+			if (!desc->length)
+				continue;
+			return -EOPNOTSUPP;
+		}
+		if (*slot)
+			return -EINVAL;
+		*slot = desc;
+	}
+
+	if (!!cmds->left != split || !!cmds->right != split || !!cmds->dual != split)
+		return -EINVAL;
+	return 0;
+}
+
 int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 				const struct cam_config_dev_cmd *cmd,
 				struct camss_camx_ife *ife,
 				struct camx_ife_config *config)
 {
 	const struct vfe_175_ubwc_config *ubwc = &ife->ubwc;
-	const struct camx_cmd_buf *right = NULL, *left = NULL, *dual = NULL;
+	struct camx_ife_commands cmds = {};
 	struct camx_packet_patch *patches __free(kvfree) = NULL;
 	struct camx_packet pkt;
 	struct camx_cmd_buf buffers[5];
 	struct camx_io_config io;
 	size_t cmds_size, io_size, sections_end;
-	unsigned int i, next = 1;
-	unsigned int required = ife->peer ? 4 : 1;
+	unsigned int i;
 	int ret;
 
 	if (cmd->packet_handle > U32_MAX || cmd->offset > SIZE_MAX ||
@@ -599,7 +657,7 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 	if (ret)
 		return ret;
 	if (pkt.flags || pkt.num_patches > CAMX_IFE_MAX_PATCHES ||
-	    pkt.num_cmd_buf < required || pkt.num_cmd_buf > required + 1 ||
+	    !pkt.num_cmd_buf || pkt.num_cmd_buf > ARRAY_SIZE(buffers) ||
 	    pkt.num_io_configs > hweight_long(ife->paths) + ife->num_aux)
 		return -EOPNOTSUPP;
 	config->num_outputs = pkt.num_io_configs;
@@ -641,21 +699,13 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 		if (ret)
 			return ret;
 	}
-	if (buffers[0].metadata != CAMX_IFE_META_COMMON || pkt.kmd_cmd_buf_index ||
-	    pkt.kmd_cmd_buf_offset != buffers[0].length)
-		return -EINVAL;
-	if (pkt.num_cmd_buf == required + 1) {
-		ret = camx_ife_parse_generic(mem, &buffers[next++], ife, config);
+	ret = camx_ife_collect_commands(&pkt, buffers, !!ife->peer, &cmds);
+	if (ret)
+		return ret;
+	if (cmds.generic) {
+		ret = camx_ife_parse_generic(mem, cmds.generic, ife, config);
 		if (ret)
 			return ret;
-	}
-	if (ife->peer) {
-		right = &buffers[next++];
-		left = &buffers[next++];
-		dual = &buffers[next];
-		if (right->metadata != CAMX_IFE_META_RIGHT || left->metadata != CAMX_IFE_META_LEFT ||
-		    dual->metadata != CAMX_IFE_META_DUAL || dual->type != CAMX_IFE_CMD_GENERIC)
-			return -EINVAL;
 	}
 	if (config->type == CAMX_IFE_INIT || config->ubwc.format)
 		ubwc = &config->ubwc;
@@ -672,13 +722,13 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 			return ret;
 	}
 
-	if (dual) {
-		ret = camss_camx_parse_ife_stripes(mem, dual, ife, config);
+	if (cmds.dual) {
+		ret = camss_camx_parse_ife_stripes(mem, cmds.dual, ife, config);
 		if (ret)
 			return ret;
 	}
-	ret = camss_camx_parse_ife_iq(mem, &buffers[0], left, right, ife, patches,
-				     pkt.num_patches, config);
+	ret = camss_camx_parse_ife_iq(mem, cmds.common, cmds.left, cmds.right, ife,
+				      patches, pkt.num_patches, config);
 	if (ret) {
 		kfree(config->stripes);
 		config->stripes = NULL;
