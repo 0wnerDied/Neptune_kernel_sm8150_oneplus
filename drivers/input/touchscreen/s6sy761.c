@@ -1203,6 +1203,11 @@ static int s6sy761_gesture_mode(struct s6sy761_data *sdata, bool enable)
 	for (int i = 0; i < 20; i++) {
 		ret = s6sy761_write_u16(sdata, S6SY761_WAKEUP_GESTURE_MODE,
 					enable ? 0xffff : 0);
+		/* The first address after a single tap can be NACKed. */
+		if (!enable && !i && ret == -ENXIO) {
+			msleep(20);
+			continue;
+		}
 		if (ret)
 			return ret;
 		ret = s6sy761_write_u8(sdata, S6SY761_APPLICATION_MODE, mode);
