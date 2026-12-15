@@ -2057,7 +2057,8 @@ static const struct drm_plane_helper_funcs dpu_plane_virtual_helper_funcs = {
 	.atomic_update = dpu_plane_atomic_update,
 };
 
-static int dpu_plane_attach_legacy_caps(struct drm_plane *plane, struct dpu_kms *kms)
+static int dpu_plane_attach_legacy_caps(struct drm_plane *plane, struct dpu_kms *kms,
+					bool inline_rotation)
 {
 	/* Keep the SDE modifier values out of the standard IN_FORMATS blob. */
 	static const u64 sde_modifiers[] = {
@@ -2084,6 +2085,15 @@ static int dpu_plane_attach_legacy_caps(struct drm_plane *plane, struct dpu_kms 
 		for (j = 0; j < ARRAY_SIZE(sde_modifiers); j++) {
 			u64 mod = sde_modifiers[j];
 
+			/*
+			 * Legacy SDM can send a landscape camera buffer to a
+			 * portrait plane without rotating it if its offline
+			 * rotator is absent. Leave linear NV12 to the client
+			 * on pipes without inline rotation.
+			 */
+			if (format == DRM_FORMAT_NV12 && mod == DRM_FORMAT_MOD_LINEAR &&
+			    !inline_rotation)
+				continue;
 			if (!dpu_plane_format_mod_supported(plane, format, mod))
 				continue;
 			if (mod == DRM_FORMAT_MOD_QCOM_COMPRESSED &&
@@ -2215,7 +2225,7 @@ static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 							   pdpu->legacy_csc_v1, 0);
 		}
 
-		ret = dpu_plane_attach_legacy_caps(plane, kms);
+		ret = dpu_plane_attach_legacy_caps(plane, kms, inline_rotation);
 		if (ret)
 			return ERR_PTR(ret);
 	}
