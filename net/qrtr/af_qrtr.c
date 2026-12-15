@@ -4,6 +4,7 @@
  * Copyright (c) 2013, The Linux Foundation. All rights reserved.
  */
 #include <linux/cred.h>
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/netlink.h>
 #include <linux/oneplus/guacamole.h>
@@ -125,6 +126,10 @@ static DEFINE_MUTEX(qrtr_node_lock);
 static unsigned int boot_trace_service;
 module_param(boot_trace_service, uint, 0444);
 MODULE_PARM_DESC(boot_trace_service, "Record early QMI headers for this service in ramoops");
+
+static ushort boot_pause_request;
+module_param(boot_pause_request, ushort, 0444);
+MODULE_PARM_DESC(boot_pause_request, "Pause once before a traced QMI request for one second");
 
 /* local port allocation management */
 static DEFINE_XARRAY_ALLOC(qrtr_ports);
@@ -400,6 +405,27 @@ static int qrtr_tx_wait(struct qrtr_node *node, const struct sockaddr_qrtr *to,
 static u64 qrtr_trace_addr(u32 nid, u32 port)
 {
 	return (u64)nid << 32 | port;
+}
+
+static void qrtr_pause_request(struct qrtr_node *node, const struct sk_buff *skb,
+			       const struct sockaddr_qrtr *addr)
+{
+	static atomic_t paused = ATOMIC_INIT(0);
+	struct qmi_header hdr;
+
+	if (!node || !addr->sq_port ||
+	    atomic64_read(&node->trace_addr) != qrtr_trace_addr(addr->sq_node, addr->sq_port))
+		return;
+	if (skb_copy_bits(skb, 0, &hdr, sizeof(hdr)) || hdr.type != QMI_REQUEST ||
+	    le16_to_cpu(hdr.msg_id) != boot_pause_request ||
+	    skb->len != sizeof(hdr) + le16_to_cpu(hdr.msg_len))
+		return;
+	if (atomic_xchg(&paused, 1))
+		return;
+
+	ramoops_boot_progress("QRTR pause id=%#x\n", boot_pause_request);
+	msleep(1000);
+	ramoops_boot_progress("QRTR resume id=%#x\n", boot_pause_request);
 }
 
 static bool qrtr_trace_qmi(struct qrtr_node *node, const struct sk_buff *skb,
@@ -1261,6 +1287,9 @@ static int qrtr_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 
 	((struct qrtr_cb *)skb->cb)->nonblock = msg->msg_flags & MSG_DONTWAIT;
 	type = le32_to_cpu(qrtr_type);
+	/* Keep the endpoint and its receive path available during the pause. */
+	if (unlikely(boot_pause_request && boot_trace_service) && type == QRTR_TYPE_DATA)
+		qrtr_pause_request(node, skb, addr);
 	rc = enqueue_fn(node, skb, type, &ipc->us, addr);
 	if (rc >= 0)
 		rc = len;
