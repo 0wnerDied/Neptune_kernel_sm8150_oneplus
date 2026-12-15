@@ -20,6 +20,7 @@
 #define CAMX_IFE_META_GENERIC_COMMON	12
 #define CAMX_IFE_MAX_RDI		4
 #define CAMX_IFE_BW_SLOTS		7
+#define CAMX_IFE_META_ROWS		16
 #define CAMX_IFE_MAX_HFR_PERIOD		31
 #define CAMX_IFE_RDI_HFR_PERIOD		3
 
@@ -135,9 +136,14 @@ static int camx_ife_parse_ubwc(const void *data, size_t size, const struct camss
 	for (i = 0; i < ARRAY_SIZE(blob.plane); i++) {
 		const struct camx_ife_ubwc_plane *plane = &blob.plane[i];
 		u32 height = i ? ife->out.height / 2 : ife->out.height;
-		u32 rows = ALIGN(DIV_ROUND_UP(height, tile_height), 16);
+		u32 rows = ALIGN(DIV_ROUND_UP(height, tile_height), CAMX_IFE_META_ROWS);
 
-		if (plane->resource != ife->out.res_type || plane->meta_stride != stride ||
+		/* TP10 also carries the bus stride of a full metadata tile row. */
+		if (plane->meta_stride != stride &&
+		    (format != VFE_175_UBWC_TP10 ||
+		     plane->meta_stride != stride * CAMX_IFE_META_ROWS))
+			return -EINVAL;
+		if (plane->resource != ife->out.res_type ||
 		    plane->meta_size != ALIGN(stride * rows, SZ_4K) ||
 		    plane->meta_offset || plane->packer != packer || plane->tile ||
 		    plane->h_init || plane->v_init || plane->mode != (mode | (i << 10)) ||
@@ -355,6 +361,7 @@ static int camx_ife_parse_io(const struct camx_io_config *io, const struct camss
 		if (ubwc->format) {
 			const struct vfe_175_ubwc_plane *layout = &ubwc->plane[i];
 			bool tp10 = ubwc->format == VFE_175_UBWC_TP10;
+			u32 row_stride = layout->metadata_stride / CAMX_IFE_META_ROWS;
 			u32 stride_align = ubwc->format == VFE_175_UBWC_NV12 ? 128 : 256;
 			u32 slice_align = ubwc->format == VFE_175_UBWC_NV12 ? 32 : 16;
 
@@ -364,7 +371,9 @@ static int camx_ife_parse_io(const struct camx_io_config *io, const struct camss
 			    plane->stride > U16_MAX ||
 			    !IS_ALIGNED(plane->stride, stride_align) ||
 			    !IS_ALIGNED(plane->slice_height, slice_align) ||
-			    plane->meta_stride != layout->metadata_stride ||
+			    (plane->meta_stride != layout->metadata_stride &&
+			     (!tp10 || !IS_ALIGNED(plane->meta_stride, 64) ||
+			      plane->meta_stride != row_stride)) ||
 			    plane->meta_size != layout->metadata_size || plane->meta_offset ||
 			    plane->packer_config != (tp10 ? 0xb : 0xe) ||
 			    plane->mode_config != layout->mode || plane->tile_config)
