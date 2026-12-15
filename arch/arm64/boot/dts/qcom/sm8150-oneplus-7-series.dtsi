@@ -587,6 +587,60 @@
 	};
 };
 
+&cpu_bwmon_opp_table {
+	opp-0 { opp-supported-hw = <3>; };
+	opp-1 { opp-supported-hw = <2>; };
+	opp-2 { opp-supported-hw = <2>; };
+	opp-3 { opp-supported-hw = <2>; };
+	opp-4 { opp-supported-hw = <2>; };
+	opp-5 { opp-supported-hw = <2>; };
+	opp-6 { opp-supported-hw = <2>; };
+
+	opp-7 {
+		opp-supported-hw = <1>;
+		opp-peak-kBps = <3200000>;
+	};
+
+	opp-8 {
+		opp-supported-hw = <1>;
+		opp-peak-kBps = <6448000>;
+	};
+
+	opp-9 {
+		opp-supported-hw = <1>;
+		opp-peak-kBps = <8528000>;
+	};
+
+	opp-10 {
+		opp-supported-hw = <1>;
+		opp-peak-kBps = <10656000>;
+	};
+
+	opp-11 {
+		opp-supported-hw = <1>;
+		opp-peak-kBps = <12432000>;
+	};
+};
+
+&llcc_bwmon_opp_table {
+	opp-0 { opp-supported-hw = <3>; };
+	opp-1 { opp-supported-hw = <3>; };
+	opp-2 { opp-supported-hw = <3>; };
+	opp-3 { opp-supported-hw = <3>; };
+	opp-4 { opp-supported-hw = <3>; };
+	opp-5 { opp-supported-hw = <3>; };
+	opp-6 { opp-supported-hw = <3>; };
+	opp-7 { opp-supported-hw = <2>; };
+	opp-8 { opp-supported-hw = <3>; };
+	opp-9 { opp-supported-hw = <3>; };
+	opp-10 { opp-supported-hw = <3>; };
+
+	opp-11 {
+		opp-supported-hw = <1>;
+		opp-peak-kBps = <5184000>;
+	};
+};
+
 &apps_rsc {
 	regulators-0 {
 		vreg_l18a_0p912: ldo18 {
