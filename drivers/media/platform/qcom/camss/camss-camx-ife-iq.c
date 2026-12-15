@@ -484,6 +484,7 @@ static int camx_ife_append_iq(struct cam_crm_memory *mem, const struct camx_cmd_
 	bool raw = ife->out.res_type == CAM_ISP_IFE_OUT_RES_RAW_DUMP;
 	unsigned int words = desc->length / sizeof(u32);
 	u32 *data __free(kvfree) = NULL;
+	bool unsupported = false;
 	unsigned int idx = 0;
 	int ret;
 
@@ -536,9 +537,10 @@ static int camx_ife_append_iq(struct cam_crm_memory *mem, const struct camx_cmd_
 				if (ret) {
 					pr_warn_ratelimited("camss: unsupported IFE register %#x\n",
 							    address);
-					return ret;
+					unsupported = true;
+					continue;
 				}
-				if (iq) {
+				if (iq && !unsupported) {
 					ret = camx_ife_iq_add_register(iq, ife,
 								       address, value);
 					if (ret)
@@ -562,11 +564,20 @@ static int camx_ife_append_iq(struct cam_crm_memory *mem, const struct camx_cmd_
 		select = data[idx + 1];
 		idx += 2;
 		count++;
+		if (inline_dmi && (!IS_ALIGNED(count, sizeof(u32)) ||
+				   count / sizeof(u32) > words - idx))
+			return -EINVAL;
 		if ((select & GENMASK(23, 0)) != CAMX_DMI_CONFIG ||
 		    !camx_ife_bypasses_dmi(select >> 24, count)) {
 			pr_warn_ratelimited("camss: unsupported IFE DMI bank %u length %u\n",
 					    select >> 24, count);
-			return -EOPNOTSUPP;
+			unsupported = true;
+		}
+		/* Diagnose the remaining commands without staging a partial list. */
+		if (unsupported) {
+			if (inline_dmi)
+				idx += count / sizeof(u32);
+			continue;
 		}
 		for (i = 0; i < num_patches; i++) {
 			if (patches[i].dst_handle != desc->handle || patches[i].dst_offset != offset)
@@ -583,8 +594,6 @@ static int camx_ife_append_iq(struct cam_crm_memory *mem, const struct camx_cmd_
 		} else if (!inline_dmi) {
 			return -EINVAL;
 		}
-		if (inline_dmi && count / sizeof(u32) > words - idx)
-			return -EINVAL;
 		if (iq) {
 			ret = camx_ife_iq_add_dmi(mem, iq, select >> 24, count,
 						 inline_dmi ? data + idx : NULL, patch,
@@ -596,7 +605,7 @@ static int camx_ife_append_iq(struct cam_crm_memory *mem, const struct camx_cmd_
 			idx += count / sizeof(u32);
 	}
 
-	return 0;
+	return unsupported ? -EOPNOTSUPP : 0;
 }
 
 static int camx_ife_check_iq(const struct camss_camx_ife *ife, const struct camx_ife_config *config,
