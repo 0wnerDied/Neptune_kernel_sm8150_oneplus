@@ -30,11 +30,11 @@ properties:
 
   reg:
     minItems: 1
-    maxItems: 4
+    maxItems: 5
 
   reg-names:
     minItems: 1
-    maxItems: 4
+    maxItems: 5
 
   clocks:
     minItems: 4
@@ -202,15 +202,32 @@ allOf:
     then:
       properties:
         reg:
+          minItems: 3
           items:
             - description: Core GMU registers
             - description: GMU PDC registers
             - description: GMU PDC sequence registers
+            - description: SM8150 revision 1 GMU PDC registers
+            - description: SM8150 revision 1 GMU PDC sequence registers
         reg-names:
+          minItems: 3
           items:
             - const: gmu
             - const: gmu_pdc
             - const: gmu_pdc_seq
+            - const: gmu_pdc_v1
+            - const: gmu_pdc_seq_v1
+      oneOf:
+        - properties:
+            reg:
+              maxItems: 3
+            reg-names:
+              maxItems: 3
+        - properties:
+            reg:
+              minItems: 5
+            reg-names:
+              minItems: 5
 
   - if:
       properties:
