@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/thermal/qcom,bcl-v5.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm PMIC5 battery current limit monitor
+
+maintainers:
+  - 0wnerDied <l7z@0b1t.tech>
+
+description:
+  The PMIC BCL monitor reports battery current and supply voltage to the
+  thermal framework. Indices 0 and 1 measure battery current in mA for
+  the two current trips. Indices 2 through 4 report battery or VPH voltage
+  in mV for the three voltage trips. Indices 5 through 7 report the
+  corresponding PMIC status bit when a mitigation level is active.
+
+properties:
+  compatible:
+    const: qcom,bcl-v5
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    items:
+      - description: Mitigation level 0
+      - description: Mitigation level 1
+      - description: Mitigation level 2
+
+  interrupt-names:
+    items:
+      - const: bcl-lvl0
+      - const: bcl-lvl1
+      - const: bcl-lvl2
+
+  "#thermal-sensor-cells":
+    const: 1
+
+  wakeup-source: true
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - interrupt-names
+  - "#thermal-sensor-cells"
+
+additionalProperties: false
