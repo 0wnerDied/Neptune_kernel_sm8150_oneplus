@@ -342,14 +342,35 @@ static int camx_eeprom_validate(struct camss_camx_eeprom *eeprom,
 				   layout->power_length, power);
 	if (ret)
 		return ret;
-	if (!camx_eeprom_power_matches(layout, power))
+	if (!camx_eeprom_power_matches(layout, power)) {
+		dev_warn_ratelimited(eeprom->sd->dev, "unrecognized power sequence for slot %u\n",
+				     *sensor);
 		return -EINVAL;
+	}
 
 	map_bytes = offsetof(struct camx_eeprom_map, reads) +
 		    layout->num_ranges * sizeof(map.reads[0]);
-	ret = camx_eeprom_read_cmd(mem, &cmd[1], CAMX_CMD_BUF_I2C, map_bytes, &map);
-	if (ret)
-		return ret;
+	if (cmd[1].length == map_bytes + sizeof(u32)) {
+		u8 raw[sizeof(map) + sizeof(u32)];
+		const u8 *wait = raw + map_bytes;
+
+		ret = camx_eeprom_read_cmd(mem, &cmd[1], CAMX_CMD_BUF_I2C, cmd[1].length, raw);
+		if (ret)
+			return ret;
+		/* A zero-duration wait at the end of the read is a no-op. */
+		if (wait[3] != CAMX_EEPROM_WAIT || wait[2] != CAMX_EEPROM_WAIT_SW ||
+		    get_unaligned_le16(wait)) {
+			dev_warn_ratelimited(eeprom->sd->dev,
+					     "unexpected calibration commands for slot %u: %*ph\n",
+					     *sensor, (int)cmd[1].length, raw);
+			return -EINVAL;
+		}
+		memcpy(&map, raw, map_bytes);
+	} else {
+		ret = camx_eeprom_read_cmd(mem, &cmd[1], CAMX_CMD_BUF_I2C, map_bytes, &map);
+		if (ret)
+			return ret;
+	}
 	if (map.type != CAMX_EEPROM_I2C_INFO || map.frequency != CAMX_EEPROM_FAST_PLUS ||
 	    le16_to_cpu(map.slave_addr) != eeprom->addr << 1)
 		return -EINVAL;
