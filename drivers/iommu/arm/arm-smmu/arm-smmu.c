@@ -506,6 +506,10 @@ static irqreturn_t arm_smmu_context_fault(int irq, void *dev)
 	if (!(cfi.fsr & ARM_SMMU_CB_FSR_FAULT))
 		return IRQ_NONE;
 
+	if (oneplus_sm8150_machine())
+		ramoops_boot_progress("SMMU fault cb=%d sid=%#x iova=%#lx fsr=%#x fsynr=%#x\n",
+				      idx, cfi.cbfrsynra, cfi.iova, cfi.fsr, cfi.fsynr);
+
 	ret = report_iommu_fault(&smmu_domain->domain, NULL, cfi.iova,
 		cfi.fsynr & ARM_SMMU_CB_FSYNR0_WNR ? IOMMU_FAULT_WRITE : IOMMU_FAULT_READ);
 
@@ -536,6 +540,10 @@ static irqreturn_t arm_smmu_global_fault(int irq, void *dev)
 
 	if (!gfsr)
 		return IRQ_NONE;
+
+	if (oneplus_sm8150_machine())
+		ramoops_boot_progress("SMMU global fault fsr=%#x syn=%#x/%#x/%#x\n",
+				      gfsr, gfsynr0, gfsynr1, gfsynr2);
 
 	if (__ratelimit(&rs)) {
 		if (IS_ENABLED(CONFIG_ARM_SMMU_DISABLE_BYPASS_BY_DEFAULT) &&
