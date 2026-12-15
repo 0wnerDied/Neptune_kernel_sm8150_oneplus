@@ -207,8 +207,11 @@ static void guacamole_popup_cutoff(struct work_struct *work)
 
 static void guacamole_popup_request_stop(struct guacamole_popup *motor, int error)
 {
+	/* Cancellation or a fall takes priority over a pending travel deadline. */
 	if (!atomic_cmpxchg(&motor->stop_error, 0, error))
 		queue_work(system_highpri_wq, &motor->cutoff_work);
+	else if (error != -ETIMEDOUT)
+		atomic_cmpxchg(&motor->stop_error, -ETIMEDOUT, error);
 }
 
 static void guacamole_popup_queue_motion(struct guacamole_popup *motor)
@@ -343,6 +346,9 @@ static int guacamole_popup_wait_endpoint(struct guacamole_popup *motor, const u1
 
 	for (;;) {
 		ret = atomic_read(&motor->stop_error);
+		/* Only the final travel deadline can defer to the stopped Hall check. */
+		if (!end && ret == -ETIMEDOUT)
+			return 0;
 		if (ret)
 			return ret;
 		if (end && ktime_get_ns() >= end)
@@ -517,15 +523,26 @@ static void guacamole_popup_move_worker(struct work_struct *work)
 	hrtimer_cancel(&motor->watchdog);
 	ret = ret ?: stop_ret;
 	if (started && !ret) {
+		bool expired = atomic_read(&motor->stop_error) == -ETIMEDOUT;
+
+		/* Allow a fresh 80 Hz conversion with the bridge already off. */
+		if (expired)
+			usleep_range(13000, 14000);
 		ret = guacamole_popup_read_halls(motor, &down, &up);
 		if (!ret && guacamole_popup_get_position(cal, down, up) !=
 		    (extend ? POPUP_POSITION_OPEN : POPUP_POSITION_CLOSED))
-			ret = -EIO;
+			ret = expired ? -ETIMEDOUT : -EIO;
 	}
 	mutex_lock(&motor->calibration_lock);
 	/* Drain cutoffs before another request can start a pulse train. */
 	cancel_work_sync(&motor->cutoff_work);
 	ret = ret ?: atomic_read(&motor->hardware_fault);
+	if (!ret) {
+		int reason = atomic_read(&motor->stop_error);
+
+		if (reason != -ETIMEDOUT)
+			ret = reason;
+	}
 	motor->moving = false;
 	if (motor->recover && !motor->blocked && !atomic_read(&motor->hardware_fault)) {
 		motor->extended = false;
