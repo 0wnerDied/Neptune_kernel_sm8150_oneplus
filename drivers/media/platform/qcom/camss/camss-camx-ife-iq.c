@@ -5,7 +5,7 @@
 #include <linux/overflow.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
-#include <linux/unaligned.h>
+#include <linux/ratelimit.h>
 
 #include "../cam-req-mgr-mem.h"
 #include "camss-camx-priv.h"
@@ -23,6 +23,9 @@
 #define CAMX_CDM_INLINE_DMI_64		0x4d
 #define CAMX_CDM_SWD_DMI_32		0x70
 #define CAMX_CDM_SWD_DMI_64		0x71
+#define CAMX_BF_CFG			0xae4
+#define CAMX_BF_ACTIVE_START		0xca4
+#define CAMX_BF_ACTIVE_END		0xca8
 #define CAMX_DMI_CONFIG			0xc24
 #define CAMX_DMI_AUTO_INC		BIT(8)
 #define CAMX_DMI_ADDR			0xc28
@@ -477,8 +480,8 @@ static int camx_ife_iq_add_dmi(struct camx_ife_iq *iq, u32 select, u32 bytes,
 
 		/*
 		 * CamX pre-swaps the two halves of each BF region for the
-		 * Titan 17x hardware CDM. Our direct MMIO path takes the
-		 * low word first. Restore that order in the private copy.
+		 * Titan 17x hardware CDM. Restore native u64 layout in
+		 * the private copy before issuing register writes.
 		 */
 		if (select == 0x40 || select == 0x41) {
 			u32 *regions = iq->data + iq->words;
@@ -728,19 +731,31 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 	return 0;
 }
 
-static void camx_ife_log_bf_regions(struct vfe_device *vfe, const struct camx_ife_iq_op *op,
-				    const u32 *data)
+static void camx_ife_log_bf_regions(struct vfe_device *vfe, const struct camx_ife_iq_op *op)
 {
+	static DEFINE_RATELIMIT_STATE(limit, 5 * HZ, 2);
+	void __iomem *base = vfe->base;
 	u64 region[3] = {};
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(region) && i < op->count / 2; i++)
-		region[i] = get_unaligned_le64(data + 2 * i);
+	if (!__ratelimit(&limit))
+		return;
 
-	dev_info_ratelimited(vfe->camss->dev,
-			     "VFE%u BF DMI bank=%u bytes=%zu regions=%016llx/%016llx/%016llx\n",
-			     vfe->id, op->dmi_select, op->count * sizeof(*data),
-			     region[0], region[1], region[2]);
+	/* Read back the programmed bank using the VFE bus dump sequence. */
+	writel(op->dmi_select | CAMX_DMI_AUTO_INC, base + CAMX_DMI_CONFIG);
+	writel(0, base + CAMX_DMI_ADDR);
+	for (i = 0; i < ARRAY_SIZE(region) && i < op->count / 2; i++) {
+		region[i] = readl(base + CAMX_DMI_DATA_LO);
+		region[i] |= (u64)readl(base + CAMX_DMI_DATA_HI) << 32;
+	}
+	writel(0, base + CAMX_DMI_CONFIG);
+	writel(0, base + CAMX_DMI_ADDR);
+
+	dev_info(vfe->camss->dev,
+		 "VFE%u BF DMI bank=%u bytes=%zu readback=%016llx/%016llx/%016llx cfg=%#x active=%#x/%#x\n",
+		 vfe->id, op->dmi_select, op->count * sizeof(u32),
+		 region[0], region[1], region[2], readl(base + CAMX_BF_CFG),
+		 readl(base + CAMX_BF_ACTIVE_START), readl(base + CAMX_BF_ACTIVE_END));
 }
 
 void camss_camx_apply_ife_iq(struct vfe_line *line, const struct camx_ife_iq *iq)
@@ -753,6 +768,7 @@ void camss_camx_apply_ife_iq(struct vfe_line *line, const struct camx_ife_iq *iq
 	for (i = 0; i < iq->count; i++) {
 		const struct camx_ife_iq_op *op = &iq->ops[i];
 		const u32 *data = iq->data + op->offset;
+		bool bf = op->dmi_select == 0x40 || op->dmi_select == 0x41;
 		unsigned int j;
 
 		if (!op->dmi_select) {
@@ -762,12 +778,18 @@ void camss_camx_apply_ife_iq(struct vfe_line *line, const struct camx_ife_iq *iq
 		writel_relaxed(op->dmi_select | CAMX_DMI_AUTO_INC, vfe->base + CAMX_DMI_CONFIG);
 		writel_relaxed(0, vfe->base + CAMX_DMI_ADDR);
 		for (j = 0; j < op->count; j += op->dmi_words) {
+			/* Stage the BF high word before the low write advances the ROI. */
+			if (bf) {
+				writel(data[j + 1], vfe->base + CAMX_DMI_DATA_HI);
+				writel(data[j], vfe->base + CAMX_DMI_DATA_LO);
+				continue;
+			}
 			writel_relaxed(data[j], vfe->base + CAMX_DMI_DATA_LO);
 			if (op->dmi_words == 2)
 				writel_relaxed(data[j + 1], vfe->base + CAMX_DMI_DATA_HI);
 		}
 		writel_relaxed(0, vfe->base + CAMX_DMI_CONFIG);
-		if (op->dmi_select == 0x40 || op->dmi_select == 0x41)
-			camx_ife_log_bf_regions(vfe, op, data);
+		if (bf)
+			camx_ife_log_bf_regions(vfe, op);
 	}
 }
