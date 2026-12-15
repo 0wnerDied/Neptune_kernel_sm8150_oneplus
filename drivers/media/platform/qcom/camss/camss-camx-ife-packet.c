@@ -19,6 +19,7 @@
 #define CAMX_IFE_META_DUAL		9
 #define CAMX_IFE_META_GENERIC_COMMON	12
 #define CAMX_IFE_MAX_RDI		4
+#define CAMX_IFE_BW_SLOTS		7
 #define CAMX_IFE_MAX_HFR_PERIOD		31
 #define CAMX_IFE_RDI_HFR_PERIOD		3
 
@@ -66,7 +67,8 @@ struct camx_ife_bandwidth {
 	u32 rdi_count;
 	struct camx_ife_bw_path left;
 	struct camx_ife_bw_path right;
-	struct camx_ife_bw_path rdi[CAMX_IFE_MAX_RDI];
+	/* The HAL reserves seven slots, but SM8150 uses at most four votes. */
+	struct camx_ife_bw_path rdi[CAMX_IFE_BW_SLOTS];
 };
 
 struct camx_ife_ubwc_plane {
@@ -483,7 +485,8 @@ static int camx_ife_parse_bandwidth(const void *data, size_t size, unsigned long
 	if (size < prefix || size > sizeof(bw))
 		return -EINVAL;
 	memcpy(&bw, data, size);
-	if (!camx_ife_array_fits(size - prefix, sizeof(bw.rdi[0]), bw.rdi_count))
+	if (bw.rdi_count > CAMX_IFE_MAX_RDI ||
+	    !camx_ife_array_fits(size - prefix, sizeof(bw.rdi[0]), bw.rdi_count))
 		return -EINVAL;
 	if (bw.usage != usage)
 		return -EOPNOTSUPP;
