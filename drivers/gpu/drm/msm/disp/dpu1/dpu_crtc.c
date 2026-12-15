@@ -708,16 +708,16 @@ static void dpu_crtc_frame_event_work(struct kthread_work *work)
 	DRM_DEBUG_ATOMIC("crtc%d event:%u ts:%lld\n", crtc->base.id, fevent->event,
 			ktime_to_ns(fevent->ts));
 
-	if (fevent->event & DPU_ENCODER_FRAME_EVENT_DONE &&
-	    !(fevent->event & (DPU_ENCODER_FRAME_EVENT_ERROR |
-			      DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)) &&
-	    oneplus_sm8150_machine())
-		msm_mdss_release_boot_handoff(crtc->dev->dev);
-
 	if (fevent->event & (DPU_ENCODER_FRAME_EVENT_DONE
 				| DPU_ENCODER_FRAME_EVENT_ERROR
 				| DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)) {
 		int pending = atomic_dec_if_positive(&dpu_crtc->frame_pending);
+
+		/* Writeback and external displays cannot retire the panel splash. */
+		if (pending >= 0 && fevent->event == (DPU_ENCODER_FRAME_EVENT_DONE |
+						    DPU_ENCODER_FRAME_EVENT_PANEL_TX) &&
+		    READ_ONCE(dpu_crtc->handoff_ready))
+			msm_mdss_release_boot_handoff(crtc->dev->dev);
 
 		if (!pending) {
 			/* release bandwidth and other resources */
@@ -1075,6 +1075,7 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct msm_drm_private *priv;
 	unsigned long flags;
 	struct dpu_crtc_state *cstate;
+	int ret;
 
 	if (!crtc->state->enable) {
 		DRM_DEBUG_ATOMIC("crtc%d -> enable %d, skip atomic_flush\n",
@@ -1109,7 +1110,8 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 		return;
 
 	/* update performance setting before crtc kickoff */
-	dpu_core_perf_crtc_update(crtc, 1);
+	ret = dpu_core_perf_crtc_update(crtc, 1);
+	WRITE_ONCE(dpu_crtc->handoff_ready, !ret && crtc->legacy_output_fence_property);
 
 	/*
 	 * Final plane updates: Give each plane a chance to complete all

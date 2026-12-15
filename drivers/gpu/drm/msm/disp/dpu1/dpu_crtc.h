@@ -158,6 +158,7 @@ struct dpu_crtc_frame_event {
  * @phandle: Pointer to power handler
  * @cur_perf      : current clock request and upper bound of applied bandwidth votes
  * @bus_vote_failed: retry all paths after a partial bandwidth update
+ * @handoff_ready: scanout has acquired its clock and bandwidth votes
  * @crc_source    : CRC source
  */
 struct dpu_crtc {
@@ -192,6 +193,7 @@ struct dpu_crtc {
 
 	struct dpu_core_perf_params cur_perf;
 	bool bus_vote_failed;
+	bool handoff_ready;
 
 	struct dpu_crtc_smmu_state_data smmu_state;
 	struct msm_dpu_dc_dimming applied_dc_pcc;

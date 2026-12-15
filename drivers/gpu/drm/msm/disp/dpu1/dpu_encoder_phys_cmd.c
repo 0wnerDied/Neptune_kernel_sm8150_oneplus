@@ -227,8 +227,11 @@ static void dpu_encoder_phys_cmd_pp_tx_done_irq(void *arg)
 
 	DPU_ATRACE_BEGIN("pp_done_irq");
 	/* A completed transfer also proves that its control start occurred. */
-	if (READ_ONCE(cmd_enc->track_retire) && dpu_encoder_phys_cmd_is_master(phys_enc))
+	if (READ_ONCE(cmd_enc->track_retire) && dpu_encoder_phys_cmd_is_master(phys_enc)) {
 		atomic_add_unless(&phys_enc->pending_ctlstart_cnt, -1, 0);
+		if (atomic_read(&phys_enc->pending_kickoff_cnt))
+			event |= DPU_ENCODER_FRAME_EVENT_PANEL_TX;
+	}
 	dpu_encoder_phys_cmd_complete_retire(phys_enc, 0);
 	/* notify all synchronous clients first, then asynchronous clients */
 	dpu_encoder_frame_done_callback(phys_enc->parent, phys_enc, event);
