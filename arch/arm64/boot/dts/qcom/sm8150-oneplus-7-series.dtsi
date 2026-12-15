@@ -334,6 +334,47 @@
 	};
 
 	thermal-zones {
+		ddr-usr {
+			polling-delay-passive = <10>;
+
+			trips {
+				pop_trip: pop-trip {
+					temperature = <95000>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map-cpus {
+					trip = <&pop_trip>;
+					cooling-device =
+						<&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		npu-usr {
+			polling-delay-passive = <10>;
+
+			trips {
+				npu_trip: npu-trip {
+					temperature = <95000>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map-npu {
+					trip = <&npu_trip>;
+					cooling-device = <&npu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
 
 		pm8150b-bcl-lvl0 {
 			polling-delay-passive = <100>;
