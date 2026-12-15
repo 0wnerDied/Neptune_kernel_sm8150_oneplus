@@ -63,7 +63,7 @@ patternProperties:
     $ref: '#/$defs/zone'
     unevaluatedProperties: false
 
-  "^pm8150([bl]?_tz|b-bcl-lvl[0-2])$":
+  "^pm8150([bl]?_tz|b-(bcl|vbat)-lvl[0-2]|b-ibat-lvl[01]|l-vph-lvl[0-2])$":
     $ref: '#/$defs/zone'
     unevaluatedProperties: false
 

@@ -10,9 +10,11 @@ maintainers:
   - 0wnerDied <l7z@0b1t.tech>
 
 description:
-  The PMIC BCL monitor signals three levels of low battery voltage to the
-  thermal framework. Sensor indices 5, 6 and 7 report the corresponding
-  PMIC status bit when the mitigation level is active.
+  The PMIC BCL monitor reports battery current and supply voltage to the
+  thermal framework. Indices 0 and 1 measure battery current in mA for
+  the two current trips. Indices 2 through 4 report battery or VPH voltage
+  in mV for the three voltage trips. Indices 5 through 7 report the
+  corresponding PMIC status bit when a mitigation level is active.
 
 properties:
   compatible:
