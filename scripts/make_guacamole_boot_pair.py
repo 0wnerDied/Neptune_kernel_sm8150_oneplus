@@ -966,7 +966,7 @@ def partial_goods_targets(dtb: bytes) -> dict[str, dict[str, bytes]]:
     return parts
 
 
-def oxygenos_nfc_overrides(dtb: bytes) -> dict[str, tuple[str, bytes]]:
+def oxygenos_nfc_overrides(dtb: bytes) -> dict[str, dict[str, bytes]]:
     """Route the stock pn5xx secure element to GPIO49 instead of NQ's GPIO42."""
     nodes = parse_fdt_nodes(dtb)
 
@@ -979,14 +979,34 @@ def oxygenos_nfc_overrides(dtb: bytes) -> dict[str, tuple[str, bytes]]:
     gpio = "ese-enable-gpios"
     if nodes[nfc][gpio] != tlmm + encode_u32_cells((42, 0)):
         raise ValueError(f"Unexpected NFC eSE wiring in {nfc}")
-    overrides = {nfc: (gpio, tlmm + encode_u32_cells((49, 0)))}
+    overrides = {nfc: {gpio: tlmm + encode_u32_cells((49, 0))}}
     for label in ("nfc_default_state", "nfc_sleep_state"):
         state = path(label)
         pins = decode_stringlist(nodes[state]["pins"])
         if pins.count("gpio42") != 1 or "gpio49" in pins:
             raise ValueError(f"Unexpected NFC pin group in {state}")
         pins[pins.index("gpio42")] = "gpio49"
-        overrides[state] = ("pins", encode_stringlist(pins))
+        overrides[state] = {"pins": encode_stringlist(pins)}
+    return overrides
+
+
+def guacamoleb_haptic_overrides(dtb: bytes) -> dict[str, dict[str, bytes]]:
+    """LineageOS and crDroid reuse the first PMIC pulse for effects 1 to 5."""
+    nodes = parse_fdt_nodes(dtb)
+    root, = decode_stringlist(nodes["/__symbols__"]["pm8150b_haptics"])
+    first = nodes[f"{root}/effect@0"]
+    overrides = {}
+    for index in range(1, 6):
+        path = f"{root}/effect@{index}"
+        effect = nodes[path]
+        if effect["reg"] != encode_u32_cells((index,)):
+            raise ValueError(f"Unexpected haptic effect number in {path}")
+        props = {key: first[key] for key in ("qcom,waveform", "qcom,lra-period-us")}
+        if index != 5:
+            props["qcom,brake-pattern"] = first["qcom,brake-pattern"]
+        if "qcom,waveform-repeat" in effect:
+            props["qcom,waveform-repeat"] = encode_u32_cells((1,))
+        overrides[path] = props
     return overrides
 
 
@@ -995,7 +1015,7 @@ def build_identity_overlay(
     native_props: dict[str, bytes],
     partial_goods: dict[str, dict[str, bytes]],
     android_fstab: FdtNode | None,
-    overrides: dict[str, tuple[str, bytes]],
+    overrides: dict[str, dict[str, bytes]],
     target: str = "guacamole",
 ) -> bytes:
     root_items = tuple(
@@ -1028,16 +1048,17 @@ def build_identity_overlay(
         if android_fstab:
             android = FdtNode("android", (), (android_fstab,))
             children += (FdtNode("firmware", (), (android,)),)
-        for index, (path, (key, value)) in enumerate(overrides.items(), 1):
+        for index, (path, properties) in enumerate(overrides.items(), 1):
             name = f"fragment@{index}"
-            if key == "ese-enable-gpios":
+            key = "ese-enable-gpios"
+            if key in properties:
                 ref = f"/{name}/__overlay__:{key}:0"
                 fixups.append(("tlmm", ref.encode("ascii") + b"\0"))
-                value = b"\xff" * 4 + value[4:]
+                properties = properties | {key: b"\xff" * 4 + properties[key][4:]}
             fragments.append(FdtNode(
                 name,
                 (("target-path", path.encode("ascii") + b"\0"),),
-                (FdtNode("__overlay__", ((key, value),)),),
+                (FdtNode("__overlay__", tuple(properties.items())),),
             ))
 
     overlay_tree = FdtNode(
@@ -1226,15 +1247,15 @@ def verify_ufdt_overlays(
     guac_indices: Iterable[int],
     partial_goods: dict[str, dict[str, bytes]],
     android_fstab: FdtNode | None,
-    overrides: dict[str, tuple[str, bytes]],
+    overrides: dict[str, dict[str, bytes]],
 ) -> tuple[int, int]:
     guac_set = set(guac_indices)
     guac_ok = 0
     total_ok = 0
     orig_nodes = parse_fdt_nodes(dtb_path.read_bytes())
     expected_nodes = orig_nodes.copy()
-    for path, (key, value) in overrides.items():
-        expected_nodes[path] = orig_nodes[path] | {key: value}
+    for path, properties in overrides.items():
+        expected_nodes[path] = orig_nodes[path] | properties
     expected_parts = {
         f"/soc/{name}": {"status": b"okay\0", PART_TARGETS: b"".join(targets.values())}
         for name, targets in partial_goods.items()
@@ -1570,7 +1591,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         android_fstab = select_android_fstab(stock_boot, args.target)
 
     partial_goods = partial_goods_targets(dtb_bytes)
-    overrides = oxygenos_nfc_overrides(dtb_bytes) if android_fstab is OOS12_FSTAB else {}
+    overrides = {}
+    if android_fstab is OOS12_FSTAB:
+        overrides = oxygenos_nfc_overrides(dtb_bytes)
+    elif args.target == "guacamoleb":
+        overrides = guacamoleb_haptic_overrides(dtb_bytes)
     identity_overlays = [
         build_identity_overlay(
             record.root_props, native_props, partial_goods, android_fstab, overrides, args.target
