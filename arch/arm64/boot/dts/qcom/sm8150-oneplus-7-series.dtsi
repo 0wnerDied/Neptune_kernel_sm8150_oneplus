@@ -587,6 +587,25 @@
 	};
 };
 
+&aggre1_noc {
+	clocks = <&gcc GCC_AGGRE_UFS_PHY_AXI_CLK>,
+		 <&gcc GCC_AGGRE_USB3_PRIM_AXI_CLK>,
+		 <&gcc GCC_AGGRE_USB3_SEC_AXI_CLK>;
+};
+
+/delete-node/ &compute_noc;
+
+&aggre2_noc {
+	reg = <0 0x01700000 0 0x40000>;
+	clocks = <&rpmhcc RPMH_IPA_CLK>;
+
+	compute_noc: interconnect-compute-noc {
+		compatible = "qcom,sm8150-compute-noc";
+		#interconnect-cells = <2>;
+		qcom,bcm-voters = <&apps_bcm_voter>;
+	};
+};
+
 &cpu_bwmon_opp_table {
 	opp-0 { opp-supported-hw = <3>; };
 	opp-1 { opp-supported-hw = <2>; };
