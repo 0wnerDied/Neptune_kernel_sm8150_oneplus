@@ -351,14 +351,39 @@ static unsigned long project_info_ddr_size_gb(void)
 	return DIV_ROUND_UP(kib, SZ_1M);
 }
 
-#define PROJECT_INFO_U32_SHOW(_name, _field)				\
+static const struct smem_project_info *project_info_cached(void)
+{
+	project_info_ensure_smem(&pinfo);
+	return &pinfo.smem;
+}
+
+/* The modem and RF cable monitor share the live radio configuration. */
+static const struct smem_project_info *project_info_rf(void)
+{
+#if IS_REACHABLE(CONFIG_QCOM_SMEM)
+	if (qcom_smem_is_available()) {
+		const struct smem_project_info *live;
+		size_t size;
+
+		live = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_PROJECT_INFO, &size);
+		if (!IS_ERR_OR_NULL(live) &&
+		    size >= offsetofend(struct smem_project_info, rf_v3))
+			return live;
+	}
+#endif
+	return project_info_cached();
+}
+
+#define PROJECT_INFO_SHOW(_name, _field, _get)				\
 static ssize_t _name##_show(struct kobject *kobj,			\
 			    struct kobj_attribute *attr, char *buf)	\
 {									\
-	project_info_ensure_smem(&pinfo);				\
-	return sysfs_emit(buf, "%u\n", READ_ONCE(pinfo.smem._field));	\
+	return sysfs_emit(buf, "%u\n", READ_ONCE(_get()->_field));	\
 }									\
 static struct kobj_attribute pinfo_attr_##_name = __ATTR_RO(_name)
+
+#define PROJECT_INFO_U32_SHOW(_name, _field) \
+	PROJECT_INFO_SHOW(_name, _field, project_info_cached)
 
 static ssize_t project_name_show(struct kobject *kobj,
 				 struct kobj_attribute *attr, char *buf)
@@ -384,9 +409,9 @@ static ssize_t serialno_show(struct kobject *kobj,
 static struct kobj_attribute pinfo_attr_serialno = __ATTR_RO(serialno);
 
 PROJECT_INFO_U32_SHOW(hw_id, hw_version);
-PROJECT_INFO_U32_SHOW(rf_id_v1, rf_v1);
-PROJECT_INFO_U32_SHOW(rf_id_v2, rf_v2);
-PROJECT_INFO_U32_SHOW(rf_id_v3, rf_v3);
+PROJECT_INFO_SHOW(rf_id_v1, rf_v1, project_info_rf);
+PROJECT_INFO_SHOW(rf_id_v2, rf_v2, project_info_rf);
+PROJECT_INFO_SHOW(rf_id_v3, rf_v3, project_info_rf);
 PROJECT_INFO_U32_SHOW(modem, modem);
 PROJECT_INFO_U32_SHOW(operator_no, operator);
 PROJECT_INFO_U32_SHOW(ddr_manufacture_info, ddr_manufacture_info);
@@ -483,9 +508,8 @@ static struct kobj_attribute comp_attr_Aboard =
 static ssize_t comp_rf_version_show(struct kobject *kobj,
 				    struct kobj_attribute *attr, char *buf)
 {
-	project_info_ensure_smem(&pinfo);
 	return sysfs_emit(buf, "VER:\t%u\nMANU:\tONEPLUS\n",
-			  READ_ONCE(pinfo.smem.rf_v1));
+			  READ_ONCE(project_info_rf()->rf_v1));
 }
 static struct kobj_attribute comp_attr_rf_version =
 	__ATTR(rf_version, 0444, comp_rf_version_show, NULL);
