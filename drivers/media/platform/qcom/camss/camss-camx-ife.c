@@ -195,7 +195,7 @@ static void camx_ife_finish_frame(struct work_struct *work)
 	if (error || !pix) {
 		atomic_dec(&ife->queued_frames);
 		if (!pix)
-			schedule_work(&ife->rearm);
+			queue_work(system_highpri_wq, &ife->rearm);
 	}
 }
 
@@ -271,7 +271,7 @@ u32 camss_camx_ife_rdi_irq(struct vfe_device *vfe, u32 sof, u32 updated, u32 don
 	    (frame->rdi_state == CAMX_RDI_BUBBLED || frame->rdi_sofs >= ife->hfr.period + 2)) {
 		frame->rdi_state = CAMX_RDI_QUIESCE;
 		WRITE_ONCE(ife->rdi_recovering, true);
-		schedule_work(&ife->rearm);
+		queue_work(system_highpri_wq, &ife->rearm);
 	}
 
 	return other;
@@ -303,7 +303,7 @@ void camss_camx_ife_capture_sof(struct vfe_line *line)
 	sof.sequence = ife->sof_sequence + 1;
 	WRITE_ONCE(ife->sof_sequence, sof.sequence);
 	if (ife->hfr.period && sof.sequence == READ_ONCE(ife->hfr_boundary))
-		schedule_work(&ife->rearm);
+		queue_work(system_highpri_wq, &ife->rearm);
 	sof.qtimer_ns = camss_csid_gen2_sof_ns(&ife->camss->csid[ife->hw_index], line->id);
 	sof.boot_ns = ktime_get_boottime_ns();
 	if (!sof.qtimer_ns)
@@ -477,7 +477,7 @@ void camss_camx_ife_cancel_rdi(struct camss_camx_ife *ife, s32 link)
 	frame->error = -ECANCELED;
 	frame->rdi_state = CAMX_RDI_QUIESCE;
 	WRITE_ONCE(ife->rdi_recovering, true);
-	schedule_work(&ife->rearm);
+	queue_work(system_highpri_wq, &ife->rearm);
 }
 
 static int camx_ife_map_output(struct cam_crm_memory *mem, const struct camx_ife_output *out,
