@@ -4,6 +4,108 @@
 
 / {
 	thermal-zones {
+		pm8150b-ibat-lvl0 {
+			thermal-sensors = <&pm8150b_bcl 0>;
+
+			trips {
+				trip0 {
+					temperature = <4500>;
+					hysteresis = <200>;
+					type = "passive";
+				};
+			};
+		};
+
+		pm8150b-ibat-lvl1 {
+			thermal-sensors = <&pm8150b_bcl 1>;
+
+			trips {
+				trip0 {
+					temperature = <5000>;
+					hysteresis = <200>;
+					type = "passive";
+				};
+			};
+		};
+
+		pm8150b-vbat-lvl0 {
+			thermal-sensors = <&pm8150b_bcl 2>;
+
+			trips {
+				trip0 {
+					temperature = <3000>;
+					hysteresis = <200>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+		};
+
+		pm8150b-vbat-lvl1 {
+			thermal-sensors = <&pm8150b_bcl 3>;
+
+			trips {
+				trip0 {
+					temperature = <2800>;
+					hysteresis = <200>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+		};
+
+		pm8150b-vbat-lvl2 {
+			thermal-sensors = <&pm8150b_bcl 4>;
+
+			trips {
+				trip0 {
+					temperature = <2600>;
+					hysteresis = <200>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+		};
+
+		pm8150l-vph-lvl0 {
+			thermal-sensors = <&pm8150l_bcl 2>;
+
+			trips {
+				trip0 {
+					temperature = <3000>;
+					hysteresis = <200>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+		};
+
+		pm8150l-vph-lvl1 {
+			thermal-sensors = <&pm8150l_bcl 3>;
+
+			trips {
+				trip0 {
+					temperature = <2750>;
+					hysteresis = <200>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+		};
+
+		pm8150l-vph-lvl2 {
+			thermal-sensors = <&pm8150l_bcl 4>;
+
+			trips {
+				trip0 {
+					temperature = <2500>;
+					hysteresis = <200>;
+					type = "active";
+					qcom,tracks-low;
+				};
+			};
+		};
+
 		soc {
 			thermal-sensors = <&bcl_soc 0>;
 		};

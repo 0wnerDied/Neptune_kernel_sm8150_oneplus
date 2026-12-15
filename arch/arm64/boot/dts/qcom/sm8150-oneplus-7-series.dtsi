@@ -1588,6 +1588,16 @@
 		pon@800 {
 			status = "okay";
 		};
+
+		pm8150l_bcl: battery-current-limit@3d00 {
+			compatible = "qcom,bcl-v5";
+			reg = <0x3d00>;
+			interrupts = <0x4 0x3d 0 IRQ_TYPE_EDGE_RISING>,
+				     <0x4 0x3d 1 IRQ_TYPE_EDGE_RISING>,
+				     <0x4 0x3d 2 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "bcl-lvl0", "bcl-lvl1", "bcl-lvl2";
+			#thermal-sensor-cells = <1>;
+		};
 	};
 };
 
