@@ -108,6 +108,12 @@ static int spss_load(struct rproc *rproc, const struct firmware *fw)
 {
 	struct qcom_spss *sp = rproc->priv;
 
+	/* The offline subsystem and its utility nodes do not need PAS 14. */
+	if (!qcom_pas_supported(SPSS_PAS_ID)) {
+		dev_err(&rproc->dev, "PAS %u unavailable\n", SPSS_PAS_ID);
+		return -ENODEV;
+	}
+
 	/* Keep the PAS transaction within the proxy vote in spss_start(). */
 	sp->fw = fw;
 	return 0;
@@ -285,8 +291,6 @@ static int spss_probe(struct platform_device *pdev)
 
 	if (!qcom_pas_is_available())
 		return -EPROBE_DEFER;
-	if (!qcom_pas_supported(SPSS_PAS_ID))
-		return dev_err_probe(dev, -ENODEV, "PAS 14 unavailable\n");
 
 	tcsr = syscon_regmap_lookup_by_phandle(dev->of_node, "qcom,tcsr");
 	if (IS_ERR(tcsr))
