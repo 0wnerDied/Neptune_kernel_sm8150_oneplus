@@ -20,6 +20,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_uapi.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_flip_work.h>
@@ -52,9 +53,6 @@
 #define DPU_CRTC_FRAME_DONE_TIMEOUT_MS	60
 #define DPU_SDE_INPUT_FENCE_TIMEOUT	(10 * HZ)
 #define DPU_BOOT_REPORT_SECONDS		60
-
-#define	CONVERT_S3_15(val) \
-	(((((u64)val) & ~BIT_ULL(63)) >> 17) & GENMASK_ULL(17, 0))
 
 static struct dpu_kms *_dpu_crtc_get_kms(struct drm_crtc *crtc)
 {
@@ -845,7 +843,10 @@ static u32 _dpu_crtc_scale_ctm_pcc(u64 ctm_val, u16 gain)
 	u64 sign = ctm_val & BIT_ULL(63);
 	u64 mag = ctm_val & ~BIT_ULL(63);
 
-	return CONVERT_S3_15(sign | mul_u64_u32_shr(mag, gain, 15));
+	/* Apply DC gain before saturating to the signed 18-bit PCC field. */
+	mag = mul_u64_u32_shr(mag, gain, 15);
+
+	return drm_color_ctm_s31_32_to_qm_n(sign | mag, 3, 15) & GENMASK(17, 0);
 }
 
 static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
@@ -870,16 +871,17 @@ static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
 	if (!ctm)
 		return;
 
+	/* Each CTM row drives one output channel and its DC gain. */
 	cfg->r.r = _dpu_crtc_scale_ctm_pcc(ctm->matrix[0], r_gain);
-	cfg->g.r = _dpu_crtc_scale_ctm_pcc(ctm->matrix[1], g_gain);
-	cfg->b.r = _dpu_crtc_scale_ctm_pcc(ctm->matrix[2], b_gain);
+	cfg->r.g = _dpu_crtc_scale_ctm_pcc(ctm->matrix[1], r_gain);
+	cfg->r.b = _dpu_crtc_scale_ctm_pcc(ctm->matrix[2], r_gain);
 
-	cfg->r.g = _dpu_crtc_scale_ctm_pcc(ctm->matrix[3], r_gain);
+	cfg->g.r = _dpu_crtc_scale_ctm_pcc(ctm->matrix[3], g_gain);
 	cfg->g.g = _dpu_crtc_scale_ctm_pcc(ctm->matrix[4], g_gain);
-	cfg->b.g = _dpu_crtc_scale_ctm_pcc(ctm->matrix[5], b_gain);
+	cfg->g.b = _dpu_crtc_scale_ctm_pcc(ctm->matrix[5], g_gain);
 
-	cfg->r.b = _dpu_crtc_scale_ctm_pcc(ctm->matrix[6], r_gain);
-	cfg->g.b = _dpu_crtc_scale_ctm_pcc(ctm->matrix[7], g_gain);
+	cfg->b.r = _dpu_crtc_scale_ctm_pcc(ctm->matrix[6], b_gain);
+	cfg->b.g = _dpu_crtc_scale_ctm_pcc(ctm->matrix[7], b_gain);
 	cfg->b.b = _dpu_crtc_scale_ctm_pcc(ctm->matrix[8], b_gain);
 }
 
