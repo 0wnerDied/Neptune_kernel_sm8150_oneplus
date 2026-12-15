@@ -51,7 +51,7 @@
 #define S6SY761_TOUCH_HOLD_SWITCH	0x43
 #define S6SY761_PROXIMITY_CALIBRATE	0x44
 #define S6SY761_GAME_MODE		0x45
-#define S6SY761_CMD_GRIP_ENABLE		0x4b
+#define S6SY761_CMD_WET_SWITCH		0x4b
 #define S6SY761_FIRMWARE_INTEGRITY	0x21
 #define S6SY761_PANEL_INFO		0x23
 #define S6SY761_DEVICE_ID		0x52
@@ -62,9 +62,12 @@
 #define S6SY761_READ_GESTURE_EVENT	0x63
 #define S6SY761_CMD_DISABLE_GESTURE	0x65
 #define S6SY761_IMAGE_VERSION		0xa5
+#define S6SY761_CMD_GRIP_ZONE		0xaa
 #define S6SY761_CMD_PORTRAIT_CORNER	0xab
 #define S6SY761_CMD_LANDSCAPE_CORNER	0xac
 #define S6SY761_CMD_GRIPMODE_SWITCH	0xad
+#define S6SY761_CMD_EDGE_SCREEN		0xbe
+#define S6SY761_CMD_ELIMINATION		0xbf
 #define S6SY761_APPLICATION_MODE	0xe4
 #define S6SY761_PROXIMITY_ENABLE	0xee
 
@@ -263,6 +266,18 @@ struct s6sy761_gesture_node {
 	enum s6sy761_gesture_bit bit;
 };
 
+enum s6sy761_grip_control {
+	S6SY761_ROTATION,
+	S6SY761_DIRECTION,
+	S6SY761_LIMIT_ENABLE,
+	S6SY761_GRIP_CONTROLS,
+};
+
+struct s6sy761_grip_node {
+	struct s6sy761_data *sdata;
+	enum s6sy761_grip_control control;
+};
+
 struct s6sy761_point {
 	u16 x;
 	u16 y;
@@ -339,7 +354,9 @@ struct s6sy761_data {
 	bool fp_enable;
 	u16 fp_x;
 	u16 fp_y;
-	unsigned int edge_limit;
+	struct s6sy761_grip_node grip_nodes[S6SY761_GRIP_CONTROLS];
+	u8 rotation;
+	u8 limit_enable;
 	unsigned int reject_point;
 	unsigned int game_mode;
 	bool charge_detect;
@@ -1355,39 +1372,36 @@ static int s6sy761_program_game(struct s6sy761_data *sdata, bool enable)
 	return s6sy761_write_u8(sdata, S6SY761_GAME_MODE, enable);
 }
 
-static int s6sy761_apply_edge_limit(struct s6sy761_data *sdata)
+/* Android uses quarter turns, OxygenOS 12 numbers the two landscape modes. */
+static const u8 s6sy761_directions[] = { 0, 1, 0, 2 };
+
+static int s6sy761_apply_edge_limit(struct s6sy761_data *sdata, u8 rotation)
 {
-	static const u8 corner_cfg[4] = { 0x00, 0x64, 0x00, 0x64 };
-	u8 grip_en = 1;
-	u8 mode = 0;
-	u8 corner_cmd = S6SY761_CMD_PORTRAIT_CORNER;
+	u8 direction = s6sy761_directions[rotation];
+	const struct {
+		u8 cmd;
+		u8 len;
+		u8 data[4];
+	} grip[] = {
+		{ S6SY761_CMD_PORTRAIT_CORNER, 4, { 0x00, 0x3c, 0x01, 0xf4 } },
+		{ S6SY761_CMD_LANDSCAPE_CORNER, 4, { 0x00, 0x64, 0x00, 0xc8 } },
+		{ S6SY761_CMD_GRIP_ZONE, 2, { 0x00, 0x0a } },
+		{ S6SY761_CMD_ELIMINATION, 4, { 0x00, 0x78, 0x02, 0x58 } },
+		{ S6SY761_CMD_GRIPMODE_SWITCH, 3, { direction, 0x00, 0x0a } },
+		{ S6SY761_CMD_EDGE_SCREEN, 4, { 0x25, 0x83, 0x84, 0x00 } },
+	};
+	unsigned int i;
 	int ret;
 
-	if (sdata->edge_limit == 1) {
-		grip_en = 0;
-		mode = 1;
-		corner_cmd = S6SY761_CMD_LANDSCAPE_CORNER;
-	} else if (sdata->edge_limit == 3) {
-		grip_en = 0;
-		mode = 2;
-		corner_cmd = S6SY761_CMD_LANDSCAPE_CORNER;
+	for (i = 0; i < ARRAY_SIZE(grip); i++) {
+		sdata->tx_buf[0] = grip[i].cmd;
+		memcpy(&sdata->tx_buf[1], grip[i].data, grip[i].len);
+		ret = s6sy761_write_tx(sdata, 1 + grip[i].len);
+		if (ret)
+			return ret;
 	}
 
-	ret = s6sy761_write_u8(sdata, S6SY761_CMD_GRIP_ENABLE, grip_en);
-	if (ret)
-		return ret;
-
-	sdata->tx_buf[0] = S6SY761_CMD_GRIPMODE_SWITCH;
-	sdata->tx_buf[1] = mode;
-	sdata->tx_buf[2] = 0;
-	sdata->tx_buf[3] = 0;
-	ret = s6sy761_write_tx(sdata, 4);
-	if (ret)
-		return ret;
-
-	sdata->tx_buf[0] = corner_cmd;
-	memcpy(&sdata->tx_buf[1], corner_cfg, sizeof(corner_cfg));
-	return s6sy761_write_tx(sdata, 1 + sizeof(corner_cfg));
+	return s6sy761_write_u8(sdata, S6SY761_CMD_WET_SWITCH, !direction);
 }
 
 static int s6sy761_wait_boot_complete(struct s6sy761_data *sdata)
@@ -1698,9 +1712,18 @@ static void s6sy761_restore_proximity(struct s6sy761_data *sdata, bool panel_on)
 
 static void s6sy761_restore_runtime_modes(struct s6sy761_data *sdata, bool panel_on)
 {
+	bool oneplus = oneplus_sm8150_machine();
+
 	s6sy761_program_refresh_rate(sdata, oneplus_panel_get_refresh_rate());
 	s6sy761_restore_proximity(sdata, panel_on);
-	if (panel_on && (sdata->game_mode || oneplus_sm8150_machine())) {
+	if (panel_on && oneplus) {
+		int ret = s6sy761_apply_edge_limit(sdata, sdata->rotation);
+
+		if (ret)
+			dev_warn_ratelimited(&sdata->client->dev,
+					     "failed to restore grip mode: %d\n", ret);
+	}
+	if (panel_on && (sdata->game_mode || oneplus)) {
 		int ret = s6sy761_program_game(sdata, sdata->game_mode);
 
 		if (ret)
@@ -1710,10 +1733,6 @@ static void s6sy761_restore_runtime_modes(struct s6sy761_data *sdata, bool panel
 	if (panel_on)
 		s6sy761_write_u8(sdata, S6SY761_CHARGER_MODE,
 				 sdata->charge_detect ? 0x02 : 0x01);
-	if (sdata->edge_limit)
-		s6sy761_apply_edge_limit(sdata);
-	else if (READ_ONCE(sdata->reject_point))
-		s6sy761_write_u8(sdata, S6SY761_CMD_GRIP_ENABLE, 1);
 }
 
 static int s6sy761_restore_after_reset(struct s6sy761_data *sdata)
@@ -2575,12 +2594,21 @@ static const struct proc_ops s6sy761_gesture_switch_ops = {
 static ssize_t s6sy761_edge_limit_read(struct file *file, char __user *buf,
 				       size_t len, loff_t *pos)
 {
-	struct s6sy761_data *sdata = pde_data(file_inode(file));
+	const struct s6sy761_grip_node *node = pde_data(file_inode(file));
+	struct s6sy761_data *sdata = node->sdata;
 	char out[16];
+	u8 val;
 	int n;
 
-	scoped_guard(mutex, &sdata->input->mutex)
-		n = scnprintf(out, sizeof(out), "%u\n", sdata->edge_limit);
+	scoped_guard(mutex, &sdata->input->mutex) {
+		val = sdata->rotation;
+		if (node->control == S6SY761_DIRECTION)
+			val = s6sy761_directions[val];
+		else if (node->control == S6SY761_LIMIT_ENABLE)
+			val = sdata->limit_enable;
+	}
+
+	n = scnprintf(out, sizeof(out), "%u\n", val);
 	return simple_read_from_buffer(buf, len, pos, out, n);
 }
 
@@ -2588,23 +2616,49 @@ static ssize_t s6sy761_edge_limit_write(struct file *file,
 					const char __user *buf,
 					size_t len, loff_t *pos)
 {
-	struct s6sy761_data *sdata = pde_data(file_inode(file));
+	const struct s6sy761_grip_node *node = pde_data(file_inode(file));
+	struct s6sy761_data *sdata = node->sdata;
+	bool limit = node->control == S6SY761_LIMIT_ENABLE;
 	unsigned int val;
+	u8 rotation;
 	int ret;
 
 	if (len > 4)
 		return -EINVAL;
-	ret = kstrtouint_from_user(buf, len, 10, &val);
+	ret = kstrtouint_from_user(buf, len, limit ? 16 : 10, &val);
 	if (ret)
 		return ret;
 
 	guard(mutex)(&sdata->input->mutex);
-	sdata->edge_limit = val;
+	switch (node->control) {
+	case S6SY761_ROTATION:
+		if (val >= ARRAY_SIZE(s6sy761_directions))
+			return -EINVAL;
+		rotation = val;
+		break;
+	case S6SY761_DIRECTION:
+		if (val > 2)
+			return -EINVAL;
+		rotation = val == 2 ? 3 : val;
+		break;
+	case S6SY761_LIMIT_ENABLE:
+		if (val > 0x1f)
+			return -EINVAL;
+		/* The firmware reapplies the current direction on limit writes. */
+		rotation = sdata->rotation;
+		break;
+	default:
+		return -EINVAL;
+	}
+
 	if (!sdata->suspended && sdata->powered && !READ_ONCE(sdata->panel_blanked)) {
-		ret = s6sy761_apply_edge_limit(sdata);
+		ret = s6sy761_apply_edge_limit(sdata, rotation);
 		if (ret)
 			return ret;
 	}
+	sdata->rotation = rotation;
+	if (limit)
+		sdata->limit_enable = val;
 
 	return len;
 }
@@ -2641,12 +2695,6 @@ static ssize_t s6sy761_reject_point_write(struct file *file,
 
 	guard(mutex)(&sdata->input->mutex);
 	WRITE_ONCE(sdata->reject_point, val);
-	if (!sdata->suspended && sdata->powered && !READ_ONCE(sdata->panel_blanked)) {
-		ret = s6sy761_write_u8(sdata, S6SY761_CMD_GRIP_ENABLE,
-				       val ? 1 : 0);
-		if (ret)
-			return ret;
-	}
 
 	return len;
 }
@@ -3137,6 +3185,16 @@ static const struct {
 
 static int s6sy761_init_proc(struct s6sy761_data *sdata)
 {
+	static const struct {
+		const char *name;
+		enum s6sy761_grip_control control;
+	} grip[] = {
+		{ "tpedge_limit_enable", S6SY761_ROTATION },
+		{ "oppo_tp_direction", S6SY761_DIRECTION },
+		{ "oplus_tp_direction", S6SY761_DIRECTION },
+		{ "oppo_tp_limit_enable", S6SY761_LIMIT_ENABLE },
+		{ "oplus_tp_limit_enable", S6SY761_LIMIT_ENABLE },
+	};
 	struct device *dev = &sdata->client->dev;
 	struct proc_dir_entry *dir;
 	bool check_fw;
@@ -3193,9 +3251,17 @@ static int s6sy761_init_proc(struct s6sy761_data *sdata)
 	if (!proc_create_data("gesture_switch", 0666, dir,
 			      &s6sy761_gesture_switch_ops, sdata))
 		return -ENOMEM;
-	if (!proc_create_data("tpedge_limit_enable", 0666, dir,
-			      &s6sy761_edge_limit_ops, sdata))
-		return -ENOMEM;
+	for (i = 0; i < ARRAY_SIZE(sdata->grip_nodes); i++) {
+		sdata->grip_nodes[i].sdata = sdata;
+		sdata->grip_nodes[i].control = i;
+	}
+	for (i = 0; i < ARRAY_SIZE(grip); i++) {
+		umode_t mode = grip[i].control == S6SY761_LIMIT_ENABLE ? 0664 : 0666;
+
+		if (!proc_create_data(grip[i].name, mode, dir, &s6sy761_edge_limit_ops,
+				      &sdata->grip_nodes[grip[i].control]))
+			return -ENOMEM;
+	}
 	if (!proc_create_data("reject_point", 0666, dir,
 			      &s6sy761_reject_point_ops, sdata))
 		return -ENOMEM;
@@ -3312,6 +3378,7 @@ static int s6sy761_probe(struct i2c_client *client)
 	sdata->panel_blanked = sdata->panel_state != MSM_DPU_PANEL_ON;
 	sdata->gesture_master = true;
 	sdata->gesture_mask = 0;
+	sdata->limit_enable = 1;
 	sdata->fp_x = 720;
 	sdata->fp_y = 2728;
 	atomic_set(&sdata->target_vrefresh, oneplus_panel_get_refresh_rate());
