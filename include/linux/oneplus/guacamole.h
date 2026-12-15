@@ -22,7 +22,10 @@ static inline bool oneplus_sm8150_ipa_has_counter(const struct device_node *np)
 	       oneplus_sm8150_machine();
 }
 
+struct devfreq_dev_profile;
+
 int guacamole_sm8150_revision(void);
+int guacamole_bw_table(struct device *dev, bool ddr, struct devfreq_dev_profile *profile);
 int guacamole_select_iommus(struct device_node *parent);
 int guacamole_select_tbus(struct device_node *parent);
 
