@@ -47,8 +47,6 @@
 /* 64 bytes is enough to store the requests and provides padding to 4 bytes */
 #define QMP_MSG_LEN			64
 
-#define QMP_NUM_COOLING_RESOURCES	2
-
 #define QMP_DEBUGFS_FILES		4
 
 static bool qmp_cdev_max_state = 1;
@@ -56,7 +54,7 @@ static bool qmp_cdev_max_state = 1;
 struct qmp_cooling_device {
 	struct thermal_cooling_device *cdev;
 	struct qmp *qmp;
-	char *name;
+	const char *name;
 	bool state;
 };
 
@@ -72,6 +70,7 @@ struct qmp_cooling_device {
  * @tx_lock: provides synchronization between multiple callers of qmp_send()
  * @qdss_clk: QDSS clock hw struct
  * @cooling_devs: thermal cooling devices
+ * @num_cooling_devs: number of registered cooling devices
  * @debugfs_root: directory for the developer/tester interface
  * @debugfs_files: array of individual debugfs entries under debugfs_root
  */
@@ -91,6 +90,7 @@ struct qmp {
 
 	struct clk_hw qdss_clk;
 	struct qmp_cooling_device *cooling_devs;
+	unsigned int num_cooling_devs;
 	struct dentry *debugfs_root;
 	struct dentry *debugfs_files[QMP_DEBUGFS_FILES];
 };
@@ -375,67 +375,57 @@ static int qmp_cooling_device_add(struct qmp *qmp,
 				  struct qmp_cooling_device *qmp_cdev,
 				  struct device_node *node)
 {
-	char *cdev_name = (char *)node->name;
-
 	qmp_cdev->qmp = qmp;
 	qmp_cdev->state = !qmp_cdev_max_state;
-	qmp_cdev->name = cdev_name;
-	qmp_cdev->cdev = devm_thermal_of_child_cooling_device_register
-				(qmp->dev, node,
-				cdev_name,
-				qmp_cdev, &qmp_cooling_device_ops);
+	qmp_cdev->name = node->name;
+	qmp_cdev->cdev = thermal_of_cooling_device_register(node, 0, node->name, qmp_cdev,
+							    &qmp_cooling_device_ops);
 
 	if (IS_ERR(qmp_cdev->cdev))
 		dev_err(qmp->dev, "unable to register %s cooling device\n",
-			cdev_name);
+			node->name);
 
 	return PTR_ERR_OR_ZERO(qmp_cdev->cdev);
 }
 
+static void qmp_cooling_devices_remove(struct qmp *qmp)
+{
+	while (qmp->num_cooling_devs)
+		thermal_cooling_device_unregister(qmp->cooling_devs[--qmp->num_cooling_devs].cdev);
+}
+
 static int qmp_cooling_devices_register(struct qmp *qmp)
 {
-	struct device_node *np;
-	int count = 0;
+	struct device_node *np = qmp->dev->of_node;
+	unsigned int count = of_get_available_child_count(np);
 	int ret;
 
-	np = qmp->dev->of_node;
+	if (!count)
+		return 0;
 
-	qmp->cooling_devs = devm_kcalloc(qmp->dev, QMP_NUM_COOLING_RESOURCES,
-					 sizeof(*qmp->cooling_devs),
-					 GFP_KERNEL);
-
+	qmp->cooling_devs = devm_kcalloc(qmp->dev, count, sizeof(*qmp->cooling_devs), GFP_KERNEL);
 	if (!qmp->cooling_devs)
 		return -ENOMEM;
 
 	for_each_available_child_of_node_scoped(np, child) {
 		if (!of_property_present(child, "#cooling-cells"))
 			continue;
-		ret = qmp_cooling_device_add(qmp, &qmp->cooling_devs[count++],
+		if (qmp->num_cooling_devs == count) {
+			ret = -E2BIG;
+			goto unroll;
+		}
+		ret = qmp_cooling_device_add(qmp, &qmp->cooling_devs[qmp->num_cooling_devs],
 					     child);
 		if (ret)
 			goto unroll;
+		qmp->num_cooling_devs++;
 	}
-
-	if (!count)
-		devm_kfree(qmp->dev, qmp->cooling_devs);
 
 	return 0;
 
 unroll:
-	while (--count >= 0)
-		thermal_cooling_device_unregister
-			(qmp->cooling_devs[count].cdev);
-	devm_kfree(qmp->dev, qmp->cooling_devs);
-
+	qmp_cooling_devices_remove(qmp);
 	return ret;
-}
-
-static void qmp_cooling_devices_remove(struct qmp *qmp)
-{
-	int i;
-
-	for (i = 0; i < QMP_NUM_COOLING_RESOURCES; i++)
-		thermal_cooling_device_unregister(qmp->cooling_devs[i].cdev);
 }
 
 /**
