@@ -313,6 +313,7 @@
 #define SMB5_VPH_TRACK_MASK				GENMASK(1, 0)
 #define SMB5_VPH_TRACK_300MV				BIT(1)
 #define SMB5_TYPEC_SNK_STATUS				0x506
+#define SMB5_TYPEC_MISC_STATUS				0x50b
 #define SMB5_SNK_RP_STD_BIT				BIT(3)
 #define SMB5_SNK_RP_1P5_BIT				BIT(2)
 #define SMB5_SNK_RP_3P0_BIT				BIT(1)
@@ -4806,39 +4807,6 @@ static ssize_t usb_Temp_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(usb_Temp);
 
-/* OxygenOS distinguishes the detected source from the fixed USB_PD supply. */
-static ssize_t real_type_show(struct device *dev, struct device_attribute *attr, char *buf)
-{
-	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
-	const char *name;
-	int ret, type;
-
-	guard(mutex)(&chip->dash_icl.lock);
-	if (oneplus_dash_is_active()) {
-		int present;
-
-		ret = smb5_get_usb_present(chip, &present);
-		if (ret)
-			return ret;
-		return sysfs_emit(buf, "%s\n", present ? "DASH" : "Unknown");
-	}
-
-	ret = smb5_classify_usb(chip, &type, &name);
-	if (ret)
-		return ret;
-
-	return sysfs_emit(buf, "%s\n", name);
-}
-static DEVICE_ATTR_RO(real_type);
-
-static struct attribute *smb5_guacamole_usb_attrs[] = {
-	&dev_attr_real_type.attr,
-	&dev_attr_otg_switch.attr,
-	&dev_attr_usb_Temp.attr,
-	NULL,
-};
-ATTRIBUTE_GROUPS(smb5_guacamole_usb);
-
 /* OxygenOS reports millivolts and uses 950 mV for unavailable samples. */
 #define SMB5_USB_TEMP_DEFAULT_MV	950
 
@@ -4878,12 +4846,6 @@ static struct attribute *smb5_usbtemp_attrs[] = {
 
 static const struct attribute_group smb5_usbtemp_group = {
 	.attrs = smb5_usbtemp_attrs,
-};
-
-static const struct attribute_group *smb5_guacamoleb_usb_groups[] = {
-	&smb5_guacamole_usb_group,
-	&smb5_usbtemp_group,
-	NULL,
 };
 
 static bool smb5_get_usbtemp_channels(struct smb_chip *chip)
@@ -5257,6 +5219,14 @@ static ssize_t oplus_battery_cc_show(struct device *dev,
 	return sysfs_emit(buf, "0\n");
 }
 
+static ssize_t charge_technology_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	/* Both boards advertise VOOC support even with the cable unplugged. */
+	return sysfs_emit(buf, "%d\n", oneplus_sm8150_machine());
+}
+static DEVICE_ATTR_RO(charge_technology);
+
 static struct device_attribute oplus_batt_attr_mmi_charging_enable =
 	__DEVICE_ATTR(mmi_charging_enable, 0664,
 		      oplus_mmi_charging_enable_show,
@@ -5268,8 +5238,6 @@ static struct device_attribute oplus_batt_attr_voocchg_ing =
 	__DEVICE_ATTR(voocchg_ing, 0444, oplus_dash_active_show, NULL);
 static struct device_attribute oplus_batt_attr_fast_charge =
 	__DEVICE_ATTR(fast_charge, 0444, oplus_dash_active_show, NULL);
-static struct device_attribute oplus_batt_attr_charge_technology =
-	__DEVICE_ATTR(charge_technology, 0444, oplus_dash_active_show, NULL);
 static struct device_attribute oplus_batt_attr_chip_soc =
 	__DEVICE_ATTR(chip_soc, 0444, oplus_chip_soc_show, NULL);
 static struct device_attribute oplus_batt_attr_battery_fcc =
@@ -5286,7 +5254,7 @@ static struct attribute *oplus_chg_battery_attrs[] = {
 	&oplus_batt_attr_cool_down.attr,
 	&oplus_batt_attr_voocchg_ing.attr,
 	&oplus_batt_attr_fast_charge.attr,
-	&oplus_batt_attr_charge_technology.attr,
+	&dev_attr_charge_technology.attr,
 	&oplus_batt_attr_chip_soc.attr,
 	&oplus_batt_attr_battery_fcc.attr,
 	&oplus_batt_attr_battery_rm.attr,
@@ -5375,6 +5343,48 @@ static ssize_t oplus_usb_status_show(struct device *dev,
 	return sysfs_emit(buf, "%d\n", status);
 }
 
+enum oplus_charger_subtype {
+	OPLUS_CHARGER_DEFAULT = 0,
+	OPLUS_CHARGER_VOOC = 1,
+	OPLUS_CHARGER_PD = 3,
+};
+
+static ssize_t fast_chg_type_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	enum oplus_charger_subtype type = OPLUS_CHARGER_DEFAULT;
+
+	guard(mutex)(&oplus_chg_lock);
+	if (oneplus_dash_is_active())
+		type = OPLUS_CHARGER_VOOC;
+	else if (oplus_chg_chip &&
+		 READ_ONCE(oplus_chg_chip->pd_icl.state) == SMB5_PD_ICL_ACTIVE)
+		type = OPLUS_CHARGER_PD;
+
+	return sysfs_emit(buf, "%u\n", type);
+}
+static DEVICE_ATTR_RO(fast_chg_type);
+
+static ssize_t typec_cc_orientation_show(struct device *dev,
+					 struct device_attribute *attr, char *buf)
+{
+	unsigned int status;
+	int ret;
+
+	guard(mutex)(&oplus_chg_lock);
+	if (!oplus_chg_chip)
+		return -ENODEV;
+
+	ret = regmap_read(oplus_chg_chip->regmap,
+			  oplus_chg_chip->base + SMB5_TYPEC_MISC_STATUS, &status);
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "%d\n",
+			  status & CC_ATTACHED_BIT ? 1 + !!(status & CC_ORIENTATION_BIT) : 0);
+}
+static DEVICE_ATTR_RO(typec_cc_orientation);
+
 static struct device_attribute oplus_usb_attr_otg_switch =
 	__DEVICE_ATTR(otg_switch, 0664, oplus_otg_switch_show,
 		      oplus_otg_switch_store);
@@ -5382,16 +5392,47 @@ static struct device_attribute oplus_usb_attr_otg_online =
 	__DEVICE_ATTR(otg_online, 0444, oplus_otg_online_show, NULL);
 static struct device_attribute oplus_usb_attr_usb_status =
 	__DEVICE_ATTR(usb_status, 0444, oplus_usb_status_show, NULL);
-static struct device_attribute oplus_usb_attr_fast_chg_type =
-	__DEVICE_ATTR(fast_chg_type, 0444, oplus_dash_active_show, NULL);
 static struct device_attribute oplus_usb_attr_fastchg_status =
 	__DEVICE_ATTR(fastchg_status, 0444, oplus_dash_active_show, NULL);
+
+/* OxygenOS distinguishes the detected source from the fixed USB_PD supply. */
+static ssize_t real_type_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
+	const char *name;
+	int ret, type;
+
+	guard(mutex)(&chip->dash_icl.lock);
+	ret = smb5_classify_usb(chip, &type, &name);
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "%s\n", name);
+}
+static DEVICE_ATTR_RO(real_type);
+
+static struct attribute *smb5_guacamole_usb_attrs[] = {
+	&dev_attr_real_type.attr,
+	&dev_attr_otg_switch.attr,
+	&dev_attr_usb_Temp.attr,
+	&oplus_usb_attr_usb_status.attr,
+	&dev_attr_typec_cc_orientation.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(smb5_guacamole_usb);
+
+static const struct attribute_group *smb5_guacamoleb_usb_groups[] = {
+	&smb5_guacamole_usb_group,
+	&smb5_usbtemp_group,
+	NULL,
+};
 
 static struct attribute *oplus_chg_usb_attrs[] = {
 	&oplus_usb_attr_otg_switch.attr,
 	&oplus_usb_attr_otg_online.attr,
 	&oplus_usb_attr_usb_status.attr,
-	&oplus_usb_attr_fast_chg_type.attr,
+	&dev_attr_fast_chg_type.attr,
+	&dev_attr_typec_cc_orientation.attr,
 	&oplus_usb_attr_fastchg_status.attr,
 	NULL,
 };
