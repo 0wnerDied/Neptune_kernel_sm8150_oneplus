@@ -9,6 +9,7 @@
 #include <linux/firmware.h>
 #include <linux/iopoll.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/soc/qcom/llcc-qcom.h>
 #include "adreno_coresight.h"
 #include "adreno_dispatch.h"
@@ -1484,6 +1485,11 @@ static inline int adreno_is_a702_family(struct adreno_device *adreno_dev)
 	u32 rev = ADRENO_GPUREV(adreno_dev);
 
 	return (rev == ADRENO_REV_A702 || rev == ADRENO_REV_A704);
+}
+
+static inline bool adreno_is_guacamole_v1(struct adreno_device *adreno_dev)
+{
+	return adreno_dev->chipid == 0x06040000 && oneplus_sm8150_machine();
 }
 
 static inline int adreno_is_a640v2(struct adreno_device *adreno_dev)

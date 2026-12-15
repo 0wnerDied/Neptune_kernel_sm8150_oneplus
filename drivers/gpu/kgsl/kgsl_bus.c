@@ -10,6 +10,7 @@
 #include <linux/sort.h>
 #include <soc/qcom/of_common.h>
 
+#include "adreno.h"
 #include "kgsl_bus.h"
 #include "kgsl_device.h"
 #include "kgsl_pwrctrl.h"
@@ -197,6 +198,15 @@ int kgsl_bus_init(struct kgsl_device *device, struct platform_device *pdev)
 	int count, index;
 	int ddr = kgsl_get_ddrtype();
 
+	if (adreno_is_guacamole_v1(ADRENO_DEVICE(device))) {
+		const char *name = "qcom,bus-table-ddr-v1";
+
+		if (of_property_count_u32_elems(pdev->dev.of_node, name) != 13)
+			return -EINVAL;
+		pwr->ddr_table = kgsl_bus_get_table(pdev, name, &count);
+		goto done;
+	}
+
 	if (ddr >= 0) {
 		char str[32];
 
@@ -219,13 +229,14 @@ int kgsl_bus_init(struct kgsl_device *device, struct platform_device *pdev)
 	 */
 	pwr->ddr_table = kgsl_bus_get_table_from_opp_freqs(pdev, &count);
 
+done:
 	if (IS_ERR(pwr->ddr_table)) {
 		int ret = PTR_ERR(pwr->ddr_table);
 
 		pwr->ddr_table = NULL;
 		return ret;
 	}
-done:
+
 	pwr->ddr_table_count = count;
 
 	/*

@@ -966,6 +966,19 @@ static int adreno_setup_speedbin(struct kgsl_device *device)
 	u32 supp_hw, speedbin;
 	int ret;
 
+	/* SM8150 v1 uses the same power table for every speed bin. */
+	if (adreno_is_a640(adreno_dev) && oneplus_sm8150_machine()) {
+		ret = guacamole_sm8150_revision();
+		if (ret < 0)
+			return ret;
+		if (ret == 1) {
+			adreno_dev->chipid = 0x06040000;
+			device->speed_bin = 0;
+			supp_hw = BIT(2);
+			return devm_pm_opp_set_supported_hw(&pdev->dev, &supp_hw, 1);
+		}
+	}
+
 	/* Use speedbin fuse if present. Otherwise, fallback to softfuse */
 	ret = adreno_read_speed_bin(pdev, &speedbin);
 	/*

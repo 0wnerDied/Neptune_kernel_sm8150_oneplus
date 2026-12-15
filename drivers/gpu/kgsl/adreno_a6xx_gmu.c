@@ -350,6 +350,7 @@ int a6xx_load_pdc_ucode(struct adreno_device *adreno_dev)
 	struct platform_device *gmu_pdev = GMU_PDEV(KGSL_DEVICE(adreno_dev));
 	struct device *gmu_pdev_dev = GMU_PDEV_DEV(KGSL_DEVICE(adreno_dev));
 	struct resource *res_pdc, *res_cfg, *res_seq;
+	bool v1 = adreno_is_guacamole_v1(adreno_dev);
 	unsigned int cfg_offset, seq_offset;
 	void __iomem *cfg = NULL, *seq = NULL;
 	const struct adreno_a6xx_core *a6xx_core = to_a6xx_core(adreno_dev);
@@ -406,7 +407,8 @@ int a6xx_load_pdc_ucode(struct adreno_device *adreno_dev)
 	 * Try to get the "gmu_pdc" resource, fallback to legacy "kgsl_gmu_pdc_cfg"
 	 * if not found
 	 */
-	res_cfg = platform_get_resource_byname(gmu_pdev, IORESOURCE_MEM, "gmu_pdc");
+	res_cfg = platform_get_resource_byname(gmu_pdev, IORESOURCE_MEM,
+					       v1 ? "gmu_pdc_v1" : "gmu_pdc");
 	if (!res_cfg)
 		res_cfg = platform_get_resource_byname(gmu_pdev, IORESOURCE_MEM,
 				"kgsl_gmu_pdc_cfg");
@@ -449,7 +451,7 @@ int a6xx_load_pdc_ucode(struct adreno_device *adreno_dev)
 		 * "kgsl_gmu_pdc_seq" if not found.
 		 */
 		res_seq = platform_get_resource_byname(gmu_pdev, IORESOURCE_MEM,
-				"gmu_pdc_seq");
+						       v1 ? "gmu_pdc_seq_v1" : "gmu_pdc_seq");
 		if (!res_seq)
 			res_seq = platform_get_resource_byname(gmu_pdev,
 					IORESOURCE_MEM, "kgsl_gmu_pdc_seq");
