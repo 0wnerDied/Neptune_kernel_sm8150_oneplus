@@ -416,12 +416,15 @@ static void csid_configure_ipp(struct csid_device *csid, bool enable)
 	cfg = format->data_type << IPP_CFG0_DATA_TYPE |
 	      format->decode_format << IPP_CFG0_DECODE_FORMAT |
 	      IPP_CFG0_PIX_STORE_EN | IPP_CFG0_FORMAT_MEASURE | IPP_CFG0_TIMESTAMP_EN;
-	if (split->sync != CSID_IPP_SYNC_NONE) {
-		u32 height = csid->fmt[MSM_CSID_PAD_SINK].height;
+	/* The last input line drives the IPP early EOF strobe on single IFEs too. */
+	if (split->sync != CSID_IPP_SYNC_NONE || (csid->camx_paths & BIT(MSM_CSID_IPP))) {
+		const struct v4l2_mbus_framefmt *sink = &csid->fmt[MSM_CSID_PAD_SINK];
+		u32 hcrop = (sink->width - 1) << 16;
 
-		writel_relaxed((u32)split->last_pixel << 16 | split->first_pixel,
-			       csid->base + CSID_IPP_HCROP);
-		writel_relaxed((height - 1) << 16, csid->base + CSID_IPP_VCROP);
+		if (split->sync != CSID_IPP_SYNC_NONE)
+			hcrop = (u32)split->last_pixel << 16 | split->first_pixel;
+		writel_relaxed(hcrop, csid->base + CSID_IPP_HCROP);
+		writel_relaxed((sink->height - 1) << 16, csid->base + CSID_IPP_VCROP);
 		cfg |= IPP_CFG0_CROP_H_EN | IPP_CFG0_CROP_V_EN | IPP_CFG0_EARLY_EOF_EN;
 	}
 
