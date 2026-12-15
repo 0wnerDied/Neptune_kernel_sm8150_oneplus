@@ -377,16 +377,17 @@ int camss_camx_parse_sensor_config(struct cam_crm_memory *mem,
 	/* The high byte tags the device, not the sensor operation. */
 	switch (pkt.op_code & GENMASK(23, 0)) {
 	case CAMX_SENSOR_UPDATE:
+		if (pkt.request_id && !pkt.num_cmd_buf) {
+			out->operation = CAMX_SENSOR_CONFIG_NOP;
+			return 0;
+		}
 		out->operation = CAMX_SENSOR_CONFIG_UPDATE;
 		out->update = (struct camx_sensor_update) {};
 		break;
 	case CAMX_SENSOR_NOP:
+		/* Downstream reports readiness without consuming any command. */
 		out->operation = CAMX_SENSOR_CONFIG_NOP;
-		if (!pkt.request_id)
-			return -EINVAL;
-		if (!pkt.num_cmd_buf)
-			return 0;
-		break;
+		return pkt.request_id ? 0 : -EINVAL;
 	case CAMX_SENSOR_INIT:
 		out->operation = CAMX_SENSOR_CONFIG_INIT;
 		break;
@@ -403,8 +404,9 @@ int camss_camx_parse_sensor_config(struct cam_crm_memory *mem,
 		return -EOPNOTSUPP;
 	}
 
-	if (pkt.request_id && out->operation < CAMX_SENSOR_CONFIG_UPDATE)
-		return -EINVAL;
+	/* Setup and stream commands are independent of the frame queue. */
+	if (out->operation < CAMX_SENSOR_CONFIG_UPDATE)
+		out->request_id = 0;
 	if (pkt.num_cmd_buf != 1 || !IS_ALIGNED(pkt.cmd_buf_offset, sizeof(u32)) ||
 	    check_add_overflow(sizeof(pkt), pkt.cmd_buf_offset, &desc_offset) ||
 	    desc_offset > pkt.size || sizeof(cmd) > pkt.size - desc_offset ||
@@ -413,8 +415,10 @@ int camss_camx_parse_sensor_config(struct cam_crm_memory *mem,
 	ret = camss_camx_read(mem, handle, desc_pos, pkt.size - desc_offset, sizeof(cmd), &cmd);
 	if (ret)
 		return ret;
-	if (out->operation == CAMX_SENSOR_CONFIG_NOP)
-		return cmd.length ? -EINVAL : 0;
+	if (pkt.request_id && out->operation == CAMX_SENSOR_CONFIG_UPDATE && !cmd.length) {
+		out->operation = CAMX_SENSOR_CONFIG_NOP;
+		return 0;
+	}
 	/* A mode packet can include a full sensor correction table. */
 	if (cmd.type != CAMX_CMD_BUF_I2C || !cmd.length || cmd.length > cmd.size ||
 	    cmd.length > (out->operation == CAMX_SENSOR_CONFIG_MODE ? SZ_32K : SZ_16K) ||
