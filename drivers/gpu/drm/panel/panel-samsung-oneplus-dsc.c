@@ -2794,6 +2794,8 @@ static int samsung_oneplus_dsc_send_pps_hs(struct samsung_oneplus_dsc *ctx)
 	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	ret = mipi_dsi_picture_parameter_set(ctx->dsi, &pps);
 	ctx->dsi->mode_flags = saved_flags;
+	if (!ret)
+		usleep_range(10000, 11000);
 
 	return ret;
 }
@@ -3672,7 +3674,6 @@ static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
 		dev_err(dev, "Failed to transmit DSC PPS: %d\n", ret);
 		goto disable_supplies;
 	}
-	usleep_range(10000, 11000);
 
 	if (ctx->dci_p3_mode) {
 		ret = samsung_oneplus_dsc_set_dci_p3(ctx, true);
