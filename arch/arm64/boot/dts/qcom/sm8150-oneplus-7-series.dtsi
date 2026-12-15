@@ -2477,6 +2477,11 @@
 	regulator-min-microvolt = <1000000>;
 };
 
+&wlan_mem {
+	/* WLFW is handed this carveout by physical address before host DMA starts. */
+	iommu-addresses = <&wifi 0 0x8bc00000 0 0x180000>;
+};
+
 &wifi {
 	compatible = "qcom,sm8150-icnss", "qcom,icnss";
 
