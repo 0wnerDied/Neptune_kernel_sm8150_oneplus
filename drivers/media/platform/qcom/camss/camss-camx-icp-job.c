@@ -1302,6 +1302,10 @@ void camx_icp_jobs_init(struct camx_icp_device *dev)
 
 void camx_icp_jobs_stop(struct camx_icp_device *dev)
 {
+	/*
+	 * Each submission waits for its firmware reply. Once the worker
+	 * drains there is no frame left for A5 to abort.
+	 */
 	WRITE_ONCE(dev->stopping, true);
 	flush_work(&dev->work);
 	dev->config = dev->active_config;

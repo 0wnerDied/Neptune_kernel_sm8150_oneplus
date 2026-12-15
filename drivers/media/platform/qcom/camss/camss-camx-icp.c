@@ -297,7 +297,6 @@ static long camx_icp_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 	struct camx_icp_device *dev;
 	struct cam_control ctl;
 	void __user *data;
-	int ret;
 
 	if (cmd != VIDIOC_CAM_CONTROL)
 		return camss_camx_event_ioctl(file, cmd, arg);
@@ -339,9 +338,8 @@ static long camx_icp_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 			return flush.request_id ? camx_icp_job_cancel(dev, flush.request_id) : -EINVAL;
 
 		camx_icp_jobs_stop(dev);
-		ret = camss_icp_session_abort(camx->icp.hw, &dev->session);
 		WRITE_ONCE(dev->stopping, false);
-		return ret;
+		return 0;
 	}
 
 	if (ctl.size != sizeof(lifecycle))
@@ -364,9 +362,8 @@ static long camx_icp_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		if (dev->state != CAMX_ICP_STARTED)
 			return -EINVAL;
 		camx_icp_jobs_stop(dev);
-		ret = camss_icp_session_abort(camx->icp.hw, &dev->session);
 		dev->state = CAMX_ICP_ACQUIRED;
-		return ret;
+		return 0;
 	case CAM_RELEASE_DEV:
 		camx_icp_destroy_device(camx, dev);
 		return 0;
