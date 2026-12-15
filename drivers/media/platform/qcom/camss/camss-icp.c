@@ -238,10 +238,13 @@ static void camss_icp_shutdown(struct camss_icp *icp)
 	ramoops_boot_progress("A5 cleanup: HFI stopped\n");
 	ret = reset_control_assert(icp->reset);
 	ramoops_boot_progress("A5 cleanup: block reset returned\n");
-	if (ret)
+	if (ret) {
 		dev_err(icp->dev, "failed to assert camera resets: %d\n", ret);
-	pm_runtime_put_sync_suspend(icp->dev);
-	ramoops_boot_progress("A5 cleanup: runtime suspend returned\n");
+		pm_runtime_put_sync_suspend(icp->dev);
+	} else {
+		/* The following engine queries share the CAMNOC paths. */
+		pm_runtime_put_autosuspend(icp->dev);
+	}
 	camss_icp_unmap_memory(icp);
 	ramoops_boot_progress("A5 cleanup: memory released\n");
 	icp->running = false;
@@ -568,16 +571,21 @@ static int camss_icp_runtime_suspend(struct device *dev)
 {
 	struct camss_icp *icp = dev_get_drvdata(dev);
 
+	if (icp->ipe_rate != icp->ipe_boot_rate &&
+	    !clk_set_rate(icp->ipe_clock, icp->ipe_boot_rate))
+		icp->ipe_rate = icp->ipe_boot_rate;
+	if (icp->bps_rate != icp->bps_boot_rate &&
+	    !clk_set_rate(icp->bps_clock, icp->bps_boot_rate))
+		icp->bps_rate = icp->bps_boot_rate;
+
 	clk_bulk_disable_unprepare(icp->num_clocks, icp->clocks);
 	ramoops_boot_progress("A5 clocks off\n");
-	clk_set_rate(icp->ipe_clock, icp->ipe_boot_rate);
-	clk_set_rate(icp->bps_clock, icp->bps_boot_rate);
-	icp->ipe_rate = icp->ipe_boot_rate;
-	icp->bps_rate = icp->bps_boot_rate;
 	camss_icp_boot_bw(icp);
 	icc_bulk_disable(ARRAY_SIZE(icp->paths), icp->paths);
+	ramoops_boot_progress("A5 interconnects off\n");
 	dev_pm_genpd_set_performance_state(icp->pds->pd_devs[ICP_PD_MMCX], 0);
 	icp->mmcx_level = 0;
+	ramoops_boot_progress("A5 runtime suspend done\n");
 
 	return 0;
 }
@@ -700,6 +708,8 @@ static int camss_icp_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	pm_runtime_set_autosuspend_delay(dev, 100);
+	pm_runtime_use_autosuspend(dev);
 	return devm_pm_runtime_enable(dev);
 }
 
