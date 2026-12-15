@@ -406,8 +406,10 @@ int camss_camx_parse_sensor_config(struct cam_crm_memory *mem,
 		return ret;
 	if (out->operation == CAMX_SENSOR_CONFIG_NOP)
 		return cmd.length ? -EINVAL : 0;
-	if (cmd.type != CAMX_CMD_BUF_I2C || !cmd.length || cmd.length > SZ_16K ||
-	    cmd.length > cmd.size || !IS_ALIGNED(cmd.offset, sizeof(u32)))
+	/* A mode packet can include a full sensor correction table. */
+	if (cmd.type != CAMX_CMD_BUF_I2C || !cmd.length || cmd.length > cmd.size ||
+	    cmd.length > (out->operation == CAMX_SENSOR_CONFIG_MODE ? SZ_32K : SZ_16K) ||
+	    !IS_ALIGNED(cmd.offset, sizeof(u32)))
 		return -EINVAL;
 
 	settings = kmalloc(cmd.length, GFP_KERNEL_ACCOUNT);
