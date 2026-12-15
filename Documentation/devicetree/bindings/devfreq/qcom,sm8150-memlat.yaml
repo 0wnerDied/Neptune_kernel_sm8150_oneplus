@@ -10,14 +10,17 @@ maintainers:
   - 0wnerDied <l7z@0b1t.tech>
 
 description:
-  Each monitor counts misses at one cache level for a set of CPUs.
+  A memory latency monitor counts misses at one cache level for a set
+  of CPUs. A CPU monitor uses only cycles to set a DDR bandwidth floor.
   The service rate for the downstream path depends on the CPU rate
   and the hardware revision. L2 and L3 refills are CPU PMU events.
   Last-level cache misses come from the DDR latency aggregator.
 
 properties:
   compatible:
-    const: qcom,sm8150-memlat
+    enum:
+      - qcom,sm8150-memlat
+      - qcom,sm8150-cpu-mon
 
   interconnects:
     maxItems: 1
@@ -56,9 +59,19 @@ required:
   - compatible
   - interconnects
   - qcom,cpulist
-  - qcom,cachemiss-ev
   - qcom,core-dev-table-v1
   - qcom,core-dev-table-v2
+
+if:
+  properties:
+    compatible:
+      const: qcom,sm8150-cpu-mon
+then:
+  properties:
+    qcom,cachemiss-ev: false
+else:
+  required:
+    - qcom,cachemiss-ev
 
 additionalProperties: false
 

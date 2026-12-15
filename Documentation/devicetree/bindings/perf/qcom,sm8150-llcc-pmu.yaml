@@ -23,7 +23,7 @@ properties:
     description: DDR latency aggregator registers.
 
 patternProperties:
-  '^qcom,cpu[047]-(cpu-l3|cpu-llcc|llcc-ddr)-lat$':
+  '^qcom,(cpu[047]-(cpu-l3|cpu-llcc|llcc-ddr)-lat|cpu4-cpu-ddr-latfloor)$':
     $ref: /schemas/devfreq/qcom,sm8150-memlat.yaml#
 
 required:
