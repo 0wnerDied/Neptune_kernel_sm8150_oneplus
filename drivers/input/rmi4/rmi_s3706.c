@@ -53,6 +53,8 @@ struct rmi_s3706 {
 	u16 f54_command;
 	bool update_pending;
 	u8 corner_mask;
+	bool game_enabled;
+	u8 default_noise;
 	bool blanked;
 	bool gesture_mode;
 	bool hold_armed;
@@ -252,6 +254,7 @@ static const struct proc_ops s3706_fw_ops = {
 	.proc_write = s3706_fw_write,
 };
 
+#define S3706_F12_CTRL11	0x03
 #define S3706_F12_CTRL20	0x06
 #define S3706_F12_DATA4		0x02
 #define S3706_F51_PAGE		0x0400
@@ -315,6 +318,7 @@ struct s3706_settings {
 	bool hold;
 	bool charging;
 	enum s3706_proximity_mode proximity;
+	u8 game_noise;
 	u8 direction;
 };
 
@@ -638,6 +642,36 @@ static int s3706_set_direction(struct rmi_s3706 *ts, u8 direction)
 	return 0;
 }
 
+static int s3706_set_game_noise(struct rmi_s3706 *ts, u8 level)
+{
+	struct rmi_device *rmi_dev = ts->xport->rmi_dev;
+	u16 addr = ts->f12_control + S3706_F12_CTRL11;
+	u8 ctrl[13], noise;
+	int ret;
+
+	if (!level && !ts->game_enabled)
+		return 0;
+	if (!ts->f54_command)
+		return -EOPNOTSUPP;
+
+	/* Control 11 is a single packet. Keep its factory filter setting. */
+	ret = rmi_read_block(rmi_dev, addr, ctrl, sizeof(ctrl));
+	if (ret)
+		return ret;
+	if (!ts->game_enabled)
+		ts->default_noise = ctrl[12];
+	noise = level ?: ts->default_noise;
+	if (ctrl[12] != noise) {
+		ctrl[12] = noise;
+		ret = rmi_write_block(rmi_dev, addr, ctrl, sizeof(ctrl));
+		if (ret)
+			return ret;
+		ts->update_pending = true;
+	}
+	ts->game_enabled = !!level;
+	return 0;
+}
+
 static int s3706_sync(struct rmi_s3706 *ts, bool suspend)
 {
 	const struct s3706_settings *cfg = &s3706_settings;
@@ -692,6 +726,17 @@ static int s3706_sync(struct rmi_s3706 *ts, bool suspend)
 		ret = s3706_force_update(ts);
 		if (ret)
 			return ret;
+	}
+
+	if (!idle) {
+		ret = s3706_set_game_noise(ts, cfg->game_noise);
+		if (ret)
+			return ret;
+		if (ts->update_pending) {
+			ret = s3706_force_update(ts);
+			if (ret)
+				return ret;
+		}
 	}
 
 	if (idle && !ts->gesture_mode)
@@ -839,6 +884,7 @@ enum s3706_control {
 	S3706_CONTROL_SWITCH,
 	S3706_CONTROL_HOLD,
 	S3706_CONTROL_DIRECTION,
+	S3706_CONTROL_GAME,
 	S3706_CONTROL_CHARGING,
 	S3706_CONTROL_PROXIMITY,
 	S3706_CONTROL_GESTURE,
@@ -858,6 +904,7 @@ static const struct s3706_node s3706_nodes[] = {
 	{ "fp_enable", S3706_CONTROL_HOLD },
 	{ "charge_detect", S3706_CONTROL_CHARGING },
 	{ "fd_enable", S3706_CONTROL_PROXIMITY },
+	{ "game_switch_enable", S3706_CONTROL_GAME },
 	{ "tpedge_limit_enable", S3706_CONTROL_DIRECTION },
 	{ "oppo_tp_limit_enable", S3706_CONTROL_DIRECTION },
 	{ "double_tap_enable", S3706_CONTROL_GESTURE, S3706_DOUBLE_TAP },
@@ -905,6 +952,9 @@ static ssize_t s3706_control_read(struct file *file, char __user *buf,
 			break;
 		case S3706_CONTROL_DIRECTION:
 			v = cfg->direction;
+			break;
+		case S3706_CONTROL_GAME:
+			v = cfg->game_noise;
 			break;
 		case S3706_CONTROL_PROXIMITY:
 			v = cfg->proximity;
@@ -962,7 +1012,7 @@ static ssize_t s3706_control_write(struct file *file, const char __user *buf,
 		 !(text[1] & 0x70) && (text[1] != '\n' || !isdigit(text[0]));
 	if (legacy)
 		v = s3706_legacy_mask(text);
-	else if (kstrtou32(text, 0, &v))
+	else if (kstrtou32(text, node->control == S3706_CONTROL_GAME ? 16 : 0, &v))
 		return -EINVAL;
 
 	guard(mutex)(&s3706_lock);
@@ -989,6 +1039,13 @@ static ssize_t s3706_control_write(struct file *file, const char __user *buf,
 		if (v >= ARRAY_SIZE(s3706_corner_masks))
 			return -EINVAL;
 		cfg->direction = v;
+		break;
+	case S3706_CONTROL_GAME:
+		if (v > U8_MAX)
+			return -EINVAL;
+		if (v && s3706_active && !s3706_active->f54_command)
+			return -EOPNOTSUPP;
+		cfg->game_noise = v;
 		break;
 	case S3706_CONTROL_PROXIMITY:
 		if (v > S3706_PROXIMITY_STANDBY)
@@ -1111,6 +1168,7 @@ int rmi_s3706_bind(struct rmi_device *rmi_dev, struct input_dev *input)
 
 	f54 = rmi_find_function(rmi_dev, 0x54);
 	ts->f54_command = f54 && !f54->dev.driver ? f54->fd.command_base_addr : 0;
+	ts->game_enabled = false;
 	ts->update_pending = false;
 
 	ts->panel.notifier_call = s3706_panel_notify;
