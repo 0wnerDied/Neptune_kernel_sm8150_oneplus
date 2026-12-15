@@ -1082,8 +1082,9 @@ static long camss_camx_ioctl(struct file *file, unsigned int cmd,
 		return video_ioctl2(file, cmd, user_arg);
 	if (copy_from_user(&ctl, (void __user *)user_arg, sizeof(ctl)))
 		return -EFAULT;
-	if (ctl.handle_type != CAM_HANDLE_USER_POINTER || !ctl.handle ||
-	    ctl.reserved)
+	/* Legacy CamX leaves the request manager pointer type unset. */
+	if ((ctl.handle_type && ctl.handle_type != CAM_HANDLE_USER_POINTER) ||
+	    !ctl.handle || ctl.reserved)
 		return -EINVAL;
 
 	mutex_lock(&camx->lock);
