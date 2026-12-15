@@ -100,6 +100,7 @@ struct camss_jpeg_hw {
 	const struct camss_jpeg_registers *regs;
 	void __iomem *base;
 	struct completion irq_done;
+	u32 expected;
 	u32 status;
 	int irq;
 };
@@ -124,7 +125,7 @@ static irqreturn_t camss_jpeg_irq(int irq, void *data)
 		return IRQ_NONE;
 
 	writel(status, hw->base + regs->irq_clear);
-	if (status & readl(hw->base + regs->irq_mask)) {
+	if (status & READ_ONCE(hw->expected)) {
 		writel(0, hw->base + regs->irq_mask);
 		hw->status = status;
 		complete(&hw->irq_done);
@@ -141,7 +142,9 @@ static void camss_jpeg_arm_irq(struct camss_jpeg_hw *hw, u32 mask)
 	writel(U32_MAX, hw->base + regs->irq_clear);
 	synchronize_irq(hw->irq);
 	reinit_completion(&hw->irq_done);
-	writel(mask, hw->base + regs->irq_mask);
+	WRITE_ONCE(hw->expected, mask);
+	/* Titan 175 enables all sources and selects the ACK by command state. */
+	writel(U32_MAX, hw->base + regs->irq_mask);
 }
 
 static int camss_jpeg_wait(struct camss_jpeg_hw *hw, u32 wanted,
@@ -159,6 +162,9 @@ static int camss_jpeg_wait(struct camss_jpeg_hw *hw, u32 wanted,
 			       !(hw->status & hw->regs->irq_error) ? 0 : -EIO;
 	} while (time_before(jiffies, deadline));
 
+	pr_warn_ratelimited("camss: JPEG %s timeout wanted=%#x status=%#x mask=%#x version=%#x\n",
+			    hw->regs->name, wanted, readl(hw->base + hw->regs->irq_status),
+			    readl(hw->base + hw->regs->irq_mask), readl(hw->base));
 	return -ETIMEDOUT;
 }
 
