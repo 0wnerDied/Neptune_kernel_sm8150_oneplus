@@ -376,6 +376,23 @@
 			};
 		};
 
+		pm8150_tz {
+			cooling-maps {
+				map-cpus {
+					trip = <&{/thermal-zones/pm8150_tz/trips/trip0}>;
+					cooling-device =
+						<&cpu0 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cpu1 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cpu2 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cpu3 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cpu4 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cpu5 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cpu6 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cpu7 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>;
+				};
+			};
+		};
+
 		pm8150b-bcl-lvl0 {
 			polling-delay-passive = <100>;
 			polling-delay = <0>;
