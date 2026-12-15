@@ -94,6 +94,10 @@ properties:
   firmware-name:
     maxItems: 1
 
+  qcom,bwmon:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: DDR bandwidth monitor powered by the NPU core clocks and GDSC.
+
   qcom,qmp:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: AOSS mailbox for NPU bandwidth notifications.

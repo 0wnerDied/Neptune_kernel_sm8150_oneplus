@@ -23,6 +23,7 @@ properties:
   compatible:
     oneOf:
       - const: qcom,msm8998-bwmon       # BWMON v4
+      - const: qcom,sm8150-npu-bwmon    # BWMON v4 in the NPU power domain
       - items:
           - enum:
               - qcom,eliza-cpu-bwmon
