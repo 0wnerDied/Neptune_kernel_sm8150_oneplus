@@ -76,7 +76,7 @@ static const struct kernel_param_ops psci_sleep_ops = {
 };
 
 __module_param_call("lpm_levels.", sleep_disabled, &psci_sleep_ops,
-		    &psci_sleep_disabled, 0644, 1, 0);
+		    &psci_sleep_disabled, 0664, 1, 0);
 
 void psci_set_domain_state(struct generic_pm_domain *pd, unsigned int state_idx,
 			   u32 state)
