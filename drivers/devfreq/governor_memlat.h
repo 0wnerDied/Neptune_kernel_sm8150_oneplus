@@ -6,6 +6,7 @@
 #include <linux/devfreq-governor.h>
 
 #define MEMLAT_GOVERNOR	"mem_latency"
+#define COMPUTE_GOVERNOR	"compute"
 
 struct memlat_sample {
 	u64 instructions;
@@ -26,10 +27,12 @@ struct memlat_monitor {
 	struct memlat_entry *map;
 	unsigned int count;
 	unsigned int ratio_ceil;
+	bool compute;
 	bool idle;
 	bool reset;
 };
 
 extern const struct attribute_group *memlat_groups[];
+extern const struct attribute_group *compute_groups[];
 
 #endif

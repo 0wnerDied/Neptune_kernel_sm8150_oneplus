@@ -144,7 +144,8 @@ static int llcc_create_monitors(struct device *dev)
 		struct platform_device *pdev;
 		int ret;
 
-		if (!of_device_is_compatible(np, "qcom,sm8150-memlat"))
+		if (!of_device_is_compatible(np, "qcom,sm8150-memlat") &&
+		    !of_device_is_compatible(np, "qcom,sm8150-cpu-mon"))
 			continue;
 
 		/* The Android power scripts address each target under /soc. */

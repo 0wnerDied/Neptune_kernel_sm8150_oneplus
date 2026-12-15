@@ -34,8 +34,10 @@ static int memlat_get_freq(struct devfreq *df, unsigned long *freq)
 			struct memlat_sample s = {};
 
 			mon->sample(mon, cpu, &s);
-			if (s.usec <= 0 || !s.misses ||
-			    div64_u64(s.instructions, s.misses) > mon->ratio_ceil)
+			if (s.usec <= 0)
+				continue;
+			if (!mon->compute &&
+			    (!s.misses || div64_u64(s.instructions, s.misses) > mon->ratio_ceil))
 				continue;
 			mhz = max(mhz, div64_u64(s.cycles, s.usec));
 		}
@@ -135,6 +137,21 @@ const struct attribute_group *memlat_groups[] = {
 	NULL,
 };
 
+static struct attribute *compute_attrs[] = {
+	&dev_attr_freq_map.attr,
+	NULL,
+};
+
+static const struct attribute_group compute_group = {
+	.name = COMPUTE_GOVERNOR,
+	.attrs = compute_attrs,
+};
+
+const struct attribute_group *compute_groups[] = {
+	&compute_group,
+	NULL,
+};
+
 static struct devfreq_governor memlat_governor = {
 	.name = MEMLAT_GOVERNOR,
 	.attrs = DEVFREQ_GOV_ATTR_POLLING_INTERVAL,
@@ -143,8 +160,25 @@ static struct devfreq_governor memlat_governor = {
 	.event_handler = memlat_event,
 };
 
+static struct devfreq_governor compute_governor = {
+	.name = COMPUTE_GOVERNOR,
+	.attrs = DEVFREQ_GOV_ATTR_POLLING_INTERVAL,
+	.flags = DEVFREQ_GOV_FLAG_IMMUTABLE,
+	.get_target_freq = memlat_get_freq,
+	.event_handler = memlat_event,
+};
+
 static int __init memlat_init(void)
 {
-	return devfreq_add_governor(&memlat_governor);
+	int ret;
+
+	ret = devfreq_add_governor(&memlat_governor);
+	if (ret)
+		return ret;
+
+	ret = devfreq_add_governor(&compute_governor);
+	if (ret)
+		devfreq_remove_governor(&memlat_governor);
+	return ret;
 }
 subsys_initcall(memlat_init);

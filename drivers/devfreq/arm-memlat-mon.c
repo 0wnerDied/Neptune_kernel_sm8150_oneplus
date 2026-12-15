@@ -25,6 +25,7 @@ struct memlat_core {
 };
 
 struct memlat_cpu {
+	struct memlat_core *core;
 	struct perf_event *misses;
 	struct memlat_sample prev;
 	struct memlat_sample now;
@@ -82,16 +83,19 @@ static int memlat_online(unsigned int cpu, struct hlist_node *node)
 		core->instructions = event;
 	}
 
-	event = memlat_counter(cpu, lat->miss_type, lat->miss_event);
-	if (IS_ERR(event)) {
-		if (!core->users) {
-			perf_event_release_kernel(core->instructions);
-			perf_event_release_kernel(core->cycles);
+	if (!lat->mon.compute) {
+		event = memlat_counter(cpu, lat->miss_type, lat->miss_event);
+		if (IS_ERR(event)) {
+			if (!core->users) {
+				perf_event_release_kernel(core->instructions);
+				perf_event_release_kernel(core->cycles);
+			}
+			goto fail;
 		}
-		goto fail;
+		lat->cpu[cpu].misses = event;
 	}
 	core->users++;
-	lat->cpu[cpu].misses = event;
+	lat->cpu[cpu].core = core;
 	lat->cpu[cpu].prev.usec = 0;
 	return 0;
 
@@ -108,14 +112,17 @@ fail:
 static int memlat_offline(unsigned int cpu, struct hlist_node *node)
 {
 	struct arm_memlat *lat = hlist_entry(node, struct arm_memlat, node);
-	struct memlat_core *core = per_cpu_ptr(&memlat_cores, cpu);
 	struct memlat_cpu *c = &lat->cpu[cpu];
+	struct memlat_core *core = c->core;
 
-	if (!c->misses)
+	if (!core)
 		return 0;
 
-	perf_event_release_kernel(c->misses);
-	c->misses = NULL;
+	if (c->misses) {
+		perf_event_release_kernel(c->misses);
+		c->misses = NULL;
+	}
+	c->core = NULL;
 	if (!--core->users) {
 		perf_event_release_kernel(core->instructions);
 		perf_event_release_kernel(core->cycles);
@@ -125,14 +132,16 @@ static int memlat_offline(unsigned int cpu, struct hlist_node *node)
 
 static void memlat_read(void *arg)
 {
-	struct memlat_core *core = this_cpu_ptr(&memlat_cores);
 	struct memlat_cpu *c = arg;
+	struct memlat_core *core = c->core;
 
-	if (perf_event_read_local(core->cycles, &c->now.cycles, NULL, NULL) ||
-	    perf_event_read_local(core->instructions, &c->now.instructions, NULL, NULL) ||
-	    perf_event_read_local(c->misses, &c->now.misses, NULL, NULL)) {
-		c->now.usec = 0;
+	c->now.usec = 0;
+	if (perf_event_read_local(core->cycles, &c->now.cycles, NULL, NULL))
 		return;
+	if (c->misses) {
+		if (perf_event_read_local(core->instructions, &c->now.instructions, NULL, NULL) ||
+		    perf_event_read_local(c->misses, &c->now.misses, NULL, NULL))
+			return;
 	}
 	c->now.usec = ktime_to_us(ktime_get());
 }
@@ -144,7 +153,7 @@ static void memlat_sample_cpu(struct memlat_monitor *mon, int cpu, struct memlat
 
 	if (mon->reset)
 		c->prev.usec = 0;
-	if (!c->misses || idle_cpu(cpu))
+	if (!c->core || idle_cpu(cpu))
 		return;
 	if (smp_call_function_single(cpu, memlat_read, c, true)) {
 		c->prev.usec = 0;
@@ -173,7 +182,7 @@ static int memlat_set_freq(struct device *dev, unsigned long *freq, u32 flags)
 	dev_pm_opp_put(opp);
 
 	/* OSM and the CPU port are 16 bytes wide, the DDR port is four. */
-	peak = *freq / 1000 * (lat->miss_event == LLCC_MISSES ? 4 : 16);
+	peak = *freq / 1000 * (lat->mon.compute || lat->miss_event == LLCC_MISSES ? 4 : 16);
 	if (lat->mon.idle && (lat->mon.reset || *freq == lat->mon.map[0].target_hz))
 		peak = 0;
 	if (peak == lat->peak)
@@ -291,13 +300,16 @@ static int memlat_probe(struct platform_device *pdev)
 	if (!lat->cpu)
 		return -ENOMEM;
 
-	ret = of_property_read_u32(dev->of_node, "qcom,cachemiss-ev", &lat->miss_event);
-	if (ret)
-		return ret;
-	ret = memlat_miss_type(dev, lat->miss_event);
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "cannot find miss counter\n");
-	lat->miss_type = ret;
+	lat->mon.compute = of_device_is_compatible(dev->of_node, "qcom,sm8150-cpu-mon");
+	if (!lat->mon.compute) {
+		ret = of_property_read_u32(dev->of_node, "qcom,cachemiss-ev", &lat->miss_event);
+		if (ret)
+			return ret;
+		ret = memlat_miss_type(dev, lat->miss_event);
+		if (ret < 0)
+			return dev_err_probe(dev, ret, "cannot find miss counter\n");
+		lat->miss_type = ret;
+	}
 
 	lat->path = devm_of_icc_get(dev, NULL);
 	if (IS_ERR_OR_NULL(lat->path))
@@ -318,8 +330,10 @@ static int memlat_probe(struct platform_device *pdev)
 	lat->mon.sample = memlat_sample_cpu;
 	lat->profile.polling_ms = 50;
 	lat->profile.target = memlat_set_freq;
-	lat->profile.dev_groups = memlat_groups;
-	df = devm_devfreq_add_device(dev, &lat->profile, MEMLAT_GOVERNOR, &lat->mon);
+	lat->profile.dev_groups = lat->mon.compute ? compute_groups : memlat_groups;
+	df = devm_devfreq_add_device(dev, &lat->profile,
+				     lat->mon.compute ? COMPUTE_GOVERNOR : MEMLAT_GOVERNOR,
+				     &lat->mon);
 	if (IS_ERR(df))
 		return dev_err_probe(dev, PTR_ERR(df), "cannot register devfreq\n");
 
@@ -328,6 +342,7 @@ static int memlat_probe(struct platform_device *pdev)
 
 static const struct of_device_id memlat_match[] = {
 	{ .compatible = "qcom,sm8150-memlat" },
+	{ .compatible = "qcom,sm8150-cpu-mon" },
 	{ }
 };
 
