@@ -3168,24 +3168,28 @@ static void samsung_oneplus_dsc_connector_attrs(struct samsung_oneplus_dsc *ctx,
 
 static int samsung_oneplus_dsc_read_stage(struct samsung_oneplus_dsc *ctx)
 {
-	struct mipi_dsi_multi_context read_ctx = { .dsi = ctx->dsi };
-	struct mipi_dsi_multi_context lock_ctx = { .dsi = ctx->dsi };
+	struct mipi_dsi_device *dsi = ctx->dsi;
 	ssize_t ret;
 	u8 stage;
 
 	lockdep_assert_held(&ctx->io_lock);
 
-	/* The stock LCD information sequence reads the panel stage under F0. */
-	mipi_dsi_dcs_write_seq_multi(&read_ctx, 0xf0, 0x5a, 0x5a);
-	ret = read_ctx.accum_err ?: samsung_oneplus_dsc_read_info(ctx->dsi, 0xdb, &stage, 1);
-	mipi_dsi_dcs_write_seq_multi(&lock_ctx, 0xf0, 0xa5, 0xa5);
-	if (lock_ctx.accum_err)
-		return lock_ctx.accum_err;
+	/* Retry before programming C5 while the panel is leaving sleep. */
+	for (int i = 0; i < 2; i++) {
+		struct mipi_dsi_multi_context read_ctx = { .dsi = dsi };
+		struct mipi_dsi_multi_context lock_ctx = { .dsi = dsi };
+
+		mipi_dsi_dcs_write_seq_multi(&read_ctx, 0xf0, 0x5a, 0x5a);
+		ret = read_ctx.accum_err ?: samsung_oneplus_dsc_read_info(dsi, 0xdb, &stage, 1);
+		mipi_dsi_dcs_write_seq_multi(&lock_ctx, 0xf0, 0xa5, 0xa5);
+		if (lock_ctx.accum_err)
+			return lock_ctx.accum_err;
+		if (ret == 1)
+			break;
+	}
+
 	if (ret != 1) {
-		dev_warn(&ctx->dsi->dev,
-			 "Panel stage read returned %zd, defaulting to standard OSC\n",
-			 ret);
-		ctx->oscillator = SAMSUNG_ONEPLUS_OSC_STANDARD;
+		dev_warn(&dsi->dev, "Panel stage read returned %zd, using standard OSC\n", ret);
 		return 0;
 	}
 
@@ -3666,16 +3670,6 @@ static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
 		goto disable_supplies;
 	}
 	usleep_range(10000, 11000);
-
-	if (ctx->oscillator == SAMSUNG_ONEPLUS_OSC_UNREAD) {
-		ret = samsung_oneplus_dsc_read_stage(ctx);
-		if (ret) {
-			dev_warn(dev,
-				 "Failed to read panel stage (%d), defaulting to standard OSC\n",
-				 ret);
-			ctx->oscillator = SAMSUNG_ONEPLUS_OSC_STANDARD;
-		}
-	}
 
 	if (ctx->dci_p3_mode) {
 		ret = samsung_oneplus_dsc_set_dci_p3(ctx, true);
