@@ -22,6 +22,21 @@ properties:
   reg:
     maxItems: 1
 
+  clocks:
+    minItems: 1
+    maxItems: 3
+
+  interconnect-compute-noc:
+    type: object
+    $ref: qcom,rpmh-common.yaml#
+    description: Compute NoC sharing the aggregation NoC register space.
+    properties:
+      compatible:
+        const: qcom,sm8150-compute-noc
+    required:
+      - compatible
+    unevaluatedProperties: false
+
   compatible:
     enum:
       - qcom,sc7180-aggre1-noc
@@ -109,6 +124,42 @@ required:
 allOf:
   - $ref: qcom,rpmh-common.yaml#
   - if:
+      properties:
+        compatible:
+          const: qcom,sm8150-aggre1-noc
+    then:
+      properties:
+        clocks:
+          items:
+            - description: UFS PHY AXI aggregation clock
+            - description: Primary USB3 AXI aggregation clock
+            - description: Secondary USB3 AXI aggregation clock
+
+  - if:
+      properties:
+        compatible:
+          const: qcom,sm8150-aggre2-noc
+    then:
+      properties:
+        clocks:
+          items:
+            - description: IPA core clock
+    else:
+      properties:
+        interconnect-compute-noc: false
+
+  - if:
+      not:
+        properties:
+          compatible:
+            enum:
+              - qcom,sm8150-aggre1-noc
+              - qcom,sm8150-aggre2-noc
+    then:
+      properties:
+        clocks: false
+
+  - if:
       not:
         properties:
           compatible:
@@ -117,6 +168,7 @@ allOf:
               - qcom,sc8180x-mc-virt
               - qcom,sc8180x-qup-virt
               - qcom,sdx65-mc-virt
+              - qcom,sm8150-compute-noc
               - qcom,sm8250-qup-virt
     then:
       required:
