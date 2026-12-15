@@ -1969,6 +1969,10 @@ static int dpu_plane_atomic_set_property(struct drm_plane *plane,
 		if (state->fence)
 			return -EINVAL;
 
+		/* SDE uses zero for a layer without an acquire fence. */
+		if (!val)
+			return 0;
+
 		pstate->legacy_input_fence = sync_file_get_fence(val);
 		if (!pstate->legacy_input_fence)
 			return -EINVAL;
