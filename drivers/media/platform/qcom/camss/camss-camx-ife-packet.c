@@ -401,6 +401,12 @@ static int camx_ife_parse_io(const struct camx_io_config *io, const struct camss
 	return 0;
 }
 
+/* Legacy blobs can reserve more whole entries than the active count. */
+static bool camx_ife_array_fits(size_t bytes, size_t stride, u32 count)
+{
+	return !(bytes % stride) && count <= bytes / stride;
+}
+
 static int camx_ife_parse_hfr(const void *data, size_t size, const struct camss_camx_ife *ife,
 			     struct camx_ife_hfr_config *config)
 {
@@ -412,8 +418,7 @@ static int camx_ife_parse_hfr(const void *data, size_t size, const struct camss_
 	if (size < prefix || size > sizeof(hfr))
 		return -EINVAL;
 	memcpy(&hfr, data, size);
-	if (!hfr.ports || hfr.ports > CAMX_IFE_MAX_OUTPUTS ||
-	    size != prefix + hfr.ports * sizeof(hfr.port[0]))
+	if (!hfr.ports || !camx_ife_array_fits(size - prefix, sizeof(hfr.port[0]), hfr.ports))
 		return -EINVAL;
 	*config = (struct camx_ife_hfr_config) {};
 	for (i = 0; i < hfr.ports; i++) {
@@ -451,8 +456,7 @@ static int camx_ife_parse_clock(const void *data, size_t size, unsigned long rdi
 	if (size < prefix || size > sizeof(clock))
 		return -EINVAL;
 	memcpy(&clock, data, size);
-	if (clock.rdi_count > CAMX_IFE_MAX_RDI ||
-	    size != prefix + clock.rdi_count * sizeof(clock.rdi_hz[0]))
+	if (!camx_ife_array_fits(size - prefix, sizeof(clock.rdi_hz[0]), clock.rdi_count))
 		return -EINVAL;
 	if (clock.usage != usage || (usage == CAM_ISP_RES_USAGE_SINGLE && clock.right_hz))
 		return -EOPNOTSUPP;
@@ -477,7 +481,7 @@ static int camx_ife_parse_bandwidth(const void *data, size_t size, unsigned long
 	if (size < prefix || size > sizeof(bw))
 		return -EINVAL;
 	memcpy(&bw, data, size);
-	if (bw.rdi_count > CAMX_IFE_MAX_RDI || size != prefix + bw.rdi_count * sizeof(bw.rdi[0]))
+	if (!camx_ife_array_fits(size - prefix, sizeof(bw.rdi[0]), bw.rdi_count))
 		return -EINVAL;
 	if (bw.usage != usage || (usage == CAM_ISP_RES_USAGE_SINGLE &&
 				  (bw.right.camnoc_bps || bw.right.memory_bps)))
