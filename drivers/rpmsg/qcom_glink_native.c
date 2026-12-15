@@ -378,9 +378,14 @@ static int qcom_glink_tx(struct qcom_glink *glink,
 		spin_unlock_irqrestore(&glink->tx_lock, flags);
 
 		wait_event_timeout(glink->tx_avail_notify,
+				   READ_ONCE(glink->abort_tx) ||
 				   qcom_glink_tx_avail(glink) >= tlen, 10 * HZ);
 
 		spin_lock_irqsave(&glink->tx_lock, flags);
+		if (glink->abort_tx) {
+			ret = -EIO;
+			goto out;
+		}
 
 		if (qcom_glink_tx_avail(glink) >= tlen)
 			glink->sent_read_notify = false;
@@ -1454,12 +1459,12 @@ static int qcom_glink_request_intent(struct qcom_glink *glink,
 				 READ_ONCE(channel->intent_req_result) == 0 ||
 				 (READ_ONCE(channel->intent_req_result) > 0 &&
 				  READ_ONCE(channel->intent_received)) ||
-				 glink->abort_tx,
+				 READ_ONCE(glink->abort_tx),
 				 10 * HZ);
 	if (!ret) {
 		dev_err(glink->dev, "intent request timed out\n");
 		ret = -ETIMEDOUT;
-	} else if (glink->abort_tx) {
+	} else if (READ_ONCE(glink->abort_tx)) {
 		ret = -ECANCELED;
 	} else {
 		ret = READ_ONCE(channel->intent_req_result) ? 0 : -EAGAIN;
@@ -1944,18 +1949,15 @@ static int qcom_glink_remove_device(struct device *dev, void *data)
 	return 0;
 }
 
-void qcom_glink_native_remove(struct qcom_glink *glink)
+void qcom_glink_native_abort(struct qcom_glink *glink)
 {
 	struct glink_channel *channel;
 	unsigned long flags;
 	int cid;
-	int ret;
-
-	qcom_glink_cancel_rx_work(glink);
 
 	/* Fail all attempts at sending messages */
 	spin_lock_irqsave(&glink->tx_lock, flags);
-	glink->abort_tx = true;
+	WRITE_ONCE(glink->abort_tx, true);
 	wake_up_all(&glink->tx_avail_notify);
 	spin_unlock_irqrestore(&glink->tx_lock, flags);
 
@@ -1964,6 +1966,18 @@ void qcom_glink_native_remove(struct qcom_glink *glink)
 	idr_for_each_entry(&glink->lcids, channel, cid)
 		qcom_glink_intent_req_abort(channel);
 	spin_unlock_irqrestore(&glink->idr_lock, flags);
+}
+EXPORT_SYMBOL_GPL(qcom_glink_native_abort);
+
+void qcom_glink_native_remove(struct qcom_glink *glink)
+{
+	struct glink_channel *channel;
+	int cid;
+	int ret;
+
+	/* The RX worker can itself be waiting for space in the TX FIFO. */
+	qcom_glink_native_abort(glink);
+	qcom_glink_cancel_rx_work(glink);
 
 	ret = device_for_each_child(glink->dev, NULL, qcom_glink_remove_device);
 	if (ret)
