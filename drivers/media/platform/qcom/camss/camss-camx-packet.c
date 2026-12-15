@@ -252,9 +252,10 @@ static int camx_sensor_decode_settings(const u8 *cur, size_t remaining, u16 addr
 	if (!remaining)
 		return -EINVAL;
 
-	/* CamX submits the initial group-held exposure as a mode command. */
+	/* A mode packet can start with exposure and carry more I2C commands. */
 	if (settings->operation == CAMX_SENSOR_CONFIG_MODE && !settings->byte_addr &&
-	    remaining >= 16 && remaining == 8 + 8 * get_unaligned_le16(cur) &&
+	    remaining >= 16 && get_unaligned_le16(cur) &&
+	    remaining >= 8 + 8 * get_unaligned_le16(cur) &&
 	    get_unaligned_le32(cur + 8) == 0x0104 && get_unaligned_le32(cur + 12) == 1) {
 		settings->operation = CAMX_SENSOR_CONFIG_UPDATE;
 		settings->update = (struct camx_sensor_update) {};
