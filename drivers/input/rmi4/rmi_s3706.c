@@ -13,6 +13,7 @@
 #include <linux/firmware.h>
 #include <linux/input.h>
 #include <linux/input/goodix-gf9508.h>
+#include <linux/iopoll.h>
 #include <linux/pm_wakeup.h>
 #include <linux/seq_file.h>
 #include <linux/mutex.h>
@@ -40,8 +41,10 @@ struct rmi_s3706 {
 	u16 f01_control;
 	u16 f12_control;
 	u16 f12_data;
-	u16 f51_control;
 	u16 f51_data;
+	u16 f54_command;
+	bool update_pending;
+	u8 corner_mask;
 	bool blanked;
 	bool gesture_mode;
 	bool hold_armed;
@@ -246,8 +249,12 @@ static const struct proc_ops s3706_fw_ops = {
 #define S3706_F51_TAP_Y		0x0421
 #define S3706_F51_TAP_TIME	0x0422
 #define S3706_F51_HOLD		0x0429
-#define S3706_F51_EDGE		0x0a
+#define S3706_F51_GRIP_MODE	0x040c
+#define S3706_F51_CORNER_SIZE	0x040f
+#define S3706_F51_EDGE_SIZE	0x0410
+#define S3706_F51_CORNERS	0x0412
 #define S3706_F51_PROXIMITY	0x38
+#define S3706_F54_FORCE_UPDATE	BIT(2)
 #define S3706_HOLD_DOWN		0x0f
 #define S3706_HOLD_UP		0x1f
 
@@ -283,6 +290,8 @@ static const unsigned short s3706_keycodes[] = {
 	[S3706_S] = 248,
 };
 
+static const u8 s3706_corner_masks[] = { 0x03, 0x05, 0x03, 0x0a };
+
 struct s3706_settings {
 	u32 gestures;
 	bool enabled;
@@ -290,7 +299,7 @@ struct s3706_settings {
 	bool hold;
 	bool charging;
 	u8 proximity;
-	bool edge;
+	u8 direction;
 };
 
 static struct s3706_settings s3706_settings = {
@@ -489,6 +498,61 @@ static int s3706_proximity_mode(struct rmi_s3706 *ts, bool enable)
 	return 0;
 }
 
+static int s3706_force_update(struct rmi_s3706 *ts)
+{
+	struct rmi_device *rmi_dev = ts->xport->rmi_dev;
+	int ret, err;
+	u8 status;
+
+	ret = rmi_write(rmi_dev, ts->f54_command, S3706_F54_FORCE_UPDATE);
+	if (ret)
+		return ret;
+
+	ret = read_poll_timeout(rmi_read, err, err || !(status & GENMASK(2, 0)),
+				10000, 900000, true, rmi_dev, ts->f54_command, &status);
+	if (!ret && !err)
+		ts->update_pending = false;
+	return ret ?: err;
+}
+
+static int s3706_set_direction(struct rmi_s3706 *ts, u8 direction)
+{
+	struct rmi_device *rmi_dev = ts->xport->rmi_dev;
+	u8 mask = s3706_corner_masks[direction];
+	u8 size;
+	int ret;
+
+	if (ts->corner_mask == mask && !ts->restore)
+		return 0;
+
+	/* Clear the old corners before selecting the new orientation. */
+	ts->corner_mask = 0;
+	ret = rmi_write(rmi_dev, S3706_F51_CORNERS, 0);
+	if (ret)
+		return ret;
+	ret = rmi_write(rmi_dev, S3706_F51_CORNERS, mask);
+	if (ret)
+		return ret;
+	ret = rmi_write(rmi_dev, S3706_F51_GRIP_MODE, mask == 0x03 ? 0x67 : 0x6f);
+	if (ret)
+		return ret;
+	ret = rmi_read(rmi_dev, S3706_F51_CORNER_SIZE, &size);
+	if (ret)
+		return ret;
+	if (ts->f54_command && size != 0x28) {
+		ret = rmi_write(rmi_dev, S3706_F51_EDGE_SIZE, 0x0f);
+		if (ret)
+			return ret;
+		ret = rmi_write(rmi_dev, S3706_F51_CORNER_SIZE, 0x28);
+		if (ret)
+			return ret;
+		ts->update_pending = true;
+	}
+
+	ts->corner_mask = mask;
+	return 0;
+}
+
 static int s3706_sync(struct rmi_s3706 *ts, bool suspend)
 {
 	const struct s3706_settings *cfg = &s3706_settings;
@@ -536,8 +600,17 @@ static int s3706_sync(struct rmi_s3706 *ts, bool suspend)
 			if (ret)
 				return ret;
 		}
-		ret = s3706_update_bit(rmi_dev, ts->f51_control + S3706_F51_EDGE,
-				       BIT(0), cfg->edge);
+		if (idle) {
+			ts->corner_mask = 0;
+		} else {
+			ret = s3706_set_direction(ts, cfg->direction);
+			if (ret)
+				return ret;
+		}
+	}
+
+	if (!idle && ts->update_pending) {
+		ret = s3706_force_update(ts);
 		if (ret)
 			return ret;
 	}
@@ -688,7 +761,7 @@ enum s3706_control {
 	S3706_CONTROL_MASK,
 	S3706_CONTROL_SWITCH,
 	S3706_CONTROL_HOLD,
-	S3706_CONTROL_EDGE,
+	S3706_CONTROL_DIRECTION,
 	S3706_CONTROL_CHARGING,
 	S3706_CONTROL_PROXIMITY,
 	S3706_CONTROL_GESTURE,
@@ -708,8 +781,8 @@ static const struct s3706_node s3706_nodes[] = {
 	{ "fp_enable", S3706_CONTROL_HOLD },
 	{ "charge_detect", S3706_CONTROL_CHARGING },
 	{ "fd_enable", S3706_CONTROL_PROXIMITY },
-	{ "tpedge_limit_enable", S3706_CONTROL_EDGE },
-	{ "oppo_tp_limit_enable", S3706_CONTROL_EDGE },
+	{ "tpedge_limit_enable", S3706_CONTROL_DIRECTION },
+	{ "oppo_tp_limit_enable", S3706_CONTROL_DIRECTION },
 	{ "double_tap_enable", S3706_CONTROL_GESTURE, S3706_DOUBLE_TAP },
 	{ "single_tap_enable", S3706_CONTROL_GESTURE, S3706_SINGLE_TAP },
 	{ "double_swipe_enable", S3706_CONTROL_GESTURE, S3706_DOUBLE_SWIPE },
@@ -753,8 +826,8 @@ static ssize_t s3706_control_read(struct file *file, char __user *buf,
 		case S3706_CONTROL_HOLD:
 			v = cfg->hold;
 			break;
-		case S3706_CONTROL_EDGE:
-			v = cfg->edge;
+		case S3706_CONTROL_DIRECTION:
+			v = cfg->direction;
 			break;
 		case S3706_CONTROL_PROXIMITY:
 			v = cfg->proximity;
@@ -835,8 +908,10 @@ static ssize_t s3706_control_write(struct file *file, const char __user *buf,
 			return -EOPNOTSUPP;
 		cfg->hold = !!v;
 		break;
-	case S3706_CONTROL_EDGE:
-		cfg->edge = !!v;
+	case S3706_CONTROL_DIRECTION:
+		if (v >= ARRAY_SIZE(s3706_corner_masks))
+			return -EINVAL;
+		cfg->direction = v;
 		break;
 	case S3706_CONTROL_PROXIMITY:
 		if (v > 2)
@@ -943,7 +1018,7 @@ int rmi_s3706_bind(struct rmi_device *rmi_dev, struct input_dev *input)
 {
 	struct rmi_s3706 *ts = rmi_dev->xport->s3706;
 	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
-	struct rmi_function *f12, *f51;
+	struct rmi_function *f12, *f51, *f54;
 	int ret, i;
 
 	if (!ts)
@@ -953,10 +1028,12 @@ int rmi_s3706_bind(struct rmi_device *rmi_dev, struct input_dev *input)
 		return dev_err_probe(&rmi_dev->dev, -ENODEV, "missing S3706B touch function\n");
 
 	f51 = rmi_find_function(rmi_dev, 0x51);
-	if (f51 && (f51->fd.data_base_addr & 0xff00) == S3706_F51_PAGE) {
+	if (f51 && (f51->fd.data_base_addr & 0xff00) == S3706_F51_PAGE)
 		ts->f51_data = f51->fd.data_base_addr;
-		ts->f51_control = f51->fd.control_base_addr;
-	}
+
+	f54 = rmi_find_function(rmi_dev, 0x54);
+	ts->f54_command = f54 && !f54->dev.driver ? f54->fd.command_base_addr : 0;
+	ts->update_pending = false;
 
 	ts->panel.notifier_call = s3706_panel_notify;
 	ret = samsung_oneplus_panel_register_notifier(&ts->panel);
