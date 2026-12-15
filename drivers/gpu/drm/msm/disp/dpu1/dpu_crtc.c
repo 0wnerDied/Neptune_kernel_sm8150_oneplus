@@ -343,7 +343,7 @@ static void _dpu_crtc_setup_blend_cfg(struct dpu_crtc_mixer *mixer,
 	fg_alpha = alpha;
 
 	/* default to opaque blending */
-	if (pstate->base.pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE ||
+	if (!fg_alpha || pstate->base.pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE ||
 	    !format->alpha_enable) {
 		blend_op = DPU_BLEND_FG_ALPHA_FG_CONST |
 			DPU_BLEND_BG_ALPHA_BG_CONST;
@@ -479,6 +479,10 @@ static void _dpu_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 		fb = state->fb;
 		plane_stage = pstate->stage;
 		plane_alpha = state->alpha;
+		/* HWC can keep both halves of the old spot until its next frame. */
+		if (cstate->fingerprint_request == DPU_FINGERPRINT_AUTH_DONE &&
+		    pstate->custom_role == DPU_PLANE_CUSTOM_FINGERPRINT_PRESSED)
+			plane_alpha = 0;
 		if (dim_stage != DPU_STAGE_BASE) {
 			if (plane_stage >= dim_stage)
 				plane_stage++;
@@ -1293,8 +1297,12 @@ static bool dpu_crtc_kickoff_fingerprint(struct drm_crtc *crtc,
 		return false;
 	}
 
-	if (!cstate->fingerprint_press_visible && !kms->fingerprint_ready)
+	if (cstate->fingerprint_press_visible == kms->fingerprint_ready) {
+		/* Retry delivery to a new listener without stalling scanout. */
+		if (kms->fingerprint_ready)
+			kms->fingerprint_ops->report_ready(kms->fingerprint_data, true);
 		return false;
+	}
 
 	dpu_crtc_begin_frame(to_dpu_crtc(crtc), 1);
 	ret = dpu_encoder_kickoff_and_wait_for_transfer(encoder);
