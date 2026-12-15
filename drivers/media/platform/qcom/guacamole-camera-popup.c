@@ -12,6 +12,7 @@
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
@@ -49,6 +50,16 @@ enum guacamole_popup_calibration_field {
 	POPUP_TRAVEL,
 	POPUP_SENSITIVITY,
 	POPUP_CALIBRATION_FIELDS,
+};
+
+/* The OnePlus 7 Pro defaults have no per-module endpoint samples. */
+static const u16 guacamole_popup_defaults[POPUP_CALIBRATION_FIELDS] = {
+	[POPUP_DOWN_LIMIT] = 150,
+	[POPUP_UP_LIMIT] = 150,
+	[POPUP_BRAKE_DOWN_HALL_DOWN] = 500,
+	[POPUP_BRAKE_UP_HALL_UP] = 500,
+	[POPUP_TRAVEL] = GUACAMOLE_POPUP_TRAVEL_LIMIT,
+	[POPUP_SENSITIVITY] = GUACAMOLE_POPUP_SENSITIVITY_0P034MT,
 };
 
 enum guacamole_popup_position {
@@ -637,6 +648,11 @@ static int guacamole_popup_parse_calibration(const char *buf, size_t count, u16 
 	if (!cal[POPUP_DOWN_LIMIT] || !cal[POPUP_UP_LIMIT] ||
 	    !cal[POPUP_TRAVEL] || cal[POPUP_SENSITIVITY] != GUACAMOLE_POPUP_SENSITIVITY_0P034MT)
 		return -EINVAL;
+
+	/* Permit an exact readback of the uncalibrated board preset. */
+	if (of_machine_is_compatible("oneplus,guacamole") &&
+	    !memcmp(cal, guacamole_popup_defaults, sizeof(guacamole_popup_defaults)))
+		return 0;
 
 	if (cal[POPUP_CLOSED_HALL_DOWN] <= cal[POPUP_DOWN_LIMIT] ||
 	    cal[POPUP_CLOSED_HALL_UP] > cal[POPUP_UP_LIMIT] ||
@@ -1234,6 +1250,10 @@ static struct platform_driver guacamole_popup_driver = {
 static int __init guacamole_popup_init(void)
 {
 	int ret;
+
+	if (of_machine_is_compatible("oneplus,guacamole"))
+		memcpy(guacamole_popup_fallback_cal, guacamole_popup_defaults,
+		       sizeof(guacamole_popup_defaults));
 
 	ret = class_register(&guacamole_popup_class);
 	if (ret)
