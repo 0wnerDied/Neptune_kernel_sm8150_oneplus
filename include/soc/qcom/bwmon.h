@@ -4,11 +4,18 @@
 
 #include <linux/devfreq.h>
 
+struct qcom_bwmon_config {
+	u32 sample_ms;
+	u32 down_count;
+	u32 throttle_adj;
+};
+
 struct qcom_bwmon_profile {
 	struct devfreq_dev_profile profile;
 	u32 average_mbps;
+	bool has_throttle;
 	int (*read_peak)(struct device *dev, u32 *mibps);
-	void (*arm)(struct device *dev, u32 sample_ms, u32 high, u32 low);
+	void (*arm)(struct device *dev, const struct qcom_bwmon_config *cfg, u32 high, u32 low);
 };
 
 struct devfreq *devm_qcom_bwmon_add(struct device *dev, struct qcom_bwmon_profile *hw,

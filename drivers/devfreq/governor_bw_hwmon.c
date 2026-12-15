@@ -14,7 +14,10 @@
 struct bw_policy {
 	struct qcom_bwmon_profile *hw;
 	u32 zones[10];
-	u32 sample_ms;
+	struct qcom_bwmon_config cfg;
+	u32 decay_rate;
+	u32 up_thres;
+	u32 hyst_trigger_count;
 	u32 io_percent;
 	u32 bw_step;
 	u32 use_ab;
@@ -71,7 +74,7 @@ static u32 bw_predict(struct bw_policy *p, u32 measured, u32 limit)
 		p->window = p->hyst_length;
 	}
 	if (measured > MIN_MBPS && measured >= p->peak * PEAK_TOLERANCE / 100) {
-		if (++p->peaks >= 3 || p->hold)
+		if (++p->peaks >= p->hyst_trigger_count || p->hold)
 			p->hold = p->hyst_length;
 	}
 	if (p->window)
@@ -84,10 +87,10 @@ static u32 bw_predict(struct bw_policy *p, u32 measured, u32 limit)
 		vote = max(vote, p->peak);
 
 	p->previous = vote;
-	p->high = max(vote, MIN_MBPS) * 110 / 100;
+	p->high = max(vote, MIN_MBPS) * (100 + p->up_thres) / 100;
 	vote += p->guard_band_mbps;
 	if (vote < p->average)
-		vote = (vote * 90 + p->average * 10) / 100;
+		vote = (vote * p->decay_rate + p->average * (100 - p->decay_rate)) / 100;
 	p->average = vote;
 	return vote * 100 / p->io_percent;
 }
@@ -111,7 +114,7 @@ static int bw_get_target(struct devfreq *df, unsigned long *freq)
 	} else {
 		*freq = bw_predict(p, measured, df->scaling_max_freq);
 		low = measured < MIN_MBPS ? 0 : measured * p->down_thres / 100;
-		p->hw->arm(df->dev.parent, p->sample_ms, p->high, low);
+		p->hw->arm(df->dev.parent, &p->cfg, p->high, low);
 	}
 	p->hw->average_mbps = p->use_ab ? roundup(p->average, p->bw_step) : 0;
 	return 0;
@@ -132,16 +135,16 @@ static int bw_event(struct devfreq *df, unsigned int event, void *data)
 	case DEVFREQ_GOV_SUSPEND:
 		devfreq_monitor_suspend(df);
 		scoped_guard(mutex, &df->lock)
-			p->hw->arm(df->dev.parent, 0, 0, 0);
+			p->hw->arm(df->dev.parent, NULL, 0, 0);
 		break;
 	case DEVFREQ_GOV_RESUME:
 		scoped_guard(mutex, &df->lock)
-			p->hw->arm(df->dev.parent, p->sample_ms, max(p->high, MIN_MBPS), 0);
+			p->hw->arm(df->dev.parent, &p->cfg, max(p->high, MIN_MBPS), 0);
 		devfreq_monitor_resume(df);
 		break;
 	case DEVFREQ_GOV_UPDATE_INTERVAL:
 		delay = clamp(*(unsigned int *)data, 10U, 500U);
-		if (delay < READ_ONCE(p->sample_ms))
+		if (delay < READ_ONCE(p->cfg.sample_ms))
 			return -EINVAL;
 		devfreq_update_interval(df, &delay);
 		break;
@@ -178,22 +181,36 @@ static ssize_t bw_store(struct device *dev, struct device_attribute *attr,
 	ret = kstrtou32(buf, 10, &val);
 	if (ret)
 		return ret;
+	if (value == &p->cfg.throttle_adj) {
+		if (!p->hw->has_throttle)
+			return -EPERM;
+		if (val > a->max)
+			return -EINVAL;
+	}
 	val = clamp(val, a->min, a->max);
 
 	guard(mutex)(&df->lock);
-	if (value == &p->sample_ms && val > df->profile->polling_ms)
+	if (value == &p->cfg.sample_ms && val > df->profile->polling_ms)
 		return -EINVAL;
 	WRITE_ONCE(*value, val);
 	return count;
 }
 
-#define BW_ATTR(_field, _min, _max) \
+#define BW_FIELD(_field, _member, _min, _max) \
 	static struct bw_attribute bw_##_field = { \
 		.attr = __ATTR(_field, 0644, bw_show, bw_store), \
-		.offset = offsetof(struct bw_policy, _field), \
+		.offset = offsetof(struct bw_policy, _member), \
 		.min = (_min), .max = (_max), \
 	}
 
+#define BW_ATTR(_field, _min, _max) BW_FIELD(_field, _field, _min, _max)
+
+BW_FIELD(sample_ms, cfg.sample_ms, 1U, 50U);
+BW_FIELD(down_count, cfg.down_count, 0U, 90U);
+BW_FIELD(throttle_adj, cfg.throttle_adj, 0U, 31U);
+BW_ATTR(decay_rate, 0U, 100U);
+BW_ATTR(up_thres, 1U, 100U);
+BW_ATTR(hyst_trigger_count, 0U, 90U);
 BW_ATTR(bw_step, 50U, 1000U);
 BW_ATTR(use_ab, 0U, 1U);
 BW_ATTR(io_percent, 1U, 100U);
@@ -203,7 +220,6 @@ BW_ATTR(hist_memory, 0U, 90U);
 BW_ATTR(hyst_length, 0U, 90U);
 BW_ATTR(guard_band_mbps, 0U, 2000U);
 BW_ATTR(idle_mbps, 0U, 2000U);
-BW_ATTR(sample_ms, 1U, 50U);
 
 static ssize_t mbps_zones_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -250,6 +266,11 @@ static DEVICE_ATTR_RW(mbps_zones);
 
 static struct attribute *bw_attrs[] = {
 	&bw_sample_ms.attr.attr,
+	&bw_down_count.attr.attr,
+	&bw_throttle_adj.attr.attr,
+	&bw_decay_rate.attr.attr,
+	&bw_up_thres.attr.attr,
+	&bw_hyst_trigger_count.attr.attr,
 	&bw_bw_step.attr.attr,
 	&bw_use_ab.attr.attr,
 	&bw_io_percent.attr.attr,
@@ -285,7 +306,11 @@ struct devfreq *devm_qcom_bwmon_add(struct device *dev, struct qcom_bwmon_profil
 	if (!p)
 		return ERR_PTR(-ENOMEM);
 	p->hw = hw;
-	p->sample_ms = 4;
+	p->cfg.sample_ms = 4;
+	p->cfg.down_count = 3;
+	p->decay_rate = 90;
+	p->up_thres = 10;
+	p->hyst_trigger_count = 3;
 	p->io_percent = io_percent;
 	p->bw_step = 190;
 	p->use_ab = 1;

@@ -6,6 +6,7 @@
  *         previous work of Thara Gopinath and msm-4.9 downstream sources.
  */
 
+#include <linux/bitfield.h>
 #include <linux/devfreq-governor.h>
 #include <linux/err.h>
 #include <linux/interconnect.h>
@@ -72,6 +73,7 @@
 
 #define BWMON_V4_ENABLE				0x2a0
 #define BWMON_V5_ENABLE				0x010
+#define BWMON_V4_THROTTLE_ADJ			GENMASK(20, 16)
 #define BWMON_ENABLE_ENABLE			BIT(0)
 
 #define BWMON_V4_CLEAR				0x2a4
@@ -200,6 +202,7 @@ struct icc_bwmon {
 	struct devfreq *df;
 	unsigned long next_sample;
 	u32 sample_ms;
+	u32 throttle;
 	bool running;
 	bool power_gated;
 };
@@ -564,7 +567,7 @@ static void bwmon_disable(struct icc_bwmon *bwmon)
 	 * Disable bwmon. Must happen before bwmon_clear_irq() to avoid spurious
 	 * IRQ.
 	 */
-	regmap_field_write(bwmon->regs[F_ENABLE], 0x0);
+	regmap_field_write(bwmon->regs[F_ENABLE], bwmon->throttle);
 }
 
 static void bwmon_enable(struct icc_bwmon *bwmon, unsigned int irq_enable)
@@ -584,7 +587,7 @@ static void bwmon_enable(struct icc_bwmon *bwmon, unsigned int irq_enable)
 	regmap_field_write(bwmon->regs[F_IRQ_ENABLE], irq_enable);
 
 	/* Enable bwmon */
-	regmap_field_write(bwmon->regs[F_ENABLE], BWMON_ENABLE_ENABLE);
+	regmap_field_write(bwmon->regs[F_ENABLE], BWMON_ENABLE_ENABLE | bwmon->throttle);
 }
 
 static unsigned int bwmon_kbps_to_count(struct icc_bwmon *bwmon,
@@ -788,23 +791,25 @@ static int bwmon_read_peak(struct device *dev, u32 *mibps)
 	return 0;
 }
 
-static void bwmon_arm(struct device *dev, u32 sample_ms, u32 high, u32 low)
+static void bwmon_arm(struct device *dev, const struct qcom_bwmon_config *cfg, u32 high, u32 low)
 {
 	struct icc_bwmon *bwmon = dev_get_drvdata(dev);
 
 	if (!bwmon->running)
 		return;
-	if (!sample_ms) {
+	if (!cfg) {
 		bwmon_disable(bwmon);
 		bwmon_clear_irq(bwmon);
 		return;
 	}
 
-	bwmon->sample_ms = sample_ms;
-	bwmon->next_sample = jiffies + msecs_to_jiffies(sample_ms);
+	bwmon->sample_ms = cfg->sample_ms;
+	bwmon->next_sample = jiffies + msecs_to_jiffies(cfg->sample_ms);
+	bwmon->throttle = FIELD_PREP(BWMON_V4_THROTTLE_ADJ, cfg->throttle_adj);
 	bwmon_clear_counters(bwmon, false);
 	bwmon_clear_irq(bwmon);
-	regmap_field_write(bwmon->regs[F_SAMPLE_WINDOW], sample_ms * (HW_TIMER_HZ / 1000));
+	regmap_field_write(bwmon->regs[F_THRESHOLD_COUNT_ZONE1], cfg->down_count);
+	regmap_field_write(bwmon->regs[F_SAMPLE_WINDOW], cfg->sample_ms * (HW_TIMER_HZ / 1000));
 	regmap_field_write(bwmon->regs[F_THRESHOLD_HIGH], bwmon_mibps_to_count(bwmon, high));
 	regmap_field_write(bwmon->regs[F_THRESHOLD_MED], bwmon_mibps_to_count(bwmon, low));
 	bwmon_enable(bwmon, BWMON_IRQ_ENABLE_MASK);
@@ -857,6 +862,7 @@ static int bwmon_add_devfreq(struct icc_bwmon *bwmon)
 		return bwmon->path ? PTR_ERR(bwmon->path) : -ENODEV;
 
 	bwmon->hw = hw;
+	hw->has_throttle = bwmon->data->regmap_fields == sdm845_cpu_bwmon_reg_fields;
 	hw->profile.target = bwmon_target;
 	hw->read_peak = bwmon_read_peak;
 	hw->arm = bwmon_arm;
