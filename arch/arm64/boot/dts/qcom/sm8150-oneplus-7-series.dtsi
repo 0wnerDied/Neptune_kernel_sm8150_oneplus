@@ -334,6 +334,29 @@
 	};
 
 	thermal-zones {
+		pm8150b_tz {
+			trips {
+				/* Keep the PMIC hot notification at the same threshold. */
+				batt_stop: charge-stop {
+					temperature = <115000>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&{/thermal-zones/pm8150b_tz/trips/trip0}>;
+					cooling-device = <&guacamole_charger 3 3>;
+				};
+
+				map1 {
+					trip = <&batt_stop>;
+					cooling-device = <&guacamole_charger 4 4>;
+				};
+			};
+		};
+
 		ddr-usr {
 			polling-delay-passive = <10>;
 
@@ -1454,6 +1477,7 @@
 		guacamole_charger: charger@1000 {
 			compatible = "qcom,pm8150b-charger";
 			reg = <0x1000>;
+			#cooling-cells = <2>;
 			monitored-battery = <&guacamole_battery>;
 		oneplus,charge-voltage-table = <4180000 2800000>,
 					       <4300000 2500000>,
