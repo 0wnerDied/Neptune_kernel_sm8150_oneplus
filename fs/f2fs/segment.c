@@ -1995,6 +1995,7 @@ void f2fs_stop_discard_thread(struct f2fs_sb_info *sbi)
 /**
  * f2fs_issue_discard_timeout() - Issue all discard cmd within UMOUNT_DISCARD_TIMEOUT
  * @sbi: the f2fs_sb_info data for discard cmd to issue
+ * @need_check: assert that no discard commands remain after draining
  *
  * When UMOUNT_DISCARD_TIMEOUT is exceeded, all remaining discard commands will be dropped
  *
