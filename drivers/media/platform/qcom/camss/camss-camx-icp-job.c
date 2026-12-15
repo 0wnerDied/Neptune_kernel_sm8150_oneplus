@@ -390,7 +390,7 @@ static int camx_icp_cdm_array(struct camx_icp_job_context *ctx, struct camx_icp_
 	unsigned int i, count = le32_to_cpu(array->count);
 
 	if (array->allocator || count > CAMX_ICP_MAX_PROGRAMS ||
-	    struct_size(array, programs, count) > size)
+	    struct_size(array, programs, count) != size)
 		return -EINVAL;
 
 	for (i = 0; i < count; i++) {
@@ -399,9 +399,18 @@ static int camx_icp_cdm_array(struct camx_icp_job_context *ctx, struct camx_icp_
 		u32 encoded_len = le32_to_cpu(program->length);
 		u32 type = le32_to_cpu(program->type);
 		size_t len = (encoded_len >> 12) + 1;
+		u32 slot = offsetof(struct camx_icp_cdm_array, programs[i].address);
 		u32 patch_offset;
 		int ret;
 
+		if (check_add_overflow(offset, slot, &patch_offset))
+			return -EINVAL;
+
+		ret = camx_icp_get_patch(ctx, handle, patch_offset, &patch);
+		if (ret)
+			return ret;
+
+		/* CamX can emit a nested buffer patch even for a disabled slot. */
 		if (type == CDM_SKIP_PROGRAM) {
 			memset(program, 0, sizeof(*program));
 			program->type = cpu_to_le32(CDM_SKIP_PROGRAM);
@@ -412,15 +421,9 @@ static int camx_icp_cdm_array(struct camx_icp_job_context *ctx, struct camx_icp_
 		     type < CDM_FIRST_IPE_LUT || type > CDM_LAST_IPE_PROGRAM))
 			return -EINVAL;
 		if (encoded_len & GENMASK(11, 0) || program->single_register ||
-		    program->internally_allocated ||
-		    check_add_overflow(offset,
-				       (u32)offsetof(struct camx_icp_cdm_array, programs[i].address),
-				       &patch_offset))
+		    program->internally_allocated)
 			return -EINVAL;
 
-		ret = camx_icp_get_patch(ctx, handle, patch_offset, &patch);
-		if (ret)
-			return ret;
 		ret = camx_icp_cdm_program(ctx, patch, len, &program->address);
 		if (ret)
 			return ret;
@@ -434,6 +437,8 @@ static int camx_icp_copy_cdm(struct camx_icp_job_context *ctx,
 			    size_t count, __le32 *address)
 {
 	size_t lengths[CAMX_ICP_IPE_CDM_ARRAYS];
+	struct camx_icp_cdm_array *pre = NULL;
+	bool shared_ltm = false;
 	size_t size = 0;
 	void *shadow;
 	unsigned int i, j;
@@ -459,6 +464,13 @@ static int camx_icp_copy_cdm(struct camx_icp_job_context *ctx,
 					return -EINVAL;
 				continue;
 			}
+			/* CamX places the post-LTM header over the final pre-LTM flags. */
+			if (!ctx->job->bps && i == 1 && !j &&
+			    lengths[0] == struct_size(pre, programs, 2) &&
+			    offsets[1] == offsets[0] + 2 * sizeof(*pre->programs)) {
+				shared_ltm = true;
+				continue;
+			}
 			if (offsets[i] < offsets[j] + lengths[j] && offsets[j] < offsets[i] + bytes)
 				return -EINVAL;
 		}
@@ -470,15 +482,31 @@ static int camx_icp_copy_cdm(struct camx_icp_job_context *ctx,
 	if (ret)
 		return ret;
 
+	if (shared_ltm) {
+		__le32 dma;
+
+		/* Give the two arrays separate storage before patching either. */
+		pre = camx_icp_shadow_alloc(ctx->job, lengths[0], &dma);
+		if (IS_ERR(pre))
+			return PTR_ERR(pre);
+		memcpy(pre, shadow + offsets[0], lengths[0]);
+		pre->programs[1].single_register = 0;
+		pre->programs[1].internally_allocated = 0;
+		ctx->job->frame.ipe.cdm_pre_ltm = cpu_to_le32(le32_to_cpu(dma) -
+							      le32_to_cpu(*address));
+	}
+
 	for (i = 0; i < count; i++) {
+		void *array = !i && pre ? pre : shadow + offsets[i];
+
 		for (j = 0; j < i; j++)
 			if (offsets[i] == offsets[j])
 				break;
 		if (j != i)
 			continue;
 
-		ret = camx_icp_cdm_array(ctx, shadow + offsets[i], patch->src_handle,
-					patch->src_offset + offsets[i], lengths[i]);
+		ret = camx_icp_cdm_array(ctx, array, patch->src_handle,
+					 patch->src_offset + offsets[i], lengths[i]);
 		if (ret)
 			return ret;
 	}
