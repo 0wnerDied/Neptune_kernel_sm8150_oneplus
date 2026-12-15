@@ -97,6 +97,15 @@ static int dsi_get_version(const void __iomem *base, u32 *major, u32 *minor)
 #define DSI_ERR_STATE_INTERLEAVE_OP_CONTENTION	0x0010
 #define DSI_ERR_STATE_PLL_UNLOCKED		0x0020
 
+/* SM8150 command panels interrupt on link timeouts and lane FIFO faults. */
+#define DSI_ONEPLUS_ERR_MASK		0x13f03b1f
+#define DSI_CMD_FIFO_MASK		(GENMASK(20, 16) | BIT(9))
+#define DSI_CMD_FIFO_STATUS		(DSI_FIFO_STATUS_CMD_DMA_FIFO_UNDERFLOW | \
+					 DSI_FIFO_STATUS_DLN0_HS_FIFO_OVERFLOW | \
+					 DSI_FIFO_STATUS_DLN1_HS_FIFO_OVERFLOW | \
+					 DSI_FIFO_STATUS_DLN2_HS_FIFO_OVERFLOW | \
+					 DSI_FIFO_STATUS_DLN3_HS_FIFO_OVERFLOW)
+
 #define DSI_IRQ_MASKS (DSI_IRQ_MASK_CMD_DMA_DONE | DSI_IRQ_MASK_CMD_MDP_DONE | \
 		       DSI_IRQ_MASK_VIDEO_DONE | DSI_IRQ_MASK_BTA_DONE | \
 		       DSI_IRQ_MASK_ERROR)
@@ -977,8 +986,8 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 		data |= DSI_EOT_PACKET_CTRL_TX_EOT_APPEND;
 	dsi_write(msm_host, REG_DSI_EOT_PACKET_CTRL, data);
 
-	/* allow only ack-err-status to generate interrupt */
-	dsi_write(msm_host, REG_DSI_ERR_INT_MASK0, 0x13ff3fe0);
+	dsi_write(msm_host, REG_DSI_ERR_INT_MASK0,
+		  msm_host->oneplus_panel ? DSI_ONEPLUS_ERR_MASK : 0x13ff3fe0);
 
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 1);
 
@@ -1712,7 +1721,7 @@ static void dsi_err_worker(struct work_struct *work)
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 1);
 }
 
-static void dsi_ack_err_status(struct msm_dsi_host *msm_host)
+static u32 dsi_ack_err_status(struct msm_dsi_host *msm_host)
 {
 	u32 status;
 
@@ -1724,6 +1733,8 @@ static void dsi_ack_err_status(struct msm_dsi_host *msm_host)
 		dsi_write(msm_host, REG_DSI_ACK_ERR_STATUS, 0);
 		pr_err_ratelimited("%s: ack=%#x\n", __func__, status);
 	}
+
+	return status;
 }
 
 static void dsi_timeout_status(struct msm_dsi_host *msm_host)
@@ -1764,15 +1775,11 @@ static void dsi_fifo_status(struct msm_dsi_host *msm_host)
 	status &= DSI_FIFO_STATUS_VIDEO_MDP_FIFO_OVERFLOW |
 		  DSI_FIFO_STATUS_VIDEO_MDP_FIFO_UNDERFLOW |
 		  DSI_FIFO_STATUS_CMD_MDP_FIFO_UNDERFLOW |
-		  DSI_FIFO_STATUS_CMD_DMA_FIFO_UNDERFLOW |
+		  DSI_CMD_FIFO_STATUS |
 		  DSI_FIFO_STATUS_DLN0_LP_FIFO_OVERFLOW |
-		  DSI_FIFO_STATUS_DLN0_HS_FIFO_OVERFLOW |
 		  DSI_FIFO_STATUS_DLN0_HS_FIFO_UNDERFLOW |
-		  DSI_FIFO_STATUS_DLN1_HS_FIFO_OVERFLOW |
 		  DSI_FIFO_STATUS_DLN1_HS_FIFO_UNDERFLOW |
-		  DSI_FIFO_STATUS_DLN2_HS_FIFO_OVERFLOW |
 		  DSI_FIFO_STATUS_DLN2_HS_FIFO_UNDERFLOW |
-		  DSI_FIFO_STATUS_DLN3_HS_FIFO_OVERFLOW |
 		  DSI_FIFO_STATUS_DLN3_HS_FIFO_UNDERFLOW;
 	if (status) {
 		dsi_write(msm_host, REG_DSI_FIFO_STATUS, status);
@@ -1815,7 +1822,8 @@ static void dsi_error(struct msm_dsi_host *msm_host)
 
 	dsi_clk_status(msm_host);
 	dsi_fifo_status(msm_host);
-	dsi_ack_err_status(msm_host);
+	if (!msm_host->oneplus_panel)
+		dsi_ack_err_status(msm_host);
 	dsi_timeout_status(msm_host);
 	dsi_status(msm_host);
 	dsi_dln0_phy_err(msm_host);
@@ -2601,6 +2609,9 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 		msm_host->dma_cmd_ctrl_restore |
 		DSI_CTRL_CMD_MODE_EN |
 		DSI_CTRL_ENABLE);
+	if (msm_host->oneplus_panel)
+		dsi_write(msm_host, REG_DSI_ERR_INT_MASK0,
+			  DSI_ONEPLUS_ERR_MASK | DSI_CMD_FIFO_MASK);
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 1);
 
 	return 0;
@@ -2617,6 +2628,12 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 0);
+	if (msm_host->oneplus_panel) {
+		/* Clear only the sticky flags masked during command DMA. */
+		dsi_write(msm_host, REG_DSI_FIFO_STATUS, DSI_CMD_FIFO_STATUS);
+		dsi_write(msm_host, REG_DSI_ERR_INT_MASK0,
+			  DSI_ONEPLUS_ERR_MASK & ~DSI_CMD_FIFO_MASK);
+	}
 	dsi_write(msm_host, REG_DSI_CTRL, msm_host->dma_cmd_ctrl_restore);
 
 	if (!(msg->flags & MIPI_DSI_MSG_USE_LPM))
@@ -2693,6 +2710,15 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 		}
 
 		ret = dsi_cmds2buf_tx(msm_host, msg);
+		if (msm_host->oneplus_panel) {
+			u32 ack = dsi_ack_err_status(msm_host);
+
+			/* The panel can send an ACK alongside a valid response. */
+			if (ret >= 0 && (ack & (DSI_ACK_ERR_STATUS_MULTI_ECC |
+						DSI_ACK_ERR_STATUS_CRC |
+						DSI_ACK_ERR_STATUS_INCOMPLETE)))
+				return -EBADMSG;
+		}
 		if (ret < 0) {
 			pr_err("%s: Read cmd Tx failed, %d\n", __func__, ret);
 			return ret;

@@ -228,7 +228,11 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 		<bitfield name="H_TOTAL" low="0" high="15" type="uint"/>
 		<bitfield name="V_TOTAL" low="16" high="31" type="uint"/>
 	</reg32>
-	<reg32 offset="0x00064" name="ACK_ERR_STATUS"/>
+	<reg32 offset="0x00064" name="ACK_ERR_STATUS">
+		<bitfield name="MULTI_ECC" pos="17" type="boolean"/>
+		<bitfield name="CRC" pos="20" type="boolean"/>
+		<bitfield name="INCOMPLETE" pos="23" type="boolean"/>
+	</reg32>
 	<array offset="0x00068" name="RDBK" length="4" stride="4">
 		<reg32 offset="0x0" name="DATA"/>
 	</array>
