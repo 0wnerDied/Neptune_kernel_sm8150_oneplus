@@ -198,19 +198,29 @@ static int camx_icp_stream_settings(struct camx_icp_device *dev,
 	size = header >> 8;
 	blob = data + sizeof(header);
 	if ((type != CAMX_ICP_BLOB_MEM_MAP && type != CAMX_ICP_BLOB_MEM_UNMAP) ||
-	    size != desc->length - sizeof(header))
+	    size != desc->length - sizeof(header)) {
+		pr_warn_ratelimited("camss: invalid ICP blob type %u size %u in %u bytes\n",
+				    type, size, desc->length);
 		return -EINVAL;
+	}
 
 	map = (const struct camx_icp_map_set *)blob;
 	if (!map->count || map->count > CAMX_ICP_MAX_MAPPINGS ||
-	    struct_size(map, entries, map->count) != size)
+	    struct_size(map, entries, map->count) != size) {
+		pr_warn_ratelimited("camss: invalid ICP map version %u count %u in %u bytes\n",
+				    map->version, map->count, size);
 		return -EINVAL;
+	}
 	for (i = 0; i < map->count; i++) {
 		const struct camx_icp_map_entry *entry = &map->entries[i];
 
 		if (entry->handle <= 0 || entry->flags || !entry->size ||
-		    entry->size > CAMX_ICP_MAX_BUFFER_SIZE || !PAGE_ALIGNED(entry->offset))
+		    entry->size > CAMX_ICP_MAX_BUFFER_SIZE || !PAGE_ALIGNED(entry->offset)) {
+			pr_warn_ratelimited("camss: invalid ICP entry %u of %u offset %u size %u flags %#x\n",
+					    i, map->count, entry->offset,
+					    entry->size, entry->flags);
 			return -EINVAL;
+		}
 	}
 
 	if (type == CAMX_ICP_BLOB_MEM_MAP)
