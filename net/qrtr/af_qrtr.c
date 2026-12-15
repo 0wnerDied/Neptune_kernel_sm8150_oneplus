@@ -458,6 +458,8 @@ static void qrtr_trace_wlfw_cal(const struct sk_buff *skb, unsigned int len)
 			count = report[off];
 		if (type == 0x10 && size == 1)
 			xo = true;
+		if (type != 1 && type != 0x10)
+			ramoops_boot_progress("WLFW CAL_REPORT tag=%#x size=%u\n", type, size);
 		off += size;
 	}
 
