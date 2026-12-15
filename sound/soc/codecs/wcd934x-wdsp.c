@@ -397,7 +397,7 @@ static int wcd_dsp_boot(struct wcd934x_wdsp *dsp)
 
 	u8 *image __free(kvfree) = NULL;
 
-	ret = request_firmware_direct(&fw, WCD_DSP_FW_NAME, dsp->dev);
+	ret = request_firmware(&fw, WCD_DSP_FW_NAME, dsp->dev);
 	if (ret)
 		return ret;
 
