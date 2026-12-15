@@ -1948,7 +1948,7 @@ static int dpu_crtc_check_fingerprint_dim(struct dpu_crtc_state *cstate)
 	struct drm_crtc_state *state = &cstate->base;
 	const struct drm_plane_state *pstate;
 	enum dpu_stage icon = DPU_STAGE_BASE, pressed = DPU_STAGE_BASE;
-	enum dpu_stage last = DPU_STAGE_BASE;
+	enum dpu_stage icon_top = DPU_STAGE_BASE, last = DPU_STAGE_BASE;
 	struct dpu_kms *kms = _dpu_crtc_get_kms(state->crtc);
 	struct drm_connector_state *connector_state;
 	struct drm_connector *connector;
@@ -2019,17 +2019,15 @@ static int dpu_crtc_check_fingerprint_dim(struct dpu_crtc_state *cstate)
 		if (!pstate->visible)
 			continue;
 
+		/* HWC splits one optical layer across both mixer halves. */
 		last = max(last, dpu_pstate->stage);
 		switch (dpu_pstate->custom_role) {
 		case DPU_PLANE_CUSTOM_FINGERPRINT_ICON:
-			if (icon != DPU_STAGE_BASE)
-				return -EINVAL;
-			icon = dpu_pstate->stage;
+			icon = min_not_zero(icon, dpu_pstate->stage);
+			icon_top = max(icon_top, dpu_pstate->stage);
 			break;
 		case DPU_PLANE_CUSTOM_FINGERPRINT_PRESSED:
-			if (pressed != DPU_STAGE_BASE)
-				return -EINVAL;
-			pressed = dpu_pstate->stage;
+			pressed = min_not_zero(pressed, dpu_pstate->stage);
 			break;
 		default:
 			break;
@@ -2041,11 +2039,13 @@ static int dpu_crtc_check_fingerprint_dim(struct dpu_crtc_state *cstate)
 			return 0;
 		goto reset;
 	}
-	cstate->fingerprint_press_visible = cstate->fingerprint_press_requested &&
-					   pressed != DPU_STAGE_BASE;
+	/* A normal-screen press layer can precede the HAL press notification. */
+	cstate->fingerprint_press_visible = pressed != DPU_STAGE_BASE &&
+					   (!cstate->fingerprint_doze ||
+					    cstate->fingerprint_press_requested);
 	if (cstate->fingerprint_doze && !cstate->fingerprint_press_visible)
 		return 0;
-	if (icon != DPU_STAGE_BASE && pressed != DPU_STAGE_BASE && icon >= pressed)
+	if (pressed != DPU_STAGE_BASE && icon_top >= pressed)
 		return -EINVAL;
 	if (last + 1 >= _dpu_crtc_get_kms(state->crtc)->catalog->caps->max_mixer_blendstages)
 		return -EINVAL;
