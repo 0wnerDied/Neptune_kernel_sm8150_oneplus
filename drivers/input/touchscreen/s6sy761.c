@@ -506,13 +506,16 @@ static void s6sy761_handle_gesture(struct s6sy761_data *sdata, const u8 *event)
 	if (coord_len) {
 		int ret = s6sy761_read_block(sdata, S6SY761_READ_GESTURE_EVENT,
 					     coord, coord_len);
-		if (ret < 0)
+		if (ret < 0) {
 			dev_warn(&sdata->client->dev,
 				 "failed to read gesture coordinates: %d\n", ret);
+			coord_len = 0;
+		}
 	}
 
 	switch (event[1]) {
 	case S6SY761_GESTURE_ID_DOUBLECLICK:
+		sdata->has_last_tap = false;
 		info.type = S6SY761_GESTURE_TYPE_DOUBLE_TAP;
 		s6sy761_decode_gesture_point(&coord[0], &info.start);
 		info.end = info.start;
@@ -601,16 +604,15 @@ static void s6sy761_handle_gesture(struct s6sy761_data *sdata, const u8 *event)
 		break;
 	}
 
-	if (info.type == S6SY761_GESTURE_TYPE_SINGLE_TAP &&
+	if (info.type == S6SY761_GESTURE_TYPE_SINGLE_TAP && coord_len >= 3 &&
 	    (mask & BIT(S6SY761_GESTURE_DOUBLE_TAP))) {
-		ktime_t now = ktime_get();
+		ktime_t now = ktime_get_boottime();
 		s64 delta_us = ktime_us_delta(now, sdata->last_tap_time);
 
 		if (sdata->has_last_tap && delta_us >= 0 && delta_us < 500000 &&
 		    abs((int)info.start.x - (int)sdata->last_tap_x) < 150 &&
 		    abs((int)info.start.y - (int)sdata->last_tap_y) < 200) {
 			info.type = S6SY761_GESTURE_TYPE_DOUBLE_TAP;
-			info.end = info.start;
 			sdata->has_last_tap = false;
 		} else {
 			sdata->last_tap_time = now;
@@ -1193,6 +1195,8 @@ static int s6sy761_gesture_mode(struct s6sy761_data *sdata, bool enable)
 	u8 mode = enable ? S6SY761_APP_LOW_POWER : S6SY761_APP_NORMAL;
 	int ret;
 
+	/* A pair of taps can span system suspend in the same gesture session. */
+	sdata->has_last_tap = false;
 	ret = s6sy761_write_u16(sdata, S6SY761_WAKEUP_GESTURE_MODE,
 				enable ? 0xffff : 0);
 	if (ret)
@@ -1507,7 +1511,6 @@ static int s6sy761_panel_idle_locked(struct s6sy761_data *sdata)
 	s6sy761_release_contacts(sdata);
 	if (sdata->proximity_mode == S6SY761_PROXIMITY_ON)
 		s6sy761_restore_proximity(sdata, false);
-	sdata->has_last_tap = false;
 	ret = s6sy761_sync_idle_locked(sdata);
 	s6sy761_adapter_rpm_put(sdata);
 	return ret;
@@ -2641,7 +2644,6 @@ static int s6sy761_suspend(struct device *dev)
 	if (ret)
 		dev_warn(dev, "failed to recover touchscreen before suspend: %d\n", ret);
 	s6sy761_release_contacts(sdata);
-	sdata->has_last_tap = false;
 	if (sdata->proximity_mode == S6SY761_PROXIMITY_ON &&
 	    !READ_ONCE(sdata->panel_blanked))
 		s6sy761_restore_proximity(sdata, false);
