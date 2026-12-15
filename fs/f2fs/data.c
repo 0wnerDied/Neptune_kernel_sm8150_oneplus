@@ -2786,7 +2786,7 @@ static int f2fs_read_data_large_folio(struct inode *inode,
 {
 	struct bio *bio = NULL;
 	sector_t last_block_in_bio = 0;
-	struct f2fs_map_blocks map = {0, };
+	struct f2fs_map_blocks map = {};
 	pgoff_t index, offset, next_pgofs = 0;
 	unsigned max_nr_pages = rac ? readahead_count(rac) :
 				folio_nr_pages(folio);
