@@ -9,6 +9,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/overflow.h>
 #include <linux/slab.h>
 
@@ -123,7 +124,8 @@ static_assert(offsetof(struct icp_hfi_queue, write.value) == 892);
 #define ICP_HFI_HEAP_IOVA	(ICP_HFI_REGION_IOVA + SZ_2M)
 #define ICP_HFI_HEAP_SIZE	SZ_1M
 #define ICP_HFI_DMA_IOVA		0x13e00000
-#define ICP_HFI_DMA_END		0xdff00000
+#define ICP_HFI_DMA_END_V1	0xba800000
+#define ICP_HFI_DMA_END_V2	0xdff00000
 
 struct icp_hfi_packet {
 	__le32 size;
@@ -392,6 +394,19 @@ static irqreturn_t camss_icp_hfi_irq(int irq, void *data)
 int camss_icp_hfi_probe(struct camss_icp_hfi *hfi, struct device *dev,
 			void __iomem *base, int irq)
 {
+	u64 end = ICP_HFI_DMA_END_V2;
+
+	if (IS_ENABLED(CONFIG_ARCH_QCOM) && oneplus_sm8150_machine()) {
+		int rev = guacamole_sm8150_revision();
+
+		if (rev < 0)
+			return dev_err_probe(dev, rev, "cannot select A5 DMA window\n");
+		if (rev == 1)
+			end = ICP_HFI_DMA_END_V1;
+	}
+
+	/* The common DT leaves the larger v2 aperture available. */
+	dev->bus_dma_limit = min_not_zero(dev->bus_dma_limit, end - 1);
 	hfi->dev = dev;
 	hfi->base = base;
 	hfi->irq = irq;
@@ -745,7 +760,7 @@ int camss_icp_hfi_map(struct camss_icp_hfi *hfi,
 
 	if (!IS_ALIGNED(address, SZ_4K) || !IS_ALIGNED(length, SZ_4K) ||
 	    !length || check_add_overflow(address, length, &end) ||
-	    address < ICP_HFI_SHARED_IOVA || end > ICP_HFI_DMA_END ||
+	    address < ICP_HFI_SHARED_IOVA || end - 1 > hfi->dev->bus_dma_limit ||
 	    (address < ICP_HFI_DMA_IOVA && end > ICP_HFI_REGION_IOVA))
 		return -EINVAL;
 
