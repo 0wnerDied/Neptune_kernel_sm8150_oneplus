@@ -3353,15 +3353,10 @@ void hif_unconfig_ce(struct hif_softc *hif_sc)
 	int pipe_num;
 	struct HIF_CE_pipe_info *pipe_info;
 	struct HIF_CE_state *hif_state = HIF_GET_CE_STATE(hif_sc);
-	struct hif_opaque_softc *hif_hdl = GET_HIF_OPAQUE_HDL(hif_sc);
 
-	for (pipe_num = 0; pipe_num < hif_sc->ce_count; pipe_num++) {
-		pipe_info = &hif_state->pipe_info[pipe_num];
-		if (pipe_info->ce_hdl) {
-			ce_unregister_irq(hif_state, (1 << pipe_num));
-		}
-	}
-	deinit_tasklet_workers(hif_hdl);
+	ce_unregister_irq(hif_state, CE_ALL_BITMAP);
+	ce_tasklet_kill(hif_sc);
+
 	for (pipe_num = 0; pipe_num < hif_sc->ce_count; pipe_num++) {
 		pipe_info = &hif_state->pipe_info[pipe_num];
 		if (pipe_info->ce_hdl) {
@@ -3558,6 +3553,7 @@ int hif_config_ce(struct hif_softc *scn)
 	 * index. Disable data storing
 	 */
 	reset_ce_debug_history(scn);
+	init_tasklet_workers(hif_hdl);
 
 	for (pipe_num = 0; pipe_num < scn->ce_count; pipe_num++) {
 		struct CE_attr *attr;
@@ -3606,7 +3602,9 @@ int hif_config_ce(struct hif_softc *scn)
 			atomic_set(&pipe_info->recv_bufs_needed, 0);
 		}
 		ce_tasklet_init(hif_state, (1 << pipe_num));
-		ce_register_irq(hif_state, (1 << pipe_num));
+		rv = ce_register_irq(hif_state, BIT(pipe_num));
+		if (rv != QDF_STATUS_SUCCESS)
+			goto err;
 	}
 
 	if (athdiag_procfs_init(scn) != 0) {
@@ -3616,8 +3614,6 @@ int hif_config_ce(struct hif_softc *scn)
 	scn->athdiag_procfs_inited = true;
 
 	HIF_DBG("%s: ce_init done", __func__);
-
-	init_tasklet_workers(hif_hdl);
 
 	HIF_DBG("%s: X, ret = %d", __func__, rv);
 
