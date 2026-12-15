@@ -1061,6 +1061,7 @@ static void camx_ife_restore_formats(struct camss_camx_ife *ife, struct csiphy_d
 		line->rdi_frame_inc = 0;
 		line->rdi_batch_addresses = 0;
 		line->camx_sync_mask = 0;
+		memset(line->camx_comp_group, 0, sizeof(line->camx_comp_group));
 		memset(line->camx_stripes, 0, sizeof(line->camx_stripes));
 		line->camif_output = VFE_175_CAMIF_RAW;
 		memset(&line->camif_ubwc, 0, sizeof(line->camif_ubwc));
@@ -1137,6 +1138,42 @@ set_filter:
 	}
 }
 
+/* A zero slot selects a client IRQ. Hardware composite slots are one-based here. */
+static int camx_ife_assign_groups(struct vfe_line *line, const struct camx_ife_acquire *acquire)
+{
+	u32 ids[VFE_175_COMP_COUNT];
+	unsigned int i, used = 0, first = 0;
+
+	for (i = 0; i <= acquire->num_aux; i++) {
+		const struct cam_isp_out_port_info *port = i ? &acquire->aux[i - 1] :
+							       acquire->in.data;
+		bool fd = port->res_type == CAM_ISP_IFE_OUT_RES_FD;
+		unsigned int planes = !i || (fd && port->format != CAM_FORMAT_Y_ONLY) ? 2 : 1;
+		u32 id = port->comp_grp_id;
+		unsigned int group = 0;
+
+		if (first + planes > ARRAY_SIZE(line->camx_comp_group))
+			return -EINVAL;
+		/* Ungrouped multi-plane outputs each need a private composite. */
+		if (planes > 1 || (id && id < VFE_175_COMP_COUNT)) {
+			unsigned int j;
+
+			for (j = 0; j < used; j++)
+				if (id && id == ids[j])
+					break;
+			if (j == ARRAY_SIZE(ids))
+				return -ENOSPC;
+			if (j == used)
+				ids[used++] = id;
+			group = j + 1;
+		}
+		memset(line->camx_comp_group + first, group, planes);
+		first += planes;
+	}
+
+	return 0;
+}
+
 static int camx_ife_setup_hardware(struct camss_camx_ife *ife, struct csiphy_device *phy,
 				   struct v4l2_subdev *sensor, const struct camx_ife_acquire *acquire,
 				   const struct v4l2_mbus_framefmt *frame, unsigned long paths,
@@ -1195,6 +1232,12 @@ static int camx_ife_setup_hardware(struct camss_camx_ife *ife, struct csiphy_dev
 		vfe->line[i].video_out.camx_reserved = true;
 		if (i < VFE_LINE_PIX)
 			vfe->line[i].camx_rdi_unpack = acquire->rdi[i].filter.unpack_width;
+	}
+	if ((paths & BIT(VFE_LINE_PIX)) && port->usage_type != CAM_ISP_RES_USAGE_DUAL &&
+	    port->data[0].res_type != CAM_ISP_IFE_OUT_RES_RAW_DUMP) {
+		ret = camx_ife_assign_groups(line, acquire);
+		if (ret)
+			goto restore_formats;
 	}
 	i = paths & BIT(VFE_LINE_PIX) ? VFE_LINE_PIX : camss_camx_ife_rdi(port->data[0].res_type);
 	ife->video = &vfe->line[i].video_out;

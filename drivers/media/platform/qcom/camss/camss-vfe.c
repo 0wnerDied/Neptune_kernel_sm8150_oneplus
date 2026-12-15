@@ -499,9 +499,10 @@ static void vfe_update_buffer_v2(struct vfe_device *vfe, struct vfe_line *line,
  * vfe_buf_complete - Retire a write master or a set of composite groups
  * @vfe: VFE Device
  * @wm: Write master id
- * @groups: Completed hardware composite groups, or zero for one write master
+ * @groups: Completed hardware composite groups
+ * @clients: Individual pixel write masters with a buffer done IRQ
  */
-static void vfe_buf_complete(struct vfe_device *vfe, int wm, u8 groups)
+static void vfe_buf_complete(struct vfe_device *vfe, int wm, u8 groups, u32 clients)
 {
 	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
 	struct camss_buffer *ready_buf;
@@ -524,11 +525,12 @@ static void vfe_buf_complete(struct vfe_device *vfe, int wm, u8 groups)
 
 	if (output->state != VFE_OUTPUT_ON)
 		goto out_unlock;
-	if (groups) {
-		if (!(output->comp_pending & groups))
+	if (groups || clients) {
+		if (!(output->comp_pending & groups) && !(output->wm_pending & clients))
 			goto out_unlock;
 		output->comp_pending &= ~groups;
-		if (output->comp_pending)
+		output->wm_pending &= ~clients;
+		if (output->comp_pending || output->wm_pending)
 			goto out_unlock;
 	}
 
@@ -573,12 +575,12 @@ out_unlock:
 
 void vfe_buf_done(struct vfe_device *vfe, int wm)
 {
-	vfe_buf_complete(vfe, wm, 0);
+	vfe_buf_complete(vfe, wm, 0, 0);
 }
 
-void vfe_buf_comp_done(struct vfe_device *vfe, int wm, u8 groups)
+void vfe_buf_comp_done(struct vfe_device *vfe, int wm, u8 groups, u32 clients)
 {
-	vfe_buf_complete(vfe, wm, groups);
+	vfe_buf_complete(vfe, wm, groups, clients);
 }
 
 int vfe_enable_output_v2(struct vfe_line *line, bool defer_update)
@@ -620,6 +622,7 @@ int vfe_enable_output_v2(struct vfe_line *line, bool defer_update)
 
 	output->sequence = 0;
 	output->comp_pending = 0;
+	output->wm_pending = 0;
 	output->wait_reg_update = 0;
 	reinit_completion(&output->reg_update);
 
