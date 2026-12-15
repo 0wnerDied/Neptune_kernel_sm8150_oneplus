@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright (c) 2018-2019, The Linux Foundation. All rights reserved. */
 
+#include <linux/bitops.h>
 #include <linux/devm-helpers.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
@@ -12,10 +13,22 @@
 #define BCL_IRQ_STATUS		0x08
 #define BCL_MONITOR_CTL		0x46
 #define BCL_MONITOR_EN		BIT(7)
+#define BCL_VBAT_READ		0x76
+#define BCL_IBAT_READ		0x86
+#define BCL_VBAT_STEP_UV	49827
+#define BCL_IBAT_STEP_UA	78127
+#define BCL_VBAT_NO_READING	0x7f
+#define BCL_FIRST_VBAT		2
 #define BCL_FIRST_LEVEL		5
 #define BCL_NUM_LEVELS		3
 
 struct qcom_bcl;
+
+struct qcom_bcl_adc {
+	struct qcom_bcl *bcl;
+	unsigned int reg;
+	int last;
+};
 
 struct qcom_bcl_level {
 	struct qcom_bcl *bcl;
@@ -27,7 +40,37 @@ struct qcom_bcl_level {
 struct qcom_bcl {
 	struct regmap *regmap;
 	unsigned int base;
+	struct qcom_bcl_adc adc[BCL_FIRST_LEVEL];
 	struct qcom_bcl_level levels[BCL_NUM_LEVELS];
+};
+
+static int qcom_bcl_get_sample(struct thermal_zone_device *tz, int *temp)
+{
+	struct qcom_bcl_adc *adc = thermal_zone_device_priv(tz);
+	struct qcom_bcl *bcl = adc->bcl;
+	unsigned int val;
+	int ret;
+
+	ret = regmap_read(bcl->regmap, bcl->base + adc->reg, &val);
+	if (ret)
+		return ret;
+
+	/* Consecutive reads can return a sentinel until the ADC updates. */
+	if (adc->reg == BCL_IBAT_READ) {
+		if (val)
+			adc->last = sign_extend32(val, 7) * BCL_IBAT_STEP_UA / 1000;
+	} else if (val != BCL_VBAT_NO_READING) {
+		adc->last = val * BCL_VBAT_STEP_UV / 1000;
+	}
+	if (adc->last == THERMAL_TEMP_INVALID)
+		return -EAGAIN;
+
+	*temp = adc->last;
+	return 0;
+}
+
+static const struct thermal_zone_device_ops qcom_bcl_adc_ops = {
+	.get_temp = qcom_bcl_get_sample,
 };
 
 static int qcom_bcl_get_level(struct thermal_zone_device *tz, int *temp)
@@ -110,6 +153,19 @@ static int qcom_bcl_probe(struct platform_device *pdev)
 	for (int i = 0; i < BCL_NUM_LEVELS; i++)
 		if (bcl->levels[i].irq)
 			thermal_zone_device_update(bcl->levels[i].tz, THERMAL_EVENT_UNSPECIFIED);
+
+	/* Optional ADC channels must not unwind live mitigation IRQs. */
+	for (int i = 0; i < BCL_FIRST_LEVEL; i++) {
+		struct qcom_bcl_adc *adc = &bcl->adc[i];
+		struct thermal_zone_device *tz;
+
+		adc->bcl = bcl;
+		adc->reg = i < BCL_FIRST_VBAT ? BCL_IBAT_READ : BCL_VBAT_READ;
+		adc->last = THERMAL_TEMP_INVALID;
+		tz = devm_thermal_of_zone_register(dev, i, adc, &qcom_bcl_adc_ops);
+		if (IS_ERR(tz) && PTR_ERR(tz) != -ENODEV)
+			dev_warn(dev, "cannot register BCL ADC %d: %pe\n", i, tz);
+	}
 
 	platform_set_drvdata(pdev, bcl);
 	return 0;
