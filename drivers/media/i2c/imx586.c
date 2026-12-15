@@ -54,10 +54,6 @@
 #define IMX586_VDIG_LOAD_UA	1100000
 #define IMX586_SETTLE_US		1000
 
-#define IMX586_LRC_OFFSET	0x0afa
-#define IMX586_LRC_LEFT		0x7510
-#define IMX586_LRC_RIGHT	0x7600
-#define IMX586_LRC_BANK_SIZE	192
 #define IMX586_EEPROM_SIZE	(SZ_4K + SZ_8K)
 
 #define IMX586_FIRMWARE		"sony/imx586-guacamole.bin"
@@ -569,39 +565,57 @@ bool imx586_camx_mode_ready(struct v4l2_subdev *sd)
 	return sensor->camx_state >= CAMX_SENSOR_CONFIGURED && !sensor->camx_needs_mode;
 }
 
-static int imx586_write_lrc(struct imx586 *sensor, const u8 *digest)
+struct imx586_correction {
+	u16 offset;
+	u16 bank_size;
+	u16 base[2];
+};
+
+/* Offsets use the module NVMEM layout, which skips the telephoto data. */
+static const struct imx586_correction imx586_corrections[] = {
+	{ .offset = 0x0afa, .bank_size = 192, .base = { 0x7510, 0x7600 } }, /* LRC */
+	{ .offset = 0x2068, .bank_size = 2304, .base = { 0x7f00 } }, /* QSC */
+};
+
+static int imx586_write_correction(struct imx586 *sensor, const u8 *digest)
 {
-	u8 *data __free(kfree) = NULL;
-	u8 values[2 * IMX586_LRC_BANK_SIZE];
-	const size_t bytes = sizeof(values) * CAMX_SENSOR_FW_BYTE_WRITE_SIZE;
 	unsigned int i;
-	int ret;
 
 	if (sensor->standalone || sensor->camx_state != CAMX_SENSOR_CONFIGURED ||
 	    !sensor->otp)
 		return -EOPNOTSUPP;
 
-	/* The CamX lease keeps the module powered during the calibration read. */
-	ret = regmap_bulk_read(sensor->eeprom, IMX586_LRC_OFFSET, values, sizeof(values));
-	if (ret)
-		return ret;
+	for (i = 0; i < ARRAY_SIZE(imx586_corrections); i++) {
+		u8 *data __free(kfree) = NULL;
+		u8 *values __free(kfree) = NULL;
+		const struct imx586_correction *table = &imx586_corrections[i];
+		size_t count = table->bank_size * (table->base[1] ? 2 : 1);
+		size_t bytes = count * CAMX_SENSOR_FW_BYTE_WRITE_SIZE;
+		unsigned int j;
+		int ret;
 
-	data = kmalloc(bytes, GFP_KERNEL);
-	if (!data)
-		return -ENOMEM;
+		data = kmalloc(bytes, GFP_KERNEL);
+		values = kmalloc(count, GFP_KERNEL);
+		if (!data || !values)
+			return -ENOMEM;
 
-	for (i = 0; i < ARRAY_SIZE(values); i++) {
-		u8 *entry = data + i * CAMX_SENSOR_FW_BYTE_WRITE_SIZE;
-		u16 base = i < IMX586_LRC_BANK_SIZE ? IMX586_LRC_LEFT : IMX586_LRC_RIGHT;
+		ret = imx586_camx_read_otp(&sensor->sd, table->offset, values, count);
+		if (ret)
+			return ret;
 
-		put_unaligned_be16(base + i % IMX586_LRC_BANK_SIZE, entry);
-		entry[2] = values[i];
+		for (j = 0; j < count; j++) {
+			u8 *entry = data + j * CAMX_SENSOR_FW_BYTE_WRITE_SIZE;
+			u16 base = table->base[j / table->bank_size];
+
+			put_unaligned_be16(base + j % table->bank_size, entry);
+			entry[2] = values[j];
+		}
+
+		if (camx_sensor_byte_settings_match(data, bytes, digest))
+			return camx_sensor_write_byte_settings(sensor->regmap, data, bytes);
 	}
 
-	if (!camx_sensor_byte_settings_match(data, bytes, digest))
-		return -EOPNOTSUPP;
-
-	return camx_sensor_write_byte_settings(sensor->regmap, data, bytes);
+	return -EOPNOTSUPP;
 }
 
 int imx586_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config,
@@ -637,7 +651,7 @@ int imx586_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 
 	mode = camx_sensor_match_mode(imx586_modes, ARRAY_SIZE(imx586_modes), digest);
 	if (!mode && config == CAMX_SENSOR_CONFIG_MODE)
-		return imx586_write_lrc(sensor, digest);
+		return imx586_write_correction(sensor, digest);
 	if (!mode || (sensor->standalone && mode == &imx586_modes[IMX586_MODE_QHDR]))
 		return -EOPNOTSUPP;
 
