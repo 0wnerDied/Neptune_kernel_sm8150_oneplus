@@ -39,6 +39,7 @@
 #define CAMX_ZOOM_DS16			(GENMASK(6, 5) | BIT(11) | BIT(13) | BIT(15))
 #define CAMX_ZOOM_R2PD4_EN		BIT(14)
 #define CAMX_ZOOM_R2PD16_EN		BIT(15)
+#define CAMX_IFE_175_INIT		0xfac
 #define CAMX_DISPLAY_EN			0xfb0
 #define CAMX_HDR_BE_COUNT		0xabc
 #define CAMX_TINTLESS_COUNT		0xbb0
@@ -170,6 +171,9 @@ static int camx_ife_check_reg(struct camx_ife_camif *camif, bool processed, u32 
 	case VFE_CGC_OVERRIDE_ZOOM:
 	case VFE_CGC_OVERRIDE_BUS:
 		return processed && (!value || value == U32_MAX) ? 0 : -EOPNOTSUPP;
+	case CAMX_IFE_175_INIT:
+		/* GM1910 sends this single bit after the five clock overrides. */
+		return processed && value == BIT(0) ? 0 : -EOPNOTSUPP;
 	case VFE_CAMIF_CMD:
 		return value == VFE_CAMIF_CLEAR_STATUS ? 0 : -EOPNOTSUPP;
 	case VFE_CAMIF_CFG:
@@ -200,6 +204,26 @@ static int camx_ife_check_reg(struct camx_ife_camif *camif, bool processed, u32 
 	case VFE_CAMIF_SKIP_PERIOD:
 		/* CAMIF subsampling is disabled on this route. */
 		return 0;
+	case 0xd98: /* DS4, DS16 and full 10-bit clamps. */
+	case 0xdb8:
+	case 0xdd8:
+	case 0xdf8:
+	case 0xe18:
+	case 0xe38:
+		return value == GENMASK(29, 20) ? 0 : -EOPNOTSUPP;
+	case 0xe58: /* Face-detection 8-bit clamps. */
+	case 0xe78:
+		return value == GENMASK(27, 20) ? 0 : -EOPNOTSUPP;
+	case 0xd9c: /* 10-bit luma and chroma rounding. */
+	case 0xdbc:
+	case 0xddc:
+	case 0xdfc:
+	case 0xe1c:
+	case 0xe3c:
+		return value == (reg & BIT(5) ? 0x7 : 0x6) ? 0 : -EOPNOTSUPP;
+	case 0xe5c: /* 8-bit luma and chroma rounding. */
+	case 0xe7c:
+		return value == (reg & BIT(5) ? 0x17 : 0x16) ? 0 : -EOPNOTSUPP;
 	case CAMX_LENS_EN:
 	case VFE_MODULE_STATS_EN:
 	case CAMX_COLOR_EN:
@@ -322,6 +346,7 @@ static int camx_ife_iq_add_register(struct camx_ife_iq *iq, const struct camss_c
 	case VFE_CGC_OVERRIDE_COLOR:
 	case VFE_CGC_OVERRIDE_ZOOM:
 	case VFE_CGC_OVERRIDE_BUS:
+	case CAMX_IFE_175_INIT:
 		break;
 	case CAMX_LENS_EN:
 		value &= CAMX_LENS_MODULES;
@@ -354,18 +379,18 @@ static int camx_ife_iq_add_register(struct camx_ife_iq *iq, const struct camss_c
 	case 0xf30 ... 0xf5c: /* Color space transform. */
 		break;
 	case 0xa3c ... 0xa90: /* Video scaler. */
-	case 0xe0c ... 0xe14: /* Full luma crop, round and clamp. */
-	case 0xe2c ... 0xe34: /* Full chroma crop, round and clamp. */
+	case 0xe0c ... 0xe1c: /* Full luma crop, round and clamp. */
+	case 0xe2c ... 0xe3c: /* Full chroma crop, round and clamp. */
 		if (display)
 			return 0;
 		break;
-	case 0xd60 ... 0xdf4: /* Video downsampling and crop. */
+	case 0xd60 ... 0xdfc: /* Video downsampling, crop, round and clamp. */
 		if (display || !ife->downscale_mask)
 			return 0;
 		break;
 	case 0x9ac ... 0xa00: /* Face-detection scaler. */
-	case 0xe4c ... 0xe54: /* Face-detection luma crop, round and clamp. */
-	case 0xe6c ... 0xe74: /* Face-detection chroma crop, round and clamp. */
+	case 0xe4c ... 0xe5c: /* Face-detection luma crop, round and clamp. */
+	case 0xe6c ... 0xe7c: /* Face-detection chroma crop, round and clamp. */
 		if (!ife->face_detection)
 			return 0;
 		break;
