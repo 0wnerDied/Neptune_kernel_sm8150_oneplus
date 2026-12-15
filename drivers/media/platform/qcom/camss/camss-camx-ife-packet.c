@@ -328,7 +328,7 @@ static int camx_ife_parse_io(const struct camx_io_config *io, const struct camss
 	unsigned int i;
 	int slot, frames;
 
-	if (io->direction != CAMX_IO_OUTPUT || io->rotation || io->aux.length ||
+	if (io->direction != CAMX_IO_OUTPUT || io->aux.length ||
 	    io->early_fence > 0 || io->batch_size > 1 || io->flags || io->handles[2])
 		return -EOPNOTSUPP;
 	if (io->fence <= 0)
@@ -336,6 +336,10 @@ static int camx_ife_parse_io(const struct camx_io_config *io, const struct camss
 	slot = camx_ife_find_output(ife, io->resource_type);
 	if (slot < 0)
 		return slot;
+	/* The RAW10 RDI carries sensor-order pixels even with the HAL orientation tag. */
+	if (io->rotation && (slot < CAMX_IFE_CAMIF_OUTPUTS || io->rotation != 1 ||
+			     io->format != CAM_FORMAT_MIPI_RAW_10 || io->bpp != 10))
+		return -EOPNOTSUPP;
 	out = &config->outputs[slot];
 	if (out->num_planes)
 		return -EINVAL;
