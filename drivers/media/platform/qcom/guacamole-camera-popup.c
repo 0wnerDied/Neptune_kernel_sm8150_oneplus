@@ -370,12 +370,11 @@ static int guacamole_popup_wait_endpoint(struct guacamole_popup *motor, const u1
 				return 0;
 
 			/*
-			 * Extension starts at the closed endpoint. A new MXM1120
-			 * conversion can take 25 ms and delay the switch to fast
-			 * steps. For a partial retraction keep checking the Hall
-			 * sensor all the way through the ramp.
+			 * Avoid a blocking Hall conversion across a full
+			 * stroke's speed change. A partial retraction still
+			 * needs continuous checks during the ramp.
 			 */
-			if (open && left <= 25000 &&
+			if ((open || timed) && left <= 25000 &&
 			    cal[POPUP_TRAVEL] > GUACAMOLE_POPUP_RAMP_STEPS) {
 				usleep_range(left, left + 100);
 				continue;
@@ -391,7 +390,7 @@ static int guacamole_popup_wait_endpoint(struct guacamole_popup *motor, const u1
 		 * classify the stopped position well before full travel.
 		 * Stop early if the field stops rising in the end zone.
 		 */
-		if ((!timed && val > limit) || (previous > limit && val <= previous))
+		if (((end || !timed) && val > limit) || (previous > limit && val <= previous))
 			return 1;
 		previous = val;
 		usleep_range(2000, 3000);
@@ -523,7 +522,8 @@ static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, b
 	WRITE_ONCE(motor->move_state, extend ? POPUP_EXTENDING : POPUP_RETRACTING);
 	guacamole_popup_report_key(motor, extend ? KEY_F15 : KEY_F18);
 
-	ret = guacamole_popup_wait_endpoint(motor, cal, target, end, false);
+	timed = timed && *position != POPUP_POSITION_BETWEEN;
+	ret = guacamole_popup_wait_endpoint(motor, cal, target, end, timed);
 	if (ret || travel == ramp)
 		return ret > 0 ? 0 : ret ?: -ETIMEDOUT;
 
@@ -539,8 +539,7 @@ static int guacamole_popup_move(struct guacamole_popup *motor, const u16 *cal, b
 	if (ret)
 		return ret;
 
-	ret = guacamole_popup_wait_endpoint(motor, cal, target, 0,
-					    timed && *position != POPUP_POSITION_BETWEEN);
+	ret = guacamole_popup_wait_endpoint(motor, cal, target, 0, timed);
 	return ret > 0 ? 0 : ret;
 }
 
