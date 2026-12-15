@@ -432,10 +432,8 @@ static int camss_icp_apply_vote(struct camss_icp *icp, enum camss_icp_engine eng
 		return -ERANGE;
 
 	rate = div64_u64((u64)vote->frame_cycles * NSEC_PER_SEC, vote->budget_ns);
-	if (rate > ICP_MAX_CORE_HZ)
-		return -ERANGE;
-
-	target_rate = max_t(unsigned long, rate, boot_rate);
+	/* The frame budget is a performance target, not a clock table entry. */
+	target_rate = clamp_t(u64, rate, boot_rate, ICP_MAX_CORE_HZ);
 	target_level = (target_rate > boot_rate || other_rate > other_boot) ?
 		       RPMH_REGULATOR_LEVEL_NOM : RPMH_REGULATOR_LEVEL_SVS;
 
