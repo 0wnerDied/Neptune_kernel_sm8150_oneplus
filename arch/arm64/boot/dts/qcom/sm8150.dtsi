@@ -4212,7 +4212,7 @@
 			reg = <0 0x0ac5a000 0 0x1000>,
 			      <0 0x0ac5b000 0 0x400>;
 			reg-names = "core", "wrapper";
-			interrupts = <GIC_SPI 462 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <GIC_SPI 462 IRQ_TYPE_EDGE_RISING>;
 			clocks = <&camcc CAM_CC_FD_CORE_CLK>,
 				 <&camcc CAM_CC_FD_CORE_UAR_CLK>,
 				 <&camcc CAM_CC_CPAS_AHB_CLK>,
@@ -4311,7 +4311,7 @@
 		cam_lrme: motion-estimator@ac6b000 {
 			compatible = "qcom,sm8150-cam-lrme";
 			reg = <0 0x0ac6b000 0 0xa00>;
-			interrupts = <GIC_SPI 476 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <GIC_SPI 476 IRQ_TYPE_EDGE_RISING>;
 			clocks = <&camcc CAM_CC_LRME_CLK>,
 				 <&camcc CAM_CC_CAMNOC_AXI_CLK>,
 				 <&camcc CAM_CC_CPAS_AHB_CLK>,
