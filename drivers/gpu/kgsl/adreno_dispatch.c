@@ -4,6 +4,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/once.h>
 #include <linux/pstore_ram.h>
 #include <linux/slab.h>
 #include <linux/sysfs.h>
@@ -442,6 +443,14 @@ static void process_rt_bus_hint(struct kgsl_device *device, bool on)
 #define ADRENO_DRAWOBJ_PROFILE_COUNT \
 	(PAGE_SIZE / sizeof(struct adreno_drawobj_profile_entry))
 
+static bool bootanim_cmd(const struct kgsl_drawobj_cmd *cmdobj)
+{
+	const struct kgsl_drawobj *drawobj = DRAWOBJ(cmdobj);
+
+	return unlikely(test_bit(KGSL_CONTEXT_PRIV_BOOTANIM, &drawobj->context->priv)) &&
+		drawobj->type == CMDOBJ_TYPE && !test_bit(CMDOBJ_SKIP, &cmdobj->priv);
+}
+
 /**
  * sendcmd() - Send a drawobj to the GPU hardware
  * @adreno_dev: Adreno device receiving the command
@@ -566,6 +575,9 @@ static int sendcmd(struct adreno_device *adreno_dev,
 			       context->id, drawobj->timestamp,
 			       !!(drawobj->flags & KGSL_DRAWOBJ_END_OF_FRAME));
 
+	if (bootanim_cmd(cmdobj))
+		DO_ONCE(ramoops_boot_progress, "bootanimation submitted\n");
+
 	trace_adreno_cmdbatch_submitted(drawobj, &info,
 			time.ticks, (unsigned long) secs, nsecs / 1000,
 			dispatch_q->inflight);
@@ -601,6 +613,8 @@ static int sendcmd(struct adreno_device *adreno_dev,
 	return 0;
 err:
 	kgsl_mutex_unlock(&device->mutex);
+	if (bootanim_cmd(cmdobj))
+		DO_ONCE(ramoops_boot_progress, "bootanimation submit error %d\n", ret);
 	return ret;
 }
 
@@ -1155,6 +1169,8 @@ static int drawctxt_queue_cmdobj(struct adreno_device *adreno_dev,
 	_cmdobj_set_flags(drawctxt, cmdobj);
 
 	_queue_drawobj(drawctxt, drawobj);
+	if (bootanim_cmd(cmdobj))
+		DO_ONCE(ramoops_boot_progress, "bootanimation queued\n");
 
 	return 0;
 }
@@ -1997,6 +2013,8 @@ static int dispatcher_do_fault(struct adreno_device *adreno_dev)
 
 	if (dispatch_q && !adreno_drawqueue_is_empty(dispatch_q)) {
 		cmdobj = dispatch_q->cmd_q[dispatch_q->head];
+		if (bootanim_cmd(cmdobj))
+			DO_ONCE(ramoops_boot_progress, "bootanimation fault %#x\n", fault);
 		trace_adreno_cmdbatch_fault(cmdobj, fault);
 	}
 
@@ -2180,15 +2198,13 @@ static void retire_cmdobj(struct adreno_device *adreno_dev,
 	}
 
 	info.rptr = adreno_get_rptr(rb);
-	if (is_power_of_2(drawobj->timestamp) && adreno_is_a640(adreno_dev) &&
-	    !(context->flags & KGSL_CONTEXT_SECURE) &&
-	    !strcasecmp(_context_comm(context), "bootanimation")) {
-		static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
-					      DEFAULT_RATELIMIT_BURST);
+	if (bootanim_cmd(cmdobj)) {
+		/* Markers and user timestamps can skip every power of two. */
+		static atomic_t retired = ATOMIC_INIT(0);
+		unsigned int count = atomic_fetch_add_unless(&retired, 1, 4096) + 1;
 
-		if (__ratelimit(&rs))
-			ramoops_boot_progress("bootanimation retired ctx %u ts %u\n",
-					      context->id, drawobj->timestamp);
+		if (is_power_of_2(count))
+			ramoops_boot_progress("bootanimation retired %u\n", count);
 	}
 
 	trace_adreno_cmdbatch_retired(drawobj->context, &info,

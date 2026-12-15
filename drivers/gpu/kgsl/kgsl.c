@@ -21,7 +21,9 @@
 #include <linux/msm_sysstats.h>
 #include <linux/of.h>
 #include <linux/of_fdt.h>
+#include <linux/once.h>
 #include <linux/pm_runtime.h>
+#include <linux/pstore_ram.h>
 #include <linux/security.h>
 #include <linux/sort.h>
 #include <linux/string_helpers.h>
@@ -2095,6 +2097,19 @@ long kgsl_ioctl_device_waittimestamp_ctxtid(
 	return result;
 }
 
+static void kgsl_bootanim_command(const struct kgsl_context *context, unsigned int type,
+				  long error)
+{
+	if (likely(!test_bit(KGSL_CONTEXT_PRIV_BOOTANIM, &context->priv)) ||
+	    !(type & CMDOBJ_TYPE))
+		return;
+
+	if (error)
+		DO_ONCE(ramoops_boot_progress, "bootanimation rejected %ld\n", error);
+	else
+		DO_ONCE(ramoops_boot_progress, "bootanimation command\n");
+}
+
 long kgsl_ioctl_rb_issueibcmds(struct kgsl_device_private *dev_priv,
 				      unsigned int cmd, void *data)
 {
@@ -2119,9 +2134,11 @@ long kgsl_ioctl_rb_issueibcmds(struct kgsl_device_private *dev_priv,
 	if (context == NULL)
 		return -EINVAL;
 
+	kgsl_bootanim_command(context, CMDOBJ_TYPE, 0);
 	cmdobj = kgsl_drawobj_cmd_create(device, context, param->flags,
 					CMDOBJ_TYPE);
 	if (IS_ERR(cmdobj)) {
+		kgsl_bootanim_command(context, CMDOBJ_TYPE, PTR_ERR(cmdobj));
 		kgsl_context_put(context);
 		return PTR_ERR(cmdobj);
 	}
@@ -2154,8 +2171,10 @@ long kgsl_ioctl_rb_issueibcmds(struct kgsl_device_private *dev_priv,
 	 * -EPROTO is a "success" error - it just tells the user that the
 	 * context had previously faulted
 	 */
-	if (result && result != -EPROTO)
+	if (result && result != -EPROTO) {
+		kgsl_bootanim_command(context, CMDOBJ_TYPE, result);
 		kgsl_drawobj_destroy(drawobj);
+	}
 
 	kgsl_context_put(context);
 	return result;
@@ -2217,6 +2236,7 @@ long kgsl_ioctl_submit_commands(struct kgsl_device_private *dev_priv,
 	if (context == NULL)
 		return -EINVAL;
 
+	kgsl_bootanim_command(context, type, 0);
 	if (type & SYNCOBJ_TYPE) {
 		struct kgsl_drawobj_sync *syncobj =
 				kgsl_drawobj_sync_create(device, context);
@@ -2273,10 +2293,11 @@ done:
 	 * -EPROTO is a "success" error - it just tells the user that the
 	 * context had previously faulted
 	 */
-	if (result && result != -EPROTO)
+	if (result && result != -EPROTO) {
+		kgsl_bootanim_command(context, type, result);
 		while (i--)
 			kgsl_drawobj_destroy(drawobj[i]);
-
+	}
 
 	kgsl_context_put(context);
 	return result;
@@ -2309,6 +2330,7 @@ long kgsl_ioctl_gpu_command(struct kgsl_device_private *dev_priv,
 	if (context == NULL)
 		return -EINVAL;
 
+	kgsl_bootanim_command(context, type, 0);
 	if (type & SYNCOBJ_TYPE) {
 		struct kgsl_drawobj_sync *syncobj =
 				kgsl_drawobj_sync_create(device, context);
@@ -2377,19 +2399,15 @@ long kgsl_ioctl_gpu_command(struct kgsl_device_private *dev_priv,
 				i, &param->timestamp);
 
 done:
-	if (result && result != -EPROTO && adreno_is_a640(ADRENO_DEVICE(device)) &&
-	    !strcasecmp(_context_comm(context), "bootanimation"))
-		dev_err_once(device->dev, "bootanimation ctx %u cmds %u objs %u syncs %u: %ld\n",
-				context->id, param->numcmds, param->numobjs,
-				param->numsyncs, result);
-
 	/*
 	 * -EPROTO is a "success" error - it just tells the user that the
 	 * context had previously faulted
 	 */
-	if (result && result != -EPROTO)
+	if (result && result != -EPROTO) {
+		kgsl_bootanim_command(context, type, result);
 		while (i--)
 			kgsl_drawobj_destroy(drawobj[i]);
+	}
 
 	kgsl_context_put(context);
 	return result;
@@ -2669,6 +2687,12 @@ long kgsl_ioctl_drawctxt_create(struct kgsl_device_private *dev_priv,
 	if (IS_ERR(context)) {
 		result = PTR_ERR(context);
 		goto done;
+	}
+	if (IS_REACHABLE(CONFIG_PSTORE_RAM) && adreno_is_a640(ADRENO_DEVICE(device)) &&
+	    !(context->flags & KGSL_CONTEXT_SECURE) &&
+	    !strcasecmp(_context_comm(context), "bootanimation")) {
+		set_bit(KGSL_CONTEXT_PRIV_BOOTANIM, &context->priv);
+		DO_ONCE(ramoops_boot_progress, "bootanimation context\n");
 	}
 	trace_kgsl_context_create(device, context, param->flags);
 
