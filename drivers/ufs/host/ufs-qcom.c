@@ -1692,6 +1692,15 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	if (err)
 		goto out_variant_clear;
 
+	if (oneplus_sm8150_machine() &&
+	    of_device_is_compatible(dev->of_node, "qcom,sm8150-ufshc")) {
+		union phy_configure_opts opts = { .ufs = host->hw_ver };
+
+		err = phy_configure(host->generic_phy, &opts);
+		if (err && err != -EOPNOTSUPP)
+			goto out_phy_exit;
+	}
+
 	err = ufs_qcom_setup_clocks(hba, true, POST_CHANGE);
 	if (err)
 		goto out_phy_exit;
