@@ -837,6 +837,7 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	bool lane_clks_were_enabled = host->is_lane_clks_enabled;
 	int err;
 	u32 reg_val;
 
@@ -861,7 +862,11 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		ufshcd_readl(hba, UFS_MEM_ICE_CFG);
 	}
 
-	return ufs_qcom_ice_resume(host);
+	err = ufs_qcom_ice_resume(host);
+	if (err && !lane_clks_were_enabled)
+		ufs_qcom_disable_lane_clks(host);
+
+	return err;
 }
 
 static int ufs_qcom_fw_managed_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
