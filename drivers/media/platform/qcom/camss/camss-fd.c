@@ -282,9 +282,13 @@ static int camss_fd_runtime_resume(struct device *dev)
 	struct camss_fd *fd = dev_get_drvdata(dev);
 	int ret;
 
-	ret = clk_bulk_prepare_enable(fd->num_clocks, fd->clocks);
+	ret = icc_set_bw(fd->axi, Bps_to_icc(FD_DEFAULT_BW), Bps_to_icc(FD_DEFAULT_BW));
 	if (ret)
 		return ret;
+
+	ret = clk_bulk_prepare_enable(fd->num_clocks, fd->clocks);
+	if (ret)
+		goto drop_bw;
 
 	ret = reset_control_reset(fd->reset);
 	if (ret)
@@ -308,6 +312,8 @@ static int camss_fd_runtime_resume(struct device *dev)
 
 disable_clocks:
 	clk_bulk_disable_unprepare(fd->num_clocks, fd->clocks);
+drop_bw:
+	icc_set_bw(fd->axi, 0, 0);
 	return ret;
 }
 
