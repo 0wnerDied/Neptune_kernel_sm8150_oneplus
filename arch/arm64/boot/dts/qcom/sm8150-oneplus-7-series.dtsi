@@ -1105,6 +1105,7 @@
 		compatible = "oneplus,guacamole-tfa9874", "nxp,tfa9874";
 		reg = <0x35>;
 		reset-gpios = <&tlmm 100 GPIO_ACTIVE_HIGH>;
+		sound-name-prefix = "Speaker";
 		#sound-dai-cells = <0>;
 
 		nvmem-layout {
