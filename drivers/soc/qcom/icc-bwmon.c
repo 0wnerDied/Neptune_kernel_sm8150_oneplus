@@ -13,6 +13,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/regmap.h>
@@ -750,6 +751,32 @@ static int bwmon_init_regmap(struct platform_device *pdev,
 	return ret;
 }
 
+static int bwmon_select_revision(struct device *dev)
+{
+	struct device_node *table __free(device_node) = NULL;
+	struct device_node *opp __free(device_node) = NULL;
+	u32 mask;
+	int rev;
+
+	if (!IS_ENABLED(CONFIG_ARCH_QCOM) || !oneplus_sm8150_machine())
+		return 0;
+
+	/* Earlier OnePlus trees contain only the second revision's OPPs. */
+	table = of_parse_phandle(dev->of_node, "operating-points-v2", 0);
+	if (!table)
+		return -EINVAL;
+	opp = of_get_next_available_child(table, NULL);
+	if (!of_property_present(opp, "opp-supported-hw"))
+		return 0;
+
+	rev = guacamole_sm8150_revision();
+	if (rev < 0)
+		return rev;
+
+	mask = BIT(rev - 1);
+	return devm_pm_opp_set_supported_hw(dev, &mask, 1);
+}
+
 static int bwmon_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -770,6 +797,10 @@ static int bwmon_probe(struct platform_device *pdev)
 	bwmon->irq = platform_get_irq(pdev, 0);
 	if (bwmon->irq < 0)
 		return bwmon->irq;
+
+	ret = bwmon_select_revision(dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to select bandwidth table\n");
 
 	ret = devm_pm_opp_of_add_table(dev);
 	if (ret)
