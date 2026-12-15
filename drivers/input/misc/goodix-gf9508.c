@@ -123,6 +123,7 @@ struct gf9508 {
 	bool removed;
 	bool screen_on;
 	enum msm_dpu_panel_power_state panel_state;
+	u64 contact_seq;
 	bool touch_down;
 	bool reported_down;
 	u32 optical_ready_port;
@@ -479,6 +480,8 @@ void gf9508_report_touch(struct gf9508 *sensor, bool down)
 			return;
 
 		sensor->touch_down = down;
+		if (down)
+			sensor->contact_seq++;
 		if (sensor->powered) {
 			wakeup = down;
 			port = sensor->listener_port;
@@ -670,6 +673,23 @@ static struct gf9508 *gf9508_get_panel_sensor(struct drm_panel *panel)
 
 	return NULL;
 }
+
+/* The panel uses zero for no contact and a new sequence for each press. */
+u64 gf9508_panel_contact_locked(struct drm_panel *panel)
+{
+	struct gf9508 *sensor = gf9508_get_panel_sensor(panel);
+	u64 contact = 0;
+
+	if (!sensor)
+		return 0;
+
+	scoped_guard(spinlock, &sensor->state_lock)
+		if (!sensor->removed && sensor->powered && sensor->touch_down)
+			contact = sensor->contact_seq;
+	kref_put(&sensor->ref, gf9508_free);
+	return contact;
+}
+EXPORT_SYMBOL_GPL(gf9508_panel_contact_locked);
 
 bool gf9508_panel_sensor_available_locked(struct drm_panel *panel)
 {

@@ -214,6 +214,7 @@ struct samsung_oneplus_dsc {
 	int dp_en;
 	int osc_mode;
 	unsigned int dynamic_dsi_clock;
+	u64 fp_completed_contact; /* Protected by fp_request_lock. */
 	unsigned int notify_dim_cmd;
 	unsigned int notify_fppress_state;
 	u8 seed_command_matrix[SAMSUNG_ONEPLUS_SEED_MATRIX_SIZE];
@@ -1465,6 +1466,13 @@ static ssize_t notify_dim_show(struct device *dev, struct device_attribute *attr
 	return sysfs_emit(buf, "%u\n", READ_ONCE(ctx->notify_dim_cmd));
 }
 
+static u64 samsung_oneplus_fp_contact(struct samsung_oneplus_dsc *ctx)
+{
+	lockdep_assert_held(&ctx->fp_request_lock);
+	guard(mutex)(&ctx->panel.follower_lock);
+	return gf9508_panel_contact_locked(&ctx->panel);
+}
+
 static ssize_t notify_dim_store(struct device *dev, struct device_attribute *attr,
 				const char *buf, size_t count)
 {
@@ -1472,6 +1480,7 @@ static ssize_t notify_dim_store(struct device *dev, struct device_attribute *att
 		container_of(attr, struct samsung_oneplus_dsc, notify_dim_attr);
 	struct drm_connector *connector = dev_get_drvdata(dev);
 	enum msm_dpu_fingerprint_request request = MSM_DPU_FINGERPRINT_DIM;
+	u64 contact;
 	unsigned int command;
 	int ret;
 
@@ -1489,10 +1498,22 @@ static ssize_t notify_dim_store(struct device *dev, struct device_attribute *att
 	else if (command > 1)
 		return -EOPNOTSUPP;
 
+	contact = samsung_oneplus_fp_contact(ctx);
+	if (command == 1 && contact && contact == ctx->fp_completed_contact) {
+		/* A late DIM belongs to the next wake, not the completed press. */
+		guard(mutex)(&ctx->io_lock);
+		ctx->fp_dim_saved = true;
+		return count;
+	}
+
 	ret = msm_dpu_set_fingerprint_request(connector, request, command);
 	if (ret)
 		return ret;
 
+	if (request == MSM_DPU_FINGERPRINT_AUTH_DONE)
+		ctx->fp_completed_contact = contact;
+	else if (!contact || command == 0)
+		ctx->fp_completed_contact = 0;
 	WRITE_ONCE(ctx->notify_dim_cmd, command);
 	scoped_guard(mutex, &ctx->io_lock) {
 		if (request == MSM_DPU_FINGERPRINT_DIM)
@@ -1527,6 +1548,11 @@ static ssize_t notify_fppress_store(struct device *dev, struct device_attribute 
 		return ret;
 	if (enable > 1)
 		return -EOPNOTSUPP;
+
+	guard(mutex)(&ctx->fp_request_lock);
+	if (enable && ctx->fp_completed_contact &&
+	    samsung_oneplus_fp_contact(ctx) == ctx->fp_completed_contact)
+		return count;
 
 	ret = msm_dpu_set_fingerprint_request(connector, MSM_DPU_FINGERPRINT_PRESS, enable);
 	if (ret)

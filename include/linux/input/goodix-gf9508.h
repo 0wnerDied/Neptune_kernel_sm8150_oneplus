@@ -14,6 +14,7 @@ struct gf9508;
 #if IS_ENABLED(CONFIG_INPUT_GOODIX_GF9508)
 struct gf9508 *devm_gf9508_get(struct device *dev);
 void gf9508_report_touch(struct gf9508 *sensor, bool down);
+u64 gf9508_panel_contact_locked(struct drm_panel *panel);
 bool gf9508_panel_sensor_available_locked(struct drm_panel *panel);
 void gf9508_report_display_ready_locked(struct drm_panel *panel, bool ready);
 #else
@@ -23,6 +24,11 @@ static inline struct gf9508 *devm_gf9508_get(struct device *dev)
 }
 
 static inline void gf9508_report_touch(struct gf9508 *sensor, bool down) {}
+
+static inline u64 gf9508_panel_contact_locked(struct drm_panel *panel)
+{
+	return 0;
+}
 
 static inline bool gf9508_panel_sensor_available_locked(struct drm_panel *panel)
 {
