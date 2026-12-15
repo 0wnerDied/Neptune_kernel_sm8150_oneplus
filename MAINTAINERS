@@ -22613,8 +22613,10 @@ M:	Krzysztof Kozlowski <krzk@kernel.org>
 L:	linux-arm-msm@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/interconnect/qcom,msm8998-bwmon.yaml
+F:	drivers/devfreq/governor_bw_hwmon.c
 F:	drivers/soc/qcom/icc-bwmon.c
 F:	drivers/soc/qcom/trace_icc-bwmon.h
+F:	include/soc/qcom/bwmon.h
 
 QUALCOMM IOMMU
 M:	Rob Clark <robin.clark@oss.qualcomm.com>

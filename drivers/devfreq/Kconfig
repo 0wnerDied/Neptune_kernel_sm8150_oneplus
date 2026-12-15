@@ -73,6 +73,15 @@ config DEVFREQ_GOV_PASSIVE
 	  through sysfs entries. The passive governor recommends that
 	  devfreq device uses the OPP table to get the frequency/voltage.
 
+config DEVFREQ_GOV_QCOM_BW_HWMON
+	bool "Qualcomm SM8150 hardware bandwidth governor"
+	depends on ARCH_QCOM && QCOM_ICC_BWMON
+	help
+	  Use hardware bandwidth zones and periodic peak samples to
+	  set CPU and last-level cache bandwidth on the OnePlus 7 series.
+	  The Android power service sets bandwidth zones, sample periods
+	  and peak retention thresholds through the bw_hwmon attributes.
+
 comment "DEVFREQ Drivers"
 
 config ARM_EXYNOS_BUS_DEVFREQ

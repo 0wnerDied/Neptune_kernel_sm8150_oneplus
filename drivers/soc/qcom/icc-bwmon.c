@@ -19,6 +19,7 @@
 #include <linux/pm_opp.h>
 #include <linux/regmap.h>
 #include <linux/sizes.h>
+#include <soc/qcom/bwmon.h>
 #define CREATE_TRACE_POINTS
 #include "trace_icc-bwmon.h"
 
@@ -193,7 +194,9 @@ struct icc_bwmon {
 	unsigned int target_kbps;
 	unsigned int current_kbps;
 	struct devfreq *df;
-	unsigned long requested_mibps;
+	unsigned long next_sample;
+	u32 sample_ms;
+	bool running;
 };
 
 /* BWMON v4 */
@@ -276,8 +279,8 @@ static const struct regmap_config msm8998_bwmon_regmap_cfg = {
 	.reg_stride		= 4,
 	.val_bits		= 32,
 	/*
-	 * No concurrent access expected - driver has one interrupt handler,
-	 * regmap is not shared, no driver or user-space API.
+	 * One IRQ handler owns the registers. Devfreq users serialize
+	 * polling and threaded interrupts with the devfreq mutex.
 	 */
 	.disable_locking	= true,
 	.rd_table		= &msm8998_bwmon_reg_read_table,
@@ -296,8 +299,8 @@ static const struct regmap_config msm8998_bwmon_global_regmap_cfg = {
 	.reg_stride		= 4,
 	.val_bits		= 32,
 	/*
-	 * No concurrent access expected - driver has one interrupt handler,
-	 * regmap is not shared, no driver or user-space API.
+	 * One IRQ handler owns the registers. Devfreq users serialize
+	 * polling and threaded interrupts with the devfreq mutex.
 	 */
 	.disable_locking	= true,
 	.rd_table		= &msm8998_bwmon_global_reg_read_table,
@@ -363,8 +366,8 @@ static const struct regmap_config sdm845_cpu_bwmon_regmap_cfg = {
 	.reg_stride		= 4,
 	.val_bits		= 32,
 	/*
-	 * No concurrent access expected - driver has one interrupt handler,
-	 * regmap is not shared, no driver or user-space API.
+	 * One IRQ handler owns the registers. Devfreq users serialize
+	 * polling and threaded interrupts with the devfreq mutex.
 	 */
 	.disable_locking	= true,
 	.rd_table		= &sdm845_cpu_bwmon_reg_read_table,
@@ -440,8 +443,8 @@ static const struct regmap_config sdm845_llcc_bwmon_regmap_cfg = {
 	.reg_stride		= 4,
 	.val_bits		= 32,
 	/*
-	 * No concurrent access expected - driver has one interrupt handler,
-	 * regmap is not shared, no driver or user-space API.
+	 * One IRQ handler owns the registers. Devfreq users serialize
+	 * polling and threaded interrupts with the devfreq mutex.
 	 */
 	.disable_locking	= true,
 	.rd_table		= &sdm845_llcc_bwmon_reg_read_table,
@@ -586,7 +589,7 @@ static void bwmon_start(struct icc_bwmon *bwmon)
 	regmap_field_write(bwmon->regs[F_THRESHOLD_COUNT_ZONE0],
 			   BWMON_THRESHOLD_COUNT_ZONE0_DEFAULT);
 	regmap_field_write(bwmon->regs[F_THRESHOLD_COUNT_ZONE1],
-			   data->zone1_thres_count);
+			   bwmon->df ? 3 : data->zone1_thres_count);
 	regmap_field_write(bwmon->regs[F_THRESHOLD_COUNT_ZONE2],
 			   BWMON_THRESHOLD_COUNT_ZONE2_DEFAULT);
 	regmap_field_write(bwmon->regs[F_THRESHOLD_COUNT_ZONE3],
@@ -683,35 +686,98 @@ static int bwmon_target(struct device *dev, unsigned long *freq, u32 flags)
 	return ret;
 }
 
-static int bwmon_get_target(struct devfreq *df, unsigned long *freq)
+static u32 bwmon_mibps_to_count(struct icc_bwmon *bwmon, u32 rate)
 {
-	struct icc_bwmon *bwmon = df->data;
+	u32 unit = bwmon->data->count_unit_kb * MSEC_PER_SEC;
+	u64 kib = (u64)rate * bwmon->sample_ms * SZ_1K;
 
-	*freq = bwmon->requested_mibps;
+	return min_t(u64, DIV_ROUND_UP_ULL(kib, unit), GENMASK(11, 0));
+}
+
+/* Serialize register access from the threaded IRQ and the devfreq timer. */
+static int bwmon_read_peak(struct device *dev, u32 *mibps)
+{
+	struct icc_bwmon *bwmon = dev_get_drvdata(dev);
+	unsigned int peak = 0, count, status;
+	int i, ret;
+
+	if (!bwmon->running)
+		return -EAGAIN;
+
+	ret = regmap_field_read(bwmon->regs[F_IRQ_STATUS], &status);
+	if (ret)
+		return ret;
+	if (!(status & BWMON_IRQ_ENABLE_MASK) &&
+	    time_before(jiffies, bwmon->next_sample))
+		return -EAGAIN;
+
+	bwmon_disable(bwmon);
+	for (i = F_ZONE0_MAX; i <= F_ZONE3_MAX; i++) {
+		ret = regmap_field_read(bwmon->regs[i], &count);
+		if (ret) {
+			bwmon_clear_irq(bwmon);
+			bwmon_enable(bwmon, BWMON_IRQ_ENABLE_MASK);
+			return ret;
+		}
+		peak = max(peak, count);
+	}
+
+	/* A nonzero maximum encodes one less than the actual count. */
+	if (peak)
+		peak++;
+	*mibps = DIV_ROUND_UP_ULL((u64)peak * bwmon->data->count_unit_kb * MSEC_PER_SEC,
+				  bwmon->sample_ms * SZ_1K);
 	return 0;
 }
 
-static int bwmon_event(struct devfreq *df, unsigned int event, void *data)
+static void bwmon_arm(struct device *dev, u32 sample_ms, u32 high, u32 low)
 {
-	/* Hardware zone interrupts drive updates independently of polling. */
-	return 0;
+	struct icc_bwmon *bwmon = dev_get_drvdata(dev);
+
+	if (!bwmon->running)
+		return;
+	if (!sample_ms) {
+		bwmon_disable(bwmon);
+		bwmon_clear_irq(bwmon);
+		return;
+	}
+
+	bwmon->sample_ms = sample_ms;
+	bwmon->next_sample = jiffies + msecs_to_jiffies(sample_ms);
+	bwmon_clear_counters(bwmon, false);
+	bwmon_clear_irq(bwmon);
+	regmap_field_write(bwmon->regs[F_SAMPLE_WINDOW], sample_ms * (HW_TIMER_HZ / 1000));
+	regmap_field_write(bwmon->regs[F_THRESHOLD_HIGH], bwmon_mibps_to_count(bwmon, high));
+	regmap_field_write(bwmon->regs[F_THRESHOLD_MED], bwmon_mibps_to_count(bwmon, low));
+	bwmon_enable(bwmon, BWMON_IRQ_ENABLE_MASK);
 }
 
-static struct devfreq_governor bwmon_governor = {
-	.name = "bw_hwmon",
-	.flags = DEVFREQ_GOV_FLAG_IMMUTABLE | DEVFREQ_GOV_FLAG_IRQ_DRIVEN,
-	.get_target_freq = bwmon_get_target,
-	.event_handler = bwmon_event,
-};
+static irqreturn_t bwmon_devfreq_irq(int irq, void *dev_id)
+{
+	struct icc_bwmon *bwmon = dev_id;
+	unsigned int status;
+	int ret;
+
+	guard(mutex)(&bwmon->df->lock);
+	if (!bwmon->running || bwmon->df->stop_polling ||
+	    regmap_field_read(bwmon->regs[F_IRQ_STATUS], &status) ||
+	    !(status & BWMON_IRQ_ENABLE_MASK))
+		return IRQ_NONE;
+
+	ret = IS_ENABLED(CONFIG_PM_DEVFREQ) ? devfreq_update_target(bwmon->df, 0) : 0;
+	if (ret)
+		dev_err_ratelimited(bwmon->dev, "bandwidth update failed: %d\n", ret);
+	return IRQ_HANDLED;
+}
 
 static int bwmon_add_devfreq(struct icc_bwmon *bwmon)
 {
 	struct device *dev = bwmon->dev;
-	struct devfreq_dev_profile *profile;
+	struct qcom_bwmon_profile *hw;
 	bool ddr;
 	int ret;
 
-	if (!IS_ENABLED(CONFIG_PM_DEVFREQ) || !IS_ENABLED(CONFIG_ARCH_QCOM) ||
+	if (!IS_ENABLED(CONFIG_DEVFREQ_GOV_QCOM_BW_HWMON) ||
 	    !oneplus_sm8150_machine())
 		return 0;
 
@@ -719,15 +785,18 @@ static int bwmon_add_devfreq(struct icc_bwmon *bwmon)
 	if (!ddr && !of_device_is_compatible(dev->of_node, "qcom,sm8150-cpu-bwmon"))
 		return 0;
 
-	profile = devm_kzalloc(dev, sizeof(*profile), GFP_KERNEL);
-	if (!profile)
+	hw = devm_kzalloc(dev, sizeof(*hw), GFP_KERNEL);
+	if (!hw)
 		return -ENOMEM;
 
-	ret = guacamole_bw_table(dev, ddr, profile);
+	ret = guacamole_bw_table(dev, ddr, &hw->profile);
 	if (ret)
 		return ret;
-	profile->target = bwmon_target;
-	bwmon->df = devm_devfreq_add_device(dev, profile, bwmon_governor.name, bwmon);
+
+	hw->profile.target = bwmon_target;
+	hw->read_peak = bwmon_read_peak;
+	hw->arm = bwmon_arm;
+	bwmon->df = devm_qcom_bwmon_add(dev, hw, ddr ? 80 : 50);
 	return PTR_ERR_OR_ZERO(bwmon->df);
 }
 
@@ -776,13 +845,7 @@ static irqreturn_t bwmon_intr_thread(int irq, void *dev_id)
 	bwmon_enable(bwmon, irq_enable);
 
 	trace_qcom_bwmon_update(dev_name(bwmon->dev), meas_kbps, up_kbps, down_kbps);
-	if (IS_ENABLED(CONFIG_PM_DEVFREQ) && bwmon->df) {
-		guard(mutex)(&bwmon->df->lock);
-		bwmon->requested_mibps = (u64)bwmon->target_kbps * 1000 / SZ_1M;
-		ret = devfreq_update_target(bwmon->df, 0);
-	} else {
-		ret = bwmon_set_bw(bwmon, target_opp, bwmon->target_kbps);
-	}
+	ret = bwmon_set_bw(bwmon, target_opp, bwmon->target_kbps);
 	if (ret)
 		dev_err_ratelimited(bwmon->dev, "bandwidth update failed: %d\n", ret);
 
@@ -923,12 +986,20 @@ static int bwmon_probe(struct platform_device *pdev)
 	 * line. Using the devm_ variant might result in the IRQ handler being executed
 	 * after bwmon_disable in bwmon_remove()
 	 */
-	ret = request_threaded_irq(bwmon->irq, bwmon_intr, bwmon_intr_thread,
+	ret = request_threaded_irq(bwmon->irq, bwmon->df ? NULL : bwmon_intr,
+				   bwmon->df ? bwmon_devfreq_irq : bwmon_intr_thread,
 				   IRQF_ONESHOT | IRQF_SHARED, dev_name(dev), bwmon);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request IRQ\n");
 
-	bwmon_start(bwmon);
+	if (bwmon->df) {
+		guard(mutex)(&bwmon->df->lock);
+		bwmon->sample_ms = bwmon->data->sample_ms;
+		bwmon_start(bwmon);
+		bwmon->running = true;
+	} else {
+		bwmon_start(bwmon);
+	}
 
 	return 0;
 }
@@ -937,6 +1008,10 @@ static void bwmon_remove(struct platform_device *pdev)
 {
 	struct icc_bwmon *bwmon = platform_get_drvdata(pdev);
 
+	if (bwmon->df) {
+		guard(mutex)(&bwmon->df->lock);
+		bwmon->running = false;
+	}
 	bwmon_disable(bwmon);
 	free_irq(bwmon->irq, bwmon);
 }
@@ -1008,30 +1083,7 @@ static struct platform_driver bwmon_driver = {
 	},
 };
 
-static int __init bwmon_init(void)
-{
-	int ret;
-
-	if (IS_ENABLED(CONFIG_PM_DEVFREQ) && oneplus_sm8150_machine()) {
-		ret = devfreq_add_governor(&bwmon_governor);
-		if (ret)
-			return ret;
-	}
-
-	ret = platform_driver_register(&bwmon_driver);
-	if (ret && IS_ENABLED(CONFIG_PM_DEVFREQ) && oneplus_sm8150_machine())
-		devfreq_remove_governor(&bwmon_governor);
-	return ret;
-}
-module_init(bwmon_init);
-
-static void __exit bwmon_exit(void)
-{
-	platform_driver_unregister(&bwmon_driver);
-	if (IS_ENABLED(CONFIG_PM_DEVFREQ) && oneplus_sm8150_machine())
-		devfreq_remove_governor(&bwmon_governor);
-}
-module_exit(bwmon_exit);
+module_platform_driver(bwmon_driver);
 
 MODULE_AUTHOR("Krzysztof Kozlowski <krzysztof.kozlowski@linaro.org>");
 MODULE_DESCRIPTION("QCOM BWMON driver");
