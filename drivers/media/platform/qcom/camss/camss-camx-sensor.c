@@ -2,6 +2,7 @@
 /* CamX access to the OnePlus 7 and 7 Pro sensors. */
 
 #include <linux/compat.h>
+#include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -339,6 +340,7 @@ static int camx_probe_sensor(struct camss_camx_sensor *sensor,
 	const struct camx_sensor_type *type = sensor->type;
 	struct camx_probe_info probe;
 	u32 handle = ctl->handle;
+	unsigned int attempts = 3;
 	int ret;
 
 	if (ctl->handle_type != CAM_HANDLE_MEM_HANDLE || ctl->size != sizeof(u64) ||
@@ -352,14 +354,22 @@ static int camx_probe_sensor(struct camss_camx_sensor *sensor,
 	if (!camx_valid_vendor(sensor, &probe))
 		return -EOPNOTSUPP;
 
-	ret = type->acquire(sensor->sd);
-	if (ret)
-		return ret;
+	for (;;) {
+		ret = type->acquire(sensor->sd);
+		if (ret)
+			return ret;
 
-	ret = type->identify(sensor->sd, probe.chip_reg, probe.chip_id);
-	if (!ret && type->verify_vendor)
-		ret = type->verify_vendor(sensor->sd, &probe);
-	type->release(sensor->sd);
+		ret = type->identify(sensor->sd, probe.chip_reg, probe.chip_id);
+		if (!ret && type->verify_vendor)
+			ret = type->verify_vendor(sensor->sd, &probe);
+		type->release(sensor->sd);
+
+		/* Allow the module to discharge after a CCI queue timeout. */
+		if (ret != -ETIMEDOUT || !--attempts)
+			break;
+		msleep(20);
+	}
+
 	if (!ret) {
 		sensor->probed_generation = owner->generation;
 		sensor->pipeline_delay = probe.pipeline_delay;
