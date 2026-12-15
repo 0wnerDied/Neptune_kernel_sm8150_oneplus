@@ -22,6 +22,10 @@ properties:
   reg:
     maxItems: 1
 
+  "#cooling-cells":
+    const: 2
+    description: Lower and upper limits for reducing display brightness.
+
   vddio-supply:
     description: I/O power supply
 

@@ -30,6 +30,7 @@ allOf:
         - port
     else:
       properties:
+        "#cooling-cells": false
         avdd-supply: false
       required:
         - poc-supply
@@ -45,6 +46,10 @@ properties:
 
   reg:
     maxItems: 1
+
+  "#cooling-cells":
+    const: 2
+    description: Lower and upper limits for reducing display brightness.
 
   avdd-supply:
     description: Switched 1.8 V panel supply on the OnePlus 7
