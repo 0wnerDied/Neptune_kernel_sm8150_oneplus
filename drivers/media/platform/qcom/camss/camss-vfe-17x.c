@@ -276,6 +276,9 @@ static void vfe_camif_start(struct vfe_device *vfe, struct vfe_line *line)
 		writel_relaxed(last_pixel, vfe->base + VFE_CAMIF_RAW_CROP_WIDTH);
 		writel_relaxed(last_line, vfe->base + VFE_CAMIF_RAW_CROP_HEIGHT);
 		cfg |= VFE_CAMIF_CFG_RAW_CROP_EN;
+	} else {
+		/* CamX may start CAMIF several SOFs before the first buffer. */
+		writel_relaxed(0, vfe->base + VFE_MODULE_STATS_EN);
 	}
 	writel_relaxed(1, vfe->base + VFE_CAMIF_IRQ_SUBSAMPLE_PATTERN);
 	writel_relaxed((last_line * 2 / 3) << 16 | min(last_line, 20U),
@@ -535,7 +538,9 @@ static void vfe_175_select_wms(struct vfe_device *vfe, struct vfe_line *line,
 
 static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
 {
-	/* Disable WM */
+	/* The luma writer is stopped first when a processed output drains. */
+	if (vfe->res->camif_wm && (wm == VFE_175_FULL_LUMA_WM || wm == VFE_175_DISPLAY_LUMA_WM))
+		writel_relaxed(0, vfe->base + VFE_MODULE_STATS_EN);
 	writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(wm));
 }
 

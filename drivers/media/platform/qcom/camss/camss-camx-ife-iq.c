@@ -359,7 +359,8 @@ static int camx_ife_iq_add_register(struct camx_ife_iq *iq, const struct camss_c
 		value &= ife->stats_mask;
 		iq->stats_modules = value;
 		iq->stats_programmed = true;
-		break;
+		/* VFE selects the active statistics modules with the buffer's writers. */
+		return 0;
 	case VFE_MODULE_ZOOM_EN:
 		value &= display ? zoom_mask : zoom_mask | scale_mask;
 		iq->zoom_modules = value;
