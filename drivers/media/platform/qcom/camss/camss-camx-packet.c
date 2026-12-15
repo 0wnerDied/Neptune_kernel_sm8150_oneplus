@@ -107,6 +107,28 @@ int camss_camx_read_packet_section(struct cam_crm_memory *mem,
 			     bytes, dest);
 }
 
+/* Only the private copy used for matching power templates is changed. */
+bool camss_camx_normalize_power(void *power, size_t len)
+{
+	u8 *cmd = power;
+
+	while (len >= 4) {
+		size_t bytes = 4;
+
+		if (cmd[3] != CAMX_POWER_WAIT) {
+			if (cmd[3] != CAMX_POWER_UP && cmd[3] != CAMX_POWER_DOWN)
+				return false;
+			bytes += get_unaligned_le16(cmd) * 12;
+			if (bytes > len)
+				return false;
+			cmd[2] = 0;
+		}
+		cmd += bytes;
+		len -= bytes;
+	}
+	return !len;
+}
+
 static int camx_validate_power(const u8 *cur, size_t len)
 {
 	unsigned int up = 0, down = 0;

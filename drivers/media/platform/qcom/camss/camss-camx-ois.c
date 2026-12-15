@@ -101,6 +101,8 @@ static int camx_ois_validate_init(struct camss_camx_ois *ois,
 	ret = camx_ois_read_cmd(mem, &cmd[1], CAMX_CMD_BUF_GENERIC, sizeof(power), power);
 	if (ret)
 		return ret;
+	if (!camss_camx_normalize_power(power, sizeof(power)))
+		return -EINVAL;
 	return memcmp(power, camx_ois_power, sizeof(power)) ? -EINVAL : 0;
 }
 

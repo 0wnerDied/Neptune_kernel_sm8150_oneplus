@@ -384,6 +384,7 @@ struct camx_io_config {
 	u32 padding;
 };
 
+bool camss_camx_normalize_power(void *power, size_t len);
 int camss_camx_read(struct cam_crm_memory *mem, u32 handle, size_t offset,
 		    size_t span, size_t bytes, void *dest);
 int camss_camx_read_packet_section(struct cam_crm_memory *mem,
