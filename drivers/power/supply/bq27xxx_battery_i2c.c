@@ -194,7 +194,7 @@ static const char *bq27xxx_battery_i2c_name(struct device *dev, const char *mode
 	return name ?: ERR_PTR(-ENOMEM);
 }
 
-static int bq27xxx_detect_guacamole_gauge(struct bq27xxx_device_info *di)
+static int bq27xxx_read_guacamole_gauge_id(struct bq27xxx_device_info *di)
 {
 	int ret, type;
 
@@ -209,6 +209,21 @@ static int bq27xxx_detect_guacamole_gauge(struct bq27xxx_device_info *di)
 	if (type < 0)
 		return dev_err_probe(di->dev, -EPROBE_DEFER,
 				     "failed to read fuel gauge ID: %d\n", type);
+
+	return type;
+}
+
+static int bq27xxx_detect_guacamole_gauge(struct bq27xxx_device_info *di)
+{
+	int type = bq27xxx_read_guacamole_gauge_id(di);
+
+	/* Give an empty reply the same settling interval as the 4.14 gauge. */
+	if (!type || type == U16_MAX) {
+		msleep(1000);
+		type = bq27xxx_read_guacamole_gauge_id(di);
+	}
+	if (type < 0)
+		return type;
 
 	switch (type) {
 	case BQ27411_DEVICE_TYPE:
