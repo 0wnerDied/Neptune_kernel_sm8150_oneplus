@@ -20,6 +20,7 @@
 #include <media/i2c/lc898124ep3.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-cci.h>
+#include <media/v4l2-device.h>
 #include <media/v4l2-subdev.h>
 
 #define LC898124EP3_ROM_VERSION		CCI_REG32(0xf00f)
@@ -872,6 +873,22 @@ static int lc898124ep3_link_gyro(struct device *dev, struct lc898124ep3 *ois)
 	return ret;
 }
 
+static int lc898124ep3_registered(struct v4l2_subdev *sd)
+{
+	v4l2_subdev_notify(sd, LC898124EP3_REGISTERED, NULL);
+	return 0;
+}
+
+static void lc898124ep3_unregistered(struct v4l2_subdev *sd)
+{
+	v4l2_subdev_notify(sd, LC898124EP3_UNREGISTERED, NULL);
+}
+
+static const struct v4l2_subdev_internal_ops lc898124ep3_internal_ops = {
+	.registered = lc898124ep3_registered,
+	.unregistered = lc898124ep3_unregistered,
+};
+
 static int lc898124ep3_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -921,7 +938,8 @@ static int lc898124ep3_probe(struct i2c_client *client)
 		return dev_err_probe(dev, ret, "failed to get supplies\n");
 
 	v4l2_i2c_subdev_init(&ois->sd, client, &lc898124ep3_subdev_ops);
-	ois->sd.entity.function = MEDIA_ENT_F_V4L2_SUBDEV_UNKNOWN;
+	ois->sd.internal_ops = &lc898124ep3_internal_ops;
+	ois->sd.entity.function = MEDIA_ENT_F_LENS;
 	pm_runtime_enable(dev);
 	ret = v4l2_async_register_subdev(&ois->sd);
 	if (ret)

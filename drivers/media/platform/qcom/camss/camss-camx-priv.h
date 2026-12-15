@@ -237,12 +237,10 @@ struct camss_camx {
 	struct camss_camx_eeprom *eeproms[CAMX_SENSOR_SLOTS];
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_ACTUATOR)
 	struct camss_camx_actuator *actuators[CAMX_SENSOR_SLOTS];
-	struct v4l2_async_notifier actuator_notifier;
 #endif
 	struct camss_camx_flash *flash;
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_OIS)
 	struct camss_camx_ois *ois[CAMX_SENSOR_SLOTS];
-	struct v4l2_async_notifier ois_notifier;
 #endif
 	u64 generation;
 	bool online;
@@ -478,14 +476,20 @@ void camss_camx_release_ife_iq_pool(struct camss_camx_ife *ife);
 void camss_camx_apply_ife_iq(struct vfe_line *line, const struct camx_ife_iq *iq);
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_OIS)
-void camss_camx_ois_register(struct camss *camss);
-void camss_camx_ois_unregister(struct camss_camx *camx);
+int camss_camx_ois_register(struct camss_camx *camx, struct v4l2_subdev *sd);
+void camss_camx_ois_unregister(struct camss_camx *camx, struct v4l2_subdev *sd);
 void camss_camx_ois_release(struct camss_camx *camx);
 void camss_camx_ois_release_slot(struct camss_camx *camx, enum camx_sensor_slot slot);
 u32 camss_camx_ois_slot(struct camss_camx *camx, enum camx_sensor_slot slot);
 #else
-static inline void camss_camx_ois_register(struct camss *camss) { }
-static inline void camss_camx_ois_unregister(struct camss_camx *camx) { }
+static inline int camss_camx_ois_register(struct camss_camx *camx,
+					  struct v4l2_subdev *sd)
+{
+	return 0;
+}
+
+static inline void camss_camx_ois_unregister(struct camss_camx *camx,
+					     struct v4l2_subdev *sd) { }
 static inline void camss_camx_ois_release(struct camss_camx *camx) { }
 static inline void camss_camx_ois_release_slot(struct camss_camx *camx,
 					       enum camx_sensor_slot slot) { }
@@ -496,14 +500,20 @@ static inline u32 camss_camx_ois_slot(struct camss_camx *camx, enum camx_sensor_
 #endif
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX_ACTUATOR)
-void camss_camx_actuator_register(struct camss *camss);
-void camss_camx_actuator_unregister(struct camss_camx *camx);
+int camss_camx_actuator_register(struct camss_camx *camx, struct v4l2_subdev *sd);
+void camss_camx_actuator_unregister(struct camss_camx *camx, struct v4l2_subdev *sd);
 u32 camss_camx_actuator_slot(struct camss_camx *camx, enum camx_sensor_slot slot);
 void camss_camx_actuator_release_slot(struct camss_camx *camx, enum camx_sensor_slot slot);
 void camss_camx_actuators_release(struct camss_camx *camx);
 #else
-static inline void camss_camx_actuator_register(struct camss *camss) { }
-static inline void camss_camx_actuator_unregister(struct camss_camx *camx) { }
+static inline int camss_camx_actuator_register(struct camss_camx *camx,
+					       struct v4l2_subdev *sd)
+{
+	return 0;
+}
+
+static inline void camss_camx_actuator_unregister(struct camss_camx *camx,
+						  struct v4l2_subdev *sd) { }
 static inline void camss_camx_actuators_release(struct camss_camx *camx) { }
 
 static inline u32 camss_camx_actuator_slot(struct camss_camx *camx, enum camx_sensor_slot slot)

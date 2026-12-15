@@ -2,7 +2,11 @@
 #ifndef MEDIA_I2C_LC898124EP3_H
 #define MEDIA_I2C_LC898124EP3_H
 
+#include <linux/ioctl.h>
 #include <linux/types.h>
+
+#define LC898124EP3_REGISTERED	_IO('C', 2)
+#define LC898124EP3_UNREGISTERED	_IO('C', 3)
 
 struct v4l2_subdev;
 

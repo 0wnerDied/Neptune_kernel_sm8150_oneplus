@@ -2,7 +2,11 @@
 #ifndef __MEDIA_I2C_GUACAMOLE_VCM_H__
 #define __MEDIA_I2C_GUACAMOLE_VCM_H__
 
+#include <linux/ioctl.h>
 #include <linux/types.h>
+
+#define GUACAMOLE_VCM_REGISTERED	_IO('C', 0)
+#define GUACAMOLE_VCM_UNREGISTERED	_IO('C', 1)
 
 #define GUACAMOLE_VCM_MAX_POSITION	1023
 #define GUACAMOLE_AK7374_CONTROL	0x02

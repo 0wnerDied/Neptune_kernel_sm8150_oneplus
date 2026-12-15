@@ -13,6 +13,8 @@
 #include <linux/uaccess.h>
 #include <linux/xarray.h>
 
+#include <media/i2c/guacamole-vcm.h>
+#include <media/i2c/lc898124ep3.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-fh.h>
 #include <media/v4l2-ioctl.h>
@@ -1222,6 +1224,32 @@ unregister_video:
 	return ret;
 }
 
+static void camx_lens_notify(struct v4l2_subdev *sd, unsigned int event, void *arg)
+{
+	struct camss *camss = container_of(sd->v4l2_dev, struct camss, v4l2_dev);
+	int ret;
+
+	switch (event) {
+	case GUACAMOLE_VCM_REGISTERED:
+		ret = camss_camx_actuator_register(camss->camx, sd);
+		break;
+	case LC898124EP3_REGISTERED:
+		ret = camss_camx_ois_register(camss->camx, sd);
+		break;
+	case GUACAMOLE_VCM_UNREGISTERED:
+		camss_camx_actuator_unregister(camss->camx, sd);
+		return;
+	case LC898124EP3_UNREGISTERED:
+		camss_camx_ois_unregister(camss->camx, sd);
+		return;
+	default:
+		return;
+	}
+
+	if (ret)
+		dev_warn(sd->dev, "CamX lens unavailable: %pe\n", ERR_PTR(ret));
+}
+
 static int camss_camx_init(struct camss *camss)
 {
 	struct device *dev = camss->dev;
@@ -1317,8 +1345,7 @@ static int camss_camx_init(struct camss *camss)
 	}
 	mutex_unlock(&camx->lock);
 	if (!ret) {
-		camss_camx_ois_register(camss);
-		camss_camx_actuator_register(camss);
+		camss->v4l2_dev.notify = camx_lens_notify;
 		return 0;
 	}
 
@@ -1364,8 +1391,7 @@ void camss_camx_unregister(struct camss *camss)
 	if (!camx)
 		return;
 
-	camss_camx_ois_unregister(camx);
-	camss_camx_actuator_unregister(camx);
+	camss->v4l2_dev.notify = NULL;
 	camss_camx_unbind_sensor(camss, NULL);
 	camss->camx = NULL;
 	mutex_lock(&camx->lock);

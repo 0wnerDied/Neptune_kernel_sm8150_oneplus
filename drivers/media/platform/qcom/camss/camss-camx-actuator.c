@@ -5,7 +5,6 @@
 #include <linux/delay.h>
 #include <linux/list.h>
 #include <linux/overflow.h>
-#include <linux/property.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -559,10 +558,8 @@ static void camx_actuator_free(struct video_device *video)
 	video_device_release(video);
 }
 
-static int camx_actuator_bound(struct v4l2_async_notifier *notifier, struct v4l2_subdev *sd,
-			      struct v4l2_async_connection *asc)
+int camss_camx_actuator_register(struct camss_camx *camx, struct v4l2_subdev *sd)
 {
-	struct camss_camx *camx = container_of(notifier, typeof(*camx), actuator_notifier);
 	enum guacamole_vcm_slot index = guacamole_vcm_slot(sd);
 	struct camss_camx_actuator *actuator;
 	struct v4l2_ctrl *focus;
@@ -616,10 +613,8 @@ static int camx_actuator_bound(struct v4l2_async_notifier *notifier, struct v4l2
 	return ret;
 }
 
-static void camx_actuator_unbind(struct v4l2_async_notifier *notifier, struct v4l2_subdev *sd,
-				struct v4l2_async_connection *asc)
+void camss_camx_actuator_unregister(struct camss_camx *camx, struct v4l2_subdev *sd)
 {
-	struct camss_camx *camx = container_of(notifier, typeof(*camx), actuator_notifier);
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(camx->actuators); i++) {
@@ -640,51 +635,4 @@ static void camx_actuator_unbind(struct v4l2_async_notifier *notifier, struct v4
 		video_unregister_device(actuator->video);
 		return;
 	}
-}
-
-static const struct v4l2_async_notifier_operations camx_actuator_async_ops = {
-	.bound = camx_actuator_bound,
-	.unbind = camx_actuator_unbind,
-};
-
-void camss_camx_actuator_register(struct camss *camss)
-{
-	struct camss_camx *camx = camss->camx;
-	struct fwnode_handle *ep;
-	int ret;
-
-	v4l2_async_nf_init(&camx->actuator_notifier, &camss->v4l2_dev);
-	camx->actuator_notifier.ops = &camx_actuator_async_ops;
-	fwnode_graph_for_each_endpoint(dev_fwnode(camss->dev), ep) {
-		struct fwnode_handle *sensor __free(fwnode_handle) =
-			fwnode_graph_get_remote_port_parent(ep);
-		struct v4l2_async_connection *asc;
-		struct fwnode_reference_args actuator;
-
-		if (!fwnode_device_is_available(sensor) ||
-		    fwnode_property_get_reference_args(sensor, "focus-actuator", NULL, 0, 0, &actuator))
-			continue;
-
-		asc = v4l2_async_nf_add_fwnode(&camx->actuator_notifier, actuator.fwnode,
-					      struct v4l2_async_connection);
-		fwnode_handle_put(actuator.fwnode);
-		if (IS_ERR(asc)) {
-			ret = PTR_ERR(asc);
-			fwnode_handle_put(ep);
-			goto fail;
-		}
-	}
-	ret = v4l2_async_nf_register(&camx->actuator_notifier);
-	if (!ret)
-		return;
-
-fail:
-	v4l2_async_nf_cleanup(&camx->actuator_notifier);
-	dev_warn(camss->dev, "CamX actuators unavailable: %pe\n", ERR_PTR(ret));
-}
-
-void camss_camx_actuator_unregister(struct camss_camx *camx)
-{
-	v4l2_async_nf_unregister(&camx->actuator_notifier);
-	v4l2_async_nf_cleanup(&camx->actuator_notifier);
 }

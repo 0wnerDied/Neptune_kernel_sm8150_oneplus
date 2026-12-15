@@ -222,6 +222,22 @@ static const struct v4l2_ctrl_ops guacamole_vcm_ctrl_ops = {
 	.s_ctrl = guacamole_vcm_set_focus,
 };
 
+static int guacamole_vcm_registered(struct v4l2_subdev *sd)
+{
+	v4l2_subdev_notify(sd, GUACAMOLE_VCM_REGISTERED, NULL);
+	return 0;
+}
+
+static void guacamole_vcm_unregistered(struct v4l2_subdev *sd)
+{
+	v4l2_subdev_notify(sd, GUACAMOLE_VCM_UNREGISTERED, NULL);
+}
+
+static const struct v4l2_subdev_internal_ops guacamole_vcm_internal_ops = {
+	.registered = guacamole_vcm_registered,
+	.unregistered = guacamole_vcm_unregistered,
+};
+
 static int guacamole_vcm_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -267,6 +283,7 @@ static int guacamole_vcm_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(vcm->enable_gpio), "failed to get VCM gate\n");
 
 	v4l2_i2c_subdev_init(&vcm->sd, client, &guacamole_vcm_ops);
+	vcm->sd.internal_ops = &guacamole_vcm_internal_ops;
 	vcm->sd.entity.function = MEDIA_ENT_F_LENS;
 	v4l2_ctrl_handler_init(&vcm->ctrls, 1);
 	focus = v4l2_ctrl_new_std(&vcm->ctrls, &guacamole_vcm_ctrl_ops,

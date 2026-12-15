@@ -5,7 +5,6 @@
 #include <linux/i2c.h>
 #include <linux/of.h>
 #include <linux/overflow.h>
-#include <linux/property.h>
 #include <linux/sched/signal.h>
 #include <linux/uaccess.h>
 
@@ -433,10 +432,8 @@ static enum camx_sensor_slot camx_ois_sensor_slot(struct v4l2_subdev *sd)
 	return CAMX_SENSOR_SLOTS;
 }
 
-static int camx_ois_bound(struct v4l2_async_notifier *notifier, struct v4l2_subdev *sd,
-			 struct v4l2_async_connection *asc)
+int camss_camx_ois_register(struct camss_camx *camx, struct v4l2_subdev *sd)
 {
-	struct camss_camx *camx = container_of(notifier, typeof(*camx), ois_notifier);
 	enum camx_sensor_slot slot = camx_ois_sensor_slot(sd);
 	struct camss_camx_ois *ois;
 	struct video_device *video;
@@ -473,65 +470,21 @@ static int camx_ois_bound(struct v4l2_async_notifier *notifier, struct v4l2_subd
 	return ret;
 }
 
-static void camx_ois_unbind(struct v4l2_async_notifier *notifier, struct v4l2_subdev *sd,
-				struct v4l2_async_connection *asc)
+void camss_camx_ois_unregister(struct camss_camx *camx, struct v4l2_subdev *sd)
 {
-	struct camss_camx *camx = container_of(notifier, typeof(*camx), ois_notifier);
 	enum camx_sensor_slot slot = camx_ois_sensor_slot(sd);
 	struct camss_camx_ois *ois;
 
+	if (slot == CAMX_SENSOR_SLOTS)
+		return;
+
 	scoped_guard(mutex, &camx->lock) {
 		ois = camx->ois[slot];
+		if (!ois || ois->sd != sd)
+			return;
 		camss_camx_ois_release_slot(camx, slot);
 		camx->ois[slot] = NULL;
 	}
 	media_device_unregister_entity(&ois->video->entity);
 	video_unregister_device(ois->video);
-}
-
-static const struct v4l2_async_notifier_operations camx_ois_async_ops = {
-	.bound = camx_ois_bound,
-	.unbind = camx_ois_unbind,
-};
-
-void camss_camx_ois_register(struct camss *camss)
-{
-	struct camss_camx *camx = camss->camx;
-	struct fwnode_handle *ep;
-	int ret;
-
-	v4l2_async_nf_init(&camx->ois_notifier, &camss->v4l2_dev);
-	camx->ois_notifier.ops = &camx_ois_async_ops;
-
-	fwnode_graph_for_each_endpoint(dev_fwnode(camss->dev), ep) {
-		struct fwnode_handle *sensor __free(fwnode_handle) =
-			fwnode_graph_get_remote_port_parent(ep);
-		struct v4l2_async_connection *asc;
-		struct fwnode_reference_args ois;
-
-		if (!fwnode_device_is_available(sensor) ||
-		    fwnode_property_get_reference_args(sensor, "ois-controller", NULL, 0, 0, &ois))
-			continue;
-
-		asc = v4l2_async_nf_add_fwnode(&camx->ois_notifier, ois.fwnode,
-					      struct v4l2_async_connection);
-		fwnode_handle_put(ois.fwnode);
-		if (IS_ERR(asc)) {
-			ret = PTR_ERR(asc);
-			fwnode_handle_put(ep);
-			goto fail;
-		}
-	}
-	ret = v4l2_async_nf_register(&camx->ois_notifier);
-	if (!ret)
-		return;
-fail:
-	v4l2_async_nf_cleanup(&camx->ois_notifier);
-	dev_warn(camss->dev, "CamX OIS unavailable: %pe\n", ERR_PTR(ret));
-}
-
-void camss_camx_ois_unregister(struct camss_camx *camx)
-{
-	v4l2_async_nf_unregister(&camx->ois_notifier);
-	v4l2_async_nf_cleanup(&camx->ois_notifier);
 }
