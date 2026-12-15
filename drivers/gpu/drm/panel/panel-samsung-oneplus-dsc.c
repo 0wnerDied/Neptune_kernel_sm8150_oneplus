@@ -3380,6 +3380,54 @@ static void samsung_oneplus_gamma_stop(void *data)
 	cancel_delayed_work_sync(&ctx->gamma_work);
 }
 
+static void samsung_oneplus_dsc_restore_color(struct samsung_oneplus_dsc *ctx)
+{
+	struct device *dev = &ctx->dsi->dev;
+	int ret;
+
+	lockdep_assert_held(&ctx->io_lock);
+
+	if (ctx->dci_p3_mode) {
+		ret = samsung_oneplus_dsc_set_dci_p3(ctx, true);
+		if (ret)
+			dev_warn(dev, "Failed to restore DCI-P3 mode: %d\n", ret);
+	}
+
+	if (ctx->srgb_mode) {
+		ret = samsung_oneplus_dsc_set_seed(ctx, SAMSUNG_ONEPLUS_SEED_SRGB);
+		if (ret)
+			dev_warn(dev, "Failed to restore sRGB mode: %d\n", ret);
+	}
+
+	if (ctx->requested_seeds & BIT(ctx->selected_seed)) {
+		ret = samsung_oneplus_dsc_set_seed(ctx, ctx->selected_seed);
+		ctx->seed_applied = !ret;
+		if (ret)
+			dev_warn(dev, "Failed to restore color profile: %d\n", ret);
+	}
+
+	if (ctx->seed_command_custom) {
+		ret = samsung_oneplus_dsc_send_seed_matrix(ctx,
+							   ctx->seed_command_matrix,
+							   MIPI_DSI_MSG_USE_LPM, 0);
+		if (ret)
+			dev_warn(dev, "Failed to restore custom seed matrix: %d\n", ret);
+	}
+
+	if (ctx->night_mode) {
+		ret = samsung_oneplus_dsc_set_night_mode(ctx);
+		if (ret)
+			dev_warn(dev, "Failed to restore night mode: %d\n", ret);
+	}
+
+	if (ctx->loading_effect_requested) {
+		ret = samsung_oneplus_dsc_set_loading_effect(ctx, ctx->loading_effect);
+		ctx->loading_effect_applied = !ret;
+		if (ret)
+			dev_err(dev, "Failed to restore loading effect: %d\n", ret);
+	}
+}
+
 static void samsung_oneplus_gamma_capture(struct work_struct *work)
 {
 	struct samsung_oneplus_dsc *ctx =
@@ -3429,10 +3477,13 @@ static void samsung_oneplus_gamma_capture(struct work_struct *work)
 		goto failed;
 
 	ctx->gamma_state = SAMSUNG_ONEPLUS_GAMMA_READY;
-	goto out;
+	goto restore_color;
 
 failed:
 	ctx->gamma_state = SAMSUNG_ONEPLUS_GAMMA_UNAVAILABLE;
+restore_color:
+	/* The HAL can select a profile before or between flash read batches. */
+	samsung_oneplus_dsc_restore_color(ctx);
 out:
 	dsi->mode_flags = mode_flags;
 	if (ret)
@@ -3703,46 +3754,8 @@ static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
 		goto disable_supplies;
 	}
 
-	if (ctx->dci_p3_mode) {
-		ret = samsung_oneplus_dsc_set_dci_p3(ctx, true);
-		if (ret)
-			dev_warn(dev, "Failed to restore DCI-P3 mode: %d\n", ret);
-	}
-
-	if (ctx->srgb_mode) {
-		ret = samsung_oneplus_dsc_set_seed(ctx, SAMSUNG_ONEPLUS_SEED_SRGB);
-		if (ret)
-			dev_warn(dev, "Failed to restore sRGB mode: %d\n", ret);
-	}
-
-	if (ctx->requested_seeds & BIT(ctx->selected_seed)) {
-		ret = samsung_oneplus_dsc_set_seed(ctx, ctx->selected_seed);
-		ctx->seed_applied = !ret;
-		if (ret)
-			dev_warn(dev, "Failed to restore color profile: %d\n", ret);
-	}
-
-	if (ctx->seed_command_custom) {
-		ret = samsung_oneplus_dsc_send_seed_matrix(ctx,
-							   ctx->seed_command_matrix,
-							   MIPI_DSI_MSG_USE_LPM, 0);
-		if (ret)
-			dev_warn(dev, "Failed to restore custom seed matrix: %d\n", ret);
-	}
-
-	if (ctx->night_mode) {
-		ret = samsung_oneplus_dsc_set_night_mode(ctx);
-		if (ret)
-			dev_warn(dev, "Failed to restore night mode: %d\n", ret);
-	}
-
 	ctx->loading_effect_applied = true;
-	if (ctx->loading_effect_requested) {
-		ret = samsung_oneplus_dsc_set_loading_effect(ctx, ctx->loading_effect);
-		ctx->loading_effect_applied = !ret;
-		if (ret)
-			dev_err(dev, "Failed to restore loading effect: %d\n", ret);
-	}
+	samsung_oneplus_dsc_restore_color(ctx);
 
 	if (ctx->acl_mode) {
 		u8 payload[2] = { MIPI_DCS_WRITE_POWER_SAVE, ctx->acl_mode };
