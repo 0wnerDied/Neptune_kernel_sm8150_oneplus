@@ -152,6 +152,15 @@ properties:
       SM8150. Entry zero is the zero bandwidth vote. The SM8150 Adreno
       OPP table specifies indices into this array.
 
+  qcom,bus-table-ddr-v1:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 13
+    maxItems: 13
+    description:
+      DDR peak bandwidth votes in kB/s for revision 1 of SM8150.
+      These replace qcom,bus-table-ddr on that revision. The first
+      entry is the zero bandwidth vote.
+
 required:
   - compatible
   - reg
@@ -169,6 +178,7 @@ allOf:
     then:
       properties:
         qcom,bus-table-ddr: false
+        qcom,bus-table-ddr-v1: false
         qcom,gpu-quirk-secvid-set-once: false
         qcom,tzone-names: false
 

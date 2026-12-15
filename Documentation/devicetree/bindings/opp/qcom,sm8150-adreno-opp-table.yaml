@@ -35,27 +35,30 @@ patternProperties:
       opp-hz: true
       opp-level: true
       opp-peak-kBps: true
-      opp-supported-hw: true
+      opp-supported-hw:
+        description:
+          Bits 0 and 1 identify SM8150 revision 2 speed bins 0 and 1.
+          Bit 2 identifies the single revision 1 power table.
 
       qcom,bus-freq:
         $ref: /schemas/types.yaml#/definitions/uint32
-        maximum: 11
+        maximum: 12
         description:
-          Nominal index into the GPU node's qcom,bus-table-ddr array.
+          Nominal index into the DDR table for the active GPU revision.
           The referenced vote also appears in opp-peak-kBps.
 
       qcom,bus-min:
         $ref: /schemas/types.yaml#/definitions/uint32
-        maximum: 11
+        maximum: 12
         description:
-          Lowest index into the GPU node's qcom,bus-table-ddr array
+          Lowest index into the DDR table for the active GPU revision
           that the GPU bandwidth governor may request at this OPP.
 
       qcom,bus-max:
         $ref: /schemas/types.yaml#/definitions/uint32
-        maximum: 11
+        maximum: 12
         description:
-          Highest index into the GPU node's qcom,bus-table-ddr array
+          Highest index into the DDR table for the active GPU revision
           that the GPU bandwidth governor may request at this OPP.
 
     required:
