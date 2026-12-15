@@ -44,6 +44,13 @@ properties:
         description: CPU L3 cache path for compute DSP frequency requests
         maxItems: 1
 
+      "#cooling-cells":
+        const: 3
+        description: |
+          The first cell selects the HVX instruction limit (0) or CDSP
+          clock limit (1). The remaining cells specify the minimum and
+          maximum cooling states, ranging from 0 through 10.
+
     required:
       - qcom,glink-channels
       - interconnects
