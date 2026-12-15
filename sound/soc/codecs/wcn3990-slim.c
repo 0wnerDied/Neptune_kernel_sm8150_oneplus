@@ -210,6 +210,9 @@ static int wcn3990_prepare_path(struct wcn3990_slim *wcn, enum wcn3990_dai_id id
 		goto disable_port;
 	}
 
+	/* A2DP feedback applies to one TX stream, never the following SCO call. */
+	if (!playback)
+		wcn->feedback = false;
 	path->prepared = true;
 	return 0;
 
@@ -261,6 +264,8 @@ static void wcn3990_shutdown(struct snd_pcm_substream *substream, struct snd_soc
 		slim_stream_free(path->stream);
 		path->stream = NULL;
 	}
+	if (dai->id == WCN3990_DAI_TX)
+		wcn->feedback = false;
 	path->rate = 0;
 }
 
