@@ -256,11 +256,9 @@ static const struct proc_ops s3706_fw_ops = {
 
 #define S3706_F12_CTRL11	0x03
 #define S3706_F12_CTRL20	0x06
+#define S3706_F12_CTRL27	0x09
 #define S3706_F12_DATA4		0x02
 #define S3706_F51_PAGE		0x0400
-#define S3706_F51_TAP_X		0x0420
-#define S3706_F51_TAP_Y		0x0421
-#define S3706_F51_TAP_TIME	0x0422
 #define S3706_F51_HOLD		0x0429
 #define S3706_F51_GRIP_MODE	0x040c
 #define S3706_F51_CORNER_SIZE	0x040f
@@ -425,17 +423,10 @@ static int s3706_set_gesture_mode(struct rmi_s3706 *ts, bool enable)
 	if (ret)
 		return ret;
 
-	if (enable) {
-		ret = rmi_write(rmi_dev, S3706_F51_TAP_X, 0x1e);
-		if (ret)
-			return ret;
-		ret = rmi_write(rmi_dev, S3706_F51_TAP_Y, 0x1e);
-		if (ret)
-			return ret;
-		ret = rmi_write(rmi_dev, S3706_F51_TAP_TIME, 0x32);
-		if (ret)
-			return ret;
-	}
+	/* Enable the OxygenOS 12 wake gestures except triangle. */
+	ret = rmi_write(rmi_dev, ts->f12_control + S3706_F12_CTRL27, 0xef);
+	if (ret)
+		return ret;
 	ts->gesture_mode = enable;
 	return 0;
 }
