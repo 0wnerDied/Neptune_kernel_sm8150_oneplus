@@ -76,13 +76,22 @@ properties:
     maxItems: 8
 
   interconnects:
-    maxItems: 3
+    minItems: 3
+    items:
+      - description: Camera register access
+      - description: First high frequency memory path
+      - description: Second high frequency memory path
+      - description: First uncompressed camera path
+      - description: Second uncompressed camera path
 
   interconnect-names:
+    minItems: 3
     items:
       - const: ahb
       - const: hf_0_mnoc
       - const: hf_1_mnoc
+      - const: hf_0_camnoc
+      - const: hf_1_camnoc
 
   leds:
     $ref: /schemas/types.yaml#/definitions/phandle-array
@@ -350,10 +359,16 @@ examples:
 
             interconnects = <&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_CAMERA_CFG 0>,
                     <&mmss_noc MASTER_CAMNOC_HF0 0 &mc_virt SLAVE_EBI_CH0 0>,
-                    <&mmss_noc MASTER_CAMNOC_HF1 0 &mc_virt SLAVE_EBI_CH0 0>;
+                    <&mmss_noc MASTER_CAMNOC_HF1 0 &mc_virt SLAVE_EBI_CH0 0>,
+                    <&camnoc_virt MASTER_CAMNOC_HF0_UNCOMP 0
+                     &camnoc_virt SLAVE_CAMNOC_UNCOMP 0>,
+                    <&camnoc_virt MASTER_CAMNOC_HF1_UNCOMP 0
+                     &camnoc_virt SLAVE_CAMNOC_UNCOMP 0>;
             interconnect-names = "ahb",
                          "hf_0_mnoc",
-                         "hf_1_mnoc";
+                         "hf_1_mnoc",
+                         "hf_0_camnoc",
+                         "hf_1_camnoc";
 
             vdda-0p9-supply = <&vreg_l5a_0p88>;
             vdda-1p2-supply = <&vreg_l3c_1p2>;
