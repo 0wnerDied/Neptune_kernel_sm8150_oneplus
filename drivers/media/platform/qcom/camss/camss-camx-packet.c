@@ -288,7 +288,9 @@ static int camx_sensor_decode_settings(const u8 *cur, size_t remaining, u16 addr
 
 			/* CamX appends each switch before the exposure group hold. */
 			transition = !settings->byte_addr && !update->count &&
-				     get_unaligned_le32(cur + 8) != 0x0104;
+				     get_unaligned_le32(cur + 8) != 0x0104 &&
+				     !(count == CAMX_IMX586_WB_BYTES && len == remaining &&
+				       get_unaligned_le32(cur + 8) == CAMX_IMX586_WB_BASE);
 			if (transition) {
 				if (update->num_transitions == CAMX_SENSOR_MAX_TRANSITIONS)
 					return -EINVAL;

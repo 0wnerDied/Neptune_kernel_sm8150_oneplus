@@ -127,6 +127,18 @@ struct camx_sensor_exposure {
 	u8 wb[CAMX_IMX586_WB_BYTES];
 };
 
+static inline bool camx_imx586_parse_wb(const struct camx_sensor_write *write, u8 *wb)
+{
+	for (unsigned int i = 0; i < CAMX_IMX586_WB_BYTES; i++) {
+		if (be16_to_cpu(write[i].addr) != CAMX_IMX586_WB_BASE + i ||
+		    write[i].value_size != 1 || be16_to_cpu(write[i].value) > U8_MAX)
+			return false;
+		wb[i] = be16_to_cpu(write[i].value);
+	}
+
+	return true;
+}
+
 static inline int
 camx_sensor_parse_exposure(enum camx_sensor_exposure_layout layout,
 			    const struct camx_sensor_update *update,
@@ -147,14 +159,8 @@ camx_sensor_parse_exposure(enum camx_sensor_exposure_layout layout,
 	if (layout == CAMX_EXPOSURE_IMX586 && update->count >= prefix + 9 + CAMX_IMX586_WB_BYTES &&
 	    be16_to_cpu(last->addr) != 0x0104) {
 		last -= CAMX_IMX586_WB_BYTES;
-		for (unsigned int i = 0; i < CAMX_IMX586_WB_BYTES; i++) {
-			const struct camx_sensor_write *w = last + 1 + i;
-
-			if (be16_to_cpu(w->addr) != CAMX_IMX586_WB_BASE + i ||
-			    w->value_size != 1 || be16_to_cpu(w->value) > U8_MAX)
-				return -EINVAL;
-			exposure->wb[i] = be16_to_cpu(w->value);
-		}
+		if (!camx_imx586_parse_wb(last + 1, exposure->wb))
+			return -EINVAL;
 		exposure->has_wb = true;
 	}
 	if (be16_to_cpu(write->addr) != 0x0104 || be16_to_cpu(write->value) != 1 ||

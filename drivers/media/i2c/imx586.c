@@ -704,6 +704,14 @@ int imx586_camx_apply(struct v4l2_subdev *sd, const struct camx_sensor_update *u
 	if (count > ARRAY_SIZE(transitions))
 		return -EINVAL;
 
+	/* A gain-only request must not change the active frame interval. */
+	if (!count && update->count == CAMX_IMX586_WB_BYTES) {
+		if (!camx_imx586_parse_wb(update->writes, exposure.wb))
+			return -EINVAL;
+		return regmap_bulk_write(sensor->regmap, CAMX_IMX586_WB_BASE, exposure.wb,
+					 sizeof(exposure.wb));
+	}
+
 	ret = camx_sensor_parse_exposure(CAMX_EXPOSURE_IMX586, update, &exposure);
 	if (ret)
 		return ret;
