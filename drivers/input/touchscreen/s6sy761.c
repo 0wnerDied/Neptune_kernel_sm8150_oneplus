@@ -290,8 +290,6 @@ struct s6sy761_data {
 	bool panel_blanked;
 	bool hold_enabled;
 	bool hold_armed;
-	bool hold_reg_valid;
-	u8 hold_reg_cached;
 	enum s6sy761_proximity_mode proximity_mode;
 	u8 proximity_calibration;
 	bool skip_reset;
@@ -1073,12 +1071,6 @@ static int s6sy761_init_application(struct s6sy761_data *sdata)
 	if (ret)
 		return ret;
 
-	ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_TOUCH_HOLD_SWITCH);
-	if (ret >= 0) {
-		sdata->hold_reg_cached = ret;
-		sdata->hold_reg_valid = true;
-	}
-
 	s6sy761_program_refresh_rate(sdata, oneplus_panel_get_refresh_rate());
 
 	return 0;
@@ -1088,7 +1080,6 @@ static int s6sy761_reinit(struct s6sy761_data *sdata)
 {
 	int ret;
 
-	sdata->hold_reg_valid = false;
 	ret = s6sy761_wait_boot_complete(sdata);
 	return ret ?: s6sy761_init_application(sdata);
 }
@@ -1153,22 +1144,31 @@ static int s6sy761_program_hold(struct s6sy761_data *sdata, bool enable)
 	int ret;
 	u8 val;
 
-	if (!sdata->hold_reg_valid) {
+	for (int i = 0; i < 10; i++) {
+		/* The touch area setting shares this register with hold. */
 		ret = i2c_smbus_read_byte_data(sdata->client,
 					       S6SY761_TOUCH_HOLD_SWITCH);
 		if (ret < 0)
 			return ret;
-		sdata->hold_reg_cached = ret;
-		sdata->hold_reg_valid = true;
+		val = (ret & ~S6SY761_TOUCH_HOLD_ENABLE) |
+		      FIELD_PREP(S6SY761_TOUCH_HOLD_ENABLE, enable);
+		ret = s6sy761_write_u8(sdata, S6SY761_TOUCH_HOLD_SWITCH, val);
+		if (ret)
+			return ret;
+		if (!enable)
+			break;
+
+		fsleep(10000);
+		ret = i2c_smbus_read_byte_data(sdata->client,
+					       S6SY761_TOUCH_HOLD_SWITCH);
+		if (ret < 0)
+			return ret;
+		if (ret & S6SY761_TOUCH_HOLD_ENABLE)
+			break;
 	}
+	if (enable && !(ret & S6SY761_TOUCH_HOLD_ENABLE))
+		return -ETIMEDOUT;
 
-	val = (sdata->hold_reg_cached & ~S6SY761_TOUCH_HOLD_ENABLE) |
-	      FIELD_PREP(S6SY761_TOUCH_HOLD_ENABLE, enable);
-	ret = s6sy761_write_u8(sdata, S6SY761_TOUCH_HOLD_SWITCH, val);
-	if (ret)
-		return ret;
-
-	sdata->hold_reg_cached = val;
 	WRITE_ONCE(sdata->hold_armed, enable);
 	if (!enable && sdata->fingerprint)
 		gf9508_report_touch(sdata->fingerprint, false);
@@ -1243,7 +1243,6 @@ static void s6sy761_clear_runtime_state(struct s6sy761_data *sdata)
 	WRITE_ONCE(sdata->hold_armed, false);
 	WRITE_ONCE(sdata->lpwg_active, false);
 	sdata->sleep_active = false;
-	sdata->hold_reg_valid = false;
 	sdata->has_last_tap = false;
 	if (sdata->fingerprint)
 		gf9508_report_touch(sdata->fingerprint, false);
@@ -1414,7 +1413,6 @@ static int s6sy761_resume_error_locked(struct s6sy761_data *sdata, int ret)
 	WRITE_ONCE(sdata->hold_armed, false);
 	WRITE_ONCE(sdata->lpwg_active, false);
 	sdata->sleep_active = false;
-	sdata->hold_reg_valid = false;
 	if (sdata->fingerprint)
 		gf9508_report_touch(sdata->fingerprint, false);
 	s6sy761_adapter_rpm_put(sdata);
@@ -2711,7 +2709,6 @@ static int s6sy761_suspend(struct device *dev)
 	WRITE_ONCE(sdata->hold_armed, false);
 	WRITE_ONCE(sdata->lpwg_active, false);
 	sdata->sleep_active = false;
-	sdata->hold_reg_valid = false;
 	if (sdata->fingerprint)
 		gf9508_report_touch(sdata->fingerprint, false);
 	s6sy761_adapter_rpm_put(sdata);
