@@ -12,7 +12,9 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <soc/qcom/osm-l3.h>
 
 #include <dt-bindings/interconnect/qcom,osm-l3.h>
 
@@ -303,6 +305,31 @@ static struct platform_driver osm_l3_driver = {
 	},
 };
 module_platform_driver(osm_l3_driver);
+
+/* The OSM LUT includes states omitted from CPU latency maps. */
+int qcom_osm_l3_get_freqs(struct device *dev, unsigned long **freqs)
+{
+	struct device_node *np __free(device_node) = NULL;
+	struct platform_device *pdev __free(platform_device_put) = NULL;
+	struct qcom_osm_l3_icc_provider *qp;
+
+	np = of_parse_phandle(dev->of_node, "interconnects", 0);
+	if (!of_device_is_compatible(np, "qcom,sm8150-osm-l3"))
+		return -EINVAL;
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return -EPROBE_DEFER;
+
+	guard(device)(&pdev->dev);
+	if (!device_is_bound(&pdev->dev))
+		return -EPROBE_DEFER;
+	if (pdev->dev.driver != &osm_l3_driver.driver)
+		return -ENODEV;
+
+	qp = platform_get_drvdata(pdev);
+	*freqs = devm_kmemdup(dev, qp->lut_tables, qp->max_state * sizeof(**freqs), GFP_KERNEL);
+	return *freqs ? qp->max_state : -ENOMEM;
+}
 
 MODULE_DESCRIPTION("Qualcomm OSM L3 interconnect driver");
 MODULE_LICENSE("GPL v2");
