@@ -1548,17 +1548,19 @@ static bool smb5_usb_host_enumerating(struct smb_chip *chip)
 	       state >= USB_STATE_DEFAULT;
 }
 
-static int smb5_get_usb_type(struct smb_chip *chip, int *val)
+static int smb5_classify_usb(struct smb_chip *chip, int *val, const char **name)
 {
 	unsigned int stat;
 	int present, ret;
 
+	*name = "Unknown";
 	*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	ret = smb5_get_usb_present(chip, &present);
 	if (ret || !present)
 		return ret;
 
 	if (READ_ONCE(chip->pd_icl.state) == SMB5_PD_ICL_ACTIVE) {
+		*name = "USB_PD";
 		*val = READ_ONCE(chip->pd_icl.pps_active) ? POWER_SUPPLY_USB_TYPE_PD_PPS :
 			POWER_SUPPLY_USB_TYPE_PD;
 		return 0;
@@ -1570,9 +1572,11 @@ static int smb5_get_usb_type(struct smb_chip *chip, int *val)
 
 	switch (stat) {
 	case SDP_CHARGER_BIT:
+		*name = "USB";
 		*val = POWER_SUPPLY_USB_TYPE_SDP;
 		break;
 	case CDP_CHARGER_BIT:
+		*name = "USB_CDP";
 		*val = POWER_SUPPLY_USB_TYPE_CDP;
 		break;
 	case DCP_CHARGER_BIT:
@@ -1583,10 +1587,23 @@ static int smb5_get_usb_type(struct smb_chip *chip, int *val)
 		/* A host has already started enumeration on this physical port. */
 		if (smb5_usb_host_enumerating(chip))
 			break;
+		if (stat & QC_3P0_BIT)
+			*name = "USB_HVDCP_3";
+		else if (stat & QC_2P0_BIT)
+			*name = "USB_HVDCP";
+		else
+			*name = "USB_DCP";
 		*val = POWER_SUPPLY_USB_TYPE_DCP;
 		break;
 	}
 	return 0;
+}
+
+static int smb5_get_usb_type(struct smb_chip *chip, int *val)
+{
+	const char *name;
+
+	return smb5_classify_usb(chip, val, &name);
 }
 
 static int smb5_get_legacy_usb_online(struct smb_chip *chip, bool pc_port,
@@ -4519,7 +4536,33 @@ static ssize_t usb_Temp_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(usb_Temp);
 
+/* OxygenOS distinguishes the detected source from the fixed USB_PD supply. */
+static ssize_t real_type_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
+	const char *name;
+	int ret, type;
+
+	guard(mutex)(&chip->dash_icl.lock);
+	if (oneplus_dash_is_active()) {
+		int present;
+
+		ret = smb5_get_usb_present(chip, &present);
+		if (ret)
+			return ret;
+		return sysfs_emit(buf, "%s\n", present ? "DASH" : "Unknown");
+	}
+
+	ret = smb5_classify_usb(chip, &type, &name);
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "%s\n", name);
+}
+static DEVICE_ATTR_RO(real_type);
+
 static struct attribute *smb5_guacamole_usb_attrs[] = {
+	&dev_attr_real_type.attr,
 	&dev_attr_otg_switch.attr,
 	&dev_attr_usb_Temp.attr,
 	NULL,
