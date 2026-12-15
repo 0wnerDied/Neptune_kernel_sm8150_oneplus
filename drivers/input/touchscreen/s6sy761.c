@@ -296,6 +296,7 @@ struct s6sy761_data {
 	bool gesture_master;
 	u32 gesture_mask;
 	bool gesture_switch;
+	bool gesture_switch_pending;
 	unsigned int edge_limit;
 	unsigned int reject_point;
 	unsigned int game_mode;
@@ -497,7 +498,8 @@ static void s6sy761_handle_gesture(struct s6sy761_data *sdata, const u8 *event)
 	enum s6sy761_gesture_bit bit;
 	unsigned int keycode = 0;
 
-	if (!READ_ONCE(sdata->gesture_master) || !mask)
+	if (!READ_ONCE(sdata->gesture_master) || !mask ||
+	    READ_ONCE(sdata->gesture_switch))
 		return;
 
 	memset(coord, 0, S6SY761_GESTURE_COORD_LEN);
@@ -1217,6 +1219,22 @@ static int s6sy761_gesture_mode(struct s6sy761_data *sdata, bool enable)
 	return -ETIMEDOUT;
 }
 
+static int s6sy761_sync_gesture_switch(struct s6sy761_data *sdata)
+{
+	int ret;
+
+	lockdep_assert_held(&sdata->input->mutex);
+	if (!sdata->gesture_switch_pending)
+		return 0;
+
+	sdata->has_last_tap = false;
+	ret = s6sy761_write_u8(sdata, S6SY761_CMD_DISABLE_GESTURE,
+			       sdata->gesture_switch);
+	if (!ret)
+		sdata->gesture_switch_pending = false;
+	return ret;
+}
+
 static int s6sy761_start_lpwg(struct s6sy761_data *sdata)
 {
 	int ret;
@@ -1230,12 +1248,11 @@ static int s6sy761_start_lpwg(struct s6sy761_data *sdata)
 		if (ret)
 			return ret;
 		WRITE_ONCE(sdata->lpwg_active, true);
+		if (sdata->gesture_switch)
+			sdata->gesture_switch_pending = true;
 	}
 
-	if (sdata->gesture_switch)
-		return s6sy761_write_u8(sdata, S6SY761_CMD_DISABLE_GESTURE, 1);
-
-	return 0;
+	return s6sy761_sync_gesture_switch(sdata);
 }
 
 static void s6sy761_clear_runtime_state(struct s6sy761_data *sdata)
@@ -1508,7 +1525,8 @@ static int s6sy761_panel_idle_locked(struct s6sy761_data *sdata)
 
 	lockdep_assert_held(&sdata->input->mutex);
 	if (READ_ONCE(sdata->panel_blanked)) {
-		if (s6sy761_need_lpwg(sdata) && !READ_ONCE(sdata->lpwg_active))
+		if (s6sy761_need_lpwg(sdata) &&
+		    (!READ_ONCE(sdata->lpwg_active) || sdata->gesture_switch_pending))
 			return s6sy761_sync_idle_locked(sdata);
 		return 0;
 	}
@@ -1944,17 +1962,19 @@ static ssize_t s6sy761_gesture_switch_write(struct file *file,
 	suppress = val >= 2;
 
 	guard(mutex)(&sdata->input->mutex);
-	if (sdata->gesture_switch == suppress)
-		return len;
-	sdata->gesture_switch = suppress;
-	if (!sdata->suspended && sdata->powered && READ_ONCE(sdata->lpwg_active)) {
-		ret = s6sy761_write_u8(sdata, S6SY761_CMD_DISABLE_GESTURE,
-				       suppress ? 1 : 0);
-		if (ret)
-			return ret;
+	if (sdata->gesture_switch != suppress) {
+		WRITE_ONCE(sdata->gesture_switch, suppress);
+		sdata->gesture_switch_pending = true;
 	}
 
-	return len;
+	if (!sdata->gesture_switch_pending || sdata->suspended ||
+	    !sdata->powered || !READ_ONCE(sdata->lpwg_active))
+		return len;
+
+	disable_irq(sdata->client->irq);
+	ret = s6sy761_sync_gesture_switch(sdata);
+	enable_irq(sdata->client->irq);
+	return ret ?: len;
 }
 
 static const struct proc_ops s6sy761_gesture_switch_ops = {
