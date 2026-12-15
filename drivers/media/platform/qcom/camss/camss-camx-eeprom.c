@@ -13,6 +13,7 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/unaligned.h>
 #include <media/i2c/imx471.h>
 #include <media/i2c/imx586.h>
 #include <uapi/linux/qcom-cam-sensor.h>
@@ -282,10 +283,26 @@ static int camx_eeprom_read_cmd(struct cam_crm_memory *mem,
 }
 
 static bool camx_eeprom_power_matches(const struct camx_eeprom_layout *layout,
-				      const u8 *power)
+				      u8 *power)
 {
 	const size_t up = sizeof(camx_main_power) / 2;
 	const u8 *main = (const u8 *)camx_main_power;
+	size_t pos = 0;
+
+	/* Ignore the same command header padding as the sensor parser. */
+	while (pos + 4 <= layout->power_length) {
+		u8 *cmd = power + pos;
+
+		pos += 4;
+		if (cmd[3] == CAMX_EEPROM_WAIT)
+			continue;
+		if (cmd[3] != CAMX_EEPROM_POWER_UP && cmd[3] != CAMX_EEPROM_POWER_DOWN)
+			return false;
+		cmd[2] = 0;
+		pos += get_unaligned_le16(cmd) * 12;
+	}
+	if (pos != layout->power_length)
+		return false;
 
 	if (layout != &camx_guacamoleb_main)
 		return !memcmp(power, layout->power, layout->power_length);
