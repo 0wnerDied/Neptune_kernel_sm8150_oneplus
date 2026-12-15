@@ -509,8 +509,11 @@ static int camx_ife_append_iq(struct cam_crm_memory *mem, const struct camx_cmd_
 				u32 value = data[idx++];
 
 				ret = camx_ife_check_reg(camif, !raw, address, value);
-				if (ret)
+				if (ret) {
+					pr_warn_ratelimited("camss: unsupported IFE register %#x\n",
+							    address);
 					return ret;
+				}
 				if (iq) {
 					ret = camx_ife_iq_add_register(iq, ife,
 								       address, value);
@@ -523,8 +526,11 @@ static int camx_ife_append_iq(struct cam_crm_memory *mem, const struct camx_cmd_
 
 		inline_dmi = opcode == CAMX_CDM_INLINE_DMI_32 || opcode == CAMX_CDM_INLINE_DMI_64;
 		if (!inline_dmi && opcode != CAMX_CDM_DMI && opcode != CAMX_CDM_DMI_32 &&
-		    opcode != CAMX_CDM_DMI_64)
+		    opcode != CAMX_CDM_DMI_64) {
+			pr_warn_ratelimited("camss: unsupported IFE command %#x at word %u\n",
+					    opcode, idx - 1);
 			return -EOPNOTSUPP;
+		}
 		if (words - idx < 2 ||
 		    check_add_overflow(desc->offset, (u32)(idx * sizeof(u32)), &offset))
 			return -EINVAL;
@@ -532,8 +538,11 @@ static int camx_ife_append_iq(struct cam_crm_memory *mem, const struct camx_cmd_
 		idx += 2;
 		count++;
 		if ((select & GENMASK(23, 0)) != CAMX_DMI_CONFIG ||
-		    !camx_ife_bypasses_dmi(select >> 24, count))
+		    !camx_ife_bypasses_dmi(select >> 24, count)) {
+			pr_warn_ratelimited("camss: unsupported IFE DMI bank %u length %u\n",
+					    select >> 24, count);
 			return -EOPNOTSUPP;
+		}
 		for (i = 0; i < num_patches; i++) {
 			if (patches[i].dst_handle != desc->handle || patches[i].dst_offset != offset)
 				continue;
