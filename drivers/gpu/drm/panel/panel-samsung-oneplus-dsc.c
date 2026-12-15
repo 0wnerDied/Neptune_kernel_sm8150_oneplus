@@ -3082,21 +3082,14 @@ static const u8 samsung_oneplus_dsc_decoder_config[] = {
 	0x74, 0x00,
 };
 
-static int samsung_oneplus_dsc_send_pps_hs(struct samsung_oneplus_dsc *ctx)
+static int samsung_oneplus_dsc_send_pps(struct samsung_oneplus_dsc *ctx)
 {
 	struct drm_dsc_picture_parameter_set pps;
-	unsigned long saved_flags = ctx->dsi->mode_flags;
-	int ret;
 
 	samsung_oneplus_mark_dsi_activity(ctx);
 	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-	ret = mipi_dsi_picture_parameter_set(ctx->dsi, &pps);
-	ctx->dsi->mode_flags = saved_flags;
-	if (!ret)
-		usleep_range(10000, 11000);
-
-	return ret;
+	return samsung_oneplus_dsc_write(ctx->dsi, MIPI_DSI_PICTURE_PARAMETER_SET,
+					 MIPI_DSI_MSG_USE_LPM, (const u8 *)&pps, sizeof(pps));
 }
 
 static int samsung_oneplus_gamma_apply(struct samsung_oneplus_dsc *ctx, u8 control_display);
@@ -3148,6 +3141,11 @@ static int samsung_oneplus_seamless_switch(void *data,
 		return -EPIPE;
 	if (ctx->control_display == new_ctrl)
 		return 0;
+
+	/* OxygenOS 12 loads the PPS before the high-speed timing commands. */
+	ret = samsung_oneplus_dsc_send_pps(ctx);
+	if (ret < 0)
+		return ret;
 
 	{
 		const u8 control_display[2] = {
@@ -4060,7 +4058,7 @@ static int samsung_oneplus_dsc_prepare_locked(struct samsung_oneplus_dsc *ctx)
 		}
 	}
 
-	ret = samsung_oneplus_dsc_send_pps_hs(ctx);
+	ret = samsung_oneplus_dsc_send_pps(ctx);
 	if (ret < 0) {
 		dev_err(dev, "Failed to transmit DSC PPS: %d\n", ret);
 		goto disable_supplies;
