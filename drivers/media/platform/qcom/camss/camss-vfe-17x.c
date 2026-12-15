@@ -139,6 +139,7 @@
 #define VFE_BUS_COMP_ERROR_STATUS		(0x206c)
 #define VFE_BUS_COMP_OVERWRITE_STATUS		(0x2070)
 
+#define VFE_BUS_DEBUG_STATUS_0			(0x2270)
 #define VFE_BUS_WM_DEBUG_STATUS_CFG		(0x226c)
 #define		DEBUG_STATUS_CFG_STATUS0(n)	BIT(n)
 #define		DEBUG_STATUS_CFG_STATUS1(n)	BIT(8 + (n))
@@ -834,6 +835,13 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 		if (bus_irq)
 			writel_relaxed(1, vfe->base + VFE_BUS_IRQ_CLEAR_GLOBAL);
 
+		if (vfe->res->camif_wm && (vfe_bus_status[0] & STATUS0_VIOLATION)) {
+			u32 debug = readl(vfe->base + VFE_BUS_DEBUG_STATUS_0);
+
+			dev_warn_ratelimited(vfe->camss->dev,
+					     "VFE%u bus violation bus0=%#x debug_status_0=%#x\n",
+					     vfe->id, vfe_bus_status[0], debug);
+		}
 		if (vfe->res->camif_wm)
 			vfe_175_track_frame(vfe, status0, status1, vfe_bus_status);
 

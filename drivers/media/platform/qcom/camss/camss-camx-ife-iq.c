@@ -5,6 +5,7 @@
 #include <linux/overflow.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/unaligned.h>
 
 #include "../cam-req-mgr-mem.h"
 #include "camss-camx-priv.h"
@@ -712,6 +713,21 @@ int camss_camx_parse_ife_iq(struct cam_crm_memory *mem, const struct camx_cmd_bu
 	return 0;
 }
 
+static void camx_ife_log_bf_regions(struct vfe_device *vfe, const struct camx_ife_iq_op *op,
+				    const u32 *data)
+{
+	u64 region[3] = {};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(region) && i < op->count / 2; i++)
+		region[i] = get_unaligned_le64(data + 2 * i);
+
+	dev_info_ratelimited(vfe->camss->dev,
+			     "VFE%u BF DMI bank=%u bytes=%zu regions=%016llx/%016llx/%016llx\n",
+			     vfe->id, op->dmi_select, op->count * sizeof(*data),
+			     region[0], region[1], region[2]);
+}
+
 void camss_camx_apply_ife_iq(struct vfe_line *line, const struct camx_ife_iq *iq)
 {
 	struct vfe_device *vfe = to_vfe(line);
@@ -736,5 +752,7 @@ void camss_camx_apply_ife_iq(struct vfe_line *line, const struct camx_ife_iq *iq
 				writel_relaxed(data[j + 1], vfe->base + CAMX_DMI_DATA_HI);
 		}
 		writel_relaxed(0, vfe->base + CAMX_DMI_CONFIG);
+		if (op->dmi_select == 0x40 || op->dmi_select == 0x41)
+			camx_ife_log_bf_regions(vfe, op, data);
 	}
 }
