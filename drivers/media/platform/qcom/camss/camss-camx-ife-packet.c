@@ -446,8 +446,8 @@ static int camx_ife_parse_hfr(const void *data, size_t size, const struct camss_
 	return 0;
 }
 
-static int camx_ife_parse_clock(const void *data, size_t size, unsigned long rdi, u32 usage,
-			       struct camx_ife_votes *votes)
+static int camx_ife_parse_clock(const void *data, size_t size, unsigned long paths, u32 usage,
+				struct camx_ife_votes *votes)
 {
 	const size_t prefix = offsetof(struct camx_ife_blob_clock, rdi_hz);
 	struct camx_ife_blob_clock clock = {};
@@ -458,21 +458,23 @@ static int camx_ife_parse_clock(const void *data, size_t size, unsigned long rdi
 	memcpy(&clock, data, size);
 	if (!camx_ife_array_fits(size - prefix, sizeof(clock.rdi_hz[0]), clock.rdi_count))
 		return -EINVAL;
-	if (clock.usage != usage || (usage == CAM_ISP_RES_USAGE_SINGLE && clock.right_hz))
+	if (clock.usage != usage)
 		return -EOPNOTSUPP;
-	votes->vfe_hz = clock.left_hz;
-	votes->peer_vfe_hz = clock.right_hz;
-	for (i = 0; i < clock.rdi_count; i++) {
-		if (!(rdi & BIT(i)) && clock.rdi_hz[i])
-			return -EOPNOTSUPP;
-		votes->vfe_hz = max(votes->vfe_hz, clock.rdi_hz[i]);
-	}
+	if (paths & BIT(VFE_LINE_PIX))
+		votes->vfe_hz = clock.left_hz;
+	if (usage == CAM_ISP_RES_USAGE_DUAL)
+		votes->peer_vfe_hz = clock.right_hz;
+
+	/* CamX does not know which IFE hosts each RDI clock vote. */
+	if (paths & GENMASK(VFE_LINE_PIX - 1, 0))
+		for (i = 0; i < clock.rdi_count; i++)
+			votes->vfe_hz = max(votes->vfe_hz, clock.rdi_hz[i]);
 
 	return 0;
 }
 
-static int camx_ife_parse_bandwidth(const void *data, size_t size, unsigned long rdi, u32 usage,
-				   struct camx_ife_votes *votes)
+static int camx_ife_parse_bandwidth(const void *data, size_t size, unsigned long paths, u32 usage,
+				    struct camx_ife_votes *votes)
 {
 	const size_t prefix = offsetof(struct camx_ife_bandwidth, rdi);
 	struct camx_ife_bandwidth bw = {};
@@ -483,16 +485,17 @@ static int camx_ife_parse_bandwidth(const void *data, size_t size, unsigned long
 	memcpy(&bw, data, size);
 	if (!camx_ife_array_fits(size - prefix, sizeof(bw.rdi[0]), bw.rdi_count))
 		return -EINVAL;
-	if (bw.usage != usage || (usage == CAM_ISP_RES_USAGE_SINGLE &&
-				  (bw.right.camnoc_bps || bw.right.memory_bps)))
+	if (bw.usage != usage)
 		return -EOPNOTSUPP;
-	votes->camnoc_bps = bw.left.camnoc_bps;
-	votes->memory_bps = bw.left.memory_bps;
-	votes->peer_camnoc_bps = bw.right.camnoc_bps;
-	votes->peer_memory_bps = bw.right.memory_bps;
-	for (i = 0; i < bw.rdi_count; i++) {
-		if (!(rdi & BIT(i)) && (bw.rdi[i].camnoc_bps || bw.rdi[i].memory_bps))
-			return -EOPNOTSUPP;
+	if (paths & BIT(VFE_LINE_PIX)) {
+		votes->camnoc_bps = bw.left.camnoc_bps;
+		votes->memory_bps = bw.left.memory_bps;
+	}
+	if (usage == CAM_ISP_RES_USAGE_DUAL) {
+		votes->peer_camnoc_bps = bw.right.camnoc_bps;
+		votes->peer_memory_bps = bw.right.memory_bps;
+	}
+	for_each_set_bit(i, &paths, min_t(u32, bw.rdi_count, VFE_LINE_PIX)) {
 		if (check_add_overflow(votes->camnoc_bps, bw.rdi[i].camnoc_bps, &votes->camnoc_bps) ||
 		    check_add_overflow(votes->memory_bps, bw.rdi[i].memory_bps, &votes->memory_bps))
 			return -ERANGE;
@@ -504,16 +507,15 @@ static int camx_ife_handle_blob(u32 type, const u8 *data, size_t size,
 				const struct camss_camx_ife *ife, struct camx_ife_config *config)
 {
 	struct camx_ife_votes *votes = &config->votes;
-	unsigned long rdi = ife->paths & GENMASK(VFE_LINE_PIX - 1, 0);
 	u32 usage = ife->peer ? CAM_ISP_RES_USAGE_DUAL : CAM_ISP_RES_USAGE_SINGLE;
 
 	switch (type) {
 	case CAMX_IFE_BLOB_HFR:
 		return camx_ife_parse_hfr(data, size, ife, &config->hfr);
 	case CAMX_IFE_BLOB_CLOCK:
-		return camx_ife_parse_clock(data, size, rdi, usage, votes);
+		return camx_ife_parse_clock(data, size, ife->paths, usage, votes);
 	case CAMX_IFE_BLOB_BANDWIDTH:
-		return camx_ife_parse_bandwidth(data, size, rdi, usage, votes);
+		return camx_ife_parse_bandwidth(data, size, ife->paths, usage, votes);
 	case CAMX_IFE_BLOB_UBWC:
 		return camx_ife_parse_ubwc(data, size, ife, &config->ubwc);
 	case CAMX_IFE_BLOB_CSID_CLOCK:
