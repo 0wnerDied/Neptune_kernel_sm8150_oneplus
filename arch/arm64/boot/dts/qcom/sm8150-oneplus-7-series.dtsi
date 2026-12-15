@@ -82,6 +82,37 @@
 		status = "disabled";
 	};
 
+	cpus {
+		cpu-map {
+			cluster0 {
+				/delete-node/ core4;
+				/delete-node/ core5;
+				/delete-node/ core6;
+				/delete-node/ core7;
+			};
+
+			cluster1 {
+				core0 {
+					cpu = <&cpu4>;
+				};
+
+				core1 {
+					cpu = <&cpu5>;
+				};
+
+				core2 {
+					cpu = <&cpu6>;
+				};
+			};
+
+			cluster2 {
+				core0 {
+					cpu = <&cpu7>;
+				};
+			};
+		};
+	};
+
 	smp2p-sleepstate {
 		compatible = "qcom,sm8150-smp2p-sleepstate";
 		interrupts-extended = <&slpi_sleepstate_in 0 IRQ_TYPE_EDGE_RISING>;
