@@ -14,6 +14,7 @@
 
 #define CAMX_ICP_PACKET_LIMIT		SZ_64K
 #define CAMX_ICP_MAX_MAPPINGS		32
+#define CAMX_ICP_LEGACY_SLOTS		10
 #define CAMX_ICP_MAX_BUFFER_SIZE	SZ_32M
 
 #define CAMX_ICP_FW_COMMAND		8
@@ -175,6 +176,7 @@ static int camx_icp_stream_settings(struct camx_icp_device *dev,
 	const struct camx_cmd_buf *desc = packet->generic;
 	const struct camx_icp_map_set *map;
 	const u8 *blob;
+	size_t needed;
 	u8 *data __free(kfree) = NULL;
 	u32 header, type, size;
 	int ret;
@@ -205,8 +207,12 @@ static int camx_icp_stream_settings(struct camx_icp_device *dev,
 	}
 
 	map = (const struct camx_icp_map_set *)blob;
+	needed = struct_size(map, entries, map->count);
+	/* Version zero also uses a fixed array with a shorter active prefix. */
 	if (!map->count || map->count > CAMX_ICP_MAX_MAPPINGS ||
-	    struct_size(map, entries, map->count) != size) {
+	    needed > size ||
+	    (needed != size &&
+	     (map->version || size != struct_size(map, entries, CAMX_ICP_LEGACY_SLOTS)))) {
 		pr_warn_ratelimited("camss: invalid ICP map version %u count %u in %u bytes\n",
 				    map->version, map->count, size);
 		return -EINVAL;
