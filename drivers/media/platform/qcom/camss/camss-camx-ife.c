@@ -181,15 +181,6 @@ static void camx_ife_finish_frame(struct work_struct *work)
 	int error = READ_ONCE(frame->error);
 	bool pix = ife->paths & BIT(VFE_LINE_PIX);
 
-	/*
-	 * All writers have retired. Let the next pixel request program its
-	 * addresses while the CPU takes ownership of the previous buffers.
-	 * Keep completion fences ordered behind the cache maintenance.
-	 */
-	if (!error && pix) {
-		atomic_dec(&ife->queued_frames);
-		queue_work(system_highpri_wq, &ife->rearm);
-	}
 	camx_ife_signal_frame(frame, error);
 	camx_ife_frame_put(frame);
 	if (error || !pix) {
@@ -202,11 +193,19 @@ static void camx_ife_finish_frame(struct work_struct *work)
 static void camx_ife_done(struct camss_buffer *buf, enum vb2_buffer_state result)
 {
 	struct camx_ife_frame *frame = container_of(buf, struct camx_ife_capture, buffer)->frame;
+	struct camss_camx_ife *ife = frame->ife;
 
 	if (result != VB2_BUF_STATE_DONE)
 		cmpxchg(&frame->error, 0, -ECANCELED);
-	if (atomic_dec_and_test(&frame->remaining))
-		queue_work(frame->ife->complete_wq, &frame->finish);
+	if (!atomic_dec_and_test(&frame->remaining))
+		return;
+
+	/* Refill after the final writer, without waiting for the fence worker. */
+	if (!READ_ONCE(frame->error) && (ife->paths & BIT(VFE_LINE_PIX))) {
+		atomic_dec(&ife->queued_frames);
+		queue_work(system_highpri_wq, &ife->rearm);
+	}
+	queue_work(ife->complete_wq, &frame->finish);
 }
 
 static void camx_ife_queue_sof(struct camss_camx_ife *ife, const struct camx_ife_sof *sof)
