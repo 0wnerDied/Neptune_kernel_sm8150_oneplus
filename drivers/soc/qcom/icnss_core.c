@@ -53,6 +53,7 @@
 #define ICNSS_DEFAULT_FEATURE_MASK	0x01
 #define ICNSS_QUIRKS_DEFAULT		BIT(FW_REJUVENATE_ENABLE)
 #define ICNSS_MAX_PROBE_CNT		2
+#define ICNSS_MPSS_CRASH_REASON		421
 #define ICNSS_MODEM_SSR_NAME		"mpss"
 #define PROBE_TIMEOUT_MS		15000
 
@@ -450,11 +451,32 @@ static irqreturn_t fw_error_fatal_handler(int irq, void *ctx)
 	return IRQ_HANDLED;
 }
 
+/* SM8150 shares its modem subsystem with the WLAN protection domain. */
+static void icnss_trace_mpss_reason(const char *phase)
+{
+	const char *reason;
+	size_t len;
+
+	if (!oneplus_sm8150_machine())
+		return;
+
+	reason = qcom_smem_get(QCOM_SMEM_HOST_ANY, ICNSS_MPSS_CRASH_REASON, &len);
+	if (IS_ERR(reason) || !len || !reason[0]) {
+		ramoops_boot_progress("ICNSS %s: no modem reason\n", phase);
+		return;
+	}
+
+	/* Leave the record intact for the modem watchdog handler. */
+	ramoops_boot_progress("ICNSS %s: modem reason %.*s\n", phase,
+			      (int)min_t(size_t, len, 100), reason);
+}
+
 static irqreturn_t fw_crash_indication_handler(int irq, void *ctx)
 {
 	struct icnss_priv *priv = ctx;
 	struct icnss_uevent_fw_down_data fw_down = { .crashed = true };
 
+	ramoops_boot_progress("ICNSS early crash IRQ\n");
 	pr_err("received early crash indication from FW\n");
 
 	if (!priv)
@@ -539,6 +561,7 @@ static int icnss_driver_event_server_arrive(struct icnss_priv *priv,
 	if (test_bit(ICNSS_WLFW_CONNECTED, &priv->state))
 		pr_warn("QMI server already connected\n");
 
+	icnss_trace_mpss_reason("server up");
 	ramoops_boot_progress("WLFW server arrived\n");
 	ret = icnss_connect_to_fw_server(priv, data);
 	if (ret)
@@ -849,6 +872,7 @@ static int icnss_driver_event_early_crash_ind(struct icnss_priv *priv)
 	if (!test_bit(ICNSS_WLFW_EXISTS, &priv->state))
 		return 0;
 
+	icnss_trace_mpss_reason("early crash");
 	priv->early_crash_ind = true;
 	icnss_fw_crashed(priv, NULL);
 	return 0;
