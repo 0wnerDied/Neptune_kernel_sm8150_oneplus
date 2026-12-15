@@ -853,20 +853,48 @@ struct dpu_sde_pcc {
 
 static_assert(sizeof(struct dpu_sde_pcc) == 144);
 
-static int dpu_crtc_check_sde_pcc(const struct dpu_crtc_state *cstate)
+static_assert(sizeof(struct dpu_hw_gc_lut) == 6152);
+
+static const struct {
+	const char *name;
+	size_t size;
+} dpu_sde_colors[DPU_SDE_COLOR_COUNT] = {
+	[DPU_SDE_PCC] = { "SDE_DSPP_PCC_V4", sizeof(struct dpu_sde_pcc) },
+	[DPU_SDE_GC] = { "SDE_DSPP_GC_V1", sizeof(struct dpu_hw_gc_lut) },
+	[DPU_SDE_IGC] = { "SDE_DSPP_IGC_V3", sizeof(struct dpu_sde_igc) },
+	[DPU_SDE_GAMUT] = { "SDE_DSPP_GAMUT_V4", sizeof(struct dpu_sde_gamut) },
+};
+
+static void *dpu_crtc_sde_data(const struct dpu_crtc_state *cstate,
+			       enum dpu_sde_color index)
 {
-	const struct dpu_sde_pcc *pcc;
+	const struct drm_property_blob *blob = cstate->legacy_color[index];
 
-	if (!cstate->legacy_pcc)
-		return 0;
-	if (cstate->base.ctm)
+	return blob ? blob->data : NULL;
+}
+
+static bool dpu_crtc_has_sde_color(const struct dpu_crtc_state *cstate)
+{
+	for (unsigned int i = 0; i < DPU_SDE_COLOR_COUNT; i++)
+		if (cstate->legacy_color[i])
+			return true;
+
+	return false;
+}
+
+static int dpu_crtc_check_sde_color(const struct dpu_crtc_state *cstate)
+{
+	const struct dpu_sde_pcc *pcc = dpu_crtc_sde_data(cstate, DPU_SDE_PCC);
+	const struct dpu_hw_gc_lut *gc = dpu_crtc_sde_data(cstate, DPU_SDE_GC);
+	const struct dpu_sde_igc *igc = dpu_crtc_sde_data(cstate, DPU_SDE_IGC);
+
+	if ((pcc && cstate->base.ctm) || (gc && cstate->base.gamma_lut))
 		return -EINVAL;
-
-	pcc = cstate->legacy_pcc->data;
-	if (pcc->flags)
+	if ((pcc && pcc->flags) || (gc && gc->flags & ~(u64)PGC_8B_ROUND) ||
+	    (igc && igc->flags & ~DPU_SDE_IGC_DITHER_ENABLE))
 		return -EOPNOTSUPP;
 
-	return 0;
+	return dpu_sde_gamut_validate(dpu_crtc_sde_data(cstate, DPU_SDE_GAMUT));
 }
 
 static u32 dpu_crtc_scale_sde_pcc(u32 value, u16 gain)
@@ -916,15 +944,17 @@ static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
 				    struct msm_dpu_dc_dimming dc,
 				    struct dpu_hw_pcc_cfg *cfg)
 {
+	const struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
+	const struct dpu_sde_pcc *pcc = dpu_crtc_sde_data(cstate, DPU_SDE_PCC);
 	struct drm_color_ctm *ctm;
 	u16 r_gain = dc.enable ? dc.r_pcc : MSM_DPU_PCC_IDENTITY;
 	u16 g_gain = dc.enable ? dc.g_pcc : MSM_DPU_PCC_IDENTITY;
 	u16 b_gain = dc.enable ? dc.b_pcc : MSM_DPU_PCC_IDENTITY;
 
 	memset(cfg, 0, sizeof(*cfg));
-	cfg->extended = !!_dpu_crtc_get_kms(state->crtc)->legacy_pcc;
-	if (to_dpu_crtc_state(state)->legacy_pcc) {
-		dpu_crtc_load_sde_pcc(to_dpu_crtc_state(state)->legacy_pcc->data, dc, cfg);
+	cfg->extended = !!_dpu_crtc_get_kms(state->crtc)->legacy_color[DPU_SDE_PCC];
+	if (pcc) {
+		dpu_crtc_load_sde_pcc(pcc, dc, cfg);
 		return;
 	}
 
@@ -990,7 +1020,7 @@ static void dpu_crtc_program_pcc(struct drm_crtc *crtc,
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
 	struct dpu_crtc_mixer *mixer = cstate->mixers;
 	struct dpu_hw_pcc_cfg cfg;
-	bool enable_pcc = state->ctm || cstate->legacy_pcc || dc.enable;
+	bool enable_pcc = state->ctm || cstate->legacy_color[DPU_SDE_PCC] || dc.enable;
 	int i;
 
 	if (enable_pcc)
@@ -1013,8 +1043,11 @@ static void dpu_crtc_program_pcc(struct drm_crtc *crtc,
 	dpu_crtc->applied_dc_pcc = dc;
 }
 
-static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
+static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc,
+				      struct drm_crtc_state *old_state)
 {
+	const struct dpu_crtc_state *old = to_dpu_crtc_state(old_state);
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
 	struct drm_crtc_state *state = crtc->state;
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
@@ -1022,8 +1055,9 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 	struct dpu_hw_gc_lut *gc_lut = NULL;
 	struct dpu_hw_ctl *ctl;
 	struct dpu_hw_dspp *dspp;
-	bool cp_changed = state->color_mgmt_changed ||
-			  drm_atomic_crtc_needs_modeset(state);
+	bool modeset = drm_atomic_crtc_needs_modeset(state);
+	bool cp_changed = state->color_mgmt_changed || modeset;
+	bool set_igc, set_gamut, set_gc;
 	bool pcc_changed = cp_changed ||
 			   !msm_dpu_dc_dimming_equal(dpu_crtc->applied_dc_pcc,
 						     cstate->dc_dimming);
@@ -1035,7 +1069,16 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 	if (!cp_changed)
 		return;
 
-	if (state->gamma_lut) {
+	/* Avoid reloading thousands of LUT entries on a matrix update. */
+	set_igc = modeset || old->legacy_color[DPU_SDE_IGC] != cstate->legacy_color[DPU_SDE_IGC];
+	set_gamut = modeset ||
+		    old->legacy_color[DPU_SDE_GAMUT] != cstate->legacy_color[DPU_SDE_GAMUT];
+	set_gc = !kms->legacy_color[DPU_SDE_GC] || modeset ||
+		 old_state->gamma_lut != state->gamma_lut ||
+		 old->legacy_color[DPU_SDE_GC] != cstate->legacy_color[DPU_SDE_GC];
+
+	gc_lut = dpu_crtc_sde_data(cstate, DPU_SDE_GC);
+	if (set_gc && state->gamma_lut) {
 		gc_lut = &dpu_crtc->gc_lut;
 		memset(gc_lut, 0, sizeof(*gc_lut));
 		_dpu_crtc_get_gc_lut(state, gc_lut);
@@ -1048,7 +1091,14 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 		if (!dspp)
 			continue;
 
-		if (dspp->ops.setup_gc) {
+		/* SM8150 latches all DSPP sub-blocks with the PCC flush above. */
+		if (kms->legacy_color[DPU_SDE_IGC] && set_igc)
+			dpu_sm8150_setup_igc(dspp, kms->mmio,
+					     dpu_crtc_sde_data(cstate, DPU_SDE_IGC));
+		if (kms->legacy_color[DPU_SDE_GAMUT] && set_gamut)
+			dpu_sm8150_setup_gamut(dspp, dpu_crtc_sde_data(cstate, DPU_SDE_GAMUT));
+
+		if (dspp->ops.setup_gc && set_gc) {
 			dspp->ops.setup_gc(dspp, gc_lut);
 
 			/* stage config flush mask */
@@ -1118,7 +1168,7 @@ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 	else
 		_dpu_crtc_blend_setup(crtc, DPU_STAGE_BASE, 0, false);
 
-	_dpu_crtc_setup_cp_blocks(crtc);
+	_dpu_crtc_setup_cp_blocks(crtc, drm_atomic_get_old_crtc_state(state, crtc));
 
 	if (drm_atomic_crtc_needs_modeset(crtc->state) ||
 	    dpu_crtc->applied_dc_dither != cstate->dc_dimming.enable) {
@@ -1213,7 +1263,8 @@ static void dpu_crtc_destroy_state(struct drm_crtc *crtc,
 
 	DRM_DEBUG_ATOMIC("crtc%d\n", crtc->base.id);
 
-	drm_property_blob_put(cstate->legacy_pcc);
+	for (unsigned int i = 0; i < DPU_SDE_COLOR_COUNT; i++)
+		drm_property_blob_put(cstate->legacy_color[i]);
 	__drm_atomic_helper_crtc_destroy_state(state);
 
 	if (dpu_crtc_state_cache)
@@ -1632,8 +1683,9 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 
 	/* duplicate base helper */
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
-	if (cstate->legacy_pcc)
-		drm_property_blob_get(cstate->legacy_pcc);
+	for (unsigned int i = 0; i < DPU_SDE_COLOR_COUNT; i++)
+		if (cstate->legacy_color[i])
+			drm_property_blob_get(cstate->legacy_color[i]);
 	cstate->seamless_mode_switch = false;
 
 	return &cstate->base;
@@ -1926,7 +1978,8 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm || crtc_state->gamma_lut || to_dpu_crtc_state(crtc_state)->legacy_pcc ||
+	if (crtc_state->ctm || crtc_state->gamma_lut ||
+	    dpu_crtc_has_sde_color(to_dpu_crtc_state(crtc_state)) ||
 	    (dpu_kms->plane_cust && has_dsi &&
 	     dpu_kms->catalog->dspp_count >= topology.num_lm))
 		topology.num_dspp = topology.num_lm;
@@ -2242,7 +2295,7 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		drm_atomic_get_old_crtc_state(state, crtc);
 	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
 
-	rc = dpu_crtc_check_sde_pcc(cstate);
+	rc = dpu_crtc_check_sde_color(cstate);
 	if (rc)
 		return rc;
 
@@ -2276,14 +2329,15 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 			return rc;
 	}
 
-	if (crtc_state->enable && cstate->legacy_pcc) {
+	if (crtc_state->enable && dpu_crtc_has_sde_color(cstate)) {
 		if (!cstate->num_mixers)
 			return -EOPNOTSUPP;
 		for (unsigned int i = 0; i < cstate->num_mixers; i++) {
 			struct dpu_hw_dspp *dspp = cstate->mixers[i].hw_dspp;
 
-			if (!dspp || !dspp->ops.setup_pcc ||
-			    dspp->cap->sblk->pcc.version != 0x40000)
+			if (!dspp || !dspp->ops.setup_pcc || !dspp->ops.setup_gc ||
+			    dspp->cap->sblk->pcc.version != 0x40000 ||
+			    dspp->idx < DSPP_0 || dspp->idx > DSPP_3)
 				return -EOPNOTSUPP;
 		}
 	}
@@ -2632,6 +2686,17 @@ static int dpu_crtc_late_register(struct drm_crtc *crtc)
 	return _dpu_crtc_init_debugfs(crtc);
 }
 
+static int dpu_crtc_color_index(struct drm_crtc *crtc, struct drm_property *property)
+{
+	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
+
+	for (int i = 0; i < DPU_SDE_COLOR_COUNT; i++)
+		if (kms->legacy_color[i] == property)
+			return i;
+
+	return -ENOENT;
+}
+
 static int dpu_crtc_perf_index(struct drm_crtc *crtc, struct drm_property *property)
 {
 	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
@@ -2646,17 +2711,17 @@ static int dpu_crtc_perf_index(struct drm_crtc *crtc, struct drm_property *prope
 static int dpu_crtc_atomic_set_property(struct drm_crtc *crtc, struct drm_crtc_state *state,
 					struct drm_property *property, u64 val)
 {
-	int idx;
+	int idx = dpu_crtc_color_index(crtc, property);
 
-	if (property == _dpu_crtc_get_kms(crtc)->legacy_pcc) {
+	if (idx >= 0) {
+		struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
 		bool replaced = false;
 		int ret;
 
 		if (val > U32_MAX)
 			return -EINVAL;
-		ret = drm_property_replace_blob_from_id(crtc->dev,
-							&to_dpu_crtc_state(state)->legacy_pcc,
-							val, -1, sizeof(struct dpu_sde_pcc), -1,
+		ret = drm_property_replace_blob_from_id(crtc->dev, &cstate->legacy_color[idx],
+							val, -1, dpu_sde_colors[idx].size, -1,
 							&replaced);
 		state->color_mgmt_changed |= replaced;
 		return ret;
@@ -2675,10 +2740,11 @@ static int dpu_crtc_atomic_set_property(struct drm_crtc *crtc, struct drm_crtc_s
 static int dpu_crtc_atomic_get_property(struct drm_crtc *crtc, const struct drm_crtc_state *state,
 					struct drm_property *property, u64 *val)
 {
-	int idx;
+	int idx = dpu_crtc_color_index(crtc, property);
 
-	if (property == _dpu_crtc_get_kms(crtc)->legacy_pcc) {
-		const struct drm_property_blob *blob = to_dpu_crtc_state(state)->legacy_pcc;
+	if (idx >= 0) {
+		const struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
+		const struct drm_property_blob *blob = cstate->legacy_color[idx];
 
 		*val = blob ? blob->base.id : 0;
 		return 0;
@@ -2945,12 +3011,16 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 			drm_object_attach_property(&crtc->base, dpu_kms->legacy_perf[i], 0);
 
 		if (dpu_kms->catalog == &dpu_sm8150_cfg) {
-			if (!dpu_kms->legacy_pcc)
-				dpu_kms->legacy_pcc = drm_property_create(dev, DRM_MODE_PROP_BLOB,
-									  "SDE_DSPP_PCC_V4", 0);
-			if (!dpu_kms->legacy_pcc)
-				return ERR_PTR(-ENOMEM);
-			drm_object_attach_property(&crtc->base, dpu_kms->legacy_pcc, 0);
+			for (i = 0; i < DPU_SDE_COLOR_COUNT; i++) {
+				struct drm_property **prop = &dpu_kms->legacy_color[i];
+
+				if (!*prop)
+					*prop = drm_property_create(dev, DRM_MODE_PROP_BLOB,
+								    dpu_sde_colors[i].name, 0);
+				if (!*prop)
+					return ERR_PTR(-ENOMEM);
+				drm_object_attach_property(&crtc->base, *prop, 0);
+			}
 		}
 	}
 

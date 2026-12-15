@@ -62,6 +62,14 @@ struct msm_dpu_fingerprint_panel_ops;
 struct msm_dpu_dc_dimming_ops;
 struct msm_dpu_panel_ops;
 
+enum dpu_sde_color {
+	DPU_SDE_PCC,
+	DPU_SDE_GC,
+	DPU_SDE_IGC,
+	DPU_SDE_GAMUT,
+	DPU_SDE_COLOR_COUNT
+};
+
 struct dpu_kms {
 	struct msm_kms base;
 	struct drm_device *dev;
@@ -73,7 +81,7 @@ struct dpu_kms {
 	struct drm_property *legacy_blend_op;
 	struct drm_property *legacy_input_fence;
 	struct drm_property *legacy_perf[DPU_SDE_PERF_COUNT];
-	struct drm_property *legacy_pcc;
+	struct drm_property *legacy_color[DPU_SDE_COLOR_COUNT];
 	struct drm_property *fb_translation_mode;
 
 	struct mutex fingerprint_lock; /* Serialize operations on the attached panel. */
