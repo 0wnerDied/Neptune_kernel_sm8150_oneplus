@@ -12,6 +12,7 @@
 #include <linux/qrtr.h>
 #include <linux/soc/qcom/qmi.h>
 #include <linux/rcupdate.h>
+#include <linux/refcount.h>
 #include <linux/sock_diag.h>
 #include <linux/termios.h>	/* For TIOCINQ/OUTQ */
 #include <linux/spinlock.h>
@@ -932,6 +933,13 @@ void qrtr_endpoint_unregister(struct qrtr_endpoint *ep)
 }
 EXPORT_SYMBOL_GPL(qrtr_endpoint_unregister);
 
+/* RCU keeps the socket storage alive while we try to pin the port. */
+static bool qrtr_port_try_get(struct qrtr_sock *ipc)
+{
+	return !sock_flag(&ipc->sk, SOCK_DEAD) &&
+	       refcount_inc_not_zero(&ipc->sk.sk_refcnt);
+}
+
 /* Lookup socket by port.
  *
  * Callers must release with qrtr_port_put()
@@ -945,8 +953,8 @@ static struct qrtr_sock *qrtr_port_lookup(int port)
 
 	rcu_read_lock();
 	ipc = xa_load(&qrtr_ports, port);
-	if (ipc)
-		sock_hold(&ipc->sk);
+	if (ipc && !qrtr_port_try_get(ipc))
+		ipc = NULL;
 	rcu_read_unlock();
 
 	return ipc;
@@ -988,11 +996,6 @@ static void qrtr_port_remove(struct qrtr_sock *ipc)
 		port = 0;
 
 	xa_erase(&qrtr_ports, port);
-
-	/* Ensure that if qrtr_port_lookup() did enter the RCU read section we
-	 * wait for it to up increment the refcount */
-	synchronize_rcu();
-
 	__sock_put(&ipc->sk);
 }
 
@@ -1050,10 +1053,11 @@ static void qrtr_reset_ports(void)
 
 	rcu_read_lock();
 	xa_for_each_start(&qrtr_ports, index, ipc, 1) {
-		sock_hold(&ipc->sk);
+		if (!qrtr_port_try_get(ipc))
+			continue;
 		ipc->sk.sk_err = ENETRESET;
 		sk_error_report(&ipc->sk);
-		sock_put(&ipc->sk);
+		qrtr_port_put(ipc);
 	}
 	rcu_read_unlock();
 }
@@ -1505,6 +1509,12 @@ static int qrtr_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
 	return rc;
 }
 
+static void qrtr_sock_destruct(struct sock *sk)
+{
+	/* A receiver holding a port reference can enqueue during close. */
+	skb_queue_purge(&sk->sk_receive_queue);
+}
+
 static int qrtr_release(struct socket *sock)
 {
 	struct sock *sk = sock->sk;
@@ -1584,6 +1594,8 @@ static int qrtr_create(struct net *net, struct socket *sock,
 	sock_set_flag(sk, SOCK_ZAPPED);
 
 	sock_init_data(sock, sk);
+	sock_set_flag(sk, SOCK_RCU_FREE);
+	sk->sk_destruct = qrtr_sock_destruct;
 	sock->ops = &qrtr_proto_ops;
 
 	ipc = qrtr_sk(sk);
@@ -1599,6 +1611,13 @@ static const struct net_proto_family qrtr_family = {
 	.family	= AF_QIPCRTR,
 	.create	= qrtr_create,
 };
+
+static void qrtr_unregister_family(void)
+{
+	sock_unregister(qrtr_family.family);
+	/* Drain the name service socket destructor before freeing the slab. */
+	rcu_barrier();
+}
 
 static int __init qrtr_proto_init(void)
 {
@@ -1619,7 +1638,7 @@ static int __init qrtr_proto_init(void)
 	return 0;
 
 err_sock:
-	sock_unregister(qrtr_family.family);
+	qrtr_unregister_family();
 err_proto:
 	proto_unregister(&qrtr_proto);
 	return rc;
@@ -1629,7 +1648,7 @@ postcore_initcall(qrtr_proto_init);
 static void __exit qrtr_proto_fini(void)
 {
 	qrtr_ns_remove();
-	sock_unregister(qrtr_family.family);
+	qrtr_unregister_family();
 	proto_unregister(&qrtr_proto);
 }
 module_exit(qrtr_proto_fini);
