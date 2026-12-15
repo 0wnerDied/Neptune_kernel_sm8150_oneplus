@@ -119,7 +119,8 @@ static int camx_validate_power(const u8 *cur, size_t len)
 			if (!up || cur[2] != CAMX_WAIT_SW || (s16)count < 0)
 				return -EINVAL;
 		} else {
-			if (!count || count > CAMX_POWER_COUNT || cur[2])
+			/* Byte two is reserved except in a wait command. */
+			if (!count || count > CAMX_POWER_COUNT)
 				return -EINVAL;
 			if (type == CAMX_POWER_UP && !down && up + count <= CAMX_POWER_COUNT)
 				up += count;
