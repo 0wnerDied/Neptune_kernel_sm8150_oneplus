@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* CamX lens actuator access on the OnePlus 7 Pro. */
 
+#include <linux/bits.h>
 #include <linux/compat.h>
 #include <linux/delay.h>
 #include <linux/list.h>
@@ -16,10 +17,10 @@
 #include "camss-camx-priv.h"
 
 #define CAMX_ACTUATOR_ENTITY	(MEDIA_ENT_F_OLD_BASE + 9)
-#define CAMX_ACTUATOR_INIT	0x02000000
-#define CAMX_ACTUATOR_AUTO	0x02000001
-#define CAMX_ACTUATOR_MANUAL	0x02000002
-#define CAMX_ACTUATOR_NOP	0x0200007f
+#define CAMX_ACTUATOR_INIT	0
+#define CAMX_ACTUATOR_AUTO	1
+#define CAMX_ACTUATOR_MANUAL	2
+#define CAMX_ACTUATOR_NOP	127
 #define CAMX_CMD_BUF_GENERIC	9
 #define CAMX_ACTUATOR_I2C_INFO	4
 #define CAMX_ACTUATOR_FAST_PLUS	3
@@ -252,6 +253,16 @@ static const struct camss_camx_timing_ops camx_actuator_timing_ops = {
 	.cancel = camx_actuator_cancel,
 };
 
+static int camx_actuator_notify(struct camss_camx_actuator *actuator, u64 request_id)
+{
+	int ret;
+
+	ret = camss_camx_stage_device_request(actuator->camx, actuator->lease->device,
+					      request_id, CAMX_FRAME_TIMING_NORMAL);
+	/* CamX may send both a lens command and a NOP for one frame. */
+	return ret == -EALREADY ? 0 : ret;
+}
+
 static int camx_actuator_stage_move(struct camss_camx_actuator *actuator,
 				    u64 request_id, const struct camx_actuator_move *move)
 {
@@ -267,8 +278,7 @@ static int camx_actuator_stage_move(struct camss_camx_actuator *actuator,
 	req->id = request_id;
 	req->move = *move;
 	list_add_tail(&req->list, &actuator->requests);
-	ret = camss_camx_stage_device_request(actuator->camx, actuator->lease->device,
-					     request_id, CAMX_FRAME_TIMING_NORMAL);
+	ret = camx_actuator_notify(actuator, request_id);
 	if (ret)
 		camx_actuator_cancel(actuator->camx, actuator->lease->device, request_id);
 	return ret;
@@ -301,8 +311,19 @@ static int camx_actuator_config(struct camss_camx_actuator *actuator,
 	ret = camss_camx_read(mem, handle, config.offset, sizeof(pkt), sizeof(pkt), &pkt);
 	if (ret)
 		return ret;
+	pkt.op_code &= GENMASK(23, 0);
+	if (pkt.size < sizeof(pkt) || pkt.request_id > S64_MAX ||
+	    pkt.num_io_configs || pkt.num_patches)
+		return -EINVAL;
+	if (pkt.op_code == CAMX_ACTUATOR_NOP) {
+		if (!actuator->profile)
+			return -EPIPE;
+		if (!pkt.request_id)
+			return -EINVAL;
+		if (!pkt.num_cmd_buf)
+			return camx_actuator_notify(actuator, pkt.request_id);
+	}
 	if ((pkt.num_cmd_buf != 1 && pkt.num_cmd_buf != ARRAY_SIZE(cmd)) ||
-	    pkt.request_id > S64_MAX || pkt.num_io_configs || pkt.num_patches ||
 	    !IS_ALIGNED(pkt.cmd_buf_offset, sizeof(u32)))
 		return -EINVAL;
 
@@ -322,10 +343,9 @@ static int camx_actuator_config(struct camss_camx_actuator *actuator,
 	if (!actuator->profile)
 		return -EPIPE;
 	if (pkt.op_code == CAMX_ACTUATOR_NOP) {
-		if (!pkt.request_id || cmd[0].length || cmd[0].type != CAMX_CMD_BUF_I2C)
+		if (cmd[0].length)
 			return -EINVAL;
-		return camss_camx_stage_device_request(actuator->camx, ctx->device,
-						       pkt.request_id, CAMX_FRAME_TIMING_NORMAL);
+		return camx_actuator_notify(actuator, pkt.request_id);
 	}
 	if (pkt.op_code != CAMX_ACTUATOR_INIT && pkt.op_code != CAMX_ACTUATOR_AUTO &&
 	    pkt.op_code != CAMX_ACTUATOR_MANUAL)
@@ -341,8 +361,7 @@ static int camx_actuator_config(struct camss_camx_actuator *actuator,
 	ret = camx_actuator_move(actuator, &move);
 	if (ret || !pkt.request_id)
 		return ret;
-	ret = camss_camx_stage_device_request(actuator->camx, ctx->device,
-					     pkt.request_id, CAMX_FRAME_TIMING_NORMAL);
+	ret = camx_actuator_notify(actuator, pkt.request_id);
 	return ret == -ENOLINK ? 0 : ret;
 }
 
