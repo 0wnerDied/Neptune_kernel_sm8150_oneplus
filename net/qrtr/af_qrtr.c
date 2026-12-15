@@ -6,8 +6,10 @@
 #include <linux/cred.h>
 #include <linux/module.h>
 #include <linux/netlink.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/qrtr.h>
 #include <linux/rcupdate.h>
+#include <linux/sock_diag.h>
 #include <linux/termios.h>	/* For TIOCINQ/OUTQ */
 #include <linux/spinlock.h>
 #include <linux/wait.h>
@@ -86,6 +88,8 @@ struct qrtr_cb {
 
 	u8 type;
 	u8 confirm_rx;
+	bool nonblock;
+	u32 cookie[2];
 };
 
 #define QRTR_HDR_MAX_SIZE max_t(size_t, sizeof(struct qrtr_hdr_v1), \
@@ -154,13 +158,23 @@ struct qrtr_node {
 /**
  * struct qrtr_tx_flow - tx flow control
  * @resume_tx: waiters for a resume tx from the remote
- * @pending: number of waiting senders
+ * @notify: Android datagrams to deliver on resume, lock protects flow state
+ * @pending: number of packets sent since the last resume
+ * @generation: changes when the remote port goes away
  * @tx_failed: indicates that a message with confirm_rx flag was lost
  */
 struct qrtr_tx_flow {
 	struct wait_queue_head resume_tx;
+	struct sk_buff_head notify;
 	int pending;
-	int tx_failed;
+	u32 generation;
+	bool tx_failed;
+};
+
+enum qrtr_tx_event {
+	QRTR_TX_RESUME,
+	QRTR_TX_RETRY,
+	QRTR_TX_CLOSE,
 };
 
 #define QRTR_TX_FLOW_HIGH	10
@@ -207,8 +221,10 @@ static void __qrtr_node_release(struct kref *kref)
 	skb_queue_purge(&node->rx_queue);
 
 	/* Free tx flow counters */
-	xa_for_each(&node->qrtr_tx_flow, index, flow)
+	xa_for_each(&node->qrtr_tx_flow, index, flow) {
+		skb_queue_purge(&flow->notify);
 		kfree(flow);
+	}
 	xa_destroy(&node->qrtr_tx_flow);
 	kfree_rcu(node, rcu);
 }
@@ -221,37 +237,84 @@ static void qrtr_node_release(struct qrtr_node *node)
 	kref_put_mutex(&node->ref, __qrtr_node_release, &qrtr_node_lock);
 }
 
-/**
- * qrtr_tx_resume() - reset flow control counter
- * @node:	qrtr_node that the QRTR_TYPE_RESUME_TX packet arrived on
- * @skb:	resume_tx packet
- */
-static void qrtr_tx_resume(struct qrtr_node *node, struct sk_buff *skb)
+static void qrtr_tx_update(struct qrtr_node *node, u32 dest_node, u32 dest_port,
+			   enum qrtr_tx_event event)
 {
-	struct qrtr_ctrl_pkt *pkt = (struct qrtr_ctrl_pkt *)skb->data;
-	u64 remote_node = le32_to_cpu(pkt->client.node);
-	u32 remote_port = le32_to_cpu(pkt->client.port);
-	struct qrtr_tx_flow *flow;
-	unsigned long key;
+	unsigned long key = (u64)dest_node << 32 | dest_port;
+	struct qrtr_tx_flow *flow = xa_load(&node->qrtr_tx_flow, key);
+	struct sk_buff_head notify;
+	struct sk_buff *skb;
+	unsigned long flags;
 
-	key = remote_node << 32 | remote_port;
+	if (!flow)
+		return;
 
-	flow = xa_load(&node->qrtr_tx_flow, key);
-	if (flow) {
-		spin_lock(&flow->resume_tx.lock);
+	__skb_queue_head_init(&notify);
+	spin_lock_irqsave(&flow->notify.lock, flags);
+	if (event == QRTR_TX_CLOSE)
+		flow->generation++;
+	if (event != QRTR_TX_RETRY)
 		flow->pending = 0;
-		spin_unlock(&flow->resume_tx.lock);
-		wake_up_interruptible_all(&flow->resume_tx);
+	flow->tx_failed = event == QRTR_TX_RETRY;
+	skb_queue_splice_init(&flow->notify, &notify);
+	spin_unlock_irqrestore(&flow->notify.lock, flags);
+	wake_up_interruptible_all(&flow->resume_tx);
+
+	if (event == QRTR_TX_CLOSE) {
+		__skb_queue_purge(&notify);
+		return;
 	}
 
-	consume_skb(skb);
+	while ((skb = __skb_dequeue(&notify))) {
+		struct qrtr_cb *cb = (void *)skb->cb;
+		struct qrtr_sock *ipc = qrtr_port_lookup(cb->dst_port);
+
+		if (!ipc || sock_diag_check_cookie(&ipc->sk, cb->cookie) ||
+		    sock_queue_rcv_skb(&ipc->sk, skb))
+			kfree_skb(skb);
+		if (ipc)
+			qrtr_port_put(ipc);
+	}
+}
+
+/* Android QMI retries on an empty datagram from the congested peer. */
+static int qrtr_tx_notify(struct qrtr_tx_flow *flow, struct sock *sk,
+			  const struct sockaddr_qrtr *to)
+{
+	u32 port = qrtr_sk(sk)->us.sq_port;
+	struct sk_buff *skb;
+	struct qrtr_cb *cb;
+
+	if (sk->sk_kern_sock || !oneplus_sm8150_machine())
+		return -EAGAIN;
+
+	/* Keep one notification per port without pinning a closed socket. */
+	skb_queue_walk(&flow->notify, skb) {
+		cb = (void *)skb->cb;
+		if (cb->dst_port == port) {
+			sock_diag_save_cookie(sk, cb->cookie);
+			return -EAGAIN;
+		}
+	}
+
+	skb = alloc_skb(0, GFP_ATOMIC);
+	if (!skb)
+		return -ENOMEM;
+
+	cb = (void *)skb->cb;
+	cb->src_node = to->sq_node;
+	cb->src_port = to->sq_port;
+	cb->dst_port = port;
+	sock_diag_save_cookie(sk, cb->cookie);
+	__skb_queue_tail(&flow->notify, skb);
+	return -EAGAIN;
 }
 
 /**
  * qrtr_tx_wait() - flow control for outgoing packets
  * @node:	qrtr_node that the packet is to be send to
- * @dest_node:	node id of the destination
- * @dest_port:	port number of the destination
+ * @to:		destination address
+ * @skb:	outgoing packet
  * @type:	type of message
  *
  * The flow control scheme is based around the low and high "watermarks". When
@@ -262,13 +325,15 @@ static void qrtr_tx_resume(struct qrtr_node *node, struct sk_buff *skb)
  *
  * Return: 1 if confirm_rx should be set, 0 otherwise or errno failure
  */
-static int qrtr_tx_wait(struct qrtr_node *node, int dest_node, int dest_port,
-			int type)
+static int qrtr_tx_wait(struct qrtr_node *node, const struct sockaddr_qrtr *to,
+			struct sk_buff *skb, int type)
 {
-	unsigned long key = (u64)dest_node << 32 | dest_port;
+	unsigned long key = (u64)to->sq_node << 32 | to->sq_port;
+	const struct qrtr_cb *cb = (void *)skb->cb;
 	struct qrtr_tx_flow *flow;
 	int confirm_rx = 0;
-	int ret;
+	u32 generation;
+	long timeout;
 
 	/* Never set confirm_rx on non-data packets */
 	if (type != QRTR_TYPE_DATA)
@@ -282,6 +347,7 @@ static int qrtr_tx_wait(struct qrtr_node *node, int dest_node, int dest_port,
 			flow = kzalloc_obj(*flow);
 			if (flow) {
 				init_waitqueue_head(&flow->resume_tx);
+				skb_queue_head_init(&flow->notify);
 				if (xa_err(xa_store(&node->qrtr_tx_flow, key, flow,
 						    GFP_KERNEL))) {
 					kfree(flow);
@@ -296,15 +362,20 @@ static int qrtr_tx_wait(struct qrtr_node *node, int dest_node, int dest_port,
 	if (!flow)
 		return 1;
 
-	spin_lock_irq(&flow->resume_tx.lock);
-	ret = wait_event_interruptible_locked_irq(flow->resume_tx,
-						  flow->pending < QRTR_TX_FLOW_HIGH ||
-						  flow->tx_failed ||
-						  !node->ep);
-	if (ret < 0) {
-		confirm_rx = ret;
-	} else if (!node->ep) {
+	timeout = sock_sndtimeo(skb->sk, cb->nonblock);
+	spin_lock_irq(&flow->notify.lock);
+	generation = flow->generation;
+	timeout = wait_event_interruptible_lock_irq_timeout(flow->resume_tx,
+							    flow->pending < QRTR_TX_FLOW_HIGH ||
+							    flow->generation != generation ||
+							    flow->tx_failed || !READ_ONCE(node->ep),
+							    flow->notify.lock, timeout);
+	if (timeout < 0) {
+		confirm_rx = timeout;
+	} else if (flow->generation != generation || !READ_ONCE(node->ep)) {
 		confirm_rx = -EPIPE;
+	} else if (!timeout) {
+		confirm_rx = qrtr_tx_notify(flow, skb->sk, to);
 	} else if (flow->tx_failed) {
 		flow->tx_failed = 0;
 		confirm_rx = 1;
@@ -312,36 +383,9 @@ static int qrtr_tx_wait(struct qrtr_node *node, int dest_node, int dest_port,
 		flow->pending++;
 		confirm_rx = flow->pending == QRTR_TX_FLOW_LOW;
 	}
-	spin_unlock_irq(&flow->resume_tx.lock);
+	spin_unlock_irq(&flow->notify.lock);
 
 	return confirm_rx;
-}
-
-/**
- * qrtr_tx_flow_failed() - flag that tx of confirm_rx flagged messages failed
- * @node:	qrtr_node that the packet is to be send to
- * @dest_node:	node id of the destination
- * @dest_port:	port number of the destination
- *
- * Signal that the transmission of a message with confirm_rx flag failed. The
- * flow's "pending" counter will keep incrementing towards QRTR_TX_FLOW_HIGH,
- * at which point transmission would stall forever waiting for the resume TX
- * message associated with the dropped confirm_rx message.
- * Work around this by marking the flow as having a failed transmission and
- * cause the next transmission attempt to be sent with the confirm_rx.
- */
-static void qrtr_tx_flow_failed(struct qrtr_node *node, int dest_node,
-				int dest_port)
-{
-	unsigned long key = (u64)dest_node << 32 | dest_port;
-	struct qrtr_tx_flow *flow;
-
-	flow = xa_load(&node->qrtr_tx_flow, key);
-	if (flow) {
-		spin_lock_irq(&flow->resume_tx.lock);
-		flow->tx_failed = 1;
-		spin_unlock_irq(&flow->resume_tx.lock);
-	}
 }
 
 /* Pass an outgoing packet socket buffer to the endpoint driver. */
@@ -363,7 +407,7 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 		mutex_unlock(&node->ep_lock);
 	}
 
-	confirm_rx = qrtr_tx_wait(node, to->sq_node, to->sq_port, type);
+	confirm_rx = qrtr_tx_wait(node, to, skb, type);
 	if (confirm_rx < 0) {
 		kfree_skb(skb);
 		return confirm_rx;
@@ -401,7 +445,7 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 	/* Need to ensure that a subsequent message carries the otherwise lost
 	 * confirm_rx flag if we dropped this one */
 	if (rc && confirm_rx)
-		qrtr_tx_flow_failed(node, to->sq_node, to->sq_port);
+		qrtr_tx_update(node, to->sq_node, to->sq_port, QRTR_TX_RETRY);
 
 	if (rc == -EAGAIN && type == QRTR_TYPE_HELLO)
 		schedule_delayed_work(&node->say_hello, msecs_to_jiffies(100));
@@ -569,8 +613,26 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 		}
 	}
 
+	if (cb->type == QRTR_TYPE_DEL_SERVER || cb->type == QRTR_TYPE_DEL_CLIENT) {
+		const struct qrtr_ctrl_pkt *pkt = (void *)skb->data;
+		bool server = cb->type == QRTR_TYPE_DEL_SERVER;
+		u32 nid, port;
+
+		if (size < (server ? sizeof(*pkt) : offsetofend(struct qrtr_ctrl_pkt, client)) ||
+		    pkt->cmd != cpu_to_le32(cb->type))
+			goto err;
+		nid = le32_to_cpu(server ? pkt->server.node : pkt->client.node);
+		port = le32_to_cpu(server ? pkt->server.port : pkt->client.port);
+		if (nid == cb->src_node)
+			qrtr_tx_update(node, nid, port, QRTR_TX_CLOSE);
+	}
+
 	if (cb->type == QRTR_TYPE_RESUME_TX) {
-		qrtr_tx_resume(node, skb);
+		const struct qrtr_ctrl_pkt *pkt = (void *)skb->data;
+
+		qrtr_tx_update(node, le32_to_cpu(pkt->client.node),
+			       le32_to_cpu(pkt->client.port), QRTR_TX_RESUME);
+		consume_skb(skb);
 	} else {
 		ipc = qrtr_port_lookup(cb->dst_port);
 		if (!ipc)
@@ -757,7 +819,7 @@ void qrtr_endpoint_unregister(struct qrtr_endpoint *ep)
 	void __rcu **slot;
 
 	mutex_lock(&node->ep_lock);
-	node->ep = NULL;
+	WRITE_ONCE(node->ep, NULL);
 	mutex_unlock(&node->ep_lock);
 
 	/* Notify the local controller about the event */
@@ -1138,6 +1200,7 @@ static int qrtr_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 		skb_copy_bits(skb, 0, &qrtr_type, 4);
 	}
 
+	((struct qrtr_cb *)skb->cb)->nonblock = msg->msg_flags & MSG_DONTWAIT;
 	type = le32_to_cpu(qrtr_type);
 	rc = enqueue_fn(node, skb, type, &ipc->us, addr);
 	if (rc >= 0)
