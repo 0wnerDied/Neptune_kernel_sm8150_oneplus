@@ -2,6 +2,7 @@
 /* Qualcomm SM8150 CamX command packets. */
 
 #include <crypto/sha2.h>
+#include <linux/bits.h>
 #include <linux/iosys-map.h>
 #include <linux/overflow.h>
 #include <linux/sizes.h>
@@ -30,12 +31,12 @@
 #define CAMX_POWER_TYPES	12
 #define CAMX_POWER_MAX_BYTES	(2 * CAMX_POWER_COUNT * (4 + 12 + 4))
 
-#define CAMX_SENSOR_STREAM_ON	0x01000000
-#define CAMX_SENSOR_UPDATE	0x01000001
-#define CAMX_SENSOR_INIT	0x01000002
-#define CAMX_SENSOR_MODE	0x01000004
-#define CAMX_SENSOR_STREAM_OFF	0x01000005
-#define CAMX_SENSOR_NOP		0x0100007f
+#define CAMX_SENSOR_STREAM_ON	0
+#define CAMX_SENSOR_UPDATE	1
+#define CAMX_SENSOR_INIT	2
+#define CAMX_SENSOR_MODE	4
+#define CAMX_SENSOR_STREAM_OFF	5
+#define CAMX_SENSOR_NOP		127
 #define CAMX_I2C_RANDOM_WRITE	5
 #define CAMX_I2C_WRITE_OP	1
 #define CAMX_WAIT_HW		2
@@ -342,7 +343,8 @@ int camss_camx_parse_sensor_config(struct cam_crm_memory *mem,
 		return -EINVAL;
 
 	out->request_id = pkt.request_id;
-	switch (pkt.op_code) {
+	/* The high byte tags the device, not the sensor operation. */
+	switch (pkt.op_code & GENMASK(23, 0)) {
 	case CAMX_SENSOR_UPDATE:
 		out->operation = CAMX_SENSOR_CONFIG_UPDATE;
 		out->update = (struct camx_sensor_update) {};
