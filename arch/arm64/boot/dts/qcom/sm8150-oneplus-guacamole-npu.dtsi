@@ -79,7 +79,16 @@
 			memory-region = <&npu_mem>;
 			firmware-name = "npu.mdt";
 			qcom,qmp = <&aoss_qmp>;
+			qcom,bwmon = <&npu_bwmon>;
 			#cooling-cells = <2>;
 		};
+	};
+
+	npu_bwmon: pmu@9960300 {
+		compatible = "qcom,sm8150-npu-bwmon";
+		reg = <0 0x09960300 0 0x300>;
+		interrupts = <GIC_SPI 365 IRQ_TYPE_LEVEL_HIGH>;
+		operating-points-v2 = <&llcc_bwmon_opp_table>;
+		interconnects = <&compute_noc MASTER_NPU 0 &mc_virt SLAVE_EBI_CH0 0>;
 	};
 };
