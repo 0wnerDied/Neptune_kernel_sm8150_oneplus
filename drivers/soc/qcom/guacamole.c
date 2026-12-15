@@ -40,8 +40,8 @@ int guacamole_sm8150_revision(void)
 }
 EXPORT_SYMBOL_GPL(guacamole_sm8150_revision);
 
-static int guacamole_read_bw_table(struct device *dev, struct device *provider,
-				    struct devfreq_dev_profile *profile)
+static int guacamole_read_bw_table(struct device *dev, struct device *provider, bool idle,
+				   struct devfreq_dev_profile *profile)
 {
 	unsigned long *table;
 	unsigned int peak = 0;
@@ -51,11 +51,13 @@ static int guacamole_read_bw_table(struct device *dev, struct device *provider,
 	if (count <= 0)
 		return count ?: -EINVAL;
 
+	/* The NPU drops its DDR vote when it is powered down. */
+	count += idle;
 	table = devm_kcalloc(dev, count, sizeof(*table), GFP_KERNEL);
 	if (!table)
 		return -ENOMEM;
 
-	for (i = 0; i < count; i++, peak++) {
+	for (i = idle; i < count; i++, peak++) {
 		struct dev_pm_opp *opp = dev_pm_opp_find_bw_ceil(provider, &peak, 0);
 
 		if (IS_ERR(opp))
@@ -80,8 +82,10 @@ int guacamole_bw_table(struct device *dev, bool ddr, struct devfreq_dev_profile 
 	struct device_node *np __free(device_node) = NULL;
 	struct platform_device *pdev __free(platform_device_put) = NULL;
 
+	if (of_device_is_compatible(dev->of_node, "qcom,sm8150-npu-bwmon"))
+		return guacamole_read_bw_table(dev, dev, true, profile);
 	if (of_device_is_compatible(dev->of_node, compat))
-		return guacamole_read_bw_table(dev, dev, profile);
+		return guacamole_read_bw_table(dev, dev, false, profile);
 
 	np = of_find_compatible_node(NULL, NULL, compat);
 	if (!of_device_is_available(np))
@@ -94,7 +98,7 @@ int guacamole_bw_table(struct device *dev, bool ddr, struct devfreq_dev_profile 
 	if (!device_is_bound(&pdev->dev))
 		return -EPROBE_DEFER;
 
-	return guacamole_read_bw_table(dev, &pdev->dev, profile);
+	return guacamole_read_bw_table(dev, &pdev->dev, false, profile);
 }
 EXPORT_SYMBOL_GPL(guacamole_bw_table);
 

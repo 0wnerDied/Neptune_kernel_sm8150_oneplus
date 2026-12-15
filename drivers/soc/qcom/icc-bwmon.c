@@ -14,6 +14,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
@@ -197,6 +198,7 @@ struct icc_bwmon {
 	unsigned long next_sample;
 	u32 sample_ms;
 	bool running;
+	bool power_gated;
 };
 
 /* BWMON v4 */
@@ -359,6 +361,37 @@ static const struct reg_default sdm845_cpu_bwmon_reg_defaults[] = {
 	{ BWMON_V4_GLOBAL_IRQ_CLEAR_845, 0x0 },
 	{ BWMON_V4_IRQ_CLEAR, 0x0 },
 	{ BWMON_V4_CLEAR, 0x0 },
+};
+
+/*
+ * A gated monitor loses all readable state. Keep just the write-only
+ * clear registers cached for read-modify-write and exclude offset zero
+ * from regmap's unbounded debugfs dump while the NPU is off.
+ */
+static const struct regmap_range sm8150_npu_bwmon_ranges[] = {
+	regmap_reg_range(BWMON_V4_GLOBAL_IRQ_ENABLE_845, BWMON_V4_GLOBAL_IRQ_ENABLE_845),
+	regmap_reg_range(BWMON_V4_IRQ_STATUS, BWMON_V4_IRQ_STATUS),
+	regmap_reg_range(BWMON_V4_IRQ_ENABLE, BWMON_V4_IRQ_ENABLE),
+	regmap_reg_range(BWMON_V4_ENABLE, BWMON_V4_ENABLE),
+	regmap_reg_range(BWMON_V4_SAMPLE_WINDOW, BWMON_V4_THRESHOLD_COUNT),
+	regmap_reg_range(BWMON_V4_ZONE_MAX(0), BWMON_V4_ZONE_MAX(3)),
+};
+
+static const struct regmap_access_table sm8150_npu_bwmon_read_table = {
+	.yes_ranges = sm8150_npu_bwmon_ranges,
+	.n_yes_ranges = ARRAY_SIZE(sm8150_npu_bwmon_ranges),
+};
+
+static const struct regmap_config sm8150_npu_bwmon_regmap_cfg = {
+	.reg_bits		= 32,
+	.reg_stride		= 4,
+	.val_bits		= 32,
+	.disable_locking	= true,
+	.rd_table		= &sm8150_npu_bwmon_read_table,
+	.volatile_table		= &sm8150_npu_bwmon_read_table,
+	.reg_defaults		= sdm845_cpu_bwmon_reg_defaults,
+	.num_reg_defaults	= ARRAY_SIZE(sdm845_cpu_bwmon_reg_defaults),
+	.cache_type		= REGCACHE_MAPLE,
 };
 
 static const struct regmap_config sdm845_cpu_bwmon_regmap_cfg = {
@@ -567,23 +600,10 @@ static void bwmon_set_threshold(struct icc_bwmon *bwmon,
 	regmap_field_write(reg, thres);
 }
 
-static void bwmon_start(struct icc_bwmon *bwmon)
+static void bwmon_init_zones(struct icc_bwmon *bwmon)
 {
 	const struct icc_bwmon_data *data = bwmon->data;
-	u32 bw_low = 0;
-	int window;
 
-	/* No need to check for errors, as this must have succeeded before. */
-	dev_pm_opp_put(dev_pm_opp_find_bw_ceil(bwmon->dev, &bw_low, 0));
-
-	bwmon_clear_counters(bwmon, true);
-
-	window = mult_frac(bwmon->data->sample_ms, HW_TIMER_HZ, MSEC_PER_SEC);
-	/* Maximum sampling window: 0xffffff for v4 and 0xfffff for v5 */
-	regmap_field_write(bwmon->regs[F_SAMPLE_WINDOW], window);
-
-	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_HIGH], bw_low);
-	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_MED], bw_low);
 	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_LOW], 0);
 
 	regmap_field_write(bwmon->regs[F_THRESHOLD_COUNT_ZONE0],
@@ -603,6 +623,25 @@ static void bwmon_start(struct icc_bwmon *bwmon)
 			   BWMON_ZONE_ACTIONS_ZONE2);
 	regmap_field_write(bwmon->regs[F_ZONE_ACTIONS_ZONE3],
 			   BWMON_ZONE_ACTIONS_ZONE3);
+}
+
+static void bwmon_start(struct icc_bwmon *bwmon)
+{
+	u32 bw_low = 0;
+	int window;
+
+	/* No need to check for errors, as this must have succeeded before. */
+	dev_pm_opp_put(dev_pm_opp_find_bw_ceil(bwmon->dev, &bw_low, 0));
+
+	bwmon_clear_counters(bwmon, true);
+
+	window = mult_frac(bwmon->data->sample_ms, HW_TIMER_HZ, MSEC_PER_SEC);
+	/* Maximum sampling window: 0xffffff for v4 and 0xfffff for v5 */
+	regmap_field_write(bwmon->regs[F_SAMPLE_WINDOW], window);
+
+	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_HIGH], bw_low);
+	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_MED], bw_low);
+	bwmon_init_zones(bwmon);
 
 	bwmon_clear_irq(bwmon);
 	bwmon_enable(bwmon, BWMON_IRQ_ENABLE_MASK);
@@ -668,6 +707,12 @@ static int bwmon_target(struct device *dev, unsigned long *freq, u32 flags)
 	struct dev_pm_opp *opp;
 	u32 peak;
 	int ret;
+
+	/* Userspace may update the QoS floor while the NPU is off. */
+	if (bwmon->power_gated && (!bwmon->running || !*freq)) {
+		*freq = 0;
+		return bwmon_set_bw(bwmon, NULL, 0);
+	}
 
 	/* The vendor ABI truncates each bandwidth step to whole MiB/s. */
 	if (flags & DEVFREQ_FLAG_LEAST_UPPER_BOUND) {
@@ -781,7 +826,8 @@ static int bwmon_add_devfreq(struct icc_bwmon *bwmon)
 	    !oneplus_sm8150_machine())
 		return 0;
 
-	ddr = of_device_is_compatible(dev->of_node, "qcom,sm8150-llcc-bwmon");
+	ddr = bwmon->power_gated ||
+	      of_device_is_compatible(dev->of_node, "qcom,sm8150-llcc-bwmon");
 	if (!ddr && !of_device_is_compatible(dev->of_node, "qcom,sm8150-cpu-bwmon"))
 		return 0;
 
@@ -870,7 +916,8 @@ static int bwmon_init_regmap(struct platform_device *pdev,
 		return dev_err_probe(dev, PTR_ERR(base),
 				     "failed to map bwmon registers\n");
 
-	map = devm_regmap_init_mmio(dev, base, bwmon->data->regmap_cfg);
+	map = devm_regmap_init_mmio(dev, base, bwmon->power_gated ?
+				    &sm8150_npu_bwmon_regmap_cfg : bwmon->data->regmap_cfg);
 	if (IS_ERR(map))
 		return dev_err_probe(dev, PTR_ERR(map),
 				     "failed to initialize regmap\n");
@@ -944,6 +991,13 @@ static int bwmon_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	bwmon->data = of_device_get_match_data(dev);
+	bwmon->power_gated = of_device_is_compatible(dev->of_node, "qcom,sm8150-npu-bwmon");
+	/* The built-in NPU driver must be able to call the power hooks. */
+	if (bwmon->power_gated && (!IS_BUILTIN(CONFIG_QCOM_SM8150_NPU) ||
+				   !IS_BUILTIN(CONFIG_QCOM_ICC_BWMON) ||
+				   !IS_ENABLED(CONFIG_DEVFREQ_GOV_QCOM_BW_HWMON) ||
+				   !oneplus_sm8150_machine()))
+		return -ENODEV;
 
 	ret = bwmon_init_regmap(pdev, bwmon);
 	if (ret)
@@ -974,10 +1028,22 @@ static int bwmon_probe(struct platform_device *pdev)
 	dev_pm_opp_put(opp);
 
 	bwmon->dev = dev;
+	bwmon->sample_ms = bwmon->data->sample_ms;
 	platform_set_drvdata(pdev, bwmon);
 	ret = bwmon_add_devfreq(bwmon);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register bandwidth governor\n");
+
+	if (bwmon->power_gated) {
+		/* Only the NPU power sequence may start this monitor. */
+		ret = devfreq_suspend_device(bwmon->df);
+		if (ret)
+			return ret;
+
+		return devm_request_threaded_irq(dev, bwmon->irq, NULL, bwmon_devfreq_irq,
+						 IRQF_ONESHOT | IRQF_NO_AUTOEN,
+						 dev_name(dev), bwmon);
+	}
 
 	bwmon_disable(bwmon);
 
@@ -994,7 +1060,6 @@ static int bwmon_probe(struct platform_device *pdev)
 
 	if (bwmon->df) {
 		guard(mutex)(&bwmon->df->lock);
-		bwmon->sample_ms = bwmon->data->sample_ms;
 		bwmon_start(bwmon);
 		bwmon->running = true;
 	} else {
@@ -1007,6 +1072,10 @@ static int bwmon_probe(struct platform_device *pdev)
 static void bwmon_remove(struct platform_device *pdev)
 {
 	struct icc_bwmon *bwmon = platform_get_drvdata(pdev);
+
+	/* The linked NPU consumer has already stopped the gated monitor. */
+	if (bwmon->power_gated)
+		return;
 
 	if (bwmon->df) {
 		guard(mutex)(&bwmon->df->lock);
@@ -1062,6 +1131,7 @@ static const struct of_device_id bwmon_of_match[] = {
 	{ .compatible = "qcom,msm8998-bwmon", .data = &msm8998_bwmon_data },
 	/* BWMONv4, unified register space */
 	{ .compatible = "qcom,sdm845-bwmon", .data = &sdm845_cpu_bwmon_data },
+	{ .compatible = "qcom,sm8150-npu-bwmon", .data = &sdm845_cpu_bwmon_data },
 	/* BWMONv5 */
 	{ .compatible = "qcom,sdm845-llcc-bwmon", .data = &sdm845_llcc_bwmon_data },
 	{ .compatible = "qcom,sc7280-llcc-bwmon", .data = &sc7280_llcc_bwmon_data },
@@ -1084,6 +1154,72 @@ static struct platform_driver bwmon_driver = {
 };
 
 module_platform_driver(bwmon_driver);
+
+#if IS_ENABLED(CONFIG_DEVFREQ_GOV_QCOM_BW_HWMON)
+struct icc_bwmon *qcom_npu_bwmon_get(struct device *dev)
+{
+	struct platform_device *pdev __free(platform_device_put) = NULL;
+	struct device_node *np __free(device_node) = NULL;
+
+	if (!of_property_present(dev->of_node, "qcom,bwmon"))
+		return NULL;
+
+	np = of_parse_phandle(dev->of_node, "qcom,bwmon", 0);
+	if (!of_device_is_available(np) ||
+	    !of_device_is_compatible(np, "qcom,sm8150-npu-bwmon"))
+		return ERR_PTR(-EINVAL);
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	guard(device)(&pdev->dev);
+	if (!device_is_bound(&pdev->dev))
+		return ERR_PTR(-EPROBE_DEFER);
+	if (pdev->dev.driver != &bwmon_driver.driver ||
+	    !device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
+		return ERR_PTR(-EINVAL);
+
+	return platform_get_drvdata(pdev);
+}
+EXPORT_SYMBOL_GPL(qcom_npu_bwmon_get);
+
+/* Called with the NPU power lock held and the GDSC and core clocks on. */
+void qcom_npu_bwmon_set_power(struct icc_bwmon *bwmon, bool enable)
+{
+	unsigned int status;
+	int ret;
+
+	if (!bwmon)
+		return;
+
+	if (!enable) {
+		disable_irq(bwmon->irq);
+		devfreq_suspend_device(bwmon->df);
+	}
+
+	scoped_guard(mutex, &bwmon->df->lock) {
+		bwmon_disable(bwmon);
+		bwmon_clear_irq(bwmon);
+		if (enable) {
+			bwmon_clear_counters(bwmon, true);
+			bwmon_init_zones(bwmon);
+		} else {
+			/* Drain the final writes before gating the AHB clock. */
+			regmap_field_read(bwmon->regs[F_IRQ_STATUS], &status);
+		}
+		bwmon->running = enable;
+		ret = devfreq_update_target(bwmon->df, 0);
+	}
+	if (ret)
+		dev_err_ratelimited(bwmon->dev, "bandwidth update failed: %d\n", ret);
+
+	if (enable) {
+		devfreq_resume_device(bwmon->df);
+		enable_irq(bwmon->irq);
+	}
+}
+EXPORT_SYMBOL_GPL(qcom_npu_bwmon_set_power);
+#endif
 
 MODULE_AUTHOR("Krzysztof Kozlowski <krzysztof.kozlowski@linaro.org>");
 MODULE_DESCRIPTION("QCOM BWMON driver");

@@ -118,6 +118,7 @@ struct npu {
 	struct clk_bulk_data clks[NPU_CORE_CLOCKS];
 	struct clk_bulk_data post[NPU_POST_CLOCKS];
 	struct icc_bulk_data paths[2];
+	struct icc_bwmon *bwmon;
 	int irqs[3];
 	bool calibrated;
 	bool powered;

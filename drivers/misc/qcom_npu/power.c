@@ -18,6 +18,8 @@
 #include <linux/soc/qcom/qcom_aoss.h>
 #include <linux/thermal.h>
 
+#include <soc/qcom/bwmon.h>
+
 #include <dt-bindings/power/qcom,rpmhpd.h>
 
 #include "npu.h"
@@ -149,6 +151,7 @@ int npu_power_on(struct npu *npu)
 		goto put_gdsc;
 
 	npu->hw_version = readl(npu->core + NPU_HW_VERSION);
+	qcom_npu_bwmon_set_power(npu->bwmon, true);
 	npu->powered = true;
 	npu->level = 0;
 	return 0;
@@ -172,6 +175,7 @@ void npu_power_off(struct npu *npu)
 	if (!npu->powered || npu->running || npu->manual_power)
 		return;
 
+	qcom_npu_bwmon_set_power(npu->bwmon, false);
 	clk_bulk_disable_unprepare(ARRAY_SIZE(npu->clks), npu->clks);
 	npu_rm_corner(npu, 0);
 	pm_runtime_put_sync(npu->gdsc);
@@ -586,6 +590,10 @@ int npu_power_init(struct platform_device *pdev, struct npu *npu)
 	ret = devm_of_icc_bulk_get(dev, ARRAY_SIZE(npu->paths), npu->paths);
 	if (ret)
 		return ret;
+
+	npu->bwmon = qcom_npu_bwmon_get(dev);
+	if (IS_ERR(npu->bwmon))
+		return PTR_ERR(npu->bwmon);
 
 	npu->qmp = qmp_get(dev);
 	if (IS_ERR(npu->qmp))
