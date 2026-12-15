@@ -13,6 +13,7 @@
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/devm-helpers.h>
 #include <linux/err.h>
 #include <linux/export.h>
 #include <linux/interrupt.h>
@@ -59,6 +60,10 @@
 #define PROBE_TIMEOUT_MS		15000
 
 static struct icnss_priv *penv;
+
+static bool watch_boot;
+module_param(watch_boot, bool, 0444);
+MODULE_PARM_DESC(watch_boot, "Sample modem crash status during the first WLAN boot minute");
 
 unsigned long quirks = ICNSS_QUIRKS_DEFAULT;
 module_param(quirks, ulong, 0600);
@@ -498,6 +503,55 @@ static void icnss_trace_mpss_reason(const char *phase)
 			      (int)min_t(size_t, len, 100), reason);
 }
 
+/* A platform reset can precede the normal modem watchdog interrupt. */
+static void icnss_watch_boot(struct work_struct *work)
+{
+	struct icnss_priv *priv = container_of(to_delayed_work(work), struct icnss_priv,
+					       boot_watch);
+	unsigned long state = READ_ONCE(priv->state);
+	size_t len;
+
+	if (ktime_get_boottime_seconds() >= 60 || test_bit(ICNSS_FW_READY, &state) ||
+	    test_bit(ICNSS_PDR_STOPPING, &state))
+		return;
+
+	if (!priv->boot_reason) {
+		const char *reason;
+
+		reason = qcom_smem_get(QCOM_SMEM_HOST_ANY, ICNSS_MPSS_CRASH_REASON, &len);
+		if (!IS_ERR(reason) && len) {
+			priv->boot_reason = reason;
+			priv->sample_size = min(len, sizeof(priv->boot_sample));
+		}
+	}
+
+	/* The modem initializes the slot with a default watchdog message. */
+	if (priv->boot_reason) {
+		bool changed = false;
+		unsigned int i;
+
+		for (i = 0; i < priv->sample_size; i++) {
+			char ch = READ_ONCE(priv->boot_reason[i]);
+
+			if (ch != priv->boot_sample[i]) {
+				priv->boot_sample[i] = ch;
+				changed = true;
+			}
+			if (!ch)
+				break;
+		}
+		if (changed)
+			icnss_trace_mpss_reason("watch");
+	}
+
+	if (time_after_eq(jiffies, priv->next_sample)) {
+		ramoops_boot_progress("WLFW watch state=%#lx reason_slot=%u\n",
+				      state, !!priv->boot_reason);
+		priv->next_sample = jiffies + msecs_to_jiffies(200);
+	}
+	schedule_delayed_work(&priv->boot_watch, priv->boot_reason ? 1 : msecs_to_jiffies(100));
+}
+
 static irqreturn_t fw_crash_indication_handler(int irq, void *ctx)
 {
 	struct icnss_priv *priv = ctx;
@@ -633,6 +687,9 @@ static int icnss_driver_event_server_arrive(struct icnss_priv *priv,
 	ret = wlfw_msa_ready_send_sync_msg(priv);
 	if (ret < 0)
 		goto err_setup_msa;
+
+	if (watch_boot && oneplus_sm8150_machine())
+		schedule_delayed_work(&priv->boot_watch, 0);
 
 	ramoops_boot_progress("WLFW accepted MSA_READY\n");
 	pr_notice_once("WLFW accepted MSA_READY\n");
@@ -1825,6 +1882,12 @@ static int icnss_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	priv->pdev = pdev;
+	if (watch_boot && oneplus_sm8150_machine()) {
+		ret = devm_delayed_work_autocancel(dev, &priv->boot_watch, icnss_watch_boot);
+		if (ret)
+			return ret;
+		priv->next_sample = jiffies;
+	}
 	dev_set_drvdata(dev, priv);
 
 	memcpy(priv->vregs, icnss_vreg_descs, sizeof(priv->vregs));

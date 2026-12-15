@@ -175,6 +175,11 @@ struct icnss_priv {
 	struct list_head event_list;
 	spinlock_t event_lock;
 	struct work_struct event_work;
+	struct delayed_work boot_watch;
+	const char *boot_reason;
+	char boot_sample[64];
+	u8 sample_size;
+	unsigned long next_sample;
 	struct workqueue_struct *event_wq;
 	phys_addr_t msa_pa;
 	u32 msa_mem_size;
