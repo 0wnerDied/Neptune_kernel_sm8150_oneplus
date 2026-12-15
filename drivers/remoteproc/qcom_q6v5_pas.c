@@ -345,6 +345,10 @@ static bool hold_mpss_xo;
 module_param(hold_mpss_xo, bool, 0444);
 MODULE_PARM_DESC(hold_mpss_xo, "Keep the OnePlus 7 modem XO vote until shutdown");
 
+static bool hold_mpss_pds;
+module_param(hold_mpss_pds, bool, 0444);
+MODULE_PARM_DESC(hold_mpss_pds, "Keep OnePlus 7 modem power domains on at handover");
+
 static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
 {
 	struct qcom_pas *pas = container_of(q6v5, struct qcom_pas, q6v5);
@@ -360,6 +364,8 @@ static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
 		ramoops_boot_progress("MPSS keeping XO after handover\n");
 	pas->proxy_pds_retained = pas->keep_proxy_pds_on;
 	qcom_pas_pds_unvote(pas, pas->proxy_pds_retained);
+	if (pas->sm8150_mpss && pas->proxy_pds_retained)
+		ramoops_boot_progress("MPSS keeping CX and MSS after handover\n");
 }
 
 static void qcom_pas_release_proxy(struct qcom_pas *pas)
@@ -1161,8 +1167,8 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	pas = rproc->priv;
 	if (guacamole)
 		pas->proxy_level = RPMH_REGULATOR_LEVEL_TURBO;
-	pas->keep_proxy_pds_on = guacamole_slpi;
 	pas->sm8150_mpss = guacamole && of_device_is_compatible(np, "qcom,sm8150-mpss-pas");
+	pas->keep_proxy_pds_on = guacamole_slpi || (pas->sm8150_mpss && hold_mpss_pds);
 	rproc->has_iommu = of_property_present(np, "iommus");
 	if (IS_ENABLED(CONFIG_SYSFS) && guacamole) {
 		if (of_device_is_compatible(np, "qcom,sm8150-adsp-pas"))
