@@ -186,6 +186,8 @@ static int qcom_pon_reboot_notify(struct notifier_block *nb,
 	if (action == SYS_HALT || action == SYS_POWER_OFF) {
 		ret = qcom_pon_set_ps_hold_type(pon, PON_POWER_OFF_SHUTDOWN);
 	} else if (action == SYS_RESTART) {
+		bool bootloader = cmd && !strcmp(cmd, "bootloader");
+
 		if (qcom_pon_is_abnormal_restart(cmd)) {
 			dev_emerg(pon->dev,
 				  "abnormal restart '%s': warm reset to fastboot\n",
@@ -197,8 +199,10 @@ static int qcom_pon_reboot_notify(struct notifier_block *nb,
 			reboot_mode = REBOOT_WARM;
 			ret = qcom_pon_set_ps_hold_type(pon,
 							PON_POWER_OFF_WARM_RESET);
-		} else if (reboot_mode == REBOOT_WARM || oops_in_progress ||
-			   (cmd && !strcmp(cmd, "bootloader"))) {
+		} else if (reboot_mode == REBOOT_WARM || oops_in_progress || bootloader) {
+			/* Use the SCM PS_HOLD path that preserves the PON mode. */
+			if (bootloader && oneplus_sm8150_machine())
+				reboot_mode = REBOOT_WARM;
 			ret = qcom_pon_set_ps_hold_type(pon,
 							PON_POWER_OFF_WARM_RESET);
 		} else {
