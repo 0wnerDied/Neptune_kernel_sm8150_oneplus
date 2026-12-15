@@ -6,6 +6,7 @@
 
 struct qcom_bwmon_profile {
 	struct devfreq_dev_profile profile;
+	u32 average_mbps;
 	int (*read_peak)(struct device *dev, u32 *mibps);
 	void (*arm)(struct device *dev, u32 sample_ms, u32 high, u32 low);
 };

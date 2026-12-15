@@ -194,6 +194,9 @@ struct icc_bwmon {
 	unsigned int min_bw_kbps;
 	unsigned int target_kbps;
 	unsigned int current_kbps;
+	u32 average_kbps;
+	struct icc_path *path;
+	struct qcom_bwmon_profile *hw;
 	struct devfreq *df;
 	unsigned long next_sample;
 	u32 sample_ms;
@@ -690,14 +693,24 @@ static irqreturn_t bwmon_intr(int irq, void *dev_id)
 
 static int bwmon_set_bw(struct icc_bwmon *bwmon, struct dev_pm_opp *opp, u32 peak)
 {
+	u32 average = 0;
 	int ret;
 
-	if (peak == bwmon->current_kbps)
+	/* The devfreq governor votes for average traffic between peak OPPs. */
+	if (bwmon->hw)
+		average = min_t(u64, Bps_to_icc((u64)bwmon->hw->average_mbps * SZ_1M), peak);
+
+	if (peak == bwmon->current_kbps && average == bwmon->average_kbps)
 		return 0;
 
-	ret = dev_pm_opp_set_opp(bwmon->dev, opp);
-	if (!ret)
+	if (bwmon->hw)
+		ret = icc_set_bw(bwmon->path, average, peak);
+	else
+		ret = dev_pm_opp_set_opp(bwmon->dev, opp);
+	if (!ret) {
 		bwmon->current_kbps = peak;
+		bwmon->average_kbps = average;
+	}
 	return ret;
 }
 
@@ -839,6 +852,11 @@ static int bwmon_add_devfreq(struct icc_bwmon *bwmon)
 	if (ret)
 		return ret;
 
+	bwmon->path = devm_of_icc_get(dev, NULL);
+	if (IS_ERR_OR_NULL(bwmon->path))
+		return bwmon->path ? PTR_ERR(bwmon->path) : -ENODEV;
+
+	bwmon->hw = hw;
 	hw->profile.target = bwmon_target;
 	hw->read_peak = bwmon_read_peak;
 	hw->arm = bwmon_arm;

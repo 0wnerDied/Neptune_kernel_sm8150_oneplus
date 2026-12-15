@@ -16,6 +16,8 @@ struct bw_policy {
 	u32 zones[10];
 	u32 sample_ms;
 	u32 io_percent;
+	u32 bw_step;
+	u32 use_ab;
 	u32 up_scale;
 	u32 down_thres;
 	u32 guard_band_mbps;
@@ -104,14 +106,14 @@ static int bw_get_target(struct devfreq *df, unsigned long *freq)
 	ret = p->hw->read_peak(df->dev.parent, &measured);
 	if (ret == -EAGAIN) {
 		*freq = p->average * 100 / p->io_percent;
-		return 0;
-	}
-	if (ret)
+	} else if (ret) {
 		return ret;
-
-	*freq = bw_predict(p, measured, df->scaling_max_freq);
-	low = measured < MIN_MBPS ? 0 : measured * p->down_thres / 100;
-	p->hw->arm(df->dev.parent, p->sample_ms, p->high, low);
+	} else {
+		*freq = bw_predict(p, measured, df->scaling_max_freq);
+		low = measured < MIN_MBPS ? 0 : measured * p->down_thres / 100;
+		p->hw->arm(df->dev.parent, p->sample_ms, p->high, low);
+	}
+	p->hw->average_mbps = p->use_ab ? roundup(p->average, p->bw_step) : 0;
 	return 0;
 }
 
@@ -192,6 +194,8 @@ static ssize_t bw_store(struct device *dev, struct device_attribute *attr,
 		.min = (_min), .max = (_max), \
 	}
 
+BW_ATTR(bw_step, 50U, 1000U);
+BW_ATTR(use_ab, 0U, 1U);
 BW_ATTR(io_percent, 1U, 100U);
 BW_ATTR(up_scale, 0U, 500U);
 BW_ATTR(down_thres, 0U, 90U);
@@ -246,6 +250,8 @@ static DEVICE_ATTR_RW(mbps_zones);
 
 static struct attribute *bw_attrs[] = {
 	&bw_sample_ms.attr.attr,
+	&bw_bw_step.attr.attr,
+	&bw_use_ab.attr.attr,
 	&bw_io_percent.attr.attr,
 	&bw_up_scale.attr.attr,
 	&bw_down_thres.attr.attr,
@@ -281,6 +287,8 @@ struct devfreq *devm_qcom_bwmon_add(struct device *dev, struct qcom_bwmon_profil
 	p->hw = hw;
 	p->sample_ms = 4;
 	p->io_percent = io_percent;
+	p->bw_step = 190;
+	p->use_ab = 1;
 	p->idle_mbps = 400;
 	hw->profile.polling_ms = 40;
 	hw->profile.dev_groups = bw_groups;
