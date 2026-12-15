@@ -834,8 +834,8 @@ static int camss_camx_control_links(struct camss_camx *camx, void __user *arg, u
 		return -EINVAL;
 	if (copy_from_user(&info, arg, sizeof(info)))
 		return -EFAULT;
-	if (info.reserved || info.num_links <= 0 ||
-	    info.num_links > CAM_REQ_MGR_MAX_CONTROL_LINKS ||
+	/* The legacy HAL leaves the unused link-control word set to -1. */
+	if (info.num_links <= 0 || info.num_links > CAM_REQ_MGR_MAX_CONTROL_LINKS ||
 	    (info.ops != CAM_REQ_MGR_LINK_ACTIVATE && info.ops != CAM_REQ_MGR_LINK_DEACTIVATE))
 		return -EINVAL;
 
