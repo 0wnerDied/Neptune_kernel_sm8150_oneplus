@@ -171,14 +171,10 @@ static int camx_jpeg_map_plane(struct cam_crm_memory *mem, const struct camx_io_
 				       DMA_FROM_DEVICE : DMA_TO_DEVICE;
 	int ret;
 
-	out->buffer = cam_crm_mem_get(mem, io->handles[plane]);
-	if (!out->buffer)
-		return -ENOENT;
-
 	out->offset = io->offsets[plane];
 	out->length = length;
-	ret = cam_crm_mem_dma_view(out->buffer, CAM_CRM_JPEG_DMA_TOKEN, dir,
-				   out->offset, out->length, &out->dma);
+	ret = cam_crm_mem_get_view(mem, io->handles[plane], CAM_CRM_JPEG_DMA_TOKEN, dir,
+				   out->offset, out->length, &out->buffer, &out->dma);
 	if (ret)
 		return ret;
 	if (out->dma.iova > U32_MAX || length - 1 > U32_MAX - out->dma.iova)

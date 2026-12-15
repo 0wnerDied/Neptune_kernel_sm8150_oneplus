@@ -254,24 +254,21 @@ int cam_crm_mem_get_view(struct cam_crm_memory *mem, u32 handle, int token,
 	if (!cam_crm_mem_in_range(buffer, offset, len))
 		return -EINVAL;
 
-	if (buffer->direction == DMA_NONE) {
+	ret = cam_crm_mem_dma_view(buffer, token, direction, offset, len, view);
+	if (ret == -ENOENT || buffer->direction == DMA_NONE) {
+		/* The supplied handle may have been imported for a different engine. */
 		xa_for_each(&mem->buffers, index, alias) {
 			if (alias->dmabuf != buffer->dmabuf || alias == buffer)
 				continue;
-			ret = cam_crm_mem_dma_view(alias, token, direction,
-						   offset, len, view);
-			if (!ret) {
-				buffer = alias;
-				break;
-			}
+			if (cam_crm_mem_dma_view(alias, token, direction, offset, len, view))
+				continue;
+			buffer = alias;
+			ret = 0;
+			break;
 		}
-		if (buffer->direction == DMA_NONE)
-			return -EACCES;
-	} else {
-		ret = cam_crm_mem_dma_view(buffer, token, direction, offset, len, view);
-		if (ret)
-			return ret;
 	}
+	if (ret)
+		return ret;
 
 	kref_get(&buffer->ref);
 	*owner = buffer;

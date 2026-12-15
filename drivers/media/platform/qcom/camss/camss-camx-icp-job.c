@@ -259,30 +259,28 @@ static int camx_icp_set_dma(struct camx_icp_job_context *ctx, const struct camx_
 	if (!len)
 		return -EINVAL;
 
-	/* Still frames can reference the allocation made before the ICP import. */
-	if (ctx->job->bps && direction == DMA_TO_DEVICE) {
+	buffer = camx_icp_get_buffer(ctx, patch->src_handle);
+	if (IS_ERR(buffer))
+		return PTR_ERR(buffer);
+
+	ret = cam_crm_mem_dma_view(buffer, CAM_CRM_ICP_DMA_TOKEN, direction,
+				   patch->src_offset, len, &view);
+	if ((ret == -EACCES || ret == -ENOENT) && direction != DMA_BIDIRECTIONAL) {
 		struct camx_icp_job *job = ctx->job;
 
 		if (job->num_buffers == ARRAY_SIZE(job->buffers))
 			return -ENOSPC;
 		ret = cam_crm_mem_get_view(ctx->memory, patch->src_handle, CAM_CRM_ICP_DMA_TOKEN,
 					   direction, patch->src_offset, len, &buffer, &view);
-		if (ret)
-			return ret;
-		job->buffers[job->num_buffers++] = (struct camx_icp_buffer) {
-			.handle = patch->src_handle,
-			.buffer = buffer,
-		};
-	} else {
-		buffer = camx_icp_get_buffer(ctx, patch->src_handle);
-		if (IS_ERR(buffer))
-			return PTR_ERR(buffer);
-
-		ret = cam_crm_mem_dma_view(buffer, CAM_CRM_ICP_DMA_TOKEN, direction,
-					   patch->src_offset, len, &view);
-		if (ret)
-			return ret;
+		if (!ret) {
+			/* Keep the import separate from the original handle cache. */
+			job->buffers[job->num_buffers++] = (struct camx_icp_buffer) {
+				.buffer = buffer,
+			};
+		}
 	}
+	if (ret)
+		return ret;
 	if (upper_32_bits(view.iova) || len - 1 > U32_MAX - view.iova)
 		return -ERANGE;
 
