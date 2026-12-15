@@ -27,6 +27,7 @@
 #include <linux/sched/debug.h>
 #include <linux/timekeeping.h>
 #include <linux/utsname.h>
+#include <linux/workqueue.h>
 
 #define WDT_RST				0x04
 #define WDT_EN				0x08
@@ -84,6 +85,11 @@
 #define QCOM_SCM_FAST_FID(svc, cmd) \
 	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_64, \
 			   ARM_SMCCC_OWNER_SIP, ((svc) << 8) | (cmd))
+
+static unsigned int bootloader_hold_ms;
+module_param(bootloader_hold_ms, uint, 0444);
+MODULE_PARM_DESC(bootloader_hold_ms,
+		 "Keep OnePlus bootloader markers this long after init starts");
 
 static unsigned int boot_rescue_sec;
 module_param(boot_rescue_sec, uint, 0644);
@@ -427,11 +433,8 @@ void qcom_early_wdt_finish_handoff(void)
 	qcom_early_wdt_complete_boot();
 }
 
-void qcom_early_wdt_complete_boot(void)
+static void qcom_clear_bootloader_mode(void)
 {
-	if (atomic_dec_if_positive(&boot_pending))
-		return;
-
 	if (early_pon_wr_base) {
 		int ret;
 
@@ -446,6 +449,30 @@ void qcom_early_wdt_complete_boot(void)
 	if (early_imem_base)
 		writel(0, early_imem_base + IMEM_RESTART_REASON_OFF);
 	dsb(sy);
+}
+
+static void qcom_bootloader_hold_end(struct work_struct *work)
+{
+	if (!panic_in_progress())
+		qcom_clear_bootloader_mode();
+}
+
+static DECLARE_DELAYED_WORK(bootloader_hold_work, qcom_bootloader_hold_end);
+
+void qcom_early_wdt_complete_boot(void)
+{
+	if (atomic_dec_if_positive(&boot_pending))
+		return;
+
+	if (bootloader_hold_ms) {
+		ramoops_boot_progress("holding bootloader mode for %u ms\n",
+				      bootloader_hold_ms);
+		schedule_delayed_work(&bootloader_hold_work,
+				      msecs_to_jiffies(bootloader_hold_ms));
+		return;
+	}
+
+	qcom_clear_bootloader_mode();
 }
 
 void qcom_early_wdt_cancel_boot_rescue(void)
@@ -511,6 +538,9 @@ static struct notifier_block qcom_early_wdt_panic_nb = {
 static int qcom_reboot_trace(struct notifier_block *nb, unsigned long action, void *data)
 {
 	ramoops_reset_trace("prepare", action);
+	/* Drop stale markers before the reboot-mode drivers set a new target. */
+	if (bootloader_hold_ms && cancel_delayed_work_sync(&bootloader_hold_work))
+		qcom_clear_bootloader_mode();
 	return NOTIFY_DONE;
 }
 
