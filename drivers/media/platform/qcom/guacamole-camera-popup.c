@@ -353,8 +353,24 @@ static int guacamole_popup_wait_endpoint(struct guacamole_popup *motor, const u1
 			return 0;
 		if (ret)
 			return ret;
-		if (end && ktime_get_ns() >= end)
-			return 0;
+		if (end) {
+			s64 left = ktime_us_delta(ns_to_ktime(end), ktime_get());
+
+			if (left <= 0)
+				return 0;
+
+			/*
+			 * Extension starts at the closed endpoint. A new MXM1120
+			 * conversion can take 25 ms and delay the switch to fast
+			 * steps. For a partial retraction keep checking the Hall
+			 * sensor all the way through the ramp.
+			 */
+			if (open && left <= 25000 &&
+			    cal[POPUP_TRAVEL] > GUACAMOLE_POPUP_RAMP_STEPS) {
+				usleep_range(left, left + 100);
+				continue;
+			}
+		}
 
 		ret = guacamole_popup_read_hall(chan, &val);
 		if (ret)
