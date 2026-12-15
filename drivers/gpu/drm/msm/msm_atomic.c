@@ -229,6 +229,23 @@ static void msm_report_flip_timeout(struct drm_crtc *crtc)
 			    drm_crtc_vblank_count(crtc));
 }
 
+static int msm_wait_for_flip(struct drm_crtc_commit *commit, unsigned long deadline)
+{
+	unsigned long now;
+	long ret;
+
+	if (!commit || completion_done(&commit->flip_done))
+		return 0;
+
+	now = jiffies;
+	ret = wait_for_completion_interruptible_timeout(&commit->flip_done,
+			time_after(deadline, now) ? deadline - now : 0);
+	if (!ret)
+		return -EBUSY;
+
+	return ret < 0 ? ret : 0;
+}
+
 int msm_atomic_commit(struct drm_device *dev, struct drm_atomic_commit *state,
 		      bool nonblock)
 {
@@ -237,22 +254,39 @@ int msm_atomic_commit(struct drm_device *dev, struct drm_atomic_commit *state,
 	bool async_update = state->async_update;
 	int ret;
 
-	if (nonblock && !async_update) {
+	if (nonblock && !async_update && oneplus_sm8150_machine()) {
+		unsigned long deadline = jiffies + msecs_to_jiffies(100);
+		struct drm_connector_state *old_conn;
+		struct drm_connector *conn;
+		struct drm_plane_state *old_plane;
+		struct drm_plane *plane;
 		struct drm_crtc_state *old;
 		struct drm_crtc *crtc;
 		int i;
 
 		/* Legacy HWC queues the next frame before the previous transfer ends. */
 		for_each_old_crtc_in_state(state, crtc, old, i) {
-			if (!crtc->legacy_output_fence_property || !old->commit)
-				continue;
-
-			ret = wait_for_completion_interruptible_timeout(
-				&old->commit->flip_done, msecs_to_jiffies(100));
-			if (!ret)
+			ret = msm_wait_for_flip(old->commit, deadline);
+			if (ret == -EBUSY)
 				msm_report_flip_timeout(crtc);
-			if (ret <= 0)
-				return ret ?: -EBUSY;
+			if (ret)
+				return ret;
+		}
+
+		/* Detached objects can have a separate commit that completes later. */
+		for_each_old_connector_in_state(state, conn, old_conn, i) {
+			if (old_conn->crtc)
+				continue;
+			ret = msm_wait_for_flip(old_conn->commit, deadline);
+			if (ret)
+				return ret;
+		}
+		for_each_old_plane_in_state(state, plane, old_plane, i) {
+			if (old_plane->crtc)
+				continue;
+			ret = msm_wait_for_flip(old_plane->commit, deadline);
+			if (ret)
+				return ret;
 		}
 	}
 
