@@ -240,12 +240,12 @@ static int hap_start(struct pm8150b_haptics *hap, struct hap_effect *effect, u16
 	u8 rate[2];
 	int ret;
 
-	if (!hap->powered) {
+	if (!hap->powered && hap->supply) {
 		ret = regulator_enable(hap->supply);
 		if (ret)
 			return ret;
-		hap->powered = true;
 	}
+	hap->powered = true;
 
 	ret = hap_set_voltage(hap, effect->voltage, gain);
 	if (ret)
@@ -306,10 +306,12 @@ static void hap_stop(struct pm8150b_haptics *hap, bool brake)
 	ret = regmap_write(hap->map, hap->base + HAP_ENABLE, 0);
 	if (ret)
 		dev_err_ratelimited(hap->dev, "failed to disable bridge: %d\n", ret);
-	ret = regulator_disable(hap->supply);
-	if (ret)
-		dev_err_ratelimited(hap->dev, "failed to disable boost: %d\n", ret);
-	else
+	if (hap->supply) {
+		ret = regulator_disable(hap->supply);
+		if (ret)
+			dev_err_ratelimited(hap->dev, "failed to disable boost: %d\n", ret);
+	}
+	if (!ret)
 		hap->powered = false;
 	hap->active = (struct hap_effect){};
 }
@@ -570,9 +572,11 @@ static int hap_probe(struct platform_device *pdev)
 	if (!hap->map)
 		return -ENODEV;
 
-	hap->supply = devm_regulator_get(dev, "vdd");
-	if (IS_ERR(hap->supply))
-		return dev_err_probe(dev, PTR_ERR(hap->supply), "missing boost supply\n");
+	if (device_property_present(dev, "vdd-supply")) {
+		hap->supply = devm_regulator_get(dev, "vdd");
+		if (IS_ERR(hap->supply))
+			return dev_err_probe(dev, PTR_ERR(hap->supply), "missing boost supply\n");
+	}
 
 	ret = device_property_read_u32(dev, "reg", &hap->base);
 	if (ret)
