@@ -1493,6 +1493,31 @@ done_endpoint_free:
 	return ret;
 }
 
+static int imx471_detect(struct imx471 *sensor)
+{
+	unsigned int attempts = sensor->modes == imx471_guacamole_modes ? 3 : 1;
+	int ret;
+
+	for (;;) {
+		ret = imx471_power_on(sensor->dev);
+		if (ret)
+			return dev_err_probe(sensor->dev, ret, "failed to power on\n");
+
+		ret = imx471_identify_module(sensor, true);
+		if (!ret)
+			return 0;
+
+		imx471_power_off(sensor->dev);
+		if (!--attempts || (ret != -ENODEV && ret != -ENXIO &&
+				    ret != -EIO && ret != -ETIMEDOUT && ret != -EREMOTEIO))
+			return ret;
+
+		/* Allow the front module to discharge as in the vendor probe. */
+		dev_dbg(sensor->dev, "retrying front sensor identification: %d\n", ret);
+		msleep(20);
+	}
+}
+
 static int imx471_probe(struct i2c_client *client)
 {
 	struct imx471 *sensor;
@@ -1561,17 +1586,9 @@ static int imx471_probe(struct i2c_client *client)
 		return dev_err_probe(sensor->dev, PTR_ERR(sensor->regmap),
 				     "failed to initialize CCI\n");
 
-	ret = imx471_power_on(sensor->dev);
+	ret = imx471_detect(sensor);
 	if (ret)
-		return dev_err_probe(sensor->dev, ret,
-				     "failed to power on\n");
-
-	ret = imx471_identify_module(sensor, true);
-	if (ret) {
-		dev_err_probe(sensor->dev, ret, "failed to find sensor: %d\n",
-			      ret);
-		goto error_power_off;
-	}
+		return ret;
 
 	ret = imx471_attach_eeprom(sensor);
 	if (ret) {
