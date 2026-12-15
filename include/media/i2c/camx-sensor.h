@@ -112,6 +112,9 @@ static const u16 camx_sensor_hdr_regs[] = {
 	0x0202, 0x0204, 0x020e, 0x0224, 0x0216, 0x0218, 0x3fe0, 0x3fe2, 0x3fe4,
 };
 
+#define CAMX_IMX586_WB_BASE	0x0b8e
+#define CAMX_IMX586_WB_BYTES	8
+
 struct camx_sensor_exposure {
 	u16 frame;
 	u16 lines;
@@ -120,6 +123,8 @@ struct camx_sensor_exposure {
 	u16 hdr[ARRAY_SIZE(camx_sensor_hdr_regs)];
 	u8 num_hdr;
 	u8 shift;
+	bool has_wb;
+	u8 wb[CAMX_IMX586_WB_BYTES];
 };
 
 static inline int
@@ -137,6 +142,21 @@ camx_sensor_parse_exposure(enum camx_sensor_exposure_layout layout,
 		return -EINVAL;
 
 	last = write + update->count - 1;
+	exposure->has_wb = false;
+	/* IMX586 appends four white balance gains after releasing group hold. */
+	if (layout == CAMX_EXPOSURE_IMX586 && update->count >= prefix + 9 + CAMX_IMX586_WB_BYTES &&
+	    be16_to_cpu(last->addr) != 0x0104) {
+		last -= CAMX_IMX586_WB_BYTES;
+		for (unsigned int i = 0; i < CAMX_IMX586_WB_BYTES; i++) {
+			const struct camx_sensor_write *w = last + 1 + i;
+
+			if (be16_to_cpu(w->addr) != CAMX_IMX586_WB_BASE + i ||
+			    w->value_size != 1 || be16_to_cpu(w->value) > U8_MAX)
+				return -EINVAL;
+			exposure->wb[i] = be16_to_cpu(w->value);
+		}
+		exposure->has_wb = true;
+	}
 	if (be16_to_cpu(write->addr) != 0x0104 || be16_to_cpu(write->value) != 1 ||
 	    be16_to_cpu(last->addr) != 0x0104 || be16_to_cpu(last->value))
 		return -EINVAL;
@@ -223,7 +243,13 @@ static inline int camx_sensor_write_exposure(struct regmap *regmap,
 		ret = regmap_bulk_write(regmap, start, hdr_buf, len);
 	}
 	release = cci_write(regmap, CCI_REG8(0x0104), 0, NULL);
-	return ret ?: release;
+	if (ret || release)
+		return ret ?: release;
+	if (exposure->has_wb)
+		return regmap_bulk_write(regmap, CAMX_IMX586_WB_BASE, exposure->wb,
+					 sizeof(exposure->wb));
+
+	return 0;
 }
 
 static inline int
