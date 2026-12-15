@@ -237,11 +237,11 @@ int cam_crm_mem_dma_view(const struct cam_crm_buffer *buffer, int token,
 
 /*
  * CamX can submit the original allocation after importing its DMA-BUF
- * separately for the IFE. Pin the live mapping until frame completion.
+ * separately for an engine. Pin the matching import until frame completion.
  */
-int cam_crm_mem_get_output(struct cam_crm_memory *mem, u32 handle, int token,
-			   size_t offset, size_t len, struct cam_crm_buffer **owner,
-			   struct cam_crm_dma_view *view)
+int cam_crm_mem_get_view(struct cam_crm_memory *mem, u32 handle, int token,
+			 enum dma_data_direction direction, size_t offset, size_t len,
+			 struct cam_crm_buffer **owner, struct cam_crm_dma_view *view)
 {
 	struct cam_crm_buffer *buffer, *alias;
 	unsigned long index;
@@ -258,7 +258,7 @@ int cam_crm_mem_get_output(struct cam_crm_memory *mem, u32 handle, int token,
 		xa_for_each(&mem->buffers, index, alias) {
 			if (alias->dmabuf != buffer->dmabuf || alias == buffer)
 				continue;
-			ret = cam_crm_mem_dma_view(alias, token, DMA_FROM_DEVICE,
+			ret = cam_crm_mem_dma_view(alias, token, direction,
 						   offset, len, view);
 			if (!ret) {
 				buffer = alias;
@@ -268,7 +268,7 @@ int cam_crm_mem_get_output(struct cam_crm_memory *mem, u32 handle, int token,
 		if (buffer->direction == DMA_NONE)
 			return -EACCES;
 	} else {
-		ret = cam_crm_mem_dma_view(buffer, token, DMA_FROM_DEVICE, offset, len, view);
+		ret = cam_crm_mem_dma_view(buffer, token, direction, offset, len, view);
 		if (ret)
 			return ret;
 	}
@@ -276,6 +276,13 @@ int cam_crm_mem_get_output(struct cam_crm_memory *mem, u32 handle, int token,
 	kref_get(&buffer->ref);
 	*owner = buffer;
 	return 0;
+}
+
+int cam_crm_mem_get_output(struct cam_crm_memory *mem, u32 handle, int token,
+			   size_t offset, size_t len, struct cam_crm_buffer **owner,
+			   struct cam_crm_dma_view *view)
+{
+	return cam_crm_mem_get_view(mem, handle, token, DMA_FROM_DEVICE, offset, len, owner, view);
 }
 
 int cam_crm_mem_cpu_begin(const struct cam_crm_buffer *buffer,
