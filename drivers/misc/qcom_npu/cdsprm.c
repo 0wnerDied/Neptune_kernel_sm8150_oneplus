@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* CDSP resource manager messages for SM8150 CX and CPU L3. */
+/* CDSP resource manager messages for SM8150 CX, CPU L3 and cooling. */
 
 #include <linux/module.h>
 #include <linux/overflow.h>
+#include <linux/property.h>
 #include <linux/rpmsg.h>
 #include <linux/slab.h>
+#include <linux/thermal.h>
 #include <linux/unaligned.h>
 
 #include "npu.h"
@@ -17,8 +19,17 @@ enum npu_rm_feature {
 	RM_ACTIVITY_ACK = 7,
 	RM_CORNER = 8,
 	RM_CORNER_ACK = 9,
+	RM_THERMAL = 10,
 	RM_VERSION = 12,
 };
+
+enum npu_rm_cooler {
+	RM_HVX,
+	RM_CDSP,
+	RM_NUM_COOLERS,
+};
+
+#define RM_MAX_COOLING_STATE	10
 
 struct npu_rm {
 	struct rpmsg_driver driver;
@@ -36,6 +47,8 @@ struct npu_rm {
 	u32 corner;
 	u32 allowed;
 	u32 limit;
+	u16 cooling[RM_NUM_COOLERS];
+	u32 applied;
 	bool pending;
 	bool ready;
 };
@@ -67,7 +80,7 @@ static int npu_rm_send(struct npu_rm *rm, enum npu_rm_feature type, u32 value,
 	if (!ret && expected && !wait_for_completion_timeout(&rm->done, msecs_to_jiffies(1000)))
 		ret = -ETIMEDOUT;
 
-	if (ret) {
+	if (ret && type != RM_THERMAL) {
 		/* Replies have no transaction ID. Quarantine late acknowledgements. */
 		guard(spinlock_irqsave)(&rm->lock);
 		rm->expected = 0;
@@ -114,12 +127,64 @@ void npu_rm_activity(struct npu *npu, bool active)
 		schedule_work(&npu->update_work);
 }
 
+static int npu_rm_apply_cooling(struct npu_rm *rm)
+{
+	/* One packet carries the HVX and CDSP limits as little-endian halfwords. */
+	u32 value = rm->cooling[RM_HVX] | (u32)rm->cooling[RM_CDSP] << 16;
+	int ret;
+
+	lockdep_assert_held(&rm->tx);
+	if (value == rm->applied)
+		return 0;
+
+	ret = npu_rm_send(rm, RM_THERMAL, value, 0);
+	if (!ret)
+		WRITE_ONCE(rm->applied, value);
+	return ret;
+}
+
+static int npu_rm_get_max_state(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	*state = RM_MAX_COOLING_STATE;
+	return 0;
+}
+
+static int npu_rm_get_cur_state(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	struct npu_rm *rm = cdev->devdata;
+
+	*state = (u16)(READ_ONCE(rm->applied) >> (cdev->cdev_id * 16));
+	return 0;
+}
+
+static int npu_rm_set_cur_state(struct thermal_cooling_device *cdev, unsigned long state)
+{
+	struct npu_rm *rm = cdev->devdata;
+
+	if (state > RM_MAX_COOLING_STATE)
+		return -EINVAL;
+
+	guard(mutex)(&rm->tx);
+	if (!rm->rpdev)
+		return -ENODEV;
+	rm->cooling[cdev->cdev_id] = state;
+	return npu_rm_apply_cooling(rm);
+}
+
+static const struct thermal_cooling_device_ops npu_rm_cooling_ops = {
+	.get_max_state = npu_rm_get_max_state,
+	.get_cur_state = npu_rm_get_cur_state,
+	.set_cur_state = npu_rm_set_cur_state,
+};
+
 void npu_rm_ack(struct npu *npu, u32 corner)
 {
 	struct npu_rm *rm = npu->rm;
 	u32 limit;
 
 	guard(mutex)(&rm->tx);
+	/* RM_VERSION schedules this work after early thermal trips. */
+	npu_rm_apply_cooling(rm);
 	scoped_guard(spinlock_irqsave, &rm->lock) {
 		if (!rm->pending)
 			return;
@@ -195,22 +260,43 @@ static int npu_rm_receive(struct rpmsg_device *rpdev, void *data, int len, void 
 
 static int npu_rm_probe(struct rpmsg_device *rpdev)
 {
+	static const char * const names[RM_NUM_COOLERS] = {
+		[RM_HVX] = "hvx",
+		[RM_CDSP] = "cdsp",
+	};
 	struct npu_rm *rm = container_of(rpdev->dev.driver, struct npu_rm, driver.drv);
+	struct device *dev = &rpdev->dev;
+	u32 cells;
+	int i;
 
-	guard(mutex)(&rm->tx);
-	if (rm->rpdev)
-		return -EBUSY;
+	scoped_guard(mutex, &rm->tx) {
+		if (rm->rpdev)
+			return -EBUSY;
 
-	rm->l3 = rpdev->dev.of_node ? devm_of_icc_get(&rpdev->dev, NULL) : NULL;
-	if (IS_ERR(rm->l3)) {
-		dev_warn(&rpdev->dev, "CDSP L3 path unavailable: %pe\n", rm->l3);
-		rm->l3 = NULL;
+		rm->l3 = dev->of_node ? devm_of_icc_get(dev, NULL) : NULL;
+		if (IS_ERR(rm->l3)) {
+			dev_warn(dev, "CDSP L3 path unavailable: %pe\n", rm->l3);
+			rm->l3 = NULL;
+		}
+		scoped_guard(spinlock_irqsave, &rm->lock) {
+			rm->rpdev = rpdev;
+			rm->limit = 8;
+		}
+		dev_set_drvdata(dev, rm);
 	}
-	scoped_guard(spinlock_irqsave, &rm->lock) {
-		rm->rpdev = rpdev;
-		rm->limit = 8;
+
+	/* Cooling registration can invoke set_cur_state synchronously. */
+	if (device_property_read_u32(dev, "#cooling-cells", &cells) || cells != 3)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		struct thermal_cooling_device *cdev;
+
+		cdev = devm_thermal_of_cooling_device_register(dev, i, names[i], rm,
+							       &npu_rm_cooling_ops);
+		if (IS_ERR(cdev))
+			dev_warn(dev, "cannot register %s cooler: %pe\n", names[i], cdev);
 	}
-	dev_set_drvdata(&rpdev->dev, rm);
 	return 0;
 }
 
@@ -220,6 +306,8 @@ static void npu_rm_remove(struct rpmsg_device *rpdev)
 
 	guard(mutex)(&rm->tx);
 	rm->corner = 0;
+	memset(rm->cooling, 0, sizeof(rm->cooling));
+	WRITE_ONCE(rm->applied, 0);
 	scoped_guard(spinlock_irqsave, &rm->lock) {
 		rm->rpdev = NULL;
 		rm->ready = false;
