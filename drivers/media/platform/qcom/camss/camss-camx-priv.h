@@ -75,6 +75,7 @@ enum camss_camx_frame_timing {
 	CAMX_FRAME_TIMING_NORMAL,
 	CAMX_FRAME_TIMING_FLASH_FIRE,
 	CAMX_FRAME_TIMING_FLASH_OFF,
+	CAMX_FRAME_TIMING_SENSOR_NOP,
 };
 
 enum camx_ife_state {

@@ -679,6 +679,7 @@ static int camx_sensor_configure(struct camss_camx_sensor *sensor,
 
 	if (settings.request_id) {
 		struct camx_sensor_pending *pending = NULL;
+		enum camss_camx_frame_timing timing = CAMX_FRAME_TIMING_NORMAL;
 		void *entry = XA_ZERO_ENTRY;
 
 		if (settings.request_id > ULONG_MAX)
@@ -695,6 +696,8 @@ static int camx_sensor_configure(struct camss_camx_sensor *sensor,
 			memcpy(pending->writes, settings.update.writes,
 			       pending->count * sizeof(pending->writes[0]));
 			entry = pending;
+		} else if (settings.operation == CAMX_SENSOR_CONFIG_NOP) {
+			timing = CAMX_FRAME_TIMING_SENSOR_NOP;
 		}
 		ret = xa_insert(&sensor->pending, settings.request_id, entry, GFP_KERNEL_ACCOUNT);
 		if (ret) {
@@ -702,8 +705,7 @@ static int camx_sensor_configure(struct camss_camx_sensor *sensor,
 			return ret == -EBUSY ? -EALREADY : ret;
 		}
 		ret = camss_camx_stage_device_request(sensor->camx, ctx->device,
-						     settings.request_id,
-						     CAMX_FRAME_TIMING_NORMAL);
+						     settings.request_id, timing);
 		if (ret)
 			kfree(xa_erase(&sensor->pending, settings.request_id));
 		return ret;

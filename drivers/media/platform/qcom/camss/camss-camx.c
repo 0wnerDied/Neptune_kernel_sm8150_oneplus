@@ -57,6 +57,7 @@ struct camss_camx_request {
 	u64 id;
 	u64 capture_sof;
 	s32 fault_device;
+	s32 nop_sensor;
 	DECLARE_BITMAP(ready, CAM_CRM_MAX_HANDLES);
 	DECLARE_BITMAP(applied, CAM_CRM_MAX_HANDLES);
 	DECLARE_BITMAP(apply_early, CAM_CRM_MAX_HANDLES);
@@ -635,6 +636,9 @@ int camss_camx_stage_device_request(struct camss_camx *camx, s32 device, u64 req
 	if (__test_and_set_bit(slot, req->ready))
 		return -EALREADY;
 
+	if (timing == CAMX_FRAME_TIMING_SENSOR_NOP)
+		req->nop_sensor = device;
+
 	/* Leave an idle SOF before firing and settle for another after OFF. */
 	if (timing == CAMX_FRAME_TIMING_FLASH_OFF) {
 		__set_bit(slot, req->apply_early);
@@ -895,6 +899,29 @@ static bool camss_camx_assign_pair(struct camss_camx_link *link,
 	return false;
 }
 
+/*
+ * An empty sensor packet has no register latency. Only fill the next idle
+ * slot when every other device can still meet its own pipeline delay.
+ */
+static bool camss_camx_can_fill_sof(const struct camss_camx_link *link,
+				    const struct camss_camx_request *req)
+{
+	if (!req->nop_sensor || req->extra_sofs || !link->request_floor ||
+	    link->delay != 2 || link->peer || link->ife->hfr.period ||
+	    !(link->ife->paths & BIT(VFE_LINE_PIX)) ||
+	    !list_is_first(&req->node, &link->requests))
+		return false;
+
+	for (unsigned int i = 0; i < link->num_devices; i++) {
+		const struct camss_camx_handle *dev = link->devices[i];
+
+		if (dev->timing && dev->delay > 1 && dev->id != req->nop_sensor)
+			return false;
+	}
+
+	return true;
+}
+
 static void camss_camx_apply_timing(struct camss_camx *camx, struct camss_camx_link *link,
 				    bool assign_pairs)
 {
@@ -903,6 +930,8 @@ static void camss_camx_apply_timing(struct camss_camx *camx, struct camss_camx_l
 	struct camss_camx_request *req;
 
 	list_for_each_entry(req, &link->requests, node) {
+		bool fill = false;
+
 		if (!camss_camx_request_ready(link, req))
 			break;
 		if (req->mode == CAMX_REQUEST_SYNCHRONIZED &&
@@ -912,6 +941,9 @@ static void camss_camx_apply_timing(struct camss_camx *camx, struct camss_camx_l
 			if (req->mode == CAMX_REQUEST_SYNCHRONIZED) {
 				if (!assign_pairs || !camss_camx_assign_pair(link, req, next_sof))
 					break;
+			} else if (camss_camx_can_fill_sof(link, req)) {
+				req->capture_sof = (u64)link->sof + 1;
+				fill = true;
 			} else if (link->delay) {
 				req->capture_sof = next_sof + req->extra_sofs;
 			} else {
@@ -928,6 +960,8 @@ static void camss_camx_apply_timing(struct camss_camx *camx, struct camss_camx_l
 			unsigned int delay = dev->delay + test_bit(slot, req->apply_early);
 			int ret;
 
+			if (fill && dev->id == req->nop_sensor)
+				delay = 1;
 			if (!dev->timing || test_bit(slot, req->applied) ||
 			    req->capture_sof != (u64)link->sof + delay)
 				continue;
