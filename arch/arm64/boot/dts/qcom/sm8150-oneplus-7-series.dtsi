@@ -2872,6 +2872,7 @@
 
 	glink-edge {
 		fastrpc {
+			qcom,intents = <100 64>;
 			memory-region = <&adsp_rpc_remote_heap_mem>;
 			qcom,vmids = <QCOM_SCM_VMID_HLOS QCOM_SCM_VMID_MSS_MSA
 				      QCOM_SCM_VMID_SSC_Q6 QCOM_SCM_VMID_ADSP_Q6>;
@@ -2910,6 +2911,11 @@
 				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
 			};
 		};
+
+		qrtr {
+			qcom,glink-channels = "IPCRTR";
+			qcom,intents = <2048 5>, <8192 3>, <17408 2>;
+		};
 	};
 };
 
@@ -2935,6 +2941,8 @@
 		};
 
 		fastrpc {
+			qcom,intents = <100 64>;
+
 			compute-cb@1 {
 				dma-coherent;
 				oneplus,sm8150-v1-iommus =
@@ -2991,6 +2999,20 @@
 					<&apps_smmu 0x8 0x3460>;
 			};
 		};
+
+		qrtr {
+			qcom,glink-channels = "IPCRTR";
+			qcom,intents = <2048 5>, <8192 3>, <17408 2>;
+		};
+	};
+};
+
+&remoteproc_mpss {
+	glink-edge {
+		qrtr {
+			qcom,glink-channels = "IPCRTR";
+			qcom,intents = <2048 5>, <8192 3>, <17408 2>;
+		};
 	};
 };
 
@@ -3023,6 +3045,7 @@
 
 		fastrpc {
 			compatible = "qcom,sm8150-sdsp-fastrpc", "qcom,fastrpc";
+			qcom,intents = <100 64>;
 			#address-cells = <2>;
 			#size-cells = <2>;
 
@@ -3044,6 +3067,11 @@
 				qcom,nsessions = <4>;
 				dma-coherent;
 			};
+		};
+
+		qrtr {
+			qcom,glink-channels = "IPCRTR";
+			qcom,intents = <2048 5>, <8192 3>, <17408 2>;
 		};
 	};
 };
