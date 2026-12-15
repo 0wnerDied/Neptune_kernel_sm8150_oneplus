@@ -426,8 +426,11 @@ static int camx_icp_cdm_array(struct camx_icp_job_context *ctx, struct camx_icp_
 			return -EINVAL;
 
 		ret = camx_icp_cdm_program(ctx, patch, len, &program->address);
-		if (ret)
+		if (ret) {
+			pr_warn_ratelimited("camss: ICP program %u type %u bytes %zu failed: %d\n",
+					    i, type, len, ret);
 			return ret;
+		}
 	}
 
 	return 0;
@@ -688,8 +691,11 @@ static int camx_icp_image_set(struct camx_icp_job_context *ctx,
 			int ret = camx_icp_image_plane(ctx, &formats[i], &ports[i], buffer,
 						      offset + i * sizeof(*buffer), plane, dir);
 
-			if (ret)
+			if (ret) {
+				pr_warn_ratelimited("camss: ICP image port %u plane %u failed: %d\n",
+						    i, plane, ret);
 				return ret;
+			}
 		}
 		if (!buffer->planes[0] && (!i || buffer->planes[1]))
 			return -EINVAL;
@@ -1336,6 +1342,11 @@ int camx_icp_queue_frame(struct camx_icp_device *dev, struct cam_crm_memory *mem
 	if (ret)
 		goto fail;
 	if (bitmap_weight(ctx.applied, packet->header.num_patches) != packet->header.num_patches) {
+		unsigned int index = find_first_zero_bit(ctx.applied, packet->header.num_patches);
+
+		pr_warn_ratelimited("camss: ICP unused patch %u of %u at offset %u\n",
+				    index, packet->header.num_patches,
+				    packet->patches[index].dst_offset);
 		ret = -EOPNOTSUPP;
 		goto fail;
 	}
