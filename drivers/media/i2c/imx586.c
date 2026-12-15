@@ -54,6 +54,10 @@
 #define IMX586_VDIG_LOAD_UA	1100000
 #define IMX586_SETTLE_US		1000
 
+#define IMX586_LRC_OFFSET	0x0afa
+#define IMX586_LRC_LEFT		0x7510
+#define IMX586_LRC_RIGHT	0x7600
+#define IMX586_LRC_BANK_SIZE	192
 #define IMX586_EEPROM_SIZE	(SZ_4K + SZ_8K)
 
 #define IMX586_FIRMWARE		"sony/imx586-guacamole.bin"
@@ -565,6 +569,41 @@ bool imx586_camx_mode_ready(struct v4l2_subdev *sd)
 	return sensor->camx_state >= CAMX_SENSOR_CONFIGURED && !sensor->camx_needs_mode;
 }
 
+static int imx586_write_lrc(struct imx586 *sensor, const u8 *digest)
+{
+	u8 *data __free(kfree) = NULL;
+	u8 values[2 * IMX586_LRC_BANK_SIZE];
+	const size_t bytes = sizeof(values) * CAMX_SENSOR_FW_BYTE_WRITE_SIZE;
+	unsigned int i;
+	int ret;
+
+	if (sensor->standalone || sensor->camx_state != CAMX_SENSOR_CONFIGURED ||
+	    !sensor->otp)
+		return -EOPNOTSUPP;
+
+	/* The CamX lease keeps the module powered during the calibration read. */
+	ret = regmap_bulk_read(sensor->eeprom, IMX586_LRC_OFFSET, values, sizeof(values));
+	if (ret)
+		return ret;
+
+	data = kmalloc(bytes, GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+
+	for (i = 0; i < ARRAY_SIZE(values); i++) {
+		u8 *entry = data + i * CAMX_SENSOR_FW_BYTE_WRITE_SIZE;
+		u16 base = i < IMX586_LRC_BANK_SIZE ? IMX586_LRC_LEFT : IMX586_LRC_RIGHT;
+
+		put_unaligned_be16(base + i % IMX586_LRC_BANK_SIZE, entry);
+		entry[2] = values[i];
+	}
+
+	if (!camx_sensor_byte_settings_match(data, bytes, digest))
+		return -EOPNOTSUPP;
+
+	return camx_sensor_write_byte_settings(sensor->regmap, data, bytes);
+}
+
 int imx586_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config,
 			  const u8 digest[SHA256_DIGEST_SIZE])
 {
@@ -597,6 +636,8 @@ int imx586_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 	}
 
 	mode = camx_sensor_match_mode(imx586_modes, ARRAY_SIZE(imx586_modes), digest);
+	if (!mode && config == CAMX_SENSOR_CONFIG_MODE)
+		return imx586_write_lrc(sensor, digest);
 	if (!mode || (sensor->standalone && mode == &imx586_modes[IMX586_MODE_QHDR]))
 		return -EOPNOTSUPP;
 
