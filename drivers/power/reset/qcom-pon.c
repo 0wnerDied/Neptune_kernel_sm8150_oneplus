@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 // Copyright (c) 2017-18 Linaro Limited
 // Copyright (c) 2012-2020, The Linux Foundation. All rights reserved.
+// Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
 
 #include <linux/delay.h>
 #include <linux/errno.h>
@@ -299,6 +300,9 @@ static const char * const qcom_poff_names[] = {
 	[37] = "Triggered from S3_RESET_PBS_WATCHDOG_TO",
 	[38] = "Triggered from S3_RESET_PBS_NACK",
 	[39] = "Triggered from S3_RESET_KPDPWR_ANDOR_RESIN",
+	[42] = "Triggered from RAW_XVDD_RB_OCCURRED",
+	[43] = "Triggered from RAW_DVDD_RB_OCCURRED",
+	[44] = "Triggered from IMMEDIATE_XVDD_SHUTDOWN S2 Reset",
 };
 
 static int qcom_pon_legend(char *buf, const char *title,
@@ -409,6 +413,9 @@ static int qcom_pon_register_reasons(struct qcom_pon *pon, const u8 *reason)
 	} else if (reason[7] & BIT(5)) {
 		pon->poff_reason = reason[10];
 		pon->poff_base = 32;
+	} else if (reason[7] & GENMASK(4, 2)) {
+		pon->poff_reason = reason[7];
+		pon->poff_base = 40;
 	}
 
 	scoped_guard(mutex, &qcom_pon_lock) {
