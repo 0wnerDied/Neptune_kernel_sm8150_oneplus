@@ -1005,8 +1005,8 @@ static int add_ipu_page(struct f2fs_io_info *fio, struct bio **bio,
 	return ret;
 }
 
-void f2fs_submit_merged_ipu_write(struct f2fs_sb_info *sbi,
-					struct bio **bio, struct folio *folio)
+static struct bio *take_merged_ipu_bio(struct f2fs_sb_info *sbi,
+				       struct bio **bio, struct folio *folio)
 {
 	enum temp_type temp;
 	bool found = false;
@@ -1055,12 +1055,32 @@ void f2fs_submit_merged_ipu_write(struct f2fs_sb_info *sbi,
 		f2fs_up_write(&io->bio_list_lock);
 	}
 
-	if (found)
-		f2fs_submit_write_bio(sbi, target, DATA);
 	if (bio && *bio) {
 		bio_put(*bio);
 		*bio = NULL;
 	}
+	return found ? target : NULL;
+}
+
+void f2fs_submit_merged_ipu_write(struct f2fs_sb_info *sbi,
+				  struct bio **bio, struct folio *folio)
+{
+	struct bio *target = take_merged_ipu_bio(sbi, bio, folio);
+
+	if (target)
+		f2fs_submit_write_bio(sbi, target, DATA);
+}
+
+void f2fs_drop_merged_ipu_write(struct f2fs_sb_info *sbi, struct bio **bio)
+{
+	struct bio *target = take_merged_ipu_bio(sbi, bio, NULL);
+
+	if (!target)
+		return;
+
+	/* Unsubmitted bios have no latency sample or block layer completion. */
+	target->bi_status = BLK_STS_IOERR;
+	f2fs_write_end_bio(target);
 }
 
 void f2fs_submit_all_merged_ipu_writes(struct f2fs_sb_info *sbi)
