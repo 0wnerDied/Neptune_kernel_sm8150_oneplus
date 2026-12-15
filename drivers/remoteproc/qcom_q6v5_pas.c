@@ -30,6 +30,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/pstore_ram.h>
 #include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/regulator/consumer.h>
@@ -127,6 +128,7 @@ struct qcom_pas {
 	unsigned int proxy_level;
 	bool keep_proxy_pds_on;
 	bool proxy_pds_retained;
+	bool sm8150_mpss;
 
 	const char *dtb_firmware_name;
 	int pas_id;
@@ -481,6 +483,29 @@ clear_firmware:
 	return ret;
 }
 
+static int qcom_pas_sm8150_mpss_shutdown(struct qcom_pas *pas)
+{
+	int ret;
+
+	/* The modem may have dropped its own votes before the watchdog. */
+	ramoops_reset_trace("mpss-proxy", pas->pas_id);
+	ret = qcom_pas_pds_enable(pas, pas->proxy_pds, pas->proxy_pd_count);
+	if (ret)
+		return ret;
+
+	ret = clk_prepare_enable(pas->xo);
+	if (ret)
+		goto unvote;
+
+	ramoops_reset_trace("mpss-shutdown", pas->pas_id);
+	ret = qcom_pas_shutdown(pas->pas_id);
+	ramoops_reset_trace("mpss-shutdown-done", ret);
+	clk_disable_unprepare(pas->xo);
+unvote:
+	qcom_pas_pds_unvote(pas, false);
+	return ret;
+}
+
 static int qcom_pas_stop(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
@@ -491,7 +516,10 @@ static int qcom_pas_stop(struct rproc *rproc)
 	if (ret == -ETIMEDOUT)
 		dev_err(pas->dev, "timed out on wait\n");
 
-	ret = qcom_pas_shutdown(pas->pas_id);
+	if (pas->sm8150_mpss)
+		ret = qcom_pas_sm8150_mpss_shutdown(pas);
+	else
+		ret = qcom_pas_shutdown(pas->pas_id);
 	if (ret && pas->decrypt_shutdown)
 		ret = qcom_pas_shutdown_poll_decrypt(pas);
 
@@ -1124,6 +1152,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	if (guacamole)
 		pas->proxy_level = RPMH_REGULATOR_LEVEL_TURBO;
 	pas->keep_proxy_pds_on = guacamole_slpi;
+	pas->sm8150_mpss = guacamole && of_device_is_compatible(np, "qcom,sm8150-mpss-pas");
 	rproc->has_iommu = of_property_present(np, "iommus");
 	if (IS_ENABLED(CONFIG_SYSFS) && guacamole) {
 		if (of_device_is_compatible(np, "qcom,sm8150-adsp-pas"))
@@ -1215,7 +1244,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
 
 	/* Keep the modem at subsys0 regardless of DSP probe order. */
 	if (legacy_dsp != QCOM_PAS_LEGACY_NONE ||
-	    (guacamole && of_device_is_compatible(np, "qcom,sm8150-mpss-pas"))) {
+	    pas->sm8150_mpss) {
 		pas->subsys = qcom_subsys_modem_register(rproc, legacy_dsp);
 		if (IS_ERR(pas->subsys)) {
 			ret = PTR_ERR(pas->subsys);
