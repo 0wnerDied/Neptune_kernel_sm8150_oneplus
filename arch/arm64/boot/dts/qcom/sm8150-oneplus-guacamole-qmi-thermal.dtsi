@@ -79,6 +79,8 @@
 				map-vdd {
 					trip = <&cpu17_cold>;
 					cooling-device =
+						<&cx_cdev THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&ebi_cdev THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
 						<&modem0_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
 						<&adsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
 						<&cdsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
@@ -101,6 +103,8 @@
 				map-vdd {
 					trip = <&gpuss0_cold>;
 					cooling-device =
+						<&cx_cdev THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&ebi_cdev THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
 						<&modem0_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
 						<&adsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
 						<&cdsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
@@ -123,6 +127,8 @@
 				map-vdd {
 					trip = <&camera_cold>;
 					cooling-device =
+						<&cx_cdev THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&ebi_cdev THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
 						<&modem0_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
 						<&adsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
 						<&cdsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
@@ -145,6 +151,8 @@
 				map-vdd {
 					trip = <&mdms_cold>;
 					cooling-device =
+						<&cx_cdev THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&ebi_cdev THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
 						<&modem0_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
 						<&adsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
 						<&cdsp_vdd THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
@@ -173,5 +181,15 @@
 				};
 			};
 		};
+	};
+};
+
+&aoss_qmp {
+	cx_cdev: cx {
+		#cooling-cells = <2>;
+	};
+
+	ebi_cdev: ebi {
+		#cooling-cells = <2>;
 	};
 };
