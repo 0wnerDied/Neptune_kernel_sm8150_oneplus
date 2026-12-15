@@ -29,6 +29,7 @@
 #include <drm/drm_mode.h>
 #include <drm/drm_modeset_lock.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_property.h>
 #include <drm/drm_rect.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_self_refresh_helper.h>
@@ -838,6 +839,68 @@ static int _dpu_crtc_check_and_setup_lm_bounds(struct drm_crtc *crtc,
 	return 0;
 }
 
+/* SDE_DSPP_PCC_V4 uses the arm64 drm_msm_pcc layout, including tail padding. */
+struct dpu_sde_pcc {
+	u64 flags;
+	struct {
+		u32 c, r, g, b, rg, gb, rb, rgb;
+	} channel[3];
+	struct {
+		u32 rr, gg, bb;
+	} square[3];
+	u32 padding;
+};
+
+static_assert(sizeof(struct dpu_sde_pcc) == 144);
+
+static int dpu_crtc_check_sde_pcc(const struct dpu_crtc_state *cstate)
+{
+	const struct dpu_sde_pcc *pcc;
+
+	if (!cstate->legacy_pcc)
+		return 0;
+	if (cstate->base.ctm)
+		return -EINVAL;
+
+	pcc = cstate->legacy_pcc->data;
+	if (pcc->flags)
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+static u32 dpu_crtc_scale_sde_pcc(u32 value, u16 gain)
+{
+	s64 coefficient = sign_extend32(value, 17);
+
+	return div_s64(coefficient * gain, MSM_DPU_PCC_IDENTITY) & GENMASK(17, 0);
+}
+
+static void dpu_crtc_load_sde_pcc(const struct dpu_sde_pcc *pcc,
+				  struct msm_dpu_dc_dimming dc, struct dpu_hw_pcc_cfg *cfg)
+{
+	struct dpu_hw_pcc_coeff *linear[] = { &cfg->r, &cfg->g, &cfg->b };
+	const u16 gains[] = { dc.r_pcc, dc.g_pcc, dc.b_pcc };
+	unsigned int i;
+
+	/* Scale all terms of each output polynomial by the same DC gain. */
+	for (i = 0; i < ARRAY_SIZE(linear); i++) {
+		u16 gain = dc.enable ? gains[i] : MSM_DPU_PCC_IDENTITY;
+
+		linear[i]->r = dpu_crtc_scale_sde_pcc(pcc->channel[i].r, gain);
+		linear[i]->g = dpu_crtc_scale_sde_pcc(pcc->channel[i].g, gain);
+		linear[i]->b = dpu_crtc_scale_sde_pcc(pcc->channel[i].b, gain);
+		cfg->extra[0][i] = dpu_crtc_scale_sde_pcc(pcc->channel[i].c, gain);
+		cfg->extra[1][i] = dpu_crtc_scale_sde_pcc(pcc->channel[i].rg, gain);
+		cfg->extra[2][i] = dpu_crtc_scale_sde_pcc(pcc->channel[i].rb, gain);
+		cfg->extra[3][i] = dpu_crtc_scale_sde_pcc(pcc->channel[i].gb, gain);
+		cfg->extra[4][i] = dpu_crtc_scale_sde_pcc(pcc->channel[i].rgb, gain);
+		cfg->extra[5][i] = dpu_crtc_scale_sde_pcc(pcc->square[i].rr, gain);
+		cfg->extra[6][i] = dpu_crtc_scale_sde_pcc(pcc->square[i].gg, gain);
+		cfg->extra[7][i] = dpu_crtc_scale_sde_pcc(pcc->square[i].bb, gain);
+	}
+}
+
 static u32 _dpu_crtc_scale_ctm_pcc(u64 ctm_val, u16 gain)
 {
 	u64 sign = ctm_val & BIT_ULL(63);
@@ -859,6 +922,11 @@ static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
 	u16 b_gain = dc.enable ? dc.b_pcc : MSM_DPU_PCC_IDENTITY;
 
 	memset(cfg, 0, sizeof(*cfg));
+	cfg->extended = !!_dpu_crtc_get_kms(state->crtc)->legacy_pcc;
+	if (to_dpu_crtc_state(state)->legacy_pcc) {
+		dpu_crtc_load_sde_pcc(to_dpu_crtc_state(state)->legacy_pcc->data, dc, cfg);
+		return;
+	}
 
 	if (!state->ctm) {
 		cfg->r.r = r_gain;
@@ -922,7 +990,7 @@ static void dpu_crtc_program_pcc(struct drm_crtc *crtc,
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
 	struct dpu_crtc_mixer *mixer = cstate->mixers;
 	struct dpu_hw_pcc_cfg cfg;
-	bool enable_pcc = state->ctm || dc.enable;
+	bool enable_pcc = state->ctm || cstate->legacy_pcc || dc.enable;
 	int i;
 
 	if (enable_pcc)
@@ -1145,6 +1213,7 @@ static void dpu_crtc_destroy_state(struct drm_crtc *crtc,
 
 	DRM_DEBUG_ATOMIC("crtc%d\n", crtc->base.id);
 
+	drm_property_blob_put(cstate->legacy_pcc);
 	__drm_atomic_helper_crtc_destroy_state(state);
 
 	if (dpu_crtc_state_cache)
@@ -1563,6 +1632,8 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 
 	/* duplicate base helper */
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
+	if (cstate->legacy_pcc)
+		drm_property_blob_get(cstate->legacy_pcc);
 	cstate->seamless_mode_switch = false;
 
 	return &cstate->base;
@@ -1855,7 +1926,7 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm || crtc_state->gamma_lut ||
+	if (crtc_state->ctm || crtc_state->gamma_lut || to_dpu_crtc_state(crtc_state)->legacy_pcc ||
 	    (dpu_kms->plane_cust && has_dsi &&
 	     dpu_kms->catalog->dspp_count >= topology.num_lm))
 		topology.num_dspp = topology.num_lm;
@@ -2171,6 +2242,10 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		drm_atomic_get_old_crtc_state(state, crtc);
 	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
 
+	rc = dpu_crtc_check_sde_pcc(cstate);
+	if (rc)
+		return rc;
+
 	if (old_crtc_state && old_crtc_state->active && crtc_state->active &&
 	    !crtc_state->active_changed && !crtc_state->connectors_changed &&
 	    !crtc_state->color_mgmt_changed && crtc_state->mode_changed) {
@@ -2199,6 +2274,18 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		rc = dpu_crtc_assign_resources(crtc, crtc_state);
 		if (rc < 0)
 			return rc;
+	}
+
+	if (crtc_state->enable && cstate->legacy_pcc) {
+		if (!cstate->num_mixers)
+			return -EOPNOTSUPP;
+		for (unsigned int i = 0; i < cstate->num_mixers; i++) {
+			struct dpu_hw_dspp *dspp = cstate->mixers[i].hw_dspp;
+
+			if (!dspp || !dspp->ops.setup_pcc ||
+			    dspp->cap->sblk->pcc.version != 0x40000)
+				return -EOPNOTSUPP;
+		}
 	}
 
 	if (crtc_state->planes_changed || crtc_state->zpos_changed) {
@@ -2559,8 +2646,23 @@ static int dpu_crtc_perf_index(struct drm_crtc *crtc, struct drm_property *prope
 static int dpu_crtc_atomic_set_property(struct drm_crtc *crtc, struct drm_crtc_state *state,
 					struct drm_property *property, u64 val)
 {
-	int idx = dpu_crtc_perf_index(crtc, property);
+	int idx;
 
+	if (property == _dpu_crtc_get_kms(crtc)->legacy_pcc) {
+		bool replaced = false;
+		int ret;
+
+		if (val > U32_MAX)
+			return -EINVAL;
+		ret = drm_property_replace_blob_from_id(crtc->dev,
+							&to_dpu_crtc_state(state)->legacy_pcc,
+							val, -1, sizeof(struct dpu_sde_pcc), -1,
+							&replaced);
+		state->color_mgmt_changed |= replaced;
+		return ret;
+	}
+
+	idx = dpu_crtc_perf_index(crtc, property);
 	if (idx < 0)
 		return idx;
 
@@ -2573,8 +2675,16 @@ static int dpu_crtc_atomic_set_property(struct drm_crtc *crtc, struct drm_crtc_s
 static int dpu_crtc_atomic_get_property(struct drm_crtc *crtc, const struct drm_crtc_state *state,
 					struct drm_property *property, u64 *val)
 {
-	int idx = dpu_crtc_perf_index(crtc, property);
+	int idx;
 
+	if (property == _dpu_crtc_get_kms(crtc)->legacy_pcc) {
+		const struct drm_property_blob *blob = to_dpu_crtc_state(state)->legacy_pcc;
+
+		*val = blob ? blob->base.id : 0;
+		return 0;
+	}
+
+	idx = dpu_crtc_perf_index(crtc, property);
 	if (idx < 0)
 		return idx;
 
@@ -2833,6 +2943,15 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 
 		for (i = 0; i < DPU_SDE_PERF_COUNT; i++)
 			drm_object_attach_property(&crtc->base, dpu_kms->legacy_perf[i], 0);
+
+		if (dpu_kms->catalog == &dpu_sm8150_cfg) {
+			if (!dpu_kms->legacy_pcc)
+				dpu_kms->legacy_pcc = drm_property_create(dev, DRM_MODE_PROP_BLOB,
+									  "SDE_DSPP_PCC_V4", 0);
+			if (!dpu_kms->legacy_pcc)
+				return ERR_PTR(-ENOMEM);
+			drm_object_attach_property(&crtc->base, dpu_kms->legacy_pcc, 0);
+		}
 	}
 
 	spin_lock_init(&dpu_crtc->spin_lock);

@@ -14,6 +14,8 @@
 /* DSPP_PCC */
 #define PCC_EN BIT(0)
 #define PCC_DIS 0
+#define PCC_C_OFF 0x04
+#define PCC_RG_OFF 0x34
 #define PCC_RED_R_OFF 0x10
 #define PCC_RED_G_OFF 0x1C
 #define PCC_RED_B_OFF 0x28
@@ -71,6 +73,19 @@ static void dpu_setup_dspp_pcc(struct dpu_hw_dspp *ctx,
 	DPU_REG_WRITE(&ctx->hw, base + PCC_BLUE_R_OFF, cfg->b.r);
 	DPU_REG_WRITE(&ctx->hw, base + PCC_BLUE_G_OFF, cfg->b.g);
 	DPU_REG_WRITE(&ctx->hw, base + PCC_BLUE_B_OFF, cfg->b.b);
+
+	if (cfg->extended) {
+		unsigned int i, j;
+
+		/* Clear stale terms too when switching back to a linear CTM. */
+		for (i = 0; i < ARRAY_SIZE(cfg->extra); i++) {
+			u32 offset = i ? PCC_RG_OFF + (i - 1) * sizeof(cfg->extra[0]) : PCC_C_OFF;
+
+			for (j = 0; j < ARRAY_SIZE(cfg->extra[i]); j++)
+				DPU_REG_WRITE(&ctx->hw, base + offset + j * sizeof(u32),
+					      cfg->extra[i][j]);
+		}
+	}
 
 	DPU_REG_WRITE(&ctx->hw, base, PCC_EN);
 }

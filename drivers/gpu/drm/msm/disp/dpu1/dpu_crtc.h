@@ -207,6 +207,7 @@ struct dpu_crtc {
  * struct dpu_crtc_state - dpu container for atomic crtc state
  * @base: Base drm crtc state structure
  * @legacy_perf: SDE clock in Hz and bandwidth requests in bytes per second
+ * @legacy_pcc: Reference to the active SDE PCC v4 coefficient blob
  * @legacy_split_bw: the composer supplied separate LLCC or DRAM votes
  * @lm_bounds     : LM boundaries based on current mode full resolution, no ROI.
  *                  Origin top left of CRTC.
@@ -234,6 +235,7 @@ struct dpu_crtc_state {
 	struct drm_crtc_state base;
 
 	u64 legacy_perf[DPU_SDE_PERF_COUNT];
+	struct drm_property_blob *legacy_pcc;
 	struct drm_rect lm_bounds[CRTC_DUAL_MIXERS];
 
 	unsigned long input_fence_deadline;

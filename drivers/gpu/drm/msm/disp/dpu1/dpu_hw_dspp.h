@@ -26,11 +26,15 @@ struct dpu_hw_pcc_coeff {
  * @r: red coefficients.
  * @g: green coefficients.
  * @b: blue coefficients.
+ * @extended: program the additional PCC v4 coefficients
+ * @extra: constant, mixed and squared terms in register order
  */
 struct dpu_hw_pcc_cfg {
 	struct dpu_hw_pcc_coeff r;
 	struct dpu_hw_pcc_coeff g;
 	struct dpu_hw_pcc_coeff b;
+	bool extended;
+	u32 extra[8][3];
 };
 
 #define DPU_GAMMA_LUT_SIZE 1024
