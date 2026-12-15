@@ -47,6 +47,7 @@ struct dpu_core_perf_tune {
 
 /**
  * struct dpu_core_perf - definition of core performance context
+ * @lock: serialize shared interconnect and clock requests across CRTCs
  * @perf_cfg: Platform-specific performance configuration
  * @core_clk_rate: current core clock rate
  * @max_core_clk_rate: maximum allowable core clock rate
@@ -57,6 +58,7 @@ struct dpu_core_perf_tune {
  * @fix_core_ab_vote: fixed core ab vote in KBps used in mode 2
  */
 struct dpu_core_perf {
+	struct mutex lock; /* Nested inside per-CRTC commit locks. */
 	const struct dpu_perf_cfg *perf_cfg;
 	u64 core_clk_rate;
 	u64 max_core_clk_rate;

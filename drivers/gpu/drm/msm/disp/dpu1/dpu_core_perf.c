@@ -124,8 +124,9 @@ static void dpu_core_perf_aggregate(struct drm_crtc *crtc,
 	drm_for_each_crtc(tmp_crtc, crtc->dev) {
 		if (tmp_crtc->enabled &&
 		    curr_client_type == dpu_crtc_get_client_type(tmp_crtc)) {
+			/* Other CRTCs may still be scanning out their previous frame. */
 			const struct dpu_core_perf_params *cur = tmp_crtc == crtc ? vote :
-				&to_dpu_crtc_state(tmp_crtc->state)->new_perf;
+				&to_dpu_crtc(tmp_crtc)->cur_perf;
 
 			perf->max_per_pipe_ib = max(perf->max_per_pipe_ib,
 						    cur->max_per_pipe_ib);
@@ -254,6 +255,7 @@ void dpu_core_perf_crtc_release_bw(struct drm_crtc *crtc)
 
 	/* Release the bandwidth */
 	if (kms->perf.enable_bw_release) {
+		guard(mutex)(&kms->perf.lock);
 		trace_dpu_cmd_release_bw(crtc->base.id);
 		DRM_DEBUG_ATOMIC("Release BW crtc=%d\n", crtc->base.id);
 		dpu_crtc->cur_perf.bw_ctl = 0;
@@ -262,11 +264,10 @@ void dpu_core_perf_crtc_release_bw(struct drm_crtc *crtc)
 	}
 }
 
-static u64 _dpu_core_perf_get_core_clk_rate(struct dpu_kms *kms)
+static u64 _dpu_core_perf_get_core_clk_rate(struct dpu_kms *kms,
+					    struct drm_crtc *target, u64 clk_rate)
 {
-	u64 clk_rate;
 	struct drm_crtc *crtc;
-	struct dpu_crtc_state *dpu_cstate;
 
 	if (kms->perf.perf_tune.mode == DPU_PERF_MODE_FIXED)
 		return kms->perf.fix_core_clk_rate;
@@ -274,13 +275,9 @@ static u64 _dpu_core_perf_get_core_clk_rate(struct dpu_kms *kms)
 	if (kms->perf.perf_tune.mode == DPU_PERF_MODE_MINIMUM)
 		return kms->perf.max_core_clk_rate;
 
-	clk_rate = 0;
 	drm_for_each_crtc(crtc, kms->dev) {
-		if (crtc->enabled) {
-			dpu_cstate = to_dpu_crtc_state(crtc->state);
-			clk_rate = max(dpu_cstate->new_perf.core_clk_rate,
-							clk_rate);
-		}
+		if (crtc != target && crtc->enabled)
+			clk_rate = max(to_dpu_crtc(crtc)->cur_perf.core_clk_rate, clk_rate);
 	}
 
 	return clk_rate;
@@ -309,6 +306,7 @@ int dpu_core_perf_crtc_update(struct drm_crtc *crtc,
 	}
 
 	kms = _dpu_crtc_get_kms(crtc);
+	guard(mutex)(&kms->perf.lock);
 
 	dpu_crtc = to_dpu_crtc(crtc);
 	dpu_cstate = to_dpu_crtc_state(crtc->state);
@@ -376,7 +374,9 @@ int dpu_core_perf_crtc_update(struct drm_crtc *crtc,
 
 	/* Request bandwidth first, then vote the core clock for this frame. */
 	if (update_clk) {
-		clk_rate = _dpu_core_perf_get_core_clk_rate(kms);
+		u64 request = crtc->enabled ? new->core_clk_rate : 0;
+
+		clk_rate = _dpu_core_perf_get_core_clk_rate(kms, crtc, request);
 
 		DRM_DEBUG_ATOMIC("clk:%llu\n", clk_rate);
 
@@ -395,7 +395,7 @@ int dpu_core_perf_crtc_update(struct drm_crtc *crtc,
 			return bus_ret ?: ret;
 		}
 
-		old->core_clk_rate = crtc->enabled ? new->core_clk_rate : 0;
+		old->core_clk_rate = request;
 		kms->perf.core_clk_rate = clk_rate;
 		DRM_DEBUG_ATOMIC("update clk rate = %lld HZ\n", clk_rate);
 	}
@@ -503,6 +503,7 @@ int dpu_core_perf_init(struct dpu_core_perf *perf,
 		const struct dpu_perf_cfg *perf_cfg,
 		unsigned long max_core_clk_rate)
 {
+	mutex_init(&perf->lock);
 	perf->perf_cfg = perf_cfg;
 	perf->max_core_clk_rate = max_core_clk_rate;
 
