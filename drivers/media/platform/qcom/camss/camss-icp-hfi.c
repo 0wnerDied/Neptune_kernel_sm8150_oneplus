@@ -506,6 +506,7 @@ int camss_icp_hfi_start(struct camss_icp_hfi *hfi, void *mem,
 		return ret ?: -EIO;
 	}
 
+	ramoops_boot_progress("A5 handshake done\n");
 	enable_irq(hfi->irq);
 	hfi->irq_enabled = true;
 	writel(ICP_A5_HOST_IRQ | ICP_A5_WATCHDOG_IRQS, base + ICP_A5_IRQ_ENABLE);
@@ -520,6 +521,7 @@ int camss_icp_hfi_start(struct camss_icp_hfi *hfi, void *mem,
 		return -EPROTO;
 
 	cores = le32_to_cpu(reply.cores);
+	ramoops_boot_progress("A5 SYS_INIT done\n");
 	caps->num_ipe = FIELD_GET(GENMASK(23, 16), cores);
 	caps->num_bps = FIELD_GET(GENMASK(31, 24), cores);
 	if (!caps->num_ipe || caps->num_ipe > ARRAY_SIZE(caps->ipe) ||
@@ -552,25 +554,26 @@ void camss_icp_hfi_stop(struct camss_icp_hfi *hfi)
 				 &reply, sizeof(reply)) && !le32_to_cpu(reply.error))
 		timeout = ICP_A5_WFI_US;
 
+	ramoops_boot_progress("A5 PC_PREP returned\n");
 	/* Failed initialization can leave the A5 running with host IRQs masked. */
 	if (readl_poll_timeout(base + ICP_A5_STATUS, status, status & ICP_A5_WFI,
 			       100, timeout))
 		dev_warn(hfi->dev, "A5 did not enter WFI, status %#x\n", status);
 
-	if (READ_ONCE(hfi->fault))
-		ramoops_boot_progress("A5 cleanup: WFI status=%#x\n", status);
+	ramoops_boot_progress("A5 cleanup: WFI status=%#x\n", status);
 
 	if (hfi->irq_enabled) {
 		writel(0, base + ICP_A5_IRQ_ENABLE);
 		disable_irq(hfi->irq);
 		hfi->irq_enabled = false;
 	}
-	if (READ_ONCE(hfi->fault))
-		ramoops_boot_progress("A5 cleanup: IRQ disabled\n");
+	ramoops_boot_progress("A5 cleanup: IRQ disabled\n");
 	status = readl(base + ICP_A5_CONTROL);
 	status &= ~(ICP_A5_ENABLE | ICP_A5_WAKEUP_ENABLE);
 	writel(status, base + ICP_A5_CONTROL);
+	ramoops_boot_progress("A5 CPU off\n");
 	writel(readl(base + ICP_A5_RESET), base + ICP_A5_RESET);
+	ramoops_boot_progress("A5 reset written\n");
 	writel(0, base + ICP_A5_INIT_REQUEST);
 	/* Drain A5 writes before asserting the CAMCC block resets. */
 	readl(base + ICP_A5_INIT_REQUEST);

@@ -233,20 +233,17 @@ static void camss_icp_shutdown(struct camss_icp *icp)
 {
 	int ret;
 
+	ramoops_boot_progress("A5 shutdown start\n");
 	camss_icp_hfi_stop(&icp->hfi);
-	if (!icp->running)
-		ramoops_boot_progress("A5 cleanup: HFI stopped\n");
+	ramoops_boot_progress("A5 cleanup: HFI stopped\n");
 	ret = reset_control_assert(icp->reset);
-	if (!icp->running)
-		ramoops_boot_progress("A5 cleanup: block reset returned\n");
+	ramoops_boot_progress("A5 cleanup: block reset returned\n");
 	if (ret)
 		dev_err(icp->dev, "failed to assert camera resets: %d\n", ret);
 	pm_runtime_put_sync_suspend(icp->dev);
-	if (!icp->running)
-		ramoops_boot_progress("A5 cleanup: runtime suspend returned\n");
+	ramoops_boot_progress("A5 cleanup: runtime suspend returned\n");
 	camss_icp_unmap_memory(icp);
-	if (!icp->running)
-		ramoops_boot_progress("A5 cleanup: memory released\n");
+	ramoops_boot_progress("A5 cleanup: memory released\n");
 	icp->running = false;
 }
 
@@ -274,6 +271,7 @@ int camss_icp_open(struct camss_icp *icp, struct camss_icp_caps *caps)
 
 	/* Complete the image writes before releasing the A5 from reset. */
 	wmb();
+	ramoops_boot_progress("A5 map start\n");
 	ret = camss_icp_map_memory(icp);
 	if (ret)
 		goto out;
@@ -283,6 +281,7 @@ int camss_icp_open(struct camss_icp *icp, struct camss_icp_caps *caps)
 		goto unmap;
 
 	ret = reset_control_reset(icp->reset);
+	ramoops_boot_progress("A5 reset issued\n");
 	if (ret)
 		goto put_pm;
 
@@ -297,6 +296,7 @@ int camss_icp_open(struct camss_icp *icp, struct camss_icp_caps *caps)
 	}
 
 	refcount_set(&icp->users, 1);
+	ramoops_boot_progress("A5 HFI online\n");
 	icp->caps_valid = true;
 	icp->running = true;
 out:
@@ -569,6 +569,7 @@ static int camss_icp_runtime_suspend(struct device *dev)
 	struct camss_icp *icp = dev_get_drvdata(dev);
 
 	clk_bulk_disable_unprepare(icp->num_clocks, icp->clocks);
+	ramoops_boot_progress("A5 clocks off\n");
 	clk_set_rate(icp->ipe_clock, icp->ipe_boot_rate);
 	clk_set_rate(icp->bps_clock, icp->bps_boot_rate);
 	icp->ipe_rate = icp->ipe_boot_rate;
