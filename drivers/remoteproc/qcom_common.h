@@ -32,6 +32,7 @@ struct qcom_ssr_subsystem;
 struct qcom_rproc_ssr {
 	struct rproc_subdev subdev;
 	struct qcom_ssr_subsystem *info;
+	struct qcom_rproc_glink *crash_glink;
 	const struct rproc *rproc;
 };
 

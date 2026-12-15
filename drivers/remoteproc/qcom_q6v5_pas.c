@@ -1234,6 +1234,9 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	}
 
 	qcom_add_ssr_subdev(rproc, &pas->ssr_subdev, desc->ssr_name);
+	/* Reverse stop order keeps the edge alive throughout SSR notification. */
+	if (guacamole && pas->glink_subdev.node)
+		pas->ssr_subdev.crash_glink = &pas->glink_subdev;
 
 	pas->pas_ctx->use_tzmem = desc->needs_tzmem || rproc->has_iommu;
 	if (pas->dtb_pas_id)

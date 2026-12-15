@@ -481,8 +481,12 @@ static void ssr_notify_stop(struct rproc_subdev *subdev, bool crashed)
 		.crashed = crashed,
 	};
 
-	if (crashed)
+	if (crashed) {
 		data.crash_type = ssr->rproc->crash_type;
+		/* Shutdown callbacks may wait for requests to the failed DSP. */
+		if (ssr->crash_glink)
+			qcom_glink_smem_abort(ssr->crash_glink->edge);
+	}
 
 	srcu_notifier_call_chain(&ssr->info->notifier_list,
 				 QCOM_SSR_BEFORE_SHUTDOWN, &data);
