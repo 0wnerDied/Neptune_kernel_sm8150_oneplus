@@ -115,6 +115,10 @@ properties:
           maximum: 3000000
           multipleOf: 50000
 
+  "#cooling-cells":
+    const: 2
+    description: Minimum and maximum battery charge cooling state.
+
   qcom,fuel-gauge:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: External battery fuel gauge providing SMB5 battery telemetry.
@@ -185,6 +189,7 @@ allOf:
               - qcom,pm7250b-charger
     then:
       properties:
+        "#cooling-cells": false
         qcom,fg-profile-prefix: false
         oneplus,charge-temperature-table: false
         oneplus,charge-voltage-table: false
