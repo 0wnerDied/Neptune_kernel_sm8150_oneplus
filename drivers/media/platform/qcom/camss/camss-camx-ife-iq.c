@@ -474,6 +474,21 @@ static int camx_ife_iq_add_dmi(struct camx_ife_iq *iq, u32 select, u32 bytes,
 					   iq->data + iq->words);
 		if (ret)
 			return ret;
+
+		/*
+		 * CamX pre-swaps the two halves of each BF region for the
+		 * Titan 17x hardware CDM. Our direct MMIO path takes the
+		 * low word first. Restore that order in the private copy.
+		 */
+		if (select == 0x40 || select == 0x41) {
+			u32 *regions = iq->data + iq->words;
+			unsigned int i;
+
+			if (words % 2)
+				return -EINVAL;
+			for (i = 0; i < words; i += 2)
+				swap(regions[i], regions[i + 1]);
+		}
 	}
 	op = &iq->ops[iq->count++];
 	*op = (struct camx_ife_iq_op) {
