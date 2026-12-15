@@ -6,6 +6,11 @@
 #include <linux/bits.h>
 #include <linux/types.h>
 
+#define VFE_CGC_OVERRIDE_LENS			0x02c
+#define VFE_CGC_OVERRIDE_STATS			0x030
+#define VFE_CGC_OVERRIDE_COLOR			0x034
+#define VFE_CGC_OVERRIDE_ZOOM			0x038
+#define VFE_CGC_OVERRIDE_BUS			0x03c
 #define VFE_MODULE_STATS_EN			0x044
 #define VFE_MODULE_ZOOM_EN			0x04c
 #define VFE_ZOOM_PIXEL_RAW_DUMP_EN		BIT(17)

@@ -164,6 +164,12 @@ static int camx_ife_check_reg(struct camx_ife_camif *camif, bool processed, u32 
 			      VFE_CAMIF_CFG_BUS_OUTPUT_EN;
 
 	switch (reg) {
+	case VFE_CGC_OVERRIDE_LENS:
+	case VFE_CGC_OVERRIDE_STATS:
+	case VFE_CGC_OVERRIDE_COLOR:
+	case VFE_CGC_OVERRIDE_ZOOM:
+	case VFE_CGC_OVERRIDE_BUS:
+		return processed && (!value || value == U32_MAX) ? 0 : -EOPNOTSUPP;
 	case VFE_CAMIF_CMD:
 		return value == VFE_CAMIF_CLEAR_STATUS ? 0 : -EOPNOTSUPP;
 	case VFE_CAMIF_CFG:
@@ -311,6 +317,12 @@ static int camx_ife_iq_add_register(struct camx_ife_iq *iq, const struct camss_c
 		zoom_mask |= CAMX_ZOOM_FD;
 
 	switch (reg) {
+	case VFE_CGC_OVERRIDE_LENS:
+	case VFE_CGC_OVERRIDE_STATS:
+	case VFE_CGC_OVERRIDE_COLOR:
+	case VFE_CGC_OVERRIDE_ZOOM:
+	case VFE_CGC_OVERRIDE_BUS:
+		break;
 	case CAMX_LENS_EN:
 		value &= CAMX_LENS_MODULES;
 		iq->lens_modules = value;

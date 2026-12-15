@@ -260,6 +260,8 @@ static void vfe_camif_start(struct vfe_device *vfe, struct vfe_line *line)
 	if (split->sync == CSID_IPP_SYNC_SLAVE)
 		pattern |= CFG_EXTERNAL_REG_UPDATE_EN;
 	writel_relaxed(pattern, vfe->base + VFE_CORE_CFG);
+	/* Keep the Titan 175 statistics clocks running across CAMIF updates. */
+	writel_relaxed(U32_MAX, vfe->base + VFE_CGC_OVERRIDE_STATS);
 	if (!vfe_175_camif_has_chroma(line)) {
 		u32 last_pixel = sink->width - 1;
 
