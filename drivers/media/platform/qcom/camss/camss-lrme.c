@@ -70,7 +70,7 @@
 struct camss_lrme {
 	struct device *dev;
 	void __iomem *base;
-	struct clk_bulk_data *clocks;
+	struct clk_bulk_data clocks[5];
 	struct icc_path *axi;
 	struct reset_control *reset;
 	/* Serialize submission, recovery and reads of the powered engine. */
@@ -79,7 +79,6 @@ struct camss_lrme {
 	wait_queue_head_t wait;
 	atomic_t events;
 	u32 versions[CAMSS_LRME_VERSIONS];
-	int num_clocks;
 	int irq;
 	bool versions_valid;
 };
@@ -186,7 +185,7 @@ static int camss_lrme_runtime_resume(struct device *dev)
 	if (ret)
 		return ret;
 
-	ret = clk_bulk_prepare_enable(lrme->num_clocks, lrme->clocks);
+	ret = clk_bulk_prepare_enable(ARRAY_SIZE(lrme->clocks), lrme->clocks);
 	ramoops_boot_progress("CAM lrme clocks %d\n", ret);
 	if (ret)
 		goto drop_bw;
@@ -208,7 +207,7 @@ static int camss_lrme_runtime_resume(struct device *dev)
 	disable_irq(lrme->irq);
 	camss_lrme_irq_mask(lrme, false);
 disable_clocks:
-	clk_bulk_disable_unprepare(lrme->num_clocks, lrme->clocks);
+	clk_bulk_disable_unprepare(ARRAY_SIZE(lrme->clocks), lrme->clocks);
 drop_bw:
 	icc_set_bw(lrme->axi, 0, 0);
 	return ret;
@@ -220,7 +219,7 @@ static int camss_lrme_runtime_suspend(struct device *dev)
 
 	disable_irq(lrme->irq);
 	camss_lrme_irq_mask(lrme, false);
-	clk_bulk_disable_unprepare(lrme->num_clocks, lrme->clocks);
+	clk_bulk_disable_unprepare(ARRAY_SIZE(lrme->clocks), lrme->clocks);
 	icc_set_bw(lrme->axi, 0, 0);
 
 	return 0;
@@ -387,10 +386,15 @@ static int camss_lrme_probe(struct platform_device *pdev)
 	if (lrme->irq < 0)
 		return lrme->irq;
 
-	ret = devm_clk_bulk_get_all(dev, &lrme->clocks);
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "Cannot get LRME clocks\n");
-	lrme->num_clocks = ret;
+	/* Power the camera fabric before the local branches. */
+	lrme->clocks[0].id = "gcc-ahb";
+	lrme->clocks[1].id = "gcc-axi";
+	lrme->clocks[2].id = "cpas-ahb";
+	lrme->clocks[3].id = "camnoc-axi";
+	lrme->clocks[4].id = "lrme";
+	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(lrme->clocks), lrme->clocks);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot get LRME clocks\n");
 
 	lrme->axi = devm_of_icc_get(dev, "axi");
 	if (IS_ERR(lrme->axi))

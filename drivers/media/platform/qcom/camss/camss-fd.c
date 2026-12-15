@@ -64,7 +64,7 @@ struct camss_fd {
 	struct device *dev;
 	void __iomem *core;
 	void __iomem *wrapper;
-	struct clk_bulk_data *clocks;
+	struct clk_bulk_data clocks[4];
 	struct clk *core_clock;
 	struct icc_path *axi;
 	struct reset_control *reset;
@@ -73,7 +73,6 @@ struct camss_fd {
 	struct mutex lock;
 	unsigned long default_clock;
 	struct camss_fd_caps hw_version;
-	int num_clocks;
 	int irq;
 	bool hw_version_valid;
 	bool failed;
@@ -289,7 +288,7 @@ static int camss_fd_runtime_resume(struct device *dev)
 	if (ret)
 		return ret;
 
-	ret = clk_bulk_prepare_enable(fd->num_clocks, fd->clocks);
+	ret = clk_bulk_prepare_enable(ARRAY_SIZE(fd->clocks), fd->clocks);
 	ramoops_boot_progress("CAM fd clocks %d\n", ret);
 	if (ret)
 		goto drop_bw;
@@ -317,7 +316,7 @@ static int camss_fd_runtime_resume(struct device *dev)
 	return 0;
 
 disable_clocks:
-	clk_bulk_disable_unprepare(fd->num_clocks, fd->clocks);
+	clk_bulk_disable_unprepare(ARRAY_SIZE(fd->clocks), fd->clocks);
 drop_bw:
 	icc_set_bw(fd->axi, 0, 0);
 	return ret;
@@ -330,7 +329,7 @@ static int camss_fd_runtime_suspend(struct device *dev)
 	writel(0, fd->wrapper + FD_IRQ_MASK);
 	readl(fd->wrapper + FD_IRQ_MASK);
 	disable_irq(fd->irq);
-	clk_bulk_disable_unprepare(fd->num_clocks, fd->clocks);
+	clk_bulk_disable_unprepare(ARRAY_SIZE(fd->clocks), fd->clocks);
 	icc_set_bw(fd->axi, 0, 0);
 
 	return 0;
@@ -368,12 +367,16 @@ static int camss_fd_probe(struct platform_device *pdev)
 	fd->reset = devm_reset_control_get_exclusive(dev, NULL);
 	if (IS_ERR(fd->reset))
 		return PTR_ERR(fd->reset);
-	fd->num_clocks = devm_clk_bulk_get_all(dev, &fd->clocks);
-	if (fd->num_clocks <= 0)
-		return fd->num_clocks ?: -EINVAL;
-	fd->core_clock = devm_clk_get(dev, "core");
-	if (IS_ERR(fd->core_clock))
-		return PTR_ERR(fd->core_clock);
+
+	/* Power the camera fabric before the local branches. */
+	fd->clocks[0].id = "ahb";
+	fd->clocks[1].id = "camnoc";
+	fd->clocks[2].id = "core";
+	fd->clocks[3].id = "uar";
+	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(fd->clocks), fd->clocks);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot get FD clocks\n");
+	fd->core_clock = fd->clocks[2].clk;
 	fd->default_clock = clk_get_rate(fd->core_clock);
 
 	fd->axi = devm_of_icc_get(dev, "axi");
