@@ -14,6 +14,7 @@
 #include <linux/firmware.h>
 #include <linux/input.h>
 #include <linux/input/goodix-gf9508.h>
+#include <linux/input/mt.h>
 #include <linux/iopoll.h>
 #include <linux/pm_wakeup.h>
 #include <linux/seq_file.h>
@@ -32,12 +33,18 @@
 #define S3706_F01_FLASH_PROG	BIT(6)
 #define S3706_F01_UNCONFIGURED	BIT(7)
 
+enum s3706_proximity_mode {
+	S3706_PROXIMITY_OFF,
+	S3706_PROXIMITY_ON,
+	S3706_PROXIMITY_STANDBY,
+};
+
 struct rmi_s3706 {
 	struct rmi_transport_dev *xport;
 	struct gf9508 *fingerprint;
 	struct input_dev *input;
 	struct input_dev *proximity;
-	bool near_enabled;
+	enum s3706_proximity_mode proximity_mode;
 	struct notifier_block panel;
 	u16 f01_control;
 	u16 f12_control;
@@ -256,7 +263,8 @@ static const struct proc_ops s3706_fw_ops = {
 #define S3706_F51_CORNER_SIZE	0x040f
 #define S3706_F51_EDGE_SIZE	0x0410
 #define S3706_F51_CORNERS	0x0412
-#define S3706_F51_PROXIMITY	0x38
+#define S3706_F51_FACE_STATE	0x05
+#define S3706_F51_PROXIMITY	0x29
 #define S3706_F54_FORCE_UPDATE	BIT(2)
 #define S3706_HOLD_DOWN		0x0f
 #define S3706_HOLD_UP		0x1f
@@ -306,7 +314,7 @@ struct s3706_settings {
 	bool pocket;
 	bool hold;
 	bool charging;
-	u8 proximity;
+	enum s3706_proximity_mode proximity;
 	u8 direction;
 };
 
@@ -440,7 +448,7 @@ static void s3706_proximity_release(void *data)
 
 	guard(mutex)(&s3706_lock);
 	ts->proximity = NULL;
-	ts->near_enabled = false;
+	ts->proximity_mode = S3706_PROXIMITY_OFF;
 }
 
 static int s3706_f51_probe(struct rmi_function *fn)
@@ -479,9 +487,20 @@ static irqreturn_t s3706_f51_attention(int irq, void *data)
 	u8 state;
 
 	guard(mutex)(&s3706_lock);
-	if (ts == s3706_active && ts->near_enabled && !ts->suspended &&
-	    !rmi_read(fn->rmi_dev, ts->f51_data + 1, &state))
-		s3706_report_proximity(ts, state != 0x80);
+	if (ts != s3706_active || ts->proximity_mode != S3706_PROXIMITY_ON || ts->suspended ||
+	    rmi_read(fn->rmi_dev, ts->f51_data + S3706_F51_FACE_STATE, &state))
+		return IRQ_HANDLED;
+
+	switch (state) {
+	case 0x80:
+	case 0x81:
+		s3706_report_proximity(ts, state & BIT(0));
+		break;
+	case 0x83:
+	case 0x85:
+		s3706_report_proximity(ts, 0x11);
+		break;
+	}
 
 	return IRQ_HANDLED;
 }
@@ -514,22 +533,53 @@ static int s3706_event_show(struct seq_file *m, void *data)
 	return 0;
 }
 
-static int s3706_proximity_mode(struct rmi_s3706 *ts, bool enable)
+static int s3706_touch_count_show(struct seq_file *m, void *data)
+{
+	struct input_dev *input;
+	int count = 0;
+
+	guard(mutex)(&s3706_lock);
+	if (!s3706_active)
+		return -EAGAIN;
+
+	input = s3706_active->input;
+	if (s3706_active->proximity_mode && input->mt) {
+		int max_x = input_abs_get_max(input, ABS_MT_POSITION_X);
+		int max_y = input_abs_get_max(input, ABS_MT_POSITION_Y);
+		int i;
+
+		/* The face detector counts contacts inside the upper half. */
+		guard(spinlock_irqsave)(&input->event_lock);
+		for (i = 0; i < input->mt->num_slots; i++) {
+			struct input_mt_slot *slot = &input->mt->slots[i];
+			int x = input_mt_get_value(slot, ABS_MT_POSITION_X);
+
+			if (input_mt_is_active(slot) && x > 30 && x < max_x - 30 &&
+			    input_mt_get_value(slot, ABS_MT_POSITION_Y) < max_y / 2)
+				count++;
+		}
+	}
+	seq_printf(m, "%d\n", count);
+	return 0;
+}
+
+static int s3706_proximity_mode(struct rmi_s3706 *ts, enum s3706_proximity_mode mode)
 {
 	int ret;
 
-	if (!ts->proximity || (!ts->restore && ts->near_enabled == enable))
+	if (!ts->proximity || (!ts->restore && ts->proximity_mode == mode))
 		return 0;
 
-	/* F51 needs the active scan clock for 120 ms before enabling. */
-	if (enable)
-		msleep(120);
-	ret = rmi_write(ts->xport->rmi_dev, ts->f51_data + S3706_F51_PROXIMITY, enable);
+	/* Let F01 settle after changing NoSleep. */
+	usleep_range(5000, 6000);
+	ret = rmi_write(ts->xport->rmi_dev, ts->f51_data + S3706_F51_PROXIMITY,
+			mode == S3706_PROXIMITY_ON);
 	if (ret)
 		return ret;
 
-	ts->near_enabled = enable;
-	s3706_report_proximity(ts, enable ? 0 : 2);
+	ts->proximity_mode = mode;
+	if (mode)
+		s3706_report_proximity(ts, 0);
 	return 0;
 }
 
@@ -594,7 +644,8 @@ static int s3706_sync(struct rmi_s3706 *ts, bool suspend)
 	struct rmi_device *rmi_dev = ts->xport->rmi_dev;
 	bool idle = ts->blanked || suspend;
 	bool wake = !suspend || device_may_wakeup(ts->xport->dev);
-	bool proximity = ts->proximity && cfg->proximity == 1 && !idle;
+	enum s3706_proximity_mode proximity = ts->proximity && !idle ?
+					      cfg->proximity : S3706_PROXIMITY_OFF;
 	bool hold = cfg->hold && wake && !cfg->pocket;
 	bool gestures = idle && wake && !cfg->pocket &&
 			(hold || (cfg->enabled && cfg->gestures));
@@ -606,25 +657,18 @@ static int s3706_sync(struct rmi_s3706 *ts, bool suspend)
 	if (ret)
 		return ret;
 
-	if (!proximity && ts->near_enabled) {
-		ret = s3706_proximity_mode(ts, false);
-		if (ret)
-			return ret;
-	}
-
 	/* Leave F01 awake while programming F12 and the custom page. */
 	ctrl &= ~(GENMASK(2, 0) | BIT(5));
-	ctrl |= BIT(7) | (cfg->charging ? BIT(5) : 0) | (proximity ? BIT(2) : 0);
+	ctrl |= BIT(7) | (cfg->charging ? BIT(5) : 0) |
+		(proximity == S3706_PROXIMITY_ON ? BIT(2) : 0);
 	ret = rmi_write(rmi_dev, ts->f01_control, ctrl);
 	if (ret)
 		return ret;
 
 	if (ts->f51_data) {
-		if (proximity) {
-			ret = s3706_proximity_mode(ts, true);
-			if (ret)
-				return ret;
-		}
+		ret = s3706_proximity_mode(ts, proximity);
+		if (ret)
+			return ret;
 		if (ts->hold_armed != hold || ts->restore) {
 			ret = s3706_update_hold(ts, hold);
 			if (ret)
@@ -947,7 +991,7 @@ static ssize_t s3706_control_write(struct file *file, const char __user *buf,
 		cfg->direction = v;
 		break;
 	case S3706_CONTROL_PROXIMITY:
-		if (v > 2)
+		if (v > S3706_PROXIMITY_STANDBY)
 			return -EINVAL;
 		if (s3706_active && !s3706_active->proximity)
 			return -ENODEV;
@@ -994,6 +1038,7 @@ static void s3706_create_controls(void)
 		proc_create_data(s3706_nodes[i].name, 0664, s3706_proc,
 				 &s3706_control_ops, (void *)&s3706_nodes[i]);
 	proc_create_single("event_num", 0444, s3706_proc, s3706_event_show);
+	proc_create_single("fd_touch_count", 0444, s3706_proc, s3706_touch_count_show);
 	proc_create_single("coordinate", 0444, s3706_proc, s3706_coordinate_show);
 }
 
