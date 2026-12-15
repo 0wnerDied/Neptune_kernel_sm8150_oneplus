@@ -1506,6 +1506,18 @@ static const struct snd_kcontrol_new sdm845_snd_controls[] = {
 	SOC_DAPM_PIN_SWITCH("Headset Mic"),
 };
 
+static int guacamole_lsm_init(struct snd_soc_pcm_runtime *rtd)
+{
+	/* Map consecutive ADSP sessions to the Tavil card PCM numbers. */
+	static const u8 devices[] = { 14, 20, 21, 22, 23, 24, 25, 26 };
+	unsigned int slot = snd_soc_rtd_to_cpu(rtd, 0)->id - Q6LSM_PCM_FIRST;
+
+	if (slot >= ARRAY_SIZE(devices))
+		return -EINVAL;
+	rtd->id = devices[slot];
+	return 0;
+}
+
 static void sdm845_add_ops(struct snd_soc_card *card)
 {
 	struct snd_soc_dai_link *link;
@@ -1518,6 +1530,7 @@ static void sdm845_add_ops(struct snd_soc_card *card)
 
 		if (sdm845_is_guacamole_card(card)) {
 			if (of_device_is_compatible(link->cpus[0].of_node, "qcom,q6lsm")) {
+				link->init = guacamole_lsm_init;
 				link->dpcm_late_be = 1;
 				link->capture_only = 1;
 				link->trigger[SNDRV_PCM_STREAM_CAPTURE] = SND_SOC_DPCM_TRIGGER_POST;
