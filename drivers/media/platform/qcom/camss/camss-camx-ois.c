@@ -67,9 +67,8 @@ static const u32 camx_ois_power[] = {
 	0x03000003, 2, 0, 0, 4, 0, 0, 3, 0, 0,
 };
 
-static const u32 camx_ois_poll[] = {
-	0x09010204, 1, LC898124EP3_STATUS, 0, 0xffff,
-};
+#define CAMX_OIS_POLL_WORDS	5
+#define CAMX_OIS_POLL_STATUS	0x09010204
 
 static int camx_ois_read_cmd(struct cam_crm_memory *mem, const struct camx_cmd_buf *cmd,
 			     u32 type, size_t length, void *data)
@@ -110,7 +109,7 @@ static int camx_ois_validate_init(struct camss_camx_ois *ois,
 static int camx_ois_apply(struct camss_camx_ois *ois, struct cam_crm_memory *mem,
 			  const struct camx_cmd_buf *cmd, bool init, bool ofilm)
 {
-	u32 settings[5 + ARRAY_SIZE(camx_ois_poll)];
+	u32 settings[5 + CAMX_OIS_POLL_WORDS];
 	unsigned int words, next = 4;
 	u32 reg, value;
 	int ret;
@@ -125,20 +124,28 @@ static int camx_ois_apply(struct camss_camx_ois *ois, struct cam_crm_memory *mem
 	words = cmd->length / sizeof(u32);
 	reg = settings[2];
 	value = settings[3];
-	if (settings[1] != CAMX_OIS_I2C_WIDTHS)
+	if ((settings[1] & U16_MAX) != CAMX_OIS_I2C_WIDTHS)
 		return -EINVAL;
 	if (!init && words == 6 && settings[0] == CAMX_OIS_WRITE(2) &&
 	    reg == LC898124EP3_SHIFT_X && settings[4] == LC898124EP3_SHIFT_Y)
 		return lc898124ep3_set_shift(ois->sd, (s32)value, (s32)settings[5]);
 
-	if (reg == LC898124EP3_CENTER && value == LC898124EP3_CENTER_ON) {
-		if (words <= next ||
-		    settings[next++] != CAMX_OIS_WAIT_MS(LC898124EP3_CENTER_DELAY_MS))
-			return -EINVAL;
-	}
-	if (settings[0] != CAMX_OIS_WRITE(1) || words != next + ARRAY_SIZE(camx_ois_poll) ||
-	    memcmp(settings + next, camx_ois_poll, sizeof(camx_ois_poll)))
+	/* The native center command already waits before polling. */
+	if (words == 5 + CAMX_OIS_POLL_WORDS && reg == LC898124EP3_CENTER &&
+	    value == LC898124EP3_CENTER_ON &&
+	    settings[next] == CAMX_OIS_WAIT_MS(LC898124EP3_CENTER_DELAY_MS))
+		next++;
+
+	/* Downstream polls the full status word and ignores the mask field. */
+	if (settings[0] != CAMX_OIS_WRITE(1) || words != next + CAMX_OIS_POLL_WORDS)
 		return -EINVAL;
+	if (settings[next] != CAMX_OIS_POLL_STATUS || (settings[next + 1] & U16_MAX) != 1 ||
+	    settings[next + 2] != LC898124EP3_STATUS || settings[next + 3]) {
+		pr_warn_ratelimited("camss: OIS command %#x has poll %#x timeout %u register %#x\n",
+				    reg, settings[next], settings[next + 1] & U16_MAX,
+				    settings[next + 2]);
+		return -EINVAL;
+	}
 
 	if (init) {
 		if (reg != LC898124EP3_INIT || value)
