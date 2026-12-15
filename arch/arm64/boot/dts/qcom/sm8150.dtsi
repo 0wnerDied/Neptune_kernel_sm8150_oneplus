@@ -4455,10 +4455,16 @@
 
 			interconnects = <&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_CAMERA_CFG 0>,
 					<&mmss_noc MASTER_CAMNOC_HF0 0 &mc_virt SLAVE_EBI_CH0 0>,
-					<&mmss_noc MASTER_CAMNOC_HF1 0 &mc_virt SLAVE_EBI_CH0 0>;
+					<&mmss_noc MASTER_CAMNOC_HF1 0 &mc_virt SLAVE_EBI_CH0 0>,
+					<&camnoc_virt MASTER_CAMNOC_HF0_UNCOMP 0
+					 &camnoc_virt SLAVE_CAMNOC_UNCOMP 0>,
+					<&camnoc_virt MASTER_CAMNOC_HF1_UNCOMP 0
+					 &camnoc_virt SLAVE_CAMNOC_UNCOMP 0>;
 			interconnect-names = "ahb",
 					     "hf_0_mnoc",
-					     "hf_1_mnoc";
+					     "hf_1_mnoc",
+					     "hf_0_camnoc",
+					     "hf_1_camnoc";
 
 			status = "disabled";
 
