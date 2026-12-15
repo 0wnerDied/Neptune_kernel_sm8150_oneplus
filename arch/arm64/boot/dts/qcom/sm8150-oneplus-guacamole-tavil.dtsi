@@ -144,6 +144,30 @@
 			#sound-dai-cells = <1>;
 			#address-cells = <1>;
 			#size-cells = <1>;
+
+			gpio@42 {
+				compatible = "qcom,wcd9340-gpio";
+				reg = <0x42 0x2>;
+				gpio-controller;
+				#gpio-cells = <2>;
+			};
+
+			soundwire@c85 {
+				compatible = "qcom,soundwire-v1.3.0";
+				reg = <0xc85 0x40>;
+				interrupts-extended = <&tavil 20>;
+				clocks = <&tavil>;
+				clock-names = "iface";
+				#sound-dai-cells = <1>;
+				#address-cells = <2>;
+				#size-cells = <0>;
+
+				qcom,ports-sinterval-low = /bits/ 8 <7 31 63 7 31 63 15 15>;
+				qcom,ports-offset1 = /bits/ 8 <1 2 12 6 18 13 7 10>;
+				qcom,ports-offset2 = /bits/ 8 <0 0 31 0 0 31 0 0>;
+
+				status = "disabled";
+			};
 		};
 	};
 };
