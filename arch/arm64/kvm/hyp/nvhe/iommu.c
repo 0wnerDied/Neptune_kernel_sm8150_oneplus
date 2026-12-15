@@ -5,6 +5,7 @@
  * Copyright (C) 2022 Linaro Ltd.
  */
 #include <linux/iommu.h>
+#include <kvm/device.h>
 #include <linux/log2.h>
 #include <asm/kvm_hyp.h>
 #include <asm/kvm_hypevents.h>
@@ -29,6 +30,11 @@ static size_t nr_drivers;
 static struct pkvm_iommu_ops *pkvm_iommu_drivers[KVM_IOMMU_MAX_DRV];
 
 static struct hyp_pool iommu_pages_pool_atomic;
+
+/* Hypervisor is non-preemptable, so cur_context can be per cpu. */
+DEFINE_PER_CPU(struct pkvm_hyp_vm *, __cur_context);
+#define cur_context (*this_cpu_ptr(&__cur_context))
+
 /*
  * Filled by the host on request, see refill_hyp_pool(). The size only bounds
  * the order: 6.
@@ -37,6 +43,12 @@ static struct hyp_pool iommu_host_pool;
 #define IOMMU_HOST_POOL_ORDER_PAGES	64
 /* Set by pkvm_iommu_init() once both pools are initialised. */
 static bool iommu_pools_ready;
+
+/*
+ * We support multiple drivers for the host kernel, but only one for the guest,
+ * this can be registered from the driver.
+ */
+pkvm_handle_t pviommu_drv_id = KVM_IOMMU_MAX_DRV;
 
 int pkvm_iommu_topup(struct kvm_hyp_memcache *host_mc)
 {
@@ -216,6 +228,21 @@ out_unlock:
 	return ret;
 }
 
+int pkvm_iommu_init_atomic_pool(struct kvm_hyp_memcache *atomic_mc)
+{
+	int ret;
+
+	/* Can not use this HVC with kvm-arm.iommu_pgt_mem != 0 */
+	if (iommu_pages_pool_atomic.max_order)
+		return -EINVAL;
+
+	ret = hyp_pool_init_empty(&iommu_pages_pool_atomic, 1024 /* order = 10 */);
+	if (ret)
+		return ret;
+
+	return refill_hyp_pool(&iommu_pages_pool_atomic, atomic_mc);
+}
+
 int pkvm_iommu_init(void *pool_base, unsigned int nr_pages)
 {
 	int ret;
@@ -256,7 +283,7 @@ int pkvm_iommu_register_ops(struct pkvm_iommu_ops *ops, pkvm_handle_t *drv_id)
 	 * Init may require donation which has to be done outside the reg lock.
 	 * The driver spot is already reserved so no race can happen on it.
 	 */
-	ret = ops->init();
+	ret = ops->init(*drv_id);
 	if (ret)
 		return ret;
 
@@ -301,23 +328,93 @@ void pkvm_iommu_host_stage2_idmap_complete(bool map)
 	pkvm_iommu_drv_unlock();
 }
 
-void *pkvm_iommu_alloc_pages(u8 order)
+/*
+ * Returns current running vcpu, this is only called if the CPU is running
+ * and needed when the vcpu context is required, as for the per-cpu requests.
+ */
+static struct pkvm_hyp_vcpu *__get_vcpu(void)
 {
-	struct pkvm_hyp_req *req = this_cpu_ptr(&host_hyp_reqs);
+	struct kvm_vcpu *vcpu = host_data_ptr(host_ctxt)->__hyp_running_vcpu;
+
+	return vcpu ? container_of(vcpu, struct pkvm_hyp_vcpu, vcpu) : NULL;
+}
+
+/*
+ * Returns current context, that also include teardown of a VM, this is needed
+ * as the core hypervisor can free guest domains after a guest dies.
+ * However the teardown has to be done from the VM context so the memory go
+ * back to the correct pool.
+ */
+static struct pkvm_hyp_vm *__get_vm(void)
+{
+	struct pkvm_hyp_vcpu *hyp_vcpu = __get_vcpu();
+
+	if (hyp_vcpu)
+		return pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
+
+	/* Maybe guest is not loaded but we are in teardown context. */
+	return cur_context;
+}
+
+/*
+ * The request the host reads back: the one of the running vCPU, or the one of
+ * this CPU for a host hypercall. NULL in a teardown context: no vCPU exit
+ * follows that could serve a request.
+ */
+static struct pkvm_hyp_req *__get_hyp_req(struct pkvm_hyp_vcpu *hyp_vcpu)
+{
+	if (hyp_vcpu)
+		return &hyp_vcpu->host_vcpu->arch.pkvm_hyp_req;
+	if (cur_context)
+		return NULL;
+	return this_cpu_ptr(&host_hyp_reqs);
+}
+
+static void *__pkvm_iommu_alloc_pages(struct hyp_pool *pool, u8 order)
+{
+	struct pkvm_hyp_req *req = __get_hyp_req(__get_vcpu());
 	void *p;
 
-	p = hyp_alloc_pages(&iommu_host_pool, order);
+	p = hyp_alloc_pages(pool, order);
 	if (p)
 		return p;
 
-	req->type = PKVM_HYP_REQ_IOMMU_ALLOC;
-	req->mem.nr_pages = 1 << order;
+	if (req) {
+		req->type = PKVM_HYP_REQ_IOMMU_ALLOC;
+		req->mem.nr_pages = 1 << order;
+	}
 	return NULL;
+}
+
+static void __pkvm_iommu_free_pages(struct hyp_pool *pool, void *ptr)
+{
+	hyp_put_page(pool, ptr);
+}
+
+void *pkvm_iommu_alloc_pages(u8 order)
+{
+	struct pkvm_hyp_vm *vm = __get_vm();
+	struct hyp_pool *pool;
+
+	if (vm)
+		pool = &vm->iommu_pool;
+	else
+		pool = &iommu_host_pool;
+
+	return __pkvm_iommu_alloc_pages(pool, order);
 }
 
 void pkvm_iommu_free_pages(void *ptr)
 {
-	hyp_put_page(&iommu_host_pool, ptr);
+	struct pkvm_hyp_vm *vm = __get_vm();
+	struct hyp_pool *pool;
+
+	if (vm)
+		pool = &vm->iommu_pool;
+	else
+		pool = &iommu_host_pool;
+
+	__pkvm_iommu_free_pages(pool, ptr);
 }
 
 void *pkvm_iommu_alloc_pages_atomic(u8 order)
@@ -363,30 +460,59 @@ static struct kvm_hyp_iommu_domain *handle_to_domain(pkvm_handle_t domain_id)
  */
 static int domain_get(struct kvm_hyp_iommu_domain *domain)
 {
-	int refs = atomic_read(&domain->refs);
+	int refs = atomic_read_acquire(&domain->refs);
+	struct pkvm_hyp_vm *vm = __get_vm();
+
+	/*
+	 * The host has the lower half of the IDs. A reference it takes on a
+	 * guest domain races with pkvm_iommu_force_free_domain().
+	 */
+	if (!vm && domain - pkvm_iommu_domains >= KVM_IOMMU_MAX_HOST_DOMAINS)
+		return -EPERM;
 
 	do {
 		if (refs <= 0 || refs == INT_MAX)
 			return -EINVAL;
+		/* A non-owner must not change the count, the owner's free tests it. */
+		if (READ_ONCE(domain->owner) != vm)
+			return -EPERM;
 	} while (!atomic_try_cmpxchg_acquire(&domain->refs, &refs, refs + 1));
+
+	/* check done after refcount is elevated to avoid race with alloc_domain */
+	if (domain->owner != vm) {
+		atomic_dec_return_release(&domain->refs);
+		return -EPERM;
+	}
 
 	return 0;
 }
 
 static void domain_put(struct kvm_hyp_iommu_domain *domain)
 {
+	struct pkvm_hyp_vm *vm = __get_vm();
+
+	/* The domain can be freed once the reference is dropped. */
+	WARN_ON(domain->owner != vm);
 	BUG_ON(atomic_dec_return_release(&domain->refs) <= 0);
 }
 
 int pkvm_iommu_alloc_domain(pkvm_handle_t drv_id, pkvm_handle_t iommu_id,
 			    pkvm_handle_t domain_id, unsigned int type)
 {
-	int ret = -EINVAL;
+	struct pkvm_hyp_vm *vm = __get_vm();
 	struct kvm_hyp_iommu_domain *domain;
 	struct pkvm_iommu_ops *pkvm_iommu_ops = get_drv(drv_id);
+	int ret = -EINVAL;
 
 	if (!pkvm_iommu_ops || !pkvm_iommu_ops->alloc_domain)
 		return -ENODEV;
+
+	/*
+	 * Host only has access to the lower half of the domain IDs.
+	 * Guest ID space is managed by the hypervisor, so it is trusted.
+	 */
+	if (!vm && (domain_id >= (KVM_IOMMU_MAX_DOMAINS >> 1)))
+		return -EINVAL;
 
 	domain = handle_to_domain(domain_id);
 	if (!domain)
@@ -402,6 +528,8 @@ int pkvm_iommu_alloc_domain(pkvm_handle_t drv_id, pkvm_handle_t iommu_id,
 		goto out_unlock;
 
 	domain->driver = pkvm_iommu_ops;
+	domain->owner = vm;
+
 	atomic_set_release(&domain->refs, 1);
 out_unlock:
 	hyp_spin_unlock(&pkvm_iommu_domain_lock);
@@ -412,6 +540,7 @@ int pkvm_iommu_free_domain(pkvm_handle_t domain_id)
 {
 	struct kvm_hyp_iommu_domain *domain;
 	struct pkvm_iommu_ops *pkvm_iommu_ops;
+	struct pkvm_hyp_vm *vm = __get_vm();
 	int ret = 0, refs;
 
 	domain = handle_to_domain(domain_id);
@@ -419,6 +548,11 @@ int pkvm_iommu_free_domain(pkvm_handle_t domain_id)
 		return -EINVAL;
 
 	hyp_spin_lock(&pkvm_iommu_domain_lock);
+	if (domain->owner != vm) {
+		ret = -EPERM;
+		goto out_unlock;
+	}
+
 	refs = atomic_cmpxchg_acquire(&domain->refs, 1, 0);
 	if (refs != 1) {
 		/* Not allocated, or devices still attached */
@@ -441,12 +575,47 @@ out_unlock:
 	return ret;
 }
 
+int pkvm_iommu_force_free_domain(pkvm_handle_t domain_id, struct pkvm_hyp_vm *vm)
+{
+	struct kvm_hyp_iommu_domain *domain = handle_to_domain(domain_id);
+	struct pkvm_iommu_ops *pkvm_iommu_ops;
+	int ret = 0;
+
+	BUG_ON(!domain);
+	cur_context = vm;
+
+	hyp_spin_lock(&pkvm_iommu_domain_lock);
+	pkvm_iommu_ops = domain->driver;
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->free_domain) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+
+	atomic_set(&domain->refs, 0);
+	pkvm_iommu_ops->free_domain(domain);
+	memset(domain, 0, sizeof(*domain));
+
+out_unlock:
+	hyp_spin_unlock(&pkvm_iommu_domain_lock);
+	cur_context = NULL;
+
+	return ret;
+}
+
 int pkvm_iommu_attach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
 			  u32 endpoint_id, u32 pasid, u32 pasid_bits, unsigned long flags)
 {
 	int ret;
 	struct kvm_hyp_iommu_domain *domain;
 	struct pkvm_iommu_ops *pkvm_iommu_ops;
+	struct pkvm_hyp_vm *vm = __get_vm();
+
+	/*
+	 * Make sure device can't transition to/from VMs while in the middle of attach.
+	 */
+	ret = pkvm_devices_get_context(iommu_id, endpoint_id, vm);
+	if (ret)
+		return ret;
 
 	hyp_spin_lock(&pkvm_iommu_domain_lock);
 	domain = handle_to_domain(domain_id);
@@ -468,6 +637,8 @@ int pkvm_iommu_attach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
 		domain_put(domain);
 out_unlock:
 	hyp_spin_unlock(&pkvm_iommu_domain_lock);
+	pkvm_devices_put_context(iommu_id, endpoint_id);
+
 	return ret;
 }
 
@@ -477,11 +648,22 @@ int pkvm_iommu_detach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
 	int ret;
 	struct kvm_hyp_iommu_domain *domain;
 	struct pkvm_iommu_ops *pkvm_iommu_ops;
+	struct pkvm_hyp_vm *vm = __get_vm();
+
+	/* See pkvm_iommu_attach_dev(). */
+	ret = pkvm_devices_get_context(iommu_id, endpoint_id, vm);
+	if (ret)
+		return ret;
 
 	hyp_spin_lock(&pkvm_iommu_domain_lock);
 	domain = handle_to_domain(domain_id);
 	if (!domain || atomic_read(&domain->refs) <= 1) {
 		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	if (domain->owner != vm) {
+		ret = -EPERM;
 		goto out_unlock;
 	}
 
@@ -497,6 +679,7 @@ int pkvm_iommu_detach_dev(pkvm_handle_t iommu_id, pkvm_handle_t domain_id,
 	domain_put(domain);
 out_unlock:
 	hyp_spin_unlock(&pkvm_iommu_domain_lock);
+	pkvm_devices_put_context(iommu_id, endpoint_id);
 	return ret;
 }
 
@@ -621,11 +804,14 @@ phys_addr_t pkvm_iommu_iova_to_phys(pkvm_handle_t domain_id, unsigned long iova)
 
 int pkvm_iommu_request_hyp_alloc(void)
 {
-	struct pkvm_hyp_req *req = this_cpu_ptr(&host_hyp_reqs);
+	struct pkvm_hyp_req *req = __get_hyp_req(__get_vcpu());
 	u32 nr_pages = hyp_alloc_topup_needed();
 
 	if (!nr_pages)
 		return -ENOENT;
+
+	if (!req)
+		return -EINVAL;
 
 	if (req->type != PKVM_HYP_NO_REQ)
 		return -EBUSY;
@@ -639,11 +825,18 @@ int pkvm_iommu_set_identity(pkvm_handle_t drv_id, pkvm_handle_t iommu, u32 dev,
 			    bool on, unsigned long flags)
 {
 	struct pkvm_iommu_ops *pkvm_iommu_ops = get_drv(drv_id);
+	int ret;
 
 	if (!pkvm_iommu_ops || !pkvm_iommu_ops->set_identity)
 		return -ENODEV;
 
-	return pkvm_iommu_ops->set_identity(iommu, dev, on, flags);
+	/* set_identity not exposed to guests. */
+	ret = pkvm_devices_get_context(iommu, dev, NULL);
+	if (ret)
+		return ret;
+	ret = pkvm_iommu_ops->set_identity(iommu, dev, on, flags);
+	pkvm_devices_put_context(iommu, dev);
+	return ret;
 }
 
 size_t pkvm_iommu_map_sg(pkvm_handle_t domain_id, unsigned long iova, struct pkvm_iommu_sg *sg,
@@ -732,4 +925,39 @@ int pkvm_iommu_iotlb_sync_map(pkvm_handle_t domain_id,
 	ret = pkvm_iommu_ops->iotlb_sync_map(domain, iova, size);
 	domain_put(domain);
 	return ret;
+}
+
+int pkvm_iommu_register_pviommu_drv(pkvm_handle_t drv_id)
+{
+	return cmpxchg_release(&pviommu_drv_id, KVM_IOMMU_MAX_DRV, drv_id) ==
+		KVM_IOMMU_MAX_DRV ? 0 : -EBUSY;
+}
+
+int pkvm_iommu_dev_block_dma(pkvm_handle_t iommu_id, u32 endpoint_id, bool host_to_guest)
+{
+	struct pkvm_iommu_ops *pkvm_iommu_ops = get_drv(pviommu_drv_id);
+
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->dev_block_dma)
+		return -ENODEV;
+
+	return pkvm_iommu_ops->dev_block_dma(iommu_id, endpoint_id, host_to_guest);
+}
+
+int pkvm_iommu_use_dma(u64 phys_addr, size_t size)
+{
+	return __pkvm_use_dma(phys_addr, size, __get_vm());
+}
+
+int pkvm_iommu_unuse_dma(u64 phys_addr, size_t size)
+{
+	return __pkvm_unuse_dma(phys_addr, size, __get_vm());
+}
+
+int pkvm_iommu_id_to_token(pkvm_handle_t id, u64 *out_token)
+{
+	struct pkvm_iommu_ops *pkvm_iommu_ops = get_drv(pviommu_drv_id);
+
+	if (!pkvm_iommu_ops || !pkvm_iommu_ops->get_iommu_token_by_id)
+		return -ENODEV;
+	return pkvm_iommu_ops->get_iommu_token_by_id(id, out_token);
 }

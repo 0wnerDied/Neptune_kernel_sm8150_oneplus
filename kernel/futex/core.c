@@ -54,6 +54,7 @@
 
 #include "futex.h"
 #include "../locking/rtmutex_common.h"
+#include <trace/hooks/futex.h>
 
 static u32 __futex_mask __ro_after_init;
 static u32 __futex_shift __ro_after_init;
@@ -857,6 +858,7 @@ void __futex_queue(struct futex_q *q, struct futex_hash_bucket *hb,
 		   struct task_struct *task)
 {
 	int prio;
+	bool already_on_hb = false;
 
 	/*
 	 * The priority used to register this element is
@@ -869,8 +871,10 @@ void __futex_queue(struct futex_q *q, struct futex_hash_bucket *hb,
 	prio = min(current->normal_prio, MAX_RT_PRIO);
 
 	plist_node_init(&q->list, prio);
-	plist_add(&q->list, &hb->chain);
 	q->task = task;
+	trace_android_vh_alter_futex_plist_add(&q->list, &hb->chain, &already_on_hb);
+	if (!already_on_hb)
+		plist_add(&q->list, &hb->chain);
 }
 
 /**

@@ -3,6 +3,7 @@
 #define __KVM_ARM_SMMU_V3_HYP_H
 
 #include <asm/kvm_asm.h>
+#include <asm/kvm_host.h>
 
 #ifdef __KVM_NVHE_HYPERVISOR__
 #include <nvhe/spinlock.h>
@@ -175,7 +176,7 @@ extern struct pkvm_iommu_ops kvm_nvhe_sym(smmu_pv_ops);
 #endif
 
 enum kvm_arm_smmu_domain_type {
-	KVM_ARM_SMMU_DOMAIN_S1,
+	KVM_ARM_SMMU_DOMAIN_S1 = KVM_IOMMU_DOMAIN_ANY_TYPE,
 	KVM_ARM_SMMU_DOMAIN_S2,
 	KVM_ARM_SMMU_DOMAIN_MAX,
 };

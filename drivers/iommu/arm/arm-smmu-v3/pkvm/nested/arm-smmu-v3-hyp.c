@@ -728,7 +728,7 @@ static int smmu_init_pgt(void)
 }
 
 /* Called while the host is still trusted. */
-static int smmu_init(void)
+static int smmu_init(pkvm_handle_t drv_id)
 {
 	size_t smmu_arr_size = PAGE_ALIGN(sizeof(*kvm_hyp_arm_smmu_v3_smmus) *
 					  kvm_hyp_arm_smmu_v3_count);

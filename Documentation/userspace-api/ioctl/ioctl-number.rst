@@ -388,6 +388,7 @@ Code  Seq#    Include File                                             Comments
 0xBA  00-0F  uapi/linux/liveupdate.h                                   Pasha Tatashin
                                                                        <mailto:pasha.tatashin@soleen.com>
 0xBB  all    uapi/linux/zram_ioctl.h                                   Android zram ioctl driver
+0xBF  00-0F  uapi/linux/android/bpf_fd_loader.h                        Android BPF FD loader driver
 0xC0  00-0F  linux/usb/iowarrior.h
 0xCA  00-0F  uapi/misc/cxl.h                                           Dead since 6.15
 0xCA  10-2F  uapi/misc/ocxl.h

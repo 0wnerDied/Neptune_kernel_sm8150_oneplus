@@ -6,6 +6,7 @@
  *     Author: Alex Williamson <alex.williamson@redhat.com>
  */
 
+#include <linux/anon_inodes.h>
 #include <linux/errno.h>
 #include <linux/file.h>
 #include <linux/kvm_host.h>
@@ -21,12 +22,18 @@
 #include <asm/kvm_ppc.h>
 #endif
 
+#ifdef CONFIG_VFIO_PKVM_IOMMU
+#include <asm/kvm_pkvm.h>
+#endif
+
 struct kvm_vfio_file {
 	struct list_head node;
 	struct file *file;
 #ifdef CONFIG_SPAPR_TCE_IOMMU
 	struct iommu_group *iommu_group;
 #endif
+	/* Held from kvm_arch_assign_group() to kvm_arch_reclaim_group(). */
+	struct iommu_group *assigned_group;
 };
 
 struct kvm_vfio {
@@ -35,8 +42,23 @@ struct kvm_vfio {
 	bool noncoherent;
 };
 
+#ifdef CONFIG_VFIO_PKVM_IOMMU
+struct kvm_pviommu {
+	struct kvm *kvm;
+	int fd;
+};
+#endif
+
 static void kvm_vfio_file_set_kvm(struct file *file, struct kvm *kvm)
 {
+	/*
+	 * These symbols can't be added to KMI, as it pulls a lot of internal kernel structs
+	 * to the KMI which is impractical to track. Instead, for Android kernels both VFIO and
+	 * KVM are built-in and not modules, so they can directly call each other in that case.
+	 */
+#if IS_BUILTIN(CONFIG_VFIO)
+	vfio_file_set_kvm(file, kvm);
+#else
 	void (*fn)(struct file *file, struct kvm *kvm);
 
 	fn = symbol_get(vfio_file_set_kvm);
@@ -46,6 +68,7 @@ static void kvm_vfio_file_set_kvm(struct file *file, struct kvm *kvm)
 	fn(file, kvm);
 
 	symbol_put(vfio_file_set_kvm);
+#endif
 }
 
 static bool kvm_vfio_file_enforced_coherent(struct file *file)
@@ -66,6 +89,10 @@ static bool kvm_vfio_file_enforced_coherent(struct file *file)
 
 static bool kvm_vfio_file_is_valid(struct file *file)
 {
+	/* See kvm_vfio_file_set_kvm() */
+#if IS_BUILTIN(CONFIG_VFIO)
+	return vfio_file_is_valid(file);
+#else
 	bool (*fn)(struct file *file);
 	bool ret;
 
@@ -78,11 +105,36 @@ static bool kvm_vfio_file_is_valid(struct file *file)
 	symbol_put(vfio_file_is_valid);
 
 	return ret;
+#endif
 }
 
-#ifdef CONFIG_SPAPR_TCE_IOMMU
+static struct device *kvm_vfio_file_get_device(struct file *file)
+{
+	/* See kvm_vfio_file_set_kvm() */
+#if IS_BUILTIN(CONFIG_VFIO)
+	return vfio_file_get_device(file);
+#else
+	struct device *(*fn)(struct file *file);
+	struct device *dev;
+
+	fn = symbol_get(vfio_file_get_device);
+	if (!fn)
+		return NULL;
+
+	dev = fn(file);
+
+	symbol_put(vfio_file_get_device);
+
+	return dev;
+#endif
+}
+
 static struct iommu_group *kvm_vfio_file_iommu_group(struct file *file)
 {
+	/* See kvm_vfio_file_set_kvm(). The function is only built with VFIO_GROUP. */
+#if IS_BUILTIN(CONFIG_VFIO) && IS_ENABLED(CONFIG_VFIO_GROUP)
+	return vfio_file_iommu_group(file);
+#else
 	struct iommu_group *(*fn)(struct file *file);
 	struct iommu_group *ret;
 
@@ -95,8 +147,10 @@ static struct iommu_group *kvm_vfio_file_iommu_group(struct file *file)
 	symbol_put(vfio_file_iommu_group);
 
 	return ret;
+#endif
 }
 
+#ifdef CONFIG_SPAPR_TCE_IOMMU
 static void kvm_spapr_tce_release_vfio_group(struct kvm *kvm,
 					     struct kvm_vfio_file *kvf)
 {
@@ -140,11 +194,51 @@ static void kvm_vfio_update_coherency(struct kvm_device *dev)
 	}
 }
 
+static int kvm_vfio_assign_file(struct kvm_vfio_file *kvf, struct file *file)
+{
+	struct device *dev;
+	struct iommu_group *group;
+	int ret;
+
+	dev = kvm_vfio_file_get_device(file);
+	if (dev)
+		return kvm_arch_assign_device(dev);
+	group = kvm_vfio_file_iommu_group(file);
+	if (!group)
+		return -ENODEV;
+
+	ret = kvm_arch_assign_group(group);
+	if (ret) {
+		iommu_group_put(group);
+		return ret;
+	}
+
+	/* VFIO clears its pointer to the group when the last device is unbound. */
+	kvf->assigned_group = group;
+	return 0;
+}
+
+static void kvm_vfio_reclaim_file(struct kvm_vfio_file *kvf)
+{
+	struct device *dev;
+
+	dev = kvm_vfio_file_get_device(kvf->file);
+	if (dev) {
+		kvm_arch_reclaim_device(dev);
+		return;
+	}
+	if (kvf->assigned_group) {
+		kvm_arch_reclaim_group(kvf->assigned_group);
+		iommu_group_put(kvf->assigned_group);
+	}
+}
+
 static int kvm_vfio_file_add(struct kvm_device *dev, unsigned int fd)
 {
 	struct kvm_vfio *kv = dev->private;
 	struct kvm_vfio_file *kvf;
 	struct file *filp __free(fput) = NULL;
+	int ret;
 
 	filp = fget(fd);
 	if (!filp)
@@ -165,6 +259,12 @@ static int kvm_vfio_file_add(struct kvm_device *dev, unsigned int fd)
 	if (!kvf)
 		return -ENOMEM;
 
+	ret = kvm_vfio_assign_file(kvf, filp);
+	if (ret) {
+		kfree(kvf);
+		return ret;
+	}
+
 	kvf->file = get_file(filp);
 	list_add_tail(&kvf->node, &kv->file_list);
 
@@ -179,6 +279,7 @@ static void kvm_vfio_file_free(struct kvm_device *dev, struct kvm_vfio_file *kvf
 #ifdef CONFIG_SPAPR_TCE_IOMMU
 	kvm_spapr_tce_release_vfio_group(dev->kvm, kvf);
 #endif
+	kvm_vfio_reclaim_file(kvf);
 	kvm_vfio_file_set_kvm(kvf->file, NULL);
 	fput(kvf->file);
 	list_del(&kvf->node);
@@ -268,6 +369,190 @@ static int kvm_vfio_set_file(struct kvm_device *dev, long attr,
 	return -ENXIO;
 }
 
+#ifdef CONFIG_VFIO_PKVM_IOMMU
+static int kvm_vfio_pviommu_set_config(struct file *fiommu, struct kvm_vfio_iommu_config *config)
+{
+	int vfio_dev_fd = config->device_fd;
+	struct file *filp;
+	int ret;
+	u32 phys_sid;
+	pkvm_handle_t iommu;
+	struct kvm_pviommu *pviommu = fiommu->private_data;
+	struct device *dev;
+
+	filp = fget(vfio_dev_fd);
+	if (!filp)
+		return -EBADF;
+
+	dev = kvm_vfio_file_get_device(filp);
+	if (!dev) {
+		ret = -ENODEV;
+		goto err_fput;
+	}
+
+	ret = pkvm_iommu_device_id(dev, config->sid_idx, &iommu, &phys_sid);
+	if (ret)
+		goto err_fput;
+
+	ret = kvm_call_hyp_nvhe(__pkvm_pviommu_add_vsid, pviommu->kvm, pviommu->fd,
+				iommu, phys_sid, config->vsid);
+
+err_fput:
+	fput(filp);
+	return ret;
+}
+
+static long pviommufd_ioctl(struct file *filp, unsigned int ioctl,
+			    unsigned long arg)
+{
+	void __user *argp = (void __user *)arg;
+	struct kvm_vfio_iommu_config config;
+	__u32 usize;
+	int ret;
+
+	switch (ioctl) {
+	case KVM_PVIOMMU_SET_CONFIG:
+		if (copy_from_user(&usize, argp, sizeof(usize)))
+			return -EFAULT;
+		if (usize < offsetofend(struct kvm_vfio_iommu_config, __reserved))
+			return -EINVAL;
+		ret = copy_struct_from_user(&config, sizeof(config), argp, usize);
+		if (ret)
+			return ret;
+		if (config.__reserved)
+			return -EINVAL;
+
+		return kvm_vfio_pviommu_set_config(filp, &config);
+	default:
+		return -ENXIO;
+	}
+}
+
+static int pviommufd_release(struct inode *i, struct file *filp)
+{
+	struct kvm_pviommu *pviommu = filp->private_data;
+
+	kvm_put_kvm(pviommu->kvm);
+	kfree(pviommu);
+	return 0;
+}
+
+static const struct file_operations pviommu_fops = {
+	.unlocked_ioctl = pviommufd_ioctl,
+	.release = pviommufd_release,
+};
+
+static int kvm_vfio_pviommu_attach(struct kvm_device *dev)
+{
+	int ret;
+	struct kvm_pviommu *pviommu;
+	struct file *filep;
+	int fdno;
+
+	if (!is_protected_kvm_enabled())
+		return -EOPNOTSUPP;
+
+	pviommu = kmalloc(sizeof(*pviommu), GFP_KERNEL);
+	if (!pviommu)
+		return -ENOMEM;
+
+	pviommu->kvm = dev->kvm;
+
+	kvm_get_kvm(dev->kvm);
+	filep = anon_inode_getfile("kvm-pviommu", &pviommu_fops, pviommu, O_CLOEXEC);
+	if (IS_ERR(filep)) {
+		kvm_put_kvm(dev->kvm);
+		kfree(pviommu);
+		return PTR_ERR(filep);
+	}
+
+	fdno = get_unused_fd_flags(O_CLOEXEC);
+	if (fdno < 0) {
+		ret = fdno;
+		goto out_fput;
+	}
+
+	/*
+	 * Create pvIOMMU with this ID. The hypervisor takes the pvIOMMUs of a
+	 * VM when it creates the VM, a later one would have no effect.
+	 */
+	mutex_lock(&dev->kvm->arch.config_lock);
+	if (pkvm_hyp_vm_is_created(dev->kvm))
+		ret = -EBUSY;
+	else
+		ret = kvm_call_hyp_nvhe(__pkvm_pviommu_attach, dev->kvm, fdno);
+	mutex_unlock(&dev->kvm->arch.config_lock);
+	if (ret)
+		goto out_err;
+
+	pviommu->fd = fdno;
+	fd_install(fdno, filep);
+	return fdno;
+out_err:
+	put_unused_fd(fdno);
+out_fput:
+	fput(filep);
+	return ret;
+}
+
+static int kvm_vfio_pviommu_get_info(struct kvm_device *dev,
+				     struct kvm_vfio_iommu_info *info)
+{
+	int vfio_dev_fd = info->device_fd;
+	int ret = 0;
+	struct file *filp;
+	struct device *device;
+
+	filp = fget(vfio_dev_fd);
+	if (!filp)
+		return -EBADF;
+
+	device = kvm_vfio_file_get_device(filp);
+	if (!device) {
+		ret = -ENODEV;
+		goto err_fput;
+	}
+
+	info->out_nr_sids = pkvm_iommu_device_num_ids(device);
+	/* Device must be behind an IOMMU. */
+	if (info->out_nr_sids == 0)
+		ret = -ENODEV;
+err_fput:
+	fput(filp);
+	return ret;
+}
+
+static int kvm_vfio_pviommu(struct kvm_device *dev, long attr,
+			    void __user *arg)
+{
+	int32_t __user *argp = arg;
+	struct kvm_vfio_iommu_info info;
+	int ret;
+	__u32 usize;
+
+	switch (attr) {
+	case KVM_DEV_VFIO_PVIOMMU_ATTACH:
+		return kvm_vfio_pviommu_attach(dev);
+	case KVM_DEV_VFIO_PVIOMMU_GET_INFO:
+		if (copy_from_user(&usize, arg, sizeof(usize)))
+			return -EFAULT;
+		if (usize < offsetofend(struct kvm_vfio_iommu_info, __reserved))
+			return -EINVAL;
+		ret = copy_struct_from_user(&info, sizeof(info), argp, usize);
+		if (ret)
+			return ret;
+		if (info.__reserved)
+			return -EINVAL;
+
+		ret = kvm_vfio_pviommu_get_info(dev, &info);
+		if (ret)
+			return ret;
+		return copy_struct_to_user(arg, usize, &info, sizeof(info), NULL);
+	}
+	return -ENXIO;
+}
+#endif
+
 static int kvm_vfio_set_attr(struct kvm_device *dev,
 			     struct kvm_device_attr *attr)
 {
@@ -275,6 +560,11 @@ static int kvm_vfio_set_attr(struct kvm_device *dev,
 	case KVM_DEV_VFIO_FILE:
 		return kvm_vfio_set_file(dev, attr->attr,
 					 u64_to_user_ptr(attr->addr));
+#ifdef CONFIG_VFIO_PKVM_IOMMU
+	case KVM_DEV_VFIO_PVIOMMU:
+		return kvm_vfio_pviommu(dev, attr->attr,
+					u64_to_user_ptr(attr->addr));
+#endif
 	}
 
 	return -ENXIO;
@@ -294,6 +584,15 @@ static int kvm_vfio_has_attr(struct kvm_device *dev,
 			return 0;
 		}
 
+		break;
+#ifdef CONFIG_VFIO_PKVM_IOMMU
+	case KVM_DEV_VFIO_PVIOMMU:
+		switch (attr->attr) {
+		case KVM_DEV_VFIO_PVIOMMU_ATTACH:
+		case KVM_DEV_VFIO_PVIOMMU_GET_INFO:
+			return is_protected_kvm_enabled() ? 0 : -ENXIO;
+		}
+#endif
 		break;
 	}
 

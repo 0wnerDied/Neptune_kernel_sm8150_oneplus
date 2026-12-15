@@ -435,8 +435,8 @@ static void smmu_flush_deferred_unuse(struct kvm_smmu_unmapped *unmapped)
 {
 	while (unmapped->ptr) {
 		unmapped->ptr--;
-		WARN_ON(__pkvm_host_unuse_dma(unmapped->phys[unmapped->ptr],
-					      unmapped->size[unmapped->ptr]));
+		WARN_ON(pkvm_iommu_unuse_dma(unmapped->phys[unmapped->ptr],
+					     unmapped->size[unmapped->ptr]));
 	}
 }
 
@@ -906,6 +906,56 @@ out_unlock:
 	return ret;
 }
 
+static int smmu_dev_block_dma(pkvm_handle_t iommu, u32 sid, bool is_host2guest)
+{
+	struct hyp_arm_smmu_v3_device_pv *smmu = smmu_id_to_ptr(iommu);
+	struct arm_smmu_ste *dst;
+	int ret = 0;
+
+	if (!smmu)
+		return -ENODEV;
+
+	kvm_smmu_lock(&smmu->common);
+	dst = smmu_get_ste_ptr(&smmu->common, sid);
+	/* If no STE allocated, device is blocked. */
+	if (!dst)
+		goto out_unlock;
+
+	/*
+	 * VFIO will attach the device to a blocking domain, this will make the
+	 * kernel driver detach the device which should be have zeroed STE.
+	 * So, if this is not the current state of the device, something
+	 * went wrong.
+	 * For guests, we need to do more as guests might not exit cleanly
+	 * and the device might be translating, so we have to actually block
+	 * the device and clean the STE/CD.
+	 */
+	if (dst->data[0]) {
+		if (is_host2guest) {
+			ret = -EINVAL;
+		} else {
+			int i = 0;
+			__le64 *cd_table = NULL;
+			u32 cfg = FIELD_GET(STRTAB_STE_0_CFG, le64_to_cpu(dst->data[0]));
+
+			if (cfg == STRTAB_STE_0_CFG_S1_TRANS)
+				cd_table = hyp_phys_to_virt(le64_to_cpu(dst->data[0]) & STRTAB_STE_0_S1CTXPTR_MASK);
+
+			WRITE_ONCE(dst->data[0], 0);
+			WARN_ON(smmu_sync_ste(smmu, dst->data, sid));
+			for (i = 1; i < STRTAB_STE_DWORDS; i++)
+				WRITE_ONCE(dst->data[i], 0);
+			WARN_ON(smmu_sync_ste(smmu, dst->data, sid));
+			if (cd_table)
+				smmu_free_cd(cd_table);
+		}
+	}
+
+out_unlock:
+	kvm_smmu_unlock(&smmu->common);
+	return ret;
+}
+
 static int smmu_map_pages(struct kvm_hyp_iommu_domain *domain, unsigned long iova,
 			  phys_addr_t paddr, size_t pgsize,
 			  size_t pgcount, int prot, size_t *total_mapped)
@@ -932,7 +982,7 @@ static int smmu_map_pages(struct kvm_hyp_iommu_domain *domain, unsigned long iov
 		size_t count = min(pgcount, granule / sizeof(u64));
 		size_t size = count * pgsize, done = 0;
 
-		ret = __pkvm_host_use_dma(paddr, size);
+		ret = pkvm_iommu_use_dma(paddr, size);
 		if (ret)
 			break;
 
@@ -950,7 +1000,7 @@ static int smmu_map_pages(struct kvm_hyp_iommu_domain *domain, unsigned long iov
 		hyp_spin_unlock(&smmu_domain->pgt_lock);
 
 		if (done != size)
-			WARN_ON(__pkvm_host_unuse_dma(paddr + done, size - done));
+			WARN_ON(pkvm_iommu_unuse_dma(paddr + done, size - done));
 
 		pgcount -= done / pgsize;
 		*total_mapped += done;
@@ -1613,7 +1663,7 @@ static int smmu_init_idmap(void)
 	return 0;
 }
 
-static int smmu_init(void)
+static int smmu_init(pkvm_handle_t drv_id)
 {
 	size_t smmu_arr_size = PAGE_ALIGN(sizeof(*kvm_hyp_arm_smmu_v3_pv_smmus) *
 					  kvm_hyp_arm_smmu_v3_pv_count);
@@ -1646,6 +1696,7 @@ static int smmu_init(void)
 	if (ret)
 		goto out_reclaim_smmu;
 
+	pkvm_iommu_register_pviommu_drv(drv_id);
 	return 0;
 
 out_reclaim_smmu:
@@ -1653,6 +1704,17 @@ out_reclaim_smmu:
 		smmu_deinit_device(--smmu);
 	WARN_ON(__pkvm_hyp_donate_host(pfn, nr_pages));
 	return ret;
+}
+
+static int smmu_id_to_token(pkvm_handle_t smmu_id, u64 *out_token)
+{
+	struct hyp_arm_smmu_v3_device_pv *smmu = smmu_id_to_ptr(smmu_id);
+
+	if (!smmu)
+		return -EINVAL;
+
+	*out_token = smmu->common.mmio_addr;
+	return 0;
 }
 
 #ifdef MODULE
@@ -1680,4 +1742,6 @@ struct pkvm_iommu_ops smmu_pv_ops = {
 	.iova_to_phys			= smmu_iova_to_phys,
 	.dabt_handler			= smmu_dabt_handler,
 	.set_identity			= smmu_set_identity,
+	.dev_block_dma			= smmu_dev_block_dma,
+	.get_iommu_token_by_id		= smmu_id_to_token,
 };

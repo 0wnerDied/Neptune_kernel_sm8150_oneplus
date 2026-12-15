@@ -1259,12 +1259,13 @@ int kvm_pgtable_stage2_map(struct kvm_pgtable *pgt, u64 addr, u64 size,
 
 int kvm_pgtable_stage2_annotate(struct kvm_pgtable *pgt, u64 addr, u64 size,
 				void *mc, enum kvm_invalid_pte_type type,
-				kvm_pte_t pte_annot)
+				kvm_pte_t pte_annot, bool force_pte)
 {
 	int ret;
 	struct stage2_map_data map_data = {
 		.mmu		= pgt->mmu,
 		.memcache	= mc,
+		.force_pte	= force_pte,
 		.annotation	= true,
 		/* Pretend ID-mapped for kvm_block_mapping_supported() */
 		.phys		= ALIGN_DOWN(addr, PAGE_SIZE),

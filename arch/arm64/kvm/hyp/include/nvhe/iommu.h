@@ -12,6 +12,7 @@
  * @refs is 0 when free, 1 once allocated, plus one per attached device.
  */
 struct pkvm_iommu_ops;
+struct pkvm_hyp_vm;
 
 struct kvm_hyp_iommu_domain {
 	atomic_t		refs;
@@ -19,10 +20,16 @@ struct kvm_hyp_iommu_domain {
 	void			*priv;
 	/* The driver that allocated the domain, set while it is allocated. */
 	struct pkvm_iommu_ops	*driver;
+	void			*owner;
 };
 
+int pkvm_iommu_dev_block_dma(pkvm_handle_t iommu_id, u32 endpoint_id, bool host_to_guest);
+
+int pkvm_iommu_force_free_domain(pkvm_handle_t domain_id, struct pkvm_hyp_vm *vm);
+int pkvm_iommu_id_to_token(pkvm_handle_t smmu_id, u64 *out_token);
+
 struct pkvm_iommu_ops {
-	int (*init)(void);
+	int (*init)(pkvm_handle_t drv_id);
 	/*
 	 * Mirror [start, end) of the host stage-2 with IOMMU_* @prot, where 0
 	 * unmaps. Called with host_mmu.lock held. A range may already be mapped
@@ -63,7 +70,7 @@ struct pkvm_iommu_ops {
 	 * domain lock, arguments validated. map_pages() sets @mapped to the bytes
 	 * mapped before a failure and returns -ENOMEM with a pending request when
 	 * the host must top up the IOMMU pool. The driver calls
-	 * __pkvm_host_use_dma() before mapping and __pkvm_host_unuse_dma() after
+	 * pkvm_iommu_use_dma() before mapping and pkvm_iommu_unuse_dma() after
 	 * unmapping and invalidating the TLBs. unmap_pages() batches the
 	 * invalidations in @gather with pkvm_iommu_iotlb_gather_add_page(),
 	 * iotlb_sync() issues them.
@@ -85,10 +92,14 @@ struct pkvm_iommu_ops {
 	/* Optional, as iommu_domain_ops iotlb_sync_map() on an allocated @domain */
 	int (*iotlb_sync_map)(struct kvm_hyp_iommu_domain *domain,
 			      unsigned long iova, size_t size);
+	int (*dev_block_dma)(pkvm_handle_t iommu, u32 endpoint_id,
+			     bool is_host_to_guest);
+	int (*get_iommu_token_by_id)(pkvm_handle_t smmu_id, u64 *out_token);
 };
 
 int pkvm_iommu_init(void *pool_base, unsigned int nr_pages);
 int pkvm_iommu_register_ops(struct pkvm_iommu_ops *ops, pkvm_handle_t *drv_id);
+int pkvm_iommu_init_atomic_pool(struct kvm_hyp_memcache *atomic_mc);
 
 /* PKVM_TOPUP_HYP_IOMMU handlers for the pool filled by the host */
 int pkvm_iommu_topup(struct kvm_hyp_memcache *host_mc);
@@ -109,6 +120,10 @@ void pkvm_iommu_free_pages_atomic(void *ptr);
 /* Same from the pool topped up by the host, see refill_hyp_pool(). */
 void *pkvm_iommu_alloc_pages(u8 order);
 void pkvm_iommu_free_pages(void *ptr);
+
+/* IOMMU variants for drivers which are clueless about VCPUs. */
+int pkvm_iommu_use_dma(u64 phys_addr, size_t size);
+int pkvm_iommu_unuse_dma(u64 phys_addr, size_t size);
 
 bool pkvm_iommu_host_dabt_handler(struct user_pt_regs *regs, u64 esr, u64 addr);
 
@@ -141,4 +156,7 @@ void pkvm_iommu_iotlb_gather_add_page(struct kvm_hyp_iommu_domain *domain,
 /* For drivers, see the request_hyp_alloc module op */
 int pkvm_iommu_request_hyp_alloc(void);
 
+int pkvm_iommu_register_pviommu_drv(pkvm_handle_t iommu_id);
+
+extern pkvm_handle_t pviommu_drv_id;
 #endif /* __ARM64_KVM_NVHE_IOMMU_H__ */

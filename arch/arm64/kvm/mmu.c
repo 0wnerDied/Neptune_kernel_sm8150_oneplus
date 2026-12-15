@@ -309,16 +309,6 @@ static int kvm_host_page_count(void *addr)
 	return page_count(virt_to_page(addr));
 }
 
-static phys_addr_t kvm_host_pa(void *addr)
-{
-	return __pa(addr);
-}
-
-static void *kvm_host_va(phys_addr_t phys)
-{
-	return __va(phys);
-}
-
 static void clean_dcache_guest_page(void *va, size_t size)
 {
 	__clean_dcache_guest_page(va, size);
@@ -1914,6 +1904,34 @@ out_unlock:
 	return ret;
 }
 
+static int pkvm_mem_abort_device(struct kvm_vcpu *vcpu, struct kvm_memory_slot *memslot,
+				 u64 gfn, u64 nr_pages)
+{
+	while (nr_pages--) {
+		bool device, writable;
+		kvm_pfn_t pfn;
+		struct page *tmp;
+
+		pfn = __kvm_faultin_pfn(memslot, gfn, FOLL_WRITE, &writable, &tmp);
+		if (is_error_noslot_pfn(pfn))
+			return -EFAULT;
+
+		device = !pfn_is_map_memory(pfn);
+		if (device) {
+			int ret = kvm_call_hyp_nvhe(__pkvm_host_map_guest_mmio, pfn, gfn);
+			/* Ignore EEXIST as we might have raced with another vCPU. */
+			if (ret && (ret != -EEXIST))
+				return ret;
+		} else {
+			/* Release pin from __kvm_faultin_pfn(). */
+			kvm_release_faultin_page(vcpu->kvm, tmp, true, writable);
+			return -EFAULT;
+		}
+		gfn++;
+	}
+	return 0;
+}
+
 static int pkvm_pin_user_pages(const struct kvm_s2_fault_desc *s2fd,
 			       struct kvm_s2_fault_vma_info *s2vi)
 {
@@ -2457,6 +2475,14 @@ int pkvm_mem_abort_range(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa, size_t si
 	}
 
 	err = pkvm_mem_abort(&s2fd, size);
+	if (err == -EREMOTEIO) {
+		gfn_t gfn = fault_ipa >> PAGE_SHIFT;
+		gfn_t end = s2fd.memslot->base_gfn + s2fd.memslot->npages;
+
+		/* EL2 needs every page of the range. */
+		err = pkvm_mem_abort_device(vcpu, s2fd.memslot, gfn,
+					    min_t(u64, size >> PAGE_SHIFT, end - gfn));
+	}
 	srcu_read_unlock(&vcpu->kvm->srcu, idx);
 
 	return err;

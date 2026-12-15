@@ -19,7 +19,8 @@ static unsigned int requested_pool_pages;
  * @kern_ops: Kernel side of the driver, called from pkvm_iommu_init_driver().
  * @nr_pages: Number of pages the driver needs from the IOMMU pool, see
  *            kvm-arm.iommu_pgt_mem. The pool must hold the pages of all the
- *            registered drivers.
+ *            registered drivers. Zero when kvm-arm.iommu_pgt_mem is zero and
+ *            the driver fills the pool with pkvm_iommu_init_atomic_pool().
  *
  * Call before pKVM is finalised, from an initcall or from a module loaded by
  * pkvm_load_early_modules(). The hypervisor ops are registered from
@@ -39,7 +40,11 @@ int pkvm_iommu_register_driver(struct pkvm_iommu_driver *kern_ops,
 	if (!kern_ops)
 		return -ENODEV;
 
-	if (!nr_pages)
+	/*
+	 * A driver that asks for no pages uses pkvm_iommu_init_atomic_pool(),
+	 * which needs an empty boot pool.
+	 */
+	if (!nr_pages && pkvm_iommu_pages())
 		return -EINVAL;
 
 	if (nr_pages + requested_pool_pages > pkvm_iommu_pages()) {
@@ -80,6 +85,25 @@ int pkvm_iommu_register_hyp_ops(struct pkvm_iommu_ops *hyp_ops, pkvm_handle_t *d
 	return 0;
 }
 EXPORT_SYMBOL(pkvm_iommu_register_hyp_ops);
+
+/**
+ * pkvm_iommu_init_atomic_pool() - Initialise the IOMMU atomic pool from a memcache
+ * @atomic_mc: Pages for the pool. Each one is allocated as a whole, the pool
+ *             does not split or merge them.
+ *
+ * Alternative to kvm-arm.iommu_pgt_mem, which must be zero, for a driver
+ * registered with no pages. Only available before de-privilege, call from
+ * init_driver(). The hypervisor owns the pages it has taken, including on
+ * failure, so do not free @atomic_mc afterwards.
+ *
+ * Return: 0 on success.
+ */
+int pkvm_iommu_init_atomic_pool(struct kvm_hyp_memcache *atomic_mc)
+{
+	return kvm_call_hyp_nvhe(__pkvm_iommu_init_atomic_pool,
+				 atomic_mc->head, atomic_mc->nr_pages);
+}
+EXPORT_SYMBOL(pkvm_iommu_init_atomic_pool);
 
 /*
  * Called from finalize_pkvm() after the early modules are loaded and before
@@ -337,3 +361,90 @@ size_t pkvm_iommu_map_sg(pkvm_handle_t domain_id, struct pkvm_iommu_sg *sg,
 	return total_mapped;
 }
 EXPORT_SYMBOL(pkvm_iommu_map_sg);
+
+int pkvm_get_iommu_id_by_of(struct device_node *np, pkvm_handle_t *out_id)
+{
+	int ret = -ENODEV;
+	struct pkvm_iommu_driver *driver;
+
+	/* Find a driver that handles this device */
+	mutex_lock(&pkvm_iommu_reg_lock);
+	list_for_each_entry(driver, &pkvm_iommu_drivers, node) {
+		if (driver->get_iommu_id_by_of) {
+			ret = driver->get_iommu_id_by_of(np, out_id);
+			if (ret == 0)
+				break;
+		}
+	}
+
+	mutex_unlock(&pkvm_iommu_reg_lock);
+	return ret;
+}
+
+int pkvm_get_iommu_endpoint(struct of_phandle_args *iommu_spec, u64 *out_endpoint)
+{
+	int ret = -ENODEV;
+	struct pkvm_iommu_driver *driver;
+
+	/* Find a driver that handles this device */
+	mutex_lock(&pkvm_iommu_reg_lock);
+	list_for_each_entry(driver, &pkvm_iommu_drivers, node) {
+		if (driver->get_iommu_endpoint) {
+			ret = driver->get_iommu_endpoint(iommu_spec, out_endpoint);
+			if (ret == 0)
+				break;
+		}
+	}
+
+	mutex_unlock(&pkvm_iommu_reg_lock);
+	return ret;
+}
+
+int pkvm_iommu_device_num_ids(struct device *dev)
+{
+	int ret = 0;
+	struct pkvm_iommu_driver *driver;
+
+	mutex_lock(&pkvm_iommu_reg_lock);
+	list_for_each_entry(driver, &pkvm_iommu_drivers, node) {
+		if (driver->get_device_iommu_num_ids) {
+			ret = driver->get_device_iommu_num_ids(dev);
+			if (ret)
+				break;
+		}
+	}
+
+	mutex_unlock(&pkvm_iommu_reg_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(pkvm_iommu_device_num_ids);
+
+int pkvm_iommu_device_id(struct device *dev, u32 idx,
+			 pkvm_handle_t *out_iommu, u32 *out_sid)
+{
+	int ret = -ENODEV;
+	struct pkvm_iommu_driver *driver;
+
+	mutex_lock(&pkvm_iommu_reg_lock);
+	list_for_each_entry(driver, &pkvm_iommu_drivers, node) {
+		if (driver->get_device_iommu_id) {
+			ret = driver->get_device_iommu_id(dev, idx, out_iommu, out_sid);
+			if (ret == 0)
+				break;
+		}
+	}
+
+	mutex_unlock(&pkvm_iommu_reg_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(pkvm_iommu_device_id);
+
+int pkvm_iommu_guest_alloc_mc(struct kvm_hyp_memcache *mc, u32 pgsize, u32 nr_pages)
+{
+	return topup_hyp_memcache(mc, nr_pages, get_order(pgsize));
+}
+
+void pkvm_iommu_guest_free_mc(struct kvm_hyp_memcache *mc)
+{
+	free_hyp_memcache(mc);
+}

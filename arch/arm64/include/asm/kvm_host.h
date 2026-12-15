@@ -398,18 +398,25 @@ struct kvm_smccc_features {
 	unsigned long vendor_hyp_bmap_2; /* Function numbers 64-127 */
 };
 
+enum protected_vm_state {
+	PROTECTED_VM_ALIVE = 0,
+	PROTECTED_VM_DYING,
+	PROTECTED_VM_DEAD,
+};
+
 struct kvm_protected_vm {
 	pkvm_handle_t handle;
 	struct kvm_hyp_memcache stage2_teardown_mc;
+	struct kvm_hyp_memcache teardown_iommu_mc;
 	gpa_t pvmfw_load_addr;
 	bool is_created;
 
 	/*
-	 * True when the guest is being torn down. When in this state, the
-	 * guest's vCPUs can't be loaded anymore, but its pages can be
+	 * Bigger than one when the guest is being torn down. When in this state,
+	 * the guest's vCPUs can't be loaded anymore, but its pages can be
 	 * reclaimed by the host.
 	 */
-	bool is_dying;
+	enum protected_vm_state is_dying;
 	bool smc_forwarded;
 	u32 ffa_support;
 };
@@ -1099,6 +1106,9 @@ struct kvm_vcpu_arch {
 
 	/* Pages to top-up the pKVM/EL2 guest stage-2 pool */
 	struct kvm_hyp_memcache stage2_mc;
+
+	/* mem cache for pvIOMMU usage in guests. */
+	struct kvm_hyp_memcache iommu_mc;
 
 	/* To be read on ARM_EXCEPTION_PKVM_HYP_REQ */
 	struct pkvm_hyp_req pkvm_hyp_req;
@@ -1958,6 +1968,12 @@ struct pkvm_iommu_sg;
 
 struct pkvm_iommu_driver {
 	int (*init_driver)(void);
+	int (*get_iommu_id_by_of)(struct device_node *np, pkvm_handle_t *out_id);
+	int (*get_device_iommu_num_ids)(struct device *dev);
+	int (*get_device_iommu_id)(struct device *dev, u32 id,
+				   pkvm_handle_t *out_iommu, u32 *out_sid);
+	int (*get_iommu_endpoint)(struct of_phandle_args *iommu_spec, u64 *out_endpoint);
+
 	/* Private to core. */
 	struct list_head node;
 };
@@ -1965,7 +1981,10 @@ struct pkvm_iommu_driver {
 int pkvm_iommu_register_driver(struct pkvm_iommu_driver *kern_ops,
 			       unsigned int nr_pages);
 int pkvm_iommu_register_hyp_ops(struct pkvm_iommu_ops *hyp_ops, pkvm_handle_t *drv_id);
+int pkvm_iommu_init_atomic_pool(struct kvm_hyp_memcache *atomic_mc);
 int __init pkvm_iommu_init_driver(void);
+int pkvm_get_iommu_id_by_of(struct device_node *np, pkvm_handle_t *out_id);
+int pkvm_get_iommu_endpoint(struct of_phandle_args *iommu_spec, u64 *out_endpoint);
 
 /*
  * Hypercall wrappers for the kernel IOMMU driver. They resolve the hypervisor
@@ -1995,6 +2014,13 @@ int pkvm_iommu_unshare_hyp_sg(struct pkvm_iommu_sg *sg, unsigned int nents);
 size_t pkvm_iommu_map_sg(pkvm_handle_t domain_id, struct pkvm_iommu_sg *sg,
 			 unsigned long iova, unsigned int nent,
 			 unsigned int prot, gfp_t gfp);
+
+int pkvm_iommu_guest_alloc_mc(struct kvm_hyp_memcache *mc, u32 pgsize, u32 nr_pages);
+void pkvm_iommu_guest_free_mc(struct kvm_hyp_memcache *mc);
+
+int pkvm_iommu_device_num_ids(struct device *dev);
+int pkvm_iommu_device_id(struct device *dev, u32 idx,
+			 pkvm_handle_t *out_iommu, u32 *out_sid);
 #endif
 /*
  * Unlike previous android versions, where we supported 1 << 16 domains,
@@ -2004,6 +2030,10 @@ size_t pkvm_iommu_map_sg(pkvm_handle_t domain_id, struct pkvm_iommu_sg *sg,
  * than enough.
  */
 #define KVM_IOMMU_MAX_DOMAINS		512
+#define KVM_IOMMU_MAX_HOST_DOMAINS (KVM_IOMMU_MAX_DOMAINS >> 1)
+
+/* Reserve type for IOMMU core, which means that is a guest. */
+#define KVM_IOMMU_DOMAIN_ANY_TYPE				0
 
 struct pkvm_iommu_sg {
 	phys_addr_t phys;
@@ -2028,4 +2058,15 @@ static inline void pkvm_iommu_sg_free(struct pkvm_iommu_sg *sg, unsigned int nen
 	free_pages_exact(sg, pkvm_iommu_sg_nents_size(nents));
 }
 
+#define __KVM_HAVE_ARCH_ASSIGNED_DEVICE_GROUP
+
+static inline phys_addr_t kvm_host_pa(void *addr)
+{
+	return __pa(addr);
+}
+
+static inline void *kvm_host_va(phys_addr_t phys)
+{
+	return __va(phys);
+}
 #endif /* __ARM64_KVM_HOST_H__ */

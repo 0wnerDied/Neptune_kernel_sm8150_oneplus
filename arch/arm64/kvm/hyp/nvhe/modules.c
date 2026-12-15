@@ -318,9 +318,11 @@ const struct pkvm_module_ops module_ops = {
 	.hyp_alloc = hyp_alloc,
 	.hyp_free = hyp_free,
 	.iommu_iotlb_gather_add_page = pkvm_iommu_iotlb_gather_add_page,
-	.host_use_dma = __pkvm_host_use_dma,
-	.host_unuse_dma = __pkvm_host_unuse_dma,
+	.host_use_dma = pkvm_iommu_use_dma,
+	.host_unuse_dma = pkvm_iommu_unuse_dma,
 	.init_hvc_pd = pkvm_init_hvc_pd,
+	.device_register_ops = pkvm_device_register_ops,
+	.iommu_register_pviommu_drv = pkvm_iommu_register_pviommu_drv,
 };
 
 static void *pkvm_module_hyp_va(struct pkvm_el2_module *mod, void *kern_va)

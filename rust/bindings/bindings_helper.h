@@ -195,3 +195,7 @@ const size_t RUST_CONST_HELPER_ASHMEM_FULL_NAME_LEN = ASHMEM_FULL_NAME_LEN;
 #if IS_ENABLED(CONFIG_ANDROID_WRAPFD)
 #include <linux/wrapfd.h>
 #endif
+
+#if IS_ENABLED(CONFIG_ANDROID_BPF_FD_LOADER)
+#include "../../drivers/android/bpf/bpf_fd_loader.h"
+#endif

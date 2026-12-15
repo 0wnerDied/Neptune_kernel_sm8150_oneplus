@@ -82,6 +82,8 @@ enum __kvm_host_smccc_func {
 	__KVM_HOST_SMCCC_FUNC___pkvm_register_hcall,
 	__KVM_HOST_SMCCC_FUNC___pkvm_late_cpus_finalize,
 	__KVM_HOST_SMCCC_FUNC___pkvm_iommu_register_ops,
+	__KVM_HOST_SMCCC_FUNC___pkvm_iommu_init_atomic_pool,
+	__KVM_HOST_SMCCC_FUNC___pkvm_devices_init,
 
 	MARKER(__KVM_HOST_SMCCC_FUNC_MIN_PKVM),
 
@@ -153,6 +155,11 @@ enum __kvm_host_smccc_func {
 	__KVM_HOST_SMCCC_FUNC___pkvm_tlb_flush_vmid,
 	__KVM_HOST_SMCCC_FUNC___pkvm_ptdump,
 	__KVM_HOST_SMCCC_FUNC___pkvm_host_get_ffa_version,
+	__KVM_HOST_SMCCC_FUNC___pkvm_device_hyp_assign_mmio,
+	__KVM_HOST_SMCCC_FUNC___pkvm_device_reclaim_mmio,
+	__KVM_HOST_SMCCC_FUNC___pkvm_host_map_guest_mmio,
+	__KVM_HOST_SMCCC_FUNC___pkvm_pviommu_attach,
+	__KVM_HOST_SMCCC_FUNC___pkvm_pviommu_add_vsid,
 
 	MARKER(__KVM_HOST_SMCCC_FUNC_MAX),
 

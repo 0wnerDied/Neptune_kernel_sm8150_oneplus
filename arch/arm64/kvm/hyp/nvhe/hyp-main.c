@@ -29,6 +29,7 @@
 #include <nvhe/mm.h>
 #include <nvhe/pkvm.h>
 #include <nvhe/trace/trace.h>
+#include <nvhe/pviommu-host.h>
 #include <nvhe/trap_handler.h>
 
 DEFINE_PER_CPU(struct kvm_nvhe_init_params, kvm_init_params);
@@ -366,6 +367,11 @@ static void handle_pvm_entry_hvc64(struct pkvm_hyp_vcpu *hyp_vcpu)
 		return;
 	}
 
+	if (psci_fn == ARM_SMCCC_VENDOR_HYP_KVM_DEV_REQ_PWR_FUNC_ID) {
+		pkvm_device_request_power_pvm_entry(hyp_vcpu);
+		return;
+	}
+
 	switch (psci_fn) {
 	case PSCI_0_2_FN_CPU_ON:
 	case PSCI_0_2_FN64_CPU_ON:
@@ -541,6 +547,7 @@ static void handle_pvm_exit_hvc64(struct pkvm_hyp_vcpu *hyp_vcpu)
 	case PSCI_0_2_FN64_AFFINITY_INFO:
 	case PSCI_1_1_FN_SYSTEM_RESET2:
 	case PSCI_1_1_FN64_SYSTEM_RESET2:
+	case ARM_SMCCC_VENDOR_HYP_KVM_DEV_REQ_PWR_FUNC_ID:
 		n = 3;
 		break;
 
@@ -1792,6 +1799,26 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_iommu_register_ops, struct pkvm_iommu_ops *, o
 	return ret ?: drv_id;
 }
 
+DEFINE_KVM_HOST_HCALL(int, __pkvm_iommu_init_atomic_pool,
+	phys_addr_t, head, unsigned long, nr_pages)
+{
+	struct kvm_hyp_memcache host_mc = {
+		.head = head,
+		.nr_pages = nr_pages,
+	};
+
+	return pkvm_iommu_init_atomic_pool(&host_mc);
+}
+
+DEFINE_KVM_HOST_HCALL0(int, __pkvm_devices_init)
+{
+	/*
+	 * Devices must be initialised after the IOMMUs driver is initialised.
+	 * We do this in a separate HVC to avoid complexity.
+	 */
+	return pkvm_init_devices();
+}
+
 DEFINE_KVM_HOST_HCALL(int, __pkvm_host_iommu_alloc_domain,
 	pkvm_handle_t, drv_id, pkvm_handle_t, iommu_id, pkvm_handle_t, domain_id,
 	unsigned int, type)
@@ -1896,6 +1923,50 @@ DEFINE_KVM_HOST_HCALL(int, __pkvm_host_iommu_iotlb_sync_map,
 	return pkvm_iommu_iotlb_sync_map(domain_id, iova, size);
 }
 
+DEFINE_KVM_HOST_HCALL(int, __pkvm_device_hyp_assign_mmio,
+	u64, pfn, u64, nr_pages)
+{
+	return pkvm_device_hyp_assign_mmio(pfn, nr_pages);
+}
+
+DEFINE_KVM_HOST_HCALL(int, __pkvm_device_reclaim_mmio,
+	u64, pfn, u64, nr_pages)
+{
+	return pkvm_device_reclaim_mmio(pfn, nr_pages);
+}
+
+DEFINE_KVM_HOST_HCALL(int, __pkvm_host_map_guest_mmio,
+	u64, pfn, u64, gfn)
+{
+	struct pkvm_hyp_vcpu *hyp_vcpu;
+	int ret;
+
+	hyp_vcpu = pkvm_get_loaded_hyp_vcpu();
+	if (!hyp_vcpu || !pkvm_hyp_vcpu_is_protected(hyp_vcpu))
+		return -EINVAL;
+
+	/* Top-up our per-vcpu memcache from the host's */
+	ret = pkvm_refill_memcache(hyp_vcpu);
+	if (ret)
+		return ret;
+
+	return pkvm_host_map_guest_mmio(hyp_vcpu, pfn, gfn);
+}
+
+DEFINE_KVM_HOST_HCALL(int, __pkvm_pviommu_attach,
+	struct kvm __kern *, host_kvm, int, pviommu)
+{
+	return pkvm_pviommu_attach(kern_hyp_va_host(host_kvm), pviommu);
+}
+
+DEFINE_KVM_HOST_HCALL(int, __pkvm_pviommu_add_vsid,
+	struct kvm __kern *, host_kvm, int, pviommu, pkvm_handle_t, iommu,
+	u32, sid, u32, vsid)
+{
+	return pkvm_pviommu_add_vsid(kern_hyp_va_host(host_kvm), pviommu, iommu,
+				     sid, vsid);
+}
+
 typedef void (*hcall_t)(struct kvm_cpu_context *);
 
 #define HANDLE_FUNC(x)	[__KVM_HOST_SMCCC_FUNC_##x] = (hcall_t)handle_##x
@@ -1926,6 +1997,8 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_register_hcall),
 	HANDLE_FUNC(__pkvm_late_cpus_finalize),
 	HANDLE_FUNC(__pkvm_iommu_register_ops),
+	HANDLE_FUNC(__pkvm_iommu_init_atomic_pool),
+	HANDLE_FUNC(__pkvm_devices_init),
 	HANDLE_FUNC(__kvm_timer_set_cntvoff),
 	HANDLE_FUNC(__tracing_load),
 	HANDLE_FUNC(__tracing_unload),
@@ -1989,6 +2062,11 @@ static const hcall_t host_hcall[] = {
 	HANDLE_FUNC(__pkvm_tlb_flush_vmid),
 	HANDLE_FUNC(__pkvm_ptdump),
 	HANDLE_FUNC(__pkvm_host_get_ffa_version),
+	HANDLE_FUNC(__pkvm_device_hyp_assign_mmio),
+	HANDLE_FUNC(__pkvm_device_reclaim_mmio),
+	HANDLE_FUNC(__pkvm_host_map_guest_mmio),
+	HANDLE_FUNC(__pkvm_pviommu_attach),
+	HANDLE_FUNC(__pkvm_pviommu_add_vsid),
 };
 
 static void handle_host_hcall(struct kvm_cpu_context *host_ctxt)

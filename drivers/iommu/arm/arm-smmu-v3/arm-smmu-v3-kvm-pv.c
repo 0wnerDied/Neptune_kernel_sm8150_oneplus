@@ -308,7 +308,7 @@ static int kvm_arm_smmu_domain_finalize(struct kvm_arm_smmu_domain *kvm_smmu_dom
 
 	/* The domain ID is the ASID of its stage-1 translation. */
 	ret = ida_alloc_range(&kvm_arm_smmu_domain_ida, 0,
-			      min(KVM_IOMMU_MAX_DOMAINS, 1 << smmu->asid_bits) - 1,
+			      min(KVM_IOMMU_MAX_HOST_DOMAINS, 1 << smmu->asid_bits) - 1,
 			      GFP_KERNEL);
 	if (ret < 0)
 		return ret;
@@ -1035,8 +1035,63 @@ err_free:
 	return ret;
 }
 
+static int kvm_arm_smmu_v3_id(struct device *dev)
+{
+	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
+	struct host_arm_smmu_device *host_smmu = smmu_to_host(smmu);
+
+	return host_smmu->id;
+}
+
+static int kvm_arm_v3_id_by_of(struct device_node *np, pkvm_handle_t *out_id)
+{
+	struct device *dev;
+
+	dev = driver_find_device_by_of_node(&kvm_arm_smmu_driver.driver, np);
+	if (!dev)
+		return -ENODEV;
+
+	*out_id = kvm_arm_smmu_v3_id(dev);
+	put_device(dev);
+	return 0;
+}
+
+static int kvm_arm_smmu_v3_num_ids(struct device *dev)
+{
+	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
+
+	if (!fwspec || !kvm_arm_smmu_get_by_fwnode(fwspec->iommu_fwnode))
+		return 0;
+
+	return fwspec->num_ids;
+}
+
+static int kvm_arm_smmu_v3_device_id(struct device *dev, u32 idx,
+				     pkvm_handle_t *out_iommu, u32 *out_sid)
+{
+	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
+	struct arm_smmu_master *master;
+
+	/* Behind another IOMMU driver the private data is not a master. */
+	if (!fwspec || !kvm_arm_smmu_get_by_fwnode(fwspec->iommu_fwnode))
+		return -ENODEV;
+
+	master = dev_iommu_priv_get(dev);
+	if (!master)
+		return -ENODEV;
+	if (idx >= fwspec->num_ids)
+		return -ENOENT;
+
+	*out_sid = fwspec->ids[idx];
+	*out_iommu = kvm_arm_smmu_v3_id(master->smmu->dev);
+	return 0;
+}
+
 static struct pkvm_iommu_driver kvm_smmu_v3_ops = {
 	.init_driver = kvm_arm_smmu_v3_init_drv,
+	.get_iommu_id_by_of = kvm_arm_v3_id_by_of,
+	.get_device_iommu_num_ids = kvm_arm_smmu_v3_num_ids,
+	.get_device_iommu_id = kvm_arm_smmu_v3_device_id,
 };
 
 static int kvm_arm_smmu_v3_register(void)

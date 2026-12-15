@@ -181,6 +181,10 @@ DECLARE_KVM_HOST_HCALL0(void, __pkvm_late_cpus_finalize)
  * set_identity, a domain belongs to the driver that allocated it.
  */
 DECLARE_KVM_HOST_HCALL(int, __pkvm_iommu_register_ops, struct pkvm_iommu_ops *, ops)
+/* @head and @nr_pages are those of a struct kvm_hyp_memcache */
+DECLARE_KVM_HOST_HCALL(int, __pkvm_iommu_init_atomic_pool,
+	phys_addr_t, head, unsigned long, nr_pages)
+DECLARE_KVM_HOST_HCALL0(int, __pkvm_devices_init)
 
 DECLARE_KVM_HOST_HCALL0(int, __pkvm_prot_finalize)
 
@@ -328,6 +332,17 @@ DECLARE_KVM_HOST_HCALL(int, __pkvm_ptdump,
 	pkvm_handle_t, handle, enum pkvm_ptdump_ops, op,
 	struct pkvm_ptdump_log_hdr __kern *, log)
 DECLARE_KVM_HOST_HCALL0(u64, __pkvm_host_get_ffa_version)
+DECLARE_KVM_HOST_HCALL(int, __pkvm_device_hyp_assign_mmio,
+	u64, pfn, u64, nr_pages)
+DECLARE_KVM_HOST_HCALL(int, __pkvm_device_reclaim_mmio,
+	u64, pfn, u64, nr_pages)
+DECLARE_KVM_HOST_HCALL(int, __pkvm_host_map_guest_mmio,
+	u64, pfn, u64, gfn)
+DECLARE_KVM_HOST_HCALL(int, __pkvm_pviommu_attach,
+	struct kvm __kern *, host_kvm, int, pviommu)
+DECLARE_KVM_HOST_HCALL(int, __pkvm_pviommu_add_vsid,
+	struct kvm __kern *, host_kvm, int, pviommu, pkvm_handle_t, iommu,
+	u32, sid, u32, vsid)
 DECLARE_KVM_HOST_HCALL(int, __pkvm_sync_ftrace,
 	unsigned long, host_func_pg)
 DECLARE_KVM_HOST_HCALL0(int, __pkvm_disable_ftrace)
