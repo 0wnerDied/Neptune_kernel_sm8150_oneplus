@@ -130,6 +130,27 @@ static ssize_t icnss_sysfs_store(struct kobject *kobj,
 static struct kobj_attribute icnss_sysfs_attribute =
 	__ATTR(shutdown, 0660, NULL, icnss_sysfs_store);
 
+void icnss_set_fw_version(struct device *dev, u32 version, u32 ext)
+{
+	struct icnss_priv *priv = icnss_get_priv(dev);
+
+	if (priv)
+		WRITE_ONCE(priv->wmi_fw_version, (u64)ext << 32 | version);
+}
+
+static ssize_t cnss_version_information_show(struct device *dev,
+					     struct device_attribute *attr, char *buf)
+{
+	struct icnss_priv *priv = icnss_get_priv(dev);
+	u64 fw = READ_ONCE(priv->wmi_fw_version);
+	u32 version = lower_32_bits(fw);
+
+	return sysfs_emit(buf, "%u.%u.%u.%u.%u\n", version >> 28,
+			  (version >> 24) & 0xf, (version >> 20) & 0xf,
+			  version & 0x7fff, upper_32_bits(fw) >> 28);
+}
+static DEVICE_ATTR_RO(cnss_version_information);
+
 static int icnss_assign_msa_perm_all(struct icnss_priv *priv,
 				     enum icnss_msa_perm new_perm)
 {
@@ -1656,6 +1677,12 @@ static void icnss_sysfs_create(struct icnss_priv *priv)
 {
 	int ret;
 
+	if (oneplus_sm8150_machine()) {
+		ret = device_create_file(&priv->pdev->dev, &dev_attr_cnss_version_information);
+		if (ret)
+			pr_err("unable to create firmware version file: %d\n", ret);
+	}
+
 	atomic_set(&priv->is_shutdown, 0);
 
 	priv->icnss_kobject = kobject_create_and_add("shutdown_wlan",
@@ -1676,6 +1703,9 @@ static void icnss_sysfs_create(struct icnss_priv *priv)
 
 static void icnss_sysfs_destroy(struct icnss_priv *priv)
 {
+	if (oneplus_sm8150_machine())
+		device_remove_file(&priv->pdev->dev, &dev_attr_cnss_version_information);
+
 	if (priv->icnss_kobject) {
 		kobject_put(priv->icnss_kobject);
 		priv->icnss_kobject = NULL;

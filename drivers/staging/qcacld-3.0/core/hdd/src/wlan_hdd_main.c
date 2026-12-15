@@ -88,6 +88,7 @@
 #include <linux/ethtool.h>
 #include <linux/of.h>
 #include <linux/oneplus/guacamole.h>
+#include <soc/qcom/icnss.h>
 
 #ifdef WLAN_FEATURE_DP_BUS_BANDWIDTH
 #include "qdf_periodic_work.h"
@@ -2382,6 +2383,9 @@ int hdd_update_tgt_cfg(hdd_handle_t hdd_handle, struct wma_tgt_cfg *cfg)
 	hdd_ctx->target_fw_version = cfg->target_fw_version;
 	hdd_ctx->target_fw_vers_ext = cfg->target_fw_vers_ext;
 	hdd_extract_fw_version_info(hdd_ctx);
+	if (pld_get_bus_type(hdd_ctx->parent_dev) == PLD_BUS_TYPE_SNOC)
+		icnss_set_fw_version(hdd_ctx->parent_dev, cfg->target_fw_version,
+				     cfg->target_fw_vers_ext);
 
 	hdd_ctx->hw_bd_id = cfg->hw_bd_id;
 	qdf_mem_copy(&hdd_ctx->hw_bd_info, &cfg->hw_bd_info,

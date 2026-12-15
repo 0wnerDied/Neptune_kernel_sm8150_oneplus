@@ -184,6 +184,7 @@ struct icnss_priv {
 	u32 board_id;
 	u32 soc_id;
 	struct wlfw_fw_version_info fw_version_info;
+	u64 wmi_fw_version;
 	u32 nr_mem_region;
 	struct icnss_mem_region_info mem_region[WLFW_MAX_NUM_MEMORY_REGIONS];
 	struct mutex on_off_lock;
