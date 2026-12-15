@@ -138,6 +138,7 @@ static void camx_ife_signal_frame(struct camx_ife_frame *frame, int error)
 {
 	unsigned int i;
 
+	camx_ife_sync_frame(frame, false);
 	for (i = 0; i < frame->num_fences; i++)
 		cam_sync_fence_signal(frame->fences[i], error);
 }
@@ -189,7 +190,6 @@ static void camx_ife_finish_frame(struct work_struct *work)
 		atomic_dec(&ife->queued_frames);
 		queue_work(system_highpri_wq, &ife->rearm);
 	}
-	camx_ife_sync_frame(frame, false);
 	camx_ife_signal_frame(frame, error);
 	camx_ife_frame_put(frame);
 	if (error || !pix) {
@@ -385,7 +385,6 @@ static void camx_ife_queue_frame(struct camss_camx_ife *ife, struct camx_ife_fra
 	bool right_active = right->write_mask;
 	unsigned int i;
 
-	camx_ife_sync_frame(frame, true);
 	if ((paths & BIT(VFE_LINE_PIX)) && vfe_175_camif_has_chroma(line))
 		camx_ife_write_camif(line, frame, frame->stripes ? frame->stripes->path[0] : NULL,
 				     shared);
@@ -612,6 +611,9 @@ static struct camx_ife_frame *camx_ife_get_frame(struct cam_crm_memory *mem,
 	}
 	frame->request_id = config->request_id;
 	INIT_WORK(&frame->finish, camx_ife_finish_frame);
+
+	/* Prepare all writers before the short window for register update. */
+	camx_ife_sync_frame(frame, true);
 
 	return frame;
 
@@ -2311,6 +2313,7 @@ static int camx_ife_config(struct camss_camx *camx, struct file *file,
 		ret = camx_ife_stage_update(ife, config.request_id, frame,
 					    update_bw ? &traffic : NULL);
 		if (ret) {
+			camx_ife_sync_frame(frame, false);
 			camx_ife_frame_put(frame);
 		} else if (update_bw) {
 			ife->votes.camnoc_bps = votes->camnoc_bps;
