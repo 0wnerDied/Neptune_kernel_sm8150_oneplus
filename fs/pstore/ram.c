@@ -122,6 +122,19 @@ static struct persistent_ram_zone *boot_console;
 static DEFINE_RAW_SPINLOCK(early_trace_lock);
 static bool boot_trace_active;
 
+static unsigned int ramoops_ftrace_count(u32 flags)
+{
+	return flags & RAMOOPS_FLAG_FTRACE_PER_CPU ? nr_cpu_ids : 1;
+}
+
+static size_t ramoops_zone_size(size_t bytes, unsigned int count, bool devinfo)
+{
+	size_t size = bytes / count;
+
+	/* Keep the byte-granular 4.14 layout on devices with devinfo. */
+	return devinfo ? size : ALIGN_DOWN(size, 2);
+}
+
 void __init ramoops_early_trace_init(void)
 {
 	struct device_node *np __free(device_node) = NULL;
@@ -131,6 +144,8 @@ void __init ramoops_early_trace_init(void)
 	char label[] = "ramoops:pmsg";
 	u32 record_sz = 0, console_sz = 0, ftrace_sz = 0;
 	u32 pmsg_sz = 0, devinfo_sz = 0, ecc_sz = 0, memtype = 0;
+	unsigned int count;
+	u32 flags = 0;
 	size_t mem_sz, dump_mem_sz, dump_used = 0;
 	phys_addr_t mprz_paddr;
 
@@ -153,6 +168,7 @@ void __init ramoops_early_trace_init(void)
 	of_property_read_u32(np, "pmsg-size", &pmsg_sz);
 	of_property_read_u32(np, "devinfo-size", &devinfo_sz);
 	of_property_read_u32(np, "ecc-size", &ecc_sz);
+	of_property_read_u32(np, "flags", &flags);
 
 	if (record_sz && !is_power_of_2(record_sz))
 		record_sz = rounddown_pow_of_two(record_sz);
@@ -165,12 +181,24 @@ void __init ramoops_early_trace_init(void)
 	if (devinfo_sz && !is_power_of_2(devinfo_sz))
 		devinfo_sz = rounddown_pow_of_two(devinfo_sz);
 
-	if (!pmsg_sz || (size_t)console_sz + ftrace_sz + pmsg_sz + devinfo_sz > mem_sz)
+	if (!pmsg_sz || (u64)console_sz + ftrace_sz + pmsg_sz + devinfo_sz > mem_sz)
 		return;
 
 	dump_mem_sz = mem_sz - console_sz - ftrace_sz - pmsg_sz - devinfo_sz;
-	if (record_sz)
-		dump_used = (dump_mem_sz / record_sz) * record_sz;
+	if (record_sz && dump_mem_sz) {
+		count = dump_mem_sz / record_sz;
+		if (!count)
+			return;
+		dump_used = count * ramoops_zone_size(dump_mem_sz, count, devinfo_sz);
+		if (!dump_used)
+			return;
+	}
+	if (ftrace_sz) {
+		count = ramoops_ftrace_count(flags);
+		ftrace_sz = count * ramoops_zone_size(ftrace_sz, count, devinfo_sz);
+		if (!ftrace_sz)
+			return;
+	}
 
 	mprz_paddr = res.start + dump_used + console_sz + ftrace_sz;
 	if (mprz_paddr + pmsg_sz > res.start + mem_sz)
@@ -698,9 +726,7 @@ static int ramoops_init_przs(const char *name,
 		goto fail;
 	}
 
-	zone_sz = mem_sz / *cnt;
-	if (!cxt->devinfo_size)
-		zone_sz = ALIGN_DOWN(zone_sz, 2);
+	zone_sz = ramoops_zone_size(mem_sz, *cnt, cxt->devinfo_size);
 	if (!zone_sz) {
 		dev_err(dev, "%s zone size == 0\n", name);
 		goto fail;
@@ -970,9 +996,7 @@ static int ramoops_probe(struct platform_device *pdev)
 	if (err)
 		goto fail_init;
 
-	cxt->max_ftrace_cnt = (cxt->flags & RAMOOPS_FLAG_FTRACE_PER_CPU)
-				? nr_cpu_ids
-				: 1;
+	cxt->max_ftrace_cnt = ramoops_ftrace_count(cxt->flags);
 	err = ramoops_init_przs("ftrace", dev, cxt, &cxt->fprzs, &paddr,
 				cxt->ftrace_size, -1,
 				&cxt->max_ftrace_cnt, LINUX_VERSION_CODE,
