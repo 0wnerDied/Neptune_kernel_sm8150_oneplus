@@ -341,6 +341,10 @@ static int qcom_pas_map_carveout(struct rproc *rproc, phys_addr_t mem_phys, size
 	return ret;
 }
 
+static bool hold_mpss_xo;
+module_param(hold_mpss_xo, bool, 0444);
+MODULE_PARM_DESC(hold_mpss_xo, "Keep the OnePlus 7 modem XO vote until shutdown");
+
 static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
 {
 	struct qcom_pas *pas = container_of(q6v5, struct qcom_pas, q6v5);
@@ -350,7 +354,10 @@ static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
 	if (pas->cx_supply)
 		regulator_disable(pas->cx_supply);
 	clk_disable_unprepare(pas->aggre2_clk);
-	clk_disable_unprepare(pas->xo);
+	if (!pas->sm8150_mpss || !hold_mpss_xo)
+		clk_disable_unprepare(pas->xo);
+	else
+		ramoops_boot_progress("MPSS keeping XO after handover\n");
 	pas->proxy_pds_retained = pas->keep_proxy_pds_on;
 	qcom_pas_pds_unvote(pas, pas->proxy_pds_retained);
 }
@@ -363,6 +370,9 @@ static void qcom_pas_release_proxy(struct qcom_pas *pas)
 		pas->q6v5.handover_issued = true;
 		qcom_pas_handover(&pas->q6v5);
 	}
+
+	if (pas->sm8150_mpss && hold_mpss_xo)
+		clk_disable_unprepare(pas->xo);
 
 	if (!pas->proxy_pds_retained)
 		return;
