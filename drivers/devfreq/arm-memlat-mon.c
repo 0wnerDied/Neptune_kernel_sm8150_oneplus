@@ -181,9 +181,11 @@ static int memlat_set_freq(struct device *dev, unsigned long *freq, u32 flags)
 		return PTR_ERR(opp);
 	dev_pm_opp_put(opp);
 
-	/* OSM and the CPU port are 16 bytes wide, the DDR port is four. */
-	peak = *freq / 1000 * (lat->mon.compute || lat->miss_event == LLCC_MISSES ? 4 : 16);
-	if (lat->mon.idle && (lat->mon.reset || *freq == lat->mon.map[0].target_hz))
+	if (lat->profile.is_bandwidth)
+		peak = Bps_to_icc((u64)*freq * SZ_1M);
+	else
+		peak = *freq / 1000 * 16;
+	if (lat->mon.idle && (lat->mon.reset || *freq == lat->mon.map[0].target))
 		peak = 0;
 	if (peak == lat->peak)
 		return 0;
@@ -222,9 +224,12 @@ static int memlat_miss_type(struct device *dev, u32 event)
 
 static int memlat_parse_map(struct arm_memlat *lat)
 {
+	struct devfreq_dev_profile *profile = &lat->profile;
 	struct memlat_monitor *mon = &lat->mon;
+	bool ddr = mon->compute || lat->miss_event == LLCC_MISSES;
 	struct device *dev = lat->dev;
 	const __be32 *data;
+	u32 last_hz = 0;
 	unsigned int i;
 	int len, ret;
 
@@ -243,20 +248,40 @@ static int memlat_parse_map(struct arm_memlat *lat)
 	if (!mon->map)
 		return -ENOMEM;
 
+	if (lat->miss_event != L2D_REFILL) {
+		ret = guacamole_bw_table(dev, ddr, profile);
+		if (ret)
+			return ret;
+		for (i = 0; i < profile->max_state; i++) {
+			ret = dev_pm_opp_add(dev, profile->freq_table[i], 0);
+			if (ret)
+				return ret;
+		}
+	}
+
 	for (i = 0; i < mon->count; i++) {
 		struct memlat_entry *entry = &mon->map[i];
+		u32 hz;
 
 		entry->cpu_khz = be32_to_cpup(data++);
-		entry->target_hz = be32_to_cpup(data++);
-		if (entry->cpu_khz < 1000 || !entry->target_hz ||
-		    entry->target_hz % 1000)
+		hz = be32_to_cpup(data++);
+		if (entry->cpu_khz < 1000 || (i && entry->cpu_khz <= entry[-1].cpu_khz) ||
+		    !hz || hz % 1000 || hz < last_hz)
 			return -EINVAL;
-		if (i && (entry->cpu_khz <= entry[-1].cpu_khz ||
-			  entry->target_hz < entry[-1].target_hz))
-			return -EINVAL;
-		if (i && entry->target_hz == entry[-1].target_hz)
+		last_hz = hz;
+
+		if (profile->is_bandwidth) {
+			/* DDR transfers four bytes per cycle, LLCC transfers 16. */
+			entry->target = (u64)hz * (ddr ? 4 : 16) / SZ_1M;
+			if (!entry->target)
+				return -EINVAL;
 			continue;
-		ret = dev_pm_opp_add(dev, entry->target_hz, 0);
+		}
+
+		entry->target = hz;
+		if (i && entry->target == entry[-1].target)
+			continue;
+		ret = dev_pm_opp_add(dev, entry->target, 0);
 		if (ret)
 			return ret;
 	}

@@ -17,7 +17,7 @@ struct memlat_sample {
 
 struct memlat_entry {
 	u32 cpu_khz;
-	u32 target_hz;
+	u32 target;
 };
 
 struct memlat_monitor {

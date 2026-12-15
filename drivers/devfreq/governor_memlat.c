@@ -19,7 +19,7 @@ static unsigned long memlat_target(struct memlat_monitor *mon, u64 mhz)
 		if (mhz <= mon->map[i].cpu_khz / 1000)
 			break;
 
-	return mon->map[i].target_hz;
+	return mon->map[i].target;
 }
 
 static int memlat_get_freq(struct devfreq *df, unsigned long *freq)
@@ -108,14 +108,16 @@ static DEVICE_ATTR_RW(ratio_ceil);
 
 static ssize_t freq_map_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	struct memlat_monitor *mon = to_devfreq(dev)->data;
+	struct devfreq *df = to_devfreq(dev);
+	struct memlat_monitor *mon = df->data;
 	unsigned int i;
 	ssize_t len;
 
-	len = sysfs_emit(buf, "CPU (kHz)\tTarget (Hz)\n");
+	len = sysfs_emit(buf, "CPU (kHz)\tTarget (%s)\n",
+			 df->profile->is_bandwidth ? "MiB/s" : "Hz");
 	for (i = 0; i < mon->count; i++)
 		len += sysfs_emit_at(buf, len, "%u\t%u\n", mon->map[i].cpu_khz,
-				     mon->map[i].target_hz);
+				     mon->map[i].target);
 
 	return len;
 }
