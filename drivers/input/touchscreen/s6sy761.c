@@ -45,10 +45,11 @@
 #define S6SY761_TOUCH_FUNCTION		0x30 /* R/W for get/set */
 #define S6SY761_CHARGER_MODE		0x32
 #define S6SY761_WAKEUP_GESTURE_MODE	0x39
+#define S6SY761_SENSITIVITY_CTRL	0x3f
 #define S6SY761_CMD_REFRESH_RATE_SWITCH	0x40
 #define S6SY761_TOUCH_HOLD_SWITCH	0x43
 #define S6SY761_PROXIMITY_CALIBRATE	0x44
-#define S6SY761_GAME_FAST_SLIDE		0x45
+#define S6SY761_GAME_MODE		0x45
 #define S6SY761_CMD_GRIP_ENABLE		0x4b
 #define S6SY761_FIRMWARE_INTEGRITY	0x21
 #define S6SY761_PANEL_INFO		0x23
@@ -1292,6 +1293,19 @@ static int s6sy761_program_refresh_rate(struct s6sy761_data *sdata,
 				hz >= 90 ? 90 : 60);
 }
 
+static int s6sy761_program_game(struct s6sy761_data *sdata, bool enable)
+{
+	u8 sensitivity[4] = { [3] = enable ? 0x12 : 0x18 };
+	int ret;
+
+	ret = i2c_smbus_write_i2c_block_data(sdata->client, S6SY761_SENSITIVITY_CTRL,
+					     sizeof(sensitivity), sensitivity);
+	if (ret)
+		return ret;
+
+	return s6sy761_write_u8(sdata, S6SY761_GAME_MODE, enable);
+}
+
 static int s6sy761_apply_edge_limit(struct s6sy761_data *sdata)
 {
 	static const u8 corner_cfg[4] = { 0x00, 0x64, 0x00, 0x64 };
@@ -1635,8 +1649,13 @@ static void s6sy761_restore_runtime_modes(struct s6sy761_data *sdata, bool panel
 {
 	s6sy761_program_refresh_rate(sdata, oneplus_panel_get_refresh_rate());
 	s6sy761_restore_proximity(sdata, panel_on);
-	if (sdata->game_mode)
-		s6sy761_write_u8(sdata, S6SY761_GAME_FAST_SLIDE, 1);
+	if (panel_on && (sdata->game_mode || oneplus_sm8150_machine())) {
+		int ret = s6sy761_program_game(sdata, sdata->game_mode);
+
+		if (ret)
+			dev_warn_ratelimited(&sdata->client->dev,
+					     "failed to restore game mode: %d\n", ret);
+	}
 	if (sdata->charge_detect)
 		s6sy761_write_u8(sdata, S6SY761_CHARGER_MODE, 0x02);
 	if (sdata->edge_limit)
@@ -1910,6 +1929,12 @@ static int s6sy761_panel_idle_locked(struct s6sy761_data *sdata,
 	}
 
 	s6sy761_release_contacts(sdata);
+	if (sdata->powered && sdata->game_mode) {
+		ret = s6sy761_program_game(sdata, false);
+		if (ret)
+			dev_warn_ratelimited(&sdata->client->dev,
+					     "failed to exit game mode: %d\n", ret);
+	}
 	if (sdata->proximity_mode == S6SY761_PROXIMITY_ON)
 		s6sy761_restore_proximity(sdata, false);
 	ret = s6sy761_sync_idle_locked(sdata);
@@ -2297,11 +2322,13 @@ static ssize_t s6sy761_game_switch_read(struct file *file, char __user *buf,
 					size_t len, loff_t *pos)
 {
 	struct s6sy761_data *sdata = pde_data(file_inode(file));
-	char out[16];
+	char out[112];
 	int n;
 
 	scoped_guard(mutex, &sdata->input->mutex)
-		n = scnprintf(out, sizeof(out), "%u\n", sdata->game_mode);
+		n = scnprintf(out, sizeof(out),
+			      "%u, smooth_level:0, sensitive_level:0, high_frame_support:0, high_frame_value:0\n",
+			      sdata->game_mode);
 
 	return simple_read_from_buffer(buf, len, pos, out, n);
 }
@@ -2321,13 +2348,12 @@ static ssize_t s6sy761_game_switch_write(struct file *file,
 		return ret;
 
 	guard(mutex)(&sdata->input->mutex);
-	sdata->game_mode = val;
 	if (!sdata->suspended && sdata->powered && !READ_ONCE(sdata->panel_blanked)) {
-		ret = s6sy761_write_u8(sdata, S6SY761_GAME_FAST_SLIDE,
-				       val ? 1 : 0);
+		ret = s6sy761_program_game(sdata, val);
 		if (ret)
 			return ret;
 	}
+	sdata->game_mode = val;
 
 	return len;
 }
