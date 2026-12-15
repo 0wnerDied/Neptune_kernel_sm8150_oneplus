@@ -129,6 +129,7 @@ struct qcom_pas {
 	bool keep_proxy_pds_on;
 	bool proxy_pds_retained;
 	bool sm8150_mpss;
+	struct delayed_work mpss_drop_level;
 
 	const char *dtb_firmware_name;
 	int pas_id;
@@ -349,6 +350,19 @@ static bool hold_mpss_pds;
 module_param(hold_mpss_pds, bool, 0444);
 MODULE_PARM_DESC(hold_mpss_pds, "Keep OnePlus 7 modem power domains on at handover");
 
+static unsigned int mpss_proxy_ms;
+module_param(mpss_proxy_ms, uint, 0444);
+MODULE_PARM_DESC(mpss_proxy_ms, "Keep retained modem proxy levels for up to 60000 ms");
+
+static void qcom_pas_mpss_drop_level(struct work_struct *work)
+{
+	struct qcom_pas *pas = container_of(to_delayed_work(work), struct qcom_pas,
+					    mpss_drop_level);
+
+	qcom_pas_pds_unvote(pas, true);
+	ramoops_boot_progress("MPSS released startup levels\n");
+}
+
 static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
 {
 	struct qcom_pas *pas = container_of(q6v5, struct qcom_pas, q6v5);
@@ -363,6 +377,14 @@ static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
 	else
 		ramoops_boot_progress("MPSS keeping XO after handover\n");
 	pas->proxy_pds_retained = pas->keep_proxy_pds_on;
+	if (pas->sm8150_mpss && pas->proxy_pds_retained && mpss_proxy_ms) {
+		unsigned int ms = min(mpss_proxy_ms, 60000U);
+
+		ramoops_boot_progress("MPSS retaining startup level=%u ms=%u\n",
+				      pas->proxy_level, ms);
+		schedule_delayed_work(&pas->mpss_drop_level, msecs_to_jiffies(ms));
+		return;
+	}
 	qcom_pas_pds_unvote(pas, pas->proxy_pds_retained);
 	if (pas->sm8150_mpss && pas->proxy_pds_retained)
 		ramoops_boot_progress("MPSS keeping CX and MSS after handover\n");
@@ -383,6 +405,10 @@ static void qcom_pas_release_proxy(struct qcom_pas *pas)
 	if (!pas->proxy_pds_retained)
 		return;
 
+	if (pas->sm8150_mpss && mpss_proxy_ms) {
+		cancel_delayed_work_sync(&pas->mpss_drop_level);
+		qcom_pas_pds_unvote(pas, true);
+	}
 	pas->proxy_pds_retained = false;
 	for (i = 0; i < pas->proxy_pd_count; i++)
 		pm_runtime_put(pas->proxy_pds[i]);
@@ -502,6 +528,9 @@ clear_firmware:
 static int qcom_pas_sm8150_mpss_shutdown(struct qcom_pas *pas)
 {
 	int ret;
+
+	/* Serialize the delayed handover with the new shutdown vote. */
+	cancel_delayed_work_sync(&pas->mpss_drop_level);
 
 	/* The modem may have dropped its own votes before the watchdog. */
 	ramoops_reset_trace("mpss-proxy", pas->pas_id);
@@ -1168,6 +1197,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	if (guacamole)
 		pas->proxy_level = RPMH_REGULATOR_LEVEL_TURBO;
 	pas->sm8150_mpss = guacamole && of_device_is_compatible(np, "qcom,sm8150-mpss-pas");
+	INIT_DELAYED_WORK(&pas->mpss_drop_level, qcom_pas_mpss_drop_level);
 	pas->keep_proxy_pds_on = guacamole_slpi || (pas->sm8150_mpss && hold_mpss_pds);
 	rproc->has_iommu = of_property_present(np, "iommus");
 	if (IS_ENABLED(CONFIG_SYSFS) && guacamole) {
@@ -1310,6 +1340,7 @@ static void qcom_pas_remove(struct platform_device *pdev)
 	rproc_del(pas->rproc);
 
 	qcom_q6v5_deinit(&pas->q6v5);
+	cancel_delayed_work_sync(&pas->mpss_drop_level);
 	qcom_pas_unassign_memory_region(pas);
 	qcom_remove_glink_subdev(pas->rproc, &pas->glink_subdev);
 	qcom_remove_sysmon_subdev(pas->sysmon);
