@@ -1521,6 +1521,69 @@
 		};
 	};
 
+	pmic@3 {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		pm8150b_haptics: haptics@c000 {
+			compatible = "qcom,pm8150b-haptics";
+			reg = <0xc000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			interrupts = <3 0xc0 0 IRQ_TYPE_EDGE_BOTH>,
+				     <3 0xc0 1 IRQ_TYPE_EDGE_BOTH>;
+			interrupt-names = "short-circuit", "play";
+			qcom,lra-period-us = <6667>;
+			qcom,vmax-microvolt = <3400000>;
+			qcom,motor-vmax-microvolt = <2820000>;
+
+			effect@0 {
+				reg = <0>;
+				qcom,waveform = [3e 3e 3e];
+				qcom,lra-period-us = <6667>;
+				qcom,vmax-microvolt = <3596000>;
+				qcom,brake-pattern = [01 00 00 00];
+			};
+
+			effect@1 {
+				reg = <1>;
+				qcom,waveform = [7e 7e 02 02 02 02 02 02];
+				qcom,lra-period-us = <7143>;
+				qcom,vmax-microvolt = <3596000>;
+				qcom,waveform-repeat = <2>;
+			};
+
+			effect@2 {
+				reg = <2>;
+				qcom,waveform = [7e 7e];
+				qcom,lra-period-us = <4000>;
+				qcom,vmax-microvolt = <3596000>;
+			};
+
+			effect@3 {
+				reg = <3>;
+				qcom,waveform = [7e 7e 7e];
+				qcom,lra-period-us = <6667>;
+				qcom,vmax-microvolt = <3596000>;
+			};
+
+			effect@4 {
+				reg = <4>;
+				qcom,waveform = [7e 7e];
+				qcom,lra-period-us = <5000>;
+				qcom,vmax-microvolt = <3596000>;
+			};
+
+			effect@5 {
+				reg = <5>;
+				qcom,waveform = [7e 7e 7e];
+				qcom,lra-period-us = <6667>;
+				qcom,vmax-microvolt = <3596000>;
+				qcom,brake-pattern = [03 00 00 00];
+			};
+		};
+	};
+
 	pmic@4 {
 		pon@800 {
 			status = "okay";
