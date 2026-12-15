@@ -20,6 +20,8 @@
 #define CAMX_CDM_DMI_64			0x0b
 #define CAMX_CDM_INLINE_DMI_32		0x4c
 #define CAMX_CDM_INLINE_DMI_64		0x4d
+#define CAMX_CDM_SWD_DMI_32		0x70
+#define CAMX_CDM_SWD_DMI_64		0x71
 #define CAMX_DMI_CONFIG			0xc24
 #define CAMX_DMI_AUTO_INC		BIT(8)
 #define CAMX_DMI_ADDR			0xc28
@@ -534,7 +536,8 @@ static int camx_ife_append_iq(struct cam_crm_memory *mem, const struct camx_cmd_
 			continue;
 		}
 
-		inline_dmi = opcode == CAMX_CDM_INLINE_DMI_32 || opcode == CAMX_CDM_INLINE_DMI_64;
+		inline_dmi = opcode == CAMX_CDM_INLINE_DMI_32 || opcode == CAMX_CDM_INLINE_DMI_64 ||
+			     opcode == CAMX_CDM_SWD_DMI_32 || opcode == CAMX_CDM_SWD_DMI_64;
 		if (!inline_dmi && opcode != CAMX_CDM_DMI && opcode != CAMX_CDM_DMI_32 &&
 		    opcode != CAMX_CDM_DMI_64) {
 			pr_warn_ratelimited("camss: unsupported IFE command %#x at word %u\n",
