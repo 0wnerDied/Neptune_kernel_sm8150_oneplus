@@ -541,7 +541,15 @@ enum smb5_therm_band {
 	SMB5_THERM_HOT_CUTOFF,
 };
 
+/* The final cooling state disables charging independently of FCC. */
+static const unsigned int smb5_cooling_ua[] = {
+	SMB5_FCC_DEFAULT_MAX_UA, 1500000, 1000000, 500000,
+};
+
+#define SMB5_COOLING_DISABLE	ARRAY_SIZE(smb5_cooling_ua)
+
 struct smb5_therm_state {
+	unsigned int cooling_state;
 	unsigned int board_ua;
 	bool board_hot;
 	unsigned int stage;
@@ -1796,9 +1804,12 @@ static unsigned int smb5_effective_fcc_ua_locked(const struct smb_chip *chip,
 						 unsigned int adapter_fcc_ua)
 {
 	unsigned int fcc_ua = min(adapter_fcc_ua, chip->max_fcc_ua);
+	unsigned int state;
 
 	lockdep_assert_held(&chip->dash_icl.lock);
 	fcc_ua = min3(fcc_ua, chip->therm.fcc_ua, chip->therm.board_ua);
+	state = min_t(unsigned int, chip->therm.cooling_state, SMB5_COOLING_DISABLE - 1);
+	fcc_ua = min(fcc_ua, smb5_cooling_ua[state]);
 	fcc_ua = min(fcc_ua, chip->usb_conn_limit_ua);
 	if (chip->usb_therm_fault || !chip->usb_conn_sampled ||
 	    !chip->therm.sampled || chip->therm.inhibit)
@@ -1920,7 +1931,8 @@ static void smb5_update_therm_state_locked(struct smb_chip *chip,
 static bool smb5_charge_requested(struct smb_chip *chip)
 {
 	lockdep_assert_held(&chip->dash_icl.lock);
-	return chip->charging_enabled && chip->mmi_charging_enable && !chip->op_disable_charge;
+	return chip->charging_enabled && chip->mmi_charging_enable && !chip->op_disable_charge &&
+	       chip->therm.cooling_state != SMB5_COOLING_DISABLE;
 }
 
 static bool smb5_charge_allowed_locked(struct smb_chip *chip)
@@ -2668,7 +2680,7 @@ static int smb5_dash_input_ready(struct smb_chip *chip)
 	unsigned int apsd;
 	int online, present, voltage, ret;
 
-	if (!chip->usb_conn_sampled || chip->usb_therm_fault ||
+	if (!chip->usb_conn_sampled || chip->usb_therm_fault || chip->therm.cooling_state ||
 	    chip->usb_conn_limit_ua != UINT_MAX || chip->therm.board_ua < SMB5_RP3P0_ICL_UA)
 		return -EAGAIN;
 
@@ -4790,6 +4802,57 @@ static void smb5_unregister_fg_device(void *data)
 	platform_device_unregister(data);
 }
 
+static int smb5_get_max_state(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	*state = SMB5_COOLING_DISABLE;
+	return 0;
+}
+
+static int smb5_get_cur_state(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	struct smb_chip *chip = cdev->devdata;
+
+	guard(mutex)(&chip->dash_icl.lock);
+	*state = chip->therm.cooling_state;
+	return 0;
+}
+
+static int smb5_set_cur_state(struct thermal_cooling_device *cdev, unsigned long state)
+{
+	struct smb_chip *chip = cdev->devdata;
+	int ret;
+
+	if (state > SMB5_COOLING_DISABLE)
+		return -EINVAL;
+
+	guard(mutex)(&chip->dash_icl.lock);
+	/* Reapply repeated votes after a failed or unconfirmed PMIC write. */
+	chip->therm.cooling_state = state;
+
+	/* The MCU controls the battery current while it owns the cable. */
+	if (state && chip->dash_icl.owner) {
+		chip->dash_icl.source_changed = true;
+		power_supply_changed(chip->chg_psy);
+	}
+
+	if (state == SMB5_COOLING_DISABLE) {
+		/* Require a fresh battery sample before restarting. */
+		if (chip->charge_guard_state == SMB5_CHARGE_GUARD_IDLE)
+			chip->charge_guard_state = SMB5_CHARGE_GUARD_RESTORE;
+		ret = smb5_sync_charge_enable_locked(chip);
+	} else {
+		ret = smb5_update_charge_limits_locked(chip);
+	}
+	smb5_schedule_charge_guard(chip);
+	return ret;
+}
+
+static const struct thermal_cooling_device_ops smb5_cooling_ops = {
+	.get_max_state = smb5_get_max_state,
+	.get_cur_state = smb5_get_cur_state,
+	.set_cur_state = smb5_set_cur_state,
+};
+
 static int smb5_register_battery_supply(struct smb_chip *chip)
 {
 	struct power_supply_config config = { .drv_data = chip };
@@ -5165,6 +5228,16 @@ static int smb_probe(struct platform_device *pdev)
 				return rc;
 			enable_delayed_work(&chip->charge_guard_work);
 			smb5_schedule_charge_guard(chip);
+		}
+		if (IS_ENABLED(CONFIG_THERMAL_OF) && chip->batt_info &&
+		    device_property_present(chip->dev, "#cooling-cells")) {
+			struct thermal_cooling_device *cdev;
+
+			cdev = devm_thermal_of_cooling_device_register(chip->dev, 0, "battery",
+								       chip, &smb5_cooling_ops);
+			if (IS_ERR(cdev))
+				return dev_err_probe(chip->dev, PTR_ERR(cdev),
+						     "battery cooling device\n");
 		}
 		return 0;
 	}
