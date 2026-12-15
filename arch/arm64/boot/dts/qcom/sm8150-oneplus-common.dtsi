@@ -490,6 +490,7 @@
 		debounce = <15625>;
 		bias-pull-up;
 		linux,code = <KEY_VOLUMEDOWN>;
+		wakeup-source;
 		status = "okay";
 	};
 };
@@ -552,12 +553,6 @@
 
 &dcc {
 	status = "disabled";
-};
-
-&watchdog {
-	timeout-sec = <20>;
-	pretimeout-sec = <9>;
-	qcom,auto-start;
 };
 
 &tlmm {
