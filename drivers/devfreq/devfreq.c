@@ -239,8 +239,9 @@ int devfreq_update_status(struct devfreq *devfreq, unsigned long freq)
 	lockdep_assert_held(&devfreq->lock);
 	cur_time = get_jiffies_64();
 
-	/* Immediately exit if previous_freq is not initialized yet. */
-	if (!devfreq->previous_freq)
+	/* A suspendable bandwidth table includes an idle state at zero. */
+	if (!devfreq->previous_freq &&
+	    (!devfreq->profile->is_bandwidth || devfreq->freq_table[0]))
 		goto out;
 
 	prev_lev = devfreq_get_freq_level(devfreq, devfreq->previous_freq);
@@ -692,7 +693,7 @@ static int devfreq_notifier_call(struct notifier_block *nb, unsigned long type,
 	mutex_lock(&devfreq->lock);
 
 	devfreq->scaling_min_freq = find_available_min_freq(devfreq);
-	if (!devfreq->scaling_min_freq)
+	if (!devfreq->scaling_min_freq && !devfreq->profile->is_bandwidth)
 		goto out;
 
 	devfreq->scaling_max_freq = find_available_max_freq(devfreq);
@@ -875,7 +876,7 @@ struct devfreq *devfreq_add_device(struct device *dev,
 	}
 
 	devfreq->scaling_min_freq = find_available_min_freq(devfreq);
-	if (!devfreq->scaling_min_freq) {
+	if (!devfreq->scaling_min_freq && !devfreq->profile->is_bandwidth) {
 		mutex_unlock(&devfreq->lock);
 		err = -EINVAL;
 		goto err_dev;
