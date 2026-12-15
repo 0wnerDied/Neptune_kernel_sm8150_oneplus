@@ -4233,8 +4233,8 @@
 			reg = <0 0x0ac4e000 0 0x4000>,
 			      <0 0x0ac52000 0 0x4000>;
 			reg-names = "encoder", "dma";
-			interrupts = <GIC_SPI 474 IRQ_TYPE_LEVEL_HIGH>,
-				     <GIC_SPI 475 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <GIC_SPI 474 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SPI 475 IRQ_TYPE_EDGE_RISING>;
 			interrupt-names = "encoder", "dma";
 			clocks = <&camcc CAM_CC_JPEG_CLK>, <&camcc CAM_CC_CPAS_AHB_CLK>;
 			clock-names = "jpeg", "ahb";
