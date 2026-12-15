@@ -605,8 +605,9 @@ static int samsung_oneplus_dsc_send_seed_matrix(struct samsung_oneplus_dsc *ctx,
 
 	lockdep_assert_held(&ctx->io_lock);
 
-	ret = samsung_oneplus_dsc_send_cmd_set(ctx, commands, ARRAY_SIZE(commands),
-					       flags);
+	/* Stock S6E3HC2 tables end every SEED packet with a transfer. */
+	ret = samsung_oneplus_dsc_send_cmd_set_mode(ctx, commands,
+						    ARRAY_SIZE(commands), flags, false);
 	if (ret)
 		samsung_oneplus_dsc_write(ctx->dsi, MIPI_DSI_GENERIC_LONG_WRITE,
 					  flags, lock, sizeof(lock));
@@ -1974,7 +1975,7 @@ static const struct samsung_oneplus_dsc_cmd samsung_oneplus_night_on_cmds[] = {
 	DSC_LONG(0, 0x81, 0x80),
 	DSC_LONG(0, 0xf0, 0x5a, 0x5a),
 	DSC_LONG(0, 0xb0, 0x02),
-	DSC_DCS_LONG(10, 0x67, 0xbb, 0x0e, 0x04, 0x3e, 0xd8, 0x12,
+	DSC_DCS_LONG(0, 0x67, 0xbb, 0x0e, 0x04, 0x3e, 0xd8, 0x12,
 		     0x09, 0x05, 0xea, 0x41, 0xe2, 0xd0, 0xe5, 0x09,
 		     0xf6, 0xd0, 0xd0, 0x11, 0xf8, 0xfe, 0xdc),
 	DSC_LONG(0, 0x67, 0x00, 0x00),
