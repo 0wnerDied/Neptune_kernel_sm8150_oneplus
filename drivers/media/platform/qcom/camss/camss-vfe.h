@@ -246,6 +246,11 @@ struct vfe_device {
 	int stream_count;
 	spinlock_t output_lock;
 	struct camss_camx_ife *camx_rdi;
+	struct {
+		u32 top[2];
+		u32 bus[3];
+		u8 sofs;
+	} camx_irq;
 	enum vfe_line_id wm_output_map[VFE_175_BUS_WM_COUNT];
 	struct vfe_line line[VFE_LINE_NUM_MAX];
 	u32 reg_update;

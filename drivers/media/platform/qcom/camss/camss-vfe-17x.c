@@ -136,6 +136,8 @@
 #define		STATUS2_DUAL_COMP_OVERWRITE		BIT(7)
 
 #define VFE_BUS_IRQ_CLEAR_GLOBAL		(0x2068)
+#define VFE_BUS_COMP_ERROR_STATUS		(0x206c)
+#define VFE_BUS_COMP_OVERWRITE_STATUS		(0x2070)
 
 #define VFE_BUS_WM_DEBUG_STATUS_CFG		(0x226c)
 #define		DEBUG_STATUS_CFG_STATUS0(n)	BIT(n)
@@ -476,6 +478,8 @@ static void vfe_175_select_wms(struct vfe_device *vfe, struct vfe_line *line,
 
 	if (!vfe->res->camif_wm && !line->video_out.camx_reserved)
 		return;
+	if (line->video_out.camx_reserved && vfe->res->camif_wm)
+		memset(&vfe->camx_irq, 0, sizeof(vfe->camx_irq));
 	for_each_set_bit(i, &mask, line->output.wm_num) {
 		unsigned int wm = line->output.wm_idx[i];
 		bool batch = buf->batch_mask & BIT(i);
@@ -741,6 +745,51 @@ static void vfe_violation_read(struct vfe_device *vfe)
 	pr_err_ratelimited("VFE: violation = 0x%08x\n", violation);
 }
 
+/* Save transient IRQ bits until a processed frame misses two whole periods. */
+static void vfe_175_track_frame(struct vfe_device *vfe, u32 status0, u32 status1, const u32 *bus)
+{
+	const struct vfe_line *pix = &vfe->line[VFE_LINE_PIX];
+	const struct vfe_output *output = &pix->output;
+	u32 paths = 0, pending = output->wm_pending;
+	unsigned int i, period = 0;
+
+	if (!pix->camx_ife || !vfe_175_camif_has_chroma(pix))
+		return;
+	vfe->camx_irq.top[0] |= status0;
+	vfe->camx_irq.top[1] |= status1;
+	for (i = 0; i < ARRAY_SIZE(vfe->camx_irq.bus); i++)
+		vfe->camx_irq.bus[i] |= bus[i];
+	if (!(status0 & STATUS_0_CAMIF_SOF))
+		return;
+
+	for (i = VFE_LINE_RDI0; i <= VFE_LINE_PIX; i++) {
+		const struct vfe_output *out = &vfe->line[i].output;
+
+		if (out->state != VFE_OUTPUT_ON || !out->buf[0] || !out->buf[0]->done)
+			continue;
+		paths |= BIT(i);
+		period = out->buf[0]->hfr_period;
+	}
+	if (!paths || vfe->camx_irq.sofs >= period + 3)
+		return;
+	if (++vfe->camx_irq.sofs < period + 3)
+		return;
+	for (i = 0; i < VFE_175_COMP_COUNT; i++)
+		if (output->comp_pending & BIT(i))
+			pending |= readl_relaxed(vfe->base + VFE_BUS_COMPOSITE_MASK(i));
+
+	dev_warn_ratelimited(vfe->camss->dev,
+			     "VFE%u stalled frame pix_seq=%u paths=%#x groups=%#x writers=%#x top=%#x/%#x bus=%#x/%#x/%#x violation=%#x comp_err=%#x overwrite=%#x stats=%#x zoom=%#x\n",
+			     vfe->id, output->sequence, paths, output->comp_pending, pending,
+			     vfe->camx_irq.top[0], vfe->camx_irq.top[1], vfe->camx_irq.bus[0],
+			     vfe->camx_irq.bus[1], vfe->camx_irq.bus[2],
+			     readl_relaxed(vfe->base + VFE_VIOLATION_STATUS),
+			     readl_relaxed(vfe->base + VFE_BUS_COMP_ERROR_STATUS),
+			     readl_relaxed(vfe->base + VFE_BUS_COMP_OVERWRITE_STATUS),
+			     readl_relaxed(vfe->base + VFE_MODULE_STATS_EN),
+			     readl_relaxed(vfe->base + VFE_MODULE_ZOOM_EN));
+}
+
 /*
  * vfe_isr - VFE module interrupt handler
  * @irq: Interrupt line
@@ -779,6 +828,9 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 		writel_relaxed(CMD_GLOBAL_CLEAR, vfe->base + VFE_IRQ_CMD);
 		if (bus_irq)
 			writel_relaxed(1, vfe->base + VFE_BUS_IRQ_CLEAR_GLOBAL);
+
+		if (vfe->res->camif_wm)
+			vfe_175_track_frame(vfe, status0, status1, vfe_bus_status);
 
 		if (vfe->camx_rdi) {
 			u32 sof = FIELD_GET(STATUS_1_RDI_SOFS, status1);
