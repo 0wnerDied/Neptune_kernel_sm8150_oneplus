@@ -644,6 +644,54 @@ static const struct qmp_phy_init_tbl sm8150_ufsphy_hs_g4_pcs[] = {
 	QMP_PHY_INIT_CFG(QPHY_V4_PCS_UFS_BIST_FIXED_PAT_CTRL, 0x0a),
 };
 
+static const struct qmp_phy_init_tbl sm8150_oneplus_g3_pcs[] = {
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_UFS_PLL_CNTL, 0x03),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_UFS_TIMER_20US_CORECLK_STEPS_MSB, 0x16),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_UFS_TIMER_20US_CORECLK_STEPS_LSB, 0xd8),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_UFS_TX_PWM_GEAR_BAND, 0xaa),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_UFS_TX_HS_GEAR_BAND, 0x06),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_UFS_TX_HSGEAR_CAPABILITY, 0x03),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_UFS_RX_HSGEAR_CAPABILITY, 0x03),
+};
+
+static const struct qmp_phy_init_tbl sm8150_oneplus_g4_rx[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_PI_CTRL2, 0x81),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_TERM_BW, 0x6f),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_IDAC_MEASURE_TIME, 0x20),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_IDAC_TSETTLE_LOW, 0x80),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_IDAC_TSETTLE_HIGH, 0x01),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_LOW, 0x3f),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_HIGH, 0xff),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_HIGH2, 0xff),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_HIGH3, 0x7f),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_HIGH4, 0x6d),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_DCC_CTRL1, 0x0c),
+};
+
+static const struct qmp_phy_init_tbl sm8150_oneplus_v2_g3_rx[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_SO_SATURATION_AND_ENABLE, 0x5a),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_FO_GAIN, 0x0e),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_LOW, 0x6d),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_HIGH, 0x6d),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_HIGH2, 0xed),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_HIGH4, 0x3c),
+};
+
+static const struct qmp_phy_init_tbl sm8150_oneplus_v2_g4_rx[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_SO_SATURATION_AND_ENABLE, 0x5a),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_FO_GAIN, 0x0e),
+	QMP_PHY_INIT_CFG_LANE(QSERDES_V4_RX_RX_MODE_00_HIGH4, 0x6c, 1),
+};
+
+static const struct qmp_phy_init_tbl sm8150_oneplus_v1_rx[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_AC_JTAG_ENABLE, 0x01),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_AC_JTAG_MODE, 0x01),
+};
+
+static const struct qmp_phy_init_tbl sm8150_oneplus_v2_g3_tx[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V4_TX_LANE_MODE_1, 0x35),
+};
+
 static const struct qmp_phy_init_tbl sm8250_ufsphy_hs_g4_tx[] = {
 	QMP_PHY_INIT_CFG(QSERDES_V4_TX_LANE_MODE_1, 0xe5),
 };
@@ -1188,6 +1236,12 @@ struct qmp_phy_cfg {
 	bool no_pcs_sw_reset;
 };
 
+enum sm8150_ufs_revision {
+	SM8150_UFS_DEFAULT,
+	SM8150_UFS_V1,
+	SM8150_UFS_V2,
+};
+
 struct qmp_ufs {
 	struct device *dev;
 
@@ -1209,6 +1263,7 @@ struct qmp_ufs {
 	struct phy *phy;
 	u32 mode;
 	u32 submode;
+	enum sm8150_ufs_revision revision;
 };
 
 static inline void qphy_setbits(void __iomem *base, u32 offset, u32 val)
@@ -2010,6 +2065,46 @@ static void qmp_ufs_pcs_init(struct qmp_ufs *qmp, const struct qmp_phy_cfg_tbls 
 	qmp_configure(qmp->dev, pcs, tbls->pcs, tbls->pcs_num);
 }
 
+static void sm8150_oneplus_ufs_calibrate(struct qmp_ufs *qmp)
+{
+	static const struct qmp_phy_cfg_tbls v1 = {
+		.rx = sm8150_oneplus_v1_rx,
+		.rx_num = ARRAY_SIZE(sm8150_oneplus_v1_rx),
+	};
+	static const struct qmp_phy_cfg_tbls v2_g3 = {
+		.tx = sm8150_oneplus_v2_g3_tx,
+		.tx_num = ARRAY_SIZE(sm8150_oneplus_v2_g3_tx),
+		.rx = sm8150_oneplus_v2_g3_rx,
+		.rx_num = ARRAY_SIZE(sm8150_oneplus_v2_g3_rx),
+	};
+	static const struct qmp_phy_cfg_tbls v2_g4 = {
+		.tx = sm8150_ufsphy_hs_g4_tx,
+		.tx_num = ARRAY_SIZE(sm8150_ufsphy_hs_g4_tx),
+		.rx = sm8150_oneplus_v2_g4_rx,
+		.rx_num = ARRAY_SIZE(sm8150_oneplus_v2_g4_rx),
+	};
+	bool g4 = qmp->submode == UFS_HS_G4;
+
+	if (g4) {
+		/* The first revision only applies G4 receiver tuning to lane 0. */
+		qmp_configure(qmp->dev, qmp->rx, sm8150_oneplus_g4_rx,
+			      ARRAY_SIZE(sm8150_oneplus_g4_rx));
+		if (qmp->revision == SM8150_UFS_V2)
+			qmp_configure(qmp->dev, qmp->rx2, sm8150_oneplus_g4_rx,
+				      ARRAY_SIZE(sm8150_oneplus_g4_rx));
+		qmp_configure(qmp->dev, qmp->pcs, sm8150_ufsphy_hs_g4_pcs,
+			      ARRAY_SIZE(sm8150_ufsphy_hs_g4_pcs));
+	} else {
+		qmp_configure(qmp->dev, qmp->pcs, sm8150_oneplus_g3_pcs,
+			      ARRAY_SIZE(sm8150_oneplus_g3_pcs));
+	}
+
+	if (qmp->revision == SM8150_UFS_V1)
+		qmp_ufs_lanes_init(qmp, &v1);
+	else
+		qmp_ufs_lanes_init(qmp, g4 ? &v2_g4 : &v2_g3);
+}
+
 static int qmp_ufs_get_gear_overlay(struct qmp_ufs *qmp, const struct qmp_phy_cfg *cfg)
 {
 	u32 max_gear, floor_max_gear = cfg->max_supported_gear;
@@ -2050,9 +2145,10 @@ static void qmp_ufs_init_registers(struct qmp_ufs *qmp, const struct qmp_phy_cfg
 	qmp_ufs_init_all(qmp, &cfg->tbls);
 
 	i = qmp_ufs_get_gear_overlay(qmp, cfg);
-	if (i >= 0) {
+	if (qmp->revision)
+		sm8150_oneplus_ufs_calibrate(qmp);
+	else if (i >= 0)
 		qmp_ufs_init_all(qmp, &cfg->tbls_hs_overlay[i]);
-	}
 
 	if (qmp->mode == PHY_MODE_UFS_HS_B)
 		qmp_ufs_init_all(qmp, &cfg->tbls_hs_b);
@@ -2087,24 +2183,40 @@ static int qmp_ufs_phy_calibrate(struct phy *phy)
 {
 	struct qmp_ufs *qmp = phy_get_drvdata(phy);
 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+	struct reset_control *reset = qmp->ufs_reset;
 	void __iomem *pcs = qmp->pcs;
 	void __iomem *status;
 	unsigned int val;
 	int ret;
 
-	ret = reset_control_assert(qmp->ufs_reset);
+	/* The reset provider belongs to the host and can disappear on unbind. */
+	if (qmp->revision) {
+		reset = reset_control_get_exclusive(qmp->dev, "ufsphy");
+		if (IS_ERR(reset))
+			return PTR_ERR(reset);
+	}
+
+	ret = reset_control_assert(reset);
 	if (ret)
-		return ret;
+		goto put_reset;
+
+	if (qmp->revision) {
+		qphy_setbits(pcs, cfg->regs[QPHY_SW_RESET], SW_RESET);
+		qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
+	}
 
 	qmp_ufs_init_registers(qmp, cfg);
 
-	ret = reset_control_deassert(qmp->ufs_reset);
-	if (ret)
-		return ret;
-
-	/* Pull PHY out of reset state */
+	/* Release the PCS reset before the host starts its settling delay. */
 	if (!cfg->no_pcs_sw_reset)
 		qphy_clrbits(pcs, cfg->regs[QPHY_SW_RESET], SW_RESET);
+
+	ret = reset_control_deassert(reset);
+put_reset:
+	if (qmp->revision)
+		reset_control_put(reset);
+	if (ret)
+		return ret;
 
 	/* start SerDes */
 	qphy_setbits(pcs, cfg->regs[QPHY_START_CTRL], SERDES_START);
@@ -2181,11 +2293,24 @@ static int qmp_ufs_phy_init(struct phy *phy)
 	return 0;
 }
 
+static int qmp_ufs_configure(struct phy *phy, union phy_configure_opts *opts)
+{
+	struct qmp_ufs *qmp = phy_get_drvdata(phy);
+	const struct phy_configure_opts_ufs *ver = &opts->ufs;
+
+	if (qmp->cfg != &sm8150_ufsphy_cfg || ver->major != 4 || ver->minor > 1 || ver->step)
+		return -EOPNOTSUPP;
+
+	qmp->revision = ver->minor ? SM8150_UFS_V2 : SM8150_UFS_V1;
+	return 0;
+}
+
 static const struct phy_ops qcom_qmp_ufs_phy_ops = {
 	.init		= qmp_ufs_phy_init,
 	.power_on	= qmp_ufs_power_on,
 	.power_off	= qmp_ufs_power_off,
 	.calibrate	= qmp_ufs_phy_calibrate,
+	.configure	= qmp_ufs_configure,
 	.set_mode	= qmp_ufs_set_mode,
 	.owner		= THIS_MODULE,
 };
