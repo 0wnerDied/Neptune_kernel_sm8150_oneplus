@@ -26,6 +26,7 @@
 #define CAMX_EEPROM_BLOB_FORMAT	20
 #define CAMX_EEPROM_POWER_BUF	9
 #define CAMX_EEPROM_WAIT_SW	3
+#define CAMX_EEPROM_FAST	1
 #define CAMX_EEPROM_FAST_PLUS	3
 
 enum camx_eeprom_command {
@@ -182,10 +183,14 @@ struct camx_eeprom_read {
 	__le32 start;
 };
 
-struct camx_eeprom_map {
+struct camx_eeprom_info {
 	__le16 slave_addr;
 	u8 frequency;
 	u8 type;
+};
+
+struct camx_eeprom_map {
+	struct camx_eeprom_info info;
 	struct camx_eeprom_read reads[2];
 };
 
@@ -318,7 +323,11 @@ static int camx_eeprom_validate(struct camss_camx_eeprom *eeprom,
 			       struct cam_crm_memory *mem, const struct camx_cmd_buf cmd[2],
 			       enum camx_sensor_slot *sensor)
 {
-	struct camx_eeprom_map map;
+	struct {
+		struct camx_eeprom_info initial;
+		struct camx_eeprom_map map;
+	} cmds;
+	struct camx_eeprom_map *map = &cmds.map;
 	const struct camx_eeprom_layout *layout;
 	u8 power[sizeof(camx_main_power) + sizeof(camx_main_gates)];
 	unsigned int i, total = 0;
@@ -333,7 +342,7 @@ static int camx_eeprom_validate(struct camss_camx_eeprom *eeprom,
 	} else if (eeprom->front_module && eeprom->addr == IMX520_GUACAMOLEB_EEPROM_ADDR) {
 		layout = &camx_imx520;
 	} else {
-		if (*sensor == CAMX_MAIN_SLOT && cmd[1].length < sizeof(map))
+		if (*sensor == CAMX_MAIN_SLOT && cmd[1].length < sizeof(*map))
 			*sensor = CAMX_TELEPHOTO_SLOT;
 		layout = &camx_eeprom_layouts[*sensor];
 	}
@@ -342,41 +351,34 @@ static int camx_eeprom_validate(struct camss_camx_eeprom *eeprom,
 				   layout->power_length, power);
 	if (ret)
 		return ret;
-	if (!camx_eeprom_power_matches(layout, power)) {
-		dev_warn_ratelimited(eeprom->sd->dev, "unrecognized power sequence for slot %u\n",
-				     *sensor);
+	if (!camx_eeprom_power_matches(layout, power))
 		return -EINVAL;
-	}
 
 	map_bytes = offsetof(struct camx_eeprom_map, reads) +
-		    layout->num_ranges * sizeof(map.reads[0]);
-	if (cmd[1].length == map_bytes + sizeof(u32)) {
-		u8 raw[sizeof(map) + sizeof(u32)];
-		const u8 *wait = raw + map_bytes;
-
-		ret = camx_eeprom_read_cmd(mem, &cmd[1], CAMX_CMD_BUF_I2C, cmd[1].length, raw);
+		    layout->num_ranges * sizeof(map->reads[0]);
+	if (cmd[1].length == map_bytes + sizeof(cmds.initial)) {
+		/* CamX can select fast mode again before the first read. */
+		ret = camx_eeprom_read_cmd(mem, &cmd[1], CAMX_CMD_BUF_I2C, cmd[1].length, &cmds);
 		if (ret)
 			return ret;
-		/* A zero-duration wait at the end of the read is a no-op. */
-		if (wait[3] != CAMX_EEPROM_WAIT || wait[2] != CAMX_EEPROM_WAIT_SW ||
-		    get_unaligned_le16(wait)) {
-			dev_warn_ratelimited(eeprom->sd->dev,
-					     "unexpected calibration commands for slot %u: %*ph\n",
-					     *sensor, (int)cmd[1].length, raw);
+		if (cmds.initial.type != CAMX_EEPROM_I2C_INFO ||
+		    cmds.initial.frequency != CAMX_EEPROM_FAST_PLUS ||
+		    cmds.initial.slave_addr != map->info.slave_addr ||
+		    map->info.frequency != CAMX_EEPROM_FAST)
 			return -EINVAL;
-		}
-		memcpy(&map, raw, map_bytes);
 	} else {
-		ret = camx_eeprom_read_cmd(mem, &cmd[1], CAMX_CMD_BUF_I2C, map_bytes, &map);
+		ret = camx_eeprom_read_cmd(mem, &cmd[1], CAMX_CMD_BUF_I2C, map_bytes, map);
 		if (ret)
 			return ret;
+		if (map->info.frequency != CAMX_EEPROM_FAST_PLUS)
+			return -EINVAL;
 	}
-	if (map.type != CAMX_EEPROM_I2C_INFO || map.frequency != CAMX_EEPROM_FAST_PLUS ||
-	    le16_to_cpu(map.slave_addr) != eeprom->addr << 1)
+	if (map->info.type != CAMX_EEPROM_I2C_INFO ||
+	    le16_to_cpu(map->info.slave_addr) != eeprom->addr << 1)
 		return -EINVAL;
 
 	for (i = 0; i < layout->num_ranges; i++) {
-		const struct camx_eeprom_read *read = &map.reads[i];
+		const struct camx_eeprom_read *read = &map->reads[i];
 		const struct camx_eeprom_range *range = &layout->ranges[i];
 
 		if (read->type != CAMX_EEPROM_CONT_READ || read->operation != CAMX_EEPROM_CONT_READ ||
