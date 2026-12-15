@@ -668,6 +668,7 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 	struct camx_cmd_buf buffers[5];
 	struct camx_io_config io;
 	size_t cmds_size, io_size, sections_end;
+	int io_error = 0;
 	unsigned int i;
 	int ret;
 
@@ -751,9 +752,15 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 		if (ret)
 			return ret;
 		ret = camx_ife_parse_io(&io, ife, ubwc, config);
-		if (ret)
-			return ret;
+		if (ret) {
+			pr_warn_ratelimited("camss: IFE output %#x format %u rejected: %d\n",
+					    io.resource_type, io.format, ret);
+			if (!io_error)
+				io_error = ret;
+		}
 	}
+	if (io_error)
+		return io_error;
 
 	if (cmds.dual) {
 		ret = camss_camx_parse_ife_stripes(mem, cmds.dual, ife, config);
