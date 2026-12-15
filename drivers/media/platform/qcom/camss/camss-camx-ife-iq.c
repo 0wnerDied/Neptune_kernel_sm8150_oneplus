@@ -15,6 +15,7 @@
 #define CAMX_IFE_CMD_DIRECT		5
 #define CAMX_CDM_DMI			1
 #define CAMX_CDM_REG_CONT		3
+#define CAMX_CDM_REG_RANDOM		4
 #define CAMX_CDM_DMI_32			0x0a
 #define CAMX_CDM_DMI_64			0x0b
 #define CAMX_CDM_INLINE_DMI_32		0x4c
@@ -495,19 +496,28 @@ static int camx_ife_append_iq(struct cam_crm_memory *mem, const struct camx_cmd_
 		u32 offset, select;
 		bool inline_dmi;
 
-		if (opcode == CAMX_CDM_REG_CONT) {
-			u32 reg;
+		if (opcode == CAMX_CDM_REG_CONT || opcode == CAMX_CDM_REG_RANDOM) {
+			bool pairs = opcode == CAMX_CDM_REG_RANDOM;
+			u32 reg = 0;
 
-			if (idx == words || !count || count > words - idx - 1)
+			if (!count || header & GENMASK(23, 16))
 				return -EINVAL;
-			reg = data[idx++];
-			if (header & GENMASK(23, 16) || reg > GENMASK(23, 0) ||
-			    !IS_ALIGNED(reg, sizeof(u32)))
-				return -EINVAL;
+			if (pairs) {
+				if (count > (words - idx) / 2)
+					return -EINVAL;
+			} else {
+				if (count >= words - idx)
+					return -EINVAL;
+				reg = data[idx++];
+				if (reg > GENMASK(23, 0) - (count - 1) * sizeof(u32))
+					return -EINVAL;
+			}
 			for (i = 0; i < count; i++) {
-				u32 address = reg + i * sizeof(u32);
+				u32 address = pairs ? data[idx++] : reg + i * sizeof(u32);
 				u32 value = data[idx++];
 
+				if (address > GENMASK(23, 0) || !IS_ALIGNED(address, sizeof(u32)))
+					return -EINVAL;
 				ret = camx_ife_check_reg(camif, !raw, address, value);
 				if (ret) {
 					pr_warn_ratelimited("camss: unsupported IFE register %#x\n",
