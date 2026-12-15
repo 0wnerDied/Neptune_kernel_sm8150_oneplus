@@ -301,6 +301,26 @@ static int camx_icp_shadow_copy(struct camx_icp_job_context *ctx,
 	return camss_camx_read(ctx->memory, patch->src_handle, patch->src_offset, size, size, data);
 }
 
+static int camx_icp_copy_lut(struct camx_icp_job_context *ctx,
+			     const struct camx_icp_patch *patch, size_t bytes, __le32 *address)
+{
+	struct cam_crm_buffer *buffer;
+	void *data;
+
+	if (!patch)
+		return -EINVAL;
+
+	buffer = camx_icp_get_buffer(ctx, patch->src_handle);
+	if (IS_ERR(buffer))
+		return PTR_ERR(buffer);
+
+	data = camx_icp_shadow_alloc(ctx->job, bytes, address);
+	if (IS_ERR(data))
+		return PTR_ERR(data);
+
+	return cam_crm_mem_read_cdm(buffer, CAM_CRM_ICP_DMA_TOKEN, patch->src_offset, bytes, data);
+}
+
 static int camx_icp_cdm_program(struct camx_icp_job_context *ctx,
 			       const struct camx_icp_patch *source, size_t size, __le32 *address)
 {
@@ -354,7 +374,7 @@ static int camx_icp_cdm_program(struct camx_icp_job_context *ctx,
 			ret = camx_icp_get_patch(ctx, source->src_handle, offset, &patch);
 			if (ret)
 				return ret;
-			ret = camx_icp_shadow_copy(ctx, patch, count + 1, &data[index + 1], NULL);
+			ret = camx_icp_copy_lut(ctx, patch, count + 1, &data[index + 1]);
 			if (ret)
 				return ret;
 			index += 3;
