@@ -147,6 +147,29 @@ disable:
 	return ret;
 }
 
+/* Leave the shared WCN3990 pad untouched until the HAL samples it. */
+static int qca_btpower_read_sw_ctrl(struct qca_btpower *power, bool set_input)
+{
+	struct gpio_desc *gpio = power->sw_ctrl;
+	int ret;
+
+	lockdep_assert_held(&power->lock);
+	if (!gpio) {
+		gpio = devm_gpiod_get(power->misc.parent, "sw-ctrl", GPIOD_ASIS);
+		if (IS_ERR(gpio))
+			return PTR_ERR(gpio);
+		power->sw_ctrl = gpio;
+	}
+
+	if (set_input) {
+		ret = gpiod_direction_input(gpio);
+		if (ret)
+			return ret;
+	}
+
+	return gpiod_get_raw_value_cansleep(gpio);
+}
+
 static void qca_btpower_read_sources(struct qca_btpower *power, s32 *values)
 {
 	s32 *live = values + BT_POWER_SOURCE_COUNT;
@@ -156,7 +179,9 @@ static void qca_btpower_read_sources(struct qca_btpower *power, s32 *values)
 	for (i = 0; i < BT_POWER_SOURCE_COUNT; i++)
 		live[i] = BT_POWER_SOURCE_UNAVAILABLE;
 
-	live[BT_SW_CTRL_GPIO] = gpiod_get_raw_value_cansleep(power->sw_ctrl);
+	live[BT_SW_CTRL_GPIO] = qca_btpower_read_sw_ctrl(power, false);
+	if (live[BT_SW_CTRL_GPIO] < 0)
+		live[BT_SW_CTRL_GPIO] = BT_POWER_SOURCE_UNAVAILABLE;
 	for (i = 0; i < ARRAY_SIZE(power->rails); i++) {
 		struct qca_btpower_rail *rail = &power->rails[i];
 		enum qca_btpower_source source = qca_btpower_supplies[i].source;
@@ -194,8 +219,9 @@ static long qca_btpower_ioctl(struct file *file, unsigned int cmd, unsigned long
 			power->chipset_version = arg;
 			return 0;
 		case BT_CMD_CHECK_SW_CTRL:
-			level = gpiod_get_raw_value_cansleep(power->sw_ctrl);
-			power->initial[BT_SW_CTRL_GPIO] = level;
+			level = qca_btpower_read_sw_ctrl(power, true);
+			power->initial[BT_SW_CTRL_GPIO] =
+				level < 0 ? BT_POWER_SOURCE_INACTIVE : level;
 			return level < 0 ? level : 0;
 		case BT_CMD_GETVAL_POWER_SRCS:
 			qca_btpower_read_sources(power, values);
@@ -281,9 +307,6 @@ static int qca_btpower_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	mutex_init(&power->lock);
-	power->sw_ctrl = devm_gpiod_get(dev, "sw-ctrl", GPIOD_IN);
-	if (IS_ERR(power->sw_ctrl))
-		return dev_err_probe(dev, PTR_ERR(power->sw_ctrl), "get SW_CTRL GPIO\n");
 
 	for (i = 0; i < ARRAY_SIZE(power->rails); i++) {
 		const char *name = qca_btpower_supplies[i].supply;
