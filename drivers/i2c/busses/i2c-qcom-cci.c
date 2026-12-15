@@ -7,6 +7,7 @@
 #include <linux/completion.h>
 #include <linux/i2c.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -70,7 +71,8 @@
 #define CCI_IRQ_STATUS_0_I2C_M0_ERROR		0x18000ee6
 #define CCI_IRQ_STATUS_0_I2C_M1_ERROR		0x60ee6000
 
-#define CCI_TIMEOUT	(msecs_to_jiffies(100))
+#define CCI_TIMEOUT_US	(100 * USEC_PER_MSEC)
+#define CCI_TIMEOUT	usecs_to_jiffies(CCI_TIMEOUT_US)
 #define NUM_MASTERS	2
 #define NUM_QUEUES	2
 #define CCI_NUM_ADDRS	128
@@ -88,7 +90,8 @@
 #define CCI_WRITE_MAX_PAYLOAD	(CCI_WRITE_CMD_WORDS * sizeof(u32) - 1)
 #define CCI_COMBINED_MAX_PREFIX	3
 
-#define CCI_I2C_REPORT_IRQ_EN	BIT(8)
+#define CCI_I2C_SET_PARAM_MAX_RETRIES	GENMASK(17, 16)
+#define CCI_I2C_REPORT_IRQ_EN		BIT(8)
 
 enum cci_i2c_mode {
 	I2C_MODE_STANDARD,
@@ -386,6 +389,8 @@ static int cci_i2c_read(struct cci *cci, u16 master,
 
 	cci_set_addr_timing(&cci->master[master], read->addr);
 	val = CCI_I2C_SET_PARAM | (read->addr & 0x7f) << 4;
+	if (prefix)
+		val |= CCI_I2C_SET_PARAM_MAX_RETRIES;
 	writel(val, load);
 	if (prefix) {
 		writel(CCI_I2C_LOCK, load);
@@ -397,13 +402,10 @@ static int cci_i2c_read(struct cci *cci, u16 master,
 
 	val = CCI_I2C_READ | len << 4;
 	writel(val, load);
-	if (prefix) {
-		/* READ_DONE can arrive before the final UNLOCK executes. */
+	if (prefix)
 		writel(CCI_I2C_UNLOCK, load);
-		writel(CCI_I2C_REPORT | CCI_I2C_REPORT_IRQ_EN, load);
-	}
 
-	ret = cci_run_queue(cci, master, QUEUE_1, !!prefix);
+	ret = cci_run_queue(cci, master, QUEUE_1, false);
 	if (ret < 0)
 		return ret;
 
@@ -433,7 +435,19 @@ static int cci_i2c_read(struct cci *cci, u16 master,
 		}
 	} while (--words_read);
 
-	return 0;
+	if (!prefix)
+		return 0;
+
+	/* RD_DONE can precede UNLOCK. Drain it before changing bus timing. */
+	ret = readl_poll_timeout(cci->base + CCI_I2C_Mm_Qn_CUR_WORD_CNT(master, QUEUE_1),
+				 val, !val, 1, CCI_TIMEOUT_US);
+	if (ret) {
+		dev_err(cci->dev, "master %u read unlock timeout at %#x\n",
+			master, read->addr);
+		cci_reset(cci);
+	}
+
+	return ret;
 }
 
 static int cci_i2c_write(struct cci *cci, u16 master,
