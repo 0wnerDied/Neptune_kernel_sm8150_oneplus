@@ -827,7 +827,8 @@ static int camx_ife_parse_port(const struct cam_acquire_hw_cmd_v1 *cmd,
 			remaining -= sizeof(out);
 		}
 	}
-	if (remaining || !acquire->paths)
+	/* CamX reports input storage capacity, including unused tail space. */
+	if (!acquire->paths)
 		return -EINVAL;
 	if (acquire->paths & BIT(VFE_LINE_PIX))
 		return camx_ife_validate_camif(acquire);
@@ -2111,7 +2112,7 @@ static int camx_ife_acquire_hw(struct camss_camx *camx, struct file *file,
 {
 	struct camss_camx_ife *ife;
 	struct cam_acquire_hw_cmd_v1 cmd;
-	struct camx_ife_acquire acquire;
+	struct camx_ife_acquire acquire = {};
 	struct v4l2_subdev *sensor;
 	unsigned int phy_id;
 	int ret;
