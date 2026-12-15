@@ -324,11 +324,10 @@ static int camx_icp_cdm_program(struct camx_icp_job_context *ctx,
 		size_t left = words - index;
 		u32 offset;
 
-		if (header & GENMASK(23, 16))
-			return -EINVAL;
-
 		switch (header >> 24) {
 		case CDM_WRITE_CONTINUOUS:
+			if (header & GENMASK(23, 16))
+				return -EINVAL;
 			if (left < 2 || count > left - 2 ||
 			    !camx_icp_register_range(ctx->job->bps,
 						     le32_to_cpu(data[index + 1]), count))
@@ -336,7 +335,7 @@ static int camx_icp_cdm_program(struct camx_icp_job_context *ctx,
 			index += count + 2;
 			break;
 		case CDM_WRITE_RANDOM:
-			if (!count || count > (left - 1) / 2)
+			if (header & GENMASK(23, 16) || !count || count > (left - 1) / 2)
 				return -EINVAL;
 			for (i = 0; i < count; i++)
 				if (!camx_icp_register_range(ctx->job->bps,
@@ -347,6 +346,8 @@ static int camx_icp_cdm_program(struct camx_icp_job_context *ctx,
 		case CDM_WRITE_DMI:
 		case CDM_WRITE_DMI32:
 		case CDM_WRITE_DMI64:
+			/* CamX leaves the reserved DMI byte from the previous use. */
+			data[index] = cpu_to_le32(header & ~GENMASK(23, 16));
 			if (left < 3 || !camx_icp_dmi_bank(ctx->job->bps, le32_to_cpu(data[index + 2])) ||
 			    check_add_overflow(source->src_offset, (u32)(index + 1) * 4, &offset))
 				return -EACCES;
