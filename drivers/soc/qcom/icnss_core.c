@@ -551,10 +551,13 @@ static int icnss_driver_event_server_arrive(struct icnss_priv *priv,
 		goto err_clear_server;
 
 	ret = wlfw_ind_register_send_sync_msg(priv, &fw_ready);
-	if (ret == -EALREADY)
-		goto check_ready;
-	if (ret < 0)
+	if (ret == -EALREADY) {
+		/* Only a previous local handshake can have assigned MSA. */
+		if (test_bit(ICNSS_MSA0_ASSIGNED, &priv->state))
+			goto check_ready;
+	} else if (ret < 0) {
 		goto err_power_off;
+	}
 
 	if (!priv->msa_va) {
 		pr_err("invalid MSA address\n");
@@ -595,8 +598,7 @@ static int icnss_driver_event_server_arrive(struct icnss_priv *priv,
 
 check_ready:
 	/* A running WLFW service can report readiness only at registration. */
-	if (fw_ready && test_bit(ICNSS_MSA0_ASSIGNED, &priv->state) &&
-	    !test_bit(ICNSS_FW_DOWN, &priv->state))
+	if (fw_ready)
 		return icnss_driver_event_fw_ready_ind(priv);
 
 	return 0;
@@ -607,6 +609,7 @@ err_setup_msa:
 err_power_off:
 	icnss_hw_power_off(priv);
 err_clear_server:
+	clear_bit(ICNSS_FW_READY, &priv->state);
 	icnss_clear_server(priv);
 	return ret;
 }
@@ -711,11 +714,18 @@ static int icnss_pd_restart_complete(struct icnss_priv *priv)
 
 static int icnss_driver_event_fw_ready_ind(struct icnss_priv *priv)
 {
+	/* A queued indication can outlive a failed CAP or a server exit. */
+	if (!test_bit(ICNSS_WLFW_CONNECTED, &priv->state) ||
+	    !test_bit(ICNSS_MSA0_ASSIGNED, &priv->state) ||
+	    test_bit(ICNSS_FW_DOWN, &priv->state))
+		return 0;
+
 	/* A late indication must not power down an already probed device. */
 	if (test_bit(ICNSS_FW_READY, &priv->state) &&
 	    test_bit(ICNSS_DRIVER_PROBED, &priv->state))
 		return 0;
 
+	priv->fw_init_error = 0;
 	set_bit(ICNSS_FW_READY, &priv->state);
 	clear_bit(ICNSS_MODE_ON, &priv->state);
 
@@ -887,7 +897,6 @@ static void icnss_probe_result(struct icnss_priv *priv, enum icnss_driver_event_
 		priv->fw_init_error = ret;
 		break;
 	case ICNSS_DRIVER_EVENT_FW_READY_IND:
-		priv->fw_init_error = 0;
 		break;
 	case ICNSS_DRIVER_EVENT_REGISTER_DRIVER:
 		if (ret == -EEXIST)
