@@ -486,14 +486,11 @@ static int camx_ife_map_output(struct cam_crm_memory *mem, const struct camx_ife
 			return -ERANGE;
 		if (out->frames > 1 && !IS_ALIGNED(plane->length, ubwc ? SZ_4K : 16))
 			return -ERANGE;
-		frame->memory[index] = cam_crm_mem_get(mem, plane->handle);
-		if (!frame->memory[index])
-			return -ENOENT;
-		__set_bit(index, &frame->mapped_planes);
-		ret = cam_crm_mem_dma_view(frame->memory[index], CAM_CRM_DMA_TOKEN,
-					   DMA_FROM_DEVICE, plane->offset, span, dma);
+		ret = cam_crm_mem_get_output(mem, plane->handle, CAM_CRM_DMA_TOKEN,
+					     plane->offset, span, &frame->memory[index], dma);
 		if (ret)
 			return ret;
+		__set_bit(index, &frame->mapped_planes);
 		if (!IS_ALIGNED(dma->iova, ubwc ? SZ_4K : 16) || dma->iova > U32_MAX ||
 		    span - 1 > U32_MAX - dma->iova)
 			return -ERANGE;

@@ -235,6 +235,49 @@ int cam_crm_mem_dma_view(const struct cam_crm_buffer *buffer, int token,
 	return -ENOENT;
 }
 
+/*
+ * CamX can submit the original allocation after importing its DMA-BUF
+ * separately for the IFE. Pin the live mapping until frame completion.
+ */
+int cam_crm_mem_get_output(struct cam_crm_memory *mem, u32 handle, int token,
+			   size_t offset, size_t len, struct cam_crm_buffer **owner,
+			   struct cam_crm_dma_view *view)
+{
+	struct cam_crm_buffer *buffer, *alias;
+	unsigned long index;
+	int ret;
+
+	guard(mutex)(&mem->lock);
+	buffer = cam_crm_lookup(mem, handle);
+	if (!buffer)
+		return -ENOENT;
+	if (!cam_crm_mem_in_range(buffer, offset, len))
+		return -EINVAL;
+
+	if (buffer->direction == DMA_NONE) {
+		xa_for_each(&mem->buffers, index, alias) {
+			if (alias->dmabuf != buffer->dmabuf || alias == buffer)
+				continue;
+			ret = cam_crm_mem_dma_view(alias, token, DMA_FROM_DEVICE,
+						   offset, len, view);
+			if (!ret) {
+				buffer = alias;
+				break;
+			}
+		}
+		if (buffer->direction == DMA_NONE)
+			return -EACCES;
+	} else {
+		ret = cam_crm_mem_dma_view(buffer, token, DMA_FROM_DEVICE, offset, len, view);
+		if (ret)
+			return ret;
+	}
+
+	kref_get(&buffer->ref);
+	*owner = buffer;
+	return 0;
+}
+
 int cam_crm_mem_cpu_begin(const struct cam_crm_buffer *buffer,
 			  enum dma_data_direction direction, size_t offset,
 			  size_t len, struct iosys_map *view)
