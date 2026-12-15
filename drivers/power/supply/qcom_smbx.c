@@ -2098,7 +2098,7 @@ static void smb5_guard_low_current(struct smb_chip *chip)
 static int smb5_apply_charge_limits_locked(struct smb_chip *chip)
 {
 	union power_supply_propval pd_curr;
-	unsigned int snk_stat = 0;
+	unsigned int snk_stat;
 	unsigned int icl_ua, fcc_ua;
 	int present, usb_type, ret;
 
@@ -2131,7 +2131,9 @@ static int smb5_apply_charge_limits_locked(struct smb_chip *chip)
 	if (ret)
 		return ret;
 
-	regmap_read(chip->regmap, chip->base + SMB5_TYPEC_SNK_STATUS, &snk_stat);
+	ret = regmap_read(chip->regmap, chip->base + SMB5_TYPEC_SNK_STATUS, &snk_stat);
+	if (ret)
+		return ret;
 
 	if ((snk_stat & SMB5_SNK_RP_3P0_BIT) ||
 	    (chip->pd_supply &&
@@ -2199,7 +2201,7 @@ static int smb5_pd_restore_icl(struct smb_chip *chip)
 	struct smb5_pd_icl *pd = &chip->pd_icl;
 	const struct smb_init_register *reg;
 	union power_supply_propval active;
-	unsigned int fallback = SDP_CURRENT_UA;
+	unsigned int fallback = SDP_CURRENT_UA, snk_stat;
 	bool inactive;
 	int ret, err, present, type, i;
 
@@ -2213,11 +2215,8 @@ static int smb5_pd_restore_icl(struct smb_chip *chip)
 						      POWER_SUPPLY_PROP_PD_ACTIVE, &active) &&
 		   active.intval == POWER_SUPPLY_PD_INACTIVE;
 	if (inactive && !smb5_get_usb_present(chip, &present) && present &&
-	    !smb5_get_usb_type(chip, &type)) {
-		unsigned int snk_stat = 0;
-
-		regmap_read(chip->regmap, chip->base + SMB5_TYPEC_SNK_STATUS,
-			    &snk_stat);
+	    !smb5_get_usb_type(chip, &type) &&
+	    !regmap_read(chip->regmap, chip->base + SMB5_TYPEC_SNK_STATUS, &snk_stat)) {
 		if (snk_stat & SMB5_SNK_RP_3P0_BIT)
 			fallback = SMB5_RP3P0_ICL_UA;
 		else if (type == POWER_SUPPLY_USB_TYPE_DCP)
