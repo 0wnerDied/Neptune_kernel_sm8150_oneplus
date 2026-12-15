@@ -7,6 +7,7 @@
 #include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/interconnect.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
 
@@ -39,6 +40,7 @@
  * @dev:		IPA device pointer
  * @core:		IPA core clock
  * @qmp:		QMP handle for AOSS communication
+ * @qos_pending:	Program the IPA master on the next clocked resume
  * @interconnect_count:	Number of elements in interconnect[]
  * @interconnect:	Interconnect array
  */
@@ -46,6 +48,7 @@ struct ipa_power {
 	struct device *dev;
 	struct clk *core;
 	struct qmp *qmp;
+	bool qos_pending;
 	u32 interconnect_count;
 	struct icc_bulk_data interconnect[] __counted_by(interconnect_count);
 };
@@ -120,11 +123,20 @@ static int ipa_power_enable(struct ipa *ipa)
 	ret = clk_prepare_enable(power->core);
 	if (ret) {
 		dev_err(power->dev, "error %d enabling core clock\n", ret);
-		icc_bulk_disable(power->interconnect_count,
-				 power->interconnect);
+		icc_bulk_disable(power->interconnect_count, power->interconnect);
+		return ret;
 	}
 
-	return ret;
+	/* Keep CCF clock preparation outside the interconnect bandwidth lock. */
+	if (IS_REACHABLE(CONFIG_INTERCONNECT_QCOM_RPMH) && power->qos_pending) {
+		ret = guacamole_ipa_set_qos(power->dev, power->core);
+		if (ret)
+			dev_warn_ratelimited(power->dev, "IPA QoS setup failed: %d\n", ret);
+		else
+			power->qos_pending = false;
+	}
+
+	return 0;
 }
 
 /* Inverse of ipa_power_enable() */
@@ -276,6 +288,7 @@ ipa_power_init(struct device *dev, const struct ipa_power_data *data)
 	}
 	power->dev = dev;
 	power->core = clk;
+	power->qos_pending = oneplus_sm8150_machine();
 	power->interconnect_count = data->interconnect_count;
 
 	ret = ipa_interconnect_init(power, data->interconnect_data);

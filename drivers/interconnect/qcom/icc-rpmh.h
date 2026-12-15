@@ -25,6 +25,7 @@
  * @regmap: used for QoS, register access
  * @clks : clks required for register access
  * @num_clks: number of @clks
+ * @deferred_qos: master whose QoS clocks need an active bandwidth vote
  */
 struct qcom_icc_provider {
 	struct icc_provider provider;
@@ -37,6 +38,7 @@ struct qcom_icc_provider {
 	struct regmap *regmap;
 	struct clk_bulk_data *clks;
 	int num_clks;
+	const struct qcom_icc_node *deferred_qos;
 };
 
 #define MAX_PORTS		4
@@ -50,6 +52,7 @@ struct qcom_icc_provider {
  * override by @prio
  * @num_ports: number of @ports
  * @port_offsets: qos register offsets
+ * @bcm: optional BCM that must be active during register access
  */
 struct qcom_icc_qosbox {
 	const u32 prio;
@@ -57,6 +60,7 @@ struct qcom_icc_qosbox {
 	const bool prio_fwd_disable;
 	const u32 num_ports;
 	const u32 port_offsets[MAX_PORTS];
+	const struct qcom_icc_bcm *bcm;
 };
 
 #define MAX_LINKS		128
@@ -144,6 +148,7 @@ struct qcom_icc_desc {
 	struct qcom_icc_bcm * const *bcms;
 	size_t num_bcms;
 	bool qos_requires_clocks;
+	const struct qcom_icc_node *deferred_qos;
 };
 
 int qcom_icc_aggregate(struct icc_node *node, u32 tag, u32 avg_bw,

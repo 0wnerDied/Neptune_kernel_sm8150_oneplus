@@ -19,26 +19,6 @@
 static LIST_HEAD(bcm_voters);
 static DEFINE_MUTEX(bcm_voter_lock);
 
-/**
- * struct bcm_voter - Bus Clock Manager voter
- * @dev: reference to the device that communicates with the BCM
- * @np: reference to the device node to match bcm voters
- * @lock: mutex to protect commit and wake/sleep lists in the voter
- * @commit_list: list containing bcms to be committed to hardware
- * @ws_list: list containing bcms that have different wake/sleep votes
- * @voter_node: list of bcm voters
- * @tcs_wait: mask for which buckets require TCS completion
- */
-struct bcm_voter {
-	struct device *dev;
-	struct device_node *np;
-	struct mutex lock;
-	struct list_head commit_list;
-	struct list_head ws_list;
-	struct list_head voter_node;
-	u32 tcs_wait;
-};
-
 static int cmp_vcd(void *priv, const struct list_head *a, const struct list_head *b)
 {
 	const struct qcom_icc_bcm *bcm_a = list_entry(a, struct qcom_icc_bcm, list);

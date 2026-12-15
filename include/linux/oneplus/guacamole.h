@@ -29,4 +29,7 @@ int guacamole_bw_table(struct device *dev, bool ddr, struct devfreq_dev_profile 
 int guacamole_select_iommus(struct device_node *parent);
 int guacamole_select_tbus(struct device_node *parent);
 
+struct clk;
+int guacamole_ipa_set_qos(struct device *dev, struct clk *core);
+
 #endif
