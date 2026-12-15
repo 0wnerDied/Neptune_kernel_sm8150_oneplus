@@ -85,10 +85,19 @@ struct icnss_smmu *icnss_smmu_init(struct platform_device *pdev)
 	size_t page_size;
 	int ret;
 
-	if (of_property_present(dev->of_node, "qcom,smmu-s1-bypass"))
-		return ERR_PTR(-EOPNOTSUPP);
-
 	domain = iommu_get_domain_for_dev(dev);
+	if (of_property_present(dev->of_node, "qcom,smmu-s1-bypass")) {
+		/* No translated IPA doorbell or WLAN IOVA pool in this mode. */
+		if (!of_machine_is_compatible("oneplus,guacamole") ||
+		    !of_device_is_compatible(dev->of_node, "qcom,sm8150-icnss") ||
+		    of_property_present(dev->of_node, "qcom,ipa") || !domain ||
+		    domain->type != IOMMU_DOMAIN_IDENTITY)
+			return ERR_PTR(-EOPNOTSUPP);
+
+		ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+		return ret ? ERR_PTR(ret) : NULL;
+	}
+
 	if (!domain || !iommu_is_dma_domain(domain) || !domain->pgsize_bitmap)
 		return ERR_PTR(-ENODEV);
 	page_size = BIT(__ffs(domain->pgsize_bitmap));

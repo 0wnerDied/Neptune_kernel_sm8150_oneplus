@@ -1817,6 +1817,13 @@ static int arm_smmu_def_domain_type(struct device *dev)
 	if (arm_smmu_video_secure_device(dev))
 		return IOMMU_DOMAIN_DMA;
 
+	/* The stock Guacamole WLAN binding uses physical DMA addresses. */
+	if (of_machine_is_compatible("oneplus,guacamole") &&
+	    of_device_is_compatible(dev->of_node, "qcom,sm8150-icnss") &&
+	    of_property_read_bool(dev->of_node, "qcom,smmu-s1-bypass") &&
+	    !of_property_present(dev->of_node, "qcom,ipa"))
+		return IOMMU_DOMAIN_IDENTITY;
+
 	if (using_legacy_binding)
 		return IOMMU_DOMAIN_IDENTITY;
 
