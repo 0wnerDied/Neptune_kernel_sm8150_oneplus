@@ -2205,6 +2205,7 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 				crtc->base.id, crtc_state->enable,
 				crtc_state->active);
 		memset(&cstate->new_perf, 0, sizeof(cstate->new_perf));
+		cstate->legacy_split_bw = false;
 		cstate->fingerprint_request = DPU_FINGERPRINT_OFF;
 		cstate->fingerprint_doze = false;
 		cstate->fingerprint_press_requested = false;
@@ -2553,6 +2554,8 @@ static int dpu_crtc_atomic_set_property(struct drm_crtc *crtc, struct drm_crtc_s
 	if (idx < 0)
 		return idx;
 
+	if (idx >= DPU_SDE_LLCC_AB)
+		to_dpu_crtc_state(state)->legacy_split_bw = true;
 	to_dpu_crtc_state(state)->legacy_perf[idx] = val;
 	return 0;
 }

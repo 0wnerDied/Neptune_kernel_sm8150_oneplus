@@ -100,10 +100,14 @@ static void dpu_core_perf_apply_sde(const struct dpu_kms *kms, struct dpu_crtc_s
 	if (!kms->num_paths)
 		return;
 
-	/* The two MDP paths share the LLCC and DRAM links after MNOC. */
-	ab = max3(vote[DPU_SDE_CORE_AB], vote[DPU_SDE_LLCC_AB], vote[DPU_SDE_DRAM_AB]);
-	ib = DIV_ROUND_UP_ULL(min(vote[DPU_SDE_CORE_IB], limit), kms->num_paths);
-	ib = max3(ib, vote[DPU_SDE_LLCC_IB], vote[DPU_SDE_DRAM_IB]);
+	/* Unsplit clients request the full core peak on each shared link. */
+	ab = vote[DPU_SDE_CORE_AB];
+	ib = vote[DPU_SDE_CORE_IB];
+	if (state->legacy_split_bw) {
+		ab = max3(ab, vote[DPU_SDE_LLCC_AB], vote[DPU_SDE_DRAM_AB]);
+		ib = DIV_ROUND_UP_ULL(min(ib, limit), kms->num_paths);
+		ib = max3(ib, vote[DPU_SDE_LLCC_IB], vote[DPU_SDE_DRAM_IB]);
+	}
 
 	perf->bw_ctl = max(perf->bw_ctl, min(ab, limit));
 	perf->max_per_pipe_ib = max_t(u32, perf->max_per_pipe_ib,

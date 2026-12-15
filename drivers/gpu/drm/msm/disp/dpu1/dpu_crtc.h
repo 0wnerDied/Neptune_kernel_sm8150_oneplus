@@ -207,6 +207,7 @@ struct dpu_crtc {
  * struct dpu_crtc_state - dpu container for atomic crtc state
  * @base: Base drm crtc state structure
  * @legacy_perf: SDE clock in Hz and bandwidth requests in bytes per second
+ * @legacy_split_bw: the composer supplied separate LLCC or DRAM votes
  * @lm_bounds     : LM boundaries based on current mode full resolution, no ROI.
  *                  Origin top left of CRTC.
  * @property_state: Local storage for msm_prop properties
@@ -259,6 +260,7 @@ struct dpu_crtc_state {
 	struct msm_dpu_dc_dimming dc_dimming;
 	int dc_result;
 	bool seamless_mode_switch;
+	bool legacy_split_bw;
 };
 
 #define to_dpu_crtc_state(x) \
