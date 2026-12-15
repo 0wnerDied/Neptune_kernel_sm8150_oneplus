@@ -238,6 +238,51 @@ static int wcd934x_slim_status(struct slim_device *sdev,
 	return 0;
 }
 
+static void wcd934x_disable_3v3(void *data)
+{
+	struct regulator *supply = data;
+
+	regulator_disable(supply);
+	regulator_set_load(supply, 0);
+	regulator_set_voltage(supply, 0, INT_MAX);
+}
+
+static int wcd934x_enable_3v3(struct device *dev)
+{
+	struct regulator *supply;
+	int ret;
+
+	if (!of_machine_is_compatible("oneplus,guacamole")) {
+		ret = devm_regulator_get_enable_optional(dev, "vdd-3v3");
+		return ret == -ENODEV ? 0 : ret;
+	}
+
+	/* The OnePlus 7 Pro wires the static codec rail to shared bobc1. */
+	supply = devm_regulator_get_optional(dev, "vdd-3v3");
+	if (IS_ERR(supply))
+		return PTR_ERR(supply) == -ENODEV ? 0 : PTR_ERR(supply);
+
+	ret = regulator_set_voltage(supply, 3300000, 3300000);
+	if (ret)
+		return ret;
+
+	ret = regulator_set_load(supply, 16800);
+	if (ret)
+		goto drop_voltage;
+
+	ret = regulator_enable(supply);
+	if (ret)
+		goto drop_load;
+
+	return devm_add_action_or_reset(dev, wcd934x_disable_3v3, supply);
+
+drop_load:
+	regulator_set_load(supply, 0);
+drop_voltage:
+	regulator_set_voltage(supply, 0, INT_MAX);
+	return ret;
+}
+
 static int wcd934x_slim_probe(struct slim_device *sdev)
 {
 	static const char * const supplies[] = {
@@ -272,8 +317,8 @@ static int wcd934x_slim_probe(struct slim_device *sdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to enable supplies\n");
 
-	ret = devm_regulator_get_enable_optional(dev, "vdd-3v3");
-	if (ret && ret != -ENODEV)
+	ret = wcd934x_enable_3v3(dev);
+	if (ret)
 		return dev_err_probe(dev, ret, "Failed to enable 3.3 V supply\n");
 
 	/*
