@@ -177,6 +177,9 @@ struct icnss_priv {
 	struct work_struct event_work;
 	struct delayed_work boot_watch;
 	const char *boot_reason;
+	const char *wcnss_reason;
+	u8 wcnss_reason_len;
+	bool wcnss_checked;
 	char boot_sample[64];
 	u8 sample_size;
 	unsigned long next_sample;

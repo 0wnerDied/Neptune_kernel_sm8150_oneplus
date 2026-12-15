@@ -56,6 +56,7 @@
 #define ICNSS_QUIRKS_DEFAULT		BIT(FW_REJUVENATE_ENABLE)
 #define ICNSS_MAX_PROBE_CNT		2
 #define ICNSS_MPSS_CRASH_REASON		421
+#define ICNSS_WCNSS_CRASH_REASON	422
 #define ICNSS_MODEM_SSR_NAME		"mpss"
 #define PROBE_TIMEOUT_MS		15000
 
@@ -520,9 +521,23 @@ static void icnss_watch_boot(struct work_struct *work)
 
 		reason = qcom_smem_get(QCOM_SMEM_HOST_ANY, ICNSS_MPSS_CRASH_REASON, &len);
 		if (!IS_ERR(reason) && len) {
-			priv->boot_reason = reason;
 			priv->sample_size = min(len, sizeof(priv->boot_sample));
+			/* Publish the modem sample length before the IRQ sees its slot. */
+			smp_store_release(&priv->boot_reason, reason);
 		}
+	}
+
+	if (!priv->wcnss_checked) {
+		const char *reason;
+
+		reason = qcom_smem_get(QCOM_SMEM_HOST_ANY, ICNSS_WCNSS_CRASH_REASON, &len);
+		if (!IS_ERR(reason) && len) {
+			priv->wcnss_reason_len = min_t(size_t, len, 100);
+			/* Publish the WLAN size before the IRQ sees its slot. */
+			smp_store_release(&priv->wcnss_reason, reason);
+		}
+		ramoops_boot_progress("WLFW dedicated reason slot=%u\n", !!priv->wcnss_reason);
+		priv->wcnss_checked = true;
 	}
 
 	/* The modem initializes the slot with a default watchdog message. */
@@ -557,6 +572,19 @@ static irqreturn_t fw_crash_indication_handler(int irq, void *ctx)
 	struct icnss_priv *priv = ctx;
 	struct icnss_uevent_fw_down_data fw_down = { .crashed = true };
 
+	/* Avoid a new SMEM lookup while the remote processor is failing. */
+	if (priv && watch_boot) {
+		/* Acquire the modem length published by the watch worker. */
+		const char *modem = smp_load_acquire(&priv->boot_reason);
+		/* The optional WLAN slot is published independently. */
+		const char *wlan = smp_load_acquire(&priv->wcnss_reason);
+
+		if (wlan && READ_ONCE(*wlan))
+			ramoops_boot_progress("WLFW IRQ reason %.*s\n",
+					      priv->wcnss_reason_len, wlan);
+		if (modem && READ_ONCE(*modem))
+			ramoops_boot_progress("WLFW IRQ modem %.*s\n", priv->sample_size, modem);
+	}
 	ramoops_boot_progress("ICNSS early crash IRQ\n");
 	pr_err("received early crash indication from FW\n");
 
