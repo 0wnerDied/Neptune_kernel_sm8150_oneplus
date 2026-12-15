@@ -22,6 +22,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/pstore_ram.h>
 #include <linux/property.h>
 #include <linux/refcount.h>
 #include <linux/reset.h>
@@ -233,11 +234,19 @@ static void camss_icp_shutdown(struct camss_icp *icp)
 	int ret;
 
 	camss_icp_hfi_stop(&icp->hfi);
+	if (!icp->running)
+		ramoops_boot_progress("A5 cleanup: HFI stopped\n");
 	ret = reset_control_assert(icp->reset);
+	if (!icp->running)
+		ramoops_boot_progress("A5 cleanup: block reset returned\n");
 	if (ret)
 		dev_err(icp->dev, "failed to assert camera resets: %d\n", ret);
 	pm_runtime_put_sync_suspend(icp->dev);
+	if (!icp->running)
+		ramoops_boot_progress("A5 cleanup: runtime suspend returned\n");
 	camss_icp_unmap_memory(icp);
+	if (!icp->running)
+		ramoops_boot_progress("A5 cleanup: memory released\n");
 	icp->running = false;
 }
 
@@ -281,6 +290,7 @@ int camss_icp_open(struct camss_icp *icp, struct camss_icp_caps *caps)
 	if (ret) {
 		dev_err(icp->dev, "A5 startup failed: %d, host IRQ %s\n",
 			ret, icp->hfi.irq_enabled ? "enabled" : "disabled");
+		ramoops_boot_progress("A5 cleanup: start error=%d\n", ret);
 		camss_icp_shutdown(icp);
 		dev_notice(icp->dev, "A5 startup cleanup complete\n");
 		goto out;

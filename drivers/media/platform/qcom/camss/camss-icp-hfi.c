@@ -557,11 +557,16 @@ void camss_icp_hfi_stop(struct camss_icp_hfi *hfi)
 			       100, timeout))
 		dev_warn(hfi->dev, "A5 did not enter WFI, status %#x\n", status);
 
+	if (READ_ONCE(hfi->fault))
+		ramoops_boot_progress("A5 cleanup: WFI status=%#x\n", status);
+
 	if (hfi->irq_enabled) {
 		writel(0, base + ICP_A5_IRQ_ENABLE);
 		disable_irq(hfi->irq);
 		hfi->irq_enabled = false;
 	}
+	if (READ_ONCE(hfi->fault))
+		ramoops_boot_progress("A5 cleanup: IRQ disabled\n");
 	status = readl(base + ICP_A5_CONTROL);
 	status &= ~(ICP_A5_ENABLE | ICP_A5_WAKEUP_ENABLE);
 	writel(status, base + ICP_A5_CONTROL);
