@@ -14,6 +14,7 @@
 #include <linux/sock_diag.h>
 #include <linux/termios.h>	/* For TIOCINQ/OUTQ */
 #include <linux/spinlock.h>
+#include <linux/unaligned.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
@@ -405,12 +406,24 @@ static bool qrtr_trace_qmi(struct qrtr_node *node, const struct sk_buff *skb,
 			   u32 nid, u32 port, const char *direction)
 {
 	struct qmi_header hdr;
+	u8 status[7];
 
 	if (!port || atomic64_read(&node->trace_addr) != qrtr_trace_addr(nid, port))
 		return false;
 	if (skb_copy_bits(skb, 0, &hdr, sizeof(hdr)) ||
 	    skb->len != sizeof(hdr) + le16_to_cpu(hdr.msg_len))
 		return false;
+
+	/* A standalone QMI result TLV contains two little-endian words. */
+	if (hdr.type == QMI_RESPONSE && le16_to_cpu(hdr.msg_len) == sizeof(status) &&
+	    !skb_copy_bits(skb, sizeof(hdr), status, sizeof(status)) &&
+	    status[0] == 2 && get_unaligned_le16(status + 1) == 4) {
+		ramoops_boot_progress("QRTR %s txn=%u id=%#x result=%u error=%u\n", direction,
+				      le16_to_cpu(hdr.txn_id), le16_to_cpu(hdr.msg_id),
+				      get_unaligned_le16(status + 3),
+				      get_unaligned_le16(status + 5));
+		return true;
+	}
 
 	ramoops_boot_progress("QRTR %s type=%u txn=%u id=%#x len=%u\n", direction, hdr.type,
 			      le16_to_cpu(hdr.txn_id), le16_to_cpu(hdr.msg_id),
