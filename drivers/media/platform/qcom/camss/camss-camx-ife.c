@@ -178,13 +178,25 @@ static void camx_ife_finish_frame(struct work_struct *work)
 	struct camx_ife_frame *frame = container_of(work, struct camx_ife_frame, finish);
 	struct camss_camx_ife *ife = frame->ife;
 	int error = READ_ONCE(frame->error);
+	bool pix = ife->paths & BIT(VFE_LINE_PIX);
 
+	/*
+	 * All writers have retired. Let the next pixel request program its
+	 * addresses while the CPU takes ownership of the previous buffers.
+	 * Keep completion fences ordered behind the cache maintenance.
+	 */
+	if (!error && pix) {
+		atomic_dec(&ife->queued_frames);
+		queue_work(system_highpri_wq, &ife->rearm);
+	}
 	camx_ife_sync_frame(frame, false);
 	camx_ife_signal_frame(frame, error);
 	camx_ife_frame_put(frame);
-	atomic_dec(&ife->queued_frames);
-	if (!error || !(ife->paths & BIT(VFE_LINE_PIX)))
-		schedule_work(&ife->rearm);
+	if (error || !pix) {
+		atomic_dec(&ife->queued_frames);
+		if (!pix)
+			schedule_work(&ife->rearm);
+	}
 }
 
 static void camx_ife_done(struct camss_buffer *buf, enum vb2_buffer_state result)
