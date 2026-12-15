@@ -11,6 +11,8 @@
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/oneplus/guacamole.h>
+#include <linux/pstore_ram.h>
 #include <linux/soc/qcom/qcom_aoss.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/smem_state.h>
@@ -141,6 +143,9 @@ static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
 	else
 		dev_err(q6v5->dev, "watchdog without message\n");
 
+	if (oneplus_sm8150_machine())
+		ramoops_boot_progress("q6v5 %s watchdog IRQ\n", q6v5->rproc->name);
+
 	q6v5->running = false;
 	rproc_report_crash(q6v5->rproc, RPROC_WATCHDOG);
 
@@ -161,6 +166,9 @@ static irqreturn_t q6v5_fatal_interrupt(int irq, void *data)
 		dev_err(q6v5->dev, "fatal error received: %s\n", msg);
 	else
 		dev_err(q6v5->dev, "fatal error without message\n");
+
+	if (oneplus_sm8150_machine())
+		ramoops_boot_progress("q6v5 %s fatal IRQ\n", q6v5->rproc->name);
 
 	q6v5->running = false;
 	rproc_report_crash(q6v5->rproc, RPROC_FATAL_ERROR);
