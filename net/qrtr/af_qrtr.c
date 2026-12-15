@@ -1233,6 +1233,28 @@ static int qrtr_local_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 	return 0;
 }
 
+/*
+ * A reference pins both the node and its list entry. Take the next
+ * reference before dropping the cursor, so a sleeping transport never
+ * holds up endpoint registration or teardown on a different link.
+ */
+static struct qrtr_node *qrtr_bcast_next(struct qrtr_node *cursor)
+{
+	struct list_head *pos;
+	struct qrtr_node *next = NULL;
+
+	mutex_lock(&qrtr_node_lock);
+	pos = cursor ? cursor->item.next : qrtr_all_nodes.next;
+	if (pos != &qrtr_all_nodes) {
+		next = list_entry(pos, struct qrtr_node, item);
+		kref_get(&next->ref);
+	}
+	mutex_unlock(&qrtr_node_lock);
+	qrtr_node_release(cursor);
+
+	return next;
+}
+
 /* Queue packet for broadcast. */
 static int qrtr_bcast_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 			      int type, struct sockaddr_qrtr *from,
@@ -1240,18 +1262,18 @@ static int qrtr_bcast_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 {
 	struct sk_buff *skbn;
 
-	mutex_lock(&qrtr_node_lock);
-	list_for_each_entry(node, &qrtr_all_nodes, item) {
+	for (node = qrtr_bcast_next(NULL); node; node = qrtr_bcast_next(node)) {
 		/* Skip nodes with no assigned node ID yet. */
 		if (READ_ONCE(node->nid) == QRTR_EP_NID_AUTO)
 			continue;
 		skbn = pskb_copy(skb, GFP_KERNEL);
-		if (!skbn)
+		if (!skbn) {
+			qrtr_node_release(node);
 			break;
+		}
 		skb_set_owner_w(skbn, skb->sk);
 		qrtr_node_enqueue(node, skbn, type, from, to);
 	}
-	mutex_unlock(&qrtr_node_lock);
 
 	qrtr_local_enqueue(NULL, skb, type, from, to);
 
