@@ -151,21 +151,36 @@ static int camss_jpeg_wait(struct camss_jpeg_hw *hw, u32 wanted,
 			  unsigned int timeout_ms, const bool *cancelled)
 {
 	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
-	unsigned long wait;
+	const struct camss_jpeg_registers *regs = hw->regs;
+	u32 status;
 
 	do {
 		if (cancelled && READ_ONCE(*cancelled))
 			return -ECANCELED;
-		wait = cancelled ? msecs_to_jiffies(20) : msecs_to_jiffies(timeout_ms);
-		if (wait_for_completion_timeout(&hw->irq_done, wait))
-			return (hw->status & wanted) &&
-			       !(hw->status & hw->regs->irq_error) ? 0 : -EIO;
+		if (wait_for_completion_timeout(&hw->irq_done, msecs_to_jiffies(4))) {
+			status = hw->status;
+			goto done;
+		}
+
+		/* A command can latch its ACK before the interrupt reaches the GIC. */
+		status = readl(hw->base + regs->irq_status);
+		if (status & READ_ONCE(hw->expected)) {
+			writel(0, hw->base + regs->irq_mask);
+			synchronize_irq(hw->irq);
+			if (try_wait_for_completion(&hw->irq_done))
+				status |= hw->status;
+			writel(status, hw->base + regs->irq_clear);
+			goto done;
+		}
 	} while (time_before(jiffies, deadline));
 
 	pr_warn_ratelimited("camss: JPEG %s timeout wanted=%#x status=%#x mask=%#x version=%#x\n",
 			    hw->regs->name, wanted, readl(hw->base + hw->regs->irq_status),
 			    readl(hw->base + hw->regs->irq_mask), readl(hw->base));
 	return -ETIMEDOUT;
+
+done:
+	return (status & wanted) && !(status & regs->irq_error) ? 0 : -EIO;
 }
 
 static int camss_jpeg_hw_reset(struct camss_jpeg_hw *hw)
