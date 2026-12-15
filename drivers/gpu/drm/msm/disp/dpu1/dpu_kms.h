@@ -18,6 +18,7 @@
 #include "msm_mmu.h"
 #include "msm_gem.h"
 #include "dpu_hw_catalog.h"
+#include "dpu_hw_sm8150_pa.h"
 #include "dpu_hw_ctl.h"
 #include "dpu_hw_lm.h"
 #include "dpu_hw_interrupts.h"
@@ -67,6 +68,9 @@ enum dpu_sde_color {
 	DPU_SDE_GC,
 	DPU_SDE_IGC,
 	DPU_SDE_GAMUT,
+	DPU_SDE_PA_BASE,
+	DPU_SDE_DITHER = DPU_SDE_PA_BASE + DPU_SDE_PA_COUNT,
+	DPU_SDE_VLUT,
 	DPU_SDE_COLOR_COUNT
 };
 
