@@ -1539,11 +1539,23 @@ MODULE_DEVICE_TABLE(of, qcom_slim_ngd_dt_match);
 
 static void qcom_slim_ngd_down(struct qcom_slim_ngd_ctrl *ctrl)
 {
+	struct device *dev = ctrl->ctrl.dev;
+
+	/*
+	 * A codec can issue register accesses while releasing its IRQs.
+	 * Quiesce runtime PM without waking the stopped DSP and reject
+	 * those accesses before they can wait for the next QMI session.
+	 */
+	pm_runtime_get_noresume(dev);
+	__pm_runtime_disable(dev, false);
+	ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
 	qcom_slim_ngd_exit_dma(ctrl);
 	cancel_work_sync(&ctrl->m_work);
-	device_for_each_child(ctrl->ctrl.dev, NULL,
-			      qcom_slim_ngd_update_device_status);
+	pm_runtime_set_suspended(dev);
+
+	device_for_each_child(dev, NULL, qcom_slim_ngd_update_device_status);
 	qcom_slim_ngd_enable(ctrl, false);
+	pm_runtime_enable(dev);
 }
 
 static void qcom_slim_ngd_up_worker(struct work_struct *work)
@@ -1570,12 +1582,8 @@ static int qcom_slim_ngd_ssr_pdr_notify(struct qcom_slim_ngd_ctrl *ctrl,
 	case SERVREG_SERVICE_STATE_DOWN:
 		scoped_guard(mutex, &ctrl->ssr_lock) {
 			ctrl->audio_up = false;
-			if (ctrl->registered) {
-				pm_runtime_get_noresume(ctrl->ctrl.dev);
-				pm_runtime_barrier(ctrl->ctrl.dev);
-				ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
+			if (ctrl->registered)
 				qcom_slim_ngd_down(ctrl);
-			}
 		}
 		break;
 	case QCOM_SSR_AFTER_POWERUP:
