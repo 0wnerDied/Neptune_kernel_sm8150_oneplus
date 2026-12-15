@@ -675,6 +675,16 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 	config->num_outputs = pkt.num_io_configs;
 	switch (pkt.op_code & CAMX_IFE_PACKET_OP_MASK) {
 	case CAMX_IFE_PACKET_INIT:
+		if (ife->state == CAMX_IFE_STREAMING)
+			return -EBUSY;
+		if (ife->state == CAMX_IFE_CONFIGURED) {
+			/* The second INIT supplies the first frame and its fences. */
+			if (ife->init_frame || !pkt.num_io_configs)
+				return -EINVAL;
+			config->hfr = ife->hfr;
+			config->ubwc = ife->ubwc;
+			config->votes = ife->votes;
+		}
 		config->type = CAMX_IFE_INIT;
 		break;
 	case CAMX_IFE_PACKET_UPDATE:

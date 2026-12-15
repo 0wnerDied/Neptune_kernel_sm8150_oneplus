@@ -2210,8 +2210,6 @@ static int camx_ife_config(struct camss_camx *camx, struct file *file,
 	iq = config.iq;
 	peer_iq = config.peer_iq;
 	stripes = config.stripes;
-	if (config.type == CAMX_IFE_INIT && ife->state != CAMX_IFE_RESERVED)
-		return -EBUSY;
 	if (config.type == CAMX_IFE_UPDATE) {
 		if (ife->state == CAMX_IFE_RESERVED)
 			return -EPIPE;
@@ -2266,8 +2264,15 @@ static int camx_ife_config(struct camss_camx *camx, struct file *file,
 	memset(ife->history, 0, sizeof(ife->history));
 	ife->history[0] = traffic;
 	ife->init_frame = frame;
-	ife->init_iq = no_free_ptr(iq);
-	ife->peer_init_iq = no_free_ptr(peer_iq);
+	if (ife->state == CAMX_IFE_CONFIGURED) {
+		/* Queue the second command list after the original setup. */
+		frame->iq = no_free_ptr(iq);
+		frame->peer_iq = no_free_ptr(peer_iq);
+		config.flush_halt |= ife->flush_halt;
+	} else {
+		ife->init_iq = no_free_ptr(iq);
+		ife->peer_init_iq = no_free_ptr(peer_iq);
+	}
 	ife->ubwc = config.ubwc;
 	ife->hfr = config.hfr;
 	WRITE_ONCE(ife->hfr_boundary, 0);
