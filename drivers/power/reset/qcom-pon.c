@@ -6,6 +6,7 @@
 #include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/find.h>
+#include <linux/input.h>
 #include <linux/kernel.h>
 #include <linux/kobject.h>
 #include <linux/module.h>
@@ -50,6 +51,7 @@ struct qcom_pon {
 	struct device *dev;
 	struct regmap *regmap;
 	u32 baseaddr;
+	struct input_dev *keys;
 	struct reboot_mode_driver reboot_mode;
 	struct notifier_block reboot_nb;
 	long reason_shift;
@@ -477,6 +479,34 @@ static void qcom_pon_log_reset_reasons(struct qcom_pon *pon)
 		dev_warn(pon->dev, "failed to publish reset reasons: %d\n", ret);
 }
 
+/* The PON owns the input device for the lifetime of both key IRQs. */
+struct input_dev *guacamole_pon_input(struct device *parent)
+{
+	guard(mutex)(&qcom_pon_lock);
+	if (!qcom_pon_dev || qcom_pon_dev->dev != parent)
+		return NULL;
+
+	return qcom_pon_dev->keys;
+}
+EXPORT_SYMBOL_GPL(guacamole_pon_input);
+
+static int qcom_pon_register_keys(struct qcom_pon *pon)
+{
+	struct input_dev *keys;
+
+	keys = devm_input_allocate_device(pon->dev);
+	if (!keys)
+		return -ENOMEM;
+
+	keys->name = "qpnp_pon";
+	keys->phys = "qpnp_pon/input0";
+	input_set_capability(keys, EV_KEY, KEY_POWER);
+	input_set_capability(keys, EV_KEY, KEY_VOLUMEDOWN);
+	pon->keys = keys;
+
+	return input_register_device(keys);
+}
+
 static int qcom_pon_probe(struct platform_device *pdev)
 {
 	struct qcom_pon *pon;
@@ -528,6 +558,13 @@ static int qcom_pon_probe(struct platform_device *pdev)
 
 	if (pon->system_reset) {
 		u8 wd[4];
+
+		if (IS_REACHABLE(CONFIG_INPUT) && IS_ENABLED(CONFIG_INPUT_PM8941_PWRKEY) &&
+		    of_machine_is_compatible("oneplus,guacamole")) {
+			error = qcom_pon_register_keys(pon);
+			if (error)
+				return dev_err_probe(pon->dev, error, "PON key setup failed\n");
+		}
 
 		if (oneplus_sm8150_machine())
 			qcom_pon_log_reset_reasons(pon);

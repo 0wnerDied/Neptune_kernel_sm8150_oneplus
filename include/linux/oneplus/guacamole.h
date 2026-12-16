@@ -22,6 +22,17 @@ static inline bool oneplus_sm8150_ipa_has_counter(const struct device_node *np)
 	       oneplus_sm8150_machine();
 }
 
+struct input_dev;
+
+#if IS_REACHABLE(CONFIG_POWER_RESET_QCOM_PON)
+struct input_dev *guacamole_pon_input(struct device *parent);
+#else
+static inline struct input_dev *guacamole_pon_input(struct device *parent)
+{
+	return NULL;
+}
+#endif
+
 struct devfreq_dev_profile;
 
 int guacamole_sm8150_revision(void);
