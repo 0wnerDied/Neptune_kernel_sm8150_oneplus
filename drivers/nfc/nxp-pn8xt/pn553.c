@@ -20,6 +20,7 @@
 #include <linux/of.h>
 #include <linux/oneplus/boot_mode.h>
 #include <linux/pinctrl/consumer.h>
+#include <linux/pm_wakeirq.h>
 #include <linux/poll.h>
 #include <linux/regulator/consumer.h>
 #include <linux/rwsem.h>
@@ -47,6 +48,7 @@ struct pn8xt_nfc {
 	wait_queue_head_t read_wait;
 	spinlock_t irq_lock; /* Keep the IRQ enable depth balanced. */
 	bool irq_enabled;
+	bool irq_wake;
 	bool removed;
 	u8 *rx_buf;
 	u8 *tx_buf;
@@ -416,6 +418,12 @@ static int pn553_probe(struct i2c_client *client)
 	if (ret)
 		goto destroy_power;
 
+	/*
+	 * Keep the I2C core wakeup capability, but arm IRQ wake only when the
+	 * NFC controller is actually powered during system suspend.
+	 */
+	dev_pm_clear_wake_irq(dev);
+
 	i2c_set_clientdata(client, nfc);
 	nfc->miscdev = (struct miscdevice){
 		.minor = MISC_DYNAMIC_MINOR,
@@ -484,13 +492,22 @@ static int pn553_suspend(struct device *dev)
 	ret = pinctrl_pm_select_sleep_state(dev);
 	if (ret)
 		return ret;
-	if (powered && device_may_wakeup(dev))
+	if (powered && device_may_wakeup(dev)) {
 		pn553_set_irq(nfc, true);
+		if (!enable_irq_wake(nfc->client->irq))
+			nfc->irq_wake = true;
+	}
 	return 0;
 }
 
 static int pn553_resume(struct device *dev)
 {
+	struct pn8xt_nfc *nfc = dev_get_drvdata(dev);
+
+	if (nfc->irq_wake) {
+		disable_irq_wake(nfc->client->irq);
+		nfc->irq_wake = false;
+	}
 	return pinctrl_pm_select_default_state(dev);
 }
 
