@@ -732,6 +732,40 @@ bool imx481_camx_mode_ready(struct v4l2_subdev *sd)
 	return sensor->camx_state >= CAMX_SENSOR_CONFIGURED;
 }
 
+static const u8 imx481_sync_off_settings[] = {
+	0x3f, 0x3a, 0x0d,
+	0x3f, 0x3b, 0xee,
+	0x30, 0x41, 0x01,
+};
+
+static const u8 imx481_sync_slave_settings[] = {
+	0x3f, 0x0b, 0x01,
+	0x30, 0x41, 0x00,
+	0x30, 0x40, 0x00,
+	0x3f, 0x39, 0x00,
+	0x3f, 0x3a, 0x0a,
+	0x3f, 0x3b, 0x5e,
+	0x3f, 0x5d, 0x00,
+	0x3f, 0x62, 0x01,
+	0x03, 0x50, 0x00,
+};
+
+static int imx481_write_sync(struct imx481 *sensor,
+			     const u8 digest[SHA256_DIGEST_SIZE])
+{
+	if (camx_sensor_byte_settings_match(imx481_sync_off_settings,
+					    sizeof(imx481_sync_off_settings), digest))
+		return camx_sensor_write_byte_settings(sensor->regmap,
+						       imx481_sync_off_settings,
+						       sizeof(imx481_sync_off_settings));
+	if (camx_sensor_byte_settings_match(imx481_sync_slave_settings,
+					    sizeof(imx481_sync_slave_settings), digest))
+		return camx_sensor_write_byte_settings(sensor->regmap,
+						       imx481_sync_slave_settings,
+						       sizeof(imx481_sync_slave_settings));
+	return -EOPNOTSUPP;
+}
+
 int imx481_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config,
 			  const u8 digest[SHA256_DIGEST_SIZE])
 {
@@ -766,6 +800,8 @@ int imx481_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 	}
 
 	mode = camx_sensor_match_mode(imx481_modes, ARRAY_SIZE(imx481_modes), digest);
+	if (!mode && config == CAMX_SENSOR_CONFIG_MODE)
+		return imx481_write_sync(sensor, digest);
 	if (!mode)
 		return -EOPNOTSUPP;
 
