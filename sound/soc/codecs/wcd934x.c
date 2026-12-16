@@ -610,6 +610,7 @@ struct wcd934x_codec {
 	struct wcd_mbhc *mbhc;
 	struct wcd_mbhc_config mbhc_cfg;
 	struct wcd_mbhc_intr intr_ids;
+	struct snd_soc_jack *mbhc_jack;
 	enum wcd934x_headset_impedance headset_impedance;
 	bool adapt_headset_gain;
 	bool mbhc_started;
@@ -623,6 +624,8 @@ struct wcd934x_codec {
 	u32 pullup_ref[WCD934X_MAX_MICBIAS];
 	struct notifier_block ssr_nb;
 	bool ssr_mclk_held;
+	unsigned int ssr_saved_sysclk;
+	unsigned int ssr_saved_rco;
 };
 
 #define to_wcd934x_codec(_hw) container_of(_hw, struct wcd934x_codec, hw)
@@ -6753,12 +6756,14 @@ static int wcd934x_codec_set_jack(struct snd_soc_component *comp,
 	if (jack && !wcd->mbhc_started) {
 		ret = wcd_mbhc_start(wcd->mbhc, &wcd->mbhc_cfg, jack);
 		if (!ret) {
+			wcd->mbhc_jack = jack;
 			wcd->mbhc_started = true;
 			if (wcd->typec_attached)
 				wcd_mbhc_typec_report_plug(wcd->mbhc);
 		}
 	} else if (!jack && wcd->mbhc_started) {
 		wcd->mbhc_started = false;
+		wcd->mbhc_jack = NULL;
 		wcd_mbhc_stop(wcd->mbhc);
 	}
 
@@ -6965,6 +6970,46 @@ static void wcd934x_unregister_ssr(void *arg)
 	}
 }
 
+static void wcd934x_ssr_sync_mclk_cache(struct wcd934x_codec *wcd)
+{
+	struct regmap *map = wcd->regmap;
+
+	regmap_set_bits(map, WCD934X_ANA_BUCK_CTL,
+			WCD934X_ANA_BUCK_PRE_EN1_MASK |
+			WCD934X_ANA_BUCK_PRE_EN2_MASK |
+			WCD934X_ANA_BUCK_HI_ACCU_EN_MASK);
+	regmap_update_bits(map, WCD934X_CLK_SYS_MCLK_PRG,
+			   WCD934X_EXT_CLK_BUF_EN_MASK |
+			   WCD934X_EXT_CLK_DIV_RATIO_MASK |
+			   WCD934X_MCLK_SRC_MASK | WCD934X_MCLK_EN_MASK,
+			   WCD934X_EXT_CLK_BUF_EN | WCD934X_EXT_CLK_DIV_BY_2 |
+			   WCD934X_MCLK_EN);
+	regmap_set_bits(map, WCD934X_CDC_CLK_RST_CTRL_FS_CNT_CONTROL,
+			WCD934X_CDC_FS_MCLK_CNT_EN_MASK);
+	regmap_set_bits(map, WCD934X_CDC_CLK_RST_CTRL_MCLK_CONTROL,
+			WCD934X_MCLK_EN_MASK);
+	regmap_clear_bits(map, WCD934X_CODEC_RPM_CLK_GATE,
+			  WCD934X_CODEC_RPM_CLK_GATE_MASK);
+}
+
+static void wcd934x_ssr_restore_micb2(struct wcd934x_codec *wcd)
+{
+	u8 val = wcd->common.micb_vout[1] & WCD934X_MICB_VAL_MASK;
+
+	if (!wcd->component)
+		return;
+
+	guard(mutex)(&wcd->micb_lock);
+	if (wcd->micb_ref[1])
+		val |= WCD934X_ANA_MICB_ENABLE;
+	else if (wcd->pullup_ref[1])
+		val |= WCD934X_ANA_MICB_PULL_UP;
+
+	regmap_update_bits(wcd->regmap, WCD934X_ANA_MICB2,
+			   WCD934X_ANA_MICB_EN_MASK | WCD934X_MICB_VAL_MASK,
+			   val);
+}
+
 static int wcd934x_ssr_notify(struct notifier_block *nb, unsigned long action,
 			      void *arg)
 {
@@ -6987,23 +7032,65 @@ static int wcd934x_ssr_notify(struct notifier_block *nb, unsigned long action,
 			dev_warn(wcd->dev, "Failed to re-acquire interface laddr: %d\n", ret);
 		if (wcd->rate == WCD934X_MCLK_CLK_12P288MHZ)
 			val = WCD934X_CODEC_RPM_CLK_MCLK_CFG_12P288MHZ;
+		/*
+		 * After a hardware reset, cached clock gates and MCLK enables
+		 * still hold their pre-SSR state. Bypass the cache while
+		 * re-sensing factory trims and enabling MCLK, then mirror the
+		 * enabled clock state into regcache so regcache_sync() keeps
+		 * MCLK active across the entire register restore.
+		 */
 		regcache_cache_bypass(wcd->regmap, true);
 		regmap_update_bits(wcd->regmap, WCD934X_CODEC_RPM_CLK_MCLK_CFG,
 				   WCD934X_CODEC_RPM_CLK_MCLK_CFG_MCLK_MASK, val);
 		if (oneplus_sm8150_machine())
 			regmap_set_bits(wcd->regmap, WCD934X_CODEC_RPM_CLK_MCLK_CFG,
 					BIT(2));
-		regcache_cache_bypass(wcd->regmap, false);
+		wcd934x_hw_init(wcd);
+		scoped_guard(mutex, &wcd->sysclk_mutex) {
+			wcd->ssr_saved_sysclk += wcd->sysclk_users;
+			wcd->ssr_saved_rco += wcd->rco_users;
+			wcd->sysclk_users = 0;
+			wcd->rco_users = 0;
+			wcd->sido_input_src = SIDO_SOURCE_INTERNAL;
+		}
 		ret = wcd934x_enable_efuse_sensing(wcd);
 		if (ret)
 			dev_warn(wcd->dev, "Failed to re-sense WCD934X trims: %d\n", ret);
 		if (!__wcd934x_cdc_mclk_enable(wcd, true))
 			wcd->ssr_mclk_held = true;
+		regcache_cache_bypass(wcd->regmap, false);
+		if (wcd->ssr_mclk_held)
+			wcd934x_ssr_sync_mclk_cache(wcd);
 		break;
 	case WCD934X_SSR_UP:
+		wcd934x_ssr_restore_micb2(wcd);
+		scoped_guard(mutex, &wcd->sysclk_mutex) {
+			if (wcd->ssr_saved_rco) {
+				ret = wcd934x_calibrate_rco(wcd);
+				if (ret)
+					dev_warn(wcd->dev,
+						 "Failed to re-calibrate RCO: %d\n",
+						 ret);
+				wcd->rco_users += wcd->ssr_saved_rco;
+				wcd->ssr_saved_rco = 0;
+			}
+			wcd->sysclk_users += wcd->ssr_saved_sysclk;
+			wcd->ssr_saved_sysclk = 0;
+		}
 		if (wcd->ssr_mclk_held) {
 			__wcd934x_cdc_mclk_enable(wcd, false);
 			wcd->ssr_mclk_held = false;
+		}
+		if (wcd->mbhc) {
+			guard(mutex)(&wcd->typec_lock);
+			if (wcd->mbhc_started && wcd->mbhc_jack) {
+				ret = wcd_mbhc_start(wcd->mbhc, &wcd->mbhc_cfg,
+						     wcd->mbhc_jack);
+				if (ret)
+					dev_warn(wcd->dev,
+						 "Failed to restore MBHC: %d\n",
+						 ret);
+			}
 		}
 		break;
 	default:
