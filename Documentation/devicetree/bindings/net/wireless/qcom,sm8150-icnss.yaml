@@ -49,6 +49,18 @@ properties:
   iommus:
     maxItems: 1
 
+  clocks:
+    minItems: 1
+    items:
+      - description: XO reference clock
+      - description: Qualcomm Debug Subsystem clock
+
+  clock-names:
+    minItems: 1
+    items:
+      - const: cxo_ref_clk_pin
+      - const: qdss
+
   memory-region:
     items:
       - description: Fixed WLAN modem shared area in physical memory
