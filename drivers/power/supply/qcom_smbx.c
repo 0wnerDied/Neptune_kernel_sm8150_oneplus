@@ -4521,6 +4521,46 @@ static ssize_t input_suspend_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(input_suspend);
 
+static int smb5_set_cooling_state(struct smb_chip *chip, unsigned long state);
+
+static ssize_t system_temp_level_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
+
+	guard(mutex)(&chip->dash_icl.lock);
+	return sysfs_emit(buf, "%u\n", chip->therm.cooling_state);
+}
+
+static ssize_t system_temp_level_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
+	unsigned long state;
+	int ret;
+
+	ret = kstrtoul(buf, 10, &state);
+	if (ret)
+		return ret;
+
+	ret = smb5_set_cooling_state(chip, state);
+	if (ret)
+		return ret;
+
+	power_supply_changed(to_power_supply(dev));
+	return count;
+}
+static DEVICE_ATTR_RW(system_temp_level);
+
+static ssize_t system_temp_level_max_show(struct device *dev,
+					  struct device_attribute *attr,
+					  char *buf)
+{
+	return sysfs_emit(buf, "%zu\n", SMB5_COOLING_DISABLE);
+}
+static DEVICE_ATTR_RO(system_temp_level_max);
+
 static struct attribute *smb5_guacamole_battery_attrs[] = {
 	&dev_attr_fastchg_status.attr,
 	&dev_attr_fastchg_starting.attr,
@@ -4529,6 +4569,8 @@ static struct attribute *smb5_guacamole_battery_attrs[] = {
 	&dev_attr_mmi_charging_enable.attr,
 	&dev_attr_charging_enabled.attr,
 	&dev_attr_input_suspend.attr,
+	&dev_attr_system_temp_level.attr,
+	&dev_attr_system_temp_level_max.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(smb5_guacamole_battery);
@@ -4859,9 +4901,8 @@ static int smb5_get_cur_state(struct thermal_cooling_device *cdev, unsigned long
 	return 0;
 }
 
-static int smb5_set_cur_state(struct thermal_cooling_device *cdev, unsigned long state)
+static int smb5_set_cooling_state(struct smb_chip *chip, unsigned long state)
 {
-	struct smb_chip *chip = cdev->devdata;
 	int ret;
 
 	if (state > SMB5_COOLING_DISABLE)
@@ -4887,6 +4928,11 @@ static int smb5_set_cur_state(struct thermal_cooling_device *cdev, unsigned long
 	}
 	smb5_schedule_charge_guard(chip);
 	return ret;
+}
+
+static int smb5_set_cur_state(struct thermal_cooling_device *cdev, unsigned long state)
+{
+	return smb5_set_cooling_state(cdev->devdata, state);
 }
 
 static const struct thermal_cooling_device_ops smb5_cooling_ops = {
