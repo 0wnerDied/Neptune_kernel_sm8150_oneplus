@@ -44,6 +44,31 @@ struct apr_rx_buf {
 	uint8_t buf[] __counted_by(len);
 };
 
+static DEFINE_MUTEX(apr_persistent_lock);
+static LIST_HEAD(apr_persistent_devs);
+
+/**
+ * apr_device_is_online() - Report whether an APR device has an active channel
+ * @adev: APR service device
+ *
+ * Return: true when the backing RPMsg transport is attached.
+ */
+bool apr_device_is_online(struct apr_device *adev)
+{
+	unsigned long flags;
+	bool online;
+
+	if (!adev)
+		return false;
+
+	spin_lock_irqsave(&adev->svc.lock, flags);
+	online = adev->svc.pr && adev->svc.pr->ch;
+	spin_unlock_irqrestore(&adev->svc.lock, flags);
+
+	return online;
+}
+EXPORT_SYMBOL_GPL(apr_device_is_online);
+
 /**
  * apr_send_pkt() - Send a apr message from apr device
  *
@@ -54,12 +79,17 @@ struct apr_rx_buf {
  */
 int apr_send_pkt(struct apr_device *adev, struct apr_pkt *pkt)
 {
-	struct packet_router *apr = dev_get_drvdata(adev->dev.parent);
+	struct packet_router *apr;
 	struct apr_hdr *hdr;
 	unsigned long flags;
 	int ret;
 
 	spin_lock_irqsave(&adev->svc.lock, flags);
+	apr = adev->svc.pr;
+	if (!apr || !apr->ch) {
+		spin_unlock_irqrestore(&adev->svc.lock, flags);
+		return -ENETRESET;
+	}
 
 	hdr = &pkt->hdr;
 	hdr->src_domain = APR_DOMAIN_APPS;
@@ -90,7 +120,7 @@ EXPORT_SYMBOL_GPL(gpr_free_port);
 gpr_port_t *gpr_alloc_port(struct apr_device *gdev, struct device *dev,
 				gpr_port_cb cb,	void *priv)
 {
-	struct packet_router *pr = dev_get_drvdata(gdev->dev.parent);
+	struct packet_router *pr = gdev->svc.pr;
 	gpr_port_t *port;
 	struct pkt_router_svc *svc;
 	int id;
@@ -155,6 +185,7 @@ static void apr_dev_release(struct device *dev)
 {
 	struct apr_device *adev = to_apr_device(dev);
 
+	of_node_put(adev->dev.of_node);
 	kfree(adev);
 }
 
@@ -377,15 +408,22 @@ static int apr_device_probe(struct device *dev)
 {
 	struct apr_device *adev = to_apr_device(dev);
 	struct apr_driver *adrv = to_apr_driver(dev->driver);
-	struct packet_router *apr = adev->svc.pr;
+	unsigned long flags;
+	bool is_apr;
 	int ret;
 
 	ret = adrv->probe(adev);
 	if (!ret)
 		adev->svc.callback = adrv->gpr_callback;
-	if (!ret && apr->type == PR_TYPE_APR) {
-		guard(mutex)(&adev->rx_lock);
-		adev->rx_enabled = true;
+	if (!ret) {
+		spin_lock_irqsave(&adev->svc.lock, flags);
+		is_apr = adev->svc.pr && adev->svc.pr->type == PR_TYPE_APR;
+		spin_unlock_irqrestore(&adev->svc.lock, flags);
+		if (is_apr) {
+			guard(mutex)(&adev->rx_lock);
+			if (apr_device_is_online(adev))
+				adev->rx_enabled = true;
+		}
 	}
 
 	return ret;
@@ -395,17 +433,26 @@ static void apr_device_remove(struct device *dev)
 {
 	struct apr_device *adev = to_apr_device(dev);
 	struct apr_driver *adrv = to_apr_driver(dev->driver);
-	struct packet_router *apr = dev_get_drvdata(adev->dev.parent);
+	struct packet_router *apr;
+	unsigned long flags;
 
-	if (apr->type == PR_TYPE_APR) {
-		guard(mutex)(&adev->rx_lock);
+	scoped_guard(mutex, &adev->rx_lock)
 		adev->rx_enabled = false;
-	}
+
 	if (adrv->remove)
 		adrv->remove(adev);
-	spin_lock(&apr->svcs_lock);
-	idr_remove(&apr->svcs_idr, adev->svc.id);
-	spin_unlock(&apr->svcs_lock);
+
+	spin_lock_irqsave(&adev->svc.lock, flags);
+	apr = adev->svc.pr;
+	adev->svc.pr = NULL;
+	adev->svc.dev = NULL;
+	spin_unlock_irqrestore(&adev->svc.lock, flags);
+
+	if (apr) {
+		spin_lock(&apr->svcs_lock);
+		idr_remove(&apr->svcs_idr, adev->svc.id);
+		spin_unlock(&apr->svcs_lock);
+	}
 }
 
 static int apr_uevent(const struct device *dev, struct kobj_uevent_env *env)
@@ -429,19 +476,90 @@ const struct bus_type aprbus = {
 };
 EXPORT_SYMBOL_GPL(aprbus);
 
+static int apr_reattach_device(struct packet_router *apr,
+			       struct apr_device *adev)
+{
+	struct apr_driver *adrv;
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&adev->svc.lock, flags);
+	if (adev->svc.pr == apr) {
+		spin_unlock_irqrestore(&adev->svc.lock, flags);
+		return 0;
+	}
+	spin_unlock_irqrestore(&adev->svc.lock, flags);
+
+	spin_lock(&apr->svcs_lock);
+	ret = idr_alloc(&apr->svcs_idr, &adev->svc, adev->svc_id,
+			adev->svc_id + 1, GFP_ATOMIC);
+	spin_unlock(&apr->svcs_lock);
+	if (ret < 0)
+		return ret;
+
+	spin_lock_irqsave(&adev->svc.lock, flags);
+	adev->svc.pr = apr;
+	adev->svc.dev = apr->dev;
+	spin_unlock_irqrestore(&adev->svc.lock, flags);
+
+	scoped_guard(mutex, &adev->rx_lock)
+		adev->rx_enabled = true;
+
+	device_lock(&adev->dev);
+	if (adev->dev.driver) {
+		adrv = to_apr_driver(adev->dev.driver);
+		if (adrv->ssr_up)
+			adrv->ssr_up(adev);
+	}
+	device_unlock(&adev->dev);
+
+	return 0;
+}
+
+static struct apr_device *apr_find_persistent(struct device_node *np,
+					      u32 domain_id, u32 svc_id)
+{
+	struct apr_device *adev;
+
+	lockdep_assert_held(&apr_persistent_lock);
+	list_for_each_entry(adev, &apr_persistent_devs, node) {
+		if (adev->dev.of_node == np && adev->domain_id == domain_id &&
+		    adev->svc_id == svc_id) {
+			get_device(&adev->dev);
+			return adev;
+		}
+	}
+
+	return NULL;
+}
+
 static int apr_add_device(struct device *dev, struct device_node *np,
 			  u32 svc_id, u32 domain_id)
 {
 	struct packet_router *apr = dev_get_drvdata(dev);
 	struct apr_device *adev = NULL;
 	struct pkt_router_svc *svc;
+	bool persistent = apr->type == PR_TYPE_APR && np;
 	int ret;
+
+	if (persistent) {
+		scoped_guard(mutex, &apr_persistent_lock)
+			adev = apr_find_persistent(np, domain_id, svc_id);
+		if (adev) {
+			dev_info(dev, "Reattaching APR dev: %s\n", dev_name(&adev->dev));
+			ret = apr_reattach_device(apr, adev);
+			put_device(&adev->dev);
+			return ret;
+		}
+	}
 
 	adev = kzalloc_obj(*adev);
 	if (!adev)
 		return -ENOMEM;
 
 	adev->svc_id = svc_id;
+	adev->persistent = persistent;
+	INIT_LIST_HEAD(&adev->node);
 	svc = &adev->svc;
 
 	svc->id = svc_id;
@@ -457,8 +575,8 @@ static int apr_add_device(struct device *dev, struct device_node *np,
 		snprintf(adev->name, APR_NAME_SIZE, "%pOFn", np);
 
 	adev->dev.bus = &aprbus;
-	adev->dev.parent = dev;
-	adev->dev.of_node = np;
+	adev->dev.parent = persistent ? NULL : dev;
+	adev->dev.of_node = of_node_get(np);
 	adev->dev.release = apr_dev_release;
 	adev->dev.driver = NULL;
 	device_initialize(&adev->dev);
@@ -495,11 +613,20 @@ static int apr_add_device(struct device *dev, struct device_node *np,
 		goto out_remove_idr;
 	}
 
+	if (persistent) {
+		scoped_guard(mutex, &apr_persistent_lock)
+			list_add_tail(&adev->node, &apr_persistent_devs);
+	}
+
 	dev_info(dev, "Adding APR/GPR dev: %s\n", dev_name(&adev->dev));
 
 	ret = device_add(&adev->dev);
 	if (ret) {
 		dev_err(dev, "device_add failed: %d\n", ret);
+		if (persistent) {
+			scoped_guard(mutex, &apr_persistent_lock)
+				list_del_init(&adev->node);
+		}
 		goto out_remove_idr;
 	}
 
@@ -608,6 +735,69 @@ static int apr_remove_device(struct device *dev, void *svc_path)
 	return 0;
 }
 
+static void apr_detach_persistent(struct packet_router *apr,
+				  const char *svc_path)
+{
+	for (;;) {
+		struct apr_device *found = NULL;
+		struct apr_device *adev;
+		struct apr_driver *adrv;
+		unsigned long flags;
+		bool keep = false;
+
+		scoped_guard(mutex, &apr_persistent_lock) {
+			list_for_each_entry(adev, &apr_persistent_devs, node) {
+				spin_lock_irqsave(&adev->svc.lock, flags);
+				if (adev->svc.pr != apr) {
+					spin_unlock_irqrestore(&adev->svc.lock, flags);
+					continue;
+				}
+				spin_unlock_irqrestore(&adev->svc.lock, flags);
+
+				if (svc_path &&
+				    (!adev->service_path ||
+				     strcmp(adev->service_path, svc_path)))
+					continue;
+
+				get_device(&adev->dev);
+				found = adev;
+				break;
+			}
+		}
+		if (!found)
+			break;
+
+		scoped_guard(mutex, &found->rx_lock)
+			found->rx_enabled = false;
+
+		spin_lock(&apr->svcs_lock);
+		idr_remove(&apr->svcs_idr, found->svc.id);
+		spin_unlock(&apr->svcs_lock);
+
+		spin_lock_irqsave(&found->svc.lock, flags);
+		found->svc.pr = NULL;
+		found->svc.dev = NULL;
+		spin_unlock_irqrestore(&found->svc.lock, flags);
+
+		device_lock(&found->dev);
+		if (found->dev.driver) {
+			adrv = to_apr_driver(found->dev.driver);
+			if (adrv->ssr_down) {
+				adrv->ssr_down(found);
+				keep = true;
+			}
+		}
+		device_unlock(&found->dev);
+
+		if (!keep) {
+			scoped_guard(mutex, &apr_persistent_lock)
+				list_del_init(&found->node);
+			device_unregister(&found->dev);
+		}
+		put_device(&found->dev);
+	}
+}
+
 static void apr_pd_status(int state, char *svc_path, void *priv)
 {
 	struct packet_router *apr = (struct packet_router *)priv;
@@ -617,6 +807,8 @@ static void apr_pd_status(int state, char *svc_path, void *priv)
 		of_register_apr_devices(apr->dev, svc_path);
 		break;
 	case SERVREG_SERVICE_STATE_DOWN:
+		if (apr->type == PR_TYPE_APR)
+			apr_detach_persistent(apr, svc_path);
 		device_for_each_child(apr->dev, svc_path, apr_remove_device);
 		break;
 	}
@@ -690,6 +882,8 @@ static void apr_remove(struct rpmsg_device *rpdev)
 	struct packet_router *apr = dev_get_drvdata(&rpdev->dev);
 
 	pdr_handle_release(apr->pdr);
+	if (apr->type == PR_TYPE_APR)
+		apr_detach_persistent(apr, NULL);
 	device_for_each_child(&rpdev->dev, NULL, apr_remove_device);
 	destroy_workqueue(apr->rxwq);
 }
@@ -755,8 +949,16 @@ static int __init apr_init(void)
 
 static void __exit apr_exit(void)
 {
-	bus_unregister(&aprbus);
+	struct apr_device *adev, *tmp;
+
 	unregister_rpmsg_driver(&packet_router_driver);
+	scoped_guard(mutex, &apr_persistent_lock) {
+		list_for_each_entry_safe(adev, tmp, &apr_persistent_devs, node) {
+			list_del_init(&adev->node);
+			device_unregister(&adev->dev);
+		}
+	}
+	bus_unregister(&aprbus);
 }
 
 subsys_initcall(apr_init);

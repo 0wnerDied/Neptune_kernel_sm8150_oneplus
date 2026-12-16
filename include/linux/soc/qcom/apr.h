@@ -146,6 +146,7 @@ struct apr_device {
 	struct pkt_router_svc svc;
 	struct mutex rx_lock; /* Serializes APR callbacks with driver removal. */
 	bool rx_enabled;
+	bool persistent;
 	struct list_head node;
 };
 
@@ -157,6 +158,8 @@ typedef struct apr_device gpr_device_t;
 struct apr_driver {
 	int	(*probe)(struct apr_device *sl);
 	void	(*remove)(struct apr_device *sl);
+	void	(*ssr_down)(struct apr_device *sl);
+	void	(*ssr_up)(struct apr_device *sl);
 	int	(*callback)(struct apr_device *a,
 			    const struct apr_resp_pkt *d);
 	gpr_port_cb gpr_callback;
@@ -190,6 +193,7 @@ void apr_driver_unregister(struct apr_driver *drv);
 #define module_gpr_driver(__gpr_driver) module_apr_driver(__gpr_driver)
 
 int apr_send_pkt(struct apr_device *adev, struct apr_pkt *pkt);
+bool apr_device_is_online(struct apr_device *adev);
 
 gpr_port_t *gpr_alloc_port(gpr_device_t *gdev, struct device *dev,
 				gpr_port_cb cb, void *priv);
