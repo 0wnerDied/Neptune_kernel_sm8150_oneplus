@@ -1719,8 +1719,8 @@ static void vdec_msm_event_change(struct venus_inst *inst, const struct hfi_even
 	u32 profile = 0, level = 0;
 	u32 settings[14] = {
 		data->height, data->width, bit_depth, data->pic_struct, data->colour_space,
-		data->input_crop.top, data->input_crop.left, data->input_crop.height,
-		data->input_crop.width, 0, 0, data->max_dpb_count,
+		inst->crop.top, inst->crop.left, inst->crop.height,
+		inst->crop.width, 0, 0, data->max_dpb_count,
 		data->max_ref_frames, data->max_dec_buffering,
 	};
 

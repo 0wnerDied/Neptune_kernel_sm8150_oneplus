@@ -134,11 +134,6 @@ static void event_seq_changed(struct venus_core *core, struct venus_inst *inst,
 			event.input_crop.top = crop->top;
 			event.input_crop.width = crop->width;
 			event.input_crop.height = crop->height;
-			/* Iris1 reports top, left, height, width. */
-			if (IS_IRIS1(core)) {
-				swap(event.input_crop.left, event.input_crop.top);
-				swap(event.input_crop.width, event.input_crop.height);
-			}
 			size_read = sizeof(struct hfi_extradata_input_crop);
 			break;
 		case HFI_PROPERTY_PARAM_VDEC_DPB_COUNTS:

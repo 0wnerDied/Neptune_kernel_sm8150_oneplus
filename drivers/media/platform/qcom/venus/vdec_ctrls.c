@@ -26,11 +26,14 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_MPEG4_PROFILE:
 	case V4L2_CID_MPEG_VIDEO_VP8_PROFILE:
 	case V4L2_CID_MPEG_VIDEO_VP9_PROFILE:
+	case VIDC_MSM_CID_HEVC_PROFILE:
 		ctr->profile = ctrl->val;
 		break;
 	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
 	case V4L2_CID_MPEG_VIDEO_MPEG4_LEVEL:
 	case V4L2_CID_MPEG_VIDEO_VP9_LEVEL:
+	case VIDC_MSM_CID_HEVC_TIER_LEVEL:
+	case VIDC_MSM_CID_VP8_PROFILE_LEVEL:
 		ctr->level = ctrl->val;
 		break;
 	case V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY:
@@ -105,6 +108,8 @@ static int vdec_msm_min_buffers(struct venus_inst *inst, u32 type, s32 *count)
 
 	*count = max(hfi_bufreq_get_count_min_host(&req, HFI_VERSION_4XX),
 		     hfi_bufreq_get_count_min(&req, HFI_VERSION_4XX));
+	if (type != HFI_BUFFER_INPUT)
+		*count = max_t(s32, *count, inst->fw_min_cnt);
 	return 0;
 }
 
@@ -122,17 +127,31 @@ static int vdec_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_MPEG4_PROFILE:
 	case V4L2_CID_MPEG_VIDEO_VP8_PROFILE:
 	case V4L2_CID_MPEG_VIDEO_VP9_PROFILE:
+	case VIDC_MSM_CID_HEVC_PROFILE:
 		ret = venus_helper_get_profile_level(inst, &profile, &level);
-		if (!ret)
+		if (!ret) {
+			if (ctrl->id == VIDC_MSM_CID_HEVC_PROFILE) {
+				if (profile == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10)
+					profile = 1;
+				else if (profile == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE)
+					profile = 2;
+				else
+					profile = 0;
+			}
 			ctr->profile = profile;
+		}
 		ctrl->val = ctr->profile;
 		break;
 	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
 	case V4L2_CID_MPEG_VIDEO_MPEG4_LEVEL:
 	case V4L2_CID_MPEG_VIDEO_VP9_LEVEL:
+	case VIDC_MSM_CID_HEVC_TIER_LEVEL:
 		ret = venus_helper_get_profile_level(inst, &profile, &level);
-		if (!ret)
+		if (!ret) {
+			if (ctrl->id == VIDC_MSM_CID_HEVC_TIER_LEVEL)
+				level = min_t(u32, 2 * level, VIDC_MSM_HEVC_LEVEL_UNKNOWN);
 			ctr->level = level;
+		}
 		ctrl->val = ctr->level;
 		break;
 	case V4L2_CID_MPEG_VIDEO_DECODER_MPEG4_DEBLOCK_FILTER:
@@ -182,6 +201,17 @@ static void vdec_msm_ctrl_init(struct venus_inst *inst)
 			      V4L2_CTRL_TYPE_INTEGER, 0, 0xff3fcff, 0x8020010),
 		VIDC_MSM_CTRL(VIDC_MSM_CID_CONCEAL_COLOR_10BIT, "Picture concealed color 10bit",
 			      V4L2_CTRL_TYPE_INTEGER, 0, 0x3fffffff, 0x8020010),
+		{ .id = VIDC_MSM_CID_HEVC_PROFILE, .name = "HEVC Profile",
+		  .type = V4L2_CTRL_TYPE_MENU, .max = 2,
+		  .qmenu = venus_msm_hevc_profile_menu,
+		  .flags = V4L2_CTRL_FLAG_VOLATILE },
+		{ .id = VIDC_MSM_CID_HEVC_TIER_LEVEL, .name = "HEVC Tier and Level",
+		  .type = V4L2_CTRL_TYPE_MENU, .max = VIDC_MSM_HEVC_LEVEL_UNKNOWN,
+		  .def = VIDC_MSM_HEVC_LEVEL_UNKNOWN,
+		  .qmenu = venus_msm_hevc_level_menu,
+		  .flags = V4L2_CTRL_FLAG_VOLATILE },
+		VIDC_MSM_CTRL(VIDC_MSM_CID_VP8_PROFILE_LEVEL, "VP8 Profile Level",
+			      V4L2_CTRL_TYPE_INTEGER, 0, 4, 0),
 		{ .id = VIDC_MSM_CID_SECURE, .name = "Secure Mode",
 		  .type = V4L2_CTRL_TYPE_BUTTON },
 	};
@@ -206,7 +236,7 @@ int vdec_ctrl_init(struct venus_inst *inst)
 	struct v4l2_ctrl *ctrl;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 21);
+	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 24);
 	if (ret)
 		return ret;
 

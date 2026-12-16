@@ -547,6 +547,28 @@ out:
 }
 EXPORT_SYMBOL_GPL(venus_msm_session_control);
 
+const char * const venus_msm_hevc_profile_menu[] = {
+	"Main", "Main10", "Main Still Pic", NULL,
+};
+EXPORT_SYMBOL_GPL(venus_msm_hevc_profile_menu);
+
+const char * const venus_msm_hevc_level_menu[] = {
+	"Main Tier Level 1", "Main Tier Level 2",
+	"Main Tier Level 2.1", "Main Tier Level 3",
+	"Main Tier Level 3.1", "Main Tier Level 4",
+	"Main Tier Level 4.1", "Main Tier Level 5",
+	"Main Tier Level 5.1", "Main Tier Level 5.2",
+	"Main Tier Level 6", "Main Tier Level 6.1", "Main Tier Level 6.2",
+	"High Tier Level 1", "High Tier Level 2",
+	"High Tier Level 2.1", "High Tier Level 3",
+	"High Tier Level 3.1", "High Tier Level 4",
+	"High Tier Level 4.1", "High Tier Level 5",
+	"High Tier Level 5.1", "High Tier Level 5.2",
+	"High Tier Level 6", "High Tier Level 6.1", "High Tier Level 6.2",
+	"Level unknown", NULL,
+};
+EXPORT_SYMBOL_GPL(venus_msm_hevc_level_menu);
+
 static const struct hfi_capability *
 venus_msm_find_cap(const struct hfi_plat_caps *caps, u32 type)
 {

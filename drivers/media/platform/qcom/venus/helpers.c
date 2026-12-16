@@ -960,7 +960,8 @@ void venus_helper_v4l2_profile_level(u32 hfi_codec, const struct hfi_profile_lev
 		break;
 	case HFI_VIDEO_CODEC_HEVC:
 		*profile = find_v4l2_id(hfi_pf, hevc_profiles, ARRAY_SIZE(hevc_profiles));
-		*level = find_v4l2_id(hfi_lvl, hevc_levels, ARRAY_SIZE(hevc_levels));
+		*level = find_v4l2_id(hfi_lvl & GENMASK(12, 0), hevc_levels,
+				      ARRAY_SIZE(hevc_levels));
 		break;
 	default:
 		break;

@@ -44,29 +44,9 @@ static const char * const msm_nal_menu[] = {
 	"NAL Format Four Byte Length", NULL,
 };
 
-static const char * const msm_hevc_profile_menu[] = {
-	"Main", "Main10", "Main Still Pic", NULL,
-};
-
 static const char * const msm_h264_level_menu[] = {
 	"1", "1b", "1.1", "1.2", "1.3", "2", "2.1", "2.2", "3", "3.1",
 	"3.2", "4", "4.1", "4.2", "5", "5.1", "5.2", "6.0", "Unknown", NULL,
-};
-
-static const char * const msm_hevc_level_menu[] = {
-	"Main Tier Level 1", "Main Tier Level 2",
-	"Main Tier Level 2.1", "Main Tier Level 3",
-	"Main Tier Level 3.1", "Main Tier Level 4",
-	"Main Tier Level 4.1", "Main Tier Level 5",
-	"Main Tier Level 5.1", "Main Tier Level 5.2",
-	"Main Tier Level 6", "Main Tier Level 6.1", "Main Tier Level 6.2",
-	"High Tier Level 1", "High Tier Level 2",
-	"High Tier Level 2.1", "High Tier Level 3",
-	"High Tier Level 3.1", "High Tier Level 4",
-	"High Tier Level 4.1", "High Tier Level 5",
-	"High Tier Level 5.1", "High Tier Level 5.2",
-	"High Tier Level 6", "High Tier Level 6.1", "High Tier Level 6.2",
-	"Level unknown", NULL,
 };
 
 static int venc_calc_bpframes(u32 gop_size, u32 conseq_b, u32 *bf, u32 *pf)
@@ -683,10 +663,10 @@ static void venc_msm_ctrl_init(struct venus_inst *inst)
 		VIDC_MSM_CTRL(VIDC_MSM_CID_VUI_TIMING, "H264 VUI Timing Info",
 			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 0),
 		{ .id = VIDC_MSM_CID_HEVC_PROFILE, .name = "HEVC Profile",
-		  .type = V4L2_CTRL_TYPE_MENU, .max = 2, .qmenu = msm_hevc_profile_menu },
+		  .type = V4L2_CTRL_TYPE_MENU, .max = 2, .qmenu = venus_msm_hevc_profile_menu },
 		{ .id = VIDC_MSM_CID_HEVC_TIER_LEVEL, .name = "HEVC Tier and Level",
 		  .type = V4L2_CTRL_TYPE_MENU, .max = VIDC_MSM_HEVC_LEVEL_UNKNOWN,
-		  .def = VIDC_MSM_HEVC_LEVEL_UNKNOWN, .qmenu = msm_hevc_level_menu },
+		  .def = VIDC_MSM_HEVC_LEVEL_UNKNOWN, .qmenu = venus_msm_hevc_level_menu },
 		VIDC_MSM_CTRL(VIDC_MSM_CID_PRIORITY, "Session Priority",
 			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 0),
 		VIDC_MSM_CTRL(VIDC_MSM_CID_OPERATING_RATE, "Set Encoder Operating rate",

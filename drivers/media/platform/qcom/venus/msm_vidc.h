@@ -94,6 +94,9 @@ void venus_msm_raw_layout(struct v4l2_pix_format_mplane *pixmp);
 u32 venus_msm_buffer_flags(u32 flags, u32 hfi_flags);
 int venus_msm_session_properties(struct venus_inst *inst);
 int venus_msm_session_control(struct venus_inst *inst, u32 id, u32 value);
+extern const char * const venus_msm_hevc_profile_menu[];
+extern const char * const venus_msm_hevc_level_menu[];
+
 long venus_msm_queryctrl(struct venus_inst *inst, void __user *arg);
 
 #endif
