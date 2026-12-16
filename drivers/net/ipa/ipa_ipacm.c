@@ -98,6 +98,7 @@ struct ipa_ipacm_interface {
 
 struct ipa_ipacm {
 	struct miscdevice misc;
+	struct miscdevice teth_misc;
 	struct kref ref;
 	struct mutex lock;
 	struct ipa *ipa;
@@ -110,6 +111,7 @@ struct ipa_ipacm {
 	int setup_result;
 	bool fw_requested;
 	bool closed;
+	bool teth_registered;
 };
 
 static struct ipa_ipacm __rcu *ipa_ipacm_device;
@@ -860,6 +862,26 @@ static const struct file_operations ipa_ipacm_fops = {
 #endif
 };
 
+static int ipa_teth_bridge_open(struct inode *inode, struct file *file)
+{
+	return nonseekable_open(inode, file);
+}
+
+static long ipa_teth_bridge_ioctl(struct file *file, unsigned int cmd,
+				  unsigned long arg)
+{
+	return -ENOIOCTLCMD;
+}
+
+static const struct file_operations ipa_teth_bridge_fops = {
+	.owner = THIS_MODULE,
+	.open = ipa_teth_bridge_open,
+	.unlocked_ioctl = ipa_teth_bridge_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = ipa_teth_bridge_ioctl,
+#endif
+};
+
 int ipa_ipacm_start(struct ipa *ipa)
 {
 	struct ipa_ipacm *ctx __free(ipa_ipacm_put) = NULL;
@@ -901,11 +923,22 @@ int ipa_ipacm_start(struct ipa *ipa)
 	ctx->misc.fops = &ipa_ipacm_fops;
 	ctx->misc.parent = get_device(ipa->dev);
 	ctx->misc.mode = 0660;
+	ctx->teth_misc.minor = MISC_DYNAMIC_MINOR;
+	ctx->teth_misc.name = "ipa_tethering_bridge";
+	ctx->teth_misc.fops = &ipa_teth_bridge_fops;
+	ctx->teth_misc.parent = ctx->misc.parent;
+	ctx->teth_misc.mode = 0600;
 	/* Publish the context before the first write can start its worker. */
 	guard(mutex)(&ctx->lock);
 	ret = misc_register(&ctx->misc);
 	if (ret)
 		return ret;
+	ret = misc_register(&ctx->teth_misc);
+	if (ret) {
+		misc_deregister(&ctx->misc);
+		return ret;
+	}
+	ctx->teth_registered = true;
 	WRITE_ONCE(ipa->ipacm_misc_registered, true);
 	if (READ_ONCE(ipa->setup_complete)) {
 		ret = ipa_ipacm_nat_start(ipa);
@@ -950,6 +983,10 @@ void ipa_ipacm_stop(struct ipa *ipa)
 				WRITE_ONCE(ctx->closed, true);
 			}
 			wake_up_interruptible(&ctx->wait);
+			if (ctx->teth_registered) {
+				misc_deregister(&ctx->teth_misc);
+				ctx->teth_registered = false;
+			}
 			misc_deregister(&ctx->misc);
 			WRITE_ONCE(ipa->ipacm_misc_registered, false);
 			synchronize_rcu();
