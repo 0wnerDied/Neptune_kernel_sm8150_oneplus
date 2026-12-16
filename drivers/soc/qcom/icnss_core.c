@@ -2030,6 +2030,19 @@ err_clear_drvdata:
 	return ret;
 }
 
+static void icnss_shutdown(struct platform_device *pdev)
+{
+	struct icnss_priv *priv = platform_get_drvdata(pdev);
+
+	if (!priv || !priv->event_wq)
+		return;
+
+	dev_info(&pdev->dev, "shutting down WLAN client: state 0x%lx\n",
+		 priv->state);
+	icnss_driver_event_post(priv, ICNSS_DRIVER_EVENT_UNREGISTER_DRIVER,
+				ICNSS_EVENT_SYNC_UNINTERRUPTIBLE, NULL);
+}
+
 static void icnss_remove(struct platform_device *pdev)
 {
 	struct icnss_priv *priv = platform_get_drvdata(pdev);
@@ -2038,6 +2051,10 @@ static void icnss_remove(struct platform_device *pdev)
 		return;
 
 	dev_info(&pdev->dev, "removing driver: state 0x%lx\n", priv->state);
+
+	if (priv->event_wq)
+		icnss_driver_event_post(priv, ICNSS_DRIVER_EVENT_UNREGISTER_DRIVER,
+					ICNSS_EVENT_SYNC_UNINTERRUPTIBLE, NULL);
 
 	WRITE_ONCE(penv, NULL);
 	icnss_sysfs_destroy(priv);
@@ -2160,6 +2177,7 @@ MODULE_DEVICE_TABLE(of, icnss_dt_match);
 static struct platform_driver icnss_driver = {
 	.probe = icnss_probe,
 	.remove = icnss_remove,
+	.shutdown = icnss_shutdown,
 	.driver = {
 		.name = "icnss",
 		.pm = pm_sleep_ptr(&icnss_pm_ops),
