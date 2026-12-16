@@ -990,9 +990,15 @@ static void qcom_sm8150_tbu_release(void *data)
 	struct sm8150_tbu *tbu = dev_get_drvdata(dev);
 
 	if (!pm_runtime_status_suspended(dev)) {
+		icc_set_bw(tbu->path, 0, 0);
 		clk_disable_unprepare(tbu->clk);
 		pm_runtime_set_suspended(dev);
 	}
+}
+
+static void qcom_sm8150_tbu_put(void *data)
+{
+	pm_runtime_put_noidle(data);
 }
 
 static int qcom_sm8150_tbu_probe(struct device *dev)
@@ -1030,12 +1036,25 @@ static int qcom_sm8150_tbu_probe(struct device *dev)
 	if (ret)
 		return ret;
 
-	pm_runtime_set_autosuspend_delay(dev, MSEC_PER_SEC);
-	pm_runtime_use_autosuspend(dev);
+	if (dev->pm_domain) {
+		pm_runtime_set_autosuspend_delay(dev, MSEC_PER_SEC);
+		pm_runtime_use_autosuspend(dev);
+	}
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "cannot power TBU\n");
-	pm_runtime_put_autosuspend(dev);
+	if (dev->pm_domain) {
+		pm_runtime_put_autosuspend(dev);
+	} else {
+		/*
+		 * Always-powered TBUs without a GDSC still answer TCU
+		 * broadcast TLB_SYNC requests. Keep their active-only
+		 * interconnect path voted while the AP is awake.
+		 */
+		ret = devm_add_action_or_reset(dev, qcom_sm8150_tbu_put, dev);
+		if (ret)
+			return ret;
+	}
 	dev_info(dev, "TBU SID %#x active\n", sid);
 	return 0;
 }
