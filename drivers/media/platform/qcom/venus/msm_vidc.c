@@ -145,6 +145,26 @@ static int venus_msm_capture_ref(struct venus_inst *inst, unsigned int index,
 	return ret;
 }
 
+static void venus_msm_log_qbuf_err(struct venus_inst *inst,
+				   const struct v4l2_buffer *buf,
+				   const struct v4l2_plane *plane, int ret)
+{
+	struct vb2_queue *q = v4l2_m2m_get_vq(inst->m2m_ctx, buf->type);
+	struct vb2_buffer *vb = q ? vb2_get_buffer(q, buf->index) : NULL;
+	u32 pixfmt = inst->fmt_out ? inst->fmt_out->pixfmt : 0;
+
+	dev_warn_ratelimited(inst->core->dev,
+			     "msm_vidc qbuf failed: ret=%d sess=%u type=%u idx=%u len=%u flags=0x%x fd=%d used=%u plen=%u off=%u nbufs=%u min=%u in=%u fmt=%p4cc %ux%u\n",
+			     ret, inst->session_type, buf->type, buf->index,
+			     buf->length, buf->flags, plane ? plane->m.fd : -1,
+			     plane ? plane->bytesused : 0, plane ? plane->length : 0,
+			     plane ? plane->data_offset : 0,
+			     q ? vb2_get_num_buffers(q) : 0,
+			     vb ? vb->planes[0].min_length : 0,
+			     inst->input_buf_size, &pixfmt,
+			     inst->out_width, inst->out_height);
+}
+
 int venus_msm_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 {
 	struct venus_inst *inst = to_inst(file);
@@ -157,8 +177,10 @@ int venus_msm_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 		return v4l2_m2m_ioctl_qbuf(file, fh, buf);
 
 	if (!V4L2_TYPE_IS_MULTIPLANAR(buf->type) || !user_planes ||
-	    !buf->length || buf->length > ARRAY_SIZE(planes))
+	    !buf->length || buf->length > ARRAY_SIZE(planes)) {
+		venus_msm_log_qbuf_err(inst, buf, NULL, -EINVAL);
 		return -EINVAL;
+	}
 
 	memcpy(planes, user_planes, buf->length * sizeof(*planes));
 	for (i = 0; i < buf->length; i++) {
@@ -166,17 +188,23 @@ int venus_msm_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 
 		plane->m.fd = plane->reserved[0];
 		plane->data_offset = plane->reserved[1];
-		if (!V4L2_TYPE_IS_OUTPUT(buf->type) && plane->data_offset)
+		if (!V4L2_TYPE_IS_OUTPUT(buf->type) && plane->data_offset) {
+			venus_msm_log_qbuf_err(inst, buf, &planes[0], -EINVAL);
 			return -EINVAL;
+		}
 		if (check_add_overflow(plane->bytesused, plane->data_offset,
-				       &plane->bytesused) || plane->bytesused > plane->length)
+				       &plane->bytesused) || plane->bytesused > plane->length) {
+			venus_msm_log_qbuf_err(inst, buf, &planes[0], -EINVAL);
 			return -EINVAL;
+		}
 	}
 
 	if (inst->session_type == VIDC_SESSION_TYPE_DEC && V4L2_TYPE_IS_CAPTURE(buf->type)) {
 		ret = venus_msm_capture_ref(inst, buf->index, planes);
-		if (ret)
+		if (ret) {
+			venus_msm_log_qbuf_err(inst, buf, &planes[0], ret);
 			return ret;
+		}
 	}
 
 	buf->memory = V4L2_MEMORY_DMABUF;
@@ -184,6 +212,8 @@ int venus_msm_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 	ret = v4l2_m2m_ioctl_qbuf(file, fh, buf);
 	buf->m.planes = user_planes;
 	buf->memory = V4L2_MEMORY_USERPTR;
+	if (ret)
+		venus_msm_log_qbuf_err(inst, buf, &planes[0], ret);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(venus_msm_qbuf);

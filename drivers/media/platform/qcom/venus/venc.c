@@ -1280,6 +1280,11 @@ static int venc_queue_setup(struct vb2_queue *q,
 		sizes[0] = venus_helper_get_framesz(inst, inst->fmt_out->pixfmt,
 						    inst->out_width,
 						    inst->out_height);
+		if (core->msm_vidc && inst->fmt_out->pixfmt == V4L2_PIX_FMT_QC08C)
+			sizes[0] = min(sizes[0],
+				       venus_helper_get_framesz(inst, V4L2_PIX_FMT_NV12,
+								inst->out_width,
+								inst->out_height));
 		inst->input_buf_size = sizes[0];
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
