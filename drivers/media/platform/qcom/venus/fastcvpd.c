@@ -5,8 +5,10 @@
  */
 
 #include <linux/completion.h>
+#include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/rpmsg.h>
@@ -37,6 +39,8 @@ static_assert(sizeof(struct fastcvpd_msg) == 24);
 struct fastcvpd {
 	struct fastcvpd_queue queue;
 	struct device *dev;
+	struct device *pool_dev;
+	dma_addr_t pool_dma;
 	phys_addr_t phys;
 	u64 owners;
 	struct rpmsg_driver driver;
@@ -230,6 +234,11 @@ static void fastcvpd_remove(struct rpmsg_device *rpdev)
 		fastcvpd_assign(dsp, false);
 }
 
+static void fastcvpd_pool_dev_release(struct device *dev)
+{
+	kfree(dev);
+}
+
 static void fastcvpd_release(void *data)
 {
 	struct fastcvpd *dsp = data;
@@ -237,11 +246,17 @@ static void fastcvpd_release(void *data)
 
 	fastcvpd_set_state(q, FASTCVPD_OFF);
 	unregister_rpmsg_driver(&dsp->driver);
-	if (dsp->uncertain || fastcvpd_assign(dsp, false))
+	if (dsp->uncertain || fastcvpd_assign(dsp, false)) {
 		dev_err(dsp->dev, "retaining unconfirmed FastCVPD queue\n");
-	else
-		dma_free_attrs(dsp->dev, q->size, q->kva, q->iova, FASTCVPD_DMA_ATTRS);
-	of_reserved_mem_device_release(dsp->dev);
+	} else {
+		dma_unmap_page_attrs(dsp->dev, q->iova, q->size,
+				     DMA_BIDIRECTIONAL,
+				     DMA_ATTR_SKIP_CPU_SYNC);
+		dma_free_attrs(dsp->pool_dev, q->size, q->kva, dsp->pool_dma,
+			       FASTCVPD_DMA_ATTRS);
+	}
+	of_reserved_mem_device_release(dsp->pool_dev);
+	put_device(dsp->pool_dev);
 }
 
 struct fastcvpd_queue *fastcvpd_create(struct device *dev, u32 size)
@@ -249,8 +264,8 @@ struct fastcvpd_queue *fastcvpd_create(struct device *dev, u32 size)
 	struct device_node *np __free(device_node) =
 		of_get_available_child_by_name(dev->of_node, "cdsp-queue");
 	struct fastcvpd_queue *q;
+	struct device *pool_dev;
 	struct fastcvpd *dsp;
-	struct sg_table sgt;
 	struct resource res;
 	int ret;
 
@@ -264,33 +279,58 @@ struct fastcvpd_queue *fastcvpd_create(struct device *dev, u32 size)
 	ret = of_reserved_mem_region_to_resource(np, 0, &res);
 	if (ret)
 		return ERR_PTR(ret);
-	ret = of_reserved_mem_device_init_by_idx(dev, np, 0);
+
+	pool_dev = kzalloc_obj(*pool_dev);
+	if (!pool_dev)
+		return ERR_PTR(-ENOMEM);
+
+	device_initialize(pool_dev);
+	pool_dev->parent = dev;
+	pool_dev->release = fastcvpd_pool_dev_release;
+	ret = dev_set_name(pool_dev, "venus-fastcvpd");
 	if (ret)
-		return ERR_PTR(ret);
+		goto put_pool;
+
+	ret = dma_coerce_mask_and_coherent(pool_dev, DMA_BIT_MASK(32));
+	if (ret)
+		goto put_pool;
+
+	ret = of_reserved_mem_device_init_by_idx(pool_dev, np, 0);
+	if (ret)
+		goto put_pool;
 
 	q = &dsp->queue;
 	q->size = size;
-	q->kva = dma_alloc_attrs(dev, size, &q->iova, GFP_KERNEL, FASTCVPD_DMA_ATTRS);
+	q->kva = dma_alloc_attrs(pool_dev, size, &dsp->pool_dma, GFP_KERNEL,
+				 FASTCVPD_DMA_ATTRS);
 	if (!q->kva) {
 		ret = -ENOMEM;
 		goto release;
 	}
 
-	ret = dma_get_sgtable_attrs(dev, &sgt, q->kva, q->iova, size, FASTCVPD_DMA_ATTRS);
-	if (ret)
-		goto free_queue;
-
-	dsp->phys = sg_phys(sgt.sgl);
-	if (sgt.orig_nents != 1 || sgt.sgl->length != size ||
+	dsp->phys = dsp->pool_dma;
+	if (!IS_ALIGNED(dsp->phys, PAGE_SIZE) ||
 	    dsp->phys < res.start || dsp->phys > U32_MAX - (size - 1) ||
-	    dsp->phys + size - 1 > res.end || !IS_ALIGNED(q->iova, SZ_1M) ||
-	    q->iova > U32_MAX - (size - 1))
+	    dsp->phys + size - 1 > res.end) {
 		ret = -ERANGE;
-	sg_free_table(&sgt);
-	if (ret)
 		goto free_queue;
+	}
+
+	q->iova = dma_map_page_attrs(dev, phys_to_page(dsp->phys), 0, size,
+				     DMA_BIDIRECTIONAL,
+				     DMA_ATTR_SKIP_CPU_SYNC);
+	if (dma_mapping_error(dev, q->iova)) {
+		ret = -ENOMEM;
+		goto free_queue;
+	}
+
+	if (!IS_ALIGNED(q->iova, SZ_1M) || q->iova > U32_MAX - (size - 1)) {
+		ret = -ERANGE;
+		goto unmap_queue;
+	}
 
 	dsp->dev = dev;
+	dsp->pool_dev = pool_dev;
 	dsp->owners = BIT_ULL(QCOM_SCM_VMID_HLOS);
 	mutex_init(&dsp->lock);
 	init_completion(&dsp->done);
@@ -301,14 +341,20 @@ struct fastcvpd_queue *fastcvpd_create(struct device *dev, u32 size)
 	dsp->driver.callback = fastcvpd_receive;
 	ret = register_rpmsg_driver(&dsp->driver);
 	if (ret)
-		goto free_queue;
+		goto unmap_queue;
 
 	ret = devm_add_action_or_reset(dev, fastcvpd_release, dsp);
 	return ret ? ERR_PTR(ret) : q;
 
+unmap_queue:
+	dma_unmap_page_attrs(dev, q->iova, size, DMA_BIDIRECTIONAL,
+			     DMA_ATTR_SKIP_CPU_SYNC);
 free_queue:
-	dma_free_attrs(dev, size, q->kva, q->iova, FASTCVPD_DMA_ATTRS);
+	dma_free_attrs(pool_dev, size, q->kva, dsp->pool_dma,
+		       FASTCVPD_DMA_ATTRS);
 release:
-	of_reserved_mem_device_release(dev);
+	of_reserved_mem_device_release(pool_dev);
+put_pool:
+	put_device(pool_dev);
 	return ERR_PTR(ret);
 }

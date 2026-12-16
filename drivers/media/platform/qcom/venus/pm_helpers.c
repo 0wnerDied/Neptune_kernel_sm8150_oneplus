@@ -1060,6 +1060,27 @@ static int core_resets_reset(struct venus_core *core)
 	if (!res->resets_num)
 		return 0;
 
+	if (IS_IRIS1(core)) {
+		for (i = 0; i < res->resets_num; i++) {
+			ret = reset_control_assert(core->resets[i]);
+			if (ret) {
+				while (i--)
+					reset_control_deassert(core->resets[i]);
+				return ret;
+			}
+		}
+
+		usleep_range(150, 250);
+
+		for (i = 0; i < res->resets_num; i++) {
+			ret = reset_control_deassert(core->resets[i]);
+			if (ret)
+				return ret;
+		}
+
+		return 0;
+	}
+
 	for (i = 0; i < res->resets_num; i++) {
 		ret = reset_control_assert(core->resets[i]);
 		if (ret)

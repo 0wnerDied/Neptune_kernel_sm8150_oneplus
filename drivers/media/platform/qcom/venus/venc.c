@@ -968,7 +968,7 @@ static int venc_set_properties(struct venus_inst *inst)
 
 		ptype = HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE;
 		brate.bitrate = bitrate;
-		brate.layer_id = 0;
+		brate.layer_id = IS_IRIS1(inst->core) ? 0xff : 0;
 
 		ret = hfi_session_set_property(inst, ptype, &brate);
 		if (ret)
@@ -981,7 +981,7 @@ static int venc_set_properties(struct venus_inst *inst)
 
 		ptype = HFI_PROPERTY_CONFIG_VENC_MAX_BITRATE;
 		brate.bitrate = bitrate;
-		brate.layer_id = 0;
+		brate.layer_id = IS_IRIS1(inst->core) ? 0xff : 0;
 
 		ret = hfi_session_set_property(inst, ptype, &brate);
 		if (ret)
@@ -1062,13 +1062,15 @@ static int venc_set_properties(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
-	ptype = HFI_PROPERTY_PARAM_VENC_LTRMODE;
-	ltr_mode.ltr_count = ctr->ltr_count;
-	ltr_mode.ltr_mode = HFI_LTR_MODE_MANUAL;
-	ltr_mode.trust_mode = 1;
-	ret = hfi_session_set_property(inst, ptype, &ltr_mode);
-	if (ret)
-		return ret;
+	if (!IS_IRIS1(inst->core) || ctr->ltr_count) {
+		ptype = HFI_PROPERTY_PARAM_VENC_LTRMODE;
+		ltr_mode.ltr_count = ctr->ltr_count;
+		ltr_mode.ltr_mode = HFI_LTR_MODE_MANUAL;
+		ltr_mode.trust_mode = 1;
+		ret = hfi_session_set_property(inst, ptype, &ltr_mode);
+		if (ret)
+			return ret;
+	}
 
 	switch (inst->hfi_codec) {
 	case HFI_VIDEO_CODEC_H264:
@@ -1158,10 +1160,12 @@ static int venc_init_session(struct venus_inst *inst)
 	else if (ret)
 		return ret;
 
-	ret = venus_helper_set_stride(inst, inst->out_width,
-				      inst->out_height);
-	if (ret)
-		goto deinit;
+	if (!IS_IRIS1(inst->core)) {
+		ret = venus_helper_set_stride(inst, inst->out_width,
+					      inst->out_height);
+		if (ret)
+			goto deinit;
+	}
 
 	if (inst->core->msm_vidc)
 		ret = venus_helper_set_input_resolution(inst, inst->out_width, inst->out_height);
@@ -1431,15 +1435,15 @@ static int venc_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret)
 		goto error;
 
+	ret = venc_set_properties(inst);
+	if (ret)
+		goto put_power;
+
 	ret = venus_pm_acquire_core(inst);
 	if (ret)
 		goto put_power;
 
 	ret = venc_pm_put(inst, true);
-	if (ret)
-		goto error;
-
-	ret = venc_set_properties(inst);
 	if (ret)
 		goto error;
 
@@ -1451,6 +1455,13 @@ static int venc_start_streaming(struct vb2_queue *q, unsigned int count)
 					inst->num_output_bufs, 0);
 	if (ret)
 		goto error;
+
+	if (IS_IRIS1(inst->core) && inst->output_buf_size) {
+		ret = venus_helper_set_bufsize(inst, inst->output_buf_size,
+					       HFI_BUFFER_OUTPUT);
+		if (ret)
+			goto error;
+	}
 
 	ret = venus_helper_vb2_start_streaming(inst);
 	if (ret)

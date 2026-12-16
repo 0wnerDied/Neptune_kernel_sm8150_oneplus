@@ -1236,7 +1236,7 @@ static irqreturn_t venus_isr(struct venus_core *core)
 	return IRQ_WAKE_THREAD;
 }
 
-static int venus_set_cache(struct venus_hfi_device *hdev)
+static int venus_set_cache_nolock(struct venus_hfi_device *hdev)
 {
 	struct venus_core *core = hdev->core;
 	struct hfi_resource_subcache slices[VIDC_IRIS1_LLCC_SLICES];
@@ -1253,7 +1253,18 @@ static int venus_set_cache(struct venus_hfi_device *hdev)
 
 	pkt_sys_set_cache((struct hfi_sys_set_resource_pkt *)packet,
 			  slices, ARRAY_SIZE(slices), hdev);
-	return venus_iface_cmdq_write(hdev, packet, false);
+	return venus_iface_cmdq_write_nolock(hdev, packet, false);
+}
+
+static int venus_set_cache(struct venus_hfi_device *hdev)
+{
+	int ret;
+
+	mutex_lock(&hdev->lock);
+	ret = venus_set_cache_nolock(hdev);
+	mutex_unlock(&hdev->lock);
+
+	return ret;
 }
 
 static int venus_core_init(struct venus_core *core)
@@ -1580,9 +1591,13 @@ static int venus_resume(struct venus_core *core)
 		goto unlock;
 
 	ret = venus_power_on(hdev);
-	if (!ret && hdev->state == VENUS_STATE_INIT &&
-	    fastcvpd_set_state(hdev->dsp_queue, FASTCVPD_RUNNING))
-		dev_warn(core->dev, "failed to resume FastCVPD\n");
+	if (!ret && hdev->state == VENUS_STATE_INIT) {
+		if (venus_set_cache_nolock(hdev))
+			dev_warn(core->dev,
+				 "failed to restore video cache slices\n");
+		if (fastcvpd_set_state(hdev->dsp_queue, FASTCVPD_RUNNING))
+			dev_warn(core->dev, "failed to resume FastCVPD\n");
+	}
 
 unlock:
 	if (!ret)
