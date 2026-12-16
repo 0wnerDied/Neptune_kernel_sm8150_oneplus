@@ -90,6 +90,8 @@ struct guacamole_receiver_power {
 
 struct sdm845_snd_data {
 	struct snd_soc_jack jack;
+	struct snd_soc_jack buttons;
+	struct notifier_block button_nb;
 	struct guacamole_dp_audio dp;
 	bool jack_setup;
 	bool slim_port_setup;
@@ -888,6 +890,50 @@ static int sdm845_snd_hw_params(struct snd_pcm_substream *substream,
 	return ret;
 }
 
+#define GUACAMOLE_JACK_BUTTONS (SND_JACK_BTN_0 | SND_JACK_BTN_1 | SND_JACK_BTN_2 | \
+				SND_JACK_BTN_3 | SND_JACK_BTN_4 | SND_JACK_BTN_5)
+
+static int guacamole_report_buttons(struct notifier_block *nb, unsigned long status, void *data)
+{
+	struct sdm845_snd_data *pdata = container_of(nb, struct sdm845_snd_data, button_nb);
+
+	snd_jack_report(pdata->buttons.jack, status & GUACAMOLE_JACK_BUTTONS);
+	return NOTIFY_OK;
+}
+
+static int guacamole_setup_jacks(struct snd_soc_card *card, struct sdm845_snd_data *pdata)
+{
+	struct snd_jack *buttons;
+	int ret;
+
+	ret = snd_soc_card_jack_new_pins(card, "Headset Jack",
+					 SND_JACK_HEADSET | SND_JACK_LINEOUT | SND_JACK_MECHANICAL,
+					 &pdata->jack, sdm845_jack_pins,
+					 ARRAY_SIZE(sdm845_jack_pins));
+	if (ret)
+		return ret;
+
+	ret = snd_soc_card_jack_new(card, "Button Jack", GUACAMOLE_JACK_BUTTONS, &pdata->buttons);
+	if (ret)
+		return ret;
+
+	buttons = pdata->buttons.jack;
+	ret = snd_jack_set_key(buttons, SND_JACK_BTN_0, KEY_MEDIA);
+	if (ret)
+		return ret;
+	ret = snd_jack_set_key(buttons, SND_JACK_BTN_1, KEY_VOLUMEUP);
+	if (ret)
+		return ret;
+	ret = snd_jack_set_key(buttons, SND_JACK_BTN_2, KEY_VOLUMEDOWN);
+	if (ret)
+		return ret;
+
+	/* The codec delivers both insertion state and buttons on one jack. */
+	pdata->button_nb.notifier_call = guacamole_report_buttons;
+	snd_soc_jack_notifier_register(&pdata->jack, &pdata->button_nb);
+	return 0;
+}
+
 static void sdm845_jack_free(struct snd_jack *jack)
 {
 	struct snd_soc_component *component = jack->private_data;
@@ -995,7 +1041,12 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 		}
 	}
 
-	if (!pdata->jack_setup) {
+	if (!pdata->jack_setup && of_machine_is_compatible("oneplus,guacamole")) {
+		rval = guacamole_setup_jacks(card, pdata);
+		if (rval)
+			return rval;
+		pdata->jack_setup = true;
+	} else if (!pdata->jack_setup) {
 		rval = snd_soc_card_jack_new_pins(card, "Headset Jack",
 						  SND_JACK_HEADSET |
 						  SND_JACK_HEADPHONE |
