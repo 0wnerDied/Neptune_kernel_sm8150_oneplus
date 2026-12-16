@@ -11,6 +11,8 @@
 #include <linux/mfd/wcd934x/registers.h>
 #include <linux/mfd/wcd934x/wcd934x.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
@@ -161,7 +163,7 @@ static int wcd934x_bring_up(struct wcd934x_ddata *ddata)
 	return regmap_multi_reg_write(regmap, startup, ARRAY_SIZE(startup));
 }
 
-static void wcd934x_slim_status_down(struct slim_device *sdev)
+static void wcd934x_teardown_children(struct slim_device *sdev)
 {
 	struct device *dev = &sdev->dev;
 	struct wcd934x_ddata *ddata = dev_get_drvdata(dev);
@@ -169,18 +171,75 @@ static void wcd934x_slim_status_down(struct slim_device *sdev)
 	if (!ddata->regmap)
 		return;
 
+	if (ddata->initialized && !ddata->slim_up)
+		regcache_cache_only(ddata->regmap, true);
+
 	devres_release_group(dev, ddata);
+	ddata->initialized = false;
+	ddata->slim_up = false;
 	ddata->irq_data = NULL;
 	ddata->regmap = NULL;
+}
+
+static void wcd934x_slim_status_down(struct slim_device *sdev)
+{
+	struct wcd934x_ddata *ddata = dev_get_drvdata(&sdev->dev);
+
+	guard(mutex)(&ddata->ssr_lock);
+	if (!ddata->initialized || !ddata->slim_up)
+		return;
+
+	ddata->slim_up = false;
+	disable_irq(ddata->irq);
+	regcache_cache_only(ddata->regmap, true);
+	regcache_mark_dirty(ddata->regmap);
+	blocking_notifier_call_chain(&ddata->ssr_notifier, WCD934X_SSR_DOWN, ddata);
+
+	if (ddata->reset_gpio) {
+		gpiod_set_value_cansleep(ddata->reset_gpio, 0);
+		msleep(20);
+		gpiod_set_value_cansleep(ddata->reset_gpio, 1);
+		msleep(20);
+	}
 }
 
 static int wcd934x_slim_status_up(struct slim_device *sdev)
 {
 	struct device *dev = &sdev->dev;
-	struct wcd934x_ddata *ddata;
+	struct wcd934x_ddata *ddata = dev_get_drvdata(dev);
 	int ret;
 
-	ddata = dev_get_drvdata(dev);
+	guard(mutex)(&ddata->ssr_lock);
+	if (ddata->initialized) {
+		if (ddata->slim_up)
+			return 0;
+
+		regcache_cache_only(ddata->regmap, false);
+		ret = regmap_write(ddata->regmap, WCD934X_SEL_REGISTER, 0);
+		if (!ret) {
+			regcache_cache_bypass(ddata->regmap, true);
+			ret = wcd934x_bring_up(ddata);
+			regcache_cache_bypass(ddata->regmap, false);
+		}
+		if (ret) {
+			dev_err(dev, "Failed to bring up WCD934X after SSR: %d\n", ret);
+			regcache_cache_only(ddata->regmap, true);
+			return ret;
+		}
+
+		blocking_notifier_call_chain(&ddata->ssr_notifier,
+					     WCD934X_SSR_PRE_SYNC, ddata);
+		ret = regcache_sync(ddata->regmap);
+		if (ret)
+			dev_warn(dev, "Failed to sync WCD934X regcache: %d\n", ret);
+
+		enable_irq(ddata->irq);
+		ddata->slim_up = true;
+		blocking_notifier_call_chain(&ddata->ssr_notifier,
+					     WCD934X_SSR_UP, ddata);
+		return 0;
+	}
+
 	if (!devres_open_group(dev, ddata, GFP_KERNEL))
 		return -ENOMEM;
 
@@ -188,6 +247,7 @@ static int wcd934x_slim_status_up(struct slim_device *sdev)
 	if (IS_ERR(ddata->regmap)) {
 		dev_err(dev, "Error allocating slim regmap\n");
 		ret = PTR_ERR(ddata->regmap);
+		ddata->regmap = NULL;
 		goto err_release_group;
 	}
 
@@ -215,10 +275,12 @@ static int wcd934x_slim_status_up(struct slim_device *sdev)
 	}
 
 	devres_close_group(dev, ddata);
+	ddata->initialized = true;
+	ddata->slim_up = true;
 	return 0;
 
 err_release_group:
-	wcd934x_slim_status_down(sdev);
+	wcd934x_teardown_children(sdev);
 	return ret;
 }
 
@@ -335,6 +397,9 @@ static int wcd934x_slim_probe(struct slim_device *sdev)
 	gpiod_set_value(reset_gpio, 1);
 	msleep(20);
 
+	ddata->reset_gpio = reset_gpio;
+	mutex_init(&ddata->ssr_lock);
+	BLOCKING_INIT_NOTIFIER_HEAD(&ddata->ssr_notifier);
 	ddata->dev = dev;
 	dev_set_drvdata(dev, ddata);
 
@@ -343,7 +408,10 @@ static int wcd934x_slim_probe(struct slim_device *sdev)
 
 static void wcd934x_slim_remove(struct slim_device *sdev)
 {
-	wcd934x_slim_status_down(sdev);
+	struct wcd934x_ddata *ddata = dev_get_drvdata(&sdev->dev);
+
+	guard(mutex)(&ddata->ssr_lock);
+	wcd934x_teardown_children(sdev);
 }
 
 static const struct slim_device_id wcd934x_slim_id[] = {

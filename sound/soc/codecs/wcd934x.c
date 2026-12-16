@@ -621,6 +621,8 @@ struct wcd934x_codec {
 	struct mutex micb_lock;
 	u32 micb_ref[WCD934X_MAX_MICBIAS];
 	u32 pullup_ref[WCD934X_MAX_MICBIAS];
+	struct notifier_block ssr_nb;
+	bool ssr_mclk_held;
 };
 
 #define to_wcd934x_codec(_hw) container_of(_hw, struct wcd934x_codec, hw)
@@ -6951,6 +6953,66 @@ static inline int wcd934x_add_wdsp(struct device *dev)
 }
 #endif
 
+static void wcd934x_unregister_ssr(void *arg)
+{
+	struct wcd934x_codec *wcd = arg;
+	struct wcd934x_ddata *data = dev_get_drvdata(wcd->dev->parent);
+
+	blocking_notifier_chain_unregister(&data->ssr_notifier, &wcd->ssr_nb);
+	if (wcd->ssr_mclk_held) {
+		__wcd934x_cdc_mclk_enable(wcd, false);
+		wcd->ssr_mclk_held = false;
+	}
+}
+
+static int wcd934x_ssr_notify(struct notifier_block *nb, unsigned long action,
+			      void *arg)
+{
+	struct wcd934x_codec *wcd = container_of(nb, struct wcd934x_codec, ssr_nb);
+	int val = WCD934X_CODEC_RPM_CLK_MCLK_CFG_9P6MHZ;
+	int ret;
+
+	switch (action) {
+	case WCD934X_SSR_DOWN:
+		scoped_guard(mutex, &wcd->sysclk_mutex)
+			wcd->sido_input_src = SIDO_SOURCE_INTERNAL;
+		if (wcd->ssr_mclk_held) {
+			__wcd934x_cdc_mclk_enable(wcd, false);
+			wcd->ssr_mclk_held = false;
+		}
+		break;
+	case WCD934X_SSR_PRE_SYNC:
+		ret = slim_get_logical_addr(wcd->sidev);
+		if (ret)
+			dev_warn(wcd->dev, "Failed to re-acquire interface laddr: %d\n", ret);
+		if (wcd->rate == WCD934X_MCLK_CLK_12P288MHZ)
+			val = WCD934X_CODEC_RPM_CLK_MCLK_CFG_12P288MHZ;
+		regcache_cache_bypass(wcd->regmap, true);
+		regmap_update_bits(wcd->regmap, WCD934X_CODEC_RPM_CLK_MCLK_CFG,
+				   WCD934X_CODEC_RPM_CLK_MCLK_CFG_MCLK_MASK, val);
+		if (oneplus_sm8150_machine())
+			regmap_set_bits(wcd->regmap, WCD934X_CODEC_RPM_CLK_MCLK_CFG,
+					BIT(2));
+		regcache_cache_bypass(wcd->regmap, false);
+		ret = wcd934x_enable_efuse_sensing(wcd);
+		if (ret)
+			dev_warn(wcd->dev, "Failed to re-sense WCD934X trims: %d\n", ret);
+		if (!__wcd934x_cdc_mclk_enable(wcd, true))
+			wcd->ssr_mclk_held = true;
+		break;
+	case WCD934X_SSR_UP:
+		if (wcd->ssr_mclk_held) {
+			__wcd934x_cdc_mclk_enable(wcd, false);
+			wcd->ssr_mclk_held = false;
+		}
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_OK;
+}
+
 static int wcd934x_codec_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -7014,6 +7076,14 @@ static int wcd934x_codec_probe(struct platform_device *pdev)
 
 	wcd934x_register_mclk_output(wcd);
 	platform_set_drvdata(pdev, wcd);
+
+	wcd->ssr_nb.notifier_call = wcd934x_ssr_notify;
+	ret = blocking_notifier_chain_register(&data->ssr_notifier, &wcd->ssr_nb);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, wcd934x_unregister_ssr, wcd);
+	if (ret)
+		return ret;
 
 	ret = devm_snd_soc_register_component(dev, &wcd934x_component_drv,
 					      wcd934x_slim_dais,
