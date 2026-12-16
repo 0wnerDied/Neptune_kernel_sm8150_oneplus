@@ -1090,6 +1090,7 @@ static const struct snd_soc_dapm_route q6afe_dapm_routes[] = {
 	{"INCALL_RECORD_TX", NULL, "Voice Uplink Capture"},
 	{"Voice Playback", NULL, "VOICE_PLAYBACK_TX"},
 	{"Voice2 Playback", NULL, "VOICE2_PLAYBACK_TX"},
+	{"AFE_LOOPBACK_TX", NULL, "AFE Loopback Capture"},
 
 	{"LPI RX0 MI2S Playback", NULL, "LPI_MI2S_RX_0"},
 	{"LPI_MI2S_TX_0", NULL, "LPI TX0 MI2S Capture"},
@@ -1212,11 +1213,33 @@ static const struct snd_soc_dai_ops q6record_ops = {
 	.ops = &q6record_ops,						\
 }
 
+static const struct snd_soc_dai_ops q6afe_loopback_ops = {
+};
+
 static const struct snd_soc_dai_driver q6afe_record_dais[] = {
 	Q6AFE_RECORD_DAI(VOICE_RECORD_RX, "Voice Downlink Capture"),
 	Q6AFE_RECORD_DAI(VOICE_RECORD_TX, "Voice Uplink Capture"),
 	Q6AFE_VOICE_PLAYBACK_DAI(VOICE_PLAYBACK_TX, "Voice Playback"),
 	Q6AFE_VOICE_PLAYBACK_DAI(VOICE2_PLAYBACK_TX, "Voice2 Playback"),
+	{
+		.capture = {
+			.stream_name = "AFE Loopback Capture",
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_11025 |
+				 SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_22050 |
+				 SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 |
+				 SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_96000 |
+				 SNDRV_PCM_RATE_192000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
+				   SNDRV_PCM_FMTBIT_S24_3LE | SNDRV_PCM_FMTBIT_S32_LE,
+			.channels_min = 1,
+			.channels_max = 8,
+			.rate_min = 8000,
+			.rate_max = 192000,
+		},
+		.id = AFE_LOOPBACK_TX,
+		.name = "AFE_LOOPBACK_TX",
+		.ops = &q6afe_loopback_ops,
+	},
 };
 
 static const struct snd_soc_dai_ops q6hdmi_ops = {
@@ -1528,6 +1551,7 @@ static const struct snd_soc_dapm_widget q6afe_dai_widgets[] = {
 	SND_SOC_DAPM_AIF_OUT("INCALL_RECORD_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_IN("VOICE_PLAYBACK_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_IN("VOICE2_PLAYBACK_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_OUT("AFE_LOOPBACK_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
 
 	SND_SOC_DAPM_AIF_IN("LPI_MI2S_RX_0", NULL,
 		0, SND_SOC_NOPM, 0, 0),

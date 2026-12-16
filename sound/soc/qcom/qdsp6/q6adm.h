@@ -7,6 +7,8 @@
 #define MAX_COPPS_PER_PORT	8
 #define ADM_MAX_ROUTE_COPPS	5
 #define NULL_COPP_TOPOLOGY	0x00010312
+#define Q6ADM_CHMIXER_MAX_CHANNELS	8
+#define Q6ADM_CHMIXER_WEIGHT_0_DB	0x4000
 
 /* multiple copp per stream. */
 struct route_payload {
@@ -54,6 +56,19 @@ int q6adm_close(struct device *dev, struct q6copp *copp);
 int q6adm_get_copp_id(struct q6copp *copp);
 int q6adm_matrix_map(struct device *dev, int path,
 		     struct route_payload payload_map, bool listen);
+
+struct q6adm_channel_mixer {
+	bool enable;
+	u32 rule;
+	u16 output_channels;
+	u16 input_channels[Q6ADM_CHMIXER_MAX_CHANNELS];
+	u16 weights[Q6ADM_CHMIXER_MAX_CHANNELS][Q6ADM_CHMIXER_MAX_CHANNELS];
+};
+
+int q6adm_set_channel_mixer(struct device *dev, struct q6copp *copp,
+			    int session_id, int path,
+			    const struct q6adm_channel_mixer *mixer,
+			    unsigned int input_idx);
 int q6adm_map_custom_topology(struct device *dev, struct dma_buf *dmabuf);
 int q6adm_set_custom_topology(struct device *dev, u32 size);
 int q6adm_unmap_custom_topology(struct device *dev);

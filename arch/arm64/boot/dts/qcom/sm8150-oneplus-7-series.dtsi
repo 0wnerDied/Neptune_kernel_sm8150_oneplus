@@ -3555,6 +3555,18 @@
 			sound-dai = <&q6routing 0>;
 		};
 	};
+
+	afe-loopback-tx-dai-link {
+		link-name = "AFE_LOOPBACK_TX";
+
+		cpu {
+			sound-dai = <&q6afedai AFE_LOOPBACK_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing 0>;
+		};
+	};
 };
 
 &vreg_bob {

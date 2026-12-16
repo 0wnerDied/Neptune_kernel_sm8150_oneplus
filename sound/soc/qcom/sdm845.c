@@ -73,6 +73,7 @@ enum guacamole_be_id {
 	GUACAMOLE_BE_SLIM0_TX,
 	GUACAMOLE_BE_SLIM1_TX,
 	GUACAMOLE_BE_QUAT_MI2S_TX,
+	GUACAMOLE_BE_AFE_LOOPBACK_TX,
 	GUACAMOLE_BE_COUNT,
 };
 
@@ -286,6 +287,8 @@ static SOC_ENUM_SINGLE_DECL(guacamole_quat_tx_fmt, SND_SOC_NOPM,
 			    GUACAMOLE_BE_QUAT_MI2S_TX, guacamole_be_format_names);
 static SOC_ENUM_SINGLE_DECL(guacamole_quat_tx_rate, SND_SOC_NOPM,
 			    GUACAMOLE_BE_QUAT_MI2S_TX, guacamole_mi2s_rate_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_afe_lb_tx_chs, SND_SOC_NOPM,
+			    GUACAMOLE_BE_AFE_LOOPBACK_TX, guacamole_be_rx_ch_names);
 
 static snd_pcm_format_t guacamole_slim_format(snd_pcm_format_t format)
 {
@@ -427,6 +430,8 @@ static const struct snd_kcontrol_new guacamole_be_controls[] = {
 		     guacamole_be_fmt_get, guacamole_be_fmt_put),
 	SOC_ENUM_EXT("QUAT_MI2S_TX SampleRate", guacamole_quat_tx_rate,
 		     guacamole_be_rate_get, guacamole_be_rate_put),
+	SOC_ENUM_EXT("AFE_LOOPBACK_TX Channels", guacamole_afe_lb_tx_chs,
+		     guacamole_be_ch_get, guacamole_be_ch_put),
 };
 
 static int guacamole_receiver_power_off(struct guacamole_receiver_power *power)
@@ -1756,6 +1761,15 @@ static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 			channels->max = 1;
 			snd_mask_none(fmt);
 			break;
+		case AFE_LOOPBACK_TX: {
+			struct guacamole_be_cfg cfg;
+
+			scoped_guard(mutex, &data->be_cfg_lock)
+				cfg = data->be_cfg[GUACAMOLE_BE_AFE_LOOPBACK_TX];
+			channels->min = channels->max = cfg.channels;
+			snd_mask_none(fmt);
+			break;
+		}
 		case SLIMBUS_0_TX:
 		case SLIMBUS_1_TX: {
 			enum guacamole_be_id id = port_id == SLIMBUS_1_TX ?
@@ -1860,6 +1874,14 @@ static void sdm845_add_ops(struct snd_soc_card *card)
 				link->init = sdm845_dai_init;
 				link->playback_only = 1;
 				link->ignore_pmdown_time = 1;
+				continue;
+			case AFE_LOOPBACK_TX:
+				link->dynamic = 0;
+				link->no_pcm = 1;
+				link->init = sdm845_dai_init;
+				link->capture_only = 1;
+				link->ignore_pmdown_time = 1;
+				link->be_hw_params_fixup = sdm845_be_hw_params_fixup;
 				continue;
 			case AFE_PCM_RX:
 			case AFE_PCM_TX:
@@ -1994,6 +2016,11 @@ static int sdm845_snd_platform_probe(struct platform_device *pdev)
 		.channels = 2,
 		.format = GUACAMOLE_FMT_S24_LE,
 		.rate = GUACAMOLE_MI2S_RATE_48K,
+	};
+	data->be_cfg[GUACAMOLE_BE_AFE_LOOPBACK_TX] = (struct guacamole_be_cfg) {
+		.channels = 1,
+		.format = GUACAMOLE_FMT_S16_LE,
+		.rate = GUACAMOLE_SLIM_RATE_48K,
 	};
 
 	card->driver_name = of_device_get_match_data(dev) ?: DRIVER_NAME;

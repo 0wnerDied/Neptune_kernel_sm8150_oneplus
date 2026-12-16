@@ -121,6 +121,7 @@ static_assert(sizeof(struct q6routing_backend_name) == 28);
 	{ mix_name, "SLIM_7_TX", "SLIMBUS_7_TX" },		\
 	{ mix_name, "USB_AUDIO_TX", "USB_TX" },			\
 	{ mix_name, "AFE_PCM_TX", "AFE_PCM_TX" },		\
+	{ mix_name, "AFE_LOOPBACK_TX", "AFE_LOOPBACK_TX" },	\
 	{ mix_name, "PRIMARY_TDM_TX_0", "PRIMARY_TDM_TX_0"},	\
 	{ mix_name, "PRIMARY_TDM_TX_1", "PRIMARY_TDM_TX_1"},	\
 	{ mix_name, "PRIMARY_TDM_TX_2", "PRIMARY_TDM_TX_2"},	\
@@ -225,6 +226,9 @@ static_assert(sizeof(struct q6routing_backend_name) == 28);
 		id, 1, 0, msm_routing_get_audio_mixer,			\
 		msm_routing_put_audio_mixer),				\
 	SOC_SINGLE_EXT("AFE_PCM_TX", AFE_PCM_TX,				\
+		id, 1, 0, msm_routing_get_audio_mixer,			\
+		msm_routing_put_audio_mixer),				\
+	SOC_SINGLE_EXT("AFE_LOOPBACK_TX", AFE_LOOPBACK_TX,			\
 		id, 1, 0, msm_routing_get_audio_mixer,			\
 		msm_routing_put_audio_mixer),				\
 	SOC_SINGLE_EXT("PRIMARY_TDM_TX_0", PRIMARY_TDM_TX_0,		\
@@ -448,6 +452,8 @@ struct msm_routing_data {
 	struct device *vi_afe;
 	enum q6routing_vi_feedback vi_feedback;
 	u8 voice_playback_ref[Q6VOICE_MODES];
+	struct q6adm_channel_mixer ch_mixer;
+	u8 ch_mixer_input_be[Q6ADM_CHMIXER_MAX_CHANNELS];
 };
 
 static const struct {
@@ -544,10 +550,12 @@ EXPORT_SYMBOL_GPL(q6routing_legacy_port_index);
 
 static struct q6copp *q6routing_open_copp(struct msm_routing_data *data,
 					const struct session_data *session,
-					int fedai_id, int port_id, int path)
+					int fedai_id, int port_id, int path,
+					int *adm_port_out)
 {
 	const struct port_data *port = &data->port_data[port_id];
 	struct q6adm_audproc_key key = {};
+	int adm_port_id = port_id;
 	int rate = port->sample_rate;
 	int channels = port->channels;
 	int index = q6routing_legacy_port_index(port_id);
@@ -564,6 +572,13 @@ static struct q6copp *q6routing_open_copp(struct msm_routing_data *data,
 		if (ec_idx < ARRAY_SIZE(q6routing_ec_ref_ports))
 			ec_ref_port = q6routing_ec_ref_ports[ec_idx].port_id;
 	}
+	if (port_id == AFE_LOOPBACK_TX) {
+		if (ec_ref_port < 0)
+			return ERR_PTR(-EINVAL);
+		adm_port_id = ec_ref_port;
+		ec_ref_port = -1;
+		index = -1;
+	}
 	if (session->app_configs && index >= 0) {
 		const struct q6routing_app_config *config = &session->app_configs[index];
 
@@ -576,7 +591,10 @@ static struct q6copp *q6routing_open_copp(struct msm_routing_data *data,
 			rate = key.sample_rate;
 	}
 
-	return q6adm_open(data->dev, port_id, path, rate, channels,
+	if (adm_port_out)
+		*adm_port_out = adm_port_id;
+
+	return q6adm_open(data->dev, adm_port_id, path, rate, channels,
 			  NULL_COPP_TOPOLOGY, session->perf_mode, port->bits_per_sample,
 			  port->channel_map,
 			  key.app_type && key.acdb_id ? &key : NULL,
@@ -634,11 +652,73 @@ rollback:
 	return ret;
 }
 
+static const struct {
+	const char *name;
+	int port_id;
+} q6routing_chmixer_inputs[] = {
+	{ "ZERO", -1 },
+	{ "SLIM_0_TX", SLIMBUS_0_TX },
+	{ "SLIM_1_TX", SLIMBUS_1_TX },
+	{ "SLIM_2_TX", SLIMBUS_2_TX },
+	{ "SLIM_5_TX", SLIMBUS_5_TX },
+	{ "SLIM_7_TX", SLIMBUS_7_TX },
+	{ "QUAT_MI2S_TX", QUATERNARY_MI2S_TX },
+	{ "AFE_PCM_TX", AFE_PCM_TX },
+	{ "USB_AUDIO_TX", USB_TX },
+	{ "AFE_LOOPBACK_TX", AFE_LOOPBACK_TX },
+};
+
+static const char * const q6routing_chmixer_input_names[] = {
+	"ZERO", "SLIM_0_TX", "SLIM_1_TX", "SLIM_2_TX", "SLIM_5_TX",
+	"SLIM_7_TX", "QUAT_MI2S_TX", "AFE_PCM_TX", "USB_AUDIO_TX",
+	"AFE_LOOPBACK_TX",
+};
+
+static_assert(ARRAY_SIZE(q6routing_chmixer_inputs) ==
+	      ARRAY_SIZE(q6routing_chmixer_input_names));
+
+static int q6routing_apply_channel_mixer(struct msm_routing_data *data,
+					 const struct session_data *session,
+					 int path, struct q6copp * const *copps,
+					 const int *copp_be_ids, int num_copps)
+{
+	struct q6adm_channel_mixer mixer = data->ch_mixer;
+	unsigned int i;
+	int j, ret;
+
+	if (!mixer.enable)
+		return 0;
+
+	for (i = 0; i < Q6ADM_CHMIXER_MAX_CHANNELS; i++) {
+		u8 sel = data->ch_mixer_input_be[i];
+		int be_port;
+
+		if (!sel || sel >= ARRAY_SIZE(q6routing_chmixer_inputs))
+			break;
+		be_port = q6routing_chmixer_inputs[sel].port_id;
+		if (be_port < 0 || be_port >= AFE_MAX_PORTS)
+			continue;
+		mixer.input_channels[i] = data->port_data[be_port].channels;
+		for (j = 0; j < num_copps; j++) {
+			if (copp_be_ids[j] != be_port)
+				continue;
+			ret = q6adm_set_channel_mixer(data->dev, copps[j],
+						      session->map.session_id,
+						      path, &mixer, i);
+			if (ret)
+				return ret;
+			break;
+		}
+	}
+	return 0;
+}
+
 static int q6routing_apply(struct msm_routing_data *data, struct session_data *session,
 			   int stream_type, bool initial, int required_port)
 {
 	struct route_payload payload = { .session_id = session->map.session_id };
 	struct q6copp *copps[ADM_MAX_ROUTE_COPPS] = {};
+	int copp_be_ids[ADM_MAX_ROUTE_COPPS] = {};
 	DECLARE_BITMAP(ports, AFE_MAX_PORTS);
 	struct snd_soc_dpcm *dpcm;
 	unsigned int port_id;
@@ -671,16 +751,19 @@ static int q6routing_apply(struct msm_routing_data *data, struct session_data *s
 
 	for_each_set_bit(port_id, ports, AFE_MAX_PORTS) {
 		int index = payload.num_copps;
+		int adm_port_id = port_id;
 		struct q6copp *copp;
 
-		copp = q6routing_open_copp(data, session, fedai_id, port_id, path);
+		copp = q6routing_open_copp(data, session, fedai_id, port_id, path,
+					   &adm_port_id);
 		if (IS_ERR(copp)) {
 			ret = PTR_ERR(copp);
 			goto close_new;
 		}
 
 		copps[index] = copp;
-		payload.port_id[index] = port_id;
+		copp_be_ids[index] = port_id;
+		payload.port_id[index] = adm_port_id;
 		payload.copp_idx[index] = q6adm_get_copp_id(copp);
 		payload.num_copps++;
 	}
@@ -689,6 +772,13 @@ static int q6routing_apply(struct msm_routing_data *data, struct session_data *s
 		ret = q6adm_matrix_map(data->dev, path, payload, false);
 		if (ret < 0)
 			goto restore_map;
+		if (fedai_id == MSM_FRONTEND_DAI_MULTIMEDIA1) {
+			ret = q6routing_apply_channel_mixer(data, session, path,
+							    copps, copp_be_ids,
+							    payload.num_copps);
+			if (ret < 0)
+				goto restore_map;
+		}
 	}
 
 	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE) &&
@@ -2034,6 +2124,224 @@ Q6ROUTING_EC_REF_ENUM(17);
 	SOC_ENUM_EXT("AUDIO_REF_EC_UL" #num " MUX", q6routing_ec_ref_ul##num##_enum, \
 		     q6routing_ec_ref_get, q6routing_ec_ref_put)
 
+static const char * const q6routing_chmixer_enable_names[] = {
+	"Disable", "Enable",
+};
+
+static SOC_ENUM_SINGLE_EXT_DECL(q6routing_chmixer_enable_enum,
+				q6routing_chmixer_enable_names);
+
+static int q6routing_chmixer_enable_get(struct snd_kcontrol *control,
+					struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+
+	guard(mutex)(&data->lock);
+	value->value.enumerated.item[0] = data->ch_mixer.enable;
+	return 0;
+}
+
+static int q6routing_chmixer_enable_put(struct snd_kcontrol *control,
+					struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	unsigned int item = value->value.enumerated.item[0];
+	bool enable;
+
+	if (item > 1)
+		return -EINVAL;
+
+	enable = item != 0;
+	guard(mutex)(&data->lock);
+	if (data->ch_mixer.enable == enable)
+		return 0;
+	data->ch_mixer.enable = enable;
+	return 1;
+}
+
+static int q6routing_chmixer_rule_get(struct snd_kcontrol *control,
+				      struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+
+	guard(mutex)(&data->lock);
+	value->value.integer.value[0] = data->ch_mixer.rule;
+	return 0;
+}
+
+static int q6routing_chmixer_rule_put(struct snd_kcontrol *control,
+				      struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	long rule = value->value.integer.value[0];
+
+	if (rule < 0 || rule > Q6ADM_CHMIXER_MAX_CHANNELS)
+		return -EINVAL;
+
+	guard(mutex)(&data->lock);
+	if (data->ch_mixer.rule == rule)
+		return 0;
+	data->ch_mixer.rule = rule;
+	return 1;
+}
+
+static int q6routing_chmixer_channels_get(struct snd_kcontrol *control,
+					  struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+
+	guard(mutex)(&data->lock);
+	value->value.integer.value[0] = data->ch_mixer.output_channels;
+	return 0;
+}
+
+static int q6routing_chmixer_channels_put(struct snd_kcontrol *control,
+					  struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	long ch = value->value.integer.value[0];
+
+	if (ch < 0 || ch > Q6ADM_CHMIXER_MAX_CHANNELS)
+		return -EINVAL;
+
+	guard(mutex)(&data->lock);
+	if (data->ch_mixer.output_channels == ch)
+		return 0;
+	data->ch_mixer.output_channels = ch;
+	return 1;
+}
+
+static int q6routing_chmixer_input_get(struct snd_kcontrol *control,
+				       struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	unsigned int idx = e->shift_l;
+
+	if (idx >= Q6ADM_CHMIXER_MAX_CHANNELS)
+		return -EINVAL;
+
+	guard(mutex)(&data->lock);
+	value->value.enumerated.item[0] = data->ch_mixer_input_be[idx];
+	return 0;
+}
+
+static int q6routing_chmixer_input_put(struct snd_kcontrol *control,
+				       struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	const struct soc_enum *e = (const struct soc_enum *)control->private_value;
+	unsigned int idx = e->shift_l;
+	unsigned int item = value->value.enumerated.item[0];
+
+	if (idx >= Q6ADM_CHMIXER_MAX_CHANNELS || item >= e->items)
+		return -EINVAL;
+
+	guard(mutex)(&data->lock);
+	if (data->ch_mixer_input_be[idx] == item)
+		return 0;
+	data->ch_mixer_input_be[idx] = item;
+	return 1;
+}
+
+static int q6routing_chmixer_weight_info(struct snd_kcontrol *control,
+					 struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	info->count = Q6ADM_CHMIXER_MAX_CHANNELS;
+	info->value.integer.min = 0;
+	info->value.integer.max = Q6ADM_CHMIXER_WEIGHT_0_DB;
+	return 0;
+}
+
+static int q6routing_chmixer_weight_get(struct snd_kcontrol *control,
+					struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	unsigned int out_ch = control->private_value;
+	unsigned int i;
+
+	if (out_ch >= Q6ADM_CHMIXER_MAX_CHANNELS)
+		return -EINVAL;
+
+	guard(mutex)(&data->lock);
+	for (i = 0; i < Q6ADM_CHMIXER_MAX_CHANNELS; i++)
+		value->value.integer.value[i] = data->ch_mixer.weights[out_ch][i];
+	return 0;
+}
+
+static int q6routing_chmixer_weight_put(struct snd_kcontrol *control,
+					struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	unsigned int out_ch = control->private_value;
+	bool changed = false;
+	unsigned int i;
+
+	if (out_ch >= Q6ADM_CHMIXER_MAX_CHANNELS)
+		return -EINVAL;
+
+	for (i = 0; i < Q6ADM_CHMIXER_MAX_CHANNELS; i++) {
+		long w = value->value.integer.value[i];
+
+		if (w < 0 || w > Q6ADM_CHMIXER_WEIGHT_0_DB)
+			return -EINVAL;
+	}
+
+	guard(mutex)(&data->lock);
+	for (i = 0; i < Q6ADM_CHMIXER_MAX_CHANNELS; i++) {
+		u16 w = value->value.integer.value[i];
+
+		if (data->ch_mixer.weights[out_ch][i] != w) {
+			data->ch_mixer.weights[out_ch][i] = w;
+			changed = true;
+		}
+	}
+	return changed;
+}
+
+static const struct soc_enum q6routing_mm1_ch_enums[] = {
+	SOC_ENUM_SINGLE(SND_SOC_NOPM, 0, ARRAY_SIZE(q6routing_chmixer_input_names),
+			q6routing_chmixer_input_names),
+	SOC_ENUM_SINGLE(SND_SOC_NOPM, 1, ARRAY_SIZE(q6routing_chmixer_input_names),
+			q6routing_chmixer_input_names),
+	SOC_ENUM_SINGLE(SND_SOC_NOPM, 2, ARRAY_SIZE(q6routing_chmixer_input_names),
+			q6routing_chmixer_input_names),
+	SOC_ENUM_SINGLE(SND_SOC_NOPM, 3, ARRAY_SIZE(q6routing_chmixer_input_names),
+			q6routing_chmixer_input_names),
+	SOC_ENUM_SINGLE(SND_SOC_NOPM, 4, ARRAY_SIZE(q6routing_chmixer_input_names),
+			q6routing_chmixer_input_names),
+	SOC_ENUM_SINGLE(SND_SOC_NOPM, 5, ARRAY_SIZE(q6routing_chmixer_input_names),
+			q6routing_chmixer_input_names),
+	SOC_ENUM_SINGLE(SND_SOC_NOPM, 6, ARRAY_SIZE(q6routing_chmixer_input_names),
+			q6routing_chmixer_input_names),
+	SOC_ENUM_SINGLE(SND_SOC_NOPM, 7, ARRAY_SIZE(q6routing_chmixer_input_names),
+			q6routing_chmixer_input_names),
+};
+
+#define Q6ROUTING_MM1_CH_CTL(n) \
+	SOC_ENUM_EXT("MultiMedia1 Channel" #n, q6routing_mm1_ch_enums[(n) - 1], \
+		     q6routing_chmixer_input_get, q6routing_chmixer_input_put)
+
+#define Q6ROUTING_MM1_WEIGHT_CTL(n) { \
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER, \
+	.name = "MultiMedia1 Output Channel" #n, \
+	.info = q6routing_chmixer_weight_info, \
+	.get = q6routing_chmixer_weight_get, \
+	.put = q6routing_chmixer_weight_put, \
+	.private_value = (n) - 1, \
+}
+
 static const struct snd_kcontrol_new q6routing_guacamole_controls[] = {
 	SOC_ENUM_EXT("SLIM7_RX ADM Channels", q6routing_slim7_channels,
 		     q6routing_slim7_channels_get, q6routing_slim7_channels_put),
@@ -2054,6 +2362,30 @@ static const struct snd_kcontrol_new q6routing_guacamole_controls[] = {
 	Q6ROUTING_EC_REF_CTL(10),
 	Q6ROUTING_EC_REF_CTL(16),
 	Q6ROUTING_EC_REF_CTL(17),
+	SOC_ENUM_EXT("MultiMedia1 Channel Mixer", q6routing_chmixer_enable_enum,
+		     q6routing_chmixer_enable_get, q6routing_chmixer_enable_put),
+	SOC_SINGLE_EXT("MultiMedia1 Channel Rule", SND_SOC_NOPM, 0,
+		       Q6ADM_CHMIXER_MAX_CHANNELS, 0,
+		       q6routing_chmixer_rule_get, q6routing_chmixer_rule_put),
+	SOC_SINGLE_EXT("MultiMedia1 Channels", SND_SOC_NOPM, 0,
+		       Q6ADM_CHMIXER_MAX_CHANNELS, 0,
+		       q6routing_chmixer_channels_get, q6routing_chmixer_channels_put),
+	Q6ROUTING_MM1_CH_CTL(1),
+	Q6ROUTING_MM1_CH_CTL(2),
+	Q6ROUTING_MM1_CH_CTL(3),
+	Q6ROUTING_MM1_CH_CTL(4),
+	Q6ROUTING_MM1_CH_CTL(5),
+	Q6ROUTING_MM1_CH_CTL(6),
+	Q6ROUTING_MM1_CH_CTL(7),
+	Q6ROUTING_MM1_CH_CTL(8),
+	Q6ROUTING_MM1_WEIGHT_CTL(1),
+	Q6ROUTING_MM1_WEIGHT_CTL(2),
+	Q6ROUTING_MM1_WEIGHT_CTL(3),
+	Q6ROUTING_MM1_WEIGHT_CTL(4),
+	Q6ROUTING_MM1_WEIGHT_CTL(5),
+	Q6ROUTING_MM1_WEIGHT_CTL(6),
+	Q6ROUTING_MM1_WEIGHT_CTL(7),
+	Q6ROUTING_MM1_WEIGHT_CTL(8),
 	{
 		.name = "Backend DAI Name Table",
 		.iface = SNDRV_CTL_ELEM_IFACE_CARD,
@@ -2308,6 +2640,8 @@ static int q6pcm_routing_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	routing_data->dev = dev;
+	routing_data->ch_mixer.rule = 2;
+	routing_data->ch_mixer.output_channels = 1;
 
 	mutex_init(&routing_data->lock);
 	mutex_init(&routing_data->mixer_lock);

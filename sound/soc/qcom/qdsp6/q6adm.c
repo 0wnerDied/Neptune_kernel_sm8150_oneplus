@@ -39,6 +39,9 @@
 #define ADM_CMD_SET_PP_PARAMS_V5	0x00010328
 #define ADM_CMD_ADD_TOPOLOGIES		0x00010335
 #define ADM_CMD_SET_PP_PARAMS_V6	0x0001035d
+#define ADM_CMD_SET_PSPD_MTMX_STRTR_PARAMS_V5	0x00010344
+#define MTMX_MODULE_ID_DEFAULT_CHMIXER	0x00010341
+#define DEFAULT_CHMIXER_PARAM_ID_COEFF	0x00010342
 #define ADM_CAL_TOKEN			BIT(31)
 #define ADM_MEMORY_MAP_SHMEM8_4K_POOL	3
 
@@ -63,6 +66,7 @@ struct q6copp {
 	int afe_port;
 	int copp_idx;
 	int id;
+	int path;
 	int topology;
 	int mode;
 	int rate;
@@ -899,6 +903,7 @@ static int q6adm_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 		switch (result->opcode) {
 		case ADM_CMD_DEVICE_OPEN_V5:
 		case ADM_CMD_DEVICE_CLOSE_V5:
+		case ADM_CMD_SET_PSPD_MTMX_STRTR_PARAMS_V5:
 			list_for_each_entry(copp, &adm->copps_list, node) {
 				if ((port_idx == copp->afe_port) && (copp_idx == copp->copp_idx)) {
 					copp->result = *result;
@@ -980,8 +985,8 @@ static struct q6copp *q6adm_alloc_copp(struct q6adm *adm, int port_idx)
 }
 
 static struct q6copp *q6adm_find_matching_copp(struct q6adm *adm,
-					       int port_id, int topology,
-					       int mode, int rate,
+					       int port_id, int path,
+					       int topology, int mode, int rate,
 					       int channel_mode, int bit_width,
 					       const u8 *channel_map,
 					       const struct q6adm_audproc_key *key,
@@ -994,7 +999,8 @@ static struct q6copp *q6adm_find_matching_copp(struct q6adm *adm,
 	spin_lock_irqsave(&adm->copps_list_lock, flags);
 
 	list_for_each_entry(c, &adm->copps_list, node) {
-		if ((port_id == c->afe_port) && (topology == c->topology) &&
+		if ((port_id == c->afe_port) && (path == c->path) &&
+		    (topology == c->topology) &&
 		    (mode == c->mode) && (rate == c->rate) &&
 		    (bit_width == c->bit_width) && (channel_mode == c->channels) &&
 		    (ec_ref_port == c->ec_ref_port) &&
@@ -1155,7 +1161,7 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 			return ERR_PTR(ret);
 	}
 
-	copp = q6adm_find_matching_copp(adm, port_id, topology, perf_mode,
+	copp = q6adm_find_matching_copp(adm, port_id, path, topology, perf_mode,
 				      rate, channel_mode, bit_width, channel_map,
 				      key, ec_ref_port);
 	if (copp) {
@@ -1171,6 +1177,7 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	}
 
 	kref_init(&copp->refcount);
+	copp->path = path;
 	copp->topology = topology;
 	copp->mode = perf_mode;
 	copp->rate = rate;
@@ -1396,6 +1403,119 @@ put_copps:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(q6adm_matrix_map);
+
+struct q6adm_cmd_set_pspd_mtmx_v5 {
+	struct apr_hdr hdr;
+	u32 payload_addr_lsw;
+	u32 payload_addr_msw;
+	u32 mem_map_handle;
+	u32 payload_size;
+	u16 direction;
+	u16 session_id;
+	u16 device_id;
+	u16 reserved;
+} __packed;
+
+struct q6adm_param_hdr_v1 {
+	u32 module_id;
+	u32 param_id;
+	u16 param_size;
+	u16 reserved;
+} __packed;
+
+struct q6adm_chmixer_coeff_hdr {
+	u32 index;
+	u16 num_output_channels;
+	u16 num_input_channels;
+} __packed;
+
+static void q6adm_fill_chmixer_map(u16 *dst, unsigned int channels)
+{
+	u8 map[Q6ADM_CHMIXER_MAX_CHANNELS] = {};
+	unsigned int i;
+
+	if (q6dsp_map_channels(map, channels))
+		return;
+	for (i = 0; i < channels; i++)
+		dst[i] = map[i];
+}
+
+int q6adm_set_channel_mixer(struct device *dev, struct q6copp *copp,
+			    int session_id, int path,
+			    const struct q6adm_channel_mixer *mixer,
+			    unsigned int input_idx)
+{
+	struct q6adm *adm = dev_get_drvdata(dev->parent);
+	struct q6adm_cmd_set_pspd_mtmx_v5 *cmd;
+	struct q6adm_param_hdr_v1 hdr;
+	unsigned int out_ch, in_ch, start_idx = 0;
+	unsigned int i, j, idx, param_size, pkt_size;
+	u16 *params;
+	void *buf;
+	int ret;
+
+	if (!copp || !mixer || input_idx >= Q6ADM_CHMIXER_MAX_CHANNELS)
+		return -EINVAL;
+
+	out_ch = mixer->output_channels;
+	in_ch = mixer->input_channels[input_idx];
+	if (!out_ch || out_ch > Q6ADM_CHMIXER_MAX_CHANNELS ||
+	    !in_ch || in_ch > Q6ADM_CHMIXER_MAX_CHANNELS)
+		return -EINVAL;
+
+	for (i = 0; i < input_idx; i++)
+		start_idx += mixer->input_channels[i];
+	if (start_idx + in_ch > Q6ADM_CHMIXER_MAX_CHANNELS)
+		return -EINVAL;
+
+	param_size = roundup(sizeof(u16) * (4 + out_ch + in_ch + out_ch * in_ch), 4);
+	pkt_size = sizeof(*cmd) + sizeof(struct q6adm_chmixer_coeff_hdr) +
+		   sizeof(hdr) + param_size;
+	buf = kzalloc(pkt_size, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	cmd = buf;
+	cmd->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					   APR_HDR_LEN(APR_HDR_SIZE),
+					   APR_PKT_VER);
+	cmd->hdr.pkt_size = pkt_size;
+	cmd->hdr.src_port = copp->afe_port;
+	cmd->hdr.dest_port = copp->id;
+	cmd->hdr.token = (copp->afe_port << 16) | copp->copp_idx;
+	cmd->hdr.opcode = ADM_CMD_SET_PSPD_MTMX_STRTR_PARAMS_V5;
+	cmd->payload_size = sizeof(struct q6adm_chmixer_coeff_hdr) +
+			    sizeof(hdr) + param_size;
+	cmd->direction = path == ADM_PATH_PLAYBACK ?
+			 ADM_MATRIX_ID_AUDIO_RX : ADM_MATRIX_ID_AUDIO_TX;
+	cmd->session_id = session_id;
+	cmd->device_id = copp->id;
+
+	hdr.module_id = MTMX_MODULE_ID_DEFAULT_CHMIXER;
+	hdr.param_id = DEFAULT_CHMIXER_PARAM_ID_COEFF;
+	hdr.param_size = param_size;
+	hdr.reserved = 0;
+	memcpy(buf + sizeof(*cmd), &hdr, sizeof(hdr));
+
+	params = buf + sizeof(*cmd) + sizeof(hdr);
+	params[0] = mixer->rule & 0xffff;
+	params[1] = (mixer->rule >> 16) & 0xffff;
+	params[2] = out_ch;
+	params[3] = in_ch;
+	idx = 4;
+	q6adm_fill_chmixer_map(&params[idx], out_ch);
+	idx += out_ch;
+	q6adm_fill_chmixer_map(&params[idx], in_ch);
+	idx += in_ch;
+	for (i = 0; i < out_ch; i++)
+		for (j = start_idx; j < start_idx + in_ch; j++)
+			params[idx++] = mixer->weights[i][j];
+
+	ret = q6adm_apr_send_copp_pkt(adm, copp, (struct apr_pkt *)cmd, 0);
+	kfree(buf);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6adm_set_channel_mixer);
 
 /**
  * q6adm_close() - Close adm copp
