@@ -6023,6 +6023,8 @@ struct sta_opmode_info {
 };
 
 #define VENDOR_CMD_RAW_DATA ((const struct nla_policy *)(long)(-ENODATA))
+/* Legacy self-validated nested or raw vendor data (e.g. qcacld-3.0). */
+#define VENDOR_CMD_LIBERAL_DATA ((const struct nla_policy *)(long)(-ENOENT))
 
 /**
  * struct wiphy_vendor_command - vendor command definition
