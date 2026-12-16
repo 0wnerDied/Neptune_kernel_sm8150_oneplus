@@ -570,8 +570,10 @@ static int camx_flash_configure(struct camss_camx *camx, struct camx_flash_file 
 	ret = camx_flash_read_packet(mem, &cfg, &pkt, &cmd);
 	if (ret)
 		return ret;
-	if (pkt.op_code == CAMX_FLASH_NOP_PACKET)
-		return camx_flash_stage(camx, ctx, pkt.request_id, &frame);
+	if (pkt.op_code == CAMX_FLASH_NOP_PACKET) {
+		ret = camx_flash_stage(camx, ctx, pkt.request_id, &frame);
+		return ret == -ENOLINK ? 0 : ret;
+	}
 
 	ret = camx_flash_read_command(flash, mem, &cmd, pkt.op_code, &data);
 	if (ret)
@@ -603,8 +605,16 @@ static int camx_flash_configure(struct camss_camx *camx, struct camx_flash_file 
 	ret = camx_flash_decode_fire(&data, cmd.length, &frame);
 	if (ret)
 		return ret;
-	if (pkt.op_code == CAMX_FLASH_RT_PACKET)
-		return camx_flash_stage(camx, ctx, pkt.request_id, &frame);
+	if (pkt.op_code == CAMX_FLASH_RT_PACKET) {
+		ret = camx_flash_stage(camx, ctx, pkt.request_id, &frame);
+		if (ret == -ENOLINK) {
+			dev_dbg(camx->media.dev,
+				"Ignoring unlinked flash packet for request %llu\n",
+				pkt.request_id);
+			return 0;
+		}
+		return ret;
+	}
 	if ((pkt.op_code == CAMX_FLASH_NRT_PACKET && frame.operation == CAMX_FLASH_HIGH) ||
 	    (pkt.op_code == CAMX_FLASH_INIT_PACKET && frame.operation != CAMX_FLASH_OFF &&
 	     ctx->started))
