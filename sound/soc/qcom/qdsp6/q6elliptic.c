@@ -89,6 +89,7 @@ struct elliptic_blob {
 	u8 *data;
 	size_t size;
 	bool ready;
+	bool pre_iid;
 };
 
 static u8 elliptic_cal_data[64];
@@ -140,7 +141,26 @@ static struct input_dev *elliptic_input;
 static struct wakeup_source *elliptic_wake;
 static bool elliptic_ready;
 static bool elliptic_instance_id;
+static u64 elliptic_pre_iid_settings;
 static s32 elliptic_settings[ELLIPTIC_SETTING_COUNT];
+
+static const enum elliptic_setting elliptic_config_settings[] = {
+	ELLIPTIC_MICROPHONE_INDEX,
+	ELLIPTIC_MODE,
+	ELLIPTIC_CALIBRATION_STATE,
+	ELLIPTIC_GAIN,
+	ELLIPTIC_LOG_LEVEL,
+	ELLIPTIC_SUSPEND,
+	ELLIPTIC_EVENT,
+	ELLIPTIC_DEBUG_MODE,
+	ELLIPTIC_CAPTURE,
+};
+
+static const enum elliptic_blob_index elliptic_writable_blobs[] = {
+	ELLIPTIC_BLOB_CALIBRATION,
+	ELLIPTIC_BLOB_CALIBRATION_V2,
+	ELLIPTIC_BLOB_ML_DATA,
+};
 
 void q6elliptic_attach(struct device *dev)
 {
@@ -151,18 +171,18 @@ void q6elliptic_attach(struct device *dev)
 
 void q6elliptic_detach(struct device *dev)
 {
+	int i;
+
 	guard(mutex)(&elliptic_command_lock);
 	guard(spinlock_irqsave)(&elliptic_data_lock);
 	if (elliptic_afe == dev) {
 		elliptic_afe = NULL;
+		elliptic_pre_iid_settings = 0;
+		for (i = 0; i < ARRAY_SIZE(elliptic_blobs); i++)
+			elliptic_blobs[i].pre_iid = false;
 		elliptic_blobs[ELLIPTIC_BLOB_VERSION].ready = false;
 		memset(elliptic_settings, 0, sizeof(elliptic_settings));
 	}
-}
-
-void q6elliptic_set_instance_id_support(bool supported)
-{
-	WRITE_ONCE(elliptic_instance_id, supported);
 }
 
 static int elliptic_send_locked(const void *data, size_t size)
@@ -434,6 +454,7 @@ void q6elliptic_receive(struct device *dev, const struct apr_resp_pkt *pkt)
 			return;
 		memcpy(blob->data, response->data, blob->size);
 		blob->ready = true;
+		blob->pre_iid = false;
 		break;
 	}
 }
@@ -461,9 +482,69 @@ static void elliptic_request_version(void)
 	elliptic_send_locked(query, sizeof(query));
 }
 
+static int elliptic_send_setting_locked(enum elliptic_setting setting, s32 value)
+{
+	const __le32 params[] = { cpu_to_le32(setting), cpu_to_le32(value), 0 };
+
+	lockdep_assert_held(&elliptic_command_lock);
+	return elliptic_send_locked(params, sizeof(params));
+}
+
+static int elliptic_send_enable_locked(s32 value)
+{
+	const __le32 params[] = { cpu_to_le32(value), 0, 0, 0 };
+
+	lockdep_assert_held(&elliptic_command_lock);
+	return elliptic_send_locked(params, sizeof(params));
+}
+
+void q6elliptic_set_instance_id_support(bool supported)
+{
+	u8 snapshot[sizeof(elliptic_cal_v2_data)];
+	bool prev;
+	int i;
+
+	guard(mutex)(&elliptic_command_lock);
+	prev = READ_ONCE(elliptic_instance_id);
+	WRITE_ONCE(elliptic_instance_id, supported);
+	if (!supported || prev || !elliptic_afe)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(elliptic_writable_blobs); i++) {
+		struct elliptic_blob *blob = &elliptic_blobs[elliptic_writable_blobs[i]];
+		bool replay;
+
+		scoped_guard(spinlock_irqsave, &elliptic_data_lock) {
+			replay = blob->pre_iid;
+			if (replay) {
+				memcpy(snapshot, blob->data, blob->size);
+				blob->pre_iid = false;
+			}
+		}
+		if (replay)
+			elliptic_send_locked(snapshot, blob->size);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(elliptic_config_settings); i++) {
+		enum elliptic_setting setting = elliptic_config_settings[i];
+
+		if (!(elliptic_pre_iid_settings & BIT_ULL(setting)))
+			continue;
+		elliptic_pre_iid_settings &= ~BIT_ULL(setting);
+		elliptic_send_setting_locked(setting, elliptic_settings[setting]);
+	}
+
+	if (elliptic_pre_iid_settings & BIT_ULL(ELLIPTIC_ENABLE)) {
+		elliptic_pre_iid_settings &= ~BIT_ULL(ELLIPTIC_ENABLE);
+		if (elliptic_settings[ELLIPTIC_ENABLE])
+			elliptic_request_version();
+		elliptic_send_enable_locked(elliptic_settings[ELLIPTIC_ENABLE]);
+	}
+}
+
 static int elliptic_set_setting(enum elliptic_setting setting, s32 value)
 {
-	__le32 params[4] = { cpu_to_le32(setting), cpu_to_le32(value) };
+	bool iid_supported;
 	int ret;
 
 	if (!smp_load_acquire(&elliptic_ready))
@@ -472,26 +553,32 @@ static int elliptic_set_setting(enum elliptic_setting setting, s32 value)
 	guard(mutex)(&elliptic_command_lock);
 	if (!elliptic_afe)
 		return -ENODEV;
+	iid_supported = READ_ONCE(elliptic_instance_id);
 	if (setting == ELLIPTIC_RX_PORT || setting == ELLIPTIC_TX_PORT) {
 		if (elliptic_settings[setting] == value)
 			return 0;
-		ret = q6afe_elliptic_set_pseudo_port(elliptic_afe, setting == ELLIPTIC_RX_PORT,
-						   value);
-	} else if (setting == ELLIPTIC_ENABLE || setting == ELLIPTIC_RAMP_DOWN) {
-		if (setting == ELLIPTIC_RAMP_DOWN && !value)
+		ret = q6afe_elliptic_set_pseudo_port(elliptic_afe,
+						     setting == ELLIPTIC_RX_PORT, value);
+	} else if (setting == ELLIPTIC_RAMP_DOWN) {
+		if (!value)
 			return 0;
-		if (setting == ELLIPTIC_ENABLE && value)
+		ret = elliptic_send_enable_locked(-1);
+		return ret ?: 1;
+	} else if (setting == ELLIPTIC_ENABLE) {
+		if (value)
 			elliptic_request_version();
-		params[0] = cpu_to_le32(setting == ELLIPTIC_RAMP_DOWN ? -1 : value);
-		params[1] = 0;
-		ret = elliptic_send_locked(params, sizeof(params));
+		ret = elliptic_send_enable_locked(value);
+		if (ret == -EINVAL && !iid_supported)
+			ret = 0;
 	} else {
-		ret = elliptic_send_locked(params, 3 * sizeof(*params));
+		ret = elliptic_send_setting_locked(setting, value);
+		if (ret == -EINVAL && !iid_supported)
+			ret = 0;
 	}
 	if (ret)
 		return ret;
-	if (setting == ELLIPTIC_RAMP_DOWN)
-		return 1;
+	if (setting != ELLIPTIC_RX_PORT && setting != ELLIPTIC_TX_PORT && !iid_supported)
+		elliptic_pre_iid_settings |= BIT_ULL(setting);
 	ret = elliptic_settings[setting] != value;
 	elliptic_settings[setting] = value;
 	return ret;
@@ -544,13 +631,45 @@ static int elliptic_blob_get(struct snd_kcontrol *control, struct snd_ctl_elem_v
 	return 0;
 }
 
+static int elliptic_store_blob(enum elliptic_blob_index index, const void *data, size_t size)
+{
+	struct elliptic_blob *blob = &elliptic_blobs[index];
+	u8 snapshot[sizeof(elliptic_cal_v2_data)];
+	bool iid_supported;
+	int ret;
+
+	/* Pairs with smp_store_release() in q6elliptic_init(). */
+	if (!smp_load_acquire(&elliptic_ready))
+		return -ENODEV;
+	if (!size || size > blob->size)
+		return -EINVAL;
+
+	memcpy(snapshot, data, size);
+	if (size < blob->size)
+		memset(snapshot + size, 0, blob->size - size);
+
+	guard(mutex)(&elliptic_command_lock);
+	if (!elliptic_afe)
+		return -ENODEV;
+	iid_supported = READ_ONCE(elliptic_instance_id);
+	ret = elliptic_send_locked(snapshot, blob->size);
+	if (ret && (ret != -EINVAL || iid_supported))
+		return ret;
+
+	scoped_guard(spinlock_irqsave, &elliptic_data_lock) {
+		memcpy(blob->data, snapshot, blob->size);
+		blob->ready = true;
+		blob->pre_iid = !iid_supported;
+	}
+	return 0;
+}
+
 static int elliptic_blob_put(struct snd_kcontrol *control, struct snd_ctl_elem_value *value)
 {
 	const struct elliptic_blob *blob = &elliptic_blobs[control->private_value];
 	int ret;
 
-	guard(mutex)(&elliptic_command_lock);
-	ret = elliptic_send_locked(value->value.bytes.data, blob->size);
+	ret = elliptic_store_blob(control->private_value, value->value.bytes.data, blob->size);
 	return ret ?: 1;
 }
 
@@ -637,20 +756,77 @@ bool q6elliptic_rx_only(struct snd_soc_pcm_runtime *be)
 }
 EXPORT_SYMBOL_GPL(q6elliptic_rx_only);
 
+static ssize_t elliptic_show_hex_blob(enum elliptic_blob_index index, char *buf)
+{
+	const struct elliptic_blob *blob = &elliptic_blobs[index];
+	u8 snapshot[sizeof(elliptic_cal_v2_data)];
+	size_t i, size = blob->size;
+	int len = 0;
+
+	scoped_guard(spinlock_irqsave, &elliptic_data_lock) {
+		if (!blob->ready)
+			return -ENODATA;
+		memcpy(snapshot, blob->data, size);
+	}
+	for (i = 0; i < size; i++)
+		len += sysfs_emit_at(buf, len, "0x%02x ", snapshot[i]);
+	return len + sysfs_emit_at(buf, len, "\n\n");
+}
+
+static ssize_t calibration_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return elliptic_show_hex_blob(ELLIPTIC_BLOB_CALIBRATION, buf);
+}
+
+static ssize_t calibration_store(struct kobject *kobj, struct kobj_attribute *attr,
+				 const char *buf, size_t count)
+{
+	int ret = elliptic_store_blob(ELLIPTIC_BLOB_CALIBRATION, buf, count);
+
+	return ret < 0 ? ret : count;
+}
+
 static ssize_t calibration_v2_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	const struct elliptic_blob *blob = &elliptic_blobs[ELLIPTIC_BLOB_CALIBRATION_V2];
-	u8 calibration[sizeof(elliptic_cal_v2_data)];
+	return elliptic_show_hex_blob(ELLIPTIC_BLOB_CALIBRATION_V2, buf);
+}
+
+static ssize_t calibration_v2_store(struct kobject *kobj, struct kobj_attribute *attr,
+				    const char *buf, size_t count)
+{
+	int ret = elliptic_store_blob(ELLIPTIC_BLOB_CALIBRATION_V2, buf, count);
+
+	return ret < 0 ? ret : count;
+}
+
+static ssize_t ml_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	const struct elliptic_blob *blob = &elliptic_blobs[ELLIPTIC_BLOB_ML_DATA];
+	__le32 words[16];
 	int len = 0, i;
 
 	scoped_guard(spinlock_irqsave, &elliptic_data_lock) {
 		if (!blob->ready)
 			return -ENODATA;
-		memcpy(calibration, blob->data, sizeof(calibration));
+		memcpy(words, blob->data, sizeof(words));
 	}
-	for (i = 0; i < sizeof(calibration); i++)
-		len += sysfs_emit_at(buf, len, "0x%02x ", calibration[i]);
-	return len + sysfs_emit_at(buf, len, "\n\n");
+	for (i = 0; i < ARRAY_SIZE(words); i++)
+		len += sysfs_emit_at(buf, len, "0x%08x ", le32_to_cpu(words[i]));
+	return len + sysfs_emit_at(buf, len, "\n");
+}
+
+static ssize_t ml_store(struct kobject *kobj, struct kobj_attribute *attr,
+			const char *buf, size_t count)
+{
+	int ret = elliptic_store_blob(ELLIPTIC_BLOB_ML_DATA, buf, count);
+
+	return ret < 0 ? ret : count;
+}
+
+static ssize_t opmode_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	guard(mutex)(&elliptic_command_lock);
+	return sysfs_emit(buf, "%d\n", elliptic_settings[ELLIPTIC_MODE]);
 }
 
 static ssize_t version_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
@@ -664,10 +840,16 @@ static ssize_t version_show(struct kobject *kobj, struct kobj_attribute *attr, c
 			  le32_to_cpu(elliptic_version[3]));
 }
 
+static struct kobj_attribute calibration_attr = __ATTR_RW(calibration);
+static struct kobj_attribute calibration_v2_attr = __ATTR_RW(calibration_v2);
+static struct kobj_attribute ml_attr = __ATTR_RW(ml);
+static struct kobj_attribute opmode_attr = __ATTR_RO(opmode);
 static struct kobj_attribute version_attr = __ATTR_RO(version);
-static struct kobj_attribute calibration_v2_attr = __ATTR_RO(calibration_v2);
 static struct attribute *elliptic_attrs[] = {
+	&calibration_attr.attr,
 	&calibration_v2_attr.attr,
+	&ml_attr.attr,
+	&opmode_attr.attr,
 	&version_attr.attr,
 	NULL,
 };
@@ -699,12 +881,21 @@ static const struct proc_ops elliptic_event_num_ops = {
 
 static int __init q6elliptic_init(void)
 {
+	static const u8 sentinel[4] = { 0xde, 0xad, 0xbe, 0xef };
 	struct proc_dir_entry *proc;
 	struct kobject *sysfs;
 	int i, ret;
 
 	if (!oneplus_sm8150_machine())
 		return 0;
+
+	for (i = 0; i < sizeof(elliptic_cal_data); i++)
+		elliptic_cal_data[i] = sentinel[i & 3];
+	for (i = 0; i < sizeof(elliptic_cal_v2_data); i++)
+		elliptic_cal_v2_data[i] = sentinel[i & 3];
+	elliptic_blobs[ELLIPTIC_BLOB_CALIBRATION].ready = true;
+	elliptic_blobs[ELLIPTIC_BLOB_CALIBRATION_V2].ready = true;
+	elliptic_blobs[ELLIPTIC_BLOB_ML_DATA].ready = true;
 
 	for (i = 0; i < ARRAY_SIZE(elliptic_endpoints); i++) {
 		struct elliptic_endpoint *endpoint = &elliptic_endpoints[i];

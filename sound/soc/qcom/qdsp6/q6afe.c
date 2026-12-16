@@ -3575,10 +3575,11 @@ static int q6afe_probe(struct apr_device *adev)
 
 	dev_set_drvdata(dev, afe);
 
-	ret = devm_of_platform_populate(dev);
-	if (!ret && IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) &&
-	    oneplus_sm8150_machine())
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) && oneplus_sm8150_machine())
 		q6elliptic_attach(dev);
+	ret = devm_of_platform_populate(dev);
+	if (ret && IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) && oneplus_sm8150_machine())
+		q6elliptic_detach(dev);
 	return ret;
 }
 
