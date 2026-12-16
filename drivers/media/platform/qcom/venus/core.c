@@ -82,7 +82,14 @@ static void venus_event_notify(struct venus_core *core, u32 event)
 		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
 	mutex_unlock(&core->lock);
 
-	disable_irq_nosync(core->irq);
+	if (IS_IRIS1(core)) {
+		if (core->iris1_irq_enabled) {
+			disable_irq_nosync(core->irq);
+			core->iris1_irq_enabled = false;
+		}
+	} else {
+		disable_irq_nosync(core->irq);
+	}
 	schedule_delayed_work(&core->work, msecs_to_jiffies(10));
 }
 
@@ -124,7 +131,8 @@ static void venus_sys_error_handler(struct work_struct *work)
 		venus_secure_reclaim(core);
 
 	if (test_bit(0, &core->dump_core)) {
-		venus_coredump(core);
+		if (!core->use_tz && stopped)
+			venus_coredump(core);
 		clear_bit(0, &core->dump_core);
 	}
 
@@ -137,12 +145,23 @@ static void venus_sys_error_handler(struct work_struct *work)
 		usleep_range(1000, 1500);
 	}
 
+	if (IS_IRIS1(core) && core->iris1_domains && core->pm_ops->core_power)
+		core->pm_ops->core_power(core, POWER_OFF);
+
 	hfi_reinit(core);
 
 	ret = pm_runtime_get_sync(core->dev);
 	if (ret < 0) {
 		err_msg = "resume runtime PM";
 		failed = true;
+	}
+
+	if (IS_IRIS1(core) && !core->iris1_domains && core->pm_ops->core_power) {
+		ret = core->pm_ops->core_power(core, POWER_ON);
+		if (ret && !failed) {
+			err_msg = "power on Iris1";
+			failed = true;
+		}
 	}
 
 	ret = venus_boot(core);
@@ -159,7 +178,14 @@ static void venus_sys_error_handler(struct work_struct *work)
 		failed = true;
 	}
 
-	enable_irq(core->irq);
+	if (IS_IRIS1(core)) {
+		if (!core->iris1_irq_enabled) {
+			enable_irq(core->irq);
+			core->iris1_irq_enabled = true;
+		}
+	} else {
+		enable_irq(core->irq);
+	}
 
 	mutex_unlock(&core->lock);
 
@@ -172,7 +198,14 @@ static void venus_sys_error_handler(struct work_struct *work)
 	pm_runtime_put_sync(core->dev);
 
 	if (failed) {
-		disable_irq_nosync(core->irq);
+		if (IS_IRIS1(core)) {
+			if (core->iris1_irq_enabled) {
+				disable_irq_nosync(core->irq);
+				core->iris1_irq_enabled = false;
+			}
+		} else {
+			disable_irq_nosync(core->irq);
+		}
 		dev_warn_ratelimited(core->dev,
 				     "System error has occurred, recovery failed to %s\n",
 				     err_msg);
