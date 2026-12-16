@@ -1022,16 +1022,18 @@ static int gf9508_probe(struct platform_device *pdev)
 	input_set_capability(sensor->input, EV_KEY, KEY_MENU);
 	input_set_capability(sensor->input, EV_KEY, KEY_BACK);
 	input_set_capability(sensor->input, EV_KEY, KEY_POWER);
-	input_set_capability(sensor->input, EV_KEY, KEY_CAMERA);
 	input_set_capability(sensor->input, EV_KEY, KEY_UP);
 	input_set_capability(sensor->input, EV_KEY, KEY_DOWN);
 	input_set_capability(sensor->input, EV_KEY, KEY_LEFT);
 	input_set_capability(sensor->input, EV_KEY, KEY_RIGHT);
-	input_set_capability(sensor->input, EV_KEY, KEY_VOLUMEDOWN);
-	input_set_capability(sensor->input, EV_KEY, KEY_VOLUMEUP);
 	input_set_capability(sensor->input, EV_KEY, BTN_B);
 	input_set_capability(sensor->input, EV_KEY, KEY_F2);
-	input_set_capability(sensor->input, EV_KEY, KEY_CHAT);
+	if (!of_machine_is_compatible("oneplus,guacamole")) {
+		input_set_capability(sensor->input, EV_KEY, KEY_CAMERA);
+		input_set_capability(sensor->input, EV_KEY, KEY_VOLUMEDOWN);
+		input_set_capability(sensor->input, EV_KEY, KEY_VOLUMEUP);
+		input_set_capability(sensor->input, EV_KEY, KEY_CHAT);
+	}
 
 	ret = input_register_device(sensor->input);
 	if (ret)

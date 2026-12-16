@@ -626,7 +626,8 @@ static int hap_probe(struct platform_device *pdev)
 	if (!input)
 		return -ENOMEM;
 	input->name = "qti-haptics";
-	input->id.bustype = BUS_HOST;
+	if (!of_machine_is_compatible("oneplus,guacamole"))
+		input->id.bustype = BUS_HOST;
 	input_set_drvdata(input, hap);
 	input_set_capability(input, EV_FF, FF_CONSTANT);
 	input_set_capability(input, EV_FF, FF_GAIN);
