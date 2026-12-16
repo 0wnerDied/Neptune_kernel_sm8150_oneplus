@@ -59,6 +59,7 @@
 #define AFE_PARAM_ID_HDMI_CONFIG	0x00010210
 #define AFE_MODULE_AUDIO_DEV_INTERFACE	0x0001020C
 #define AFE_MODULE_TDM			0x0001028A
+#define AFE_TOPOLOGY_DEFAULT_TX		0x000112fb
 #define AFE_TOPOLOGY_DEFAULT_RX		0x000112fc
 #define AFE_MODULE_PORT			0x000102a6
 #define AFE_PARAM_ID_PORT_MEDIA_TYPE	0x000102a7
@@ -2155,7 +2156,7 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 	struct q6afe_calibration_packet packet = {};
 	struct q6afe_calibration_slot *cal;
 	u32 topology = 0;
-	bool receiver;
+	bool receiver, ultrasound_tx;
 	size_t length;
 	int ret;
 
@@ -2172,12 +2173,15 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 		return -ENODATA;
 	if (expected_topology && topology != expected_topology)
 		return -EINVAL;
-	/* The Umaru handset route has a topology and an empty AFE table. */
+	/* Both Umaru routes can have a topology with no parameter payload. */
 	receiver = port->id == AFE_PORT_ID_QUATERNARY_MI2S_RX &&
 		   acdb_id == Q6AFE_GUACAMOLE_RECEIVER_ACDB_ID && topology == AFE_TOPOLOGY_DEFAULT_RX;
+	ultrasound_tx = port->id == AFE_PORT_ID_SLIMBUS_MULTI_CHAN_2_TX &&
+			acdb_id == Q6AFE_GUACAMOLE_ULTRASOUND_TX_ACDB_ID &&
+			topology == AFE_TOPOLOGY_DEFAULT_TX;
 	list_for_each_entry(cal, &afe->cal_slots, node) {
 		if (cal->type != type || cal->acdb_id != acdb_id || cal->rate != rate ||
-		    (!cal->size && !receiver))
+		    (!cal->size && !receiver && !ultrasound_tx))
 			continue;
 		ret = q6afe_program_topology(port, cal, topology);
 		if (ret)

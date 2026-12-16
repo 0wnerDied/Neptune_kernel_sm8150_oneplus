@@ -824,6 +824,18 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 				return rc;
 		}
 	}
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ANDROID_CAL) &&
+	    IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC) &&
+	    dai->id == SLIMBUS_2_TX && of_machine_is_compatible("oneplus,guacamole")) {
+		u32 rate = dai_data->port_config[dai->id].slim.sample_rate;
+
+		rc = q6afe_apply_port_calibration(port, Q6AFE_GUACAMOLE_ULTRASOUND_TX_ACDB_ID,
+						  rate, 0, &calibration);
+		if (rc) {
+			dev_err_ratelimited(dai->dev, "Ultrasound TX calibration failed: %d\n", rc);
+			return rc;
+		}
+	}
 	if (dai->id == SLIMBUS_1_TX || dai->id == SLIMBUS_5_TX) {
 		rc = q6lsm_prepare_afe(snd_soc_substream_to_rtd(substream), port, dai->id,
 				      dai_data->port_config[dai->id].slim.sample_rate);
