@@ -31,6 +31,20 @@
 		<50000  500000  500000 4130000  500000>;
 };
 
+/* The NFC controller owns the reference clock request on this board. */
+&nfc {
+	/delete-property/ clocks;
+	/delete-property/ clock-request-gpios;
+};
+
+&nfc_default_state {
+	pins = "gpio41", "gpio48", "gpio49";
+};
+
+&nfc_sleep_state {
+	pins = "gpio41", "gpio48", "gpio49";
+};
+
 &touchscreen {
 	firmware-name = "tp/FW_18821_SY761.bin";
 };
