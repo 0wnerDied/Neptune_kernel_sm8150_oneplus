@@ -267,9 +267,14 @@ static int lc898124ep3_enter_boot_rom(struct lc898124ep3 *ois)
 		0xc0, 0x00, 0x00, 0xd0, 0x00, 0xac, 0x00, 0x00, 0x10, 0x00,
 	};
 	u64 val;
-	int ret;
+	int attempt, ret;
 
-	ret = cci_read(ois->regmap, LC898124EP3_ROM_VERSION, &val, NULL);
+	for (attempt = 0; attempt < 3; attempt++) {
+		ret = cci_read(ois->regmap, LC898124EP3_ROM_VERSION, &val, NULL);
+		if (!ret || (ret != -ETIMEDOUT && ret != -EIO))
+			break;
+		fsleep(10000);
+	}
 	if (ret)
 		return ret;
 	if (val == LC898124EP3_OLD_ROM)
