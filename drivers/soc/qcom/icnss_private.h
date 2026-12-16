@@ -30,7 +30,7 @@ struct platform_device;
 struct regulator;
 
 #define ICNSS_VREG_COUNT		5
-#define ICNSS_CLK_COUNT			1
+#define ICNSS_CLK_COUNT			2
 
 #define ICNSS_EVENT_SYNC		BIT(0)
 #define ICNSS_EVENT_UNINTERRUPTIBLE	BIT(1)

@@ -82,6 +82,7 @@ static const struct icnss_vreg_info icnss_vreg_descs[ICNSS_VREG_COUNT] = {
 
 static const struct icnss_clk_info icnss_clk_descs[ICNSS_CLK_COUNT] = {
 	{ .name = "cxo_ref_clk_pin" },
+	{ .name = "qdss" },
 };
 
 enum icnss_pdr_cause_index {
