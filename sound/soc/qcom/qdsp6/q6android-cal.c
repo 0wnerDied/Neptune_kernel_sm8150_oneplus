@@ -546,6 +546,40 @@ static int q6cal_execute(struct q6cal *cal, enum q6cal_ioctl_number nr,
 		adm = q6cal_get_service(cal, &cal->q6adm, "qcom,q6adm");
 		return adm ? q6adm_set_legacy_topology(adm, request, size) : -ENODEV;
 	}
+	if (request->hdr.cal_type == AFE_HW_DELAY_CAL_TYPE) {
+		struct device *afe = q6cal_get_service(cal, &cal->q6afe, "qcom,q6afe");
+		u32 bytes = body->cal_data.cal_size;
+
+		if (body->cal_data.mem_handle > 0 || (nr != Q6CAL_SET_NR && bytes))
+			return -EINVAL;
+		if (!afe)
+			return -ENODEV;
+		if (nr == Q6CAL_ALLOC_NR)
+			return 0;
+		if (nr == Q6CAL_DEALLOC_NR || !bytes)
+			return q6afe_set_device_hw_delay(afe, body->cal_hdr.buffer_number,
+							 false, 0, NULL, 0);
+
+		const struct audio_cal_hw_delay *delay = (const void *)request;
+		const struct audio_cal_info_hw_delay *info = &delay->cal_type.cal_info;
+		struct q6afe_hw_delay_entry entries[MAX_HW_DELAY_ENTRIES];
+		u32 count, i;
+
+		if (bytes < sizeof(info->data.num_entries) || info->acdb_id <= 0 ||
+		    (info->path != RX_DEVICE && info->path != TX_DEVICE))
+			return -EINVAL;
+		count = info->data.num_entries;
+		if (count > MAX_HW_DELAY_ENTRIES ||
+		    sizeof(info->data.num_entries) + count * sizeof(info->data.entry[0]) > bytes)
+			return -EINVAL;
+		for (i = 0; i < count; i++) {
+			entries[i].sample_rate = info->data.entry[i].sample_rate;
+			entries[i].delay_usec = info->data.entry[i].delay_usec;
+		}
+		return q6afe_set_device_hw_delay(afe, body->cal_hdr.buffer_number,
+						 info->path == TX_DEVICE, info->acdb_id,
+						 entries, count);
+	}
 	if (nr == Q6CAL_SET_NR && (request->hdr.cal_type == AFE_TOPOLOGY_CAL_TYPE ||
 				  request->hdr.cal_type == AFE_LSM_TOPOLOGY_CAL_TYPE)) {
 		const struct audio_cal_afe_top *afe_top = (const void *)request;
@@ -637,6 +671,14 @@ static long q6cal_ioctl_common(struct file *file, unsigned int cmd, void __user 
 	else if (nr == Q6CAL_SET_NR && (request->hdr.cal_type == AFE_TOPOLOGY_CAL_TYPE ||
 				       request->hdr.cal_type == AFE_LSM_TOPOLOGY_CAL_TYPE))
 		expected = sizeof(struct audio_cal_afe_top);
+	else if (nr == Q6CAL_SET_NR && request->hdr.cal_type == AFE_HW_DELAY_CAL_TYPE) {
+		u32 bytes = request->cal_type.cal_data.cal_size;
+
+		if (bytes > sizeof(struct audio_cal_hw_delay_data))
+			return -EINVAL;
+		expected = bytes ? offsetof(struct audio_cal_hw_delay, cal_type.cal_info.data) + bytes :
+				   sizeof(struct audio_cal_hw_delay);
+	}
 	else if (nr == Q6CAL_SET_NR && request->hdr.cal_type == LSM_TOPOLOGY_CAL_TYPE)
 		expected = sizeof(struct audio_cal_lsm_top);
 	else if (nr == Q6CAL_SET_NR && request->hdr.cal_type == LSM_CAL_TYPE)

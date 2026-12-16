@@ -272,6 +272,13 @@ int q6afe_set_common_calibration(struct device *dev, enum q6afe_calibration_type
 				u32 acdb_id, u32 rate, bool instance_id_supported, u32 size);
 int q6afe_set_device_topology(struct device *dev, u32 slot, bool capture, u32 acdb_id,
 			      u32 topology, bool listen);
+struct q6afe_hw_delay_entry {
+	u32 sample_rate;
+	u32 delay_usec;
+};
+
+int q6afe_set_device_hw_delay(struct device *dev, u32 slot, bool capture, u32 acdb_id,
+			      const struct q6afe_hw_delay_entry *entries, size_t count);
 int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 				 u32 expected_topology, struct q6afe_calibration_result *result);
 

@@ -92,6 +92,7 @@
 #define AFE_PARAM_ID_SLIMBUS_CONFIG    0x00010212
 #define AFE_PARAM_ID_I2S_CONFIG	0x0001020D
 #define AFE_PARAM_ID_SET_TOPOLOGY	0x0001025A
+#define AFE_PARAM_ID_DEVICE_HW_DELAY	0x00010243
 #define AFE_PARAM_ID_TDM_CONFIG	0x0001029D
 #define AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG	0x00010297
 #define AFE_PARAM_ID_CODEC_DMA_CONFIG	0x000102B8
@@ -484,6 +485,15 @@ struct q6afe_calibration_topology {
 	bool listen;
 };
 
+struct q6afe_calibration_hw_delay {
+	struct list_head node;
+	u32 slot;
+	u32 acdb_id;
+	bool capture;
+	size_t count;
+	struct q6afe_hw_delay_entry *entries;
+};
+
 struct q6afe_calibration_reply {
 	struct completion done;
 	u32 token;
@@ -593,6 +603,7 @@ struct q6afe {
 	struct device *dma_dev;
 	struct list_head cal_slots;
 	struct list_head cal_topologies;
+	struct list_head cal_hw_delays;
 	struct q6afe_calibration_reply cal_reply;
 	spinlock_t cal_lock; /* Protects the active calibration reply. */
 	bool quat_vi_connected;
@@ -1710,6 +1721,60 @@ int q6afe_set_device_topology(struct device *dev, u32 slot, bool capture, u32 ac
 }
 EXPORT_SYMBOL_GPL(q6afe_set_device_topology);
 
+int q6afe_set_device_hw_delay(struct device *dev, u32 slot, bool capture, u32 acdb_id,
+			      const struct q6afe_hw_delay_entry *entries, size_t count)
+{
+	struct q6afe_calibration_hw_delay *entry, *selected = NULL;
+	struct q6afe_hw_delay_entry *copy = NULL;
+	struct q6afe *afe;
+
+	if (count && (!acdb_id || !entries))
+		return -EINVAL;
+	if (count) {
+		copy = kmemdup_array(entries, count, sizeof(*copy), GFP_KERNEL);
+		if (!copy)
+			return -ENOMEM;
+	}
+	guard(device)(dev);
+	if (dev->driver != &qcom_q6afe_driver.driver || !device_is_bound(dev)) {
+		kfree(copy);
+		return -ENODEV;
+	}
+	afe = dev_get_drvdata(dev);
+	guard(mutex)(&afe->lock);
+	list_for_each_entry(entry, &afe->cal_hw_delays, node) {
+		if (entry->slot == slot) {
+			selected = entry;
+			break;
+		}
+	}
+	if (!count) {
+		if (selected) {
+			list_del(&selected->node);
+			kfree(selected->entries);
+			kfree(selected);
+		}
+		return 0;
+	}
+	if (!selected) {
+		selected = kzalloc_obj(*selected);
+		if (!selected) {
+			kfree(copy);
+			return -ENOMEM;
+		}
+		selected->slot = slot;
+		list_add_tail(&selected->node, &afe->cal_hw_delays);
+	} else {
+		kfree(selected->entries);
+	}
+	selected->capture = capture;
+	selected->acdb_id = acdb_id;
+	selected->entries = copy;
+	selected->count = count;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6afe_set_device_hw_delay);
+
 static size_t q6afe_calibration_packet(struct q6afe_calibration_packet *packet, u16 port,
 				       bool instance_id_supported, u32 size)
 {
@@ -2136,6 +2201,35 @@ int q6afe_set_nxp_speaker_re25(struct q6afe_port *port, bool instance_id_support
 }
 EXPORT_SYMBOL_GPL(q6afe_set_nxp_speaker_re25);
 
+static int q6afe_apply_hw_delay(struct q6afe_port *port, bool capture, u32 acdb_id, u32 rate,
+				bool instance_id_supported)
+{
+	struct q6afe *afe = port->afe;
+	struct q6afe_calibration_hw_delay *entry;
+	size_t i;
+
+	lockdep_assert_held(&afe->lock);
+	list_for_each_entry(entry, &afe->cal_hw_delays, node) {
+		if (entry->capture != capture || entry->acdb_id != acdb_id)
+			continue;
+		for (i = 0; i < entry->count; i++) {
+			if (entry->entries[i].sample_rate == rate) {
+				const __le32 data[] = {
+					cpu_to_le32(1),
+					cpu_to_le32(entry->entries[i].delay_usec),
+				};
+
+				return q6afe_set_inband_param(afe, NULL, port->id,
+							      instance_id_supported,
+							      AFE_MODULE_AUDIO_DEV_INTERFACE,
+							      AFE_PARAM_ID_DEVICE_HW_DELAY,
+							      data, sizeof(data));
+			}
+		}
+	}
+	return 0;
+}
+
 /**
  * q6afe_apply_port_calibration() - Configure the matched topology and parameters
  * @port: native AFE port before device start
@@ -2184,6 +2278,10 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 		    (!cal->size && !receiver && !ultrasound_tx))
 			continue;
 		ret = q6afe_program_topology(port, cal, topology);
+		if (ret)
+			return ret;
+		ret = q6afe_apply_hw_delay(port, capture, acdb_id, rate,
+					   cal->instance_id_supported);
 		if (ret)
 			return ret;
 		if (cal->size) {
@@ -3463,6 +3561,7 @@ static int q6afe_probe(struct apr_device *adev)
 	afe->dev = dev;
 	INIT_LIST_HEAD(&afe->cal_slots);
 	INIT_LIST_HEAD(&afe->cal_topologies);
+	INIT_LIST_HEAD(&afe->cal_hw_delays);
 	init_completion(&afe->cal_reply.done);
 	spin_lock_init(&afe->cal_lock);
 	if (of_property_present(dev->of_node, "qcom,dma-device")) {
@@ -3488,6 +3587,7 @@ static void q6afe_remove(struct apr_device *adev)
 	struct q6afe *afe = dev_get_drvdata(&adev->dev);
 	struct q6afe_calibration_slot *cal, *next;
 	struct q6afe_calibration_topology *entry, *tmp;
+	struct q6afe_calibration_hw_delay *delay, *delay_tmp;
 
 	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_ELLIPTIC))
 		q6elliptic_detach(&adev->dev);
@@ -3500,6 +3600,11 @@ static void q6afe_remove(struct apr_device *adev)
 	list_for_each_entry_safe(entry, tmp, &afe->cal_topologies, node) {
 		list_del(&entry->node);
 		kfree(entry);
+	}
+	list_for_each_entry_safe(delay, delay_tmp, &afe->cal_hw_delays, node) {
+		list_del(&delay->node);
+		kfree(delay->entries);
+		kfree(delay);
 	}
 }
 
