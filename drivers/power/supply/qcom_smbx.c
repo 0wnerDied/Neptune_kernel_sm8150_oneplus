@@ -3909,21 +3909,6 @@ static int smb5_register_charge_guard(struct smb_chip *chip)
 	return 0;
 }
 
-/* Android Health and qcc-trd both read remaining charge in µAh. */
-static ssize_t charge_counter_show(struct device *dev,
-				   struct device_attribute *attr, char *buf)
-{
-	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
-	union power_supply_propval val;
-	int ret;
-
-	ret = bq27541_read_remaining_charge(chip->fuel_gauge, &val);
-	if (ret)
-		return ret;
-
-	return sysfs_emit(buf, "%d\n", val.intval);
-}
-static DEVICE_ATTR_RO(charge_counter);
 #endif
 
 /* The connector lookup table clamps open and short circuits to its ends. */
@@ -4288,17 +4273,17 @@ static ssize_t fastchg_starting_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(fastchg_starting);
 
-static ssize_t charge_now_show(struct device *dev,
-			       struct device_attribute *attr, char *buf)
+static int smb5_get_guacamole_charge_now(struct smb_chip *chip, int *mv)
 {
-	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
 	int present, uv, ret;
 
 	ret = smb5_get_usb_present(chip, &present);
 	if (ret)
 		return ret;
-	if (!present)
-		return sysfs_emit(buf, "0\n");
+	if (!present) {
+		*mv = 0;
+		return 0;
+	}
 
 	ret = smb5_get_usb_voltage(chip, &uv);
 	if (ret == -ENODATA)
@@ -4306,9 +4291,63 @@ static ssize_t charge_now_show(struct device *dev,
 	if (ret)
 		return ret;
 
-	return sysfs_emit(buf, "%d\n", uv / 1000);
+	*mv = uv / 1000;
+	return 0;
 }
-static DEVICE_ATTR_RO(charge_now);
+
+static const enum power_supply_property smb5_guacamole_battery_ext_props[] = {
+#if IS_REACHABLE(CONFIG_BATTERY_BQ27XXX)
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
+#endif
+	POWER_SUPPLY_PROP_CHARGE_NOW,
+};
+
+static int smb5_guacamole_battery_ext_get_prop(struct power_supply *psy,
+					       const struct power_supply_ext *ext,
+					       void *data,
+					       enum power_supply_property prop,
+					       union power_supply_propval *val)
+{
+	struct smb_chip *chip = data;
+
+	switch (prop) {
+#if IS_REACHABLE(CONFIG_BATTERY_BQ27XXX)
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		return bq27541_read_remaining_charge(chip->fuel_gauge, val);
+#endif
+	case POWER_SUPPLY_PROP_CHARGE_NOW:
+		return smb5_get_guacamole_charge_now(chip, &val->intval);
+	default:
+		return -EINVAL;
+	}
+}
+
+static const struct power_supply_ext smb5_guacamole_battery_ext = {
+	.name = "oneplus-guacamole-battery",
+	.properties = smb5_guacamole_battery_ext_props,
+	.num_properties = ARRAY_SIZE(smb5_guacamole_battery_ext_props),
+	.get_property = smb5_guacamole_battery_ext_get_prop,
+};
+
+static void smb5_unregister_guacamole_battery_ext(void *data)
+{
+	power_supply_unregister_extension(data, &smb5_guacamole_battery_ext);
+}
+
+static int smb5_register_guacamole_battery_ext(struct smb_chip *chip)
+{
+	int ret;
+
+	ret = power_supply_register_extension(chip->batt_psy,
+					      &smb5_guacamole_battery_ext,
+					      chip->dev, chip);
+	if (ret)
+		return ret;
+
+	return devm_add_action_or_reset(chip->dev,
+					smb5_unregister_guacamole_battery_ext,
+					chip->batt_psy);
+}
 
 static ssize_t cool_down_show(struct device *dev,
 			      struct device_attribute *attr, char *buf)
@@ -4483,12 +4522,8 @@ static ssize_t input_suspend_store(struct device *dev,
 static DEVICE_ATTR_RW(input_suspend);
 
 static struct attribute *smb5_guacamole_battery_attrs[] = {
-#if IS_REACHABLE(CONFIG_BATTERY_BQ27XXX)
-	&dev_attr_charge_counter.attr,
-#endif
 	&dev_attr_fastchg_status.attr,
 	&dev_attr_fastchg_starting.attr,
-	&dev_attr_charge_now.attr,
 	&dev_attr_cool_down.attr,
 	&dev_attr_op_disable_charge.attr,
 	&dev_attr_mmi_charging_enable.attr,
@@ -4590,6 +4625,9 @@ static const enum power_supply_property smb5_bms_properties[] = {
 	POWER_SUPPLY_PROP_CURRENT_AVG,
 	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_STATE_OF_HEALTH,
+#if IS_REACHABLE(CONFIG_BATTERY_BQ27XXX)
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
+#endif
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
 };
@@ -4599,6 +4637,11 @@ static int smb5_get_bms_property(struct power_supply *psy,
 				 union power_supply_propval *val)
 {
 	struct smb_chip *chip = power_supply_get_drvdata(psy);
+
+#if IS_REACHABLE(CONFIG_BATTERY_BQ27XXX)
+	if (prop == POWER_SUPPLY_PROP_CHARGE_COUNTER)
+		return bq27541_read_remaining_charge(chip->fuel_gauge, val);
+#endif
 
 	return power_supply_get_property(chip->fuel_gauge, prop, val);
 }
@@ -4666,7 +4709,6 @@ static struct attribute *smb5_guacamole_bms_attrs[] = {
 	&dev_attr_battery_health.attr,
 	&dev_attr_charge_full.attr,
 #if IS_REACHABLE(CONFIG_BATTERY_BQ27XXX)
-	&dev_attr_charge_counter.attr,
 	&dev_attr_remaining_capacity.attr,
 #endif
 	NULL,
@@ -4883,6 +4925,12 @@ static int smb5_register_battery_supply(struct smb_chip *chip)
 						     &config);
 	if (IS_ERR(chip->batt_psy))
 		return PTR_ERR(chip->batt_psy);
+
+	if (config.attr_grp == smb5_guacamole_battery_groups) {
+		ret = smb5_register_guacamole_battery_ext(chip);
+		if (ret)
+			return ret;
+	}
 
 	if (chip->is_guacamole) {
 		struct power_supply_config bms_config = {
