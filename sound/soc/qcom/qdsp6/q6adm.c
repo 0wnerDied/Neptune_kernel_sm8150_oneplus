@@ -45,6 +45,12 @@
 #define TIMEOUT_MS 1000
 #define RESET_COPP_ID 99
 #define INVALID_COPP_ID 0xFF
+#define ADM_IGNORE_ENDPOINT_ID 0xFFFF
+#define VPM_TX_SM_ECNS_V2_COPP_TOPOLOGY		0x00010f89
+#define VPM_TX_VOICE_SMECNS_V2_COPP_TOPOLOGY	0x10000003
+#define VPM_TX_DM_FLUENCE_COPP_TOPOLOGY		0x00010f72
+#define VPM_TX_DM_RFECNS_COPP_TOPOLOGY		0x00010f86
+#define VPM_TX_DM_FLUENCE_EF_COPP_TOPOLOGY	0x10000005
 /* Definition for a legacy device session. */
 #define ADM_LEGACY_DEVICE_SESSION	0
 #define ADM_LOW_LATENCY_DEVICE_SESSION	0x2000
@@ -80,6 +86,7 @@ struct q6adm_calibration_reply {
 	u32 token;
 	u32 opcode;
 	u32 handle;
+	u32 dsp_status;
 	int status;
 };
 
@@ -323,6 +330,7 @@ static void q6adm_calibration_response(struct q6adm *adm,
 		if (status == ADSP_EPENDING ||
 		    (!status && reply->opcode == ADM_CMD_SHARED_MEM_MAP_REGIONS))
 			return;
+		reply->dsp_status = status;
 		switch (status) {
 		case ADSP_EOK:
 			reply->status = 0;
@@ -353,11 +361,14 @@ static int q6adm_send_calibration(struct q6adm *adm, struct q6dsp_dma_lease *lea
 
 	lockdep_assert_held(&adm->lock);
 	pkt->hdr.token = ADM_CAL_TOKEN | atomic_inc_return(&q6adm_cal_sequence);
+	u32 dsp_status = 0;
+
 	scoped_guard(spinlock_irqsave, &adm->cal_lock) {
 		reinit_completion(&reply->done);
 		reply->token = pkt->hdr.token;
 		reply->opcode = pkt->hdr.opcode;
 		reply->handle = 0;
+		reply->dsp_status = 0;
 		reply->status = -EPROTO;
 	}
 
@@ -365,15 +376,21 @@ static int q6adm_send_calibration(struct q6adm *adm, struct q6dsp_dma_lease *lea
 	if (ret >= 0)
 		wait_for_completion_timeout(&reply->done, msecs_to_jiffies(TIMEOUT_MS));
 
-	guard(spinlock_irqsave)(&adm->cal_lock);
-	if (ret >= 0) {
-		ret = completion_done(&reply->done) ? reply->status : -ETIMEDOUT;
-		if (handle) {
-			*handle = reply->handle;
-			*uncertain = ret && ret != -EINVAL;
+	scoped_guard(spinlock_irqsave, &adm->cal_lock) {
+		if (ret >= 0) {
+			ret = completion_done(&reply->done) ? reply->status : -ETIMEDOUT;
+			dsp_status = reply->dsp_status;
+			if (handle) {
+				*handle = reply->handle;
+				*uncertain = ret && ret != -EINVAL;
+			}
 		}
+		reply->token = 0;
 	}
-	reply->token = 0;
+	if (dsp_status)
+		dev_warn_ratelimited(adm->dev,
+				     "ADM cal cmd %#x returned DSP error %#x\n",
+				     pkt->hdr.opcode, dsp_status);
 	return ret;
 }
 
@@ -981,6 +998,7 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
 	}
 	open->mode_of_operation = path;
 	open->endpoint_id_1 = afe_port;
+	open->endpoint_id_2 = ADM_IGNORE_ENDPOINT_ID;
 	if (path != ADM_PATH_PLAYBACK && copp->ec_ref_port >= 0) {
 		int ec_port = q6afe_get_port_id(copp->ec_ref_port);
 
@@ -1034,15 +1052,6 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	if (path == ADM_PATH_PLAYBACK || ec_ref_port < 0 ||
 	    ec_ref_port >= AFE_MAX_PORTS)
 		ec_ref_port = -1;
-	if (channel_mode < 1 || channel_mode > ARRAY_SIZE(channel_map))
-		return ERR_PTR(-EINVAL);
-	if (device_map && !memchr(device_map, 0, channel_mode)) {
-		memcpy(channel_map, device_map, channel_mode);
-	} else {
-		ret = q6dsp_map_channels(channel_map, channel_mode);
-		if (ret)
-			return ERR_PTR(ret);
-	}
 	if (perf_mode == ULTRA_LOW_LATENCY_PCM_MODE) {
 		rate = 48000;
 		bit_width = 16;
@@ -1064,6 +1073,35 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 			return ERR_PTR(ret);
 	} else {
 		key = &default_key;
+	}
+
+	switch (topology) {
+	case VPM_TX_SM_ECNS_V2_COPP_TOPOLOGY:
+	case VPM_TX_DM_FLUENCE_EF_COPP_TOPOLOGY:
+		if (rate != 8000 && rate != 16000 && rate != 32000 && rate != 48000)
+			rate = 16000;
+		break;
+	case VPM_TX_DM_FLUENCE_COPP_TOPOLOGY:
+	case VPM_TX_DM_RFECNS_COPP_TOPOLOGY:
+		if (rate != 8000 && rate != 16000 && rate != 32000)
+			rate = 16000;
+		break;
+	case VPM_TX_VOICE_SMECNS_V2_COPP_TOPOLOGY:
+		channel_mode = 1;
+		device_map = NULL;
+		break;
+	default:
+		break;
+	}
+
+	if (channel_mode < 1 || channel_mode > ARRAY_SIZE(channel_map))
+		return ERR_PTR(-EINVAL);
+	if (device_map && !memchr(device_map, 0, channel_mode)) {
+		memcpy(channel_map, device_map, channel_mode);
+	} else {
+		ret = q6dsp_map_channels(channel_map, channel_mode);
+		if (ret)
+			return ERR_PTR(ret);
 	}
 
 	copp = q6adm_find_matching_copp(adm, port_id, topology, perf_mode,
@@ -1277,7 +1315,12 @@ int q6adm_matrix_map(struct device *dev, int path,
 		if (!cal_ret && listen)
 			cal_ret = q6adm_apply_audproc(adm, copps[i], cal_path,
 						      Q6ADM_CAL_LSM_PERSISTENT);
-		if (cal_ret) {
+		if (cal_ret == -EINVAL || cal_ret == -EREMOTEIO) {
+			dev_warn_ratelimited(dev,
+					     "ADM cal rejected port=%#x topo=%#x: %d\n",
+					     q6afe_get_port_id(copps[i]->afe_port),
+					     copps[i]->topology, cal_ret);
+		} else if (cal_ret) {
 			ret = cal_ret;
 			break;
 		}

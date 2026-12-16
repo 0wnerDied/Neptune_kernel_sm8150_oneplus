@@ -546,11 +546,12 @@ static struct q6copp *q6routing_open_copp(struct msm_routing_data *data,
 {
 	const struct port_data *port = &data->port_data[port_id];
 	struct q6adm_audproc_key key = {};
+	int rate = port->sample_rate;
 	int channels = port->channels;
 	int index = q6routing_legacy_port_index(port_id);
 	int ec_ref_port = -1;
 
-	if (!channels || !port->sample_rate)
+	if (!channels || !rate)
 		return ERR_PTR(-EINVAL);
 	if (port_id == SLIMBUS_7_RX && data->slim7_adm_channels)
 		channels = data->slim7_adm_channels;
@@ -569,9 +570,11 @@ static struct q6copp *q6routing_open_copp(struct msm_routing_data *data,
 		key.app_type = config->app_type;
 		key.sample_rate = config->sample_rate;
 		key.path = path == ADM_PATH_PLAYBACK ? Q6ADM_CAL_RX : Q6ADM_CAL_TX;
+		if (key.app_type && key.sample_rate)
+			rate = key.sample_rate;
 	}
 
-	return q6adm_open(data->dev, port_id, path, port->sample_rate, channels,
+	return q6adm_open(data->dev, port_id, path, rate, channels,
 			  NULL_COPP_TOPOLOGY, session->perf_mode, port->bits_per_sample,
 			  port->channel_map,
 			  key.app_type && key.acdb_id ? &key : NULL,
