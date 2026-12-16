@@ -565,6 +565,7 @@ static void qmp_debugfs_create(struct qmp *qmp)
 
 static int qmp_probe(struct platform_device *pdev)
 {
+	unsigned long irqflags = 0;
 	struct qmp *qmp;
 	int irq;
 	int ret;
@@ -589,8 +590,12 @@ static int qmp_probe(struct platform_device *pdev)
 		return PTR_ERR(qmp->mbox_chan);
 	}
 
+	/* GPU CX waits for a QMP reply during noirq resume. */
+	if (oneplus_sm8150_machine())
+		irqflags = IRQF_NO_SUSPEND;
+
 	irq = platform_get_irq(pdev, 0);
-	ret = devm_request_irq(&pdev->dev, irq, qmp_intr, 0,
+	ret = devm_request_irq(&pdev->dev, irq, qmp_intr, irqflags,
 			       "aoss-qmp", qmp);
 	if (ret < 0) {
 		dev_err(&pdev->dev, "failed to request interrupt\n");
