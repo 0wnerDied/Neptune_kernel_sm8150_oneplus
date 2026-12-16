@@ -521,6 +521,7 @@ struct venus_inst {
 	u32 msm_operating_rate;
 	bool msm_realtime;
 	bool msm_low_latency;
+	bool msm_flushing;
 	struct list_head dpbbufs;
 	struct list_head internalbufs;
 	struct list_head registeredbufs;

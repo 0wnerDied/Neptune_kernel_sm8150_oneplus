@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/bitops.h>
+#include <linux/cleanup.h>
 #include <linux/dma-buf.h>
 #include <linux/log2.h>
 #include <linux/math.h>
@@ -311,11 +312,44 @@ void venus_msm_event(struct venus_inst *inst, u32 type, const u32 *data, size_t 
 }
 EXPORT_SYMBOL_GPL(venus_msm_event);
 
+static void venus_msm_flush_queue(struct venus_inst *inst, unsigned int type)
+{
+	struct vb2_v4l2_buffer *vbuf;
+	struct venus_buffer *buf;
+
+	if (type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+		while ((vbuf = v4l2_m2m_src_buf_remove(inst->m2m_ctx))) {
+			vb2_set_plane_payload(&vbuf->vb2_buf, 0, 0);
+			v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+		}
+		return;
+	}
+
+	while ((vbuf = v4l2_m2m_dst_buf_remove(inst->m2m_ctx))) {
+		buf = to_venus_buffer(vbuf);
+		scoped_guard(spinlock, &inst->registeredbufs_lock) {
+			list_del_init(&buf->ref_list);
+			WRITE_ONCE(buf->flags, 0);
+		}
+		vb2_set_plane_payload(&vbuf->vb2_buf, 0, 0);
+		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+	}
+
+	scoped_guard(spinlock, &inst->registeredbufs_lock) {
+		list_for_each_entry(buf, &inst->registeredbufs, reg_list) {
+			list_del_init(&buf->ref_list);
+			WRITE_ONCE(buf->flags,
+				   READ_ONCE(buf->flags) & ~HFI_BUFFERFLAG_READONLY);
+		}
+	}
+}
+
 int venus_msm_flush(struct venus_inst *inst, u32 flags)
 {
 	struct venus_core *core = inst->core;
 	struct device *dev = inst->session_type == VIDC_SESSION_TYPE_DEC ?
 			     core->dev_dec : core->dev_enc;
+	bool do_hfi;
 	u32 flush_type;
 	int ret = 0;
 
@@ -333,15 +367,41 @@ int venus_msm_flush(struct venus_inst *inst, u32 flags)
 		return -EINVAL;
 	}
 
+	guard(mutex)(&inst->ctx_q_lock);
+
 	mutex_lock(&inst->lock);
-	if (inst->state == INST_START) {
+	inst->msm_flushing = true;
+	do_hfi = inst->state == INST_START;
+	mutex_unlock(&inst->lock);
+
+	if (do_hfi) {
 		ret = pm_runtime_resume_and_get(dev);
 		if (!ret) {
+			/*
+			 * Wait outside inst->lock so venus_isr_thread cannot
+			 * deadlock in vdec_event_change() ahead of FLUSH_DONE.
+			 */
 			ret = hfi_session_flush(inst, flush_type, true);
 			pm_runtime_put_autosuspend(dev);
 		}
+		if (ret)
+			dev_warn_ratelimited(dev,
+					     "msm_vidc flush failed: ret=%d sess=%u flags=0x%x state=%u codec=%u err=%u\n",
+					     ret, inst->session_type, flags,
+					     inst->state, inst->codec_state,
+					     inst->error);
+	}
+
+	mutex_lock(&inst->lock);
+	inst->msm_flushing = false;
+	if (!ret) {
+		if (flags & VIDC_MSM_FLUSH_OUTPUT)
+			venus_msm_flush_queue(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+		if (flags & VIDC_MSM_FLUSH_CAPTURE)
+			venus_msm_flush_queue(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 	}
 	mutex_unlock(&inst->lock);
+
 	if (!ret)
 		venus_msm_event(inst, VIDC_MSM_EVENT_FLUSH_DONE, &flags, sizeof(flags));
 

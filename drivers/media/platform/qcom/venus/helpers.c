@@ -1488,7 +1488,8 @@ static void delayed_process_buf_func(struct work_struct *work)
 
 	if (!(inst->streamon_out & inst->streamon_cap))
 		goto unlock;
-	if (inst->core->msm_vidc && inst->codec_state == VENUS_DEC_STATE_DRC)
+	if (inst->core->msm_vidc &&
+	    (inst->codec_state == VENUS_DEC_STATE_DRC || inst->msm_flushing))
 		goto unlock;
 
 	list_for_each_entry_safe(buf, n, &inst->delayed_process, ref_list) {

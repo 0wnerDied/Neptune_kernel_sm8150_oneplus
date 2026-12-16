@@ -591,14 +591,19 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 	if (ret)
 		return ret;
 
+	guard(mutex)(&inst->ctx_q_lock);
 	mutex_lock(&inst->lock);
 
 	if (cmd->cmd == V4L2_DEC_CMD_STOP) {
+		bool can_drain = inst->streamon_out &&
+				 (inst->streamon_cap ||
+				  (inst->core->msm_vidc && inst->state == INST_START));
+
 		/*
 		 * Implement V4L2_DEC_CMD_STOP by enqueue an empty buffer on
 		 * decoder input to signal EOS.
 		 */
-		if (!(inst->streamon_out && inst->streamon_cap))
+		if (!can_drain)
 			goto unlock;
 
 		fdata.buffer_type = HFI_BUFFER_INPUT;
@@ -616,9 +621,13 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 
 		ret = hfi_session_process_buf(inst, &fdata);
 
-		if (!ret && inst->codec_state == VENUS_DEC_STATE_DECODING) {
-			inst->codec_state = VENUS_DEC_STATE_DRAIN;
-			inst->drain_active = true;
+		if (!ret) {
+			if (inst->codec_state == VENUS_DEC_STATE_DECODING) {
+				inst->codec_state = VENUS_DEC_STATE_DRAIN;
+				inst->drain_active = true;
+			} else if (inst->core->msm_vidc) {
+				inst->drain_active = true;
+			}
 		}
 	} else if (cmd->cmd == V4L2_DEC_CMD_START &&
 		   inst->codec_state == VENUS_DEC_STATE_STOPPED) {
@@ -887,8 +896,14 @@ static int vdec_output_conf(struct venus_inst *inst)
 		if (ret)
 			return ret;
 
-		if (bufreq.size > inst->output_buf_size)
+		if (bufreq.size > inst->output_buf_size) {
+			if (core->msm_vidc)
+				dev_warn_ratelimited(core->dev_dec,
+						     "vdec output size mismatch: fw=%u drv=%u %ux%u\n",
+						     bufreq.size, inst->output_buf_size,
+						     width, height);
 			return -EINVAL;
+		}
 
 		if (inst->dpb_fmt) {
 			ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT2,
@@ -896,8 +911,14 @@ static int vdec_output_conf(struct venus_inst *inst)
 			if (ret)
 				return ret;
 
-			if (bufreq.size > inst->output2_buf_size)
+			if (bufreq.size > inst->output2_buf_size) {
+				if (core->msm_vidc)
+					dev_warn_ratelimited(core->dev_dec,
+							     "vdec output2 size mismatch: fw=%u drv=%u %ux%u\n",
+							     bufreq.size, inst->output2_buf_size,
+							     width, height);
 				return -EINVAL;
+			}
 		}
 
 		if (inst->output2_buf_size) {
@@ -1152,17 +1173,21 @@ static int vdec_start_capture(struct venus_inst *inst)
 		return 0;
 	}
 
+	if (inst->core->msm_vidc && inst->reconfig &&
+	    inst->codec_state == VENUS_DEC_STATE_CAPTURE_SETUP)
+		goto reconfigure;
+
 	if (inst->codec_state != VENUS_DEC_STATE_STOPPED)
 		return 0;
 
 reconfigure:
 	ret = vdec_output_conf(inst);
 	if (ret)
-		return ret;
+		goto err;
 
 	ret = vdec_set_buffer_counts(inst);
 	if (ret)
-		return ret;
+		goto err;
 
 	ret = venus_helper_intbufs_realloc(inst);
 	if (ret)
@@ -1203,6 +1228,11 @@ reconfigure:
 free_dpb_bufs:
 	venus_helper_free_dpb_bufs(inst);
 err:
+	if (inst->core->msm_vidc)
+		dev_warn_ratelimited(inst->core->dev_dec,
+				     "%s failed: ret=%d state=%u codec=%u reconfig=%d %ux%u\n",
+				     __func__, ret, inst->state, inst->codec_state,
+				     inst->reconfig, inst->width, inst->height);
 	return ret;
 }
 
@@ -1210,6 +1240,8 @@ static int vdec_msm_continue(struct venus_inst *inst)
 {
 	struct vb2_queue *dst = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
 	int ret, pm_ret;
+
+	guard(mutex)(&inst->ctx_q_lock);
 
 	ret = vdec_pm_get(inst);
 	if (ret)
@@ -1236,6 +1268,11 @@ static int vdec_msm_continue(struct venus_inst *inst)
 	}
 
 unlock:
+	if (ret)
+		dev_warn_ratelimited(inst->core->dev_dec,
+				     "msm_vidc continue failed: ret=%d state=%u codec=%u reconfig=%d cap=%u\n",
+				     ret, inst->state, inst->codec_state,
+				     inst->reconfig, inst->streamon_cap);
 	mutex_unlock(&inst->lock);
 	pm_ret = vdec_pm_put(inst, true);
 	return ret ?: pm_ret;
@@ -1356,6 +1393,11 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 put_power:
 	vdec_pm_put(inst, false);
 error:
+	if (inst->core->msm_vidc)
+		dev_warn_ratelimited(inst->core->dev_dec,
+				     "%s failed: type=%u ret=%d state=%u codec=%u reconfig=%d %ux%u\n",
+				     __func__, q->type, ret, inst->state, inst->codec_state,
+				     inst->reconfig, inst->width, inst->height);
 	if (inst->state >= INST_LOAD_RESOURCES)
 		venus_secure_fail(inst);
 buffers_done:
