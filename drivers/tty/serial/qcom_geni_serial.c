@@ -1761,7 +1761,12 @@ static void qcom_geni_serial_set_termios(struct uart_port *uport,
 
 	if (termios->c_cflag & CRTSCTS) {
 		tx_trans_cfg &= ~UART_CTS_MASK;
-		port->manual_flow = false;
+		/*
+		 * The OnePlus 7 Bluetooth HAL drops RTS across a baud rate
+		 * change. Hold off the controller's reply until RTS rises
+		 * again, then let the hardware manage receive flow as usual.
+		 */
+		port->manual_flow = has_clock_ioctls;
 	} else {
 		tx_trans_cfg |= UART_CTS_MASK;
 		port->manual_flow = true;
