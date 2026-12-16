@@ -1,37 +1,58 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * SM8150 modem diagnostic heap, based on the Qualcomm DHMS v01 service.
+ * SM8150 modem dynamic heap sharing, based on the Qualcomm DHMS v01 service.
  * Copyright (c) 2013-2019, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/cleanup.h>
+#include <linux/dma-mapping.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/io.h>
 #include <linux/mm.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/qmi.h>
 
-#define MEMSHARE_SERVICE	0x34
-#define MEMSHARE_ALLOC		0x22
-#define MEMSHARE_FREE		0x23
-#define MEMSHARE_QUERY		0x24
-#define MEMSHARE_MAX_MSG	255
-#define MEMSHARE_MPSS		0
-#define MEMSHARE_DIAG		1
-#define MEMSHARE_ALIGN_4K	11
+#define MEMSHARE_SERVICE		0x34
+#define MEMSHARE_ALLOC			0x22
+#define MEMSHARE_FREE			0x23
+#define MEMSHARE_QUERY			0x24
+#define MEMSHARE_MAX_MSG		255
+#define MEMSHARE_MPSS			0
+#define MEMSHARE_GPS			0
+#define MEMSHARE_DIAG			1
+#define MEMSHARE_FTM			2
+#define MEMSHARE_MAX_CLIENTS		3
+#define MEMSHARE_MAX_BLOCKS		16
+#define MEMSHARE_ALIGN_4K		11
+#define MEMSHARE_MAX_ALIGN_1M		19
+#define MEMSHARE_MAX_DYNAMIC_SIZE	SZ_16M
 
 struct memshare_block {
 	u64 addr;
 	u32 size;
 };
 
+struct memshare_client {
+	void *vaddr;
+	dma_addr_t dma_addr;
+	size_t alloc_size;
+	u32 req_size;
+	u64 owners;
+	bool allotted;
+};
+
 struct memshare {
 	struct qmi_handle qmi;
 	struct device *dev;
-	struct memshare_block block;
-	u64 owners;
+	struct mutex lock; /* Serializes client heap allocations and frees. */
+	struct memshare_block diag;
+	u64 diag_owners;
+	struct memshare_client clients[MEMSHARE_MAX_CLIENTS];
 };
 
 struct memshare_req {
@@ -39,12 +60,14 @@ struct memshare_req {
 	u32 proc;
 	u32 sequence;
 	u32 size;
+	u8 alloc_contiguous_valid;
+	u8 alloc_contiguous;
+	u8 alignment_valid;
 	u32 alignment;
 	u32 count;
-	struct memshare_block block;
+	struct memshare_block blocks[MEMSHARE_MAX_BLOCKS];
 	u8 client_valid;
 	u8 proc_valid;
-	u8 sequence_valid;
 };
 
 struct memshare_resp {
@@ -53,7 +76,7 @@ struct memshare_resp {
 	u32 value;	/* Query size or allocation sequence number */
 	u8 block_valid;
 	u32 count;
-	struct memshare_block block;
+	struct memshare_block blocks[MEMSHARE_MAX_BLOCKS];
 };
 
 #define MEMSHARE_FIELD(type, tag, kind, width, member) \
@@ -73,13 +96,16 @@ static const struct qmi_elem_info memshare_block_ei[] = {
 	  .elem_size = sizeof(u8), .offset = offsetof(struct type, count) }
 
 #define MEMSHARE_BLOCK(type, tag) \
-	{ .data_type = QMI_STRUCT, .tlv_type = tag, .elem_len = 1, \
-	  .elem_size = sizeof(struct memshare_block), .array_type = VAR_LEN_ARRAY, \
-	  .offset = offsetof(struct type, block), .ei_array = memshare_block_ei }
+	{ .data_type = QMI_STRUCT, .tlv_type = tag, \
+	  .elem_len = MEMSHARE_MAX_BLOCKS, \
+	  .elem_size = sizeof(struct memshare_block), \
+	  .array_type = VAR_LEN_ARRAY, \
+	  .offset = offsetof(struct type, blocks), \
+	  .ei_array = memshare_block_ei }
 
 static const struct qmi_elem_info memshare_query_ei[] = {
-	MEMSHARE_FIELD(memshare_req, 0x01, QMI_OPT_FLAG, u8, client_valid),
 	MEMSHARE_FIELD(memshare_req, 0x01, QMI_UNSIGNED_4_BYTE, u32, client),
+	MEMSHARE_FIELD(memshare_req, 0x10, QMI_OPT_FLAG, u8, proc_valid),
 	MEMSHARE_FIELD(memshare_req, 0x10, QMI_UNSIGNED_4_BYTE, u32, proc),
 	{}
 };
@@ -87,10 +113,11 @@ static const struct qmi_elem_info memshare_query_ei[] = {
 static const struct qmi_elem_info memshare_alloc_ei[] = {
 	MEMSHARE_FIELD(memshare_req, 0x01, QMI_UNSIGNED_4_BYTE, u32, size),
 	MEMSHARE_FIELD(memshare_req, 0x02, QMI_UNSIGNED_4_BYTE, u32, client),
-	MEMSHARE_FIELD(memshare_req, 0x03, QMI_OPT_FLAG, u8, proc_valid),
 	MEMSHARE_FIELD(memshare_req, 0x03, QMI_UNSIGNED_4_BYTE, u32, proc),
-	MEMSHARE_FIELD(memshare_req, 0x04, QMI_OPT_FLAG, u8, sequence_valid),
 	MEMSHARE_FIELD(memshare_req, 0x04, QMI_UNSIGNED_4_BYTE, u32, sequence),
+	MEMSHARE_FIELD(memshare_req, 0x10, QMI_OPT_FLAG, u8, alloc_contiguous_valid),
+	MEMSHARE_FIELD(memshare_req, 0x10, QMI_UNSIGNED_1_BYTE, u8, alloc_contiguous),
+	MEMSHARE_FIELD(memshare_req, 0x11, QMI_OPT_FLAG, u8, alignment_valid),
 	MEMSHARE_FIELD(memshare_req, 0x11, QMI_UNSIGNED_4_BYTE, u32, alignment),
 	{}
 };
@@ -100,6 +127,7 @@ static const struct qmi_elem_info memshare_free_ei[] = {
 	MEMSHARE_BLOCK(memshare_req, 0x01),
 	MEMSHARE_FIELD(memshare_req, 0x10, QMI_OPT_FLAG, u8, client_valid),
 	MEMSHARE_FIELD(memshare_req, 0x10, QMI_UNSIGNED_4_BYTE, u32, client),
+	MEMSHARE_FIELD(memshare_req, 0x11, QMI_OPT_FLAG, u8, proc_valid),
 	MEMSHARE_FIELD(memshare_req, 0x11, QMI_UNSIGNED_4_BYTE, u32, proc),
 	{}
 };
@@ -121,6 +149,113 @@ static const struct qmi_elem_info memshare_resp_ei[] = {
 	{}
 };
 
+static int memshare_assign_range(phys_addr_t addr, size_t size, u64 *owners,
+				 u32 vmid, int perms)
+{
+	const struct qcom_scm_vmperm perm = {
+		.vmid = vmid,
+		.perm = perms,
+	};
+	int ret;
+
+	ret = qcom_scm_assign_mem(addr, size, owners, &perm, 1);
+	return ret > 0 ? -EIO : ret;
+}
+
+static int memshare_release_dynamic(struct memshare *ms, u32 client_id)
+{
+	struct memshare_client *client = &ms->clients[client_id];
+	int ret;
+
+	if (!client->allotted)
+		return 0;
+
+	ret = memshare_assign_range(client->dma_addr, client->alloc_size,
+				    &client->owners, QCOM_SCM_VMID_HLOS,
+				    QCOM_SCM_PERM_RWX);
+	if (ret) {
+		dev_err(ms->dev,
+			"failed to reclaim client %u heap %pad (%zu bytes): %d\n",
+			client_id, &client->dma_addr, client->alloc_size, ret);
+		return ret;
+	}
+
+	dma_free_attrs(ms->dev, client->alloc_size, client->vaddr,
+		       client->dma_addr, DMA_ATTR_NO_KERNEL_MAPPING);
+	memset(client, 0, sizeof(*client));
+	return 0;
+}
+
+static size_t memshare_align_bytes(const struct memshare_req *req)
+{
+	if (!req->alignment_valid || req->alignment <= MEMSHARE_ALIGN_4K)
+		return PAGE_SIZE;
+	if (req->alignment > MEMSHARE_MAX_ALIGN_1M)
+		return SZ_1M;
+	return BIT_ULL(req->alignment + 1);
+}
+
+static int memshare_alloc_dynamic(struct memshare *ms, u32 client_id,
+				  const struct memshare_req *req,
+				  struct memshare_block *out)
+{
+	struct memshare_client *client = &ms->clients[client_id];
+	size_t align = memshare_align_bytes(req);
+	size_t alloc_size;
+	dma_addr_t dma_addr;
+	void *vaddr;
+	u64 owners;
+	int ret;
+
+	if (req->size > MEMSHARE_MAX_DYNAMIC_SIZE)
+		return -ENOMEM;
+
+	alloc_size = max_t(size_t, PAGE_ALIGN(req->size), align);
+
+	if (client->allotted) {
+		if (alloc_size <= client->alloc_size &&
+		    IS_ALIGNED(client->dma_addr, align)) {
+			client->req_size = req->size;
+			out->addr = client->dma_addr;
+			out->size = client->req_size;
+			return 0;
+		}
+		ret = memshare_release_dynamic(ms, client_id);
+		if (ret)
+			return ret;
+	}
+
+	vaddr = dma_alloc_attrs(ms->dev, alloc_size, &dma_addr, GFP_KERNEL,
+				DMA_ATTR_NO_KERNEL_MAPPING);
+	if (!vaddr)
+		return -ENOMEM;
+
+	owners = BIT_ULL(QCOM_SCM_VMID_HLOS);
+	ret = memshare_assign_range(dma_addr, alloc_size, &owners,
+				    QCOM_SCM_VMID_MSS_MSA, QCOM_SCM_PERM_RW);
+	if (ret) {
+		dev_err(ms->dev,
+			"failed to assign client %u heap %pad (%zu bytes): %d\n",
+			client_id, &dma_addr, alloc_size, ret);
+		dma_free_attrs(ms->dev, alloc_size, vaddr, dma_addr,
+			       DMA_ATTR_NO_KERNEL_MAPPING);
+		return ret;
+	}
+
+	client->vaddr = vaddr;
+	client->dma_addr = dma_addr;
+	client->alloc_size = alloc_size;
+	client->req_size = req->size;
+	client->owners = owners;
+	client->allotted = true;
+
+	out->addr = dma_addr;
+	out->size = req->size;
+	dev_info(ms->dev, "allocated %u bytes (%zu mapped) at %pad for client %u\n",
+		 req->size, alloc_size, &dma_addr, client_id);
+	return 0;
+}
+
 static void memshare_reply(struct memshare *ms, struct sockaddr_qrtr *sq,
 			   struct qmi_txn *txn, u16 msg, struct memshare_resp *resp)
 {
@@ -137,9 +272,6 @@ static void memshare_reply(struct memshare *ms, struct sockaddr_qrtr *sq,
 				memshare_resp_ei, resp);
 	if (ret < 0)
 		dev_err_ratelimited(ms->dev, "QMI response %#x failed: %zd\n", msg, ret);
-	else if (resp->block_valid)
-		dev_notice_once(ms->dev, "sent %u-byte diagnostic heap reply to modem\n",
-				ms->block.size);
 }
 
 static void memshare_query(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
@@ -149,13 +281,14 @@ static void memshare_query(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
 	const struct memshare_req *req = decoded;
 	struct memshare_resp resp = {};
 
-	if (!req->client_valid || req->proc != MEMSHARE_MPSS) {
+	if ((req->proc_valid && req->proc != MEMSHARE_MPSS) ||
+	    req->client >= MEMSHARE_MAX_CLIENTS) {
 		resp.status.error = QMI_ERR_INVALID_ID_V01;
 	} else {
-		/* The GPS and FTM clients have no guaranteed heap on SM8150. */
+		/* Only DIAG has a guaranteed boot-time heap on SM8150. */
 		resp.value_valid = 1;
 		if (req->client == MEMSHARE_DIAG)
-			resp.value = ms->block.size;
+			resp.value = ms->diag.size;
 	}
 
 	memshare_reply(ms, sq, txn, MEMSHARE_QUERY, &resp);
@@ -168,21 +301,67 @@ static void memshare_alloc(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
 	const struct memshare_req *req = decoded;
 	struct memshare_resp resp = {};
 
-	if (!req->proc_valid || !req->sequence_valid || !req->size) {
+	if (!req->size) {
 		resp.status.error = QMI_ERR_MALFORMED_MSG_V01;
-	} else if (req->client != MEMSHARE_DIAG || req->proc != MEMSHARE_MPSS) {
+		goto out;
+	}
+	if (req->proc != MEMSHARE_MPSS || req->client >= MEMSHARE_MAX_CLIENTS) {
 		resp.status.error = QMI_ERR_INVALID_ID_V01;
-	} else if (req->size > ms->block.size || req->alignment > MEMSHARE_ALIGN_4K) {
-		resp.status.error = QMI_ERR_NO_MEMORY_V01;
-	} else {
-		resp.value_valid = 1;
-		resp.value = req->sequence;
-		resp.block_valid = 1;
-		resp.count = 1;
-		resp.block = ms->block;
+		goto out;
 	}
 
+	scoped_guard(mutex, &ms->lock) {
+		if (req->client == MEMSHARE_DIAG) {
+			if (req->size > ms->diag.size ||
+			    !IS_ALIGNED(ms->diag.addr, memshare_align_bytes(req))) {
+				resp.status.error = QMI_ERR_NO_MEMORY_V01;
+			} else {
+				resp.value_valid = 1;
+				resp.value = req->sequence;
+				resp.block_valid = 1;
+				resp.count = 1;
+				resp.blocks[0] = ms->diag;
+				dev_notice_once(ms->dev,
+						"sent %u-byte diagnostic heap reply to modem\n",
+						ms->diag.size);
+			}
+		} else {
+			struct memshare_block blk = {};
+
+			if (memshare_alloc_dynamic(ms, req->client, req, &blk)) {
+				resp.status.error = QMI_ERR_NO_MEMORY_V01;
+			} else {
+				resp.value_valid = 1;
+				resp.value = req->sequence;
+				resp.block_valid = 1;
+				resp.count = 1;
+				resp.blocks[0] = blk;
+			}
+		}
+	}
+
+out:
 	memshare_reply(ms, sq, txn, MEMSHARE_ALLOC, &resp);
+}
+
+static int memshare_match_free_client(struct memshare *ms,
+				      const struct memshare_req *req)
+{
+	u32 i;
+
+	if (req->client_valid)
+		return req->client < MEMSHARE_MAX_CLIENTS ? req->client : -EINVAL;
+
+	if (req->blocks[0].addr == ms->diag.addr)
+		return MEMSHARE_DIAG;
+
+	for (i = 0; i < MEMSHARE_MAX_CLIENTS; i++) {
+		if (i != MEMSHARE_DIAG && ms->clients[i].allotted &&
+		    ms->clients[i].dma_addr == req->blocks[0].addr)
+			return i;
+	}
+
+	return -EINVAL;
 }
 
 static void memshare_free(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
@@ -191,14 +370,35 @@ static void memshare_free(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
 	struct memshare *ms = container_of(qmi, struct memshare, qmi);
 	const struct memshare_req *req = decoded;
 	struct memshare_resp resp = {};
+	int client_id;
 
-	/* A guaranteed heap remains assigned across frees and modem restarts. */
-	if (req->proc != MEMSHARE_MPSS ||
-	    (req->client_valid && req->client != MEMSHARE_DIAG) ||
-	    req->count != 1 || req->block.addr != ms->block.addr ||
-	    req->block.size != ms->block.size)
+	if ((req->proc_valid && req->proc != MEMSHARE_MPSS) ||
+	    req->count != 1) {
 		resp.status.error = QMI_ERR_INVALID_ID_V01;
+		goto out;
+	}
 
+	scoped_guard(mutex, &ms->lock) {
+		client_id = memshare_match_free_client(ms, req);
+		if (client_id < 0) {
+			resp.status.error = QMI_ERR_INVALID_ID_V01;
+		} else if (client_id == MEMSHARE_DIAG) {
+			/* Keep the guaranteed DIAG heap assigned across frees. */
+			if (req->blocks[0].addr != ms->diag.addr ||
+			    req->blocks[0].size != ms->diag.size)
+				resp.status.error = QMI_ERR_INVALID_ID_V01;
+		} else {
+			struct memshare_client *client = &ms->clients[client_id];
+
+			if (!client->allotted ||
+			    req->blocks[0].addr != client->dma_addr)
+				resp.status.error = QMI_ERR_INVALID_ID_V01;
+			else if (memshare_release_dynamic(ms, client_id))
+				resp.status.error = QMI_ERR_INTERNAL_V01;
+		}
+	}
+
+out:
 	memshare_reply(ms, sq, txn, MEMSHARE_FREE, &resp);
 }
 
@@ -225,24 +425,21 @@ static const struct qmi_msg_handler memshare_handlers[] = {
 	{}
 };
 
-static int memshare_assign(struct memshare *ms, u32 vmid)
-{
-	const struct qcom_scm_vmperm perm = {
-		.vmid = vmid,
-		.perm = QCOM_SCM_PERM_RW,
-	};
-	int ret;
-
-	ret = qcom_scm_assign_mem(ms->block.addr, ms->block.size, &ms->owners, &perm, 1);
-	return ret > 0 ? -EIO : ret;
-}
-
 static void memshare_reclaim(void *data)
 {
 	struct memshare *ms = data;
+	u32 i;
 	int ret;
 
-	ret = memshare_assign(ms, QCOM_SCM_VMID_HLOS);
+	guard(mutex)(&ms->lock);
+	for (i = 0; i < MEMSHARE_MAX_CLIENTS; i++) {
+		if (i != MEMSHARE_DIAG)
+			memshare_release_dynamic(ms, i);
+	}
+
+	ret = memshare_assign_range(ms->diag.addr, ms->diag.size,
+				    &ms->diag_owners, QCOM_SCM_VMID_HLOS,
+				    QCOM_SCM_PERM_RWX);
 	if (ret)
 		dev_err(ms->dev, "failed to reclaim diagnostic heap: %d\n", ret);
 }
@@ -266,14 +463,19 @@ static int memshare_probe(struct platform_device *pdev)
 	    of_property_read_bool(dev->of_node, "reusable"))
 		return dev_err_probe(dev, -EINVAL, "invalid diagnostic heap\n");
 
+	ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to set DMA mask\n");
+
 	ms = devm_kzalloc(dev, sizeof(*ms), GFP_KERNEL);
 	if (!ms)
 		return -ENOMEM;
 
 	ms->dev = dev;
-	ms->owners = BIT_ULL(QCOM_SCM_VMID_HLOS);
-	ms->block.addr = rmem->base;
-	ms->block.size = rmem->size;
+	mutex_init(&ms->lock);
+	ms->diag_owners = BIT_ULL(QCOM_SCM_VMID_HLOS);
+	ms->diag.addr = rmem->base;
+	ms->diag.size = rmem->size;
 
 	base = ioremap_wc(rmem->base, rmem->size);
 	if (!base)
@@ -283,7 +485,9 @@ static int memshare_probe(struct platform_device *pdev)
 	wmb();
 	iounmap(base);
 
-	ret = memshare_assign(ms, QCOM_SCM_VMID_MSS_MSA);
+	ret = memshare_assign_range(ms->diag.addr, ms->diag.size,
+				    &ms->diag_owners, QCOM_SCM_VMID_MSS_MSA,
+				    QCOM_SCM_PERM_RW);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to assign diagnostic heap\n");
 
