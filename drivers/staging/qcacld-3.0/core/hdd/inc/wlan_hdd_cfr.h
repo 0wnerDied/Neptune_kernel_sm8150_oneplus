@@ -52,7 +52,8 @@ wlan_hdd_cfg80211_peer_cfr_capture_cfg(struct wiphy *wiphy,
 	.info.subcmd = QCA_NL80211_VENDOR_SUBCMD_PEER_CFR_CAPTURE_CFG, \
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV | \
 			WIPHY_VENDOR_CMD_NEED_NETDEV, \
-	.doit = wlan_hdd_cfg80211_peer_cfr_capture_cfg \
+	.doit = wlan_hdd_cfg80211_peer_cfr_capture_cfg, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },
 #else
 #define FEATURE_CFR_VENDOR_COMMANDS

@@ -38,7 +38,8 @@
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV | \
 		 WIPHY_VENDOR_CMD_NEED_NETDEV | \
 		 WIPHY_VENDOR_CMD_NEED_RUNNING, \
-	.doit = wlan_cfg80211_set_interop_issues_ap_config \
+	.doit = wlan_cfg80211_set_interop_issues_ap_config, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },
 
 #define FEATURE_INTEROP_ISSUES_AP_VENDOR_COMMANDS_INDEX \

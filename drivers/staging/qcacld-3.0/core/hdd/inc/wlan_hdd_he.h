@@ -122,7 +122,8 @@ int wlan_hdd_cfg80211_get_he_cap(struct wiphy *wiphy,
 	.info.subcmd = QCA_NL80211_VENDOR_SUBCMD_GET_HE_CAPABILITIES,	\
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV |				\
 		 WIPHY_VENDOR_CMD_NEED_NETDEV,				\
-	.doit = wlan_hdd_cfg80211_get_he_cap				\
+	.doit = wlan_hdd_cfg80211_get_he_cap, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },
 
 #else

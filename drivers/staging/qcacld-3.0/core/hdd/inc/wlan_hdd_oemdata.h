@@ -271,7 +271,8 @@ int wlan_hdd_cfg80211_oem_data_handler(struct wiphy *wiphy,
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV |                   \
 		WIPHY_VENDOR_CMD_NEED_NETDEV |                  \
 		WIPHY_VENDOR_CMD_NEED_RUNNING,                  \
-	.doit = wlan_hdd_cfg80211_oem_data_handler              \
+	.doit = wlan_hdd_cfg80211_oem_data_handler, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },
 #else
 #define FEATURE_OEM_DATA_VENDOR_COMMANDS

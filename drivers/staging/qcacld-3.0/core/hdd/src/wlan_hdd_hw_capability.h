@@ -49,7 +49,8 @@ int wlan_hdd_cfg80211_get_hw_capability(struct wiphy *wiphy,
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV |			\
 		WIPHY_VENDOR_CMD_NEED_NETDEV |			\
 		WIPHY_VENDOR_CMD_NEED_RUNNING,			\
-	.doit = wlan_hdd_cfg80211_get_hw_capability			\
+	.doit = wlan_hdd_cfg80211_get_hw_capability, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },
 #else /* FEATURE_HW_CAPABILITY */
 #define FEATURE_HW_CAPABILITY_COMMANDS

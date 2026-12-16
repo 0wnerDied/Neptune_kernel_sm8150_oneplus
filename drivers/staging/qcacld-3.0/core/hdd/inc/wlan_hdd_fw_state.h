@@ -47,7 +47,8 @@ int wlan_hdd_cfg80211_get_fw_state(struct wiphy *wiphy,
 	.info.subcmd = QCA_NL80211_VENDOR_SUBCMD_GET_FW_STATE,		\
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV |				\
 		WIPHY_VENDOR_CMD_NEED_NETDEV,				\
-	.doit = wlan_hdd_cfg80211_get_fw_state				\
+	.doit = wlan_hdd_cfg80211_get_fw_state, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },
 #else /* FEATURE_FW_STATE */
 #define FEATURE_FW_STATE_COMMANDS

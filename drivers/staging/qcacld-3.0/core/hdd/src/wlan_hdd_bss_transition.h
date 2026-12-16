@@ -51,7 +51,8 @@ wlan_hdd_cfg80211_fetch_bss_transition_status(struct wiphy *wiphy,
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV |				\
 		 WIPHY_VENDOR_CMD_NEED_NETDEV |				\
 		 WIPHY_VENDOR_CMD_NEED_RUNNING,				\
-	.doit = wlan_hdd_cfg80211_fetch_bss_transition_status		\
+	.doit = wlan_hdd_cfg80211_fetch_bss_transition_status, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },
 #else /* FEATURE_BSS_TRANSITION */
 #define FEATURE_BSS_TRANSITION_VENDOR_COMMANDS

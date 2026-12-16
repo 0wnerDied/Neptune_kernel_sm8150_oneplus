@@ -67,7 +67,8 @@ int32_t hdd_cfg80211_get_sta_info_cmd(struct wiphy *wiphy,
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV |				\
 		WIPHY_VENDOR_CMD_NEED_NETDEV |				\
 		WIPHY_VENDOR_CMD_NEED_RUNNING,				\
-	.doit = hdd_cfg80211_get_station_cmd				\
+	.doit = hdd_cfg80211_get_station_cmd, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },									\
 {									\
 	.info.vendor_id = QCA_NL80211_VENDOR_ID,			\
@@ -75,7 +76,8 @@ int32_t hdd_cfg80211_get_sta_info_cmd(struct wiphy *wiphy,
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV |				\
 	WIPHY_VENDOR_CMD_NEED_NETDEV |					\
 	WIPHY_VENDOR_CMD_NEED_RUNNING,					\
-	.doit = hdd_cfg80211_get_sta_info_cmd,				\
+	.doit = hdd_cfg80211_get_sta_info_cmd, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },
 #else /* FEATURE_STATION_INFO */
 #define FEATURE_STATION_INFO_VENDOR_COMMANDS

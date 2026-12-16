@@ -386,7 +386,7 @@ stop_close_pre_cac_adapter:
 	qdf_mem_free(pre_cac_adapter->session.ap.beacon);
 	pre_cac_adapter->session.ap.beacon = NULL;
 close_pre_cac_adapter:
-	hdd_close_adapter(hdd_ctx, pre_cac_adapter, false);
+	hdd_close_adapter(hdd_ctx, pre_cac_adapter, true);
 release_intf_addr_and_return_failure:
 	/*
 	 * Release the interface address as the adapter

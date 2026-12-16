@@ -50,7 +50,8 @@ int wlan_hdd_cfg80211_set_limit_offchan_param(struct wiphy *wiphy,
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV |			\
 		WIPHY_VENDOR_CMD_NEED_NETDEV |			\
 		WIPHY_VENDOR_CMD_NEED_RUNNING,			\
-	.doit = wlan_hdd_cfg80211_set_limit_offchan_param	\
+	.doit = wlan_hdd_cfg80211_set_limit_offchan_param, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },
 #else /* FEATURE_ACTIVE_TOS */
 #define FEATURE_ACTIVE_TOS_VENDOR_COMMANDS

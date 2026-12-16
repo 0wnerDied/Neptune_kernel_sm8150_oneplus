@@ -57,7 +57,8 @@ int wlan_hdd_cfg80211_nan_ext_request(struct wiphy *wiphy,
 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |                   \
 			 WIPHY_VENDOR_CMD_NEED_NETDEV |                 \
 			 WIPHY_VENDOR_CMD_NEED_RUNNING,                 \
-		.doit = wlan_hdd_cfg80211_nan_ext_request               \
+		.doit = wlan_hdd_cfg80211_nan_ext_request, \
+		.policy = VENDOR_CMD_LIBERAL_DATA, \
 	},								\
 	{                                                               \
 		.info.vendor_id = QCA_NL80211_VENDOR_ID,                \
@@ -65,7 +66,8 @@ int wlan_hdd_cfg80211_nan_ext_request(struct wiphy *wiphy,
 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |                   \
 			WIPHY_VENDOR_CMD_NEED_NETDEV |                  \
 			WIPHY_VENDOR_CMD_NEED_RUNNING,                  \
-		.doit = wlan_hdd_cfg80211_process_ndp_cmd               \
+		.doit = wlan_hdd_cfg80211_process_ndp_cmd, \
+		.policy = VENDOR_CMD_LIBERAL_DATA, \
 	},
 #else /* WLAN_FEATURE_NAN */
 #define FEATURE_NAN_VENDOR_COMMANDS

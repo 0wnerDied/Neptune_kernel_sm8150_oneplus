@@ -64,7 +64,8 @@ void hdd_beacon_recv_pause_indication(hdd_handle_t hdd_handle,
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV |				\
 		 WIPHY_VENDOR_CMD_NEED_NETDEV |				\
 		 WIPHY_VENDOR_CMD_NEED_RUNNING,				\
-	.doit = wlan_hdd_cfg80211_bcn_rcv_op\
+	.doit = wlan_hdd_cfg80211_bcn_rcv_op, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },
 
 #define BCN_RECV_FEATURE_VENDOR_EVENTS			\

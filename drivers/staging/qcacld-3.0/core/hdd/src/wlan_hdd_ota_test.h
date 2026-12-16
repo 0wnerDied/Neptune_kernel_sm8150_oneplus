@@ -47,7 +47,8 @@ int wlan_hdd_cfg80211_set_ota_test(struct wiphy *wiphy,
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV |			\
 			 WIPHY_VENDOR_CMD_NEED_NETDEV |		\
 			 WIPHY_VENDOR_CMD_NEED_RUNNING,		\
-	.doit = wlan_hdd_cfg80211_set_ota_test			\
+	.doit = wlan_hdd_cfg80211_set_ota_test, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },
 #else /* FEATURE_OTA_TEST */
 #define FEATURE_OTA_TEST_VENDOR_COMMANDS

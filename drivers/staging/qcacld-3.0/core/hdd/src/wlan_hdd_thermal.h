@@ -55,7 +55,8 @@ QDF_STATUS hdd_restore_thermal_mitigation_config(struct hdd_context *hdd_ctx);
 	.info.vendor_id = QCA_NL80211_VENDOR_ID,		\
 	.info.subcmd = QCA_NL80211_VENDOR_SUBCMD_THERMAL_CMD,	\
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV,			\
-	.doit = wlan_hdd_cfg80211_set_thermal_mitigation_policy	\
+	.doit = wlan_hdd_cfg80211_set_thermal_mitigation_policy, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },
 #else
 #define FEATURE_THERMAL_VENDOR_COMMANDS

@@ -61,7 +61,8 @@ int wlan_hdd_cfg80211_txpower_scale_decr_db(struct wiphy *wiphy,
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV |				\
 			 WIPHY_VENDOR_CMD_NEED_NETDEV |			\
 			 WIPHY_VENDOR_CMD_NEED_RUNNING,			\
-	.doit = wlan_hdd_cfg80211_txpower_scale				\
+	.doit = wlan_hdd_cfg80211_txpower_scale, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },									\
 {									\
 	.info.vendor_id = QCA_NL80211_VENDOR_ID,			\
@@ -70,7 +71,8 @@ int wlan_hdd_cfg80211_txpower_scale_decr_db(struct wiphy *wiphy,
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV |				\
 			 WIPHY_VENDOR_CMD_NEED_NETDEV |			\
 			 WIPHY_VENDOR_CMD_NEED_RUNNING,			\
-	.doit = wlan_hdd_cfg80211_txpower_scale_decr_db			\
+	.doit = wlan_hdd_cfg80211_txpower_scale_decr_db, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },
 #else /* FEATURE_TX_POWER */
 #define FEATURE_TX_POWER_VENDOR_COMMANDS

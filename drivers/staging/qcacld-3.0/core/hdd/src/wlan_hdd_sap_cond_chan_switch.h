@@ -51,7 +51,8 @@ int wlan_hdd_cfg80211_conditional_chan_switch(struct wiphy *wiphy,
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV |				\
 			WIPHY_VENDOR_CMD_NEED_NETDEV |			\
 			WIPHY_VENDOR_CMD_NEED_RUNNING,			\
-	.doit = wlan_hdd_cfg80211_conditional_chan_switch		\
+	.doit = wlan_hdd_cfg80211_conditional_chan_switch, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },
 #else /* FEATURE_SAP_COND_CHAN_SWITCH */
 #define FEATURE_SAP_COND_CHAN_SWITCH_VENDOR_COMMANDS

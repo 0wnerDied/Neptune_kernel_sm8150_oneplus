@@ -48,7 +48,8 @@ int wlan_hdd_cfg80211_set_coex_config(struct wiphy *wiphy,
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV |			\
 		WIPHY_VENDOR_CMD_NEED_NETDEV |			\
 		WIPHY_VENDOR_CMD_NEED_RUNNING,			\
-	.doit = wlan_hdd_cfg80211_set_coex_config			\
+	.doit = wlan_hdd_cfg80211_set_coex_config, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },
 #else /* FEATURE_COEX_CONFIG */
 #define FEATURE_COEX_CONFIG_COMMANDS

@@ -65,7 +65,8 @@ void hdd_rssi_threshold_breached(hdd_handle_t hdd_handle,
 	.flags = WIPHY_VENDOR_CMD_NEED_WDEV |			\
 		WIPHY_VENDOR_CMD_NEED_NETDEV |			\
 		WIPHY_VENDOR_CMD_NEED_RUNNING,			\
-	.doit = wlan_hdd_cfg80211_monitor_rssi			\
+	.doit = wlan_hdd_cfg80211_monitor_rssi, \
+	.policy = VENDOR_CMD_LIBERAL_DATA, \
 },
 
 #else /* FEATURE_RSSI_MONITOR */
