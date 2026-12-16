@@ -17943,6 +17943,9 @@ static int nl80211_vendor_check_policy(const struct wiphy_vendor_command *vcmd,
 				       struct nlattr *attr,
 				       struct netlink_ext_ack *extack)
 {
+	if (vcmd->policy == VENDOR_CMD_LIBERAL_DATA)
+		return 0;
+
 	if (vcmd->policy == VENDOR_CMD_RAW_DATA) {
 		if (attr->nla_type & NLA_F_NESTED) {
 			NL_SET_ERR_MSG_ATTR(extack, attr,
@@ -19528,6 +19531,10 @@ nl80211_epcs_cfg(struct sk_buff *skb, struct genl_info *info)
 	SELECTOR(__sel, WIPHY_CLEAR,			\
 		 NL80211_FLAG_NEED_WIPHY |		\
 		 NL80211_FLAG_CLEAR_SKB)		\
+	SELECTOR(__sel, WIPHY_RTNL_CLEAR,		\
+		 NL80211_FLAG_NEED_WIPHY |		\
+		 NL80211_FLAG_NEED_RTNL |		\
+		 NL80211_FLAG_CLEAR_SKB)		\
 	SELECTOR(__sel, WDEV_UP_RTNL_NOMTX,		\
 		 NL80211_FLAG_NEED_WDEV_UP |		\
 		 NL80211_FLAG_NO_WIPHY_MTX |		\
@@ -20485,6 +20492,7 @@ static const struct genl_small_ops nl80211_small_ops[] = {
 		.dumpit = nl80211_vendor_cmd_dump,
 		.flags = GENL_UNS_ADMIN_PERM,
 		.internal_flags = IFLAGS(NL80211_FLAG_NEED_WIPHY |
+					 NL80211_FLAG_NEED_RTNL |
 					 NL80211_FLAG_CLEAR_SKB),
 	},
 	{
