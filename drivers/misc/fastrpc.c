@@ -407,9 +407,18 @@ struct fastrpc_user {
 	struct kref refcount;
 };
 
+struct fastrpc_remote_heap_state {
+	phys_addr_t addr;
+	u64 size;
+	u64 vmids;
+	bool assigned;
+};
+
 static DEFINE_MUTEX(fastrpc_legacy_lock);
 static struct fastrpc_channel_ctx *fastrpc_legacy_channels[CDSP_DOMAIN_ID + 1];
 static bool fastrpc_legacy_enabled;
+static DEFINE_MUTEX(fastrpc_remote_heap_lock);
+static struct fastrpc_remote_heap_state fastrpc_remote_heaps[GDSP_DOMAIN_ID + 1];
 static struct kmem_cache *fastrpc_ctx_cache;
 static struct workqueue_struct *fastrpc_workqueue;
 
@@ -3690,11 +3699,37 @@ static const struct fastrpc_soc_data sm8150_sdsp_soc_data = {
 	.iova_has_sid = true,
 };
 
+static u64 fastrpc_vmids_mask(const struct qcom_scm_vmperm *vmperms, int vmcount)
+{
+	u64 mask = 0;
+	int i;
+
+	for (i = 0; i < vmcount; i++)
+		mask |= BIT_ULL(vmperms[i].vmid);
+
+	return mask;
+}
+
+static bool fastrpc_remote_heap_shared(u32 domain_id, u64 vmids)
+{
+	u64 owned = BIT_ULL(QCOM_SCM_VMID_HLOS);
+
+	if (domain_id == ADSP_DOMAIN_ID)
+		owned |= BIT_ULL(QCOM_SCM_VMID_ADSP_Q6);
+	else if (domain_id == SDSP_DOMAIN_ID)
+		owned |= BIT_ULL(QCOM_SCM_VMID_SSC_Q6);
+	else
+		return false;
+
+	return (vmids & ~owned) != 0;
+}
+
 static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
 				     struct device *rdev, u32 domain_id)
 {
+	struct fastrpc_remote_heap_state *state;
 	struct resource res;
-	u64 src_perms;
+	u64 size, dst_perms, src_perms;
 	int err;
 
 	/* Only SDSP and ADSP domains use a reserved remote heap region */
@@ -3711,6 +3746,8 @@ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
 		return 0;
 	}
 
+	size = resource_size(&res);
+
 	/*
 	 * Audio PD (ADSP) is a static PD: cache the region so its lifetime
 	 * is tied to the rpmsg channel instead of being controlled by
@@ -3718,15 +3755,33 @@ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
 	 */
 	if (domain_id == ADSP_DOMAIN_ID) {
 		cctx->remote_heap_addr = res.start;
-		cctx->remote_heap_size = resource_size(&res);
+		cctx->remote_heap_size = size;
 	}
 
 	if (!cctx->vmcount)
 		return 0;
 
-	src_perms = BIT(QCOM_SCM_VMID_HLOS);
-	return qcom_scm_assign_mem(res.start, resource_size(&res), &src_perms,
+	dst_perms = fastrpc_vmids_mask(cctx->vmperms, cctx->vmcount);
+
+	guard(mutex)(&fastrpc_remote_heap_lock);
+	state = &fastrpc_remote_heaps[domain_id];
+	if (state->assigned && state->addr == res.start &&
+	    state->size == size && state->vmids == dst_perms)
+		return 0;
+
+	src_perms = (state->assigned && state->addr == res.start &&
+		     state->size == size) ?
+		    state->vmids : BIT_ULL(QCOM_SCM_VMID_HLOS);
+	err = qcom_scm_assign_mem(res.start, size, &src_perms,
 				  cctx->vmperms, cctx->vmcount);
+	if (err)
+		return err;
+
+	state->addr = res.start;
+	state->size = size;
+	state->vmids = dst_perms;
+	state->assigned = true;
+	return 0;
 }
 
 static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
@@ -3914,23 +3969,30 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 		misc_deregister(&cctx->secure_fdevice->miscdev);
 
 	if (cctx->remote_heap_size && cctx->vmcount) {
-		u64 src_perms = 0;
-		int err, i;
+		u64 src_perms = fastrpc_vmids_mask(cctx->vmperms, cctx->vmcount);
+		struct fastrpc_remote_heap_state *state;
 		struct qcom_scm_vmperm dst_perms;
+		int err;
 
-		for (i = 0; i < cctx->vmcount; i++)
-			src_perms |= BIT(cctx->vmperms[i].vmid);
+		scoped_guard(mutex, &fastrpc_remote_heap_lock) {
+			state = &fastrpc_remote_heaps[cctx->domain_id];
+			if (!fastrpc_remote_heap_shared(cctx->domain_id, src_perms)) {
+				dst_perms.vmid = QCOM_SCM_VMID_HLOS;
+				dst_perms.perm = QCOM_SCM_PERM_RWX;
 
-		dst_perms.vmid = QCOM_SCM_VMID_HLOS;
-		dst_perms.perm = QCOM_SCM_PERM_RWX;
-
-		err = qcom_scm_assign_mem(cctx->remote_heap_addr,
-					  cctx->remote_heap_size, &src_perms,
-					  &dst_perms, 1);
-		if (err)
-			dev_err(&rpdev->dev,
-				"Failed to assign memory back to HLOS: addr %pa size %#llx err %d\n",
-				&cctx->remote_heap_addr, cctx->remote_heap_size, err);
+				err = qcom_scm_assign_mem(cctx->remote_heap_addr,
+							  cctx->remote_heap_size,
+							  &src_perms, &dst_perms, 1);
+				if (err)
+					dev_err(&rpdev->dev,
+						"Failed to assign memory back to HLOS: addr %pa size %#llx err %d\n",
+						&cctx->remote_heap_addr,
+						cctx->remote_heap_size, err);
+				else if (state->addr == cctx->remote_heap_addr &&
+					 state->size == cctx->remote_heap_size)
+					state->assigned = false;
+			}
+		}
 	}
 
 	of_platform_depopulate(&rpdev->dev);
