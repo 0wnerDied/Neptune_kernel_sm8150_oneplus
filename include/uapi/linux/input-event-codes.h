@@ -952,7 +952,9 @@
 #define SW_PEN_INSERTED		0x0f  /* set = pen inserted */
 #define SW_MACHINE_COVER	0x10  /* set = cover closed */
 #define SW_USB_INSERT		0x11  /* set = USB audio device connected */
-#define SW_MAX			0x11
+#define SW_MICROPHONE2_INSERT	0x12  /* set = second headset microphone inserted */
+#define SW_UNSUPPORT_INSERT	0x13  /* set = unsupported headset inserted */
+#define SW_MAX			0x13
 #define SW_CNT			(SW_MAX+1)
 
 /*

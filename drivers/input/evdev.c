@@ -22,8 +22,10 @@
 #include <linux/input/mt.h>
 #include <linux/major.h>
 #include <linux/nospec.h>
+#include <linux/of.h>
 #include <linux/device.h>
 #include <linux/cdev.h>
+#include <linux/oneplus/sm8150.h>
 #include "input-compat.h"
 
 struct evdev {
@@ -1335,6 +1337,49 @@ static void evdev_cleanup(struct evdev *evdev)
 }
 
 /*
+ * OnePlus SM8150 init assigns sensor and motor access by event number. Keep
+ * those slots stable across asynchronous probe, deferred probe and rebind.
+ * Accessories and duplicate names must not consume a reserved slot.
+ */
+static int evdev_alloc_minor(const struct input_dev *dev)
+{
+	static const char * const oneplus_op7_pro_inputs[] = {
+		"qpnp_pon",
+		"oneplus,dc_mode",
+		"oneplus,fresh_rate",
+		"gf_input",
+		"qti-haptics",
+		"touchpanel",
+		"touchpanel_kpd",
+		"touchpanel_ps",
+		"elliptic_ultrasound_proximity",
+		"oneplus,brightness",
+		"gpio-keys",
+		"STM VL53L1 proximity sensor",
+		"motor",
+		"uinput-tri-state-key",
+		"sm8150-tavil-snd-card Headset Jack",
+		"sm8150-tavil-snd-card Button Jack",
+	};
+	const unsigned int reserved = ARRAY_SIZE(oneplus_op7_pro_inputs);
+	int slot, minor;
+
+	if (!oneplus_op7_pro_machine())
+		return input_get_new_minor(EVDEV_MINOR_BASE, EVDEV_MINORS, true);
+
+	if (dev->name && dev->id.bustype != BUS_USB && dev->id.bustype != BUS_BLUETOOTH) {
+		slot = match_string(oneplus_op7_pro_inputs, reserved, dev->name);
+		if (slot >= 0) {
+			minor = input_get_new_minor(EVDEV_MINOR_BASE + slot, 1, false);
+			if (minor != -ENOSPC)
+				return minor;
+		}
+	}
+
+	return input_get_new_minor(EVDEV_MINOR_BASE + reserved, EVDEV_MINORS - reserved, true);
+}
+
+/*
  * Create new evdev device. Note that input core serializes calls
  * to connect and disconnect.
  */
@@ -1346,7 +1391,7 @@ static int evdev_connect(struct input_handler *handler, struct input_dev *dev,
 	int dev_no;
 	int error;
 
-	minor = input_get_new_minor(EVDEV_MINOR_BASE, EVDEV_MINORS, true);
+	minor = evdev_alloc_minor(dev);
 	if (minor < 0) {
 		error = minor;
 		pr_err("failed to reserve new minor: %d\n", error);
