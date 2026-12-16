@@ -1827,17 +1827,18 @@ static int camx_ife_stop(struct camss_camx_ife *ife)
 		peer_ret = peer_ret ?: err;
 		if (ife->flush_halt)
 			vfe_175_raw_flush_halt(&vfe->line[VFE_LINE_PIX], false);
-		camx_ife_put_clock_votes(peer);
 	}
 	if (vfe_ret || peer_ret)
 		camss_camx_csiphy_release_route(camx, video);
+	camx_ife_drain(ife);
 	kfifo_reset(&ife->sof);
 	if (ife->flush_halt)
 		vfe_175_raw_flush_halt(line, false);
+	if (peer)
+		camx_ife_put_clock_votes(peer);
 	camx_ife_put_clock_votes(ife);
 	bw_ret = camx_ife_vote_bw(ife, false);
 	v4l2_pipeline_pm_put(&video->vdev.entity);
-	camx_ife_drain(ife);
 	return ret ?: vfe_ret ?: peer_ret ?: bw_ret;
 }
 

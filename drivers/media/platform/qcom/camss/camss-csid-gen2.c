@@ -401,8 +401,7 @@ static void csid_configure_ipp(struct csid_device *csid, bool enable)
 		writel_relaxed(0, csid->base + CSID_IPP_IRQ_MASK);
 		if (split->sync != CSID_IPP_SYNC_SLAVE)
 			writel(ctrl | HALT_CMD_HALT_IMMEDIATELY, csid->base + CSID_IPP_CTRL);
-		if (split->sync != CSID_IPP_SYNC_NONE &&
-		    readl_poll_timeout(csid->base + CSID_IPP_STATUS, status,
+		if (readl_poll_timeout(csid->base + CSID_IPP_STATUS, status,
 				       status & IPP_STATUS_HALTED, 1000, 100000)) {
 			dev_err_ratelimited(csid->camss->dev, "CSID%u IPP halt timed out\n",
 					    csid->id);

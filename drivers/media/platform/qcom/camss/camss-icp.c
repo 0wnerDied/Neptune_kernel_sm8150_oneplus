@@ -246,6 +246,8 @@ static void camss_icp_shutdown(struct camss_icp *icp)
 		ret = reset_control_assert(icp->reset);
 		ramoops_boot_progress("A5 cleanup: block reset held %d\n", ret);
 	}
+	camss_icp_unmap_memory(icp);
+	ramoops_boot_progress("A5 cleanup: memory released\n");
 	if (ret) {
 		dev_err(icp->dev, "failed to reset camera blocks: %d\n", ret);
 		pm_runtime_put_sync_suspend(icp->dev);
@@ -253,8 +255,6 @@ static void camss_icp_shutdown(struct camss_icp *icp)
 		/* The following engine queries share the CAMNOC paths. */
 		pm_runtime_put_autosuspend(icp->dev);
 	}
-	camss_icp_unmap_memory(icp);
-	ramoops_boot_progress("A5 cleanup: memory released\n");
 	icp->running = false;
 }
 
