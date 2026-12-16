@@ -8,9 +8,14 @@
 #define IPA_IPACM_NAT_ALLOC		22
 #define IPA_IPACM_NAT_INIT		23
 #define IPA_IPACM_NAT_DMA		24
+#define IPA_IPACM_IPV6CT_INIT		25
 #define IPA_IPACM_NAT_DELETE		26
 #define IPA_IPACM_NAT_GET_OFFSET	28
-#define IPA_IPACM_NAT_MODIFY_PDN		51
+#define IPA_IPACM_NAT_MODIFY_PDN	51
+#define IPA_IPACM_NAT_ALLOC_TABLE	52
+#define IPA_IPACM_IPV6CT_ALLOC_TABLE	53
+#define IPA_IPACM_NAT_DEL_TABLE		54
+#define IPA_IPACM_IPV6CT_DEL_TABLE	55
 
 struct ipa_ipacm_nat_alloc {
 	char name[IPA_IPACM_NAME_MAX];
@@ -20,6 +25,16 @@ struct ipa_ipacm_nat_alloc {
 
 struct ipa_ipacm_nat_alloc32 {
 	char name[IPA_IPACM_NAME_MAX];
+	__u32 size;
+	__s32 offset;
+};
+
+struct ipa_ipacm_table_alloc {
+	__aligned_u64 size;
+	__aligned_s64 offset;
+};
+
+struct ipa_ipacm_table_alloc32 {
 	__u32 size;
 	__s32 offset;
 };
@@ -37,9 +52,22 @@ struct ipa_ipacm_nat_init {
 	__u8 focus_change;
 };
 
+struct ipa_ipacm_ipv6ct_init {
+	__u32 base_table_offset;
+	__u32 expn_table_offset;
+	__u16 table_entries;
+	__u16 expn_table_entries;
+	__u8 table_index;
+};
+
 struct ipa_ipacm_nat_delete {
 	__u8 table_index;
 	__u32 public_ip;
+};
+
+struct ipa_ipacm_table_del {
+	__u8 table_index;
+	__u8 mem_type;
 };
 
 struct ipa_ipacm_nat_dma_op {

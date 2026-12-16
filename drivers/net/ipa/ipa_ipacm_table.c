@@ -68,6 +68,7 @@ struct ipa_ipacm_program {
 	u16 size;
 	bool max_priority;
 	bool nat;
+	bool ipv6ct;
 };
 
 struct ipa_ipacm_table_dma {
@@ -452,9 +453,12 @@ static int ipa_ipacm_group_prepare(struct ipa *ipa, struct ipa_ipacm_table_group
 	int ret;
 
 	list_for_each_entry(entry, &group->rules, list) {
-		if (entry->next && entry->next != entry->active && entry->next->nat &&
-		    !ipa_ipacm_nat_ready(ipa))
-			return -EAGAIN;
+		if (entry->next && entry->next != entry->active) {
+			if (entry->next->nat && !ipa_ipacm_nat_ready(ipa))
+				return -EAGAIN;
+			if (entry->next->ipv6ct && !ipa_ipacm_ipv6ct_ready(ipa))
+				return -EAGAIN;
+		}
 		if (entry->next)
 			size += entry->next->size;
 	}
@@ -817,14 +821,26 @@ static struct ipa_ipacm_program *ipa_ipacm_filter_compile(struct ipa *ipa, u32 i
 		return ERR_PTR(-EOPNOTSUPP);
 
 	nat = rule->action == IPA_IPACM_FILTER_SRC_NAT || rule->action == IPA_IPACM_FILTER_DST_NAT;
-	if (nat && ip != IPA_IPACM_IPV4)
-		return ERR_PTR(-EOPNOTSUPP);
-	if (nat && modem) {
-		ret = ipa_ipacm_nat_prepare(ipa);
-		if (ret)
-			return ERR_PTR(ret);
-	} else if (nat && !ipa_ipacm_nat_ready(ipa)) {
-		return ERR_PTR(-EAGAIN);
+	if (nat) {
+		if (ip == IPA_IPACM_IPV4) {
+			if (modem) {
+				ret = ipa_ipacm_nat_prepare(ipa);
+				if (ret)
+					return ERR_PTR(ret);
+			} else if (!ipa_ipacm_nat_ready(ipa)) {
+				return ERR_PTR(-EAGAIN);
+			}
+		} else if (ip == IPA_IPACM_IPV6) {
+			if (modem) {
+				ret = ipa_ipacm_ipv6ct_prepare(ipa);
+				if (ret)
+					return ERR_PTR(ret);
+			} else if (!ipa_ipacm_ipv6ct_ready(ipa)) {
+				return ERR_PTR(-EAGAIN);
+			}
+		} else {
+			return ERR_PTR(-EOPNOTSUPP);
+		}
 	}
 	if (!nat && (rule->pdn_index || rule->set_metadata))
 		return ERR_PTR(-EINVAL);
@@ -850,7 +866,8 @@ static struct ipa_ipacm_program *ipa_ipacm_filter_compile(struct ipa *ipa, u32 i
 		return ERR_PTR(ret);
 	program->size = sizeof(__le64) + ret;
 	program->max_priority = rule->max_priority;
-	program->nat = nat;
+	program->nat = nat && ip == IPA_IPACM_IPV4;
+	program->ipv6ct = nat && ip == IPA_IPACM_IPV6;
 
 	header = eq->bitmap | FIELD_PREP(IPA_IPACM_FILTER_ACTION, rule->action) |
 		 FIELD_PREP(IPA_IPACM_FILTER_INDEX, index) |
