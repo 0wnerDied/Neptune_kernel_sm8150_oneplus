@@ -3,6 +3,7 @@
 // Copyright (c) 2018, Linaro Limited
 
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/slab.h>
 #include <linux/wait.h>
@@ -132,6 +133,7 @@ struct q6core {
 	struct dma_buf *topology_buffer;
 	phys_addr_t topology_addr;
 	u32 topology_payload_size;
+	bool topology_registered;
 	struct q6core_topology_reply topology_reply;
 	spinlock_t topology_lock; /* Protects the asynchronous topology reply. */
 	bool offline;
@@ -314,13 +316,16 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
 	return 0;
 }
 
-static int q6core_send_topology(struct q6core *core, struct apr_hdr *hdr, size_t size,
+static int q6core_send_topology(struct q6core *core, struct q6dsp_dma_lease *lease,
+				struct apr_hdr *hdr, size_t size,
 				u32 opcode, u32 *value, bool *uncertain)
 {
 	struct q6core_topology_reply *reply = &core->topology_reply;
 	int ret;
 
 	lockdep_assert_held(&q6core_lock);
+	if (READ_ONCE(core->offline))
+		return -ENETRESET;
 	hdr->hdr_field = APR_SEQ_CMD_HDR_FIELD;
 	hdr->pkt_size = size;
 	hdr->opcode = opcode;
@@ -333,7 +338,8 @@ static int q6core_send_topology(struct q6core *core, struct apr_hdr *hdr, size_t
 		reply->value = 0;
 	}
 
-	ret = q6dsp_dma_send_packet(core->topology_lease, core->adev, (struct apr_pkt *)hdr);
+	ret = lease ? q6dsp_dma_send_packet(lease, core->adev, (struct apr_pkt *)hdr) :
+		      apr_send_pkt(core->adev, (struct apr_pkt *)hdr);
 	if (ret >= 0)
 		wait_for_completion_timeout(&reply->done,
 					    msecs_to_jiffies(AVCS_TOPOLOGY_TIMEOUT_MS));
@@ -356,6 +362,7 @@ static void q6core_release_topology(struct q6core *core, bool retire, bool drop_
 	if (core->topology_lease)
 		q6dsp_dma_release_buffer(core->topology_lease, retire);
 	core->topology_lease = NULL;
+	core->topology_registered = false;
 	if (drop_buffer) {
 		if (core->topology_buffer)
 			dma_buf_put(core->topology_buffer);
@@ -414,17 +421,17 @@ static int q6core_register_legacy_topology(struct q6core *core, u32 size)
 	ret = dma_buf_end_cpu_access(core->topology_buffer, DMA_TO_DEVICE);
 	if (ret)
 		return ret;
-	ret = q6core_send_topology(core, &state, sizeof(state), AVCS_CMD_ADSP_EVENT_GET_STATE,
-				  &value, NULL);
+	ret = q6core_send_topology(core, core->topology_lease, &state, sizeof(state),
+				   AVCS_CMD_ADSP_EVENT_GET_STATE, &value, NULL);
 	if (ret || !value)
 		return ret ?: -EAGAIN;
 
-	ret = q6core_send_topology(core, &deregister.hdr, sizeof(deregister),
-				  AVCS_CMD_DEREGISTER_TOPOLOGIES, NULL, NULL);
+	ret = q6core_send_topology(core, core->topology_lease, &deregister.hdr, sizeof(deregister),
+				   AVCS_CMD_DEREGISTER_TOPOLOGIES, NULL, NULL);
 	if (ret)
 		return ret;
-	ret = q6core_send_topology(core, &map.hdr, sizeof(map), AVCS_CMD_SHARED_MEM_MAP_REGIONS,
-				  &value, &uncertain);
+	ret = q6core_send_topology(core, core->topology_lease, &map.hdr, sizeof(map),
+				   AVCS_CMD_SHARED_MEM_MAP_REGIONS, &value, &uncertain);
 	if (ret) {
 		if (uncertain)
 			q6core_release_topology(core, true, false);
@@ -432,11 +439,12 @@ static int q6core_register_legacy_topology(struct q6core *core, u32 size)
 	}
 
 	registration.payload.handle = cpu_to_le32(value);
-	ret = q6core_send_topology(core, &registration.hdr, sizeof(registration),
-				  AVCS_CMD_REGISTER_TOPOLOGIES, NULL, NULL);
+	ret = q6core_send_topology(core, core->topology_lease, &registration.hdr,
+				   sizeof(registration), AVCS_CMD_REGISTER_TOPOLOGIES,
+				   NULL, NULL);
 	unmap.handle = cpu_to_le32(value);
-	unmap_ret = q6core_send_topology(core, &unmap.hdr, sizeof(unmap),
-					AVCS_CMD_SHARED_MEM_UNMAP_REGIONS, NULL, NULL);
+	unmap_ret = q6core_send_topology(core, core->topology_lease, &unmap.hdr, sizeof(unmap),
+					 AVCS_CMD_SHARED_MEM_UNMAP_REGIONS, NULL, NULL);
 	if (unmap_ret)
 		q6core_release_topology(core, true, false);
 	return ret ?: unmap_ret;
@@ -509,12 +517,15 @@ int q6core_legacy_topology(struct device *dev, enum q6core_topology_op op,
 			return -EINVAL;
 		if (READ_ONCE(core->offline))
 			return -ENETRESET;
+		core->topology_registered = false;
 		ret = q6core_ensure_topology_mapped(core);
 		if (ret)
 			return ret;
 		ret = q6core_register_legacy_topology(core, payload_size);
-		if (!ret)
+		if (!ret) {
 			core->topology_payload_size = payload_size;
+			core->topology_registered = true;
+		}
 		return ret;
 	}
 	case Q6CORE_TOPOLOGY_DEALLOC:
@@ -529,20 +540,57 @@ int q6core_legacy_topology(struct device *dev, enum q6core_topology_op op,
 }
 EXPORT_SYMBOL_GPL(q6core_legacy_topology);
 
+static int q6core_ensure_legacy_topology_locked(struct q6core *core)
+{
+	unsigned int attempt;
+	int ret;
+
+	lockdep_assert_held(&q6core_lock);
+	if (core->topology_registered || !core->topology_buffer ||
+	    !core->topology_payload_size)
+		return 0;
+	if (READ_ONCE(core->offline))
+		return -ENETRESET;
+
+	ret = q6core_ensure_topology_mapped(core);
+	if (ret)
+		return ret;
+
+	for (attempt = 0; attempt < 25; attempt++) {
+		ret = q6core_register_legacy_topology(core,
+						      core->topology_payload_size);
+		if (ret != -EAGAIN || READ_ONCE(core->offline))
+			break;
+		msleep(20);
+	}
+	if (!ret)
+		core->topology_registered = true;
+	return ret;
+}
+
 /**
- * q6core_load_topology_modules() - Request AVCS module preload for one topology
+ * q6core_ensure_legacy_topology() - Re-register AVCS custom topologies if needed
+ *
+ * Return: zero when topologies are active (or none were loaded), or a negative errno.
+ */
+int q6core_ensure_legacy_topology(void)
+{
+	guard(mutex)(&q6core_lock);
+	if (!g_core)
+		return -ENODEV;
+	return q6core_ensure_legacy_topology_locked(g_core);
+}
+EXPORT_SYMBOL_GPL(q6core_ensure_legacy_topology);
+
+/**
+ * q6core_load_topology_modules() - Preload AVCS modules for one topology
  * @topology: DSP topology identifier
  *
- * Return: zero when APR queues the asynchronous command, or a negative errno.
+ * Return: zero after DSP acknowledgment, or a negative errno.
  */
 int q6core_load_topology_modules(u32 topology)
 {
 	struct avcs_topology_load load = {
-		.hdr = {
-			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
-			.pkt_size = sizeof(load),
-			.opcode = AVCS_CMD_LOAD_TOPOLOGY_MODULES,
-		},
 		.topology = cpu_to_le32(topology),
 	};
 	int ret;
@@ -554,17 +602,11 @@ int q6core_load_topology_modules(u32 topology)
 		return -ENODEV;
 	if (READ_ONCE(g_core->offline))
 		return -ENETRESET;
-	if (!g_core->topology_lease && g_core->topology_buffer &&
-	    g_core->topology_payload_size) {
-		ret = q6core_ensure_topology_mapped(g_core);
-		if (!ret)
-			ret = q6core_register_legacy_topology(g_core,
-							      g_core->topology_payload_size);
-		if (ret)
-			return ret;
-	}
-	ret = apr_send_pkt(g_core->adev, (struct apr_pkt *)&load);
-	return ret < 0 ? ret : 0;
+	ret = q6core_ensure_legacy_topology_locked(g_core);
+	if (ret)
+		return ret;
+	return q6core_send_topology(g_core, NULL, &load.hdr, sizeof(load),
+				    AVCS_CMD_LOAD_TOPOLOGY_MODULES, NULL, NULL);
 }
 EXPORT_SYMBOL_GPL(q6core_load_topology_modules);
 

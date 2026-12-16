@@ -137,6 +137,7 @@ struct q6adm_device_topology {
 	u32 acdb_id;
 	enum q6adm_cal_path path;
 	u32 app_type;
+	u64 loaded_gen;
 };
 
 struct q6adm {
@@ -157,6 +158,7 @@ struct q6adm {
 	struct list_head cal_slots;
 	bool instance_id_supported;
 	bool offline;
+	u64 topology_gen;
 	u64 audproc_generation;
 	struct q6adm_calibration_reply cal_reply;
 	spinlock_t cal_lock; /* Protects only the APR calibration reply. */
@@ -442,6 +444,13 @@ static int q6adm_map_buffer_locked(struct q6adm *adm, struct dma_buf *dmabuf,
 		return -EINVAL;
 	if (!adm->dma_dev)
 		return -EOPNOTSUPP;
+
+	ret = dma_buf_begin_cpu_access(dmabuf, DMA_TO_DEVICE);
+	if (ret)
+		return ret;
+	ret = dma_buf_end_cpu_access(dmabuf, DMA_TO_DEVICE);
+	if (ret)
+		return ret;
 
 	lease = q6dsp_dma_import_buffer(adm->dma_dev, dmabuf, &addr);
 	if (IS_ERR(lease))
@@ -733,6 +742,7 @@ int q6adm_set_legacy_topology(struct device *dev, const void *record, size_t siz
 	struct q6adm *adm;
 	u32 type, slot, topology;
 	s32 fd, acdb_id, app_type;
+	u64 gen;
 
 	if (!record || size != sizeof(*wire) || get_unaligned_le32(&wire->size) != size ||
 	    get_unaligned_le32(&wire->version) || get_unaligned_le32(&wire->buffer_version) ||
@@ -781,9 +791,25 @@ int q6adm_set_legacy_topology(struct device *dev, const void *record, size_t siz
 		selected->path = path;
 		selected->app_type = app_type;
 		selected->topology = topology;
+		selected->loaded_gen = 0;
+		gen = adm->topology_gen;
 	}
-	if (topology != NULL_COPP_TOPOLOGY && q6core_load_topology_modules(topology) < 0)
-		dev_dbg(dev, "could not request module preload for topology %#x\n", topology);
+	if (topology != NULL_COPP_TOPOLOGY) {
+		int ret = q6core_load_topology_modules(topology);
+
+		if (ret < 0)
+			dev_dbg(dev, "could not preload modules for topology %#x: %d\n",
+				topology, ret);
+		if (ret != -ENETRESET && ret != -ETIMEDOUT) {
+			guard(mutex)(&adm->lock);
+			if (adm->topology_gen == gen) {
+				list_for_each_entry(entry, &adm->device_topologies, node) {
+					if (entry->topology == topology)
+						entry->loaded_gen = gen;
+				}
+			}
+		}
+	}
 	return 0;
 }
 EXPORT_SYMBOL_GPL(q6adm_set_legacy_topology);
@@ -823,7 +849,7 @@ int q6adm_set_instance_id_support(struct device *dev, bool supported)
 EXPORT_SYMBOL_GPL(q6adm_set_instance_id_support);
 
 static int q6adm_get_topology(struct q6adm *adm, const struct q6adm_audproc_key *key,
-			     int *topology)
+			     int *topology, bool *needs_preload)
 {
 	const struct q6adm_device_topology *entry;
 
@@ -832,10 +858,24 @@ static int q6adm_get_topology(struct q6adm *adm, const struct q6adm_audproc_key 
 		if (entry->path == key->path && entry->acdb_id == key->acdb_id &&
 		    entry->app_type == key->app_type) {
 			*topology = entry->topology;
+			*needs_preload = entry->loaded_gen != adm->topology_gen;
 			return 0;
 		}
 	}
 	return -ENODATA;
+}
+
+static void q6adm_mark_topology_loaded(struct q6adm *adm, u32 topology, u64 gen)
+{
+	struct q6adm_device_topology *entry;
+
+	guard(mutex)(&adm->lock);
+	if (adm->topology_gen != gen)
+		return;
+	list_for_each_entry(entry, &adm->device_topologies, node) {
+		if (entry->topology == topology)
+			entry->loaded_gen = gen;
+	}
 }
 
 static int q6adm_register_custom_topology(struct q6adm *adm)
@@ -999,7 +1039,8 @@ static struct q6copp *q6adm_find_matching_copp(struct q6adm *adm,
 	spin_lock_irqsave(&adm->copps_list_lock, flags);
 
 	list_for_each_entry(c, &adm->copps_list, node) {
-		if ((port_id == c->afe_port) && (path == c->path) &&
+		if (!READ_ONCE(c->offline) &&
+		    (port_id == c->afe_port) && (path == c->path) &&
 		    (topology == c->topology) &&
 		    (mode == c->mode) && (rate == c->rate) &&
 		    (bit_width == c->bit_width) && (channel_mode == c->channels) &&
@@ -1098,6 +1139,7 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	const struct q6adm_audproc_key default_key = {};
 	struct q6adm *adm = dev_get_drvdata(dev->parent);
 	u8 channel_map[PCM_MAX_NUM_CHANNEL] = {};
+	bool needs_preload = false;
 	struct q6copp *copp;
 	unsigned long flags;
 	int ret = 0;
@@ -1114,10 +1156,6 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 		bit_width = 16;
 		topology = NULL_COPP_TOPOLOGY;
 		key = NULL;
-	} else {
-		ret = q6adm_register_custom_topology(adm);
-		if (ret)
-			return ERR_PTR(ret);
 	}
 	if (key) {
 		if (!key->sample_rate ||
@@ -1125,11 +1163,31 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 		     path != ADM_PATH_LIVE_REC ||
 		     (key->path != Q6ADM_CAL_TX && key->path != Q6ADM_CAL_LSM_TX)))
 			return ERR_PTR(-EINVAL);
-		ret = q6adm_get_topology(adm, key, &topology);
+		ret = q6adm_get_topology(adm, key, &topology, &needs_preload);
 		if (ret)
 			return ERR_PTR(ret);
 	} else {
 		key = &default_key;
+	}
+	if (perf_mode != ULTRA_LOW_LATENCY_PCM_MODE) {
+		u64 gen = READ_ONCE(adm->topology_gen);
+
+		ret = q6core_ensure_legacy_topology();
+		if (ret)
+			return ERR_PTR(ret);
+		if (needs_preload && topology != NULL_COPP_TOPOLOGY) {
+			ret = q6core_load_topology_modules(topology);
+			if (ret == -ENETRESET)
+				return ERR_PTR(ret);
+			if (ret < 0)
+				dev_dbg(dev, "could not preload topology %#x: %d\n",
+					topology, ret);
+			if (ret != -ETIMEDOUT)
+				q6adm_mark_topology_loaded(adm, topology, gen);
+		}
+		ret = q6adm_register_custom_topology(adm);
+		if (ret)
+			return ERR_PTR(ret);
 	}
 
 	switch (topology) {
@@ -1556,6 +1614,7 @@ static int q6adm_probe(struct apr_device *adev)
 	spin_lock_init(&adm->cal_lock);
 	init_completion(&adm->cal_reply.done);
 
+	adm->topology_gen = 1;
 	INIT_LIST_HEAD(&adm->copps_list);
 	INIT_LIST_HEAD(&adm->device_topologies);
 	INIT_LIST_HEAD(&adm->cal_slots);
@@ -1586,6 +1645,7 @@ static void q6adm_ssr_down(struct apr_device *adev)
 	}
 
 	guard(mutex)(&adm->lock);
+	WRITE_ONCE(adm->topology_gen, adm->topology_gen + 1);
 	if (adm->topology.lease) {
 		q6dsp_dma_release_buffer(adm->topology.lease, true);
 		adm->topology.lease = NULL;

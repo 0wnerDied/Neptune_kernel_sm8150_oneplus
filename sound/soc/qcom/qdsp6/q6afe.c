@@ -1571,6 +1571,12 @@ static int q6afe_map_cal_slot_locked(struct q6afe *afe,
 		return 0;
 	if (!cal->dmabuf)
 		return -ENOENT;
+	ret = dma_buf_begin_cpu_access(cal->dmabuf, DMA_TO_DEVICE);
+	if (ret)
+		return ret;
+	ret = dma_buf_end_cpu_access(cal->dmabuf, DMA_TO_DEVICE);
+	if (ret)
+		return ret;
 	lease = q6dsp_dma_import_buffer(afe->dma_dev, cal->dmabuf, &addr);
 	if (IS_ERR(lease))
 		return PTR_ERR(lease);
@@ -2041,6 +2047,10 @@ int q6afe_prepare_listen(struct q6afe_port *port, u32 acdb_id, u32 rate, bool in
 	u32 topology = 0;
 	int ret;
 
+	ret = q6core_ensure_legacy_topology();
+	if (ret)
+		return ret;
+
 	guard(mutex)(&afe->lock);
 	list_for_each_entry(entry, &afe->cal_topologies, node) {
 		if (!entry->capture || entry->acdb_id != acdb_id)
@@ -2344,6 +2354,10 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 	bool receiver, ultrasound_tx;
 	size_t length;
 	int ret;
+
+	ret = q6core_ensure_legacy_topology();
+	if (ret)
+		return ret;
 
 	guard(mutex)(&afe->lock);
 	if (port->id == AFE_PORT_ID_QUATERNARY_MI2S_RX)

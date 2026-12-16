@@ -1049,6 +1049,14 @@ int q6voice_start(enum q6voice_mode mode, const struct q6voice_route *route)
 			return ret;
 	}
 
+	ret = q6core_ensure_legacy_topology();
+	if (ret)
+		return ret;
+	if (q6voice_topology[true].topology)
+		q6core_load_topology_modules(q6voice_topology[true].topology);
+	if (q6voice_topology[false].topology)
+		q6core_load_topology_modules(q6voice_topology[false].topology);
+
 	ret = q6voice_query_version(mode);
 	if (ret)
 		return ret;
