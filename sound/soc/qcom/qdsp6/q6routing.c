@@ -454,6 +454,8 @@ struct msm_routing_data {
 	u8 voice_playback_ref[Q6VOICE_MODES];
 	struct q6adm_channel_mixer ch_mixer;
 	u8 ch_mixer_input_be[Q6ADM_CHMIXER_MAX_CHANNELS];
+	bool hifi_filter;
+	unsigned long port_mixer_state;
 };
 
 static const struct {
@@ -557,6 +559,7 @@ static struct q6copp *q6routing_open_copp(struct msm_routing_data *data,
 	struct q6adm_audproc_key key = {};
 	int adm_port_id = port_id;
 	int rate = port->sample_rate;
+	int bits_per_sample = port->bits_per_sample;
 	int channels = port->channels;
 	int index = q6routing_legacy_port_index(port_id);
 	int ec_ref_port = -1;
@@ -594,8 +597,13 @@ static struct q6copp *q6routing_open_copp(struct msm_routing_data *data,
 	if (adm_port_out)
 		*adm_port_out = adm_port_id;
 
+	if (data->hifi_filter &&
+	    (port->sample_rate == 384000 || port->sample_rate == 352800) &&
+	    port->bits_per_sample == 32)
+		bits_per_sample = 32;
+
 	return q6adm_open(data->dev, adm_port_id, path, rate, channels,
-			  NULL_COPP_TOPOLOGY, session->perf_mode, port->bits_per_sample,
+			  NULL_COPP_TOPOLOGY, session->perf_mode, bits_per_sample,
 			  port->channel_map,
 			  key.app_type && key.acdb_id ? &key : NULL,
 			  ec_ref_port);
@@ -1020,6 +1028,11 @@ static const struct snd_kcontrol_new secondary_mi2s_rx_mixer_controls[] = {
 
 static const struct snd_kcontrol_new quaternary_mi2s_rx_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(QUATERNARY_MI2S_RX)
+	Q6ROUTING_COMPRESS_MIXER(QUATERNARY_MI2S_RX, 11)
+	Q6ROUTING_COMPRESS_MIXER(QUATERNARY_MI2S_RX, 12)
+	Q6ROUTING_COMPRESS_MIXER(QUATERNARY_MI2S_RX, 13)
+	Q6ROUTING_COMPRESS_MIXER(QUATERNARY_MI2S_RX, 14)
+	Q6ROUTING_COMPRESS_MIXER(QUATERNARY_MI2S_RX, 15)
 	SOC_DAPM_SINGLE_VIRT("Ultrasound", 1),
 };
 
@@ -1569,6 +1582,11 @@ static const struct snd_soc_dapm_route intercon[] = {
 	Q6ROUTING_RX_DAPM_ROUTE("SLIMBUS_6_RX Audio Mixer", "SLIMBUS_6_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("SLIMBUS_7_RX Audio Mixer", "SLIMBUS_7_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("QUAT_MI2S_RX Audio Mixer", "QUAT_MI2S_RX"),
+	Q6ROUTING_OFFLOAD_ROUTE(QUAT_MI2S, 11),
+	Q6ROUTING_OFFLOAD_ROUTE(QUAT_MI2S, 12),
+	Q6ROUTING_OFFLOAD_ROUTE(QUAT_MI2S, 13),
+	Q6ROUTING_OFFLOAD_ROUTE(QUAT_MI2S, 14),
+	Q6ROUTING_OFFLOAD_ROUTE(QUAT_MI2S, 15),
 	Q6ROUTING_RX_DAPM_ROUTE("QUIN_MI2S_RX Audio Mixer", "QUIN_MI2S_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("TERT_MI2S_RX Audio Mixer", "TERT_MI2S_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("SEC_MI2S_RX Audio Mixer", "SEC_MI2S_RX"),
@@ -1752,6 +1770,7 @@ static const struct snd_kcontrol_new slim0_dl_hl_switch = SOC_DAPM_SINGLE_VIRT("
 static const struct snd_kcontrol_new slim6_dl_hl_switch = SOC_DAPM_SINGLE_VIRT("Switch", 1);
 static const struct snd_kcontrol_new quat_dl_hl_switch = SOC_DAPM_SINGLE_VIRT("Switch", 1);
 static const struct snd_kcontrol_new pcm_rx_dl_hl_switch = SOC_DAPM_SINGLE_VIRT("Switch", 1);
+static const struct snd_kcontrol_new usb_dl_hl_switch = SOC_DAPM_SINGLE_VIRT("Switch", 1);
 
 static const struct snd_soc_dapm_widget guacamole_hostless_widgets[] = {
 	SND_SOC_DAPM_SWITCH("A2DP_SLIM7_UL_HL", SND_SOC_NOPM, 0, 0, &a2dp_abr_switch),
@@ -1761,6 +1780,7 @@ static const struct snd_soc_dapm_widget guacamole_hostless_widgets[] = {
 	SND_SOC_DAPM_SWITCH("SLIMBUS6_DL_HL", SND_SOC_NOPM, 0, 0, &slim6_dl_hl_switch),
 	SND_SOC_DAPM_SWITCH("QUAT_MI2S_RX_DL_HL", SND_SOC_NOPM, 0, 0, &quat_dl_hl_switch),
 	SND_SOC_DAPM_SWITCH("PCM_RX_DL_HL", SND_SOC_NOPM, 0, 0, &pcm_rx_dl_hl_switch),
+	SND_SOC_DAPM_SWITCH("USB_DL_HL", SND_SOC_NOPM, 0, 0, &usb_dl_hl_switch),
 };
 
 static const struct snd_soc_dapm_route guacamole_hostless_routes[] = {
@@ -1778,6 +1798,8 @@ static const struct snd_soc_dapm_route guacamole_hostless_routes[] = {
 	{ "QUAT_MI2S_RX", NULL, "QUAT_MI2S_RX_DL_HL" },
 	{ "PCM_RX_DL_HL", "Switch", "SLIMBUS_0 Hostless Playback" },
 	{ "AFE_PCM_RX", NULL, "PCM_RX_DL_HL" },
+	{ "USB_DL_HL", "Switch", "SLIMBUS_0 Hostless Playback" },
+	{ "USB_RX", NULL, "USB_DL_HL" },
 	{ "SLIMBUS_0 Hostless Capture", NULL, "SLIMBUS_0_TX" },
 };
 
@@ -2342,6 +2364,98 @@ static const struct soc_enum q6routing_mm1_ch_enums[] = {
 	.private_value = (n) - 1, \
 }
 
+static int q6routing_hifi_filter_get(struct snd_kcontrol *control,
+				     struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+
+	guard(mutex)(&data->lock);
+	value->value.integer.value[0] = data->hifi_filter;
+	return 0;
+}
+
+static int q6routing_hifi_filter_put(struct snd_kcontrol *control,
+				     struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	long enable = value->value.integer.value[0];
+
+	if (enable < 0 || enable > 1)
+		return -EINVAL;
+
+	guard(mutex)(&data->lock);
+	if (data->hifi_filter == (bool)enable)
+		return 0;
+	data->hifi_filter = enable;
+	return 1;
+}
+
+static const struct {
+	int rx_port;
+	int tx_port;
+} q6routing_port_mixers[] = {
+	{ SLIMBUS_0_RX, SLIMBUS_0_TX },
+	{ SLIMBUS_0_RX, SLIMBUS_7_TX },
+	{ SLIMBUS_0_RX, SLIMBUS_8_TX },
+	{ SLIMBUS_6_RX, SLIMBUS_0_TX },
+	{ SLIMBUS_6_RX, SLIMBUS_1_TX },
+	{ SLIMBUS_6_RX, SLIMBUS_8_TX },
+	{ USB_RX, USB_TX },
+};
+
+static int q6routing_port_mixer_get(struct snd_kcontrol *control,
+				    struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	unsigned int idx = control->private_value;
+
+	if (idx >= ARRAY_SIZE(q6routing_port_mixers))
+		return -EINVAL;
+
+	guard(mutex)(&data->lock);
+	value->value.integer.value[0] = test_bit(idx, &data->port_mixer_state);
+	return 0;
+}
+
+static int q6routing_port_mixer_put(struct snd_kcontrol *control,
+				    struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(control);
+	struct msm_routing_data *data = dev_get_drvdata(component->dev);
+	unsigned int idx = control->private_value;
+	long enable = value->value.integer.value[0];
+	int instance_id_supported = 0;
+	int ret;
+
+	if (idx >= ARRAY_SIZE(q6routing_port_mixers) || enable < 0 || enable > 1)
+		return -EINVAL;
+
+	guard(mutex)(&data->lock);
+	if (test_bit(idx, &data->port_mixer_state) == (bool)enable)
+		return 0;
+
+	if (data->vi_afe) {
+		instance_id_supported = q6adm_get_instance_id_support(component->dev->parent);
+		if (instance_id_supported < 0)
+			instance_id_supported = 0;
+		ret = q6afe_loopback(data->vi_afe,
+				     q6routing_port_mixers[idx].rx_port,
+				     q6routing_port_mixers[idx].tx_port,
+				     enable, instance_id_supported);
+		if (ret)
+			return ret;
+	}
+
+	if (enable)
+		set_bit(idx, &data->port_mixer_state);
+	else
+		clear_bit(idx, &data->port_mixer_state);
+	return 1;
+}
+
 static const struct snd_kcontrol_new q6routing_guacamole_controls[] = {
 	SOC_ENUM_EXT("SLIM7_RX ADM Channels", q6routing_slim7_channels,
 		     q6routing_slim7_channels_get, q6routing_slim7_channels_put),
@@ -2386,6 +2500,22 @@ static const struct snd_kcontrol_new q6routing_guacamole_controls[] = {
 	Q6ROUTING_MM1_WEIGHT_CTL(6),
 	Q6ROUTING_MM1_WEIGHT_CTL(7),
 	Q6ROUTING_MM1_WEIGHT_CTL(8),
+	SOC_SINGLE_EXT("HiFi Filter", SND_SOC_NOPM, 0, 1, 0,
+		       q6routing_hifi_filter_get, q6routing_hifi_filter_put),
+	SOC_SINGLE_BOOL_EXT("SLIMBUS_0_RX Port Mixer SLIM_0_TX", 0,
+			    q6routing_port_mixer_get, q6routing_port_mixer_put),
+	SOC_SINGLE_BOOL_EXT("SLIMBUS_0_RX Port Mixer SLIM_7_TX", 1,
+			    q6routing_port_mixer_get, q6routing_port_mixer_put),
+	SOC_SINGLE_BOOL_EXT("SLIMBUS_0_RX Port Mixer SLIM_8_TX", 2,
+			    q6routing_port_mixer_get, q6routing_port_mixer_put),
+	SOC_SINGLE_BOOL_EXT("SLIMBUS_6_RX Port Mixer SLIM_0_TX", 3,
+			    q6routing_port_mixer_get, q6routing_port_mixer_put),
+	SOC_SINGLE_BOOL_EXT("SLIMBUS_6_RX Port Mixer SLIM_1_TX", 4,
+			    q6routing_port_mixer_get, q6routing_port_mixer_put),
+	SOC_SINGLE_BOOL_EXT("SLIMBUS_6_RX Port Mixer SLIM_8_TX", 5,
+			    q6routing_port_mixer_get, q6routing_port_mixer_put),
+	SOC_SINGLE_BOOL_EXT("USB_AUDIO_RX Port Mixer USB_AUDIO_TX", 6,
+			    q6routing_port_mixer_get, q6routing_port_mixer_put),
 	{
 		.name = "Backend DAI Name Table",
 		.iface = SNDRV_CTL_ELEM_IFACE_CARD,

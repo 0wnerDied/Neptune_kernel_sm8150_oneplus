@@ -294,6 +294,8 @@ int q6afe_prepare_listen(struct q6afe_port *port, u32 acdb_id, u32 rate, bool in
 int q6afe_set_nxp_speaker_re25(struct q6afe_port *port, bool instance_id_supported,
 			       u32 receiver_mohms, u32 speaker_mohms);
 int q6afe_set_quat_vi_feedback(struct device *dev, bool enable, bool instance_id_supported);
+int q6afe_loopback(struct device *dev, int rx_port_id, int tx_port_id,
+		   bool enable, bool instance_id_supported);
 
 #if IS_REACHABLE(CONFIG_SND_SOC_QDSP6_AFE)
 int q6afe_check_quat_rx(struct device *dev, bool receiver);

@@ -175,6 +175,12 @@
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_TX      0x400d
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX      0x400e
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX      0x400f
+#define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_8_RX      0x4010
+#define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_8_TX      0x4011
+#define AFE_MODULE_LOOPBACK                      0x00010205
+#define AFE_PARAM_ID_LOOPBACK_CONFIG             0x0001020b
+#define AFE_API_VERSION_LOOPBACK_CONFIG          1
+#define AFE_LB_MODE_DEFAULT                      1
 
 #define AFE_SLIMBUS_DEVICE_1			0
 #define AFE_SLIMBUS_DEVICE_2			1
@@ -955,6 +961,10 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 				SLIMBUS_7_RX, 1, 1},
 	[SLIMBUS_7_TX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX,
 				SLIMBUS_7_TX, 0, 1},
+	[SLIMBUS_8_RX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_8_RX,
+				SLIMBUS_8_RX, 1, 1},
+	[SLIMBUS_8_TX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_8_TX,
+				SLIMBUS_8_TX, 0, 1},
 	[PRIMARY_MI2S_RX] = { AFE_PORT_ID_PRIMARY_MI2S_RX,
 				PRIMARY_MI2S_RX, 1, 1},
 	[PRIMARY_MI2S_TX] = { AFE_PORT_ID_PRIMARY_MI2S_TX,
@@ -2159,6 +2169,49 @@ int q6afe_set_quat_vi_feedback(struct device *dev, bool enable, bool instance_id
 	return ret;
 }
 EXPORT_SYMBOL_GPL(q6afe_set_quat_vi_feedback);
+
+struct q6afe_loopback_cfg {
+	__le32 minor_version;
+	__le16 dst_port_id;
+	__le16 routing_mode;
+	__le16 enable;
+	__le16 reserved;
+} __packed;
+
+int q6afe_loopback(struct device *dev, int rx_port_id, int tx_port_id,
+		   bool enable, bool instance_id_supported)
+{
+	int rx_port = q6afe_get_port_id(rx_port_id);
+	int tx_port = q6afe_get_port_id(tx_port_id);
+	struct q6afe_loopback_cfg cfg;
+	struct q6afe *afe;
+	int ret = -ENODEV;
+
+	if (!dev || rx_port < 0 || tx_port < 0)
+		return -EINVAL;
+
+	cfg = (struct q6afe_loopback_cfg) {
+		.minor_version = cpu_to_le32(AFE_API_VERSION_LOOPBACK_CONFIG),
+		.dst_port_id = cpu_to_le16(rx_port),
+		.routing_mode = cpu_to_le16(AFE_LB_MODE_DEFAULT),
+		.enable = cpu_to_le16(enable ? 1 : 0),
+	};
+
+	if (!device_trylock(dev))
+		return -EBUSY;
+	if (dev->driver == &qcom_q6afe_driver.driver && device_is_bound(dev)) {
+		afe = dev_get_drvdata(dev);
+		guard(mutex)(&afe->lock);
+		ret = q6afe_set_inband_param(afe, NULL, tx_port,
+					     instance_id_supported,
+					     AFE_MODULE_LOOPBACK,
+					     AFE_PARAM_ID_LOOPBACK_CONFIG,
+					     &cfg, sizeof(cfg));
+	}
+	device_unlock(dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6afe_loopback);
 
 int q6afe_check_quat_rx(struct device *dev, bool receiver)
 {
@@ -3446,6 +3499,8 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX:
+	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_8_RX:
+	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_8_TX:
 		cfg_type = AFE_PARAM_ID_SLIMBUS_CONFIG;
 		break;
 
