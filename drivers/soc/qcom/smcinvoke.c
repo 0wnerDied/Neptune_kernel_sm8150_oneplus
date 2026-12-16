@@ -1006,9 +1006,10 @@ static void process_tzcb_req(void *buf, size_t buf_len, struct file **arr_filp)
 	mutex_unlock(&g_smcinvoke_lock);
 
 	wake_up_interruptible_all(&srvr_info->req_wait_q);
-	ret = wait_event_interruptible(srvr_info->rsp_wait_q,
-		(READ_ONCE(cb_txn->state) == SMCINVOKE_REQ_PROCESSED) ||
-		(READ_ONCE(srvr_info->state) == SMCINVOKE_SERVER_STATE_DEFUNCT));
+	/* A freezer wakeup must not abort an outstanding callback. */
+	ret = wait_event_freezable(srvr_info->rsp_wait_q,
+				   (READ_ONCE(cb_txn->state) == SMCINVOKE_REQ_PROCESSED) ||
+				   (READ_ONCE(srvr_info->state) == SMCINVOKE_SERVER_STATE_DEFUNCT));
 
 out:
 	mutex_lock(&g_smcinvoke_lock);
@@ -1634,8 +1635,9 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 	}
 
 	do {
-		ret = wait_event_interruptible(server_info->req_wait_q,
-				!hash_empty(server_info->reqs_table));
+		/* Preserve the callback server across system suspend. */
+		ret = wait_event_freezable(server_info->req_wait_q,
+					   !hash_empty(server_info->reqs_table));
 		if (ret) {
 			pr_debug("wait_event interrupted: ret = %d\n", ret);
 			mutex_lock(&g_smcinvoke_lock);
