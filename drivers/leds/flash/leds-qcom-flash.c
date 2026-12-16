@@ -96,7 +96,8 @@
 #define PM8150L_VPH_MIN_UV		((25 + PM8150L_VPH_DROOP_CODE) * 100000 + \
 					 PM8150L_VPH_MARGIN_UV)
 #define PM8150L_BATTERY_OCP_UA		4500000
-#define PM8150L_BATTERY_MAX_OCV_UV	4370000
+#define PM8150L_BATTERY_MAX_OCV_UV	4500000
+#define PM8150L_FALLBACK_ESR_UOHM	200000
 #define PM8150L_FLASH_MAX_VIN_UV		3850000
 #define PM8150L_BOB_EFFICIENCY		900
 
@@ -455,6 +456,11 @@ static u32 pm8150l_flash_battery_limit(int ocv_uv, int resistance_uohm, int curr
 		     FLASH_TOTAL_CURRENT_MAX_UA);
 }
 
+static bool qcom_flash_telemetry_missing(int rc)
+{
+	return rc == -ENODATA || rc == -EOPNOTSUPP || rc == -EINVAL;
+}
+
 static int qcom_flash_limit_by_battery(struct power_supply *battery, u32 *limit_ua)
 {
 	union power_supply_propval present, ocv, resistance, current_ua;
@@ -464,15 +470,31 @@ static int qcom_flash_limit_by_battery(struct power_supply *battery, u32 *limit_
 	rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_PRESENT, &present);
 	if (rc || present.intval != 1)
 		return rc ?: -ENODATA;
+
 	rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_INTERNAL_RESISTANCE, &resistance);
-	if (rc)
-		return rc;
-	rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_VOLTAGE_OCV, &ocv);
-	if (rc)
-		return rc;
+	if (!rc)
+		rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_VOLTAGE_OCV, &ocv);
+	if (rc) {
+		if (!qcom_flash_telemetry_missing(rc))
+			return rc;
+		rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_VOLTAGE_NOW, &ocv);
+		if (rc)
+			return qcom_flash_telemetry_missing(rc) ? 0 : rc;
+		ocv.intval = min(ocv.intval, PM8150L_BATTERY_MAX_OCV_UV);
+		resistance.intval = PM8150L_FALLBACK_ESR_UOHM;
+	}
+
 	rc = qcom_smb5_read_live_battery_current(battery, &current_ua);
-	if (rc)
-		return rc;
+	if (rc) {
+		if (!qcom_flash_telemetry_missing(rc))
+			return rc;
+		rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_CURRENT_NOW, &current_ua);
+		if (rc) {
+			if (!qcom_flash_telemetry_missing(rc))
+				return rc;
+			current_ua.intval = 0;
+		}
+	}
 
 	battery_limit_ua = pm8150l_flash_battery_limit(ocv.intval, resistance.intval,
 						       current_ua.intval);
