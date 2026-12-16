@@ -316,6 +316,10 @@ static void cci_init(struct cci *cci)
 
 static int cci_reset(struct cci *cci)
 {
+	writel(~0U, cci->base + CCI_IRQ_CLEAR_0);
+	writel(0x1, cci->base + CCI_IRQ_GLOBAL_CLEAR_CMD);
+	writel(CCI_IRQ_MASK_0_RST_DONE_ACK, cci->base + CCI_IRQ_MASK_0);
+
 	reinit_completion(&cci->reset_complete);
 	writel(CCI_RESET_CMD_MASK, cci->base + CCI_RESET_CMD);
 
@@ -586,7 +590,12 @@ static int __maybe_unused cci_resume_runtime(struct device *dev)
 	if (ret)
 		return ret;
 
-	cci_init(cci);
+	ret = cci_reset(cci);
+	if (ret) {
+		cci_disable_clocks(cci);
+		return ret;
+	}
+
 	return 0;
 }
 
