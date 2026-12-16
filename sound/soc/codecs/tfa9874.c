@@ -640,6 +640,9 @@ static int tfa9874_enable_output(struct snd_soc_dai *dai, bool boost)
 	control = i2c_smbus_read_word_swapped(client, TFA9874_SYS_CTRL0_REG);
 	if (control < 0)
 		return control;
+	/* MANSCONF can assert AMPE as soon as the receiver clock settles. */
+	if (!boost && (control & (TFA9874_POWER_MASK | TFA9874_I2CR)) == power)
+		goto verify;
 	if (control & (TFA9874_POWER_MASK | TFA9874_I2CR))
 		return -EIO;
 
@@ -652,10 +655,12 @@ static int tfa9874_enable_output(struct snd_soc_dai *dai, bool boost)
 	ret = i2c_smbus_write_word_swapped(client, TFA9874_SYS_CTRL0_REG, control | power);
 	if (ret)
 		return ret;
+
+verify:
 	control = i2c_smbus_read_word_swapped(client, TFA9874_SYS_CTRL0_REG);
 	if (control < 0)
 		return control;
-	if ((control & TFA9874_POWER_MASK) != power)
+	if ((control & (TFA9874_POWER_MASK | TFA9874_I2CR)) != power)
 		return -EIO;
 
 	tfa->playback_state = TFA9874_OUTPUT_ENABLED;
