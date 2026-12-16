@@ -199,6 +199,7 @@ struct qcom_slim_ngd_ctrl {
 	u32 ver;
 	int irq;
 	bool registered;
+	bool enabled;
 	bool audio_up;
 };
 
@@ -1304,20 +1305,25 @@ power_down:
 	return ret;
 }
 
-static void qcom_slim_ngd_notify_slaves(struct qcom_slim_ngd_ctrl *ctrl)
+static int qcom_slim_ngd_reprobe_slave(struct device *dev, void *data)
 {
-	struct slim_device *sbdev;
-	struct device_node *node;
+	struct qcom_slim_ngd_ctrl *ctrl = data;
+	struct slim_device *sbdev = to_slim_device(dev);
+	int ret = -ENXIO;
+	int retries;
 
-	for_each_child_of_node(ctrl->ngd->pdev->dev.of_node, node) {
-		sbdev = of_slim_get_device(&ctrl->ctrl, node);
-		if (!sbdev)
-			continue;
-
-		if (slim_get_logical_addr(sbdev))
-			dev_err(ctrl->dev, "Failed to get logical address\n");
-		put_device(&sbdev->dev);
+	for (retries = 0; retries < INIT_MX_RETRIES; retries++) {
+		if (!READ_ONCE(ctrl->audio_up))
+			return 0;
+		ret = slim_get_logical_addr(sbdev);
+		if (!ret || ret != -ENXIO)
+			break;
+		msleep(DEF_RETRY_MS);
 	}
+	if (ret)
+		dev_err(dev, "Failed to get logical address: %d\n", ret);
+
+	return 0;
 }
 
 static void qcom_slim_ngd_master_worker(struct work_struct *work)
@@ -1354,9 +1360,6 @@ capability_retry:
 		else
 			dev_err(ctrl->dev, "unexpected state:%d\n",
 						ctrl->state);
-
-		if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN)
-			qcom_slim_ngd_notify_slaves(ctrl);
 
 	} else if (ret == -EIO) {
 		dev_err(ctrl->dev, "capability message NACKed, retrying\n");
@@ -1407,16 +1410,14 @@ static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 
 	if (!enable) {
 		qcom_slim_ngd_exit_dma(ctrl);
-		if (ctrl->registered) {
-			slim_unregister_controller(&ctrl->ctrl);
-			ctrl->registered = false;
-		}
+		ctrl->enabled = false;
 		qcom_slim_qmi_exit(ctrl);
 		reinit_completion(&ctrl->qmi.qmi_comp);
+		reinit_completion(&ctrl->reconf);
 		return 0;
 	}
 
-	if (ctrl->registered)
+	if (ctrl->enabled)
 		return 0;
 
 	ret = qcom_slim_qmi_init(ctrl, false);
@@ -1433,25 +1434,31 @@ static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 		goto exit_qmi;
 	}
 
-	ret = slim_register_controller(&ctrl->ctrl);
-	if (ret) {
-		qcom_slim_ngd_disable_msgq(ctrl);
-		qcom_slim_ngd_exit_dma(ctrl);
-		qcom_slim_qmi_power_request(ctrl, false);
-		ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
-		goto exit_qmi;
+	if (!ctrl->registered) {
+		ret = slim_register_controller(&ctrl->ctrl);
+		if (ret) {
+			qcom_slim_ngd_disable_msgq(ctrl);
+			qcom_slim_ngd_exit_dma(ctrl);
+			qcom_slim_qmi_power_request(ctrl, false);
+			ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
+			goto exit_qmi;
+		}
+		ctrl->registered = true;
+		dev_info(ctrl->dev, "SLIM controller registered\n");
+	} else {
+		device_for_each_child(dev, ctrl, qcom_slim_ngd_reprobe_slave);
 	}
 
-	ctrl->registered = true;
+	ctrl->enabled = true;
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put(dev);
-	dev_info(ctrl->dev, "SLIM controller registered\n");
 
 	return 0;
 
 exit_qmi:
 	qcom_slim_qmi_exit(ctrl);
 	reinit_completion(&ctrl->qmi.qmi_comp);
+	reinit_completion(&ctrl->reconf);
 	return ret;
 }
 
@@ -1582,7 +1589,7 @@ static int qcom_slim_ngd_ssr_pdr_notify(struct qcom_slim_ngd_ctrl *ctrl,
 	case SERVREG_SERVICE_STATE_DOWN:
 		scoped_guard(mutex, &ctrl->ssr_lock) {
 			ctrl->audio_up = false;
-			if (ctrl->registered)
+			if (ctrl->enabled)
 				qcom_slim_ngd_down(ctrl);
 		}
 		break;
@@ -1901,7 +1908,7 @@ static void qcom_slim_ngd_remove(struct platform_device *pdev)
 
 	qcom_slim_ngd_qmi_svc_event_deinit(&ctrl->qmi);
 	cancel_work_sync(&ctrl->ngd_up_work);
-	if (!ctrl->registered)
+	if (!ctrl->enabled)
 		pm_runtime_put_noidle(&pdev->dev);
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
@@ -1913,6 +1920,10 @@ static void qcom_slim_ngd_remove(struct platform_device *pdev)
 
 	ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
 	qcom_slim_ngd_enable(ctrl, false);
+	if (ctrl->registered) {
+		slim_unregister_controller(&ctrl->ctrl);
+		ctrl->registered = false;
+	}
 	cancel_work_sync(&ctrl->m_work);
 	pm_runtime_set_suspended(&pdev->dev);
 }
