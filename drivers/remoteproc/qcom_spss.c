@@ -286,8 +286,7 @@ static int spss_probe(struct platform_device *pdev)
 	struct regmap *tcsr;
 	char fw[sizeof("spss2p.mdt")];
 	int rev, ret;
-	u32 emul;
-	u8 mode;
+	u32 emul, mode;
 
 	if (!qcom_pas_is_available())
 		return -EPROBE_DEFER;
@@ -304,7 +303,7 @@ static int spss_probe(struct platform_device *pdev)
 	rev = guacamole_sm8150_revision();
 	if (rev < 0)
 		return dev_err_probe(dev, rev, "unknown SM8150 revision\n");
-	ret = nvmem_cell_read_u8(dev, "mode", &mode);
+	ret = nvmem_cell_read_variable_le_u32(dev, "mode", &mode);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot read SPSS mode\n");
 	if (mode >= ARRAY_SIZE(modes))
