@@ -35,6 +35,7 @@
 enum elliptic_response_id {
 	ELLIPTIC_ENGINE_DATA = 3,
 	ELLIPTIC_CALIBRATION = 11,
+	ELLIPTIC_VERSION = 12,
 	ELLIPTIC_CALIBRATION_V2 = 15,
 	ELLIPTIC_PROXIMITY = 16,
 	ELLIPTIC_ML_DATA = 19,
@@ -44,6 +45,7 @@ enum elliptic_setting {
 	ELLIPTIC_MICROPHONE_INDEX = 4,
 	ELLIPTIC_MODE = 5,
 	ELLIPTIC_CALIBRATION_STATE = 8,
+	ELLIPTIC_REQUEST_VERSION = 9,
 	ELLIPTIC_GAIN = 11,
 	ELLIPTIC_LOG_LEVEL = 12,
 	ELLIPTIC_SUSPEND = 32,
@@ -61,6 +63,7 @@ enum elliptic_blob_index {
 	ELLIPTIC_BLOB_CALIBRATION,
 	ELLIPTIC_BLOB_CALIBRATION_V2,
 	ELLIPTIC_BLOB_ML_DATA,
+	ELLIPTIC_BLOB_VERSION,
 };
 
 struct elliptic_endpoint {
@@ -91,6 +94,7 @@ struct elliptic_blob {
 static u8 elliptic_cal_data[64];
 static u8 elliptic_cal_v2_data[448];
 static u8 elliptic_ml_data[432];
+static __le32 elliptic_version[4];
 
 static struct elliptic_blob elliptic_blobs[] = {
 	[ELLIPTIC_BLOB_CALIBRATION] = {
@@ -101,6 +105,10 @@ static struct elliptic_blob elliptic_blobs[] = {
 		.data = elliptic_cal_v2_data,
 		.size = sizeof(elliptic_cal_v2_data),
 	},
+	[ELLIPTIC_BLOB_VERSION] = {
+		.data = (u8 *)elliptic_version,
+		.size = sizeof(elliptic_version),
+	},
 	[ELLIPTIC_BLOB_ML_DATA] = {
 		.data = elliptic_ml_data,
 		.size = sizeof(elliptic_ml_data),
@@ -110,6 +118,8 @@ static struct elliptic_blob elliptic_blobs[] = {
 static struct elliptic_blob *elliptic_find_blob(u32 id)
 {
 	switch (id) {
+	case ELLIPTIC_VERSION:
+		return &elliptic_blobs[ELLIPTIC_BLOB_VERSION];
 	case ELLIPTIC_CALIBRATION:
 		return &elliptic_blobs[ELLIPTIC_BLOB_CALIBRATION];
 	case ELLIPTIC_CALIBRATION_V2:
@@ -145,6 +155,7 @@ void q6elliptic_detach(struct device *dev)
 	guard(spinlock_irqsave)(&elliptic_data_lock);
 	if (elliptic_afe == dev) {
 		elliptic_afe = NULL;
+		elliptic_blobs[ELLIPTIC_BLOB_VERSION].ready = false;
 		memset(elliptic_settings, 0, sizeof(elliptic_settings));
 	}
 }
@@ -414,6 +425,7 @@ void q6elliptic_receive(struct device *dev, const struct apr_resp_pkt *pkt)
 		input_event(elliptic_input, EV_MSC, MSC_RAW, response->data[0] == 0);
 		input_sync(elliptic_input);
 		break;
+	case ELLIPTIC_VERSION:
 	case ELLIPTIC_CALIBRATION:
 	case ELLIPTIC_CALIBRATION_V2:
 	case ELLIPTIC_ML_DATA:
@@ -435,6 +447,20 @@ static int elliptic_get_setting(struct snd_kcontrol *control, struct snd_ctl_ele
 	return 0;
 }
 
+static void elliptic_request_version(void)
+{
+	const __le32 query[] = { cpu_to_le32(ELLIPTIC_REQUEST_VERSION), 0, 0 };
+
+	lockdep_assert_held(&elliptic_command_lock);
+	scoped_guard(spinlock_irqsave, &elliptic_data_lock) {
+		if (elliptic_blobs[ELLIPTIC_BLOB_VERSION].ready)
+			return;
+	}
+
+	/* Version discovery is optional and must not block engine startup. */
+	elliptic_send_locked(query, sizeof(query));
+}
+
 static int elliptic_set_setting(enum elliptic_setting setting, s32 value)
 {
 	__le32 params[4] = { cpu_to_le32(setting), cpu_to_le32(value) };
@@ -454,6 +480,8 @@ static int elliptic_set_setting(enum elliptic_setting setting, s32 value)
 	} else if (setting == ELLIPTIC_ENABLE || setting == ELLIPTIC_RAMP_DOWN) {
 		if (setting == ELLIPTIC_RAMP_DOWN && !value)
 			return 0;
+		if (setting == ELLIPTIC_ENABLE && value)
+			elliptic_request_version();
 		params[0] = cpu_to_le32(setting == ELLIPTIC_RAMP_DOWN ? -1 : value);
 		params[1] = 0;
 		ret = elliptic_send_locked(params, sizeof(params));
@@ -578,6 +606,14 @@ static const struct snd_kcontrol_new elliptic_controls[] = {
 	ELLIPTIC_BLOB("Calibration Data", ELLIPTIC_BLOB_CALIBRATION),
 	ELLIPTIC_BLOB("Calibration Ext Data", ELLIPTIC_BLOB_CALIBRATION_V2),
 	ELLIPTIC_BLOB("ML", ELLIPTIC_BLOB_ML_DATA),
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Ultrasound Version",
+		.access = SNDRV_CTL_ELEM_ACCESS_READ,
+		.info = elliptic_blob_info,
+		.get = elliptic_blob_get,
+		.private_value = ELLIPTIC_BLOB_VERSION,
+	},
 };
 
 int q6elliptic_add_controls(struct snd_soc_component *component)
@@ -617,9 +653,22 @@ static ssize_t calibration_v2_show(struct kobject *kobj, struct kobj_attribute *
 	return len + sysfs_emit_at(buf, len, "\n\n");
 }
 
+static ssize_t version_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	guard(spinlock_irqsave)(&elliptic_data_lock);
+	if (!elliptic_blobs[ELLIPTIC_BLOB_VERSION].ready)
+		return -ENODATA;
+
+	return sysfs_emit(buf, "%u.%u.%u.%u\n", le32_to_cpu(elliptic_version[0]),
+			  le32_to_cpu(elliptic_version[1]), le32_to_cpu(elliptic_version[2]),
+			  le32_to_cpu(elliptic_version[3]));
+}
+
+static struct kobj_attribute version_attr = __ATTR_RO(version);
 static struct kobj_attribute calibration_v2_attr = __ATTR_RO(calibration_v2);
 static struct attribute *elliptic_attrs[] = {
 	&calibration_v2_attr.attr,
+	&version_attr.attr,
 	NULL,
 };
 
