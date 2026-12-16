@@ -480,6 +480,8 @@ static int icnss_hw_power_off(struct icnss_priv *priv)
 
 static irqreturn_t fw_error_fatal_handler(int irq, void *ctx)
 {
+	if (watch_boot)
+		ramoops_boot_progress("ICNSS fatal IRQ\n");
 	pr_err("received force error fatal request from FW\n");
 	return IRQ_HANDLED;
 }
@@ -510,6 +512,7 @@ static void icnss_watch_boot(struct work_struct *work)
 	struct icnss_priv *priv = container_of(to_delayed_work(work), struct icnss_priv,
 					       boot_watch);
 	unsigned long state = READ_ONCE(priv->state);
+	bool sample = time_after_eq(jiffies, priv->next_sample);
 	size_t len;
 
 	if (ktime_get_boottime_seconds() >= 60 || test_bit(ICNSS_FW_READY, &state) ||
@@ -527,7 +530,8 @@ static void icnss_watch_boot(struct work_struct *work)
 		}
 	}
 
-	if (!priv->wcnss_checked) {
+	/* Firmware may create the WLAN reason slot after WLFW connects. */
+	if (sample && !priv->wcnss_reason) {
 		const char *reason;
 
 		reason = qcom_smem_get(QCOM_SMEM_HOST_ANY, ICNSS_WCNSS_CRASH_REASON, &len);
@@ -536,8 +540,6 @@ static void icnss_watch_boot(struct work_struct *work)
 			/* Publish the WLAN size before the IRQ sees its slot. */
 			smp_store_release(&priv->wcnss_reason, reason);
 		}
-		ramoops_boot_progress("WLFW dedicated reason slot=%u\n", !!priv->wcnss_reason);
-		priv->wcnss_checked = true;
 	}
 
 	/* The modem initializes the slot with a default watchdog message. */
@@ -559,9 +561,9 @@ static void icnss_watch_boot(struct work_struct *work)
 			icnss_trace_mpss_reason("watch");
 	}
 
-	if (time_after_eq(jiffies, priv->next_sample)) {
-		ramoops_boot_progress("WLFW watch state=%#lx reason_slot=%u\n",
-				      state, !!priv->boot_reason);
+	if (sample) {
+		ramoops_boot_progress("WLFW watch state=%#lx reason_slot=%u wlan_slot=%u\n",
+				      state, !!priv->boot_reason, !!priv->wcnss_reason);
 		priv->next_sample = jiffies + msecs_to_jiffies(200);
 	}
 	schedule_delayed_work(&priv->boot_watch, priv->boot_reason ? 1 : msecs_to_jiffies(100));
@@ -571,6 +573,8 @@ static irqreturn_t fw_crash_indication_handler(int irq, void *ctx)
 {
 	struct icnss_priv *priv = ctx;
 	struct icnss_uevent_fw_down_data fw_down = { .crashed = true };
+
+	ramoops_boot_progress("ICNSS early crash IRQ\n");
 
 	/* Avoid a new SMEM lookup while the remote processor is failing. */
 	if (priv && watch_boot) {
@@ -585,7 +589,6 @@ static irqreturn_t fw_crash_indication_handler(int irq, void *ctx)
 		if (modem && READ_ONCE(*modem))
 			ramoops_boot_progress("WLFW IRQ modem %.*s\n", priv->sample_size, modem);
 	}
-	ramoops_boot_progress("ICNSS early crash IRQ\n");
 	pr_err("received early crash indication from FW\n");
 
 	if (!priv)

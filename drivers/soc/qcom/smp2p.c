@@ -15,6 +15,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
+#include <linux/pstore_ram.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
 #include <linux/soc/qcom/smem.h>
@@ -340,11 +341,16 @@ static void qcom_smp2p_notify_in(struct qcom_smp2p *smp2p)
 			continue;
 
 		if (IS_ENABLED(CONFIG_QCOM_Q6V5_PAS_SUBSYS_MODEM) &&
-		    smp2p->remote_pid == 1)
+		    smp2p->remote_pid == 1) {
+			/* Record the edge before printk and nested IRQ dispatch. */
+			if (!strcmp(entry->name, "wlan"))
+				ramoops_boot_progress("WLAN SMP2P edge=%#x val=%#x en=%*pb\n",
+						      status, val, 32, entry->irq_enabled);
 			dev_notice_ratelimited(smp2p->dev,
 					       "%s changed %#x value %#x enabled %*pb\n",
 					       entry->name, status, val, 32,
 					       entry->irq_enabled);
+		}
 
 		for_each_set_bit(i, entry->irq_enabled, 32) {
 			if (!(status & BIT(i)))
