@@ -99,6 +99,9 @@ static int dsi_get_version(const void __iomem *base, u32 *major, u32 *minor)
 
 /* SM8150 command panels interrupt on link timeouts and lane FIFO faults. */
 #define DSI_ONEPLUS_ERR_MASK		0x13f03b1f
+#define DSI_ONEPLUS_ACK_ERR_MASK	(DSI_ACK_ERR_STATUS_MULTI_ECC | \
+					 DSI_ACK_ERR_STATUS_CRC | \
+					 DSI_ACK_ERR_STATUS_INCOMPLETE)
 #define DSI_CMD_FIFO_MASK		(GENMASK(20, 16) | BIT(9))
 #define DSI_CMD_FIFO_STATUS		(DSI_FIFO_STATUS_CMD_DMA_FIFO_UNDERFLOW | \
 					 DSI_FIFO_STATUS_DLN0_HS_FIFO_OVERFLOW | \
@@ -1731,7 +1734,8 @@ static u32 dsi_ack_err_status(struct msm_dsi_host *msm_host)
 		dsi_write(msm_host, REG_DSI_ACK_ERR_STATUS, status);
 		/* Writing of an extra 0 needed to clear error bits */
 		dsi_write(msm_host, REG_DSI_ACK_ERR_STATUS, 0);
-		pr_err_ratelimited("%s: ack=%#x\n", __func__, status);
+		if (!msm_host->oneplus_panel || (status & DSI_ONEPLUS_ACK_ERR_MASK))
+			pr_err_ratelimited("%s: ack=%#x\n", __func__, status);
 	}
 
 	return status;
@@ -2714,9 +2718,7 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 			u32 ack = dsi_ack_err_status(msm_host);
 
 			/* The panel can send an ACK alongside a valid response. */
-			if (ret >= 0 && (ack & (DSI_ACK_ERR_STATUS_MULTI_ECC |
-						DSI_ACK_ERR_STATUS_CRC |
-						DSI_ACK_ERR_STATUS_INCOMPLETE)))
+			if (ret >= 0 && (ack & DSI_ONEPLUS_ACK_ERR_MASK))
 				return -EBADMSG;
 		}
 		if (ret < 0) {
