@@ -2485,8 +2485,6 @@
 &wifi {
 	compatible = "qcom,sm8150-icnss", "qcom,icnss";
 
-	/delete-property/ clocks;
-	/delete-property/ clock-names;
 	/delete-property/ interrupts;
 
 	interrupts-extended = <&intc GIC_SPI 414 IRQ_TYPE_LEVEL_HIGH>,
