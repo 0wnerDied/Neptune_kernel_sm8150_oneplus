@@ -764,7 +764,7 @@ static int q6lsm_probe(struct apr_device *adev)
 	return q6lsm_register_pcm(dev);
 }
 
-static void q6lsm_remove(struct apr_device *adev)
+static void q6lsm_ssr_down(struct apr_device *adev)
 {
 	struct q6lsm *lsm = dev_get_drvdata(&adev->dev);
 
@@ -782,6 +782,19 @@ static void q6lsm_remove(struct apr_device *adev)
 	}
 }
 
+static void q6lsm_ssr_up(struct apr_device *adev)
+{
+	struct q6lsm *lsm = dev_get_drvdata(&adev->dev);
+
+	guard(mutex)(&lsm->lock);
+	lsm->removed = false;
+}
+
+static void q6lsm_remove(struct apr_device *adev)
+{
+	q6lsm_ssr_down(adev);
+}
+
 static const struct of_device_id q6lsm_of_match[2] = {
 	{ .compatible = "qcom,q6lsm" },
 };
@@ -790,6 +803,8 @@ MODULE_DEVICE_TABLE(of, q6lsm_of_match);
 static struct apr_driver q6lsm_driver = {
 	.probe = q6lsm_probe,
 	.remove = q6lsm_remove,
+	.ssr_down = q6lsm_ssr_down,
+	.ssr_up = q6lsm_ssr_up,
 	.callback = q6lsm_callback,
 	.driver = {
 		.name = "qcom-q6lsm",

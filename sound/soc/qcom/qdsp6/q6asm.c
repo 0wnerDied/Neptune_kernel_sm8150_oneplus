@@ -342,6 +342,7 @@ struct q6asm {
 	struct q6core_svc_api_info ainfo;
 	spinlock_t slock;
 	struct audio_client *session[MAX_SESSIONS + 1];
+	bool offline;
 };
 
 struct audio_client {
@@ -362,6 +363,7 @@ struct audio_client {
 	u64 session_time;
 	int perf_mode;
 	struct q6asm *q6asm;
+	bool offline;
 	struct device *dev;
 };
 
@@ -390,6 +392,8 @@ static int q6asm_send_memory_command(struct audio_client *ac, struct apr_pkt *pk
 	int ret;
 
 	guard(mutex)(&ac->cmd_lock);
+	if (READ_ONCE(ac->offline) || READ_ONCE(ac->q6asm->offline))
+		return -ENETRESET;
 	sequence = atomic_inc_return(&q6asm_memory_sequence);
 	hdr->token = (sequence << ASM_MEMORY_TOKEN_SEQUENCE_SHIFT) |
 		     FIELD_PREP(ASM_MEMORY_TOKEN_SESSION, ac->session) |
@@ -1012,6 +1016,8 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev, q6asm_cb cb,
 
 	if (preferred_id < 0 || preferred_id >= Q6ASM_NUM_FRONTENDS)
 		return ERR_PTR(-EINVAL);
+	if (READ_ONCE(a->offline))
+		return ERR_PTR(-ENETRESET);
 
 	ac = kzalloc_obj(*ac);
 	if (!ac)
@@ -1060,6 +1066,8 @@ static int q6asm_ac_send_cmd_locked(struct audio_client *ac, struct apr_pkt *pkt
 	int rc;
 
 	lockdep_assert_held(&ac->cmd_lock);
+	if (READ_ONCE(ac->offline) || READ_ONCE(ac->q6asm->offline))
+		return -ENETRESET;
 	ac->result.opcode = 0;
 	ac->result.status = 0;
 
@@ -1068,7 +1076,11 @@ static int q6asm_ac_send_cmd_locked(struct audio_client *ac, struct apr_pkt *pkt
 		return rc;
 
 	rc = wait_event_timeout(ac->cmd_wait,
-				(ac->result.opcode == hdr->opcode), 5 * HZ);
+				(ac->result.opcode == hdr->opcode) ||
+				READ_ONCE(ac->offline) ||
+				READ_ONCE(ac->q6asm->offline), 5 * HZ);
+	if (READ_ONCE(ac->offline) || READ_ONCE(ac->q6asm->offline))
+		return -ENETRESET;
 	if (!rc) {
 		dev_err(ac->dev, "CMD %x timeout\n", hdr->opcode);
 		return -ETIMEDOUT;
@@ -1886,6 +1898,8 @@ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
 	unsigned long flags;
 	int rc;
 
+	if (READ_ONCE(ac->offline) || READ_ONCE(ac->q6asm->offline))
+		return -ESHUTDOWN;
 	spin_lock_irqsave(&ac->lock, flags);
 	port = &ac->port[SNDRV_PCM_STREAM_PLAYBACK];
 	if (!port->buf || !port->mem_map_handle) {
@@ -2035,8 +2049,43 @@ static const struct of_device_id q6asm_device_id[]  = {
 MODULE_DEVICE_TABLE(of, q6asm_device_id);
 #endif
 
+static void q6asm_ssr_down(struct apr_device *adev)
+{
+	struct q6asm *a = dev_get_drvdata(&adev->dev);
+	unsigned long flags, cflags;
+	int i;
+
+	WRITE_ONCE(a->offline, true);
+	spin_lock_irqsave(&a->slock, flags);
+	for (i = 1; i <= MAX_SESSIONS; i++) {
+		struct audio_client *ac = a->session[i];
+
+		if (!ac)
+			continue;
+		WRITE_ONCE(ac->offline, true);
+		wake_up_all(&ac->cmd_wait);
+		spin_lock_irqsave(&ac->lock, cflags);
+		if (ac->memory_reply.token) {
+			ac->memory_reply.status = -ENETRESET;
+			complete_all(&ac->memory_reply.done);
+		}
+		spin_unlock_irqrestore(&ac->lock, cflags);
+	}
+	spin_unlock_irqrestore(&a->slock, flags);
+}
+
+static void q6asm_ssr_up(struct apr_device *adev)
+{
+	struct q6asm *a = dev_get_drvdata(&adev->dev);
+
+	WRITE_ONCE(a->offline, false);
+	q6core_get_svc_api_info(adev->svc_id, &a->ainfo);
+}
+
 static struct apr_driver qcom_q6asm_driver = {
 	.probe = q6asm_probe,
+	.ssr_down = q6asm_ssr_down,
+	.ssr_up = q6asm_ssr_up,
 	.callback = q6asm_srvc_callback,
 	.driver = {
 		.name = "qcom-q6asm",

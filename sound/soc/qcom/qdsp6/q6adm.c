@@ -79,6 +79,7 @@ struct q6copp {
 	wait_queue_head_t wait;
 	struct list_head node;
 	struct q6adm *adm;
+	bool offline;
 };
 
 struct q6adm_calibration_reply {
@@ -91,6 +92,7 @@ struct q6adm_calibration_reply {
 };
 
 struct q6adm_mapped_buffer {
+	struct dma_buf *dmabuf;
 	struct q6dsp_dma_lease *lease;
 	phys_addr_t addr;
 	u32 handle;
@@ -145,10 +147,12 @@ struct q6adm {
 	wait_queue_head_t matrix_map_wait;
 	struct device *dma_dev;
 	struct q6adm_mapped_buffer topology;
+	u32 topology_size;
 	u32 pending_topology_size;
 	struct list_head device_topologies;
 	struct list_head cal_slots;
 	bool instance_id_supported;
+	bool offline;
 	u64 audproc_generation;
 	struct q6adm_calibration_reply cal_reply;
 	spinlock_t cal_lock; /* Protects only the APR calibration reply. */
@@ -232,6 +236,10 @@ static int q6adm_apr_send_copp_pkt(struct q6adm *adm, struct q6copp *copp,
 	int ret;
 
 	mutex_lock(&adm->lock);
+	if (READ_ONCE(adm->offline) || READ_ONCE(copp->offline)) {
+		ret = -ENETRESET;
+		goto err;
+	}
 	copp->result.opcode = 0;
 	copp->result.status = 0;
 	ret = apr_send_pkt(adm->apr, pkt);
@@ -245,14 +253,20 @@ static int q6adm_apr_send_copp_pkt(struct q6adm *adm, struct q6copp *copp,
 	if (rsp_opcode)
 		ret = wait_event_timeout(copp->wait,
 					 (copp->result.opcode == opcode) ||
-					 (copp->result.opcode == rsp_opcode),
+					 (copp->result.opcode == rsp_opcode) ||
+					 READ_ONCE(adm->offline) ||
+					 READ_ONCE(copp->offline),
 					 msecs_to_jiffies(TIMEOUT_MS));
 	else
 		ret = wait_event_timeout(copp->wait,
-					 (copp->result.opcode == opcode),
+					 (copp->result.opcode == opcode) ||
+					 READ_ONCE(adm->offline) ||
+					 READ_ONCE(copp->offline),
 					 msecs_to_jiffies(TIMEOUT_MS));
 
-	if (!ret) {
+	if (READ_ONCE(adm->offline) || READ_ONCE(copp->offline)) {
+		ret = -ENETRESET;
+	} else if (!ret) {
 		dev_err(dev, "ADM copp cmd timedout\n");
 		ret = -ETIMEDOUT;
 	} else if (copp->result.status > 0) {
@@ -290,9 +304,11 @@ static void q6adm_free_copp(struct kref *ref)
 	unsigned long flags;
 	int ret;
 
-	ret = q6adm_device_close(adm, c, c->afe_port, c->copp_idx);
-	if (ret < 0)
-		dev_err(adm->dev, "Failed to close copp %d\n", ret);
+	if (!READ_ONCE(c->offline) && !READ_ONCE(adm->offline)) {
+		ret = q6adm_device_close(adm, c, c->afe_port, c->copp_idx);
+		if (ret < 0 && ret != -ENETRESET)
+			dev_err(adm->dev, "Failed to close copp %d\n", ret);
+	}
 
 	spin_lock_irqsave(&adm->copps_list_lock, flags);
 	clear_bit(c->copp_idx, &adm->copp_bitmap[c->afe_port]);
@@ -360,6 +376,8 @@ static int q6adm_send_calibration(struct q6adm *adm, struct q6dsp_dma_lease *lea
 	int ret;
 
 	lockdep_assert_held(&adm->lock);
+	if (READ_ONCE(adm->offline))
+		return -ENETRESET;
 	pkt->hdr.token = ADM_CAL_TOKEN | atomic_inc_return(&q6adm_cal_sequence);
 	u32 dsp_status = 0;
 
@@ -394,8 +412,8 @@ static int q6adm_send_calibration(struct q6adm *adm, struct q6dsp_dma_lease *lea
 	return ret;
 }
 
-static int q6adm_map_calibration_buffer(struct q6adm *adm, struct dma_buf *dmabuf,
-				       struct q6adm_mapped_buffer *buffer)
+static int q6adm_map_buffer_locked(struct q6adm *adm, struct dma_buf *dmabuf,
+				   struct q6adm_mapped_buffer *buffer)
 {
 	struct q6adm_calibration_map_packet pkt = {
 		.hdr = {
@@ -412,12 +430,14 @@ static int q6adm_map_calibration_buffer(struct q6adm *adm, struct dma_buf *dmabu
 	u32 handle;
 	int ret;
 
-	if (!dmabuf->size || dmabuf->size > U32_MAX || !IS_ALIGNED(dmabuf->size, SZ_4K))
+	lockdep_assert_held(&adm->lock);
+	if (buffer->lease)
+		return 0;
+	if (!dmabuf || !dmabuf->size || dmabuf->size > U32_MAX ||
+	    !IS_ALIGNED(dmabuf->size, SZ_4K))
 		return -EINVAL;
 	if (!adm->dma_dev)
 		return -EOPNOTSUPP;
-	if (buffer->lease)
-		return -EBUSY;
 
 	lease = q6dsp_dma_import_buffer(adm->dma_dev, dmabuf, &addr);
 	if (IS_ERR(lease))
@@ -445,6 +465,23 @@ release_buffer:
 	return ret;
 }
 
+static int q6adm_map_calibration_buffer(struct q6adm *adm, struct dma_buf *dmabuf,
+				       struct q6adm_mapped_buffer *buffer)
+{
+	int ret;
+
+	if (buffer->dmabuf || buffer->lease)
+		return -EBUSY;
+
+	ret = q6adm_map_buffer_locked(adm, dmabuf, buffer);
+	if (ret)
+		return ret;
+
+	get_dma_buf(dmabuf);
+	buffer->dmabuf = dmabuf;
+	return 0;
+}
+
 static int q6adm_unmap_calibration_buffer(struct q6adm *adm, struct q6adm_mapped_buffer *buffer)
 {
 	struct q6adm_calibration_unmap_packet pkt = {
@@ -454,14 +491,23 @@ static int q6adm_unmap_calibration_buffer(struct q6adm *adm, struct q6adm_mapped
 			.opcode = ADM_CMD_SHARED_MEM_UNMAP_REGIONS,
 		},
 	};
-	int ret;
+	int ret = 0;
 
-	if (!buffer->lease)
+	if (!buffer->lease && !buffer->dmabuf)
 		return -ENOENT;
-	pkt.handle = cpu_to_le32(buffer->handle);
-	ret = q6adm_send_calibration(adm, buffer->lease, (struct apr_pkt *)&pkt, NULL, NULL);
-	q6dsp_dma_release_buffer(buffer->lease, ret != 0);
-	buffer->lease = NULL;
+	if (buffer->lease) {
+		pkt.handle = cpu_to_le32(buffer->handle);
+		ret = q6adm_send_calibration(adm, buffer->lease, (struct apr_pkt *)&pkt,
+					     NULL, NULL);
+		q6dsp_dma_release_buffer(buffer->lease, ret != 0);
+		buffer->lease = NULL;
+		buffer->handle = 0;
+	}
+	if (buffer->dmabuf) {
+		dma_buf_put(buffer->dmabuf);
+		buffer->dmabuf = NULL;
+	}
+	buffer->size = 0;
 	return ret;
 }
 
@@ -506,10 +552,11 @@ int q6adm_set_custom_topology(struct device *dev, u32 size)
 		return -ENODEV;
 	adm = dev_get_drvdata(dev);
 	guard(mutex)(&adm->lock);
-	if (!adm->topology.lease)
+	if (!adm->topology.dmabuf)
 		return -ENOENT;
 	if (size > adm->topology.size)
 		return -EMSGSIZE;
+	adm->topology_size = size;
 	adm->pending_topology_size = size;
 	return 0;
 }
@@ -531,6 +578,7 @@ int q6adm_unmap_custom_topology(struct device *dev)
 		return -ENODEV;
 	adm = dev_get_drvdata(dev);
 	guard(mutex)(&adm->lock);
+	adm->topology_size = 0;
 	adm->pending_topology_size = 0;
 	return q6adm_unmap_calibration_buffer(adm, &adm->topology);
 }
@@ -800,6 +848,9 @@ static int q6adm_register_custom_topology(struct q6adm *adm)
 	guard(mutex)(&adm->lock);
 	if (!adm->pending_topology_size)
 		return 0;
+	ret = q6adm_map_buffer_locked(adm, adm->topology.dmabuf, &adm->topology);
+	if (ret)
+		return ret;
 	pkt.address_lo = cpu_to_le32(lower_32_bits(adm->topology.addr));
 	pkt.address_hi = cpu_to_le32(upper_32_bits(adm->topology.addr));
 	pkt.handle = cpu_to_le32(adm->topology.handle);
@@ -1187,6 +1238,9 @@ static int q6adm_apply_audproc(struct q6adm *adm, struct q6copp *copp,
 		if (cal->generation == *generation)
 			return 0;
 
+		ret = q6adm_map_buffer_locked(adm, cal->buffer.dmabuf, &cal->buffer);
+		if (ret)
+			return ret;
 		pkt.hdr.opcode = cal->format == Q6ADM_CAL_PARAM_V3 ?
 			ADM_CMD_SET_PP_PARAMS_V6 : ADM_CMD_SET_PP_PARAMS_V5;
 		pkt.address_lo = cpu_to_le32(lower_32_bits(cal->buffer.addr));
@@ -1284,6 +1338,10 @@ int q6adm_matrix_map(struct device *dev, int path,
 	}
 
 	mutex_lock(&adm->lock);
+	if (READ_ONCE(adm->offline)) {
+		ret = -ENETRESET;
+		goto fail_cmd;
+	}
 	adm->result.status = 0;
 	adm->result.opcode = 0;
 
@@ -1294,9 +1352,13 @@ int q6adm_matrix_map(struct device *dev, int path,
 		goto fail_cmd;
 	}
 	ret = wait_event_timeout(adm->matrix_map_wait,
-				 adm->result.opcode == pkt->hdr.opcode,
+				 adm->result.opcode == pkt->hdr.opcode ||
+				 READ_ONCE(adm->offline),
 				 msecs_to_jiffies(TIMEOUT_MS));
-	if (!ret) {
+	if (READ_ONCE(adm->offline)) {
+		ret = -ENETRESET;
+		goto fail_cmd;
+	} else if (!ret) {
 		dev_err(dev, "routing for stream %d failed\n",
 		       payload_map.session_id);
 		ret = -ETIMEDOUT;
@@ -1382,6 +1444,52 @@ static int q6adm_probe(struct apr_device *adev)
 	return devm_of_platform_populate(dev);
 }
 
+static void q6adm_ssr_down(struct apr_device *adev)
+{
+	struct q6adm *adm = dev_get_drvdata(&adev->dev);
+	struct q6adm_calibration_slot *cal;
+	struct q6copp *copp;
+
+	WRITE_ONCE(adm->offline, true);
+	wake_up_all(&adm->matrix_map_wait);
+	scoped_guard(spinlock_irqsave, &adm->copps_list_lock) {
+		list_for_each_entry(copp, &adm->copps_list, node) {
+			WRITE_ONCE(copp->offline, true);
+			wake_up_all(&copp->wait);
+		}
+	}
+	scoped_guard(spinlock_irqsave, &adm->cal_lock) {
+		if (adm->cal_reply.token) {
+			adm->cal_reply.status = -ENETRESET;
+			complete_all(&adm->cal_reply.done);
+		}
+	}
+
+	guard(mutex)(&adm->lock);
+	if (adm->topology.lease) {
+		q6dsp_dma_release_buffer(adm->topology.lease, true);
+		adm->topology.lease = NULL;
+		adm->topology.handle = 0;
+	}
+	adm->pending_topology_size = adm->topology_size;
+	list_for_each_entry(cal, &adm->cal_slots, node) {
+		if (cal->buffer.lease) {
+			q6dsp_dma_release_buffer(cal->buffer.lease, true);
+			cal->buffer.lease = NULL;
+			cal->buffer.handle = 0;
+		}
+	}
+}
+
+static void q6adm_ssr_up(struct apr_device *adev)
+{
+	struct q6adm *adm = dev_get_drvdata(&adev->dev);
+
+	guard(mutex)(&adm->lock);
+	WRITE_ONCE(adm->offline, false);
+	q6core_get_svc_api_info(adev->svc_id, &adm->ainfo);
+}
+
 static void q6adm_remove(struct apr_device *adev)
 {
 	struct q6adm *adm = dev_get_drvdata(&adev->dev);
@@ -1391,8 +1499,13 @@ static void q6adm_remove(struct apr_device *adev)
 	guard(mutex)(&adm->lock);
 	if (adm->topology.lease)
 		q6dsp_dma_release_buffer(adm->topology.lease, true);
+	if (adm->topology.dmabuf)
+		dma_buf_put(adm->topology.dmabuf);
 	list_for_each_entry_safe(cal, tmp, &adm->cal_slots, node) {
-		q6dsp_dma_release_buffer(cal->buffer.lease, true);
+		if (cal->buffer.lease)
+			q6dsp_dma_release_buffer(cal->buffer.lease, true);
+		if (cal->buffer.dmabuf)
+			dma_buf_put(cal->buffer.dmabuf);
 		list_del(&cal->node);
 		kfree(cal);
 	}
@@ -1412,6 +1525,8 @@ MODULE_DEVICE_TABLE(of, q6adm_device_id);
 static struct apr_driver qcom_q6adm_driver = {
 	.probe = q6adm_probe,
 	.remove = q6adm_remove,
+	.ssr_down = q6adm_ssr_down,
+	.ssr_up = q6adm_ssr_up,
 	.callback = q6adm_callback,
 	.driver = {
 		.name = "qcom-q6adm",

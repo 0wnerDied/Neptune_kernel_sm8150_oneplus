@@ -1201,7 +1201,7 @@ static int q6voice_apr_probe(struct apr_device *adev)
 	return ret;
 }
 
-static void q6voice_apr_remove(struct apr_device *adev)
+static void q6voice_ssr_down(struct apr_device *adev)
 {
 	struct q6voice_service *service = dev_get_drvdata(&adev->dev);
 	int i;
@@ -1214,13 +1214,30 @@ static void q6voice_apr_remove(struct apr_device *adev)
 	}
 
 	guard(mutex)(&q6voice_lock);
-	for (i = 0; i < Q6VOICE_SERVICES; i++)
-		if (q6voice_services[i] == service)
-			q6voice_services[i] = NULL;
 	for (i = 0; i < Q6VOICE_MODES; i++)
 		q6voice_cal_release(i, q6voice_sessions[i].cal, true);
 	memset(q6voice_sessions, 0, sizeof(q6voice_sessions));
 	memset(q6voice_version, 0, sizeof(q6voice_version));
+}
+
+static void q6voice_ssr_up(struct apr_device *adev)
+{
+	struct q6voice_service *service = dev_get_drvdata(&adev->dev);
+
+	guard(spinlock_irq)(&service->lock);
+	service->offline = false;
+}
+
+static void q6voice_apr_remove(struct apr_device *adev)
+{
+	struct q6voice_service *service = dev_get_drvdata(&adev->dev);
+	int i;
+
+	q6voice_ssr_down(adev);
+	guard(mutex)(&q6voice_lock);
+	for (i = 0; i < Q6VOICE_SERVICES; i++)
+		if (q6voice_services[i] == service)
+			q6voice_services[i] = NULL;
 }
 
 static const struct of_device_id q6voice_of_match[] = {
@@ -1234,6 +1251,8 @@ MODULE_DEVICE_TABLE(of, q6voice_of_match);
 static struct apr_driver q6voice_driver = {
 	.probe = q6voice_apr_probe,
 	.remove = q6voice_apr_remove,
+	.ssr_down = q6voice_ssr_down,
+	.ssr_up = q6voice_ssr_up,
 	.callback = q6voice_apr_callback,
 	.driver = {
 		.name = "qcom-q6voice",
