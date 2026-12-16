@@ -140,6 +140,8 @@ static struct device *elliptic_afe;
 static struct input_dev *elliptic_input;
 static struct wakeup_source *elliptic_wake;
 static bool elliptic_ready;
+static bool elliptic_offline;
+static bool elliptic_needs_replay;
 static bool elliptic_instance_id;
 static u64 elliptic_pre_iid_settings;
 static s32 elliptic_settings[ELLIPTIC_SETTING_COUNT];
@@ -167,6 +169,7 @@ void q6elliptic_attach(struct device *dev)
 	guard(mutex)(&elliptic_command_lock);
 	guard(spinlock_irqsave)(&elliptic_data_lock);
 	elliptic_afe = dev;
+	WRITE_ONCE(elliptic_offline, false);
 }
 
 void q6elliptic_detach(struct device *dev)
@@ -177,6 +180,8 @@ void q6elliptic_detach(struct device *dev)
 	guard(spinlock_irqsave)(&elliptic_data_lock);
 	if (elliptic_afe == dev) {
 		elliptic_afe = NULL;
+		WRITE_ONCE(elliptic_offline, false);
+		elliptic_needs_replay = false;
 		elliptic_pre_iid_settings = 0;
 		for (i = 0; i < ARRAY_SIZE(elliptic_blobs); i++)
 			elliptic_blobs[i].pre_iid = false;
@@ -189,6 +194,8 @@ static int elliptic_send_locked(const void *data, size_t size)
 {
 	lockdep_assert_held(&elliptic_command_lock);
 	if (!smp_load_acquire(&elliptic_ready) || !elliptic_afe)
+		return -ENODEV;
+	if (READ_ONCE(elliptic_offline))
 		return -ENODEV;
 
 	return q6afe_elliptic_set_param(elliptic_afe, READ_ONCE(elliptic_instance_id),
@@ -498,47 +505,96 @@ static int elliptic_send_enable_locked(s32 value)
 	return elliptic_send_locked(params, sizeof(params));
 }
 
-void q6elliptic_set_instance_id_support(bool supported)
+static int elliptic_replay_locked(bool all)
 {
 	u8 snapshot[sizeof(elliptic_cal_v2_data)];
-	bool prev;
-	int i;
+	int i, err = 0;
 
-	guard(mutex)(&elliptic_command_lock);
-	prev = READ_ONCE(elliptic_instance_id);
-	WRITE_ONCE(elliptic_instance_id, supported);
-	if (!supported || prev || !elliptic_afe)
-		return;
-
+	lockdep_assert_held(&elliptic_command_lock);
 	for (i = 0; i < ARRAY_SIZE(elliptic_writable_blobs); i++) {
 		struct elliptic_blob *blob = &elliptic_blobs[elliptic_writable_blobs[i]];
 		bool replay;
 
 		scoped_guard(spinlock_irqsave, &elliptic_data_lock) {
-			replay = blob->pre_iid;
+			replay = all ? blob->ready : blob->pre_iid;
 			if (replay) {
 				memcpy(snapshot, blob->data, blob->size);
 				blob->pre_iid = false;
 			}
 		}
-		if (replay)
-			elliptic_send_locked(snapshot, blob->size);
+		if (replay) {
+			int ret = elliptic_send_locked(snapshot, blob->size);
+
+			if (ret && !err)
+				err = ret;
+		}
 	}
 
 	for (i = 0; i < ARRAY_SIZE(elliptic_config_settings); i++) {
 		enum elliptic_setting setting = elliptic_config_settings[i];
 
-		if (!(elliptic_pre_iid_settings & BIT_ULL(setting)))
+		if (all) {
+			if (!elliptic_settings[setting])
+				continue;
+		} else if (!(elliptic_pre_iid_settings & BIT_ULL(setting))) {
 			continue;
+		}
 		elliptic_pre_iid_settings &= ~BIT_ULL(setting);
-		elliptic_send_setting_locked(setting, elliptic_settings[setting]);
+		if (elliptic_send_setting_locked(setting, elliptic_settings[setting]) && !err)
+			err = -EIO;
 	}
 
-	if (elliptic_pre_iid_settings & BIT_ULL(ELLIPTIC_ENABLE)) {
+	if (!all && (elliptic_pre_iid_settings & BIT_ULL(ELLIPTIC_ENABLE))) {
 		elliptic_pre_iid_settings &= ~BIT_ULL(ELLIPTIC_ENABLE);
 		if (elliptic_settings[ELLIPTIC_ENABLE])
 			elliptic_request_version();
 		elliptic_send_enable_locked(elliptic_settings[ELLIPTIC_ENABLE]);
+	}
+
+	return err;
+}
+
+void q6elliptic_ssr_down(struct device *dev)
+{
+	guard(mutex)(&elliptic_command_lock);
+	guard(spinlock_irqsave)(&elliptic_data_lock);
+	if (elliptic_afe != dev)
+		return;
+	WRITE_ONCE(elliptic_offline, true);
+	elliptic_needs_replay = true;
+	elliptic_blobs[ELLIPTIC_BLOB_VERSION].ready = false;
+	elliptic_settings[ELLIPTIC_ENABLE] = 0;
+	elliptic_settings[ELLIPTIC_RX_PORT] = 0;
+	elliptic_settings[ELLIPTIC_TX_PORT] = 0;
+}
+
+void q6elliptic_ssr_up(struct device *dev)
+{
+	guard(mutex)(&elliptic_command_lock);
+	if (elliptic_afe != dev)
+		return;
+	WRITE_ONCE(elliptic_offline, false);
+	if (elliptic_needs_replay && READ_ONCE(elliptic_instance_id)) {
+		if (!elliptic_replay_locked(true))
+			elliptic_needs_replay = false;
+	}
+}
+
+void q6elliptic_set_instance_id_support(bool supported)
+{
+	bool prev;
+
+	guard(mutex)(&elliptic_command_lock);
+	prev = READ_ONCE(elliptic_instance_id);
+	WRITE_ONCE(elliptic_instance_id, supported);
+	if (!supported || prev || !elliptic_afe || READ_ONCE(elliptic_offline))
+		return;
+
+	if (elliptic_needs_replay) {
+		if (!elliptic_replay_locked(true))
+			elliptic_needs_replay = false;
+	} else {
+		elliptic_replay_locked(false);
 	}
 }
 
@@ -565,6 +621,9 @@ static int elliptic_set_setting(enum elliptic_setting setting, s32 value)
 		ret = elliptic_send_enable_locked(-1);
 		return ret ?: 1;
 	} else if (setting == ELLIPTIC_ENABLE) {
+		if (value && elliptic_needs_replay && iid_supported &&
+		    !elliptic_replay_locked(true))
+			elliptic_needs_replay = false;
 		if (value)
 			elliptic_request_version();
 		ret = elliptic_send_enable_locked(value);

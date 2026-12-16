@@ -18,6 +18,8 @@ struct snd_soc_pcm_runtime;
 
 void q6elliptic_attach(struct device *dev);
 void q6elliptic_detach(struct device *dev);
+void q6elliptic_ssr_down(struct device *dev);
+void q6elliptic_ssr_up(struct device *dev);
 void q6elliptic_receive(struct device *dev, const struct apr_resp_pkt *pkt);
 void q6elliptic_set_instance_id_support(bool supported);
 int q6elliptic_add_controls(struct snd_soc_component *component);

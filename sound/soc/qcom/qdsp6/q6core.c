@@ -131,8 +131,10 @@ struct q6core {
 	struct q6dsp_dma_lease *topology_lease;
 	struct dma_buf *topology_buffer;
 	phys_addr_t topology_addr;
+	u32 topology_payload_size;
 	struct q6core_topology_reply topology_reply;
 	spinlock_t topology_lock; /* Protects the asynchronous topology reply. */
+	bool offline;
 	bool resp_received;
 	uint32_t num_services;
 	struct avcs_cmdrsp_get_fwk_version *fwk_version;
@@ -348,13 +350,39 @@ static int q6core_send_topology(struct q6core *core, struct apr_hdr *hdr, size_t
 	return ret;
 }
 
-static void q6core_release_topology(struct q6core *core, bool retire)
+static void q6core_release_topology(struct q6core *core, bool retire, bool drop_buffer)
 {
 	lockdep_assert_held(&q6core_lock);
 	if (core->topology_lease)
 		q6dsp_dma_release_buffer(core->topology_lease, retire);
 	core->topology_lease = NULL;
-	core->topology_buffer = NULL;
+	if (drop_buffer) {
+		if (core->topology_buffer)
+			dma_buf_put(core->topology_buffer);
+		core->topology_buffer = NULL;
+		core->topology_payload_size = 0;
+	}
+}
+
+static int q6core_ensure_topology_mapped(struct q6core *core)
+{
+	struct q6dsp_dma_lease *lease;
+
+	lockdep_assert_held(&q6core_lock);
+	if (core->topology_lease)
+		return 0;
+	if (!core->topology_buffer)
+		return -ENOENT;
+	lease = q6dsp_dma_import_buffer(core->dma_dev, core->topology_buffer,
+					&core->topology_addr);
+	if (IS_ERR(lease))
+		return PTR_ERR(lease);
+	if (!IS_ALIGNED(core->topology_addr, SZ_4K)) {
+		q6dsp_dma_release_buffer(lease, false);
+		return -ERANGE;
+	}
+	core->topology_lease = lease;
+	return 0;
 }
 
 static int q6core_register_legacy_topology(struct q6core *core, u32 size)
@@ -399,7 +427,7 @@ static int q6core_register_legacy_topology(struct q6core *core, u32 size)
 				  &value, &uncertain);
 	if (ret) {
 		if (uncertain)
-			q6core_release_topology(core, true);
+			q6core_release_topology(core, true, false);
 		return ret;
 	}
 
@@ -410,7 +438,7 @@ static int q6core_register_legacy_topology(struct q6core *core, u32 size)
 	unmap_ret = q6core_send_topology(core, &unmap.hdr, sizeof(unmap),
 					AVCS_CMD_SHARED_MEM_UNMAP_REGIONS, NULL, NULL);
 	if (unmap_ret)
-		q6core_release_topology(core, true);
+		q6core_release_topology(core, true, false);
 	return ret ?: unmap_ret;
 }
 
@@ -467,22 +495,34 @@ int q6core_legacy_topology(struct device *dev, enum q6core_topology_op op,
 			q6dsp_dma_release_buffer(lease, false);
 			return -ERANGE;
 		}
+		get_dma_buf(buffer);
 		core->topology_lease = lease;
 		core->topology_buffer = buffer;
 		return 0;
-	case Q6CORE_TOPOLOGY_SET:
+	case Q6CORE_TOPOLOGY_SET: {
+		int ret;
+
 		if (core->topology_buffer != buffer)
 			return -ENOENT;
 		if (!payload_size || payload_size > buffer->size ||
 		    !IS_ALIGNED(payload_size, sizeof(u32)))
 			return -EINVAL;
-		return q6core_register_legacy_topology(core, payload_size);
+		if (READ_ONCE(core->offline))
+			return -ENETRESET;
+		ret = q6core_ensure_topology_mapped(core);
+		if (ret)
+			return ret;
+		ret = q6core_register_legacy_topology(core, payload_size);
+		if (!ret)
+			core->topology_payload_size = payload_size;
+		return ret;
+	}
 	case Q6CORE_TOPOLOGY_DEALLOC:
 		if (payload_size)
 			return -EINVAL;
 		if (core->topology_buffer != buffer)
 			return -ENOENT;
-		q6core_release_topology(core, false);
+		q6core_release_topology(core, false, true);
 		return 0;
 	}
 	return -EINVAL;
@@ -512,6 +552,17 @@ int q6core_load_topology_modules(u32 topology)
 	guard(mutex)(&q6core_lock);
 	if (!g_core)
 		return -ENODEV;
+	if (READ_ONCE(g_core->offline))
+		return -ENETRESET;
+	if (!g_core->topology_lease && g_core->topology_buffer &&
+	    g_core->topology_payload_size) {
+		ret = q6core_ensure_topology_mapped(g_core);
+		if (!ret)
+			ret = q6core_register_legacy_topology(g_core,
+							      g_core->topology_payload_size);
+		if (ret)
+			return ret;
+	}
 	ret = apr_send_pkt(g_core->adev, (struct apr_pkt *)&load);
 	return ret < 0 ? ret : 0;
 }
@@ -532,8 +583,11 @@ static int q6core_get_fwk_versions(struct q6core *core)
 	if (rc < 0)
 		return rc;
 
-	rc = wait_event_timeout(core->wait, (core->resp_received),
+	rc = wait_event_timeout(core->wait,
+				core->resp_received || READ_ONCE(core->offline),
 				msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
+	if (READ_ONCE(core->offline))
+		return -ENETRESET;
 	if (rc > 0 && core->resp_received) {
 		core->resp_received = false;
 
@@ -562,8 +616,11 @@ static int q6core_get_svc_versions(struct q6core *core)
 	if (rc < 0)
 		return rc;
 
-	rc = wait_event_timeout(core->wait, (core->resp_received),
+	rc = wait_event_timeout(core->wait,
+				core->resp_received || READ_ONCE(core->offline),
 				msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
+	if (READ_ONCE(core->offline))
+		return -ENETRESET;
 	if (rc > 0 && core->resp_received) {
 		core->resp_received = false;
 		return 0;
@@ -578,7 +635,11 @@ static bool __q6core_is_adsp_ready(struct q6core *core)
 	struct apr_pkt pkt = {};
 	int rc;
 
+	if (READ_ONCE(core->offline))
+		return false;
+
 	core->get_state_supported = false;
+	core->resp_received = false;
 
 	pkt.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
 				      APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
@@ -589,18 +650,17 @@ static bool __q6core_is_adsp_ready(struct q6core *core)
 	if (rc < 0)
 		return false;
 
-	rc = wait_event_timeout(core->wait, (core->resp_received),
+	rc = wait_event_timeout(core->wait,
+				core->resp_received || READ_ONCE(core->offline),
 				msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
+	if (READ_ONCE(core->offline))
+		return false;
 	if (rc > 0 && core->resp_received) {
 		core->resp_received = false;
 
-		if (core->avcs_state)
+		if (core->avcs_state || !core->get_state_supported)
 			return true;
 	}
-
-	/* assume that the adsp is up if we not support this command */
-	if (!core->get_state_supported)
-		return true;
 
 	return false;
 }
@@ -718,15 +778,49 @@ static int q6core_probe(struct apr_device *adev)
 	return 0;
 }
 
-static void q6core_exit(struct apr_device *adev)
+static void q6core_ssr_down(struct apr_device *adev)
+{
+	struct q6core *core = dev_get_drvdata(&adev->dev);
+
+	WRITE_ONCE(core->offline, true);
+	wake_up_all(&core->wait);
+	scoped_guard(spinlock_irqsave, &core->topology_lock) {
+		if (core->topology_reply.token) {
+			core->topology_reply.status = -ENETRESET;
+			complete_all(&core->topology_reply.done);
+		}
+	}
+
+	guard(mutex)(&q6core_lock);
+	q6core_release_topology(core, true, false);
+	core->avcs_state = 0;
+	core->resp_received = false;
+	kfree(core->fwk_version);
+	core->fwk_version = NULL;
+	kfree(core->svc_version);
+	core->svc_version = NULL;
+	core->fwk_version_supported = false;
+	core->get_version_supported = false;
+	core->is_version_requested = false;
+}
+
+static void q6core_ssr_up(struct apr_device *adev)
 {
 	struct q6core *core = dev_get_drvdata(&adev->dev);
 
 	guard(mutex)(&q6core_lock);
+	core->resp_received = false;
+	WRITE_ONCE(core->offline, false);
+}
+
+static void q6core_exit(struct apr_device *adev)
+{
+	struct q6core *core = dev_get_drvdata(&adev->dev);
+
+	q6core_ssr_down(adev);
+	guard(mutex)(&q6core_lock);
 	g_core = NULL;
-	q6core_release_topology(core, false);
-	kfree(core->fwk_version);
-	kfree(core->svc_version);
+	q6core_release_topology(core, false, true);
 }
 
 #ifdef CONFIG_OF
@@ -739,6 +833,8 @@ MODULE_DEVICE_TABLE(of, q6core_device_id);
 static struct apr_driver qcom_q6core_driver = {
 	.probe = q6core_probe,
 	.remove = q6core_exit,
+	.ssr_down = q6core_ssr_down,
+	.ssr_up = q6core_ssr_up,
 	.callback = q6core_callback,
 	.driver = {
 		.name = "qcom-q6core",
