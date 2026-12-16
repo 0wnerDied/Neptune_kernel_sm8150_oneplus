@@ -1261,16 +1261,24 @@ static int core_get_iris1(struct venus_core *core)
 static int iris1_power_off(struct venus_core *core)
 {
 	struct device *dev = core->dev;
+	bool sys_err = test_bit(0, &core->sys_error);
 	int i, ret, error = 0;
 
-	/* Regain software control before disabling the shared clocks. */
-	for (i = 2; i > 0; i--) {
-		if (!(core->iris1_hwmode & BIT(i)))
-			continue;
-		ret = dev_pm_genpd_set_hwmode(core->pmdomains->pd_devs[i], false);
-		if (ret)
-			return ret;
-		core->iris1_hwmode &= ~BIT(i);
+	/*
+	 * On normal power-off, regain software GDSC control before stopping
+	 * clocks. After a SYS_ERROR/NoC fault, stop clocks and pulse the
+	 * AHB2AXI resets first so hung bus transactions cannot stall GDSC
+	 * teardown or trigger a SoC reset.
+	 */
+	if (!sys_err) {
+		for (i = 2; i > 0; i--) {
+			if (!(core->iris1_hwmode & BIT(i)))
+				continue;
+			ret = dev_pm_genpd_set_hwmode(core->pmdomains->pd_devs[i], false);
+			if (ret)
+				return ret;
+			core->iris1_hwmode &= ~BIT(i);
+		}
 	}
 
 	if (core->iris1_clocks & BIT(2))
@@ -1280,6 +1288,20 @@ static int iris1_power_off(struct venus_core *core)
 	if (core->iris1_clocks & BIT(0))
 		core_clks_disable(core);
 	core->iris1_clocks = 0;
+
+	if (sys_err) {
+		ret = core_resets_reset(core);
+		if (ret && !error)
+			error = ret;
+		for (i = 2; i > 0; i--) {
+			if (!(core->iris1_hwmode & BIT(i)))
+				continue;
+			ret = dev_pm_genpd_set_hwmode(core->pmdomains->pd_devs[i], false);
+			core->iris1_hwmode &= ~BIT(i);
+			if (ret && !error)
+				error = ret;
+		}
+	}
 
 	for (i = 2; i >= 0; i--) {
 		if (!(core->iris1_domains & BIT(i)))

@@ -580,6 +580,12 @@ static int venus_run(struct venus_hfi_device *hdev)
 	if (hdev->sfr.da)
 		writel(hdev->sfr.da, cpu_cs_base + SFR_ADDR);
 
+	if (IS_IRIS1(hdev->core)) {
+		writel(hdev->ifaceq_table.da, cpu_cs_base + HFI_DSP_QTBL_ADDR);
+		writel(hdev->ifaceq_table.da, cpu_cs_base + HFI_DSP_UC_REGION_ADDR);
+		writel(SHARED_QSIZE, cpu_cs_base + HFI_DSP_UC_REGION_SIZE);
+	}
+
 	if (hdev->dsp_queue) {
 		struct fastcvpd_queue *q = hdev->dsp_queue;
 
@@ -1143,10 +1149,35 @@ static void venus_sfr_print(struct venus_hfi_device *hdev)
 	dev_err_ratelimited(dev, "SFR message from FW: %s\n", sfr->data);
 }
 
+static void venus_iris1_noc_dump(struct venus_core *core, u32 noc_base,
+				 const char *name)
+{
+	void __iomem *base = core->base + noc_base;
+
+	if (!readl(base + IRIS1_NOC_ERR_ERRVLD_LOW))
+		return;
+
+	dev_err_ratelimited(core->dev,
+		"%s NoC error: swid=%#x/%#x mainctl=%#x log0=%#x/%#x log1=%#x/%#x log2=%#x/%#x log3=%#x/%#x\n",
+		name,
+		readl(base + IRIS1_NOC_ERR_SWID_LOW),
+		readl(base + IRIS1_NOC_ERR_SWID_HIGH),
+		readl(base + IRIS1_NOC_ERR_MAINCTL_LOW),
+		readl(base + IRIS1_NOC_ERR_ERRLOG0_LOW),
+		readl(base + IRIS1_NOC_ERR_ERRLOG0_HIGH),
+		readl(base + IRIS1_NOC_ERR_ERRLOG1_LOW),
+		readl(base + IRIS1_NOC_ERR_ERRLOG1_HIGH),
+		readl(base + IRIS1_NOC_ERR_ERRLOG2_LOW),
+		readl(base + IRIS1_NOC_ERR_ERRLOG2_HIGH),
+		readl(base + IRIS1_NOC_ERR_ERRLOG3_LOW),
+		readl(base + IRIS1_NOC_ERR_ERRLOG3_HIGH));
+}
+
 static void venus_process_msg_sys_error(struct venus_hfi_device *hdev,
 					void *packet)
 {
 	struct hfi_msg_event_notify_pkt *event_pkt = packet;
+	struct venus_core *core = hdev->core;
 
 	if (event_pkt->event_id != HFI_EVENT_SYS_ERROR)
 		return;
@@ -1154,6 +1185,10 @@ static void venus_process_msg_sys_error(struct venus_hfi_device *hdev,
 	venus_set_state(hdev, VENUS_STATE_DEINIT);
 
 	venus_sfr_print(hdev);
+	if (IS_IRIS1(core)) {
+		venus_iris1_noc_dump(core, IRIS1_VCODEC0_NOC_BASE, "VCODEC0");
+		venus_iris1_noc_dump(core, IRIS1_CVP_NOC_BASE, "CVP");
+	}
 }
 
 static irqreturn_t venus_isr_thread(struct venus_core *core)
@@ -1781,6 +1816,10 @@ static int venus_suspend(struct venus_core *core)
 
 	if (!(IS_V3(core) || IS_V4(core) || IS_V6(core)))
 		return venus_suspend_1xx(core);
+
+	if (!hdev->power_enabled || hdev->suspended ||
+	    hdev->state == VENUS_STATE_DEINIT)
+		return 0;
 
 	if (fastcvpd_set_state(hdev->dsp_queue, FASTCVPD_SUSPENDED))
 		return -EBUSY;

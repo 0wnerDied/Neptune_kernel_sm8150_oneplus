@@ -203,7 +203,7 @@ int venus_firmware_cfg(struct venus_core *core)
 {
 	void __iomem *cpu_cs_base = core->cpu_cs_base;
 
-	if (IS_AR50_LITE(core) || IS_IRIS1(core))
+	if (IS_AR50_LITE(core))
 		writel(CPU_CS_VCICMD_ARP_OFF, cpu_cs_base + CPU_CS_VCICMD);
 
 	return 0;
