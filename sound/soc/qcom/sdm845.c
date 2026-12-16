@@ -5,13 +5,20 @@
 
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
+#include <linux/delay.h>
 #include <linux/input.h>
+#include <linux/jiffies.h>
+#include <linux/mfd/wcd934x/wcd934x.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/oneplus/guacamole.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
+#include <linux/remoteproc/qcom_rproc.h>
+#include <linux/soc/qcom/apr.h>
+#include <linux/workqueue.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
@@ -21,6 +28,7 @@
 #include <uapi/linux/input-event-codes.h>
 #include "common.h"
 #include "qdsp6/q6afe.h"
+#include "qdsp6/q6core.h"
 #include "qdsp6/q6lsm.h"
 #include "qdsp6/q6afe-proxy.h"
 #include "qdsp6/q6elliptic.h"
@@ -110,6 +118,19 @@ struct sdm845_snd_data {
 	uint32_t sec_mi2s_clk_count;
 	uint32_t quat_mi2s_clk_count;
 	uint32_t quat_tdm_clk_count;
+	struct snd_soc_card *card;
+	struct mutex ssr_lock; /* Serializes sound card OFFLINE/ONLINE updates. */
+	struct work_struct ssr_online_work;
+	struct notifier_block lpass_ssr_nb;
+	void *lpass_ssr_handle;
+	struct notifier_block wcd_ssr_nb;
+	struct wcd934x_ddata *wcd_ddata;
+	struct device *wcd_dev;
+	struct apr_device *ssr_apr_devs[8];
+	unsigned int num_ssr_apr_devs;
+	bool wcd_ssr_registered;
+	bool card_offline;
+	bool ssr_want_online;
 };
 
 static struct snd_soc_jack_pin sdm845_jack_pins[] = {
@@ -684,6 +705,211 @@ static int guacamole_bt_init(struct snd_soc_pcm_runtime *rtd)
 					    playback, playback ? &rx_channel : NULL);
 }
 
+#define GUACAMOLE_SSR_ONLINE_TIMEOUT_MS	15000
+
+static void guacamole_ssr_mark_offline(struct sdm845_snd_data *data)
+{
+	WRITE_ONCE(data->ssr_want_online, false);
+	cancel_work_sync(&data->ssr_online_work);
+
+	guard(mutex)(&data->ssr_lock);
+	if (!data->card_offline) {
+		data->card_offline = true;
+		snd_soc_card_change_online_state(data->card, false);
+		dev_info(data->card->dev, "Sound card marked offline for ADSP SSR\n");
+	}
+}
+
+static void guacamole_ssr_schedule_online(struct sdm845_snd_data *data)
+{
+	scoped_guard(mutex, &data->ssr_lock) {
+		if (!data->card_offline)
+			return;
+	}
+	WRITE_ONCE(data->ssr_want_online, true);
+	schedule_work(&data->ssr_online_work);
+}
+
+static bool guacamole_ssr_dependencies_ready(struct sdm845_snd_data *data)
+{
+	unsigned int i;
+
+	if (data->wcd_ddata && !READ_ONCE(data->wcd_ddata->slim_up))
+		return false;
+	for (i = 0; i < data->num_ssr_apr_devs; i++) {
+		if (!apr_device_is_online(data->ssr_apr_devs[i]))
+			return false;
+	}
+	return q6core_is_adsp_ready();
+}
+
+static void guacamole_ssr_online_work(struct work_struct *work)
+{
+	struct sdm845_snd_data *data =
+		container_of(work, struct sdm845_snd_data, ssr_online_work);
+	unsigned long deadline = jiffies + msecs_to_jiffies(GUACAMOLE_SSR_ONLINE_TIMEOUT_MS);
+
+	while (READ_ONCE(data->ssr_want_online)) {
+		if (guacamole_ssr_dependencies_ready(data)) {
+			guard(mutex)(&data->ssr_lock);
+			if (data->card_offline && READ_ONCE(data->ssr_want_online)) {
+				data->card_offline = false;
+				snd_soc_card_change_online_state(data->card, true);
+				dev_info(data->card->dev,
+					 "Sound card online after ADSP SSR\n");
+			}
+			return;
+		}
+		if (time_after(jiffies, deadline)) {
+			dev_err(data->card->dev,
+				"Timed out waiting for ADSP audio recovery\n");
+			return;
+		}
+		msleep(50);
+	}
+}
+
+static int guacamole_lpass_ssr_notify(struct notifier_block *nb,
+				      unsigned long action, void *arg)
+{
+	struct sdm845_snd_data *data =
+		container_of(nb, struct sdm845_snd_data, lpass_ssr_nb);
+
+	switch (action) {
+	case QCOM_SSR_BEFORE_SHUTDOWN:
+		guacamole_ssr_mark_offline(data);
+		break;
+	case QCOM_SSR_AFTER_POWERUP:
+		guacamole_ssr_schedule_online(data);
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_OK;
+}
+
+static int guacamole_wcd_ssr_notify(struct notifier_block *nb,
+				    unsigned long action, void *arg)
+{
+	struct sdm845_snd_data *data =
+		container_of(nb, struct sdm845_snd_data, wcd_ssr_nb);
+
+	switch (action) {
+	case WCD934X_SSR_DOWN:
+		guacamole_ssr_mark_offline(data);
+		break;
+	case WCD934X_SSR_UP:
+		guacamole_ssr_schedule_online(data);
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_OK;
+}
+
+static void guacamole_ssr_track_apr(struct sdm845_snd_data *data,
+				    struct device *dev)
+{
+	struct apr_device *adev;
+	unsigned int i;
+
+	if (!dev || dev->bus != &aprbus)
+		return;
+	adev = to_apr_device(dev);
+	for (i = 0; i < data->num_ssr_apr_devs; i++) {
+		if (data->ssr_apr_devs[i] == adev)
+			return;
+	}
+	if (data->num_ssr_apr_devs < ARRAY_SIZE(data->ssr_apr_devs)) {
+		get_device(&adev->dev);
+		data->ssr_apr_devs[data->num_ssr_apr_devs++] = adev;
+	}
+}
+
+static void guacamole_ssr_cleanup(struct sdm845_snd_data *data)
+{
+	unsigned int i;
+
+	if (IS_REACHABLE(CONFIG_QCOM_RPROC_COMMON) && data->lpass_ssr_handle) {
+		qcom_unregister_ssr_notifier(data->lpass_ssr_handle,
+					     &data->lpass_ssr_nb);
+		data->lpass_ssr_handle = NULL;
+	}
+	if (data->wcd_ssr_registered && data->wcd_ddata) {
+		blocking_notifier_chain_unregister(&data->wcd_ddata->ssr_notifier,
+						   &data->wcd_ssr_nb);
+		data->wcd_ssr_registered = false;
+	}
+	WRITE_ONCE(data->ssr_want_online, false);
+	cancel_work_sync(&data->ssr_online_work);
+	for (i = 0; i < data->num_ssr_apr_devs; i++) {
+		put_device(&data->ssr_apr_devs[i]->dev);
+		data->ssr_apr_devs[i] = NULL;
+	}
+	data->num_ssr_apr_devs = 0;
+	put_device(data->wcd_dev);
+	data->wcd_dev = NULL;
+	data->wcd_ddata = NULL;
+}
+
+static int guacamole_ssr_init(struct snd_soc_card *card)
+{
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+	struct snd_soc_component *comp;
+	int ret;
+
+	data->card = card;
+	INIT_WORK(&data->ssr_online_work, guacamole_ssr_online_work);
+	for_each_card_components(card, comp) {
+		if (!comp->dev)
+			continue;
+		guacamole_ssr_track_apr(data, comp->dev);
+		guacamole_ssr_track_apr(data, comp->dev->parent);
+		if (!data->wcd_ddata && comp->dev->parent &&
+		    of_device_is_compatible(comp->dev->parent->of_node, "slim217,250")) {
+			data->wcd_dev = get_device(comp->dev->parent);
+			data->wcd_ddata = dev_get_drvdata(data->wcd_dev);
+		}
+	}
+
+	if (data->wcd_ddata) {
+		data->wcd_ssr_nb.notifier_call = guacamole_wcd_ssr_notify;
+		ret = blocking_notifier_chain_register(&data->wcd_ddata->ssr_notifier,
+						       &data->wcd_ssr_nb);
+		if (ret) {
+			guacamole_ssr_cleanup(data);
+			return ret;
+		}
+		data->wcd_ssr_registered = true;
+	}
+
+	if (IS_REACHABLE(CONFIG_QCOM_RPROC_COMMON)) {
+		data->lpass_ssr_nb.notifier_call = guacamole_lpass_ssr_notify;
+		data->lpass_ssr_handle = qcom_register_ssr_notifier("lpass",
+								    &data->lpass_ssr_nb);
+		if (IS_ERR(data->lpass_ssr_handle)) {
+			ret = PTR_ERR(data->lpass_ssr_handle);
+			data->lpass_ssr_handle = NULL;
+			guacamole_ssr_cleanup(data);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+static int guacamole_snd_card_remove(struct snd_soc_card *card)
+{
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+
+	guacamole_ssr_cleanup(data);
+	if (data->receiver_power.bob)
+		return guacamole_receiver_power_remove(card);
+	return 0;
+}
+
 static int guacamole_snd_late_probe(struct snd_soc_card *card)
 {
 	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
@@ -709,11 +935,14 @@ static int guacamole_snd_late_probe(struct snd_soc_card *card)
 		}
 	}
 
-	if (has_bt)
-		return snd_soc_add_card_controls(card, guacamole_bt_controls,
-						 ARRAY_SIZE(guacamole_bt_controls));
+	if (has_bt) {
+		ret = snd_soc_add_card_controls(card, guacamole_bt_controls,
+						ARRAY_SIZE(guacamole_bt_controls));
+		if (ret)
+			return ret;
+	}
 
-	return 0;
+	return guacamole_ssr_init(card);
 }
 
 static int sdm845_slim_snd_hw_params(struct snd_pcm_substream *substream,
@@ -1702,7 +1931,7 @@ static int guacamole_init_receiver_power(struct snd_soc_card *card,
 	if (ret)
 		return ret;
 
-	card->remove = guacamole_receiver_power_remove;
+
 	return 0;
 }
 
@@ -1727,6 +1956,10 @@ static int sdm845_snd_platform_probe(struct platform_device *pdev)
 		return ret;
 
 	ret = devm_mutex_init(dev, &data->be_cfg_lock);
+	if (ret)
+		return ret;
+
+	ret = devm_mutex_init(dev, &data->ssr_lock);
 	if (ret)
 		return ret;
 	data->be_cfg[GUACAMOLE_BE_SLIM0_RX] = (struct guacamole_be_cfg) {
@@ -1770,6 +2003,7 @@ static int sdm845_snd_platform_probe(struct platform_device *pdev)
 		if (ret)
 			return ret;
 		card->late_probe = guacamole_snd_late_probe;
+		card->remove = guacamole_snd_card_remove;
 	}
 	dev_set_drvdata(dev, card);
 	ret = qcom_snd_parse_of(card);
