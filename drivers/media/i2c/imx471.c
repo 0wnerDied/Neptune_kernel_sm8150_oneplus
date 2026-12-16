@@ -944,7 +944,7 @@ static int imx471_guacamole_power_on(struct imx471 *sensor)
 		imx471_guacamole_power_off(sensor);
 		return ret;
 	}
-	fsleep(USEC_PER_MSEC);
+	usleep_range(10000, 15000);
 	return 0;
 
 disable_supplies:
