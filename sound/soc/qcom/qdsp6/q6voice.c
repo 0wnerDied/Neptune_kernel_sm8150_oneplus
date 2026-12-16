@@ -34,6 +34,8 @@
 #define VSS_ISTREAM_CMD_SET_TTY_MODE		0x00011196
 #define VSS_IRECORD_CMD_START			0x000112be
 #define VSS_IRECORD_CMD_STOP			0x00011237
+#define VSS_IPLAYBACK_CMD_START			0x000112bd
+#define VSS_IPLAYBACK_CMD_STOP			0x00011239
 #define VSS_IRECORD_PORT_ID_DEFAULT		0xffff
 #define VSS_IRECORD_TAP_POINT_NONE		0x00010f78
 #define VSS_IRECORD_TAP_POINT_STREAM_END		0x00010f79
@@ -206,6 +208,8 @@ struct q6voice_session {
 	u8 record_taps;
 	u8 record_channels;
 	bool record_uncertain;
+	bool playback_active;
+	bool playback_uncertain;
 	bool attached;
 	bool started;
 };
@@ -223,6 +227,7 @@ static u32 q6voice_token;
 static char q6voice_version[Q6VOICE_VERSION_SIZE];
 static unsigned int q6voice_tty;
 static struct q6voice_recording q6voice_recording;
+static bool q6voice_playback_enabled[Q6VOICE_MODES];
 static u32 q6voice_record_vsid = Q6VOICE_ALL_SESSIONS;
 static unsigned int q6voice_record_channels = 1;
 
@@ -843,6 +848,63 @@ void q6voice_record_close(void)
 	}
 }
 
+static int q6voice_playback_sync(enum q6voice_mode mode, bool enable)
+{
+	struct q6voice_session *session = &q6voice_sessions[mode];
+	int dai_id = mode == Q6VOICE_MMODE1 ? VOICE_PLAYBACK_TX : VOICE2_PLAYBACK_TX;
+	int port_id;
+	__le16 port;
+	int ret;
+
+	lockdep_assert_held(&q6voice_lock);
+	if (session->state != Q6VOICE_RUNNING && session->state != Q6VOICE_STANDBY)
+		return 0;
+	if (!session->playback_uncertain && session->playback_active == enable)
+		return 0;
+
+	if (session->playback_active || session->playback_uncertain) {
+		ret = q6voice_command(mode, Q6VOICE_CVS, VSS_IPLAYBACK_CMD_STOP, NULL, 0);
+		if (ret && ret != -ENOENT && ret != -EALREADY) {
+			session->playback_uncertain = true;
+			return ret;
+		}
+		session->playback_active = false;
+		session->playback_uncertain = false;
+	}
+	if (!enable)
+		return 0;
+
+	port_id = q6afe_get_port_id(dai_id);
+	if (port_id < 0)
+		return port_id;
+	port = cpu_to_le16(port_id);
+	ret = q6voice_command(mode, Q6VOICE_CVS, VSS_IPLAYBACK_CMD_START,
+			      &port, sizeof(port));
+	if (ret) {
+		session->playback_uncertain = ret == -ETIMEDOUT || ret == -EALREADY;
+		return ret;
+	}
+
+	session->playback_active = true;
+	return 0;
+}
+
+int q6voice_playback_route(enum q6voice_mode mode, bool enable)
+{
+	int ret;
+
+	if (mode >= Q6VOICE_MODES)
+		return -EINVAL;
+
+	guard(mutex)(&q6voice_lock);
+	ret = q6voice_playback_sync(mode, enable);
+	if (ret)
+		return ret;
+	q6voice_playback_enabled[mode] = enable;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6voice_playback_route);
+
 static int q6voice_teardown(enum q6voice_mode mode)
 {
 	struct q6voice_session *session = &q6voice_sessions[mode];
@@ -853,6 +915,11 @@ static int q6voice_teardown(enum q6voice_mode mode)
 	err = q6voice_record_sync(mode, &stop);
 	if (err)
 		pr_warn_ratelimited("voice %#x: record stop failed: %pe\n",
+				    q6voice_modes[mode].vsid, ERR_PTR(err));
+
+	err = q6voice_playback_sync(mode, false);
+	if (err)
+		pr_warn_ratelimited("voice %#x: playback stop failed: %pe\n",
 				    q6voice_modes[mode].vsid, ERR_PTR(err));
 
 	if (session->started) {
@@ -1050,6 +1117,10 @@ int q6voice_start(enum q6voice_mode mode, const struct q6voice_route *route)
 	ret = q6voice_record_sync(mode, &q6voice_recording);
 	if (ret)
 		dev_warn(&mvm->adev->dev, "voice %#x: record start failed: %pe\n",
+			 q6voice_modes[mode].vsid, ERR_PTR(ret));
+	ret = q6voice_playback_sync(mode, q6voice_playback_enabled[mode]);
+	if (ret)
+		dev_warn(&mvm->adev->dev, "voice %#x: playback start failed: %pe\n",
 			 q6voice_modes[mode].vsid, ERR_PTR(ret));
 
 	dev_dbg(&mvm->adev->dev, "voice %#x started on RX %#x TX %#x\n",

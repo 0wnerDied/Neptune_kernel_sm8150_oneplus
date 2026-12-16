@@ -1853,6 +1853,14 @@ static void sdm845_add_ops(struct snd_soc_card *card)
 				link->capture_only = 1;
 				link->ignore_pmdown_time = 1;
 				continue;
+			case VOICE_PLAYBACK_TX:
+			case VOICE2_PLAYBACK_TX:
+				link->dynamic = 0;
+				link->no_pcm = 1;
+				link->init = sdm845_dai_init;
+				link->playback_only = 1;
+				link->ignore_pmdown_time = 1;
+				continue;
 			case AFE_PCM_RX:
 			case AFE_PCM_TX:
 				link->dynamic = 0;

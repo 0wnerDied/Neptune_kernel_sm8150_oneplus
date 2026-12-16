@@ -119,6 +119,7 @@ int q6voice_cal_set_columns(enum q6voice_cal_type type, const struct q6voice_cal
 void q6voice_set_topology(bool capture, const struct q6voice_topology *topology);
 bool q6voice_is_backend(struct snd_soc_pcm_runtime *be, int stream);
 int q6voice_get_acdb_id(bool capture);
+int q6voice_playback_route(enum q6voice_mode mode, bool enable);
 #else
 static inline int q6voice_cal_set_table(enum q6voice_cal_type type,
 				       const struct q6voice_cal_key *key,
@@ -146,6 +147,11 @@ static inline bool q6voice_is_backend(struct snd_soc_pcm_runtime *be, int stream
 static inline int q6voice_get_acdb_id(bool capture)
 {
 	return -ENODEV;
+}
+
+static inline int q6voice_playback_route(enum q6voice_mode mode, bool enable)
+{
+	return -EOPNOTSUPP;
 }
 #endif
 

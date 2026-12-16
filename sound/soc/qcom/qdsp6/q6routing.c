@@ -414,6 +414,7 @@ struct session_data {
 	struct mutex *app_lock;
 	int perf_mode;
 	u8 voice_record_taps;
+	u8 voice_playback_mask;
 };
 
 struct port_data {
@@ -446,6 +447,7 @@ struct msm_routing_data {
 	unsigned int ec_ref_params[Q6ROUTING_EC_REF_PARAMS];
 	struct device *vi_afe;
 	enum q6routing_vi_feedback vi_feedback;
+	u8 voice_playback_ref[Q6VOICE_MODES];
 };
 
 static const struct {
@@ -581,6 +583,57 @@ static struct q6copp *q6routing_open_copp(struct msm_routing_data *data,
 			  ec_ref_port);
 }
 
+static int q6routing_sync_voice_playback(struct msm_routing_data *data,
+					 struct session_data *session, u8 next_mask)
+{
+	u8 old_mask = session->voice_playback_mask;
+	int m, ret;
+
+	if (!IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE) || next_mask == old_mask)
+		return 0;
+
+	for (m = 0; m < Q6VOICE_MODES; m++) {
+		bool had = !!(old_mask & BIT(m));
+		bool want = !!(next_mask & BIT(m));
+
+		if (had == want)
+			continue;
+		if (want) {
+			if (!data->voice_playback_ref[m]) {
+				ret = q6voice_playback_route(m, true);
+				if (ret)
+					goto rollback;
+			}
+			data->voice_playback_ref[m]++;
+		} else if (data->voice_playback_ref[m]) {
+			data->voice_playback_ref[m]--;
+			if (!data->voice_playback_ref[m])
+				q6voice_playback_route(m, false);
+		}
+	}
+	session->voice_playback_mask = next_mask;
+	return 0;
+
+rollback:
+	for (m--; m >= 0; m--) {
+		bool had = !!(old_mask & BIT(m));
+		bool want = !!(next_mask & BIT(m));
+
+		if (had == want)
+			continue;
+		if (want && data->voice_playback_ref[m]) {
+			data->voice_playback_ref[m]--;
+			if (!data->voice_playback_ref[m])
+				q6voice_playback_route(m, false);
+		} else if (had) {
+			if (!data->voice_playback_ref[m])
+				q6voice_playback_route(m, true);
+			data->voice_playback_ref[m]++;
+		}
+	}
+	return ret;
+}
+
 static int q6routing_apply(struct msm_routing_data *data, struct session_data *session,
 			   int stream_type, bool initial, int required_port)
 {
@@ -651,6 +704,19 @@ static int q6routing_apply(struct msm_routing_data *data, struct session_data *s
 				goto restore_map;
 			session->voice_record_taps = record_taps;
 		}
+	}
+
+	if (IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE) &&
+	    stream_type == SNDRV_PCM_STREAM_PLAYBACK) {
+		u8 playback_mask = 0;
+
+		if (test_bit(VOICE_PLAYBACK_TX, ports))
+			playback_mask |= BIT(Q6VOICE_MMODE1);
+		if (test_bit(VOICE2_PLAYBACK_TX, ports))
+			playback_mask |= BIT(Q6VOICE_MMODE2);
+		ret = q6routing_sync_voice_playback(data, session, playback_mask);
+		if (ret)
+			goto restore_map;
 	}
 
 	for (i = 0; i < session->map.num_copps; i++)
@@ -745,6 +811,7 @@ void q6routing_stream_close(int fedai_id, int stream_id, int stream_type)
 		q6voice_record_close();
 		session->voice_record_taps = 0;
 	}
+	q6routing_sync_voice_playback(data, session, 0);
 	for (i = 0; i < session->map.num_copps; i++)
 		q6adm_close(data->dev, session->copps[i]);
 	session->map.num_copps = 0;
@@ -825,6 +892,29 @@ static const struct snd_kcontrol_new usb_rx_mixer_controls[] =
 
 static const struct snd_kcontrol_new afe_proxy_rx_mixer_controls[] =
 	Q6ROUTING_OFFLOAD_MIXERS(AFE_PCM);
+
+#if IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE)
+#define Q6ROUTING_INCALL_MUSIC_MIXERS(id) {					\
+	SOC_SINGLE_EXT("MultiMedia1", id, MSM_FRONTEND_DAI_MULTIMEDIA1,		\
+		       1, 0, msm_routing_get_audio_mixer,			\
+		       msm_routing_put_audio_mixer),				\
+	SOC_SINGLE_EXT("MultiMedia2", id, MSM_FRONTEND_DAI_MULTIMEDIA2,		\
+		       1, 0, msm_routing_get_audio_mixer,			\
+		       msm_routing_put_audio_mixer),				\
+	SOC_SINGLE_EXT("MultiMedia5", id, MSM_FRONTEND_DAI_MULTIMEDIA5,		\
+		       1, 0, msm_routing_get_audio_mixer,			\
+		       msm_routing_put_audio_mixer),				\
+	SOC_SINGLE_EXT("MultiMedia9", id, MSM_FRONTEND_DAI_MULTIMEDIA9,		\
+		       1, 0, msm_routing_get_audio_mixer,			\
+		       msm_routing_put_audio_mixer),				\
+}
+
+static const struct snd_kcontrol_new incall_music_rx_mixer_controls[] =
+	Q6ROUTING_INCALL_MUSIC_MIXERS(VOICE_PLAYBACK_TX);
+
+static const struct snd_kcontrol_new incall_music2_rx_mixer_controls[] =
+	Q6ROUTING_INCALL_MUSIC_MIXERS(VOICE2_PLAYBACK_TX);
+#endif
 
 static const struct snd_kcontrol_new hdmi_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(HDMI_RX) };
@@ -1321,6 +1411,14 @@ static const struct snd_soc_dapm_widget msm_qdsp6_widgets[] = {
 	SND_SOC_DAPM_MIXER("AFE_PCM_RX Audio Mixer", SND_SOC_NOPM, 0, 0,
 			   afe_proxy_rx_mixer_controls,
 			   ARRAY_SIZE(afe_proxy_rx_mixer_controls)),
+#if IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE)
+	SND_SOC_DAPM_MIXER("Incall_Music Audio Mixer", SND_SOC_NOPM, 0, 0,
+			   incall_music_rx_mixer_controls,
+			   ARRAY_SIZE(incall_music_rx_mixer_controls)),
+	SND_SOC_DAPM_MIXER("Incall_Music_2 Audio Mixer", SND_SOC_NOPM, 0, 0,
+			   incall_music2_rx_mixer_controls,
+			   ARRAY_SIZE(incall_music2_rx_mixer_controls)),
+#endif
 	SND_SOC_DAPM_MIXER("LPI_MI2S_RX_0 Audio Mixer", SND_SOC_NOPM, 0, 0,
 		lpi_mi2s_rx_0_mixer_controls,
 		ARRAY_SIZE(lpi_mi2s_rx_0_mixer_controls)),
@@ -1445,6 +1543,18 @@ static const struct snd_soc_dapm_route intercon[] = {
 	Q6ROUTING_RX_DAPM_ROUTE("RX_CODEC_DMA_RX_7 Audio Mixer", "RX_CODEC_DMA_RX_7"),
 	Q6ROUTING_RX_DAPM_ROUTE("USB_RX Audio Mixer", "USB_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("AFE_PCM_RX Audio Mixer", "AFE_PCM_RX"),
+#if IS_ENABLED(CONFIG_SND_SOC_QDSP6_VOICE)
+	{"Incall_Music Audio Mixer", "MultiMedia1", "MM_DL1"},
+	{"Incall_Music Audio Mixer", "MultiMedia2", "MM_DL2"},
+	{"Incall_Music Audio Mixer", "MultiMedia5", "MM_DL5"},
+	{"Incall_Music Audio Mixer", "MultiMedia9", "MM_DL9"},
+	{"VOICE_PLAYBACK_TX", NULL, "Incall_Music Audio Mixer"},
+	{"Incall_Music_2 Audio Mixer", "MultiMedia1", "MM_DL1"},
+	{"Incall_Music_2 Audio Mixer", "MultiMedia2", "MM_DL2"},
+	{"Incall_Music_2 Audio Mixer", "MultiMedia5", "MM_DL5"},
+	{"Incall_Music_2 Audio Mixer", "MultiMedia9", "MM_DL9"},
+	{"VOICE2_PLAYBACK_TX", NULL, "Incall_Music_2 Audio Mixer"},
+#endif
 	Q6ROUTING_RX_DAPM_ROUTE("LPI_MI2S_RX_0 Audio Mixer", "LPI_MI2S_RX_0"),
 	Q6ROUTING_RX_DAPM_ROUTE("LPI_MI2S_RX_1 Audio Mixer", "LPI_MI2S_RX_1"),
 	Q6ROUTING_RX_DAPM_ROUTE("LPI_MI2S_RX_2 Audio Mixer", "LPI_MI2S_RX_2"),

@@ -3531,6 +3531,30 @@
 			sound-dai = <&q6routing 0>;
 		};
 	};
+
+	incall-music-dai-link {
+		link-name = "INCALL_MUSIC_UPLINK";
+
+		cpu {
+			sound-dai = <&q6afedai VOICE_PLAYBACK_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing 0>;
+		};
+	};
+
+	incall-music2-dai-link {
+		link-name = "INCALL_MUSIC_2_UPLINK";
+
+		cpu {
+			sound-dai = <&q6afedai VOICE2_PLAYBACK_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing 0>;
+		};
+	};
 };
 
 &vreg_bob {
