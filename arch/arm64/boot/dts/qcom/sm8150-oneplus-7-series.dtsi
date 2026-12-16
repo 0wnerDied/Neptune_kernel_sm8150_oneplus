@@ -2566,25 +2566,14 @@
 	/* KGSL votes for cpu-cfg independently of the GPU OPP. */
 	opp-675000000 {
 		opp-peak-kBps = <8363000 0>;
+		opp-supported-hw = <0x3>;
 		qcom,bus-freq = <11>;
 		qcom,bus-min = <11>;
 		qcom,bus-max = <11>;
 	};
 
-	/* The highest GPU OPP in each speed bin uses the peak DDR vote. */
 	opp-585000000 {
-		opp-peak-kBps = <8363000 0>;
-		opp-supported-hw = <0x1>;
-		qcom,bus-freq = <11>;
-		qcom,bus-min = <11>;
-		qcom,bus-max = <11>;
-	};
-
-	opp-585000000-1 {
-		opp-hz = /bits/ 64 <585000000>;
-		opp-level = <RPMH_REGULATOR_LEVEL_NOM>;
 		opp-peak-kBps = <7211000 0>;
-		opp-supported-hw = <0x2>;
 		qcom,bus-freq = <10>;
 		qcom,bus-min = <9>;
 		qcom,bus-max = <11>;
@@ -2605,18 +2594,7 @@
 	};
 
 	opp-345000000 {
-		opp-peak-kBps = <1799000 0>;
-		opp-supported-hw = <0x1>;
-		qcom,bus-freq = <3>;
-		qcom,bus-min = <3>;
-		qcom,bus-max = <5>;
-	};
-
-	opp-345000000-1 {
-		opp-hz = /bits/ 64 <345000000>;
-		opp-level = <RPMH_REGULATOR_LEVEL_SVS>;
 		opp-peak-kBps = <2183000 0>;
-		opp-supported-hw = <0x2>;
 		qcom,bus-freq = <4>;
 		qcom,bus-min = <3>;
 		qcom,bus-max = <5>;
