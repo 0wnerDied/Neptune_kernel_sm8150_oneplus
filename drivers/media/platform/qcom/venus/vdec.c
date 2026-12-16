@@ -2007,7 +2007,7 @@ static int vdec_close(struct file *file)
 
 	vdec_pm_get(inst);
 	cancel_work_sync(&inst->delayed_process_work);
-	if (inst->secure && !inst->buf_count && inst->state != INST_UNINIT)
+	if (!inst->buf_count && inst->state != INST_UNINIT)
 		vdec_session_release(inst);
 	venus_close_common(inst, file);
 	venus_secure_close(inst);
