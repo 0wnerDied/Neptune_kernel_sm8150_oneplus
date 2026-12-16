@@ -14,6 +14,7 @@
 #include <linux/notifier.h>
 #include <linux/oneplus/guacamole.h>
 #include <linux/pinctrl/consumer.h>
+#include <linux/pm_qos.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/remoteproc/qcom_rproc.h>
@@ -60,6 +61,7 @@
 #define GUACAMOLE_ULTRASOUND_TX_PCM	37
 #define GUACAMOLE_RECEIVER_BOB_UA	2000000
 #define GUACAMOLE_RECEIVER_LDO_UV	3312000
+#define GUACAMOLE_LL_QOS_US		300
 
 enum guacamole_bt_rate_scope {
 	GUACAMOLE_BT_RATE_BOTH,
@@ -69,11 +71,16 @@ enum guacamole_bt_rate_scope {
 
 enum guacamole_be_id {
 	GUACAMOLE_BE_SLIM0_RX,
+	GUACAMOLE_BE_SLIM1_RX,
+	GUACAMOLE_BE_SLIM2_RX,
+	GUACAMOLE_BE_SLIM5_RX,
 	GUACAMOLE_BE_SLIM6_RX,
 	GUACAMOLE_BE_SLIM0_TX,
 	GUACAMOLE_BE_SLIM1_TX,
+	GUACAMOLE_BE_QUAT_MI2S_RX,
 	GUACAMOLE_BE_QUAT_MI2S_TX,
 	GUACAMOLE_BE_AFE_LOOPBACK_TX,
+	GUACAMOLE_BE_VI_FEED_TX,
 	GUACAMOLE_BE_COUNT,
 };
 
@@ -110,6 +117,9 @@ struct sdm845_snd_data {
 	unsigned int bt_rate[SNDRV_PCM_STREAM_LAST + 1];
 	struct mutex be_cfg_lock; /* Protects backend channel, format and rate updates. */
 	struct guacamole_be_cfg be_cfg[GUACAMOLE_BE_COUNT];
+	struct mutex ll_qos_lock; /* Serializes MultiMedia5_RX CPU latency QoS votes. */
+	struct pm_qos_request ll_qos_req;
+	bool ll_qos_active;
 	bool stream_prepared[AFE_PORT_MAX];
 	struct pinctrl *quat_pinctrl;
 	struct pinctrl_state *quat_mi2s_active;
@@ -214,6 +224,9 @@ static const struct snd_kcontrol_new guacamole_bt_controls[] = {
 
 #define GUACAMOLE_FMT_S16_LE		0
 #define GUACAMOLE_FMT_S24_LE		1
+#define GUACAMOLE_SLIM2_FMT_UNPACKED	0
+#define GUACAMOLE_SLIM2_FMT_PACKED_16B	1
+#define GUACAMOLE_SLIM_RATE_44P1K	3
 #define GUACAMOLE_SLIM_RATE_48K		4
 #define GUACAMOLE_MI2S_RATE_48K		6
 
@@ -225,8 +238,20 @@ static const char * const guacamole_be_tx_ch_names[] = {
 	"One", "Two", "Three", "Four",
 };
 
+static const char * const guacamole_mi2s_ch_names[] = {
+	"One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight",
+};
+
 static const char * const guacamole_be_format_names[] = {
 	"S16_LE", "S24_LE", "S24_3LE", "S32_LE",
+};
+
+static const char * const guacamole_slim2_format_names[] = {
+	"UNPACKED", "PACKED_16B", "DSD_DOP",
+};
+
+static const char * const guacamole_qos_vote_names[] = {
+	"Disable", "Enable",
 };
 
 static const snd_pcm_format_t guacamole_be_formats[] = {
@@ -289,6 +314,31 @@ static SOC_ENUM_SINGLE_DECL(guacamole_quat_tx_rate, SND_SOC_NOPM,
 			    GUACAMOLE_BE_QUAT_MI2S_TX, guacamole_mi2s_rate_names);
 static SOC_ENUM_SINGLE_DECL(guacamole_afe_lb_tx_chs, SND_SOC_NOPM,
 			    GUACAMOLE_BE_AFE_LOOPBACK_TX, guacamole_be_rx_ch_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim1_rx_chs, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM1_RX, guacamole_be_rx_ch_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim1_rx_fmt, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM1_RX, guacamole_be_format_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim1_rx_rate, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM1_RX, guacamole_slim_rate_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim2_rx_chs, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM2_RX, guacamole_be_rx_ch_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim2_rx_fmt, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM2_RX, guacamole_slim2_format_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim2_rx_rate, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM2_RX, guacamole_slim_rate_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim5_rx_chs, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM5_RX, guacamole_be_rx_ch_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim5_rx_fmt, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM5_RX, guacamole_be_format_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_slim5_rx_rate, SND_SOC_NOPM,
+			    GUACAMOLE_BE_SLIM5_RX, guacamole_slim_rate_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_quat_rx_chs, SND_SOC_NOPM,
+			    GUACAMOLE_BE_QUAT_MI2S_RX, guacamole_mi2s_ch_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_quat_rx_fmt, SND_SOC_NOPM,
+			    GUACAMOLE_BE_QUAT_MI2S_RX, guacamole_be_format_names);
+static SOC_ENUM_SINGLE_DECL(guacamole_vi_feed_tx_chs, SND_SOC_NOPM,
+			    GUACAMOLE_BE_VI_FEED_TX, guacamole_be_rx_ch_names);
+static SOC_ENUM_SINGLE_EXT_DECL(guacamole_ll_qos_enum, guacamole_qos_vote_names);
 
 static snd_pcm_format_t guacamole_slim_format(snd_pcm_format_t format)
 {
@@ -403,6 +453,52 @@ static int guacamole_be_rate_put(struct snd_kcontrol *control,
 	return 1;
 }
 
+static void guacamole_ll_qos_cleanup(void *priv)
+{
+	struct sdm845_snd_data *data = priv;
+
+	guard(mutex)(&data->ll_qos_lock);
+	if (data->ll_qos_active) {
+		cpu_latency_qos_remove_request(&data->ll_qos_req);
+		data->ll_qos_active = false;
+	}
+}
+
+static int guacamole_ll_qos_get(struct snd_kcontrol *control,
+				struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(control);
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+
+	guard(mutex)(&data->ll_qos_lock);
+	value->value.enumerated.item[0] = data->ll_qos_active;
+	return 0;
+}
+
+static int guacamole_ll_qos_put(struct snd_kcontrol *control,
+				struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(control);
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+	unsigned int item = value->value.enumerated.item[0];
+	bool enable;
+
+	if (item > 1)
+		return -EINVAL;
+
+	enable = item != 0;
+	guard(mutex)(&data->ll_qos_lock);
+	if (data->ll_qos_active == enable)
+		return 0;
+
+	if (enable)
+		cpu_latency_qos_add_request(&data->ll_qos_req, GUACAMOLE_LL_QOS_US);
+	else
+		cpu_latency_qos_remove_request(&data->ll_qos_req);
+	data->ll_qos_active = enable;
+	return 1;
+}
+
 static const struct snd_kcontrol_new guacamole_be_controls[] = {
 	SOC_ENUM_EXT("SLIM_0_RX Channels", guacamole_slim0_rx_chs,
 		     guacamole_be_ch_get, guacamole_be_ch_put),
@@ -432,6 +528,32 @@ static const struct snd_kcontrol_new guacamole_be_controls[] = {
 		     guacamole_be_rate_get, guacamole_be_rate_put),
 	SOC_ENUM_EXT("AFE_LOOPBACK_TX Channels", guacamole_afe_lb_tx_chs,
 		     guacamole_be_ch_get, guacamole_be_ch_put),
+	SOC_ENUM_EXT("SLIM_1_RX Channels", guacamole_slim1_rx_chs,
+		     guacamole_be_ch_get, guacamole_be_ch_put),
+	SOC_ENUM_EXT("SLIM_1_RX Format", guacamole_slim1_rx_fmt,
+		     guacamole_be_fmt_get, guacamole_be_fmt_put),
+	SOC_ENUM_EXT("SLIM_1_RX SampleRate", guacamole_slim1_rx_rate,
+		     guacamole_be_rate_get, guacamole_be_rate_put),
+	SOC_ENUM_EXT("SLIM_2_RX Channels", guacamole_slim2_rx_chs,
+		     guacamole_be_ch_get, guacamole_be_ch_put),
+	SOC_ENUM_EXT("SLIM_2_RX Format", guacamole_slim2_rx_fmt,
+		     guacamole_be_fmt_get, guacamole_be_fmt_put),
+	SOC_ENUM_EXT("SLIM_2_RX SampleRate", guacamole_slim2_rx_rate,
+		     guacamole_be_rate_get, guacamole_be_rate_put),
+	SOC_ENUM_EXT("SLIM_5_RX Channels", guacamole_slim5_rx_chs,
+		     guacamole_be_ch_get, guacamole_be_ch_put),
+	SOC_ENUM_EXT("SLIM_5_RX Format", guacamole_slim5_rx_fmt,
+		     guacamole_be_fmt_get, guacamole_be_fmt_put),
+	SOC_ENUM_EXT("SLIM_5_RX SampleRate", guacamole_slim5_rx_rate,
+		     guacamole_be_rate_get, guacamole_be_rate_put),
+	SOC_ENUM_EXT("QUAT_MI2S_RX Channels", guacamole_quat_rx_chs,
+		     guacamole_be_ch_get, guacamole_be_ch_put),
+	SOC_ENUM_EXT("QUAT_MI2S_RX Format", guacamole_quat_rx_fmt,
+		     guacamole_be_fmt_get, guacamole_be_fmt_put),
+	SOC_ENUM_EXT("VI_FEED_TX Channels", guacamole_vi_feed_tx_chs,
+		     guacamole_be_ch_get, guacamole_be_ch_put),
+	SOC_ENUM_EXT("MultiMedia5_RX QOS Vote", guacamole_ll_qos_enum,
+		     guacamole_ll_qos_get, guacamole_ll_qos_put),
 };
 
 static int guacamole_receiver_power_off(struct guacamole_receiver_power *power)
@@ -1722,11 +1844,17 @@ static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 		struct sdm845_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 
 		switch (port_id) {
-		case QUATERNARY_MI2S_RX:
-			/* The amps and feedback port share two 32-bit I2S slots. */
-			format = SNDRV_PCM_FORMAT_S24_LE;
+		case QUATERNARY_MI2S_RX: {
+			struct guacamole_be_cfg cfg;
+
+			/* Defaults to 2ch S24_LE for the shared 32-bit I2S slots. */
+			scoped_guard(mutex, &data->be_cfg_lock)
+				cfg = data->be_cfg[GUACAMOLE_BE_QUAT_MI2S_RX];
+			channels->min = channels->max = cfg.channels;
+			format = guacamole_be_formats[cfg.format];
 			snd_mask_none(fmt);
 			break;
+		}
 		case QUATERNARY_MI2S_TX: {
 			struct guacamole_be_cfg cfg;
 
@@ -1738,21 +1866,43 @@ static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 			snd_mask_none(fmt);
 			break;
 		}
+		case SLIMBUS_1_RX:
+		case SLIMBUS_2_RX:
+		case SLIMBUS_5_RX:
 		case SLIMBUS_6_RX:
 		case SLIMBUS_0_RX: {
-			enum guacamole_be_id id = port_id == SLIMBUS_6_RX ?
-						  GUACAMOLE_BE_SLIM6_RX :
-						  GUACAMOLE_BE_SLIM0_RX;
+			enum guacamole_be_id id;
 			struct snd_soc_dai *codec = snd_soc_rtd_to_codec(rtd, 0);
 			struct guacamole_be_cfg cfg;
 
+			switch (port_id) {
+			case SLIMBUS_1_RX:
+				id = GUACAMOLE_BE_SLIM1_RX;
+				break;
+			case SLIMBUS_2_RX:
+				id = GUACAMOLE_BE_SLIM2_RX;
+				break;
+			case SLIMBUS_5_RX:
+				id = GUACAMOLE_BE_SLIM5_RX;
+				break;
+			case SLIMBUS_6_RX:
+				id = GUACAMOLE_BE_SLIM6_RX;
+				break;
+			default:
+				id = GUACAMOLE_BE_SLIM0_RX;
+				break;
+			}
 			scoped_guard(mutex, &data->be_cfg_lock)
 				cfg = data->be_cfg[id];
 			if (cfg.channels > codec->driver->playback.channels_max)
 				cfg.channels = codec->driver->playback.channels_max;
 			rate->min = rate->max = guacamole_slim_rates[cfg.rate];
 			channels->min = channels->max = cfg.channels;
-			format = guacamole_slim_format(guacamole_be_formats[cfg.format]);
+			if (id == GUACAMOLE_BE_SLIM2_RX)
+				format = cfg.format == GUACAMOLE_SLIM2_FMT_PACKED_16B ?
+					 SNDRV_PCM_FORMAT_S16_LE : SNDRV_PCM_FORMAT_S24_LE;
+			else
+				format = guacamole_slim_format(guacamole_be_formats[cfg.format]);
 			snd_mask_none(fmt);
 			break;
 		}
@@ -1989,6 +2139,14 @@ static int sdm845_snd_platform_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = devm_mutex_init(dev, &data->ll_qos_lock);
+	if (ret)
+		return ret;
+
+	ret = devm_add_action_or_reset(dev, guacamole_ll_qos_cleanup, data);
+	if (ret)
+		return ret;
+
 	ret = devm_mutex_init(dev, &data->ssr_lock);
 	if (ret)
 		return ret;
@@ -2019,6 +2177,31 @@ static int sdm845_snd_platform_probe(struct platform_device *pdev)
 	};
 	data->be_cfg[GUACAMOLE_BE_AFE_LOOPBACK_TX] = (struct guacamole_be_cfg) {
 		.channels = 1,
+		.format = GUACAMOLE_FMT_S16_LE,
+		.rate = GUACAMOLE_SLIM_RATE_48K,
+	};
+	data->be_cfg[GUACAMOLE_BE_SLIM1_RX] = (struct guacamole_be_cfg) {
+		.channels = 1,
+		.format = GUACAMOLE_FMT_S16_LE,
+		.rate = GUACAMOLE_SLIM_RATE_48K,
+	};
+	data->be_cfg[GUACAMOLE_BE_SLIM2_RX] = (struct guacamole_be_cfg) {
+		.channels = 1,
+		.format = GUACAMOLE_SLIM2_FMT_UNPACKED,
+		.rate = GUACAMOLE_SLIM_RATE_48K,
+	};
+	data->be_cfg[GUACAMOLE_BE_SLIM5_RX] = (struct guacamole_be_cfg) {
+		.channels = 1,
+		.format = GUACAMOLE_FMT_S16_LE,
+		.rate = GUACAMOLE_SLIM_RATE_44P1K,
+	};
+	data->be_cfg[GUACAMOLE_BE_QUAT_MI2S_RX] = (struct guacamole_be_cfg) {
+		.channels = 2,
+		.format = GUACAMOLE_FMT_S24_LE,
+		.rate = GUACAMOLE_MI2S_RATE_48K,
+	};
+	data->be_cfg[GUACAMOLE_BE_VI_FEED_TX] = (struct guacamole_be_cfg) {
+		.channels = 2,
 		.format = GUACAMOLE_FMT_S16_LE,
 		.rate = GUACAMOLE_SLIM_RATE_48K,
 	};
