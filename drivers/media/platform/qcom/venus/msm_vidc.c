@@ -191,14 +191,19 @@ EXPORT_SYMBOL_GPL(venus_msm_qbuf);
 int venus_msm_dqbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 {
 	struct venus_inst *inst = to_inst(file);
+	struct vb2_queue *vq;
 	unsigned int i;
 	int ret;
 
 	if (!inst->core->msm_vidc || buf->memory != V4L2_MEMORY_USERPTR)
 		return v4l2_m2m_ioctl_dqbuf(file, fh, buf);
 
+	vq = v4l2_m2m_get_vq(inst->m2m_ctx, buf->type);
+	if (!vq)
+		return -EINVAL;
+
 	buf->memory = V4L2_MEMORY_DMABUF;
-	ret = v4l2_m2m_ioctl_dqbuf(file, fh, buf);
+	ret = vb2_dqbuf(vq, buf, true);
 	buf->memory = V4L2_MEMORY_USERPTR;
 	if (ret)
 		return ret;
