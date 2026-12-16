@@ -1387,7 +1387,7 @@ static u32 s5k3m5_get_format_code(struct s5k3m5 *s5k3m5)
 
 #if IS_ENABLED(CONFIG_VIDEO_QCOM_CAMSS_CAMX)
 	if (s5k3m5->camx_state != CAMX_SENSOR_IDLE)
-		return s5k3m5_mbus_formats[0];
+		return MEDIA_BUS_FMT_SGBRG10_1X10;
 #endif
 
 	i = (s5k3m5->vflip->val ? 2 : 0) | (s5k3m5->hflip->val ? 1 : 0);
