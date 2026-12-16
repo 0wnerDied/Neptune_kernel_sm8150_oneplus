@@ -5,8 +5,10 @@
 
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
+#include <linux/input.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
@@ -904,6 +906,9 @@ static int guacamole_report_buttons(struct notifier_block *nb, unsigned long sta
 static int guacamole_setup_jacks(struct snd_soc_card *card, struct sdm845_snd_data *pdata)
 {
 	struct snd_jack *buttons;
+#ifdef CONFIG_SND_JACK_INPUT_DEV
+	struct input_dev *input;
+#endif
 	int ret;
 
 	ret = snd_soc_card_jack_new_pins(card, "Headset Jack",
@@ -912,6 +917,15 @@ static int guacamole_setup_jacks(struct snd_soc_card *card, struct sdm845_snd_da
 					 ARRAY_SIZE(sdm845_jack_pins));
 	if (ret)
 		return ret;
+
+#ifdef CONFIG_SND_JACK_INPUT_DEV
+	input = pdata->jack.jack->input_dev;
+
+	input_set_capability(input, EV_SW, GUACAMOLE_SW_HPHL_OVERCURRENT);
+	input_set_capability(input, EV_SW, GUACAMOLE_SW_HPHR_OVERCURRENT);
+	input_set_capability(input, EV_SW, SW_MICROPHONE2_INSERT);
+	input_set_capability(input, EV_SW, SW_UNSUPPORT_INSERT);
+#endif
 
 	ret = snd_soc_card_jack_new(card, "Button Jack", GUACAMOLE_JACK_BUTTONS, &pdata->buttons);
 	if (ret)

@@ -22,6 +22,12 @@ static inline bool oneplus_sm8150_ipa_has_counter(const struct device_node *np)
 	       oneplus_sm8150_machine();
 }
 
+/* ICE assigns these codes only on the Tavil Headset Jack input. */
+enum guacamole_headset_switch {
+	GUACAMOLE_SW_HPHL_OVERCURRENT = 0x10,
+	GUACAMOLE_SW_HPHR_OVERCURRENT = 0x11,
+};
+
 struct input_dev;
 
 #if IS_REACHABLE(CONFIG_POWER_RESET_QCOM_PON)

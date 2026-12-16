@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
 
+#include <linux/input.h>
 #include <linux/module.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/init.h>
 #include <linux/slab.h>
 #include <linux/device.h>
@@ -60,6 +62,7 @@ struct wcd_mbhc {
 	struct mutex lock;
 	int buttons_pressed;
 	u32 hph_status; /* track headhpone status */
+	u8 ocp_reports[2]; /* Serialized by the jack input lock. */
 	u8 current_plug;
 	unsigned int swap_thr;
 	bool is_btn_press;
@@ -78,6 +81,45 @@ struct wcd_mbhc {
 	/* Holds mbhc detection method - ADC/Legacy */
 	int mbhc_detection_logic;
 };
+
+/* Report ICE headset state without reentering DAPM from the PA notifier. */
+static void wcd_mbhc_report_switch(struct wcd_mbhc *mbhc, unsigned int code, bool active)
+{
+#ifdef CONFIG_SND_JACK_INPUT_DEV
+	struct input_dev *input;
+	struct snd_jack *jack;
+
+	if (!of_machine_is_compatible("oneplus,guacamole") || !mbhc->jack || !mbhc->jack->jack)
+		return;
+	jack = mbhc->jack->jack;
+	guard(mutex)(&jack->input_dev_lock);
+	input = jack->input_dev;
+	if (!input || !test_bit(SW_UNSUPPORT_INSERT, input->swbit))
+		return;
+
+	if (code == GUACAMOLE_SW_HPHL_OVERCURRENT || code == GUACAMOLE_SW_HPHR_OVERCURRENT) {
+		u8 *count = &mbhc->ocp_reports[code == GUACAMOLE_SW_HPHR_OVERCURRENT];
+
+		/* The stock jack latches a fault after twenty recovery attempts. */
+		if (!active) {
+			*count = 0;
+		} else if (*count < 20) {
+			(*count)++;
+			return;
+		}
+	}
+
+	input_report_switch(input, code, active);
+	input_sync(input);
+#endif
+}
+
+static void wcd_mbhc_clear_switches(struct wcd_mbhc *mbhc)
+{
+	wcd_mbhc_report_switch(mbhc, GUACAMOLE_SW_HPHL_OVERCURRENT, false);
+	wcd_mbhc_report_switch(mbhc, GUACAMOLE_SW_HPHR_OVERCURRENT, false);
+	wcd_mbhc_report_switch(mbhc, SW_UNSUPPORT_INSERT, false);
+}
 
 static inline int wcd_mbhc_write_field(const struct wcd_mbhc *mbhc,
 				       int field, int val)
@@ -222,6 +264,7 @@ int wcd_mbhc_event_notify(struct wcd_mbhc *mbhc, unsigned long event)
 		break;
 	case WCD_EVENT_POST_HPHL_PA_OFF:
 		clear_bit(WCD_MBHC_EVENT_PA_HPHL, &mbhc->event_state);
+		wcd_mbhc_report_switch(mbhc, GUACAMOLE_SW_HPHL_OVERCURRENT, false);
 
 		/* check if micbias is enabled */
 		if (micbias2)
@@ -233,6 +276,7 @@ int wcd_mbhc_event_notify(struct wcd_mbhc *mbhc, unsigned long event)
 		break;
 	case WCD_EVENT_POST_HPHR_PA_OFF:
 		clear_bit(WCD_MBHC_EVENT_PA_HPHR, &mbhc->event_state);
+		wcd_mbhc_report_switch(mbhc, GUACAMOLE_SW_HPHR_OVERCURRENT, false);
 		/* check if micbias is enabled */
 		if (micbias2)
 			/* Disable cs, pullup & enable micbias */
@@ -460,6 +504,9 @@ static void wcd_mbhc_find_plug_and_report(struct wcd_mbhc *mbhc,
 
 	mutex_lock(&mbhc->lock);
 
+	if (plug_type != MBHC_PLUG_TYPE_GND_MIC_SWAP)
+		wcd_mbhc_report_switch(mbhc, SW_UNSUPPORT_INSERT, false);
+
 	switch (plug_type) {
 	case MBHC_PLUG_TYPE_HEADPHONE:
 		wcd_mbhc_report_plug(mbhc, 1, SND_JACK_HEADPHONE);
@@ -475,6 +522,7 @@ static void wcd_mbhc_find_plug_and_report(struct wcd_mbhc *mbhc,
 			wcd_mbhc_report_plug(mbhc, 0, SND_JACK_HEADPHONE);
 		if (mbhc->current_plug == MBHC_PLUG_TYPE_HEADSET)
 			wcd_mbhc_report_plug(mbhc, 0, SND_JACK_HEADSET);
+		wcd_mbhc_report_switch(mbhc, SW_UNSUPPORT_INSERT, true);
 		break;
 	default:
 		WARN(1, "Unexpected current plug_type %d, plug_type %d\n",
@@ -544,6 +592,7 @@ static void mbhc_plug_detect_fn(struct work_struct *work)
 		wcd_mbhc_write_field(mbhc, WCD_MBHC_FSM_EN, 0);
 		wcd_mbhc_write_field(mbhc, WCD_MBHC_BTN_ISRC_CTL, 0);
 		mbhc->extn_cable_hph_rem = false;
+		wcd_mbhc_clear_switches(mbhc);
 
 		if (mbhc->current_plug == MBHC_PLUG_TYPE_NONE)
 			goto exit;
@@ -734,7 +783,8 @@ exit:
 static irqreturn_t wcd_mbhc_hph_ocp_irq(struct wcd_mbhc *mbhc, bool hphr)
 {
 
-	/* TODO Find a better way to report this to Userspace */
+	wcd_mbhc_report_switch(mbhc, hphr ? GUACAMOLE_SW_HPHR_OVERCURRENT :
+			       GUACAMOLE_SW_HPHL_OVERCURRENT, true);
 	dev_err(mbhc->dev, "MBHC Over Current on %s detected\n",
 		hphr ? "HPHR" : "HPHL");
 
@@ -1451,6 +1501,7 @@ void wcd_mbhc_stop(struct wcd_mbhc *mbhc)
 	mbhc->hph_status = 0;
 	disable_irq_nosync(mbhc->intr_ids->hph_left_ocp);
 	disable_irq_nosync(mbhc->intr_ids->hph_right_ocp);
+	wcd_mbhc_clear_switches(mbhc);
 }
 EXPORT_SYMBOL(wcd_mbhc_stop);
 
