@@ -66,7 +66,8 @@ int venus_msm_reqbufs(struct file *file, void *fh, struct v4l2_requestbuffers *r
 }
 EXPORT_SYMBOL_GPL(venus_msm_reqbufs);
 
-int venus_msm_prepare_format(struct file *file, struct vb2_queue *q)
+int venus_msm_prepare_format(struct file *file, struct vb2_queue *q,
+			     unsigned int *restore_count)
 {
 	struct venus_inst *inst = to_inst(file);
 	struct v4l2_requestbuffers release = {
@@ -74,8 +75,10 @@ int venus_msm_prepare_format(struct file *file, struct vb2_queue *q)
 		.memory = V4L2_MEMORY_DMABUF,
 	};
 	struct device *dev = inst->core->dev;
-	unsigned int i;
+	unsigned int count, i;
 	int ret;
+
+	*restore_count = 0;
 
 	if (!inst->core->msm_vidc)
 		return vb2_is_busy(q) ? -EBUSY : 0;
@@ -109,12 +112,33 @@ int venus_msm_prepare_format(struct file *file, struct vb2_queue *q)
 			return ret;
 	}
 
-	if (vb2_is_busy(q))
-		return v4l2_m2m_ioctl_reqbufs(file, NULL, &release);
+	if (vb2_is_busy(q)) {
+		count = vb2_get_num_buffers(q);
+		ret = v4l2_m2m_ioctl_reqbufs(file, NULL, &release);
+		if (ret)
+			return ret;
+		*restore_count = count;
+	}
 
 	return 0;
 }
 EXPORT_SYMBOL_GPL(venus_msm_prepare_format);
+
+int venus_msm_restore_format(struct file *file, void *fh, struct vb2_queue *q,
+			     unsigned int count)
+{
+	struct v4l2_requestbuffers req = {
+		.count = count,
+		.type = q->type,
+		.memory = V4L2_MEMORY_DMABUF,
+	};
+
+	if (!count)
+		return 0;
+
+	return v4l2_m2m_ioctl_reqbufs(file, fh, &req);
+}
+EXPORT_SYMBOL_GPL(venus_msm_restore_format);
 
 static int venus_msm_capture_ref(struct venus_inst *inst, unsigned int index,
 				 const struct v4l2_plane *plane)

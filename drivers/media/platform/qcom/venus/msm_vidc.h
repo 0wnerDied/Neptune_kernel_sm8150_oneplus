@@ -79,7 +79,10 @@ struct vb2_queue;
 int venus_msm_register_device(struct video_device *vdev, bool encoder);
 void venus_msm_querycap(struct v4l2_capability *cap, bool encoder);
 int venus_msm_reqbufs(struct file *file, void *fh, struct v4l2_requestbuffers *req);
-int venus_msm_prepare_format(struct file *file, struct vb2_queue *q);
+int venus_msm_prepare_format(struct file *file, struct vb2_queue *q,
+			     unsigned int *restore_count);
+int venus_msm_restore_format(struct file *file, void *fh, struct vb2_queue *q,
+			     unsigned int count);
 int venus_msm_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf);
 int venus_msm_dqbuf(struct file *file, void *fh, struct v4l2_buffer *buf);
 int venus_msm_subscribe(struct v4l2_fh *fh, const struct v4l2_event_subscription *sub);

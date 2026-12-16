@@ -339,13 +339,14 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	const struct venus_format *fmt;
 	struct v4l2_format format;
 	u32 pixfmt_out = 0, pixfmt_cap = 0;
+	unsigned int restore_count;
 	struct vb2_queue *q;
 	int ret;
 
 	guard(mutex)(&inst->ctx_q_lock);
 	q = v4l2_m2m_get_vq(inst->m2m_ctx, f->type);
 
-	ret = venus_msm_prepare_format(file, q);
+	ret = venus_msm_prepare_format(file, q, &restore_count);
 	if (ret)
 		return ret;
 
@@ -406,7 +407,7 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 			venus_helper_get_framesz(inst, fmt->pixfmt, orig_pixmp.width, orig_pixmp.height);
 	}
 
-	return 0;
+	return venus_msm_restore_format(file, fh, q, restore_count);
 }
 
 static int
