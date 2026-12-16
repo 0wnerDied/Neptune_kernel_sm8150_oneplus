@@ -896,8 +896,12 @@ static int camx_ife_validate_source(const struct camss_camx_ife *ife)
 	source = media_pad_remote_pad_first(&ife->phy->pads[MSM_CSIPHY_PAD_SINK]);
 	if (!source || source->entity != &ife->sensor->entity)
 		return -ENOLINK;
-	if (!camss_camx_sensor_mode_ready(ife->camx, ife->session, ife->phy->id))
+	if (!camss_camx_sensor_mode_ready(ife->camx, ife->session, ife->phy->id)) {
+		dev_warn_ratelimited(ife->camss->dev,
+				     "camx ife phy %u sensor %s mode not ready\n",
+				     ife->phy->id, ife->sensor->name);
 		return -EPIPE;
+	}
 	if (line->id < VFE_LINE_PIX && ife->rdi[line->id].filter.dt != MIPI_CSI2_DT_RAW10)
 		return 0;
 
@@ -906,8 +910,15 @@ static int camx_ife_validate_source(const struct camss_camx_ife *ife)
 	if (ret)
 		return ret;
 	if (format.format.width != sink->width || format.format.height != sink->height ||
-	    format.format.code != sink->code || format.format.field != sink->field)
+	    format.format.code != sink->code || format.format.field != sink->field) {
+		dev_warn_ratelimited(ife->camss->dev,
+				     "camx ife phy %u sensor %s fmt mismatch: src %ux%u 0x%x/%u sink %ux%u 0x%x/%u\n",
+				     ife->phy->id, ife->sensor->name,
+				     format.format.width, format.format.height,
+				     format.format.code, format.format.field,
+				     sink->width, sink->height, sink->code, sink->field);
 		return -EPIPE;
+	}
 
 	return 0;
 }
