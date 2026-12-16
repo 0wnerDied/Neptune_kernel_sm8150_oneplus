@@ -2239,7 +2239,7 @@
 		pins = "gpio47";
 		function = "gpio";
 		drive-strength = <2>;
-		bias-pull-up;
+		bias-pull-down;
 	};
 
 	nfc_sleep_state: nfc-sleep-state {
