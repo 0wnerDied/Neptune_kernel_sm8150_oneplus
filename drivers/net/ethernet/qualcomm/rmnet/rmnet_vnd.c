@@ -10,6 +10,7 @@
 #include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/oneplus/guacamole.h>
+#include <linux/string.h>
 #include <net/netdev_lock.h>
 #include <net/pkt_sched.h>
 #include <net/rtnetlink.h>
@@ -85,9 +86,23 @@ static DECLARE_WORK(rmnet_perf_work, rmnet_perf_update);
 
 static int rmnet_perf_set_mode(const char *val, const struct kernel_param *kp)
 {
+	char buf[16];
+	char *s;
+	size_t len;
 	int mode;
 
-	mode = sysfs_match_string(rmnet_perf_modes, val);
+	if (strscpy(buf, skip_spaces(val), sizeof(buf)) < 0)
+		return -EINVAL;
+	s = strim(buf);
+	len = strlen(s);
+	if (len >= 2 && s[0] == '"' && s[len - 1] == '"') {
+		s[len - 1] = '\0';
+		s++;
+	}
+	if (!strcmp(s, "none"))
+		mode = RMNET_PERF_NONE;
+	else
+		mode = sysfs_match_string(rmnet_perf_modes, s);
 	if (mode < 0)
 		return mode;
 
@@ -110,9 +125,14 @@ static const struct kernel_param_ops rmnet_perf_mode_ops = {
 	.get = rmnet_perf_get_mode,
 };
 
+static bool rmnet_perf_ingress_deag;
+
 #undef MODULE_PARAM_PREFIX
 #define MODULE_PARAM_PREFIX "rmnet_perf."
 module_param_cb(rmnet_perf_opt_mode, &rmnet_perf_mode_ops, NULL, 0644);
+module_param(rmnet_perf_ingress_deag, bool, 0444);
+MODULE_PARM_DESC(rmnet_perf_ingress_deag,
+		 "Whether legacy rmnet_perf handles QMAP deaggregation");
 #endif
 
 /* RX/TX Fixup */
