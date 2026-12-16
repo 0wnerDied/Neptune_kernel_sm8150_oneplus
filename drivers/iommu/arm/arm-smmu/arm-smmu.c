@@ -71,6 +71,10 @@ MODULE_PARM_DESC(disable_bypass,
 	.type = disable_bypass ? S2CR_TYPE_FAULT : S2CR_TYPE_BYPASS,	\
 }
 
+static bool trace_handoff;
+module_param(trace_handoff, bool, 0444);
+MODULE_PARM_DESC(trace_handoff, "Report inherited OnePlus 7 APPS stream mappings at probe");
+
 static bool using_legacy_binding, using_generic_binding;
 
 static inline int arm_smmu_rpm_get(struct arm_smmu_device *smmu)
@@ -1941,6 +1945,48 @@ static int arm_smmu_id_size_to_bits(int size)
 	}
 }
 
+static void arm_smmu_log_oneplus_streams(struct arm_smmu_device *smmu, const char *phase)
+{
+	struct device_node *np = smmu->dev->of_node;
+	unsigned int i, groups, hits = 0;
+
+	if (!trace_handoff || !smmu->smrs || !oneplus_sm8150_machine() ||
+	    !of_device_is_compatible(np, "qcom,sm8150-smmu-500") ||
+	    of_device_is_compatible(np, "qcom,adreno-smmu"))
+		return;
+
+	/* Follow the SMR validity convention used by qcom_smmu_cfg_probe(). */
+	if (smmu->features & ARM_SMMU_FEAT_EXIDS) {
+		dev_info(smmu->dev, "%s skipping extended stream IDs\n", phase);
+		return;
+	}
+
+	/* Stay within the architected groups, as in qcom_smmu_cfg_probe(). */
+	groups = min(smmu->num_mapping_groups, 128U);
+	for (i = 0; i < groups; i++) {
+		u32 smr, s2cr, sid, mask, type, cb;
+		bool wlan;
+
+		smr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(i));
+		if (!(smr & ARM_SMMU_SMR_VALID))
+			continue;
+		s2cr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(i));
+		smr &= ~ARM_SMMU_SMR_VALID;
+
+		sid = FIELD_GET(ARM_SMMU_SMR_ID, smr);
+		mask = FIELD_GET(ARM_SMMU_SMR_MASK, smr);
+		type = FIELD_GET(ARM_SMMU_S2CR_TYPE, s2cr);
+		cb = FIELD_GET(ARM_SMMU_S2CR_CBNDX, s2cr);
+		/* ICNSS uses stream IDs 0x640 and 0x641. */
+		wlan = !((sid ^ 0x640) & ~(mask | 1));
+		hits += wlan;
+		dev_info(smmu->dev, "%s SMR%u sid=%#x mask=%#x type=%u cb=%u wlan=%u\n",
+			 phase, i, sid, mask, type, cb, wlan);
+	}
+	dev_info(smmu->dev, "%s groups=%u/%u wlan_hits=%u\n",
+		 phase, groups, smmu->num_mapping_groups, hits);
+}
+
 static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 {
 	unsigned int size;
@@ -2110,6 +2156,7 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 	}
 
 	if (smmu->impl && smmu->impl->cfg_probe) {
+		arm_smmu_log_oneplus_streams(smmu, "handoff");
 		ret = smmu->impl->cfg_probe(smmu);
 		if (ret)
 			return ret;
@@ -2441,6 +2488,7 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	arm_smmu_rmr_install_bypass_smr(smmu);
 
 	arm_smmu_device_reset(smmu);
+	arm_smmu_log_oneplus_streams(smmu, "post-reset");
 	arm_smmu_test_smr_masks(smmu);
 
 	err = iommu_device_sysfs_add(&smmu->iommu, smmu->dev, NULL,
