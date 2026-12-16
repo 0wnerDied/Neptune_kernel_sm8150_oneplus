@@ -269,6 +269,7 @@ struct s6sy761_data {
 
 	u16 devid;
 	u8 tx_channel;
+	bool guacamole;
 	bool powered;
 	bool vdd_enabled;
 	bool suspended;
@@ -401,8 +402,12 @@ static void s6sy761_report_coordinates(struct s6sy761_data *sdata,
 	input_report_abs(sdata->input, ABS_MT_POSITION_X, x);
 	input_report_abs(sdata->input, ABS_MT_POSITION_Y, y);
 	input_report_abs(sdata->input, ABS_MT_TOUCH_MAJOR, major);
-	input_report_abs(sdata->input, ABS_MT_TOUCH_MINOR, minor);
-	input_report_abs(sdata->input, ABS_MT_PRESSURE, z);
+	if (sdata->guacamole) {
+		input_report_abs(sdata->input, ABS_MT_WIDTH_MAJOR, major);
+	} else {
+		input_report_abs(sdata->input, ABS_MT_TOUCH_MINOR, minor);
+		input_report_abs(sdata->input, ABS_MT_PRESSURE, z);
+	}
 }
 
 static void s6sy761_report_release(struct s6sy761_data *sdata,
@@ -421,6 +426,9 @@ static bool s6sy761_handle_coordinates(struct s6sy761_data *sdata, u8 *event)
 		return false;
 
 	tid = ((event[0] & S6SY761_MASK_TID) >> 2) - 1;
+	if (tid >= sdata->input->mt->num_slots)
+		return false;
+
 	touch_state = (event[0] & S6SY761_MASK_TOUCH_STATE) >> 6;
 
 	switch (touch_state) {
@@ -2513,16 +2521,24 @@ static int s6sy761_probe(struct i2c_client *client)
 	if (!sdata->input)
 		return -ENOMEM;
 
-	sdata->input->name = S6SY761_DEV_NAME;
-	sdata->input->id.bustype = BUS_I2C;
+	sdata->guacamole = of_machine_is_compatible("oneplus,guacamole");
+	sdata->input->name = sdata->guacamole ? "touchpanel" : S6SY761_DEV_NAME;
+	if (!sdata->guacamole)
+		sdata->input->id.bustype = BUS_I2C;
 	sdata->input->open = s6sy761_input_open;
 	sdata->input->close = s6sy761_input_close;
 
 	input_set_abs_params(sdata->input, ABS_MT_POSITION_X, 0, max_x, 0, 0);
 	input_set_abs_params(sdata->input, ABS_MT_POSITION_Y, 0, max_y, 0, 0);
 	input_set_abs_params(sdata->input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
-	input_set_abs_params(sdata->input, ABS_MT_TOUCH_MINOR, 0, 255, 0, 0);
-	input_set_abs_params(sdata->input, ABS_MT_PRESSURE, 0, 255, 0, 0);
+	if (sdata->guacamole) {
+		input_set_capability(sdata->input, EV_KEY, BTN_TOUCH);
+		input_set_capability(sdata->input, EV_ABS, ABS_MT_WIDTH_MAJOR);
+		__set_bit(INPUT_PROP_DIRECT, sdata->input->propbit);
+	} else {
+		input_set_abs_params(sdata->input, ABS_MT_TOUCH_MINOR, 0, 255, 0, 0);
+		input_set_abs_params(sdata->input, ABS_MT_PRESSURE, 0, 255, 0, 0);
+	}
 
 	touchscreen_parse_properties(sdata->input, true, &sdata->prop);
 
@@ -2531,8 +2547,11 @@ static int s6sy761_probe(struct i2c_client *client)
 		dev_warn(&client->dev, "missing multitouch position limits\n");
 	}
 
-	err = input_mt_init_slots(sdata->input, sdata->tx_channel,
-				  INPUT_MT_DIRECT);
+	/* Guacamole exposes ten MT slots without single-touch axes. */
+	if (sdata->guacamole)
+		err = input_mt_init_slots(sdata->input, S6SY761_MAX_FINGERS, 0);
+	else
+		err = input_mt_init_slots(sdata->input, sdata->tx_channel, INPUT_MT_DIRECT);
 	if (err)
 		return err;
 
@@ -2554,13 +2573,27 @@ static int s6sy761_probe(struct i2c_client *client)
 	if (err)
 		return err;
 
+	/* The vendor keypad node has no separate keys on this panel. */
+	if (sdata->guacamole) {
+		struct input_dev *keypad = devm_input_allocate_device(&client->dev);
+
+		if (!keypad)
+			return -ENOMEM;
+		keypad->name = "touchpanel_kpd";
+		__set_bit(EV_KEY, keypad->evbit);
+		err = input_register_device(keypad);
+		if (err)
+			return err;
+	}
+
 	if (device_property_read_bool(&client->dev, "samsung,proximity-sensor")) {
 		struct input_dev *input = devm_input_allocate_device(&client->dev);
 
 		if (!input)
 			return -ENOMEM;
 		input->name = "touchpanel_ps";
-		input->id.bustype = BUS_I2C;
+		if (!sdata->guacamole)
+			input->id.bustype = BUS_I2C;
 		input_set_capability(input, EV_MSC, MSC_RAW);
 		err = input_register_device(input);
 		if (err)
