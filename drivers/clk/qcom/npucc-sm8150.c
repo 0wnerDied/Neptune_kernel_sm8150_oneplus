@@ -377,7 +377,8 @@ static struct clk_branch npu_cc_xo_clk = {
 	.clkr.enable_reg = 0x3020,
 	.clkr.enable_mask = BIT(0),
 	.clkr.hw.init = CLK_HW_INIT_NO_PARENT("npu_cc_xo_clk",
-					      &clk_branch2_ops, CLK_IS_CRITICAL),
+					      &clk_branch2_ops,
+					      CLK_IGNORE_UNUSED),
 };
 
 static struct clk_regmap *npu_cc_sm8150_clocks[] = {
@@ -419,10 +420,17 @@ static const struct regmap_config npu_cc_sm8150_regmap_config = {
 	.fast_io	= true,
 };
 
+static int npu_cc_sm8150_core_gdsc_enable(struct gdsc *sc)
+{
+	qcom_branch_set_clk_en(sc->regmap, 0x3020);
+	return regmap_update_bits(sc->regmap, sc->gdscr, BIT(0), 0);
+}
+
 static struct gdsc npu_core_gdsc = {
 	.gdscr = 0x1028,
 	.pd.name = "npu_core_gdsc",
 	.pwrsts = PWRSTS_OFF_ON,
+	.enable_vote = npu_cc_sm8150_core_gdsc_enable,
 };
 
 static struct gdsc *npu_cc_sm8150_gdscs[] = {
@@ -438,9 +446,15 @@ static struct clk_alpha_pll *npu_cc_sm8150_plls[] = {
 	&npu_cc_pll1,
 };
 
+static const u32 npu_cc_sm8150_critical_cbcrs[] = {
+	0x3020, /* NPU_CC_XO_CLK */
+};
+
 static const struct qcom_cc_driver_data npu_cc_sm8150_data = {
 	.alpha_plls = npu_cc_sm8150_plls,
 	.num_alpha_plls = ARRAY_SIZE(npu_cc_sm8150_plls),
+	.clk_cbcrs = npu_cc_sm8150_critical_cbcrs,
+	.num_clk_cbcrs = ARRAY_SIZE(npu_cc_sm8150_critical_cbcrs),
 };
 
 static const struct qcom_cc_desc npu_cc_sm8150_desc = {

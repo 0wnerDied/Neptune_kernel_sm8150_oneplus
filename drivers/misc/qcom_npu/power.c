@@ -31,6 +31,7 @@
 #define NPU_CRC_SID		0x100c
 #define NPU_CLK_CAL		4
 #define NPU_CLK_CORE		8
+#define NPU_CLK_XO		17
 
 /* Core and CAL rates in MHz, RPMh CX level and CDSP resource manager corner. */
 #define NPU_LEVEL(_core, _cal, _level, _corner)	\
@@ -132,9 +133,13 @@ int npu_power_on(struct npu *npu)
 	if (ret)
 		goto put_cx;
 
-	ret = pm_runtime_resume_and_get(npu->gdsc);
+	ret = clk_prepare_enable(npu->clks[NPU_CLK_XO].clk);
 	if (ret)
 		goto drop_cx;
+
+	ret = pm_runtime_resume_and_get(npu->gdsc);
+	if (ret)
+		goto disable_xo;
 
 	if (npu_rm_corner(npu, npu->levels[0].corner) < npu->levels[0].corner) {
 		ret = -EBUSY;
@@ -159,6 +164,8 @@ int npu_power_on(struct npu *npu)
 put_gdsc:
 	npu_rm_corner(npu, 0);
 	pm_runtime_put_sync(npu->gdsc);
+disable_xo:
+	clk_disable_unprepare(npu->clks[NPU_CLK_XO].clk);
 drop_cx:
 	dev_pm_genpd_set_performance_state(npu->cx, 0);
 put_cx:
@@ -179,6 +186,7 @@ void npu_power_off(struct npu *npu)
 	clk_bulk_disable_unprepare(ARRAY_SIZE(npu->clks), npu->clks);
 	npu_rm_corner(npu, 0);
 	pm_runtime_put_sync(npu->gdsc);
+	clk_disable_unprepare(npu->clks[NPU_CLK_XO].clk);
 	dev_pm_genpd_set_performance_state(npu->cx, 0);
 	pm_runtime_put_sync(npu->cx);
 	npu_vote_bw(npu, false);
