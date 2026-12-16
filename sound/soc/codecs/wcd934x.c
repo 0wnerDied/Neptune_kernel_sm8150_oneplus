@@ -6473,18 +6473,22 @@ static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
 			   wcd934x_codec_enable_adc, SND_SOC_DAPM_PRE_PMU),
 	SND_SOC_DAPM_ADC_E("ADC4", NULL, WCD934X_ANA_AMIC4, 7, 0,
 			   wcd934x_codec_enable_adc, SND_SOC_DAPM_PRE_PMU),
-	SND_SOC_DAPM_SUPPLY("MIC BIAS1", SND_SOC_NOPM, MIC_BIAS_1, 0,
-			    wcd934x_codec_enable_micbias, SND_SOC_DAPM_PRE_PMU |
-			    SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_SUPPLY("MIC BIAS2", SND_SOC_NOPM, MIC_BIAS_2, 0,
-			    wcd934x_codec_enable_micbias, SND_SOC_DAPM_PRE_PMU |
-			    SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_SUPPLY("MIC BIAS3", SND_SOC_NOPM, MIC_BIAS_3, 0,
-			    wcd934x_codec_enable_micbias, SND_SOC_DAPM_PRE_PMU |
-			    SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_SUPPLY("MIC BIAS4", SND_SOC_NOPM, MIC_BIAS_4, 0,
-			    wcd934x_codec_enable_micbias, SND_SOC_DAPM_PRE_PMU |
-			    SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("MIC BIAS1", 1, SND_SOC_NOPM, MIC_BIAS_1, 0,
+			      wcd934x_codec_enable_micbias,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+			      SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("MIC BIAS2", 1, SND_SOC_NOPM, MIC_BIAS_2, 0,
+			      wcd934x_codec_enable_micbias,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+			      SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("MIC BIAS3", 1, SND_SOC_NOPM, MIC_BIAS_3, 0,
+			      wcd934x_codec_enable_micbias,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+			      SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("MIC BIAS4", 1, SND_SOC_NOPM, MIC_BIAS_4, 0,
+			      wcd934x_codec_enable_micbias,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+			      SND_SOC_DAPM_POST_PMD),
 
 	SND_SOC_DAPM_MUX("AMIC4_5 SEL", SND_SOC_NOPM, 0, 0, &tx_amic4_5),
 	SND_SOC_DAPM_MUX("CDC_IF TX0 MUX", SND_SOC_NOPM, WCD934X_TX0, 0,
@@ -6605,10 +6609,17 @@ static const struct snd_soc_dapm_route wcd934x_audio_map[] = {
 
 	/* Tx */
 	{"AIF1 CAP", NULL, "AIF1_CAP Mixer"},
+	{"AIF1 CAP", NULL, "MCLK"},
 	{"AIF2 CAP", NULL, "AIF2_CAP Mixer"},
+	{"AIF2 CAP", NULL, "MCLK"},
 	{"AIF3 CAP", NULL, "AIF3_CAP Mixer"},
+	{"AIF3 CAP", NULL, "MCLK"},
 	{"AIF4 MAD", NULL, "AIF4_MAD Mixer"},
 	{"AIF4_MAD Mixer", "SLIM TX13", "SLIM TX13"},
+	{"MIC BIAS1", NULL, "MCLK"},
+	{"MIC BIAS2", NULL, "MCLK"},
+	{"MIC BIAS3", NULL, "MCLK"},
+	{"MIC BIAS4", NULL, "MCLK"},
 
 	WCD934X_SLIM_TX_AIF_PATH(0),
 	WCD934X_SLIM_TX_AIF_PATH(1),
