@@ -1208,15 +1208,17 @@ static int sdm845_snd_startup(struct snd_pcm_substream *substream)
 	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
+	bool ultrasound_rx = guacamole_is_ultrasound_rx(card, rtd->dai_link);
 	int j;
 	int ret;
 
-	if (guacamole_is_ultrasound_rx(card, rtd->dai_link)) {
+	if (ultrasound_rx || guacamole_is_ultrasound_tx(card, rtd->dai_link)) {
+		/* The DSP owns the ultrasound samples in both directions. */
+		substream->hw_no_buffer = 1;
 		snd_soc_set_runtime_hwparams(substream, &guacamole_ultrasound_pcm_hardware);
-		return guacamole_ultrasound_power(card, true);
+		if (ultrasound_rx)
+			return guacamole_ultrasound_power(card, true);
 	}
-	if (guacamole_is_ultrasound_tx(card, rtd->dai_link))
-		snd_soc_set_runtime_hwparams(substream, &guacamole_ultrasound_pcm_hardware);
 
 	if (guacamole_is_quat_mi2s(card, cpu_dai->id)) {
 		if (guacamole_is_vi_pcm(card, rtd->dai_link))
