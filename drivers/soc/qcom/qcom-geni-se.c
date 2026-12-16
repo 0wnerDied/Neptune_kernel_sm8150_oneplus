@@ -1225,7 +1225,11 @@ int geni_se_resources_init(struct geni_se *se)
 	if (ret)
 		return ret;
 
-	return geni_icc_set_bw_ab(se, GENI_DEFAULT_BW, GENI_DEFAULT_BW, GENI_DEFAULT_BW);
+	ret = geni_icc_set_bw_ab(se, GENI_DEFAULT_BW, GENI_DEFAULT_BW, GENI_DEFAULT_BW);
+	if (ret)
+		return ret;
+
+	return geni_icc_disable(se);
 }
 EXPORT_SYMBOL_GPL(geni_se_resources_init);
 
