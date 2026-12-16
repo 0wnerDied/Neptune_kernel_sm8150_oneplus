@@ -716,7 +716,7 @@ static int qcom_smmu_icc_init(struct arm_smmu_device *smmu)
 		return 0;
 
 	/* The apps SMMU stays active without runtime PM. */
-	err = icc_set_bw(qsmmu->icc_path, 0, MBps_to_icc(1));
+	err = icc_set_bw(qsmmu->icc_path, MBps_to_icc(1), MBps_to_icc(1));
 	if (err)
 		return err;
 
@@ -730,7 +730,7 @@ static int qcom_smmu_icc_init(struct arm_smmu_device *smmu)
 		return dev_err_probe(smmu->dev, PTR_ERR(tcu), "failed to get system TCU path\n");
 
 	/* Keep page table walks independent of the GPU's runtime PM vote. */
-	return icc_set_bw(tcu, 0, 1);
+	return icc_set_bw(tcu, MBps_to_icc(1), MBps_to_icc(1));
 }
 
 static int qcom_adreno_smmu_runtime_resume(struct arm_smmu_device *smmu)
