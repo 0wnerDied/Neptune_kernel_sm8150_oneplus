@@ -63,6 +63,8 @@ int venus_helper_free_dpb_bufs(struct venus_inst *inst);
 int venus_helper_intbufs_alloc(struct venus_inst *inst);
 int venus_helper_intbufs_free(struct venus_inst *inst);
 int venus_helper_intbufs_realloc(struct venus_inst *inst);
+int venus_helper_alloc_eos_buf(struct venus_inst *inst);
+void venus_helper_free_eos_buf(struct venus_inst *inst);
 void venus_helper_retire_secure_bufs(struct venus_inst *inst);
 int venus_helper_queue_dpb_bufs(struct venus_inst *inst);
 int venus_helper_unregister_bufs(struct venus_inst *inst);

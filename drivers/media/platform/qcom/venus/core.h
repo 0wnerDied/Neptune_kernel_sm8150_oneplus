@@ -474,6 +474,10 @@ enum venus_inst_modes {
  * @reconf_wait:	wait queue for resolution change event
  * @subscriptions:	used to hold current events subscriptions
  * @buf_count:		used to count number of buffers (reqbuf(0))
+ * @eos_buf_va:		kernel address of the Iris1 EOS dummy DMA buffer
+ * @eos_buf_da:		device address of the Iris1 EOS dummy DMA buffer
+ * @eos_buf_size:	size of the Iris1 EOS dummy DMA buffer
+ * @eos_buf_attrs:	DMA attributes of the Iris1 EOS dummy DMA buffer
  * @tss:		timestamp metadata
  * @payloads:		cache plane payload to use it for clock/BW scaling
  * @fps:		holds current FPS
@@ -552,6 +556,10 @@ struct venus_inst {
 	wait_queue_head_t reconf_wait;
 	unsigned int subscriptions;
 	int buf_count;
+	void *eos_buf_va;
+	dma_addr_t eos_buf_da;
+	size_t eos_buf_size;
+	unsigned long eos_buf_attrs;
 	struct venus_ts_metadata tss[VIDEO_MAX_FRAME];
 	unsigned long payloads[VIDEO_MAX_FRAME];
 	u64 fps;

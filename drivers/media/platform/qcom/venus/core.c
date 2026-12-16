@@ -26,6 +26,7 @@
 
 #include "core.h"
 #include "firmware.h"
+#include "helpers.h"
 #include "pm_helpers.h"
 #include "hfi_venus_io.h"
 #include "secure.h"
@@ -833,6 +834,7 @@ void venus_close_common(struct venus_inst *inst, struct file *filp)
 	 */
 	synchronize_irq(inst->core->irq);
 
+	venus_helper_free_eos_buf(inst);
 	v4l2_m2m_ctx_release(inst->m2m_ctx);
 	v4l2_m2m_release(inst->m2m_dev);
 	hfi_session_destroy(inst);

@@ -598,7 +598,15 @@ venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
 
 		fdata.buffer_type = HFI_BUFFER_INPUT;
 		fdata.flags |= HFI_BUFFERFLAG_EOS;
-		fdata.device_addr = 0xdeadb000;
+		if (IS_IRIS1(inst->core) && !inst->secure) {
+			ret = venus_helper_alloc_eos_buf(inst);
+			if (ret)
+				goto unlock;
+			fdata.device_addr = inst->eos_buf_da;
+			fdata.alloc_len = inst->eos_buf_size;
+		} else {
+			fdata.device_addr = 0xdeadb000;
+		}
 
 		ret = hfi_session_process_buf(inst, &fdata);
 
@@ -1363,7 +1371,9 @@ static void venc_buf_cleanup(struct vb2_buffer *vb)
 	mutex_unlock(&inst->lock);
 
 	inst->buf_count--;
-	if (!inst->buf_count)
+	if (!inst->buf_count &&
+	    !vb2_is_streaming(v4l2_m2m_get_src_vq(inst->m2m_ctx)) &&
+	    !vb2_is_streaming(v4l2_m2m_get_dst_vq(inst->m2m_ctx)))
 		venc_release_session(inst);
 }
 

@@ -220,6 +220,8 @@ int venus_helper_alloc_dpb_bufs(struct venus_inst *inst)
 		return ret;
 
 	count = hfi_bufreq_get_count_min(&bufreq, ver);
+	if (IS_IRIS1(core))
+		count = max(count, inst->fw_min_cnt);
 
 	for (i = 0; i < count; i++) {
 		buf = kzalloc_obj(*buf);
@@ -442,6 +444,42 @@ err:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(venus_helper_intbufs_realloc);
+
+int venus_helper_alloc_eos_buf(struct venus_inst *inst)
+{
+	struct venus_core *core = inst->core;
+	unsigned long attrs = DMA_ATTR_WRITE_COMBINE | DMA_ATTR_NO_KERNEL_MAPPING;
+
+	if (inst->eos_buf_va)
+		return 0;
+
+	if (core->iris1_llcc[0])
+		attrs |= DMA_ATTR_IOMMU_USE_UPSTREAM_HINT;
+
+	inst->eos_buf_va = dma_alloc_attrs(core->dev, SZ_4K, &inst->eos_buf_da,
+					   GFP_KERNEL, attrs);
+	if (!inst->eos_buf_va)
+		return -ENOMEM;
+
+	inst->eos_buf_size = SZ_4K;
+	inst->eos_buf_attrs = attrs;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(venus_helper_alloc_eos_buf);
+
+void venus_helper_free_eos_buf(struct venus_inst *inst)
+{
+	if (!inst->eos_buf_va)
+		return;
+
+	dma_free_attrs(inst->core->dev, inst->eos_buf_size, inst->eos_buf_va,
+		       inst->eos_buf_da, inst->eos_buf_attrs);
+	inst->eos_buf_va = NULL;
+	inst->eos_buf_da = 0;
+	inst->eos_buf_size = 0;
+	inst->eos_buf_attrs = 0;
+}
+EXPORT_SYMBOL_GPL(venus_helper_free_eos_buf);
 
 void venus_helper_retire_secure_bufs(struct venus_inst *inst)
 {
@@ -1355,11 +1393,19 @@ int venus_helper_set_num_bufs(struct venus_inst *inst, unsigned int input_bufs,
 	if (IS_IRIS1(inst->core)) {
 		for (i = 0; i < entries; i++) {
 			struct hfi_buffer_requirements req;
+			u32 min_host;
 
 			ret = venus_helper_get_bufreq(inst, config[i].type, &req);
 			if (ret)
 				return ret;
-			config[i].count_min_host = hfi_bufreq_get_count_min_host(&req, HFI_VERSION_4XX);
+			min_host = max(hfi_bufreq_get_count_min_host(&req, HFI_VERSION_4XX),
+				       hfi_bufreq_get_count_min(&req, HFI_VERSION_4XX));
+			if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
+			    (config[i].type == HFI_BUFFER_OUTPUT ||
+			     config[i].type == HFI_BUFFER_OUTPUT2))
+				min_host = max(min_host, inst->fw_min_cnt);
+			config[i].count_min_host = min_host;
+			config[i].count_actual = max(config[i].count_actual, min_host);
 		}
 	}
 
@@ -1716,6 +1762,7 @@ void venus_helper_vb2_stop_streaming(struct vb2_queue *q)
 			hfi_session_abort(inst);
 
 		venus_helper_free_dpb_bufs(inst);
+		venus_helper_free_eos_buf(inst);
 
 		venus_pm_load_scale(inst);
 		INIT_LIST_HEAD(&inst->registeredbufs);

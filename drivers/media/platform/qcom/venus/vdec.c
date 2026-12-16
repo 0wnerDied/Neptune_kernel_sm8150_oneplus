@@ -614,10 +614,17 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 		 * avoids misapplying this quirk and breaking VP9 decode on SC7280.
 		 */
 
-		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87))
+		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87)) {
 			fdata.device_addr = 0;
-		else
+		} else if (IS_IRIS1(inst->core) && !inst->secure) {
+			ret = venus_helper_alloc_eos_buf(inst);
+			if (ret)
+				goto unlock;
+			fdata.device_addr = inst->eos_buf_da;
+			fdata.alloc_len = inst->eos_buf_size;
+		} else {
 			fdata.device_addr = 0xdeadb000;
+		}
 
 		ret = hfi_session_process_buf(inst, &fdata);
 
@@ -959,8 +966,12 @@ static int vdec_session_init(struct venus_inst *inst)
 	if (ret)
 		goto deinit;
 
-	ret = venus_helper_set_input_resolution(inst, frame_width_min(inst),
-						frame_height_min(inst));
+	if (inst->core->msm_vidc && inst->out_width && inst->out_height)
+		ret = venus_helper_set_input_resolution(inst, inst->out_width,
+							inst->out_height);
+	else
+		ret = venus_helper_set_input_resolution(inst, frame_width_min(inst),
+							frame_height_min(inst));
 	if (ret)
 		goto deinit;
 
@@ -1149,8 +1160,11 @@ static int vdec_set_buffer_counts(struct venus_inst *inst)
 		if (ret)
 			return ret;
 
-		output = hfi_bufreq_get_count_min(&req, HFI_VERSION_4XX);
+		output = max(hfi_bufreq_get_count_min(&req, HFI_VERSION_4XX),
+			     inst->fw_min_cnt);
 		output2 = inst->num_output_bufs;
+	} else {
+		output = max(output, inst->fw_min_cnt);
 	}
 
 	return venus_helper_set_num_bufs(inst, inst->num_input_bufs, output, output2);
@@ -1261,8 +1275,11 @@ static int vdec_msm_continue(struct venus_inst *inst)
 	} else if (inst->streamon_cap && (inst->codec_state == VENUS_DEC_STATE_DECODING ||
 					  inst->codec_state == VENUS_DEC_STATE_DRAIN)) {
 		ret = hfi_session_continue(inst);
-		if (!ret)
+		if (!ret) {
+			venus_helper_queue_dpb_bufs(inst);
+			venus_helper_process_initial_cap_bufs(inst);
 			inst->reconfig = false;
+		}
 	} else {
 		ret = -EINVAL;
 	}
@@ -1499,6 +1516,9 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 	else
 		inst->streamon_cap = 0;
 
+	if (!inst->streamon_out && !inst->streamon_cap)
+		venus_helper_free_eos_buf(inst);
+
 unlock:
 	mutex_unlock(&inst->lock);
 }
@@ -1567,7 +1587,9 @@ static void vdec_buf_cleanup(struct vb2_buffer *vb)
 	mutex_unlock(&inst->lock);
 
 	inst->buf_count--;
-	if (!inst->buf_count)
+	if (!inst->buf_count &&
+	    !vb2_is_streaming(v4l2_m2m_get_src_vq(inst->m2m_ctx)) &&
+	    !vb2_is_streaming(v4l2_m2m_get_dst_vq(inst->m2m_ctx)))
 		vdec_session_release(inst);
 }
 
