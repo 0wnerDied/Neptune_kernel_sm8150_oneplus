@@ -94,6 +94,7 @@ struct camx_sensor_update {
 
 enum camx_sensor_exposure_layout {
 	CAMX_EXPOSURE_SONY,
+	CAMX_EXPOSURE_IMX481,
 	CAMX_EXPOSURE_IMX586,
 	CAMX_EXPOSURE_S5K3M5,
 };
@@ -112,6 +113,8 @@ static const u16 camx_sensor_hdr_regs[] = {
 	0x0202, 0x0204, 0x020e, 0x0224, 0x0216, 0x0218, 0x3fe0, 0x3fe2, 0x3fe4,
 };
 
+#define CAMX_IMX481_WB_BASE	0x38b4
+#define CAMX_IMX481_WB_BYTES	8
 #define CAMX_IMX586_WB_BASE	0x0b8e
 #define CAMX_IMX586_WB_BYTES	8
 
@@ -127,16 +130,31 @@ struct camx_sensor_exposure {
 	u8 wb[CAMX_IMX586_WB_BYTES];
 };
 
-static inline bool camx_imx586_parse_wb(const struct camx_sensor_write *write, u8 *wb)
+static inline u16 camx_sensor_wb_base(enum camx_sensor_exposure_layout layout)
+{
+	if (layout == CAMX_EXPOSURE_IMX586)
+		return CAMX_IMX586_WB_BASE;
+	if (layout == CAMX_EXPOSURE_IMX481)
+		return CAMX_IMX481_WB_BASE;
+	return 0;
+}
+
+static inline bool camx_sensor_parse_wb(const struct camx_sensor_write *write,
+					u16 base, u8 *wb)
 {
 	for (unsigned int i = 0; i < CAMX_IMX586_WB_BYTES; i++) {
-		if (be16_to_cpu(write[i].addr) != CAMX_IMX586_WB_BASE + i ||
+		if (be16_to_cpu(write[i].addr) != base + i ||
 		    write[i].value_size != 1 || be16_to_cpu(write[i].value) > U8_MAX)
 			return false;
 		wb[i] = be16_to_cpu(write[i].value);
 	}
 
 	return true;
+}
+
+static inline bool camx_imx586_parse_wb(const struct camx_sensor_write *write, u8 *wb)
+{
+	return camx_sensor_parse_wb(write, CAMX_IMX586_WB_BASE, wb);
 }
 
 static inline int
@@ -148,6 +166,7 @@ camx_sensor_parse_exposure(enum camx_sensor_exposure_layout layout,
 	const struct camx_sensor_write *last;
 	unsigned int prefix = layout == CAMX_EXPOSURE_S5K3M5 ? 1 : 2;
 	unsigned int num_hdr;
+	u16 wb_base = camx_sensor_wb_base(layout);
 	u16 digital_reg = 0x020e;
 
 	if (update->count < prefix + 9 || update->count > CAMX_SENSOR_MAX_UPDATE)
@@ -155,11 +174,11 @@ camx_sensor_parse_exposure(enum camx_sensor_exposure_layout layout,
 
 	last = write + update->count - 1;
 	exposure->has_wb = false;
-	/* IMX586 appends four white balance gains after releasing group hold. */
-	if (layout == CAMX_EXPOSURE_IMX586 && update->count >= prefix + 9 + CAMX_IMX586_WB_BYTES &&
+	/* IMX481 and IMX586 append four white balance gains after releasing group hold. */
+	if (wb_base && update->count >= prefix + 9 + CAMX_IMX586_WB_BYTES &&
 	    be16_to_cpu(last->addr) != 0x0104) {
 		last -= CAMX_IMX586_WB_BYTES;
-		if (!camx_imx586_parse_wb(last + 1, exposure->wb))
+		if (!camx_sensor_parse_wb(last + 1, wb_base, exposure->wb))
 			return -EINVAL;
 		exposure->has_wb = true;
 	}
@@ -192,7 +211,8 @@ camx_sensor_parse_exposure(enum camx_sensor_exposure_layout layout,
 	if (num_hdr) {
 		const u16 *regs = camx_sensor_hdr_regs;
 
-		if (num_hdr == 2 && layout == CAMX_EXPOSURE_IMX586)
+		if (num_hdr == 2 &&
+		    (layout == CAMX_EXPOSURE_IMX586 || layout == CAMX_EXPOSURE_IMX481))
 			regs += 3;
 		else if (num_hdr != ARRAY_SIZE(camx_sensor_hdr_regs) || layout != CAMX_EXPOSURE_IMX586)
 			return -EOPNOTSUPP;
@@ -251,9 +271,14 @@ static inline int camx_sensor_write_exposure(struct regmap *regmap,
 	release = cci_write(regmap, CCI_REG8(0x0104), 0, NULL);
 	if (ret || release)
 		return ret ?: release;
-	if (exposure->has_wb)
-		return regmap_bulk_write(regmap, CAMX_IMX586_WB_BASE, exposure->wb,
+	if (exposure->has_wb) {
+		u16 wb_base = camx_sensor_wb_base(layout);
+
+		if (!wb_base)
+			return -EOPNOTSUPP;
+		return regmap_bulk_write(regmap, wb_base, exposure->wb,
 					 sizeof(exposure->wb));
+	}
 
 	return 0;
 }

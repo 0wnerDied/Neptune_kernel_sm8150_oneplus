@@ -1493,34 +1493,39 @@ done_endpoint_free:
 	return ret;
 }
 
-static int imx471_detect(struct imx471 *sensor)
+static int imx471_detect(struct imx471 *sensor, bool guacamole)
 {
-	unsigned int attempts = sensor->modes == imx471_guacamole_modes ? 3 : 1;
+	unsigned int attempts = guacamole ? 5 : 1;
 	int ret;
 
 	for (;;) {
-		ret = imx471_power_on(sensor->dev);
+		ret = guacamole ? pm_runtime_resume_and_get(sensor->dev) :
+				  imx471_power_on(sensor->dev);
 		if (ret)
 			return dev_err_probe(sensor->dev, ret, "failed to power on\n");
 
 		ret = imx471_identify_module(sensor, true);
+		if (guacamole)
+			pm_runtime_put_sync_suspend(sensor->dev);
 		if (!ret)
 			return 0;
 
-		imx471_power_off(sensor->dev);
+		if (!guacamole)
+			imx471_power_off(sensor->dev);
 		if (!--attempts || (ret != -ENODEV && ret != -ENXIO &&
 				    ret != -EIO && ret != -ETIMEDOUT && ret != -EREMOTEIO))
 			return ret;
 
 		/* Allow the front module to discharge as in the vendor probe. */
-		dev_dbg(sensor->dev, "retrying front sensor identification: %d\n", ret);
-		msleep(20);
+		dev_warn(sensor->dev, "retrying front sensor identification: %d\n", ret);
+		msleep(25);
 	}
 }
 
 static int imx471_probe(struct i2c_client *client)
 {
 	struct imx471 *sensor;
+	bool guacamole;
 	int ret;
 
 	sensor = devm_kzalloc(&client->dev, sizeof(*sensor), GFP_KERNEL);
@@ -1530,7 +1535,8 @@ static int imx471_probe(struct i2c_client *client)
 
 	sensor->dev = &client->dev;
 	sensor->modes = device_get_match_data(sensor->dev);
-	if (sensor->modes == imx471_guacamole_modes) {
+	guacamole = sensor->modes == imx471_guacamole_modes;
+	if (guacamole) {
 		sensor->link_freqs = imx471_guacamole_link_freqs;
 		sensor->num_modes = ARRAY_SIZE(imx471_guacamole_modes);
 	} else {
@@ -1586,9 +1592,15 @@ static int imx471_probe(struct i2c_client *client)
 		return dev_err_probe(sensor->dev, PTR_ERR(sensor->regmap),
 				     "failed to initialize CCI\n");
 
-	ret = imx471_detect(sensor);
-	if (ret)
+	if (guacamole)
+		pm_runtime_enable(sensor->dev);
+
+	ret = imx471_detect(sensor, guacamole);
+	if (ret) {
+		if (guacamole)
+			pm_runtime_disable(sensor->dev);
 		return ret;
+	}
 
 	ret = imx471_attach_eeprom(sensor);
 	if (ret) {
@@ -1623,20 +1635,25 @@ static int imx471_probe(struct i2c_client *client)
 		goto error_media_entity_pm;
 	}
 
-	pm_runtime_set_active(sensor->dev);
-	pm_runtime_enable(sensor->dev);
+	if (!guacamole) {
+		pm_runtime_set_active(sensor->dev);
+		pm_runtime_enable(sensor->dev);
+	}
 
 	ret = v4l2_async_register_subdev_sensor(&sensor->sd);
 	if (ret < 0)
 		goto error_v4l2_subdev_cleanup;
 
-	pm_runtime_idle(sensor->dev);
+	if (!guacamole)
+		pm_runtime_idle(sensor->dev);
 
 	return 0;
 
 error_v4l2_subdev_cleanup:
-	pm_runtime_disable(sensor->dev);
-	pm_runtime_set_suspended(sensor->dev);
+	if (!guacamole) {
+		pm_runtime_disable(sensor->dev);
+		pm_runtime_set_suspended(sensor->dev);
+	}
 	v4l2_subdev_cleanup(&sensor->sd);
 
 error_media_entity_pm:
@@ -1646,7 +1663,10 @@ error_v4l2_ctrl_handler_free:
 	v4l2_ctrl_handler_free(sensor->sd.ctrl_handler);
 
 error_power_off:
-	imx471_power_off(sensor->dev);
+	if (guacamole)
+		pm_runtime_disable(sensor->dev);
+	else
+		imx471_power_off(sensor->dev);
 
 	return ret;
 }

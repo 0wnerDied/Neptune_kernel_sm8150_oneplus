@@ -890,12 +890,58 @@ int imx481_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 	return 0;
 }
 
+static int imx481_write_transition(struct imx481 *sensor,
+				   const u8 digest[SHA256_DIGEST_SIZE])
+{
+	int ret;
+
+	ret = imx481_write_sync(sensor, digest);
+	if (ret != -EOPNOTSUPP)
+		return ret;
+	return imx481_write_spc(sensor, digest);
+}
+
 int imx481_camx_apply(struct v4l2_subdev *sd, const struct camx_sensor_update *update)
 {
 	struct imx481 *sensor = to_imx481(sd);
+	struct camx_sensor_exposure exposure;
+	unsigned int i;
+	int ret;
 
 	guard(mutex)(sd->state_lock);
-	return camx_sensor_write_update(sensor->regmap, sensor->camx_state, CAMX_EXPOSURE_SONY, update);
+	if (sensor->camx_state < CAMX_SENSOR_CONFIGURED)
+		return -EPIPE;
+	if (update->num_transitions > CAMX_SENSOR_MAX_TRANSITIONS)
+		return -EINVAL;
+
+	if (!update->num_transitions && update->count == CAMX_IMX481_WB_BYTES) {
+		if (!camx_sensor_parse_wb(update->writes, CAMX_IMX481_WB_BASE,
+					  exposure.wb))
+			return -EINVAL;
+		return regmap_bulk_write(sensor->regmap, CAMX_IMX481_WB_BASE,
+					 exposure.wb, sizeof(exposure.wb));
+	}
+
+	if (update->count) {
+		ret = camx_sensor_parse_exposure(CAMX_EXPOSURE_IMX481, update,
+						 &exposure);
+		if (ret)
+			return ret;
+	} else if (!update->num_transitions) {
+		return -EINVAL;
+	}
+
+	for (i = 0; i < update->num_transitions; i++) {
+		ret = imx481_write_transition(sensor, update->transition_digest[i]);
+		if (ret)
+			return ret;
+	}
+
+	if (!update->count)
+		return 0;
+
+	return camx_sensor_write_exposure(sensor->regmap, CAMX_EXPOSURE_IMX481,
+					  &exposure);
 }
 
 int imx481_camx_set_stream(struct v4l2_subdev *sd, bool enable)
