@@ -13,6 +13,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/unaligned.h>
@@ -766,6 +767,60 @@ static int imx481_write_sync(struct imx481 *sensor,
 	return -EOPNOTSUPP;
 }
 
+#define IMX481_SPC_BANK0_OFFSET	0x0afa
+#define IMX481_SPC_BANK1_OFFSET	0x0b3f
+#define IMX481_SPC_BANK_SIZE	0x46
+#define IMX481_SPC_BANK0_REG	0x7520
+#define IMX481_SPC_BANK1_REG	0x7568
+
+static int imx481_write_spc(struct imx481 *sensor,
+			    const u8 digest[SHA256_DIGEST_SIZE])
+{
+	u8 *data __free(kfree) = NULL;
+	const size_t count = IMX481_SPC_BANK_SIZE * 2;
+	const size_t bytes = count * CAMX_SENSOR_FW_BYTE_WRITE_SIZE;
+	u8 bank0[IMX481_SPC_BANK_SIZE];
+	u8 bank1[IMX481_SPC_BANK_SIZE];
+	struct nvmem_device *nvmem;
+	unsigned int i;
+	int ret;
+
+	nvmem = nvmem_device_get(sensor->dev, "module");
+	if (IS_ERR(nvmem)) {
+		ret = PTR_ERR(nvmem);
+		return ret == -ENOENT ? -EOPNOTSUPP : ret;
+	}
+
+	ret = nvmem_device_read(nvmem, IMX481_SPC_BANK0_OFFSET,
+				sizeof(bank0), bank0);
+	if (ret >= 0)
+		ret = nvmem_device_read(nvmem, IMX481_SPC_BANK1_OFFSET,
+					sizeof(bank1), bank1);
+	nvmem_device_put(nvmem);
+	if (ret < 0)
+		return ret;
+
+	data = kmalloc(bytes, GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+
+	for (i = 0; i < IMX481_SPC_BANK_SIZE; i++) {
+		u8 *entry0 = data + i * CAMX_SENSOR_FW_BYTE_WRITE_SIZE;
+		u8 *entry1 = data + (i + IMX481_SPC_BANK_SIZE) *
+			     CAMX_SENSOR_FW_BYTE_WRITE_SIZE;
+
+		put_unaligned_be16(IMX481_SPC_BANK0_REG + i, entry0);
+		entry0[2] = bank0[i];
+		put_unaligned_be16(IMX481_SPC_BANK1_REG + i, entry1);
+		entry1[2] = bank1[i];
+	}
+
+	if (camx_sensor_byte_settings_match(data, bytes, digest))
+		return camx_sensor_write_byte_settings(sensor->regmap, data, bytes);
+
+	return -EOPNOTSUPP;
+}
+
 int imx481_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config,
 			  const u8 digest[SHA256_DIGEST_SIZE])
 {
@@ -800,8 +855,12 @@ int imx481_camx_configure(struct v4l2_subdev *sd, enum camx_sensor_config config
 	}
 
 	mode = camx_sensor_match_mode(imx481_modes, ARRAY_SIZE(imx481_modes), digest);
-	if (!mode && config == CAMX_SENSOR_CONFIG_MODE)
-		return imx481_write_sync(sensor, digest);
+	if (!mode && config == CAMX_SENSOR_CONFIG_MODE) {
+		ret = imx481_write_sync(sensor, digest);
+		if (ret != -EOPNOTSUPP)
+			return ret;
+		return imx481_write_spc(sensor, digest);
+	}
 	if (!mode)
 		return -EOPNOTSUPP;
 
