@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/bitops.h>
 #include <linux/dma-buf.h>
+#include <linux/log2.h>
 #include <linux/math.h>
 #include <linux/overflow.h>
 #include <linux/pm_runtime.h>
+#include <linux/uaccess.h>
 #include <linux/version.h>
+#include <media/v4l2-ctrls.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
 
@@ -423,3 +427,237 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(venus_msm_session_control);
+
+static const struct hfi_capability *
+venus_msm_find_cap(const struct hfi_plat_caps *caps, u32 type)
+{
+	unsigned int i;
+
+	if (!caps)
+		return NULL;
+
+	for (i = 0; i < caps->num_caps; i++)
+		if (caps->caps[i].capability_type == type)
+			return &caps->caps[i];
+
+	return NULL;
+}
+
+static u32 venus_msm_h264_profile_mask(const struct hfi_plat_caps *caps)
+{
+	static const struct {
+		u32 hfi;
+		u32 v4l2;
+	} map[] = {
+		{ HFI_H264_PROFILE_BASELINE, V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE },
+		{ HFI_H264_PROFILE_CONSTRAINED_BASE,
+		  V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE },
+		{ HFI_H264_PROFILE_MAIN, V4L2_MPEG_VIDEO_H264_PROFILE_MAIN },
+		{ HFI_H264_PROFILE_HIGH, V4L2_MPEG_VIDEO_H264_PROFILE_HIGH },
+		{ HFI_H264_PROFILE_STEREO_HIGH, V4L2_MPEG_VIDEO_H264_PROFILE_STEREO_HIGH },
+		{ HFI_H264_PROFILE_MULTIVIEW_HIGH, V4L2_MPEG_VIDEO_H264_PROFILE_MULTIVIEW_HIGH },
+		{ HFI_H264_PROFILE_CONSTRAINED_HIGH,
+		  V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH },
+	};
+	u32 mask = 0;
+	unsigned int i, j;
+
+	if (caps) {
+		for (i = 0; i < caps->num_pl; i++)
+			for (j = 0; j < ARRAY_SIZE(map); j++)
+				if (caps->pl[i].profile == map[j].hfi)
+					mask |= BIT(map[j].v4l2);
+	}
+
+	if (!mask)
+		mask = BIT(V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE) |
+		       BIT(V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE) |
+		       BIT(V4L2_MPEG_VIDEO_H264_PROFILE_MAIN) |
+		       BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH) |
+		       BIT(V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH);
+
+	return mask;
+}
+
+static u32 venus_msm_hevc_profile_mask(const struct hfi_plat_caps *caps)
+{
+	u32 mask = 0;
+	unsigned int i;
+
+	if (caps) {
+		for (i = 0; i < caps->num_pl; i++) {
+			switch (caps->pl[i].profile) {
+			case HFI_HEVC_PROFILE_MAIN:
+				mask |= BIT(0);
+				break;
+			case HFI_HEVC_PROFILE_MAIN10:
+				mask |= BIT(1);
+				break;
+			case HFI_HEVC_PROFILE_MAIN_STILL_PIC:
+				mask |= BIT(2);
+				break;
+			}
+		}
+	}
+
+	return mask ?: (BIT(0) | BIT(1) | BIT(2));
+}
+
+static s32 venus_msm_h264_max_level(const struct hfi_plat_caps *caps)
+{
+	u32 max_hfi = 0;
+	unsigned int i;
+
+	if (caps)
+		for (i = 0; i < caps->num_pl; i++)
+			max_hfi = max(max_hfi, caps->pl[i].level);
+
+	if (!max_hfi)
+		return V4L2_MPEG_VIDEO_H264_LEVEL_6_0;
+
+	return min_t(u32, ilog2(max_hfi), V4L2_MPEG_VIDEO_H264_LEVEL_6_0);
+}
+
+static s32 venus_msm_hevc_max_level(const struct hfi_plat_caps *caps)
+{
+	s32 max_v4l2 = -1;
+	unsigned int i;
+
+	if (caps) {
+		for (i = 0; i < caps->num_pl; i++) {
+			u32 raw = caps->pl[i].level;
+			u32 bits = raw & GENMASK(27, 0);
+			u32 tier = raw >> 28;
+			s32 level;
+
+			if (!bits)
+				continue;
+			level = min_t(u32, ilog2(bits), 12) * 2 +
+				(tier == HFI_HEVC_TIER_HIGH0 ? 1 : 0);
+			max_v4l2 = max(max_v4l2, level);
+		}
+	}
+
+	return max_v4l2 >= 0 ? max_v4l2 : 21;
+}
+
+static s32 venus_msm_vp8_max_level(const struct hfi_plat_caps *caps)
+{
+	u32 max_hfi = 0;
+	unsigned int i;
+
+	if (caps)
+		for (i = 0; i < caps->num_pl; i++)
+			max_hfi = max(max_hfi, caps->pl[i].level);
+
+	if (!max_hfi)
+		return 4;
+
+	return min_t(u32, ilog2(max_hfi) + 1, 4);
+}
+
+long venus_msm_queryctrl(struct venus_inst *inst, void __user *arg)
+{
+	struct v4l2_queryctrl qctrl;
+	const struct hfi_plat_caps *caps;
+	const struct hfi_capability *cap = NULL;
+	u32 codec = inst->hfi_codec;
+	u32 id;
+	int ret;
+
+	if (copy_from_user(&qctrl, arg, sizeof(qctrl)))
+		return -EFAULT;
+
+	id = qctrl.id;
+	memset(&qctrl, 0, sizeof(qctrl));
+	qctrl.id = id;
+
+	ret = v4l2_queryctrl(inst->fh.ctrl_handler, &qctrl);
+	if (ret)
+		return ret;
+
+	switch (qctrl.id) {
+	case V4L2_CID_MPEG_VIDEO_H264_PROFILE:
+	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
+		codec = HFI_VIDEO_CODEC_H264;
+		break;
+	case VIDC_MSM_CID_HEVC_PROFILE:
+	case VIDC_MSM_CID_HEVC_TIER_LEVEL:
+		codec = HFI_VIDEO_CODEC_HEVC;
+		break;
+	case VIDC_MSM_CID_VP8_PROFILE_LEVEL:
+		codec = HFI_VIDEO_CODEC_VP8;
+		break;
+	}
+
+	caps = venus_caps_by_codec(inst->core, codec, inst->session_type);
+
+	switch (qctrl.id) {
+	case V4L2_CID_MPEG_VIDEO_H264_PROFILE:
+		qctrl.flags = venus_msm_h264_profile_mask(caps);
+		break;
+	case VIDC_MSM_CID_HEVC_PROFILE:
+		qctrl.flags = venus_msm_hevc_profile_mask(caps);
+		break;
+	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
+		qctrl.maximum = venus_msm_h264_max_level(caps);
+		break;
+	case VIDC_MSM_CID_HEVC_TIER_LEVEL:
+		qctrl.maximum = venus_msm_hevc_max_level(caps);
+		break;
+	case VIDC_MSM_CID_VP8_PROFILE_LEVEL:
+		qctrl.maximum = venus_msm_vp8_max_level(caps);
+		break;
+	case VIDC_MSM_CID_HIER_P_NUM_LAYERS:
+		cap = venus_msm_find_cap(caps, HFI_CAPABILITY_HIER_P_NUM_ENH_LAYERS);
+		break;
+	case VIDC_MSM_CID_HIER_B_NUM_LAYERS:
+		cap = venus_msm_find_cap(caps, HFI_CAPABILITY_HIER_B_NUM_ENH_LAYERS);
+		break;
+	case VIDC_MSM_CID_HYBRID_HIERP_MODE:
+		cap = venus_msm_find_cap(caps, HFI_CAPABILITY_HIER_P_HYBRID_NUM_ENH_LAYERS);
+		break;
+	case VIDC_MSM_CID_BLUR_WIDTH:
+		cap = venus_msm_find_cap(caps, HFI_CAPABILITY_BLUR_WIDTH);
+		break;
+	case VIDC_MSM_CID_BLUR_HEIGHT:
+		cap = venus_msm_find_cap(caps, HFI_CAPABILITY_BLUR_HEIGHT);
+		break;
+	case VIDC_MSM_CID_COLOR_SPACE_CAPS:
+		cap = venus_msm_find_cap(caps, HFI_CAPABILITY_COLOR_SPACE_CONVERSION);
+		break;
+	case VIDC_MSM_CID_ROTATION_CAPS:
+		cap = venus_msm_find_cap(caps, HFI_CAPABILITY_ROTATION);
+		break;
+	case VIDC_MSM_CID_B_FRAMES:
+		cap = venus_msm_find_cap(caps, HFI_CAPABILITY_BFRAME);
+		break;
+	case V4L2_CID_MPEG_VIDEO_BITRATE:
+		cap = venus_msm_find_cap(caps, HFI_CAPABILITY_BITRATE);
+		break;
+	case V4L2_CID_MPEG_VIDEO_BITRATE_PEAK:
+		cap = venus_msm_find_cap(caps, HFI_CAPABILITY_PEAKBITRATE);
+		break;
+	case V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MAX_MB:
+		cap = venus_msm_find_cap(caps, HFI_CAPABILITY_SLICE_MB);
+		break;
+	case V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MAX_BYTES:
+		cap = venus_msm_find_cap(caps, HFI_CAPABILITY_SLICE_BYTE);
+		break;
+	case VIDC_MSM_CID_OPERATING_RATE:
+		cap = venus_msm_find_cap(caps, HFI_CAPABILITY_FRAMERATE);
+		break;
+	}
+
+	if (cap && cap->max >= cap->min) {
+		qctrl.minimum = cap->min;
+		qctrl.maximum = cap->max;
+		qctrl.step = cap->step_size ?: 1;
+	}
+
+	if (copy_to_user(arg, &qctrl, sizeof(qctrl)))
+		return -EFAULT;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(venus_msm_queryctrl);

@@ -306,6 +306,11 @@ struct venc_controls {
 	u32 msm_nal_format;
 	u32 msm_hevc_tier_level;
 	u32 msm_rotation;
+	u32 msm_hier_b_layers;
+	u32 msm_hybrid_hierp;
+	u32 msm_max_hierp_layers;
+	u32 msm_blur_width;
+	u32 msm_blur_height;
 	bool msm_vui_timing;
 	bool msm_bitrate_savings;
 	u16 gop_size;

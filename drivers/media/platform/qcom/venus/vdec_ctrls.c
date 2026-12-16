@@ -56,6 +56,15 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
 		return venus_msm_session_control(inst, ctrl->id, ctrl->val);
 	case VIDC_MSM_CID_SECURE:
 		return venus_secure_enable(inst);
+	case VIDC_MSM_CID_CONCEAL_COLOR_8BIT:
+	case VIDC_MSM_CID_CONCEAL_COLOR_10BIT: {
+		u64 y = ctrl->val & GENMASK(9, 0);
+		u64 cb = (ctrl->val >> 10) & GENMASK(9, 0);
+		u64 cr = (ctrl->val >> 20) & GENMASK(9, 0);
+
+		ctr->conceal_color = y | (cb << 16) | (cr << 32);
+		break;
+	}
 	case V4L2_CID_MPEG_VIDEO_DEC_CONCEAL_COLOR:
 		ctr->conceal_color = *ctrl->p_new.p_s64;
 		break;
@@ -169,6 +178,10 @@ static void vdec_msm_ctrl_init(struct venus_inst *inst)
 			      V4L2_CTRL_TYPE_INTEGER, 0, INT_MAX, 0),
 		VIDC_MSM_CTRL(VIDC_MSM_CID_LOW_LATENCY, "Low Latency Mode",
 			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 0),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_CONCEAL_COLOR_8BIT, "Picture concealed color 8bit",
+			      V4L2_CTRL_TYPE_INTEGER, 0, 0xff3fcff, 0x8020010),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_CONCEAL_COLOR_10BIT, "Picture concealed color 10bit",
+			      V4L2_CTRL_TYPE_INTEGER, 0, 0x3fffffff, 0x8020010),
 		{ .id = VIDC_MSM_CID_SECURE, .name = "Secure Mode",
 		  .type = V4L2_CTRL_TYPE_BUTTON },
 	};
@@ -193,7 +206,7 @@ int vdec_ctrl_init(struct venus_inst *inst)
 	struct v4l2_ctrl *ctrl;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 12);
+	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 21);
 	if (ret)
 		return ret;
 

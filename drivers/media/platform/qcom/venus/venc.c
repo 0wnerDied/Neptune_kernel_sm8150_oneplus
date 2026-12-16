@@ -1709,11 +1709,21 @@ static int venc_close(struct file *file)
 	return 0;
 }
 
+static long venc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct venus_inst *inst = to_inst(file);
+
+	if (inst->core->msm_vidc && cmd == VIDIOC_QUERYCTRL)
+		return venus_msm_queryctrl(inst, (void __user *)arg);
+
+	return video_ioctl2(file, cmd, arg);
+}
+
 static const struct v4l2_file_operations venc_fops = {
 	.owner = THIS_MODULE,
 	.open = venc_open,
 	.release = venc_close,
-	.unlocked_ioctl = video_ioctl2,
+	.unlocked_ioctl = venc_ioctl,
 	.poll = v4l2_m2m_fop_poll,
 	.mmap = v4l2_m2m_fop_mmap,
 };

@@ -436,6 +436,30 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	case VIDC_MSM_CID_VUI_TIMING:
 		ctr->msm_vui_timing = ctrl->val;
 		break;
+	case VIDC_MSM_CID_VP8_PROFILE_LEVEL:
+		ctr->profile.vp8 = ctrl->val ? ctrl->val - 1 : 0;
+		break;
+	case VIDC_MSM_CID_HIER_P_NUM_LAYERS:
+		ctr->h264_hier_layers = ctrl->val;
+		break;
+	case VIDC_MSM_CID_HIER_B_NUM_LAYERS:
+		ctr->msm_hier_b_layers = ctrl->val;
+		break;
+	case VIDC_MSM_CID_HYBRID_HIERP_MODE:
+		ctr->msm_hybrid_hierp = ctrl->val;
+		break;
+	case VIDC_MSM_CID_MAX_HIERP_LAYERS:
+		ctr->msm_max_hierp_layers = ctrl->val;
+		break;
+	case VIDC_MSM_CID_BLUR_WIDTH:
+		ctr->msm_blur_width = ctrl->val;
+		break;
+	case VIDC_MSM_CID_BLUR_HEIGHT:
+		ctr->msm_blur_height = ctrl->val;
+		break;
+	case VIDC_MSM_CID_COLOR_SPACE_CAPS:
+	case VIDC_MSM_CID_ROTATION_CAPS:
+		break;
 	case VIDC_MSM_CID_BITRATE_SAVINGS:
 		ctr->msm_bitrate_savings = ctrl->val;
 		break;
@@ -679,6 +703,26 @@ static void venc_msm_ctrl_init(struct venus_inst *inst)
 			      V4L2_CTRL_TYPE_INTEGER, 1, 18, 6),
 		VIDC_MSM_CTRL(VIDC_MSM_CID_MATRIX_COEFFS, "Set Color space matrix coefficients",
 			      V4L2_CTRL_TYPE_INTEGER, 1, 10, 5),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_VP8_PROFILE_LEVEL, "VP8 Profile Level",
+			      V4L2_CTRL_TYPE_INTEGER, 0, 4, 0),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_HIER_P_NUM_LAYERS, "Set Hier P num layers",
+			      V4L2_CTRL_TYPE_INTEGER, 0, 6, 0),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_HIER_B_NUM_LAYERS, "Set Hier B num layers",
+			      V4L2_CTRL_TYPE_INTEGER, 0, 3, 0),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_HYBRID_HIERP_MODE, "Set Hybrid Hier P mode",
+			      V4L2_CTRL_TYPE_INTEGER, 0, 5, 0),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_MAX_HIERP_LAYERS, "Set Max Hier P num layers",
+			      V4L2_CTRL_TYPE_INTEGER, 0, 6, 0),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_BLUR_WIDTH, "Set Blur width",
+			      V4L2_CTRL_TYPE_INTEGER, 0, 2048, 0),
+		VIDC_MSM_CTRL(VIDC_MSM_CID_BLUR_HEIGHT, "Set Blur height",
+			      V4L2_CTRL_TYPE_INTEGER, 0, 2048, 0),
+		{ .id = VIDC_MSM_CID_COLOR_SPACE_CAPS, .name = "Color Space Caps",
+		  .type = V4L2_CTRL_TYPE_INTEGER, .max = 1, .step = 1,
+		  .flags = V4L2_CTRL_FLAG_READ_ONLY },
+		{ .id = VIDC_MSM_CID_ROTATION_CAPS, .name = "Rotation Caps",
+		  .type = V4L2_CTRL_TYPE_INTEGER, .max = 1, .def = 1, .step = 1,
+		  .flags = V4L2_CTRL_FLAG_READ_ONLY },
 		VIDC_MSM_CTRL(VIDC_MSM_CID_BITRATE_SAVINGS, "Enable/Disable bitrate savings",
 			      V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 1),
 	};
@@ -713,7 +757,7 @@ int venc_ctrl_init(struct venus_inst *inst)
 	};
 	struct v4l2_ctrl_hdr10_cll_info p_hdr10_cll = { 1000, 400 };
 
-	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 59);
+	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 68);
 	if (ret)
 		return ret;
 
