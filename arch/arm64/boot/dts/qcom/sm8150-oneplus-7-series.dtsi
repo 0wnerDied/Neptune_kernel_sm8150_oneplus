@@ -809,7 +809,7 @@
 	/* Match the OnePlus 4.14 non-coherent walks despite IDR0.CTTW. */
 	/delete-property/ dma-coherent;
 
-	interconnects = <&system_noc MASTER_GEM_NOC_SNOC QCOM_ICC_TAG_ACTIVE_ONLY
+	interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
 			 &config_noc SLAVE_IMEM_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
 			<&gem_noc MASTER_SYS_TCU QCOM_ICC_TAG_ACTIVE_ONLY
 			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ACTIVE_ONLY>;
