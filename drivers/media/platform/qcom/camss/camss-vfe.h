@@ -108,6 +108,7 @@ struct vfe_175_ubwc_plane {
 	u32 metadata_size;
 	u32 mode;
 	u32 loss_config;
+	u32 tile;
 };
 
 struct vfe_175_ubwc_config {

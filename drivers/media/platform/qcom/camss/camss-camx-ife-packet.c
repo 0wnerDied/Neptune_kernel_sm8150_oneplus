@@ -103,7 +103,8 @@ static int camx_ife_parse_ubwc(const void *data, size_t size, const struct camss
 	enum vfe_175_ubwc_format format = camss_camx_ubwc_format(ife->out.format);
 	const struct qcom_ubwc_cfg_data *platform;
 	struct camx_ife_ubwc_blob blob;
-	u32 packer = 0xe, tile_width, tile_height, mode, stride;
+	u32 packer = 0xe, tile_width, tile_height, tile_bytes, line_bytes;
+	u32 mode, stride, rem, tile;
 	unsigned int i;
 
 	if (!format || size != sizeof(blob))
@@ -123,29 +124,37 @@ static int camx_ife_parse_ubwc(const void *data, size_t size, const struct camss
 		packer = 0xb;
 		tile_width = 48;
 		tile_height = 4;
+		tile_bytes = 64;
+		line_bytes = DIV_ROUND_UP(ife->out.width, 3) * 4;
 		mode |= BIT(11);
 	} else if (format == VFE_175_UBWC_NV12_4R) {
 		tile_width = 64;
 		tile_height = 4;
+		tile_bytes = 64;
+		line_bytes = ife->out.width;
 		mode |= BIT(12);
 	} else {
 		tile_width = 32;
 		tile_height = 8;
+		tile_bytes = 32;
+		line_bytes = ife->out.width;
 	}
+	rem = line_bytes & 0x3f;
+	tile = rem ? (((tile_bytes - rem) & 0x3f) << 23) : 0;
 	stride = ALIGN(DIV_ROUND_UP(ife->out.width, tile_width), 64);
 	for (i = 0; i < ARRAY_SIZE(blob.plane); i++) {
 		const struct camx_ife_ubwc_plane *plane = &blob.plane[i];
 		u32 height = i ? ife->out.height / 2 : ife->out.height;
 		u32 rows = ALIGN(DIV_ROUND_UP(height, tile_height), CAMX_IFE_META_ROWS);
 
-		/* TP10 also carries the bus stride of a full metadata tile row. */
+		/* CamX carries either the single-row or 16-row metadata bus stride. */
 		if (plane->meta_stride != stride &&
-		    (format != VFE_175_UBWC_TP10 ||
-		     plane->meta_stride != stride * CAMX_IFE_META_ROWS))
+		    plane->meta_stride != stride * CAMX_IFE_META_ROWS)
 			return -EINVAL;
 		if (plane->resource != ife->out.res_type ||
 		    plane->meta_size != ALIGN(stride * rows, SZ_4K) ||
-		    plane->meta_offset || plane->packer != packer || plane->tile ||
+		    plane->meta_offset || plane->packer != packer ||
+		    (plane->tile && plane->tile != tile) ||
 		    plane->h_init || plane->v_init || plane->mode != (mode | (i << 10)) ||
 		    (plane->loss_config && plane->loss_config != 1 && plane->loss_config != 17))
 			return -EINVAL;
@@ -154,6 +163,7 @@ static int camx_ife_parse_ubwc(const void *data, size_t size, const struct camss
 			.metadata_size = plane->meta_size,
 			.mode = plane->mode,
 			.loss_config = plane->loss_config,
+			.tile = plane->tile,
 		};
 	}
 	ubwc->format = format;
@@ -387,11 +397,12 @@ static int camx_ife_parse_io(const struct camx_io_config *io, const struct camss
 			    !IS_ALIGNED(plane->stride, stride_align) ||
 			    !IS_ALIGNED(plane->slice_height, slice_align) ||
 			    (plane->meta_stride != layout->metadata_stride &&
-			     (!tp10 || !IS_ALIGNED(plane->meta_stride, 64) ||
+			     (!IS_ALIGNED(plane->meta_stride, 64) ||
 			      plane->meta_stride != row_stride)) ||
 			    plane->meta_size != layout->metadata_size || plane->meta_offset ||
 			    plane->packer_config != (tp10 ? 0xb : 0xe) ||
-			    plane->mode_config != layout->mode || plane->tile_config)
+			    plane->mode_config != layout->mode ||
+			    plane->tile_config != layout->tile)
 				return -EINVAL;
 		} else if (plane->meta_size) {
 			return -EINVAL;
@@ -738,17 +749,25 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 			return ret;
 	}
 	ret = camx_ife_collect_commands(&pkt, buffers, !!ife->peer, &cmds);
-	if (ret)
+	if (ret) {
+		pr_warn_ratelimited("camss: IFE commands rejected: %d\n", ret);
 		return ret;
+	}
 	if (cmds.generic) {
 		ret = camx_ife_parse_generic(mem, cmds.generic, ife, config);
-		if (ret)
+		if (ret) {
+			pr_warn_ratelimited("camss: IFE generic blob rejected: %d (fmt=%u %ux%u)\n",
+					    ret, ife->out.format, ife->out.width, ife->out.height);
 			return ret;
+		}
 	}
 	if (config->type == CAMX_IFE_INIT || config->ubwc.format)
 		ubwc = &config->ubwc;
-	if (camss_camx_ubwc_format(ife->out.format) != ubwc->format)
+	if (camss_camx_ubwc_format(ife->out.format) != ubwc->format) {
+		pr_warn_ratelimited("camss: IFE UBWC format mismatch: out=%u parsed=%u\n",
+				    ife->out.format, ubwc->format);
 		return -EINVAL;
+	}
 	for (i = 0; i < pkt.num_io_configs; i++) {
 		u32 offset = pkt.io_configs_offset + i * sizeof(io);
 
@@ -768,12 +787,15 @@ int camss_camx_parse_ife_packet(struct cam_crm_memory *mem,
 
 	if (cmds.dual) {
 		ret = camss_camx_parse_ife_stripes(mem, cmds.dual, ife, config);
-		if (ret)
+		if (ret) {
+			pr_warn_ratelimited("camss: IFE stripes rejected: %d\n", ret);
 			return ret;
+		}
 	}
 	ret = camss_camx_parse_ife_iq(mem, cmds.common, cmds.left, cmds.right, ife,
 				      patches, pkt.num_patches, config);
 	if (ret) {
+		pr_warn_ratelimited("camss: IFE IQ rejected: %d\n", ret);
 		kfree(config->stripes);
 		config->stripes = NULL;
 	}

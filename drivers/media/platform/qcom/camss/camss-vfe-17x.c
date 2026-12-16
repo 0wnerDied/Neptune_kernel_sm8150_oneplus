@@ -346,6 +346,8 @@ static u32 vfe_camif_wm_width(const struct vfe_line *line,
 		return DIV_ROUND_UP(width, 48) * 64;
 	if (line->camif_ubwc.format == VFE_175_UBWC_NV12_4R)
 		return ALIGN(width, 64);
+	if (line->camif_ubwc.format == VFE_175_UBWC_NV12)
+		return ALIGN(width, 32);
 	return width;
 }
 
@@ -556,7 +558,8 @@ static void vfe_wm_write_ubwc(struct vfe_device *vfe, u8 wm, u32 addr,
 		bw_limit = 0x11;
 	else if (format == VFE_175_UBWC_NV12_4R)
 		bw_limit = 0x17;
-	writel_relaxed(stripe->width ? stripe->tile : 0, vfe->base + VFE_BUS_WM_UBWC_TILE(wm));
+	writel_relaxed(stripe->width ? stripe->tile : plane->tile,
+		       vfe->base + VFE_BUS_WM_UBWC_TILE(wm));
 	writel_relaxed(stripe->width ? stripe->offset : 0,
 		       vfe->base + VFE_BUS_WM_UBWC_H_INIT(wm));
 	writel_relaxed(0, vfe->base + VFE_BUS_WM_UBWC_V_INIT(wm));
