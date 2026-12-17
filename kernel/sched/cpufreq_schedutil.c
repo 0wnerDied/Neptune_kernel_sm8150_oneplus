@@ -18,6 +18,12 @@
 
 static DEFINE_STATIC_KEY_FALSE(sugov_screen_off);
 
+static inline bool sugov_is_screen_off(void)
+{
+	return static_branch_unlikely(&sugov_screen_off) &&
+	       !guacamole_interaction_active();
+}
+
 struct sugov_tunables {
 	struct gov_attr_set	attr_set;
 	unsigned int		up_rate_limit_us;
@@ -143,7 +149,7 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 
 	delta_ns = time - sg_policy->last_freq_update_time;
 
-	if (static_branch_unlikely(&sugov_screen_off))
+	if (sugov_is_screen_off())
 		return delta_ns >= SUGOV_SCREEN_OFF_DELAY_NS;
 
 	if (guacamole_interaction_active())
@@ -157,7 +163,7 @@ static bool sugov_rate_limited(struct sugov_policy *sg_policy, u64 time, bool up
 {
 	s64 delay;
 
-	if (static_branch_unlikely(&sugov_screen_off))
+	if (sugov_is_screen_off())
 		delay = SUGOV_SCREEN_OFF_DELAY_NS;
 	else if (guacamole_interaction_active())
 		delay = up ? 0 :
@@ -284,7 +290,7 @@ static unsigned long sugov_apply_headroom(int cpu, unsigned long actual,
 	if (!oneplus_sm8150_machine())
 		return map_util_perf(actual);
 
-	if (static_branch_unlikely(&sugov_screen_off)) {
+	if (sugov_is_screen_off()) {
 		if (cpu < 4)
 			knee = (cap * 25) >> 6;
 		else if (cpu < 7)
@@ -394,7 +400,7 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 	bool set_iowait_boost = flags & SCHED_CPUFREQ_IOWAIT;
 	unsigned int max_boost;
 
-	if (static_branch_unlikely(&sugov_screen_off)) {
+	if (sugov_is_screen_off()) {
 		sg_cpu->iowait_boost = 0;
 		sg_cpu->iowait_boost_pending = false;
 		return;
@@ -448,7 +454,7 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu, u64 time,
 			       unsigned long max_cap)
 {
-	if (static_branch_unlikely(&sugov_screen_off)) {
+	if (sugov_is_screen_off()) {
 		sg_cpu->iowait_boost = 0;
 		sg_cpu->iowait_boost_pending = false;
 		return 0;
