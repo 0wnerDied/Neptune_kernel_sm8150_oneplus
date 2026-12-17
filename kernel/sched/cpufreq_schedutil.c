@@ -254,12 +254,30 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	return cpufreq_driver_resolve_freq(policy, freq);
 }
 
+static unsigned long sugov_apply_headroom(int cpu, unsigned long actual)
+{
+	unsigned long knee, boosted;
+
+	if (!oneplus_sm8150_machine())
+		return map_util_perf(actual);
+
+	if (cpu < 4)
+		knee = 267;
+	else if (cpu < 7)
+		knee = 616;
+	else
+		knee = 726;
+
+	boosted = actual + (actual >> 2);
+	return boosted > knee ? max(knee, actual + (actual >> 3)) : boosted;
+}
+
 unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
-				 unsigned long min,
-				 unsigned long max)
+				       unsigned long min,
+				       unsigned long max)
 {
 	/* Add dvfs headroom to actual utilization */
-	actual = map_util_perf(actual);
+	actual = sugov_apply_headroom(cpu, actual);
 	/* Actually we don't need to target the max performance */
 	if (actual < max)
 		max = actual;
