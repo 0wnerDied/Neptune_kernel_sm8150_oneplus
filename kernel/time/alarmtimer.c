@@ -278,6 +278,14 @@ static int alarmtimer_suspend(struct device *dev)
 	 * the alarmtimer exceeds the time that the rtc device can be programmed
 	 * for.
 	 */
+	/*
+	 * Round sub-second wakeups up to whole seconds before programming
+	 * the 1-second-resolution RTC alarm so truncation never fires early.
+	 */
+	if (ktime_to_ns(min) <= KTIME_MAX - (NSEC_PER_SEC - 1))
+		min = ktime_set(DIV_ROUND_UP_ULL(ktime_to_ns(min),
+						 NSEC_PER_SEC), 0);
+
 	min = rtc_bound_alarmtime(rtc, min);
 
 	now = ktime_add(now, min);
