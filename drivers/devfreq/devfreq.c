@@ -1588,6 +1588,19 @@ static ssize_t target_freq_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(target_freq);
 
+static bool devfreq_ignore_user_min_freq(struct devfreq *df)
+{
+	const char *gov;
+
+	guard(mutex)(&devfreq_list_lock);
+	if (!df->governor)
+		return false;
+
+	gov = df->governor->name;
+	return !strcmp(gov, "bw_hwmon") || !strcmp(gov, "mem_latency") ||
+	       !strcmp(gov, "compute");
+}
+
 static ssize_t min_freq_store(struct device *dev, struct device_attribute *attr,
 			      const char *buf, size_t count)
 {
@@ -1605,6 +1618,10 @@ static ssize_t min_freq_store(struct device *dev, struct device_attribute *attr,
 	ret = sscanf(buf, "%lu", &value);
 	if (ret != 1)
 		return -EINVAL;
+
+	if (devfreq_ignore_user_min_freq(df))
+		return count;
+
 	if (df->profile->is_bandwidth)
 		value = min(value, (unsigned long)S32_MAX);
 
