@@ -25,6 +25,7 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/vmalloc.h>
 
 #define DEFAULT_CMA_NAME "default_cma_region"
@@ -393,6 +394,17 @@ static int __init __add_cma_heap(struct cma *cma, const char *name)
 	return 0;
 }
 
+static bool __init cma_heap_skip_area(struct cma *cma, struct cma *default_cma)
+{
+	const char *name = cma_get_name(cma);
+
+	if (cma == default_cma)
+		return true;
+
+	return !strcmp(name, "secure-video-pool") ||
+	       !strcmp(name, "cdsp-hfi-pool");
+}
+
 static int __init add_cma_heaps(void)
 {
 	struct cma *default_cma = dev_get_cma_area(NULL);
@@ -407,7 +419,7 @@ static int __init add_cma_heaps(void)
 	}
 
 	for (i = 0; (cma = dma_contiguous_get_area_by_idx(i)) != NULL; i++) {
-		if (cma == default_cma)
+		if (cma_heap_skip_area(cma, default_cma))
 			continue;
 
 		ret = __add_cma_heap(cma, cma_get_name(cma));
