@@ -135,8 +135,7 @@ static void device_create_release(struct device *dev)
 	kfree(dev);
 }
 
-static struct device *wakeup_source_device_create(struct device *parent,
-						  struct wakeup_source *ws)
+static struct device *wakeup_source_device_create(struct wakeup_source *ws)
 {
 	struct device *dev = NULL;
 	int retval;
@@ -150,7 +149,8 @@ static struct device *wakeup_source_device_create(struct device *parent,
 	device_initialize(dev);
 	dev->devt = MKDEV(0, 0);
 	dev->class = wakeup_class;
-	dev->parent = parent;
+	/* Keep all wakeupN stats under /sys/devices/virtual/wakeup/. */
+	dev->parent = NULL;
 	dev->groups = wakeup_source_groups;
 	dev->release = device_create_release;
 	dev_set_drvdata(dev, ws);
@@ -180,7 +180,7 @@ int wakeup_source_sysfs_add(struct device *parent, struct wakeup_source *ws)
 {
 	struct device *dev;
 
-	dev = wakeup_source_device_create(parent, ws);
+	dev = wakeup_source_device_create(ws);
 	if (IS_ERR(dev))
 		return PTR_ERR(dev);
 	ws->dev = dev;
