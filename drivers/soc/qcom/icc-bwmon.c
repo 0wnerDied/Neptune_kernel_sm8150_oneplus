@@ -6,6 +6,7 @@
  *         previous work of Thara Gopinath and msm-4.9 downstream sources.
  */
 
+#include <drm/panel-samsung-oneplus.h>
 #include <linux/bitfield.h>
 #include <linux/devfreq-governor.h>
 #include <linux/err.h>
@@ -796,7 +797,8 @@ static int bwmon_read_peak(struct device *dev, u32 *mibps)
 static void bwmon_arm(struct device *dev, const struct qcom_bwmon_config *cfg, u32 high, u32 low)
 {
 	struct icc_bwmon *bwmon = dev_get_drvdata(dev);
-	unsigned int irq_enable;
+	u32 sample_ms, down_count, up_count, irq_enable;
+	bool low_power;
 
 	if (!bwmon->running)
 		return;
@@ -806,16 +808,42 @@ static void bwmon_arm(struct device *dev, const struct qcom_bwmon_config *cfg, u
 		return;
 	}
 
-	/* Mask Zone 1 at minimum OPP so zero-traffic windows stay quiet. */
-	irq_enable = !low ? BIT(3) : BWMON_IRQ_ENABLE_MASK;
-	bwmon->sample_ms = cfg->sample_ms;
+	low_power = !bwmon->power_gated &&
+		    samsung_oneplus_panel_get_power_state() != MSM_DPU_PANEL_ON &&
+		    !guacamole_interaction_active();
+	sample_ms = cfg->sample_ms;
+	down_count = cfg->down_count;
+	up_count = bwmon->data->zone3_thres_count;
+
+	if (!low) {
+		/* Mask Zone 1 at minimum OPP so zero-traffic windows stay quiet. */
+		irq_enable = BIT(3);
+		if (low_power) {
+			sample_ms = max(sample_ms, 8U);
+			high = max(high, 1000U);
+			up_count = max(up_count, 2U);
+		} else if (!guacamole_interaction_active()) {
+			high = max(high, 700U);
+		}
+	} else {
+		irq_enable = BWMON_IRQ_ENABLE_MASK;
+		if (low_power) {
+			sample_ms = max(sample_ms, 8U);
+			down_count = max(down_count, 6U);
+		} else if (!guacamole_interaction_active()) {
+			down_count = max(down_count, 4U);
+		}
+	}
+
+	bwmon->sample_ms = sample_ms;
 	bwmon->irq_enable = irq_enable;
-	bwmon->next_sample = jiffies + msecs_to_jiffies(cfg->sample_ms);
+	bwmon->next_sample = jiffies + msecs_to_jiffies(sample_ms);
 	bwmon->throttle = FIELD_PREP(BWMON_V4_THROTTLE_ADJ, cfg->throttle_adj);
 	bwmon_clear_counters(bwmon, false);
 	bwmon_clear_irq(bwmon);
-	regmap_field_write(bwmon->regs[F_THRESHOLD_COUNT_ZONE1], cfg->down_count);
-	regmap_field_write(bwmon->regs[F_SAMPLE_WINDOW], cfg->sample_ms * (HW_TIMER_HZ / 1000));
+	regmap_field_write(bwmon->regs[F_THRESHOLD_COUNT_ZONE1], down_count);
+	regmap_field_write(bwmon->regs[F_THRESHOLD_COUNT_ZONE3], up_count);
+	regmap_field_write(bwmon->regs[F_SAMPLE_WINDOW], sample_ms * (HW_TIMER_HZ / 1000));
 	regmap_field_write(bwmon->regs[F_THRESHOLD_HIGH], bwmon_mibps_to_count(bwmon, high));
 	regmap_field_write(bwmon->regs[F_THRESHOLD_MED], bwmon_mibps_to_count(bwmon, low));
 	bwmon_enable(bwmon, irq_enable);
