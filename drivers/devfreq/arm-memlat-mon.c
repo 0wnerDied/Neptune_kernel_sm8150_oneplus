@@ -3,9 +3,11 @@
  * Copyright (c) 2014-2019, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/bits.h>
 #include <linux/cpu.h>
 #include <linux/interconnect.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/oneplus/guacamole.h>
@@ -16,22 +18,45 @@
 
 #include "governor_memlat.h"
 
-#define L2D_REFILL	0x17
-#define L3D_REFILL	0x2a
-#define LLCC_MISSES	0x1000
+#define L2D_REFILL		0x17
+#define L3D_REFILL		0x2a
+#define LLCC_MISSES		0x1000
+
+#define MEMLAT_EV_CYCLES	BIT(0)
+#define MEMLAT_EV_INST		BIT(1)
+#define MEMLAT_EV_MISS(slot)	BIT(2 + (slot))
+#define MEMLAT_CACHE_US		4000
+
+enum memlat_miss_slot {
+	MEMLAT_SLOT_L2D,
+	MEMLAT_SLOT_L3D,
+	MEMLAT_SLOT_LLCC,
+	MEMLAT_SLOT_COUNT,
+};
+
+struct memlat_core_snap {
+	u64 cycles;
+	u64 instructions;
+	u64 misses[MEMLAT_SLOT_COUNT];
+	s64 usec;
+	u8 valid_mask;
+};
 
 struct memlat_core {
-	struct perf_event *instructions;
+	/* Serializes PMU snapshot refreshes on this CPU. */
+	struct mutex read_lock;
 	struct perf_event *cycles;
+	struct perf_event *instructions;
+	struct perf_event *misses[MEMLAT_SLOT_COUNT];
+	struct memlat_core_snap snap;
 	unsigned int users;
 	unsigned int latency_users;
+	unsigned int miss_users[MEMLAT_SLOT_COUNT];
 };
 
 struct memlat_cpu {
 	struct memlat_core *core;
-	struct perf_event *misses;
 	struct memlat_sample prev;
-	struct memlat_sample now;
 };
 
 struct arm_memlat {
@@ -44,6 +69,8 @@ struct arm_memlat {
 	u32 miss_type;
 	u32 miss_event;
 	u32 peak;
+	u8 miss_slot;
+	u8 ev_mask;
 };
 
 static DEFINE_PER_CPU(struct memlat_core, memlat_cores);
@@ -66,7 +93,9 @@ static int memlat_online(unsigned int cpu, struct hlist_node *node)
 {
 	struct arm_memlat *lat = hlist_entry(node, struct arm_memlat, node);
 	struct memlat_core *core = per_cpu_ptr(&memlat_cores, cpu);
+	struct perf_event *cycles = NULL, *instructions = NULL, *misses = NULL;
 	struct perf_event *event;
+	u8 slot = lat->miss_slot;
 	int ret;
 
 	if (!cpumask_test_cpu(cpu, &lat->mon.cpus))
@@ -76,7 +105,7 @@ static int memlat_online(unsigned int cpu, struct hlist_node *node)
 		event = memlat_counter(cpu, PERF_TYPE_RAW, ARMV8_PMUV3_PERFCTR_CPU_CYCLES);
 		if (IS_ERR(event))
 			goto fail;
-		core->cycles = event;
+		cycles = event;
 	}
 
 	if (!lat->mon.compute) {
@@ -85,26 +114,41 @@ static int memlat_online(unsigned int cpu, struct hlist_node *node)
 					       ARMV8_PMUV3_PERFCTR_INST_RETIRED);
 			if (IS_ERR(event))
 				goto put_cycles;
-			core->instructions = event;
+			instructions = event;
 		}
 
-		event = memlat_counter(cpu, lat->miss_type, lat->miss_event);
-		if (IS_ERR(event)) {
-			if (!core->latency_users)
-				perf_event_release_kernel(core->instructions);
-			goto put_cycles;
+		if (!core->miss_users[slot]) {
+			event = memlat_counter(cpu, lat->miss_type, lat->miss_event);
+			if (IS_ERR(event))
+				goto put_inst;
+			misses = event;
 		}
-		lat->cpu[cpu].misses = event;
-		core->latency_users++;
 	}
-	core->users++;
+
+	scoped_guard(mutex, &core->read_lock) {
+		if (cycles)
+			core->cycles = cycles;
+		if (!lat->mon.compute) {
+			if (instructions)
+				core->instructions = instructions;
+			if (misses)
+				core->misses[slot] = misses;
+			core->miss_users[slot]++;
+			core->latency_users++;
+		}
+		core->users++;
+		core->snap.valid_mask = 0;
+	}
 	lat->cpu[cpu].core = core;
 	lat->cpu[cpu].prev.usec = 0;
 	return 0;
 
+put_inst:
+	if (instructions)
+		perf_event_release_kernel(instructions);
 put_cycles:
-	if (!core->users)
-		perf_event_release_kernel(core->cycles);
+	if (cycles)
+		perf_event_release_kernel(cycles);
 fail:
 	ret = PTR_ERR(event);
 	/* A failed monitor may defer probe but must never block CPU bringup. */
@@ -120,59 +164,116 @@ static int memlat_offline(unsigned int cpu, struct hlist_node *node)
 	struct arm_memlat *lat = hlist_entry(node, struct arm_memlat, node);
 	struct memlat_cpu *c = &lat->cpu[cpu];
 	struct memlat_core *core = c->core;
+	struct perf_event *cycles = NULL, *instructions = NULL, *misses = NULL;
 
 	if (!core)
 		return 0;
 
-	if (c->misses) {
-		perf_event_release_kernel(c->misses);
-		c->misses = NULL;
-		if (!--core->latency_users)
-			perf_event_release_kernel(core->instructions);
+	scoped_guard(mutex, &core->read_lock) {
+		if (!lat->mon.compute) {
+			u8 slot = lat->miss_slot;
+
+			if (!--core->miss_users[slot]) {
+				misses = core->misses[slot];
+				core->misses[slot] = NULL;
+			}
+			if (!--core->latency_users) {
+				instructions = core->instructions;
+				core->instructions = NULL;
+			}
+		}
+		c->core = NULL;
+		c->prev.usec = 0;
+		if (!--core->users) {
+			cycles = core->cycles;
+			core->cycles = NULL;
+		}
+		core->snap.valid_mask = 0;
 	}
-	c->core = NULL;
-	if (!--core->users)
-		perf_event_release_kernel(core->cycles);
+
+	if (misses)
+		perf_event_release_kernel(misses);
+	if (instructions)
+		perf_event_release_kernel(instructions);
+	if (cycles)
+		perf_event_release_kernel(cycles);
 	return 0;
 }
 
-static void memlat_read(void *arg)
+static void memlat_read_core(void *arg)
 {
-	struct memlat_cpu *c = arg;
-	struct memlat_core *core = c->core;
+	struct memlat_core *core = arg;
+	struct memlat_core_snap snap = {};
+	unsigned int i;
 
-	c->now.usec = 0;
-	if (perf_event_read_local(core->cycles, &c->now.cycles, NULL, NULL))
-		return;
-	if (c->misses) {
-		if (perf_event_read_local(core->instructions, &c->now.instructions, NULL, NULL) ||
-		    perf_event_read_local(c->misses, &c->now.misses, NULL, NULL))
-			return;
+	if (core->cycles &&
+	    !perf_event_read_local(core->cycles, &snap.cycles, NULL, NULL))
+		snap.valid_mask |= MEMLAT_EV_CYCLES;
+	if (core->instructions &&
+	    !perf_event_read_local(core->instructions, &snap.instructions, NULL, NULL))
+		snap.valid_mask |= MEMLAT_EV_INST;
+	for (i = 0; i < MEMLAT_SLOT_COUNT; i++) {
+		if (core->misses[i] &&
+		    !perf_event_read_local(core->misses[i], &snap.misses[i], NULL, NULL))
+			snap.valid_mask |= MEMLAT_EV_MISS(i);
 	}
-	c->now.usec = ktime_to_us(ktime_get());
+	snap.usec = ktime_to_us(ktime_get());
+	core->snap = snap;
+}
+
+static bool memlat_get_snap(struct memlat_core *core, int cpu, u8 req_mask,
+			    struct memlat_core_snap *out)
+{
+	s64 now_us = ktime_to_us(ktime_get());
+
+	guard(mutex)(&core->read_lock);
+	if ((core->snap.valid_mask & req_mask) != req_mask ||
+	    now_us - core->snap.usec >= MEMLAT_CACHE_US) {
+		core->snap.valid_mask = 0;
+		if (smp_call_function_single(cpu, memlat_read_core, core, true))
+			return false;
+	}
+	if ((core->snap.valid_mask & req_mask) != req_mask)
+		return false;
+
+	*out = core->snap;
+	return true;
 }
 
 static void memlat_sample_cpu(struct memlat_monitor *mon, int cpu, struct memlat_sample *s)
 {
 	struct arm_memlat *lat = container_of(mon, struct arm_memlat, mon);
 	struct memlat_cpu *c = &lat->cpu[cpu];
+	struct memlat_core_snap snap;
+	struct memlat_sample now = {};
 
 	if (mon->reset)
 		c->prev.usec = 0;
 	if (!c->core || idle_cpu(cpu))
 		return;
-	if (smp_call_function_single(cpu, memlat_read, c, true)) {
+	if (!memlat_get_snap(c->core, cpu, lat->ev_mask, &snap)) {
 		c->prev.usec = 0;
 		return;
 	}
 
-	if (c->prev.usec && c->now.usec) {
-		s->usec = c->now.usec - c->prev.usec;
-		s->cycles = c->now.cycles - c->prev.cycles;
-		s->instructions = c->now.instructions - c->prev.instructions;
-		s->misses = c->now.misses - c->prev.misses;
+	now.usec = snap.usec;
+	now.cycles = snap.cycles;
+	if (!lat->mon.compute) {
+		now.instructions = snap.instructions;
+		now.misses = snap.misses[lat->miss_slot];
 	}
-	c->prev = c->now;
+
+	if (c->prev.usec && now.usec > c->prev.usec &&
+	    now.cycles >= c->prev.cycles &&
+	    (lat->mon.compute ||
+	     (now.instructions >= c->prev.instructions &&
+	      now.misses >= c->prev.misses))) {
+		s->usec = now.usec - c->prev.usec;
+		s->cycles = now.cycles - c->prev.cycles;
+		s->instructions = now.instructions - c->prev.instructions;
+		s->misses = now.misses - c->prev.misses;
+	}
+	c->prev = now;
 }
 
 static int memlat_set_freq(struct device *dev, unsigned long *freq, u32 flags)
@@ -336,14 +437,29 @@ static int memlat_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	lat->mon.compute = of_device_is_compatible(dev->of_node, "qcom,sm8150-cpu-mon");
+	lat->ev_mask = MEMLAT_EV_CYCLES;
 	if (!lat->mon.compute) {
 		ret = of_property_read_u32(dev->of_node, "qcom,cachemiss-ev", &lat->miss_event);
 		if (ret)
 			return ret;
+		switch (lat->miss_event) {
+		case L2D_REFILL:
+			lat->miss_slot = MEMLAT_SLOT_L2D;
+			break;
+		case L3D_REFILL:
+			lat->miss_slot = MEMLAT_SLOT_L3D;
+			break;
+		case LLCC_MISSES:
+			lat->miss_slot = MEMLAT_SLOT_LLCC;
+			break;
+		default:
+			return -EINVAL;
+		}
 		ret = memlat_miss_type(dev, lat->miss_event);
 		if (ret < 0)
 			return dev_err_probe(dev, ret, "cannot find miss counter\n");
 		lat->miss_type = ret;
+		lat->ev_mask |= MEMLAT_EV_INST | MEMLAT_EV_MISS(lat->miss_slot);
 	}
 
 	lat->path = devm_of_icc_get(dev, NULL);
@@ -391,7 +507,10 @@ static struct platform_driver memlat_driver = {
 
 static int __init arm_memlat_init(void)
 {
-	int ret;
+	int cpu, ret;
+
+	for_each_possible_cpu(cpu)
+		mutex_init(&per_cpu(memlat_cores, cpu).read_lock);
 
 	ret = cpuhp_setup_state_multi(CPUHP_AP_ONLINE_DYN, "devfreq/memlat:online",
 				      memlat_online, memlat_offline);
