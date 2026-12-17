@@ -2,6 +2,7 @@
 
 #include <linux/cgroup.h>
 #include <linux/mutex.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/slab.h>
 
 #include "sched.h"
@@ -18,10 +19,13 @@ struct schedtune_compat {
 	struct mutex boost_lock;
 	struct uclamp_se uc_min;
 	unsigned int boost;
+	bool is_top_app;
 	bool flags[SCHEDTUNE_NUM_FLAGS];
 };
 
 static DEFINE_STATIC_KEY_FALSE(schedtune_compat_used);
+static struct uclamp_se touch_top_app_uc_min __read_mostly;
+static struct uclamp_se touch_rt_uc_min __read_mostly;
 
 static struct schedtune_compat *css_schedtune(struct cgroup_subsys_state *css)
 {
@@ -40,13 +44,27 @@ static struct uclamp_se schedtune_boost_to_uclamp(unsigned int boost)
 struct uclamp_se schedtune_compat_min(struct task_struct *p)
 {
 	struct cgroup_subsys_state *css;
+	struct schedtune_compat *st;
+	struct uclamp_se uc_min;
 
 	if (!static_branch_unlikely(&schedtune_compat_used))
 		return (struct uclamp_se){};
 
 	guard(rcu)();
 	css = task_css(p, schedtune_cgrp_id);
-	return READ_ONCE(css_schedtune(css)->uc_min);
+	st = css_schedtune(css);
+	uc_min = READ_ONCE(st->uc_min);
+	if (guacamole_interaction_active()) {
+		if (rt_task(p) && !(p->flags & PF_KTHREAD)) {
+			if (touch_rt_uc_min.value > uc_min.value)
+				return touch_rt_uc_min;
+		} else if (st->is_top_app) {
+			if (touch_top_app_uc_min.value > uc_min.value)
+				return touch_top_app_uc_min;
+		}
+	}
+
+	return uc_min;
 }
 
 bool schedtune_compat_prefer_idle(struct task_struct *p)
@@ -98,8 +116,11 @@ static int schedtune_css_online(struct cgroup_subsys_state *css)
 		return 0;
 
 	if (!strcmp(name, "top-app")) {
+		st->is_top_app = true;
 		st->flags[SCHEDTUNE_PREFER_IDLE] = true;
-		schedtune_enable_used();
+		touch_top_app_uc_min = schedtune_boost_to_uclamp(35);
+		touch_rt_uc_min = schedtune_boost_to_uclamp(38);
+		schedtune_enable_boost();
 		if (CONFIG_SCHEDTUNE_COMPAT_TOP_APP_BOOST) {
 			st->boost = CONFIG_SCHEDTUNE_COMPAT_TOP_APP_BOOST;
 			st->uc_min = schedtune_boost_to_uclamp(st->boost);
