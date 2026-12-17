@@ -2350,8 +2350,8 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 	struct q6afe_calibration_topology *entry;
 	struct q6afe_calibration_packet packet = {};
 	struct q6afe_calibration_slot *cal;
+	bool receiver, ultrasound_tx, nxp_feedback, empty_cal_ok;
 	u32 topology = 0;
-	bool receiver, ultrasound_tx;
 	size_t length;
 	int ret;
 
@@ -2372,15 +2372,18 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 		return -ENODATA;
 	if (expected_topology && topology != expected_topology)
 		return -EINVAL;
-	/* Both Umaru routes can have a topology with no parameter payload. */
+	/* Receiver, ultrasound, and NXP feedback routes may omit parameter payloads. */
 	receiver = port->id == AFE_PORT_ID_QUATERNARY_MI2S_RX &&
 		   acdb_id == Q6AFE_GUACAMOLE_RECEIVER_ACDB_ID && topology == AFE_TOPOLOGY_DEFAULT_RX;
 	ultrasound_tx = port->id == AFE_PORT_ID_SLIMBUS_MULTI_CHAN_2_TX &&
 			acdb_id == Q6AFE_GUACAMOLE_ULTRASOUND_TX_ACDB_ID &&
 			topology == AFE_TOPOLOGY_DEFAULT_TX;
+	nxp_feedback = port->id == AFE_PORT_ID_QUATERNARY_MI2S_TX &&
+		       topology == Q6AFE_TOPOLOGY_NXP_FEEDBACK;
+	empty_cal_ok = receiver || ultrasound_tx || nxp_feedback;
 	list_for_each_entry(cal, &afe->cal_slots, node) {
 		if (cal->type != type || cal->acdb_id != acdb_id || cal->rate != rate ||
-		    (!cal->size && !receiver && !ultrasound_tx))
+		    (!cal->size && !empty_cal_ok))
 			continue;
 		ret = q6afe_program_topology(port, cal, topology);
 		if (ret)
