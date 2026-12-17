@@ -507,8 +507,8 @@ static irqreturn_t pm8xxx_alarm_trigger(int irq, void *dev_id)
 		return IRQ_NONE;
 
 	/* Clear alarm status */
-	rc = regmap_update_bits(rtc_dd->regmap, regs->alarm_ctrl2,
-				PM8xxx_RTC_ALARM_CLEAR, 0);
+	rc = regmap_write_bits(rtc_dd->regmap, regs->alarm_ctrl2,
+			       PM8xxx_RTC_ALARM_CLEAR, PM8xxx_RTC_ALARM_CLEAR);
 	if (rc)
 		return IRQ_NONE;
 
