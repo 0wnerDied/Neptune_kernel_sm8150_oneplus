@@ -550,8 +550,8 @@ static void sugov_update_single_freq(struct update_util_data *hook, u64 time,
 
 	next_f = get_next_freq(sg_policy, sg_cpu->util, max_cap);
 
-	if (sugov_hold_freq(sg_cpu) && next_f < sg_policy->next_freq &&
-	    !sg_policy->need_freq_update) {
+	if (next_f < sg_policy->next_freq && !sg_policy->need_freq_update &&
+	    sugov_hold_freq(sg_cpu)) {
 		next_f = sg_policy->next_freq;
 
 		/* Restore cached freq as next_freq has changed */
@@ -593,7 +593,7 @@ static void sugov_update_single_perf(struct update_util_data *hook, u64 time,
 	if (!sugov_update_single_common(sg_cpu, time, max_cap, flags))
 		return;
 
-	if (sugov_hold_freq(sg_cpu) && sg_cpu->util < prev_util)
+	if (sg_cpu->util < prev_util && sugov_hold_freq(sg_cpu))
 		sg_cpu->util = prev_util;
 
 	if (!sg_policy->need_freq_update && sg_cpu->util != prev_util &&
