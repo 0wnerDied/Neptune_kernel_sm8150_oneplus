@@ -2929,6 +2929,20 @@ static int s6sy761_suspend(struct device *dev)
 			if (!ret)
 				ret = s6sy761_write_cmd(sdata, S6SY761_SENSE_ON);
 		}
+		if (!ret) {
+			int clear_ret = s6sy761_write_cmd(sdata,
+							  S6SY761_CLEAR_EVENT_STACK);
+
+			if (clear_ret == -ENXIO) {
+				fsleep(5000);
+				clear_ret = s6sy761_write_cmd(sdata,
+							      S6SY761_CLEAR_EVENT_STACK);
+			}
+			if (clear_ret)
+				dev_warn_ratelimited(dev,
+						     "failed to clear event stack: %d\n",
+						     clear_ret);
+		}
 		if (!ret && !sdata->irq_wake_enabled) {
 			ret = enable_irq_wake(client->irq);
 			if (!ret)
