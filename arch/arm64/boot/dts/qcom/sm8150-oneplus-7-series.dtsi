@@ -2538,6 +2538,7 @@
 	qcom,bus-table-ddr-v1 = <0 400000 600000 800000 1200000 1648000 2188000
 				 2724000 3072000 4068000 5184000 6220000 7216000>;
 	qcom,gpu-quirk-secvid-set-once;
+	qcom,throttle-pwrlevel = <0>;
 	qcom,tzone-names = "gpuss-0-usr", "gpuss-1-usr";
 
 	status = "okay";
