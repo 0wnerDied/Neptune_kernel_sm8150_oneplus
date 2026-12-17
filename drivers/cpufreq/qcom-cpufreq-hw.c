@@ -14,6 +14,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/slab.h>
@@ -62,6 +63,7 @@ struct qcom_cpufreq_data {
 
 	bool per_core_dcvs;
 	unsigned int pending_bw_freq;
+	unsigned int max_index;
 };
 
 static struct {
@@ -121,9 +123,13 @@ static void qcom_cpufreq_write_index(struct cpufreq_policy *policy,
 
 	writel_relaxed(index, reg);
 
-	if (data->per_core_dcvs)
-		for (i = 1; i < cpumask_weight(policy->related_cpus); i++)
+	if (data->per_core_dcvs) {
+		unsigned int nr = cpumask_weight(policy->related_cpus) ?:
+				  cpumask_weight(policy->cpus);
+
+		for (i = 1; i < nr; i++)
 			writel_relaxed(index, reg + i * 4);
+	}
 }
 
 static int qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
@@ -191,7 +197,7 @@ static unsigned int qcom_cpufreq_get_freq(struct cpufreq_policy *policy)
 	soc_data = qcom_cpufreq.soc_data;
 
 	index = readl_relaxed(data->base + soc_data->reg_perf_state);
-	index = min(index, soc_data->lut_max_entries - 1);
+	index = min(index, data->max_index);
 
 	return policy->freq_table[index].frequency;
 }
@@ -226,10 +232,24 @@ static unsigned int qcom_cpufreq_hw_fast_switch(struct cpufreq_policy *policy,
 	return policy->freq_table[index].frequency;
 }
 
+static unsigned int qcom_cpufreq_sm8150_max_freq(unsigned int cpu)
+{
+	if (!oneplus_sm8150_machine())
+		return UINT_MAX;
+
+	if (cpu < 4)
+		return 1708800;
+	if (cpu < 7)
+		return 2227200;
+	return 2419200;
+}
+
 static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 				    struct cpufreq_policy *policy)
 {
 	u32 data, src, lval, i, core_count, prev_freq = 0, freq;
+	unsigned int max_freq = qcom_cpufreq_sm8150_max_freq(policy->cpu);
+	unsigned int last_valid = 0;
 	u32 volt;
 	struct cpufreq_frequency_table	*table;
 	struct dev_pm_opp *opp;
@@ -278,10 +298,14 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 		else
 			freq = cpu_hw_rate / 1000;
 
+		if (i > 0 && freq > max_freq)
+			break;
+
 		if (freq != prev_freq && core_count != LUT_TURBO_IND) {
 			if (!qcom_cpufreq_update_opp(cpu_dev, freq, volt,
 						     policy->fast_switch_possible)) {
 				table[i].frequency = freq;
+				last_valid = i;
 				dev_dbg(cpu_dev, "index=%d freq=%d, core_count %d\n", i,
 				freq, core_count);
 			} else {
@@ -309,6 +333,7 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 							policy->fast_switch_possible)) {
 					prev->frequency = prev_freq;
 					prev->flags = CPUFREQ_BOOST_FREQ;
+					last_valid = i - 1;
 				} else {
 					dev_warn(cpu_dev, "failed to update OPP for freq=%d\n",
 						 freq);
@@ -323,6 +348,9 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 
 	table[i].frequency = CPUFREQ_TABLE_END;
 	policy->freq_table = table;
+	drv_data->max_index = last_valid;
+	if (readl_relaxed(drv_data->base + soc_data->reg_perf_state) > last_valid)
+		qcom_cpufreq_write_index(policy, last_valid);
 	dev_pm_opp_set_sharing_cpus(cpu_dev, policy->cpus);
 
 	return 0;
