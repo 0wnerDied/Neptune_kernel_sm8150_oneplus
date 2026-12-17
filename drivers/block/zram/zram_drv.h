@@ -51,6 +51,9 @@ enum zram_pageflags {
 
 	ZRAM_COMP_PRIORITY_BIT1, /* First bit of comp priority index */
 	ZRAM_COMP_PRIORITY_BIT2, /* Second bit of comp priority index */
+#ifdef CONFIG_ZRAM_DEDUP
+	ZRAM_DEDUP,	/* handle points to struct zram_dedup_entry */
+#endif
 
 	__NR_ZRAM_PAGEFLAGS,
 };
@@ -123,6 +126,10 @@ struct zram {
 	struct lockdep_map table_lock_map;
 	struct lock_class_key table_lock_key;
 	struct zs_pool *mem_pool;
+#ifdef CONFIG_ZRAM_DEDUP
+	struct zram_dedup *dedup;
+	bool dedup_enabled;
+#endif
 	struct zcomp *comps[ZRAM_MAX_COMPS];
 	struct zcomp_params params[ZRAM_MAX_COMPS];
 	struct gendisk *disk;
