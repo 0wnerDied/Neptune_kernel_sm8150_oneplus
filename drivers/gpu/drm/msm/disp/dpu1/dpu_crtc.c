@@ -1792,6 +1792,13 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 			}
 		}
 
+		if (!cstate->dc_internal_commit) {
+			u64 now_ns = ktime_get_mono_fast_ns();
+
+			atomic64_set(&dpu_crtc->last_sf_commit_ns, now_ns);
+			atomic64_set(&dpu_kms->last_sf_commit_ns, now_ns);
+		}
+
 		if (dpu_kms->plane_cust)
 			dc_transition = dpu_crtc_prepare_dc_dimming(crtc);
 
@@ -1865,6 +1872,7 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 		if (cstate->legacy_color[i])
 			drm_property_blob_get(cstate->legacy_color[i]);
 	cstate->seamless_mode_switch = false;
+	cstate->dc_internal_commit = false;
 
 	return &cstate->base;
 }
@@ -2561,6 +2569,12 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	rc = dpu_crtc_check_fingerprint_dim(cstate);
 	if (rc)
 		return rc;
+	if (!cstate->dc_internal_commit) {
+		u64 now_ns = ktime_get_mono_fast_ns();
+
+		atomic64_set(&dpu_crtc->last_sf_commit_ns, now_ns);
+		atomic64_set(&dpu_kms->last_sf_commit_ns, now_ns);
+	}
 	dpu_crtc_check_dc_dimming(cstate);
 
 	/* FIXME: move this to dpu_plane_atomic_check? */
@@ -3227,6 +3241,7 @@ int msm_dpu_update_dc_dimming(struct drm_connector *connector)
 		ret = PTR_ERR(crtc_state);
 		goto put;
 	}
+	to_dpu_crtc_state(crtc_state)->dc_internal_commit = true;
 	ret = drm_atomic_add_affected_planes(state, crtc);
 	if (!ret)
 		ret = drm_atomic_commit(state);
@@ -3239,6 +3254,23 @@ unlock:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(msm_dpu_update_dc_dimming);
+
+bool msm_dpu_dc_dimming_commit_active(struct drm_connector *connector)
+{
+	struct dpu_kms *kms = dpu_kms_guacamole_connector(connector);
+	u64 last_ns, now_ns;
+
+	if (!kms)
+		return false;
+
+	last_ns = atomic64_read(&kms->last_sf_commit_ns);
+	if (!last_ns)
+		return false;
+
+	now_ns = ktime_get_mono_fast_ns();
+	return now_ns >= last_ns && (now_ns - last_ns) < 35 * NSEC_PER_MSEC;
+}
+EXPORT_SYMBOL_GPL(msm_dpu_dc_dimming_commit_active);
 
 int msm_dpu_set_dither(struct drm_connector *connector, bool enable)
 {

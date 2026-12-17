@@ -159,6 +159,7 @@ struct dpu_crtc_frame_event {
  * @cur_perf      : current clock request and upper bound of applied bandwidth votes
  * @bus_vote_failed: retry all paths after a partial bandwidth update
  * @handoff_ready: scanout has acquired its clock and bandwidth votes
+ * @last_sf_commit_ns: monotonic timestamp of last non-DC atomic commit
  * @crc_source    : CRC source
  */
 struct dpu_crtc {
@@ -199,6 +200,7 @@ struct dpu_crtc {
 	bool handoff_ready;
 
 	struct dpu_crtc_smmu_state_data smmu_state;
+	atomic64_t last_sf_commit_ns;
 	struct msm_dpu_dc_dimming applied_dc_pcc;
 	struct msm_dpu_dc_dimming applied_dc_gc;
 	struct dpu_hw_gc_lut gc_lut;
@@ -265,6 +267,7 @@ struct dpu_crtc_state {
 	enum dpu_stage fingerprint_dim_stage;
 	struct msm_dpu_dc_dimming dc_dimming;
 	int dc_result;
+	bool dc_internal_commit;
 	bool seamless_mode_switch;
 	bool legacy_split_bw;
 };

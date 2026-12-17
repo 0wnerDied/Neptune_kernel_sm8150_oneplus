@@ -96,6 +96,7 @@ int msm_dpu_register_dc_dimming_panel(struct drm_connector *connector,
 				      void *data);
 void msm_dpu_unregister_dc_dimming_panel(struct drm_connector *connector);
 int msm_dpu_update_dc_dimming(struct drm_connector *connector);
+bool msm_dpu_dc_dimming_commit_active(struct drm_connector *connector);
 int msm_dpu_register_panel_ops(struct drm_connector *connector,
 			       const struct msm_dpu_panel_ops *ops,
 			       void *data);
@@ -135,6 +136,12 @@ msm_dpu_unregister_dc_dimming_panel(struct drm_connector *connector) {}
 static inline int msm_dpu_update_dc_dimming(struct drm_connector *connector)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline bool
+msm_dpu_dc_dimming_commit_active(struct drm_connector *connector)
+{
+	return false;
 }
 
 static inline int

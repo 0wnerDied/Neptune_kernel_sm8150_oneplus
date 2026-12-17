@@ -101,6 +101,7 @@ struct dpu_kms {
 	struct drm_connector *dc_connector;
 	const struct msm_dpu_dc_dimming_ops *dc_ops;
 	void *dc_data;
+	atomic64_t last_sf_commit_ns;
 
 	struct drm_connector *panel_connector;
 	const struct msm_dpu_panel_ops *panel_ops;
