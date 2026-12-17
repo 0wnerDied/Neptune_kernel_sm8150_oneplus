@@ -407,11 +407,13 @@ static bool put_wifi_wmm_ac_stat(wmi_wmm_ac_stats *stats,
 /**
  * put_wifi_interface_info() - put wifi interface info
  * @stats: Pointer to stats context
+ * @ts_duty_cycle: Time slice duty cycle percentage
  * @vendor_event: Pointer to vendor event
  *
  * Return: bool
  */
 static bool put_wifi_interface_info(struct wifi_interface_info *stats,
+				    u8 ts_duty_cycle,
 				    struct sk_buff *vendor_event)
 {
 	if (nla_put_u32(vendor_event,
@@ -445,6 +447,13 @@ static bool put_wifi_interface_info(struct wifi_interface_info *stats,
 		return false;
 	}
 
+	if (nla_put_u8(vendor_event,
+		       QCA_WLAN_VENDOR_ATTR_LL_STATS_IFACE_INFO_TS_DUTY_CYCLE,
+		       ts_duty_cycle)) {
+		hdd_err("QCA_WLAN_VENDOR_ATTR put fail");
+		return false;
+	}
+
 	return true;
 }
 
@@ -464,11 +473,16 @@ static bool put_wifi_iface_stats(struct wifi_interface_stats *if_stat,
 	struct nlattr *wmm_stats;
 	u64 average_tsf_offset;
 	wmi_iface_link_stats *link_stats = &if_stat->link_stats;
+	u8 ts_duty_cycle;
 
-	if (!put_wifi_interface_info(&if_stat->info, vendor_event)) {
+	ts_duty_cycle = (link_stats->time_slice_duty_cycle > 0 &&
+			 link_stats->time_slice_duty_cycle <= 100) ?
+			(u8)link_stats->time_slice_duty_cycle : 100;
+
+	if (!put_wifi_interface_info(&if_stat->info, ts_duty_cycle,
+				     vendor_event)) {
 		hdd_err("QCA_WLAN_VENDOR_ATTR put fail");
 		return false;
-
 	}
 
 	average_tsf_offset =  link_stats->avg_bcn_spread_offset_high;
