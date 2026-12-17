@@ -20,6 +20,7 @@ struct schedtune_compat {
 	struct uclamp_se uc_min;
 	unsigned int boost;
 	bool is_top_app;
+	bool is_foreground;
 	bool flags[SCHEDTUNE_NUM_FLAGS];
 };
 
@@ -70,13 +71,18 @@ struct uclamp_se schedtune_compat_min(struct task_struct *p)
 bool schedtune_compat_prefer_idle(struct task_struct *p)
 {
 	struct cgroup_subsys_state *css;
+	struct schedtune_compat *st;
 
 	if (!static_branch_unlikely(&schedtune_compat_used))
 		return false;
 
 	guard(rcu)();
 	css = task_css(p, schedtune_cgrp_id);
-	return READ_ONCE(css_schedtune(css)->flags[SCHEDTUNE_PREFER_IDLE]);
+	st = css_schedtune(css);
+	if (READ_ONCE(st->flags[SCHEDTUNE_PREFER_IDLE]))
+		return true;
+
+	return st->is_foreground && guacamole_interaction_active();
 }
 
 static void schedtune_enable_used(void)
@@ -110,7 +116,7 @@ static struct cgroup_subsys_state *schedtune_css_alloc(struct cgroup_subsys_stat
 static int schedtune_css_online(struct cgroup_subsys_state *css)
 {
 	struct schedtune_compat *st = css_schedtune(css);
-	char name[sizeof("top-app")];
+	char name[sizeof("foreground")];
 
 	if (!css->parent || cgroup_name(css->cgroup, name, sizeof(name)) >= sizeof(name))
 		return 0;
@@ -126,6 +132,9 @@ static int schedtune_css_online(struct cgroup_subsys_state *css)
 			st->uc_min = schedtune_boost_to_uclamp(st->boost);
 			schedtune_enable_boost();
 		}
+	} else if (!strcmp(name, "foreground")) {
+		st->is_foreground = true;
+		schedtune_enable_used();
 	}
 
 	return 0;
