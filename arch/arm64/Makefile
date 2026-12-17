@@ -43,6 +43,10 @@ CC_FLAGS_NO_FPU	:= -mgeneral-regs-only
 KBUILD_CFLAGS	+= $(CC_FLAGS_NO_FPU) \
 		   $(compat_vdso) $(cc_has_k_constraint)
 KBUILD_CFLAGS	+= $(call cc-disable-warning, psabi)
+ifeq ($(CONFIG_ONEPLUS_BOOT_MODE),y)
+KBUILD_CFLAGS	+= $(call cc-option,-march=armv8.2-a+crypto+fp16+rcpc+dotprod)
+KBUILD_CFLAGS	+= $(call cc-option,-mtune=cortex-a76)
+endif
 KBUILD_AFLAGS	+= $(compat_vdso)
 
 # Enable all code shared to s390
