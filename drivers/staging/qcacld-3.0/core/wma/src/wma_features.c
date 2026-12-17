@@ -2455,9 +2455,8 @@ static int wma_wake_event_packet(
 	case WOW_REASON_RA_MATCH:
 	case WOW_REASON_RECV_MAGIC_PATTERN:
 	case WOW_REASON_PACKET_FILTER_MATCH:
-		WMA_LOGD("Wake event packet:");
-		qdf_trace_hex_dump(QDF_MODULE_ID_WMA, QDF_TRACE_LEVEL_DEBUG,
-				   packet, packet_len);
+		print_hex_dump_debug("wma wow pkt: ", DUMP_PREFIX_OFFSET,
+				     16, 1, packet, packet_len, false);
 
 		wma_wow_parse_data_pkt(wma, wake_info->vdev_id,
 				       packet, packet_len);
@@ -2471,8 +2470,8 @@ static int wma_wake_event_packet(
 		 */
 		wma_debug("PAGE_FAULT occurs during suspend: packet_len %u",
 			  packet_len);
-		qdf_trace_hex_dump(QDF_MODULE_ID_WMA, QDF_TRACE_LEVEL_DEBUG,
-				   packet, packet_len);
+		print_hex_dump_debug("wma wow pf: ", DUMP_PREFIX_OFFSET,
+				     16, 1, packet, packet_len, false);
 		break;
 
 	default:
@@ -2553,9 +2552,8 @@ static int wma_wake_event_piggybacked(
 		}
 		pb_event_buf = event_param->wow_packet_buffer + 4;
 
-		WMA_LOGD("piggybacked event buffer:");
-		qdf_trace_hex_dump(QDF_MODULE_ID_WMA, QDF_TRACE_LEVEL_DEBUG,
-				   pb_event_buf, pb_event_len);
+		print_hex_dump_debug("wma wow pb: ", DUMP_PREFIX_OFFSET,
+				     16, 1, pb_event_buf, pb_event_len, false);
 
 		tag = WMITLV_GET_TLVTAG(WMITLV_GET_HDR(pb_event_buf));
 		event_id = wow_get_wmi_eventid(wake_reason, tag);
