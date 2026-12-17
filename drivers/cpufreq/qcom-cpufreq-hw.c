@@ -205,6 +205,7 @@ static unsigned int qcom_cpufreq_get_freq(struct cpufreq_policy *policy)
 static unsigned int __qcom_cpufreq_hw_get(struct cpufreq_policy *policy)
 {
 	struct qcom_cpufreq_data *data;
+	unsigned int req_freq;
 
 	if (!policy)
 		return 0;
@@ -214,7 +215,15 @@ static unsigned int __qcom_cpufreq_hw_get(struct cpufreq_policy *policy)
 	if (data->throttle_irq >= 0)
 		return qcom_lmh_get_throttle_freq(data) / HZ_PER_KHZ;
 
-	return qcom_cpufreq_get_freq(policy);
+	req_freq = qcom_cpufreq_get_freq(policy);
+	if (qcom_cpufreq.soc_data->reg_current_vote) {
+		unsigned int limit = qcom_lmh_get_throttle_freq(data) / HZ_PER_KHZ;
+
+		if (limit && limit < req_freq)
+			return limit;
+	}
+
+	return req_freq;
 }
 
 static unsigned int qcom_cpufreq_hw_get(unsigned int cpu)
