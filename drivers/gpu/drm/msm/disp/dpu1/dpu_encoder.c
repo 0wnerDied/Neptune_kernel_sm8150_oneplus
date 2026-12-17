@@ -59,6 +59,7 @@
 #define MAX_CWB_PER_ENC 2
 
 #define IDLE_SHORT_TIMEOUT	1
+#define IDLE_DOZE_TIMEOUT	16
 
 /* timeout in frames waiting for frame done */
 #define DPU_ENCODER_FRAME_DONE_TIMEOUT_FRAMES 5
@@ -2314,7 +2315,9 @@ static int dpu_encoder_kickoff_frame(struct drm_encoder *drm_enc,
 
 		WRITE_ONCE(dpu_enc->idle_timeout,
 			   mode == DRM_CONNECTOR_LEGACY_LP_DOZE_SUSPEND ?
-			   IDLE_SHORT_TIMEOUT : IDLE_TIMEOUT);
+			   IDLE_SHORT_TIMEOUT :
+			   mode == DRM_CONNECTOR_LEGACY_LP_DOZE ?
+			   IDLE_DOZE_TIMEOUT : IDLE_TIMEOUT);
 	}
 
 	/* A command transfer owns the same link as a command-mode frame. */
