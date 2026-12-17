@@ -277,6 +277,15 @@ void msm_drm_kms_uninit(struct device *dev)
 
 	BUG_ON(!kms);
 
+	/* Drain nonblocking atomic commits before tearing down timers and IRQs. */
+	for (i = 0; i < MAX_CRTCS; i++) {
+		if (!kms->commit_thread[i].worker)
+			continue;
+
+		kthread_destroy_worker(kms->commit_thread[i].worker);
+		kms->commit_thread[i].worker = NULL;
+	}
+
 	for (i = 0; i < ARRAY_SIZE(kms->pending_timers); i++)
 		msm_atomic_destroy_pending_timer(&kms->pending_timers[i]);
 
@@ -348,10 +357,25 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 	drm_helper_move_panel_connectors_to_head(ddev);
 
 	drm_for_each_crtc(crtc, ddev) {
+		struct msm_drm_thread *commit_thread;
 		struct msm_drm_thread *ev_thread;
+		unsigned int crtc_idx = drm_crtc_index(crtc);
+
+		/* initialize commit thread */
+		commit_thread = &kms->commit_thread[crtc_idx];
+		commit_thread->dev = ddev;
+		commit_thread->worker = kthread_run_worker(0, "crtc_commit:%d",
+							   crtc->base.id);
+		if (IS_ERR(commit_thread->worker)) {
+			ret = PTR_ERR(commit_thread->worker);
+			DRM_DEV_ERROR(dev, "failed to create crtc_commit kthread\n");
+			commit_thread->worker = NULL;
+			goto err_msm_uninit;
+		}
+		sched_set_fifo(commit_thread->worker->task);
 
 		/* initialize event thread */
-		ev_thread = &kms->event_thread[drm_crtc_index(crtc)];
+		ev_thread = &kms->event_thread[crtc_idx];
 		ev_thread->dev = ddev;
 		ev_thread->worker = kthread_run_worker(0, "crtc_event:%d", crtc->base.id);
 		if (IS_ERR(ev_thread->worker)) {

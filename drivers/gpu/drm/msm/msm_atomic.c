@@ -4,10 +4,13 @@
  * Author: Rob Clark <robdclark@gmail.com>
  */
 
+#include <linux/kthread.h>
 #include <linux/of.h>
 #include <linux/oneplus/guacamole.h>
+#include <linux/slab.h>
 
 #include <drm/drm_atomic_uapi.h>
+#include <drm/drm_self_refresh_helper.h>
 #include <drm/drm_vblank.h>
 
 #include "msm_atomic_trace.h"
@@ -246,11 +249,104 @@ static int msm_wait_for_flip(struct drm_crtc_commit *commit, unsigned long deadl
 	return ret < 0 ? ret : 0;
 }
 
+struct msm_commit_work {
+	struct kthread_work work;
+	struct drm_atomic_commit *state;
+};
+
+static void msm_atomic_commit_kwork(struct kthread_work *work)
+{
+	struct msm_commit_work *cwork =
+		container_of(work, struct msm_commit_work, work);
+	struct drm_atomic_commit *state = cwork->state;
+	struct drm_device *dev = state->dev;
+	struct drm_crtc_state *new_crtc_state;
+	struct drm_crtc *crtc;
+	ktime_t start;
+	s64 commit_time_ms;
+	unsigned int i, new_self_refresh_mask = 0;
+
+	kfree(cwork);
+
+	start = ktime_get();
+
+	drm_atomic_helper_wait_for_fences(dev, state, false);
+	drm_atomic_helper_wait_for_dependencies(state);
+
+	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i)
+		if (new_crtc_state->self_refresh_active)
+			new_self_refresh_mask |= BIT(i);
+
+	msm_atomic_commit_tail(state);
+
+	commit_time_ms = ktime_ms_delta(ktime_get(), start);
+	if (commit_time_ms > 0)
+		drm_self_refresh_helper_update_avg_times(state,
+							 (unsigned long)commit_time_ms,
+							 new_self_refresh_mask);
+
+	drm_atomic_helper_commit_cleanup_done(state);
+	drm_atomic_commit_put(state);
+}
+
+static int msm_atomic_commit_nonblock(struct drm_device *dev,
+				      struct drm_atomic_commit *state,
+				      struct kthread_worker *worker)
+{
+	struct msm_commit_work *cwork;
+	int ret;
+
+	cwork = kmalloc_obj(*cwork, GFP_KERNEL);
+	if (!cwork)
+		return -ENOMEM;
+
+	ret = drm_atomic_helper_setup_commit(state, true);
+	if (ret)
+		goto err_free;
+
+	ret = drm_atomic_helper_prepare_planes(dev, state);
+	if (ret)
+		goto err_free;
+
+	ret = drm_atomic_helper_swap_state(state, true);
+	if (ret)
+		goto err_unprepare;
+
+	drm_atomic_commit_get(state);
+	kthread_init_work(&cwork->work, msm_atomic_commit_kwork);
+	cwork->state = state;
+	kthread_queue_work(worker, &cwork->work);
+	return 0;
+
+err_unprepare:
+	drm_atomic_helper_unprepare_planes(dev, state);
+err_free:
+	kfree(cwork);
+	return ret;
+}
+
+static struct kthread_worker *
+msm_atomic_commit_worker(struct msm_kms *kms, struct drm_atomic_commit *state)
+{
+	unsigned int crtc_mask = get_crtc_mask(state);
+	unsigned int crtc_idx;
+
+	if (!crtc_mask)
+		return NULL;
+
+	crtc_idx = __ffs(crtc_mask);
+	if (crtc_idx >= ARRAY_SIZE(kms->commit_thread))
+		return NULL;
+
+	return kms->commit_thread[crtc_idx].worker;
+}
+
 int msm_atomic_commit(struct drm_device *dev, struct drm_atomic_commit *state,
 		      bool nonblock)
 {
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
+	struct kthread_worker *worker = NULL;
 	bool async_update = state->async_update;
 	int ret;
 
@@ -297,7 +393,12 @@ int msm_atomic_commit(struct drm_device *dev, struct drm_atomic_commit *state,
 	}
 
 	/* A successful full commit passes the reference to its tail. */
-	ret = drm_atomic_helper_commit(dev, state, nonblock);
+	if (nonblock && !async_update)
+		worker = msm_atomic_commit_worker(kms, state);
+	if (worker)
+		ret = msm_atomic_commit_nonblock(dev, state, worker);
+	else
+		ret = drm_atomic_helper_commit(dev, state, nonblock);
 	if (ret || async_update)
 		kms->funcs->disable_commit(kms);
 

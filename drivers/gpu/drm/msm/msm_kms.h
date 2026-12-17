@@ -168,6 +168,7 @@ struct msm_kms {
 	struct msm_pending_timer pending_timers[MAX_CRTCS];
 
 	struct workqueue_struct *wq;
+	struct msm_drm_thread commit_thread[MAX_CRTCS];
 	struct msm_drm_thread event_thread[MAX_CRTCS];
 };
 
