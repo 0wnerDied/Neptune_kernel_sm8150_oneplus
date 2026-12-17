@@ -52,6 +52,19 @@ struct bq27xxx_reg_cache {
 	int flags;
 };
 
+struct bq27xxx_live_cache {
+	u64 volt_ts_ns;
+	u64 curr_status_ts_ns;
+	u64 temp_ts_ns;
+	int volt_uv;
+	int curr_ua;
+	int status;
+	int temp_decic;
+	bool volt_valid;
+	bool curr_status_valid;
+	bool temp_valid;
+};
+
 struct bq27xxx_device_info {
 	struct device *dev;
 	enum bq27xxx_chip chip;
@@ -61,6 +74,7 @@ struct bq27xxx_device_info {
 	u32 unseal_key;
 	struct bq27xxx_access_methods bus;
 	struct bq27xxx_reg_cache cache;
+	struct bq27xxx_live_cache live;
 	int charge_design_full;
 	int voltage_min_design;
 	int voltage_max_design;

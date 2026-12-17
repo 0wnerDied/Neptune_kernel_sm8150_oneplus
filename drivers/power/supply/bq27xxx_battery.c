@@ -1748,6 +1748,21 @@ static int bq27xxx_battery_read_energy(struct bq27xxx_device_info *di,
  * Return the battery temperature in tenths of degree Celsius
  * Or < 0 if something fails.
  */
+#define BQ27XXX_LIVE_CACHE_TTL_NS	NSEC_PER_SEC
+
+static void bq27xxx_live_invalidate(struct bq27xxx_device_info *di)
+{
+	di->live.volt_valid = false;
+	di->live.curr_status_valid = false;
+	di->live.temp_valid = false;
+}
+
+static bool bq27xxx_live_fresh(bool valid, u64 ts_ns, u64 now_ns)
+{
+	return valid && now_ns >= ts_ns &&
+	       now_ns - ts_ns < BQ27XXX_LIVE_CACHE_TTL_NS;
+}
+
 static int bq27xxx_battery_read_temperature(struct bq27xxx_device_info *di,
 					    union power_supply_propval *val)
 {
@@ -1764,6 +1779,10 @@ static int bq27xxx_battery_read_temperature(struct bq27xxx_device_info *di,
 
 	/* Convert decidegree Kelvin to Celsius */
 	temp -= 2731;
+
+	di->live.temp_decic = temp;
+	di->live.temp_ts_ns = ktime_get_boottime_ns();
+	di->live.temp_valid = true;
 
 	val->intval = temp;
 
@@ -1938,19 +1957,23 @@ static int bq27xxx_battery_current_and_status(
 		curr = (int)((s16)curr) * 1000;
 	}
 
+	di->live.curr_ua = curr;
+	if (bq27xxx_battery_is_full(di, flags))
+		di->live.status = POWER_SUPPLY_STATUS_FULL;
+	else if (curr > 0)
+		di->live.status = POWER_SUPPLY_STATUS_CHARGING;
+	else if (curr < 0)
+		di->live.status = POWER_SUPPLY_STATUS_DISCHARGING;
+	else
+		di->live.status = POWER_SUPPLY_STATUS_NOT_CHARGING;
+	di->live.curr_status_ts_ns = ktime_get_boottime_ns();
+	di->live.curr_status_valid = true;
+
 	if (val_curr)
 		val_curr->intval = curr;
 
-	if (val_status) {
-		if (bq27xxx_battery_is_full(di, flags))
-			val_status->intval = POWER_SUPPLY_STATUS_FULL;
-		else if (curr > 0)
-			val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
-		else if (curr < 0)
-			val_status->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-		else
-			val_status->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
-	}
+	if (val_status)
+		val_status->intval = di->live.status;
 
 	return 0;
 }
@@ -1971,6 +1994,7 @@ static int bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 	if (di->bus_lease || di->suspended)
 		return -EBUSY;
 
+	bq27xxx_live_invalidate(di);
 	cache.flags = bq27xxx_read(di, BQ27XXX_REG_FLAGS, has_singe_flag);
 	if (di->chip == BQ27000 && (cache.flags & 0xff) == 0xff)
 		cache.flags = -ENODEV; /* bq27000 hdq read error */
@@ -2104,7 +2128,11 @@ static int bq27xxx_battery_voltage(struct bq27xxx_device_info *di,
 		return volt;
 	}
 
-	val->intval = volt * 1000;
+	di->live.volt_uv = volt * 1000;
+	di->live.volt_ts_ns = ktime_get_boottime_ns();
+	di->live.volt_valid = true;
+
+	val->intval = di->live.volt_uv;
 
 	return 0;
 }
@@ -2204,6 +2232,7 @@ static int bq27xxx_battery_read_property(struct bq27xxx_device_info *di,
 					enum power_supply_property psp,
 					union power_supply_propval *val)
 {
+	u64 now_ns = ktime_get_boottime_ns();
 	int ret = 0;
 
 	if (psp != POWER_SUPPLY_PROP_PRESENT && di->cache.flags < 0)
@@ -2211,17 +2240,31 @@ static int bq27xxx_battery_read_property(struct bq27xxx_device_info *di,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
-		ret = bq27xxx_battery_current_and_status(di, NULL, val, NULL);
+		if (bq27xxx_live_fresh(di->live.curr_status_valid,
+				       di->live.curr_status_ts_ns, now_ns))
+			val->intval = di->live.status;
+		else
+			ret = bq27xxx_battery_current_and_status(di, NULL, val,
+								 NULL);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		ret = bq27xxx_battery_voltage(di, val);
+		if (bq27xxx_live_fresh(di->live.volt_valid,
+				       di->live.volt_ts_ns, now_ns))
+			val->intval = di->live.volt_uv;
+		else
+			ret = bq27xxx_battery_voltage(di, val);
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = di->cache.flags < 0 ? 0 : 1;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_AVG:
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		ret = bq27xxx_battery_current_and_status(di, val, NULL, NULL);
+		if (bq27xxx_live_fresh(di->live.curr_status_valid,
+				       di->live.curr_status_ts_ns, now_ns))
+			val->intval = di->live.curr_ua;
+		else
+			ret = bq27xxx_battery_current_and_status(di, val, NULL,
+								 NULL);
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
 		ret = bq27xxx_simple_value(di->cache.capacity, val);
@@ -2233,7 +2276,11 @@ static int bq27xxx_battery_read_property(struct bq27xxx_device_info *di,
 		ret = bq27xxx_battery_capacity_level(di, val);
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
-		ret = bq27xxx_battery_read_temperature(di, val);
+		if (bq27xxx_live_fresh(di->live.temp_valid,
+				       di->live.temp_ts_ns, now_ns))
+			val->intval = di->live.temp_decic;
+		else
+			ret = bq27xxx_battery_read_temperature(di, val);
 		break;
 	case POWER_SUPPLY_PROP_TIME_TO_EMPTY_NOW:
 		ret = bq27xxx_battery_read_time(di, BQ27XXX_REG_TTE, val);
@@ -2593,6 +2640,9 @@ EXPORT_SYMBOL_GPL(bq27541_release_bus);
 static void bq27xxx_external_power_changed(struct power_supply *psy)
 {
 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
+
+	scoped_guard(mutex, &di->lock)
+		bq27xxx_live_invalidate(di);
 
 	/* After charger plug in/out wait 0.5s for things to stabilize */
 	mod_delayed_work(system_freezable_power_efficient_wq, &di->work, HZ / 2);
