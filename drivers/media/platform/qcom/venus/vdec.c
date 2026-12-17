@@ -1170,6 +1170,33 @@ static int vdec_set_buffer_counts(struct venus_inst *inst)
 	return venus_helper_set_num_bufs(inst, inst->num_input_bufs, output, output2);
 }
 
+static int vdec_msm_start_initial_capture(struct venus_inst *inst)
+{
+	int ret;
+
+	ret = venus_helper_alloc_dpb_bufs(inst);
+	if (ret)
+		return ret;
+
+	ret = venus_helper_queue_dpb_bufs(inst);
+	if (ret)
+		goto err_free_dpb;
+
+	ret = venus_helper_process_initial_cap_bufs(inst);
+	if (ret)
+		goto err_free_dpb;
+
+	inst->codec_state = VENUS_DEC_STATE_DECODING;
+	inst->streamon_cap = 1;
+	inst->sequence_cap = 0;
+
+	return 0;
+
+err_free_dpb:
+	venus_helper_free_dpb_bufs(inst);
+	return ret;
+}
+
 static int vdec_start_capture(struct venus_inst *inst)
 {
 	int ret;
@@ -1190,6 +1217,15 @@ static int vdec_start_capture(struct venus_inst *inst)
 	if (inst->core->msm_vidc && inst->reconfig &&
 	    inst->codec_state == VENUS_DEC_STATE_CAPTURE_SETUP)
 		goto reconfigure;
+
+	if (inst->core->msm_vidc && !inst->reconfig &&
+	    inst->hfi_codec != HFI_VIDEO_CODEC_VP9 &&
+	    inst->codec_state == VENUS_DEC_STATE_INIT) {
+		ret = vdec_msm_start_initial_capture(inst);
+		if (ret)
+			goto err;
+		return 0;
+	}
 
 	if (inst->codec_state != VENUS_DEC_STATE_STOPPED)
 		return 0;
@@ -1356,11 +1392,18 @@ static int vdec_start_output(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
+	if (inst->core->msm_vidc && inst->hfi_codec != HFI_VIDEO_CODEC_VP9 &&
+	    vb2_start_streaming_called(v4l2_m2m_get_dst_vq(inst->m2m_ctx))) {
+		ret = vdec_msm_start_initial_capture(inst);
+		if (ret)
+			return ret;
+	} else {
+		inst->codec_state = VENUS_DEC_STATE_INIT;
+	}
+
 	ret = venus_helper_process_initial_out_bufs(inst);
 	if (ret)
 		return ret;
-
-	inst->codec_state = VENUS_DEC_STATE_INIT;
 
 done:
 	inst->streamon_out = 1;
@@ -1403,13 +1446,6 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	if (ret)
 		goto error;
-
-	if (IS_IRIS1(inst->core) && inst->hfi_codec == HFI_VIDEO_CODEC_HEVC)
-		dev_info(inst->core->dev_dec,
-			 "iris1 hevc streamon: type=%u %ux%u fmt=%#x in=%u out=%u dpb=%u opb=%u cs=%u\n",
-			 q->type, inst->width, inst->height, inst->fmt_cap->pixfmt,
-			 inst->num_input_bufs, inst->num_output_bufs,
-			 inst->dpb_buftype, inst->opb_buftype, inst->codec_state);
 
 	mutex_unlock(&inst->lock);
 	return 0;
@@ -1623,12 +1659,6 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 		return;
 	}
 
-	if (IS_IRIS1(inst->core) && inst->hfi_codec == HFI_VIDEO_CODEC_HEVC)
-		dev_info_ratelimited(inst->core->dev_dec,
-				     "iris1 hevc qbuf: type=%u idx=%u bytes=%lu flags=%#x cs=%u\n",
-				     vb->vb2_queue->type, vb->index,
-				     vb2_get_plane_payload(vb, 0),
-				     vbuf->flags, inst->codec_state);
 	venus_helper_vb2_buf_queue(vb);
 	mutex_unlock(&inst->lock);
 }
@@ -1658,11 +1688,6 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 		type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	else
 		type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-
-	if (IS_IRIS1(inst->core) && inst->hfi_codec == HFI_VIDEO_CODEC_HEVC)
-		dev_info_ratelimited(inst->core->dev_dec,
-				     "iris1 hevc done: bt=%u tag=%u bytes=%u fl=%#x hfi=%#x\n",
-				     buf_type, tag, bytesused, flags, hfi_flags);
 
 	vbuf = venus_helper_find_buf(inst, type, tag);
 	if (!vbuf) {
@@ -1874,12 +1899,6 @@ static void vdec_event_change(struct venus_inst *inst,
 	inst->next_buf_last = !inst->core->msm_vidc;
 	inst->reconfig = true;
 	v4l2_event_queue_fh(&inst->fh, &ev);
-	if (IS_IRIS1(inst->core) && inst->hfi_codec == HFI_VIDEO_CODEC_HEVC)
-		dev_info(dev,
-			 "iris1 hevc seqchg: suff=%d %ux%u cnt=%u bd=%#x p=%#x l=%#x cs=%u\n",
-			 sufficient, ev_data->width, ev_data->height,
-			 ev_data->buf_count, ev_data->bit_depth,
-			 ev_data->profile, ev_data->level, inst->codec_state);
 	if (inst->core->msm_vidc)
 		vdec_msm_event_change(inst, ev_data, sufficient);
 	wake_up(&inst->reconf_wait);
