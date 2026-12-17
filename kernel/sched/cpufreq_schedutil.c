@@ -5,11 +5,17 @@
  * Copyright (C) 2016, Intel Corporation
  * Author: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
  */
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+#include <drm/panel-samsung-oneplus.h>
+#endif
 #include <linux/oneplus/guacamole.h>
 #include <uapi/linux/sched/types.h>
 #include "sched.h"
 
-#define IOWAIT_BOOST_MIN	(SCHED_CAPACITY_SCALE / 8)
+#define IOWAIT_BOOST_MIN		(SCHED_CAPACITY_SCALE / 8)
+#define SUGOV_SCREEN_OFF_DELAY_NS	(4000 * NSEC_PER_USEC)
+
+static DEFINE_STATIC_KEY_FALSE(sugov_screen_off);
 
 struct sugov_tunables {
 	struct gov_attr_set	attr_set;
@@ -136,14 +142,22 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 
 	delta_ns = time - sg_policy->last_freq_update_time;
 
+	if (static_branch_unlikely(&sugov_screen_off))
+		return delta_ns >= SUGOV_SCREEN_OFF_DELAY_NS;
+
 	return delta_ns >= min(READ_ONCE(sg_policy->up_delay_ns),
 			       READ_ONCE(sg_policy->down_delay_ns));
 }
 
 static bool sugov_rate_limited(struct sugov_policy *sg_policy, u64 time, bool up)
 {
-	s64 delay = up ? READ_ONCE(sg_policy->up_delay_ns) :
-			 READ_ONCE(sg_policy->down_delay_ns);
+	s64 delay;
+
+	if (static_branch_unlikely(&sugov_screen_off))
+		delay = SUGOV_SCREEN_OFF_DELAY_NS;
+	else
+		delay = up ? READ_ONCE(sg_policy->up_delay_ns) :
+			     READ_ONCE(sg_policy->down_delay_ns);
 
 	/* A queued slow switch can still be amended before it reaches hardware. */
 	if (!sg_policy->policy->fast_switch_enabled && sg_policy->work_in_progress)
@@ -261,6 +275,18 @@ static unsigned long sugov_apply_headroom(int cpu, unsigned long actual)
 	if (!oneplus_sm8150_machine())
 		return map_util_perf(actual);
 
+	if (static_branch_unlikely(&sugov_screen_off)) {
+		if (cpu < 4)
+			knee = 115;
+		else if (cpu < 7)
+			knee = 505;
+		else
+			knee = 616;
+
+		boosted = actual + (actual >> 3);
+		return boosted > knee ? max(knee, actual) : boosted;
+	}
+
 	if (cpu < 4)
 		knee = 267;
 	else if (cpu < 7)
@@ -348,6 +374,12 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 	bool set_iowait_boost = flags & SCHED_CPUFREQ_IOWAIT;
 	unsigned int max_boost;
 
+	if (static_branch_unlikely(&sugov_screen_off)) {
+		sg_cpu->iowait_boost = 0;
+		sg_cpu->iowait_boost_pending = false;
+		return;
+	}
+
 	/* Reset boost if the CPU appears to have been idle enough */
 	if (sg_cpu->iowait_boost &&
 	    sugov_iowait_reset(sg_cpu, time, set_iowait_boost))
@@ -396,6 +428,12 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu, u64 time,
 			       unsigned long max_cap)
 {
+	if (static_branch_unlikely(&sugov_screen_off)) {
+		sg_cpu->iowait_boost = 0;
+		sg_cpu->iowait_boost_pending = false;
+		return 0;
+	}
+
 	/* No boost currently required */
 	if (!sg_cpu->iowait_boost)
 		return 0;
@@ -1092,3 +1130,32 @@ bool sugov_is_governor(struct cpufreq_policy *policy)
 }
 
 cpufreq_governor_init(schedutil_gov);
+
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+static int sugov_panel_notifier_cb(struct notifier_block *nb,
+				   unsigned long event, void *data)
+{
+	if (event == MSM_DPU_PANEL_OFF)
+		static_branch_enable(&sugov_screen_off);
+	else if (event == MSM_DPU_PANEL_ON)
+		static_branch_disable(&sugov_screen_off);
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block sugov_panel_nb = {
+	.notifier_call = sugov_panel_notifier_cb,
+};
+
+static int __init sugov_panel_notifier_init(void)
+{
+	if (!oneplus_sm8150_machine())
+		return 0;
+
+	if (samsung_oneplus_panel_get_power_state() == MSM_DPU_PANEL_OFF)
+		static_branch_enable(&sugov_screen_off);
+
+	return samsung_oneplus_panel_register_notifier(&sugov_panel_nb);
+}
+late_initcall(sugov_panel_notifier_init);
+#endif
