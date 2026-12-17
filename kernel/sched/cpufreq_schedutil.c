@@ -1160,7 +1160,7 @@ static int sugov_panel_notifier_cb(struct notifier_block *nb,
 {
 	if (event == MSM_DPU_PANEL_OFF)
 		static_branch_enable(&sugov_screen_off);
-	else if (event == MSM_DPU_PANEL_ON)
+	else
 		static_branch_disable(&sugov_screen_off);
 
 	return NOTIFY_OK;
