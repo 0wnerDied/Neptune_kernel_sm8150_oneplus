@@ -57,7 +57,9 @@
 #define S6E3HC2_DSI_CLK_HZ			1100000000U
 #define S6E3FC2X01_DSI_CLK_HZ			1037000000U
 #define SAMSUNG_ONEPLUS_MAX_BRIGHTNESS		1023U
-#define SAMSUNG_ONEPLUS_DEFAULT_DC_FLOOR	260U
+#define SAMSUNG_ONEPLUS_MIN_DC_FLOOR		260U
+#define SAMSUNG_ONEPLUS_DC_DROOP_KNEE_DBV	260U
+#define SAMSUNG_ONEPLUS_DEFAULT_DC_FLOOR	480U
 #define SAMSUNG_ONEPLUS_DEFAULT_DC_MIN_PCC	5161U
 #define SAMSUNG_ONEPLUS_MAX_RGB_OFFSET_PPM	250000
 #define SAMSUNG_ONEPLUS_ESD_INTERVAL_MS		5000
@@ -159,6 +161,7 @@ struct samsung_oneplus_dsc {
 	struct device_attribute notify_dim_attr;
 	struct device_attribute notify_fppress_attr;
 	struct device_attribute dimlayer_bl_en_attr;
+	struct device_attribute dc_floor_dbv_attr;
 	struct device_attribute dither_en_attr;
 	struct device_attribute acl_attr;
 	struct device_attribute dim_alpha_attr;
@@ -181,7 +184,7 @@ struct samsung_oneplus_dsc {
 	struct kobject *dsi_display_kobj;
 	struct kobj_attribute dynamic_dsi_clock_attr;
 	struct samsung_oneplus_seed_attr seed_attrs[SAMSUNG_ONEPLUS_SEED_COUNT - 1];
-	struct attribute *connector_attrs[SAMSUNG_ONEPLUS_FIXED_ATTR_COUNT + 4];
+	struct attribute *connector_attrs[SAMSUNG_ONEPLUS_FIXED_ATTR_COUNT + 5];
 	struct attribute_group connector_group;
 	struct drm_connector *sysfs_connector;
 	struct samsung_oneplus_sensor_chan dc_sensor;
@@ -240,6 +243,8 @@ struct samsung_oneplus_dsc {
 	bool dc_registered;
 	bool dc_enabled;
 	u16 dc_floor_dbv;
+	u16 dc_base_min_pcc;
+	u16 dc_lut_floor_dbv;
 	u16 dc_min_pcc;
 	s32 dc_rgb_offset_ppm[3];
 	s32 dc_rgb_offset_60hz_ppm[3];
@@ -1020,23 +1025,92 @@ static u64 samsung_oneplus_q48_gamma22(u32 pcc)
 	return mul_u64_u64_shr(mul_u64_u64_shr(g, g, 48), r_hi, 48);
 }
 
+static u16 samsung_oneplus_q48_inv_gamma22(u64 target_q48, u32 lo, u32 hi)
+{
+	u32 y_lo = lo;
+	u32 y_hi = hi;
+	u16 best;
+
+	while (y_lo < y_hi) {
+		u32 mid = y_lo + ((y_hi - y_lo) >> 1);
+
+		if (samsung_oneplus_q48_gamma22(mid) >= target_q48)
+			y_hi = mid;
+		else
+			y_lo = mid + 1;
+	}
+
+	best = y_lo;
+	if (best > lo) {
+		u64 prev_l = samsung_oneplus_q48_gamma22(best - 1);
+		u64 curr_l = samsung_oneplus_q48_gamma22(best);
+
+		if (target_q48 >= prev_l && curr_l >= target_q48 &&
+		    (target_q48 - prev_l) < (curr_l - target_q48))
+			best--;
+	}
+
+	return best;
+}
+
+static void samsung_oneplus_rebuild_dc_lut_locked(struct samsung_oneplus_dsc *ctx,
+						  u16 floor)
+{
+	u64 l_min_260, l_min_q48;
+	u16 min_pcc, prev_y;
+	unsigned int x;
+
+	floor = clamp_t(u16, floor, SAMSUNG_ONEPLUS_MIN_DC_FLOOR,
+			SAMSUNG_ONEPLUS_MAX_BRIGHTNESS);
+	if (ctx->dc_lut_floor_dbv == floor)
+		return;
+
+	/* Preserve DBV 1 luminance (~1.85 nits) across arbitrary DC floors. */
+	l_min_260 = samsung_oneplus_q48_gamma22(ctx->dc_base_min_pcc);
+	l_min_q48 = div_u64(l_min_260 * SAMSUNG_ONEPLUS_MIN_DC_FLOOR + (floor >> 1),
+			    floor);
+	min_pcc = samsung_oneplus_q48_inv_gamma22(l_min_q48, 256U,
+						  ctx->dc_base_min_pcc);
+	l_min_q48 = samsung_oneplus_q48_gamma22(min_pcc);
+
+	ctx->dc_min_pcc = min_pcc;
+	ctx->dc_lut_floor_dbv = floor;
+	ctx->dc_pcc_lut[0] = 0;
+	ctx->dc_pcc_lut[1] = min_pcc;
+	for (x = floor; x <= SAMSUNG_ONEPLUS_MAX_BRIGHTNESS; x++)
+		ctx->dc_pcc_lut[x] = MSM_DPU_PCC_IDENTITY;
+
+	prev_y = min_pcc;
+	for (x = 2; x < floor; x++) {
+		u64 l_x = l_min_q48 +
+			  div_u64((BIT_ULL(48) - l_min_q48) * (x - 1),
+				  floor - 1);
+		u16 best = samsung_oneplus_q48_inv_gamma22(l_x, min_pcc,
+							   MSM_DPU_PCC_IDENTITY);
+
+		if (best < prev_y)
+			best = prev_y;
+		ctx->dc_pcc_lut[x] = best;
+		prev_y = best;
+	}
+}
+
 static void samsung_oneplus_init_dc_lut(struct samsung_oneplus_dsc *ctx,
 					struct device *dev)
 {
 	static const s32 default_rgb_offset_ppm[3] = { 47000, -2000, 35300 };
 	u32 val, raw_offsets[3];
-	u64 l_min_q48;
-	u16 prev_y;
-	unsigned int x;
 
 	ctx->dc_floor_dbv = SAMSUNG_ONEPLUS_DEFAULT_DC_FLOOR;
 	if (!of_property_read_u32(dev->of_node, "samsung,dc-floor-dbv", &val))
-		ctx->dc_floor_dbv = clamp_t(u32, val, 2U,
+		ctx->dc_floor_dbv = clamp_t(u32, val,
+					    SAMSUNG_ONEPLUS_MIN_DC_FLOOR,
 					    SAMSUNG_ONEPLUS_MAX_BRIGHTNESS);
 
-	ctx->dc_min_pcc = SAMSUNG_ONEPLUS_DEFAULT_DC_MIN_PCC;
+	ctx->dc_base_min_pcc = SAMSUNG_ONEPLUS_DEFAULT_DC_MIN_PCC;
 	if (!of_property_read_u32(dev->of_node, "samsung,dc-min-pcc", &val))
-		ctx->dc_min_pcc = clamp_t(u32, val, 256U, MSM_DPU_PCC_IDENTITY);
+		ctx->dc_base_min_pcc = clamp_t(u32, val, 256U,
+					       MSM_DPU_PCC_IDENTITY);
 
 	if (!of_property_read_u32_array(dev->of_node, "samsung,dc-rgb-offset-ppm",
 					raw_offsets, ARRAY_SIZE(raw_offsets))) {
@@ -1064,45 +1138,24 @@ static void samsung_oneplus_init_dc_lut(struct samsung_oneplus_dsc *ctx,
 				div_s64((s64)ctx->dc_rgb_offset_ppm[i] * 2, 3);
 	}
 
-	ctx->dc_pcc_lut[0] = 0;
-	ctx->dc_pcc_lut[1] = ctx->dc_min_pcc;
-	for (x = ctx->dc_floor_dbv; x <= SAMSUNG_ONEPLUS_MAX_BRIGHTNESS; x++)
-		ctx->dc_pcc_lut[x] = MSM_DPU_PCC_IDENTITY;
+	ctx->dc_lut_floor_dbv = 0;
+	samsung_oneplus_rebuild_dc_lut_locked(ctx, ctx->dc_floor_dbv);
+}
 
-	l_min_q48 = samsung_oneplus_q48_gamma22(ctx->dc_min_pcc);
-	prev_y = ctx->dc_min_pcc;
+static u16 samsung_oneplus_dc_effective_floor(const struct samsung_oneplus_dsc *ctx)
+{
+	u16 thermal_cap;
 
-	for (x = 2; x < ctx->dc_floor_dbv; x++) {
-		u64 l_x = l_min_q48 +
-			  div_u64((BIT_ULL(48) - l_min_q48) * (x - 1),
-				  ctx->dc_floor_dbv - 1);
-		u32 y_lo = ctx->dc_min_pcc;
-		u32 y_hi = MSM_DPU_PCC_IDENTITY;
-		u16 best;
+	if (!ctx->dc_enabled)
+		return 0;
 
-		while (y_lo < y_hi) {
-			u32 mid = y_lo + ((y_hi - y_lo) >> 1);
+	thermal_cap = SAMSUNG_ONEPLUS_MAX_BRIGHTNESS -
+		      min_t(u16, READ_ONCE(ctx->cooling_target),
+			    SAMSUNG_ONEPLUS_MAX_BRIGHTNESS);
+	if (thermal_cap < SAMSUNG_ONEPLUS_MIN_DC_FLOOR)
+		return 0;
 
-			if (samsung_oneplus_q48_gamma22(mid) >= l_x)
-				y_hi = mid;
-			else
-				y_lo = mid + 1;
-		}
-
-		best = y_lo;
-		if (best > ctx->dc_min_pcc) {
-			u64 prev_l = samsung_oneplus_q48_gamma22(best - 1);
-			u64 curr_l = samsung_oneplus_q48_gamma22(best);
-
-			if (l_x >= prev_l && curr_l >= l_x &&
-			    (l_x - prev_l) < (curr_l - l_x))
-				best--;
-		}
-		if (best < prev_y)
-			best = prev_y;
-		ctx->dc_pcc_lut[x] = best;
-		prev_y = best;
-	}
+	return min(ctx->dc_floor_dbv, thermal_cap);
 }
 
 static u16 samsung_oneplus_dc_channel_pcc(const struct samsung_oneplus_dsc *ctx,
@@ -1115,8 +1168,13 @@ static u16 samsung_oneplus_dc_channel_pcc(const struct samsung_oneplus_dsc *ctx,
 	u16 base = ctx->dc_pcc_lut[clamped];
 	s64 adj_ppm, scaled;
 
-	adj_ppm = div_s64((s64)offsets[ch] * (ctx->dc_floor_dbv - clamped),
-			  ctx->dc_floor_dbv);
+	/* Keep mid/high luminance (DBV >= 260) D65 neutral across all floors. */
+	if (clamped >= SAMSUNG_ONEPLUS_DC_DROOP_KNEE_DBV)
+		return clamp_t(u16, base, 1, MSM_DPU_PCC_IDENTITY);
+
+	adj_ppm = div_s64((s64)offsets[ch] *
+			  (SAMSUNG_ONEPLUS_DC_DROOP_KNEE_DBV - clamped),
+			  SAMSUNG_ONEPLUS_DC_DROOP_KNEE_DBV);
 	scaled = div_s64((s64)base * (1000000LL + adj_ppm) + 500000LL,
 			 1000000LL);
 	return clamp_t(s64, scaled, 1, MSM_DPU_PCC_IDENTITY);
@@ -1125,9 +1183,11 @@ static u16 samsung_oneplus_dc_channel_pcc(const struct samsung_oneplus_dsc *ctx,
 static bool samsung_oneplus_dc_should_engage(const struct samsung_oneplus_dsc *ctx,
 					     u16 brightness)
 {
+	u16 floor = samsung_oneplus_dc_effective_floor(ctx);
+
 	return IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DC_DIMMING) &&
-	       ctx->dc_enabled && ctx->prepared &&
-	       brightness > 0 && brightness < ctx->dc_floor_dbv &&
+	       floor >= SAMSUNG_ONEPLUS_MIN_DC_FLOOR && ctx->prepared &&
+	       brightness > 0 && brightness < floor &&
 	       ctx->hbm_state == SAMSUNG_ONEPLUS_HBM_OFF &&
 	       !ctx->optical_hbm &&
 	       READ_ONCE(ctx->aod_requested_mode) == 0 &&
@@ -1137,6 +1197,7 @@ static bool samsung_oneplus_dc_should_engage(const struct samsung_oneplus_dsc *c
 static struct msm_dpu_dc_dimming samsung_oneplus_dc_target(struct samsung_oneplus_dsc *ctx,
 							   unsigned int vrefresh)
 {
+	u16 floor;
 	bool hz90;
 
 	lockdep_assert_held(&ctx->io_lock);
@@ -1144,6 +1205,8 @@ static struct msm_dpu_dc_dimming samsung_oneplus_dc_target(struct samsung_oneplu
 	if (!samsung_oneplus_dc_should_engage(ctx, ctx->brightness))
 		return (struct msm_dpu_dc_dimming){};
 
+	floor = samsung_oneplus_dc_effective_floor(ctx);
+	samsung_oneplus_rebuild_dc_lut_locked(ctx, floor);
 	hz90 = vrefresh ? (vrefresh >= 75) : (ctx->control_display == 0x30);
 
 	return (struct msm_dpu_dc_dimming) {
@@ -1177,14 +1240,25 @@ static struct msm_dpu_dc_dimming samsung_oneplus_read_dc(void *data,
 static int samsung_oneplus_prepare_dc(void *data, struct msm_dpu_dc_dimming dimming)
 {
 	struct samsung_oneplus_dsc *ctx = data;
+	u16 floor;
 	int ret;
 
 	guard(mutex)(&ctx->io_lock);
 	if (dimming.enable) {
+		floor = samsung_oneplus_dc_effective_floor(ctx);
 		ctx->dc_restore_pending = false;
 		WRITE_ONCE(ctx->dc_pcc_active, true);
-		if (ctx->dbv_valid && ctx->applied_dbv == ctx->dc_floor_dbv)
+		if (!floor)
 			return 0;
+		if (ctx->dbv_valid && ctx->applied_dbv == floor)
+			return 0;
+		/*
+		 * Lower DBV before scanning out brighter PCC/GC when stepping
+		 * down to a lower floor; raise DBV in finish_dc after transfer
+		 * when stepping up to a higher floor to avoid a white flash.
+		 */
+		if (ctx->dbv_valid && ctx->applied_dbv > floor)
+			return samsung_oneplus_dsc_write_brightness(ctx, floor);
 		return 1;
 	}
 
@@ -1197,8 +1271,7 @@ static int samsung_oneplus_prepare_dc(void *data, struct msm_dpu_dc_dimming dimm
 	}
 
 	if (ctx->dc_restore_pending ||
-	    (ctx->dbv_valid && ctx->applied_dbv == ctx->dc_floor_dbv &&
-	     ctx->brightness != ctx->dc_floor_dbv)) {
+	    (ctx->dbv_valid && ctx->applied_dbv != ctx->brightness)) {
 		ret = samsung_oneplus_dsc_write_brightness(ctx, ctx->brightness);
 		if (!ret)
 			ctx->dc_restore_pending = false;
@@ -1212,16 +1285,18 @@ static int samsung_oneplus_finish_dc(void *data, struct msm_dpu_dc_dimming dimmi
 {
 	struct samsung_oneplus_dsc *ctx = data;
 	struct msm_dpu_dc_dimming target;
+	u16 floor;
 	int ret;
 
 	guard(mutex)(&ctx->io_lock);
+	floor = samsung_oneplus_dc_effective_floor(ctx);
 	target = samsung_oneplus_dc_target(ctx, 0);
-	if (!target.enable) {
+	if (!target.enable || !floor) {
 		schedule_work(&ctx->dc_update_work);
 		return 0;
 	}
 
-	ret = samsung_oneplus_dsc_write_brightness(ctx, ctx->dc_floor_dbv);
+	ret = samsung_oneplus_dsc_write_brightness(ctx, floor);
 	if (ret) {
 		samsung_oneplus_dsc_write_brightness(ctx, ctx->brightness);
 		return ret;
@@ -1309,6 +1384,72 @@ static ssize_t dimlayer_bl_en_store(struct device *dev, struct device_attribute 
 
 	samsung_oneplus_dc_restore_if_pending(ctx);
 	samsung_oneplus_sensor_report(&ctx->dc_sensor, enable);
+	return count;
+}
+
+static ssize_t dc_floor_dbv_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	struct samsung_oneplus_dsc *ctx =
+		container_of(attr, struct samsung_oneplus_dsc, dc_floor_dbv_attr);
+
+	guard(mutex)(&ctx->io_lock);
+	return sysfs_emit(buf, "%u\n", ctx->dc_floor_dbv);
+}
+
+static ssize_t dc_floor_dbv_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct samsung_oneplus_dsc *ctx =
+		container_of(attr, struct samsung_oneplus_dsc, dc_floor_dbv_attr);
+	struct drm_connector *connector = dev_get_drvdata(dev);
+	u16 floor, prev_floor;
+	bool active;
+	int ret;
+
+	ret = kstrtou16(buf, 10, &floor);
+	if (ret)
+		return ret;
+	if (floor < SAMSUNG_ONEPLUS_MIN_DC_FLOOR ||
+	    floor > SAMSUNG_ONEPLUS_MAX_BRIGHTNESS)
+		return -EINVAL;
+
+	guard(mutex)(&ctx->dc_request_lock);
+	scoped_guard(mutex, &ctx->io_lock) {
+		prev_floor = ctx->dc_floor_dbv;
+		if (prev_floor == floor)
+			return count;
+		ctx->dc_floor_dbv = floor;
+		active = ctx->dc_enabled;
+		if (active) {
+			u16 eff = samsung_oneplus_dc_effective_floor(ctx);
+
+			if (eff)
+				samsung_oneplus_rebuild_dc_lut_locked(ctx, eff);
+			ctx->dc_restore_pending =
+				!samsung_oneplus_dc_should_engage(ctx, ctx->brightness);
+		}
+	}
+
+	if (!active)
+		return count;
+
+	ret = msm_dpu_update_dc_dimming(connector);
+	if (ret) {
+		scoped_guard(mutex, &ctx->io_lock) {
+			u16 eff;
+
+			ctx->dc_floor_dbv = prev_floor;
+			eff = samsung_oneplus_dc_effective_floor(ctx);
+			if (eff)
+				samsung_oneplus_rebuild_dc_lut_locked(ctx, eff);
+			ctx->dc_restore_pending = false;
+		}
+		schedule_work(&ctx->dc_update_work);
+		return ret;
+	}
+
+	samsung_oneplus_dc_restore_if_pending(ctx);
 	return count;
 }
 
@@ -3174,6 +3315,7 @@ static void samsung_oneplus_dsc_connector_attrs(struct samsung_oneplus_dsc *ctx,
 	    !msm_dpu_register_dc_dimming_panel(connector, &samsung_oneplus_dc_ops, ctx)) {
 		ctx->dc_registered = true;
 		ctx->connector_attrs[attrs++] = &ctx->dimlayer_bl_en_attr.attr;
+		ctx->connector_attrs[attrs++] = &ctx->dc_floor_dbv_attr.attr;
 	}
 
 	ret = sysfs_create_group(&connector->kdev->kobj, &ctx->connector_group);
@@ -4006,20 +4148,23 @@ static int samsung_oneplus_dsc_bl_update_status(struct backlight_device *bl)
 		if (ctx->dc_enabled)
 			schedule_work(&ctx->dc_update_work);
 	} else if (samsung_oneplus_dc_should_engage(ctx, brightness)) {
+		u16 floor = samsung_oneplus_dc_effective_floor(ctx);
+
+		samsung_oneplus_rebuild_dc_lut_locked(ctx, floor);
 		ctx->dc_restore_pending = false;
-		if (ctx->dbv_valid && ctx->applied_dbv == ctx->dc_floor_dbv) {
+		if (ctx->dbv_valid && ctx->applied_dbv == floor) {
 			if (prev_brightness != brightness)
 				schedule_work(&ctx->dc_update_work);
 			return 0;
 		}
-		if (ctx->dbv_valid && ctx->applied_dbv > ctx->dc_floor_dbv)
-			ret = samsung_oneplus_dsc_write_brightness(ctx, ctx->dc_floor_dbv);
+		if (ctx->dc_pcc_active)
+			ret = 0;
+		else if (ctx->dbv_valid && ctx->applied_dbv > floor)
+			ret = samsung_oneplus_dsc_write_brightness(ctx, floor);
 		else
 			ret = samsung_oneplus_dsc_write_brightness(ctx, brightness);
 		schedule_work(&ctx->dc_update_work);
-	} else if (brightness >= ctx->dc_floor_dbv && ctx->dc_enabled &&
-		   ctx->dbv_valid && ctx->applied_dbv == ctx->dc_floor_dbv &&
-		   prev_brightness > 0 && prev_brightness < ctx->dc_floor_dbv) {
+	} else if (brightness > 0 && ctx->dc_pcc_active) {
 		ctx->dc_restore_pending = true;
 		schedule_work(&ctx->dc_update_work);
 		ret = 0;
@@ -4477,6 +4622,8 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 	sysfs_attr_init(&ctx->notify_fppress_attr.attr);
 	ctx->dimlayer_bl_en_attr = (struct device_attribute)__ATTR_RW(dimlayer_bl_en);
 	sysfs_attr_init(&ctx->dimlayer_bl_en_attr.attr);
+	ctx->dc_floor_dbv_attr = (struct device_attribute)__ATTR_RW(dc_floor_dbv);
+	sysfs_attr_init(&ctx->dc_floor_dbv_attr.attr);
 	ctx->fixed_attrs = SAMSUNG_ONEPLUS_FIXED_ATTR_COUNT;
 	if (ctx->s6e3fc2x01)
 		s6e3fc2x01_init_attrs(ctx);
