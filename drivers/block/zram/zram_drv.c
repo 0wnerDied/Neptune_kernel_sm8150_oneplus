@@ -37,6 +37,9 @@
 #include <linux/kernel_read_file.h>
 #include <linux/of.h>
 #include <linux/oneplus/guacamole.h>
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+#include <drm/panel-samsung-oneplus.h>
+#endif
 #include <linux/rcupdate.h>
 
 #include "zram_dedup.h"
@@ -3438,8 +3441,84 @@ static int zram_remove_cb(int id, void *ptr, void *data)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+static atomic_t zram_compacted_since_on = ATOMIC_INIT(0);
+static bool zram_panel_nb_registered;
+
+static void zram_screen_off_compact_fn(struct work_struct *work)
+{
+	struct zram *zram;
+	int id;
+
+	if (samsung_oneplus_panel_get_power_state() == MSM_DPU_PANEL_ON)
+		return;
+
+	mutex_lock(&zram_index_mutex);
+	idr_for_each_entry(&zram_index_idr, zram, id) {
+		if (!down_read_trylock(&zram->dev_lock))
+			continue;
+		if (init_done(zram) && zs_get_total_pages(zram->mem_pool) > 0)
+			zs_compact(zram->mem_pool);
+		up_read(&zram->dev_lock);
+	}
+	mutex_unlock(&zram_index_mutex);
+}
+
+static DECLARE_DELAYED_WORK(zram_screen_off_compact_work,
+			    zram_screen_off_compact_fn);
+
+static int zram_panel_notifier_cb(struct notifier_block *nb,
+				  unsigned long event, void *data)
+{
+	switch (event) {
+	case MSM_DPU_PANEL_ON:
+		cancel_delayed_work(&zram_screen_off_compact_work);
+		atomic_set(&zram_compacted_since_on, 0);
+		break;
+	case MSM_DPU_PANEL_OFF:
+		if (atomic_cmpxchg(&zram_compacted_since_on, 0, 1) == 0)
+			mod_delayed_work(system_power_efficient_wq,
+					 &zram_screen_off_compact_work,
+					 msecs_to_jiffies(10000));
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block zram_panel_nb = {
+	.notifier_call = zram_panel_notifier_cb,
+};
+
+static void zram_panel_compact_init(void)
+{
+	if (!samsung_oneplus_panel_register_notifier(&zram_panel_nb))
+		zram_panel_nb_registered = true;
+}
+
+static void zram_panel_compact_exit(void)
+{
+	if (zram_panel_nb_registered) {
+		samsung_oneplus_panel_unregister_notifier(&zram_panel_nb);
+		zram_panel_nb_registered = false;
+	}
+	cancel_delayed_work_sync(&zram_screen_off_compact_work);
+}
+#else
+static inline void zram_panel_compact_init(void)
+{
+}
+
+static inline void zram_panel_compact_exit(void)
+{
+}
+#endif
+
 static void destroy_devices(void)
 {
+	zram_panel_compact_exit();
 	class_unregister(&zram_control_class);
 	idr_for_each(&zram_index_idr, &zram_remove_cb, NULL);
 	zram_debugfs_destroy();
@@ -3499,6 +3578,8 @@ static int __init zram_init(void)
 			goto out_error;
 		num_devices--;
 	}
+
+	zram_panel_compact_init();
 
 	return 0;
 
