@@ -13866,6 +13866,7 @@ F:	include/linux/irqhandler.h
 F:	include/linux/irqnr.h
 F:	include/linux/irqreturn.h
 F:	kernel/irq/
+F:	kernel/irq/sbalance.c
 F:	lib/group_cpus.c
 
 IRQCHIP DRIVERS

@@ -138,6 +138,7 @@ static ssize_t write_irq_affinity(int type, struct file *file,
 		const char __user *buffer, size_t count, loff_t *pos)
 {
 	unsigned int irq = (int)(long)pde_data(file_inode(file));
+	struct irq_desc *desc = irq_to_desc(irq);
 	cpumask_var_t new_value;
 	int err;
 
@@ -153,6 +154,11 @@ static ssize_t write_irq_affinity(int type, struct file *file,
 		err = cpumask_parse_user(buffer, count, new_value);
 	if (err)
 		goto free_cpumask;
+
+	if (desc && irqd_has_set(&desc->irq_data, IRQD_PERF_CRITICAL)) {
+		err = count;
+		goto free_cpumask;
+	}
 
 	/*
 	 * Do not allow disabling IRQs completely - it's a too easy
