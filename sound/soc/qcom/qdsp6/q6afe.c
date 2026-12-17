@@ -2135,9 +2135,9 @@ static int q6afe_program_topology(struct q6afe_port *port, struct q6afe_calibrat
 {
 	const __le32 data[] = { cpu_to_le32(1), cpu_to_le32(topology) };
 
-	return q6afe_set_inband_param(port->afe, cal->lease, port->id, cal->instance_id_supported,
-				     AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_SET_TOPOLOGY,
-				     data, sizeof(data));
+	return q6afe_set_inband_param(port->afe, NULL, port->id, cal->instance_id_supported,
+				      AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_SET_TOPOLOGY,
+				      data, sizeof(data));
 }
 
 /**
