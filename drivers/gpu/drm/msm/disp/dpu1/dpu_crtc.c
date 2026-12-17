@@ -1799,6 +1799,7 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 				crtc->state->encoder_mask) {
 			if (dc_transition > 0 && !optical_dim) {
 				dpu_crtc_kickoff_dc_dimming(crtc, encoder);
+				guacamole_touch_frame_kick();
 				goto end;
 			}
 			if (dpu_kms->plane_cust && dc_transition >= 0) {
