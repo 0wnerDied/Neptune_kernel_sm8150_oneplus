@@ -896,19 +896,15 @@ static int dpu_encoder_phys_cmd_wait_for_tx_complete(
 static int dpu_encoder_phys_cmd_wait_for_commit_done(
 		struct dpu_encoder_phys *phys_enc)
 {
-	struct dpu_encoder_phys_cmd *cmd_enc = to_dpu_encoder_phys_cmd(phys_enc);
-	int ret;
-
 	/* only required for master controller */
 	if (!dpu_encoder_phys_cmd_is_master(phys_enc))
 		return 0;
 
-	if (phys_enc->irq[INTR_IDX_CTL_START] &&
-	    !phys_enc->hw_ctl->ops.is_started(phys_enc->hw_ctl)) {
-		ret = _dpu_encoder_phys_cmd_wait_for_ctl_start(phys_enc);
-		if (ret || !READ_ONCE(cmd_enc->retire_fence))
-			return ret;
-		/* Keep TE available until retire or the pingpong fallback. */
+	if (phys_enc->irq[INTR_IDX_CTL_START]) {
+		if (atomic_read(&phys_enc->pending_ctlstart_cnt))
+			return _dpu_encoder_phys_cmd_wait_for_ctl_start(phys_enc);
+		if (!phys_enc->hw_ctl->ops.is_started(phys_enc->hw_ctl))
+			return 0;
 	}
 
 	return dpu_encoder_phys_cmd_wait_for_tx_complete(phys_enc);
