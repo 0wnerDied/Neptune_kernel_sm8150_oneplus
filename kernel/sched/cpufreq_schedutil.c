@@ -324,6 +324,15 @@ unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
 	return max(min, max);
 }
 
+static unsigned long sugov_interaction_floor(int cpu)
+{
+	unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+	if (cpu < 4)
+		return (cap * 36) >> 6;
+	return (cap * 42) >> 6;
+}
+
 static void sugov_get_util(struct sugov_cpu *sg_cpu, unsigned long boost)
 {
 	unsigned long min, max, util = scx_cpuperf_target(sg_cpu->cpu);
@@ -331,6 +340,8 @@ static void sugov_get_util(struct sugov_cpu *sg_cpu, unsigned long boost)
 	if (!scx_switched_all())
 		util += cpu_util_cfs_boost(sg_cpu->cpu);
 	util = effective_cpu_util(sg_cpu->cpu, util, &min, &max);
+	if (guacamole_interaction_active() && cpu_rq(sg_cpu->cpu)->nr_running)
+		boost = max(boost, sugov_interaction_floor(sg_cpu->cpu));
 	util = max(util, boost);
 	sg_cpu->bw_min = min;
 	sg_cpu->bw_max = max;
