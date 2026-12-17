@@ -251,9 +251,9 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	priv->gov.ewma_util_permil = ewma;
 
 	if (high_refresh) {
-		target = 650;
-		up = 760;
-		urgent = 880;
+		target = 520;
+		up = 640;
+		urgent = 800;
 	} else {
 		target = 720;
 		up = 820;
