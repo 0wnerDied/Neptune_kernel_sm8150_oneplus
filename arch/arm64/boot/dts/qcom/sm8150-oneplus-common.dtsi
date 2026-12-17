@@ -445,6 +445,11 @@
 	};
 };
 
+&cluster_sleep_0 {
+	/* 6724 us residency + 3263 us entry latency = 9987 us total */
+	min-residency-us = <6724>;
+};
+
 &gcc {
 	protected-clocks = <GCC_QSPI_CNOC_PERIPH_AHB_CLK>,
 			   <GCC_QSPI_CORE_CLK>,
