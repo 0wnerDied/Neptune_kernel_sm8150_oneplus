@@ -318,6 +318,10 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	}
 
 	new_level = clamp_t(int, new_level, 0, max_level);
+	if (new_level != level && table[new_level])
+		priv->gov.ewma_util_permil =
+			min_t(u32, (u32)div_u64((u64)ewma * cur_freq,
+						table[new_level]), 1000U);
 	*freq = table[new_level];
 	return 0;
 }
