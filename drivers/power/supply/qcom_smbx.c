@@ -427,6 +427,7 @@
 #define SMB5_CALL_ON_FCC_UA				1500000
 #define SMB5_USB_THERM_POLL_MS				1000
 #define SMB5_USB_THERM_HOT_POLL_MS			100
+#define SMB5_USB_THERM_WAKEUP_MS			150
 #define SMB5_SKIN_FASTCHG_THD_DEFAULT			41000
 #define SMB5_SKIN_FASTCHG_LCDOFF_THD_DEFAULT		45000
 #define SMB5_SKIN_NORCHG_THD_DEFAULT			41000
@@ -4214,9 +4215,9 @@ static void smb5_usb_therm_work(struct work_struct *work)
 		return;
 	}
 
-	/* Keep the sensor buses awake during live power transfers. */
+	/* Hold a brief wakeup window only across the ADC sample itself. */
 	if (present || otg_active)
-		pm_wakeup_event(chip->dev, 3 * SMB5_USB_THERM_POLL_MS);
+		pm_wakeup_event(chip->dev, SMB5_USB_THERM_WAKEUP_MS);
 	input_fault = chip->usb_therm_input_fault;
 	ret = smb5_connector_sample(chip, &temp_mc, &trip);
 	changed = smb5_connector_update(chip, temp_mc, ret, trip);
