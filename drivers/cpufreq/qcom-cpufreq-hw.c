@@ -244,6 +244,18 @@ static unsigned int qcom_cpufreq_sm8150_max_freq(unsigned int cpu)
 	return 2419200;
 }
 
+static unsigned int qcom_cpufreq_sm8150_min_eff_freq(unsigned int cpu)
+{
+	if (!oneplus_sm8150_machine())
+		return 0;
+
+	if (cpu < 4)
+		return 672000;
+	if (cpu < 7)
+		return 1401600;
+	return 940800;
+}
+
 static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 				    struct cpufreq_policy *policy)
 {
@@ -655,6 +667,21 @@ static void qcom_cpufreq_hw_cpu_exit(struct cpufreq_policy *policy)
 	kfree(policy->freq_table);
 }
 
+static void qcom_cpufreq_register_em(struct cpufreq_policy *policy)
+{
+	unsigned int min_eff = qcom_cpufreq_sm8150_min_eff_freq(policy->cpu);
+	struct cpufreq_frequency_table *pos;
+
+	cpufreq_register_em_with_opp(policy);
+	if (!min_eff)
+		return;
+
+	cpufreq_for_each_valid_entry(pos, policy->freq_table) {
+		if (pos->frequency < min_eff)
+			cpufreq_table_set_inefficient(policy, pos->frequency);
+	}
+}
+
 static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
 {
 	struct qcom_cpufreq_data *data = policy->driver_data;
@@ -674,7 +701,7 @@ static struct cpufreq_driver cpufreq_qcom_hw_driver = {
 	.exit		= qcom_cpufreq_hw_cpu_exit,
 	.online		= qcom_cpufreq_hw_cpu_online,
 	.offline	= qcom_cpufreq_hw_cpu_offline,
-	.register_em	= cpufreq_register_em_with_opp,
+	.register_em	= qcom_cpufreq_register_em,
 	.fast_switch    = qcom_cpufreq_hw_fast_switch,
 	.name		= "qcom-cpufreq-hw",
 	.ready		= qcom_cpufreq_ready,
