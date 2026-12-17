@@ -4235,8 +4235,6 @@ static int samsung_oneplus_dsc_bl_update_status(struct backlight_device *bl)
 	} else {
 		ctx->dc_restore_pending = false;
 		ret = samsung_oneplus_dsc_write_brightness(ctx, brightness);
-		if (ctx->dc_mode && ctx->dc_pcc_active)
-			schedule_work(&ctx->dc_update_work);
 	}
 
 	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_GAMMA) && !ret && brightness &&
