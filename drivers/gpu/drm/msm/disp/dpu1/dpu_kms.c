@@ -1607,7 +1607,8 @@ void msm_dpu_unregister_dc_dimming_panel(struct drm_connector *connector)
 	if (kms->dc_connector != connector)
 		return;
 
-	kms->dc_ops->prepare(kms->dc_data, (struct msm_dpu_dc_dimming){});
+	if (kms->dc_ops->prepare(kms->dc_data, (struct msm_dpu_dc_dimming){}) > 0)
+		kms->dc_ops->finish(kms->dc_data, (struct msm_dpu_dc_dimming){});
 	kms->dc_connector = NULL;
 	kms->dc_ops = NULL;
 	kms->dc_data = NULL;

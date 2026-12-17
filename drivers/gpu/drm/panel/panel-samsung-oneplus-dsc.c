@@ -1268,6 +1268,7 @@ samsung_oneplus_read_dc(void *data, unsigned int vrefresh,
 static int samsung_oneplus_prepare_dc(void *data, struct msm_dpu_dc_dimming dimming)
 {
 	struct samsung_oneplus_dsc *ctx = data;
+	bool was_active;
 	u16 floor;
 	int ret;
 
@@ -1290,6 +1291,7 @@ static int samsung_oneplus_prepare_dc(void *data, struct msm_dpu_dc_dimming dimm
 		return 1;
 	}
 
+	was_active = ctx->dc_pcc_active;
 	WRITE_ONCE(ctx->dc_pcc_active, false);
 
 	if (!ctx->prepared || ctx->hbm_state != SAMSUNG_ONEPLUS_HBM_OFF ||
@@ -1300,6 +1302,16 @@ static int samsung_oneplus_prepare_dc(void *data, struct msm_dpu_dc_dimming dimm
 
 	if (ctx->dc_restore_pending ||
 	    (ctx->dbv_valid && ctx->applied_dbv != ctx->brightness)) {
+		/*
+		 * Wait for the identity PCC frame to land in panel GRAM before
+		 * lowering DBV so DC-attenuated pixels are not scanned out at
+		 * the lower hardware brightness.
+		 */
+		if (was_active && ctx->brightness > 0 && ctx->dbv_valid &&
+		    ctx->brightness < ctx->applied_dbv) {
+			ctx->dc_restore_pending = true;
+			return 1;
+		}
 		ret = samsung_oneplus_dsc_write_brightness(ctx, ctx->brightness);
 		if (!ret)
 			ctx->dc_restore_pending = false;
@@ -1317,6 +1329,27 @@ static int samsung_oneplus_finish_dc(void *data, struct msm_dpu_dc_dimming dimmi
 	int ret;
 
 	guard(mutex)(&ctx->io_lock);
+	if (!dimming.enable) {
+		if (!ctx->prepared || ctx->hbm_state != SAMSUNG_ONEPLUS_HBM_OFF ||
+		    ctx->optical_hbm) {
+			ctx->dc_restore_pending = false;
+			return 0;
+		}
+		if (samsung_oneplus_dc_should_engage(ctx, ctx->brightness)) {
+			ctx->dc_restore_pending = false;
+			schedule_work(&ctx->dc_update_work);
+			return 0;
+		}
+		if (ctx->dc_restore_pending ||
+		    (ctx->dbv_valid && ctx->applied_dbv != ctx->brightness)) {
+			ret = samsung_oneplus_dsc_write_brightness(ctx, ctx->brightness);
+			if (!ret)
+				ctx->dc_restore_pending = false;
+			return ret;
+		}
+		return 0;
+	}
+
 	floor = samsung_oneplus_dc_effective_floor(ctx);
 	target = samsung_oneplus_dc_target(ctx, 0, READ_ONCE(ctx->power_state));
 	if (!target.enable || !floor) {
