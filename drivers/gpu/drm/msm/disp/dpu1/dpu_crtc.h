@@ -202,7 +202,7 @@ struct dpu_crtc {
 	struct msm_dpu_dc_dimming applied_dc_pcc;
 	struct msm_dpu_dc_dimming applied_dc_gc;
 	struct dpu_hw_gc_lut gc_lut;
-	bool applied_dc_dither;
+	u8 applied_dc_dither;
 };
 
 #define to_dpu_crtc(x) container_of(x, struct dpu_crtc, base)
@@ -286,7 +286,7 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 
 int dpu_crtc_vblank(struct drm_crtc *crtc, bool en);
 
-bool dpu_crtc_want_dither(struct drm_crtc *crtc);
+u8 dpu_crtc_get_dither_mode(struct drm_crtc *crtc);
 
 void dpu_crtc_vblank_callback(struct drm_crtc *crtc);
 

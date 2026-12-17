@@ -104,5 +104,5 @@ void dpu_encoder_start_frame_done_timer(struct drm_encoder *drm_enc);
 void dpu_encoder_seamless_mode_switch(struct drm_encoder *drm_enc,
 				      const struct drm_display_mode *adj_mode);
 
-void dpu_encoder_set_dither(struct drm_encoder *drm_enc, bool enable);
+void dpu_encoder_set_dither(struct drm_encoder *drm_enc, bool enable, bool temporal);
 #endif /* __DPU_ENCODER_H__ */

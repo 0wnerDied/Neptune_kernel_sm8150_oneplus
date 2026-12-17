@@ -389,7 +389,8 @@ int dpu_encoder_get_crc(const struct drm_encoder *drm_enc, u32 *crcs, int pos)
 }
 
 static void _dpu_encoder_setup_dither(struct dpu_hw_pingpong *hw_pp,
-				      unsigned int bpc, bool force_enable)
+				      unsigned int bpc, bool force_enable,
+				      bool temporal)
 {
 	struct dpu_hw_dither_cfg dither_cfg = { 0 };
 
@@ -407,7 +408,7 @@ static void _dpu_encoder_setup_dither(struct dpu_hw_pingpong *hw_pp,
 		dither_cfg.c1_bitdepth = 8;
 		dither_cfg.c2_bitdepth = 8;
 		dither_cfg.c3_bitdepth = 8;
-		dither_cfg.temporal_en = 0;
+		dither_cfg.temporal_en = temporal ? 1 : 0;
 	} else {
 		hw_pp->ops.setup_dither(hw_pp, NULL);
 		return;
@@ -419,7 +420,8 @@ static void _dpu_encoder_setup_dither(struct dpu_hw_pingpong *hw_pp,
 	hw_pp->ops.setup_dither(hw_pp, &dither_cfg);
 }
 
-void dpu_encoder_set_dither(struct drm_encoder *drm_enc, bool enable)
+void dpu_encoder_set_dither(struct drm_encoder *drm_enc, bool enable,
+			    bool temporal)
 {
 	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
 	unsigned int bpc;
@@ -433,7 +435,8 @@ void dpu_encoder_set_dither(struct drm_encoder *drm_enc, bool enable)
 	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
 		if (!dpu_enc->hw_pp[i])
 			continue;
-		_dpu_encoder_setup_dither(dpu_enc->hw_pp[i], bpc, enable);
+		_dpu_encoder_setup_dither(dpu_enc->hw_pp[i], bpc, enable,
+					  temporal);
 	}
 out:
 	mutex_unlock(&dpu_enc->enc_lock);
@@ -1368,15 +1371,16 @@ static void _dpu_encoder_virt_enable_helper(struct drm_encoder *drm_enc)
 		struct msm_drm_private *priv = drm_enc->dev->dev_private;
 		struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
 		unsigned int bpc = dpu_enc->connector->display_info.bpc;
-		bool force_dither = drm_enc->crtc ?
-				    dpu_crtc_want_dither(drm_enc->crtc) :
-				    READ_ONCE(dpu_kms->dither_enabled);
+		u8 dither_mode = drm_enc->crtc ?
+				 dpu_crtc_get_dither_mode(drm_enc->crtc) :
+				 (READ_ONCE(dpu_kms->dither_enabled) ? 1 : 0);
 
 		for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
 			if (!dpu_enc->hw_pp[i])
 				continue;
 			_dpu_encoder_setup_dither(dpu_enc->hw_pp[i], bpc,
-						  force_dither);
+						  dither_mode > 0,
+						  dither_mode > 1);
 		}
 	}
 }

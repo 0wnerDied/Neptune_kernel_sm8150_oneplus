@@ -1150,20 +1150,34 @@ static bool dpu_crtc_dc_uses_gc(const struct drm_crtc_state *state)
 	return true;
 }
 
-bool dpu_crtc_want_dither(struct drm_crtc *crtc)
+u8 dpu_crtc_get_dither_mode(struct drm_crtc *crtc)
 {
 	struct dpu_kms *kms = _dpu_crtc_get_kms(crtc);
 	struct drm_crtc_state *state = crtc->state;
 	const struct dpu_crtc_state *cstate;
-	bool pa_dither;
+	bool pa_dither, want;
+	u16 min_pcc;
 
 	if (!state)
-		return READ_ONCE(kms->dither_enabled);
+		return READ_ONCE(kms->dither_enabled) ? 1 : 0;
 
 	cstate = to_dpu_crtc_state(state);
 	pa_dither = !!dpu_crtc_sde_data(cstate, DPU_SDE_DITHER);
-	return (READ_ONCE(kms->dither_enabled) ||
+	want = (READ_ONCE(kms->dither_enabled) ||
 		cstate->dc_dimming.enable) && !pa_dither;
+	if (!want)
+		return 0;
+
+	if (cstate->dc_dimming.enable &&
+	    drm_mode_vrefresh(&state->adjusted_mode) >= 90) {
+		min_pcc = min3(cstate->dc_dimming.r_pcc,
+			       cstate->dc_dimming.g_pcc,
+			       cstate->dc_dimming.b_pcc);
+		if (min_pcc < (MSM_DPU_PCC_IDENTITY >> 2))
+			return 2;
+	}
+
+	return 1;
 }
 
 static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc,
@@ -1322,14 +1336,15 @@ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 	_dpu_crtc_setup_cp_blocks(crtc, drm_atomic_get_old_crtc_state(state, crtc));
 
 	{
-		bool want_dither = dpu_crtc_want_dither(crtc);
+		u8 dither_mode = dpu_crtc_get_dither_mode(crtc);
 
 		if (drm_atomic_crtc_needs_modeset(crtc->state) ||
-		    dpu_crtc->applied_dc_dither != want_dither) {
-			dpu_crtc->applied_dc_dither = want_dither;
+		    dpu_crtc->applied_dc_dither != dither_mode) {
+			dpu_crtc->applied_dc_dither = dither_mode;
 			drm_for_each_encoder_mask(encoder, crtc->dev,
 						  crtc->state->encoder_mask)
-				dpu_encoder_set_dither(encoder, want_dither);
+				dpu_encoder_set_dither(encoder, dither_mode > 0,
+						       dither_mode > 1);
 		}
 	}
 
@@ -1942,7 +1957,7 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	dpu_crtc->enabled = false;
 	dpu_crtc->applied_dc_pcc = (struct msm_dpu_dc_dimming){};
 	dpu_crtc->applied_dc_gc = (struct msm_dpu_dc_dimming){};
-	dpu_crtc->applied_dc_dither = false;
+	dpu_crtc->applied_dc_dither = 0;
 
 	pending = atomic_xchg(&dpu_crtc->frame_pending, 0);
 	if (pending) {
@@ -1994,7 +2009,7 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
 	dpu_crtc->enabled = true;
 	dpu_crtc->applied_dc_pcc = (struct msm_dpu_dc_dimming){};
 	dpu_crtc->applied_dc_gc = (struct msm_dpu_dc_dimming){};
-	dpu_crtc->applied_dc_dither = false;
+	dpu_crtc->applied_dc_dither = 0;
 
 	if (!old_crtc_state->self_refresh_active) {
 		drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask)
@@ -3231,11 +3246,12 @@ int msm_dpu_set_dither(struct drm_connector *connector, bool enable)
 	kms = _dpu_crtc_get_kms(crtc);
 	WRITE_ONCE(kms->dither_enabled, enable);
 	if (crtc->state && crtc->state->active) {
-		bool want = dpu_crtc_want_dither(crtc);
+		u8 dither_mode = dpu_crtc_get_dither_mode(crtc);
 
-		to_dpu_crtc(crtc)->applied_dc_dither = want;
+		to_dpu_crtc(crtc)->applied_dc_dither = dither_mode;
 		drm_for_each_encoder_mask(encoder, dev, crtc->state->encoder_mask)
-			dpu_encoder_set_dither(encoder, want);
+			dpu_encoder_set_dither(encoder, dither_mode > 0,
+					       dither_mode > 1);
 	}
 	ret = 0;
 unlock:
