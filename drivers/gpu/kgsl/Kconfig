@@ -25,7 +25,7 @@ config QCOM_ADRENO_DEFAULT_GOVERNOR
 	default "msm-adreno-tz"
 
 config QCOM_KGSL_IDLE_TIMEOUT
-	int
+	int "Default KGSL GPU idle timeout in milliseconds"
 	default 58
 
 config QCOM_KGSL_CONTEXT_DEBUG
