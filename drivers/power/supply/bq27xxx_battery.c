@@ -2004,7 +2004,8 @@ static int bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 
 reschedule:
 	if (!di->removed && poll_interval > 0)
-		mod_delayed_work(system_power_efficient_wq, &di->work, poll_interval * HZ);
+		mod_delayed_work(system_freezable_power_efficient_wq,
+				 &di->work, poll_interval * HZ);
 	return ret;
 }
 
@@ -2585,7 +2586,7 @@ void bq27541_release_bus(struct power_supply *psy, struct device *owner,
 	kfree(di->bus_lease);
 	di->bus_lease = NULL;
 	if (!di->removed)
-		mod_delayed_work(system_power_efficient_wq, &di->work, 0);
+		mod_delayed_work(system_freezable_power_efficient_wq, &di->work, 0);
 }
 EXPORT_SYMBOL_GPL(bq27541_release_bus);
 
@@ -2594,7 +2595,7 @@ static void bq27xxx_external_power_changed(struct power_supply *psy)
 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
 
 	/* After charger plug in/out wait 0.5s for things to stabilize */
-	mod_delayed_work(system_power_efficient_wq, &di->work, HZ / 2);
+	mod_delayed_work(system_freezable_power_efficient_wq, &di->work, HZ / 2);
 }
 
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
@@ -2697,7 +2698,7 @@ static int bq27xxx_battery_resume(struct device *dev)
 	now = bq27xxx_cache_time(di);
 	if (poll_interval > 0 && time_before(now, di->last_update + 30 * HZ))
 		delay = di->last_update + 30 * HZ - now;
-	mod_delayed_work(system_power_efficient_wq, &di->work, delay);
+	mod_delayed_work(system_freezable_power_efficient_wq, &di->work, delay);
 	return 0;
 }
 #endif /* CONFIG_PM_SLEEP */
