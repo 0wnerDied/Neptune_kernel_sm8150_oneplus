@@ -361,7 +361,6 @@
 		cont_splash_mem: memory@9c000000 {
 			reg = <0 0x9c000000 0 0x02400000>;
 			iommu-addresses = <&mdss 0 0x9c000000 0 0x02400000>;
-			no-map;
 		};
 
 		wlan_iova_low: wlan-iova-low {
