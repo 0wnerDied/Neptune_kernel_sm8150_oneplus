@@ -10,10 +10,10 @@
 &guacamole_panel {
 	compatible = "samsung,s6e3fc2x01-oneplus-7";
 
-	/delete-property/ samsung,dc-floor-dbv;
-	/delete-property/ samsung,dc-min-pcc;
-	/delete-property/ samsung,dc-rgb-offset-ppm;
-	/delete-property/ samsung,dc-rgb-offset-60hz-ppm;
+	samsung,dc-floor-dbv = <260>;
+	samsung,dc-min-pcc = <5161>;
+	samsung,dc-rgb-offset-ppm = <31300 (-1300) 23500>;
+	samsung,dc-rgb-offset-60hz-ppm = <31300 (-1300) 23500>;
 };
 
 &mdss_dsi0_out {
