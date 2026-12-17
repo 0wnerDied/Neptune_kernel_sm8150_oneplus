@@ -438,11 +438,25 @@ void msm_mdss_register(void);
 void msm_mdss_unregister(void);
 void msm_mdss_enable_boot_irq(struct device *dev);
 void msm_mdss_release_boot_handoff(struct device *dev);
+int msm_mdss_set_dpu_idle(struct device *dev, bool idle);
+int msm_mdss_bus_get(struct device *dev);
+void msm_mdss_bus_put(struct device *dev);
 #else
 static inline void msm_mdss_register(void) {}
 static inline void msm_mdss_unregister(void) {}
 static inline void msm_mdss_enable_boot_irq(struct device *dev) {}
 static inline void msm_mdss_release_boot_handoff(struct device *dev) {}
+static inline int msm_mdss_set_dpu_idle(struct device *dev, bool idle)
+{
+	return 0;
+}
+
+static inline int msm_mdss_bus_get(struct device *dev)
+{
+	return 0;
+}
+
+static inline void msm_mdss_bus_put(struct device *dev) {}
 #endif
 
 #ifdef CONFIG_DEBUG_FS
