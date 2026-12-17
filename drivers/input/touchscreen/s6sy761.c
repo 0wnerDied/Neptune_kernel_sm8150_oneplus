@@ -156,6 +156,8 @@
 
 #define S6SY761_GESTURE_COORD_LEN	18
 #define S6SY761_WAKEUP_MS		500
+#define S6SY761_SINGLE_TAP_DELAY_MS	220
+#define S6SY761_SINGLE_TAP_WAKEUP_MS	350
 
 /* event register masks */
 #define S6SY761_MASK_TOUCH_STATE	0xc0 /* byte 0 */
@@ -304,6 +306,10 @@ struct s6sy761_data {
 	bool charge_detect;
 	spinlock_t coord_lock; /* Protect gesture coordinate string. */
 	char coord_buf[128];
+	spinlock_t single_tap_lock; /* Protect deferred single-tap gesture state. */
+	struct delayed_work single_tap_work;
+	struct s6sy761_gesture_info single_tap_info;
+	bool single_tap_pending;
 	ktime_t last_tap_time;
 	u16 last_tap_x;
 	u16 last_tap_y;
@@ -587,6 +593,48 @@ static void s6sy761_report_gesture_info(struct s6sy761_data *sdata,
 	s6sy761_emit_gesture_key(sdata->input, keycode);
 }
 
+static void s6sy761_cancel_single_tap(struct s6sy761_data *sdata)
+{
+	scoped_guard(spinlock, &sdata->single_tap_lock)
+		sdata->single_tap_pending = false;
+	cancel_delayed_work(&sdata->single_tap_work);
+}
+
+static void s6sy761_schedule_single_tap(struct s6sy761_data *sdata,
+					const struct s6sy761_gesture_info *info)
+{
+	scoped_guard(spinlock, &sdata->single_tap_lock) {
+		sdata->single_tap_info = *info;
+		sdata->single_tap_pending = true;
+	}
+	pm_wakeup_event(&sdata->client->dev, S6SY761_SINGLE_TAP_WAKEUP_MS);
+	mod_delayed_work(system_wq, &sdata->single_tap_work,
+			 msecs_to_jiffies(S6SY761_SINGLE_TAP_DELAY_MS));
+}
+
+static void s6sy761_single_tap_work_fn(struct work_struct *work)
+{
+	struct s6sy761_data *sdata =
+		container_of(to_delayed_work(work), struct s6sy761_data,
+			     single_tap_work);
+	struct s6sy761_gesture_info info;
+	bool emit;
+
+	scoped_guard(spinlock, &sdata->single_tap_lock) {
+		emit = sdata->single_tap_pending;
+		if (emit) {
+			info = sdata->single_tap_info;
+			sdata->single_tap_pending = false;
+		}
+	}
+	if (!emit || !READ_ONCE(sdata->panel_blanked) ||
+	    !READ_ONCE(sdata->gesture_master) ||
+	    READ_ONCE(sdata->gesture_switch))
+		return;
+
+	s6sy761_report_gesture_info(sdata, &info);
+}
+
 static void s6sy761_handle_doze_tap(struct s6sy761_data *sdata, const u8 *event)
 {
 	u32 tap_mask = BIT(S6SY761_GESTURE_SINGLE_TAP) |
@@ -670,6 +718,7 @@ static void s6sy761_handle_doze_tap(struct s6sy761_data *sdata, const u8 *event)
 			    delta_us < 500000 &&
 			    abs((int)x - (int)sdata->last_tap_x) < 150 &&
 			    abs((int)y - (int)sdata->last_tap_y) < 200) {
+				s6sy761_cancel_single_tap(sdata);
 				info.type = S6SY761_GESTURE_TYPE_DOUBLE_TAP;
 				sdata->has_last_tap = false;
 			} else {
@@ -677,6 +726,10 @@ static void s6sy761_handle_doze_tap(struct s6sy761_data *sdata, const u8 *event)
 				sdata->last_tap_x = x;
 				sdata->last_tap_y = y;
 				sdata->has_last_tap = true;
+				if (mask & BIT(S6SY761_GESTURE_SINGLE_TAP)) {
+					s6sy761_schedule_single_tap(sdata, &info);
+					break;
+				}
 			}
 		}
 
@@ -811,6 +864,7 @@ static void s6sy761_handle_gesture(struct s6sy761_data *sdata, const u8 *event)
 		if (sdata->has_last_tap && delta_us >= 0 && delta_us < 500000 &&
 		    abs((int)info.start.x - (int)sdata->last_tap_x) < 150 &&
 		    abs((int)info.start.y - (int)sdata->last_tap_y) < 200) {
+			s6sy761_cancel_single_tap(sdata);
 			info.type = S6SY761_GESTURE_TYPE_DOUBLE_TAP;
 			sdata->has_last_tap = false;
 		} else {
@@ -818,7 +872,13 @@ static void s6sy761_handle_gesture(struct s6sy761_data *sdata, const u8 *event)
 			sdata->last_tap_x = info.start.x;
 			sdata->last_tap_y = info.start.y;
 			sdata->has_last_tap = true;
+			if (mask & BIT(S6SY761_GESTURE_SINGLE_TAP)) {
+				s6sy761_schedule_single_tap(sdata, &info);
+				return;
+			}
 		}
+	} else if (info.type != S6SY761_GESTURE_TYPE_UNKNOWN) {
+		s6sy761_cancel_single_tap(sdata);
 	}
 
 	s6sy761_report_gesture_info(sdata, &info);
@@ -906,6 +966,7 @@ static void s6sy761_process_event(struct s6sy761_data *sdata, u8 *event,
 		    event[1] == S6SY761_INFO_TOUCH_HOLD &&
 		    event[2] <= 1) {
 			if (event[2]) {
+				s6sy761_cancel_single_tap(sdata);
 				sdata->doze_tap_valid = false;
 				sdata->has_last_tap = false;
 				pm_wakeup_event(&sdata->client->dev,
@@ -1376,6 +1437,7 @@ static int s6sy761_sync_gesture_switch(struct s6sy761_data *sdata)
 	if (!sdata->gesture_switch_pending)
 		return 0;
 
+	s6sy761_cancel_single_tap(sdata);
 	sdata->has_last_tap = false;
 	ret = s6sy761_write_u8(sdata, S6SY761_CMD_DISABLE_GESTURE,
 			       sdata->gesture_switch);
@@ -1409,6 +1471,7 @@ static void s6sy761_clear_runtime_state(struct s6sy761_data *sdata)
 	WRITE_ONCE(sdata->hold_armed, false);
 	WRITE_ONCE(sdata->lpwg_active, false);
 	sdata->sleep_active = false;
+	s6sy761_cancel_single_tap(sdata);
 	sdata->has_last_tap = false;
 	s6sy761_reset_doze_tap(sdata);
 	if (sdata->fingerprint)
@@ -1657,6 +1720,7 @@ static int s6sy761_panel_resume_locked(struct s6sy761_data *sdata, bool from_doz
 	if (!READ_ONCE(sdata->panel_blanked))
 		return 0;
 
+	s6sy761_cancel_single_tap(sdata);
 	if (sdata->suspended) {
 		sdata->has_last_tap = false;
 		sdata->skip_reset = false;
@@ -2659,6 +2723,7 @@ static int s6sy761_probe(struct i2c_client *client)
 				     "failed to request reset GPIO\n");
 
 	spin_lock_init(&sdata->coord_lock);
+	spin_lock_init(&sdata->single_tap_lock);
 	strscpy(sdata->coord_buf, "0,0:0,0:0,0:0,0:0,0:0,0:0,0\n",
 		sizeof(sdata->coord_buf));
 	sdata->panel_state = samsung_oneplus_panel_get_power_state();
@@ -2789,6 +2854,11 @@ static int s6sy761_probe(struct i2c_client *client)
 	if (err)
 		return err;
 
+	err = devm_delayed_work_autocancel(&client->dev, &sdata->single_tap_work,
+					   s6sy761_single_tap_work_fn);
+	if (err)
+		return err;
+
 	INIT_WORK(&sdata->recovery_work, s6sy761_recovery_work);
 	err = devm_request_threaded_irq(&client->dev, client->irq, NULL,
 					s6sy761_irq_handler,
@@ -2861,6 +2931,8 @@ static void s6sy761_remove(struct i2c_client *client)
 {
 	struct s6sy761_data *sdata = i2c_get_clientdata(client);
 
+	s6sy761_cancel_single_tap(sdata);
+	cancel_delayed_work_sync(&sdata->single_tap_work);
 	if (sdata->irq_wake_enabled) {
 		disable_irq_wake(client->irq);
 		sdata->irq_wake_enabled = false;
