@@ -684,8 +684,10 @@ static int elliptic_blob_get(struct snd_kcontrol *control, struct snd_ctl_elem_v
 	const struct elliptic_blob *blob = &elliptic_blobs[control->private_value];
 
 	guard(spinlock_irqsave)(&elliptic_data_lock);
-	if (!blob->ready)
-		return -ENODATA;
+	if (!blob->ready) {
+		memset(value->value.bytes.data, 0, blob->size);
+		return 0;
+	}
 	memcpy(value->value.bytes.data, blob->data, blob->size);
 	return 0;
 }
