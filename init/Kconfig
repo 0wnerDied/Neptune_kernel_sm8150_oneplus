@@ -554,9 +554,15 @@ config HAVE_ARCH_AUDITSYSCALL
 	bool
 
 config AUDITSYSCALL
-	def_bool y
+	bool "Enable system-call auditing support" if EXPERT
+	default y
 	depends on AUDIT && HAVE_ARCH_AUDITSYSCALL
 	select FSNOTIFY
+	help
+	  Enable system-call auditing hooks while retaining CONFIG_AUDIT
+	  for SELinux AVC logging. Disable under EXPERT to eliminate
+	  per-syscall auditing overhead when auditd syscall rules are
+	  not used.
 
 source "kernel/irq/Kconfig"
 source "kernel/time/Kconfig"
