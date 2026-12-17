@@ -266,12 +266,16 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		new_level = 0;
 		priv->gov.down_stay_cnt = 0;
 	} else if (eff >= urgent) {
-		u64 req_freq = div_u64((u64)cur_freq * eff, target);
-		int cap_level = level;
+		if (ewma >= target) {
+			u64 req_freq = div_u64((u64)cur_freq * eff, target);
+			int cap_level = level;
 
-		while (cap_level > 0 && table[cap_level] < req_freq)
-			cap_level--;
-		new_level = min(max(level - 2, 0), cap_level);
+			while (cap_level > 0 && table[cap_level] < req_freq)
+				cap_level--;
+			new_level = min(max(level - 2, 0), cap_level);
+		} else {
+			new_level = max(level - 1, 0);
+		}
 		priv->gov.down_stay_cnt = 0;
 	} else if (eff >= up && ewma >= target) {
 		u64 req_freq = div_u64((u64)cur_freq * max(eff, ewma), target);
