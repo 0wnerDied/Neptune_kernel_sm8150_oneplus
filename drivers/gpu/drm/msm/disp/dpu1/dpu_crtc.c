@@ -1892,6 +1892,7 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 			dpu_crtc_begin_frame(dpu_crtc, 1);
 			dpu_encoder_kickoff(encoder);
 			dpu_encoder_start_frame_done_timer(encoder);
+			sm8150_touch_frame_kick();
 		}
 	}
 

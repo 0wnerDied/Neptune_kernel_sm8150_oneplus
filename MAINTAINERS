@@ -20485,6 +20485,7 @@ F:	Documentation/ABI/testing/sysfs-pwr-on-off-reason
 F:	drivers/soc/qcom/oneplus-ice-memory.c
 F:	drivers/soc/qcom/oneplus-rq-stats.c
 F:	drivers/soc/qcom/oneplus-sm8150.c
+F:	drivers/soc/qcom/sm8150-touch-boost.c
 F:	drivers/usb/gadget/function/f_cdev.c
 F:	include/linux/oneplus/sm8150.h
 F:	scripts/oneplus/ice-vintf/

@@ -101,4 +101,23 @@ static inline void oneplus_sm8150_dpu_read_roi_state(u64 *roi_gen,
 }
 #endif
 
+#if IS_ENABLED(CONFIG_ARCH_QCOM)
+extern bool sm8150_boost_active;
+void sm8150_touch_frame_kick(void);
+void sm8150_wake_transition_boost(unsigned int duration_ms);
+
+static inline bool sm8150_interaction_active(void)
+{
+	return unlikely(READ_ONCE(sm8150_boost_active));
+}
+#else
+static inline void sm8150_touch_frame_kick(void) {}
+static inline void sm8150_wake_transition_boost(unsigned int duration_ms) {}
+
+static inline bool sm8150_interaction_active(void)
+{
+	return false;
+}
+#endif
+
 #endif
