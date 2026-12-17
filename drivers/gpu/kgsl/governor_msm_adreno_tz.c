@@ -16,9 +16,11 @@
 static DEFINE_SPINLOCK(sample_lock);
 static DEFINE_SPINLOCK(suspend_lock);
 /*
- * FLOOR is 5msec (two samples per 90Hz frame).
+ * Sample across one full display frame (~11.1ms at 90Hz, ~16.7ms at 60Hz)
+ * so intra-frame bursts do not alias to inflated utilization.
  */
-#define FLOOR		        5000
+#define FLOOR_90HZ		10000
+#define FLOOR_60HZ		15000
 /*
  * MIN_BUSY is 1 msec for the sample to be evaluated.
  */
@@ -179,7 +181,8 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	int level, new_level, max_level;
 	int context_count = 0;
 	unsigned long cur_freq;
-	u64 total_time, busy_time, raw_permil;
+	bool high_refresh;
+	u64 total_time, busy_time, raw_permil, floor_us;
 	u32 eff, ewma, target, up, urgent;
 
 	if (!priv)
@@ -204,15 +207,18 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	if (stats->private_data)
 		context_count = *((int *)stats->private_data);
 
+	high_refresh = oneplus_panel_get_refresh_rate() >= 90;
+	floor_us = high_refresh ? FLOOR_90HZ : FLOOR_60HZ;
+
 	/*
 	 * Do not waste CPU cycles running this algorithm if
-	 * the GPU just started, or if less than FLOOR time
+	 * the GPU just started, or if less than floor_us time
 	 * has passed since the last run, or the GPU hasn't been
 	 * busier than MIN_BUSY (unless CEILING elapsed), or there
 	 * is only 1 power level.
 	 */
 	if (stats->total_time == 0 ||
-	    priv->bin.total_time < FLOOR ||
+	    priv->bin.total_time < floor_us ||
 	    ((u64)priv->bin.busy_time < MIN_BUSY &&
 	     priv->bin.total_time < CEILING) ||
 	    devfreq->profile->max_state <= 1) {
@@ -243,7 +249,7 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		ewma = (eff + ewma * 3) >> 2;
 	priv->gov.ewma_util_permil = ewma;
 
-	if (oneplus_panel_get_refresh_rate() >= 90) {
+	if (high_refresh) {
 		target = 650;
 		up = 760;
 		urgent = 880;
