@@ -70,11 +70,6 @@
 			no-map;
 		};
 
-		mtp_mem: mtp_mem@ac300000 {
-			reg = <0 0xac300000 0 0xb00000>;
-			no-map;
-		};
-
 		rmtfs_mem: memory@f2900000 {
 			compatible = "qcom,rmtfs-mem";
 			reg = <0 0xf2900000 0 0x202000>;
