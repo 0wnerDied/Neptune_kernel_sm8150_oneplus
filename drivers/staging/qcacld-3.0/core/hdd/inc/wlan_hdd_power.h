@@ -627,4 +627,17 @@ QDF_STATUS wlan_hdd_get_ani_level(struct hdd_adapter *adapter,
 				  uint32_t *parsed_freqs,
 				  uint8_t num_freqs);
 #endif /* FEATURE_ANI_LEVEL_REQUEST */
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+int hdd_wlan_register_panel_notifier(struct hdd_context *hdd_ctx);
+void hdd_wlan_unregister_panel_notifier(struct hdd_context *hdd_ctx);
+#else
+static inline int hdd_wlan_register_panel_notifier(struct hdd_context *hdd_ctx)
+{
+	return 0;
+}
+
+static inline void
+hdd_wlan_unregister_panel_notifier(struct hdd_context *hdd_ctx) {}
+#endif
+
 #endif /* __WLAN_HDD_POWER_H */
