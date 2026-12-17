@@ -300,6 +300,9 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
 			goto dma_free;
 		}
 
+		if (IS_IRIS1(core) && inst->session_type == VIDC_SESSION_TYPE_ENC)
+			dev_info(dev, "iris1 enc intbuf type=%#x da=%pad size=%zu\n",
+				 buf->type, &buf->da, buf->size);
 		list_add_tail(&buf->list, &inst->internalbufs);
 	}
 

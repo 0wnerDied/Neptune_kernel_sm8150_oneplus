@@ -971,8 +971,8 @@ static int venus_sys_set_idle_message(struct venus_hfi_device *hdev,
 	return venus_iface_cmdq_write(hdev, pkt, false);
 }
 
-static int venus_sys_set_power_control(struct venus_hfi_device *hdev,
-				       bool enable)
+static int venus_sys_set_power_control_nolock(struct venus_hfi_device *hdev,
+					      bool enable)
 {
 	struct hfi_sys_set_property_pkt *pkt;
 	u8 packet[IFACEQ_VAR_SMALL_PKT_SIZE];
@@ -981,7 +981,19 @@ static int venus_sys_set_power_control(struct venus_hfi_device *hdev,
 
 	pkt_sys_power_control(pkt, enable);
 
-	return venus_iface_cmdq_write(hdev, pkt, false);
+	return venus_iface_cmdq_write_nolock(hdev, pkt, false);
+}
+
+static int venus_sys_set_power_control(struct venus_hfi_device *hdev,
+				       bool enable)
+{
+	int ret;
+
+	mutex_lock(&hdev->lock);
+	ret = venus_sys_set_power_control_nolock(hdev, enable);
+	mutex_unlock(&hdev->lock);
+
+	return ret;
 }
 
 static int venus_sys_set_ubwc_config(struct venus_hfi_device *hdev)
@@ -1149,35 +1161,10 @@ static void venus_sfr_print(struct venus_hfi_device *hdev)
 	dev_err_ratelimited(dev, "SFR message from FW: %s\n", sfr->data);
 }
 
-static void venus_iris1_noc_dump(struct venus_core *core, u32 noc_base,
-				 const char *name)
-{
-	void __iomem *base = core->base + noc_base;
-
-	if (!readl(base + IRIS1_NOC_ERR_ERRVLD_LOW))
-		return;
-
-	dev_err_ratelimited(core->dev,
-		"%s NoC error: swid=%#x/%#x mainctl=%#x log0=%#x/%#x log1=%#x/%#x log2=%#x/%#x log3=%#x/%#x\n",
-		name,
-		readl(base + IRIS1_NOC_ERR_SWID_LOW),
-		readl(base + IRIS1_NOC_ERR_SWID_HIGH),
-		readl(base + IRIS1_NOC_ERR_MAINCTL_LOW),
-		readl(base + IRIS1_NOC_ERR_ERRLOG0_LOW),
-		readl(base + IRIS1_NOC_ERR_ERRLOG0_HIGH),
-		readl(base + IRIS1_NOC_ERR_ERRLOG1_LOW),
-		readl(base + IRIS1_NOC_ERR_ERRLOG1_HIGH),
-		readl(base + IRIS1_NOC_ERR_ERRLOG2_LOW),
-		readl(base + IRIS1_NOC_ERR_ERRLOG2_HIGH),
-		readl(base + IRIS1_NOC_ERR_ERRLOG3_LOW),
-		readl(base + IRIS1_NOC_ERR_ERRLOG3_HIGH));
-}
-
 static void venus_process_msg_sys_error(struct venus_hfi_device *hdev,
 					void *packet)
 {
 	struct hfi_msg_event_notify_pkt *event_pkt = packet;
-	struct venus_core *core = hdev->core;
 
 	if (event_pkt->event_id != HFI_EVENT_SYS_ERROR)
 		return;
@@ -1185,10 +1172,6 @@ static void venus_process_msg_sys_error(struct venus_hfi_device *hdev,
 	venus_set_state(hdev, VENUS_STATE_DEINIT);
 
 	venus_sfr_print(hdev);
-	if (IS_IRIS1(core)) {
-		venus_iris1_noc_dump(core, IRIS1_VCODEC0_NOC_BASE, "VCODEC0");
-		venus_iris1_noc_dump(core, IRIS1_CVP_NOC_BASE, "CVP");
-	}
 }
 
 static irqreturn_t venus_isr_thread(struct venus_core *core)
@@ -1438,6 +1421,16 @@ static int venus_session_flush(struct venus_inst *inst, u32 flush_mode)
 
 static int venus_session_start(struct venus_inst *inst)
 {
+	struct venus_core *core = inst->core;
+
+	if (IS_IRIS1(core) && inst->session_type == VIDC_SESSION_TYPE_ENC)
+		dev_info(core->dev,
+			 "iris1 enc start: %ux%u vcodec0_pwr=%#x cvp_pwr=%#x hwmode=%#x llcc=%#x\n",
+			 inst->out_width, inst->out_height,
+			 readl(core->wrapper_base + WRAPPER_VCODEC0_MMCC_POWER_STATUS),
+			 readl(core->wrapper_base + WRAPPER_CVP_MMCC_POWER_STATUS),
+			 core->iris1_hwmode, core->iris1_llcc_active);
+
 	return venus_session_cmd(inst, HFI_CMD_SESSION_START, true);
 }
 
@@ -1627,6 +1620,10 @@ static int venus_resume(struct venus_core *core)
 
 	ret = venus_power_on(hdev);
 	if (!ret && hdev->state == VENUS_STATE_INIT) {
+		if (IS_IRIS1(core) &&
+		    venus_sys_set_power_control_nolock(hdev, venus_fw_low_power_mode))
+			dev_warn(core->dev,
+				 "failed to restore hw power collapse\n");
 		if (venus_set_cache_nolock(hdev))
 			dev_warn(core->dev,
 				 "failed to restore video cache slices\n");
