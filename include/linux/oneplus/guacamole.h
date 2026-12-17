@@ -49,4 +49,21 @@ int guacamole_select_tbus(struct device_node *parent);
 struct clk;
 int guacamole_ipa_set_qos(struct device *dev, struct clk *core);
 
+#if IS_ENABLED(CONFIG_ARCH_QCOM)
+extern bool guacamole_boost_active;
+void guacamole_touch_frame_kick(void);
+
+static inline bool guacamole_interaction_active(void)
+{
+	return unlikely(READ_ONCE(guacamole_boost_active));
+}
+#else
+static inline void guacamole_touch_frame_kick(void) {}
+
+static inline bool guacamole_interaction_active(void)
+{
+	return false;
+}
+#endif
+
 #endif
