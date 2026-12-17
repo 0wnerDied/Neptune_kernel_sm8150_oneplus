@@ -3130,10 +3130,6 @@ static int samsung_oneplus_seamless_switch(void *data,
 		}
 	}
 
-	ret = samsung_oneplus_dsc_send_pps_hs(ctx);
-	if (ret < 0)
-		return ret;
-
 	WRITE_ONCE(ctx->control_display, new_ctrl);
 	samsung_oneplus_publish_vrefresh(ctx, vrefresh);
 	return 0;
