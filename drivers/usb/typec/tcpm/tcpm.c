@@ -9735,6 +9735,8 @@ static int devm_tcpm_psy_register(struct tcpm_port *port)
 
 	psy_cfg.drv_data = port;
 	psy_cfg.fwnode = dev_fwnode(port->dev);
+	psy_cfg.internal = port->tcpc->internal_psy;
+	psy_cfg.no_wakeup_source = port->tcpc->internal_psy;
 	psy_name = devm_kzalloc(port->dev, psy_name_len, GFP_KERNEL);
 	if (!psy_name)
 		return -ENOMEM;
