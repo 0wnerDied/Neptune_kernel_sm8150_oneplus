@@ -6,6 +6,7 @@
 #include <linux/bits.h>
 #include <linux/cpu.h>
 #include <linux/interconnect.h>
+#include <linux/kernel_stat.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -26,6 +27,7 @@
 #define MEMLAT_EV_INST		BIT(1)
 #define MEMLAT_EV_MISS(slot)	BIT(2 + (slot))
 #define MEMLAT_CACHE_US		4000
+#define MEMLAT_MIN_ACTIVE_US	1000
 
 enum memlat_miss_slot {
 	MEMLAT_SLOT_L2D,
@@ -39,6 +41,7 @@ struct memlat_core_snap {
 	u64 instructions;
 	u64 misses[MEMLAT_SLOT_COUNT];
 	s64 usec;
+	u64 idle_usec;
 	u8 valid_mask;
 };
 
@@ -57,6 +60,8 @@ struct memlat_core {
 struct memlat_cpu {
 	struct memlat_core *core;
 	struct memlat_sample prev;
+	u64 prev_idle_usec;
+	bool was_idle;
 };
 
 struct arm_memlat {
@@ -141,6 +146,7 @@ static int memlat_online(unsigned int cpu, struct hlist_node *node)
 	}
 	lat->cpu[cpu].core = core;
 	lat->cpu[cpu].prev.usec = 0;
+	lat->cpu[cpu].was_idle = false;
 	return 0;
 
 put_inst:
@@ -184,6 +190,7 @@ static int memlat_offline(unsigned int cpu, struct hlist_node *node)
 		}
 		c->core = NULL;
 		c->prev.usec = 0;
+		c->was_idle = false;
 		if (!--core->users) {
 			cycles = core->cycles;
 			core->cycles = NULL;
@@ -204,6 +211,7 @@ static void memlat_read_core(void *arg)
 {
 	struct memlat_core *core = arg;
 	struct memlat_core_snap snap = {};
+	int cpu = smp_processor_id();
 	unsigned int i;
 
 	if (core->cycles &&
@@ -218,6 +226,8 @@ static void memlat_read_core(void *arg)
 			snap.valid_mask |= MEMLAT_EV_MISS(i);
 	}
 	snap.usec = ktime_to_us(ktime_get());
+	snap.idle_usec = get_cpu_idle_time_us(cpu, NULL) +
+			 get_cpu_iowait_time_us(cpu, NULL);
 	core->snap = snap;
 }
 
@@ -246,13 +256,21 @@ static void memlat_sample_cpu(struct memlat_monitor *mon, int cpu, struct memlat
 	struct memlat_cpu *c = &lat->cpu[cpu];
 	struct memlat_core_snap snap;
 	struct memlat_sample now = {};
+	s64 delta_wall, max_delta_us;
 
-	if (mon->reset)
+	if (mon->reset) {
 		c->prev.usec = 0;
-	if (!c->core || idle_cpu(cpu))
+		c->was_idle = false;
+	}
+	if (!c->core)
 		return;
+	if (idle_cpu(cpu)) {
+		c->was_idle = true;
+		return;
+	}
 	if (!memlat_get_snap(c->core, cpu, lat->ev_mask, &snap)) {
 		c->prev.usec = 0;
+		c->was_idle = false;
 		return;
 	}
 
@@ -263,17 +281,42 @@ static void memlat_sample_cpu(struct memlat_monitor *mon, int cpu, struct memlat
 		now.misses = snap.misses[lat->miss_slot];
 	}
 
-	if (c->prev.usec && now.usec > c->prev.usec &&
-	    now.cycles >= c->prev.cycles &&
-	    (lat->mon.compute ||
-	     (now.instructions >= c->prev.instructions &&
-	      now.misses >= c->prev.misses))) {
-		s->usec = now.usec - c->prev.usec;
+	if (!c->prev.usec || now.cycles < c->prev.cycles ||
+	    (!lat->mon.compute &&
+	     (now.instructions < c->prev.instructions || now.misses < c->prev.misses))) {
+		c->prev = now;
+		c->prev_idle_usec = snap.idle_usec;
+		c->was_idle = false;
+		return;
+	}
+
+	delta_wall = now.usec - c->prev.usec;
+	if (delta_wall <= 0)
+		return;
+
+	max_delta_us = max_t(s64, 2LL * READ_ONCE(lat->profile.polling_ms) * USEC_PER_MSEC,
+			     25000LL);
+	if (c->was_idle || delta_wall > max_delta_us) {
+		s64 active_usec = 0;
+
+		if (snap.idle_usec >= c->prev_idle_usec)
+			active_usec = delta_wall - (s64)(snap.idle_usec - c->prev_idle_usec);
+		if (active_usec >= MEMLAT_MIN_ACTIVE_US && active_usec <= max_delta_us) {
+			s->usec = active_usec;
+			s->cycles = now.cycles - c->prev.cycles;
+			s->instructions = now.instructions - c->prev.instructions;
+			s->misses = now.misses - c->prev.misses;
+		}
+	} else {
+		s->usec = delta_wall;
 		s->cycles = now.cycles - c->prev.cycles;
 		s->instructions = now.instructions - c->prev.instructions;
 		s->misses = now.misses - c->prev.misses;
 	}
+
 	c->prev = now;
+	c->prev_idle_usec = snap.idle_usec;
+	c->was_idle = false;
 }
 
 static int memlat_set_freq(struct device *dev, unsigned long *freq, u32 flags)
