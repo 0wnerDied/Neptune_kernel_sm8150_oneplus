@@ -511,6 +511,8 @@ u32 venus_msm_buffer_flags(u32 flags, u32 hfi_flags)
 		flags |= VIDC_MSM_BUF_FLAG_CODECCONFIG;
 	if (hfi_flags & HFI_BUFFERFLAG_READONLY)
 		flags |= VIDC_MSM_BUF_FLAG_READONLY;
+	if (hfi_flags & HFI_BUFFERFLAG_DATACORRUPT)
+		flags |= VIDC_MSM_BUF_FLAG_DATACORRUPT;
 	if (hfi_flags & HFI_BUFFERFLAG_DROP_FRAME)
 		flags |= VIDC_MSM_BUF_FLAG_DROP_FRAME;
 	return flags;

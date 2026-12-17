@@ -1725,7 +1725,7 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 				inst->codec_state = VENUS_DEC_STATE_STOPPED;
 			}
 		} else {
-			if (!bytesused)
+			if (!bytesused && !inst->core->msm_vidc)
 				state = VB2_BUF_STATE_ERROR;
 		}
 	} else {
@@ -1737,11 +1737,12 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 	if (hfi_flags & HFI_BUFFERFLAG_READONLY)
 		venus_helper_acquire_buf_ref(vbuf);
 
-	if (hfi_flags & HFI_BUFFERFLAG_DATACORRUPT)
+	if ((hfi_flags & HFI_BUFFERFLAG_DATACORRUPT) && !inst->core->msm_vidc)
 		state = VB2_BUF_STATE_ERROR;
 
 	if (hfi_flags & HFI_BUFFERFLAG_DROP_FRAME) {
-		state = VB2_BUF_STATE_ERROR;
+		if (!inst->core->msm_vidc)
+			state = VB2_BUF_STATE_ERROR;
 		vb2_set_plane_payload(vb, 0, 0);
 		vb->timestamp = 0;
 	}
