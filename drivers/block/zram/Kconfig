@@ -162,3 +162,13 @@ config ZRAM_ANDROID_IOCTL
 	 on a target process's virtual memory areas (VMAs) in zram. Then we can
 	 invoke the corresponding operations like writeback the compressed
 	 pages into the backing device.
+
+config ZRAM_DEDUP
+	bool "Inline CRC32C deduplication for zram"
+	depends on ZRAM
+	select CRC32
+	help
+	  Enable inline lock-sharded hardware-CRC32C deduplication of
+	  identical compressed and huge pages stored in zram. Duplicate
+	  objects are verified byte-for-byte before sharing their zsmalloc
+	  handle, reducing physical RAM usage without background scanning.
