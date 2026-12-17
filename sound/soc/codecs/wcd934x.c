@@ -2125,6 +2125,35 @@ static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai, u8 rate_val)
 	return 0;
 }
 
+static void wcd934x_slim_set_port_int(struct wcd934x_codec *wcd,
+				      unsigned long ports, bool enable)
+{
+	unsigned short en_reg, clr_reg;
+	int port, port_num;
+
+	for_each_set_bit(port, &ports, SLIM_DEVICE_MAX_PORTS) {
+		if (port >= WCD934X_RX_START) {
+			port_num = port - WCD934X_RX_START;
+			en_reg = WCD934X_SLIM_PGD_PORT_INT_EN0 + (port_num / 8);
+			clr_reg = WCD934X_SLIM_PGD_PORT_INT_CLR_RX_0 + (port_num / 8);
+		} else {
+			port_num = port;
+			en_reg = WCD934X_SLIM_PGD_PORT_INT_TX_EN0 + (port_num / 8);
+			clr_reg = WCD934X_SLIM_PGD_PORT_INT_CLR_TX_0 + (port_num / 8);
+		}
+
+		if (enable) {
+			regmap_write(wcd->if_regmap, clr_reg, BIT(port_num % 8));
+			regmap_update_bits(wcd->if_regmap, en_reg,
+					   BIT(port_num % 8), BIT(port_num % 8));
+		} else {
+			regmap_update_bits(wcd->if_regmap, en_reg,
+					   BIT(port_num % 8), 0);
+			regmap_write(wcd->if_regmap, clr_reg, BIT(port_num % 8));
+		}
+	}
+}
+
 static int wcd934x_slim_enable_ports(struct wcd934x_codec *wcd,
 				     unsigned long ports, int direction)
 {
@@ -2355,10 +2384,12 @@ static int wcd934x_slim_stop(struct wcd934x_codec *wcd,
 	if (!dai_data->stream_enabled)
 		return 0;
 
+	wcd934x_slim_set_port_int(wcd, cfg->port_mask, false);
 	port_ret = wcd934x_slim_disable_ports(wcd, cfg->port_mask,
 					      cfg->direction);
 	ret = slim_stream_disable(dai_data->sruntime);
 	slim_stream_unprepare(dai_data->sruntime);
+	wcd934x_slim_set_port_int(wcd, cfg->port_mask, false);
 	dai_data->stream_enabled = false;
 	return ret ?: port_ret;
 }
@@ -2431,6 +2462,7 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 			return ret;
 		}
 
+		wcd934x_slim_set_port_int(wcd, cfg->port_mask, true);
 		dai_data->stream_enabled = true;
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
@@ -2830,6 +2862,8 @@ static irqreturn_t wcd934x_slim_irq_handler(int irq, void *data)
 				reg = WCD934X_SLIM_PGD_PORT_INT_TX_EN0 +
 					(port_id / 8);
 			regmap_read(wcd->if_regmap, reg, &int_val);
+			if (!(int_val & BIT(j % 8)))
+				continue;
 		}
 
 		if (val & WCD934X_SLIM_IRQ_OVERFLOW)
@@ -4924,29 +4958,18 @@ static int wcd934x_add_board_controls(struct snd_soc_component *component)
 					      ARRAY_SIZE(wcd934x_default_hph_controls));
 }
 
-static void wcd934x_codec_enable_int_port(struct wcd_slim_codec_dai_data *dai,
-					  struct snd_soc_component *component)
+static void wcd934x_codec_set_int_port(struct wcd_slim_codec_dai_data *dai,
+				       struct snd_soc_component *component,
+				       bool enable)
 {
-	int port_num = 0;
-	unsigned short reg = 0;
-	unsigned int val = 0;
 	struct wcd934x_codec *wcd = dev_get_drvdata(component->dev);
 	struct wcd934x_slim_ch *ch;
+	unsigned long ports = 0;
 
-	list_for_each_entry(ch, &dai->slim_ch_list, list) {
-		if (ch->port >= WCD934X_RX_START) {
-			port_num = ch->port - WCD934X_RX_START;
-			reg = WCD934X_SLIM_PGD_PORT_INT_EN0 + (port_num / 8);
-		} else {
-			port_num = ch->port;
-			reg = WCD934X_SLIM_PGD_PORT_INT_TX_EN0 + (port_num / 8);
-		}
+	list_for_each_entry(ch, &dai->slim_ch_list, list)
+		ports |= BIT(ch->port);
 
-		regmap_read(wcd->if_regmap, reg, &val);
-		if (!(val & BIT(port_num % 8)))
-			regmap_write(wcd->if_regmap, reg,
-				     val | BIT(port_num % 8));
-	}
+	wcd934x_slim_set_port_int(wcd, ports, enable);
 }
 
 static int wcd934x_codec_enable_slim(struct snd_soc_dapm_widget *w,
@@ -4958,7 +4981,10 @@ static int wcd934x_codec_enable_slim(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
-		wcd934x_codec_enable_int_port(dai, comp);
+		wcd934x_codec_set_int_port(dai, comp, true);
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		wcd934x_codec_set_int_port(dai, comp, false);
 		break;
 	}
 
@@ -6404,7 +6430,7 @@ static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
 			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_AIF_OUT_E("AIF4 MAD", "AIF4 MAD TX", 0, SND_SOC_NOPM,
 			       AIF4_MAD_TX, 0, wcd934x_codec_enable_slim,
-			       SND_SOC_DAPM_POST_PMU),
+			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_MIXER("AIF4_MAD Mixer", SND_SOC_NOPM, AIF4_MAD_TX, 0,
 			   aif4_mad_mixer, ARRAY_SIZE(aif4_mad_mixer)),
 
