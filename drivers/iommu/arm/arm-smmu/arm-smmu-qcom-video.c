@@ -42,7 +42,7 @@ static const struct qcom_video_profile sm8150_video_profiles[] = {
 		.parent = "qcom,sm8150-venus",
 		.type = QCOM_SECURE_BUFFER_NONPIXEL,
 		.sid = 0x2304, .mask = 0x60,
-		.iova_start = 0x01000000, .iova_end = 0x257fffff,
+		.iova_start = 0x01000000, .iova_end = 0x247fffff,
 	}, {
 		.compatible = "qcom,sm8150-dpu-protected",
 		.parent = "qcom,sm8150-mdss",
@@ -334,9 +334,12 @@ int qcom_video_domain_init(struct arm_smmu_domain *domain,
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot share protected page tables\n");
 
-	/* A 32-bit, 4 KiB LPAE table gives the firmware its fixed IOVA layout. */
+	/*
+	 * Match the 3-level 4 KiB apps SMMU layout (<= 39-bit IAS) so the PGD
+	 * stays a single 4 KiB page and receives a full cache clean.
+	 */
 	cfg->pgsize_bitmap = SZ_4K;
-	cfg->ias = 32;
+	cfg->ias = min(cfg->ias, 39U);
 	cfg->alloc = qcom_video_pgtable_alloc;
 	cfg->free = qcom_video_pgtable_free;
 	domain->domain.geometry.aperture_start = profile->iova_start;
