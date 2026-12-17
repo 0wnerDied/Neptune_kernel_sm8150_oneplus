@@ -1102,9 +1102,11 @@ static void samsung_oneplus_init_dc_lut(struct samsung_oneplus_dsc *ctx,
 					struct device *dev)
 {
 	static const s32 default_rgb_offset_ppm[3] = { 47000, -2000, 35300 };
+	static const s32 default_60hz_offset_ppm[3] = { 31300, -1300, 23500 };
 	u32 val, raw_offsets[3];
 
-	ctx->dc_floor_dbv = SAMSUNG_ONEPLUS_DEFAULT_DC_FLOOR;
+	ctx->dc_floor_dbv = ctx->s6e3fc2x01 ? SAMSUNG_ONEPLUS_MIN_DC_FLOOR :
+					     SAMSUNG_ONEPLUS_DEFAULT_DC_FLOOR;
 	if (!of_property_read_u32(dev->of_node, "samsung,dc-floor-dbv", &val))
 		ctx->dc_floor_dbv = clamp_t(u32, val,
 					    SAMSUNG_ONEPLUS_MIN_DC_FLOOR,
@@ -1123,7 +1125,8 @@ static void samsung_oneplus_init_dc_lut(struct samsung_oneplus_dsc *ctx,
 					-SAMSUNG_ONEPLUS_MAX_RGB_OFFSET_PPM,
 					SAMSUNG_ONEPLUS_MAX_RGB_OFFSET_PPM);
 	} else {
-		memcpy(ctx->dc_rgb_offset_ppm, default_rgb_offset_ppm,
+		memcpy(ctx->dc_rgb_offset_ppm,
+		       ctx->s6e3fc2x01 ? default_60hz_offset_ppm : default_rgb_offset_ppm,
 		       sizeof(ctx->dc_rgb_offset_ppm));
 	}
 
@@ -1212,7 +1215,8 @@ static struct msm_dpu_dc_dimming samsung_oneplus_dc_target(struct samsung_oneplu
 
 	floor = samsung_oneplus_dc_effective_floor(ctx);
 	samsung_oneplus_rebuild_dc_lut_locked(ctx, floor);
-	hz90 = vrefresh ? (vrefresh >= 75) : (ctx->control_display == 0x30);
+	hz90 = !ctx->s6e3fc2x01 &&
+	       (vrefresh ? (vrefresh >= 75) : (ctx->control_display == 0x30));
 
 	return (struct msm_dpu_dc_dimming) {
 		.enable = true,
@@ -3325,7 +3329,7 @@ static void samsung_oneplus_dsc_connector_attrs(struct samsung_oneplus_dsc *ctx,
 		ctx->connector_attrs[attrs++] = &ctx->notify_dim_attr.attr;
 		ctx->connector_attrs[attrs++] = &ctx->notify_fppress_attr.attr;
 	}
-	if (!ctx->s6e3fc2x01 && IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DC_DIMMING) &&
+	if (IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DC_DIMMING) &&
 	    !msm_dpu_register_dc_dimming_panel(connector, &samsung_oneplus_dc_ops, ctx)) {
 		ctx->dc_registered = true;
 		ctx->connector_attrs[attrs++] = &ctx->dimlayer_bl_en_attr.attr;
@@ -4533,8 +4537,7 @@ static int samsung_oneplus_dsc_probe(struct mipi_dsi_device *dsi)
 
 	ctx->dsi = dsi;
 	ctx->s6e3fc2x01 = of_device_is_compatible(dev->of_node, "samsung,s6e3fc2x01-oneplus-7");
-	if (!ctx->s6e3fc2x01)
-		samsung_oneplus_init_dc_lut(ctx, dev);
+	samsung_oneplus_init_dc_lut(ctx, dev);
 	mutex_init(&ctx->io_lock);
 	mutex_init(&ctx->sysfs_lock);
 	mutex_init(&ctx->dc_request_lock);
