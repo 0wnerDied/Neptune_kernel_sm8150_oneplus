@@ -1955,6 +1955,13 @@ struct hdd_context {
 	bool runtime_pm_prevented;
 	qdf_spinlock_t pm_qos_lock;
 #endif
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+	struct notifier_block panel_notifier;
+	struct work_struct panel_work;
+	struct mutex panel_offload_lock; /* serializes panel offload state */
+	atomic_t panel_state;
+	bool panel_offload_active;
+#endif
 	/* number of rf chains supported by target */
 	uint32_t  num_rf_chains;
 	/* Is htTxSTBC supported by target */

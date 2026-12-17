@@ -3640,8 +3640,14 @@ static int hdd_register_notifiers(struct hdd_context *hdd_ctx)
 	if (ret)
 		goto unregister_nud_notifier;
 
+	ret = hdd_wlan_register_panel_notifier(hdd_ctx);
+	if (ret)
+		goto unregister_pm_qos_notifier;
+
 	return 0;
 
+unregister_pm_qos_notifier:
+	hdd_wlan_unregister_pm_qos_notifier(hdd_ctx);
 unregister_nud_notifier:
 	hdd_nud_unregister_netevent_notifier(hdd_ctx);
 unregister_inetaddr_notifier:
@@ -8694,6 +8700,7 @@ void hdd_set_disconnect_status(struct hdd_adapter *adapter, bool status)
  */
 void hdd_unregister_notifiers(struct hdd_context *hdd_ctx)
 {
+	hdd_wlan_unregister_panel_notifier(hdd_ctx);
 	hdd_wlan_unregister_pm_qos_notifier(hdd_ctx);
 	hdd_nud_unregister_netevent_notifier(hdd_ctx);
 	hdd_wlan_unregister_ip6_notifier(hdd_ctx);

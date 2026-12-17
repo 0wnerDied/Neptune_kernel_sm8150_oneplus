@@ -25,6 +25,7 @@
 
 /* Include files */
 
+#include <drm/panel-samsung-oneplus.h>
 #include <linux/pm.h>
 #include <linux/wait.h>
 #include <linux/cpu.h>
@@ -40,6 +41,7 @@
 #include <mac_init_api.h>
 #include <wlan_qct_sys.h>
 #include <wlan_hdd_main.h>
+#include "wlan_hdd_object_manager.h"
 #include <wlan_hdd_assoc.h>
 #include <wlan_nlink_srv.h>
 #include <wlan_hdd_misc.h>
@@ -1184,6 +1186,44 @@ static void hdd_update_conn_state_mask(struct hdd_adapter *adapter,
 		*conn_state_mask |= (1 << adapter->vdev_id);
 }
 
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+static void hdd_reset_panel_modulated_dtim(struct hdd_context *hdd_ctx,
+					   wlan_net_dev_ref_dbgid dbgid)
+{
+	struct hdd_adapter *adapter = NULL, *next_adapter = NULL;
+
+	mutex_lock(&hdd_ctx->panel_offload_lock);
+	if (!hdd_ctx->panel_offload_active)
+		goto out;
+
+	if (hdd_ctx->psoc) {
+		hdd_for_each_adapter_dev_held_safe(hdd_ctx, adapter,
+						   next_adapter, dbgid) {
+			struct wlan_objmgr_vdev *vdev;
+
+			if (wlan_hdd_validate_vdev_id(adapter->vdev_id) ||
+			    adapter->device_mode != QDF_STA_MODE) {
+				hdd_adapter_dev_put_debug(adapter, dbgid);
+				continue;
+			}
+
+			vdev = hdd_objmgr_get_vdev(adapter);
+			if (vdev) {
+				if (ucfg_pmo_is_vdev_connected(vdev))
+					ucfg_pmo_config_modulated_dtim(vdev, 1);
+				hdd_objmgr_put_vdev(vdev);
+			}
+
+			hdd_adapter_dev_put_debug(adapter, dbgid);
+		}
+	}
+
+	hdd_ctx->panel_offload_active = false;
+out:
+	mutex_unlock(&hdd_ctx->panel_offload_lock);
+}
+#endif
+
 /**
  * hdd_suspend_wlan() - Driver suspend function
  * @callback: Callback function to invoke when driver is ready to suspend
@@ -1236,6 +1276,10 @@ hdd_suspend_wlan(void)
 		hdd_update_conn_state_mask(adapter, &conn_state_mask);
 		hdd_adapter_dev_put_debug(adapter, NET_DEV_HOLD_SUSPEND_WLAN);
 	}
+
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+	hdd_reset_panel_modulated_dtim(hdd_ctx, NET_DEV_HOLD_SUSPEND_WLAN);
+#endif
 
 	status = ucfg_pmo_psoc_user_space_suspend_req(hdd_ctx->psoc,
 						      QDF_SYSTEM_SUSPEND);
@@ -1311,6 +1355,12 @@ static int hdd_resume_wlan(void)
 		return qdf_status_to_os_return(status);
 
 	hdd_configure_sar_resume_index(hdd_ctx);
+
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+	hdd_reset_panel_modulated_dtim(hdd_ctx, NET_DEV_HOLD_RESUME_WLAN);
+	if (atomic_read(&hdd_ctx->panel_state) != MSM_DPU_PANEL_ON)
+		queue_work(system_freezable_wq, &hdd_ctx->panel_work);
+#endif
 
 	return 0;
 }
@@ -2856,5 +2906,125 @@ int hdd_wlan_fake_apps_resume(struct wiphy *wiphy, struct net_device *dev)
 	__hdd_wlan_fake_apps_resume(wiphy, dev);
 
 	return 0;
+}
+#endif
+
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
+static void wlan_hdd_panel_work(struct work_struct *work)
+{
+	struct hdd_context *hdd_ctx = container_of(work, struct hdd_context,
+						   panel_work);
+	struct hdd_adapter *adapter = NULL, *next_adapter = NULL;
+	struct osif_psoc_sync *psoc_sync;
+	bool screen_low_power;
+	u32 mod_dtim;
+
+	if (!hdd_ctx->wiphy ||
+	    osif_psoc_sync_op_start(wiphy_dev(hdd_ctx->wiphy), &psoc_sync))
+		return;
+
+	mutex_lock(&hdd_ctx->panel_offload_lock);
+	screen_low_power =
+		atomic_read(&hdd_ctx->panel_state) != MSM_DPU_PANEL_ON;
+	if (hdd_ctx->panel_offload_active == screen_low_power)
+		goto out;
+
+	if (!hdd_ctx->psoc ||
+	    cds_is_driver_recovering() || cds_is_driver_in_bad_state() ||
+	    hdd_ctx->driver_status != DRIVER_MODULES_ENABLED ||
+	    hdd_ctx->is_scheduler_suspended || hdd_ctx->is_wiphy_suspended ||
+	    hdd_ctx->hdd_wlan_suspended)
+		goto out;
+
+	mod_dtim = ucfg_pmo_get_sta_mod_dtim(hdd_ctx->psoc);
+	if (!mod_dtim)
+		mod_dtim = 3;
+
+	hdd_for_each_adapter_dev_held_safe(hdd_ctx, adapter, next_adapter,
+					   NET_DEV_HOLD_SUSPEND_WLAN) {
+		struct osif_vdev_sync *vdev_sync;
+		struct wlan_objmgr_vdev *vdev;
+
+		if (wlan_hdd_validate_vdev_id(adapter->vdev_id) ||
+		    !adapter->dev ||
+		    osif_vdev_sync_op_start(adapter->dev, &vdev_sync)) {
+			hdd_adapter_dev_put_debug(adapter,
+						  NET_DEV_HOLD_SUSPEND_WLAN);
+			continue;
+		}
+
+		vdev = hdd_objmgr_get_vdev(adapter);
+		if (!vdev) {
+			osif_vdev_sync_op_stop(vdev_sync);
+			hdd_adapter_dev_put_debug(adapter,
+						  NET_DEV_HOLD_SUSPEND_WLAN);
+			continue;
+		}
+
+		if (screen_low_power) {
+			if (adapter->device_mode == QDF_STA_MODE)
+				hdd_enable_default_pkt_filters(adapter);
+			hdd_enable_host_offloads(adapter, pmo_apps_suspend);
+			if (adapter->device_mode == QDF_STA_MODE &&
+			    ucfg_pmo_is_vdev_connected(vdev))
+				ucfg_pmo_config_modulated_dtim(vdev, mod_dtim);
+		} else {
+			hdd_disable_host_offloads(adapter, pmo_apps_resume);
+			if (adapter->device_mode == QDF_STA_MODE) {
+				hdd_disable_default_pkt_filters(adapter);
+				if (ucfg_pmo_is_vdev_connected(vdev))
+					ucfg_pmo_config_modulated_dtim(vdev, 1);
+			}
+		}
+
+		hdd_objmgr_put_vdev(vdev);
+		osif_vdev_sync_op_stop(vdev_sync);
+		hdd_adapter_dev_put_debug(adapter, NET_DEV_HOLD_SUSPEND_WLAN);
+	}
+
+	hdd_ctx->panel_offload_active = screen_low_power;
+out:
+	mutex_unlock(&hdd_ctx->panel_offload_lock);
+	osif_psoc_sync_op_stop(psoc_sync);
+}
+
+static int wlan_hdd_panel_notify(struct notifier_block *nb,
+				 unsigned long event, void *data)
+{
+	struct hdd_context *hdd_ctx = container_of(nb, struct hdd_context,
+						   panel_notifier);
+
+	atomic_set(&hdd_ctx->panel_state, event);
+	queue_work(system_freezable_wq, &hdd_ctx->panel_work);
+	return NOTIFY_OK;
+}
+
+int hdd_wlan_register_panel_notifier(struct hdd_context *hdd_ctx)
+{
+	int ret;
+
+	mutex_init(&hdd_ctx->panel_offload_lock);
+	INIT_WORK(&hdd_ctx->panel_work, wlan_hdd_panel_work);
+	atomic_set(&hdd_ctx->panel_state,
+		   samsung_oneplus_panel_get_power_state());
+	hdd_ctx->panel_offload_active = false;
+	hdd_ctx->panel_notifier.notifier_call = wlan_hdd_panel_notify;
+
+	ret = samsung_oneplus_panel_register_notifier(&hdd_ctx->panel_notifier);
+	if (ret) {
+		mutex_destroy(&hdd_ctx->panel_offload_lock);
+		return ret;
+	}
+
+	if (atomic_read(&hdd_ctx->panel_state) != MSM_DPU_PANEL_ON)
+		queue_work(system_freezable_wq, &hdd_ctx->panel_work);
+	return 0;
+}
+
+void hdd_wlan_unregister_panel_notifier(struct hdd_context *hdd_ctx)
+{
+	samsung_oneplus_panel_unregister_notifier(&hdd_ctx->panel_notifier);
+	cancel_work_sync(&hdd_ctx->panel_work);
+	mutex_destroy(&hdd_ctx->panel_offload_lock);
 }
 #endif
