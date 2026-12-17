@@ -289,6 +289,9 @@ struct s6sy761_data {
 	struct gf9508 *fingerprint;
 	struct drm_panel_follower panel_follower;
 	struct notifier_block panel_notifier;
+	struct workqueue_struct *panel_wq;
+	struct work_struct panel_work;
+	atomic_t target_panel_state;
 	struct notifier_block vrefresh_notifier;
 	struct work_struct vrefresh_work;
 	atomic_t target_vrefresh;
@@ -1856,13 +1859,14 @@ static const struct drm_panel_follower_funcs s6sy761_panel_funcs = {
 	.panel_disabling = s6sy761_panel_disabling,
 };
 
-static int s6sy761_panel_notify(struct notifier_block *nb, unsigned long action,
-				void *data)
+static void s6sy761_panel_work_fn(struct work_struct *work)
 {
-	struct s6sy761_data *sdata = container_of(nb, struct s6sy761_data,
-						 panel_notifier);
-	enum msm_dpu_panel_power_state prev, state = action;
+	struct s6sy761_data *sdata = container_of(work, struct s6sy761_data,
+						  panel_work);
+	enum msm_dpu_panel_power_state prev, state;
 	int ret;
+
+	state = atomic_read(&sdata->target_panel_state);
 
 	guard(mutex)(&sdata->input->mutex);
 	prev = sdata->panel_state;
@@ -1877,8 +1881,18 @@ static int s6sy761_panel_notify(struct notifier_block *nb, unsigned long action,
 	}
 	if (ret)
 		dev_warn_ratelimited(&sdata->client->dev,
-				     "failed to follow panel state %u: %d\n", state, ret);
+				     "failed to follow panel state %u: %d\n",
+				     state, ret);
+}
 
+static int s6sy761_panel_notify(struct notifier_block *nb, unsigned long action,
+				void *data)
+{
+	struct s6sy761_data *sdata = container_of(nb, struct s6sy761_data,
+						 panel_notifier);
+
+	atomic_set(&sdata->target_panel_state, action);
+	queue_work(sdata->panel_wq, &sdata->panel_work);
 	return NOTIFY_OK;
 }
 
@@ -1886,7 +1900,23 @@ static void s6sy761_panel_notifier_unregister(void *data)
 {
 	struct s6sy761_data *sdata = data;
 
+	if (!sdata->panel_nb_registered)
+		return;
+	sdata->panel_nb_registered = false;
 	samsung_oneplus_panel_unregister_notifier(&sdata->panel_notifier);
+	if (sdata->panel_wq)
+		flush_work(&sdata->panel_work);
+}
+
+static void s6sy761_panel_wq_destroy(void *data)
+{
+	struct s6sy761_data *sdata = data;
+
+	if (!sdata->panel_wq)
+		return;
+	flush_work(&sdata->panel_work);
+	destroy_workqueue(sdata->panel_wq);
+	sdata->panel_wq = NULL;
 }
 
 static void s6sy761_vrefresh_work_fn(struct work_struct *work)
@@ -2921,16 +2951,29 @@ static int s6sy761_probe(struct i2c_client *client)
 		if (err)
 			return err;
 
+		sdata->panel_wq = alloc_workqueue("s6sy761_panel_wq",
+						  WQ_HIGHPRI | WQ_UNBOUND |
+						  WQ_MEM_RECLAIM, 1);
+		if (!sdata->panel_wq)
+			return -ENOMEM;
+		INIT_WORK(&sdata->panel_work, s6sy761_panel_work_fn);
+		atomic_set(&sdata->target_panel_state, sdata->panel_state);
+		err = devm_add_action_or_reset(&client->dev,
+					       s6sy761_panel_wq_destroy,
+					       sdata);
+		if (err)
+			return err;
+
 		sdata->panel_notifier.notifier_call = s6sy761_panel_notify;
 		err = samsung_oneplus_panel_register_notifier(&sdata->panel_notifier);
 		if (err)
 			return err;
+		sdata->panel_nb_registered = true;
 		err = devm_add_action_or_reset(&client->dev,
 					       s6sy761_panel_notifier_unregister,
 					       sdata);
 		if (err)
 			return err;
-		sdata->panel_nb_registered = true;
 	}
 
 	if (!sdata->panel_nb_registered &&
@@ -2959,6 +3002,7 @@ static void s6sy761_remove(struct i2c_client *client)
 {
 	struct s6sy761_data *sdata = i2c_get_clientdata(client);
 
+	s6sy761_panel_notifier_unregister(sdata);
 	s6sy761_cancel_single_tap(sdata);
 	cancel_delayed_work_sync(&sdata->single_tap_work);
 	if (sdata->irq_wake_enabled) {
@@ -2974,6 +3018,9 @@ static int s6sy761_suspend(struct device *dev)
 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
 	struct i2c_client *client = sdata->client;
 	int ret = 0;
+
+	if (sdata->panel_wq)
+		flush_work(&sdata->panel_work);
 
 	guard(mutex)(&sdata->input->mutex);
 
