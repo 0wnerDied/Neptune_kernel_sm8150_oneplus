@@ -3,6 +3,7 @@
  * Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.
  * Copyright (C) 2017 Linaro Ltd.
  */
+#include <linux/dma-buf.h>
 #include <linux/idr.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
@@ -1685,6 +1686,7 @@ int venus_helper_vb2_buf_init(struct vb2_buffer *vb)
 	INIT_LIST_HEAD(&buf->reg_list);
 	INIT_LIST_HEAD(&buf->ref_list);
 	WRITE_ONCE(buf->flags, 0);
+	buf->dmabuf_map_synced = vb->memory == VB2_MEMORY_DMABUF;
 
 	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		guard(spinlock)(&inst->registeredbufs_lock);
@@ -1700,6 +1702,7 @@ int venus_helper_vb2_buf_prepare(struct vb2_buffer *vb)
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
 	unsigned int out_buf_size = venus_helper_get_opb_size(inst);
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+	struct venus_buffer *buf = to_venus_buffer(vbuf);
 
 	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type)) {
 		if (vbuf->field == V4L2_FIELD_ANY)
@@ -1718,9 +1721,35 @@ int venus_helper_vb2_buf_prepare(struct vb2_buffer *vb)
 	    vb2_plane_size(vb, 0) < inst->input_buf_size)
 		return -EINVAL;
 
+	if (buf->dmabuf_map_synced) {
+		buf->dmabuf_map_synced = false;
+	} else if (inst->core->msm_vidc && !inst->secure &&
+		   vb->memory == VB2_MEMORY_DMABUF && vb->planes[0].dbuf) {
+		enum dma_data_direction dir = V4L2_TYPE_IS_OUTPUT(vb->type) ?
+					      DMA_TO_DEVICE : DMA_FROM_DEVICE;
+		int ret = dma_buf_end_cpu_access(vb->planes[0].dbuf, dir);
+
+		if (ret)
+			return ret;
+	}
+
 	return 0;
 }
 EXPORT_SYMBOL_GPL(venus_helper_vb2_buf_prepare);
+
+void venus_helper_vb2_buf_finish(struct vb2_buffer *vb)
+{
+	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+
+	if (!inst->core->msm_vidc || inst->secure ||
+	    vb->memory != VB2_MEMORY_DMABUF || !vb->planes[0].dbuf)
+		return;
+
+	if (V4L2_TYPE_IS_CAPTURE(vb->type) &&
+	    vb->state == VB2_BUF_STATE_DONE && vb2_get_plane_payload(vb, 0))
+		dma_buf_begin_cpu_access(vb->planes[0].dbuf, DMA_FROM_DEVICE);
+}
+EXPORT_SYMBOL_GPL(venus_helper_vb2_buf_finish);
 
 static void cache_payload(struct venus_inst *inst, struct vb2_buffer *vb)
 {

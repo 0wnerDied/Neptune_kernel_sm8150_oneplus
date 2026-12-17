@@ -1668,6 +1668,7 @@ static const struct vb2_ops vdec_vb2_ops = {
 	.buf_init = vdec_buf_init,
 	.buf_cleanup = vdec_buf_cleanup,
 	.buf_prepare = venus_helper_vb2_buf_prepare,
+	.buf_finish = venus_helper_vb2_buf_finish,
 	.start_streaming = vdec_start_streaming,
 	.stop_streaming = vdec_stop_streaming,
 	.buf_queue = vdec_vb2_buf_queue,
