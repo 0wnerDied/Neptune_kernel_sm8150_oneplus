@@ -2894,7 +2894,7 @@ static irqreturn_t wcd934x_slim_irq_handler(int irq, void *data)
 		}
 
 		if (val & WCD934X_SLIM_IRQ_PORT_CLOSED)
-			dev_err_ratelimited(wcd->dev,
+			dev_dbg_ratelimited(wcd->dev,
 					    "Port Closed %s port %d, value %x\n",
 					    (tx ? "TX" : "RX"), port_id, val);
 
