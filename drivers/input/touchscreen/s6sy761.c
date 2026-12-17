@@ -1343,9 +1343,6 @@ static int s6sy761_gesture_mode(struct s6sy761_data *sdata, bool enable)
 {
 	u8 mode = enable ? S6SY761_APP_LOW_POWER : S6SY761_APP_NORMAL;
 	int ret;
-
-	/* A pair of taps can span system suspend in the same gesture session. */
-	sdata->has_last_tap = false;
 	/* The controller can drop a mode change while completing a scan. */
 	for (int i = 0; i < 20; i++) {
 		ret = s6sy761_write_u16(sdata, S6SY761_WAKEUP_GESTURE_MODE,
@@ -1661,6 +1658,7 @@ static int s6sy761_panel_resume_locked(struct s6sy761_data *sdata, bool from_doz
 		return 0;
 
 	if (sdata->suspended) {
+		sdata->has_last_tap = false;
 		sdata->skip_reset = false;
 		WRITE_ONCE(sdata->panel_blanked, false);
 		return 0;
