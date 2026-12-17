@@ -8,10 +8,12 @@
 #include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/io.h>
+#include <linux/kobject.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
+#include <linux/slab.h>
 #include <linux/sysfs.h>
 
 #include <linux/soc/qcom/qcom_aoss.h>
@@ -335,10 +337,9 @@ static void qcom_stats_init_soc_data(void __iomem *reg, struct stats_data *d,
 	}
 }
 
-static ssize_t soc_sleep_stats_show(struct device *dev,
-				    struct device_attribute *attr, char *buf)
+static ssize_t qcom_format_soc_sleep_stats(struct qcom_stats_drvdata *drvdata,
+					   char *buf)
 {
-	struct qcom_stats_drvdata *drvdata = dev_get_drvdata(dev);
 	struct stats_data *d = drvdata->soc_stats;
 	int i, len = 0;
 
@@ -367,13 +368,17 @@ static ssize_t soc_sleep_stats_show(struct device *dev,
 
 	return len;
 }
+
+static ssize_t soc_sleep_stats_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	return qcom_format_soc_sleep_stats(dev_get_drvdata(dev), buf);
+}
 static DEVICE_ATTR_RO(soc_sleep_stats);
 
-static ssize_t subsystem_sleep_stats_show(struct device *dev,
-					  struct device_attribute *attr,
-					  char *buf)
+static ssize_t qcom_format_subsystem_sleep_stats(struct qcom_stats_drvdata *drvdata,
+						 char *buf)
 {
-	struct qcom_stats_drvdata *drvdata = dev_get_drvdata(dev);
 	int i, len = 0;
 
 	if (!drvdata->config->subsystem_stats_in_smem)
@@ -396,6 +401,13 @@ static ssize_t subsystem_sleep_stats_show(struct device *dev,
 	}
 
 	return len;
+}
+
+static ssize_t subsystem_sleep_stats_show(struct device *dev,
+					  struct device_attribute *attr,
+					  char *buf)
+{
+	return qcom_format_subsystem_sleep_stats(dev_get_drvdata(dev), buf);
 }
 static DEVICE_ATTR_RO(subsystem_sleep_stats);
 
@@ -456,6 +468,92 @@ static const struct attribute_group qcom_stats_group = {
 	.attrs = qcom_stats_attrs,
 };
 
+#ifdef CONFIG_PM
+struct qcom_rpmh_stats_kobj {
+	struct kobject kobj;
+	struct qcom_stats_drvdata *drvdata;
+};
+
+static ssize_t system_sleep_show(struct kobject *kobj,
+				 struct kobj_attribute *attr, char *buf)
+{
+	struct qcom_rpmh_stats_kobj *rkobj =
+		container_of(kobj, struct qcom_rpmh_stats_kobj, kobj);
+
+	return qcom_format_soc_sleep_stats(rkobj->drvdata, buf);
+}
+
+static struct kobj_attribute rpmh_system_sleep_attr = __ATTR_RO(system_sleep);
+
+static ssize_t master_stats_show(struct kobject *kobj,
+				 struct kobj_attribute *attr, char *buf)
+{
+	struct qcom_rpmh_stats_kobj *rkobj =
+		container_of(kobj, struct qcom_rpmh_stats_kobj, kobj);
+
+	return qcom_format_subsystem_sleep_stats(rkobj->drvdata, buf);
+}
+
+static struct kobj_attribute rpmh_master_stats_attr = __ATTR_RO(master_stats);
+
+static struct attribute *qcom_rpmh_stats_attrs[] = {
+	&rpmh_system_sleep_attr.attr,
+	&rpmh_master_stats_attr.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(qcom_rpmh_stats);
+
+static void qcom_rpmh_stats_release(struct kobject *kobj)
+{
+	struct qcom_rpmh_stats_kobj *rkobj =
+		container_of(kobj, struct qcom_rpmh_stats_kobj, kobj);
+
+	kfree(rkobj);
+}
+
+static const struct kobj_type qcom_rpmh_stats_ktype = {
+	.sysfs_ops = &kobj_sysfs_ops,
+	.release = qcom_rpmh_stats_release,
+	.default_groups = qcom_rpmh_stats_groups,
+};
+
+static void qcom_rpmh_stats_remove_kobj(void *data)
+{
+	kobject_del(data);
+	kobject_put(data);
+}
+
+static void qcom_rpmh_stats_create_power_sysfs(struct device *dev,
+					       struct qcom_stats_drvdata *drvdata)
+{
+	struct qcom_rpmh_stats_kobj *rkobj;
+	int ret;
+
+	if (!power_kobj || !drvdata->config->subsystem_stats_in_smem)
+		return;
+
+	rkobj = kzalloc_obj(*rkobj);
+	if (!rkobj)
+		return;
+
+	rkobj->drvdata = drvdata;
+	ret = kobject_init_and_add(&rkobj->kobj, &qcom_rpmh_stats_ktype,
+				   power_kobj, "rpmh_stats");
+	if (ret) {
+		kobject_put(&rkobj->kobj);
+		return;
+	}
+
+	if (devm_add_action_or_reset(dev, qcom_rpmh_stats_remove_kobj, &rkobj->kobj))
+		return;
+}
+#else
+static inline void qcom_rpmh_stats_create_power_sysfs(struct device *dev,
+						      struct qcom_stats_drvdata *drvdata)
+{
+}
+#endif
+
 static int qcom_stats_probe(struct platform_device *pdev)
 {
 	struct qcom_stats_drvdata *drvdata;
@@ -510,6 +608,8 @@ static int qcom_stats_probe(struct platform_device *pdev)
 	ret = devm_device_add_group(&pdev->dev, &qcom_stats_group);
 	if (ret)
 		return ret;
+
+	qcom_rpmh_stats_create_power_sysfs(&pdev->dev, drvdata);
 
 #ifdef CONFIG_DEBUG_FS
 	drvdata->root = debugfs_create_dir("qcom_stats", NULL);
