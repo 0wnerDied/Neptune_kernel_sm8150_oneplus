@@ -77,12 +77,15 @@ void blk_apply_bdi_limits(struct backing_dev_info *bdi,
 	 * might have increased the read-ahead size through sysfs, so don't ever
 	 * decrease it.
 	 */
-	if (!io_opt && (lim->features & BLK_FEAT_ROTATIONAL))
-		io_opt = (u64)lim->max_sectors << SECTOR_SHIFT;
-
-	bdi->ra_pages = max3(bdi->ra_pages,
-				io_opt * 2 >> PAGE_SHIFT,
-				VM_READAHEAD_PAGES);
+	if (lim->features & BLK_FEAT_ROTATIONAL) {
+		if (!io_opt)
+			io_opt = (u64)lim->max_sectors << SECTOR_SHIFT;
+		bdi->ra_pages = max3(bdi->ra_pages,
+				     io_opt * 2 >> PAGE_SHIFT,
+				     VM_READAHEAD_PAGES);
+	} else {
+		bdi->ra_pages = max(bdi->ra_pages, VM_READAHEAD_PAGES);
+	}
 	bdi->io_pages = lim->max_sectors >> PAGE_SECTORS_SHIFT;
 }
 
