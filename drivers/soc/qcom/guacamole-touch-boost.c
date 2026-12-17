@@ -48,8 +48,34 @@ static bool qos_applied;
 static struct pm_qos_request latency_qos_req;
 static struct dev_pm_qos_request ddr_qos_req;
 static struct dev_pm_qos_request l3_qos_req;
+static struct dev_pm_qos_request l3_prime_qos_req;
 static bool ddr_qos_ready;
 static bool l3_qos_ready;
+static bool l3_prime_qos_ready;
+
+static bool guacamole_bind_named_qos(const char *name,
+				     struct dev_pm_qos_request *req)
+{
+	struct platform_device *pdev;
+	struct device_node *np;
+
+	np = of_find_node_by_name(NULL, name);
+	if (!np)
+		return false;
+
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return false;
+
+	if (device_is_bound(&pdev->dev) &&
+	    dev_pm_qos_add_request(&pdev->dev, req,
+				   DEV_PM_QOS_MIN_FREQUENCY, 0) >= 0)
+		return true;
+
+	put_device(&pdev->dev);
+	return false;
+}
 
 static void guacamole_bind_devfreq_qos(void)
 {
@@ -75,23 +101,13 @@ static void guacamole_bind_devfreq_qos(void)
 		}
 	}
 
-	if (!l3_qos_ready) {
-		np = of_find_node_by_name(NULL, "qcom,cpu4-cpu-l3-lat");
-		if (np) {
-			pdev = of_find_device_by_node(np);
-			of_node_put(np);
-			if (pdev) {
-				if (device_is_bound(&pdev->dev) &&
-				    dev_pm_qos_add_request(&pdev->dev,
-							   &l3_qos_req,
-							   DEV_PM_QOS_MIN_FREQUENCY,
-							   0) >= 0)
-					l3_qos_ready = true;
-				else
-					put_device(&pdev->dev);
-			}
-		}
-	}
+	if (!l3_qos_ready)
+		l3_qos_ready = guacamole_bind_named_qos("qcom,cpu4-cpu-l3-lat",
+							&l3_qos_req);
+
+	if (!l3_prime_qos_ready)
+		l3_prime_qos_ready = guacamole_bind_named_qos("qcom,cpu7-cpu-l3-lat",
+							      &l3_prime_qos_req);
 }
 
 static void guacamole_apply_qos(bool enable)
@@ -110,6 +126,9 @@ static void guacamole_apply_qos(bool enable)
 					  enable ? TOUCH_DDR_BW_MIN_MBPS : 0);
 	if (l3_qos_ready)
 		dev_pm_qos_update_request(&l3_qos_req,
+					  enable ? TOUCH_L3_LAT_MIN_KHZ : 0);
+	if (l3_prime_qos_ready)
+		dev_pm_qos_update_request(&l3_prime_qos_req,
 					  enable ? TOUCH_L3_LAT_MIN_KHZ : 0);
 	qos_applied = enable;
 }
