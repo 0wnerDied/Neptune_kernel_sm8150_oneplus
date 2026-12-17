@@ -12,7 +12,9 @@
 #include <linux/irq.h>
 #include <linux/irqchip.h>
 #include <linux/irqdesc.h>
+#include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
@@ -758,15 +760,34 @@ void msm_mdss_bus_put(struct device *dev)
 		msm_mdss_unvote_bw_locked(mdss);
 }
 
+static void msm_mdss_free_cont_splash(void)
+{
+	static atomic_t splash_freed = ATOMIC_INIT(0);
+	struct device_node *np __free(device_node) = NULL;
+	struct resource res;
+
+	np = of_find_node_by_path("/reserved-memory/memory@9c000000");
+	if (!np || of_property_read_bool(np, "no-map"))
+		return;
+
+	if (of_address_to_resource(np, 0, &res))
+		return;
+
+	if (atomic_xchg(&splash_freed, 1))
+		return;
+
+	free_reserved_area(phys_to_virt(res.start),
+			   phys_to_virt(res.start + resource_size(&res)),
+			   -1, "cont_splash");
+}
+
 void msm_mdss_release_boot_handoff(struct device *dev)
 {
 	struct msm_mdss *mdss = msm_mdss_from_dev(dev);
 
-	if (!mdss)
-		return;
-	dev = mdss->dev;
 	if (!mdss || !atomic_xchg(&mdss->boot_handoff_rpm, 0))
 		return;
+	dev = mdss->dev;
 
 	if (oneplus_sm8150_machine()) {
 		int ret = dev_pm_genpd_set_performance_state(dev, 0);
@@ -777,6 +798,7 @@ void msm_mdss_release_boot_handoff(struct device *dev)
 					     ret);
 			return;
 		}
+		msm_mdss_free_cont_splash();
 	}
 	pm_runtime_put(dev);
 }
