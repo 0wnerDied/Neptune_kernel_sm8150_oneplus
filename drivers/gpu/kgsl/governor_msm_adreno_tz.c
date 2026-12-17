@@ -331,6 +331,9 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		}
 	}
 
+	if (interactive && busy_time >= MIN_BUSY && max_level > 0)
+		new_level = min(new_level, max_level - 1);
+
 	new_level = clamp_t(int, new_level, 0, max_level);
 	if (new_level != level && table[new_level])
 		priv->gov.ewma_util_permil =
