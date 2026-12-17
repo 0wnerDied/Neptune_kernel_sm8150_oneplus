@@ -30,6 +30,22 @@ static const struct class power_supply_class = {
 	.dev_uevent = power_supply_uevent,
 };
 
+static void klist_psy_get(struct klist_node *n)
+{
+	struct power_supply *psy = container_of(n, struct power_supply, internal_node);
+
+	get_device(&psy->dev);
+}
+
+static void klist_psy_put(struct klist_node *n)
+{
+	struct power_supply *psy = container_of(n, struct power_supply, internal_node);
+
+	put_device(&psy->dev);
+}
+
+static DEFINE_KLIST(power_supply_internal_klist, klist_psy_get, klist_psy_put);
+
 static BLOCKING_NOTIFIER_HEAD(power_supply_notifier);
 
 static const struct device_type power_supply_dev_type = {
@@ -96,9 +112,12 @@ static void power_supply_changed_work(struct work_struct *work)
 	if (unlikely(psy->update_groups)) {
 		psy->update_groups = false;
 		spin_unlock_irqrestore(&psy->changed_lock, flags);
-		ret = sysfs_update_groups(&psy->dev.kobj, power_supply_dev_type.groups);
-		if (ret)
-			dev_warn(&psy->dev, "failed to update sysfs groups: %pe\n", ERR_PTR(ret));
+		if (!psy->internal) {
+			ret = sysfs_update_groups(&psy->dev.kobj, power_supply_dev_type.groups);
+			if (ret)
+				dev_warn(&psy->dev, "failed to update sysfs groups: %pe\n",
+					 ERR_PTR(ret));
+		}
 		spin_lock_irqsave(&psy->changed_lock, flags);
 	}
 
@@ -113,10 +132,12 @@ static void power_supply_changed_work(struct work_struct *work)
 		psy->changed = false;
 		spin_unlock_irqrestore(&psy->changed_lock, flags);
 		power_supply_for_each_psy(psy, __power_supply_changed_work);
-		power_supply_update_leds(psy);
+		if (!psy->internal)
+			power_supply_update_leds(psy);
 		blocking_notifier_call_chain(&power_supply_notifier,
 				PSY_EVENT_PROP_CHANGED, psy);
-		kobject_uevent(&psy->dev.kobj, KOBJ_CHANGE);
+		if (!psy->internal)
+			kobject_uevent(&psy->dev.kobj, KOBJ_CHANGE);
 		spin_lock_irqsave(&psy->changed_lock, flags);
 	}
 
@@ -143,14 +164,58 @@ static int psy_for_each_psy_cb(struct device *dev, void *data)
 	return cb_data->fn(psy, cb_data->data);
 }
 
+static int power_supply_iter_internal(struct psy_for_each_psy_cb_data *cb_data)
+{
+	struct klist_iter i;
+	struct klist_node *n;
+	int error = 0;
+
+	klist_iter_init(&power_supply_internal_klist, &i);
+	while (!error && (n = klist_next(&i))) {
+		struct power_supply *psy = container_of(n, struct power_supply, internal_node);
+
+		error = cb_data->fn(psy, cb_data->data);
+	}
+	klist_iter_exit(&i);
+
+	return error;
+}
+
+static struct device *power_supply_find_internal_device(const void *data,
+							int (*match)(struct device *dev,
+								     const void *data))
+{
+	struct klist_iter i;
+	struct klist_node *n;
+	struct device *dev = NULL;
+
+	klist_iter_init(&power_supply_internal_klist, &i);
+	while ((n = klist_next(&i))) {
+		struct power_supply *psy = container_of(n, struct power_supply, internal_node);
+
+		if (match(&psy->dev, data)) {
+			dev = get_device(&psy->dev);
+			break;
+		}
+	}
+	klist_iter_exit(&i);
+
+	return dev;
+}
+
 int power_supply_for_each_psy(void *data, int (*fn)(struct power_supply *psy, void *data))
 {
 	struct psy_for_each_psy_cb_data cb_data = {
 		.fn = fn,
 		.data = data,
 	};
+	int ret;
 
-	return class_for_each_device(&power_supply_class, NULL, &cb_data, psy_for_each_psy_cb);
+	ret = class_for_each_device(&power_supply_class, NULL, &cb_data, psy_for_each_psy_cb);
+	if (ret)
+		return ret;
+
+	return power_supply_iter_internal(&cb_data);
 }
 EXPORT_SYMBOL_GPL(power_supply_for_each_psy);
 
@@ -377,6 +442,9 @@ static int __power_supply_is_system_supplied(struct power_supply *psy, void *dat
 	union power_supply_propval ret = {0,};
 	unsigned int *count = data;
 
+	if (psy->internal)
+		return 0;
+
 	if (!psy->desc->get_property(psy, POWER_SUPPLY_PROP_SCOPE, &ret))
 		if (ret.intval == POWER_SUPPLY_SCOPE_DEVICE)
 			return 0;
@@ -475,6 +543,10 @@ struct power_supply *power_supply_get_by_name(const char *name)
 	struct device *dev = class_find_device(&power_supply_class, NULL, name,
 					       power_supply_match_device_by_name);
 
+	if (!dev)
+		dev = power_supply_find_internal_device(name,
+							power_supply_match_device_by_name);
+
 	if (dev) {
 		psy = dev_to_psy(dev);
 		atomic_inc(&psy->use_cnt);
@@ -488,7 +560,7 @@ static bool power_supply_is_system_battery(struct power_supply *psy)
 {
 	union power_supply_propval val;
 
-	if (psy->desc->type != POWER_SUPPLY_TYPE_BATTERY)
+	if (psy->internal || psy->desc->type != POWER_SUPPLY_TYPE_BATTERY)
 		return false;
 
 	if (!power_supply_get_property_direct(psy, POWER_SUPPLY_PROP_SCOPE,
@@ -681,6 +753,9 @@ struct power_supply *power_supply_get_by_reference(struct fwnode_handle *fwnode,
 
 	dev = class_find_device(&power_supply_class, NULL, power_supply_fwnode,
 				power_supply_match_device_fwnode);
+	if (!dev)
+		dev = power_supply_find_internal_device(power_supply_fwnode,
+							power_supply_match_device_fwnode);
 
 	fwnode_handle_put(power_supply_fwnode);
 
@@ -713,6 +788,12 @@ static int power_supply_match_device_fwnode_array(struct device *dev,
 	(*count)++;
 
 	return 0;
+}
+
+static int power_supply_match_internal_fwnode_array(struct power_supply *psy,
+						    void *data)
+{
+	return power_supply_match_device_fwnode_array(&psy->dev, data);
 }
 
 /**
@@ -758,6 +839,14 @@ int power_supply_get_by_reference_array(struct fwnode_handle *fwnode,
 	param.psy_count = 0;
 	ret = class_for_each_device(&power_supply_class, NULL, &param,
 				    power_supply_match_device_fwnode_array);
+	if (!ret) {
+		struct psy_for_each_psy_cb_data cb_data = {
+			.fn = power_supply_match_internal_fwnode_array,
+			.data = &param,
+		};
+
+		ret = power_supply_iter_internal(&cb_data);
+	}
 
 	fwnode_handle_put(power_supply_fwnode);
 
@@ -1636,6 +1725,9 @@ EXPORT_SYMBOL_GPL(power_supply_external_power_changed);
 
 int power_supply_powers(struct power_supply *psy, struct device *dev)
 {
+	if (psy->internal)
+		return 0;
+
 	return sysfs_create_link(&psy->dev.kobj, &dev->kobj, "powers");
 }
 EXPORT_SYMBOL_GPL(power_supply_powers);
@@ -1643,6 +1735,11 @@ EXPORT_SYMBOL_GPL(power_supply_powers);
 static int power_supply_update_sysfs_and_hwmon(struct power_supply *psy)
 {
 	unsigned long flags;
+
+	if (psy->internal) {
+		power_supply_changed(psy);
+		return 0;
+	}
 
 	spin_lock_irqsave(&psy->changed_lock, flags);
 	psy->update_groups = true;
@@ -1834,15 +1931,19 @@ __power_supply_register(struct device *parent,
 
 	device_initialize(dev);
 
-	dev->class = &power_supply_class;
-	dev->type = &power_supply_dev_type;
+	psy->internal = cfg && cfg->internal;
+	if (!psy->internal) {
+		dev->class = &power_supply_class;
+		dev->type = &power_supply_dev_type;
+	}
 	dev->parent = parent;
 	dev->release = power_supply_dev_release;
 	dev_set_drvdata(dev, psy);
 	psy->desc = desc;
 	if (cfg) {
 		device_set_node(dev, cfg->fwnode);
-		dev->groups = cfg->attr_grp;
+		if (!psy->internal)
+			dev->groups = cfg->attr_grp;
 		psy->drv_data = cfg->drv_data;
 		psy->supplied_to = cfg->supplied_to;
 		psy->num_supplicants = cfg->num_supplicants;
@@ -1886,26 +1987,31 @@ __power_supply_register(struct device *parent,
 			goto check_supplies_failed;
 	}
 
-	rc = device_add(dev);
-	if (rc)
-		goto device_add_failed;
-
-	rc = device_init_wakeup(dev, cfg ? !cfg->no_wakeup_source : true);
-	if (rc)
-		goto wakeup_init_failed;
-
-	rc = psy_register_thermal(psy);
-	if (rc)
-		goto register_thermal_failed;
-
-	scoped_guard(rwsem_read, &psy->extensions_sem) {
-		rc = power_supply_create_triggers(psy);
+	if (psy->internal) {
+		get_device(dev->parent);
+		klist_add_tail(&psy->internal_node, &power_supply_internal_klist);
+	} else {
+		rc = device_add(dev);
 		if (rc)
-			goto create_triggers_failed;
+			goto device_add_failed;
 
-		rc = power_supply_add_hwmon_sysfs(psy);
+		rc = device_init_wakeup(dev, cfg ? !cfg->no_wakeup_source : true);
 		if (rc)
-			goto add_hwmon_sysfs_failed;
+			goto wakeup_init_failed;
+
+		rc = psy_register_thermal(psy);
+		if (rc)
+			goto register_thermal_failed;
+
+		scoped_guard(rwsem_read, &psy->extensions_sem) {
+			rc = power_supply_create_triggers(psy);
+			if (rc)
+				goto create_triggers_failed;
+
+			rc = power_supply_add_hwmon_sysfs(psy);
+			if (rc)
+				goto add_hwmon_sysfs_failed;
+		}
 	}
 
 	/*
@@ -2028,6 +2134,12 @@ void power_supply_unregister(struct power_supply *psy)
 
 	cancel_work_sync(&psy->changed_work);
 	cancel_delayed_work_sync(&psy->deferred_register_work);
+	if (psy->internal) {
+		klist_del(&psy->internal_node);
+		put_device(psy->dev.parent);
+		put_device(&psy->dev);
+		return;
+	}
 	sysfs_remove_link(&psy->dev.kobj, "powers");
 	power_supply_remove_hwmon_sysfs(psy);
 	power_supply_remove_triggers(psy);

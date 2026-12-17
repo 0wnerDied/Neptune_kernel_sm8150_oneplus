@@ -13,6 +13,7 @@
 #define __LINUX_POWER_SUPPLY_H__
 
 #include <linux/device.h>
+#include <linux/klist.h>
 #include <linux/workqueue.h>
 #include <linux/leds.h>
 #include <linux/rwsem.h>
@@ -266,6 +267,7 @@ struct power_supply_config {
 	size_t num_supplicants;
 
 	bool no_wakeup_source;
+	bool internal;
 };
 
 /* Description of power supply */
@@ -362,6 +364,8 @@ struct power_supply {
 	bool update_groups;
 	bool initialized;
 	bool removing;
+	bool internal;
+	struct klist_node internal_node;
 	atomic_t use_cnt;
 	struct power_supply_battery_info *battery_info;
 	/*
