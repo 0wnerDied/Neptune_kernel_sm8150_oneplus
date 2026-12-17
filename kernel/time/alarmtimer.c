@@ -267,7 +267,11 @@ static int alarmtimer_suspend(struct device *dev)
 
 	/* Setup an rtc timer to fire that far in the future */
 	rtc_timer_cancel(rtc, &rtctimer);
-	rtc_read_time(rtc, &tm);
+	ret = rtc_read_time(rtc, &tm);
+	if (ret) {
+		pm_wakeup_event(dev, MSEC_PER_SEC);
+		return ret;
+	}
 	now = rtc_tm_to_ktime(tm);
 
 	/*
@@ -278,6 +282,17 @@ static int alarmtimer_suspend(struct device *dev)
 	 * the alarmtimer exceeds the time that the rtc device can be programmed
 	 * for.
 	 */
+	/*
+	 * rtc_read_time() floors the current RTC second phase f_now in [0, 1s),
+	 * so tick (now + K) fires after (K - f_now) seconds.  Add 1 second on
+	 * top of DIV_ROUND_UP_ULL(min, NSEC_PER_SEC) so (K - f_now) >= min for
+	 * every f_now in [0, 1s) and the RTC never wakes before the hrtimer
+	 * deadline only to trip the < 2s -EBUSY check on autosleep retry.
+	 */
+	if (ktime_to_ns(min) <= KTIME_MAX - (2 * NSEC_PER_SEC - 1))
+		min = ktime_set(DIV_ROUND_UP_ULL(ktime_to_ns(min),
+						 NSEC_PER_SEC) + 1, 0);
+
 	min = rtc_bound_alarmtime(rtc, min);
 
 	now = ktime_add(now, min);
