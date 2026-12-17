@@ -53,9 +53,10 @@
 #define SLAVE_PORT_WATER_MARK_SHIFT	1
 #define SLAVE_PORT_ENABLE		1
 #define SLAVE_PORT_DISABLE		0
+#define WCD934X_SLIM_WATER_MARK_CFG \
+	(SLAVE_PORT_WATER_MARK_12BYTES << SLAVE_PORT_WATER_MARK_SHIFT)
 #define WCD934X_SLIM_WATER_MARK_VAL \
-	((SLAVE_PORT_WATER_MARK_12BYTES << SLAVE_PORT_WATER_MARK_SHIFT) | \
-	 (SLAVE_PORT_ENABLE))
+	(WCD934X_SLIM_WATER_MARK_CFG | SLAVE_PORT_ENABLE)
 
 #define WCD934X_SLIM_NUM_PORT_REG	3
 #define WCD934X_SLIM_PGD_PORT_INT_TX_EN0 (WCD934X_SLIM_PGD_PORT_INT_EN0 + 2)
@@ -2124,6 +2125,27 @@ static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai, u8 rate_val)
 	return 0;
 }
 
+static int wcd934x_slim_enable_ports(struct wcd934x_codec *wcd,
+				     unsigned long ports, int direction)
+{
+	unsigned int reg;
+	int port, ret;
+
+	for_each_set_bit(port, &ports, SLIM_DEVICE_MAX_PORTS) {
+		if (direction == SNDRV_PCM_STREAM_PLAYBACK)
+			reg = WCD934X_SLIM_PGD_RX_PORT_CFG(port);
+		else
+			reg = WCD934X_SLIM_PGD_TX_PORT_CFG(port);
+
+		ret = regmap_write(wcd->if_regmap, reg,
+				   WCD934X_SLIM_WATER_MARK_VAL);
+		if (ret < 0)
+			return ret;
+	}
+
+	return 0;
+}
+
 static int wcd934x_slim_disable_ports(struct wcd934x_codec *wcd,
 				      unsigned long ports, int direction)
 {
@@ -2188,10 +2210,10 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 			if (ret < 0)
 				goto err;
 
-			/* configure the slave port for water mark and enable*/
+			/* configure slave port watermark; enable on trigger */
 			ret = regmap_write(wcd->if_regmap,
 					WCD934X_SLIM_PGD_RX_PORT_CFG(ch->port),
-					WCD934X_SLIM_WATER_MARK_VAL);
+					WCD934X_SLIM_WATER_MARK_CFG);
 			if (ret < 0)
 				goto err;
 		} else {
@@ -2208,10 +2230,10 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 			if (ret < 0)
 				goto err;
 
-			/* configure the slave port for water mark and enable*/
+			/* configure slave port watermark; enable on trigger */
 			ret = regmap_write(wcd->if_regmap,
 					WCD934X_SLIM_PGD_TX_PORT_CFG(ch->port),
-					WCD934X_SLIM_WATER_MARK_VAL);
+					WCD934X_SLIM_WATER_MARK_CFG);
 
 			if (ret < 0)
 				goto err;
@@ -2324,17 +2346,21 @@ static int wcd934x_hw_params(struct snd_pcm_substream *substream,
 	return wcd934x_slim_set_hw_params(wcd, &wcd->dai[dai->id], substream->stream);
 }
 
-static int wcd934x_slim_stop(struct wcd_slim_codec_dai_data *dai_data)
+static int wcd934x_slim_stop(struct wcd934x_codec *wcd,
+			     struct wcd_slim_codec_dai_data *dai_data)
 {
-	int ret;
+	struct slim_stream_config *cfg = &dai_data->sconfig;
+	int ret, port_ret;
 
 	if (!dai_data->stream_enabled)
 		return 0;
 
+	port_ret = wcd934x_slim_disable_ports(wcd, cfg->port_mask,
+					      cfg->direction);
 	ret = slim_stream_disable(dai_data->sruntime);
 	slim_stream_unprepare(dai_data->sruntime);
 	dai_data->stream_enabled = false;
-	return ret;
+	return ret ?: port_ret;
 }
 
 static int wcd934x_hw_free(struct snd_pcm_substream *substream,
@@ -2350,7 +2376,7 @@ static int wcd934x_hw_free(struct snd_pcm_substream *substream,
 	if (!dai_data->sruntime)
 		return 0;
 
-	ret = wcd934x_slim_stop(dai_data);
+	ret = wcd934x_slim_stop(wcd, dai_data);
 	port_ret = wcd934x_slim_disable_ports(wcd, dai_data->sconfig.port_mask,
 					      substream->stream);
 	slim_stream_free(dai_data->sruntime);
@@ -2384,12 +2410,22 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 		if (!dai_data->sruntime || cfg->direction != substream->stream)
 			return -EINVAL;
 
-		ret = slim_stream_prepare(dai_data->sruntime, cfg);
+		ret = wcd934x_slim_enable_ports(wcd, cfg->port_mask,
+						cfg->direction);
 		if (ret)
 			return ret;
 
+		ret = slim_stream_prepare(dai_data->sruntime, cfg);
+		if (ret) {
+			wcd934x_slim_disable_ports(wcd, cfg->port_mask,
+						   cfg->direction);
+			return ret;
+		}
+
 		ret = slim_stream_enable(dai_data->sruntime);
 		if (ret) {
+			wcd934x_slim_disable_ports(wcd, cfg->port_mask,
+						   cfg->direction);
 			slim_stream_disable(dai_data->sruntime);
 			slim_stream_unprepare(dai_data->sruntime);
 			return ret;
@@ -2400,7 +2436,7 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		return wcd934x_slim_stop(dai_data);
+		return wcd934x_slim_stop(wcd, dai_data);
 	default:
 		break;
 	}
