@@ -407,12 +407,14 @@ static int __init add_cma_heaps(void)
 	}
 
 	for (i = 0; (cma = dma_contiguous_get_area_by_idx(i)) != NULL; i++) {
+		if (cma == default_cma)
+			continue;
+
 		ret = __add_cma_heap(cma, cma_get_name(cma));
 		if (ret) {
-			pr_warn("Failed to add CMA heap %s", cma_get_name(cma));
+			pr_warn("Failed to add CMA heap %s\n", cma_get_name(cma));
 			continue;
 		}
-
 	}
 
 	return 0;

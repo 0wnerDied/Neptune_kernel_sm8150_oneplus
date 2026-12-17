@@ -278,7 +278,9 @@ static int __init ion_system_init(void)
 		goto put_system_heap;
 	}
 
-	ion_cma_heap = dma_heap_find("reserved");
+	ion_cma_heap = dma_heap_find("default_cma_region");
+	if (!ion_cma_heap)
+		ion_cma_heap = dma_heap_find("reserved");
 	ion_qsecom_ta_heap = dma_heap_find("qseecom-ta");
 	ion_qseecom_dev = ion_qseecom_pool_init();
 	if (IS_ERR(ion_qseecom_dev)) {
