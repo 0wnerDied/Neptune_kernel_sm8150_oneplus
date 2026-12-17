@@ -724,7 +724,7 @@ enum sugov_limit {
 };
 
 #define SM8150_MIN_UP_RATE_LIMIT_US	500U
-#define SM8150_MIN_DOWN_RATE_LIMIT_US	20000U
+#define SM8150_MIN_DOWN_RATE_LIMIT_US	5000U
 
 static ssize_t sugov_store_limit(struct gov_attr_set *attr_set, const char *buf, size_t count,
 				 enum sugov_limit direction)
