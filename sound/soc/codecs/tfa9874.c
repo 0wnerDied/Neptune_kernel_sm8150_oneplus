@@ -640,21 +640,28 @@ static int tfa9874_enable_output(struct snd_soc_dai *dai, bool boost)
 	control = i2c_smbus_read_word_swapped(client, TFA9874_SYS_CTRL0_REG);
 	if (control < 0)
 		return control;
-	/* MANSCONF can assert AMPE as soon as the receiver clock settles. */
-	if (!boost && (control & (TFA9874_POWER_MASK | TFA9874_I2CR)) == power)
-		goto verify;
-	if (control & (TFA9874_POWER_MASK | TFA9874_I2CR))
+	/*
+	 * MANSCONF can assert AMPE as soon as the I2S clock settles for both
+	 * receiver and boosted speaker profiles.
+	 */
+	if (control & (TFA9874_PWDN | TFA9874_I2CR | (TFA9874_POWER_MASK & ~power)))
 		return -EIO;
+	if ((control & (TFA9874_POWER_MASK | TFA9874_I2CR)) == power)
+		goto verify;
 
-	if (boost) {
+	if (boost && !(control & TFA9874_DCA)) {
 		ret = i2c_smbus_write_word_swapped(client, TFA9874_SYS_CTRL0_REG,
 						   control | TFA9874_DCA);
 		if (ret)
 			return ret;
+		control |= TFA9874_DCA;
 	}
-	ret = i2c_smbus_write_word_swapped(client, TFA9874_SYS_CTRL0_REG, control | power);
-	if (ret)
-		return ret;
+	if ((control & power) != power) {
+		ret = i2c_smbus_write_word_swapped(client, TFA9874_SYS_CTRL0_REG,
+						   control | power);
+		if (ret)
+			return ret;
+	}
 
 verify:
 	control = i2c_smbus_read_word_swapped(client, TFA9874_SYS_CTRL0_REG);
