@@ -14,6 +14,7 @@
 
 #define IOWAIT_BOOST_MIN		(SCHED_CAPACITY_SCALE / 8)
 #define SUGOV_SCREEN_OFF_DELAY_NS	(4000 * NSEC_PER_USEC)
+#define SUGOV_INTERACTIVE_DOWN_DELAY_NS	(10000LL * NSEC_PER_USEC)
 
 static DEFINE_STATIC_KEY_FALSE(sugov_screen_off);
 
@@ -145,6 +146,9 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 	if (static_branch_unlikely(&sugov_screen_off))
 		return delta_ns >= SUGOV_SCREEN_OFF_DELAY_NS;
 
+	if (guacamole_interaction_active())
+		return delta_ns >= 0;
+
 	return delta_ns >= min(READ_ONCE(sg_policy->up_delay_ns),
 			       READ_ONCE(sg_policy->down_delay_ns));
 }
@@ -155,6 +159,10 @@ static bool sugov_rate_limited(struct sugov_policy *sg_policy, u64 time, bool up
 
 	if (static_branch_unlikely(&sugov_screen_off))
 		delay = SUGOV_SCREEN_OFF_DELAY_NS;
+	else if (guacamole_interaction_active())
+		delay = up ? 0 :
+			max_t(s64, READ_ONCE(sg_policy->down_delay_ns),
+			      SUGOV_INTERACTIVE_DOWN_DELAY_NS);
 	else
 		delay = up ? READ_ONCE(sg_policy->up_delay_ns) :
 			     READ_ONCE(sg_policy->down_delay_ns);
