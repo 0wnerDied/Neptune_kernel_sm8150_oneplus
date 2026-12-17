@@ -2558,7 +2558,7 @@ static const struct llcc_slice_config sm8150_data[] =  {
 		.cache_mode = 0,
 		.retain_on_pc = true,
 	}, {
-		.usecase_id = LLCC_MDMHPFX,
+		.usecase_id = LLCC_MDMPNG,
 		.slice_id = 21,
 		.max_cap = 1024,
 		.priority = 0,
