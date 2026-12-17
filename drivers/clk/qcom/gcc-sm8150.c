@@ -3866,6 +3866,14 @@ static int gcc_sm8150_probe(struct platform_device *pdev)
 	/* Keep the UFS ICE keyslots powered while the core clock is gated. */
 	qcom_branch_set_force_mem_core(regmap, gcc_ufs_phy_ice_core_clk, true);
 
+	/* Retain video AXI memory and peripheral state across collapse. */
+	qcom_branch_set_force_mem_core(regmap, gcc_video_axi0_clk, true);
+	qcom_branch_set_force_periph_on(regmap, gcc_video_axi0_clk, true);
+	qcom_branch_set_force_mem_core(regmap, gcc_video_axi1_clk, true);
+	qcom_branch_set_force_periph_on(regmap, gcc_video_axi1_clk, true);
+	qcom_branch_set_force_mem_core(regmap, gcc_video_axic_clk, true);
+	qcom_branch_set_force_periph_on(regmap, gcc_video_axic_clk, true);
+
 	ret = qcom_cc_register_rcg_dfs(regmap, gcc_dfs_clocks,
 				       ARRAY_SIZE(gcc_dfs_clocks));
 	if (ret)

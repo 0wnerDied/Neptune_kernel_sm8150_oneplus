@@ -168,6 +168,8 @@ static struct clk_branch video_cc_mvsc_core_clk = {
 
 static struct gdsc venus_gdsc = {
 	.gdscr = 0x814,
+	.cxcs = (unsigned int []){ 0x850 },
+	.cxc_count = 1,
 	.pd = {
 		.name = "venus_gdsc",
 	},
@@ -177,6 +179,8 @@ static struct gdsc venus_gdsc = {
 
 static struct gdsc vcodec0_gdsc = {
 	.gdscr = 0x874,
+	.cxcs = (unsigned int []){ 0x890 },
+	.cxc_count = 1,
 	.pd = {
 		.name = "vcodec0_gdsc",
 	},
@@ -186,6 +190,8 @@ static struct gdsc vcodec0_gdsc = {
 
 static struct gdsc vcodec1_gdsc = {
 	.gdscr = 0x8b4,
+	.cxcs = (unsigned int []){ 0x8d0 },
+	.cxc_count = 1,
 	.pd = {
 		.name = "vcodec1_gdsc",
 	},
