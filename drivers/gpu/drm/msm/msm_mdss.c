@@ -12,6 +12,7 @@
 #include <linux/irq.h>
 #include <linux/irqchip.h>
 #include <linux/irqdesc.h>
+#include <linux/mutex.h>
 #include <linux/of_platform.h>
 #include <linux/oneplus/guacamole.h>
 #include <linux/platform_device.h>
@@ -52,6 +53,11 @@ struct msm_mdss {
 	u32 num_mdp_paths;
 	struct icc_path *reg_bus_path;
 	atomic_t boot_handoff_rpm;
+	/* Protects interconnect vote collapsing while DPU is idle. */
+	struct mutex bw_lock;
+	unsigned int bus_users;
+	bool dpu_idle;
+	bool bw_voted;
 };
 
 static int msm_mdss_parse_data_bus_icc_path(struct device *dev,
@@ -243,22 +249,12 @@ static void msm_mdss_6x_setup_ubwc(struct msm_mdss *msm_mdss)
 	 (((minor) & 0xfff) << 16) |	\
 	 ((step) & 0xffff))
 
-static int msm_mdss_enable(struct msm_mdss *msm_mdss)
+static int msm_mdss_vote_bw_locked(struct msm_mdss *msm_mdss)
 {
 	int ret, i;
-	u32 hw_rev;
 
-	if (msm_mdss->enabled)
+	if (msm_mdss->bw_voted)
 		return 0;
-
-	if (atomic_read(&msm_mdss->boot_handoff_rpm) &&
-	    oneplus_sm8150_machine()) {
-		/* The MDSS reference outlives the DPU's initial 460 MHz vote. */
-		ret = dev_pm_genpd_set_performance_state(msm_mdss->dev,
-							RPMH_REGULATOR_LEVEL_NOM);
-		if (ret)
-			return ret;
-	}
 
 	/*
 	 * Several components have AXI clocks that can only be turned on if
@@ -275,6 +271,54 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 	if (ret)
 		goto drop_mdp_votes;
 
+	msm_mdss->bw_voted = true;
+	return 0;
+
+drop_mdp_votes:
+	while (i--)
+		icc_set_bw(msm_mdss->mdp_path[i], 0, 0);
+	return ret;
+}
+
+static void msm_mdss_unvote_bw_locked(struct msm_mdss *msm_mdss)
+{
+	int i;
+
+	if (!msm_mdss->bw_voted)
+		return;
+
+	for (i = 0; i < msm_mdss->num_mdp_paths; i++)
+		icc_set_bw(msm_mdss->mdp_path[i], 0, 0);
+
+	if (msm_mdss->reg_bus_path)
+		icc_set_bw(msm_mdss->reg_bus_path, 0, 0);
+
+	msm_mdss->bw_voted = false;
+}
+
+static int msm_mdss_enable(struct msm_mdss *msm_mdss)
+{
+	int ret;
+	u32 hw_rev;
+
+	guard(mutex)(&msm_mdss->bw_lock);
+
+	if (msm_mdss->enabled)
+		return 0;
+
+	if (atomic_read(&msm_mdss->boot_handoff_rpm) &&
+	    oneplus_sm8150_machine()) {
+		/* The MDSS reference outlives the DPU's initial 460 MHz vote. */
+		ret = dev_pm_genpd_set_performance_state(msm_mdss->dev,
+							 RPMH_REGULATOR_LEVEL_NOM);
+		if (ret)
+			return ret;
+	}
+
+	ret = msm_mdss_vote_bw_locked(msm_mdss);
+	if (ret)
+		return ret;
+
 	/*
 	 * TODO:
 	 * Previous users (e.g. the bootloader) may have left this clock at a high rate, which
@@ -286,8 +330,8 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 	ret = clk_bulk_prepare_enable(msm_mdss->num_clocks, msm_mdss->clocks);
 	if (ret) {
 		dev_err(msm_mdss->dev, "clock enable failed, ret:%d\n", ret);
-		icc_set_bw(msm_mdss->reg_bus_path, 0, 0);
-		goto drop_mdp_votes;
+		msm_mdss_unvote_bw_locked(msm_mdss);
+		return ret;
 	}
 
 	/*
@@ -312,16 +356,11 @@ enable_parent_irq:
 	if (!msm_mdss->irq_controller.boot_irq_pending)
 		enable_irq(msm_mdss->irq_controller.parent_irq);
 	return 0;
-
-drop_mdp_votes:
-	while (i--)
-		icc_set_bw(msm_mdss->mdp_path[i], 0, 0);
-	return ret;
 }
 
 static int msm_mdss_disable(struct msm_mdss *msm_mdss)
 {
-	int i;
+	guard(mutex)(&msm_mdss->bw_lock);
 
 	if (!msm_mdss->enabled)
 		return 0;
@@ -330,11 +369,7 @@ static int msm_mdss_disable(struct msm_mdss *msm_mdss)
 		disable_irq(msm_mdss->irq_controller.parent_irq);
 	clk_bulk_disable_unprepare(msm_mdss->num_clocks, msm_mdss->clocks);
 
-	for (i = 0; i < msm_mdss->num_mdp_paths; i++)
-		icc_set_bw(msm_mdss->mdp_path[i], 0, 0);
-
-	if (msm_mdss->reg_bus_path)
-		icc_set_bw(msm_mdss->reg_bus_path, 0, 0);
+	msm_mdss_unvote_bw_locked(msm_mdss);
 
 	msm_mdss->enabled = false;
 	return 0;
@@ -457,6 +492,7 @@ static struct msm_mdss *msm_mdss_init(struct platform_device *pdev, bool is_mdp5
 	msm_mdss->is_mdp5 = is_mdp5;
 
 	msm_mdss->dev = &pdev->dev;
+	mutex_init(&msm_mdss->bw_lock);
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
@@ -654,20 +690,81 @@ void msm_mdss_enable_boot_irq(struct device *dev)
 	enable_irq(mdss->irq_controller.parent_irq);
 }
 
-void msm_mdss_release_boot_handoff(struct device *dev)
+static struct msm_mdss *msm_mdss_from_dev(struct device *dev)
 {
-	struct msm_mdss *mdss;
-
 	if (!dev)
-		return;
+		return NULL;
 
 	if (dev->driver != &mdss_platform_driver.driver)
 		dev = dev->parent;
 
 	if (!dev || dev->driver != &mdss_platform_driver.driver)
+		return NULL;
+
+	return dev_get_drvdata(dev);
+}
+
+int msm_mdss_set_dpu_idle(struct device *dev, bool idle)
+{
+	struct msm_mdss *mdss = msm_mdss_from_dev(dev);
+
+	if (!mdss)
+		return 0;
+
+	guard(mutex)(&mdss->bw_lock);
+	mdss->dpu_idle = idle;
+	if (!mdss->enabled)
+		return 0;
+
+	if (idle) {
+		if (!mdss->bus_users)
+			msm_mdss_unvote_bw_locked(mdss);
+		return 0;
+	}
+
+	return msm_mdss_vote_bw_locked(mdss);
+}
+
+int msm_mdss_bus_get(struct device *dev)
+{
+	struct msm_mdss *mdss = msm_mdss_from_dev(dev);
+	int ret = 0;
+
+	if (!mdss)
+		return 0;
+
+	guard(mutex)(&mdss->bw_lock);
+	if (mdss->enabled) {
+		ret = msm_mdss_vote_bw_locked(mdss);
+		if (ret)
+			return ret;
+	}
+	mdss->bus_users++;
+	return 0;
+}
+
+void msm_mdss_bus_put(struct device *dev)
+{
+	struct msm_mdss *mdss = msm_mdss_from_dev(dev);
+
+	if (!mdss)
 		return;
 
-	mdss = dev_get_drvdata(dev);
+	guard(mutex)(&mdss->bw_lock);
+	if (WARN_ON_ONCE(!mdss->bus_users))
+		return;
+	mdss->bus_users--;
+	if (mdss->enabled && mdss->dpu_idle && !mdss->bus_users)
+		msm_mdss_unvote_bw_locked(mdss);
+}
+
+void msm_mdss_release_boot_handoff(struct device *dev)
+{
+	struct msm_mdss *mdss = msm_mdss_from_dev(dev);
+
+	if (!mdss)
+		return;
+	dev = mdss->dev;
 	if (!mdss || !atomic_xchg(&mdss->boot_handoff_rpm, 0))
 		return;
 

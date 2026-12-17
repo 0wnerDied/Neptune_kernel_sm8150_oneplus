@@ -1909,6 +1909,8 @@ static int __maybe_unused dpu_runtime_suspend(struct device *dev)
 	for (i = 0; i < dpu_kms->num_paths; i++)
 		icc_set_bw(dpu_kms->path[i], 0, 0);
 
+	msm_mdss_set_dpu_idle(dev, true);
+
 	return 0;
 }
 
@@ -1923,9 +1925,16 @@ static int __maybe_unused dpu_runtime_resume(struct device *dev)
 
 	ddev = dpu_kms->dev;
 
+	rc = msm_mdss_set_dpu_idle(dev, false);
+	if (rc) {
+		DPU_ERROR("mdss bus restore failed rc:%d\n", rc);
+		return rc;
+	}
+
 	rc = clk_bulk_prepare_enable(dpu_kms->num_clocks, dpu_kms->clocks);
 	if (rc) {
 		DPU_ERROR("clock enable failed rc:%d\n", rc);
+		msm_mdss_set_dpu_idle(dev, true);
 		return rc;
 	}
 

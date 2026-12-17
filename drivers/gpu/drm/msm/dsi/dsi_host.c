@@ -1714,14 +1714,19 @@ static void dsi_err_worker(struct work_struct *work)
 	u32 status = msm_host->err_work_state;
 
 	pr_err_ratelimited("%s: status=%x\n", __func__, status);
-	if (status & DSI_ERR_STATE_MDP_FIFO_UNDERFLOW)
-		dsi_sw_reset(msm_host);
+	if (!msm_mdss_bus_get(&msm_host->pdev->dev)) {
+		if (status & DSI_ERR_STATE_MDP_FIFO_UNDERFLOW)
+			dsi_sw_reset(msm_host);
 
-	/* It is safe to clear here because error irq is disabled. */
-	msm_host->err_work_state = 0;
+		/* It is safe to clear here because error irq is disabled. */
+		msm_host->err_work_state = 0;
 
-	/* enable dsi error interrupt */
-	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 1);
+		/* enable dsi error interrupt */
+		dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 1);
+		msm_mdss_bus_put(&msm_host->pdev->dev);
+	} else {
+		msm_host->err_work_state = 0;
+	}
 }
 
 static u32 dsi_ack_err_status(struct msm_dsi_host *msm_host)
@@ -2593,15 +2598,19 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 	if (ret)
 		return ret;
 
+	ret = msm_mdss_bus_get(dev);
+	if (ret)
+		goto put_runtime;
+
 	if (!msm_host->power_on) {
 		ret = cfg_hnd->ops->link_clk_set_rate(msm_host);
 		if (ret)
-			goto put_runtime;
+			goto put_bus;
 	}
 
 	ret = cfg_hnd->ops->link_clk_enable(msm_host);
 	if (ret)
-		goto put_runtime;
+		goto put_bus;
 
 	/* TODO: vote for bus bandwidth */
 
@@ -2620,6 +2629,8 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 
 	return 0;
 
+put_bus:
+	msm_mdss_bus_put(dev);
 put_runtime:
 	pm_runtime_put(dev);
 	return ret;
@@ -2646,6 +2657,7 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
 	/* TODO: unvote for bus bandwidth */
 
 	cfg_hnd->ops->link_clk_disable(msm_host);
+	msm_mdss_bus_put(&msm_host->pdev->dev);
 	pm_runtime_put(&msm_host->pdev->dev);
 }
 
@@ -3023,7 +3035,13 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 		goto unlock_ret;
 	}
 
-	dsi_ctrl_disable(msm_host);
+	{
+		int bus_ret = msm_mdss_bus_get(&msm_host->pdev->dev);
+
+		dsi_ctrl_disable(msm_host);
+		if (!bus_ret)
+			msm_mdss_bus_put(&msm_host->pdev->dev);
+	}
 
 	pinctrl_pm_select_sleep_state(&msm_host->pdev->dev);
 
@@ -3102,10 +3120,15 @@ void msm_dsi_host_snapshot(struct msm_disp_state *disp_state, struct mipi_dsi_ho
 
 	if (pm_runtime_resume_and_get(&msm_host->pdev->dev))
 		return;
+	if (msm_mdss_bus_get(&msm_host->pdev->dev)) {
+		pm_runtime_put_sync(&msm_host->pdev->dev);
+		return;
+	}
 
 	msm_disp_snapshot_add_block(disp_state, msm_host->ctrl_size,
 			msm_host->ctrl_base, "dsi%d_ctrl", msm_host->id);
 
+	msm_mdss_bus_put(&msm_host->pdev->dev);
 	pm_runtime_put_sync(&msm_host->pdev->dev);
 }
 
