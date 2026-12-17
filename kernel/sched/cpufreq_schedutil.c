@@ -268,7 +268,8 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	return cpufreq_driver_resolve_freq(policy, freq);
 }
 
-static unsigned long sugov_apply_headroom(int cpu, unsigned long actual)
+static unsigned long sugov_apply_headroom(int cpu, unsigned long actual,
+					  unsigned long cap)
 {
 	unsigned long knee, boosted;
 
@@ -277,22 +278,22 @@ static unsigned long sugov_apply_headroom(int cpu, unsigned long actual)
 
 	if (static_branch_unlikely(&sugov_screen_off)) {
 		if (cpu < 4)
-			knee = 115;
+			knee = (cap * 25) >> 6;
 		else if (cpu < 7)
-			knee = 505;
+			knee = (cap * 40) >> 6;
 		else
-			knee = 616;
+			knee = (cap * 45) >> 6;
 
 		boosted = actual + (actual >> 3);
 		return boosted > knee ? max(knee, actual) : boosted;
 	}
 
 	if (cpu < 4)
-		knee = 267;
+		knee = (cap * 55) >> 6;
 	else if (cpu < 7)
-		knee = 616;
+		knee = (cap * 49) >> 6;
 	else
-		knee = 726;
+		knee = (cap * 53) >> 6;
 
 	boosted = actual + (actual >> 2);
 	return boosted > knee ? max(knee, actual + (actual >> 3)) : boosted;
@@ -303,7 +304,7 @@ unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
 				       unsigned long max)
 {
 	/* Add dvfs headroom to actual utilization */
-	actual = sugov_apply_headroom(cpu, actual);
+	actual = sugov_apply_headroom(cpu, actual, arch_scale_cpu_capacity(cpu));
 	/* Actually we don't need to target the max performance */
 	if (actual < max)
 		max = actual;
