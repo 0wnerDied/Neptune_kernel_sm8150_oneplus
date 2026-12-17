@@ -1,4 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0
+ifeq ($(CONFIG_ONEPLUS_BOOT_MODE),y)
+dtb-$(CONFIG_ARCH_QCOM)	+= sm8150-oneplus-guacamole.dtb
+DTC_FLAGS_sm8150-oneplus-guacamole += -@
+dtb-$(CONFIG_ARCH_QCOM)	+= sm8150-oneplus-guacamoleb.dtb
+DTC_FLAGS_sm8150-oneplus-guacamoleb += -@
+else
 dtb-$(CONFIG_ARCH_QCOM)	+= apq8016-sbc.dtb
 
 apq8016-sbc-d3-camera-mezzanine-dtbs	:= apq8016-sbc.dtb apq8016-sbc-d3-camera-mezzanine.dtbo
@@ -477,3 +483,4 @@ x1p64100-microsoft-denali-el2-dtbs	:= x1p64100-microsoft-denali.dtb x1-el2.dtbo
 dtb-$(CONFIG_ARCH_QCOM)	+= x1p64100-microsoft-denali.dtb x1p64100-microsoft-denali-el2.dtb
 x1p42100-microsoft-sp12in-el2-dtbs	:= x1p42100-microsoft-sp12in.dtb x1-el2.dtbo
 dtb-$(CONFIG_ARCH_QCOM)	+= x1p42100-microsoft-sp12in.dtb x1p42100-microsoft-sp12in-el2.dtb
+endif
