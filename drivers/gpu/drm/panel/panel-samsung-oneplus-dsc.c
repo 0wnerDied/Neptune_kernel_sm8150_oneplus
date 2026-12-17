@@ -4222,10 +4222,9 @@ static int samsung_oneplus_dsc_bl_update_status(struct backlight_device *bl)
 				schedule_work(&ctx->dc_update_work);
 			return 0;
 		}
-		if (ctx->dc_pcc_active)
+		if (ctx->dc_pcc_active ||
+		    (ctx->dbv_valid && ctx->applied_dbv > floor))
 			ret = 0;
-		else if (ctx->dbv_valid && ctx->applied_dbv > floor)
-			ret = samsung_oneplus_dsc_write_brightness(ctx, floor);
 		else
 			ret = samsung_oneplus_dsc_write_brightness(ctx, brightness);
 		schedule_work(&ctx->dc_update_work);
