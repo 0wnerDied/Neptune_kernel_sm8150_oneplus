@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <linux/dma-map-ops.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/iommu/qcom-video.h>
@@ -42,7 +43,7 @@ static const struct qcom_video_profile sm8150_video_profiles[] = {
 		.parent = "qcom,sm8150-venus",
 		.type = QCOM_SECURE_BUFFER_NONPIXEL,
 		.sid = 0x2304, .mask = 0x60,
-		.iova_start = 0x01000000, .iova_end = 0x247fffff,
+		.iova_start = 0x01000000, .iova_end = 0x257fffff,
 	}, {
 		.compatible = "qcom,sm8150-dpu-protected",
 		.parent = "qcom,sm8150-mdss",
@@ -211,6 +212,8 @@ static int qcom_video_pgtable_reserve(struct qcom_video_pgtable *pool,
 				run_pages++;
 			}
 
+			arch_dma_prep_coherent(first,
+					       (size_t)run_pages * PAGE_SIZE);
 			ret = qcom_scm_assign_mem(PFN_PHYS(run_pfn),
 						  (size_t)run_pages * PAGE_SIZE,
 						  &src, vmperm, ARRAY_SIZE(vmperm));

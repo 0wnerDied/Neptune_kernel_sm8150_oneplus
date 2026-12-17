@@ -1082,8 +1082,10 @@ static void arm_smmu_write_s2cr(struct arm_smmu_device *smmu, int idx)
 
 static void arm_smmu_write_sme(struct arm_smmu_device *smmu, int idx)
 {
+	if (smmu->smrs && !smmu->smrs[idx].valid)
+		arm_smmu_write_smr(smmu, idx);
 	arm_smmu_write_s2cr(smmu, idx);
-	if (smmu->smrs)
+	if (smmu->smrs && smmu->smrs[idx].valid)
 		arm_smmu_write_smr(smmu, idx);
 }
 
@@ -1209,6 +1211,8 @@ static int arm_smmu_master_alloc_smes(struct device *dev)
 			smrs[idx].id = sid;
 			smrs[idx].mask = mask;
 			smrs[idx].valid = true;
+			if (arm_smmu_video_secure_device(dev))
+				smmu->s2crs[idx].type = S2CR_TYPE_FAULT;
 		}
 		smmu->s2crs[idx].count++;
 		cfg->smendx[i] = (s16)idx;
@@ -1872,18 +1876,21 @@ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
 	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sGFSR, reg);
 
 	/*
-	 * Reset stream mapping groups: Initial values mark all SMRn as
-	 * invalid and all S2CRn as bypass unless overridden.
+	 * Write context banks before stream mapping groups so QHEE sees a
+	 * valid Stage-1 CBAR before programming secure SMRs on resume.
 	 */
 	mutex_lock(&smmu->stream_map_mutex);
-	for (i = 0; i < smmu->num_mapping_groups; ++i)
-		arm_smmu_write_sme(smmu, i);
-
-	/* Make sure all context banks are disabled and clear CB_FSR  */
 	for (i = 0; i < smmu->num_context_banks; ++i) {
 		arm_smmu_write_context_bank(smmu, i);
 		arm_smmu_cb_write(smmu, i, ARM_SMMU_CB_FSR, ARM_SMMU_CB_FSR_FAULT);
 	}
+
+	/*
+	 * Reset stream mapping groups: Initial values mark all SMRn as
+	 * invalid and all S2CRn as bypass unless overridden.
+	 */
+	for (i = 0; i < smmu->num_mapping_groups; ++i)
+		arm_smmu_write_sme(smmu, i);
 	mutex_unlock(&smmu->stream_map_mutex);
 
 	/* Invalidate the TLB, just in case */
