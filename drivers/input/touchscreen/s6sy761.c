@@ -1214,10 +1214,9 @@ static int s6sy761_init_application(struct s6sy761_data *sdata)
 	if (ret)
 		return ret;
 
-	/* enable touch + palm + wet functionality (0x0061) */
+	/* enable touch and palm functionality without wet-mode IRQs */
 	ret = s6sy761_write_u16(sdata, S6SY761_TOUCH_FUNCTION,
-				S6SY761_MASK_TOUCH | S6SY761_MASK_PALM |
-				S6SY761_MASK_WET);
+				S6SY761_MASK_TOUCH | S6SY761_MASK_PALM);
 	if (ret)
 		return ret;
 
