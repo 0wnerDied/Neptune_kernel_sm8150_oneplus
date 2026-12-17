@@ -201,6 +201,7 @@ struct icc_bwmon {
 	struct qcom_bwmon_profile *hw;
 	struct devfreq *df;
 	unsigned long next_sample;
+	unsigned int irq_enable;
 	u32 sample_ms;
 	u32 throttle;
 	bool running;
@@ -649,8 +650,9 @@ static void bwmon_start(struct icc_bwmon *bwmon)
 	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_MED], bw_low);
 	bwmon_init_zones(bwmon);
 
+	bwmon->irq_enable = bwmon->df ? BIT(3) : BWMON_IRQ_ENABLE_MASK;
 	bwmon_clear_irq(bwmon);
-	bwmon_enable(bwmon, BWMON_IRQ_ENABLE_MASK);
+	bwmon_enable(bwmon, bwmon->irq_enable);
 }
 
 static irqreturn_t bwmon_intr(int irq, void *dev_id)
@@ -777,7 +779,7 @@ static int bwmon_read_peak(struct device *dev, u32 *mibps)
 		ret = regmap_field_read(bwmon->regs[i], &count);
 		if (ret) {
 			bwmon_clear_irq(bwmon);
-			bwmon_enable(bwmon, BWMON_IRQ_ENABLE_MASK);
+			bwmon_enable(bwmon, bwmon->irq_enable ?: BWMON_IRQ_ENABLE_MASK);
 			return ret;
 		}
 		peak = max(peak, count);
@@ -794,6 +796,7 @@ static int bwmon_read_peak(struct device *dev, u32 *mibps)
 static void bwmon_arm(struct device *dev, const struct qcom_bwmon_config *cfg, u32 high, u32 low)
 {
 	struct icc_bwmon *bwmon = dev_get_drvdata(dev);
+	unsigned int irq_enable;
 
 	if (!bwmon->running)
 		return;
@@ -803,7 +806,10 @@ static void bwmon_arm(struct device *dev, const struct qcom_bwmon_config *cfg, u
 		return;
 	}
 
+	/* Mask Zone 1 at minimum OPP so zero-traffic windows stay quiet. */
+	irq_enable = !low ? BIT(3) : BWMON_IRQ_ENABLE_MASK;
 	bwmon->sample_ms = cfg->sample_ms;
+	bwmon->irq_enable = irq_enable;
 	bwmon->next_sample = jiffies + msecs_to_jiffies(cfg->sample_ms);
 	bwmon->throttle = FIELD_PREP(BWMON_V4_THROTTLE_ADJ, cfg->throttle_adj);
 	bwmon_clear_counters(bwmon, false);
@@ -812,7 +818,7 @@ static void bwmon_arm(struct device *dev, const struct qcom_bwmon_config *cfg, u
 	regmap_field_write(bwmon->regs[F_SAMPLE_WINDOW], cfg->sample_ms * (HW_TIMER_HZ / 1000));
 	regmap_field_write(bwmon->regs[F_THRESHOLD_HIGH], bwmon_mibps_to_count(bwmon, high));
 	regmap_field_write(bwmon->regs[F_THRESHOLD_MED], bwmon_mibps_to_count(bwmon, low));
-	bwmon_enable(bwmon, BWMON_IRQ_ENABLE_MASK);
+	bwmon_enable(bwmon, irq_enable);
 }
 
 static irqreturn_t bwmon_devfreq_irq(int irq, void *dev_id)
