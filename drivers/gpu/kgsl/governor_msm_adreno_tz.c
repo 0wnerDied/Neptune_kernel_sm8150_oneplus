@@ -211,25 +211,26 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	floor_us = high_refresh ? FLOOR_90HZ : FLOOR_60HZ;
 
 	/*
-	 * Do not waste CPU cycles running this algorithm if
-	 * the GPU just started, or if less than floor_us time
-	 * has passed since the last run, or the GPU hasn't been
-	 * busier than MIN_BUSY (unless CEILING elapsed), or there
-	 * is only 1 power level.
+	 * Wait for one full display frame before evaluating utilization, and
+	 * skip idle-floor samples only when already at the lowest OPP so high
+	 * OPPs can still decay promptly under light UI updates.
 	 */
 	if (stats->total_time == 0 ||
 	    priv->bin.total_time < floor_us ||
-	    ((u64)priv->bin.busy_time < MIN_BUSY &&
-	     priv->bin.total_time < CEILING) ||
-	    devfreq->profile->max_state <= 1) {
+	    devfreq->profile->max_state <= 1)
 		return 0;
-	}
 
 	level = devfreq_get_freq_level(devfreq, cur_freq);
 	if (level < 0) {
 		pr_err(TAG "bad freq %ld\n", cur_freq);
 		return level;
 	}
+
+	max_level = devfreq->profile->max_state - 1;
+	if (level >= max_level &&
+	    (u64)priv->bin.busy_time < MIN_BUSY &&
+	    priv->bin.total_time < CEILING)
+		return 0;
 
 	total_time = priv->bin.total_time;
 	busy_time = priv->bin.busy_time;
@@ -259,7 +260,6 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		urgent = 920;
 	}
 
-	max_level = devfreq->profile->max_state - 1;
 	new_level = level;
 
 	if (!priv->disable_busy_time_burst && busy_time > CEILING) {
