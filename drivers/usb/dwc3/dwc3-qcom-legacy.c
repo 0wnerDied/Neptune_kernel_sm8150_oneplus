@@ -181,6 +181,17 @@ static int dwc3_qcom_interconnect_disable(struct dwc3_qcom *qcom)
 	return 0;
 }
 
+static void dwc3_qcom_set_gadget_wakeup(struct dwc3_qcom *qcom, bool active)
+{
+	if (!device_can_wakeup(qcom->dev))
+		return;
+
+	if (active)
+		pm_stay_awake(qcom->dev);
+	else
+		pm_relax(qcom->dev);
+}
+
 static void dwc3_qcom_legacy_pre_set_role(struct dwc3 *dwc, enum usb_role role)
 {
 	struct dwc3_qcom *qcom;
@@ -193,6 +204,8 @@ static void dwc3_qcom_legacy_pre_set_role(struct dwc3 *dwc, enum usb_role role)
 		return;
 
 	active = role == USB_ROLE_DEVICE;
+	if (!active)
+		dwc3_qcom_set_gadget_wakeup(qcom, false);
 	guard(mutex)(&qcom->lock);
 	qcom->current_role = role;
 	qcom->vbus_active = active;
@@ -223,9 +236,23 @@ static void dwc3_qcom_legacy_pre_run_stop(struct dwc3 *dwc, bool is_on)
 		dwc3_qcom_vbus_override_enable(qcom, true);
 }
 
+static void dwc3_qcom_legacy_gadget_active(struct dwc3 *dwc, bool active)
+{
+	struct dwc3_qcom *qcom;
+
+	if (!dwc->dev->parent)
+		return;
+	qcom = dev_get_drvdata(dwc->dev->parent);
+	if (!qcom)
+		return;
+
+	dwc3_qcom_set_gadget_wakeup(qcom, active);
+}
+
 const struct dwc3_glue_ops dwc3_qcom_legacy_glue_ops = {
 	.pre_set_role	= dwc3_qcom_legacy_pre_set_role,
 	.pre_run_stop	= dwc3_qcom_legacy_pre_run_stop,
+	.gadget_active	= dwc3_qcom_legacy_gadget_active,
 };
 
 static int dwc3_qcom_vbus_notifier(struct notifier_block *nb,
@@ -532,10 +559,12 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 	if (qcom->is_suspended)
 		return 0;
 
-	for (i = 0; i < qcom->num_ports; i++) {
-		val = readl(qcom->qscratch_base + pwr_evnt_irq_stat_reg[i]);
-		if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
-			dev_err(qcom->dev, "port-%d HS-PHY not in L2\n", i + 1);
+	if (dwc3_qcom_is_host(qcom)) {
+		for (i = 0; i < qcom->num_ports; i++) {
+			val = readl(qcom->qscratch_base + pwr_evnt_irq_stat_reg[i]);
+			if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
+				dev_err(qcom->dev, "port-%d HS-PHY not in L2\n", i + 1);
+		}
 	}
 
 	/*
@@ -958,10 +987,13 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	if (ignore_pipe_clk)
 		dwc3_qcom_select_utmi_clk(qcom);
 
+	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
+	device_init_wakeup(&pdev->dev, wakeup_source);
+
 	ret = dwc3_qcom_of_register_core(pdev);
 	if (ret) {
 		dev_err(dev, "failed to register DWC3 Core, err=%d\n", ret);
-		goto clk_disable;
+		goto wakeup_disable;
 	}
 
 	ret = dwc3_qcom_create_ssusb_link(qcom);
@@ -982,8 +1014,6 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	if (ret)
 		goto depopulate;
 
-	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
-	device_init_wakeup(&pdev->dev, wakeup_source);
 	device_init_wakeup(&qcom->dwc3->dev, wakeup_source);
 
 	qcom->is_suspended = false;
@@ -997,6 +1027,8 @@ depopulate:
 	of_platform_depopulate(&pdev->dev);
 	platform_device_put(qcom->dwc3);
 	dwc3_qcom_interconnect_exit(qcom);
+wakeup_disable:
+	device_init_wakeup(&pdev->dev, false);
 clk_disable:
 	for (i = qcom->num_clocks - 1; i >= 0; i--) {
 		clk_disable_unprepare(qcom->clks[i]);
@@ -1016,6 +1048,7 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 
 	of_platform_depopulate(&pdev->dev);
 	platform_device_put(qcom->dwc3);
+	dwc3_qcom_set_gadget_wakeup(qcom, false);
 
 	for (i = qcom->num_clocks - 1; i >= 0; i--) {
 		clk_disable_unprepare(qcom->clks[i]);
@@ -1026,6 +1059,7 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 	dwc3_qcom_interconnect_exit(qcom);
 	reset_control_assert(qcom->resets);
 
+	device_init_wakeup(dev, false);
 	pm_runtime_allow(dev);
 	pm_runtime_disable(dev);
 }

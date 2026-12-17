@@ -2754,6 +2754,11 @@ static void dwc3_gadget_disable_irq(struct dwc3 *dwc);
 static void __dwc3_gadget_stop(struct dwc3 *dwc);
 static int __dwc3_gadget_start(struct dwc3 *dwc);
 
+static inline void dwc3_gadget_update_active(struct dwc3 *dwc)
+{
+	dwc3_gadget_active(dwc, dwc->connected && !dwc->suspended);
+}
+
 static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
 {
 	unsigned long flags;
@@ -2766,6 +2771,7 @@ static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
 	}
 
 	dwc->connected = false;
+	dwc3_gadget_update_active(dwc);
 
 	/*
 	 * Attempt to end pending SETUP status phase, and not wait for the
@@ -4205,6 +4211,7 @@ static void dwc3_gadget_disconnect_interrupt(struct dwc3 *dwc)
 	dwc3_gadget_dctl_write_safe(dwc, reg);
 
 	dwc->connected = false;
+	dwc3_gadget_update_active(dwc);
 
 	dwc3_disconnect_gadget(dwc);
 
@@ -4291,6 +4298,7 @@ static void dwc3_gadget_reset_interrupt(struct dwc3 *dwc)
 	 */
 	dwc3_stop_active_transfers(dwc);
 	dwc->connected = true;
+	dwc3_gadget_update_active(dwc);
 
 	reg = dwc3_readl(dwc, DWC3_DCTL);
 	reg &= ~DWC3_DCTL_TSTCTRL_MASK;
@@ -4455,6 +4463,7 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 static void dwc3_gadget_wakeup_interrupt(struct dwc3 *dwc, unsigned int evtinfo)
 {
 	dwc->suspended = false;
+	dwc3_gadget_update_active(dwc);
 
 	/*
 	 * TODO take core out of low power mode when that's
@@ -4556,6 +4565,7 @@ static void dwc3_gadget_linksts_change_interrupt(struct dwc3 *dwc,
 			dwc3_gadget_enable_linksts_evts(dwc, false);
 			dwc3_resume_gadget(dwc);
 			dwc->suspended = false;
+			dwc3_gadget_update_active(dwc);
 		}
 		break;
 	case DWC3_LINK_STATE_U1:
@@ -4596,6 +4606,7 @@ static void dwc3_gadget_suspend_interrupt(struct dwc3 *dwc,
 
 	if (!dwc->suspended && next == DWC3_LINK_STATE_U3) {
 		dwc->suspended = true;
+		dwc3_gadget_update_active(dwc);
 		dwc3_suspend_gadget(dwc);
 	}
 
