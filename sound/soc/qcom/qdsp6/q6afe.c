@@ -1716,6 +1716,7 @@ int q6afe_set_common_calibration(struct device *dev, enum q6afe_calibration_type
 	cal->rate = rate;
 	cal->size = size;
 	cal->instance_id_supported = instance_id_supported;
+	list_move_tail(&cal->node, &afe->cal_slots);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(q6afe_set_common_calibration);
@@ -2302,19 +2303,24 @@ int q6afe_set_nxp_speaker_re25(struct q6afe_port *port, bool instance_id_support
 }
 EXPORT_SYMBOL_GPL(q6afe_set_nxp_speaker_re25);
 
-static int q6afe_apply_hw_delay(struct q6afe_port *port, bool capture, u32 acdb_id, u32 rate,
-				bool instance_id_supported)
+static int q6afe_apply_hw_delay(struct q6afe_port *port, bool capture, u32 acdb_id,
+				u32 rate, u32 fallback_rate, bool instance_id_supported)
 {
 	struct q6afe *afe = port->afe;
 	struct q6afe_calibration_hw_delay *entry;
-	size_t i;
+	const u32 rates[2] = { rate, fallback_rate };
+	size_t i, r;
 
 	lockdep_assert_held(&afe->lock);
-	list_for_each_entry(entry, &afe->cal_hw_delays, node) {
-		if (entry->capture != capture || entry->acdb_id != acdb_id)
+	for (r = 0; r < ARRAY_SIZE(rates); r++) {
+		if (!rates[r] || (r == 1 && rates[1] == rates[0]))
 			continue;
-		for (i = 0; i < entry->count; i++) {
-			if (entry->entries[i].sample_rate == rate) {
+		list_for_each_entry(entry, &afe->cal_hw_delays, node) {
+			if (entry->capture != capture || entry->acdb_id != acdb_id)
+				continue;
+			for (i = 0; i < entry->count; i++) {
+				if (entry->entries[i].sample_rate != rates[r])
+					continue;
 				const __le32 data[] = {
 					cpu_to_le32(1),
 					cpu_to_le32(entry->entries[i].delay_usec),
@@ -2349,8 +2355,8 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 	enum q6afe_calibration_type type = capture ? Q6AFE_CAL_COMMON_TX : Q6AFE_CAL_COMMON_RX;
 	struct q6afe_calibration_topology *entry;
 	struct q6afe_calibration_packet packet = {};
-	struct q6afe_calibration_slot *cal;
-	bool receiver, ultrasound_tx, nxp_feedback, empty_cal_ok;
+	struct q6afe_calibration_slot *iter, *cal = NULL, *fallback = NULL;
+	bool receiver, ultrasound_tx, nxp_feedback, empty_cal_ok, quat_mi2s;
 	u32 topology = 0;
 	size_t length;
 	int ret;
@@ -2381,42 +2387,58 @@ int q6afe_apply_port_calibration(struct q6afe_port *port, u32 acdb_id, u32 rate,
 	nxp_feedback = port->id == AFE_PORT_ID_QUATERNARY_MI2S_TX &&
 		       topology == Q6AFE_TOPOLOGY_NXP_FEEDBACK;
 	empty_cal_ok = receiver || ultrasound_tx || nxp_feedback;
-	list_for_each_entry(cal, &afe->cal_slots, node) {
-		if (cal->type != type || cal->acdb_id != acdb_id || cal->rate != rate ||
-		    (!cal->size && !empty_cal_ok))
-			continue;
-		ret = q6afe_program_topology(port, cal, topology);
-		if (ret)
-			return ret;
-		ret = q6afe_apply_hw_delay(port, capture, acdb_id, rate,
-					   cal->instance_id_supported);
-		if (ret)
-			return ret;
-		if (cal->size) {
-			ret = q6afe_map_cal_slot_locked(afe, cal);
-			if (ret)
-				return ret;
-			length = q6afe_calibration_packet(&packet, port->id,
-							  cal->instance_id_supported, cal->size);
-			packet.hdr.pkt_size = length;
-			packet.addr_lo = cpu_to_le32(lower_32_bits(cal->address));
-			packet.addr_hi = cpu_to_le32(upper_32_bits(cal->address));
-			packet.handle = cpu_to_le32(cal->handle);
-			ret = q6afe_send_sync(afe, cal->lease, (struct apr_pkt *)&packet,
-						     NULL, NULL);
-			if (ret)
-				return ret;
-		}
+	quat_mi2s = port->id == AFE_PORT_ID_QUATERNARY_MI2S_RX ||
+		    port->id == AFE_PORT_ID_QUATERNARY_MI2S_TX;
 
-		if (port->id == AFE_PORT_ID_QUATERNARY_MI2S_TX)
-			afe->nxp_tx_calibrated = topology == Q6AFE_TOPOLOGY_NXP_FEEDBACK;
-		if (receiver)
-			afe->quat_rx_state = Q6AFE_QUAT_RX_RECEIVER_CONFIGURED;
-		result->topology = topology;
-		result->instance_id_supported = cal->instance_id_supported;
-		return 0;
+	list_for_each_entry_reverse(iter, &afe->cal_slots, node) {
+		if (iter->type != type || iter->acdb_id != acdb_id ||
+		    (!iter->size && !empty_cal_ok))
+			continue;
+		if (iter->rate == rate) {
+			if (!cal || (!cal->size && iter->size))
+				cal = iter;
+			if (cal->size)
+				break;
+		} else if (quat_mi2s) {
+			if (!fallback || (!fallback->size && iter->size))
+				fallback = iter;
+		}
 	}
-	return -ENODATA;
+	if (!cal)
+		cal = fallback;
+	if (!cal)
+		return -ENODATA;
+
+	ret = q6afe_program_topology(port, cal, topology);
+	if (ret)
+		return ret;
+	ret = q6afe_apply_hw_delay(port, capture, acdb_id, rate, cal->rate,
+				   cal->instance_id_supported);
+	if (ret)
+		return ret;
+	if (cal->size) {
+		ret = q6afe_map_cal_slot_locked(afe, cal);
+		if (ret)
+			return ret;
+		length = q6afe_calibration_packet(&packet, port->id,
+						  cal->instance_id_supported, cal->size);
+		packet.hdr.pkt_size = length;
+		packet.addr_lo = cpu_to_le32(lower_32_bits(cal->address));
+		packet.addr_hi = cpu_to_le32(upper_32_bits(cal->address));
+		packet.handle = cpu_to_le32(cal->handle);
+		ret = q6afe_send_sync(afe, cal->lease, (struct apr_pkt *)&packet,
+				      NULL, NULL);
+		if (ret)
+			return ret;
+	}
+
+	if (port->id == AFE_PORT_ID_QUATERNARY_MI2S_TX)
+		afe->nxp_tx_calibrated = topology == Q6AFE_TOPOLOGY_NXP_FEEDBACK;
+	if (receiver)
+		afe->quat_rx_state = Q6AFE_QUAT_RX_RECEIVER_CONFIGURED;
+	result->topology = topology;
+	result->instance_id_supported = cal->instance_id_supported;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(q6afe_apply_port_calibration);
 
