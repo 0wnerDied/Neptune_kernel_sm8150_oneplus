@@ -24,7 +24,6 @@
 #include <linux/of_platform.h>
 #include <linux/oneplus/boot_mode.h>
 #include <linux/platform_device.h>
-#include <linux/pm_wakeirq.h>
 #include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/rcupdate.h>
@@ -112,6 +111,7 @@ struct gf9508 {
 	int irq;
 	bool hal_irq_enabled;
 	bool irq_enabled;
+	bool wake_enabled;
 	bool panel_nb_registered;
 	struct fwnode_handle *panel_fwnode;
 	struct drm_panel_follower panel_follower;
@@ -513,10 +513,18 @@ static void gf9508_irq_enable(struct gf9508 *sensor, bool enable)
 	if (sensor->irq_enabled == enable)
 		return;
 
-	if (enable)
+	if (enable) {
 		enable_irq(sensor->irq);
-	else
+		if (device_may_wakeup(sensor->dev) && !sensor->wake_enabled &&
+		    !enable_irq_wake(sensor->irq))
+			sensor->wake_enabled = true;
+	} else {
+		if (sensor->wake_enabled) {
+			disable_irq_wake(sensor->irq);
+			sensor->wake_enabled = false;
+		}
 		disable_irq(sensor->irq);
+	}
 	sensor->irq_enabled = enable;
 }
 
@@ -1008,9 +1016,6 @@ static int gf9508_probe(struct platform_device *pdev)
 		ret = devm_add_action_or_reset(dev, gf9508_wakeup_disable, dev);
 		if (ret)
 			return ret;
-		ret = devm_pm_set_wake_irq(dev, sensor->irq);
-		if (ret)
-			return ret;
 	}
 
 	sensor->input = devm_input_allocate_device(dev);
@@ -1123,6 +1128,7 @@ static void gf9508_remove(struct platform_device *pdev)
 			WRITE_ONCE(sensor->removed, true);
 		sensor->hal_irq_enabled = false;
 		gf9508_set_power(sensor, false);
+		gf9508_irq_enable(sensor, false);
 	}
 	gf9508_cleanup_soc_compat(sensor);
 }
