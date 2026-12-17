@@ -515,6 +515,8 @@ u32 venus_msm_buffer_flags(u32 flags, u32 hfi_flags)
 		flags |= VIDC_MSM_BUF_FLAG_DATACORRUPT;
 	if (hfi_flags & HFI_BUFFERFLAG_DROP_FRAME)
 		flags |= VIDC_MSM_BUF_FLAG_DROP_FRAME;
+	if (hfi_flags & HFI_BUFFERFLAG_ENDOFSUBFRAME)
+		flags |= VIDC_MSM_BUF_FLAG_ENDOFSUBFRAME;
 	return flags;
 }
 EXPORT_SYMBOL_GPL(venus_msm_buffer_flags);
