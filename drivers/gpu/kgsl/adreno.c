@@ -1484,8 +1484,10 @@ static int adreno_of_get_power(struct adreno_device *adreno_dev,
 
 	if (node && of_device_is_compatible(node, "operating-points-v2")) {
 		ret = adreno_of_parse_pwrlevels(adreno_dev);
-		if (!ret)
+		if (!ret) {
+			adreno_of_get_limits(adreno_dev, pdev->dev.of_node);
 			adreno_of_get_limits(adreno_dev, node);
+		}
 	} else
 		ret = adreno_of_get_legacy_pwrlevels_bins(adreno_dev, pdev->dev.of_node);
 

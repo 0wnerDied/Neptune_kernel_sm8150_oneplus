@@ -1257,7 +1257,8 @@ static const struct adreno_a6xx_core adreno_gpu_core_a640 = {
 		DEFINE_ADRENO_REV(ADRENO_REV_A640, 6, 4, 0, ANY_ID),
 		.chipid = 0x06040001,
 		.features = ADRENO_CONTENT_PROTECTION | ADRENO_IOCOHERENT |
-			ADRENO_IFPC | ADRENO_PREEMPTION | ADRENO_L3_VOTE,
+			ADRENO_IFPC | ADRENO_PREEMPTION | ADRENO_LM |
+			ADRENO_L3_VOTE,
 		.gpudev = &adreno_a6xx_gmu_gpudev.base,
 		.perfcounters = &adreno_a6xx_legacy_perfcounters,
 		.uche_gmem_alignment = SZ_1M,

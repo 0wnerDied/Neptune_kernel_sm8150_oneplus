@@ -617,15 +617,21 @@ int a6xx_hfi_send_lm_feature_ctrl(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct hfi_set_value_cmd req;
+	bool has_slope;
 	u32 slope = 0;
 	int ret;
 
 	if (!adreno_dev->lm_enabled)
 		return 0;
 
-	memset(&req, 0, sizeof(req));
+	has_slope = !nvmem_cell_read_u32(&device->pdev->dev, "isense_slope", &slope);
 
-	nvmem_cell_read_u32(&device->pdev->dev, "isense_slope", &slope);
+	ret = a6xx_hfi_send_feature_ctrl(adreno_dev, HFI_FEATURE_LM, 1,
+					 device->pwrctrl.throttle_mask);
+	if (ret || !has_slope)
+		return ret;
+
+	memset(&req, 0, sizeof(req));
 
 	ret = CMD_MSG_HDR(req, H2F_MSG_SET_VALUE);
 	if (ret)
@@ -635,13 +641,7 @@ int a6xx_hfi_send_lm_feature_ctrl(struct adreno_device *adreno_dev)
 	req.subtype = 0;
 	req.data = slope;
 
-	ret = a6xx_hfi_send_feature_ctrl(adreno_dev, HFI_FEATURE_LM, 1,
-			device->pwrctrl.throttle_mask);
-
-	if (!ret)
-		ret = a6xx_hfi_send_generic_req(adreno_dev, &req, sizeof(req));
-
-	return ret;
+	return a6xx_hfi_send_generic_req(adreno_dev, &req, sizeof(req));
 }
 
 int a6xx_hfi_send_acd_feature_ctrl(struct adreno_device *adreno_dev)
