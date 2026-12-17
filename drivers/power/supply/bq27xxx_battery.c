@@ -2605,6 +2605,7 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 		.fwnode = dev_fwnode(di->dev),
 		.drv_data = di,
 		.no_wakeup_source = true,
+		.internal = di->guacamole,
 	};
 	int ret;
 
