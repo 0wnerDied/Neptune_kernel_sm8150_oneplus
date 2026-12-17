@@ -52,6 +52,7 @@ int guacamole_ipa_set_qos(struct device *dev, struct clk *core);
 #if IS_ENABLED(CONFIG_ARCH_QCOM)
 extern bool guacamole_boost_active;
 void guacamole_touch_frame_kick(void);
+void guacamole_wake_transition_boost(unsigned int duration_ms);
 
 static inline bool guacamole_interaction_active(void)
 {
@@ -59,6 +60,7 @@ static inline bool guacamole_interaction_active(void)
 }
 #else
 static inline void guacamole_touch_frame_kick(void) {}
+static inline void guacamole_wake_transition_boost(unsigned int duration_ms) {}
 
 static inline bool guacamole_interaction_active(void)
 {

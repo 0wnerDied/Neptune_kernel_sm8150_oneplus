@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Touch and fling-coasting interaction QoS booster for OnePlus SM8150.
+ * Touch and transition interaction QoS booster for OnePlus SM8150.
  *
  * Applies transient CPU idle-latency, DDR bandwidth, and L3 latency QoS
- * floors during active touch input and post-touch 90 Hz display flings,
- * releasing all requests back to defaults once interaction stops.
+ * floors during active touch input, panel state transitions, and
+ * post-touch display flings, releasing all requests once interaction stops.
  */
 
 #include <drm/msm_dpu.h>
@@ -27,6 +27,7 @@
 #define TOUCH_BOOST_DURATION_NS		(120ULL * NSEC_PER_MSEC)
 #define FLING_FRAME_EXTEND_NS		(28ULL * NSEC_PER_MSEC)
 #define FLING_MAX_AFTER_TOUCH_NS	(3000ULL * NSEC_PER_MSEC)
+#define PANEL_TRANSITION_BOOST_MS	400U
 
 /* Suppresses 1264/1702 us PSCI rail-pc while allowing 1 us clock-gated WFI. */
 #define TOUCH_CPU_DMA_LATENCY_US	1000
@@ -38,10 +39,12 @@
 bool guacamole_boost_active __read_mostly;
 EXPORT_SYMBOL_GPL(guacamole_boost_active);
 
+static bool boost_ready __read_mostly;
 static bool boost_screen_off __read_mostly;
 static u64 last_touch_ns __read_mostly;
 static u64 last_frame_ns __read_mostly;
 static u64 boost_expires_ns __read_mostly;
+static u64 transition_expires_ns __read_mostly;
 
 static DEFINE_MUTEX(boost_lock);
 static bool qos_applied;
@@ -52,6 +55,16 @@ static struct dev_pm_qos_request l3_prime_qos_req;
 static bool ddr_qos_ready;
 static bool l3_qos_ready;
 static bool l3_prime_qos_ready;
+
+static u64 guacamole_boost_deadline_ns(void)
+{
+	u64 trans = READ_ONCE(transition_expires_ns);
+
+	if (READ_ONCE(boost_screen_off))
+		return trans;
+
+	return max(READ_ONCE(boost_expires_ns), trans);
+}
 
 static bool guacamole_bind_named_qos(const char *name,
 				     struct dev_pm_qos_request *req)
@@ -135,10 +148,11 @@ static void guacamole_apply_qos(bool enable)
 
 static void guacamole_boost_work_fn(struct work_struct *work)
 {
-	u64 now = ktime_get_ns();
+	u64 now;
 
 	guard(mutex)(&boost_lock);
-	if (READ_ONCE(boost_screen_off) || now >= READ_ONCE(boost_expires_ns)) {
+	now = ktime_get_ns();
+	if (now >= guacamole_boost_deadline_ns()) {
 		WRITE_ONCE(guacamole_boost_active, false);
 		guacamole_apply_qos(false);
 		return;
@@ -158,19 +172,19 @@ static void guacamole_unboost_work_fn(struct work_struct *work)
 
 	guard(mutex)(&boost_lock);
 	now = ktime_get_ns();
-	expires = READ_ONCE(boost_expires_ns);
-	if (!READ_ONCE(boost_screen_off) && now < expires) {
+	expires = guacamole_boost_deadline_ns();
+	if (now < expires) {
 		mod_delayed_work(system_unbound_wq, &guacamole_unboost_work,
 				 nsecs_to_jiffies(expires - now) + 1);
 		return;
 	}
 
 	WRITE_ONCE(guacamole_boost_active, false);
-	/* Pair with touch/frame expiry updates before disabling QoS. */
+	/* Pair with touch/frame/transition expiry updates before disabling QoS. */
 	smp_mb();
 	now = ktime_get_ns();
-	expires = READ_ONCE(boost_expires_ns);
-	if (!READ_ONCE(boost_screen_off) && now < expires) {
+	expires = guacamole_boost_deadline_ns();
+	if (now < expires) {
 		WRITE_ONCE(guacamole_boost_active, true);
 		mod_delayed_work(system_unbound_wq, &guacamole_unboost_work,
 				 nsecs_to_jiffies(expires - now) + 1);
@@ -179,6 +193,29 @@ static void guacamole_unboost_work_fn(struct work_struct *work)
 
 	guacamole_apply_qos(false);
 }
+
+void guacamole_wake_transition_boost(unsigned int duration_ms)
+{
+	u64 now, next_exp;
+
+	if (!duration_ms || !READ_ONCE(boost_ready))
+		return;
+
+	now = ktime_get_ns();
+	next_exp = now + (u64)duration_ms * NSEC_PER_MSEC;
+	if (next_exp > READ_ONCE(transition_expires_ns))
+		WRITE_ONCE(transition_expires_ns, next_exp);
+	/* Publish expiry before reading active state (pairs with unboost). */
+	smp_mb();
+
+	if (!READ_ONCE(guacamole_boost_active)) {
+		WRITE_ONCE(guacamole_boost_active, true);
+		queue_work(system_highpri_wq, &guacamole_boost_work);
+		mod_delayed_work(system_unbound_wq, &guacamole_unboost_work,
+				 msecs_to_jiffies(duration_ms));
+	}
+}
+EXPORT_SYMBOL_GPL(guacamole_wake_transition_boost);
 
 void guacamole_touch_frame_kick(void)
 {
@@ -301,12 +338,11 @@ static int guacamole_touch_panel_cb(struct notifier_block *nb,
 	if (event == MSM_DPU_PANEL_OFF) {
 		WRITE_ONCE(boost_screen_off, true);
 		WRITE_ONCE(boost_expires_ns, 0);
-		WRITE_ONCE(guacamole_boost_active, false);
-		mod_delayed_work(system_unbound_wq, &guacamole_unboost_work, 0);
-	} else if (event == MSM_DPU_PANEL_ON) {
+	} else {
 		WRITE_ONCE(boost_screen_off, false);
 	}
 
+	guacamole_wake_transition_boost(PANEL_TRANSITION_BOOST_MS);
 	return NOTIFY_OK;
 }
 
@@ -323,6 +359,7 @@ static int __init guacamole_touch_boost_init(void)
 		return 0;
 
 	cpu_latency_qos_add_request(&latency_qos_req, PM_QOS_DEFAULT_VALUE);
+	WRITE_ONCE(boost_ready, true);
 
 #if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
 	if (samsung_oneplus_panel_get_power_state() == MSM_DPU_PANEL_OFF)
@@ -336,6 +373,7 @@ static int __init guacamole_touch_boost_init(void)
 #if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_ONEPLUS_DSC)
 		samsung_oneplus_panel_unregister_notifier(&guacamole_touch_panel_nb);
 #endif
+		WRITE_ONCE(boost_ready, false);
 		cpu_latency_qos_remove_request(&latency_qos_req);
 		return ret;
 	}
