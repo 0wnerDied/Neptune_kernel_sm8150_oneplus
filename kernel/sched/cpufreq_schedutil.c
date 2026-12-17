@@ -660,20 +660,30 @@ enum sugov_limit {
 	SUGOV_LIMIT_DOWN,
 };
 
+#define SM8150_MIN_UP_RATE_LIMIT_US	500U
+#define SM8150_MIN_DOWN_RATE_LIMIT_US	20000U
+
 static ssize_t sugov_store_limit(struct gov_attr_set *attr_set, const char *buf, size_t count,
 				 enum sugov_limit direction)
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
 	struct sugov_policy *sg_policy;
-	unsigned int limit;
+	unsigned int limit, up_limit, down_limit;
 
 	if (kstrtouint(buf, 10, &limit))
 		return -EINVAL;
 
+	up_limit = limit;
+	down_limit = limit;
+	if (oneplus_sm8150_machine()) {
+		up_limit = max(up_limit, SM8150_MIN_UP_RATE_LIMIT_US);
+		down_limit = max(down_limit, SM8150_MIN_DOWN_RATE_LIMIT_US);
+	}
+
 	if (direction != SUGOV_LIMIT_DOWN)
-		WRITE_ONCE(tunables->up_rate_limit_us, limit);
+		WRITE_ONCE(tunables->up_rate_limit_us, up_limit);
 	if (direction != SUGOV_LIMIT_UP)
-		WRITE_ONCE(tunables->down_rate_limit_us, limit);
+		WRITE_ONCE(tunables->down_rate_limit_us, down_limit);
 
 	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook)
 		sugov_update_rate_limit_us(sg_policy);
@@ -889,8 +899,8 @@ static int sugov_init(struct cpufreq_policy *policy)
 	}
 
 	if (oneplus_sm8150_machine()) {
-		tunables->up_rate_limit_us = 500;
-		tunables->down_rate_limit_us = 20000;
+		tunables->up_rate_limit_us = SM8150_MIN_UP_RATE_LIMIT_US;
+		tunables->down_rate_limit_us = SM8150_MIN_DOWN_RATE_LIMIT_US;
 	} else {
 		tunables->up_rate_limit_us = cpufreq_policy_transition_delay_us(policy);
 		tunables->down_rate_limit_us = tunables->up_rate_limit_us;
