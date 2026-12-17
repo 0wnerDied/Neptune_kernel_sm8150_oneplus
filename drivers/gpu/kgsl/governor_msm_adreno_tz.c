@@ -8,6 +8,7 @@
 #include <linux/errno.h>
 #include <linux/math64.h>
 #include <linux/of.h>
+#include <linux/oneplus/guacamole.h>
 #include <linux/spinlock.h>
 
 #include <drm/panel-samsung-oneplus.h>
@@ -19,6 +20,7 @@ static DEFINE_SPINLOCK(suspend_lock);
  * Sample across one full display frame (~11.1ms at 90Hz, ~16.7ms at 60Hz)
  * so intra-frame bursts do not alias to inflated utilization.
  */
+#define FLOOR_90HZ_INTERACTIVE	5000
 #define FLOOR_90HZ		10000
 #define FLOOR_60HZ		15000
 /*
@@ -181,7 +183,8 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	int level, new_level, max_level;
 	int context_count = 0;
 	unsigned long cur_freq;
-	bool high_refresh;
+	bool high_refresh, interactive;
+	int down_thres;
 	u64 total_time, busy_time, raw_permil, floor_us;
 	u32 eff, ewma, target, up, urgent;
 
@@ -208,7 +211,9 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		context_count = *((int *)stats->private_data);
 
 	high_refresh = oneplus_panel_get_refresh_rate() >= 90;
-	floor_us = high_refresh ? FLOOR_90HZ : FLOOR_60HZ;
+	interactive = high_refresh && guacamole_interaction_active();
+	floor_us = interactive ? FLOOR_90HZ_INTERACTIVE :
+		   (high_refresh ? FLOOR_90HZ : FLOOR_60HZ);
 
 	/*
 	 * Wait for one full display frame before evaluating utilization, and
@@ -250,14 +255,21 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		ewma = (eff + ewma * 3) >> 2;
 	priv->gov.ewma_util_permil = ewma;
 
-	if (high_refresh) {
+	if (interactive) {
+		target = 360;
+		up = 440;
+		urgent = 600;
+		down_thres = 4;
+	} else if (high_refresh) {
 		target = 520;
 		up = 640;
 		urgent = 800;
+		down_thres = 2;
 	} else {
 		target = 720;
 		up = 820;
 		urgent = 920;
+		down_thres = 2;
 	}
 
 	new_level = level;
@@ -266,8 +278,9 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		new_level = 0;
 		priv->gov.down_stay_cnt = 0;
 	} else if (eff >= urgent) {
-		if (ewma >= target) {
-			u64 req_freq = div_u64((u64)cur_freq * eff, target);
+		if (interactive || ewma >= target) {
+			u64 req_freq = div_u64((u64)cur_freq * max(eff, ewma),
+					       target);
 			int cap_level = level;
 
 			while (cap_level > 0 && table[cap_level] < req_freq)
@@ -277,7 +290,8 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 			new_level = max(level - 1, 0);
 		}
 		priv->gov.down_stay_cnt = 0;
-	} else if (eff >= up && ewma >= target) {
+	} else if ((eff >= up && (interactive || ewma >= target)) ||
+		   (interactive && ewma >= up)) {
 		u64 req_freq = div_u64((u64)cur_freq * max(eff, ewma), target);
 		int cap_level = level;
 
@@ -286,7 +300,7 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		new_level = min(max(level - 1, 0), cap_level);
 		priv->gov.down_stay_cnt = 0;
 	} else if (eff < target && ewma < target) {
-		if (++priv->gov.down_stay_cnt >= 2) {
+		if (++priv->gov.down_stay_cnt >= down_thres) {
 			int cand;
 			int limit = min(level + 2, max_level);
 
