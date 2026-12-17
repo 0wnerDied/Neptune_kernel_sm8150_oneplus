@@ -21,6 +21,7 @@ static DEFINE_SPINLOCK(suspend_lock);
  * so intra-frame bursts do not alias to inflated utilization.
  */
 #define FLOOR_90HZ_INTERACTIVE	5000
+#define FLOOR_60HZ_INTERACTIVE	10000
 #define FLOOR_90HZ		10000
 #define FLOOR_60HZ		15000
 /*
@@ -211,9 +212,12 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		context_count = *((int *)stats->private_data);
 
 	high_refresh = oneplus_panel_get_refresh_rate() >= 90;
-	interactive = high_refresh && guacamole_interaction_active();
-	floor_us = interactive ? FLOOR_90HZ_INTERACTIVE :
-		   (high_refresh ? FLOOR_90HZ : FLOOR_60HZ);
+	interactive = guacamole_interaction_active();
+	if (interactive)
+		floor_us = high_refresh ? FLOOR_90HZ_INTERACTIVE :
+					  FLOOR_60HZ_INTERACTIVE;
+	else
+		floor_us = high_refresh ? FLOOR_90HZ : FLOOR_60HZ;
 
 	/*
 	 * Wait for one full display frame before evaluating utilization, and
@@ -255,11 +259,16 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		ewma = (eff + ewma * 3) >> 2;
 	priv->gov.ewma_util_permil = ewma;
 
-	if (interactive) {
+	if (interactive && high_refresh) {
 		target = 360;
 		up = 440;
 		urgent = 600;
 		down_thres = 4;
+	} else if (interactive) {
+		target = 560;
+		up = 660;
+		urgent = 840;
+		down_thres = 3;
 	} else if (high_refresh) {
 		target = 520;
 		up = 640;
