@@ -286,6 +286,8 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 
 int dpu_crtc_vblank(struct drm_crtc *crtc, bool en);
 
+bool dpu_crtc_want_dither(struct drm_crtc *crtc);
+
 void dpu_crtc_vblank_callback(struct drm_crtc *crtc);
 
 void dpu_crtc_commit_kickoff(struct drm_crtc *crtc);
