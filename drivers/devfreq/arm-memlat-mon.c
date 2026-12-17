@@ -346,7 +346,7 @@ static int memlat_set_freq(struct device *dev, unsigned long *freq, u32 flags)
 		peak = Bps_to_icc((u64)*freq * SZ_1M);
 	else
 		peak = *freq / 1000 * 16;
-	if (lat->mon.idle && (lat->mon.reset || *freq == lat->mon.map[0].target))
+	if (lat->mon.idle && (lat->mon.suspended || *freq == lat->mon.map[0].target))
 		peak = 0;
 	if (peak == lat->peak)
 		return 0;
@@ -531,6 +531,7 @@ static int memlat_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot start PMU counters\n");
 
+	INIT_LIST_HEAD(&lat->mon.node);
 	lat->mon.ratio_ceil = 10;
 	lat->mon.sample = memlat_sample_cpu;
 	lat->profile.polling_ms = 50;
