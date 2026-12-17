@@ -7,7 +7,10 @@
  */
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
+#include <linux/device.h>
+#include <linux/kernfs.h>
 #include <linux/sort.h>
+#include <linux/sysfs.h>
 #include <linux/debugfs.h>
 #include <linux/dma-fence.h>
 #include <linux/ktime.h>
@@ -685,12 +688,21 @@ enum dpu_intf_mode dpu_crtc_get_intf_mode(struct drm_crtc *crtc)
 void dpu_crtc_vblank_callback(struct drm_crtc *crtc)
 {
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	ktime_t now = ktime_get();
+	unsigned long flags;
+
+	WRITE_ONCE(dpu_crtc->vblank_last_cb_time, now);
 
 	/* keep statistics on vblank callback - with auto reset via debugfs */
 	if (ktime_compare(dpu_crtc->vblank_cb_time, ktime_set(0, 0)) == 0)
-		dpu_crtc->vblank_cb_time = ktime_get();
+		dpu_crtc->vblank_cb_time = now;
 	else
 		dpu_crtc->vblank_cb_count++;
+
+	spin_lock_irqsave(&dpu_crtc->event_lock, flags);
+	if (dpu_crtc->vsync_event_sf)
+		sysfs_notify_dirent(dpu_crtc->vsync_event_sf);
+	spin_unlock_irqrestore(&dpu_crtc->event_lock, flags);
 
 	dpu_crtc_get_crc(crtc);
 
@@ -2726,8 +2738,81 @@ static void dpu_crtc_stop_boot_report(struct drm_device *dev, void *data)
 	cancel_delayed_work_sync(data);
 }
 
+static ssize_t vsync_event_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct dpu_crtc *dpu_crtc = dev_get_drvdata(dev);
+	ktime_t ts = READ_ONCE(dpu_crtc->vblank_last_cb_time);
+
+	return sysfs_emit(buf, "VSYNC=%llu\n", (u64)ktime_to_ns(ts));
+}
+static DEVICE_ATTR_RO(vsync_event);
+
+static struct attribute *dpu_crtc_sde_attrs[] = {
+	&dev_attr_vsync_event.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(dpu_crtc_sde);
+
+static void dpu_crtc_sde_register(struct drm_crtc *crtc)
+{
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct device *parent;
+	struct device *kdev;
+	struct kernfs_node *sf;
+	unsigned long flags;
+
+	if (!oneplus_sm8150_machine() || !crtc->dev->primary ||
+	    !crtc->dev->primary->kdev || dpu_crtc->sde_kdev)
+		return;
+
+	parent = crtc->dev->primary->kdev;
+	kdev = device_create_with_groups(parent->class, parent, MKDEV(0, 0),
+					 dpu_crtc, dpu_crtc_sde_groups,
+					 "sde-crtc-%d", crtc->index);
+	if (IS_ERR(kdev)) {
+		DPU_ERROR("failed to create sde-crtc-%d sysfs: %ld\n",
+			  crtc->index, PTR_ERR(kdev));
+		return;
+	}
+
+	sf = sysfs_get_dirent(kdev->kobj.sd, "vsync_event");
+	if (!sf) {
+		DPU_ERROR("failed to get sde-crtc-%d vsync_event dirent\n",
+			  crtc->index);
+		device_unregister(kdev);
+		return;
+	}
+
+	dpu_crtc->sde_kdev = kdev;
+	spin_lock_irqsave(&dpu_crtc->event_lock, flags);
+	dpu_crtc->vsync_event_sf = sf;
+	spin_unlock_irqrestore(&dpu_crtc->event_lock, flags);
+}
+
+static void dpu_crtc_early_unregister(struct drm_crtc *crtc)
+{
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct kernfs_node *sf;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dpu_crtc->event_lock, flags);
+	sf = dpu_crtc->vsync_event_sf;
+	dpu_crtc->vsync_event_sf = NULL;
+	spin_unlock_irqrestore(&dpu_crtc->event_lock, flags);
+
+	if (sf)
+		sysfs_put(sf);
+	if (dpu_crtc->sde_kdev) {
+		device_unregister(dpu_crtc->sde_kdev);
+		dpu_crtc->sde_kdev = NULL;
+	}
+}
+
 static int dpu_crtc_late_register(struct drm_crtc *crtc)
 {
+	dpu_crtc_sde_register(crtc);
+
 	if (crtc->legacy_output_fence_property &&
 	    ktime_get_boottime_seconds() < DPU_BOOT_REPORT_SECONDS) {
 		struct delayed_work *report = &to_dpu_crtc(crtc)->boot_report;
@@ -2875,6 +2960,7 @@ static const struct drm_crtc_funcs dpu_crtc_funcs = {
 	.atomic_destroy_state = dpu_crtc_destroy_state,
 	.atomic_print_state = dpu_crtc_atomic_print_state,
 	.late_register = dpu_crtc_late_register,
+	.early_unregister = dpu_crtc_early_unregister,
 	.verify_crc_source = dpu_crtc_verify_crc_source,
 	.set_crc_source = dpu_crtc_set_crc_source,
 	.enable_vblank  = msm_crtc_enable_vblank,

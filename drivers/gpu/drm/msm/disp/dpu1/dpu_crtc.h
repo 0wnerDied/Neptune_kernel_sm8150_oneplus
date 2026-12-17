@@ -174,6 +174,9 @@ struct dpu_crtc {
 	u32 vblank_cb_count;
 	u64 play_count;
 	ktime_t vblank_cb_time;
+	ktime_t vblank_last_cb_time;
+	struct device *sde_kdev;
+	struct kernfs_node *vsync_event_sf;
 	bool enabled;
 
 	struct list_head feature_list;
