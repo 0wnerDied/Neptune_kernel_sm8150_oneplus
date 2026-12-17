@@ -37,12 +37,13 @@ properties:
 
   samsung,dc-floor-dbv:
     $ref: /schemas/types.yaml#/definitions/uint32
-    minimum: 2
+    minimum: 260
     maximum: 1023
-    default: 260
+    default: 480
     description:
-      Panel DBV threshold at and above which native current and ELVSS drive
-      operates without low-frequency PWM.
+      Default panel DBV floor for hybrid DC dimming mode. Hardware DBV is
+      held at this floor below the threshold while DSPP PCC or GC attenuates
+      luminance.
 
   samsung,dc-min-pcc:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -50,8 +51,9 @@ properties:
     maximum: 32768
     default: 5161
     description:
-      Minimum 15-bit DSPP PCC linear gain (32768 = 1.0) applied at DBV 1 when
-      panel DBV is held at samsung,dc-floor-dbv.
+      Reference 15-bit DSPP PCC gain (32768 = 1.0) applied at DBV 1 when
+      panel DBV is held at the 260-DBV minimum floor; scaled iso-luminantly
+      for higher DC floors.
 
   samsung,dc-rgb-offset-ppm:
     $ref: /schemas/types.yaml#/definitions/int32-array
@@ -62,7 +64,7 @@ properties:
       maximum: 250000
     description:
       Per-channel R, G and B gain offset in parts per million at DBV 0 for
-      90 Hz scanout, tapered linearly to zero at samsung,dc-floor-dbv.
+      90 Hz scanout, tapered linearly to zero at the 260-DBV droop knee.
 
   samsung,dc-rgb-offset-60hz-ppm:
     $ref: /schemas/types.yaml#/definitions/int32-array
@@ -73,7 +75,7 @@ properties:
       maximum: 250000
     description:
       Per-channel R, G and B gain offset in parts per million at DBV 0 for
-      60 Hz scanout, tapered linearly to zero at samsung,dc-floor-dbv.
+      60 Hz scanout, tapered linearly to zero at the 260-DBV droop knee.
       Defaults to two thirds of samsung,dc-rgb-offset-ppm when omitted.
 
 required:
