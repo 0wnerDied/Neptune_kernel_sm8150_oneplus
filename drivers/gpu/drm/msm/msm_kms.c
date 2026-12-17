@@ -374,7 +374,7 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 		}
 		sched_set_fifo(commit_thread->worker->task);
 		commit_thread->worker->task->flags |= PF_PERF_CRITICAL;
-		set_cpus_allowed_ptr(commit_thread->worker->task, cpu_prime_mask);
+		set_cpus_allowed_ptr(commit_thread->worker->task, cpu_perf_mask);
 
 		/* initialize event thread */
 		ev_thread = &kms->event_thread[crtc_idx];
@@ -389,7 +389,7 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 
 		sched_set_fifo(ev_thread->worker->task);
 		ev_thread->worker->task->flags |= PF_PERF_CRITICAL;
-		set_cpus_allowed_ptr(ev_thread->worker->task, cpu_prime_mask);
+		set_cpus_allowed_ptr(ev_thread->worker->task, cpu_perf_mask);
 	}
 
 	ret = drm_vblank_init(ddev, ddev->mode_config.num_crtc);
