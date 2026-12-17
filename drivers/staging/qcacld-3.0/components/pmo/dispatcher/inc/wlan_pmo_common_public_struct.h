@@ -163,7 +163,7 @@ enum powersave_mode {
 };
 
 #define PMO_TARGET_SUSPEND_TIMEOUT   (4000)
-#define PMO_WAKE_LOCK_TIMEOUT        1000
+#define PMO_WAKE_LOCK_TIMEOUT        250
 #define PMO_RESUME_TIMEOUT           (4000)
 
 /**
