@@ -2330,7 +2330,7 @@
 		pins = "gpio55", "gpio56";
 		function = "gpio";
 		drive-strength = <2>;
-		bias-disable;
+		bias-pull-up;
 		output-disable;
 	};
 
