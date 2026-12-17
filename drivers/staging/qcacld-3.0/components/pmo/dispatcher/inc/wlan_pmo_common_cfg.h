@@ -91,7 +91,7 @@
  */
 #define CFG_PMO_ENABLE_HOST_SSDP CFG_INI_BOOL( \
 	"ssdp", \
-	1, \
+	0, \
 	"Enable/disable ssdp")
 
 /*
