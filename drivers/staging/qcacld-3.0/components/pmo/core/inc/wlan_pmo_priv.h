@@ -122,6 +122,8 @@ struct pmo_vdev_priv_obj {
 	qdf_atomic_t gtk_err_enable;
 	bool ptrn_match_enable;
 	uint8_t num_wow_default_patterns;
+	u32 apf_program_len;
+	bool ra_filter_enabled;
 	uint8_t num_wow_user_patterns;
 	bool extscan_in_progress;
 	bool p2plo_in_progress;

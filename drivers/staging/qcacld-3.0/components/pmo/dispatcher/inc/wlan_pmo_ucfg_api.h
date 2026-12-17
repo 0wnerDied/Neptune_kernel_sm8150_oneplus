@@ -1111,11 +1111,15 @@ ucfg_pmo_get_active_mc_bc_apf_mode(struct wlan_objmgr_psoc *psoc);
  * Return: true if enabled, it is intersection of ini and target cap
  */
 bool ucfg_pmo_is_apf_enabled(struct wlan_objmgr_psoc *psoc);
+void ucfg_pmo_set_apf_program_len(struct wlan_objmgr_vdev *vdev, u32 prog_len);
 #else
 static inline bool ucfg_pmo_is_apf_enabled(struct wlan_objmgr_psoc *psoc)
 {
 	return false;
 }
+
+static inline void ucfg_pmo_set_apf_program_len(struct wlan_objmgr_vdev *vdev,
+						u32 prog_len) {}
 #endif
 
 #else /* WLAN_POWER_MANAGEMENT_OFFLOAD */
@@ -1679,6 +1683,9 @@ static inline bool ucfg_pmo_is_apf_enabled(struct wlan_objmgr_psoc *psoc)
 {
 	return false;
 }
+
+static inline void ucfg_pmo_set_apf_program_len(struct wlan_objmgr_vdev *vdev,
+						u32 prog_len) {}
 
 static inline bool ucfg_pmo_is_ssdp_enabled(struct wlan_objmgr_psoc *psoc)
 {

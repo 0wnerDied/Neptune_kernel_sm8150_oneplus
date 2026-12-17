@@ -624,6 +624,11 @@ bool ucfg_pmo_is_apf_enabled(struct wlan_objmgr_psoc *psoc)
 
 	return pmo_intersect_apf(pmo_psoc_ctx);
 }
+
+void ucfg_pmo_set_apf_program_len(struct wlan_objmgr_vdev *vdev, u32 prog_len)
+{
+	pmo_core_set_apf_program_len(vdev, prog_len);
+}
 #endif
 
 bool

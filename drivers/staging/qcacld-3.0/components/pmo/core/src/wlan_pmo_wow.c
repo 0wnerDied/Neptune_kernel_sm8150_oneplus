@@ -91,6 +91,7 @@ QDF_STATUS pmo_core_add_wow_user_pattern(struct wlan_objmgr_vdev *vdev,
 		pmo_tgt_del_wow_pattern(vdev, id, false);
 
 	pmo_set_wow_default_ptrn(vdev_ctx, 0);
+	vdev_ctx->ra_filter_enabled = false;
 
 	pmo_debug("Add user passed wow pattern id %d vdev id %d",
 		  ptrn->pattern_id, wlan_vdev_get_id(vdev));
@@ -495,3 +496,31 @@ void pmo_set_ndp_wow_bitmask(uint32_t *bitmask, uint32_t wow_bitmap_size)
 				 bitmask);
 }
 #endif
+
+void pmo_core_set_apf_program_len(struct wlan_objmgr_vdev *vdev, u32 prog_len)
+{
+	struct pmo_vdev_priv_obj *vdev_ctx;
+	struct pmo_psoc_priv_obj *psoc_ctx;
+	bool send_ra = false;
+
+	if (!vdev || QDF_IS_STATUS_ERROR(pmo_vdev_get_ref(vdev)))
+		return;
+
+	vdev_ctx = pmo_vdev_get_priv(vdev);
+	psoc_ctx = vdev_ctx->pmo_psoc_ctx;
+	qdf_spin_lock_bh(&vdev_ctx->pmo_vdev_lock);
+	vdev_ctx->apf_program_len = prog_len;
+	if (!prog_len && psoc_ctx && psoc_ctx->psoc_cfg.ra_ratelimit_enable &&
+	    !vdev_ctx->ra_filter_enabled)
+		send_ra = true;
+	qdf_spin_unlock_bh(&vdev_ctx->pmo_vdev_lock);
+
+	if (send_ra &&
+	    QDF_IS_STATUS_SUCCESS(pmo_tgt_send_ra_filter_req(vdev))) {
+		qdf_spin_lock_bh(&vdev_ctx->pmo_vdev_lock);
+		vdev_ctx->ra_filter_enabled = true;
+		qdf_spin_unlock_bh(&vdev_ctx->pmo_vdev_lock);
+	}
+
+	pmo_vdev_put_ref(vdev);
+}

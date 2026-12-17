@@ -664,6 +664,7 @@ static inline void pmo_get_event_bitmap_idx(WOW_WAKE_EVENT_TYPE event,
  * Return: number of WoW filters supported
  */
 uint8_t pmo_get_num_wow_filters(struct wlan_objmgr_psoc *psoc);
+void pmo_core_set_apf_program_len(struct wlan_objmgr_vdev *vdev, u32 prog_len);
 
 #endif /* WLAN_POWER_MANAGEMENT_OFFLOAD */
 

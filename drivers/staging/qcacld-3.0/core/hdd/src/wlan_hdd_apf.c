@@ -302,8 +302,11 @@ fail:
 	if (apf_set_offload.current_length)
 		qdf_mem_free(apf_set_offload.program);
 
-	if (!ret)
+	if (!ret) {
 		hdd_ctx->apf_enabled_v2 = true;
+		ucfg_pmo_set_apf_program_len(adapter->vdev,
+					     apf_set_offload.total_length);
+	}
 
 	return ret;
 }
@@ -397,6 +400,9 @@ hdd_apf_write_memory(struct hdd_adapter *adapter, struct nlattr **tb)
 	if (!QDF_IS_STATUS_SUCCESS(status)) {
 		hdd_err("Unable to retrieve APF caps");
 		ret = -EINVAL;
+	} else {
+		ucfg_pmo_set_apf_program_len(adapter->vdev,
+					     write_mem_params.program_len);
 	}
 
 	hdd_debug("Writing successful into APF work memory from offset 0x%X:",

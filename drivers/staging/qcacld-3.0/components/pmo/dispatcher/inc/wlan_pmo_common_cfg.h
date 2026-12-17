@@ -440,7 +440,7 @@
 	"gRArateLimitInterval", \
 	60, \
 	3600, \
-	60, \
+	600, \
 	CFG_VALUE_OR_DEFAULT, \
 	"RA rate limit interval")
 

@@ -160,7 +160,8 @@ static void wlan_pmo_ra_filtering_init_cfg(struct wlan_objmgr_psoc *psoc,
 		psoc_cfg->ra_ratelimit_enable = ra_enable;
 
 	psoc_cfg->ra_ratelimit_interval =
-			cfg_get(psoc, CFG_RA_RATE_LIMIT_INTERVAL);
+			max_t(u16, cfg_get(psoc, CFG_RA_RATE_LIMIT_INTERVAL),
+			      600);
 }
 #else
 static void wlan_pmo_ra_filtering_init_cfg(struct wlan_objmgr_psoc *psoc,

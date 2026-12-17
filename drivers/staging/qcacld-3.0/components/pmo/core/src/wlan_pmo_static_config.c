@@ -342,14 +342,17 @@ void pmo_register_wow_default_patterns(struct wlan_objmgr_vdev *vdev)
 		}
 
 		/*
-		 * No need for configuring RA filter while APF is enabled, since
-		 * APF internally handles RA filtering.
+		 * Keep firmware RA rate-limiting active whenever APF is
+		 * disabled or has no bytecode program loaded.
 		 */
 		if (psoc_ctx->psoc_cfg.ra_ratelimit_enable &&
-		    !pmo_intersect_apf(psoc_ctx)) {
+		    !vdev_ctx->ra_filter_enabled &&
+		    (!pmo_intersect_apf(psoc_ctx) ||
+		     !vdev_ctx->apf_program_len)) {
 			pmo_debug("Config STA RA wow pattern vdev_id %d",
 				  vdev_id);
-			pmo_tgt_send_ra_filter_req(vdev);
+			if (QDF_IS_STATUS_SUCCESS(pmo_tgt_send_ra_filter_req(vdev)))
+				vdev_ctx->ra_filter_enabled = true;
 		}
 	}
 
