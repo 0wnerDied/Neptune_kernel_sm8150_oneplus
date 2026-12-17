@@ -12,6 +12,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
+#include <linux/sysfs.h>
 
 #include <linux/soc/qcom/qcom_aoss.h>
 #include <linux/soc/qcom/smem.h>
@@ -75,6 +76,14 @@ struct ddr_stats_entry {
 struct stats_data {
 	bool appended_stats_avail;
 	void __iomem *base;
+	char name[sizeof(u32) + 1];
+};
+
+struct qcom_stats_drvdata {
+	void __iomem *reg;
+	const struct stats_config *config;
+	struct stats_data *soc_stats;
+	struct dentry *root;
 };
 
 struct sleep_stats {
@@ -90,15 +99,57 @@ struct appended_stats {
 	u32 reserved[3];
 };
 
-static void qcom_print_stats(struct seq_file *s, const struct sleep_stats *stat)
+static u64 qcom_stats_accumulated(const struct sleep_stats *stat)
 {
 	u64 accumulated = stat->accumulated;
+
 	/*
 	 * If a subsystem is in sleep when reading the sleep stats adjust
 	 * the accumulated sleep duration to show actual sleep time.
 	 */
 	if (stat->last_entered_at > stat->last_exited_at)
 		accumulated += arch_timer_read_counter() - stat->last_entered_at;
+
+	return accumulated;
+}
+
+static int qcom_read_ddr_stats(void __iomem *reg,
+			       struct ddr_stats_entry *data, u32 *count)
+{
+	u32 entry_count;
+	int ret;
+
+	entry_count = readl_relaxed(reg + DDR_STATS_NUM_MODES_ADDR);
+	if (entry_count > DDR_STATS_MAX_NUM_MODES)
+		return -EINVAL;
+
+	if (qcom_stats_qmp) {
+		/*
+		 * Recent SoCs (SM8450 onwards) do not have duration field
+		 * populated from boot up onwards for both DDR LPM Stats
+		 * and DDR Frequency Stats.
+		 *
+		 * Send QMP message to Always on processor which will
+		 * populate duration field into MSG RAM area.
+		 *
+		 * Sent every time to read latest data.
+		 */
+		ret = qmp_send(qcom_stats_qmp, "{class: ddr, action: freqsync}");
+		if (ret)
+			return ret;
+	}
+
+	reg += DDR_STATS_ENTRY_START_ADDR;
+	memcpy_fromio(data, reg, sizeof(*data) * entry_count);
+	*count = entry_count;
+
+	return 0;
+}
+
+#ifdef CONFIG_DEBUG_FS
+static void qcom_print_stats(struct seq_file *s, const struct sleep_stats *stat)
+{
+	u64 accumulated = qcom_stats_accumulated(stat);
 
 	seq_printf(s, "Count: %u\n", stat->count);
 	seq_printf(s, "Last Entered At: %llu\n", stat->last_entered_at);
@@ -188,28 +239,9 @@ static int qcom_ddr_stats_show(struct seq_file *s, void *d)
 	u32 entry_count;
 	int i, ret;
 
-	entry_count = readl_relaxed(reg + DDR_STATS_NUM_MODES_ADDR);
-	if (entry_count > DDR_STATS_MAX_NUM_MODES)
-		return -EINVAL;
-
-	if (qcom_stats_qmp) {
-		/*
-		 * Recent SoCs (SM8450 onwards) do not have duration field
-		 * populated from boot up onwards for both DDR LPM Stats
-		 * and DDR Frequency Stats.
-		 *
-		 * Send QMP message to Always on processor which will
-		 * populate duration field into MSG RAM area.
-		 *
-		 * Sent every time to read latest data.
-		 */
-		ret = qmp_send(qcom_stats_qmp, "{class: ddr, action: freqsync}");
-		if (ret)
-			return ret;
-	}
-
-	reg += DDR_STATS_ENTRY_START_ADDR;
-	memcpy_fromio(data, reg, sizeof(struct ddr_stats_entry) * entry_count);
+	ret = qcom_read_ddr_stats(reg, data, &entry_count);
+	if (ret)
+		return ret;
 
 	for (i = 0; i < entry_count; i++)
 		qcom_ddr_stats_print(s, &data[i]);
@@ -236,11 +268,34 @@ static void qcom_create_ddr_stat_files(struct dentry *root, void __iomem *reg,
 				    &qcom_ddr_stats_fops);
 }
 
-static void qcom_create_soc_sleep_stat_files(struct dentry *root, void __iomem *reg,
+static void qcom_create_soc_sleep_stat_files(struct dentry *root,
 					     struct stats_data *d,
 					     const struct stats_config *config)
 {
-	char stat_type[sizeof(u32) + 1] = {0};
+	int i;
+
+	for (i = 0; i < config->num_records; i++)
+		debugfs_create_file(d[i].name, 0400, root, &d[i],
+				    &qcom_soc_sleep_stats_fops);
+}
+
+static void qcom_create_subsystem_stat_files(struct dentry *root,
+					     const struct stats_config *config)
+{
+	int i;
+
+	if (!config->subsystem_stats_in_smem)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(subsystems); i++)
+		debugfs_create_file(subsystems[i].name, 0400, root, (void *)&subsystems[i],
+				    &qcom_subsystem_sleep_stats_fops);
+}
+#endif
+
+static void qcom_stats_init_soc_data(void __iomem *reg, struct stats_data *d,
+				     const struct stats_config *config)
+{
 	size_t stats_offset = config->stats_offset;
 	u32 offset = 0, type;
 	int i, j;
@@ -258,23 +313,21 @@ static void qcom_create_soc_sleep_stat_files(struct dentry *root, void __iomem *
 	}
 
 	for (i = 0; i < config->num_records; i++) {
+		char stat_type[sizeof(u32) + 1] = {0};
+
 		d[i].base = reg + offset + stats_offset;
 
 		/*
-		 * Read the low power mode name and create debugfs file for it.
-		 * The names read could be of below,
-		 * (may change depending on low power mode supported).
+		 * Read the low power mode name for this record.
 		 * For rpmh-sleep-stats: "aosd", "cxsd" and "ddr".
 		 * For rpm-sleep-stats: "vmin" and "vlow".
 		 */
 		type = readl(d[i].base);
 		for (j = 0; j < sizeof(u32); j++) {
 			stat_type[j] = type & 0xff;
-			type = type >> 8;
+			type >>= 8;
 		}
-		strim(stat_type);
-		debugfs_create_file(stat_type, 0400, root, &d[i],
-				    &qcom_soc_sleep_stats_fops);
+		strscpy(d[i].name, strim(stat_type), sizeof(d[i].name));
 
 		offset += sizeof(struct sleep_stats);
 		if (d[i].appended_stats_avail)
@@ -282,26 +335,134 @@ static void qcom_create_soc_sleep_stat_files(struct dentry *root, void __iomem *
 	}
 }
 
-static void qcom_create_subsystem_stat_files(struct dentry *root,
-					     const struct stats_config *config)
+static ssize_t soc_sleep_stats_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
 {
-	int i;
+	struct qcom_stats_drvdata *drvdata = dev_get_drvdata(dev);
+	struct stats_data *d = drvdata->soc_stats;
+	int i, len = 0;
 
-	if (!config->subsystem_stats_in_smem)
-		return;
+	for (i = 0; i < drvdata->config->num_records; i++) {
+		struct sleep_stats stat;
 
-	for (i = 0; i < ARRAY_SIZE(subsystems); i++)
-		debugfs_create_file(subsystems[i].name, 0400, root, (void *)&subsystems[i],
-				    &qcom_subsystem_sleep_stats_fops);
+		memcpy_fromio(&stat, d[i].base, sizeof(stat));
+		len += sysfs_emit_at(buf, len,
+				     "%s: count=%u last_entered_at=%llu last_exited_at=%llu accumulated=%llu",
+				     d[i].name[0] ? d[i].name : "unknown",
+				     stat.count, stat.last_entered_at,
+				     stat.last_exited_at,
+				     qcom_stats_accumulated(&stat));
+
+		if (d[i].appended_stats_avail) {
+			struct appended_stats votes;
+
+			memcpy_fromio(&votes,
+				      d[i].base + sizeof(struct sleep_stats),
+				      sizeof(votes));
+			len += sysfs_emit_at(buf, len, " client_votes=%#x",
+					     votes.client_votes);
+		}
+		len += sysfs_emit_at(buf, len, "\n");
+	}
+
+	return len;
 }
+static DEVICE_ATTR_RO(soc_sleep_stats);
+
+static ssize_t subsystem_sleep_stats_show(struct device *dev,
+					  struct device_attribute *attr,
+					  char *buf)
+{
+	struct qcom_stats_drvdata *drvdata = dev_get_drvdata(dev);
+	int i, len = 0;
+
+	if (!drvdata->config->subsystem_stats_in_smem)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(subsystems); i++) {
+		struct sleep_stats *stat;
+
+		stat = qcom_smem_get(subsystems[i].pid, subsystems[i].smem_item,
+				     NULL);
+		if (IS_ERR(stat))
+			continue;
+
+		len += sysfs_emit_at(buf, len,
+				     "%s: count=%u last_entered_at=%llu last_exited_at=%llu accumulated=%llu\n",
+				     subsystems[i].name, stat->count,
+				     stat->last_entered_at,
+				     stat->last_exited_at,
+				     qcom_stats_accumulated(stat));
+	}
+
+	return len;
+}
+static DEVICE_ATTR_RO(subsystem_sleep_stats);
+
+static ssize_t ddr_stats_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct qcom_stats_drvdata *drvdata = dev_get_drvdata(dev);
+	struct ddr_stats_entry data[DDR_STATS_MAX_NUM_MODES];
+	void __iomem *reg;
+	u32 entry_count, key;
+	int i, ret, len = 0;
+
+	if (!drvdata->config->ddr_stats_offset)
+		return 0;
+
+	reg = drvdata->reg + drvdata->config->ddr_stats_offset;
+	key = readl_relaxed(reg + DDR_STATS_MAGIC_KEY_ADDR);
+	if (key != DDR_STATS_MAGIC_KEY)
+		return 0;
+
+	ret = qcom_read_ddr_stats(reg, data, &entry_count);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < entry_count; i++) {
+		switch (DDR_STATS_TYPE(data[i].name)) {
+		case 0:
+			len += sysfs_emit_at(buf, len,
+					     "DDR LPM 0x%lx: count=%u duration=%llu\n",
+					     DDR_STATS_LPM_NAME(data[i].name),
+					     data[i].count, data[i].duration);
+			break;
+		case 1:
+			if (!data[i].count || !DDR_STATS_FREQ(data[i].name))
+				break;
+
+			len += sysfs_emit_at(buf, len,
+					     "DDR Freq %luMHz: cp_idx=%u count=%u duration=%llu\n",
+					     DDR_STATS_FREQ(data[i].name),
+					     (u32)DDR_STATS_CP_IDX(data[i].name),
+					     data[i].count, data[i].duration);
+			break;
+		}
+	}
+
+	return len;
+}
+static DEVICE_ATTR_RO(ddr_stats);
+
+static struct attribute *qcom_stats_attrs[] = {
+	&dev_attr_soc_sleep_stats.attr,
+	&dev_attr_subsystem_sleep_stats.attr,
+	&dev_attr_ddr_stats.attr,
+	NULL,
+};
+
+static const struct attribute_group qcom_stats_group = {
+	.attrs = qcom_stats_attrs,
+};
 
 static int qcom_stats_probe(struct platform_device *pdev)
 {
+	struct qcom_stats_drvdata *drvdata;
 	void __iomem *reg;
-	struct dentry *root;
 	const struct stats_config *config;
 	struct stats_data *d;
-	int i;
+	int i, ret;
 
 	config = device_get_match_data(&pdev->dev);
 	if (!config)
@@ -311,6 +472,10 @@ static int qcom_stats_probe(struct platform_device *pdev)
 	if (IS_ERR(reg))
 		return -ENOMEM;
 
+	drvdata = devm_kzalloc(&pdev->dev, sizeof(*drvdata), GFP_KERNEL);
+	if (!drvdata)
+		return -ENOMEM;
+
 	d = devm_kcalloc(&pdev->dev, config->num_records,
 			 sizeof(*d), GFP_KERNEL);
 	if (!d)
@@ -318,6 +483,7 @@ static int qcom_stats_probe(struct platform_device *pdev)
 
 	for (i = 0; i < config->num_records; i++)
 		d[i].appended_stats_avail = config->appended_stats_avail;
+
 	/*
 	 * QMP is used for DDR stats syncing to MSG RAM for recent SoCs (SM8450 onwards).
 	 * The prior SoCs do not need QMP handle as the required stats are already present
@@ -334,13 +500,24 @@ static int qcom_stats_probe(struct platform_device *pdev)
 			return PTR_ERR(qcom_stats_qmp);
 	}
 
-	root = debugfs_create_dir("qcom_stats", NULL);
+	qcom_stats_init_soc_data(reg, d, config);
 
-	qcom_create_subsystem_stat_files(root, config);
-	qcom_create_soc_sleep_stat_files(root, reg, d, config);
-	qcom_create_ddr_stat_files(root, reg, config);
+	drvdata->reg = reg;
+	drvdata->config = config;
+	drvdata->soc_stats = d;
+	platform_set_drvdata(pdev, drvdata);
 
-	platform_set_drvdata(pdev, root);
+	ret = devm_device_add_group(&pdev->dev, &qcom_stats_group);
+	if (ret)
+		return ret;
+
+#ifdef CONFIG_DEBUG_FS
+	drvdata->root = debugfs_create_dir("qcom_stats", NULL);
+
+	qcom_create_subsystem_stat_files(drvdata->root, config);
+	qcom_create_soc_sleep_stat_files(drvdata->root, d, config);
+	qcom_create_ddr_stat_files(drvdata->root, reg, config);
+#endif
 
 	device_set_pm_not_required(&pdev->dev);
 
@@ -349,9 +526,11 @@ static int qcom_stats_probe(struct platform_device *pdev)
 
 static void qcom_stats_remove(struct platform_device *pdev)
 {
-	struct dentry *root = platform_get_drvdata(pdev);
+#ifdef CONFIG_DEBUG_FS
+	struct qcom_stats_drvdata *drvdata = platform_get_drvdata(pdev);
 
-	debugfs_remove_recursive(root);
+	debugfs_remove_recursive(drvdata->root);
+#endif
 }
 
 static const struct stats_config rpm_data = {
