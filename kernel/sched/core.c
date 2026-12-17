@@ -6280,6 +6280,8 @@ void sched_exec(void)
 	if (cond)
 		return;
 
+	schedtune_compat_on_exec(p);
+
 	scoped_guard (raw_spinlock_irqsave, &p->pi_lock) {
 		dest_cpu = p->sched_class->select_task_rq(p, task_cpu(p), WF_EXEC);
 		if (dest_cpu == smp_processor_id())

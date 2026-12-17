@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <drm/panel-samsung-oneplus.h>
 #include <linux/cgroup.h>
 #include <linux/mutex.h>
 #include <linux/oneplus/guacamole.h>
@@ -83,6 +84,28 @@ bool schedtune_compat_prefer_idle(struct task_struct *p)
 		return true;
 
 	return st->is_foreground && guacamole_interaction_active();
+}
+
+static bool schedtune_compat_is_top_app(struct task_struct *p)
+{
+	struct cgroup_subsys_state *css;
+
+	if (!static_branch_unlikely(&schedtune_compat_used))
+		return false;
+
+	guard(rcu)();
+	css = task_css(p, schedtune_cgrp_id);
+	return css_schedtune(css)->is_top_app;
+}
+
+void schedtune_compat_on_exec(struct task_struct *p)
+{
+	if (!schedtune_compat_is_top_app(p))
+		return;
+	if (samsung_oneplus_panel_get_power_state() == MSM_DPU_PANEL_OFF)
+		return;
+
+	guacamole_wake_transition_boost(450);
 }
 
 static void schedtune_enable_used(void)

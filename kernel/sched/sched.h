@@ -3862,11 +3862,14 @@ static inline bool uclamp_rq_is_idle(struct rq *rq)
 
 #ifdef CONFIG_SCHEDTUNE_COMPAT
 bool schedtune_compat_prefer_idle(struct task_struct *p);
+void schedtune_compat_on_exec(struct task_struct *p);
 #else
 static inline bool schedtune_compat_prefer_idle(struct task_struct *p)
 {
 	return false;
 }
+
+static inline void schedtune_compat_on_exec(struct task_struct *p) {}
 #endif
 
 #ifdef CONFIG_HAVE_SCHED_AVG_IRQ
