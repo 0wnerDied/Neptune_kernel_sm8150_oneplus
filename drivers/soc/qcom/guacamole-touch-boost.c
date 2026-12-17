@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Touch and transition interaction QoS booster for OnePlus SM8150.
+ * Touch, key, and transition interaction QoS booster for OnePlus SM8150.
  *
  * Applies transient CPU idle-latency, DDR bandwidth, and L3 latency QoS
- * floors during active touch input, panel state transitions, and
- * post-touch display flings, releasing all requests once interaction stops.
+ * floors during active touch input, wake/power key presses, panel state
+ * transitions, and post-touch display flings, releasing all requests once
+ * interaction stops.
  */
 
 #include <drm/msm_dpu.h>
@@ -27,6 +28,7 @@
 #define TOUCH_BOOST_DURATION_NS		(120ULL * NSEC_PER_MSEC)
 #define FLING_FRAME_EXTEND_NS		(28ULL * NSEC_PER_MSEC)
 #define FLING_MAX_AFTER_TOUCH_NS	(3000ULL * NSEC_PER_MSEC)
+#define WAKE_KEY_BOOST_DURATION_MS	450U
 #define PANEL_TRANSITION_BOOST_MS	400U
 
 /* Suppresses 1264/1702 us PSCI rail-pc while allowing 1 us clock-gated WFI. */
@@ -239,11 +241,24 @@ void guacamole_touch_frame_kick(void)
 }
 EXPORT_SYMBOL_GPL(guacamole_touch_frame_kick);
 
+static bool guacamole_is_wake_key(unsigned int type, unsigned int code,
+				  int value)
+{
+	return type == EV_KEY && value == 1 &&
+	       (code == KEY_POWER || code == KEY_WAKEUP || code == KEY_F4);
+}
+
 static void guacamole_touch_input_event(struct input_handle *handle,
 					unsigned int type, unsigned int code,
 					int value)
 {
 	u64 now;
+
+	if (guacamole_is_wake_key(type, code, value)) {
+		WRITE_ONCE(boost_screen_off, false);
+		guacamole_wake_transition_boost(WAKE_KEY_BOOST_DURATION_MS);
+		return;
+	}
 
 	if (READ_ONCE(boost_screen_off))
 		return;
@@ -319,6 +334,24 @@ static const struct input_device_id guacamole_touch_ids[] = {
 		.keybit = { [BIT_WORD(BTN_TOUCH)] = BIT_MASK(BTN_TOUCH) },
 		.absbit = { [BIT_WORD(ABS_X)] =
 			    BIT_MASK(ABS_X) | BIT_MASK(ABS_Y) },
+	},
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT |
+			 INPUT_DEVICE_ID_MATCH_KEYBIT,
+		.evbit = { [BIT_WORD(EV_KEY)] = BIT_MASK(EV_KEY) },
+		.keybit = { [BIT_WORD(KEY_POWER)] = BIT_MASK(KEY_POWER) },
+	},
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT |
+			 INPUT_DEVICE_ID_MATCH_KEYBIT,
+		.evbit = { [BIT_WORD(EV_KEY)] = BIT_MASK(EV_KEY) },
+		.keybit = { [BIT_WORD(KEY_WAKEUP)] = BIT_MASK(KEY_WAKEUP) },
+	},
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT |
+			 INPUT_DEVICE_ID_MATCH_KEYBIT,
+		.evbit = { [BIT_WORD(EV_KEY)] = BIT_MASK(EV_KEY) },
+		.keybit = { [BIT_WORD(KEY_F4)] = BIT_MASK(KEY_F4) },
 	},
 	{ },
 };
