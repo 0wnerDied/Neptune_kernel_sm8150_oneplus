@@ -1527,6 +1527,7 @@ static int vdec_stop_output(struct venus_inst *inst)
 		break;
 	}
 
+	memset(inst->tss, 0, sizeof(inst->tss));
 	return ret;
 }
 
@@ -1714,6 +1715,8 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 		vb2_set_plane_payload(vb, 0, bytesused);
 		vb->planes[0].data_offset = data_offset;
 		vb->timestamp = timestamp_us * NSEC_PER_USEC;
+		if (!(hfi_flags & HFI_BUFFERFLAG_TIMESTAMPINVALID))
+			venus_helper_get_ts_metadata(inst, timestamp_us, vbuf);
 		vbuf->sequence = inst->sequence_cap++;
 
 		if (flags & V4L2_BUF_FLAG_LAST) {
@@ -1732,8 +1735,6 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 	} else {
 		vbuf->sequence = inst->sequence_out++;
 	}
-
-	venus_helper_get_ts_metadata(inst, timestamp_us, vbuf);
 
 	if (hfi_flags & HFI_BUFFERFLAG_READONLY)
 		venus_helper_acquire_buf_ref(vbuf);

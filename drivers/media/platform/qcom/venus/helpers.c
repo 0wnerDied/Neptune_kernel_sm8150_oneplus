@@ -553,8 +553,21 @@ put_ts_metadata(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 	int slot = -1;
 	u64 ts_us = vb->timestamp;
 
+	if (inst->core->msm_vidc &&
+	    ((vbuf->flags & VIDC_MSM_BUF_FLAG_CODECCONFIG) ||
+	     ((vbuf->flags & VIDC_MSM_BUF_FLAG_EOS) &&
+	      !vb2_get_plane_payload(vb, 0))))
+		return;
+
+	do_div(ts_us, NSEC_PER_USEC);
+
 	for (i = 0; i < ARRAY_SIZE(inst->tss); i++) {
 		if (!inst->tss[i].used) {
+			if (slot == -1)
+				slot = i;
+			continue;
+		}
+		if (inst->tss[i].ts_us == ts_us) {
 			slot = i;
 			break;
 		}
@@ -565,10 +578,8 @@ put_ts_metadata(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 		return;
 	}
 
-	do_div(ts_us, NSEC_PER_USEC);
-
 	inst->tss[slot].used = true;
-	inst->tss[slot].flags = vbuf->flags;
+	inst->tss[slot].flags = vbuf->flags & V4L2_BUF_FLAG_TIMECODE;
 	inst->tss[slot].tc = vbuf->timecode;
 	inst->tss[slot].ts_us = ts_us;
 	inst->tss[slot].ts_ns = vb->timestamp;

@@ -350,6 +350,7 @@ static void venus_msm_flush_queue(struct venus_inst *inst, unsigned int type)
 			vb2_set_plane_payload(&vbuf->vb2_buf, 0, 0);
 			v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
 		}
+		memset(inst->tss, 0, sizeof(inst->tss));
 		return;
 	}
 
