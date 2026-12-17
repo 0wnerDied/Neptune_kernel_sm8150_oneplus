@@ -1751,7 +1751,7 @@ static const struct v4l2_file_operations venc_fops = {
 	.open = venc_open,
 	.release = venc_close,
 	.unlocked_ioctl = venc_ioctl,
-	.poll = v4l2_m2m_fop_poll,
+	.poll = venus_msm_poll,
 	.mmap = v4l2_m2m_fop_mmap,
 };
 

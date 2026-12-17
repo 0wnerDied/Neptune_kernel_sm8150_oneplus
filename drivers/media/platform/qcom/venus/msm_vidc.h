@@ -2,7 +2,10 @@
 #ifndef __VENUS_MSM_VIDC_H__
 #define __VENUS_MSM_VIDC_H__
 
+#include <linux/types.h>
+
 struct file;
+struct poll_table_struct;
 struct v4l2_buffer;
 struct v4l2_capability;
 struct v4l2_event_subscription;
@@ -98,5 +101,6 @@ extern const char * const venus_msm_hevc_profile_menu[];
 extern const char * const venus_msm_hevc_level_menu[];
 
 long venus_msm_queryctrl(struct venus_inst *inst, void __user *arg);
+__poll_t venus_msm_poll(struct file *file, struct poll_table_struct *wait);
 
 #endif

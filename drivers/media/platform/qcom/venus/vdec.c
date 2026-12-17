@@ -2131,7 +2131,7 @@ static const struct v4l2_file_operations vdec_fops = {
 	.open = vdec_open,
 	.release = vdec_close,
 	.unlocked_ioctl = video_ioctl2,
-	.poll = v4l2_m2m_fop_poll,
+	.poll = venus_msm_poll,
 	.mmap = v4l2_m2m_fop_mmap,
 };
 
