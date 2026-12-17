@@ -29,6 +29,16 @@ static struct kmem_cache *victim_entry_slab;
 static unsigned int count_bits(const unsigned long *addr,
 				unsigned int offset, unsigned int len);
 
+static void f2fs_gc_set_sched_policy(unsigned int policy)
+{
+	const struct sched_param param = { .sched_priority = 0 };
+
+	if (READ_ONCE(current->policy) == policy)
+		return;
+
+	sched_setscheduler_nocheck(current, policy, &param);
+}
+
 static int gc_thread_func(void *data)
 {
 	struct f2fs_sb_info *sbi = data;
@@ -45,9 +55,11 @@ static int gc_thread_func(void *data)
 	wait_ms = gc_th->min_sleep_time;
 
 	set_freezable();
+	f2fs_gc_set_sched_policy(SCHED_IDLE);
 	do {
 		bool sync_mode, foreground = false, gc_boost = false;
 
+		f2fs_gc_set_sched_policy(SCHED_IDLE);
 		wait_event_freezable_timeout(*wq,
 				kthread_should_stop() ||
 				waitqueue_active(fggc_wq) ||
@@ -81,6 +93,9 @@ static int gc_thread_func(void *data)
 		if (time_to_inject(sbi, FAULT_CHECKPOINT))
 			f2fs_stop_checkpoint(sbi, false,
 					STOP_CP_REASON_FAULT_INJECT);
+
+		if (foreground || sbi->gc_mode == GC_URGENT_HIGH)
+			f2fs_gc_set_sched_policy(SCHED_NORMAL);
 
 		if (!sb_start_write_trylock(sbi->sb)) {
 			stat_other_skip_bggc_count(sbi);
@@ -187,6 +202,7 @@ next:
 			spin_unlock(&sbi->gc_remaining_trials_lock);
 		}
 		sb_end_write(sbi->sb);
+		f2fs_gc_set_sched_policy(SCHED_IDLE);
 
 	} while (!kthread_should_stop());
 	return 0;
@@ -194,7 +210,6 @@ next:
 
 int f2fs_start_gc_thread(struct f2fs_sb_info *sbi)
 {
-	const struct sched_param param = { .sched_priority = 0 };
 	struct f2fs_gc_kthread *gc_th = &sbi->gc_thread;
 	dev_t dev = sbi->sb->s_bdev->bd_dev;
 
@@ -232,7 +247,6 @@ int f2fs_start_gc_thread(struct f2fs_sb_info *sbi)
 
 	set_user_nice(gc_th->f2fs_gc_task,
 			PRIO_TO_NICE(sbi->critical_task_priority));
-	sched_setscheduler_nocheck(gc_th->f2fs_gc_task, SCHED_IDLE, &param);
 	return 0;
 }
 
