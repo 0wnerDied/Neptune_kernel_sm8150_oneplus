@@ -24,6 +24,7 @@ struct venus_secure_session {
 struct venus_secure_buffer {
 	struct list_head list;
 	struct venus_inst *inst;
+	struct device *dev;
 	struct dma_buf_attachment *attach;
 	struct sg_table *sgt;
 	unsigned long generation;
@@ -39,6 +40,7 @@ static void venus_secure_unmap(struct venus_secure_buffer *buf)
 		dma_buf_unmap_attachment_unlocked(buf->attach, buf->sgt, DMA_BIDIRECTIONAL);
 	dma_buf_detach(dmabuf, buf->attach);
 	dma_buf_put(dmabuf);
+	put_device(buf->dev);
 	kfree(buf);
 }
 
@@ -48,8 +50,9 @@ void venus_secure_release(struct venus_secure_buffer *buf)
 	struct venus_core *core = inst->core;
 
 	scoped_guard(spinlock, &core->secure_lock) {
-		if (buf->sgt && (READ_ONCE(inst->secure->uncertain) ||
-		    test_bit(0, &core->sys_error)) &&
+		if (buf->sgt &&
+		    ((inst->secure && READ_ONCE(inst->secure->uncertain)) ||
+		     test_bit(0, &core->sys_error)) &&
 		    buf->generation == core->secure_generation) {
 			list_add_tail(&buf->list, &core->secure_retired);
 			return;
@@ -103,12 +106,13 @@ static int venus_secure_map(void *priv)
 	struct sg_table *sgt;
 	dma_addr_t iova;
 
-	if (!venus_secure_usable(inst))
+	if (!venus_secure_usable(inst) || test_bit(0, &inst->core->sys_error))
 		return -EIO;
 	if (buf->sgt)
 		return 0;
 
-	buf->generation = inst->secure->generation;
+	buf->generation = inst->secure ? inst->secure->generation :
+			  READ_ONCE(inst->core->secure_generation);
 	sgt = dma_buf_map_attachment_unlocked(buf->attach, DMA_BIDIRECTIONAL);
 	if (IS_ERR(sgt))
 		return PTR_ERR(sgt);
@@ -150,6 +154,7 @@ venus_secure_attach(struct venus_inst *inst, struct device *dev,
 	}
 
 	get_dma_buf(dmabuf);
+	buf->dev = get_device(dev);
 	buf->size = size;
 	return buf;
 }
@@ -196,6 +201,9 @@ static struct device *venus_secure_device(struct venus_secure_session *secure,
 	return secure->devices[type - QCOM_SECURE_BUFFER_BITSTREAM];
 }
 
+static struct device *venus_secure_get_device(struct venus_core *core,
+					      enum qcom_secure_buffer_type type);
+
 struct venus_secure_buffer *
 venus_secure_alloc(struct venus_inst *inst, u32 buftype, size_t size,
 		   dma_addr_t *iova)
@@ -208,8 +216,12 @@ venus_secure_alloc(struct venus_inst *inst, u32 buftype, size_t size,
 
 	switch (buftype) {
 	case HFI_BUFFER_INTERNAL_SCRATCH(HFI_VERSION_4XX):
-	case HFI_BUFFER_INTERNAL_PERSIST:
 		type = QCOM_SECURE_BUFFER_BITSTREAM;
+		break;
+	case HFI_BUFFER_INTERNAL_PERSIST:
+		type = inst->session_type == VIDC_SESSION_TYPE_ENC ?
+		       QCOM_SECURE_BUFFER_NONPIXEL :
+		       QCOM_SECURE_BUFFER_BITSTREAM;
 		break;
 	case HFI_BUFFER_INTERNAL_SCRATCH_1(HFI_VERSION_4XX):
 	case HFI_BUFFER_INTERNAL_PERSIST_1:
@@ -224,13 +236,23 @@ venus_secure_alloc(struct venus_inst *inst, u32 buftype, size_t size,
 		return ERR_PTR(-EINVAL);
 	}
 
-	dev = venus_secure_device(inst->secure, type);
+	if (inst->secure) {
+		dev = get_device(venus_secure_device(inst->secure, type));
+	} else {
+		dev = venus_secure_get_device(inst->core, type);
+		if (IS_ERR(dev))
+			return ERR_CAST(dev);
+	}
+
 	dmabuf = qcom_secure_buffer_alloc(size, type);
-	if (IS_ERR(dmabuf))
+	if (IS_ERR(dmabuf)) {
+		put_device(dev);
 		return ERR_CAST(dmabuf);
+	}
 
 	buf = venus_secure_attach(inst, dev, dmabuf, size, type);
 	dma_buf_put(dmabuf);
+	put_device(dev);
 	if (IS_ERR(buf))
 		return buf;
 
@@ -353,6 +375,19 @@ static void venus_secure_put_devices(struct venus_secure_session *secure)
 	for (i = 0; i < ARRAY_SIZE(secure->devices); i++)
 		put_device(secure->devices[i]);
 	kfree(secure);
+}
+
+static struct device *venus_secure_get_device(struct venus_core *core,
+					      enum qcom_secure_buffer_type type)
+{
+	struct venus_secure_cache *cache;
+
+	guard(mutex)(&venus_secure_cache_lock);
+	cache = venus_secure_cache_get(core);
+	if (IS_ERR(cache))
+		return ERR_CAST(cache);
+
+	return get_device(cache->devices[type - QCOM_SECURE_BUFFER_BITSTREAM]);
 }
 
 static int venus_secure_get_devices(struct venus_core *core,

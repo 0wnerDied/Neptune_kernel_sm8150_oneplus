@@ -94,12 +94,23 @@ bool venus_helper_check_codec(struct venus_inst *inst, u32 v4l2_pixfmt)
 }
 EXPORT_SYMBOL_GPL(venus_helper_check_codec);
 
+static bool internal_buf_is_secure(struct venus_inst *inst, u32 buftype)
+{
+	if (inst->secure)
+		return true;
+
+	return IS_IRIS1(inst->core) && inst->core->use_tz &&
+	       IS_REACHABLE(CONFIG_DMABUF_HEAPS_QCOM_SECURE_VIDEO) &&
+	       inst->session_type == VIDC_SESSION_TYPE_ENC &&
+	       buftype == HFI_BUFFER_INTERNAL_PERSIST;
+}
+
 static int alloc_internal_buf(struct venus_inst *inst, struct intbuf *buf)
 {
 	struct venus_core *core = inst->core;
 	struct venus_secure_buffer *secure;
 
-	if (inst->secure) {
+	if (internal_buf_is_secure(inst, buf->type)) {
 		secure = venus_secure_alloc(inst, buf->type, buf->size, &buf->da);
 		if (IS_ERR(secure))
 			return PTR_ERR(secure);
@@ -300,9 +311,6 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
 			goto dma_free;
 		}
 
-		if (IS_IRIS1(core) && inst->session_type == VIDC_SESSION_TYPE_ENC)
-			dev_info(dev, "iris1 enc intbuf type=%#x da=%pad size=%zu\n",
-				 buf->type, &buf->da, buf->size);
 		list_add_tail(&buf->list, &inst->internalbufs);
 	}
 
@@ -483,6 +491,18 @@ void venus_helper_free_eos_buf(struct venus_inst *inst)
 	inst->eos_buf_attrs = 0;
 }
 EXPORT_SYMBOL_GPL(venus_helper_free_eos_buf);
+
+static bool intbufs_has_secure(struct venus_inst *inst)
+{
+	struct intbuf *buf;
+
+	list_for_each_entry(buf, &inst->internalbufs, list) {
+		if (buf->secure)
+			return true;
+	}
+
+	return false;
+}
 
 void venus_helper_retire_secure_bufs(struct venus_inst *inst)
 {
@@ -1762,9 +1782,14 @@ void venus_helper_vb2_stop_streaming(struct vb2_queue *q)
 		if (inst->session_error || test_bit(0, &core->sys_error))
 			ret = -EIO;
 
-		if (ret)
-			hfi_session_abort(inst);
+		if (ret) {
+			if (hfi_session_abort(inst) && intbufs_has_secure(inst))
+				core->core_ops->event_notify(core,
+							     EVT_SYS_ERROR);
+		}
 
+		if (!list_empty(&inst->internalbufs))
+			venus_helper_retire_secure_bufs(inst);
 		venus_helper_free_dpb_bufs(inst);
 		venus_helper_free_eos_buf(inst);
 
@@ -1874,7 +1899,13 @@ err_unload_res:
 err_unreg_bufs:
 	venus_helper_unregister_bufs(inst);
 err_bufs_free:
-	venus_helper_intbufs_free(inst);
+	if (venus_helper_intbufs_free(inst) && !inst->secure &&
+	    intbufs_has_secure(inst)) {
+		if (hfi_session_abort(inst))
+			inst->core->core_ops->event_notify(inst->core,
+							   EVT_SYS_ERROR);
+		venus_helper_retire_secure_bufs(inst);
+	}
 	return ret;
 }
 EXPORT_SYMBOL_GPL(venus_helper_vb2_start_streaming);

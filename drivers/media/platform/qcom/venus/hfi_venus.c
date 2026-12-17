@@ -1421,16 +1421,6 @@ static int venus_session_flush(struct venus_inst *inst, u32 flush_mode)
 
 static int venus_session_start(struct venus_inst *inst)
 {
-	struct venus_core *core = inst->core;
-
-	if (IS_IRIS1(core) && inst->session_type == VIDC_SESSION_TYPE_ENC)
-		dev_info(core->dev,
-			 "iris1 enc start: %ux%u vcodec0_pwr=%#x cvp_pwr=%#x hwmode=%#x llcc=%#x\n",
-			 inst->out_width, inst->out_height,
-			 readl(core->wrapper_base + WRAPPER_VCODEC0_MMCC_POWER_STATUS),
-			 readl(core->wrapper_base + WRAPPER_CVP_MMCC_POWER_STATUS),
-			 core->iris1_hwmode, core->iris1_llcc_active);
-
 	return venus_session_cmd(inst, HFI_CMD_SESSION_START, true);
 }
 
