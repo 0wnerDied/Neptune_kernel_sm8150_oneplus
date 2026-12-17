@@ -4604,14 +4604,16 @@ static int wcd934x_mad_power(struct snd_soc_dapm_widget *widget,
 static int slim_tx_mixer_get(struct snd_kcontrol *kc,
 			     struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_dapm_context *dapm = snd_soc_dapm_kcontrol_to_dapm(kc);
-	struct device *dev = snd_soc_dapm_to_dev(dapm);
+	struct snd_soc_dapm_widget *widget = snd_soc_dapm_kcontrol_to_widget(kc);
+	struct device *dev = snd_soc_dapm_to_dev(widget->dapm);
 	struct wcd934x_codec *wcd = dev_get_drvdata(dev);
 	struct soc_mixer_control *mixer =
 			(struct soc_mixer_control *)kc->private_value;
+	int dai_id = widget->shift;
 	int port_id = mixer->shift;
 
-	ucontrol->value.integer.value[0] = wcd->tx_port_value[port_id];
+	ucontrol->value.integer.value[0] =
+		!!(wcd->tx_port_value[port_id] & BIT(dai_id));
 
 	return 0;
 }
@@ -4625,24 +4627,25 @@ static int slim_tx_mixer_put(struct snd_kcontrol *kc,
 	struct snd_soc_dapm_update *update = NULL;
 	struct soc_mixer_control *mixer =
 			(struct soc_mixer_control *)kc->private_value;
-	int enable = ucontrol->value.integer.value[0];
+	bool enable = !!ucontrol->value.integer.value[0];
 	struct wcd934x_slim_ch *ch, *c;
 	int dai_id = widget->shift;
 	int port_id = mixer->shift;
 
 	/* only add to the list if value not set */
-	if (enable == wcd->tx_port_value[port_id])
+	if (enable == !!(wcd->tx_port_value[port_id] & BIT(dai_id)))
 		return 0;
 
 	if (enable) {
 		if (list_empty(&wcd->tx_chs[port_id].list)) {
 			list_add_tail(&wcd->tx_chs[port_id].list,
 				      &wcd->dai[dai_id].slim_ch_list);
+			wcd->tx_port_value[port_id] |= BIT(dai_id);
 		} else {
-			dev_err(wcd->dev ,"SLIM_TX%d PORT is busy\n", port_id);
+			dev_err(wcd->dev, "SLIM_TX%d PORT is busy\n", port_id);
 			return 0;
 		}
-	 } else {
+	} else {
 		bool found = false;
 
 		list_for_each_entry_safe(ch, c, &wcd->dai[dai_id].slim_ch_list, list) {
@@ -4654,9 +4657,9 @@ static int slim_tx_mixer_put(struct snd_kcontrol *kc,
 		}
 		if (!found)
 			return 0;
-	 }
+		wcd->tx_port_value[port_id] &= ~BIT(dai_id);
+	}
 
-	wcd->tx_port_value[port_id] = enable;
 	snd_soc_dapm_mixer_update_power(widget->dapm, kc, enable, update);
 
 	return 1;
