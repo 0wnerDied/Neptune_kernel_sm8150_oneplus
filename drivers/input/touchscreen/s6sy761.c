@@ -158,6 +158,9 @@
 #define S6SY761_WAKEUP_MS		500
 #define S6SY761_SINGLE_TAP_DELAY_MS	220
 #define S6SY761_SINGLE_TAP_WAKEUP_MS	350
+#define S6SY761_DOUBLE_TAP_US		500000
+#define S6SY761_TAP_SLOP_X		220
+#define S6SY761_TAP_SLOP_Y		260
 
 /* event register masks */
 #define S6SY761_MASK_TOUCH_STATE	0xc0 /* byte 0 */
@@ -658,14 +661,38 @@ static void s6sy761_handle_doze_tap(struct s6sy761_data *sdata, const u8 *event)
 	switch (touch_state) {
 	case S6SY761_TS_PRESS:
 		if (!sdata->doze_active_slots) {
+			ktime_t now = ktime_get_boottime();
+			bool gesture_on = READ_ONCE(sdata->gesture_master) &&
+					  !READ_ONCE(sdata->gesture_switch);
+
+			if (gesture_on && (mask & BIT(S6SY761_GESTURE_DOUBLE_TAP)) &&
+			    sdata->has_last_tap) {
+				s64 delta_us = ktime_us_delta(now, sdata->last_tap_time);
+
+				if (delta_us >= 0 && delta_us < S6SY761_DOUBLE_TAP_US &&
+				    abs((int)x - (int)sdata->last_tap_x) < S6SY761_TAP_SLOP_X &&
+				    abs((int)y - (int)sdata->last_tap_y) < S6SY761_TAP_SLOP_Y) {
+					struct s6sy761_gesture_info info = {
+						.type = S6SY761_GESTURE_TYPE_DOUBLE_TAP,
+						.start = { .x = x, .y = y },
+						.end = { .x = x, .y = y },
+					};
+
+					s6sy761_cancel_single_tap(sdata);
+					sdata->has_last_tap = false;
+					sdata->doze_tap_valid = false;
+					sdata->doze_active_slots |= BIT(tid);
+					s6sy761_report_gesture_info(sdata, &info);
+					break;
+				}
+			}
+
 			sdata->doze_tap_tid = tid;
 			sdata->doze_tap_start_x = x;
 			sdata->doze_tap_start_y = y;
-			sdata->doze_tap_time = ktime_get_boottime();
+			sdata->doze_tap_time = now;
 			sdata->doze_tap_valid = true;
-			if (READ_ONCE(sdata->gesture_master) &&
-			    !READ_ONCE(sdata->gesture_switch) &&
-			    (mask & tap_mask))
+			if (gesture_on && (mask & tap_mask))
 				pm_wakeup_event(&sdata->client->dev,
 						S6SY761_WAKEUP_MS);
 		} else {
@@ -676,8 +703,8 @@ static void s6sy761_handle_doze_tap(struct s6sy761_data *sdata, const u8 *event)
 
 	case S6SY761_TS_MOVE:
 		if (sdata->doze_tap_valid && tid == sdata->doze_tap_tid &&
-		    (abs((int)x - (int)sdata->doze_tap_start_x) >= 150 ||
-		     abs((int)y - (int)sdata->doze_tap_start_y) >= 200))
+		    (abs((int)x - (int)sdata->doze_tap_start_x) >= S6SY761_TAP_SLOP_X ||
+		     abs((int)y - (int)sdata->doze_tap_start_y) >= S6SY761_TAP_SLOP_Y))
 			sdata->doze_tap_valid = false;
 		break;
 
@@ -702,8 +729,8 @@ static void s6sy761_handle_doze_tap(struct s6sy761_data *sdata, const u8 *event)
 		now = ktime_get_boottime();
 		held_us = ktime_us_delta(now, sdata->doze_tap_time);
 		if (held_us < 0 || held_us >= 400000 ||
-		    abs((int)x - (int)sdata->doze_tap_start_x) >= 150 ||
-		    abs((int)y - (int)sdata->doze_tap_start_y) >= 200)
+		    abs((int)x - (int)sdata->doze_tap_start_x) >= S6SY761_TAP_SLOP_X ||
+		    abs((int)y - (int)sdata->doze_tap_start_y) >= S6SY761_TAP_SLOP_Y)
 			break;
 
 		info.type = S6SY761_GESTURE_TYPE_SINGLE_TAP;
@@ -715,9 +742,9 @@ static void s6sy761_handle_doze_tap(struct s6sy761_data *sdata, const u8 *event)
 			s64 delta_us = ktime_us_delta(now, sdata->last_tap_time);
 
 			if (sdata->has_last_tap && delta_us >= 0 &&
-			    delta_us < 500000 &&
-			    abs((int)x - (int)sdata->last_tap_x) < 150 &&
-			    abs((int)y - (int)sdata->last_tap_y) < 200) {
+			    delta_us < S6SY761_DOUBLE_TAP_US &&
+			    abs((int)x - (int)sdata->last_tap_x) < S6SY761_TAP_SLOP_X &&
+			    abs((int)y - (int)sdata->last_tap_y) < S6SY761_TAP_SLOP_Y) {
 				s6sy761_cancel_single_tap(sdata);
 				info.type = S6SY761_GESTURE_TYPE_DOUBLE_TAP;
 				sdata->has_last_tap = false;
@@ -861,9 +888,10 @@ static void s6sy761_handle_gesture(struct s6sy761_data *sdata, const u8 *event)
 		ktime_t now = ktime_get_boottime();
 		s64 delta_us = ktime_us_delta(now, sdata->last_tap_time);
 
-		if (sdata->has_last_tap && delta_us >= 0 && delta_us < 500000 &&
-		    abs((int)info.start.x - (int)sdata->last_tap_x) < 150 &&
-		    abs((int)info.start.y - (int)sdata->last_tap_y) < 200) {
+		if (sdata->has_last_tap && delta_us >= 0 &&
+		    delta_us < S6SY761_DOUBLE_TAP_US &&
+		    abs((int)info.start.x - (int)sdata->last_tap_x) < S6SY761_TAP_SLOP_X &&
+		    abs((int)info.start.y - (int)sdata->last_tap_y) < S6SY761_TAP_SLOP_Y) {
 			s6sy761_cancel_single_tap(sdata);
 			info.type = S6SY761_GESTURE_TYPE_DOUBLE_TAP;
 			sdata->has_last_tap = false;
