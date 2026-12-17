@@ -8,18 +8,22 @@
 
 #include "governor_memlat.h"
 
+#define MEMLAT_MIN_MISSES		32ULL
+#define MEMLAT_MIN_MISSES_PER_MS	4ULL
+
 static unsigned long memlat_target(struct memlat_monitor *mon, u64 mhz)
 {
+	u64 khz = mhz * 1000;
 	unsigned int i;
 
-	if (!mhz)
+	if (!khz)
 		return 0;
 
-	for (i = 0; i + 1 < mon->count; i++)
-		if (mhz <= mon->map[i].cpu_khz / 1000)
-			break;
-
-	return mon->map[i].target;
+	for (i = 0; i < mon->count; i++) {
+		if (khz <= mon->map[i].cpu_khz)
+			return mon->map[i].target;
+	}
+	return mon->map[mon->count - 1].target;
 }
 
 static int memlat_get_freq(struct devfreq *df, unsigned long *freq)
@@ -37,7 +41,10 @@ static int memlat_get_freq(struct devfreq *df, unsigned long *freq)
 			if (s.usec <= 0)
 				continue;
 			if (!mon->compute &&
-			    (!s.misses || div64_u64(s.instructions, s.misses) > mon->ratio_ceil))
+			    (s.misses < MEMLAT_MIN_MISSES ||
+			     s.misses * USEC_PER_MSEC <
+			     (u64)s.usec * MEMLAT_MIN_MISSES_PER_MS ||
+			     div64_u64(s.instructions, s.misses) > mon->ratio_ceil))
 				continue;
 			mhz = max(mhz, div64_u64(s.cycles, s.usec));
 		}
